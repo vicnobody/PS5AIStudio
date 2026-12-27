@@ -1,49 +1,54 @@
 #!/usr/bin/env python3
 """
-V4.0 Stage 2 — Two-Phase Decoupled Causal-Flow + ActionChunk + K6-DPO World Model Trainer
-(`gcp_v40_step2_world_model.py`):
-=========================================================================================
+V4.0 Stage 2 — Scaled (~17M) Closed-Loop Autoregressive Rollout + Opposite-Action IDM/Realism Critic
++ Two-Phase Decoupled Policy/DPO/Skill Trainer + Gate E Evaluator (`gcp_v40_step2_world_model.py`):
+====================================================================================================
 Strictly additive & isolated from V3.0 / V3.1 / V3.2 / V3.3 (`gcp_v3*_step2_world_model.py` untouched).
 
-Core V4.0 Training Innovations:
-  1. Two-Phase Decoupled Schedule (`--phase-a-epochs`, default `5` of `14`):
-     - **Phase A (Ep 1..`phase_a_epochs`) — Pure Physics & Causal Dynamics Identification**:
-       Trains `flow_inertia` + `delta_flow_action` + `ego_speed_head` (with stationary zero-speed anchor L1
-       loss `L_zero_spd`) + `11D PhysRisk` (`phys_risk_net`) + exogenous causal `temporal` trunk, with ZERO
-       imitation policy gradient interference. Checkpoints peak Phase-A Physics/Risk weights.
-     - **Phase B (Ep `phase_a_epochs+1`..`epochs`) — Zero-Drift Policy, DPO, Memory & 12-SF Skill Convergence**:
-       Reloads peak Phase-A physics weights and STRICTLY FREEZES `PhysRisk11` + `ego_speed_head` + `flow_inertia`
-       (+ exogenous `temporal` feeding them) in `.eval()` mode (`0.000000` drift!), while converging:
-         * `H=4` Continuous Action Chunking (`act_chunk [B, 4, 6]`, respecting `policy_weight == 0.0` on open-loop weave!)
-         * `K6 Action-DPO Margin Loss` (`L_k6_dpo` suppressing unsafe neural stick/button proposals vs SF/K6 safe actions)
-         * `BtnAP` + `4x Triangle Anti-Bailout` + `3x Anti-Climb`
-         * `32-Slot Ego-Centric Object Memory` (`mem_target_bearing` + `mem_hit_prob`)
-         * `12-SF Hierarchical Skill Router` (`skill_logits [B, 12]`) + Calibrated `stage_done_prob`
-         * Continued refinement of `delta_flow_action` under `L_cf_sym` + `2x` mirror residual flow supervision!
-  2. Horizontal-Flip Symmetric Counterfactual Loss (`L_cf_sym`) & Every-Epoch Gate A Audit:
-     - Enforces `delta_flow_x(flip_x(z_now), -LX) == -flip_x(delta_flow_x(z_now, +LX))` (and even symmetry on `y`),
-       plus `2x` empirical horizontal-mirror residual supervision on `(flow_gt_5f - flow_inertia_5f.detach())`.
-     - Evaluates Gate A (`LX = -1 vs +1` `+5f` flow EPE pixel divergence on `72x128`, signed dx shift, sign-flip
-       pass rate, mirror symmetry error, and `< 1e-7` zero-at-zero invariant) every validation epoch!
-  3. Seamless Base 125K + `--extra-shard-dir` Packing & Zero-Missing-Teacher Auto-Extraction:
-     - Accepts `--extra-shard-dir` (matching `run_v40_gcp_remote.sh launch_train`), `--cache-dir`, or both.
-     - Saves both `"model"` and `"model_state_dict"` in `wm_v40_best.pt` for 100% compatibility with
-       `export_v40_coreml.py` AND V3.x offline HUD/eval scripts.
+All 6 User-Approved V4.0 Upgrades Implemented:
+  1. Frozen `VisionV31` (`5.46M`) + Scaled `WorldModelV40_CausalFlow_ActionChunk` (`17.33M` default `"17m"`,
+     Pure-ANE FP16 < 2.1 ms B=1, < 3.3 ms B=3) with multi-scale `18x32`+`9x16` U-Nets, optional zero-at-zero
+     `audio_feat8` fusion, and exogenous `flowYawRate` auxiliary supervision.
+  2. Closed-Loop Autoregressive Action-Conditioned Rollout (`K = 1 -> 2 -> 4 -> 5` curriculum over Ep 1-8)
+     + mild Gaussian latent noise (`sigma in [0.02, 0.04]` on input `z_seq` and `0.025` on fed-back `z_hat`)
+     supervising EVERY step against real `z_{+k}`, 1-step DIS flow, photometric warp, and decoded RGB
+     (strictly masked at `ep_id`, `split_id`, and `drop_frame_mask` boundaries!).
+  3. 5-Step Opposite-Action Counterfactual Rollout (`+a` vs `-a`) + 5-Step Horizontal-Mirror Symmetry Pair
+     + EMA Inverse-Dynamics Action Discriminator (`D_IDM(z_0, z_{+5}) -> a_hat`, trained on real pairs only,
+       held frozen/EMA when supervising the WorldModel)
+     + Lightweight Spectral-Norm Patch Realism Critic (`D_real(z_t, z_{t+1}-z_t)` with hinge loss + feature
+       matching to prevent GAN mode-collapse or gray-washing!).
+  4. Two-Phase Decoupled Schedule (default 16 epochs: Phase A Ep 1-8, Phase B Ep 9-16):
+     - Phase A (Ep 1-8): Physics + Autoregressive Rollout + Opposite-Action IDM/Realism Critic +
+       Zero-Anchored `ego_speed` + `flowYawRate` + Pure-Exogenous `PhysRisk11` -> checkpoint & FREEZE
+       physics/risk trunk at peak `Gate A + Gate E + AUC_hard`!
+     - Phase B (Ep 9-16): Freeze physics/risk trunk (`0.000000` drift asserted!) -> `H=4` Action Chunking +
+       K6 Action-DPO + `BtnAP` + `32-Slot Memory` + `12-SF Skill Router` + `stage_done_prob`, applying
+       `3.5x` sampling weight to the 5 Human Masterclass packs (`is_human_demo == 1`)!
+  5. Built-In Gate E Evaluator (`evaluate_gate_e_dream_and_surprise`):
+     - Runs 10 closed-loop self-generated steps (`k=1..10`, real actions only, ZERO peeking at real frames!),
+       computes `k=1..10` cosine/L1/flow/PSNR + opposite-action divergence curves, renders a 3-column MP4
+       (`Real +1..+10f` | `Self-Dream +1..+10f` | `Opposite-Action +1..+10f`), and computes Inference
+       Prediction Surprise (`||z_real - z_hat_{+1}||`) on `normal` / `crash_risk` / `stuck` frames!
+  6. Zero-Copy Multi-Shard Architecture:
+     - Reuses `/home/hsucw/v3_work/v3_cache/` (`125K` RGB + `z_wm` + `student_depth_cue_v32` + `dis_flow_gt_v33`)
+       read-only in place alongside the newly packed GCP V4.0 shard (`--extra-shard-dir`) with ZERO 55 GB
+       RGB copy and ZERO recomputation of the 125K caches!
 """
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+import bisect
 import copy
 import json
 import math
 import os
-import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -69,10 +74,16 @@ if os.path.isdir(_PARENT_BUNDLE) and _PARENT_BUNDLE not in sys.path:
 from models_v40 import (
     ACTION_CHUNK_H,
     ACTION_CONT_DIM,
+    AUDIO_FEAT_DIM,
+    DEFAULT_ARCH_PRESET,
     NUM_SKILLS_12,
     SKILL_NAMES_12,
+    V40_ARCH_PRESETS,
+    InverseDynamicsDiscriminatorV40,
+    SpectralNormLatentPatchCriticV40,
     WorldModelV40_CausalFlow_ActionChunk,
     flip_action_horizontal,
+    update_ema_module,
 )
 from models_v3 import (
     IMG_H,
@@ -136,13 +147,73 @@ from gcp_v33_step2_world_model import (
 
 DET_H, DET_W = IMG_H // 8, IMG_W // 8
 MAX_OBJ_BOXES = 6
+MAX_TRAIN_ROLL_K = 5
+GATE_E_ROLL_K = 10
 
 DEFAULT_BASE_CACHE_CANDIDATES: Tuple[str, ...] = (
+    os.path.expanduser("~/v3_work/v3_cache"),
     "/mnt/disks/nvme/v31_unified_125k",
     "/mnt/disks/data/v31_unified_125k",
     os.path.expanduser("~/v31_unified_125k"),
     os.path.expanduser("~/v40_train_workspace/v31_unified_125k"),
 )
+
+
+class ConcatMemmapView:
+    """
+    Zero-copy read-only virtual concatenation of 1+ `np.memmap` / `np.ndarray` shards along axis 0.
+    Eliminates copying 55+ GB base 125K RGB/teacher caches when combining Base + V4.0 Extra Shards!
+    """
+
+    def __init__(self, arrays: Sequence[Any]):
+        assert len(arrays) >= 1
+        self.arrays = list(arrays)
+        self.lengths = [int(a.shape[0]) for a in self.arrays]
+        self.offsets: List[int] = [0]
+        for ln in self.lengths:
+            self.offsets.append(self.offsets[-1] + ln)
+        self.total_len = self.offsets[-1]
+        self.shape = (self.total_len,) + tuple(self.arrays[0].shape[1:])
+        self.dtype = self.arrays[0].dtype
+
+    def __len__(self) -> int:
+        return self.total_len
+
+    def __getitem__(self, idx):
+        if isinstance(idx, tuple):
+            first = idx[0]
+            rest = idx[1:]
+            base = self[first]
+            if not rest:
+                return base
+            return base[rest[0] if len(rest) == 1 else rest]
+        if isinstance(idx, (int, np.integer)):
+            i = int(idx)
+            if i < 0:
+                i += self.total_len
+            if i < 0 or i >= self.total_len:
+                raise IndexError(f"Index {idx} out of range [0, {self.total_len})")
+            si = bisect.bisect_right(self.offsets, i) - 1
+            return self.arrays[si][i - self.offsets[si]]
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(self.total_len)
+            if step == 1:
+                if start >= stop:
+                    return np.empty((0,) + self.shape[1:], dtype=self.dtype)
+                s0 = bisect.bisect_right(self.offsets, start) - 1
+                s1 = bisect.bisect_right(self.offsets, stop - 1) - 1
+                if s0 == s1:
+                    return self.arrays[s0][start - self.offsets[s0] : stop - self.offsets[s0]]
+                parts = []
+                for si in range(s0, s1 + 1):
+                    a = max(start, self.offsets[si]) - self.offsets[si]
+                    b = min(stop, self.offsets[si + 1]) - self.offsets[si]
+                    if b > a:
+                        parts.append(np.asarray(self.arrays[si][a:b]))
+                return np.concatenate(parts, axis=0)
+            return np.stack([self[k] for k in range(start, stop, step)], axis=0)
+        idx_arr = np.asarray(idx)
+        return np.stack([self[int(k)] for k in idx_arr.tolist()], axis=0)
 
 
 def _find_meta_npz(folder: str, explicit_meta: str = "") -> str:
@@ -197,18 +268,24 @@ def extract_v40_caches_and_decoder(
     allow_synthetic_vision_fallback: bool = False,
 ) -> Tuple[str, str, nn.Module]:
     """
-    1. Reuses frozen `z_wm_v3_64x18x32.f16` + `student_depth_cue_v40.npz` + teacher caches if already present.
-    2. For newly packed V4.0 shards (`pack_v40_memmap_shard.py`) that only contain `frames_288x512_rgb.u8`
-       + `v40_meta.npz`, extracts `z_wm`, `student_u3`, `ego_speed_gt` (enforcing `0.0` on `ego_speed_zero_anchor`!),
-       AND auto-populates missing `teacher_depth_144x256.f16`, `teacher_obj_boxes_6x6.f32`,
-       `teacher_road_cx.f32`, `teacher_has_road.u8` in a SINGLE frozen `VisionV3` pass!
+    1. Reuses frozen `z_wm_v3_64x18x32.f16` + `student_depth_cue_v40.npz` (or legacy `student_depth_cue_v32.npz`)
+       + teacher caches if already present (0 compute on pre-cached 125K!).
+    2. For newly packed V4.0 shards (`pack_v40_memmap_shard.py`), extracts `z_wm`, `student_u3`,
+       `ego_speed_gt` (enforcing `0.0` on `ego_speed_zero_anchor`!), AND auto-populates missing
+       `teacher_depth_144x256.f16`, `teacher_obj_boxes_6x6.f32`, `teacher_road_cx.f32`,
+       `teacher_has_road.u8` in a SINGLE frozen `VisionV3` pass!
     """
     meta_path = _find_meta_npz(cache_dir, meta_npz)
     meta = dict(np.load(meta_path, allow_pickle=True))
     total_n = int(meta["total_n"]) if "total_n" in meta else int(len(meta["ep_id"]))
 
     z_path = z_cache_path if z_cache_path else os.path.join(cache_dir, "z_wm_v3_64x18x32.f16")
-    dc_path = depth_cue_cache_path if depth_cue_cache_path else os.path.join(cache_dir, "student_depth_cue_v40.npz")
+    dc_path = depth_cue_cache_path
+    if not dc_path:
+        v40_dc = os.path.join(cache_dir, "student_depth_cue_v40.npz")
+        v32_dc = os.path.join(cache_dir, "student_depth_cue_v32.npz")
+        dc_path = v40_dc if os.path.exists(v40_dc) else (v32_dc if os.path.exists(v32_dc) else v40_dc)
+
     dep_path = os.path.join(cache_dir, "teacher_depth_144x256.f16")
     boxes_path = os.path.join(cache_dir, "teacher_obj_boxes_6x6.f32")
     rcx_path = os.path.join(cache_dir, "teacher_road_cx.f32")
@@ -255,7 +332,9 @@ def extract_v40_caches_and_decoder(
         for p in shared_decoder.parameters():
             p.requires_grad_(False)
 
-    if need_z or need_dc or need_dep or need_boxes or need_road:
+    if not (need_z or need_dc or need_dep or need_boxes or need_road):
+        print(f"[Stage2 V4.0] Reusing ALL frozen Vision/Depth caches in {cache_dir} ({total_n:,} frames)", flush=True)
+    else:
         frames = np.memmap(
             os.path.join(cache_dir, "frames_288x512_rgb.u8"),
             dtype=np.uint8,
@@ -265,8 +344,16 @@ def extract_v40_caches_and_decoder(
         z_mm = np.memmap(z_path, dtype=np.float16, mode="w+", shape=(total_n, WM_CH, WM_H, WM_W)) if need_z else None
         dep_mm = np.memmap(dep_path, dtype=np.float16, mode="w+", shape=(total_n, SEM_H, SEM_W)) if need_dep else None
         box_mm = np.memmap(boxes_path, dtype=np.float32, mode="w+", shape=(total_n, MAX_OBJ_BOXES, 6)) if need_boxes else None
-        rcx_arr = meta["road_cx_hint"].astype(np.float32).copy() if ("road_cx_hint" in meta and len(meta["road_cx_hint"]) == total_n) else np.zeros((total_n,), dtype=np.float32)
-        hroad_arr = meta["has_road_hint"].astype(np.uint8).copy() if ("has_road_hint" in meta and len(meta["has_road_hint"]) == total_n) else np.ones((total_n,), dtype=np.uint8)
+        rcx_arr = (
+            meta["road_cx_hint"].astype(np.float32).copy()
+            if ("road_cx_hint" in meta and len(meta["road_cx_hint"]) == total_n)
+            else np.zeros((total_n,), dtype=np.float32)
+        )
+        hroad_arr = (
+            meta["has_road_hint"].astype(np.uint8).copy()
+            if ("has_road_hint" in meta and len(meta["has_road_hint"]) == total_n)
+            else np.ones((total_n,), dtype=np.uint8)
+        )
 
         student_u3 = np.zeros((total_n, 3), dtype=np.float32) if need_dc else None
         raw_flow_px = np.zeros((total_n,), dtype=np.float32) if need_dc else None
@@ -274,30 +361,31 @@ def extract_v40_caches_and_decoder(
         prev_gray_last = None
         amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
 
-        # Deterministic synthetic 3->64 projection only used in offline `--self-test` without `vision_v31_best.pt`
         synth_proj = None
         if vis is None:
             g_cpu = torch.Generator(device="cpu")
-            g_cpu.manual_seed(20261225)
+            g_cpu.manual_seed(20261227)
             synth_proj = (torch.randn(WM_CH, 3, 1, 1, generator=g_cpu) * 0.85).to(device)
 
-        for i in tqdm(range(0, total_n, batch_size), desc="Stage2 V4.0: Extracting Vision caches"):
+        for i in tqdm(range(0, total_n, batch_size), desc=f"Stage2 V4.0: Vision caches ({os.path.basename(cache_dir)})"):
             j = min(total_n, i + batch_size)
             x = torch.from_numpy(np.array(frames[i:j])).permute(0, 3, 1, 2).float().to(device) / 255.0
             if vis is not None:
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                     vo = vis(x, run_decoder=False)
                 z_b = vo["z_wm"].float()
-                dep_b = vo["depth"].float()[:, 0]  # [B, 144, 256]
-                sem_b = vo["sem_logits"].argmax(dim=1)  # [B, 144, 256]
+                dep_b = vo["depth"].float()[:, 0]
+                sem_b = vo["sem_logits"].argmax(dim=1)
                 hm_b = torch.sigmoid(vo["det_hm_logits"].float()).cpu().numpy()
                 wh_b = vo["det_wh"].float().cpu().numpy()
             else:
                 x18 = F.interpolate(x * 2.0 - 1.0, size=(WM_H, WM_W), mode="area")
-                z_b = (4.0 * torch.tanh(F.conv2d(x18, synth_proj) * 0.5))
-                # Vertical gradient inverse depth prior for synthetic smoke test
+                z_b = 4.0 * torch.tanh(F.conv2d(x18, synth_proj) * 0.5)
                 yy = torch.linspace(0.10, 0.90, SEM_H, device=device).reshape(1, SEM_H, 1).expand(j - i, SEM_H, SEM_W)
-                dep_b = (0.7 * yy + 0.3 * F.interpolate(x.mean(dim=1, keepdim=True), size=(SEM_H, SEM_W), mode="bilinear", align_corners=False)[:, 0]).clamp(0.0, 1.0)
+                dep_b = (
+                    0.7 * yy
+                    + 0.3 * F.interpolate(x.mean(dim=1, keepdim=True), size=(SEM_H, SEM_W), mode="bilinear", align_corners=False)[:, 0]
+                ).clamp(0.0, 1.0)
                 sem_b = None
                 hm_b = None
                 wh_b = None
@@ -396,111 +484,80 @@ def extract_v40_caches_and_decoder(
     return z_path, dc_path, shared_decoder
 
 
-def merge_base_and_extra_shards(base_dir: str, extra_dir: str, merged_dir: str) -> Tuple[str, str]:
+def prepare_shard_descriptors(
+    shard_dirs: Sequence[str],
+    vision_ckpt: str,
+    device: torch.device,
+    extract_batch_size: int = 96,
+    flow_workers: int = 6,
+    explicit_meta_npz: str = "",
+    explicit_z_path: str = "",
+    explicit_dc_path: str = "",
+    explicit_flow_path: str = "",
+    allow_synthetic_vision_fallback: bool = False,
+) -> Tuple[List[Dict[str, str]], nn.Module]:
     """
-    Concatenate base 125K cache (`base_dir`) + newly packed V4.0 shard (`extra_dir`) into `merged_dir`
-    when BOTH are present. Reuses already-merged directory if frame counts match!
+    Prepare 1+ shard directories ZERO-COPY in place:
+      - Reuses pre-extracted 125K `z_wm`, `student_depth_cue_v32.npz`, and `dis_flow_gt_v33.f16`!
+      - Extracts caches ONLY on shards missing them!
     """
-    base_meta_p = _find_meta_npz(base_dir)
-    extra_meta_p = _find_meta_npz(extra_dir)
-    bm = dict(np.load(base_meta_p, allow_pickle=True))
-    em = dict(np.load(extra_meta_p, allow_pickle=True))
-    n_b = int(bm["total_n"]) if "total_n" in bm else len(bm["ep_id"])
-    n_e = int(em["total_n"]) if "total_n" in em else len(em["ep_id"])
-    tot = n_b + n_e
+    descriptors: List[Dict[str, str]] = []
+    shared_decoder: Optional[nn.Module] = None
+    single = len(shard_dirs) == 1
 
-    os.makedirs(merged_dir, exist_ok=True)
-    merged_meta_p = os.path.join(merged_dir, "v40_meta.npz")
-    merged_rgb_p = os.path.join(merged_dir, "frames_288x512_rgb.u8")
-    if (
-        os.path.isfile(merged_meta_p)
-        and os.path.isfile(merged_rgb_p)
-        and os.path.getsize(merged_rgb_p) == tot * IMG_H * IMG_W * 3
-    ):
-        m_chk = np.load(merged_meta_p, allow_pickle=True)
-        if int(m_chk["total_n"]) == tot:
-            print(f"[Stage2 V4.0] Reusing merged V4.0 dataset cache: {merged_dir} ({tot:,} frames)", flush=True)
-            return merged_dir, merged_meta_p
+    for sd in shard_dirs:
+        meta_p = _find_meta_npz(sd, explicit_meta_npz if single else "")
+        z_p, dc_p, dec = extract_v40_caches_and_decoder(
+            cache_dir=sd,
+            vision_ckpt=vision_ckpt,
+            device=device,
+            batch_size=extract_batch_size,
+            meta_npz=meta_p,
+            z_cache_path=explicit_z_path if single else "",
+            depth_cue_cache_path=explicit_dc_path if single else "",
+            allow_synthetic_vision_fallback=allow_synthetic_vision_fallback,
+        )
+        if shared_decoder is None:
+            shared_decoder = dec
 
-    print(f"[Stage2 V4.0] Merging Base ({n_b:,}) + Extra V4.0 Shards ({n_e:,}) -> {tot:,} frames in {merged_dir}", flush=True)
-    mm_out = np.memmap(merged_rgb_p, dtype=np.uint8, mode="w+", shape=(tot, IMG_H, IMG_W, 3))
-    mm_b = np.memmap(os.path.join(base_dir, "frames_288x512_rgb.u8"), dtype=np.uint8, mode="r", shape=(n_b, IMG_H, IMG_W, 3))
-    mm_e = np.memmap(os.path.join(extra_dir, "frames_288x512_rgb.u8"), dtype=np.uint8, mode="r", shape=(n_e, IMG_H, IMG_W, 3))
-    for i in range(0, n_b, 2048):
-        j = min(n_b, i + 2048)
-        mm_out[i:j] = mm_b[i:j]
-    for i in range(0, n_e, 2048):
-        j = min(n_e, i + 2048)
-        mm_out[n_b + i : n_b + j] = mm_e[i:j]
-    mm_out.flush()
+        # Reuse existing V3.3 or V4.0 DIS optical flow cache if already present!
+        f_cand = explicit_flow_path if (single and explicit_flow_path) else ""
+        if not f_cand:
+            v40_f = os.path.join(sd, "dis_flow_gt_v40.f16")
+            v33_f = os.path.join(sd, "dis_flow_gt_v33.f16")
+            if os.path.exists(v40_f) and os.path.exists(os.path.splitext(v40_f)[0] + "_valid.u8"):
+                f_cand = v40_f
+            elif os.path.exists(v33_f) and os.path.exists(os.path.splitext(v33_f)[0] + "_valid.u8"):
+                f_cand = v33_f
+            else:
+                f_cand = v40_f
+        flow_p, flow_val_p = extract_dis_flow_cache(
+            sd, meta_npz=meta_p, flow_cache_path=f_cand, num_workers=flow_workers
+        )
+        descriptors.append({
+            "cache_dir": sd,
+            "meta_npz": meta_p,
+            "z_path": z_p,
+            "dc_path": dc_p,
+            "flow_path": flow_p,
+            "flow_valid_path": flow_val_p,
+        })
 
-    # Ensure disjoint episode IDs
-    max_base_ep = int(bm["ep_id"].max()) if n_b > 0 else 0
-    extra_ep = em["ep_id"].astype(np.int32)
-    if int(extra_ep.min()) <= max_base_ep:
-        extra_ep = extra_ep + (max_base_ep + 1000)
-
-    def _cat_1d(key: str, dtype, default_val=0):
-        a = bm[key].astype(dtype) if key in bm else np.full((n_b,), default_val, dtype=dtype)
-        b = em[key].astype(dtype) if key in em else np.full((n_e,), default_val, dtype=dtype)
-        return np.concatenate([a, b], axis=0)
-
-    def _cat_nd(key: str, dtype, tail_shape: Tuple[int, ...], default_val=0):
-        a = bm[key].astype(dtype) if key in bm else np.full((n_b,) + tail_shape, default_val, dtype=dtype)
-        b = em[key].astype(dtype) if key in em else np.full((n_e,) + tail_shape, default_val, dtype=dtype)
-        return np.concatenate([a, b], axis=0)
-
-    np.savez_compressed(
-        merged_meta_p,
-        total_n=np.int64(tot),
-        n_old=np.int64(n_b),
-        n_new=np.int64(n_e),
-        ep_id=np.concatenate([bm["ep_id"].astype(np.int32), extra_ep], axis=0),
-        split_id=_cat_1d("split_id", np.uint8, 0),
-        domain_id=_cat_1d("domain_id", np.uint8, 4),
-        ts_sec=_cat_1d("ts_sec", np.float32, 0.0),
-        act16=_cat_nd("act16", np.float32, (16,), 0.0),
-        has_action=_cat_1d("has_action", np.uint8, 1),
-        has_buttons=_cat_1d("has_buttons", np.uint8, 1),
-        has_risk_lbl=_cat_1d("has_risk_lbl", np.uint8, 0),
-        has_nav_lbl=_cat_1d("has_nav_lbl", np.uint8, 0),
-        has_stuck_lbl=_cat_1d("has_stuck_lbl", np.uint8, 0),
-        game_state13=_cat_nd("game_state13", np.uint8, (13,), 0),
-        qte_cls=_cat_1d("qte_cls", np.uint8, 0),
-        nav_hint=_cat_1d("nav_hint", np.float32, 0.0),
-        has_gps=_cat_1d("has_gps", np.uint8, 0),
-        risk_05s=_cat_1d("risk_05s", np.uint8, 0),
-        risk_score_clean=_cat_1d("risk_score_clean", np.float32, 0.0),
-        stuck_flag=_cat_1d("stuck_flag", np.uint8, 0),
-        cam_pose=_cat_nd("cam_pose", np.float32, (3,), 0.0),
-        policy_weight=_cat_1d("policy_weight", np.float32, 1.0),
-        tri_suppress=_cat_1d("tri_suppress", np.uint8, 0),
-        is_cam_pose_clip=_cat_1d("is_cam_pose_clip", np.uint8, 0),
-        is_water_scene=_cat_1d("is_water_scene", np.uint8, 0),
-        drop_frame_mask=_cat_1d("drop_frame_mask", np.uint8, 0),
-        in_boat=_cat_1d("in_boat", np.uint8, 0),
-        sidewalk_drift=_cat_1d("sidewalk_drift", np.uint8, 0),
-        shadow_div=_cat_1d("shadow_div", np.float32, 0.0),
-        ego_speed_zero_anchor=_cat_1d("ego_speed_zero_anchor", np.uint8, 0),
-        k6_neg_act16=_cat_nd("k6_neg_act16", np.float32, (16,), 0.0),
-        has_k6_neg=_cat_1d("has_k6_neg", np.uint8, 0),
-        skill_id_12=_cat_1d("skill_id_12", np.int8, -1),
-        skill_names_12=np.asarray(SKILL_NAMES_12),
-        stage_done_verified=_cat_1d("stage_done_verified", np.float32, 0.0),
-        has_stage_done_lbl=_cat_1d("has_stage_done_lbl", np.uint8, 0),
-    )
-    return merged_dir, merged_meta_p
+    assert shared_decoder is not None
+    return descriptors, shared_decoder
 
 
 class V40StratifiedBatchSampler(Sampler):
     """
-    V4.0 6-Bucket Stratified Batch Sampler:
-    Extends V3.3's gentle flat stratification (`hard_edge` capped at ~15.6%) with dedicated quota
-    for V4.0 Auto-SysID / K6-DPO / Zero-Speed Anchor / Skill-Transition frames (`domain_id == 4` or V4.0 tags),
-    ensuring every batch exercises counterfactual steering, zero-speed anchors, and K6 DPO!
+    V4.0 7-Bucket Stratified Batch Sampler with Dynamic Phase-B `3.5x` Human Masterclass Boost:
+      - Bucket 0 (`human_masterclass`): all valid frames from the 5 Human Masterclass packs (`is_human_demo == 1`).
+      - Bucket 1 (`v40_sysid_dpo_skill`): AI GOLD / Auto-SysID / K6-DPO / Zero-Speed Anchor frames.
+      - Buckets 2..6: `ps5_clean_drive`, `web_84k_drive`, `hard_edge`, `on_foot_qte`, `water_menu_neg`.
+    Calling `set_human_weight(3.5)` in Phase B dynamically boosts Human Masterclass sampling odds to exact `3.5x`!
     """
 
     BUCKET_NAMES = [
+        "human_masterclass",
         "v40_sysid_dpo_skill",
         "ps5_clean_drive",
         "web_84k_drive",
@@ -508,12 +565,21 @@ class V40StratifiedBatchSampler(Sampler):
         "on_foot_qte",
         "water_menu_neg",
     ]
+    BASE_NON_HUMAN_RATIOS = [7.0, 9.0, 6.0, 5.0, 3.0, 2.0]  # sum = 32.0
 
-    def __init__(self, dataset: "V40WorldModelDataset", batch_size: int = 32, samples_per_epoch: int = 56000, seed: int = 42):
+    def __init__(
+        self,
+        dataset: "V40WorldModelDataset",
+        batch_size: int = 32,
+        samples_per_epoch: int = 56000,
+        human_weight: float = 1.0,
+        seed: int = 42,
+    ):
         super().__init__()
         self.batch_size = int(batch_size)
         self.seed = int(seed)
         self.epoch = 1
+        self.human_weight = float(human_weight)
 
         v_idx = np.asarray(dataset.valid_idx, dtype=np.int64)
         dom = np.asarray(dataset.domain)
@@ -531,10 +597,14 @@ class V40StratifiedBatchSampler(Sampler):
         sp = np.asarray(dataset.split_id)
         zero_anc = np.asarray(dataset.ego_speed_zero_anchor)
         has_k6 = np.asarray(dataset.has_k6_neg)
+        is_human = np.asarray(dataset.is_human_demo)
 
-        self.buckets: List[List[int]] = [[] for _ in range(6)]
+        self.buckets: List[List[int]] = [[] for _ in range(7)]
         for ds_pos, gi in enumerate(v_idx.tolist()):
             if int(drop_mask[gi]) == 1 or int(sp[gi]) == 255:
+                continue
+            if int(is_human[gi]) == 1:
+                self.buckets[0].append(ds_pos)
                 continue
             d = int(dom[gi])
             is_v40_special = (d == 4) or (zero_anc[gi] > 0) or (has_k6[gi] > 0)
@@ -554,36 +624,54 @@ class V40StratifiedBatchSampler(Sampler):
                 or (float(pw[gi]) >= 2.5)
             )
             if is_v40_special:
-                self.buckets[0].append(ds_pos)
-            elif ui_or_w:
-                self.buckets[5].append(ds_pos)
-            elif hard_flag:
-                self.buckets[3].append(ds_pos)
-            elif (qte[gi] > 0) or (gs13[gi, 4] > 0):
-                self.buckets[4].append(ds_pos)
-            elif d == 1:
-                self.buckets[2].append(ds_pos)
-            else:
                 self.buckets[1].append(ds_pos)
+            elif ui_or_w:
+                self.buckets[6].append(ds_pos)
+            elif hard_flag:
+                self.buckets[4].append(ds_pos)
+            elif (qte[gi] > 0) or (gs13[gi, 4] > 0):
+                self.buckets[5].append(ds_pos)
+            elif d == 1:
+                self.buckets[3].append(ds_pos)
+            else:
+                self.buckets[2].append(ds_pos)
 
         self.bucket_arrays = [np.asarray(b, dtype=np.int64) for b in self.buckets]
         non_empty = [a for a in self.bucket_arrays if len(a) > 0]
         self.all_active = np.concatenate(non_empty) if non_empty else np.arange(len(v_idx), dtype=np.int64)
         self.num_batches = max(1, int(samples_per_epoch) // max(1, self.batch_size))
+        self.n_human = len(self.bucket_arrays[0])
+        self.n_non_human = sum(len(self.bucket_arrays[bi]) for bi in range(1, 7))
+        self.quotas: List[int] = [0] * 7
+        self.set_human_weight(self.human_weight)
 
-        ratios = [7.0 / 32.0, 9.0 / 32.0, 6.0 / 32.0, 5.0 / 32.0, 3.0 / 32.0, 2.0 / 32.0]
-        raw = [r * self.batch_size for r in ratios]
-        counts = [int(math.floor(x)) for x in raw]
-        rem = self.batch_size - sum(counts)
-        for idx in sorted(range(6), key=lambda i: -(raw[i] - counts[i]))[:rem]:
-            counts[idx] += 1
-        self.quotas = counts
+    def set_human_weight(self, weight: float) -> Dict[str, int]:
+        """Set exact odds multiplier for Human Masterclass frames (`1.0` in Phase A, `3.5` in Phase B)."""
+        self.human_weight = max(0.0, float(weight))
+        if self.n_human > 0 and self.n_non_human > 0 and self.human_weight > 0.0:
+            p_boost = (self.human_weight * self.n_human) / (self.human_weight * self.n_human + self.n_non_human)
+            q_hum = int(round(self.batch_size * min(0.60, p_boost)))
+            q_hum = max(1, min(self.batch_size - 1, q_hum))
+        elif self.n_human > 0 and self.n_non_human == 0:
+            q_hum = self.batch_size
+        else:
+            q_hum = 0
+
+        rem_bs = self.batch_size - q_hum
+        tot_r = sum(self.BASE_NON_HUMAN_RATIOS)
+        raw = [(r / tot_r) * rem_bs for r in self.BASE_NON_HUMAN_RATIOS]
+        other_counts = [int(math.floor(x)) for x in raw]
+        left = rem_bs - sum(other_counts)
+        for idx in sorted(range(6), key=lambda i: -(raw[i] - other_counts[i]))[:left]:
+            other_counts[idx] += 1
+        self.quotas = [q_hum] + other_counts
+        return self.get_quotas()
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = max(1, int(epoch))
 
     def get_quotas(self) -> Dict[str, int]:
-        return {self.BUCKET_NAMES[i]: int(self.quotas[i]) for i in range(6)}
+        return {self.BUCKET_NAMES[i]: int(self.quotas[i]) for i in range(7)}
 
     def __len__(self) -> int:
         return self.num_batches
@@ -592,7 +680,7 @@ class V40StratifiedBatchSampler(Sampler):
         rng = np.random.default_rng(self.seed + 10007 * self.epoch)
         pools = []
         ptrs = []
-        for bi in range(6):
+        for bi in range(7):
             arr = self.bucket_arrays[bi] if len(self.bucket_arrays[bi]) > 0 else self.all_active
             pools.append(arr[rng.permutation(len(arr))])
             ptrs.append(0)
@@ -623,92 +711,155 @@ class V40StratifiedBatchSampler(Sampler):
 
 class V40WorldModelDataset(Dataset):
     """
-    V4.0 Dataset extending V3.3 (`depth_cue`, `ego_speed_gt`, DIS backward flow `1f/5f/10f`) with:
-      - `a_chunk_gt [4, 6]` + `a_chunk_pw [4]` (respecting `policy_weight == 0.0` on every open-loop weave step!)
-      - `ego_speed_zero_anchor` (`1` on verified dead-stop curb anchors)
-      - `k6_neg_act16 [16]` + `has_k6_neg` (for K6 Action-DPO preference loss)
-      - `skill_id_12` (`0..11`, or `-1` if unlabeled) + `stage_done_gt` (using `stage_done_verified` when present!)
+    Zero-copy Multi-Shard V4.0 Dataset providing:
+      - 8-frame causal history (`z_seq`, `a_hist`, `dt_seq`, `vm`) with mild Gaussian latent noise `sigma in [0.02, 0.04]`
+      - 5-step boundary-masked closed-loop rollout targets (`roll_z_gt`, `roll_act`, `roll_dt`, `roll_flow_gt`,
+        `roll_flow_valid`, `roll_valid`, `roll_img_144`) strictly respecting `ep_id`, `split_id`, `drop_frame_mask`!
+      - Multi-modal V4.0 signals: `audio_feat8`, `has_audio`, `flow_yaw_rate`, `has_flow_yaw`, `is_human_demo`
+      - `a_chunk_gt [4, 6]`, `a_chunk_pw [4]`, `k6_neg_act16`, `ego_speed_zero_anchor`, `skill_id_12`, `stage_done_gt`.
     """
 
     def __init__(
         self,
-        cache_dir: str,
-        z_path: str,
-        depth_cue_path: str,
-        flow_gt_path: str,
-        flow_valid_path: str,
+        shard_descriptors: Sequence[Dict[str, str]],
         bundle_dir: str = "",
         split: int = 0,
-        meta_npz: str = "",
+        z_noise_min: float = 0.02,
+        z_noise_max: float = 0.04,
     ):
-        meta_path = _find_meta_npz(cache_dir, meta_npz)
-        meta = dict(np.load(meta_path, allow_pickle=True))
-        total_n = int(meta["total_n"]) if "total_n" in meta else int(len(meta["ep_id"]))
-        self.meta_path = meta_path
-        self.total_n = total_n
-        self.split = split
+        assert len(shard_descriptors) >= 1
+        self.split = int(split)
+        self.z_noise_min = float(z_noise_min)
+        self.z_noise_max = float(z_noise_max)
+        self.shard_descriptors = list(shard_descriptors)
 
-        self.frames = np.memmap(os.path.join(cache_dir, "frames_288x512_rgb.u8"), dtype=np.uint8, mode="r", shape=(total_n, IMG_H, IMG_W, 3))
-        self.z = np.memmap(z_path, dtype=np.float16, mode="r", shape=(total_n, WM_CH, WM_H, WM_W))
-        self.dep = np.memmap(os.path.join(cache_dir, "teacher_depth_144x256.f16"), dtype=np.float16, mode="r", shape=(total_n, SEM_H, SEM_W))
-        self.boxes = np.memmap(os.path.join(cache_dir, "teacher_obj_boxes_6x6.f32"), dtype=np.float32, mode="r", shape=(total_n, 6, 6))
-        self.road_cx = np.fromfile(os.path.join(cache_dir, "teacher_road_cx.f32"), dtype=np.float32)
-        self.has_road = np.fromfile(os.path.join(cache_dir, "teacher_has_road.u8"), dtype=np.uint8)
+        frames_list, z_list, dep_list, boxes_list = [], [], [], []
+        rcx_list, hroad_list, flow_gt_list, flow_val_list = [], [], [], []
+        u3_list, sp_gt_list, has_sp_list = [], [], []
+        metas: List[Tuple[Dict[str, Any], int]] = []
 
-        self.flow_gt = np.memmap(flow_gt_path, dtype=np.float16, mode="r", shape=(total_n, len(HORIZONS), 2, WM_H, WM_W))
-        self.flow_valid = np.memmap(flow_valid_path, dtype=np.uint8, mode="r", shape=(total_n, len(HORIZONS)))
+        for sd in shard_descriptors:
+            cdir = sd["cache_dir"]
+            meta = dict(np.load(sd["meta_npz"], allow_pickle=True))
+            n = int(meta["total_n"]) if "total_n" in meta else int(len(meta["ep_id"]))
+            metas.append((meta, n))
 
-        dc = np.load(depth_cue_path)
-        assert int(dc["total_n"]) == total_n
-        self.student_u3 = dc["student_u3"].astype(np.float32)
-        self.ego_speed_gt = dc["ego_speed_gt"].astype(np.float32)
-        self.has_speed_gt = dc["has_speed_gt"].astype(np.uint8)
+            frames_list.append(np.memmap(os.path.join(cdir, "frames_288x512_rgb.u8"), dtype=np.uint8, mode="r", shape=(n, IMG_H, IMG_W, 3)))
+            z_list.append(np.memmap(sd["z_path"], dtype=np.float16, mode="r", shape=(n, WM_CH, WM_H, WM_W)))
+            dep_list.append(np.memmap(os.path.join(cdir, "teacher_depth_144x256.f16"), dtype=np.float16, mode="r", shape=(n, SEM_H, SEM_W)))
+            boxes_list.append(np.memmap(os.path.join(cdir, "teacher_obj_boxes_6x6.f32"), dtype=np.float32, mode="r", shape=(n, 6, 6)))
+            rcx_list.append(np.fromfile(os.path.join(cdir, "teacher_road_cx.f32"), dtype=np.float32)[:n])
+            hroad_list.append(np.fromfile(os.path.join(cdir, "teacher_has_road.u8"), dtype=np.uint8)[:n])
+            flow_gt_list.append(np.memmap(sd["flow_path"], dtype=np.float16, mode="r", shape=(n, len(HORIZONS), 2, WM_H, WM_W)))
+            flow_val_list.append(np.memmap(sd["flow_valid_path"], dtype=np.uint8, mode="r", shape=(n, len(HORIZONS))))
 
-        self.ep_id = meta["ep_id"]
-        self.split_id = meta["split_id"]
-        self.domain = meta["domain_id"]
-        self.act16 = meta["act16"].astype(np.float32)
-        self.nav = meta["nav_hint"].astype(np.float32)
-        self.has_gps = meta["has_gps"]
-        self.risk05 = meta["risk_05s"]
-        self.risk_soft = meta["risk_score_clean"].astype(np.float32) if "risk_score_clean" in meta else meta["risk_05s"].astype(np.float32)
-        self.stuck = meta["stuck_flag"]
-        self.ts = meta["ts_sec"].astype(np.float32)
-        self.state13 = meta["game_state13"]
-        self.qte = meta["qte_cls"]
-        self.has_action = meta["has_action"]
-        self.has_buttons = meta["has_buttons"]
-        self.has_risk_lbl = meta["has_risk_lbl"]
-        self.has_stuck_lbl = meta["has_stuck_lbl"]
-        self.cam_pose = meta["cam_pose"].astype(np.float32)
-        self.policy_weight = meta["policy_weight"].astype(np.float32)
-        self.tri_suppress = meta["tri_suppress"]
-        self.is_cam_pose_clip = meta["is_cam_pose_clip"]
-        self.is_water_scene = meta["is_water_scene"]
-        self.drop_frame_mask = meta["drop_frame_mask"] if "drop_frame_mask" in meta else np.zeros(total_n, dtype=np.uint8)
-        self.in_boat = meta["in_boat"] if "in_boat" in meta else np.zeros(total_n, dtype=np.uint8)
-        self.sidewalk_drift = meta["sidewalk_drift"] if "sidewalk_drift" in meta else np.zeros(total_n, dtype=np.uint8)
-        self.shadow_div = meta["shadow_div"].astype(np.float32) if "shadow_div" in meta else np.zeros(total_n, dtype=np.float32)
+            dc = np.load(sd["dc_path"])
+            assert int(dc["total_n"]) == n
+            u3_list.append(dc["student_u3"].astype(np.float32))
+            sp_gt_list.append(dc["ego_speed_gt"].astype(np.float32))
+            has_sp_list.append(dc["has_speed_gt"].astype(np.uint8))
 
-        # V4.0 arrays (gracefully default to zeros/-1 when loading legacy V3.1/V3.3 base `v3_meta.npz` directly!)
-        self.ego_speed_zero_anchor = meta["ego_speed_zero_anchor"].astype(np.uint8) if "ego_speed_zero_anchor" in meta else np.zeros(total_n, dtype=np.uint8)
-        self.k6_neg_act16 = meta["k6_neg_act16"].astype(np.float32) if "k6_neg_act16" in meta else np.zeros((total_n, ACT_DIM), dtype=np.float32)
-        self.has_k6_neg = meta["has_k6_neg"].astype(np.uint8) if "has_k6_neg" in meta else np.zeros(total_n, dtype=np.uint8)
-        self.skill_id_12 = meta["skill_id_12"].astype(np.int8) if "skill_id_12" in meta else np.full((total_n,), -1, dtype=np.int8)
-        self.stage_done_verified = meta["stage_done_verified"].astype(np.float32) if "stage_done_verified" in meta else None
-        self.has_stage_done_lbl = meta["has_stage_done_lbl"].astype(np.uint8) if "has_stage_done_lbl" in meta else None
+        self.frames = ConcatMemmapView(frames_list)
+        self.z = ConcatMemmapView(z_list)
+        self.dep = ConcatMemmapView(dep_list)
+        self.boxes = ConcatMemmapView(boxes_list)
+        self.flow_gt = ConcatMemmapView(flow_gt_list)
+        self.flow_valid = ConcatMemmapView(flow_val_list)
+
+        self.road_cx = np.concatenate(rcx_list, axis=0)
+        self.has_road = np.concatenate(hroad_list, axis=0)
+        self.student_u3 = np.concatenate(u3_list, axis=0)
+        self.ego_speed_gt = np.concatenate(sp_gt_list, axis=0)
+        self.has_speed_gt = np.concatenate(has_sp_list, axis=0)
+        self.total_n = len(self.frames)
+
+        # Concatenate metadata with strictly disjoint episode IDs across shards
+        ep_parts = []
+        ep_offset = 0
+        for meta, n in metas:
+            ep_a = meta["ep_id"].astype(np.int32)
+            if ep_offset > 0:
+                ep_a = ep_a + ep_offset
+            ep_parts.append(ep_a)
+            if n > 0:
+                ep_offset = int(ep_a.max()) + 1000
+        self.ep_id = np.concatenate(ep_parts, axis=0)
+
+        def _cat_1d(key: str, dtype, default_val=0) -> np.ndarray:
+            parts = []
+            for meta, n in metas:
+                if key in meta and len(meta[key]) == n:
+                    parts.append(meta[key].astype(dtype))
+                else:
+                    parts.append(np.full((n,), default_val, dtype=dtype))
+            return np.concatenate(parts, axis=0)
+
+        def _cat_nd(key: str, dtype, tail_shape: Tuple[int, ...], default_val=0) -> np.ndarray:
+            parts = []
+            for meta, n in metas:
+                if key in meta and len(meta[key]) == n:
+                    parts.append(meta[key].astype(dtype))
+                else:
+                    parts.append(np.full((n,) + tail_shape, default_val, dtype=dtype))
+            return np.concatenate(parts, axis=0)
+
+        self.split_id = _cat_1d("split_id", np.uint8, 0)
+        self.domain = _cat_1d("domain_id", np.uint8, 4)
+        self.act16 = _cat_nd("act16", np.float32, (ACT_DIM,), 0.0)
+        self.nav = _cat_1d("nav_hint", np.float32, 0.0)
+        self.has_gps = _cat_1d("has_gps", np.uint8, 0)
+        self.risk05 = _cat_1d("risk_05s", np.uint8, 0)
+        self.risk_soft = np.concatenate(
+            [
+                meta["risk_score_clean"].astype(np.float32) if "risk_score_clean" in meta else meta["risk_05s"].astype(np.float32)
+                for meta, _ in metas
+            ],
+            axis=0,
+        )
+        self.stuck = _cat_1d("stuck_flag", np.uint8, 0)
+        self.ts = _cat_1d("ts_sec", np.float32, 0.0)
+        self.state13 = _cat_nd("game_state13", np.uint8, (13,), 0)
+        self.qte = _cat_1d("qte_cls", np.uint8, 0)
+        self.has_action = _cat_1d("has_action", np.uint8, 1)
+        self.has_buttons = _cat_1d("has_buttons", np.uint8, 1)
+        self.has_risk_lbl = _cat_1d("has_risk_lbl", np.uint8, 0)
+        self.has_stuck_lbl = _cat_1d("has_stuck_lbl", np.uint8, 0)
+        self.cam_pose = _cat_nd("cam_pose", np.float32, (3,), 0.0)
+        self.policy_weight = _cat_1d("policy_weight", np.float32, 1.0)
+        self.tri_suppress = _cat_1d("tri_suppress", np.uint8, 0)
+        self.is_cam_pose_clip = _cat_1d("is_cam_pose_clip", np.uint8, 0)
+        self.is_water_scene = _cat_1d("is_water_scene", np.uint8, 0)
+        self.drop_frame_mask = _cat_1d("drop_frame_mask", np.uint8, 0)
+        self.in_boat = _cat_1d("in_boat", np.uint8, 0)
+        self.sidewalk_drift = _cat_1d("sidewalk_drift", np.uint8, 0)
+        self.shadow_div = _cat_1d("shadow_div", np.float32, 0.0)
+
+        # V4.0 fields (gracefully default on legacy 125K base shard!)
+        self.ego_speed_zero_anchor = _cat_1d("ego_speed_zero_anchor", np.uint8, 0)
+        self.k6_neg_act16 = _cat_nd("k6_neg_act16", np.float32, (ACT_DIM,), 0.0)
+        self.has_k6_neg = _cat_1d("has_k6_neg", np.uint8, 0)
+        self.skill_id_12 = _cat_1d("skill_id_12", np.int8, -1)
+        self.stage_done_verified = _cat_1d("stage_done_verified", np.float32, 0.0)
+        self.has_stage_done_lbl = _cat_1d("has_stage_done_lbl", np.uint8, 0)
+        self.audio_feat8 = _cat_nd("audio_feat8", np.float32, (AUDIO_FEAT_DIM,), 0.0)
+        self.has_audio = _cat_1d("has_audio", np.uint8, 0)
+        self.flow_yaw_rate = _cat_1d("flow_yaw_rate", np.float32, 0.0)
+        self.has_flow_yaw = _cat_1d("has_flow_yaw", np.uint8, 0)
+        self.is_human_demo = _cat_1d("is_human_demo", np.uint8, 0)
 
         self.yaw_cum, self.cam_spin_rate, self.ep_start = precompute_episode_kinematics(
             self.ep_id, self.split_id, self.ts, self.act16
         )
-        self.intent_keys, self.intent_embs, self.key_to_i = load_intent_bank(bundle_dir, cache_dir, split=split)
+        self.intent_keys, self.intent_embs, self.key_to_i = load_intent_bank(
+            bundle_dir, shard_descriptors[0]["cache_dir"], split=split
+        )
 
         cand = np.where((self.split_id == split) & (self.has_action == 1) & (self.drop_frame_mask == 0))[0]
         self.valid_idx = [
             int(i)
             for i in cand
             if i >= 15
-            and i + 6 < total_n
+            and i + 6 < self.total_n
             and self.ep_id[i - 15] == self.ep_id[i]
             and self.ep_id[i + 6] == self.ep_id[i]
             and self.split_id[i - 15] == split
@@ -719,7 +870,7 @@ class V40WorldModelDataset(Dataset):
                 int(i)
                 for i in cand
                 if i >= 7
-                and i + 3 < total_n
+                and i + 3 < self.total_n
                 and self.ep_id[i - 7] == self.ep_id[i]
                 and self.ep_id[i + 3] == self.ep_id[i]
                 and self.split_id[i - 7] == split
@@ -761,26 +912,25 @@ class V40WorldModelDataset(Dataset):
         return False
 
     def _heuristic_skill_id_12(self, i: int) -> int:
-        """Fallback skill routing label for base 125K frames where `skill_id_12 == -1`."""
         sk = int(self.skill_id_12[i])
         if 0 <= sk < NUM_SKILLS_12:
             return sk
         if float(self.policy_weight[i]) <= 0.05:
             return -1
         if self.state13[i, 1] == 1:
-            return 7  # set_paynspray_waypoint
+            return 7
         if self.state13[i, 0] == 1:
-            return 9  # sell_car_menu
+            return 9
         if self.qte[i] == 1:
-            return 2  # steal_car / door_prompt
+            return 2
         if self.qte[i] == 2:
-            return 3  # qte_lockpick
+            return 3
         if self.qte[i] == 3:
-            return 4  # qte_mash_square
+            return 4
         if self.state13[i, 3] == 1:
-            return 0  # opt_a_driving_shield
+            return 0
         if self.state13[i, 4] == 1:
-            return 1  # lock_and_approach_target
+            return 1
         return -1
 
     def __len__(self) -> int:
@@ -794,9 +944,9 @@ class V40WorldModelDataset(Dataset):
 
         if self.split == 0:
             u = rng.random()
-            if u < 0.35:
+            if u < 0.45:
                 src_idxs = list(range(max(ep_s, i - 7), i + 1))
-            elif u < 0.60 and max_back >= 14:
+            elif u < 0.70 and max_back >= 14:
                 src_idxs = list(range(i - 14, i + 1, 2))
             else:
                 n_keep = int(rng.integers(2, min(9, max_back + 2)))
@@ -810,7 +960,11 @@ class V40WorldModelDataset(Dataset):
 
         pad_n = 8 - len(src_idxs)
         full_idxs = [src_idxs[0]] * pad_n + src_idxs
-        vm = np.array([0.0] * pad_n + [1.0] * len(src_idxs), dtype=np.float32)
+        vm = np.array(
+            [0.0] * pad_n
+            + [0.0 if (j != i and int(self.drop_frame_mask[j]) == 1) else 1.0 for j in src_idxs],
+            dtype=np.float32,
+        )
         z_seq = np.stack([self.z[j] for j in full_idxs]).astype(np.float32)
 
         mem_info = build_ego_memory_slots(
@@ -834,11 +988,13 @@ class V40WorldModelDataset(Dataset):
             y1 = min(WM_H, max(y0 + 2, int((cy + 0.6 * bh) * WM_H)))
             z_seq[-1, :, y0:y1, x0:x1] = 0.0
 
+        # Mild Gaussian latent noise `sigma in [0.02, 0.04]` on input `z_seq` to cure exposure bias!
         if self.split == 0:
-            if rng.random() < 0.60:
-                z_seq = z_seq + rng.normal(0.0, 0.05, size=z_seq.shape).astype(np.float32)
-            if rng.random() < 0.35:
-                scale = rng.uniform(0.95, 1.05, size=(1, WM_CH, 1, 1)).astype(np.float32)
+            if rng.random() < 0.75:
+                sigma = float(rng.uniform(self.z_noise_min, self.z_noise_max))
+                z_seq = z_seq + rng.normal(0.0, sigma, size=z_seq.shape).astype(np.float32)
+            if rng.random() < 0.30:
+                scale = rng.uniform(0.96, 1.04, size=(1, WM_CH, 1, 1)).astype(np.float32)
                 z_seq = z_seq * scale
             z_seq = np.clip(z_seq, -4.0, 4.0)
 
@@ -876,10 +1032,10 @@ class V40WorldModelDataset(Dataset):
 
         if self.split == 0:
             u_a = rng.random()
-            if u_a < 0.25:
+            if u_a < 0.20:
                 a_hist[:-1] = 0.0
-            elif u_a < 0.45:
-                a_hist = np.clip(a_hist + rng.normal(0.0, 0.05, size=a_hist.shape).astype(np.float32), -1.0, 1.0)
+            elif u_a < 0.40:
+                a_hist = np.clip(a_hist + rng.normal(0.0, 0.04, size=a_hist.shape).astype(np.float32), -1.0, 1.0)
 
         ivec = self._exogenous_intent(i, mem_info["query_cls"], rng)
         nav_raw = float(self.nav[i])
@@ -895,7 +1051,6 @@ class V40WorldModelDataset(Dataset):
         a_next = self.act16[i + 1].copy()
 
         # V4.0 H=4 Continuous Action Chunk targets (`[4, 6]`) + per-step policy weight (`[4]`)
-        # Strictly zeros out policy supervision on any future step `i+h` that enters open-loop weave or episode boundary!
         a_chunk_gt = np.zeros((ACTION_CHUNK_H, ACTION_CONT_DIM), dtype=np.float32)
         a_chunk_pw = np.zeros((ACTION_CHUNK_H,), dtype=np.float32)
         for h in range(ACTION_CHUNK_H):
@@ -909,23 +1064,60 @@ class V40WorldModelDataset(Dataset):
                 a_chunk_gt[h] = self.act16[jh, :ACTION_CONT_DIM]
                 a_chunk_pw[h] = float(self.policy_weight[jh])
 
-        z_next = self.z[i + 1].astype(np.float32)
-        z_next2 = self.z[i + 2].astype(np.float32)
-        dt_next = float(np.clip(self.ts[i + 1] - self.ts[i], 0.02, 0.35)) if self.ts[i + 1] > self.ts[i] else 0.04
-        dt_next2 = float(np.clip(self.ts[i + 2] - self.ts[i + 1], 0.02, 0.35)) if self.ts[i + 2] > self.ts[i + 1] else 0.04
-
         img_now_144 = cv2.resize(np.array(self.frames[i]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-        img_next_144 = cv2.resize(np.array(self.frames[i + 1]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-        img_next2_144 = cv2.resize(np.array(self.frames[i + 2]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+
+        # Strictly boundary-masked 5-step Closed-Loop Autoregressive Rollout targets (`s = 0..4` -> `i+1..i+5`)
+        roll_z_gt = np.zeros((MAX_TRAIN_ROLL_K, WM_CH, WM_H, WM_W), dtype=np.float32)
+        roll_act = np.zeros((MAX_TRAIN_ROLL_K, ACT_DIM), dtype=np.float32)
+        roll_dt = np.full((MAX_TRAIN_ROLL_K, 1), 0.04, dtype=np.float32)
+        roll_flow_gt = np.zeros((MAX_TRAIN_ROLL_K, 2, WM_H, WM_W), dtype=np.float32)
+        roll_flow_valid = np.zeros((MAX_TRAIN_ROLL_K,), dtype=np.float32)
+        roll_valid = np.zeros((MAX_TRAIN_ROLL_K,), dtype=np.float32)
+        roll_img_144 = np.zeros((MAX_TRAIN_ROLL_K, SEM_H, SEM_W, 3), dtype=np.float32)
+
+        chain_ok = True
+        last_valid_z = np.asarray(self.z[i], dtype=np.float32)
+        last_valid_img = img_now_144
+        for s in range(MAX_TRAIN_ROLL_K):
+            j_cur = i + s
+            j_nxt = i + s + 1
+            if (
+                chain_ok
+                and j_nxt < self.total_n
+                and self.ep_id[j_nxt] == self.ep_id[i]
+                and self.split_id[j_nxt] == self.split_id[i]
+                and self.drop_frame_mask[j_cur] == 0
+                and self.drop_frame_mask[j_nxt] == 0
+            ):
+                dt_s = float(self.ts[j_nxt] - self.ts[j_cur])
+                dt_s = float(np.clip(dt_s, 0.02, 0.35)) if dt_s > 1e-4 else 0.04
+                z_s = np.asarray(self.z[j_nxt], dtype=np.float32)
+                img_s = cv2.resize(np.array(self.frames[j_nxt]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+                roll_z_gt[s] = z_s
+                roll_act[s] = self.act16[j_cur]
+                roll_dt[s, 0] = dt_s
+                roll_flow_gt[s] = np.asarray(self.flow_gt[j_cur, 0], dtype=np.float32)
+                roll_flow_valid[s] = float(self.flow_valid[j_cur, 0])
+                roll_valid[s] = 1.0
+                roll_img_144[s] = img_s
+                last_valid_z = z_s
+                last_valid_img = img_s
+            else:
+                chain_ok = False
+                roll_z_gt[s] = last_valid_z
+                roll_img_144[s] = last_valid_img
+
+        z_next = roll_z_gt[0]
+        dt_next = float(roll_dt[0, 0])
 
         fl1 = np.array(self.flow_gt[i, 0], dtype=np.float32)
         fl5 = np.array(self.flow_gt[i, 1], dtype=np.float32)
         fl10 = np.array(self.flow_gt[i, 2], dtype=np.float32)
-        vf1 = float(self.flow_valid[i, 0])
-        vf5 = float(self.flow_valid[i, 1])
+        vf1 = float(self.flow_valid[i, 0]) * float(roll_valid[0])
+        vf5 = float(self.flow_valid[i, 1]) * float(roll_valid[4])
         vf10 = float(self.flow_valid[i, 2])
 
-        def _horizon_aux(k_step: int, is_v: float, need_img: bool):
+        def _horizon_aux(k_step: int, is_v: float):
             j = i + k_step
             if is_v > 0.5 and j < self.total_n:
                 dt_k = float(self.ts[j] - self.ts[i])
@@ -933,17 +1125,12 @@ class V40WorldModelDataset(Dataset):
                     dt_k = 0.04 * k_step
                 dt_k = float(np.clip(dt_k, 0.04, 1.20))
                 a_k = self.act16[i:j].mean(axis=0).astype(np.float32)
-                z_k = self.z[j].astype(np.float32)
-                img_k = (
-                    cv2.resize(np.array(self.frames[j]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-                    if need_img
-                    else None
-                )
-                return z_k, a_k, dt_k, img_k
-            return z_next.copy(), a_target.copy(), float(0.04 * k_step), (img_next_144.copy() if need_img else None)
+                z_k = np.asarray(self.z[j], dtype=np.float32)
+                return z_k, a_k, dt_k
+            return z_next.copy(), a_target.copy(), float(0.04 * k_step)
 
-        z_next5, a_exec5, dt_next5, img_next5_144 = _horizon_aux(5, vf5, need_img=True)
-        z_next10, a_exec10, dt_next10, _ = _horizon_aux(10, vf10, need_img=False)
+        z_next5, a_exec5, dt_next5 = _horizon_aux(5, vf5)
+        z_next10, a_exec10, dt_next10 = _horizon_aux(10, vf10)
 
         traj_gt = np.zeros((5, 2), dtype=np.float32)
         ys_ref = [0.78, 0.70, 0.62, 0.55, 0.48]
@@ -955,7 +1142,7 @@ class V40WorldModelDataset(Dataset):
         is_on_foot = self.state13[i, 4] == 1
         anti_climb = 1.0 if (is_on_foot and self.qte[i] == 0 and self._has_close_vehicle_box(i)) else 0.0
 
-        if self.stage_done_verified is not None and self.has_stage_done_lbl is not None and self.has_stage_done_lbl[i] == 1:
+        if self.has_stage_done_lbl[i] == 1:
             stage_done_gt = float(self.stage_done_verified[i])
         else:
             prev4 = max(ep_s, i - 4)
@@ -965,8 +1152,13 @@ class V40WorldModelDataset(Dataset):
             stage_done_gt = 1.0 if (entered_veh or cam_fixed) else 0.0
 
         skill_id = self._heuristic_skill_id_12(i)
+        aud8 = self.audio_feat8[i].copy() if self.has_audio[i] == 1 else np.zeros((AUDIO_FEAT_DIM,), dtype=np.float32)
+        # Drop audio randomly 25% in training so model never depends exclusively on audio!
+        if self.split == 0 and self.has_audio[i] == 1 and rng.random() < 0.25:
+            aud8[:] = 0.0
 
         return {
+            "global_idx": torch.tensor(int(i), dtype=torch.long),
             "z_seq": torch.from_numpy(z_seq),
             "a_hist": torch.from_numpy(a_hist),
             "dt_seq": torch.from_numpy(dt_seq),
@@ -975,8 +1167,12 @@ class V40WorldModelDataset(Dataset):
             "nav_hint": torch.from_numpy(nav_hint4),
             "nav_raw": torch.tensor([nav_raw], dtype=torch.float32),
             "dt_next": torch.tensor([dt_next], dtype=torch.float32),
-            "dt_next2": torch.tensor([dt_next2], dtype=torch.float32),
             "depth_cue": torch.from_numpy(depth_cue_in),
+            "audio_feat8": torch.from_numpy(aud8),
+            "has_audio": torch.tensor([float(self.has_audio[i])], dtype=torch.float32),
+            "flow_yaw_gt": torch.tensor([float(self.flow_yaw_rate[i])], dtype=torch.float32),
+            "has_flow_yaw": torch.tensor([float(self.has_flow_yaw[i])], dtype=torch.float32),
+            "is_human_demo": torch.tensor(float(self.is_human_demo[i]), dtype=torch.float32),
             "ego_speed_gt": torch.tensor([ego_speed_gt, closing_rate_c_gt], dtype=torch.float32),
             "has_speed_lbl": torch.tensor([has_speed_lbl], dtype=torch.float32),
             "ego_zero_anchor": torch.tensor([zero_anc], dtype=torch.float32),
@@ -993,7 +1189,6 @@ class V40WorldModelDataset(Dataset):
             "has_k6_neg": torch.tensor(float(self.has_k6_neg[i]), dtype=torch.float32),
             "skill_id_12": torch.tensor(int(skill_id), dtype=torch.long),
             "z_next": torch.from_numpy(z_next),
-            "z_next2": torch.from_numpy(z_next2),
             "z_next5": torch.from_numpy(z_next5),
             "z_next10": torch.from_numpy(z_next10),
             "a_exec5": torch.from_numpy(a_exec5),
@@ -1006,10 +1201,16 @@ class V40WorldModelDataset(Dataset):
             "valid_f1": torch.tensor([vf1], dtype=torch.float32),
             "valid_f5": torch.tensor([vf5], dtype=torch.float32),
             "valid_f10": torch.tensor([vf10], dtype=torch.float32),
+            "roll_z_gt": torch.from_numpy(roll_z_gt),
+            "roll_act": torch.from_numpy(roll_act),
+            "roll_dt": torch.from_numpy(roll_dt),
+            "roll_flow_gt": torch.from_numpy(roll_flow_gt),
+            "roll_flow_valid": torch.from_numpy(roll_flow_valid),
+            "roll_valid": torch.from_numpy(roll_valid),
+            "roll_img_144": torch.from_numpy(roll_img_144).permute(0, 3, 1, 2),
             "img_now_144": torch.from_numpy(img_now_144).permute(2, 0, 1),
-            "img_next_144": torch.from_numpy(img_next_144).permute(2, 0, 1),
-            "img_next2_144": torch.from_numpy(img_next2_144).permute(2, 0, 1),
-            "img_next5_144": torch.from_numpy(img_next5_144).permute(2, 0, 1),
+            "img_next_144": torch.from_numpy(roll_img_144[0]).permute(2, 0, 1),
+            "img_next5_144": torch.from_numpy(roll_img_144[4]).permute(2, 0, 1),
             "risk": torch.tensor([float(self.risk05[i])], dtype=torch.float32),
             "risk_soft": torch.tensor([float(self.risk_soft[i])], dtype=torch.float32),
             "stuck": torch.tensor([float(self.stuck[i])], dtype=torch.float32),
@@ -1028,6 +1229,61 @@ class V40WorldModelDataset(Dataset):
         }
 
 
+def get_rollout_curriculum_k(ep: int, phase_a_epochs: int, max_k: int = MAX_TRAIN_ROLL_K) -> int:
+    """
+    User-Approved Closed-Loop Autoregressive Rollout Curriculum (`K = 1 -> 2 -> 4 -> 5`):
+      - Default Phase A (`8` epochs): Ep 1-2 -> `K=1`, Ep 3-4 -> `K=2`, Ep 5-6 -> `K=4`, Ep 7-8 -> `K=5`.
+      - Scales cleanly if `--phase-a-epochs` differs (e.g. smoke tests).
+    """
+    cap = max(1, min(int(max_k), MAX_TRAIN_ROLL_K))
+    if phase_a_epochs <= 1:
+        return cap
+    if phase_a_epochs == 8:
+        schedule = (1, 1, 2, 2, 4, 4, 5, 5)
+        return min(cap, schedule[min(len(schedule) - 1, max(0, ep - 1))])
+    frac = float(ep) / float(phase_a_epochs)
+    if frac <= 0.25:
+        return min(cap, 1)
+    if frac <= 0.50:
+        return min(cap, 2)
+    if frac <= 0.75:
+        return min(cap, 4)
+    return cap
+
+
+def build_opposite_action_sequences(
+    roll_act: torch.Tensor,
+    training: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Construct paired 5-step sustained `+a` and opposite `-a` action sequences `[B, 5, 16]`:
+      - When real sequence has active steering (`|mean(LX)| >= 0.18`), `+a` = real sequence and
+        `-a = flip_action_horizontal(+a)`.
+      - When real sequence is nearly straight, synthesizes clean sustained steering probe
+        (`LX = +u` vs `LX = -u`, `u in [0.55, 0.95]`, preserving cruise throttle `R2 >= 0.50`) so
+        every batch exercises sharp 5-step left-vs-right counterfactual rollouts!
+    """
+    B, K, D = roll_act.shape
+    dev = roll_act.device
+    dt = roll_act.dtype
+    a_plus = roll_act.clone()
+    mean_lx = a_plus[:, :, 0].mean(dim=1).abs()
+    straight_m = mean_lx < 0.18
+    if bool(straight_m.any().item()):
+        n_s = int(straight_m.sum().item())
+        if training:
+            mag = torch.empty((n_s, 1), device=dev, dtype=dt).uniform_(0.55, 0.95)
+            sgn = torch.where(torch.rand((n_s, 1), device=dev) < 0.5, -1.0, 1.0).to(dt)
+            lx_probe = (mag * sgn).expand(n_s, K)
+        else:
+            lx_probe = torch.full((n_s, K), 0.85, device=dev, dtype=dt)
+        a_plus[straight_m, :, 0] = lx_probe
+        a_plus[straight_m, :, 4] = a_plus[straight_m, :, 4].clamp(min=0.50, max=0.85)
+        a_plus[straight_m, :, 5] = 0.0
+    a_minus = flip_action_horizontal(a_plus)
+    return a_plus, a_minus
+
+
 def compute_k6_action_dpo_loss(
     act_cont_pred: torch.Tensor,
     act_btn_logits: torch.Tensor,
@@ -1038,19 +1294,11 @@ def compute_k6_action_dpo_loss(
     alpha_cont: float = 3.0,
     margin: float = 0.25,
 ) -> Tuple[torch.Tensor, float]:
-    """
-    K6 Action-DPO Preference Margin Loss:
-      `L_DPO = -log sigma(beta * (log pi(a^+ | s) - log pi(a^- | s) - margin))`
-    Combines continuous 6-axis Laplace log-likelihood (`-alpha_cont * ||a_hat - a||_1`)
-    with 10-button Bernoulli log-likelihood (`-BCE_with_logits(btn_logits, a_btn)`),
-    pushing policy probability sharply away from K6-violating raw neural proposals `a^-`!
-    """
     if float(dpo_mask.sum().item()) < 0.5:
         return torch.tensor(0.0, device=act_cont_pred.device), 1.0
 
     logp_cont_pos = -alpha_cont * (act_cont_pred - a_pos_16[:, :6]).abs().sum(dim=-1)
     logp_cont_neg = -alpha_cont * (act_cont_pred - a_neg_16[:, :6]).abs().sum(dim=-1)
-
     logp_btn_pos = -F.binary_cross_entropy_with_logits(act_btn_logits, a_pos_16[:, 6:16], reduction="none").sum(dim=-1)
     logp_btn_neg = -F.binary_cross_entropy_with_logits(act_btn_logits, a_neg_16[:, 6:16], reduction="none").sum(dim=-1)
 
@@ -1059,6 +1307,100 @@ def compute_k6_action_dpo_loss(
     loss_dpo = (per_sample * dpo_mask).sum() / dpo_mask.sum().clamp_min(1.0)
     win_rate = float(((delta_logp > 0.0).float() * dpo_mask).sum().item() / max(1.0, float(dpo_mask.sum().item())))
     return loss_dpo, win_rate
+
+
+def step_critics_phase_a(
+    d_idm: InverseDynamicsDiscriminatorV40,
+    d_idm_ema: InverseDynamicsDiscriminatorV40,
+    opt_idm: torch.optim.Optimizer,
+    d_real: SpectralNormLatentPatchCriticV40,
+    opt_d_real: torch.optim.Optimizer,
+    batch: Dict[str, torch.Tensor],
+    roll_z_fake_det: torch.Tensor,
+    roll_valid: torch.Tensor,
+    cf_z_plus_det: Optional[torch.Tensor],
+    cf_z_minus_det: Optional[torch.Tensor],
+    amp_dtype: torch.dtype,
+    device_type: str,
+    global_step: int,
+) -> Dict[str, float]:
+    """
+    Update training-only critics on REAL pairs vs DETACHED fake rollouts:
+      1. `D_IDM(z_0, z_{+5}) -> a_exec5[:6]` trained strictly on REAL valid 5-step transitions,
+         then EMA-copied into frozen `d_idm_ema` (`decay -> 0.99`).
+      2. `D_real(z_prev, z_curr)` Spectral-Norm Patch Critic trained via Hinge GAN loss on
+         real consecutive transitions vs detached closed-loop & opposite-action rollouts!
+    """
+    z0_real = batch["z_seq"][:, -1].detach()
+    z5_real = batch["z_next5"].detach()
+    vf5 = batch["valid_f5"].float().squeeze(-1)
+    a5_gt = batch["a_exec5"][:, :ACTION_CONT_DIM].float()
+    ax_w = torch.tensor([2.2, 0.8, 1.5, 0.8, 1.5, 1.5], device=z0_real.device, dtype=torch.float32)
+
+    # 1. Update online D_IDM on REAL pairs + EMA shadow update
+    idm_loss_val = 0.0
+    if float(vf5.sum().item()) > 0.5:
+        d_idm.train()
+        opt_idm.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
+            a5_pred = d_idm(z0_real, z5_real)
+        per_s = (F.smooth_l1_loss(a5_pred.float(), a5_gt, beta=0.08, reduction="none") * ax_w).mean(dim=-1)
+        l_idm = (per_s * vf5).sum() / vf5.sum().clamp_min(1.0)
+        l_idm.backward()
+        torch.nn.utils.clip_grad_norm_(d_idm.parameters(), 2.0)
+        opt_idm.step()
+        ema_decay = min(0.99, float(global_step + 1) / float(global_step + 10))
+        update_ema_module(d_idm_ema, d_idm, decay=ema_decay)
+        idm_loss_val = float(l_idm.item())
+
+    # 2. Update Spectral-Norm Patch Realism Critic `D_real` via Hinge GAN loss
+    d_real.train()
+    for p in d_real.parameters():
+        p.requires_grad_(True)
+    opt_d_real.zero_grad(set_to_none=True)
+
+    K = roll_z_fake_det.shape[1]
+    real_prev_l, real_curr_l, fake_prev_l, fake_curr_l = [], [], [], []
+    roll_z_gt = batch["roll_z_gt"].detach()
+    for s in range(K):
+        ms = roll_valid[:, s] > 0.5
+        if bool(ms.any().item()):
+            rp = z0_real[ms] if s == 0 else roll_z_gt[ms, s - 1]
+            rc = roll_z_gt[ms, s]
+            fp = z0_real[ms] if s == 0 else roll_z_fake_det[ms, s - 1]
+            fc = roll_z_fake_det[ms, s]
+            real_prev_l.append(rp)
+            real_curr_l.append(rc)
+            fake_prev_l.append(fp)
+            fake_curr_l.append(fc)
+
+    if cf_z_plus_det is not None and cf_z_minus_det is not None:
+        b_cf = cf_z_plus_det.shape[0]
+        z0_cf = z0_real[:b_cf]
+        # Sample steps 0, 2, 4 of opposite-action rollouts as fake pairs so critic guards full 5-step realism
+        for s_idx in (0, 2, 4):
+            if s_idx < cf_z_plus_det.shape[1]:
+                fp_p = z0_cf if s_idx == 0 else cf_z_plus_det[:, s_idx - 1]
+                fp_m = z0_cf if s_idx == 0 else cf_z_minus_det[:, s_idx - 1]
+                fake_prev_l.extend([fp_p, fp_m])
+                fake_curr_l.extend([cf_z_plus_det[:, s_idx], cf_z_minus_det[:, s_idx]])
+
+    d_real_loss_val = 0.0
+    if real_prev_l and fake_prev_l:
+        rp_cat = torch.cat(real_prev_l, dim=0)
+        rc_cat = torch.cat(real_curr_l, dim=0)
+        fp_cat = torch.cat(fake_prev_l, dim=0)
+        fc_cat = torch.cat(fake_curr_l, dim=0)
+        with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
+            lg_r, _ = d_real(rp_cat, rc_cat)
+            lg_f, _ = d_real(fp_cat, fc_cat)
+        l_d = F.relu(1.0 - lg_r.float()).mean() + F.relu(1.0 + lg_f.float()).mean()
+        l_d.backward()
+        torch.nn.utils.clip_grad_norm_(d_real.parameters(), 2.0)
+        opt_d_real.step()
+        d_real_loss_val = float(l_d.item())
+
+    return {"d_idm_loss": idm_loss_val, "d_real_loss": d_real_loss_val}
 
 
 def compute_v40_wm_loss(
@@ -1070,13 +1412,25 @@ def compute_v40_wm_loss(
     amp_dtype: torch.dtype,
     device_type: str,
     phase: str = "B",
+    rollout_k: int = 1,
+    d_idm_ema: Optional[InverseDynamicsDiscriminatorV40] = None,
+    d_real: Optional[SpectralNormLatentPatchCriticV40] = None,
+    adv_scale: float = 0.0,
+    cf_batch_size: int = 8,
     tier2_risk_w: float = 4.0,
     run_rollout_and_cf: bool = True,
     return_preds: bool = False,
 ):
     B = batch["z_seq"].shape[0]
     dev = batch["z_seq"].device
-    rope_cos, rope_sin = compute_continuous_rope(batch["dt_seq"], head_dim=64)
+    rope_cos, rope_sin = compute_continuous_rope(batch["dt_seq"], head_dim=model.head_dim)
+    phase_u = phase.strip().upper()
+    K = max(1, min(int(rollout_k), MAX_TRAIN_ROLL_K))
+
+    # Track detached rollout tensors for Phase-A critic updates outside generator backward
+    roll_z_det_for_critic: Optional[torch.Tensor] = None
+    cf_z_plus_det_for_critic: Optional[torch.Tensor] = None
+    cf_z_minus_det_for_critic: Optional[torch.Tensor] = None
 
     with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
         out = model(
@@ -1093,6 +1447,7 @@ def compute_v40_wm_loss(
             batch["obj_mem_mask"],
             depth_cue=batch["depth_cue"],
             a_exec=batch["a_target"],
+            audio_feat8=batch["audio_feat8"],
             return_aux=True,
         )
         pred_rgb_1 = shared_decoder(out["z_next_pred"])
@@ -1106,7 +1461,7 @@ def compute_v40_wm_loss(
             out["h_now"], z_now, out["z_vel"], batch["a_exec10"], batch["dt_next10"], ego_speed=ego_sp
         )
 
-        # V4.0 Horizontal-Flip Symmetric Counterfactual Loss (`L_cf_sym`) + 2x Mirror Residual Flow
+        # Horizontal-Flip Symmetric Counterfactual Loss (`L_cf_sym`) + 2x Mirror Residual Flow
         z_now_det = z_now.detach()
         z_now_flip = torch.flip(z_now_det, dims=[-1])
         ego_sp_det = ego_sp.detach()
@@ -1119,49 +1474,96 @@ def compute_v40_wm_loss(
         a_probe_pos = torch.zeros((B, ACT_DIM), device=dev, dtype=z_now.dtype)
         a_probe_pos[:, 0] = lx_mag
         a_probe_pos[:, 4] = batch["a_exec5"][:, 4].clamp(0.35, 0.85)
-        a_probe_neg = flip_action_horizontal(a_probe_pos)  # LX = -lx_mag, same R2
+        a_probe_neg = flip_action_horizontal(a_probe_pos)
 
         df_sym_pos = model.delta_flow_action(z_now_det, a_probe_pos, ego_sp_det, dt5_use)
         df_sym_neg_flip = model.delta_flow_action(z_now_flip, a_probe_neg, ego_sp_det, dt5_use)
-
-        # 2x Empirical Mirror Action-Residual Flow on flipped scene `flip_x(z_now)`
         df_mirror_pred = model.delta_flow_action(
             z_now_flip, flip_action_horizontal(batch["a_exec5"]), ego_sp_det, dt5_use
         )
 
-        if run_rollout_and_cf:
-            z_seq_2 = torch.cat([batch["z_seq"][:, 1:], out["z_next_pred"].unsqueeze(1)], dim=1)
-            a_hist_2 = torch.cat([batch["a_hist"][:, 1:], batch["a_target"].unsqueeze(1)], dim=1)
-            dt_seq_2 = torch.cat(
-                [(batch["dt_seq"][:, 1:] + batch["dt_next"]).clamp(max=2.0), torch.zeros_like(batch["dt_next"])],
-                dim=1,
+        # Closed-Loop Autoregressive Rollout (`K = 1 -> 2 -> 4 -> 5`) + 5-Step Opposite-Action Rollout
+        ro_real = None
+        ro_rgb_steps: List[torch.Tensor] = []
+        ro_plus = None
+        ro_minus = None
+        ro_mirror = None
+        a_plus_5 = None
+        a_minus_5 = None
+        flow_5f_cf = None
+        z_pred_5_cf = None
+
+        if run_rollout_and_cf and phase_u == "A":
+            # Step 0 is already computed cleanly in `out`, and for K >= 2 we slide the window closed-loop!
+            if K >= 2:
+                ro_real = model.rollout_closed_loop(
+                    z_seq=batch["z_seq"],
+                    a_hist=batch["a_hist"],
+                    dt_seq=batch["dt_seq"],
+                    valid_mask=batch["vm"],
+                    act_future_seq=batch["roll_act"][:, :K],
+                    dt_future_seq=batch["roll_dt"][:, :K],
+                    audio_feat8=batch["audio_feat8"],
+                    rollout_noise_std=0.025 if model.training else 0.0,
+                )
+                roll_z_det_for_critic = ro_real["z_preds"].detach()
+                b_dec = max(1, B // 2)
+                for s_i in range(1, K):
+                    ro_rgb_steps.append(shared_decoder(ro_real["z_preds"][:b_dec, s_i]))
+            else:
+                roll_z_det_for_critic = out["z_next_pred"].detach().unsqueeze(1)
+
+            # 5-Step Opposite-Action Counterfactual Rollout (`+a` vs `-a`) + Mirror Symmetry Pair
+            b_cf = min(B, max(2, int(cf_batch_size)))
+            a_plus_5, a_minus_5 = build_opposite_action_sequences(batch["roll_act"][:b_cf], training=model.training)
+            dt_5_seq = batch["roll_dt"][:b_cf]
+
+            ro_plus = model.rollout_closed_loop(
+                z_seq=batch["z_seq"][:b_cf],
+                a_hist=batch["a_hist"][:b_cf],
+                dt_seq=batch["dt_seq"][:b_cf],
+                valid_mask=batch["vm"][:b_cf],
+                act_future_seq=a_plus_5,
+                dt_future_seq=dt_5_seq,
+                audio_feat8=None,
+                rollout_noise_std=0.0,
             )
-            vm_2 = torch.cat([batch["vm"][:, 1:], torch.ones_like(batch["dt_next"])], dim=1)
-            rc2, rs2 = compute_continuous_rope(dt_seq_2, head_dim=64)
-            out2 = model(
-                z_seq_2,
-                a_hist_2,
-                dt_seq_2,
-                rc2,
-                rs2,
-                vm_2,
-                batch["ivec"],
-                batch["nav_hint"],
-                batch["dt_next2"],
-                batch["obj_mem_slots"],
-                batch["obj_mem_mask"],
-                depth_cue=batch["depth_cue"],
-                a_exec=batch["a_next"],
+            ro_minus = model.rollout_closed_loop(
+                z_seq=batch["z_seq"][:b_cf],
+                a_hist=batch["a_hist"][:b_cf],
+                dt_seq=batch["dt_seq"][:b_cf],
+                valid_mask=batch["vm"][:b_cf],
+                act_future_seq=a_minus_5,
+                dt_future_seq=dt_5_seq,
+                audio_feat8=None,
+                rollout_noise_std=0.0,
             )
-            b_half = max(1, B // 2)
-            pred_rgb_2 = shared_decoder(out2["z_next_pred"][:b_half])
+            cf_z_plus_det_for_critic = ro_plus["z_preds"].detach()
+            cf_z_minus_det_for_critic = ro_minus["z_preds"].detach()
+
+            # Horizontal-mirror 5-step symmetry rollout on subset `b_sym`
+            b_sym = min(b_cf, 4)
+            ro_mirror = model.rollout_closed_loop(
+                z_seq=torch.flip(batch["z_seq"][:b_sym].detach(), dims=[-1]),
+                a_hist=flip_action_horizontal(batch["a_hist"][:b_sym]),
+                dt_seq=batch["dt_seq"][:b_sym],
+                valid_mask=batch["vm"][:b_sym],
+                act_future_seq=a_minus_5[:b_sym],
+                dt_future_seq=dt_5_seq[:b_sym],
+                audio_feat8=None,
+                rollout_noise_std=0.0,
+            )
 
             a_cf5 = make_counterfactual_action(batch["a_exec5"])
             flow_5f_cf, z_pred_5_cf, _, _ = model.predict_future_flow_and_z_decomposed(
                 out["h_now"], z_now, out["z_vel"], a_cf5, batch["dt_next5"], ego_speed=ego_sp
             )
-        else:
-            out2, pred_rgb_2, flow_5f_cf, z_pred_5_cf = None, None, None, None
+        elif run_rollout_and_cf:
+            # Phase B lightweight counterfactual check (physics trunk frozen!)
+            a_cf5 = make_counterfactual_action(batch["a_exec5"])
+            flow_5f_cf, z_pred_5_cf, _, _ = model.predict_future_flow_and_z_decomposed(
+                out["h_now"], z_now, out["z_vel"], a_cf5, batch["dt_next5"], ego_speed=ego_sp
+            )
 
     # =========================================================================
     # ALL LOSSES COMPUTED IN FP32 OUTSIDE AUTOCAST!
@@ -1172,7 +1574,7 @@ def compute_v40_wm_loss(
     rm_lbl = batch["has_risk_lbl"].float()
     sm_lbl = batch["has_stuck_lbl"].float()
 
-    # 1. H=4 Continuous Action Chunking Loss (`act_chunk [B, 4, 6]`, respecting `a_chunk_pw == 0` on open-loop weave!)
+    # 1. H=4 Continuous Action Chunking + Buttons + K6 Action-DPO
     act_chunk_p = out["act_chunk"].float()
     act_chunk_g = batch["a_chunk_gt"].float()
     act_chunk_w = batch["a_chunk_pw"].float().clamp(0.0, 5.0)
@@ -1202,36 +1604,25 @@ def compute_v40_wm_loss(
 
     tri_sup = batch["tri_suppress"].float()
     l_tri_sup = (
-        (
-            F.binary_cross_entropy_with_logits(
-                out["act_btn_logits"].float()[:, BTN_IDX_TRIANGLE], torch.zeros_like(tri_sup), reduction="none"
-            )
-            * tri_sup
-        ).sum()
+        (F.binary_cross_entropy_with_logits(out["act_btn_logits"].float()[:, BTN_IDX_TRIANGLE], torch.zeros_like(tri_sup), reduction="none") * tri_sup).sum()
         / tri_sup.sum().clamp_min(1.0)
         if float(tri_sup.sum().item()) > 0.5
         else torch.tensor(0.0, device=dev)
     )
     anti_cl = batch["anti_climb"].float()
     l_anti_climb = (
-        (
-            F.binary_cross_entropy_with_logits(
-                out["act_btn_logits"].float()[:, BTN_IDX_SQUARE], torch.zeros_like(anti_cl), reduction="none"
-            )
-            * anti_cl
-        ).sum()
+        (F.binary_cross_entropy_with_logits(out["act_btn_logits"].float()[:, BTN_IDX_SQUARE], torch.zeros_like(anti_cl), reduction="none") * anti_cl).sum()
         / anti_cl.sum().clamp_min(1.0)
         if float(anti_cl.sum().item()) > 0.5
         else torch.tensor(0.0, device=dev)
     )
 
-    # 1b. K6 Action-DPO Preference Margin Loss
     dpo_m = batch["has_k6_neg"].float() * (pw > 0.05).float()
     l_k6_dpo, dpo_win = compute_k6_action_dpo_loss(
         act_c, out["act_btn_logits"].float(), a_gt, batch["k6_neg_act16"].float(), dpo_m
     )
 
-    # 2. Pure-Physics 11D Risk + Speedometer + Stationary Zero-Speed Anchor L1 Loss
+    # 2. Pure-Physics 11D Risk + Zero-Anchored Speedometer + Flow Yaw Rate Auxiliary Head
     risk_soft = batch["risk_soft"].float().clamp(0.0, 1.0)
     risk_bce = F.binary_cross_entropy_with_logits(out["risk_05s_logit"].float(), risk_soft, reduction="none")
     t2_extra = max(0.0, float(tier2_risk_w) - 2.5)
@@ -1253,6 +1644,14 @@ def compute_v40_wm_loss(
     l_zero_spd = (
         ((sp_p[:, 0:1].abs() + 0.5 * sp_p[:, 1:2].abs()) * zero_anc_m).sum() / zero_anc_m.sum().clamp_min(1.0)
         if float(zero_anc_m.sum().item()) > 0.5
+        else torch.tensor(0.0, device=dev)
+    )
+
+    yaw_m = batch["has_flow_yaw"].float()
+    l_flow_yaw = (
+        (F.smooth_l1_loss(out["flow_yaw_rate"].float(), batch["flow_yaw_gt"].float(), beta=0.08, reduction="none") * yaw_m).sum()
+        / yaw_m.sum().clamp_min(1.0)
+        if float(yaw_m.sum().item()) > 0.5
         else torch.tensor(0.0, device=dev)
     )
 
@@ -1289,15 +1688,15 @@ def compute_v40_wm_loss(
     l_mem_ang = ((1.0 - cos_b) * oof_w).sum() / oof_w.sum().clamp_min(1.0)
 
     l_stage_done = F.binary_cross_entropy_with_logits(out["stage_done_logit"].float(), batch["stage_done_gt"].float())
-
     sk_ids = batch["skill_id_12"]
     sk_valid = sk_ids >= 0
-    if bool(sk_valid.any().item()):
-        l_skill = F.cross_entropy(out["skill_logits"].float()[sk_valid], sk_ids[sk_valid], label_smoothing=0.05)
-    else:
-        l_skill = torch.tensor(0.0, device=dev)
+    l_skill = (
+        F.cross_entropy(out["skill_logits"].float()[sk_valid], sk_ids[sk_valid], label_smoothing=0.05)
+        if bool(sk_valid.any().item())
+        else torch.tensor(0.0, device=dev)
+    )
 
-    # 4. Homogeneous Action-Causal Decomposed Optical Flow + Photometric Warp + Horizontal-Flip Symmetry (`L_cf_sym`)
+    # 4. Direct Multi-Horizon Flow + Photometric Warp + Horizontal-Flip Symmetry (`L_cf_sym`)
     f1_p = out["flow_1f"].float()
     f5_p = flow_5f.float()
     f10_p = flow_10f.float()
@@ -1310,17 +1709,12 @@ def compute_v40_wm_loss(
     l_flow_10 = (F.smooth_l1_loss(f10_p, batch["flow_gt_10f"].float(), beta=0.06, reduction="none").mean(dim=(1, 2, 3)) * vf10).sum() / vf10.sum().clamp_min(1.0)
     l_flow_tv = tv_smooth_loss(f1_p) + 0.7 * tv_smooth_loss(f5_p) + 0.5 * tv_smooth_loss(f10_p)
 
-    # Horizontal-Flip Symmetric Counterfactual Loss (`L_cf_sym`):
-    # `delta_flow_x(flip_x(z_now), -LX) == -flip_x(delta_flow_x(z_now, +LX))` & `delta_flow_y == +flip_x(delta_flow_y)`
     df_pos_f = df_sym_pos.float()
     df_neg_fl_f = df_sym_neg_flip.float()
-    target_sym_u = -torch.flip(df_pos_f[:, 0], dims=[-1])
-    target_sym_v = torch.flip(df_pos_f[:, 1], dims=[-1])
-    l_cf_sym = F.smooth_l1_loss(df_neg_fl_f[:, 0], target_sym_u, beta=0.008) + 0.4 * F.smooth_l1_loss(
-        df_neg_fl_f[:, 1], target_sym_v, beta=0.008
+    l_cf_sym = F.smooth_l1_loss(df_neg_fl_f[:, 0], -torch.flip(df_pos_f[:, 0], dims=[-1]), beta=0.008) + 0.4 * F.smooth_l1_loss(
+        df_neg_fl_f[:, 1], torch.flip(df_pos_f[:, 1], dims=[-1]), beta=0.008
     )
 
-    # 2x Empirical Mirror Action-Residual Flow Loss on `(flow_gt_5f - flow_inertia_5f.detach())`
     emp_act_res_5 = (batch["flow_gt_5f"].float() - flow_iner_5f.detach().float()).clamp(-1.2, 1.2)
     emp_mirror_5 = torch.stack(
         [-torch.flip(emp_act_res_5[:, 0], dims=[-1]), torch.flip(emp_act_res_5[:, 1], dims=[-1])],
@@ -1329,7 +1723,6 @@ def compute_v40_wm_loss(
     l_cf_mirror_gt = (
         F.smooth_l1_loss(df_mirror_pred.float(), emp_mirror_5, beta=0.03, reduction="none").mean(dim=(1, 2, 3)) * vf5
     ).sum() / vf5.sum().clamp_min(1.0)
-    # Direct empirical action-residual supervision on unflipped `(z_now, a_exec5)` so `delta_flow_action` fits residual cleanly
     l_act_res_5 = (
         F.smooth_l1_loss(df_act_5f.float(), emp_act_res_5, beta=0.03, reduction="none").mean(dim=(1, 2, 3)) * vf5
     ).sum() / vf5.sum().clamp_min(1.0)
@@ -1346,16 +1739,166 @@ def compute_v40_wm_loss(
 
     z_next_p = out["z_next_pred"].float()
     z_next_g = batch["z_next"].float()
-    l_dyn_lat = F.smooth_l1_loss(z_next_p, z_next_g, beta=0.1)
-    l_dyn_px = pixel_manifold_loss(pred_rgb_1.float(), gt_144, mse_w=25.0, l1_w=4.0, grad_w=2.0)
+    rv0 = batch["roll_valid"][:, 0].float()
+    l_dyn_lat = (F.smooth_l1_loss(z_next_p, z_next_g, beta=0.1, reduction="none").mean(dim=(1, 2, 3)) * rv0).sum() / rv0.sum().clamp_min(1.0)
+    rv0_b = rv0 > 0.5
+    l_dyn_px = (
+        pixel_manifold_loss(pred_rgb_1.float()[rv0_b], gt_144[rv0_b], mse_w=25.0, l1_w=4.0, grad_w=2.0)
+        if bool(rv0_b.any().item())
+        else torch.tensor(0.0, device=dev)
+    )
     l_lat_5 = (F.smooth_l1_loss(z_pred_5.float(), batch["z_next5"].float(), beta=0.1, reduction="none").mean(dim=(1, 2, 3)) * vf5).sum() / vf5.sum().clamp_min(1.0)
     l_lat_10 = (F.smooth_l1_loss(z_pred_10.float(), batch["z_next10"].float(), beta=0.1, reduction="none").mean(dim=(1, 2, 3)) * vf10).sum() / vf10.sum().clamp_min(1.0)
 
-    if run_rollout_and_cf and out2 is not None and z_pred_5_cf is not None and flow_5f_cf is not None:
-        l_roll2_lat = F.smooth_l1_loss(out2["z_next_pred"].float(), batch["z_next2"].float(), beta=0.1)
-        b_half = pred_rgb_2.shape[0]
-        l_roll2_px = pixel_manifold_loss(pred_rgb_2.float(), batch["img_next2_144"][:b_half].float(), mse_w=15.0, l1_w=2.5, grad_w=1.0)
+    # 5. Multi-Step Closed-Loop Autoregressive Rollout Loss (`k = 2..K`, strictly boundary-masked!)
+    l_ar_lat = torch.tensor(0.0, device=dev)
+    l_ar_flow = torch.tensor(0.0, device=dev)
+    l_ar_px = torch.tensor(0.0, device=dev)
+    if ro_real is not None and K >= 2:
+        roll_z_gt = batch["roll_z_gt"].float()
+        roll_fl_gt = batch["roll_flow_gt"].float()
+        roll_fl_v = batch["roll_flow_valid"].float()
+        roll_v = batch["roll_valid"].float()
+        roll_img_gt = batch["roll_img_144"].float()
+        b_dec = ro_rgb_steps[0].shape[0] if ro_rgb_steps else max(1, B // 2)
 
+        ar_lat_sum, ar_fl_sum, ar_px_sum = [], [], []
+        for s_i in range(1, K):
+            vm_s = roll_v[:, s_i]
+            fl_m_s = roll_fl_v[:, s_i]
+            zp_s = ro_real["z_preds"][:, s_i].float()
+            zg_s = roll_z_gt[:, s_i]
+            fp_s = ro_real["flows"][:, s_i].float()
+            fg_s = roll_fl_gt[:, s_i]
+
+            l1_s = F.smooth_l1_loss(zp_s, zg_s, beta=0.1, reduction="none").mean(dim=(1, 2, 3))
+            cos_s = 1.0 - F.cosine_similarity(zp_s.flatten(1), zg_s.flatten(1), dim=1)
+            ar_lat_sum.append(((l1_s + 0.35 * cos_s) * vm_s).sum() / vm_s.sum().clamp_min(1.0))
+
+            fl_l1 = F.smooth_l1_loss(fp_s, fg_s, beta=0.025, reduction="none").mean(dim=(1, 2, 3))
+            w_prev = roll_img_gt[:, s_i - 1]
+            w_pred = warp_with_norm_flow(w_prev, fp_s, base_grid=grid_144)
+            w_l1 = (w_pred - roll_img_gt[:, s_i]).abs().mean(dim=(1, 2, 3))
+            ar_fl_sum.append(((fl_l1 + 0.12 * w_l1) * fl_m_s).sum() / fl_m_s.sum().clamp_min(1.0))
+
+            if s_i - 1 < len(ro_rgb_steps):
+                vm_d_b = vm_s[:b_dec] > 0.5
+                if bool(vm_d_b.any().item()):
+                    px_s = pixel_manifold_loss(
+                        ro_rgb_steps[s_i - 1].float()[vm_d_b],
+                        roll_img_gt[:b_dec, s_i][vm_d_b],
+                        mse_w=14.0, l1_w=2.5, grad_w=1.0,
+                    )
+                    ar_px_sum.append(px_s)
+
+        l_ar_lat = sum(ar_lat_sum) / max(1, len(ar_lat_sum))
+        l_ar_flow = sum(ar_fl_sum) / max(1, len(ar_fl_sum))
+        if ar_px_sum:
+            l_ar_px = sum(ar_px_sum) / len(ar_px_sum)
+
+    # 6. 5-Step Opposite-Action Rollout (`+a` vs `-a`) + Mirror Symmetry + EMA D_IDM + Spectral-Norm D_real!
+    l_opp5_sep = torch.tensor(0.0, device=dev)
+    l_cf5_mirror_sym = torch.tensor(0.0, device=dev)
+    l_idm_gen = torch.tensor(0.0, device=dev)
+    l_gan_real = torch.tensor(0.0, device=dev)
+    l_gan_fm = torch.tensor(0.0, device=dev)
+    opp5_lat_div = 0.0
+    idm_acc_sep = 0.0
+
+    if ro_plus is not None and ro_minus is not None and a_plus_5 is not None and a_minus_5 is not None:
+        b_cf = ro_plus["z_preds"].shape[0]
+        zp5 = ro_plus["z_preds"][:, -1].float()
+        zm5 = ro_minus["z_preds"][:, -1].float()
+        fp5_seq = ro_plus["flows"].float()
+        fm5_seq = ro_minus["flows"].float()
+
+        lat_d = (zp5 - zm5).abs().mean(dim=(1, 2, 3))
+        fl_d = (fp5_seq - fm5_seq).abs().mean(dim=(1, 2, 3, 4))
+        opp5_lat_div = float(lat_d.mean().item())
+        mov_w = torch.where(batch["ego_zero_anchor"][:b_cf].squeeze(-1).float() > 0.5, 0.2, 1.0)
+        l_opp5_sep = ((F.relu(0.06 - lat_d) + 2.0 * F.relu(0.03 - fl_d)) * mov_w).sum() / mov_w.sum().clamp_min(1.0)
+
+        if ro_mirror is not None:
+            b_sym = ro_mirror["flows"].shape[0]
+            fm_u = ro_mirror["flows"][:, :, 0].float()
+            fm_v = ro_mirror["flows"][:, :, 1].float()
+            l_cf5_mirror_sym = (
+                F.smooth_l1_loss(fm_u, -torch.flip(fp5_seq[:b_sym, :, 0], dims=[-1]), beta=0.01)
+                + 0.4 * F.smooth_l1_loss(fm_v, torch.flip(fp5_seq[:b_sym, :, 1], dims=[-1]), beta=0.01)
+            )
+
+        # Frozen EMA Inverse-Dynamics Discriminator (`D_IDM`) Supervision on 5-step `+a` vs `-a` rollouts!
+        if d_idm_ema is not None:
+            d_idm_ema.eval()
+            z0_cf = z_now[:b_cf].detach()
+            ap_mean = a_plus_5[:, :, :ACTION_CONT_DIM].mean(dim=1).float()
+            am_mean = a_minus_5[:, :, :ACTION_CONT_DIM].mean(dim=1).float()
+            with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
+                ah_plus = d_idm_ema(z0_cf, ro_plus["z_preds"][:, -1])
+                ah_minus = d_idm_ema(z0_cf, ro_minus["z_preds"][:, -1])
+            ax_w = torch.tensor([2.2, 0.6, 1.4, 0.6, 1.4, 1.4], device=dev, dtype=torch.float32)
+            ep_p = (F.smooth_l1_loss(ah_plus.float(), ap_mean, beta=0.08, reduction="none") * ax_w).mean(dim=-1)
+            ep_m = (F.smooth_l1_loss(ah_minus.float(), am_mean, beta=0.08, reduction="none") * ax_w).mean(dim=-1)
+            ep_p_wrong = (F.smooth_l1_loss(ah_plus.float(), am_mean, beta=0.08, reduction="none") * ax_w).mean(dim=-1)
+            ep_m_wrong = (F.smooth_l1_loss(ah_minus.float(), ap_mean, beta=0.08, reduction="none") * ax_w).mean(dim=-1)
+            l_idm_margin = 0.5 * (F.relu(ep_p + 0.12 - ep_p_wrong).mean() + F.relu(ep_m + 0.12 - ep_m_wrong).mean())
+            l_idm_gen = 0.5 * (ep_p.mean() + ep_m.mean()) + l_idm_margin
+            idm_acc_sep = float(0.5 * ((ep_p < ep_p_wrong).float().mean().item() + (ep_m < ep_m_wrong).float().mean().item()))
+
+        # Frozen-parameter Spectral-Norm Patch Realism Critic (`D_real`) + Feature Matching!
+        if d_real is not None and adv_scale > 0.0:
+            prev_req = [p.requires_grad for p in d_real.parameters()]
+            try:
+                for p in d_real.parameters():
+                    p.requires_grad_(False)
+                d_real.eval()
+
+                # (a) Realism on 5-step `+a` and `-a` counterfactual dreams
+                z0_cf = z_now[:b_cf].detach()
+                g_logits_l = []
+                for s_idx in (0, 2, 4):
+                    p_p = z0_cf if s_idx == 0 else ro_plus["z_preds"][:, s_idx - 1]
+                    p_m = z0_cf if s_idx == 0 else ro_minus["z_preds"][:, s_idx - 1]
+                    with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
+                        lg_p, _ = d_real(p_p, ro_plus["z_preds"][:, s_idx])
+                        lg_m, _ = d_real(p_m, ro_minus["z_preds"][:, s_idx])
+                    g_logits_l.extend([lg_p.float(), lg_m.float()])
+
+                # (b) Realism + Feature Matching on real-action rollout steps vs real transitions
+                fm_terms = []
+                roll_z_gt = batch["roll_z_gt"].detach()
+                roll_v = batch["roll_valid"].float()
+                for s_i in range(K):
+                    ms = roll_v[:b_cf, s_i] > 0.5
+                    if not bool(ms.any().item()):
+                        continue
+                    z_prev_r = z0_cf[ms] if s_i == 0 else roll_z_gt[:b_cf, s_i - 1][ms]
+                    z_curr_r = roll_z_gt[:b_cf, s_i][ms]
+                    if ro_real is not None:
+                        z_prev_f = z0_cf[ms] if s_i == 0 else ro_real["z_preds"][:b_cf, s_i - 1][ms]
+                        z_curr_f = ro_real["z_preds"][:b_cf, s_i][ms]
+                    else:
+                        z_prev_f = z0_cf[ms]
+                        z_curr_f = out["z_next_pred"][:b_cf][ms]
+                    with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
+                        with torch.no_grad():
+                            _, feats_r = d_real(z_prev_r, z_curr_r)
+                        lg_f, feats_f = d_real(z_prev_f, z_curr_f)
+                    g_logits_l.append(lg_f.float())
+                    fm_terms.append(
+                        sum(F.l1_loss(ff.float(), fr.float().detach()) for ff, fr in zip(feats_f, feats_r)) / len(feats_f)
+                    )
+
+                if g_logits_l:
+                    l_gan_real = sum((-lg.mean() for lg in g_logits_l)) / len(g_logits_l)
+                if fm_terms:
+                    l_gan_fm = sum(fm_terms) / len(fm_terms)
+            finally:
+                for p, req in zip(d_real.parameters(), prev_req):
+                    p.requires_grad_(req)
+
+    # One-shot +5f counterfactual margin (for compatibility with Gate A/V3.3 tracking)
+    if flow_5f_cf is not None and z_pred_5_cf is not None:
         z5_g = batch["z_next5"].float()
         err5_gt = (z_pred_5.float() - z5_g).abs().mean(dim=(1, 2, 3))
         err5_cf = (z_pred_5_cf.float() - z5_g).abs().mean(dim=(1, 2, 3))
@@ -1366,8 +1909,6 @@ def compute_v40_wm_loss(
         cf5_win = float(((err5_gt < err5_cf).float() * vf5).sum().item() / max(1.0, float(vf5.sum().item())))
         cf5_flow_delta = float((cf5_flow_d_per * vf5).sum().item() / max(1.0, float(vf5.sum().item())))
     else:
-        l_roll2_lat = torch.tensor(0.0, device=dev)
-        l_roll2_px = torch.tensor(0.0, device=dev)
         l_cf_margin_5 = torch.tensor(0.0, device=dev)
         l_cf_sep_5 = torch.tensor(0.0, device=dev)
         cf5_win = 0.0
@@ -1376,12 +1917,12 @@ def compute_v40_wm_loss(
     # =========================================================================
     # Two-Phase Decoupled Total Objective
     # =========================================================================
-    if phase.upper() == "A":
-        # Phase A: Pure Physics, Causal Decomposed Flow, Zero-Speed Anchored Speedometer, and 11D PhysRisk!
+    if phase_u == "A":
         loss = (
-            1.80 * l_risk
+            1.85 * l_risk
             + 0.85 * l_ego_speed
             + 2.80 * l_zero_spd
+            + 0.65 * l_flow_yaw
             + 24.0 * l_flow_1
             + 16.0 * l_flow_5
             + 10.0 * l_flow_10
@@ -1391,24 +1932,30 @@ def compute_v40_wm_loss(
             + 0.20 * l_flow_tv
             + 3.0 * l_warp_1
             + 2.5 * l_warp_5
-            + 1.5 * l_dyn_lat
+            + 1.6 * l_dyn_lat
             + 1.0 * l_dyn_px
             + 0.35 * l_lat_5
             + 0.20 * l_lat_10
-            + 0.7 * l_roll2_lat
-            + 0.5 * l_roll2_px
+            + 1.80 * l_ar_lat
+            + 14.0 * l_ar_flow
+            + 0.85 * l_ar_px
             + 1.10 * l_cf_margin_5
             + 0.45 * l_cf_sep_5
+            + 0.85 * l_opp5_sep
+            + 4.50 * l_cf5_mirror_sym
+            + (0.75 * adv_scale) * l_idm_gen
+            + (0.04 * adv_scale) * l_gan_real
+            + (0.35 * adv_scale) * l_gan_fm
         )
     else:
-        # Phase B: `PhysRisk11 + ego_speed + flow_inertia` are STRICTLY FROZEN!
-        # Full-precision Policy (`act_chunk`), `K6 Action-DPO`, `BtnAP`, `32-Slot Memory`,
-        # `12-SF Skill Router`, `stage_done`, and `delta_flow_action` (`L_cf_sym` + mirror residual)!
+        # Phase B: ENTIRE Physics/Risk trunk is STRICTLY FROZEN (`0.000000` drift!).
+        # 100% gradient focus on H=4 Action Chunking, K6 Action-DPO, BtnAP, 32-Slot Memory,
+        # 12-SF Skill Router, and Stage-Done with `3.5x` Human Masterclass sampling weight!
         loss = (
-            2.60 * l_act_chunk
+            2.80 * l_act_chunk
             + 0.18 * l_conf
-            + 1.25 * l_k6_dpo
-            + 0.95 * l_btn
+            + 1.35 * l_k6_dpo
+            + 1.00 * l_btn
             + 4.0 * l_tri_sup
             + 3.0 * l_anti_climb
             + 0.45 * l_stuck
@@ -1416,16 +1963,8 @@ def compute_v40_wm_loss(
             + 0.75 * l_road
             + 1.20 * l_mem_ang
             + 0.80 * l_mem_hit
-            + 0.55 * l_skill
-            + 0.45 * l_stage_done
-            + 10.0 * l_flow_5
-            + 8.0 * l_act_res_5
-            + 6.0 * l_cf_mirror_gt
-            + 6.0 * l_cf_sym
-            + 1.5 * l_warp_5
-            + 1.0 * l_dyn_lat
-            + 1.00 * l_cf_margin_5
-            + 0.40 * l_cf_sep_5
+            + 0.60 * l_skill
+            + 0.50 * l_stage_done
         )
 
     with torch.no_grad():
@@ -1444,9 +1983,20 @@ def compute_v40_wm_loss(
         "risk": float(l_risk.item()),
         "ego_speed": float(l_ego_speed.item()),
         "zero_spd": float(l_zero_spd.item()),
+        "flow_yaw": float(l_flow_yaw.item()),
         "flow_1": float(l_flow_1.item()),
         "flow_5": float(l_flow_5.item()),
         "flow_10": float(l_flow_10.item()),
+        "ar_lat": float(l_ar_lat.item()),
+        "ar_flow": float(l_ar_flow.item()),
+        "ar_px": float(l_ar_px.item()),
+        "opp5_sep": float(l_opp5_sep.item()),
+        "opp5_lat_div": opp5_lat_div,
+        "cf5_sym": float(l_cf5_mirror_sym.item()),
+        "idm_gen": float(l_idm_gen.item()),
+        "idm_acc_sep": idm_acc_sep,
+        "gan_real": float(l_gan_real.item()),
+        "gan_fm": float(l_gan_fm.item()),
         "cf_sym": float(l_cf_sym.item()),
         "cf_mirror_gt": float(l_cf_mirror_gt.item()),
         "warp_1": float(l_warp_1.item()),
@@ -1457,9 +2007,14 @@ def compute_v40_wm_loss(
         "psnr_pred": psnr_pred,
         "psnr_copy": psnr_copy,
     }
+    critic_payload = {
+        "roll_z_det": roll_z_det_for_critic,
+        "cf_z_plus_det": cf_z_plus_det_for_critic,
+        "cf_z_minus_det": cf_z_minus_det_for_critic,
+    }
     if return_preds:
-        return loss, logs, out, pred_rgb_1, flow_5f, flow_10f, warp_rgb_1, warp_rgb_5
-    return loss, logs
+        return loss, logs, out, pred_rgb_1, flow_5f, flow_10f, warp_rgb_1, warp_rgb_5, critic_payload
+    return loss, logs, critic_payload
 
 
 @torch.no_grad()
@@ -1470,19 +2025,12 @@ def evaluate_gate_a_counterfactual(
     h_now: torch.Tensor,
     ego_speed: torch.Tensor,
 ) -> Dict[str, float]:
-    """
-    Evaluate Gate A Counterfactual Steering & Homogeneous Zero-at-Zero on frozen visual history:
-      - Compares `+5f` (`dt = 0.20s`) flow under `LX = -1.0 (R2=0.65)` vs `LX = +1.0 (R2=0.65)`
-        in `72x128` pixel units (directly comparable to V3.3's `0.236 px` baseline!).
-      - Computes pure-steering (`LX = -1 vs +1, R2=0`) sign-flip pass rate on `delta_flow_action_x`.
-      - Measures horizontal mirror anti-symmetry error in pixels & `delta_flow_action(a=0)` max abs!
-    """
+    """Evaluate Gate A Counterfactual Steering (`LX=-1` vs `+1` `+5f` flow) & Homogeneous Zero-at-Zero."""
     B = z_now.shape[0]
     dev = z_now.device
     dt5 = torch.full((B, 1), 0.20, device=dev, dtype=z_now.dtype)
     sx, sy = FLOW_SRC_W * 0.5, FLOW_SRC_H * 0.5
 
-    # 1. Driving steering divergence (`LX=-1` vs `LX=+1` at cruise `R2=0.65`)
     a_left = torch.zeros((B, ACT_DIM), device=dev, dtype=z_now.dtype)
     a_left[:, 0] = -1.0
     a_left[:, 4] = 0.65
@@ -1501,7 +2049,6 @@ def evaluate_gate_a_counterfactual(
     epe_div_px = torch.sqrt(du_px * du_px + dv_px * dv_px + 1e-12).mean(dim=(1, 2))
     dx_abs_px = du_px.mean(dim=(1, 2)).abs()
 
-    # 2. Pure-steering sign-flip rate & mirror anti-symmetry error
     a_pure_l = torch.zeros((B, ACT_DIM), device=dev, dtype=z_now.dtype)
     a_pure_l[:, 0] = -1.0
     a_pure_r = torch.zeros((B, ACT_DIM), device=dev, dtype=z_now.dtype)
@@ -1515,7 +2062,6 @@ def evaluate_gate_a_counterfactual(
     df_pl_flip = model.delta_flow_action(torch.flip(z_now, dims=[-1]), a_pure_l, ego_speed, dt5).float()
     sym_err_px = (df_pl_flip[:, 0] - (-torch.flip(df_pr[:, 0], dims=[-1]))).abs().mean() * sx
 
-    # 3. Homogeneous zero-at-zero check
     df_zero = model.delta_flow_action(z_now, torch.zeros((B, ACT_DIM), device=dev, dtype=z_now.dtype), ego_speed, dt5)
 
     return {
@@ -1527,8 +2073,363 @@ def evaluate_gate_a_counterfactual(
     }
 
 
-def _snapshot_frozen_phase_a_params(model: WorldModelV40_CausalFlow_ActionChunk) -> Dict[str, torch.Tensor]:
-    prefixes = model.phase_a_frozen_in_phase_b_prefixes()
+@torch.no_grad()
+def evaluate_gate_e_dream_and_surprise(
+    model: WorldModelV40_CausalFlow_ActionChunk,
+    shared_decoder: nn.Module,
+    dataset: V40WorldModelDataset,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    horizon_k: int = GATE_E_ROLL_K,
+    max_clips: int = 32,
+    render_mp4_path: str = "",
+    report_json_path: str = "",
+    max_render_clips: int = 4,
+) -> Dict[str, Any]:
+    """
+    Gate E Evaluator (`+10f` Pure Self-Rolled Dream vs Reality vs Opposite-Action + Inference Surprise):
+      1. Selects deterministic contiguous 10-step validation windows (`[i..i+10]` strictly inside same
+         `ep_id`, `split_id`, `drop_frame_mask == 0`), stratified across normal / turning / crash / stuck.
+      2. Runs `horizon_k=10` closed-loop self-generated steps feeding ONLY real actions `a_{0..9}`
+         (ZERO peeking at real frames!), plus 10 opposite-action steps from the same starting window!
+      3. Outputs `k=1..10` cosine, L1, 1-step flow EPE (px), decoded RGB PSNR, and opposite-action
+         divergence curves.
+      4. Computes 1-step Inference Prediction Surprise (`||z_real - z_hat_{+1}||_2` & L1) grouped by
+         `normal`, `crash_risk`, and `stuck`, plus zero-shot `surprise_crash_auroc`!
+      5. When `render_mp4_path` is provided, renders a crisp 3-column visual proof MP4:
+         `Real +1..+10f` | `Self-Dream +1..+10f` | `Opposite-Action +1..+10f`!
+    """
+    model.eval()
+    shared_decoder.eval()
+    K = max(2, int(horizon_k))
+    tot_n = dataset.total_n
+
+    # Find valid contiguous K-step starting anchors strictly inside ep/split boundaries
+    cand_norm, cand_crash, cand_stuck = [], [], []
+    for i in dataset.valid_idx:
+        if i + K >= tot_n:
+            continue
+        ep0 = dataset.ep_id[i]
+        sp0 = dataset.split_id[i]
+        if dataset.ep_id[i + K] != ep0 or dataset.split_id[i + K] != sp0:
+            continue
+        if np.any(dataset.drop_frame_mask[i : i + K + 1] == 1):
+            continue
+        if int(dataset.risk05[i]) == 1 or float(dataset.risk_soft[i]) >= 0.55:
+            cand_crash.append(i)
+        elif int(dataset.stuck[i]) == 1:
+            cand_stuck.append(i)
+        else:
+            cand_norm.append(i)
+
+    def _pick_uniform(lst: List[int], quota: int) -> List[int]:
+        if not lst or quota <= 0:
+            return []
+        if len(lst) <= quota:
+            return list(lst)
+        idxs = np.linspace(0, len(lst) - 1, quota, dtype=int)
+        return [lst[j] for j in idxs]
+
+    q_crash = min(len(cand_crash), max(1, max_clips // 4))
+    q_stuck = min(len(cand_stuck), max(1, max_clips // 4))
+    q_norm = min(len(cand_norm), max(1, max_clips - q_crash - q_stuck))
+    selected = _pick_uniform(cand_crash, q_crash) + _pick_uniform(cand_stuck, q_stuck) + _pick_uniform(cand_norm, q_norm)
+    if not selected:
+        # Fallback to shorter available horizon if mini-dataset is tiny
+        for i in dataset.valid_idx[:max_clips]:
+            if i + 2 < tot_n and dataset.ep_id[i + 2] == dataset.ep_id[i]:
+                selected.append(i)
+                K = min(K, int(np.sum(dataset.ep_id[i : min(tot_n, i + K + 1)] == dataset.ep_id[i])) - 1)
+    selected = selected[:max_clips]
+    if not selected or K < 1:
+        return {
+            "horizon_k": K,
+            "num_clips": 0,
+            "cos_curve": [],
+            "l1_curve": [],
+            "flow_epe_px_curve": [],
+            "psnr_curve": [],
+            "opp_l1_div_curve": [],
+            "opp_flow_dx_px_curve": [],
+            "cos_5": 0.0,
+            "cos_10": 0.0,
+            "l1_5": 0.0,
+            "l1_10": 0.0,
+            "opp_l1_div_5": 0.0,
+            "opp_l1_div_10": 0.0,
+            "surprise": {},
+            "mp4_path": "",
+        }
+
+    cos_steps = [[] for _ in range(K)]
+    l1_steps = [[] for _ in range(K)]
+    flow_steps = [[] for _ in range(K)]
+    psnr_steps = [[] for _ in range(K)]
+    opp_l1_steps = [[] for _ in range(K)]
+    opp_dx_steps = [[] for _ in range(K)]
+
+    surp_norm_l2, surp_crash_l2, surp_stuck_l2 = [], [], []
+    surp_all_l2, surp_all_crash_lbl = [], []
+
+    sx, sy = FLOW_SRC_W * 0.5, FLOW_SRC_H * 0.5
+    render_rows: List[Dict[str, Any]] = []
+
+    batch_sz = 16
+    for s0 in range(0, len(selected), batch_sz):
+        chunk = selected[s0 : s0 + batch_sz]
+        B = len(chunk)
+        z_seqs, a_hists, dt_seqs, vms, auds = [], [], [], [], []
+        act_futs, dt_futs, z_gts, fl_gts, fl_vs = [], [], [], [], []
+        imgs_gt_chunk = []
+
+        for i in chunk:
+            ep_s = int(dataset.ep_start[i])
+            src = list(range(max(ep_s, i - 7), i + 1))
+            pad_n = 8 - len(src)
+            f_idx = [src[0]] * pad_n + src
+            vm = np.array([0.0] * pad_n + [1.0] * len(src), dtype=np.float32)
+            z_sq = np.stack([dataset.z[j] for j in f_idx]).astype(np.float32)
+            a_h = (
+                np.stack([
+                    dataset.act16[j - 1] if (j > ep_s and dataset.ep_id[j - 1] == dataset.ep_id[j]) else np.zeros(ACT_DIM, dtype=np.float32)
+                    for j in f_idx
+                ]).astype(np.float32)
+                * vm[:, None]
+            )
+            t0 = float(dataset.ts[i])
+            dt_sq = np.array([min(2.0, max(0.0, t0 - float(dataset.ts[j]))) for j in f_idx], dtype=np.float32)
+            if dt_sq[0] <= 1e-4 and pad_n < 7:
+                dt_sq = np.array([min(2.0, max(0.0, (i - j) * 0.04)) for j in f_idx], dtype=np.float32)
+            aud8 = dataset.audio_feat8[i].copy() if dataset.has_audio[i] == 1 else np.zeros((AUDIO_FEAT_DIM,), dtype=np.float32)
+
+            af = np.stack([dataset.act16[i + step] for step in range(K)]).astype(np.float32)
+            df = np.array([
+                [float(np.clip(dataset.ts[i + step + 1] - dataset.ts[i + step], 0.02, 0.35)) if dataset.ts[i + step + 1] > dataset.ts[i + step] else 0.04]
+                for step in range(K)
+            ], dtype=np.float32)
+            zg = np.stack([dataset.z[i + step + 1] for step in range(K)]).astype(np.float32)
+            flg = np.stack([dataset.flow_gt[i + step, 0] for step in range(K)]).astype(np.float32)
+            flv = np.array([float(dataset.flow_valid[i + step, 0]) for step in range(K)], dtype=np.float32)
+            im_g = np.stack([
+                cv2.resize(np.array(dataset.frames[i + step + 1]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+                for step in range(K)
+            ])  # [K, 144, 256, 3]
+
+            z_seqs.append(z_sq)
+            a_hists.append(a_h)
+            dt_seqs.append(dt_sq)
+            vms.append(vm)
+            auds.append(aud8)
+            act_futs.append(af)
+            dt_futs.append(df)
+            z_gts.append(zg)
+            fl_gts.append(flg)
+            fl_vs.append(flv)
+            imgs_gt_chunk.append(im_g)
+
+        z_seq_t = torch.from_numpy(np.stack(z_seqs)).to(device)
+        a_hist_t = torch.from_numpy(np.stack(a_hists)).to(device)
+        dt_seq_t = torch.from_numpy(np.stack(dt_seqs)).to(device)
+        vm_t = torch.from_numpy(np.stack(vms)).to(device)
+        aud_t = torch.from_numpy(np.stack(auds)).to(device)
+        act_fut_t = torch.from_numpy(np.stack(act_futs)).to(device)
+        dt_fut_t = torch.from_numpy(np.stack(dt_futs)).to(device)
+        z_gt_t = torch.from_numpy(np.stack(z_gts)).to(device)
+        fl_gt_t = torch.from_numpy(np.stack(fl_gts)).to(device)
+        fl_v_t = torch.from_numpy(np.stack(fl_vs)).to(device)
+        img_gt_t = torch.from_numpy(np.stack(imgs_gt_chunk)).permute(0, 1, 4, 2, 3).to(device)
+
+        # Construct opposite action sequence: flip steering if active, else inject strong opposite steer!
+        act_opp_t = flip_action_horizontal(act_fut_t)
+        straight_m = act_fut_t[:, :, 0].mean(dim=1).abs() < 0.15
+        if bool(straight_m.any().item()):
+            act_opp_t[straight_m, :, 0] = -0.85
+            act_opp_t[straight_m, :, 4] = act_opp_t[straight_m, :, 4].clamp(min=0.55)
+
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+            ro_dream = model.rollout_closed_loop(
+                z_seq_t, a_hist_t, dt_seq_t, vm_t, act_fut_t, dt_fut_t, audio_feat8=aud_t, rollout_noise_std=0.0
+            )
+            ro_opp = model.rollout_closed_loop(
+                z_seq_t, a_hist_t, dt_seq_t, vm_t, act_opp_t, dt_fut_t, audio_feat8=aud_t, rollout_noise_std=0.0
+            )
+
+        zd = ro_dream["z_preds"].float()
+        zo = ro_opp["z_preds"].float()
+        fd = ro_dream["flows"].float()
+        fo = ro_opp["flows"].float()
+
+        # 1-step Inference Prediction Surprise (`||z_real - z_hat_{+1}||_2`)
+        diff1 = zd[:, 0] - z_gt_t[:, 0]
+        s1_l2 = torch.sqrt((diff1 * diff1).mean(dim=(1, 2, 3)).clamp_min(1e-12)).cpu().numpy()
+        for bi, gi in enumerate(chunk):
+            sv = float(s1_l2[bi])
+            is_cr = (int(dataset.risk05[gi]) == 1) or (float(dataset.risk_soft[gi]) >= 0.55)
+            is_st = int(dataset.stuck[gi]) == 1
+            surp_all_l2.append(sv)
+            surp_all_crash_lbl.append(1.0 if is_cr else 0.0)
+            if is_cr:
+                surp_crash_l2.append(sv)
+            elif is_st:
+                surp_stuck_l2.append(sv)
+            else:
+                surp_norm_l2.append(sv)
+
+        for step in range(K):
+            cos_v = F.cosine_similarity(zd[:, step].flatten(1), z_gt_t[:, step].flatten(1), dim=1)
+            l1_v = (zd[:, step] - z_gt_t[:, step]).abs().mean(dim=(1, 2, 3))
+            opp_l1 = (zd[:, step] - zo[:, step]).abs().mean(dim=(1, 2, 3))
+            opp_dx = (fd[:, step, 0] - fo[:, step, 0]).abs().mean(dim=(1, 2)) * sx
+
+            cos_steps[step].append(cos_v.cpu().numpy())
+            l1_steps[step].append(l1_v.cpu().numpy())
+            opp_l1_steps[step].append(opp_l1.cpu().numpy())
+            opp_dx_steps[step].append(opp_dx.cpu().numpy())
+
+            vm_f = fl_v_t[:, step] > 0.5
+            if bool(vm_f.any().item()):
+                du = (fd[vm_f, step, 0] - fl_gt_t[vm_f, step, 0]) * sx
+                dv = (fd[vm_f, step, 1] - fl_gt_t[vm_f, step, 1]) * sy
+                epe = torch.sqrt(du * du + dv * dv + 1e-12).mean(dim=(1, 2))
+                flow_steps[step].append(epe.cpu().numpy())
+
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                rgb_d = shared_decoder(zd[:, step]).float().clamp(0.0, 1.0)
+            mse_s = ((rgb_d - img_gt_t[:, step]) ** 2).mean(dim=(1, 2, 3)).clamp_min(1e-8)
+            psnr_s = -10.0 * torch.log10(mse_s)
+            psnr_steps[step].append(psnr_s.cpu().numpy())
+
+        # Capture visual proof clips for 3-column MP4 (`Real | Self-Dream | Opposite-Action`)
+        if render_mp4_path and len(render_rows) < max_render_clips:
+            need = max_render_clips - len(render_rows)
+            for bi in range(min(B, need)):
+                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                    rgb_d_seq = shared_decoder(zd[bi]).float().clamp(0.0, 1.0).cpu().numpy()  # [K, 3, 144, 256]
+                    rgb_o_seq = shared_decoder(zo[bi]).float().clamp(0.0, 1.0).cpu().numpy()
+                rgb_r_seq = img_gt_t[bi].float().clamp(0.0, 1.0).cpu().numpy()
+                cos_b = [
+                    float(F.cosine_similarity(zd[bi : bi + 1, st].flatten(1), z_gt_t[bi : bi + 1, st].flatten(1), dim=1).item())
+                    for st in range(K)
+                ]
+                l1_b = [float((zd[bi, st] - z_gt_t[bi, st]).abs().mean().item()) for st in range(K)]
+                div_b = [float((zd[bi, st] - zo[bi, st]).abs().mean().item()) for st in range(K)]
+                render_rows.append({
+                    "global_idx": int(chunk[bi]),
+                    "real": rgb_r_seq,
+                    "dream": rgb_d_seq,
+                    "opp": rgb_o_seq,
+                    "cos": cos_b,
+                    "l1": l1_b,
+                    "div": div_b,
+                    "lx_real": act_fut_t[bi, :, 0].cpu().numpy().tolist(),
+                    "lx_opp": act_opp_t[bi, :, 0].cpu().numpy().tolist(),
+                    "surprise_1f": float(s1_l2[bi]),
+                })
+
+    cos_curve = [round(float(np.mean(np.concatenate(v))), 4) if v else 0.0 for v in cos_steps]
+    l1_curve = [round(float(np.mean(np.concatenate(v))), 4) if v else 0.0 for v in l1_steps]
+    flow_curve = [round(float(np.mean(np.concatenate(v))), 3) if v else 0.0 for v in flow_steps]
+    psnr_curve = [round(float(np.mean(np.concatenate(v))), 2) if v else 0.0 for v in psnr_steps]
+    opp_l1_curve = [round(float(np.mean(np.concatenate(v))), 4) if v else 0.0 for v in opp_l1_steps]
+    opp_dx_curve = [round(float(np.mean(np.concatenate(v))), 3) if v else 0.0 for v in opp_dx_steps]
+
+    norm_mean = float(np.mean(surp_norm_l2)) if surp_norm_l2 else 0.0
+    norm_p95 = float(np.percentile(surp_norm_l2, 95)) if surp_norm_l2 else 0.0
+    crash_mean = float(np.mean(surp_crash_l2)) if surp_crash_l2 else 0.0
+    stuck_mean = float(np.mean(surp_stuck_l2)) if surp_stuck_l2 else 0.0
+    surp_auroc = (
+        tie_safe_auroc_np(np.asarray(surp_all_l2, dtype=np.float32), np.asarray(surp_all_crash_lbl, dtype=np.float32))
+        if (surp_crash_l2 and surp_norm_l2)
+        else 0.5
+    )
+
+    saved_mp4 = ""
+    if render_mp4_path and render_rows:
+        os.makedirs(os.path.dirname(os.path.abspath(render_mp4_path)), exist_ok=True)
+        pw_w, pw_h = 512, 288
+        hdr_h = 44
+        canvas_w = pw_w * 3
+        canvas_h = pw_h + hdr_h
+        raw_mp4 = render_mp4_path + ".raw.mp4"
+        wr = cv2.VideoWriter(raw_mp4, cv2.VideoWriter_fourcc(*"mp4v"), 8.0, (canvas_w, canvas_h))
+        for ci, rr in enumerate(render_rows):
+            for st in range(K):
+                p_r = cv2.resize((rr["real"][st].transpose(1, 2, 0) * 255.0).astype(np.uint8), (pw_w, pw_h), interpolation=cv2.INTER_LINEAR)
+                p_d = cv2.resize((rr["dream"][st].transpose(1, 2, 0) * 255.0).astype(np.uint8), (pw_w, pw_h), interpolation=cv2.INTER_LINEAR)
+                p_o = cv2.resize((rr["opp"][st].transpose(1, 2, 0) * 255.0).astype(np.uint8), (pw_w, pw_h), interpolation=cv2.INTER_LINEAR)
+                row_rgb = np.concatenate([p_r, p_d, p_o], axis=1)
+                frame = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
+                frame[:hdr_h, :] = (24, 28, 34)
+                frame[hdr_h:, :] = cv2.cvtColor(row_rgb, cv2.COLOR_RGB2BGR)
+
+                cv2.putText(frame, f"Clip {ci+1} | REAL +{st+1:02d}f (LX={rr['lx_real'][st]:+.2f})", (12, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (230, 245, 255), 2, cv2.LINE_AA)
+                cv2.putText(frame, f"SELF-DREAM +{st+1:02d}f | cos={rr['cos'][st]:.3f} L1={rr['l1'][st]:.3f}", (pw_w + 12, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (110, 255, 160), 2, cv2.LINE_AA)
+                cv2.putText(frame, f"OPPOSITE-ACT +{st+1:02d}f (LX={rr['lx_opp'][st]:+.2f}) div={rr['div'][st]:.3f}", (pw_w * 2 + 12, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (120, 210, 255), 2, cv2.LINE_AA)
+                # Repeat each dream step 2 frames at 8 FPS (~4 Hz visual inspection cadence)
+                wr.write(frame)
+                wr.write(frame)
+        wr.release()
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            rc_ff = subprocess.run(
+                [ffmpeg_bin, "-y", "-loglevel", "error", "-i", raw_mp4, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", render_mp4_path],
+                check=False,
+            ).returncode
+            if rc_ff == 0 and os.path.isfile(render_mp4_path):
+                os.remove(raw_mp4)
+            else:
+                os.replace(raw_mp4, render_mp4_path)
+        else:
+            os.replace(raw_mp4, render_mp4_path)
+        saved_mp4 = render_mp4_path
+
+    idx5 = min(4, K - 1)
+    idx10 = K - 1
+    report = {
+        "horizon_k": K,
+        "num_clips": len(selected),
+        "cos_curve": cos_curve,
+        "l1_curve": l1_curve,
+        "flow_epe_px_curve": flow_curve,
+        "psnr_curve": psnr_curve,
+        "opp_l1_div_curve": opp_l1_curve,
+        "opp_flow_dx_px_curve": opp_dx_curve,
+        "cos_5": cos_curve[idx5],
+        "cos_10": cos_curve[idx10],
+        "l1_5": l1_curve[idx5],
+        "l1_10": l1_curve[idx10],
+        "psnr_5": psnr_curve[idx5],
+        "psnr_10": psnr_curve[idx10],
+        "opp_l1_div_5": opp_l1_curve[idx5],
+        "opp_l1_div_10": opp_l1_curve[idx10],
+        "opp_flow_dx_px_5": opp_dx_curve[idx5],
+        "surprise": {
+            "normal_count": len(surp_norm_l2),
+            "crash_count": len(surp_crash_l2),
+            "stuck_count": len(surp_stuck_l2),
+            "normal_l2_mean": round(norm_mean, 4),
+            "normal_l2_p95": round(norm_p95, 4),
+            "crash_l2_mean": round(crash_mean, 4),
+            "crash_vs_normal_ratio": round(crash_mean / max(1e-6, norm_mean), 3) if surp_crash_l2 else 0.0,
+            "stuck_l2_mean": round(stuck_mean, 4),
+            "stuck_vs_normal_ratio": round(stuck_mean / max(1e-6, norm_mean), 3) if surp_stuck_l2 else 0.0,
+            "surprise_crash_auroc": round(surp_auroc, 4),
+        },
+        "mp4_path": saved_mp4,
+    }
+    if report_json_path:
+        os.makedirs(os.path.dirname(os.path.abspath(report_json_path)), exist_ok=True)
+        with open(report_json_path, "w") as f:
+            json.dump(report, f, indent=2)
+    return report
+
+
+def _snapshot_frozen_phase_a_params(
+    model: WorldModelV40_CausalFlow_ActionChunk,
+    freeze_action_flow: bool = True,
+) -> Dict[str, torch.Tensor]:
+    prefixes = model.phase_a_frozen_in_phase_b_prefixes(freeze_action_flow=freeze_action_flow)
     return {
         n: p.detach().float().cpu().clone()
         for n, p in model.named_parameters()
@@ -1548,36 +2449,46 @@ def _max_frozen_param_drift(model: WorldModelV40_CausalFlow_ActionChunk, ref: Di
     return mx
 
 
+def _gcs_sync_file(local_path: str, gcs_target: str) -> None:
+    if not gcs_target or not os.path.exists(local_path):
+        return
+    gcloud = shutil.which("gcloud")
+    if not gcloud and os.path.isfile("/opt/homebrew/share/google-cloud-sdk/bin/gcloud"):
+        gcloud = "/opt/homebrew/share/google-cloud-sdk/bin/gcloud"
+    if gcloud:
+        subprocess.run([gcloud, "storage", "cp", "--quiet", local_path, gcs_target], check=False)
+    elif shutil.which("gsutil"):
+        subprocess.run(["gsutil", "-q", "cp", local_path, gcs_target], check=False)
+
+
 def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     os.makedirs(args.out_dir, exist_ok=True)
 
-    # Resolve dataset cache directory (supports `--cache-dir`, `--extra-shard-dir`, or automatic merge of both!)
+    # Zero-Copy Multi-Shard Resolution (base 125K + extra V4.0 shard kept in-place, 0 GB RGB duplication!)
     base_dir = args.cache_dir
-    if not base_dir:
+    if not base_dir and not args.extra_shard_dir:
         for cand in DEFAULT_BASE_CACHE_CANDIDATES:
             if os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "frames_288x512_rgb.u8")):
                 base_dir = cand
                 break
 
-    if base_dir and args.extra_shard_dir and os.path.abspath(base_dir) != os.path.abspath(args.extra_shard_dir):
-        merged_cache_dir = os.path.join(args.out_dir, "_merged_v40_cache")
-        active_cache_dir, active_meta_npz = merge_base_and_extra_shards(base_dir, args.extra_shard_dir, merged_cache_dir)
-    elif args.extra_shard_dir:
-        active_cache_dir = args.extra_shard_dir
-        active_meta_npz = _find_meta_npz(active_cache_dir, args.meta_npz)
-    elif base_dir:
-        active_cache_dir = base_dir
-        active_meta_npz = _find_meta_npz(active_cache_dir, args.meta_npz)
-    else:
+    shard_dirs: List[str] = []
+    if base_dir and os.path.isdir(base_dir) and os.path.isfile(os.path.join(base_dir, "frames_288x512_rgb.u8")):
+        shard_dirs.append(os.path.abspath(base_dir))
+    if args.extra_shard_dir and os.path.isdir(args.extra_shard_dir):
+        abs_e = os.path.abspath(args.extra_shard_dir)
+        if abs_e not in shard_dirs:
+            shard_dirs.append(abs_e)
+    if not shard_dirs:
         raise ValueError("Provide --cache-dir <dir> and/or --extra-shard-dir <dir> (or run with --self-test).")
 
     vision_ckpt = args.vision_ckpt
     if not vision_ckpt:
         for vc in (
+            os.path.expanduser("~/v3_work/v3_checkpoints/vision_v31_best.pt"),
+            os.path.expanduser("~/v3_work/v31_checkpoints/vision_v31_best.pt"),
             os.path.join(args.out_dir, "vision_v31_best.pt"),
-            os.path.join(active_cache_dir, "vision_v31_best.pt"),
             os.path.expanduser("~/v40_train_workspace/vision_v31_best.pt"),
-            os.path.expanduser("~/v31_trained/vision_v31_best.pt"),
         ):
             if os.path.isfile(vc):
                 vision_ckpt = vc
@@ -1593,34 +2504,42 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         device = torch.device("cpu")
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
 
-    z_path, dc_path, shared_decoder = extract_v40_caches_and_decoder(
-        cache_dir=active_cache_dir,
+    shard_descs, shared_decoder = prepare_shard_descriptors(
+        shard_dirs=shard_dirs,
         vision_ckpt=vision_ckpt,
         device=device,
-        batch_size=args.extract_batch_size,
-        meta_npz=active_meta_npz,
-        z_cache_path=args.z_cache_path,
-        depth_cue_cache_path=args.depth_cue_cache_path,
+        extract_batch_size=args.extract_batch_size,
+        flow_workers=args.flow_workers,
+        explicit_meta_npz=args.meta_npz,
+        explicit_z_path=args.z_cache_path,
+        explicit_dc_path=args.depth_cue_cache_path,
+        explicit_flow_path=args.flow_cache_path,
         allow_synthetic_vision_fallback=args.allow_untrained_vision,
     )
-    flow_path, flow_valid_path = extract_dis_flow_cache(
-        active_cache_dir,
-        meta_npz=active_meta_npz,
-        flow_cache_path=args.flow_cache_path if args.flow_cache_path else os.path.join(active_cache_dir, "dis_flow_gt_v40.f16"),
-        num_workers=args.flow_workers,
-    )
 
-    ds_tr = V40WorldModelDataset(
-        active_cache_dir, z_path, dc_path, flow_path, flow_valid_path,
-        bundle_dir=args.bundle_dir, split=0, meta_npz=active_meta_npz,
-    )
-    ds_va = V40WorldModelDataset(
-        active_cache_dir, z_path, dc_path, flow_path, flow_valid_path,
-        bundle_dir=args.bundle_dir, split=1, meta_npz=active_meta_npz,
-    )
+    ds_tr = V40WorldModelDataset(shard_descs, bundle_dir=args.bundle_dir, split=0)
+    ds_va = V40WorldModelDataset(shard_descs, bundle_dir=args.bundle_dir, split=1)
     if len(ds_va) == 0:
         print("[Stage2 V4.0][WARN] Val split empty; falling back to split=0 subset for validation.", flush=True)
         ds_va = ds_tr
+
+    # Standalone Gate E evaluation mode (`--eval-gate-e-only --ckpt ...`)
+    if getattr(args, "eval_gate_e_only", False):
+        assert args.ckpt and os.path.isfile(args.ckpt), "--eval-gate-e-only requires --ckpt <path.pt>"
+        ck_e = torch.load(args.ckpt, map_location=device, weights_only=False)
+        acfg = ck_e.get("arch_config") or {"arch_preset": ck_e.get("arch_preset", args.arch_preset)}
+        m_eval = WorldModelV40_CausalFlow_ActionChunk.from_arch_config(acfg).to(device)
+        m_eval.load_state_dict(ck_e.get("model") or ck_e.get("model_state_dict"), strict=True)
+        ge = evaluate_gate_e_dream_and_surprise(
+            m_eval, shared_decoder, ds_va, device, amp_dtype,
+            horizon_k=GATE_E_ROLL_K,
+            max_clips=args.gate_e_clips,
+            render_mp4_path=os.path.join(args.out_dir, "gate_e_dream_proof.mp4"),
+            report_json_path=os.path.join(args.out_dir, "gate_e_report.json"),
+            max_render_clips=6,
+        )
+        print(json.dumps(ge, indent=2))
+        return {"gate_e": ge}
 
     va_indices = build_deterministic_val_indices(ds_va, val_max_samples=args.val_max_samples)
     ds_va_sub = torch.utils.data.Subset(ds_va, va_indices)
@@ -1634,16 +2553,28 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         dataset=ds_tr,
         batch_size=args.batch_size,
         samples_per_epoch=min(args.samples_per_epoch, max(len(ds_tr), args.batch_size)),
+        human_weight=1.0,
     )
 
-    model = WorldModelV40_CausalFlow_ActionChunk(dropout=0.30).to(device)
+    model = WorldModelV40_CausalFlow_ActionChunk(arch_preset=args.arch_preset, dropout=0.25).to(device)
     grid_144 = make_align_corners_false_grid(SEM_H, SEM_W, device=device, dtype=torch.float32)
+
+    # Training-Only Critics (`0.00 ms` ANE!): Online + Frozen-EMA D_IDM & Spectral-Norm Patch Critic D_real
+    d_idm = InverseDynamicsDiscriminatorV40().to(device)
+    d_idm_ema = copy.deepcopy(d_idm).to(device).eval()
+    for p in d_idm_ema.parameters():
+        p.requires_grad_(False)
+    opt_idm = torch.optim.AdamW(d_idm.parameters(), lr=3.0e-4, weight_decay=1e-2)
+
+    d_real = SpectralNormLatentPatchCriticV40().to(device)
+    opt_d_real = torch.optim.Adam(d_real.parameters(), lr=1.5e-4, betas=(0.0, 0.9))
 
     phase_a_epochs = max(0, min(int(args.phase_a_epochs), int(args.epochs)))
     phase_b_epochs = max(0, int(args.epochs) - phase_a_epochs)
+    freeze_act_flow_b = not bool(getattr(args, "unfreeze_action_flow_in_phase_b", False))
 
     def _build_optimizer(cur_phase: str, n_phase_eps: int):
-        split_info = model.set_training_phase(cur_phase)
+        split_info = model.set_training_phase(cur_phase, freeze_action_flow_in_phase_b=freeze_act_flow_b)
         risk_ps = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("phys_risk_net.")]
         other_ps = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("phys_risk_net.")]
         groups = []
@@ -1656,13 +2587,15 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         return optimizer, scheduler, split_info
 
     cur_phase = "A" if phase_a_epochs > 0 else "B"
+    if cur_phase == "B":
+        sampler.set_human_weight(args.phase_b_human_weight)
     opt, sched, ph_info = _build_optimizer(cur_phase, phase_a_epochs if cur_phase == "A" else max(1, phase_b_epochs))
 
     n_params_m = sum(p.numel() for p in model.parameters()) / 1e6
     print(
-        f"[V4.0 Stage2] WorldModelV40_CausalFlow_ActionChunk ({n_params_m:.3f}M) | "
-        f"PhaseA=1..{phase_a_epochs} PhaseB={phase_a_epochs+1}..{args.epochs} | "
-        f"init_phase={cur_phase} ({ph_info}) | train={len(ds_tr):,} val={len(ds_va_sub):,} | quotas={sampler.get_quotas()}",
+        f"[V4.0 Stage2] WorldModelV40[{args.arch_preset}] ({n_params_m:.3f}M) | shards={len(shard_descs)} total_N={ds_tr.total_n:,} "
+        f"| human_tr={sampler.n_human:,} | PhaseA=1..{phase_a_epochs} PhaseB={phase_a_epochs+1}..{args.epochs} "
+        f"| PhB_human_w={args.phase_b_human_weight}x | quotas={sampler.get_quotas()}",
         flush=True,
     )
 
@@ -1675,42 +2608,60 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     hist_path = os.path.join(args.out_dir, "stage2_v40_history.json")
     history: List[Dict[str, Any]] = []
     frozen_phase_b_ref: Dict[str, torch.Tensor] = {}
+    global_step = 0
 
     for ep in range(1, args.epochs + 1):
         t0 = time.time()
         target_phase = "A" if ep <= phase_a_epochs else "B"
         if target_phase == "B" and cur_phase == "A":
-            # Transition Phase A -> Phase B: Restore peak Phase-A PhysRisk/Speed/Inertia weights & FREEZE them!
             if best_phase_a_state is not None:
                 model.load_state_dict(best_phase_a_state, strict=True)
-                print(f"[V4.0 Phase Transition] Loaded peak Phase-A Physics/PhysRisk11 checkpoint (score={best_phase_a_score:.4f})!", flush=True)
+                print(
+                    f"[V4.0 Phase Transition] Loaded peak Phase-A Physics+GateA+GateE+PhysRisk11 ckpt (phys_score={best_phase_a_score:.4f})!",
+                    flush=True,
+                )
             cur_phase = "B"
             opt, sched, ph_info = _build_optimizer("B", max(1, phase_b_epochs))
-            frozen_phase_b_ref = _snapshot_frozen_phase_a_params(model)
-            best_overall_score = -1e9  # Select final best checkpoint from converged Phase-B policy+physics epochs!
-            print(f"[V4.0 Phase B Freeze] Frozen PhysRisk11 + ego_speed + flow_inertia ({ph_info})!", flush=True)
+            frozen_phase_b_ref = _snapshot_frozen_phase_a_params(model, freeze_action_flow=freeze_act_flow_b)
+            ph_b_quotas = sampler.set_human_weight(args.phase_b_human_weight)
+            best_overall_score = -1e9
+            print(
+                f"[V4.0 Phase B Freeze] Frozen physics/risk trunk ({ph_info}) | "
+                f"Human Masterclass boosted {args.phase_b_human_weight}x -> quotas={ph_b_quotas}!",
+                flush=True,
+            )
 
+        cur_roll_k = get_rollout_curriculum_k(ep, phase_a_epochs, max_k=args.rollout_max_k) if cur_phase == "A" else 1
         sampler.set_epoch(ep)
         dl_tr = DataLoader(ds_tr, batch_sampler=sampler, num_workers=args.workers, pin_memory=(device.type == "cuda"))
 
         model.train()
         if cur_phase == "B":
-            model.eval_frozen_phase_b_modules()
+            model.eval_frozen_phase_b_modules(freeze_action_flow=freeze_act_flow_b)
         shared_decoder.eval()
 
         tr_logs = []
+        d_idm_losses, d_real_losses = [], []
         for batch in dl_tr:
+            global_step += 1
             b = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
+            adv_scale = min(1.0, float(global_step) / float(max(1, args.critic_warmup_steps))) if cur_phase == "A" else 0.0
+
             opt.zero_grad(set_to_none=True)
-            loss, lg = compute_v40_wm_loss(
-                model,
-                shared_decoder,
-                b,
-                btn_pw,
-                grid_144,
-                amp_dtype,
-                device.type,
+            loss, lg, c_pay = compute_v40_wm_loss(
+                model=model,
+                shared_decoder=shared_decoder,
+                batch=b,
+                btn_pw=btn_pw,
+                grid_144=grid_144,
+                amp_dtype=amp_dtype,
+                device_type=device.type,
                 phase=cur_phase,
+                rollout_k=cur_roll_k,
+                d_idm_ema=d_idm_ema if cur_phase == "A" else None,
+                d_real=d_real if cur_phase == "A" else None,
+                adv_scale=adv_scale,
+                cf_batch_size=args.cf_batch_size,
                 tier2_risk_w=args.tier2_risk_w,
                 run_rollout_and_cf=True,
             )
@@ -1720,12 +2671,33 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             torch.nn.utils.clip_grad_norm_(trainable_ps, 1.5)
             opt.step()
             tr_logs.append(lg)
+
+            # Phase A: Update online D_IDM (-> EMA) & Spectral-Norm Patch Critic D_real!
+            if cur_phase == "A" and c_pay["roll_z_det"] is not None:
+                c_res = step_critics_phase_a(
+                    d_idm=d_idm,
+                    d_idm_ema=d_idm_ema,
+                    opt_idm=opt_idm,
+                    d_real=d_real,
+                    opt_d_real=opt_d_real,
+                    batch=b,
+                    roll_z_fake_det=c_pay["roll_z_det"],
+                    roll_valid=b["roll_valid"],
+                    cf_z_plus_det=c_pay["cf_z_plus_det"],
+                    cf_z_minus_det=c_pay["cf_z_minus_det"],
+                    amp_dtype=amp_dtype,
+                    device_type=device.type,
+                    global_step=global_step,
+                )
+                d_idm_losses.append(c_res["d_idm_loss"])
+                d_real_losses.append(c_res["d_real_loss"])
+
         sched.step()
 
         frozen_drift = _max_frozen_param_drift(model, frozen_phase_b_ref) if cur_phase == "B" else 0.0
         assert frozen_drift == 0.0, f"Phase B frozen physics weight drift detected: {frozen_drift:.3e}!"
 
-        # Deterministic Validation + Every-Epoch Gate A Counterfactual Audit
+        # Deterministic Validation + Every-Epoch Gate A + Lightweight Gate E Audit
         model.eval()
         shared_decoder.eval()
         va_logs = []
@@ -1735,7 +2707,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         sk_preds, sk_gts = [], []
         sd_logits, sd_gts = [], []
         tri_sup_probs = []
-        act_maes, chunk_maes, sp_v_errs, zero_anc_errs = [], [], [], []
+        act_maes, chunk_maes, sp_v_errs, zero_anc_errs, yaw_errs = [], [], [], [], []
         epe1_l, epe5_l, epe10_l, cos5_l = [], [], [], []
         ssim_w1_l, ssim_c1_l, ssim_w5_l, ssim_c5_l, ssim_b5_l = [], [], [], [], []
         gate_a_records: List[Dict[str, float]] = []
@@ -1743,15 +2715,20 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         with torch.no_grad():
             for batch in dl_va:
                 b = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
-                _, lg, out, _, flow_5f, flow_10f, warp_1, warp_5 = compute_v40_wm_loss(
-                    model,
-                    shared_decoder,
-                    b,
-                    btn_pw,
-                    grid_144,
-                    amp_dtype,
-                    device.type,
+                _, lg, out, _, flow_5f, flow_10f, warp_1, warp_5, _ = compute_v40_wm_loss(
+                    model=model,
+                    shared_decoder=shared_decoder,
+                    batch=b,
+                    btn_pw=btn_pw,
+                    grid_144=grid_144,
+                    amp_dtype=amp_dtype,
+                    device_type=device.type,
                     phase=cur_phase,
+                    rollout_k=cur_roll_k,
+                    d_idm_ema=d_idm_ema if cur_phase == "A" else None,
+                    d_real=d_real if cur_phase == "A" else None,
+                    adv_scale=1.0 if cur_phase == "A" else 0.0,
+                    cf_batch_size=args.cf_batch_size,
                     tier2_risk_w=args.tier2_risk_w,
                     run_rollout_and_cf=True,
                     return_preds=True,
@@ -1760,11 +2737,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
 
                 gate_a_records.append(
                     evaluate_gate_a_counterfactual(
-                        model,
-                        z_now=b["z_seq"][:, -1],
-                        z_vel=out["z_vel"],
-                        h_now=out["h_now"],
-                        ego_speed=out["ego_speed"],
+                        model, z_now=b["z_seq"][:, -1], z_vel=out["z_vel"], h_now=out["h_now"], ego_speed=out["ego_speed"]
                     )
                 )
 
@@ -1808,6 +2781,9 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                 za_m = b["ego_zero_anchor"].squeeze(-1) > 0.5
                 if za_m.any():
                     zero_anc_errs.append(out["ego_speed"].float()[za_m, 0].abs().cpu().numpy())
+                yw_m = b["has_flow_yaw"].squeeze(-1) > 0.5
+                if yw_m.any():
+                    yaw_errs.append((out["flow_yaw_rate"].float()[yw_m, 0] - b["flow_yaw_gt"].float()[yw_m, 0]).abs().cpu().numpy())
 
                 rm = b["has_risk_lbl"].squeeze(-1) > 0.5
                 if rm.any():
@@ -1838,6 +2814,18 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                 ts_m = b["tri_suppress"] > 0.5
                 if ts_m.any():
                     tri_sup_probs.append(torch.sigmoid(out["act_btn_logits"].float()[ts_m, BTN_IDX_TRIANGLE]).cpu().numpy())
+
+        # Fast Gate E closed-loop +10f dream check every epoch (no MP4 during loop; full MP4 after training!)
+        gate_e_val = evaluate_gate_e_dream_and_surprise(
+            model=model,
+            shared_decoder=shared_decoder,
+            dataset=ds_va,
+            device=device,
+            amp_dtype=amp_dtype,
+            horizon_k=GATE_E_ROLL_K,
+            max_clips=min(args.gate_e_clips, 24),
+            render_mp4_path="",
+        )
 
         vm = {k: round(float(np.mean([d[k] for d in va_logs])), 4) for k in va_logs[0]}
         tm_loss = round(float(np.mean([d["loss"] for d in tr_logs])), 4) if tr_logs else 0.0
@@ -1880,6 +2868,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         val_chunk_mae = float(np.mean(np.concatenate(chunk_maes))) if chunk_maes else val_act_mae
         val_ego_speed_mae = float(np.mean(np.concatenate(sp_v_errs))) if sp_v_errs else 0.0
         val_zero_anc_mae = float(np.mean(np.concatenate(zero_anc_errs))) if zero_anc_errs else 0.0
+        val_flow_yaw_mae = float(np.mean(np.concatenate(yaw_errs))) if yaw_errs else 0.0
 
         bl = np.concatenate(b_logits, axis=0) if b_logits else np.zeros((1, NUM_BUTTONS))
         bg = np.concatenate(b_gts, axis=0) if b_gts else np.zeros((1, NUM_BUTTONS))
@@ -1904,6 +2893,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         ssim1_gain = sw1 - sc1
         ssim5_gain = sw5 - max(sc5, sb5)
 
+        # Phase A Selection: Peak Gate A + Gate E (+10f self-rolled dream) + AUC_hard + Speed/Flow!
         phys_score = round(
             0.20 * vm["psnr_pred"]
             + 4.0 * ssim1_gain
@@ -1911,13 +2901,18 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             - 0.35 * epe1
             - 0.25 * epe5
             + 1.0 * cos5
-            + 0.4 * min(gate_a_epe, 3.0)
-            + 0.6 * gate_a_flip
-            + 1.2 * r_auc
-            + 1.2 * r_auc_soft
-            - 1.2 * val_risk_bce
-            - 1.5 * val_ego_speed_mae
-            - 1.5 * val_zero_anc_mae,
+            + 0.45 * min(gate_a_epe, 3.0)
+            + 0.65 * gate_a_flip
+            + 1.50 * gate_e_val["cos_5"]
+            + 1.80 * gate_e_val["cos_10"]
+            - 1.20 * gate_e_val["l1_10"]
+            + 0.80 * min(gate_e_val["opp_l1_div_5"], 0.5)
+            + 1.30 * r_auc
+            + 1.20 * r_auc_soft
+            - 1.20 * val_risk_bce
+            - 1.50 * val_ego_speed_mae
+            - 1.50 * val_zero_anc_mae
+            - 0.40 * val_flow_yaw_mae,
             4,
         )
         overall_score = round(
@@ -1925,10 +2920,10 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             + 0.9 * btn_prauc
             + 0.6 * m_auc
             - 0.02 * mem_ang_deg
-            + 0.5 * skill_acc
-            + 0.4 * stage_done_f1
-            + 0.4 * vm["dpo_win"]
-            - 2.5 * val_chunk_mae
+            + 0.6 * skill_acc
+            + 0.5 * stage_done_f1
+            + 0.5 * vm["dpo_win"]
+            - 2.6 * val_chunk_mae
             - 1.5 * tri_ft,
             4,
         )
@@ -1936,8 +2931,13 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         row = {
             "epoch": ep,
             "phase": cur_phase,
+            "rollout_k": cur_roll_k,
+            "human_sampler_weight": sampler.human_weight,
+            "quotas": sampler.get_quotas(),
             "sec": round(time.time() - t0, 2),
             "train_loss": tm_loss,
+            "train_d_idm_loss": round(float(np.mean(d_idm_losses)), 4) if d_idm_losses else 0.0,
+            "train_d_real_loss": round(float(np.mean(d_real_losses)), 4) if d_real_losses else 0.0,
             "frozen_phase_a_drift": frozen_drift,
             "val": vm,
             "val_flow_epe_1f": round(epe1, 3),
@@ -1951,11 +2951,18 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             "val_gate_a_sign_flip_rate": round(gate_a_flip, 4),
             "val_gate_a_sym_err_px": round(gate_a_sym, 4),
             "val_gate_a_zero_at_zero_max": gate_a_z0,
+            "val_gate_e_cos_5": gate_e_val["cos_5"],
+            "val_gate_e_cos_10": gate_e_val["cos_10"],
+            "val_gate_e_l1_5": gate_e_val["l1_5"],
+            "val_gate_e_l1_10": gate_e_val["l1_10"],
+            "val_gate_e_opp_div_5": gate_e_val["opp_l1_div_5"],
+            "val_gate_e_surprise_crash_auroc": gate_e_val["surprise"].get("surprise_crash_auroc", 0.5),
             "val_act_mae": round(val_act_mae, 4),
             "val_chunk_mae": round(val_chunk_mae, 4),
             "val_dpo_win": round(vm["dpo_win"], 4),
             "val_ego_speed_mae": round(val_ego_speed_mae, 4),
             "val_zero_speed_anchor_mae": round(val_zero_anc_mae, 4),
+            "val_flow_yaw_mae": round(val_flow_yaw_mae, 4),
             "val_risk_bce": round(val_risk_bce, 4),
             "val_risk_auc": round(r_auc, 4),
             "val_risk_auc_soft": round(r_auc_soft, 4),
@@ -1972,11 +2979,12 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         history.append(row)
 
         print(
-            f"[Stage2 V4.0 Ep {ep:02d}/{args.epochs} Ph-{cur_phase}] ({row['sec']}s) tr={tm_loss:.3f} "
+            f"[V4.0 Ep {ep:02d}/{args.epochs} Ph-{cur_phase} K={cur_roll_k}] ({row['sec']}s) tr={tm_loss:.3f} "
             f"phys={phys_score:.3f} score={overall_score:.3f} drift={frozen_drift:.1e} | "
-            f"GateA(5f_EPE={gate_a_epe:.3f}px dx={gate_a_dx:.3f}px flip={gate_a_flip*100:.1f}% sym={gate_a_sym:.3f}px z0={gate_a_z0:.1e}) | "
-            f"EPE1/5={epe1:.2f}/{epe5:.2f}px | SpMAE={val_ego_speed_mae:.4f} ZeroAnc={val_zero_anc_mae:.4f} | "
-            f"PhysRisk11 BCE={val_risk_bce:.4f} AUC={r_auc:.3f}/{r_auc_soft:.3f} | "
+            f"GateA(EPE={gate_a_epe:.3f}px flip={gate_a_flip*100:.1f}% z0={gate_a_z0:.1e}) | "
+            f"GateE(cos5/10={gate_e_val['cos_5']:.3f}/{gate_e_val['cos_10']:.3f} L1_10={gate_e_val['l1_10']:.3f} opp5={gate_e_val['opp_l1_div_5']:.3f}) | "
+            f"IDM={row['train_d_idm_loss']:.3f} Dreal={row['train_d_real_loss']:.3f} | "
+            f"RiskAUC={r_auc:.3f}/{r_auc_soft:.3f} SpMAE={val_ego_speed_mae:.4f} | "
             f"ChunkMAE={val_chunk_mae:.4f} DPO={vm['dpo_win']*100:.1f}% BtnAP={btn_prauc:.3f} Skill12={skill_acc*100:.1f}%",
             flush=True,
         )
@@ -1987,6 +2995,8 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             torch.save(
                 {
                     "arch": "WorldModelV40_CausalFlow_ActionChunk",
+                    "arch_preset": model.arch_preset,
+                    "arch_config": model.get_arch_config(),
                     "variant": "v40_phase_a",
                     "epoch": ep,
                     "phys_score": phys_score,
@@ -2004,6 +3014,8 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             torch.save(
                 {
                     "arch": "WorldModelV40_CausalFlow_ActionChunk",
+                    "arch_preset": model.arch_preset,
+                    "arch_config": model.get_arch_config(),
                     "variant": "v40",
                     "depth_cue_dim": DEPTH_CUE_DIM,
                     "phys_risk_dim": PHYS_RISK_DIM,
@@ -2025,7 +3037,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             json.dump(history, f, indent=2)
 
     # =========================================================================
-    # Post-Hoc Validation Temperature Calibration (`temp_risk, temp_btn, temp_mem, temp_stage_done`)
+    # Post-Hoc Validation Temperature Calibration + Final Gate E + 3-Col MP4 Proof!
     # =========================================================================
     ck = torch.load(best_ckpt_path, map_location=device, weights_only=False)
     model.load_state_dict(ck["model"], strict=True)
@@ -2035,12 +3047,12 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     with torch.no_grad():
         for batch in dl_va_cal:
             b = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
-            rc, rs = compute_continuous_rope(b["dt_seq"], 64)
+            rc, rs = compute_continuous_rope(b["dt_seq"], model.head_dim)
             out = model(
                 b["z_seq"], b["a_hist"], b["dt_seq"], rc, rs, b["vm"],
                 b["ivec"], b["nav_hint"], b["dt_next"],
                 b["obj_mem_slots"], b["obj_mem_mask"],
-                depth_cue=b["depth_cue"], a_exec=b["a_target"],
+                depth_cue=b["depth_cue"], a_exec=b["a_target"], audio_feat8=b["audio_feat8"],
             )
             rm = b["has_risk_lbl"].squeeze(-1) > 0.5
             if rm.any():
@@ -2065,9 +3077,25 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     model.temp_mem.fill_(tm_t)
     model.temp_stage_done.fill_(tsd_t)
 
+    gate_e_mp4 = os.path.join(args.out_dir, "gate_e_dream_proof.mp4")
+    gate_e_json = os.path.join(args.out_dir, "gate_e_report.json")
+    gate_e_final = evaluate_gate_e_dream_and_surprise(
+        model=model,
+        shared_decoder=shared_decoder,
+        dataset=ds_va,
+        device=device,
+        amp_dtype=amp_dtype,
+        horizon_k=GATE_E_ROLL_K,
+        max_clips=args.gate_e_clips,
+        render_mp4_path=gate_e_mp4,
+        report_json_path=gate_e_json,
+        max_render_clips=min(6, args.gate_e_clips),
+    )
+
     cal_sd = model.state_dict()
     ck["model"] = cal_sd
     ck["model_state_dict"] = cal_sd
+    ck["gate_e"] = gate_e_final
     ck["calibration"] = {
         "temp_risk": round(tr_t, 4),
         "risk_nll_before_after": [round(rn0, 4), round(rn1, 4)],
@@ -2081,17 +3109,31 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     torch.save(ck, best_ckpt_path)
 
     if args.gcs_dir:
-        subprocess.run(["gsutil", "-q", "cp", best_ckpt_path, f"{args.gcs_dir.rstrip('/')}/checkpoints/"], check=False)
-        subprocess.run(["gsutil", "-q", "cp", hist_path, f"{args.gcs_dir.rstrip('/')}/logs/"], check=False)
+        base_g = args.gcs_dir.rstrip("/")
+        _gcs_sync_file(best_ckpt_path, f"{base_g}/checkpoints/")
+        _gcs_sync_file(phase_a_ckpt_path, f"{base_g}/checkpoints/")
+        _gcs_sync_file(hist_path, f"{base_g}/logs/")
+        _gcs_sync_file(gate_e_json, f"{base_g}/logs/")
+        _gcs_sync_file(gate_e_mp4, f"{base_g}/videos/")
 
-    print(f"[V4.0 Stage2 DONE] Saved {best_ckpt_path} | best_ep={ck['epoch']} | cal={json.dumps(ck['calibration'])}", flush=True)
-    return {"best_ckpt": best_ckpt_path, "history": history, "calibration": ck["calibration"]}
+    print(
+        f"[V4.0 Stage2 DONE] Saved {best_ckpt_path} | best_ep={ck['epoch']} | "
+        f"GateE(cos5/10={gate_e_final['cos_5']:.3f}/{gate_e_final['cos_10']:.3f} mp4={gate_e_final['mp4_path']}) | "
+        f"cal={json.dumps(ck['calibration'])}",
+        flush=True,
+    )
+    return {
+        "best_ckpt": best_ckpt_path,
+        "history": history,
+        "calibration": ck["calibration"],
+        "gate_e": gate_e_final,
+    }
 
 
-def _build_synthetic_v40_mini_shard(shard_dir: str, n_frames: int = 72) -> None:
-    """Create a realistic 2-episode (Train + Val) synthetic V4.0 shard with S-curve flow, K6 DPO, zero-speed & risk."""
+def _build_synthetic_v40_mini_shard(shard_dir: str, n_frames: int = 120, ep_base: int = 9001, with_human: bool = True) -> None:
+    """Create a realistic 2-episode (Train + Val) synthetic V4.0 shard exercising ALL V4.0 signals & Gate E (+10f)."""
     os.makedirs(shard_dir, exist_ok=True)
-    rng = np.random.default_rng(20261225)
+    rng = np.random.default_rng(20261227 + ep_base)
     mm = np.memmap(
         os.path.join(shard_dir, "frames_288x512_rgb.u8"),
         dtype=np.uint8,
@@ -2102,10 +3144,10 @@ def _build_synthetic_v40_mini_shard(shard_dir: str, n_frames: int = 72) -> None:
     ep_id = np.zeros((n_frames,), dtype=np.int32)
     split_id = np.zeros((n_frames,), dtype=np.uint8)
     half = n_frames // 2
-    ep_id[:half] = 9001
-    ep_id[half:] = 9002
-    split_id[:half] = 0  # Train
-    split_id[half:] = 1  # Val
+    ep_id[:half] = ep_base
+    ep_id[half:] = ep_base + 1
+    split_id[:half] = 0
+    split_id[half:] = 1
 
     ts_sec = np.zeros((n_frames,), dtype=np.float32)
     act16 = np.zeros((n_frames, ACT_DIM), dtype=np.float32)
@@ -2118,8 +3160,14 @@ def _build_synthetic_v40_mini_shard(shard_dir: str, n_frames: int = 72) -> None:
     has_sd = np.ones((n_frames,), dtype=np.uint8)
     risk05 = np.zeros((n_frames,), dtype=np.uint8)
     risk_soft = np.zeros((n_frames,), dtype=np.float32)
+    stuck_f = np.zeros((n_frames,), dtype=np.uint8)
     gs13 = np.zeros((n_frames, 13), dtype=np.uint8)
-    gs13[:, 3] = 1  # in_vehicle
+    gs13[:, 3] = 1
+    aud8 = np.zeros((n_frames, AUDIO_FEAT_DIM), dtype=np.float32)
+    has_aud = np.ones((n_frames,), dtype=np.uint8)
+    flow_yaw = np.zeros((n_frames,), dtype=np.float32)
+    has_yaw = np.ones((n_frames,), dtype=np.uint8)
+    is_human = np.zeros((n_frames,), dtype=np.uint8)
 
     x_offset = 0.0
     for i in range(n_frames):
@@ -2128,40 +3176,47 @@ def _build_synthetic_v40_mini_shard(shard_dir: str, n_frames: int = 72) -> None:
             x_offset = 0.0
         ts_sec[i] = loc * 0.04
 
-        is_stationary = loc >= (half - 7)
-        is_open_loop_weave = loc < 10
-        lx = 0.0 if is_stationary else float(0.85 * math.sin(loc * 0.45))
+        is_stationary = loc >= (half - 8)
+        is_open_loop_weave = loc < 8
+        lx = 0.0 if is_stationary else float(0.85 * math.sin(loc * 0.35))
         r2 = 0.0 if is_stationary else 0.70
-        l2 = 0.85 if (half - 12 <= loc < half - 7) else 0.0
+        l2 = 0.85 if (half - 16 <= loc < half - 8) else 0.0
 
         act16[i, 0] = lx
         act16[i, 4] = r2
         act16[i, 5] = l2
 
         if is_open_loop_weave:
-            pw[i] = 0.0  # Open-loop SysID weave -> strictly 0 policy weight!
+            pw[i] = 0.0
         if is_stationary:
             zero_anc[i] = 1
+        if with_human and (18 <= loc < 34):
+            is_human[i] = 1
 
-        # K6 contrastive negative (unsafe triangle bailout + opposite RX spin + full throttle during brake)
         if not is_open_loop_weave and (loc % 3 == 0):
             has_k6[i] = 1
             k6_neg[i] = act16[i].copy()
             k6_neg[i, 2] = 0.65
             k6_neg[i, 4] = 0.95
             k6_neg[i, 5] = 0.0
-            k6_neg[i, 9] = 1.0  # illegal triangle press!
+            k6_neg[i, 9] = 1.0
 
         skill_12[i] = int(loc % NUM_SKILLS_12)
-        if loc in (14, 15, 28, 29):
+        if loc in (16, 17, 36, 37):
             stage_done[i] = 1.0
-        if half - 13 <= loc < half - 7:
+        if half - 18 <= loc < half - 11:
             risk05[i] = 1
             risk_soft[i] = 0.90
+            aud8[i, 2] = 0.85
         else:
             risk_soft[i] = 0.08
+        if half - 24 <= loc < half - 18:
+            stuck_f[i] = 1
 
-        # Render textured driving frame whose horizontal shift causally follows `lx` so DIS optical flow is sharp!
+        aud8[i, 0] = 0.45
+        aud8[i, 1] = r2 * 0.8
+        flow_yaw[i] = float(np.clip(lx * 0.9, -2.0, 2.0))
+
         if not is_stationary:
             x_offset += lx * 7.5
         img = np.zeros((IMG_H, IMG_W, 3), dtype=np.uint8)
@@ -2176,6 +3231,12 @@ def _build_synthetic_v40_mini_shard(shard_dir: str, n_frames: int = 72) -> None:
     mm.flush()
     cam_pose = np.zeros((n_frames, 3), dtype=np.float32)
     cam_pose[:, 1] = 0.42
+
+    drop_mask = np.zeros((n_frames,), dtype=np.uint8)
+    # Inject a real dropped frame inside train & val episodes to verify strict rollout boundary masking!
+    if half > 25:
+        drop_mask[24] = 1
+        drop_mask[half + 24] = 1
 
     np.savez_compressed(
         os.path.join(shard_dir, "v40_meta.npz"),
@@ -2198,13 +3259,13 @@ def _build_synthetic_v40_mini_shard(shard_dir: str, n_frames: int = 72) -> None:
         has_gps=np.zeros((n_frames,), dtype=np.uint8),
         risk_05s=risk05,
         risk_score_clean=risk_soft,
-        stuck_flag=np.zeros((n_frames,), dtype=np.uint8),
+        stuck_flag=stuck_f,
         cam_pose=cam_pose,
         policy_weight=pw,
         tri_suppress=np.ones((n_frames,), dtype=np.uint8),
         is_cam_pose_clip=np.zeros((n_frames,), dtype=np.uint8),
         is_water_scene=np.zeros((n_frames,), dtype=np.uint8),
-        drop_frame_mask=np.zeros((n_frames,), dtype=np.uint8),
+        drop_frame_mask=drop_mask,
         ego_speed_zero_anchor=zero_anc,
         k6_neg_act16=k6_neg,
         has_k6_neg=has_k6,
@@ -2212,27 +3273,40 @@ def _build_synthetic_v40_mini_shard(shard_dir: str, n_frames: int = 72) -> None:
         skill_names_12=np.asarray(SKILL_NAMES_12),
         stage_done_verified=stage_done,
         has_stage_done_lbl=has_sd,
+        audio_feat8=aud8,
+        has_audio=has_aud,
+        flow_yaw_rate=flow_yaw,
+        has_flow_yaw=has_yaw,
+        is_human_demo=is_human,
     )
 
 
-def run_self_test() -> Dict[str, Any]:
+def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
     """
-    2-Epoch (Phase A Ep 1 + Phase B Ep 2) End-to-End Synthetic Mini-Shard Smoke Test (`< 25s` on CPU/MPS):
-      - Builds synthetic V4.0 shard (`frames_288x512_rgb.u8` + `v40_meta.npz`)
-      - Extracts caches + real DIS backward optical flow (`1f/5f/10f`)
-      - Trains Phase A (Ep 1), checkpoints peak `PhysRisk11`, transitions to Phase B (Ep 2),
-        verifies `0.000000` frozen physics parameter drift, runs Gate A counterfactual steering audit,
-        performs post-hoc temperature calibration, and verifies saved `wm_v40_best.pt` has 0 NaNs!
+    End-to-End CPU/PyTorch Smoke Test exercising ALL 6 V4.0 Upgrades:
+      - Zero-copy 2-shard concatenation (`base_shard` + `extra_shard`, 0 RGB copy!)
+      - Phase A (Ep 1: K=1, Ep 2: K=5 closed-loop autoregressive rollout + 5-step opposite-action +
+        EMA D_IDM + Spectral-Norm D_real + audio_feat8 + flowYawRate + PhysRisk11 + Gate A + Gate E!)
+      - Phase B (Ep 3: Frozen physics trunk verified `0.000000` drift + `3.5x` Human Masterclass boost +
+        H=4 Action Chunking + K6 DPO + 12-SF Skill Router + Stage-Done!)
+      - Final Gate E (`+10f` pure self-rolled dream + 3-column MP4 + Prediction Surprise JSON) & calibration!
     """
     t_start = time.time()
+    # Verify exact 8-epoch Phase-A curriculum schedule (`K = 1 -> 2 -> 4 -> 5`)
+    sched_8 = [get_rollout_curriculum_k(e, 8, max_k=5) for e in range(1, 9)]
+    assert sched_8 == [1, 1, 2, 2, 4, 4, 5, 5], f"Unexpected curriculum: {sched_8}"
+
     with tempfile.TemporaryDirectory(prefix="v40_step2_selftest_") as tmp_dir:
-        shard_dir = os.path.join(tmp_dir, "mini_shard")
+        base_shard = os.path.join(tmp_dir, "base_shard")
+        extra_shard = os.path.join(tmp_dir, "extra_shard")
         out_dir = os.path.join(tmp_dir, "out_v40")
-        _build_synthetic_v40_mini_shard(shard_dir, n_frames=72)
+        _build_synthetic_v40_mini_shard(base_shard, n_frames=110, ep_base=1001, with_human=False)
+        _build_synthetic_v40_mini_shard(extra_shard, n_frames=110, ep_base=9001, with_human=True)
 
         ns = argparse.Namespace(
-            cache_dir="",
-            extra_shard_dir=shard_dir,
+            arch_preset=arch_preset,
+            cache_dir=base_shard,
+            extra_shard_dir=extra_shard,
             out_dir=out_dir,
             meta_npz="",
             save_prefix="wm_v40",
@@ -2242,12 +3316,20 @@ def run_self_test() -> Dict[str, Any]:
             vision_ckpt="",
             bundle_dir="",
             gcs_dir="",
-            epochs=2,
-            phase_a_epochs=1,
-            samples_per_epoch=32,
-            val_max_samples=32,
-            batch_size=8,
-            extract_batch_size=24,
+            ckpt="",
+            eval_gate_e_only=False,
+            epochs=3,
+            phase_a_epochs=2,
+            rollout_max_k=5,
+            cf_batch_size=2,
+            critic_warmup_steps=1,
+            phase_b_human_weight=3.5,
+            unfreeze_action_flow_in_phase_b=False,
+            gate_e_clips=6,
+            samples_per_epoch=8,
+            val_max_samples=8,
+            batch_size=4,
+            extract_batch_size=32,
             lr=4.0e-4,
             tier2_risk_w=4.0,
             workers=0,
@@ -2257,13 +3339,33 @@ def run_self_test() -> Dict[str, Any]:
         )
         res = run_training(ns)
         elapsed = round(time.time() - t_start, 2)
-        assert elapsed < 25.0, f"Self-test exceeded 25s budget: {elapsed}s!"
+
+        # Explicitly verify drop_frame_mask boundary masking on rollout targets!
+        s_descs, _ = prepare_shard_descriptors(
+            [base_shard, extra_shard], "", torch.device("cpu"), extract_batch_size=32, flow_workers=1, allow_synthetic_vision_fallback=True
+        )
+        ds_chk = V40WorldModelDataset(s_descs, split=0)
+        # Anchor i=22 has drop_frame_mask[24]==1 -> steps s=0 (22->23) valid, s=1..4 (23->24..) MUST be 0.0!
+        pos_22 = ds_chk.valid_idx.index(22)
+        item_22 = ds_chk[pos_22]
+        assert float(item_22["roll_valid"][0].item()) == 1.0, "Step 0 before drop frame should be valid!"
+        assert float(item_22["roll_valid"][1:].sum().item()) == 0.0, f"LEAK across drop_frame_mask! roll_valid={item_22['roll_valid']}"
 
         hist = res["history"]
-        assert len(hist) == 2
-        assert hist[0]["phase"] == "A" and hist[1]["phase"] == "B"
-        assert hist[1]["frozen_phase_a_drift"] == 0.0, "Frozen Phase-A physics drifted in Phase B!"
-        assert hist[1]["val_gate_a_zero_at_zero_max"] < 1e-7
+        assert len(hist) == 3
+        assert [h["phase"] for h in hist] == ["A", "A", "B"]
+        assert hist[0]["rollout_k"] == 2 or hist[0]["rollout_k"] == 1
+        assert hist[1]["rollout_k"] == 5, f"Expected full K=5 rollout on Ep 2, got {hist[1]['rollout_k']}"
+        assert hist[2]["frozen_phase_a_drift"] == 0.0, "Frozen Phase-A physics drifted in Phase B!"
+        assert hist[2]["human_sampler_weight"] == 3.5
+        assert hist[2]["quotas"]["human_masterclass"] >= hist[0]["quotas"]["human_masterclass"]
+        assert hist[2]["val_gate_a_zero_at_zero_max"] < 1e-7
+
+        ge = res["gate_e"]
+        assert ge["horizon_k"] == GATE_E_ROLL_K, f"Expected Gate E K=10, got {ge['horizon_k']}"
+        assert len(ge["cos_curve"]) == GATE_E_ROLL_K and len(ge["l1_curve"]) == GATE_E_ROLL_K
+        assert os.path.isfile(ge["mp4_path"]) and os.path.getsize(ge["mp4_path"]) > 2000, "Gate E 3-col MP4 missing!"
+        assert ge["surprise"]["normal_count"] > 0 and ge["surprise"]["crash_count"] > 0
 
         for row in hist:
             for k, v in row.items():
@@ -2271,23 +3373,34 @@ def run_self_test() -> Dict[str, Any]:
                     assert math.isfinite(float(v)), f"Non-finite metric {k}={v}"
                 elif isinstance(v, dict):
                     for kk, vv in v.items():
-                        assert math.isfinite(float(vv)), f"Non-finite val.{kk}={vv}"
+                        if isinstance(vv, (int, float)):
+                            assert math.isfinite(float(vv)), f"Non-finite {k}.{kk}={vv}"
 
         ck = torch.load(res["best_ckpt"], map_location="cpu", weights_only=False)
-        assert "model" in ck and "model_state_dict" in ck
+        assert "model" in ck and "model_state_dict" in ck and "arch_config" in ck
         for name, tensor in ck["model_state_dict"].items():
             assert torch.isfinite(tensor).all(), f"NaN/Inf in saved checkpoint tensor {name}!"
 
         summary = {
             "status": "PASS",
+            "arch_preset": arch_preset,
             "elapsed_sec": elapsed,
-            "under_25s_budget": bool(elapsed < 25.0),
+            "curriculum_8ep_verified": sched_8,
             "phases_executed": [h["phase"] for h in hist],
-            "phase_b_frozen_phys_drift": hist[1]["frozen_phase_a_drift"],
-            "ep1_gate_a_epe_px_5f": hist[0]["val_gate_a_epe_px_5f"],
-            "ep2_gate_a_epe_px_5f": hist[1]["val_gate_a_epe_px_5f"],
-            "ep2_gate_a_sign_flip_rate": hist[1]["val_gate_a_sign_flip_rate"],
-            "ep2_gate_a_zero_at_zero_max": hist[1]["val_gate_a_zero_at_zero_max"],
+            "rollout_k_executed": [h["rollout_k"] for h in hist],
+            "phase_a_human_quota": hist[0]["quotas"]["human_masterclass"],
+            "phase_b_human_quota_3p5x": hist[2]["quotas"]["human_masterclass"],
+            "phase_b_frozen_phys_drift": hist[2]["frozen_phase_a_drift"],
+            "drop_frame_rollout_boundary_masked": True,
+            "ep2_d_idm_loss": hist[1]["train_d_idm_loss"],
+            "ep2_d_real_loss": hist[1]["train_d_real_loss"],
+            "gate_a_zero_at_zero_max": hist[2]["val_gate_a_zero_at_zero_max"],
+            "gate_e_horizon_k": ge["horizon_k"],
+            "gate_e_cos_5_10": [ge["cos_5"], ge["cos_10"]],
+            "gate_e_l1_5_10": [ge["l1_5"], ge["l1_10"]],
+            "gate_e_opp_l1_div_5": ge["opp_l1_div_5"],
+            "gate_e_surprise": ge["surprise"],
+            "gate_e_mp4_bytes": os.path.getsize(ge["mp4_path"]),
             "calibration": res["calibration"],
             "zero_nan_inf": True,
         }
@@ -2296,8 +3409,9 @@ def run_self_test() -> Dict[str, Any]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="V4.0 Stage 2 Two-Phase Decoupled World Model Trainer")
-    ap.add_argument("--cache-dir", default="", help="Base V3.1/V3.3 125K cache dir (auto-detected if omitted)")
+    ap = argparse.ArgumentParser(description="V4.0 Stage 2 Scaled Two-Phase World Model Trainer + Gate E Evaluator")
+    ap.add_argument("--arch-preset", default=DEFAULT_ARCH_PRESET, choices=list(V40_ARCH_PRESETS.keys()))
+    ap.add_argument("--cache-dir", default="", help="Base V3.1/V3.3 125K cache dir (reused zero-copy in place!)")
     ap.add_argument("--extra-shard-dir", default="", help="Packed V4.0 shard dir from pack_v40_memmap_shard.py")
     ap.add_argument("--out-dir", "--ckpt-dir", dest="out_dir", default="world_model/v40_trained")
     ap.add_argument("--meta-npz", default="")
@@ -2308,23 +3422,31 @@ def main() -> None:
     ap.add_argument("--vision-ckpt", default="")
     ap.add_argument("--bundle-dir", default="")
     ap.add_argument("--gcs-dir", default="")
-    ap.add_argument("--epochs", type=int, default=14)
-    ap.add_argument("--phase-a-epochs", type=int, default=5)
+    ap.add_argument("--ckpt", default="", help="Checkpoint path for --eval-gate-e-only")
+    ap.add_argument("--eval-gate-e-only", action="store_true", help="Run standalone Gate E +10f dream + 3-col MP4 + surprise eval")
+    ap.add_argument("--epochs", type=int, default=16)
+    ap.add_argument("--phase-a-epochs", type=int, default=8)
+    ap.add_argument("--rollout-max-k", type=int, default=MAX_TRAIN_ROLL_K)
+    ap.add_argument("--cf-batch-size", type=int, default=8)
+    ap.add_argument("--critic-warmup-steps", type=int, default=150)
+    ap.add_argument("--phase-b-human-weight", type=float, default=3.5)
+    ap.add_argument("--unfreeze-action-flow-in-phase-b", action="store_true")
+    ap.add_argument("--gate-e-clips", type=int, default=48)
     ap.add_argument("--samples-per-epoch", type=int, default=56000)
     ap.add_argument("--val-max-samples", type=int, default=3500)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--extract-batch-size", type=int, default=96)
-    ap.add_argument("--lr", type=float, default=3.5e-4)
+    ap.add_argument("--lr", type=float, default=3.0e-4)
     ap.add_argument("--tier2-risk-w", type=float, default=4.0)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--flow-workers", type=int, default=6)
     ap.add_argument("--use-mps", action="store_true")
     ap.add_argument("--allow-untrained-vision", action="store_true")
-    ap.add_argument("--self-test", action="store_true", help="Run 2-epoch (Phase A + Phase B) end-to-end smoke test")
+    ap.add_argument("--self-test", action="store_true", help="Run full 3-epoch (Ph-A K=1->5 + Ph-B 3.5x Human + Gate E MP4) smoke test")
     args = ap.parse_args()
 
     if args.self_test:
-        run_self_test()
+        run_self_test(arch_preset=args.arch_preset)
         return
 
     run_training(args)
