@@ -1904,6 +1904,61 @@ async def api_v3_minimap_nav() -> Response:
     return await _cached_upstream_get("v3_minimap_nav", "/api/v3/minimap_nav", 0.060, "application/json", timeout=1.5, empty_204=False)
 
 
+@app.get("/api/v3/gpu/features")
+async def api_v3_gpu_features_get(eval: int = 1) -> Response:
+    assert _client is not None
+    qs = f"?eval={1 if eval else 0}"
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/v3/gpu/features{qs}", timeout=2.0)
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc), "features": []}, status_code=502)
+
+
+@app.post("/api/v3/gpu/features")
+async def api_v3_gpu_features_post(request: Request) -> Response:
+    body = await request.body()
+    assert _client is not None
+    try:
+        r = await _client.post(
+            f"{UPSTREAM}/api/v3/gpu/features",
+            content=body,
+            headers={"Content-Type": "application/json"},
+            timeout=3.0,
+        )
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.delete("/api/v3/gpu/features")
+async def api_v3_gpu_features_delete(request: Request, id: str = "") -> Response:
+    body = await request.body()
+    assert _client is not None
+    qs = f"?id={id}" if id else ""
+    try:
+        r = await _client.request(
+            "DELETE",
+            f"{UPSTREAM}/api/v3/gpu/features{qs}",
+            content=body if body else None,
+            headers={"Content-Type": "application/json"} if body else None,
+            timeout=3.0,
+        )
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.delete("/api/v3/gpu/features/{feature_id}")
+async def api_v3_gpu_features_delete_by_id(feature_id: str) -> Response:
+    assert _client is not None
+    try:
+        r = await _client.delete(f"{UPSTREAM}/api/v3/gpu/features/{feature_id}", timeout=3.0)
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
 @app.get("/api/v3/lease")
 async def api_v3_lease() -> JSONResponse:
     v3_data: Dict[str, Any] = {}
@@ -3392,6 +3447,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
 <div class="wrap">
   <div class="bar">
     <span class="pill desk-only" id="pConn">⚪ 連線中</span>
+    <span class="pill mono" id="pAppBuild" style="background:#082f49;border:1px solid #0284c7;color:#7dd3fc;font-weight:800;font-size:10.5px;" title="目前執行中的 PS5 AI Studio Release 版本與編譯時間">v4.0-gpu</span>
     <span class="pill mono desk-only" id="pFps">0 FPS</span>
     <span class="pill desk-only" id="pBranch">待命</span>
     <span class="pill mono desk-only" id="pHud">HP - • ★0</span>
@@ -3469,6 +3525,13 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
         <div class="m-head" style="flex-direction:column;align-items:stretch;gap:5px;">
           <div class="v3-bar-row">
             <span class="pill mono" id="mEngineBadge" style="background:#172554;border:1px solid #38bdf8;color:#7dd3fc;font-weight:900;">🧠 V3.3-FlowWarp-PhysRisk</span>
+            <span id="mEngineSwitchWrap" style="display:inline-flex;gap:3px;align-items:center;" title="世界模型引擎切換（V4.0 尚未安裝時會自動安全退回 V3.3）">
+              <button type="button" class="v3-ctrl-btn" id="btnEngAuto" onclick="setV3WorldModelEngine('auto')" style="padding:2px 6px;font-size:10px;">自動</button>
+              <button type="button" class="v3-ctrl-btn on" id="btnEngV3" onclick="setV3WorldModelEngine('v3')" style="padding:2px 6px;font-size:10px;">V3.3</button>
+              <button type="button" class="v3-ctrl-btn" id="btnEngV4" onclick="setV3WorldModelEngine('v4')" style="padding:2px 6px;font-size:10px;">V4.0</button>
+              <button type="button" class="v3-ctrl-btn" id="btnEngV5" onclick="setV3WorldModelEngine('v5')" style="padding:2px 6px;font-size:10px;display:none;">V5 JEPA</button>
+            </span>
+            <span class="pill mono" id="mEngineFallbackPill" style="display:none;background:#431407;border:1px solid #f97316;color:#fdba74;font-weight:800;font-size:10px;">↩ 自動退回 V3.3</span>
             <span class="pill mono" id="mRunState" style="color:#94a3b8;">⚪ V3 模型待命中</span>
             <span class="pill mono" id="mLatPill" style="color:#bae6fd;">Vision -ms • WM -ms</span>
             <span class="pill mono" id="mSpeedPill" style="color:#67e8f9;">🏎️ 時速 0.00</span>
@@ -3482,6 +3545,8 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
               <button class="v3-ctrl-btn on" id="btnCfgVlmAssist" onclick="toggleV3Config('vlmAssistEnabled')">🧠 VLM協助: ON</button>
               <button class="v3-ctrl-btn on" id="btnCfgVlmMapSell" onclick="toggleV3Config('vlmMapAndSellOnly')">🗺️ 僅地圖/賣車VLM: ON</button>
               <button class="v3-ctrl-btn on" id="btnCfgStageLock" onclick="toggleV3Config('intentStageLockEnabled')">🔒 防倒退鎖: ON</button>
+              <button class="v3-ctrl-btn on" id="btnCfgEventOcr" onclick="toggleV3Config('eventROIOcrEnabled')" title="按需 EventROI OCR（AI 停止時恆為 0%，可隨時關閉省 GPU）">👁️ EventROI OCR: ON</button>
+              <button class="v3-ctrl-btn on" id="btnCfgContGpuRoi" onclick="toggleV3Config('continuousEventROIEnabled')" title="Metal GPU 連續 EventROI 匹配開關（關閉可省 GPU）">⚡ GPU EventROI: ON</button>
               <button class="v3-ctrl-btn" id="btnV3Record" onclick="toggleV3Recording()" style="margin-left:auto;">⏺ 開始資料收集錄影</button>
               <span class="mono" id="txtV3CfgMsg" style="color:#94a3b8;font-size:10px;"></span>
             </div>
@@ -3510,6 +3575,50 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
               <button class="v3-ctrl-btn tag-btn" id="btnMarkHardEx" onclick="markV3HardExample()">📌 標記此卡點進下輪訓練資料</button>
             </div>
             <div class="mono" id="txtHardTagStatus" style="font-size:10px;color:#cbd5e1;display:none;margin-top:4px;"></div>
+          </details>
+
+          <details class="adv-det" id="gpuRoiWorkbench" ontoggle="onGpuRoiToggle(this.open)" style="margin-top:6px;">
+            <summary class="mono">⚡ Metal GPU ROI 特徵庫 &amp; 即時匹配工作台（拖曳框選畫面特徵 → 註冊 GPU 2D 掃描 → 複製 JS 規則）▾</summary>
+            <div style="display:grid;grid-template-columns:minmax(280px,480px) minmax(260px,1fr);gap:10px;margin-top:8px;align-items:start;">
+              <div>
+                <div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
+                  <button type="button" class="v3-ctrl-btn on" onclick="captureGpuRoiFrame()">📸 擷取 PS5 畫面</button>
+                  <button type="button" class="v3-ctrl-btn" onclick="resetGpuRoiBox()">↺ 重設框選</button>
+                  <span class="pill mono" id="gpuRoiMetalBadge" style="margin-left:auto;font-size:10px;background:#0a192f;border:1px solid #38bdf8;color:#7dd3fc;">Metal GPU 待查詢</span>
+                </div>
+                <div style="position:relative;border:1px solid #334155;border-radius:8px;overflow:hidden;background:#020617;">
+                  <canvas id="gpuRoiCanvas" width="480" height="270" style="width:100%;height:auto;display:block;cursor:crosshair;touch-action:none;"></canvas>
+                </div>
+                <div class="mono" style="font-size:10px;color:#94a3b8;margin-top:4px;display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                  <span>💡 在畫面上按住滑鼠左鍵拖曳框選目標圖示/字樣/提示條</span>
+                  <span id="gpuRoiCoordText" style="color:#38bdf8;">ROI: [0.35, 0.35, 0.65, 0.65]</span>
+                </div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+                  <input id="gpuFeatId" class="mono" placeholder="特徵 ID (例: key_clone_prompt)" style="padding:5px 7px;font-size:11px;background:#0a111f;color:#e2e8f0;border:1px solid #334155;border-radius:6px;">
+                  <input id="gpuFeatLabel" placeholder="中文說明 (例: 複製鑰匙提示)" style="padding:5px 7px;font-size:11px;background:#0a111f;color:#e2e8f0;border:1px solid #334155;border-radius:6px;">
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:4px;">
+                  <label class="mono" style="font-size:9.5px;color:#94a3b8;">x0<input id="gpuRoiX0" type="number" step="0.01" min="0" max="1" value="0.35" oninput="syncGpuRoiFromInputs()" style="width:100%;padding:3px 4px;font-size:10.5px;background:#0a111f;color:#7dd3fc;border:1px solid #243554;border-radius:4px;"></label>
+                  <label class="mono" style="font-size:9.5px;color:#94a3b8;">y0<input id="gpuRoiY0" type="number" step="0.01" min="0" max="1" value="0.35" oninput="syncGpuRoiFromInputs()" style="width:100%;padding:3px 4px;font-size:10.5px;background:#0a111f;color:#7dd3fc;border:1px solid #243554;border-radius:4px;"></label>
+                  <label class="mono" style="font-size:9.5px;color:#94a3b8;">x1<input id="gpuRoiX1" type="number" step="0.01" min="0" max="1" value="0.65" oninput="syncGpuRoiFromInputs()" style="width:100%;padding:3px 4px;font-size:10.5px;background:#0a111f;color:#7dd3fc;border:1px solid #243554;border-radius:4px;"></label>
+                  <label class="mono" style="font-size:9.5px;color:#94a3b8;">y1<input id="gpuRoiY1" type="number" step="0.01" min="0" max="1" value="0.65" oninput="syncGpuRoiFromInputs()" style="width:100%;padding:3px 4px;font-size:10.5px;background:#0a111f;color:#7dd3fc;border:1px solid #243554;border-radius:4px;"></label>
+                  <label class="mono" style="font-size:9.5px;color:#fbbf24;">門檻<input id="gpuFeatThr" type="number" step="0.02" min="0.05" max="0.99" value="0.62" style="width:100%;padding:3px 4px;font-size:10.5px;background:#0a111f;color:#fde047;border:1px solid #451a03;border-radius:4px;"></label>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <button type="button" class="v3-ctrl-btn on" id="btnRegisterGpuFeat" onclick="registerGpuFeature()" style="border-color:#22c55e;color:#86efac;">⚡ 擷取並註冊到 Metal GPU</button>
+                  <button type="button" class="v3-ctrl-btn" onclick="refreshGpuFeatures()">🔄 立即重測分數</button>
+                  <span class="mono" id="gpuFeatStatusMsg" style="font-size:10px;color:#94a3b8;"></span>
+                </div>
+                <div class="mono" style="font-size:10px;color:#64748b;background:#060c18;border:1px solid #1e293b;border-radius:6px;padding:4px 7px;">
+                  JS 腳本直接呼叫：<code style="color:#a5f3fc;">ctx.gpu.matched("id", 0.62)</code> · <code style="color:#a5f3fc;">ctx.gpu.score("id")</code> · <code style="color:#a5f3fc;">obs.gpuFeatures["id"]</code>
+                </div>
+                <div id="gpuFeatList" style="display:flex;flex-direction:column;gap:5px;max-height:210px;overflow-y:auto;">
+                  <div class="mono" style="font-size:10.5px;color:#64748b;padding:6px;">尚未註冊任何 GPU ROI 特徵（零 GPU/CPU 負擔）</div>
+                </div>
+              </div>
+            </div>
           </details>
         </div>
 
@@ -5845,6 +5954,13 @@ const v3ConfigState = {
   vlmAssistEnabled: true,
   vlmMapAndSellOnly: true,
   intentStageLockEnabled: true,
+  eventROIOcrEnabled: true,
+  continuousEventROIEnabled: true,
+  worldModelEngine: 'auto',
+  activeEngine: 'v3',
+  v4Available: false,
+  v5Available: false,
+  fallbackReason: null,
   recording: false
 };
 
@@ -5883,7 +5999,45 @@ function syncV3ConfigUI(d) {
   if (typeof d.vlmAssistEnabled === 'boolean') v3ConfigState.vlmAssistEnabled = d.vlmAssistEnabled;
   if (typeof d.vlmMapAndSellOnly === 'boolean') v3ConfigState.vlmMapAndSellOnly = d.vlmMapAndSellOnly;
   if (typeof d.intentStageLockEnabled === 'boolean') v3ConfigState.intentStageLockEnabled = d.intentStageLockEnabled;
+  if (typeof d.eventROIOcrEnabled === 'boolean') v3ConfigState.eventROIOcrEnabled = d.eventROIOcrEnabled;
+  if (typeof d.continuousEventROIEnabled === 'boolean') v3ConfigState.continuousEventROIEnabled = d.continuousEventROIEnabled;
+  if (typeof d.worldModelEngine === 'string' && d.worldModelEngine) v3ConfigState.worldModelEngine = d.worldModelEngine;
+  else if (typeof d.requestedEngine === 'string' && d.requestedEngine) v3ConfigState.worldModelEngine = d.requestedEngine;
+  const bBuild = document.getElementById('pAppBuild');
+  if (bBuild && typeof d.appBuildBadge === 'string' && d.appBuildBadge) {
+    bBuild.textContent = d.appBuildBadge;
+  }
+  if (typeof d.activeEngine === 'string' && d.activeEngine) v3ConfigState.activeEngine = d.activeEngine;
+  if (typeof d.v4Available === 'boolean') v3ConfigState.v4Available = d.v4Available;
+  if (typeof d.v5Available === 'boolean') v3ConfigState.v5Available = d.v5Available;
+  if (d.fallbackReason !== undefined) v3ConfigState.fallbackReason = d.fallbackReason || null;
   v3ConfigState.recording = !!d.recording;
+
+  const bAuto = document.getElementById('btnEngAuto');
+  const bV3 = document.getElementById('btnEngV3');
+  const bV4 = document.getElementById('btnEngV4');
+  const bV5 = document.getElementById('btnEngV5');
+  if (bAuto) bAuto.className = `v3-ctrl-btn ${v3ConfigState.worldModelEngine === 'auto' ? 'on' : ''}`;
+  if (bV3) bV3.className = `v3-ctrl-btn ${v3ConfigState.worldModelEngine === 'v3' ? 'on' : ''}`;
+  if (bV4) {
+    bV4.className = `v3-ctrl-btn ${v3ConfigState.worldModelEngine === 'v4' ? 'on' : ''}`;
+    bV4.textContent = v3ConfigState.v4Available ? 'V4.0' : 'V4.0 (未裝)';
+  }
+  if (bV5) {
+    bV5.style.display = (v3ConfigState.v5Available || v3ConfigState.worldModelEngine === 'v5') ? 'inline-block' : 'none';
+    bV5.className = `v3-ctrl-btn ${v3ConfigState.worldModelEngine === 'v5' ? 'on' : ''}`;
+    bV5.textContent = v3ConfigState.v5Available ? 'V5 JEPA' : 'V5 (未裝)';
+  }
+  const fbPill = document.getElementById('mEngineFallbackPill');
+  if (fbPill) {
+    if (v3ConfigState.fallbackReason) {
+      fbPill.style.display = 'inline-block';
+      fbPill.textContent = `↩ 自動退回 ${v3ConfigState.activeEngine.toUpperCase()}`;
+      fbPill.title = `V4.0 尚未就緒 (${v3ConfigState.fallbackReason})，安全沿用 V3.3`;
+    } else {
+      fbPill.style.display = 'none';
+    }
+  }
 
   const b1 = document.getElementById('btnCfgVlmAssist');
   if (b1) {
@@ -5900,11 +6054,323 @@ function syncV3ConfigUI(d) {
     b3.textContent = `🔒 防倒退鎖: ${v3ConfigState.intentStageLockEnabled ? 'ON' : 'OFF'}`;
     b3.className = `v3-ctrl-btn ${v3ConfigState.intentStageLockEnabled ? 'on' : ''}`;
   }
+  const bOcr = document.getElementById('btnCfgEventOcr');
+  if (bOcr) {
+    bOcr.textContent = `👁️ EventROI OCR: ${v3ConfigState.eventROIOcrEnabled ? 'ON' : 'OFF'}`;
+    bOcr.className = `v3-ctrl-btn ${v3ConfigState.eventROIOcrEnabled ? 'on' : ''}`;
+  }
+  const bGpuRoi = document.getElementById('btnCfgContGpuRoi');
+  if (bGpuRoi) {
+    bGpuRoi.textContent = `⚡ GPU EventROI: ${v3ConfigState.continuousEventROIEnabled ? 'ON' : 'OFF'}`;
+    bGpuRoi.className = `v3-ctrl-btn ${v3ConfigState.continuousEventROIEnabled ? 'on' : ''}`;
+  }
   const bRec = document.getElementById('btnV3Record');
   if (bRec) {
     const fCntRec = Number(d.recordedFrames || 0);
     bRec.textContent = v3ConfigState.recording ? `⏹ 停止資料收集 (${fCntRec}幀)` : '⏺ 開始資料收集錄影';
     bRec.className = `v3-ctrl-btn ${v3ConfigState.recording ? 'rec-on' : ''}`;
+  }
+}
+
+async function setV3WorldModelEngine(mode) {
+  const norm = String(mode || 'auto').toLowerCase();
+  v3ConfigState.worldModelEngine = norm;
+  syncV3ConfigUI({ ...lastV22Data, worldModelEngine: norm });
+  const msg = document.getElementById('txtV3CfgMsg');
+  if (msg) { msg.textContent = `⏳ 切換世界模型至 ${norm.toUpperCase()}...`; msg.style.color = '#7dd3fc'; }
+  try {
+    const r = await fetch('/api/v3/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ worldModelEngine: norm })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.ok !== false) {
+      syncV3ConfigUI(j);
+      if (msg) {
+        if (j.fallbackReason) {
+          msg.textContent = `⚠️ V4.0 未安裝，已自動退回 ${j.modelVersion || 'V3.3'}`;
+          msg.style.color = '#fbbf24';
+        } else {
+          msg.textContent = `✅ 引擎切換完成: ${j.modelVersion || norm}`;
+          msg.style.color = '#86efac';
+        }
+      }
+      pollV22Models();
+    } else {
+      if (msg) { msg.textContent = `⚠️ 引擎切換失敗: ${j.error || r.status}`; msg.style.color = '#fbbf24'; }
+    }
+  } catch (e) {
+    if (msg) { msg.textContent = `❌ 引擎切換錯誤: ${e}`; msg.style.color = '#f87171'; }
+  }
+}
+
+// =========================================================================
+// Metal GPU ROI Feature Registry Workbench (0% idle traffic when collapsed)
+// =========================================================================
+const gpuRoiState = {
+  img: null,
+  roi: [0.35, 0.35, 0.65, 0.65],
+  dragging: false,
+  startX: 0,
+  startY: 0,
+  pollTimer: null,
+  canvasBound: false,
+};
+
+function _clamp01(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
+function _bindGpuRoiCanvasEvents() {
+  if (gpuRoiState.canvasBound) return;
+  const cv = document.getElementById('gpuRoiCanvas');
+  if (!cv) return;
+  gpuRoiState.canvasBound = true;
+  const ptOf = (ev) => {
+    const r = cv.getBoundingClientRect();
+    const clientX = ev.touches ? ev.touches[0].clientX : ev.clientX;
+    const clientY = ev.touches ? ev.touches[0].clientY : ev.clientY;
+    return [_clamp01((clientX - r.left) / Math.max(1, r.width)), _clamp01((clientY - r.top) / Math.max(1, r.height))];
+  };
+  const onDown = (ev) => {
+    ev.preventDefault();
+    const [x, y] = ptOf(ev);
+    gpuRoiState.dragging = true;
+    gpuRoiState.startX = x;
+    gpuRoiState.startY = y;
+    gpuRoiState.roi = [x, y, Math.min(1, x + 0.02), Math.min(1, y + 0.02)];
+    _syncGpuRoiInputsFromState();
+    drawGpuRoiCanvas();
+  };
+  const onMove = (ev) => {
+    if (!gpuRoiState.dragging) return;
+    ev.preventDefault();
+    const [x, y] = ptOf(ev);
+    const x0 = Math.min(gpuRoiState.startX, x);
+    const y0 = Math.min(gpuRoiState.startY, y);
+    const x1 = Math.max(gpuRoiState.startX, x);
+    const y1 = Math.max(gpuRoiState.startY, y);
+    gpuRoiState.roi = [x0, y0, Math.max(x0 + 0.015, x1), Math.max(y0 + 0.015, y1)];
+    _syncGpuRoiInputsFromState();
+    drawGpuRoiCanvas();
+  };
+  const onUp = () => { gpuRoiState.dragging = false; drawGpuRoiCanvas(); };
+  cv.addEventListener('mousedown', onDown);
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+  cv.addEventListener('touchstart', onDown, { passive: false });
+  window.addEventListener('touchmove', onMove, { passive: false });
+  window.addEventListener('touchend', onUp);
+}
+
+function _syncGpuRoiInputsFromState() {
+  const [x0, y0, x1, y1] = gpuRoiState.roi.map(v => Number(_clamp01(v).toFixed(3)));
+  const e0 = document.getElementById('gpuRoiX0');
+  const e1 = document.getElementById('gpuRoiY0');
+  const e2 = document.getElementById('gpuRoiX1');
+  const e3 = document.getElementById('gpuRoiY1');
+  if (e0) e0.value = x0.toFixed(3);
+  if (e1) e1.value = y0.toFixed(3);
+  if (e2) e2.value = x1.toFixed(3);
+  if (e3) e3.value = y1.toFixed(3);
+  const lbl = document.getElementById('gpuRoiCoordText');
+  if (lbl) lbl.textContent = `ROI: [${x0.toFixed(3)}, ${y0.toFixed(3)}, ${x1.toFixed(3)}, ${y1.toFixed(3)}]`;
+}
+
+function syncGpuRoiFromInputs() {
+  let x0 = _clamp01(document.getElementById('gpuRoiX0')?.value);
+  let y0 = _clamp01(document.getElementById('gpuRoiY0')?.value);
+  let x1 = _clamp01(document.getElementById('gpuRoiX1')?.value);
+  let y1 = _clamp01(document.getElementById('gpuRoiY1')?.value);
+  if (x1 <= x0 + 0.01) x1 = Math.min(1, x0 + 0.05);
+  if (y1 <= y0 + 0.01) y1 = Math.min(1, y0 + 0.05);
+  gpuRoiState.roi = [x0, y0, x1, y1];
+  const lbl = document.getElementById('gpuRoiCoordText');
+  if (lbl) lbl.textContent = `ROI: [${x0.toFixed(3)}, ${y0.toFixed(3)}, ${x1.toFixed(3)}, ${y1.toFixed(3)}]`;
+  drawGpuRoiCanvas();
+}
+
+function resetGpuRoiBox() {
+  gpuRoiState.roi = [0.35, 0.35, 0.65, 0.65];
+  _syncGpuRoiInputsFromState();
+  drawGpuRoiCanvas();
+}
+
+function drawGpuRoiCanvas() {
+  const cv = document.getElementById('gpuRoiCanvas');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (gpuRoiState.img && gpuRoiState.img.complete && gpuRoiState.img.naturalWidth > 0) {
+    ctx.drawImage(gpuRoiState.img, 0, 0, cv.width, cv.height);
+  } else {
+    ctx.fillStyle = '#060d1c';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.fillStyle = '#64748b';
+    ctx.font = '12px monospace';
+    ctx.fillText('點擊「📸 擷取 PS5 畫面」載入即時影格以框選 ROI', 48, cv.height / 2);
+  }
+  const [x0, y0, x1, y1] = gpuRoiState.roi;
+  const rx = x0 * cv.width, ry = y0 * cv.height;
+  const rw = (x1 - x0) * cv.width, rh = (y1 - y0) * cv.height;
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+  ctx.fillRect(rx, ry, rw, rh);
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(rx, ry, rw, rh);
+  ctx.fillStyle = '#0ea5e9';
+  ctx.fillRect(rx, Math.max(0, ry - 15), Math.min(140, Math.max(78, rw)), 15);
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = 'bold 10px monospace';
+  ctx.fillText(`ROI ${(rw / cv.width * 100).toFixed(0)}%×${(rh / cv.height * 100).toFixed(0)}%`, rx + 4, Math.max(11, ry - 4));
+}
+
+function captureGpuRoiFrame() {
+  _bindGpuRoiCanvasEvents();
+  const status = document.getElementById('gpuFeatStatusMsg');
+  if (status) { status.textContent = '⏳ 擷取即時畫面中...'; status.style.color = '#7dd3fc'; }
+  const img = new Image();
+  img.onload = () => {
+    gpuRoiState.img = img;
+    drawGpuRoiCanvas();
+    if (status) { status.textContent = `✅ 已擷取 (${img.naturalWidth}×${img.naturalHeight})`; status.style.color = '#86efac'; }
+  };
+  img.onerror = () => {
+    if (status) { status.textContent = '⚠️ 畫面尚未串流'; status.style.color = '#fbbf24'; }
+  };
+  img.src = `/api/frame_hd.jpg?t=${Date.now()}`;
+}
+
+function onGpuRoiToggle(isOpen) {
+  _bindGpuRoiCanvasEvents();
+  if (gpuRoiState.pollTimer) {
+    clearInterval(gpuRoiState.pollTimer);
+    gpuRoiState.pollTimer = null;
+  }
+  if (isOpen) {
+    if (!gpuRoiState.img) captureGpuRoiFrame();
+    else drawGpuRoiCanvas();
+    refreshGpuFeatures();
+    gpuRoiState.pollTimer = setInterval(() => {
+      const det = document.getElementById('gpuRoiWorkbench');
+      if (det && det.open) refreshGpuFeatures();
+    }, 1200);
+  }
+}
+
+async function refreshGpuFeatures() {
+  const listEl = document.getElementById('gpuFeatList');
+  const badge = document.getElementById('gpuRoiMetalBadge');
+  try {
+    const r = await fetch('/api/v3/gpu/features?eval=1', { cache: 'no-store' });
+    const j = await r.json();
+    if (badge) {
+      if (j.metalGPUActive) {
+        badge.textContent = `⚡ Metal GPU 啟用中 (${Number(j.count || 0)} 個特徵)`;
+        badge.style.borderColor = '#22c55e';
+        badge.style.color = '#86efac';
+      } else {
+        badge.textContent = `⚠️ CPU 回退 (${Number(j.count || 0)} 個特徵)`;
+        badge.style.borderColor = '#f59e0b';
+        badge.style.color = '#fde047';
+      }
+    }
+    const feats = Array.isArray(j.features) ? j.features : [];
+    if (!listEl) return;
+    if (feats.length === 0) {
+      listEl.innerHTML = '<div class="mono" style="font-size:10.5px;color:#64748b;padding:6px;">尚未註冊任何 GPU ROI 特徵（零 GPU/CPU 負擔）</div>';
+      return;
+    }
+    listEl.innerHTML = feats.map(f => {
+      const sc = Number(f.liveScore || 0);
+      const thr = Number(f.threshold || 0.62);
+      const pct = Math.max(0, Math.min(100, sc * 100));
+      const matched = Boolean(f.matched);
+      const barColor = matched ? '#22c55e' : (sc >= thr * 0.75 ? '#facc15' : '#38bdf8');
+      const ms = Number(f.computeMs || 0).toFixed(2);
+      const snippet = String(f.jsSnippet || `ctx.gpu.matched("${f.id}", ${thr.toFixed(2)})`);
+      const escId = String(f.id || '').replace(/'/g, "\\'");
+      const escSnip = snippet.replace(/"/g, '&quot;');
+      const roiTxt = Array.isArray(f.roi) ? f.roi.map(v => Number(v).toFixed(2)).join(',') : '';
+      return `
+        <div style="background:#0a1222;border:1px solid ${matched ? '#22c55e' : '#1e293b'};border-radius:7px;padding:6px 8px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="mono" style="font-weight:800;font-size:11px;color:${matched ? '#4ade80' : '#e2e8f0'};">${f.id}</span>
+            <span style="font-size:10.5px;color:#94a3b8;">${f.label || ''}</span>
+            <span class="mono" style="margin-left:auto;font-size:10.5px;font-weight:800;color:${barColor};">${pct.toFixed(1)}% / ${(thr * 100).toFixed(0)}%</span>
+            <span class="mono" style="font-size:9.5px;color:#64748b;">${ms}ms</span>
+          </div>
+          <div style="height:5px;background:#0f172a;border-radius:99px;overflow:hidden;margin:4px 0;">
+            <div style="height:100%;width:${pct.toFixed(1)}%;background:${barColor};transition:width 0.18s ease;"></div>
+          </div>
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            <span class="mono" style="font-size:9.5px;color:#64748b;">ROI:[${roiTxt}]</span>
+            <button type="button" class="v3-ctrl-btn" data-snip="${escSnip}" onclick="copyGpuJsRule(this.dataset.snip)" style="margin-left:auto;padding:2px 6px;font-size:9.5px;">📋 複製 JS 規則</button>
+            <button type="button" class="v3-ctrl-btn" onclick="deleteGpuFeature('${escId}')" style="padding:2px 6px;font-size:9.5px;border-color:#7f1d1d;color:#fca5a5;">🗑️ 刪除</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+  } catch (e) {
+    if (badge) { badge.textContent = '❌ 無法連線 :8766'; badge.style.color = '#f87171'; }
+  }
+}
+
+async function registerGpuFeature() {
+  const idEl = document.getElementById('gpuFeatId');
+  const lblEl = document.getElementById('gpuFeatLabel');
+  const thrEl = document.getElementById('gpuFeatThr');
+  const msg = document.getElementById('gpuFeatStatusMsg');
+  const rawId = (idEl?.value || '').trim() || `roi_${Date.now().toString(36).slice(-4)}`;
+  const label = (lblEl?.value || '').trim() || rawId;
+  const threshold = Math.max(0.05, Math.min(0.99, Number(thrEl?.value || 0.62)));
+  syncGpuRoiFromInputs();
+  if (msg) { msg.textContent = '⏳ GPU 特徵擷取中...'; msg.style.color = '#7dd3fc'; }
+  try {
+    const r = await fetch('/api/v3/gpu/features', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: rawId, label, roi: gpuRoiState.roi, threshold, enabled: true })
+    });
+    const j = await r.json();
+    if (r.ok && j.ok) {
+      if (idEl) idEl.value = '';
+      if (lblEl) lblEl.value = '';
+      if (msg) { msg.textContent = `✅ 已註冊「${j.feature?.id || rawId}」至 Metal GPU`; msg.style.color = '#86efac'; }
+      refreshGpuFeatures();
+    } else {
+      if (msg) { msg.textContent = `⚠️ 註冊失敗: ${j.error || r.status}`; msg.style.color = '#fbbf24'; }
+    }
+  } catch (e) {
+    if (msg) { msg.textContent = `❌ 錯誤: ${e}`; msg.style.color = '#f87171'; }
+  }
+}
+
+async function deleteGpuFeature(id) {
+  const msg = document.getElementById('gpuFeatStatusMsg');
+  try {
+    const r = await fetch(`/api/v3/gpu/features?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const j = await r.json();
+    if (r.ok && j.ok) {
+      if (msg) { msg.textContent = `🗑️ 已刪除 ${id}`; msg.style.color = '#cbd5e1'; }
+      refreshGpuFeatures();
+    }
+  } catch (e) {
+    if (msg) { msg.textContent = `❌ 刪除失敗: ${e}`; msg.style.color = '#f87171'; }
+  }
+}
+
+function copyGpuJsRule(snippet) {
+  const msg = document.getElementById('gpuFeatStatusMsg');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(snippet).then(() => {
+      if (msg) { msg.textContent = `📋 已複製: ${snippet}`; msg.style.color = '#a5f3fc'; }
+    });
+  } else if (msg) {
+    msg.textContent = snippet;
   }
 }
 

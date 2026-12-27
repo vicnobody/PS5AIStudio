@@ -300,7 +300,7 @@ enum V3MeaningInterpreter {
     static func friendlyTagZh(_ rawTag: String) -> String {
         let clean = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.isEmpty || clean == "NONE" || clean.contains("neural_passthrough") {
-            return "🧠 V3.3 神經直通"
+            return "🧠 世界模型神經直通"
         }
         let lower = clean.lowercased()
         if lower.contains("corridor_sf_drive") || lower.contains("opt_a_drive_pass") { return "🛣️ 三合一走廊巡航" }
@@ -1234,7 +1234,8 @@ struct V3CompactS0SafetyCard: View {
         if !ov.isEmpty && ov != "NONE" {
             return (V3MeaningInterpreter.friendlyTagZh(ov), .mint)
         }
-        return ("🧠 V3.3 ML", .cyan)
+        let shortVer = out.modelVersion.contains("V4") ? "V4.0" : "V3.3"
+        return ("🧠 \(shortVer) ML", out.modelVersion.contains("V4") ? .purple : .cyan)
     }
 
     private func gaugeRow(title: String, val01: Double, displayText: String, color: Color) -> some View {

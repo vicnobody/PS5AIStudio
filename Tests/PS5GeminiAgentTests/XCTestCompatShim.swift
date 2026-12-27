@@ -157,6 +157,17 @@ public func XCTFail(_ message: String = "") {
     Issue.record(Comment(rawValue: message))
 }
 
+public func XCTAssertNil<T>(_ expression: @autoclosure () throws -> T?, _ message: @autoclosure () -> String = "") {
+    do {
+        let val = try expression()
+        if val != nil { DirectTestRecorder.shared.record("XCTAssertNil failed: got \(String(describing: val)) \(message())") }
+        #expect(val == nil, Comment(rawValue: message()))
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertNil threw: \(error) \(message())")
+        Issue.record("XCTAssertNil threw: \(error) \(message())")
+    }
+}
+
 public func XCTUnwrap<T>(_ expression: @autoclosure () throws -> T?, _ message: @autoclosure () -> String = "") throws -> T {
     guard let val = try expression() else {
         DirectTestRecorder.shared.record("XCTUnwrap failed: \(message())")
@@ -235,6 +246,50 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func fsm_callCountsAndRecentTransitionsTrackCallReturnAndLoops() throws {
         try runSkipping { try V3MinimalFSMTests().testCallCountsAndRecentTransitionsTrackCallReturnAndLoops() }
     }
+
+    // WorldModelV40Tests (V4.0 + V5.0 JEPA Multi-Gen Engine Contract)
+    @Test func v40_engineResolutionAndSafeAutoFallbackMatrix() throws {
+        try runSkipping { try WorldModelV40Tests().testEngineResolutionAndSafeAutoFallbackMatrix() }
+    }
+    @Test func v40_latentSpaceIdSafetyFuseRejectsMismatch() throws {
+        try runSkipping { try WorldModelV40Tests().testLatentSpaceIdSafetyFuseRejectsMismatch() }
+    }
+    @Test func v40_packAudioFeat8MatchesPythonShardOrderAndZeroAtZero() {
+        WorldModelV40Tests().testPackAudioFeat8MatchesPythonShardOrderAndZeroAtZero()
+    }
+    @Test func v40_softmaxSkillLogitsAndManifestTemperatureLoading() throws {
+        try runSkipping { try WorldModelV40Tests().testSoftmaxSkillLogitsAndManifestTemperatureLoading() }
+    }
+    @Test func v40_parseS0OutputV4HeadsAndV3BackwardCompatibility() throws {
+        try runSkipping { try WorldModelV40Tests().testParseS0OutputV4HeadsAndV3BackwardCompatibility() }
+    }
+    @Test func v40_dynamicStatefulJEPAVisionInputResetRules() throws {
+        try runSkipping { try WorldModelV40Tests().testDynamicStatefulJEPAVisionInputResetRules() }
+    }
+    @Test func v40_minimalFSMHostSerializesV4AndCapsWithZeroNaN() throws {
+        try runSkipping { try WorldModelV40Tests().testMinimalFSMHostSerializesV4AndCapsWithZeroNaN() }
+    }
+    @Test func v40_appConfigEngineFlagParsing() throws {
+        try runSkipping { try WorldModelV40Tests().testAppConfigEngineFlagParsing() }
+    }
+    @Test func v40_liveCoreMLSwitchEngineSyncFallbackAndCapabilities() throws {
+        try runSkipping { try WorldModelV40Tests().testLiveCoreMLSwitchEngineSyncFallbackAndCapabilities() }
+    }
+    @Test func metal_visionPreprocessorParityAndSpeedBenchmark() throws {
+        try runSkipping { try WorldModelV40Tests().testMetalVisionPreprocessorParityAndSpeedBenchmark() }
+    }
+    @Test func metal_featureMatcherParityAndSpeedBenchmark() throws {
+        try runSkipping { try WorldModelV40Tests().testMetalFeatureMatcherParityAndSpeedBenchmark() }
+    }
+    @Test func metal_jpegEncoderDirectPixelBufferBenchmark() throws {
+        try runSkipping { try WorldModelV40Tests().testMetalJPEGEncoderDirectPixelBufferBenchmark() }
+    }
+    @Test func metal_gpuFeatureRegistryPersistenceAndFSMCtxGpu() throws {
+        try runSkipping { try WorldModelV40Tests().testGPUFeatureRegistryPersistenceAndFSMCtxGpu() }
+    }
+    @Test func night_minimapDarkThemeWaterAndShoreDetection() throws {
+        try runSkipping { try WorldModelV40Tests().testNighttimeDarkThemeMinimapWaterAndShoreDetection() }
+    }
 }
 
 @_cdecl("ps5_run_all_tests")
@@ -258,6 +313,20 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MinimalFSMTests.testCPUFeatureMatcherParityOnRealBlocker4Frames", { try V3MinimalFSMTests().testCPUFeatureMatcherParityOnRealBlocker4Frames() }),
         ("V3MinimalFSMTests.testOptADrivingShieldAllScenarios", { try V3MinimalFSMTests().testOptADrivingShieldAllScenarios() }),
         ("V3MinimalFSMTests.testCallCountsAndRecentTransitionsTrackCallReturnAndLoops", { try V3MinimalFSMTests().testCallCountsAndRecentTransitionsTrackCallReturnAndLoops() }),
+        ("WorldModelV40Tests.testEngineResolutionAndSafeAutoFallbackMatrix", { try WorldModelV40Tests().testEngineResolutionAndSafeAutoFallbackMatrix() }),
+        ("WorldModelV40Tests.testLatentSpaceIdSafetyFuseRejectsMismatch", { try WorldModelV40Tests().testLatentSpaceIdSafetyFuseRejectsMismatch() }),
+        ("WorldModelV40Tests.testPackAudioFeat8MatchesPythonShardOrderAndZeroAtZero", { WorldModelV40Tests().testPackAudioFeat8MatchesPythonShardOrderAndZeroAtZero() }),
+        ("WorldModelV40Tests.testSoftmaxSkillLogitsAndManifestTemperatureLoading", { try WorldModelV40Tests().testSoftmaxSkillLogitsAndManifestTemperatureLoading() }),
+        ("WorldModelV40Tests.testParseS0OutputV4HeadsAndV3BackwardCompatibility", { try WorldModelV40Tests().testParseS0OutputV4HeadsAndV3BackwardCompatibility() }),
+        ("WorldModelV40Tests.testDynamicStatefulJEPAVisionInputResetRules", { try WorldModelV40Tests().testDynamicStatefulJEPAVisionInputResetRules() }),
+        ("WorldModelV40Tests.testMinimalFSMHostSerializesV4AndCapsWithZeroNaN", { try WorldModelV40Tests().testMinimalFSMHostSerializesV4AndCapsWithZeroNaN() }),
+        ("WorldModelV40Tests.testAppConfigEngineFlagParsing", { try WorldModelV40Tests().testAppConfigEngineFlagParsing() }),
+        ("WorldModelV40Tests.testLiveCoreMLSwitchEngineSyncFallbackAndCapabilities", { try WorldModelV40Tests().testLiveCoreMLSwitchEngineSyncFallbackAndCapabilities() }),
+        ("WorldModelV40Tests.testMetalVisionPreprocessorParityAndSpeedBenchmark", { try WorldModelV40Tests().testMetalVisionPreprocessorParityAndSpeedBenchmark() }),
+        ("WorldModelV40Tests.testMetalFeatureMatcherParityAndSpeedBenchmark", { try WorldModelV40Tests().testMetalFeatureMatcherParityAndSpeedBenchmark() }),
+        ("WorldModelV40Tests.testMetalJPEGEncoderDirectPixelBufferBenchmark", { try WorldModelV40Tests().testMetalJPEGEncoderDirectPixelBufferBenchmark() }),
+        ("WorldModelV40Tests.testGPUFeatureRegistryPersistenceAndFSMCtxGpu", { try WorldModelV40Tests().testGPUFeatureRegistryPersistenceAndFSMCtxGpu() }),
+        ("WorldModelV40Tests.testNighttimeDarkThemeMinimapWaterAndShoreDetection", { try WorldModelV40Tests().testNighttimeDarkThemeMinimapWaterAndShoreDetection() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
     var passed = 0

@@ -67,7 +67,8 @@ let shouldLaunchNativeApp: Bool = {
 if shouldLaunchNativeApp {
     MainActor.assumeIsolated {
         let controller = NativeStudioWindowController(
-            initialGoal: parsedForApp?.goal ?? "找一輛車並開去噴漆店賣掉"
+            initialGoal: parsedForApp?.goal ?? "找一輛車並開去噴漆店賣掉",
+            initialEnginePreference: WorldModelEngineSelection.parse(parsedForApp?.worldModelEngine)
         )
         controller.runAppLoop()
     }

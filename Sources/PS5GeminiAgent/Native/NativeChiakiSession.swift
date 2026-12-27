@@ -55,6 +55,7 @@ public final class NativePS5StudioModel: ObservableObject {
     let resourceSampler = SystemResourceSampler()
     public let worldModelV3 = WorldModelV3Pipeline()
     public let minimalFSM = V3MinimalFSMController()
+    public let gpuFeatureRegistry = V3GPUFeatureRegistry()
     public let slidingWindowBuffer = V3SlidingWindowBuffer()
     public let liveClipRecorder = V3LiveClipRecorder()
     public let audioEventAnalyzer = V3AudioEventAnalyzer()
@@ -98,6 +99,14 @@ public final class NativePS5StudioModel: ObservableObject {
 
     @Published public var v3Output: V3PipelineOutput = .empty
     @Published public var v3LiveVitality: V3LiveVitalitySnapshot = .initial
+    @Published public var worldModelEnginePreference: WorldModelEngineSelection = .auto
+    @Published public var activeWorldModelEngine: String = "v3"
+    @Published public var activeLatentSpaceId: String = "vis_v31_64x18x32"
+    @Published public var v4ModelAvailable: Bool = false
+    @Published public var v4B3ModelAvailable: Bool = false
+    @Published public var v5ModelAvailable: Bool = false
+    @Published public var worldModelFallbackReason: String? = nil
+    @Published public var isSwitchingWorldModelEngine: Bool = false
     @Published public var v3GoalText: String = "找一輛車並開去噴漆店賣掉"
     @Published public var v3StatusText: String = "⏳ V3 世界模型待載入..."
     @Published public var v3DepthPreview: CGImage? = nil
@@ -141,7 +150,25 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
     }
-    @Published public var autoStartMinimalFSM: Bool = true
+    /// Pause-safe default: NEVER auto-start MinimalFSM/AI on fresh App restart unless explicitly enabled in-session via `/api/v3/config`!
+    @Published public var autoStartMinimalFSM: Bool = false
+    /// On-demand EventROI OCR toggle (strictly 0% when AI stopped or toggled OFF; throttled to <= 1.2 Hz on active event states only).
+    @Published public var eventROIOcrEnabled: Bool = (UserDefaults.standard.object(forKey: "ps5_v3_event_roi_ocr_enabled") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(eventROIOcrEnabled, forKey: "ps5_v3_event_roi_ocr_enabled")
+            if !eventROIOcrEnabled {
+                v3EventOCRCachedLines = []
+                if !v3ContinuousOCREnabled { v3LiveOCRLines = [] }
+            }
+        }
+    }
+    /// Master toggle for continuous live Metal GPU EventROI feature matching (`false` = 0% GPU/CPU ROI matching).
+    @Published public var continuousEventROIEnabled: Bool = (UserDefaults.standard.object(forKey: "ps5_v3_continuous_event_roi_enabled") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(continuousEventROIEnabled, forKey: "ps5_v3_continuous_event_roi_enabled")
+            minimalFSM.matcher.continuousEventROIEnabled = continuousEventROIEnabled
+        }
+    }
     @Published public var legacyRuleBasedEnabled: Bool = false
     @Published public var defaultMinimalFSMEntrySkill: String = "main_loop"
 
@@ -247,6 +274,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private let slidingWindowFrameGate = SlidingWindowFrameGate()
     private var v3LastUISyncAt: TimeInterval = 0
     private var v3LastWindowUISyncAt: TimeInterval = 0
+    private var lastPadHUDPublishTs: TimeInterval = 0
     public var isNativeWindowVisible: Bool = false
     private var v3PrevS1WasInVehicle: Bool = false
     private var v3LastAutoR3RecenterAt: TimeInterval = 0
@@ -351,7 +379,16 @@ public final class NativePS5StudioModel: ObservableObject {
                 route: out.s1.route,
                 minimapGeo: out.s1.minimapGeo,
                 audio: cur.audio,
-                v3LiveOCRSample: cur.v3LiveOCRSample
+                v3LiveOCRSample: cur.v3LiveOCRSample,
+                modelVersion: out.modelVersion,
+                wmSurprise: out.wmSurprise,
+                zSurprise: Double(out.v3.zSurprise),
+                stageDoneProb: out.stageDoneProb,
+                neuralFlowYawRate: out.neuralFlowYawRate,
+                topSkillName: out.topSkillName,
+                topSkillProb: out.topSkillProb,
+                actChunk: out.actChunk,
+                skillProbs: out.skillProbs
             )
             latest = merged
             latestDict = merged.toDictionary()
@@ -415,7 +452,11 @@ public final class NativePS5StudioModel: ObservableObject {
 
     // MARK: - Init
 
-    public init(initialGoal: String? = nil, startBackgroundServices: Bool = true) {
+    public init(
+        initialGoal: String? = nil,
+        initialEnginePreference: WorldModelEngineSelection? = nil,
+        startBackgroundServices: Bool = true
+    ) {
         let creds = ChiakiHostCredentials.loadFromChiakiPlist()
         self.credentials = creds
         self.hostIP = creds?.hostIP ?? "192.168.100.128"
@@ -439,6 +480,19 @@ public final class NativePS5StudioModel: ObservableObject {
             self.v3InvertCameraPitchY = UserDefaults.standard.bool(forKey: "ps5_v3_invert_camera_pitch_y")
         }
 
+        let resolvedEnginePref: WorldModelEngineSelection = {
+            if let explicit = initialEnginePreference {
+                return explicit
+            }
+            if let saved = UserDefaults.standard.string(forKey: "ps5.worldModel.enginePreference"),
+               let parsed = WorldModelEngineSelection.parse(saved) {
+                return parsed
+            }
+            return .auto
+        }()
+        self.worldModelEnginePreference = resolvedEnginePref
+        self.worldModelV3.requestedEnginePreference = resolvedEnginePref
+
         let defaultDatasetsDir: String = {
             if let saved = UserDefaults.standard.string(forKey: "ps5_training_datasets_dir"), !saved.isEmpty {
                 return saved
@@ -451,11 +505,22 @@ public final class NativePS5StudioModel: ObservableObject {
 
         self.worldModelV3.setInvertCameraPitchY(self.v3InvertCameraPitchY)
         self.worldModelV3.vlmAssistEnabled = self.v3VLMAssistEnabled
+        self.minimalFSM.matcher.continuousEventROIEnabled = self.continuousEventROIEnabled
         self.worldModelV3.vlmMapAndSellOnly = self.v3VLMMapAndSellOnly
         self.worldModelV3.intentStageLockEnabled = self.v3IntentStageLockEnabled
+        let initV4Avail = self.worldModelV3.refreshV4Availability(projectDir: resolvedProjectDir())
+        self.v4ModelAvailable = initV4Avail.v4Available
+        self.v4B3ModelAvailable = initV4Avail.v4B3Available
+        self.v5ModelAvailable = self.worldModelV3.isV5ModelAvailable
+        self.activeLatentSpaceId = self.worldModelV3.latentSpaceId
         self.v3RuleEntries = self.worldModelV3.ruleEngine.statusEntries()
 
         self.minimalFSM.ensureInitialized(projectDir: resolvedProjectDir())
+        self.gpuFeatureRegistry.attachProjectDir(resolvedProjectDir())
+        let profForMatcher = self.computeProfiler
+        self.minimalFSM.matcher.onGpuMatchTelemetry = { ms in
+            profForMatcher.record(lane: "GPU", task: "V3 Metal EventROI", durationMs: ms)
+        }
         self.menuShopCatalog = GTA6MenuShopCatalog.loadOrCreateDefault(at: menuCatalogFileURL)
         self.savedEpisodes = TrainingDatasetRecorder.loadSavedEpisodes(from: URL(fileURLWithPath: defaultDatasetsDir))
 
@@ -588,8 +653,66 @@ public final class NativePS5StudioModel: ObservableObject {
             for _ in 0..<40 {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 guard let self else { return }
+                self.syncWorldModelEnginePublishedState()
                 self.v3StatusText = self.worldModelV3.statusSummary
                 if self.worldModelV3.isLoaded || self.worldModelV3.loadError != nil { break }
+            }
+        }
+    }
+
+    public func syncWorldModelEnginePublishedState() {
+        let req = worldModelV3.requestedEnginePreference
+        let act = worldModelV3.activeEngine
+        let latSpace = worldModelV3.latentSpaceId
+        let v4 = worldModelV3.isV4ModelAvailable
+        let v4B3 = worldModelV3.isV4B3ModelAvailable
+        let v5 = worldModelV3.isV5ModelAvailable
+        let fb = worldModelV3.fallbackReason
+        if worldModelEnginePreference != req { worldModelEnginePreference = req }
+        if activeWorldModelEngine != act { activeWorldModelEngine = act }
+        if activeLatentSpaceId != latSpace { activeLatentSpaceId = latSpace }
+        if v4ModelAvailable != v4 { v4ModelAvailable = v4 }
+        if v4B3ModelAvailable != v4B3 { v4B3ModelAvailable = v4B3 }
+        if v5ModelAvailable != v5 { v5ModelAvailable = v5 }
+        if worldModelFallbackReason != fb { worldModelFallbackReason = fb }
+    }
+
+    public func refreshWorldModelEngineAvailability() {
+        let avail = worldModelV3.refreshV4Availability(projectDir: resolvedProjectDir())
+        let v5 = worldModelV3.isV5ModelAvailable
+        if v4ModelAvailable != avail.v4Available { v4ModelAvailable = avail.v4Available }
+        if v4B3ModelAvailable != avail.v4B3Available { v4B3ModelAvailable = avail.v4B3Available }
+        if v5ModelAvailable != v5 { v5ModelAvailable = v5 }
+    }
+
+    public func setWorldModelEngine(_ preference: WorldModelEngineSelection) {
+        worldModelEnginePreference = preference
+        UserDefaults.standard.set(preference.rawValue, forKey: "ps5.worldModel.enginePreference")
+        let projDir = resolvedProjectDir()
+        let avail = worldModelV3.refreshV4Availability(projectDir: projDir)
+        v4ModelAvailable = avail.v4Available
+        v4B3ModelAvailable = avail.v4B3Available
+        isSwitchingWorldModelEngine = true
+        v3StatusText = "⏳ 切換世界模型引擎至 \(preference.shortTag)..."
+        worldModelV3.switchEngine(preference: preference, projectDir: projDir) { [weak self] ok, fb in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSwitchingWorldModelEngine = false
+                self.syncWorldModelEnginePublishedState()
+                self.v3StatusText = self.worldModelV3.statusSummary
+                let activeVer = self.worldModelV3.modelVersionTag
+                if ok {
+                    if let fb, !fb.isEmpty {
+                        self.statusMessage = "⚠️ V4.0 尚未就緒（\(fb)），已自動退回 \(activeVer)"
+                        self.appendTimeline(source: "⚙️ 引擎退回", detail: "請求 \(preference.shortTag) → 自動退回 \(activeVer) (\(fb))")
+                    } else {
+                        self.statusMessage = "🧠 世界模型引擎已切換：\(activeVer)"
+                        self.appendTimeline(source: "⚙️ 引擎切換", detail: "pref=\(preference.rawValue) → active=\(activeVer)")
+                    }
+                } else {
+                    self.statusMessage = "❌ 世界模型引擎切換失敗：\(fb ?? "unknown")"
+                    self.appendTimeline(source: "❌ 引擎切換", detail: "pref=\(preference.rawValue) 失敗：\(fb ?? "unknown")")
+                }
             }
         }
     }
@@ -598,7 +721,8 @@ public final class NativePS5StudioModel: ObservableObject {
         vlmAssistEnabled: Bool? = nil,
         vlmMapAndSellOnly: Bool? = nil,
         intentStageLockEnabled: Bool? = nil,
-        invertCameraPitchY: Bool? = nil
+        invertCameraPitchY: Bool? = nil,
+        worldModelEngine: WorldModelEngineSelection? = nil
     ) {
         if let v = vlmAssistEnabled { v3VLMAssistEnabled = v }
         if let v = vlmMapAndSellOnly { v3VLMMapAndSellOnly = v }
@@ -610,6 +734,9 @@ public final class NativePS5StudioModel: ObservableObject {
             intentStageLockEnabled: intentStageLockEnabled,
             invertCameraPitchY: invertCameraPitchY
         )
+        if let eng = worldModelEngine {
+            setWorldModelEngine(eng)
+        }
         if !worldModelV3.vlmAssistEnabled {
             localMetaVLMStatus = "🔇 已關閉（V3 單一思維鏈純 ANE · 0% GPU）"
         } else if worldModelV3.vlmMapAndSellOnly {
@@ -617,7 +744,7 @@ public final class NativePS5StudioModel: ObservableObject {
         }
         appendTimeline(
             source: "⚙️ V3 配置",
-            detail: "vlmAssist=\(worldModelV3.vlmAssistEnabled) mapSellOnly=\(worldModelV3.vlmMapAndSellOnly) stageLock=\(worldModelV3.intentStageLockEnabled)"
+            detail: "vlmAssist=\(worldModelV3.vlmAssistEnabled) mapSellOnly=\(worldModelV3.vlmMapAndSellOnly) stageLock=\(worldModelV3.intentStageLockEnabled) engine=\(worldModelEnginePreference.rawValue)->\(worldModelV3.activeEngine)"
         )
     }
 
@@ -1572,6 +1699,7 @@ public final class NativePS5StudioModel: ObservableObject {
         let queueRef = v3InferQueue
         let clipRecRef = liveClipRecorder
         let clipTelemRef = liveClipTelemetryCache
+        let audioRef = audioEventAnalyzer
         decoder.setDecodedPixelBufferHandler { pb in
             if clipRecRef.isRecording {
                 clipRecRef.appendFrameIfDue(
@@ -1584,7 +1712,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 gate.latestSeq &+= 1
                 gate.latestPB = pb
             }
-            Self.kickV3EventInference(gate: gate, wm: wmRef, profiler: profRef, queue: queueRef, clipTelemetry: clipTelemRef)
+            Self.kickV3EventInference(gate: gate, wm: wmRef, profiler: profRef, queue: queueRef, clipTelemetry: clipTelemRef, audioAnalyzer: audioRef)
         }
     }
 
@@ -1606,7 +1734,8 @@ public final class NativePS5StudioModel: ObservableObject {
         wm wmRef: WorldModelV3Pipeline,
         profiler profRef: ComputeTimelineProfiler,
         queue queueRef: DispatchQueue,
-        clipTelemetry clipTelemRef: LiveClipTelemetryCache
+        clipTelemetry clipTelemRef: LiveClipTelemetryCache,
+        audioAnalyzer audioRef: V3AudioEventAnalyzer
     ) {
         let shouldStart: Bool = gate.lock.withLock {
             guard gate.autoRunActive, !gate.inFlight, gate.latestPB != nil, gate.latestSeq != gate.lastDispatchedSeq else {
@@ -1682,6 +1811,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     )
 
                     let stepT0 = CFAbsoluteTimeGetCurrent()
+                    let audioNow = audioRef.currentSnapshot(nowTs: nowTs)
                     let stepOut = wmRef.step(
                         pixelBuffer: job.pb,
                         nowTs: nowTs,
@@ -1689,16 +1819,25 @@ public final class NativePS5StudioModel: ObservableObject {
                         humanTakeover: job.passive,
                         projectDir: job.projDir,
                         ruleHints: ruleHints,
-                        frameId: job.seq
+                        frameId: job.seq,
+                        audioSnapshot: audioNow
                     )
                     let stepWallMs = (CFAbsoluteTimeGetCurrent() - stepT0) * 1000.0
                     if stepOut.valid {
                         clipTelemRef.updateFromV3Step(stepOut)
                         let visMs = max(0.4, stepOut.s1.visionMs)
                         let wmMs = max(0.3, stepOut.s0.wmMs)
-                        let cpuPostMs = max(0.4, min(25.0, stepWallMs - (visMs + wmMs)))
+                        let prepGpuMs = max(0.0, stepOut.s1.preprocessGpuMs)
+                        let laneGpuMs = max(0.0, stepOut.s1.lane.gpuMs)
+                        let cpuPostMs = max(0.1, min(25.0, stepWallMs - (visMs + wmMs + prepGpuMs + laneGpuMs)))
                         profRef.record(lane: "ANE", task: "V3 Vision", durationMs: visMs)
                         profRef.record(lane: "ANE", task: "V3 WorldModel", durationMs: wmMs)
+                        if prepGpuMs > 0.01 {
+                            profRef.record(lane: "GPU", task: "V3 Metal 視覺前處理", durationMs: prepGpuMs)
+                        }
+                        if laneGpuMs > 0.01 {
+                            profRef.record(lane: "GPU", task: "V3 Metal 車道感測", durationMs: laneGpuMs)
+                        }
                         profRef.record(lane: "CPU", task: "V3 S0+FSM", durationMs: cpuPostMs)
                         profRef.tickBlock("v3_vision")
                         profRef.tickBlock("v3_s1")
@@ -1997,6 +2136,9 @@ public final class NativePS5StudioModel: ObservableObject {
                     let activeStackForOCR = minimalFSM.activeCallStack
                     let nearDestOCRWindow = (v3LastDestInMinimapAtTs > 0) && ((nowTs - v3LastDestInMinimapAtTs) <= 45.0)
                     let isShopOrMapSkillNow = activeStackForOCR.contains("sell_car_menu") || activeStackForOCR.contains("set_paynspray_waypoint")
+                    // Only run door-prompt OCR when ACTUALLY inside `steal_car` or `qte_lockpick` (NOT while walking in `lock_and_approach_target`!).
+                    let isStealOrLockpickForOCR = activeStackForOCR.contains("steal_car")
+                        || activeStackForOCR.contains("qte_lockpick")
                     let isMenuForOCR = (cachedOut.s1.state == .menu)
                     let isMapForOCR = (cachedOut.s1.state == .map)
                     // Stage-5.6.6: When stationary in_vehicle (incl. passenger seat `換座位 ⇨` / `觀看 R3`, immune to 1★ minimapDiff spikes via flowMagMean!),
@@ -2007,16 +2149,18 @@ public final class NativePS5StudioModel: ObservableObject {
                     let isStationaryVehicleForOCR = inVehicleContextForOCR
                         && (cachedOut.flowMagMean < 0.025 || (cachedOut.egoSpeed < 0.12 && cachedOut.s1.motionEma < 1.2))
                     let fullEventOCRTrigger = nearDestOCRWindow || isMenuForOCR || isMapForOCR || isShopOrMapSkillNow
-                    let shouldRunEventOCR = !v3ContinuousOCREnabled && (fullEventOCRTrigger || isStationaryVehicleForOCR)
-                    if shouldRunEventOCR && !v3EventOCRInFlight && (nowTs - v3EventOCRLastStartTs) >= 0.60, let pbForOCR = pbNow {
+                    let shouldRunEventOCR = isAIRunning && eventROIOcrEnabled && !v3ContinuousOCREnabled && (fullEventOCRTrigger || isStationaryVehicleForOCR || isStealOrLockpickForOCR)
+                    let ocrMinIntervalSec: Double = isStealOrLockpickForOCR ? 0.85 : 1.25
+                    if shouldRunEventOCR && !v3EventOCRInFlight && (nowTs - v3EventOCRLastStartTs) >= ocrMinIntervalSec, let pbForOCR = pbNow {
                         v3EventOCRInFlight = true
                         v3EventOCRLastStartTs = nowTs
-                        // Stage-5.6.1 / 5.6.4b / 5.6.6: GTA VI pause map often classifies as s1 == .menu while left legend is open -> trigger map-card OCR whenever set_paynspray_waypoint / navigate_menu_atlas / .map is active!
-                        // Stage-5.6.4b: Always include bottom-left shop row desc (`出售載具賺錢`/`可出售`/`更換車牌`) & bottom-right payout/prompt (`已元交您 $2,230`, `換座位`, `觀看`) when menu/map/near-PayNSpray/shop-skill!
-                        // Stage-5.6.6: When triggered solely by stationary in_vehicle, scan ONLY the tight bottom-right ROI (`換座位` / `觀看`).
+                        // Stage-5.6.1 / 5.6.4b / 5.6.6 / #1373:
+                        // - When `steal_car` / `qte_lockpick` / `lock_and_approach_target` is active, include center door-prompt & smartphone ROI
+                        //   (`△ 複製鑰匙` / `鑰匙複製器` / `□ 破窗` / `勾門鎖`) on GPU/ANE (`usesCPUOnly = false`, ~2Hz)!
                         let scanMapCardNow = isMapForOCR || activeStackForOCR.contains("set_paynspray_waypoint") || activeStackForOCR.contains("navigate_menu_atlas")
                         let scanShopPayoutNow = fullEventOCRTrigger || isStationaryVehicleForOCR
-                        let scanBottomRightOnlyNow = (!fullEventOCRTrigger) && isStationaryVehicleForOCR
+                        let scanBottomRightOnlyNow = (!fullEventOCRTrigger) && (!isStealOrLockpickForOCR) && isStationaryVehicleForOCR
+                        let scanStealDoorNow = isStealOrLockpickForOCR
                         Task { @MainActor [weak self] in
                             let t0 = CFAbsoluteTimeGetCurrent()
                             let lines = await Task.detached(priority: .utility) {
@@ -2024,7 +2168,8 @@ public final class NativePS5StudioModel: ObservableObject {
                                     pixelBuffer: pbForOCR,
                                     includeMapCard: scanMapCardNow,
                                     includeShopAndPayout: scanShopPayoutNow,
-                                    bottomRightOnly: scanBottomRightOnlyNow
+                                    bottomRightOnly: scanBottomRightOnlyNow,
+                                    includeStealDoorPrompt: scanStealDoorNow
                                 )
                             }.value
                             let ocrMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
@@ -2076,7 +2221,17 @@ public final class NativePS5StudioModel: ObservableObject {
                         flowYawRate: cachedOut.flowYawRate,
                         flowFoeX: cachedOut.flowFoeX,
                         flowDiv: cachedOut.flowDiv,
+                        neuralFlowYawRate: cachedOut.neuralFlowYawRate,
+                        wmSurprise: cachedOut.wmSurprise,
+                        zSurprise: Double(cachedOut.v3.zSurprise),
+                        highSurpriseOOD: cachedOut.v3.highSurpriseOOD,
+                        stageDoneProb: cachedOut.stageDoneProb,
+                        actChunk: cachedOut.actChunk,
+                        skillProbs: cachedOut.skillProbs,
+                        skillRouterTop: cachedOut.topSkillName,
+                        skillRouterTopProb: cachedOut.topSkillProb,
                         modelVersion: resolvedModelVersion,
+                        caps: worldModelV3.capabilities,
                         qteCls: qteClsInt,
                         corridorDepth9: cachedOut.s1.corridorDepth9,
                         lowerWingDepthLR: cachedOut.s1.lowerWingDepthLR,
@@ -2085,6 +2240,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         pillarCenterProx: cachedOut.s1.pillarCenterProx,
                         roadCenterX: cachedOut.s1.roadCenterX,
                         roadFrac: cachedOut.s1.roadFrac,
+                        waterFrac: cachedOut.s1.waterFrac,
                         gpsDetected: cachedOut.s1.hasGpsAux || cachedOut.s1.minimapGpsConf >= 0.35,
                         navSteerAux: cachedOut.s1.navSteerAux,
                         minimapNavSteer: cachedOut.s1.minimapNavSteer,
@@ -2106,6 +2262,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         route: cachedOut.s1.route,
                         minimapGeo: cachedOut.s1.minimapGeo,
                         audio: audioEventAnalyzer.currentSnapshot(nowTs: nowTs),
+                        gpuFeatures: (isAIRunning && continuousEventROIEnabled) ? gpuFeatureRegistry.evaluateAll(frame: pbNow, matcher: minimalFSM.matcher, nowTs: nowTs) : [:],
                         v3LiveOCRSample: ocrSampleForObs,
                         mlAct: mlAct,
                         rawFrame: pbNow
@@ -2315,14 +2472,15 @@ public final class NativePS5StudioModel: ObservableObject {
                     return false
                 }
                 if needsReattach { attachV3H264FrameHandler(force: true) }
-                Self.kickV3EventInference(gate: v3FrameGate, wm: worldModelV3, profiler: computeProfiler, queue: v3InferQueue, clipTelemetry: liveClipTelemetryCache)
+                Self.kickV3EventInference(gate: v3FrameGate, wm: worldModelV3, profiler: computeProfiler, queue: v3InferQueue, clipTelemetry: liveClipTelemetryCache, audioAnalyzer: audioEventAnalyzer)
             } else if worldModelV3.isRecordingRollout, let pb = pbNow {
                 v3FrameGate.lock.withLock { v3FrameGate.autoRunActive = false }
                 latestV3Out = worldModelV3.recordHumanTakeoverFrame(
                     pixelBuffer: pb, nowTs: nowTs,
                     lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2,
                     buttons: buttons, activeKeys: Array(currentKeys).sorted(),
-                    projectDir: projDir, frameId: curFrameId
+                    projectDir: projDir, frameId: curFrameId,
+                    audioSnapshot: audioEventAnalyzer.currentSnapshot(nowTs: nowTs)
                 )
             } else {
                 v3FrameGate.lock.withLock { v3FrameGate.autoRunActive = false }
@@ -2362,6 +2520,7 @@ public final class NativePS5StudioModel: ObservableObject {
             setV3StatusText(stText)
 
             if shouldSyncNativeWindow {
+                syncWorldModelEnginePublishedState()
                 let recNow = worldModelV3.isRecordingRollout
                 if isV3RolloutRecording != recNow { isV3RolloutRecording = recNow }
                 let recCnt = worldModelV3.recordedFrameCount
@@ -2531,9 +2690,9 @@ public final class NativePS5StudioModel: ObservableObject {
                 slidingWindowBuffer.recordTelemetry(telemetrySample, timestamp: wallTs)
             }
 
-            if (nowTs - slidingWindowLastFrameAt) >= 0.50, let cg = decoder.latestCGImage() {
-                let cgID = ObjectIdentifier(cg)
-                if slidingWindowLastFrameID != cgID {
+            if (nowTs - slidingWindowLastFrameAt) >= 0.50, let pb = decoder.latestPixelBuffer() {
+                let pbID = ObjectIdentifier(pb)
+                if slidingWindowLastFrameID != pbID {
                     let frameGate = slidingWindowFrameGate
                     let canDispatch: Bool = frameGate.lock.withLock {
                         if frameGate.inFlight { return false }
@@ -2542,7 +2701,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     }
                     if canDispatch {
                         slidingWindowLastFrameAt = nowTs
-                        slidingWindowLastFrameID = cgID
+                        slidingWindowLastFrameID = pbID
                         let frameTag: String = {
                             let s1 = windowOut.valid ? windowOut.s1.state.rawValue : "unknown"
                             let tag = fsmStepResultThisTick?.action.tag ?? ""
@@ -2553,8 +2712,8 @@ public final class NativePS5StudioModel: ObservableObject {
                             defer {
                                 frameGate.lock.withLock { frameGate.inFlight = false }
                             }
-                            if let jpeg = H264HardwareDecoder.encodeJPEG(image: cg, maxDimension: 426, quality: 0.45) {
-                                buf.recordJPEGFrame(jpeg, timestamp: wallTs, tag: frameTag)
+                            if let encoded = H264HardwareDecoder.encodeJPEG(pixelBuffer: pb, maxDimension: 426, quality: 0.45) {
+                                buf.recordJPEGFrame(encoded.data, timestamp: wallTs, tag: frameTag)
                             }
                         }
                     }
@@ -2677,7 +2836,16 @@ public final class NativePS5StudioModel: ObservableObject {
             route: out.s1.route,
             minimapGeo: out.s1.minimapGeo,
             audio: audioEventAnalyzer.currentSnapshot(),
-            v3LiveOCRSample: Array(v3LiveOCRLines.prefix(20))
+            v3LiveOCRSample: Array(v3LiveOCRLines.prefix(20)),
+            modelVersion: !out.modelVersion.isEmpty ? out.modelVersion : worldModelV3.modelVersionTag,
+            wmSurprise: out.wmSurprise,
+            zSurprise: Double(out.v3.zSurprise),
+            stageDoneProb: out.stageDoneProb,
+            neuralFlowYawRate: out.neuralFlowYawRate,
+            topSkillName: out.topSkillName,
+            topSkillProb: out.topSkillProb,
+            actChunk: out.actChunk,
+            skillProbs: out.skillProbs
         )
     }
 
@@ -2697,7 +2865,7 @@ public final class NativePS5StudioModel: ObservableObject {
             return false
         }
         if needsReattach { attachV3H264FrameHandler(force: true) }
-        Self.kickV3EventInference(gate: v3FrameGate, wm: worldModelV3, profiler: computeProfiler, queue: v3InferQueue, clipTelemetry: liveClipTelemetryCache)
+        Self.kickV3EventInference(gate: v3FrameGate, wm: worldModelV3, profiler: computeProfiler, queue: v3InferQueue, clipTelemetry: liveClipTelemetryCache, audioAnalyzer: audioEventAnalyzer)
     }
 
     private func dispatchControllerPacket(
@@ -2725,19 +2893,25 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
 
-        let normLX = Double(lx) / 32767.0
-        let normLY = Double(ly) / 32767.0
-        let normRX = Double(rx) / 32767.0
-        let normRY = Double(ry) / 32767.0
-        if lastAppliedR2 != Int(r2) { lastAppliedR2 = Int(r2) }
-        if lastAppliedL2 != Int(l2) { lastAppliedL2 = Int(l2) }
-        if abs(lastAppliedLX - Int(lx)) > 400 || (lx == 0 && lastAppliedLX != 0) { lastAppliedLX = Int(lx) }
-        if abs(lastAppliedLY - Int(ly)) > 400 || (ly == 0 && lastAppliedLY != 0) { lastAppliedLY = Int(ly) }
-        if activeKeys != currentKeys { activeKeys = currentKeys }
-        if abs(leftStickX - normLX) > 0.04 || (lx == 0 && leftStickX != 0) { leftStickX = normLX }
-        if abs(leftStickY - normLY) > 0.04 || (ly == 0 && leftStickY != 0) { leftStickY = normLY }
-        if abs(rightStickX - normRX) > 0.04 || (rx == 0 && rightStickX != 0) { rightStickX = normRX }
-        if abs(rightStickY - normRY) > 0.04 || (ry == 0 && rightStickY != 0) { rightStickY = normRY }
+        // Throttle SwiftUI @Published gamepad HUD state to 15 Hz (0.50s when headless) while DualSense HID stays pure 60 Hz!
+        // Prevents 60 Hz NSHostingView.beginTransaction() layout storms across all 9 @ObservedObject views.
+        let padHUDInterval: TimeInterval = isNativeWindowVisible ? (1.0 / 15.0) : 0.50
+        if (nowTs - lastPadHUDPublishTs) >= padHUDInterval {
+            lastPadHUDPublishTs = nowTs
+            let normLX = Double(lx) / 32767.0
+            let normLY = Double(ly) / 32767.0
+            let normRX = Double(rx) / 32767.0
+            let normRY = Double(ry) / 32767.0
+            if lastAppliedR2 != Int(r2) { lastAppliedR2 = Int(r2) }
+            if lastAppliedL2 != Int(l2) { lastAppliedL2 = Int(l2) }
+            if abs(lastAppliedLX - Int(lx)) > 400 || (lx == 0 && lastAppliedLX != 0) { lastAppliedLX = Int(lx) }
+            if abs(lastAppliedLY - Int(ly)) > 400 || (ly == 0 && lastAppliedLY != 0) { lastAppliedLY = Int(ly) }
+            if activeKeys != currentKeys { activeKeys = currentKeys }
+            if abs(leftStickX - normLX) > 0.04 || (lx == 0 && leftStickX != 0) { leftStickX = normLX }
+            if abs(leftStickY - normLY) > 0.04 || (ly == 0 && leftStickY != 0) { leftStickY = normLY }
+            if abs(rightStickX - normRX) > 0.04 || (rx == 0 && rightStickX != 0) { rightStickX = normRX }
+            if abs(rightStickY - normRY) > 0.04 || (ry == 0 && rightStickY != 0) { rightStickY = normRY }
+        }
     }
 
     private static func buttonMask(for name: String) -> UInt32 {
@@ -2971,7 +3145,8 @@ public final class NativePS5StudioModel: ObservableObject {
         pixelBuffer: CVPixelBuffer?,
         includeMapCard: Bool = false,
         includeShopAndPayout: Bool = true,
-        bottomRightOnly: Bool = false
+        bottomRightOnly: Bool = false,
+        includeStealDoorPrompt: Bool = false
     ) -> [String] {
         guard let pb = pixelBuffer else { return [] }
         let makeReq: (CGRect) -> VNRecognizeTextRequest = { roi in
@@ -2989,7 +3164,13 @@ public final class NativePS5StudioModel: ObservableObject {
         if bottomRightOnly {
             // Stage-5.6.6: Tight bottom-right prompt ROI (`換座位 ⇨` / `觀看 R3` / payout toast) for stationary in_vehicle!
             reqs.append(makeReq(CGRect(x: 0.74, y: 0.005, width: 0.26, height: 0.18)))
+        } else if includeStealDoorPrompt && !includeMapCard && !includeShopAndPayout {
+            // #1373: Dedicated lightweight GPU/ANE steal/lockpick door-prompt & smartphone ROI (`△ 複製鑰匙` / `鑰匙複製器` / `□ 破窗` / `勾門鎖`)
+            reqs.append(makeReq(CGRect(x: 0.26, y: 0.12, width: 0.72, height: 0.76)))
         } else {
+            if includeStealDoorPrompt {
+                reqs.append(makeReq(CGRect(x: 0.26, y: 0.12, width: 0.72, height: 0.76)))
+            }
             if includeMapCard {
                 // Put right-center Pay 'n' Spray popup card FIRST so 出售價值 & 註冊費 always appear at front of v3LiveOCRSample!
                 reqs.append(makeReq(CGRect(x: 0.49, y: 0.25, width: 0.45, height: 0.47)))

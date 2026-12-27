@@ -636,12 +636,24 @@ public final class H264HardwareDecoder: @unchecked Sendable {
         return result
     }
 
-    /// Lightweight pure-CoreGraphics + ImageIO JPEG encoder (replaces legacy Capture/FrameCapturer).
+    /// Direct Metal GPU `CVPixelBuffer` -> Lanczos scale -> JPEG encoder (zero intermediate `CGImage` / CPU `CGContext`!).
+    public static func encodeJPEG(
+        pixelBuffer: CVPixelBuffer,
+        maxDimension: CGFloat = 720,
+        quality: CGFloat = 0.65
+    ) -> (data: Data, gpuMs: Double)? {
+        V3MetalJPEGEncoder.shared.encodePixelBuffer(pixelBuffer, maxDimension: maxDimension, quality: quality)
+    }
+
+    /// Metal GPU-accelerated JPEG encoder (automatic pure-CoreGraphics CPU fallback when Metal is unavailable).
     public static func encodeJPEG(
         image: CGImage,
         maxDimension: CGFloat = 1280,
         quality: CGFloat = 0.75
     ) -> Data? {
+        if let gpu = V3MetalJPEGEncoder.shared.encodeCGImage(image, maxDimension: maxDimension, quality: quality) {
+            return gpu.data
+        }
         let origW = CGFloat(image.width)
         let origH = CGFloat(image.height)
         guard origW > 0, origH > 0, maxDimension > 0 else { return nil }

@@ -116,6 +116,16 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let audio: V3AudioSnapshot
     // Stage-5.6.1: Event-gated ROI-only CPU Vision OCR lines logged into telemetry.jsonl for live auditability
     public let v3LiveOCRSample: [String]
+    // V4.0 CausalFlow + ActionChunk + 12-SF Skill Router + Live Surprise telemetry (100% V3 backward-compatible defaults)
+    public let modelVersion: String
+    public let wmSurprise: Double
+    public let zSurprise: Double
+    public let stageDoneProb: Double
+    public let neuralFlowYawRate: Double
+    public let topSkillName: String
+    public let topSkillProb: Double
+    public let actChunk: [[Double]]
+    public let skillProbs: [Double]
 
     public static let empty = V3ClipFrameTelemetry(
         s1State: "unknown",
@@ -181,7 +191,16 @@ public struct V3ClipFrameTelemetry: Sendable {
         route: V3RouteSnapshot = .empty,
         minimapGeo: V3MinimapGeoSnapshot = .empty,
         audio: V3AudioSnapshot = .empty,
-        v3LiveOCRSample: [String] = []
+        v3LiveOCRSample: [String] = [],
+        modelVersion: String = "",
+        wmSurprise: Double = 0.0,
+        zSurprise: Double = 0.0,
+        stageDoneProb: Double = 0.0,
+        neuralFlowYawRate: Double = 0.0,
+        topSkillName: String = "",
+        topSkillProb: Double = 0.0,
+        actChunk: [[Double]] = [],
+        skillProbs: [Double] = []
     ) {
         self.s1State = s1State
         self.motionEma = motionEma
@@ -231,6 +250,17 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.minimapGeo = minimapGeo
         self.audio = audio
         self.v3LiveOCRSample = Array(v3LiveOCRSample.prefix(20))
+        self.modelVersion = modelVersion
+        self.wmSurprise = wmSurprise.isFinite ? max(0.0, wmSurprise) : 0.0
+        self.zSurprise = zSurprise.isFinite ? max(0.0, zSurprise) : 0.0
+        self.stageDoneProb = stageDoneProb.isFinite ? max(0.0, min(1.0, stageDoneProb)) : 0.0
+        self.neuralFlowYawRate = neuralFlowYawRate.isFinite ? max(-2.0, min(2.0, neuralFlowYawRate)) : 0.0
+        self.topSkillName = topSkillName
+        self.topSkillProb = topSkillProb.isFinite ? max(0.0, min(1.0, topSkillProb)) : 0.0
+        self.actChunk = actChunk.prefix(4).map { row in
+            row.prefix(6).map { $0.isFinite ? $0 : 0.0 }
+        }
+        self.skillProbs = skillProbs.prefix(12).map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0 }
     }
 
     public func toDictionary() -> [String: Any] {
@@ -281,6 +311,15 @@ public struct V3ClipFrameTelemetry: Sendable {
             "minimapGeo": minimapGeo.toDictionary(),
             "audio": audio.toDictionary(),
             "v3LiveOCRSample": Array(v3LiveOCRSample.prefix(20)),
+            "modelVersion": modelVersion,
+            "wmSurprise": V3LiveClipRecorder.safeRound(wmSurprise, decimals: 4),
+            "zSurprise": V3LiveClipRecorder.safeRound(zSurprise, decimals: 4),
+            "stageDoneProb": V3LiveClipRecorder.safeRound(stageDoneProb, decimals: 4),
+            "neuralFlowYawRate": V3LiveClipRecorder.safeRound(neuralFlowYawRate, decimals: 4),
+            "topSkillName": topSkillName,
+            "topSkillProb": V3LiveClipRecorder.safeRound(topSkillProb, decimals: 4),
+            "actChunk": actChunk.map { row in row.map { V3LiveClipRecorder.safeRound($0, decimals: 4) } },
+            "skillProbs": skillProbs.map { V3LiveClipRecorder.safeRound($0, decimals: 4) },
             "fsmActive": fsmActive,
             "fsmDryRun": fsmDryRun,
             "fsmTag": fsmTag,

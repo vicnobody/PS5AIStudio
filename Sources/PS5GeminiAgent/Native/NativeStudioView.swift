@@ -4,13 +4,20 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
-public final class NativeStudioWindowController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+public final class NativeStudioWindowController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private var window: NSWindow?
     private var statusItem: NSStatusItem?
+    private var engineSubmenus: [NSMenu] = []
     private let model: NativePS5StudioModel
 
-    public init(initialGoal: String? = nil) {
-        self.model = NativePS5StudioModel(initialGoal: initialGoal)
+    public init(
+        initialGoal: String? = nil,
+        initialEnginePreference: WorldModelEngineSelection? = nil
+    ) {
+        self.model = NativePS5StudioModel(
+            initialGoal: initialGoal,
+            initialEnginePreference: initialEnginePreference
+        )
         super.init()
     }
 
@@ -45,6 +52,7 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
             showMainWindow()
         } else {
             model.isNativeWindowVisible = false
+            model.worldModelV3.setNativePreviewActive(false)
         }
         app.run()
     }
@@ -53,6 +61,7 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
 
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
         model.isNativeWindowVisible = false
+        model.worldModelV3.setNativePreviewActive(false)
         sender.contentViewController = nil
         sender.orderOut(nil)
         if self.window === sender {
@@ -76,7 +85,7 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
     private func setupMenuBarStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "🎮 PS5"
-        item.button?.toolTip = "PS5 AI Studio（無介面背景常駐中）"
+        item.button?.toolTip = "PS5 AI Studio [\(AppBuildInfo.badgeText)]（無介面背景常駐中）"
 
         let menu = NSMenu(title: "PS5 AI Studio")
         let openWeb = NSMenuItem(title: "開啟 V3 網頁控制台 (:8767)", action: #selector(handleOpenWebConsole), keyEquivalent: "")
@@ -88,12 +97,89 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
         menu.addItem(openWin)
 
         menu.addItem(NSMenuItem.separator())
+        menu.addItem(makeWorldModelEngineSubmenuItem())
+        menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(title: "完全結束 PS5 AI Studio（斷開 PS5）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
 
         item.menu = menu
         self.statusItem = item
+    }
+
+    private func makeWorldModelEngineSubmenuItem() -> NSMenuItem {
+        let parent = NSMenuItem(title: "世界模型引擎 (V3 / V4)", action: nil, keyEquivalent: "")
+        let sub = NSMenu(title: "世界模型引擎")
+        sub.delegate = self
+
+        let autoItem = NSMenuItem(title: "自動（優先 V4.0，缺少時退回 V3.3）", action: #selector(handleSelectEngineAuto), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.representedObject = WorldModelEngineSelection.auto.rawValue
+        sub.addItem(autoItem)
+
+        let v3Item = NSMenuItem(title: "V3.3 FlowWarp + 11D PhysRisk", action: #selector(handleSelectEngineV3), keyEquivalent: "")
+        v3Item.target = self
+        v3Item.representedObject = WorldModelEngineSelection.v3.rawValue
+        sub.addItem(v3Item)
+
+        let v4Item = NSMenuItem(title: "V4.0 CausalFlow + ActionChunk", action: #selector(handleSelectEngineV4), keyEquivalent: "")
+        v4Item.target = self
+        v4Item.representedObject = WorldModelEngineSelection.v4.rawValue
+        sub.addItem(v4Item)
+
+        let v5Item = NSMenuItem(title: "V5.0 JEPA Stateful Vision + WorldModel", action: #selector(handleSelectEngineV5), keyEquivalent: "")
+        v5Item.target = self
+        v5Item.representedObject = WorldModelEngineSelection.v5.rawValue
+        sub.addItem(v5Item)
+
+        parent.submenu = sub
+        engineSubmenus.append(sub)
+        return parent
+    }
+
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        guard engineSubmenus.contains(where: { $0 === menu }) else { return }
+        model.refreshWorldModelEngineAvailability()
+        let pref = model.worldModelEnginePreference
+        let active = model.activeWorldModelEngine
+        let v4Avail = model.v4ModelAvailable
+        let v5Avail = model.v5ModelAvailable
+        for item in menu.items {
+            guard let raw = item.representedObject as? String,
+                  let sel = WorldModelEngineSelection.parse(raw) else { continue }
+            item.state = (pref == sel) ? .on : .off
+            switch sel {
+            case .auto:
+                let actLabel = active == "v5" ? "V5.0 JEPA" : (active == "v4" ? "V4.0" : "V3.3")
+                item.title = "自動（目前：\(actLabel)）"
+            case .v3:
+                item.title = "V3.3 FlowWarp + 11D PhysRisk"
+            case .v4:
+                item.title = v4Avail
+                    ? "V4.0 CausalFlow + ActionChunk（已安裝）"
+                    : "V4.0 CausalFlow（尚未安裝 → 自動退回 V3.3）"
+            case .v5:
+                item.title = v5Avail
+                    ? "V5.0 JEPA Stateful Vision（已安裝）"
+                    : "V5.0 JEPA（尚未安裝 → 自動退回）"
+            }
+        }
+    }
+
+    @objc private func handleSelectEngineAuto() {
+        model.setWorldModelEngine(.auto)
+    }
+
+    @objc private func handleSelectEngineV3() {
+        model.setWorldModelEngine(.v3)
+    }
+
+    @objc private func handleSelectEngineV4() {
+        model.setWorldModelEngine(.v4)
+    }
+
+    @objc private func handleSelectEngineV5() {
+        model.setWorldModelEngine(.v5)
     }
 
     @objc private func handleShowMainWindow() {
@@ -120,7 +206,7 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
                 defer: false
             )
             win.minSize = NSSize(width: 1200, height: 760)
-            win.title = "PS5 AI Studio • Native libchiaki 60 FPS + V3 World Model"
+            win.title = "PS5 AI Studio [\(AppBuildInfo.badgeText)] • Native libchiaki 60 FPS + Metal GPU + V3/V4/V5"
             win.contentViewController = hostingController
             win.isReleasedWhenClosed = false
             win.delegate = self
@@ -130,6 +216,7 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
             self.window = win
         }
         model.isNativeWindowVisible = true
+        model.worldModelV3.setNativePreviewActive(true)
         NSApplication.shared.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -143,6 +230,7 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
         let showItem = NSMenuItem(title: "顯示主視窗", action: #selector(handleShowMainWindow), keyEquivalent: "1")
         showItem.target = self
         appMenu.addItem(showItem)
+        appMenu.addItem(makeWorldModelEngineSubmenuItem())
         appMenu.addItem(withTitle: "隱藏 PS5 AI Studio", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "完全結束 PS5 AI Studio（斷開 PS5）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -290,6 +378,10 @@ public struct NativeStudioView: View {
     @State private var sidebarDragStartWidth: CGFloat? = nil
     @State private var isHoveringSidebarDivider: Bool = false
     @State private var isDraggingSidebarDivider: Bool = false
+    @AppStorage("ps5_studio_bottom_xpu_height") private var savedBottomXpuHeight: Double = 188.0
+    @State private var bottomXpuDragStartHeight: CGFloat? = nil
+    @State private var isHoveringVerticalDivider: Bool = false
+    @State private var isDraggingVerticalDivider: Bool = false
     @State private var isFullWindowCallGraphOpen: Bool = false
 
     public init(model: NativePS5StudioModel) {
@@ -447,6 +539,66 @@ public struct NativeStudioView: View {
         .help("拖曳調整右側面板寬度（雙擊還原預設寬度），SF 呼叫圖會隨寬度即時重新排版")
     }
 
+    private func horizontalVideoXpuResizeHandle(
+        currentBottomHeight: CGFloat,
+        minHeight: CGFloat,
+        maxHeight: CGFloat
+    ) -> some View {
+        let highlighted = isHoveringVerticalDivider || isDraggingVerticalDivider
+        return ZStack {
+            Color(red: 0.045, green: 0.062, blue: 0.100)
+            Rectangle()
+                .fill(highlighted ? Color.cyan.opacity(0.80) : Color.white.opacity(0.14))
+                .frame(height: highlighted ? 2 : 1)
+            Capsule()
+                .fill(highlighted ? Color.cyan : Color.white.opacity(0.32))
+                .frame(width: 44, height: 3.5)
+        }
+        .frame(height: 8)
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            switch phase {
+            case .active:
+                isHoveringVerticalDivider = true
+                NSCursor.resizeUpDown.set()
+            case .ended:
+                isHoveringVerticalDivider = false
+                if !isDraggingVerticalDivider {
+                    NSCursor.arrow.set()
+                }
+            }
+        }
+        .onTapGesture(count: 2) {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                savedBottomXpuHeight = 188.0
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .onChanged { value in
+                    if bottomXpuDragStartHeight == nil {
+                        bottomXpuDragStartHeight = currentBottomHeight
+                    }
+                    isDraggingVerticalDivider = true
+                    NSCursor.resizeUpDown.set()
+                    let startH = bottomXpuDragStartHeight ?? currentBottomHeight
+                    let proposed = startH - value.translation.height
+                    savedBottomXpuHeight = Double(min(maxHeight, max(minHeight, proposed.rounded())))
+                }
+                .onEnded { _ in
+                    bottomXpuDragStartHeight = nil
+                    isDraggingVerticalDivider = false
+                    if isHoveringVerticalDivider {
+                        NSCursor.resizeUpDown.set()
+                    } else {
+                        NSCursor.arrow.set()
+                    }
+                }
+        )
+        .help("上下拖曳調整遊戲畫面與底部 xPU 監控面板比例（雙擊還原預設高度，自動記住偏好）")
+    }
+
     private var topBar: some View {
         let vlmTuningActive = model.mapSearchState.isRunning || model.v3VLMAssistInFlight
         let aiEffectivelyActive = model.isAIRunning || vlmTuningActive
@@ -459,13 +611,51 @@ public struct NativeStudioView: View {
                 Text("PS5 AI STUDIO")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(.white)
-                Text("V3")
-                    .font(.system(size: 10, weight: .black, design: .monospaced))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(Color.mint.opacity(0.22))
-                    .foregroundColor(.mint)
-                    .cornerRadius(4)
+                Text(AppBuildInfo.badgeText)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.cyan.opacity(0.16))
+                    .foregroundColor(Color(red: 0.49, green: 0.83, blue: 0.99))
+                    .overlay(Capsule().stroke(Color.cyan.opacity(0.55), lineWidth: 0.8))
+                    .clipShape(Capsule())
+                    .help("目前執行中的 PS5 AI Studio Release 版本與編譯時間")
+                let topBarEngineOptions: [ZeroLeakSegmentedPicker<String>.Option] = (model.v5ModelAvailable || model.worldModelEnginePreference == .v5)
+                    ? [.init(value: "v3", label: "V3"), .init(value: "v4", label: "V4"), .init(value: "v5", label: "V5")]
+                    : [.init(value: "v3", label: "V3"), .init(value: "v4", label: "V4")]
+                ZeroLeakSegmentedPicker(
+                    selection: Binding<String>(
+                        get: {
+                            if model.worldModelEnginePreference == .v5 || model.activeWorldModelEngine == "v5" { return "v5" }
+                            return (model.worldModelEnginePreference == .v4 || model.activeWorldModelEngine == "v4") ? "v4" : "v3"
+                        },
+                        set: { next in
+                            model.setWorldModelEngine(WorldModelEngineSelection.parse(next) ?? .v3)
+                        }
+                    ),
+                    options: topBarEngineOptions,
+                    accent: model.activeWorldModelEngine == "v5" ? .cyan : (model.activeWorldModelEngine == "v4" ? .purple : .mint),
+                    fontSize: 9.5,
+                    verticalPadding: 2.0
+                )
+                .frame(width: topBarEngineOptions.count == 3 ? 104 : 72)
+                .help(
+                    model.worldModelFallbackReason != nil
+                        ? "請求 V4.0，但尚未找到 V4 模型（自動退回 \(model.worldModelV3.modelVersionTag)）"
+                        : "切換世界模型引擎（目前：\(model.worldModelV3.modelVersionTag)）"
+                )
+                if model.worldModelFallbackReason != nil {
+                    Text("↩V3")
+                        .font(.system(size: 9, weight: .black, design: .monospaced))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1.5)
+                        .background(Color.orange.opacity(0.24))
+                        .foregroundColor(.orange)
+                        .cornerRadius(4)
+                        .help("V4.0 .mlmodelc 尚未安裝，已安全自動退回 V3.3")
+                }
                 if vlmTuningActive {
                     Text(model.mapSearchState.isRunning ? "⚡ VLM 地圖搜尋中" : "⚡ 按需 VLM 介入中")
                         .font(.system(size: 10.5, weight: .bold))
@@ -607,141 +797,152 @@ public struct NativeStudioView: View {
         let isPureTraining = (studioMode == 1)
         let out = model.v3Output
         let s1 = out.s1
-        return VStack(spacing: 0) {
-            ZStack {
-                HardwareVideoLayerView(decoder: model.decoder, isActive: true)
+        return GeometryReader { stageGeo in
+            let minBottomXpuH: CGFloat = 112
+            let perceptionHeaderReserve: CGFloat = isPerceptionRowCollapsed ? 42 : 138
+            let maxBottomXpuH: CGFloat = max(210, stageGeo.size.height - 210 - perceptionHeaderReserve)
+            let clampedXpuH: CGFloat = min(maxBottomXpuH, max(minBottomXpuH, CGFloat(savedBottomXpuHeight)))
 
-                if !isPureTraining && isVideoOverlayOn && model.isConnected {
-                    V3NativeVideoOverlayView(
-                        previewRelay: model.worldModelV3.previewRelay,
-                        output: out,
-                        showDepthFog: overlayDepthOn,
-                        showSemSeg: overlaySemOn,
-                        showNavCorridor: overlayNavOn
-                    )
-                }
+            VStack(spacing: 0) {
+                ZStack {
+                    HardwareVideoLayerView(decoder: model.decoder, isActive: true)
 
-                if !model.isConnected {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text(model.isConnecting ? "正在透過 libchiaki 直連 PS5（零拷貝 GPU 60 FPS）..." : "等待 PS5 串流畫面")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(.secondary)
-                        Text("提示：PS5 同一時間只允許一個 Remote Play 連線，請勿同時開啟 chiaki-ng")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary.opacity(0.8))
-                        if let err = model.errorMessage, !err.isEmpty {
-                            Text(err)
-                                .font(.system(size: 11.5))
-                                .foregroundColor(.orange)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Color.orange.opacity(0.14))
-                                .cornerRadius(6)
-                        }
-                    }
-                    .padding(24)
-                    .background(Color.black.opacity(0.75))
-                    .cornerRadius(12)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if isPureTraining {
-                Divider().background(Color.white.opacity(0.12))
-                trainingBottomBar
-            } else {
-                Divider().background(Color.white.opacity(0.10))
-                // Perception Strip Control Bar (synced with Web UI: 🎨 疊加到圖層 auto-collapses the 3-card strip!)
-                HStack(spacing: 6) {
-                    Text("🌊 視覺感知圖層")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundColor(.cyan)
-                    Text(String(
-                        format: "L%.0f/C%.0f/R%.0f%% · 路心 %+.2f · %@",
-                        s1.depthClearanceLeft * 100,
-                        s1.depthClearanceCenter * 100,
-                        s1.depthClearanceRight * 100,
-                        s1.roadCenterX,
-                        s1.hasGpsAux ? String(format: "GPS %+.2f", s1.navSteerAux) : "GPS 無"
-                    ))
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    if isVideoOverlayOn {
-                        Button(action: { overlayDepthOn.toggle() }) {
-                            Text("🌊 Depth")
-                                .font(.system(size: 9.5, weight: .bold))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(overlayDepthOn ? .cyan : .gray)
-                        .controlSize(.mini)
-
-                        Button(action: { overlaySemOn.toggle() }) {
-                            Text("🎨 SemSeg")
-                                .font(.system(size: 9.5, weight: .bold))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(overlaySemOn ? .purple : .gray)
-                        .controlSize(.mini)
-
-                        Button(action: { overlayNavOn.toggle() }) {
-                            Text("🧭 方位")
-                                .font(.system(size: 9.5, weight: .bold))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(overlayNavOn ? .mint : .gray)
-                        .controlSize(.mini)
+                    if !isPureTraining && isVideoOverlayOn && model.isConnected {
+                        V3NativeVideoOverlayView(
+                            previewRelay: model.worldModelV3.previewRelay,
+                            output: out,
+                            showDepthFog: overlayDepthOn,
+                            showSemSeg: overlaySemOn,
+                            showNavCorridor: overlayNavOn
+                        )
                     }
 
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            isVideoOverlayOn.toggle()
-                            if isVideoOverlayOn {
-                                isPerceptionRowCollapsed = true
+                    if !model.isConnected {
+                        VStack(spacing: 10) {
+                            ProgressView()
+                            Text(model.isConnecting ? "正在透過 libchiaki 直連 PS5（零拷貝 GPU 60 FPS）..." : "等待 PS5 串流畫面")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(.secondary)
+                            Text("提示：PS5 同一時間只允許一個 Remote Play 連線，請勿同時開啟 chiaki-ng")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary.opacity(0.8))
+                            if let err = model.errorMessage, !err.isEmpty {
+                                Text(err)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.orange)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Color.orange.opacity(0.14))
+                                    .cornerRadius(6)
                             }
                         }
-                    } label: {
-                        Text(isVideoOverlayOn ? "🎨 疊加到圖層: ON" : "🎨 疊加到圖層")
-                            .font(.system(size: 10, weight: .bold))
+                        .padding(24)
+                        .background(Color.black.opacity(0.75))
+                        .cornerRadius(12)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(isVideoOverlayOn ? .cyan : .blue.opacity(0.75))
-                    .controlSize(.mini)
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            isPerceptionRowCollapsed.toggle()
-                        }
-                    } label: {
-                        Text(isPerceptionRowCollapsed ? "▼ 展開" : "▲ 收合")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color(red: 0.052, green: 0.070, blue: 0.112))
+                .frame(maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
 
-                if !isPerceptionRowCollapsed {
-                    V3PerceptionStripView(
-                        previewRelay: model.worldModelV3.previewRelay,
-                        depthImage: model.worldModelV3.latestDepthPreview,
-                        semSegImage: model.worldModelV3.latestSemSegPreview,
-                        s1: s1,
-                        traj5: out.s0.traj5
+                if isPureTraining {
+                    Divider().background(Color.white.opacity(0.12))
+                    trainingBottomBar
+                } else {
+                    horizontalVideoXpuResizeHandle(
+                        currentBottomHeight: clampedXpuH,
+                        minHeight: minBottomXpuH,
+                        maxHeight: maxBottomXpuH
                     )
-                }
+                    // Perception Strip Control Bar (synced with Web UI: 🎨 疊加到圖層 auto-collapses the 3-card strip!)
+                    HStack(spacing: 6) {
+                        Text("🌊 視覺感知圖層")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(.cyan)
+                        Text(String(
+                            format: "L%.0f/C%.0f/R%.0f%% · 路心 %+.2f · %@",
+                            s1.depthClearanceLeft * 100,
+                            s1.depthClearanceCenter * 100,
+                            s1.depthClearanceRight * 100,
+                            s1.roadCenterX,
+                            s1.hasGpsAux ? String(format: "GPS %+.2f", s1.navSteerAux) : "GPS 無"
+                        ))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
 
-                Divider().background(Color.white.opacity(0.10))
-                SystemResourceChartPanelView(model: model, isExpanded: $isResourceChartExpanded, fixedHeight: 168)
-                    .padding(.horizontal, 8)
+                        Spacer(minLength: 4)
+
+                        if isVideoOverlayOn {
+                            Button(action: { overlayDepthOn.toggle() }) {
+                                Text("🌊 Depth")
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(overlayDepthOn ? .cyan : .gray)
+                            .controlSize(.mini)
+
+                            Button(action: { overlaySemOn.toggle() }) {
+                                Text("🎨 SemSeg")
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(overlaySemOn ? .purple : .gray)
+                            .controlSize(.mini)
+
+                            Button(action: { overlayNavOn.toggle() }) {
+                                Text("🧭 方位")
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(overlayNavOn ? .mint : .gray)
+                            .controlSize(.mini)
+                        }
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                isVideoOverlayOn.toggle()
+                                if isVideoOverlayOn {
+                                    isPerceptionRowCollapsed = true
+                                }
+                            }
+                        } label: {
+                            Text(isVideoOverlayOn ? "🎨 疊加到圖層: ON" : "🎨 疊加到圖層")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isVideoOverlayOn ? .cyan : .blue.opacity(0.75))
+                        .controlSize(.mini)
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                isPerceptionRowCollapsed.toggle()
+                            }
+                        } label: {
+                            Text(isPerceptionRowCollapsed ? "▼ 展開" : "▲ 收合")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(Color(red: 0.048, green: 0.064, blue: 0.102))
+                    .background(Color(red: 0.052, green: 0.070, blue: 0.112))
+
+                    if !isPerceptionRowCollapsed {
+                        V3PerceptionStripView(
+                            previewRelay: model.worldModelV3.previewRelay,
+                            depthImage: model.worldModelV3.latestDepthPreview,
+                            semSegImage: model.worldModelV3.latestSemSegPreview,
+                            s1: s1,
+                            traj5: out.s0.traj5
+                        )
+                    }
+
+                    Divider().background(Color.white.opacity(0.10))
+                    SystemResourceChartPanelView(model: model, isExpanded: $isResourceChartExpanded, fixedHeight: clampedXpuH)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color(red: 0.048, green: 0.064, blue: 0.102))
+                }
             }
         }
     }

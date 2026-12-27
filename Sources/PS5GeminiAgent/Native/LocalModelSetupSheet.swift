@@ -31,6 +31,7 @@ struct LocalModelSetupSheet: View {
         .preferredColorScheme(.dark)
         .onAppear {
             model.refreshAvailableLocalMetaVLMs()
+            model.refreshWorldModelEngineAvailability()
         }
     }
 
@@ -63,21 +64,61 @@ struct LocalModelSetupSheet: View {
 
     private var v3WorldModelSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            sectionTitle("🧠 V3 世界模型 (ANE CoreML + Minimal Core v0.1)", tint: .mint)
-            VStack(alignment: .leading, spacing: 6) {
+            sectionTitle("🧠 世界模型引擎 (V3.3 / V4.0 ANE CoreML + Minimal Core v0.1)", tint: model.activeWorldModelEngine == "v4" ? .purple : .mint)
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Text(model.enginePreset.displayNameZh)
+                    Text(model.worldModelV3.modelVersionTag)
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.white)
                     Spacer()
-                    Text("✅ V3 使用中")
+                    Text(model.activeWorldModelEngine == "v4" ? "✅ V4.0 使用中" : "✅ V3.3 使用中")
                         .font(.system(size: 10.5, weight: .bold))
-                        .foregroundColor(.green)
+                        .foregroundColor(model.activeWorldModelEngine == "v4" ? .purple : .green)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Color.green.opacity(0.14))
+                        .background((model.activeWorldModelEngine == "v4" ? Color.purple : Color.green).opacity(0.16))
                         .cornerRadius(6)
                 }
+
+                HStack(spacing: 8) {
+                    Text("引擎偏好：")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                    ZeroLeakSegmentedPicker(
+                        selection: Binding<WorldModelEngineSelection>(
+                            get: { model.worldModelEnginePreference },
+                            set: { model.setWorldModelEngine($0) }
+                        ),
+                        options: [
+                            .init(value: .auto, label: "自動"),
+                            .init(value: .v3, label: "V3.3"),
+                            .init(value: .v4, label: model.v4ModelAvailable ? "V4.0" : "V4(未裝)"),
+                            .init(value: .v5, label: model.v5ModelAvailable ? "V5 JEPA" : "V5(未裝)")
+                        ],
+                        accent: model.activeWorldModelEngine == "v5" ? .cyan : (model.activeWorldModelEngine == "v4" ? .purple : .mint),
+                        fontSize: 10.0,
+                        verticalPadding: 3.0
+                    )
+                    .frame(maxWidth: 340)
+                    Spacer()
+                }
+
+                if let fb = model.worldModelFallbackReason, !fb.isEmpty {
+                    Text("⚠️ 請求引擎尚未就緒（\(fb)），已安全自動退回 \(model.worldModelV3.modelVersionTag)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.orange)
+                }
+
+                HStack(spacing: 8) {
+                    Text("V4.0 B1: \(model.v4ModelAvailable ? "✅" : "⏳未裝")")
+                    Text("V4 B3: \(model.v4B3ModelAvailable ? "✅" : "—")")
+                    Text("V5 JEPA: \(model.v5ModelAvailable ? "✅" : "⏳未裝")")
+                    Text("audio8: \(model.worldModelV3.wmExpectsAudioFeat8 ? "✅" : "OFF")")
+                    Text("space: \(model.activeLatentSpaceId)")
+                }
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(.secondary)
+
                 Text("\(model.worldModelV3.statusSummary) • \(model.worldModelV3.computeUnitsLabel)")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundColor(.mint)

@@ -53,12 +53,33 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
     private var _lastRoi: [Double] = []
     private var _lastSigId: String = ""
     private var _lastEvalTs: CFAbsoluteTime = 0
+    /// Multi-signature per-CVPixelBuffer cache (eliminates redundant GPU dispatches when 60Hz FSM samples 30fps video!).
+    private var _cachedFrameId: ObjectIdentifier? = nil
+    private var _frameCache: [String: V3MinimalMatchDetail] = [:]
+    /// Per-(roi,sig) cross-frame rate-limit cache (cuts 3,330 calls/10s over-polling down to ~12 Hz per signature!).
+    private var _throttledCache: [String: (ts: CFAbsoluteTime, detail: V3MinimalMatchDetail)] = [:]
+    private let metalEngine: V3MetalFeatureMatcherEngine
+
+    /// Enables Apple M4 Metal GPU 2D parallel ROI feature matching (automatic CPU fallback when unavailable).
+    public var preferMetalGPU: Bool = true
+    /// Master toggle for continuous live EventROI matching (`false` = 0% GPU/CPU scan overhead when disabled by user!).
+    public var continuousEventROIEnabled: Bool = true
+    /// Minimum interval (sec) between repeated live JS `cv.match` dispatches for the same `(roi, signature)` across frames (~12 Hz).
+    public var minLiveMatchIntervalSec: Double = 0.085
+    /// Optional telemetry hook invoked with GPU latency (ms) whenever a match runs on Metal GPU.
+    public var onGpuMatchTelemetry: (@Sendable (Double) -> Void)? = nil
+
+    public var isMetalGPUActive: Bool {
+        preferMetalGPU && metalEngine.isMetalActive
+    }
 
     /// Target virtual frame height for scale-invariant matching (matches 426x240 reference frames).
     public let targetVirtualHeight: Double
 
-    public init(targetVirtualHeight: Double = 240.0) {
+    public init(targetVirtualHeight: Double = 240.0, preferMetalGPU: Bool = true) {
         self.targetVirtualHeight = targetVirtualHeight
+        self.preferMetalGPU = preferMetalGPU
+        self.metalEngine = V3MetalFeatureMatcherEngine(preferMetal: preferMetalGPU)
     }
 
     public var lastDetail: V3MinimalMatchDetail {
@@ -67,18 +88,48 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
         return _lastDetail
     }
 
+    private static func makeFrameCacheKey(roi: [Double], sig: [String: Any]) -> String? {
+        guard roi.count >= 4 else { return nil }
+        let r0 = Int((roi[0] * 1000.0).rounded())
+        let r1 = Int((roi[1] * 1000.0).rounded())
+        let r2 = Int((roi[2] * 1000.0).rounded())
+        let r3 = Int((roi[3] * 1000.0).rounded())
+        let sigId = (sig["id"] as? String) ?? ""
+        if !sigId.isEmpty {
+            return "\(sigId)|\(r0),\(r1),\(r2),\(r3)"
+        }
+        // Deterministic fingerprint even for unnamed JS signatures (prevents cache bypass & 6x/frame GPU storms!)
+        let bc = Int((((sig["brightCoreThreshold"] as? Double) ?? 0.0) * 1000.0).rounded())
+        let gb = Int((((sig["gateBase"] as? Double) ?? 0.0) * 1000.0).rounded())
+        let mt = Int((((sig["matchThreshold"] as? Double) ?? 0.0) * 1000.0).rounded())
+        let ct = sig["chromaTint"] as? [String: Any]
+        let cR = Int((((ct?["hotRedMinR"] as? Double) ?? (ct?["minR"] as? Double) ?? 0.0) * 10.0).rounded())
+        let cRG = Int((((ct?["hotRedMinRG"] as? Double) ?? (ct?["minRG"] as? Double) ?? 0.0) * 10.0).rounded())
+        let rc = sig["radialContrast"] as? [String: Any]
+        let rO = Int((((rc?["rOuterFracH"] as? Double) ?? 0.0) * 1000.0).rounded())
+        let ps = (sig["patchSize"] as? Int) ?? 0
+        return "anon_\(bc)_\(gb)_\(mt)_\(cR)_\(cRG)_\(rO)_\(ps)|\(r0),\(r1),\(r2),\(r3)"
+    }
+
     public func match(frame: CVPixelBuffer?, roi: [Double], sig: [String: Any]) -> Double {
+        guard continuousEventROIEnabled else { return 0.0 }
         let sigId = (sig["id"] as? String) ?? ""
         let frameId = frame.map { ObjectIdentifier($0) }
+        let cacheKey = Self.makeFrameCacheKey(roi: roi, sig: sig)
         let now = CFAbsoluteTimeGetCurrent()
         diagLock.lock()
-        let sameFrame = (frameId != nil && frameId == _lastFrameId && roi == _lastRoi && sigId == _lastSigId)
-        #if DEBUG
-        let withinDebugThrottle = (frameId != nil && roi == _lastRoi && sigId == _lastSigId && (now - _lastEvalTs) < 0.045)
-        #else
-        let withinDebugThrottle = false
-        #endif
-        if sameFrame || withinDebugThrottle {
+        if let fId = frameId, fId == _cachedFrameId, let ck = cacheKey, let hit = _frameCache[ck] {
+            _lastDetail = hit
+            diagLock.unlock()
+            return hit.score
+        }
+        if minLiveMatchIntervalSec > 0, let ck = cacheKey, let prev = _throttledCache[ck], (now - prev.ts) < minLiveMatchIntervalSec {
+            _lastDetail = prev.detail
+            diagLock.unlock()
+            return prev.detail.score
+        }
+        let sameFrame = (frameId != nil && frameId == _lastFrameId && roi == _lastRoi && sigId == _lastSigId && !sigId.isEmpty)
+        if sameFrame {
             let cached = _lastDetail.score
             diagLock.unlock()
             return cached
@@ -92,11 +143,59 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
         _lastRoi = roi
         _lastSigId = sigId
         _lastEvalTs = now
+        if let ck = cacheKey {
+            if _throttledCache.count >= 64 { _throttledCache.removeAll(keepingCapacity: true) }
+            _throttledCache[ck] = (now, detail)
+        }
+        if let fId = frameId, let ck = cacheKey {
+            if _cachedFrameId != fId {
+                _cachedFrameId = fId
+                _frameCache.removeAll(keepingCapacity: true)
+            }
+            if _frameCache.count < 32 {
+                _frameCache[ck] = detail
+            }
+        }
         diagLock.unlock()
         return detail.score
     }
 
     public func matchDetailed(frame: CVPixelBuffer?, roi: [Double], sig: [String: Any]) -> V3MinimalMatchDetail {
+        guard let pb = frame else { return .zero }
+        let fId = ObjectIdentifier(pb)
+        let cacheKey = Self.makeFrameCacheKey(roi: roi, sig: sig)
+        if let ck = cacheKey {
+            diagLock.lock()
+            if _cachedFrameId == fId, let hit = _frameCache[ck] {
+                diagLock.unlock()
+                return hit
+            }
+            diagLock.unlock()
+        }
+        let result: V3MinimalMatchDetail
+        if preferMetalGPU,
+           let gpuRes = metalEngine.matchPixelBuffer(pb, roi: roi, sig: sig, targetVirtualHeight: targetVirtualHeight) {
+            onGpuMatchTelemetry?(gpuRes.computeMs)
+            result = gpuRes
+        } else {
+            result = matchDetailedCPUOnly(frame: pb, roi: roi, sig: sig)
+        }
+        if let ck = cacheKey {
+            diagLock.lock()
+            if _cachedFrameId != fId {
+                _cachedFrameId = fId
+                _frameCache.removeAll(keepingCapacity: true)
+            }
+            if _frameCache.count < 32 {
+                _frameCache[ck] = result
+            }
+            diagLock.unlock()
+        }
+        return result
+    }
+
+    /// Explicit pure-CPU fallback / parity reference path (`vImageScale_ARGB8888` + ring scan).
+    public func matchDetailedCPUOnly(frame: CVPixelBuffer?, roi: [Double], sig: [String: Any]) -> V3MinimalMatchDetail {
         guard let pb = frame else { return .zero }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }

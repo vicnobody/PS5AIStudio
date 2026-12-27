@@ -119,9 +119,18 @@ public struct WorldModelV3DashboardView: View {
                             modelVersionTag: modelVer,
                             isV3Model: model.worldModelV3.isV3ModelLoaded,
                             isLoaded: model.worldModelV3.isLoaded,
-                            isLoading: model.worldModelV3.isLoading,
+                            isLoading: model.worldModelV3.isLoading || model.isSwitchingWorldModelEngine,
                             loadError: model.worldModelV3.loadError,
                             computeUnitsLabel: model.worldModelV3.computeUnitsLabel,
+                            enginePreference: model.worldModelEnginePreference,
+                            activeEngine: model.activeWorldModelEngine,
+                            v4Available: model.v4ModelAvailable,
+                            v4B3Available: model.v4B3ModelAvailable,
+                            v5Available: model.v5ModelAvailable,
+                            latentSpaceId: model.activeLatentSpaceId,
+                            fallbackReason: model.worldModelFallbackReason,
+                            audioInputEnabled: model.worldModelV3.wmExpectsAudioFeat8,
+                            s0: out.s0,
                             visionMs: out.s1.visionMs,
                             wmMs: out.s0.wmMs,
                             totalAneMs: out.totalAneMs,
@@ -139,7 +148,10 @@ public struct WorldModelV3DashboardView: View {
                             isMapSearchRunning: model.mapSearchState.isRunning,
                             isVLMAssistInFlight: model.v3VLMAssistInFlight,
                             isHumanTakeover: isTakeover,
-                            statusText: model.v3StatusText
+                            statusText: model.v3StatusText,
+                            onSelectEngine: { pref in
+                                model.setWorldModelEngine(pref)
+                            }
                         )
 
                         // Live Multi-Agent PS5 Sandbox Lease Queue Board
@@ -359,6 +371,15 @@ private struct V3HeaderHardwareBar: View {
     let isLoading: Bool
     let loadError: String?
     let computeUnitsLabel: String
+    var enginePreference: WorldModelEngineSelection = .auto
+    var activeEngine: String = "v3"
+    var v4Available: Bool = false
+    var v4B3Available: Bool = false
+    var v5Available: Bool = false
+    var latentSpaceId: String = "vis_v31_64x18x32"
+    var fallbackReason: String? = nil
+    var audioInputEnabled: Bool = false
+    var s0: V3S0PolicyOutput = .empty
     let visionMs: Double
     let wmMs: Double
     let totalAneMs: Double
@@ -377,6 +398,7 @@ private struct V3HeaderHardwareBar: View {
     let isVLMAssistInFlight: Bool
     let isHumanTakeover: Bool
     let statusText: String
+    var onSelectEngine: ((WorldModelEngineSelection) -> Void)? = nil
 
     private var effectiveHz: Double {
         if actualFPS > 0.1 { return actualFPS }
@@ -463,6 +485,87 @@ private struct V3HeaderHardwareBar: View {
                                 .stroke(runPillColor.opacity(0.85), lineWidth: 1)
                         )
                         .clipShape(Capsule())
+                }
+
+                // Engine Selector Row (`ZeroLeakSegmentedPicker` — safe on macOS 26 Tahoe!)
+                HStack(spacing: 6) {
+                    Text("引擎")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.secondary)
+                    let headerEngineOptions: [ZeroLeakSegmentedPicker<WorldModelEngineSelection>.Option] = (v5Available || enginePreference == .v5)
+                        ? [
+                            .init(value: .auto, label: "自動"),
+                            .init(value: .v3, label: "V3.3"),
+                            .init(value: .v4, label: v4Available ? "V4.0" : "V4(未裝)"),
+                            .init(value: .v5, label: v5Available ? "V5" : "V5(未裝)")
+                        ]
+                        : [
+                            .init(value: .auto, label: "自動"),
+                            .init(value: .v3, label: "V3.3"),
+                            .init(value: .v4, label: v4Available ? "V4.0" : "V4.0 (未裝)")
+                        ]
+                    ZeroLeakSegmentedPicker(
+                        selection: Binding<WorldModelEngineSelection>(
+                            get: { enginePreference },
+                            set: { onSelectEngine?($0) }
+                        ),
+                        options: headerEngineOptions,
+                        accent: activeEngine == "v5" ? .cyan : (activeEngine == "v4" ? .purple : .mint),
+                        fontSize: 9.5,
+                        verticalPadding: 2.0
+                    )
+                    .frame(maxWidth: headerEngineOptions.count == 4 ? 250 : 215)
+
+                    if let fb = fallbackReason, !fb.isEmpty {
+                        Text("⚠️ 退回 \(activeEngine.uppercased())")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.22))
+                            .foregroundColor(.orange)
+                            .cornerRadius(4)
+                            .help("請求引擎尚未就緒 (\(fb))，安全沿用 \(modelVersionTag) [\(latentSpaceId)]")
+                    } else if activeEngine == "v5" {
+                        Text("⚡ JEPA")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.cyan.opacity(0.24))
+                            .foregroundColor(.cyan)
+                            .cornerRadius(4)
+                            .help("latentSpaceId: \(latentSpaceId)")
+                    } else if activeEngine == "v4" {
+                        Text(audioInputEnabled ? "🔊 audio8" : "⚡ B1" + (v4B3Available ? "+B3" : ""))
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.purple.opacity(0.24))
+                            .foregroundColor(.purple)
+                            .cornerRadius(4)
+                            .help("latentSpaceId: \(latentSpaceId)")
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                // Compact V4.0 Heads Readout (auto-hidden when running V3.3)
+                if s0.hasV4Heads {
+                    HStack(spacing: 6) {
+                        if !s0.topSkillName.isEmpty {
+                            Text(String(format: "🎯 %@ %.0f%%", s0.topSkillName, s0.topSkillProb * 100))
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(.purple)
+                                .lineLimit(1)
+                        }
+                        if s0.actChunk.count == 4 {
+                            Text(String(format: "H4 LX:%+.2f→%+.2f", s0.actChunk[0][0], s0.actChunk[3][0]))
+                                .font(.system(size: 8.5, design: .monospaced))
+                                .foregroundColor(.cyan)
+                        }
+                        Text(String(format: "Surp:%.3f Done:%.0f%%", s0.wmSurprise, s0.stageDoneProb * 100))
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .foregroundColor(.secondary)
+                        Spacer(minLength: 0)
+                    }
                 }
 
                 // Live ANE Latency Breakdown Row
@@ -2017,7 +2120,8 @@ private struct V3S0ControlAndFSMCard: View {
                     latentRmse: s0.latentRmse,
                     safetyBrakeActive: output.safetyBrakeActive,
                     lowConfCaution: isFullSFTakeoverUI ? false : output.lowConfCaution,
-                    fullSFTakeover: isFullSFTakeoverUI
+                    fullSFTakeover: isFullSFTakeoverUI,
+                    modelVersionTag: output.modelVersion
                 )
 
                 // Prominent FSM Status / Intervention Badge + Explanation
@@ -2027,6 +2131,7 @@ private struct V3S0ControlAndFSMCard: View {
                     safetyBrakeActive: output.safetyBrakeActive,
                     lowConfCaution: isFullSFTakeoverUI ? false : output.lowConfCaution,
                     fullSFTakeover: isFullSFTakeoverUI,
+                    modelVersionTag: output.modelVersion,
                     explanationZh: output.explanationZh
                 )
             }
@@ -2242,6 +2347,13 @@ struct V3ThreeLayerConfidenceSection: View {
     let safetyBrakeActive: Bool
     let lowConfCaution: Bool
     var fullSFTakeover: Bool = false
+    var modelVersionTag: String = ""
+
+    private var shortVerLabel: String {
+        if modelVersionTag.contains("V5") { return "V5.0" }
+        if modelVersionTag.contains("V4") { return "V4.0" }
+        return "V3.3"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -2261,7 +2373,7 @@ struct V3ThreeLayerConfidenceSection: View {
                 value: actConf,
                 valueText: String(format: "%.0f%%", actConf * 100),
                 tint: fullSFTakeover ? .cyan : ((lowConfCaution || actConf < 0.78) ? .orange : .purple),
-                alertText: fullSFTakeover ? "🤖 100% SF 接管 (V3.3 僅感知)" : (lowConfCaution ? "⚠️ LOW CONF 降速" : nil),
+                alertText: fullSFTakeover ? "🤖 100% SF 接管 (\(shortVerLabel) 僅感知)" : (lowConfCaution ? "⚠️ LOW CONF 降速" : nil),
                 alertColor: fullSFTakeover ? .cyan : .orange
             )
 
@@ -2332,7 +2444,14 @@ private struct V3FSMStatusBanner: View {
     let safetyBrakeActive: Bool
     let lowConfCaution: Bool
     var fullSFTakeover: Bool = false
+    var modelVersionTag: String = ""
     let explanationZh: String
+
+    private var shortVerLabel: String {
+        if modelVersionTag.contains("V5") { return "V5.0" }
+        if modelVersionTag.contains("V4") { return "V4.0" }
+        return "V3.3"
+    }
 
     private var isNeuralPrimary: Bool {
         !humanTakeover && !fullSFTakeover && (fsmOverride.isEmpty || fsmOverride == "NONE")
@@ -2340,7 +2459,7 @@ private struct V3FSMStatusBanner: View {
 
     private var badgeText: String {
         if humanTakeover || fsmOverride.contains("HUMAN") { return "🎮 HUMAN_TAKEOVER" }
-        if fullSFTakeover { return "🤖 100% SF 接管 (V3.3 僅感知)" }
+        if fullSFTakeover { return "🤖 100% SF 接管 (\(shortVerLabel) 僅感知)" }
         if isNeuralPrimary { return "🧠 S0 神經主控" }
         return "🛡️ \(fsmOverride)"
     }

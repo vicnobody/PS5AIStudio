@@ -331,13 +331,25 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     return
                 }
                 model.decoder.touchWebFrameLease(seconds: 5.0)
-                guard let cg = model.decoder.latestCGImage() else {
+                let pb = model.decoder.latestPixelBuffer()
+                let fallbackCG = (pb == nil) ? model.decoder.latestCGImage() : nil
+                let profiler = model.computeProfiler
+                guard pb != nil || fallbackCG != nil else {
                     self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                     return
                 }
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     guard let self else { return }
-                    guard let jpeg = H264HardwareDecoder.encodeJPEG(image: cg, maxDimension: 960, quality: 0.84) else {
+                    let jpeg: Data?
+                    if let pb, let gpuRes = H264HardwareDecoder.encodeJPEG(pixelBuffer: pb, maxDimension: 960, quality: 0.84) {
+                        profiler.record(lane: "GPU", task: "Web推流 (Metal)", durationMs: gpuRes.gpuMs)
+                        jpeg = gpuRes.data
+                    } else if let cg = fallbackCG {
+                        jpeg = H264HardwareDecoder.encodeJPEG(image: cg, maxDimension: 960, quality: 0.84)
+                    } else {
+                        jpeg = nil
+                    }
+                    guard let jpeg else {
                         self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                         return
                     }
@@ -354,24 +366,36 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     return
                 }
                 model.decoder.touchWebFrameLease(seconds: 5.0)
-                guard let cg = model.decoder.latestCGImage() else {
+                let pb = model.decoder.latestPixelBuffer()
+                let fallbackCG = (pb == nil) ? model.decoder.latestCGImage() : nil
+                guard pb != nil || fallbackCG != nil else {
                     self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                     return
                 }
-                let imgID = ObjectIdentifier(cg)
+                let frameID: ObjectIdentifier = pb.map { ObjectIdentifier($0) } ?? ObjectIdentifier(fallbackCG!)
                 let now = Date().timeIntervalSinceReferenceDate
-                if let cached = self.cacheLock.withLock({ self.cachedFrameJPEG }), cached.imageID == imgID || (now - cached.ts) < 0.028 {
+                if let cached = self.cacheLock.withLock({ self.cachedFrameJPEG }), cached.imageID == frameID || (now - cached.ts) < 0.028 {
                     self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: cached.data)
                     return
                 }
+                let profiler = model.computeProfiler
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     guard let self else { return }
-                    guard let jpeg = H264HardwareDecoder.encodeJPEG(image: cg, maxDimension: 426, quality: 0.42) else {
+                    let jpeg: Data?
+                    if let pb, let gpuRes = H264HardwareDecoder.encodeJPEG(pixelBuffer: pb, maxDimension: 426, quality: 0.42) {
+                        profiler.record(lane: "GPU", task: "Web推流 (Metal)", durationMs: gpuRes.gpuMs)
+                        jpeg = gpuRes.data
+                    } else if let cg = fallbackCG {
+                        jpeg = H264HardwareDecoder.encodeJPEG(image: cg, maxDimension: 426, quality: 0.42)
+                    } else {
+                        jpeg = nil
+                    }
+                    guard let jpeg else {
                         self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                         return
                     }
                     self.cacheLock.withLock {
-                        self.cachedFrameJPEG = (jpeg, Date().timeIntervalSinceReferenceDate, imgID)
+                        self.cachedFrameJPEG = (jpeg, Date().timeIntervalSinceReferenceDate, frameID)
                     }
                     self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
                 }
@@ -386,6 +410,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
             }
             let wm = model.worldModelV3
             let decoder = model.decoder
+            wm.touchPreviewDemand(seconds: 6.0)
             decoder.touchWebFrameLease(seconds: 5.0)
             let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store, no-cache, must-revalidate, max-age=0\r\nPragma: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
             connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] err in
@@ -405,6 +430,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
             }
             model.touchWebV3PreviewLease()
             let wm = model.worldModelV3
+            wm.touchPreviewDemand(seconds: 6.0)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else { return }
                 guard let img = wm.latestDepthPreview else {
@@ -434,6 +460,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
             }
             model.touchWebV3PreviewLease()
             let wm = model.worldModelV3
+            wm.touchPreviewDemand(seconds: 6.0)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else { return }
                 guard let img = wm.latestSemSegPreview else {
@@ -848,6 +875,29 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["flowYawRate"] = max(-1.0, min(1.0, safeFinite(out.flowYawRate)))
                 payload["flowFoeX"] = max(-1.0, min(1.0, safeFinite(out.flowFoeX)))
                 payload["flowDiv"] = max(-1.0, min(1.0, safeFinite(out.flowDiv)))
+                payload["neuralFlowYawRate"] = max(-2.0, min(2.0, safeFinite(out.neuralFlowYawRate)))
+                payload["wmSurprise"] = max(0.0, safeFinite(out.wmSurprise))
+                payload["zSurprise"] = max(0.0, safeFinite(Double(out.v3.zSurprise)))
+                payload["highSurpriseOOD"] = out.v3.highSurpriseOOD
+                payload["stageDoneProb"] = max(0.0, min(1.0, safeFinite(out.stageDoneProb)))
+                payload["actChunk"] = out.actChunk
+                payload["skillProbs"] = out.skillProbs
+                payload["skillNames12"] = V3S0PolicyOutput.skillNames12
+                payload["topSkillIdx"] = out.topSkillIdx
+                payload["topSkillName"] = out.topSkillName
+                payload["topSkillProb"] = max(0.0, min(1.0, safeFinite(out.topSkillProb)))
+                payload["worldModelEngine"] = model.worldModelV3.requestedEnginePreference.rawValue
+                payload["requestedEngine"] = model.worldModelV3.requestedEnginePreference.rawValue
+                payload["activeEngine"] = model.worldModelV3.activeEngine
+                payload["latentSpaceId"] = model.worldModelV3.latentSpaceId
+                payload["v4Available"] = model.worldModelV3.isV4ModelAvailable
+                payload["v4B3Available"] = model.worldModelV3.isV4B3ModelAvailable
+                payload["v5Available"] = model.worldModelV3.isV5ModelAvailable
+                payload["fallbackReason"] = model.worldModelV3.fallbackReason ?? NSNull()
+                payload["audioInputEnabled"] = model.worldModelV3.wmExpectsAudioFeat8
+                payload["hasV4Heads"] = model.worldModelV3.wmHasV4Heads
+                payload["visExpectsPrevZJepa"] = model.worldModelV3.visExpectsPrevZJepa
+                payload["caps"] = model.worldModelV3.capabilities.toDictionary()
                 payload["rawNeuralRiskProb"] = safeFinite(out.s0.rawNeuralRiskProb)
                 payload["visionMs"] = safeFinite(out.s1.visionMs)
                 payload["wmMs"] = safeFinite(out.s0.wmMs)
@@ -924,9 +974,14 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
                     return
                 }
+                model.refreshWorldModelEngineAvailability()
                 var payload = model.worldModelV3.configDictionary()
                 payload["ok"] = true
+                payload["modelVersion"] = model.worldModelV3.modelVersionTag
+                payload["isV3"] = model.worldModelV3.isV3ModelLoaded
                 payload["autoStartMinimalFSM"] = model.autoStartMinimalFSM
+                payload["eventROIOcrEnabled"] = model.eventROIOcrEnabled
+                payload["continuousEventROIEnabled"] = model.continuousEventROIEnabled
                 payload["defaultMinimalFSMEntrySkill"] = model.defaultMinimalFSMEntrySkill
                 payload["legacyRuleBasedEnabled"] = model.legacyRuleBasedEnabled
                 let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
@@ -941,7 +996,19 @@ public final class NativeLANWebServer: @unchecked Sendable {
             let vlmMapSellOnly = json["vlmMapAndSellOnly"] as? Bool
             let stageLock = json["intentStageLockEnabled"] as? Bool
             let invertPitch = json["invertCameraPitchY"] as? Bool
+            let rawEngine = (json["worldModelEngine"] as? String) ?? (json["engine"] as? String)
+            let parsedEngine = WorldModelEngineSelection.parse(rawEngine)
+            if let rawEngine, !rawEngine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, parsedEngine == nil {
+                let errData = (try? JSONSerialization.data(withJSONObject: [
+                    "ok": false,
+                    "error": "invalid worldModelEngine '\(rawEngine)'; allowed: auto, v3, v4, v5"
+                ], options: [])) ?? Data("{\"ok\":false}".utf8)
+                self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: errData)
+                return
+            }
             let autoStartMinimalFSM = json["autoStartMinimalFSM"] as? Bool
+            let eventROIOcrEnabled = json["eventROIOcrEnabled"] as? Bool
+            let continuousEventROIEnabled = json["continuousEventROIEnabled"] as? Bool
             let defaultMinimalFSMEntrySkill = (json["defaultMinimalFSMEntrySkill"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let legacyRuleBasedEnabled = json["legacyRuleBasedEnabled"] as? Bool
@@ -954,10 +1021,24 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     vlmAssistEnabled: vlmAssist,
                     vlmMapAndSellOnly: vlmMapSellOnly,
                     intentStageLockEnabled: stageLock,
-                    invertCameraPitchY: invertPitch
+                    invertCameraPitchY: invertPitch,
+                    worldModelEngine: parsedEngine
                 )
+                if parsedEngine != nil {
+                    // Wait briefly (up to 1.5s) for off-lock hot-swap so response reports resolved activeEngine & fallbackReason immediately.
+                    for _ in 0..<30 {
+                        if !model.isSwitchingWorldModelEngine { break }
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                }
                 if let autoStartMinimalFSM {
                     model.autoStartMinimalFSM = autoStartMinimalFSM
+                }
+                if let eventROIOcrEnabled {
+                    model.eventROIOcrEnabled = eventROIOcrEnabled
+                }
+                if let continuousEventROIEnabled {
+                    model.continuousEventROIEnabled = continuousEventROIEnabled
                 }
                 if let defaultMinimalFSMEntrySkill, !defaultMinimalFSMEntrySkill.isEmpty {
                     model.defaultMinimalFSMEntrySkill = defaultMinimalFSMEntrySkill
@@ -969,10 +1050,132 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["ok"] = true
                 payload["modelVersion"] = model.worldModelV3.modelVersionTag
                 payload["isV3"] = model.worldModelV3.isV3ModelLoaded
+                payload["isSwitchingEngine"] = model.isSwitchingWorldModelEngine
                 payload["autoStartMinimalFSM"] = model.autoStartMinimalFSM
+                payload["eventROIOcrEnabled"] = model.eventROIOcrEnabled
+                payload["continuousEventROIEnabled"] = model.continuousEventROIEnabled
                 payload["defaultMinimalFSMEntrySkill"] = model.defaultMinimalFSMEntrySkill
                 payload["legacyRuleBasedEnabled"] = model.legacyRuleBasedEnabled
                 let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        // MARK: - Metal GPU ROI Feature Registry (`/api/v3/gpu/features`, persisted to `config/fsm/gpu_roi_features.json`)
+
+        if method == "GET" && path == "/api/v3/gpu/features" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let payload = model.gpuFeatureRegistry.statusDictionary(
+                    matcher: model.minimalFSM.matcher,
+                    liveFrame: model.decoder.latestPixelBuffer()
+                )
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v3/gpu/features" {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let rawId = (json["id"] as? String) ?? ""
+            let label = (json["label"] as? String)
+            let roiRaw = (json["roi"] as? [NSNumber])?.map { $0.doubleValue }
+                ?? (json["roi"] as? [Double])
+                ?? [0.35, 0.35, 0.65, 0.65]
+            let threshold = (json["threshold"] as? Double)
+                ?? (json["threshold"] as? NSNumber)?.doubleValue
+                ?? 0.68
+            let enabled = (json["enabled"] as? Bool) ?? true
+            let explicitSig = json["signature"] as? [String: Any]
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let cleanId = V3GPUFeatureRegistry.sanitizeID(rawId)
+                guard !cleanId.isEmpty else {
+                    self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"missing or invalid id\"}".utf8))
+                    return
+                }
+                let pb = model.decoder.latestPixelBuffer()
+                let resolvedSig: [String: Any]
+                if let explicitSig, !explicitSig.isEmpty {
+                    resolvedSig = explicitSig
+                } else if let pb, let extracted = model.minimalFSM.matcher.extractSignature(frame: pb, roi: roiRaw, sigId: cleanId) {
+                    resolvedSig = extracted
+                } else {
+                    self.sendResponse(connection, status: "409 Conflict", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"no live PS5 frame available to extract signature (or pass explicit signature)\"}".utf8))
+                    return
+                }
+                guard let entry = model.gpuFeatureRegistry.upsertFeature(
+                    id: cleanId,
+                    label: label,
+                    roi: roiRaw,
+                    threshold: threshold,
+                    enabled: enabled,
+                    signature: resolvedSig
+                ) else {
+                    self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"invalid ROI bounds\"}".utf8))
+                    return
+                }
+                let liveDet = pb.map { model.minimalFSM.matcher.matchDetailed(frame: $0, roi: entry.roi, sig: entry.signature) }
+                let resp: [String: Any] = [
+                    "ok": true,
+                    "isMetalActive": model.minimalFSM.matcher.isMetalGPUActive,
+                    "feature": [
+                        "id": entry.id,
+                        "label": entry.label,
+                        "roi": entry.roi,
+                        "threshold": entry.threshold,
+                        "enabled": entry.enabled,
+                        "jsSnippet": entry.jsSnippet,
+                        "createdAt": entry.createdAt
+                    ],
+                    "liveScore": liveDet.map { ($0.score * 10000.0).rounded() / 10000.0 } ?? 0.0,
+                    "computeMs": liveDet.map { ($0.computeMs * 100.0).rounded() / 100.0 } ?? 0.0,
+                    "jsSnippet": entry.jsSnippet
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: resp, options: [.sortedKeys])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "DELETE" && (path == "/api/v3/gpu/features" || path.hasPrefix("/api/v3/gpu/features/")) {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            var targetId = (json["id"] as? String) ?? ""
+            if targetId.isEmpty && path.hasPrefix("/api/v3/gpu/features/") {
+                targetId = String(path.dropFirst("/api/v3/gpu/features/".count))
+            }
+            if targetId.isEmpty, let qIdx = rawPath.firstIndex(of: "?") {
+                let qStr = String(rawPath[rawPath.index(after: qIdx)...])
+                for pair in qStr.split(separator: "&") {
+                    let kv = pair.split(separator: "=", maxSplits: 1)
+                    if kv.count == 2 && kv[0] == "id" {
+                        targetId = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+                    }
+                }
+            }
+            let finalId = targetId
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let deleted = model.gpuFeatureRegistry.deleteFeature(id: finalId)
+                let status = model.gpuFeatureRegistry.statusDictionary(matcher: model.minimalFSM.matcher)
+                let resp: [String: Any] = [
+                    "ok": true,
+                    "deleted": deleted,
+                    "deletedId": V3GPUFeatureRegistry.sanitizeID(finalId),
+                    "remainingCount": status["count"] ?? 0
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: resp, options: [.sortedKeys])) ?? Data("{\"ok\":true}".utf8)
                 self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
             }
             return
@@ -2005,26 +2208,29 @@ public final class NativeLANWebServer: @unchecked Sendable {
         })
     }
 
-    /// Zero-MainActor ~30–35 FPS 720p MJPEG stream (used automatically on non-HTTPS LAN where browsers disable WebCodecs).
+    /// Zero-MainActor ~30–35 FPS 720p MJPEG stream (Metal GPU direct `CVPixelBuffer` -> JPEG!).
     private func pumpMJPEGFrame(connection: NWConnection, decoder: H264HardwareDecoder, lastImageID: ObjectIdentifier?) {
         guard connection.state == .ready else {
             connection.cancel()
             return
         }
         decoder.touchWebFrameLease(seconds: 5.0)
-        guard let cg = decoder.latestCGImage() else {
+        let pb = decoder.latestPixelBuffer()
+        let fallbackCG = (pb == nil) ? decoder.latestCGImage() : nil
+        guard pb != nil || fallbackCG != nil else {
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.020) { [weak self] in
                 self?.pumpMJPEGFrame(connection: connection, decoder: decoder, lastImageID: lastImageID)
             }
             return
         }
-        let imgID = ObjectIdentifier(cg)
+        let imgID: ObjectIdentifier = pb.map { ObjectIdentifier($0) } ?? ObjectIdentifier(fallbackCG!)
         if imgID == lastImageID {
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.008) { [weak self] in
                 self?.pumpMJPEGFrame(connection: connection, decoder: decoder, lastImageID: lastImageID)
             }
             return
         }
+        let profiler = self.model?.computeProfiler
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let cachedData: Data? = self.cacheLock.withLock {
@@ -2033,7 +2239,13 @@ public final class NativeLANWebServer: @unchecked Sendable {
             let jpegData: Data?
             if let cachedData {
                 jpegData = cachedData
-            } else if let encoded = H264HardwareDecoder.encodeJPEG(image: cg, maxDimension: 720, quality: 0.56) {
+            } else if let pb, let gpuRes = H264HardwareDecoder.encodeJPEG(pixelBuffer: pb, maxDimension: 720, quality: 0.56) {
+                profiler?.record(lane: "GPU", task: "Web推流 (Metal)", durationMs: gpuRes.gpuMs)
+                self.cacheLock.withLock {
+                    self.cachedFrameJPEG = (gpuRes.data, Date().timeIntervalSinceReferenceDate, imgID)
+                }
+                jpegData = gpuRes.data
+            } else if let cg = fallbackCG, let encoded = H264HardwareDecoder.encodeJPEG(image: cg, maxDimension: 720, quality: 0.56) {
                 self.cacheLock.withLock {
                     self.cachedFrameJPEG = (encoded, Date().timeIntervalSinceReferenceDate, imgID)
                 }

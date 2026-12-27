@@ -606,6 +606,20 @@ public struct V3MinimapOdometer: Sendable {
         return finishStep(nowTs: nowTs)
     }
 
+    /// Zero-scan fast path consuming the 32x18 grid + police tint counters computed on Apple M4 Metal GPU.
+    public mutating func updateFromPrecomputedGrid(
+        grid: [Float],
+        flashFrac: Double,
+        rbBias: Double,
+        nowTs: TimeInterval
+    ) -> Double {
+        guard grid.count == Self.gridCount else { return latestDiff }
+        for i in 0..<Self.gridCount { curGrid[i] = grid[i] }
+        curFlashFrac = flashFrac.isFinite ? max(0.0, min(1.0, flashFrac)) : 0.0
+        curRBBias = rbBias.isFinite ? rbBias : 0.0
+        return finishStep(nowTs: nowTs)
+    }
+
     public mutating func updateFromPixelBuffer(_ pixelBuffer: CVPixelBuffer?, nowTs: TimeInterval) -> Double {
         guard let pb = pixelBuffer else { return latestDiff }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
@@ -943,6 +957,29 @@ public struct V3HorizonVisualGyro: Sendable {
         }
     }
 
+    /// Zero-scan fast path consuming the 256-bin skyline luma band computed on Apple M4 Metal GPU.
+    @discardableResult
+    public mutating func updateFromPrecomputedBand(
+        _ band256: [Float],
+        isDup: Bool = false,
+        nowTs: TimeInterval
+    ) -> Double {
+        guard band256.count == Self.profW else { return latestYawRate }
+        let ts = nowTs.isFinite ? nowTs : (lastTs + 0.0333)
+        if hasPrev && ts < lastTs - 1.0 {
+            reset()
+        }
+        lastTs = ts
+        if isDup && hasPrev {
+            let dupAge = max(0.0, ts - lastFreshTs)
+            latestYawRate *= (dupAge < 0.080) ? 0.92 : 0.65
+            if abs(latestYawRate) < 0.004 { latestYawRate = 0.0 }
+            return latestYawRate
+        }
+        for i in 0..<Self.profW { rawBand[i] = band256[i] }
+        return finishHorizonBand(ts: ts)
+    }
+
     private mutating func updateFromRGBAPtr(
         _ ptr: UnsafePointer<UInt8>,
         width: Int,
@@ -988,11 +1025,16 @@ public struct V3HorizonVisualGyro: Sendable {
         }
         guard rowCount > 0 else { return latestYawRate }
         let invRows = 1.0 / Float(rowCount)
+        for i in 0..<Self.profW {
+            rawBand[i] *= invRows
+        }
+        return finishHorizonBand(ts: ts)
+    }
+
+    private mutating func finishHorizonBand(ts: TimeInterval) -> Double {
         prefixSum[0] = 0
         for i in 0..<Self.profW {
-            let v = rawBand[i] * invRows
-            rawBand[i] = v
-            prefixSum[i + 1] = prefixSum[i] + v
+            prefixSum[i + 1] = prefixSum[i] + rawBand[i]
         }
 
         // 2) O(N) 15-tap horizontal high-pass subtraction (eliminates lighting/vignette bias!)
@@ -1180,6 +1222,7 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
     public let motionEma: Double
     public let isDuplicateFrame: Bool
     public let visionMs: Double
+    public let preprocessGpuMs: Double
 
     public var isWanted: Bool { stateProbs13.count > 6 && stateProbs13[6] >= 0.50 }
     public var isLowHP: Bool { stateProbs13.count > 7 && stateProbs13[7] >= 0.50 }
@@ -1224,7 +1267,8 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         detections: [V3DetBox],
         motionEma: Double,
         isDuplicateFrame: Bool,
-        visionMs: Double
+        visionMs: Double,
+        preprocessGpuMs: Double = 0.0
     ) {
         self.state = state
         self.stateProbs13 = stateProbs13
@@ -1270,6 +1314,7 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         self.motionEma = motionEma
         self.isDuplicateFrame = isDuplicateFrame
         self.visionMs = visionMs
+        self.preprocessGpuMs = preprocessGpuMs.isFinite ? max(0.0, preprocessGpuMs) : 0.0
     }
 
     public static let empty = V3S1Perception(
@@ -2118,6 +2163,22 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
         "r1", "l1", "dpad_up", "dpad_down", "dpad_left", "dpad_right"
     ]
 
+    /// Canonical 12-SF Skill Router class order matching `models_v40.py:SKILL_NAMES_12` (`0..11`).
+    public static let skillNames12: [String] = [
+        "opt_a_driving_shield",
+        "lock_and_approach_target",
+        "steal_car",
+        "qte_lockpick",
+        "qte_mash_square",
+        "switch_seat",
+        "k3_hotwire",
+        "set_paynspray_waypoint",
+        "navigate_menu_atlas",
+        "sell_car_menu",
+        "qte_prompt_guard",
+        "steal_and_sell_car"
+    ]
+
     public let valid: Bool
     public let rawLx: Double
     public let rawLy: Double
@@ -2153,6 +2214,20 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
     public let flowFoeX: Double
     /// Stage-5.6.7: Radial optical-flow forward expansion / closing divergence in `[-1, +1]` (`> 0` forward looming/closing, `< 0` reversing).
     public let flowDiv: Double
+    /// V4.0 H=4 Continuous Action Chunking (`act_chunk [1, 4, 6]`; empty `[]` on V3.3).
+    public let actChunk: [[Double]]
+    /// V4.0 12-SF Skill Router softmax probabilities (`softmax(skill_logits / temp_skill)`; empty `[]` on V3.3).
+    public let skillProbs: [Double]
+    public let topSkillIdx: Int
+    public let topSkillName: String
+    public let topSkillProb: Double
+    /// V4.0 Neural Exogenous Flow Yaw Rate head (`flow_yaw_rate [1, 1]` in `[-2, +2]`, kept strictly separate from 1D gyro `flowYawRate`).
+    public let neuralFlowYawRate: Double
+    /// True when the active CoreML model emitted V4.0 heads (`act_chunk`, `skill_logits`, or `flow_yaw_rate`).
+    public let hasV4Heads: Bool
+
+    /// Canonical live World Model prediction surprise (`||z_real - z_hat_prev||_2 / sqrt(N)` matched at `dt_next = 0.066s`).
+    public var wmSurprise: Double { latentRmse }
 
     public init(
         valid: Bool,
@@ -2173,7 +2248,14 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
         flowMagMean: Double = 0.0,
         flowYawRate: Double = 0.0,
         flowFoeX: Double = 0.0,
-        flowDiv: Double = 0.0
+        flowDiv: Double = 0.0,
+        actChunk: [[Double]] = [],
+        skillProbs: [Double] = [],
+        topSkillIdx: Int = -1,
+        topSkillName: String = "",
+        topSkillProb: Double = 0.0,
+        neuralFlowYawRate: Double = 0.0,
+        hasV4Heads: Bool = false
     ) {
         self.valid = valid
         self.rawLx = rawLx; self.rawLy = rawLy; self.rawRx = rawRx; self.rawRy = rawRy
@@ -2198,6 +2280,22 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
         self.flowYawRate = flowYawRate.isFinite ? max(-1.0, min(1.0, flowYawRate)) : 0.0
         self.flowFoeX = flowFoeX.isFinite ? max(-1.0, min(1.0, flowFoeX)) : 0.0
         self.flowDiv = flowDiv.isFinite ? max(-1.0, min(1.0, flowDiv)) : 0.0
+        self.actChunk = actChunk.prefix(4).map { step in
+            var row = [Double](repeating: 0.0, count: 6)
+            for i in 0..<min(6, step.count) {
+                let v = step[i]
+                if v.isFinite {
+                    row[i] = i < 4 ? max(-1.0, min(1.0, v)) : max(0.0, min(1.0, v))
+                }
+            }
+            return row
+        }
+        self.skillProbs = skillProbs.prefix(12).map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0 }
+        self.topSkillIdx = (topSkillIdx >= 0 && topSkillIdx < Self.skillNames12.count) ? topSkillIdx : -1
+        self.topSkillName = topSkillName
+        self.topSkillProb = topSkillProb.isFinite ? max(0.0, min(1.0, topSkillProb)) : 0.0
+        self.neuralFlowYawRate = neuralFlowYawRate.isFinite ? max(-2.0, min(2.0, neuralFlowYawRate)) : 0.0
+        self.hasV4Heads = hasV4Heads
     }
 
     public static let empty = V3S0PolicyOutput(
@@ -2245,7 +2343,7 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public let ruleAudit: V3RuleAuditSnapshot
     public let modelVersion: String
 
-    /// Convenience forwarding accessors for V3.3 exogenous physics telemetry (`s0`).
+    /// Convenience forwarding accessors for V3.3/V4.0 exogenous physics & action-chunking telemetry (`s0`).
     public var egoSpeed: Double { s0.egoSpeed }
     public var closingRateC: Double { s0.closingRateC }
     public var depthCue6: [Double] { s0.depthCue6 }
@@ -2253,6 +2351,15 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public var flowYawRate: Double { s0.flowYawRate }
     public var flowFoeX: Double { s0.flowFoeX }
     public var flowDiv: Double { s0.flowDiv }
+    public var neuralFlowYawRate: Double { s0.neuralFlowYawRate }
+    public var wmSurprise: Double { s0.wmSurprise }
+    public var stageDoneProb: Double { s0.stageDoneProb }
+    public var actChunk: [[Double]] { s0.actChunk }
+    public var skillProbs: [Double] { s0.skillProbs }
+    public var topSkillIdx: Int { s0.topSkillIdx }
+    public var topSkillName: String { s0.topSkillName }
+    public var topSkillProb: Double { s0.topSkillProb }
+    public var hasV4Heads: Bool { s0.hasV4Heads }
 
     public init(
         valid: Bool,
@@ -2424,8 +2531,8 @@ public struct V3RolloutSummary: Codable, Equatable, Sendable {
 public final class V3RolloutRecorder: @unchecked Sendable {
     private let queue = DispatchQueue(label: "ps5.v3.rollout.recorder", qos: .userInitiated)
     private let stateLock = NSLock()
-    /// Strictly software renderer so zero Metal GPU command buffers compete with MLX VLM!
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: true])
+    /// Metal-backed shared CIContext for fast zero-CPU video frame scaling during rollout recording.
+    private let ciContext = V3MetalJPEGEncoder.makeSharedCIContext()
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
     public let targetWidth = 640
@@ -3068,7 +3175,169 @@ public final class V3RolloutRecorder: @unchecked Sendable {
 
 // MARK: - 5. Standalone V2.2-Final Local ML Decision Pipeline (S2 -> S1 -> S0 -> Hybrid FSM)
 
-/// Resolved CoreML model bundle selected by priority: V3.3 -> V3.1 -> V3.0 -> V2.2.
+/// Capability flags exposed on `ctx.obs.caps`, `/api/v3/status`, and `/api/v3/config`
+/// so JS SF/GF and UI check capabilities instead of hardcoding `"V3.3"` modelVersion strings.
+public struct V3EngineCapabilities: Codable, Equatable, Sendable {
+    public let egoSpeedV33: Bool
+    public let actChunk4: Bool
+    public let skillRouter12: Bool
+    public let neuralFlowYaw: Bool
+    public let wmSurprise: Bool
+    public let jepaGlobal: Bool
+    public let audio8: Bool
+
+    public static let empty = V3EngineCapabilities(
+        egoSpeedV33: false,
+        actChunk4: false,
+        skillRouter12: false,
+        neuralFlowYaw: false,
+        wmSurprise: false,
+        jepaGlobal: false,
+        audio8: false
+    )
+
+    public init(
+        egoSpeedV33: Bool = false,
+        actChunk4: Bool = false,
+        skillRouter12: Bool = false,
+        neuralFlowYaw: Bool = false,
+        wmSurprise: Bool = false,
+        jepaGlobal: Bool = false,
+        audio8: Bool = false
+    ) {
+        self.egoSpeedV33 = egoSpeedV33
+        self.actChunk4 = actChunk4
+        self.skillRouter12 = skillRouter12
+        self.neuralFlowYaw = neuralFlowYaw
+        self.wmSurprise = wmSurprise
+        self.jepaGlobal = jepaGlobal
+        self.audio8 = audio8
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "egoSpeedV33": egoSpeedV33,
+            "actChunk4": actChunk4,
+            "skillRouter12": skillRouter12,
+            "neuralFlowYaw": neuralFlowYaw,
+            "wmSurprise": wmSurprise,
+            "jepaGlobal": jepaGlobal,
+            "audio8": audio8
+        ]
+    }
+}
+
+/// Optional per-engine manifest (`engine_manifest.json`) enforcing `latentSpaceId` safety fuse
+/// across V3.3 (`vis_v31_64x18x32`), V4.0 (`vis_v31_64x18x32`), and V5.0 JEPA (`jepa_v50_64x18x32`).
+public struct WorldModelEngineManifest: Codable, Equatable, Sendable {
+    public let schemaVersion: Int?
+    public let engineId: String
+    public let modelVersion: String?
+    public let latentSpaceId: String
+    public let latentShape: [Int]?
+    public let visionLatentSpaceId: String?
+    public let worldModelLatentSpaceId: String?
+    public let visionModel: String?
+    public let visionStateful: Bool?
+    public let visionDropResetDtSec: Double?
+    public let worldModel: String?
+    public let worldModelB3: String?
+    public let temperatures: [String: Double]?
+    public let calibration: [String: Double]?
+    public let capabilities: [String: Bool]?
+
+    public var resolvedVisionLatentSpaceId: String {
+        let v = visionLatentSpaceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return v.isEmpty ? latentSpaceId : v
+    }
+
+    public var resolvedWorldModelLatentSpaceId: String {
+        let w = worldModelLatentSpaceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return w.isEmpty ? latentSpaceId : w
+    }
+}
+
+/// User-selectable World Model Engine family (`auto` prefers newest valid engine V5 -> V4 -> V3 and falls back safely).
+public enum WorldModelEngineSelection: String, CaseIterable, Codable, Identifiable, Sendable {
+    case auto = "auto"
+    case v3 = "v3"
+    case v4 = "v4"
+    case v5 = "v5"
+
+    public var id: String { rawValue }
+
+    public var shortTag: String {
+        switch self {
+        case .auto: return "自動"
+        case .v3: return "V3.3"
+        case .v4: return "V4.0"
+        case .v5: return "V5.0"
+        }
+    }
+
+    public var displayNameZh: String {
+        switch self {
+        case .auto: return "自動（優先最新 V5/V4，缺少時退回 V3.3）"
+        case .v3: return "V3.3 FlowWarp + 11D PhysRisk"
+        case .v4: return "V4.0 CausalFlow + ActionChunk"
+        case .v5: return "V5.0 JEPA Stateful Vision + WorldModel"
+        }
+    }
+
+    public static func parse(_ raw: String?) -> WorldModelEngineSelection? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !trimmed.isEmpty else {
+            return nil
+        }
+        switch trimmed {
+        case "auto", "default": return .auto
+        case "v3", "v3.3", "v33", "v3.1", "v3.0": return .v3
+        case "v4", "v4.0", "v40": return .v4
+        case "v5", "v5.0", "v50", "jepa", "v5_jepa", "v50_jepa": return .v5
+        default: return nil
+        }
+    }
+}
+
+/// Availability snapshot for V4.0 CoreML bundles on disk (reuses frozen `VisionV31_ConvNeXtFemto.mlmodelc`).
+public struct V4ModelAvailability: Equatable, Sendable {
+    public let v4Available: Bool
+    public let v4B3Available: Bool
+    public let visionURL: URL?
+    public let worldModelURL: URL?
+    public let worldModelB3URL: URL?
+    public let manifest: WorldModelEngineManifest?
+    public let latentSpaceError: String?
+
+    public init(
+        v4Available: Bool,
+        v4B3Available: Bool,
+        visionURL: URL?,
+        worldModelURL: URL?,
+        worldModelB3URL: URL?,
+        manifest: WorldModelEngineManifest? = nil,
+        latentSpaceError: String? = nil
+    ) {
+        self.v4Available = v4Available
+        self.v4B3Available = v4B3Available
+        self.visionURL = visionURL
+        self.worldModelURL = worldModelURL
+        self.worldModelB3URL = worldModelB3URL
+        self.manifest = manifest
+        self.latentSpaceError = latentSpaceError
+    }
+}
+
+/// Availability snapshot for V5.0 JEPA CoreML bundles on disk (`latentSpaceId` safety-fuse validated!).
+public struct V5ModelAvailability: Equatable, Sendable {
+    public let v5Available: Bool
+    public let visionURL: URL?
+    public let worldModelURL: URL?
+    public let manifest: WorldModelEngineManifest?
+    public let latentSpaceId: String
+    public let latentSpaceError: String?
+}
+
+/// Resolved CoreML model bundle selected by priority: V5.0 JEPA -> V4.0 -> V3.3 -> V3.1 -> V3.0 -> V2.2.
 public struct V3ResolvedModelBundle: Equatable, Sendable {
     public let modelVersion: String
     public let tier: String
@@ -3076,6 +3345,19 @@ public struct V3ResolvedModelBundle: Equatable, Sendable {
     public let visionURL: URL
     public let worldModelURL: URL
     public let intentBankURL: URL
+    public let requestedEngine: WorldModelEngineSelection
+    public let activeEngine: String
+    public let fallbackReason: String?
+    public let v4Available: Bool
+    public let v4B3Available: Bool
+    public let v5Available: Bool
+    public let worldModelB3URL: URL?
+    public let latentSpaceId: String
+    public let visionLatentSpaceId: String
+    public let worldModelLatentSpaceId: String
+
+    public var isV4Architecture: Bool { activeEngine == "v4" }
+    public var isV5Architecture: Bool { activeEngine == "v5" }
 
     public init(
         modelVersion: String,
@@ -3083,7 +3365,17 @@ public struct V3ResolvedModelBundle: Equatable, Sendable {
         isV3Architecture: Bool,
         visionURL: URL,
         worldModelURL: URL,
-        intentBankURL: URL
+        intentBankURL: URL,
+        requestedEngine: WorldModelEngineSelection = .auto,
+        activeEngine: String = "v3",
+        fallbackReason: String? = nil,
+        v4Available: Bool = false,
+        v4B3Available: Bool = false,
+        v5Available: Bool = false,
+        worldModelB3URL: URL? = nil,
+        latentSpaceId: String = "vis_v31_64x18x32",
+        visionLatentSpaceId: String? = nil,
+        worldModelLatentSpaceId: String? = nil
     ) {
         self.modelVersion = modelVersion
         self.tier = tier
@@ -3091,6 +3383,16 @@ public struct V3ResolvedModelBundle: Equatable, Sendable {
         self.visionURL = visionURL
         self.worldModelURL = worldModelURL
         self.intentBankURL = intentBankURL
+        self.requestedEngine = requestedEngine
+        self.activeEngine = activeEngine
+        self.fallbackReason = fallbackReason
+        self.v4Available = v4Available
+        self.v4B3Available = v4B3Available
+        self.v5Available = v5Available
+        self.worldModelB3URL = worldModelB3URL
+        self.latentSpaceId = latentSpaceId
+        self.visionLatentSpaceId = visionLatentSpaceId ?? latentSpaceId
+        self.worldModelLatentSpaceId = worldModelLatentSpaceId ?? latentSpaceId
     }
 }
 
@@ -3131,10 +3433,30 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private let lock = NSLock()
     private var visionModel: MLModel? = nil
     private var worldModel: MLModel? = nil
+    private var loadedVisionURL: URL? = nil
+    private var loadedWorldModelURL: URL? = nil
     private var isV3ModelLoadedFlag: Bool = false
     private var loadedModelVersionTag: String = "V2.2-Final"
+    private var enginePreference: WorldModelEngineSelection = .auto
+    private var activeEngineTag: String = "v3"
+    private var activeLatentSpaceTag: String = "vis_v31_64x18x32"
+    private var fallbackReasonMsg: String? = nil
+    private var v4AvailableFlag: Bool = false
+    private var v4B3AvailableFlag: Bool = false
+    private var v5AvailableFlag: Bool = false
     private var wmExpectsDepthCueFlag: Bool = false
     private var wmDepthCueDataType: MLMultiArrayDataType = .float16
+    private var wmExpectsAudioFeat8Flag: Bool = false
+    private var wmAudioFeat8DataType: MLMultiArrayDataType = .float16
+    private var wmHasV4HeadsFlag: Bool = false
+    private var visExpectsPrevZJepaFlag: Bool = false
+    private var visPrevZJepaDataType: MLMultiArrayDataType = .float16
+    private var visDtPrevDataType: MLMultiArrayDataType = .float16
+    private var visPrevValidDataType: MLMultiArrayDataType = .float16
+    private var visOutputsZJepaGlobalFlag: Bool = false
+    private var activeCapabilities: V3EngineCapabilities = .empty
+    private var tempSkillScale: Double = 1.0
+    private var modelSwapGeneration: UInt64 = 0
     private var intentBank: [String: [Float16]] = [:]
     private var isLoadingFlag: Bool = false
     private var loadErrorMsg: String? = nil
@@ -3145,9 +3467,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     public let planner = V3S2IntentPlanner()
     public let recorder = V3RolloutRecorder()
 
-    // Zero-Metal-GPU image conversion & pixel-motion scratch buffers (vImage fast path + CPU CIContext fallback)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: true])
+    // Metal GPU-accelerated vision preprocessor + shared Metal CIContext fallback
+    private let ciContext = V3MetalJPEGEncoder.makeSharedCIContext()
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
+    private let metalVisionPreprocessor = V3MetalVisionPreprocessor()
+    private var nativePreviewActiveFlag: Bool = false
+    private var webPreviewLeaseUntilTs: TimeInterval = 0.0
     private var bgraScratch = [UInt8](repeating: 0, count: 512 * 288 * 4)
     private var prevCenterGray = [Float](repeating: 0, count: 64 * 36)
     private var hasPrevGray: Bool = false
@@ -3159,6 +3484,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var trafficTracker = V3TrafficTracker()
     /// Stage-5.6.2: Timestamp of last real 4-arc Mint-Cyan ring / GPS terminus arrival lock (bounds post-arrival unringed `[spray]` tracking to 45s!).
     private var lastRingedDestAtTs: TimeInterval = 0
+    /// 25 Hz minimap scan cache (<36ms freshness matches 30fps GTA VI stream while cutting 60Hz redundant minimap scans in half!).
+    private var lastMinimapNavSnap: V3MinimapNavSnapshot = .empty
+    private var lastMinimapNavTs: TimeInterval = 0
+    private var lastMinimapNavCameraUp: Bool = false
+    private var lastMinimapNavAllowUnringed: Bool = false
 
     // Preallocated reusable CoreML Float16 input buffers (eliminates ~1.5 MB/frame heap allocation!)
     private var cachedImgArray: MLMultiArray? = nil
@@ -3175,6 +3505,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var cachedObjMemSlots: MLMultiArray? = nil
     private var cachedObjMemMask: MLMultiArray? = nil
     private var cachedDepthCueArr: MLMultiArray? = nil
+    private var cachedAudioFeat8Arr: MLMultiArray? = nil
+    // V5.0 Stateful JEPA Vision reusable input buffers (`prev_z_jepa`, `dt_prev`, `prev_valid`)
+    private var cachedPrevZJepaArr: MLMultiArray? = nil
+    private var cachedDtPrevArr: MLMultiArray? = nil
+    private var cachedPrevValidArr: MLMultiArray? = nil
+    private var prevZJepaFlat: [Float16]? = nil
+    private var prevVisTs: TimeInterval = 0.0
     /// Causal previous-frame 3-sector upper-hood inverse depth p85 `[uL, uC, uR]` for V3.3 `depth_cue [1, 6]`.
     private var prevDepthCueU3: [Double]? = nil
     private var prevDepthCueTs: TimeInterval = 0.0
@@ -3280,16 +3617,68 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         lock.withLock { loadedModelVersionTag }
     }
 
+    public var requestedEnginePreference: WorldModelEngineSelection {
+        get { lock.withLock { enginePreference } }
+        set { lock.withLock { enginePreference = newValue } }
+    }
+
+    public var activeEngine: String {
+        lock.withLock { activeEngineTag }
+    }
+
+    public var fallbackReason: String? {
+        lock.withLock { fallbackReasonMsg }
+    }
+
+    public var isV4ModelAvailable: Bool {
+        lock.withLock { v4AvailableFlag }
+    }
+
+    public var isV4B3ModelAvailable: Bool {
+        lock.withLock { v4B3AvailableFlag }
+    }
+
+    public var isV5ModelAvailable: Bool {
+        lock.withLock { v5AvailableFlag }
+    }
+
+    public var latentSpaceId: String {
+        lock.withLock { activeLatentSpaceTag }
+    }
+
+    public var visExpectsPrevZJepa: Bool {
+        lock.withLock { visExpectsPrevZJepaFlag }
+    }
+
+    public var capabilities: V3EngineCapabilities {
+        lock.withLock { activeCapabilities }
+    }
+
     public var wmExpectsDepthCue: Bool {
         lock.withLock { wmExpectsDepthCueFlag }
+    }
+
+    public var wmExpectsAudioFeat8: Bool {
+        lock.withLock { wmExpectsAudioFeat8Flag }
+    }
+
+    public var wmHasV4Heads: Bool {
+        lock.withLock { wmHasV4HeadsFlag }
+    }
+
+    public var skillTemperatureScale: Double {
+        lock.withLock { tempSkillScale }
     }
 
     public var statusSummary: String {
         lock.withLock {
             if visionModel != nil && worldModel != nil {
+                if let fb = fallbackReasonMsg, !fb.isEmpty {
+                    return "ready [\(loadedModelVersionTag) · fallback: \(fb)] (\(intentBank.count) intents)"
+                }
                 return "ready [\(loadedModelVersionTag)] (\(intentBank.count) intents)"
             }
-            if isLoadingFlag { return "loading V3 CoreML..." }
+            if isLoadingFlag { return "loading CoreML (\(enginePreference.shortTag))..." }
             if let err = loadErrorMsg { return "error: \(err)" }
             return "idle"
         }
@@ -3349,57 +3738,300 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     public func ensureLoadedAsync(projectDir: String) {
         ruleEngine.attachProjectConfig(projectDir: projectDir)
-        let shouldStart: Bool = lock.withLock {
+        let (shouldStart, pref, gen): (Bool, WorldModelEngineSelection, UInt64) = lock.withLock {
             if (visionModel != nil && worldModel != nil && loadedProjectDir == projectDir) || isLoadingFlag {
-                return false
+                return (false, enginePreference, modelSwapGeneration)
             }
             isLoadingFlag = true
             loadErrorMsg = nil
             loadedProjectDir = projectDir
-            return true
+            modelSwapGeneration &+= 1
+            return (true, enginePreference, modelSwapGeneration)
         }
         guard shouldStart else { return }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             do {
-                try self.loadModelsInternal(projectDir: projectDir)
+                try self.loadModelsInternal(projectDir: projectDir, preference: pref, expectedGeneration: gen)
             } catch {
                 self.lock.withLock {
-                    self.isLoadingFlag = false
-                    self.loadErrorMsg = error.localizedDescription
+                    if self.modelSwapGeneration == gen {
+                        self.isLoadingFlag = false
+                        self.loadErrorMsg = error.localizedDescription
+                    }
                 }
-                print("[WorldModelV3Pipeline] ❌ Failed to load V3 CoreML models: \(error.localizedDescription)")
+                print("[WorldModelV3Pipeline] ❌ Failed to load CoreML models: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// Thread-safe live engine hot-swap (`auto` / `v3` / `v4`). Compiles/loads candidate CoreML bundle off-lock,
+    /// reuses frozen `VisionV31_ConvNeXtFemto.mlmodelc` when unchanged, safely falls back to V3.3 if V4 is missing or
+    /// fails to compile, and resets temporal latent-surprise queues to prevent cross-model OOD spikes!
+    public func switchEngine(
+        preference: WorldModelEngineSelection,
+        projectDir: String,
+        completion: (@Sendable (Bool, String?) -> Void)? = nil
+    ) {
+        ruleEngine.attachProjectConfig(projectDir: projectDir)
+        let gen: UInt64 = lock.withLock {
+            enginePreference = preference
+            isLoadingFlag = true
+            loadErrorMsg = nil
+            loadedProjectDir = projectDir
+            modelSwapGeneration &+= 1
+            return modelSwapGeneration
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else {
+                completion?(false, "pipeline_deallocated")
+                return
+            }
+            do {
+                try self.loadModelsInternal(projectDir: projectDir, preference: preference, expectedGeneration: gen)
+                completion?(true, self.fallbackReason)
+            } catch {
+                self.lock.withLock {
+                    if self.modelSwapGeneration == gen {
+                        self.isLoadingFlag = false
+                        self.loadErrorMsg = error.localizedDescription
+                    }
+                }
+                print("[WorldModelV3Pipeline] ❌ Failed engine switch to \(preference.rawValue): \(error.localizedDescription)")
+                completion?(false, error.localizedDescription)
+            }
+        }
+    }
+
+    /// Synchronous engine switch for unit tests or CLI verification.
+    public func switchEngineSync(preference: WorldModelEngineSelection, projectDir: String) throws {
+        ruleEngine.attachProjectConfig(projectDir: projectDir)
+        let gen: UInt64 = lock.withLock {
+            enginePreference = preference
+            isLoadingFlag = true
+            loadErrorMsg = nil
+            loadedProjectDir = projectDir
+            modelSwapGeneration &+= 1
+            return modelSwapGeneration
+        }
+        do {
+            try loadModelsInternal(projectDir: projectDir, preference: preference, expectedGeneration: gen)
+        } catch {
+            lock.withLock {
+                if self.modelSwapGeneration == gen {
+                    isLoadingFlag = false
+                    loadErrorMsg = error.localizedDescription
+                }
+            }
+            throw error
+        }
+    }
+
+    /// Refreshes disk availability flags (`v4Available`, `v4B3Available`, `v5Available`) without reloading loaded CoreML models.
+    @discardableResult
+    public func refreshV4Availability(projectDir: String) -> V4ModelAvailability {
+        let avail4 = Self.probeV4Availability(projectDir: projectDir)
+        let avail5 = Self.probeV5Availability(projectDir: projectDir)
+        lock.withLock {
+            v4AvailableFlag = avail4.v4Available
+            v4B3AvailableFlag = avail4.v4B3Available
+            v5AvailableFlag = avail5.v5Available
+        }
+        return avail4
     }
 
     /// Synchronous loader for tests or CLI smoke verification.
     public func loadSyncIfNeeded(projectDir: String) throws {
         let already = lock.withLock { visionModel != nil && worldModel != nil && loadedProjectDir == projectDir }
         if already { return }
-        lock.withLock {
+        let (pref, gen): (WorldModelEngineSelection, UInt64) = lock.withLock {
             isLoadingFlag = true
             loadErrorMsg = nil
             loadedProjectDir = projectDir
+            modelSwapGeneration &+= 1
+            return (enginePreference, modelSwapGeneration)
         }
         do {
-            try loadModelsInternal(projectDir: projectDir)
+            try loadModelsInternal(projectDir: projectDir, preference: pref, expectedGeneration: gen)
         } catch {
             lock.withLock {
-                isLoadingFlag = false
-                loadErrorMsg = error.localizedDescription
+                if self.modelSwapGeneration == gen {
+                    isLoadingFlag = false
+                    loadErrorMsg = error.localizedDescription
+                }
             }
             throw error
         }
     }
 
-    /// Resolves CoreML model directory & filenames by priority:
-    /// 1. V3.3 (`world_model/v33_trained/coreml_v33/`): `VisionV31_ConvNeXtFemto.mlmodelc` + `WorldModelV33_FlowWarp_PhysRisk.mlmodelc`
-    /// 2. V3.1 (`world_model/v31_trained/coreml_v31/`): `VisionV31_ConvNeXtFemto.mlmodelc` + V3.1/V3 WM `.mlmodelc`
-    /// 3. V3.0 (`world_model/v3_trained/coreml_v3/`): `VisionV3_ConvNeXtFemto.mlmodelc` + `WorldModelV3_EgoMemory_RoPE.mlmodelc`
-    /// 4. V2.2 legacy (`world_model/v2_1_trained/coreml_v2_2/`): `VisionV2_2_ConvNeXtFemto.mlmodelc` + `WorldModelV2_2_CalibratedConf.mlmodelc`
-    public static func resolveModelBundle(projectDir: String) -> V3ResolvedModelBundle {
+    /// Loads optional `engine_manifest.json` from an exported CoreML directory (`coreml_v33/`, `coreml_v40/`, `coreml_v50_jepa/`).
+    public static func loadEngineManifest(in directory: URL) -> WorldModelEngineManifest? {
+        let manifestURL = directory.appendingPathComponent("engine_manifest.json", isDirectory: false)
+        guard let data = try? Data(contentsOf: manifestURL) else { return nil }
+        return try? JSONDecoder().decode(WorldModelEngineManifest.self, from: data)
+    }
+
+    /// Safety fuse: Vision encoder latent space MUST match WorldModel latent space identically (`vis_v31_64x18x32` vs `jepa_v50_64x18x32`).
+    public static func validateLatentSpaceCompatibility(
+        visionLatentSpaceId: String,
+        worldModelLatentSpaceId: String
+    ) -> Bool {
+        let v = visionLatentSpaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let w = worldModelLatentSpaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !v.isEmpty && !w.isEmpty && v == w
+    }
+
+    /// Probes `world_model/v40_trained/coreml_v40/` for V4.0 (`B=1` + optional `B=3` MPC) and frozen `VisionV31_ConvNeXtFemto.mlmodelc`.
+    public static func probeV4Availability(projectDir: String) -> V4ModelAvailability {
+        let fm = FileManager.default
+        let projURL = URL(fileURLWithPath: projectDir, isDirectory: true)
+        func preferredBase(_ relSubpath: String) -> URL {
+            let primary = projURL.appendingPathComponent("world_model/\(relSubpath)", isDirectory: true)
+            let legacy = projURL.appendingPathComponent("world_model_v1/\(relSubpath)", isDirectory: true)
+            return fm.fileExists(atPath: primary.path) ? primary : legacy
+        }
+        let v40Base = preferredBase("v40_trained/coreml_v40")
+        let v33Base = preferredBase("v33_trained/coreml_v33")
+        let v31Base = preferredBase("v31_trained/coreml_v31")
+        let manifest = loadEngineManifest(in: v40Base)
+
+        let wmName = manifest?.worldModel ?? "WorldModelV40_CausalFlow_ActionChunk.mlmodelc"
+        let wmB3Name = manifest?.worldModelB3 ?? "WorldModelV40_CausalFlow_ActionChunk_B3.mlmodelc"
+        let visName = manifest?.visionModel ?? "VisionV31_ConvNeXtFemto.mlmodelc"
+
+        let wmB1 = v40Base.appendingPathComponent(wmName, isDirectory: true)
+        let wmB3 = v40Base.appendingPathComponent(wmB3Name, isDirectory: true)
+        let hasB1 = fm.fileExists(atPath: wmB1.path)
+        let hasB3 = fm.fileExists(atPath: wmB3.path)
+
+        let visCandidates = [
+            v40Base.appendingPathComponent(visName, isDirectory: true),
+            v33Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true),
+            v31Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true)
+        ]
+        let foundVis = visCandidates.first(where: { fm.fileExists(atPath: $0.path) })
+
+        var latentErr: String? = nil
+        if let manifest {
+            let vSpace = manifest.resolvedVisionLatentSpaceId
+            let wSpace = manifest.resolvedWorldModelLatentSpaceId
+            if !validateLatentSpaceCompatibility(visionLatentSpaceId: vSpace, worldModelLatentSpaceId: wSpace) {
+                latentErr = "latent_space_mismatch: \(vSpace) != \(wSpace)"
+            }
+        }
+        let available = hasB1 && (foundVis != nil) && (latentErr == nil)
+        return V4ModelAvailability(
+            v4Available: available,
+            v4B3Available: hasB3 && (foundVis != nil) && (latentErr == nil),
+            visionURL: foundVis,
+            worldModelURL: hasB1 ? wmB1 : nil,
+            worldModelB3URL: hasB3 ? wmB3 : nil,
+            manifest: manifest,
+            latentSpaceError: latentErr
+        )
+    }
+
+    /// Probes `world_model/v50_trained/coreml_v50_jepa/` (and `coreml_v50/`) for V5.0 JEPA Vision + WorldModel,
+    /// enforcing the `latentSpaceId` safety fuse so JEPA latents are NEVER cross-fed into a V3/V4 WorldModel!
+    public static func probeV5Availability(projectDir: String) -> V5ModelAvailability {
+        let fm = FileManager.default
+        let projURL = URL(fileURLWithPath: projectDir, isDirectory: true)
+        let candidates = [
+            projURL.appendingPathComponent("world_model/v50_trained/coreml_v50_jepa", isDirectory: true),
+            projURL.appendingPathComponent("world_model/v50_trained/coreml_v50", isDirectory: true)
+        ]
+        let base = candidates.first(where: { fm.fileExists(atPath: $0.path) }) ?? candidates[0]
+        let manifest = loadEngineManifest(in: base)
+        let visSpace = manifest?.resolvedVisionLatentSpaceId ?? "jepa_v50_64x18x32"
+        let wmSpace = manifest?.resolvedWorldModelLatentSpaceId ?? "jepa_v50_64x18x32"
+
+        let visName = manifest?.visionModel ?? "VisionV50_JEPADistilled.mlmodelc"
+        let visURL = base.appendingPathComponent(visName, isDirectory: true)
+        let hasVis = fm.fileExists(atPath: visURL.path)
+
+        var wmURL: URL? = nil
+        if let explicitWm = manifest?.worldModel, !explicitWm.isEmpty {
+            let cand = base.appendingPathComponent(explicitWm, isDirectory: true)
+            if fm.fileExists(atPath: cand.path) { wmURL = cand }
+        }
+        if wmURL == nil {
+            let defaultNames = [
+                "WorldModelV50_JEPA.mlmodelc",
+                "WorldModelV50_CausalFlow_JEPA.mlmodelc"
+            ]
+            for n in defaultNames {
+                let cand = base.appendingPathComponent(n, isDirectory: true)
+                if fm.fileExists(atPath: cand.path) { wmURL = cand; break }
+            }
+        }
+        if wmURL == nil, let entries = try? fm.contentsOfDirectory(atPath: base.path) {
+            if let match = entries.sorted().first(where: { $0.hasPrefix("WorldModelV50") && $0.hasSuffix(".mlmodelc") }) {
+                wmURL = base.appendingPathComponent(match, isDirectory: true)
+            }
+        }
+
+        if !validateLatentSpaceCompatibility(visionLatentSpaceId: visSpace, worldModelLatentSpaceId: wmSpace) {
+            return V5ModelAvailability(
+                v5Available: false,
+                visionURL: hasVis ? visURL : nil,
+                worldModelURL: wmURL,
+                manifest: manifest,
+                latentSpaceId: visSpace,
+                latentSpaceError: "latent_space_mismatch: \(visSpace) != \(wmSpace)"
+            )
+        }
+        let avail = hasVis && (wmURL != nil)
+        return V5ModelAvailability(
+            v5Available: avail,
+            visionURL: hasVis ? visURL : nil,
+            worldModelURL: wmURL,
+            manifest: manifest,
+            latentSpaceId: visSpace,
+            latentSpaceError: nil
+        )
+    }
+
+    /// Reads optional post-hoc `temp_skill` calibration temperature from `engine_manifest.json` / `v40_manifest.json` / `manifest.json`.
+    public static func loadSkillTemperature(near worldModelURL: URL) -> Double {
+        let dir = worldModelURL.deletingLastPathComponent()
+        if let eng = loadEngineManifest(in: dir) {
+            if let t = eng.temperatures?["temp_skill"], t.isFinite {
+                return max(0.25, min(10.0, t))
+            }
+            if let t = eng.calibration?["temp_skill"], t.isFinite {
+                return max(0.25, min(10.0, t))
+            }
+        }
+        for name in ["v40_manifest.json", "manifest.json"] {
+            let cand = dir.appendingPathComponent(name, isDirectory: false)
+            guard let data = try? Data(contentsOf: cand),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            if let t = obj["temp_skill"] as? Double, t.isFinite {
+                return max(0.25, min(10.0, t))
+            }
+            if let cal = obj["calibration"] as? [String: Any],
+               let t = cal["temp_skill"] as? Double, t.isFinite {
+                return max(0.25, min(10.0, t))
+            }
+            if let temps = obj["temperatures"] as? [String: Any],
+               let t = temps["temp_skill"] as? Double, t.isFinite {
+                return max(0.25, min(10.0, t))
+            }
+        }
+        return 1.0
+    }
+
+    /// Resolves CoreML model directory & filenames by engine preference and priority:
+    /// - `v5` / `auto`: V5.0 JEPA (`world_model/v50_trained/coreml_v50_jepa/`, only if Vision+WM present & `latentSpaceId` matches!)
+    /// - `v4` / `auto`: V4.0 (`world_model/v40_trained/coreml_v40/WorldModelV40_CausalFlow_ActionChunk.mlmodelc` + shared frozen `VisionV31_ConvNeXtFemto.mlmodelc`)
+    /// - Safe fallback (and `v3` pinned): V3.3 -> V3.1 -> V3.0 -> V2.2 legacy.
+    public static func resolveModelBundle(
+        projectDir: String,
+        preference: WorldModelEngineSelection = .auto
+    ) -> V3ResolvedModelBundle {
         let fm = FileManager.default
         let projURL = URL(fileURLWithPath: projectDir, isDirectory: true)
 
@@ -3419,22 +4051,92 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             return bases[0].appendingPathComponent("intent_bank_clip512.json", isDirectory: false)
         }
 
+        let v50Base = preferredBase("v50_trained/coreml_v50_jepa")
+        let v50AltBase = preferredBase("v50_trained/coreml_v50")
+        let v40Base = preferredBase("v40_trained/coreml_v40")
         let v33Base = preferredBase("v33_trained/coreml_v33")
         let v31Base = preferredBase("v31_trained/coreml_v31")
         let v30Base = preferredBase("v3_trained/coreml_v3")
         let v22Base = preferredBase("v2_1_trained/coreml_v2_2")
 
-        // Priority 1: V3.3 Flow-Warp + 11D Exogenous PhysRisk
+        let v5Avail = probeV5Availability(projectDir: projectDir)
+        let v4Avail = probeV4Availability(projectDir: projectDir)
+
+        if (preference == .v5 || preference == .auto),
+           v5Avail.v5Available,
+           let v5Vis = v5Avail.visionURL,
+           let v5Wm = v5Avail.worldModelURL {
+            let v5Ver = v5Avail.manifest?.modelVersion ?? "V5.0-JEPA-CausalFlow"
+            return V3ResolvedModelBundle(
+                modelVersion: v5Ver,
+                tier: "v5.0",
+                isV3Architecture: true,
+                visionURL: v5Vis,
+                worldModelURL: v5Wm,
+                intentBankURL: resolveIntentBank(in: [v50Base, v50AltBase, v40Base, v33Base, v31Base, v30Base, v22Base]),
+                requestedEngine: preference,
+                activeEngine: "v5",
+                fallbackReason: nil,
+                v4Available: v4Avail.v4Available,
+                v4B3Available: v4Avail.v4B3Available,
+                v5Available: true,
+                worldModelB3URL: nil,
+                latentSpaceId: v5Avail.latentSpaceId
+            )
+        }
+
+        let v5FallbackWhy: String? = (preference == .v5)
+            ? (v5Avail.latentSpaceError ?? "v5_model_not_found")
+            : nil
+
+        if preference != .v3, v4Avail.v4Available, let v4Vis = v4Avail.visionURL, let v4Wm = v4Avail.worldModelURL {
+            let v4Ver = v4Avail.manifest?.modelVersion ?? "V4.0-CausalFlow-ActionChunk"
+            let v4Space = v4Avail.manifest?.latentSpaceId ?? "vis_v31_64x18x32"
+            return V3ResolvedModelBundle(
+                modelVersion: v4Ver,
+                tier: "v4.0",
+                isV3Architecture: true,
+                visionURL: v4Vis,
+                worldModelURL: v4Wm,
+                intentBankURL: resolveIntentBank(in: [v40Base, v33Base, v31Base, v30Base, v22Base]),
+                requestedEngine: preference,
+                activeEngine: "v4",
+                fallbackReason: v5FallbackWhy,
+                v4Available: true,
+                v4B3Available: v4Avail.v4B3Available,
+                v5Available: v5Avail.v5Available,
+                worldModelB3URL: v4Avail.worldModelB3URL,
+                latentSpaceId: v4Space
+            )
+        }
+
+        // If user explicitly requested V5/V4 but bundle is absent or failed latentSpaceId fuse, cleanly fall back to V3.3..V2.2!
+        let fallbackWhy: String? = {
+            if preference == .v5 { return v5Avail.latentSpaceError ?? "v5_model_not_found" }
+            if preference == .v4 { return v4Avail.latentSpaceError ?? "v4_model_not_found" }
+            return nil
+        }()
+
+        // Priority 1 (V3 tier): V3.3 Flow-Warp + 11D Exogenous PhysRisk
         let v33Vis = v33Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true)
         let v33Wm = v33Base.appendingPathComponent("WorldModelV33_FlowWarp_PhysRisk.mlmodelc", isDirectory: true)
         if fm.fileExists(atPath: v33Vis.path) && fm.fileExists(atPath: v33Wm.path) {
+            let v33Space = loadEngineManifest(in: v33Base)?.latentSpaceId ?? "vis_v31_64x18x32"
             return V3ResolvedModelBundle(
                 modelVersion: "V3.3-FlowWarp-PhysRisk",
                 tier: "v3.3",
                 isV3Architecture: true,
                 visionURL: v33Vis,
                 worldModelURL: v33Wm,
-                intentBankURL: resolveIntentBank(in: [v33Base, v31Base, v30Base, v22Base])
+                intentBankURL: resolveIntentBank(in: [v33Base, v31Base, v30Base, v22Base]),
+                requestedEngine: preference,
+                activeEngine: "v3",
+                fallbackReason: fallbackWhy,
+                v4Available: v4Avail.v4Available,
+                v4B3Available: v4Avail.v4B3Available,
+                v5Available: v5Avail.v5Available,
+                worldModelB3URL: v4Avail.worldModelB3URL,
+                latentSpaceId: v33Space
             )
         }
 
@@ -3466,7 +4168,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     isV3Architecture: true,
                     visionURL: v31Vis,
                     worldModelURL: v31Wm,
-                    intentBankURL: resolveIntentBank(in: [v31Base, v30Base, v22Base])
+                    intentBankURL: resolveIntentBank(in: [v31Base, v30Base, v22Base]),
+                    requestedEngine: preference,
+                    activeEngine: "v3",
+                    fallbackReason: fallbackWhy,
+                    v4Available: v4Avail.v4Available,
+                    v4B3Available: v4Avail.v4B3Available,
+                    v5Available: v5Avail.v5Available,
+                    worldModelB3URL: v4Avail.worldModelB3URL,
+                    latentSpaceId: "vis_v31_64x18x32"
                 )
             }
         }
@@ -3481,7 +4191,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 isV3Architecture: true,
                 visionURL: v30Vis,
                 worldModelURL: v30Wm,
-                intentBankURL: resolveIntentBank(in: [v30Base, v22Base])
+                intentBankURL: resolveIntentBank(in: [v30Base, v22Base]),
+                requestedEngine: preference,
+                activeEngine: "v3",
+                fallbackReason: fallbackWhy,
+                v4Available: v4Avail.v4Available,
+                v4B3Available: v4Avail.v4B3Available,
+                v5Available: v5Avail.v5Available,
+                worldModelB3URL: v4Avail.worldModelB3URL,
+                latentSpaceId: "vis_v30_64x18x32"
             )
         }
 
@@ -3494,22 +4212,120 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             isV3Architecture: false,
             visionURL: v22Vis,
             worldModelURL: v22Wm,
-            intentBankURL: resolveIntentBank(in: [v22Base])
+            intentBankURL: resolveIntentBank(in: [v22Base]),
+            requestedEngine: preference,
+            activeEngine: "v2.2",
+            fallbackReason: fallbackWhy,
+            v4Available: v4Avail.v4Available,
+            v4B3Available: v4Avail.v4B3Available,
+            v5Available: v5Avail.v5Available,
+            worldModelB3URL: v4Avail.worldModelB3URL,
+            latentSpaceId: "vis_v22_64x18x32"
         )
     }
 
-    private func loadModelsInternal(projectDir: String) throws {
-        let resolved = Self.resolveModelBundle(projectDir: projectDir)
+    private func loadModelsInternal(
+        projectDir: String,
+        preference: WorldModelEngineSelection? = nil,
+        expectedGeneration: UInt64? = nil
+    ) throws {
+        let effectivePref = preference ?? lock.withLock { enginePreference }
+        var resolved = Self.resolveModelBundle(projectDir: projectDir, preference: effectivePref)
+        var runtimeFallbackReason = resolved.fallbackReason
 
         let cfg = MLModelConfiguration()
-        let selectedUnits = lock.withLock { computeUnitsConfig }
+        let (selectedUnits, existingVis, existingVisURL): (MLComputeUnits, MLModel?, URL?) = lock.withLock {
+            (computeUnitsConfig, visionModel, loadedVisionURL)
+        }
         cfg.computeUnits = selectedUnits
 
-        let vis = try MLModel(contentsOf: resolved.visionURL, configuration: cfg)
-        let wm = try MLModel(contentsOf: resolved.worldModelURL, configuration: cfg)
-        let depthCueDesc = wm.modelDescription.inputDescriptionsByName["depth_cue"]
+        func compileBundle(_ bundle: V3ResolvedModelBundle) throws -> (MLModel, MLModel) {
+            guard Self.validateLatentSpaceCompatibility(
+                visionLatentSpaceId: bundle.visionLatentSpaceId,
+                worldModelLatentSpaceId: bundle.worldModelLatentSpaceId
+            ) else {
+                throw NSError(
+                    domain: "WorldModelV3Pipeline",
+                    code: 409,
+                    userInfo: [NSLocalizedDescriptionKey: "latent_space_mismatch: \(bundle.visionLatentSpaceId) != \(bundle.worldModelLatentSpaceId)"]
+                )
+            }
+            let vis: MLModel
+            if let existingVis, existingVisURL == bundle.visionURL {
+                vis = existingVis
+            } else {
+                vis = try MLModel(contentsOf: bundle.visionURL, configuration: cfg)
+            }
+            let wm = try MLModel(contentsOf: bundle.worldModelURL, configuration: cfg)
+            return (vis, wm)
+        }
+
+        let vis: MLModel
+        let wm: MLModel
+        do {
+            (vis, wm) = try compileBundle(resolved)
+        } catch {
+            // If V5.0 or V4.0 bundle fails to load/compile, automatically fall back safely to V3.3!
+            if resolved.isV5Architecture || resolved.isV4Architecture {
+                let v3Bundle = Self.resolveModelBundle(projectDir: projectDir, preference: .v3)
+                let failedPrefix = resolved.isV5Architecture ? "v5_load_error" : "v4_load_error"
+                runtimeFallbackReason = "\(failedPrefix): \(error.localizedDescription)"
+                resolved = V3ResolvedModelBundle(
+                    modelVersion: v3Bundle.modelVersion,
+                    tier: v3Bundle.tier,
+                    isV3Architecture: v3Bundle.isV3Architecture,
+                    visionURL: v3Bundle.visionURL,
+                    worldModelURL: v3Bundle.worldModelURL,
+                    intentBankURL: v3Bundle.intentBankURL,
+                    requestedEngine: effectivePref,
+                    activeEngine: v3Bundle.activeEngine,
+                    fallbackReason: runtimeFallbackReason,
+                    v4Available: resolved.v4Available,
+                    v4B3Available: resolved.v4B3Available,
+                    v5Available: resolved.v5Available,
+                    worldModelB3URL: resolved.worldModelB3URL,
+                    latentSpaceId: v3Bundle.latentSpaceId
+                )
+                (vis, wm) = try compileBundle(resolved)
+            } else {
+                throw error
+            }
+        }
+
+        let visInDescs = vis.modelDescription.inputDescriptionsByName
+        let visOutDescs = vis.modelDescription.outputDescriptionsByName
+        let prevZJepaDesc = visInDescs["prev_z_jepa"]
+        let expectsPrevZJepa = (prevZJepaDesc != nil)
+        let prevZJepaType = prevZJepaDesc?.multiArrayConstraint?.dataType ?? .float16
+        let dtPrevType = visInDescs["dt_prev"]?.multiArrayConstraint?.dataType ?? .float16
+        let prevValidType = visInDescs["prev_valid"]?.multiArrayConstraint?.dataType ?? .float16
+        let outputsZJepaGlobal = (visOutDescs["z_jepa_global"] != nil)
+
+        let inputDescs = wm.modelDescription.inputDescriptionsByName
+        let outputDescs = wm.modelDescription.outputDescriptionsByName
+        let depthCueDesc = inputDescs["depth_cue"]
         let expectsDepthCue = (depthCueDesc != nil)
         let depthCueType = depthCueDesc?.multiArrayConstraint?.dataType ?? .float16
+        let audioFeat8Desc = inputDescs["audio_feat8"]
+        let expectsAudioFeat8 = (audioFeat8Desc != nil)
+        let audioFeat8Type = audioFeat8Desc?.multiArrayConstraint?.dataType ?? .float16
+        let hasActChunk = (outputDescs["act_chunk"] != nil)
+        let hasSkillRouter = (outputDescs["skill_logits"] != nil || outputDescs["skill_probs"] != nil)
+        let hasNeuralYaw = (outputDescs["flow_yaw_rate"] != nil)
+        let hasEgoSpeedHead = (outputDescs["ego_speed"] != nil)
+        let hasV4Heads = (hasActChunk || hasSkillRouter || hasNeuralYaw)
+        let loadedTempSkill = (resolved.isV4Architecture || resolved.isV5Architecture)
+            ? Self.loadSkillTemperature(near: resolved.worldModelURL)
+            : 1.0
+        let computedCaps = V3EngineCapabilities(
+            egoSpeedV33: hasEgoSpeedHead || resolved.tier == "v3.3" || resolved.isV4Architecture || resolved.isV5Architecture,
+            actChunk4: hasActChunk,
+            skillRouter12: hasSkillRouter,
+            neuralFlowYaw: hasNeuralYaw,
+            wmSurprise: resolved.isV3Architecture && (outputDescs["z_next_pred"] != nil),
+            jepaGlobal: outputsZJepaGlobal,
+            audio8: expectsAudioFeat8
+        )
 
         var parsedBank: [String: [Float16]] = [:]
         if let data = try? Data(contentsOf: resolved.intentBankURL),
@@ -3522,23 +4338,81 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             parsedBank["drive_straight"] = [Float16](repeating: 0, count: 512)
         }
 
-        lock.withLock {
+        let committed: Bool = lock.withLock {
+            if let expectedGeneration, self.modelSwapGeneration != expectedGeneration {
+                return false
+            }
+            let engineChanged = (
+                (self.loadedWorldModelURL != nil && self.loadedWorldModelURL != resolved.worldModelURL)
+                || (self.loadedVisionURL != nil && self.loadedVisionURL != resolved.visionURL)
+            )
             self.visionModel = vis
             self.worldModel = wm
+            self.loadedVisionURL = resolved.visionURL
+            self.loadedWorldModelURL = resolved.worldModelURL
             self.isV3ModelLoadedFlag = resolved.isV3Architecture
             self.loadedModelVersionTag = resolved.modelVersion
+            self.activeEngineTag = resolved.activeEngine
+            self.activeLatentSpaceTag = resolved.latentSpaceId
+            self.fallbackReasonMsg = runtimeFallbackReason
+            self.v4AvailableFlag = resolved.v4Available
+            self.v4B3AvailableFlag = resolved.v4B3Available
+            self.v5AvailableFlag = resolved.v5Available
             self.wmExpectsDepthCueFlag = expectsDepthCue
             self.wmDepthCueDataType = depthCueType
+            self.wmExpectsAudioFeat8Flag = expectsAudioFeat8
+            self.wmAudioFeat8DataType = audioFeat8Type
+            self.wmHasV4HeadsFlag = hasV4Heads
+            self.visExpectsPrevZJepaFlag = expectsPrevZJepa
+            self.visPrevZJepaDataType = prevZJepaType
+            self.visDtPrevDataType = dtPrevType
+            self.visPrevValidDataType = prevValidType
+            self.visOutputsZJepaGlobalFlag = outputsZJepaGlobal
+            self.activeCapabilities = computedCaps
+            self.tempSkillScale = loadedTempSkill
             self.cachedDepthCueArr = nil
+            self.cachedAudioFeat8Arr = nil
+            self.cachedPrevZJepaArr = nil
+            self.cachedDtPrevArr = nil
+            self.cachedPrevValidArr = nil
             self.intentBank = parsedBank
             self.isLoadingFlag = false
             self.loadErrorMsg = nil
+            if engineChanged {
+                // Atomic reset on ANY engine switch: clears 8-frame ring, surprise queue, and sets V5 JEPA prev_valid = 0.0!
+                self.pendingZPreds.removeAll(keepingCapacity: true)
+                self.latentWatchdog.reset()
+                self.ring.removeAll(keepingCapacity: true)
+                self.prevZJepaFlat = nil
+                self.prevVisTs = 0.0
+            }
+            return true
         }
-        print("[WorldModelV3Pipeline] ✅ Loaded \(resolved.modelVersion) (\(resolved.visionURL.lastPathComponent) + \(resolved.worldModelURL.lastPathComponent), \(computeUnitsLabel), 0% GPU, depth_cue=\(expectsDepthCue), \(parsedBank.count) intents)")
+        if committed {
+            let fbTag = runtimeFallbackReason.map { " fallback=\($0)" } ?? ""
+            print("[WorldModelV3Pipeline] ✅ Loaded \(resolved.modelVersion) [\(resolved.latentSpaceId)] (\(resolved.visionURL.lastPathComponent) + \(resolved.worldModelURL.lastPathComponent), \(computeUnitsLabel), 0% GPU, depth_cue=\(expectsDepthCue), audio_feat8=\(expectsAudioFeat8), prev_z_jepa=\(expectsPrevZJepa), v4Heads=\(hasV4Heads), tempSkill=\(loadedTempSkill), \(parsedBank.count) intents)\(fbTag)")
+        }
     }
 
     public func setGoal(_ goalText: String) {
         planner.setGoal(goalText)
+    }
+
+    public var isMetalVisionPreprocessActive: Bool {
+        metalVisionPreprocessor.isMetalActive
+    }
+
+    public func setNativePreviewActive(_ active: Bool) {
+        lock.withLock { nativePreviewActiveFlag = active }
+    }
+
+    public func touchPreviewDemand(seconds: TimeInterval = 6.0) {
+        let until = CFAbsoluteTimeGetCurrent() + max(1.0, min(60.0, seconds))
+        lock.withLock {
+            if until > webPreviewLeaseUntilTs {
+                webPreviewLeaseUntilTs = until
+            }
+        }
     }
 
     public func resetSession(preserveIntentStage: Bool = false) {
@@ -3547,6 +4421,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             ring.removeAll(keepingCapacity: true)
             lastExecAct16 = [Float](repeating: 0.0, count: 16)
             pendingZPreds.removeAll(keepingCapacity: true)
+            prevZJepaFlat = nil
+            prevVisTs = 0.0
             prevDepthCueU3 = nil
             prevDepthCueTs = 0.0
             hasPrevGray = false
@@ -3556,7 +4432,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             horizonVisualGyro.reset()
             trafficTracker.reset()
             lastRingedDestAtTs = 0
+            lastMinimapNavSnap = .empty
+            lastMinimapNavTs = 0
+            lastMinimapNavCameraUp = false
+            lastMinimapNavAllowUnringed = false
             metalLaneSensor.resetCache()
+            metalVisionPreprocessor.resetCache()
             lastProcessedFrameKey = 0
             hasProcessedFrameKey = false
             inferTimestamps.removeAll(keepingCapacity: true)
@@ -3671,15 +4552,47 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     }
 
     public func configDictionary() -> [String: Any] {
-        let (vlmEn, mapSellOnly, invPitch) = lock.withLock {
-            (vlmAssistEnabledFlag, vlmMapAndSellOnlyFlag, invertCameraPitchYFlag)
+        let (vlmEn, mapSellOnly, invPitch, reqEng, actEng, latSpace, fbReason, v4Avail, v4B3Avail, v5Avail, audIn, v4Heads, visPrevJepa, caps) = lock.withLock {
+            (
+                vlmAssistEnabledFlag,
+                vlmMapAndSellOnlyFlag,
+                invertCameraPitchYFlag,
+                enginePreference.rawValue,
+                activeEngineTag,
+                activeLatentSpaceTag,
+                fallbackReasonMsg,
+                v4AvailableFlag,
+                v4B3AvailableFlag,
+                v5AvailableFlag,
+                wmExpectsAudioFeat8Flag,
+                wmHasV4HeadsFlag,
+                visExpectsPrevZJepaFlag,
+                activeCapabilities
+            )
         }
-        return [
+        var dict: [String: Any] = [
             "vlmAssistEnabled": vlmEn,
             "vlmMapAndSellOnly": mapSellOnly,
             "intentStageLockEnabled": planner.intentStageLockEnabled,
-            "invertCameraPitchY": invPitch
+            "invertCameraPitchY": invPitch,
+            "worldModelEngine": reqEng,
+            "requestedEngine": reqEng,
+            "activeEngine": actEng,
+            "latentSpaceId": latSpace,
+            "v4Available": v4Avail,
+            "v4B3Available": v4B3Avail,
+            "v5Available": v5Avail,
+            "audioInputEnabled": audIn,
+            "hasV4Heads": v4Heads,
+            "visExpectsPrevZJepa": visPrevJepa,
+            "caps": caps.toDictionary()
         ]
+        if let fbReason, !fbReason.isEmpty {
+            dict["fallbackReason"] = fbReason
+        } else {
+            dict["fallbackReason"] = NSNull()
+        }
+        return dict
     }
 
     public var latestWatchdogK1K5: V3RuntimeWatchdogK1K5.Snapshot {
@@ -3871,10 +4784,31 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     public func statusDictionary() -> [String: Any] {
         let out = latestOutput
         let plan = out.valid ? out.s2 : planner.snapshot()
-        let (vlmTrigCnt, cfgTuple, wdK1K5): (Int, (Bool, Bool, Bool), V3RuntimeWatchdogK1K5.Snapshot) = lock.withLock {
+        let (vlmTrigCnt, cfgTuple, engTuple, jepaTuple, wdK1K5): (
+            Int,
+            (Bool, Bool, Bool),
+            (String, String, String?, Bool, Bool, Bool, Bool),
+            (String, Bool, Bool, V3EngineCapabilities),
+            V3RuntimeWatchdogK1K5.Snapshot
+        ) = lock.withLock {
             (
                 vlmAssistTriggerCount,
                 (vlmAssistEnabledFlag, vlmMapAndSellOnlyFlag, invertCameraPitchYFlag),
+                (
+                    enginePreference.rawValue,
+                    activeEngineTag,
+                    fallbackReasonMsg,
+                    v4AvailableFlag,
+                    v4B3AvailableFlag,
+                    wmExpectsAudioFeat8Flag,
+                    wmHasV4HeadsFlag
+                ),
+                (
+                    activeLatentSpaceTag,
+                    v5AvailableFlag,
+                    visExpectsPrevZJepaFlag,
+                    activeCapabilities
+                ),
                 watchdogK1K5.latest
             )
         }
@@ -3883,8 +4817,23 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         var dict: [String: Any] = [
             "ready": isLoaded,
             "isLoading": isLoading,
+            "appBuildVersion": AppBuildInfo.versionTag,
+            "appBuildTimestamp": AppBuildInfo.buildTimestamp,
+            "appBuildBadge": AppBuildInfo.badgeText,
             "modelVersion": modelVersionTag,
             "isV3": isV3ModelLoaded,
+            "worldModelEngine": engTuple.0,
+            "requestedEngine": engTuple.0,
+            "activeEngine": engTuple.1,
+            "latentSpaceId": jepaTuple.0,
+            "fallbackReason": engTuple.2 ?? NSNull(),
+            "v4Available": engTuple.3,
+            "v4B3Available": engTuple.4,
+            "v5Available": jepaTuple.1,
+            "audioInputEnabled": engTuple.5,
+            "hasV4Heads": engTuple.6,
+            "visExpectsPrevZJepa": jepaTuple.2,
+            "caps": jepaTuple.3.toDictionary(),
             "status": statusSummary,
             "computeUnits": computeUnitsLabel,
             "vlmAssistEnabled": cfgTuple.0,
@@ -3894,7 +4843,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 "vlmAssistEnabled": cfgTuple.0,
                 "vlmMapAndSellOnly": cfgTuple.1,
                 "intentStageLockEnabled": stageLockOn,
-                "invertCameraPitchY": cfgTuple.2
+                "invertCameraPitchY": cfgTuple.2,
+                "worldModelEngine": engTuple.0,
+                "requestedEngine": engTuple.0,
+                "activeEngine": engTuple.1,
+                "latentSpaceId": jepaTuple.0,
+                "v4Available": engTuple.3,
+                "v4B3Available": engTuple.4,
+                "v5Available": jepaTuple.1,
+                "caps": jepaTuple.3.toDictionary()
             ],
             "stageRegressionCount": stageAudit.regressionCount,
             "stageTransitions": stageAudit.transitions.map { $0.toDictionary() },
@@ -3953,13 +4910,27 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "flowYawRate": out.s0.flowYawRate.isFinite ? out.s0.flowYawRate : 0.0,
             "flowFoeX": out.s0.flowFoeX.isFinite ? out.s0.flowFoeX : 0.0,
             "flowDiv": out.s0.flowDiv.isFinite ? out.s0.flowDiv : 0.0,
+            "neuralFlowYawRate": out.s0.neuralFlowYawRate.isFinite ? out.s0.neuralFlowYawRate : 0.0,
+            "stageDoneProb": out.s0.stageDoneProb.isFinite ? out.s0.stageDoneProb : 0.0,
+            "actChunk": out.s0.actChunk,
+            "skillProbs": out.s0.skillProbs,
+            "skillNames12": V3S0PolicyOutput.skillNames12,
+            "topSkillIdx": out.s0.topSkillIdx,
+            "topSkillName": out.s0.topSkillName,
+            "topSkillProb": out.s0.topSkillProb.isFinite ? out.s0.topSkillProb : 0.0,
             "stuckProb": out.s0.stuckProb.isFinite ? out.s0.stuckProb : 0.0,
             "actConf": out.s0.actConf.isFinite ? out.s0.actConf : 0.0,
             "rawActConf": out.s0.rawActConf.isFinite ? out.s0.rawActConf : 0.0,
             "oodConf": out.s0.oodConf.isFinite ? out.s0.oodConf : 1.0,
             "latentRmse": out.s0.latentRmse.isFinite ? out.s0.latentRmse : 0.0,
+            "wmSurprise": out.s0.wmSurprise.isFinite ? out.s0.wmSurprise : 0.0,
+            "zSurprise": out.v3.zSurprise.isFinite ? Double(out.v3.zSurprise) : 0.0,
+            "highSurpriseOOD": out.v3.highSurpriseOOD,
             "aneMs": out.totalAneMs.isFinite ? out.totalAneMs : 0.0,
             "visionMs": out.s1.visionMs.isFinite ? out.s1.visionMs : 0.0,
+            "preprocessGpuMs": out.s1.preprocessGpuMs.isFinite ? out.s1.preprocessGpuMs : 0.0,
+            "laneGpuMs": out.s1.lane.gpuMs.isFinite ? out.s1.lane.gpuMs : 0.0,
+            "metalVisionPreprocessActive": metalVisionPreprocessor.isMetalActive,
             "wmMs": out.s0.wmMs.isFinite ? out.s0.wmMs : 0.0,
             "liveInferenceFPS": liveInferenceFPS,
             "fsmOverride": out.fsmOverride,
@@ -4018,7 +4989,14 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 "flowYawRate": out.s0.flowYawRate,
                 "flowFoeX": out.s0.flowFoeX,
                 "flowDiv": out.s0.flowDiv,
-                "wmExpectsDepthCue": wmExpectsDepthCue
+                "neuralFlowYawRate": out.s0.neuralFlowYawRate,
+                "wmSurprise": out.s0.wmSurprise,
+                "actChunk": out.s0.actChunk,
+                "skillProbs": out.s0.skillProbs,
+                "topSkillName": out.s0.topSkillName,
+                "topSkillProb": out.s0.topSkillProb,
+                "wmExpectsDepthCue": wmExpectsDepthCue,
+                "wmExpectsAudioFeat8": wmExpectsAudioFeat8
             ],
             "ruleAudit": [
                 "firedRules": out.ruleAudit.firedRules,
@@ -4051,7 +5029,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         humanTakeover: Bool = false,
         projectDir: String,
         ruleHints: V3RuleHints = .empty,
-        frameId: UInt64? = nil
+        frameId: UInt64? = nil,
+        audioSnapshot: V3AudioSnapshot = .empty
     ) -> V3PipelineOutput {
         ensureLoadedAsync(projectDir: projectDir)
 
@@ -4072,21 +5051,27 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
         let tStart = CFAbsoluteTimeGetCurrent()
 
-        // 1. Preprocess CVPixelBuffer -> 288x512 RGB FP16 [1,3,288,512] + dt-normalized Motion EMA + Bottom-Right HUD Prompt Frac + Raw Frame Diff + Minimap Odometer
-        guard let (imgArray, isDup, curMotionEma, brPromptFrac, rawFrameDiffNow, minimapDiffNow, horizonYawNow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs) else {
+        // 1. Preprocess CVPixelBuffer -> 288x512 RGB FP16 [1,3,288,512] + dt-normalized Motion EMA + Bottom-Right HUD Prompt Frac + Raw Frame Diff + Minimap Odometer (Metal GPU fast path!)
+        guard let (imgArray, isDup, curMotionEma, brPromptFrac, rawFrameDiffNow, minimapDiffNow, horizonYawNow, preprocessGpuMsNow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs) else {
             return .empty
         }
 
-        // 2. Run S1 VisionV2_2_ConvNeXtFemto on M4 ANE
+        // 2. Run S1 Vision (Stateless V3/V4 ConvNeXtFemto OR Stateful V5.0 JEPA with dynamic `prev_z_jepa`) on M4 ANE
         let tVis0 = CFAbsoluteTimeGetCurrent()
-        guard let visIn = try? MLDictionaryFeatureProvider(dictionary: ["image": MLFeatureValue(multiArray: imgArray)]),
+        let visFeatures = buildVisionFeatureDictionary(
+            imgArray: imgArray,
+            nowTs: nowTs,
+            rawFrameDiff: rawFrameDiffNow
+        )
+        guard let visIn = try? MLDictionaryFeatureProvider(dictionary: visFeatures),
               let visOut = try? vis.prediction(from: visIn),
-              let zArr = visOut.featureValue(for: "z_wm")?.multiArrayValue else {
+              let zArr = (visOut.featureValue(for: "z_jepa")?.multiArrayValue ?? visOut.featureValue(for: "z_wm")?.multiArrayValue) else {
             return .empty
         }
         let visionMs = (CFAbsoluteTimeGetCurrent() - tVis0) * 1000.0
         let zVec = Self.readFloat16Array3D(zArr, d0: Self.zCh, d1: Self.zH, d2: Self.zW)
         guard zVec.count == Self.zCount else { return .empty }
+        recordVisionLatentForJEPA(zVec: zVec, nowTs: nowTs)
 
         let prePlanSnap = planner.snapshot()
         let isDrivingGoalHint = (
@@ -4113,11 +5098,34 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
             return latestOutput.s1.state != .inVehicle
         }()
-        let minimapNav = Self.scanMinimapNavigation(
-            pixelBuffer,
-            allowPostArrivalUnringedPayNSpray: allowPostArrivalUnringed,
-            minimapGeoCameraUp: preGeoCameraUp
-        )
+        let cachedMinimap: V3MinimapNavSnapshot? = lock.withLock {
+            if lastMinimapNavTs > 0
+                && (nowTs - lastMinimapNavTs) >= 0.0
+                && (nowTs - lastMinimapNavTs) < 0.036
+                && lastMinimapNavCameraUp == preGeoCameraUp
+                && lastMinimapNavAllowUnringed == allowPostArrivalUnringed
+                && rawFrameDiffNow < 12.0 {
+                return lastMinimapNavSnap
+            }
+            return nil
+        }
+        let minimapNav: V3MinimapNavSnapshot
+        if let cached = cachedMinimap {
+            minimapNav = cached
+        } else {
+            let fresh = Self.scanMinimapNavigation(
+                pixelBuffer,
+                allowPostArrivalUnringedPayNSpray: allowPostArrivalUnringed,
+                minimapGeoCameraUp: preGeoCameraUp
+            )
+            minimapNav = fresh
+            lock.withLock {
+                lastMinimapNavSnap = fresh
+                lastMinimapNavTs = nowTs
+                lastMinimapNavCameraUp = preGeoCameraUp
+                lastMinimapNavAllowUnringed = allowPostArrivalUnringed
+            }
+        }
         if minimapNav.route.destInMinimap && !minimapNav.destFromPostArrivalUnringed {
             lock.withLock { lastRingedDestAtTs = nowTs }
         }
@@ -4132,6 +5140,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             minimapDiff: minimapDiffNow,
             isDup: isDup,
             visionMs: visionMs,
+            preprocessGpuMs: preprocessGpuMsNow,
             bottomRightPromptBrightFrac: brPromptFrac,
             minimapNavSteer: minimapNavSteer,
             minimapGpsConf: minimapGpsConf,
@@ -4290,7 +5299,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             camSpinRate: camSpinRateNow,
             loopAlert: v3LoopAlert,
             s2TargetClassIndex: s2TargetClsNow,
-            depthCue6: depthCue6
+            depthCue6: depthCue6,
+            audioSnapshot: audioSnapshot
         )
         guard let wmInputs,
               let wmProv = try? MLDictionaryFeatureProvider(dictionary: wmInputs),
@@ -4435,7 +5445,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         buttons: UInt32,
         activeKeys: [String] = [],
         projectDir: String,
-        frameId: UInt64? = nil
+        frameId: UInt64? = nil,
+        audioSnapshot: V3AudioSnapshot = .empty
     ) -> V3PipelineOutput {
         // Update causal action history immediately with human's true control
         let humanAct16 = Self.packAct16(lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2, buttons: buttons)
@@ -4450,7 +5461,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         if isLoaded {
             let needsTick = lock.withLock { !hasProcessedFrameKey || frameKey != lastProcessedFrameKey }
             if needsTick {
-                shadow = stepShadowPerceptionOnly(pixelBuffer: pixelBuffer, nowTs: nowTs, projectDir: projectDir, frameKey: frameKey)
+                shadow = stepShadowPerceptionOnly(pixelBuffer: pixelBuffer, nowTs: nowTs, projectDir: projectDir, frameKey: frameKey, audioSnapshot: audioSnapshot)
             } else {
                 shadow = prev
             }
@@ -4495,19 +5506,20 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     // MARK: - Internal Shadow Tick During Human Takeover
 
-    private func stepShadowPerceptionOnly(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval, projectDir: String, frameKey: UInt64) -> V3PipelineOutput {
+    private func stepShadowPerceptionOnly(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval, projectDir: String, frameKey: UInt64, audioSnapshot: V3AudioSnapshot = .empty) -> V3PipelineOutput {
         let models: (MLModel?, MLModel?) = lock.withLock { (visionModel, worldModel) }
         guard let vis = models.0, let wm = models.1 else { return latestOutput }
         let t0 = CFAbsoluteTimeGetCurrent()
-        guard let (imgArray, isDup, curMotion, brPromptFrac, rawDiffShadow, minimapDiffShadow, shadowHorizonYaw) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs),
-              let visIn = try? MLDictionaryFeatureProvider(dictionary: ["image": MLFeatureValue(multiArray: imgArray)]),
+        guard let (imgArray, isDup, curMotion, brPromptFrac, rawDiffShadow, minimapDiffShadow, shadowHorizonYaw, shadowPreprocessGpuMs) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs),
+              let visIn = try? MLDictionaryFeatureProvider(dictionary: buildVisionFeatureDictionary(imgArray: imgArray, nowTs: nowTs, rawFrameDiff: rawDiffShadow)),
               let visOut = try? vis.prediction(from: visIn),
-              let zArr = visOut.featureValue(for: "z_wm")?.multiArrayValue else {
+              let zArr = (visOut.featureValue(for: "z_jepa")?.multiArrayValue ?? visOut.featureValue(for: "z_wm")?.multiArrayValue) else {
             return latestOutput
         }
         let visionMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         let zVec = Self.readFloat16Array3D(zArr, d0: Self.zCh, d1: Self.zH, d2: Self.zW)
         guard zVec.count == Self.zCount else { return latestOutput }
+        recordVisionLatentForJEPA(zVec: zVec, nowTs: nowTs)
 
         let allowShadowUnringed: Bool = lock.withLock {
             lastRingedDestAtTs > 0 && (nowTs - lastRingedDestAtTs) <= 45.0
@@ -4540,6 +5552,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             minimapDiff: minimapDiffShadow,
             isDup: isDup,
             visionMs: visionMs,
+            preprocessGpuMs: shadowPreprocessGpuMs,
             bottomRightPromptBrightFrac: brPromptFrac,
             minimapNavSteer: shadowMinimapSteer,
             minimapGpsConf: shadowMinimapConf,
@@ -4612,7 +5625,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             camSpinRate: 0.0,
             loopAlert: false,
             s2TargetClassIndex: 0,
-            depthCue6: shadowDepthCue6
+            depthCue6: shadowDepthCue6,
+            audioSnapshot: audioSnapshot
         )
         var s0 = V3S0PolicyOutput.empty
         if let wmIn,
@@ -4667,14 +5681,53 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     // MARK: - Preprocessing (CVPixelBuffer -> [1, 3, 288, 512] FP16 RGB in [0, 1])
 
-    private func buildVisionInput(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval) -> (MLMultiArray, Bool, Double, Double, Double, Double, Double)? {
+    private func buildVisionInput(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval) -> (MLMultiArray, Bool, Double, Double, Double, Double, Double, Double)? {
         let srcW = CVPixelBufferGetWidth(pixelBuffer)
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         guard srcW > 1, srcH > 1 else { return nil }
         let pixFmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
 
+        // Fast path: Fused Apple M4 Metal GPU compute shader (zero-copy IOSurface CVMetalTexture -> shared MTLBuffer FP16 NCHW + 64x36 gray + BR white + 256-bin Horizon Gyro + 32x18 Minimap Grid!)
+        if let gpuRes = metalVisionPreprocessor.preprocess(pixelBuffer: pixelBuffer) {
+            return lock.withLock {
+                var diffSum: Float = 0
+                let curGray = gpuRes.centerGray64x36
+                if curGray.count == prevCenterGray.count {
+                    for idx in 0..<curGray.count {
+                        let lum = curGray[idx]
+                        if hasPrevGray {
+                            diffSum += abs(lum - prevCenterGray[idx])
+                        }
+                        prevCenterGray[idx] = lum
+                    }
+                }
+                let meanDiff = Double(diffSum) / Double(64 * 36)
+                let dtFrame = prevMotionTs > 0 ? max(0.008, min(0.50, nowTs - prevMotionTs)) : 0.0333
+                prevMotionTs = nowTs
+                let normDiff = min(60.0, meanDiff * (0.0333 / dtFrame))
+                let isDup = hasPrevGray && (meanDiff < 0.14)
+                if hasPrevGray {
+                    motionEma = 0.55 * motionEma + 0.45 * normDiff
+                }
+                hasPrevGray = true
+
+                let minimapDiffNow = minimapOdometer.updateFromPrecomputedGrid(
+                    grid: gpuRes.minimapGrid576,
+                    flashFrac: gpuRes.minimapFlashFrac,
+                    rbBias: gpuRes.minimapRBBias,
+                    nowTs: nowTs
+                )
+                let horizonYawNow = horizonVisualGyro.updateFromPrecomputedBand(
+                    gpuRes.horizonRawBand256,
+                    isDup: isDup,
+                    nowTs: nowTs
+                )
+                return (gpuRes.imgArray, isDup, motionEma, gpuRes.brPromptFrac, meanDiff, minimapDiffNow, horizonYawNow, gpuRes.gpuMs)
+            }
+        }
+
         return lock.withLock {
-            // Fast 0%-Metal-GPU CPU resize: Accelerate vImageScale_ARGB8888 for BGRA, software CIContext fallback for YUV/NV12
+            // CPU fallback when Metal device/texture is unavailable: Accelerate vImageScale_ARGB8888 for BGRA, CIContext fallback for YUV/NV12
             if pixFmt == kCVPixelFormatType_32BGRA {
                 CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
                 if let srcBase = CVPixelBufferGetBaseAddress(pixelBuffer) {
@@ -4813,7 +5866,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                 }
             }
-            return (arr, isDup, motionEma, brPromptFrac, meanDiff, minimapDiffNow, horizonYawNow)
+            return (arr, isDup, motionEma, brPromptFrac, meanDiff, minimapDiffNow, horizonYawNow, 0.0)
         }
     }
 
@@ -4827,6 +5880,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         minimapDiff: Double = 0.0,
         isDup: Bool,
         visionMs: Double,
+        preprocessGpuMs: Double = 0.0,
         bottomRightPromptBrightFrac: Double,
         minimapNavSteer: Double = 0.0,
         minimapGpsConf: Double = 0.0,
@@ -5033,7 +6087,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             detections: detections,
             motionEma: motionEma,
             isDuplicateFrame: isDup,
-            visionMs: visionMs
+            visionMs: visionMs,
+            preprocessGpuMs: preprocessGpuMs
         )
     }
 
@@ -5562,6 +6617,121 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let centerStripX1 = Int(Double(dW) * 0.58)
         let minNonRoadHits = 3
 
+        // Ultra-fast zero-closure `.float16` + `.float16` path (100% of live CoreML ANE frames: 0 escaping closures, 0 Array.sort!)
+        if dArr.dataType == .float16 && sArr.dataType == .float16 {
+            let dPtr = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+            let sPtr = sArr.dataPointer.bindMemory(to: Float16.self, capacity: sArr.count)
+            let roadThresholdSum: Float = (1.0 - 0.35) / 0.35
+            let fastHighDiff: Float = logf(roadThresholdSum)
+            let fastLowDiff: Float = logf(roadThresholdSum / Float(max(1, numClasses - 1)))
+
+            var poleProx9 = Array(repeating: 0.0, count: 9)
+            var binHist = [Int](repeating: 0, count: 256)
+            var centerHist = [Int](repeating: 0, count: 256)
+            var centerCount = 0
+
+            binHist.withUnsafeMutableBufferPointer { bH in
+                centerHist.withUnsafeMutableBufferPointer { cH in
+                    guard let bPtr = bH.baseAddress, let cPtr = cH.baseAddress else { return }
+                    for b in 0..<9 {
+                        let bx0 = xMin + (b * spanX) / 9
+                        let bx1 = max(bx0 + 1, xMin + ((b + 1) * spanX) / 9)
+                        for k in 0..<256 { bPtr[k] = 0 }
+                        var binCount = 0
+                        var y = y0
+                        while y < y1 {
+                            let dRow = y * dSH
+                            let sy = sameDims ? y : min(sH - 1, (y * sH) / dH)
+                            let sRow = sy * sSH
+                            var x = bx0
+                            while x < bx1 {
+                                let sx = sameDims ? x : min(sW - 1, (x * sW) / dW)
+                                let pxBase = sRow + sx * sSW
+                                let roadL = Float(sPtr[2 * sSC + pxBase])
+                                var bestC = 2
+                                var bestL = roadL
+                                var maxOtherDiff: Float = -Float.greatestFiniteMagnitude
+                                for c in 0..<numClasses where c != 2 {
+                                    let v = Float(sPtr[c * sSC + pxBase])
+                                    if v > bestL { bestL = v; bestC = c }
+                                    let diff = v - roadL
+                                    if diff > maxOtherDiff { maxOtherDiff = diff }
+                                }
+                                let isNonRoad: Bool
+                                if maxOtherDiff > fastHighDiff {
+                                    isNonRoad = true
+                                } else if maxOtherDiff < fastLowDiff {
+                                    isNonRoad = false
+                                } else {
+                                    var sumExp: Float = 0.0
+                                    for c in 0..<numClasses where c != 2 {
+                                        sumExp += expf(Float(sPtr[c * sSC + pxBase]) - roadL)
+                                    }
+                                    isNonRoad = (sumExp > roadThresholdSum)
+                                }
+                                if isNonRoad {
+                                    let isEgoRoof = (bestC == 3 && y >= roofY0 && x >= roofX0 && x < roofX1)
+                                    let isEgoPerson = (excludeEgoProtagonist && bestC == 7 && y >= egoPY0 && x >= egoPX0 && x < egoPX1)
+                                    if !isEgoRoof && !isEgoPerson {
+                                        let raw = Float(dPtr[dRow + x * dSW])
+                                        let clamped = raw.isFinite ? (raw < 0.0 ? 0.0 : (raw > 1.0 ? 1.0 : raw)) : 0.0
+                                        let bucket = min(255, Int(clamped * 255.0 + 0.5))
+                                        bPtr[bucket] &+= 1
+                                        binCount &+= 1
+                                        if x >= centerStripX0 && x < centerStripX1 {
+                                            cPtr[bucket] &+= 1
+                                            centerCount &+= 1
+                                        }
+                                    }
+                                }
+                                x &+= stepX
+                            }
+                            y &+= stepY
+                        }
+                        if binCount >= minNonRoadHits {
+                            let target = min(binCount - 1, (binCount * 95) / 100)
+                            var acc = 0
+                            for k in 0..<256 {
+                                acc &+= bPtr[k]
+                                if acc > target {
+                                    poleProx9[b] = Double(k) / 255.0
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    var centerStripProx = 0.0
+                    if centerCount >= minNonRoadHits {
+                        let target = min(centerCount - 1, (centerCount * 95) / 100)
+                        var acc = 0
+                        for k in 0..<256 {
+                            acc &+= cPtr[k]
+                            if acc > target {
+                                centerStripProx = Double(k) / 255.0
+                                break
+                            }
+                        }
+                    }
+                    poleProx9[4] = max(poleProx9[4], 0.0)
+                    _ = centerStripProx
+                }
+            }
+            var centerStripProx = 0.0
+            if centerCount >= minNonRoadHits {
+                let target = min(centerCount - 1, (centerCount * 95) / 100)
+                var acc = 0
+                for k in 0..<256 {
+                    acc &+= centerHist[k]
+                    if acc > target {
+                        centerStripProx = Double(k) / 255.0
+                        break
+                    }
+                }
+            }
+            let pillarCenterProx = max(poleProx9[4], centerStripProx)
+            return (poleProx9, pillarCenterProx)
+        }
+
         let readDepth: (Int) -> Double
         switch dArr.dataType {
         case .float16:
@@ -5710,66 +6880,70 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         var mask = rawMask
         let inf = 1_000_000
 
-        // 1. 2-pass (2, 3) Chamfer distance transform to nearest interior background cell.
-        //    Do NOT reset ROI boundaries to background so harbors/pools clipped by the ROI edge retain full thickness.
+        // 1. 2-pass (2, 3) Chamfer distance transform to nearest interior background cell (unsafe pointer fast path: 0 bounds/CoW checks!).
         var dt = [Int](repeating: inf, count: n)
-        for i in 0..<n {
-            if mask[i] == 0 { dt[i] = 0 }
-        }
-        for y in 0..<gh {
-            let row = y * gw
-            for x in 0..<gw {
-                let idx = row + x
-                var v = dt[idx]
-                if v == 0 { continue }
-                if y > 0 {
-                    let up = dt[idx - gw] + 2
-                    if up < v { v = up }
-                    if x > 0 {
-                        let ul = dt[idx - gw - 1] + 3
-                        if ul < v { v = ul }
-                    }
-                    if x + 1 < gw {
-                        let ur = dt[idx - gw + 1] + 3
-                        if ur < v { v = ur }
-                    }
+        mask.withUnsafeMutableBufferPointer { mBuf in
+            dt.withUnsafeMutableBufferPointer { dBuf in
+                guard let mP = mBuf.baseAddress, let dP = dBuf.baseAddress else { return }
+                for i in 0..<n {
+                    if mP[i] == 0 { dP[i] = 0 }
                 }
-                if x > 0 {
-                    let lf = dt[idx - 1] + 2
-                    if lf < v { v = lf }
-                }
-                dt[idx] = v
-            }
-        }
-        var yBack = gh - 1
-        while yBack >= 0 {
-            let row = yBack * gw
-            var xBack = gw - 1
-            while xBack >= 0 {
-                let idx = row + xBack
-                var v = dt[idx]
-                if v != 0 {
-                    if yBack + 1 < gh {
-                        let dn = dt[idx + gw] + 2
-                        if dn < v { v = dn }
-                        if xBack > 0 {
-                            let dl = dt[idx + gw - 1] + 3
-                            if dl < v { v = dl }
+                for y in 0..<gh {
+                    let row = y * gw
+                    for x in 0..<gw {
+                        let idx = row + x
+                        var v = dP[idx]
+                        if v == 0 { continue }
+                        if y > 0 {
+                            let up = dP[idx - gw] &+ 2
+                            if up < v { v = up }
+                            if x > 0 {
+                                let ul = dP[idx - gw - 1] &+ 3
+                                if ul < v { v = ul }
+                            }
+                            if x + 1 < gw {
+                                let ur = dP[idx - gw + 1] &+ 3
+                                if ur < v { v = ur }
+                            }
                         }
-                        if xBack + 1 < gw {
-                            let dr = dt[idx + gw + 1] + 3
-                            if dr < v { v = dr }
+                        if x > 0 {
+                            let lf = dP[idx - 1] &+ 2
+                            if lf < v { v = lf }
                         }
+                        dP[idx] = v
                     }
-                    if xBack + 1 < gw {
-                        let rt = dt[idx + 1] + 2
-                        if rt < v { v = rt }
-                    }
-                    dt[idx] = v
                 }
-                xBack -= 1
+                var yBack = gh - 1
+                while yBack >= 0 {
+                    let row = yBack * gw
+                    var xBack = gw - 1
+                    while xBack >= 0 {
+                        let idx = row + xBack
+                        var v = dP[idx]
+                        if v != 0 {
+                            if yBack + 1 < gh {
+                                let dn = dP[idx + gw] &+ 2
+                                if dn < v { v = dn }
+                                if xBack > 0 {
+                                    let dl = dP[idx + gw - 1] &+ 3
+                                    if dl < v { v = dl }
+                                }
+                                if xBack + 1 < gw {
+                                    let dr = dP[idx + gw + 1] &+ 3
+                                    if dr < v { v = dr }
+                                }
+                            }
+                            if xBack + 1 < gw {
+                                let rt = dP[idx + 1] &+ 2
+                                if rt < v { v = rt }
+                            }
+                            dP[idx] = v
+                        }
+                        xBack &-= 1
+                    }
+                    yBack &-= 1
+                }
             }
-            yBack -= 1
         }
 
         // Maximum allowed linear ribbon inscribed width (~14.5% of minimap ROI height: ~10px @360p, ~22px @720p max zoom).
@@ -5785,69 +6959,75 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         // 2. Morphological opening blob peel: dilate blob cores back out (including 90° rectangular corners) and erase them.
         if hasBlobCore {
             var bd = [Int](repeating: inf, count: n)
-            for i in 0..<n {
-                if mask[i] != 0 && dt[i] > coreThresh { bd[i] = 0 }
-            }
-            for y in 0..<gh {
-                let row = y * gw
-                for x in 0..<gw {
-                    let idx = row + x
-                    var v = bd[idx]
-                    if v == 0 { continue }
-                    if y > 0 {
-                        let up = bd[idx - gw] + 2
-                        if up < v { v = up }
-                        if x > 0 {
-                            let ul = bd[idx - gw - 1] + 3
-                            if ul < v { v = ul }
-                        }
-                        if x + 1 < gw {
-                            let ur = bd[idx - gw + 1] + 3
-                            if ur < v { v = ur }
-                        }
-                    }
-                    if x > 0 {
-                        let lf = bd[idx - 1] + 2
-                        if lf < v { v = lf }
-                    }
-                    bd[idx] = v
-                }
-            }
-            var yb = gh - 1
-            while yb >= 0 {
-                let row = yb * gw
-                var xb = gw - 1
-                while xb >= 0 {
-                    let idx = row + xb
-                    var v = bd[idx]
-                    if v != 0 {
-                        if yb + 1 < gh {
-                            let dn = bd[idx + gw] + 2
-                            if dn < v { v = dn }
-                            if xb > 0 {
-                                let dl = bd[idx + gw - 1] + 3
-                                if dl < v { v = dl }
-                            }
-                            if xb + 1 < gw {
-                                let dr = bd[idx + gw + 1] + 3
-                                if dr < v { v = dr }
-                            }
-                        }
-                        if xb + 1 < gw {
-                            let rt = bd[idx + 1] + 2
-                            if rt < v { v = rt }
-                        }
-                        bd[idx] = v
-                    }
-                    xb -= 1
-                }
-                yb -= 1
-            }
-
             let dilateR = Int(ceil(Double(coreThresh) * 1.45)) + 2
-            for i in 0..<n {
-                if mask[i] != 0 && bd[i] <= dilateR {
-                    mask[i] = 0
+            mask.withUnsafeMutableBufferPointer { mBuf in
+                dt.withUnsafeBufferPointer { dBuf in
+                    bd.withUnsafeMutableBufferPointer { bBuf in
+                        guard let mP = mBuf.baseAddress, let dP = dBuf.baseAddress, let bP = bBuf.baseAddress else { return }
+                        for i in 0..<n {
+                            if mP[i] != 0 && dP[i] > coreThresh { bP[i] = 0 }
+                        }
+                        for y in 0..<gh {
+                            let row = y * gw
+                            for x in 0..<gw {
+                                let idx = row + x
+                                var v = bP[idx]
+                                if v == 0 { continue }
+                                if y > 0 {
+                                    let up = bP[idx - gw] &+ 2
+                                    if up < v { v = up }
+                                    if x > 0 {
+                                        let ul = bP[idx - gw - 1] &+ 3
+                                        if ul < v { v = ul }
+                                    }
+                                    if x + 1 < gw {
+                                        let ur = bP[idx - gw + 1] &+ 3
+                                        if ur < v { v = ur }
+                                    }
+                                }
+                                if x > 0 {
+                                    let lf = bP[idx - 1] &+ 2
+                                    if lf < v { v = lf }
+                                }
+                                bP[idx] = v
+                            }
+                        }
+                        var yb = gh - 1
+                        while yb >= 0 {
+                            let row = yb * gw
+                            var xb = gw - 1
+                            while xb >= 0 {
+                                let idx = row + xb
+                                var v = bP[idx]
+                                if v != 0 {
+                                    if yb + 1 < gh {
+                                        let dn = bP[idx + gw] &+ 2
+                                        if dn < v { v = dn }
+                                        if xb > 0 {
+                                            let dl = bP[idx + gw - 1] &+ 3
+                                            if dl < v { v = dl }
+                                        }
+                                        if xb + 1 < gw {
+                                            let dr = bP[idx + gw + 1] &+ 3
+                                            if dr < v { v = dr }
+                                        }
+                                    }
+                                    if xb + 1 < gw {
+                                        let rt = bP[idx + 1] &+ 2
+                                        if rt < v { v = rt }
+                                    }
+                                    bP[idx] = v
+                                }
+                                xb &-= 1
+                            }
+                            yb &-= 1
+                        }
+                        for i in 0..<n {
+                            if mP[i] != 0 && bP[i] <= dilateR {
+                                mP[i] = 0
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -5951,8 +7131,53 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let h = CVPixelBufferGetHeight(pb)
         guard w >= 64, h >= 64 else { return .empty }
 
+        // Stack-allocated zero-closure RGB pixel reader (inlines direct ARM64 LDRB on BGRA/RGBA — eliminates 100% escaping closure overhead!)
+        struct MinimapRGBSampler {
+            let mode: Int // 0 = 32-bit packed, 1 = NV12 bi-planar, 2 = YUV420 planar
+            let ptr0: UnsafePointer<UInt8>
+            let ptr1: UnsafePointer<UInt8>?
+            let ptr2: UnsafePointer<UInt8>?
+            let bpr0: Int
+            let bpr1: Int
+            let bpr2: Int
+            let rOff: Int
+            let gOff: Int
+            let bOff: Int
+            let isFull: Bool
+
+            @inline(__always)
+            func callAsFunction(_ x: Int, _ y: Int) -> (Int, Int, Int) {
+                if mode == 0 {
+                    let off = y &* bpr0 &+ (x &<< 2)
+                    return (Int(ptr0[off &+ rOff]), Int(ptr0[off &+ gOff]), Int(ptr0[off &+ bOff]))
+                } else if mode == 1 {
+                    let yRaw = Double(ptr0[y &* bpr0 &+ x])
+                    let yf = isFull ? yRaw : max(0.0, (yRaw - 16.0) * 1.164)
+                    let uvOff = (y >> 1) &* bpr1 &+ (x & ~1)
+                    let uvP = ptr1!
+                    let cb = Double(uvP[uvOff]) - 128.0
+                    let cr = Double(uvP[uvOff &+ 1]) - 128.0
+                    let r = max(0, min(255, Int((yf + 1.596 * cr).rounded())))
+                    let g = max(0, min(255, Int((yf - 0.392 * cb - 0.813 * cr).rounded())))
+                    let b = max(0, min(255, Int((yf + 2.017 * cb).rounded())))
+                    return (r, g, b)
+                } else {
+                    let yRaw = Double(ptr0[y &* bpr0 &+ x])
+                    let yf = isFull ? yRaw : max(0.0, (yRaw - 16.0) * 1.164)
+                    let cy = y >> 1
+                    let cx = x >> 1
+                    let cb = Double(ptr1![cy &* bpr1 &+ cx]) - 128.0
+                    let cr = Double(ptr2![cy &* bpr2 &+ cx]) - 128.0
+                    let r = max(0, min(255, Int((yf + 1.596 * cr).rounded())))
+                    let g = max(0, min(255, Int((yf - 0.392 * cb - 0.813 * cr).rounded())))
+                    let b = max(0, min(255, Int((yf + 2.017 * cb).rounded())))
+                    return (r, g, b)
+                }
+            }
+        }
+
         let fmt = CVPixelBufferGetPixelFormatType(pb)
-        var readRGB: ((Int, Int) -> (Int, Int, Int))? = nil
+        let sampleRGB: MinimapRGBSampler
         switch fmt {
         case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32RGBA:
             guard let base = CVPixelBufferGetBaseAddress(pb) else { return .empty }
@@ -5961,60 +7186,47 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let rOff = (fmt == kCVPixelFormatType_32BGRA) ? 2 : ((fmt == kCVPixelFormatType_32ARGB) ? 1 : 0)
             let gOff = (fmt == kCVPixelFormatType_32BGRA) ? 1 : ((fmt == kCVPixelFormatType_32ARGB) ? 2 : 1)
             let bOff = (fmt == kCVPixelFormatType_32BGRA) ? 0 : ((fmt == kCVPixelFormatType_32ARGB) ? 3 : 2)
-            readRGB = { x, y in
-                let off = y * bpr + x * 4
-                return (Int(ptr[off + rOff]), Int(ptr[off + gOff]), Int(ptr[off + bOff]))
-            }
+            sampleRGB = MinimapRGBSampler(
+                mode: 0, ptr0: ptr, ptr1: nil, ptr2: nil,
+                bpr0: bpr, bpr1: 0, bpr2: 0,
+                rOff: rOff, gOff: gOff, bOff: bOff, isFull: true
+            )
         case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
              kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
             guard CVPixelBufferGetPlaneCount(pb) >= 2,
                   let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
                   let uvBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) else { return .empty }
-            let bprY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-            let bprUV = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
-            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
-            let uvPtr = uvBase.assumingMemoryBound(to: UInt8.self)
-            let isFull = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-            readRGB = { x, y in
-                let yRaw = Double(yPtr[y * bprY + x])
-                let yf = isFull ? yRaw : max(0.0, (yRaw - 16.0) * 1.164)
-                let uvOff = (y >> 1) * bprUV + (x & ~1)
-                let cb = Double(uvPtr[uvOff]) - 128.0
-                let cr = Double(uvPtr[uvOff + 1]) - 128.0
-                let r = max(0, min(255, Int((yf + 1.596 * cr).rounded())))
-                let g = max(0, min(255, Int((yf - 0.392 * cb - 0.813 * cr).rounded())))
-                let b = max(0, min(255, Int((yf + 2.017 * cb).rounded())))
-                return (r, g, b)
-            }
+            sampleRGB = MinimapRGBSampler(
+                mode: 1,
+                ptr0: yBase.assumingMemoryBound(to: UInt8.self),
+                ptr1: uvBase.assumingMemoryBound(to: UInt8.self),
+                ptr2: nil,
+                bpr0: CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+                bpr1: CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+                bpr2: 0,
+                rOff: 0, gOff: 0, bOff: 0,
+                isFull: (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            )
         case kCVPixelFormatType_420YpCbCr8Planar,
              kCVPixelFormatType_420YpCbCr8PlanarFullRange:
             guard CVPixelBufferGetPlaneCount(pb) >= 3,
                   let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
                   let cbBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1),
                   let crBase = CVPixelBufferGetBaseAddressOfPlane(pb, 2) else { return .empty }
-            let bprY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-            let bprCb = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
-            let bprCr = CVPixelBufferGetBytesPerRowOfPlane(pb, 2)
-            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
-            let cbPtr = cbBase.assumingMemoryBound(to: UInt8.self)
-            let crPtr = crBase.assumingMemoryBound(to: UInt8.self)
-            let isFull = (fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange)
-            readRGB = { x, y in
-                let yRaw = Double(yPtr[y * bprY + x])
-                let yf = isFull ? yRaw : max(0.0, (yRaw - 16.0) * 1.164)
-                let cy = y >> 1
-                let cx = x >> 1
-                let cb = Double(cbPtr[cy * bprCb + cx]) - 128.0
-                let cr = Double(crPtr[cy * bprCr + cx]) - 128.0
-                let r = max(0, min(255, Int((yf + 1.596 * cr).rounded())))
-                let g = max(0, min(255, Int((yf - 0.392 * cb - 0.813 * cr).rounded())))
-                let b = max(0, min(255, Int((yf + 2.017 * cb).rounded())))
-                return (r, g, b)
-            }
+            sampleRGB = MinimapRGBSampler(
+                mode: 2,
+                ptr0: yBase.assumingMemoryBound(to: UInt8.self),
+                ptr1: cbBase.assumingMemoryBound(to: UInt8.self),
+                ptr2: crBase.assumingMemoryBound(to: UInt8.self),
+                bpr0: CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+                bpr1: CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+                bpr2: CVPixelBufferGetBytesPerRowOfPlane(pb, 2),
+                rOff: 0, gOff: 0, bOff: 0,
+                isFull: (fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange)
+            )
         default:
             return .empty
         }
-        guard let sampleRGB = readRGB else { return .empty }
 
         // --- 1. Player Arrow Disc Detection & Polarity-Invariant Closed-Form z^3 + I_2 + V-Notch 360° Heading ---
         // Stage-5.5.2: GTA VI renders BOTH polarities of the minimap player arrow:
@@ -6925,10 +8137,14 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             probes.reserveCapacity(nRays * radii.count)
             var rgVals: [Int] = []
             var rbVals: [Int] = []
+            var brValsAll: [Int] = []
             var lumVals: [Int] = []
+            var lumValsBright: [Int] = []
             rgVals.reserveCapacity(nRays * radii.count)
             rbVals.reserveCapacity(nRays * radii.count)
+            brValsAll.reserveCapacity(nRays * radii.count)
             lumVals.reserveCapacity(nRays * radii.count)
+            lumValsBright.reserveCapacity(nRays * radii.count)
 
             // Stage-5.6.6: When on-foot (`minimapGeoCameraUp == true`), use camera-up (`0°`) instead of Jason's
             // sideways body chevron (`refArrowAll`) so `waterAhead/Left/Right` & `landBearing` match PS5 camera-space Left Stick 1:1!
@@ -6966,15 +8182,19 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     if isCyanGPS || isPurpleGPS || isYellowGPS { continue }
 
                     let lum = (r + g + b) / 3
-                    if lum < 45 { continue } // skip dark icon borders / arrow edges
-                    let rg = r - g
-                    let rb = r - b
-                    if rg >= 22 && rb >= 18 {
-                        redTintVotes += 1
-                    }
-                    rgVals.append(rg)
-                    rbVals.append(rb)
+                    if lum < 12 { continue } // skip pure-black borders/letterbox while retaining GTA VI nighttime dark-theme land (lum~25..35)
                     lumVals.append(lum)
+                    brValsAll.append(b - r)
+                    if lum >= 45 {
+                        let rg = r - g
+                        let rb = r - b
+                        if rg >= 22 && rb >= 18 {
+                            redTintVotes += 1
+                        }
+                        rgVals.append(rg)
+                        rbVals.append(rb)
+                        lumValsBright.append(lum)
+                    }
                     let rFrac = Double(rIdx) / Double(max(1, radii.count - 1))
                     let proxWt = 1.35 - 0.50 * rFrac
                     probes.append(GeoProbe(relDeg: relDeg, uxRel: uxRel, uyRel: uyRel, proxWt: proxWt, r: r, g: g, b: b, lum: lum))
@@ -6986,20 +8206,39 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 return .empty
             }
 
-            rgVals.sort()
-            rbVals.sort()
             lumVals.sort()
-            let nP = probes.count
-            let medRG = rgVals[nP / 2]
-            let medRB = rbVals[nP / 2]
-            let p85RG = rgVals[min(nP - 1, (nP * 85) / 100)]
-            let p15Lum = lumVals[(nP * 15) / 100]
-            let p85Lum = lumVals[min(nP - 1, (nP * 85) / 100)]
-            let redTintFrac = Double(redTintVotes) / Double(nP)
-            let isRedWantedMode = (redTintFrac >= 0.55 && medRG >= 22 && medRB >= 18)
-            let redAlpha = isRedWantedMode ? max(0.10, min(0.55, Double(p85RG) / 200.0)) : 0.0
-            let invOneMinusAlpha = 1.0 / max(0.35, 1.0 - redAlpha)
-            let isAllDarkMaroonWater = (isRedWantedMode && p85Lum <= 98 && (p85Lum - p15Lum) <= 14 && medRG >= 36)
+            brValsAll.sort()
+            let nAll = probes.count
+            let p85LumAll = lumVals[min(nAll - 1, (nAll * 85) / 100)]
+            let p85BRAll = brValsAll[min(nAll - 1, (nAll * 85) / 100)]
+
+            var isRedWantedMode = false
+            var redAlpha = 0.0
+            var invOneMinusAlpha = 1.0
+            var isAllDarkMaroonWater = false
+            var medRG = 0
+            if lumValsBright.count >= 20 {
+                rgVals.sort()
+                rbVals.sort()
+                lumValsBright.sort()
+                let nB = lumValsBright.count
+                medRG = rgVals[nB / 2]
+                let medRB = rbVals[nB / 2]
+                let p85RG = rgVals[min(nB - 1, (nB * 85) / 100)]
+                let p15LumB = lumValsBright[(nB * 15) / 100]
+                let p85LumB = lumValsBright[min(nB - 1, (nB * 85) / 100)]
+                let redTintFrac = Double(redTintVotes) / Double(nB)
+                isRedWantedMode = (redTintFrac >= 0.55 && medRG >= 22 && medRB >= 18)
+                redAlpha = isRedWantedMode ? max(0.10, min(0.55, Double(p85RG) / 200.0)) : 0.0
+                invOneMinusAlpha = 1.0 / max(0.35, 1.0 - redAlpha)
+                isAllDarkMaroonWater = (isRedWantedMode && p85LumB <= 98 && (p85LumB - p15LumB) <= 14 && medRG >= 36)
+            }
+            // Stage-5.6.8 (E200 P0 Fix): GTA VI Nighttime Dark-Theme Minimap (dry land RGB~(23,23,35) lum~27 B-R~+12;
+            // bay water RGB~(40,40,63) lum~45 B-R~+24). Require `p85BRAll >= 8` so flat neutral-gray pause/loading screens stay `.empty`!
+            let isNightDarkTheme = (!isRedWantedMode && p85LumAll >= 24 && p85LumAll <= 78 && p85BRAll >= 8)
+            if !isNightDarkTheme && lumValsBright.count < 20 {
+                return .empty
+            }
 
             var validGeo = 0
             var frontValid = 0, frontWater = 0, frontRoad = 0
@@ -7010,13 +8249,22 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
             for p in probes {
                 let r = p.r, g = p.g, b = p.b, lum = p.lum
+                if !isNightDarkTheme && lum < 45 { continue }
                 let isWater: Bool
                 let isRoad: Bool
                 let isLand: Bool
-                if !isRedWantedMode {
+                if isNightDarkTheme {
                     let cmax = max(r, max(g, b))
                     let cmin = min(r, min(g, b))
-                    // 3) Calibrated GTA VI minimap cyan-blue water (Vice River / Canal / Biscayne Bay)
+                    // Nighttime bay water (`RGB ≈ (40, 40, 63)`, `B-R >= 18, B-G >= 17, B in [48..105], R <= 65, |G-R| <= 14`)
+                    isWater = (b - r) >= 18 && (b - g) >= 17 && b >= 48 && b <= 105 && r <= 65 && abs(g - r) <= 14
+                    // Nighttime road & dry land (`RGB ≈ (23, 23, 35)`, `lum in [14..72], B-R <= 17`)
+                    isRoad = !isWater && lum >= 44 && lum <= 115 && (cmax - cmin) <= 22
+                    isLand = isRoad || (!isWater && lum >= 14 && lum <= 72 && (b - r) <= 17)
+                } else if !isRedWantedMode {
+                    let cmax = max(r, max(g, b))
+                    let cmin = min(r, min(g, b))
+                    // 3) Calibrated GTA VI daytime minimap cyan-blue water (Vice River / Canal / Biscayne Bay)
                     isWater = (g - r) >= 22 && (b - r) >= 26 && (b - g) >= -8 && (b - g) <= 34
                         && r <= 150 && g >= 75 && g <= 192 && b >= 85 && b <= 212
                     // 4) Calibrated GTA VI neutral light-gray drivable road vs broader dry land/buildings/parks
@@ -7742,6 +8990,66 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let sH = arr.strides[rank - 2].intValue
         let sW = arr.strides[rank - 1].intValue
 
+        // Fast exact Accelerate vDSP_vsort Float path for Float16/Float32 (10x faster than Swift Array<Double>.sort(), exact bit-for-bit p85!)
+        if arr.dataType == .float16 || arr.dataType == .float32 {
+            let nL = 36 * 59
+            let nC = 36 * 62
+            let nR = 36 * 59
+            var lBuf = [Float](repeating: 0, count: nL)
+            var cBuf = [Float](repeating: 0, count: nC)
+            var rBuf = [Float](repeating: 0, count: nR)
+            if arr.dataType == .float16 {
+                let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+                var iL = 0, iC = 0, iR = 0
+                for y in 43..<79 {
+                    let rowBase = y * sH
+                    for x in 38..<97 {
+                        let v = Float(ptr[rowBase + x * sW])
+                        lBuf[iL] = v.isFinite ? v : 0.0; iL &+= 1
+                    }
+                    for x in 97..<159 {
+                        let v = Float(ptr[rowBase + x * sW])
+                        cBuf[iC] = v.isFinite ? v : 0.0; iC &+= 1
+                    }
+                    for x in 159..<218 {
+                        let v = Float(ptr[rowBase + x * sW])
+                        rBuf[iR] = v.isFinite ? v : 0.0; iR &+= 1
+                    }
+                }
+            } else {
+                let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+                var iL = 0, iC = 0, iR = 0
+                for y in 43..<79 {
+                    let rowBase = y * sH
+                    for x in 38..<97 {
+                        let v = ptr[rowBase + x * sW]
+                        lBuf[iL] = v.isFinite ? v : 0.0; iL &+= 1
+                    }
+                    for x in 97..<159 {
+                        let v = ptr[rowBase + x * sW]
+                        cBuf[iC] = v.isFinite ? v : 0.0; iC &+= 1
+                    }
+                    for x in 159..<218 {
+                        let v = ptr[rowBase + x * sW]
+                        rBuf[iR] = v.isFinite ? v : 0.0; iR &+= 1
+                    }
+                }
+            }
+            @inline(__always)
+            func vdspP85(_ buf: inout [Float]) -> Double {
+                let n = buf.count
+                guard n > 0 else { return 0.0 }
+                vDSP_vsort(&buf, vDSP_Length(n), 1)
+                let pos = 0.85 * Double(n - 1)
+                let lo = Int(floor(pos))
+                let hi = min(n - 1, lo + 1)
+                let frac = pos - Double(lo)
+                let v = Double(buf[lo]) * (1.0 - frac) + Double(buf[hi]) * frac
+                return v.isFinite ? max(0.0, min(1.0, v)) : 0.0
+            }
+            return [vdspP85(&lBuf), vdspP85(&cBuf), vdspP85(&rBuf)]
+        }
+
         var leftVals: [Double] = []
         var centerVals: [Double] = []
         var rightVals: [Double] = []
@@ -8207,6 +9515,115 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return (boxes, nearestVeh)
     }
 
+    /// Evaluates stateful V5.0 JEPA `prev_valid` reset gate: returns `false` (`prev_valid = 0.0`) on engine switch / first frame,
+    /// dropped frames (`dt > 0.25s`), scene cuts (`rawFrameDiff > 35.0`), or non-interactive menu/map/loading/cutscene states!
+    public static func shouldPreserveJEPAPrevState(
+        hasPrevLatent: Bool,
+        dtPrevSec: Double,
+        rawFrameDiff: Double,
+        prevS1State: V3S1State
+    ) -> Bool {
+        guard hasPrevLatent, dtPrevSec.isFinite, dtPrevSec > 0.0, dtPrevSec <= 0.25 else {
+            return false
+        }
+        if rawFrameDiff.isFinite && rawFrameDiff > 35.0 {
+            return false
+        }
+        switch prevS1State {
+        case .menu, .map, .loading, .cutscene, .busted:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// Builds Vision CoreML feature dictionary:
+    /// - Stateless V3/V4 Vision: `["image": imgArray]` only.
+    /// - Stateful V5.0 JEPA Vision (`prev_z_jepa` declared): adds `prev_z_jepa [1,64,18,32]`, `dt_prev [1,1]`, `prev_valid [1,1]`
+    ///   with exact `prev_valid = 0.0` + zeroed `prev_z_jepa` on engine switch / drop frame / menu / scene cut!
+    internal func buildVisionFeatureDictionary(
+        imgArray: MLMultiArray,
+        nowTs: TimeInterval,
+        rawFrameDiff: Double,
+        forceStatefulForTest: Bool = false
+    ) -> [String: MLFeatureValue] {
+        var features: [String: MLFeatureValue] = ["image": MLFeatureValue(multiArray: imgArray)]
+        lock.withLock {
+            guard visExpectsPrevZJepaFlag || forceStatefulForTest else { return }
+
+            if cachedPrevZJepaArr == nil || cachedPrevZJepaArr?.dataType != visPrevZJepaDataType {
+                cachedPrevZJepaArr = try? MLMultiArray(shape: [1, Self.zCh as NSNumber, Self.zH as NSNumber, Self.zW as NSNumber], dataType: visPrevZJepaDataType)
+            }
+            if cachedDtPrevArr == nil || cachedDtPrevArr?.dataType != visDtPrevDataType {
+                cachedDtPrevArr = try? MLMultiArray(shape: [1, 1], dataType: visDtPrevDataType)
+            }
+            if cachedPrevValidArr == nil || cachedPrevValidArr?.dataType != visPrevValidDataType {
+                cachedPrevValidArr = try? MLMultiArray(shape: [1, 1], dataType: visPrevValidDataType)
+            }
+            guard let prevArr = cachedPrevZJepaArr,
+                  let dtArr = cachedDtPrevArr,
+                  let pvArr = cachedPrevValidArr else { return }
+
+            let dtRaw = (prevVisTs > 0.0) ? (nowTs - prevVisTs) : -1.0
+            let preserve = Self.shouldPreserveJEPAPrevState(
+                hasPrevLatent: (prevZJepaFlat?.count == Self.zCount),
+                dtPrevSec: dtRaw,
+                rawFrameDiff: rawFrameDiff,
+                prevS1State: currentS1State
+            )
+            let dtFill = preserve ? max(0.01, min(0.25, dtRaw)) : 0.04
+            let pvFill = preserve ? 1.0 : 0.0
+
+            switch prevArr.dataType {
+            case .float16:
+                let ptr = prevArr.dataPointer.bindMemory(to: Float16.self, capacity: Self.zCount)
+                if preserve, let src = prevZJepaFlat {
+                    src.withUnsafeBufferPointer { buf in
+                        if let base = buf.baseAddress { ptr.update(from: base, count: Self.zCount) }
+                    }
+                } else {
+                    ptr.initialize(repeating: Float16(0.0), count: Self.zCount)
+                }
+            case .float32:
+                let ptr = prevArr.dataPointer.bindMemory(to: Float.self, capacity: Self.zCount)
+                if preserve, let src = prevZJepaFlat {
+                    for i in 0..<Self.zCount { ptr[i] = Float(src[i]) }
+                } else {
+                    ptr.initialize(repeating: 0.0, count: Self.zCount)
+                }
+            default:
+                for i in 0..<Self.zCount {
+                    prevArr[i] = NSNumber(value: (preserve ? Double(prevZJepaFlat?[i] ?? 0) : 0.0))
+                }
+            }
+
+            @inline(__always)
+            func writeScalar(_ arr: MLMultiArray, _ val: Double) {
+                switch arr.dataType {
+                case .float16: arr.dataPointer.bindMemory(to: Float16.self, capacity: 1)[0] = Float16(val)
+                case .float32: arr.dataPointer.bindMemory(to: Float.self, capacity: 1)[0] = Float(val)
+                case .double: arr.dataPointer.bindMemory(to: Double.self, capacity: 1)[0] = val
+                default: arr[0] = NSNumber(value: val)
+                }
+            }
+            writeScalar(dtArr, dtFill)
+            writeScalar(pvArr, pvFill)
+
+            features["prev_z_jepa"] = MLFeatureValue(multiArray: prevArr)
+            features["dt_prev"] = MLFeatureValue(multiArray: dtArr)
+            features["prev_valid"] = MLFeatureValue(multiArray: pvArr)
+        }
+        return features
+    }
+
+    internal func recordVisionLatentForJEPA(zVec: [Float16], nowTs: TimeInterval) {
+        lock.withLock {
+            guard visExpectsPrevZJepaFlag else { return }
+            prevZJepaFlat = zVec
+            prevVisTs = nowTs
+        }
+    }
+
     // MARK: - S0 World Model Input Builder & Output Parser
 
     /// Builds 8-slot WorldModel inputs preserving the exact **~0.5s temporal horizon** at ANY frame rate (2..60 FPS!):
@@ -8221,7 +9638,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         camSpinRate: Double = 0.0,
         loopAlert: Bool = false,
         s2TargetClassIndex: Int? = 0,
-        depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        audioSnapshot: V3AudioSnapshot = .empty
     ) -> ([String: MLFeatureValue]?, Int) {
         lock.withLock {
             // Keep up to 48 high-rate entries (~0.8s at 60 FPS) so 0.5s resampling always has exact targets!
@@ -8406,6 +9824,31 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                 }
 
+                // Dynamically pass V4.0 optional 13th input `audio_feat8 [1, 8]` ONLY when declared by the loaded WM model!
+                // Exact channel order matches `pack_v40_memmap_shard.py:642-657` & `ZeroAtZeroAudioEncoder` (`[0x8]` when !active).
+                if wmExpectsAudioFeat8Flag {
+                    if cachedAudioFeat8Arr == nil || cachedAudioFeat8Arr?.dataType != wmAudioFeat8DataType {
+                        cachedAudioFeat8Arr = try? MLMultiArray(shape: [1, 8], dataType: wmAudioFeat8DataType)
+                    }
+                    if let audArr = cachedAudioFeat8Arr {
+                        let feat8 = Self.packAudioFeat8(audioSnapshot)
+                        switch audArr.dataType {
+                        case .float16:
+                            let aPtr = audArr.dataPointer.bindMemory(to: Float16.self, capacity: 8)
+                            for i in 0..<8 { aPtr[i] = Float16(feat8[i]) }
+                        case .float32:
+                            let aPtr = audArr.dataPointer.bindMemory(to: Float.self, capacity: 8)
+                            for i in 0..<8 { aPtr[i] = feat8[i] }
+                        case .double:
+                            let aPtr = audArr.dataPointer.bindMemory(to: Double.self, capacity: 8)
+                            for i in 0..<8 { aPtr[i] = Double(feat8[i]) }
+                        default:
+                            for i in 0..<8 { audArr[i] = NSNumber(value: feat8[i]) }
+                        }
+                        inputs["audio_feat8"] = MLFeatureValue(multiArray: audArr)
+                    }
+                }
+
                 return (inputs, nValid)
             }
 
@@ -8421,7 +9864,74 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
     }
 
-    private func parseS0Output(
+    /// Exact V4.0 `audio_feat8 [8]` packing matching `pack_v40_memmap_shard.py:642-657` & `models_v40.py:276`:
+    /// `[rmsDbNorm, engineRpm, crashImpact, scrape, tireScreech, siren, horn, npcYell]`.
+    /// Strictly returns `[0, 0, 0, 0, 0, 0, 0, 0]` when `!audio.active` (Zero-at-Zero invariant).
+    public static func packAudioFeat8(_ audio: V3AudioSnapshot) -> [Float] {
+        guard audio.active else {
+            return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+        @inline(__always)
+        func clamp01(_ v: Double) -> Float {
+            guard v.isFinite else { return 0.0 }
+            return Float(max(0.0, min(1.0, v)))
+        }
+        let rmsNorm: Float = {
+            let db = audio.rmsDb.isFinite ? audio.rmsDb : -60.0
+            return clamp01((db + 60.0) / 60.0)
+        }()
+        return [
+            rmsNorm,
+            clamp01(audio.engineRpm),
+            clamp01(audio.crashImpact),
+            clamp01(audio.scrape),
+            clamp01(audio.tireScreech),
+            clamp01(audio.siren),
+            clamp01(audio.horn),
+            clamp01(audio.npcYell)
+        ]
+    }
+
+    /// Numerically stable softmax on V4.0 `skill_logits [12]` with post-hoc `temp_skill` calibration (`>= 0.25`).
+    public static func softmaxSkillLogits(
+        _ logits: [Double],
+        temperature: Double = 1.0
+    ) -> (probs: [Double], topIdx: Int, topName: String, topProb: Double) {
+        let count = V3S0PolicyOutput.skillNames12.count
+        guard logits.count >= count else {
+            return ([], -1, "", 0.0)
+        }
+        let temp = (temperature.isFinite && temperature >= 0.25) ? temperature : 1.0
+        var scaled = [Double](repeating: 0.0, count: count)
+        var maxVal = -Double.infinity
+        for i in 0..<count {
+            let v = logits[i].isFinite ? (logits[i] / temp) : 0.0
+            scaled[i] = v
+            if v > maxVal { maxVal = v }
+        }
+        var exps = [Double](repeating: 0.0, count: count)
+        var sumExp = 0.0
+        for i in 0..<count {
+            let e = exp(scaled[i] - maxVal)
+            exps[i] = e.isFinite ? e : 0.0
+            sumExp += exps[i]
+        }
+        let invSum = sumExp > 1e-12 ? (1.0 / sumExp) : (1.0 / Double(count))
+        var probs = [Double](repeating: 0.0, count: count)
+        var bestIdx = 0
+        var bestProb = -1.0
+        for i in 0..<count {
+            let p = sumExp > 1e-12 ? (exps[i] * invSum) : invSum
+            probs[i] = p
+            if p > bestProb {
+                bestProb = p
+                bestIdx = i
+            }
+        }
+        return (probs, bestIdx, V3S0PolicyOutput.skillNames12[bestIdx], max(0.0, min(1.0, bestProb)))
+    }
+
+    internal func parseS0Output(
         wmOut: MLFeatureProvider,
         oodConf: Double,
         latentRmse: Double,
@@ -8431,24 +9941,25 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         camPose: [Double] = [0.0, 0.4, 0.0],
         depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         horizonYawRate: Double = 0.0,
-        isStationaryScene: Bool = false
+        isStationaryScene: Bool = false,
+        skillTempOverride: Double? = nil
     ) -> V3S0PolicyOutput {
-        let act6 = Self.readFloat16Array1D(wmOut.featureValue(for: "act_cont")?.multiArrayValue, count: 6)
-        let btn10 = Self.readFloat16Array1D(wmOut.featureValue(for: "btn_prob_cal")?.multiArrayValue, count: 10)
+        let act6 = Self.readFloatArray1D(wmOut.featureValue(for: "act_cont")?.multiArrayValue, count: 6)
+        let btn10 = Self.readFloatArray1D(wmOut.featureValue(for: "btn_prob_cal")?.multiArrayValue, count: 10)
             .map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0 }
-        let rawActConfRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "act_conf")?.multiArrayValue, fallback: 0.85)
+        let rawActConfRaw = Self.readFloatScalar(wmOut.featureValue(for: "act_conf")?.multiArrayValue, fallback: 0.85)
         let rawActConf = rawActConfRaw.isFinite ? max(0.0, min(1.0, rawActConfRaw)) : 0.85
         let actConf = Self.calibrateActConf(rawActConf)
-        let rawRiskRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "risk_prob_cal")?.multiArrayValue, fallback: 0.0)
+        let rawRiskRaw = Self.readFloatScalar(wmOut.featureValue(for: "risk_prob_cal")?.multiArrayValue, fallback: 0.0)
         let rawNeuralRiskProb = rawRiskRaw.isFinite ? max(0.0, min(1.0, rawRiskRaw)) : 0.0
         let riskProb = rawNeuralRiskProb
-        let stuckLogitRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "stuck_logit")?.multiArrayValue, fallback: -4.0)
+        let stuckLogitRaw = Self.readFloatScalar(wmOut.featureValue(for: "stuck_logit")?.multiArrayValue, fallback: -4.0)
         let stuckLogit = stuckLogitRaw.isFinite ? stuckLogitRaw : -4.0
         let stuckProb = Self.sigmoid(stuckLogit / Self.tempStuck)
-        let memBearing = Self.readFloat16Array1D(wmOut.featureValue(for: "mem_target_bearing")?.multiArrayValue, count: 2)
-        let memHitRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "mem_hit_prob")?.multiArrayValue, fallback: 0.0)
+        let memBearing = Self.readFloatArray1D(wmOut.featureValue(for: "mem_target_bearing")?.multiArrayValue, count: 2)
+        let memHitRaw = Self.readFloatScalar(wmOut.featureValue(for: "mem_hit_prob")?.multiArrayValue, fallback: 0.0)
         let memHitProb = memHitRaw.isFinite ? max(0.0, min(1.0, memHitRaw)) : 0.0
-        let stageDoneRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "stage_done_prob")?.multiArrayValue, fallback: 0.0)
+        let stageDoneRaw = Self.readFloatScalar(wmOut.featureValue(for: "stage_done_prob")?.multiArrayValue, fallback: 0.0)
         let stageDoneProb = stageDoneRaw.isFinite ? max(0.0, min(1.0, stageDoneRaw)) : 0.0
 
         // V3.3 / Stage-5.6.7 outputs #11 & #12: `ego_speed [1, 2]` and `flow_1f [1, 2, 18, 32]` (default 0.0 on V3.0 / V3.1)
@@ -8458,20 +9969,63 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let flowMetrics = Self.computeFlowMetrics(wmOut.featureValue(for: "flow_1f")?.multiArrayValue, dtNextSec: 0.066)
         let flowMagMean = flowMetrics.flowMagMean
 
+        // V4.0 optional outputs #13, #14, #15 (`act_chunk [1, 4, 6]`, `skill_logits [1, 12]`, `flow_yaw_rate [1, 1]`)
+        let actChunkArr = wmOut.featureValue(for: "act_chunk")?.multiArrayValue
+        let actChunk: [[Double]] = {
+            guard let arr = actChunkArr else { return [] }
+            let rawMat = Self.readFloatMatrix2D(arr, rows: 4, cols: 6)
+            return rawMat.map { row in
+                [
+                    max(-1.0, min(1.0, row[0])),
+                    max(-1.0, min(1.0, row[1])),
+                    max(-1.0, min(1.0, row[2])),
+                    max(-1.0, min(1.0, row[3])),
+                    max(0.0, min(1.0, row[4])),
+                    max(0.0, min(1.0, row[5]))
+                ]
+            }
+        }()
+
+        let skillLogitsArr = wmOut.featureValue(for: "skill_logits")?.multiArrayValue
+        let skillProbsDirectArr = wmOut.featureValue(for: "skill_probs")?.multiArrayValue
+        let skillTemp = skillTempOverride ?? lock.withLock { tempSkillScale }
+        let skillDecoded: (probs: [Double], topIdx: Int, topName: String, topProb: Double) = {
+            if let lArr = skillLogitsArr {
+                let rawLogits = Self.readFloatArray1D(lArr, count: V3S0PolicyOutput.skillNames12.count)
+                return Self.softmaxSkillLogits(rawLogits, temperature: skillTemp)
+            }
+            if let pArr = skillProbsDirectArr {
+                let rawProbs = Self.readFloatArray1D(pArr, count: V3S0PolicyOutput.skillNames12.count)
+                    .map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0 }
+                let sumP = rawProbs.reduce(0.0, +)
+                let normProbs = sumP > 1e-9 ? rawProbs.map { $0 / sumP } : rawProbs
+                var bestIdx = -1
+                var bestProb = -1.0
+                for (i, p) in normProbs.enumerated() where p > bestProb {
+                    bestProb = p
+                    bestIdx = i
+                }
+                let bestName = (bestIdx >= 0 && bestIdx < V3S0PolicyOutput.skillNames12.count)
+                    ? V3S0PolicyOutput.skillNames12[bestIdx]
+                    : ""
+                return (normProbs, bestIdx, bestName, max(0.0, min(1.0, bestProb)))
+            }
+            return ([], -1, "", 0.0)
+        }()
+
+        let flowYawHeadArr = wmOut.featureValue(for: "flow_yaw_rate")?.multiArrayValue
+        let neuralFlowYawRate: Double = {
+            guard let fyArr = flowYawHeadArr else { return 0.0 }
+            let v = Self.readFloatScalar(fyArr, fallback: 0.0)
+            return v.isFinite ? max(-2.0, min(2.0, v)) : 0.0
+        }()
+        let hasV4Heads = (actChunkArr != nil || skillLogitsArr != nil || skillProbsDirectArr != nil || flowYawHeadArr != nil)
+
         // Decode traj5 [1, 5, 2]
         var traj5: [[Double]] = []
         if let tArr = wmOut.featureValue(for: "traj5")?.multiArrayValue {
-            let ptr = tArr.dataPointer.bindMemory(to: Float16.self, capacity: tArr.count)
-            let s1 = tArr.strides.count >= 3 ? tArr.strides[1].intValue : 2
-            let s2 = tArr.strides.count >= 3 ? tArr.strides[2].intValue : 1
-            traj5.reserveCapacity(5)
-            for i in 0..<5 {
-                let uRaw = Double(ptr[i * s1])
-                let vRaw = Double(ptr[i * s1 + s2])
-                let u = uRaw.isFinite ? max(-1.0, min(1.0, uRaw)) : 0.0
-                let v = vRaw.isFinite ? max(-1.0, min(1.0, vRaw)) : 0.0
-                traj5.append([u, v])
-            }
+            let rawTraj = Self.readFloatMatrix2D(tArr, rows: 5, cols: 2)
+            traj5 = rawTraj.map { [max(-1.0, min(1.0, $0[0])), max(-1.0, min(1.0, $0[1]))] }
         }
 
         return V3S0PolicyOutput(
@@ -8504,7 +10058,14 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             flowMagMean: flowMagMean,
             flowYawRate: horizonYawRate.isFinite ? max(-1.0, min(1.0, horizonYawRate)) : 0.0,
             flowFoeX: isStationaryScene ? 0.0 : flowMetrics.flowFoeX,
-            flowDiv: isStationaryScene ? 0.0 : flowMetrics.flowDiv
+            flowDiv: isStationaryScene ? 0.0 : flowMetrics.flowDiv,
+            actChunk: actChunk,
+            skillProbs: skillDecoded.probs,
+            topSkillIdx: skillDecoded.topIdx,
+            topSkillName: skillDecoded.topName,
+            topSkillProb: skillDecoded.topProb,
+            neuralFlowYawRate: neuralFlowYawRate,
+            hasV4Heads: hasV4Heads
         )
     }
 
@@ -8680,8 +10241,84 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     }
 
     private static func readFloat16Scalar(_ arr: MLMultiArray?, fallback: Double) -> Double {
+        readFloatScalar(arr, fallback: fallback)
+    }
+
+    /// Dtype-safe, finite-guarded scalar CoreML tensor reader supporting Float16, Float32, and Float64.
+    private static func readFloatScalar(_ arr: MLMultiArray?, fallback: Double) -> Double {
         guard let arr, arr.count > 0 else { return fallback }
-        return Double(arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)[0])
+        let val: Double
+        switch arr.dataType {
+        case .float16:
+            val = Double(arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)[0])
+        case .float32:
+            val = Double(arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)[0])
+        case .double:
+            val = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)[0]
+        default:
+            val = arr[0].doubleValue
+        }
+        return val.isFinite ? val : fallback
+    }
+
+    /// Dtype-safe 2D/3D trailing `[rows, cols]` CoreML tensor reader (supports `[1, rows, cols]` and `[rows, cols]`).
+    private static func readFloatMatrix2D(_ arr: MLMultiArray?, rows: Int, cols: Int) -> [[Double]] {
+        guard let arr else { return [] }
+        let rank = arr.shape.count
+        guard rank >= 2 else { return [] }
+        let rDim = min(rows, arr.shape[rank - 2].intValue)
+        let cDim = min(cols, arr.shape[rank - 1].intValue)
+        guard rDim > 0, cDim > 0 else { return [] }
+        let sR = arr.strides[rank - 2].intValue
+        let sC = arr.strides[rank - 1].intValue
+        var out: [[Double]] = []
+        out.reserveCapacity(rDim)
+        switch arr.dataType {
+        case .float16:
+            let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+            for r in 0..<rDim {
+                var row = [Double](repeating: 0.0, count: cols)
+                let base = r * sR
+                for c in 0..<cDim {
+                    let v = Double(ptr[base + c * sC])
+                    row[c] = v.isFinite ? v : 0.0
+                }
+                out.append(row)
+            }
+        case .float32:
+            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+            for r in 0..<rDim {
+                var row = [Double](repeating: 0.0, count: cols)
+                let base = r * sR
+                for c in 0..<cDim {
+                    let v = Double(ptr[base + c * sC])
+                    row[c] = v.isFinite ? v : 0.0
+                }
+                out.append(row)
+            }
+        case .double:
+            let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
+            for r in 0..<rDim {
+                var row = [Double](repeating: 0.0, count: cols)
+                let base = r * sR
+                for c in 0..<cDim {
+                    let v = ptr[base + c * sC]
+                    row[c] = v.isFinite ? v : 0.0
+                }
+                out.append(row)
+            }
+        default:
+            for r in 0..<rDim {
+                var row = [Double](repeating: 0.0, count: cols)
+                let base = r * sR
+                for c in 0..<cDim {
+                    let v = arr[base + c * sC].doubleValue
+                    row[c] = v.isFinite ? v : 0.0
+                }
+                out.append(row)
+            }
+        }
+        return out
     }
 
     private static func readFloat16Array1D(_ arr: MLMultiArray?, count: Int) -> [Double] {
@@ -8823,13 +10460,17 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         (238,  66,  82)  // 7: Person
     ]
 
-    /// Generates lightweight 72x128 CPU-only `CGImage` previews ASYNCHRONOUSLY on a userInteractive queue
-    /// on EVERY ANE inference frame (~50–60 FPS, guarded solely by `!previewInFlight`, 0% Metal GPU)
-    /// and pushes directly to `CALayer.contents` via `previewRelay` with ZERO SwiftUI redraw storm!
+    /// Demand-gated 128x72 Depth/SemSeg preview renderer:
+    /// - 0% CPU & 0% GPU work when running headless with no active Web preview lease or overlay subscribers!
+    /// - Metal GPU compute kernel (`render_depth_semseg_preview`) when Web preview or native window is active without HUD overlays.
+    /// - CPU LUT fallback when native AR overlays (`depthFog` / `semSegVivid`) are subscribed or Metal is unavailable.
     private func maybeUpdateCPUPreviews(visOut: MLFeatureProvider) {
+        let wantOverlay = previewRelay.hasOverlaySubscribers
+        let nowMono = CFAbsoluteTimeGetCurrent()
         let shouldRender: Bool = lock.withLock {
             previewTickCounter += 1
-            guard !previewInFlight else { return false }
+            let hasDemand = nativePreviewActiveFlag || wantOverlay || (nowMono < webPreviewLeaseUntilTs)
+            guard hasDemand, !previewInFlight else { return false }
             previewInFlight = true
             return true
         }
@@ -8837,6 +10478,29 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
         let depArr = visOut.featureValue(for: "depth")?.multiArrayValue
         let semArr = visOut.featureValue(for: "sem_logits")?.multiArrayValue
+        let cs = colorSpace
+
+        if !wantOverlay && metalVisionPreprocessor.isMetalActive {
+            previewQueue.async { [weak self] in
+                guard let self else { return }
+                if let res = self.metalVisionPreprocessor.renderDepthAndSemSegPreviews(
+                    depthArr: depArr,
+                    semArr: semArr,
+                    colorSpace: cs
+                ) {
+                    self.lock.withLock {
+                        if let depImg = res.depth { self.depthPreviewImage = depImg }
+                        if let semImg = res.semSeg { self.semSegPreviewImage = semImg }
+                        self.previewInFlight = false
+                    }
+                    self.previewRelay.publish(depth: res.depth, semSeg: res.semSeg, depthFog: nil, semSegVivid: nil)
+                    return
+                }
+                self.lock.withLock { self.previewInFlight = false }
+            }
+            return
+        }
+
         let pw = Self.semW / 2 // 128
         let ph = Self.semH / 2 // 72
         let count = pw * ph
@@ -8894,8 +10558,6 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
 
         let hasDep = (depArr != nil)
-        let cs = colorSpace
-        let wantOverlay = previewRelay.hasOverlaySubscribers
         let isInVehNow: Bool = lock.withLock { currentS1State == .inVehicle }
         previewQueue.async { [weak self] in
             guard let self else { return }

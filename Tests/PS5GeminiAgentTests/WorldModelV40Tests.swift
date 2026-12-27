@@ -1,0 +1,1031 @@
+import Accelerate
+import CoreGraphics
+import CoreImage
+import CoreML
+import CoreVideo
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+#if canImport(XCTest)
+import XCTest
+#endif
+@testable import PS5GeminiAgent
+
+final class WorldModelV40Tests: XCTestCase {
+    private final class DummyMatcher: MinimalCVMatcher {
+        func match(frame: CVPixelBuffer?, roi: [Double], sig: [String: Any]) -> Double { 0.0 }
+    }
+
+    private func makeArray1D(_ values: [Double], dataType: MLMultiArrayDataType = .float16) throws -> MLMultiArray {
+        let arr = try MLMultiArray(shape: [1, NSNumber(value: values.count)], dataType: dataType)
+        switch dataType {
+        case .float16:
+            let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: values.count)
+            for (i, v) in values.enumerated() { ptr[i] = Float16(v) }
+        case .float32:
+            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: values.count)
+            for (i, v) in values.enumerated() { ptr[i] = Float(v) }
+        default:
+            for (i, v) in values.enumerated() { arr[i] = NSNumber(value: v) }
+        }
+        return arr
+    }
+
+    private func makeArray2D(_ rows: [[Double]], dataType: MLMultiArrayDataType = .float16) throws -> MLMultiArray {
+        let r = rows.count
+        let c = rows.first?.count ?? 0
+        let arr = try MLMultiArray(shape: [1, NSNumber(value: r), NSNumber(value: c)], dataType: dataType)
+        let sR = arr.strides[1].intValue
+        let sC = arr.strides[2].intValue
+        switch dataType {
+        case .float16:
+            let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+            for i in 0..<r {
+                for j in 0..<c {
+                    ptr[i * sR + j * sC] = Float16(rows[i][j])
+                }
+            }
+        case .float32:
+            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+            for i in 0..<r {
+                for j in 0..<c {
+                    ptr[i * sR + j * sC] = Float(rows[i][j])
+                }
+            }
+        default:
+            for i in 0..<r {
+                for j in 0..<c {
+                    arr[i * sR + j * sC] = NSNumber(value: rows[i][j])
+                }
+            }
+        }
+        return arr
+    }
+
+    // MARK: - 1. Multi-Generation Engine Resolution & Safe Auto-Fallback (V3 / V4 / V5)
+
+    func testEngineResolutionAndSafeAutoFallbackMatrix() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("ps5_v40_resolve_\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        func touchDir(_ rel: String) throws {
+            try fm.createDirectory(at: tmpRoot.appendingPathComponent(rel, isDirectory: true), withIntermediateDirectories: true)
+        }
+        func writeJSON(_ rel: String, _ obj: [String: Any]) throws {
+            let url = tmpRoot.appendingPathComponent(rel, isDirectory: false)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted])
+            try data.write(to: url)
+        }
+
+        // Stage A: Only V3.3 installed
+        try touchDir("world_model/v33_trained/coreml_v33/VisionV31_ConvNeXtFemto.mlmodelc")
+        try touchDir("world_model/v33_trained/coreml_v33/WorldModelV33_FlowWarp_PhysRisk.mlmodelc")
+        try writeJSON("world_model/v33_trained/coreml_v33/intent_bank_clip512.json", [:])
+
+        let autoOnlyV3 = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .auto)
+        XCTAssertEqual(autoOnlyV3.activeEngine, "v3")
+        XCTAssertEqual(autoOnlyV3.tier, "v3.3")
+        XCTAssertFalse(autoOnlyV3.v4Available)
+        XCTAssertFalse(autoOnlyV3.v5Available)
+        XCTAssertNil(autoOnlyV3.fallbackReason)
+
+        let reqV4Missing = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .v4)
+        XCTAssertEqual(reqV4Missing.requestedEngine, .v4)
+        XCTAssertEqual(reqV4Missing.activeEngine, "v3")
+        XCTAssertEqual(reqV4Missing.tier, "v3.3")
+        XCTAssertEqual(reqV4Missing.fallbackReason, "v4_model_not_found")
+
+        let reqV5Missing = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .v5)
+        XCTAssertEqual(reqV5Missing.requestedEngine, .v5)
+        XCTAssertEqual(reqV5Missing.activeEngine, "v3")
+        XCTAssertEqual(reqV5Missing.fallbackReason, "v5_model_not_found")
+
+        // Stage B: Install V4.0 (reusing frozen VisionV31 from v33_trained, plus B3 MPC + engine_manifest.json!)
+        try touchDir("world_model/v40_trained/coreml_v40/WorldModelV40_CausalFlow_ActionChunk.mlmodelc")
+        try touchDir("world_model/v40_trained/coreml_v40/WorldModelV40_CausalFlow_ActionChunk_B3.mlmodelc")
+        try writeJSON("world_model/v40_trained/coreml_v40/engine_manifest.json", [
+            "schemaVersion": 1,
+            "engineId": "v4",
+            "modelVersion": "V4.0-CausalFlow-ActionChunk",
+            "latentSpaceId": "vis_v31_64x18x32",
+            "visionModel": "VisionV31_ConvNeXtFemto.mlmodelc",
+            "worldModel": "WorldModelV40_CausalFlow_ActionChunk.mlmodelc",
+            "worldModelB3": "WorldModelV40_CausalFlow_ActionChunk_B3.mlmodelc",
+            "temperatures": ["temp_skill": 1.35]
+        ])
+
+        let autoWithV4 = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .auto)
+        XCTAssertEqual(autoWithV4.activeEngine, "v4")
+        XCTAssertEqual(autoWithV4.tier, "v4.0")
+        XCTAssertTrue(autoWithV4.v4Available)
+        XCTAssertTrue(autoWithV4.v4B3Available)
+        XCTAssertEqual(autoWithV4.latentSpaceId, "vis_v31_64x18x32")
+        XCTAssertNil(autoWithV4.fallbackReason)
+        XCTAssertTrue(autoWithV4.visionURL.path.contains("v33_trained/coreml_v33/VisionV31_ConvNeXtFemto.mlmodelc"))
+
+        let pinnedV3WithV4 = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .v3)
+        XCTAssertEqual(pinnedV3WithV4.activeEngine, "v3")
+        XCTAssertEqual(pinnedV3WithV4.tier, "v3.3")
+        XCTAssertTrue(pinnedV3WithV4.v4Available)
+        XCTAssertNil(pinnedV3WithV4.fallbackReason)
+
+        let reqV5FallsBackToV4 = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .v5)
+        XCTAssertEqual(reqV5FallsBackToV4.activeEngine, "v4")
+        XCTAssertEqual(reqV5FallsBackToV4.fallbackReason, "v5_model_not_found")
+
+        // Stage C: Install V5.0 JEPA with matching `jepa_v50_64x18x32` latentSpaceId
+        try touchDir("world_model/v50_trained/coreml_v50_jepa/VisionV50_JEPADistilled.mlmodelc")
+        try touchDir("world_model/v50_trained/coreml_v50_jepa/WorldModelV50_JEPA.mlmodelc")
+        try writeJSON("world_model/v50_trained/coreml_v50_jepa/engine_manifest.json", [
+            "schemaVersion": 1,
+            "engineId": "v5",
+            "modelVersion": "V5.0-JEPA-CausalFlow",
+            "latentSpaceId": "jepa_v50_64x18x32",
+            "visionModel": "VisionV50_JEPADistilled.mlmodelc",
+            "visionStateful": true,
+            "visionDropResetDtSec": 0.25,
+            "worldModel": "WorldModelV50_JEPA.mlmodelc"
+        ])
+
+        let autoWithV5 = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .auto)
+        XCTAssertEqual(autoWithV5.activeEngine, "v5")
+        XCTAssertEqual(autoWithV5.tier, "v5.0")
+        XCTAssertEqual(autoWithV5.latentSpaceId, "jepa_v50_64x18x32")
+        XCTAssertTrue(autoWithV5.v5Available)
+        XCTAssertNil(autoWithV5.fallbackReason)
+
+        let pinnedV4WithV5 = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .v4)
+        XCTAssertEqual(pinnedV4WithV5.activeEngine, "v4")
+        XCTAssertTrue(pinnedV4WithV5.v5Available)
+        XCTAssertNil(pinnedV4WithV5.fallbackReason)
+    }
+
+    // MARK: - 2. latentSpaceId Safety Fuse Rejects Cross-Space Latent Corruption
+
+    func testLatentSpaceIdSafetyFuseRejectsMismatch() throws {
+        XCTAssertTrue(WorldModelV3Pipeline.validateLatentSpaceCompatibility(
+            visionLatentSpaceId: "vis_v31_64x18x32",
+            worldModelLatentSpaceId: "vis_v31_64x18x32"
+        ))
+        XCTAssertFalse(WorldModelV3Pipeline.validateLatentSpaceCompatibility(
+            visionLatentSpaceId: "jepa_v50_64x18x32",
+            worldModelLatentSpaceId: "vis_v31_64x18x32"
+        ))
+        XCTAssertFalse(WorldModelV3Pipeline.validateLatentSpaceCompatibility(
+            visionLatentSpaceId: "",
+            worldModelLatentSpaceId: "vis_v31_64x18x32"
+        ))
+
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("ps5_v50_fuse_\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        try fm.createDirectory(at: tmpRoot.appendingPathComponent("world_model/v33_trained/coreml_v33/VisionV31_ConvNeXtFemto.mlmodelc"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: tmpRoot.appendingPathComponent("world_model/v33_trained/coreml_v33/WorldModelV33_FlowWarp_PhysRisk.mlmodelc"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: tmpRoot.appendingPathComponent("world_model/v50_trained/coreml_v50_jepa/VisionV50_JEPADistilled.mlmodelc"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: tmpRoot.appendingPathComponent("world_model/v50_trained/coreml_v50_jepa/WorldModelV50_JEPA.mlmodelc"), withIntermediateDirectories: true)
+
+        let badManifest: [String: Any] = [
+            "schemaVersion": 1,
+            "engineId": "v5",
+            "latentSpaceId": "jepa_v50_64x18x32",
+            "visionLatentSpaceId": "jepa_v50_64x18x32",
+            "worldModelLatentSpaceId": "vis_v31_64x18x32",
+            "visionModel": "VisionV50_JEPADistilled.mlmodelc",
+            "worldModel": "WorldModelV50_JEPA.mlmodelc"
+        ]
+        let mURL = tmpRoot.appendingPathComponent("world_model/v50_trained/coreml_v50_jepa/engine_manifest.json")
+        try JSONSerialization.data(withJSONObject: badManifest).write(to: mURL)
+
+        let v5Avail = WorldModelV3Pipeline.probeV5Availability(projectDir: tmpRoot.path)
+        XCTAssertFalse(v5Avail.v5Available)
+        XCTAssertTrue((v5Avail.latentSpaceError ?? "").contains("latent_space_mismatch"))
+
+        let resolved = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .v5)
+        XCTAssertEqual(resolved.activeEngine, "v3")
+        XCTAssertTrue((resolved.fallbackReason ?? "").contains("latent_space_mismatch"))
+    }
+
+    // MARK: - 3. audio_feat8 Exact Python Training Order & Zero-at-Zero Invariant
+
+    func testPackAudioFeat8MatchesPythonShardOrderAndZeroAtZero() {
+        // Exact order in pack_v40_memmap_shard.py:642-657:
+        // [rmsDbNorm, engineRpm, crashImpact, scrape, tireScreech, siren, horn, npcYell]
+        let activeSnap = V3AudioSnapshot(
+            active: true,
+            rmsDb: -22.0,
+            engineRpm: 0.65,
+            tireScreech: 0.33,
+            siren: 0.22,
+            crashImpact: 0.88,
+            scrape: 0.44,
+            horn: 0.11,
+            npcYell: 0.05,
+            topEvent: "crash_impact"
+        )
+        let f8 = WorldModelV3Pipeline.packAudioFeat8(activeSnap)
+        XCTAssertEqual(f8.count, 8)
+        XCTAssertEqual(Double(f8[0]), (-22.0 + 60.0) / 60.0, accuracy: 1e-4)
+        XCTAssertEqual(Double(f8[1]), 0.65, accuracy: 1e-5)
+        XCTAssertEqual(Double(f8[2]), 0.88, accuracy: 1e-5) // crashImpact MUST be idx 2!
+        XCTAssertEqual(Double(f8[3]), 0.44, accuracy: 1e-5) // scrape MUST be idx 3!
+        XCTAssertEqual(Double(f8[4]), 0.33, accuracy: 1e-5) // tireScreech MUST be idx 4!
+        XCTAssertEqual(Double(f8[5]), 0.22, accuracy: 1e-5) // siren MUST be idx 5!
+        XCTAssertEqual(Double(f8[6]), 0.11, accuracy: 1e-5)
+        XCTAssertEqual(Double(f8[7]), 0.05, accuracy: 1e-5)
+
+        // Zero-at-Zero invariant when inactive (even if raw fields are non-zero)
+        let inactiveSnap = V3AudioSnapshot(
+            active: false,
+            rmsDb: -10.0,
+            engineRpm: 0.9,
+            tireScreech: 0.8,
+            siren: 0.7,
+            crashImpact: 0.95,
+            scrape: 0.6,
+            horn: 0.5,
+            npcYell: 0.4,
+            topEvent: "silent"
+        )
+        let z8 = WorldModelV3Pipeline.packAudioFeat8(inactiveSnap)
+        XCTAssertEqual(z8, [0, 0, 0, 0, 0, 0, 0, 0])
+
+        // Extreme clamping & NaN safety
+        let clampedSnap = V3AudioSnapshot(
+            active: true,
+            rmsDb: -95.0,
+            engineRpm: 1.5,
+            tireScreech: -0.3,
+            siren: .nan,
+            crashImpact: .infinity,
+            scrape: 0.5,
+            horn: 0.0,
+            npcYell: 2.0,
+            topEvent: "none"
+        )
+        let c8 = WorldModelV3Pipeline.packAudioFeat8(clampedSnap)
+        XCTAssertEqual(c8[0], 0.0)
+        XCTAssertEqual(c8[1], 1.0)
+        XCTAssertEqual(c8[2], 0.0) // non-finite clamped safely to 0.0
+        XCTAssertEqual(c8[3], 0.5)
+        XCTAssertEqual(c8[4], 0.0)
+        XCTAssertEqual(c8[5], 0.0)
+        XCTAssertEqual(c8[7], 1.0)
+    }
+
+    // MARK: - 4. Skill Logits Softmax & Manifest Temperature Calibration
+
+    func testSoftmaxSkillLogitsAndManifestTemperatureLoading() throws {
+        // Large offset tests numerical stability (no exp overflow!)
+        var logits = [Double](repeating: 1000.0, count: 12)
+        logits[1] = 1003.0 // lock_and_approach_target
+        logits[5] = 1001.5 // switch_seat
+
+        let res1 = WorldModelV3Pipeline.softmaxSkillLogits(logits, temperature: 1.0)
+        XCTAssertEqual(res1.probs.count, 12)
+        XCTAssertEqual(res1.probs.reduce(0.0, +), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(res1.topIdx, 1)
+        XCTAssertEqual(res1.topName, "lock_and_approach_target")
+        XCTAssertGreaterThan(res1.topProb, 0.55)
+
+        let resHot = WorldModelV3Pipeline.softmaxSkillLogits(logits, temperature: 2.0)
+        XCTAssertEqual(resHot.probs.reduce(0.0, +), 1.0, accuracy: 1e-9)
+        XCTAssertLessThan(resHot.topProb, res1.topProb)
+
+        // Verify engine_manifest.json & v40_manifest.json temperature loading
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("ps5_v40_temp_\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let fakeWm = tmpDir.appendingPathComponent("WorldModelV40_CausalFlow_ActionChunk.mlmodelc", isDirectory: true)
+
+        XCTAssertEqual(WorldModelV3Pipeline.loadSkillTemperature(near: fakeWm), 1.0, accuracy: 1e-9)
+
+        let v40Man = tmpDir.appendingPathComponent("v40_manifest.json")
+        try JSONSerialization.data(withJSONObject: ["temp_skill": 1.65]).write(to: v40Man)
+        XCTAssertEqual(WorldModelV3Pipeline.loadSkillTemperature(near: fakeWm), 1.65, accuracy: 1e-6)
+
+        let engMan = tmpDir.appendingPathComponent("engine_manifest.json")
+        try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1,
+            "engineId": "v4",
+            "latentSpaceId": "vis_v31_64x18x32",
+            "temperatures": ["temp_skill": 1.42]
+        ]).write(to: engMan)
+        XCTAssertEqual(WorldModelV3Pipeline.loadSkillTemperature(near: fakeWm), 1.42, accuracy: 1e-6)
+    }
+
+    // MARK: - 5. parseS0Output: V4.0 15-Output Parsing & 100% V3 12-Output Compatibility
+
+    func testParseS0OutputV4HeadsAndV3BackwardCompatibility() throws {
+        let pipe = WorldModelV3Pipeline()
+        let actChunkRows: [[Double]] = [
+            [0.25, -0.10, 0.05, 0.0, 0.80, 0.0],
+            [0.30, -0.08, 0.02, 0.0, 0.82, 0.0],
+            [0.15, -0.05, 0.00, 0.0, 0.75, 0.0],
+            [-0.10, 0.00, 0.00, 0.0, 0.50, 0.20]
+        ]
+        var skillLogits = [Double](repeating: -1.0, count: 12)
+        skillLogits[5] = 4.5 // switch_seat
+
+        let v3BaseDict: [String: Any] = [
+            "act_cont": try makeArray1D([0.25, -0.10, 0.05, 0.0, 0.80, 0.0]),
+            "act_conf": try makeArray1D([0.92]),
+            "btn_prob_cal": try makeArray1D([0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            "risk_prob_cal": try makeArray1D([0.18]),
+            "stuck_logit": try makeArray1D([-3.0]),
+            "traj5": try makeArray2D([[0.0, 0.2], [0.1, 0.4], [0.2, 0.6], [0.2, 0.8], [0.2, 1.0]]),
+            "mem_target_bearing": try makeArray1D([0.0, 1.0]),
+            "mem_hit_prob": try makeArray1D([0.75]),
+            "stage_done_prob": try makeArray1D([0.62]),
+            "ego_speed": try makeArray1D([0.55, 0.12])
+        ]
+
+        // (a) V3 12-output provider: V4 fields MUST default cleanly with zero regression!
+        let v3Prov = try MLDictionaryFeatureProvider(dictionary: v3BaseDict)
+        let s0V3 = pipe.parseS0Output(
+            wmOut: v3Prov,
+            oodConf: 0.88,
+            latentRmse: 0.051,
+            intentBankKey: "drive_straight",
+            validFrames: 8,
+            wmMs: 1.9,
+            horizonYawRate: 0.28
+        )
+        XCTAssertFalse(s0V3.hasV4Heads)
+        XCTAssertTrue(s0V3.actChunk.isEmpty)
+        XCTAssertTrue(s0V3.skillProbs.isEmpty)
+        XCTAssertEqual(s0V3.topSkillIdx, -1)
+        XCTAssertEqual(s0V3.topSkillName, "")
+        XCTAssertEqual(s0V3.neuralFlowYawRate, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(s0V3.flowYawRate, 0.28, accuracy: 1e-5)
+        XCTAssertEqual(s0V3.stageDoneProb, 0.62, accuracy: 1e-2)
+        XCTAssertEqual(s0V3.wmSurprise, 0.051, accuracy: 1e-6)
+
+        // (b) V4 15-output provider: parses act_chunk, skill_logits softmax, & flow_yaw_rate separately from flowYawRate!
+        var v4Dict = v3BaseDict
+        v4Dict["act_chunk"] = try makeArray2D(actChunkRows)
+        v4Dict["skill_logits"] = try makeArray1D(skillLogits)
+        v4Dict["flow_yaw_rate"] = try makeArray1D([1.35])
+        let v4Prov = try MLDictionaryFeatureProvider(dictionary: v4Dict)
+        let s0V4 = pipe.parseS0Output(
+            wmOut: v4Prov,
+            oodConf: 0.91,
+            latentRmse: 0.042,
+            intentBankKey: "drive_straight",
+            validFrames: 8,
+            wmMs: 2.02,
+            horizonYawRate: -0.42,
+            skillTempOverride: 1.0
+        )
+        XCTAssertTrue(s0V4.hasV4Heads)
+        XCTAssertEqual(s0V4.actChunk.count, 4)
+        XCTAssertEqual(s0V4.actChunk[0].count, 6)
+        XCTAssertEqual(s0V4.actChunk[0][0], 0.25, accuracy: 1e-2)
+        XCTAssertEqual(s0V4.actChunk[3][5], 0.20, accuracy: 1e-2)
+        XCTAssertEqual(s0V4.skillProbs.count, 12)
+        XCTAssertEqual(s0V4.skillProbs.reduce(0.0, +), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(s0V4.topSkillIdx, 5)
+        XCTAssertEqual(s0V4.topSkillName, "switch_seat")
+        XCTAssertGreaterThan(s0V4.topSkillProb, 0.90)
+        XCTAssertEqual(s0V4.neuralFlowYawRate, 1.35, accuracy: 1e-2)
+        // Crucial ESC separation: 1D gyro flowYawRate stays untouched!
+        XCTAssertEqual(s0V4.flowYawRate, -0.42, accuracy: 1e-5)
+    }
+
+    // MARK: - 6. Dynamic Stateful V5.0 JEPA Vision Input Reset Rules
+
+    func testDynamicStatefulJEPAVisionInputResetRules() throws {
+        XCTAssertFalse(WorldModelV3Pipeline.shouldPreserveJEPAPrevState(
+            hasPrevLatent: false, dtPrevSec: 0.04, rawFrameDiff: 2.0, prevS1State: .inVehicle
+        ))
+        XCTAssertTrue(WorldModelV3Pipeline.shouldPreserveJEPAPrevState(
+            hasPrevLatent: true, dtPrevSec: 0.04, rawFrameDiff: 5.0, prevS1State: .inVehicle
+        ))
+        // Drop frame dt > 0.25s -> MUST reset prev_valid = 0.0
+        XCTAssertFalse(WorldModelV3Pipeline.shouldPreserveJEPAPrevState(
+            hasPrevLatent: true, dtPrevSec: 0.30, rawFrameDiff: 2.0, prevS1State: .inVehicle
+        ))
+        // Scene cut rawFrameDiff > 35 -> MUST reset prev_valid = 0.0
+        XCTAssertFalse(WorldModelV3Pipeline.shouldPreserveJEPAPrevState(
+            hasPrevLatent: true, dtPrevSec: 0.04, rawFrameDiff: 42.0, prevS1State: .inVehicle
+        ))
+        // Menu / Map / Loading -> MUST reset prev_valid = 0.0
+        XCTAssertFalse(WorldModelV3Pipeline.shouldPreserveJEPAPrevState(
+            hasPrevLatent: true, dtPrevSec: 0.04, rawFrameDiff: 2.0, prevS1State: .menu
+        ))
+        XCTAssertFalse(WorldModelV3Pipeline.shouldPreserveJEPAPrevState(
+            hasPrevLatent: true, dtPrevSec: 0.04, rawFrameDiff: 2.0, prevS1State: .map
+        ))
+
+        let pipe = WorldModelV3Pipeline()
+        let img = try MLMultiArray(shape: [1, 3, 288, 512], dataType: .float16)
+
+        // Stateless V3/V4 vision feed contains ONLY "image"
+        let v3Feed = pipe.buildVisionFeatureDictionary(imgArray: img, nowTs: 100.0, rawFrameDiff: 1.0, forceStatefulForTest: false)
+        XCTAssertEqual(Set(v3Feed.keys), Set(["image"]))
+
+        // Stateful V5 JEPA vision feed contains image + prev_z_jepa + dt_prev + prev_valid (initially 0.0!)
+        let v5Feed = pipe.buildVisionFeatureDictionary(imgArray: img, nowTs: 100.0, rawFrameDiff: 1.0, forceStatefulForTest: true)
+        XCTAssertEqual(Set(v5Feed.keys), Set(["image", "prev_z_jepa", "dt_prev", "prev_valid"]))
+        let pvArr = try XCTUnwrap(v5Feed["prev_valid"]?.multiArrayValue)
+        let pvVal = Double(pvArr.dataPointer.bindMemory(to: Float16.self, capacity: 1)[0])
+        XCTAssertEqual(pvVal, 0.0, accuracy: 1e-6)
+    }
+
+    // MARK: - 7. MinimalFSMHost JS ctx.obs V4 + caps + waterFrac Serialization & Zero-NaN
+
+    func testMinimalFSMHostSerializesV4AndCapsWithZeroNaN() throws {
+        let host = V3MinimalFSMHost(staticGuardsSource: "", matcher: DummyMatcher())
+        let probeJS = """
+        registerSkill("v4_probe", function*(ctx) {
+          while (true) {
+            const o = ctx.obs;
+            const okFinite =
+              Number.isFinite(o.wmSurprise) &&
+              Number.isFinite(o.zSurprise) &&
+              Number.isFinite(o.stageDoneProb) &&
+              Number.isFinite(o.neuralFlowYawRate) &&
+              Number.isFinite(o.waterFrac) &&
+              Number.isFinite(o.skillRouterTopProb) &&
+              Array.isArray(o.actChunk) &&
+              Array.isArray(o.skillProbs) &&
+              typeof o.caps === "object";
+            const tag = [
+              o.modelVersion,
+              okFinite ? "FINITE" : "NAN",
+              o.actChunk.length,
+              o.skillProbs.length,
+              o.skillRouterTop,
+              o.wmSurprise.toFixed(3),
+              o.stageDoneProb.toFixed(2),
+              o.waterFrac.toFixed(2),
+              o.neuralFlowYawRate.toFixed(2),
+              o.caps.egoSpeedV33 ? "E1" : "E0",
+              o.caps.actChunk4 ? "C1" : "C0",
+              o.caps.audio8 ? "A1" : "A0"
+            ].join("|");
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], tag: tag };
+          }
+        });
+        """
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "v4_probe").get()
+
+        let caps = V3EngineCapabilities(
+            egoSpeedV33: true,
+            actChunk4: true,
+            skillRouter12: true,
+            neuralFlowYaw: true,
+            wmSurprise: true,
+            jepaGlobal: false,
+            audio8: true
+        )
+        let obsV4 = MinimalObs(
+            s1: "in_vehicle",
+            motion: 4.2,
+            zDelta: 0.12,
+            dt: 0.016,
+            engineRunning: true,
+            neuralFlowYawRate: 0.85,
+            wmSurprise: 0.048,
+            zSurprise: 0.092,
+            highSurpriseOOD: false,
+            stageDoneProb: 0.77,
+            actChunk: [
+                [0.1, 0, 0, 0, 0.7, 0],
+                [0.2, 0, 0, 0, 0.7, 0],
+                [0.1, 0, 0, 0, 0.6, 0],
+                [0.0, 0, 0, 0, 0.5, 0]
+            ],
+            skillProbs: [0.85, 0.05, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01],
+            skillRouterTop: "opt_a_driving_shield",
+            skillRouterTopProb: 0.85,
+            modelVersion: "V4.0-CausalFlow-ActionChunk",
+            caps: caps,
+            waterFrac: 0.24,
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        )
+        let r1 = host.step(obs: obsV4)
+        XCTAssertEqual(
+            r1.action.tag,
+            "V4.0-CausalFlow-ActionChunk|FINITE|4|12|opt_a_driving_shield|0.048|0.77|0.24|0.85|E1|C1|A1"
+        )
+
+        // Poisoned NaN/Inf tick MUST sanitize cleanly without crashing JS
+        let obsNaN = MinimalObs(
+            s1: "in_vehicle",
+            motion: .nan,
+            zDelta: .infinity,
+            dt: 0.016,
+            engineRunning: false,
+            neuralFlowYawRate: .nan,
+            wmSurprise: .nan,
+            zSurprise: .infinity,
+            stageDoneProb: .nan,
+            actChunk: [[.nan, .infinity, 0, 0, .nan, -1]],
+            skillProbs: [.nan, .infinity],
+            skillRouterTop: "",
+            skillRouterTopProb: .nan,
+            modelVersion: "V3.3-FlowWarp-PhysRisk",
+            waterFrac: .nan,
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        )
+        let r2 = host.step(obs: obsNaN)
+        XCTAssertTrue(r2.action.tag.contains("|FINITE|"))
+
+        // Verify V3ClipFrameTelemetry JSON serialization with V4 fields
+        let clipTelem = V3ClipFrameTelemetry(
+            s1State: "in_vehicle",
+            motionEma: 4.2,
+            upperHoodLCR: [0.8, 0.85, 0.8],
+            rawFrameDiff: 3.1,
+            actConf: 0.91,
+            rawActConf: 0.94,
+            oodConf: 0.89,
+            rawNeuralRiskProb: 0.12,
+            fsmActive: true,
+            fsmDryRun: false,
+            fsmTag: "pos:corridor_sf_drive",
+            fsmAction: nil,
+            mlAct: V3ClipActionSnapshot(),
+            appliedAction: V3ClipActionSnapshot(),
+            divergenceDetected: false,
+            modelVersion: "V4.0-CausalFlow-ActionChunk",
+            wmSurprise: 0.048,
+            zSurprise: 0.092,
+            stageDoneProb: 0.77,
+            neuralFlowYawRate: 0.85,
+            topSkillName: "opt_a_driving_shield",
+            topSkillProb: 0.85,
+            actChunk: obsV4.actChunk,
+            skillProbs: obsV4.skillProbs
+        )
+        let jsonDict = clipTelem.toDictionary()
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(jsonDict))
+        let encoded = try JSONSerialization.data(withJSONObject: jsonDict)
+        XCTAssertGreaterThan(encoded.count, 100)
+    }
+
+    // MARK: - 8. AppConfig --engine CLI Parsing
+
+    func testAppConfigEngineFlagParsing() throws {
+        let cfg = try AppConfig.parse(arguments: ["PS5GeminiAgent", "--app", "--engine", "v4", "--goal", "test"])
+        XCTAssertEqual(cfg.mode, .nativeApp)
+        XCTAssertEqual(cfg.worldModelEngine, "v4")
+        XCTAssertEqual(cfg.goal, "test")
+        XCTAssertEqual(WorldModelEngineSelection.parse(cfg.worldModelEngine), .v4)
+        XCTAssertEqual(WorldModelEngineSelection.parse("v3.3"), .v3)
+        XCTAssertEqual(WorldModelEngineSelection.parse("jepa"), .v5)
+        XCTAssertEqual(WorldModelEngineSelection.parse("auto"), .auto)
+        XCTAssertNil(WorldModelEngineSelection.parse("invalid_xyz"))
+
+        do {
+            _ = try AppConfig.parse(arguments: ["PS5GeminiAgent", "--app", "--engine"])
+            XCTAssertTrue(false, "Expected missingValue error for --engine")
+        } catch let err as ConfigError {
+            XCTAssertEqual(err, .missingValue(flag: "--engine"))
+        }
+    }
+
+    // MARK: - 9. Real CoreML Live Hot-Swap (`switchEngineSync`) Fallback & Capability Inspection
+
+    func testLiveCoreMLSwitchEngineSyncFallbackAndCapabilities() throws {
+        let projectDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .path
+        let v33Dir = URL(fileURLWithPath: projectDir)
+            .appendingPathComponent("world_model/v33_trained/coreml_v33/WorldModelV33_FlowWarp_PhysRisk.mlmodelc")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: v33Dir.path), "V3.3 CoreML bundle not present on disk")
+
+        let pipe = WorldModelV3Pipeline()
+        pipe.preferredComputeUnits = .cpuAndNeuralEngine
+
+        // Request V4.0 when V4.0 is absent -> MUST safely fall back to real V3.3 CoreML with explicit fallbackReason!
+        let v4Avail = WorldModelV3Pipeline.probeV4Availability(projectDir: projectDir).v4Available
+        try pipe.switchEngineSync(preference: .v4, projectDir: projectDir)
+        XCTAssertTrue(pipe.isLoaded)
+        if !v4Avail {
+            XCTAssertEqual(pipe.activeEngine, "v3")
+            XCTAssertEqual(pipe.modelVersionTag, "V3.3-FlowWarp-PhysRisk")
+            XCTAssertEqual(pipe.fallbackReason, "v4_model_not_found")
+            XCTAssertTrue(pipe.capabilities.egoSpeedV33)
+            XCTAssertTrue(pipe.capabilities.wmSurprise)
+            XCTAssertFalse(pipe.capabilities.actChunk4)
+            XCTAssertFalse(pipe.capabilities.skillRouter12)
+            XCTAssertFalse(pipe.capabilities.audio8)
+            XCTAssertFalse(pipe.capabilities.jepaGlobal)
+        }
+
+        // Switch explicitly back to V3.3 -> reuses frozen VisionV31 and clears fallbackReason!
+        try pipe.switchEngineSync(preference: .v3, projectDir: projectDir)
+        XCTAssertTrue(pipe.isLoaded)
+        XCTAssertEqual(pipe.activeEngine, "v3")
+        XCTAssertEqual(pipe.latentSpaceId, "vis_v31_64x18x32")
+        XCTAssertNil(pipe.fallbackReason)
+
+        // Verify configDictionary & statusDictionary expose all multi-gen engine + caps keys cleanly
+        let cfg = pipe.configDictionary()
+        XCTAssertEqual(cfg["worldModelEngine"] as? String, "v3")
+        XCTAssertEqual(cfg["activeEngine"] as? String, "v3")
+        XCTAssertEqual(cfg["latentSpaceId"] as? String, "vis_v31_64x18x32")
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(cfg))
+
+        let st = pipe.statusDictionary()
+        XCTAssertEqual(st["activeEngine"] as? String, "v3")
+        let stCaps = st["caps"] as? [String: Any]
+        XCTAssertEqual(stCaps?["egoSpeedV33"] as? Bool, true)
+        XCTAssertEqual(stCaps?["wmSurprise"] as? Bool, true)
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(st))
+    }
+
+    // MARK: - 10. Metal GPU Offload Parity & CPU-vs-Metal Microbenchmarks
+
+    private func makeSynthetic1280x720IOSurfaceBGRA() throws -> CVPixelBuffer {
+        let w = 1280
+        let h = 720
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
+        ]
+        var pbOpt: CVPixelBuffer?
+        let rc = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt)
+        XCTAssertEqual(rc, kCVReturnSuccess)
+        let pb = try XCTUnwrap(pbOpt)
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let cx = Double(w) * 0.52
+        let cy = Double(h) * 0.48
+        for y in 0..<h {
+            let row = base + y * bpr
+            let ny = Double(y) / Double(h)
+            for x in 0..<w {
+                let nx = Double(x) / Double(w)
+                var r: UInt8 = UInt8(min(255, max(0, Int((nx * 110.0) + 25.0))))
+                var g: UInt8 = UInt8(min(255, max(0, Int((ny * 90.0) + 30.0))))
+                var b: UInt8 = 48
+                // Distant skyline stripes (`y in 12%..36%`) for horizon visual gyro
+                if ny >= 0.12 && ny <= 0.36 {
+                    let wave = sin(nx * 26.0 * Double.pi)
+                    let lum: UInt8 = wave > 0 ? 185 : 55
+                    r = lum; g = lum; b = lum
+                }
+                // Bottom-left minimap police red tint (`x in 4%..14%, y in 79%..91%`)
+                if nx >= 0.04 && nx <= 0.14 && ny >= 0.79 && ny <= 0.91 {
+                    r = 228; g = 36; b = 42
+                }
+                // Bottom-right bright white HUD prompt (`x in 86%..97%, y in 91%..97%`)
+                if nx >= 0.86 && nx <= 0.97 && ny >= 0.91 && ny <= 0.97 {
+                    r = 248; g = 248; b = 248
+                }
+                // Bright white core + vivid rose/pink ring target around (0.52, 0.48) matching extractSignature radial geometry
+                let dx = Double(x) - cx
+                let dy = Double(y) - cy
+                let dist = sqrt(dx * dx + dy * dy)
+                if dist <= 16.0 {
+                    r = 250; g = 242; b = 246
+                } else if dist > 16.0 && dist <= 38.0 {
+                    r = 245; g = 68; b = 152
+                } else if dist > 38.0 && dist <= 64.0 {
+                    r = 16; g = 18; b = 22
+                }
+                let off = x * 4
+                row[off] = b
+                row[off + 1] = g
+                row[off + 2] = r
+                row[off + 3] = 255
+            }
+        }
+        return pb
+    }
+
+    func testMetalVisionPreprocessorParityAndSpeedBenchmark() throws {
+        let pb = try makeSynthetic1280x720IOSurfaceBGRA()
+        let pre = V3MetalVisionPreprocessor(preferMetal: true)
+        XCTAssertTrue(pre.isMetalActive, "Apple Silicon Metal GPU must be active: \(pre.metalInitError ?? "ok")")
+
+        // Warm up GPU pipeline
+        for _ in 0..<3 { _ = pre.preprocess(pixelBuffer: pb) }
+
+        let iters = 20
+        let tGpu0 = CFAbsoluteTimeGetCurrent()
+        var lastGpu: V3MetalVisionPreprocessResult? = nil
+        for _ in 0..<iters {
+            lastGpu = pre.preprocess(pixelBuffer: pb)
+        }
+        let gpuAvgMs = ((CFAbsoluteTimeGetCurrent() - tGpu0) * 1000.0) / Double(iters)
+        let gpuRes = try XCTUnwrap(lastGpu)
+
+        // Verify output shapes, finiteness, and semantic accuracy
+        XCTAssertEqual(gpuRes.imgArray.shape.map(\.intValue), [1, 3, 288, 512])
+        XCTAssertEqual(gpuRes.imgArray.dataType, .float16)
+        XCTAssertEqual(gpuRes.centerGray64x36.count, 2304)
+        XCTAssertEqual(gpuRes.horizonRawBand256.count, 256)
+        XCTAssertEqual(gpuRes.minimapGrid576.count, 576)
+        XCTAssertGreaterThan(gpuRes.brPromptFrac, 0.25)
+        XCTAssertGreaterThan(gpuRes.minimapFlashFrac, 0.05)
+
+        // Verify RGB channel packing at bright white bottom-right prompt (x=470, y=270 -> ~0.92, 0.94)
+        let plane = 288 * 512
+        let f16Ptr = gpuRes.imgArray.dataPointer.bindMemory(to: Float16.self, capacity: 3 * plane)
+        let pIdx = 270 * 512 + 470
+        XCTAssertGreaterThan(Float(f16Ptr[pIdx]), 0.90)
+        XCTAssertGreaterThan(Float(f16Ptr[plane + pIdx]), 0.90)
+        XCTAssertGreaterThan(Float(f16Ptr[2 * plane + pIdx]), 0.90)
+
+        // Verify CPU baseline (vImageScale_ARGB8888 + FP16 NCHW + 64x36 gray + BR bright + Horizon + Minimap)
+        var bgraScratch = [UInt8](repeating: 0, count: 512 * 288 * 4)
+        let lut: [Float16] = (0..<256).map { Float16(Float($0) / 255.0) }
+        let cpuArr = try MLMultiArray(shape: [1, 3, 288, 512], dataType: .float16)
+        var odom = V3MinimapOdometer()
+        var gyro = V3HorizonVisualGyro()
+        var grayScratch = [Float](repeating: 0, count: 64 * 36)
+        let tCpu0 = CFAbsoluteTimeGetCurrent()
+        for k in 0..<iters {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            if let srcBase = CVPixelBufferGetBaseAddress(pb) {
+                var srcBuf = vImage_Buffer(
+                    data: srcBase,
+                    height: vImagePixelCount(720),
+                    width: vImagePixelCount(1280),
+                    rowBytes: CVPixelBufferGetBytesPerRow(pb)
+                )
+                bgraScratch.withUnsafeMutableBytes { rawBuf in
+                    var dstBuf = vImage_Buffer(
+                        data: rawBuf.baseAddress!,
+                        height: vImagePixelCount(288),
+                        width: vImagePixelCount(512),
+                        rowBytes: 512 * 4
+                    )
+                    vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+            var idx = 0
+            for gy in 0..<36 {
+                let rowOff = (48 + gy * 4) * 512 * 4
+                for gx in 0..<64 {
+                    let off = rowOff + (56 + gx * 6) * 4
+                    grayScratch[idx] = 0.299 * Float(bgraScratch[off + 2]) + 0.587 * Float(bgraScratch[off + 1]) + 0.114 * Float(bgraScratch[off])
+                    idx &+= 1
+                }
+            }
+            _ = odom.updateFromBGRA(bgraScratch, width: 512, height: 288, bytesPerRow: 512 * 4, nowTs: Double(k) * 0.033)
+            _ = gyro.updateFromBGRA(bgraScratch, width: 512, height: 288, bytesPerRow: 512 * 4, isDup: false, nowTs: Double(k) * 0.033)
+            let dstR = cpuArr.dataPointer.bindMemory(to: Float16.self, capacity: 3 * plane)
+            let dstG = dstR + plane
+            let dstB = dstR + 2 * plane
+            lut.withUnsafeBufferPointer { lBuf in
+                bgraScratch.withUnsafeBufferPointer { sBuf in
+                    let lp = lBuf.baseAddress!; let sp = sBuf.baseAddress!
+                    var off = 0
+                    for p in 0..<plane {
+                        dstB[p] = lp[Int(sp[off])]
+                        dstG[p] = lp[Int(sp[off + 1])]
+                        dstR[p] = lp[Int(sp[off + 2])]
+                        off &+= 4
+                    }
+                }
+            }
+        }
+        let cpuAvgMs = ((CFAbsoluteTimeGetCurrent() - tCpu0) * 1000.0) / Double(iters)
+
+        // Verify parity on centerGray64x36 mean
+        let gpuGrayMean = Double(gpuRes.centerGray64x36.reduce(0, +)) / 2304.0
+        let cpuGrayMean = Double(grayScratch.reduce(0, +)) / 2304.0
+        XCTAssertEqual(gpuGrayMean, cpuGrayMean, accuracy: 6.0)
+
+        // Verify Metal GPU on-demand Depth/SemSeg 128x72 preview renderer
+        let depArr = try MLMultiArray(shape: [1, 1, 144, 256], dataType: .float16)
+        let semArr = try MLMultiArray(shape: [1, 8, 144, 256], dataType: .float16)
+        let prevRes = pre.renderDepthAndSemSegPreviews(depthArr: depArr, semArr: semArr, colorSpace: CGColorSpaceCreateDeviceRGB())
+        XCTAssertNotNil(prevRes?.depth)
+        XCTAssertNotNil(prevRes?.semSeg)
+        XCTAssertEqual(prevRes?.depth?.width, 128)
+        XCTAssertEqual(prevRes?.depth?.height, 72)
+
+        let speedup = cpuAvgMs / max(0.01, gpuAvgMs)
+        print(String(format: "  [BENCH] VisionPreprocess 1280x720 -> 512x288 FP16+Gray+BR+Horizon+Minimap: CPU=%.3fms vs MetalGPU=%.3fms (%.2fx)", cpuAvgMs, gpuAvgMs, speedup))
+    }
+
+    func testMetalFeatureMatcherParityAndSpeedBenchmark() throws {
+        let pb = try makeSynthetic1280x720IOSurfaceBGRA()
+        let matcher = V3MinimalCPUFeatureMatcher()
+        XCTAssertTrue(matcher.isMetalGPUActive, "V3MinimalCPUFeatureMatcher must activate Metal GPU")
+
+        let sig = try XCTUnwrap(matcher.extractSignature(frame: pb, roi: [0.46, 0.40, 0.58, 0.56], sigId: "bench_ring"))
+        let searchRoi = [0.28, 0.22, 0.78, 0.78]
+
+        // Warm up
+        for _ in 0..<2 { _ = matcher.matchDetailed(frame: pb, roi: searchRoi, sig: sig) }
+
+        let iters = 15
+        let tGpu0 = CFAbsoluteTimeGetCurrent()
+        var gpuDet = V3MinimalMatchDetail.zero
+        for _ in 0..<iters {
+            gpuDet = matcher.matchDetailed(frame: pb, roi: searchRoi, sig: sig)
+        }
+        let gpuAvgMs = ((CFAbsoluteTimeGetCurrent() - tGpu0) * 1000.0) / Double(iters)
+
+        let tCpu0 = CFAbsoluteTimeGetCurrent()
+        var cpuDet = V3MinimalMatchDetail.zero
+        for _ in 0..<iters {
+            cpuDet = matcher.matchDetailedCPUOnly(frame: pb, roi: searchRoi, sig: sig)
+        }
+        let cpuAvgMs = ((CFAbsoluteTimeGetCurrent() - tCpu0) * 1000.0) / Double(iters)
+
+        XCTAssertGreaterThan(gpuDet.score, 0.70)
+        XCTAssertEqual(gpuDet.score, cpuDet.score, accuracy: 0.08)
+        XCTAssertEqual(gpuDet.peakX, cpuDet.peakX, accuracy: 0.04)
+        XCTAssertEqual(gpuDet.peakY, cpuDet.peakY, accuracy: 0.04)
+
+        let speedup = cpuAvgMs / max(0.01, gpuAvgMs)
+        print(String(format: "  [BENCH] EventROIMatch 1280x720: CPU=%.3fms vs MetalGPU=%.3fms (%.2fx) | score GPU=%.3f CPU=%.3f peak=(%.3f,%.3f)", cpuAvgMs, gpuAvgMs, speedup, gpuDet.score, cpuDet.score, gpuDet.peakX, gpuDet.peakY))
+    }
+
+    func testMetalJPEGEncoderDirectPixelBufferBenchmark() throws {
+        let pb = try makeSynthetic1280x720IOSurfaceBGRA()
+        XCTAssertTrue(V3MetalJPEGEncoder.shared.isMetalBacked)
+
+        // Warm up
+        _ = H264HardwareDecoder.encodeJPEG(pixelBuffer: pb, maxDimension: 720, quality: 0.56)
+
+        let iters = 15
+        let tGpu0 = CFAbsoluteTimeGetCurrent()
+        var lastOut: (data: Data, gpuMs: Double)? = nil
+        for _ in 0..<iters {
+            lastOut = H264HardwareDecoder.encodeJPEG(pixelBuffer: pb, maxDimension: 720, quality: 0.56)
+        }
+        let gpuAvgMs = ((CFAbsoluteTimeGetCurrent() - tGpu0) * 1000.0) / Double(iters)
+        let out = try XCTUnwrap(lastOut)
+        XCTAssertGreaterThan(out.data.count, 2000)
+        XCTAssertEqual(out.data[0], 0xFF)
+        XCTAssertEqual(out.data[1], 0xD8)
+
+        // Legacy CPU path: CVPixelBuffer -> software CIContext CGImage -> CGContext(.high) resize -> CGImageDestination JPEG
+        let swCtx = CIContext(options: [.useSoftwareRenderer: true])
+        let tCpu0 = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<iters {
+            let ci = CIImage(cvPixelBuffer: pb)
+            if let cg = swCtx.createCGImage(ci, from: ci.extent) {
+                let targetW = 720
+                let targetH = 405
+                if let ctx = CGContext(
+                    data: nil, width: targetW, height: targetH, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+                ) {
+                    ctx.interpolationQuality = .high
+                    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+                    if let scaled = ctx.makeImage() {
+                        let d = NSMutableData()
+                        if let dst = CGImageDestinationCreateWithData(d as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) {
+                            CGImageDestinationAddImage(dst, scaled, [kCGImageDestinationLossyCompressionQuality: 0.56] as CFDictionary)
+                            CGImageDestinationFinalize(dst)
+                        }
+                    }
+                }
+            }
+        }
+        let cpuAvgMs = ((CFAbsoluteTimeGetCurrent() - tCpu0) * 1000.0) / Double(iters)
+        let speedup = cpuAvgMs / max(0.01, gpuAvgMs)
+        print(String(format: "  [BENCH] WebJPEG 1280x720->720px: CPU(CGImage+CGContext)=%.3fms vs MetalCIContext=%.3fms (%.2fx) | bytes=%d", cpuAvgMs, gpuAvgMs, speedup, out.data.count))
+    }
+
+    func testGPUFeatureRegistryPersistenceAndFSMCtxGpu() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ps5_gpu_feat_reg_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let pb = try makeSynthetic1280x720IOSurfaceBGRA()
+        let matcher = V3MinimalCPUFeatureMatcher()
+        let sig = try XCTUnwrap(matcher.extractSignature(frame: pb, roi: [0.46, 0.40, 0.58, 0.56], sigId: "key_clone_prompt"))
+
+        // 1. Register + persist to config/fsm/gpu_roi_features.json
+        let reg = V3GPUFeatureRegistry()
+        reg.attachProjectDir(tmpDir.path)
+        let saved = try XCTUnwrap(reg.upsertFeature(
+            id: "Key Clone Prompt!",
+            label: "複製鑰匙提示",
+            roi: [0.30, 0.24, 0.74, 0.74],
+            threshold: 0.62,
+            enabled: true,
+            signature: sig
+        ))
+        XCTAssertEqual(saved.id, "key_clone_prompt")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: reg.registryFilePath))
+
+        // 2. Reload from disk into a fresh registry & evaluate on Metal GPU
+        let reloaded = V3GPUFeatureRegistry()
+        reloaded.attachProjectDir(tmpDir.path)
+        let scores = reloaded.evaluateAll(frame: pb, matcher: matcher)
+        let liveScore = try XCTUnwrap(scores["key_clone_prompt"])
+        XCTAssertGreaterThan(liveScore, 0.70)
+
+        let statusDict = reloaded.statusDictionary(matcher: matcher, liveFrame: pb)
+        XCTAssertEqual(statusDict["count"] as? Int, 1)
+        XCTAssertEqual(statusDict["metalGPUActive"] as? Bool, true)
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(statusDict))
+
+        // 3. Wire scores into V3MinimalFSMHost and verify ctx.gpu.score / ctx.gpu.matched / obs.gpuFeatures
+        let jsSource = """
+        registerSkill("gpu_probe", function*(ctx) {
+            while (true) {
+                const sc = ctx.gpu.score("key_clone_prompt");
+                const hit = ctx.gpu.matched("key_clone_prompt", 0.62);
+                const raw = (ctx.obs.gpuFeatures && ctx.obs.gpuFeatures["key_clone_prompt"]) || 0;
+                yield {
+                    lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                    buttons: hit ? ["triangle"] : [],
+                    tag: "GPU_HIT_" + (hit ? "1" : "0") + "_" + (Math.abs(sc - raw) < 1e-6 ? "SYNC" : "DIFF")
+                };
+            }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: "", matcher: matcher)
+        try host.hotReload(taskScripts: [jsSource], entrySkill: "gpu_probe").get()
+        let obs = MinimalObs(
+            s1: "on_foot",
+            motion: 0.2,
+            zDelta: 0.0,
+            dt: 0.033,
+            engineRunning: false,
+            gpuFeatures: scores,
+            mlAct: MinimalAction(),
+            rawFrame: pb
+        )
+        let stepRes = host.step(obs: obs)
+        XCTAssertEqual(stepRes.action.tag, "GPU_HIT_1_SYNC")
+        XCTAssertTrue(stepRes.action.buttons.contains("triangle"))
+
+        // 4. Delete and confirm persistence removal
+        XCTAssertTrue(reloaded.deleteFeature(id: "key_clone_prompt"))
+        XCTAssertTrue(reloaded.isEmpty)
+        let afterDelete = V3GPUFeatureRegistry()
+        afterDelete.attachProjectDir(tmpDir.path)
+        XCTAssertTrue(afterDelete.isEmpty)
+    }
+
+    // MARK: - 11. Stage-5.6.8 E200 P0 Fix: Nighttime Dark-Theme Minimap Water & Shore Detection
+
+    func testNighttimeDarkThemeMinimapWaterAndShoreDetection() throws {
+        func makeMinimapBuffer(fill: (Int, Int, Int, Int) -> (UInt8, UInt8, UInt8)) throws -> CVPixelBuffer {
+            let w = 426, h = 240
+            var pbOpt: CVPixelBuffer?
+            let rc = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, nil, &pbOpt)
+            XCTAssertEqual(rc, kCVReturnSuccess)
+            let pb = try XCTUnwrap(pbOpt)
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            for y in 0..<h {
+                let row = base + y * bpr
+                for x in 0..<w {
+                    let (r, g, b) = fill(x, y, w, h)
+                    let off = x * 4
+                    row[off] = b; row[off + 1] = g; row[off + 2] = r; row[off + 3] = 255
+                }
+            }
+            return pb
+        }
+
+        // Case A: Nighttime waterfront seawall — Bay Water on RIGHT (x >= 12.5% * w) RGB(40,40,63), Dry Land on LEFT RGB(23,23,35)
+        let pbShore = try makeMinimapBuffer { x, _, w, _ in
+            if x >= Int(Double(w) * 0.125) {
+                return (40, 40, 63) // Night bay water
+            } else {
+                return (23, 23, 35) // Night dry land
+            }
+        }
+        let navShore = WorldModelV3Pipeline.scanMinimapNavigation(pbShore, minimapGeoCameraUp: true)
+        XCTAssertGreaterThan(navShore.minimapGeo.landConf, 0.80, "Nighttime waterfront must have high landConf")
+        XCTAssertGreaterThan(navShore.minimapGeo.waterRight, 0.80, "Nighttime bay water on right must be detected")
+        XCTAssertLessThan(navShore.minimapGeo.waterLeft, 0.20, "Nighttime dry land on left must NOT trigger water")
+        XCTAssertLessThan(navShore.minimapGeo.landBearing, -0.35, "landBearing must steer LEFT back onto dry land")
+
+        // Case B: Nighttime open bay water all around
+        let pbOpenBay = try makeMinimapBuffer { _, _, _, _ in (40, 40, 63) }
+        let navBay = WorldModelV3Pipeline.scanMinimapNavigation(pbOpenBay, minimapGeoCameraUp: true)
+        XCTAssertGreaterThan(navBay.minimapGeo.landConf, 0.80)
+        XCTAssertGreaterThan(navBay.minimapGeo.waterAhead, 0.90)
+        XCTAssertGreaterThan(navBay.minimapGeo.waterLeft, 0.90)
+        XCTAssertGreaterThan(navBay.minimapGeo.waterRight, 0.90)
+
+        // Case C: Neutral dark-gray pause/loading screen RGB(32,32,32) MUST return empty (0% FP!)
+        let pbPause = try makeMinimapBuffer { _, _, _, _ in (32, 32, 32) }
+        let navPause = WorldModelV3Pipeline.scanMinimapNavigation(pbPause, minimapGeoCameraUp: true)
+        XCTAssertEqual(navPause.minimapGeo.landConf, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(navPause.minimapGeo.waterAhead, 0.0, accuracy: 1e-6)
+    }
+}

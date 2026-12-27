@@ -142,6 +142,7 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
         let isAIRunning: Bool
         let isRecording: Bool
         let isWebLive: Bool
+        let isNativeWindowVisible: Bool
         let h264DecodeMs: Double
         let maxFrameGapMs: Double
     }
@@ -220,6 +221,7 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
                 isAIRunning: model?.isAIRunning ?? false,
                 isRecording: model?.isRecordingEpisode ?? false,
                 isWebLive: model?.isWebServerLiveStreaming ?? false,
+                isNativeWindowVisible: model?.isNativeWindowVisible ?? false,
                 h264DecodeMs: model?.decoder.latestHardwareDecodeMs() ?? 1.2,
                 maxFrameGapMs: model?.decoder.frameHealthSnapshot().maxGapMs ?? 0.0
             )
@@ -270,6 +272,7 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
                     let cpuHistSlice = self.cpuPctHistory.filter { $0.ts >= cutoff }
                     let avgAppCPUPct = cpuHistSlice.isEmpty ? appCPU : (cpuHistSlice.reduce(0.0) { $0 + $1.pct } / Double(cpuHistSlice.count))
 
+                    let gpuHasWeb = winSpans.contains { $0.lane == "GPU" && $0.task == "Web推流 (Metal)" }
                     cpuByWin[w.rawValue] = Self.buildStackedLane(
                         lane: "CPU",
                         windowKey: w.rawValue,
@@ -278,7 +281,8 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
                         nowEpoch: nowEpoch,
                         spans: winSpans.filter { $0.lane == "CPU" },
                         extraOtherPct: avgAppCPUPct,
-                        live: live
+                        live: live,
+                        gpuHandlesWeb: gpuHasWeb || V3MetalJPEGEncoder.shared.isMetalBacked
                     )
                     gpuByWin[w.rawValue] = Self.buildStackedLane(
                         lane: "GPU",
@@ -403,7 +407,8 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
         nowEpoch: Double,
         spans: [ComputeSpan],
         extraOtherPct: Double?,
-        live: LiveState
+        live: LiveState,
+        gpuHandlesWeb: Bool = false
     ) -> LaneStackedSummary {
         var taskBusyMs: [String: Double] = [:]
         var taskCounts: [String: Int] = [:]
@@ -472,7 +477,7 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
                     detailText: String(format: "[CPU • %@均/60f] 錄影寫檔管線: %.1f%% (%.0fms/60f)", windowKey, recPct, ms60)
                 ))
             }
-            if live.isWebLive && remaining > 0.8 {
+            if live.isWebLive && !gpuHandlesWeb && remaining > 0.8 {
                 let webPct = min(remaining, 6.0)
                 remaining -= webPct
                 let ms60 = webPct * 10.0
@@ -489,15 +494,19 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
             }
             if remaining >= 0.5 {
                 let ms60 = remaining * 10.0
+                let residualTask = live.isNativeWindowVisible ? "Chiaki 收包/音訊 + UI" : "Chiaki 收包/音訊"
+                let residualDetail = live.isNativeWindowVisible
+                    ? String(format: "[CPU • %@均/60f] Chiaki UDP收包/Opus音訊/H.264封裝 + SwiftUI 介面: %.1f%% (進程總CPU %.0f%%)", windowKey, remaining, procPct)
+                    : String(format: "[CPU • %@均/60f] 無介面模式 · Chiaki UDP收包/Opus音訊/H.264封裝 & :8766 HTTP: %.1f%% (進程總CPU %.0f%%)", windowKey, remaining, procPct)
                 segments.append(WorkloadSegment(
                     id: "CPU_\(windowKey)_UI/Chiaki",
-                    task: "UI/串流",
+                    task: residualTask,
                     msPer60Frames: ms60,
                     pctOfBudget: remaining,
                     msPerFrame: ms60 / 60.0,
                     callsPer60f: 60.0,
                     colorKey: "other",
-                    detailText: String(format: "[CPU • %@均/60f] SwiftUI 介面 & Chiaki 網路收包: %.1f%% (進程總CPU %.0f%%)", windowKey, remaining, procPct)
+                    detailText: residualDetail
                 ))
             }
         }
@@ -632,7 +641,11 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
         let lower = task.lowercased()
         if lower.contains("v3 vision") || lower.contains("v2.2 vision") { return ("V3 • VisionV3 編碼器 (Depth + 8類語意 + S1-13 + 車輛偵測 CoreML ANE)", "depth") }
         if lower.contains("v3 worldmodel") || lower.contains("v2.2 worldmodel") || lower.contains("v2.2-final") { return ("V3 • WorldModelV3 世界模型 (RoPE + 32Mem + Policy + Traj5 CoreML ANE)", "yolo") }
-        if lower.contains("v3 s0") || lower.contains("v2.2 s0") { return ("V3 • S0 Hybrid FSM + 預覽渲染 + 安全仲裁 (CPU)", "s0") }
+        if lower.contains("metal 視覺前處理") { return ("Stage 01b • Metal GPU 視覺前處理 (縮放 + FP16 NCHW + 光流陀螺儀 + 動態偵測)", "depth") }
+        if lower.contains("metal 車道感測") { return ("Stage 02b • Metal GPU 720p 車道線與路緣感測 (obs.lane)", "yolo") }
+        if lower.contains("metal eventroi") { return ("Stage 02c • Metal GPU Event ROI 特徵匹配 (cv.match / gpuFeatures)", "ocr") }
+        if lower.contains("web推流 (metal)") { return ("Stage 05 • Metal GPU Web 串流縮放與 JPEG 編碼", "web") }
+        if lower.contains("v3 s0") || lower.contains("v2.2 s0") { return ("V3 • S0 Hybrid FSM + 狀態機與安全仲裁 (純 CPU)", "s0") }
         if lower.contains("h.264") { return ("Stage 01 • H.264 VideoToolbox 硬體解碼 (GPU)", "video") }
         if lower.contains("flowdepth") { return ("Stage 02 • Metal GPU 60fps 光流深度補幀＋RGB雙邊修邊 (GPU)", "depth") }
         if lower.contains("depth") { return ("Stage 02 • DepthAnythingV2 4Hz 絕對深度錨點 (CoreML ANE)", "depth") }
@@ -1327,7 +1340,7 @@ struct CompactThreeBarXPUPanel: View {
             return model.isConnected ? Double(model.streamFPS) : 0.0
         } else {
             let realSegMax = summary.segments
-                .filter { $0.task != "UI/串流" && $0.task != "Web推流" && $0.task != "錄影寫檔" }
+                .filter { $0.task != "UI/串流" && $0.task != "Chiaki 收包/音訊" && $0.task != "Chiaki 收包/音訊 + UI" && $0.task != "Web推流" && $0.task != "錄影寫檔" }
                 .map(\.callsPer60f)
                 .max() ?? 0.0
             if realSegMax >= 0.5 { return realSegMax }

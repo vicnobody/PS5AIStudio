@@ -26,13 +26,16 @@ fi
 
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-rm -f "$APP_BUNDLE/Contents/MacOS/PS5AIStudioLauncher"
+rm -f "$APP_BUNDLE/Contents/MacOS/PS5AIStudioLauncher" "$APP_BUNDLE/Contents/MacOS/PS5GeminiAgent"
 find "$APP_BUNDLE/Contents/MacOS" -maxdepth 1 -name '*.cstemp' -delete
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/PS5GeminiAgent"
 if [[ -f "$PROJECT_DIR/assets/AppIcon.icns" ]]; then
   cp "$PROJECT_DIR/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 rm -rf "$APP_BUNDLE/Contents/Resources/web"
+
+BUILD_VER="${PS5_BUILD_VERSION:-v4.0-gpu}"
+BUILD_TS="$(date '+%Y-%m-%d %H:%M')"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,9 +57,13 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>$BUILD_VER</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$BUILD_TS</string>
+    <key>PS5BuildVersion</key>
+    <string>$BUILD_VER</string>
+    <key>PS5BuildTimestamp</key>
+    <string>$BUILD_TS</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>

@@ -27,7 +27,17 @@ public struct MinimalObs {
     public let flowYawRate: Double
     public let flowFoeX: Double
     public let flowDiv: Double
+    public let neuralFlowYawRate: Double
+    public let wmSurprise: Double
+    public let zSurprise: Double
+    public let highSurpriseOOD: Bool
+    public let stageDoneProb: Double
+    public let actChunk: [[Double]]
+    public let skillProbs: [Double]
+    public let skillRouterTop: String
+    public let skillRouterTopProb: Double
     public let modelVersion: String
+    public let caps: V3EngineCapabilities
     public let qteCls: Int
     public let corridorDepth9: [Double]
     public let lowerWingDepthLR: [Double]
@@ -36,6 +46,7 @@ public struct MinimalObs {
     public let pillarCenterProx: Double
     public let roadCenterX: Double
     public let roadFrac: Double
+    public let waterFrac: Double
     public let gpsDetected: Bool
     public let navSteerAux: Double
     public let minimapNavSteer: Double
@@ -57,6 +68,7 @@ public struct MinimalObs {
     public let route: V3RouteSnapshot
     public let minimapGeo: V3MinimapGeoSnapshot
     public let audio: V3AudioSnapshot
+    public let gpuFeatures: [String: Double]
     public let v3LiveOCRSample: [String]
     public let mlAct: MinimalAction
     public let rawFrame: CVPixelBuffer? // 0% HUD 原始幀供 cv.match 使用
@@ -81,7 +93,17 @@ public struct MinimalObs {
         flowYawRate: Double = 0.0,
         flowFoeX: Double = 0.0,
         flowDiv: Double = 0.0,
+        neuralFlowYawRate: Double = 0.0,
+        wmSurprise: Double = 0.0,
+        zSurprise: Double = 0.0,
+        highSurpriseOOD: Bool = false,
+        stageDoneProb: Double = 0.0,
+        actChunk: [[Double]] = [],
+        skillProbs: [Double] = [],
+        skillRouterTop: String = "",
+        skillRouterTopProb: Double = 0.0,
         modelVersion: String = "",
+        caps: V3EngineCapabilities = .empty,
         qteCls: Int = 0,
         corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
         lowerWingDepthLR: [Double] = [0.85, 0.85],
@@ -90,6 +112,7 @@ public struct MinimalObs {
         pillarCenterProx: Double = 0.0,
         roadCenterX: Double = 0.0,
         roadFrac: Double = 0.0,
+        waterFrac: Double = 0.0,
         gpsDetected: Bool = false,
         navSteerAux: Double = 0.0,
         minimapNavSteer: Double = 0.0,
@@ -111,6 +134,7 @@ public struct MinimalObs {
         route: V3RouteSnapshot = .empty,
         minimapGeo: V3MinimapGeoSnapshot = .empty,
         audio: V3AudioSnapshot = .empty,
+        gpuFeatures: [String: Double] = [:],
         v3LiveOCRSample: [String] = [],
         mlAct: MinimalAction,
         rawFrame: CVPixelBuffer?
@@ -150,7 +174,26 @@ public struct MinimalObs {
         self.flowYawRate = flowYawRate.isFinite ? max(-1.0, min(1.0, flowYawRate)) : 0.0
         self.flowFoeX = flowFoeX.isFinite ? max(-1.0, min(1.0, flowFoeX)) : 0.0
         self.flowDiv = flowDiv.isFinite ? max(-1.0, min(1.0, flowDiv)) : 0.0
+        self.neuralFlowYawRate = neuralFlowYawRate.isFinite ? max(-2.0, min(2.0, neuralFlowYawRate)) : 0.0
+        self.wmSurprise = wmSurprise.isFinite ? max(0.0, wmSurprise) : 0.0
+        self.zSurprise = zSurprise.isFinite ? max(0.0, zSurprise) : 0.0
+        self.highSurpriseOOD = highSurpriseOOD
+        self.stageDoneProb = stageDoneProb.isFinite ? max(0.0, min(1.0, stageDoneProb)) : 0.0
+        self.actChunk = actChunk.prefix(4).map { step in
+            var row = [Double](repeating: 0.0, count: 6)
+            for i in 0..<min(6, step.count) {
+                let v = step[i]
+                if v.isFinite {
+                    row[i] = i < 4 ? max(-1.0, min(1.0, v)) : max(0.0, min(1.0, v))
+                }
+            }
+            return row
+        }
+        self.skillProbs = skillProbs.prefix(12).map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0 }
+        self.skillRouterTop = skillRouterTop
+        self.skillRouterTopProb = skillRouterTopProb.isFinite ? max(0.0, min(1.0, skillRouterTopProb)) : 0.0
         self.modelVersion = modelVersion
+        self.caps = caps
         self.qteCls = qteCls
         self.corridorDepth9 = safeDepth9
         self.lowerWingDepthLR = safeLowerWingLR
@@ -159,6 +202,7 @@ public struct MinimalObs {
         self.pillarCenterProx = pillarCenterProx.isFinite ? max(0.0, min(1.0, pillarCenterProx)) : 0.0
         self.roadCenterX = safeFinite(roadCenterX)
         self.roadFrac = safeFinite(roadFrac)
+        self.waterFrac = waterFrac.isFinite ? max(0.0, min(1.0, waterFrac)) : 0.0
         self.gpsDetected = gpsDetected
         self.navSteerAux = safeFinite(navSteerAux)
         self.minimapNavSteer = safeFinite(minimapNavSteer)
@@ -180,6 +224,11 @@ public struct MinimalObs {
         self.route = route
         self.minimapGeo = minimapGeo
         self.audio = audio
+        var cleanGpuFeats: [String: Double] = [:]
+        for (k, v) in gpuFeatures where !k.isEmpty {
+            cleanGpuFeats[k] = v.isFinite ? max(0.0, min(1.0, v)) : 0.0
+        }
+        self.gpuFeatures = cleanGpuFeats
         self.v3LiveOCRSample = v3LiveOCRSample
         self.mlAct = mlAct
         self.rawFrame = rawFrame
@@ -406,10 +455,26 @@ public final class V3MinimalFSMHost {
         minimapNavSteer: 0, minimapNearSteer: 0, minimapFarSteer: 0, minimapTurnAhead: 0,
         minimapGpsConf: 0, gpsBehindVehicle: false, gpsUturnNeeded: false,
         liveScore: 50, liveScoreSlope10s: 0, scoreDropAlert: false, survivalRecommended: false,
+        gpuFeatures: {},
         mlAct: {}
       },
       flags: {},
       cv: { match: (roi, sig) => __nativeMatch(roi, sig) },
+      gpu: {
+        score: (id) => {
+          const m = __ctx.obs && __ctx.obs.gpuFeatures;
+          if (!m || typeof m !== "object") return 0.0;
+          const v = Number(m[String(id || "")]);
+          return Number.isFinite(v) ? v : 0.0;
+        },
+        matched: (id, threshold) => {
+          const thr = Number.isFinite(Number(threshold)) ? Number(threshold) : 0.68;
+          return __ctx.gpu.score(id) >= thr;
+        },
+        all: () => (__ctx.obs && __ctx.obs.gpuFeatures && typeof __ctx.obs.gpuFeatures === "object")
+          ? Object.assign({}, __ctx.obs.gpuFeatures)
+          : {},
+      },
       call,
       recordLoop: __recordLoop,
     };
@@ -788,7 +853,17 @@ public final class V3MinimalFSMHost {
             "flowYawRate": max(-1.0, min(1.0, safeFinite(obs.flowYawRate))),
             "flowFoeX": max(-1.0, min(1.0, safeFinite(obs.flowFoeX))),
             "flowDiv": max(-1.0, min(1.0, safeFinite(obs.flowDiv))),
+            "neuralFlowYawRate": max(-2.0, min(2.0, safeFinite(obs.neuralFlowYawRate))),
+            "wmSurprise": max(0.0, safeFinite(obs.wmSurprise)),
+            "zSurprise": max(0.0, safeFinite(obs.zSurprise)),
+            "highSurpriseOOD": obs.highSurpriseOOD,
+            "stageDoneProb": max(0.0, min(1.0, safeFinite(obs.stageDoneProb))),
+            "actChunk": obs.actChunk.map { row in row.map(safeFinite) },
+            "skillProbs": obs.skillProbs.map { max(0.0, min(1.0, safeFinite($0))) },
+            "skillRouterTop": obs.skillRouterTop,
+            "skillRouterTopProb": max(0.0, min(1.0, safeFinite(obs.skillRouterTopProb))),
             "modelVersion": obs.modelVersion,
+            "caps": obs.caps.toDictionary(),
             "qteCls": obs.qteCls,
             "corridorDepth9": safeCorridorDepth9,
             "lowerWingDepthLR": safeLowerWingLR,
@@ -797,6 +872,7 @@ public final class V3MinimalFSMHost {
             "pillarCenterProx": max(0.0, min(1.0, safeFinite(obs.pillarCenterProx))),
             "roadCenterX": safeFinite(obs.roadCenterX),
             "roadFrac": safeFinite(obs.roadFrac),
+            "waterFrac": max(0.0, min(1.0, safeFinite(obs.waterFrac))),
             "gpsDetected": obs.gpsDetected,
             "navSteerAux": safeFinite(obs.navSteerAux),
             "minimapNavSteer": safeFinite(obs.minimapNavSteer),
@@ -816,6 +892,7 @@ public final class V3MinimalFSMHost {
             "route": obs.route.toDictionary(),
             "minimapGeo": obs.minimapGeo.toDictionary(),
             "audio": obs.audio.toDictionary(),
+            "gpuFeatures": obs.gpuFeatures,
             "v3LiveOCRSample": obs.v3LiveOCRSample,
             "mlAct": [
                 "lx": obs.mlAct.lx, "ly": obs.mlAct.ly,
