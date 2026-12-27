@@ -19348,6 +19348,120 @@ test("Pit Stop 178 (#1216/#1217 v151-pit178 — 4/4 End-to-End `steal_and_sell_c
   assert.equal(stealTicksAfterYank, 0, `MUST NOT try to lockpick/steal mid-fistfight after yankout, got ${stealTicksAfterYank}`);
 });
 
+test("Pit Stop 179 (#1221/#1222 v152-pit179 — 1/4 Underwater `s1='in_vehicle'` + `潛水 ®` / `浮上水面` OCR Immediate Swim Handoff & Ring-OCR Exclusion on E179 c06/c08): (a) `潛水 ®`/`潛水 RJ`/`浮上水面&` with `gps=0` triggers `isInWaterNow=true` and 0s-debounce `swim_to_shore_sf` even when nighttime river / moored boat sets `s1='in_vehicle', egoVis=true, vf=0.30`, (b) `潛水 ®` NEVER triggers `hasRingOcrNow` (`k3_needs_hotwire`), (c) real car with active GPS (`gps=0.90`) is unaffected!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const S = h.sandbox.__FSM_SURVIVAL_SF__;
+  assert.equal(S.detectSwimOcrPrompt({ v3LiveOCRSample: ["潛水囚1", "浮上水面&"] }), true, "浮上水面 must trigger detectSwimOcrPrompt");
+  assert.equal(S.isInWaterNow({ s1: "in_vehicle", minimapGpsConf: 0.0, vehFrac: 0.30, traffic: { egoCarVisible: true, egoCarCoverage: 0.45 }, v3LiveOCRSample: ["潛水 ®"] }), true, "underwater s1=in_vehicle with 潛水 ® and gps=0 MUST return isInWaterNow=true!");
+  assert.equal(S.isInWaterNow({ s1: "in_vehicle", minimapGpsConf: 0.90, vehFrac: 0.30, v3LiveOCRSample: ["潛水 ®"] }), false, "active Pay 'n' Spray GPS=0.90 must NOT trigger underwater s1=in_vehicle swim!");
+
+  // In opt_a_toggle_shield: `s1='in_vehicle', gps=0, v3LiveOCRSample=['潛水 ®']` -> 0s debounce into swim_to_shore_sf (ZERO k3_needs_hotwire!)
+  h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, exitOnStateChange: true, exitOnK3: true });
+  let swimTicks = 0, driveTicks = 0, res = null;
+  for (let i = 0; i < 30; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: i < 8 ? "in_vehicle" : "on_foot", engineRunning: false,
+      minimapGpsConf: 0.0, flowMagMean: 0.008, waterFrac: 0.36, vehFrac: 0.30,
+      upperHoodLCR: [0.75, 0.78, 0.40],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.42 },
+      v3LiveOCRSample: i < 8 ? ["潛水 ®"] : [],
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag && r.action.tag.indexOf("swim_to_shore") >= 0) swimTicks++;
+    if (r.action.tag === "pos:corridor_sf_drive") driveTicks++;
+  }
+  assert.equal(driveTicks, 0, "underwater 潛水 ® with gps=0 MUST have 0s debounce (0 corridor_sf_drive ticks!)");
+  assert.ok(swimTicks >= 1, `must enter swim_to_shore_sf immediately on 潛水 ®, got swimTicks=${swimTicks}`);
+  assert.ok(!res || res.reason !== "k3_needs_hotwire", `潛水 ® MUST NOT trigger k3_needs_hotwire, got ${JSON.stringify(res)}`);
+});
+
+test("Pit Stop 179 (#1221/#1222 v152-pit179 — 2/4 Post-Climb `ladder_climb` & `seawall_detour` Dry-Pier Cancellation on E179 c08 f=720..800 & f=1812..1940): once Jason climbs up onto dry pier (`s1='on_foot'`, `!swimOcr`, `wf=0.00`, `maxRoad9=0.80`), `ladder_climb` exits cleanly without incrementing `__SWIM_FAILED_LADDER_CLIMBS__` or launching `seawall_detour` back into the river, AND an active `seawall_detour` cancels immediately on dry pier!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  // Pre-arm an active `seawall_detour` + 1 failed climb as happened at E179 c08 f=760 & f=1916
+  h.sandbox.__SWIM_DETOUR_LEFT_SEC__ = 10.0;
+  h.sandbox.__SWIM_DETOUR_AWAY_SEC__ = 2.0;
+  h.sandbox.__SWIM_FAILED_LADDER_CLIMBS__ = 1;
+  h.start("swim_to_shore_sf", { maxDurationSec: 8.0 });
+  let detourTicksOnDryPier = 0, res = null;
+  for (let i = 0; i < 40; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, waterFrac: 0.0, roadFrac: 0.35,
+      corridorDepth9: [0.7, 0.75, 0.8, 0.85, 0.8, 0.85, 0.8, 0.75, 0.7],
+      corridorRoad9: [0.8, 0.85, 0.9, 0.4, 0.2, 0.5, 0.8, 0.85, 0.7],
+      v3LiveOCRSample: [],
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_seawall_detour") detourTicksOnDryPier++;
+  }
+  assert.equal(detourTicksOnDryPier, 0, "already-active seawall_detour MUST cancel immediately on dry pier (maxR>=0.35, s1=on_foot, !swimOcr)!");
+  assert.equal(h.sandbox.__SWIM_FAILED_LADDER_CLIMBS__, 0, "dry pier exit MUST reset __SWIM_FAILED_LADDER_CLIMBS__ to 0!");
+  assert.ok(res && res.ok === true, `must exit swim_to_shore_sf cleanly on dry pier, got ${JSON.stringify(res)}`);
+});
+
+test("Pit Stop 179 (#1221/#1222 v152-pit179 — 3/4 Nighttime `post_swim_inland_sprint` Dark-Water (`wf>=0.16`) & Pitch-Black Zero-Road (`maxR<0.15`) Pivot Guard on E179 c08 f=820..880 & f=1030..1100): when nighttime `minimapGeo.landConf=0`, NEVER sprints forward (`ly=-1.0 + cross`) into `waterFrac=0.32` OR zero-road river void (`corridorRoad9=[0]*9`), pivots cleanly in place (`ly=0, |rx|=0.45, buttons=[]`, `0` K6 masks), then resumes forward sprint once dry street appears!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__POST_SWIM_INLAND_SPRINT_SEC__ = 5.5;
+  h.start("lock_and_approach_target", { timeoutSec: 5.0 });
+  let badForwardWaterTicks = 0, badCrossWaterTicks = 0, pivotTicks = 0, resumedRoadSprintTicks = 0;
+  for (let i = 0; i < 35; i++) {
+    // Phase 1 (i=0..9): pitch-black zero-road void (c08 f=820..880, wf=0.00, r9=[0]*9, cf=0)
+    // Phase 2 (i=10..19): dark water directly ahead (c08 f=1030..1100, wf=0.32, r9=[0,0.1,0.3,0,0,0,0,0,0], cf=0)
+    // Phase 3 (i=20..34): dry lit street ahead (wf=0.00, r9=[0.2,0.5,0.8,0.9,0.9,0.9,0.8,0.5,0.2], cf=0)
+    const inVoid = i < 10;
+    const inWaterView = i >= 10 && i < 20;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false,
+      waterFrac: inWaterView ? 0.32 : 0.0,
+      roadFrac: (inVoid || inWaterView) ? 0.05 : 0.45,
+      vehFrac: 0.0,
+      corridorDepth9: [0.6, 0.7, 0.75, 0.8, 0.8, 0.8, 0.75, 0.7, 0.6],
+      corridorRoad9: inVoid ? [0, 0, 0, 0, 0, 0, 0, 0, 0] : (inWaterView ? [0, 0.12, 0.34, 0, 0, 0, 0, 0, 0] : [0.2, 0.5, 0.8, 0.9, 0.9, 0.9, 0.8, 0.5, 0.2]),
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (inVoid || inWaterView) {
+      if (r.action.ly < -0.1) badForwardWaterTicks++;
+      if ((r.action.buttons || []).includes("cross")) badCrossWaterTicks++;
+      if (r.action.tag === "pos:post_swim_inland_sprint" && r.action.ly === 0 && Math.abs(r.action.rx) >= 0.40) pivotTicks++;
+    } else if (r.action.tag === "pos:post_swim_inland_sprint" && r.action.ly <= -0.9) {
+      resumedRoadSprintTicks++;
+    }
+  }
+  assert.equal(badForwardWaterTicks, 0, "post_swim_inland_sprint MUST NOT sprint forward into dark water / zero-road void!");
+  assert.equal(badCrossWaterTicks, 0, "post_swim_inland_sprint MUST NOT press cross into dark water / zero-road void!");
+  assert.ok(pivotTicks >= 18, `expected clean in-place pivot on dark water/void, got ${pivotTicks}`);
+  assert.ok(resumedRoadSprintTicks >= 5, `must resume inland sprint once dry street appears, got ${resumedRoadSprintTicks}`);
+});
+
+test("Pit Stop 179 (#1221/#1222 v152-pit179 — 4/4 Nighttime Visual Water-Edge Pier Pivot (`pos:night_water_edge_pivot` on E179 c06 f=980..1085) + Bonus `挑釁 陌生人` Hostile OCR): (a) when nighttime `landConf=0` and `waterFrac=0.18, vehFrac=0.02`, drops boat lock and pivots in place (`ly=0, buttons=[]`, `0` K6 masks) instead of walking off pier, (b) `['尚候>', '挑釁 O', '陌生人②']` matches `detectHostileNpcCombatOcr`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.detectHostileNpcCombatOcr({ v3LiveOCRSample: ["尚候>", "挑釁 O", "陌生人②"] }), true, "c06 f=860 `挑釁 陌生人` must match detectHostileNpcCombatOcr");
+
+  h.start("lock_and_approach_target", { timeoutSec: 3.0 });
+  let pivotTicks = 0, badForwardTicks = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false,
+      waterFrac: 0.18, roadFrac: 0.01, vehFrac: 0.02,
+      corridorDepth9: [0.8, 0.8, 0.8, 0.85, 0.86, 0.85, 0.7, 0.6, 0.5],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:night_water_edge_pivot") {
+      pivotTicks++;
+      if (r.action.ly < -0.1) badForwardTicks++;
+    }
+  }
+  assert.ok(pivotTicks >= 12, `nighttime water edge (wf=0.18, cf=0, vf=0.02) MUST fire pos:night_water_edge_pivot, got ${pivotTicks}`);
+  assert.equal(badForwardTicks, 0, "pos:night_water_edge_pivot MUST pivot in place (ly=0, never walk off pier!)");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -2800,7 +2800,8 @@
       compact.indexOf("本地人") >= 0 ||
       compact.indexOf("遊客") >= 0 ||
       compact.indexOf("居民") >= 0 ||
-      compact.indexOf("幫派") >= 0
+      compact.indexOf("幫派") >= 0 ||
+      compact.indexOf("陌生人") >= 0
     );
     return Boolean(hasAlertVerb && hasHostileNpcRole);
   }

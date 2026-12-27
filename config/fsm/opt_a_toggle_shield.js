@@ -870,10 +870,21 @@
           Boolean(obs.engineRunning)
         );
         const dryLandVetoNow = Boolean(typeof S.isDryLandMinimapVeto === "function" && S.isDryLandMinimapVeto(obs));
+        // v152-pit179 (#1221/#1222 E179 c06 f=1105..2260 & c08 f=320..406):
+        // Explicit `潛水`/`浮上水面`/`上浮`/`游泳` OCR with no live driving GPS (`minimapGpsConf < 0.25`)
+        // ALWAYS triggers 0s-debounce `swim_to_shore_sf` handoff EVEN when nighttime dark water / moored boat
+        // hulls fool VisionV31 into `s1 === "in_vehicle"` (57-clip sweep: 5/5 TP, 0/52 FP!)!
+        const swimOcrNoGpsNow = Boolean(
+          typeof S.detectSwimOcrPrompt === "function" &&
+          S.detectSwimOcrPrompt(obs) &&
+          (Number(obs.minimapGpsConf) || 0) < 0.25
+        );
         const immediateSwimNoCar = Boolean(
-          (!dryLandVetoNow || divePromptScNow >= 0.78) && (
-            (divePromptScNow >= 0.66 && obs.s1 !== "in_vehicle" && (Number(obs.minimapGpsConf) || 0) < 0.35) ||
-            (obs.s1 === "in_water" && !hasSeatedVehProofWater)
+          swimOcrNoGpsNow || (
+            (!dryLandVetoNow || divePromptScNow >= 0.78) && (
+              (divePromptScNow >= 0.66 && obs.s1 !== "in_vehicle" && (Number(obs.minimapGpsConf) || 0) < 0.35) ||
+              (obs.s1 === "in_water" && !hasSeatedVehProofWater)
+            )
           )
         );
         const rawInWater = immediateSwimNoCar || (typeof S.isInWaterNow === "function" && S.isInWaterNow(obs, ctx));
@@ -4020,11 +4031,21 @@
       // `<0.30` wall (`uC >= 0.30 && max(uL,uR) >= 0.35`) and pedals are commanded (OR explicit `®` ring OCR appears!)
       // for `>= 2.8s` (or `1.4s` with explicit `®` OCR!) before `vehicleConfirmedDriven`, trigger `k3_needs_hotwire`
       // (`(R)` sweep -> `○` mash fallback) immediately instead of sitting motionless for 50s!
+      // v152-pit179 (#1222 E179 c06 f=1233..1535): Exclude swim prompt OCR (`潛水 ®` / `潛水 ®I` / `浮上水面`)
+      // from `hasRingOcrNow` so swimming underwater NEVER triggers 11s of `lockpick_sweep` + `steal_k3_hotwire`!
+      const SWIM_RING_EXCL_RE = /潛水|浮上|上浮|游泳/;
       const ocrRingSamples = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample : [];
+      const hasSwimOcrForRingExcl = Boolean(
+        ocrRingSamples.some((s) => SWIM_RING_EXCL_RE.test(String(s || ""))) ||
+        (typeof obs.ocrText === "string" && SWIM_RING_EXCL_RE.test(obs.ocrText)) ||
+        (typeof obs.hudText === "string" && SWIM_RING_EXCL_RE.test(obs.hudText))
+      );
       const hasRingOcrNow = Boolean(
-        ocrRingSamples.some((s) => String(s || "").indexOf("®") >= 0) ||
-        (typeof obs.ocrText === "string" && obs.ocrText.indexOf("®") >= 0) ||
-        (typeof obs.hudText === "string" && obs.hudText.indexOf("®") >= 0)
+        !hasSwimOcrForRingExcl && (
+          ocrRingSamples.some((s) => String(s || "").indexOf("®") >= 0) ||
+          (typeof obs.ocrText === "string" && obs.ocrText.indexOf("®") >= 0) ||
+          (typeof obs.hudText === "string" && obs.hudText.indexOf("®") >= 0)
+        )
       );
       if (hasFlowTopNow && flowTopNow >= 0.025) {
         zeroFlowDeadEngineSec = 0;

@@ -273,6 +273,8 @@
     }
     return Boolean(
       compact.indexOf("潛水") >= 0 ||
+      compact.indexOf("浮上水面") >= 0 ||
+      compact.indexOf("浮上") >= 0 ||
       compact.indexOf("上浮") >= 0 ||
       compact.indexOf("游泳") >= 0 ||
       low.indexOf("dive") >= 0 ||
@@ -459,10 +461,15 @@
       waterFracHoldSec = 0;
       return false;
     }
-    // Pit Stop 104 (#913 E104 c06-c07 Under-Bridge Swim Trap!):
-    // 1) OCR `潛水` / `上浮` / `游泳` while NOT in vehicle -> ALWAYS in water (overrides overhead bridge minimap)!
+    // Pit Stop 104 (#913 E104 c06-c07) + v152-pit179 (#1221/#1222 E179 c06/c08 nighttime river `s1="in_vehicle"`):
+    // 1) Explicit swim HUD OCR (`潛水` / `浮上水面` / `上浮` / `游泳`) ALWAYS proves we are swimming — EVEN when
+    //    nighttime VisionV31 misclassifies dark water / moored boat hulls as `s1 === "in_vehicle"` — whenever
+    //    no live driving GPS route is active (`minimapGpsConf < 0.25`)! (57-clip sweep: 5/5 TP, 0/52 FP!)
     // 2) SemSeg `obs.waterFrac >= 0.22` sustained >= 1.5s while NOT in vehicle -> ALWAYS in water even under road bridges!
-    const swimOcrNow = s1 !== "in_vehicle" && detectSwimOcrPrompt(obs);
+    const swimOcrNow = Boolean(
+      detectSwimOcrPrompt(obs) &&
+      (s1 !== "in_vehicle" || (Number(obs.minimapGpsConf) || 0) < 0.25)
+    );
     if (swimOcrNow) {
       foliageFalseWaterCooldownSec = 0;
       rawInWaterHoldSec = 4.0;
@@ -2621,6 +2628,34 @@
           seawallFailSec = Math.max(0, seawallFailSec - dt * 0.5);
         }
       }
+      // v152-pit179 (#1221/#1222 E179 c08 f=720..800 & f=1812..2379 post-climb re-drop cure!):
+      // When Jason has ALREADY climbed up onto dry land/pier (`s1 === "on_foot"`, no swim OCR, `waterFrac < 0.12`,
+      // `divePromptSc < 0.55`, AND dry road/pier asphalt `maxRoad9 >= 0.35` visible ahead!), NEVER stay locked in
+      // `ladder_climb` -> blindly increment `consecutiveFailedLadderClimbs` -> launch `12s seawall_detour` turning
+      // 90° right off the pier back into the dark river!
+      const r9DryClimb = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+      let maxR9DryClimb = 0;
+      if (r9DryClimb) {
+        for (let rci = 0; rci < 9; rci++) {
+          const rvC = Number(r9DryClimb[rci]) || 0;
+          if (rvC > maxR9DryClimb) maxR9DryClimb = rvC;
+        }
+      }
+      const dryPierClimbedNow = Boolean(
+        s1 === "on_foot" &&
+        !detectSwimOcrPrompt(obs) &&
+        (Number(obs.waterFrac) || 0) < 0.12 &&
+        maxR9DryClimb >= 0.35 &&
+        (ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0) < 0.55
+      );
+      if (seawallDetourLeftSec > 0 && dryPierClimbedNow) {
+        seawallDetourLeftSec = 0;
+        seawallDetourAwaySec = 0;
+        globalThis.__SWIM_DETOUR_LEFT_SEC__ = 0;
+        globalThis.__SWIM_DETOUR_AWAY_SEC__ = 0;
+        consecutiveFailedLadderClimbs = 0;
+        globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
+      }
       if (seawallDetourLeftSec > 0) {
         const periodDet = Math.max(0.18, p.strokePulsePeriodSec);
         const strokeTapDet = (strokeClock % periodDet) < (periodDet * 0.45);
@@ -2662,46 +2697,60 @@
       //     immediately launch uninterrupted 12.0s `pos:swim_to_shore_seawall_detour` (2.0s away/pivot + 10.0s parallel
       //     swim with `cross` stroke) EVEN when `minimapGeo.landConf === 0` (washed-out bayfront minimap)!
       if (ladderClimbHoldLeftSec > 0) {
-        ladderClimbHoldLeftSec = Math.max(0, ladderClimbHoldLeftSec - dt);
-        yield {
-          lx: 0,
-          ly: -0.95,
-          rx: 0,
-          ry: 0,
-          r2: 0,
-          l2: 0,
-          buttons: [],
-          stage: "on_foot",
-          tag: "pos:swim_to_shore_ladder_climb",
-        };
-        if (ladderClimbHoldLeftSec <= 0) {
+        if (dryPierClimbedNow && ladderClimbHoldLeftSec <= 2.0) {
+          // Already climbed cleanly onto dry pier/road (`>= 0.5s` step-out completed) -> exit ladder_climb without
+          // incrementing `consecutiveFailedLadderClimbs` or triggering `seawall_detour` off the pier!
+          ladderClimbHoldLeftSec = 0;
           sinceLastClimbSec = 0;
-          consecutiveFailedLadderClimbs++;
-          globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = consecutiveFailedLadderClimbs;
-          if (!jammedAgainstSeawallNow && consecutiveFailedLadderClimbs >= 2) {
-            consecutiveFailedLadderClimbs = 0;
-            globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
-            globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
-            seawallFailSec = 0;
-            committedWallFollowLeftSec = 0;
-            committedTurnLeftSec = 0;
-            climbPulseLeftSec = 0;
-            seawallDetourWaterSign = (mgDetConf >= 0.30 && mgDetWR !== mgDetWL)
-              ? (mgDetWR > mgDetWL ? 1.0 : -1.0)
-              : (uR >= uL ? 1.0 : -1.0);
-            const detPhaseL = Number(globalThis.__SWIM_DETOUR_PHASE__) || 0;
-            seawallDetourParallelSign = (detPhaseL % 2 === 0) ? 1.0 : -1.0;
-            globalThis.__SWIM_DETOUR_PHASE__ = (detPhaseL + 1) % 2;
-            seawallDetourAwaySec = 2.0;
-            seawallDetourLeftSec = 12.0;
-            globalThis.__SWIM_DETOUR_WATER_SIGN__ = seawallDetourWaterSign;
-            globalThis.__SWIM_DETOUR_PARALLEL_SIGN__ = seawallDetourParallelSign;
-            globalThis.__SWIM_DETOUR_AWAY_SEC__ = seawallDetourAwaySec;
-            globalThis.__SWIM_DETOUR_LEFT_SEC__ = seawallDetourLeftSec;
+          consecutiveFailedLadderClimbs = 0;
+          globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
+        } else {
+          ladderClimbHoldLeftSec = Math.max(0, ladderClimbHoldLeftSec - dt);
+          yield {
+            lx: 0,
+            ly: -0.95,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:swim_to_shore_ladder_climb",
+          };
+          if (ladderClimbHoldLeftSec <= 0) {
+            sinceLastClimbSec = 0;
+            if (dryPierClimbedNow) {
+              consecutiveFailedLadderClimbs = 0;
+              globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
+            } else {
+              consecutiveFailedLadderClimbs++;
+              globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = consecutiveFailedLadderClimbs;
+              if (!jammedAgainstSeawallNow && consecutiveFailedLadderClimbs >= 2) {
+                consecutiveFailedLadderClimbs = 0;
+                globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
+                globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
+                seawallFailSec = 0;
+                committedWallFollowLeftSec = 0;
+                committedTurnLeftSec = 0;
+                climbPulseLeftSec = 0;
+                seawallDetourWaterSign = (mgDetConf >= 0.30 && mgDetWR !== mgDetWL)
+                  ? (mgDetWR > mgDetWL ? 1.0 : -1.0)
+                  : (uR >= uL ? 1.0 : -1.0);
+                const detPhaseL = Number(globalThis.__SWIM_DETOUR_PHASE__) || 0;
+                seawallDetourParallelSign = (detPhaseL % 2 === 0) ? 1.0 : -1.0;
+                globalThis.__SWIM_DETOUR_PHASE__ = (detPhaseL + 1) % 2;
+                seawallDetourAwaySec = 2.0;
+                seawallDetourLeftSec = 12.0;
+                globalThis.__SWIM_DETOUR_WATER_SIGN__ = seawallDetourWaterSign;
+                globalThis.__SWIM_DETOUR_PARALLEL_SIGN__ = seawallDetourParallelSign;
+                globalThis.__SWIM_DETOUR_AWAY_SEC__ = seawallDetourAwaySec;
+                globalThis.__SWIM_DETOUR_LEFT_SEC__ = seawallDetourLeftSec;
+              }
+            }
           }
+          elapsed += dt;
+          continue;
         }
-        elapsed += dt;
-        continue;
       }
 
       // Active K6-clean ledge/ladder climb pulse

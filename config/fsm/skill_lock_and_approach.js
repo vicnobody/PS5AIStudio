@@ -785,6 +785,8 @@
     let waterfrontRetreatCount = 0;
     let postSwimInlandElapsed = 0.0;
     let postSwimSprintClock = 0.0;
+    let postSwimNightTurnSign = 0.0;
+    let nightWaterEdgeSign = 0.0;
     let seawallLadderStallSec = 0.0;
     let seawallLadderClimbLeftSec = 0.0;
     let seawallRev180LeftSec = 0.0;
@@ -1178,7 +1180,7 @@
         Number.isFinite(globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) &&
         globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ > 0 &&
         !((Number(obs.qteCls) || 0) === 1 && (Number(obs.vehFrac) || 0) >= 0.08) &&
-        (Number(obs.vehFrac) || 0) < 0.14
+        ((Number(obs.vehFrac) || 0) < 0.14 || (corridor.hasR && corridor.maxRoad9 < 0.10))
       ) {
         const psMgConf = mgPier ? (Number(mgPier.landConf) || 0.0) : 0.0;
         const psWA = mgPier ? (Number(mgPier.waterAhead) || 0.0) : 0.0;
@@ -1209,12 +1211,22 @@
           closeContactStreakSec = 0.0;
           phase = "acquire_target";
           const psSprintTap = (postSwimSprintClock % 0.36) < 0.16;
+          const psWaterFrac = Number(obs.waterFrac) || 0.0;
           const psAheadZeroRoadDropOff = Boolean(
             corridor.hasR &&
             psMaxRoad9 >= 0.35 &&
             psCenterRoadAvg < 0.08 &&
             (Number(corridor.R[4]) || 0) < 0.08 &&
             Math.abs(psLeftRoadMax - psRightRoadMax) >= 0.25
+          );
+          // v152-pit179 (#1221/#1222 E179 c08 f=810..890 & f=1030..1100 nighttime dark river pier re-drop!):
+          // At night `minimapGeo.landConf` drops to `0.00` (dark purple river minimap). NEVER sprint forward
+          // (`ly=-1.0 + cross`) into `waterFrac >= 0.16` OR pitch-black zero-road void (`psMaxRoad9 < 0.15` when
+          // `psMgConf < 0.25`)! Pivot cleanly in place (`ly=0`, constant single-sign `|rx|=0.45`, `buttons=[]`)
+          // until dry inland road lights up ahead!
+          const psNightWaterOrVoidDropOff = Boolean(
+            psWaterFrac >= 0.16 ||
+            (psMgConf < 0.25 && corridor.hasR && psMaxRoad9 < 0.15)
           );
           if (psMgConf >= 0.25 && psWA >= 0.20) {
             const drySidePs = psWL <= psWR ? -1.0 : 1.0;
@@ -1229,6 +1241,7 @@
             };
           } else if (psAheadZeroRoadDropOff) {
             const drySideRoad = psLeftRoadMax >= psRightRoadMax ? -1.0 : 1.0;
+            postSwimNightTurnSign = drySideRoad;
             yield {
               lx: round4(drySideRoad * 0.75),
               ly: 0.0,
@@ -1238,7 +1251,27 @@
               stage: "on_foot",
               tag: "pos:post_swim_inland_sprint",
             };
+          } else if (psNightWaterOrVoidDropOff) {
+            if (postSwimNightTurnSign === 0.0) {
+              if (Math.abs(psLeftRoadMax - psRightRoadMax) >= 0.15) {
+                postSwimNightTurnSign = psLeftRoadMax >= psRightRoadMax ? -1.0 : 1.0;
+              } else {
+                const hLPs = Number(corridor.hood[0]) || 0.5;
+                const hRPs = Number(corridor.hood[2]) || 0.5;
+                postSwimNightTurnSign = hRPs >= hLPs ? 1.0 : -1.0;
+              }
+            }
+            yield {
+              lx: round4(postSwimNightTurnSign * 0.75),
+              ly: 0.0,
+              rx: round4(postSwimNightTurnSign * 0.45),
+              ry: 0, r2: 0, l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:post_swim_inland_sprint",
+            };
           } else {
+            postSwimNightTurnSign = 0.0;
             let psSteer = 0.0;
             if (psMgConf >= 0.25 && Math.abs(psLB) >= 0.15) {
               psSteer = clamp(psLB * 0.85, -0.80, 0.80);
@@ -1291,6 +1324,49 @@
         // Also escape marina docks where water lies directly ahead (`pWA >= 0.30 && pRoad <= 0.18`) with only
         // small distant boat/trailer blobs (`pVehFrac < 0.10`, not docked at a real car!) so Jason steers inland
         // along `landBearing` straight back to the sunlit boulevard instead of flanking yachts/jet-skis!
+        // v152-pit179 (#1221 E179 c06 f=980..1085): When nighttime minimapGeo is blind (`pConf < 0.25`) AND
+        // SemSeg sees open water directly ahead (`waterFrac >= 0.14`) with no real car (`pVehFrac < 0.10`),
+        // immediately drop phantom boat/water targets and pivot cleanly in place away from the dark pier edge!
+        const nightWaterFracNow = Number(obs.waterFrac) || 0.0;
+        const nightWaterEdgeNow = Boolean(
+          pConf < 0.25 &&
+          waterfrontRetreatLeftSec <= 0.0 &&
+          nightWaterFracNow >= 0.14 &&
+          nightWaterFracNow < 0.30 &&
+          pVehFrac < 0.10 &&
+          !(Number(obs.qteCls) === 1 && pVehFrac >= 0.08)
+        );
+        if (nightWaterEdgeNow) {
+          track.locked = false;
+          track.dipStreak = 0;
+          closeContactStreakSec = 0.0;
+          phase = "acquire_target";
+          if (nightWaterEdgeSign === 0.0) {
+            const lRoadNw = Math.max(Number(corridor.R[0]) || 0, Number(corridor.R[1]) || 0, Number(corridor.R[2]) || 0);
+            const rRoadNw = Math.max(Number(corridor.R[6]) || 0, Number(corridor.R[7]) || 0, Number(corridor.R[8]) || 0);
+            if (Math.abs(lRoadNw - rRoadNw) >= 0.15) {
+              nightWaterEdgeSign = lRoadNw >= rRoadNw ? -1.0 : 1.0;
+            } else {
+              nightWaterEdgeSign = (Number(corridor.hood[2]) || 0.5) >= (Number(corridor.hood[0]) || 0.5) ? 1.0 : -1.0;
+            }
+          }
+          yield {
+            lx: round4(nightWaterEdgeSign * 0.75),
+            ly: 0.0,
+            rx: round4(nightWaterEdgeSign * 0.42),
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:night_water_edge_pivot",
+          };
+          const nwDt = stepDt(ctx.obs);
+          totalElapsed += nwDt;
+          continue;
+        } else if (nightWaterFracNow < 0.08) {
+          nightWaterEdgeSign = 0.0;
+        }
         const onMarinaPierNow = Boolean(
           (pConf >= 0.25 && pRoad < 0.08 && pWaterSum >= 0.45) ||
           (pConf >= 0.45 && pWA >= 0.30 && pRoad <= 0.18 && pVehFrac < 0.10 && closeContactStreakSec < 0.04 && Number(obs.qteCls) !== 1)
