@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -2111,6 +2112,110 @@ def _derive_epoch_insights(ep: Dict[str, Any]) -> List[str]:
     return out[:3]
 
 
+VERIFIED_HISTORICAL_SELL_AUDITS: Dict[int, Dict[str, Any]] = {
+    110: {
+        "verifiedSells": 1,
+        "payoutUsd": 2230,
+        "distKm": None,
+        "tier": "legacy_verified",
+        "noteZh": "歷史首賣人工實證 +$2,230（舊版 V1 跑分器漏抓短彈窗，原帳面維持 0）",
+    },
+    149: {
+        "verifiedSells": 1,
+        "payoutUsd": 3340,
+        "distKm": 0.05,
+        "tier": "<1km",
+        "noteZh": "歷史第二賣人工實證 +$3,340（0.05km <1km 短途；舊版 V1 漏抓短彈窗，原帳面維持 0）",
+    },
+}
+
+
+def _compute_rolling5_skill(
+    history_all: List[Dict[str, Any]],
+    enriched_history: List[Dict[str, Any]],
+    live_data: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Compute 5-Epoch Rolling Capability Trend separating driving skill from single-epoch luck."""
+    recent5 = enriched_history[-5:]
+    window_ids = [int(e.get("epochId") or 0) for e in recent5]
+
+    def _is_v2_entry(e: Dict[str, Any]) -> bool:
+        return int(e.get("scoreVersion") or 0) >= 2 or (e.get("Q_drive") is not None and e.get("distClosedKm") is not None)
+
+    v2_recent = [e for e in recent5 if _is_v2_entry(e)]
+    live_cur = (live_data or {}).get("current") if isinstance(live_data, dict) else {}
+    live_cur = live_cur if isinstance(live_cur, dict) else {}
+    live_is_v2 = bool(
+        isinstance(live_data, dict)
+        and (int(live_data.get("scoreVersion") or 0) >= 2 or ("Q_drive" in live_cur and "distClosedKm" in live_cur))
+    )
+
+    def _mean_key(items: List[Dict[str, Any]], key: str, digits: int = 2) -> Optional[float]:
+        vals = [float(x[key]) for x in items if x.get(key) is not None and math.isfinite(float(x[key]))]
+        if not vals:
+            return None
+        return round(sum(vals) / len(vals), digits)
+
+    if v2_recent:
+        source = "rolling5_v2"
+        avg_dist = _mean_key(v2_recent, "distClosedKm", 2)
+        avg_crash = _mean_key(v2_recent, "crashesPerMin", 2)
+        avg_flips = _mean_key(v2_recent, "flipsPerSec", 3)
+        avg_speed = _mean_key(v2_recent, "meanCruiseSpeed", 3)
+        avg_q = _mean_key(v2_recent, "Q_drive", 2)
+    elif live_is_v2:
+        source = "live_v2"
+        avg_dist = round(float(live_cur.get("distClosedKm") or 0.0), 2)
+        avg_crash = round(float(live_cur.get("crashesPerMin") or 0.0), 2)
+        avg_flips = round(float(live_cur.get("flipsPerSec") or 0.0), 3)
+        avg_speed = round(float(live_cur.get("meanCruiseSpeed") or 0.0), 3)
+        avg_q = round(float(live_cur.get("Q_drive") or 1.0), 2)
+    else:
+        source = "pending_v2"
+        avg_dist = None
+        avg_crash = None
+        avg_flips = None
+        avg_speed = None
+        avg_q = None
+
+    sells_over_1km_5 = sum(int(e.get("sellsOver1km") or 0) for e in recent5)
+    sells_short_1km_5 = sum(int(e.get("sellsShort1km") or 0) for e in recent5)
+    verified_sells_5 = 0
+    for e in recent5:
+        raw_s = int(e.get("sells") or 0)
+        aud = e.get("verifiedSellAudit") if isinstance(e.get("verifiedSellAudit"), dict) else None
+        verified_sells_5 += raw_s if raw_s > 0 else int((aud or {}).get("verifiedSells") or 0)
+
+    total_sells_over_1km = sum(int(e.get("sellsOver1km") or 0) for e in history_all)
+    total_verified_sells = 0
+    for e in history_all:
+        eid = int(e.get("epochId") or 0)
+        raw_s = int(e.get("sells") or 0)
+        aud = VERIFIED_HISTORICAL_SELL_AUDITS.get(eid)
+        total_verified_sells += raw_s if raw_s > 0 else int((aud or {}).get("verifiedSells") or 0)
+
+    return {
+        "source": source,
+        "windowCount": len(recent5),
+        "v2Count": len(v2_recent),
+        "windowEpochIds": window_ids,
+        "windowLabel": f"E{window_ids[0]:02d}–E{window_ids[-1]:02d}" if window_ids else "-",
+        "avgDistClosedKm": avg_dist,
+        "avgCrashesPerMin": avg_crash,
+        "avgFlipsPerSec": avg_flips,
+        "avgCruiseSpeed": avg_speed,
+        "avgQDrive": avg_q,
+        "sellsOver1km": sells_over_1km_5,
+        "sellsShort1km": sells_short_1km_5,
+        "verifiedSells5": verified_sells_5,
+        "totalSellsOver1km": total_sells_over_1km,
+        "totalVerifiedSells": total_verified_sells,
+        "avgFinalScore": _mean_key(recent5, "finalScore", 1),
+        "avgUeffPct": _mean_key(recent5, "U_eff_pct", 1),
+        "avgTDeadMin": _mean_key(recent5, "T_dead_min", 2),
+    }
+
+
 def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]) -> Dict[str, Any]:
     now_local = datetime.now().astimezone()
     sec_in_15m = (now_local.minute % 15) * 60 + now_local.second
@@ -2175,12 +2280,18 @@ def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]
             ep_copy["chartFile"] = chart_by_ep[ep_num]
         if ep_num in chart_drive_by_epoch and not ep_copy.get("chartDriveUrl"):
             ep_copy["chartDriveUrl"] = chart_drive_by_epoch[ep_num]
+        if ep_num in VERIFIED_HISTORICAL_SELL_AUDITS and int(ep_copy.get("sells") or 0) == 0:
+            ep_copy["verifiedSellAudit"] = dict(VERIFIED_HISTORICAL_SELL_AUDITS[ep_num])
         ep_copy["insights"] = _derive_epoch_insights(ep_copy)
         enriched_history.append(ep_copy)
 
+    rolling5 = _compute_rolling5_skill(history_list, enriched_history, live_data)
+
     return {
         "ok": True,
+        "scoreboardVersion": 2,
         "serverTime": now_local.strftime("%Y-%m-%d %H:%M:%S"),
+        "rolling5": rolling5,
         "clock": {
             "phase": phase_code,
             "phaseLabel": phase_label,
@@ -9124,6 +9235,16 @@ body{background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSys
 .kpi .lbl{font-size:10.5px;font-weight:800;color:var(--mut);text-transform:uppercase;letter-spacing:.4px;}
 .kpi .val{font-size:22px;font-weight:900;line-height:1.15;}
 .kpi .sub{font-size:10.5px;color:#64748b;}
+.skill-banner{background:linear-gradient(135deg,#0b1930,#111834);border:1px solid #2b4c7e;border-radius:12px;padding:11px 14px;display:flex;flex-direction:column;gap:8px;}
+.skill-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;}
+.skill-tile{background:#071021;border:1px solid #1f3559;border-radius:9px;padding:8px 10px;display:flex;flex-direction:column;gap:2px;}
+.skill-tile .slbl{font-size:10px;font-weight:800;color:#94a3b8;text-transform:uppercase;letter-spacing:.45px;}
+.skill-tile .sval{font-size:20px;font-weight:900;line-height:1.15;color:#e0f2fe;}
+.skill-tile .ssub{font-size:10.5px;color:#64748b;}
+.sell-badge{display:inline-block;padding:1.5px 5px;border-radius:5px;font-size:10px;font-weight:900;margin-left:3px;vertical-align:middle;}
+.sell-badge.long{background:#052e16;border:1px solid #22c55e;color:#86efac;}
+.sell-badge.short{background:#3b2504;border:1px solid #f59e0b;color:#fde68a;}
+.sell-badge.audit{background:#172554;border:1px solid #38bdf8;color:#bae6fd;}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;}
 .card-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;}
 .card-title{font-size:13px;font-weight:900;color:#7dd3fc;}
@@ -9238,15 +9359,32 @@ a.chart-link:hover{text-decoration:underline;}
     </div>
   </div>
 
+  <!-- 5-Epoch Rolling Capability Trend Strip (Scoreboard V2 Skill Separation) -->
+  <div class="skill-banner">
+    <div class="card-hd">
+      <span class="card-title" style="color:#93c5fd;">🧭 5-Epoch Rolling Driving Skill Trend (Scoreboard V2 — True Capability vs Luck)</span>
+      <span class="pill mono" id="r5WindowPill" style="color:#7dd3fc;">Window: --</span>
+    </div>
+    <div class="skill-grid">
+      <div class="skill-tile"><span class="slbl">Avg Δdist Closed</span><span class="sval mono" id="r5Dist" style="color:#22d3ee;">--</span><span class="ssub mono" id="r5DistSub">km / epoch toward shop</span></div>
+      <div class="skill-tile"><span class="slbl">Crashes / Min</span><span class="sval mono" id="r5Crash" style="color:#4ade80;">--</span><span class="ssub mono">audio impact / scrape</span></div>
+      <div class="skill-tile"><span class="slbl">Wobble (Flips/s)</span><span class="sval mono" id="r5Flips" style="color:#38bdf8;">--</span><span class="ssub mono">vehicle ±0.12 steer flips</span></div>
+      <div class="skill-tile"><span class="slbl">Avg Cruise Speed</span><span class="sval mono" id="r5Speed" style="color:#c084fc;">--</span><span class="ssub mono" id="r5SpeedSub">corridor / evade egoSpeed</span></div>
+      <div class="skill-tile"><span class="slbl">&ge;1km Sells (5-Ep)</span><span class="sval mono" id="r5Sells1k" style="color:#facc15;">0</span><span class="ssub mono" id="r5SellsSub">all-time ≥1km: 0 · verified: 0</span></div>
+      <div class="skill-tile"><span class="slbl">Avg Q_drive</span><span class="sval mono" id="r5QDrive" style="color:#4ade80;">--</span><span class="ssub mono" id="r5CtxSub">5-ep Avg S: -- · U_eff: --</span></div>
+    </div>
+  </div>
+
   <!-- Hero KPI Strip -->
   <div class="kpi-grid">
     <div class="kpi"><span class="lbl">Cumulative S(t)</span><span class="val mono" id="kS" style="color:#22c55e;">0.0</span><span class="sub mono" id="kPeak">Peak 0.0</span></div>
     <div class="kpi"><span class="lbl">Momentum dS/dt</span><span class="val mono" id="kDS" style="color:#22d3ee;">+0.00/s</span><span class="sub mono" id="kDSRaw">raw +0.00/s</span></div>
-    <div class="kpi"><span class="lbl">Base Value B(t)</span><span class="val mono" id="kB" style="color:#38bdf8;">0.0</span><span class="sub mono" id="kBSub">Monotonic uncapped</span></div>
+    <div class="kpi"><span class="lbl">Base Value B(t)</span><span class="val mono" id="kB" style="color:#38bdf8;">0.0</span><span class="sub mono" id="kBSub">Δdist 0.00km</span></div>
     <div class="kpi"><span class="lbl">Survival Mult A(t)</span><span class="val mono" id="kA" style="color:#4ade80;">5.00x</span><span class="sub mono" id="kTdead">T_dead 0.00m</span></div>
+    <div class="kpi"><span class="lbl">Quality Q_drive</span><span class="val mono" id="kQDrive" style="color:#38bdf8;">1.00x</span><span class="sub mono" id="kQSub">crash 0.0/m • flip 0.00/s</span></div>
     <div class="kpi"><span class="lbl">Combo M_combo</span><span class="val mono" id="kCombo" style="color:#c084fc;">1.00x</span><span class="sub mono" id="kStreak">streak 0</span></div>
     <div class="kpi"><span class="lbl">Effective Util U_eff</span><span class="val mono" id="kUeff" style="color:#22d3ee;">0.0%</span><span class="sub mono" id="kDrv">drv 0s • gps 0s</span></div>
-    <div class="kpi"><span class="lbl">Cars Sold</span><span class="val mono" id="kSells" style="color:#facc15;">0</span><span class="sub mono" id="kMileSub">Steal 0 • GPS 0</span></div>
+    <div class="kpi"><span class="lbl">Cars Sold</span><span class="val mono" id="kSells" style="color:#facc15;">0</span><span class="sub mono" id="kMileSub">≥1km: 0 • &lt;1km: 0</span></div>
   </div>
 
   <!-- 7-Step Milestone Checklist -->
@@ -9261,7 +9399,7 @@ a.chart-link:hover{text-decoration:underline;}
   <!-- Live SVG Cumulative S(t) Line -->
   <div class="card">
     <div class="card-hd">
-      <span class="card-title">📈 Live 10-Min Cumulative Score Curve S(t) = A(t)·B(t)·M_combo − 400·max(0, T_dead−5)²</span>
+      <span class="card-title">📈 Live 10-Min Cumulative Score V2 Curve S(t) = A(t)·B(t)·M_combo·Q_drive − 400·max(0, T_dead−5)²</span>
       <span class="mono" id="sCurveMeta" style="font-size:11px;color:#94a3b8;">1 Hz live feed</span>
     </div>
     <div class="chart-box">
@@ -9327,11 +9465,11 @@ a.chart-link:hover{text-decoration:underline;}
       <table>
         <thead>
           <tr>
-            <th>Epoch</th><th>Window</th><th>Final S(t)</th><th>Peak S(t)</th><th>B(t)</th><th>T_dead</th><th>A(t)</th><th>U_eff</th><th>Sells</th><th>重點結論 (Insights)</th><th>精選影片 (Featured Clips)</th><th>Chart</th>
+            <th>Epoch</th><th>Window</th><th>Final S(t)</th><th>Peak S(t)</th><th>B(t)</th><th>T_dead</th><th>A(t)</th><th>U_eff</th><th>V2 Quality</th><th>Sells</th><th>重點結論 (Insights)</th><th>精選影片 (Featured Clips)</th><th>Chart</th>
           </tr>
         </thead>
         <tbody class="mono" id="histTbody">
-          <tr><td colspan="12" style="text-align:center;color:#64748b;padding:16px;">No finalized epochs yet — ready for Epoch 1 launch!</td></tr>
+          <tr><td colspan="13" style="text-align:center;color:#64748b;padding:16px;">No finalized epochs yet — ready for Epoch 1 launch!</td></tr>
         </tbody>
       </table>
     </div>
@@ -9648,16 +9786,25 @@ function renderEpochLightbox(){
   const scCol = isLegacy ? '#94a3b8' : (sc >= 0 ? '#4ade80' : '#f87171');
   const td = Number(e.T_dead_min || 0);
   const tdCol = td > 2 ? '#f87171' : (td <= 0.4 ? '#4ade80' : '#facc15');
-  document.getElementById('elbKpis').innerHTML = [
+  const elbKpiList = [
     `<span class="elb-kpi" style="color:${scCol};border-color:${scCol}55;">Final S: ${sc.toFixed(1)}</span>`,
     `<span class="elb-kpi">Peak: ${Number(e.peakScore||0).toFixed(1)}</span>`,
     `<span class="elb-kpi" style="color:#38bdf8;">B: ${Number(e.B||0).toFixed(1)}</span>`,
     `<span class="elb-kpi" style="color:${tdCol};">T_dead: ${td.toFixed(2)}m</span>`,
     `<span class="elb-kpi">A: ${Number(e.A||0).toFixed(2)}x</span>`,
     `<span class="elb-kpi" style="color:#22d3ee;">U_eff: ${Number(e.U_eff_pct||0).toFixed(1)}%</span>`,
-    `<span class="elb-kpi">偷:${e.steals||0} GPS:${e.gpsLocks||0} 逃:${e.survivals||0}</span>`,
-    `<span class="elb-kpi" style="color:#facc15;">SELL: ${e.sells||0}</span>`,
-  ].join('');
+  ];
+  if (e.Q_drive != null){
+    elbKpiList.push(`<span class="elb-kpi" style="color:#4ade80;">Q: ${Number(e.Q_drive).toFixed(2)}x · Δdist ${Number(e.distClosedKm||0).toFixed(2)}km</span>`);
+    elbKpiList.push(`<span class="elb-kpi">crash ${Number(e.crashesPerMin||0).toFixed(1)}/m · flip ${Number(e.flipsPerSec||0).toFixed(2)}/s · spd ${Number(e.meanCruiseSpeed||0).toFixed(2)}</span>`);
+  }
+  elbKpiList.push(`<span class="elb-kpi">偷:${e.steals||0} GPS:${e.gpsLocks||0} 逃:${e.survivals||0}</span>`);
+  const aud = e.verifiedSellAudit;
+  const sellTxt = (e.sells || 0) > 0
+    ? `SELL: ${e.sells} (≥1k:${e.sellsOver1km||0} <1k:${e.sellsShort1km||0})`
+    : (aud ? `SELL: 0 (✓實證 ${aud.verifiedSells} · $${Number(aud.payoutUsd||0).toLocaleString()} ${aud.tier||''})` : 'SELL: 0');
+  elbKpiList.push(`<span class="elb-kpi" style="color:#facc15;">${esc(sellTxt)}</span>`);
+  document.getElementById('elbKpis').innerHTML = elbKpiList.join('');
 
   const localChart = e.chartFile ? `/api/v3/scoreboard/chart/${encodeURIComponent(e.chartFile)}` : '';
   const img = document.getElementById('elbImg');
@@ -9804,6 +9951,58 @@ function renderInsightsCell(insights){
   return '<div class="ins-cell">' + list.map((s, i) => `<span class="ins-pill${i === 0 ? ' first' : ''}">${esc(s)}</span>`).join('') + '</div>';
 }
 
+function renderRolling5(r5){
+  if (!r5) return;
+  const pill = document.getElementById('r5WindowPill');
+  if (pill){
+    const srcLbl = r5.source === 'rolling5_v2' ? `V2 ${r5.v2Count}/5 ep` : (r5.source === 'live_v2' ? 'Live V2 Preview' : 'V2 Ready (E153+)');
+    pill.textContent = `${r5.windowLabel || '--'} · ${srcLbl}`;
+  }
+  const distEl = document.getElementById('r5Dist');
+  if (distEl){
+    distEl.textContent = r5.avgDistClosedKm != null ? `${Number(r5.avgDistClosedKm).toFixed(2)} km` : '待 V2 首輪';
+    distEl.style.color = r5.avgDistClosedKm != null && r5.avgDistClosedKm >= 0.8 ? '#4ade80' : '#22d3ee';
+  }
+  const crEl = document.getElementById('r5Crash');
+  if (crEl){
+    crEl.textContent = r5.avgCrashesPerMin != null ? `${Number(r5.avgCrashesPerMin).toFixed(2)}/m` : '--';
+    crEl.style.color = r5.avgCrashesPerMin == null ? '#64748b' : (r5.avgCrashesPerMin <= 0.5 ? '#4ade80' : (r5.avgCrashesPerMin <= 2.0 ? '#facc15' : '#f87171'));
+  }
+  const flEl = document.getElementById('r5Flips');
+  if (flEl){
+    flEl.textContent = r5.avgFlipsPerSec != null ? `${Number(r5.avgFlipsPerSec).toFixed(3)}/s` : '--';
+    flEl.style.color = r5.avgFlipsPerSec == null ? '#64748b' : (r5.avgFlipsPerSec <= 0.15 ? '#4ade80' : (r5.avgFlipsPerSec <= 0.35 ? '#38bdf8' : '#f87171'));
+  }
+  const spEl = document.getElementById('r5Speed');
+  const spSub = document.getElementById('r5SpeedSub');
+  if (spEl){
+    spEl.textContent = r5.avgCruiseSpeed != null ? Number(r5.avgCruiseSpeed).toFixed(3) : '--';
+    spEl.style.color = r5.avgCruiseSpeed == null ? '#64748b' : (r5.avgCruiseSpeed >= 0.50 ? '#4ade80' : '#c084fc');
+    if (spSub) spSub.textContent = r5.avgCruiseSpeed != null ? `≈ ${Math.round(Number(r5.avgCruiseSpeed) * 115)} km/h cruise` : 'corridor / evade egoSpeed';
+  }
+  const s1kEl = document.getElementById('r5Sells1k');
+  const sSub = document.getElementById('r5SellsSub');
+  if (s1kEl){
+    s1kEl.textContent = String(r5.sellsOver1km || 0);
+    s1kEl.style.color = (r5.sellsOver1km || 0) > 0 ? '#4ade80' : '#facc15';
+  }
+  if (sSub){
+    sSub.textContent = `all ≥1km: ${r5.totalSellsOver1km || 0} · 實證總賣: ${r5.totalVerifiedSells || 0}`;
+  }
+  const qEl = document.getElementById('r5QDrive');
+  const ctxEl = document.getElementById('r5CtxSub');
+  if (qEl){
+    qEl.textContent = r5.avgQDrive != null ? `${Number(r5.avgQDrive).toFixed(2)}x` : '--';
+    qEl.style.color = r5.avgQDrive == null ? '#64748b' : (r5.avgQDrive >= 1.05 ? '#4ade80' : (r5.avgQDrive >= 0.90 ? '#facc15' : '#f87171'));
+  }
+  if (ctxEl){
+    const avgS = r5.avgFinalScore != null ? Number(r5.avgFinalScore).toFixed(0) : '--';
+    const avgU = r5.avgUeffPct != null ? `${Number(r5.avgUeffPct).toFixed(1)}%` : '--';
+    const avgT = r5.avgTDeadMin != null ? `${Number(r5.avgTDeadMin).toFixed(2)}m` : '--';
+    ctxEl.textContent = `5-ep S ${avgS} · U ${avgU} · T_d ${avgT}`;
+  }
+}
+
 function renderHistory(hist, driveRootUrl){
   const asc = (hist || []).slice().sort((a, b) => Number(a.epochId || 0) - Number(b.epochId || 0));
   historyAsc = asc;
@@ -9818,9 +10017,9 @@ function renderHistory(hist, driveRootUrl){
     libEl.href = driveRootUrl;
     libEl.style.display = 'inline';
   }
-  document.getElementById('histSummary').textContent = `${list.length} / 96 completed epochs`;
+  document.getElementById('histSummary').textContent = `${list.length} completed epochs`;
   if (!list.length){
-    document.getElementById('histTbody').innerHTML = '<tr><td colspan="12" style="text-align:center;color:#64748b;padding:16px;">No finalized epochs yet — ready for Epoch 1 launch!</td></tr>';
+    document.getElementById('histTbody').innerHTML = '<tr><td colspan="13" style="text-align:center;color:#64748b;padding:16px;">No finalized epochs yet — ready for Epoch 1 launch!</td></tr>';
     return;
   }
   let insertedDivider = false;
@@ -9830,7 +10029,7 @@ function renderHistory(hist, driveRootUrl){
     let divRow = '';
     if (isLegacy && !insertedDivider && list.some(x => Number(x.epochId || 0) >= 6)){
       insertedDivider = true;
-      divRow = `<tr><td colspan="12" style="text-align:center;background:#081729;color:#38bdf8;font-size:10.5px;font-weight:900;letter-spacing:.4px;border-top:1px dashed #22d3ee;border-bottom:1px dashed #22d3ee;padding:5px 8px;">▲ E06+ Strict Physical-Odometer Anti-Cheat Era (Apples-to-Apples) &nbsp;|&nbsp; ▼ E01–E05 Pre-Odometer Legacy Baseline</td></tr>`;
+      divRow = `<tr><td colspan="13" style="text-align:center;background:#081729;color:#38bdf8;font-size:10.5px;font-weight:900;letter-spacing:.4px;border-top:1px dashed #22d3ee;border-bottom:1px dashed #22d3ee;padding:5px 8px;">▲ E06+ Strict Physical-Odometer Anti-Cheat Era (Apples-to-Apples) &nbsp;|&nbsp; ▼ E01–E05 Pre-Odometer Legacy Baseline</td></tr>`;
     }
     const sc = Number(e.finalScore || 0);
     const scCol = isLegacy ? '#94a3b8' : (sc >= 0 ? '#4ade80' : '#f87171');
@@ -9843,7 +10042,23 @@ function renderHistory(hist, driveRootUrl){
     const insHtml = renderInsightsCell(e.insights);
     const epBadge = isLegacy
       ? `<button type="button" class="ep-open-btn" onclick="openEpochLightbox(${eid})"><b>E${String(eid).padStart(2,'0')}</b> <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:#1e293b;color:#94a3b8;border:1px solid #334155;">LEGACY</span></button>`
-      : `<button type="button" class="ep-open-btn" onclick="openEpochLightbox(${eid})"><b>E${String(eid).padStart(2,'0')}</b></button>`;
+      : `<button type="button" class="ep-open-btn" onclick="openEpochLightbox(${eid})"><b>E${String(eid).padStart(2,'0')}</b>${(Number(e.scoreVersion||1)>=2) ? ' <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:#0c2d48;color:#38bdf8;border:1px solid #0284c7;">V2</span>' : ''}</button>`;
+    const hasV2 = e.Q_drive != null;
+    const v2Cell = hasV2
+      ? `<span title="Q_drive=${Number(e.Q_drive).toFixed(2)}x | Δdist=${Number(e.distClosedKm||0).toFixed(2)}km | crash=${Number(e.crashesPerMin||0).toFixed(1)}/m | flip=${Number(e.flipsPerSec||0).toFixed(2)}/s | spd=${Number(e.meanCruiseSpeed||0).toFixed(2)}" style="color:${Number(e.Q_drive)>=1.0?'#4ade80':'#facc15'};">Q${Number(e.Q_drive).toFixed(2)} · ${Number(e.distClosedKm||0).toFixed(2)}k</span>`
+      : '<span style="color:#475569;">-</span>';
+    const rawSells = Number(e.sells || 0);
+    const aud = e.verifiedSellAudit;
+    let sellCell = `<span style="color:#facc15;font-weight:900;">${rawSells}</span>`;
+    if (rawSells > 0){
+      const tags = [];
+      if ((e.sellsOver1km || 0) > 0) tags.push(`<span class="sell-badge long">≥1km×${e.sellsOver1km}</span>`);
+      if ((e.sellsShort1km || 0) > 0) tags.push(`<span class="sell-badge short">&lt;1km×${e.sellsShort1km}</span>`);
+      sellCell = `<span style="color:#facc15;font-weight:900;">${rawSells}</span>${tags.join('')}`;
+    } else if (aud){
+      const tierStr = aud.tier === '<1km' ? '&lt;1km' : '實證';
+      sellCell = `<span style="color:#94a3b8;">0</span><span class="sell-badge audit" title="${esc(aud.noteZh || '')}">✓${aud.verifiedSells} $${Number(aud.payoutUsd||0).toLocaleString()} ${tierStr}</span>`;
+    }
     return divRow + `<tr style="${isLegacy ? 'opacity:0.74;' : ''}">
       <td>${epBadge}</td>
       <td>${esc(win)}</td>
@@ -9853,7 +10068,8 @@ function renderHistory(hist, driveRootUrl){
       <td style="color:${Number(e.T_dead_min || 0) > 2 ? '#f87171' : '#facc15'};">${Number(e.T_dead_min || 0).toFixed(2)}m</td>
       <td>${Number(e.A || 0).toFixed(2)}x</td>
       <td>${Number(e.U_eff_pct || 0).toFixed(1)}%</td>
-      <td style="color:#facc15;font-weight:900;">${e.sells || 0}</td>
+      <td>${v2Cell}</td>
+      <td>${sellCell}</td>
       <td style="text-align:left;">${insHtml}</td>
       <td style="text-align:left;">${clipsHtml}</td>
       <td>${chartCell}</td>
@@ -9911,14 +10127,27 @@ async function pollScoreboard(){
       document.getElementById('kDS').style.color = dS >= 0 ? '#4ade80' : '#f87171';
       document.getElementById('kDSRaw').textContent = `raw ${Number(cur.dS_raw || 0) >= 0 ? '+' : ''}${Number(cur.dS_raw || 0).toFixed(2)}/s`;
       document.getElementById('kB').textContent = Number(cur.B || 0).toFixed(1);
+      document.getElementById('kBSub').textContent = cur.distClosedKm != null ? `Δdist ${Number(cur.distClosedKm).toFixed(2)}km` : 'Monotonic uncapped';
       document.getElementById('kA').textContent = `${Number(cur.A ?? 5).toFixed(2)}x`;
       document.getElementById('kTdead').textContent = `T_dead ${Number(cur.T_dead_min || 0).toFixed(2)}m`;
+      const qv = Number(cur.Q_drive ?? 1.0);
+      const qEl = document.getElementById('kQDrive');
+      if (qEl){
+        qEl.textContent = `${qv.toFixed(2)}x`;
+        qEl.style.color = qv >= 1.05 ? '#4ade80' : (qv >= 0.90 ? '#38bdf8' : '#f87171');
+      }
+      const qSub = document.getElementById('kQSub');
+      if (qSub){
+        qSub.textContent = cur.crashesPerMin != null ? `crash ${Number(cur.crashesPerMin).toFixed(1)}/m • flip ${Number(cur.flipsPerSec||0).toFixed(2)}/s` : 'V1 neutral 1.00x';
+      }
       document.getElementById('kCombo').textContent = `${Number(cur.M_combo || 1).toFixed(2)}x`;
       document.getElementById('kStreak').textContent = `streak ${cur.cleanStreak || 0}`;
       document.getElementById('kUeff').textContent = `${Number(cur.U_eff_pct || 0).toFixed(1)}%`;
       document.getElementById('kDrv').textContent = `drv ${Number(cur.drivingSec || 0).toFixed(0)}s • gps ${Number(cur.gpsDrivingSec || 0).toFixed(0)}s`;
       document.getElementById('kSells').textContent = String(mc.car_sold || 0);
-      document.getElementById('kMileSub').textContent = `Steal ${mc.car_stolen || 0} • GPS ${mc.waypoint_set || 0} • Surv ${mc.survival_escape || 0}`;
+      document.getElementById('kMileSub').textContent = cur.sellsOver1km != null
+        ? `≥1km: ${cur.sellsOver1km||0} • <1km: ${cur.sellsShort1km||0} • Steal ${mc.car_stolen||0}`
+        : `Steal ${mc.car_stolen || 0} • GPS ${mc.waypoint_set || 0} • Surv ${mc.survival_escape || 0}`;
       document.getElementById('pTopFail').textContent = `Top Failure: ${cur.topFailureCause || 'none'}`;
       document.getElementById('sCurveMeta').textContent = `${(live.series || []).length} pts · updated ${live.updatedAt || '-'}`;
       document.getElementById('dsCurveMeta').textContent = `now ${dS >= 0 ? '+' : ''}${dS.toFixed(2)}/s`;
@@ -9935,6 +10164,7 @@ async function pollScoreboard(){
       renderBreakdown({}, 0);
       renderEvents([]);
     }
+    renderRolling5(d.rolling5 || null);
     renderHistory(d.history || [], d.driveRootUrl || '');
   } catch (_) {}
 }

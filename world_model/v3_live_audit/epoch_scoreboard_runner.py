@@ -390,18 +390,197 @@ class MinimapOdometer:
         return self.feed_jpeg(raw, now_ts=time.monotonic())
 
 
+def _norm_ocr_digits(text: str) -> str:
+    out: List[str] = []
+    for ch in str(text or ""):
+        code = ord(ch)
+        if 0xFF10 <= code <= 0xFF19:
+            out.append(chr(code - 0xFEE0))
+        elif ch == "．":
+            out.append(".")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _parse_hud_distance_km(ocr_lines: List[str]) -> Optional[float]:
+    """Parse GTA VI HUD/Map Pay 'n' Spray distance in kilometers (英里/mi, 公里/km, 英尺/ft, 公尺/m)."""
+    if not ocr_lines:
+        return None
+    price_tokens = ("$", "出售價值", "註冊費", "已元交您", "已付款", "已支付", "要以")
+    for raw in ocr_lines:
+        line = _norm_ocr_digits(str(raw or "")).strip()
+        if not line or any(tok in line for tok in price_tokens):
+            continue
+        low = line.lower()
+        # Miles: 0.68 英里 / 1.12 mi / 0,72 英里
+        m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:英里|miles?|mi\b)", low)
+        if m:
+            try:
+                val = float(m.group(1).replace(",", "."))
+                km = val * 1.60934
+                if 0.005 <= km <= 20.0:
+                    return round(km, 4)
+            except Exception:
+                pass
+        # Kilometers: 1.25 公里 / 1.2 km
+        m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:公里|km\b)", low)
+        if m:
+            try:
+                km = float(m.group(1).replace(",", "."))
+                if 0.005 <= km <= 20.0:
+                    return round(km, 4)
+            except Exception:
+                pass
+        # Feet: 154 英尺 / 1,250 ft
+        m = re.search(r"(\d[\d,]*)\s*(?:英尺|英呎|呎|feet|ft\b)", low)
+        if m:
+            try:
+                ft = float(m.group(1).replace(",", ""))
+                km = ft * 0.0003048
+                if 0.001 <= km <= 3.0:
+                    return round(km, 4)
+            except Exception:
+                pass
+        # Meters: 320 公尺 / 320 米 / 320 m (avoid mi/min)
+        m = re.search(r"(\d[\d,]*)\s*(?:公尺|米|m(?![a-z]))", low)
+        if m:
+            try:
+                meters = float(m.group(1).replace(",", ""))
+                km = meters * 0.001
+                if 0.001 <= km <= 3.0:
+                    return round(km, 4)
+            except Exception:
+                pass
+    return None
+
+
+def _parse_hud_cash_usd(ocr_lines: List[str]) -> Optional[int]:
+    """Parse GTA VI top-right HUD cash balance (e.g. '$89,530' -> 89530), ignoring shop prices & +$ payout toasts."""
+    if not ocr_lines:
+        return None
+    ignore_tokens = (
+        "出售", "註冊", "修復", "修理", "價值", "貨物", "要以",
+        "已元交您", "已付款", "已支付", "已交付", "噴漆", "車牌", "購買",
+    )
+    best: Optional[int] = None
+    for raw in ocr_lines:
+        line = _norm_ocr_digits(str(raw or "")).strip()
+        if not line or "$" not in line:
+            continue
+        if any(tok in line for tok in ignore_tokens):
+            continue
+        # Reject '+$3,340' / '+ $3,340' payout delta lines
+        if re.search(r"\+\s*\$", line):
+            continue
+        for m in re.finditer(r"(?<![+\w])\$\s*([0-9][0-9,]{2,11})(?!\d)", line):
+            try:
+                val = int(m.group(1).replace(",", ""))
+                if 100 <= val <= 999_999_999:
+                    if best is None or val > best:
+                        best = val
+            except Exception:
+                pass
+    return best
+
+
+def _parse_payout_toast_usd(ocr_lines: List[str]) -> Tuple[bool, Optional[int]]:
+    """Detect verified GTA VI Pay 'n' Spray payout toast OCR ('已元交您'/'已付款'/'已支付') + optional USD amount."""
+    if not ocr_lines:
+        return False, None
+    joined = _norm_ocr_digits(" ".join(str(x) for x in ocr_lines))
+    compact = re.sub(r"\s+", "", joined).lower()
+    if any(bad in compact for bad in ("儲存遊戲", "載入遊戲", "savegame", "loadgame")):
+        return False, None
+    toast_tokens = ("已元交您", "已付款", "已支付", "已交付您", "paidyou", "soldfor")
+    if not any(tok in compact for tok in toast_tokens):
+        return False, None
+    payout: Optional[int] = None
+    m = re.search(r"\$\s*([0-9][0-9,]{1,9})", joined)
+    if m:
+        try:
+            payout = int(m.group(1).replace(",", ""))
+        except Exception:
+            payout = None
+    return True, payout
+
+
+def _detect_sell_confirm_modal(ocr_lines: List[str]) -> bool:
+    """Detect GTA VI Pay 'n' Spray 2nd-step sell confirmation modal ('要以 $X 出售嗎？' / '此操作無法復原')."""
+    if not ocr_lines:
+        return False
+    compact = re.sub(r"\s+", "", _norm_ocr_digits(" ".join(str(x) for x in ocr_lines))).lower()
+    if any(bad in compact for bad in ("儲存遊戲", "載入遊戲", "savegame", "loadgame")):
+        return False
+    if "此操作無法復原" in compact:
+        return True
+    if re.search(r"要以.{0,18}出售嗎", compact):
+        return True
+    return False
+
+
+def _compute_q_drive(
+    crashes_per_min: float,
+    flips_per_sec: float,
+    mean_cruise_speed: float,
+    dist_closed_km: float,
+    driving_sec: float,
+) -> float:
+    """Scoreboard V2 driving quality multiplier Q_drive in [0.65, 1.25] (neutral 1.00 if driving < 15s)."""
+    if driving_sec < 15.0:
+        return 1.0
+    cpm = max(0.0, _safe_float(crashes_per_min, 0.0))
+    fps = max(0.0, _safe_float(flips_per_sec, 0.0))
+    spd = max(0.0, _safe_float(mean_cruise_speed, 0.0))
+    dkm = max(0.0, _safe_float(dist_closed_km, 0.0))
+
+    # 1. Crash / scrape cleanliness [-0.22 .. +0.08]
+    if cpm <= 0.5:
+        crash_adj = 0.08
+    elif cpm <= 2.0:
+        crash_adj = 0.08 * (2.0 - cpm) / 1.5
+    else:
+        crash_adj = max(-0.22, -0.06 * (cpm - 2.0))
+
+    # 2. Vehicle-only steering smoothness [-0.15 .. +0.07]
+    if fps <= 0.15:
+        wobble_adj = 0.07
+    elif fps <= 0.35:
+        wobble_adj = 0.07 * (0.35 - fps) / 0.20
+    else:
+        wobble_adj = max(-0.15, -0.35 * (fps - 0.35))
+
+    # 3. Cruise pace [-0.05 .. +0.06]
+    if spd >= 0.55:
+        speed_adj = 0.06
+    elif spd >= 0.30:
+        speed_adj = 0.06 * (spd - 0.30) / 0.25
+    elif spd >= 0.15:
+        speed_adj = -0.05 * (0.30 - spd) / 0.15
+    else:
+        speed_adj = -0.05
+
+    # 4. Real goal-approach progress [0.00 .. +0.04]
+    prog_adj = 0.04 * _clamp(dkm / 1.0, 0.0, 1.0)
+
+    return round(_clamp(1.0 + crash_adj + wobble_adj + speed_adj + prog_adj, 0.65, 1.25), 4)
+
+
 class EpochScoreEngine:
-    """Honest, monotonic base-value B(t) + survival multiplier A(t) + derivative dS/dt engine."""
+    """Honest, monotonic base-value B(t) + survival multiplier A(t) + quality Q_drive + derivative dS/dt engine (Scoreboard V2)."""
 
     def __init__(self, epoch_id: int, duration_sec: int = 600, started_at_iso: Optional[str] = None) -> None:
         self.epoch_id = int(epoch_id)
         self.duration_sec = int(duration_sec)
         self.started_at_iso = started_at_iso or datetime.now().astimezone().isoformat(timespec="seconds")
         self.phase = "RUNNING"
+        self.score_version: int = 2
 
         # Cumulative state
         self.B: float = 0.0
         self.S: float = 0.0
+        self.legacy_S: float = 0.0
+        self.Q_drive: float = 1.0
         self.dS: float = 0.0
         self.dS_raw: float = 0.0
         self.peak_S: float = 0.0
@@ -410,6 +589,30 @@ class EpochScoreEngine:
         self.M_combo: float = 1.0
         self.T_dead_min: float = 0.0
         self.A: float = 5.0
+
+        # Scoreboard V2: Goal-approach distance, driving quality & tiered sells
+        self.dist_closed_km: float = 0.0
+        self._cycle_initial_dist_km: Optional[float] = None
+        self._cycle_best_min_dist_km: Optional[float] = None
+        self._last_accepted_dist_km: Optional[float] = None
+        self._last_accepted_dist_t: float = -999.0
+        self._pending_jump_dist_km: Optional[float] = None
+        self._cycle_has_dist_reading: bool = False
+        self._last_waypoint_dist_km: Optional[float] = None
+        self.sells_over_1km: int = 0
+        self.sells_short_1km: int = 0
+        self.sell_events: List[Dict[str, Any]] = []
+        self._sell_modal_seen_t: float = -999.0
+        self._sell_modal_cross_t: float = -999.0
+        self._pre_sell_cash_usd: Optional[int] = None
+        self._latest_hud_cash_usd: Optional[int] = None
+        self._crash_events: int = 0
+        self._last_crash_t: float = -999.0
+        self._vehicle_active_sec: float = 0.0
+        self._steer_flip_count: int = 0
+        self._prev_steer_sign: int = 0
+        self._cruise_speed_sum: float = 0.0
+        self._cruise_speed_n: int = 0
 
         # Elapsed / productive accounting
         self.elapsed_sec: float = 0.0
@@ -548,11 +751,38 @@ class EpochScoreEngine:
         )
         return True
 
+    def _reset_cycle_distance(self, clear_waypoint_hint: bool = False) -> None:
+        self._cycle_initial_dist_km = None
+        self._cycle_best_min_dist_km = None
+        self._last_accepted_dist_km = None
+        self._last_accepted_dist_t = -999.0
+        self._pending_jump_dist_km = None
+        self._cycle_has_dist_reading = False
+        if clear_waypoint_hint:
+            self._last_waypoint_dist_km = None
+
+    def crashes_per_min(self) -> float:
+        if self._crash_events <= 0:
+            return 0.0
+        denom_min = max(self._vehicle_active_sec / 60.0, 0.5)
+        return round(self._crash_events / denom_min, 2)
+
+    def flips_per_sec(self) -> float:
+        if self._steer_flip_count <= 0 or self.driving_sec < 5.0:
+            return 0.0
+        return round(self._steer_flip_count / self.driving_sec, 3)
+
+    def mean_cruise_speed(self) -> float:
+        if self._cruise_speed_n <= 0:
+            return 0.0
+        return round(self._cruise_speed_sum / self._cruise_speed_n, 3)
+
     def _rearm_cycle_milestones(self, include_waypoint: bool = False) -> None:
         if include_waypoint:
             self._cycle_awarded.clear()
             self._need_fresh_steal_for_waypoint = False
             self._cycle_survival_count = 0
+            self._reset_cycle_distance(clear_waypoint_hint=True)
         else:
             # NEVER re-arm waypoint_set or survival_escape on on-foot walking alone — ONLY after car_sold or a fresh car_stolen!
             if "waypoint_set" in self._cycle_awarded:
@@ -685,8 +915,13 @@ class EpochScoreEngine:
             else (v3_status.get("waypointConfirmed") or v3_status.get("hasMarkedSprayShop") or gps_detected)
         )
         active_intent = str(v3_status.get("activeIntentNode") or "").lower()
-        ocr_sample = " ".join(str(x) for x in (v3_status.get("v3LiveOCRSample") or [])).lower()
+        ocr_lines = [str(x) for x in (v3_status.get("v3LiveOCRSample") or [])]
+        ocr_sample = " ".join(ocr_lines).lower()
         ocr_compact = re.sub(r"\s+", "", ocr_sample)
+        ocr_dist_km = _parse_hud_distance_km(ocr_lines)
+        hud_cash_now = _parse_hud_cash_usd(ocr_lines)
+        payout_toast_hit, payout_toast_usd = _parse_payout_toast_usd(ocr_lines)
+        sell_modal_now = _detect_sell_confirm_modal(ocr_lines)
         route_obj = v3_status.get("route") if isinstance(v3_status.get("route"), dict) else {}
         if not route_obj and isinstance(v3_status.get("minimapNav"), dict):
             nav_route = v3_status["minimapNav"].get("route")
@@ -695,6 +930,9 @@ class EpochScoreEngine:
         dest_in_minimap_now = bool(route_obj.get("destInMinimap"))
         if dest_in_minimap_now:
             self._last_dest_in_minimap_t = t_sec
+        audio_obj = v3_status.get("audio") if isinstance(v3_status.get("audio"), dict) else {}
+        crash_impact = _safe_float(audio_obj.get("crashImpact"), 0.0)
+        scrape_val = _safe_float(audio_obj.get("scrape"), 0.0)
 
         call_stack = [str(x).lower() for x in (fsm.get("activeCallStack") or [])]
         last_tag = str(fsm.get("lastTag") or "").lower()
@@ -706,6 +944,20 @@ class EpochScoreEngine:
         last_action = fsm.get("lastAction") if isinstance(fsm.get("lastAction"), dict) else {}
         act_cont = v3_status.get("actCont") if isinstance(v3_status.get("actCont"), dict) else {}
         r2_val = max(_safe_float(last_action.get("r2"), 0.0), _safe_float(act_cont.get("r2"), 0.0) / 255.0)
+        if "lx" in last_action and last_action.get("lx") is not None:
+            lx_val = _clamp(_safe_float(last_action.get("lx"), 0.0), -1.0, 1.0)
+        elif "lx" in act_cont and act_cont.get("lx") is not None:
+            raw_lx = _safe_float(act_cont.get("lx"), 0.0)
+            lx_val = _clamp(raw_lx / 1000.0 if abs(raw_lx) > 1.5 else raw_lx, -1.0, 1.0)
+        else:
+            lx_val = 0.0
+        buttons_now: set[str] = set()
+        if isinstance(last_action.get("buttons"), list):
+            for b in last_action["buttons"]:
+                buttons_now.add(str(b).strip().lower())
+        if isinstance(act_cont.get("activeKeys"), list):
+            for b in act_cont["activeKeys"]:
+                buttons_now.add(str(b).strip().lower())
         engine_running = bool(
             v3_status.get("engineRunning", False)
             or guard_flags.get("engineRunning", False)
@@ -1235,7 +1487,7 @@ class EpochScoreEngine:
             else:
                 self._onfoot_steal_clear_sec = 0.0
 
-        # ---- 2. Honest Base Value B(t) Continuous Accrual ----
+        # ---- 2. Honest Base Value B(t) Continuous Accrual + Scoreboard V2 Quality & Goal-Approach ----
         # NEVER count dead-wall spinning, burnout-smoke stationary pins, parked-in-traffic fake motion, balcony railing pinning, empty-air steal loops, idle cutscenes, or stalled frames as progress!
         is_dead_tick = dead_cause_this_tick is not None
         odom_drive_ok = (not has_odom) or (float(minimap_diff) >= 1.2)
@@ -1247,13 +1499,118 @@ class EpochScoreEngine:
             and (not ema_clearly_moving)
             and (not minimap_clearly_moving)
         )
+
+        # Capture Pay 'n' Spray branch card distance while selecting waypoint on Pause Map
+        if is_mission_menu and ocr_dist_km is not None:
+            self._last_waypoint_dist_km = ocr_dist_km
+
+        # V2 Driving Quality Sensors: audio crashes/scrapes, vehicle-only ±0.12 steer flips, cruise speed
+        if is_vehicle_latched and (not is_menu_or_map) and (not is_idle_cutscene):
+            self._vehicle_active_sec += dt
+            if (crash_impact >= 0.55 or scrape_val >= 0.45) and (t_sec - self._last_crash_t) >= 4.0:
+                self._crash_events += 1
+                self._last_crash_t = t_sec
+
+        if (
+            is_vehicle_latched
+            and (not is_on_foot)
+            and (not is_menu_or_map)
+            and (not is_idle_cutscene)
+            and (not is_dead_tick)
+            and motion >= 0.5
+            and odom_drive_ok
+            and (not burnout_drive_blocked)
+        ):
+            cur_sign = 1 if lx_val >= 0.12 else (-1 if lx_val <= -0.12 else 0)
+            if cur_sign != 0:
+                if self._prev_steer_sign != 0 and cur_sign != self._prev_steer_sign:
+                    self._steer_flip_count += 1
+                self._prev_steer_sign = cur_sign
+        elif not is_vehicle_latched:
+            # Strictly exclude on-foot sprint from vehicle steering wobble!
+            self._prev_steer_sign = 0
+
+        cruise_mode_tokens = (
+            "corridor_sf_drive",
+            "evade_police_drive",
+            "corridor_drive",
+            "corner_trail_brake",
+            "final_garage_homing",
+        )
+        in_cruise_sf = (
+            is_vehicle_latched
+            and (not is_menu_or_map)
+            and (not is_idle_cutscene)
+            and (not is_dead_tick)
+            and odom_drive_ok
+            and (not burnout_drive_blocked)
+            and any(tok in fsm_stack_joined for tok in cruise_mode_tokens)
+        )
+        if in_cruise_sf and ego_speed > 0.01:
+            self._cruise_speed_sum += ego_speed
+            self._cruise_speed_n += 1
+
+        # V2 True Goal-Approach Progress (distClosedKm): HUD OCR distance primary + destDistNorm minimap fallback
+        cur_dist_km: Optional[float] = None
+        if is_vehicle_latched and gps_detected and (not is_menu_or_map) and (not is_idle_cutscene) and (not is_dead_tick):
+            if ocr_dist_km is not None:
+                cur_dist_km = ocr_dist_km
+            elif dest_in_minimap_now and ("destDistNorm" in route_obj):
+                ddn = _safe_float(route_obj.get("destDistNorm"), 1.0)
+                if 0.0 <= ddn < 0.99:
+                    cand_km = round(ddn * 0.20, 4)
+                    if self._last_accepted_dist_km is None or self._last_accepted_dist_km <= 0.30:
+                        cur_dist_km = cand_km
+
+        accepted_dist_km: Optional[float] = None
+        if cur_dist_km is not None:
+            if self._last_accepted_dist_km is None or (t_sec - self._last_accepted_dist_t) > 15.0:
+                accepted_dist_km = cur_dist_km
+                self._pending_jump_dist_km = None
+            else:
+                dt_dist = max(1.0, t_sec - self._last_accepted_dist_t)
+                max_delta = max(0.15, 0.12 * dt_dist)
+                if abs(cur_dist_km - self._last_accepted_dist_km) <= max_delta:
+                    accepted_dist_km = cur_dist_km
+                    self._pending_jump_dist_km = None
+                elif self._pending_jump_dist_km is not None and abs(cur_dist_km - self._pending_jump_dist_km) <= 0.12:
+                    accepted_dist_km = cur_dist_km
+                    self._pending_jump_dist_km = None
+                else:
+                    self._pending_jump_dist_km = cur_dist_km
+        if accepted_dist_km is not None:
+            self._last_accepted_dist_km = accepted_dist_km
+            self._last_accepted_dist_t = t_sec
+
+        delta_closed_this_tick = 0.0
         if not is_dead_tick and not is_idle_cutscene:
             if is_vehicle_latched and motion >= 0.5 and odom_drive_ok and (not burnout_drive_blocked) and (not is_menu_or_map):
                 drive_gain = 2.0 * _clamp(motion / 3.0, 0.0, 1.5) * dt
                 if gps_detected:
-                    drive_gain += 1.5 * dt
                     self.gps_driving_sec += dt
                     self._cycle_gps_drive_sec += dt
+                    if accepted_dist_km is not None:
+                        self._cycle_has_dist_reading = True
+                        if self._cycle_initial_dist_km is None:
+                            if (
+                                self._last_waypoint_dist_km is not None
+                                and abs(self._last_waypoint_dist_km - accepted_dist_km) <= 0.35
+                            ):
+                                self._cycle_initial_dist_km = max(accepted_dist_km, self._last_waypoint_dist_km)
+                            else:
+                                self._cycle_initial_dist_km = accepted_dist_km
+                            self._cycle_best_min_dist_km = accepted_dist_km
+                        elif self._cycle_best_min_dist_km is None:
+                            self._cycle_best_min_dist_km = accepted_dist_km
+                        elif accepted_dist_km < self._cycle_best_min_dist_km:
+                            delta_closed_this_tick = self._cycle_best_min_dist_km - accepted_dist_km
+                            self._cycle_best_min_dist_km = accepted_dist_km
+                            self.dist_closed_km += delta_closed_this_tick
+                            # True Goal-Approach Reward (+800 B per km genuinely closed; 0 for circling!)
+                            drive_gain += 800.0 * delta_closed_this_tick
+                    elif not self._cycle_has_dist_reading:
+                        # Legacy headless fallback when no distance OCR / route sensor is present
+                        drive_gain += 0.40 * dt
                 self.B += drive_gain
                 self.driving_sec += dt
                 self.productive_sec += dt
@@ -1346,6 +1703,7 @@ class EpochScoreEngine:
             if self._record_milestone("car_stolen", "Steal Car", 150.0, t_sec, detail="in_vehicle>=4s" if not steal_ret else "fsm_steal_ret", cooldown_sec=25.0):
                 self._cycle_awarded.add("car_stolen")
                 self._cycle_survival_count = 0
+                self._reset_cycle_distance(clear_waypoint_hint=True)
                 # Fresh car stolen after an abandoned cycle cleanly re-arms waypoint_set for this new vehicle!
                 if self._need_fresh_steal_for_waypoint:
                     self._cycle_awarded.discard("waypoint_set")
@@ -1402,6 +1760,10 @@ class EpochScoreEngine:
                 self._mark_checklist("gps", t_sec, done=True)
                 self._gps_was_locked = True
                 self._wp_ret_pending_t = -999.0
+                if self._cycle_initial_dist_km is None and self._last_waypoint_dist_km is not None:
+                    self._cycle_initial_dist_km = self._last_waypoint_dist_km
+                    self._cycle_best_min_dist_km = self._last_waypoint_dist_km
+                    self._cycle_has_dist_reading = True
 
         # 3d. Survival SF verified escape (+120): max 2x per vehicle cycle, >=25s cooldown, requires motion >= 1.5 for >= 2.0s!
         # Honest swim_to_shore precondition: NEVER credit dry-land swim_to_shore false triggers (must have been in real water within 25s)!
@@ -1438,19 +1800,38 @@ class EpochScoreEngine:
                 self._last_survival_active_t = -999.0
                 self._surv_fast_motion_sec = 0.0
 
-        # 3e. End-to-end car_sold at Pay 'n' Spray (+3000 * (T_ref / max(T_cycle, 30))^2 + GPS distance bonus, fairly capped)
-        # ZERO-CHEATING IRON LAW: car_sold STRICTLY requires an EXPLICIT FSM `sell_car_menu` return with `reason == "car_sold"`
-        # AND `not gps_detected` (Pay 'n' Spray GPS clears upon sale) AND clean on-foot exit — NEVER fires on
-        # `abandon_stubborn_car`, `main_loop_next_round`, `lock_approach_*`, or legacy `activeIntentNode`!
+        # 3e. Scoreboard V2 Bulletproof Real SELL Detection + >= 1.0 km Distance Tiering
+        # Triggers car_sold (debounced 45s per sale, ZERO false positives on abandon_stubborn_car / pause menus!) on ANY of:
+        #   (a) Verified payout toast OCR (`已元交您` / `已付款` / `已支付`),
+        #   (b) Explicit FSM `sell_car_menu` return (`car_sold` / `sell_confirmed_done`) + clean on-foot exit (`not gps_detected`),
+        #       OR explicit FSM tag (`car_sold` / `sell_confirmed_done`) outside GPS / non-sell tags,
+        #   (c) Confirmed `sellConfirmModal` (`要以.*出售嗎` / `此操作無法復原` + `cross` press) -> clean on-foot exit + HUD Δcash > 0!
         if is_vehicle_latched:
             self._had_vehicle_in_cycle = True
+
+        if sell_modal_now:
+            self._sell_modal_seen_t = t_sec
+            self._sell_menu_confirmed_t = t_sec
+            self._mark_checklist("enter_garage", t_sec, done=True)
+        if (t_sec - self._sell_modal_seen_t) <= 6.0 and ("cross" in buttons_now):
+            self._sell_modal_cross_t = t_sec
+
+        if hud_cash_now is not None:
+            self._latest_hud_cash_usd = hud_cash_now
+            if (
+                (not is_sell_menu_active)
+                and (not sell_modal_now)
+                and (not is_menu_or_map)
+                and ((t_sec - self._sell_modal_cross_t) > 25.0)
+            ):
+                self._pre_sell_cash_usd = hud_cash_now
 
         def _is_explicit_car_sold_return(tr: Dict[str, Any]) -> bool:
             src_who = (str(tr.get("from") or "") + " " + str(tr.get("callee") or "")).lower()
             if "sell_car_menu" not in src_who:
                 return False
             reason = str(tr.get("reason") or "").strip().lower()
-            return reason == "car_sold"
+            return reason in ("car_sold", "sell_confirmed_done", "ok:car_sold")
 
         sell_ret = any(_is_explicit_car_sold_return(tr) for tr in new_returns)
         if sell_ret:
@@ -1462,52 +1843,112 @@ class EpochScoreEngine:
             bad in last_tag
             for bad in ("abandon_stubborn_car", "main_loop_next_round", "lock_approach", "lock_sidestep", "lock_vault")
         )
-        sell_confirmed_exit = (
+        sell_safety_ok = (not is_busted_wasted) and (not is_unintended_pause) and (not is_in_water)
+
+        sell_sig_a = payout_toast_hit and sell_safety_ok
+        sell_sig_b_exit = (
             (t_sec - self._sell_return_confirmed_t) <= 15.0
             and self._had_vehicle_in_cycle
             and is_on_foot
             and (not gps_detected)
             and (not non_sell_tag_block)
-            and (not is_busted_wasted)
-            and (not is_unintended_pause)
-            and (not is_in_water)
+            and sell_safety_ok
         )
-        if sell_confirmed_exit:
+        sell_sig_b_tag = (
+            ("car_sold" in last_tag or "sell_confirmed_done" in last_tag)
+            and (not gps_detected)
+            and (not non_sell_tag_block)
+            and sell_safety_ok
+        )
+        delta_cash_usd = (
+            (self._latest_hud_cash_usd - self._pre_sell_cash_usd)
+            if (self._latest_hud_cash_usd is not None and self._pre_sell_cash_usd is not None)
+            else 0
+        )
+        sell_sig_c = (
+            (t_sec - self._sell_modal_cross_t) <= 25.0
+            and is_on_foot
+            and (not gps_detected)
+            and (not non_sell_tag_block)
+            and sell_safety_ok
+            and (delta_cash_usd > 0)
+        )
+
+        if sell_sig_a or sell_sig_b_exit or sell_sig_b_tag or sell_sig_c:
             sells_before = int(self.milestone_counts.get("car_sold", 0))
             t_cycle = max(t_sec - self._cycle_start_t, 30.0)
-            # Pay 'n' Spray shop cooldown & distance scaling:
-            # Farther shops (2nd..6th) get higher T_ref = 180 + 45*min(sells, 5) + clean GPS distance-drive bonus!
-            t_ref = 180.0 + 45.0 * min(sells_before, 5)
-            speed_mult = (t_ref / max(t_cycle, 30.0)) ** 2
-            dist_bonus = 12.0 * min(self._cycle_gps_drive_sec, 240.0)
-            sell_bonus = min(28000.0, 3000.0 * speed_mult + dist_bonus)
+            steal_dist_km: Optional[float] = self._cycle_initial_dist_km
+            if steal_dist_km is None and self._last_waypoint_dist_km is not None:
+                steal_dist_km = self._last_waypoint_dist_km
+            if steal_dist_km is not None and steal_dist_km >= 1.0:
+                sell_tier = ">=1km"
+                sell_bonus = 10000.0 + min(2000.0, 1000.0 * max(0.0, steal_dist_km - 1.0))
+                sell_label = "CAR SOLD (>=1km)!"
+            else:
+                sell_tier = "<1km"
+                sell_bonus = 3000.0
+                sell_label = "CAR SOLD (<1km)!"
+            sell_source = (
+                "ocr_payout_toast"
+                if sell_sig_a
+                else ("modal_cross_cash_delta" if sell_sig_c else "fsm_car_sold")
+            )
+            payout_usd = payout_toast_usd if payout_toast_usd is not None else (delta_cash_usd if delta_cash_usd > 0 else None)
+            dist_txt = f"{steal_dist_km:.2f}km" if steal_dist_km is not None else "n/a"
+            pay_txt = f" ${payout_usd:,}" if payout_usd is not None else ""
             if self._record_milestone(
                 "car_sold",
-                "CAR SOLD!",
+                sell_label,
                 sell_bonus,
                 t_sec,
-                detail=f"shop#{sells_before + 1} T={t_cycle:.0f}s/ref{t_ref:.0f}s gps={self._cycle_gps_drive_sec:.0f}s (+{sell_bonus:.0f})",
+                detail=f"{sell_tier} {dist_txt} {sell_source}{pay_txt} T={t_cycle:.0f}s (+{sell_bonus:.0f})",
                 cooldown_sec=45.0,
                 increment_combo=True,
             ):
+                if sell_tier == ">=1km":
+                    self.sells_over_1km += 1
+                else:
+                    self.sells_short_1km += 1
+                self.sell_events.append(
+                    {
+                        "t": round(t_sec, 1),
+                        "shopIndex": sells_before + 1,
+                        "stealToSellDistKm": round(steal_dist_km, 3) if steal_dist_km is not None else None,
+                        "tier": sell_tier,
+                        "source": sell_source,
+                        "payoutUsd": payout_usd,
+                        "bonusB": round(sell_bonus, 1),
+                    }
+                )
+                self._mark_checklist("enter_garage", t_sec, done=True)
                 self._mark_checklist("sell", t_sec, done=True)
+                if self._latest_hud_cash_usd is not None:
+                    self._pre_sell_cash_usd = self._latest_hud_cash_usd
                 self._cycle_start_t = t_sec
                 self._cycle_gps_drive_sec = 0.0
                 self._sell_menu_confirmed_t = -999.0
                 self._sell_return_confirmed_t = -999.0
+                self._sell_modal_seen_t = -999.0
+                self._sell_modal_cross_t = -999.0
                 self._had_vehicle_in_cycle = False
                 self._rearm_cycle_milestones(include_waypoint=True)
 
         self._was_in_vehicle = is_vehicle_latched
 
-        # ---- 4. Exact Cumulative Score S(t) & Smoothed Derivative dS/dt ----
+        # ---- 4. Exact V2 Cumulative Score S(t) (with Q_drive + Legacy S) & Smoothed Derivative dS/dt ----
         self.T_dead_min = sum(self.dead_breakdown_sec.values()) / 60.0
         self.A = max(0.0, 5.0 - self.T_dead_min)
         self.M_combo = 1.0 + 0.25 * self.clean_streak
+        cpm_now = self.crashes_per_min()
+        fps_now = self.flips_per_sec()
+        spd_now = self.mean_cruise_speed()
+        self.Q_drive = _compute_q_drive(cpm_now, fps_now, spd_now, self.dist_closed_km, self.driving_sec)
 
         prev_S = self.S
         over_pen = 400.0 * (max(0.0, self.T_dead_min - 5.0) ** 2)
-        new_S = (self.A * self.B * self.M_combo) - over_pen
+        raw_legacy_S = (self.A * self.B * self.M_combo) - over_pen
+        self.legacy_S = raw_legacy_S if math.isfinite(raw_legacy_S) else self.legacy_S
+        new_S = (self.A * self.B * self.M_combo * self.Q_drive) - over_pen
         self.S = new_S if math.isfinite(new_S) else prev_S
 
         if self._tick_count == 1:
@@ -1531,6 +1972,9 @@ class EpochScoreEngine:
         sample = {
             "t": round(t_sec, 1),
             "S": round(self.S, 2),
+            "legacyS": round(self.legacy_S, 2),
+            "Q_drive": round(self.Q_drive, 3),
+            "distClosedKm": round(self.dist_closed_km, 3),
             "dS": round(self.dS, 3),
             "dS_raw": round(self.dS_raw, 3),
             "B": round(self.B, 2),
@@ -1588,7 +2032,8 @@ class EpochScoreEngine:
 
     def to_live_payload(self) -> Dict[str, Any]:
         return {
-            "schemaVersion": 1,
+            "schemaVersion": 2,
+            "scoreVersion": self.score_version,
             "epochId": self.epoch_id,
             "phase": self.phase,
             "startedAt": self.started_at_iso,
@@ -1598,6 +2043,8 @@ class EpochScoreEngine:
             "remainingSec": round(max(0.0, self.duration_sec - self.elapsed_sec), 1),
             "current": {
                 "S": round(self.S, 2),
+                "legacyScore": round(self.legacy_S, 2),
+                "Q_drive": round(self.Q_drive, 3),
                 "dS": round(self.dS, 3),
                 "dS_raw": round(self.dS_raw, 3),
                 "peakS": round(self.peak_S, 2),
@@ -1611,6 +2058,13 @@ class EpochScoreEngine:
                 "drivingSec": round(self.driving_sec, 1),
                 "gpsDrivingSec": round(self.gps_driving_sec, 1),
                 "missionSfSec": round(self.mission_sf_sec, 1),
+                "distClosedKm": round(self.dist_closed_km, 3),
+                "crashesPerMin": self.crashes_per_min(),
+                "crashEvents": int(self._crash_events),
+                "flipsPerSec": self.flips_per_sec(),
+                "meanCruiseSpeed": self.mean_cruise_speed(),
+                "sellsOver1km": int(self.sells_over_1km),
+                "sellsShort1km": int(self.sells_short_1km),
                 "noDispSec": round(self._no_disp_total_sec, 1),
                 "minimapDiff": round(float(self._last_minimap_diff), 3) if self._last_minimap_diff is not None else None,
                 "midrunPatches": int(self.midrun_patches),
@@ -1619,6 +2073,7 @@ class EpochScoreEngine:
             },
             "deadBreakdownSec": {k: round(v, 1) for k, v in self.dead_breakdown_sec.items()},
             "milestoneCounts": dict(self.milestone_counts),
+            "sellEvents": list(self.sell_events),
             "checklist": [self.checklist[k] for k, _ in CHECKLIST_STAGES],
             "milestones": self.milestones[-80:],
             "clips": self.clips[-20:],
@@ -1628,11 +2083,14 @@ class EpochScoreEngine:
 
     def to_history_entry(self, chart_path: Optional[Path] = None) -> Dict[str, Any]:
         return {
+            "scoreVersion": self.score_version,
             "epochId": self.epoch_id,
             "startedAt": self.started_at_iso,
             "endedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
             "durationSec": round(self.elapsed_sec, 1),
             "finalScore": round(self.S, 2),
+            "legacyScore": round(self.legacy_S, 2),
+            "Q_drive": round(self.Q_drive, 3),
             "peakScore": round(self.peak_S, 2),
             "minScore": round(self.min_S, 2),
             "B": round(self.B, 2),
@@ -1640,7 +2098,14 @@ class EpochScoreEngine:
             "A": round(self.A, 3),
             "M_combo": round(self.M_combo, 2),
             "U_eff_pct": self.u_eff_pct(),
+            "distClosedKm": round(self.dist_closed_km, 3),
+            "crashesPerMin": self.crashes_per_min(),
+            "flipsPerSec": self.flips_per_sec(),
+            "meanCruiseSpeed": self.mean_cruise_speed(),
             "sells": int(self.milestone_counts.get("car_sold", 0)),
+            "sellsOver1km": int(self.sells_over_1km),
+            "sellsShort1km": int(self.sells_short_1km),
+            "sellEvents": list(self.sell_events),
             "steals": int(self.milestone_counts.get("car_stolen", 0)),
             "gpsLocks": int(self.milestone_counts.get("waypoint_set", 0)),
             "survivals": int(self.milestone_counts.get("survival_escape", 0)),
@@ -1825,14 +2290,26 @@ def render_epoch_chart_png(
     PURPLE = (192, 132, 252, 255)
 
     # Header card
+    is_v2_payload = int(live_payload.get("scoreVersion") or (2 if "Q_drive" in cur else 1)) >= 2
     draw.rounded_rectangle((28, 20, W - 28, 140), radius=14, fill=BG_CARD, outline=BORDER, width=2)
-    draw.text((52, 34), f"PS5 AI STUDIO  |  15-MIN EPOCH SCOREBOARD  —  EPOCH #{epoch_id:02d}", fill=TXT_MAIN, font=f_title)
+    draw.text(
+        (52, 32),
+        f"PS5 AI STUDIO  |  EPOCH SCOREBOARD {'V2 ' if is_v2_payload else ''}— #{epoch_id:02d}",
+        fill=TXT_MAIN,
+        font=f_title,
+    )
     draw.text(
         (52, 74),
-        f"Started: {started_at}   •   Elapsed: {live_payload.get('elapsedSec', 0)}s / {int(dur_sec)}s   •   Top Failure: {cur.get('topFailureCause', 'none')}",
+        f"Started: {started_at}   •   Elapsed: {live_payload.get('elapsedSec', 0)}s / {int(dur_sec)}s",
         fill=TXT_DIM,
         font=f_sub,
     )
+    sub_line2 = (
+        f"Q_drive: {_safe_float(cur.get('Q_drive'), 1.0):.2f}x   •   Δdist: {_safe_float(cur.get('distClosedKm'), 0.0):.2f} km   •   Top Failure: {str(cur.get('topFailureCause', 'none'))[:28]}"
+        if is_v2_payload
+        else f"Top Failure: {str(cur.get('topFailureCause', 'none'))[:42]}"
+    )
+    draw.text((52, 102), sub_line2, fill=TXT_DIM, font=f_sub)
 
     # KPI pills on right of header
     def _fmt_rate(v: float) -> str:
@@ -1851,7 +2328,13 @@ def render_epoch_chart_png(
         ("BASE B(t)", _fmt_score(_safe_float(cur.get("B"))), CYAN),
         ("T_dead", f"{_safe_float(cur.get('T_dead_min')):.2f}m", AMBER if _safe_float(cur.get("T_dead_min")) < 3 else RED),
         ("MULT A(t)", f"{_safe_float(cur.get('A')):.2f}x", GREEN if _safe_float(cur.get("A")) >= 3 else AMBER),
-        ("COMBO", f"{_safe_float(cur.get('M_combo')):.2f}x", PURPLE),
+        (
+            "Q_DRIVE" if is_v2_payload else "COMBO",
+            f"{_safe_float(cur.get('Q_drive'), 1.0):.2f}x" if is_v2_payload else f"{_safe_float(cur.get('M_combo')):.2f}x",
+            (GREEN if _safe_float(cur.get("Q_drive"), 1.0) >= 1.05 else (AMBER if _safe_float(cur.get("Q_drive"), 1.0) >= 0.90 else RED))
+            if is_v2_payload
+            else PURPLE,
+        ),
         ("U_eff", f"{_safe_float(cur.get('U_eff_pct')):.1f}%", CYAN),
     ]
     kx = 980
@@ -1864,7 +2347,12 @@ def render_epoch_chart_png(
     # ---- PANEL 1: Cumulative Score S(t) Curve ----
     p1 = (28, 158, W - 28, 560)
     draw.rounded_rectangle(p1, radius=14, fill=BG_CARD, outline=BORDER, width=2)
-    draw.text((50, 172), "PANEL 1  •  10-MIN CUMULATIVE SCORE  S(t) = A(t) · B(t) · M_combo - 400 · max(0, T_dead - 5)^2", fill=CYAN, font=f_sec)
+    p1_formula = (
+        "PANEL 1  •  10-MIN V2 SCORE  S(t) = A(t) · B(t) · M_combo · Q_drive - 400 · max(0, T_dead - 5)^2"
+        if is_v2_payload
+        else "PANEL 1  •  10-MIN CUMULATIVE SCORE  S(t) = A(t) · B(t) · M_combo - 400 · max(0, T_dead - 5)^2"
+    )
+    draw.text((50, 172), p1_formula, fill=CYAN, font=f_sec)
 
     # Legend top-right of panel 1
     leg_items = [
@@ -2079,12 +2567,30 @@ def render_epoch_chart_png(
     # Panel 3B: Honest Breakdown Table
     draw.text((1000, 896), "PANEL 3B  •  HONEST EPOCH BREAKDOWN", fill=PURPLE, font=f_sec)
     mc = live_payload.get("milestoneCounts") or {}
+    sells_ge1 = _safe_int(cur.get("sellsOver1km"), 0)
+    sells_lt1 = _safe_int(cur.get("sellsShort1km"), 0)
+    sell_summary = (
+        f"SELL:{mc.get('car_sold',0)} (>=1k:{sells_ge1} <1k:{sells_lt1})"
+        if is_v2_payload
+        else f"SELL:{mc.get('car_sold',0)}"
+    )
     rows = [
         ("Base Value B(t)", f"{_safe_float(cur.get('B')):,.1f} pts", CYAN),
         ("Survival Mult A(t)", f"{_safe_float(cur.get('A')):.2f}x  (T_dead={_safe_float(cur.get('T_dead_min')):.2f}m)", GREEN if _safe_float(cur.get("A")) >= 3 else RED),
-        ("Combo M_combo", f"{_safe_float(cur.get('M_combo')):.2f}x  (streak={int(cur.get('cleanStreak', 0))})", PURPLE),
+        (
+            "Combo & Q_drive" if is_v2_payload else "Combo M_combo",
+            f"M={_safe_float(cur.get('M_combo')):.2f}x  Q={_safe_float(cur.get('Q_drive'), 1.0):.2f}x  Δdist={_safe_float(cur.get('distClosedKm'), 0.0):.2f}km"
+            if is_v2_payload
+            else f"{_safe_float(cur.get('M_combo')):.2f}x  (streak={int(cur.get('cleanStreak', 0))})",
+            PURPLE,
+        ),
+        (
+            "V2 Skill Quality",
+            f"crash={_safe_float(cur.get('crashesPerMin'), 0.0):.1f}/m  flip={_safe_float(cur.get('flipsPerSec'), 0.0):.2f}/s  spd={_safe_float(cur.get('meanCruiseSpeed'), 0.0):.2f}",
+            GREEN if _safe_float(cur.get("Q_drive"), 1.0) >= 1.0 else AMBER,
+        ),
         ("Effective Util U_eff", f"{_safe_float(cur.get('U_eff_pct')):.1f}%  (drv={_safe_float(cur.get('drivingSec')):.0f}s, gps={_safe_float(cur.get('gpsDrivingSec')):.0f}s)", CYAN),
-        ("Milestones", f"Steal:{mc.get('car_stolen',0)}  Ign:{mc.get('ignite_or_seat',0)}  GPS:{mc.get('waypoint_set',0)}  Surv:{mc.get('survival_escape',0)}  SELL:{mc.get('car_sold',0)}", AMBER),
+        ("Milestones", f"Stl:{mc.get('car_stolen',0)} Ign:{mc.get('ignite_or_seat',0)} GPS:{mc.get('waypoint_set',0)} Srv:{mc.get('survival_escape',0)} {sell_summary}", AMBER),
         ("T_dead: Busted/Wasted", f"{_safe_float(dead_bd.get('busted_wasted')):.1f}s", RED if _safe_float(dead_bd.get("busted_wasted")) > 0 else TXT_DIM),
         ("T_dead: Wall/Pillar Pin", f"{_safe_float(dead_bd.get('wall_pin')):.1f}s", RED if _safe_float(dead_bd.get("wall_pin")) > 0 else TXT_DIM),
         ("T_dead: Stationary Stall", f"{_safe_float(dead_bd.get('stationary_stall')):.1f}s", AMBER if _safe_float(dead_bd.get("stationary_stall")) > 0 else TXT_DIM),
@@ -2092,12 +2598,15 @@ def render_epoch_chart_png(
         ("Clips Recorded", f"{len(live_payload.get('clips') or [])} bounded 0%-HUD chunks", TXT_MAIN),
         ("Top Failure Cause", f"{cur.get('topFailureCause', 'none')}", RED if "none" not in str(cur.get("topFailureCause", "")) else GREEN),
     ]
-    ry = 938
+    if not is_v2_payload:
+        rows = [r for r in rows if r[0] != "V2 Skill Quality"]
+    ry = 934
+    r_step = 29 if len(rows) >= 12 else 31
     for k_lbl, v_txt, v_col in rows:
-        draw.line((1000, ry + 29, W - 48, ry + 29), fill=(26, 38, 62, 220), width=1)
-        draw.text((1004, ry + 4), k_lbl, fill=TXT_DIM, font=f_tbl)
-        draw.text((1280, ry + 4), v_txt[:42], fill=v_col, font=f_tbl_b)
-        ry += 31
+        draw.line((1000, ry + r_step - 2, W - 48, ry + r_step - 2), fill=(26, 38, 62, 220), width=1)
+        draw.text((1004, ry + 3), k_lbl, fill=TXT_DIM, font=f_tbl)
+        draw.text((1268, ry + 3), v_txt[:46], fill=v_col, font=f_tbl_b)
+        ry += r_step
 
     img.save(output_path, format="PNG", optimize=True)
     return output_path
@@ -2973,16 +3482,17 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     reconn_evts = [m for m in eng9.milestones if m.get("kind") == "env_reconnect"]
     assert len(reconn_evts) == 1 and reconn_evts[0]["label"] == "RECONN" and reconn_evts[0]["deltaB"] == 0.0 and eng9.M_combo == 1.0
 
-    # Hour #4 Audit: Pay 'n' Spray multi-shop cooldown distance scaling (T_ref = 180 + 45*min(sells,5) + clean GPS drive bonus)
+    # Hour #4 + Scoreboard V2 Audit: Distance-Tiered Pay 'n' Spray Sells (<1.0 km = +3,000 vs >=1.0 km = +10,000+)
     eng10 = EpochScoreEngine(epoch_id=10, duration_sec=600, started_at_iso="2026-12-25T22:00:00+08:00")
     sc10 = 1000
     tr10: List[Dict[str, Any]] = []
-    # Shop #1: 180s cycle (40s clean GPS drive -> sell)
+    # Shop #1 (short hop 0.45 mi = 0.72 km < 1.0 km -> +3,000 pts, sellsShort1km=1)
     for sec in range(1, 181):
         sc10 += 60
         if sec <= 176:
+            ocr_d1 = [f"{max(0.02, 0.45 - 0.01 * max(0, sec - 136)):.2f} 英里"] if sec > 136 else []
             eng10.step(
-                {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.0, "engineRunning": True, "gpsDetected": sec > 136},
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.0, "engineRunning": True, "gpsDetected": sec > 136, "v3LiveOCRSample": ocr_d1},
                 {"ok": True, "active": True, "stepCount": sc10, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr10)},
                 dt_sec=1.0, minimap_diff=4.5,
             )
@@ -3000,12 +3510,13 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
                 {"ok": True, "active": True, "stepCount": sc10, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell", "recentTransitions": list(tr10)},
                 dt_sec=1.0, minimap_diff=1.5,
             )
-    # Shop #2 (farther shop!): 225s cycle (120s clean GPS drive -> sell) MUST earn strictly higher sell deltaB + M_combo == 1.50!
+    # Shop #2 (farther shop 0.85 mi = 1.37 km >= 1.0 km -> >= +10,000 pts, sellsOver1km=1, M_combo == 1.50!)
     for sec in range(181, 406):
         sc10 += 60
         if sec <= 401:
+            ocr_d2 = [f"{max(0.02, 0.85 - 0.007 * max(0, sec - 281)):.2f} 英里"] if sec > 281 else []
             eng10.step(
-                {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.0, "engineRunning": True, "gpsDetected": sec > 281},
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.0, "engineRunning": True, "gpsDetected": sec > 281, "v3LiveOCRSample": ocr_d2},
                 {"ok": True, "active": True, "stepCount": sc10, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr10)},
                 dt_sec=1.0, minimap_diff=4.5,
             )
@@ -3025,7 +3536,9 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
             )
     sells10 = [m for m in eng10.milestones if m.get("kind") == "car_sold"]
     assert len(sells10) == 2 and eng10.M_combo == 1.50, f"Expected 2 sells & M_combo=1.50: {sells10}, combo={eng10.M_combo}"
-    assert sells10[1]["deltaB"] > sells10[0]["deltaB"], f"Farther Shop #2 clean GPS drive must earn > Shop #1: {sells10}"
+    assert sells10[0]["deltaB"] == 3000.0 and eng10.sells_short_1km == 1, f"Short <1km sell must earn 3000: {sells10[0]}"
+    assert sells10[1]["deltaB"] >= 10000.0 and eng10.sells_over_1km == 1, f"Long >=1km sell must earn >=10000: {sells10[1]}"
+    assert sells10[1]["deltaB"] > sells10[0]["deltaB"], f"Farther Shop #2 >=1km must earn > Shop #1 <1km: {sells10}"
 
     # Pit Stop 16 Zero-Cheating Regression Audit (12/12):
     # abandon_stubborn_car -> main_loop_next_round -> lock_approach_flank (even with legacy activeIntentNode="sell_car_menu" or non-car_sold menu_exited) MUST award 0 sells!
@@ -3147,7 +3660,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
             },
             dt_sec=1.0, minimap_diff=4.8,
         )
-    assert (eng14.driving_sec - drv_before_escape14) == 8.0 and eng14.B > b_before_escape14 + 20.0, f"Clean escape (rawDiff=6.5) must resume honest driving B: drv={eng14.driving_sec - drv_before_escape14}, dB={eng14.B - b_before_escape14}"
+    assert (eng14.driving_sec - drv_before_escape14) == 8.0 and eng14.B > b_before_escape14 + 15.0, f"Clean escape (rawDiff=6.5) must resume honest driving B: drv={eng14.driving_sec - drv_before_escape14}, dB={eng14.B - b_before_escape14}"
     assert eng14.dead_breakdown_sec["wall_pin"] == wall_before_escape14, f"Clean escape must stop wall_pin T_dead: {eng14.dead_breakdown_sec}"
 
     # Pit Stop 38 30fps-in-54Hz Duplicate-Frame Driving Immunity Audit (16/16):
@@ -3444,10 +3957,135 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         odom_b.feed_jpeg(real_busted_p.read_bytes(), now_ts=14.0)
         assert odom_b.last_banner_event == "busted_banner", f"Real E122 c06 落網 frame must detect busted_banner, got {odom_b.last_banner_event}"
 
+    # Scoreboard V2 Comprehensive Audit (22/22):
+    # (a) Payout toast OCR (`已元交您` / `已付款` / `已支付`) -> verified sell (even without sell_car_menu return!)
+    for idx_p, toast_line in enumerate(["給點顏色噴漆店 已元交您 $3,340", "已付款 $2,100", "已支付 $1,850"]):
+        eng_v2a = EpochScoreEngine(epoch_id=153 + idx_p, duration_sec=60, started_at_iso="2026-12-27T09:00:00+08:00")
+        eng_v2a.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 2.5, "gpsDetected": True, "v3LiveOCRSample": ["0.75 英里"]},
+            {"ok": True, "active": True, "stepCount": 60, "activeCallStack": ["main_loop", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+            dt_sec=1.0, minimap_diff=4.0,
+        )
+        eng_v2a.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.0, "gpsDetected": False, "v3LiveOCRSample": [toast_line]},
+            {"ok": True, "active": True, "stepCount": 120, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell_foot"},
+            dt_sec=1.0, minimap_diff=1.5,
+        )
+        assert eng_v2a.milestone_counts["car_sold"] == 1 and eng_v2a.sells_over_1km == 1, f"Payout toast {toast_line!r} must trigger >=1km sell: {eng_v2a.sell_events}"
+
+    # (b) Explicit FSM tag `pos:sell_confirmed_done` -> verified sell!
+    eng_v2b = EpochScoreEngine(epoch_id=156, duration_sec=60, started_at_iso="2026-12-27T09:00:00+08:00")
+    eng_v2b.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 2.0, "gpsDetected": True, "v3LiveOCRSample": ["156 英尺"]},
+        {"ok": True, "active": True, "stepCount": 60, "activeCallStack": ["main_loop", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+        dt_sec=1.0, minimap_diff=3.5,
+    )
+    eng_v2b.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.0, "gpsDetected": False},
+        {"ok": True, "active": True, "stepCount": 120, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:sell_confirmed_done"},
+        dt_sec=1.0, minimap_diff=1.5,
+    )
+    assert eng_v2b.milestone_counts["car_sold"] == 1 and eng_v2b.sells_short_1km == 1 and eng_v2b.sell_events[0]["tier"] == "<1km"
+
+    # (c) Confirmed `sellConfirmModal` (`要以$3,340 出售嗎？ | 此操作無法復原。` + `cross`) -> exit on_foot + HUD Δcash > 0!
+    eng_v2c = EpochScoreEngine(epoch_id=157, duration_sec=60, started_at_iso="2026-12-27T09:00:00+08:00")
+    # Pre-sell cash $89,530 while driving 0.72 mi (1.16 km >= 1.0 km)
+    eng_v2c.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 2.6, "gpsDetected": True, "v3LiveOCRSample": ["$89,530", "0.72 英里"]},
+        {"ok": True, "active": True, "stepCount": 60, "activeCallStack": ["main_loop", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+        dt_sec=1.0, minimap_diff=4.0,
+    )
+    # 2nd-step modal + cross press
+    eng_v2c.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 0.0, "gpsDetected": False, "v3LiveOCRSample": ["給點顏色噴漆店 - 市中心", "要以$3,340 出售嗎？", "此操作無法復原。", "是", "否◎"]},
+        {"ok": True, "active": True, "stepCount": 120, "activeCallStack": ["main_loop", "sell_car_menu"], "lastTag": "pos:sell_menu_confirm", "lastAction": {"buttons": ["cross"], "lx": 0.0, "r2": 0.0}},
+        dt_sec=1.0, minimap_diff=0.0,
+    )
+    # Exit on_foot with unchanged cash ($89,530 -> Δcash == 0) MUST NOT fire!
+    eng_v2c.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.0, "gpsDetected": False, "v3LiveOCRSample": ["$89,530"]},
+        {"ok": True, "active": True, "stepCount": 180, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell_foot"},
+        dt_sec=1.0, minimap_diff=1.5,
+    )
+    assert eng_v2c.milestone_counts["car_sold"] == 0, "Modal+cross without Δcash>0 must NOT fire Signal C"
+    # Cash ticks up to $92,870 (Δcash = +$3,340 > 0) -> FIRES verified >=1km sell!
+    eng_v2c.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.0, "gpsDetected": False, "v3LiveOCRSample": ["$92,870"]},
+        {"ok": True, "active": True, "stepCount": 240, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell_foot"},
+        dt_sec=1.0, minimap_diff=1.5,
+    )
+    assert eng_v2c.milestone_counts["car_sold"] == 1 and eng_v2c.sells_over_1km == 1 and eng_v2c.sell_events[0]["payoutUsd"] == 3340
+
+    # (d) True Goal-Approach `distClosedKm` (Anti-Looping + OCR Glitch Rejection)
+    eng_v2d = EpochScoreEngine(epoch_id=158, duration_sec=60, started_at_iso="2026-12-27T09:00:00+08:00")
+    # Drive 1.20 km -> 0.50 km in 0.10 km steps (exact 0.70 km closed -> +560 B goal-approach bonus!)
+    for i, d_km in enumerate([1.20, 1.10, 1.00, 0.90, 0.80, 0.70, 0.60, 0.50]):
+        eng_v2d.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 3.0, "egoSpeed": 0.58, "gpsDetected": True, "v3LiveOCRSample": [f"{d_km:.2f} 公里"]},
+            {"ok": True, "active": True, "stepCount": (i + 1) * 60, "activeCallStack": ["main_loop", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "lastAction": {"lx": 0.05, "r2": 0.65}},
+            dt_sec=1.0, minimap_diff=5.0,
+        )
+    assert abs(eng_v2d.dist_closed_km - 0.70) < 0.01, f"Expected 0.70km closed, got {eng_v2d.dist_closed_km}"
+    b_at_closest = eng_v2d.B
+    # Inject single-tick OCR glitch (15.0 km) + idle loop driving 0.55 -> 0.70 -> 0.60 -> 0.55 km -> 0.00 km added & 0 flat GPS bonus!
+    for j, d_txt in enumerate(["15.0 公里", "0.58 公里", "0.66 公里", "0.60 公里", "0.55 公里"]):
+        eng_v2d.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 3.0, "egoSpeed": 0.58, "gpsDetected": True, "v3LiveOCRSample": [d_txt]},
+            {"ok": True, "active": True, "stepCount": (10 + j) * 60, "activeCallStack": ["main_loop", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "lastAction": {"lx": 0.05, "r2": 0.65}},
+            dt_sec=1.0, minimap_diff=5.0,
+        )
+    assert abs(eng_v2d.dist_closed_km - 0.70) < 0.01, f"Looping & OCR spike must NOT increase distClosedKm: {eng_v2d.dist_closed_km}"
+    # Each loop tick earns ONLY base driving (2.0 * 1.0 = 2.0/s) and ZERO flat GPS bonus -> 5 ticks == exact +10.0 B!
+    assert abs((eng_v2d.B - b_at_closest) - 10.0) < 0.5, f"Looping must earn 0 flat GPS bonus (expected ~10.0 B base, got {eng_v2d.B - b_at_closest:.2f})"
+
+    # (e) Driving Quality Q_drive: Clean Smooth Fast vs Crashy Wobbly Slow + On-Foot Sprint Flip Exclusion!
+    eng_clean = EpochScoreEngine(epoch_id=159, duration_sec=60, started_at_iso="2026-12-27T09:00:00+08:00")
+    eng_sloppy = EpochScoreEngine(epoch_id=160, duration_sec=60, started_at_iso="2026-12-27T09:00:00+08:00")
+    # 10s violent on-foot sprint lx flips (±0.9) on eng_clean MUST yield 0.000 vehicle flipsPerSec!
+    for s in range(1, 11):
+        eng_clean.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 2.0, "egoSpeed": 0.0},
+            {"ok": True, "active": True, "stepCount": s * 60, "activeCallStack": ["main_loop", "lock_and_approach_target"], "lastTag": "pos:evade_police_sprint", "lastAction": {"lx": 0.9 if (s % 2 == 0) else -0.9, "r2": 0.0}},
+            dt_sec=1.0, minimap_diff=2.0,
+        )
+    assert eng_clean.flips_per_sec() == 0.0, f"On-foot sprint must NEVER count as vehicle flipsPerSec: {eng_clean.flips_per_sec()}"
+    for s in range(11, 36):
+        d_km = max(0.05, 1.30 - 0.05 * (s - 11))
+        eng_clean.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 3.5, "egoSpeed": 0.62, "gpsDetected": True, "audio": {"crashImpact": 0.05, "scrape": 0.0}, "v3LiveOCRSample": [f"{d_km:.2f} 公里"]},
+            {"ok": True, "active": True, "stepCount": s * 60, "activeCallStack": ["main_loop", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "lastAction": {"lx": 0.05, "r2": 0.68}},
+            dt_sec=1.0, minimap_diff=6.0,
+        )
+        eng_sloppy.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 1.2, "egoSpeed": 0.14, "gpsDetected": True, "audio": {"crashImpact": 0.85 if (s % 5 == 0) else 0.1, "scrape": 0.60 if (s % 5 == 2) else 0.0}, "v3LiveOCRSample": ["1.20 公里"]},
+            {"ok": True, "active": True, "stepCount": s * 60, "activeCallStack": ["main_loop", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "lastAction": {"lx": 0.55 if (s % 2 == 0) else -0.55, "r2": 0.35}},
+            dt_sec=1.0, minimap_diff=2.0,
+        )
+    assert eng_clean.Q_drive >= 1.20 and eng_clean.flips_per_sec() == 0.0 and eng_clean.crashes_per_min() == 0.0, f"Clean fast smooth drive expected Q_drive>=1.20: Q={eng_clean.Q_drive}"
+    assert eng_sloppy.Q_drive <= 0.72 and eng_sloppy.crashes_per_min() >= 6.0 and eng_sloppy.flips_per_sec() >= 0.8, f"Crashy wobbly slow drive expected Q_drive<=0.72: Q={eng_sloppy.Q_drive} cpm={eng_sloppy.crashes_per_min()} fps={eng_sloppy.flips_per_sec()}"
+    assert eng_clean.S > eng_clean.legacy_S and eng_sloppy.S < eng_sloppy.legacy_S, "Q_drive must uplift clean score & penalize sloppy score vs legacyScore"
+
+    # (f) Real E149 c04 telemetry modal check (when present on disk)
+    e149_tel = Path("/tmp/e149_c04_tel.jsonl")
+    if e149_tel.exists():
+        modal_hits = 0
+        dist_hits = 0
+        with e149_tel.open("r", encoding="utf-8") as fh:
+            for idx_l, ln in enumerate(fh):
+                if idx_l % 10 != 0:
+                    continue
+                row = json.loads(ln)
+                ocrs = row.get("v3LiveOCRSample") or []
+                if _detect_sell_confirm_modal(ocrs):
+                    modal_hits += 1
+                if _parse_hud_distance_km(ocrs) is not None:
+                    dist_hits += 1
+        assert modal_hits >= 50 and dist_hits >= 20, f"Real E149 c04 replay expected >=50 modal & >=20 dist hits: modal={modal_hits}, dist={dist_hits}"
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
-    assert reparsed["epochId"] == 1
+    assert reparsed["epochId"] == 1 and reparsed["scoreVersion"] == 2
 
     # Render PNG chart and verify magic bytes + dimensions
     fake_hist = [
@@ -3462,9 +4100,9 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] 60s synthetic epoch OK | B={payload['current']['B']:.1f} | "
-        f"S={payload['current']['S']:.1f} | dS={payload['current']['dS']:+.2f}/s | "
-        f"T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (22/22 audits OK) | B={payload['current']['B']:.1f} | "
+        f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
+        f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
     )
     return 0
