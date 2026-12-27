@@ -21264,6 +21264,170 @@ test("Pit Stop 192 (#1315 v164-pit192 — 4/4 `U.S. NATIONAL MAIL SERVICE` / `�
   assert.equal(sedanCls.unsellableCommercial, false, "Sellable sedan/van MUST NOT be blacklisted!");
 });
 
+test("Pit Stop 193 (#1322/#1323 v165-pit193 — 1/3 E-Scooter Minimap-Frozen `triangle` Dismount in `railing_trap_escaped` (`E193 c01..c04`)): (a) riding an e-scooter (`s1='on_foot', mot=3.5 >= 1.2, mm=0.2 < 0.6, uC=0.68, vehFrac=0.06`) fires K6-clean `triangle` `pos:escape_flipped_car_tri` BEFORE `canDryStreetVault`/`railing_uturn_escape`, (b) seawall pier (`wL=0.5, wR=0.5`) NEVER emits `triangle`, (c) actively walking pedestrian (`mm=3.5`) skips `triangle`!", () => {
+  // (a) E-scooter mounted with handlebar motion=3.5, mm=0.2, open uC=0.68, passing traffic vehFrac=0.06
+  const hScoot = createHost({ matcher: () => 0.0 });
+  hScoot.sandbox.registerSkill("lock_and_approach_target", function* () {
+    return { ok: false, reason: "railing_trap_escaped", stats: { elapsedSec: 4.0 } };
+  });
+  hScoot.start("steal_and_sell_car", {
+    continuous: false,
+    useLockAndApproachSkill: true,
+    maxSearchAttempts: 2,
+    autoMarkPayNSpray: false,
+  });
+  let firstTriIdx = -1;
+  let firstVaultIdx = -1;
+  for (let i = 0; i < 60; i++) {
+    const r = hScoot.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false,
+      motion: 3.5, minimapDiff: 0.20, vehFrac: 0.06,
+      upperHoodLCR: [0.65, 0.68, 0.66],
+      corridorDepth9: [0.6, 0.65, 0.7, 0.7, 0.68, 0.7, 0.7, 0.65, 0.6],
+      corridorRoad9: [0.1, 0.2, 0.3, 0.4, 0.5, 0.4, 0.3, 0.2, 0.1],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:escape_flipped_car_tri" && firstTriIdx < 0) {
+      firstTriIdx = i;
+      assert.equal(r.action.stage, "door_prompt_triangle");
+      assert.deepEqual(Array.from(r.action.buttons), ["triangle"]);
+    }
+    if (r.action.tag === "pos:dry_street_guardrail_vault" && firstVaultIdx < 0) firstVaultIdx = i;
+  }
+  assert.ok(firstTriIdx >= 0, "e-scooter with mot=3.5 & mm=0.2 MUST fire K6-clean triangle pos:escape_flipped_car_tri!");
+  assert.ok(firstVaultIdx < 0 || firstTriIdx < firstVaultIdx, `triangle dismount (${firstTriIdx}) MUST precede cross vault (${firstVaultIdx})!`);
+
+  // (b) Negative control: seawall pier (`wL=0.5, wR=0.5`) NEVER emits triangle!
+  const hPier = createHost({ matcher: () => 0.0 });
+  hPier.sandbox.registerSkill("lock_and_approach_target", function* () {
+    return { ok: false, reason: "railing_trap_escaped", stats: { elapsedSec: 4.0 } };
+  });
+  hPier.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, maxSearchAttempts: 1, autoMarkPayNSpray: false });
+  let sawTriPier = false;
+  for (let i = 0; i < 40; i++) {
+    const r = hPier.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false,
+      motion: 3.0, minimapDiff: 0.10, vehFrac: 0.0,
+      upperHoodLCR: [0.7, 0.7, 0.7],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.50, waterRight: 0.50, landConf: 0.90, landBearing: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if ((r.action.buttons || []).includes("triangle")) sawTriPier = true;
+  }
+  assert.equal(sawTriPier, false, "seawall pier (wL=0.5, wR=0.5) MUST NEVER emit triangle!");
+
+  // (c) Negative control: actively walking pedestrian (`mm=3.5, mot=3.5`) skips triangle!
+  const hWalk = createHost({ matcher: () => 0.0 });
+  hWalk.sandbox.registerSkill("lock_and_approach_target", function* () {
+    return { ok: false, reason: "railing_trap_escaped", stats: { elapsedSec: 4.0 } };
+  });
+  hWalk.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, maxSearchAttempts: 1, autoMarkPayNSpray: false });
+  let sawTriWalk = false;
+  for (let i = 0; i < 45; i++) {
+    const r = hWalk.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false,
+      motion: 3.5, minimapDiff: 3.5, vehFrac: 0.0,
+      upperHoodLCR: [0.7, 0.7, 0.7],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:escape_flipped_car_tri") sawTriWalk = true;
+  }
+  assert.equal(sawTriWalk, false, "actively walking pedestrian (mm=3.5) MUST NOT emit pos:escape_flipped_car_tri!");
+});
+
+test("Pit Stop 193 (#1322/#1323 v165-pit193 — 2/3 `courtyard_exit_sprint` `scooterFrozenMmSec >= 5.0s` `triangle` Dismount (`E193 c02/c03`)): (a) `courtyard_exit_sprint` with `mm=0.15, mot=2.8, uC=0.65` fires K6-clean `pos:escape_flipped_car_tri` at 5.0s, (b) moving pedestrian (`mm=2.5`) emits ZERO `triangle` taps!", () => {
+  // (a) Frozen e-scooter in courtyard_exit_sprint (`mm=0.15, mot=2.8` handlebar rock, `uC=0.65`)
+  const hCs = createHost({ matcher: () => 0.0 });
+  hCs.sandbox.registerSkill("lock_and_approach_target", function* () {
+    return { ok: false, reason: "acquire_timeout", stats: { elapsedSec: 50.0 } };
+  });
+  hCs.start("steal_and_sell_car", {
+    continuous: false,
+    useLockAndApproachSkill: true,
+    maxSearchAttempts: 2,
+    courtyardEscapeAfterSec: 45.0,
+    courtyardEscapeSprintSec: 8.0,
+    autoMarkPayNSpray: false,
+  });
+  let sawCsTri = false;
+  let sawCsSprint = false;
+  for (let i = 0; i < 120; i++) {
+    const r = hCs.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false,
+      motion: 2.8, rawFrameDiff: 2.5, minimapDiff: 0.15, vehFrac: 0.01,
+      upperHoodLCR: [0.65, 0.65, 0.65],
+      corridorDepth9: [0.65, 0.68, 0.70, 0.72, 0.75, 0.72, 0.70, 0.68, 0.65],
+      corridorRoad9: [0.2, 0.3, 0.4, 0.5, 0.5, 0.5, 0.4, 0.3, 0.2],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:courtyard_exit_sprint") sawCsSprint = true;
+    if (sawCsSprint && r.action.tag === "pos:escape_flipped_car_tri") {
+      sawCsTri = true;
+      assert.equal(r.action.stage, "door_prompt_triangle");
+      break;
+    }
+  }
+  assert.ok(sawCsSprint && sawCsTri, "courtyard_exit_sprint with mm=0.15 & mot=2.8 >= 5.0s MUST fire K6-clean pos:escape_flipped_car_tri!");
+
+  // (b) Moving pedestrian in courtyard_exit_sprint (`mm=2.5`) -> ZERO triangle taps!
+  const hCsMove = createHost({ matcher: () => 0.0 });
+  hCsMove.sandbox.registerSkill("lock_and_approach_target", function* () {
+    return { ok: false, reason: "acquire_timeout", stats: { elapsedSec: 50.0 } };
+  });
+  hCsMove.start("steal_and_sell_car", {
+    continuous: false,
+    useLockAndApproachSkill: true,
+    maxSearchAttempts: 2,
+    courtyardEscapeAfterSec: 45.0,
+    courtyardEscapeSprintSec: 7.0,
+    autoMarkPayNSpray: false,
+  });
+  let sawMoveTri = false;
+  let sawMoveSprint = false;
+  for (let i = 0; i < 110; i++) {
+    const r = hCsMove.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false,
+      motion: 3.5, rawFrameDiff: 3.0, minimapDiff: 2.5, vehFrac: 0.01,
+      upperHoodLCR: [0.65, 0.65, 0.65],
+      corridorDepth9: [0.65, 0.68, 0.70, 0.72, 0.75, 0.72, 0.70, 0.68, 0.65],
+      corridorRoad9: [0.2, 0.3, 0.4, 0.5, 0.5, 0.5, 0.4, 0.3, 0.2],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:courtyard_exit_sprint") sawMoveSprint = true;
+    if (sawMoveSprint && r.action.tag === "pos:escape_flipped_car_tri") sawMoveTri = true;
+  }
+  assert.ok(sawMoveSprint && !sawMoveTri, "moving pedestrian (mm=2.5) in courtyard_exit_sprint MUST NOT emit triangle!");
+});
+
+test("Pit Stop 193 (#1322/#1323 v165-pit193 — 3/3 Hostile Driver OCR (`司機`/`同機`/`計程車`) & E-Scooter Banner Filter (`旭浮-E`/`翩-E`/`LOMBIKE`) Protecting `威皮 夕浮` & Sedans): (a) `挑釁 | 同機`, `警告 | 司機`, `警告 O | 台 計程車` trigger `detectHostileNpcCombatOcr` while bare `計程車`/`司機` or Pause Menu stays false, (b) `旭浮-E`/`翩-E`/`LOMBIKE` fail sellability while `$3,495` `威皮 夕浮` & `Maibatsu Penumbra` remain 100% sellable!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  // (a) Hostile driver OCR
+  assert.equal(C.detectHostileNpcCombatOcr(makeObs({ v3LiveOCRSample: ["挑釁", "同機"] })), true);
+  assert.equal(C.detectHostileNpcCombatOcr(makeObs({ v3LiveOCRSample: ["警告", "司機"] })), true);
+  assert.equal(C.detectHostileNpcCombatOcr(makeObs({ v3LiveOCRSample: ["警告 O", "台 計程車"] })), true);
+  assert.equal(C.detectHostileNpcCombatOcr(makeObs({ v3LiveOCRSample: ["計程車", "司機", "給點顏色噴漆店"] })), false, "bare driver/taxi without alert verb MUST be false!");
+  assert.equal(C.detectHostileNpcCombatOcr(makeObs({ v3LiveOCRSample: ["警告", "司機", "儲存遊戲"] })), false, "Pause menu MUST stay excluded!");
+
+  // (b) E-scooter banners (`detectBicycleOcr` + `inspectEgoVehicleClass`) vs sellable vans/sedans
+  for (const ocr of [["旭浮-E", "LOMBIKE"], ["翩-E"], ["電動滑板車"]]) {
+    const oSc = makeObs({ s1: "in_vehicle", v3LiveOCRSample: ocr, traffic: { egoCarVisible: true, egoCarCoverage: 0.30 } });
+    assert.equal(C.detectBicycleOcr(oSc), true, `E-scooter OCR ${JSON.stringify(ocr)} MUST trigger detectBicycleOcr!`);
+    const cls = C.inspectEgoVehicleClass(oSc);
+    assert.equal(cls.unsellableCommercial, true, `E-scooter OCR ${JSON.stringify(ocr)} MUST be unsellableCommercial!`);
+  }
+  const sellVan = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ["威皮 夕浮", "CORKED WINES"], traffic: { egoCarVisible: true, egoCarCoverage: 0.45 } }));
+  assert.equal(sellVan.unsellableCommercial, false, "$3,495 威皮 夕浮 MUST remain 100% sellable!");
+  assert.equal(C.detectBicycleOcr(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ["威皮 夕浮", "CORKED WINES"] })), false, "$3,495 威皮 夕浮 MUST NOT trigger detectBicycleOcr!");
+  const penumbra = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ["Maibatsu Penumbra", "麥霸子 半影使者"], traffic: { egoCarVisible: true, egoCarCoverage: 0.42 } }));
+  assert.equal(penumbra.unsellableCommercial, false, "Maibatsu Penumbra MUST remain 100% sellable!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

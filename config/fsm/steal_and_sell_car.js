@@ -3289,6 +3289,8 @@
               courtyardBreakouts++;
               const tieSign = (courtyardBreakouts % 2 === 1) ? 1.0 : -1.0;
               let cs = 0;
+              let scooterFrozenMmSec = 0;
+              let scooterTriFiredInCs = false;
               while (cs < courtyardEscapeSprintSec && ctx.obs && ctx.obs.s1 === "on_foot") {
                 const vfNow = Number((ctx.obs && ctx.obs.vehFrac) || 0);
                 if (vfNow >= 0.08 || findVehicleDetection(ctx.obs)) break;
@@ -3371,18 +3373,48 @@
                 cs += csDt;
                 // v143-pit168 (#1160/#1162 E168 c04 f=1224..1547): Detect seated-under-tree-canopy frozen body
                 // during `courtyard_exit_sprint` (`rfd<0.25 && mot<0.45 && mmd<0.25 && flw<0.018 && uC>=0.32`)!
+                // v165-pit193 (#1322 E193 c01..c04 purple LOMBIKE e-scooter 3-min stall): Also track parallel
+                // `scooterFrozenMmSec` (`mm < 0.35 && uC >= 0.45 && !onLadderCs && !waterfront`), immune to
+                // handlebar/pedestrian `mot >= 1.2`, firing 1 K6-clean `triangle` dismount tap at `>= 5.0s`!
                 const csObsNow = ctx.obs || {};
+                const csHasMm = csObsNow.minimapDiff !== undefined && csObsNow.minimapDiff !== null && Number.isFinite(Number(csObsNow.minimapDiff));
+                const csMm = csHasMm ? Number(csObsNow.minimapDiff) : 99;
+                const csUC = Number(hoodC[1]);
+                const vetoTriOnWaterfrontCs = Boolean(
+                  mgCs && (Number(mgCs.waterLeft) || 0) >= 0.40 && (Number(mgCs.waterRight) || 0) >= 0.40
+                );
+                if (csHasMm && csMm >= 1.2) {
+                  scooterFrozenMmSec = 0;
+                } else if (!onLadderCs && !vetoTriOnWaterfrontCs && csHasMm && csMm < 0.35 && csUC >= 0.45) {
+                  scooterFrozenMmSec += csDt;
+                  if (!scooterTriFiredInCs && (scooterFrozenMmSec + 1e-6) >= 5.0) {
+                    scooterTriFiredInCs = true;
+                    scooterFrozenMmSec = 0;
+                    let sft = 0;
+                    while (sft < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
+                      const sfdt = stepDt(ctx.obs);
+                      sft += sfdt;
+                      cs += sfdt;
+                    }
+                    let sfw = 0;
+                    while (sfw < 1.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:escape_flipped_car_wait" };
+                      const sfwdt = stepDt(ctx.obs);
+                      sfw += sfwdt;
+                      cs += sfwdt;
+                    }
+                    continue;
+                  }
+                }
                 const csCalm = !onLadderCs && Math.abs(sprRx) <= 0.20 && Math.abs(sprLy) >= 0.35;
                 if (csCalm) {
                   if (!Number.isFinite(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__)) globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
-                  const csHasMm = csObsNow.minimapDiff !== undefined && csObsNow.minimapDiff !== null && Number.isFinite(Number(csObsNow.minimapDiff));
                   const csHasRfd = csObsNow.rawFrameDiff !== undefined && csObsNow.rawFrameDiff !== null && Number.isFinite(Number(csObsNow.rawFrameDiff));
                   const csHasFlow = csObsNow.flowMagMean !== undefined && csObsNow.flowMagMean !== null && Number.isFinite(Number(csObsNow.flowMagMean));
-                  const csMm = csHasMm ? Number(csObsNow.minimapDiff) : 99;
                   const csRfd = csHasRfd ? Number(csObsNow.rawFrameDiff) : 99;
                   const csFlow = csHasFlow ? Number(csObsNow.flowMagMean) : 0;
                   const csMot = Number(csObsNow.motionEma !== undefined && csObsNow.motionEma !== null ? csObsNow.motionEma : csObsNow.motion) || 0;
-                  const csUC = Number(hoodC[1]);
                   if ((csHasMm && csMm >= 1.2) || (csHasRfd && csRfd >= 1.2 && csMot >= 1.8) || (csHasFlow && csFlow >= 0.028)) {
                     globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
                   } else if (csHasMm && csMm < 0.25 && csHasRfd && csRfd < 0.25 && csMot < 0.45 && (!csHasFlow || csFlow < 0.018) && csUC >= 0.32) {
@@ -3636,6 +3668,42 @@
                         }
                       }
                     }
+                    // v165-pit193 (#1322 E193 c01..c04 purple LOMBIKE e-scooter 3-min trap):
+                    // Riding an electric scooter / bicycle reads `s1="on_foot"` with `motion >= 1.2` (handlebar/camera rock!)
+                    // while `minimapDiff < 0.6` (or `< 0.8` on `railingUturnCount >= 2`) & open `uC >= 0.45` — `ly`/`cross`
+                    // NEVER dismount; ONLY K6-clean `triangle` dismounts! Fire `pos:escape_flipped_car_tri` + settle
+                    // BEFORE `canDryStreetVault` / `railing_uturn_escape` (strictly preserving seawall ladder veto!).
+                    const mgTri2 = (obsV.minimapGeo && typeof obsV.minimapGeo === "object") ? obsV.minimapGeo : null;
+                    const vetoTriOnWaterfront2 = Boolean(
+                      obsV.s1 === "on_foot" && mgTri2 &&
+                      (Number(mgTri2.waterLeft) || 0) >= 0.40 && (Number(mgTri2.waterRight) || 0) >= 0.40
+                    );
+                    const hasMmV = obsV.minimapDiff !== undefined && obsV.minimapDiff !== null && Number.isFinite(Number(obsV.minimapDiff));
+                    const mmV = hasMmV ? Number(obsV.minimapDiff) : 99.0;
+                    const uCV = (Array.isArray(obsV.upperHoodLCR) && obsV.upperHoodLCR.length >= 2 && Number.isFinite(Number(obsV.upperHoodLCR[1])))
+                      ? Number(obsV.upperHoodLCR[1])
+                      : 0.85;
+                    const mmZeroMountedScooter = Boolean(
+                      !inWaterV &&
+                      !vetoTriOnWaterfront2 &&
+                      hasMmV &&
+                      uCV >= 0.45 &&
+                      (mmV < 0.6 || (railingUturnCount >= 2 && mmV < 0.8))
+                    );
+                    let didTriDismountV = false;
+                    if (mmZeroMountedScooter) {
+                      didTriDismountV = true;
+                      let ftSc = 0;
+                      while (ftSc < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
+                        ftSc += stepDt(ctx.obs);
+                      }
+                      let fwSc = 0;
+                      while (fwSc < 1.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:escape_flipped_car_wait" };
+                        fwSc += stepDt(ctx.obs);
+                      }
+                    }
                     const canDryStreetVault = Boolean(
                       railingUturnCount >= 2 &&
                       !inWaterV &&
@@ -3664,11 +3732,6 @@
                     } else {
                       // Timeout >= 2 (or railing_trap_escaped): if completely motionless (< 1.2) and NOT on a seawall ladder/pier
                       // (`wL >= 0.40 && wR >= 0.40`, Pit Stop 125 #996), first tap K6-clean `triangle` to crawl out of a flipped car!
-                      const mgTri2 = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
-                      const vetoTriOnWaterfront2 = Boolean(
-                        ctx.obs && ctx.obs.s1 === "on_foot" && mgTri2 &&
-                        (Number(mgTri2.waterLeft) || 0) >= 0.40 && (Number(mgTri2.waterRight) || 0) >= 0.40
-                      );
                       if (vetoTriOnWaterfront2 && (Number(mgTri2.waterAhead) || 0) <= 0.05 && (Number(mgTri2.landConf) || 0) >= 0.80 && Math.abs(Number(mgTri2.landBearing) || 0) <= 0.35) {
                         let lt2 = 0;
                         while (lt2 < 4.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
@@ -3676,7 +3739,7 @@
                           lt2 += stepDt(ctx.obs);
                         }
                       } else {
-                        if (!vetoTriOnWaterfront2 && Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
+                        if (!didTriDismountV && !vetoTriOnWaterfront2 && Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
                           let ft2 = 0;
                           while (ft2 < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
                             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
