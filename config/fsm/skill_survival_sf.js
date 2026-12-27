@@ -2544,6 +2544,10 @@
     let swimWallPinSec = 0;
     let swimMmStuckSec = 0;
     let swimStillBlockedSec = 0;
+    // v182-canal-swim-nodoughnut-and-neon-ev-cure (#1542 E212 c10..c18 12.5m night-canal doughnut spin!):
+    // Cap continuous extra frontWallClose turning at 2.0s before forcing 4.0s straight parallel seawall glide (`rx=0, ly=-0.90`).
+    let wallTurnContinuousSec = 0;
+    let forcedParallelSwimLeftSec = 0;
     let seawallSweepPhase = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
     let seawallFailSec = 0;
     let seawallDetourLeftSec = Number(globalThis.__SWIM_DETOUR_LEFT_SEC__) || 0;
@@ -2788,17 +2792,32 @@
       const pillarCenterSwim = Number(obs.pillarCenterProx) || 0;
       const hasMmDiffSwim = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
       const mmDiffSwim = hasMmDiffSwim ? Number(obs.minimapDiff) : 99.0;
+      const mgDetPre = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+      const mgDetWA = mgDetPre ? (Number(mgDetPre.waterAhead) || 0.0) : 1.0;
+      const mgDetWL = mgDetPre ? (Number(mgDetPre.waterLeft) || 0.0) : 0.0;
+      const mgDetWR = mgDetPre ? (Number(mgDetPre.waterRight) || 0.0) : 0.0;
+      const mgDetConf = mgDetPre ? (Number(mgDetPre.landConf) || 0.0) : 0.0;
+      const mgDetLB = (mgDetPre && Number.isFinite(Number(mgDetPre.landBearing))) ? Number(mgDetPre.landBearing) : 0.0;
+      const mgDetRA = mgDetPre ? (Number(mgDetPre.roadAhead) || 0.0) : 0.0;
+      // v182 (#1542 E212 c10..c18 12.5m night-canal doughnut spin cure!):
+      // When high-confidence `minimapGeo` confirms wide-open water straight ahead (`waterAhead >= 0.70, landConf >= 0.30`)
+      // AND depth/pillar sensors confirm no wall ahead (`uC >= 0.45 && pillarCenterSwim < 0.72`), normal slow swimming
+      // (`mmd=1.0..2.4`) MUST NEVER trigger `mmSeawallPin` -> `frontWallClose` -> doughnut spinning!
+      // Also NEVER accumulate `swimMmStuckSec` during an active `committedTurnLeftSec > 0` turn (which naturally slows mmd)!
+      const openWaterAheadConfirmed = Boolean(
+        mgDetPre && mgDetConf >= 0.30 && mgDetWA >= 0.70 && uC >= 0.45 && pillarCenterSwim < 0.72
+      );
       // Pit Stop 64 (#754 Epoch 64 c04 barnacle bridge pilings `mmD = 2.26..2.41` during 2★ police minimap flash):
       // Raise seawall minimapDiff pin ceiling to `< 2.5` for `>= 2.0s` (with gentle decay below 4.0) so bumping
       // pilings with a flashing minimap reliably enters the 90° parallel camera-turn escape!
-      if (hasMmDiffSwim) {
+      if (hasMmDiffSwim && !openWaterAheadConfirmed && committedTurnLeftSec <= 0) {
         if (mmDiffSwim < 2.5) swimMmStuckSec += dt;
         else if (mmDiffSwim >= 4.0) swimMmStuckSec = 0;
         else swimMmStuckSec = Math.max(0, swimMmStuckSec - dt * 0.35);
       } else {
         swimMmStuckSec = 0;
       }
-      const mmSeawallPin = hasMmDiffSwim && (swimMmStuckSec + 1e-6) >= 2.0;
+      const mmSeawallPin = hasMmDiffSwim && !openWaterAheadConfirmed && (swimMmStuckSec + 1e-6) >= 2.0;
       // NOTE: Do NOT use D[4] here — Jason's own swimming head/back dips D[4] to 0.22..0.25 in open water!
       const frontWallClose = (uC < 0.35) || (pillarCenterSwim >= 0.72) || mmSeawallPin;
       sinceLastClimbSec += dt;
@@ -2808,13 +2827,6 @@
       // When jammed in water >18s against an un-climbable vertical concrete seawall (`minimapGeo.waterAhead < 0.12 && landConf >= 0.75`)
       // with `climbsAttempted >= 2` or `wallFollow` failing >16s, STOP pushing head-first into `landBearing`!
       // Run uninterrupted `pos:swim_to_shore_seawall_detour` (Phase A 2.5s away toward open water + Phase B 12.0s parallel offshore)!
-      const mgDetPre = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
-      const mgDetWA = mgDetPre ? (Number(mgDetPre.waterAhead) || 0.0) : 1.0;
-      const mgDetWL = mgDetPre ? (Number(mgDetPre.waterLeft) || 0.0) : 0.0;
-      const mgDetWR = mgDetPre ? (Number(mgDetPre.waterRight) || 0.0) : 0.0;
-      const mgDetConf = mgDetPre ? (Number(mgDetPre.landConf) || 0.0) : 0.0;
-      const mgDetLB = (mgDetPre && Number.isFinite(Number(mgDetPre.landBearing))) ? Number(mgDetPre.landBearing) : 0.0;
-      const mgDetRA = mgDetPre ? (Number(mgDetPre.roadAhead) || 0.0) : 0.0;
       const jammedAgainstSeawallNow = Boolean(mgDetPre && mgDetWA < 0.12 && mgDetConf >= 0.75);
       // v174-e204-gwagon-bridge-cure (#1455 E204 c16..c19 318s under wooden bridge deck):
       // Overhead road deck paints `roadAhead >= 0.80 && landConf >= 0.85 && waterAhead <= 0.05` directly over water!
@@ -2901,7 +2913,9 @@
           rightPinchD < 0.46 ||
           frontWallClose ||
           (mgDetConf >= 0.50 && (mgDetWL + mgDetWR) >= 0.85 && Math.min(mgDetWL, mgDetWR) <= 0.15) ||
-          (mgDetConf >= 0.50 && mgDetWA >= 0.15 && Math.abs(mgDetLB) >= 0.70)
+          // v182 (#1542): Gate Pit Stop 194 under-pier clause strictly on enclosed pier sides (`wA < 0.70 && max(wL,wR) < 0.50`)
+          // so wide-open mid-canal water (`wA=1.00, wL=1.00, wR=1.00`) NEVER triggers false 180° bounces!
+          (mgDetConf >= 0.50 && mgDetWA >= 0.15 && mgDetWA < 0.70 && Math.max(mgDetWL, mgDetWR) < 0.50 && Math.abs(mgDetLB) >= 0.70)
         )
       );
       const mmLowProgDeadEnd = Boolean(
@@ -3302,6 +3316,8 @@
         swimWallPinSec = 0;
         swimMmStuckSec = 0;
         swimStillBlockedSec = 0;
+        wallTurnContinuousSec = 0;
+        forcedParallelSwimLeftSec = 0;
       } else if (committedWallFollowLeftSec > 0) {
         committedWallFollowLeftSec = Math.max(0, committedWallFollowLeftSec - dt);
         if (committedTurnLeftSec > 0) committedTurnLeftSec = Math.max(0, committedTurnLeftSec - dt);
@@ -3359,21 +3375,46 @@
         rx = clamp(openBayShoreDir * 0.35, -0.42, 0.42);
         tag = "pos:swim_to_shore_bay_turn";
       } else if (huggingSeawall) {
-        if (committedTurnLeftSec > 0 || frontWallClose) {
+        // v182 (#1542 E212 c10..c18): Prevent infinite doughnut spinning in `wall_follow`:
+        // 1) Never let dark-water `frontWallClose` override `committedWallFollowLeftSec` when `openWaterAheadConfirmed`.
+        // 2) Cap continuous post-turn `frontWallClose` spinning to `<= 2.0s` before forcing `4.0s` straight parallel
+        //    seawall glide (`ly=-0.90, rx=0.0` + 1.2s □ ladder-grab pulses) so Jason actually sweeps into the ladder!
+        if (committedTurnLeftSec > 0) {
+          const dirUseT = committedWallDir !== 0 ? committedWallDir : -nearWallSide;
+          lx = clamp(dirUseT * 0.75, -0.85, 0.85);
+          ly = -0.90;
+          rx = clamp(dirUseT * 0.42, -0.42, 0.42);
+          wallTurnContinuousSec = 0;
+        } else if (forcedParallelSwimLeftSec > 0) {
+          forcedParallelSwimLeftSec = Math.max(0, forcedParallelSwimLeftSec - dt);
+          wallTurnContinuousSec = 0;
+          lx = (Math.min(uL, uR) < 0.50) ? clamp(nearWallSide * 0.28, -0.85, 0.85) : 0.0;
+          ly = -0.90;
+          rx = 0.0;
+        } else if (frontWallClose && !openWaterAheadConfirmed) {
           const dirUse = committedWallDir !== 0 ? committedWallDir : -nearWallSide;
           lx = clamp(dirUse * 0.75, -0.85, 0.85);
-          ly = (committedTurnLeftSec > 0) ? -0.90 : ((pillarCenterSwim >= 0.72 || mmSeawallPin) ? -0.55 : -0.95);
+          ly = (pillarCenterSwim >= 0.72 || mmSeawallPin) ? -0.55 : -0.95;
           rx = clamp(dirUse * 0.42, -0.42, 0.42);
+          wallTurnContinuousSec += dt;
+          if ((wallTurnContinuousSec + 1e-6) >= 2.0) {
+            wallTurnContinuousSec = 0;
+            swimMmStuckSec = 0;
+            forcedParallelSwimLeftSec = 4.0;
+          }
         } else if (committedWallFollowLeftSec > 0) {
           // Pit Stop 64: Camera already rotated 90° parallel -> swim STRAIGHT forward (`ly=-0.90, rx=0.0`) along seawall for 20s!
+          wallTurnContinuousSec = 0;
           lx = (Math.min(uL, uR) < 0.50) ? clamp(nearWallSide * 0.28, -0.85, 0.85) : 0.0;
           ly = -0.90;
           rx = 0.0;
         } else if (uC < 0.40) {
+          wallTurnContinuousSec = 0;
           lx = clamp(-nearWallSide * 0.55, -0.85, 0.85);
           rx = clamp(-nearWallSide * 0.36, -0.42, 0.42);
         } else {
           // Already parallel beside seawall (`uR < 0.48` or `uL < 0.48`) -> gently hug wall while swimming forward!
+          wallTurnContinuousSec = 0;
           lx = clamp(nearWallSide * 0.32, -0.85, 0.85);
           rx = 0.0;
         }

@@ -24033,6 +24033,87 @@ test("Pit Stop 212 (v181-no-false-lockpick-in-running-car — 2/2 3D Chase-Cam S
 });
 
 // ---------------------------------------------------------------------------
+// Pit Stop 213 (v182-canal-swim-nodoughnut-and-neon-ev-cure — #1542 E212):
+//   #513 Open-water canal mmSeawallPin immunity & zero mid-canal reverse_180 bounce (E212 c15/c16)
+//   #514 Seawall doughnut-spin 2.0s cap -> forced 4.0s straight parallel seawall glide into ladder
+//   #515 Instant Pfister Neon (`菲斯特霓虹`) EV rejection protecting regular sedans (E212 c08)
+// ---------------------------------------------------------------------------
+test("Pit Stop 213 (v182-canal-swim-nodoughnut-and-neon-ev-cure — 1/3 Open-Water Canal mmSeawallPin Immunity & Zero Mid-Canal reverse_180 Bounce on E212 c15/c16): in wide-open canal water (wA=1.00, wL=1.00, wR=1.00, lc=0.95, uC=0.67, mmd=1.2, flw=0.014), swim_to_shore_sf emits 0 wall_follow doughnut spins (ly=-0.55) AND 0 mid-canal reverse_180 bounces (0 K6 masks)!", () => {
+  const swimCv = (_roi, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.90 : 0.03);
+  const h = createHost({ matcher: swimCv });
+  h.start("swim_to_shore_sf", { maxDurationSec: 20.0 });
+  let wallDoughnutTicks = 0, rev180Ticks = 0, strokeTicks = 0;
+  for (let i = 0; i < 180; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_water", motion: 2.2, egoSpeed: 0.15,
+      minimapDiff: 1.25, flowMagMean: 0.014, waterFrac: undefined,
+      upperHoodLCR: [0.69, 0.67, 0.66],
+      corridorDepth9: [0.65, 0.66, 0.68, 0.68, 0.67, 0.68, 0.68, 0.66, 0.65],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.95, landConf: 0.95 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_wall_follow" && Math.abs(r.action.rx) >= 0.35) wallDoughnutTicks++;
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") rev180Ticks++;
+    if (r.action.tag === "pos:swim_to_shore_stroke") strokeTicks++;
+  }
+  assert.equal(wallDoughnutTicks, 0, `open-water canal MUST emit 0 wall_follow doughnut spins, got ${wallDoughnutTicks}`);
+  assert.equal(rev180Ticks, 0, `open-water canal MUST emit 0 mid-canal reverse_180 bounces, got ${rev180Ticks}`);
+  assert.ok(strokeTicks >= 100, `open-water canal must steer cleanly toward shore via swim_to_shore_stroke, got ${strokeTicks}`);
+});
+
+test("Pit Stop 213 (v182-canal-swim-nodoughnut-and-neon-ev-cure — 2/3 Seawall Doughnut-Spin 2.0s Cap -> Forced 4.0s Straight Parallel Seawall Glide): when facing a dark seawall (wA=0.05, uC=0.28, mmd=0.9), after the 2.4s 90° turn + <=2.0s extra frontWallClose turn, swim_to_shore_wall_follow forces >=3.5s straight parallel seawall glide (ly=-0.90, rx=0.0) with periodic square ladder grabs (0 K6 masks)!", () => {
+  const swimCv = (_roi, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.90 : 0.03);
+  const h = createHost({ matcher: swimCv });
+  h.start("swim_to_shore_sf", { maxDurationSec: 15.0 });
+  let straightParallelTicks = 0, maxConsecSpinAfterTurn = 0, curSpin = 0, squareGrabs = 0;
+  for (let i = 0; i < 120; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_water", motion: 2.0, egoSpeed: 0.12,
+      minimapDiff: 0.90, flowMagMean: 0.022, waterFrac: undefined,
+      upperHoodLCR: [0.48, 0.28, 0.65],
+      corridorDepth9: [0.45, 0.46, 0.48, 0.30, 0.28, 0.45, 0.55, 0.60, 0.65],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: 0.05, waterLeft: 0.10, waterRight: 0.85, roadAhead: 0.0, landBearing: -0.35, landConf: 0.90 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_climb_square") squareGrabs++;
+    if (r.action.tag === "pos:swim_to_shore_wall_follow") {
+      if (r.action.rx === 0 && Math.abs(r.action.ly - (-0.90)) < 1e-6) {
+        straightParallelTicks++;
+        curSpin = 0;
+      } else if (i >= 30 && Math.abs(r.action.rx) >= 0.40) {
+        curSpin++;
+        if (curSpin > maxConsecSpinAfterTurn) maxConsecSpinAfterTurn = curSpin;
+      }
+    }
+  }
+  assert.ok(straightParallelTicks >= 25, `must force straight parallel seawall glide (ly=-0.90, rx=0.0) into ladder, got ${straightParallelTicks}`);
+  assert.ok(maxConsecSpinAfterTurn <= 22, `post-turn frontWallClose spinning MUST be capped <=2.0s (~20 ticks), got ${maxConsecSpinAfterTurn}`);
+  assert.ok(squareGrabs >= 3, `must keep pulsing K6-clean square ladder grabs while gliding, got ${squareGrabs}`);
+});
+
+test("Pit Stop 213 (v182-canal-swim-nodoughnut-and-neon-ev-cure — 3/3 Instant Pfister Neon (`菲斯特霓虹`) EV Reject Protecting Sellable Sedans (E212 c08)): banner & Map Card `5 對菲斯特霓虹沒有興趣` reject immediately on Row 0 while sellable `丁卡 斯國一` / `敦追里 追捕者 XL` / `絕品 瑞巴拉 GTS` stay 100% sellable!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  for (const ocr of [["菲斯特 霓虹"], ["菲斯特霓虹"], ["Pfister Neon"]]) {
+    const cls = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ocr, traffic: { egoCarVisible: true, egoCarCoverage: 0.50 } }));
+    assert.equal(cls.unsellableCommercial, true, `Pfister Neon EV banner ${JSON.stringify(ocr)} MUST be unsellableCommercial=true!`);
+  }
+  const card = C.inspectPayNSprayMapCardOcr(makeObs({ v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "5 對菲斯特霓虹沒有興趣"] }));
+  assert.equal(card.heavyUnsellableCard, true, "5 對菲斯特霓虹沒有興趣 MUST be heavyUnsellableCard=true (Row 0 instant abort!)");
+  assert.equal(card.abortUnsellable, true);
+  assert.equal(card.noInterestBranch, false);
+
+  for (const okOcr of [["丁卡 斯國一"], ["敦追里 追捕者 XL"], ["絕品 瑞巴拉 GTS"], ["霓虹燈廣告牌"]]) {
+    const clsOk = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: okOcr, traffic: { egoCarVisible: true, egoCarCoverage: 0.50 } }));
+    assert.equal(clsOk.unsellableCommercial, false, `sellable sedan / street sign ${JSON.stringify(okOcr)} MUST NOT be rejected!`);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 let passed = 0;
