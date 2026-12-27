@@ -23575,6 +23575,185 @@ test("Pit Stop 209 (#1498 v178-fast-cam-align-cure — Fast Sideways-Only Camera
 });
 
 // ---------------------------------------------------------------------------
+// Pit Stop 210 (v179-flicker-debounce-and-garage-wall-cure — #1506 E209):
+//   #505 Passing-car night-bridge 4-6f `s1="in_vehicle"` flicker rejection
+//   #506 `$ 無載具可出售` top-level Pause Menu OCR (`VI | 加地圖 | 圖 遊戲 | ◎ 商店`) drain
+//   #507 Underground concrete garage flat-wall pin `pos:garage_wall_pin_uturn` breakout
+// ---------------------------------------------------------------------------
+test("Pit Stop 210 (v179-flicker-debounce-and-garage-wall-cure — 1/3 E209 c09/c14/c15/c17 Passing-Car Night-Bridge s1=in_vehicle Flicker Rejection): (a) lock_and_approach_target refuses already_in_vehicle on passing-car egoCarVisible=false/cov=0.02/vf=0.18 flicker AND short <0.45s door-adjacent flicker, (b) set_paynspray_waypoint refuses Pause Map with 0 options presses, (c) steal_and_sell_car emits 0 corridor_sf_drive/Pause Map on passing-car flicker while sustained >=0.45s real seated car STILL transitions cleanly!", () => {
+  // (a) lock_and_approach_target: on_foot -> 6 frames (0.12s) passing-car s1="in_vehicle" flicker (c15 f=1401..1407)
+  //     AND 8 frames (0.16s) door-adjacent flicker (c09 f=3859..3866) NEVER return already_in_vehicle!
+  const hLock = createHost({ matcher: () => 0.0 });
+  hLock.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let lockDone = null;
+  for (let i = 0; i < 40; i++) {
+    const isPassingFlicker = i >= 10 && i < 16; // 6 frames (0.12s), vis=false, cov=0.02, vf=0.185 (c15 f=1401)
+    const isDoorFlicker = i >= 22 && i < 30;    // 8 frames (0.16s), vis=true, cov=0.80 (c09 f=3859)
+    const r = hLock.tick(makeObs({
+      dt: 0.02,
+      s1: (isPassingFlicker || isDoorFlicker) ? "in_vehicle" : "on_foot",
+      engineRunning: true,
+      minimapGpsConf: 0.0,
+      vehFrac: isPassingFlicker ? 0.185 : (isDoorFlicker ? 0.17 : 0.02),
+      waterFrac: undefined,
+      traffic: isPassingFlicker
+        ? { egoCarVisible: false, egoCarCoverage: 0.025 }
+        : (isDoorFlicker ? { egoCarVisible: true, egoCarCoverage: 0.80 } : { egoCarVisible: false, egoCarCoverage: 0.0 }),
+    }));
+    if (r.done) { lockDone = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.equal(lockDone, null, `lock_and_approach_target MUST NOT abort to already_in_vehicle on passing/door flickers, got ${JSON.stringify(lockDone)}`);
+
+  // (b) set_paynspray_waypoint direct guard on c15 f=1405 (s1="in_vehicle", gps=0, egoCarVisible=false, cov=0.02, vf=0.185) -> 0 options!
+  const hWp = createHost({ matcher: () => 0.0 });
+  hWp.start("set_paynspray_waypoint", { useMenuVisualAtlas: true });
+  let wpOptions = 0;
+  let wpRes = null;
+  for (let i = 0; i < 10; i++) {
+    const r = hWp.tick(makeObs({
+      dt: 0.02, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, vehFrac: 0.185, waterFrac: undefined,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.022 },
+    }));
+    if (r.done) { wpRes = r.result; break; }
+    if ((r.action.buttons || []).includes("options")) wpOptions++;
+  }
+  assert.equal(wpOptions, 0, "c15 passing-car flicker MUST emit 0 options presses!");
+  assert.equal(wpRes && wpRes.reason, "skipped_on_foot_not_in_vehicle");
+
+  // (c) steal_and_sell_car: on_foot -> 12f passing-car flicker (c14/c15) emits 0 corridor_sf_drive & 0 options;
+  //     then sustained >=0.45s real seated car (egoCarVisible=true, cov=0.60) transitions cleanly!
+  const hMain = createHost({ matcher: () => 0.0 });
+  hMain.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxSearchAttempts: 2, driveSliceSec: 2.0, maxDriveSlices: 1, drive: { takeoverActConf: 1.01, takeoverOodConf: 1.01 } });
+  let badDriveOnFlicker = 0, badMapOnFlicker = 0, realDriveTicks = 0;
+  for (let i = 0; i < 80; i++) {
+    const isFlicker = i >= 6 && i < 18; // 12 ticks (0.24s) passing-car flicker with engineRunning=true!
+    const isRealCar = i >= 25;          // real seated car sustained > 0.45s
+    const r = hMain.tick(makeObs({
+      dt: 0.05,
+      s1: (isFlicker || isRealCar) ? "in_vehicle" : "on_foot",
+      engineRunning: isFlicker || isRealCar,
+      minimapGpsConf: 0.0,
+      vehFrac: isFlicker ? 0.185 : (isRealCar ? 0.35 : 0.01),
+      waterFrac: undefined,
+      traffic: isFlicker
+        ? { egoCarVisible: false, egoCarCoverage: 0.02 }
+        : (isRealCar ? { egoCarVisible: true, egoCarCoverage: 0.62 } : { egoCarVisible: false, egoCarCoverage: 0.0 }),
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (!isRealCar) {
+      if (r.action.tag === "pos:corridor_sf_drive") badDriveOnFlicker++;
+      if ((r.action.buttons || []).includes("options")) badMapOnFlicker++;
+    } else if (r.action.stage === "driving" || r.action.tag === "pos:corridor_sf_drive") {
+      realDriveTicks++;
+      if (realDriveTicks >= 5) break;
+    }
+  }
+  assert.equal(badDriveOnFlicker, 0, `passing-car flicker MUST emit 0 corridor_sf_drive, got ${badDriveOnFlicker}`);
+  assert.equal(badMapOnFlicker, 0, `passing-car flicker MUST emit 0 options presses, got ${badMapOnFlicker}`);
+  assert.ok(realDriveTicks >= 5, `sustained >=0.45s real seated car MUST still transition to driving, got ${realDriveTicks}`);
+});
+
+test("Pit Stop 210 (v179-flicker-debounce-and-garage-wall-cure — 2/3 E209 c16 f=3150..3233 '$ 無載具可出售' Pause Menu Drain): when s1 transitions menu -> loading -> on_foot while top-level Pause Menu OCR (['VI','加地圖','圖 遊戲','◎ 商店']) remains onscreen, set_paynspray_waypoint keeps pressing K6-clean circle until Pause Menu clears (0 leaked driving/search frames, 0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const mockNav = function* () {
+    yield { buttons: ["options"], stage: "map_waypoint", tag: "pos:mock_open_map" };
+    return { ok: true, reason: "expanded" };
+  };
+  h.sandbox.registerSkill("navigate_menu_atlas", mockNav);
+  h.sandbox.globalThis.navigate_menu_atlas = mockNav;
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, force: true });
+  let circlesOnLoadingOrFootPause = 0;
+  let totalCircles = 0;
+  let wpDone = null;
+  for (let i = 0; i < 60; i++) {
+    // Ticks 0..5: Map card '$ 無載具可出售' (s1="menu")
+    // Ticks 6..18: Circle closed Map -> landed on Top-Level Pause Menu while s1="loading" then "on_foot"!
+    // Ticks 19+: Circle closed Top-Level Pause Menu -> clean gameplay (ocr=[])!
+    let s1Now = "on_foot";
+    let ocrNow = [];
+    if (i < 6) {
+      s1Now = "menu";
+      ocrNow = ["給點顏色噴漆店 - 市中心", "$ 無載具可出售"];
+    } else if (i < 19) {
+      s1Now = i < 13 ? "loading" : "on_foot";
+      ocrNow = ["VI", "加地圖", "圖 遊戲", "◎ 商店"];
+    }
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: s1Now, v3LiveOCRSample: ocrNow, waterFrac: undefined,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.90 },
+    }));
+    if (r.done) { wpDone = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if ((r.action.buttons || []).includes("circle")) {
+      totalCircles++;
+      if (i >= 6 && i < 19) circlesOnLoadingOrFootPause++;
+    }
+  }
+  assert.ok(totalCircles >= 3, `must press circle to close Map AND Pause Menu, got ${totalCircles}`);
+  assert.ok(circlesOnLoadingOrFootPause >= 2, `must keep pressing circle during s1=loading/on_foot while ['VI','加地圖','圖 遊戲','◎ 商店'] is visible, got ${circlesOnLoadingOrFootPause}`);
+  assert.equal(wpDone && wpDone.noVehicleOnFoot, true, `must exit cleanly with noVehicleOnFoot=true once Pause clears, got ${JSON.stringify(wpDone)}`);
+});
+
+test("Pit Stop 210 (v179-flicker-debounce-and-garage-wall-cure — 3/3 E209 c07/c08 Underground Concrete Garage Flat-Wall Pin Breakout): (a) lock_and_approach_target pushing into DepthAnything-fooled concrete wall (cd9[4]=0.81, rawFrameDiff=0.01, mot=0.35, flow=0.011, vf=0.001) fires K6-clean 135°..180° pos:garage_wall_pin_uturn within ~1.5s, (b) steal_and_sell_car courtyard_exit_sprint aborts blind wall sprint into pos:garage_wall_pin_uturn (0 K6 masks, 0 r2+l2)!", () => {
+  // (a) lock_and_approach_target (`lock_acquire_target` underground concrete wall)
+  const hLock = createHost({ matcher: () => 0.0 });
+  hLock.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let backTurnTicks = 0, sprintTicks = 0;
+  for (let i = 0; i < 60; i++) {
+    const r = hLock.tick(makeObs({
+      dt: 0.10, s1: "on_foot",
+      rawFrameDiff: 0.011, motion: 0.35, motionEma: 0.35, flowMagMean: 0.011, minimapDiff: 1.80,
+      vehFrac: 0.001, roadFrac: 0.0, waterFrac: undefined,
+      upperHoodLCR: [0.67, 0.39, 0.62],
+      corridorDepth9: [0.55, 0.60, 0.65, 0.22, 0.81, 0.78, 0.72, 0.66, 0.60],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, cars: [], parkedCarTarget: { present: false } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:garage_wall_pin_uturn") {
+      if (r.action.ly >= 0.50 && Math.abs(r.action.rx) >= 0.40) backTurnTicks++;
+      if (r.action.ly <= -0.80 && (r.action.buttons || []).includes("cross")) sprintTicks++;
+    }
+  }
+  assert.ok(backTurnTicks >= 8, `lock_acquire_target must execute K6-clean 135°..180° back-turn on flat garage wall, got ${backTurnTicks}`);
+  assert.ok(sprintTicks >= 5, `lock_acquire_target must follow back-turn with open-corridor sprint, got ${sprintTicks}`);
+
+  // (b) steal_and_sell_car courtyard_exit_sprint (`c07 f=2220..2350`)
+  const hMain = createHost({ matcher: () => 0.0 });
+  hMain.sandbox.registerSkill("lock_and_approach_target", function* () {
+    yield { lx: 0, ly: -0.45, rx: 0.35, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:mock_acquire_timeout" };
+    return { ok: false, reason: "acquire_timeout", finalVehBox: null, stats: { elapsedSec: 2.0 } };
+  });
+  hMain.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, maxSearchAttempts: 4, courtyardEscapeAfterSec: 1.0 });
+  let csWallBackTicks = 0, csWallSprintTicks = 0;
+  for (let i = 0; i < 65; i++) {
+    const r = hMain.tick(makeObs({
+      dt: 0.10, s1: "on_foot",
+      rawFrameDiff: 0.011, motion: 0.35, motionEma: 0.35, flowMagMean: 0.009, minimapDiff: 2.10,
+      vehFrac: 0.001, roadFrac: 0.05, waterFrac: undefined,
+      upperHoodLCR: [0.71, 0.50, 0.82],
+      corridorDepth9: [0.55, 0.62, 0.68, 0.20, 0.84, 0.80, 0.74, 0.68, 0.62],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, cars: [], parkedCarTarget: { present: false } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:garage_wall_pin_uturn") {
+      if (r.action.ly >= 0.50 && Math.abs(r.action.rx) >= 0.40) csWallBackTicks++;
+      if (r.action.ly <= -0.80 && (r.action.buttons || []).includes("cross")) csWallSprintTicks++;
+      if (csWallBackTicks >= 8 && csWallSprintTicks >= 5) break;
+    }
+  }
+  assert.ok(csWallBackTicks >= 8, `courtyard_exit_sprint must abort blind wall sprint into garage_wall_pin_uturn back-turn, got ${csWallBackTicks}`);
+  assert.ok(csWallSprintTicks >= 5, `courtyard_exit_sprint garage_wall_pin_uturn must follow with sprint, got ${csWallSprintTicks}`);
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 let passed = 0;

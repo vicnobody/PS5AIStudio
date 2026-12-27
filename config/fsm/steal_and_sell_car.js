@@ -1092,24 +1092,21 @@
     if (!c.allowOnFoot && !seatedCrossModalOk && ctx.obs && ctx.obs.s1 === "on_foot") {
       return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
     }
-    // v149-pit176 (#1201/#1202 E176 c05 f=1834..1850 waterfront cafe sofa false `s1="in_vehicle"` blip!):
-    // When live Stage-5.3 traffic confirms `!egoCarVisible` AND `vehFrac < 0.08` AND `gps < 0.25` without a freshly
-    // stolen or confirmed car (`!allowOnFoot && !force && !confirmedStolenSedan && !stoleThisCycle`), refuse Pause Map!
-    // Checked BOTH before AND after `pos:pre_map_speed_brake` (immune to ambient street traffic `engineRunning`!).
+    // v149-pit176 (#1201/#1202) + v179-flicker-debounce-and-garage-wall-cure (#1506 E209 c09/c15/c17):
+    // Refuse Pause Map on uncorroborated `s1 === "in_vehicle"` flickers when `!allowOnFoot && !force && !confirmedStolenSedan
+    // && !stoleThisCycle && gps < 0.25 && traffic.egoCarVisible !== true && (cov < 0.20 || vehFrac < 0.08)` — EVEN IF
+    // a passing car on a night bridge pushes `vehFrac >= 0.08` (`c15 f=1405` `egoVis=false, cov=0.02, vf=0.185`)!
     const isFalseInVehCafeBlip = function (curO) {
-      return Boolean(
-        !c.allowOnFoot &&
-        !c.force &&
-        !c.confirmedStolenSedan &&
-        !c.stoleThisCycle &&
-        curO &&
-        curO.s1 === "in_vehicle" &&
-        (Number(curO.minimapGpsConf) || 0) < 0.25 &&
-        curO.traffic && typeof curO.traffic === "object" &&
-        curO.traffic.egoCarVisible !== true &&
-        curO.vehFrac !== undefined && curO.vehFrac !== null &&
-        Number.isFinite(Number(curO.vehFrac)) && Number(curO.vehFrac) < 0.08
-      );
+      if (!curO || curO.s1 !== "in_vehicle") return false;
+      if (c.allowOnFoot || c.force || c.confirmedStolenSedan || c.stoleThisCycle) return false;
+      if ((Number(curO.minimapGpsConf) || 0) >= 0.25) return false;
+      if (!curO.traffic || typeof curO.traffic !== "object") return false;
+      if (curO.traffic.egoCarVisible === true) return false;
+      const hasCovBlip = curO.traffic.egoCarCoverage !== undefined && curO.traffic.egoCarCoverage !== null && Number.isFinite(Number(curO.traffic.egoCarCoverage));
+      const lowCovBlip = hasCovBlip && Number(curO.traffic.egoCarCoverage) < 0.30;
+      const hasVfBlip = curO.vehFrac !== undefined && curO.vehFrac !== null && Number.isFinite(Number(curO.vehFrac));
+      const lowVfBlip = hasVfBlip && Number(curO.vehFrac) < 0.08;
+      return Boolean(lowCovBlip || lowVfBlip);
     };
     if (isFalseInVehCafeBlip(ctx.obs)) {
       return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
@@ -1459,16 +1456,36 @@
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = 0;
         }
-        // Pit Stop 134 (#1021 v122-pit134 E134 c06 61s Pause Map loop!):
-        // Close BOTH Map AND top-level Pause Menu (`up to 6` circle taps + settle until `s1` exits `map`/`menu`/`loading`)
-        // so returning `abortVehicle: true` NEVER lands with `s1 === "menu"` and skips `triangle` bailout!
-        for (let mcA = 0; mcA < 6 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu" || ctx.obs.s1 === "loading"); mcA++) {
-          if (ctx.obs.s1 === "loading") {
+        // Pit Stop 134 (#1021) + v179 (#1506 E209 c16 f=3161..3233 `$ 無載具可出售` Pause Menu leak!):
+        // Close BOTH Map AND top-level Pause Menu bar (`VI | 地圖 | 遊戲 | 商店 | 設定 | 協助`, NOT stale Map Card OCR!)
+        // EVEN WHEN `s1 === "loading"` or `"on_foot"` so we NEVER leave Pause Menu open behind `corridor_sf_drive`!
+        const isTopPauseBarExit = (oCheck) => {
+          if (!oCheck || typeof oCheck !== "object") return false;
+          if (C_mc && typeof C_mc.detectSmartphoneOcr === "function" && C_mc.detectSmartphoneOcr(oCheck)) return false;
+          const rawO = [oCheck.v3LiveOCRSample, oCheck.ocrText, oCheck.hudText];
+          const p = [];
+          for (let pi = 0; pi < rawO.length; pi++) {
+            if (!rawO[pi]) continue;
+            p.push(Array.isArray(rawO[pi]) ? rawO[pi].join(" ") : String(rawO[pi]));
+          }
+          if (p.length === 0) return false;
+          const cmp = p.join(" ").replace(/\s+/g, "");
+          if (cmp.indexOf("關閉選單") >= 0) return true;
+          return Boolean(
+            cmp.indexOf("地圖") >= 0 &&
+            (cmp.indexOf("遊戲") >= 0 || cmp.indexOf("設定") >= 0 || cmp.indexOf("攝影工坊") >= 0 || cmp.indexOf("商店") >= 0 || cmp.indexOf("協助") >= 0)
+          );
+        };
+        const isMenuOrMapExitNow = (oCheck) => Boolean(
+          oCheck && (oCheck.s1 === "map" || oCheck.s1 === "menu" || isTopPauseBarExit(oCheck))
+        );
+        for (let mcA = 0; mcA < 8 && ctx.obs && (ctx.obs.s1 === "loading" || isMenuOrMapExitNow(ctx.obs)); mcA++) {
+          if (ctx.obs.s1 === "loading" && !isTopPauseBarExit(ctx.obs)) {
             yield* atlasWait(0.35);
             continue;
           }
           let at = 0;
-          while (at < 0.20 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          while (at < 0.20 && ctx.obs && isMenuOrMapExitNow(ctx.obs)) {
             yield { buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
             at += atlasDt(ctx.obs);
           }
@@ -2868,12 +2885,52 @@
           }
         }
 
+        const isTopLevelPauseBarOcr = function (oChk) {
+          if (!oChk || typeof oChk !== "object") return false;
+          const C_tpb = globalThis.__FSM_DRIVING_CORE__;
+          if (C_tpb && typeof C_tpb.detectSmartphoneOcr === "function" && C_tpb.detectSmartphoneOcr(oChk)) return false;
+          const rawT = [oChk.v3LiveOCRSample, oChk.ocrText, oChk.hudText];
+          const pT = [];
+          for (let ti = 0; ti < rawT.length; ti++) {
+            if (!rawT[ti]) continue;
+            pT.push(Array.isArray(rawT[ti]) ? rawT[ti].join(" ") : String(rawT[ti]));
+          }
+          if (pT.length === 0) return false;
+          const cmpT = pT.join(" ").replace(/\s+/g, "");
+          if (cmpT.indexOf("關閉選單") >= 0) return true;
+          return Boolean(
+            cmpT.indexOf("地圖") >= 0 &&
+            (cmpT.indexOf("遊戲") >= 0 || cmpT.indexOf("設定") >= 0 || cmpT.indexOf("攝影工坊") >= 0 || cmpT.indexOf("商店") >= 0 || cmpT.indexOf("協助") >= 0)
+          );
+        };
+
         const isUncorroboratedIndoorInVehFlicker = function (obs) {
-          // v158-pit185 (#1266 E185 c04 546t `pos:corridor_sf_drive` & c05 282t `evade_police_drive` indoor lobby cure!):
-          // Reject uncorroborated Vision `s1 === "in_vehicle"` flickers inside zero-road indoor hotel lobbies / hallways
-          // (`!engineRunning`, `gps < 0.25`, `maxRoad9 < 0.10 && rf < 0.15 && vf < 0.15 && !(egoVis && egoCov >= 0.35)`).
-          if (!obs || obs.s1 !== "in_vehicle" || obs.engineRunning === true) return false;
+          // v158-pit185 (#1266 E185 c04/c05) + v179 (#1506 E209 c10/c14/c15/c17 night-bridge passing-car `s1="in_vehicle"` flicker!):
+          // 0) Never mask confirmed bicycles/two-wheelers/own-car/unsellable-heavy banners (`Pit Stop 160` LOMBIKE dismount!).
+          // 1) If live Stage-5.3 `obs.traffic` explicitly confirms `!egoCarVisible && (cov < 0.30 || vf < 0.08)` with `gps < 0.25`
+          //    (even if ambient street traffic sets `engineRunning === true`!), treat as an uncorroborated on-foot flicker!
+          // 2) Reject indoor zero-road lobby/hallway `s1 === "in_vehicle"` flickers (`!engineRunning`, `maxRoad9 < 0.10`).
+          if (!obs || obs.s1 !== "in_vehicle") return false;
           if (hasRealGps(obs, 0.25) || Boolean(obs.gpsDetected)) return false;
+          const C_u = globalThis.__FSM_DRIVING_CORE__;
+          if (C_u && typeof C_u.detectBicycleOcr === "function" && C_u.detectBicycleOcr(obs)) {
+            return false;
+          }
+          if (C_u && typeof C_u.inspectEgoVehicleClass === "function") {
+            const clsU = C_u.inspectEgoVehicleClass(obs);
+            if (clsU && (clsU.isBicycle || clsU.isTwoWheeler || clsU.isOwnCar || clsU.unsellableCommercial)) {
+              return false;
+            }
+          }
+          const hasTrafficU = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible !== undefined);
+          if (hasTrafficU && obs.traffic.egoCarVisible !== true) {
+            const hasCovU = obs.traffic.egoCarCoverage !== undefined && obs.traffic.egoCarCoverage !== null && Number.isFinite(Number(obs.traffic.egoCarCoverage));
+            const hasVfU0 = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+            if ((hasCovU && Number(obs.traffic.egoCarCoverage) < 0.30) || (hasVfU0 && Number(obs.vehFrac) < 0.08)) {
+              return true;
+            }
+          }
+          if (obs.engineRunning === true) return false;
           if (!hasOnFootCorridorObs(obs)) return false;
           const hasVfU = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
           if (!hasVfU) return false;
@@ -3118,18 +3175,8 @@
 
           function confirmedInVehicleDuringSearch(obs, dtStep) {
             if (!obs) return false;
-            const hasVehSeg = obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0 &&
-              obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0;
-            const clearlyNoVehicleAround = hasVehSeg && Number(obs.vehFrac) < 0.08 && Number(obs.lowerCenterVehFrac) < 0.08;
-            // Cyan minimap pool / shop icon guard (Epoch 5 c04_12s + Pit Stop 19 #531):
-            // NEVER let legacy `obs.gpsDetected` (when minimapGpsConf < 0.35) or standing outside a car door on foot
-            // falsely declare "in vehicle" and skip steal_car!
-            const realGpsHere = hasRealGps(obs, 0.35);
-            if (
-              obs.s1 !== "menu" &&
-              !clearlyNoVehicleAround &&
-              realGpsHere
-            ) {
+            // Cyan minimap pool / shop icon / standing-outside-door guard (v177/v179):
+            if (obs.s1 !== "menu" && hasCredibleVehicleGps(obs)) {
               causalVehicleLatched = true;
               return true;
             }
@@ -3146,7 +3193,27 @@
               onFootInVehStreakSec = 0;
               return false;
             }
-            // Immediate fast-forward for cold-boot unknown -> in_vehicle OR when engine is confirmed running
+            // v179 (#1506 E209 c09/c14/c15/c17): When live Stage-5.3 `obs.traffic` is present and we already saw
+            // `on_foot` in this search (`!stoleThisCycle`), NEVER let ambient street `obs.engineRunning` fast-forward
+            // a 4-6f passing-car `s1="in_vehicle"` flicker! Require >=0.45s sustained WITH egoCarVisible || cov>=0.35 || gps>=0.25
+            // (preserving blurred Top-Level Pause Menu `on_foot`/`in_vehicle` flicker over a corroborated running car in Pit Stop 195!).
+            const hasLiveTrS = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible !== undefined);
+            if (hasLiveTrS && sawOnFootThisSearch && (Number(obs.minimapGpsConf) || 0) < 0.25) {
+              const seatedCorroboratedS = Boolean(
+                obs.traffic.egoCarVisible === true ||
+                (Number(obs.traffic.egoCarCoverage) || 0) >= 0.35
+              );
+              if (!seatedCorroboratedS) {
+                onFootInVehStreakSec = 0;
+                return false;
+              }
+              if (Boolean(obs.engineRunning) && isTopLevelPauseBarOcr(obs)) {
+                return true;
+              }
+              onFootInVehStreakSec += (dtStep > 0 ? dtStep : safeDt(obs));
+              return (onFootInVehStreakSec + 1e-6) >= 0.45;
+            }
+            // Immediate fast-forward for cold-boot unknown -> in_vehicle OR when engine is confirmed running (synthetic/non-traffic)
             if (!sawOnFootThisSearch || Boolean(obs.engineRunning)) {
               return true;
             }
@@ -3512,6 +3579,7 @@
               courtyardBreakouts++;
               const tieSign = (courtyardBreakouts % 2 === 1) ? 1.0 : -1.0;
               let cs = 0;
+              let csWallPinSec = 0;
               let scooterFrozenMmSec = 0;
               let scooterTriFiredInCs = false;
               while (cs < courtyardEscapeSprintSec && ctx.obs && ctx.obs.s1 === "on_foot") {
@@ -3600,6 +3668,41 @@
                 // `scooterFrozenMmSec` (`mm < 0.35 && uC >= 0.45 && !onLadderCs && !waterfront`), immune to
                 // handlebar/pedestrian `mot >= 1.2`, firing 1 K6-clean `triangle` dismount tap at `>= 5.0s`!
                 const csObsNow = ctx.obs || {};
+                // v179 (#1506 E209 c07 f=2250 underground concrete garage wall-pin in courtyard_exit_sprint!):
+                // When sprinting forward into a flat concrete wall (`rawFrameDiff < 0.05 && vf < 0.03 && (mot < 1.0 || flw < 0.016)`)
+                // persists >= 1.5s, abort the blind sprint & yaw 135°..180° away (`pos:garage_wall_pin_uturn`, K6-clean)!
+                const csHasRfd = csObsNow.rawFrameDiff !== undefined && csObsNow.rawFrameDiff !== null && Number.isFinite(Number(csObsNow.rawFrameDiff));
+                const csRfd = csHasRfd ? Number(csObsNow.rawFrameDiff) : 99;
+                if (!onLadderCs && Math.abs(sprLy) >= 0.30 && csHasRfd && csRfd < 0.05 && vfNow < 0.03 && (motCs < 1.0 || (hasFlowCs && flowCs < 0.016)) && (Number(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__) || 0) < 1.2) {
+                  csWallPinSec += csDt;
+                  if ((csWallPinSec + 1e-6) >= 1.5) {
+                    csWallPinSec = 0;
+                    let gct = 0;
+                    while (gct < 2.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                      const C_gc = globalThis.__FSM_DRIVING_CORE__;
+                      const geoGc = (C_gc && typeof C_gc.readMinimapGeoShield === "function") ? C_gc.readMinimapGeoShield(ctx.obs) : null;
+                      let gcLx = Number((0.85 * tieSign).toFixed(3));
+                      let gcLy = gct < 1.1 - 1e-6 ? 0.70 : -0.95;
+                      let gcRx = Number((0.45 * tieSign).toFixed(3));
+                      let gcBtns = gct < 1.1 - 1e-6 ? [] : ["cross"];
+                      if (geoGc && (geoGc.cliffActive || geoGc.waterAhead >= 0.35)) {
+                        gcLx = Number(geoGc.cliffLx.toFixed(3));
+                        gcLy = Number(Math.max(0.0, geoGc.cliffLy).toFixed(3));
+                        gcRx = Number(geoGc.cliffRx.toFixed(3));
+                        gcBtns = [];
+                      }
+                      yield { lx: gcLx, ly: gcLy, rx: gcRx, ry: 0, r2: 0, l2: 0, buttons: gcBtns, stage: "on_foot", tag: "pos:garage_wall_pin_uturn" };
+                      const gcdt = stepDt(ctx.obs);
+                      gct += gcdt;
+                      cs += gcdt;
+                    }
+                    break;
+                  }
+                } else if (vfNow >= 0.06 || (csRfd >= 0.25 && motCs >= 2.2)) {
+                  csWallPinSec = 0;
+                } else if (csRfd >= 0.12) {
+                  csWallPinSec = Math.max(0, csWallPinSec - csDt * 1.5);
+                }
                 const csHasMm = csObsNow.minimapDiff !== undefined && csObsNow.minimapDiff !== null && Number.isFinite(Number(csObsNow.minimapDiff));
                 const csMm = csHasMm ? Number(csObsNow.minimapDiff) : 99;
                 const csUC = Number(hoodC[1]);
@@ -5138,7 +5241,23 @@
               force: needFreshCarMapCardAudit,
             }));
         if (wpRes && wpRes.noVehicleOnFoot) {
-          // Pit Stop 97 (#893): Map card confirmed `$ 無載具可出售` (on foot!) -> return straight to sedan search (NO △ exit!).
+          // Pit Stop 97 (#893) + v179 (#1506 E209 c16 f=3161..3218): Map card confirmed `$ 無載具可出售` (on foot!).
+          // Drain any lingering top-level Pause Menu OCR (`VI | 地圖 | 遊戲 | 商店`) with `circle` before returning to car search!
+          const isPauseNvf = (oChk) => Boolean(oChk && (oChk.s1 === "menu" || oChk.s1 === "map" || isTopLevelPauseBarOcr(oChk)));
+          for (let nvClr = 0; nvClr < 6 && ctx.obs && isPauseNvf(ctx.obs); nvClr++) {
+            let nct = 0;
+            while (nct < 0.20 && ctx.obs && isPauseNvf(ctx.obs)) {
+              cycleYielded = true;
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+              nct += stepDt(ctx.obs);
+            }
+            let ncw = 0;
+            while (ncw < 0.35 && ctx.obs && (ctx.obs.s1 === "loading" || isPauseNvf(ctx.obs))) {
+              cycleYielded = true;
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+              ncw += stepDt(ctx.obs);
+            }
+          }
           causalVehicleLatched = false;
           globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
@@ -5800,6 +5919,21 @@
             }));
             sinceLastWaypointSec = 0;
             if (reWp && reWp.noVehicleOnFoot) {
+              const isPauseRnv = (oChk) => Boolean(oChk && (oChk.s1 === "menu" || oChk.s1 === "map" || isTopLevelPauseBarOcr(oChk)));
+              for (let rnvClr = 0; rnvClr < 6 && ctx.obs && isPauseRnv(ctx.obs); rnvClr++) {
+                let rct = 0;
+                while (rct < 0.20 && ctx.obs && isPauseRnv(ctx.obs)) {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+                  rct += stepDt(ctx.obs);
+                }
+                let rcw = 0;
+                while (rcw < 0.35 && ctx.obs && (ctx.obs.s1 === "loading" || isPauseRnv(ctx.obs))) {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+                  rcw += stepDt(ctx.obs);
+                }
+              }
               causalVehicleLatched = false;
               vehicleConfirmedDriven = false;
               summary.payNSprayMarked = false;

@@ -642,7 +642,18 @@
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu", finalVehBox: null };
     }
-    if (ctx.obs && ctx.obs.s1 === "in_vehicle" && Boolean(ctx.obs.engineRunning)) {
+    const initObsEntry = ctx.obs || {};
+    const C_ent = globalThis.__FSM_DRIVING_CORE__;
+    const entryIsBicycle = Boolean(C_ent && typeof C_ent.detectBicycleOcr === "function" && C_ent.detectBicycleOcr(initObsEntry));
+    const entryTrafficNoEgo = Boolean(
+      !entryIsBicycle &&
+      initObsEntry.traffic && typeof initObsEntry.traffic === "object" &&
+      initObsEntry.traffic.egoCarVisible !== undefined &&
+      initObsEntry.traffic.egoCarVisible !== true &&
+      (Number(initObsEntry.traffic.egoCarCoverage) || 0) < 0.35 &&
+      (Number(initObsEntry.minimapGpsConf) || 0) < 0.25
+    );
+    if (ctx.obs && ctx.obs.s1 === "in_vehicle" && Boolean(ctx.obs.engineRunning) && !entryTrafficNoEgo) {
       // v142-pit167 (#1153 audit nit 1) + v143-pit168 + v176: clear post-swim, seated-frozen, & marina-yacht timers on vehicle entry!
       globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
       globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
@@ -796,6 +807,9 @@
     let marinaYachtStallSec = 0.0;
     let alcoveTrapSec = 0.0;
     let alcoveTurnSign = 1.0;
+    let flatWallPinSec = 0.0;
+    let flatWallTurnSign = 1.0;
+    let sawOnFootInLock = false;
     let ledgeTopDownStallSec = 0.0;
     let ledgePitchSign = -1.0;
     let wallHugEscapeSec = 0.0;
@@ -1056,17 +1070,35 @@
         };
       }
       const dtProbe = safeDt(obs);
-      // v138-pit163 (#1129 E163 c08 f=10..15): Ignore transient 1-6 frame (`0.12s`) on-foot `s1 === "in_vehicle"`
-      // flickers with zero vehicle corroboration (`egoVis=false, vehFrac < 0.14, gps < 0.35`) so we NEVER falsely
-      // abort car approach and open the Pause Map while still walking on foot (`無載具可出售`)!
-      const hasVehCorroborationNow = Boolean(
-        (obs.traffic && obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.20) ||
-        (Number(obs.minimapGpsConf) || 0) >= 0.35 ||
-        (obs.vehFrac === undefined || obs.vehFrac === null || Number(obs.vehFrac) >= 0.14)
+      // v138-pit163 (#1129) + v179-flicker-debounce-and-garage-wall-cure (#1506 E209 c09/c14/c15/c17):
+      // Reject passing-car night-bridge 4-6f `s1 === "in_vehicle"` flickers when live Stage-5.3 `obs.traffic`
+      // reports `egoCarVisible === false && egoCarCoverage < 0.35 && gps < 0.25` (NEVER let passing-car `vehFrac >= 0.14`
+      // override `egoCarVisible === false`!), and after seeing `on_foot` in this search require sustained `>= 0.45s`!
+      if (obs.s1 === "on_foot") sawOnFootInLock = true;
+      const C_lckB = globalThis.__FSM_DRIVING_CORE__;
+      const isBicycleInLock = Boolean(C_lckB && typeof C_lckB.detectBicycleOcr === "function" && C_lckB.detectBicycleOcr(obs));
+      const hasLiveTrafficLock = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible !== undefined);
+      const trafficNoEgoCarLock = Boolean(
+        !isBicycleInLock &&
+        hasLiveTrafficLock &&
+        obs.traffic.egoCarVisible !== true &&
+        (Number(obs.traffic.egoCarCoverage) || 0) < 0.35 &&
+        (Number(obs.minimapGpsConf) || 0) < 0.25
       );
-      if (obs.s1 === "in_vehicle" && Boolean(obs.engineRunning)) {
+      const hasVehCorroborationNow = Boolean(
+        !trafficNoEgoCarLock && (
+          (obs.traffic && obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.35) ||
+          (Number(obs.minimapGpsConf) || 0) >= 0.25 ||
+          (!hasLiveTrafficLock && (obs.vehFrac === undefined || obs.vehFrac === null || Number(obs.vehFrac) >= 0.14))
+        )
+      );
+      if (obs.s1 === "in_vehicle" && Boolean(obs.engineRunning) && !trafficNoEgoCarLock) {
         inVehConfirmSec += dtProbe;
-        if (hasVehCorroborationNow || (inVehConfirmSec + 1e-6) >= 0.35) {
+        const needDebounceInLock = Boolean(hasLiveTrafficLock && sawOnFootInLock && (Number(obs.minimapGpsConf) || 0) < 0.25);
+        const confirmedSeatedLock = needDebounceInLock
+          ? ((inVehConfirmSec + 1e-6) >= 0.45 && hasVehCorroborationNow)
+          : (hasVehCorroborationNow || (inVehConfirmSec + 1e-6) >= 0.45);
+        if (confirmedSeatedLock) {
           // v142-pit167 (#1153 audit nit 1) + v143-pit168 + v176: clear post-swim, seated-frozen, & marina-yacht timers on vehicle entry!
           globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
           globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
@@ -2153,6 +2185,75 @@
           }
         } else if (corrAlcNow.rawD4 >= 0.42 || vfAlc >= 0.03 || uhMaxAlc >= 0.68) {
           alcoveTrapSec = 0.0;
+        }
+        // v179-flicker-debounce-and-garage-wall-cure (#1506 E209 c07/c08 180s underground concrete parking garage wall-pin!):
+        // Flat textureless concrete garage walls fool DepthAnything into `cd9[4]=0.60..0.84` (bypassing `rawD4 < 0.32`!),
+        // while `rawFrameDiff < 0.05` + `vehFrac < 0.03` + (`motion < 1.0` || `flow < 0.016`) prove Jason is face-pinned!
+        // After >= 1.5s, abort forward wall-walk and yaw 135°..180° out along open corridor (`pos:garage_wall_pin_uturn`)!
+        const hasRfdWall = curObsAlc.rawFrameDiff !== undefined && curObsAlc.rawFrameDiff !== null && Number.isFinite(Number(curObsAlc.rawFrameDiff));
+        const rfdWall = hasRfdWall ? Number(curObsAlc.rawFrameDiff) : 99.0;
+        const motWall = Number(curObsAlc.motionEma !== undefined && curObsAlc.motionEma !== null ? curObsAlc.motionEma : curObsAlc.motion) || 0.0;
+        const hasFlowWall = curObsAlc.flowMagMean !== undefined && curObsAlc.flowMagMean !== null && Number.isFinite(Number(curObsAlc.flowMagMean));
+        const flowWall = hasFlowWall ? Number(curObsAlc.flowMagMean) : 99.0;
+        const flatGarageWallPinnedNow = Boolean(
+          Math.abs(walkLy) >= 0.30 &&
+          !track.locked &&
+          hasRfdWall &&
+          rfdWall < 0.05 &&
+          vfAlc < 0.03 &&
+          (motWall < 1.0 || (hasFlowWall && flowWall < 0.016)) &&
+          (Number(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__) || 0) < 1.2
+        );
+        if (flatGarageWallPinnedNow) {
+          flatWallPinSec += dt;
+          if ((flatWallPinSec + 1e-6) >= 1.5) {
+            flatWallPinSec = 0.0;
+            const gSign = flatWallTurnSign;
+            flatWallTurnSign = -flatWallTurnSign;
+            let gwt = 0.0;
+            while (gwt < 2.2 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+              const cGw = readCorridor9(ctx.obs);
+              const C_geoGw = globalThis.__FSM_DRIVING_CORE__;
+              const geoGw = (C_geoGw && typeof C_geoGw.readMinimapGeoShield === "function") ? C_geoGw.readMinimapGeoShield(ctx.obs) : null;
+              let gLx, gLy, gRx;
+              let gBtns = [];
+              if (geoGw && (geoGw.cliffActive || geoGw.waterAhead >= 0.35)) {
+                gLx = round4(geoGw.cliffLx);
+                gLy = round4(Math.max(0.0, geoGw.cliffLy));
+                gRx = round4(geoGw.cliffRx);
+              } else if (gwt < 1.1 - 1e-6) {
+                gLx = round4(0.85 * gSign);
+                gLy = 0.70;
+                gRx = round4(0.45 * gSign);
+              } else {
+                let dBestGw = 4, dValGw = -1;
+                for (let di = 0; di < 9; di++) {
+                  const scGw = cGw.D[di] + 0.5 * cGw.R[di];
+                  if (scGw > dValGw) { dValGw = scGw; dBestGw = di; }
+                }
+                const xGw = CORRIDOR_X[dBestGw];
+                gLx = round4(clamp(xGw * 0.75, -0.80, 0.80));
+                gLy = -0.95;
+                gRx = round4(clamp(xGw * 0.38, -0.42, 0.42));
+                gBtns = ["cross"];
+              }
+              yield {
+                lx: gLx, ly: gLy, rx: gRx, ry: 0, r2: 0, l2: 0,
+                buttons: gBtns, stage: "on_foot", tag: "pos:garage_wall_pin_uturn",
+              };
+              const gwdt = stepDt(ctx.obs);
+              gwt += gwdt;
+              totalElapsed += gwdt;
+              const gwRfd = Number((ctx.obs && ctx.obs.rawFrameDiff) || 0);
+              const gwMot = Number((ctx.obs && (ctx.obs.motionEma !== undefined ? ctx.obs.motionEma : ctx.obs.motion)) || 0);
+              if (gwt >= 1.5 - 1e-6 && gwRfd >= 0.25 && gwMot >= 2.0) break;
+            }
+            continue;
+          }
+        } else if (vfAlc >= 0.06 || (rfdWall >= 0.25 && motWall >= 2.2)) {
+          flatWallPinSec = 0.0;
+        } else if (rfdWall >= 0.12) {
+          flatWallPinSec = Math.max(0.0, flatWallPinSec - dt * 1.5);
         }
         // Pit Stop 6 Fix: Also accumulate balcony/railing frozen timer across `acquire_target` <-> `approach_flank`
         // flickers when pushing forward (`walkLy <= -0.35`) with frozen `upperHoodLCR` and small `vehFrac < 0.14`!
