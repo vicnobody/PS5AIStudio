@@ -77,7 +77,7 @@ from v50_models import (
 
 
 class _ShardJEPADistillView:
-    def __init__(self, shard_dir: str, cache_dir: str = ""):
+    def __init__(self, shard_dir: str, cache_dir: str = "", use_depth_teacher: bool = False):
         self.meta: ShardMetaView = open_shard_readonly(shard_dir, out_dir=cache_dir or shard_dir)
         meta_json = os.path.join(self.meta.out_dir, "v50_jepa_cache_meta.json")
         if not os.path.isfile(meta_json):
@@ -113,6 +113,15 @@ class _ShardJEPADistillView:
             mode="r",
             shape=(n,),
         )
+
+        # Genuine DepthAnythingV2 Teacher-L depth (`teacher_depth_144x256.f16`), STRICTLY on allowed shard(s)!
+        self.depth_mm: Optional[np.memmap] = None
+        self.has_depth: bool = False
+        if use_depth_teacher:
+            dep_p = os.path.join(self.meta.shard_dir, "teacher_depth_144x256.f16")
+            if os.path.isfile(dep_p) and os.path.getsize(dep_p) == n * SEM_H * SEM_W * 2:
+                self.depth_mm = np.memmap(dep_p, dtype=np.float16, mode="r", shape=(n, SEM_H, SEM_W))
+                self.has_depth = True
 
         # Optional telemetry labels (`game_state13`, `cam_pose`)
         z = np.load(self.meta.meta_path, allow_pickle=True)
@@ -234,10 +243,19 @@ class V50JEPADistillDataset(Dataset):
             prev_valid = 0.0
             dt_val = 0.04
 
+        if sv.has_depth and sv.depth_mm is not None:
+            gt_depth = np.clip(np.asarray(sv.depth_mm[i], dtype=np.float32), 0.0, 1.0)[None, :, :]
+            has_depth = 1.0
+        else:
+            gt_depth = np.zeros((1, SEM_H, SEM_W), dtype=np.float32)
+            has_depth = 0.0
+
         return {
             "img_now": torch.from_numpy(img_now),
             "img_prev": torch.from_numpy(img_prev),
             "img_144": torch.from_numpy(img_144),
+            "gt_depth": torch.from_numpy(gt_depth),
+            "has_depth": torch.tensor([has_depth], dtype=torch.float32),
             "dt_prev": torch.tensor([float(np.clip(dt_val, 0.015, 2.0))], dtype=torch.float32),
             "prev_valid": torch.tensor([prev_valid], dtype=torch.float32),
             "gt_jepa_grid": torch.from_numpy(grid_gt),
@@ -373,9 +391,25 @@ def compute_v50_distill_step(
 
     loss_student = 2.0 * l_grid + 1.5 * l_glob + 0.90 * l_delta + 0.15 * l_var + 0.12 * l_gs + 0.08 * l_cam
 
-    # (f) Strictly Stop-Grad Debug Pixel Decoder Loss (`z_jepa.detach()` enforced inside `debug_decoder`!)
+    # (f) Strictly Stop-Grad Debug Pixel Decoder + Stop-Grad Teacher-L Depth Readout (`0.0` grad into backbone!)
     dbg_rgb = out["debug_recon_rgb"].float()
-    loss_debug = F.l1_loss(dbg_rgb, img_144) + 0.25 * _img_grad_l1(dbg_rgb, img_144)
+    loss_debug_rgb = F.l1_loss(dbg_rgb, img_144) + 0.25 * _img_grad_l1(dbg_rgb, img_144)
+
+    has_d = batch["has_depth"].float().squeeze(-1)
+    pred_depth = out["depth"].float()
+    gt_depth = batch["gt_depth"].float()
+    if float(has_d.sum().item()) > 0.5:
+        d_mask = has_d > 0.5
+        pd_m = pred_depth[d_mask]
+        gd_m = gt_depth[d_mask]
+        loss_depth = F.smooth_l1_loss(pd_m, gd_m, beta=0.05) + 0.25 * _img_grad_l1(pd_m, gd_m)
+        with torch.no_grad():
+            depth_mae = float((pd_m.clamp(0.0, 1.0) - gd_m).abs().mean().item())
+    else:
+        loss_depth = torch.tensor(0.0, device=z_jepa.device)
+        depth_mae = float("nan")
+
+    loss_debug = loss_debug_rgb + 1.50 * loss_depth
 
     with torch.no_grad():
         mse_dbg = ((dbg_rgb.clamp(0.0, 1.0) - img_144) ** 2).mean(dim=(1, 2, 3)).clamp_min(1e-8)
@@ -389,6 +423,8 @@ def compute_v50_distill_step(
         "l_var": float(l_var.item()),
         "debug_loss": float(loss_debug.item()),
         "debug_psnr": dbg_psnr,
+        "depth_loss": float(loss_depth.item()),
+        "depth_mae": depth_mae,
     }
     return loss_student, loss_debug, logs, out
 
@@ -438,8 +474,17 @@ def run_distill_training(args: argparse.Namespace) -> Dict[str, Any]:
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
 
     cache_dirs = args.cache_dir if args.cache_dir else []
+    allowed_depth_idxs = {
+        int(x.strip())
+        for x in str(getattr(args, "depth_teacher_shards", "0")).split(",")
+        if x.strip() != ""
+    }
     views = [
-        _ShardJEPADistillView(sd, cache_dirs[i] if i < len(cache_dirs) else "")
+        _ShardJEPADistillView(
+            sd,
+            cache_dirs[i] if i < len(cache_dirs) else "",
+            use_depth_teacher=(i in allowed_depth_idxs),
+        )
         for i, sd in enumerate(args.shard_dir)
     ]
 
@@ -465,9 +510,10 @@ def run_distill_training(args: argparse.Namespace) -> Dict[str, Any]:
         include_training_heads=True,
     ).to(device)
 
-    # Strictly separate student + distill_proj optimizer vs stop-grad debug_decoder optimizer!
-    student_params = [p for n, p in model.named_parameters() if not n.startswith("debug_decoder.")]
-    debug_params = [p for n, p in model.named_parameters() if n.startswith("debug_decoder.")]
+    # Strictly separate student + distill_proj optimizer vs stop-grad (`debug_decoder` + `geo_neck`) optimizer!
+    stopgrad_prefixes = ("debug_decoder.", "geo_neck.")
+    student_params = [p for n, p in model.named_parameters() if not n.startswith(stopgrad_prefixes)]
+    debug_params = [p for n, p in model.named_parameters() if n.startswith(stopgrad_prefixes)]
     opt_student = torch.optim.AdamW(student_params, lr=args.lr, weight_decay=2.0e-2)
     opt_debug = torch.optim.AdamW(debug_params, lr=args.debug_lr, weight_decay=1.0e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt_student, T_max=max(1, args.epochs), eta_min=1.5e-5)
@@ -556,9 +602,11 @@ def run_distill_training(args: argparse.Namespace) -> Dict[str, Any]:
                 avg_gc = float(np.mean([d["grid_cos"] for d in tr_logs[-50:]]))
                 avg_gl = float(np.mean([d["glob_cos"] for d in tr_logs[-50:]]))
                 avg_ps = float(np.mean([d["debug_psnr"] for d in tr_logs[-50:]]))
+                dm_vals = [d["depth_mae"] for d in tr_logs[-50:] if math.isfinite(d.get("depth_mae", float("nan")))]
+                dm_str = f"{float(np.mean(dm_vals)):.4f}" if dm_vals else "N/A"
                 print(
                     f"  [V5.0 Ep {ep:02d}/{args.epochs}] step {step_i}/{len(dl_tr)} | "
-                    f"loss={avg_s:.3f} | grid_cos={avg_gc:.4f} glob_cos={avg_gl:.4f} | dbg_psnr={avg_ps:.2f} dB",
+                    f"loss={avg_s:.3f} | grid_cos={avg_gc:.4f} glob_cos={avg_gl:.4f} | dbg_psnr={avg_ps:.2f} dB | sg_depth_mae={dm_str}",
                     flush=True,
                 )
 
@@ -578,9 +626,18 @@ def run_distill_training(args: argparse.Namespace) -> Dict[str, Any]:
                         preview_png, b["img_144"], out["debug_recon_rgb"], out["z_jepa"], max_rows=4
                     )
 
-        tm = {k: round(float(np.mean([d[k] for d in tr_logs])), 4) for k in tr_logs[0]} if tr_logs else {}
-        vm = {k: round(float(np.mean([d[k] for d in va_logs])), 4) for k in va_logs[0]} if va_logs else {}
-        score = round(vm.get("grid_cos", 0.0) + vm.get("glob_cos", 0.0) - 0.25 * vm.get("l_delta", 0.0), 4)
+        def _agg_logs(rows: List[Dict[str, float]]) -> Dict[str, Any]:
+            if not rows:
+                return {}
+            out_m: Dict[str, Any] = {}
+            for k in rows[0]:
+                vals = [d[k] for d in rows if math.isfinite(d[k])]
+                out_m[k] = round(float(np.mean(vals)), 4) if vals else None
+            return out_m
+
+        tm = _agg_logs(tr_logs)
+        vm = _agg_logs(va_logs)
+        score = round(float(vm.get("grid_cos") or 0.0) + float(vm.get("glob_cos") or 0.0) - 0.25 * float(vm.get("l_delta") or 0.0), 4)
 
         row = {
             "epoch": ep,
@@ -593,8 +650,9 @@ def run_distill_training(args: argparse.Namespace) -> Dict[str, Any]:
         history.append(row)
         print(
             f"[V5.0 Ep {ep:02d}/{args.epochs}] ({row['sec']}s) score={score:.4f} | "
-            f"val_grid_cos={vm.get('grid_cos', 0.0):.4f} val_glob_cos={vm.get('glob_cos', 0.0):.4f} "
-            f"val_delta={vm.get('l_delta', 0.0):.4f} | stopgrad_dbg_psnr={vm.get('debug_psnr', 0.0):.2f} dB",
+            f"val_grid_cos={vm.get('grid_cos') or 0.0:.4f} val_glob_cos={vm.get('glob_cos') or 0.0:.4f} "
+            f"val_delta={vm.get('l_delta') or 0.0:.4f} | stopgrad_dbg_psnr={vm.get('debug_psnr') or 0.0:.2f} dB "
+            f"| sg_depth_mae={vm.get('depth_mae')}",
             flush=True,
         )
 
@@ -633,6 +691,10 @@ def run_self_test(arch_preset: str = DEFAULT_V50_PRESET) -> Dict[str, Any]:
         s0 = os.path.join(tmp, "shard0")
         out_dir = os.path.join(tmp, "out_v50")
         _build_synthetic_shard(s0, n_frames=80, ep_base=3001)
+        # Add synthetic Teacher-L depth memmap on shard 0 to exercise stop-grad depth readout!
+        syn_dep = np.memmap(os.path.join(s0, "teacher_depth_144x256.f16"), dtype=np.float16, mode="w+", shape=(80, SEM_H, SEM_W))
+        syn_dep[:] = np.linspace(0.1, 0.9, SEM_H, dtype=np.float16).reshape(1, SEM_H, 1)
+        syn_dep.flush()
 
         # Step 1: Extract synthetic V-JEPA 2 cold cache
         ext = extract_jepa_teacher_caches(
@@ -653,6 +715,7 @@ def run_self_test(arch_preset: str = DEFAULT_V50_PRESET) -> Dict[str, Any]:
         ns = argparse.Namespace(
             shard_dir=[s0],
             cache_dir=[],
+            depth_teacher_shards="0",
             out_dir=out_dir,
             arch_preset=arch_preset,
             epochs=1,
@@ -680,8 +743,8 @@ def run_self_test(arch_preset: str = DEFAULT_V50_PRESET) -> Dict[str, Any]:
         r2 = run_distill_training(ns2)
         assert len(r2["history"]) == 2 and [h["epoch"] for h in r2["history"]] == [1, 2]
 
-        # Step 4: Verify hard stop-grad isolation on live compute_v50_distill_step!
-        sv = _ShardJEPADistillView(s0)
+        # Step 4: Verify hard stop-grad isolation on live compute_v50_distill_step (BOTH debug_decoder & geo_neck!)
+        sv = _ShardJEPADistillView(s0, use_depth_teacher=True)
         ds_chk = V50JEPADistillDataset([sv], split=0, max_dt_step=2, drop_aug_prob=0.0)
         batch = next(iter(DataLoader(ds_chk, batch_size=2, shuffle=False)))
         m_chk = VisionV50_JEPADistilled(arch_preset=arch_preset, include_training_heads=True)
@@ -690,10 +753,20 @@ def run_self_test(arch_preset: str = DEFAULT_V50_PRESET) -> Dict[str, Any]:
         _, l_dbg, _, _ = compute_v50_distill_step(m_chk, batch, amp_dtype=torch.float32, device_type="cpu")
         l_dbg.backward()
         enc_leak = max(
-            (float(p.grad.abs().max().item()) for n, p in m_chk.named_parameters() if not n.startswith("debug_decoder.") and p.grad is not None),
+            (
+                float(p.grad.abs().max().item())
+                for n, p in m_chk.named_parameters()
+                if not n.startswith(("debug_decoder.", "geo_neck.")) and p.grad is not None
+            ),
             default=0.0,
         )
-        assert enc_leak == 0.0, f"Stop-grad leaked {enc_leak:.3e} from debug_decoder into VisionV50 encoder!"
+        assert enc_leak == 0.0, f"Stop-grad leaked {enc_leak:.3e} from debug_decoder/geo_neck into VisionV50 encoder!"
+        geo_grad = max(
+            (float(p.grad.abs().max().item()) for n, p in m_chk.named_parameters() if n.startswith("geo_neck.") and p.grad is not None),
+            default=0.0,
+        )
+        assert geo_grad > 0.0, "geo_neck received zero depth supervision gradient!"
+        assert r2["history"][-1]["val"]["depth_mae"] is not None and math.isfinite(r2["history"][-1]["val"]["depth_mae"])
 
         # Verify all saved weights finite
         ck = torch.load(r2["best_ckpt"], map_location="cpu", weights_only=False)
@@ -710,6 +783,7 @@ def run_self_test(arch_preset: str = DEFAULT_V50_PRESET) -> Dict[str, Any]:
             "ep2_val_grid_cos": r2["history"][-1]["val"]["grid_cos"],
             "ep2_val_glob_cos": r2["history"][-1]["val"]["glob_cos"],
             "ep2_stopgrad_debug_psnr": r2["history"][-1]["val"]["debug_psnr"],
+            "ep2_stopgrad_depth_mae": r2["history"][-1]["val"]["depth_mae"],
             "preview_png_bytes": os.path.getsize(r2["preview_png"]),
             "zero_nan_inf": True,
         }
@@ -721,6 +795,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="V5.0 V-JEPA 2 Student Distillation Trainer")
     ap.add_argument("--shard-dir", action="append", default=[])
     ap.add_argument("--cache-dir", action="append", default=[])
+    ap.add_argument("--depth-teacher-shards", default="0", help="Comma-separated shard indices allowed to supervise stop-grad geo_neck depth (default: '0' = base_125k Teacher-L ONLY!)")
     ap.add_argument("--out-dir", default="world_model/v50_trained")
     ap.add_argument("--arch-preset", default=DEFAULT_V50_PRESET, choices=list(V50_ARCH_PRESETS.keys()))
     ap.add_argument("--epochs", type=int, default=12)

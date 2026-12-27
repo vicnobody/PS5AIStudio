@@ -52,7 +52,7 @@ case "$CMD" in
     "$0" sync_code
     run_ssh "bash -lc '
       set -euo pipefail
-      python3 -c \"import transformers\" 2>/dev/null || pip install -q -U transformers accelerate safetensors einops
+      python3 -c \"import transformers, einops, timm, safetensors, accelerate; assert hasattr(transformers, '\''VJEPA2Model'\'')\" 2>/dev/null || pip install -q -U transformers accelerate safetensors einops timm
       cd $REMOTE_V5_DIR
       python3 -u v5_jepa/v50_jepa_extract_teacher.py \
         --shard-dir $REMOTE_BASE_125K \
@@ -109,7 +109,7 @@ case "$CMD" in
         done
       ) &
       HEARTBEAT_PID=\$!
-      python3 -c \"import transformers\" 2>/dev/null || pip install -q -U transformers accelerate safetensors einops
+      python3 -c \"import transformers, einops, timm, safetensors, accelerate; assert hasattr(transformers, 'VJEPA2Model')\" 2>/dev/null || pip install -q -U transformers accelerate safetensors einops timm
       cd \"\${V5_ABS}\"
       write_status \"extracting_vjepa2_teacher\" 0
       python3 -u v5_jepa/v50_jepa_extract_teacher.py \
@@ -126,15 +126,25 @@ case "$CMD" in
         --shard-dir \"\${HOME}/v40_train_workspace/shards\" \
         --cache-dir \"\${V5_ABS}/jepa_cache/base_125k\" \
         --cache-dir \"\${V5_ABS}/jepa_cache/shard_232k\" \
+        --depth-teacher-shards 0 \
         --out-dir \"\${V5_ABS}/out_v50\" \
         --arch-preset \"$ARCH_PRESET\" --epochs \"$EPOCHS\" --batch-size \"$DISTILL_BS\" --workers 6 \
         2>&1 | tee -a \"\$LOG_FILE\"
       write_status \"benchmarking_v50_vs_v31_gate\" 0
+      VAL50_MAN=\"\"
+      for cand_m in \"\${HOME}/v40_train_workspace/out_v40/previews_stage2a/v40_val50_manifest.json\" \"\${HOME}/v40_train_workspace/out_v40/v40_val50_manifest.json\"; do
+        if [[ -f \"\$cand_m\" ]]; then VAL50_MAN=\"\$cand_m\"; break; fi
+      done
+      VAL50_MAN_ARGS=()
+      [[ -n \"\$VAL50_MAN\" ]] && VAL50_MAN_ARGS=(--manifest \"\$VAL50_MAN\")
       python3 -u v5_jepa/v50_eval_jepa_vs_v31.py \
         --base-shard \"\${HOME}/v3_work/v3_cache\" \
         --extra-shard \"\${HOME}/v40_train_workspace/shards\" \
         --v31-ckpt \"\${HOME}/v3_work/v31_checkpoints/vision_v31_best.pt\" \
         --v50-ckpt \"\${V5_ABS}/out_v50/vision_v50_best.pt\" \
+        \${VAL50_MAN_ARGS[@]+\"\${VAL50_MAN_ARGS[@]}\"} \
+        --matched-decoder-steps 600 \
+        --matched-decoder-bs 32 \
         --out-dir \"\${V5_ABS}/out_v50/benchmark_v50_vs_v31\" \
         2>&1 | tee -a \"\$LOG_FILE\"
     ' </dev/null >/dev/null 2>&1 & echo \"Launched V5.0 Relay PID=\$!\""

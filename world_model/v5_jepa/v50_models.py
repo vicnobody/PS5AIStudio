@@ -597,7 +597,8 @@ class VisionV50_JEPADistilled(nn.Module):
         g_raw = self.global_head(g_cat)
         z_jepa_global = g_raw / torch.sqrt((g_raw * g_raw).sum(dim=-1, keepdim=True) + 1e-3)
 
-        depth, sem_logits = self.geo_neck(s1, s2, s3, s4)
+        # Hard stop-grad into geometric readout neck so depth/sem losses NEVER perturb V-JEPA 2 backbone!
+        depth, sem_logits = self.geo_neck(s1.detach(), s2.detach(), s3.detach(), s4.detach())
         game_state_logits = self.game_state_head(z_jepa_global)
 
         z_top = z_jepa[:, :, 0:6, :].mean(dim=(2, 3))

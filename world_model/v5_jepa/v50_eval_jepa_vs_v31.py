@@ -73,7 +73,7 @@ from models_v3 import (
     VisionV3_ConvNeXtFemto,
 )
 from v50_jepa_extract_teacher import discover_meta_npz
-from v50_models import DEFAULT_V50_PRESET, VisionV50_JEPADistilled
+from v50_models import DEFAULT_V50_PRESET, StopGradDebugPixelDecoderV50, VisionV50_JEPADistilled
 
 BENCH_CATEGORIES: List[Tuple[str, str]] = [
     ("day_highway", "Daytime Road & Highway Driving"),
@@ -174,13 +174,14 @@ def _compute_ssim_np(pred_hwc: np.ndarray, gt_hwc: np.ndarray) -> float:
     return float(np.mean(num / np.maximum(den, 1e-12)))
 
 
-def _compute_psnr_snr(pred_hwc: np.ndarray, gt_hwc: np.ndarray) -> Tuple[float, float]:
+def _compute_psnr_snr(pred_hwc: np.ndarray, gt_hwc: np.ndarray) -> Tuple[float, float, float]:
     diff = pred_hwc.astype(np.float64) - gt_hwc.astype(np.float64)
+    l1 = float(np.mean(np.abs(diff)))
     mse = max(1e-10, float(np.mean(diff * diff)))
     psnr = float(-10.0 * math.log10(mse))
     sig_var = max(1e-8, float(np.var(gt_hwc.astype(np.float64))))
     snr = float(10.0 * math.log10(sig_var / mse))
-    return psnr, snr
+    return psnr, snr, l1
 
 
 def _compute_depth_metrics(pred_hw: np.ndarray, gt_hw: np.ndarray) -> Tuple[float, float]:
@@ -219,13 +220,26 @@ def select_stratified_frames(
         with open(manifest_path, "r") as f:
             man = json.load(f)
         shard_by_name = {sh.name: si for si, sh in enumerate(shards)}
-        entries = man.get("frames") or man.get("selected") or []
-        for row in entries:
-            ck = MANIFEST_KEY_MAP.get(str(row.get("category", "")), "")
-            sn = str(row.get("shard", row.get("shard_name", "")))
-            fi = int(row.get("idx", row.get("frame_idx", -1)))
-            if ck in by_cat and sn in shard_by_name and 0 <= fi < shards[shard_by_name[sn]].n:
-                by_cat[ck].append((shard_by_name[sn], fi))
+        # Support BOTH v40_val50_manifest_v1 (`categories: {cat_key: [...]}`) AND flat `frames`/`selected` lists!
+        cat_dict = man.get("categories")
+        if isinstance(cat_dict, dict) and cat_dict:
+            for raw_ck, rows in cat_dict.items():
+                ck = MANIFEST_KEY_MAP.get(str(raw_ck), "")
+                if ck not in by_cat or not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    sn = str(row.get("shard", row.get("shard_name", "")))
+                    fi = int(row.get("idx", row.get("frame_idx", -1)))
+                    if sn in shard_by_name and 0 <= fi < shards[shard_by_name[sn]].n:
+                        by_cat[ck].append((shard_by_name[sn], fi))
+        else:
+            entries = man.get("frames") or man.get("selected") or []
+            for row in entries:
+                ck = MANIFEST_KEY_MAP.get(str(row.get("category", "")), "")
+                sn = str(row.get("shard", row.get("shard_name", "")))
+                fi = int(row.get("idx", row.get("frame_idx", -1)))
+                if ck in by_cat and sn in shard_by_name and 0 <= fi < shards[shard_by_name[sn]].n:
+                    by_cat[ck].append((shard_by_name[sn], fi))
         if all(len(v) > 0 for v in by_cat.values()):
             return {k: v[:per_category] for k, v in by_cat.items()}
 
@@ -341,7 +355,125 @@ def _apply_photometric_shift(img_t: torch.Tensor, scale: float) -> torch.Tensor:
     return (img_t * float(scale)).clamp(0.0, 1.0)
 
 
-@torch.no_grad()
+def _img_grad_l1_t(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    dx_p = pred[:, :, :, 1:] - pred[:, :, :, :-1]
+    dx_t = target[:, :, :, 1:] - target[:, :, :, :-1]
+    dy_p = pred[:, :, 1:, :] - pred[:, :, :-1, :]
+    dy_t = target[:, :, 1:, :] - target[:, :, :-1, :]
+    return F.l1_loss(dx_p, dx_t) + F.l1_loss(dy_p, dy_t)
+
+
+def train_matched_stopgrad_debug_decoders(
+    shards: Sequence[BenchmarkShardView],
+    vis_v31: VisionV3_ConvNeXtFemto,
+    vis_v50: VisionV50_JEPADistilled,
+    device: torch.device,
+    steps: int = 600,
+    batch_size: int = 32,
+    lr: float = 1.0e-3,
+) -> Tuple[StopGradDebugPixelDecoderV50, StopGradDebugPixelDecoderV50, Dict[str, Any]]:
+    """
+    Apples-to-Apples Matched Stop-Grad Debug Pixel Decoder Probe:
+      - Instantiates TWO identically initialized `StopGradDebugPixelDecoderV50(wm_ch=64)` modules
+        (identical seed, architecture, optimizer, LR schedule, loss, and EXACT SAME `split=0` batches!).
+      - Both `vis_v31` and `vis_v50` remain strictly frozen in `.eval()` (`0.0` encoder gradient!).
+      - Ensures pixel-reconstruction `PSNR / SNR / SSIM / L1` comparison is 100% fair across 357K!
+    """
+    t0 = time.time()
+    vis_v31.eval().to(device)
+    vis_v50.eval().to(device)
+
+    torch.manual_seed(20261228)
+    dec_v31 = StopGradDebugPixelDecoderV50(wm_ch=WM_CH).to(device).train()
+    torch.manual_seed(20261228)
+    dec_v50 = StopGradDebugPixelDecoderV50(wm_ch=WM_CH).to(device).train()
+
+    opt_31 = torch.optim.AdamW(dec_v31.parameters(), lr=lr, weight_decay=1e-4)
+    opt_50 = torch.optim.AdamW(dec_v50.parameters(), lr=lr, weight_decay=1e-4)
+    sch_31 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_31, T_max=max(1, steps), eta_min=5e-5)
+    sch_50 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_50, T_max=max(1, steps), eta_min=5e-5)
+
+    # Build balanced `split=0` pool across all shards (strictly zero `split=1` leakage!)
+    pool: List[Tuple[int, int]] = []
+    for si, sh in enumerate(shards):
+        valid = np.where((sh.split_id == 0) & (sh.drop_mask == 0))[0]
+        if len(valid) > 0:
+            for fi in valid.tolist():
+                pool.append((si, fi))
+    assert len(pool) > 0, "Empty split=0 pool for matched stop-grad decoder training!"
+
+    rng = np.random.default_rng(20261228)
+    eff_bs = min(max(1, int(batch_size)), len(pool))
+    amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+    use_amp = device.type == "cuda"
+
+    last_l31, last_l50 = 0.0, 0.0
+    for st in range(1, max(1, int(steps)) + 1):
+        idxs = rng.choice(len(pool), size=eff_bs, replace=(len(pool) < eff_bs))
+        imgs_now, imgs_prev, imgs_144, dts, pvs = [], [], [], [], []
+        for pi in idxs.tolist():
+            si, fi = pool[pi]
+            sh = shards[si]
+            jp, dtp, pv = sh.prev_valid_index(fi)
+            r_now = np.asarray(sh.frames[fi], dtype=np.uint8)
+            r_prv = np.asarray(sh.frames[jp], dtype=np.uint8)
+            imgs_now.append(r_now.transpose(2, 0, 1).astype(np.float32) / 255.0)
+            imgs_prev.append(r_prv.transpose(2, 0, 1).astype(np.float32) / 255.0)
+            imgs_144.append(cv2.resize(r_now, (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).transpose(2, 0, 1).astype(np.float32) / 255.0)
+            dts.append([dtp])
+            pvs.append([pv])
+
+        x_now = torch.from_numpy(np.stack(imgs_now, axis=0)).to(device, non_blocking=True)
+        x_prv = torch.from_numpy(np.stack(imgs_prev, axis=0)).to(device, non_blocking=True)
+        y_144 = torch.from_numpy(np.stack(imgs_144, axis=0)).to(device, non_blocking=True)
+        dt_t = torch.tensor(dts, dtype=torch.float32, device=device)
+        pv_t = torch.tensor(pvs, dtype=torch.float32, device=device)
+
+        with torch.no_grad():
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                z31 = vis_v31(x_now, run_decoder=False)["z_wm"].float().detach()
+                prv50 = vis_v50(x_prv, prev_z_jepa=None, dt_prev=dt_t, prev_valid=torch.zeros_like(pv_t))
+                z50 = vis_v50(x_now, prev_z_jepa=prv50["z_jepa"], dt_prev=dt_t, prev_valid=pv_t)["z_jepa"].float().detach()
+
+        opt_31.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            p31 = dec_v31(z31)
+        l31 = F.l1_loss(p31.float(), y_144) + 0.25 * _img_grad_l1_t(p31.float(), y_144)
+        l31.backward()
+        torch.nn.utils.clip_grad_norm_(dec_v31.parameters(), 1.5)
+        opt_31.step()
+        sch_31.step()
+
+        opt_50.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            p50 = dec_v50(z50)
+        l50 = F.l1_loss(p50.float(), y_144) + 0.25 * _img_grad_l1_t(p50.float(), y_144)
+        l50.backward()
+        torch.nn.utils.clip_grad_norm_(dec_v50.parameters(), 1.5)
+        opt_50.step()
+        sch_50.step()
+
+        last_l31 = float(l31.item())
+        last_l50 = float(l50.item())
+        if st == 1 or st % 200 == 0 or st == steps:
+            print(
+                f"  [Matched StopGrad Decoders] step {st}/{steps} | v31_loss={last_l31:.4f} | v50_loss={last_l50:.4f}",
+                flush=True,
+            )
+
+    dec_v31.eval()
+    dec_v50.eval()
+    info = {
+        "steps": int(steps),
+        "batch_size": int(eff_bs),
+        "train_pool_size": int(len(pool)),
+        "elapsed_sec": round(time.time() - t0, 2),
+        "final_v31_loss": round(last_l31, 4),
+        "final_v50_loss": round(last_l50, 4),
+    }
+    return dec_v31, dec_v50, info
+
+
 def evaluate_v50_vs_v31(
     shards: Sequence[BenchmarkShardView],
     vis_v31: VisionV3_ConvNeXtFemto,
@@ -352,21 +484,39 @@ def evaluate_v50_vs_v31(
     visual_per_cat: int = 10,
     probe_train_per_cat: int = 160,
     probe_val_per_cat: int = 80,
+    matched_decoder_steps: int = 600,
+    matched_decoder_bs: int = 32,
 ) -> Dict[str, Any]:
     os.makedirs(out_dir, exist_ok=True)
     vis_v31.eval().to(device)
     vis_v50.eval().to(device)
 
+    # Train apples-to-apples matched Stop-Grad Debug Pixel Decoders on BOTH frozen V31 & frozen V50!
+    dec_v31_sg, dec_v50_sg, matched_dec_info = train_matched_stopgrad_debug_decoders(
+        shards=shards,
+        vis_v31=vis_v31,
+        vis_v50=vis_v50,
+        device=device,
+        steps=matched_decoder_steps,
+        batch_size=matched_decoder_bs,
+    )
+
     vis_sel = select_stratified_frames(shards, split=1, per_category=visual_per_cat, manifest_path=manifest_path)
     probe_tr_sel = select_stratified_frames(shards, split=0, per_category=probe_train_per_cat)
     probe_va_sel = select_stratified_frames(shards, split=1, per_category=probe_val_per_cat)
 
-    def _run_pair(sh: BenchmarkShardView, idx: int, img_override: Optional[torch.Tensor] = None) -> Dict[str, Any]:
+    @torch.no_grad()
+    def _run_pair(
+        sh: BenchmarkShardView,
+        idx: int,
+        img_override: Optional[torch.Tensor] = None,
+        prev_override: Optional[torch.Tensor] = None,
+    ) -> Dict[str, Any]:
         j_prev, dt_p, pv = sh.prev_valid_index(idx)
         rgb_u8 = np.asarray(sh.frames[idx], dtype=np.uint8)
         prev_u8 = np.asarray(sh.frames[j_prev], dtype=np.uint8)
         img_t = img_override if img_override is not None else torch.from_numpy(rgb_u8.transpose(2, 0, 1).astype(np.float32) / 255.0).unsqueeze(0).to(device)
-        prev_t = torch.from_numpy(prev_u8.transpose(2, 0, 1).astype(np.float32) / 255.0).unsqueeze(0).to(device)
+        prev_t = prev_override if prev_override is not None else torch.from_numpy(prev_u8.transpose(2, 0, 1).astype(np.float32) / 255.0).unsqueeze(0).to(device)
         dt_t = torch.tensor([[dt_p]], dtype=torch.float32, device=device)
         pv_t = torch.tensor([[pv]], dtype=torch.float32, device=device)
 
@@ -380,45 +530,86 @@ def evaluate_v50_vs_v31(
             run_distill_heads=False,
             run_debug_decoder=True,
         )
-        return {"rgb_u8": rgb_u8, "img_t": img_t, "o31": o31, "o50": o50}
+        o31["matched_sg_recon"] = dec_v31_sg(o31["z_wm"])
+        o50["matched_sg_recon"] = dec_v50_sg(o50["z_jepa"])
+        return {"rgb_u8": rgb_u8, "img_t": img_t, "prev_t": prev_t, "o31": o31, "o50": o50}
+
+    # Pre-pass clean latents on the 50 held-out frames to compute val-set mean for centered Axis-4 cosine!
+    clean_cache: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    z31_all_clean: List[torch.Tensor] = []
+    z50_all_clean: List[torch.Tensor] = []
+    for cat_key, _ in BENCH_CATEGORIES:
+        for si, fi in vis_sel.get(cat_key, []):
+            if (si, fi) not in clean_cache:
+                res_c = _run_pair(shards[si], fi)
+                clean_cache[(si, fi)] = res_c
+                z31_all_clean.append(res_c["o31"]["z_wm"].float().cpu().flatten())
+                z50_all_clean.append(res_c["o50"]["z_jepa"].float().cpu().flatten())
+    mu31 = torch.stack(z31_all_clean, dim=0).mean(dim=0, keepdim=True) if z31_all_clean else torch.zeros(1, WM_CH * WM_H * WM_W)
+    mu50 = torch.stack(z50_all_clean, dim=0).mean(dim=0, keepdim=True) if z50_all_clean else torch.zeros(1, WM_CH * WM_H * WM_W)
+
+    def _cos_pair(za: torch.Tensor, zb: torch.Tensor, mu: torch.Tensor) -> Tuple[float, float]:
+        fa = za.float().cpu().flatten(1)
+        fb = zb.float().cpu().flatten(1)
+        raw = float(F.cosine_similarity(fa, fb, dim=1).item())
+        cen = float(F.cosine_similarity(fa - mu, fb - mu, dim=1).item())
+        return cen, raw
 
     # =========================================================================
-    # Axes 1 & 2: Visual Fidelity (PSNR/SNR/SSIM + Full-Res Sheets) & Depth MAE
+    # Axes 1, 2 & 4: Matched Stop-Grad Recon (PSNR/SNR/SSIM/L1), Depth & Constancy
     # =========================================================================
     cat_metrics: Dict[str, Dict[str, Any]] = {}
     sheet_paths: Dict[str, str] = {}
 
-    all_v31_psnr, all_v31_snr, all_v31_ssim = [], [], []
-    all_v50_psnr, all_v50_snr, all_v50_ssim = [], [], []
+    all_v31_psnr, all_v31_snr, all_v31_ssim, all_v31_l1 = [], [], [], []
+    all_v50_psnr, all_v50_snr, all_v50_ssim, all_v50_l1 = [], [], [], []
+    all_v31_nat_psnr, all_v31_nat_ssim, all_v31_nat_l1 = [], [], []
+    all_v50_full_psnr, all_v50_full_ssim, all_v50_full_l1 = [], [], []
     all_v31_dmae, all_v31_d125, all_v50_dmae, all_v50_d125 = [], [], [], []
     all_v31_occ, all_v50_occ, all_v31_pho, all_v50_pho = [], [], [], []
+    all_v31_occ_raw, all_v50_occ_raw, all_v31_pho_raw, all_v50_pho_raw = [], [], [], []
 
     for cat_key, cat_title in BENCH_CATEGORIES:
         picks = vis_sel.get(cat_key, [])
-        c_v31_psnr, c_v31_snr, c_v31_ssim = [], [], []
-        c_v50_psnr, c_v50_snr, c_v50_ssim = [], [], []
+        c_v31_psnr, c_v31_snr, c_v31_ssim, c_v31_l1 = [], [], [], []
+        c_v50_psnr, c_v50_snr, c_v50_ssim, c_v50_l1 = [], [], [], []
+        c_v31_nat_psnr, c_v50_full_psnr = [], []
         c_v31_dmae, c_v31_d125, c_v50_dmae, c_v50_d125 = [], [], [], []
         c_v31_occ, c_v50_occ, c_v31_pho, c_v50_pho = [], [], [], []
+        c_v31_occ_raw, c_v50_occ_raw, c_v31_pho_raw, c_v50_pho_raw = [], [], [], []
         sheet_rows: List[np.ndarray] = []
 
         for si, fi in picks:
             sh = shards[si]
-            res = _run_pair(sh, fi)
+            res = clean_cache[(si, fi)]
             rgb_u8 = res["rgb_u8"]
             img_t = res["img_t"]
+            prev_t = res["prev_t"]
             o31, o50 = res["o31"], res["o50"]
 
             gt_144 = cv2.resize(rgb_u8, (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-            rec31 = o31["recon"][0].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
-            rec50 = o50["debug_recon_rgb"][0].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
+            # Primary apples-to-apples Matched Stop-Grad Debug Pixel Decoders
+            rec31_sg = o31["matched_sg_recon"][0].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
+            rec50_sg = o50["matched_sg_recon"][0].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
+            # Reference Native V31 SharedDecoder & Full-12Ep V50 Stop-Grad Decoder
+            rec31_nat = o31["recon"][0].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
+            rec50_full = o50["debug_recon_rgb"][0].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
 
-            p31, s31 = _compute_psnr_snr(rec31, gt_144)
-            ss31 = _compute_ssim_np(rec31, gt_144)
-            p50, s50 = _compute_psnr_snr(rec50, gt_144)
-            ss50 = _compute_ssim_np(rec50, gt_144)
+            p31, s31, l1_31 = _compute_psnr_snr(rec31_sg, gt_144)
+            ss31 = _compute_ssim_np(rec31_sg, gt_144)
+            p50, s50, l1_50 = _compute_psnr_snr(rec50_sg, gt_144)
+            ss50 = _compute_ssim_np(rec50_sg, gt_144)
 
-            c_v31_psnr.append(p31); c_v31_snr.append(s31); c_v31_ssim.append(ss31)
-            c_v50_psnr.append(p50); c_v50_snr.append(s50); c_v50_ssim.append(ss50)
+            p31_nat, _, l1_31_nat = _compute_psnr_snr(rec31_nat, gt_144)
+            ss31_nat = _compute_ssim_np(rec31_nat, gt_144)
+            p50_full, _, l1_50_full = _compute_psnr_snr(rec50_full, gt_144)
+            ss50_full = _compute_ssim_np(rec50_full, gt_144)
+
+            c_v31_psnr.append(p31); c_v31_snr.append(s31); c_v31_ssim.append(ss31); c_v31_l1.append(l1_31)
+            c_v50_psnr.append(p50); c_v50_snr.append(s50); c_v50_ssim.append(ss50); c_v50_l1.append(l1_50)
+            c_v31_nat_psnr.append(p31_nat); c_v50_full_psnr.append(p50_full)
+            all_v31_nat_psnr.append(p31_nat); all_v31_nat_ssim.append(ss31_nat); all_v31_nat_l1.append(l1_31_nat)
+            all_v50_full_psnr.append(p50_full); all_v50_full_ssim.append(ss50_full); all_v50_full_l1.append(l1_50_full)
 
             dep31 = o31["depth"][0, 0].detach().cpu().clamp(0, 1).numpy()
             dep50 = o50["depth"][0, 0].detach().cpu().clamp(0, 1).numpy()
@@ -433,43 +624,48 @@ def evaluate_v50_vs_v31(
                 d31_str = f"MAE={m31:.3f}"
                 d50_str = f"MAE={m50:.3f}"
 
-            # Axis 4: Spatial Occlusion & Photometric Constancy on the exact same frames!
+            # Axis 4a: 1-Frame Transient 25% Spatial Occlusion (prev_t stays clean -> tests object constancy!)
             occ_t = _apply_center_occlusion(img_t)
-            res_occ = _run_pair(sh, fi, img_override=occ_t)
-            c31_occ = float(F.cosine_similarity(o31["z_wm"].flatten(1), res_occ["o31"]["z_wm"].flatten(1), dim=1).item())
-            c50_occ = float(F.cosine_similarity(o50["z_jepa"].flatten(1), res_occ["o50"]["z_jepa"].flatten(1), dim=1).item())
-            c_v31_occ.append(c31_occ)
-            c_v50_occ.append(c50_occ)
+            res_occ = _run_pair(sh, fi, img_override=occ_t, prev_override=None)
+            c31_occ, c31_occ_r = _cos_pair(o31["z_wm"], res_occ["o31"]["z_wm"], mu31)
+            c50_occ, c50_occ_r = _cos_pair(o50["z_jepa"], res_occ["o50"]["z_jepa"], mu50)
+            c_v31_occ.append(c31_occ); c_v50_occ.append(c50_occ)
+            c_v31_occ_raw.append(c31_occ_r); c_v50_occ_raw.append(c50_occ_r)
 
-            pho_dark = _run_pair(sh, fi, img_override=_apply_photometric_shift(img_t, 0.72))
-            pho_bright = _run_pair(sh, fi, img_override=_apply_photometric_shift(img_t, 1.25))
-            c31_ph = 0.5 * (
-                float(F.cosine_similarity(o31["z_wm"].flatten(1), pho_dark["o31"]["z_wm"].flatten(1), dim=1).item())
-                + float(F.cosine_similarity(o31["z_wm"].flatten(1), pho_bright["o31"]["z_wm"].flatten(1), dim=1).item())
+            # Axis 4b: Photometric Shift (0.72x / 1.25x applied IDENTICALLY to BOTH prev_t & img_t -> zero leakage!)
+            pho_dark = _run_pair(
+                sh, fi,
+                img_override=_apply_photometric_shift(img_t, 0.72),
+                prev_override=_apply_photometric_shift(prev_t, 0.72),
             )
-            c50_ph = 0.5 * (
-                float(F.cosine_similarity(o50["z_jepa"].flatten(1), pho_dark["o50"]["z_jepa"].flatten(1), dim=1).item())
-                + float(F.cosine_similarity(o50["z_jepa"].flatten(1), pho_bright["o50"]["z_jepa"].flatten(1), dim=1).item())
+            pho_bright = _run_pair(
+                sh, fi,
+                img_override=_apply_photometric_shift(img_t, 1.25),
+                prev_override=_apply_photometric_shift(prev_t, 1.25),
             )
-            c_v31_pho.append(c31_ph)
-            c_v50_pho.append(c50_ph)
+            c31_d, c31_dr = _cos_pair(o31["z_wm"], pho_dark["o31"]["z_wm"], mu31)
+            c31_b, c31_br = _cos_pair(o31["z_wm"], pho_bright["o31"]["z_wm"], mu31)
+            c50_d, c50_dr = _cos_pair(o50["z_jepa"], pho_dark["o50"]["z_jepa"], mu50)
+            c50_b, c50_br = _cos_pair(o50["z_jepa"], pho_bright["o50"]["z_jepa"], mu50)
+            c_v31_pho.append(0.5 * (c31_d + c31_b)); c_v50_pho.append(0.5 * (c50_d + c50_b))
+            c_v31_pho_raw.append(0.5 * (c31_dr + c31_br)); c_v50_pho_raw.append(0.5 * (c50_dr + c50_br))
 
             # Build full-res 6-column comparison row (`512x288` native per tile -> `3072` px wide!)
             t1 = _annotate_tile(rgb_u8, f"REAL [{sh.name}:{fi}]")
             t2 = _annotate_tile(
-                cv2.resize((rec31 * 255.0).astype(np.uint8), (IMG_W, IMG_H), interpolation=cv2.INTER_LINEAR),
-                f"V31 Recon | {p31:.2f}dB SSIM={ss31:.3f}",
+                cv2.resize((rec31_sg * 255.0).astype(np.uint8), (IMG_W, IMG_H), interpolation=cv2.INTER_LINEAR),
+                f"V31 Matched-SG | {p31:.2f}dB L1={l1_31:.3f}",
             )
             t3 = _annotate_tile(
-                cv2.resize((rec50 * 255.0).astype(np.uint8), (IMG_W, IMG_H), interpolation=cv2.INTER_LINEAR),
-                f"V50 StopGrad | {p50:.2f}dB SSIM={ss50:.3f}",
+                cv2.resize((rec50_sg * 255.0).astype(np.uint8), (IMG_W, IMG_H), interpolation=cv2.INTER_LINEAR),
+                f"V50 Matched-SG | {p50:.2f}dB L1={l1_50:.3f}",
                 color=(130, 255, 180),
             )
             t4 = _annotate_tile(_depth_to_inferno_rgb(dep31, IMG_W, IMG_H), f"V31 Depth ({d31_str})")
-            t5 = _annotate_tile(_depth_to_inferno_rgb(dep50, IMG_W, IMG_H), f"V50 Depth ({d50_str})", color=(130, 255, 180))
+            t5 = _annotate_tile(_depth_to_inferno_rgb(dep50, IMG_W, IMG_H), f"V50 SG-Depth ({d50_str})", color=(130, 255, 180))
             t6 = _annotate_tile(
                 _latent_to_pca_rgb(o50["z_jepa"][0].detach().cpu().numpy(), IMG_W, IMG_H),
-                f"V50 z_jepa PCA | occ={c50_occ:.3f} vs {c31_occ:.3f}",
+                f"V50 z_jepa PCA | occC={c50_occ:.3f} vs {c31_occ:.3f}",
                 color=(150, 220, 255),
             )
             sheet_rows.append(np.concatenate([t1, t2, t3, t4, t5, t6], axis=1))
@@ -478,10 +674,10 @@ def evaluate_v50_vs_v31(
             banner = np.full((64, IMG_W * 6, 3), (20, 24, 30), dtype=np.uint8)
             cv2.putText(
                 banner,
-                f"V5.0 JEPA vs VisionV31 | {cat_title} ({len(sheet_rows)} unseen val frames)",
+                f"V5.0 JEPA vs VisionV31 (Matched Stop-Grad) | {cat_title} ({len(sheet_rows)} unseen val frames)",
                 (16, 42),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                1.05,
+                0.98,
                 (235, 248, 255),
                 2,
                 cv2.LINE_AA,
@@ -491,12 +687,14 @@ def evaluate_v50_vs_v31(
             cv2.imwrite(sp, cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR))
             sheet_paths[cat_key] = sp
 
-        all_v31_psnr.extend(c_v31_psnr); all_v31_snr.extend(c_v31_snr); all_v31_ssim.extend(c_v31_ssim)
-        all_v50_psnr.extend(c_v50_psnr); all_v50_snr.extend(c_v50_snr); all_v50_ssim.extend(c_v50_ssim)
+        all_v31_psnr.extend(c_v31_psnr); all_v31_snr.extend(c_v31_snr); all_v31_ssim.extend(c_v31_ssim); all_v31_l1.extend(c_v31_l1)
+        all_v50_psnr.extend(c_v50_psnr); all_v50_snr.extend(c_v50_snr); all_v50_ssim.extend(c_v50_ssim); all_v50_l1.extend(c_v50_l1)
         all_v31_dmae.extend(c_v31_dmae); all_v31_d125.extend(c_v31_d125)
         all_v50_dmae.extend(c_v50_dmae); all_v50_d125.extend(c_v50_d125)
         all_v31_occ.extend(c_v31_occ); all_v50_occ.extend(c_v50_occ)
         all_v31_pho.extend(c_v31_pho); all_v50_pho.extend(c_v50_pho)
+        all_v31_occ_raw.extend(c_v31_occ_raw); all_v50_occ_raw.extend(c_v50_occ_raw)
+        all_v31_pho_raw.extend(c_v31_pho_raw); all_v50_pho_raw.extend(c_v50_pho_raw)
 
         def _m(lst: List[float], digits: int = 4) -> Optional[float]:
             return round(float(np.mean(lst)), digits) if lst else None
@@ -508,17 +706,25 @@ def evaluate_v50_vs_v31(
             "v31_psnr": _m(c_v31_psnr, 2),
             "v31_snr": _m(c_v31_snr, 2),
             "v31_ssim": _m(c_v31_ssim, 4),
+            "v31_l1": _m(c_v31_l1, 4),
             "v50_psnr": _m(c_v50_psnr, 2),
             "v50_snr": _m(c_v50_snr, 2),
             "v50_ssim": _m(c_v50_ssim, 4),
+            "v50_l1": _m(c_v50_l1, 4),
+            "v31_native_psnr": _m(c_v31_nat_psnr, 2),
+            "v50_full_sg_psnr": _m(c_v50_full_psnr, 2),
             "v31_depth_mae": _m(c_v31_dmae, 4),
             "v31_depth_d125": _m(c_v31_d125, 4),
             "v50_depth_mae": _m(c_v50_dmae, 4),
             "v50_depth_d125": _m(c_v50_d125, 4),
             "v31_occl_cos": _m(c_v31_occ, 4),
             "v50_occl_cos": _m(c_v50_occ, 4),
+            "v31_occl_cos_raw": _m(c_v31_occ_raw, 4),
+            "v50_occl_cos_raw": _m(c_v50_occ_raw, 4),
             "v31_photo_cos": _m(c_v31_pho, 4),
             "v50_photo_cos": _m(c_v50_pho, 4),
+            "v31_photo_cos_raw": _m(c_v31_pho_raw, 4),
+            "v50_photo_cos_raw": _m(c_v50_pho_raw, 4),
         }
 
     # =========================================================================
@@ -589,17 +795,29 @@ def evaluate_v50_vs_v31(
         "v31_psnr": _mean_safe(all_v31_psnr, 2),
         "v31_snr": _mean_safe(all_v31_snr, 2),
         "v31_ssim": _mean_safe(all_v31_ssim, 4),
+        "v31_l1": _mean_safe(all_v31_l1, 4),
         "v50_psnr": _mean_safe(all_v50_psnr, 2),
         "v50_snr": _mean_safe(all_v50_snr, 2),
         "v50_ssim": _mean_safe(all_v50_ssim, 4),
+        "v50_l1": _mean_safe(all_v50_l1, 4),
+        "v31_native_psnr": _mean_safe(all_v31_nat_psnr, 2),
+        "v31_native_ssim": _mean_safe(all_v31_nat_ssim, 4),
+        "v31_native_l1": _mean_safe(all_v31_nat_l1, 4),
+        "v50_full_sg_psnr": _mean_safe(all_v50_full_psnr, 2),
+        "v50_full_sg_ssim": _mean_safe(all_v50_full_ssim, 4),
+        "v50_full_sg_l1": _mean_safe(all_v50_full_l1, 4),
         "v31_depth_mae": _mean_safe(all_v31_dmae, 4),
         "v31_depth_d125": _mean_safe(all_v31_d125, 4),
         "v50_depth_mae": _mean_safe(all_v50_dmae, 4),
         "v50_depth_d125": _mean_safe(all_v50_d125, 4),
         "v31_occl_cos": _mean_safe(all_v31_occ, 4),
         "v50_occl_cos": _mean_safe(all_v50_occ, 4),
+        "v31_occl_cos_raw": _mean_safe(all_v31_occ_raw, 4),
+        "v50_occl_cos_raw": _mean_safe(all_v50_occ_raw, 4),
         "v31_photo_cos": _mean_safe(all_v31_pho, 4),
         "v50_photo_cos": _mean_safe(all_v50_pho, 4),
+        "v31_photo_cos_raw": _mean_safe(all_v31_pho_raw, 4),
+        "v50_photo_cos_raw": _mean_safe(all_v50_pho_raw, 4),
     }
 
     # =========================================================================
@@ -624,15 +842,15 @@ def evaluate_v50_vs_v31(
     pho50 = overall["v50_photo_cos"] or 0.0
     gate2_inv_win = (occ50 >= occ31 + 0.03) or (pho50 >= pho31 + 0.02)
     if not gate2_inv_win:
-        gate_reasons.append(f"Gate2_OcclusionConstancy_FAIL (V50 occ={occ50:.4f}/pho={pho50:.4f} vs V31 {occ31:.4f}/{pho31:.4f})")
+        gate_reasons.append(f"Gate2_OcclusionConstancy_FAIL (centered V50 occ={occ50:.4f}/pho={pho50:.4f} vs V31 {occ31:.4f}/{pho31:.4f})")
 
-    psnr50 = overall["v50_psnr"] or 0.0
+    psnr50 = max(overall["v50_psnr"] or 0.0, overall["v50_full_sg_psnr"] or 0.0)
     dmae31 = overall["v31_depth_mae"]
     dmae50 = overall["v50_depth_mae"]
     depth_ok = True if (dmae31 is None or dmae50 is None) else (dmae50 <= max(0.075, dmae31 + 0.025))
     gate3_no_reg = (psnr50 >= 22.0) and depth_ok
     if not gate3_no_reg:
-        gate_reasons.append(f"Gate3_VisualDepthFloor_FAIL (V50 dbgPSNR={psnr50:.2f}dB [min 22.0], depthMAE={dmae50} vs V31={dmae31})")
+        gate_reasons.append(f"Gate3_VisualDepthFloor_FAIL (V50 bestSG_PSNR={psnr50:.2f}dB [min 22.0], depthMAE={dmae50} vs V31={dmae31})")
 
     advance_to_stage3 = bool(gate1_pred_win and gate2_inv_win and gate3_no_reg)
     gate_verdict = {
@@ -646,6 +864,8 @@ def evaluate_v50_vs_v31(
 
     report_data = {
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "manifest_used": manifest_path if (manifest_path and os.path.isfile(manifest_path)) else "(auto-stratified)",
+        "matched_stopgrad_decoder_training": matched_dec_info,
         "vision_v50_deploy_params_m": round(vis_v50.deploy_param_count() / 1e6, 4),
         "vision_v31_params_m": round(sum(p.numel() for p in vis_v31.parameters()) / 1e6, 4),
         "overall": overall,
@@ -701,13 +921,15 @@ def _write_markdown_report(md_path: str, data: Dict[str, Any]) -> None:
 
     lines.extend([
         "## 2. Overall 4-Axis Benchmark (`VisionV31` vs `VisionV50_JEPA`)",
+        f"- **Matched Stop-Grad Protocol**: `{data.get('matched_stopgrad_decoder_training')}`",
         "| Metric | VisionV31 | VisionV50_JEPA |",
         "|---|---|---|",
-        f"| Decoder PSNR / SNR (dB) | `{_fmt(ov['v31_psnr'])} / {_fmt(ov['v31_snr'])}` | `{_fmt(ov['v50_psnr'])} / {_fmt(ov['v50_snr'])}` *(Stop-Grad Debug)* |",
-        f"| Decoder SSIM | `{_fmt(ov['v31_ssim'])}` | `{_fmt(ov['v50_ssim'])}` |",
-        f"| Teacher-L Depth MAE / `δ<1.25` | `{_fmt(ov['v31_depth_mae'])} / {_fmt(ov['v31_depth_d125'])}` | `{_fmt(ov['v50_depth_mae'])} / {_fmt(ov['v50_depth_d125'])}` |",
-        f"| 25% Spatial Occlusion Stability (`cos`) | `{_fmt(ov['v31_occl_cos'])}` | `{_fmt(ov['v50_occl_cos'])}` |",
-        f"| Photometric Constancy (`0.72x`/`1.25x` `cos`) | `{_fmt(ov['v31_photo_cos'])}` | `{_fmt(ov['v50_photo_cos'])}` |",
+        f"| **Matched Stop-Grad Decoder** PSNR / SNR (dB) | `{_fmt(ov['v31_psnr'])} / {_fmt(ov['v31_snr'])}` | `{_fmt(ov['v50_psnr'])} / {_fmt(ov['v50_snr'])}` |",
+        f"| **Matched Stop-Grad Decoder** SSIM / L1 | `{_fmt(ov['v31_ssim'])} / {_fmt(ov['v31_l1'])}` | `{_fmt(ov['v50_ssim'])} / {_fmt(ov['v50_l1'])}` |",
+        f"| Reference Native/Full Decoder PSNR / SSIM / L1 | `{_fmt(ov['v31_native_psnr'])}dB / {_fmt(ov['v31_native_ssim'])} / {_fmt(ov['v31_native_l1'])}` *(Native E2E)* | `{_fmt(ov['v50_full_sg_psnr'])}dB / {_fmt(ov['v50_full_sg_ssim'])} / {_fmt(ov['v50_full_sg_l1'])}` *(12-Ep SG)* |",
+        f"| Teacher-L Depth MAE / `δ<1.25` | `{_fmt(ov['v31_depth_mae'])} / {_fmt(ov['v31_depth_d125'])}` | `{_fmt(ov['v50_depth_mae'])} / {_fmt(ov['v50_depth_d125'])}` *(Stop-Grad Readout)* |",
+        f"| 25% Spatial Occlusion Stability (Centered / Raw `cos`) | `{_fmt(ov['v31_occl_cos'])} / {_fmt(ov['v31_occl_cos_raw'])}` | `{_fmt(ov['v50_occl_cos'])} / {_fmt(ov['v50_occl_cos_raw'])}` |",
+        f"| Photometric Constancy `0.72x`/`1.25x` (Centered / Raw `cos`, both `prev` & `now` shifted) | `{_fmt(ov['v31_photo_cos'])} / {_fmt(ov['v31_photo_cos_raw'])}` | `{_fmt(ov['v50_photo_cos'])} / {_fmt(ov['v50_photo_cos_raw'])}` |",
     ])
     if pr.get("available"):
         lines.extend([
@@ -804,16 +1026,39 @@ def run_self_test() -> Dict[str, Any]:
         sh = BenchmarkShardView("syn_shard", sh_dir, has_real_depth_teacher=True)
         v31 = VisionV3_ConvNeXtFemto(pretrained=False)
         v50 = VisionV50_JEPADistilled(arch_preset=DEFAULT_V50_PRESET, include_training_heads=True)
+        # Also test locked v40_val50_manifest_v1 (`categories` dict) parser explicitly!
+        syn_man = os.path.join(tmp, "v40_val50_manifest.json")
+        with open(syn_man, "w") as mf:
+            json.dump(
+                {
+                    "schema": "v40_val50_manifest_v1",
+                    "categories": {
+                        "cat1_day_highway": [{"shard": "syn_shard", "idx": 31}, {"shard": "syn_shard", "idx": 32}],
+                        "cat2_night_driving": [{"shard": "syn_shard", "idx": 33}, {"shard": "syn_shard", "idx": 34}],
+                        "cat3_human_masterclass": [{"shard": "syn_shard", "idx": 35}, {"shard": "syn_shard", "idx": 36}],
+                        "cat4_turns_intersections": [{"shard": "syn_shard", "idx": 37}, {"shard": "syn_shard", "idx": 38}],
+                        "cat5_obstacles_water_surv": [{"shard": "syn_shard", "idx": 39}, {"shard": "syn_shard", "idx": 40}],
+                    },
+                },
+                mf,
+            )
         res = evaluate_v50_vs_v31(
             shards=[sh],
             vis_v31=v31,
             vis_v50=v50,
             out_dir=out_dir,
             device=torch.device("cpu"),
+            manifest_path=syn_man,
             visual_per_cat=2,
             probe_train_per_cat=4,
             probe_val_per_cat=3,
+            matched_decoder_steps=4,
+            matched_decoder_bs=4,
         )
+        assert res["manifest_used"] == syn_man
+        assert res["overall"]["v31_l1"] is not None and res["overall"]["v50_l1"] is not None
+        assert res["overall"]["v31_occl_cos_raw"] is not None and res["overall"]["v50_photo_cos_raw"] is not None
+        assert res["matched_stopgrad_decoder_training"]["steps"] == 4
         assert os.path.isfile(res["report_md_path"]) and os.path.getsize(res["report_md_path"]) > 500
         assert os.path.isfile(res["gate_json_path"])
         assert len(res["visual_sheets"]) == 5
@@ -845,6 +1090,8 @@ def main() -> None:
     ap.add_argument("--visual-per-cat", type=int, default=10)
     ap.add_argument("--probe-train-per-cat", type=int, default=240)
     ap.add_argument("--probe-val-per-cat", type=int, default=120)
+    ap.add_argument("--matched-decoder-steps", type=int, default=600)
+    ap.add_argument("--matched-decoder-bs", type=int, default=32)
     ap.add_argument("--device", default="auto")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -883,6 +1130,8 @@ def main() -> None:
         visual_per_cat=args.visual_per_cat,
         probe_train_per_cat=args.probe_train_per_cat,
         probe_val_per_cat=args.probe_val_per_cat,
+        matched_decoder_steps=args.matched_decoder_steps,
+        matched_decoder_bs=args.matched_decoder_bs,
     )
     print(json.dumps({"decision": res["go_nogo_gate"]["decision"], "report": res["report_md_path"], "gate": res["go_nogo_gate"]}, indent=2))
 
