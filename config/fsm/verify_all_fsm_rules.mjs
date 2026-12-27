@@ -16675,6 +16675,167 @@ test("Pit Stop 159 (#1116 v134-pit159 — 4/4 Cross-Slice Low-Sedan Latch Reset 
   assert.equal(truckRes && truckRes.reason, "own_car_or_nonsedan_bailout");
 });
 
+test("Pit Stop 160 (#1119 v135-pit160 — 1/4 LOMBIKE / Bicycle Rack Avoidance & Zero-OCR Bicycle Dismount Bailout on E160 c06/c07): (a) detectBicycleOcr catches LOMBIKE/自行車/腳踏車/bicycle/bike while rejecting Pause/Shop menus, (b) lock_and_approach_target avoids LOMBIKE racks (pos:avoid_bicycle_rack), (c) opt_a_toggle_shield dismounts via K6-clean △ (pos:bicycle_dismount_bailout) on BOTH LOMBIKE OCR (<0.5s) AND zero-OCR bike riding (vehFrac<=0.08, lcV=0, !egoCarVisible, gps=0, egoSpeed>=0.14 for 2.0s) while NEVER bailing on real sedans!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(typeof C.detectBicycleOcr, "function");
+  for (const pos of [["LOMBIKE"], ["租借單車"], ["自行車"], ["腳踏車"], ["Press X to pedal bicycle"], ["BMX bike"]]) {
+    assert.equal(C.detectBicycleOcr({ s1: "on_foot", v3LiveOCRSample: pos }), true, `must detect bicycle OCR: ${pos.join(" ")}`);
+  }
+  for (const neg of [["儲存遊戲", "LOMBIKE"], ["給點顏色噴漆店", "出售", "單車"], ["菲斯特", "怒吼者"]]) {
+    assert.equal(C.detectBicycleOcr({ s1: "menu", v3LiveOCRSample: neg }), false, `must reject non-bike OCR: ${neg.join(" ")}`);
+  }
+
+  // (b) On-foot LOMBIKE rack avoidance (`pos:avoid_bicycle_rack`)
+  h.start("lock_and_approach_target", { maxSec: 3.0 });
+  const rRack = h.tick(makeObs({ dt: 0.10, s1: "on_foot", v3LiveOCRSample: ["LOMBIKE", "租借單車"] }));
+  assert.equal(rRack.flags.lastMaskedInputs.length, 0);
+  assert.equal(rRack.action.tag, "pos:avoid_bicycle_rack");
+  assert.equal(rRack.action.stage, "on_foot");
+  assert.ok(rRack.action.ly >= 0.40, "must backstep away from LOMBIKE rack");
+
+  // (c1) Zero-OCR bicycle riding physics (exact E160 c06 f=4229..4332 / c07 f=0..450!)
+  const hBike = createHost({ matcher: () => 0.0 });
+  hBike.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let sawTriBike = false;
+  let bikeRes = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hBike.tick(makeObs({
+      dt: 0.10, s1: i % 5 === 0 ? "in_vehicle" : "on_foot", engineRunning: true,
+      egoSpeed: 0.25, minimapDiff: 4.5, minimapGpsConf: 0.0,
+      vehFrac: 0.04, lowerCenterVehFrac: 0.00,
+      corridorRoad9: [0.5, 0.7, 0.8, 0.9, 0.9, 0.9, 0.8, 0.7, 0.5],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.04 },
+    }));
+    if (r.done) { bikeRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:bicycle_dismount_bailout" && r.action.buttons.includes("triangle")) {
+      assert.equal(r.action.stage, "door_prompt_triangle");
+      sawTriBike = true;
+    }
+  }
+  assert.equal(sawTriBike, true, "must fire K6-clean △ pos:bicycle_dismount_bailout on zero-OCR bicycle ride!");
+  assert.equal(bikeRes && bikeRes.reason, "bicycle_dismount_bailout");
+
+  // (c2) Real sedan (`egoCarVisible=true, vehFrac=0.25`) NEVER triggers bicycle bailout!
+  const hCar = createHost({ matcher: () => 0.0 });
+  hCar.start("opt_a_toggle_shield", { durationSec: 3.5, causalVehicleLatch: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  for (let i = 0; i < 30; i++) {
+    const r = hCar.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.30, minimapDiff: 8.0, minimapGpsConf: 0.0,
+      vehFrac: 0.25, lowerCenterVehFrac: 0.42,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.68 },
+    }));
+    assert.ok(!r.done || (r.result && r.result.reason !== "bicycle_dismount_bailout"), "real sedan must NEVER trigger bicycle bailout!");
+    if (r.done) break;
+  }
+});
+
+test("Pit Stop 160 (#1119 v135-pit160 — 2/4 Premature 0.48mi final_garage_homing Veto on E160 c05): (a) 3-frame (0.086s<0.10s) passing [spray] blip NEVER arms 2s homing coast, (b) live OCR '0.48 英里' (>=0.20 mi) vetoes final_garage_homing immediately, (c) genuine close arrival (0.06 英里 / 200 英尺) STILL enters pos:final_garage_homing!", () => {
+  // (a) 3-frame passing blip at 35Hz (`dt=1/35`, total 0.086s < 0.10s) -> ZERO coasting frames!
+  const hBlip = createHost({ matcher: () => 0.0 });
+  hBlip.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let coastTicksAfterBlip = 0;
+  for (let i = 0; i < 20; i++) {
+    const blip = i < 3;
+    const r = hBlip.tick(makeObs({
+      dt: 1 / 35, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.38, minimapDiff: 12.0,
+      minimapGpsConf: blip ? 0.24 : 0.0,
+      corridorDepth9: [0.80, 0.82, 0.84, 0.86, 0.86, 0.86, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.60, 0.75, 0.85, 0.90, 0.90, 0.90, 0.85, 0.75, 0.60],
+      route: blip
+        ? { active: true, destInMinimap: true, destDistNorm: 0.43, destBearing: -0.79 }
+        : { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+    }));
+    if (r.done) break;
+    if (!blip && r.action.tag === "pos:final_garage_homing") coastTicksAfterBlip++;
+  }
+  assert.equal(coastTicksAfterBlip, 0, `3-frame 0.086s passing [spray] blip must arm 0 coast frames, got ${coastTicksAfterBlip}`);
+
+  // (b) Live OCR '0.48 英里' vetoes final_garage_homing immediately even with destInMinimap=true!
+  const hFar = createHost({ matcher: () => 0.0 });
+  hFar.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rFar = hFar.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.35, minimapDiff: 10.0, minimapGpsConf: 0.80,
+    corridorDepth9: [0.80, 0.82, 0.84, 0.86, 0.86, 0.86, 0.84, 0.82, 0.80],
+    corridorRoad9:  [0.60, 0.75, 0.85, 0.90, 0.90, 0.90, 0.85, 0.75, 0.60],
+    route: { active: true, destInMinimap: true, destDistNorm: 0.43, destBearing: -0.79 },
+    v3LiveOCRSample: ["灣濱大道", "0.48 英里"],
+  }));
+  assert.notEqual(rFar.action.tag, "pos:final_garage_homing", "0.48 mi OCR must veto premature final_garage_homing!");
+
+  // (c) Genuine close arrival (`200 英尺` = 0.038 mi < 0.20 mi) STILL triggers pos:final_garage_homing!
+  const rNear = hFar.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22, minimapDiff: 5.0, minimapGpsConf: 0.90,
+    corridorDepth9: [0.80, 0.82, 0.84, 0.86, 0.86, 0.86, 0.84, 0.82, 0.80],
+    route: { active: true, destInMinimap: true, destDistNorm: 0.42, destBearing: -0.60 },
+    v3LiveOCRSample: ["200 英尺"],
+  }));
+  assert.equal(rNear.action.tag, "pos:final_garage_homing", "genuine 200ft arrival must enter pos:final_garage_homing!");
+});
+
+test("Pit Stop 160 (#1119 v135-pit160 — 3/4 E160 c02 Curb-Pin Opposite-Pullout Polarity Flip): on 2nd consecutive stuck reverse when GPS still pulls into the pinned left side (minimapNavSteer=-0.80, uL=0.38), ego_unstuck_pullout FLIPS opposite (+0.85) instead of pulling left (-0.85) 4x in a row (0 K6 masks, 0% r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 18.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const pulloutSigns = [];
+  let sawRevForNextPull = false;
+  for (let i = 0; i < 160; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.01, motion: 0.15, minimapDiff: 0.15, rawFrameDiff: 0.20,
+      minimapGpsConf: 1.0, minimapNavSteer: -0.80, minimapNearSteer: -0.75,
+      upperHoodLCR: [0.38, 0.44, 0.30],
+      corridorDepth9: [0.38, 0.40, 0.42, 0.44, 0.44, 0.40, 0.35, 0.30, 0.30],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.70, 0.60, 0.50, 0.40],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.62 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:ego_stuck_rev") {
+      sawRevForNextPull = true;
+    } else if (r.action.tag === "pos:ego_unstuck_pullout" && sawRevForNextPull) {
+      pulloutSigns.push(Math.sign(r.action.lx));
+      sawRevForNextPull = false;
+    }
+    if (pulloutSigns.length >= 2) break;
+  }
+  assert.ok(pulloutSigns.length >= 2, `expected >=2 pullout cycles, got ${pulloutSigns.length}`);
+  assert.equal(pulloutSigns[0], -1, `1st pullout should follow clear GPS left (-1), got ${pulloutSigns[0]}`);
+  assert.equal(pulloutSigns[1], 1, `2nd consecutive stuck pullout MUST flip opposite (+1) instead of repeating -0.85, got ${pulloutSigns[1]}`);
+});
+
+test("Pit Stop 160 (#1119 v135-pit160 — 4/4 End-to-End steal_and_sell_car Bicycle Dismount & Walkaway): dismounts LOMBIKE via △ (pos:bicycle_dismount_bailout), runs pos:own_car_or_nonsedan_walkaway, and clears all vehicle latches (0 K6 masks, 0% r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, driveSliceSec: 5.0, maxDriveSlices: 2, drive: { takeoverActConf: 1.01, takeoverOodConf: 1.01 } });
+  let dismountTicks = 0;
+  let walkawayTicks = 0;
+  for (let i = 0; i < 90; i++) {
+    const onBike = dismountTicks < 3;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: onBike ? "in_vehicle" : "on_foot",
+      engineRunning: onBike,
+      egoSpeed: onBike ? 0.25 : 0.05,
+      minimapDiff: onBike ? 4.0 : 1.0,
+      minimapGpsConf: 0.0,
+      vehFrac: 0.04,
+      lowerCenterVehFrac: 0.00,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.02 },
+      v3LiveOCRSample: onBike ? ["LOMBIKE", "自行車"] : [],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:bicycle_dismount_bailout" && r.action.buttons.includes("triangle")) dismountTicks++;
+    if (r.action.tag === "pos:own_car_or_nonsedan_walkaway" && r.action.ly <= -0.9) walkawayTicks++;
+    if (walkawayTicks >= 20) break;
+  }
+  assert.ok(dismountTicks >= 3, `must dismount LOMBIKE via △, got ${dismountTicks}`);
+  assert.ok(walkawayTicks >= 20, `must walk away from bicycle cleanly, got ${walkawayTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

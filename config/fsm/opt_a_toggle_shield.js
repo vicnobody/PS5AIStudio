@@ -478,9 +478,15 @@
     // Pit Stop 90 (#865/#867/#868 Direct User Iron Laws #1 & #2): Instant 0.5s in-seat own-Red-SUV & non-sedan bailout!
     // v134-pit159 (#1116 E159 c01 f=1253..1273): Track `confirmedLowSedanSec` so a passing GoPostal box van / truck
     // overlapping our confirmed low sedan (`isConfirmedNonRedSedan >= 1.5s`) NEVER triggers a false geometry-only bailout!
+    // v135-pit160 (#1119 E160 c02/c05/c06/c07): Track `bicycleRiderSec`, `destInMinimapHoldSec`/`destHomingCoastArmed`,
+    // and `lastPulloutSteerUsed` to break bicycle rides, premature 0.48mi homing coasts, and repeated same-side curb pins!
     let ownOrNonSedanEgoSec = 0;
     let sustainedOnFootSec = 0;
     let confirmedLowSedanSec = Number(globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__) || 0;
+    let bicycleRiderSec = 0;
+    let destInMinimapHoldSec = 0;
+    let destHomingCoastArmed = false;
+    let lastPulloutSteerUsed = 0;
     let personalCarNearOnFootSec = Number(globalThis.__PERSONAL_CAR_NEAR_TICKS__) > 0 ? 3.0 : 0.0;
     let personalCarVanishedOnBoard = false;
     const boatAbandonSec = (c.boatAbandonSec !== undefined && Number.isFinite(Number(c.boatAbandonSec)))
@@ -620,7 +626,21 @@
       } else if (everSawGps) {
         gpsClearedSec += dt;
       }
-      if (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true) {
+      const ocrDistTrack = (C && typeof C.parsePayNSprayDistanceMiles === "function")
+        ? C.parsePayNSprayDistanceMiles(obs)
+        : null;
+      const ocrDistMilesNow = (typeof ocrDistTrack === "number" && Number.isFinite(ocrDistTrack))
+        ? ocrDistTrack
+        : (ocrDistTrack && Number.isFinite(Number(ocrDistTrack.miles)) ? Number(ocrDistTrack.miles) : null);
+      const ocrFarFromShopNow = Boolean(
+        ocrDistMilesNow !== null &&
+        ocrDistMilesNow >= 0.20
+      );
+      if (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true && !ocrFarFromShopNow) {
+        destInMinimapHoldSec += dt;
+        if ((destInMinimapHoldSec + 1e-6) >= 0.10) {
+          destHomingCoastArmed = true;
+        }
         sinceDestInMinimapSec = 0;
         if (Number.isFinite(Number(obs.route.destBearing))) {
           lastDestBearing = clamp(Number(obs.route.destBearing), -1.0, 1.0);
@@ -634,7 +654,13 @@
           }
         }
       } else {
-        sinceDestInMinimapSec = Math.min(999, sinceDestInMinimapSec + dt);
+        destInMinimapHoldSec = 0;
+        if (ocrFarFromShopNow) {
+          destHomingCoastArmed = false;
+          sinceDestInMinimapSec = 999;
+        } else {
+          sinceDestInMinimapSec = Math.min(999, sinceDestInMinimapSec + dt);
+        }
       }
       if (sinceCloseBaySec < 999) {
         sinceCloseBaySec = Math.min(999, sinceCloseBaySec + dt);
@@ -2048,6 +2074,7 @@
         healthyDriveSec += dt;
         if (healthyDriveSec >= 10.0) {
           repeatStuckStreak = 0;
+          lastPulloutSteerUsed = 0;
         }
       } else if (motion < 0.8) {
         healthyDriveSec = 0;
@@ -2321,14 +2348,20 @@
               unstuckPulloutSteer = clamp(C.CORRIDOR_X[bestBayIdx] * 0.92, -0.85, 0.85);
               unstuckPulloutR2 = 0.32;
               unstuckPulloutLeftSec = 1.45;
-            } else if (gpsPullConf >= 0.45 && Math.abs(gpsPullNav) >= 0.25 && gpsSideClear >= 0.35) {
+            } else if (repeatStuckStreak <= 1 && gpsPullConf >= 0.45 && Math.abs(gpsPullNav) >= 0.25 && gpsSideClear >= 0.35) {
               unstuckPulloutSteer = clamp(gpsPullSign * 0.85, -0.85, 0.85);
               unstuckPulloutR2 = 0.55;
-              unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : (repeatStuckStreak >= 2 ? 1.15 : 0.85);
+              unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : 0.85;
+            } else if (repeatStuckStreak >= 2 && Math.abs(lastPulloutSteerUsed) >= 0.25) {
+              // v135-pit160 (#1119 E160 c02 40s curb-pin fix): On repeated consecutive stuck cycles, NEVER pull
+              // back into the exact same GPS-pinned side 4x in a row — flip OPPOSITE `lastPulloutSteerUsed`!
+              unstuckPulloutSteer = clamp((lastPulloutSteerUsed >= 0 ? -1 : 1) * 0.85, -0.85, 0.85);
+              unstuckPulloutR2 = 0.55;
+              unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : 1.25;
             } else {
               unstuckPulloutSteer = clamp(-egoUnstuckSteer * 0.85, -0.85, 0.85);
               unstuckPulloutR2 = 0.55;
-              unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : (repeatStuckStreak >= 2 ? 1.15 : 0.85);
+              unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : (repeatStuckStreak >= 2 ? 1.25 : 0.85);
             }
           }
         }
@@ -2509,6 +2542,8 @@
       const maxHomingCoastSec = lastDestDistNorm <= 0.55 ? 2.15 : 1.2;
       const homingCoastingNow = Boolean(
         !liveDestInH &&
+        !ocrFarFromShopNow &&
+        destHomingCoastArmed &&
         sinceDestInMinimapSec <= maxHomingCoastSec &&
         (Number(obs.minimapGpsConf) || 0) < 0.15 &&
         lastDestDistNorm <= 0.62 &&
@@ -2573,6 +2608,7 @@
 
       const inFinalGarageHoming = Boolean(
         !activeTag &&
+        !ocrFarFromShopNow &&
         inCourtyardVehicleNow &&
         !k3EngineOff &&
         !allDrivingOff &&
@@ -3285,6 +3321,63 @@
         }
       } else {
         ownOrNonSedanEgoSec = 0;
+      }
+
+      // v135-pit160 (#1119 E160 c06/c07 LOMBIKE Rental Bicycle Dismount Bailout — User Iron Law #1!):
+      // Catches BOTH explicit bicycle OCR (`LOMBIKE` / `自行車` / `腳踏車` / `單車` / `bicycle` / `bike`)
+      // AND zero-OCR bicycle riding physics (`vehFrac <= 0.08 && lowerCenterVehFrac <= 0.05 && !egoCarVisible &&
+      // egoCarCoverage < 0.22 && minimapGpsConf < 0.35` while actively moving/pedaling on road for >= 2.0s)!
+      const bikeOcrNow = Boolean(C && typeof C.detectBicycleOcr === "function" && C.detectBicycleOcr(obs));
+      const hasMmBike = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmBike = hasMmBike ? Number(obs.minimapDiff) : 0.0;
+      const egoCovBike = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage))) ? Number(obs.traffic.egoCarCoverage) : 0.0;
+      const egoVisBike = Boolean(obs.traffic && obs.traffic.egoCarVisible === true);
+      const hasLiveVehFracBike = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+      const lowLowerCenterBikeOk = (obs.lowerCenterVehFrac === undefined || obs.lowerCenterVehFrac === null || !Number.isFinite(Number(obs.lowerCenterVehFrac)))
+        ? true
+        : (Number(obs.lowerCenterVehFrac) <= 0.05);
+      const zeroCarBodyOnRoadMove = Boolean(
+        hasLiveVehFracBike &&
+        Number(obs.vehFrac) <= 0.08 &&
+        lowLowerCenterBikeOk &&
+        !egoVisBike &&
+        egoCovBike < 0.22 &&
+        (Number(obs.minimapGpsConf) || 0) < 0.35 &&
+        (egoInfo.egoSpeed >= 0.14 || (hasMmBike && mmBike >= 1.8) || (act.r2 >= 0.20 && motion >= 1.5)) &&
+        (!hasRoadSemSeg || maxRoad9 >= 0.15)
+      );
+      if (!allDrivingOff && inDrivingContext && (bikeOcrNow || zeroCarBodyOnRoadMove)) {
+        bicycleRiderSec += bikeOcrNow ? Math.max(dt, 0.40) : dt;
+        const bikeTriggerNow = bikeOcrNow ? ((bicycleRiderSec + 1e-6) >= 0.35) : ((bicycleRiderSec + 1e-6) >= 2.0);
+        if (bikeTriggerNow) {
+          bicycleRiderSec = 0;
+          confirmedLowSedanSec = 0;
+          globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+          let bDis = 0;
+          while (bDis < 0.35 && elapsed < durationSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:bicycle_dismount_bailout" };
+            const bdt = stepDt(ctx.obs);
+            bDis += bdt;
+            elapsed += bdt;
+          }
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          return {
+            ok: true,
+            reason: "bicycle_dismount_bailout",
+            unsellableBicycle: true,
+            s1: (ctx.obs && ctx.obs.s1) || "on_foot",
+            needsHotwire: false,
+            causalVehicleLatched: false,
+            vehicleConfirmedDriven: false,
+            interventions: interventions + 1,
+            elapsed: elapsed,
+          };
+        }
+      } else if (egoVisBike || (hasVehSemSeg && (Number(obs.vehFrac) >= 0.14 || Number(obs.lowerCenterVehFrac) >= 0.18))) {
+        bicycleRiderSec = 0;
+      } else if (bicycleRiderSec > 0) {
+        bicycleRiderSec = Math.max(0, bicycleRiderSec - dt * 0.5);
       }
 
       // Pit Stop 85 (#842) + Pit Stop 101 (#906 E101 c07/c08 High-Speed Open-Ocean Yacht `何蘭達 托藍` Cure!):
@@ -4461,6 +4554,9 @@
         act.tag = makeTag("neural_passthrough", toggles, false);
       }
 
+      if (activeTag && activeTag.indexOf("ego_unstuck_pullout") >= 0 && Math.abs(Number(act.lx)) >= 0.25) {
+        lastPulloutSteerUsed = Number(act.lx);
+      }
       prevCmdDrivingActuation = Boolean(
         act.stage === "driving" &&
         (Number(act.r2) >= 0.25 || Number(act.l2) >= 0.40)

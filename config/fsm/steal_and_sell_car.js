@@ -4223,6 +4223,32 @@
             continue;
           }
 
+          if (driveRes && (driveRes.reason === "bicycle_dismount_bailout" || driveRes.unsellableBicycle === true)) {
+            // v135-pit160 (#1119 E160 c06/c07 LOMBIKE bicycle already dismounted via △):
+            // Settle 0.45s then walk cleanly away 4.5s (`pos:own_car_or_nonsedan_walkaway`) and clear ALL vehicle latches!
+            let bkWait = 0;
+            while (bkWait < 0.45 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              cycleYielded = true;
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+              bkWait += stepDt(ctx.obs);
+            }
+            let bkWalk = 0;
+            while (bkWalk < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+              cycleYielded = true;
+              yield { lx: 0.45, ly: -1.0, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+              bkWalk += stepDt(ctx.obs);
+            }
+            summary.bicycleBailouts = (summary.bicycleBailouts || 0) + 1;
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+            summary.payNSprayMarked = false;
+            summary.payNSpraySkippedAlreadyActive = false;
+            summary.alreadyInVehicle = false;
+            summary.stolen = false;
+            break;
+          }
+
           if (driveRes && driveRes.reason === "own_car_or_nonsedan_bailout") {
             // Pit Stop 90 (#865/#867/#868): Instant 0.5s in-seat own-Red-SUV / non-sedan bailout -> △ exit + 4.0s walkaway!
             let ocTri = 0;

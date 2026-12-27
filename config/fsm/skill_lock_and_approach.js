@@ -1103,6 +1103,30 @@
         waterfrontRetreatLeftSec = 0.0;
       }
 
+      // v135-pit160 (#1119 E160 c06/c07 LOMBIKE Rental Bike Rack Avoidance — User Iron Law #1!):
+      // Never lock onto or steal a bicycle/LOMBIKE rack on foot — backstep & turn away cleanly (`pos:avoid_bicycle_rack`)!
+      const C_bikeLa = globalThis.__FSM_DRIVING_CORE__;
+      if (obs.s1 === "on_foot" && C_bikeLa && typeof C_bikeLa.detectBicycleOcr === "function" && C_bikeLa.detectBicycleOcr(obs)) {
+        track.locked = false;
+        track.dipStreak = 0;
+        closeContactStreakSec = 0.0;
+        phase = "acquire_target";
+        yield {
+          lx: 0.75,
+          ly: 0.55,
+          rx: 0.38,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: [],
+          stage: "on_foot",
+          tag: "pos:avoid_bicycle_rack",
+        };
+        const bkDt = stepDt(ctx.obs);
+        totalElapsed += bkDt;
+        continue;
+      }
+
       // Pit Stop 94 (#883 E94 c07..c09 / e94_end_frame.png Top-Down Nadir Floor-Stare Camera Recovery!):
       // While `s1 === "on_foot"` (not in water/menu/dock), whenever ALL 9 forward depth sectors read uniformly
       // close/ground (`Math.max(...D) < 0.42`, excluding nose-pinned 3m wall `uC < 0.25 && motion < 0.35`)

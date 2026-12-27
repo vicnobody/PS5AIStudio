@@ -2611,6 +2611,47 @@
     );
   }
 
+  // v135-pit160 (#1119 E160 c06/c07 LOMBIKE rental bicycle grab & ride):
+  // Detect bicycle / rental-bike rack OCR while strictly excluding Pause / Map / Pay 'n' Spray menus!
+  function detectBicycleOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    const low = raw.toLowerCase();
+    const shopCheck = detectPayNSprayShopOcr(obs);
+    if (
+      (shopCheck && (shopCheck.shopOpen || shopCheck.strongShopMenu || shopCheck.pauseOrSettingsUi || shopCheck.sellConfirmModal)) ||
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("繼續遊戲") >= 0 ||
+      compact.indexOf("地圖") >= 0 ||
+      compact.indexOf("設定") >= 0
+    ) {
+      return false;
+    }
+    return Boolean(
+      low.indexOf("lombike") >= 0 ||
+      compact.indexOf("自行車") >= 0 ||
+      compact.indexOf("腳踏車") >= 0 ||
+      compact.indexOf("租借單車") >= 0 ||
+      compact.indexOf("單車") >= 0 ||
+      compact.indexOf("踩踏") >= 0 ||
+      low.indexOf("bicycle") >= 0 ||
+      low.indexOf("tri-cycles") >= 0 ||
+      /\bbmx\b/i.test(raw) ||
+      /\bbike\b/i.test(raw) ||
+      /\bpedal\b/i.test(raw)
+    );
+  }
+
   // v132-pit157 (#1107 E156 c03 116s false s1="menu" loop fix):
   // Nighttime/dark car interiors can fool VisionV31 into classifying live driving as `s1 === "menu"`.
   // Return true ONLY when ALL hold:
@@ -3403,6 +3444,7 @@
     detectPassengerSeatOcr: detectPassengerSeatOcr,
     detectDamagedEngineOcr: detectDamagedEngineOcr,
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
+    detectBicycleOcr: detectBicycleOcr,
     isFalseMenuInLiveDriving: isFalseMenuInLiveDriving,
     detectSmartphoneOcr: detectSmartphoneOcr,
     detectPauseOrMapMenuOcr: detectPauseOrMapMenuOcr,
