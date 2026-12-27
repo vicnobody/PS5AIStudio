@@ -2168,8 +2168,15 @@
 
         // v127-pit148 (#1069 Phase 2 Apex Throttle Cap + Phase 3 Exit Smooth Acceleration in evade_police_drive):
         // NEVER full-throttle (`r2 = 0.85+`) while turning (`|lx| >= 0.28 || |nearSteer| >= 0.35`) even under 1-2★ chase!
-        // Preserves roadblock emergency bypass (`pos:evade_police_swerve` with no closing traffic) & straight open-asphalt escape (`|lx| < 0.22`).
-        if (tag !== "pos:evade_police_swerve" && l2 <= 0.05) {
+        // v168-pit196 (#1344 E196 c02 `0.68 mi` Rebla GTS raised plaza curb -> 3★ death): Exempt low-speed / dead-stop
+        // curb launches (`mm < 4.5 && uC >= 0.55`, `flow < 0.018 && uC >= 0.50`, or `motion < 1.5`) from `evApexCap`
+        // (matching `opt_a_toggle_shield.js:3337`) so climbing a 10cm curb NEVER gets crushed to `r2 = 0.22`!
+        const isDeadStopLaunchEv = Boolean(
+          (hasMmEv && mmEv < 4.5 && uC >= 0.55) ||
+          (hasFlowEv && flowEv < 0.018 && uC >= 0.50) ||
+          motion < 1.5
+        );
+        if (tag !== "pos:evade_police_swerve" && l2 <= 0.05 && !isDeadStopLaunchEv) {
           if (C && typeof C.computeCornerApexR2Cap === "function") {
             const evApexCap = C.computeCornerApexR2Cap(lx, nearOrS4Ev, gpsConfEv);
             if (evApexCap < 1.0) {

@@ -4753,15 +4753,51 @@
           (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
           (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
         );
+        // v168-pit196 (#1344 E196 c03 f=2588 & c05 f=852 on-foot Pause-Map -> `$ 無載具可出售` cure!):
+        // 1) Raise `uncorroboratedInVehBlip` when `!engineRunning && !egoCarVisible && gps < 0.25` to `vf < 0.25 || cov < 0.15`
+        //    (blocking 3-frame parked-car pass flickers like `c03 f=2588` `vf=0.141, cov=0` while preserving real seated cars!).
+        // 2) Add post-`steal_getaway` seated check: if NPC sped off (`stoleThisCycle && !engineRunning && gps < 0.25 &&
+        //    (vf < 0.12 || (!egoCarVisible && cov < 0.15))`), skip Map open and clear latches straight back to car search!
+        const preMapTr = (ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic : null;
+        const preMapEgoVis = Boolean(preMapTr && preMapTr.egoCarVisible === true);
+        const hasPreMapCov = Boolean(preMapTr && preMapTr.egoCarCoverage !== undefined && preMapTr.egoCarCoverage !== null && Number.isFinite(Number(preMapTr.egoCarCoverage)));
+        const preMapCov = hasPreMapCov ? Number(preMapTr.egoCarCoverage) : 1.0;
+        const hasPreMapVf = Boolean(ctx.obs && ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac)));
+        const preMapVf = hasPreMapVf ? Number(ctx.obs.vehFrac) : 1.0;
         const uncorroboratedInVehBlip = Boolean(
           !stoleThisCycle &&
           !causalVehicleLatched &&
           ctx.obs &&
           ctx.obs.s1 === "in_vehicle" &&
-          ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number(ctx.obs.vehFrac) < 0.12 &&
-          !(ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true) &&
-          (Number(ctx.obs.minimapGpsConf) || 0) < 0.25
+          !preMapEgoVis &&
+          (Number(ctx.obs.minimapGpsConf) || 0) < 0.25 &&
+          (
+            (hasPreMapVf && preMapVf < 0.12) ||
+            (ctx.obs.engineRunning !== true && ((hasPreMapVf && preMapVf < 0.25) || (hasPreMapCov && preMapCov < 0.15)))
+          )
         );
+        const noSeatedCarAfterGetaway = Boolean(
+          stoleThisCycle &&
+          ctx.obs &&
+          ctx.obs.engineRunning !== true &&
+          (Number(ctx.obs.minimapGpsConf) || 0) < 0.25 &&
+          (
+            (hasPreMapVf && preMapVf < 0.12) ||
+            (!preMapEgoVis && hasPreMapCov && preMapCov < 0.15)
+          )
+        );
+        if (noSeatedCarAfterGetaway) {
+          causalVehicleLatched = false;
+          summary.stolen = false;
+          summary.alreadyInVehicle = false;
+          summary.payNSprayMarked = false;
+          waypointFailCooldownSec = Math.max(waypointFailCooldownSec, 5.0);
+          clearStolenSedanConfirmation();
+          if (!continuous) {
+            return { ok: false, stage: "steal_getaway", reason: "no_seated_car_after_getaway", summary: summary };
+          }
+          continue;
+        }
         const seatedVisualPreMap = Boolean((ctx.obs && ctx.obs.s1 === "in_vehicle" && !uncorroboratedInVehBlip) || stolenCrossModalPreMap);
         const alreadyAtPayNSprayPreMap = Boolean(
           ctx.obs && ctx.obs.route && typeof ctx.obs.route === "object" &&
