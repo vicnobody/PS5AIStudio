@@ -820,6 +820,10 @@
     let prevPierZeroConf = false;
     let prevPierAllWater = false;
     let marinaPierActive = false;
+    let marinaPierLowConfSec = 0.0;
+    let marinaPierLockedSign = 0.0;
+    let waterEdgeMemorySec = 0.0;
+    let lastWaterEdgeSafeSign = -1.0;
     // v134-pit159 (#1116 E159 c05 bayfront boardwalk walk-in when minimapGeo.landConf === 0!):
     let waterfrontVisualSec = 0.0;
     let waterfrontRetreatLeftSec = 0.0;
@@ -833,6 +837,9 @@
     let seawallLadderClimbLeftSec = 0.0;
     let seawallRev180LeftSec = 0.0;
     let seawallRev180Sign = -1.0;
+    let seawallParallelLeftSec = 0.0;
+    let seawallParallelTurnSec = 0.0;
+    let seawallParallelSign = -1.0;
     let fastTrafficOnlySec = 0.0;
     let glassWallStallSec = 0.0;
     let inVehConfirmSec = 0.0;
@@ -1164,7 +1171,12 @@
         // Reset ladder-up fail counter on dry road; require genuine close wall or stalled climbing (`uC < 0.50 || minU < 0.40 || mot < 1.5`)
         // so bobbing in open water (`u=[0.82, 0.84, 0.78], mot=6.45, flw=0.010`) NEVER triggers false ladder climbs;
         // and after >=2 failed angled climbs without reaching asphalt, pivot 180° back out into open water (`pos:swim_to_shore_reverse_180`)!
-        if (corridor.maxRoad9 >= 0.12 || (Number(obs.roadFrac) || 0) >= 0.08) {
+        const lRoad = mgPier ? (Number(mgPier.roadAhead) || 0.0) : 0.0;
+        const stillSurroundedBySeawallWater = Boolean(
+          mgPier && lConf >= 0.50 && lRoad < 0.10 &&
+          ((lWL >= 0.40 && lWR >= 0.40) || (lWA + lWL + lWR) >= 0.65)
+        );
+        if (!stillSurroundedBySeawallWater && (corridor.maxRoad9 >= 0.12 || (Number(obs.roadFrac) || 0) >= 0.08 || (mgPier && lConf >= 0.50 && lRoad >= 0.15))) {
           globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
         }
         const ladderUpFailsNow = Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0;
@@ -1184,6 +1196,43 @@
           (wfLad >= 0.10 || uCValLad < 0.45 || minULad < 0.35) &&
           (motLad < 1.2 || (hasFlowLad && flowLad < 0.025))
         );
+        const S_ladOcr = globalThis.__FSM_SURVIVAL_SF__;
+        const swimOcrLadNow = Boolean(S_ladOcr && typeof S_ladOcr.detectSwimOcrPrompt === "function" && S_ladOcr.detectSwimOcrPrompt(obs));
+        if (swimOcrLadNow) {
+          seawallLadderStallSec = 0.0;
+          seawallLadderClimbLeftSec = 0.0;
+          return {
+            ok: false,
+            reason: "interrupt_in_water",
+            finalVehBox: track.lastBox,
+            stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+          };
+        }
+        if (seawallParallelLeftSec > 0) {
+          seawallParallelLeftSec = Math.max(0.0, seawallParallelLeftSec - dtProbe);
+          seawallParallelTurnSec = Math.max(0.0, seawallParallelTurnSec - dtProbe);
+          if (seawallParallelLeftSec <= 0) {
+            // Completed 5.0s parallel sweep past rubber tire / blank seawall -> allow probing a NEW ladder ahead!
+            globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+          }
+          track.locked = false;
+          phase = "acquire_target";
+          const turningPar = seawallParallelTurnSec > 0;
+          yield {
+            lx: turningPar ? clamp(seawallParallelSign * 0.75, -0.85, 0.85) : 0.0,
+            ly: turningPar ? -0.55 : -0.90,
+            rx: turningPar ? clamp(seawallParallelSign * 0.42, -0.42, 0.42) : 0.0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:swim_to_shore_wall_follow",
+          };
+          const pdtPar = stepDt(ctx.obs);
+          totalElapsed += pdtPar;
+          continue;
+        }
         if (seawallRev180LeftSec > 0) {
           seawallRev180LeftSec = Math.max(0.0, seawallRev180LeftSec - dtProbe);
           track.locked = false;
@@ -1201,6 +1250,38 @@
           };
           const rdt180 = stepDt(ctx.obs);
           totalElapsed += rdt180;
+          continue;
+        }
+        // v184-tire-fakeladder-and-waterfront-cure (E214 c18/c19 27.3s hanging rubber boat-fender tire fake-ladder trap!):
+        // After 1 failed 4.0s head-on `seawall_ladder_climb_up` burst with zero road progress (`fails >= 1`), NEVER
+        // loop endlessly pushing face-first into a rubber tire fender — pivot 90° parallel along the seawall
+        // (`pos:swim_to_shore_wall_follow`: 2.0s turn + 3.0s straight parallel glide, alternating side) to find the real ladder!
+        const blockedByHeadOnTireFail = Boolean(headOnLadderNow && ladderUpFailsNow >= 1 && seawallLadderClimbLeftSec <= 0);
+        if (blockedByHeadOnTireFail) {
+          seawallLadderStallSec = 0.0;
+          seawallLadderClimbLeftSec = 0.0;
+          const parPhase = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
+          globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = (parPhase + 1) % 2;
+          seawallParallelSign = (parPhase % 2 === 0)
+            ? (lWL >= lWR ? -1.0 : 1.0)
+            : (lWL >= lWR ? 1.0 : -1.0);
+          seawallParallelTurnSec = 2.0;
+          seawallParallelLeftSec = 5.0;
+          track.locked = false;
+          phase = "acquire_target";
+          yield {
+            lx: clamp(seawallParallelSign * 0.75, -0.85, 0.85),
+            ly: -0.55,
+            rx: clamp(seawallParallelSign * 0.42, -0.42, 0.42),
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:swim_to_shore_wall_follow",
+          };
+          const pdtPar0 = stepDt(ctx.obs);
+          totalElapsed += pdtPar0;
           continue;
         }
         const blockedByRepeatedLadderFails = Boolean(!headOnLadderNow && ladderUpFailsNow >= 2 && (angledGeoLadderNow || washedOutRecentLadderNow));
@@ -1249,7 +1330,7 @@
         }
         if (seawallLadderClimbLeftSec > 0) {
           seawallLadderClimbLeftSec = Math.max(0.0, seawallLadderClimbLeftSec - dtProbe);
-          if (seawallLadderClimbLeftSec <= 0 && corridor.maxRoad9 < 0.08 && (Number(obs.roadFrac) || 0) < 0.05) {
+          if (seawallLadderClimbLeftSec <= 0 && (stillSurroundedBySeawallWater || (corridor.maxRoad9 < 0.08 && (Number(obs.roadFrac) || 0) < 0.05))) {
             globalThis.__SEAWALL_LADDER_UP_FAILS__ = (Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0) + 1;
           }
           track.locked = false;
@@ -1507,18 +1588,42 @@
         const onMarinaPierNow = Boolean(
           !sirenFlashPierVeto && (
             (pConf >= 0.25 && pRoad < 0.08 && pWaterSum >= 0.45) ||
-            (pConf >= 0.45 && pWA >= 0.30 && pRoad <= 0.18 && pVehFrac < 0.10 && closeContactStreakSec < 0.04 && Number(obs.qteCls) !== 1)
+            (pConf >= 0.30 && pWA >= 0.30 && pRoad <= 0.18 && pVehFrac < 0.10 && closeContactStreakSec < 0.04 && Number(obs.qteCls) !== 1)
           )
         );
+        if (pConf >= 0.30 && pWA >= 0.30 && pRoad <= 0.18 && !sirenFlashPierVeto) {
+          waterEdgeMemorySec = 2.2;
+          lastWaterEdgeSafeSign = Math.abs(pWL - pWR) >= 0.12
+            ? (pWL <= pWR ? -1.0 : 1.0)
+            : (Math.abs(pLandBear) >= 0.15 ? (pLandBear >= 0 ? 1.0 : -1.0) : lastWaterEdgeSafeSign);
+        }
         if (marinaPierActive) {
-          if (sirenFlashPierVeto || pRoad >= 0.20 || pConf < 0.25 || (pWaterSum < 0.15 && pWA < 0.15)) {
+          if (sirenFlashPierVeto || (pConf >= 0.25 && pRoad >= 0.20 && pWA < 0.15) || (pConf >= 0.25 && pWaterSum < 0.15 && pWA < 0.15)) {
             marinaPierActive = false;
             marinaPierSec = 0.0;
+            marinaPierLowConfSec = 0.0;
+            marinaPierLockedSign = 0.0;
+          } else if (pConf < 0.25) {
+            // v184-tire-fakeladder-and-waterfront-cure (E214 c17 f=1864 dark waterfront park lawn landConf=0 flicker!):
+            // Do NOT instantly cancel marina_pier_escape on a 1-frame dark-lawn landConf dropout — hold inland turn up to 1.8s!
+            marinaPierLowConfSec += dtProbe;
+            if ((marinaPierLowConfSec + 1e-6) >= 1.8) {
+              marinaPierActive = false;
+              marinaPierSec = 0.0;
+              marinaPierLowConfSec = 0.0;
+              marinaPierLockedSign = 0.0;
+            }
+          } else {
+            marinaPierLowConfSec = 0.0;
           }
         } else if (onMarinaPierNow) {
           marinaPierSec += dtProbe;
           if ((marinaPierSec + 1e-6) >= 0.30) {
             marinaPierActive = true;
+            marinaPierLowConfSec = 0.0;
+            marinaPierLockedSign = Math.abs(pWL - pWR) >= 0.12
+              ? (pWL <= pWR ? -1.0 : 1.0)
+              : (Math.abs(pLandBear) >= 0.15 ? (pLandBear >= 0 ? 1.0 : -1.0) : -1.0);
           }
         } else {
           marinaPierSec = 0.0;
@@ -1528,11 +1633,20 @@
           track.dipStreak = 0;
           closeContactStreakSec = 0.0;
           phase = "acquire_target";
-          // Pit Stop 101 (#906 E101 c04/c05 narrow marina finger-pier water-basin guard!):
-          // ALWAYS check `pWA >= 0.20` — if open water lies directly ahead, NEVER sprint forward off the finger pier!
-          // Pivot strictly along the dry pier (`|lx| = 0.70` toward whichever side has LOWER `waterLeft`/`waterRight`, `ly = 0.0`)!
-          if (pWA >= 0.20) {
-            const drySideSign = pWL <= pWR ? -1.0 : 1.0;
+          // Pit Stop 101 (#906 E101 c04/c05 narrow marina finger-pier water-basin guard!) + v184 (E214 c17):
+          // ALWAYS check `pWA >= 0.20` OR dark-lawn dropout (`pConf < 0.25`) — NEVER sprint forward off the seawall!
+          // Lock turn sign on symmetric water walls (`|pWL - pWR| < 0.20`) so `landBearing` ±0.95 flips NEVER ping-pong on the lip!
+          if (pWA >= 0.20 || pConf < 0.25) {
+            let drySideSign;
+            if (pConf >= 0.25 && Math.abs(pWL - pWR) >= 0.20) {
+              drySideSign = pWL <= pWR ? -1.0 : 1.0;
+              marinaPierLockedSign = drySideSign;
+            } else {
+              if (marinaPierLockedSign === 0.0) {
+                marinaPierLockedSign = pWL <= pWR ? -1.0 : 1.0;
+              }
+              drySideSign = marinaPierLockedSign;
+            }
             yield {
               lx: round4(drySideSign * 0.70),
               ly: 0.0,
@@ -1567,6 +1681,8 @@
       } else {
         marinaPierActive = false;
         marinaPierSec = 0.0;
+        marinaPierLowConfSec = 0.0;
+        marinaPierLockedSign = 0.0;
       }
 
       // v134-pit159 (#1116 E159 c05) + v141-pit166 (#1145 E166 c06 f=1195..1255 wooden pier drop-off guard!):
@@ -2096,21 +2212,37 @@
           outButtons = [];
         }
 
-        // Stage-5.2 + Pit Stop 70 (#791) Zero-Forward-On-Cliff Water Shield:
-        // NEVER command negative `ly` (forward) when `waterAhead >= 0.45`! Step backward (`+0.45`) at >=0.65,
-        // pivot strictly in place (`0.0`) at 0.45..0.65, and stay latched (no forward) until `waterAhead < 0.25`!
+        // Stage-5.2 + Pit Stop 70 (#791) + v184 (E214 c17 waterfront park seawall drop-in cure!):
+        // NEVER walk forward (`ly < 0`) during on-foot search when `waterAhead >= 0.30`! Step backward (`+0.50`) at >=0.50,
+        // pivot strictly in place (`0.0`) at 0.30..0.50, and hold a 2.2s `waterEdgeMemorySec` across dark-lawn `landConf=0`
+        // flickers so Jason completes his inland pivot instead of walking straight over the seawall!
         const C_geoAcq = globalThis.__FSM_DRIVING_CORE__;
         const geoAcq = (C_geoAcq && typeof C_geoAcq.readMinimapGeoShield === "function") ? C_geoAcq.readMinimapGeoShield(obs) : null;
         if (geoAcq) {
-          if (geoAcq.waterAhead >= 0.45) waterCliffBackoutLatched = true;
-          else if (geoAcq.waterAhead < 0.25) waterCliffBackoutLatched = false;
+          if (geoAcq.waterAhead >= 0.30) {
+            waterCliffBackoutLatched = true;
+            waterEdgeMemorySec = 2.2;
+            lastWaterEdgeSafeSign = geoAcq.safeSign;
+          } else if (geoAcq.waterAhead < 0.20) {
+            waterCliffBackoutLatched = false;
+            if (geoAcq.roadAhead >= 0.20) waterEdgeMemorySec = 0.0;
+            else waterEdgeMemorySec = Math.max(0.0, waterEdgeMemorySec - dtProbe);
+          } else {
+            waterEdgeMemorySec = Math.max(0.0, waterEdgeMemorySec - dtProbe);
+          }
         } else {
-          waterCliffBackoutLatched = false;
+          waterEdgeMemorySec = Math.max(0.0, waterEdgeMemorySec - dtProbe);
+          if (waterEdgeMemorySec <= 0.0) waterCliffBackoutLatched = false;
         }
-        if (geoAcq && (geoAcq.cliffActive || waterCliffBackoutLatched)) {
-          walkLx = round4(geoAcq.cliffLx);
-          walkLy = round4(waterCliffBackoutLatched ? Math.max(0.0, geoAcq.cliffLy) : geoAcq.cliffLy);
+        if (geoAcq && (geoAcq.cliffActive || geoAcq.waterAhead >= 0.30 || waterCliffBackoutLatched)) {
+          walkLx = round4(geoAcq.waterAhead >= 0.30 ? clamp(geoAcq.safeSign * 0.85, -0.85, 0.85) : geoAcq.cliffLx);
+          walkLy = round4(geoAcq.waterAhead >= 0.50 ? 0.50 : (geoAcq.waterAhead >= 0.30 || waterCliffBackoutLatched ? Math.max(0.0, geoAcq.cliffLy) : geoAcq.cliffLy));
           outRx = round4(geoAcq.cliffRx);
+          outButtons = [];
+        } else if (!geoAcq && waterEdgeMemorySec > 0.0) {
+          walkLx = round4(lastWaterEdgeSafeSign * 0.85);
+          walkLy = 0.0;
+          outRx = round4(lastWaterEdgeSafeSign * 0.42);
           outButtons = [];
         }
 
@@ -2482,26 +2614,45 @@
           continue;
         }
         const ctrl = computeApproachServoControl(obs, corridor, track, o, prevRx, snagActive);
-        // Stage-5.2 + Pit Stop 70 (#791) Zero-Forward-On-Cliff Water Shield: NEVER walk off piers during lock_approach_flank!
+        // Stage-5.2 + Pit Stop 70 (#791) + v184 (E214 c17 f=1864..2014 dark-lawn landConf=0 seawall sprint-off cure!):
+        // Latch on `waterAhead >= 0.45` OR waterfront park `waterAhead >= 0.30 && roadAhead <= 0.18` (strictly preserving
+        // `pos:marina_yacht_inland_turn` when `waterAhead = 0.30 && roadAhead >= 0.20`!), and bridge brief dark-lawn
+        // `landConf=0` dropouts via `waterEdgeMemorySec` so `lock_approach_flank` NEVER sprints `ly=-0.98` off the seawall!
         const C_geoApp = globalThis.__FSM_DRIVING_CORE__;
         const geoApp = (C_geoApp && typeof C_geoApp.readMinimapGeoShield === "function") ? C_geoApp.readMinimapGeoShield(obs) : null;
+        const mgRoadApp = (obs.minimapGeo && Number.isFinite(Number(obs.minimapGeo.roadAhead))) ? Number(obs.minimapGeo.roadAhead) : 1.0;
         if (geoApp) {
-          if (geoApp.waterAhead >= 0.45) waterCliffBackoutLatched = true;
-          else if (geoApp.waterAhead < 0.25) waterCliffBackoutLatched = false;
+          if (geoApp.waterAhead >= 0.45 || (geoApp.waterAhead >= 0.30 && mgRoadApp <= 0.18)) {
+            waterCliffBackoutLatched = true;
+            waterEdgeMemorySec = 2.2;
+            lastWaterEdgeSafeSign = geoApp.safeSign;
+          } else if (geoApp.waterAhead < 0.20) {
+            waterCliffBackoutLatched = false;
+            if (mgRoadApp >= 0.20) waterEdgeMemorySec = 0.0;
+            else waterEdgeMemorySec = Math.max(0.0, waterEdgeMemorySec - dtProbe);
+          } else {
+            waterEdgeMemorySec = Math.max(0.0, waterEdgeMemorySec - dtProbe);
+          }
         } else {
-          waterCliffBackoutLatched = false;
+          waterEdgeMemorySec = Math.max(0.0, waterEdgeMemorySec - dtProbe);
+          if (waterEdgeMemorySec <= 0.0) waterCliffBackoutLatched = false;
         }
-        if (geoApp && (geoApp.cliffActive || waterCliffBackoutLatched)) {
-          ctrl.lx = round4(geoApp.cliffLx);
-          ctrl.ly = round4(waterCliffBackoutLatched ? Math.max(0.0, geoApp.cliffLy) : geoApp.cliffLy);
+        if (geoApp && (geoApp.cliffActive || (geoApp.waterAhead >= 0.30 && mgRoadApp <= 0.18) || waterCliffBackoutLatched)) {
+          ctrl.lx = round4(geoApp.waterAhead >= 0.30 ? clamp(geoApp.safeSign * 0.85, -0.85, 0.85) : geoApp.cliffLx);
+          ctrl.ly = round4(geoApp.waterAhead >= 0.50 ? 0.50 : (geoApp.waterAhead >= 0.30 || waterCliffBackoutLatched ? Math.max(0.0, geoApp.cliffLy) : geoApp.cliffLy));
           ctrl.rx = round4(geoApp.cliffRx);
-          // Pit Stop 85 (#842 Fix 1 — Never board canal tour boats when waterAhead>=0.45 && roadAhead<=0.15!):
-          const mgRoadApp = (obs.minimapGeo && Number.isFinite(Number(obs.minimapGeo.roadAhead))) ? Number(obs.minimapGeo.roadAhead) : 1.0;
-          if (geoApp.waterAhead >= 0.45 && mgRoadApp <= 0.15) {
+          // Pit Stop 85 (#842 Fix 1 — Never board canal tour boats when waterAhead>=0.30 && roadAhead<=0.18!):
+          if (geoApp.waterAhead >= 0.30 && mgRoadApp <= 0.18) {
             track.locked = false;
             track.holdTicks = 0;
             ctrl.ly = Math.max(0.0, ctrl.ly);
           }
+        } else if (!geoApp && waterEdgeMemorySec > 0.0) {
+          track.locked = false;
+          track.holdTicks = 0;
+          ctrl.lx = round4(lastWaterEdgeSafeSign * 0.85);
+          ctrl.ly = 0.0;
+          ctrl.rx = round4(lastWaterEdgeSafeSign * 0.42);
         }
         prevRx = ctrl.rx;
         if (ctrl.sidestepping) {

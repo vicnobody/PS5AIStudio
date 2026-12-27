@@ -24215,6 +24215,165 @@ test("Pit Stop 214 (v183-sharp-90deg-turn-commit-cure — 3/3 E213 c16 `57 ft` d
   assert.ok(rEarlyDest.action.r2 <= 0.36 + 1e-6, `destInMinimap early approach must still slow to r2<=0.36, got r2=${rEarlyDest.action.r2}`);
 });
 
+test("Pit Stop 215 (v184-tire-fakeladder-and-waterfront-cure — 1/3 Hanging Rubber-Tire Fake-Ladder Trap Cure on E214 c18/c19): (a) swim HUD OCR (`潛水 R1` / `潛水 RI`) hard-vetoes `seawall_ladder_climb_up` immediately (0 climb ticks -> interrupt_in_water), (b) even with `ocr=[]` AND dark-water road spoof (`roadFrac=0.28, R9=0.80`) while minimapGeo proves canal seawall (`wA=0, wL=0.52, wR=0.69, rA=0, lc=0.99`), caps head-on `seawall_ladder_climb_up` to 1 burst (<=4.0s) then pivots 90° parallel along seawall (`pos:swim_to_shore_wall_follow`, 0 K6 masks)!", () => {
+  // (a) Swim HUD OCR (`潛水 RI`) present during `s1="on_foot"` flicker against tire -> 0 ladder climb ticks!
+  const hOcr = createHost({ matcher: () => 0.0 });
+  hOcr.start("lock_and_approach_target", { timeoutSec: 8.0, recentlyExitedWater: true });
+  let ocrClimbTicks = 0;
+  let ocrRes = null;
+  for (let i = 0; i < 15; i++) {
+    const r = hOcr.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.80, motionEma: 0.80, flowMagMean: 0.005,
+      v3LiveOCRSample: ["潛水 RI"],
+      upperHoodLCR: [0.82, 0.65, 0.78],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.52, waterRight: 0.69, roadAhead: 0.0, landBearing: -0.12, landConf: 0.99 },
+    }));
+    if (r.done) { ocrRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up") ocrClimbTicks++;
+  }
+  assert.equal(ocrClimbTicks, 0, "swim HUD OCR (`潛水 RI`) MUST hard-veto seawall_ladder_climb_up!");
+  assert.ok(ocrRes && ocrRes.reason === "interrupt_in_water", `expected interrupt_in_water on 潛水 OCR, got ${JSON.stringify(ocrRes)}`);
+
+  // (b) `ocr=[]` + dark-water road spoof (`roadFrac=0.28, corridorRoad9=0.80`) against hanging black rubber tire:
+  //     Allows AT MOST 1 head-on 4.0s burst, then IMMEDIATELY pivots 90° parallel (`pos:swim_to_shore_wall_follow`)!
+  const hTire = createHost({ matcher: () => 0.0 });
+  hTire.start("lock_and_approach_target", { timeoutSec: 12.0, recentlyExitedWater: true });
+  let climbTicks = 0;
+  let maxConsecClimb = 0;
+  let curConsecClimb = 0;
+  let parallelTurnTicks = 0;
+  let parallelGlideTicks = 0;
+  for (let i = 0; i < 95; i++) {
+    const r = hTire.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.85, motionEma: 0.85, rawFrameDiff: 0.01, flowMagMean: 0.005,
+      roadFrac: 0.28, vehFrac: 0.0, qteCls: 0,
+      upperHoodLCR: [0.84, 0.66, 0.80],
+      corridorDepth9: [0.82, 0.80, 0.76, 0.70, 0.66, 0.70, 0.76, 0.80, 0.82],
+      corridorRoad9:  [0.20, 0.50, 0.80, 0.45, 0.10, 0.30, 0.55, 0.40, 0.15],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.52, waterRight: 0.69, roadAhead: 0.0, landBearing: -0.12, landConf: 0.99 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up") {
+      climbTicks++;
+      curConsecClimb++;
+      if (curConsecClimb > maxConsecClimb) maxConsecClimb = curConsecClimb;
+    } else {
+      curConsecClimb = 0;
+    }
+    if (r.action.tag === "pos:swim_to_shore_wall_follow") {
+      if (Math.abs(r.action.rx) >= 0.35) parallelTurnTicks++;
+      else if (r.action.rx === 0 && r.action.ly <= -0.85) parallelGlideTicks++;
+    }
+  }
+  assert.ok(maxConsecClimb <= 42, `head-on rubber-tire climb MUST cap at 1 burst <=4.0s (~40 ticks), got ${maxConsecClimb}`);
+  assert.ok(parallelTurnTicks >= 15, `after 1 failed 4.0s head-on burst, must pivot 90° parallel along seawall, got ${parallelTurnTicks}`);
+  assert.ok(parallelGlideTicks >= 20, `after 90° parallel pivot, must glide straight along seawall toward real ladder, got ${parallelGlideTicks}`);
+});
+
+test("Pit Stop 215 (v184-tire-fakeladder-and-waterfront-cure — 2/3 steal_and_sell_car Unified Fail-Capped Ladder & Courtyard Seawall Guard): (a) repeated zero-motion head-on waterfront ticks in steal_and_sell_car cap `seawall_ladder_climb_up` at 1 burst (<=4.0s) and pivot `pos:swim_to_shore_wall_follow` with 0 triangle/cross presses, (b) `courtyard_exit_sprint` facing `waterAhead=0.50` NEVER sprints forward (`ly>=0, buttons=[]`, 0 K6 masks)!", () => {
+  const hSteal = createHost({ matcher: () => 0.0 });
+  hSteal.sandbox.globalThis.__SEAWALL_LADDER_UP_FAILS__ = 1;
+  hSteal.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 10.0;
+  hSteal.start("steal_and_sell_car", {
+    continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false,
+    lockApproach: { timeoutSec: 2.5 },
+  });
+  let climbInFirst5s = 0;
+  let wallFollowAfterFail = 0;
+  let sawTri = false;
+  for (let i = 0; i < 60; i++) {
+    const r = hSteal.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.70, motionEma: 0.70, rawFrameDiff: 0.01, flowMagMean: 0.005,
+      roadFrac: 0.25, vehFrac: 0.0, qteCls: 0,
+      upperHoodLCR: [0.82, 0.64, 0.78],
+      corridorDepth9: [0.80, 0.78, 0.74, 0.68, 0.64, 0.68, 0.74, 0.78, 0.80],
+      corridorRoad9:  [0.10, 0.40, 0.70, 0.30, 0.0, 0.20, 0.40, 0.25, 0.05],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.52, waterRight: 0.69, roadAhead: 0.0, landBearing: -0.12, landConf: 0.99 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (Array.from(r.action.buttons || []).includes("triangle")) sawTri = true;
+    if (i < 48 && r.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up") climbInFirst5s++;
+    if (r.action.tag === "pos:swim_to_shore_wall_follow") wallFollowAfterFail++;
+  }
+  assert.equal(sawTri, false, "must NEVER press triangle on seawall waterfront!");
+  assert.equal(climbInFirst5s, 0, `once __SEAWALL_LADDER_UP_FAILS__>=1, must spend 5.0s pivoting parallel (0 climb ticks in first 4.8s!), got ${climbInFirst5s}`);
+  assert.ok(wallFollowAfterFail >= 45, `must run 5.0s 90° parallel wall_follow sweep past rubber tire, got ${wallFollowAfterFail}`);
+
+  // (b) `courtyard_exit_sprint` facing waterfront seawall (`waterAhead=0.50, roadAhead=0`) NEVER sprints forward into water!
+  const hCs = createHost({ matcher: () => 0.0 });
+  hCs.sandbox.registerSkill("lock_and_approach_target", function* () {
+    yield { lx: -0.85, ly: 0.50, rx: -0.42, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:mock_acquire_timeout" };
+    return { ok: false, reason: "acquire_timeout", finalVehBox: null, stats: { elapsedSec: 2.0 } };
+  });
+  hCs.start("steal_and_sell_car", {
+    continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false,
+    maxSearchAttempts: 4, courtyardEscapeAfterSec: 1.0,
+  });
+  let sawCsWaterGuard = false;
+  for (let i = 0; i < 80; i++) {
+    const r = hCs.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, vehFrac: 0.0, roadFrac: 0.0, qteCls: 0,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: [0.82, 0.84, 0.85, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: 0.50, waterLeft: 0.05, waterRight: 0.10, roadAhead: 0.0, landBearing: -0.95, landConf: 1.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:courtyard_exit_sprint") {
+      assert.ok(r.action.ly >= 0.0, `courtyard_exit_sprint on waterAhead=0.50 MUST NEVER sprint forward (ly=${r.action.ly})`);
+      assert.deepEqual(Array.from(r.action.buttons || []), [], "courtyard_exit_sprint on waterAhead=0.50 must drop cross sprint!");
+      sawCsWaterGuard = true;
+      break;
+    }
+  }
+  assert.equal(sawCsWaterGuard, true, "must exercise courtyard_exit_sprint water-edge pivot guard!");
+});
+
+test("Pit Stop 215 (v184-tire-fakeladder-and-waterfront-cure — 3/3 Post-Busted Waterfront Park Seawall Drop-In Cure on E214 c17): (a) `lock_acquire_target` facing `waterAhead=0.30, roadAhead=0.0` immediately pivots inland (`ly>=0, buttons=[]`, 0 forward steps into canal), (b) dark-lawn `landConf=0.0` dropout right after `wA=0.53` (`c17 f=1864..1944`) holds inland pivot without `lock_approach_flank` sprinting `ly=-0.98` off the seawall (0 K6 masks)!", () => {
+  // (a) On-foot search at `waterAhead=0.30, roadAhead=0.0` -> immediate inland pivot (`ly >= 0`)!
+  const hWa30 = createHost({ matcher: () => 0.0 });
+  hWa30.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  const r30 = hWa30.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0, vehFrac: 0.0, roadFrac: 0.0,
+    upperHoodLCR: [0.82, 0.85, 0.82],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+    corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    minimapGeo: { waterAhead: 0.30, waterLeft: 0.05, waterRight: 0.15, roadAhead: 0.0, landBearing: -0.95, landConf: 0.95 },
+  }));
+  assert.equal(r30.flags.lastMaskedInputs.length, 0);
+  assert.ok(r30.action.ly >= 0.0, `waterAhead=0.30 during on-foot search MUST NOT walk forward (ly>=0), got ly=${r30.action.ly}`);
+  assert.ok(r30.action.lx <= -0.65 && r30.action.rx <= -0.30, `must pivot inland LEFT along landBearing=-0.95, got lx=${r30.action.lx} rx=${r30.action.rx}`);
+
+  // (b) Exact E214 c17 f=1764..1944 dark-lawn `landConf=0` flicker right after `wA=0.53` with phantom cross-canal car box:
+  //     MUST stay pivoting inland (`ly >= 0`) across the 1.2s `landConf=0` dropout — NEVER sprint `ly=-0.98` off seawall!
+  const hDrop = createHost({ matcher: () => 0.0 });
+  hDrop.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let fwdDuringDropout = 0;
+  for (let i = 0; i < 20; i++) {
+    const darkFlicker = i >= 6; // first 0.6s sees wA=0.53 -> then 1.4s dark-lawn lc=0.0 dropout + distant car across canal!
+    const r = hDrop.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.5, vehFrac: darkFlicker ? 0.06 : 0.0, roadFrac: 0.0,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: [0.82, 0.84, 0.85, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: darkFlicker
+        ? { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.0 }
+        : { waterAhead: 0.53, waterLeft: 0.03, waterRight: 0.03, roadAhead: 0.0, landBearing: -0.95, landConf: 1.0 },
+      traffic: darkFlicker
+        ? { parkedCarTarget: { present: true, cx: 0.0, dist: 0.70, area: 0.02, isMovingFast: false, isSedanCandidate: true } }
+        : undefined,
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (darkFlicker && r.action.ly < -0.05) fwdDuringDropout++;
+  }
+  assert.equal(fwdDuringDropout, 0, `dark-lawn landConf=0 dropout after wA=0.53 MUST hold inland pivot (0 forward steps off seawall!), got ${fwdDuringDropout}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -3580,6 +3580,7 @@
               const tieSign = (courtyardBreakouts % 2 === 1) ? 1.0 : -1.0;
               let cs = 0;
               let csWallPinSec = 0;
+              let csLadderClimbSec = 0;
               let scooterFrozenMmSec = 0;
               let scooterTriFiredInCs = false;
               while (cs < courtyardEscapeSprintSec && ctx.obs && ctx.obs.s1 === "on_foot") {
@@ -3615,9 +3616,14 @@
                   sprRx = Math.max(-0.35, Math.min(0.35, xDeep * 0.35));
                 }
                 cycleYielded = true;
-                // Pit Stop 125 (#996 + #997 v117) + Pit Stop 127 (#1004 v118-pit127):
-                // On head-on OR angled/washed-out post-water seawall ladder, climb straight up with buttons=[] (NEVER cross!)
+                // Pit Stop 125 (#996 + #997 v117) + Pit Stop 127 (#1004 v118-pit127) + v184 (E214 c17/c18/c19):
+                // Hard-veto ladder climb if swim HUD OCR (`潛水`/`上浮`/`浮上`/`游泳`) is onscreen, cap at 1 burst (<=4.0s)
+                // into __SEAWALL_LADDER_UP_FAILS__ (then pivot 90° parallel along seawall instead of pushing rubber tires!),
+                // AND guard `courtyard_exit_sprint` against sprinting off seawalls when `minimapGeo.waterAhead >= 0.30`!
                 const obsCs = ctx.obs || {};
+                const S_cs = globalThis.__FSM_SURVIVAL_SF__;
+                const swimOcrCs = Boolean(S_cs && typeof S_cs.detectSwimOcrPrompt === "function" && S_cs.detectSwimOcrPrompt(obsCs));
+                if (swimOcrCs) break;
                 const mgCs = (obsCs.minimapGeo && typeof obsCs.minimapGeo === "object") ? obsCs.minimapGeo : null;
                 const recentWCs = Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0;
                 const lConfCs = mgCs ? (Number(mgCs.landConf) || 0) : 0;
@@ -3628,13 +3634,25 @@
                 const hasFlowCs = obsCs.flowMagMean !== undefined && obsCs.flowMagMean !== null && Number.isFinite(Number(obsCs.flowMagMean));
                 const flowCs = hasFlowCs ? Number(obsCs.flowMagMean) : 99;
                 const minUCs = Math.min(Number(hoodC[0]) || 0.85, Number(hoodC[1]) || 0.85, Number(hoodC[2]) || 0.85);
-                const onLadderCs = Boolean(
+                const lRoadCs = mgCs ? (Number(mgCs.roadAhead) || 0) : 0;
+                const stillInWaterCs = Boolean(mgCs && lConfCs >= 0.50 && lRoadCs < 0.10 && ((lWLCs >= 0.40 && lWRCs >= 0.40) || (lWACs + lWLCs + lWRCs) >= 0.65));
+                const maxR9Cs = r9c ? Math.max.apply(null, r9c.map(function (v) { return Number(v) || 0; })) : 0;
+                if (!stillInWaterCs && (maxR9Cs >= 0.12 || (Number(obsCs.roadFrac) || 0) >= 0.08 || (mgCs && lConfCs >= 0.50 && lRoadCs >= 0.15))) {
+                  globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                  csLadderClimbSec = 0;
+                }
+                const onLadderCsRaw = Boolean(
+                  !swimOcrCs &&
                   obsCs.s1 === "on_foot" && (
                     (mgCs && lWACs <= 0.05 && lWLCs >= 0.45 && lWRCs >= 0.45 && lConfCs >= 0.80 && Math.abs(Number(mgCs.landBearing) || 0) <= 0.35) ||
                     (recentWCs && mgCs && lConfCs >= 0.30 && lWACs <= 0.15 && Math.max(lWLCs, lWRCs) >= 0.45 && (Number(hoodC[1]) < 0.45 || minUCs < 0.35 || motCs < 1.2 || (hasFlowCs && flowCs < 0.025))) ||
                     (recentWCs && lConfCs < 0.30 && vfNow < 0.04 && ((Number(obsCs.waterFrac) || 0) >= 0.10 || minUCs < 0.35) && (motCs < 1.2 || (hasFlowCs && flowCs < 0.025)))
                   )
                 );
+                const csLadderFails = Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0;
+                const onLadderCs = Boolean(onLadderCsRaw && csLadderFails === 0 && csLadderClimbSec < 4.0);
+                const C_geoCs = globalThis.__FSM_DRIVING_CORE__;
+                const geoCs = (C_geoCs && typeof C_geoCs.readMinimapGeoShield === "function") ? C_geoCs.readMinimapGeoShield(obsCs) : null;
                 if (onLadderCs) {
                   yield {
                     lx: 0,
@@ -3646,6 +3664,33 @@
                     buttons: [],
                     stage: "on_foot",
                     tag: "pos:swim_to_shore_seawall_ladder_climb_up",
+                  };
+                } else if (onLadderCsRaw) {
+                  // Already failed 1 full 4.0s ladder climb burst against seawall/tire -> pivot 90° parallel along seawall!
+                  const csParSign = lWLCs >= lWRCs ? -1.0 : 1.0;
+                  yield {
+                    lx: Number((csParSign * 0.75).toFixed(3)),
+                    ly: -0.55,
+                    rx: Number((csParSign * 0.42).toFixed(3)),
+                    ry: 0,
+                    r2: 0,
+                    l2: 0,
+                    buttons: [],
+                    stage: "on_foot",
+                    tag: "pos:swim_to_shore_wall_follow",
+                  };
+                } else if (geoCs && geoCs.waterAhead >= 0.30) {
+                  // v184 (E214 c17 f=1754): NEVER sprint forward off a waterfront park seawall during courtyard_exit_sprint!
+                  yield {
+                    lx: Number((geoCs.safeSign * 0.85).toFixed(3)),
+                    ly: geoCs.waterAhead >= 0.50 ? 0.50 : 0.0,
+                    rx: Number((geoCs.safeSign * 0.42).toFixed(3)),
+                    ry: 0,
+                    r2: 0,
+                    l2: 0,
+                    buttons: [],
+                    stage: "on_foot",
+                    tag: "pos:courtyard_exit_sprint",
                   };
                 } else {
                   yield {
@@ -3662,6 +3707,14 @@
                 }
                 const csDt = stepDt(ctx.obs);
                 cs += csDt;
+                if (onLadderCs) {
+                  csLadderClimbSec += csDt;
+                  if (csLadderClimbSec >= 4.0 && (stillInWaterCs || (maxR9Cs < 0.08 && (Number(obsCs.roadFrac) || 0) < 0.05))) {
+                    globalThis.__SEAWALL_LADDER_UP_FAILS__ = (Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0) + 1;
+                  }
+                } else if (!onLadderCsRaw) {
+                  csLadderClimbSec = 0;
+                }
                 // v143-pit168 (#1160/#1162 E168 c04 f=1224..1547): Detect seated-under-tree-canopy frozen body
                 // during `courtyard_exit_sprint` (`rfd<0.25 && mot<0.45 && mmd<0.25 && flw<0.018 && uC>=0.32`)!
                 // v165-pit193 (#1322 E193 c01..c04 purple LOMBIKE e-scooter 3-min stall): Also track parallel
@@ -3916,15 +3969,46 @@
                   // Still zero motion -> dismiss any accidental smartphone/overlay with 1 safe circle tap,
                   // then tap K6-clean `triangle` ONLY when NOT on a seawall ladder/pier (`wL>=0.40 && wR>=0.40`, Pit Stop 125 #996)!
                   const mgTri1 = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                  const S_tri1 = globalThis.__FSM_SURVIVAL_SF__;
+                  const swimOcrTri1 = Boolean(S_tri1 && typeof S_tri1.detectSwimOcrPrompt === "function" && S_tri1.detectSwimOcrPrompt(ctx.obs));
                   const vetoTriOnWaterfront1 = Boolean(
                     ctx.obs && ctx.obs.s1 === "on_foot" && mgTri1 &&
                     (Number(mgTri1.waterLeft) || 0) >= 0.40 && (Number(mgTri1.waterRight) || 0) >= 0.40
                   );
+                  if (swimOcrTri1) {
+                    continue;
+                  }
                   if (vetoTriOnWaterfront1) {
-                    let lt1 = 0;
-                    while (lt1 < 4.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
-                      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_seawall_ladder_climb_up" };
-                      lt1 += stepDt(ctx.obs);
+                    const fTri1 = Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0;
+                    if (fTri1 === 0) {
+                      let lt1 = 0;
+                      while (lt1 < 4.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                        if (S_tri1 && typeof S_tri1.detectSwimOcrPrompt === "function" && S_tri1.detectSwimOcrPrompt(ctx.obs)) break;
+                        yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_seawall_ladder_climb_up" };
+                        lt1 += stepDt(ctx.obs);
+                      }
+                      if (lt1 >= 3.8) {
+                        const mgEnd1 = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                        const stillW1 = Boolean(mgEnd1 && (Number(mgEnd1.landConf) || 0) >= 0.50 && (Number(mgEnd1.roadAhead) || 0) < 0.10 && (((Number(mgEnd1.waterLeft) || 0) >= 0.40 && (Number(mgEnd1.waterRight) || 0) >= 0.40) || ((Number(mgEnd1.waterAhead) || 0) + (Number(mgEnd1.waterLeft) || 0) + (Number(mgEnd1.waterRight) || 0)) >= 0.65));
+                        if (stillW1 || (Number(ctx.obs && ctx.obs.roadFrac) || 0) < 0.05) {
+                          globalThis.__SEAWALL_LADDER_UP_FAILS__ = fTri1 + 1;
+                        }
+                      }
+                    } else {
+                      // v184 (E214 c18/c19): Failed 1 full 4.0s ladder climb -> pivot 90° parallel along seawall past rubber tire!
+                      const pPh1 = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
+                      globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = (pPh1 + 1) % 2;
+                      const pSign1 = (pPh1 % 2 === 0)
+                        ? ((Number(mgTri1.waterLeft) || 0) >= (Number(mgTri1.waterRight) || 0) ? -1.0 : 1.0)
+                        : ((Number(mgTri1.waterLeft) || 0) >= (Number(mgTri1.waterRight) || 0) ? 1.0 : -1.0);
+                      let pt1 = 0;
+                      while (pt1 < 5.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                        if (S_tri1 && typeof S_tri1.detectSwimOcrPrompt === "function" && S_tri1.detectSwimOcrPrompt(ctx.obs)) break;
+                        const turn1 = pt1 < 2.0;
+                        yield { lx: turn1 ? pSign1 * 0.75 : 0, ly: turn1 ? -0.55 : -0.90, rx: turn1 ? pSign1 * 0.42 : 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_wall_follow" };
+                        pt1 += stepDt(ctx.obs);
+                      }
+                      if (pt1 >= 4.8) globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
                     }
                     continue;
                   }
@@ -4058,11 +4142,39 @@
                     } else {
                       // Timeout >= 2 (or railing_trap_escaped): if completely motionless (< 1.2) and NOT on a seawall ladder/pier
                       // (`wL >= 0.40 && wR >= 0.40`, Pit Stop 125 #996), first tap K6-clean `triangle` to crawl out of a flipped car!
-                      if (vetoTriOnWaterfront2 && (Number(mgTri2.waterAhead) || 0) <= 0.05 && (Number(mgTri2.landConf) || 0) >= 0.80 && Math.abs(Number(mgTri2.landBearing) || 0) <= 0.35) {
-                        let lt2 = 0;
-                        while (lt2 < 4.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
-                          yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_seawall_ladder_climb_up" };
-                          lt2 += stepDt(ctx.obs);
+                      const swimOcrTri2 = Boolean(S_v && typeof S_v.detectSwimOcrPrompt === "function" && S_v.detectSwimOcrPrompt(ctx.obs));
+                      if (swimOcrTri2) {
+                        // Still swimming (`潛水 R1` onscreen!) — let swim_to_shore_sf handle immediately!
+                      } else if (vetoTriOnWaterfront2 && (Number(mgTri2.waterAhead) || 0) <= 0.05 && (Number(mgTri2.landConf) || 0) >= 0.80 && Math.abs(Number(mgTri2.landBearing) || 0) <= 0.35) {
+                        const fTri2 = Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0;
+                        if (fTri2 === 0) {
+                          let lt2 = 0;
+                          while (lt2 < 4.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                            if (S_v && typeof S_v.detectSwimOcrPrompt === "function" && S_v.detectSwimOcrPrompt(ctx.obs)) break;
+                            yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_seawall_ladder_climb_up" };
+                            lt2 += stepDt(ctx.obs);
+                          }
+                          if (lt2 >= 3.8) {
+                            const mgEnd2 = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                            const stillW2 = Boolean(mgEnd2 && (Number(mgEnd2.landConf) || 0) >= 0.50 && (Number(mgEnd2.roadAhead) || 0) < 0.10 && (((Number(mgEnd2.waterLeft) || 0) >= 0.40 && (Number(mgEnd2.waterRight) || 0) >= 0.40) || ((Number(mgEnd2.waterAhead) || 0) + (Number(mgEnd2.waterLeft) || 0) + (Number(mgEnd2.waterRight) || 0)) >= 0.65));
+                            if (stillW2 || (Number(ctx.obs && ctx.obs.roadFrac) || 0) < 0.05) {
+                              globalThis.__SEAWALL_LADDER_UP_FAILS__ = fTri2 + 1;
+                            }
+                          }
+                        } else {
+                          const pPh2 = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
+                          globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = (pPh2 + 1) % 2;
+                          const pSign2 = (pPh2 % 2 === 0)
+                            ? ((Number(mgTri2.waterLeft) || 0) >= (Number(mgTri2.waterRight) || 0) ? -1.0 : 1.0)
+                            : ((Number(mgTri2.waterLeft) || 0) >= (Number(mgTri2.waterRight) || 0) ? 1.0 : -1.0);
+                          let pt2 = 0;
+                          while (pt2 < 5.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                            if (S_v && typeof S_v.detectSwimOcrPrompt === "function" && S_v.detectSwimOcrPrompt(ctx.obs)) break;
+                            const turn2 = pt2 < 2.0;
+                            yield { lx: turn2 ? pSign2 * 0.75 : 0, ly: turn2 ? -0.55 : -0.90, rx: turn2 ? pSign2 * 0.42 : 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_wall_follow" };
+                            pt2 += stepDt(ctx.obs);
+                          }
+                          if (pt2 >= 4.8) globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
                         }
                       } else {
                         if (!didTriDismountV && !vetoTriOnWaterfront2 && Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
@@ -4467,8 +4579,11 @@
             const hasFlowStV = obsStV.flowMagMean !== undefined && obsStV.flowMagMean !== null && Number.isFinite(Number(obsStV.flowMagMean));
             const flowStV = hasFlowStV ? Number(obsStV.flowMagMean) : 99;
             const lConfStV = mgStV ? (Number(mgStV.landConf) || 0) : 0;
+            const S_stV = globalThis.__FSM_SURVIVAL_SF__;
+            const swimOcrStV = Boolean(S_stV && typeof S_stV.detectSwimOcrPrompt === "function" && S_stV.detectSwimOcrPrompt(obsStV));
             const ladderVetoStealNow = Boolean(
               !useAssumeAtDoor &&
+              !swimOcrStV &&
               recentWaterVetoSteal &&
               obsStV.s1 === "on_foot" &&
               (Number(obsStV.vehFrac) || 0) < 0.04 &&
@@ -4478,18 +4593,51 @@
               )
             );
             if (ladderVetoStealNow) {
-              let lvT = 0;
-              while (lvT < 3.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
-                cycleYielded = true;
-                yield {
-                  lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0,
-                  buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_seawall_ladder_climb_up",
-                };
-                const lvdt = stepDt(ctx.obs);
-                lvT += lvdt;
-                if (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0) {
-                  globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = Math.max(0, globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ - lvdt);
+              const fStV = Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0;
+              if (fStV === 0) {
+                let lvT = 0;
+                while (lvT < 3.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  if (S_stV && typeof S_stV.detectSwimOcrPrompt === "function" && S_stV.detectSwimOcrPrompt(ctx.obs)) break;
+                  cycleYielded = true;
+                  yield {
+                    lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0,
+                    buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_seawall_ladder_climb_up",
+                  };
+                  const lvdt = stepDt(ctx.obs);
+                  lvT += lvdt;
+                  if (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0) {
+                    globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = Math.max(0, globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ - lvdt);
+                  }
                 }
+                if (lvT >= 3.3) {
+                  const mgEndV = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                  const stillWV = Boolean(mgEndV && (Number(mgEndV.landConf) || 0) >= 0.50 && (Number(mgEndV.roadAhead) || 0) < 0.10 && (((Number(mgEndV.waterLeft) || 0) >= 0.40 && (Number(mgEndV.waterRight) || 0) >= 0.40) || ((Number(mgEndV.waterAhead) || 0) + (Number(mgEndV.waterLeft) || 0) + (Number(mgEndV.waterRight) || 0)) >= 0.65));
+                  if (stillWV || (Number(ctx.obs && ctx.obs.roadFrac) || 0) < 0.05) {
+                    globalThis.__SEAWALL_LADDER_UP_FAILS__ = fStV + 1;
+                  }
+                }
+              } else {
+                const pPhV = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
+                globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = (pPhV + 1) % 2;
+                const wLV = mgStV ? (Number(mgStV.waterLeft) || 0) : 0;
+                const wRV = mgStV ? (Number(mgStV.waterRight) || 0) : 0;
+                const pSignV = (pPhV % 2 === 0) ? (wLV >= wRV ? -1.0 : 1.0) : (wLV >= wRV ? 1.0 : -1.0);
+                let ptV = 0;
+                while (ptV < 5.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  if (S_stV && typeof S_stV.detectSwimOcrPrompt === "function" && S_stV.detectSwimOcrPrompt(ctx.obs)) break;
+                  cycleYielded = true;
+                  const turnV = ptV < 2.0;
+                  yield {
+                    lx: turnV ? pSignV * 0.75 : 0, ly: turnV ? -0.55 : -0.90, rx: turnV ? pSignV * 0.42 : 0, ry: 0, r2: 0, l2: 0,
+                    buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_wall_follow",
+                  };
+                  const lvdt2 = stepDt(ctx.obs);
+                  ptV += lvdt2;
+                  if (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0) {
+                    globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = Math.max(0, globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ - lvdt2);
+                  }
+                }
+                if (ptV >= 4.8) globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
               }
               continue;
             }
