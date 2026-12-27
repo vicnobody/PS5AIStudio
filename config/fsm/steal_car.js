@@ -694,7 +694,7 @@
       matchTopdownHotwireSig(ctx) < 0.58
     );
     if (emptyAirBeforeBreak) {
-      const accRyPreBreak = (lockpickRes && Number.isFinite(Number(lockpickRes.totalAccRy)))
+      const accRyPreBreak = (lockpickRes && !lockpickRes.relevelDone && Number.isFinite(Number(lockpickRes.totalAccRy)))
         ? Number(lockpickRes.totalAccRy)
         : 0;
       if (accRyPreBreak > 0.14 && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
@@ -796,7 +796,7 @@
         );
         if (emptyAirPostBreak) {
           breakWindowHotwireSkippedEmptyAir = true;
-          const accRyAfterBreak = (lockpickRes && Number.isFinite(Number(lockpickRes.totalAccRy)))
+          const accRyAfterBreak = (lockpickRes && !lockpickRes.relevelDone && Number.isFinite(Number(lockpickRes.totalAccRy)))
             ? Number(lockpickRes.totalAccRy)
             : 0;
           if (accRyAfterBreak > 0.14 && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {

@@ -385,6 +385,16 @@
    */
   function findRoadEdgeDepthDip(obs, corridor, opts) {
     if (!obs || !corridor) return null;
+    // v147-pit174 (#1191 E174 c04 f=502..643 & c01 boatyard): When live Stage-5.3 traffic is active AND
+    // semseg confirms zero vehicle pixels (`vehFrac < 0.025`), refuse to lock onto wooden fence posts / dumpsters
+    // / boatyard pillars as phantom `road_depth_dip` cars! (Preserves offline sims where `obs.traffic` is omitted.)
+    if (
+      obs.traffic && typeof obs.traffic === "object" &&
+      obs.vehFrac !== undefined && obs.vehFrac !== null &&
+      Number.isFinite(Number(obs.vehFrac)) && Number(obs.vehFrac) < 0.025
+    ) {
+      return null;
+    }
     const D = corridor.D;
     const R = corridor.R;
     const dipMinDelta = (opts && Number.isFinite(opts.dipMinDelta)) ? opts.dipMinDelta : 0.16;
@@ -761,6 +771,8 @@
     let acquireUnstickLeftSec = 0.0;
     let zeroMotionWalkSec = 0.0;
     let fencedCarTrapSec = 0.0;
+    let approachPeakSize = 0.0;
+    let approachNoGrowthSec = 0.0;
     let wallHugEscapeSec = 0.0;
     let nadirFloorStareSec = 0.0;
     let nadirCameraCooldownSec = 0.0;
@@ -1243,9 +1255,17 @@
         const pWR = Number(mgPier.waterRight) || 0.0;
         const pWaterSum = pWA + pWL + pWR;
         const pLandBear = Number.isFinite(Number(mgPier.landBearing)) ? clamp(Number(mgPier.landBearing), -1.0, 1.0) : 0.0;
-        const onMarinaPierNow = Boolean(pConf >= 0.25 && pRoad < 0.08 && pWaterSum >= 0.45);
+        const pVehFrac = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac))) ? Number(obs.vehFrac) : 0.0;
+        // Pit Stop 100 + v147-pit174 (#1191 E174 c01 f=374..611 marina boatyard jet-ski/yacht trap):
+        // Also escape marina docks where water lies directly ahead (`pWA >= 0.30 && pRoad <= 0.18`) with only
+        // small distant boat/trailer blobs (`pVehFrac < 0.10`, not docked at a real car!) so Jason steers inland
+        // along `landBearing` straight back to the sunlit boulevard instead of flanking yachts/jet-skis!
+        const onMarinaPierNow = Boolean(
+          (pConf >= 0.25 && pRoad < 0.08 && pWaterSum >= 0.45) ||
+          (pConf >= 0.45 && pWA >= 0.30 && pRoad <= 0.18 && pVehFrac < 0.10 && closeContactStreakSec < 0.04 && Number(obs.qteCls) !== 1)
+        );
         if (marinaPierActive) {
-          if (pRoad >= 0.20 || pConf < 0.25 || pWaterSum < 0.15) {
+          if (pRoad >= 0.20 || pConf < 0.25 || (pWaterSum < 0.15 && pWA < 0.15)) {
             marinaPierActive = false;
             marinaPierSec = 0.0;
           }
@@ -2095,10 +2115,11 @@
           };
         }
 
-        // Pit Stop 69 (#787 Epoch 69 c08 441ft chain-link fence parked-car trap):
-        // When approaching a locked target (esp. `parkedCarTarget` behind a chain-link fence!) stalls with
-        // `flowMagMean < 0.012` OR (`minimapDiff < 2.0` + high `pillarCenterProx >= 0.55` / near-wall center depth)
-        // for >= 6.0s, immediately abort/blacklist that fenced side and pivot 90-120° back onto the open road sector!
+        // Pit Stop 69 (#787) + v147-pit174 (#1191 E174 c01 marina boat-trailer & c04 17.2s chain-link fence pacing!):
+        // Pacing sideways along a chain-link/wooden fence or boatyard wall keeps `flowMagMean=0.014..0.025` & `mmd=2.4..6.2`
+        // (bypassing zero-flow stall checks!), YET the unreachable target's apparent size (`max(vehFrac, pkArea)`) NEVER
+        // grows past `0.10`! Track `approachNoGrowthSec` (reset on `+0.025` size growth or `>= 0.12` close car): after
+        // `5.5s` without growing toward docking (or `6.0s` zero-flow fence pin), abort & pivot 90–120° back onto open road!
         const curObsFence = ctx.obs || obs || {};
         const hasFlowFence = curObsFence.flowMagMean !== undefined && curObsFence.flowMagMean !== null && Number.isFinite(Number(curObsFence.flowMagMean));
         const flowFence = hasFlowFence ? Number(curObsFence.flowMagMean) : 99.0;
@@ -2114,61 +2135,90 @@
             (hasMmFence && mmFence < 2.0 && fencedWallBlocked)
           )
         );
+        const hasStage53TrafficApp = Boolean(curObsFence.traffic && typeof curObsFence.traffic === "object");
+        const curVehFracApp = (curObsFence.vehFrac !== undefined && curObsFence.vehFrac !== null && Number.isFinite(Number(curObsFence.vehFrac)))
+          ? Number(curObsFence.vehFrac) : -1.0;
+        const curPkAreaApp = (hasStage53TrafficApp && curObsFence.traffic.parkedCarTarget && curObsFence.traffic.parkedCarTarget.present === true)
+          ? (Number(curObsFence.traffic.parkedCarTarget.area) || 0.0) : 0.0;
+        const curAppSize = curVehFracApp >= 0.0
+          ? Math.max(curVehFracApp, curPkAreaApp, track.source === "nearest_veh" ? track.emaArea : 0.0)
+          : track.emaArea;
+        if (curAppSize >= approachPeakSize + 0.025 || curAppSize >= 0.12) {
+          approachPeakSize = Math.max(approachPeakSize, curAppSize);
+          approachNoGrowthSec = 0.0;
+        } else if (
+          hasStage53TrafficApp &&
+          curVehFracApp >= 0.0 &&
+          curAppSize < 0.10 &&
+          closeContactStreakSec < 0.04 &&
+          Number(curObsFence.qteCls) !== 1 &&
+          (Number(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__) || 0) < 1.5
+        ) {
+          approachNoGrowthSec += dt;
+        }
         if (fencedCarStallNow) {
           fencedCarTrapSec += dt;
-          if ((fencedCarTrapSec + 1e-6) >= 6.0) {
-            fencedCarTrapSec = 0.0;
-            const fencedSide = track.emaCx >= 0.50 ? 1.0 : -1.0;
-            // Pick open road sector from corridorRoad9 away from the fenced side (90-120 deg pivot!)
-            let bestRoadIdxF = -1;
-            let bestRoadValF = 0.15;
-            for (let ri = 0; ri < 9; ri++) {
-              const rxSign = CORRIDOR_X[ri];
-              if (fencedSide > 0 && rxSign > 0.15) continue;
-              if (fencedSide < 0 && rxSign < -0.15) continue;
-              const rScoreF = corridor.R[ri] * (0.40 + 0.60 * corridor.D[ri]);
-              if (rScoreF > bestRoadValF) {
-                bestRoadValF = rScoreF;
-                bestRoadIdxF = ri;
-              }
-            }
-            const pivotSign = bestRoadIdxF >= 0
-              ? (CORRIDOR_X[bestRoadIdxF] >= 0 ? 1.0 : -1.0)
-              : -fencedSide;
-            let ptF = 0.0;
-            while (ptF < 2.60 && totalElapsed < o.timeoutSec) {
-              yield {
-                lx: round4(clamp(pivotSign * 0.78, -0.85, 0.85)),
-                ly: -0.65,
-                rx: round4(clamp(pivotSign * 0.42, -0.45, 0.45)),
-                ry: 0,
-                r2: 0,
-                l2: 0,
-                buttons: [],
-                stage: "on_foot",
-                tag: "pos:fenced_car_abort_pivot",
-              };
-              const pdtF = stepDt(ctx.obs);
-              ptF += pdtF;
-              totalElapsed += pdtF;
-            }
-            return {
-              ok: false,
-              reason: "fenced_car_aborted",
-              fencedCarAborted: true,
-              escapedRailing: true,
-              finalVehBox: track.lastBox,
-              stats: {
-                elapsedSec: round3(totalElapsed),
-                acquireSec: round3(acquireSec),
-                approachSec: round3(approachSec),
-                fencedSide: fencedSide,
-                pivotSign: pivotSign,
-              },
-            };
-          }
         } else if ((hasFlowFence && flowFence >= 0.022) || (hasMmFence && mmFence >= 3.5)) {
           fencedCarTrapSec = 0.0;
+        }
+        const triggeredFencedOrUnreachable = Boolean(
+          (fencedCarTrapSec + 1e-6) >= 6.0 ||
+          (approachNoGrowthSec + 1e-6) >= 5.5
+        );
+        if (triggeredFencedOrUnreachable) {
+          const wasNoGrowthAbort = (approachNoGrowthSec + 1e-6) >= 5.5;
+          fencedCarTrapSec = 0.0;
+          approachNoGrowthSec = 0.0;
+          approachPeakSize = 0.0;
+          const fencedSide = track.emaCx >= 0.50 ? 1.0 : -1.0;
+          // Pick open road sector from corridorRoad9 away from the fenced side (90-120 deg pivot!)
+          let bestRoadIdxF = -1;
+          let bestRoadValF = 0.15;
+          for (let ri = 0; ri < 9; ri++) {
+            const rxSign = CORRIDOR_X[ri];
+            if (fencedSide > 0 && rxSign > 0.15) continue;
+            if (fencedSide < 0 && rxSign < -0.15) continue;
+            const rScoreF = corridor.R[ri] * (0.40 + 0.60 * corridor.D[ri]);
+            if (rScoreF > bestRoadValF) {
+              bestRoadValF = rScoreF;
+              bestRoadIdxF = ri;
+            }
+          }
+          const pivotSign = bestRoadIdxF >= 0
+            ? (CORRIDOR_X[bestRoadIdxF] >= 0 ? 1.0 : -1.0)
+            : -fencedSide;
+          let ptF = 0.0;
+          while (ptF < 2.60 && totalElapsed < o.timeoutSec) {
+            yield {
+              lx: round4(clamp(pivotSign * 0.78, -0.85, 0.85)),
+              ly: -0.65,
+              rx: round4(clamp(pivotSign * 0.42, -0.45, 0.45)),
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:fenced_car_abort_pivot",
+            };
+            const pdtF = stepDt(ctx.obs);
+            ptF += pdtF;
+            totalElapsed += pdtF;
+          }
+          return {
+            ok: false,
+            reason: "fenced_car_aborted",
+            fencedCarAborted: true,
+            unreachableTargetAborted: wasNoGrowthAbort,
+            escapedRailing: true,
+            finalVehBox: track.lastBox,
+            stats: {
+              elapsedSec: round3(totalElapsed),
+              acquireSec: round3(acquireSec),
+              approachSec: round3(approachSec),
+              fencedSide: fencedSide,
+              pivotSign: pivotSign,
+            },
+          };
         }
 
         // v136-pit161 (#1122 E161 c01 75s `STYLE-O HAIRDRESSING` Storefront Glass Reflection Escape!):

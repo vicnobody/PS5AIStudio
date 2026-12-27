@@ -655,7 +655,9 @@
     // while each failed empty-air lockpick added `+0.8..+1.5 ry·s` downward pitch -> camera ratcheted 90° straight
     // down at the pavement! Proportionally undo `90%` of exact `totalAccRy` (strictly bounded `ry=-0.48`, `0.20..1.40s`)
     // so the camera returns to level horizon without EVER over-pitching up into ceiling vents!
+    let relevelDone = false;
     if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && totalAccRy > 0.14) {
+      relevelDone = true;
       const undoRy = -0.48;
       const undoSec = Math.min(3.00, Math.max(0.20, (totalAccRy * 0.90) / Math.abs(undoRy)));
       let rl = 0;
@@ -667,7 +669,7 @@
         elapsed += rdt;
       }
     }
-    return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, totalAccRy: totalAccRy, elapsed };
+    return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, totalAccRy: totalAccRy, relevelDone: relevelDone, elapsed };
   }
 
   globalThis.LOCKPICK_RING_SIG = LOCKPICK_RING_SIG;

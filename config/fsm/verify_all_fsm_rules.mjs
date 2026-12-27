@@ -18608,6 +18608,117 @@ test("Pit Stop 173 (#1187 v146-pit173 — 4/4 Empty-Air Post-Break & Pre-Break S
   assert.ok(resB && resB.ok === false, `missed empty-air smash must exit cleanly with ok=false, got ${JSON.stringify(resB)}`);
 });
 
+test("Pit Stop 174 (#1191 v147-pit174 — 1/4 Unreachable / Fenced Target No-Growth Watchdog on E174 c04): (a) pacing sideways along chain-link fence (`flow=0.015, mm=3.8, vf=0.03, pkA=0.01` NEVER growing) aborts & pivots onto open road via `pos:fenced_car_abort_pivot` in ~5.5s (vs 17.2s!), (b) reachable street sedan growing `vf 0.03->0.07->0.14` resets watchdog and docks cleanly!", () => {
+  // (a) Sideways pacing behind chain-link fence (`flow=0.015, mm=3.8` defeats old zero-flow check, but target stays small!)
+  const hFence = createHost({ matcher: () => 0.0 });
+  hFence.start("lock_and_approach_target", { timeoutSec: 18.0 });
+  let sawPivot = false, pivotTick = -1, resF = null;
+  for (let i = 0; i < 120; i++) {
+    const r = hFence.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.2, flowMagMean: 0.015, minimapDiff: 3.8,
+      vehFrac: 0.032, roadFrac: 0.15,
+      upperHoodLCR: [0.55, (i % 2 === 0 ? 0.50 : 0.72), 0.55],
+      corridorDepth9: [0.80, 0.80, 0.75, 0.65, 0.60, 0.55, 0.45, 0.40, 0.35],
+      corridorRoad9:  [0.85, 0.80, 0.70, 0.30, 0.15, 0.05, 0.02, 0.02, 0.02],
+      traffic: { parkedCarTarget: { present: true, cx: 0.35, dist: 0.55, area: 0.012, isMovingFast: false, isSedanCandidate: true } },
+    }));
+    if (r.done) { resF = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:fenced_car_abort_pivot" && pivotTick < 0) { sawPivot = true; pivotTick = i; }
+  }
+  assert.equal(sawPivot, true, "sideways-pacing fenced car must fire pos:fenced_car_abort_pivot!");
+  assert.ok(pivotTick <= 70, `no-growth watchdog must trigger within ~5.5-6.6s (got tick=${pivotTick})`);
+  assert.ok(resF && resF.reason === "fenced_car_aborted" && resF.unreachableTargetAborted === true, `must return fenced_car_aborted + unreachableTargetAborted, got ${JSON.stringify(resF)}`);
+
+  // (b) Reachable street sedan growing `vf 0.03 -> 0.06 -> 0.10 -> 0.16` -> docks cleanly (ZERO false abort!)
+  const hReach = createHost({ matcher: () => 0.0 });
+  hReach.start("lock_and_approach_target", { timeoutSec: 18.0 });
+  let sawFalsePivot = false, resR = null;
+  for (let i = 0; i < 110; i++) {
+    const vfGrow = Math.min(0.25, 0.025 + i * 0.0025); // grows +0.025 every 1.0s!
+    const pkGrow = Math.min(0.20, 0.015 + i * 0.0020);
+    const uClose = Math.max(0.18, 0.75 - i * 0.007);
+    const r = hReach.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.5, flowMagMean: 0.025, minimapDiff: 4.0,
+      vehFrac: vfGrow, roadFrac: 0.50, qteCls: i >= 70 ? 1 : 0,
+      upperHoodLCR: [0.65, uClose, 0.65],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.6, uClose, 0.6, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      traffic: { parkedCarTarget: { present: true, cx: 0.05, dist: Math.max(0.1, 0.7 - i * 0.008), area: pkGrow, isMovingFast: false, isSedanCandidate: true } },
+    }));
+    if (r.done) { resR = r.result; break; }
+    if (r.action.tag === "pos:fenced_car_abort_pivot") sawFalsePivot = true;
+  }
+  assert.equal(sawFalsePivot, false, "reachable growing street sedan must NEVER fire fenced_car_abort_pivot!");
+  assert.ok(resR && resR.ok === true && resR.reason === "target_docked", `reachable street sedan must dock cleanly, got ${JSON.stringify(resR)}`);
+});
+
+test("Pit Stop 174 (#1191 v147-pit174 — 2/4 Marina Boatyard Boat/Trailer Rejection on E174 c01 f=500): when minimapGeo shows waterAhead=0.41, roadAhead=0.11, landBearing=-0.95 with small distant boat/trailer blob (vf=0.03, pkA=0.016), immediately drops boat target & steers inland via `pos:marina_pier_escape` (0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let marinaTicks = 0, flankTicks = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, vehFrac: 0.029, roadFrac: 0.29,
+      minimapGeo: { landConf: 0.93, waterAhead: 0.41, waterLeft: 0.0, waterRight: 0.07, roadAhead: 0.11, landBearing: -0.95 },
+      traffic: { parkedCarTarget: { present: true, cx: 0.55, dist: 0.59, area: 0.016, isMovingFast: false, isSedanCandidate: true } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:marina_pier_escape") marinaTicks++;
+    if (r.action.tag === "pos:lock_approach_flank") flankTicks++;
+  }
+  assert.ok(marinaTicks >= 20, `marina boatyard (wa=0.41, ra=0.11) must pivot inland via pos:marina_pier_escape, got ${marinaTicks}`);
+  assert.ok(flankTicks <= 5, `must NOT keep flanking boat/jet-ski trailer at marina, got flankTicks=${flankTicks}`);
+});
+
+test("Pit Stop 174 (#1191 v147-pit174 — 3/4 Zero-Car Fence-Post Depth-Dip Veto on E174 c04 f=502): when Stage-5.3 obs.traffic is active with parkedCarTarget.present=false and vehFrac=0.005, findRoadEdgeDepthDip refuses to lock onto fence posts / pillars (`0` pos:lock_approach_flank ticks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let flankTicks = 0;
+  for (let i = 0; i < 35; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 1.8, vehFrac: 0.005, roadFrac: 0.30,
+      corridorDepth9: [0.80, 0.80, 0.80, 0.35, 0.80, 0.80, 0.80, 0.80, 0.80], // strong depth dip at bin 3 (fence post!)
+      corridorRoad9:  [0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50],
+      traffic: { parkedCarTarget: { present: false, area: 0, isMovingFast: false } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:lock_approach_flank") flankTicks++;
+  }
+  assert.equal(flankTicks, 0, `zero-car fence-post depth dip (vehFrac=0.005) must NEVER trigger lock_approach_flank, got ${flankTicks}`);
+});
+
+test("Pit Stop 174 (#1191 v147-pit174 — 4/4 Reviewer Nit #1190 Double-Relevel Prevention): when qte_lockpick already unwound downward pitch on `lockpick_timeout` (`relevelDone: true`), steal_car empty-air veto does NOT double-unwind camera upward a second time!", () => {
+  const h = createHost({
+    matcher: (_roi, sig) => (sig && sig.id === "lockpick_hot_red_v1" ? 0.05 : 0.72),
+  });
+  h.start("steal_car", {
+    skipWake: true, holdTriSec: 0.1, holdSettleSec: 0.1,
+    lockpick: { timeoutSec: 1.2, falseRingAbortSec: 0, waitRingTimeoutSec: 0.2 },
+  });
+  let relevelBursts = 0, prevWasRelevel = false, posRySec = 0, negRySec = 0;
+  for (let i = 0; i < 80; i++) {
+    const carGone = i >= 12;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 0.8,
+      vehFrac: carGone ? 0.01 : 0.30, roadFrac: 0.65,
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: !carGone, area: carGone ? 0 : 0.08 } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const ry = Number(r.action.ry) || 0;
+    if (ry > 0) posRySec += ry * 0.10;
+    if (ry < 0) negRySec += ry * 0.10;
+    const isRel = r.action.tag === "pos:lockpick_relevel_horizon";
+    if (isRel && !prevWasRelevel) relevelBursts++;
+    prevWasRelevel = isRel;
+  }
+  assert.equal(relevelBursts, 1, `must run pos:lockpick_relevel_horizon EXACTLY ONCE (not double-unwind!), got ${relevelBursts} bursts`);
+  assert.ok(Math.abs(negRySec) <= posRySec * 1.15 + 0.12, `must NOT over-unwind camera upward! pos=${posRySec.toFixed(2)} neg=${negRySec.toFixed(2)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
