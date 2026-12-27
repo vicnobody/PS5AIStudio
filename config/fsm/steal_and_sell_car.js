@@ -1228,11 +1228,14 @@
       //   3) If Row 0 has a loaded card whose OCR failed to parse distance (`distMiles === null`), step down 1 row
       //      past Row 0 (without counting as rejected!) so dense downtown steals still exceed `1.0 km`!
       //   4) Genuine `沒有興趣` / unsellable rejections STILL count toward `>= 2` vehicle abort; Red SUV & heavy trucks STILL abort immediately!
+      // v173 (#1433 Direct User Directive — "策略先求有，不管要多遠，只要近的賣得掉就好"):
+      // Default to NEAREST open non-cooldown Pay 'n' Spray (`minSellBranchMiles = 0.0`, `enforceMin1Km = false`),
+      // while strictly keeping cooldown-clock / `沒有興趣` skips, Own Red SUV protection, and heavy-vehicle aborts!
       const C_mc = globalThis.__FSM_DRIVING_CORE__;
       const minSellBranchMiles = (c.minSellBranchMiles !== undefined && Number.isFinite(Number(c.minSellBranchMiles)))
         ? Math.max(0.0, Number(c.minSellBranchMiles))
-        : ((C_mc && Number.isFinite(Number(C_mc.MIN_SELL_BRANCH_MILES))) ? Number(C_mc.MIN_SELL_BRANCH_MILES) : 0.65);
-      const enforceMin1Km = c.enforceMin1Km !== false;
+        : ((C_mc && Number.isFinite(Number(C_mc.MIN_SELL_BRANCH_MILES))) ? Number(C_mc.MIN_SELL_BRANCH_MILES) : 0.0);
+      const enforceMin1Km = c.enforceMin1Km === true;
       const isCardDecisive = (r, alreadyConfirmed) => Boolean(r && (
         r.noVehicleOnFoot ||
         r.explicitOwnText ||
@@ -2898,31 +2901,48 @@
             }
           }
           if (typeof S.isWantedNow === "function" && S.isWantedNow(ctx.obs, ctx)) {
-            cycleYielded = true;
-            summary.survivalRecoveries++;
-            const evRes = yield* safeCall(ctx, "evade_police_sf", Object.assign({
-              maxDurationSec: 18.0,
-              causalVehicleLatch: causalVehicleLatched || (ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs)),
-            }, c.evadePolice || {}));
-            summary.lastSurvival = { skill: "evade_police_sf", result: evRes };
-            if (evRes && (evRes.reason === "anti_theft_trap_escaped" || evRes.antiTheftEscaped === true)) {
-              let evWalkTop = 0;
-              while (evWalkTop < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
-                cycleYielded = true;
-                yield { lx: 0.40, ly: -1.0, rx: 0.22, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:anti_theft_ev_walkaway" };
-                evWalkTop += stepDt(ctx.obs);
+            // v173 (#1433/#1434 Pay 'n' Spray Stealth-First Direct Drive-Through):
+            // When seated in vehicle with active Pay 'n' Spray GPS/dest (`gpsDetected`/`minimapGpsConf>=0.35`/`destInMinimap`)
+            // and `wantedLevel <= 2`, do NOT divert across main avenues into `evade_police_sf` — keep driving straight
+            // into `opt_a_toggle_shield` toward the hidden Pay 'n' Spray (still evades on >=3★, on foot, or no GPS yet)!
+            const wantedLvlTop = Number(ctx.obs.wantedLevel) || 0;
+            const inVehTopStealth = Boolean(
+              causalVehicleLatched ||
+              (ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs))
+            );
+            const hasPayNSprayRouteTop = Boolean(
+              (Number(ctx.obs.minimapGpsConf) || 0) >= 0.35 ||
+              Boolean(ctx.obs.gpsDetected) ||
+              Boolean(ctx.obs.route && ctx.obs.route.destInMinimap === true && ctx.obs.route.destOnCooldown !== true)
+            );
+            const keepDirectPayNSprayTop = Boolean(inVehTopStealth && hasPayNSprayRouteTop && wantedLvlTop <= 2);
+            if (!keepDirectPayNSprayTop) {
+              cycleYielded = true;
+              summary.survivalRecoveries++;
+              const evRes = yield* safeCall(ctx, "evade_police_sf", Object.assign({
+                maxDurationSec: 18.0,
+                causalVehicleLatch: inVehTopStealth,
+              }, c.evadePolice || {}));
+              summary.lastSurvival = { skill: "evade_police_sf", result: evRes };
+              if (evRes && (evRes.reason === "anti_theft_trap_escaped" || evRes.antiTheftEscaped === true)) {
+                let evWalkTop = 0;
+                while (evWalkTop < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+                  cycleYielded = true;
+                  yield { lx: 0.40, ly: -1.0, rx: 0.22, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:anti_theft_ev_walkaway" };
+                  evWalkTop += stepDt(ctx.obs);
+                }
+                summary.antiTheftEscapes = (summary.antiTheftEscapes || 0) + 1;
+                causalVehicleLatched = false;
+                summary.payNSprayMarked = false;
+                summary.payNSpraySkippedAlreadyActive = false;
+                summary.alreadyInVehicle = false;
+                summary.stolen = false;
+                clearStolenSedanConfirmation();
+                continue;
               }
-              summary.antiTheftEscapes = (summary.antiTheftEscapes || 0) + 1;
-              causalVehicleLatched = false;
-              summary.payNSprayMarked = false;
-              summary.payNSpraySkippedAlreadyActive = false;
-              summary.alreadyInVehicle = false;
-              summary.stolen = false;
-              clearStolenSedanConfirmation();
-              continue;
-            }
-            if (evRes && evRes.inVehicle) {
-              causalVehicleLatched = true;
+              if (evRes && evRes.inVehicle) {
+                causalVehicleLatched = true;
+              }
             }
           }
         }

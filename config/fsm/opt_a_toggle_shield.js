@@ -646,6 +646,18 @@
     // nearby siren >= 0.55, leaving destInMinimap, or GTA VI's police-locked-shop toast!).
     let destHomingEvadeSuppressSec = 0;
     let closeBayDriveAwaySec = 0;
+    // v173-vehicle-frame-depth (#1419/#1421/#1423 Option A — Camera-First Friendly-View Pre-Align):
+    // When `in_vehicle` & trusted minimap arrow shows severe misalignment (`|arrowHeadingDeg| > 32°`),
+    // pause throttle (`r2=0, l2=0, lx=0`, K6-clean `stage: "qte_lockpick"`) and slew `rx` in the verified
+    // same-sign direction until `|arrowHeadingDeg| <= 18°` (max 2.5s hold + cooldown; exempted under wanted/unstuck).
+    let camAlignActive = false;
+    let camAlignElapsedSec = 0;
+    let camAlignCooldownSec = 0;
+    let camAlignLastSign = 1;
+    // v173 (#1433/#1434 Pay 'n' Spray Stealth-First + Hidden Alley Cover):
+    let policeBoxedInSec = 0;
+    let alleyStealthWaitSec = 0;
+    let alleyHighSirenSec = 0;
 
     function* executePassengerSlideToDriver(tagName) {
       let pt = 0;
@@ -1043,17 +1055,103 @@
           destHomingEvadeSuppressSec = Math.max(0, destHomingEvadeSuppressSec - dt);
           const rtSup = (obs.route && typeof obs.route === "object") ? obs.route : null;
           const sirenSup = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
-          const shopSup = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
           if (
             !(rtSup && rtSup.destInMinimap === true && rtSup.destOnCooldown !== true) ||
-            (Number(obs.wantedLevel) || 0) >= 2 ||
-            sirenSup >= 0.55 ||
-            Boolean(shopSup && shopSup.policeBlocked === true)
+            (Number(obs.wantedLevel) || 0) >= 3 ||
+            sirenSup >= 0.78
           ) {
             destHomingEvadeSuppressSec = 0;
           }
         }
-        if (destHomingEvadeSuppressSec <= 0 && typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx)) {
+        const wantedNowOpt = Boolean(typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx));
+        const wantedLvlOpt = Number(obs.wantedLevel) || 0;
+        const rtStealthOpt = (obs.route && typeof obs.route === "object") ? obs.route : null;
+        const destOpenStealthOpt = Boolean(rtStealthOpt && rtStealthOpt.destInMinimap === true && rtStealthOpt.destOnCooldown !== true);
+        const destDistStealthOpt = (destOpenStealthOpt && Number.isFinite(Number(rtStealthOpt.destDistNorm))) ? Number(rtStealthOpt.destDistNorm) : 1.0;
+        const inVehStealthOpt = Boolean(obs.s1 === "in_vehicle" || causalVehicleLatched);
+        const hasPayNSprayRouteOpt = Boolean(gpsActiveNow || destOpenStealthOpt);
+        const shopOcrStealthOpt = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
+        const sirenStealthOpt = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
+        const inHiddenAlleyOpt = Boolean(
+          inVehStealthOpt && (
+            (destOpenStealthOpt && destDistStealthOpt <= 0.42) ||
+            sinceCloseBaySec <= 15.0
+          )
+        );
+        // v173 (#1433/#1434 Hidden Pay 'n' Spray Alley Cover):
+        // When tucked inside the quiet Pay 'n' Spray alley/forecourt while 1★/2★ stars are cooling down
+        // (`shopOcr.policeBlocked` or right outside bay door `destDistNorm <= 0.18`), hold stealth cover
+        // (`pos:paynspray_alley_stealth_wait`, max 20s < 30s K2/K5) instead of bolting onto main avenues;
+        // roll straight into `pos:final_garage_homing` and sell the moment wanted clears!
+        if (wantedNowOpt && inHiddenAlleyOpt && wantedLvlOpt <= 2) {
+          if (sirenStealthOpt >= 0.78) {
+            alleyHighSirenSec += dt;
+          } else {
+            alleyHighSirenSec = 0;
+          }
+          const needAlleyCoverNow = Boolean(
+            (Boolean(shopOcrStealthOpt && shopOcrStealthOpt.policeBlocked === true) || (destOpenStealthOpt && destDistStealthOpt <= 0.18)) &&
+            alleyStealthWaitSec < 20.0 &&
+            alleyHighSirenSec < 2.0
+          );
+          if (needAlleyCoverNow) {
+            alleyStealthWaitSec += dt;
+            policeBoxedInSec = 0;
+            egoStuckTimer = 0;
+            fastCrashStuckSec = 0;
+            openRoadDeadStopSec = 0;
+            wallWedgeTimer = 0;
+            hoodBlockedPinSec = 0;
+            wreckedFrozenSec = 0;
+            interventions++;
+            yield {
+              lx: 0,
+              ly: 0,
+              rx: 0,
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: [],
+              stage: "driving",
+              tag: makeTag("paynspray_alley_stealth_wait", toggles, true),
+            };
+            elapsed += dt;
+            continue;
+          }
+        } else if (!wantedNowOpt) {
+          alleyStealthWaitSec = 0;
+          alleyHighSirenSec = 0;
+          policeBoxedInSec = 0;
+        }
+        // Track physical police box-in/pin while staying on Pay 'n' Spray route (`egoSpeed < 0.04` for >= 2.0s)
+        const egoStealthInfo = (C && typeof C.detectV33EgoSpeed === "function") ? C.detectV33EgoSpeed(obs, everPositiveEgoSpeed) : { hasEgoField: false, egoSpeed: 0 };
+        const hasMmStealthOpt = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const mmStealthOpt = hasMmStealthOpt ? Number(obs.minimapDiff) : 99.0;
+        if (wantedNowOpt && inVehStealthOpt && hasPayNSprayRouteOpt && wantedLvlOpt <= 2) {
+          const boxedNow = egoStealthInfo.hasEgoField
+            ? (egoStealthInfo.egoSpeed < 0.04 && (!hasMmStealthOpt || mmStealthOpt < 1.2))
+            : (hasMmStealthOpt && mmStealthOpt < 0.50);
+          if (boxedNow) {
+            policeBoxedInSec += dt;
+          } else if ((egoStealthInfo.hasEgoField && egoStealthInfo.egoSpeed >= 0.08) || (hasMmStealthOpt && mmStealthOpt >= 1.8)) {
+            policeBoxedInSec = 0;
+          }
+        } else {
+          policeBoxedInSec = 0;
+        }
+        // v173 (#1433/#1434 Stealth-First Direct Drive-Through):
+        // When `in_vehicle` with active Pay 'n' Spray GPS/dest, stay on route through `1★` & non-pinned `2★`!
+        // Only break away to `evade_police_sf` on `>= 3★`, physical police box-in (`>= 2.0s`), loud alley cruiser
+        // siren (`>= 0.78` for `>= 2.0s`), alley cover timeout (`>= 20.0s`), `on_foot`, or no Pay 'n' Spray GPS yet!
+        const stayOnPayNSprayStealthOpt = Boolean(
+          inVehStealthOpt &&
+          hasPayNSprayRouteOpt &&
+          wantedLvlOpt <= 2 &&
+          (policeBoxedInSec + 1e-6) < 2.0 &&
+          alleyStealthWaitSec < 20.0 &&
+          alleyHighSirenSec < 2.0
+        );
+        if (destHomingEvadeSuppressSec <= 0 && wantedNowOpt && !stayOnPayNSprayStealthOpt) {
           survivalInterrupts++;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
@@ -1921,12 +2019,19 @@
         continue;
       }
 
-      const hood = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3
-        ? obs.upperHoodLCR
-        : [0.85, 0.85, 0.85];
+      const vfdNow = (C && typeof C.resolveVehicleFrameSensors === "function")
+        ? C.resolveVehicleFrameSensors(obs)
+        : null;
+      const hood = (vfdNow && vfdNow.useRotatedDepth && vfdNow.absHeadingDeg > 4.0)
+        ? vfdNow.upperHoodLCR
+        : (Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : [0.85, 0.85, 0.85]);
       const uL = Number(hood[0]);
       const uC = Number(hood[1]);
       const uR = Number(hood[2]);
+      const depthInvalidNow = Boolean(vfdNow && vfdNow.depthInvalidOutOfFov);
+      if (camAlignCooldownSec > 0) {
+        camAlignCooldownSec = Math.max(0, camAlignCooldownSec - dt);
+      }
       const rawDiff = Number(obs.rawFrameDiff) || 0;
       const riskProb = Number(obs.rawNeuralRiskProb) || 0;
       const motion = Number(obs.motion) || 0;
@@ -2074,9 +2179,80 @@
         }
       }
 
+      // v173-vehicle-frame-depth (#1419/#1421/#1423 Option A — Camera-First Friendly-View Pre-Alignment):
+      // Trigger when `|arrowHeadingDeg| > 32°` (unfriendly camera view / facing camera) while `s1 === "in_vehicle"`
+      // and NOT under wanted police pursuit or active reverse/unstuck/bay-realign.
+      // Emits K6-clean `stage: "qte_lockpick"` (`r2=0, l2=0, lx=0, rx=sameSign(arrowHeadingDeg)*[0.55..0.85]`) until
+      // `|arrowHeadingDeg| <= 18°` (2.5s max-hold safety timeout + 4.0s cooldown; 0 edits to static_guards.js!).
+      const inActiveEscapeOrBayAlign = Boolean(
+        egoUnstuckLeftSec > 0 || unstuckLeftSec > 0 || guardrailEscapeLeftSec > 0 ||
+        courtyardBayRealignLeftSec > 0 || courtyardBayPullInLeftSec > 0 ||
+        closeBayOffsetPhase1LeftSec > 0 || closeBayOffsetPhase2LeftSec > 0 ||
+        flippedRollPhase1LeftSec > 0 || flippedRollPhase2LeftSec > 0 ||
+        (obs.isWanted === true || Number(obs.wantedLevel) > 0)
+      );
+      const k3EngineOffAlign = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
+      const canCameraAlignNow = Boolean(
+        !activeTag &&
+        !isRealMenuNow &&
+        obs.s1 === "in_vehicle" &&
+        !k3EngineOffAlign &&
+        !allDrivingOff &&
+        !inActiveEscapeOrBayAlign &&
+        vfdNow && vfdNow.trustedArrow
+      );
+      if (camAlignActive) {
+        if (!canCameraAlignNow || vfdNow.absHeadingDeg <= 18.0 || camAlignElapsedSec >= 2.5) {
+          const timedOutAlign = Boolean(canCameraAlignNow && vfdNow.absHeadingDeg > 18.0 && camAlignElapsedSec >= 2.5);
+          camAlignActive = false;
+          camAlignElapsedSec = 0;
+          camAlignCooldownSec = timedOutAlign ? 4.0 : 0.8;
+        }
+      } else if (canCameraAlignNow && camAlignCooldownSec <= 0 && vfdNow.absHeadingDeg > 32.0) {
+        camAlignActive = true;
+        camAlignElapsedSec = 0;
+        camAlignLastSign = vfdNow.arrowHeadingDeg >= 0 ? 1 : -1;
+      }
+      if (camAlignActive) {
+        camAlignElapsedSec += dt;
+        // Empirically verified `#1426`: pushing `rx` with SAME SIGN as `arrowHeadingDeg` shrinks `|arrowHeadingDeg| -> 0°`!
+        // Hold stable sign near `±180°` wrap seam (`|θ| >= 165°`) so `±179°` jitter never oscillates left-right!
+        if (vfdNow.absHeadingDeg < 165.0 && Math.abs(vfdNow.arrowHeadingDeg) >= 2.0) {
+          camAlignLastSign = vfdNow.arrowHeadingDeg >= 0 ? 1 : -1;
+        }
+        const rxMagAlign = clamp(0.55 + ((vfdNow.absHeadingDeg - 32.0) / 88.0) * 0.30, 0.55, 0.85);
+        const alignRx = Number((camAlignLastSign * rxMagAlign).toFixed(3));
+        egoStuckTimer = 0;
+        wallWedgeTimer = 0;
+        openRoadDeadStopSec = 0;
+        hoodBlockedPinSec = 0;
+        fastCrashStuckSec = 0;
+        if (steerDynState && typeof C.resetSteeringDynamics === "function") {
+          C.resetSteeringDynamics(steerDynState);
+        }
+        if (straightBoostState && typeof C.resetStraightSpeedBoostState === "function") {
+          C.resetStraightSpeedBoostState(straightBoostState);
+        }
+        interventions++;
+        yield {
+          lx: 0,
+          ly: 0,
+          rx: alignRx,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: [],
+          stage: "qte_lockpick",
+          tag: makeTag("camera_align_to_car_nose", toggles, true),
+        };
+        elapsed += dt;
+        continue;
+      }
+
       // Rule B: upperHoodShield (User Feedback #508 Fix 1 + Pit Stop 59 #724 active reverse on close pole/center pin)
-      if (!activeTag) {
-        const pilCenterNow = Number(obs.pillarCenterProx) || 0;
+      // v173: Suppressed when `!carHeadingDepthValid` (`depthInvalidNow`) so sideways/rear camera depth NEVER triggers phantom braking!
+      if (!activeTag && !depthInvalidNow) {
+        const pilCenterNow = vfdNow ? vfdNow.pillarCenterProx : (Number(obs.pillarCenterProx) || 0);
         const upperHoodCond =
           uC < 0.16 ||
           (uC < 0.26 && riskProb >= 0.55) ||
@@ -2127,7 +2303,7 @@
       //   OR (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.14 && closingRateC >= 0.08 && uC < 0.55)
       // Step 1 is ALWAYS Brake + Steer (`r2 = 0, l2 = 0.35..0.70` when `egoSpeed >= 0.22` & moving forward)
       // OR Pure Coast + Steer (`r2 = 0, l2 = 0` when `egoSpeed < 0.22`, anti-reverse guard!) — NEVER full-throttle swerve!
-      if (!activeTag && motion >= 2.2 && !(guardrailEscapeLeftSec > 0 && uC >= 0.28)) {
+      if (!activeTag && !depthInvalidNow && motion >= 2.2 && !(guardrailEscapeLeftSec > 0 && uC >= 0.28)) {
         const closingRateC = Math.max(
           Number(obs.closingRateC) || 0,
           (Array.isArray(obs.depthCue6) && obs.depthCue6.length >= 5 && Number(obs.depthCue6[4]) > 0)
@@ -2142,17 +2318,26 @@
         if (proactiveAvoidCond && toggles.upperHoodShield) {
           let leftDepth = uL;
           let rightDepth = uR;
-          if (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9) {
-            leftDepth = 0.55 * (((Number(obs.corridorDepth9[0]) || 0) + (Number(obs.corridorDepth9[1]) || 0) + (Number(obs.corridorDepth9[2]) || 0)) / 3.0) + 0.45 * uL;
-            rightDepth = 0.55 * (((Number(obs.corridorDepth9[6]) || 0) + (Number(obs.corridorDepth9[7]) || 0) + (Number(obs.corridorDepth9[8]) || 0)) / 3.0) + 0.45 * uR;
+          const d9B2 = vfdNow ? vfdNow.depth9 : obs.corridorDepth9;
+          const r9B2 = vfdNow ? vfdNow.road9 : obs.corridorRoad9;
+          const visB2 = vfdNow ? vfdNow.binVisible9 : null;
+          if (Array.isArray(d9B2) && d9B2.length === 9) {
+            let lD = 0; let lN = 0; let rD = 0; let rN = 0;
+            for (let k = 0; k < 3; k++) { if (!visB2 || visB2[k] !== false) { lD += (Number(d9B2[k]) || 0); lN++; } }
+            for (let k = 6; k < 9; k++) { if (!visB2 || visB2[k] !== false) { rD += (Number(d9B2[k]) || 0); rN++; } }
+            leftDepth = 0.55 * (lN > 0 ? (lD / lN) : uL) + 0.45 * uL;
+            rightDepth = 0.55 * (rN > 0 ? (rD / rN) : uR) + 0.45 * uR;
           }
           // Pit Stop 14 (#504): Road-Aware Passing Side Selection (Epoch 14 c08 t=52s red box truck!)
-          // When passing slow traffic ahead, prefer a clear adjacent ASPHALT lane (`corridorRoad9`) over off-road grass aprons!
+          // When passing slow traffic ahead, prefer a clear adjacent ASPHALT lane (`corridorRoad9`/`carRoad9`) over off-road grass aprons!
           let leftClear = leftDepth;
           let rightClear = rightDepth;
-          if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
-            const leftRoadAvg = ((Number(obs.corridorRoad9[0]) || 0) + (Number(obs.corridorRoad9[1]) || 0) + (Number(obs.corridorRoad9[2]) || 0)) / 3.0;
-            const rightRoadAvg = ((Number(obs.corridorRoad9[6]) || 0) + (Number(obs.corridorRoad9[7]) || 0) + (Number(obs.corridorRoad9[8]) || 0)) / 3.0;
+          if (Array.isArray(r9B2) && r9B2.length === 9) {
+            let lR = 0; let lRN = 0; let rR = 0; let rRN = 0;
+            for (let k = 0; k < 3; k++) { if (!visB2 || visB2[k] !== false) { lR += (Number(r9B2[k]) || 0); lRN++; } }
+            for (let k = 6; k < 9; k++) { if (!visB2 || visB2[k] !== false) { rR += (Number(r9B2[k]) || 0); rRN++; } }
+            const leftRoadAvg = lRN > 0 ? (lR / lRN) : 0.0;
+            const rightRoadAvg = rRN > 0 ? (rR / rRN) : 0.0;
             if (leftDepth >= 0.40) leftClear += 0.35 * leftRoadAvg;
             if (rightDepth >= 0.40) rightClear += 0.35 * rightRoadAvg;
           }
@@ -3371,7 +3556,11 @@
             }
           }
           // v131-pit156-human-calibrated (#1098): Open-Road Straight Speed Boost (`0.42 -> 0.84 @ +0.68/s`, lane-keep `0.64`):
-          if (straightBoostState && typeof C.applyStraightSpeedBoost === "function") {
+          if (depthInvalidNow) {
+            if (straightBoostState && typeof C.resetStraightSpeedBoostState === "function") {
+              C.resetStraightSpeedBoostState(straightBoostState);
+            }
+          } else if (straightBoostState && typeof C.applyStraightSpeedBoost === "function") {
             C.applyStraightSpeedBoost(straightBoostState, obsForCorridor, act, dt, {
               uL: uL,
               uC: uC,

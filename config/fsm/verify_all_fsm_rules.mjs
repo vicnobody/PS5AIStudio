@@ -14644,19 +14644,24 @@ test("Pit Stop 128 (#1006 v119-pit128 — 1/2 E128 c04 Pay 'n' Spray Dest-On-Min
   }
   assert.ok(handoffRes && handoffRes.reason === "paynspray_dest_homing_handoff", `expected paynspray_dest_homing_handoff after >=0.50s, got ${JSON.stringify(handoffRes)}`);
 
-  // (b) End-to-end opt_a_toggle_shield handoff -> pos:final_garage_homing, then immediate re-evade on police-blocked toast:
+  // (b) End-to-end opt_a_toggle_shield (v173 #1433/#1434 Stealth-First + Hidden Alley Cover):
+  //     Under 1★ with open Pay 'n' Spray destInMinimap (`destDistNorm=0.40`): drives straight via `pos:final_garage_homing`;
+  //     when `policeBlocked` toast appears in quiet alley, stays tucked in `pos:paynspray_alley_stealth_wait` (NEVER bolts onto boulevard!),
+  //     and escalates to `pos:evade_police_drive` immediately if heat jumps to 3★!
   const hOptH = createHost({ matcher: () => 0.0 });
   hOptH.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true });
   let sawHomingAfterHandoff = false;
-  let sawReEvadeOnBlockedToast = false;
-  for (let i = 0; i < 20; i++) {
-    const blockedNow = i >= 12;
+  let sawAlleyStealthWait = false;
+  let sawEvadeOn3Star = false;
+  for (let i = 0; i < 24; i++) {
+    const blockedNow = i >= 8 && i < 16;
+    const threeStarNow = i >= 16;
     const step = hOptH.tick(makeObs({
       dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"],
-      isWanted: true, wantedLevel: 1, engineRunning: true,
+      isWanted: true, wantedLevel: threeStarNow ? 3 : 1, engineRunning: true,
       egoSpeed: 0.22, motion: 5.0, minimapDiff: 5.5, minimapGpsConf: 0.85,
       audio: { active: true, siren: 0.0 },
-      v3LiveOCRSample: blockedNow ? ["當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。"] : [],
+      v3LiveOCRSample: (blockedNow || threeStarNow) ? ["當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。"] : [],
       upperHoodLCR: [0.75, 0.80, 0.78],
       corridorDepth9: [0.55, 0.65, 0.80, 0.88, 0.90, 0.88, 0.80, 0.65, 0.55],
       corridorRoad9:  [0.50, 0.60, 0.70, 0.75, 0.80, 0.75, 0.70, 0.60, 0.50],
@@ -14664,11 +14669,13 @@ test("Pit Stop 128 (#1006 v119-pit128 — 1/2 E128 c04 Pay 'n' Spray Dest-On-Min
     }));
     if (step.done) break;
     assert.equal(step.flags.lastMaskedInputs.length, 0);
-    if (!blockedNow && step.action.tag === "pos:final_garage_homing") sawHomingAfterHandoff = true;
-    if (blockedNow && step.action.tag === "pos:evade_police_drive") sawReEvadeOnBlockedToast = true;
+    if (!blockedNow && !threeStarNow && step.action.tag === "pos:final_garage_homing") sawHomingAfterHandoff = true;
+    if (blockedNow && step.action.tag === "pos:paynspray_alley_stealth_wait") sawAlleyStealthWait = true;
+    if (threeStarNow && step.action.tag === "pos:evade_police_drive") sawEvadeOn3Star = true;
   }
-  assert.equal(sawHomingAfterHandoff, true, "opt_a_toggle_shield MUST smoothly enter pos:final_garage_homing after paynspray_dest_homing_handoff!");
-  assert.equal(sawReEvadeOnBlockedToast, true, "police-blocked Pay 'n' Spray toast MUST immediately cancel suppression and resume evade_police_drive!");
+  assert.equal(sawHomingAfterHandoff, true, "opt_a_toggle_shield MUST smoothly enter pos:final_garage_homing under 1★ with open Pay 'n' Spray!");
+  assert.equal(sawAlleyStealthWait, true, "1★ police-blocked Pay 'n' Spray in quiet alley MUST hold pos:paynspray_alley_stealth_wait instead of bolting!");
+  assert.equal(sawEvadeOn3Star, true, "3★ escalation MUST immediately break alley cover into pos:evade_police_drive!");
 
   // (c) Cooldown branch (`destOnCooldown: true`) MUST NOT hand off!
   const hCd = createHost({ matcher: () => 0.0 });
@@ -15798,10 +15805,10 @@ test("Pit Stop 150 (#1076 v128-pit150 — 3/3 Mid-Modal Hand-off & Red SUV Zero-
   assert.ok(redRes && redRes.ownCarProtected === true, `Red SUV must return ownCarProtected=true, got ${JSON.stringify(redRes)}`);
 });
 
-test("Pit Stop 151 (#1081 v129-pit151 — 1/4 parsePayNSprayDistanceMiles OCR Parser): accurately parses miles (英里/mi), feet (英尺/ft -> /5280), km (公里/km -> /1.60934), meters (公尺/m), ignores $ prices, and marks tooClose (<0.65 mi = 1.046 km) cleanly!", () => {
+test("Pit Stop 151 (#1081/#1433 v173 Nearest-Open Pay 'n' Spray — 1/4 parsePayNSprayDistanceMiles OCR Parser): accurately parses miles (英里/mi), feet (英尺/ft -> /5280), km (公里/km -> /1.60934), meters (公尺/m), ignores $ prices, and defaults MIN_SELL_BRANCH_MILES=0.0 so nearest open non-cooldown shop is NEVER rejected as tooClose!", () => {
   const host = createHost({ matcher: () => 0.0 });
   const C = host.sandbox.__FSM_DRIVING_CORE__;
-  assert.equal(C.MIN_SELL_BRANCH_MILES, 0.65);
+  assert.equal(C.MIN_SELL_BRANCH_MILES, 0.0);
   assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["給點顏色噴漆店 - 市中心", "0.20 英里", "出售價值 $2,100"]) - 0.20) < 1e-4);
   assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["0.68 英里"]) - 0.68) < 1e-4);
   assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["1.12 mi"]) - 1.12) < 1e-4);
@@ -15812,30 +15819,53 @@ test("Pit Stop 151 (#1081 v129-pit151 — 1/4 parsePayNSprayDistanceMiles OCR Pa
   assert.equal(C.parsePayNSprayDistanceMiles(["給點顏色噴漆店", "出售價值 $1,360", "註冊費 $4,750"]), null);
 
   const nearCard = C.inspectPayNSprayMapCardOcr({ v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "0.48 英里", "出售價值 $2,100", "註冊費 $2,500"] });
-  assert.equal(nearCard.tooClose, true);
-  assert.equal(nearCard.preferredRange, false);
+  assert.equal(nearCard.tooClose, false);
+  assert.equal(nearCard.preferredRange, true);
+  assert.equal(nearCard.confirmedStolenSedan, true);
   const okCard = C.inspectPayNSprayMapCardOcr({ v3LiveOCRSample: ["給點顏色噴漆店 - 歐申維尤", "0.72 英里", "出售價值 $2,100", "註冊費 $2,500"] });
   assert.equal(okCard.tooClose, false);
   assert.equal(okCard.preferredRange, true);
   assert.equal(okCard.confirmedStolenSedan, true);
 });
 
-test("Pit Stop 151 (#1081 v129-pit151 — 2/4 Skip <0.65 mi Branches Without Rejection & Lock 0.72 mi Branch): skips 0.20 英里, 0.48 英里, and 450 英尺 (ZERO rejected count!) and immediately locks 0.72 英里 (1.16 km) + 出售價值 $2,100 + 註冊費 $2,500 (0 K6 masks)!", () => {
+test("Pit Stop 151 (#1081/#1433 v173 Nearest-Open Pay 'n' Spray — 2/4 Nearest Open Shop Wins Immediately + Optional Explicit minSellBranchMiles): (a) by default locks nearest 450 英尺 open non-cooldown Row 0 immediately (0 skips!), (b) explicit cfg `{ enforceMin1Km: true, minSellBranchMiles: 0.65 }` still skips <0.65 mi branches cleanly!", () => {
   const mockAtlasDist = function* () {
     yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
     return { ok: true, reason: "expanded", stepsUsed: 3 };
   };
-  const h = createHost({ matcher: () => 0.0 });
-  h.sandbox.globalThis.navigate_menu_atlas = mockAtlasDist;
-  h.sandbox.registerSkill("navigate_menu_atlas", mockAtlasDist);
-  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: false, mapCardOcrWaitSec: 0.25, atlasGapSec: 0.1 });
-
   const branches = [
     ["給點顏色噴漆店 - 市中心", "450 英尺", "對威皮低調強者有興趣", "出售價值 $2,100", "註冊費 $2,500"],
     ["給點顏色噴漆店 - 索爾頓", "0.20 英里", "對威皮低調強者有興趣", "出售價值 $2,100", "註冊費 $2,500"],
     ["給點顏色噴漆店 - 巴爾塞羅", "0.48 英里", "對威皮低調強者有興趣", "出售價值 $2,100", "註冊費 $2,500"],
     ["給點顏色噴漆店 - 歐申維尤", "0.72 英里", "對威皮低調強者有興趣", "出售價值 $2,100", "註冊費 $2,500"],
   ];
+  // (a) Default (#1433): locks nearest Row 0 (450 英尺) immediately!
+  const hDef = createHost({ matcher: () => 0.0 });
+  hDef.sandbox.globalThis.navigate_menu_atlas = mockAtlasDist;
+  hDef.sandbox.registerSkill("navigate_menu_atlas", mockAtlasDist);
+  hDef.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: false, mapCardOcrWaitSec: 0.25, atlasGapSec: 0.1 });
+  let idxDef = 0, prevDownDef = false, sawCrossDef = false, wpResDef = null;
+  for (let i = 0; i < 120; i++) {
+    const step = hDef.tick(makeObs({
+      dt: 0.10, s1: sawCrossDef ? "in_vehicle" : "map", minimapGpsConf: sawCrossDef ? 0.90 : 0.0,
+      v3LiveOCRSample: sawCrossDef ? [] : branches[Math.min(idxDef, branches.length - 1)],
+    }));
+    if (step.done) { wpResDef = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((step.action && step.action.buttons) || []);
+    const isDown = btns.includes("dpad_down");
+    if (isDown && !prevDownDef) idxDef++;
+    prevDownDef = isDown;
+    if (btns.includes("cross")) sawCrossDef = true;
+  }
+  assert.equal(idxDef, 0, `v173 default MUST lock nearest open Row 0 immediately without skipping, got idxDef=${idxDef}`);
+  assert.ok(wpResDef && wpResDef.ok === true && wpResDef.branchIndex === 0 && wpResDef.skippedTooCloseBranches === 0, `expected Row 0 immediate lock, got ${JSON.stringify(wpResDef)}`);
+
+  // (b) Explicit opt-in `enforceMin1Km: true, minSellBranchMiles: 0.65` still skips to 0.72 mi cleanly
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.globalThis.navigate_menu_atlas = mockAtlasDist;
+  h.sandbox.registerSkill("navigate_menu_atlas", mockAtlasDist);
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, enforceMin1Km: true, minSellBranchMiles: 0.65, skipMapCardWait: false, mapCardOcrWaitSec: 0.25, atlasGapSec: 0.1 });
   let idx = 0, prevDown = false, sawCross = false, wpRes = null;
   for (let i = 0; i < 160; i++) {
     const step = h.tick(makeObs({
@@ -15852,26 +15882,25 @@ test("Pit Stop 151 (#1081 v129-pit151 — 2/4 Skip <0.65 mi Branches Without Rej
     prevDown = isDown;
     if (btns.includes("cross")) sawCross = true;
   }
-  assert.equal(idx, 3, `must skip 3 tooClose branches (450ft, 0.20mi, 0.48mi) and land on index 3 (0.72mi), got ${idx}`);
+  assert.equal(idx, 3, `explicit enforceMin1Km must skip 3 tooClose branches and land on index 3 (0.72mi), got ${idx}`);
   assert.ok(wpRes && wpRes.ok === true && wpRes.branchIndex === 3 && wpRes.skippedTooCloseBranches === 3, `expected locked 0.72mi branch 3 with 3 tooClose skips, got ${JSON.stringify(wpRes)}`);
   assert.ok(Math.abs(wpRes.distMiles - 0.72) < 1e-4, `expected distMiles=0.72, got ${wpRes.distMiles}`);
   assert.equal(Object.keys(h.sandbox.globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ || {}).length, 0, "tooClose skips MUST NOT count toward rejected branches!");
 });
 
-test("Pit Stop 151 (#1081 v129-pit151 — 3/4 Mixed TooClose + Cooldown + >1.65 mi Fallback & 2x Genuine Rejection Bailout): (a) skips 0.20mi tooClose + 0.85mi 沒有興趣 cooldown and accepts 1.85mi interested fallback (never bails valid car!), (b) 0.20mi tooClose + 2x genuine 沒有興趣 STILL triggers abortVehicle=true!", () => {
+test("Pit Stop 151 (#1081/#1433 v173 Nearest-Open Pay 'n' Spray — 3/4 Cooldown Skip & 2x Genuine Rejection Bailout): (a) skips Row 0 cooldown (`沒有興趣`/`destOnCooldown`) and immediately locks nearest open Row 1 (`0.35 mi`), (b) 2x genuine `沒有興趣` rejections STILL trigger abortVehicle=true!", () => {
   const mockAtlasMix = function* () {
     yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
     return { ok: true, reason: "expanded", stepsUsed: 3 };
   };
-  // (a) 0.20mi (tooClose) -> 0.85mi (沒有興趣) -> 1.85mi (interested fallback!) -> LOCKS branch 2!
+  // (a) Row 0 cooldown (0.20mi 沒有興趣) -> Row 1 nearest open (0.35mi interested!) -> LOCKS branch 1!
   const h1 = createHost({ matcher: () => 0.0 });
   h1.sandbox.globalThis.navigate_menu_atlas = mockAtlasMix;
   h1.sandbox.registerSkill("navigate_menu_atlas", mockAtlasMix);
   h1.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: true, atlasGapSec: 0.1 });
   const b1 = [
-    ["給點顏色噴漆店 - 市中心", "0.20 英里", "出售價值 $2,100", "註冊費 $2,500"],
-    ["給點顏色噴漆店 - 索爾頓", "0.85 英里", "對貝飛特莎夫特沒有興趣"],
-    ["給點顏色噴漆店 - 機場", "1.85 英里", "對貝飛特莎夫特有興趣", "出售價值 $2,100", "註冊費 $2,500"],
+    ["給點顏色噴漆店 - 市中心", "0.20 英里", "對貝飛特莎夫特沒有興趣"],
+    ["給點顏色噴漆店 - 索爾頓", "0.35 英里", "對貝飛特莎夫特有興趣", "出售價值 $2,100", "註冊費 $2,500"],
   ];
   let idx1 = 0, pD1 = false, cross1 = false, res1 = null;
   for (let i = 0; i < 140; i++) {
@@ -15887,17 +15916,16 @@ test("Pit Stop 151 (#1081 v129-pit151 — 3/4 Mixed TooClose + Cooldown + >1.65 
     pD1 = dn;
     if (btns.includes("cross")) cross1 = true;
   }
-  assert.ok(res1 && res1.ok === true && res1.branchIndex === 2 && res1.skippedTooCloseBranches === 1 && res1.skippedCooldownBranch === true, `expected branch 2 (1.85mi fallback), got ${JSON.stringify(res1)}`);
+  assert.ok(res1 && res1.ok === true && res1.branchIndex === 1 && res1.skippedCooldownBranch === true, `expected nearest open branch 1 after skipping cooldown Row 0, got ${JSON.stringify(res1)}`);
 
-  // (b) 0.20mi (interested tooClose, 0 rejections) -> 0.75mi (沒有興趣, 1 rej) -> 1.10mi (沒有興趣, 2 rej) -> abortVehicle=true!
+  // (b) 2x genuine 沒有興趣 rejections -> abortVehicle=true!
   const h2 = createHost({ matcher: () => 0.0 });
   h2.sandbox.globalThis.navigate_menu_atlas = mockAtlasMix;
   h2.sandbox.registerSkill("navigate_menu_atlas", mockAtlasMix);
   h2.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: true, atlasGapSec: 0.1 });
   const b2 = [
-    ["給點顏色噴漆店 - 市中心", "0.20 英里", "能提供載具維修與重新噴漆"],
-    ["給點顏色噴漆店 - 索爾頓", "0.75 英里", "對警用巡邏車沒有興趣"],
-    ["給點顏色噴漆店 - 歐申維尤", "1.10 英里", "對警用巡邏車沒有興趣"],
+    ["給點顏色噴漆店 - 索爾頓", "0.20 英里", "對警用巡邏車沒有興趣"],
+    ["給點顏色噴漆店 - 歐申維尤", "0.75 英里", "對警用巡邏車沒有興趣"],
   ];
   let idx2 = 0, pD2 = false, res2 = null;
   for (let i = 0; i < 120; i++) {
@@ -15908,15 +15936,15 @@ test("Pit Stop 151 (#1081 v129-pit151 — 3/4 Mixed TooClose + Cooldown + >1.65 
     if (dn && !pD2) idx2++;
     pD2 = dn;
   }
-  assert.ok(res2 && res2.ok === false && res2.abortVehicle === true && res2.reason === "mapcard_unsellable_vehicle_abort", `2 genuine 沒有興趣 rejections after tooClose skip MUST bail unsellable car, got ${JSON.stringify(res2)}`);
+  assert.ok(res2 && res2.ok === false && res2.abortVehicle === true && res2.reason === "mapcard_unsellable_vehicle_abort", `2 genuine 沒有興趣 rejections MUST bail unsellable car, got ${JSON.stringify(res2)}`);
 });
 
-test("Pit Stop 151 (#1081 v129-pit151 — 4/4 Unparsed-Distance Row-0 Downtown Step-Past & Red SUV Priority): (a) if Row 0 card lacks parsed distance, steps down 1x to Row 1 so downtown steals exceed 1km, (b) Red SUV (已登記) on a 0.20mi branch STILL aborts immediately with ZERO cross presses!", () => {
+test("Pit Stop 151 (#1081/#1433 v173 Nearest-Open Pay 'n' Spray — 4/4 Unparsed-Distance Row-0 Immediate Lock & Red SUV Priority): (a) Row 0 open card without parsed distance locks immediately (branchIndex=0, no wasted step-down!), (b) Red SUV (已登記) on a 0.20mi branch STILL aborts immediately with ZERO cross presses!", () => {
   const mockAtlasU = function* () {
     yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
     return { ok: true, reason: "expanded", stepsUsed: 3 };
   };
-  // (a) Row 0 unparsed distance -> steps down 1x to Row 1 and locks cleanly!
+  // (a) Row 0 unparsed distance -> locks nearest Row 0 immediately!
   const hU = createHost({ matcher: () => 0.0 });
   hU.sandbox.globalThis.navigate_menu_atlas = mockAtlasU;
   hU.sandbox.registerSkill("navigate_menu_atlas", mockAtlasU);
@@ -15935,8 +15963,8 @@ test("Pit Stop 151 (#1081 v129-pit151 — 4/4 Unparsed-Distance Row-0 Downtown S
     pDU = dn;
     if (btns.includes("cross")) crossU = true;
   }
-  assert.equal(idxU, 1, "unparsed Row 0 must step down 1x past Row 0 to Row 1!");
-  assert.ok(resU && resU.ok === true && resU.branchIndex === 1 && resU.skippedUnparsedRow0 === true, `expected Row 1 lock after unparsed Row 0 skip, got ${JSON.stringify(resU)}`);
+  assert.equal(idxU, 0, "v173 nearest-open policy must lock Row 0 immediately without skipping!");
+  assert.ok(resU && resU.ok === true && resU.branchIndex === 0 && resU.skippedUnparsedRow0 === false, `expected Row 0 immediate lock, got ${JSON.stringify(resU)}`);
 
   // (b) Red SUV on 0.20mi branch -> immediate abortOwnCar (NEVER scrolls past or presses cross)!
   const hR = createHost({ matcher: () => 0.0 });
@@ -18865,13 +18893,13 @@ test("Pit Stop 175 (#1195/#1196 v148-pit175 — 4/4 Final Garage Homing Positive
   assert.ok(yardHoming >= 8, `inside concrete courtyard (gps=0), final_garage_homing must engage immediately, got ${yardHoming}`);
 });
 
-test("Pit Stop 176 (#1201/#1202 v149-pit176 — 1/4 `256 英尺` & Pin-Occluded `英尺` `< 0.65 mi` Branch Skip on E176 c02): parses `256 英尺` (`0.048 mi`) AND pin-occluded standalone `英尺` (`0.05 mi`) as `tooClose: true`, stepping `dpad_down` past Row 0 (`市中心`) to a `>= 0.65 mi` (`> 1.0 km`) branch!", () => {
+test("Pit Stop 176 (#1201/#1202/#1433 v173 `256 英尺` & Pin-Occluded `英尺` Nearest-Shop Lock): parses `256 英尺` (`0.048 mi`) & standalone `英尺` (`0.05 mi`) accurately AND locks open Row 0 (`256 英尺`) immediately without skipping, while cooldown Row 0 still skips cleanly!", () => {
   const h = createHost({ matcher: () => 0.0 });
   const C = h.sandbox.__FSM_DRIVING_CORE__;
   const d256 = C.parsePayNSprayDistanceMiles(["256 英尺", "給點顏色噴漆店 - 市中心"]);
   assert.ok(d256 !== null && Math.abs(d256 - 256 / 5280) < 0.002, `256 英尺 must parse to ~0.0485 mi, got ${d256}`);
   const dOccl = C.parsePayNSprayDistanceMiles(["英尺", "給點顏色噴漆店 - 市中心"]);
-  assert.ok(dOccl !== null && dOccl < 0.65, `pin-occluded 英尺 must parse < 0.65 mi, got ${dOccl}`);
+  assert.ok(dOccl !== null && dOccl < 0.10, `pin-occluded 英尺 must parse < 0.10 mi, got ${dOccl}`);
 
   const hMap = createHost({
     matcher: () => 0.0,
@@ -18885,20 +18913,17 @@ test("Pit Stop 176 (#1201/#1202 v149-pit176 — 1/4 `256 英尺` & Pin-Occluded 
   hMap.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, target: "給點顏色噴漆店", branchIndex: 0 });
   let dpadDowns = 0, res = null;
   for (let i = 0; i < 80; i++) {
-    const onRow0 = dpadDowns === 0;
     const r = hMap.tick(makeObs({
-      dt: 0.10, s1: i < 40 ? "map" : "in_vehicle",
-      minimapGpsConf: i >= 40 ? 0.90 : 0.0,
-      v3LiveOCRSample: onRow0
-        ? ["256 英尺", "給點顏色噴漆店 - 市中心", "$ 對貝飛特莎夫特V12有興趣", "出售價值", "$3,190", "註冊費", "$10,650"]
-        : ["0.92 英里", "給點顏色噴漆店 - 瓦克斯曼", "$ 對貝飛特莎夫特V12有興趣", "出售價值", "$3,190", "註冊費", "$10,650"],
+      dt: 0.10, s1: i < 20 ? "map" : "in_vehicle",
+      minimapGpsConf: i >= 20 ? 0.90 : 0.0,
+      v3LiveOCRSample: ["256 英尺", "給點顏色噴漆店 - 市中心", "$ 對貝飛特莎夫特V12有興趣", "出售價值", "$3,190", "註冊費", "$10,650"],
     }));
     if (r.done) { res = r.result; break; }
     assert.equal(r.flags.lastMaskedInputs.length, 0);
     if (Array.isArray(r.action.buttons) && r.action.buttons.includes("dpad_down")) dpadDowns++;
   }
-  assert.ok(dpadDowns >= 1, `256 英尺 Row 0 MUST step dpad_down to >= 0.65 mi branch, got dpadDowns=${dpadDowns}`);
-  assert.ok(res && res.ok === true && res.branchIndex === 1 && res.skippedTooCloseBranches >= 1, `must lock >=0.65mi branch #1, got ${JSON.stringify(res)}`);
+  assert.equal(dpadDowns, 0, `256 英尺 open Row 0 MUST lock immediately under #1433 nearest-shop policy, got dpadDowns=${dpadDowns}`);
+  assert.ok(res && res.ok === true && res.branchIndex === 0, `must lock nearest open branch #0, got ${JSON.stringify(res)}`);
 });
 
 test("Pit Stop 176 (#1201/#1202 v149-pit176 — 2/4 Autonomous Anti-Theft Rolling `[□] 擊破窗戶` Breakout + Roadside `LOMBIKE` Guard on E176 c03): (a) garbled subtitles `很抱兼`/`很拒`/`已通分`/`我們即能`/`手動控制` trigger instant 0-latency K6-clean `square` breakout (`anti_theft_trap_escaped`) even while rolling (`mmd=12`), (b) driving a confirmed sedan past a roadside `D LOMBIKE` stand NEVER triggers `bicycle_dismount_bailout`!", () => {
@@ -22535,6 +22560,249 @@ test("Pit Stop 201 (#1404/#1405 v172-atlas-polarity-cure — 3/3 Commercial Deli
     traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.542, egoHeightFrac: 0.403 } },
   }));
   assert.equal(clsLowSedanPassing.unsellableCommercial, false, "Low sedan (egoTopY=0.542) driving past Corked Wines truck (E190 c02) MUST stay unsellableCommercial=false!");
+});
+
+test("Pit Stop 204 (#1419/#1426/#1429 v173-vehicle-frame-depth — 1/6 Vehicle-Frame Depth Rotation, Visibility Mask, & Legacy Fallback): θ=+24° rotated carDepth9 steers around right-side car-nose obstacle while strictly masking carBinVisible9=false bins, and missing/low-conf arrow falls back transparently!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const params = {
+    minBinClearance: 0.30, wRoad: 0.45, wNav: 0.45, wCenter: 0.10,
+    wRoadNoNav: 0.70, wCenterNoNav: 0.30, corridorCruiseR2: 0.55,
+    corridorSteerGain: 0.90, maxSteer: 0.85, hoodNearThresh: 0.50, egoHighSpeedThresh: 0.45,
+  };
+  // (a) θ = +24°: camera center is wide open (0.88), BUT rotated car-nose center (carDepth9[4]=0.15) has obstacle,
+  //     and right-most bins 7..8 are out-of-FOV (`carBinVisible9[7..8] = false`) -> MUST steer LEFT into visible clear bins!
+  const obsRot = makeObs({
+    s1: "in_vehicle", engineRunning: true,
+    upperHoodLCR: [0.85, 0.88, 0.20],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.88, 0.88, 0.82, 0.50, 0.15, 0.15],
+    corridorRoad9:  [0.70, 0.75, 0.80, 0.85, 0.85, 0.80, 0.40, 0.10, 0.10],
+    arrowDetected: true, arrowHeadingDeg: 24.0, arrowConfidence: 0.88,
+    arrowFacingCamera: false, cameraFriendlyForward: false,
+    carHeadingDepthTrust: 0.90, carHeadingDepthValid: true, carNoseNormX: 0.806,
+    carDepth9:      [0.85, 0.85, 0.85, 0.60, 0.15, 0.18, 0.25, 0.95, 0.95], // bins 7..8 invisible!
+    carRoad9:       [0.80, 0.80, 0.80, 0.50, 0.10, 0.10, 0.10, 0.95, 0.95],
+    carPoleProx9:   [0.0,  0.0,  0.0,  0.0,  0.80, 0.0,  0.0,  0.0,  0.0],
+    carBinVisible9: [true, true, true, true, true, true, true, false, false],
+    carClearanceLCR: [0.82, 0.22, 0.25], carUpperClearC: 0.20, carPillarCenterProx: 0.80,
+  });
+  const actRot = C.computeCorridorSteerAndThrottle(obsRot, 0.85, 0.88, 0.20, params, 0.25, true, null);
+  assert.ok(actRot.lx < -0.25, `θ=+24° car-nose obstacle + invisible right bins MUST steer LEFT (lx<-0.25), got lx=${actRot.lx}`);
+
+  // (b) Low confidence arrow (`0.20 < 0.40`) & missing arrowHeadingDeg fall back cleanly to camera-frame!
+  const vfdLow = C.resolveVehicleFrameSensors(Object.assign({}, obsRot, { arrowConfidence: 0.20 }));
+  assert.equal(vfdLow.trustedArrow, false);
+  assert.equal(vfdLow.useRotatedDepth, false);
+  assert.equal(vfdLow.depthInvalidOutOfFov, false);
+  const vfdLegacy = C.resolveVehicleFrameSensors(makeObs({ s1: "in_vehicle" }));
+  assert.equal(vfdLegacy.hasSchema, false);
+  assert.equal(vfdLegacy.depthValid, true);
+});
+
+test("Pit Stop 204 (#1421/#1423 v173-vehicle-frame-depth — 2/6 Option A Camera-First Friendly-View Pre-Align (`pos:camera_align_to_car_nose`)): |θ|>32° pauses throttle (`r2=0, l2=0, lx=0, stage='qte_lockpick'`, 0 K6 masks!) and slews `rx` SAME SIGN as `arrowHeadingDeg` until |θ|<=18°, stabilizes ±180° wrap, times out cleanly at 2.5s, and never stops under wanted!", () => {
+  // (a) +55° -> rx > 0 until <= 18°, then resumes driving with 0 K6 masks!
+  const hPos = createHost({ matcher: () => 0.0 });
+  hPos.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let alignTicksPos = 0, resumedDrivePos = false;
+  for (let i = 0; i < 20; i++) {
+    const hdg = i < 6 ? (55.0 - i * 7.5) : 10.0; // crosses <=18° at i=5 (17.5°) -> tick 5 exits align!
+    const r = hPos.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 1.0,
+      upperHoodLCR: [0.10, 0.10, 0.10], // sideways wall depth MUST NOT trigger upper_hood_brake while misaligned!
+      arrowDetected: true, arrowHeadingDeg: hdg, arrowConfidence: 0.90,
+      carHeadingDepthTrust: hdg <= 22 ? 1.0 : 0.0, carHeadingDepthValid: hdg <= 35,
+      cameraFriendlyForward: hdg <= 22,
+      minimapGpsConf: 0.85, minimapNavSteer: 0.10,
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `tick ${i} MUST have 0 K6 masks, got ${JSON.stringify(r.flags.lastMaskedInputs)}`);
+    if (r.action.tag === "pos:camera_align_to_car_nose") {
+      alignTicksPos++;
+      assert.equal(r.action.r2, 0);
+      assert.equal(r.action.l2, 0);
+      assert.equal(r.action.lx, 0);
+      assert.ok(r.action.rx >= 0.55 && r.action.rx <= 0.85, `+θ MUST slew rx > 0 in [0.55..0.85], got ${r.action.rx}`);
+    } else if (i >= 6 && r.action.stage === "driving") {
+      resumedDrivePos = true;
+    }
+  }
+  assert.ok(alignTicksPos >= 4, `expected >=4 positive camera-align ticks, got ${alignTicksPos}`);
+  assert.equal(resumedDrivePos, true, "must resume stage='driving' cleanly once |θ|<=18°!");
+
+  // (b) -70° -> rx < 0; ±179° wrap seam holds stable sign; 2.5s timeout exits into 4s cooldown!
+  const hNeg = createHost({ matcher: () => 0.0 });
+  hNeg.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let sawNegRx = false, sawTimeoutExit = false;
+  let wrapSigns = new Set();
+  for (let i = 0; i < 35; i++) {
+    const hdg = i < 4 ? -70.0 : (i % 2 === 0 ? -178.0 : 178.0);
+    const r = hNeg.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 1.0,
+      upperHoodLCR: [0.10, 0.10, 0.10],
+      arrowDetected: true, arrowHeadingDeg: hdg, arrowConfidence: 0.90, arrowFacingCamera: Math.abs(hdg) > 115,
+      carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+      minimapGpsConf: 0.85, minimapNavSteer: 0.20,
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:camera_align_to_car_nose") {
+      if (i < 4 && r.action.rx <= -0.55) sawNegRx = true;
+      if (i >= 4) wrapSigns.add(Math.sign(r.action.rx));
+    } else if (i >= 25) {
+      sawTimeoutExit = true;
+      assert.ok(r.action.r2 <= 0.30 + 1e-6 && r.action.l2 === 0, `post-timeout out-of-FOV drive MUST cap r2<=0.30 & l2=0, got r2=${r.action.r2} l2=${r.action.l2}`);
+    }
+  }
+  assert.equal(sawNegRx, true, "-70° MUST slew rx <= -0.55");
+  assert.equal(wrapSigns.size, 1, `±178° wrap seam MUST hold 1 stable rx sign without oscillating, got ${JSON.stringify([...wrapSigns])}`);
+  assert.equal(sawTimeoutExit, true, "camera_align_to_car_nose MUST exit cleanly after 2.5s timeout into cautious GPS drive!");
+});
+
+test("Pit Stop 204 (#1419/#1420 v173-vehicle-frame-depth — 3/6 Out-of-FOV Depth Invalidation in Corridor, Homing, & Police Evasion): sideways/rear camera depth (`uC=0.08`, `corridorDepth9=[0.08..0.08]`) NEVER triggers phantom braking or swerve when `carHeadingDepthValid=false`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const obsOof = makeObs({
+    s1: "in_vehicle", engineRunning: true, motion: 6.0, egoSpeed: 0.25, minimapDiff: 6.0,
+    minimapGpsConf: 0.90, minimapNavSteer: 0.45, minimapNearSteer: 0.45,
+    upperHoodLCR: [0.08, 0.08, 0.08],
+    corridorDepth9: [0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08],
+    corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    arrowDetected: true, arrowHeadingDeg: 95.0, arrowConfidence: 0.85,
+    carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+    route: { active: true, destInMinimap: true, destBearing: 0.50, destDistNorm: 0.30 },
+  });
+  // (a) Corridor steers by minimap GPS (`lx > 0.20`), cautious `r2 <= 0.30`, `l2 = 0`!
+  const cOut = C.computeCorridorSteerAndThrottle(obsOof, 0.08, 0.08, 0.08, {
+    minBinClearance: 0.30, wRoad: 0.45, wNav: 0.45, wCenter: 0.10, wRoadNoNav: 0.70, wCenterNoNav: 0.30,
+    corridorCruiseR2: 0.65, corridorSteerGain: 0.90, maxSteer: 0.85, hoodNearThresh: 0.50, egoHighSpeedThresh: 0.45,
+  }, 0.25, true, null);
+  assert.ok(cOut.lx > 0.25 && cOut.r2 <= 0.30 + 1e-6 && cOut.l2 === 0, `out-of-FOV corridor MUST steer by GPS with r2<=0.30 & l2=0, got ${JSON.stringify(cOut)}`);
+
+  // (b) Final garage homing uses destBearing directly without corrupted camera doorway bias!
+  const hOut = C.computeFinalGarageHomingAction(obsOof, { maxSteer: 0.85, egoSpeed: 0.20, hasEgoField: true });
+  assert.ok(hOut.lx > 0.35 && hOut.l2 === 0, `out-of-FOV homing MUST follow destBearing without phantom braking, got ${JSON.stringify(hOut)}`);
+
+  // (c) evade_police_sf under out-of-FOV never phantom-swerves on uC=0.08 and keeps anti-bust cautious throttle!
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.start("evade_police_sf", { maxDurationSec: 3.0, causalVehicleLatch: true });
+  const evStep = hEv.tick(Object.assign({}, obsOof, { isWanted: true, wantedLevel: 3, route: { active: false, destInMinimap: false } }));
+  assert.equal(evStep.flags.lastMaskedInputs.length, 0);
+  assert.equal(evStep.action.tag, "pos:evade_police_drive", "out-of-FOV evade must NOT trigger phantom evade_police_swerve!");
+  assert.ok(evStep.action.lx > 0.20 && evStep.action.r2 >= 0.25 && evStep.action.r2 <= 0.48 + 1e-6 && evStep.action.l2 === 0, `out-of-FOV evade expected GPS steer + cautious anti-bust r2, got ${JSON.stringify(evStep.action)}`);
+});
+
+test("Pit Stop 204 (#1433/#1434 v173 — 4/6 Nearest Open Pay 'n' Spray Selection & Cooldown-Clock Skip): locks 0.12 mi Row 0 immediately, skips Row 0 `destOnCooldown:true` to lock 0.28 mi Row 1, and still protects Own Red SUV!", () => {
+  const mockAtlasN = function* () { return { ok: true, reason: "expanded", stepsUsed: 2 }; };
+  // Cooldown clock (`route.destOnCooldown: true`) on Row 0 -> skips to Row 1 (0.28 mi) and locks!
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.globalThis.navigate_menu_atlas = mockAtlasN;
+  h.sandbox.registerSkill("navigate_menu_atlas", mockAtlasN);
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: true, atlasGapSec: 0.1 });
+  let idx = 0, prevDn = false, cross = false, res = null;
+  for (let i = 0; i < 120; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: cross ? "in_vehicle" : "map", minimapGpsConf: cross ? 0.90 : 0.0,
+      route: { destOnCooldown: !cross && idx === 0 },
+      v3LiveOCRSample: cross ? [] : (idx === 0
+        ? ["給點顏色噴漆店 - 市中心", "0.12 英里", "出售價值 $2,100", "註冊費 $2,500"]
+        : ["給點顏色噴漆店 - 港口", "0.28 英里", "出售價值 $2,100", "註冊費 $2,500"]),
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((r.action && r.action.buttons) || []);
+    const dn = btns.includes("dpad_down");
+    if (dn && !prevDn) idx++;
+    prevDn = dn;
+    if (btns.includes("cross")) cross = true;
+  }
+  assert.ok(res && res.ok === true && res.branchIndex === 1 && res.skippedCooldownBranch === true, `cooldown Row 0 MUST skip to nearest open 0.28mi Row 1, got ${JSON.stringify(res)}`);
+});
+
+test("Pit Stop 204 (#1433/#1434 v173 — 5/6 Crime Reported + 1★/2★ Pay 'n' Spray Stealth-First Drive-Through & Hidden Alley Cover): (a) `犯罪行為遭通報` (0★) & 1★/2★ rolling with GPS stay on Pay 'n' Spray route (`0` evade detours!), (b) hidden alley cover waits quietly until heat drops then rolls straight into `final_garage_homing`, (c) 3★ OR 2s police box-in OR no-GPS wanted still launches `evade_police_sf`!", () => {
+  // (a) `犯罪行為遭通報` (0★) + 1★ + 2★ rolling with active GPS -> ZERO evade_police_drive detours!
+  const hRoll = createHost({ matcher: () => 0.0 });
+  hRoll.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let evadeTicksRoll = 0, driveTicksRoll = 0;
+  for (let i = 0; i < 20; i++) {
+    const wl = i < 6 ? 0 : (i < 13 ? 1 : 2);
+    const r = hRoll.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 6.0, egoSpeed: 0.30, minimapDiff: 8.0,
+      minimapGpsConf: 0.90, minimapNavSteer: 0.15, isWanted: wl > 0, wantedLevel: wl,
+      v3LiveOCRSample: i < 6 ? ["犯罪行為遭通報"] : [],
+      upperHoodLCR: [0.80, 0.85, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.88, 0.85, 0.85, 0.8, 0.8],
+      corridorRoad9:  [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag && r.action.tag.indexOf("evade_police") >= 0) evadeTicksRoll++;
+    if (r.action.tag === "pos:corridor_sf_drive") driveTicksRoll++;
+  }
+  assert.equal(evadeTicksRoll, 0, `0★ crime-reported + 1★/2★ rolling with Pay 'n' Spray GPS MUST NOT detour to evade_police_sf, got ${evadeTicksRoll}`);
+  assert.ok(driveTicksRoll >= 18, `must stay steadily in corridor_sf_drive toward Pay 'n' Spray, got ${driveTicksRoll}`);
+
+  // (b) Hidden Pay 'n' Spray alley cover -> waits quietly while 1★ cools down, then rolls straight into final_garage_homing!
+  const hAlley = createHost({ matcher: () => 0.0 });
+  hAlley.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let alleyWaitTicks = 0, rollInHomingTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const wantedNow = i < 10;
+    const r = hAlley.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.2, egoSpeed: 0.01, minimapDiff: 0.2,
+      minimapGpsConf: 0.50, isWanted: wantedNow, wantedLevel: wantedNow ? 1 : 0,
+      audio: { active: true, siren: 0.10 },
+      v3LiveOCRSample: wantedNow ? ["當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。"] : [],
+      route: { active: true, destInMinimap: true, destOnCooldown: false, destBearing: 0.10, destDistNorm: 0.22 },
+      upperHoodLCR: [0.75, 0.80, 0.75],
+      corridorDepth9: [0.6, 0.7, 0.8, 0.85, 0.88, 0.85, 0.8, 0.7, 0.6],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (wantedNow && r.action.tag === "pos:paynspray_alley_stealth_wait") {
+      alleyWaitTicks++;
+      assert.equal(r.action.r2, 0);
+      assert.equal(r.action.l2, 0);
+    }
+    if (!wantedNow && r.action.tag === "pos:final_garage_homing") rollInHomingTicks++;
+  }
+  assert.ok(alleyWaitTicks >= 8, `must hold hidden alley cover while 1★ cools down, got ${alleyWaitTicks}`);
+  assert.ok(rollInHomingTicks >= 8, `must roll straight into final_garage_homing once wanted clears, got ${rollInHomingTicks}`);
+
+  // (c) Physical police box-in (egoSpeed=0.01 for >=2.0s on main street with GPS) STILL breaks out to evade_police_sf!
+  const hBox = createHost({ matcher: () => 0.0 });
+  hBox.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let sawBoxEvade = false;
+  for (let i = 0; i < 30; i++) {
+    const r = hBox.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.2, egoSpeed: 0.01, minimapDiff: 0.2,
+      minimapGpsConf: 0.90, isWanted: true, wantedLevel: 2,
+      upperHoodLCR: [0.65, 0.70, 0.65],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag && r.action.tag.indexOf("evade_police") >= 0) { sawBoxEvade = true; break; }
+  }
+  assert.equal(sawBoxEvade, true, "2.0s physical police box-in MUST break out into evade_police_sf!");
+});
+
+test("Pit Stop 204 (#1415/#1420 v173 — 6/6 `塔鋸 拉格諾` Moped & `AGRICORE MINING` Flatbed Blacklist Protecting Sellable SUVs/Sedans): moped banner unconditionally triggers `unsellableCommercial:true` & `heavyUnsellableCard:true`; tall `AGRICORE MINING` truck triggers `true` while low SUV passing stays `false`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  for (const ocr of [["塔鋸 拉格諾"], ["塔鋸"], ["拉格諾"]]) {
+    const cls = C.inspectEgoVehicleClass(makeObs({ s1: "on_foot", v3LiveOCRSample: ocr, traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.80, egoHeightFrac: 0.15 } } }));
+    assert.equal(cls.unsellableCommercial, true, `Moped OCR ${JSON.stringify(ocr)} MUST trigger unsellableCommercial=true!`);
+  }
+  const mopedCard = C.inspectPayNSprayMapCardOcr(makeObs({ v3LiveOCRSample: ["對塔鋸拉格諾沒有興趣。"] }));
+  assert.equal(mopedCard.heavyUnsellableCard, true, "Moped Map Card MUST set heavyUnsellableCard=true!");
+
+  const agriTall = C.inspectEgoVehicleClass(makeObs({ s1: "on_foot", v3LiveOCRSample: ["AGRICORE", "MINING GROUP"], traffic: { egoVehicle: { egoTallBoxy: true, egoTopY: 0.40, egoHeightFrac: 0.50 } } }));
+  assert.equal(agriTall.unsellableCommercial, true, "Tall boxy AGRICORE MINING flatbed MUST trigger unsellableCommercial=true!");
+  const agriPass = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ["AGRICORE", "MINING GROUP"], traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.542, egoHeightFrac: 0.403 } } }));
+  assert.equal(agriPass.unsellableCommercial, false, "Low sedan/SUV driving past AGRICORE truck MUST stay unsellableCommercial=false!");
+  const dubsta = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ["貝飛特 迪布達"], traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.50, egoHeightFrac: 0.42 } } }));
+  assert.equal(dubsta.unsellableCommercial, false, "Sellable 貝飛特 迪布達 MUST stay safe!");
 });
 
 // ---------------------------------------------------------------------------

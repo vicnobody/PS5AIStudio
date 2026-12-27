@@ -447,9 +447,158 @@
   }
 
   /**
+   * v173-vehicle-frame-depth (#1419/#1420/#1421/#1426/#1429 — Vic Vehicle-Frame Depth & Corridor Projection):
+   * Resolves vehicle-heading-rotated depth/road/pole arrays (`carDepth9`, `carRoad9`, `carPoleProx9`, `carBinVisible9`,
+   * `carClearanceLCR`, `carUpperClearC`, `carPillarCenterProx`) when Swift minimap arrow heading is trusted
+   * (`arrowDetected && arrowConfidence >= 0.40`).
+   * - When `obs.arrowHeadingDeg` is omitted (legacy tests/replays) or arrow confidence < 0.40, falls back
+   *   transparently to camera-frame arrays (`depthValid: true, useRotatedDepth: false`) with ZERO regressions.
+   * - When `|arrowHeadingDeg| <= 35°` (`carHeadingDepthValid && carHeadingDepthTrust >= 0.35`): uses vehicle-frame
+   *   rotated arrays and exposes `binVisible9` so out-of-FOV bins are strictly masked (never scored as clear or blocked).
+   * - When `|arrowHeadingDeg| > 35°` or `arrowFacingCamera`: sets `depthInvalidOutOfFov = true` so callers suppress
+   *   camera-center phantom braking/swerving and align camera toward car nose first!
+   */
+  function resolveVehicleFrameSensors(obs) {
+    const safe = obs && typeof obs === "object" ? obs : {};
+    const fallbackHood = (Array.isArray(safe.upperHoodLCR) && safe.upperHoodLCR.length >= 3)
+      ? [
+        clamp(Number(safe.upperHoodLCR[0]), 0.0, 1.0),
+        clamp(Number(safe.upperHoodLCR[1]), 0.0, 1.0),
+        clamp(Number(safe.upperHoodLCR[2]), 0.0, 1.0),
+      ]
+      : [0.85, 0.85, 0.85];
+    const fallbackPil = Number(safe.pillarCenterProx) || 0.0;
+    const hasHeadingField = safe.arrowHeadingDeg !== undefined && safe.arrowHeadingDeg !== null && Number.isFinite(Number(safe.arrowHeadingDeg));
+    if (!hasHeadingField) {
+      return {
+        hasSchema: false,
+        trustedArrow: false,
+        arrowHeadingDeg: 0.0,
+        absHeadingDeg: 0.0,
+        depthTrust: 1.0,
+        depthValid: true,
+        facingCamera: false,
+        cameraFriendlyForward: true,
+        useRotatedDepth: false,
+        depthInvalidOutOfFov: false,
+        depth9: safe.corridorDepth9,
+        road9: safe.corridorRoad9,
+        pole9: safe.poleProx9,
+        binVisible9: null,
+        upperHoodLCR: fallbackHood,
+        pillarCenterProx: fallbackPil,
+      };
+    }
+    const arrowDetected = safe.arrowDetected === true;
+    const arrowConf = Number.isFinite(Number(safe.arrowConfidence)) ? Number(safe.arrowConfidence) : 0.0;
+    const trustedArrow = Boolean(arrowDetected && arrowConf >= 0.40);
+    const rawH = Number(safe.arrowHeadingDeg);
+    const headingDeg = (((rawH + 180.0) % 360.0) + 360.0) % 360.0 - 180.0;
+    const absH = Math.abs(headingDeg);
+    if (!trustedArrow) {
+      return {
+        hasSchema: true,
+        trustedArrow: false,
+        arrowHeadingDeg: 0.0,
+        absHeadingDeg: 0.0,
+        depthTrust: 1.0,
+        depthValid: true,
+        facingCamera: false,
+        cameraFriendlyForward: true,
+        useRotatedDepth: false,
+        depthInvalidOutOfFov: false,
+        depth9: safe.corridorDepth9,
+        road9: safe.corridorRoad9,
+        pole9: safe.poleProx9,
+        binVisible9: null,
+        upperHoodLCR: fallbackHood,
+        pillarCenterProx: fallbackPil,
+      };
+    }
+    const depthTrust = (safe.carHeadingDepthTrust !== undefined && safe.carHeadingDepthTrust !== null && Number.isFinite(Number(safe.carHeadingDepthTrust)))
+      ? clamp(Number(safe.carHeadingDepthTrust), 0.0, 1.0)
+      : (absH <= 22.0 ? 1.0 : (absH >= 42.0 ? 0.0 : clamp((42.0 - absH) / 20.0, 0.0, 1.0)));
+    const facingCamera = Boolean(safe.arrowFacingCamera === true || absH > 115.0);
+    const depthValid = !facingCamera && (
+      (safe.carHeadingDepthValid !== undefined && safe.carHeadingDepthValid !== null)
+        ? Boolean(safe.carHeadingDepthValid)
+        : (depthTrust >= 0.35)
+    );
+    const cameraFriendlyForward = (safe.cameraFriendlyForward !== undefined && safe.cameraFriendlyForward !== null)
+      ? Boolean(safe.cameraFriendlyForward)
+      : (absH <= 22.0);
+    const depthInvalidOutOfFov = Boolean(!depthValid || depthTrust < 0.35 || facingCamera);
+    const hasCarDepth9 = Array.isArray(safe.carDepth9) && safe.carDepth9.length === 9;
+    const hasCarRoad9 = Array.isArray(safe.carRoad9) && safe.carRoad9.length === 9;
+    const hasCarPole9 = Array.isArray(safe.carPoleProx9) && safe.carPoleProx9.length === 9;
+    const hasCarVis9 = Array.isArray(safe.carBinVisible9) && safe.carBinVisible9.length === 9;
+    const useRotatedDepth = Boolean(
+      !depthInvalidOutOfFov &&
+      (hasCarDepth9 || hasCarRoad9 || hasCarPole9 || (safe.carUpperClearC !== undefined && Number.isFinite(Number(safe.carUpperClearC))))
+    );
+    let rotHood = fallbackHood;
+    if (!depthInvalidOutOfFov && absH > 4.0) {
+      // `#1429` continuity: `carUpperClearC` matches `upperHoodLCR[1]` (`y in [0.30..0.55]` p85);
+      // side clearances use `carClearanceLCR[0]/[2]` (calibrated `y in [0.46..0.76]`) or visible `carDepth9` wings!
+      const hasClr3 = Array.isArray(safe.carClearanceLCR) && safe.carClearanceLCR.length >= 3 &&
+        Number.isFinite(Number(safe.carClearanceLCR[0])) && Number.isFinite(Number(safe.carClearanceLCR[2]));
+      const hasUpC = safe.carUpperClearC !== undefined && safe.carUpperClearC !== null && Number.isFinite(Number(safe.carUpperClearC));
+      const cVal = hasUpC
+        ? clamp(Number(safe.carUpperClearC), 0.0, 1.0)
+        : (hasCarDepth9 && (!hasCarVis9 || safe.carBinVisible9[4] !== false) ? clamp(Number(safe.carDepth9[4]), 0.0, 1.0) : fallbackHood[1]);
+      let lVal = hasClr3 ? clamp(Number(safe.carClearanceLCR[0]), 0.0, 1.0) : fallbackHood[0];
+      let rVal = hasClr3 ? clamp(Number(safe.carClearanceLCR[2]), 0.0, 1.0) : fallbackHood[2];
+      if (!hasClr3 && hasCarDepth9) {
+        let lSum = 0; let lN = 0; let rSum = 0; let rN = 0;
+        for (let k = 0; k < 3; k++) {
+          if (!hasCarVis9 || safe.carBinVisible9[k] !== false) { lSum += clamp(Number(safe.carDepth9[k]), 0.0, 1.0); lN++; }
+        }
+        for (let k = 6; k < 9; k++) {
+          if (!hasCarVis9 || safe.carBinVisible9[k] !== false) { rSum += clamp(Number(safe.carDepth9[k]), 0.0, 1.0); rN++; }
+        }
+        if (lN > 0) lVal = lSum / lN;
+        if (rN > 0) rVal = rSum / rN;
+      }
+      rotHood = [lVal, cVal, rVal];
+    }
+    const rotPil = (!depthInvalidOutOfFov && safe.carPillarCenterProx !== undefined && safe.carPillarCenterProx !== null && Number.isFinite(Number(safe.carPillarCenterProx)))
+      ? clamp(Number(safe.carPillarCenterProx), 0.0, 1.0)
+      : (depthInvalidOutOfFov ? 0.0 : fallbackPil);
+    return {
+      hasSchema: true,
+      trustedArrow: true,
+      arrowHeadingDeg: headingDeg,
+      absHeadingDeg: absH,
+      depthTrust: depthTrust,
+      depthValid: depthValid,
+      facingCamera: facingCamera,
+      cameraFriendlyForward: cameraFriendlyForward,
+      useRotatedDepth: useRotatedDepth,
+      depthInvalidOutOfFov: depthInvalidOutOfFov,
+      depth9: (useRotatedDepth && hasCarDepth9) ? safe.carDepth9 : safe.corridorDepth9,
+      road9: (useRotatedDepth && hasCarRoad9) ? safe.carRoad9 : safe.corridorRoad9,
+      pole9: (useRotatedDepth && hasCarPole9) ? safe.carPoleProx9 : safe.poleProx9,
+      binVisible9: (useRotatedDepth && hasCarVis9) ? safe.carBinVisible9 : null,
+      upperHoodLCR: rotHood,
+      pillarCenterProx: rotPil,
+    };
+  }
+
+  /**
    * 3-in-1 Corridor Fusion (Navigation + 9-bin Depth hard gate + 9-bin Road SemSeg + Center bias).
    */
   function computeCorridorSteerAndThrottle(obs, uL, uC, uR, params, egoSpeed, hasEgoField, highSpeedCapFn) {
+    const vfd = resolveVehicleFrameSensors(obs);
+    if (vfd.useRotatedDepth && vfd.absHeadingDeg > 4.0) {
+      uL = vfd.upperHoodLCR[0];
+      uC = vfd.upperHoodLCR[1];
+      uR = vfd.upperHoodLCR[2];
+    }
+    const depthSrc = vfd.depth9;
+    const roadSrc = vfd.road9;
+    const poleSrc = vfd.pole9;
+    const binVis = vfd.binVisible9;
+    const pilCenterVfd = vfd.pillarCenterProx;
     const minBinClearance = clamp(params.minBinClearance, 0.0, 0.95);
     const wRoad = Math.max(0.0, params.wRoad);
     const wNav = Math.max(0.0, params.wNav);
@@ -525,21 +674,23 @@
     //   - Commit full turn steer (`|lx| >= 0.35`) ONLY once `|minimapNearSteer| >= 0.25` (actual intersection reached)!
     const farOnlyStraightNear = Boolean(hasNearSteer && Math.abs(nearSteer) < 0.25 && hasFarSteer && Math.abs(farSteer) >= 0.25);
     let farSideClosedOrRisk = false;
-    if (farOnlyStraightNear) {
-      const r9Pre = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9 ? obs.corridorRoad9 : null;
-      const p9Pre = Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9 ? obs.poleProx9 : null;
+    if (farOnlyStraightNear && !vfd.depthInvalidOutOfFov) {
+      const r9Pre = Array.isArray(roadSrc) && roadSrc.length === 9 ? roadSrc : null;
+      const p9Pre = Array.isArray(poleSrc) && poleSrc.length === 9 ? poleSrc : null;
       const swPre = (obs.lane && typeof obs.lane === "object") ? (Number(obs.lane.onSidewalkRisk) || 0.0) : 0.0;
       let maxFarSideR = 1.0;
       let maxFarSideP = 0.0;
       if (r9Pre) {
         maxFarSideR = 0.0;
         for (let j = 0; j < 9; j++) {
+          if (binVis && binVis[j] === false) continue;
           const onFarSide = farSteer < 0 ? (j <= 2) : (j >= 6);
           if (onFarSide && Number(r9Pre[j]) > maxFarSideR) maxFarSideR = Number(r9Pre[j]);
         }
       }
       if (p9Pre) {
         for (let j = 0; j < 9; j++) {
+          if (binVis && binVis[j] === false) continue;
           const onFarSide = farSteer < 0 ? (j <= 2) : (j >= 6);
           if (onFarSide && Number(p9Pre[j]) > maxFarSideP) maxFarSideP = Number(p9Pre[j]);
         }
@@ -575,12 +726,35 @@
       }
     }
 
-    // 2. Depth 9 bins (graceful fallback from upperHoodLCR [uL, uC, uR])
+    // v173-vehicle-frame-depth (#1419/#1420/#1421): When car nose points outside camera FOV (`!carHeadingDepthValid`
+    // or `arrowFacingCamera`), camera-center depth has ZERO reference value for forward clearance!
+    // Steer cleanly along minimap GPS (`xNav`) at cautious throttle (`r2 <= 0.30, l2 = 0`) while GTA's chase cam
+    // naturally swings forward behind the car nose until `|arrowHeadingDeg| <= 22°` restores valid forward depth!
+    if (vfd.depthInvalidOutOfFov) {
+      let oofLx = xNav !== null ? clamp(xNav * corridorSteerGain, -maxSteer, maxSteer) : 0.0;
+      if (hasEgoField && egoSpeed > egoHighSpeedThresh && typeof highSpeedCapFn === "function") {
+        const oofCap = highSpeedCapFn(egoSpeed, egoHighSpeedThresh);
+        oofLx = clamp(oofLx, -oofCap, oofCap);
+      }
+      const oofR2 = clamp(Math.min(corridorCruiseR2, 0.30), 0.22, 0.30);
+      return {
+        lx: oofLx,
+        ly: 0,
+        rx: 0,
+        ry: 0,
+        r2: oofR2,
+        l2: 0.0,
+        buttons: [],
+        stage: "driving",
+      };
+    }
+
+    // 2. Depth 9 bins (vehicle-frame rotated when trusted, graceful fallback from upperHoodLCR [uL, uC, uR])
     const D = new Array(9);
-    const hasDepth9 = Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9;
+    const hasDepth9 = Array.isArray(depthSrc) && depthSrc.length === 9;
     for (let i = 0; i < 9; i++) {
-      if (hasDepth9 && Number.isFinite(Number(obs.corridorDepth9[i]))) {
-        D[i] = clamp(Number(obs.corridorDepth9[i]), 0.0, 1.0);
+      if (hasDepth9 && Number.isFinite(Number(depthSrc[i]))) {
+        D[i] = clamp(Number(depthSrc[i]), 0.0, 1.0);
       } else {
         const xi = CORRIDOR_X[i];
         const t = xi <= 0.0 ? (xi + 0.88) / 0.88 : xi / 0.88;
@@ -591,27 +765,27 @@
     }
 
     // 2b. User High-Priority Driving Audit (#482): 1-Bin Vehicle-Width Depth Safety Inflation
-    //     Any close oncoming vehicle/pillar bin (D[j] < 0.45) casts a +0.12 lateral buffer onto immediate neighbors j-1 & j+1
+    //     Any close oncoming vehicle/pillar bin (D[j] < 0.45, strictly visible!) casts a +0.12 lateral buffer onto immediate neighbors j-1 & j+1
     //     so the corridor planner steers a FULL lane width around oncoming cars instead of aiming at bin j±1 and sideswiping!
     const DInfl = new Array(9);
     for (let i = 0; i < 9; i++) {
       let di = D[i];
-      if (i > 0 && D[i - 1] < 0.45) di = Math.min(di, D[i - 1] + 0.12);
-      if (i < 8 && D[i + 1] < 0.45) di = Math.min(di, D[i + 1] + 0.12);
+      if (i > 0 && (!binVis || binVis[i - 1] !== false) && D[i - 1] < 0.45) di = Math.min(di, D[i - 1] + 0.12);
+      if (i < 8 && (!binVis || binVis[i + 1] !== false) && D[i + 1] < 0.45) di = Math.min(di, D[i + 1] + 0.12);
       DInfl[i] = di;
     }
 
-    // 3. Road segmentation 9 bins (graceful fallback from roadCenterX + roadFrac)
+    // 3. Road segmentation 9 bins (vehicle-frame rotated when trusted, graceful fallback from roadCenterX + roadFrac)
     const R = new Array(9);
-    const hasRoad9 = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9;
+    const hasRoad9 = Array.isArray(roadSrc) && roadSrc.length === 9;
     const roadCx = Number.isFinite(Number(obs.roadCenterX)) ? clamp(Number(obs.roadCenterX), -1.0, 1.0) : 0.0;
     const roadFracVal = Number(obs.roadFrac);
     const roadScale = (Number.isFinite(roadFracVal) && roadFracVal > 0.0)
       ? clamp(roadFracVal * 2.0, 0.35, 1.0)
       : 0.65;
     for (let i = 0; i < 9; i++) {
-      if (hasRoad9 && Number.isFinite(Number(obs.corridorRoad9[i]))) {
-        R[i] = clamp(Number(obs.corridorRoad9[i]), 0.0, 1.0);
+      if (hasRoad9 && Number.isFinite(Number(roadSrc[i]))) {
+        R[i] = clamp(Number(roadSrc[i]), 0.0, 1.0);
       } else {
         const dx = CORRIDOR_X[i] - roadCx;
         R[i] = roadScale * Math.exp(-(dx * dx) / (2.0 * 0.45 * 0.45));
@@ -622,15 +796,16 @@
     //     Detects utility poles & concrete pillars via:
     //       (1) Localized depth-notch vs immediate neighbors (`nbrD - D[i] >= 0.14 && D[i] < 0.62 && (!hasRoad9 || R[i] < 0.35)`),
     //       (2) Non-road close obstacle bin adjacent to paved asphalt (`hasRoad9 && R[i] < 0.25 && D[i] < 0.58`),
-    //       (3) Stage-2 native Swift `obs.poleProx9` (95th-pct `!roadSeg` near-depth spike `>= 0.65`) & `obs.pillarCenterProx` (`>= 0.68`).
+    //       (3) Stage-2 native Swift `poleSrc` (`carPoleProx9`/`poleProx9` >= 0.65) & `pilCenterVfd` (`carPillarCenterProx`/`pillarCenterProx` >= 0.68).
     //     Repels bin `i` AND its car-width neighbors `i±1` so the car steers a full vehicle width clear of poles & pillars!
     const poleRisk = new Array(9).fill(0.0);
-    const hasPoleProx9 = Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9;
+    const hasPoleProx9 = Array.isArray(poleSrc) && poleSrc.length === 9;
     for (let i = 0; i < 9; i++) {
+      if (binVis && binVis[i] === false) continue;
       let pr = 0.0;
       if (hasDepth9) {
-        const leftD = i > 0 ? D[i - 1] : D[i];
-        const rightD = i < 8 ? D[i + 1] : D[i];
+        const leftD = (i > 0 && (!binVis || binVis[i - 1] !== false)) ? D[i - 1] : D[i];
+        const rightD = (i < 8 && (!binVis || binVis[i + 1] !== false)) ? D[i + 1] : D[i];
         const nbrMaxD = Math.max(leftD, rightD);
         const nonRoadBin = !hasRoad9 || R[i] < 0.35;
         if (nonRoadBin && D[i] < 0.62 && (nbrMaxD - D[i]) >= 0.14) {
@@ -638,18 +813,19 @@
         }
       }
       if (hasRoad9 && R[i] < 0.25 && D[i] < 0.58) {
-        const adjAsphalt = (i > 0 && R[i - 1] >= 0.35) || (i < 8 && R[i + 1] >= 0.35);
+        const adjAsphalt = (i > 0 && (!binVis || binVis[i - 1] !== false) && R[i - 1] >= 0.35) ||
+          (i < 8 && (!binVis || binVis[i + 1] !== false) && R[i + 1] >= 0.35);
         if (adjAsphalt) {
           pr = Math.max(pr, clamp((0.62 - D[i]) / 0.32, 0.45, 0.90));
         }
       }
-      if (hasPoleProx9 && Number.isFinite(Number(obs.poleProx9[i])) && Number(obs.poleProx9[i]) >= 0.65) {
-        pr = Math.max(pr, clamp((Number(obs.poleProx9[i]) - 0.55) / 0.35, 0.65, 1.0));
+      if (hasPoleProx9 && Number.isFinite(Number(poleSrc[i])) && Number(poleSrc[i]) >= 0.65) {
+        pr = Math.max(pr, clamp((Number(poleSrc[i]) - 0.55) / 0.35, 0.65, 1.0));
       }
       poleRisk[i] = pr;
     }
-    if (obs.pillarCenterProx !== undefined && obs.pillarCenterProx !== null && Number.isFinite(Number(obs.pillarCenterProx)) && Number(obs.pillarCenterProx) >= 0.68) {
-      poleRisk[4] = Math.max(poleRisk[4], clamp((Number(obs.pillarCenterProx) - 0.55) / 0.35, 0.70, 1.0));
+    if (pilCenterVfd >= 0.68) {
+      poleRisk[4] = Math.max(poleRisk[4], clamp((pilCenterVfd - 0.55) / 0.35, 0.70, 1.0));
     }
     const polePenaltyMult = new Array(9).fill(1.0);
     let maxCenterPoleRisk = Math.max(poleRisk[3], poleRisk[4], poleRisk[5]);
@@ -737,10 +913,11 @@
       let turnSidePoleMax = 0.0;
       let turnSideMaxD = 0.0;
       for (let j = 0; j < 9; j++) {
+        if (binVis && binVis[j] === false) continue;
         const onTurn = turnDir90 < 0 ? (j <= 2) : (j >= 6);
         if (!onTurn) continue;
-        if (hasPoleProx9 && Number.isFinite(Number(obs.poleProx9[j])) && Number(obs.poleProx9[j]) > turnSidePoleMax) {
-          turnSidePoleMax = Number(obs.poleProx9[j]);
+        if (hasPoleProx9 && Number.isFinite(Number(poleSrc[j])) && Number(poleSrc[j]) > turnSidePoleMax) {
+          turnSidePoleMax = Number(poleSrc[j]);
         }
         if (D[j] > turnSideMaxD) turnSideMaxD = D[j];
       }
@@ -807,7 +984,7 @@
       R[4] < 0.20 &&
       bothSidesAsphalt &&
       D[4] >= 0.65 &&
-      (Number(obs.pillarCenterProx) || 0) < 0.50 &&
+      pilCenterVfd < 0.50 &&
       minimapConf >= 0.45 &&
       xNav !== null &&
       Math.abs(xNav) >= 0.40 &&
@@ -829,8 +1006,12 @@
     // When squeezed between concrete parapets/railings on BOTH outer edges (`poleProx9 >= 0.60` left & right)
     // with low concrete center roadSeg (`centerRoadAvg < 0.30`) while wide asphalt (`>= 0.45`, diff >= 0.22)
     // is visible directly to one side, treat as off-road recovery and bias cleanly back onto the roadway!
-    const leftEdgePoleMax = hasPoleProx9 ? Math.max(Number(obs.poleProx9[0]) || 0, Number(obs.poleProx9[1]) || 0) : 0;
-    const rightEdgePoleMax = hasPoleProx9 ? Math.max(Number(obs.poleProx9[7]) || 0, Number(obs.poleProx9[8]) || 0) : 0;
+    const leftEdgePoleMax = hasPoleProx9
+      ? Math.max((!binVis || binVis[0] !== false) ? (Number(poleSrc[0]) || 0) : 0, (!binVis || binVis[1] !== false) ? (Number(poleSrc[1]) || 0) : 0)
+      : 0;
+    const rightEdgePoleMax = hasPoleProx9
+      ? Math.max((!binVis || binVis[7] !== false) ? (Number(poleSrc[7]) || 0) : 0, (!binVis || binVis[8] !== false) ? (Number(poleSrc[8]) || 0) : 0)
+      : 0;
     const leftRoadMax = hasRoad9 ? Math.max(R[0], R[1], R[2]) : 0;
     const rightRoadMax = hasRoad9 ? Math.max(R[6], R[7], R[8]) : 0;
     const centerRoadAvg = hasRoad9 ? ((R[3] + R[4] + R[5]) / 3.0) : 1.0;
@@ -898,6 +1079,10 @@
     }
 
     for (let i = 0; i < 9; i++) {
+      if (binVis && binVis[i] === false) {
+        scores[i] = 0.0;
+        continue;
+      }
       if (DInfl[i] > maxRawDepth) {
         maxRawDepth = DInfl[i];
         maxRawDepthIdx = i;
@@ -1410,7 +1595,7 @@
         minimapConf: minimapConf,
         R: R,
         hasRoad9: hasRoad9,
-        poleProx9: hasPoleProx9 ? obs.poleProx9 : null,
+        poleProx9: hasPoleProx9 ? poleSrc : null,
       })
       : baseOut;
     // Pit Stop 107 (#926 v106-pit107 — Ackermann Inside-Corner Lower-Wing Clearance Guard!)
@@ -1934,6 +2119,13 @@
   function applyStage5DrivingChassis(obs, baseAct, opts) {
     const out = Object.assign({}, baseAct);
     if (!hasStage5Chassis(obs)) return out;
+    const vfdS5 = resolveVehicleFrameSensors(obs);
+    if (vfdS5.depthInvalidOutOfFov) {
+      out.l2 = 0.0;
+      const oofCapS5 = (opts && opts.mode === "evade") ? 0.48 : 0.30;
+      out.r2 = Math.min(clamp(Number(out.r2) || 0.0, 0.0, 1.0), oofCapS5);
+      return out;
+    }
     const cfg = opts && typeof opts === "object" ? opts : {};
     const mode = cfg.mode || "cruise"; // "cruise" | "evade"
     const maxSteer = clamp(Number(cfg.maxSteer) || 0.85, 0.25, 1.0);
@@ -3335,12 +3527,15 @@
     // - Add Corked Wines delivery van (`vice\s*city'?s\s*corked[\s\S]{0,8}wines|(?:c|g)?orke[du!！]?\s*wines[\s\S]{0,20}555[\s\-–—.:：]?0125|wines[\s\S]{0,16}555[\s\-–—.:：]?0125`)
     //   to geometry-gated `NON_SELLABLE_HEAVY_RE` ONLY (STRICTLY NEVER bare `CORKED WINES`!): catches E201 c01 (`egoTallBoxy=true, egoTopY=0.417`)
     //   while keeping Test #464 (`["威皮 夕浮", "CORKED WINES"]`) AND E190 c02 (low sedan `egoTopY=0.542` driving past a Corked Wines truck) 100% safe!
-    const OWN_COMMERCIAL_BANNER_RE = /班森|州際\s*'97|州際\s*'?97\s*班森|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|waste[\s\S]{0,8}transfer|transfer[\s\S]{0,12}services[\s\S]{0,16}555[\s\-–—.:：]?0158|305[\s\-–—.:：]?555[\s\-–—.:：]?0158|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|州際\s*['「1]?80|拖曳者|拖北者|拖吊車|tow\s*truck|警用|警車|巡邏車|攔截者|police\s*(?:cruiser|interceptor|buffalo|stanier|transporter|bike|van)|高爾夫球車|球車|凱迪|\bcaddy\b|golf[\s\-]*cart/i;
+    // v173-vehicle-frame-depth (#1415/#1420 E202 c04/c05/c06):
+    // - Add unblacklisted moped `塔鋸|拉格諾` (`0` FP across all epochs) to `OWN_COMMERCIAL_BANNER_RE`, `NON_SELLABLE_HEAVY_RE`, `MAPCARD_HEAVY_RE`.
+    // - Add `agricore[\s\S]{0,10}mining` flatbed truck (`0` FP across all other epochs) to geometry-gated `NON_SELLABLE_HEAVY_RE` & `MAPCARD_HEAVY_RE`!
+    const OWN_COMMERCIAL_BANNER_RE = /班森|州際\s*'97|州際\s*'?97\s*班森|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|waste[\s\S]{0,8}transfer|transfer[\s\S]{0,12}services[\s\S]{0,16}555[\s\-–—.:：]?0158|305[\s\-–—.:：]?555[\s\-–—.:：]?0158|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|州際\s*['「1]?80|拖曳者|拖北者|拖吊車|tow\s*truck|警用|警車|巡邏車|攔截者|police\s*(?:cruiser|interceptor|buffalo|stanier|transporter|bike|van)|高爾夫球車|球車|凱迪|\bcaddy\b|golf[\s\-]*cart|塔鋸|拉格諾/i;
     // v161-pit188 (#1294): Add `\bryder\b|平板貨車|工程車` (STRICTLY NEVER bare `maibatsu`/`麥霸子` — Penumbra is sellable!).
     // v164-pit192 (#1315): Add `national\s*mail|mail\s*service|郵政` (`U.S. NATIONAL MAIL SERVICE` mail van).
     // v165-pit193 (#1321/#1323): Add `旭浮[\s\-–—]*e|翩[\s\-–—]*e|滑板車|電動滑板車|\bscooter\b` (e-scooter banner; `lombike`/`華特羅姆` handled by `detectBicycleOcr` with roadside-stand guard; STRICTLY preserves `威皮 夕浮`!).
     // v171 (#1389): Add unsellable Golf Cart (`高爾夫球車|球車|凱迪|\bcaddy\b|golf[\s\-]*cart`).
-    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'97|州際\s*'?97\s*班森|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|waste[\s\S]{0,8}transfer|transfer[\s\S]{0,12}services[\s\S]{0,16}555[\s\-–—.:：]?0158|305[\s\-–—.:：]?555[\s\-–—.:：]?0158|vice\s*city'?s\s*corked[\s\S]{0,8}wines|(?:c|g)?orke[du!！]?\s*wines[\s\S]{0,20}555[\s\-–—.:：]?0125|wines[\s\S]{0,16}555[\s\-–—.:：]?0125|household\s*order|bin\s*operations|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|r\s*&\s*j\s*asphalt|asphalt\s*co|dth\s*=|1[.\-\s]?999[.\-\s]?389[.\-\s]?5836|\bryder\b|平板貨車|工程車|national\s*mail|mail\s*service|郵政|旭浮[\s\-–—]*e|翩[\s\-–—]*e|滑板車|電動滑板車|\bscooter\b|州際\s*['「1]?80|拖曳者|拖北者|拖吊車|tow\s*truck|rollin'?[\s\-]*wheels|autocare|24\s*hour\s*recovery|警用|警車|巡邏車|攔截者|police\s*(?:cruiser|interceptor|buffalo|stanier|transporter|bike|van)|高爾夫球車|球車|凱迪|\bcaddy\b|golf[\s\-]*cart/i;
+    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'97|州際\s*'?97\s*班森|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|waste[\s\S]{0,8}transfer|transfer[\s\S]{0,12}services[\s\S]{0,16}555[\s\-–—.:：]?0158|305[\s\-–—.:：]?555[\s\-–—.:：]?0158|vice\s*city'?s\s*corked[\s\S]{0,8}wines|(?:c|g)?orke[du!！]?\s*wines[\s\S]{0,20}555[\s\-–—.:：]?0125|wines[\s\S]{0,16}555[\s\-–—.:：]?0125|agricore[\s\S]{0,10}mining|household\s*order|bin\s*operations|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|r\s*&\s*j\s*asphalt|asphalt\s*co|dth\s*=|1[.\-\s]?999[.\-\s]?389[.\-\s]?5836|\bryder\b|平板貨車|工程車|national\s*mail|mail\s*service|郵政|旭浮[\s\-–—]*e|翩[\s\-–—]*e|滑板車|電動滑板車|\bscooter\b|州際\s*['「1]?80|拖曳者|拖北者|拖吊車|tow\s*truck|rollin'?[\s\-]*wheels|autocare|24\s*hour\s*recovery|警用|警車|巡邏車|攔截者|police\s*(?:cruiser|interceptor|buffalo|stanier|transporter|bike|van)|高爾夫球車|球車|凱迪|\bcaddy\b|golf[\s\-]*cart|塔鋸|拉格諾/i;
     if (obs && typeof obs === "object") {
       const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
       for (let i = 0; i < flds.length; i++) {
@@ -3464,10 +3659,9 @@
     };
   }
 
-  // Direct User Requirement (#1081 v129-pit151): Steal-to-sell distance MUST strictly exceed 1.0 km!
-  // `MIN_SELL_BRANCH_MILES = 0.65` (1.046 km, strictly > 1.0 km with margin);
-  // `MAX_PREFERRED_SELL_BRANCH_MILES = 1.65` (2.655 km, ideal uncut <= 5:00 showcase window).
-  const MIN_SELL_BRANCH_MILES = 0.65;
+  // v173 (#1433 Direct User Directive — "策略先求有，不管要多遠，只要近的賣得掉就好"):
+  // Pick the NEAREST open non-cooldown Pay 'n' Spray (no minimum distance lock; cooldown-clock/沒有興趣 skip stays 100% intact!).
+  const MIN_SELL_BRANCH_MILES = 0.0;
   const MAX_PREFERRED_SELL_BRANCH_MILES = 1.65;
 
   /**
@@ -3684,7 +3878,7 @@
     // OR full detail card missing `出售價值` IMMEDIATELY sets `abortUnsellable = true`!
     // Heavy/work vehicles AND bicycles (`華特羅姆`/`單車`/`單弹`/`自行車`/`腳踏車`/`lombike`/`bicycle`) set
     // `heavyUnsellableCard = true` (`noInterestBranch = false`) so Row 0 aborts immediately without checking branches 2..6!
-    const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'?97|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|waste[\s\S]{0,8}transfer|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|貨櫃車|廂型貨車|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車|華特羅姆|單車|單弹|自行車|腳踏車|lombike|bicycle|\bryder\b|平板貨車|工程車|national\s*mail|mail\s*service|郵政|旭浮[\s\-–—]*e|翩[\s\-–—]*e|滑板車|電動滑板車|\bscooter\b|州際\s*['「1]?80|拖曳者|拖北者|拖吊車|tow\s*truck|警用|警車|巡邏車|攔截者|police\s*(?:cruiser|interceptor|buffalo|stanier|transporter|bike|van)|高爾夫球車|球車|凱迪|\bcaddy\b|golf[\s\-]*cart/i;
+    const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'?97|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|waste[\s\S]{0,8}transfer|agricore[\s\S]{0,10}mining|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|貨櫃車|廂型貨車|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車|華特羅姆|單車|單弹|自行車|腳踏車|lombike|bicycle|\bryder\b|平板貨車|工程車|national\s*mail|mail\s*service|郵政|旭浮[\s\-–—]*e|翩[\s\-–—]*e|滑板車|電動滑板車|\bscooter\b|州際\s*['「1]?80|拖曳者|拖北者|拖吊車|tow\s*truck|警用|警車|巡邏車|攔截者|police\s*(?:cruiser|interceptor|buffalo|stanier|transporter|bike|van)|高爾夫球車|球車|凱迪|\bcaddy\b|golf[\s\-]*cart|塔鋸|拉格諾/i;
     const heavyVehicleNameMatch = Boolean(MAPCARD_HEAVY_RE.test(low) || MAPCARD_HEAVY_RE.test(compact));
     const heavyUnsellableCard = Boolean(
       !abortOwnCar &&
@@ -3698,7 +3892,7 @@
     const confirmedStolenSedan = Boolean(hasSellVal && (hasRegFee || hasTwoDollarPrices) && !ownText && !abortOwnCar && !abortUnsellable && !heavyVehicleNameMatch);
     const vehicleMapCardSellable = Boolean(confirmedStolenSedan && hasDollarPrice);
     const distMiles = parsePayNSprayDistanceMiles(lines);
-    const tooClose = Boolean(distMiles !== null && distMiles < MIN_SELL_BRANCH_MILES);
+    const tooClose = Boolean(MIN_SELL_BRANCH_MILES > 0 && distMiles !== null && distMiles < MIN_SELL_BRANCH_MILES);
     const preferredRange = Boolean(distMiles !== null && distMiles >= MIN_SELL_BRANCH_MILES && distMiles <= MAX_PREFERRED_SELL_BRANCH_MILES);
     return {
       hasCard: true,
@@ -3739,14 +3933,17 @@
       1.0
     );
 
-    const d9 = (obs && Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9) ? obs.corridorDepth9 : null;
-    const pole9 = (obs && Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9) ? obs.poleProx9 : null;
+    const vfdH = resolveVehicleFrameSensors(obs);
+    const d9 = (!vfdH.depthInvalidOutOfFov && Array.isArray(vfdH.depth9) && vfdH.depth9.length === 9) ? vfdH.depth9 : null;
+    const pole9 = (!vfdH.depthInvalidOutOfFov && Array.isArray(vfdH.pole9) && vfdH.pole9.length === 9) ? vfdH.pole9 : null;
+    const binVisH = vfdH.binVisible9;
     let openDoorwayDepthBias = destBearing;
     if (d9) {
       const binScores = new Array(9).fill(0.0);
       let bestIdx = 4;
       let bestSc = -1.0;
       for (let i = 0; i < 9; i++) {
+        if (binVisH && binVisH[i] === false) continue;
         const dv = clamp(Number(d9[i]) || 0.0, 0.0, 1.0);
         const pv = pole9 ? clamp(Number(pole9[i]) || 0.0, 0.0, 1.0) : 0.0;
         const poleMult = pv >= 0.70 ? 0.15 : (pv >= 0.55 ? 0.55 : 1.0);
@@ -3907,6 +4104,7 @@
     computeOpenSteer: computeOpenSteer,
     computeAwayFromCloserHoodSteer: computeAwayFromCloserHoodSteer,
     detectV33EgoSpeed: detectV33EgoSpeed,
+    resolveVehicleFrameSensors: resolveVehicleFrameSensors,
     computeCorridorSteerAndThrottle: computeCorridorSteerAndThrottle,
     computeCorridorDriveAction: computeCorridorSteerAndThrottle,
     hasStage5Chassis: hasStage5Chassis,

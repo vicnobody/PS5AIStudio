@@ -693,18 +693,22 @@
     return { R: R, hasRoad9: hasRoad9 };
   }
 
-  function pickDeepestEscapeBin(D, R, minClearance, preferRoad, obs) {
+  function pickDeepestEscapeBin(D, R, minClearance, preferRoad, obs, vfd) {
     // Pit Stop 48 (#678 Fix B — c06_60s.jpg curb palm trunk during evade_police_drive):
-    // Apply Stage-2 Swift `obs.poleProx9` (>= 0.65) + `obs.pillarCenterProx` (>= 0.68) 3-bin car-width pole repulsion!
+    // Apply Stage-2 Swift `poleProx9`/`carPoleProx9` (>= 0.65) + `pillarCenterProx`/`carPillarCenterProx` (>= 0.68) 3-bin car-width pole repulsion!
     const poleRisk = new Array(9).fill(0.0);
-    const hasPoleProx9 = Boolean(obs && Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9);
+    const poleArr = (vfd && vfd.useRotatedDepth) ? vfd.pole9 : (obs ? obs.poleProx9 : null);
+    const binVis = (vfd && vfd.useRotatedDepth) ? vfd.binVisible9 : null;
+    const pilCenter = (vfd && vfd.useRotatedDepth) ? vfd.pillarCenterProx : (Number(obs && obs.pillarCenterProx) || 0.0);
+    const hasPoleProx9 = Boolean(Array.isArray(poleArr) && poleArr.length === 9);
     for (let i = 0; i < 9; i++) {
-      if (hasPoleProx9 && Number.isFinite(Number(obs.poleProx9[i])) && Number(obs.poleProx9[i]) >= 0.65) {
-        poleRisk[i] = clamp((Number(obs.poleProx9[i]) - 0.55) / 0.35, 0.65, 1.0);
+      if (binVis && binVis[i] === false) continue;
+      if (hasPoleProx9 && Number.isFinite(Number(poleArr[i])) && Number(poleArr[i]) >= 0.65) {
+        poleRisk[i] = clamp((Number(poleArr[i]) - 0.55) / 0.35, 0.65, 1.0);
       }
     }
-    if (obs && obs.pillarCenterProx !== undefined && obs.pillarCenterProx !== null && Number.isFinite(Number(obs.pillarCenterProx)) && Number(obs.pillarCenterProx) >= 0.68) {
-      poleRisk[4] = Math.max(poleRisk[4], clamp((Number(obs.pillarCenterProx) - 0.55) / 0.35, 0.70, 1.0));
+    if (pilCenter >= 0.68) {
+      poleRisk[4] = Math.max(poleRisk[4], clamp((pilCenter - 0.55) / 0.35, 0.70, 1.0));
     }
     const polePenaltyMult = new Array(9).fill(1.0);
     let hasPolePenalty = false;
@@ -719,20 +723,16 @@
     }
 
     // Pit Stop 146 (#1052 v126-pit146 E145 c03 building arcade pillar & sidewalk evasion discipline):
-    // 1) Apply 1-bin vehicle-width depth safety inflation (`DInfl`) matching `computeCorridorSteerAndThrottle`
-    //    so a concrete arcade pillar in bin 0 (`D[0]=0.06`) next to open bin 1 (`D[1]=0.92`) repels bin 1
-    //    by a full car width instead of sideswiping the pillar!
-    // 2) When drifting off asphalt (`R[4] < 0.15 && centerRoadAvg < 0.22`) beside wide asphalt (`maxR >= 0.30`),
-    //    elevate road-return weight (`0.78*R + 0.16*dEff + 0.06*center`) so deep sidewalk depth cannot pull us off road!
     const DInfl = new Array(9);
     for (let i = 0; i < 9; i++) {
       let di = D[i];
-      if (i > 0 && D[i - 1] < 0.45) di = Math.min(di, D[i - 1] + 0.12);
-      if (i < 8 && D[i + 1] < 0.45) di = Math.min(di, D[i + 1] + 0.12);
+      if (i > 0 && (!binVis || binVis[i - 1] !== false) && D[i - 1] < 0.45) di = Math.min(di, D[i - 1] + 0.12);
+      if (i < 8 && (!binVis || binVis[i + 1] !== false) && D[i + 1] < 0.45) di = Math.min(di, D[i + 1] + 0.12);
       DInfl[i] = di;
     }
     let maxREsc = 0.0;
     for (let i = 0; i < 9; i++) {
+      if (binVis && binVis[i] === false) continue;
       if (R[i] > maxREsc) maxREsc = R[i];
     }
     const centerRoadEsc = (R[3] + R[4] + R[5]) / 3.0;
@@ -744,6 +744,7 @@
     let fallbackIdx = 4;
     let fallbackDepth = -1.0;
     for (let i = 0; i < 9; i++) {
+      if (binVis && binVis[i] === false) continue;
       const effFallback = DInfl[i] * polePenaltyMult[i];
       if (effFallback > fallbackDepth) {
         fallbackDepth = effFallback;
@@ -1069,16 +1070,22 @@
       const inVehicleNow = !confirmedEjectedOnFoot && (inVehFrame || (everInVehicle && nonVehicleSec < 2.5));
       lastMode = inVehicleNow ? "vehicle" : "on_foot";
 
-      const hood = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3
-        ? obs.upperHoodLCR
-        : [0.85, 0.85, 0.85];
+      const vfdEv = (inVehicleNow && C && typeof C.resolveVehicleFrameSensors === "function")
+        ? C.resolveVehicleFrameSensors(obs)
+        : null;
+      const hood = (vfdEv && vfdEv.useRotatedDepth && vfdEv.absHeadingDeg > 4.0)
+        ? vfdEv.upperHoodLCR
+        : (Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : [0.85, 0.85, 0.85]);
       const uL = clamp(Number(hood[0]), 0.0, 1.0);
       const uC = clamp(Number(hood[1]), 0.0, 1.0);
       const uR = clamp(Number(hood[2]), 0.0, 1.0);
       const motion = Number(obs.motion) || 0;
       const rawDiff = Number(obs.rawFrameDiff) || 0;
-      const D = extractDepth9(obs, uL, uC, uR);
-      const roadInfo = extractRoad9(obs);
+      const obsForVfdEv = (vfdEv && vfdEv.useRotatedDepth)
+        ? Object.assign({}, obs, { corridorDepth9: vfdEv.depth9, corridorRoad9: vfdEv.road9, poleProx9: vfdEv.pole9, pillarCenterProx: vfdEv.pillarCenterProx })
+        : obs;
+      const D = extractDepth9(obsForVfdEv, uL, uC, uR);
+      const roadInfo = extractRoad9(obsForVfdEv);
       const R = roadInfo.R;
 
       // v137-pit162 (#1125/#1127 E162 c03/c04 river-plunge overturned dark car under 1★ wanted):
@@ -1437,11 +1444,12 @@
           continue;
         }
 
-        const target = pickDeepestEscapeBin(D, R, p.minBinClearance, true, obs);
+        const target = pickDeepestEscapeBin(D, R, p.minBinClearance, true, obs, vfdEv);
         let lx = clamp(target.xStar * p.steerGain, -p.maxSteer, p.maxSteer);
         let r2 = clamp(p.escapeCruiseR2, p.minEscapeR2, 1.0);
         let l2 = 0;
         let tag = "pos:evade_police_drive";
+        const depthInvalidEv = Boolean(vfdEv && vfdEv.depthInvalidOutOfFov);
 
         // Pit Stop 56 (#712 HD Diagnostic f2257 75.23s `右轉 9 英尺 ↱` 0.15mi Pay 'n' Spray breakthrough!):
         // Previously `evade_police_drive` ignored Mint-Cyan GPS and steered LEFT (-0.42) away from Pay 'n' Spray!
@@ -1461,12 +1469,13 @@
         const turnAheadEv = (obs.minimapTurnAhead !== undefined && obs.minimapTurnAhead !== null && Number.isFinite(Number(obs.minimapTurnAhead)))
           ? clamp(Number(obs.minimapTurnAhead), 0.0, 1.0)
           : 0.0;
-        const hasPole9Ev = Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9;
-        const centerPoleMaxEv = Math.max(
-          Number(obs.pillarCenterProx) || 0.0,
-          hasPole9Ev ? (Number(obs.poleProx9[3]) || 0.0) : 0.0,
-          hasPole9Ev ? (Number(obs.poleProx9[4]) || 0.0) : 0.0,
-          hasPole9Ev ? (Number(obs.poleProx9[5]) || 0.0) : 0.0
+        const poleEvArr = (vfdEv && vfdEv.useRotatedDepth) ? vfdEv.pole9 : obs.poleProx9;
+        const hasPole9Ev = Array.isArray(poleEvArr) && poleEvArr.length === 9;
+        const centerPoleMaxEv = depthInvalidEv ? 0.0 : Math.max(
+          (vfdEv && vfdEv.useRotatedDepth) ? vfdEv.pillarCenterProx : (Number(obs.pillarCenterProx) || 0.0),
+          hasPole9Ev ? (Number(poleEvArr[3]) || 0.0) : 0.0,
+          hasPole9Ev ? (Number(poleEvArr[4]) || 0.0) : 0.0,
+          hasPole9Ev ? (Number(poleEvArr[5]) || 0.0) : 0.0
         );
         let gpsSteerEv = rawNearSteerEv;
         let gpsAlignedActiveEv = false;
@@ -1552,7 +1561,17 @@
         const offAsphaltEv = Boolean(hasRoad9Ev && maxRNow < 0.18 && (obs.roadFrac === undefined || Number(obs.roadFrac) < 0.22));
         const straddlingCurbEv = Boolean(hasRoad9Ev && maxRNow >= 0.30 && R[4] < 0.12 && centerRoadEv < 0.18);
         const openAsphaltAhead = centerAsphaltClearEv && !closeSideObstacleEv && uC >= 0.45 && target.depth >= 0.45;
-        if (rawDiff > 38.0) {
+        if (depthInvalidEv) {
+          // v173 (#1419/#1420): Out-of-FOV camera depth during police chase — NEVER stop (risks Bust!) and NEVER
+          // phantom-swerve on sideways camera depth; steer by live GPS (or straight) at cautious anti-bust throttle
+          // while GTA's chase camera auto-swings back behind the car nose!
+          lx = (gpsConfEv >= 0.25 && rawNearSteerEv !== null)
+            ? clamp(rawNearSteerEv * p.steerGain, -p.maxSteer, p.maxSteer)
+            : 0.0;
+          r2 = clamp(Math.min(p.escapeCruiseR2, 0.48), Math.max(0.36, p.minEscapeR2 * 0.8), 0.48);
+          l2 = 0;
+          tag = "pos:evade_police_drive";
+        } else if (rawDiff > 38.0) {
           // Hard impact cut: brief stab + immediate hard steer toward open side
           l2 = 0.65;
           r2 = 0;
@@ -1587,7 +1606,7 @@
         }
         // v127-pit148 Brake-First Obstacle Closing inside evade (`closingRateC >= 0.08 && uC < 0.55`):
         // Step 1 is ALWAYS Brake + Steer (`r2 = 0, l2 = 0.35..0.70` when `egoSpeed >= 0.22`, pure coast below `0.22`)!
-        if (rawDiff <= 38.0 && hasEgoFieldEv && closingRateCEv >= 0.08 && uC < 0.55) {
+        if (!depthInvalidEv && rawDiff <= 38.0 && hasEgoFieldEv && closingRateCEv >= 0.08 && uC < 0.55) {
           evadeObstacleBrakeActive = true;
           const avoidSevEv = clamp(Math.max((0.55 - uC) / 0.35, (closingRateCEv - 0.08) / 0.35), 0.0, 1.0);
           if (egoSpeed >= 0.22 && rollingForEvAvoidBrake && evadeFwdBrakeCooldownSec <= 0) {
@@ -1707,7 +1726,7 @@
         // DO NOT run `pos:final_garage_homing` or slow down into a locked garage bay while `evade_police_drive` is active!
         // Keep escaping cleanly on open roads to shake `1★` FIRST; the millisecond `0★` clears,
         // `opt_a_toggle_shield` + `pos:final_garage_homing` turns straight into the wide-open garage bay!
-        if (tag === "pos:evade_police_drive" && C && typeof C.hasStage5Chassis === "function" && C.hasStage5Chassis(obs) && typeof C.applyStage5DrivingChassis === "function") {
+        if (tag === "pos:evade_police_drive" && !depthInvalidEv && C && typeof C.hasStage5Chassis === "function" && C.hasStage5Chassis(obs) && typeof C.applyStage5DrivingChassis === "function") {
           const s5Ev = C.applyStage5DrivingChassis(obs, { lx: lx, r2: r2, l2: l2 }, {
             mode: "evade",
             maxSteer: p.maxSteer,
@@ -1716,7 +1735,7 @@
             hasEgoField: hasEgoFieldEv,
             xNav: gpsSteerEv,
             minimapConf: gpsConfEv,
-            poleProx9: hasPole9Ev ? obs.poleProx9 : null,
+            poleProx9: hasPole9Ev ? poleEvArr : null,
             R: R,
           });
           lx = s5Ev.lx;
