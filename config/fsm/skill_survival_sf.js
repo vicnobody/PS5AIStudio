@@ -753,6 +753,14 @@
     let evadeMmMoveSec = 0;
     let evadeMmCycles = 0;
     let evadeBoatMinimapGeoSec = 0;
+    // v146-pit173 (#1187 E173 c08->c09 41s High-Centered Planter Curb Trap -> 死亡):
+    // Shared cross-call high-centered state across `opt_a_toggle_shield <-> evade_police_sf` on the SAME vehicle.
+    // Fresh standalone calls / fresh cars (`!c.preserveHighCenteredState`) always start clean at `{0, 0, 0}`!
+    if (!c.preserveHighCenteredState || !globalThis.__FSM_HIGH_CENTERED_STATE__ || typeof globalThis.__FSM_HIGH_CENTERED_STATE__ !== "object") {
+      globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
+    }
+    const hcEv = globalThis.__FSM_HIGH_CENTERED_STATE__;
+    hcEv.evadeInterrupted = true;
     let evadeActiveMovingTagSec = 0;
     let evadeActiveTagPhase = 0;
     let evadeMmSurgeLeftSec = 0;
@@ -1144,15 +1152,20 @@
           continue;
         }
 
-        // Pit Stop 71 (#794 Epoch 71 c08/c02): Track Stage-5.4 `minimapDiff < 1.2` continuously across active evade maneuvers!
+        // Pit Stop 71 (#794 Epoch 71 c08/c02) + v146-pit173 (#1187 E173 c09 siren-flash flow gate):
+        // Track Stage-5.4 `minimapDiff < 1.2` continuously across active evade maneuvers, and NEVER let
+        // police-siren/gunfire `minimapDiff >= 2.2` flashes wipe stall timers when `flowMagMean < 0.022`!
         const hasMmEvPre = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
         const mmEvPre = hasMmEvPre ? Number(obs.minimapDiff) : 99.0;
-        if (hasMmEvPre && mmEvPre >= 2.2) {
+        const hasFlowEvPre = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const flowEvPre = hasFlowEvPre ? Number(obs.flowMagMean) : 99.0;
+        const flowAllowsEvMove = !hasFlowEvPre || flowEvPre >= 0.022;
+        if (hasMmEvPre && mmEvPre >= 2.2 && flowAllowsEvMove) {
           evadeMmWedgedSec = 0;
           evadeMmTotalStallSec = 0;
           evadeMmMoveSec += dt;
           if (evadeMmMoveSec >= 1.5) evadeMmCycles = 0;
-        } else if (hasMmEvPre && mmEvPre < 1.2) {
+        } else if (hasMmEvPre && (mmEvPre < 1.2 || (hasFlowEvPre && flowEvPre < 0.016))) {
           evadeMmMoveSec = 0;
           evadeMmTotalStallSec += dt;
         } else {
@@ -1162,9 +1175,14 @@
         // Active forward surge escape (when Stage-5.4 minimapDiff < 1.2 caught a reverse-brake pin like c08!)
         if (evadeMmSurgeLeftSec > 0) {
           evadeMmSurgeLeftSec -= dt;
+          if (hasFlowEvPre && flowEvPre < 0.018) {
+            hcEv.moveResetSec = 0;
+            hcEv.zeroFlowSec += dt;
+          }
           if (evadeMmSurgeLeftSec <= 0) {
             evadeMmSurgeLeftSec = 0;
             reverseCooldownSec = p.pinnedCooldownSec;
+            if (hasFlowEvPre && flowEvPre < 0.022) hcEv.failedUnstucks++;
           }
           evadePrevWasBrake = false;
           yield {
@@ -1251,10 +1269,15 @@
         // Active rapid reverse J-turn escape when physically wedged against a police cruiser / roadblock
         if (reverseLeftSec > 0) {
           reverseLeftSec -= dt;
+          if (hasFlowEvPre && flowEvPre < 0.018) {
+            hcEv.moveResetSec = 0;
+            hcEv.zeroFlowSec += dt;
+          }
           if (reverseLeftSec <= 0) {
             reverseLeftSec = 0;
             reverseL2Mag = 0.95;
             reverseCooldownSec = p.pinnedCooldownSec;
+            if (hasFlowEvPre && flowEvPre < 0.022) hcEv.failedUnstucks++;
           }
           evadePrevWasBrake = true;
           if (evadeSteerDynState && C && typeof C.resetSteeringDynamics === "function") {
@@ -1825,6 +1848,73 @@
           }
         } else if (!evadeFlashWedgedCond && (!hasFlowEv || flowEv >= 0.020)) {
           evadeFlashWedgedSec = 0;
+        }
+
+        // v146-pit173 (#1187 E173 c08->c09 41s High-Centered Planter Curb Trap -> 死亡):
+        // Shared optical-flow high-centered vehicle tracker across `opt_a_toggle_shield <-> evade_police_sf`:
+        // Immune to 1★/gunfire `minimapDiff` spikes (`2.7..43.5`), brief single-frame gunshot flow jitters (requires
+        // `1.2s` sustained roll `flow >= 0.026` to clear), AND 4-second `evade_police_sf` re-entry resets!
+        // Always requires `>= 1` failed unstuck attempt (`hcEv.failedUnstucks >= 1`) and excludes dark-night
+        // open-road cruising (`uC >= 0.55 && mm >= 2.2 && flow >= 0.012 && failedUnstucks === 0`) so healthy chases
+        // NEVER false-bail!
+        const nightOpenRollEv = Boolean(
+          hcEv.failedUnstucks === 0 &&
+          uC >= 0.55 && Math.min(uL, uR) >= 0.45 &&
+          hasMmEv && mmEv >= 2.2 &&
+          hasFlowEv && flowEv >= 0.012
+        );
+        if ((hasFlowEv && flowEv >= 0.026) || nightOpenRollEv) {
+          hcEv.moveResetSec += dt;
+          if (hcEv.moveResetSec >= 1.2) {
+            hcEv.zeroFlowSec = 0;
+            hcEv.failedUnstucks = 0;
+          }
+        } else if (hasFlowEv && flowEv < 0.018 && r2 >= 0.12 && l2 < 0.20) {
+          hcEv.moveResetSec = 0;
+          hcEv.zeroFlowSec += dt;
+          if (
+            ((hcEv.zeroFlowSec + 1e-6) >= 12.5 && hcEv.failedUnstucks >= 1) ||
+            ((hcEv.zeroFlowSec + 1e-6) >= 10.5 && hcEv.failedUnstucks >= 2)
+          ) {
+            hcEv.zeroFlowSec = 0;
+            hcEv.failedUnstucks = 0;
+            hcEv.moveResetSec = 0;
+            hcEv.evadeInterrupted = false;
+            let abtHcEv = 0;
+            while (abtHcEv < 0.35 && elapsed < maxDurationSec) {
+              const aObsHc = ctx.obs || {};
+              if (aObsHc.s1 === "menu" || aObsHc.s1 === "map") break;
+              yield {
+                lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                buttons: ["triangle"],
+                stage: "door_prompt_triangle",
+                tag: "pos:abandon_stubborn_car_exit",
+              };
+              const adtHc = stepDt(ctx.obs);
+              abtHcEv += adtHc;
+              elapsed += adtHc;
+            }
+            everInVehicle = false;
+            return {
+              ok: true,
+              reason: "vehicle_wedged_abandoned",
+              abandonedWedgedCar: true,
+              highCenteredAbandoned: true,
+              mode: "on_foot",
+              escaped: false,
+              inVehicle: false,
+              reverseEscapes: reverseCount,
+              elapsed: elapsed,
+            };
+          }
+        } else if (!hasFlowEv && hasMmEv && mmEv >= 2.5) {
+          hcEv.moveResetSec += dt;
+          if (hcEv.moveResetSec >= 1.2) {
+            hcEv.zeroFlowSec = 0;
+            hcEv.failedUnstucks = 0;
+          }
+        } else {
+          hcEv.moveResetSec = 0;
         }
 
         // v140-pit165 (#1138 E165 c06 f=2367..2491 `in_combat` police cruiser block `r2=0, l2=0` paralysis cure!):

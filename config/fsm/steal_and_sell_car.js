@@ -2239,12 +2239,14 @@
     let missionWreckedFrozenSec = 0;
     let missionWreckedTriTried = false;
     let courtyardBreakouts = 0;
-    // v143-pit168 (#1167 hot-load hygiene): clear cross-call frozen-walk accumulator on skill entry
-    // so live hot-load does not depend on startup-only static_guards.js reload!
+    // v143-pit168 (#1167 hot-load hygiene) + v146-pit173 (#1187 high-centered state hygiene):
+    // Clear cross-call accumulators on skill entry so live hot-load is 100% self-contained!
     globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+    globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
     function clearStolenSedanConfirmation() {
       summary.stolenSedanConfirmed = false;
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+      globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
     }
     const courtyardEscapeAfterSec = (c.courtyardEscapeAfterSec !== undefined && Number.isFinite(Number(c.courtyardEscapeAfterSec)))
       ? Math.max(1.0, Number(c.courtyardEscapeAfterSec))
@@ -4327,6 +4329,7 @@
         }
 
         // Stage 3: drive_to_paynspray (clean 20s slices via opt_a_toggle_shield + K3 checks + GPS re-lock + stubborn-car abandon!)
+        globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
         let carryNonVehicleSec = 0;
         let carryCleanDriveNoGpsSec = 0;
         let vehicleConfirmedDriven = false;
@@ -4391,6 +4394,7 @@
               exitOnFootSec: causalVehicleLatched ? Math.max(liveExitOnFootSec, 3.5) : liveExitOnFootSec,
               causalVehicleLatch: causalVehicleLatched,
               vehicleConfirmedDriven: vehicleConfirmedDriven,
+              preserveHighCenteredState: slice > 1,
               confirmedStolenSedan: Boolean(summary.stolenSedanConfirmed || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__),
               exitOnTrapped: true,
               failedIgnitionAttempts: failedIgnitionAttempts,

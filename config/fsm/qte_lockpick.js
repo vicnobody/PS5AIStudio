@@ -564,6 +564,7 @@
             if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
             yield { rx: holdRx, ry: holdRy, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
             const hdt = stepDt(ctx.obs);
+            totalAccRy += holdRy * hdt;
             hold += hdt;
             elapsed += hdt;
             // 5) 確認解鎖了嗎？
@@ -622,7 +623,7 @@
         ) {
           camSpinSec += sdt;
           if (camSpinSec >= spinAbortSec) {
-            return { ok: false, reason: "false_ring_camera_spun", accRx: accRx, accRy: accRy, elapsed };
+            return { ok: false, reason: "false_ring_camera_spun", accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, elapsed };
           }
         } else {
           camSpinSec = 0;
@@ -649,19 +650,24 @@
       }
     }
 
-    // Pit Stop 34 (#603 Fix A): NEVER blindly slam ry=-0.85 on a level camera (over-pitched 90 deg at ceiling AC vents!).
-    // Only apply a tiny bounded upward nudge (ry=-0.30, <=0.20s) if THIS sweep actually accumulated downward ry (accRy > 0.35)!
-    if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && totalAccRy > 0.35) {
+    // Pit Stop 34 (#603 Fix A) + v146-pit173 (#1187 E173 c02 90° top-down asphalt pitch conservation law!):
+    // Previously `totalAccRy` ignored `lockpick_hold_peak` AND capped undo to a fixed `0.20s * -0.30 = -0.06 ry·s`
+    // while each failed empty-air lockpick added `+0.8..+1.5 ry·s` downward pitch -> camera ratcheted 90° straight
+    // down at the pavement! Proportionally undo `90%` of exact `totalAccRy` (strictly bounded `ry=-0.48`, `0.20..1.40s`)
+    // so the camera returns to level horizon without EVER over-pitching up into ceiling vents!
+    if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && totalAccRy > 0.14) {
+      const undoRy = -0.48;
+      const undoSec = Math.min(3.00, Math.max(0.20, (totalAccRy * 0.90) / Math.abs(undoRy)));
       let rl = 0;
-      while (rl < 0.20) {
-        if (ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "in_vehicle")) break;
-        yield { rx: 0, ry: -0.30, stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+      while (rl < undoSec) {
+        if (ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_vehicle")) break;
+        yield { rx: 0, ry: undoRy, stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
         const rdt = stepDt(ctx.obs);
         rl += rdt;
         elapsed += rdt;
       }
     }
-    return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, elapsed };
+    return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, totalAccRy: totalAccRy, elapsed };
   }
 
   globalThis.LOCKPICK_RING_SIG = LOCKPICK_RING_SIG;

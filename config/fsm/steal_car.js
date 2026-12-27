@@ -672,6 +672,52 @@
     const needsCancelCircle = Boolean(
       lockpickTimedOut && lockpickRes.reason !== "false_ring_camera_spun"
     );
+    // v146-pit173 (#1187 E173 c02 f=1160..1195 passing-car empty-air smash veto + pitch undo):
+    // When a passing car drives away before `steal_break_window` (`isStage53EmptyAirNoCar === true`,
+    // `qteCls !== 1`, no `(R)` ring), NEVER smash empty asphalt (`□` 1.4s + 3.4s settle + 4.5s wait)!
+    // Undo any downward pitch from `false_ring_camera_spun` and exit immediately so Jason walks back to a real car!
+    const hasTrafficPreBreak = Boolean(ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object");
+    const pkPreBreak = hasTrafficPreBreak ? ctx.obs.traffic.parkedCarTarget : null;
+    const hasParkedPreBreak = Boolean(pkPreBreak && pkPreBreak.present === true && (Number(pkPreBreak.area) || 0) >= 0.025);
+    const vfPreBreak = (ctx.obs && ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac)))
+      ? Number(ctx.obs.vehFrac)
+      : 99.0;
+    const emptyAirBeforeBreak = Boolean(
+      !skipLockpickForBreakWindow &&
+      lockpickTimedOut &&
+      hasTrafficPreBreak &&
+      ctx.obs.s1 !== "in_vehicle" &&
+      ctx.obs.traffic.egoCarVisible !== true &&
+      vfPreBreak < 0.06 &&
+      !hasParkedPreBreak &&
+      Number(ctx.obs && ctx.obs.qteCls) !== 1 &&
+      matchTopdownHotwireSig(ctx) < 0.58
+    );
+    if (emptyAirBeforeBreak) {
+      const accRyPreBreak = (lockpickRes && Number.isFinite(Number(lockpickRes.totalAccRy)))
+        ? Number(lockpickRes.totalAccRy)
+        : 0;
+      if (accRyPreBreak > 0.14 && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+        const undoSecPre = Math.min(1.20, Math.max(0.20, (accRyPreBreak * 0.90) / 0.48));
+        let rlPre = 0;
+        while (rlPre < undoSecPre && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+          yield { lx: 0, ly: 0, rx: 0, ry: -0.48, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+          rlPre += stepDt(ctx.obs);
+        }
+      }
+      return {
+        ok: false,
+        reason: "steal_not_seated",
+        airStealVetoed: true,
+        lockpick: lockpickRes,
+        canceledLockpickUI: false,
+        brokeWindow: false,
+        breakWindowBypassed: false,
+        breakWindowHotwireSkippedEmptyAir: true,
+        hotwired: false,
+        hotwire: null,
+      };
+    }
     if (!checkSeatedNow(ctx.obs) && (skipLockpickForBreakWindow || lockpickTimedOut)) {
       if (toggles.breakWindowFallback) {
         if (needsCancelCircle) {
@@ -727,7 +773,43 @@
         const ocrArrPostBreak = (ctx.obs && Array.isArray(ctx.obs.v3LiveOCRSample)) ? ctx.obs.v3LiveOCRSample : [];
         const hasRingOcrPostBreak = ocrArrPostBreak.some((s) => String(s || "").indexOf("®") >= 0);
         const stationaryPostBreak = Boolean((hasFlowPostBreak && flowPostBreak < 0.024) || hasRingOcrPostBreak);
+        // v146-pit173 (#1187 E173 c02 f=324..398 & f=1393..1487 empty-asphalt blind lockpick pitch-down cure!):
+        // After 1.4s `□` smash + 3.4s settle, if Jason NEVER boarded (`!alreadySeatedPostBreak && !sawInVehicleDuringBreak`),
+        // Stage-5.3 traffic confirms `!egoCarVisible`, `vehFrac < 0.10`, no nearby parked car (`area < 0.025`),
+        // and no `(R)` ring / `®` OCR is visible -> we smashed EMPTY AIR! NEVER run blind `qte_lockpick` on foot
+        // (which spun `ry=+0.67` on warm asphalt and pitched the camera 90° straight down at the manhole cover!).
+        const hasTrafficPostBreak = Boolean(ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object");
+        const pkPostBreak = hasTrafficPostBreak ? ctx.obs.traffic.parkedCarTarget : null;
+        const hasParkedPostBreak = Boolean(pkPostBreak && pkPostBreak.present === true && (Number(pkPostBreak.area) || 0) >= 0.025);
+        const vfPostBreak = (ctx.obs && ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac)))
+          ? Number(ctx.obs.vehFrac)
+          : 99.0;
+        const emptyAirPostBreak = Boolean(
+          !alreadySeatedPostBreak &&
+          !sawInVehicleDuringBreak &&
+          !inCabRingVisibleNow &&
+          !hasRingOcrPostBreak &&
+          hasTrafficPostBreak &&
+          ctx.obs.traffic.egoCarVisible !== true &&
+          vfPostBreak < 0.10 &&
+          !hasParkedPostBreak
+        );
+        if (emptyAirPostBreak) {
+          breakWindowHotwireSkippedEmptyAir = true;
+          const accRyAfterBreak = (lockpickRes && Number.isFinite(Number(lockpickRes.totalAccRy)))
+            ? Number(lockpickRes.totalAccRy)
+            : 0;
+          if (accRyAfterBreak > 0.14 && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            const undoSecPost = Math.min(1.20, Math.max(0.20, (accRyAfterBreak * 0.90) / 0.48));
+            let rlPost = 0;
+            while (rlPost < undoSecPost && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              yield { lx: 0, ly: 0, rx: 0, ry: -0.48, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+              rlPost += stepDt(ctx.obs);
+            }
+          }
+        }
         if (
+          !emptyAirPostBreak &&
           !skipLockpickForBreakWindow &&
           (!alreadySeatedPostBreak || !ctx.obs.engineRunning || inCabRingVisibleNow || stationaryPostBreak) &&
           toggles.doorLockpickQTE &&

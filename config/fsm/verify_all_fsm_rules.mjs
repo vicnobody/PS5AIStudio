@@ -18451,6 +18451,163 @@ test("Pit Stop 172 (#1181 v145-pit172 — 4/4 Zero-Flow Dead-Engine Negative Con
   assert.ok(!wallRes || wallRes.reason !== "k3_needs_hotwire", `nose-buried wall pin must NOT false-trigger hotwire, got ${JSON.stringify(wallRes)}`);
 });
 
+test("Pit Stop 173 (#1187 v146-pit173 — 1/4 High-Centered Planter Curb Trap Cross-Call Bailout on E173 c09): under alternating `corridor_sf_drive <-> evade_police_drive <-> ego_stuck_rev` with `s1='on_foot', egoCarVisible=true, flowMagMean=0.010` & siren-spoofed `mmd=3..15`, shared high-centered state triggers K6-clean △ `pos:abandon_stubborn_car_exit` (`vehicle_wedged_abandoned`) in <=15s instead of dying at 41s, AND `opt_a_toggle_shield` propagates `vehicle_wedged_abandoned` out of `evade_police_sf`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", {
+    durationSec: 25.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    exitOnK3: true,
+  });
+  let sawTri = false, finalRes = null, bailTick = -1;
+  for (let i = 0; i < 180; i++) {
+    // Alternate wanted blips (every 3s..6s) + police-siren mmd spikes (3.5..14.0) while true flow stays 0.009!
+    const wantedBlip = (i >= 35 && i < 75) || (i >= 100 && i < 140);
+    const mmdSpoof = (i % 15 === 0) ? 12.5 : (i % 7 === 0 ? 3.8 : 0.7);
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      s1ActiveStates: wantedBlip ? ["is_wanted"] : [],
+      wantedLevel: wantedBlip ? 1 : 0,
+      engineRunning: true,
+      minimapDiff: mmdSpoof,
+      flowMagMean: 0.009,
+      rawFrameDiff: 0.85,
+      motion: 1.5,
+      egoSpeed: 0.16,
+      vehFrac: 0.13,
+      roadFrac: 0.21,
+      minimapGpsConf: 0.0,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.25 },
+      upperHoodLCR: [0.61, 0.65, 0.75],
+      corridorDepth9: [0.65, 0.65, 0.65, 0.65, 0.67, 0.70, 0.72, 0.74, 0.75],
+      corridorRoad9:  [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+    }));
+    if (r.done) { finalRes = r.result; bailTick = i; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:abandon_stubborn_car_exit" && Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) {
+      sawTri = true;
+    }
+  }
+  assert.equal(sawTri, true, "high-centered planter car MUST fire K6-clean △ pos:abandon_stubborn_car_exit!");
+  assert.ok(finalRes && finalRes.reason === "vehicle_wedged_abandoned" && finalRes.abandonedWedgedCar === true, `opt_a_toggle_shield MUST propagate vehicle_wedged_abandoned, got ${JSON.stringify(finalRes)}`);
+  assert.ok(bailTick <= 165, `must bail within <=16.5s (vs 41s death!), got tick=${bailTick}`);
+});
+
+test("Pit Stop 173 (#1187 v146-pit173 — 2/4 High-Centered Negative Controls): (a) normal red-light traffic stop (pedals released / gentle coasting `r2=0`) NEVER triggers false bailout, (b) rolling car (`flowMagMean=0.032`) clears high-centered counter in 1.2s and NEVER bails!", () => {
+  // (a) Passive traffic stop (`r2=0, l2=0`, shadow/off or ACC zero throttle for 16s) -> ZERO false bailout!
+  const hStop = createHost({ matcher: () => 0.0 });
+  hStop.start("opt_a_toggle_shield", { durationSec: 16.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true });
+  let stopRes = null;
+  for (let i = 0; i < 165; i++) {
+    const r = hStop.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: 0.05, flowMagMean: 0.005, motion: 0.10, egoSpeed: 0.02,
+      upperHoodLCR: [0.22, 0.20, 0.25], // stopped close behind traffic car at red light -> brake/zero r2
+      mlAct: { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.0, l2: 0.0, buttons: [] },
+      corridorDepth9: [0.3, 0.3, 0.3, 0.2, 0.2, 0.2, 0.3, 0.3, 0.3],
+      corridorRoad9:  [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      route: { destInMinimap: true, destDistNorm: 0.10 }, // also check rolling reset below
+    }));
+    if (r.done) { stopRes = r.result; break; }
+  }
+  assert.ok(!stopRes || stopRes.highCenteredAbandoned !== true, `passive zero-r2 red-light/close-bay stop must NEVER highCenteredAbandoned, got ${JSON.stringify(stopRes)}`);
+
+  // (b) Intermittent 8s slow stop -> 2s genuine roll (`flw=0.032`) -> 8s slow stop -> resets cleanly, ZERO false bailout!
+  const hRoll = createHost({ matcher: () => 0.0 });
+  hRoll.start("opt_a_toggle_shield", { durationSec: 19.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true });
+  let rollRes = null;
+  for (let i = 0; i < 195; i++) {
+    const rolling = (i >= 75 && i < 105);
+    const r = hRoll.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: rolling ? 4.5 : 1.5,
+      flowMagMean: rolling ? 0.035 : 0.010,
+      motion: rolling ? 4.5 : 1.2,
+      egoSpeed: rolling ? 0.32 : 0.10,
+      upperHoodLCR: [0.75, 0.72, 0.75],
+      corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    }));
+    if (r.done) { rollRes = r.result; break; }
+  }
+  assert.ok(!rollRes || rollRes.reason !== "vehicle_wedged_abandoned", `intermittent stop with 3s rolling clear must NEVER trigger vehicle_wedged_abandoned, got ${JSON.stringify(rollRes)}`);
+});
+
+test("Pit Stop 173 (#1187 v146-pit173 — 3/4 90° Top-Down Pitch Conservation Law in qte_lockpick): downward ry accumulated during BOTH `lockpick_sweep` AND `lockpick_hold_peak` (`ry=+0.67` for 1.0s) is proportionally undone (`ry=-0.48`, K6-clean, net_ry_sec near 0) instead of capped at -0.06 ry·s!", () => {
+  let tickIdx = 0;
+  // Trigger sweep into quadrant 1 (+ry) then hold peak at ~60 deg (+ry=+0.86) until timeout!
+  const h = createHost({
+    matcher: (_roi, sig) => {
+      if (sig && sig.id === "lockpick_hot_red_v1") return tickIdx >= 10 && tickIdx <= 26 ? 0.80 : 0.05;
+      return 0.72;
+    },
+  });
+  h.start("qte_lockpick", { timeoutSec: 2.2, falseRingAbortSec: 0, waitRingTimeoutSec: 0.5 });
+  let posRySec = 0, negRySec = 0, relevelTicks = 0;
+  for (let i = 0; i < 80; i++) {
+    tickIdx = i;
+    const r = h.tick(makeObs({ dt: 0.10, s1: "on_foot", engineRunning: false, motion: 1.0 }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const ry = Number(r.action.ry) || 0;
+    if (ry > 0) posRySec += ry * 0.10;
+    if (ry < 0) negRySec += ry * 0.10;
+    if (r.action.tag === "pos:lockpick_relevel_horizon") {
+      relevelTicks++;
+      assert.ok(ry <= -0.25 && ry >= -0.50, `relevel ry must stay in [-0.50, -0.25], got ${ry}`);
+    }
+  }
+  assert.ok(posRySec >= 0.70, `test must accumulate significant downward pitch (+ry), got ${posRySec.toFixed(3)}`);
+  assert.ok(relevelTicks >= 10, `proportional horizon relevel must run >=1.0s (not 0.20s!), got ${relevelTicks} ticks`);
+  assert.ok(Math.abs(negRySec) >= posRySec * 0.70, `relevel must undo >=70% of downward pitch (+${posRySec.toFixed(2)} vs ${negRySec.toFixed(2)})!`);
+});
+
+test("Pit Stop 173 (#1187 v146-pit173 — 4/4 Empty-Air Post-Break & Pre-Break Steal Veto on E173 c02): (a) passing car drives away (`egoVis=false, vf=0.01, pk=false`) -> vetoes empty-air `steal_break_window` completely, (b) after missed `steal_break_window_settle` on empty asphalt (`egoVis=false, vf=0.04, pk=false`) -> NEVER runs blind `qte_lockpick` on foot or `pos:seated_vehicle_probe_fwd`!", () => {
+  // (a) Passing car drives away right before steal_break_window
+  const hA = createHost({ matcher: () => 0.0 });
+  hA.start("steal_car", { skipWake: true, holdTriSec: 0.2, holdSettleSec: 0.1, lockpickWaitSec: 0.3 });
+  let sawBreakA = false, resA = null;
+  for (let i = 0; i < 60; i++) {
+    const carGone = i >= 3;
+    const r = hA.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: carGone ? 0 : 1,
+      vehFrac: carGone ? 0.01 : 0.35, roadFrac: 0.75,
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) { resA = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "steal_break_window") sawBreakA = true;
+  }
+  assert.equal(sawBreakA, false, "must NOT run steal_break_window on empty asphalt after passing car drove away!");
+  assert.ok(resA && resA.ok === false && resA.airStealVetoed === true, `must veto empty-air smash cleanly, got ${JSON.stringify(resA)}`);
+
+  // (b) After missed window smash (`vf=0.04, egoVis=false, pk=false`) -> NEVER run post-break blind `qte_lockpick` or `seated_vehicle_probe_fwd`!
+  const hB = createHost({ matcher: (_roi, sig) => (sig && sig.id === "lockpick_hot_red_v1" ? 0.80 : 0.0) });
+  hB.start("steal_car", {
+    skipWake: true, holdTriSec: 0.2, holdSettleSec: 0.1, lockpickWaitSec: 0.3,
+    breakWindowHoldSec: 0.3, breakWindowSettleSec: 0.4, breakWindowIgnitionRingSec: 0.6,
+  });
+  let sawPostBreakLockpick = false, sawSeatedProbe = false, resB = null, brokeWinB = false;
+  for (let i = 0; i < 80; i++) {
+    // Car present at pre-break (vf=0.20) so break_window runs, then gone post-break (vf=0.04, egoVis=false)!
+    const postBreakGone = brokeWinB;
+    const r = hB.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: 0,
+      vehFrac: postBreakGone ? 0.04 : 0.20, roadFrac: 0.70, flowMagMean: 0.010,
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: !postBreakGone, area: postBreakGone ? 0 : 0.08 } },
+    }));
+    if (r.done) { resB = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "steal_break_window") brokeWinB = true;
+    if (brokeWinB && (r.action.tag === "lockpick_sweep" || r.action.tag === "lockpick_hold_peak")) sawPostBreakLockpick = true;
+    if (r.action.tag === "pos:seated_vehicle_probe_fwd") sawSeatedProbe = true;
+  }
+  assert.equal(sawPostBreakLockpick, false, "empty-air post-break MUST NEVER spin right stick in blind qte_lockpick!");
+  assert.equal(sawSeatedProbe, false, "empty-air post-break MUST NEVER run pos:seated_vehicle_probe_fwd!");
+  assert.ok(resB && resB.ok === false, `missed empty-air smash must exit cleanly with ok=false, got ${JSON.stringify(resB)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

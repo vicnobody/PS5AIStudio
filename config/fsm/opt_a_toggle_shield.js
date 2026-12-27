@@ -493,6 +493,14 @@
     let whiteBoxWallDriveSec = 0;
     let zeroFlowDeadEngineSec = 0;
     let zeroFlowDeadEngineAnchor = null;
+    // v146-pit173 (#1187 E173 c08->c09 41s High-Centered Planter Curb Trap):
+    // Shared cross-call high-centered state across `opt_a_toggle_shield <-> evade_police_sf` on the SAME vehicle.
+    // Fresh standalone calls / fresh cars (`!c.preserveHighCenteredState`) always reset cleanly to `{0, 0, 0}`!
+    if (!c.preserveHighCenteredState || !globalThis.__FSM_HIGH_CENTERED_STATE__ || typeof globalThis.__FSM_HIGH_CENTERED_STATE__ !== "object") {
+      globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
+    }
+    const hcOpt = globalThis.__FSM_HIGH_CENTERED_STATE__;
+    let prevStuckRevCountHc = 0;
     let sustainedOnFootSec = 0;
     let confirmedLowSedanSec = Number(globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__) || 0;
     // v138-pit163 (#1129 E163 c07 f=3633): Protect Map-Card-confirmed stolen sellable sedans (`出售價值` + `註冊費`,
@@ -933,19 +941,48 @@
           egoUnstuckLeftSec = 0;
           stuckThrottleSec = 0;
           unstuckLeftSec = 0;
+          hcOpt.evadeInterrupted = true;
           const evRes = yield* ctx.call("evade_police_sf", Object.assign({
             maxDurationSec: 18.0,
             causalVehicleLatch: causalVehicleLatched || obs.s1 === "in_vehicle" || gpsActiveNow,
+            preserveHighCenteredState: true,
           }, c.evadePolice || {}));
           sinceWantedSec = 0;
           elapsed += (evRes && Number(evRes.elapsed)) ? Number(evRes.elapsed) : dt;
           if (evRes && (evRes.reason === "anti_theft_trap_escaped" || evRes.antiTheftEscaped === true)) {
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
+            hcOpt.zeroFlowSec = 0;
+            hcOpt.failedUnstucks = 0;
+            hcOpt.moveResetSec = 0;
+            hcOpt.evadeInterrupted = false;
             return {
               ok: true,
               reason: "anti_theft_trap_escaped",
               antiTheftEscaped: true,
+              s1: (ctx.obs && ctx.obs.s1) || "on_foot",
+              needsHotwire: false,
+              causalVehicleLatched: false,
+              vehicleConfirmedDriven: false,
+              survivalInterrupts: survivalInterrupts,
+              interventions: interventions + 1,
+              elapsed: elapsed,
+            };
+          }
+          if (evRes && (evRes.reason === "vehicle_wedged_abandoned" || evRes.abandonedWedgedCar === true || evRes.reason === "overturned_car_escaped" || evRes.overturnedEscaped === true)) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            hcOpt.zeroFlowSec = 0;
+            hcOpt.failedUnstucks = 0;
+            hcOpt.moveResetSec = 0;
+            hcOpt.evadeInterrupted = false;
+            return {
+              ok: true,
+              reason: evRes.reason || "vehicle_wedged_abandoned",
+              vehicleTrapped: true,
+              abandonedWedgedCar: Boolean(evRes.abandonedWedgedCar || evRes.reason === "vehicle_wedged_abandoned"),
+              highCenteredAbandoned: Boolean(evRes.highCenteredAbandoned),
+              overturnedEscaped: Boolean(evRes.overturnedEscaped || evRes.reason === "overturned_car_escaped"),
               s1: (ctx.obs && ctx.obs.s1) || "on_foot",
               needsHotwire: false,
               causalVehicleLatched: false,
@@ -2540,7 +2577,7 @@
           unstuckPulloutLeftSec = 0;
           if (hasMmRollTrack && mmRollTrack < 0.4 && !cycleHadDisplacement) {
             flippedRollCycleCount++;
-            if (flippedRollCycleCount >= 2 && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow)) {
+            if (flippedRollCycleCount >= 2 && !(sinceCloseBaySec <= 25.0 && !(obs.route && obs.route.destInMinimap === true) && !wantedRetryNow)) {
               flippedRollPhase1LeftSec = 1.4;
               flippedRollPhase2LeftSec = 1.4;
               flippedRollPostCheckSec = 0.45;
@@ -2562,7 +2599,7 @@
           if (unstuckPulloutLeftSec <= 0) {
             if (hasMmRollTrack && mmRollTrack < 0.4 && !cycleHadDisplacement) {
               flippedRollCycleCount++;
-              if (flippedRollCycleCount >= 2 && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow)) {
+              if (flippedRollCycleCount >= 2 && !(sinceCloseBaySec <= 25.0 && !(obs.route && obs.route.destInMinimap === true) && !wantedRetryNow)) {
                 flippedRollPhase1LeftSec = 1.4;
                 flippedRollPhase2LeftSec = 1.4;
                 flippedRollPostCheckSec = 0.45;
@@ -4374,7 +4411,7 @@
             (hasMmDiffWedged && mmDiffWedged >= 6.5 && (!hasFlowWedged || flowMagWedged >= 0.016))
           )
         : Boolean(
-            (hasMmDiffWedged && mmDiffWedged >= 2.2) ||
+            (hasMmDiffWedged && mmDiffWedged >= 2.2 && (!hasFlowWedged || flowMagWedged >= 0.022)) ||
             (!hasMmDiffWedged && hasFlowWedged && flowMagWedged >= 0.035 && stuckProbWedged < 0.30)
           );
       if (genuineDispMoved) {
@@ -4491,6 +4528,86 @@
         zeroDispWedgedSec = 0;
       } else if (!cmdForwardLowGate && !isActiveReverseNow) {
         zeroDispWedgedSec = 0;
+      }
+
+      // v146-pit173 (#1187 E173 c08->c09 41s High-Centered Planter Curb Trap -> 死亡):
+      // Track optical-flow zero-displacement persistence across BOTH `opt_a_toggle_shield` & `evade_police_sf`
+      // on the SAME vehicle (`hcOpt`). Strictly gated on active forward throttle (`act.r2 >= 0.12`) OR active
+      // unstuck reverse (`isActiveReverseNow`) so normal traffic/red-light stops NEVER accumulate!
+      if (stuckReversesInSlice > prevStuckRevCountHc) {
+        hcOpt.failedUnstucks += (stuckReversesInSlice - prevStuckRevCountHc);
+        prevStuckRevCountHc = stuckReversesInSlice;
+      }
+      if (
+        inDrivingContext &&
+        !allDrivingOff &&
+        !isRealMenuNow &&
+        obs.s1 !== "map" &&
+        obs.s1 !== "loading" &&
+        obs.s1 !== "cutscene" &&
+        !suppressGarageBayReverse &&
+        !k3EngineOff &&
+        !isActiveRollRockNow
+      ) {
+        if ((hasFlowWedged && flowMagWedged >= 0.026) || (hcOpt.failedUnstucks === 0 && openRoadRollingProven)) {
+          hcOpt.moveResetSec += dt;
+          if (hcOpt.moveResetSec >= 1.2) {
+            hcOpt.zeroFlowSec = 0;
+            hcOpt.failedUnstucks = 0;
+            hcOpt.evadeInterrupted = false;
+          }
+        } else if (
+          hasFlowWedged &&
+          flowMagWedged < 0.018 &&
+          ((act.r2 >= 0.12 && act.l2 < 0.20) || isActiveReverseNow)
+        ) {
+          hcOpt.moveResetSec = 0;
+          hcOpt.zeroFlowSec += dt;
+          if (
+            !isActiveReverseNow &&
+            ((hcOpt.failedUnstucks >= 2 && (hcOpt.zeroFlowSec + 1e-6) >= 13.5) ||
+              (hcOpt.evadeInterrupted && hcOpt.failedUnstucks >= 1 && (hcOpt.zeroFlowSec + 1e-6) >= 13.5))
+          ) {
+            hcOpt.zeroFlowSec = 0;
+            hcOpt.failedUnstucks = 0;
+            hcOpt.moveResetSec = 0;
+            hcOpt.evadeInterrupted = false;
+            let abtHc = 0;
+            while (abtHc < 0.35 && elapsed < durationSec) {
+              const aObsHc = ctx.obs || {};
+              if (aObsHc.s1 === "menu" || aObsHc.s1 === "map") break;
+              yield {
+                lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                buttons: ["triangle"],
+                stage: "door_prompt_triangle",
+                tag: "pos:abandon_stubborn_car_exit",
+              };
+              const adtHc = stepDt(ctx.obs);
+              abtHc += adtHc;
+              elapsed += adtHc;
+            }
+            return {
+              ok: true,
+              reason: "vehicle_wedged_abandoned",
+              vehicleTrapped: true,
+              abandonedWedgedCar: true,
+              highCenteredAbandoned: true,
+              causalVehicleLatched: false,
+              vehicleConfirmedDriven: false,
+              stuckReversesInSlice: stuckReversesInSlice,
+              interventions: interventions,
+              elapsed: elapsed,
+            };
+          }
+        } else if (!hasFlowWedged && hasMmDiffWedged && mmDiffWedged >= 2.5) {
+          hcOpt.moveResetSec += dt;
+          if (hcOpt.moveResetSec >= 1.2) {
+            hcOpt.zeroFlowSec = 0;
+            hcOpt.failedUnstucks = 0;
+          }
+        } else {
+          hcOpt.moveResetSec = 0;
+        }
       }
 
       // Pit Stop 57 (#717 Epoch 57 c04 0.12mi `Clinkers` dead-end alley ramming `rsk=0.67..0.71, mmDiff=0.15..2.8`):
