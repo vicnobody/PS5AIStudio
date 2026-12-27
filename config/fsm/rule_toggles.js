@@ -2674,18 +2674,8 @@
       return false;
     }
     return Boolean(
-      compact.indexOf("引擎已被摧毀") >= 0 ||
-      compact.indexOf("引擎被摧毀") >= 0 ||
-      compact.indexOf("引擎已摧毀") >= 0 ||
-      compact.indexOf("引擎摧毀") >= 0 ||
-      compact.indexOf("發動機已被摧毀") >= 0 ||
-      compact.indexOf("發動機已摧毀") >= 0 ||
-      compact.indexOf("載具已被摧毀") >= 0 ||
-      compact.indexOf("載具已摧毀") >= 0 ||
-      compact.indexOf("載具摧毀") >= 0 ||
-      low.indexOf("engine destroyed") >= 0 ||
-      low.indexOf("engine is destroyed") >= 0 ||
-      low.indexOf("vehicle destroyed") >= 0
+      /引擎.*(?:摧毀|損壞)|發動機.*(?:摧毀|損壞)|載具.*摧毀/.test(compact) ||
+      /engine\s*(?:is\s*)?(?:damaged|destroyed)|vehicle\s*(?:is\s*)?destroyed/i.test(low)
     );
   }
 

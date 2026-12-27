@@ -387,7 +387,7 @@
     let mmDeadStopSec = 0;
     let zeroDispUnstuckFails = 0;
     let zeroDispMoveConfirmSec = 0;
-    let everDisplacedInSlice = false;
+    let everDisplacedInSlice = Boolean(c.preserveHighCenteredState && globalThis.__FSM_VEHICLE_EVER_MOVED__);
     let wedgedHeadingAnchor = null;
     let sidePinAnchor = null;
     let sidePinFrozenSec = 0;
@@ -4602,9 +4602,15 @@
       if (blindMovingNow) {
         blindHotwireDeadSec = 0;
       }
+      // v157-pit184 (#1258/#1259 E184 c04/c05 53.6s destroyed-engine `引擎已被摧毀` delay cure!):
+      // NEVER fire `pos:blind_hotwire_probe` once the car has ALREADY moved in this slice (`everDisplacedInSlice`)
+      // OR already failed a zero-displacement unstuck (`zeroDispUnstuckFails >= 1`) — its engine is broken, not
+      // waiting for ignition! Preserves un-ignited Pit Stop 51 / E180 c07 probes while stopping broken-engine resets!
       const blindDeadFrame = Boolean(
         inDrivingContext &&
         !suppressGarageBayReverse &&
+        !everDisplacedInSlice &&
+        zeroDispUnstuckFails === 0 &&
         obs.s1 === "in_vehicle" &&
         blindHotwireCooldownSec <= 0 &&
         blindHotwireAttempts < 2 &&
@@ -4678,9 +4684,11 @@
             elapsed += pdt;
             if (probeHoldLeft > 0) probeHoldLeft = Math.max(0, probeHoldLeft - pdt);
           }
-          // v153-pit180 (#1227/#1228 E180 c07 f=271->401): Pre-ignition unstucks while the engine was still off
-          // MUST NOT count as physical high-centered wedges once `pos:blind_hotwire_probe` starts the car!
-          resetHcAfterIgnition();
+          // v153-pit180 (#1227/#1228 E180 c07 f=271->401) + v157-pit184 (#1259): Only wipe pre-ignition `hcOpt`
+          // when `pos:blind_hotwire_probe` did NOT abort on 3D chase-cam spin (`probeSpinSec < 0.35`) and engine started!
+          if (probeSpinSec < 0.35 && (probeHoldLeft > 0 || (ctx.obs && ctx.obs.engineRunning === true))) {
+            resetHcAfterIgnition();
+          }
           recentHotwireGraceSec = 10.0;
           continue;
         }
@@ -4742,6 +4750,7 @@
           );
       if (genuineDispMoved) {
         everDisplacedInSlice = true;
+        globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
         zeroDispWedgedSec = 0;
         wedgedHeadingAnchor = rawHeadingWedged;
         zeroDispMoveConfirmSec += dt;
@@ -4813,8 +4822,21 @@
               }
             }
           }
-          if (zeroDispUnstuckFails >= 2) {
-            // 2 consecutive unstuck attempts failed with zero displacement -> K6-clean △ abandon tipped/wedged vehicle!
+          // v157-pit184 (#1258/#1259 E184 c04/c05): Open-road destroyed-engine physics signature!
+          // If this car was ALREADY driven (`vehicleConfirmedDriven || everDisplacedInSlice`) and is dead-stopped on
+          // wide-open road (`uC >= 0.55, mm < 1.2, flow < 0.016`) STILL after `>= 1` failed unstuck reverse+pullout,
+          // the engine is physically broken (`引擎已損壞`) -> abandon cleanly in ~11-12s instead of waiting for 2+ cycles!
+          const openRoadDestroyedEngineBail = Boolean(
+            (vehicleConfirmedDriven || everDisplacedInSlice) &&
+            zeroDispUnstuckFails >= 1 &&
+            uC >= 0.55 &&
+            hasMmDiffWedged && mmDiffWedged < 1.2 &&
+            (!hasFlowWedged || flowMagWedged < 0.016)
+          );
+          if (zeroDispUnstuckFails >= 2 || openRoadDestroyedEngineBail) {
+            // 2 consecutive unstuck attempts failed (or 1 failed on wide-open already-driven destroyed engine!) -> K6-clean △ abandon!
+            resetHcAfterIgnition();
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
             let abt = 0;
             while (abt < 0.35 && elapsed < durationSec) {
               const aObs = ctx.obs || {};
@@ -4839,6 +4861,7 @@
               reason: "vehicle_wedged_abandoned",
               vehicleTrapped: true,
               abandonedWedgedCar: true,
+              destroyedEngineAbandoned: openRoadDestroyedEngineBail,
               causalVehicleLatched: false,
               vehicleConfirmedDriven: false,
               stuckReversesInSlice: stuckReversesInSlice,

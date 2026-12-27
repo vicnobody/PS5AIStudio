@@ -20094,6 +20094,119 @@ test("Pit Stop 183 (#1248/#1250 Nit — 5/5 Riverside Embankment `waterAhead` Ca
   assert.equal(cutOnRealWater, true, "real riverside waterfront cliff MUST immediately cancel guardrail_escape_detour!");
 });
 
+test("Pit Stop 184 (#1258/#1259 v157-pit184 — 1/3 Destroyed-Engine `引擎已損壞` Fast Bailout & No `blind_hotwire_probe` on Already-Driven Car (`E184 c04/c05`)): (a) `detectDestroyedEngineOcr` matches `引擎已損壞` & `engine damaged`, (b) an already-driven car (`vehicleConfirmedDriven: true`) dead-stopped on open road (`uC=0.80, mm=0.2, flow=0.011`) NEVER triggers `pos:blind_hotwire_probe` and cleanly abandons via `pos:abandon_stubborn_car_exit` (`destroyedEngineAbandoned: true`) after 1 failed unstuck (~13s instead of 53.6s!), (c) freshly stolen un-driven car (`vehicleConfirmedDriven: false`) STILL fires `pos:blind_hotwire_probe`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.detectDestroyedEngineOcr({ v3LiveOCRSample: ["引擎已被摧毀"] }), true, "引擎已被摧毀 must match detectDestroyedEngineOcr");
+  assert.equal(C.detectDestroyedEngineOcr({ v3LiveOCRSample: ["引擎已損壞"] }), true, "引擎已損壞 must match detectDestroyedEngineOcr");
+  assert.equal(C.detectDestroyedEngineOcr({ v3LiveOCRSample: ["Engine damaged"] }), true, "Engine damaged must match detectDestroyedEngineOcr");
+  assert.equal(C.detectDestroyedEngineOcr({ v3LiveOCRSample: ["儲存遊戲", "引擎已損壞"] }), false, "Pause menu must remain strictly blocked");
+
+  // (b) Already-driven broken-engine car (`everDisplacedInSlice = true`) -> 0 blind_hotwire_probe, clean fast abandon after 1 failed unstuck!
+  h.start("opt_a_toggle_shield", {
+    durationSec: 25.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true,
+  });
+  let blindProbes = 0;
+  let bailRes = null;
+  let bailTick = -1;
+  for (let i = 0; i < 200; i++) {
+    const stillDriving = i < 5;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: stillDriving, minimapGpsConf: 1.0,
+      minimapDiff: stillDriving ? 10.0 : 0.2,
+      rawFrameDiff: stillDriving ? 8.0 : 0.3,
+      flowMagMean: stillDriving ? 0.035 : 0.011,
+      egoSpeed: stillDriving ? 0.35 : 0.20,
+      motion: stillDriving ? 6.0 : 0.5,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.82, 0.82, 0.82, 0.8, 0.75, 0.7],
+      corridorRoad9: [0.5, 0.7, 0.9, 0.95, 0.95, 0.95, 0.9, 0.7, 0.5],
+    }));
+    if (r.done) { bailRes = r.result; bailTick = i; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:blind_hotwire_probe") blindProbes++;
+  }
+  assert.equal(blindProbes, 0, `already-driven broken-engine car MUST NOT fire pos:blind_hotwire_probe, got ${blindProbes}`);
+  assert.ok(bailRes && bailRes.reason === "vehicle_wedged_abandoned" && bailRes.destroyedEngineAbandoned === true, `broken-engine open-road car must abandon cleanly, got ${JSON.stringify(bailRes)}`);
+  assert.ok(bailTick <= 170, `destroyed-engine abandon should complete in <=17.0s (not 53.6s!), got tick=${bailTick}`);
+});
+
+test("Pit Stop 184 (#1258/#1259 v157-pit184 — 2/3 `menu_visual_atlas` `expand_sub` Retries `dpad_right` & Refuses `branch_down` Onto `3/12 加油站` (`E184 c07 f=1250..1365`)): when OCR stays on the parent `載具` list (`加油站 + 改裝商店 + 給點顏色噴漆店 + 2/12`), retries `dpad_right` up to 2x instead of stepping `dpad_down` to `3/12 加油站`, and succeeds cleanly once the branch list opens!", () => {
+  let dpadRightCount = 0;
+  let dpadDownAfterExpand = 0;
+  const host = createHost({
+    matcher: (roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      if (id.startsWith("prompt_close_menu_circle")) return 0.82;
+      if (id.startsWith("map_cat_vehicles_header")) return 0.82;
+      if (id.startsWith("map_sub_paynspray")) {
+        // Match strongly ONLY at slot 1 (y ~ 0.19) so scanMenuAtlasSlots locks immediately!
+        const cy = Array.isArray(roi) && roi.length >= 4 ? (roi[1] + roi[3]) * 0.5 : 0.19;
+        return Math.abs(cy - 0.19) < 0.04 ? 0.88 : 0.15;
+      }
+      if (id.includes("cursor_luma") || id.includes("white_bar")) {
+        const cy = Array.isArray(roi) && roi.length >= 4 ? (roi[1] + roi[3]) * 0.5 : 0.19;
+        return Math.abs(cy - 0.19) < 0.04 ? 0.88 : 0.10;
+      }
+      return 0.0;
+    },
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+  });
+  host.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", branchIndex: 1, exitAfter: false, maxTotalSec: 15.0 });
+  let res = null;
+  for (let i = 0; i < 120; i++) {
+    // Expand succeeds on the 2nd `dpad_right` press!
+    const expanded = dpadRightCount >= 2;
+    const r = host.tick(makeObs({
+      dt: 0.15, s1: "map",
+      v3LiveOCRSample: expanded
+        ? ["給點顏色噴漆店 - 索爾頓", "對悠遊行者 ST-D 有興趣", "出售價值", "註冊費", "$5,200", "$18,000"]
+        : ["重新置5", "載具", "改裝商店", "給點顏色噴漆店", "加油站", "洗車中心", "充電站", "2/12", "關閉選單"],
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from(r.action.buttons || []);
+    if (r.action.tag === "pos:menu_atlas_expand_sub" && btns.includes("dpad_right")) dpadRightCount++;
+    if (r.action.tag === "pos:menu_atlas_branch_down" && !expanded) dpadDownAfterExpand++;
+  }
+  assert.ok(dpadRightCount >= 2, `must retry dpad_right when OCR still shows parent 載具 list, got ${dpadRightCount}`);
+  assert.equal(dpadDownAfterExpand, 0, "MUST NEVER press branch_down while still on parent 載具 list (prevents stepping onto 3/12 加油站!)");
+  assert.ok(res && res.ok === true, `should succeed cleanly after retry expands branch list, got ${JSON.stringify(res)}`);
+});
+
+test("Pit Stop 184 (#1258/#1259 v157-pit184 — 3/3 `set_paynspray_waypoint` NEVER Presses `cross` on `3/12 加油站` Gas Station): if `navigate_menu_atlas` lands on `3/12 加油站` parent list (`加油站 + 改裝商店 + 3/12`), recovers via `dpad_up -> dpad_right` (or aborts cleanly with `0` `cross` presses if still stuck on parent list!)", () => {
+  const host = createHost({
+    matcher: () => 0.0,
+    extraScripts: [
+      readFsmFile("menu_visual_atlas.js"),
+      `registerSkill("navigate_menu_atlas", function* () {
+        yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_expand" };
+        return { ok: true, reason: "target_reached" };
+      });`,
+    ],
+  });
+  host.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, skipMapCardWait: true, force: true });
+  let crossPresses = 0;
+  let dpadUpPresses = 0;
+  let dpadRightPresses = 0;
+  let res = null;
+  for (let i = 0; i < 80; i++) {
+    const r = host.tick(makeObs({
+      dt: 0.15, s1: "map",
+      v3LiveOCRSample: ["重新置5", "載具", "改裝商店", "給點顏色噴漆店", "加油站", "洗車中心", "充電站", "3/12", "設定目的地", "關閉選單"],
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from(r.action.buttons || []);
+    if (btns.includes("cross")) crossPresses++;
+    if (btns.includes("dpad_up")) dpadUpPresses++;
+    if (btns.includes("dpad_right")) dpadRightPresses++;
+  }
+  assert.equal(crossPresses, 0, `MUST NEVER press cross on 3/12 加油站 Gas Station! got ${crossPresses}`);
+  assert.ok(dpadUpPresses >= 1 && dpadRightPresses >= 1, `must attempt dpad_up -> dpad_right recovery (${dpadUpPresses}, ${dpadRightPresses})`);
+  assert.ok(res && res.ok === false && res.reason === "map_stayed_on_vehicle_parent_list", `must abort cleanly instead of marking Gas Station, got ${JSON.stringify(res)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -1207,6 +1207,49 @@
       let skippedCooldownBranch = false;
       let skippedTooCloseBranches = 0;
       let skippedUnparsedRow0 = false;
+      // v157-pit184 (#1258/#1259 E184 c07 f=1267..1365 `3/12 加油站` gas-station guard):
+      // Shared check detecting the parent `載具` list (`加油站` + `改裝商店`/`洗車中心`/`充電站` with ZERO Pay 'n' Spray branch card).
+      // Recover BEFORE `branchTry` so a newly expanded branch still gets full Map-Card sellability + `>=0.65 mi` audit!
+      const isParentVehicleListOcrWp = (oW) => {
+        const arrW = (oW && Array.isArray(oW.v3LiveOCRSample)) ? oW.v3LiveOCRSample : [];
+        if (arrW.length === 0) return false;
+        const cmpW = arrW.join(" ").replace(/\s+/g, "");
+        const hasSibW = cmpW.indexOf("加油站") >= 0 && (
+          cmpW.indexOf("改裝商店") >= 0 || cmpW.indexOf("洗車中心") >= 0 || cmpW.indexOf("充電站") >= 0 || cmpW.indexOf("車庫") >= 0
+        );
+        if (!hasSibW) return false;
+        return !(
+          /給點顏色噴漆店[-–—:：]/.test(cmpW) ||
+          cmpW.indexOf("出售價值") >= 0 ||
+          cmpW.indexOf("註冊費") >= 0 ||
+          cmpW.indexOf("沒有興趣") >= 0 ||
+          cmpW.indexOf("有興趣") >= 0 ||
+          cmpW.indexOf("提供載具維修") >= 0
+        );
+      };
+      if (isParentVehicleListOcrWp(ctx.obs) && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+        const cmpPre = (Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
+        if (cmpPre.indexOf("3/12") >= 0) {
+          yield* atlasTap(["dpad_up"]);
+          yield* atlasWait(0.45);
+        }
+        for (let wr = 0; wr < 2 && isParentVehicleListOcrWp(ctx.obs) && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); wr++) {
+          yield* atlasTap(["dpad_right"]);
+          yield* atlasWait(0.55);
+        }
+        if (isParentVehicleListOcrWp(ctx.obs)) {
+          for (let mcP = 0; mcP < 4 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mcP++) {
+            yield* atlasTap(["circle"]);
+            yield* atlasWait(0.45);
+          }
+          return {
+            ok: false,
+            reason: "map_stayed_on_vehicle_parent_list",
+            stayedOnParentList: true,
+            abortVehicle: false,
+          };
+        }
+      }
       const maxBranchTries = 6;
       for (let branchTry = 0; branchTry < maxBranchTries; branchTry++) {
         mapCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
@@ -1332,6 +1375,20 @@
         };
       }
       const stolenSedanConfirmedAtlas = Boolean(mapCardRes.confirmedStolenSedan);
+
+      // Final belt-and-suspenders guard: NEVER press `cross` if Map OCR is still on parent `載具` list (`3/12 加油站`)!
+      if (isParentVehicleListOcrWp(ctx.obs) && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+        for (let mcP2 = 0; mcP2 < 4 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mcP2++) {
+          yield* atlasTap(["circle"]);
+          yield* atlasWait(0.45);
+        }
+        return {
+          ok: false,
+          reason: "map_stayed_on_vehicle_parent_list",
+          stayedOnParentList: true,
+          abortVehicle: false,
+        };
+      }
 
       const pbAtlas = matchCvSig(ctx, BLIND_MATCHER_PROBE_MISSION_SIG);
       const alreadyMarkedAtlas = !c.allowToggleOff && isMapRemoveDestPromptActive(ctx, pbAtlas);
@@ -2331,10 +2388,12 @@
     // Clear cross-call accumulators on skill entry so live hot-load is 100% self-contained!
     globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
     globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
+    globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
     function clearStolenSedanConfirmation() {
       summary.stolenSedanConfirmed = false;
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
       globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
+      globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
     }
     // v154-pit181 (#1234/#1235 E181 c05->c07): Road-guided, water-safe post-bailout walkaway!
     // Replaces blind constant `{lx:0.45, rx:0.25}` (which arced 180° into the boatyard dumpster!) with
@@ -4568,6 +4627,7 @@
 
         // Stage 3: drive_to_paynspray (clean 20s slices via opt_a_toggle_shield + K3 checks + GPS re-lock + stubborn-car abandon!)
         globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
+        globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
         let carryNonVehicleSec = 0;
         let carryCleanDriveNoGpsSec = 0;
         let vehicleConfirmedDriven = false;

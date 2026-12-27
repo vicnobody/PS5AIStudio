@@ -1196,11 +1196,57 @@
     // STAGE 4: Execute Target Action (`set_waypoint` / `cross` / `focus_only`) & Verify Prompt/GPS!
     // =========================================================================
     let waypointAlreadySet = false;
+    // v157-pit184 (#1258/#1259 E184 c07 f=1250..1365 `3/12 加油站` gas-station bug cure!):
+    // Verify that `dpad_right` (`expand_sub` / `branch_open`) ACTUALLY opened the Pay 'n' Spray branch subfolder
+    // instead of staying on the parent `載具` list (`加油站` + `改裝商店`/`洗車中心`/`充電站` with ZERO branch card)!
+    function isStillOnVehicleParentListOcr(oCheck) {
+      const arrP = (oCheck && Array.isArray(oCheck.v3LiveOCRSample)) ? oCheck.v3LiveOCRSample : [];
+      if (arrP.length === 0) return false;
+      const cmpP = arrP.join(" ").replace(/\s+/g, "");
+      const hasParentSibs = Boolean(
+        cmpP.indexOf("加油站") >= 0 &&
+        (
+          cmpP.indexOf("改裝商店") >= 0 ||
+          cmpP.indexOf("洗車中心") >= 0 ||
+          cmpP.indexOf("充電站") >= 0 ||
+          cmpP.indexOf("車庫") >= 0
+        )
+      );
+      if (!hasParentSibs) return false;
+      const hasBranchCardP = Boolean(
+        /給點顏色噴漆店[-–—:：]/.test(cmpP) ||
+        cmpP.indexOf("出售價值") >= 0 ||
+        cmpP.indexOf("註冊費") >= 0 ||
+        cmpP.indexOf("沒有興趣") >= 0 ||
+        cmpP.indexOf("有興趣") >= 0 ||
+        cmpP.indexOf("提供載具維修") >= 0
+      );
+      return !hasBranchCardP;
+    }
+
     if (action === "set_waypoint") {
       if (targetEntry.hasSubmenu !== false) {
         trace.push("enter_branch_list_dpad_right");
         yield* tapBtn(["dpad_right"], "branch_open");
         yield* waitNeutral(stepGapSec, "branch_settle");
+        for (let er = 0; er < 2 && isStillOnVehicleParentListOcr(ctx.obs) && elapsed < maxTotalSec - 1.5; er++) {
+          trace.push("branch_open_retry_dpad_right#" + (er + 1));
+          yield* tapBtn(["dpad_right"], "branch_open");
+          yield* waitNeutral(Math.max(stepGapSec, 0.55), "branch_settle");
+        }
+        if (isStillOnVehicleParentListOcr(ctx.obs)) {
+          trace.push("abort_branch_open_stayed_on_parent_list");
+          return {
+            ok: false,
+            reason: "expand_sub_stayed_on_parent_list",
+            stayedOnParentList: true,
+            targetId: targetEntry.id,
+            titleZh: targetEntry.titleZh,
+            stepsUsed: stepsUsed,
+            trace: trace,
+            elapsed: Math.round(elapsed * 1000) / 1000,
+          };
+        }
         const branchIndex = Math.max(0, Math.min(6, Math.floor(Number(c.branchIndex) || 0)));
         for (let b = 0; b < branchIndex && elapsed < maxTotalSec - 1.2; b++) {
           yield* tapBtn(["dpad_down"], "branch_down");
@@ -1225,6 +1271,24 @@
     } else if (action === "expand" || action === "dpad_right") {
       yield* tapBtn(["dpad_right"], "expand_sub");
       yield* waitNeutral(stepGapSec, "expand_sub_settle");
+      for (let er2 = 0; er2 < 2 && isStillOnVehicleParentListOcr(ctx.obs) && elapsed < maxTotalSec - 1.5; er2++) {
+        trace.push("expand_sub_retry_dpad_right#" + (er2 + 1));
+        yield* tapBtn(["dpad_right"], "expand_sub");
+        yield* waitNeutral(Math.max(stepGapSec, 0.55), "expand_sub_settle");
+      }
+      if (isStillOnVehicleParentListOcr(ctx.obs)) {
+        trace.push("abort_expand_sub_stayed_on_parent_list");
+        return {
+          ok: false,
+          reason: "expand_sub_stayed_on_parent_list",
+          stayedOnParentList: true,
+          targetId: targetEntry.id,
+          titleZh: targetEntry.titleZh,
+          stepsUsed: stepsUsed,
+          trace: trace,
+          elapsed: Math.round(elapsed * 1000) / 1000,
+        };
+      }
       const branchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.branchIndex) || 0)));
       for (let b = 0; b < branchIndex && elapsed < maxTotalSec - 1.2; b++) {
         trace.push("branch_down#" + (b + 1));
