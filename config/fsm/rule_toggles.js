@@ -2502,6 +2502,104 @@
     };
   }
 
+  // Direct User Requirement (#1081 v129-pit151): Steal-to-sell distance MUST strictly exceed 1.0 km!
+  // `MIN_SELL_BRANCH_MILES = 0.65` (1.046 km, strictly > 1.0 km with margin);
+  // `MAX_PREFERRED_SELL_BRANCH_MILES = 1.65` (2.655 km, ideal uncut <= 5:00 showcase window).
+  const MIN_SELL_BRANCH_MILES = 0.65;
+  const MAX_PREFERRED_SELL_BRANCH_MILES = 1.65;
+
+  /**
+   * Parses exact Pay 'n' Spray distance in miles from Pause Map OCR lines/strings/obs.
+   * Supports miles (`0.68 英里` / `1.12 mi`), feet (`850 英尺` / `156 ft` -> `/ 5280`),
+   * kilometers (`1.2 公里` / `1.2 km` -> `/ 1.60934`), and meters (`950 公尺` / `950 m` -> `/ 1609.34`).
+   * Strictly ignores dollar prices (`$1,360`) and returns `null` if no distance token is present.
+   */
+  function parsePayNSprayDistanceMiles(ocrInput) {
+    if (!ocrInput) return null;
+    const rawLines = [];
+    if (Array.isArray(ocrInput)) {
+      for (let i = 0; i < ocrInput.length; i++) {
+        if (ocrInput[i]) rawLines.push(String(ocrInput[i]));
+      }
+    } else if (typeof ocrInput === "string") {
+      rawLines.push(ocrInput);
+    } else if (typeof ocrInput === "object") {
+      const fields = [ocrInput.v3LiveOCRSample, ocrInput.ocrText, ocrInput.hudText];
+      for (let i = 0; i < fields.length; i++) {
+        const v = fields[i];
+        if (!v) continue;
+        if (Array.isArray(v)) {
+          for (let j = 0; j < v.length; j++) {
+            if (v[j]) rawLines.push(String(v[j]));
+          }
+        } else {
+          rawLines.push(String(v));
+        }
+      }
+    }
+    if (rawLines.length === 0) return null;
+
+    function normDigits(s) {
+      return String(s || "")
+        .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+        .replace(/．/g, ".");
+    }
+    function parseNum(numStr, allowCommaThousands) {
+      let s = String(numStr || "").trim();
+      if (!s) return NaN;
+      if (allowCommaThousands) {
+        s = s.replace(/,/g, "");
+      } else if (s.indexOf(",") >= 0 && s.indexOf(".") < 0) {
+        // OCR comma-as-decimal artifact (e.g. `0,72 英里` -> `0.72`)
+        s = s.replace(",", ".");
+      }
+      return Number(s);
+    }
+    function scanLine(line) {
+      const s = normDigits(line).replace(/\$\s*[\d,.]+/g, " ");
+      // 1) Miles: `0.68 英里`, `1.12 mi`, `0.72 miles`, `0.8 哩`
+      let m = s.match(/(\d+(?:[.,]\d+)?)\s*(?:英里|哩)/);
+      if (!m) m = s.match(/(\d+(?:[.,]\d+)?)\s*mi(?:les?)?(?![a-z])/i);
+      if (m) {
+        const val = parseNum(m[1], false);
+        if (Number.isFinite(val) && val >= 0 && val <= 50) return val;
+      }
+      // 2) Kilometers: `1.2 公里`, `1.5 km`
+      m = s.match(/(\d+(?:[.,]\d+)?)\s*(?:公里|km)(?![a-z])/i);
+      if (m) {
+        const val = parseNum(m[1], false);
+        if (Number.isFinite(val) && val >= 0 && val <= 80) return val / 1.60934;
+      }
+      // 3) Feet: `850 英尺`, `156 ft`, `450 呎`, `300 feet`
+      m = s.match(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:英尺|英呎|呎)/);
+      if (!m) m = s.match(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:ft|feet)(?![a-z])/i);
+      if (m) {
+        const val = parseNum(m[1], true);
+        if (Number.isFinite(val) && val >= 0 && val <= 264000) return val / 5280.0;
+      }
+      // 4) Meters: `950 公尺`, `450 米`, `900 m` (excluding `mi`/`mm`/`mp`)
+      m = s.match(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:公尺|米)/);
+      if (!m) m = s.match(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*m(?![a-z])/i);
+      if (m) {
+        const val = parseNum(m[1], true);
+        if (Number.isFinite(val) && val >= 0 && val <= 80000) return val / 1609.34;
+      }
+      return null;
+    }
+
+    // Prefer non-turn-guidance lines first, fallback to any line
+    let fallbackDist = null;
+    for (let i = 0; i < rawLines.length; i++) {
+      const d = scanLine(rawLines[i]);
+      if (d !== null) {
+        const isTurnHint = /左轉|右轉|迴轉/.test(rawLines[i]);
+        if (!isTurnHint) return d;
+        if (fallbackDist === null) fallbackDist = d;
+      }
+    }
+    return fallbackDist;
+  }
+
   function inspectPayNSprayMapCardOcr(obs) {
     const empty = {
       hasCard: false,
@@ -2511,6 +2609,9 @@
       abortOwnCar: false,
       abortUnsellable: false,
       confirmedStolenSedan: false,
+      distMiles: null,
+      tooClose: false,
+      preferredRange: false,
     };
     if (!obs || typeof obs !== "object") return empty;
     const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
@@ -2559,6 +2660,9 @@
         abortOwnCar: false,
         abortUnsellable: false,
         confirmedStolenSedan: false,
+        distMiles: null,
+        tooClose: false,
+        preferredRange: false,
       };
     }
 
@@ -2613,6 +2717,9 @@
     const missingSellValOnFullDetailCard = Boolean(!hasSellVal && compact.indexOf("提供載具維修") >= 0 && lines.length >= 6);
     const abortUnsellable = Boolean(!abortOwnCar && (unsellableText || missingSellValOnFullDetailCard));
     const confirmedStolenSedan = Boolean(hasSellVal && hasRegFee && !abortOwnCar && !abortUnsellable);
+    const distMiles = parsePayNSprayDistanceMiles(lines);
+    const tooClose = Boolean(distMiles !== null && distMiles < MIN_SELL_BRANCH_MILES);
+    const preferredRange = Boolean(distMiles !== null && distMiles >= MIN_SELL_BRANCH_MILES && distMiles <= MAX_PREFERRED_SELL_BRANCH_MILES);
     return {
       hasCard: true,
       hasInterest: hasInterest,
@@ -2622,6 +2729,9 @@
       abortOwnCar: abortOwnCar,
       abortUnsellable: abortUnsellable,
       confirmedStolenSedan: confirmedStolenSedan,
+      distMiles: distMiles,
+      tooClose: tooClose,
+      preferredRange: preferredRange,
     };
   }
 
@@ -2814,6 +2924,9 @@
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
     readPersonalCarMinimap: readPersonalCarMinimap,
     inspectEgoVehicleClass: inspectEgoVehicleClass,
+    MIN_SELL_BRANCH_MILES: MIN_SELL_BRANCH_MILES,
+    MAX_PREFERRED_SELL_BRANCH_MILES: MAX_PREFERRED_SELL_BRANCH_MILES,
+    parsePayNSprayDistanceMiles: parsePayNSprayDistanceMiles,
     inspectPayNSprayMapCardOcr: inspectPayNSprayMapCardOcr,
     readMinimapGeoShield: readMinimapGeoShield,
     canBrakeForward: canBrakeForward,

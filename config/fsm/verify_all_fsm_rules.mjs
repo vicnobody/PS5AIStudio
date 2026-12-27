@@ -15798,6 +15798,161 @@ test("Pit Stop 150 (#1076 v128-pit150 — 3/3 Mid-Modal Hand-off & Red SUV Zero-
   assert.ok(redRes && redRes.ownCarProtected === true, `Red SUV must return ownCarProtected=true, got ${JSON.stringify(redRes)}`);
 });
 
+test("Pit Stop 151 (#1081 v129-pit151 — 1/4 parsePayNSprayDistanceMiles OCR Parser): accurately parses miles (英里/mi), feet (英尺/ft -> /5280), km (公里/km -> /1.60934), meters (公尺/m), ignores $ prices, and marks tooClose (<0.65 mi = 1.046 km) cleanly!", () => {
+  const host = createHost({ matcher: () => 0.0 });
+  const C = host.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.MIN_SELL_BRANCH_MILES, 0.65);
+  assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["給點顏色噴漆店 - 市中心", "0.20 英里", "出售價值 $2,100"]) - 0.20) < 1e-4);
+  assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["0.68 英里"]) - 0.68) < 1e-4);
+  assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["1.12 mi"]) - 1.12) < 1e-4);
+  assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["850 英尺"]) - (850 / 5280)) < 1e-4);
+  assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["156 ft"]) - (156 / 5280)) < 1e-4);
+  assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["1.2 公里"]) - (1.2 / 1.60934)) < 1e-3);
+  assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["1.5 km"]) - (1.5 / 1.60934)) < 1e-3);
+  assert.equal(C.parsePayNSprayDistanceMiles(["給點顏色噴漆店", "出售價值 $1,360", "註冊費 $4,750"]), null);
+
+  const nearCard = C.inspectPayNSprayMapCardOcr({ v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "0.48 英里", "出售價值 $2,100", "註冊費 $2,500"] });
+  assert.equal(nearCard.tooClose, true);
+  assert.equal(nearCard.preferredRange, false);
+  const okCard = C.inspectPayNSprayMapCardOcr({ v3LiveOCRSample: ["給點顏色噴漆店 - 歐申維尤", "0.72 英里", "出售價值 $2,100", "註冊費 $2,500"] });
+  assert.equal(okCard.tooClose, false);
+  assert.equal(okCard.preferredRange, true);
+  assert.equal(okCard.confirmedStolenSedan, true);
+});
+
+test("Pit Stop 151 (#1081 v129-pit151 — 2/4 Skip <0.65 mi Branches Without Rejection & Lock 0.72 mi Branch): skips 0.20 英里, 0.48 英里, and 450 英尺 (ZERO rejected count!) and immediately locks 0.72 英里 (1.16 km) + 出售價值 $2,100 + 註冊費 $2,500 (0 K6 masks)!", () => {
+  const mockAtlasDist = function* () {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
+    return { ok: true, reason: "expanded", stepsUsed: 3 };
+  };
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.globalThis.navigate_menu_atlas = mockAtlasDist;
+  h.sandbox.registerSkill("navigate_menu_atlas", mockAtlasDist);
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: false, mapCardOcrWaitSec: 0.25, atlasGapSec: 0.1 });
+
+  const branches = [
+    ["給點顏色噴漆店 - 市中心", "450 英尺", "對威皮低調強者有興趣", "出售價值 $2,100", "註冊費 $2,500"],
+    ["給點顏色噴漆店 - 索爾頓", "0.20 英里", "對威皮低調強者有興趣", "出售價值 $2,100", "註冊費 $2,500"],
+    ["給點顏色噴漆店 - 巴爾塞羅", "0.48 英里", "對威皮低調強者有興趣", "出售價值 $2,100", "註冊費 $2,500"],
+    ["給點顏色噴漆店 - 歐申維尤", "0.72 英里", "對威皮低調強者有興趣", "出售價值 $2,100", "註冊費 $2,500"],
+  ];
+  let idx = 0, prevDown = false, sawCross = false, wpRes = null;
+  for (let i = 0; i < 160; i++) {
+    const step = h.tick(makeObs({
+      dt: 0.10,
+      s1: sawCross ? "in_vehicle" : "map",
+      minimapGpsConf: sawCross ? 0.90 : 0.0,
+      v3LiveOCRSample: sawCross ? [] : branches[Math.min(idx, branches.length - 1)],
+    }));
+    if (step.done) { wpRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((step.action && step.action.buttons) || []);
+    const isDown = btns.includes("dpad_down");
+    if (isDown && !prevDown) idx++;
+    prevDown = isDown;
+    if (btns.includes("cross")) sawCross = true;
+  }
+  assert.equal(idx, 3, `must skip 3 tooClose branches (450ft, 0.20mi, 0.48mi) and land on index 3 (0.72mi), got ${idx}`);
+  assert.ok(wpRes && wpRes.ok === true && wpRes.branchIndex === 3 && wpRes.skippedTooCloseBranches === 3, `expected locked 0.72mi branch 3 with 3 tooClose skips, got ${JSON.stringify(wpRes)}`);
+  assert.ok(Math.abs(wpRes.distMiles - 0.72) < 1e-4, `expected distMiles=0.72, got ${wpRes.distMiles}`);
+  assert.equal(Object.keys(h.sandbox.globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ || {}).length, 0, "tooClose skips MUST NOT count toward rejected branches!");
+});
+
+test("Pit Stop 151 (#1081 v129-pit151 — 3/4 Mixed TooClose + Cooldown + >1.65 mi Fallback & 2x Genuine Rejection Bailout): (a) skips 0.20mi tooClose + 0.85mi 沒有興趣 cooldown and accepts 1.85mi interested fallback (never bails valid car!), (b) 0.20mi tooClose + 2x genuine 沒有興趣 STILL triggers abortVehicle=true!", () => {
+  const mockAtlasMix = function* () {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
+    return { ok: true, reason: "expanded", stepsUsed: 3 };
+  };
+  // (a) 0.20mi (tooClose) -> 0.85mi (沒有興趣) -> 1.85mi (interested fallback!) -> LOCKS branch 2!
+  const h1 = createHost({ matcher: () => 0.0 });
+  h1.sandbox.globalThis.navigate_menu_atlas = mockAtlasMix;
+  h1.sandbox.registerSkill("navigate_menu_atlas", mockAtlasMix);
+  h1.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: true, atlasGapSec: 0.1 });
+  const b1 = [
+    ["給點顏色噴漆店 - 市中心", "0.20 英里", "出售價值 $2,100", "註冊費 $2,500"],
+    ["給點顏色噴漆店 - 索爾頓", "0.85 英里", "對貝飛特莎夫特沒有興趣"],
+    ["給點顏色噴漆店 - 機場", "1.85 英里", "對貝飛特莎夫特有興趣", "出售價值 $2,100", "註冊費 $2,500"],
+  ];
+  let idx1 = 0, pD1 = false, cross1 = false, res1 = null;
+  for (let i = 0; i < 140; i++) {
+    const st = h1.tick(makeObs({
+      dt: 0.10, s1: cross1 ? "in_vehicle" : "map", minimapGpsConf: cross1 ? 0.90 : 0.0,
+      v3LiveOCRSample: cross1 ? [] : b1[Math.min(idx1, b1.length - 1)],
+    }));
+    if (st.done) { res1 = st.result; break; }
+    assert.equal(st.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((st.action && st.action.buttons) || []);
+    const dn = btns.includes("dpad_down");
+    if (dn && !pD1) idx1++;
+    pD1 = dn;
+    if (btns.includes("cross")) cross1 = true;
+  }
+  assert.ok(res1 && res1.ok === true && res1.branchIndex === 2 && res1.skippedTooCloseBranches === 1 && res1.skippedCooldownBranch === true, `expected branch 2 (1.85mi fallback), got ${JSON.stringify(res1)}`);
+
+  // (b) 0.20mi (interested tooClose, 0 rejections) -> 0.75mi (沒有興趣, 1 rej) -> 1.10mi (沒有興趣, 2 rej) -> abortVehicle=true!
+  const h2 = createHost({ matcher: () => 0.0 });
+  h2.sandbox.globalThis.navigate_menu_atlas = mockAtlasMix;
+  h2.sandbox.registerSkill("navigate_menu_atlas", mockAtlasMix);
+  h2.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: true, atlasGapSec: 0.1 });
+  const b2 = [
+    ["給點顏色噴漆店 - 市中心", "0.20 英里", "能提供載具維修與重新噴漆"],
+    ["給點顏色噴漆店 - 索爾頓", "0.75 英里", "對警用巡邏車沒有興趣"],
+    ["給點顏色噴漆店 - 歐申維尤", "1.10 英里", "對警用巡邏車沒有興趣"],
+  ];
+  let idx2 = 0, pD2 = false, res2 = null;
+  for (let i = 0; i < 120; i++) {
+    const st = h2.tick(makeObs({ dt: 0.10, s1: "map", v3LiveOCRSample: b2[Math.min(idx2, b2.length - 1)] }));
+    if (st.done) { res2 = st.result; break; }
+    assert.equal(st.flags.lastMaskedInputs.length, 0);
+    const dn = Array.from((st.action && st.action.buttons) || []).includes("dpad_down");
+    if (dn && !pD2) idx2++;
+    pD2 = dn;
+  }
+  assert.ok(res2 && res2.ok === false && res2.abortVehicle === true && res2.reason === "mapcard_unsellable_vehicle_abort", `2 genuine 沒有興趣 rejections after tooClose skip MUST bail unsellable car, got ${JSON.stringify(res2)}`);
+});
+
+test("Pit Stop 151 (#1081 v129-pit151 — 4/4 Unparsed-Distance Row-0 Downtown Step-Past & Red SUV Priority): (a) if Row 0 card lacks parsed distance, steps down 1x to Row 1 so downtown steals exceed 1km, (b) Red SUV (已登記) on a 0.20mi branch STILL aborts immediately with ZERO cross presses!", () => {
+  const mockAtlasU = function* () {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
+    return { ok: true, reason: "expanded", stepsUsed: 3 };
+  };
+  // (a) Row 0 unparsed distance -> steps down 1x to Row 1 and locks cleanly!
+  const hU = createHost({ matcher: () => 0.0 });
+  hU.sandbox.globalThis.navigate_menu_atlas = mockAtlasU;
+  hU.sandbox.registerSkill("navigate_menu_atlas", mockAtlasU);
+  hU.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: true, atlasGapSec: 0.1 });
+  let idxU = 0, pDU = false, crossU = false, resU = null;
+  for (let i = 0; i < 120; i++) {
+    const st = hU.tick(makeObs({
+      dt: 0.10, s1: crossU ? "in_vehicle" : "map", minimapGpsConf: crossU ? 0.90 : 0.0,
+      v3LiveOCRSample: crossU ? [] : [idxU === 0 ? "給點顏色噴漆店 - 市中心" : "給點顏色噴漆店 - 歐申維尤", "出售價值 $2,100", "註冊費 $2,500"],
+    }));
+    if (st.done) { resU = st.result; break; }
+    assert.equal(st.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((st.action && st.action.buttons) || []);
+    const dn = btns.includes("dpad_down");
+    if (dn && !pDU) idxU++;
+    pDU = dn;
+    if (btns.includes("cross")) crossU = true;
+  }
+  assert.equal(idxU, 1, "unparsed Row 0 must step down 1x past Row 0 to Row 1!");
+  assert.ok(resU && resU.ok === true && resU.branchIndex === 1 && resU.skippedUnparsedRow0 === true, `expected Row 1 lock after unparsed Row 0 skip, got ${JSON.stringify(resU)}`);
+
+  // (b) Red SUV on 0.20mi branch -> immediate abortOwnCar (NEVER scrolls past or presses cross)!
+  const hR = createHost({ matcher: () => 0.0 });
+  hR.sandbox.globalThis.navigate_menu_atlas = mockAtlasU;
+  hR.sandbox.registerSkill("navigate_menu_atlas", mockAtlasU);
+  hR.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: true, atlasGapSec: 0.1 });
+  let resR = null, crossR = false;
+  for (let i = 0; i < 60; i++) {
+    const st = hR.tick(makeObs({ dt: 0.10, s1: "map", v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "0.20 英里", "出售價值 $5,000", "已登記"] }));
+    if (st.done) { resR = st.result; break; }
+    if (Array.from((st.action && st.action.buttons) || []).includes("cross")) crossR = true;
+  }
+  assert.equal(crossR, false);
+  assert.ok(resR && resR.abortVehicle === true && resR.ownCarProtected === true, `Red SUV on 0.20mi branch MUST abort immediately, got ${JSON.stringify(resR)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

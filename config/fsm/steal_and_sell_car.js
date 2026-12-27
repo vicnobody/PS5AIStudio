@@ -1085,12 +1085,21 @@
       }
 
       // Pit Stop 90 (#865/#868) + Pit Stop 91 (#872 Stage-5.6.1 1.6Hz Map-Card OCR 0.95s Read Window!)
-      // + v108-addendum (#945 Branch-Cooldown Skip!):
-      // Hover cleanly on the Pay 'n' Spray branch row for up to `0.95s` (`pos:menu_atlas_mapcard_ocr_read`).
-      // If branch 0 says `沒有興趣` (e.g. `索爾頓` on `🕒` cooldown!) OR `obs.route.destOnCooldown === true`,
-      // DO NOT assume a stolen sedan is unsellable on the first branch! Scroll `dpad_down` once to `(branchIndex + 1) % 6`
-      // and check the NEXT open Pay 'n' Spray branch — only reject/bail the vehicle if `>= 2` branches reject it!
+      // + v108-addendum (#945 Branch-Cooldown Skip!)
+      // + v129-pit151 (#1081 Direct User Requirement — Strictly > 1.0 km / >= 0.65 mi Steal-to-Sell Distance!):
+      // Inspect Pay 'n' Spray branches (sorted nearest -> farthest, up to 6 rows):
+      //   1) If `distMiles < MIN_SELL_BRANCH_MILES (0.65 mi / 1.046 km)`: mark `tooClose` and step `dpad_down`
+      //      to the next farther branch WITHOUT counting toward `distinctRejectedBranches >= 2` vehicle abort!
+      //   2) Prefer the first interested branch (`confirmedStolenSedan` / not `noInterestBranch` / not cooldown)
+      //      with `0.65 <= distMiles <= 1.65` (and still accept `distMiles > 1.65` if no closer `>= 0.65` branch exists!).
+      //   3) If Row 0 has a loaded card whose OCR failed to parse distance (`distMiles === null`), step down 1 row
+      //      past Row 0 (without counting as rejected!) so dense downtown steals still exceed `1.0 km`!
+      //   4) Genuine `沒有興趣` / unsellable rejections STILL count toward `>= 2` vehicle abort; Red SUV & heavy trucks STILL abort immediately!
       const C_mc = globalThis.__FSM_DRIVING_CORE__;
+      const minSellBranchMiles = (c.minSellBranchMiles !== undefined && Number.isFinite(Number(c.minSellBranchMiles)))
+        ? Math.max(0.0, Number(c.minSellBranchMiles))
+        : ((C_mc && Number.isFinite(Number(C_mc.MIN_SELL_BRANCH_MILES))) ? Number(C_mc.MIN_SELL_BRANCH_MILES) : 0.65);
+      const enforceMin1Km = c.enforceMin1Km !== false;
       const isCardDecisive = (r) => Boolean(r && (r.noVehicleOnFoot || r.abortOwnCar || r.abortUnsellable || r.confirmedStolenSedan));
       const extractBranchKey = (o, idx) => {
         const arr = (o && Array.isArray(o.v3LiveOCRSample)) ? o.v3LiveOCRSample : [];
@@ -1102,13 +1111,16 @@
         globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
       }
       let activeBranchIdx = branchIndex;
-      let mapCardRes = { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false };
+      let mapCardRes = { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false, distMiles: null, tooClose: false, preferredRange: false };
       let rejectedBranches = 0;
       let skippedCooldownBranch = false;
-      for (let branchTry = 0; branchTry < 2; branchTry++) {
+      let skippedTooCloseBranches = 0;
+      let skippedUnparsedRow0 = false;
+      const maxBranchTries = 6;
+      for (let branchTry = 0; branchTry < maxBranchTries; branchTry++) {
         mapCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
           ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
-          : { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false };
+          : { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false, distMiles: null, tooClose: false, preferredRange: false };
         if (!isCardDecisive(mapCardRes) && c.skipMapCardWait !== true && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
           let mcWaitT = 0;
           const mcWindowSec = c.mapCardOcrWaitSec !== undefined ? Math.max(0.0, Number(c.mapCardOcrWaitSec)) : 0.95;
@@ -1128,9 +1140,13 @@
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = 0;
         }
+        // Immediate hard aborts (on-foot, own Red SUV, heavy unsellable commercial vehicle) ALWAYS take priority over distance!
+        if (mapCardRes.noVehicleOnFoot || mapCardRes.abortOwnCar || mapCardRes.heavyUnsellableCard) {
+          break;
+        }
         const routeBranchCooldown = Boolean(ctx.obs && ctx.obs.route && ctx.obs.route.destOnCooldown === true);
         const branchCooldownCandidate = Boolean(mapCardRes.noInterestBranch || routeBranchCooldown);
-        if (!mapCardRes.noVehicleOnFoot && !mapCardRes.abortOwnCar && !mapCardRes.heavyUnsellableCard && branchCooldownCandidate) {
+        if (branchCooldownCandidate) {
           rejectedBranches++;
           globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = (Number(globalThis.__PAYNSPRAY_REJECTED_TOTAL__) || 0) + 1;
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__[extractBranchKey(ctx.obs, activeBranchIdx)] = true;
@@ -1139,13 +1155,40 @@
             rejectedBranches = Math.max(rejectedBranches, distinctRejNow, Number(globalThis.__PAYNSPRAY_REJECTED_TOTAL__) || 0);
             break;
           }
-          if (branchTry === 0 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          if (branchTry + 1 < maxBranchTries && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
             skippedCooldownBranch = true;
             activeBranchIdx = (activeBranchIdx + 1) % 6;
             yield* atlasTap(["dpad_down"]);
             yield* atlasWait(Math.min(atlasGapSec, 0.50));
             continue;
           }
+          break;
+        }
+        // Other hard unsellable text (not noInterestBranch) -> abort immediately
+        if (mapCardRes.abortUnsellable) {
+          break;
+        }
+        // v129-pit151 (#1081 > 1.0 km Steal-to-Sell Distance Filter):
+        // NEVER count `tooClose (< 0.65 mi)` skips toward `distinctRejectedBranches`!
+        const parsedDist = (mapCardRes.distMiles !== undefined && mapCardRes.distMiles !== null && Number.isFinite(Number(mapCardRes.distMiles)))
+          ? Number(mapCardRes.distMiles)
+          : null;
+        const isTooCloseNow = Boolean(enforceMin1Km && parsedDist !== null && parsedDist < minSellBranchMiles);
+        const needSkipUnparsedRow0 = Boolean(
+          enforceMin1Km &&
+          minSellBranchMiles > 0 &&
+          parsedDist === null &&
+          mapCardRes.hasCard &&
+          activeBranchIdx === 0 &&
+          !skippedUnparsedRow0
+        );
+        if ((isTooCloseNow || needSkipUnparsedRow0) && branchTry + 1 < maxBranchTries && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          if (isTooCloseNow) skippedTooCloseBranches++;
+          if (needSkipUnparsedRow0) skippedUnparsedRow0 = true;
+          activeBranchIdx = (activeBranchIdx + 1) % 6;
+          yield* atlasTap(["dpad_down"]);
+          yield* atlasWait(Math.min(atlasGapSec, 0.50));
+          continue;
         }
         break;
       }
@@ -1242,7 +1285,10 @@
         reason: alreadyMarkedAtlas ? "paynspray_waypoint_already_set_on_map" : "paynspray_waypoint_set",
         target: c.target || "給點顏色噴漆店",
         branchIndex: activeBranchIdx,
+        distMiles: mapCardRes.distMiles !== undefined ? mapCardRes.distMiles : null,
         skippedCooldownBranch: skippedCooldownBranch,
+        skippedTooCloseBranches: skippedTooCloseBranches,
+        skippedUnparsedRow0: skippedUnparsedRow0,
         stolenSedanConfirmed: stolenSedanConfirmedAtlas,
         verifiedGps: Boolean(verifiedAtlas || hasVerifiedPurpleGpsRoute(ctx.obs, verifyConf)),
         verifiedOnMap: verifiedAtlas,
