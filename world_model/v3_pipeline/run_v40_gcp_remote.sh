@@ -39,6 +39,10 @@ ARCH_PRESET="${ARCH_PRESET:-17m}"
 EPOCHS="${EPOCHS:-16}"
 PHASE_A_EPOCHS="${PHASE_A_EPOCHS:-8}"
 PHASE_B_HUMAN_WEIGHT="${PHASE_B_HUMAN_WEIGHT:-3.5}"
+VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:-4500}"
+RISK_LR="${RISK_LR:-1.5e-3}"
+RESUME_CKPT="${RESUME_CKPT:-}"
+START_EPOCH="${START_EPOCH:-0}"
 AUTO_SHUTDOWN="${AUTO_SHUTDOWN:-1}"
 
 # Resolve `gcloud` even in non-interactive shells where Homebrew SDK isn't in PATH
@@ -236,6 +240,15 @@ EOF
       for vc in \"\${HOME}/v3_work/v31_checkpoints/vision_v31_best.pt\" $REMOTE_VISION_CKPT \"\${REMOTE_ABS}/vision_v31_best.pt\"; do
         if [[ -f \"\$vc\" ]]; then VIS_CKPT=\"\$vc\"; break; fi
       done
+      EXTRA_RESUME_ARGS=()
+      if [[ -n \"$RESUME_CKPT\" ]]; then
+        RESUME_RAW=\"$RESUME_CKPT\"
+        RESUME_ABS=\"\${RESUME_RAW/#\~/\$HOME}\"
+        EXTRA_RESUME_ARGS+=(--resume-ckpt \"\$RESUME_ABS\")
+      fi
+      if [[ \"$START_EPOCH\" != \"0\" && -n \"$START_EPOCH\" ]]; then
+        EXTRA_RESUME_ARGS+=(--start-epoch \"$START_EPOCH\")
+      fi
       python3 -u v3_pipeline/gcp_v40_step2_world_model.py \
         --arch-preset \"$ARCH_PRESET\" \
         --cache-dir \"\${BASE_125K_ABS}\" \
@@ -247,10 +260,13 @@ EOF
         --epochs \"$EPOCHS\" \
         --phase-a-epochs \"$PHASE_A_EPOCHS\" \
         --phase-b-human-weight \"$PHASE_B_HUMAN_WEIGHT\" \
+        --val-max-samples \"$VAL_MAX_SAMPLES\" \
+        --risk-lr \"$RISK_LR\" \
         --rollout-max-k 5 \
         --batch-size 32 \
         --workers 6 \
         --flow-workers 6 \
+        \${EXTRA_RESUME_ARGS[@]+\"\${EXTRA_RESUME_ARGS[@]}\"} \
         2>&1 | tee -a \"\$LOG_FILE\"
     ' </dev/null >/dev/null 2>&1 & echo \"Launched V4.0 remote training PID=\$!\""
     ;;

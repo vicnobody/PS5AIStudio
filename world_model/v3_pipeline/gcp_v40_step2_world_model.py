@@ -2890,6 +2890,160 @@ def _gcs_sync_file(local_path: str, gcs_target: str) -> None:
         subprocess.run(["gsutil", "-q", "cp", local_path, gcs_target], check=False)
 
 
+def _evenly_sample_indices(arr: np.ndarray, k: int) -> List[int]:
+    if k <= 0 or len(arr) == 0:
+        return []
+    if len(arr) <= k:
+        return [int(x) for x in arr.tolist()]
+    pos = np.linspace(0, len(arr) - 1, k, dtype=int)
+    return [int(arr[p]) for p in pos]
+
+
+def _balanced_shard_sample(
+    ds_positions: np.ndarray,
+    shard_ids: np.ndarray,
+    k: int,
+    keep_all_small_shard_limit: int = 0,
+) -> List[int]:
+    """Deterministically sample up to `k` dataset positions balanced across shards (`base_125k` & `shard_232k`)."""
+    if k <= 0 or len(ds_positions) == 0:
+        return []
+    if len(ds_positions) <= k:
+        return [int(x) for x in ds_positions.tolist()]
+    uniq_s = sorted(np.unique(shard_ids).tolist())
+    if len(uniq_s) == 1:
+        return _evenly_sample_indices(ds_positions, k)
+
+    by_s = {s: ds_positions[shard_ids == s] for s in uniq_s}
+    chosen: List[int] = []
+    rem = k
+    remaining_shards: List[int] = []
+    # Preserve small shards completely when below `keep_all_small_shard_limit` (e.g., all 53 base_125k crashes!)
+    for s in uniq_s:
+        if keep_all_small_shard_limit > 0 and len(by_s[s]) <= min(keep_all_small_shard_limit, rem):
+            chosen.extend([int(x) for x in by_s[s].tolist()])
+            rem -= len(by_s[s])
+        else:
+            remaining_shards.append(s)
+
+    if rem > 0 and remaining_shards:
+        # Allocate equal share per remaining shard first, then redistribute unused slots
+        quotas = {s: rem // len(remaining_shards) for s in remaining_shards}
+        for s in remaining_shards[: rem % len(remaining_shards)]:
+            quotas[s] += 1
+        leftover = 0
+        for s in remaining_shards:
+            avail = len(by_s[s])
+            if avail < quotas[s]:
+                leftover += quotas[s] - avail
+                quotas[s] = avail
+        if leftover > 0:
+            for s in remaining_shards:
+                room = len(by_s[s]) - quotas[s]
+                if room > 0:
+                    add = min(room, leftover)
+                    quotas[s] += add
+                    leftover -= add
+        for s in remaining_shards:
+            chosen.extend(_evenly_sample_indices(by_s[s], quotas[s]))
+
+    return chosen[:k]
+
+
+def build_v40_stratified_val_indices(
+    ds_va: V40WorldModelDataset,
+    val_max_samples: int = 4500,
+) -> Tuple[List[int], Dict[str, Any]]:
+    """
+    357K-Scale Stratified Deterministic Validation Sampler (`#1271` / `#1273`):
+      - Fixes legacy 125K `build_deterministic_val_indices` overflow (which put 4,768 crash+btn frames
+        into 3,500 slots -> 0% normal driving negatives!).
+      - Strictly caps special buckets (`crash + btn + flow_yaw + zero_anchor <= 49%` of budget) so
+        **normal non-crash driving negatives ALWAYS constitute >= 51%** (e.g. at N=4,500:
+        `750` crash + `750` btn + `400` flow_yaw + `300` zero_anchor + `2,300` normal driving!),
+        balanced across BOTH `base_125k` and `shard_232k`!
+    """
+    n_tot = len(ds_va)
+    budget = min(max(1, int(val_max_samples)), n_tot)
+    v_idx = np.asarray(ds_va.valid_idx, dtype=np.int64)
+    offsets = ds_va.frames.offsets
+    shard_of_pos = np.array([bisect.bisect_right(offsets, int(gi)) - 1 for gi in v_idx], dtype=np.int32)
+
+    is_crash = (ds_va.has_risk_lbl[v_idx] == 1) & ((ds_va.risk05[v_idx] > 0) | (ds_va.risk_soft[v_idx] >= 0.45))
+    is_btn = (ds_va.has_buttons[v_idx] == 1) & (ds_va.policy_weight[v_idx] > 0.05) & (ds_va.act16[v_idx, 6:16].max(axis=1) > 0.5)
+    is_yaw = ds_va.has_flow_yaw[v_idx] == 1
+    is_zero = ds_va.ego_speed_zero_anchor[v_idx] == 1
+    is_normal_neg = (~is_crash) & (ds_va.risk05[v_idx] == 0) & (ds_va.risk_soft[v_idx] < 0.35)
+
+    # Target quotas for N=4500: 750 crash (16.7%), 750 btn (16.7%), 400 yaw (8.9%), 300 zero (6.7%) -> 2200 (48.9%)
+    # Leaves >= 2,300 (51.1%) strictly for normal non-crash driving negatives!
+    max_special = int(math.floor(budget * 0.49))
+    q_crash = min(max_special, int(round(budget * (750.0 / 4500.0))))
+    q_btn = min(max(0, max_special - q_crash), int(round(budget * (750.0 / 4500.0))))
+    q_yaw = min(max(0, max_special - q_crash - q_btn), int(round(budget * (400.0 / 4500.0))))
+    q_zero = min(max(0, max_special - q_crash - q_btn - q_yaw), int(round(budget * (300.0 / 4500.0))))
+
+    selected: List[int] = []
+    sel_set: set = set()
+
+    def _add_bucket(mask: np.ndarray, quota: int, keep_small: int = 0) -> int:
+        if quota <= 0:
+            return 0
+        cand_pos = np.where(mask)[0]
+        if sel_set:
+            cand_pos = np.array([p for p in cand_pos.tolist() if p not in sel_set], dtype=np.int64)
+        if len(cand_pos) == 0:
+            return 0
+        picked = _balanced_shard_sample(cand_pos, shard_of_pos[cand_pos], quota, keep_all_small_shard_limit=keep_small)
+        for p in picked:
+            if p not in sel_set:
+                sel_set.add(p)
+                selected.append(int(p))
+        return len(picked)
+
+    n_crash = _add_bucket(is_crash, q_crash, keep_small=150)
+    n_btn = _add_bucket(is_btn, q_btn, keep_small=300)
+    n_yaw = _add_bucket(is_yaw, q_yaw, keep_small=0)
+    n_zero = _add_bucket(is_zero, q_zero, keep_small=0)
+
+    # Fill ALL remaining budget with normal non-crash driving negatives (balanced across shards!)
+    rem_norm = max(0, budget - len(selected))
+    n_norm = _add_bucket(is_normal_neg, rem_norm, keep_small=0)
+
+    # Fallback fill if normal pool was smaller than remaining budget (only on tiny synthetic shards)
+    if len(selected) < budget:
+        rem_all = np.array([p for p in range(n_tot) if p not in sel_set], dtype=np.int64)
+        extra = _balanced_shard_sample(rem_all, shard_of_pos[rem_all], budget - len(selected))
+        for p in extra:
+            if p not in sel_set:
+                sel_set.add(p)
+                selected.append(int(p))
+
+    selected.sort()
+    sel_arr = np.asarray(selected, dtype=np.int64)
+    sel_gi = v_idx[sel_arr]
+    tot_normal_in_sel = int(((ds_va.risk05[sel_gi] == 0) & (ds_va.risk_soft[sel_gi] < 0.35)).sum())
+    tot_crash_in_sel = int(((ds_va.has_risk_lbl[sel_gi] == 1) & ((ds_va.risk05[sel_gi] > 0) | (ds_va.risk_soft[sel_gi] >= 0.45))).sum())
+    tot_yaw_in_sel = int((ds_va.has_flow_yaw[sel_gi] == 1).sum())
+    tot_zero_in_sel = int((ds_va.ego_speed_zero_anchor[sel_gi] == 1).sum())
+    shard_counts = {int(s): int((shard_of_pos[sel_arr] == s).sum()) for s in sorted(np.unique(shard_of_pos[sel_arr]).tolist())}
+    stats = {
+        "total": len(selected),
+        "crash_bucket": n_crash,
+        "btn_bucket": n_btn,
+        "yaw_bucket": n_yaw,
+        "zero_bucket": n_zero,
+        "normal_bucket": n_norm,
+        "total_crash_pos": tot_crash_in_sel,
+        "total_normal_neg": tot_normal_in_sel,
+        "normal_neg_frac": round(float(tot_normal_in_sel) / max(1, len(selected)), 4),
+        "total_flow_yaw": tot_yaw_in_sel,
+        "total_zero_anchor": tot_zero_in_sel,
+        "shard_counts": shard_counts,
+    }
+    return selected, stats
+
+
 def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     os.makedirs(args.out_dir, exist_ok=True)
 
@@ -2970,7 +3124,13 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         print(json.dumps(ge, indent=2))
         return {"gate_e": ge}
 
-    va_indices = build_deterministic_val_indices(ds_va, val_max_samples=args.val_max_samples)
+    va_indices, va_stats = build_v40_stratified_val_indices(ds_va, val_max_samples=args.val_max_samples)
+    print(
+        f"[V4.0 Val Stratified] N={va_stats['total']:,} | crash={va_stats['total_crash_pos']} btn_b={va_stats['btn_bucket']} "
+        f"flow_yaw={va_stats['total_flow_yaw']} zero_anc={va_stats['total_zero_anchor']} "
+        f"normal_neg={va_stats['total_normal_neg']} ({va_stats['normal_neg_frac']*100:.1f}%) | shards={va_stats['shard_counts']}",
+        flush=True,
+    )
     ds_va_sub = torch.utils.data.Subset(ds_va, va_indices)
     btn_pw = ds_tr.compute_btn_pos_weight().to(device)
 
@@ -3001,45 +3161,135 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     phase_a_epochs = max(0, min(int(args.phase_a_epochs), int(args.epochs)))
     phase_b_epochs = max(0, int(args.epochs) - phase_a_epochs)
     freeze_act_flow_b = not bool(getattr(args, "unfreeze_action_flow_in_phase_b", False))
+    risk_lr = float(getattr(args, "risk_lr", 1.5e-3))
 
-    def _build_optimizer(cur_phase: str, n_phase_eps: int):
-        split_info = model.set_training_phase(cur_phase, freeze_action_flow_in_phase_b=freeze_act_flow_b)
+    def _build_optimizer(cur_phase_arg: str, n_phase_eps: int):
+        split_info = model.set_training_phase(cur_phase_arg, freeze_action_flow_in_phase_b=freeze_act_flow_b)
         risk_ps = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("phys_risk_net.")]
         other_ps = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("phys_risk_net.")]
         groups = []
         if other_ps:
-            groups.append({"params": other_ps, "weight_decay": 2.0e-2})
+            groups.append({"params": other_ps, "lr": args.lr, "weight_decay": 2.0e-2})
         if risk_ps:
-            groups.append({"params": risk_ps, "weight_decay": 5.0e-3})
+            # Dedicated higher LR for tiny 1,800-param 11D PhysRisk MLP so 24x flow losses cannot starve it!
+            groups.append({"params": risk_ps, "lr": risk_lr, "weight_decay": 5.0e-3})
         optimizer = torch.optim.AdamW(groups, lr=args.lr)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, n_phase_eps), eta_min=1.5e-5)
         return optimizer, scheduler, split_info
 
-    cur_phase = "A" if phase_a_epochs > 0 else "B"
-    if cur_phase == "B":
-        sampler.set_human_weight(args.phase_b_human_weight)
-    opt, sched, ph_info = _build_optimizer(cur_phase, phase_a_epochs if cur_phase == "A" else max(1, phase_b_epochs))
+    phase_a_ckpt_path = os.path.join(args.out_dir, f"{args.save_prefix}_phase_a_physrisk_best.pt")
+    best_ckpt_path = os.path.join(args.out_dir, f"{args.save_prefix}_best.pt")
+    last_ckpt_path = os.path.join(args.out_dir, f"{args.save_prefix}_last.pt")
+    hist_path = os.path.join(args.out_dir, "stage2_v40_history.json")
+
+    best_phase_a_score = -1e9
+    best_phase_a_state: Optional[Dict[str, torch.Tensor]] = None
+    best_overall_score = -1e9
+    history: List[Dict[str, Any]] = []
+    frozen_phase_b_ref: Dict[str, torch.Tensor] = {}
+    global_step = 0
+    critic_step = 0
+    critic_warmup_active = max(1, int(args.critic_warmup_steps))
+
+    resume_ckpt = str(getattr(args, "resume_ckpt", "") or "").strip()
+    req_start_ep = int(getattr(args, "start_epoch", 0) or 0)
+    start_ep = 1
+    resumed_critics = False
+
+    if resume_ckpt and os.path.isfile(resume_ckpt):
+        ck_r = torch.load(resume_ckpt, map_location=device, weights_only=False)
+        sd_r = ck_r.get("model") or ck_r.get("model_state_dict") or ck_r
+        model.load_state_dict(sd_r, strict=True)
+        ck_ep = int(ck_r.get("epoch", 0))
+        start_ep = req_start_ep if req_start_ep > 0 else max(1, ck_ep + 1)
+        cur_phase = "A" if start_ep <= phase_a_epochs else "B"
+        if cur_phase == "B":
+            sampler.set_human_weight(args.phase_b_human_weight)
+        opt, sched, ph_info = _build_optimizer(cur_phase, phase_a_epochs if cur_phase == "A" else max(1, phase_b_epochs))
+        if cur_phase == "B":
+            frozen_phase_b_ref = _snapshot_frozen_phase_a_params(model, freeze_action_flow=freeze_act_flow_b)
+
+        # Restore critics & optimizer state if present (wm_v40_last.pt), else warm-ramp fresh critics cleanly!
+        if "d_idm" in ck_r and "d_real" in ck_r:
+            d_idm.load_state_dict(ck_r["d_idm"], strict=True)
+            d_idm_ema.load_state_dict(ck_r.get("d_idm_ema", ck_r["d_idm"]), strict=True)
+            d_real.load_state_dict(ck_r["d_real"], strict=True)
+            if "opt_idm" in ck_r:
+                opt_idm.load_state_dict(ck_r["opt_idm"])
+            if "opt_d_real" in ck_r:
+                opt_d_real.load_state_dict(ck_r["opt_d_real"])
+            resumed_critics = True
+
+        # Only restore main optimizer if staying in same phase and param-group counts match
+        if "opt" in ck_r and ck_r.get("phase") == cur_phase:
+            try:
+                opt.load_state_dict(ck_r["opt"])
+                # Honor requested risk_lr explicitly after resume
+                if len(opt.param_groups) >= 2:
+                    opt.param_groups[1]["lr"] = risk_lr
+                    opt.param_groups[1]["initial_lr"] = risk_lr
+            except Exception as exc_o:
+                print(f"[V4.0 Resume][WARN] Fresh AdamW moments (group mismatch: {exc_o})", flush=True)
+
+        # Align cosine LR schedule cleanly to `start_ep` (zero PyTorch step-order warning!)
+        completed_in_phase = (start_ep - 1) if cur_phase == "A" else max(0, start_ep - 1 - phase_a_epochs)
+        if completed_in_phase > 0:
+            for g in opt.param_groups:
+                g["initial_lr"] = g["lr"]
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+                opt,
+                T_max=max(1, phase_a_epochs if cur_phase == "A" else max(1, phase_b_epochs)),
+                eta_min=1.5e-5,
+                last_epoch=completed_in_phase,
+            )
+
+        global_step = int(ck_r.get("global_step", (start_ep - 1) * len(sampler)))
+        if resumed_critics:
+            critic_step = int(ck_r.get("critic_step", global_step))
+        else:
+            # Freshly initialized critics -> gentle 500-step ramp so random critics never shock resumed weights!
+            critic_step = 0
+            critic_warmup_active = min(critic_warmup_active, 500)
+
+        # Preserve prior history rows (< start_ep) from stage2_v40_history.json if present
+        if os.path.isfile(hist_path):
+            try:
+                with open(hist_path, "r") as hf:
+                    old_hist = json.load(hf)
+                if isinstance(old_hist, list):
+                    history = [r for r in old_hist if int(r.get("epoch", 0)) < start_ep]
+            except Exception:
+                history = []
+
+        # Seed Phase-A fallback state with resumed weights if resuming inside Phase A
+        if cur_phase == "A":
+            best_phase_a_state = copy.deepcopy(model.state_dict())
+
+        print(
+            f"[V4.0 F1 Resume] Loaded {resume_ckpt} (ckpt_ep={ck_ep}) -> resuming at Ep {start_ep}/{args.epochs} "
+            f"(Ph-{cur_phase}, critics_restored={resumed_critics}, critic_warmup={critic_warmup_active}, "
+            f"risk_lr={risk_lr:.1e}, preserved_hist={len(history)} eps)",
+            flush=True,
+        )
+    else:
+        if resume_ckpt:
+            raise FileNotFoundError(f"--resume-ckpt not found: {resume_ckpt}")
+        cur_phase = "A" if phase_a_epochs > 0 else "B"
+        if cur_phase == "B":
+            sampler.set_human_weight(args.phase_b_human_weight)
+        opt, sched, ph_info = _build_optimizer(cur_phase, phase_a_epochs if cur_phase == "A" else max(1, phase_b_epochs))
+        if cur_phase == "B":
+            frozen_phase_b_ref = _snapshot_frozen_phase_a_params(model, freeze_action_flow=freeze_act_flow_b)
 
     n_params_m = sum(p.numel() for p in model.parameters()) / 1e6
     print(
         f"[V4.0 Stage2] WorldModelV40[{args.arch_preset}] ({n_params_m:.3f}M) | shards={len(shard_descs)} total_N={ds_tr.total_n:,} "
         f"| human_tr={sampler.n_human:,} | PhaseA=1..{phase_a_epochs} PhaseB={phase_a_epochs+1}..{args.epochs} "
-        f"| PhB_human_w={args.phase_b_human_weight}x | quotas={sampler.get_quotas()}",
+        f"| start_ep={start_ep} | lr={args.lr:.1e} risk_lr={risk_lr:.1e} | PhB_human_w={args.phase_b_human_weight}x | quotas={sampler.get_quotas()}",
         flush=True,
     )
 
-    best_phase_a_score = -1e9
-    best_phase_a_state: Optional[Dict[str, torch.Tensor]] = None
-    phase_a_ckpt_path = os.path.join(args.out_dir, f"{args.save_prefix}_phase_a_physrisk_best.pt")
-
-    best_overall_score = -1e9
-    best_ckpt_path = os.path.join(args.out_dir, f"{args.save_prefix}_best.pt")
-    hist_path = os.path.join(args.out_dir, "stage2_v40_history.json")
-    history: List[Dict[str, Any]] = []
-    frozen_phase_b_ref: Dict[str, torch.Tensor] = {}
-    global_step = 0
-
-    for ep in range(1, args.epochs + 1):
+    for ep in range(start_ep, args.epochs + 1):
         t0 = time.time()
         target_phase = "A" if ep <= phase_a_epochs else "B"
         if target_phase == "B" and cur_phase == "A":
@@ -3080,8 +3330,10 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         t_ep_loop = time.time()
         for step_i, batch in enumerate(dl_tr, start=1):
             global_step += 1
+            if cur_phase == "A":
+                critic_step += 1
             b = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
-            adv_scale = min(1.0, float(global_step) / float(max(1, args.critic_warmup_steps))) if cur_phase == "A" else 0.0
+            adv_scale = min(1.0, float(critic_step) / float(max(1, critic_warmup_active))) if cur_phase == "A" else 0.0
 
             opt.zero_grad(set_to_none=True)
             loss, lg, c_pay = compute_v40_wm_loss(
@@ -3103,8 +3355,19 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             )
             assert torch.isfinite(loss), f"Non-finite training loss at ep={ep} phase={cur_phase}: {loss.item()}"
             loss.backward()
-            trainable_ps = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
-            torch.nn.utils.clip_grad_norm_(trainable_ps, 1.5)
+            # Separate gradient clipping for tiny 1,800-param `phys_risk_net` so 24x flow grads NEVER starve it!
+            other_grad_ps = [
+                p for n, p in model.named_parameters()
+                if p.requires_grad and p.grad is not None and not n.startswith("phys_risk_net.")
+            ]
+            risk_grad_ps = [
+                p for n, p in model.named_parameters()
+                if p.requires_grad and p.grad is not None and n.startswith("phys_risk_net.")
+            ]
+            if other_grad_ps:
+                torch.nn.utils.clip_grad_norm_(other_grad_ps, 1.5)
+            if risk_grad_ps:
+                torch.nn.utils.clip_grad_norm_(risk_grad_ps, 1.5)
             opt.step()
             tr_logs.append(lg)
 
@@ -3440,9 +3703,11 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
 
+        saved_new_phase_a = False
         if cur_phase == "A" and phys_score >= best_phase_a_score:
             best_phase_a_score = phys_score
             best_phase_a_state = copy.deepcopy(model.state_dict())
+            saved_new_phase_a = True
             torch.save(
                 {
                     "arch": "WorldModelV40_CausalFlow_ActionChunk",
@@ -3450,6 +3715,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                     "arch_config": model.get_arch_config(),
                     "variant": "v40_phase_a",
                     "epoch": ep,
+                    "phase": cur_phase,
                     "phys_score": phys_score,
                     "model": best_phase_a_state,
                     "model_state_dict": best_phase_a_state,
@@ -3459,9 +3725,11 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             )
 
         active_sel_score = overall_score if cur_phase == "B" else phys_score
+        saved_new_best = False
         if active_sel_score >= best_overall_score:
             best_overall_score = active_sel_score
             sd_now = model.state_dict()
+            saved_new_best = True
             torch.save(
                 {
                     "arch": "WorldModelV40_CausalFlow_ActionChunk",
@@ -3484,13 +3752,41 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                 best_ckpt_path,
             )
 
+        # Always save full resumable `wm_v40_last.pt` (model + critics + optimizers + step counters) each epoch!
+        sd_last = model.state_dict()
+        torch.save(
+            {
+                "arch": "WorldModelV40_CausalFlow_ActionChunk",
+                "arch_preset": model.arch_preset,
+                "arch_config": model.get_arch_config(),
+                "variant": "v40_last",
+                "epoch": ep,
+                "phase": cur_phase,
+                "global_step": global_step,
+                "critic_step": critic_step,
+                "score": overall_score,
+                "phys_score": phys_score,
+                "model": sd_last,
+                "model_state_dict": sd_last,
+                "opt": opt.state_dict(),
+                "d_idm": d_idm.state_dict(),
+                "d_idm_ema": d_idm_ema.state_dict(),
+                "d_real": d_real.state_dict(),
+                "opt_idm": opt_idm.state_dict(),
+                "opt_d_real": opt_d_real.state_dict(),
+                "val_metrics": row,
+            },
+            last_ckpt_path,
+        )
+
         with open(hist_path, "w") as f:
             json.dump(history, f, indent=2)
         if args.gcs_dir:
             _gcs_sync_file(hist_path, args.gcs_dir.rstrip("/") + "/stage2_v40_history.json")
-            if os.path.isfile(best_ckpt_path) and active_sel_score >= best_overall_score:
+            _gcs_sync_file(last_ckpt_path, args.gcs_dir.rstrip("/") + "/" + os.path.basename(last_ckpt_path))
+            if saved_new_best and os.path.isfile(best_ckpt_path):
                 _gcs_sync_file(best_ckpt_path, args.gcs_dir.rstrip("/") + "/" + os.path.basename(best_ckpt_path))
-            if cur_phase == "A" and os.path.isfile(phase_a_ckpt_path) and phys_score >= best_phase_a_score:
+            if saved_new_phase_a and os.path.isfile(phase_a_ckpt_path):
                 _gcs_sync_file(phase_a_ckpt_path, args.gcs_dir.rstrip("/") + "/" + os.path.basename(phase_a_ckpt_path))
 
     # =========================================================================
@@ -3778,8 +4074,10 @@ def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
             bundle_dir="",
             gcs_dir="",
             ckpt="",
+            resume_ckpt="",
+            start_epoch=0,
             eval_gate_e_only=False,
-            epochs=3,
+            epochs=2,
             phase_a_epochs=2,
             rollout_max_k=5,
             cf_batch_size=2,
@@ -3788,24 +4086,41 @@ def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
             unfreeze_action_flow_in_phase_b=False,
             gate_e_clips=6,
             samples_per_epoch=8,
-            val_max_samples=8,
+            val_max_samples=16,
             batch_size=4,
             extract_batch_size=32,
             lr=4.0e-4,
+            risk_lr=1.5e-3,
             tier2_risk_w=4.0,
             workers=0,
             flow_workers=1,
             use_mps=False,
             allow_untrained_vision=True,
         )
-        res = run_training(ns)
+        # Part 1: Run Phase A Ep 1..2 -> saves wm_v40_last.pt + wm_v40_best.pt!
+        res_ph_a = run_training(ns)
+        last_pt = os.path.join(out_dir, "wm_v40_last.pt")
+        assert os.path.isfile(last_pt), "wm_v40_last.pt was not saved!"
+
+        # Part 2: F1 Resume from wm_v40_last.pt -> Phase B Ep 3 (preserving Ep 1..2 history & 0.0 frozen drift!)
+        ns_res = copy.deepcopy(ns)
+        ns_res.epochs = 3
+        ns_res.resume_ckpt = last_pt
+        ns_res.start_epoch = 3
+        res = run_training(ns_res)
         elapsed = round(time.time() - t_start, 2)
 
-        # Explicitly verify drop_frame_mask boundary masking on rollout targets!
+        # Explicitly verify drop_frame_mask boundary masking AND 357K-scale stratified val cap (>=45% normal neg!)
         s_descs, _ = prepare_shard_descriptors(
             [base_shard, extra_shard], "", torch.device("cpu"), extract_batch_size=32, flow_workers=1, allow_synthetic_vision_fallback=True
         )
         ds_chk = V40WorldModelDataset(s_descs, split=0)
+        ds_va_chk = V40WorldModelDataset(s_descs, split=1)
+        _, va_st = build_v40_stratified_val_indices(ds_va_chk, val_max_samples=16)
+        assert va_st["normal_neg_frac"] >= 0.45, f"Stratified val normal_neg_frac too low: {va_st}"
+        assert va_st["total_flow_yaw"] > 0, f"Stratified val starved flow_yaw: {va_st}"
+        assert va_st["total_zero_anchor"] > 0, f"Stratified val starved zero_anchor: {va_st}"
+
         # Anchor i=22 has drop_frame_mask[24]==1 -> steps s=0 (22->23) valid, s=1..4 (23->24..) MUST be 0.0!
         pos_22 = ds_chk.valid_idx.index(22)
         item_22 = ds_chk[pos_22]
@@ -3813,10 +4128,12 @@ def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
         assert float(item_22["roll_valid"][1:].sum().item()) == 0.0, f"LEAK across drop_frame_mask! roll_valid={item_22['roll_valid']}"
 
         hist = res["history"]
-        assert len(hist) == 3
+        assert len(hist) == 3, f"Expected preserved 3-epoch history after F1 resume, got {len(hist)}"
+        assert [h["epoch"] for h in hist] == [1, 2, 3]
         assert [h["phase"] for h in hist] == ["A", "A", "B"]
         assert hist[0]["rollout_k"] == 2 or hist[0]["rollout_k"] == 1
         assert hist[1]["rollout_k"] == 5, f"Expected full K=5 rollout on Ep 2, got {hist[1]['rollout_k']}"
+        assert hist[1]["val_flow_yaw_mae"] > 0.0, f"Expected non-zero val_flow_yaw_mae, got {hist[1]['val_flow_yaw_mae']}"
         assert hist[2]["frozen_phase_a_drift"] == 0.0, "Frozen Phase-A physics drifted in Phase B!"
         assert hist[2]["human_sampler_weight"] == 3.5
         assert hist[2]["quotas"]["human_masterclass"] >= hist[0]["quotas"]["human_masterclass"]
@@ -3852,6 +4169,9 @@ def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
             "phase_a_human_quota": hist[0]["quotas"]["human_masterclass"],
             "phase_b_human_quota_3p5x": hist[2]["quotas"]["human_masterclass"],
             "phase_b_frozen_phys_drift": hist[2]["frozen_phase_a_drift"],
+            "f1_resume_verified": True,
+            "stratified_val_stats": va_st,
+            "ep2_val_flow_yaw_mae": hist[1]["val_flow_yaw_mae"],
             "drop_frame_rollout_boundary_masked": True,
             "ep2_d_idm_loss": hist[1]["train_d_idm_loss"],
             "ep2_d_real_loss": hist[1]["train_d_real_loss"],
@@ -3884,6 +4204,8 @@ def main() -> None:
     ap.add_argument("--bundle-dir", default="")
     ap.add_argument("--gcs-dir", default="")
     ap.add_argument("--ckpt", default="", help="Checkpoint path for --eval-gate-e-only")
+    ap.add_argument("--resume-ckpt", default="", help="F1 Resume checkpoint path (wm_v40_last.pt / wm_v40_best.pt)")
+    ap.add_argument("--start-epoch", type=int, default=0, help="Explicit resume epoch (0=auto ckpt['epoch']+1)")
     ap.add_argument("--eval-gate-e-only", action="store_true", help="Run standalone Gate E +10f dream + 3-col MP4 + surprise eval")
     ap.add_argument("--epochs", type=int, default=16)
     ap.add_argument("--phase-a-epochs", type=int, default=8)
@@ -3894,10 +4216,11 @@ def main() -> None:
     ap.add_argument("--unfreeze-action-flow-in-phase-b", action="store_true")
     ap.add_argument("--gate-e-clips", type=int, default=48)
     ap.add_argument("--samples-per-epoch", type=int, default=56000)
-    ap.add_argument("--val-max-samples", type=int, default=3500)
+    ap.add_argument("--val-max-samples", type=int, default=4500)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--extract-batch-size", type=int, default=96)
     ap.add_argument("--lr", type=float, default=3.0e-4)
+    ap.add_argument("--risk-lr", type=float, default=1.5e-3, help="Dedicated LR for 1,800-param 11D phys_risk_net MLP")
     ap.add_argument("--tier2-risk-w", type=float, default=4.0)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--flow-workers", type=int, default=6)
