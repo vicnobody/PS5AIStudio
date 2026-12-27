@@ -290,6 +290,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func night_minimapDarkThemeWaterAndShoreDetection() throws {
         try runSkipping { try WorldModelV40Tests().testNighttimeDarkThemeMinimapWaterAndShoreDetection() }
     }
+    @Test func vfd_vehicleFrameDepthProjectionAllAnglesAndFSMSerialization() throws {
+        try runSkipping { try WorldModelV40Tests().testVehicleFrameDepthProjectionAllAnglesAndFSMSerialization() }
+    }
 }
 
 @_cdecl("ps5_run_all_tests")
@@ -327,6 +330,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("WorldModelV40Tests.testMetalJPEGEncoderDirectPixelBufferBenchmark", { try WorldModelV40Tests().testMetalJPEGEncoderDirectPixelBufferBenchmark() }),
         ("WorldModelV40Tests.testGPUFeatureRegistryPersistenceAndFSMCtxGpu", { try WorldModelV40Tests().testGPUFeatureRegistryPersistenceAndFSMCtxGpu() }),
         ("WorldModelV40Tests.testNighttimeDarkThemeMinimapWaterAndShoreDetection", { try WorldModelV40Tests().testNighttimeDarkThemeMinimapWaterAndShoreDetection() }),
+        ("WorldModelV40Tests.testVehicleFrameDepthProjectionAllAnglesAndFSMSerialization", { try WorldModelV40Tests().testVehicleFrameDepthProjectionAllAnglesAndFSMSerialization() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
     var passed = 0

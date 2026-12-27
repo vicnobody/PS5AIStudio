@@ -1028,4 +1028,125 @@ final class WorldModelV40Tests: XCTestCase {
         XCTAssertEqual(navPause.minimapGeo.landConf, 0.0, accuracy: 1e-6)
         XCTAssertEqual(navPause.minimapGeo.waterAhead, 0.0, accuracy: 1e-6)
     }
+
+    // MARK: - 12. First-Principles Vehicle-Frame Depth & Corridor Coordinate Projection (#1419)
+
+    func testVehicleFrameDepthProjectionAllAnglesAndFSMSerialization() throws {
+        // Camera scene: clear everywhere EXCEPT a solid wall/pillar at camera right bin 7 (u ≈ 0.80, +24° right of center)
+        let camDepth9 = [0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.85, 0.12, 0.15]
+        let camRoad9  = [0.20, 0.30, 0.60, 0.80, 0.85, 0.80, 0.60, 0.05, 0.05]
+        let camPole9  = [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.15, 0.92, 0.80]
+        let camLCR    = [0.90, 0.90, 0.18]
+        let camUpper  = [0.90, 0.90, 0.20]
+
+        // 1) θ = 0°: EXACT identity with camera frame!
+        let p0 = WorldModelV3Pipeline.projectToVehicleFrame(
+            arrowDetected: true, arrowHeadingDeg: 0.0, arrowConfidence: 0.95,
+            corridorDepth9: camDepth9, corridorRoad9: camRoad9, poleProx9: camPole9,
+            depthClearanceLCR: camLCR, upperHoodLCR: camUpper, pillarCenterProx: 0.05
+        )
+        XCTAssertTrue(p0.carHeadingDepthValid)
+        XCTAssertTrue(p0.cameraFriendlyForward)
+        XCTAssertEqual(p0.carHeadingDepthTrust, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(p0.carNoseNormX, 0.5, accuracy: 1e-6)
+        XCTAssertFalse(p0.arrowFacingCamera)
+        XCTAssertEqual(p0.carBinVisible9, Array(repeating: true, count: 9))
+        for k in 0..<9 {
+            XCTAssertEqual(p0.carDepth9[k], camDepth9[k], accuracy: 1e-6)
+            XCTAssertEqual(p0.carRoad9[k], camRoad9[k], accuracy: 1e-6)
+            XCTAssertEqual(p0.carPoleProx9[k], camPole9[k], accuracy: 1e-6)
+        }
+        XCTAssertEqual(p0.carClearanceLCR, camLCR)
+        XCTAssertEqual(p0.carUpperClearC, 0.90, accuracy: 1e-6)
+        XCTAssertEqual(p0.carPillarCenterProx, 0.05, accuracy: 1e-6)
+
+        // 2) θ = +24° (car nose pointing RIGHT toward camera bin 7):
+        //    Rightward obstacle MUST rotate directly into car center bin 4, right-outer bins 6..8 MUST be out-of-FOV!
+        let pRight = WorldModelV3Pipeline.projectToVehicleFrame(
+            arrowDetected: true, arrowHeadingDeg: 24.0, arrowConfidence: 0.92,
+            corridorDepth9: camDepth9, corridorRoad9: camRoad9, poleProx9: camPole9,
+            depthClearanceLCR: camLCR, upperHoodLCR: camUpper, pillarCenterProx: 0.05
+        )
+        XCTAssertTrue(pRight.carHeadingDepthValid)
+        XCTAssertFalse(pRight.cameraFriendlyForward) // |24°| > 22°
+        XCTAssertEqual(pRight.carHeadingDepthTrust, 0.90, accuracy: 1e-4) // (42 - 24)/20 = 0.90
+        XCTAssertEqual(pRight.carNoseNormX, 0.8064, accuracy: 0.01)
+        XCTAssertTrue(pRight.carBinVisible9[4])
+        XCTAssertLessThan(pRight.carDepth9[4], 0.18, "Camera right-bin-7 wall must rotate into car center bin 4!")
+        XCTAssertGreaterThan(pRight.carPoleProx9[4], 0.75, "Camera right-bin-7 pole must rotate into car center bin 4!")
+        XCTAssertGreaterThan(pRight.carPillarCenterProx, 0.75)
+        XCTAssertLessThan(pRight.carUpperClearC, 0.30)
+        XCTAssertFalse(pRight.carBinVisible9[7], "Far right car bin (+47.5°) must be marked out-of-FOV")
+        XCTAssertFalse(pRight.carBinVisible9[8], "Far right car bin (+54.2°) must be marked out-of-FOV")
+
+        // 3) θ = -24° (car nose pointing LEFT toward camera bin 1):
+        //    Mirror wall at camera bin 1 moves into car center bin 4, far-left bins 0..1 marked out-of-FOV!
+        let camDepthLeftWall = [0.15, 0.12, 0.85, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90]
+        let pLeft = WorldModelV3Pipeline.projectToVehicleFrame(
+            arrowDetected: true, arrowHeadingDeg: -24.0, arrowConfidence: 0.92,
+            corridorDepth9: camDepthLeftWall, corridorRoad9: camRoad9, poleProx9: camPole9,
+            depthClearanceLCR: [0.18, 0.90, 0.90], upperHoodLCR: [0.20, 0.90, 0.90], pillarCenterProx: 0.05
+        )
+        XCTAssertTrue(pLeft.carHeadingDepthValid)
+        XCTAssertEqual(pLeft.carHeadingDepthTrust, 0.90, accuracy: 1e-4)
+        XCTAssertEqual(pLeft.carNoseNormX, 0.1936, accuracy: 0.01)
+        XCTAssertTrue(pLeft.carBinVisible9[4])
+        XCTAssertLessThan(pLeft.carDepth9[4], 0.18, "Camera left-bin-1 wall must rotate into car center bin 4!")
+        XCTAssertFalse(pLeft.carBinVisible9[0])
+        XCTAssertFalse(pLeft.carBinVisible9[1])
+
+        // 4) θ = +90° and θ = 180° (facing camera): MUST invalidate depth cleanly with 0 back-projection aliasing!
+        let p90 = WorldModelV3Pipeline.projectToVehicleFrame(
+            arrowDetected: true, arrowHeadingDeg: 90.0, arrowConfidence: 0.95,
+            corridorDepth9: camDepth9, corridorRoad9: camRoad9, poleProx9: camPole9,
+            depthClearanceLCR: camLCR, upperHoodLCR: camUpper, pillarCenterProx: 0.85
+        )
+        XCTAssertFalse(p90.carHeadingDepthValid)
+        XCTAssertEqual(p90.carHeadingDepthTrust, 0.0, accuracy: 1e-6)
+        XCTAssertFalse(p90.carBinVisible9[4])
+        XCTAssertEqual(p90.carPillarCenterProx, 0.0, accuracy: 1e-6)
+
+        let p180 = WorldModelV3Pipeline.projectToVehicleFrame(
+            arrowDetected: true, arrowHeadingDeg: 180.0, arrowConfidence: 0.95,
+            corridorDepth9: camDepth9, corridorRoad9: camRoad9, poleProx9: camPole9,
+            depthClearanceLCR: camLCR, upperHoodLCR: camUpper, pillarCenterProx: 0.85
+        )
+        XCTAssertTrue(p180.arrowFacingCamera)
+        XCTAssertFalse(p180.carHeadingDepthValid)
+        XCTAssertEqual(p180.carHeadingDepthTrust, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(p180.carBinVisible9, Array(repeating: false, count: 9), "180° facing-camera MUST NEVER back-project via tan(180)=0!")
+
+        // 5) Verify MinimalFSMHost JS `ctx.obs` receives all 14 vehicle-frame depth fields cleanly!
+        let jsProbe = """
+        registerSkill("vfd_probe", function*(ctx) {
+            while (true) {
+                const o = ctx.obs;
+                const ok =
+                    o.arrowDetected === true &&
+                    Math.abs(o.arrowHeadingDeg - 24.0) < 0.01 &&
+                    o.cameraFriendlyForward === false &&
+                    o.carHeadingDepthValid === true &&
+                    Math.abs(o.carHeadingDepthTrust - 0.90) < 0.01 &&
+                    o.carDepth9.length === 9 &&
+                    o.carRoad9.length === 9 &&
+                    o.carPoleProx9.length === 9 &&
+                    o.carBinVisible9.length === 9 &&
+                    o.carBinVisible9[4] === true &&
+                    o.carBinVisible9[8] === false &&
+                    o.carDepth9[4] < 0.18 &&
+                    o.carClearanceLCR.length === 3 &&
+                    o.carPillarCenterProx > 0.75;
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], tag: ok ? "VFD_OK" : "VFD_BAD" };
+            }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: "", matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [jsProbe], entrySkill: "vfd_probe").get()
+        let obs = MinimalObs(
+            s1: "in_vehicle", motion: 3.0, zDelta: 0.05, dt: 0.016, engineRunning: true,
+            vehicleFrameDepth: pRight, mlAct: MinimalAction(), rawFrame: nil
+        )
+        XCTAssertEqual(host.step(obs: obs).action.tag, "VFD_OK")
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(pRight.toDictionary()))
+    }
 }

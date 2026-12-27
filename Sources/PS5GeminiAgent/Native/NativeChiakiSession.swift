@@ -2262,6 +2262,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         traffic: cachedOut.s1.traffic,
                         route: cachedOut.s1.route,
                         minimapGeo: cachedOut.s1.minimapGeo,
+                        vehicleFrameDepth: cachedOut.s1.vehicleFrameDepth,
                         audio: audioEventAnalyzer.currentSnapshot(nowTs: nowTs),
                         gpuFeatures: (isAIRunning && continuousEventROIEnabled) ? gpuFeatureRegistry.evaluateAll(frame: pbNow, matcher: minimalFSM.matcher, nowTs: nowTs) : [:],
                         v3LiveOCRSample: ocrSampleForObs,

@@ -1148,6 +1148,86 @@ public struct V3HorizonVisualGyro: Sendable {
 }
 
 /// Complete S1 perception snapshot from `VisionV2_2_ConvNeXtFemto.mlmodelc` (288x512 RGB FP16 on M4 ANE).
+/// First-principles Vehicle-Frame Depth & Corridor projection (`#1419/#1421`):
+/// Transforms camera-space 9-bin depth/road/pole corridors and 3-zone clearances into the vehicle's actual nose
+/// heading frame (`minimapNav.arrowHeadingDeg`, camera-up `0°`, `+` = right, `-` = left) using chase-cam pinhole
+/// projection (`HFOV = 72°`, `tan(36°) ≈ 0.72654`). Explicitly invalidates out-of-FOV bins (`carBinVisible9[k] = false`)
+/// and drops `carHeadingDepthTrust` to `0.0` when `|θ| > 42°` so side/facing-camera views never trigger phantom braking.
+public struct V3VehicleFrameDepthSnapshot: Codable, Equatable, Sendable {
+    public let arrowDetected: Bool
+    public let arrowHeadingDeg: Double
+    public let arrowConfidence: Double
+    public let arrowFacingCamera: Bool
+    public let cameraFriendlyForward: Bool
+    public let carHeadingDepthValid: Bool
+    public let carHeadingDepthTrust: Double
+    public let carNoseNormX: Double
+    public let carDepth9: [Double]
+    public let carRoad9: [Double]
+    public let carPoleProx9: [Double]
+    public let carBinVisible9: [Bool]
+    public let carClearanceLCR: [Double]
+    public let carUpperClearC: Double
+    public let carPillarCenterProx: Double
+
+    public init(
+        arrowDetected: Bool = false,
+        arrowHeadingDeg: Double = 0.0,
+        arrowConfidence: Double = 0.0,
+        arrowFacingCamera: Bool = false,
+        cameraFriendlyForward: Bool = false,
+        carHeadingDepthValid: Bool = true,
+        carHeadingDepthTrust: Double = 1.0,
+        carNoseNormX: Double = 0.5,
+        carDepth9: [Double] = Array(repeating: 0.85, count: 9),
+        carRoad9: [Double] = Array(repeating: 0.5, count: 9),
+        carPoleProx9: [Double] = Array(repeating: 0.0, count: 9),
+        carBinVisible9: [Bool] = Array(repeating: true, count: 9),
+        carClearanceLCR: [Double] = [0.85, 0.85, 0.85],
+        carUpperClearC: Double = 0.85,
+        carPillarCenterProx: Double = 0.0
+    ) {
+        self.arrowDetected = arrowDetected
+        self.arrowHeadingDeg = arrowHeadingDeg.isFinite ? max(-180.0, min(180.0, arrowHeadingDeg)) : 0.0
+        self.arrowConfidence = arrowConfidence.isFinite ? max(0.0, min(1.0, arrowConfidence)) : 0.0
+        self.arrowFacingCamera = arrowFacingCamera
+        self.cameraFriendlyForward = cameraFriendlyForward
+        self.carHeadingDepthValid = carHeadingDepthValid
+        self.carHeadingDepthTrust = carHeadingDepthTrust.isFinite ? max(0.0, min(1.0, carHeadingDepthTrust)) : 0.0
+        self.carNoseNormX = carNoseNormX.isFinite ? max(-2.0, min(3.0, carNoseNormX)) : 0.5
+        self.carDepth9 = (carDepth9.count == 9 ? carDepth9 : Array(repeating: 0.85, count: 9)).map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5 }
+        self.carRoad9 = (carRoad9.count == 9 ? carRoad9 : Array(repeating: 0.5, count: 9)).map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0 }
+        self.carPoleProx9 = (carPoleProx9.count == 9 ? carPoleProx9 : Array(repeating: 0.0, count: 9)).map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0 }
+        self.carBinVisible9 = carBinVisible9.count == 9 ? carBinVisible9 : Array(repeating: true, count: 9)
+        self.carClearanceLCR = (carClearanceLCR.count == 3 ? carClearanceLCR : [0.85, 0.85, 0.85]).map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5 }
+        self.carUpperClearC = carUpperClearC.isFinite ? max(0.0, min(1.0, carUpperClearC)) : 0.5
+        self.carPillarCenterProx = carPillarCenterProx.isFinite ? max(0.0, min(1.0, carPillarCenterProx)) : 0.0
+    }
+
+    public func toDictionary() -> [String: Any] {
+        let r3: (Double) -> Double = { $0.isFinite ? ($0 * 1000.0).rounded() / 1000.0 : 0.0 }
+        return [
+            "arrowDetected": arrowDetected,
+            "arrowHeadingDeg": (arrowHeadingDeg * 10.0).rounded() / 10.0,
+            "arrowConfidence": r3(arrowConfidence),
+            "arrowFacingCamera": arrowFacingCamera,
+            "cameraFriendlyForward": cameraFriendlyForward,
+            "carHeadingDepthValid": carHeadingDepthValid,
+            "carHeadingDepthTrust": r3(carHeadingDepthTrust),
+            "carNoseNormX": r3(carNoseNormX),
+            "carDepth9": carDepth9.map(r3),
+            "carRoad9": carRoad9.map(r3),
+            "carPoleProx9": carPoleProx9.map(r3),
+            "carBinVisible9": carBinVisible9,
+            "carClearanceLCR": carClearanceLCR.map(r3),
+            "carUpperClearC": r3(carUpperClearC),
+            "carPillarCenterProx": r3(carPillarCenterProx)
+        ]
+    }
+
+    public static let empty = V3VehicleFrameDepthSnapshot()
+}
+
 public struct V3S1Perception: Codable, Equatable, Sendable {
     public static let semClassNames8: [String] = [
         "Other", "Sky", "Road", "Vehicle", "Wall/Bldg", "Vegetation", "Water", "Person"
@@ -1223,6 +1303,7 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
     public let isDuplicateFrame: Bool
     public let visionMs: Double
     public let preprocessGpuMs: Double
+    public let vehicleFrameDepth: V3VehicleFrameDepthSnapshot
 
     public var isWanted: Bool { stateProbs13.count > 6 && stateProbs13[6] >= 0.50 }
     public var isLowHP: Bool { stateProbs13.count > 7 && stateProbs13[7] >= 0.50 }
@@ -1268,7 +1349,8 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         motionEma: Double,
         isDuplicateFrame: Bool,
         visionMs: Double,
-        preprocessGpuMs: Double = 0.0
+        preprocessGpuMs: Double = 0.0,
+        vehicleFrameDepth: V3VehicleFrameDepthSnapshot = .empty
     ) {
         self.state = state
         self.stateProbs13 = stateProbs13
@@ -1315,6 +1397,7 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         self.isDuplicateFrame = isDuplicateFrame
         self.visionMs = visionMs
         self.preprocessGpuMs = preprocessGpuMs.isFinite ? max(0.0, preprocessGpuMs) : 0.0
+        self.vehicleFrameDepth = vehicleFrameDepth
     }
 
     public static let empty = V3S1Perception(
@@ -4890,6 +4973,22 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "traffic": out.s1.traffic.toDictionary(),
             "route": out.s1.route.toDictionary(),
             "minimapGeo": out.s1.minimapGeo.toDictionary(),
+            "vehicleFrameDepth": out.s1.vehicleFrameDepth.toDictionary(),
+            "arrowDetected": out.s1.vehicleFrameDepth.arrowDetected,
+            "arrowHeadingDeg": (out.s1.vehicleFrameDepth.arrowHeadingDeg * 10.0).rounded() / 10.0,
+            "arrowConfidence": (out.s1.vehicleFrameDepth.arrowConfidence * 1000.0).rounded() / 1000.0,
+            "arrowFacingCamera": out.s1.vehicleFrameDepth.arrowFacingCamera,
+            "cameraFriendlyForward": out.s1.vehicleFrameDepth.cameraFriendlyForward,
+            "carHeadingDepthValid": out.s1.vehicleFrameDepth.carHeadingDepthValid,
+            "carHeadingDepthTrust": (out.s1.vehicleFrameDepth.carHeadingDepthTrust * 1000.0).rounded() / 1000.0,
+            "carNoseNormX": (out.s1.vehicleFrameDepth.carNoseNormX * 1000.0).rounded() / 1000.0,
+            "carDepth9": out.s1.vehicleFrameDepth.carDepth9.map { ($0 * 1000.0).rounded() / 1000.0 },
+            "carRoad9": out.s1.vehicleFrameDepth.carRoad9.map { ($0 * 1000.0).rounded() / 1000.0 },
+            "carPoleProx9": out.s1.vehicleFrameDepth.carPoleProx9.map { ($0 * 1000.0).rounded() / 1000.0 },
+            "carBinVisible9": out.s1.vehicleFrameDepth.carBinVisible9,
+            "carClearanceLCR": out.s1.vehicleFrameDepth.carClearanceLCR.map { ($0 * 1000.0).rounded() / 1000.0 },
+            "carUpperClearC": (out.s1.vehicleFrameDepth.carUpperClearC * 1000.0).rounded() / 1000.0,
+            "carPillarCenterProx": (out.s1.vehicleFrameDepth.carPillarCenterProx * 1000.0).rounded() / 1000.0,
             "roadCenterX": out.s1.roadCenterX,
             "roadFrac": out.s1.roadFrac,
             "vehFrac": out.s1.vehFrac,
@@ -6047,6 +6146,19 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             )
         }
 
+        let vehicleFrameDepth = Self.projectToVehicleFrame(
+            arrowDetected: minimapNav.arrowDetected,
+            arrowHeadingDeg: minimapNav.arrowHeadingDeg,
+            arrowConfidence: minimapNav.arrowConfidence,
+            corridorDepth9: corridorDepth9,
+            corridorRoad9: corridorRoad9,
+            poleProx9: poleProx9,
+            depthClearanceLCR: [clearL, clearC, clearR],
+            upperHoodLCR: [uClearL, uClearC, uClearR],
+            pillarCenterProx: pillarCenterProx,
+            depthArr: depthArr
+        )
+
         return V3S1Perception(
             state: judgedState,
             stateProbs13: emaProbs,
@@ -6088,7 +6200,231 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             motionEma: motionEma,
             isDuplicateFrame: isDup,
             visionMs: visionMs,
-            preprocessGpuMs: preprocessGpuMs
+            preprocessGpuMs: preprocessGpuMs,
+            vehicleFrameDepth: vehicleFrameDepth
+        )
+    }
+
+    /// Chase-cam horizontal FOV (`72°` -> half-FOV `36°`, `tan(36°) ≈ 0.7265425`).
+    public static let chaseCamHalfFovDeg: Double = 36.0
+    public static let chaseCamTanHalfFov: Double = tan(36.0 * Double.pi / 180.0)
+
+    /// Exact camera-bin azimuth offsets (`atan((u_j - 0.5) * 2 * tan(36°))`) for camera 9-bin centers `u_j = 0.10 + 0.10 * j`:
+    /// guarantees exact identity at `θ = 0°` (`u_k == u_j`) and exact center-ray pinhole projection `u_4 = 0.5 + tan(θ)/(2*tan(36°))`!
+    private static let vehicleBinPhiDeg9: [Double] = (0..<9).map { k in
+        let u = 0.10 + 0.10 * Double(k)
+        return atan((u - 0.5) * 2.0 * tan(36.0 * Double.pi / 180.0)) * 180.0 / Double.pi
+    }
+
+    /// Projects camera-frame 9-bin corridors and 3-zone clearances into the vehicle's actual nose heading frame
+    /// (`arrowHeadingDeg`: camera-up `0°`, `+` = right of screen center, `-` = left of screen center, `|θ| > 115°` = facing camera).
+    public static func projectToVehicleFrame(
+        arrowDetected: Bool,
+        arrowHeadingDeg: Double,
+        arrowConfidence: Double,
+        corridorDepth9: [Double],
+        corridorRoad9: [Double],
+        poleProx9: [Double],
+        depthClearanceLCR: [Double],
+        upperHoodLCR: [Double],
+        pillarCenterProx: Double,
+        depthArr: MLMultiArray? = nil
+    ) -> V3VehicleFrameDepthSnapshot {
+        let safeCamDepth9: [Double] = (corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
+        }
+        let safeCamRoad9: [Double] = (corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5
+        }
+        let safeCamPole9: [Double] = (poleProx9.count == 9 ? poleProx9 : Array(repeating: 0.0, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
+        }
+        let safeClearLCR: [Double] = (depthClearanceLCR.count == 3 ? depthClearanceLCR : [0.85, 0.85, 0.85]).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
+        }
+        let safeUpperLCR: [Double] = (upperHoodLCR.count == 3 ? upperHoodLCR : [0.85, 0.85, 0.85]).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
+        }
+        let safePillarC = pillarCenterProx.isFinite ? max(0.0, min(1.0, pillarCenterProx)) : 0.0
+
+        let cleanConf = arrowConfidence.isFinite ? max(0.0, min(1.0, arrowConfidence)) : 0.0
+        let cleanHeading = arrowHeadingDeg.isFinite ? Self.wrapDegrees180(arrowHeadingDeg) : 0.0
+        let trustedArrow = arrowDetected && cleanConf >= 0.40
+        let thetaEff = trustedArrow ? cleanHeading : 0.0
+        let absTheta = abs(thetaEff)
+        let facingCamera = trustedArrow && absTheta > 115.0
+        let friendlyForward = trustedArrow && absTheta <= 22.0
+
+        // Smooth trust ramp: 1.0 for |θ| <= 22°, linear 1.0 -> 0.0 over 22°..42°, 0.0 for |θ| > 42°
+        let trust: Double
+        if absTheta <= 22.0 {
+            trust = 1.0
+        } else if absTheta >= 42.0 {
+            trust = 0.0
+        } else {
+            trust = (42.0 - absTheta) / 20.0
+        }
+        let depthValid = trust >= 0.35
+
+        let tanHalf = Self.chaseCamTanHalfFov
+        let halfFov = Self.chaseCamHalfFovDeg
+        let noseNormX: Double = {
+            if absTheta < 80.0 {
+                let raw = 0.5 + tan(thetaEff * Double.pi / 180.0) / (2.0 * tanHalf)
+                return raw.isFinite ? max(-2.0, min(3.0, raw)) : 0.5
+            }
+            return thetaEff >= 0.0 ? 3.0 : -2.0
+        }()
+
+        // Exact zero-heading fast path (bit-exact identity with camera frame!)
+        if !trustedArrow || absTheta < 0.25 {
+            return V3VehicleFrameDepthSnapshot(
+                arrowDetected: arrowDetected,
+                arrowHeadingDeg: cleanHeading,
+                arrowConfidence: cleanConf,
+                arrowFacingCamera: facingCamera,
+                cameraFriendlyForward: friendlyForward,
+                carHeadingDepthValid: true,
+                carHeadingDepthTrust: 1.0,
+                carNoseNormX: 0.5,
+                carDepth9: safeCamDepth9,
+                carRoad9: safeCamRoad9,
+                carPoleProx9: safeCamPole9,
+                carBinVisible9: Array(repeating: true, count: 9),
+                carClearanceLCR: safeClearLCR,
+                carUpperClearC: safeUpperLCR[1],
+                carPillarCenterProx: safePillarC
+            )
+        }
+
+        @inline(__always)
+        func sampleLinear9(_ arr: [Double], u: Double, xMin: Double, xMax: Double) -> Double {
+            let binW = (xMax - xMin) / 9.0
+            let firstCenter = xMin + 0.5 * binW
+            let pos = max(0.0, min(8.0, (u - firstCenter) / binW))
+            let lo = Int(floor(pos))
+            let hi = min(8, lo + 1)
+            let frac = pos - Double(lo)
+            let v = arr[lo] * (1.0 - frac) + arr[hi] * frac
+            return v.isFinite ? max(0.0, min(1.0, v)) : 0.5
+        }
+
+        var carDepth9 = Array(repeating: 0.5, count: 9)
+        var carRoad9 = Array(repeating: 0.0, count: 9)
+        var carPole9 = Array(repeating: 0.0, count: 9)
+        var carVis9 = Array(repeating: false, count: 9)
+
+        for k in 0..<9 {
+            let alpha = Self.wrapDegrees180(thetaEff + Self.vehicleBinPhiDeg9[k])
+            // Strict front-hemisphere & FOV check (`abs(alpha) <= halfFov` prevents `tan(180°)=0` back-projection aliasing!)
+            if abs(alpha) <= halfFov {
+                let u = max(0.0, min(1.0, 0.5 + tan(alpha * Double.pi / 180.0) / (2.0 * tanHalf)))
+                carDepth9[k] = sampleLinear9(safeCamDepth9, u: u, xMin: 0.05, xMax: 0.95)
+                carRoad9[k] = sampleLinear9(safeCamRoad9, u: u, xMin: 0.05, xMax: 0.95)
+                carPole9[k] = sampleLinear9(safeCamPole9, u: u, xMin: 0.10, xMax: 0.90)
+                carVis9[k] = true
+            }
+        }
+
+        var carClearLCR: [Double] = [0.5, 0.5, 0.5]
+        var carUpperC: Double = 0.5
+        var carPillarC: Double = 0.0
+
+        if depthValid {
+            if let dArr = depthArr, dArr.dataType == .float16, dArr.shape.count >= 2 {
+                let rank = dArr.shape.count
+                let dh = dArr.shape[rank - 2].intValue
+                let dw = dArr.shape[rank - 1].intValue
+                if dh >= 16, dw >= 32 {
+                    let sH = dArr.strides[rank - 2].intValue
+                    let sW = dArr.strides[rank - 1].intValue
+                    let dPtr = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+                    @inline(__always)
+                    func sampleDepthZone(u0: Double, u1: Double, yFrac0: Double, yFrac1: Double) -> Double? {
+                        let cu0 = max(0.0, min(1.0, u0))
+                        let cu1 = max(0.0, min(1.0, u1))
+                        guard cu1 - cu0 >= 0.04 else { return nil }
+                        let ix0 = max(0, min(dw - 1, Int(cu0 * Double(dw))))
+                        let ix1 = max(ix0 + 1, min(dw, Int(cu1 * Double(dw))))
+                        let iy0 = max(0, min(dh - 1, Int(yFrac0 * Double(dh))))
+                        let iy1 = max(iy0 + 1, min(dh, Int(yFrac1 * Double(dh))))
+                        var hist = [Int](repeating: 0, count: 256)
+                        var cnt = 0
+                        var y = iy0
+                        while y < iy1 {
+                            let row = y * sH
+                            var x = ix0
+                            while x < ix1 {
+                                let raw = Float(dPtr[row + x * sW])
+                                let c = raw.isFinite ? (raw < 0 ? 0 : (raw > 1 ? 1 : raw)) : 0
+                                hist[min(255, Int(c * 255.0 + 0.5))] &+= 1
+                                cnt &+= 1
+                                x &+= 2
+                            }
+                            y &+= 2
+                        }
+                        guard cnt >= 4 else { return nil }
+                        let target = min(cnt - 1, (cnt * 85) / 100)
+                        var acc = 0
+                        for b in 0..<256 {
+                            acc &+= hist[b]
+                            if acc > target {
+                                return max(0.0, min(1.0, 1.0 - Double(b) / 255.0))
+                            }
+                        }
+                        return 0.5
+                    }
+                    let uN = noseNormX
+                    let cL = sampleDepthZone(u0: uN - 0.45, u1: uN - 0.17, yFrac0: 0.35, yFrac1: 0.80)
+                    let cC = sampleDepthZone(u0: uN - 0.17, u1: uN + 0.17, yFrac0: 0.35, yFrac1: 0.80)
+                    let cR = sampleDepthZone(u0: uN + 0.17, u1: uN + 0.45, yFrac0: 0.35, yFrac1: 0.80)
+                    let uC = sampleDepthZone(u0: uN - 0.17, u1: uN + 0.17, yFrac0: 0.30, yFrac1: 0.55)
+                    carClearLCR = [cL ?? 0.5, cC ?? 0.5, cR ?? 0.5]
+                    carUpperC = uC ?? 0.5
+                }
+            } else {
+                func meanVisible(_ range: ClosedRange<Int>) -> Double {
+                    var sum = 0.0, cnt = 0
+                    for idx in range where carVis9[idx] { sum += carDepth9[idx]; cnt += 1 }
+                    return cnt > 0 ? (sum / Double(cnt)) : 0.5
+                }
+                let cC: Double = {
+                    var sum = 0.0, w = 0.0
+                    if carVis9[4] { sum += carDepth9[4] * 2.0; w += 2.0 }
+                    if carVis9[3] { sum += carDepth9[3]; w += 1.0 }
+                    if carVis9[5] { sum += carDepth9[5]; w += 1.0 }
+                    return w > 0 ? (sum / w) : 0.5
+                }()
+                carClearLCR = [meanVisible(0...2), cC, meanVisible(6...8)]
+                let posU = max(0.0, min(2.0, (noseNormX - 0.20) / 0.30))
+                let loU = Int(floor(posU))
+                let hiU = min(2, loU + 1)
+                let fU = posU - Double(loU)
+                carUpperC = max(0.0, min(1.0, safeUpperLCR[loU] * (1.0 - fU) + safeUpperLCR[hiU] * fU))
+            }
+
+            let p4 = carVis9[4] ? carPole9[4] : 0.0
+            let p3 = carVis9[3] ? carPole9[3] * 0.85 : 0.0
+            let p5 = carVis9[5] ? carPole9[5] * 0.85 : 0.0
+            carPillarC = max(p4, max(p3, p5))
+        }
+
+        return V3VehicleFrameDepthSnapshot(
+            arrowDetected: arrowDetected,
+            arrowHeadingDeg: cleanHeading,
+            arrowConfidence: cleanConf,
+            arrowFacingCamera: facingCamera,
+            cameraFriendlyForward: friendlyForward,
+            carHeadingDepthValid: depthValid,
+            carHeadingDepthTrust: trust,
+            carNoseNormX: noseNormX,
+            carDepth9: carDepth9,
+            carRoad9: carRoad9,
+            carPoleProx9: carPole9,
+            carBinVisible9: carVis9,
+            carClearanceLCR: carClearLCR,
+            carUpperClearC: carUpperC,
+            carPillarCenterProx: carPillarC
         )
     }
 

@@ -67,6 +67,7 @@ public struct MinimalObs {
     public let traffic: V3TrafficSnapshot
     public let route: V3RouteSnapshot
     public let minimapGeo: V3MinimapGeoSnapshot
+    public let vehicleFrameDepth: V3VehicleFrameDepthSnapshot
     public let audio: V3AudioSnapshot
     public let gpuFeatures: [String: Double]
     public let v3LiveOCRSample: [String]
@@ -133,6 +134,7 @@ public struct MinimalObs {
         traffic: V3TrafficSnapshot = .empty,
         route: V3RouteSnapshot = .empty,
         minimapGeo: V3MinimapGeoSnapshot = .empty,
+        vehicleFrameDepth: V3VehicleFrameDepthSnapshot = .empty,
         audio: V3AudioSnapshot = .empty,
         gpuFeatures: [String: Double] = [:],
         v3LiveOCRSample: [String] = [],
@@ -223,6 +225,7 @@ public struct MinimalObs {
         self.traffic = traffic
         self.route = route
         self.minimapGeo = minimapGeo
+        self.vehicleFrameDepth = vehicleFrameDepth
         self.audio = audio
         var cleanGpuFeats: [String: Double] = [:]
         for (k, v) in gpuFeatures where !k.isEmpty {
@@ -891,6 +894,21 @@ public final class V3MinimalFSMHost {
             "traffic": obs.traffic.toDictionary(),
             "route": obs.route.toDictionary(),
             "minimapGeo": obs.minimapGeo.toDictionary(),
+            "arrowDetected": obs.vehicleFrameDepth.arrowDetected,
+            "arrowHeadingDeg": safeFinite(obs.vehicleFrameDepth.arrowHeadingDeg),
+            "arrowConfidence": max(0.0, min(1.0, safeFinite(obs.vehicleFrameDepth.arrowConfidence))),
+            "arrowFacingCamera": obs.vehicleFrameDepth.arrowFacingCamera,
+            "cameraFriendlyForward": obs.vehicleFrameDepth.cameraFriendlyForward,
+            "carHeadingDepthValid": obs.vehicleFrameDepth.carHeadingDepthValid,
+            "carHeadingDepthTrust": max(0.0, min(1.0, safeFinite(obs.vehicleFrameDepth.carHeadingDepthTrust))),
+            "carNoseNormX": safeFinite(obs.vehicleFrameDepth.carNoseNormX),
+            "carDepth9": obs.vehicleFrameDepth.carDepth9.map { max(0.0, min(1.0, safeFinite($0))) },
+            "carRoad9": obs.vehicleFrameDepth.carRoad9.map { max(0.0, min(1.0, safeFinite($0))) },
+            "carPoleProx9": obs.vehicleFrameDepth.carPoleProx9.map { max(0.0, min(1.0, safeFinite($0))) },
+            "carBinVisible9": obs.vehicleFrameDepth.carBinVisible9,
+            "carClearanceLCR": obs.vehicleFrameDepth.carClearanceLCR.map { max(0.0, min(1.0, safeFinite($0))) },
+            "carUpperClearC": max(0.0, min(1.0, safeFinite(obs.vehicleFrameDepth.carUpperClearC))),
+            "carPillarCenterProx": max(0.0, min(1.0, safeFinite(obs.vehicleFrameDepth.carPillarCenterProx))),
             "audio": obs.audio.toDictionary(),
             "gpuFeatures": obs.gpuFeatures,
             "v3LiveOCRSample": obs.v3LiveOCRSample,
