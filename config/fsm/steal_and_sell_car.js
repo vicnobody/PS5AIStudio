@@ -46,8 +46,16 @@
     return safeDt;
   }
 
+  function isFalseMenuLiveDriveMission(obs, shopOcr) {
+    const C_fm = globalThis.__FSM_DRIVING_CORE__;
+    return Boolean(
+      C_fm && typeof C_fm.isFalseMenuInLiveDriving === "function" &&
+      C_fm.isFalseMenuInLiveDriving(obs, shopOcr)
+    );
+  }
+
   function isAlreadyInVehicle(obs) {
-    return Boolean(obs && obs.s1 === "in_vehicle");
+    return Boolean(obs && (obs.s1 === "in_vehicle" || isFalseMenuLiveDriveMission(obs)));
   }
 
   // Pit Stop 19 (#531): Real Native 60Hz Mint-Cyan GPS check.
@@ -167,7 +175,12 @@
         sawStrongShopMenu = true;
         return true;
       }
-      if (ctx.obs.s1 === "menu") return true;
+      if (ctx.obs.s1 === "menu") {
+        if (C_sell && typeof C_sell.isFalseMenuInLiveDriving === "function" && C_sell.isFalseMenuInLiveDriving(ctx.obs, ocrNow)) {
+          return false;
+        }
+        return true;
+      }
       if (allowShopOverlay && ocrNow && ocrNow.shopOpen) return true;
       return false;
     }
@@ -252,6 +265,20 @@
         sold: false,
         confirms: 0,
         elapsed: elapsed + escOwn,
+      };
+    }
+
+    // v132-pit157 (#1107 E156 c03 116s false s1="menu" loop fix):
+    // If VisionV31 misclassified a dark live driving interior as `s1 === "menu"` far from Pay 'n' Spray,
+    // abort IMMEDIATELY on tick 0 with 0 circle presses and 0 `sell_menu_wait` so driving resumes!
+    if (C_sell && typeof C_sell.isFalseMenuInLiveDriving === "function" && C_sell.isFalseMenuInLiveDriving(ctx.obs, readShopOcrSell(ctx.obs))) {
+      return {
+        ok: false,
+        reason: "false_menu_live_driving_aborted",
+        falseMenuLiveDriving: true,
+        sold: false,
+        confirms: 0,
+        elapsed: elapsed,
       };
     }
 
@@ -2100,7 +2127,7 @@
     const sliceSec = Math.min(Math.max(Number(o.driveSliceSec) || 20.0, 1.0), 25.0);
 
     function hasCredibleVehicleGps(obs) {
-      if (!obs || obs.s1 === "menu" || obs.s1 === "map") return false;
+      if (!obs || obs.s1 === "map" || (obs.s1 === "menu" && !isFalseMenuLiveDriveMission(obs))) return false;
       const gpsRaw = hasRealGps(obs, 0.35);
       if (!gpsRaw) return false;
       // Reject cyan water pool / shop icon false-positive GPS when on foot with 0% vehicle pixels!
@@ -2342,6 +2369,21 @@
               causalVehicleLatch: causalVehicleLatched || ctx.obs.s1 === "in_vehicle",
             }, c.evadePolice || {}));
             summary.lastSurvival = { skill: "evade_police_sf", result: evRes };
+            if (evRes && (evRes.reason === "anti_theft_trap_escaped" || evRes.antiTheftEscaped === true)) {
+              let evWalkTop = 0;
+              while (evWalkTop < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+                cycleYielded = true;
+                yield { lx: 0.40, ly: -1.0, rx: 0.22, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:anti_theft_ev_walkaway" };
+                evWalkTop += stepDt(ctx.obs);
+              }
+              summary.antiTheftEscapes = (summary.antiTheftEscapes || 0) + 1;
+              causalVehicleLatched = false;
+              summary.payNSprayMarked = false;
+              summary.payNSpraySkippedAlreadyActive = false;
+              summary.alreadyInVehicle = false;
+              summary.stolen = false;
+              continue;
+            }
             if (evRes && evRes.inVehicle) {
               causalVehicleLatched = true;
             }
@@ -2407,7 +2449,7 @@
             causalVehicleLatched = true;
             postStealWindowLeftSec = 35.0;
           }
-        } else if (causalVehicleLatched && ctx.obs.s1 !== "menu") {
+        } else if (causalVehicleLatched && (ctx.obs.s1 !== "menu" || isFalseMenuLiveDriveMission(ctx.obs))) {
           summary.alreadyInVehicle = true;
         } else if (
           ctx.obs.s1 === "on_foot" ||
@@ -3828,7 +3870,7 @@
                globalThis.__FSM_SURVIVAL_SF__.isWantedNow(ctx.obs, ctx)))
         );
         const effInVehNow = function () {
-          if (!ctx.obs || ctx.obs.s1 === "menu") return false;
+          if (!ctx.obs || (ctx.obs.s1 === "menu" && !isFalseMenuLiveDriveMission(ctx.obs))) return false;
           const gpsNow = hasCredibleVehicleGps(ctx.obs);
           const egoVisNow = Boolean(
             ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
@@ -4039,6 +4081,36 @@
           }
           if (driveRes && Number(driveRes.survivalInterrupts) > 0) {
             summary.survivalRecoveries += Number(driveRes.survivalInterrupts);
+          }
+
+          if (driveRes && (driveRes.reason === "anti_theft_trap_escaped" || driveRes.antiTheftEscaped === true)) {
+            // v132-pit157 (#1107 E156 c01 Anti-Theft Self-Driving EV Breakout):
+            // Window already smashed via K6-clean □ (`pos:smash_locked_window_exit`); if still seated with active GPS,
+            // tap △ once (`door_prompt_triangle`), then walk cleanly away 4.5s (`pos:anti_theft_ev_walkaway`, `stage: "on_foot"`)
+            // and clear ALL vehicle latches so Jason never re-boards the abducted EV!
+            if (ctx.obs && ctx.obs.s1 === "in_vehicle" && (Number(ctx.obs.minimapGpsConf) || 0) >= 0.45) {
+              let evTri = 0;
+              while (evTri < 0.35 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+                cycleYielded = true;
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:anti_theft_ev_tri_exit" };
+                evTri += stepDt(ctx.obs);
+              }
+            }
+            let evWalk = 0;
+            while (evWalk < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+              cycleYielded = true;
+              yield { lx: 0.40, ly: -1.0, rx: 0.22, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:anti_theft_ev_walkaway" };
+              evWalk += stepDt(ctx.obs);
+            }
+            summary.antiTheftEscapes = (summary.antiTheftEscapes || 0) + 1;
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            summary.payNSprayMarked = false;
+            summary.payNSpraySkippedAlreadyActive = false;
+            summary.alreadyInVehicle = false;
+            summary.stolen = false;
+            globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+            break;
           }
 
           if (driveRes && driveRes.reason === "vehicle_wedged_abandoned") {
@@ -4772,7 +4844,8 @@
         ? C_s4.detectPayNSprayShopOcr(obs)
         : { shopOpen: false, strongShopMenu: false };
       const shopOcrS4 = readShopS4(ctx.obs);
-      if (ctx.obs.s1 === "menu" || (summary.lastDrive && summary.lastDrive.shopOverlayDetected === true) || shopOcrS4.strongShopMenu || shopOverlayFromDrive) {
+      const falseMenuS4 = isFalseMenuLiveDriveMission(ctx.obs, shopOcrS4);
+      if ((!falseMenuS4 && ctx.obs.s1 === "menu") || (summary.lastDrive && summary.lastDrive.shopOverlayDetected === true) || shopOcrS4.strongShopMenu || shopOverlayFromDrive) {
         const togglesNow = getToggles(c);
         let allowOverlaySell = Boolean((summary.lastDrive && summary.lastDrive.shopOverlayDetected === true) || shopOcrS4.strongShopMenu || shopOverlayFromDrive);
         const accidentalPauseBeforeDrive =
@@ -4873,10 +4946,11 @@
       }
 
       if (!continuous) {
+        const stillInVehEnd = isAlreadyInVehicle(ctx.obs);
         return {
-          ok: ctx.obs.s1 === "in_vehicle" || summary.stolen,
+          ok: stillInVehEnd || summary.stolen,
           stage: "drive_to_paynspray",
-          reason: ctx.obs.s1 === "in_vehicle" ? "drive_slices_completed" : "exited_vehicle_before_menu",
+          reason: stillInVehEnd ? "drive_slices_completed" : "exited_vehicle_before_menu",
           summary: summary,
         };
       }
@@ -4887,7 +4961,7 @@
         summary.payNSprayMarked = false;
       }
       if (!cycleYielded) {
-        const idleStage = (ctx.obs.s1 === "in_vehicle" || causalVehicleLatched) ? "driving" : (ctx.obs.s1 === "menu" ? "sell_car_menu" : "on_foot");
+        const idleStage = (ctx.obs.s1 === "in_vehicle" || causalVehicleLatched || isFalseMenuLiveDriveMission(ctx.obs)) ? "driving" : (ctx.obs.s1 === "menu" ? "sell_car_menu" : "on_foot");
         yield {
           lx: 0,
           ly: 0,
@@ -4940,7 +5014,7 @@
         break;
       }
       const s1 = String((ctx.obs && ctx.obs.s1) || "on_foot");
-      const nextStage = s1 === "in_vehicle" ? "driving" : (s1 === "menu" ? "sell_car_menu" : "on_foot");
+      const nextStage = (s1 === "in_vehicle" || isFalseMenuLiveDriveMission(ctx.obs)) ? "driving" : (s1 === "menu" ? "sell_car_menu" : "on_foot");
       yield {
         lx: 0,
         ly: 0,

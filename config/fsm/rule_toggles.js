@@ -2569,18 +2569,115 @@
     const raw = parts.join(" ");
     const compact = raw.replace(/\s+/g, "");
     const low = raw.toLowerCase();
+    // Never false-trigger on Pause Menu, Settings, Save Game, or Pay 'n' Spray Shop UI!
+    const shopCheck = detectPayNSprayShopOcr(obs);
+    if (
+      (shopCheck && (shopCheck.shopOpen || shopCheck.strongShopMenu || shopCheck.pauseOrSettingsUi || shopCheck.sellConfirmModal)) ||
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("繼續遊戲") >= 0 ||
+      compact.indexOf("控制模式") >= 0 ||
+      compact.indexOf("攝影工坊") >= 0
+    ) {
+      return false;
+    }
     return Boolean(
       compact.indexOf("擊破窗戶") >= 0 ||
+      compact.indexOf("打破窗戶") >= 0 ||
+      compact.indexOf("打破車窗") >= 0 ||
+      compact.indexOf("擊破車窗") >= 0 ||
+      compact.indexOf("破窗") >= 0 ||
       compact.indexOf("防盜機制") >= 0 ||
+      compact.indexOf("防盜體驗") >= 0 ||
+      compact.indexOf("防盜系統") >= 0 ||
+      compact.indexOf("自駕系統") >= 0 ||
+      compact.indexOf("自動駕駛") >= 0 ||
       compact.indexOf("並非登記駕駛") >= 0 ||
       compact.indexOf("門鎖已上鎖") >= 0 ||
       compact.indexOf("門窗已上鎖") >= 0 ||
+      compact.indexOf("車門已解鎖") >= 0 ||
       compact.indexOf("已通知執法單位") >= 0 ||
+      compact.indexOf("執法人員指示") >= 0 ||
+      compact.indexOf("遵從執法人員") >= 0 ||
+      compact.indexOf("仔細聆聽並遵從") >= 0 ||
       compact.indexOf("請勿觸碰方向盤") >= 0 ||
       compact.indexOf("會合地點") >= 0 ||
       low.indexOf("break window") >= 0 ||
-      low.indexOf("anti-theft") >= 0
+      low.indexOf("smash window") >= 0 ||
+      low.indexOf("anti-theft") >= 0 ||
+      low.indexOf("self-driving") >= 0 ||
+      low.indexOf("autopilot") >= 0 ||
+      low.indexOf("law enforcement") >= 0
     );
+  }
+
+  // v132-pit157 (#1107 E156 c03 116s false s1="menu" loop fix):
+  // Nighttime/dark car interiors can fool VisionV31 into classifying live driving as `s1 === "menu"`.
+  // Return true ONLY when ALL hold:
+  //  1) `obs.s1 === "menu"` with ZERO Pay 'n' Spray shop UI and ZERO Pause/Map/Settings OCR,
+  //  2) Active live minimap GPS route (`minimapGpsConf >= 0.25`) AND NOT yet inside Pay 'n' Spray (`destInMinimap !== true`),
+  //  3) Independent concrete live-vehicle proof (`egoCarVisible === true`, in-car clock `上午/下午/AM/PM`,
+  //     live `minimapDiff >= 0.35`, or vehicle semseg `vehFrac >= 0.12 || lowerCenterVehFrac >= 0.15`),
+  //     so real Pause Menus, real Pay 'n' Spray menus, and minimal unit-test mocks (`Pit Stop 16`) return false!
+  function isFalseMenuInLiveDriving(obs, shopOcr) {
+    if (!obs || typeof obs !== "object" || obs.s1 !== "menu") return false;
+    const sOcr = (shopOcr && typeof shopOcr === "object")
+      ? shopOcr
+      : detectPayNSprayShopOcr(obs);
+    if (sOcr && (
+      sOcr.shopOpen ||
+      sOcr.strongShopMenu ||
+      sOcr.sellConfirmModal ||
+      sOcr.payoutToast ||
+      sOcr.pauseOrSettingsUi ||
+      sOcr.rejected ||
+      sOcr.explicitRejection ||
+      sOcr.ownCarProtected ||
+      sOcr.noSellOptionInShop
+    )) {
+      return false;
+    }
+    const ocrFields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const ocrParts = [];
+    for (let i = 0; i < ocrFields.length; i++) {
+      const v = ocrFields[i];
+      if (!v) continue;
+      ocrParts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    const rawOcr = ocrParts.join(" ");
+    const compactOcr = rawOcr.replace(/\s+/g, "");
+    if (
+      compactOcr.indexOf("地圖") >= 0 ||
+      compactOcr.indexOf("遊戲") >= 0 ||
+      compactOcr.indexOf("設定") >= 0 ||
+      compactOcr.indexOf("選項") >= 0 ||
+      compactOcr.indexOf("線上") >= 0 ||
+      compactOcr.indexOf("統計") >= 0 ||
+      compactOcr.indexOf("儲存遊戲") >= 0 ||
+      compactOcr.indexOf("載入遊戲") >= 0 ||
+      compactOcr.indexOf("繼續遊戲") >= 0 ||
+      compactOcr.indexOf("移除目的地") >= 0 ||
+      compactOcr.indexOf("離開") >= 0 ||
+      compactOcr.indexOf("攝影工坊") >= 0 ||
+      compactOcr.indexOf("商店") >= 0 ||
+      compactOcr.indexOf("協助") >= 0
+    ) {
+      return false;
+    }
+    const gpsConf = Number(obs.minimapGpsConf);
+    if (!Number.isFinite(gpsConf) || gpsConf < 0.25) return false;
+    if (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true) {
+      return false;
+    }
+    const egoVis = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible === true);
+    const hasInCarClock = /上午|下午|\bam\b|\bpm\b/i.test(rawOcr);
+    const hasLiveMmDiff = obs.minimapDiff !== undefined && obs.minimapDiff !== null &&
+      Number.isFinite(Number(obs.minimapDiff)) && Number(obs.minimapDiff) >= 0.35;
+    const hasVehSeg = (
+      (obs.vehFrac !== undefined && Number.isFinite(Number(obs.vehFrac)) && Number(obs.vehFrac) >= 0.12) ||
+      (obs.lowerCenterVehFrac !== undefined && Number.isFinite(Number(obs.lowerCenterVehFrac)) && Number(obs.lowerCenterVehFrac) >= 0.15)
+    );
+    return egoVis || hasInCarClock || hasLiveMmDiff || hasVehSeg;
   }
 
   function inspectEgoVehicleClass(obs) {
@@ -3142,6 +3239,7 @@
     detectPassengerSeatOcr: detectPassengerSeatOcr,
     detectDamagedEngineOcr: detectDamagedEngineOcr,
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
+    isFalseMenuInLiveDriving: isFalseMenuInLiveDriving,
     readPersonalCarMinimap: readPersonalCarMinimap,
     inspectEgoVehicleClass: inspectEgoVehicleClass,
     MIN_SELL_BRANCH_MILES: MIN_SELL_BRANCH_MILES,

@@ -16149,6 +16149,211 @@ test("Pit Stop 156 (#1098 v131-pit156-human-calibrated — 3/3 Human-Calibrated 
   assert.ok(realSteer > 0.01, `real 0.30 turn must engage immediately past deadband, got ${realSteer}`);
 });
 
+test("Pit Stop 157 (#1107 v132-pit157 — 1/4 isFalseMenuInLiveDriving Boundary Guard): catches 100% of E156 c03 dark-car false s1=menu frames (gps>=0.25 + !destInMinimap + egoCar/clock/mmDiff/vehFrac) while returning FALSE on real Pay 'n' Spray, real Pause/Save menus, and Pit Stop 16 minimal mock!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(typeof C.isFalseMenuInLiveDriving, "function");
+
+  // Positive: exact E156 c03 dark-car live driving frame (`菲斯特 | 怒吼者 | 8:05下午`)
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu",
+    minimapGpsConf: 1.0,
+    minimapDiff: 0.38,
+    vehFrac: 0.24,
+    route: { active: true, destInMinimap: false, destDistNorm: 1.0 },
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.82 },
+    v3LiveOCRSample: ["菲斯特", "怒吼者", "8:05下午"],
+  }), true, "exact E156 c03 frame must be flagged as false-menu live driving");
+
+  // Positive: brief GPS dip to 0.34 in underpass while egoCarVisible + clock still live
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu",
+    minimapGpsConf: 0.34,
+    minimapDiff: 0.09,
+    vehFrac: 0.25,
+    route: { active: true, destInMinimap: false, destDistNorm: 1.0 },
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.78 },
+    v3LiveOCRSample: ["菲斯特", "怒吼者", "8:04下午"],
+  }), true, "underpass GPS 0.34 dip with egoCarVisible must still be caught");
+
+  // Negative 1: real Pay 'n' Spray shop menu
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu",
+    minimapGpsConf: 0.90,
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.70 },
+    route: { active: true, destInMinimap: false },
+    v3LiveOCRSample: ["給點顏色噴漆店", "修理", "重新噴漆", "出售"],
+  }), false, "real Pay 'n' Spray shop menu must NEVER be treated as false menu");
+
+  // Negative 2: already at Pay 'n' Spray (`destInMinimap === true`)
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu",
+    minimapGpsConf: 0.90,
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.75 },
+    route: { active: true, destInMinimap: true, destDistNorm: 0.15 },
+    v3LiveOCRSample: ["N"],
+  }), false, "menu at Pay 'n' Spray (destInMinimap=true) must hand off to sell_car_menu");
+
+  // Negative 3: real Pause / Save Menu OCR
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu",
+    minimapGpsConf: 0.95,
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+    route: { active: true, destInMinimap: false },
+    v3LiveOCRSample: ["地圖", "遊戲", "設定"],
+  }), false, "real Pause Menu OCR (地圖/遊戲/設定) must NEVER be treated as false menu");
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu",
+    minimapGpsConf: 0.95,
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+    v3LiveOCRSample: ["儲存遊戲"],
+  }), false, "Save Game OCR must NEVER be treated as false menu");
+
+  // Negative 4: Pit Stop 16 minimal mock (no egoCarVisible / clock / minimapDiff / vehFrac)
+  assert.equal(C.isFalseMenuInLiveDriving(makeObs({ dt: 0.10, s1: "menu", minimapGpsConf: 1.0 })), false, "Pit Stop 16 minimal mock must remain false");
+});
+
+test("Pit Stop 157 (#1107 v132-pit157 — 2/4 Zero False sell_menu_wait / sell_menu_exit_pause on E156 c03 Dark-Car s1=menu): opt_a_toggle_shield drives smoothly, direct sell_car_menu aborts on tick 0, and steal_and_sell_car wastes 0 ticks in sell_menu with 0 K6 masks and 0% r2+l2!", () => {
+  const e156FalseMenuObs = (dt = 0.05) => makeObs({
+    dt,
+    s1: "menu",
+    engineRunning: true,
+    egoSpeed: 0.28,
+    motion: 6.0,
+    minimapDiff: 5.5,
+    minimapGpsConf: 1.0,
+    minimapNavSteer: 0.05,
+    minimapNearSteer: 0.04,
+    minimapFarSteer: 0.06,
+    minimapTurnAhead: 0.05,
+    vehFrac: 0.25,
+    lowerCenterVehFrac: 0.42,
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.86, 0.88, 0.86, 0.84, 0.82, 0.80],
+    corridorRoad9:  [0.50, 0.65, 0.78, 0.88, 0.90, 0.88, 0.78, 0.65, 0.50],
+    route: { active: true, destInMinimap: false, destDistNorm: 1.0 },
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.82 },
+    v3LiveOCRSample: ["菲斯特", "怒吼者", "8:05下午"],
+  });
+
+  // (a) Direct sell_car_menu aborts on tick 0 with 0 circle presses & 0 sell_menu_wait
+  const hSell = createHost({ matcher: () => 0.0 });
+  hSell.start("sell_car_menu", { sellMenuDownSteps: 3, sellMenuTimeoutSec: 5.0 });
+  const rSell0 = hSell.tick(e156FalseMenuObs(0.10));
+  assert.ok(rSell0.done, "sell_car_menu must abort on tick 0 on false-menu live driving");
+  assert.equal(rSell0.result.reason, "false_menu_live_driving_aborted");
+  assert.equal(rSell0.result.sold, false);
+
+  // (b) opt_a_toggle_shield continues driving cleanly with stage="driving", r2>0, 0 K6 masks, 0 r2+l2
+  const hDrv = createHost({ matcher: () => 0.0 });
+  hDrv.start("opt_a_toggle_shield", { durationSec: 1.5, exitOnStateChange: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let driveTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hDrv.tick(e156FalseMenuObs(0.05));
+    assert.ok(!r.done, `opt_a_toggle_shield must NOT exit on false-menu live driving at tick ${i} (got ${r.result && r.result.reason})`);
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masked inputs");
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0), "0% simultaneous r2+l2");
+    assert.equal(r.action.stage, "driving", "stage must remain driving");
+    assert.ok(r.action.r2 > 0.25, `must actively drive forward, got r2=${r.action.r2}`);
+    driveTicks++;
+  }
+  assert.equal(driveTicks, 20);
+
+  // (c) Full steal_and_sell_car cycle starting on E156 c03 false-menu -> 0 sell_menu ticks, active driving!
+  const hMis = createHost({ matcher: () => 0.0 });
+  hMis.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, driveSliceSec: 1.0, maxDriveSlices: 1, drive: { takeoverActConf: 1.01, takeoverOodConf: 1.01 } });
+  let sawSellMenu = 0;
+  let sawDriving = 0;
+  let misDone = null;
+  for (let i = 0; i < 25; i++) {
+    const r = hMis.tick(e156FalseMenuObs(0.05));
+    if (r.done) { misDone = r.result; break; }
+    if (r.action) {
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masked inputs in steal_and_sell_car");
+      assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0), "0% r2+l2 in steal_and_sell_car");
+      if (String(r.action.tag || "").includes("sell_menu")) sawSellMenu++;
+      if (r.action.stage === "driving" && r.action.r2 > 0.2) sawDriving++;
+    }
+  }
+  assert.equal(sawSellMenu, 0, `must waste 0 ticks in sell_menu_wait/exit_pause, got ${sawSellMenu}`);
+  assert.ok(sawDriving >= 10, `must drive cleanly through false-menu live frames, got ${sawDriving} ticks`);
+  assert.equal(misDone && misDone.reason, "drive_slices_completed");
+});
+
+test("Pit Stop 157 (#1107 v132-pit157 — 3/4 Anti-Theft Self-Driving EV OCR Coverage): catches all E156 c01 phrases (擊破窗戶 / 防盜體驗 / 自駕系統 / 車門已解鎖 / 執法人員指示 / autopilot) while rejecting Pause/Save/Pay 'n' Spray UI!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const positives = [
+    ["□ 擊破窗戶"],
+    ["打破車窗逃出"],
+    ["歡迎體驗自駕系統的防盜體驗"],
+    ["車門已解鎖，請仔細聆聽並遵從執法人員指示"],
+    ["已通知執法單位，請勿觸碰方向盤"],
+    ["Press Square to smash window (anti-theft self-driving autopilot)"],
+    ["Follow law enforcement instructions"],
+  ];
+  for (const sample of positives) {
+    assert.equal(C.detectAntiTheftTrapCarOcr({ s1: "in_vehicle", v3LiveOCRSample: sample }), true, `must detect Anti-Theft EV OCR: ${sample.join(" ")}`);
+  }
+  const negatives = [
+    ["給點顏色噴漆店", "修理", "重新噴漆", "出售", "防盜系統"],
+    ["儲存遊戲", "載入遊戲", "自駕系統"],
+    ["控制模式", "攝影工坊", "擊破窗戶"],
+    ["菲斯特", "怒吼者", "8:05下午"],
+  ];
+  for (const sample of negatives) {
+    assert.equal(C.detectAntiTheftTrapCarOcr({ s1: "menu", v3LiveOCRSample: sample }), false, `must NOT false-trigger on Pause/Shop/Normal OCR: ${sample.join(" ")}`);
+  }
+});
+
+test("Pit Stop 157 (#1107 v132-pit157 — 4/4 Instant Anti-Theft EV Breakout Across s1 Flicker & 1★ Wanted): smashes K6-clean □ BEFORE evade_police_sf even under s1=on_foot/menu flicker, returns anti_theft_trap_escaped, runs pos:anti_theft_ev_walkaway, and clears vehicle latches (0 K6 masks, 0% r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, driveSliceSec: 5.0, maxDriveSlices: 2, drive: { takeoverActConf: 1.01, takeoverOodConf: 1.01 } });
+
+  let smashTicks = 0;
+  let walkawayTicks = 0;
+  let evadePoliceTicks = 0;
+  for (let i = 0; i < 95; i++) {
+    // Ticks 0..14: trapped inside Anti-Theft Self-Driving EV with 1★ wanted AND s1 flickering `in_vehicle` / `menu` / `on_foot`!
+    // Ticks 15+: cleanly escaped onto street on foot (`s1: "on_foot"`, `gps: 0`, no EV OCR).
+    const trapped = i < 15;
+    const s1Cycle = trapped ? (i % 3 === 0 ? "in_vehicle" : (i % 3 === 1 ? "menu" : "on_foot")) : "on_foot";
+    const obs = makeObs({
+      dt: 0.10,
+      s1: s1Cycle,
+      wantedLevel: trapped ? 1 : 0,
+      isWanted: trapped,
+      s1ActiveStates: trapped ? ["is_wanted"] : [],
+      minimapGpsConf: trapped ? 0.85 : 0.0,
+      traffic: { egoCarVisible: trapped, egoCarCoverage: trapped ? 0.72 : 0.0 },
+      route: { active: trapped, destInMinimap: false, destDistNorm: 1.0 },
+      v3LiveOCRSample: trapped ? ["自駕系統的防盜體驗", "□ 擊破窗戶", "遵從執法人員指示"] : [],
+    });
+    const r = h.tick(obs);
+    if (r.action) {
+      assert.equal(r.flags.lastMaskedInputs.length, 0, `0 K6 masked inputs at tick ${i} (${r.action.tag})`);
+      assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0), "0% simultaneous r2+l2");
+      if (r.action.tag === "pos:smash_locked_window_exit") {
+        assert.equal(r.action.stage, "qte_mash_square");
+        smashTicks++;
+      }
+      if (r.action.tag === "pos:anti_theft_ev_walkaway") {
+        assert.equal(r.action.stage, "on_foot");
+        assert.ok(r.action.ly <= -0.9, "walkaway must move cleanly away");
+        assert.ok(Array.isArray(r.action.buttons) && r.action.buttons.includes("cross"));
+        walkawayTicks++;
+      }
+      if (String(r.action.tag || "").includes("evade_police")) {
+        evadePoliceTicks++;
+      }
+    }
+    if (walkawayTicks >= 35) break;
+  }
+  assert.ok(smashTicks >= 10, `must smash □ across s1 flicker until escaped, got ${smashTicks}`);
+  assert.ok(walkawayTicks >= 35, `must walk away cleanly after EV breakout, got ${walkawayTicks}`);
+  assert.equal(evadePoliceTicks, 0, "must break out of Anti-Theft EV BEFORE falling into evade_police_sf");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

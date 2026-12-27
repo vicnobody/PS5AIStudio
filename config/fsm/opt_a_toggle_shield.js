@@ -653,6 +653,71 @@
         sinceWantedSec = Math.min(999, sinceWantedSec + dt);
       }
 
+      // v132-pit157 (#1107): Compute shop OCR & false-menu live-driving guard ONCE at top of tick,
+      // and run Anti-Theft Self-Driving EV instant window-smash breakout BEFORE `evade_police_sf` and `s1 === "menu"` exit!
+      const shopOcrRaw = (C && typeof C.detectPayNSprayShopOcr === "function")
+        ? C.detectPayNSprayShopOcr(obs)
+        : null;
+      const falseMenuLiveDriveNow = Boolean(
+        C && typeof C.isFalseMenuInLiveDriving === "function" &&
+        C.isFalseMenuInLiveDriving(obs, shopOcrRaw)
+      );
+      const isRealMenuNow = obs.s1 === "menu" && !falseMenuLiveDriveNow;
+
+      const antiTheftTrappedNow = Boolean(
+        !allDrivingOff &&
+        !isRealMenuNow &&
+        obs.s1 !== "map" &&
+        C && typeof C.detectAntiTheftTrapCarOcr === "function" &&
+        C.detectAntiTheftTrapCarOcr(obs) &&
+        (
+          obs.s1 === "in_vehicle" ||
+          causalVehicleLatched ||
+          everInVehicle ||
+          falseMenuLiveDriveNow ||
+          (Number(obs.minimapGpsConf) || 0) >= 0.35 ||
+          Boolean(obs.traffic && obs.traffic.egoCarVisible === true)
+        )
+      );
+      if (antiTheftTrappedNow) {
+        const stillTrappedInEv = function (curO) {
+          if (!curO || curO.s1 === "map") return false;
+          if (curO.s1 === "in_vehicle") return true;
+          if ((Number(curO.minimapGpsConf) || 0) >= 0.35) return true;
+          if (curO.traffic && curO.traffic.egoCarVisible === true) return true;
+          return false;
+        };
+        for (let swC = 0; swC < 3 && elapsed < durationSec && stillTrappedInEv(ctx.obs); swC++) {
+          let swH = 0;
+          while (swH < 0.45 && elapsed < durationSec && stillTrappedInEv(ctx.obs)) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
+            const sdt = stepDt(ctx.obs);
+            swH += sdt;
+            elapsed += sdt;
+          }
+          let swR = 0;
+          while (swR < 0.25 && elapsed < durationSec && stillTrappedInEv(ctx.obs)) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
+            const sdt2 = stepDt(ctx.obs);
+            swR += sdt2;
+            elapsed += sdt2;
+          }
+        }
+        causalVehicleLatched = false;
+        vehicleConfirmedDriven = false;
+        return {
+          ok: true,
+          reason: "anti_theft_trap_escaped",
+          antiTheftEscaped: true,
+          s1: (ctx.obs && ctx.obs.s1) || "on_foot",
+          needsHotwire: false,
+          causalVehicleLatched: false,
+          vehicleConfirmedDriven: false,
+          interventions: interventions + 1,
+          elapsed: elapsed,
+        };
+      }
+
       // High-priority Survival Reflex Interrupts (swim_to_shore_sf -> evade_police_sf)
       // Epoch 14 Mid-Run Hotfix #1: Debounce `isInWaterNow` (`>= 0.45s` while driving/latched) so a 1-frame VisionV31
       // `is_in_water` blip on sunny concrete/silver paint NEVER aborts a Pay 'n' Spray drive and wipes `causalVehicleLatched`!
@@ -661,7 +726,7 @@
       // OR `s1 === "in_water"` without seated vehicle proof (`vehFrac < 0.08 && minimapGpsConf < 0.35 && !engineRunning`),
       // IMMEDIATELY abort driving (0s debounce, clear `causalVehicleLatched`) and hand off to `swim_to_shore_sf`!
       const S = globalThis.__FSM_SURVIVAL_SF__;
-      if (!allDrivingOff && c.disableSurvivalReflex !== true && S && obs.s1 !== "menu" && obs.s1 !== "map") {
+      if (!allDrivingOff && c.disableSurvivalReflex !== true && S && !isRealMenuNow && obs.s1 !== "map") {
         const divePromptScNow = (typeof S.matchSwimDivePromptCv === "function") ? S.matchSwimDivePromptCv(obs, ctx) : 0.0;
         const hasSeatedVehProofWater = Boolean(
           obs.s1 === "in_vehicle" ||
@@ -749,6 +814,22 @@
           }, c.evadePolice || {}));
           sinceWantedSec = 0;
           elapsed += (evRes && Number(evRes.elapsed)) ? Number(evRes.elapsed) : dt;
+          if (evRes && (evRes.reason === "anti_theft_trap_escaped" || evRes.antiTheftEscaped === true)) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            return {
+              ok: true,
+              reason: "anti_theft_trap_escaped",
+              antiTheftEscaped: true,
+              s1: (ctx.obs && ctx.obs.s1) || "on_foot",
+              needsHotwire: false,
+              causalVehicleLatched: false,
+              vehicleConfirmedDriven: false,
+              survivalInterrupts: survivalInterrupts,
+              interventions: interventions + 1,
+              elapsed: elapsed,
+            };
+          }
           if (evRes && evRes.reason === "paynspray_dest_homing_handoff") {
             destHomingEvadeSuppressSec = 10.0;
           }
@@ -774,7 +855,7 @@
         hasMmWreckPre &&
         mmWreckPre < 0.35 &&
         motWreckPre < 0.50 &&
-        obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "loading" && obs.s1 !== "cutscene"
+        !isRealMenuNow && obs.s1 !== "map" && obs.s1 !== "loading" && obs.s1 !== "cutscene"
       ) {
         wreckedFrozenSec += dt;
         if ((wreckedFrozenSec + 1e-6) >= 8.0 && !wreckedTriTried) {
@@ -835,7 +916,7 @@
       // when stationary (`motion < 2.0`), using dedicated K6 stage `"dismiss_phone"` (allows ONLY `["circle"]`!),
       // gated by a 3.0s post-map-exit cooldown AND >= 0.35s continuous match (immune to 15Hz 2-tick Map `關閉選單 ○`
       // fade-out false triggers!) plus a 2.5s cooldown after dismissal!
-      if (obs.s1 === "menu" || obs.s1 === "map") {
+      if (isRealMenuNow || obs.s1 === "map") {
         phonePostMapCooldownSec = 3.0;
         phoneOverlaySec = 0;
       } else if (phonePostMapCooldownSec > 0) {
@@ -847,7 +928,7 @@
       const phoneMotionNow = Number(obs.motion) || 0;
       // Pit Stop 83 (#833 Fix #2): NEVER press `◯` (`dismiss_smartphone`) within 15s of Pay 'n' Spray `destInMinimap`
       // so a garage shop menu's `返回 ○` prompt is NEVER closed before `sell_car_menu` takes over!
-      if (!allDrivingOff && sinceDestInMinimapSec > 15.0 && wreckedFrozenSec < 2.0 && obs.s1 !== "menu" && obs.s1 !== "map" && phonePostMapCooldownSec <= 0 && phoneDismissCooldownSec <= 0 && phoneMotionNow < 2.0) {
+      if (!allDrivingOff && sinceDestInMinimapSec > 15.0 && wreckedFrozenSec < 2.0 && !isRealMenuNow && obs.s1 !== "map" && phonePostMapCooldownSec <= 0 && phoneDismissCooldownSec <= 0 && phoneMotionNow < 2.0) {
         if (matchPhoneBackCircle(ctx, obs)) {
           phoneOverlaySec += dt;
           if (phoneOverlaySec >= 0.35) {
@@ -1045,7 +1126,7 @@
         gpsOnFootStreak = 0;
       }
       const gpsConfirmedOnFoot = Boolean(
-        obs.s1 !== "menu" &&
+        !isRealMenuNow &&
         obs.s1 !== "map" &&
         gpsActiveNow &&
         !semSegSaysNoCar &&
@@ -1055,7 +1136,7 @@
         // Native 60Hz Swift Mint-Cyan GPS (`minimapGpsConf >= 0.45`, 0% water/patio FP!) while seated/latched
         // PROVES we are still inside our vehicle even when a giant pole/overpass occludes the car (`vehFrac < 0.08`)
         // or palm fronds flip `s1="in_water"` — NEVER fall through to `neural_passthrough` or `stage="on_foot"`!
-        obs.s1 !== "menu" &&
+        !isRealMenuNow &&
         obs.s1 !== "map" &&
         (Number(obs.minimapGpsConf) || 0) >= 0.45 &&
         (obs.s1 === "in_water" || causalVehicleLatched || everInVehicle)
@@ -1071,11 +1152,11 @@
         obs.traffic && typeof obs.traffic === "object" &&
         obs.traffic.egoCarVisible === true &&
         (Number(obs.traffic.egoCarCoverage) || 0) >= 0.22 &&
-        obs.s1 !== "menu" &&
+        !isRealMenuNow &&
         obs.s1 !== "map" &&
         obs.s1 !== "in_water"
       );
-      const isEffectivelyInVehicle = obs.s1 === "in_vehicle" || egoCarCrossModalLatch;
+      const isEffectivelyInVehicle = obs.s1 === "in_vehicle" || falseMenuLiveDriveNow || egoCarCrossModalLatch;
       const physicsProvesInVehicle = Boolean(
         (causalVehicleLatched || everInVehicle) &&
         (isEffectivelyInVehicle || obs.s1 === "indoors") &&
@@ -1091,14 +1172,14 @@
       const nightShadowInVeh = Boolean(
         hasVehSegPre &&
         (causalVehicleLatched || everInVehicle || vehicleConfirmedDriven) &&
-        obs.s1 !== "menu" &&
+        !isRealMenuNow &&
         obs.s1 !== "map" &&
         obs.s1 !== "in_water" &&
         Number(obs.lowerCenterVehFrac) >= 0.35 &&
         Number(obs.vehFrac) >= 0.14
       );
       const effectiveInVeh = isEffectivelyInVehicle || gpsConfirmedOnFoot || inGarageBayTransition || physicsProvesInVehicle || nightShadowInVeh;
-      if (gpsConfirmedOnFoot || physicsProvesInVehicle) {
+      if (gpsConfirmedOnFoot || physicsProvesInVehicle || falseMenuLiveDriveNow) {
         causalVehicleLatched = true;
       }
       const activeUnstuckManeuver = Boolean(egoUnstuckLeftSec > 0 || unstuckLeftSec > 0 || unstuckPulloutLeftSec > 0);
@@ -1113,7 +1194,7 @@
           // Decay rather than hard-zero on a single 1-frame S1 in_vehicle roof-reflection blip while on foot
           nonVehicleSec = Math.max(0, nonVehicleSec - dt * 2.0);
         }
-      } else if (activeUnstuckManeuver && causalVehicleLatched && obs.s1 !== "menu" && obs.s1 !== "map" && unstuckNonVehHoldSec < 2.2) {
+      } else if (activeUnstuckManeuver && causalVehicleLatched && !isRealMenuNow && obs.s1 !== "map" && unstuckNonVehHoldSec < 2.2) {
         // Hold nonVehicleSec briefly (<=2.2s) during an active reverse / 3-point-turn unstuck maneuver in dark garages
         inVehicleConfirmSec = 0;
         unstuckNonVehHoldSec += dt;
@@ -1257,9 +1338,6 @@
         // 1) Explicit Pay 'n' Spray rejection toast (`「給點顏色噴漆店無法替此載具提供服務。」` / `無法替此載具` / `提供服務` / `載具過大`)
         //    fires UNCONDITIONALLY even if `sinceDestInMinimapSec > 15s` (e.g. Epoch started at 48ft and GPS auto-cleared!).
         // 2) Generic rejection (`無法`/`不能`/`過大`) & shop overlay (`出售`/`噴漆`/`修復`/`確認`) fire within `25s` of `destInMinimap`!
-        const shopOcrRaw = (C && typeof C.detectPayNSprayShopOcr === "function")
-          ? C.detectPayNSprayShopOcr(obs)
-          : null;
         const nearPayNSprayOcr = sinceDestInMinimapSec <= 25.0;
         if (shopOcrRaw && (shopOcrRaw.explicitRejection || (nearPayNSprayOcr && shopOcrRaw.rejected))) {
           return {
@@ -1316,9 +1394,9 @@
             interventions: interventions,
             elapsed: elapsed,
           };
-        } else if (obs.s1 === "menu") {
-          // Pit Stop 83 (#833 Fix #2): Exit IMMEDIATELY on `s1 === "menu"` (BEFORE `effectiveInVeh`!) so Pay 'n' Spray
-          // shop menu hands straight off to `sell_car_menu` with zero extra frames and zero accidental `◯`!
+        } else if (isRealMenuNow) {
+          // Pit Stop 83 (#833 Fix #2) + v132-pit157 (#1107): Exit IMMEDIATELY on genuine `s1 === "menu"`
+          // (NEVER on dark-car false-menu live driving!), so real Pay 'n' Spray hands off cleanly to `sell_car_menu`.
           return {
             ok: true,
             reason: "state_changed:menu",
@@ -1661,7 +1739,7 @@
       }
 
       const flickerDebounceCap = exitOnFootFrames > 0 ? exitOnFootFrames : 30;
-      const notMenuOrMap = obs.s1 !== "menu" && obs.s1 !== "map";
+      const notMenuOrMap = !isRealMenuNow && obs.s1 !== "map";
       const inDrivingContext =
         notMenuOrMap && (
           Boolean(c.assumeInVehicle) ||
@@ -1770,7 +1848,7 @@
       // Pit Stop 122 (#985 v115-pit122 Trigger 1 — Direct OCR Passenger Seat `換座位 ⇨` / `觀看` Slide to Driver!):
       if (
         inDrivingContext &&
-        obs.s1 !== "menu" &&
+        !isRealMenuNow &&
         obs.s1 !== "map" &&
         passengerSeatProbeCooldownSec <= 0 &&
         passengerSeatProbesUsed < 2 &&
@@ -2037,7 +2115,7 @@
       // Phase 2 (1.4s): hold `lx = -1.0, r2 = 0, l2 = 0` (`pos:flipped_car_roll_rock`)
       // Phase 3 (0.45s): test forward throttle — if STILL dead-stopped, tap K6-clean `triangle` (`pos:abandon_stubborn_car_tri`)!
       if (flippedRollPhase1LeftSec > 0 || flippedRollPhase2LeftSec > 0 || flippedRollPostCheckSec > 0) {
-        if (!inDrivingContext || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "in_water") {
+        if (!inDrivingContext || isRealMenuNow || obs.s1 === "map" || obs.s1 === "in_water") {
           flippedRollPhase1LeftSec = 0;
           flippedRollPhase2LeftSec = 0;
           flippedRollPostCheckSec = 0;
@@ -2846,7 +2924,7 @@
         const passengerStallCond = Boolean(
           inDrivingContext &&
           !hasMovedSinceEntry &&
-          obs.s1 !== "menu" &&
+          !isRealMenuNow &&
           obs.s1 !== "map" &&
           !k3EngineOff &&
           !audioCrashArmed &&
@@ -3074,39 +3152,7 @@
       // Sailing a boat/yacht on Biscayne Bay reads `s1 === "on_foot"` + `minimapGpsConf >= 0.35` (or active driving)
       // with ZERO road pixels (`maxRoad9 < 0.02`)! After >= 15.0s on open water, steer briefly toward shallowest
       // shoreline bin and tap K6-clean `triangle` (`pos:abandon_boat_for_land`) instead of trying to sail to Pay 'n' Spray!
-      // Pit Stop 93 Addendum (#880 E93 c07/c08 `Albany V-STR` Anti-Theft Autopilot Trap Car!):
-      // Smash K6-clean `□` (`pos:smash_locked_window_exit`) IMMEDIATELY on `擊破窗戶` / `防盜機制` / `並非登記駕駛`!
-      if (!allDrivingOff && obs.s1 === "in_vehicle" && C && typeof C.detectAntiTheftTrapCarOcr === "function" && C.detectAntiTheftTrapCarOcr(obs)) {
-        for (let swC = 0; swC < 3 && elapsed < durationSec && ctx.obs && ctx.obs.s1 === "in_vehicle"; swC++) {
-          let swH = 0;
-          while (swH < 0.45 && elapsed < durationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
-            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
-            const sdt = stepDt(ctx.obs);
-            swH += sdt;
-            elapsed += sdt;
-          }
-          let swR = 0;
-          while (swR < 0.25 && elapsed < durationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
-            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
-            const sdt2 = stepDt(ctx.obs);
-            swR += sdt2;
-            elapsed += sdt2;
-          }
-        }
-        causalVehicleLatched = false;
-        vehicleConfirmedDriven = false;
-        return {
-          ok: true,
-          reason: "anti_theft_trap_escaped",
-          antiTheftEscaped: true,
-          s1: (ctx.obs && ctx.obs.s1) || "on_foot",
-          needsHotwire: false,
-          causalVehicleLatched: false,
-          vehicleConfirmedDriven: false,
-          interventions: interventions + 1,
-          elapsed: elapsed,
-        };
-      }
+      // (Note: Anti-Theft Self-Driving EV instant breakout now runs at top of loop before `evade_police_sf` and `s1 === "menu"` exit!)
 
       // Pit Stop 90 (#865/#867/#868) + Pit Stop 96 (#890 E96 c03/c06 Blue Ocelot & Dark Sedan False-Bailout Fix!):
       // Gate the `personalCarVisible` `true -> false` drop bailout so it ONLY fires when:
@@ -4309,7 +4355,7 @@
             hornCooldownSec = 3.0;
           }
         }
-        if (!allowUnmaskedBailoutAblation && activeTag && !emergencyShieldActive && !k3EngineOff && obs.s1 !== "menu" && obs.s1 !== "map") {
+        if (!allowUnmaskedBailoutAblation && activeTag && !emergencyShieldActive && !k3EngineOff && !isRealMenuNow && obs.s1 !== "map") {
           const leadHorn = (obs.traffic && obs.traffic.leadCar && typeof obs.traffic.leadCar === "object") ? obs.traffic.leadCar : null;
           const leadHornCx = (leadHorn && leadHorn.cx !== undefined && leadHorn.cx !== null && Number.isFinite(Number(leadHorn.cx)))
             ? Number(leadHorn.cx)

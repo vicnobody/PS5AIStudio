@@ -1479,19 +1479,26 @@
           r2 = Math.max(r2, (tag === "pos:final_garage_homing" || isSharpGpsTurnEv || nearOpenPayNSprayEv) ? 0.34 : 0.48);
         }
 
-        // Pit Stop 93 Addendum (#880 E93 c07/c08 `Albany V-STR` Anti-Theft Autopilot Trap Car under 1★!):
-        // Immediately smash K6-clean `□` (`pos:smash_locked_window_exit`) to break out before autopilot delivers Jason to police!
+        // Pit Stop 93 Addendum (#880) + v132-pit157 (#1107 E156 c01 Anti-Theft Self-Driving EV under 1★!):
+        // Immediately smash K6-clean `□` (`pos:smash_locked_window_exit`) across `s1` flickers to break out before autopilot delivers Jason to police!
         if (C && typeof C.detectAntiTheftTrapCarOcr === "function" && C.detectAntiTheftTrapCarOcr(obs)) {
-          for (let swE = 0; swE < 3 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle"; swE++) {
+          const stillTrappedEv = function (curO) {
+            if (!curO || curO.s1 === "map") return false;
+            if (curO.s1 === "in_vehicle") return true;
+            if ((Number(curO.minimapGpsConf) || 0) >= 0.35) return true;
+            if (curO.traffic && curO.traffic.egoCarVisible === true) return true;
+            return false;
+          };
+          for (let swE = 0; swE < 3 && elapsed < maxDurationSec && stillTrappedEv(ctx.obs); swE++) {
             let swEH = 0;
-            while (swEH < 0.45 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            while (swEH < 0.45 && elapsed < maxDurationSec && stillTrappedEv(ctx.obs)) {
               yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
               const sdtE = stepDt(ctx.obs);
               swEH += sdtE;
               elapsed += sdtE;
             }
             let swER = 0;
-            while (swER < 0.25 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            while (swER < 0.25 && elapsed < maxDurationSec && stillTrappedEv(ctx.obs)) {
               yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
               const sdtE2 = stepDt(ctx.obs);
               swER += sdtE2;
