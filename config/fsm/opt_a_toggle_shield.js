@@ -2242,10 +2242,12 @@
       }
 
       // v173-vehicle-frame-depth (#1419/#1421/#1423 Option A — Camera-First Friendly-View Pre-Alignment):
-      // Trigger when `|arrowHeadingDeg| > 32°` (unfriendly camera view / facing camera) while `s1 === "in_vehicle"`
-      // and NOT under wanted police pursuit or active reverse/unstuck/bay-realign.
-      // Emits K6-clean `stage: "qte_lockpick"` (`r2=0, l2=0, lx=0, rx=sameSign(arrowHeadingDeg)*[0.55..0.85]`) until
-      // `|arrowHeadingDeg| <= 18°` (2.5s max-hold safety timeout + 4.0s cooldown; 0 edits to static_guards.js!).
+      // v173-vehicle-frame-depth (#1419/#1421/#1423) + v178-fast-cam-align-cure (#1498 E208 c14/c15/c20 42.7s dead-stop cure!):
+      // Trigger ONLY when genuinely sideways/facing camera (`|arrowHeadingDeg| >= 55°`, NEVER forward-facing `32°..54°`
+      // where throttle natively centers GTA's chase cam in 0.4s!), while `s1 === "in_vehicle"` and NOT under wanted pursuit,
+      // fresh steal/Map-close pull-away, or active reverse/unstuck/bay-realign.
+      // Emits K6-clean `stage: "qte_lockpick"` (`r2=0, l2=0, lx=0`, fast `[0.82..0.95]` slew with `camAlignLastSign` LOCKED
+      // for the entire burst so noisy mid-burst sign flips in c15/c20 can NEVER ping-pong!) until `|θ| <= 28°` or `1.4s` timeout!
       // v177-stealth-gps-and-conversion-cure (#1490 E207 c05->c06 f=0..18 `賽樂斯特 PMP 700` drag-out in 0.3s!):
       // Suppress stationary `r2=0` `camera_align_to_car_nose` for the first 3.5s after a fresh steal or Map close
       // (`suppressEarlyCameraAlignSec` / `postStealWindowSec > 0`) so angry owners cannot yank Jason out!
@@ -2272,25 +2274,22 @@
         vfdNow && vfdNow.trustedArrow
       );
       if (camAlignActive) {
-        if (!canCameraAlignNow || vfdNow.absHeadingDeg <= 18.0 || camAlignElapsedSec >= 2.5) {
-          const timedOutAlign = Boolean(canCameraAlignNow && vfdNow.absHeadingDeg > 18.0 && camAlignElapsedSec >= 2.5);
+        if (!canCameraAlignNow || vfdNow.absHeadingDeg <= 28.0 || camAlignElapsedSec >= 1.4) {
+          const timedOutAlign = Boolean(canCameraAlignNow && vfdNow.absHeadingDeg > 28.0 && camAlignElapsedSec >= 1.4);
           camAlignActive = false;
           camAlignElapsedSec = 0;
-          camAlignCooldownSec = timedOutAlign ? 4.0 : 0.8;
+          camAlignCooldownSec = timedOutAlign ? 4.5 : 1.0;
         }
-      } else if (canCameraAlignNow && camAlignCooldownSec <= 0 && vfdNow.absHeadingDeg > 32.0) {
+      } else if (canCameraAlignNow && camAlignCooldownSec <= 0 && vfdNow.absHeadingDeg >= 55.0) {
         camAlignActive = true;
         camAlignElapsedSec = 0;
         camAlignLastSign = vfdNow.arrowHeadingDeg >= 0 ? 1 : -1;
       }
       if (camAlignActive) {
         camAlignElapsedSec += dt;
-        // Empirically verified `#1426`: pushing `rx` with SAME SIGN as `arrowHeadingDeg` shrinks `|arrowHeadingDeg| -> 0°`!
-        // Hold stable sign near `±180°` wrap seam (`|θ| >= 165°`) so `±179°` jitter never oscillates left-right!
-        if (vfdNow.absHeadingDeg < 165.0 && Math.abs(vfdNow.arrowHeadingDeg) >= 2.0) {
-          camAlignLastSign = vfdNow.arrowHeadingDeg >= 0 ? 1 : -1;
-        }
-        const rxMagAlign = clamp(0.55 + ((vfdNow.absHeadingDeg - 32.0) / 88.0) * 0.30, 0.55, 0.85);
+        // Empirically verified `#1426` + `#1498`: push `rx` SAME SIGN as initial `arrowHeadingDeg`, LOCKING
+        // `camAlignLastSign` for the entire <=1.4s burst (`[0.82..0.95]` fast pan -> ~3x faster than 0.55 crawl, 0 ping-pong!).
+        const rxMagAlign = clamp(0.82 + ((Math.max(55.0, vfdNow.absHeadingDeg) - 55.0) / 125.0) * 0.13, 0.82, 0.95);
         const alignRx = Number((camAlignLastSign * rxMagAlign).toFixed(3));
         egoStuckTimer = 0;
         wallWedgeTimer = 0;

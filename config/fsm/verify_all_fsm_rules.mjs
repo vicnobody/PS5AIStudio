@@ -22632,7 +22632,7 @@ test("Pit Stop 204 (#1421/#1423 v173-vehicle-frame-depth — 2/6 Option A Camera
       assert.equal(r.action.r2, 0);
       assert.equal(r.action.l2, 0);
       assert.equal(r.action.lx, 0);
-      assert.ok(r.action.rx >= 0.55 && r.action.rx <= 0.85, `+θ MUST slew rx > 0 in [0.55..0.85], got ${r.action.rx}`);
+      assert.ok(r.action.rx >= 0.82 && r.action.rx <= 0.95, `+θ MUST slew rx > 0 in [0.82..0.95], got ${r.action.rx}`);
     } else if (i >= 6 && r.action.stage === "driving") {
       resumedDrivePos = true;
     }
@@ -22657,9 +22657,9 @@ test("Pit Stop 204 (#1421/#1423 v173-vehicle-frame-depth — 2/6 Option A Camera
     if (r.done) break;
     assert.equal(r.flags.lastMaskedInputs.length, 0);
     if (r.action.tag === "pos:camera_align_to_car_nose") {
-      if (i < 4 && r.action.rx <= -0.55) sawNegRx = true;
+      if (i < 4 && r.action.rx <= -0.82) sawNegRx = true;
       if (i >= 4) wrapSigns.add(Math.sign(r.action.rx));
-    } else if (i >= 25) {
+    } else if (i >= 15 && i < 22) {
       sawTimeoutExit = true;
       assert.ok(r.action.r2 <= 0.30 + 1e-6 && r.action.l2 === 0, `post-timeout out-of-FOV drive MUST cap r2<=0.30 & l2=0, got r2=${r.action.r2} l2=${r.action.l2}`);
     }
@@ -22680,7 +22680,7 @@ test("Pit Stop 204 (#1421/#1423 v173-vehicle-frame-depth — 2/6 Option A Camera
       dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 5.0, egoSpeed: 0.25, minimapDiff: 6.0,
       isWanted: false, wantedLevel: 0,
       minimapGpsConf: 0.85, minimapNavSteer: 0.15,
-      arrowDetected: true, arrowHeadingDeg: 45.0, arrowConfidence: 0.90,
+      arrowDetected: true, arrowHeadingDeg: 75.0, arrowConfidence: 0.90,
       carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
     }));
     if (r.done) break;
@@ -23498,6 +23498,80 @@ test("Pit Stop 208 (#1490 v177-stealth-gps-and-conversion-cure — 4/4 Instant R
   }
   assert.equal(sawSkipTag, true, "skipping 沒有興趣 branch MUST emit pos:set_paynspray_skip_branch!");
   assert.equal(sawCrossWpTag, true, "locking open branch MUST emit pos:set_paynspray_waypoint on cross!");
+});
+
+test("Pit Stop 209 (#1498 v178-fast-cam-align-cure — Fast Sideways-Only Camera Align & Locked Sign (E208 c14/c15/c20 42.7s Dead-Stop Cure)): (a) forward-facing 32°..54° emits 0 camera_align dead-stops and drives smoothly forward, (b) >=55° slews fast [0.82..0.95] & exits cleanly <=28°, (c) noisy mid-burst sign flips (-75°/+80°/-65°/+90°) hold 1 locked rx sign (0 ping-pong!) and time out fast at 1.4s into 4.5s cooldown!", () => {
+  // (a) Forward-facing 36°..54° -> ZERO camera_align_to_car_nose stops!
+  const hFwd = createHost({ matcher: () => 0.0 });
+  hFwd.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let fwdAlign = 0, fwdDrive = 0;
+  for (let i = 0; i < 20; i++) {
+    const hdg = i % 2 === 0 ? 42.0 : -54.0;
+    const r = hFwd.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 5.0, egoSpeed: 0.25, minimapDiff: 6.0,
+      minimapGpsConf: 1.0, minimapNavSteer: 0.15,
+      arrowDetected: true, arrowHeadingDeg: hdg, arrowConfidence: 0.90, carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+      upperHoodLCR: [0.80, 0.85, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.88, 0.85, 0.85, 0.8, 0.8],
+      corridorRoad9:  [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:camera_align_to_car_nose") fwdAlign++;
+    if (r.action.stage === "driving" && r.action.r2 > 0) fwdDrive++;
+  }
+  assert.equal(fwdAlign, 0, `forward-facing 32°..54° MUST emit 0 camera_align dead-stops, got ${fwdAlign}`);
+  assert.ok(fwdDrive >= 18, `forward-facing 32°..54° MUST keep driving smoothly, got ${fwdDrive}`);
+
+  // (b) Sideways 78° -> 26°: fast slew [0.82..0.95] & clean exit at <=28°!
+  const hSide = createHost({ matcher: () => 0.0 });
+  hSide.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let sideAlign = 0, exitedAt28 = false;
+  for (let i = 0; i < 15; i++) {
+    const hdg = i < 4 ? (78.0 - i * 16.0) : 26.0; // i=0:78, i=1:62, i=2:46, i=3:30, i=4:26 (<=28 -> exit!)
+    const r = hSide.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 1.0, minimapGpsConf: 0.90,
+      arrowDetected: true, arrowHeadingDeg: hdg, arrowConfidence: 0.90, carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:camera_align_to_car_nose") {
+      sideAlign++;
+      assert.ok(r.action.rx >= 0.82 && r.action.rx <= 0.95, `fast slew MUST be in [0.82..0.95], got ${r.action.rx}`);
+    } else if (i >= 4 && r.action.stage === "driving") {
+      exitedAt28 = true;
+    }
+  }
+  assert.equal(sideAlign, 4, `expected 4 fast slew ticks from 78° -> 30° before exiting at 26°, got ${sideAlign}`);
+  assert.equal(exitedAt28, true, "must resume driving cleanly as soon as |θ|<=28°!");
+
+  // (c) E208 c15/c20 noisy mid-burst sign flips (-75°/+80°/-65°/+90°) -> 1 locked rx sign & 1.4s timeout + 4.5s cooldown!
+  const hPing = createHost({ matcher: () => 0.0 });
+  hPing.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const pingSeq = [-75.0, 80.0, -65.0, 90.0, -70.0, 85.0];
+  const signs = new Set();
+  let burst1Ticks = 0, cooldownReentered = false;
+  for (let i = 0; i < 55; i++) {
+    const hdg = pingSeq[i % pingSeq.length];
+    const r = hPing.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 1.0, minimapGpsConf: 0.90,
+      arrowDetected: true, arrowHeadingDeg: hdg, arrowConfidence: 0.90, carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:camera_align_to_car_nose") {
+      if (i < 16) {
+        burst1Ticks++;
+        signs.add(Math.sign(r.action.rx));
+        assert.ok(Math.abs(r.action.rx) >= 0.82 && Math.abs(r.action.rx) <= 0.95);
+      } else if (i < 55) {
+        cooldownReentered = true;
+      }
+    }
+  }
+  assert.equal(signs.size, 1, `locked sign MUST prevent c15/c20 rx ping-pong, got signs=${JSON.stringify([...signs])}`);
+  assert.ok(burst1Ticks >= 13 && burst1Ticks <= 15, `burst MUST time out cleanly at 1.4s (14 ticks), got ${burst1Ticks}`);
+  assert.equal(cooldownReentered, false, "4.5s post-timeout cooldown MUST prevent rapid re-entry into camera_align!");
 });
 
 // ---------------------------------------------------------------------------
