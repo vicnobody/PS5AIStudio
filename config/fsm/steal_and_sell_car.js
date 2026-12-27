@@ -4628,12 +4628,11 @@
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
-            globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+            clearStolenSedanConfirmation();
             summary.payNSprayMarked = false;
             summary.payNSpraySkippedAlreadyActive = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
-            summary.stolenSedanConfirmed = false;
             globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
             break;
           }

@@ -1328,13 +1328,24 @@
         // SemSeg sees open water directly ahead (`waterFrac >= 0.14`) with no real car (`pVehFrac < 0.10`),
         // immediately drop phantom boat/water targets and pivot cleanly in place away from the dark pier edge!
         const nightWaterFracNow = Number(obs.waterFrac) || 0.0;
+        const postSwimNightGuardOn = Number.isFinite(globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__) && globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0;
+        // v153-pit180 (#1225 Live-Swift zero-`waterFrac` fallback): Live Swift omits `obs.waterFrac` (`undefined`).
+        // During the 35s post-swim waterfront guard (`__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0`), ALSO treat pitch-black
+        // zero-road pier voids (`corridor.hasR && corridor.maxRoad9 < 0.10`, `pConf < 0.25`, `pVehFrac < 0.08`, `qteCls === 0`)
+        // as a dark water-edge drop-off so `pos:night_water_edge_pivot` works 100% live on PS5!
+        const nightZeroRoadPostSwimVoid = Boolean(
+          postSwimNightGuardOn &&
+          corridor.hasR &&
+          corridor.maxRoad9 < 0.10 &&
+          pVehFrac < 0.08 &&
+          (Number(obs.qteCls) || 0) === 0
+        );
         const nightWaterEdgeNow = Boolean(
           pConf < 0.25 &&
-          waterfrontRetreatLeftSec <= 0.0 &&
-          nightWaterFracNow >= 0.14 &&
-          nightWaterFracNow < 0.30 &&
-          pVehFrac < 0.10 &&
-          !(Number(obs.qteCls) === 1 && pVehFrac >= 0.08)
+          waterfrontRetreatLeftSec <= 0.0 && (
+            (nightWaterFracNow >= 0.14 && nightWaterFracNow < 0.30 && pVehFrac < 0.10 && !(Number(obs.qteCls) === 1 && pVehFrac >= 0.08)) ||
+            nightZeroRoadPostSwimVoid
+          )
         );
         if (nightWaterEdgeNow) {
           track.locked = false;

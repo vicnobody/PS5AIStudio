@@ -1870,14 +1870,15 @@
           hasMmEv && mmEv >= 2.2 &&
           hasFlowEv && flowEv >= 0.012
         );
-        if ((hasFlowEv && flowEv >= 0.026) || nightOpenRollEv) {
+        const hcHighSpeedMmEv = Boolean(hasMmEv && mmEv >= 10.0);
+        if ((hasFlowEv && flowEv >= 0.026) || hcHighSpeedMmEv || nightOpenRollEv) {
           hcEv.moveResetSec += dt;
           if (hcEv.moveResetSec >= 1.2) {
             hcEv.zeroFlowSec = 0;
             hcEv.failedUnstucks = 0;
           }
         } else if (hasFlowEv && flowEv < 0.018 && r2 >= 0.12 && l2 < 0.20) {
-          hcEv.moveResetSec = 0;
+          hcEv.moveResetSec = Math.max(0, hcEv.moveResetSec - dt * 0.5);
           hcEv.zeroFlowSec += dt;
           if (
             ((hcEv.zeroFlowSec + 1e-6) >= 12.5 && hcEv.failedUnstucks >= 1) ||
@@ -1921,7 +1922,7 @@
             hcEv.failedUnstucks = 0;
           }
         } else {
-          hcEv.moveResetSec = 0;
+          hcEv.moveResetSec = Math.max(0, hcEv.moveResetSec - dt * 0.25);
         }
 
         // v140-pit165 (#1138 E165 c06 f=2367..2491 `in_combat` police cruiser block `r2=0, l2=0` paralysis cure!):

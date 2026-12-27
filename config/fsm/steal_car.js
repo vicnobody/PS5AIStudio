@@ -293,6 +293,9 @@
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu", bypassed: false, elapsed: 0 };
     }
+    // v153-pit180 (#1227/#1228 E180 c06->c07): Fresh vehicle boarding ALWAYS clears any previous car's
+    // high-centered state so old failed unstucks / evade interrupts NEVER leak into a newly stolen car!
+    globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
     // Pit Stop 120 (#978 v113-pit120) + v151-pit178 (#1216 E178 c06):
     // NEVER stand still in `steal_hold_tri` / `lockpick` / `steal_post_lockpick_board` while under melee attack (`in_combat` or `警告 本地人`)!
     function isStealCombatNow(obsC) {

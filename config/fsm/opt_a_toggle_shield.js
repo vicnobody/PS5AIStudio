@@ -4473,6 +4473,13 @@
             elapsed += pdt;
             if (probeHoldLeft > 0) probeHoldLeft = Math.max(0, probeHoldLeft - pdt);
           }
+          // v153-pit180 (#1227/#1228 E180 c07 f=271->401): Pre-ignition unstucks while the engine was still off
+          // MUST NOT count as physical high-centered wedges once `pos:blind_hotwire_probe` starts the car!
+          hcOpt.zeroFlowSec = 0;
+          hcOpt.failedUnstucks = 0;
+          hcOpt.moveResetSec = 0;
+          hcOpt.evadeInterrupted = false;
+          zeroDispUnstuckFails = 0;
           recentHotwireGraceSec = 10.0;
           continue;
         }
@@ -4667,7 +4674,17 @@
         !k3EngineOff &&
         !isActiveRollRockNow
       ) {
-        if ((hasFlowWedged && flowMagWedged >= 0.026) || (hcOpt.failedUnstucks === 0 && openRoadRollingProven)) {
+        // v153-pit180 (#1227/#1228 E180 c07 f=511..1120 nighttime rolling green `冒險家 野牛` false abandon cure!):
+        // 1) When NOT wanted (`!isWantedWedgedNow`, zero police minimap flash!), `minimapDiff >= 3.5` proves real
+        //    physical street displacement even when pitch-black night asphalt optical flow hovers at `0.015..0.025`!
+        //    Similarly `minimapDiff >= 10.0` (high-speed escape) always counts as moving even if wanted!
+        // 2) Decay `hcOpt.moveResetSec` smoothly instead of hard-zeroing on a single dark-asphalt flow dip.
+        // 3) NEVER accumulate `hcOpt.zeroFlowSec` OR fire `highCenteredAbandoned` on a non-wanted vehicle whose live
+        //    `minimapDiff >= 2.5` (actively rolling at `mmd=3.0..5.9`!). Preserves 100% of 1★ wanted curb traps (`E173 c08`)!
+        const hcRollingNonWanted = Boolean(!isWantedWedgedNow && hasMmDiffWedged && mmDiffWedged >= 3.5);
+        const hcHighSpeedMm = Boolean(hasMmDiffWedged && mmDiffWedged >= 10.0);
+        const hcNonWantedMovingNow = Boolean(!isWantedWedgedNow && hasMmDiffWedged && mmDiffWedged >= 2.5);
+        if ((hasFlowWedged && flowMagWedged >= 0.026) || hcRollingNonWanted || hcHighSpeedMm || (hcOpt.failedUnstucks === 0 && openRoadRollingProven)) {
           hcOpt.moveResetSec += dt;
           if (hcOpt.moveResetSec >= 1.2) {
             hcOpt.zeroFlowSec = 0;
@@ -4675,14 +4692,16 @@
             hcOpt.evadeInterrupted = false;
           }
         } else if (
+          !hcNonWantedMovingNow &&
           hasFlowWedged &&
           flowMagWedged < 0.018 &&
           ((act.r2 >= 0.12 && act.l2 < 0.20) || isActiveReverseNow)
         ) {
-          hcOpt.moveResetSec = 0;
+          hcOpt.moveResetSec = Math.max(0, hcOpt.moveResetSec - dt * 0.5);
           hcOpt.zeroFlowSec += dt;
           if (
             !isActiveReverseNow &&
+            (isWantedWedgedNow || !hasMmDiffWedged || mmDiffWedged < 2.0) &&
             ((hcOpt.failedUnstucks >= 2 && (hcOpt.zeroFlowSec + 1e-6) >= 13.5) ||
               (hcOpt.evadeInterrupted && hcOpt.failedUnstucks >= 1 && (hcOpt.zeroFlowSec + 1e-6) >= 13.5))
           ) {
@@ -4722,9 +4741,10 @@
           if (hcOpt.moveResetSec >= 1.2) {
             hcOpt.zeroFlowSec = 0;
             hcOpt.failedUnstucks = 0;
+            hcOpt.evadeInterrupted = false;
           }
         } else {
-          hcOpt.moveResetSec = 0;
+          hcOpt.moveResetSec = Math.max(0, hcOpt.moveResetSec - dt * 0.25);
         }
       }
 

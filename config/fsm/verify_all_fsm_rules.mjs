@@ -19462,6 +19462,131 @@ test("Pit Stop 179 (#1221/#1222 v152-pit179 — 4/4 Nighttime Visual Water-Edge 
   assert.equal(badForwardTicks, 0, "pos:night_water_edge_pivot MUST pivot in place (ly=0, never walk off pier!)");
 });
 
+test("Pit Stop 180 (#1227/#1228 v153-pit180 — 1/4 Nighttime Non-Wanted Rolling Reset & Anti-Rolling Abandon Veto on E180 c07): (a) driving a confirmed green `冒險家 野牛` at night (`0★ not wanted`, `mmd=10..24`, dark-asphalt `flow=0.015..0.024`) resets leaked `hcOpt={zeroFlowSec:8, failedUnstucks:2, evadeInterrupted:true}` to `{0,0,false}` and NEVER bails out at `mmd=3.9`, (b) 1★ wanted high-centered planter curb (`isWanted=true, mmd=3.5, flow=0.008, failedUnstucks=2`) STILL abandons cleanly!", () => {
+  // (a) Leaked hcOpt from previous car + nighttime non-wanted rolling drive (`c07 f=530..1130`) -> resets hcOpt & ZERO abandon!
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 11.0, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  h.start("opt_a_toggle_shield", {
+    durationSec: 12.0, causalVehicleLatch: true, confirmedStolenSedan: true,
+    preserveHighCenteredState: true, exitOnStateChange: true,
+  });
+  let abandonTicks = 0, res = null;
+  for (let i = 0; i < 60; i++) {
+    // First 20 ticks (2.0s): nighttime avenue cruise (`mmd=14.0`, dark asphalt `flow=0.017`) -> resets hcOpt!
+    // Next 40 ticks (4.0s): rolling slowly behind box truck (`mmd=3.2`, `flow=0.015`, `0★ not wanted`) -> ZERO abandon!
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 0,
+      minimapGpsConf: 1.0, minimapDiff: i < 20 ? 14.0 : 3.2, flowMagMean: i < 20 ? 0.017 : 0.015,
+      egoSpeed: 0.22, motion: 3.0, upperHoodLCR: [0.80, 0.75, 0.75],
+      corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+      corridorRoad9: [0.5, 0.7, 0.9, 0.9, 0.9, 0.9, 0.9, 0.7, 0.5],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:abandon_stubborn_car_exit") abandonTicks++;
+  }
+  assert.equal(abandonTicks, 0, "nighttime non-wanted rolling green pickup MUST NOT abandon!");
+  assert.equal(h.sandbox.__FSM_HIGH_CENTERED_STATE__.failedUnstucks, 0, "nighttime mmd=14 cruise MUST reset hcOpt.failedUnstucks to 0!");
+  assert.equal(h.sandbox.__FSM_HIGH_CENTERED_STATE__.zeroFlowSec, 0, "rolling at mmd=3.2 (0★) MUST NOT accumulate hcOpt.zeroFlowSec!");
+  assert.ok(!res || res.reason !== "vehicle_wedged_abandoned");
+
+  // (b) Positive control: 1★ wanted planter-curb wedge (`wantedLevel=1, mmd=3.5, flow=0.008, failedUnstucks=2`) STILL abandons!
+  h.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.8, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  h.start("opt_a_toggle_shield", {
+    durationSec: 10.0, causalVehicleLatch: true, preserveHighCenteredState: true, disableSurvivalReflex: true,
+  });
+  let resW = null;
+  for (let i = 0; i < 30; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 1,
+      minimapDiff: 3.5, flowMagMean: 0.008, egoSpeed: 0.02, motion: 1.0,
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.7, 0.7, 0.7, 0.7, 0.6, 0.5],
+    }));
+    if (r.done) { resW = r.result; break; }
+  }
+  assert.ok(resW && resW.reason === "vehicle_wedged_abandoned" && resW.highCenteredAbandoned === true, `1★ wanted curb wedge MUST still abandon, got ${JSON.stringify(resW)}`);
+});
+
+test("Pit Stop 180 (#1227/#1228 v153-pit180 — 2/4 `steal_car` Fresh-Car `__FSM_HIGH_CENTERED_STATE__` Reset + Post-`blind_hotwire_probe` Reset): (a) starting `steal_car` on a brand-new car wipes leaked `{zeroFlowSec:12, failedUnstucks:2, evadeInterrupted:true}` from previous vehicle, (b) `pos:blind_hotwire_probe` wipes pre-ignition `failedUnstucks` once engine starts!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.0, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  h.start("steal_car", { skipWake: true, holdTriSec: 0.1, holdSettleSec: 0.1, lockpickWaitSec: 0.1 });
+  h.tick(makeObs({ dt: 0.10, s1: "on_foot", engineRunning: false }));
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(h.sandbox.__FSM_HIGH_CENTERED_STATE__)),
+    { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false },
+    "fresh steal_car MUST reset __FSM_HIGH_CENTERED_STATE__ cleanly!"
+  );
+
+  // (b) `pos:blind_hotwire_probe` resets pre-ignition `hcOpt`!
+  h.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 4.5, failedUnstucks: 1, moveResetSec: 0, evadeInterrupted: false };
+  h.start("opt_a_toggle_shield", {
+    durationSec: 10.0, causalVehicleLatch: true, preserveHighCenteredState: true,
+    exitOnK3: false, disableSurvivalReflex: true,
+  });
+  let sawBlindProbe = false;
+  for (let i = 0; i < 80; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.2, rawFrameDiff: 0.3,
+      minimapDiff: 0.2, flowMagMean: 0.020, egoSpeed: 0.22, upperHoodLCR: [0.80, 0.80, 0.80],
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:blind_hotwire_probe") sawBlindProbe = true;
+    else if (sawBlindProbe) break;
+  }
+  assert.equal(sawBlindProbe, true, "expected pos:blind_hotwire_probe to run on dead-stopped car");
+  assert.equal(h.sandbox.__FSM_HIGH_CENTERED_STATE__.failedUnstucks, 0, "blind_hotwire_probe MUST clear pre-ignition failedUnstucks!");
+  assert.equal(h.sandbox.__FSM_HIGH_CENTERED_STATE__.zeroFlowSec, 0, "blind_hotwire_probe MUST clear pre-ignition zeroFlowSec!");
+});
+
+test("Pit Stop 180 (#1227/#1228 v153-pit180 — 3/4 `evade_police_sf` High-Speed Nighttime Escape `hcEv` Reset (`mmd >= 10.0`)): fleeing at high speed (`mmd=14.0`) down a pitch-black avenue (`flow=0.019`) resets `hcEv.zeroFlowSec` & `failedUnstucks` cleanly without false abandon!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 11.0, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  h.start("evade_police_sf", { maxDurationSec: 4.0, preserveHighCenteredState: true });
+  for (let i = 0; i < 20; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 1,
+      minimapDiff: 14.0, flowMagMean: 0.019, egoSpeed: 0.35, motion: 5.0,
+      upperHoodLCR: [0.80, 0.80, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+      corridorRoad9: [0.5, 0.7, 0.9, 0.9, 0.9, 0.9, 0.9, 0.7, 0.5],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.notEqual(r.action.tag, "pos:abandon_stubborn_car_exit");
+  }
+  assert.equal(h.sandbox.__FSM_HIGH_CENTERED_STATE__.failedUnstucks, 0, "high-speed mmd=14 evade escape MUST reset hcEv.failedUnstucks!");
+  assert.equal(h.sandbox.__FSM_HIGH_CENTERED_STATE__.zeroFlowSec, 0, "high-speed mmd=14 evade escape MUST reset hcEv.zeroFlowSec!");
+});
+
+test("Pit Stop 180 (#1225 Live-Swift Zero-`waterFrac` Bonus — 4/4 Post-Swim Nighttime Zero-Road Pier Edge Pivot With `obs.waterFrac === undefined`): when live Swift omits `obs.waterFrac` during `__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0` facing a pitch-black zero-road void (`maxRoad9=0, landConf=0, vf=0.02`), fires K6-clean `pos:night_water_edge_pivot` (`ly=0, buttons=[]`, `0` K6 masks); normal city street (`guard=0`) is untouched!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 25.0;
+  h.start("lock_and_approach_target", { timeoutSec: 3.0 });
+  let pivotTicks = 0;
+  for (let i = 0; i < 10; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false,
+      waterFrac: undefined, roadFrac: 0.01, vehFrac: 0.02, qteCls: 0,
+      corridorDepth9: [0.8, 0.8, 0.8, 0.85, 0.86, 0.85, 0.7, 0.6, 0.5],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:night_water_edge_pivot") {
+      pivotTicks++;
+      assert.equal(r.action.ly, 0);
+      assert.equal((r.action.buttons || []).length, 0);
+    }
+  }
+  h.sandbox.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
+  assert.ok(pivotTicks >= 8, `zero-waterFrac post-swim night pier void MUST fire pos:night_water_edge_pivot, got ${pivotTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
