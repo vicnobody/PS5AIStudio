@@ -2424,6 +2424,7 @@
     let rev180LeftSec = Number(globalThis.__SWIM_REV180_LEFT_SEC__) || 0;
     let rev180PhaseASec = Number(globalThis.__SWIM_REV180_PHASEA_SEC__) || 0;
     let rev180TurnSign = Number(globalThis.__SWIM_REV180_TURN_SIGN__) || -1.0;
+    let rearLandTurnSign = 0;
     let detourCompletedCount = Number(globalThis.__SWIM_DETOUR_COMPLETED_COUNT__) || 0;
     let swimHoodAnchor = null;
     let noDivePromptSec = 0;
@@ -2563,9 +2564,18 @@
             (exitWaterSumPre >= 0.85 && exitMaxRoad9Pre < 0.08)
           )
         );
+        // v166-pit194 (#1329 E194 c06/c07 under wooden pier timber beams): Floating brown river debris reads
+        // `roadFrac=0.23` while minimap still shows open cyan river ahead (`wA>=0.15, |landBearing|>=0.60, landConf>=0.45`)!
+        // Genuine dry-pier exits (`E179 c08`, `E166 c06`) ALWAYS have `wA === 0.00` (6/6)!
+        const riverStillAheadUnderPierExit = Boolean(
+          mgExitPre &&
+          Number(mgExitPre.landConf) >= 0.45 &&
+          (Number(mgExitPre.waterAhead) || 0) >= 0.15 &&
+          Math.abs(Number(mgExitPre.landBearing) || 0) >= 0.60
+        );
         const genuinelyOnDryLand = Boolean(
           s1 === "in_vehicle" ||
-          (!minimapSaysWaterPre && (
+          (!minimapSaysWaterPre && !riverStillAheadUnderPierExit && (
             exitRoadFracPre >= 0.05 ||
             exitMaxRoad9Pre >= 0.10 ||
             (mgExitPre && Number(mgExitPre.landConf) >= 0.50 && exitWaterSumPre < 0.35) ||
@@ -2649,16 +2659,18 @@
       const mgDetConf = mgDetPre ? (Number(mgDetPre.landConf) || 0.0) : 0.0;
       const mgDetLB = (mgDetPre && Number.isFinite(Number(mgDetPre.landBearing))) ? Number(mgDetPre.landBearing) : 0.0;
       const jammedAgainstSeawallNow = Boolean(mgDetPre && mgDetWA < 0.12 && mgDetConf >= 0.75);
+      const riverStillAheadUnderPierNow = Boolean(
+        mgDetPre &&
+        mgDetConf >= 0.45 &&
+        mgDetWA >= 0.15 &&
+        Math.abs(mgDetLB) >= 0.60
+      );
 
       // v139-pit164 (#1135 E164 c03..c07 408s steel barge hull + concrete seawall V-corner water trap!):
-      // Detect dead-end water pocket via:
-      //  (a) Dual-wall V-notch (`min(uL, D[0], D[1]) < 0.42 && min(uR, D[7], D[8]) < 0.42`) with low optical flow
-      //      or low progress -> fast 4.5s breakout!
-      //  (b) Single-wall low-flow pin (`flowMagMean < 0.020` beside seawall/barge `min(uL/D01, uR/D78) < 0.46` or
-      //      asymmetric minimap water `wL+wR >= 0.85 && min(wL,wR) <= 0.15`) or low-displacement dead-end (`mmDiff < 2.2`)
-      //      -> triggers at 14.0s (or 6.0s if `seawall_detour` already ran once without escaping!).
-      // Executes uninterrupted 13.1s `pos:swim_to_shore_reverse_180` (Phase A 3.6s `ly=+1.0` reverse back-out +
-      // `rx=±0.42` 180° camera turn toward open water -> Phase B 9.5s sustained open-water escape stroke, 0 K6 masks!).
+      // v166-pit194 (#1329 E194 c06/c07 under wooden pier timber beams):
+      //  - Also detect under-pier stagnant-flow pin (`flow < 0.020 && landConf >= 0.50 && wA >= 0.15 && |lB| >= 0.70`),
+      //  - Gate `mmDiff >= 6.5` decay on `(!hasFlowSw || flowSw >= 0.024)` so arrow-rotation spoof doesn't reset timer,
+      //  - Alternate `rev180TurnSign` parity via `__SWIM_REV180_PHASE__` when `wL===0 && wR===0 && |uL-uR|<0.08`!
       const hasFlowSw = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
       const flowSw = hasFlowSw ? Number(obs.flowMagMean) : 99.0;
       const leftPinchD = Math.min(uL, D[0], D[1]);
@@ -2669,7 +2681,8 @@
           leftPinchD < 0.46 ||
           rightPinchD < 0.46 ||
           frontWallClose ||
-          (mgDetConf >= 0.50 && (mgDetWL + mgDetWR) >= 0.85 && Math.min(mgDetWL, mgDetWR) <= 0.15)
+          (mgDetConf >= 0.50 && (mgDetWL + mgDetWR) >= 0.85 && Math.min(mgDetWL, mgDetWR) <= 0.15) ||
+          (mgDetConf >= 0.50 && mgDetWA >= 0.15 && Math.abs(mgDetLB) >= 0.70)
         )
       );
       const mmLowProgDeadEnd = Boolean(
@@ -2681,7 +2694,7 @@
           vCornerTrapSec += dt * 3.0;
         } else if (sideWallLowFlowPin || mmLowProgDeadEnd) {
           vCornerTrapSec += dt;
-        } else if ((hasFlowSw && flowSw >= 0.032) || (hasMmDiffSwim && mmDiffSwim >= 6.5 && !bothSidesVNotch)) {
+        } else if ((hasFlowSw && flowSw >= 0.032) || (hasMmDiffSwim && mmDiffSwim >= 6.5 && !bothSidesVNotch && (!hasFlowSw || flowSw >= 0.024))) {
           vCornerTrapSec = Math.max(0, vCornerTrapSec - dt * 0.5);
         }
         globalThis.__SWIM_V_CORNER_TRAP_SEC__ = vCornerTrapSec;
@@ -2703,12 +2716,19 @@
           committedTurnLeftSec = 0;
           climbPulseLeftSec = 0;
           ladderClimbHoldLeftSec = 0;
-          // Choose turn direction STRICTLY toward open water (away from concrete seawall / landBearing!)
-          rev180TurnSign = (mgDetConf >= 0.30 && Math.abs(mgDetWL - mgDetWR) >= 0.25)
-            ? (mgDetWL > mgDetWR ? -1.0 : 1.0)
-            : ((mgDetConf >= 0.30 && Math.abs(mgDetLB) >= 0.25)
-              ? (mgDetLB >= 0 ? -1.0 : 1.0)
-              : (uL >= uR ? -1.0 : 1.0));
+          // Choose turn direction STRICTLY toward open water (away from concrete seawall / landBearing!),
+          // alternating parity when `wL===0 && wR===0 && |uL-uR|<0.08` so a boxed pier corner always tries the open side!
+          if (mgDetConf >= 0.30 && Math.abs(mgDetWL - mgDetWR) >= 0.25) {
+            rev180TurnSign = mgDetWL > mgDetWR ? -1.0 : 1.0;
+          } else if (Math.max(mgDetWL, mgDetWR) < 0.15 && (Math.abs(uL - uR) < 0.08 || Math.abs(mgDetLB) >= 0.70)) {
+            const revPhase = Number(globalThis.__SWIM_REV180_PHASE__) || 0;
+            rev180TurnSign = (revPhase % 2 === 0) ? -1.0 : 1.0;
+            globalThis.__SWIM_REV180_PHASE__ = (revPhase + 1) % 2;
+          } else if (mgDetConf >= 0.30 && Math.abs(mgDetLB) >= 0.25) {
+            rev180TurnSign = mgDetLB >= 0 ? -1.0 : 1.0;
+          } else {
+            rev180TurnSign = uL >= uR ? -1.0 : 1.0;
+          }
           rev180PhaseASec = 3.6;
           rev180LeftSec = 13.1; // 3.6s Phase A reverse-180 back-out + 9.5s Phase B sustained open-water escape!
           globalThis.__SWIM_REV180_TURN_SIGN__ = rev180TurnSign;
@@ -2786,6 +2806,7 @@
         }
       }
       const dryPierClimbedNow = Boolean(
+        !riverStillAheadUnderPierNow &&
         s1 === "on_foot" &&
         !detectSwimOcrPrompt(obs) &&
         (Number(obs.waterFrac) || 0) < 0.12 &&
@@ -2902,12 +2923,12 @@
         climbPulseLeftSec -= dt;
         const diveScNowL = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
         const lowEgoSpeedLad = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed)) && Number(obs.egoSpeed) < 0.12;
-        const divePromptDropped = everSawDivePrompt && diveScNowL < 0.50;
+        const divePromptDropped = everSawDivePrompt && diveScNowL < 0.50 && !swimOcrInLoop && !riverStillAheadUnderPierNow;
         const ladderGrabLikely =
           (uC < 0.35 && (motion < 1.8 || lowEgoSpeedLad)) ||
-          (committedWallFollowLeftSec > 0 && committedTurnLeftSec <= 0 && (motion < 1.8 || lowEgoSpeedLad)) ||
+          (committedWallFollowLeftSec > 0 && committedTurnLeftSec <= 0 && !(riverStillAheadUnderPierNow && uC >= 0.50) && (motion < 1.8 || lowEgoSpeedLad)) ||
           divePromptDropped ||
-          (sawInWaterState && s1 !== "in_water");
+          (sawInWaterState && s1 !== "in_water" && !riverStillAheadUnderPierNow && (uC < 0.45 || motion < 2.2 || lowEgoSpeedLad || divePromptDropped));
         if (climbPulseLeftSec <= 0 && climbUseSquare && ladderGrabLikely) {
           ladderClimbHoldLeftSec = 2.5;
         }
@@ -2962,12 +2983,12 @@
         climbPulseLeftSec = Math.max(0, p.climbPulseSec - dt);
         const diveScTrigL = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
         const lowEgoSpeedTrig = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed)) && Number(obs.egoSpeed) < 0.12;
-        const divePromptDroppedTrig = everSawDivePrompt && diveScTrigL < 0.50;
+        const divePromptDroppedTrig = everSawDivePrompt && diveScTrigL < 0.50 && !swimOcrInLoop && !riverStillAheadUnderPierNow;
         const ladderGrabTrig =
           (uC < 0.35 && (motion < 1.8 || lowEgoSpeedTrig)) ||
-          (committedWallFollowLeftSec > 0 && committedTurnLeftSec <= 0 && (motion < 1.8 || lowEgoSpeedTrig)) ||
+          (committedWallFollowLeftSec > 0 && committedTurnLeftSec <= 0 && !(riverStillAheadUnderPierNow && uC >= 0.50) && (motion < 1.8 || lowEgoSpeedTrig)) ||
           divePromptDroppedTrig ||
-          (sawInWaterState && s1 !== "in_water");
+          (sawInWaterState && s1 !== "in_water" && !riverStillAheadUnderPierNow && (uC < 0.45 || motion < 2.2 || lowEgoSpeedTrig || divePromptDroppedTrig));
         if (climbPulseLeftSec <= 0 && climbUseSquare && ladderGrabTrig) {
           ladderClimbHoldLeftSec = 2.5;
         }
@@ -3167,8 +3188,28 @@
           rx = clamp(combinedUnderBridgeX * 0.48, -0.42, 0.42);
           tag = "pos:swim_to_shore_under_bridge";
         } else if (geoSwim) {
-          lx = clamp(geoSwim.landBearing * 0.90, -0.85, 0.85);
-          rx = Math.abs(geoSwim.landBearing) > 0.18 ? clamp(geoSwim.landBearing * 0.42, -0.42, 0.42) : 0.0;
+          // v166-pit194 (#1329 E194 c06/c07 under wooden pier timber beams):
+          // Eliminate 55x ±180° `landBearing` sign-flip oscillation via `rearLandTurnSign` hysteresis (latch at
+          // `|lB| >= 0.70`, hold until `< 0.40`, alternating parity across repeated latches via `__SWIM_REAR_TURN_PHASE__`)
+          // AND apply K6-clean `ly = +0.45` backstroke-pivot OUT from under overhanging pier beams when `|lB| >= 0.75`!
+          const lbSw = Number(geoSwim.landBearing) || 0.0;
+          const absLbSw = Math.abs(lbSw);
+          if (absLbSw >= 0.70) {
+            if (rearLandTurnSign === 0) {
+              const rearPhase = Number(globalThis.__SWIM_REAR_TURN_PHASE__) || 0;
+              const baseRearSign = lbSw < 0 ? -1.0 : 1.0;
+              rearLandTurnSign = (rearPhase % 2 === 0) ? baseRearSign : -baseRearSign;
+              globalThis.__SWIM_REAR_TURN_PHASE__ = (rearPhase + 1) % 2;
+            }
+          } else if (absLbSw < 0.40) {
+            rearLandTurnSign = 0;
+          }
+          const effLbSw = rearLandTurnSign !== 0 ? (rearLandTurnSign * absLbSw) : lbSw;
+          lx = clamp(effLbSw * 0.90, -0.85, 0.85);
+          rx = Math.abs(effLbSw) > 0.18 ? clamp(effLbSw * 0.42, -0.42, 0.42) : 0.0;
+          if (absLbSw >= 0.75) {
+            ly = 0.45;
+          }
           tag = "pos:swim_to_shore_stroke";
         } else {
           lx = shore.mode === "open_water_scan"

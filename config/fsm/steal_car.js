@@ -314,6 +314,12 @@
     if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) {
       return { ok: false, reason: "cargo_door_pry_veto", cargoDoorVetoed: true, airStealVetoed: true, bypassed: false, elapsed: 0 };
     }
+    // v166-pit194 (#1328/#1330 E194 c01 `[△] 租賃（免費）` / `LOMBIKE` / `LOMB/KE` street bicycle rack):
+    // Veto boarding BEFORE `steal_wake_cam` presses `△` so Jason NEVER rents a free LOMBIKE bicycle on foot!
+    const C_bikeSt = globalThis.__FSM_DRIVING_CORE__;
+    if (!globalShadow && ctx.obs && ctx.obs.s1 === "on_foot" && C_bikeSt && typeof C_bikeSt.detectBicycleOcr === "function" && C_bikeSt.detectBicycleOcr(ctx.obs)) {
+      return { ok: false, reason: "bicycle_rental_kiosk_veto", bicycleVetoed: true, airStealVetoed: true, bypassed: false, elapsed: 0 };
+    }
     if (!globalShadow && !c.assumeAtDoor && isStage53EmptyAirNoCar(ctx.obs)) {
       return { ok: false, reason: "empty_air_no_car_veto", airStealVetoed: true, bypassed: false, elapsed: 0 };
     }

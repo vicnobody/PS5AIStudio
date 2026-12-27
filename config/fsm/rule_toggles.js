@@ -3000,7 +3000,10 @@
     const low = raw.toLowerCase();
     const shopCheck = detectPayNSprayShopOcr(obs);
     if (
+      obs.s1 === "map" ||
+      obs.s1 === "menu" ||
       (shopCheck && (shopCheck.shopOpen || shopCheck.strongShopMenu || shopCheck.pauseOrSettingsUi || shopCheck.sellConfirmModal)) ||
+      compact.indexOf("出售價值") >= 0 ||
       compact.indexOf("儲存遊戲") >= 0 ||
       compact.indexOf("載入遊戲") >= 0 ||
       compact.indexOf("繼續遊戲") >= 0 ||
@@ -3011,10 +3014,13 @@
     }
     return Boolean(
       low.indexOf("lombike") >= 0 ||
+      /lomb[i1l\/]ke|iombine/i.test(raw) ||
       compact.indexOf("華特羅姆") >= 0 ||
       compact.indexOf("自行車") >= 0 ||
       compact.indexOf("腳踏車") >= 0 ||
       compact.indexOf("租借單車") >= 0 ||
+      compact.indexOf("租賃") >= 0 ||
+      compact.indexOf("租借") >= 0 ||
       compact.indexOf("單車") >= 0 ||
       compact.indexOf("單弹") >= 0 ||
       compact.indexOf("踩踏") >= 0 ||
@@ -3022,6 +3028,7 @@
       /旭浮[\s\-–—]*e|翩[\s\-–—]*e/i.test(compact) ||
       low.indexOf("bicycle") >= 0 ||
       low.indexOf("tri-cycles") >= 0 ||
+      /\brent\s*\(/i.test(raw) ||
       /\bscooter\b/i.test(raw) ||
       /\bbmx\b/i.test(raw) ||
       /\bbike\b/i.test(raw) ||

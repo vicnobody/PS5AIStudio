@@ -21428,6 +21428,163 @@ test("Pit Stop 193 (#1322/#1323 v165-pit193 — 3/3 Hostile Driver OCR (`司機`
   assert.equal(penumbra.unsellableCommercial, false, "Maibatsu Penumbra MUST remain 100% sellable!");
 });
 
+test("Pit Stop 194 (#1329 v166-pit194 — 1/4 Under-Pier `rearLandTurnSign` Hysteresis & `ly=+0.45` Backstroke-Pivot (`E194 c06/c07`)): oscillating `landBearing = +0.95 / -0.95` holds ONE consistent turn direction (0 sign flips!) AND outputs K6-clean `ly = +0.45` backstroke-pivot until `|lB| < 0.40` (restoring `ly = -1.0` forward swim)!", () => {
+  const h = createHost({ matcher: (_r, s) => (s && s.id === "swim_dive_r1_prompt_v1") ? 0.85 : 0.0 });
+  h.start("swim_to_shore_sf", { maxDurationSec: 6.0 });
+  let prevSign = 0;
+  let signFlips = 0;
+  let sawBackstroke = false;
+  let sawForwardAfterClear = false;
+  for (let i = 0; i < 30; i++) {
+    const lb = i < 20 ? (i % 2 === 0 ? 0.95 : -0.95) : 0.15;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_water", motion: 3.0, minimapDiff: 5.0, flowMagMean: 0.015,
+      upperHoodLCR: [0.78, 0.77, 0.77],
+      corridorDepth9: [0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78],
+      corridorRoad9: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+      minimapGeo: { landConf: 0.88, waterAhead: 0.26, waterLeft: 0.0, waterRight: 0.0, landBearing: lb, roadAhead: 0.05 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_stroke") {
+      if (i < 20) {
+        const sg = r.action.lx >= 0 ? 1 : -1;
+        if (prevSign !== 0 && sg !== prevSign) signFlips++;
+        prevSign = sg;
+        if (Math.abs(r.action.ly - 0.45) < 0.02) sawBackstroke = true;
+      } else if (r.action.ly <= -0.9) {
+        sawForwardAfterClear = true;
+      }
+    }
+  }
+  assert.equal(signFlips, 0, `oscillating ±0.95 landBearing MUST produce 0 sign flips, got ${signFlips}`);
+  assert.equal(sawBackstroke, true, "|landBearing| >= 0.75 MUST output K6-clean ly=+0.45 backstroke-pivot!");
+  assert.equal(sawForwardAfterClear, true, "once |landBearing| < 0.40, ly MUST return to -1.0 forward swim!");
+});
+
+test("Pit Stop 194 (#1329 v166-pit194 — 2/4 Under-Pier Stagnant-Flow Pin, Flow-Gated `mmDiff>=6.5` Decay & Alternating `rev180TurnSign` (`E194 c06/c07`)): slatted pier (`u=[0.79,0.77,0.77], wL=wR=0, wA=0.26, lB=0.95, flow=0.014, mm=7.5` arrow-spin spoof) accumulates `vCornerTrapSec` -> fires `pos:swim_to_shore_reverse_180` turning LEFT (-1), then alternates RIGHT (+1) on next trigger!", () => {
+  const h = createHost({ matcher: (_r, s) => (s && s.id === "swim_dive_r1_prompt_v1") ? 0.85 : 0.0 });
+  h.start("swim_to_shore_sf", { maxDurationSec: 20.0 });
+  let firstRevSign = 0;
+  for (let i = 0; i < 180; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_water", motion: 3.5, minimapDiff: 7.5, flowMagMean: 0.014, roadFrac: 0.23,
+      upperHoodLCR: [0.79, 0.77, 0.77],
+      corridorDepth9: [0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78],
+      corridorRoad9: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+      minimapGeo: { landConf: 0.88, waterAhead: 0.26, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.95, roadAhead: 0.05 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") {
+      firstRevSign = r.action.rx < 0 ? -1 : 1;
+      break;
+    }
+  }
+  assert.equal(firstRevSign, -1, "1st under-pier rev180 with wL=wR=0 & |uL-uR|<0.08 MUST turn LEFT (-1) toward open river!");
+
+  // 2nd trigger alternates parity to RIGHT (+1)
+  h.sandbox.globalThis.__SWIM_REV180_LEFT_SEC__ = 0;
+  h.sandbox.globalThis.__SWIM_V_CORNER_TRAP_SEC__ = 13.5;
+  h.start("swim_to_shore_sf", { maxDurationSec: 5.0 });
+  let secondRevSign = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_water", motion: 3.5, minimapDiff: 7.5, flowMagMean: 0.014,
+      upperHoodLCR: [0.79, 0.77, 0.77],
+      corridorDepth9: [0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78],
+      corridorRoad9: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+      minimapGeo: { landConf: 0.88, waterAhead: 0.26, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.95, roadAhead: 0.05 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") {
+      secondRevSign = r.action.rx < 0 ? -1 : 1;
+      break;
+    }
+  }
+  assert.equal(secondRevSign, 1, "2nd under-pier rev180 MUST alternate parity to RIGHT (+1)!");
+});
+
+test("Pit Stop 194 (#1329 v166-pit194 — 3/4 `riverStillAheadUnderPier` Veto on False `genuinelyOnDryLand` / `dryPierClimbedNow` & Phantom `ladder_climb` (`E194 c06/c07`)): (a) debris `roadFrac=0.23` with `wA=0.26, |lB|=0.95, landConf=0.88` does NOT wipe `__SWIM_V_CORNER_TRAP_SEC__` or abort `seawall_detour` or fire phantom `ladder_climb`, (b) genuine dry pier (`wA=0.00, maxR9=0.80`) STILL cancels `seawall_detour` and clears counter!", () => {
+  // (a) Under-pier debris flicker (`s1='on_foot', roadFrac=0.25, maxR9=0.40, wA=0.26, lB=0.95`) preserves vCornerTrapSec & seawallDetour & blocks phantom ladder_climb!
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.globalThis.__SWIM_V_CORNER_TRAP_SEC__ = 10.0;
+  h.sandbox.globalThis.__SWIM_DETOUR_LEFT_SEC__ = 6.0;
+  h.start("swim_to_shore_sf", { maxDurationSec: 5.0 });
+  let sawDetourKept = false;
+  for (let i = 0; i < 20; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 5.5, roadFrac: 0.25, waterFrac: 0.0,
+      v3LiveOCRSample: i < 10 ? ["潛水 R1"] : [],
+      upperHoodLCR: [0.78, 0.78, 0.78],
+      corridorRoad9: [0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4],
+      minimapGeo: { landConf: 0.88, waterAhead: 0.26, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.95, roadAhead: 0.10 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_seawall_detour") sawDetourKept = true;
+  }
+  assert.equal(sawDetourKept, true, "debris under pier (`wA=0.26, lB=0.95`) MUST NOT abort active seawall_detour!");
+  assert.ok(Number(h.sandbox.globalThis.__SWIM_V_CORNER_TRAP_SEC__) >= 10.0, "debris under pier MUST NOT wipe __SWIM_V_CORNER_TRAP_SEC__!");
+
+  // Phantom ladder_climb blocked in murky water (`sawInWaterState=true, s1='on_foot', uC=0.78, motion=6.8, wA=0.26, lB=0.95`)
+  const hLad = createHost({ matcher: () => 0.0 });
+  hLad.start("swim_to_shore_sf", { maxDurationSec: 6.0, climbIntervalSec: 1.0, climbPulseSec: 0.10 });
+  let phantomLadderTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = hLad.tick(makeObs({
+      dt: 0.10, s1: i < 2 ? "in_water" : "on_foot", motion: 6.8, egoSpeed: 0.25, roadFrac: 0.20,
+      v3LiveOCRSample: ["潛水 R1"],
+      upperHoodLCR: [0.78, 0.78, 0.78],
+      corridorDepth9: [0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78],
+      corridorRoad9: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+      minimapGeo: { landConf: 0.88, waterAhead: 0.26, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.95, roadAhead: 0.05 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_ladder_climb") phantomLadderTicks++;
+  }
+  assert.equal(phantomLadderTicks, 0, `murky water under pier (uC=0.78, mot=6.8) MUST emit 0 phantom ladder_climb ticks, got ${phantomLadderTicks}`);
+
+  // (b) Negative control: genuine dry pier (`wA=0.00, maxR9=0.80`) STILL cancels seawall_detour & clears vCornerTrapSec!
+  const hDry = createHost({ matcher: () => 0.0 });
+  hDry.sandbox.globalThis.__SWIM_V_CORNER_TRAP_SEC__ = 10.0;
+  hDry.sandbox.globalThis.__SWIM_DETOUR_LEFT_SEC__ = 6.0;
+  hDry.start("swim_to_shore_sf", { maxDurationSec: 4.0 });
+  let dryDetourTicks = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hDry.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.50, waterFrac: 0.0,
+      corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+      minimapGeo: { landConf: 0.90, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.80 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:swim_to_shore_seawall_detour") dryDetourTicks++;
+  }
+  assert.equal(dryDetourTicks, 0, "genuine dry pier (wA=0.00) MUST cancel seawall_detour immediately!");
+  assert.equal(Number(hDry.sandbox.globalThis.__SWIM_V_CORNER_TRAP_SEC__) || 0, 0, "genuine dry pier MUST reset __SWIM_V_CORNER_TRAP_SEC__ to 0!");
+});
+
+test("Pit Stop 194 (#1328/#1330 v166-pit194 — 4/4 `LOMBIKE` / `LOMB/KE` / `[△] 租賃（免費）` Bicycle Rental Kiosk Veto (`E194 c01`)): (a) `租賃（免費）`, `LOMB/KE`, `IOMBINE` trigger `detectBicycleOcr`, back off via `pos:avoid_bicycle_rack`, and immediately veto `steal_car` (`bicycle_rental_kiosk_veto`, ZERO `△` presses!), (b) regular car door OCR & Pay 'n' Spray Map Card remain 100% unaffected!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  for (const ocr of [["[△] 租賃（免費）"], ["租賃 ($2)"], ["四 LOMB/KE", "IOMBINE"]]) {
+    assert.equal(C.detectBicycleOcr(makeObs({ s1: "on_foot", v3LiveOCRSample: ocr })), true, `Expected detectBicycleOcr=true for ${JSON.stringify(ocr)}`);
+  }
+  assert.equal(C.detectBicycleOcr(makeObs({ s1: "on_foot", v3LiveOCRSample: ["撬開", "威皮 夕浮"] })), false);
+  assert.equal(C.detectBicycleOcr(makeObs({ s1: "map", v3LiveOCRSample: ["租賃", "給點顏色噴漆店", "出售價值", "$2,530"] })), false);
+
+  // steal_car immediately vetoes `[△] 租賃（免費）` on foot with ZERO triangle presses!
+  h.start("steal_car", { skipWake: false, holdTriSec: 0.25 });
+  const rSt = h.tick(makeObs({
+    dt: 0.10, s1: "on_foot", engineRunning: false,
+    v3LiveOCRSample: ["[△] 租賃（免費）", "LOMB/KE"],
+    traffic: { egoCarVisible: false, egoCarCoverage: 0.14 },
+  }));
+  assert.equal(rSt.done, true, "steal_car at LOMBIKE rental kiosk MUST abort immediately on tick 0!");
+  assert.equal(rSt.result && rSt.result.reason, "bicycle_rental_kiosk_veto");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
