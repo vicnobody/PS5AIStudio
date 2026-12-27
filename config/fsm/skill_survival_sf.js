@@ -2055,6 +2055,10 @@
     let seawallDetourAwaySec = Number(globalThis.__SWIM_DETOUR_AWAY_SEC__) || 0;
     let seawallDetourWaterSign = Number(globalThis.__SWIM_DETOUR_WATER_SIGN__) || 1.0;
     let seawallDetourParallelSign = Number(globalThis.__SWIM_DETOUR_PARALLEL_SIGN__) || 1.0;
+    // v134-pit159 (#1116 E159 c06 37s vertical concrete seawall ladder_climb trap!):
+    // Track consecutive failed 2.5s `swim_to_shore_ladder_climb` holds — after >=2 failed climbs against
+    // a smooth concrete wall (even when `minimapGeo.landConf === 0`!), immediately launch a 12s parallel seawall detour!
+    let consecutiveFailedLadderClimbs = Number(globalThis.__SWIM_FAILED_LADDER_CLIMBS__) || 0;
     let swimHoodAnchor = null;
     let noDivePromptSec = 0;
     let everSawDivePrompt = false;
@@ -2183,6 +2187,7 @@
           globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
           globalThis.__SWIM_DETOUR_LEFT_SEC__ = 0;
           globalThis.__SWIM_DETOUR_AWAY_SEC__ = 0;
+          globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
           if (s1 !== "in_vehicle") {
             globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
           }
@@ -2298,10 +2303,13 @@
         continue;
       }
 
-      // Pit Stop 79 (#821 Epoch 79 c05 hands literally on seawall ladder rungs then dropping back in!):
-      // Right after tapping `□` (`pos:swim_to_shore_climb_square`) near a ladder/wall (`uC < 0.35 || s1 !== "in_water" ||
-      // motion < 1.8 || divePrompt < 0.50`), hold 2.5s pure straight-up ladder climb (`ly = -0.95, lx = 0, rx = 0, buttons = []`,
-      // `pos:swim_to_shore_ladder_climb`) so Jason climbs all the way to the top onto dry land!
+      // Pit Stop 79 (#821) + v134-pit159 (#1116 E159 c06 37s smooth vertical concrete seawall trap!):
+      // Hold 2.5s pure straight-up ladder climb (`ly = -0.95, lx = 0, rx = 0, buttons = []`) when grabbing a real ladder.
+      // When the 2.5s hold ends and Jason is STILL in water:
+      //  1) Reset `sinceLastClimbSec = 0` so Jason ALWAYS gets parallel swimming between attempts (no 0ms starvation!),
+      //  2) Increment `consecutiveFailedLadderClimbs` — at `>= 2` failed climbs (5s pushing smooth concrete with NO ladder!),
+      //     immediately launch uninterrupted 12.0s `pos:swim_to_shore_seawall_detour` (2.0s away/pivot + 10.0s parallel
+      //     swim with `cross` stroke) EVEN when `minimapGeo.landConf === 0` (washed-out bayfront minimap)!
       if (ladderClimbHoldLeftSec > 0) {
         ladderClimbHoldLeftSec = Math.max(0, ladderClimbHoldLeftSec - dt);
         yield {
@@ -2315,6 +2323,32 @@
           stage: "on_foot",
           tag: "pos:swim_to_shore_ladder_climb",
         };
+        if (ladderClimbHoldLeftSec <= 0) {
+          sinceLastClimbSec = 0;
+          consecutiveFailedLadderClimbs++;
+          globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = consecutiveFailedLadderClimbs;
+          if (!jammedAgainstSeawallNow && consecutiveFailedLadderClimbs >= 2) {
+            consecutiveFailedLadderClimbs = 0;
+            globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
+            globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
+            seawallFailSec = 0;
+            committedWallFollowLeftSec = 0;
+            committedTurnLeftSec = 0;
+            climbPulseLeftSec = 0;
+            seawallDetourWaterSign = (mgDetConf >= 0.30 && mgDetWR !== mgDetWL)
+              ? (mgDetWR > mgDetWL ? 1.0 : -1.0)
+              : (uR >= uL ? 1.0 : -1.0);
+            const detPhaseL = Number(globalThis.__SWIM_DETOUR_PHASE__) || 0;
+            seawallDetourParallelSign = (detPhaseL % 2 === 0) ? 1.0 : -1.0;
+            globalThis.__SWIM_DETOUR_PHASE__ = (detPhaseL + 1) % 2;
+            seawallDetourAwaySec = 2.0;
+            seawallDetourLeftSec = 12.0;
+            globalThis.__SWIM_DETOUR_WATER_SIGN__ = seawallDetourWaterSign;
+            globalThis.__SWIM_DETOUR_PARALLEL_SIGN__ = seawallDetourParallelSign;
+            globalThis.__SWIM_DETOUR_AWAY_SEC__ = seawallDetourAwaySec;
+            globalThis.__SWIM_DETOUR_LEFT_SEC__ = seawallDetourLeftSec;
+          }
+        }
         elapsed += dt;
         continue;
       }
@@ -2368,9 +2402,12 @@
       // tighten climb cadence to 1.2s and ALWAYS pulse K6-clean `square` (`□` ladder/ledge grab) so Jason never swims past a seawall ladder!
       const nearSeawallClimbNow = frontWallClose || committedWallFollowLeftSec > 0;
       const pureOpenScanCruise = shore.mode === "open_water_scan" && !shore.nearShore && !nearSeawallClimbNow && motion >= p.lowMotionThresh && elapsed >= 8.0;
-      const effClimbInterval = nearSeawallClimbNow
+      let effClimbInterval = nearSeawallClimbNow
         ? Math.min(p.climbIntervalSec, 1.2)
         : (pureOpenScanCruise ? Math.max(p.climbIntervalSec, 6.0) : p.climbIntervalSec);
+      if (consecutiveFailedLadderClimbs >= 1) {
+        effClimbInterval = Math.max(effClimbInterval, 2.2);
+      }
       const shouldClimbNow =
         sinceLastClimbSec >= effClimbInterval &&
         (shore.nearShore || nearSeawallClimbNow || motion < p.lowMotionThresh || elapsed >= 3.0);

@@ -5005,6 +5005,7 @@
           summary.sold = verifiedSaleRes;
           if (summary.sold) {
             causalVehicleLatched = false;
+            globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
             summary.payNSprayMarked = false;
             summary.payNSpraySkippedAlreadyActive = false;
             summary.alreadyInVehicle = false;
@@ -5040,6 +5041,7 @@
       summary.lastNearDoorReason = null;
       if (!isAlreadyInVehicle(ctx.obs) && !causalVehicleLatched) {
         summary.payNSprayMarked = false;
+        globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
       }
       if (!cycleYielded) {
         const idleStage = (ctx.obs.s1 === "in_vehicle" || causalVehicleLatched || isFalseMenuLiveDriveMission(ctx.obs)) ? "driving" : (ctx.obs.s1 === "menu" ? "sell_car_menu" : "on_foot");

@@ -476,8 +476,11 @@
     let boatOnWaterSec = 0;
     let boatMinimapGeoSec = 0;
     // Pit Stop 90 (#865/#867/#868 Direct User Iron Laws #1 & #2): Instant 0.5s in-seat own-Red-SUV & non-sedan bailout!
+    // v134-pit159 (#1116 E159 c01 f=1253..1273): Track `confirmedLowSedanSec` so a passing GoPostal box van / truck
+    // overlapping our confirmed low sedan (`isConfirmedNonRedSedan >= 1.5s`) NEVER triggers a false geometry-only bailout!
     let ownOrNonSedanEgoSec = 0;
     let sustainedOnFootSec = 0;
+    let confirmedLowSedanSec = Number(globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__) || 0;
     let personalCarNearOnFootSec = Number(globalThis.__PERSONAL_CAR_NEAR_TICKS__) > 0 ? 3.0 : 0.0;
     let personalCarVanishedOnBoard = false;
     const boatAbandonSec = (c.boatAbandonSec !== undefined && Number.isFinite(Number(c.boatAbandonSec)))
@@ -3202,6 +3205,10 @@
       const egoClsNow = (C && typeof C.inspectEgoVehicleClass === "function") ? C.inspectEgoVehicleClass(obs) : null;
       if (obs.s1 === "on_foot") {
         sustainedOnFootSec += dt;
+        if (sustainedOnFootSec >= 2.0) {
+          confirmedLowSedanSec = 0;
+          globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+        }
         if (sustainedOnFootSec >= 2.0 && pcDriveNow && pcDriveNow.visible && pcDriveNow.distNorm < 0.35) {
           personalCarNearOnFootSec = 3.0;
         } else if (personalCarNearOnFootSec > 0) {
@@ -3211,6 +3218,8 @@
       } else if (obs.s1 === "in_vehicle") {
         sustainedOnFootSec = 0;
         if (egoClsNow && egoClsNow.isConfirmedNonRedSedan) {
+          confirmedLowSedanSec = Math.min(60.0, confirmedLowSedanSec + dt);
+          globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = confirmedLowSedanSec;
           personalCarNearOnFootSec = 0;
           personalCarVanishedOnBoard = false;
           globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 0;
@@ -3225,11 +3234,28 @@
       } else {
         sustainedOnFootSec = 0;
       }
+      // v134-pit159 (#1116 E159 c01 f=1253..1273): Once we have continuously driven a confirmed low non-red sedan
+      // (`confirmedLowSedanSec >= 1.5s`), suppress geometry-only `egoTallBoxy` / `egoTopY` bailout spikes caused by
+      // passing delivery vans / buses overlapping our hood! Explicit work/trailer OCR & Red SUV ALWAYS bail out.
+      const commercialIsGeometryOnly = Boolean(
+        egoClsNow &&
+        egoClsNow.unsellableCommercial &&
+        !egoClsNow.heavyWorkPrompt &&
+        !egoClsNow.trailerDetachPrompt &&
+        !egoClsNow.ownRedSuv
+      );
+      const sedanImmuneToPassingBoxyOverlap = Boolean(
+        commercialIsGeometryOnly &&
+        confirmedLowSedanSec >= 1.5
+      );
       const ownOrNonSedanNow = Boolean(
         !allDrivingOff &&
         obs.s1 === "in_vehicle" && (
           personalCarVanishedOnBoard ||
-          (egoClsNow && (egoClsNow.ownRedSuv || egoClsNow.unsellableCommercial))
+          (egoClsNow && (
+            egoClsNow.ownRedSuv ||
+            (egoClsNow.unsellableCommercial && !sedanImmuneToPassingBoxyOverlap)
+          ))
         )
       );
       if (ownOrNonSedanNow) {
@@ -3237,6 +3263,8 @@
         ownOrNonSedanEgoSec += (egoClsNow && egoClsNow.heavyWorkPrompt) ? Math.max(dt, 0.50) : dt;
         if ((ownOrNonSedanEgoSec + 1e-6) >= 0.50) {
           ownOrNonSedanEgoSec = 0;
+          confirmedLowSedanSec = 0;
+          globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
           personalCarNearOnFootSec = 0;
           globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 0;
           const isOwnProtect = Boolean(personalCarVanishedOnBoard || (egoClsNow && egoClsNow.ownRedSuv));

@@ -687,6 +687,11 @@
     let nadirCameraCooldownSec = 0.0;
     let marinaPierSec = 0.0;
     let marinaPierActive = false;
+    // v134-pit159 (#1116 E159 c05 bayfront boardwalk walk-in when minimapGeo.landConf === 0!):
+    let waterfrontVisualSec = 0.0;
+    let waterfrontRetreatLeftSec = 0.0;
+    let waterfrontRetreatSign = 1.0;
+    let waterfrontRetreatCount = 0;
     let seawallLadderStallSec = 0.0;
     let seawallLadderClimbLeftSec = 0.0;
     let fastTrafficOnlySec = 0.0;
@@ -1010,6 +1015,92 @@
       } else {
         marinaPierActive = false;
         marinaPierSec = 0.0;
+      }
+
+      // v134-pit159 (#1116 E159 c05 Bayfront Boardwalk Walk-In Guard — works EVEN when `minimapGeo.landConf === 0`!):
+      // When `s1 === "on_foot"` faces open bay water (`obs.waterFrac >= 0.18`, `vehFrac < 0.12`, `qteCls === 0`),
+      // STOP walking forward into the bay (`ly = -0.98` off the boardwalk!), drop any phantom waterfront lock,
+      // backstep + pivot 180° away from the water (`ly = +0.55, lx = ±0.80, rx = ±0.42`, K6 `on_foot` clean!),
+      // then walk inland toward higher `corridorRoad9` once facing dry land (`waterFrac < 0.16`)!
+      if (obs.s1 === "on_foot") {
+        const wfNow = (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)))
+          ? Number(obs.waterFrac) : 0.0;
+        const vehFracWf = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac)))
+          ? Number(obs.vehFrac) : 0.0;
+        const qteWf = Number(obs.qteCls) || 0;
+        if (wfNow >= 0.18 && vehFracWf < 0.12 && qteWf === 0) {
+          waterfrontVisualSec += dtProbe;
+          const wfTrigger = (wfNow >= 0.30 && (waterfrontVisualSec + 1e-6) >= 0.30) || (waterfrontVisualSec + 1e-6) >= 0.70;
+          if (wfTrigger && waterfrontRetreatLeftSec <= 0.0) {
+            waterfrontRetreatLeftSec = 2.8;
+            waterfrontVisualSec = 0.0;
+            waterfrontRetreatCount++;
+            // Prefer inland road side from corridorRoad9, else minimapGeo.landBearing, else alternate ±1!
+            let leftRoadWf = 0.0;
+            let rightRoadWf = 0.0;
+            for (let ri = 0; ri < 4; ri++) leftRoadWf += Number(corridor.R[ri]) || 0.0;
+            for (let ri = 5; ri < 9; ri++) rightRoadWf += Number(corridor.R[ri]) || 0.0;
+            if (Math.abs(leftRoadWf - rightRoadWf) >= 0.25) {
+              waterfrontRetreatSign = leftRoadWf > rightRoadWf ? -1.0 : 1.0;
+            } else if (mgPier && (Number(mgPier.landConf) || 0) >= 0.20 && Number.isFinite(Number(mgPier.landBearing)) && Math.abs(Number(mgPier.landBearing)) >= 0.15) {
+              waterfrontRetreatSign = Number(mgPier.landBearing) >= 0 ? 1.0 : -1.0;
+            } else {
+              waterfrontRetreatSign = (waterfrontRetreatCount % 2 === 1) ? 1.0 : -1.0;
+            }
+          }
+        } else if (wfNow < 0.12) {
+          waterfrontVisualSec = Math.max(0.0, waterfrontVisualSec - dtProbe * 1.5);
+        }
+        if (waterfrontRetreatLeftSec > 0.0) {
+          waterfrontRetreatLeftSec = Math.max(0.0, waterfrontRetreatLeftSec - dtProbe);
+          track.locked = false;
+          track.dipStreak = 0;
+          closeContactStreakSec = 0.0;
+          phase = "acquire_target";
+          if (waterfrontRetreatLeftSec > 1.3 || wfNow >= 0.16) {
+            // Phase A (backstep + pivot 180° away from boardwalk/water edge, ZERO forward motion into water!)
+            yield {
+              lx: round4(waterfrontRetreatSign * 0.80),
+              ly: 0.55,
+              rx: round4(waterfrontRetreatSign * 0.42),
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:waterfront_boardwalk_retreat",
+            };
+          } else {
+            // Phase B (facing inland dry land `wfNow < 0.16` -> walk cleanly inland toward road!)
+            let bestRoadIdxWf = 4;
+            let bestRoadValWf = -1.0;
+            for (let bi = 0; bi < 9; bi++) {
+              const scWf = (Number(corridor.R[bi]) || 0.0) * 2.0 + (Number(corridor.D[bi]) || 0.5);
+              if (scWf > bestRoadValWf) {
+                bestRoadValWf = scWf;
+                bestRoadIdxWf = bi;
+              }
+            }
+            const inlandSteer = clamp((bestRoadIdxWf - 4) * 0.20, -0.75, 0.75);
+            yield {
+              lx: round4(inlandSteer),
+              ly: -0.90,
+              rx: round4(clamp(inlandSteer * 0.45, -0.42, 0.42)),
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:waterfront_boardwalk_retreat",
+            };
+          }
+          const wdt = stepDt(ctx.obs);
+          totalElapsed += wdt;
+          continue;
+        }
+      } else {
+        waterfrontVisualSec = 0.0;
+        waterfrontRetreatLeftSec = 0.0;
       }
 
       // Pit Stop 94 (#883 E94 c07..c09 / e94_end_frame.png Top-Down Nadir Floor-Stare Camera Recovery!):

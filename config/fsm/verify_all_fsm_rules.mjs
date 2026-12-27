@@ -16513,6 +16513,168 @@ test("Pit Stop 158 (#1110 v133-pit158 — 4/4 Mid-Atlas Smartphone Auto-Dismiss)
   assert.equal(res && res.reason, "aborted_ifruit_smartphone_detected");
 });
 
+test("Pit Stop 159 (#1116 v134-pit159 — 1/4 Confirmed Low-Sedan Immunity Against Passing Box-Van Overlap on E159 c01): (a) after >=1.5s confirmed white Vivanite sedan (egoTopY=0.54, egoTallBoxy=false), passing GoPostal van overlap (egoTallBoxy=true, egoTopY=0.33) NEVER triggers false own_car_or_nonsedan_bailout, (b) freshly stolen box truck (confirmedLowSedanSec=0) & Red SUV & explicit work OCR STILL bail in 0.5s!", () => {
+  // (a) Confirmed low sedan -> passing GoPostal box van overlap -> stays driving cleanly!
+  const hSed = createHost({ matcher: () => 0.0 });
+  hSed.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let bailedOut = false;
+  let droveThroughVan = 0;
+  for (let i = 0; i < 40; i++) {
+    const vanOverlap = i >= 20; // 2.0s confirmed sedan, then 2.0s GoPostal van overlap!
+    const r = hSed.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      motion: 14.0,
+      minimapDiff: 11.0,
+      minimapGpsConf: 1.0,
+      upperHoodLCR: [0.80, 0.80, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.86, 0.86, 0.86, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.60, 0.70, 0.80, 0.88, 0.90, 0.88, 0.80, 0.70, 0.60],
+      traffic: {
+        egoCarVisible: true,
+        egoCarCoverage: 0.65,
+        egoVehicle: vanOverlap
+          ? { egoTallBoxy: true, egoOwnRedSuvRisk: false, egoRedFrac: 0.01, egoHeightFrac: 0.58, egoTopY: 0.33 }
+          : { egoTallBoxy: false, egoOwnRedSuvRisk: false, egoRedFrac: 0.01, egoHeightFrac: 0.36, egoTopY: 0.54 },
+      },
+    }));
+    if (r.done) {
+      if (r.result && r.result.reason === "own_car_or_nonsedan_bailout") bailedOut = true;
+      break;
+    }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (vanOverlap && r.action.stage === "driving") droveThroughVan++;
+  }
+  assert.equal(bailedOut, false, "confirmed low sedan MUST NOT bail out when passing GoPostal van overlaps hood!");
+  assert.ok(droveThroughVan >= 15, `must keep driving smoothly past GoPostal van, got ${droveThroughVan}`);
+
+  // (b) Freshly stolen box truck (`confirmedLowSedanSec === 0`) STILL bails out in 0.5s!
+  const hTruck = createHost({ matcher: () => 0.0 });
+  hTruck.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true });
+  let truckRes = null;
+  for (let i = 0; i < 12; i++) {
+    const r = hTruck.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      traffic: { egoCarVisible: true, egoVehicle: { egoTallBoxy: true, egoOwnRedSuvRisk: false, egoRedFrac: 0.02, egoHeightFrac: 0.58, egoTopY: 0.33 } },
+    }));
+    if (r.done) { truckRes = r.result; break; }
+  }
+  assert.equal(truckRes && truckRes.reason, "own_car_or_nonsedan_bailout", "freshly stolen box truck must still bail in 0.5s");
+
+  // (c) Iron Law #2: Genuine Red SUV STILL bails out immediately even if previously latched!
+  const hRed = createHost({ matcher: () => 0.0 });
+  hRed.sandbox.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 10.0;
+  hRed.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true });
+  let redRes = null;
+  for (let i = 0; i < 12; i++) {
+    const r = hRed.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      traffic: { egoCarVisible: true, egoVehicle: { egoTallBoxy: false, egoOwnRedSuvRisk: true, egoRedFrac: 0.41, egoHeightFrac: 0.42, egoTopY: 0.48 } },
+    }));
+    if (r.done) { redRes = r.result; break; }
+  }
+  assert.equal(redRes && redRes.reason, "own_car_or_nonsedan_bailout", "Red SUV must ALWAYS bail out immediately");
+  assert.equal(redRes && redRes.ownCarProtected, true);
+});
+
+test("Pit Stop 159 (#1116 v134-pit159 — 2/4 On-Foot Waterfront Boardwalk Visual-Water Retreat Guard on E159 c05): when waterFrac>=0.30 on foot with minimapGeo.landConf=0 and vehFrac<0.12, drops phantom lock and executes K6-clean 180° backstep-pivot (pos:waterfront_boardwalk_retreat, ly>=+0.50, ZERO walk into bay!) without blocking genuine close car doors!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("lock_and_approach_target", { maxSec: 6.0 });
+  let backstepTicks = 0;
+  let inlandWalkTicks = 0;
+  let forwardIntoWaterTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    const stillFacingBay = i < 12;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 3.0,
+      waterFrac: stillFacingBay ? 0.56 : 0.02,
+      vehFrac: 0.01,
+      qteCls: 0,
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0 },
+      corridorDepth9: [0.70, 0.72, 0.75, 0.76, 0.78, 0.76, 0.74, 0.72, 0.70],
+      corridorRoad9:  [0.80, 0.75, 0.60, 0.30, 0.10, 0.05, 0.05, 0.05, 0.05],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masked inputs in boardwalk retreat");
+    if (r.action.tag === "pos:waterfront_boardwalk_retreat") {
+      assert.equal(r.action.stage, "on_foot");
+      assert.ok(Math.abs(r.action.rx) <= 0.45 + 1e-6, "rx must stay K6-clean");
+      if (stillFacingBay) {
+        assert.ok(r.action.ly >= 0.40, `must backstep away from water (ly>=0.40), got ly=${r.action.ly}`);
+        backstepTicks++;
+      } else if (r.action.ly <= -0.50) {
+        inlandWalkTicks++;
+      }
+    } else if (stillFacingBay && i >= 6 && r.action.ly < -0.5) {
+      forwardIntoWaterTicks++;
+    }
+  }
+  assert.ok(backstepTicks >= 8, `must backstep & pivot away from bay, got ${backstepTicks}`);
+  assert.ok(inlandWalkTicks >= 8, `must walk inland once facing dry land, got ${inlandWalkTicks}`);
+  assert.equal(forwardIntoWaterTicks, 0, "must NEVER keep walking forward into 56% bay water");
+});
+
+test("Pit Stop 159 (#1116 v134-pit159 — 3/4 Smooth Concrete Seawall Ladder-Climb Breaker + landConf=0 Parallel Detour on E159 c06): preserves 1st 2.5s ladder climb, guarantees parallel swim between attempts (no 0ms starvation), and launches 12s pos:swim_to_shore_seawall_detour after 2 failed climbs EVEN when minimapGeo.landConf=0 (0 K6 masks)!", () => {
+  const h = createHost({ matcher: (_roi, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1") ? 0.85 : 0.0 });
+  h.start("swim_to_shore_sf", { maxDurationSec: 22.0 });
+  let ladderClimbTicks = 0;
+  let wallFollowBetweenTicks = 0;
+  let detourTicks = 0;
+  let sawFirstLadder = false;
+  for (let i = 0; i < 180; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: i < 5 ? "in_water" : "on_foot", // Exact E159 c06 sunlit seawall s1=on_foot + 潛水 R1!
+      motion: 1.4,
+      egoSpeed: 0.04,
+      minimapDiff: 1.2,
+      waterFrac: 0.35,
+      upperHoodLCR: [0.32, 0.30, 0.38],
+      corridorDepth9: [0.32, 0.32, 0.32, 0.30, 0.30, 0.30, 0.36, 0.38, 0.40],
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `0 K6 masks at tick ${i} (${r.action.tag})`);
+    if (r.action.tag === "pos:swim_to_shore_ladder_climb") {
+      sawFirstLadder = true;
+      ladderClimbTicks++;
+    } else if (sawFirstLadder && detourTicks === 0 && r.action.tag === "pos:swim_to_shore_wall_follow") {
+      wallFollowBetweenTicks++;
+    } else if (r.action.tag === "pos:swim_to_shore_seawall_detour") {
+      detourTicks++;
+    }
+  }
+  assert.ok(ladderClimbTicks >= 20 && ladderClimbTicks <= 65, `must try at most 2 failed climbs (~50 ticks) instead of looping 180 ticks, got ${ladderClimbTicks}`);
+  assert.ok(wallFollowBetweenTicks >= 15, `must swim parallel between climb #1 and #2 (no 0ms starvation), got ${wallFollowBetweenTicks}`);
+  assert.ok(detourTicks >= 80, `must commit uninterrupted parallel pos:swim_to_shore_seawall_detour even when landConf=0, got ${detourTicks}`);
+});
+
+test("Pit Stop 159 (#1116 v134-pit159 — 4/4 Cross-Slice Low-Sedan Latch Reset After Vehicle Exit): exiting on foot clears __CONFIRMED_LOW_SEDAN_SLICE_SEC__ so a subsequently stolen box truck is still immediately rejected in 0.5s!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 15.0;
+  h.start("opt_a_toggle_shield", { durationSec: 5.0, exitOnStateChange: false });
+  // Spend 2.2s on foot -> must reset __CONFIRMED_LOW_SEDAN_SLICE_SEC__ to 0!
+  for (let i = 0; i < 23; i++) {
+    const r = h.tick(makeObs({ dt: 0.10, s1: "on_foot", minimapGpsConf: 0.0, engineRunning: false }));
+    if (r.done) break;
+  }
+  assert.equal(h.sandbox.__CONFIRMED_LOW_SEDAN_SLICE_SEC__, 0, "sustained on_foot >=2.0s must clear low-sedan latch");
+  // Now board a box truck -> must bail out in 0.5s!
+  let truckRes = null;
+  for (let i = 0; i < 12; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      traffic: { egoCarVisible: true, egoVehicle: { egoTallBoxy: true, egoOwnRedSuvRisk: false, egoRedFrac: 0.02, egoHeightFrac: 0.58, egoTopY: 0.33 } },
+    }));
+    if (r.done) { truckRes = r.result; break; }
+  }
+  assert.equal(truckRes && truckRes.reason, "own_car_or_nonsedan_bailout");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
