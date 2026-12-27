@@ -23754,6 +23754,184 @@ test("Pit Stop 210 (v179-flicker-debounce-and-garage-wall-cure — 3/3 E209 c07/
 });
 
 // ---------------------------------------------------------------------------
+// Pit Stop 211 (v180-no-suicide-bailout-and-curb-rev-cure — #1515 E210):
+//   #508 Never fire abandon_stubborn_car_exit while actively breaking free / rolling (c16 f=2875 & c07 f=4351)
+//   #509 Protect confirmed sellable / Pay 'n' Spray route cars from 2-cycle 1★ suicide bailout
+//   #510 First-principles curb-straddle open-road Cycle-1 reverse steering (c16 f=2137..2405)
+// ---------------------------------------------------------------------------
+test("Pit Stop 211 (v180-no-suicide-bailout-and-curb-rev-cure — 1/3 Never Abandon While Actively Breaking Free on E210 c16 f=2840..2876 & c07 f=4300..4352): (a) 1★ highway breakout (mmd=11..22, mot=6..10, flw=0.019..0.024) resets hcOpt and emits 0 abandon on 1-tick flw=0.0175 dip at mmd=22.3/mot=5.3, (b) active moving ego_stuck_rev (rfd=1.3..2.8, mot=1.8..3.2) grants 3.5s postRevBreakoutGraceSec so pullout runs cleanly with 0 instant abandon, (c) evade_police_sf hcEv shares identical highway-breakout reset while stationary curb STILL abandons!", () => {
+  // (a) E210 c16 f=2840..2876: hcOpt pre-armed at 13.4s / 2 fails -> 0.60s highway breakout -> 1-tick flw=0.0175 dip!
+  const hC16 = createHost({ matcher: () => 0.0 });
+  hC16.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 13.4, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: false };
+  hC16.start("opt_a_toggle_shield", {
+    durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, disableSurvivalReflex: true,
+    takeoverActConf: 1.01, takeoverOodConf: 1.01,
+  });
+  let c16Abandons = 0;
+  for (let i = 0; i < 20; i++) {
+    const isDip = i >= 6 && i < 12; // 0.60s breakout (i=0..5), then flw=0.0175 dip at mmd=22.3, mot=5.3!
+    const r = hC16.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 1,
+      minimapGpsConf: 1.0, waterFrac: undefined,
+      minimapDiff: isDip ? 22.34 : (10.0 + i * 2.0),
+      motion: isDip ? 5.30 : 7.50,
+      rawFrameDiff: isDip ? 0.13 : 0.40,
+      flowMagMean: isDip ? 0.0175 : 0.0215,
+      egoSpeed: isDip ? 0.22 : 0.42,
+      upperHoodLCR: [0.80, 0.75, 0.55],
+      corridorDepth9: [0.82, 0.80, 0.80, 0.78, 0.78, 0.75, 0.70, 0.65, 0.60],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.75, 0.75, 0.70, 0.50, 0.30, 0.20],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:abandon_stubborn_car_exit") c16Abandons++;
+  }
+  assert.equal(c16Abandons, 0, `c16 highway breakout MUST emit 0 abandon_stubborn_car_exit, got ${c16Abandons}`);
+  assert.equal(hC16.sandbox.__FSM_HIGH_CENTERED_STATE__.failedUnstucks, 0, "c16 0.60s highway breakout MUST reset hcOpt.failedUnstucks to 0!");
+
+  // (b) E210 c07 f=4270..4352: active moving reverse (rfd=1.3..2.5, mot=2.2..3.2) -> postRevBreakoutGraceSec -> 0 instant abandon!
+  const hC07 = createHost({ matcher: () => 0.0 });
+  hC07.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.4, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: false };
+  hC07.start("opt_a_toggle_shield", {
+    durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, disableSurvivalReflex: true,
+    egoStuckSec: 0.85, egoUnstuckSec: 1.5, takeoverActConf: 1.01, takeoverOodConf: 1.01,
+  });
+  let c07RevTicks = 0, c07PulloutTicks = 0, c07Abandons = 0;
+  for (let i = 0; i < 65; i++) {
+    const inRevWindow = c07RevTicks > 0 && c07RevTicks <= 15;
+    const r = hC07.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, waterFrac: undefined,
+      minimapDiff: inRevWindow ? 0.62 : 0.10,
+      motion: inRevWindow ? 2.40 : 0.30,
+      rawFrameDiff: inRevWindow ? 1.45 : 0.16,
+      flowMagMean: 0.0088,
+      egoSpeed: inRevWindow ? 0.25 : 0.02,
+      upperHoodLCR: [0.74, 0.65, 0.78],
+      corridorDepth9: [0.64, 0.65, 0.66, 0.70, 0.72, 0.74, 0.76, 0.76, 0.75],
+      corridorRoad9:  [0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:ego_stuck_rev") c07RevTicks++;
+    if (r.action.tag === "pos:ego_unstuck_pullout") c07PulloutTicks++;
+    if (r.action.tag === "pos:abandon_stubborn_car_exit") c07Abandons++;
+    if (c07PulloutTicks >= 5) break;
+  }
+  assert.ok(c07RevTicks >= 10, `expected ego_stuck_rev to run, got ${c07RevTicks}`);
+  assert.ok(c07PulloutTicks >= 5, `moving reverse MUST hand off to ego_unstuck_pullout cleanly, got ${c07PulloutTicks}`);
+  assert.equal(c07Abandons, 0, `moving reverse MUST NOT fire instant abandon_stubborn_car_exit at pullout tick 0, got ${c07Abandons}`);
+
+  // (c) evade_police_sf symmetry: 0.60s highway breakout (mm=11, mot=6.5, fl=0.020) resets hcEv (0 bailout)!
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.2, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  hEv.start("evade_police_sf", { maxDurationSec: 5.0, preserveHighCenteredState: true });
+  let evAbandons = 0;
+  for (let i = 0; i < 25; i++) {
+    const fast = i < 6;
+    const r = hEv.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 1, isWanted: true, waterFrac: undefined,
+      minimapDiff: fast ? 11.0 : 22.0,
+      motion: fast ? 6.5 : 4.5,
+      flowMagMean: fast ? 0.020 : 0.017,
+      egoSpeed: fast ? 0.40 : 0.25,
+      upperHoodLCR: [0.80, 0.80, 0.80],
+      corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+      corridorRoad9:  [0.40, 0.60, 0.75, 0.80, 0.80, 0.80, 0.75, 0.60, 0.40],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:abandon_stubborn_car_exit") evAbandons++;
+  }
+  assert.equal(evAbandons, 0, `evade_police_sf highway breakout MUST emit 0 abandons, got ${evAbandons}`);
+  assert.equal(hEv.sandbox.__FSM_HIGH_CENTERED_STATE__.failedUnstucks, 0, "evade_police_sf 0.60s breakout MUST reset hcEv.failedUnstucks to 0!");
+});
+
+test("Pit Stop 211 (v180-no-suicide-bailout-and-curb-rev-cure — 2/3 Protect Confirmed Sellable / Pay 'n' Spray Route Cars From 2-Cycle 1★ Suicide Bailout): a confirmed sellable car on Pay 'n' Spray route (payNSprayMarked=true, confirmedStolenSedan=true, wantedLevel=1) survives 2 failed unstuck cycles (16s) with 0 abandon_stubborn_car_exit (requires >=5 cycles / 35s!), while an unconfirmed non-route car still abandons cleanly after 2 cycles!", () => {
+  // (a) Protected confirmed sellable car on Pay 'n' Spray route -> 0 suicide bailout at 2 cycles / 16s!
+  const hProt = createHost({ matcher: () => 0.0 });
+  hProt.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.5, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: false };
+  hProt.start("opt_a_toggle_shield", {
+    durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true,
+    payNSprayMarked: true, confirmedStolenSedan: true, disableSurvivalReflex: true,
+    takeoverActConf: 1.01, takeoverOodConf: 1.01,
+  });
+  let protAbandons = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = hProt.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 1, minimapGpsConf: 1.0, waterFrac: undefined,
+      minimapDiff: 0.30, motion: 0.40, rawFrameDiff: 0.10, flowMagMean: 0.008, egoSpeed: 0.05,
+      upperHoodLCR: [0.85, 0.85, 0.40],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.80, 0.78, 0.65, 0.45, 0.42, 0.40],
+      corridorRoad9:  [0.45, 0.45, 0.45, 0.30, 0.20, 0.10, 0.0, 0.0, 0.0],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:abandon_stubborn_car_exit") protAbandons++;
+  }
+  assert.equal(protAbandons, 0, `confirmed sellable Pay 'n' Spray car MUST NOT suicide-bail at 2 cycles / 16s, got ${protAbandons}`);
+
+  // (b) Unconfirmed non-route car with identical 1★ wedged telemetry -> STILL abandons cleanly after 2 cycles!
+  const hUnprot = createHost({ matcher: () => 0.0 });
+  hUnprot.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.5, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: false };
+  hUnprot.start("opt_a_toggle_shield", {
+    durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true,
+    payNSprayMarked: false, confirmedStolenSedan: false, disableSurvivalReflex: true,
+    takeoverActConf: 1.01, takeoverOodConf: 1.01,
+  });
+  let unprotRes = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hUnprot.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 1, minimapGpsConf: 0.0, waterFrac: undefined,
+      minimapDiff: 0.30, motion: 0.40, rawFrameDiff: 0.10, flowMagMean: 0.008, egoSpeed: 0.05,
+      upperHoodLCR: [0.85, 0.85, 0.40],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.80, 0.78, 0.65, 0.45, 0.42, 0.40],
+      corridorRoad9:  [0.45, 0.45, 0.45, 0.30, 0.20, 0.10, 0.0, 0.0, 0.0],
+    }));
+    if (r.done) { unprotRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(unprotRes && unprotRes.reason === "vehicle_wedged_abandoned" && unprotRes.highCenteredAbandoned === true, `unconfirmed wedged car must still abandon cleanly, got ${JSON.stringify(unprotRes)}`);
+});
+
+test("Pit Stop 211 (v180-no-suicide-bailout-and-curb-rev-cure — 3/3 First-Principles Curb-Straddle Open-Road Cycle-1 Reverse Steering (E210 c16)): (a) right-curb straddle with open left lanes (uC=0.86, lw=[0.62,0.24], rL=0.46, rR=0.0) immediately selects lx=-0.90 on Cycle 1 (backing rear LEFT off curb, NOT +0.65/+0.95 into curb!), (b) mirror left-curb straddle immediately selects lx=+0.90 on Cycle 1 (0 K6 masks, 0 r2+l2)!", () => {
+  for (const [label, isRightCurb, expectedSign] of [
+    ["right-curb straddle (E210 c16)", true, -1],
+    ["left-curb straddle (mirror)", false, 1],
+  ]) {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let phase2Lx = null;
+    for (let i = 0; i < 100; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, waterFrac: undefined,
+        minimapDiff: 0.09, motion: 0.18, rawFrameDiff: 0.02, flowMagMean: 0.012, egoSpeed: 0.30,
+        upperHoodLCR: isRightCurb ? [0.85, 0.86, 0.39] : [0.39, 0.86, 0.85],
+        lowerWingDepthLR: isRightCurb ? [0.62, 0.24] : [0.24, 0.62],
+        corridorDepth9: isRightCurb
+          ? [0.85, 0.85, 0.85, 0.82, 0.80, 0.72, 0.45, 0.44, 0.43]
+          : [0.43, 0.44, 0.45, 0.72, 0.80, 0.82, 0.85, 0.85, 0.85],
+        corridorRoad9: isRightCurb
+          ? [0.46, 0.46, 0.45, 0.30, 0.20, 0.10, 0.0, 0.0, 0.0]
+          : [0.0, 0.0, 0.0, 0.10, 0.20, 0.30, 0.45, 0.46, 0.46],
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+      if (r.action.tag === "pos:ego_stuck_rev" && Math.abs(r.action.lx) >= 0.50) {
+        phase2Lx = r.action.lx;
+        break;
+      }
+    }
+    assert.ok(phase2Lx !== null, `${label}: must enter ego_stuck_rev Phase-2 steer`);
+    assert.equal(Math.sign(phase2Lx), expectedSign, `${label}: Cycle-1 reverse steer MUST be ${expectedSign > 0 ? "+0.90" : "-0.90"} (away from curb onto open road!), got lx=${phase2Lx}`);
+    assert.ok(Math.abs(phase2Lx) >= 0.85, `${label}: curb-away steer must be crisp >=0.85, got ${phase2Lx}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 let passed = 0;

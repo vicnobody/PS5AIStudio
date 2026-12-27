@@ -2079,9 +2079,11 @@
         // v164-pit192 (#1315 E192 c03/c04 storefront tire-smoke wedge): Gate `flowEv >= 0.026` on
         // `(!hasMmEv || mmEv >= 2.5) && motion >= 2.0` so stationary wheelspin tire smoke (`mm=0, mot=0.2`) NEVER
         // wipes `hcEv`, AND accumulate `hcEv.zeroFlowSec` during frozen wheelspin (`mm<0.8 && mot<1.5`)!
+        // v180-no-suicide-bailout-and-curb-rev-cure (#1515): Symmetric highway-breakout reset & mid-roll bailout veto!
         const hcFastMotionRollEv = Boolean(
           (hasFlowEv && flowEv >= 0.026 && (!hasMmEv || mmEv >= 2.5) && motion >= 2.0) ||
-          (hasMmEv && mmEv >= 8.0 && motion >= 10.0 && (!hasFlowEv || flowEv >= 0.015))
+          (hasMmEv && mmEv >= 8.0 && motion >= 10.0 && (!hasFlowEv || flowEv >= 0.015)) ||
+          (hasMmEv && mmEv >= 10.0 && motion >= 5.0 && hasFlowEv && flowEv >= 0.018)
         );
         const hcFrozenWheelspinEv = Boolean(
           hasFlowEv &&
@@ -2097,10 +2099,14 @@
         } else {
           hcFastRollEvSec = Math.max(0, hcFastRollEvSec - dt * 0.5);
         }
+        const activelyRollingEvNow = Boolean(
+          (hasMmEv && mmEv >= 6.0 && motion >= 4.5 && (!hasFlowEv || flowEv >= 0.016)) ||
+          hcFastRollEvSec >= 0.20
+        );
         const hcHighSpeedMmEv = Boolean(hasMmEv && mmEv >= 10.0 && (!hasFlowEv || flowEv >= 0.018));
         if (hcFastMotionRollEv || hcHighSpeedMmEv || nightOpenRollEv) {
           hcEv.moveResetSec += dt;
-          if (hcEv.moveResetSec >= 1.2 || hcFastRollEvSec >= 0.55) {
+          if (hcEv.moveResetSec >= 1.2 || hcFastRollEvSec >= 0.40) {
             hcEv.zeroFlowSec = 0;
             hcEv.failedUnstucks = 0;
             hcEv.moveResetSec = 0;
@@ -2111,8 +2117,11 @@
           hcEv.moveResetSec = Math.max(0, hcEv.moveResetSec - dt * 0.5);
           hcEv.zeroFlowSec += dt;
           if (
-            ((hcEv.zeroFlowSec + 1e-6) >= 12.5 && hcEv.failedUnstucks >= 1) ||
-            ((hcEv.zeroFlowSec + 1e-6) >= 10.5 && hcEv.failedUnstucks >= 2)
+            !activelyRollingEvNow &&
+            (
+              ((hcEv.zeroFlowSec + 1e-6) >= 12.5 && hcEv.failedUnstucks >= 1) ||
+              ((hcEv.zeroFlowSec + 1e-6) >= 10.5 && hcEv.failedUnstucks >= 2)
+            )
           ) {
             hcEv.zeroFlowSec = 0;
             hcEv.failedUnstucks = 0;

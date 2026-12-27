@@ -595,6 +595,33 @@
         revDur: curRevDur,
       };
     }
+    // v180-no-suicide-bailout-and-curb-rev-cure (#1515 E210 c16 0.35mi `敦追里追捕者 XL` curb straddle!):
+    // When nose is OPEN ahead (`uC >= 0.55`) and one side is pinned against a curb/wall while the opposite side
+    // has wide-open highway lanes (`rOpen >= 0.30, rOpen - rPin >= 0.25` AND `lwPin < 0.35 && lwOpen >= 0.45` OR `dOpen - dPin >= 0.25`),
+    // reverse rear OFF the curb into the open highway on Cycle 1 (`-0.90` for right-curb pin, `+0.90` for left-curb pin)
+    // instead of backing the rear tire deeper into the curb (`+0.65 / +0.95`)!
+    function computeCurbStraddleOpenRoadRevSteer(oCurb, uCC) {
+      if (sinceDestInMinimapSec <= 12.0 || uCC < 0.55 || !oCurb) return null;
+      const r9c = Array.isArray(oCurb.corridorRoad9) && oCurb.corridorRoad9.length === 9 ? oCurb.corridorRoad9 : null;
+      if (!r9c) return null;
+      const rL = ((Number(r9c[0]) || 0) + (Number(r9c[1]) || 0) + (Number(r9c[2]) || 0)) / 3.0;
+      const rR = ((Number(r9c[6]) || 0) + (Number(r9c[7]) || 0) + (Number(r9c[8]) || 0)) / 3.0;
+      const d9c = Array.isArray(oCurb.corridorDepth9) && oCurb.corridorDepth9.length === 9 ? oCurb.corridorDepth9 : null;
+      const dL = d9c ? (((Number(d9c[0]) || 0) + (Number(d9c[1]) || 0) + (Number(d9c[2]) || 0)) / 3.0) : 0.0;
+      const dR = d9c ? (((Number(d9c[6]) || 0) + (Number(d9c[7]) || 0) + (Number(d9c[8]) || 0)) / 3.0) : 0.0;
+      const lwC = Array.isArray(oCurb.lowerWingDepthLR) && oCurb.lowerWingDepthLR.length >= 2 ? oCurb.lowerWingDepthLR : null;
+      const lwL = lwC ? (Number(lwC[0]) || 0) : 0.0;
+      const lwR = lwC ? (Number(lwC[1]) || 0) : 0.0;
+      // Right-curb pin, open road LEFT -> steer -0.90 in reverse (backs rear LEFT onto open highway!)
+      if (rL >= 0.30 && (rL - rR) >= 0.25 && ((lwC && lwR < 0.35 && lwL >= 0.45) || (d9c && (dL - dR) >= 0.25))) {
+        return -0.90;
+      }
+      // Left-curb pin, open road RIGHT -> steer +0.90 in reverse (backs rear RIGHT onto open highway!)
+      if (rR >= 0.30 && (rR - rL) >= 0.25 && ((lwC && lwL < 0.35 && lwR >= 0.45) || (d9c && (dR - dL) >= 0.25))) {
+        return 0.90;
+      }
+      return null;
+    }
     let personalCarNearOnFootSec = Number(globalThis.__PERSONAL_CAR_NEAR_TICKS__) > 0 ? 3.0 : 0.0;
     let personalCarVanishedOnBoard = false;
     const boatAbandonSec = (c.boatAbandonSec !== undefined && Number.isFinite(Number(c.boatAbandonSec)))
@@ -660,6 +687,12 @@
     let policeBoxedInSec = 0;
     let alleyStealthWaitSec = 0;
     let alleyHighSirenSec = 0;
+    // v180-no-suicide-bailout-and-curb-rev-cure (#1515 E210 c07 119ft & c16 0.35mi):
+    // Track physical vehicle motion during `ego_stuck_rev` so a car actively backing free always gets a clean
+    // `3.5s` `ego_unstuck_pullout` drive-away grace window instead of instant `triangle` suicide into `1★` cops!
+    let revMovedThisBurstSec = 0;
+    let postRevBreakoutGraceSec = 0;
+    let prevWasActiveRev = false;
 
     function* executePassengerSlideToDriver(tagName) {
       let pt = 0;
@@ -3898,6 +3931,16 @@
               // Pit Stop 39 (#635): Cycle Phase-2 steer polarity across consecutive retries (`away/left -> opposite -> straight`)
               // so a minor bumper rub against a box truck never repeats the same wedging angle!
               const polSlot = ((repeatStuckStreak - 1) % 3);
+              let curbRevSelected1 = false;
+              if (polSlot === 0) {
+                const curbSteer1 = computeCurbStraddleOpenRoadRevSteer(obs, uC);
+                if (curbSteer1 !== null) {
+                  revSteer = curbSteer1;
+                  revDur = Math.max(revDur, 2.4);
+                  curbRevSelected1 = true;
+                  guardrailActiveRevSteer = false;
+                }
+              }
               if (sinceDestInMinimapSec > 12.0 && polSlot === 1) {
                 revDur = Math.max(egoUnstuckSec, 2.8);
                 revSteer = everSawGps
@@ -3907,9 +3950,11 @@
                 revDur = Math.max(egoUnstuckSec, 3.0);
                 revSteer = 0.0;
               }
-              const grAdj1 = armGuardrailReverseIfNeeded(obs, uL, uR, revSteer, revDur);
-              revSteer = grAdj1.revSteer;
-              revDur = grAdj1.revDur;
+              if (!curbRevSelected1) {
+                const grAdj1 = armGuardrailReverseIfNeeded(obs, uL, uR, revSteer, revDur);
+                revSteer = grAdj1.revSteer;
+                revDur = grAdj1.revDur;
+              }
               unstuckCount++;
               stuckReversesInSlice++;
               lastRevSteerUsed = revSteer;
@@ -4028,6 +4073,15 @@
             let revDurB = Math.max(egoUnstuckSec, 2.6);
             // Pit Stop 39 (#635): Cycle Phase-2 polarity (`away/left -> opposite -> straight`) on burnout-pin retries too!
             const polSlotB = ((repeatStuckStreak - 1) % 3);
+            let curbRevSelectedB = false;
+            if (polSlotB === 0) {
+              const curbSteerB = computeCurbStraddleOpenRoadRevSteer(obs, uC);
+              if (curbSteerB !== null) {
+                revSteerB = curbSteerB;
+                curbRevSelectedB = true;
+                guardrailActiveRevSteer = false;
+              }
+            }
             if (polSlotB === 1) {
               revDurB = Math.max(revDurB, 2.8);
               revSteerB = lastRevSteerUsed >= 0 ? -0.92 : 0.92;
@@ -4035,9 +4089,11 @@
               revDurB = Math.max(revDurB, 3.0);
               revSteerB = 0.0;
             }
-            const grAdjB = armGuardrailReverseIfNeeded(obs, uL, uR, revSteerB, revDurB);
-            revSteerB = grAdjB.revSteer;
-            revDurB = grAdjB.revDur;
+            if (!curbRevSelectedB) {
+              const grAdjB = armGuardrailReverseIfNeeded(obs, uL, uR, revSteerB, revDurB);
+              revSteerB = grAdjB.revSteer;
+              revDurB = grAdjB.revDur;
+            }
             unstuckCount++;
             stuckReversesInSlice++;
             lastRevSteerUsed = revSteerB;
@@ -5165,6 +5221,44 @@
         inDrivingContext && !suppressGarageBayReverse && !k3EngineOff &&
         (cmdForwardLowGate || isActiveReverseNow)
       );
+      // v180-no-suicide-bailout-and-curb-rev-cure (#1515 E210 c07 119ft & c16 0.35mi):
+      // 1) Track genuine physical displacement during `ego_stuck_rev` (`egoSpeed >= 0.22 && rfd >= 1.0 && motion >= 1.5`,
+      //    OR `mm >= 6.0 && motion >= 4.5 && flow >= 0.018` — immune to E173 c09 gunfire `flow=0.005..0.011` & Pit Stop 68!).
+      //    Once >= 0.10s accumulates during reverse, grant `2.0s` `postRevBreakoutGraceSec` (WITHOUT wiping `hcOpt.zeroFlowSec`!)
+      //    so `ego_unstuck_pullout` gets a clean `2.0s` drive-away window (`c07 f=4351`) while truly high-centered cars
+      //    (`E173 c09`) still abandon cleanly if pullout stalls!
+      // 2) Protect confirmed sellable / Pay 'n' Spray / near-bay cars from premature 2-cycle `triangle` suicide into `1★` cops!
+      if (isActiveReverseNow) {
+        if (!prevWasActiveRev) revMovedThisBurstSec = 0;
+        const revPhysMovedNow = Boolean(
+          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.20 && hasRawFrameDiffNow && rawFrameDiffNow >= 1.0 && motion >= 1.5) ||
+          (hasMmDiffWedged && mmDiffWedged >= 6.0 && motion >= 4.5 && (!hasFlowWedged || flowMagWedged >= 0.018))
+        );
+        if (revPhysMovedNow) {
+          revMovedThisBurstSec += dt;
+          if ((revMovedThisBurstSec + 1e-6) >= 0.08) {
+            postRevBreakoutGraceSec = Math.max(postRevBreakoutGraceSec, 2.0);
+          }
+        }
+      } else if (postRevBreakoutGraceSec > 0) {
+        postRevBreakoutGraceSec = Math.max(0, postRevBreakoutGraceSec - dt);
+      }
+      prevWasActiveRev = isActiveReverseNow;
+      const zeroDispBreakingFreeNow = Boolean(
+        (hasMmDiffWedged && mmDiffWedged >= 6.0 && motion >= 4.5 && (!hasFlowWedged || flowMagWedged >= 0.016)) ||
+        hcFastRollOptSec >= 0.20
+      );
+      const activelyBreakingFreeNow = Boolean(
+        zeroDispBreakingFreeNow ||
+        postRevBreakoutGraceSec > 0
+      );
+      const isProtectedSellRouteCar = Boolean(
+        Boolean(globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__) ||
+        Boolean(c.confirmedStolenSedan) ||
+        Boolean(c.payNSprayMarked) ||
+        sinceDestInMinimapSec <= 25.0
+      );
+
       let triggeredZeroDispWedged = false;
       if (mmWedgedCond || flowWedgedCond || policeFlashWedgedCond) {
         zeroDispWedgedSec += dt;
@@ -5198,18 +5292,20 @@
               }
             }
           }
-          // v157-pit184 (#1258/#1259 E184 c04/c05): Open-road destroyed-engine physics signature!
-          // If this car was ALREADY driven (`vehicleConfirmedDriven || everDisplacedInSlice`) and is dead-stopped on
-          // wide-open road (`uC >= 0.55, mm < 1.2, flow < 0.016`) STILL after `>= 1` failed unstuck reverse+pullout,
-          // the engine is physically broken (`引擎已損壞`) -> abandon cleanly in ~11-12s instead of waiting for 2+ cycles!
+          // v157-pit184 (#1258/#1259 E184 c04/c05) + v180 (#1515): Open-road destroyed-engine physics signature!
+          // Require dead-stop motion (`!activelyBreakingFreeNow`) so an actively reversing car (`c07 f=4351`) NEVER false-bails!
           const openRoadDestroyedEngineBail = Boolean(
+            !activelyBreakingFreeNow &&
             (vehicleConfirmedDriven || everDisplacedInSlice) &&
             zeroDispUnstuckFails >= 1 &&
             uC >= 0.55 &&
+            motion < 1.2 &&
+            (!hasRawFrameDiffNow || rawFrameDiffNow < 0.45) &&
             hasMmDiffWedged && mmDiffWedged < 1.2 &&
             (!hasFlowWedged || flowMagWedged < 0.016)
           );
-          if (zeroDispUnstuckFails >= 2 || openRoadDestroyedEngineBail) {
+          const needZeroDispFailsToBail = isProtectedSellRouteCar ? 5 : 2;
+          if (!zeroDispBreakingFreeNow && (zeroDispUnstuckFails >= needZeroDispFailsToBail || openRoadDestroyedEngineBail)) {
             // 2 consecutive unstuck attempts failed (or 1 failed on wide-open already-driven destroyed engine!) -> K6-clean △ abandon!
             resetHcAfterIgnition();
             globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
@@ -5289,9 +5385,13 @@
         // producing `flow >= 0.026` (221f in c04!) while `mm = 0.0` (629/650f) and `motion = 0.1..0.3` (0/221 vs 28/28
         // on rolling `E187 c08->c09`!). Gate `flow >= 0.026` on `(!hasMm || mm >= 2.5) && motion >= 2.0` AND count
         // frozen wheelspin (`hasMm && mm < 0.8 && motion < 1.5 && (r2 >= 0.18 || l2 >= 0.45 || rev)`) as wedged!
+        // v180-no-suicide-bailout-and-curb-rev-cure (#1515 E210 c16 f=2838..2876): Recognize highway breakout
+        // acceleration (`mm >= 10.0 && motion >= 5.0 && flow >= 0.018`, 0f on E173 c09 [0..760], max 4f=0.08s across
+        // all E173 c09 vs 28 consecutive frames=0.56s on E210 c16!) and reset `hcOpt` + `zeroDispUnstuckFails` at >= 0.40s!
         const hcFastMotionRoll = Boolean(
           (hasFlowWedged && flowMagWedged >= 0.026 && (!hasMmDiffWedged || mmDiffWedged >= 2.5) && motion >= 2.0) ||
-          (hasMmDiffWedged && mmDiffWedged >= 8.0 && motion >= 10.0 && (!hasFlowWedged || flowMagWedged >= 0.015))
+          (hasMmDiffWedged && mmDiffWedged >= 8.0 && motion >= 10.0 && (!hasFlowWedged || flowMagWedged >= 0.015)) ||
+          (hasMmDiffWedged && mmDiffWedged >= 10.0 && motion >= 5.0 && hasFlowWedged && flowMagWedged >= 0.018)
         );
         const hcFrozenWheelspin = Boolean(
           hasFlowWedged &&
@@ -5312,7 +5412,10 @@
         const hcNonWantedMovingNow = Boolean(!isWantedWedgedNow && hasMmDiffWedged && mmDiffWedged >= 2.5);
         if (hcFastMotionRoll || hcRollingNonWanted || hcHighSpeedMm || (hcOpt.failedUnstucks === 0 && openRoadRollingProven)) {
           hcOpt.moveResetSec += dt;
-          if (hcOpt.moveResetSec >= 1.2 || hcFastRollOptSec >= 0.55) {
+          if (hcOpt.moveResetSec >= 1.2 || hcFastRollOptSec >= 0.40) {
+            if (hcFastRollOptSec >= 0.40) {
+              zeroDispUnstuckFails = 0;
+            }
             hcOpt.zeroFlowSec = 0;
             hcOpt.failedUnstucks = 0;
             hcOpt.moveResetSec = 0;
@@ -5328,11 +5431,14 @@
         ) {
           hcOpt.moveResetSec = Math.max(0, hcOpt.moveResetSec - dt * 0.5);
           hcOpt.zeroFlowSec += dt;
+          const hcNeedFails = isProtectedSellRouteCar ? 5 : 2;
+          const hcNeedSec = isProtectedSellRouteCar ? 35.0 : 13.5;
           if (
             !isActiveReverseNow &&
+            !activelyBreakingFreeNow &&
             (isWantedWedgedNow || !hasMmDiffWedged || mmDiffWedged < 2.0) &&
-            ((hcOpt.failedUnstucks >= 2 && (hcOpt.zeroFlowSec + 1e-6) >= 13.5) ||
-              (hcOpt.evadeInterrupted && hcOpt.failedUnstucks >= 1 && (hcOpt.zeroFlowSec + 1e-6) >= 13.5))
+            ((hcOpt.failedUnstucks >= hcNeedFails && (hcOpt.zeroFlowSec + 1e-6) >= hcNeedSec) ||
+              (!isProtectedSellRouteCar && hcOpt.evadeInterrupted && hcOpt.failedUnstucks >= 1 && (hcOpt.zeroFlowSec + 1e-6) >= 13.5))
           ) {
             hcOpt.zeroFlowSec = 0;
             hcOpt.failedUnstucks = 0;
@@ -5565,6 +5671,16 @@
             let revDur = sinceDestInMinimapSec <= 12.0
               ? 1.4
               : (triggeredBrakeCreepRock ? Math.max(egoUnstuckSec, 2.3) : (triggeredMmDeadStop ? Math.max(egoUnstuckSec, 2.2) : (triggeredSustainedHoodPin ? Math.max(egoUnstuckSec, 2.5) : egoUnstuckSec)));
+            let curbRevSelectedW = false;
+            if (!bcrSelectedSteer && repeatStuckStreak === 1) {
+              const curbSteerW = computeCurbStraddleOpenRoadRevSteer(obs, uC);
+              if (curbSteerW !== null) {
+                awaySteer = curbSteerW;
+                revDur = Math.max(revDur, 2.4);
+                curbRevSelectedW = true;
+                guardrailActiveRevSteer = false;
+              }
+            }
             if (sinceDestInMinimapSec > 12.0 && repeatStuckStreak === 2) {
               revDur = Math.max(revDur, 2.8);
               awaySteer = awaySteer >= 0 ? 0.95 : -0.95;
@@ -5572,9 +5688,9 @@
               revDur = Math.max(revDur, 3.0);
               awaySteer = lastRevSteerUsed >= 0 ? -0.95 : 0.95;
             }
-            // v162-pit189 (#1297/#1299 polish): Preserve explicit open-street reverse direction selected by
-            // `triggeredBrakeCreepRock` so `armGuardrailReverseIfNeeded` does not flip `E188 c03` `+0.85 -> -0.72`!
-            if (!bcrSelectedSteer) {
+            // v162-pit189 (#1297/#1299 polish) + v180 (#1515 curb-straddle): Preserve explicit open-street / curb-away
+            // reverse direction so `armGuardrailReverseIfNeeded` does not flip it back into the curb!
+            if (!bcrSelectedSteer && !curbRevSelectedW) {
               const grAdjW = armGuardrailReverseIfNeeded(obs, uL, uR, awaySteer, revDur);
               awaySteer = grAdjW.revSteer;
               revDur = grAdjW.revDur;
