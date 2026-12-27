@@ -1309,7 +1309,7 @@
           const avoidSevEv = clamp(Math.max((0.55 - uC) / 0.35, (closingRateCEv - 0.08) / 0.35), 0.0, 1.0);
           if (egoSpeed >= 0.22 && rollingForEvAvoidBrake && evadeFwdBrakeCooldownSec <= 0) {
             r2 = 0.0;
-            l2 = Math.max(l2, clamp(0.35 + 0.35 * avoidSevEv, 0.35, 0.70));
+            l2 = Math.max(l2, clamp(0.42 + 0.43 * avoidSevEv, 0.42, 0.85));
           } else {
             r2 = 0.0;
             l2 = 0.0;
@@ -1381,8 +1381,8 @@
             );
             r2 = 0.0;
             const evTrailL2 = egoSpeed >= 0.36
-              ? clamp(0.35 + 0.15 * cornerUrgEv + Math.max(0.0, egoSpeed - 0.36) * 0.75, 0.35, 0.62)
-              : clamp(0.28 + 0.15 * cornerUrgEv, 0.28, 0.45);
+              ? clamp(0.42 + 0.18 * cornerUrgEv + Math.max(0.0, egoSpeed - 0.36) * 1.15, 0.42, 0.82)
+              : clamp(0.32 + 0.16 * cornerUrgEv, 0.32, 0.52);
             l2 = Math.max(l2, evTrailL2);
           }
           if (gpsAlignedActiveEv && Math.abs(gpsSteerEv) >= 0.42 && egoSpeed >= 0.36) {
@@ -1793,6 +1793,7 @@
             isHoming: false,
             emergency: evadeEmergencyNow,
             intentionalSharpTurn: evadeSharpTurn,
+            trailBrakeTurnIn: Boolean(l2 >= 0.28 && evadeSharpTurn),
             speedKv: 2.4,
             enableFlowYawDamp: C.ENABLE_VISUAL_GYRO_DAMP,
             flowYawRate: obs.flowYawRate,

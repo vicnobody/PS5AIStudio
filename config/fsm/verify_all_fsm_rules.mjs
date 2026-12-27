@@ -7496,7 +7496,7 @@ test("Pit Stop 24 (#558 e24_c06_late.jpg & e24_end_frame.jpg): Sharp 90-deg Mint
   const stFast = host.tick(sharpRightObs(0.42, 4.5));
   assert.equal(stFast.flags.lastMaskedInputs.length, 0);
   assert.equal(stFast.action.r2, 0.0, `sharp 90-deg turn at egoSpeed=0.42 must cut throttle (r2=0), got ${stFast.action.r2}`);
-  assert.ok(stFast.action.l2 >= 0.28 - 1e-6 && stFast.action.l2 <= 0.55 + 1e-6, `sharp 90-deg turn at egoSpeed=0.42 must trail-brake l2 in [0.28..0.55], got ${stFast.action.l2}`);
+  assert.ok(stFast.action.l2 >= 0.28 - 1e-6 && stFast.action.l2 <= 0.82 + 1e-6, `sharp 90-deg turn at egoSpeed=0.42 must trail-brake l2 in [0.28..0.82], got ${stFast.action.l2}`);
   assert.ok(stFast.action.lx > 0.15, `must keep steering into right turn during trail-brake, got lx=${stFast.action.lx}`);
 
   // (b) Mid-speed cornering (egoSpeed=0.30) -> Pit Stop 59 strict r2/l2 mutual exclusion (r2<=0.28, l2===0 — NEVER brake+gas together!)
@@ -10144,7 +10144,7 @@ test("v62-stage5 (#735 Epoch 60 c06 276ft corner pole fix): evade_police_drive t
   assert.equal(rHot.flags.lastMaskedInputs.length, 0);
   assert.equal(rHot.action.tag, "pos:evade_police_drive");
   assert.equal(rHot.action.r2, 0.0, `v127-pit148 high-speed evade corner (tA=1.0, fSt=-1.0, ego=0.43>=0.34) must trail-brake r2=0, got r2=${rHot.action.r2}`);
-  assert.ok(rHot.action.l2 >= 0.28 && rHot.action.l2 <= 0.62 + 1e-6, `v130-pit152 high-speed evade corner must apply trail-brake l2 in [0.28..0.62], got l2=${rHot.action.l2}`);
+  assert.ok(rHot.action.l2 >= 0.28 && rHot.action.l2 <= 0.82 + 1e-6, `v131-pit156 high-speed evade corner must apply trail-brake l2 in [0.28..0.82], got l2=${rHot.action.l2}`);
 });
 
 test("Pit Stop 62 (#744 v63-pit62 Stage-5 leadCar in-lane filter): Side-parked cars (|cx|>0.38, e.g. cx=0.60, dist=0.16) NEVER trigger false ACC throttle cuts or close-range braking, while true in-lane leadCar (|cx|<=0.38) still brakes/ACC-matches cleanly", () => {
@@ -15507,7 +15507,7 @@ test("Pit Stop 148 (#1069 v127-pit148 — 1/5 High-Speed Corner Trail-Braking in
   }));
   assert.equal(rC.flags.lastMaskedInputs.length, 0);
   assert.equal(rC.action.r2, 0.0, `high-speed corner trail-brake MUST cut r2=0, got ${rC.action.r2}`);
-  assert.ok(rC.action.l2 >= 0.28 && rC.action.l2 <= 0.55 + 1e-6, `trail-brake l2 must be in [0.28..0.55], got ${rC.action.l2}`);
+  assert.ok(rC.action.l2 >= 0.28 && rC.action.l2 <= 0.82 + 1e-6, `trail-brake l2 must be in [0.28..0.82], got ${rC.action.l2}`);
   assert.ok(rC.action.lx > 0.15, `trail-brake MUST allow simultaneous steering lx!=0, got ${rC.action.lx}`);
 
   // (b) evade_police_drive
@@ -15523,7 +15523,7 @@ test("Pit Stop 148 (#1069 v127-pit148 — 1/5 High-Speed Corner Trail-Braking in
   }));
   assert.equal(rE.flags.lastMaskedInputs.length, 0);
   assert.equal(rE.action.r2, 0.0, `evade high-speed corner trail-brake MUST cut r2=0, got ${rE.action.r2}`);
-  assert.ok(rE.action.l2 >= 0.28 && rE.action.l2 <= 0.55 + 1e-6, `evade trail-brake l2 must be in [0.28..0.55], got ${rE.action.l2}`);
+  assert.ok(rE.action.l2 >= 0.28 && rE.action.l2 <= 0.82 + 1e-6, `evade trail-brake l2 must be in [0.28..0.82], got ${rE.action.l2}`);
   assert.ok(rE.action.lx < -0.15, `evade trail-brake MUST steer left simultaneously, got ${rE.action.lx}`);
 });
 
@@ -15591,7 +15591,7 @@ test("Pit Stop 148 (#1069 v127-pit148 — 4/5 Brake-First Traffic & Obstacle Avo
   assert.equal(rBrk.flags.lastMaskedInputs.length, 0);
   assert.equal(rBrk.action.tag, "pos:proactive_depth_avoid");
   assert.equal(rBrk.action.r2, 0.0, "Brake-First avoidance MUST cut r2=0");
-  assert.ok(rBrk.action.l2 >= 0.35 && rBrk.action.l2 <= 0.70 + 1e-6, `Brake-First l2 must be in [0.35..0.70], got ${rBrk.action.l2}`);
+  assert.ok(rBrk.action.l2 >= 0.35 && rBrk.action.l2 <= 0.85 + 1e-6, `Brake-First l2 must be in [0.35..0.85], got ${rBrk.action.l2}`);
   assert.ok(rBrk.action.lx >= 0.55, `Brake-First must steer smoothly right into open gap while braking, got lx=${rBrk.action.lx}`);
 
   // (b) Low-speed egoSpeed=0.16 (<0.22): pure coast + steer (NEVER reverse!)
@@ -15619,7 +15619,7 @@ test("Pit Stop 148 (#1069 v127-pit148 — 4/5 Brake-First Traffic & Obstacle Avo
     traffic: { vehProx9: [0,0,0,0.4,0.75,0.4,0,0,0], leadCar: { present: true, cx: 0.05, width: 0.26, dist: 0.28, closingRate: 0.15 }, openLaneMask: [true, false, false] },
   }));
   assert.equal(rLead.action.r2, 0.0, "close leadCar must cut r2=0");
-  assert.ok(rLead.action.l2 >= 0.35 && rLead.action.l2 <= 0.70 + 1e-6, `close leadCar at egoSpeed=0.30 must Brake-First l2 in [0.35..0.70], got ${rLead.action.l2}`);
+  assert.ok(rLead.action.l2 >= 0.35 && rLead.action.l2 <= 0.85 + 1e-6, `close leadCar at egoSpeed=0.30 must Brake-First l2 in [0.35..0.85], got ${rLead.action.l2}`);
   assert.ok(rLead.action.lx < -0.15, `close leadCar with open left lane must steer left while braking, got lx=${rLead.action.lx}`);
 });
 
@@ -15975,10 +15975,10 @@ test("Pit Stop 152 (#1087 v130-pit152 — 1/4 Open-Road Straight Speed Boost (0.
     r2Seq.push(st.action.r2);
   }
   assert.ok(r2Seq[0] <= 0.45, `tick 0 must stay smooth <=0.45 (no instant snap!), got ${r2Seq[0]}`);
-  assert.ok(r2Seq[4] > 0.52 && r2Seq[4] < 0.66, `mid-ramp tick 4 must progress smoothly ~0.58, got ${r2Seq[4]}`);
-  assert.ok(r2Seq[r2Seq.length - 1] >= 0.71 && r2Seq[r2Seq.length - 1] <= 0.76, `sustained open straight must reach ~0.72, got ${r2Seq[r2Seq.length - 1]}`);
+  assert.ok(r2Seq[4] > 0.58 && r2Seq[4] < 0.78, `mid-ramp tick 4 must progress smoothly ~0.68, got ${r2Seq[4]}`);
+  assert.ok(r2Seq[r2Seq.length - 1] >= 0.82 && r2Seq[r2Seq.length - 1] <= 0.86, `sustained open straight must reach ~0.84, got ${r2Seq[r2Seq.length - 1]}`);
   for (let i = 1; i < r2Seq.length; i++) {
-    assert.ok(r2Seq[i] - r2Seq[i - 1] <= 0.055, `slew limit +0.45/s (=0.045 per 0.1s) must prevent wheelspin snap! delta=${r2Seq[i] - r2Seq[i - 1]}`);
+    assert.ok(r2Seq[i] - r2Seq[i - 1] <= 0.075, `slew limit +0.68/s (=0.068 per 0.1s) must prevent wheelspin snap! delta=${r2Seq[i] - r2Seq[i - 1]}`);
   }
 
   // (b) Dark night open avenue (`corridorRoad9[4]=0`, `openRoadRollingProven=true` via `minimapDiff=5.5, flow=0.018`): ALSO ramps cleanly to >=0.65!
@@ -16042,7 +16042,7 @@ test("Pit Stop 152 (#1087 v130-pit152 — 3/4 Matched Earlier Pre-Corner Braking
   }));
   assert.equal(rC.flags.lastMaskedInputs.length, 0);
   assert.equal(rC.action.r2, 0.0, "earlier high-speed pre-corner brake must cut r2=0");
-  assert.ok(rC.action.l2 >= 0.35 && rC.action.l2 <= 0.62 + 1e-6, `scaled high-speed l2 must be in [0.35..0.62], got ${rC.action.l2}`);
+  assert.ok(rC.action.l2 >= 0.42 && rC.action.l2 <= 0.82 + 1e-6, `scaled high-speed l2 must be in [0.42..0.82], got ${rC.action.l2}`);
   assert.ok(rC.action.lx > 0.10, `must steer simultaneously during earlier trail-brake, got lx=${rC.action.lx}`);
 
   // (b) evade_police_drive at egoSpeed=0.52, turnAhead=0.34 -> also brakes cleanly r2=0, l2 in [0.35..0.62]!
@@ -16058,7 +16058,7 @@ test("Pit Stop 152 (#1087 v130-pit152 — 3/4 Matched Earlier Pre-Corner Braking
   }));
   assert.equal(rE.flags.lastMaskedInputs.length, 0);
   assert.equal(rE.action.r2, 0.0);
-  assert.ok(rE.action.l2 >= 0.35 && rE.action.l2 <= 0.62 + 1e-6, `evade earlier high-speed l2 must be in [0.35..0.62], got ${rE.action.l2}`);
+  assert.ok(rE.action.l2 >= 0.42 && rE.action.l2 <= 0.82 + 1e-6, `evade earlier high-speed l2 must be in [0.42..0.82], got ${rE.action.l2}`);
 });
 
 test("Pit Stop 152 (#1087 v130-pit152 — 4/4 High-Speed Straight Stability with Stage-5.6.7b Visual Gyro): 60Hz straight boost at egoSpeed=0.55 with mild ±0.10 yaw perturbation stays smoothly slew-limited (<=2.6/s) with ZERO oscillation spikes (0 K6 masks, 0% r2+l2)!", () => {
@@ -16085,6 +16085,68 @@ test("Pit Stop 152 (#1087 v130-pit152 — 4/4 High-Speed Straight Stability with
   }
   assert.ok(peakR2 >= 0.70, `high-speed 60Hz straight must reach boosted r2>=0.70, got ${peakR2}`);
   assert.ok(maxJump <= (2.6 * dt60) + 1e-4, `60Hz high-speed straight steering MUST remain <=2.6/s, got maxJump=${maxJump.toFixed(4)}`);
+});
+
+test("Pit Stop 156 (#1098 v131-pit156-human-calibrated — 1/3 Human-Calibrated Straight Speed (0.84) & Gentle Lane-Keep Hold (0.64)): ramps smoothly at +0.68/s to 0.84 on wide open straights and holds ~0.64 during gentle ±0.18 boulevard lane centering (0 K6 masks, 0% r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const stB = C.createStraightSpeedBoostState();
+  const baseObs = makeObs({
+    s1: "in_vehicle", engineRunning: true, egoSpeed: 0.42, motion: 8.5, minimapDiff: 13.0, roadFrac: 0.38,
+    minimapGpsConf: 0.90, minimapNavSteer: 0.02, minimapFarSteer: 0.04, minimapTurnAhead: 0.05, flowYawRate: 0.0,
+    upperHoodLCR: [0.84, 0.88, 0.84],
+    corridorDepth9: [0.80, 0.84, 0.86, 0.88, 0.90, 0.88, 0.86, 0.84, 0.80],
+    corridorRoad9:  [0.50, 0.65, 0.78, 0.85, 0.90, 0.85, 0.78, 0.65, 0.50],
+    lane: { laneConf: 0.82, onSidewalkRisk: 0.0 },
+    route: { active: true, destInMinimap: false, destDistNorm: 1.0 },
+  });
+  let act = { lx: 0.0, r2: 0.44, l2: 0.0 };
+  for (let i = 0; i < 10; i++) {
+    act = { lx: 0.0, r2: 0.44, l2: 0.0 };
+    C.applyStraightSpeedBoost(stB, baseObs, act, 0.10, { maxBoostR2: 0.84, slewPerSec: 0.68, laneKeepCapR2: 0.64 });
+  }
+  assert.ok(act.r2 >= 0.83 && act.r2 <= 0.85, `sustained straight must reach human-calibrated 0.84, got ${act.r2}`);
+  // Gentle ±0.18 lane centering tapers smoothly toward ~0.64 (not slamming back to 0.34!)
+  for (let i = 0; i < 6; i++) {
+    act = { lx: 0.18, r2: 0.44, l2: 0.0 };
+    C.applyStraightSpeedBoost(stB, baseObs, act, 0.10, { maxBoostR2: 0.84, slewPerSec: 0.68, laneKeepCapR2: 0.64 });
+  }
+  assert.ok(act.r2 >= 0.60 && act.r2 <= 0.66, `gentle boulevard lane-keep must hold ~0.64, got ${act.r2}`);
+});
+
+test("Pit Stop 156 (#1098 v131-pit156-human-calibrated — 2/3 Firm High-Speed Trail-Brake Force (0.68..0.82) & Crisp 4.5/s Trail-Brake Turn-In): at egoSpeed=0.58 approaching sharp turn, scales l2 firmly into [0.68..0.82] (r2=0) and unlocks 4.5/s trail-brake turn-in slew while preserving 2.6/s normal cruise!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const dt60 = 1 / 60;
+  // (a) Crisp 4.5/s trail-brake turn-in vs 2.6/s normal cruise:
+  const sTb = C.createSteeringDynamicsState();
+  C.applySteeringDynamics(sTb, 0.0, 0.55, dt60, { intentionalSharpTurn: true, trailBrakeTurnIn: true });
+  const lxTb = C.applySteeringDynamics(sTb, 0.80, 0.55, dt60, { intentionalSharpTurn: true, trailBrakeTurnIn: true });
+  assert.ok(lxTb > (2.6 * dt60) + 0.01 && lxTb <= (4.5 * dt60) + 1e-4, `trail-brake turn-in must unlock crisp 4.5/s slew, got ${lxTb.toFixed(4)}/frame`);
+
+  // (b) High-speed corner approach at egoSpeed=0.58 -> firm human-calibrated trail-brake l2 >= 0.68!
+  h.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rFast = h.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.58, motion: 12.0, minimapDiff: 18.0,
+    minimapGpsConf: 0.92, minimapNavSteer: 0.62, minimapNearSteer: 0.55, minimapFarSteer: 0.80, minimapTurnAhead: 0.72,
+    upperHoodLCR: [0.84, 0.86, 0.84],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.86, 0.86, 0.84, 0.82, 0.80, 0.78],
+    corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.85, 0.85, 0.80, 0.70, 0.55],
+  }));
+  assert.equal(rFast.flags.lastMaskedInputs.length, 0);
+  assert.equal(rFast.action.r2, 0.0);
+  assert.ok(rFast.action.l2 >= 0.68 && rFast.action.l2 <= 0.82 + 1e-6, `egoSpeed=0.58 sharp turn must apply firm l2 in [0.68..0.82], got ${rFast.action.l2}`);
+});
+
+test("Pit Stop 156 (#1098 v131-pit156-human-calibrated — 3/3 Human-Calibrated ±0.055 Straight Center Deadband): zeroes tiny straight-road drift noise (|rawTarget|<0.075 -> exact lx=0.000 like human's 64.2% zero-stick calm) while preserving full steering response for larger targets!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const dt60 = 1 / 60;
+  const st = C.createSteeringDynamicsState();
+  assert.equal(C.applySteeringDynamics(st, 0.06, 0.35, dt60, { speedKv: 2.0 }), 0.0, "±0.055 straight deadband must zero tiny 0.06 target noise");
+  assert.equal(C.applySteeringDynamics(st, -0.055, 0.35, dt60, { speedKv: 2.0 }), 0.0, "±0.055 straight deadband must zero tiny -0.055 target noise");
+  const realSteer = C.applySteeringDynamics(st, 0.30, 0.35, dt60, { speedKv: 2.0 });
+  assert.ok(realSteer > 0.01, `real 0.30 turn must engage immediately past deadband, got ${realSteer}`);
 });
 
 // ---------------------------------------------------------------------------

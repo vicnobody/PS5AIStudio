@@ -1071,8 +1071,8 @@
           1.0
         );
         const trailBrakeL2 = egoSpeed >= 0.36
-          ? clamp(0.35 + 0.15 * cornerUrgency + Math.max(0.0, egoSpeed - 0.36) * 0.75, 0.35, 0.62)
-          : clamp(0.28 + 0.15 * cornerUrgency, 0.28, 0.45);
+          ? clamp(0.42 + 0.18 * cornerUrgency + Math.max(0.0, egoSpeed - 0.36) * 1.15, 0.42, 0.82)
+          : clamp(0.32 + 0.16 * cornerUrgency, 0.32, 0.52);
         r2 = 0.0;
         l2 = Math.max(l2, trailBrakeL2);
       } else if (egoSpeed >= 0.25 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.38 && feasibleApexTurn) {
@@ -1140,7 +1140,7 @@
         r2 = 0.0;
         if (egoSpeed >= 0.22 && rollingForObstacleBrake) {
           const obsCloseSev = clamp(Math.max((0.55 - uC) / 0.35, (closingC - 0.08) / 0.35), 0.0, 1.0);
-          l2 = Math.max(l2, clamp(0.35 + 0.35 * obsCloseSev, 0.35, 0.70));
+          l2 = Math.max(l2, clamp(0.42 + 0.43 * obsCloseSev, 0.42, 0.85));
         } else {
           l2 = 0.0;
         }
@@ -1442,8 +1442,9 @@
     const uR = Number.isFinite(Number(o.uR)) ? Number(o.uR) : (Array.isArray(obs.upperHoodLCR) ? Number(obs.upperHoodLCR[2]) : 0.8);
     const openRoadRollingProven = Boolean(o.openRoadRollingProven);
     const corridorCruiseR2 = Number.isFinite(Number(o.corridorCruiseR2)) ? Number(o.corridorCruiseR2) : 0.44;
-    const targetMaxR2 = clamp(Number(o.maxBoostR2) || 0.72, 0.55, 0.76);
-    const slewPerSec = clamp(Number(o.slewPerSec) || 0.45, 0.20, 0.80);
+    const targetMaxR2 = clamp(Number(o.maxBoostR2) || 0.84, 0.55, 0.86);
+    const slewPerSec = clamp(Number(o.slewPerSec) || 0.68, 0.20, 1.00);
+    const laneKeepCapR2 = clamp(Number(o.laneKeepCapR2) || 0.64, 0.50, 0.72);
 
     // 1) Clear road ahead (and actually moving forward — NEVER speed-boost a dead-stopped/pinned car!)
     const hasRoad9B = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9;
@@ -1565,18 +1566,18 @@
 
     if (gentleLaneKeepHold) {
       if (state.activeSec > 0.12 && state.boostR2 > 0.46) {
-        // Smooth taper down toward 0.56 during gentle lane-keep (no abrupt throttle chop!)
-        state.boostR2 = Math.max(Math.min(state.boostR2, 0.56), state.boostR2 - 0.50 * effDt);
+        // Smooth taper down toward laneKeepCapR2 (0.64) during gentle lane-keep (no abrupt throttle chop!)
+        state.boostR2 = Math.max(Math.min(state.boostR2, laneKeepCapR2), state.boostR2 - 0.55 * effDt);
         act.r2 = Math.max(baseR2, state.boostR2);
         act.l2 = 0.0;
         state.active = true;
         return true;
       }
-      // Also allow gentle acceleration up to 0.56 on clear wide boulevards during mild lane-centering
-      state.activeSec += effDt * 0.65;
+      // Also allow smooth acceleration up to laneKeepCapR2 (0.64) on clear wide boulevards during mild lane-centering
+      state.activeSec += effDt * 0.75;
       if (state.activeSec > 0.12) {
         const startFloorG = Math.max(0.42, baseR2, state.boostR2);
-        state.boostR2 = clamp(startFloorG + (slewPerSec * 0.70) * effDt, 0.42, 0.56);
+        state.boostR2 = clamp(startFloorG + (slewPerSec * 0.75) * effDt, 0.42, laneKeepCapR2);
         act.r2 = Math.max(baseR2, state.boostR2);
         act.l2 = 0.0;
         state.active = true;
@@ -1650,7 +1651,8 @@
       : 1.70;
     const applySpeedSchedule = Boolean(!isHoming && !emergency && !intentionalSharpTurn && v >= 0.15 && Math.abs(rawTarget) < 0.55);
     const speedGain = applySpeedSchedule ? (1.0 / (1.0 + kv * v * v)) : 1.0;
-    const targetScaled = clamp(rawTarget * speedGain, -maxSteer, maxSteer);
+    const straightDeadbandNow = Boolean(!isHoming && !emergency && !intentionalSharpTurn && Math.abs(rawTarget) < 0.075);
+    const targetScaled = straightDeadbandNow ? 0.0 : clamp(rawTarget * speedGain, -maxSteer, maxSteer);
 
     // Stage-5.6.7b Physical 1D Horizon Visual Gyro Hybrid ESC D-Term (`obs.flowYawRate`):
     // Sign convention (verified Stage-5.6.7b `31cc055`): `flowYawRate > 0` = yawing RIGHT matching `lx > 0`.
@@ -1694,7 +1696,7 @@
     if (!state || typeof state !== "object" || !state.initialized) {
       let initOut = clamp(targetScaled - yawDampTerm, -maxSteer, maxSteer);
       if (isHoming && Math.abs(initOut) < 0.03) initOut = 0.0;
-      else if (!isHoming && !emergency && !intentionalSharpTurn && Math.abs(rawTarget) < 0.05 && Math.abs(initOut) < 0.035) initOut = 0.0;
+      else if (!isHoming && !emergency && !intentionalSharpTurn && Math.abs(rawTarget) < 0.075 && Math.abs(initOut) < 0.055) initOut = 0.0;
       if (state && typeof state === "object") {
         state.initialized = true;
         state.prevOutLx = initOut;
@@ -1707,26 +1709,32 @@
     }
 
     // 2) True 2nd-order critically-damped low-pass pre-filter + PD derivative damping + filtered Hybrid ESC yaw D-term
-    //    v108-user-driving-polish (#941 Item 3) + v126-pit146 (#1055) + v127-pit148 (#1069):
-    //    Strengthened normal-cruise damping (`tauLp=0.068`, `kd=0.075`) + `±0.035` straight-cruise deadband
-    //    + filtered Hybrid ESC `-kYaw * filtYawRate` + tight `2.6/s` slew rate (`4.5/s` homing, `7.5/s` emergency).
-    const tauLp = emergency ? 0.015 : (isHoming ? 0.030 : 0.068);
+    //    v131-pit156-human-calibrated (#1098): Widened straight-cruise center deadband (`±0.055` when `|rawTarget|<0.075`)
+    //    matching human's 64.2% zero-stick calm, plus crisp `4.5/s` trail-brake turn-in (`o.trailBrakeTurnIn===true`,
+    //    `tauLp=0.030, kd=0.030` matching human's `5.9/s` median corner slew!) while keeping straight cruise silky at `2.6/s`.
+    const isTrailBrakeTurnIn = Boolean(o.trailBrakeTurnIn);
+    const tauLp = emergency ? 0.015 : ((isHoming || isTrailBrakeTurnIn) ? 0.030 : 0.068);
     const alphaLp = effDt / (tauLp + effDt);
     state.lpTarget = state.lpTarget + alphaLp * (targetScaled - state.lpTarget);
     const rawDeriv = clamp((targetScaled - state.prevTargetLx) / effDt, -12.0, 12.0);
     const alphaD = effDt / (0.08 + effDt);
     state.filtDeriv = state.filtDeriv + alphaD * (rawDeriv - state.filtDeriv);
     state.filtYawRate = nextFiltYaw;
-    const kd = isHoming ? 0.030 : (emergency ? 0.015 : 0.075);
+    const kd = (isHoming || isTrailBrakeTurnIn) ? 0.030 : (emergency ? 0.015 : 0.075);
     let lxPd = clamp(state.lpTarget - kd * state.filtDeriv - yawDampTerm, -maxSteer, maxSteer);
+    // Zero-to-turn reverse derivative-kick guard: when launching a turn from exact center (`prevOutLx === 0`),
+    // never let setpoint `-kd * filtDeriv` kick steering in the OPPOSITE direction of `targetScaled`!
+    if (Math.abs(state.prevOutLx) < 1e-4 && Math.abs(yawDampTerm) < 1e-4 && (targetScaled * lxPd) < 0) {
+      lxPd = state.lpTarget * 0.5;
+    }
     if (isHoming && Math.abs(lxPd) < 0.03) {
       lxPd = 0.0;
-    } else if (!isHoming && !emergency && !intentionalSharpTurn && Math.abs(rawTarget) < 0.05 && Math.abs(lxPd) < 0.035) {
+    } else if (straightDeadbandNow && Math.abs(lxPd) < 0.055) {
       lxPd = 0.0;
     }
 
-    // 3) Slew-rate limiter (`2.6/s` normal cruise; `4.5/s` homing; `7.5/s` emergency!)
-    const maxRate = emergency ? 7.5 : (isHoming ? 4.5 : 2.6);
+    // 3) Slew-rate limiter (`2.6/s` normal cruise; `4.5/s` homing & trail-brake corner turn-in; `7.5/s` emergency!)
+    const maxRate = emergency ? 7.5 : ((isHoming || isTrailBrakeTurnIn) ? 4.5 : 2.6);
     const maxDelta = maxRate * effDt;
     const outLx = clamp(state.prevOutLx + clamp(lxPd - state.prevOutLx, -maxDelta, maxDelta), -maxSteer, maxSteer);
     state.prevOutLx = outLx;
@@ -1891,7 +1899,7 @@
         closeLeadBraked = true;
         r2 = 0.0;
         if (hasEgoField && egoSpeed >= 0.22 && rollingForCarBrake) {
-          l2 = Math.max(l2, clamp(0.35 + (0.36 - Math.min(dist, 0.36)) * 1.35 + Math.max(0.0, closing) * 0.65, 0.35, 0.70));
+          l2 = Math.max(l2, clamp(0.42 + (0.36 - Math.min(dist, 0.36)) * 1.55 + Math.max(0.0, closing) * 0.80, 0.42, 0.85));
         } else if (dist < 0.32 && (!hasEgoField || egoSpeed >= 0.16) && rollingForCarBrake) {
           l2 = Math.max(l2, clamp((0.36 - dist) * 1.9 + Math.max(0.0, closing) * 0.55, 0.18, 0.55));
         } else {

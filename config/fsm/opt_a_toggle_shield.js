@@ -1625,7 +1625,7 @@
             rawAvoidLx = avoidSign * clamp(0.62 + 0.16 * avoidSev, 0.62, 0.78);
             if (egoInfo.egoSpeed >= 0.22 && rollingForAvoidBrake) {
               act.r2 = 0.0;
-              act.l2 = clamp(0.35 + 0.35 * avoidSev, 0.35, 0.70);
+              act.l2 = clamp(0.42 + 0.43 * avoidSev, 0.42, 0.85);
             } else {
               // Below egoSpeed < 0.22 (or dead-slow mmDiff): pure coast + steer (NEVER reverse gear, NEVER >0.25 throttle!)
               act.r2 = 0.0;
@@ -2603,6 +2603,7 @@
               isHoming: false,
               emergency: urgentAvoidDyn,
               intentionalSharpTurn: sharpIntentNow,
+              trailBrakeTurnIn: Boolean(Number(act.l2) >= 0.28 && sharpIntentNow),
               speedKv: 2.0,
               enableFlowYawDamp: C.ENABLE_VISUAL_GYRO_DAMP,
               flowYawRate: obsForCorridor.flowYawRate,
@@ -2630,7 +2631,7 @@
               }
             }
           }
-          // v130-pit152 (#1087 Direct User Observation — Fast Open-Road Straight Speed Boost 0.42 -> 0.72 @ +0.45/s):
+          // v131-pit156-human-calibrated (#1098): Open-Road Straight Speed Boost (`0.42 -> 0.84 @ +0.68/s`, lane-keep `0.64`):
           if (straightBoostState && typeof C.applyStraightSpeedBoost === "function") {
             C.applyStraightSpeedBoost(straightBoostState, obsForCorridor, act, dt, {
               uL: uL,
@@ -2639,8 +2640,9 @@
               openRoadRollingProven: openRoadRollingProven,
               corridorCruiseR2: liveCfg.corridorParams.corridorCruiseR2,
               steerDynState: steerDynState,
-              maxBoostR2: 0.72,
-              slewPerSec: 0.45,
+              maxBoostR2: 0.84,
+              slewPerSec: 0.68,
+              laneKeepCapR2: 0.64,
             });
           }
           // Pit Stop 87 (#850 Stage-5.5.2 Early Approach Slowdown `193ft -> 123ft`, `destDistNorm <= 0.90`):
@@ -2696,8 +2698,9 @@
                 openRoadRollingProven: openRoadRollingProven,
                 corridorCruiseR2: liveCfg.corridorParams.corridorCruiseR2,
                 steerDynState: steerDynState,
-                maxBoostR2: 0.72,
-                slewPerSec: 0.45,
+                maxBoostR2: 0.84,
+                slewPerSec: 0.68,
+                laneKeepCapR2: 0.64,
               });
             }
             activeTag = makeTag("corridor_sf_drive", toggles, true);
