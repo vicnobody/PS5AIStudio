@@ -226,6 +226,30 @@
     radialContrast: { rCoreFracH: 0.015, rMidFracH: 0.025, rOuterFracH: 0.040, outerWeight: 0.6, midWeight: 0.4, targetContrast: 0.2 },
   };
 
+  // v169-pit197 (#1354 E197 c06 1★ solid royal-blue search minimap -> 18.1s Map hang -> Busted):
+  // Empirically measured ROI `[0.025, 0.775, 0.215, 0.925]` chroma: 1★ cooldown search paints minimap solid
+  // royal-blue (`med(B-G)=44..56, p90=49..58, R-G≈-30`) vs city/ocean `p90<=22` & canal swim `p90<=12` (`+22..+34` margin!).
+  // Strictly gated in `matchWantedBlueMinimapCv`: `!in_water`, `waterAhead < 0.25`, `!swimOcr`, `gps < 0.50`, `!nearPayNSprayBay`, `>= 5` ticks!
+  const WANTED_BLUE_MINIMAP_SIG = {
+    id: "wanted_blue_minimap_v1",
+    version: 1,
+    roi: [0.025, 0.775, 0.215, 0.925],
+    defaultRoi: [0.025, 0.775, 0.215, 0.925],
+    gateBase: 1.0,
+    matchThreshold: 0.72,
+    weights: { chromaTint: 1.0, patchNCC: 0.0, brightCore: 0.0, radialContrast: 0.0 },
+    chromaTint: {
+      minLuma: 0.12,
+      minRG: -60.0,
+      minBG: 36.0,
+      hotRedMinLuma: 1.0,
+      hotRedMinR: 255.0,
+      hotRedMinRG: 255.0,
+      targetRatio: 0.45,
+    },
+    radialContrast: { rCoreFracH: 0.015, rMidFracH: 0.025, rOuterFracH: 0.040, outerWeight: 0.6, midWeight: 0.4, targetContrast: 0.2 },
+  };
+
   const WANTED_BLIND_PROBE_SIG = {
     id: "wanted_blind_probe_v1",
     roi: [0.02, 0.02, 0.08, 0.08],
@@ -240,6 +264,8 @@
   let wantedCvLastStep = -1;
   let wantedFlashHoldSec = 0;
   let wantedFlashLastStep = -1;
+  let wantedBlueMinimapStreak = 0;
+  let wantedBlueMinimapLastStep = -1;
   let foliageFalseWaterCooldownSec = 0;
   let foliageCooldownLastStep = -1;
   let rawInWaterHoldSec = 0;
@@ -417,12 +443,52 @@
     return false;
   }
 
-  // Pit Stop 28 (#575): Red/Blue Flashing Minimap Map-Guard!
-  // Police wanted minimaps alternate crimson-red <-> royal-blue every ~0.6s.
-  // Holds a 3.5s post-red-flash guard so steal_and_sell_car NEVER opens the Map during a royal-blue flash
-  // while GTA VI is hiding `給點顏色噴漆店`, yet clears immediately once evade_police_sf confirms >=4.0s clean!
+  function matchWantedBlueMinimapCv(obs, ctx) {
+    if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
+    const s1 = String((obs && (obs.s1 || obs.s1State)) || "");
+    if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || s1 === "in_water") return 0.0;
+    if (detectSwimOcrPrompt(obs)) return 0.0;
+    if (obs && obs.minimapGeo && typeof obs.minimapGeo === "object" && (Number(obs.minimapGeo.waterAhead) || 0) >= 0.25) return 0.0;
+    if ((Number(obs && obs.minimapGpsConf) || 0) >= 0.50) return 0.0;
+    const nearPayNSprayBayB = Boolean(
+      (obs && obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true) ||
+      (Number.isFinite(Number(globalThis.__CLOSE_BAY_SINCE_SEC__)) && Number(globalThis.__CLOSE_BAY_SINCE_SEC__) <= 25.0)
+    );
+    if (nearPayNSprayBayB) return 0.0;
+    try {
+      const blueSc = Number(ctx.cv.match(WANTED_BLUE_MINIMAP_SIG.roi, WANTED_BLUE_MINIMAP_SIG)) || 0.0;
+      if (blueSc < WANTED_BLUE_MINIMAP_SIG.matchThreshold) return 0.0;
+      const probe = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
+      if (probe >= blueSc - 0.08 && probe >= 0.45) return 0.0;
+      return blueSc;
+    } catch (_) {
+      return 0.0;
+    }
+  }
+
+  // Pit Stop 28 (#575) + v169-pit197 (#1354 E197 c06 1★ solid royal-blue search minimap!):
+  // Police wanted minimaps alternate crimson-red <-> royal-blue every ~0.6s, and stay solid royal-blue for 36s+
+  // in 1★ search/cooldown mode! Hold a 3.5s post-red/blue guard so steal_and_sell_car NEVER opens the Map while
+  // GTA VI hides `給點顏色噴漆店`, yet clears cleanly once search ends!
   function isWantedForMapGuard(obs, ctx) {
     if (isWantedNow(obs, ctx)) return true;
+    if (ctx) {
+      const stepNumB = Number(ctx.stepCount);
+      const isNewTickB = !Number.isFinite(stepNumB) || stepNumB !== wantedBlueMinimapLastStep;
+      if (isNewTickB) {
+        if (Number.isFinite(stepNumB)) wantedBlueMinimapLastStep = stepNumB;
+        const blueScNow = matchWantedBlueMinimapCv(obs, ctx);
+        if (blueScNow >= WANTED_BLUE_MINIMAP_SIG.matchThreshold) {
+          wantedBlueMinimapStreak = Math.min(wantedBlueMinimapStreak + 1, 20);
+        } else {
+          wantedBlueMinimapStreak = 0;
+        }
+      }
+      if (wantedBlueMinimapStreak >= 5) {
+        wantedFlashHoldSec = Math.max(wantedFlashHoldSec, 3.5);
+        return true;
+      }
+    }
     return wantedFlashHoldSec > 0;
   }
 
@@ -3262,14 +3328,17 @@
 
   globalThis.POLICE_WANTED_STAR_TOPRIGHT_SIG = POLICE_WANTED_STAR_TOPRIGHT_SIG;
   globalThis.POLICE_WANTED_RED_BADGE_SIG = POLICE_WANTED_RED_BADGE_SIG;
+  globalThis.WANTED_BLUE_MINIMAP_SIG = WANTED_BLUE_MINIMAP_SIG;
   globalThis.SWIM_DIVE_R1_PROMPT_SIG = SWIM_DIVE_R1_PROMPT_SIG;
   globalThis.__FSM_SURVIVAL_SF__ = {
     isWantedNow: isWantedNow,
     isWantedForMapGuard: isWantedForMapGuard,
     matchWantedStarCv: matchWantedStarCv,
+    matchWantedBlueMinimapCv: matchWantedBlueMinimapCv,
     matchSwimDivePromptCv: matchSwimDivePromptCv,
     POLICE_WANTED_STAR_TOPRIGHT_SIG: POLICE_WANTED_STAR_TOPRIGHT_SIG,
     POLICE_WANTED_RED_BADGE_SIG: POLICE_WANTED_RED_BADGE_SIG,
+    WANTED_BLUE_MINIMAP_SIG: WANTED_BLUE_MINIMAP_SIG,
     SWIM_DIVE_R1_PROMPT_SIG: SWIM_DIVE_R1_PROMPT_SIG,
     detectSwimOcrPrompt: detectSwimOcrPrompt,
     isDryLandMinimapVeto: isDryLandMinimapVeto,

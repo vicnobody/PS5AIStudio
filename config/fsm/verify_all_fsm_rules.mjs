@@ -21845,6 +21845,144 @@ test("Pit Stop 196 (#1344 v168-pit196 — 3/3 Police SUV `威皮 警用峻嶺` B
   }
 });
 
+test("Pit Stop 197 (#1354 v169-pit197 — 1/4 Map-Card `註冊員` OCR Typo & `0.70s` Implicit `abortOwnCar` Persistence (`E197 c01` `$2,490` `奧北 艾尼牧斯`)): (a) `出售價值 | 註冊員 | $2,490 | 58 650` confirms sellable immediately (`abortOwnCar:false, confirmedStolenSedan:true`), (b) transient implicit single-price card (`0.4s`) settling to `註冊費` does NOT false-abort, (c) Iron Law #2: `已登記` aborts INSTANTLY on tick 0 & persistent single-price card (`>=0.70s`) STILL aborts!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  // (a) E197 c01 f=2026 OCR typo `註冊員` + `58 650`
+  const rTypo = C.inspectPayNSprayMapCardOcr(makeObs({
+    s1: "map",
+    v3LiveOCRSample: ["給點顏色噴漆店- 索爾頓", "5 對奥北艾尼牧斯有興趣", "出售價值", "註冊員", "$2,490", "58 650"],
+  }));
+  assert.equal(rTypo.abortOwnCar, false, "註冊員 typo MUST NOT false-abort own car!");
+  assert.equal(rTypo.confirmedStolenSedan, true, "註冊員 + 出售價值 + $2,490 MUST confirm stolen sedan!");
+
+  // (b) Explicit `已登記` aborts immediately (explicitOwnText: true)
+  const rOwnExp = C.inspectPayNSprayMapCardOcr(makeObs({
+    s1: "map",
+    v3LiveOCRSample: ["給點顏色噴漆店 - 索爾頓", "已登記", "出售價值", "$2,530"],
+  }));
+  assert.equal(rOwnExp.explicitOwnText, true);
+  assert.equal(rOwnExp.abortOwnCar, true);
+
+  // (c) Implicit single-price card settling after 0.4s to `註冊費` in set_paynspray_waypoint -> DOES NOT false-abort!
+  const mockAtlasExp = function* () {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
+    return { ok: true, reason: "expanded" };
+  };
+  const hSettle = createHost({ matcher: () => 0.0 });
+  hSettle.sandbox.globalThis.navigate_menu_atlas = mockAtlasExp;
+  hSettle.sandbox.registerSkill("navigate_menu_atlas", mockAtlasExp);
+  hSettle.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, force: true, enforceMin1Km: false, mapCardOcrWaitSec: 1.5, waypointGapSec: 0.18 });
+  let resSettle = null;
+  let sawCrossSettle = false;
+  for (let i = 0; i < 100; i++) {
+    const settled = i >= 4; // 0.4s later col-2 settles cleanly!
+    const r = hSettle.tick(makeObs({
+      dt: 0.10, s1: sawCrossSettle && i >= 18 ? "in_vehicle" : "map",
+      minimapGpsConf: sawCrossSettle && i >= 18 ? 0.9 : 0.0,
+      v3LiveOCRSample: settled
+        ? ["給點顏色噴漆店 - 索爾頓", "5 對奧北艾尼牧斯有興趣", "出售價值", "註冊費", "$2,490", "$8,650"]
+        : ["給點顏色噴漆店 - 索爾頓", "5 對奧北艾尼牧斯有興趣", "出售價值", "$2,490"],
+    }));
+    if (r.done) { resSettle = r.result; break; }
+    if ((r.action.buttons || []).includes("cross")) sawCrossSettle = true;
+  }
+  assert.ok(sawCrossSettle, "settled stolen sedan MUST press cross to set waypoint!");
+  assert.ok(resSettle && !resSettle.abortVehicle && resSettle.stolenSedanConfirmed === true, `transient 0.4s implicit single-price card MUST settle cleanly instead of false-aborting, got ${JSON.stringify(resSettle)}`);
+
+  // (d) Iron Law #2: persistent >=0.70s implicit single-price card (no 註冊費, no 已登記) STILL aborts!
+  const hPersistOwn = createHost({ matcher: () => 0.0 });
+  hPersistOwn.sandbox.globalThis.navigate_menu_atlas = mockAtlasExp;
+  hPersistOwn.sandbox.registerSkill("navigate_menu_atlas", mockAtlasExp);
+  hPersistOwn.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, force: true, enforceMin1Km: false, mapCardOcrWaitSec: 1.5 });
+  let resPersistOwn = null;
+  let sawOwnAbortCircle = false;
+  for (let i = 0; i < 60; i++) {
+    const r = hPersistOwn.tick(makeObs({
+      dt: 0.10, s1: i < 16 ? "map" : "in_vehicle",
+      v3LiveOCRSample: ["給點顏色噴漆店 - 索爾頓", "5 對奧北艾尼牧斯有興趣", "出售價值", "$2,490"],
+    }));
+    if (r.done) { resPersistOwn = r.result; break; }
+    if (r.action.tag === "pos:mapcard_unsellable_or_own_car_abort" && (r.action.buttons || []).includes("circle")) sawOwnAbortCircle = true;
+  }
+  assert.equal(sawOwnAbortCircle, true, "persistent >=0.70s implicit single-price card MUST emit circle abort!");
+  assert.ok(resPersistOwn && resPersistOwn.abortVehicle === true && resPersistOwn.ownCarProtected === true, `persistent >=0.70s implicit single-price card MUST still protect own Red SUV, got ${JSON.stringify(resPersistOwn)}`);
+});
+
+test("Pit Stop 197 (#1354 v169-pit197 — 2/4 Confirmed Stolen Sedan Mid-Pan Fade Immunity (`E197 c05 f=3330..3385` `$1,530` `賽樂斯特 PMP 700`)): once Row 0 confirms `confirmedStolenSedan=true`, a subsequent mid-pan fade (`missingSellValOnFullDetailCard:true, explicitUnsellableText:false`) after tapping `dpad_down` + `cross` MUST NOT fire `abortUnsellable`!", () => {
+  const mockAtlasExp2 = function* () {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
+    return { ok: true, reason: "expanded" };
+  };
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.globalThis.navigate_menu_atlas = mockAtlasExp2;
+  h.sandbox.registerSkill("navigate_menu_atlas", mockAtlasExp2);
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, force: true, enforceMin1Km: true, minSellBranchMiles: 0.65, mapCardOcrWaitSec: 0.2, waypointGapSec: 0.18 });
+  let res = null;
+  let sawCross = false;
+  for (let i = 0; i < 80; i++) {
+    // Row 0 confirms $1,530 stolen sedan (distance null -> skips Row 0 to Row 1), then mid-pan fade omits 出售價值!
+    const ocr = !sawCross
+      ? (i < 4
+          ? ["給點顏色噴漆店 - 索爾頓", "5 對賽樂斯特 PMP 700有興趣", "能提供載具維修與重新噴漆", "出售價值", "註冊費", "$1,530", "$5,400"]
+          : ["給點顏色噴漆店 - 市中心", "0.95 英里", "5 對賽樂斯特 PMP 700有興趣", "出售價值", "註冊費", "$1,530", "$5,400"])
+      : ["給點顏色噴漆店 - 索爾頓", "能提供載具維修與重新噴漆", "收購並登記裝有標準追蹤器的載具", "載具", "給點顏色噴漆店", "給點顏色噴漆店-市中心", "2 / 17"];
+    const r = h.tick(makeObs({ dt: 0.10, s1: sawCross && i >= 22 ? "in_vehicle" : "map", minimapGpsConf: sawCross && i >= 22 ? 0.9 : 0.0, v3LiveOCRSample: ocr }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if ((r.action.buttons || []).includes("cross")) sawCross = true;
+  }
+  assert.ok(sawCross, "expected cross tap to set Pay 'n' Spray waypoint");
+  assert.ok(res && !res.abortVehicle && res.stolenSedanConfirmed === true, `mid-pan fade after confirming $1,530 sedan MUST NOT abortVehicle, got ${JSON.stringify(res)}`);
+});
+
+test("Pit Stop 197 (#1354 v169-pit197 — 3/4 `1★` Solid Royal-Blue Search-Minimap Guard (`WANTED_BLUE_MINIMAP_SIG`, `E197 c06`)): (a) >=5 consecutive royal-blue minimap ticks trigger `isWantedForMapGuard=true`, (b) ocean/water (`s1='in_water'` or `waterAhead>=0.25`), active GPS (`>=0.50`), and blind constant matchers stay `false`!", () => {
+  const blueMatcher = (_roi, sig) => (sig && sig.id === "wanted_blue_minimap_v1") ? 0.88 : 0.0;
+  const h = createHost({ matcher: blueMatcher });
+  const S = h.sandbox.__FSM_SURVIVAL_SF__;
+  let firedAt = -1;
+  for (let i = 1; i <= 8; i++) {
+    const obs = makeObs({ dt: 0.10, s1: "in_vehicle", minimapGpsConf: 0.0, minimapGeo: { waterAhead: 0.0, landConf: 0.8 } });
+    const guard = S.isWantedForMapGuard(obs, { stepCount: i, cv: { match: blueMatcher } });
+    if (guard && firedAt < 0) firedAt = i;
+  }
+  assert.equal(firedAt, 5, `WANTED_BLUE_MINIMAP_SIG MUST require >=5 ticks before firing isWantedForMapGuard, fired at ${firedAt}`);
+
+  // Negative controls: waterAhead>=0.25, in_water, strong GPS>=0.50, and blind constant matcher MUST return 0.0!
+  const ctxBlue = { stepCount: 100, cv: { match: blueMatcher } };
+  assert.equal(S.matchWantedBlueMinimapCv(makeObs({ s1: "in_water" }), ctxBlue), 0.0);
+  assert.equal(S.matchWantedBlueMinimapCv(makeObs({ s1: "in_vehicle", minimapGeo: { waterAhead: 0.30 } }), ctxBlue), 0.0);
+  assert.equal(S.matchWantedBlueMinimapCv(makeObs({ s1: "in_vehicle", minimapGpsConf: 0.70 }), ctxBlue), 0.0);
+  assert.equal(S.matchWantedBlueMinimapCv(makeObs({ s1: "in_vehicle", minimapGpsConf: 0.0 }), { stepCount: 101, cv: { match: () => 0.90 } }), 0.0, "blind constant matcher must be rejected!");
+});
+
+test("Pit Stop 197 (#1354 v169-pit197 — 4/4 `menu_visual_atlas` `sub_nav` Free-Cursor Fast-Abort (`E197 c06` 18.1s Hang Cure)): >=3 consecutive `sub_nav` iterations with Map free-cursor OCR (`離開`/`新增標記`/`設定目的地`) and ZERO sidebar list tokens immediately aborts (`aborted_map_free_cursor_no_list`) instead of looping 12x dpad_down!", () => {
+  const h = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: () => 0.0,
+  });
+  h.start("navigate_menu_atlas", {
+    targetId: "map_sub_paynspray",
+    exitAfter: false,
+    stepGapSec: 0.05,
+    maxTotalSec: 12.0,
+    useWallClock: false,
+  });
+  let res = null;
+  let subNavDownCount = 0;
+  for (let i = 0; i < 120; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "map",
+      v3LiveOCRSample: ["重新置5", "10:42上午", "東南第三大街", "新增標記", "設定目的地", "離開"],
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:menu_atlas_sub_nav" && (r.action.buttons || []).includes("dpad_down")) subNavDownCount++;
+  }
+  assert.ok(res && res.ok === false && res.reason === "aborted_map_free_cursor_no_list", `expected aborted_map_free_cursor_no_list, got ${JSON.stringify(res)}`);
+  assert.ok(subNavDownCount <= 3, `free-cursor fast-abort MUST cap sub_nav dpad_down <=3 (not 12x / 18s!), got ${subNavDownCount}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

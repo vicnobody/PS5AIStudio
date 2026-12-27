@@ -3615,7 +3615,9 @@
     const hasInterest = Boolean(!unsellableText && /有[興具]趣/.test(compact));
 
     const hasSellVal = Boolean(compact.indexOf("出售價值") >= 0 || low.indexOf("sell value") >= 0);
-    const hasRegFee = Boolean(compact.indexOf("註冊費") >= 0 || low.indexOf("registration") >= 0);
+    // v169-pit197 (#1354 E197 c01 f=2026 `$2,490` `奧北 艾尼牧斯`): Vision OCR reads `註冊費` as `註冊員`!
+    // 188-clip corpus proof: Own Registered Cars NEVER print `註冊*` (they print `已登記`/`個人載具` or omit col 2).
+    const hasRegFee = Boolean(/[註注][冊册][費員買賣資]/.test(compact) || low.indexOf("registration") >= 0);
     // v162-pit189 (#1299 E189 c02 f=532..555 `$1,925` sellable `絕緻 屌王`):
     // An Own Registered Personal Car NEVER displays 2 dollar prices (no registration fee). When delayed OCR shows
     // `出售價值` + TWO `$` amounts (`$1,925 | $6,400`) before `註冊費` settles 16f later, NEVER false-abort own car!
@@ -3664,6 +3666,9 @@
       noInterestBranch: Boolean(noInterestText && !heavyUnsellableCard),
       heavyUnsellableCard: heavyUnsellableCard,
       noVehicleOnFoot: false,
+      explicitOwnText: ownText,
+      explicitUnsellableText: unsellableText,
+      missingSellValOnFullDetailCard: missingSellValOnFullDetailCard,
       abortOwnCar: abortOwnCar,
       abortUnsellable: abortUnsellable,
       confirmedStolenSedan: confirmedStolenSedan,

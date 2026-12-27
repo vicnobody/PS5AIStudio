@@ -1233,7 +1233,14 @@
         ? Math.max(0.0, Number(c.minSellBranchMiles))
         : ((C_mc && Number.isFinite(Number(C_mc.MIN_SELL_BRANCH_MILES))) ? Number(C_mc.MIN_SELL_BRANCH_MILES) : 0.65);
       const enforceMin1Km = c.enforceMin1Km !== false;
-      const isCardDecisive = (r) => Boolean(r && (r.noVehicleOnFoot || r.abortOwnCar || r.abortUnsellable || r.confirmedStolenSedan));
+      const isCardDecisive = (r, alreadyConfirmed) => Boolean(r && (
+        r.noVehicleOnFoot ||
+        r.explicitOwnText ||
+        r.heavyUnsellableCard ||
+        r.explicitUnsellableText ||
+        r.confirmedStolenSedan ||
+        (r.abortUnsellable && !(alreadyConfirmed && r.missingSellValOnFullDetailCard && !r.explicitUnsellableText))
+      ));
       const extractBranchKey = (o, idx) => {
         const arr = (o && Array.isArray(o.v3LiveOCRSample)) ? o.v3LiveOCRSample : [];
         const joinedB = arr.join(" ").replace(/\s+/g, "");
@@ -1249,6 +1256,7 @@
       let skippedCooldownBranch = false;
       let skippedTooCloseBranches = 0;
       let skippedUnparsedRow0 = false;
+      let everConfirmedStolenSedanThisMap = Boolean(cardScanOut && cardScanOut.confirmedSellable);
       // v157-pit184 (#1258/#1259 E184 c07 f=1267..1365 `3/12 加油站` gas-station guard):
       // Shared check detecting the parent `載具` list (`加油站` + `改裝商店`/`洗車中心`/`充電站` with ZERO Pay 'n' Spray branch card).
       // Recover BEFORE `branchTry` so a newly expanded branch still gets full Map-Card sellability + `>=0.65 mi` audit!
@@ -1296,8 +1304,20 @@
       for (let branchTry = 0; branchTry < maxBranchTries; branchTry++) {
         mapCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
           ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
-          : { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false, distMiles: null, tooClose: false, preferredRange: false };
-        if (!isCardDecisive(mapCardRes) && c.skipMapCardWait !== true && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          : { hasCard: false, noVehicleOnFoot: false, explicitOwnText: false, explicitUnsellableText: false, missingSellValOnFullDetailCard: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false, distMiles: null, tooClose: false, preferredRange: false };
+        // v169-pit197 (#1354 E197 c01 f=2026..2050 `$2,490` `奧北 艾尼牧斯`):
+        // Keep `explicitOwnText` (`已登記`/`個人載具`/`你的載具`) INSTANT tick-0 abort (Iron Law #2!), while requiring
+        // `>= 0.70s` continuous persistence before trusting implicit `!explicitOwnText && abortOwnCar` (curing delayed
+        // col-2 `註冊費` / `$8,650` OCR settle!).
+        const isImplicitOwnNow = (r) => Boolean(r && r.abortOwnCar && !r.explicitOwnText);
+        let implicitOwnHoldSec = isImplicitOwnNow(mapCardRes) ? 0.0 : 0.0;
+        const needWaitCardSettle = Boolean(
+          (!isCardDecisive(mapCardRes, everConfirmedStolenSedanThisMap) || isImplicitOwnNow(mapCardRes)) &&
+          c.skipMapCardWait !== true &&
+          ctx.obs &&
+          (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")
+        );
+        if (needWaitCardSettle) {
           let mcWaitT = 0;
           // v148-pit175 (#1195/#1196 E175 c01 f=2835->2857): Wait up to 1.55s ONLY when OCR has not yet settled
           // (`!isCardDecisive`), breaking immediately on tick 1 once `出售價值+註冊費` or `沒有興趣`/`已登記` settles!
@@ -1307,19 +1327,32 @@
             yield { buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_mapcard_ocr_read" };
             const t1m = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
             const wallM = (t0m > 0 && t1m >= t0m) ? ((t1m - t0m) / 1000.0) : 0;
-            mcWaitT += (wallM >= 0.06 && wallM <= 2.5) ? wallM : atlasDt(ctx.obs);
+            const stepM = (wallM >= 0.06 && wallM <= 2.5) ? wallM : atlasDt(ctx.obs);
+            mcWaitT += stepM;
             if (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function") {
               mapCardRes = C_mc.inspectPayNSprayMapCardOcr(ctx.obs);
-              if (isCardDecisive(mapCardRes)) break;
+              if (isImplicitOwnNow(mapCardRes)) {
+                implicitOwnHoldSec += stepM;
+                if ((implicitOwnHoldSec + 1e-6) >= 0.70) break;
+              } else {
+                implicitOwnHoldSec = 0;
+                if (isCardDecisive(mapCardRes, everConfirmedStolenSedanThisMap)) break;
+              }
             }
           }
         }
         if (mapCardRes.confirmedStolenSedan) {
+          everConfirmedStolenSedanThisMap = true;
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = 0;
         }
         // Immediate hard aborts (on-foot, own Red SUV, heavy unsellable commercial vehicle) ALWAYS take priority over distance!
-        if (mapCardRes.noVehicleOnFoot || mapCardRes.abortOwnCar || mapCardRes.heavyUnsellableCard) {
+        const ownCarConfirmedNow = Boolean(
+          mapCardRes.explicitOwnText ||
+          (mapCardRes.abortOwnCar && !everConfirmedStolenSedanThisMap && (c.skipMapCardWait === true || (implicitOwnHoldSec + 1e-6) >= 0.70))
+        );
+        if (mapCardRes.noVehicleOnFoot || ownCarConfirmedNow || mapCardRes.heavyUnsellableCard) {
+          if (ownCarConfirmedNow) mapCardRes = Object.assign({}, mapCardRes, { abortOwnCar: true });
           break;
         }
         const routeBranchCooldown = Boolean(ctx.obs && ctx.obs.route && ctx.obs.route.destOnCooldown === true);
@@ -1342,8 +1375,12 @@
           }
           break;
         }
-        // Other hard unsellable text (not noInterestBranch) -> abort immediately
-        if (mapCardRes.abortUnsellable) {
+        // Other hard unsellable text (not noInterestBranch) -> abort immediately (ignore mid-pan fade if already confirmed!)
+        const hardUnsellableBranchNow = Boolean(
+          mapCardRes.abortUnsellable &&
+          !(everConfirmedStolenSedanThisMap && mapCardRes.missingSellValOnFullDetailCard && !mapCardRes.explicitUnsellableText)
+        );
+        if (hardUnsellableBranchNow) {
           break;
         }
         // v129-pit151 (#1081 > 1.0 km Steal-to-Sell Distance Filter):
@@ -1377,10 +1414,14 @@
         rejectedBranches >= 2 ||
         distinctRejectedCount >= 2 ||
         totalRejectedChecks >= 2 ||
-        (mapCardRes.abortUnsellable && !mapCardRes.noInterestBranch)
+        (mapCardRes.abortUnsellable && !mapCardRes.noInterestBranch && !(everConfirmedStolenSedanThisMap && mapCardRes.missingSellValOnFullDetailCard && !mapCardRes.explicitUnsellableText))
       );
-      if (mapCardRes.noVehicleOnFoot || mapCardRes.abortOwnCar || hardAbortUnsellable) {
-        if (hardAbortUnsellable || mapCardRes.abortOwnCar) {
+      const finalAbortOwnCar = Boolean(
+        mapCardRes.explicitOwnText ||
+        (mapCardRes.abortOwnCar && !everConfirmedStolenSedanThisMap)
+      );
+      if (mapCardRes.noVehicleOnFoot || finalAbortOwnCar || hardAbortUnsellable) {
+        if (hardAbortUnsellable || finalAbortOwnCar) {
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = 0;
         }
@@ -1409,14 +1450,14 @@
         }
         return {
           ok: false,
-          reason: mapCardRes.abortOwnCar ? "mapcard_own_registered_car_abort" : "mapcard_unsellable_vehicle_abort",
+          reason: finalAbortOwnCar ? "mapcard_own_registered_car_abort" : "mapcard_unsellable_vehicle_abort",
           abortVehicle: true,
-          ownCarProtected: mapCardRes.abortOwnCar,
-          unsellableVehicle: mapCardRes.abortUnsellable,
+          ownCarProtected: finalAbortOwnCar,
+          unsellableVehicle: hardAbortUnsellable,
           rejectedBranches: rejectedBranches,
         };
       }
-      const stolenSedanConfirmedAtlas = Boolean(mapCardRes.confirmedStolenSedan);
+      const stolenSedanConfirmedAtlas = Boolean(mapCardRes.confirmedStolenSedan || everConfirmedStolenSedanThisMap);
 
       // Final belt-and-suspenders guard: NEVER press `cross` if Map OCR is still on parent `載具` list (`3/12 加油站`)!
       if (isParentVehicleListOcrWp(ctx.obs) && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
@@ -1438,13 +1479,26 @@
       if (!alreadyMarkedAtlas) {
         yield* atlasTap(["cross"]);
         yield* atlasWait(atlasGapSec);
-        // v148-pit175 (#1195/#1196 E175 c01 f=2857): Belt-and-suspenders post-`X` Map-Card OCR check!
-        // If delayed map-card fade-in reveals `對州際'97班森沒有興趣` / `已登記` / `無載具可出售` during
-        // `set_paynspray_waypoint_wait`, IMMEDIATELY exit Map via `circle` and abort the unsellable vehicle!
+        // v148-pit175 (#1195/#1196 E175 c01 f=2857) + v169-pit197 (#1354 E197 c05 f=3372..3385 `$1,530` `賽樂斯特 PMP 700`):
+        // Belt-and-suspenders post-`X` Map-Card OCR check! Once a stolen sedan was ALREADY confirmed on this Map open
+        // (`stolenSedanConfirmedAtlas || everConfirmedStolenSedanThisMap`), NEVER abort on a transient Row-0->Row-1 pan
+        // fade (`missingSellValOnFullDetailCard` without `explicitUnsellableText` / `explicitOwnText`)!
         const postCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
           ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
           : null;
-        if (postCardRes && (postCardRes.noVehicleOnFoot || postCardRes.abortOwnCar || postCardRes.heavyUnsellableCard || (postCardRes.abortUnsellable && !postCardRes.noInterestBranch))) {
+        const postCardAbortOwn = Boolean(
+          postCardRes && (
+            postCardRes.explicitOwnText ||
+            (postCardRes.abortOwnCar && !stolenSedanConfirmedAtlas)
+          )
+        );
+        const postCardAbortUnsell = Boolean(
+          postCardRes && (
+            postCardRes.heavyUnsellableCard ||
+            (postCardRes.abortUnsellable && !postCardRes.noInterestBranch && !(stolenSedanConfirmedAtlas && postCardRes.missingSellValOnFullDetailCard && !postCardRes.explicitUnsellableText))
+          )
+        );
+        if (postCardRes && (postCardRes.noVehicleOnFoot || postCardAbortOwn || postCardAbortUnsell)) {
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = 0;
           for (let mcP = 0; mcP < 6 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu" || ctx.obs.s1 === "loading"); mcP++) {
@@ -1464,10 +1518,10 @@
           }
           return {
             ok: false,
-            reason: postCardRes.abortOwnCar ? "mapcard_own_registered_car_abort" : "mapcard_unsellable_vehicle_abort",
+            reason: postCardAbortOwn ? "mapcard_own_registered_car_abort" : "mapcard_unsellable_vehicle_abort",
             abortVehicle: true,
-            ownCarProtected: postCardRes.abortOwnCar,
-            unsellableVehicle: postCardRes.abortUnsellable,
+            ownCarProtected: postCardAbortOwn,
+            unsellableVehicle: postCardAbortUnsell,
             detectedPostTap: true,
           };
         }

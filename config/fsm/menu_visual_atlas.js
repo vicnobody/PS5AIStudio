@@ -656,14 +656,23 @@
       const resA = C_a.inspectPayNSprayMapCardOcr(obs);
       if (!resA || !resA.hasCard) return;
       if (resA.abortOwnCar) {
-        cardScanOut.abortOwnCar = true;
-        cardScanOut.confirmedSellable = false;
+        if (resA.explicitOwnText) {
+          cardScanOut.explicitOwnCar = true;
+          cardScanOut.abortOwnCar = true;
+          cardScanOut.confirmedSellable = false;
+        } else if (!cardScanOut.confirmedSellable) {
+          cardScanOut.abortOwnCar = true;
+        }
       } else if (resA.noVehicleOnFoot) {
         cardScanOut.noVehicleOnFoot = true;
       } else if (resA.abortUnsellable) {
-        cardScanOut.abortUnsellable = true;
-        cardScanOut.confirmedSellable = false;
-      } else if (!cardScanOut.abortOwnCar && !cardScanOut.abortUnsellable && resA.confirmedStolenSedan && (resA.vehicleMapCardSellable || resA.isPayNSprayCard)) {
+        if (resA.explicitUnsellableText || resA.heavyUnsellableCard || !cardScanOut.confirmedSellable) {
+          cardScanOut.abortUnsellable = true;
+          cardScanOut.confirmedSellable = false;
+        }
+      } else if (!cardScanOut.explicitOwnCar && !cardScanOut.abortUnsellable && resA.confirmedStolenSedan && (resA.vehicleMapCardSellable || resA.isPayNSprayCard)) {
+        // v169-pit197 (#1354): A clean settled `confirmedStolenSedan` clears any earlier implicit `!explicitOwnCar` blip!
+        cardScanOut.abortOwnCar = false;
         cardScanOut.confirmedSellable = true;
       }
     }
@@ -1097,8 +1106,55 @@
     let sawTopRow = false;
     let maxRowVisited = -1;
     let prevSubHiY = -1;
+    let freeCursorNoListStreak = 0;
 
     for (let sStep = 0; sStep < 12 && elapsed < maxTotalSec - 1.8; sStep++) {
+      // v169-pit197 (#1354 E197 c06 18.1s Map hang during 1★ solid royal-blue search):
+      // If >= 3 consecutive `sub_nav` iterations show Map free-cursor tokens (`離開`/`新增標記`/`設定目的地`) with
+      // ZERO left-sidebar list tokens (`載具`/`改裝商店`/`給點顏色噴漆店`/`加油站`), fast-abort instead of looping 14x dpad_down!
+      const ocrSubArr = (ctx.obs && Array.isArray(ctx.obs.v3LiveOCRSample)) ? ctx.obs.v3LiveOCRSample : [];
+      if (ocrSubArr.length > 0) {
+        const cmpSub = ocrSubArr.join(" ").replace(/\s+/g, "");
+        const hasFreeCursorTok = (cmpSub.indexOf("離開") >= 0 || cmpSub.indexOf("新增標記") >= 0 || cmpSub.indexOf("設定目的地") >= 0);
+        const hasListSidebarTok = (
+          cmpSub.indexOf("載具") >= 0 ||
+          cmpSub.indexOf("改裝商店") >= 0 ||
+          cmpSub.indexOf("給點顏色噴漆店") >= 0 ||
+          cmpSub.indexOf("加油站") >= 0 ||
+          cmpSub.indexOf("洗車中心") >= 0 ||
+          cmpSub.indexOf("充電站") >= 0
+        );
+        if (hasFreeCursorTok && !hasListSidebarTok) {
+          freeCursorNoListStreak++;
+          if (freeCursorNoListStreak >= 3) {
+            trace.push("abort_sub_nav_free_cursor_no_list");
+            if (exitAfter) {
+              yield* tapBtn(["options"], "exit_freecursor");
+              yield* waitNeutral(0.65, "exit_freecursor_settle");
+              for (let btF = 0; btF < 4 && elapsed < maxTotalSec; btF++) {
+                const curVisF = identifyVisibleMenuState(ctx);
+                const s1NowF = String((ctx.obs && ctx.obs.s1) || "");
+                if (curVisF.screen === "gameplay" && s1NowF !== "menu" && s1NowF !== "map") break;
+                yield* tapBtn(["circle"], "exit_freecursor_circle");
+                yield* waitNeutral(0.45, "exit_freecursor_circle_settle");
+              }
+            }
+            return {
+              ok: false,
+              reason: "aborted_map_free_cursor_no_list",
+              targetId: targetEntry.id,
+              titleZh: targetEntry.titleZh,
+              stepsUsed: stepsUsed,
+              trace: trace,
+              elapsed: elapsed,
+            };
+          }
+        } else {
+          freeCursorNoListStreak = 0;
+        }
+      } else {
+        freeCursorNoListStreak = 0;
+      }
       const subHi = detectCursorHighlight(ctx, "map_subitem");
       const sScan = scanMenuAtlasSlots(ctx, targetEntry, { cursorHighlight: subHi });
       lastSubSc = Math.max(sScan.activeScore, sScan.unselectedScore);
