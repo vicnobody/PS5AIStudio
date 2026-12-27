@@ -49,12 +49,12 @@ public struct V3MinimalMatchDetail: Sendable {
 public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Sendable {
     private let diagLock = NSLock()
     private var _lastDetail: V3MinimalMatchDetail = .zero
-    private var _lastFrameId: ObjectIdentifier? = nil
+    private var _lastFrameRef: CVPixelBuffer? = nil
     private var _lastRoi: [Double] = []
     private var _lastSigId: String = ""
     private var _lastEvalTs: CFAbsoluteTime = 0
-    /// Multi-signature per-CVPixelBuffer cache (eliminates redundant GPU dispatches when 60Hz FSM samples 30fps video!).
-    private var _cachedFrameId: ObjectIdentifier? = nil
+    /// Multi-signature per-CVPixelBuffer cache (retains the single active frame reference to prevent CVPixelBufferPool pointer-reuse ABA aliasing!).
+    private var _cachedFrameRef: CVPixelBuffer? = nil
     private var _frameCache: [String: V3MinimalMatchDetail] = [:]
     /// Per-(roi,sig) cross-frame rate-limit cache (cuts 3,330 calls/10s over-polling down to ~12 Hz per signature!).
     private var _throttledCache: [String: (ts: CFAbsoluteTime, detail: V3MinimalMatchDetail)] = [:]
@@ -114,11 +114,10 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
     public func match(frame: CVPixelBuffer?, roi: [Double], sig: [String: Any]) -> Double {
         guard continuousEventROIEnabled else { return 0.0 }
         let sigId = (sig["id"] as? String) ?? ""
-        let frameId = frame.map { ObjectIdentifier($0) }
         let cacheKey = Self.makeFrameCacheKey(roi: roi, sig: sig)
         let now = CFAbsoluteTimeGetCurrent()
         diagLock.lock()
-        if let fId = frameId, fId == _cachedFrameId, let ck = cacheKey, let hit = _frameCache[ck] {
+        if let pb = frame, let cached = _cachedFrameRef, cached === pb, let ck = cacheKey, let hit = _frameCache[ck] {
             _lastDetail = hit
             diagLock.unlock()
             return hit.score
@@ -128,7 +127,7 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
             diagLock.unlock()
             return prev.detail.score
         }
-        let sameFrame = (frameId != nil && frameId == _lastFrameId && roi == _lastRoi && sigId == _lastSigId && !sigId.isEmpty)
+        let sameFrame = (frame != nil && _lastFrameRef != nil && frame === _lastFrameRef && roi == _lastRoi && sigId == _lastSigId && !sigId.isEmpty)
         if sameFrame {
             let cached = _lastDetail.score
             diagLock.unlock()
@@ -139,7 +138,7 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
         let detail = matchDetailed(frame: frame, roi: roi, sig: sig)
         diagLock.lock()
         _lastDetail = detail
-        _lastFrameId = frameId
+        _lastFrameRef = frame
         _lastRoi = roi
         _lastSigId = sigId
         _lastEvalTs = now
@@ -147,9 +146,9 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
             if _throttledCache.count >= 64 { _throttledCache.removeAll(keepingCapacity: true) }
             _throttledCache[ck] = (now, detail)
         }
-        if let fId = frameId, let ck = cacheKey {
-            if _cachedFrameId != fId {
-                _cachedFrameId = fId
+        if let pb = frame, let ck = cacheKey {
+            if _cachedFrameRef == nil || _cachedFrameRef !== pb {
+                _cachedFrameRef = pb
                 _frameCache.removeAll(keepingCapacity: true)
             }
             if _frameCache.count < 32 {
@@ -162,11 +161,10 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
 
     public func matchDetailed(frame: CVPixelBuffer?, roi: [Double], sig: [String: Any]) -> V3MinimalMatchDetail {
         guard let pb = frame else { return .zero }
-        let fId = ObjectIdentifier(pb)
         let cacheKey = Self.makeFrameCacheKey(roi: roi, sig: sig)
         if let ck = cacheKey {
             diagLock.lock()
-            if _cachedFrameId == fId, let hit = _frameCache[ck] {
+            if let cached = _cachedFrameRef, cached === pb, let hit = _frameCache[ck] {
                 diagLock.unlock()
                 return hit
             }
@@ -182,8 +180,8 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
         }
         if let ck = cacheKey {
             diagLock.lock()
-            if _cachedFrameId != fId {
-                _cachedFrameId = fId
+            if _cachedFrameRef == nil || _cachedFrameRef !== pb {
+                _cachedFrameRef = pb
                 _frameCache.removeAll(keepingCapacity: true)
             }
             if _frameCache.count < 32 {
@@ -1031,7 +1029,8 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
                             topPeaks.append((0, cw / 2, ch / 2))
                         }
 
-                        // Stage 2: Exact fine refinement (stride 2, full rings + exact patchNCC) around Top-6 peaks
+                        // Stage 2: Exact fine refinement (stride 1 on small <=48x48 ROIs, stride 2 on large ROIs) around Top-6 peaks
+                        let fineStride = (cw <= 48 && ch <= 48) ? 1 : 2
                         var visited = Set<Int>()
                         visited.reserveCapacity(192)
                         for peak in topPeaks {
@@ -1056,9 +1055,9 @@ public final class V3MinimalCPUFeatureMatcher: MinimalCVMatcher, @unchecked Send
                                             bestCY = fy
                                         }
                                     }
-                                    fx += 2
+                                    fx += fineStride
                                 }
-                                fy += 2
+                                fy += fineStride
                             }
                         }
                     }

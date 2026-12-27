@@ -852,6 +852,215 @@ final class WorldModelV40Tests: XCTestCase {
         print(String(format: "  [BENCH] EventROIMatch 1280x720: CPU=%.3fms vs MetalGPU=%.3fms (%.2fx) | score GPU=%.3f CPU=%.3f peak=(%.3f,%.3f)", cpuAvgMs, gpuAvgMs, speedup, gpuDet.score, cpuDet.score, gpuDet.peakX, gpuDet.peakY))
     }
 
+    func testMetalEventROISmallIconBoxFilterAndStride1Parity() throws {
+        // #1466/#1468 Regression Guard: 14x14 (240p) Map rail icon downsampled from 1280x720 (42x42 crop).
+        // Old stride=2 + single-tap bilinear missed even-pixel icon centers and aliased thin strokes, cratering 0.903 -> 0.55..0.65.
+        let w = 1280, h = 720
+        let slotRoi: [Double] = [0.0094, 0.3083, 0.0422, 0.3667] // exact MENU_VISUAL_ATLAS railSlots[4] (42x42 -> 14x14)
+        let rx0 = Int((slotRoi[0] * Double(w)).rounded()) // 12
+        let ry0 = Int((slotRoi[1] * Double(h)).rounded()) // 222
+
+        // Build 1280x720 IOSurface BGRA frame with dark map rail + crisp 2px-stroke car icon centered at EVEN 240p pixel (6, 6) -> 720p (18..20, 18..20)
+        let bgraAttrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var bgraOpt: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, bgraAttrs as CFDictionary, &bgraOpt), kCVReturnSuccess)
+        let bgraPB = try XCTUnwrap(bgraOpt)
+        CVPixelBufferLockBaseAddress(bgraPB, [])
+        let bgraBpr = CVPixelBufferGetBytesPerRow(bgraPB)
+        let bgraBase = try XCTUnwrap(CVPixelBufferGetBaseAddress(bgraPB)).assumingMemoryBound(to: UInt8.self)
+        for y in 0..<h {
+            let row = bgraBase.advanced(by: y * bgraBpr)
+            for x in 0..<w {
+                let lx = x - rx0
+                let ly = y - ry0
+                var r: UInt8 = 24, g: UInt8 = 26, b: UInt8 = 32
+                if lx >= 0 && lx < 42 && ly >= 0 && ly < 42 {
+                    // Thin crisp car icon centered at (19, 19) -> virtual (6.33, 6.33) (EVEN 240p center missed by old stride=2!)
+                    let inRoof = (lx >= 13 && lx <= 25 && ly >= 11 && ly <= 16) && (ly <= 13 || lx <= 15 || lx >= 23)
+                    let inBody = (lx >= 9 && lx <= 29 && ly >= 16 && ly <= 24)
+                    let inWindowCut = (lx >= 15 && lx <= 23 && ly >= 13 && ly <= 16)
+                    let inWheelL = (lx - 13) * (lx - 13) + (ly - 25) * (ly - 25) <= 9
+                    let inWheelR = (lx - 25) * (lx - 25) + (ly - 25) * (ly - 25) <= 9
+                    if (inRoof || inBody || inWheelL || inWheelR) && !inWindowCut {
+                        r = 228; g = 232; b = 240
+                    }
+                }
+                row[x * 4 + 0] = b
+                row[x * 4 + 1] = g
+                row[x * 4 + 2] = r
+                row[x * 4 + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(bgraPB, [])
+
+        // Also mirror exact same 720p pixels into an IOSurface NV12 (full-range) CVPixelBuffer to verify sampleROI_NV12 parity!
+        var nv12Opt: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, bgraAttrs as CFDictionary, &nv12Opt), kCVReturnSuccess)
+        let nv12PB = try XCTUnwrap(nv12Opt)
+        CVPixelBufferLockBaseAddress(bgraPB, .readOnly)
+        CVPixelBufferLockBaseAddress(nv12PB, [])
+        let yPtr = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(nv12PB, 0)).assumingMemoryBound(to: UInt8.self)
+        let yBpr = CVPixelBufferGetBytesPerRowOfPlane(nv12PB, 0)
+        let uvPtr = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(nv12PB, 1)).assumingMemoryBound(to: UInt8.self)
+        let uvBpr = CVPixelBufferGetBytesPerRowOfPlane(nv12PB, 1)
+        for y in 0..<h {
+            let srcRow = bgraBase.advanced(by: y * bgraBpr)
+            let yRow = yPtr.advanced(by: y * yBpr)
+            for x in 0..<w {
+                let b = Double(srcRow[x * 4 + 0]), g = Double(srcRow[x * 4 + 1]), r = Double(srcRow[x * 4 + 2])
+                let yVal = max(0.0, min(255.0, 0.2126 * r + 0.7152 * g + 0.0722 * b))
+                yRow[x] = UInt8(yVal.rounded())
+                if (x & 1) == 0 && (y & 1) == 0 {
+                    let cb = max(0.0, min(255.0, 128.0 + (b - yVal) / 1.8556))
+                    let cr = max(0.0, min(255.0, 128.0 + (r - yVal) / 1.5748))
+                    let uvRow = uvPtr.advanced(by: (y / 2) * uvBpr)
+                    uvRow[x] = UInt8(cb.rounded())
+                    uvRow[x + 1] = UInt8(cr.rounded())
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(nv12PB, [])
+        CVPixelBufferUnlockBaseAddress(bgraPB, .readOnly)
+
+        // Build exact MENU_VISUAL_ATLAS icon signature (patchSize=12, rCore=0.01, rMid=0.012, rOuter=0.0207) centered at (6, 6) from CPU 240p downsample
+        let matcher = V3MinimalCPUFeatureMatcher(targetVirtualHeight: 240.0, preferMetalGPU: true)
+        XCTAssertTrue(matcher.isMetalGPUActive)
+        // Extract CPU 240p normalized patch at center (6, 6) of the 14x14 slot crop
+        var scaled14 = [Float](repeating: 0, count: 14 * 14)
+        CVPixelBufferLockBaseAddress(bgraPB, .readOnly)
+        for sy in 0..<14 {
+            for sx in 0..<14 {
+                var acc: Float = 0
+                for dy in 0..<3 {
+                    let row = bgraBase.advanced(by: (ry0 + sy * 3 + dy) * bgraBpr)
+                    for dx in 0..<3 {
+                        let px = rx0 + sx * 3 + dx
+                        let b = Float(row[px * 4 + 0]), g = Float(row[px * 4 + 1]), r = Float(row[px * 4 + 2])
+                        acc += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+                    }
+                }
+                scaled14[sy * 14 + sx] = acc / 9.0
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(bgraPB, .readOnly)
+
+        let rOuterPx = 0.0207 * 240.0
+        var rawPatch = [Double](repeating: 0, count: 144)
+        for py in 0..<12 {
+            let fy = (Double(py) + 0.5) / 12.0 * 2.0 - 1.0
+            let sy = max(0, min(13, 6 + Int((fy * rOuterPx).rounded())))
+            for px in 0..<12 {
+                let fx = (Double(px) + 0.5) / 12.0 * 2.0 - 1.0
+                let sx = max(0, min(13, 6 + Int((fx * rOuterPx).rounded())))
+                rawPatch[py * 12 + px] = Double(scaled14[sy * 14 + sx])
+            }
+        }
+        let meanP = rawPatch.reduce(0.0, +) / 144.0
+        let stdP = sqrt(rawPatch.reduce(0.0) { $0 + ($1 - meanP) * ($1 - meanP) } / 144.0)
+        let normPatch = rawPatch.map { ($0 - meanP) / max(1e-6, stdP) }
+
+        let atlasStyleSig: [String: Any] = [
+            "id": "test_rail_slot5_14x14",
+            "defaultRoi": slotRoi,
+            "brightCoreThreshold": 0.70,
+            "brightCoreTarget": 0.32,
+            "gateBase": 0.85,
+            "matchThreshold": 0.68,
+            "patchSize": 12,
+            "weights": ["patchNCC": 0.84, "brightCore": 0.16, "radialContrast": 0.0, "chromaTint": 0.0],
+            "radialContrast": ["rCoreFracH": 0.010, "rMidFracH": 0.012, "rOuterFracH": 0.0207, "outerWeight": 0.6, "midWeight": 0.4, "targetContrast": 0.2],
+            "chromaTint": ["minLuma": 0.30, "minRG": 9.0, "minBG": -4.0, "hotRedMinLuma": 0.25, "hotRedMinR": 135.0, "hotRedMinRG": 24.0, "targetRatio": 0.20],
+            "patchLuma": normPatch
+        ]
+
+        let cpuDet = matcher.matchDetailedCPUOnly(frame: bgraPB, roi: slotRoi, sig: atlasStyleSig)
+        let gpuBgraDet = matcher.matchDetailed(frame: bgraPB, roi: slotRoi, sig: atlasStyleSig)
+        let gpuNv12Det = matcher.matchDetailed(frame: nv12PB, roi: slotRoi, sig: atlasStyleSig)
+
+        print(String(format: "  [PARITY 14x14 720p->240p] CPU=%.4f (pn=%.4f) | MetalBGRA=%.4f (pn=%.4f, %.2fms) | MetalNV12=%.4f (pn=%.4f, %.2fms)",
+                     cpuDet.score, cpuDet.patchNCC, gpuBgraDet.score, gpuBgraDet.patchNCC, gpuBgraDet.computeMs,
+                     gpuNv12Det.score, gpuNv12Det.patchNCC, gpuNv12Det.computeMs))
+
+        // Stride=1 + 3x3 box-filter must find exact peak (6,6) with score >= 0.90 and match or beat CPU within <= 0.03!
+        XCTAssertGreaterThan(gpuBgraDet.score, 0.90, "Metal BGRA 14x14 icon score must stay >= 0.90 (stride=1 + 3x3 box-filter)")
+        XCTAssertGreaterThan(gpuNv12Det.score, 0.90, "Metal NV12 14x14 icon score must stay >= 0.90")
+        XCTAssertEqual(gpuBgraDet.score, gpuNv12Det.score, accuracy: 0.02, "Metal BGRA and NV12 must agree within 0.02")
+        // Note: CPU refine runs stride=2 around coarse peaks so stride=1 Metal can match or slightly exceed CPU on even peaks; verify tight parity!
+        XCTAssertLessThanOrEqual(abs(gpuBgraDet.score - cpuDet.score), 0.03, "Metal BGRA vs CPU 14x14 icon parity must be <= 0.03")
+        XCTAssertLessThanOrEqual(abs(gpuNv12Det.score - cpuDet.score), 0.03, "Metal NV12 vs CPU 14x14 icon parity must be <= 0.03")
+        XCTAssertEqual(gpuBgraDet.peakX, cpuDet.peakX, accuracy: 0.01)
+        XCTAssertEqual(gpuBgraDet.peakY, cpuDet.peakY, accuracy: 0.01)
+
+        // Part B: Real E205 720p Map frames when present on disk!
+        // Scans ALL 9 railSlots identically to scanMenuAtlasSlots() in menu_visual_atlas.js and checks EVERY slot's Metal vs CPU parity!
+        let atlasPath = "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/config/fsm/menu_visual_atlas.js"
+        let realCases: [(path: String, sigKey: String, expectedSlot: Int, minBestScore: Double, label: String)] = [
+            ("/tmp/e205_diag/c06_map_0.jpg", "unselectedSig", 5, 0.85, "c06_map0_UNS"),
+            ("/tmp/e205_diag/c06_map_1.jpg", "unselectedSig", 5, 0.85, "c06_map1_UNS"),
+            ("/tmp/e205_diag/c04_map_mid.jpg", "unselectedSig", 5, 0.85, "c04_map_UNS"),
+            ("/tmp/e205_diag/c06_map_slot5.jpg", "activeSig", 5, 0.60, "c06_slot5_ACT"),
+        ]
+        if let atlasTxt = try? String(contentsOfFile: atlasPath, encoding: .utf8),
+           let rangeStart = atlasTxt.range(of: "const ATLAS_DATA = "),
+           let rangeEnd = atlasTxt.range(of: ";\n", range: rangeStart.upperBound..<atlasTxt.endIndex),
+           let atlasData = String(atlasTxt[rangeStart.upperBound..<rangeEnd.lowerBound]).data(using: .utf8),
+           let atlasObj = try? JSONSerialization.jsonObject(with: atlasData) as? [String: Any],
+           let entries = atlasObj["entries"] as? [[String: Any]],
+           let vehEntry = entries.first(where: { ($0["id"] as? String) == "map_cat_vehicles" }) {
+            let railSlots = ((atlasObj["slotBanks"] as? [String: Any])?["railSlots"] as? [[Double]]) ?? [slotRoi]
+            for rc in realCases where FileManager.default.fileExists(atPath: rc.path) {
+                guard let sigDict = vehEntry[rc.sigKey] as? [String: Any],
+                      let imgData = try? Data(contentsOf: URL(fileURLWithPath: rc.path)),
+                      let src = CGImageSourceCreateWithData(imgData as CFData, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+                var pbOpt: CVPixelBuffer?
+                guard CVPixelBufferCreate(kCFAllocatorDefault, cg.width, cg.height, kCVPixelFormatType_32BGRA, bgraAttrs as CFDictionary, &pbOpt) == kCVReturnSuccess,
+                      let framePB = pbOpt else { continue }
+                CVPixelBufferLockBaseAddress(framePB, [])
+                if let base = CVPixelBufferGetBaseAddress(framePB),
+                   let ctx = CGContext(
+                    data: base, width: cg.width, height: cg.height, bitsPerComponent: 8,
+                    bytesPerRow: CVPixelBufferGetBytesPerRow(framePB),
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+                   ) {
+                    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+                }
+                CVPixelBufferUnlockBaseAddress(framePB, [])
+
+                var bestCpu = 0.0, bestGpu = 0.0, bestSlot = -1, maxSlotDiff = 0.0
+                for (si, sRoi) in railSlots.enumerated() {
+                    let rCpu = matcher.matchDetailedCPUOnly(frame: framePB, roi: sRoi, sig: sigDict)
+                    let rGpu = matcher.matchDetailed(frame: framePB, roi: sRoi, sig: sigDict)
+                    let diff = abs(rGpu.score - rCpu.score)
+                    if diff > maxSlotDiff { maxSlotDiff = diff }
+                    if rGpu.score > bestGpu { bestGpu = rGpu.score; bestCpu = rCpu.score; bestSlot = si }
+                }
+                print(String(format: "  [REAL E205 %@] %dx%d | bestSlot=%d CPU=%.4f vs MetalGPU=%.4f (bestDiff=%.4f, max9SlotDiff=%.4f)",
+                             rc.label, cg.width, cg.height, bestSlot, bestCpu, bestGpu, abs(bestGpu - bestCpu), maxSlotDiff))
+                XCTAssertEqual(bestSlot, rc.expectedSlot, "Real E205 \(rc.label) must select Slot \(rc.expectedSlot)")
+                XCTAssertLessThanOrEqual(abs(bestGpu - bestCpu), 0.02, "Real E205 \(rc.label) best-slot Metal vs CPU parity must be <= 0.02")
+                XCTAssertLessThanOrEqual(maxSlotDiff, 0.03, "Real E205 \(rc.label) all 9 rail slots Metal vs CPU parity must be <= 0.03")
+                XCTAssertGreaterThanOrEqual(bestGpu, rc.minBestScore, "Real E205 \(rc.label) Metal score must restore >= \(rc.minBestScore)")
+            }
+        }
+
+        // Part C: ABA CVPixelBuffer pointer-reuse cache isolation guard (dark blank frame MUST NOT inherit prior bright icon score!)
+        var blankOpt: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, bgraAttrs as CFDictionary, &blankOpt), kCVReturnSuccess)
+        let blankPB = try XCTUnwrap(blankOpt)
+        CVPixelBufferLockBaseAddress(blankPB, [])
+        if let base = CVPixelBufferGetBaseAddress(blankPB) {
+            memset(base, 18, CVPixelBufferGetBytesPerRow(blankPB) * h)
+        }
+        CVPixelBufferUnlockBaseAddress(blankPB, [])
+        let blankGpu = matcher.matchDetailed(frame: blankPB, roi: slotRoi, sig: atlasStyleSig)
+        XCTAssertLessThan(blankGpu.score, 0.10, "Fresh blank CVPixelBuffer must NEVER return stale cached icon score")
+    }
+
     func testMetalJPEGEncoderDirectPixelBufferBenchmark() throws {
         let pb = try makeSynthetic1280x720IOSurfaceBGRA()
         XCTAssertTrue(V3MetalJPEGEncoder.shared.isMetalBacked)

@@ -743,10 +743,14 @@ public final class V3MetalFeatureMatcherEngine: @unchecked Sendable {
         var srcH: UInt32
         var rx0: Float
         var ry0: Float
-        var invScale: Float
+        var rx1: Float
+        var ry1: Float
+        var invScaleX: Float
+        var invScaleY: Float
         var cw: Int32
         var ch: Int32
         var margin: Int32
+        var stepStride: Int32
         var rCore: Float
         var rMid: Float
         var rOuter: Float
@@ -813,10 +817,14 @@ public final class V3MetalFeatureMatcherEngine: @unchecked Sendable {
         uint srcH;
         float rx0;
         float ry0;
-        float invScale;
+        float rx1;
+        float ry1;
+        float invScaleX;
+        float invScaleY;
         int cw;
         int ch;
         int margin;
+        int stepStride;
         float rCore;
         float rMid;
         float rOuter;
@@ -857,18 +865,51 @@ public final class V3MetalFeatureMatcherEngine: @unchecked Sendable {
 
     constexpr sampler kLinearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
 
-    inline float3 sampleROI_BGRA(texture2d<float, access::sample> tex, int sx, int sy, constant MatchUniforms& u) {
-        float2 uv = float2((u.rx0 + (float(sx) + 0.5) * u.invScale) / float(u.srcW),
-                           (u.ry0 + (float(sy) + 0.5) * u.invScale) / float(u.srcH));
-        return tex.sample(kLinearClamp, uv).rgb * 255.0;
+    inline float3 sampleTap_BGRA(texture2d<float, access::sample> tex, float px, float py, constant MatchUniforms& u) {
+        float cx = clamp(px, u.rx0 + 0.5, u.rx1 - 0.5);
+        float cy = clamp(py, u.ry0 + 0.5, u.ry1 - 0.5);
+        return tex.sample(kLinearClamp, float2(cx / float(u.srcW), cy / float(u.srcH))).rgb * 255.0;
     }
 
-    inline float3 sampleROI_NV12(texture2d<float, access::sample> yTex,
+    inline float3 sampleROI_BGRA(texture2d<float, access::sample> tex, int sx, int sy, constant MatchUniforms& u) {
+        float maxInv = max(u.invScaleX, u.invScaleY);
+        float x0 = u.rx0 + float(sx) * u.invScaleX;
+        float y0 = u.ry0 + float(sy) * u.invScaleY;
+        if (maxInv >= 2.5) {
+            // 3x3 area box-filter (exact 9-pixel downsample parity for 720p->240p invScale=3.0 & 1080p->240p)
+            const float o0 = 1.0 / 6.0;
+            const float o1 = 0.5;
+            const float o2 = 5.0 / 6.0;
+            float3 acc = float3(0.0);
+            acc += sampleTap_BGRA(tex, x0 + o0 * u.invScaleX, y0 + o0 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + o1 * u.invScaleX, y0 + o0 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + o2 * u.invScaleX, y0 + o0 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + o0 * u.invScaleX, y0 + o1 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + o1 * u.invScaleX, y0 + o1 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + o2 * u.invScaleX, y0 + o1 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + o0 * u.invScaleX, y0 + o2 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + o1 * u.invScaleX, y0 + o2 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + o2 * u.invScaleX, y0 + o2 * u.invScaleY, u);
+            return acc * (1.0 / 9.0);
+        } else if (maxInv >= 1.5) {
+            // 2x2 area box-filter (exact 4-pixel downsample parity for 480p->240p invScale=2.0)
+            float3 acc = float3(0.0);
+            acc += sampleTap_BGRA(tex, x0 + 0.25 * u.invScaleX, y0 + 0.25 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + 0.75 * u.invScaleX, y0 + 0.25 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + 0.25 * u.invScaleX, y0 + 0.75 * u.invScaleY, u);
+            acc += sampleTap_BGRA(tex, x0 + 0.75 * u.invScaleX, y0 + 0.75 * u.invScaleY, u);
+            return acc * 0.25;
+        }
+        return sampleTap_BGRA(tex, x0 + 0.5 * u.invScaleX, y0 + 0.5 * u.invScaleY, u);
+    }
+
+    inline float3 sampleTap_NV12(texture2d<float, access::sample> yTex,
                                  texture2d<float, access::sample> uvTex,
-                                 int sx, int sy,
+                                 float px, float py,
                                  constant MatchUniforms& u) {
-        float2 uv = float2((u.rx0 + (float(sx) + 0.5) * u.invScale) / float(u.srcW),
-                           (u.ry0 + (float(sy) + 0.5) * u.invScale) / float(u.srcH));
+        float cx = clamp(px, u.rx0 + 0.5, u.rx1 - 0.5);
+        float cy = clamp(py, u.ry0 + 0.5, u.ry1 - 0.5);
+        float2 uv = float2(cx / float(u.srcW), cy / float(u.srcH));
         float yRaw = yTex.sample(kLinearClamp, uv).r;
         float2 cbcr = uvTex.sample(kLinearClamp, uv).rg - float2(0.5, 0.5);
         float y = u.isFullRangeYUV != 0u ? yRaw : clamp((yRaw - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
@@ -876,6 +917,39 @@ public final class V3MetalFeatureMatcherEngine: @unchecked Sendable {
         float g = clamp(y - 0.1873 * cbcr.x - 0.4681 * cbcr.y, 0.0, 1.0);
         float b = clamp(y + 1.8556 * cbcr.x, 0.0, 1.0);
         return float3(r, g, b) * 255.0;
+    }
+
+    inline float3 sampleROI_NV12(texture2d<float, access::sample> yTex,
+                                 texture2d<float, access::sample> uvTex,
+                                 int sx, int sy,
+                                 constant MatchUniforms& u) {
+        float maxInv = max(u.invScaleX, u.invScaleY);
+        float x0 = u.rx0 + float(sx) * u.invScaleX;
+        float y0 = u.ry0 + float(sy) * u.invScaleY;
+        if (maxInv >= 2.5) {
+            const float o0 = 1.0 / 6.0;
+            const float o1 = 0.5;
+            const float o2 = 5.0 / 6.0;
+            float3 acc = float3(0.0);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + o0 * u.invScaleX, y0 + o0 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + o1 * u.invScaleX, y0 + o0 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + o2 * u.invScaleX, y0 + o0 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + o0 * u.invScaleX, y0 + o1 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + o1 * u.invScaleX, y0 + o1 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + o2 * u.invScaleX, y0 + o1 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + o0 * u.invScaleX, y0 + o2 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + o1 * u.invScaleX, y0 + o2 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + o2 * u.invScaleX, y0 + o2 * u.invScaleY, u);
+            return acc * (1.0 / 9.0);
+        } else if (maxInv >= 1.5) {
+            float3 acc = float3(0.0);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + 0.25 * u.invScaleX, y0 + 0.25 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + 0.75 * u.invScaleX, y0 + 0.25 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + 0.25 * u.invScaleX, y0 + 0.75 * u.invScaleY, u);
+            acc += sampleTap_NV12(yTex, uvTex, x0 + 0.75 * u.invScaleX, y0 + 0.75 * u.invScaleY, u);
+            return acc * 0.25;
+        }
+        return sampleTap_NV12(yTex, uvTex, x0 + 0.5 * u.invScaleX, y0 + 0.5 * u.invScaleY, u);
     }
 
     inline void reduceTileAndEmit(TileBest cand,
@@ -914,8 +988,8 @@ public final class V3MetalFeatureMatcherEngine: @unchecked Sendable {
         threadgroup TileBest sharedBest[256];
         TileBest res = { -1.0, 0.0, 0.0, 0.0, 0.0, u.cw / 2, u.ch / 2, 0 };
 
-        int cx = u.margin + int(gid.x) * 2;
-        int cy = u.margin + int(gid.y) * 2;
+        int cx = u.margin + int(gid.x) * u.stepStride;
+        int cy = u.margin + int(gid.y) * u.stepStride;
         int xEnd = max(u.margin + 1, u.cw - u.margin);
         int yEnd = max(u.margin + 1, u.ch - u.margin);
 
@@ -979,10 +1053,10 @@ public final class V3MetalFeatureMatcherEngine: @unchecked Sendable {
                 int k = 0;
                 for (int py = 0; py < ps; ++py) {
                     float fy = (float(py) + 0.5) / float(ps) * 2.0 - 1.0;
-                    int sy = clamp(cy + int(rint(fy * u.rOuter)), 0, u.ch - 1);
+                    int sy = clamp(cy + int(round(fy * u.rOuter)), 0, u.ch - 1);
                     for (int px = 0; px < ps; ++px) {
                         float fx = (float(px) + 0.5) / float(ps) * 2.0 - 1.0;
-                        int sx = clamp(cx + int(rint(fx * u.rOuter)), 0, u.cw - 1);
+                        int sx = clamp(cx + int(round(fx * u.rOuter)), 0, u.cw - 1);
                         float3 rgb = sampleROI_BGRA(bgraTex, sx, sy, u);
                         float lv = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) * inv255;
                         pSum += lv;
@@ -1024,8 +1098,8 @@ public final class V3MetalFeatureMatcherEngine: @unchecked Sendable {
         threadgroup TileBest sharedBest[256];
         TileBest res = { -1.0, 0.0, 0.0, 0.0, 0.0, u.cw / 2, u.ch / 2, 0 };
 
-        int cx = u.margin + int(gid.x) * 2;
-        int cy = u.margin + int(gid.y) * 2;
+        int cx = u.margin + int(gid.x) * u.stepStride;
+        int cy = u.margin + int(gid.y) * u.stepStride;
         int xEnd = max(u.margin + 1, u.cw - u.margin);
         int yEnd = max(u.margin + 1, u.ch - u.margin);
 
@@ -1089,10 +1163,10 @@ public final class V3MetalFeatureMatcherEngine: @unchecked Sendable {
                 int k = 0;
                 for (int py = 0; py < ps; ++py) {
                     float fy = (float(py) + 0.5) / float(ps) * 2.0 - 1.0;
-                    int sy = clamp(cy + int(rint(fy * u.rOuter)), 0, u.ch - 1);
+                    int sy = clamp(cy + int(round(fy * u.rOuter)), 0, u.ch - 1);
                     for (int px = 0; px < ps; ++px) {
                         float fx = (float(px) + 0.5) / float(ps) * 2.0 - 1.0;
-                        int sx = clamp(cx + int(rint(fx * u.rOuter)), 0, u.cw - 1);
+                        int sx = clamp(cx + int(round(fx * u.rOuter)), 0, u.cw - 1);
                         float3 rgb = sampleROI_NV12(yTex, uvTex, sx, sy, u);
                         float lv = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) * inv255;
                         pSum += lv;
@@ -1268,8 +1342,9 @@ public final class V3MetalFeatureMatcherEngine: @unchecked Sendable {
         let margin = max(2, Int(ceil(rMid)))
         let xEnd = max(margin + 1, cw - margin)
         let yEnd = max(margin + 1, ch - margin)
-        let stepCols = max(1, (xEnd - margin + 1) / 2)
-        let stepRows = max(1, (yEnd - margin + 1) / 2)
+        let stepStride = (cw <= 48 && ch <= 48) ? 1 : 2
+        let stepCols = max(1, (xEnd - margin + stepStride - 1) / stepStride)
+        let stepRows = max(1, (yEnd - margin + stepStride - 1) / stepStride)
         let tgW = 16
         let tgH = 16
         let groupsX = max(1, (stepCols + tgW - 1) / tgW)
@@ -1337,10 +1412,14 @@ public final class V3MetalFeatureMatcherEngine: @unchecked Sendable {
                     srcH: UInt32(h),
                     rx0: Float(rx0),
                     ry0: Float(ry0),
-                    invScale: Float(1.0 / max(1e-6, scale)),
+                    rx1: Float(rx1),
+                    ry1: Float(ry1),
+                    invScaleX: Float(Double(srcCropW) / Double(max(1, cw))),
+                    invScaleY: Float(Double(srcCropH) / Double(max(1, ch))),
                     cw: Int32(cw),
                     ch: Int32(ch),
                     margin: Int32(margin),
+                    stepStride: Int32(stepStride),
                     rCore: Float(rCore),
                     rMid: Float(rMid),
                     rOuter: Float(rOuter),

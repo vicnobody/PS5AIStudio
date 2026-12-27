@@ -281,6 +281,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func metal_featureMatcherParityAndSpeedBenchmark() throws {
         try runSkipping { try WorldModelV40Tests().testMetalFeatureMatcherParityAndSpeedBenchmark() }
     }
+    @Test func metal_eventROISmallIconBoxFilterAndStride1Parity() throws {
+        try runSkipping { try WorldModelV40Tests().testMetalEventROISmallIconBoxFilterAndStride1Parity() }
+    }
     @Test func metal_jpegEncoderDirectPixelBufferBenchmark() throws {
         try runSkipping { try WorldModelV40Tests().testMetalJPEGEncoderDirectPixelBufferBenchmark() }
     }
@@ -327,6 +330,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("WorldModelV40Tests.testLiveCoreMLSwitchEngineSyncFallbackAndCapabilities", { try WorldModelV40Tests().testLiveCoreMLSwitchEngineSyncFallbackAndCapabilities() }),
         ("WorldModelV40Tests.testMetalVisionPreprocessorParityAndSpeedBenchmark", { try WorldModelV40Tests().testMetalVisionPreprocessorParityAndSpeedBenchmark() }),
         ("WorldModelV40Tests.testMetalFeatureMatcherParityAndSpeedBenchmark", { try WorldModelV40Tests().testMetalFeatureMatcherParityAndSpeedBenchmark() }),
+        ("WorldModelV40Tests.testMetalEventROISmallIconBoxFilterAndStride1Parity", { try WorldModelV40Tests().testMetalEventROISmallIconBoxFilterAndStride1Parity() }),
         ("WorldModelV40Tests.testMetalJPEGEncoderDirectPixelBufferBenchmark", { try WorldModelV40Tests().testMetalJPEGEncoderDirectPixelBufferBenchmark() }),
         ("WorldModelV40Tests.testGPUFeatureRegistryPersistenceAndFSMCtxGpu", { try WorldModelV40Tests().testGPUFeatureRegistryPersistenceAndFSMCtxGpu() }),
         ("WorldModelV40Tests.testNighttimeDarkThemeMinimapWaterAndShoreDetection", { try WorldModelV40Tests().testNighttimeDarkThemeMinimapWaterAndShoreDetection() }),
