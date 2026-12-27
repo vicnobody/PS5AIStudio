@@ -2969,7 +2969,9 @@ def build_v40_stratified_val_indices(
     offsets = ds_va.frames.offsets
     shard_of_pos = np.array([bisect.bisect_right(offsets, int(gi)) - 1 for gi in v_idx], dtype=np.int32)
 
-    is_crash = (ds_va.has_risk_lbl[v_idx] == 1) & ((ds_va.risk05[v_idx] > 0) | (ds_va.risk_soft[v_idx] >= 0.45))
+    is_hard_crash = (ds_va.has_risk_lbl[v_idx] == 1) & (ds_va.risk05[v_idx] > 0)
+    is_soft_crash = (ds_va.has_risk_lbl[v_idx] == 1) & (ds_va.risk05[v_idx] == 0) & (ds_va.risk_soft[v_idx] >= 0.45)
+    is_crash = is_hard_crash | is_soft_crash
     is_btn = (ds_va.has_buttons[v_idx] == 1) & (ds_va.policy_weight[v_idx] > 0.05) & (ds_va.act16[v_idx, 6:16].max(axis=1) > 0.5)
     is_yaw = ds_va.has_flow_yaw[v_idx] == 1
     is_zero = ds_va.ego_speed_zero_anchor[v_idx] == 1
@@ -3001,7 +3003,10 @@ def build_v40_stratified_val_indices(
                 selected.append(int(p))
         return len(picked)
 
-    n_crash = _add_bucket(is_crash, q_crash, keep_small=150)
+    # Prioritize hard `risk05 > 0` crashes first so ALL 53/53 base_125k hard crashes stay preserved!
+    n_hard_crash = _add_bucket(is_hard_crash, q_crash, keep_small=150)
+    n_soft_crash = _add_bucket(is_soft_crash, max(0, q_crash - n_hard_crash), keep_small=0)
+    n_crash = n_hard_crash + n_soft_crash
     n_btn = _add_bucket(is_btn, q_btn, keep_small=300)
     n_yaw = _add_bucket(is_yaw, q_yaw, keep_small=0)
     n_zero = _add_bucket(is_zero, q_zero, keep_small=0)
@@ -3231,16 +3236,16 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             except Exception as exc_o:
                 print(f"[V4.0 Resume][WARN] Fresh AdamW moments (group mismatch: {exc_o})", flush=True)
 
-        # Align cosine LR schedule cleanly to `start_ep` (zero PyTorch step-order warning!)
+        # Align cosine LR schedule cleanly to `start_ep` (exact PyTorch last_epoch = completed - 1, no double-decay!)
         completed_in_phase = (start_ep - 1) if cur_phase == "A" else max(0, start_ep - 1 - phase_a_epochs)
         if completed_in_phase > 0:
-            for g in opt.param_groups:
-                g["initial_lr"] = g["lr"]
+            for gi, g in enumerate(opt.param_groups):
+                g["initial_lr"] = risk_lr if (gi == 1 and len(opt.param_groups) >= 2) else args.lr
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(
                 opt,
                 T_max=max(1, phase_a_epochs if cur_phase == "A" else max(1, phase_b_epochs)),
                 eta_min=1.5e-5,
-                last_epoch=completed_in_phase,
+                last_epoch=completed_in_phase - 1,
             )
 
         global_step = int(ck_r.get("global_step", (start_ep - 1) * len(sampler)))
