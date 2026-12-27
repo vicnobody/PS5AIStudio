@@ -1365,6 +1365,10 @@ def write_frame_aligned_actions_jsonl(
                     "stuckProb",
                     "visionStuckProb",
                     "flowMagMean",
+                    "flowYawRate",
+                    "flowFoeX",
+                    "flowDiv",
+                    "egoSpeedZeroAnchor",
                     "qteCls",
                     "qteProb",
                     "roadFrac",
@@ -3216,8 +3220,38 @@ def run_self_test() -> int:
             "npcYell": 0.0,
             "topEvent": "tire_screech",
         }
-        aud_rows_a = [(i * 0.1, {"tSec": i * 0.1, "s1State": "in_vehicle", "fsmTag": "corridor_sf_drive", "audio": sample_audio_obs}) for i in range(16)]
-        aud_rows_b = [(i * 0.1, {"tSec": i * 0.1, "s1State": "in_vehicle", "fsmTag": "evade_police_drive", "obs": {"audio": {**sample_audio_obs, "siren": 0.91, "topEvent": "siren"}}}) for i in range(16)]
+        aud_rows_a = [
+            (
+                i * 0.1,
+                {
+                    "tSec": i * 0.1,
+                    "s1State": "in_vehicle",
+                    "fsmTag": "corridor_sf_drive",
+                    "audio": sample_audio_obs,
+                    "flowYawRate": -0.18,
+                    "flowFoeX": 0.05,
+                    "flowDiv": 0.14,
+                },
+            )
+            for i in range(16)
+        ]
+        aud_rows_b = [
+            (
+                i * 0.1,
+                {
+                    "tSec": i * 0.1,
+                    "s1State": "in_vehicle",
+                    "fsmTag": "evade_police_drive",
+                    "obs": {
+                        "audio": {**sample_audio_obs, "siren": 0.91, "topEvent": "siren"},
+                        "flowYawRate": 0.42,
+                        "flowFoeX": -0.09,
+                        "flowDiv": 0.27,
+                    },
+                },
+            )
+            for i in range(16)
+        ]
 
         # 1) Audio + Audio stitch
         aud_e2e_mp4 = root / "e2e_audio_stitch.mp4"
@@ -3238,6 +3272,8 @@ def run_self_test() -> int:
         assert aud_st["nbFrames"] == len(aud_lines) and aud_st["nbFrames"] >= 58, (aud_st, len(aud_lines))
         assert aud_lines[0].get("audio", {}).get("topEvent") == "tire_screech", aud_lines[0]
         assert aud_lines[-1].get("audio", {}).get("topEvent") == "siren", aud_lines[-1]
+        assert aud_lines[0].get("flowYawRate") == -0.18 and aud_lines[0].get("flowFoeX") == 0.05 and aud_lines[0].get("flowDiv") == 0.14, aud_lines[0]
+        assert aud_lines[-1].get("flowYawRate") == 0.42 and aud_lines[-1].get("flowFoeX") == -0.09 and aud_lines[-1].get("flowDiv") == 0.27, aud_lines[-1]
 
         # 2) Mixed Silent + Audio stitch (cross-upgrade boundary safety!)
         mix_e2e_mp4 = root / "e2e_mixed_audio_stitch.mp4"
