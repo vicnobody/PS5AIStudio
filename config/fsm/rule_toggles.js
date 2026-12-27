@@ -2730,6 +2730,23 @@
       compact.indexOf("門窗已上鎖") >= 0 ||
       compact.indexOf("車門已解鎖") >= 0 ||
       compact.indexOf("已通知執法單位") >= 0 ||
+      compact.indexOf("已通知") >= 0 ||
+      compact.indexOf("已通分") >= 0 ||
+      compact.indexOf("手動控制") >= 0 ||
+      compact.indexOf("安全與保障") >= 0 ||
+      compact.indexOf("為了您的安全") >= 0 ||
+      compact.indexOf("繫好安全帶") >= 0 ||
+      compact.indexOf("即將前往") >= 0 ||
+      compact.indexOf("我們即將") >= 0 ||
+      compact.indexOf("我們即能") >= 0 ||
+      compact.indexOf("我們即笨") >= 0 ||
+      compact.indexOf("我們即彩") >= 0 ||
+      compact.indexOf("留下評論") >= 0 ||
+      compact.indexOf("很抱歉") >= 0 ||
+      compact.indexOf("很抱兼") >= 0 ||
+      compact.indexOf("很抱影") >= 0 ||
+      compact.indexOf("很抱") >= 0 ||
+      compact.indexOf("很拒") >= 0 ||
       compact.indexOf("執法人員指示") >= 0 ||
       compact.indexOf("遵從執法人員") >= 0 ||
       compact.indexOf("仔細聆聽並遵從") >= 0 ||
@@ -2737,6 +2754,10 @@
       compact.indexOf("會合地點") >= 0 ||
       low.indexOf("break window") >= 0 ||
       low.indexOf("smash window") >= 0 ||
+      low.indexOf("manual control") >= 0 ||
+      low.indexOf("buckle up") >= 0 ||
+      low.indexOf("rendezvous") >= 0 ||
+      low.indexOf("leave a review") >= 0 ||
       low.indexOf("anti-theft") >= 0 ||
       low.indexOf("self-driving") >= 0 ||
       low.indexOf("autopilot") >= 0 ||
@@ -3071,8 +3092,10 @@
     // - `OWN_COMMERCIAL_BANNER_RE` matches bottom-left own-vehicle name banners (`班森`, `州際'97`, `猛龐`, `Benson`, `Pounder`, `Boxville`)
     //   that NEVER appear on street billboards -> bails out in 0.5s even at pitch-black night when `egoTopY=0.542`!
     // - Keep v111 ego-geometry gating intact on bus/livery words so passing delivery trucks/buses never false-trigger on low sedans!
-    const OWN_COMMERCIAL_BANNER_RE = /班森|州際\s*'?97|benson|猛龐|pounder|boxville/i;
-    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'?97|benson|猛龐|pounder|boxville/i;
+    // v149-pit176 (#1200 nit): Require mandatory apostrophe (`州際 '97`) or trailing `班森` so synthetic highway signs
+    // (`州際 97 號公路`) can NEVER trigger a false commercial-truck bailout!
+    const OWN_COMMERCIAL_BANNER_RE = /班森|州際\s*'97|州際\s*'?97\s*班森|benson|猛龐|pounder|boxville/i;
+    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'97|州際\s*'?97\s*班森|benson|猛龐|pounder|boxville/i;
     if (obs && typeof obs === "object") {
       const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
       for (let i = 0; i < flds.length; i++) {
@@ -3264,12 +3287,15 @@
         const val = parseNum(m[1], false);
         if (Number.isFinite(val) && val >= 0 && val <= 80) return val / 1.60934;
       }
-      // 3) Feet: `850 英尺`, `156 ft`, `450 呎`, `300 feet`
+      // 3) Feet: `850 英尺`, `256 英尺`, `156 ft`, `450 呎`, `300 feet` (plus pin-occluded standalone `英尺`/`英呎` -> 0.05 mi < 0.65 mi!)
       m = s.match(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:英尺|英呎|呎)/);
       if (!m) m = s.match(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:ft|feet)(?![a-z])/i);
       if (m) {
         const val = parseNum(m[1], true);
         if (Number.isFinite(val) && val >= 0 && val <= 264000) return val / 5280.0;
+      }
+      if (/英尺|英呎/.test(s) && !/左轉|右轉|迴轉/.test(s)) {
+        return 0.05; // Any Pay 'n' Spray card displayed in feet is guaranteed < 1000 ft (< 0.19 mi << 0.65 mi)!
       }
       // 4) Meters: `950 公尺`, `450 米`, `900 m` (excluding `mi`/`mm`/`mp`)
       m = s.match(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:公尺|米)/);

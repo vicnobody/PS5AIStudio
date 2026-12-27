@@ -984,10 +984,23 @@
       }
     }
     const confirmedSedanNow = Boolean(opts && opts.confirmedStolenSedan);
+    const forceNowW = Boolean(opts && opts.force);
     if (
       !confirmedSedanNow &&
       Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) &&
       globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0
+    ) {
+      return true;
+    }
+    // v149-pit176 (#1201/#1202 E176 c05 f=2420..2495 waterfront cafe post-swim false Map open!):
+    // During the 35s post-swim waterfront guard without a newly stolen car (`!force && !confirmedSedanNow && gps < 0.25`),
+    // hard-veto Pause Map so waterfront cafe leather sofas flickering `s1="in_vehicle"` NEVER trap Jason in Map!
+    if (
+      !confirmedSedanNow &&
+      !forceNowW &&
+      Number.isFinite(globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__) &&
+      globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0 &&
+      (Number(obs.minimapGpsConf) || 0) < 0.25
     ) {
       return true;
     }
@@ -1041,9 +1054,31 @@
     if (!c.allowOnFoot && !seatedCrossModalOk && ctx.obs && ctx.obs.s1 === "on_foot") {
       return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
     }
-    // Pit Stop 43 (#652 Fix B) + Pit Stop 121 (#981 v114) + Pit Stop 137 (#1028 v123-pit137):
-    // Hard-veto Pause Map whenever `s1 === "in_water"`, `潛水` OCR, `waterFrac >= 0.18`, `minimapGeo` waterSum>=1.35, or recent-water-exit!
-    if (isInWaterForMapVeto(ctx.obs, ctx, { confirmedStolenSedan: Boolean(c.confirmedStolenSedan) })) {
+    // v149-pit176 (#1201/#1202 E176 c05 f=1834..1850 waterfront cafe sofa false `s1="in_vehicle"` blip!):
+    // When live Stage-5.3 traffic confirms `!egoCarVisible` AND `vehFrac < 0.08` AND `gps < 0.25` without a freshly
+    // stolen or confirmed car (`!allowOnFoot && !force && !confirmedStolenSedan && !stoleThisCycle`), refuse Pause Map!
+    // Checked BOTH before AND after `pos:pre_map_speed_brake` (immune to ambient street traffic `engineRunning`!).
+    const isFalseInVehCafeBlip = function (curO) {
+      return Boolean(
+        !c.allowOnFoot &&
+        !c.force &&
+        !c.confirmedStolenSedan &&
+        !c.stoleThisCycle &&
+        curO &&
+        curO.s1 === "in_vehicle" &&
+        (Number(curO.minimapGpsConf) || 0) < 0.25 &&
+        curO.traffic && typeof curO.traffic === "object" &&
+        curO.traffic.egoCarVisible !== true &&
+        curO.vehFrac !== undefined && curO.vehFrac !== null &&
+        Number.isFinite(Number(curO.vehFrac)) && Number(curO.vehFrac) < 0.08
+      );
+    };
+    if (isFalseInVehCafeBlip(ctx.obs)) {
+      return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
+    }
+    // Pit Stop 43 (#652 Fix B) + Pit Stop 121 (#981 v114) + Pit Stop 137 (#1028 v123-pit137) + v149-pit176:
+    // Hard-veto Pause Map whenever `s1 === "in_water"`, `潛水` OCR, `waterFrac >= 0.18`, `minimapGeo` waterSum>=1.35, or post-swim guard!
+    if (isInWaterForMapVeto(ctx.obs, ctx, { confirmedStolenSedan: Boolean(c.confirmedStolenSedan), force: Boolean(c.force) })) {
       return { ok: false, reason: "skipped_in_water_not_in_vehicle", skipped: true, elapsed: 0 };
     }
     // Pit Stop 73 (#801 Epoch 73 c08 NPC pullout -> unintended Map re-open):
@@ -1064,6 +1099,24 @@
       while (pb < 0.40 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.45, buttons: [], stage: "driving", tag: "pos:pre_map_speed_brake" };
         pb += preBrakeDt(ctx.obs);
+      }
+      // v149-pit176 (#1201/#1202 E176 c05 f=2443->2444!): Re-verify seated/water state AFTER pre_map_speed_brake!
+      // If `s1` already dropped back to `"on_foot"` or `"in_water"` during braking, abort immediately WITHOUT pressing `options`!
+      const seatedCrossModalPostPb = Boolean(
+        c.allowSeatedCrossModal === true &&
+        ctx.obs &&
+        ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
+        (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
+        (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
+      );
+      if (!c.allowOnFoot && !seatedCrossModalPostPb && ctx.obs && ctx.obs.s1 === "on_foot") {
+        return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: pb };
+      }
+      if (isFalseInVehCafeBlip(ctx.obs)) {
+        return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: pb };
+      }
+      if (isInWaterForMapVeto(ctx.obs, ctx, { confirmedStolenSedan: Boolean(c.confirmedStolenSedan), force: Boolean(c.force) })) {
+        return { ok: false, reason: "skipped_in_water_not_in_vehicle", skipped: true, elapsed: pb };
       }
     }
 
@@ -4273,6 +4326,7 @@
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
               branchIndex: payNSprayBranchIndex,
               allowSeatedCrossModal: stolenCrossModalPreMap,
+              stoleThisCycle: Boolean(stoleThisCycle),
               force: needFreshCarMapCardAudit,
             }));
         if (wpRes && wpRes.noVehicleOnFoot) {

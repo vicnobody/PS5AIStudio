@@ -18865,6 +18865,135 @@ test("Pit Stop 175 (#1195/#1196 v148-pit175 — 4/4 Final Garage Homing Positive
   assert.ok(yardHoming >= 8, `inside concrete courtyard (gps=0), final_garage_homing must engage immediately, got ${yardHoming}`);
 });
 
+test("Pit Stop 176 (#1201/#1202 v149-pit176 — 1/4 `256 英尺` & Pin-Occluded `英尺` `< 0.65 mi` Branch Skip on E176 c02): parses `256 英尺` (`0.048 mi`) AND pin-occluded standalone `英尺` (`0.05 mi`) as `tooClose: true`, stepping `dpad_down` past Row 0 (`市中心`) to a `>= 0.65 mi` (`> 1.0 km`) branch!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const d256 = C.parsePayNSprayDistanceMiles(["256 英尺", "給點顏色噴漆店 - 市中心"]);
+  assert.ok(d256 !== null && Math.abs(d256 - 256 / 5280) < 0.002, `256 英尺 must parse to ~0.0485 mi, got ${d256}`);
+  const dOccl = C.parsePayNSprayDistanceMiles(["英尺", "給點顏色噴漆店 - 市中心"]);
+  assert.ok(dOccl !== null && dOccl < 0.65, `pin-occluded 英尺 must parse < 0.65 mi, got ${dOccl}`);
+
+  const hMap = createHost({
+    matcher: () => 0.0,
+    extraScripts: [
+      `registerSkill("navigate_menu_atlas", function* (_ctx, cfg) {
+         return { ok: true, reason: "expanded", target: cfg.target, stepsUsed: 3 };
+       });
+       globalThis.navigate_menu_atlas = function () {};`,
+    ],
+  });
+  hMap.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, target: "給點顏色噴漆店", branchIndex: 0 });
+  let dpadDowns = 0, res = null;
+  for (let i = 0; i < 80; i++) {
+    const onRow0 = dpadDowns === 0;
+    const r = hMap.tick(makeObs({
+      dt: 0.10, s1: i < 40 ? "map" : "in_vehicle",
+      minimapGpsConf: i >= 40 ? 0.90 : 0.0,
+      v3LiveOCRSample: onRow0
+        ? ["256 英尺", "給點顏色噴漆店 - 市中心", "$ 對貝飛特莎夫特V12有興趣", "出售價值", "$3,190", "註冊費", "$10,650"]
+        : ["0.92 英里", "給點顏色噴漆店 - 瓦克斯曼", "$ 對貝飛特莎夫特V12有興趣", "出售價值", "$3,190", "註冊費", "$10,650"],
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (Array.isArray(r.action.buttons) && r.action.buttons.includes("dpad_down")) dpadDowns++;
+  }
+  assert.ok(dpadDowns >= 1, `256 英尺 Row 0 MUST step dpad_down to >= 0.65 mi branch, got dpadDowns=${dpadDowns}`);
+  assert.ok(res && res.ok === true && res.branchIndex === 1 && res.skippedTooCloseBranches >= 1, `must lock >=0.65mi branch #1, got ${JSON.stringify(res)}`);
+});
+
+test("Pit Stop 176 (#1201/#1202 v149-pit176 — 2/4 Autonomous Anti-Theft Rolling `[□] 擊破窗戶` Breakout + Roadside `LOMBIKE` Guard on E176 c03): (a) garbled subtitles `很抱兼`/`很拒`/`已通分`/`我們即能`/`手動控制` trigger instant 0-latency K6-clean `square` breakout (`anti_theft_trap_escaped`) even while rolling (`mmd=12`), (b) driving a confirmed sedan past a roadside `D LOMBIKE` stand NEVER triggers `bicycle_dismount_bailout`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.detectAntiTheftTrapCarOcr({ v3LiveOCRSample: ["東皇家街", "很拒"] }), true, "c03 f=940 `很拒` must match anti-theft trap");
+  assert.equal(C.detectAntiTheftTrapCarOcr({ v3LiveOCRSample: ["已通分", "我們即能"] }), true, "c03 `已通分`/`我們即能` must match anti-theft trap");
+  h.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, confirmedStolenSedan: true, exitOnK3: true });
+  let sawSquare = false, firstSquareTick = -1, res = null, trigTick = -1;
+  for (let i = 0; i < 40; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapDiff: 12.0, flowMagMean: 0.025, egoSpeed: 0.35, motion: 4.0,
+      v3LiveOCRSample: i >= 2 ? ["D LOMBIKE", "很抱兼"] : ["D LOMBIKE"], // exact E176 c03 f=50/112!
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45 },
+      vehFrac: 0.25,
+    }));
+    if (r.done) { res = r.result; trigTick = i; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:smash_locked_window_exit" && Array.isArray(r.action.buttons) && r.action.buttons.includes("square")) {
+      sawSquare = true;
+      if (firstSquareTick < 0) firstSquareTick = i;
+    }
+    assert.notEqual(r.action.tag, "pos:bicycle_dismount_bailout", "roadside LOMBIKE stand while seated in sedan MUST NOT fire bicycle_dismount_bailout!");
+  }
+  assert.equal(sawSquare, true, "garbled anti-theft subtitle `很抱兼` MUST fire immediate K6-clean □ pos:smash_locked_window_exit!");
+  assert.equal(firstSquareTick, 2, `must fire □ on the VERY FIRST tick subtitle appears (i=2), got ${firstSquareTick}`);
+  assert.ok(res && res.reason === "anti_theft_trap_escaped" && trigTick <= 28, `must finish 3x smash breakout in <=2.8s (not 37s!), got tick=${trigTick} res=${JSON.stringify(res)}`);
+});
+
+test("Pit Stop 176 (#1201/#1202 v149-pit176 — 3/4 On-Foot / Waterfront Cafe / Post-Brake Map-Open Veto on E176 c05): (a) cafe sofa false `s1='in_vehicle'` blip (`!egoVis, vf=0.05, gps=0, !engineRunning`), (b) post-`pre_map_speed_brake` flip back to `s1='on_foot'`, and (c) post-swim `__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0` ALL return `skipped_*` with ZERO `options` press!", () => {
+  // (a) Cafe sofa blip (`f=1840`)
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true });
+  const rA = h.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: false, minimapGpsConf: 0.0, vehFrac: 0.054,
+    traffic: { egoCarVisible: false, egoCarCoverage: 0.17 },
+  }));
+  assert.ok(rA.done && rA.result && rA.result.reason === "skipped_on_foot_not_in_vehicle", `cafe sofa blip must skip map open, got ${JSON.stringify(rA.result)}`);
+
+  // (b) `s1` drops back to `"on_foot"` during `pos:pre_map_speed_brake` (`f=2443->2444`) -> ZERO `options` press!
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true });
+  let pressedOptionsB = false, resB = null;
+  for (let i = 0; i < 15; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: i < 2 ? "in_vehicle" : "on_foot", engineRunning: i < 2, egoSpeed: 0.35,
+      minimapGpsConf: 0.0, vehFrac: 0.12, traffic: { egoCarVisible: true, egoCarCoverage: 0.40 },
+    }));
+    if (r.done) { resB = r.result; break; }
+    if (Array.isArray(r.action.buttons) && r.action.buttons.includes("options")) pressedOptionsB = true;
+  }
+  assert.equal(pressedOptionsB, false, "dropping to s1=on_foot during pre_map_speed_brake must NEVER press options!");
+  assert.ok(resB && resB.reason === "skipped_on_foot_not_in_vehicle", `must abort post-brake on-foot, got ${JSON.stringify(resB)}`);
+
+  // (c) Post-swim waterfront guard active (`__POST_SWIM_WATERFRONT_GUARD_SEC__ = 20`) without stolen car -> vetoes map!
+  h.sandbox.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 20.0;
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true });
+  const rC = h.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, vehFrac: 0.12,
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.40 },
+  }));
+  h.sandbox.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
+  assert.ok(rC.done && rC.result && rC.result.reason === "skipped_in_water_not_in_vehicle", `post-swim waterfront guard must veto Pause Map, got ${JSON.stringify(rC.result)}`);
+
+  // (d) Exact E176 c05 f=1834->1848: enters in_vehicle with brief egoVis=true, vf=0.10 + ambient street engineRunning=true,
+  // then drops to egoVis=false, vf=0.054 during pre_map_speed_brake -> post-brake veto aborts with ZERO options press!
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true });
+  let pressedOptionsD = false, resD = null;
+  for (let i = 0; i < 15; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.40,
+      minimapGpsConf: 0.0, vehFrac: i < 2 ? 0.101 : 0.054,
+      traffic: { egoCarVisible: i < 2, egoCarCoverage: i < 2 ? 0.32 : 0.18 },
+    }));
+    if (r.done) { resD = r.result; break; }
+    if (Array.isArray(r.action.buttons) && r.action.buttons.includes("options")) pressedOptionsD = true;
+  }
+  assert.equal(pressedOptionsD, false, "post-brake cafe sofa drop (egoVis=false, vf=0.054) must NEVER press options!");
+  assert.ok(resD && resD.reason === "skipped_on_foot_not_in_vehicle", `post-brake cafe sofa drop must abort, got ${JSON.stringify(resD)}`);
+});
+
+test("Pit Stop 176 (#1200 Reviewer Nit — 4/4 `州際 97 號公路` Freeway Sign Negative Control): synthetic freeway sign `州際 97 號公路` does NOT falsely trigger Benson box-truck bailout, while real `州際 '97 班森` STILL bails in <=0.6s!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const signCls = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["州際 97 號公路"],
+    traffic: { egoCarVisible: true, egoVehicle: { egoTallBoxy: false, egoTopY: 0.542, egoHeightFrac: 0.36, egoOwnRedSuvRisk: false, egoRedFrac: 0.02 } },
+  });
+  assert.equal(signCls.unsellableCommercial, false, "synthetic highway sign `州際 97 號公路` must NOT trigger unsellableCommercial!");
+  const bensonCls = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["州際", "'97 班森"],
+    traffic: { egoCarVisible: true, egoVehicle: { egoTallBoxy: false, egoTopY: 0.542, egoHeightFrac: 0.36, egoOwnRedSuvRisk: false, egoRedFrac: 0.02 } },
+  });
+  assert.equal(bensonCls.unsellableCommercial, true, "real `州際 '97 班森` banner MUST still trigger unsellableCommercial!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

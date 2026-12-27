@@ -3618,16 +3618,21 @@
         ownOrNonSedanEgoSec = 0;
       }
 
-      // v135-pit160 (#1119 E160 c06/c07 LOMBIKE Rental Bicycle Dismount Bailout — User Iron Law #1!):
-      // Catches BOTH explicit bicycle OCR (`LOMBIKE` / `自行車` / `腳踏車` / `單車` / `bicycle` / `bike`)
-      // AND zero-OCR bicycle riding physics (`vehFrac <= 0.08 && lowerCenterVehFrac <= 0.05 && !egoCarVisible &&
-      // egoCarCoverage < 0.22 && minimapGpsConf < 0.35` while actively moving/pedaling on road for >= 2.0s)!
-      const bikeOcrNow = Boolean(C && typeof C.detectBicycleOcr === "function" && C.detectBicycleOcr(obs));
+      // v135-pit160 (#1119 E160 c06/c07 LOMBIKE Rental Bicycle Dismount Bailout — User Iron Law #1!)
+      // + v149-pit176 (#1202 E176 c03 f=0..325): Suppress roadside `LOMBIKE` rental-rack billboard OCR when seated
+      // inside a confirmed car body (`confirmedStolenSedanInSeat` or `egoVisBike && egoCovBike >= 0.25 && vf >= 0.14`)
+      // so driving a real sellable sedan past a LOMBIKE stand NEVER triggers a false `bicycle_dismount_bailout`!
+      const rawBikeOcrNow = Boolean(C && typeof C.detectBicycleOcr === "function" && C.detectBicycleOcr(obs));
       const hasMmBike = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
       const mmBike = hasMmBike ? Number(obs.minimapDiff) : 0.0;
       const egoCovBike = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage))) ? Number(obs.traffic.egoCarCoverage) : 0.0;
       const egoVisBike = Boolean(obs.traffic && obs.traffic.egoCarVisible === true);
       const hasLiveVehFracBike = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+      const insideRealCarBodyForBike = Boolean(
+        confirmedStolenSedanInSeat ||
+        (egoVisBike && egoCovBike >= 0.25 && (!hasLiveVehFracBike || Number(obs.vehFrac) >= 0.14))
+      );
+      const bikeOcrNow = Boolean(rawBikeOcrNow && !insideRealCarBodyForBike);
       const lowLowerCenterBikeOk = (obs.lowerCenterVehFrac === undefined || obs.lowerCenterVehFrac === null || !Number.isFinite(Number(obs.lowerCenterVehFrac)))
         ? true
         : (Number(obs.lowerCenterVehFrac) <= 0.05);
