@@ -22374,6 +22374,169 @@ test("Pit Stop 200 (#1376 v171 — 4/4 `qte_lockpick` Continuous White-Arc Early
   assert.ok(stepN <= 45, `must break within ~0.5s of ring clearing (<=45 ticks, not 150 ticks!), exited at ${stepN}`);
 });
 
+test("Pit Stop 201 (#1404/#1405 v172-atlas-polarity-cure — 1/3 Polarity-Flip Rail Lock + Wrong-Drawer Abort): (a) E201 c02 muted-highlight polarity flip at Slot 5 (`UNS 0.7857 -> 0.4915`, `ACT 0.3338 -> 0.5850`, `railHi.valid=false`) immediately locks `載具` & expands `給點顏色噴漆店`; (b) missed rail with seen `lockedRailSlot>=0` aborts `aborted_rail_not_locked_wrong_category`; (c) wrong `搶劫`/`蘭迪的願望清單` drawer presses `dpad_left` & aborts `aborted_wrong_map_category_drawer`!", () => {
+  // (a) E201 c02 exact muted-highlight polarity flip on Slot 5 (index 5 -> roi.y ~ 0.36..0.41)
+  let railDownSteps = 0;
+  let expandedCat = false;
+  let subLockedSlot = false;
+  const polMatcher = (roi, sig) => {
+    if (!sig || !roi) return 0.0;
+    const id = String(sig.id || "");
+    const cy = Array.isArray(roi) ? 0.5 * (Number(roi[1]) + Number(roi[3])) : 0;
+    // Rail cursor highlight stays invalid (muted dark gray like c02_t56.9.jpg!)
+    if (id.indexOf("cursor_hi") >= 0) return 0.15;
+    if (id.indexOf("map_cat_vehicles") >= 0) {
+      // Slot 5 = [0.0094, 0.3625, 0.0422, 0.4208] -> cy = 0.39165
+      const isSlot5 = Math.abs(cy - 0.3917) <= 0.020;
+      if (!isSlot5) return 0.10;
+      const isUns = sig.polarity === "unselected" || id.indexOf("_combined") >= 0 || id.indexOf("_uns") >= 0;
+      if (railDownSteps < 3) {
+        return isUns ? 0.7857 : 0.3338; // c02_t54.6.jpg exact scores!
+      }
+      return isUns ? 0.4915 : 0.5850; // c02_t56.9.jpg exact polarity-flip scores!
+    }
+    if (expandedCat && id.indexOf("map_sub_paynspray") >= 0) {
+      if (Math.abs(cy - 0.2500) <= 0.025 && sig.polarity === "active") {
+        subLockedSlot = true;
+        return 0.85;
+      }
+    }
+    return 0.0;
+  };
+  const hPol = createHost({ matcher: polMatcher, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  hPol.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 12.0 });
+  let resPol = null;
+  let lastTagPol = "";
+  for (let i = 0; i < 120; i++) {
+    const r = hPol.tick(makeObs({ dt: 0.10, s1: "map" }));
+    if (r.done) { resPol = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:menu_atlas_rail_nav" && lastTagPol !== "pos:menu_atlas_rail_nav") railDownSteps++;
+    if (r.action.tag === "pos:menu_atlas_expand_cat") expandedCat = true;
+    lastTagPol = r.action.tag;
+  }
+  assert.ok(resPol && resPol.ok === true, `E201 c02 polarity-flip at Slot 5 MUST lock 載具 and succeed, got ${JSON.stringify(resPol)}`);
+  assert.ok(railDownSteps === 3, `polarity flip MUST lock immediately on step 3 without wrapping past Slot 5, got railDownSteps=${railDownSteps}`);
+  assert.ok(subLockedSlot, "must expand 載具 and lock map_sub_paynspray");
+  assert.ok(Array.isArray(resPol.trace) && resPol.trace.some((t) => String(t).indexOf("rail_locked_polarity_flip:") === 0), `expected rail_locked_polarity_flip trace entry, got ${JSON.stringify(resPol.trace)}`);
+
+  // (b) Seen Slot 5 (`UNS=0.78`) but never flips polarity -> MUST abort `aborted_rail_not_locked_wrong_category` with 0 `expand_cat`!
+  const missMatcher = (roi, sig) => {
+    if (!sig || !roi) return 0.0;
+    const id = String(sig.id || "");
+    const cy = Array.isArray(roi) ? 0.5 * (Number(roi[1]) + Number(roi[3])) : 0;
+    if (id.indexOf("map_cat_vehicles") >= 0) {
+      if (Math.abs(cy - 0.3917) <= 0.020) return (sig.polarity === "unselected" || id.indexOf("_combined") >= 0) ? 0.78 : 0.30;
+    }
+    return 0.0;
+  };
+  const hMiss = createHost({ matcher: missMatcher, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  hMiss.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 12.0 });
+  let resMiss = null;
+  let sawBlindExpand = false;
+  for (let i = 0; i < 120; i++) {
+    const r = hMiss.tick(makeObs({ dt: 0.10, s1: "map" }));
+    if (r.done) { resMiss = r.result; break; }
+    if (r.action.tag === "pos:menu_atlas_expand_cat") sawBlindExpand = true;
+  }
+  assert.equal(sawBlindExpand, false, "MUST NOT blindly press dpad_right into wrong drawer when lockedRailSlot>=0 never locked!");
+  assert.ok(resMiss && resMiss.ok === false && resMiss.reason === "aborted_rail_not_locked_wrong_category", `expected aborted_rail_not_locked_wrong_category, got ${JSON.stringify(resMiss)}`);
+
+  // (c) Wrong `搶劫`/`蘭迪的願望清單` drawer OCR in Stage 3 -> presses `dpad_left` and aborts `aborted_wrong_map_category_drawer`!
+  const hWrong = createHost({ matcher: () => 0.0, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  hWrong.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 12.0 });
+  let resWrong = null;
+  let sawWrongDrawerLeft = false;
+  let expandedWrong = false;
+  for (let i = 0; i < 120; i++) {
+    const ocrNow = expandedWrong ? ["蘭迪的願望清單", "搶劫", "2/16 車輛送達數", "重新置"] : ["重新置", "新增標記"];
+    const r = hWrong.tick(makeObs({ dt: 0.10, s1: "map", v3LiveOCRSample: ocrNow }));
+    if (r.done) { resWrong = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:menu_atlas_expand_cat") expandedWrong = true;
+    if (r.action.tag === "pos:menu_atlas_wrong_drawer_back" && (r.action.buttons || []).includes("dpad_left")) sawWrongDrawerLeft = true;
+  }
+  assert.equal(sawWrongDrawerLeft, true, "wrong 搶劫/蘭迪的願望清單 drawer MUST press dpad_left to collapse drawer!");
+  assert.ok(resWrong && resWrong.ok === false && resWrong.reason === "aborted_wrong_map_category_drawer", `expected aborted_wrong_map_category_drawer, got ${JSON.stringify(resWrong)}`);
+});
+
+test("Pit Stop 201 (#1404/#1405 v172-atlas-polarity-cure — 2/3 On-Foot Gameplay Guard Before Stage 2 & Stage 3): E201 c01 street pixels (`closeDrawerSc=0.72` while `s1='on_foot', mot=18, mm=6.5`) MUST NOT skip Stage 1 or mash `dpad_down` in gameplay, and mid-Stage-2/3 exit to gameplay immediately aborts `aborted_outside_map_in_gameplay` with 0 gameplay `dpad_down`s!", () => {
+  // (a) Entering atlas while s1='on_foot', mot=18, mm=6.5 with false closeDrawerSc=0.72 -> MUST press options (or fail Stage 1), NEVER rail_nav!
+  const falseDrawerMatcher = (_roi, sig) => (sig && String(sig.id || "").indexOf("close_drawer") >= 0) ? 0.72 : 0.0;
+  const hFoot = createHost({ matcher: falseDrawerMatcher, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  hFoot.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 8.0 });
+  let resFoot = null;
+  let railOrSubInFoot = 0;
+  for (let i = 0; i < 80; i++) {
+    const r = hFoot.tick(makeObs({ dt: 0.10, s1: "on_foot", motion: i < 5 ? 18.0 : 0.5, minimapDiff: 3.5, v3LiveOCRSample: ["BINES"] }));
+    if (r.done) { resFoot = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:menu_atlas_rail_nav" || r.action.tag === "pos:menu_atlas_sub_nav" || r.action.tag === "pos:menu_atlas_back_to_rail") {
+      railOrSubInFoot++;
+    }
+  }
+  assert.equal(railOrSubInFoot, 0, `MUST emit 0 rail_nav/sub_nav/back_to_rail actions in 3D on-foot gameplay, got ${railOrSubInFoot}`);
+  assert.ok(resFoot && resFoot.ok === false, `expected fast abort in on-foot gameplay, got ${JSON.stringify(resFoot)}`);
+
+  // (b) Starts on s1='map' into Stage 2, then exits to s1='on_foot' (gameplay, 0 Map OCR) -> aborts immediately via `aborted_outside_map_in_gameplay`!
+  const hExit = createHost({ matcher: () => 0.0, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  hExit.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 12.0 });
+  let resExit = null;
+  let dpadDownAfterGameplay = 0;
+  for (let i = 0; i < 80; i++) {
+    const inGameplayNow = i >= 2;
+    const r = hExit.tick(makeObs({
+      dt: 0.10,
+      s1: inGameplayNow ? "on_foot" : "map",
+      motion: inGameplayNow ? 0.5 : 0.0,
+      minimapDiff: inGameplayNow ? 2.0 : 0.0,
+      v3LiveOCRSample: inGameplayNow ? ["Tive"] : ["重新置"],
+    }));
+    if (r.done) { resExit = r.result; break; }
+    if (inGameplayNow && (r.action.buttons || []).includes("dpad_down")) dpadDownAfterGameplay++;
+  }
+  assert.equal(dpadDownAfterGameplay, 0, `MUST emit 0 dpad_down once back in 3D gameplay, got ${dpadDownAfterGameplay}`);
+  assert.ok(resExit && resExit.ok === false && resExit.reason === "aborted_outside_map_in_gameplay", `expected aborted_outside_map_in_gameplay, got ${JSON.stringify(resExit)}`);
+});
+
+test("Pit Stop 201 (#1404/#1405 v172-atlas-polarity-cure — 3/3 Commercial Delivery Van & Waste Transfer Garbage Truck OCR Protecting Storefront Signs): `WASTE TRANSFER` (`305-555-0158`) & `VICE CITY'S CORKED WINES` / `GORKED WINES 555-0125` (tall boxy van) trigger `unsellableCommercial: true`, while `['威皮 夕浮', 'CORKED WINES']` AND low-sedan `E190 c02` (`egoTopY=0.542`) stay `false`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  // Waste Transfer garbage truck (even when egoTopY=1 on foot like E201 c04 f=1420!)
+  for (const ocr of [
+    ["WASTE TRANSFER"],
+    ["C0P", "WASTE TRANSFER", "SERVICES", "305-555-0158"],
+    ["IASTE TRANSFEI", "ERWCE", "305-555-0158"],
+  ]) {
+    const cls = C.inspectEgoVehicleClass(makeObs({ s1: "on_foot", v3LiveOCRSample: ocr, traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 1.0, egoHeightFrac: 0 } } }));
+    assert.equal(cls.unsellableCommercial, true, `Waste Transfer OCR ${JSON.stringify(ocr)} MUST trigger unsellableCommercial=true!`);
+  }
+  const wasteCard = C.inspectPayNSprayMapCardOcr(makeObs({ v3LiveOCRSample: ["對 Waste Transfer 沒有興趣。"] }));
+  assert.equal(wasteCard.heavyUnsellableCard, true, "Waste Transfer Map Card MUST set heavyUnsellableCard=true!");
+
+  // Corked Wines delivery van (no egoVehicle metrics OR tall boxy van E201 c01 f=2573!)
+  for (const ocr of [
+    ["VICE CITY'S CORKED WINES", "555-0125"],
+    ["JCE CITY'S", "CORKED", "WINES", "05）555-0125"],
+    ["Jimbottas", "GORKED", "WINES", "XN555-0125"],
+  ]) {
+    const clsNoEv = C.inspectEgoVehicleClass(makeObs({ s1: "on_foot", v3LiveOCRSample: ocr }));
+    assert.equal(clsNoEv.unsellableCommercial, true, `Corked Wines van OCR ${JSON.stringify(ocr)} (no egoVeh) MUST trigger unsellableCommercial=true!`);
+    const clsVan = C.inspectEgoVehicleClass(makeObs({ s1: "on_foot", v3LiveOCRSample: ocr, traffic: { egoVehicle: { egoTallBoxy: true, egoTopY: 0.417, egoHeightFrac: 0.472 } } }));
+    assert.equal(clsVan.unsellableCommercial, true, `Corked Wines van OCR ${JSON.stringify(ocr)} (E201 c01 tall van) MUST trigger unsellableCommercial=true!`);
+  }
+
+  // Strict FP protection: Test #464 storefront sign + E190 c02 low sedan driving past Corked Wines truck!
+  const clsStorefront = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ["威皮 夕浮", "CORKED WINES"] }));
+  assert.equal(clsStorefront.unsellableCommercial, false, "Storefront bare 'CORKED WINES' MUST stay unsellableCommercial=false (Test #464)!");
+  const clsLowSedanPassing = C.inspectEgoVehicleClass(makeObs({
+    s1: "in_vehicle",
+    v3LiveOCRSample: ["GORKED", "WINES", "555-0125"],
+    traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.542, egoHeightFrac: 0.403 } },
+  }));
+  assert.equal(clsLowSedanPassing.unsellableCommercial, false, "Low sedan (egoTopY=0.542) driving past Corked Wines truck (E190 c02) MUST stay unsellableCommercial=false!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

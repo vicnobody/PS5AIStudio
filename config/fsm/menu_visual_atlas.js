@@ -467,10 +467,10 @@
     if (hasPauseGameForbidden) {
       screen = "pause_game_submenu";
       screenTitleZh = "暫停選單 → 遊戲 (含禁區儲存遊戲防護)";
-    } else if (isExpandedDrawer) {
+    } else if (isExpandedDrawer && !isMovingOnFoot3d && !isMovingInVeh3d && !(is3dGameplayS1 && obsMmAtlas >= 1.5 && !hasMapHudOrCardOcr)) {
       screen = "map_expanded_list";
       screenTitleZh = "全螢幕地圖 → 分類展開清單";
-    } else if (isMapVisual && !isMovingInVeh3d) {
+    } else if (isMapVisual && !isMovingOnFoot3d && !isMovingInVeh3d && !(is3dGameplayS1 && obsMmAtlas >= 1.5 && !hasMapHudOrCardOcr)) {
       screen = "map_collapsed_rail";
       screenTitleZh = "全螢幕地圖 → 左側分類圖示列";
     } else if (s1 === "menu" || (!isMovingOnFoot3d && !isMovingInVeh3d && (hasViLogo || pausePromptSc >= 0.66 || (pauseHi.valid && !is3dGameplayS1)))) {
@@ -742,6 +742,22 @@
       return s1Now === "map" || s1Now === "menu";
     }
 
+    // v172-atlas-polarity-cure (#1404/#1405 E201 c01 f=1212..2046 16.8s on-foot 22x dpad_down cure):
+    // Detect when we are actually in 3D gameplay (on_foot / in_vehicle / in_water / in_combat) outside Pause/Map UI
+    // before or during Stage 2 (`rail_nav`) & Stage 3 (`sub_nav`) so we abort immediately instead of mashing dpad_down!
+    function isInGameplayOutsideMapAtlas(obsG, visG) {
+      const s1G = String((obsG && (obsG.s1 || obsG.s1State)) || "unknown");
+      if (s1G === "map" || s1G === "menu" || s1G === "loading" || s1G === "unknown") return false;
+      const C_g = globalThis.__FSM_DRIVING_CORE__;
+      const hasMenuOcrG = Boolean(C_g && typeof C_g.detectPauseOrMapMenuOcr === "function" && C_g.detectPauseOrMapMenuOcr(obsG));
+      if (hasMenuOcrG) return false;
+      if (visG && visG.screen === "gameplay") return true;
+      const mmG = (obsG && obsG.minimapDiff !== undefined && Number.isFinite(Number(obsG.minimapDiff))) ? Number(obsG.minimapDiff) : 0;
+      const motG = (obsG && obsG.motion !== undefined && Number.isFinite(Number(obsG.motion))) ? Number(obsG.motion) : 0;
+      if ((s1G === "on_foot" || s1G === "in_water" || s1G === "in_combat") && (motG >= 2.0 || mmG >= 1.5)) return true;
+      return false;
+    }
+
     function* dismissSmartphoneAtlas() {
       trace.push("dismiss_ifruit_phone_in_atlas");
       for (let tap = 0; tap < 5 && elapsed < maxTotalSec; tap++) {
@@ -990,6 +1006,39 @@
       : (targetEntry.parentCategory || "map_cat_vehicles");
     const catEntry = byId[requiredCatId] || resolveMenuAtlasTarget(requiredCatId);
 
+    // v172-atlas-polarity-cure (#1404/#1405 E201 c02/c03): Wrong-drawer OCR guard when targeting `map_cat_vehicles` (`載具`)!
+    // If `dpad_right` accidentally expanded `搶劫` (`蘭迪的願望清單`/`阿鄧的搶劫`/`與亞斯馬尼交談`), `房地產`, `資產`, or `敵對`
+    // with ZERO vehicle drawer tokens (`載具`/`給點顏色噴漆店`/`改裝商店`/`加油站`/`洗車中心`/`充電站`), collapse & abort immediately!
+    function isWrongVehicleDrawerOcr(obsW) {
+      if (requiredCatId !== "map_cat_vehicles") return false;
+      const arrW = (obsW && Array.isArray(obsW.v3LiveOCRSample)) ? obsW.v3LiveOCRSample : [];
+      if (arrW.length === 0) return false;
+      const cmpW = arrW.join(" ").replace(/\s+/g, "");
+      // NOTE: Do NOT exempt bare `載具` here — the `搶劫` drawer contains `替摩西竊取載具` (E201 c02 f=3100..3250)!
+      const hasVehicleShopTokW = Boolean(
+        cmpW.indexOf("給點顏色噴漆店") >= 0 ||
+        cmpW.indexOf("改裝商店") >= 0 ||
+        cmpW.indexOf("加油站") >= 0 ||
+        cmpW.indexOf("洗車中心") >= 0 ||
+        cmpW.indexOf("充電站") >= 0
+      );
+      if (hasVehicleShopTokW) return false;
+      return /(?:搶劫|蘭迪的願望清單|願望清單|房地產|資產|敵對|阿鄧的搶劫|與亞斯馬尼交談|替摩西竊取載具|銀行差事|非法行動)/.test(cmpW);
+    }
+
+    if (isInGameplayOutsideMapAtlas(ctx.obs, vis)) {
+      trace.push("abort_stage2_outside_map_in_gameplay");
+      return {
+        ok: false,
+        reason: "aborted_outside_map_in_gameplay",
+        targetId: targetEntry.id,
+        titleZh: targetEntry.titleZh,
+        stepsUsed: stepsUsed,
+        trace: trace,
+        elapsed: elapsed,
+      };
+    }
+
     // Check if we are ALREADY inside the required category's expanded top-level list!
     let alreadyInTargetCategory = false;
     if (vis.screen === "map_expanded_list" && targetEntry.kind === "map_subitem") {
@@ -1004,6 +1053,18 @@
       // If an expanded drawer or sub-folder is open on a DIFFERENT category, step left back to collapsed rail!
       for (let backL = 0; backL < 2 && elapsed < maxTotalSec - 2.0; backL++) {
         vis = identifyVisibleMenuState(ctx);
+        if (isInGameplayOutsideMapAtlas(ctx.obs, vis)) {
+          trace.push("abort_back_to_rail_outside_map_in_gameplay");
+          return {
+            ok: false,
+            reason: "aborted_outside_map_in_gameplay",
+            targetId: targetEntry.id,
+            titleZh: targetEntry.titleZh,
+            stepsUsed: stepsUsed,
+            trace: trace,
+            elapsed: elapsed,
+          };
+        }
         if (vis.screen !== "map_expanded_list") break;
         trace.push("collapse_drawer_dpad_left");
         yield* tapBtn(["dpad_left"], "back_to_rail");
@@ -1013,6 +1074,8 @@
       // Multi-slot closed-loop seek along the Category Rail (`rail_slot_0 .. rail_slot_8`)
       let lockedRailY = -1;
       let lockedRailSlot = -1;
+      let lockedPeakUns = 0;
+      let lockedBaseAct = 0;
       let railLocked = false;
       let prevHiY = -1;
       let sweepDir = "dpad_down";
@@ -1022,15 +1085,46 @@
           yield* dismissSmartphoneAtlas();
           return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, targetId: targetEntry.id, titleZh: targetEntry.titleZh, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
         }
+        const visRail = identifyVisibleMenuState(ctx);
+        if (isInGameplayOutsideMapAtlas(ctx.obs, visRail)) {
+          trace.push("abort_rail_nav_outside_map_in_gameplay");
+          return {
+            ok: false,
+            reason: "aborted_outside_map_in_gameplay",
+            targetId: targetEntry.id,
+            titleZh: targetEntry.titleZh,
+            stepsUsed: stepsUsed,
+            trace: trace,
+            elapsed: elapsed,
+          };
+        }
         const railHi = detectCursorHighlight(ctx, "map_category");
         const cScan = scanMenuAtlasSlots(ctx, catEntry, { cursorHighlight: railHi });
 
         // Arrival check 1: active dark-on-white rail icon signature locked at cursor!
         // Arrival check 2: cursor stepped onto the exact Y coordinate where unselected white-on-dark icon was spotted (>0.78)!
+        // Arrival check 3 (v172-atlas-polarity-cure #1404/#1405 E201 c02/c03):
+        // On muted dark-gray rail highlights where RAIL_CURSOR_HI_SIG misses (`railHi.valid=false`) AND activeScore
+        // lands ~0.585 (< 0.80 threshold), the previously spotted unselected icon at `lockedRailSlot` (`UNS >= 0.70`)
+        // undergoes a sharp polarity flip (`UNS <= lockedPeakUns - 0.16 && ACT >= 0.48 && (ACT >= lockedBaseAct + 0.10 || ACT >= 0.55)`)!
         const convergedOnLockedY = lockedRailY > 0 && railHi.valid && Math.abs(railHi.y - lockedRailY) <= 0.028;
-        if (cScan.isHighlighted || convergedOnLockedY) {
+        const lockedSlotData = (lockedRailSlot >= 0 && Array.isArray(cScan.slotScores) && cScan.slotScores[lockedRailSlot])
+          ? cScan.slotScores[lockedRailSlot]
+          : null;
+        const polarityFlippedOnLockedSlot = Boolean(
+          lockedSlotData &&
+          lockedPeakUns >= 0.70 &&
+          (!railHi.valid || (lockedRailY > 0 && Math.abs(railHi.y - lockedRailY) <= 0.036)) &&
+          lockedSlotData.unselectedScore <= lockedPeakUns - 0.16 &&
+          lockedSlotData.activeScore >= 0.48 &&
+          (lockedSlotData.activeScore >= lockedBaseAct + 0.10 || lockedSlotData.activeScore >= 0.55)
+        );
+        if (cScan.isHighlighted || convergedOnLockedY || polarityFlippedOnLockedSlot) {
           railLocked = true;
-          trace.push("rail_locked:" + catEntry.id + "@slot" + (railHi.slot >= 0 ? railHi.slot : cScan.targetSlot));
+          const lockedTag = polarityFlippedOnLockedSlot && !cScan.isHighlighted && !convergedOnLockedY
+            ? ("rail_locked_polarity_flip:" + catEntry.id + "@slot" + lockedRailSlot + "(uns=" + lockedSlotData.unselectedScore.toFixed(2) + ",act=" + lockedSlotData.activeScore.toFixed(2) + ")")
+            : ("rail_locked:" + catEntry.id + "@slot" + (railHi.slot >= 0 ? railHi.slot : cScan.targetSlot));
+          trace.push(lockedTag);
           break;
         }
 
@@ -1038,8 +1132,19 @@
           const candY = roiCenterY(catEntry.candidateSlotRois[cScan.unselectedSlot]);
           // Only trust unselected lookahead when it is NOT sitting on the currently highlighted white box!
           if (!railHi.valid || Math.abs(candY - railHi.y) > 0.026) {
-            lockedRailY = candY;
-            lockedRailSlot = cScan.unselectedSlot;
+            const slotDataAtUns = (Array.isArray(cScan.slotScores) && cScan.slotScores[cScan.unselectedSlot])
+              ? cScan.slotScores[cScan.unselectedSlot]
+              : null;
+            if (cScan.unselectedSlot !== lockedRailSlot) {
+              lockedRailY = candY;
+              lockedRailSlot = cScan.unselectedSlot;
+              lockedPeakUns = cScan.unselectedScore;
+              lockedBaseAct = slotDataAtUns ? slotDataAtUns.activeScore : 0;
+            } else {
+              lockedRailY = candY;
+              if (cScan.unselectedScore > lockedPeakUns) lockedPeakUns = cScan.unselectedScore;
+              if (slotDataAtUns && slotDataAtUns.activeScore < lockedBaseAct) lockedBaseAct = slotDataAtUns.activeScore;
+            }
           }
         }
 
@@ -1081,10 +1186,64 @@
         };
       }
 
+      // v172-atlas-polarity-cure (#1404/#1405): If we DID spot the category on the rail (`lockedRailSlot >= 0`)
+      // yet wrapped/timed out WITHOUT locking it (`!railLocked`), NEVER blindly press `dpad_right` into a wrong drawer!
+      // (Note: when `lockedRailSlot === -1` e.g. free-cursor mode, we still fall through so Stage 3's free-cursor detector fires cleanly!)
+      if (!railLocked && lockedRailSlot >= 0) {
+        trace.push("abort_rail_not_locked_wrong_category:" + catEntry.id + "@seenSlot" + lockedRailSlot);
+        if (exitAfter) {
+          yield* tapBtn(["options"], "exit_rail_miss");
+          yield* waitNeutral(0.65, "exit_rail_miss_settle");
+          for (let btR = 0; btR < 4 && elapsed < maxTotalSec; btR++) {
+            const curVisR = identifyVisibleMenuState(ctx);
+            const s1NowR = String((ctx.obs && ctx.obs.s1) || "");
+            if (curVisR.screen === "gameplay" && s1NowR !== "menu" && s1NowR !== "map") break;
+            yield* tapBtn(["circle"], "exit_rail_miss_circle");
+            yield* waitNeutral(0.45, "exit_rail_miss_circle_settle");
+          }
+        }
+        return {
+          ok: false,
+          reason: "aborted_rail_not_locked_wrong_category",
+          targetId: targetEntry.id,
+          titleZh: targetEntry.titleZh,
+          stepsUsed: stepsUsed,
+          trace: trace,
+          elapsed: elapsed,
+        };
+      }
+
       // Expand Category Sub-Item List (`dpad_right`)
       trace.push("expand_cat:" + catEntry.id);
       yield* tapBtn(["dpad_right"], "expand_cat");
       yield* waitNeutral(stepGapSec, "expand_settle");
+
+      // v172-atlas-polarity-cure (#1404/#1405): Immediate post-expand wrong-drawer check!
+      if (isWrongVehicleDrawerOcr(ctx.obs)) {
+        trace.push("abort_expand_wrong_map_category_drawer");
+        yield* tapBtn(["dpad_left"], "wrong_drawer_back");
+        yield* waitNeutral(stepGapSec, "wrong_drawer_settle");
+        if (exitAfter) {
+          yield* tapBtn(["options"], "exit_wrong_drawer");
+          yield* waitNeutral(0.65, "exit_wrong_drawer_settle");
+          for (let btW = 0; btW < 4 && elapsed < maxTotalSec; btW++) {
+            const curVisW = identifyVisibleMenuState(ctx);
+            const s1NowW = String((ctx.obs && ctx.obs.s1) || "");
+            if (curVisW.screen === "gameplay" && s1NowW !== "menu" && s1NowW !== "map") break;
+            yield* tapBtn(["circle"], "exit_wrong_drawer_circle");
+            yield* waitNeutral(0.45, "exit_wrong_drawer_circle_settle");
+          }
+        }
+        return {
+          ok: false,
+          reason: "aborted_wrong_map_category_drawer",
+          targetId: targetEntry.id,
+          titleZh: targetEntry.titleZh,
+          stepsUsed: stepsUsed,
+          trace: trace,
+          elapsed: elapsed,
+        };
+      }
 
       // Sub-folder accidental double-entry guard: on fresh Level-1 list, Row 0 (`sub_slot_0`) should be highlighted!
       // If cursor highlight jumped straight to Row >= 1 without pressing dpad_down, back out 1 level with dpad_left.
@@ -1109,6 +1268,45 @@
     let freeCursorNoListStreak = 0;
 
     for (let sStep = 0; sStep < 12 && elapsed < maxTotalSec - 1.8; sStep++) {
+      // v172-atlas-polarity-cure (#1404/#1405): Abort immediately if exited to 3D gameplay OR inside a wrong category drawer!
+      const visSubLoop = identifyVisibleMenuState(ctx);
+      if (isInGameplayOutsideMapAtlas(ctx.obs, visSubLoop)) {
+        trace.push("abort_sub_nav_outside_map_in_gameplay");
+        return {
+          ok: false,
+          reason: "aborted_outside_map_in_gameplay",
+          targetId: targetEntry.id,
+          titleZh: targetEntry.titleZh,
+          stepsUsed: stepsUsed,
+          trace: trace,
+          elapsed: elapsed,
+        };
+      }
+      if (isWrongVehicleDrawerOcr(ctx.obs)) {
+        trace.push("abort_sub_nav_wrong_map_category_drawer");
+        yield* tapBtn(["dpad_left"], "wrong_drawer_back");
+        yield* waitNeutral(stepGapSec, "wrong_drawer_settle");
+        if (exitAfter) {
+          yield* tapBtn(["options"], "exit_wrong_drawer");
+          yield* waitNeutral(0.65, "exit_wrong_drawer_settle");
+          for (let btW2 = 0; btW2 < 4 && elapsed < maxTotalSec; btW2++) {
+            const curVisW2 = identifyVisibleMenuState(ctx);
+            const s1NowW2 = String((ctx.obs && ctx.obs.s1) || "");
+            if (curVisW2.screen === "gameplay" && s1NowW2 !== "menu" && s1NowW2 !== "map") break;
+            yield* tapBtn(["circle"], "exit_wrong_drawer_circle");
+            yield* waitNeutral(0.45, "exit_wrong_drawer_circle_settle");
+          }
+        }
+        return {
+          ok: false,
+          reason: "aborted_wrong_map_category_drawer",
+          targetId: targetEntry.id,
+          titleZh: targetEntry.titleZh,
+          stepsUsed: stepsUsed,
+          trace: trace,
+          elapsed: elapsed,
+        };
+      }
       // v169-pit197 (#1354 E197 c06 18.1s Map hang during 1★ solid royal-blue search):
       // If >= 3 consecutive `sub_nav` iterations show Map free-cursor tokens (`離開`/`新增標記`/`設定目的地`) with
       // ZERO left-sidebar list tokens (`載具`/`改裝商店`/`給點顏色噴漆店`/`加油站`), fast-abort instead of looping 14x dpad_down!
