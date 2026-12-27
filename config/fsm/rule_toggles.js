@@ -465,12 +465,48 @@
       xNav = clamp(Number(obs.navSteerAux), -1.0, 1.0);
     }
     const hasNearSteer = obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer));
-    const nearSteer = hasNearSteer ? clamp(Number(obs.minimapNearSteer), -1.0, 1.0) : null;
+    let nearSteer = hasNearSteer ? clamp(Number(obs.minimapNearSteer), -1.0, 1.0) : null;
     const hasFarSteer = obs.minimapFarSteer !== undefined && obs.minimapFarSteer !== null && Number.isFinite(Number(obs.minimapFarSteer));
-    const farSteer = hasFarSteer ? clamp(Number(obs.minimapFarSteer), -1.0, 1.0) : null;
-    const turnAhead = (obs.minimapTurnAhead !== undefined && obs.minimapTurnAhead !== null && Number.isFinite(Number(obs.minimapTurnAhead)))
+    let farSteer = hasFarSteer ? clamp(Number(obs.minimapFarSteer), -1.0, 1.0) : null;
+    let turnAhead = (obs.minimapTurnAhead !== undefined && obs.minimapTurnAhead !== null && Number.isFinite(Number(obs.minimapTurnAhead)))
       ? clamp(Number(obs.minimapTurnAhead), 0.0, 1.0)
       : 0.0;
+    // v159-pit186 (#1276 E186 c07 f=3408..3410 505ft intersection 1-frame GPS wraparound glitch filter):
+    // When `prevGoodNearSteer` had an active turn (`|prev| >= 0.35`) and `nearSteer` flips to opposite-sign
+    // full saturation (`|nearSteer| >= 0.90`, `turnAhead <= 0.05`, e.g. `s4=[1,1,0,0]` for 1 Chiaki video frame = 1..4 ticks),
+    // hold the last clean turn vector for up to 4 ticks (~0.10s) so `lx` NEVER snaps to `0.00` at the turn apex!
+    const dynWrapState = (params && params._steerDynState && typeof params._steerDynState === "object")
+      ? params._steerDynState
+      : null;
+    let gpsWrapGlitchHeld = false;
+    if (
+      dynWrapState &&
+      minimapConf >= 0.55 &&
+      nearSteer !== null &&
+      Number.isFinite(dynWrapState.prevGoodNearSteer) &&
+      Math.abs(dynWrapState.prevGoodNearSteer) >= 0.35 &&
+      (nearSteer * dynWrapState.prevGoodNearSteer) < 0 &&
+      Math.abs(nearSteer) >= 0.90 &&
+      turnAhead <= 0.05 &&
+      (Number(dynWrapState.wrapHoldTicks) || 0) < 4
+    ) {
+      nearSteer = dynWrapState.prevGoodNearSteer;
+      if (Number.isFinite(dynWrapState.prevGoodFarSteer)) farSteer = dynWrapState.prevGoodFarSteer;
+      if (Number.isFinite(dynWrapState.prevGoodXNav)) xNav = dynWrapState.prevGoodXNav;
+      if (Number.isFinite(dynWrapState.prevGoodTurnAhead)) turnAhead = dynWrapState.prevGoodTurnAhead;
+      dynWrapState.wrapHoldTicks = (Number(dynWrapState.wrapHoldTicks) || 0) + 1;
+      gpsWrapGlitchHeld = true;
+    } else if (dynWrapState) {
+      dynWrapState.wrapHoldTicks = 0;
+      if (minimapConf >= 0.55 && nearSteer !== null && !(Math.abs(nearSteer) >= 0.90 && turnAhead <= 0.05)) {
+        dynWrapState.prevGoodNearSteer = nearSteer;
+        dynWrapState.prevGoodFarSteer = farSteer !== null ? farSteer : nearSteer;
+        dynWrapState.prevGoodXNav = xNav !== null ? xNav : nearSteer;
+        dynWrapState.prevGoodTurnAhead = turnAhead;
+      } else if (minimapConf < 0.25) {
+        dynWrapState.prevGoodNearSteer = 0.0;
+      }
+    }
     // Pit Stop 76 (#811 Epoch 76 c08 `右轉 131 英尺` early-turn-into-burger-patio smoking gun!):
     // Separate FAR lookahead pre-braking from NEAR intersection turning!
     // When live `minimapNearSteer` confirms the road right in front is STRAIGHT (`|nearSteer| < 0.25`)
@@ -506,7 +542,7 @@
     }
     // Stage-5 obs.route 4-point lookahead (`steer4: [s10, s25, s50, s80]`): feature-detected, 100% backward compatible!
     const routeS5 = (obs.route && typeof obs.route === "object") ? obs.route : null;
-    const hasRouteSteer4 = Boolean(routeS5 && routeS5.active && Array.isArray(routeS5.steer4) && routeS5.steer4.length === 4);
+    const hasRouteSteer4 = Boolean(!gpsWrapGlitchHeld && routeS5 && routeS5.active && Array.isArray(routeS5.steer4) && routeS5.steer4.length === 4);
     if (hasRouteSteer4 && !farOnlyStraightNear) {
       const s4 = routeS5.steer4.map(function (v) { return clamp(Number(v) || 0.0, -1.0, 1.0); });
       const routeBlend4 = clamp(0.45 * s4[0] + 0.30 * s4[1] + 0.17 * s4[2] + 0.08 * s4[3], -1.0, 1.0);
@@ -675,9 +711,11 @@
       // (`uC >= 0.32`) AND turn-side has genuine asphalt (or pitch-black night open depth `nightRoadSegBlind && maxTurnSideDPre >= 0.55`),
       // guarantee strong turn authority (`wNavEff >= 0.65`) and soften straight-ahead center pull so wide avenues
       // cannot overpower the narrow Pay 'n' Spray turn!
-      const rawSteerUrgent = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
-        ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
-        : null;
+      const rawSteerUrgent = gpsWrapGlitchHeld
+        ? nearSteer
+        : ((obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+          ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
+          : null);
       const zeroAsphaltTurnSideUrgent = hasRoad9 && !(nightRoadSegBlind && maxTurnSideDPre >= 0.55) && maxTurnSideR < 0.12;
       // Pit Stop 50 (#686 c05_70s 215ft/0.10mi `左轉 0 英尺 ↰` FOV-blind 90° cross-street breakthrough!):
       // A 90° cross-street lies outside the camera's ±35° horizontal FOV until the car swings its nose!
@@ -709,9 +747,29 @@
         turnSidePoleMax < 0.78 &&
         turnSideMaxD >= 0.38
       );
+      // v159-pit186 (#1276 E186 c07 f=3382..3418 505ft `左轉 0 英尺` nighttime zero-road intersection understeer cure!):
+      // When nighttime RoadSemSeg is blind (`nightRoadSegBlind`, all 9 bins < 0.08) with rock-solid Mint-Cyan GPS
+      // (`minimapConf >= 0.70`, `turnAhead >= 0.45`, `|nearSteer| >= 0.40`), wide open turn-side depth (`>= 0.65`),
+      // clear front (`uC >= 0.45`), and zero sidewalk/pole risk (`swRisk90 < 0.30`, `turnSidePoleMax < 0.78`),
+      // commit decisive corner turn-in (`wNavEff >= 0.82`) instead of letting straight-ahead `d9[4]=0.85` crush `lx` to `-0.20`!
+      const nightBlindCornerCommit = Boolean(
+        nightRoadSegBlind &&
+        !farOnlyStraightNear &&
+        minimapConf >= 0.70 &&
+        uC >= 0.45 &&
+        turnSideMaxD >= 0.65 &&
+        swRisk90 < 0.30 &&
+        turnSidePoleMax < 0.78 &&
+        turnAhead >= 0.45 &&
+        nearSteer !== null &&
+        Math.abs(nearSteer) >= 0.40
+      );
       if (fovBlind90TurnOverride) {
         turnSideZeroAsphalt = false;
         wNavEff = Math.max(wNavEff, 0.85);
+      } else if (nightBlindCornerCommit) {
+        turnSideZeroAsphalt = false;
+        wNavEff = Math.max(wNavEff, 0.82);
       } else if (minimapConf >= 0.45 && rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.38 && uC >= 0.32 && !zeroAsphaltTurnSideUrgent) {
         const highUrgentW = (Math.abs(rawSteerUrgent) >= 0.55 && turnAhead >= 0.70) ? 0.80 : (Math.abs(rawSteerUrgent) >= 0.55 ? 0.75 : 0.65);
         wNavEff = Math.max(wNavEff, highUrgentW);
@@ -725,6 +783,8 @@
       // Expose flag to scoring & apex steering below
       obs._fovBlind90TurnOverride = fovBlind90TurnOverride;
       obs._fovBlind90TurnDir = turnDir90;
+      obs._nightBlindCornerCommit = nightBlindCornerCommit;
+      obs._nightBlindCornerDir = nearSteer !== null ? nearSteer : turnDir90;
     }
 
     // Pit Stop 13b (#498 1b) + Pit Stop 36 (#614 c08 wet-asphalt median recovery) + v138-pit163 (#1129 E163 c06/c07):
@@ -785,12 +845,16 @@
     //    and Pit Stop 46 car-width pole/pillar repulsion (`polePenaltyMult[i]`).
     const fovBlind90Active = Boolean(obs._fovBlind90TurnOverride);
     const fovBlind90Dir = Number(obs._fovBlind90TurnDir) || 0.0;
+    const nightBlindCornerActive = Boolean(obs._nightBlindCornerCommit);
+    const nightBlindCornerDir = Number(obs._nightBlindCornerDir) || 0.0;
     delete obs._fovBlind90TurnOverride;
     delete obs._fovBlind90TurnDir;
+    delete obs._nightBlindCornerCommit;
+    delete obs._nightBlindCornerDir;
     const sharpGpsKernel = (!roadRecoveryMode && wNavEff >= 0.65 && xNav !== null && Math.abs(xNav) >= 0.38);
-    const wRoadEff = fovBlind90Active ? (wRoad * 0.30) : (roadRecoveryMode ? Math.max(wRoad, 0.82) : wRoad);
+    const wRoadEff = (fovBlind90Active || nightBlindCornerActive) ? (wRoad * 0.30) : (roadRecoveryMode ? Math.max(wRoad, 0.82) : wRoad);
     const wRoadNoNavEff = roadRecoveryMode ? Math.max(wRoadNoNav, 0.88) : wRoadNoNav;
-    const wCenterEff = fovBlind90Active ? (wCenter * 0.20) : (roadRecoveryMode ? (wCenter * 0.25) : (sharpGpsKernel ? (wCenter * 0.35) : wCenter));
+    const wCenterEff = (fovBlind90Active || nightBlindCornerActive) ? (wCenter * 0.20) : (roadRecoveryMode ? (wCenter * 0.25) : (sharpGpsKernel ? (wCenter * 0.35) : wCenter));
     const wCenterNoNavEff = roadRecoveryMode ? (wCenterNoNav * 0.25) : wCenterNoNav;
     const navSigmaSq2 = sharpGpsKernel ? (2.0 * 0.24 * 0.24) : (2.0 * 0.35 * 0.35);
     const scores = new Array(9);
@@ -952,6 +1016,10 @@
       const turnSign90 = fovBlind90Dir >= 0 ? 1.0 : -1.0;
       const targetLock = clamp(Math.max(Math.abs(lx), 0.72), 0.68, Math.min(maxSteer, 0.88));
       lx = turnSign90 * targetLock;
+    } else if (nightBlindCornerActive && Math.abs(nightBlindCornerDir) >= 0.40) {
+      const turnSignNight = nightBlindCornerDir >= 0 ? 1.0 : -1.0;
+      const nightCornerLock = clamp(Math.max(Math.abs(lx), Math.abs(nightBlindCornerDir) * 1.35), 0.58, Math.min(maxSteer, 0.72));
+      lx = turnSignNight * nightCornerLock;
     }
     // Pit Stop 82 (#830 E82 c05 t=58.0..59.1s `左轉 82 ft`): When GPS demands a strong near turn (`|nearSteer| >= 0.50`)
     // toward open asphalt while the opposite curb edge has zero asphalt (or `onSidewalkRisk >= 0.30`), commit decisive
@@ -980,7 +1048,8 @@
       ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
       : null;
     const urgent90TurnCapRelax = Boolean(
-      fovBlind90Active || (
+      fovBlind90Active ||
+      nightBlindCornerActive || (
         minimapConf >= 0.45 &&
         rawMinimapSteerForCap !== null &&
         Math.abs(rawMinimapSteerForCap) >= 0.60 &&

@@ -1239,14 +1239,21 @@
         const mmEvPass = hasMmEvPass ? Number(obs.minimapDiff) : 99.0;
         const hasFlowEvPass = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
         const flowEvPass = hasFlowEvPass ? Number(obs.flowMagMean) : null;
+        // v159-pit186 (#1276 E186 c04..c07 7x nighttime highway `pos:passenger_seat_switch_probe` cure!):
+        // Honor cross-slice `globalThis.__FSM_VEHICLE_EVER_MOVED__` AND require `!hasMmEvPass || mmEvPass < 5.5 || motion < 1.8`
+        // for `flow < 0.015` so dark-asphalt 60 mph cruising (`mm=7..21, mot=3..5, flw=0.013`) NEVER cuts throttle to 0!
         const evadeTrulyMovingPass = hasMmEvPass && mmEvPass >= 2.2 && (!hasFlowEvPass || flowEvPass >= 0.018);
-        const evadeZeroDispPass = (hasMmEvPass && mmEvPass < 1.2) || (hasFlowEvPass && flowEvPass < 0.015);
+        const evadeZeroDispPass = (hasMmEvPass && mmEvPass < 1.2) ||
+          (hasFlowEvPass && flowEvPass < 0.015 && (!hasMmEvPass || mmEvPass < 5.5 || motion < 1.8));
         if (evadePassengerCooldownSec > 0) evadePassengerCooldownSec = Math.max(0, evadePassengerCooldownSec - dt);
         if (evadeTrulyMovingPass) {
           evadeMovedConfirmSec += dt;
-          if ((evadeMovedConfirmSec + 1e-6) >= 1.2) evadeHasMovedSinceEntry = true;
+          if ((evadeMovedConfirmSec + 1e-6) >= 1.2) {
+            evadeHasMovedSinceEntry = true;
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+          }
           evadePassengerStallSec = 0;
-        } else if (evadeZeroDispPass && !evadeHasMovedSinceEntry) {
+        } else if (evadeZeroDispPass && !evadeHasMovedSinceEntry && globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true) {
           evadeMovedConfirmSec = 0;
           evadePassengerStallSec += dt;
         } else {
@@ -1255,6 +1262,7 @@
         const ocrPassEvade = Boolean(C && typeof C.detectPassengerSeatOcr === "function" && C.detectPassengerSeatOcr(obs));
         const probePassEvade = Boolean(
           !evadeHasMovedSinceEntry &&
+          globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true &&
           inVehicleNow &&
           uC >= 0.55 &&
           evadeZeroDispPass &&
@@ -2054,10 +2062,17 @@
             (hasPole9Ev && Number(obs.poleProx9[4]) >= 0.65) ||
             (Number(obs.pillarCenterProx) || 0) >= 0.68
           );
+          const maxR9EvSharp = roadInfo.hasRoad9 ? Math.max(...R) : 1.0;
+          const nightBlindSharpEv = Boolean(
+            roadInfo.hasRoad9 && maxR9EvSharp < 0.08 &&
+            gpsConfEv >= 0.70 && turnAheadEv >= 0.45 &&
+            Math.abs(nearOrS4Ev) >= 0.40 && uC >= 0.45
+          );
           const evadeSharpTurn = Boolean(
             Math.abs(lx) >= 0.55 ||
             (gpsConfEv >= 0.45 && Math.abs(nearOrS4Ev) >= 0.65) ||
-            turnAheadEv >= 0.65
+            turnAheadEv >= 0.65 ||
+            nightBlindSharpEv
           );
           lx = C.applySteeringDynamics(evadeSteerDynState, lx, egoSpeed, dt, {
             isHoming: false,

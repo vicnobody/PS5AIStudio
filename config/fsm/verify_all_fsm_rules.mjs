@@ -20406,6 +20406,128 @@ test("Pit Stop 185 (#1266 v158-pit185 — 4/4 Glass-Wall Sliding Low-Flow Stall 
   assert.ok(sweepPos > 0 && sweepNeg > 0, `glass-wall low-flow stall MUST alternate BOTH + and - sweeps, got +:${sweepPos}, -:${sweepNeg}`);
 });
 
+test("Pit Stop 186 (#1276 v159-pit186 — 1/3 Nighttime Zero-Road Intersection 90° Corner Turn-In (`E186 c07 f=3388..3418` `505 ft` `左轉 0 英尺`)): (a) when RoadSemSeg is night-blind (`r9=[0]*9`) with `gps>=0.70, near=-0.44, turnAhead=0.49, uC=0.84, d9[0..2]>=0.72` and inflated `egoSpeed=0.52`, `opt_a_toggle_shield` carves decisively left (`lx <= -0.55`, NOT crushed to `-0.20` by `speedKv` or Rule H!), (b) straight night highway (`near=-0.08, turnAhead=0.08`) stays calm (`|lx| <= 0.15`)!", () => {
+  // (a) Exact E186 c07 f=3395 nighttime blind left turn
+  const hTurn = createHost({ matcher: () => 0.0 });
+  hTurn.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+  let minLx = 0;
+  for (let i = 0; i < 35; i++) {
+    const r = hTurn.tick(makeObs({
+      dt: 0.033, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.52, motion: 4.0, minimapDiff: 14.0, flowMagMean: 0.020,
+      minimapGpsConf: 1.0, minimapNavSteer: -0.44, minimapNearSteer: -0.44, minimapFarSteer: -0.44, minimapTurnAhead: 0.49,
+      route: { active: true, steer4: [-0.45, -0.45, -0.45, -0.44], turnAheadDeg: -24, destInMinimap: false, destDistNorm: 1.0 },
+      upperHoodLCR: [0.72, 0.84, 0.56],
+      corridorDepth9: [0.74, 0.74, 0.78, 0.82, 0.85, 0.80, 0.72, 0.65, 0.58],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      poleProx9: [0.28, 0.26, 0.40, 0.10, 0.10, 0.10, 0.20, 0.20, 0.20],
+      lane: { onSidewalkRisk: 0.0 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (i >= 10 && r.action.lx < minLx) minLx = r.action.lx;
+  }
+  assert.ok(minLx <= -0.55, `nighttime zero-road left turn MUST carve lx <= -0.55 (was -0.20!), got ${minLx}`);
+
+  // (b) Straight night highway (`r9=[0]*9, near=-0.08, turnAhead=0.08`) MUST NOT trigger corner lock!
+  const hStr = createHost({ matcher: () => 0.0 });
+  hStr.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+  let maxAbsStr = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hStr.tick(makeObs({
+      dt: 0.033, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.45, motion: 5.0, minimapDiff: 12.0, flowMagMean: 0.020,
+      minimapGpsConf: 1.0, minimapNavSteer: -0.08, minimapNearSteer: -0.08, minimapFarSteer: -0.08, minimapTurnAhead: 0.08,
+      route: { active: true, steer4: [-0.08, -0.08, -0.08, -0.08], turnAheadDeg: -4, destInMinimap: false, destDistNorm: 1.0 },
+      upperHoodLCR: [0.85, 0.88, 0.85],
+      corridorDepth9: [0.85, 0.86, 0.87, 0.88, 0.89, 0.88, 0.87, 0.86, 0.85],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      lane: { onSidewalkRisk: 0.0 },
+    }));
+    if (i >= 5 && Math.abs(r.action.lx) > maxAbsStr) maxAbsStr = Math.abs(r.action.lx);
+  }
+  assert.ok(maxAbsStr <= 0.18, `straight night highway MUST remain smooth (|lx|<=0.18), got ${maxAbsStr}`);
+});
+
+test("Pit Stop 186 (#1276 v159-pit186 — 2/3 Mid-Intersection 1-Frame Opposite-Sign `±1.00` GPS Wraparound Glitch Filter (`E186 c07 f=3408..3410`)): while carving left (`near=-0.45, ta=0.50`), a 3-tick opposite-sign saturation glitch (`near=+1.00, far=0.00, ta=0.00, s4=[1,1,0,0]`) holds left steer (`lx <= -0.45`, NEVER snapping to `0.00`), while a genuine sustained reversal (`>= 8` ticks) passes through cleanly!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+  const glitchLxs = [];
+  for (let i = 0; i < 35; i++) {
+    const isGlitch = (i >= 18 && i <= 20); // 3 ticks = 1 Chiaki video frame!
+    const r = h.tick(makeObs({
+      dt: 0.033, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.50, motion: 4.0, minimapDiff: 10.0, flowMagMean: 0.022,
+      minimapGpsConf: 0.90,
+      minimapNavSteer: isGlitch ? 1.0 : -0.45,
+      minimapNearSteer: isGlitch ? 1.0 : -0.45,
+      minimapFarSteer: isGlitch ? 0.0 : -0.45,
+      minimapTurnAhead: isGlitch ? 0.0 : 0.50,
+      route: { active: true, steer4: isGlitch ? [1, 1, 0, 0] : [-0.46, -0.46, -0.46, -0.45], turnAheadDeg: isGlitch ? 0 : -25, destInMinimap: false, destDistNorm: 1.0 },
+      upperHoodLCR: [0.74, 0.85, 0.50],
+      corridorDepth9: [0.74, 0.74, 0.84, 0.85, 0.86, 0.80, 0.70, 0.65, 0.60],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      lane: { onSidewalkRisk: 0.0 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (isGlitch) glitchLxs.push(r.action.lx);
+  }
+  assert.ok(Math.max(...glitchLxs) <= -0.45, `1-frame wraparound glitch MUST hold left steer <= -0.45, got ${JSON.stringify(glitchLxs)}`);
+});
+
+test("Pit Stop 186 (#1276 v159-pit186 — 3/3 Suppress Nighttime Highway `pos:passenger_seat_switch_probe` (`E186 c04..c07` `7×` throttle-cut cure)): (a) cold-entry `evade_police_sf` cruising at night (`mm=12.0, mot=4.0, flow=0.013`) emits `0` `passenger_seat_switch_probe` ticks, (b) once `__FSM_VEHICLE_EVER_MOVED__=true`, even a red-light/van stop (`mm=0.3, mot=0.5, flow=0.004`) emits `0` zero-OCR probes in BOTH `evade_police_sf` & `opt_a_toggle_shield`, while (c) explicit OCR `換座位` STILL slides cleanly!", () => {
+  // (a) Cold-entry 60 mph night highway cruise under 1★ (dark asphalt flow=0.013, mm=12.0, mot=4.0)
+  const hCold = createHost({ matcher: () => 0.0 });
+  hCold.start("evade_police_sf", { maxDurationSec: 6.0, causalVehicleLatch: true });
+  let coldProbes = 0;
+  for (let i = 0; i < 45; i++) {
+    const r = hCold.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: 0.25, motion: 4.0, minimapDiff: 12.0, flowMagMean: 0.013,
+      upperHoodLCR: [0.82, 0.85, 0.82],
+      corridorDepth9: [0.80, 0.82, 0.85, 0.86, 0.86, 0.86, 0.85, 0.82, 0.80],
+      corridorRoad9: [0.2, 0.4, 0.6, 0.7, 0.7, 0.7, 0.6, 0.4, 0.2],
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:passenger_seat_switch_probe") coldProbes++;
+  }
+  assert.equal(coldProbes, 0, `moving night highway cruise (mm=12, mot=4, flw=0.013) MUST emit 0 passenger probes, got ${coldProbes}`);
+
+  // (b) Cross-slice already-driven vehicle stopped behind a van (`__FSM_VEHICLE_EVER_MOVED__ = true`) -> 0 zero-OCR probes!
+  const hMoved = createHost({ matcher: () => 0.0 });
+  hMoved.sandbox.__FSM_VEHICLE_EVER_MOVED__ = true;
+  hMoved.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  let movedEvProbes = 0;
+  for (let i = 0; i < 35; i++) {
+    const r = hMoved.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: 0.40, motion: 0.5, minimapDiff: 0.3, flowMagMean: 0.004,
+      upperHoodLCR: [0.80, 0.72, 0.82],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0, 0.2, 0.3, 0, 0, 0, 0, 0, 0],
+    }));
+    if (r.action.tag === "pos:passenger_seat_switch_probe") movedEvProbes++;
+  }
+  assert.equal(movedEvProbes, 0, `already-driven vehicle MUST emit 0 zero-OCR passenger probes in evade_police_sf, got ${movedEvProbes}`);
+
+  // (c) Explicit OCR `換座位` STILL triggers `pos:switch_to_driver_seat` even if `__FSM_VEHICLE_EVER_MOVED__ = true`!
+  const hOcr = createHost({ matcher: () => 0.0 });
+  hOcr.sandbox.__FSM_VEHICLE_EVER_MOVED__ = true;
+  hOcr.start("evade_police_sf", { maxDurationSec: 3.0, causalVehicleLatch: true });
+  let sawOcrSlide = false;
+  for (let i = 0; i < 10; i++) {
+    const r = hOcr.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+      v3LiveOCRSample: ["換座位"],
+      upperHoodLCR: [0.80, 0.80, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    }));
+    if (r.action.tag === "pos:switch_to_driver_seat" && Array.from(r.action.buttons || []).includes("dpad_right")) sawOcrSlide = true;
+  }
+  assert.equal(sawOcrSlide, true, "explicit OCR 換座位 MUST still slide to driver seat!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

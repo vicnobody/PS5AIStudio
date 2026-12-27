@@ -2250,6 +2250,7 @@
         movedSinceEntrySec += dt;
         if ((movedSinceEntrySec + 1e-6) >= 1.2) {
           hasMovedSinceEntry = true;
+          globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
         }
       } else if ((hasMmRollTrack && mmRollTrack < 1.5) || (hasFlowRollTrack && flowRollTrack < 0.015)) {
         movedSinceEntrySec = 0;
@@ -3222,9 +3223,26 @@
           );
           Object.assign(act, cAct);
           if (steerDynState && typeof C.applySteeringDynamics === "function") {
+            const r9Sharp = Array.isArray(obsForCorridor.corridorRoad9) && obsForCorridor.corridorRoad9.length === 9 ? obsForCorridor.corridorRoad9 : null;
+            let maxR9Sharp = 1.0;
+            if (r9Sharp) {
+              maxR9Sharp = 0.0;
+              for (let sri = 0; sri < 9; sri++) {
+                const srv = Number(r9Sharp[sri]) || 0.0;
+                if (srv > maxR9Sharp) maxR9Sharp = srv;
+              }
+            }
+            const nightBlindSharpNow = Boolean(
+              r9Sharp && maxR9Sharp < 0.08 &&
+              (Number(obsForCorridor.minimapGpsConf) || 0) >= 0.70 &&
+              (Number(obsForCorridor.minimapTurnAhead) || 0) >= 0.45 &&
+              Math.abs(Number(obsForCorridor.minimapNearSteer) || 0) >= 0.40 &&
+              uC >= 0.45
+            );
             const sharpIntentNow = Boolean(
               Math.abs(act.lx) >= 0.55 ||
               (Number(obsForCorridor.minimapTurnAhead) || 0) >= 0.65 ||
+              nightBlindSharpNow ||
               Boolean(obsForCorridor.gpsUturnNeeded)
             );
             const urgentAvoidDyn = Boolean(
@@ -3476,10 +3494,20 @@
         // displacement (`mmDiff < 1.2` or `flowMagMean < 0.015` immune to minimap flashes/blips like E122 c03!)
         // for `>= 2.2s` (or before first `ego_stuck_rev` when `!engineRunning`), immediately tap K6-clean
         // `dpad_right` (`0.18s`) + `1.1s` settle (max 2 probes, 6s cooldown) to slide to driver seat!
-        const zeroDispForPassengerProbe = (hasMmFastPin && mmFastPin < 1.2) || (hasFlowRollTrack && flowRollTrack < 0.015);
+        // v159-pit186 (#1276 E186 c04..c07 7x nighttime highway `pos:passenger_seat_switch_probe` cure!):
+        // Suppress zero-OCR passenger-seat probe once `globalThis.__FSM_VEHICLE_EVER_MOVED__ === true` (or moving
+        // highway traffic `mm >= 5.5 && motion >= 1.8` where dark night asphalt yields `flow < 0.015`!).
+        // Explicit OCR (`換座位`/`觀看`) at top of loop remains 100% intact.
+        const zeroDispForPassengerProbe = (hasMmFastPin && mmFastPin < 1.2) ||
+          (hasFlowRollTrack && flowRollTrack < 0.015 && (!hasMmFastPin || mmFastPin < 5.5 || motion < 1.8));
+        const vehicleEverMovedPass = Boolean(
+          hasMovedSinceEntry ||
+          globalThis.__FSM_VEHICLE_EVER_MOVED__ === true ||
+          (c.preserveHighCenteredState === true && c.vehicleConfirmedDriven === true)
+        );
         const passengerStallCond = Boolean(
           inDrivingContext &&
-          !hasMovedSinceEntry &&
+          !vehicleEverMovedPass &&
           !isRealMenuNow &&
           obs.s1 !== "map" &&
           !k3EngineOff &&
@@ -5143,6 +5171,30 @@
           : 0.0;
         const fovBlind90H = (Number(obs.minimapGpsConf) || 0) >= 0.55 && turnAheadH >= 0.65 && (urgentNavSteerH >= 0.50 || farSteerH >= 0.55) && egoInfo.egoSpeed < 0.48 && uC >= 0.30;
         const urgent90TurnH = (Number(obs.minimapGpsConf) || 0) >= 0.45 && urgentNavSteerH >= 0.60 && egoInfo.egoSpeed < 0.48 && uC >= 0.32;
+        // v159-pit186 (#1276 E186 c07 f=3388..3418 505ft `左轉 0 英尺`): At night when RoadSemSeg is blind
+        // (`maxRoad9 < 0.08`) and neural `egoSpeed` inflates to `0.48..0.55` during a crawl-speed corner,
+        // do NOT re-clamp `nightBlindCornerCommit` (`-0.58..-0.72`) back down to `-0.36`!
+        let maxRoad9H = 1.0;
+        if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
+          maxRoad9H = 0.0;
+          for (let hri = 0; hri < 9; hri++) {
+            const hrv = Number(obs.corridorRoad9[hri]) || 0.0;
+            if (hrv > maxRoad9H) maxRoad9H = hrv;
+          }
+        }
+        const nearSteerH = (obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer)))
+          ? Math.abs(Number(obs.minimapNearSteer))
+          : 0.0;
+        const nightBlindCornerH = Boolean(
+          maxRoad9H < 0.08 &&
+          (Number(obs.minimapGpsConf) || 0) >= 0.70 &&
+          uC >= 0.45 &&
+          egoInfo.egoSpeed < 0.62 &&
+          (
+            (turnAheadH >= 0.45 && nearSteerH >= 0.40) ||
+            (Math.abs(act.lx) >= 0.48 && nearSteerH >= 0.90 && turnAheadH <= 0.05)
+          )
+        );
         const stage5GarageTurnH = Boolean(
           obs.route && typeof obs.route === "object" &&
           obs.route.destInMinimap === true &&
@@ -5169,7 +5221,7 @@
         const rawLxCap = capHighSpeedLx(egoInfo.egoSpeed, liveCfg.egoHighSpeedThresh);
         const lxCap = (fovBlind90H || stage5GarageTurnH)
           ? Math.max(rawLxCap, 0.85)
-          : (urgent90TurnH ? Math.max(rawLxCap, 0.72) : (curbReturnRelaxH ? Math.max(rawLxCap, 0.60) : rawLxCap));
+          : ((urgent90TurnH || nightBlindCornerH) ? Math.max(rawLxCap, 0.72) : (curbReturnRelaxH ? Math.max(rawLxCap, 0.60) : rawLxCap));
         if (Math.abs(act.lx) > lxCap) {
           if (highSpeedSteerClampOn) {
             act.lx = clamp(act.lx, -lxCap, lxCap);
