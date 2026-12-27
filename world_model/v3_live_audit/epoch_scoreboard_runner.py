@@ -2980,22 +2980,102 @@ def _load_history_list(history_path: Path) -> List[Dict[str, Any]]:
     return [e for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
 
 
+def _extract_stream_frame_id(v3_data: Dict[str, Any]) -> Optional[int]:
+    """Extract monotonically increasing Chiaki/S0 frameId from /api/v3/status (top-level or nested v3Telemetry)."""
+    if not isinstance(v3_data, dict):
+        return None
+    for cand in (
+        v3_data.get("frameId"),
+        (v3_data.get("v3Telemetry") or {}).get("frameId") if isinstance(v3_data.get("v3Telemetry"), dict) else None,
+        (v3_data.get("v3WorldModel") or {}).get("frameId") if isinstance(v3_data.get("v3WorldModel"), dict) else None,
+    ):
+        if cand is not None:
+            val = _safe_int(cand, -1)
+            if val >= 0:
+                return val
+    return None
+
+
+class StreamFreezeTracker:
+    """Detects silent Chiaki Remote Play video freezes where connected==True but frameId stops advancing (>= 12s)."""
+
+    def __init__(self, stale_threshold_sec: float = 12.0) -> None:
+        self.stale_threshold_sec = max(4.0, float(stale_threshold_sec))
+        self.last_frame_id: Optional[int] = None
+        self.stale_sec: float = 0.0
+
+    def reset(self) -> None:
+        self.last_frame_id = None
+        self.stale_sec = 0.0
+
+    def update(self, v3_data: Dict[str, Any], dt: float) -> Tuple[bool, Optional[int], float]:
+        if not isinstance(v3_data, dict) or v3_data.get("connected") is not True:
+            self.reset()
+            return False, None, 0.0
+        fid = _extract_stream_frame_id(v3_data)
+        if fid is not None:
+            if self.last_frame_id is not None and fid == self.last_frame_id:
+                self.stale_sec += max(0.0, float(dt))
+            else:
+                self.last_frame_id = fid
+                self.stale_sec = 0.0
+        elif "streamFPS" in v3_data and _safe_float(v3_data.get("streamFPS"), -1.0) == 0.0:
+            self.stale_sec += max(0.0, float(dt))
+        else:
+            self.stale_sec = 0.0
+        return (self.stale_sec >= self.stale_threshold_sec), fid, self.stale_sec
+
+
+def _detect_chiaki_rp_crash(base_url: str) -> Tuple[bool, str]:
+    """Query /api/status for PS5 console-side Remote Play daemon crash ('Remote Play on Console has crashed')."""
+    st, data = _http_json(f"{base_url}/api/status", method="GET", timeout=2.0)
+    if st != 200 or not isinstance(data, dict):
+        return False, ""
+    err = str(data.get("errorMessage") or "")
+    err_low = err.lower()
+    is_crash = ("remote play on console has crashed" in err_low) or ("rp_crash" in err_low)
+    return is_crash, err
+
+
 def _attempt_chiaki_reconnect(base_url: str, reason: str = "disconnected") -> Dict[str, Any]:
-    """Overnight self-healing: disconnect -> 2s -> connect to recover dropped PS5 Remote Play cleanly."""
+    """Overnight self-healing: disconnect -> 2s -> connect to recover dropped or frozen-frameId PS5 Remote Play cleanly."""
     t0 = time.monotonic()
+    st_pre, v3_pre = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+    fid_before = _extract_stream_frame_id(v3_pre) if st_pre == 200 else None
     st_d, _ = _http_json(f"{base_url}/api/action", method="POST", body={"action": "disconnect"}, timeout=4.0)
     time.sleep(2.0)
     st_c, _ = _http_json(f"{base_url}/api/action", method="POST", body={"action": "connect"}, timeout=5.0)
     reconnected = False
-    for _ in range(10):
+    rp_crashed = False
+    err_msg = ""
+    fid_after: Optional[int] = None
+    stream_advancing = False
+    for poll_idx in range(12):
         time.sleep(0.6)
         st_s, v3 = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
         if st_s == 200 and bool(v3.get("connected", False)):
             reconnected = True
-            break
+            fid_after = _extract_stream_frame_id(v3)
+            sfps = _safe_float(v3.get("streamFPS"), -1.0)
+            if (fid_after is not None and (fid_before is None or fid_after != fid_before)) or sfps > 0.5:
+                stream_advancing = True
+                break
+            if poll_idx >= 4:
+                break
+        elif poll_idx >= 2:
+            rp_crashed, err_msg = _detect_chiaki_rp_crash(base_url)
+            if rp_crashed:
+                break
+    if not reconnected and not rp_crashed:
+        rp_crashed, err_msg = _detect_chiaki_rp_crash(base_url)
     return {
-        "ok": reconnected,
+        "ok": reconnected and (stream_advancing or fid_before is None),
         "connected": reconnected,
+        "streamAdvancing": stream_advancing,
+        "frameIdBefore": fid_before,
+        "frameIdAfter": fid_after,
+        "rpCrashed": rp_crashed,
+        "errorMessage": err_msg,
         "reason": reason,
         "disconnectStatus": st_d,
         "connectStatus": st_c,
@@ -3166,6 +3246,9 @@ def run_live_epoch(args: argparse.Namespace) -> int:
         rc_pre = _attempt_chiaki_reconnect(base_url, reason="pre_start_disconnected")
         print(f"[epoch {epoch_id:02d}] Pre-start Chiaki RECONN: {json.dumps(rc_pre)}")
         engine.record_reconnect_event(detail=f"pre_start ok={rc_pre.get('connected')}")
+        if rc_pre.get("rpCrashed"):
+            print(f"[epoch {epoch_id:02d}] ABORT: PS5 Remote Play on Console has crashed ({rc_pre.get('errorMessage')}); refusing to launch blind epoch!")
+            return 3
 
     # Overnight safeguard: exit Pause Menu safely via circle tap if currently paused
     if getattr(args, "skip_pause_exit", False):
@@ -3190,6 +3273,8 @@ def run_live_epoch(args: argparse.Namespace) -> int:
     latest_hud_dist_ts: float = -999.0
     disconn_cont_sec = 0.0
     last_reconn_monotonic = -999.0
+    freeze_tracker = StreamFreezeTracker(stale_threshold_sec=12.0)
+    rp_crash_consecutive = 0
     k2_halted_cont_sec = 0.0
     last_k2_heal_monotonic = -999.0
     last_heal_seen_step = -1
@@ -3216,26 +3301,47 @@ def run_live_epoch(args: argparse.Namespace) -> int:
             if st_fsm != 200:
                 fsm_data = v3_data.get("minimalFSM") if isinstance(v3_data.get("minimalFSM"), dict) else {}
 
-            # Automatic Chiaki Self-Healing: if connected == false persists >= 10s mid-run (30s cooldown) -> disconnect -> 2s -> connect!
+            # Automatic Chiaki Self-Healing (#1591):
+            # Trigger disconnect -> 2s -> connect if EITHER:
+            #   (a) connected == false persists >= 10s, OR
+            #   (b) connected == true BUT stream frameId is frozen / stale >= 12s (catches silent Chiaki freeze before K2 loops!).
+            stream_frozen, cur_fid, stale_fid_sec = (
+                freeze_tracker.update(v3_data, dt) if st_v3 == 200 else (False, None, 0.0)
+            )
             if st_v3 == 200 and v3_data.get("connected") is False:
                 disconn_cont_sec += dt
-                if disconn_cont_sec >= 10.0 and (now - last_reconn_monotonic) >= 30.0:
-                    last_reconn_monotonic = now
-                    rc = _attempt_chiaki_reconnect(base_url, reason=f"mid_run_disconnect_{disconn_cont_sec:.0f}s")
-                    print(f"[epoch {epoch_id:02d}] Mid-run Chiaki RECONN: {json.dumps(rc)}")
-                    engine.record_reconnect_event(detail=f"mid_run ok={rc.get('connected')} {rc.get('elapsedSec')}s")
-                    if rc.get("connected"):
-                        disconn_cont_sec = 0.0
-                        # Ensure AI resumes seamlessly if reconnect paused it
-                        _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
-                        st_v3, v3_data = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
-                        st_fsm, fsm_data = _http_json(f"{base_url}/api/v3/fsm/status", method="GET", timeout=2.0)
-                        if st_v3 != 200:
-                            v3_data = {"ok": False, "s1State": "unknown", "motionEma": 0.0}
-                        if st_fsm != 200:
-                            fsm_data = v3_data.get("minimalFSM") if isinstance(v3_data.get("minimalFSM"), dict) else {}
             elif st_v3 == 200 and v3_data.get("connected") is True:
                 disconn_cont_sec = 0.0
+
+            need_chiaki_reconn = (disconn_cont_sec >= 10.0) or stream_frozen
+            if need_chiaki_reconn and (now - last_reconn_monotonic) >= 30.0:
+                last_reconn_monotonic = now
+                reconn_reason = (
+                    f"frozen_frameId_{cur_fid}_stale_{stale_fid_sec:.0f}s"
+                    if stream_frozen
+                    else f"mid_run_disconnect_{disconn_cont_sec:.0f}s"
+                )
+                rc = _attempt_chiaki_reconnect(base_url, reason=reconn_reason)
+                print(f"[epoch {epoch_id:02d}] Mid-run Chiaki RECONN ({reconn_reason}): {json.dumps(rc)}")
+                engine.record_reconnect_event(detail=f"mid_run {reconn_reason} ok={rc.get('connected')} adv={rc.get('streamAdvancing')} {rc.get('elapsedSec')}s")
+                if rc.get("connected") and (not stream_frozen or rc.get("streamAdvancing")):
+                    disconn_cont_sec = 0.0
+                    rp_crash_consecutive = 0
+                    freeze_tracker.reset()
+                    # Ensure AI resumes seamlessly if reconnect paused it
+                    _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
+                    st_v3, v3_data = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+                    st_fsm, fsm_data = _http_json(f"{base_url}/api/v3/fsm/status", method="GET", timeout=2.0)
+                    if st_v3 != 200:
+                        v3_data = {"ok": False, "s1State": "unknown", "motionEma": 0.0}
+                    if st_fsm != 200:
+                        fsm_data = v3_data.get("minimalFSM") if isinstance(v3_data.get("minimalFSM"), dict) else {}
+                elif rc.get("rpCrashed"):
+                    rp_crash_consecutive += 1
+                    print(f"[epoch {epoch_id:02d}] WARNING: PS5 Remote Play crashed on console ({rp_crash_consecutive}/2): {rc.get('errorMessage')}")
+                    if rp_crash_consecutive >= 2:
+                        print(f"[epoch {epoch_id:02d}] ABORTING EPOCH EARLY: PS5 console RP-Server crashed across 2 reconnects — stopping cleanly instead of burning blind minutes!")
+                        break
 
             # Automatic K2_EMERGENCY_STOP / Silent FSM-Halt Self-Healing Recovery (Pit Stop #74):
             # If MinimalFSM halts (emergencyStop==true, active==false, empty activeCallStack with empty tag or frozen stepCount,
@@ -4623,6 +4729,27 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     assert eng_e211.milestone_counts["car_sold"] == 1 and eng_e211.sells_short_1km == 1 and eng_e211.sell_events[0]["payoutUsd"] == 3060, f"E211 SELL #3 exact replay must record 1 sell ($3,060): {eng_e211.sell_events}"
     assert eng_e211.M_combo == 1.25, f"E211 SELL #3 must lift M_combo to 1.25, got {eng_e211.M_combo}"
 
+    # Scoreboard V2 Audit #26 (#1591 Frozen-frameId >= 12s Chiaki Freeze Watchdog):
+    assert _extract_stream_frame_id({"frameId": 1261068}) == 1261068
+    assert _extract_stream_frame_id({"v3Telemetry": {"frameId": 1261068}}) == 1261068
+    ft = StreamFreezeTracker(stale_threshold_sec=12.0)
+    # Normal advancing frames -> never frozen
+    for fid in (1261000, 1261030, 1261068):
+        is_frz, got_fid, stale_s = ft.update({"connected": True, "v3Telemetry": {"frameId": fid}}, 1.0)
+        assert (not is_frz) and got_fid == fid and stale_s == 0.0
+    # Frozen at 1261068 for 11s -> not yet frozen; at 12s -> triggers frozen self-heal!
+    for sec in range(1, 12):
+        is_frz, _, stale_s = ft.update({"connected": True, "v3Telemetry": {"frameId": 1261068}}, 1.0)
+        assert not is_frz and abs(stale_s - sec) < 1e-6
+    is_frz, got_fid, stale_s = ft.update({"connected": True, "v3Telemetry": {"frameId": 1261068}}, 1.0)
+    assert is_frz and got_fid == 1261068 and stale_s >= 12.0, f"Expected frozen at 12s: {is_frz}, {stale_s}"
+    # Frame resumes -> immediately clears stale counter
+    is_frz, got_fid, stale_s = ft.update({"connected": True, "v3Telemetry": {"frameId": 1261128}}, 1.0)
+    assert (not is_frz) and got_fid == 1261128 and stale_s == 0.0
+    # Disconnected -> resets cleanly
+    is_frz, _, stale_s = ft.update({"connected": False}, 1.0)
+    assert (not is_frz) and stale_s == 0.0
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -4641,7 +4768,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (25/25 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (26/26 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
