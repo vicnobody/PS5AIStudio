@@ -1148,5 +1148,34 @@ final class WorldModelV40Tests: XCTestCase {
         )
         XCTAssertEqual(host.step(obs: obs).action.tag, "VFD_OK")
         XCTAssertTrue(JSONSerialization.isValidJSONObject(pRight.toDictionary()))
+
+        // 6) #1429 Continuity & Ego-Bumper Immunity check across |θ| = 0.0° -> 0.30° on real Float16 [1,1,144,256] depthArr
+        let f16Depth = try MLMultiArray(shape: [1, 1, 144, 256], dataType: .float16)
+        let dPtr = f16Depth.dataPointer.bindMemory(to: Float16.self, capacity: 144 * 256)
+        for y in 0..<144 {
+            for x in 0..<256 {
+                // Open highway (nearness=0.12 -> clearance=0.88), EXCEPT close ego rear bumper at y >= 77% (nearness=0.95)!
+                dPtr[y * 256 + x] = Float16(y >= 111 ? 0.95 : 0.12)
+            }
+        }
+        let (baseL, baseC, baseR) = WorldModelV3Pipeline.compute3ZoneDepthClearance(f16Depth)
+        let (uBaseL, uBaseC, uBaseR) = WorldModelV3Pipeline.computeUpperHoodDepthClearance(f16Depth)
+        let pZeroDepth = WorldModelV3Pipeline.projectToVehicleFrame(
+            arrowDetected: true, arrowHeadingDeg: 0.0, arrowConfidence: 0.95,
+            corridorDepth9: camDepth9, corridorRoad9: camRoad9, poleProx9: camPole9,
+            depthClearanceLCR: [baseL, baseC, baseR], upperHoodLCR: [uBaseL, uBaseC, uBaseR],
+            pillarCenterProx: 0.05, depthArr: f16Depth
+        )
+        let pTinyAngle = WorldModelV3Pipeline.projectToVehicleFrame(
+            arrowDetected: true, arrowHeadingDeg: 0.30, arrowConfidence: 0.95,
+            corridorDepth9: camDepth9, corridorRoad9: camRoad9, poleProx9: camPole9,
+            depthClearanceLCR: [baseL, baseC, baseR], upperHoodLCR: [uBaseL, uBaseC, uBaseR],
+            pillarCenterProx: 0.05, depthArr: f16Depth
+        )
+        for idx in 0..<3 {
+            XCTAssertEqual(pTinyAngle.carClearanceLCR[idx], pZeroDepth.carClearanceLCR[idx], accuracy: 0.02, "carClearanceLCR[\(idx)] must be continuous across |θ|=0.25° with 0 ego-bumper leak!")
+        }
+        XCTAssertGreaterThan(pTinyAngle.carClearanceLCR[1], 0.80, "Ego rear bumper at y>=77% must NOT contaminate carClearanceLCR[1]!")
+        XCTAssertEqual(pTinyAngle.carUpperClearC, pZeroDepth.carUpperClearC, accuracy: 0.02)
     }
 }

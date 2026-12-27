@@ -6339,8 +6339,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     let sH = dArr.strides[rank - 2].intValue
                     let sW = dArr.strides[rank - 1].intValue
                     let dPtr = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+                    // Exact match to `compute3ZoneDepthClearance`: y in [46%..76%], 0.72*mean + 0.28*max, x-width 0.24 around carNoseNormX!
+                    // Guarantees 100% continuity across |θ| = 0.25° and avoids ego bumper/trunk (y >= 0.77).
                     @inline(__always)
-                    func sampleDepthZone(u0: Double, u1: Double, yFrac0: Double, yFrac1: Double) -> Double? {
+                    func sampleZoneMeanMax(u0: Double, u1: Double, yFrac0: Double, yFrac1: Double) -> Double? {
                         let cu0 = max(0.0, min(1.0, u0))
                         let cu1 = max(0.0, min(1.0, u1))
                         guard cu1 - cu0 >= 0.04 else { return nil }
@@ -6348,6 +6350,37 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                         let ix1 = max(ix0 + 1, min(dw, Int(cu1 * Double(dw))))
                         let iy0 = max(0, min(dh - 1, Int(yFrac0 * Double(dh))))
                         let iy1 = max(iy0 + 1, min(dh, Int(yFrac1 * Double(dh))))
+                        var sum = 0.0
+                        var maxV = 0.0
+                        var cnt = 0
+                        var y = iy0
+                        while y < iy1 {
+                            let row = y * sH
+                            var x = ix0
+                            while x < ix1 {
+                                let raw = Double(dPtr[row + x * sW])
+                                let c = raw.isFinite ? max(0.0, min(1.0, raw)) : 0.0
+                                sum += c
+                                if c > maxV { maxV = c }
+                                cnt &+= 1
+                                x &+= 2
+                            }
+                            y &+= 2
+                        }
+                        guard cnt >= 4 else { return nil }
+                        let effDisp = 0.72 * (sum / Double(cnt)) + 0.28 * maxV
+                        return max(0.0, min(1.0, 1.0 - effDisp))
+                    }
+                    // Exact match to `computeUpperHoodDepthClearance`: y in [30%..55%], 85th percentile disparity!
+                    @inline(__always)
+                    func sampleUpperHoodP85(u0: Double, u1: Double) -> Double? {
+                        let cu0 = max(0.0, min(1.0, u0))
+                        let cu1 = max(0.0, min(1.0, u1))
+                        guard cu1 - cu0 >= 0.04 else { return nil }
+                        let ix0 = max(0, min(dw - 1, Int(cu0 * Double(dw))))
+                        let ix1 = max(ix0 + 1, min(dw, Int(cu1 * Double(dw))))
+                        let iy0 = max(0, min(dh - 1, Int(0.30 * Double(dh))))
+                        let iy1 = max(iy0 + 1, min(dh, Int(0.55 * Double(dh))))
                         var hist = [Int](repeating: 0, count: 256)
                         var cnt = 0
                         var y = iy0
@@ -6375,10 +6408,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                         return 0.5
                     }
                     let uN = noseNormX
-                    let cL = sampleDepthZone(u0: uN - 0.45, u1: uN - 0.17, yFrac0: 0.35, yFrac1: 0.80)
-                    let cC = sampleDepthZone(u0: uN - 0.17, u1: uN + 0.17, yFrac0: 0.35, yFrac1: 0.80)
-                    let cR = sampleDepthZone(u0: uN + 0.17, u1: uN + 0.45, yFrac0: 0.35, yFrac1: 0.80)
-                    let uC = sampleDepthZone(u0: uN - 0.17, u1: uN + 0.17, yFrac0: 0.30, yFrac1: 0.55)
+                    let cL = sampleZoneMeanMax(u0: uN - 0.36, u1: uN - 0.12, yFrac0: 0.46, yFrac1: 0.76)
+                    let cC = sampleZoneMeanMax(u0: uN - 0.12, u1: uN + 0.12, yFrac0: 0.46, yFrac1: 0.76)
+                    let cR = sampleZoneMeanMax(u0: uN + 0.12, u1: uN + 0.36, yFrac0: 0.46, yFrac1: 0.76)
+                    let uC = sampleUpperHoodP85(u0: uN - 0.12, u1: uN + 0.12)
                     carClearLCR = [cL ?? 0.5, cC ?? 0.5, cR ?? 0.5]
                     carUpperC = uC ?? 0.5
                 }
