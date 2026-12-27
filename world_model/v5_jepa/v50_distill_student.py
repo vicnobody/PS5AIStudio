@@ -513,8 +513,8 @@ def save_debug_visual_panel(
         return ""
     rows = []
     for i in range(n):
-        real_u8 = (img_144[i].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy() * 255.0).astype(np.uint8)
-        dec_u8 = (dbg_rgb[i].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy() * 255.0).astype(np.uint8)
+        real_u8 = (img_144[i].detach().float().cpu().clamp(0, 1).permute(1, 2, 0).numpy() * 255.0).astype(np.uint8)
+        dec_u8 = (dbg_rgb[i].detach().float().cpu().clamp(0, 1).permute(1, 2, 0).numpy() * 255.0).astype(np.uint8)
         # Quick 3-channel PCA/projection visualization of z_jepa [64, 18, 32]
         zf = z_jepa[i].detach().cpu().float().numpy()  # [64, 18, 32]
         flat = zf.reshape(WM_CH, -1).T  # [576, 64]
@@ -841,6 +841,17 @@ def run_self_test(arch_preset: str = DEFAULT_V50_PRESET) -> Dict[str, Any]:
         )
         assert geo_grad > 0.0, "geo_neck received zero depth supervision gradient!"
         assert r2["history"][-1]["val"]["depth_mae"] is not None and math.isfinite(r2["history"][-1]["val"]["depth_mae"])
+
+        # Verify BF16 visual panel safety (exact L4 autocast dtype!)
+        bf16_png = os.path.join(tmp, "bf16_panel_check.png")
+        save_debug_visual_panel(
+            bf16_png,
+            torch.rand(2, 3, SEM_H, SEM_W, dtype=torch.bfloat16),
+            torch.rand(2, 3, SEM_H, SEM_W, dtype=torch.bfloat16),
+            torch.randn(2, WM_CH, WM_H, WM_W, dtype=torch.bfloat16),
+            max_rows=2,
+        )
+        assert os.path.isfile(bf16_png) and os.path.getsize(bf16_png) > 500
 
         # Verify all saved weights finite
         ck = torch.load(r2["best_ckpt"], map_location="cpu", weights_only=False)

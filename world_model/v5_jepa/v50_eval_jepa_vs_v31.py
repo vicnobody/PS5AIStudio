@@ -589,11 +589,11 @@ def evaluate_v50_vs_v31(
 
             gt_144 = cv2.resize(rgb_u8, (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
             # Primary apples-to-apples Matched Stop-Grad Debug Pixel Decoders
-            rec31_sg = o31["matched_sg_recon"][0].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
-            rec50_sg = o50["matched_sg_recon"][0].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
+            rec31_sg = o31["matched_sg_recon"][0].detach().float().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
+            rec50_sg = o50["matched_sg_recon"][0].detach().float().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
             # Reference Native V31 SharedDecoder & Full-12Ep V50 Stop-Grad Decoder
-            rec31_nat = o31["recon"][0].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
-            rec50_full = o50["debug_recon_rgb"][0].detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
+            rec31_nat = o31["recon"][0].detach().float().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
+            rec50_full = o50["debug_recon_rgb"][0].detach().float().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
 
             p31, s31, l1_31 = _compute_psnr_snr(rec31_sg, gt_144)
             ss31 = _compute_ssim_np(rec31_sg, gt_144)
@@ -611,8 +611,8 @@ def evaluate_v50_vs_v31(
             all_v31_nat_psnr.append(p31_nat); all_v31_nat_ssim.append(ss31_nat); all_v31_nat_l1.append(l1_31_nat)
             all_v50_full_psnr.append(p50_full); all_v50_full_ssim.append(ss50_full); all_v50_full_l1.append(l1_50_full)
 
-            dep31 = o31["depth"][0, 0].detach().cpu().clamp(0, 1).numpy()
-            dep50 = o50["depth"][0, 0].detach().cpu().clamp(0, 1).numpy()
+            dep31 = o31["depth"][0, 0].detach().float().cpu().clamp(0, 1).numpy()
+            dep50 = o50["depth"][0, 0].detach().float().cpu().clamp(0, 1).numpy()
             d31_str = "no-gt"
             d50_str = "no-gt"
             if sh.dep_mm is not None:
@@ -664,7 +664,7 @@ def evaluate_v50_vs_v31(
             t4 = _annotate_tile(_depth_to_inferno_rgb(dep31, IMG_W, IMG_H), f"V31 Depth ({d31_str})")
             t5 = _annotate_tile(_depth_to_inferno_rgb(dep50, IMG_W, IMG_H), f"V50 SG-Depth ({d50_str})", color=(130, 255, 180))
             t6 = _annotate_tile(
-                _latent_to_pca_rgb(o50["z_jepa"][0].detach().cpu().numpy(), IMG_W, IMG_H),
+                _latent_to_pca_rgb(o50["z_jepa"][0].detach().float().cpu().numpy(), IMG_W, IMG_H),
                 f"V50 z_jepa PCA | occC={c50_occ:.3f} vs {c31_occ:.3f}",
                 color=(150, 220, 255),
             )
