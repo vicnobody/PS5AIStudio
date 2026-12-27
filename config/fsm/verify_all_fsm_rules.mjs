@@ -20919,7 +20919,8 @@ test("Pit Stop 189 (#1299 v162-pit189 — 2/4 `qteCls===1` / `撬開` On-Foot Do
     lockpick: { waitRingTimeoutSec: 0.15, timeoutSec: 0.4 },
   });
   let stRes = null;
-  for (let i = 0; i < 120; i++) {
+  let probeTicks = 0;
+  for (let i = 0; i < 200; i++) {
     const r = hSt.tick(makeObs({
       dt: 0.05, s1: "on_foot", qteCls: 1, minimapGpsConf: 0.0,
       minimapDiff: 14.0, rawFrameDiff: 8.0, motionEma: 18.0, motion: 18.0, flowMagMean: 0.025,
@@ -20929,8 +20930,10 @@ test("Pit Stop 189 (#1299 v162-pit189 — 2/4 `qteCls===1` / `撬開` On-Foot Do
     }));
     if (r.done) { stRes = r.result; break; }
     assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (String(r.action.tag || "").includes("seated_vehicle_probe")) probeTicks++;
   }
   assert.equal(stRes && stRes.ok, false, `qteCls===1 on foot MUST NOT spoof seatedByDriveProbe, got ${JSON.stringify(stRes)}`);
+  assert.ok(probeTicks <= 1, `qteCls===1 must abort probe immediately (<=1 tick), got ${probeTicks}`);
 });
 
 test("Pit Stop 189 (#1299 v162-pit189 — 3/4 Fast On-Foot Sprint Ejection on `投降` (`0.25s`) & Missing Car (`1.0s`) in `evade_police_sf` (`E189 c04/c07`)): (a) pulled out on foot with `投降` OCR drops from `evade_police_drive` to `pos:evade_police_sprint` within `<= 0.35s` (instead of 2.5s -> Busted!), (b) missing car (`!egoCarVisible && cov<0.10`) without `投降` drops within `<= 1.1s`, (c) seated car (`egoCarVisible && cov=0.45`, `E72 c03`) STILL stays in `pos:evade_police_drive`!", () => {
