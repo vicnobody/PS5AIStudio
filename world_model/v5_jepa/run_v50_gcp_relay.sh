@@ -129,6 +129,14 @@ case "$CMD" in
         --out-dir \"\${V5_ABS}/out_v50\" \
         --arch-preset \"$ARCH_PRESET\" --epochs \"$EPOCHS\" --batch-size \"$DISTILL_BS\" --workers 6 \
         2>&1 | tee -a \"\$LOG_FILE\"
+      write_status \"benchmarking_v50_vs_v31_gate\" 0
+      python3 -u v5_jepa/v50_eval_jepa_vs_v31.py \
+        --base-shard \"\${HOME}/v3_work/v3_cache\" \
+        --extra-shard \"\${HOME}/v40_train_workspace/shards\" \
+        --v31-ckpt \"\${HOME}/v3_work/v31_checkpoints/vision_v31_best.pt\" \
+        --v50-ckpt \"\${V5_ABS}/out_v50/vision_v50_best.pt\" \
+        --out-dir \"\${V5_ABS}/out_v50/benchmark_v50_vs_v31\" \
+        2>&1 | tee -a \"\$LOG_FILE\"
     ' </dev/null >/dev/null 2>&1 & echo \"Launched V5.0 Relay PID=\$!\""
     ;;
   *)
