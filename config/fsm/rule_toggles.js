@@ -985,14 +985,24 @@
       ? clamp(1.0 - 0.34 * Math.min(Math.abs(xStar), 1.0), 0.55, 0.85)
       : (1.0 - 0.15 * Math.min(Math.abs(xStar), 1.0));
     let r2 = clamp(corridorCruiseR2 * depthSpeedFactor * turnFactor, 0.20, 1.0);
-    // v108-user-driving-polish (#941 Item 3 — Smooth Calmed Cruise Ceiling):
+    // v108-user-driving-polish (#941 Item 3) + v130-pit152 (#1087):
     // Under normal cruise (`corridorCruiseR2 <= 0.55`, preserving explicit UI overrides like `0.88`),
-    // enforce `r2 <= 0.44`, dropping to `r2 <= 0.34` when steering `|lx| > 0.22` or inside a tight city lane!
+    // cap base cruise at `0.44` (straight speed boost lifts wide-open straights smoothly `0.42 -> 0.72`),
+    // and drop to `r2 <= 0.34` when turning (`|lx| > 0.22`) or inside a genuinely tight lane (NOT starving
+    // wide sunlit boulevards where Stage-5 Metal `laneConf >= 0.45 && roadFrac >= 0.22 && uC >= 0.72` is clear!).
     if (corridorCruiseR2 <= 0.55) {
       r2 = Math.min(r2, 0.44);
+      const laneWideChk = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
+      const metalBoulevardClear = Boolean(
+        laneWideChk &&
+        (Number(laneWideChk.laneConf) || 0) >= 0.45 &&
+        (Number(laneWideChk.onSidewalkRisk) || 0) < 0.25 &&
+        Number.isFinite(roadFracVal) && roadFracVal >= 0.22 &&
+        uC >= 0.72 && Math.min(uL, uR) >= 0.50
+      );
       const tightCityLaneNow = Boolean(
-        (hasRoad9 && centerRoadAvg < 0.55) ||
-        (hasDepth9 && Math.min(D[2], D[6]) < 0.55)
+        (hasDepth9 && Math.min(D[2], D[6]) < 0.55) ||
+        (hasRoad9 && centerRoadAvg < 0.55 && !metalBoulevardClear)
       );
       if (Math.abs(lx) > 0.22 || tightCityLaneNow) {
         r2 = Math.min(r2, 0.34);
@@ -1040,21 +1050,29 @@
       minimapConf >= 0.45 && (
         turnAhead >= 0.40 ||
         Math.abs(farSteer) >= 0.45 ||
-        (rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.38)
+        (rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.38) ||
+        // v130-pit152 (#1087): Matched earlier pre-corner braking when cruising briskly (`egoSpeed >= 0.36`)!
+        (hasEgoField && egoSpeed >= 0.36 && (
+          turnAhead >= 0.32 ||
+          Math.abs(farSteer) >= 0.40 ||
+          (rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.34)
+        ))
       )
     );
-    if (hasEgoField && cornerTurnApproach && (feasibleApexTurn || turnAhead >= 0.40 || Math.abs(farSteer) >= 0.45)) {
+    if (hasEgoField && cornerTurnApproach && (feasibleApexTurn || turnAhead >= 0.32 || Math.abs(farSteer) >= 0.40)) {
       if (egoSpeed >= 0.34 && fastForPreTurnBrake) {
         const cornerUrgency = clamp(
           Math.max(
-            (turnAhead - 0.35) / 0.55,
-            (Math.abs(farSteer) - 0.40) / 0.55,
-            ((rawMinimapSteer !== null ? Math.abs(rawMinimapSteer) : 0.0) - 0.34) / 0.55
+            (turnAhead - 0.30) / 0.55,
+            (Math.abs(farSteer) - 0.38) / 0.55,
+            ((rawMinimapSteer !== null ? Math.abs(rawMinimapSteer) : 0.0) - 0.32) / 0.55
           ),
           0.0,
           1.0
         );
-        const trailBrakeL2 = clamp(0.28 + 0.15 * cornerUrgency + Math.max(0.0, egoSpeed - 0.34) * 0.65, 0.28, 0.55);
+        const trailBrakeL2 = egoSpeed >= 0.36
+          ? clamp(0.35 + 0.15 * cornerUrgency + Math.max(0.0, egoSpeed - 0.36) * 0.75, 0.35, 0.62)
+          : clamp(0.28 + 0.15 * cornerUrgency, 0.28, 0.45);
         r2 = 0.0;
         l2 = Math.max(l2, trailBrakeL2);
       } else if (egoSpeed >= 0.25 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.38 && feasibleApexTurn) {
@@ -1387,7 +1405,198 @@
     const absNear = (Number(minimapConfVal) || 0.0) >= 0.45 ? Math.abs(Number(nearSteerVal) || 0.0) : 0.0;
     if (absLx < 0.28 && absNear < 0.35) return 1.0;
     const turnMag = Math.max(absLx, absNear);
-    return clamp(0.54 - 0.52 * turnMag, 0.22, 0.48);
+    return clamp(0.54 - 0.52 * turnMag, 0.22, 0.46);
+  }
+
+  /**
+   * v130-pit152 (#1087 Direct User Observation — Open-Road Straight Speed Boost):
+   * Smoothly ramps straight-line cruise `r2` from `0.42 -> 0.72` (slew-limited `+0.45/s` after brief `0.12s` settle
+   * so zero wheelspin snap!) ONLY when ALL safety gates are green:
+   *   - Clear open road ahead (`uC >= 0.68`, `min(uL, uR) >= 0.50`, `centerRoad >= 0.35 || openRoadRollingProven`)
+   *   - Straight alignment (`|lx| < 0.16`, `|navSteer| < 0.18`, `turnAhead < 0.25`, `|farSteer| < 0.28`)
+   *   - No close lead vehicle / obstacle (`closingRateC < 0.04`, `riskProb < 0.25`, `!leadCarClose`, `centerVehProx < 0.35`)
+   *   - Stable heading (`|flowYawRate| < 0.22`)
+   *   - NOT approaching Pay 'n' Spray (`!destInMinimap && destDistNorm > 0.25`)
+   * Drops INSTANTLY (`0` lag!) the millisecond any safety gate clears!
+   */
+  function createStraightSpeedBoostState() {
+    return { activeSec: 0.0, boostR2: 0.42, active: false };
+  }
+
+  function resetStraightSpeedBoostState(state) {
+    if (!state || typeof state !== "object") return;
+    state.activeSec = 0.0;
+    state.boostR2 = 0.42;
+    state.active = false;
+  }
+
+  function applyStraightSpeedBoost(state, obs, act, dt, opts) {
+    if (!state || typeof state !== "object" || !obs || !act) return false;
+    const o = opts && typeof opts === "object" ? opts : {};
+    const effDt = (Number.isFinite(Number(dt)) && Number(dt) > 1e-4) ? clamp(Number(dt), 0.005, 0.25) : (1 / 60);
+    const baseR2 = clamp(Number(act.r2) || 0.0, 0.0, 1.0);
+    const baseL2 = clamp(Number(act.l2) || 0.0, 0.0, 1.0);
+    const lxVal = Number(act.lx) || 0.0;
+    const uL = Number.isFinite(Number(o.uL)) ? Number(o.uL) : (Array.isArray(obs.upperHoodLCR) ? Number(obs.upperHoodLCR[0]) : 0.8);
+    const uC = Number.isFinite(Number(o.uC)) ? Number(o.uC) : (Array.isArray(obs.upperHoodLCR) ? Number(obs.upperHoodLCR[1]) : 0.8);
+    const uR = Number.isFinite(Number(o.uR)) ? Number(o.uR) : (Array.isArray(obs.upperHoodLCR) ? Number(obs.upperHoodLCR[2]) : 0.8);
+    const openRoadRollingProven = Boolean(o.openRoadRollingProven);
+    const corridorCruiseR2 = Number.isFinite(Number(o.corridorCruiseR2)) ? Number(o.corridorCruiseR2) : 0.44;
+    const targetMaxR2 = clamp(Number(o.maxBoostR2) || 0.72, 0.55, 0.76);
+    const slewPerSec = clamp(Number(o.slewPerSec) || 0.45, 0.20, 0.80);
+
+    // 1) Clear road ahead (and actually moving forward — NEVER speed-boost a dead-stopped/pinned car!)
+    const hasRoad9B = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9;
+    const centerRoadB = hasRoad9B
+      ? ((Number(obs.corridorRoad9[3]) || 0) + (Number(obs.corridorRoad9[4]) || 0) + (Number(obs.corridorRoad9[5]) || 0)) / 3.0
+      : (Number.isFinite(Number(obs.roadFrac)) ? Number(obs.roadFrac) : 0.50);
+    const hasDepth9B = Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9;
+    const centerDepthB = hasDepth9B ? (Number(obs.corridorDepth9[4]) || 0) : uC;
+    const pillarCenterB = Number(obs.pillarCenterProx) || 0.0;
+    const wingLRB = readLowerWingDepthLR(obs);
+    const minWingB = wingLRB ? Math.min(wingLRB[0], wingLRB[1]) : 1.0;
+    const laneB = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
+    const laneConfB = laneB ? (Number(laneB.laneConf) || 0.0) : 0.0;
+    const sidewalkRiskB = laneB ? (Number(laneB.onSidewalkRisk) || 0.0) : 0.0;
+    const roadFracB = (obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac))) ? Number(obs.roadFrac) : 0.0;
+    const metalAsphaltVerifiedB = Boolean(laneConfB >= 0.45 && sidewalkRiskB < 0.25 && (roadFracB >= 0.20 || !hasRoad9B));
+    const motionB = (obs.motion !== undefined && obs.motion !== null && Number.isFinite(Number(obs.motion))) ? Number(obs.motion) : 5.0;
+    const egoSpdB = (obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed))) ? Number(obs.egoSpeed) : 0.30;
+    const movingGateB = Boolean(motionB >= 1.8 || egoSpdB >= 0.20 || openRoadRollingProven);
+    const roadClearGate = Boolean(
+      movingGateB &&
+      uC >= 0.68 &&
+      Math.min(uL, uR) >= 0.50 &&
+      centerDepthB >= 0.65 &&
+      (centerRoadB >= 0.35 || openRoadRollingProven || metalAsphaltVerifiedB) &&
+      pillarCenterB < 0.45 &&
+      minWingB >= 0.28 &&
+      sidewalkRiskB < 0.25
+    );
+
+    // 2) Straight alignment (exact #1087 thresholds — does not let far-ahead 150m route.turnAheadDeg choke straight avenues!)
+    const gpsConfB = Number(obs.minimapGpsConf) || 0.0;
+    const hasGpsB = gpsConfB >= 0.45;
+    const navSteerB = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+      ? Math.abs(Number(obs.minimapNavSteer)) : 0.0;
+    const farSteerB = (obs.minimapFarSteer !== undefined && obs.minimapFarSteer !== null && Number.isFinite(Number(obs.minimapFarSteer)))
+      ? Math.abs(Number(obs.minimapFarSteer)) : 0.0;
+    const turnAheadB = (obs.minimapTurnAhead !== undefined && obs.minimapTurnAhead !== null && Number.isFinite(Number(obs.minimapTurnAhead)))
+      ? Number(obs.minimapTurnAhead) : 0.0;
+    const routeB = (obs.route && typeof obs.route === "object") ? obs.route : null;
+    const straightAlignGate = Boolean(
+      Math.abs(lxVal) < 0.16 &&
+      !Boolean(obs.gpsUturnNeeded) &&
+      (!hasGpsB || navSteerB < 0.18) &&
+      turnAheadB < 0.25 &&
+      farSteerB < 0.28
+    );
+
+    // 3) No close lead vehicle / closing obstacle / risk / audio disturbance
+    const depthCloseB = (Array.isArray(obs.depthCue6) && Number(obs.depthCue6[4]) > 0) ? Number(obs.depthCue6[4]) : 0.0;
+    const closingCB = Math.max(Number(obs.closingRateC) || 0.0, depthCloseB);
+    const riskProbB = Number(obs.rawNeuralRiskProb) || 0.0;
+    const trafficB = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+    const leadB = (trafficB && trafficB.leadCar && typeof trafficB.leadCar === "object") ? trafficB.leadCar : null;
+    const leadCarCloseB = Boolean(
+      leadB && leadB.present === true &&
+      Math.abs(Number(leadB.cx) || 0.0) <= 0.52 &&
+      Number(leadB.dist !== undefined ? leadB.dist : 1.0) < 0.52
+    );
+    const centerVehProxB = (trafficB && Array.isArray(trafficB.vehProx9) && trafficB.vehProx9.length === 9)
+      ? Math.max(Number(trafficB.vehProx9[3]) || 0, Number(trafficB.vehProx9[4]) || 0, Number(trafficB.vehProx9[5]) || 0)
+      : 0.0;
+    const audioB = readAudioEvents(obs);
+    const audioCalmB = !audioB || (audioB.tireScreech < 0.45 && audioB.scrape < 0.40 && audioB.crashImpact < 0.40);
+    const noTrafficOrBrakeGate = Boolean(
+      baseL2 <= 0.05 &&
+      baseR2 >= 0.28 &&
+      closingCB < 0.04 &&
+      riskProbB < 0.40 &&
+      !leadCarCloseB &&
+      centerVehProxB < 0.35 &&
+      audioCalmB
+    );
+
+    // 4) Stable heading (Stage-5.6.7b visual gyro)
+    const rawYawB = (obs.flowYawRate !== undefined && obs.flowYawRate !== null && Number.isFinite(Number(obs.flowYawRate)))
+      ? Math.abs(Number(obs.flowYawRate)) : 0.0;
+    const filtYawB = (o.steerDynState && Number.isFinite(Number(o.steerDynState.filtYawRate)))
+      ? Math.abs(Number(o.steerDynState.filtYawRate)) : 0.0;
+    const stableHeadingGate = Boolean(rawYawB < 0.22 && filtYawB < 0.22);
+
+    // 5) NOT approaching Pay 'n' Spray
+    const destInMinimapB = Boolean(routeB && routeB.destInMinimap === true);
+    const hasDestDistB = Boolean(routeB && routeB.destDistNorm !== undefined && routeB.destDistNorm !== null && Number.isFinite(Number(routeB.destDistNorm)));
+    const destDistNormB = hasDestDistB ? Number(routeB.destDistNorm) : 1.0;
+    const notNearPayNSprayGate = Boolean(!destInMinimapB && destDistNormB > 0.25);
+
+    const allGreen = Boolean(
+      corridorCruiseR2 <= 0.55 &&
+      roadClearGate &&
+      straightAlignGate &&
+      noTrafficOrBrakeGate &&
+      stableHeadingGate &&
+      notNearPayNSprayGate
+    );
+    // Gentle lane-keep cruise hold: when ALL safety/danger gates remain green and only gentle lane-centering
+    // (`|lx| < 0.24`, `nav < 0.25`, `tA < 0.30`, `far < 0.32`) is active, smoothly hold/taper boosted throttle
+    // (`0.54` floor) instead of slamming back to 0.34 every time the car nudges ±0.17 to center in its lane!
+    const gentleLaneKeepHold = Boolean(
+      !allGreen &&
+      corridorCruiseR2 <= 0.55 &&
+      roadClearGate &&
+      noTrafficOrBrakeGate &&
+      stableHeadingGate &&
+      notNearPayNSprayGate &&
+      !Boolean(obs.gpsUturnNeeded) &&
+      Math.abs(lxVal) < 0.24 &&
+      (!hasGpsB || navSteerB < 0.25) &&
+      turnAheadB < 0.30 &&
+      farSteerB < 0.32
+    );
+
+    if (!allGreen && !gentleLaneKeepHold) {
+      state.activeSec = 0.0;
+      state.boostR2 = Math.min(baseR2 > 0 ? baseR2 : 0.42, 0.42);
+      state.active = false;
+      return false;
+    }
+
+    if (gentleLaneKeepHold) {
+      if (state.activeSec > 0.12 && state.boostR2 > 0.46) {
+        // Smooth taper down toward 0.56 during gentle lane-keep (no abrupt throttle chop!)
+        state.boostR2 = Math.max(Math.min(state.boostR2, 0.56), state.boostR2 - 0.50 * effDt);
+        act.r2 = Math.max(baseR2, state.boostR2);
+        act.l2 = 0.0;
+        state.active = true;
+        return true;
+      }
+      // Also allow gentle acceleration up to 0.56 on clear wide boulevards during mild lane-centering
+      state.activeSec += effDt * 0.65;
+      if (state.activeSec > 0.12) {
+        const startFloorG = Math.max(0.42, baseR2, state.boostR2);
+        state.boostR2 = clamp(startFloorG + (slewPerSec * 0.70) * effDt, 0.42, 0.56);
+        act.r2 = Math.max(baseR2, state.boostR2);
+        act.l2 = 0.0;
+        state.active = true;
+        return true;
+      }
+      return false;
+    }
+
+    state.activeSec += effDt;
+    if (state.activeSec <= 0.12) {
+      state.boostR2 = Math.max(0.42, baseR2);
+      state.active = false;
+      return false;
+    }
+    const startFloor = Math.max(0.42, baseR2, state.boostR2);
+    state.boostR2 = clamp(startFloor + slewPerSec * effDt, 0.42, targetMaxR2);
+    act.r2 = Math.max(baseR2, state.boostR2);
+    act.l2 = 0.0;
+    state.active = true;
+    return true;
   }
 
   /**
@@ -2918,6 +3127,9 @@
     applySteeringDynamics: applySteeringDynamics,
     ENABLE_VISUAL_GYRO_DAMP: ENABLE_VISUAL_GYRO_DAMP,
     computeCornerApexR2Cap: computeCornerApexR2Cap,
+    createStraightSpeedBoostState: createStraightSpeedBoostState,
+    resetStraightSpeedBoostState: resetStraightSpeedBoostState,
+    applyStraightSpeedBoost: applyStraightSpeedBoost,
     detectPayNSprayShopOcr: detectPayNSprayShopOcr,
     detectPassengerSeatOcr: detectPassengerSeatOcr,
     detectDamagedEngineOcr: detectDamagedEngineOcr,

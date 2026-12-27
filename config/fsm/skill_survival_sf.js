@@ -1356,28 +1356,34 @@
               lx = C.applyLowerWingCornerGuard(lx, wingLREv, p.maxSteer);
             }
           }
-          // v127-pit148 (#1069 Phase 1 Trail-Braking in evade_police_drive):
-          // Approaching a corner (`turnAhead >= 0.40 || |farSteer| >= 0.45 || |navSteer| >= 0.38`) at high speed
-          // (`egoSpeed >= 0.34`, `canBrakeForward(obs)`) -> cut `r2 = 0`, trail-brake `l2 in [0.28..0.55]` WHILE steering!
+          // v127-pit148 (#1069) + v130-pit152 (#1087) Phase 1 Earlier High-Speed Trail-Braking in evade_police_drive:
           const evadeCornerApproach = Boolean(
             gpsConfEv >= 0.45 && (
               turnAheadEv >= 0.40 ||
               (rawFarSteerEv !== null && Math.abs(rawFarSteerEv) >= 0.45) ||
-              (gpsSteerEv !== null && Math.abs(gpsSteerEv) >= 0.38)
+              (gpsSteerEv !== null && Math.abs(gpsSteerEv) >= 0.38) ||
+              (hasEgoFieldEv && egoSpeed >= 0.36 && (
+                turnAheadEv >= 0.32 ||
+                (rawFarSteerEv !== null && Math.abs(rawFarSteerEv) >= 0.40) ||
+                (gpsSteerEv !== null && Math.abs(gpsSteerEv) >= 0.34)
+              ))
             )
           );
           if (evadeCornerApproach && hasEgoFieldEv && egoSpeed >= 0.34 && C && typeof C.canBrakeForward === "function" && C.canBrakeForward(obs) && evadeFwdBrakeCooldownSec <= 0) {
             const cornerUrgEv = clamp(
               Math.max(
-                (turnAheadEv - 0.35) / 0.55,
-                ((rawFarSteerEv !== null ? Math.abs(rawFarSteerEv) : 0.0) - 0.40) / 0.55,
-                ((gpsSteerEv !== null ? Math.abs(gpsSteerEv) : 0.0) - 0.34) / 0.55
+                (turnAheadEv - 0.30) / 0.55,
+                ((rawFarSteerEv !== null ? Math.abs(rawFarSteerEv) : 0.0) - 0.38) / 0.55,
+                ((gpsSteerEv !== null ? Math.abs(gpsSteerEv) : 0.0) - 0.32) / 0.55
               ),
               0.0,
               1.0
             );
             r2 = 0.0;
-            l2 = Math.max(l2, clamp(0.28 + 0.15 * cornerUrgEv + Math.max(0.0, egoSpeed - 0.34) * 0.65, 0.28, 0.55));
+            const evTrailL2 = egoSpeed >= 0.36
+              ? clamp(0.35 + 0.15 * cornerUrgEv + Math.max(0.0, egoSpeed - 0.36) * 0.75, 0.35, 0.62)
+              : clamp(0.28 + 0.15 * cornerUrgEv, 0.28, 0.45);
+            l2 = Math.max(l2, evTrailL2);
           }
           if (gpsAlignedActiveEv && Math.abs(gpsSteerEv) >= 0.42 && egoSpeed >= 0.36) {
             r2 = Math.min(r2, 0.52);

@@ -10144,7 +10144,7 @@ test("v62-stage5 (#735 Epoch 60 c06 276ft corner pole fix): evade_police_drive t
   assert.equal(rHot.flags.lastMaskedInputs.length, 0);
   assert.equal(rHot.action.tag, "pos:evade_police_drive");
   assert.equal(rHot.action.r2, 0.0, `v127-pit148 high-speed evade corner (tA=1.0, fSt=-1.0, ego=0.43>=0.34) must trail-brake r2=0, got r2=${rHot.action.r2}`);
-  assert.ok(rHot.action.l2 >= 0.28 && rHot.action.l2 <= 0.55 + 1e-6, `v127-pit148 high-speed evade corner must apply trail-brake l2 in [0.28..0.55], got l2=${rHot.action.l2}`);
+  assert.ok(rHot.action.l2 >= 0.28 && rHot.action.l2 <= 0.62 + 1e-6, `v130-pit152 high-speed evade corner must apply trail-brake l2 in [0.28..0.62], got l2=${rHot.action.l2}`);
 });
 
 test("Pit Stop 62 (#744 v63-pit62 Stage-5 leadCar in-lane filter): Side-parked cars (|cx|>0.38, e.g. cx=0.60, dist=0.16) NEVER trigger false ACC throttle cuts or close-range braking, while true in-lane leadCar (|cx|<=0.38) still brakes/ACC-matches cleanly", () => {
@@ -15951,6 +15951,140 @@ test("Pit Stop 151 (#1081 v129-pit151 — 4/4 Unparsed-Distance Row-0 Downtown S
   }
   assert.equal(crossR, false);
   assert.ok(resR && resR.abortVehicle === true && resR.ownCarProtected === true, `Red SUV on 0.20mi branch MUST abort immediately, got ${JSON.stringify(resR)}`);
+});
+
+test("Pit Stop 152 (#1087 v130-pit152 — 1/4 Open-Road Straight Speed Boost (0.42 -> 0.72 slew-limited @ +0.45/s)): wide-open sunlit & night straights ramp smoothly to r2=0.72 without wheelspin snap (0 K6 masks, 0% r2+l2)!", () => {
+  // (a) Sunlit straight avenue over 1.2s (12 ticks @ 0.10s)
+  const hSun = createHost({ matcher: () => 0.0 });
+  hSun.start("opt_a_toggle_shield", {
+    durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01,
+  });
+  const r2Seq = [];
+  for (let i = 0; i < 12; i++) {
+    const st = hSun.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.35 + i * 0.02, motion: 7.0, minimapDiff: 11.0,
+      minimapGpsConf: 0.90, minimapNavSteer: 0.02, minimapFarSteer: 0.05, minimapTurnAhead: 0.05, flowYawRate: 0.01,
+      upperHoodLCR: [0.84, 0.88, 0.84],
+      corridorDepth9: [0.80, 0.84, 0.86, 0.88, 0.90, 0.88, 0.86, 0.84, 0.80],
+      corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.90, 0.85, 0.75, 0.65, 0.50],
+      route: { active: true, turnAheadDeg: 5, destInMinimap: false, destDistNorm: 1.0 },
+    }));
+    if (st.done) break;
+    assert.equal(st.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(st.action.r2 > 0 && st.action.l2 > 0));
+    r2Seq.push(st.action.r2);
+  }
+  assert.ok(r2Seq[0] <= 0.45, `tick 0 must stay smooth <=0.45 (no instant snap!), got ${r2Seq[0]}`);
+  assert.ok(r2Seq[4] > 0.52 && r2Seq[4] < 0.66, `mid-ramp tick 4 must progress smoothly ~0.58, got ${r2Seq[4]}`);
+  assert.ok(r2Seq[r2Seq.length - 1] >= 0.71 && r2Seq[r2Seq.length - 1] <= 0.76, `sustained open straight must reach ~0.72, got ${r2Seq[r2Seq.length - 1]}`);
+  for (let i = 1; i < r2Seq.length; i++) {
+    assert.ok(r2Seq[i] - r2Seq[i - 1] <= 0.055, `slew limit +0.45/s (=0.045 per 0.1s) must prevent wheelspin snap! delta=${r2Seq[i] - r2Seq[i - 1]}`);
+  }
+
+  // (b) Dark night open avenue (`corridorRoad9[4]=0`, `openRoadRollingProven=true` via `minimapDiff=5.5, flow=0.018`): ALSO ramps cleanly to >=0.65!
+  const hNight = createHost({ matcher: () => 0.0 });
+  hNight.start("opt_a_toggle_shield", {
+    durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01,
+  });
+  let nightPeak = 0;
+  for (let i = 0; i < 12; i++) {
+    const st = hNight.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, motion: 5.0, minimapDiff: 5.5, flowMagMean: 0.018,
+      minimapGpsConf: 0.90, minimapNavSteer: 0.0, minimapFarSteer: 0.0, minimapTurnAhead: 0.0, flowYawRate: 0.0,
+      upperHoodLCR: [0.80, 0.86, 0.80],
+      corridorDepth9: [0.78, 0.80, 0.82, 0.84, 0.86, 0.84, 0.82, 0.80, 0.78],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      route: { active: true, turnAheadDeg: 0, destInMinimap: false, destDistNorm: 1.0 },
+    }));
+    if (st.done) break;
+    nightPeak = Math.max(nightPeak, st.action.r2);
+  }
+  assert.ok(nightPeak >= 0.65, `night openRoadRollingProven straight must ramp cleanly >=0.65, got ${nightPeak}`);
+});
+
+test("Pit Stop 152 (#1087 v130-pit152 — 2/4 Instant Zero-Lag Boost Drop-Off on All 5 Safety Gates): steering |lx|>=0.16, upcoming turnAhead>=0.25, close leadCar/closingRateC>=0.04, unstable |flowYawRate|>=0.22, or destInMinimap IMMEDIATELY drops r2 back to safe level!", () => {
+  const mkOpen = (ov) => makeObs(Object.assign({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.40, motion: 7.5, minimapDiff: 11.0,
+    minimapGpsConf: 0.90, minimapNavSteer: 0.0, minimapFarSteer: 0.0, minimapTurnAhead: 0.0, flowYawRate: 0.0,
+    upperHoodLCR: [0.84, 0.88, 0.84],
+    corridorDepth9: [0.80, 0.84, 0.86, 0.88, 0.90, 0.88, 0.86, 0.84, 0.80],
+    corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.90, 0.85, 0.75, 0.65, 0.50],
+    route: { active: true, turnAheadDeg: 0, destInMinimap: false, destDistNorm: 1.0 },
+  }, ov));
+
+  const gateCases = [
+    ["turnAhead=0.30", { minimapTurnAhead: 0.30 }, 0.45],
+    ["farSteer=0.35", { minimapFarSteer: 0.35 }, 0.45],
+    ["closingRateC=0.06", { closingRateC: 0.06 }, 0.45],
+    ["leadCar dist=0.45", { traffic: { leadCar: { present: true, cx: 0.05, width: 0.25, dist: 0.45, closingRate: 0.05 }, openLaneMask: [false, false, false] } }, 0.45],
+    ["flowYawRate=0.28", { flowYawRate: 0.28 }, 0.45],
+    ["destInMinimap=true", { route: { active: true, turnAheadDeg: 0, destInMinimap: true, destDistNorm: 0.60, destBearing: 0.0 } }, 0.38],
+  ];
+  for (const [label, ov, maxAllowedR2] of gateCases) {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+    for (let i = 0; i < 10; i++) h.tick(mkOpen({}));
+    const dropped = h.tick(mkOpen(ov));
+    assert.ok(dropped.action.r2 <= maxAllowedR2 + 1e-6, `gate '${label}' MUST immediately drop r2 <= ${maxAllowedR2}, got ${dropped.action.r2}`);
+  }
+});
+
+test("Pit Stop 152 (#1087 v130-pit152 — 3/4 Matched Earlier Pre-Corner Braking & Stronger Speed Scaling): at egoSpeed=0.50 with earlier turnAhead=0.34 (>=0.32), BOTH corridor_sf_drive & evade_police_drive cut r2=0 and scale l2 in [0.35..0.62] while steering (0 K6 masks, 0% r2+l2)!", () => {
+  // (a) corridor_sf_drive at egoSpeed=0.50, turnAhead=0.34 (previously missed 0.40 threshold!)
+  const hC = createHost({ matcher: () => 0.0 });
+  hC.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rC = hC.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.50, motion: 10.0, minimapDiff: 15.0,
+    minimapGpsConf: 0.92, minimapNavSteer: 0.35, minimapNearSteer: 0.30, minimapFarSteer: 0.42, minimapTurnAhead: 0.34,
+    upperHoodLCR: [0.84, 0.86, 0.84],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.86, 0.86, 0.84, 0.82, 0.80, 0.78],
+    corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.85, 0.85, 0.80, 0.70, 0.55],
+  }));
+  assert.equal(rC.flags.lastMaskedInputs.length, 0);
+  assert.equal(rC.action.r2, 0.0, "earlier high-speed pre-corner brake must cut r2=0");
+  assert.ok(rC.action.l2 >= 0.35 && rC.action.l2 <= 0.62 + 1e-6, `scaled high-speed l2 must be in [0.35..0.62], got ${rC.action.l2}`);
+  assert.ok(rC.action.lx > 0.10, `must steer simultaneously during earlier trail-brake, got lx=${rC.action.lx}`);
+
+  // (b) evade_police_drive at egoSpeed=0.52, turnAhead=0.34 -> also brakes cleanly r2=0, l2 in [0.35..0.62]!
+  const hE = createHost({ matcher: () => 0.0 });
+  hE.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: true });
+  const rE = hE.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+    engineRunning: true, egoSpeed: 0.52, motion: 10.5, minimapDiff: 16.0,
+    minimapGpsConf: 0.92, minimapNavSteer: -0.35, minimapNearSteer: -0.30, minimapFarSteer: -0.44, minimapTurnAhead: 0.34,
+    upperHoodLCR: [0.84, 0.86, 0.84],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.86, 0.86, 0.84, 0.82, 0.80, 0.78],
+    corridorRoad9:  [0.55, 0.70, 0.80, 0.85, 0.85, 0.85, 0.75, 0.65, 0.50],
+  }));
+  assert.equal(rE.flags.lastMaskedInputs.length, 0);
+  assert.equal(rE.action.r2, 0.0);
+  assert.ok(rE.action.l2 >= 0.35 && rE.action.l2 <= 0.62 + 1e-6, `evade earlier high-speed l2 must be in [0.35..0.62], got ${rE.action.l2}`);
+});
+
+test("Pit Stop 152 (#1087 v130-pit152 — 4/4 High-Speed Straight Stability with Stage-5.6.7b Visual Gyro): 60Hz straight boost at egoSpeed=0.55 with mild ±0.10 yaw perturbation stays smoothly slew-limited (<=2.6/s) with ZERO oscillation spikes (0 K6 masks, 0% r2+l2)!", () => {
+  const hSt = createHost({ matcher: () => 0.0 });
+  hSt.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const dt60 = 1 / 60;
+  let prevLx = null, maxJump = 0, peakR2 = 0;
+  for (let i = 0; i < 65; i++) {
+    const yawPert = 0.08 * Math.sin(i * 0.25);
+    const st = hSt.tick(makeObs({
+      dt: dt60, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.55, motion: 10.0, minimapDiff: 15.0,
+      minimapGpsConf: 0.90, minimapNavSteer: 0.0, minimapFarSteer: 0.0, minimapTurnAhead: 0.0, flowYawRate: yawPert,
+      upperHoodLCR: [0.85, 0.88, 0.85],
+      corridorDepth9: [0.82, 0.84, 0.86, 0.88, 0.90, 0.88, 0.86, 0.84, 0.82],
+      corridorRoad9:  [0.50, 0.65, 0.78, 0.86, 0.90, 0.86, 0.78, 0.65, 0.50],
+      route: { active: true, turnAheadDeg: 0, destInMinimap: false, destDistNorm: 1.0 },
+    }));
+    if (st.done) break;
+    assert.equal(st.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(st.action.r2 > 0 && st.action.l2 > 0));
+    peakR2 = Math.max(peakR2, st.action.r2);
+    if (prevLx !== null) maxJump = Math.max(maxJump, Math.abs(st.action.lx - prevLx));
+    prevLx = st.action.lx;
+  }
+  assert.ok(peakR2 >= 0.70, `high-speed 60Hz straight must reach boosted r2>=0.70, got ${peakR2}`);
+  assert.ok(maxJump <= (2.6 * dt60) + 1e-4, `60Hz high-speed straight steering MUST remain <=2.6/s, got maxJump=${maxJump.toFixed(4)}`);
 });
 
 // ---------------------------------------------------------------------------

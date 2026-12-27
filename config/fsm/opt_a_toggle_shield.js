@@ -416,6 +416,10 @@
     const steerDynState = (C && typeof C.createSteeringDynamicsState === "function")
       ? C.createSteeringDynamicsState()
       : null;
+    // Pit Stop 152 (#1087 v130-pit152 Open-Road Straight Speed Boost): Per-slice slew-limited straight throttle state!
+    const straightBoostState = (C && typeof C.createStraightSpeedBoostState === "function")
+      ? C.createStraightSpeedBoostState()
+      : null;
     let repeatStuckStreak = 0;
     let sinceLastStuckSec = 999;
     let healthyDriveSec = 0;
@@ -2626,8 +2630,24 @@
               }
             }
           }
+          // v130-pit152 (#1087 Direct User Observation — Fast Open-Road Straight Speed Boost 0.42 -> 0.72 @ +0.45/s):
+          if (straightBoostState && typeof C.applyStraightSpeedBoost === "function") {
+            C.applyStraightSpeedBoost(straightBoostState, obsForCorridor, act, dt, {
+              uL: uL,
+              uC: uC,
+              uR: uR,
+              openRoadRollingProven: openRoadRollingProven,
+              corridorCruiseR2: liveCfg.corridorParams.corridorCruiseR2,
+              steerDynState: steerDynState,
+              maxBoostR2: 0.72,
+              slewPerSec: 0.45,
+            });
+          }
           // Pit Stop 87 (#850 Stage-5.5.2 Early Approach Slowdown `193ft -> 123ft`, `destDistNorm <= 0.90`):
           if (liveDestInH && liveDestDistH <= 0.90) {
+            if (straightBoostState && typeof C.resetStraightSpeedBoostState === "function") {
+              C.resetStraightSpeedBoostState(straightBoostState);
+            }
             const hasMmEarlyH = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
             const mmEarlyH = hasMmEarlyH ? Number(obs.minimapDiff) : 0.0;
             if (hasMmEarlyH && mmEarlyH >= 10.5 && C.canBrakeForward(obs)) {
@@ -2667,6 +2687,18 @@
               if (postDynCap2 < 1.0) {
                 act.r2 = Math.min(Number(act.r2) || 0.0, postDynCap2);
               }
+            }
+            if (straightBoostState && typeof C.applyStraightSpeedBoost === "function") {
+              C.applyStraightSpeedBoost(straightBoostState, obsForCorridor, act, dt, {
+                uL: uL,
+                uC: uC,
+                uR: uR,
+                openRoadRollingProven: openRoadRollingProven,
+                corridorCruiseR2: liveCfg.corridorParams.corridorCruiseR2,
+                steerDynState: steerDynState,
+                maxBoostR2: 0.72,
+                slewPerSec: 0.45,
+              });
             }
             activeTag = makeTag("corridor_sf_drive", toggles, true);
             corridorTookOver = true;
@@ -4191,6 +4223,13 @@
         if (activeTag) {
           // Pit Stop 107 (#926) + Pit Stop 114 (#961 v110-pit114): Keep steering dynamics state continuous across
           // `corridor_sf_drive`, `final_garage_homing`, `proactive_depth_avoid`, and `gps_uturn_turn` — reset ONLY on reverses/other modes!
+          if (
+            straightBoostState &&
+            typeof C.resetStraightSpeedBoostState === "function" &&
+            activeTag.indexOf("corridor_sf_drive") < 0
+          ) {
+            C.resetStraightSpeedBoostState(straightBoostState);
+          }
           if (
             steerDynState &&
             typeof C.resetSteeringDynamics === "function" &&
