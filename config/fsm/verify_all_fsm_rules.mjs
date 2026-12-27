@@ -19896,6 +19896,204 @@ test("Pit Stop 182 (#1240 Nit — 3/3 Map-Card `unsellableVehicle: true` Heavy A
   assert.ok(walkTicks >= 90, `Map-Card unsellableVehicle:true abort MUST sustain ~9.5s (~95 ticks) walkaway, got ${walkTicks}`);
 });
 
+test("Pit Stop 183 (#1250 v156-pit183 — 1/5 1★ Blue Police-Siren Minimap Flash Immunity for `boat_minimap_abandon` (`E183 c06 f=1150..1403`)): (a) dry downtown sedan (`gps=1.0, rf=0.22, maxRoad9=0.65`) alternating `lc=0.0 <-> lc=0.60, wA=1, wL=1, wR=1, rA=0` NEVER triggers `boat_minimap_abandon` in EITHER `opt_a_toggle_shield` OR `evade_police_sf`, (b) real open-ocean yacht (`rf=0.01, maxRoad9=0, gps=0, lc=0.55, wA=0.80, wL=0.75, wR=0.75`) STILL abandons cleanly!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  // (a1) opt_a_toggle_shield under 1★ red/blue siren flash on dry road -> 0 boat bailouts!
+  h.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, disableSurvivalReflex: true });
+  let resDry = null;
+  for (let i = 0; i < 45; i++) {
+    const redPhase = i < 10;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapDiff: 14.0,
+      roadFrac: 0.22,
+      corridorRoad9: [0.3, 0.5, 0.65, 0.70, 0.72, 0.68, 0.55, 0.4, 0.2],
+      minimapGeo: redPhase
+        ? { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0 }
+        : { landConf: 0.65, waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0 },
+    }));
+    if (r.done) { resDry = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(!resDry || resDry.reason !== "boat_minimap_abandoned", `dry downtown sedan under 1★ blue siren flash MUST NOT boat-abandon, got ${JSON.stringify(resDry)}`);
+
+  // (a2) evade_police_sf under 1★ red/blue siren flash on dry road -> 0 boat bailouts!
+  h.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  let resEvDry = null;
+  for (let i = 0; i < 40; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 1, minimapGpsConf: 1.0, minimapDiff: 12.0,
+      roadFrac: 0.22,
+      corridorRoad9: [0.3, 0.5, 0.65, 0.70, 0.72, 0.68, 0.55, 0.4, 0.2],
+      minimapGeo: i < 5
+        ? { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0 }
+        : { landConf: 0.65, waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0 },
+    }));
+    if (r.done) { resEvDry = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(!resEvDry || resEvDry.reason !== "boat_minimap_abandoned", `evade_police on dry road under blue siren flash MUST NOT boat-abandon, got ${JSON.stringify(resEvDry)}`);
+
+  // (b) Real open-ocean yacht (`rf=0.01, r9=[0]*9, gps=0, lc=0.55, wA=0.80, wL=0.75, wR=0.75`) STILL abandons cleanly!
+  const hBoat = createHost({ matcher: () => 0.0 });
+  hBoat.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, disableSurvivalReflex: true });
+  let resBoat = null;
+  for (let i = 0; i < 48; i++) {
+    const r = hBoat.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, minimapDiff: 8.0,
+      roadFrac: 0.01,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.55, waterAhead: 0.80, waterLeft: 0.75, waterRight: 0.75, roadAhead: 0.0, landBearing: -0.6 },
+    }));
+    if (r.done) { resBoat = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resBoat && resBoat.reason === "boat_minimap_abandoned", `real open-ocean yacht MUST still boat-abandon cleanly, got ${JSON.stringify(resBoat)}`);
+});
+
+test("Pit Stop 183 (#1250 v156-pit183 — 2/5 1★ Blue Siren Flash Immunity for `pos:marina_pier_escape` (`E183 c06/c07 23.8s`) + Real Pier Preserved (`E174 c01`)): (a) dry cafe-alley alternating `lc=0 <-> wA=1, wL=1, wR=1, r9max=0.95` triggers `0` `marina_pier_escape` ticks, (b) genuine marina pier (`lc=0.60, wA=0.25, wL=0.30, wR=0.24, rA=0.0, maxR9=0.60`) STILL triggers `pos:marina_pier_escape`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  // (a) 1★ blue siren flash on dry cafe alley -> 0 marina_pier_escape!
+  h.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let falsePierTicks = 0;
+  for (let i = 0; i < 30; i++) {
+    const redF = (i % 8) < 3;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.25,
+      corridorRoad9: [0.5, 0.7, 0.9, 0.95, 0.95, 0.9, 0.7, 0.5, 0.3],
+      minimapGeo: redF
+        ? { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0 }
+        : { landConf: 0.50, waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:marina_pier_escape") falsePierTicks++;
+  }
+  assert.equal(falsePierTicks, 0, `1★ blue siren flash on dry cafe alley MUST emit 0 marina_pier_escape ticks, got ${falsePierTicks}`);
+
+  // (b) Genuine marina pier (`E174 c01`: `wSum=0.79, lc=0.60, rA=0.0`) -> STILL fires marina_pier_escape!
+  h.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let realPierTicks = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.05,
+      corridorRoad9: [0.0, 0.1, 0.3, 0.6, 0.6, 0.3, 0.1, 0.0, 0.0],
+      minimapGeo: { landConf: 0.60, waterAhead: 0.25, waterLeft: 0.30, waterRight: 0.24, roadAhead: 0.0, landBearing: -0.5 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:marina_pier_escape") realPierTicks++;
+  }
+  assert.ok(realPierTicks >= 5, `genuine marina pier MUST still fire pos:marina_pier_escape, got ${realPierTicks}`);
+});
+
+test("Pit Stop 183 (#1249/#1250 v156-pit183 — 3/5 Unsellable Commercial Cargo Van `威皮 勁速` / `威皮 瀾波` / `DTH=` Blacklist & Sellable Vapid Sedans Protected): (a) `威皮 勁速` & `威皮 瀾波` bail immediately via banner + Row-0 Map Card, (b) `DTH= 1.999.389.5836` & `R&J ASPHALT CO.` bail on tall van without false-bailing low sedan, (c) sellable `威皮 史塔尼爾` sedan is untouched!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const clsSpeedo = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["威皮", "勁速"],
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.72, egoVehicle: { egoHeightFrac: 0.38, egoTopY: 0.542, egoTallBoxy: false, egoOwnRedSuvRisk: false, egoRedFrac: 0 } },
+  });
+  assert.equal(clsSpeedo.unsellableCommercial, true, "威皮 勁速 banner must immediately bail");
+  assert.equal(clsSpeedo.heavyWorkPrompt, true);
+
+  const cardSpeedo = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "5 對威皮 勁速 沒有興趣", "能提供載具維修與重新噴漆"],
+  });
+  assert.equal(cardSpeedo.heavyUnsellableCard, true);
+  assert.equal(cardSpeedo.abortUnsellable, true);
+  assert.equal(cardSpeedo.noInterestBranch, false);
+
+  const clsDthTall = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["DTH=", "1.999.389.5836", "1.01 英里"],
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.72, egoVehicle: { egoHeightFrac: 0.50, egoTopY: 0.40, egoTallBoxy: true, egoOwnRedSuvRisk: false, egoRedFrac: 0 } },
+  });
+  assert.equal(clsDthTall.unsellableCommercial, true, "DTH= livery on tall van must bail");
+
+  const clsVapidSedan = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["威皮", "史塔尼爾"],
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.58, egoVehicle: { egoHeightFrac: 0.22, egoTopY: 0.542, egoTallBoxy: false, egoOwnRedSuvRisk: false, egoRedFrac: 0 } },
+  });
+  assert.equal(clsVapidSedan.unsellableCommercial, false, "sellable Vapid sedan must NEVER false-bail!");
+});
+
+test("Pit Stop 183 (#1250 v156-pit183 — 4/5 Rain/Overcast Pause Menu OCR Guard (`E183 c08 f=55..800`) + `c04` Highway Overpass Drag-Out Rescue): (a) `identifyVisibleMenuState` with top-level Pause Menu OCR `['VI','地圖','遊戲','商店']` returns `pause_menu` even when `viLogoSc=0` and `closeDrawerSc=0.72`, (b) after passing `0.14 mi` overpass (`destInMinimap` cleared 6s ago), being dragged out on foot (`s1=on_foot, gps=0, egoVis=false`) triggers `state_changed:in_combat, npcDragoutDetected: true` in `1.35s`!", () => {
+  // (a) Pause Menu OCR beats false closeDrawerSc when purple rain blur dims VI logo
+  const hMap = createHost({
+    matcher: (_roi, sig) => (sig && sig.id === "prompt_close_menu_circle" ? 0.74 : 0.0),
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+  });
+  const visPause = hMap.sandbox.identifyVisibleMenuState({
+    obs: makeObs({
+      s1: "menu",
+      v3LiveOCRSample: ["VI", "加地圖", "遊戲", "◎商店", "協助", "攝影工坊", "設定"],
+    }),
+    cv: { match: (_roi, sig) => (sig && sig.id === "prompt_close_menu_circle" ? 0.74 : 0.0) },
+  });
+  assert.equal(visPause.screen, "pause_menu", `Pause Menu OCR MUST override false closeDrawerSc -> pause_menu, got ${visPause.screen}`);
+
+  // (b) E183 c04 I-97 overpass drag-out after destInMinimap cleared 6s ago
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 15.0, causalVehicleLatch: true, exitOnStateChange: true, disableSurvivalReflex: true });
+  let dragRes = null;
+  for (let i = 0; i < 110; i++) {
+    const sawDest = i < 5;
+    const dragged = i >= 65; // 6.0s after destInMinimap cleared!
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: dragged ? "on_foot" : "in_vehicle",
+      engineRunning: !dragged,
+      minimapGpsConf: dragged ? 0.0 : 1.0,
+      minimapDiff: 12.0,
+      route: sawDest
+        ? { active: true, destInMinimap: true, destDistNorm: 0.45 }
+        : { active: !dragged, destInMinimap: false, destDistNorm: 1.0 },
+      traffic: dragged
+        ? { egoCarVisible: false, egoCarCoverage: 0.01 }
+        : { egoCarVisible: true, egoCarCoverage: 0.65, egoVehicle: { egoHeightFrac: 0.24, egoTopY: 0.542, egoTallBoxy: false } },
+      upperHoodLCR: [0.8, 0.8, 0.8],
+    }));
+    if (r.done) { dragRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(dragRes && dragRes.reason === "state_changed:in_combat" && dragRes.npcDragoutDetected === true, `c04 overpass drag-out MUST rescue into combat_escape_sprint in ~1.35s, got ${JSON.stringify(dragRes)}`);
+});
+
+test("Pit Stop 183 (#1248/#1250 Nit — 5/5 Riverside Embankment `waterAhead` Cancels `pos:guardrail_escape_detour` While Blue Siren Flash Saturation Does Not): real waterfront cliff (`lc=0.60, wA=0.50, wL=0.30, wR=0.20`) immediately cuts `guardrail_escape_detour`, while saturated 1★ blue flash (`wA=1.0, wL=1.0, wR=1.0`) does NOT!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 25.0, causalVehicleLatch: true, disableSurvivalReflex: true });
+  let detourTicks = 0;
+  let cutOnRealWater = false;
+  let survivedBlueFlash = false;
+  for (let i = 0; i < 200; i++) {
+    const blueFlashPhase = detourTicks >= 5 && detourTicks < 10;
+    const realWaterPhase = detourTicks >= 10;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapGpsConf: 1.0, minimapNavSteer: -0.20, minimapNearSteer: -0.20,
+      minimapDiff: 0.6, flowMagMean: 0.005, egoSpeed: 0.03, motion: 0.5, roadFrac: 0.18,
+      upperHoodLCR: [0.74, 0.76, 0.79],
+      corridorDepth9: [0.75, 0.80, 0.80, 0.78, 0.76, 0.78, 0.80, 0.80, 0.80],
+      corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.65, 0.55, 0.45],
+      minimapGeo: realWaterPhase
+        ? { landConf: 0.60, waterAhead: 0.50, waterLeft: 0.30, waterRight: 0.20, roadAhead: 0.0, landBearing: -0.8 }
+        : (blueFlashPhase
+          ? { landConf: 0.60, waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0 }
+          : { landConf: 0.85, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0 }),
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:guardrail_escape_detour") {
+      detourTicks++;
+      if (blueFlashPhase) survivedBlueFlash = true;
+    } else if (realWaterPhase) {
+      cutOnRealWater = true;
+      break;
+    }
+  }
+  assert.equal(survivedBlueFlash, true, "saturated 1★ blue flash MUST NOT cancel guardrail_escape_detour");
+  assert.equal(cutOnRealWater, true, "real riverside waterfront cliff MUST immediately cancel guardrail_escape_detour!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

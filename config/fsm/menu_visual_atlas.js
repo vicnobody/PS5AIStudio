@@ -402,7 +402,41 @@
 
     const hasViLogo = viLogoSc >= 0.54;
     const hasPauseGameForbidden = !hasViLogo && (saveForbiddenSc >= 0.80 && loadGameSc >= 0.75 && mapTopSc < 0.58);
-    const isPauseVisual = hasViLogo || hasPauseGameForbidden;
+    // v156-pit183 (#1250 E183 c08 f=55..800 rainy/purple-blur Pause Menu cure!):
+    // When rainy/siren purple blur behind the translucent `VI` logo drops `viLogoSc < 0.54`, live OCR still explicitly
+    // reads the top-level Pause Menu list (`遊戲` + `地圖`/`商店`/`設定`/`攝影工坊`, zero Map HUD/Card words!).
+    // Treat that as `isPauseVisual` so `navigate_menu_atlas` cleanly presses `cross` on `地圖` instead of looping 20s on Pause!
+    const ocrMenuArr = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample : [];
+    const ocrMenuCompact = ocrMenuArr.length > 0 ? ocrMenuArr.join(" ").replace(/\s+/g, "") : "";
+    const hasMapHudOrCardOcr = Boolean(
+      ocrMenuCompact && (
+        ocrMenuCompact.indexOf("重新置") >= 0 ||
+        ocrMenuCompact.indexOf("設定目的地") >= 0 ||
+        ocrMenuCompact.indexOf("給點顏色噴漆店") >= 0 ||
+        ocrMenuCompact.indexOf("載具") >= 0 ||
+        ocrMenuCompact.indexOf("出售價值") >= 0 ||
+        ocrMenuCompact.indexOf("沒有興趣") >= 0 ||
+        ocrMenuCompact.indexOf("關閉選單") >= 0 ||
+        ocrMenuCompact.indexOf("新增標記") >= 0
+      )
+    );
+    const hasPauseSubGameOcr = Boolean(
+      ocrMenuCompact && (ocrMenuCompact.indexOf("儲存遊戲") >= 0 || ocrMenuCompact.indexOf("載入遊戲") >= 0)
+    );
+    const hasPauseTopOcr = Boolean(
+      ocrMenuCompact &&
+      !hasMapHudOrCardOcr &&
+      !hasPauseSubGameOcr &&
+      (s1 === "menu" || s1 === "unknown") &&
+      ocrMenuCompact.indexOf("遊戲") >= 0 &&
+      (
+        ocrMenuCompact.indexOf("地圖") >= 0 ||
+        ocrMenuCompact.indexOf("商店") >= 0 ||
+        ocrMenuCompact.indexOf("設定") >= 0 ||
+        ocrMenuCompact.indexOf("攝影工坊") >= 0
+      )
+    );
+    const isPauseVisual = hasViLogo || hasPauseGameForbidden || hasPauseTopOcr;
     const isExpandedDrawer = !isPauseVisual && (
       (closeDrawerSc >= 0.66 && closeDrawerSc > exitMapSc + 0.06) ||
       (subHi.valid && mapTopSc < 0.60 && (setWpSc >= 0.56 || remWpSc >= 0.52))

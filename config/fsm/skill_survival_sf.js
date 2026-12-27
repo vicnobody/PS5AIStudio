@@ -760,6 +760,7 @@
     let evadeMmMoveSec = 0;
     let evadeMmCycles = 0;
     let evadeBoatMinimapGeoSec = 0;
+    let evadeZeroLandConfRecentSec = 0;
     // v146-pit173 (#1187 E173 c08->c09 41s High-Centered Planter Curb Trap -> 死亡):
     // Shared cross-call high-centered state across `opt_a_toggle_shield <-> evade_police_sf` on the SAME vehicle.
     // Fresh standalone calls / fresh cars (`!c.preserveHighCenteredState`) always start clean at `{0, 0, 0}`!
@@ -1647,14 +1648,38 @@
           };
         }
 
-        // Pit Stop 85 (#842 Fix 1 — Boat Rejection via minimapGeo inside evade_police_drive!):
+        // Pit Stop 85 (#842 Fix 1 — Boat Rejection via minimapGeo inside evade_police_drive!)
+        // + v156-pit183 (#1250): Guard against 1★ blue police-siren minimap flash saturation (`lc=0 <-> wA/wL/wR>=0.90`)
+        // and dry-road driving proof (`rf>=0.14 || maxRoad9>=0.35`) so wanted street sedans NEVER false-bail!
         const mgEvB = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
         const mgEvBConf = mgEvB ? Number(mgEvB.landConf) : 0;
-        const mgEvBWaterSum = mgEvB
-          ? ((Number(mgEvB.waterAhead) || 0) + (Number(mgEvB.waterLeft) || 0) + (Number(mgEvB.waterRight) || 0))
-          : 0;
+        const mgEvBWA = mgEvB ? (Number(mgEvB.waterAhead) || 0) : 0;
+        const mgEvBWL = mgEvB ? (Number(mgEvB.waterLeft) || 0) : 0;
+        const mgEvBWR = mgEvB ? (Number(mgEvB.waterRight) || 0) : 0;
+        const mgEvBWaterSum = mgEvBWA + mgEvBWL + mgEvBWR;
         const mgEvBRoadAhead = mgEvB ? (Number(mgEvB.roadAhead) || 0) : 1.0;
-        if (obs.s1 === "in_vehicle" && Number.isFinite(mgEvBConf) && mgEvBConf >= 0.30 && mgEvBWaterSum >= 1.35 && mgEvBRoadAhead <= 0.12) {
+        if (mgEvB && Number.isFinite(mgEvBConf) && mgEvBConf <= 0.01) {
+          evadeZeroLandConfRecentSec = 4.0;
+        } else if (evadeZeroLandConfRecentSec > 0) {
+          evadeZeroLandConfRecentSec = Math.max(0, evadeZeroLandConfRecentSec - dt);
+        }
+        let maxRoad9EvB = 0;
+        if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
+          for (let ri = 0; ri < 9; ri++) {
+            const rv = Number(obs.corridorRoad9[ri]) || 0;
+            if (rv > maxRoad9EvB) maxRoad9EvB = rv;
+          }
+        }
+        const hasRfEvB = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+        const rfEvB = hasRfEvB ? Number(obs.roadFrac) : 0.0;
+        const dryRoadDrivingEvB = Boolean((hasRfEvB && rfEvB >= 0.14) || maxRoad9EvB >= 0.35);
+        const blueSirenSatEvB = Boolean(mgEvBWA >= 0.95 && mgEvBWL >= 0.95 && mgEvBWR >= 0.90);
+        const sirenFlashBoatSpoofEv = Boolean(
+          evadeZeroLandConfRecentSec > 0 ||
+          dryRoadDrivingEvB ||
+          (blueSirenSatEvB && (!hasRfEvB || rfEvB >= 0.05))
+        );
+        if (!sirenFlashBoatSpoofEv && obs.s1 === "in_vehicle" && Number.isFinite(mgEvBConf) && mgEvBConf >= 0.30 && mgEvBWaterSum >= 1.35 && mgEvBRoadAhead <= 0.12) {
           evadeBoatMinimapGeoSec += dt;
           if (((evadeBoatMinimapGeoSec + 1e-6) >= 2.0 && (!hasMmEvPre || mmEvPre < 6.0)) || (evadeBoatMinimapGeoSec + 1e-6) >= 3.5) {
             evadeBoatMinimapGeoSec = 0;

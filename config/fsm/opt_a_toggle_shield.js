@@ -484,6 +484,7 @@
     let burnoutHighDiffGraceSec = 0;
     let boatOnWaterSec = 0;
     let boatMinimapGeoSec = 0;
+    let boatZeroLandConfRecentSec = 0;
     // Pit Stop 90 (#865/#867/#868 Direct User Iron Laws #1 & #2): Instant 0.5s in-seat own-Red-SUV & non-sedan bailout!
     // v134-pit159 (#1116 E159 c01 f=1253..1273): Track `confirmedLowSedanSec` so a passing GoPostal box van / truck
     // overlapping our confirmed low sedan (`isConfirmedNonRedSedan >= 1.5s`) NEVER triggers a false geometry-only bailout!
@@ -1674,9 +1675,16 @@
         } else {
           yankedInCombatSec = 0;
         }
+        // v156-pit183 (#1250 E183 c04 f=982..1140 I-97 overpass drag-out -> 死亡 cure!):
+        // Do NOT keep an 18s drag-out blindspot after passing an overpass above Pay 'n' Spray once `destInMinimap`
+        // has already cleared (`destInMinimap === false`)! Require live `destInMinimap === true && destDistNorm <= 0.65`
+        // OR very recent bay entry (`sinceDestInMinimapSec <= 4.0 && uC < 0.45`).
+        const uCDragNow = (Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 2 && Number.isFinite(Number(obs.upperHoodLCR[1])))
+          ? Number(obs.upperHoodLCR[1])
+          : 0.85;
         const nearPayNSprayDragGuard = Boolean(
-          sinceDestInMinimapSec <= 18.0 ||
-          (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true && Number(obs.route.destDistNorm) <= 0.65)
+          (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true && Number(obs.route.destDistNorm) <= 0.65) ||
+          (sinceDestInMinimapSec <= 4.0 && uCDragNow < 0.45)
         );
         const abruptNpcDragoutNow = Boolean(
           everInVehicle &&
@@ -2811,7 +2819,16 @@
       // corridor biased toward `guardrailEscapeSign` (suppressing `gps_uturn_turn`, `minimapNavSteer`, and side-edge
       // across-barrier `r9` pull!) until genuine center asphalt (`max(r9[3..5]) >= 0.45`) re-opens!
       if (guardrailEscapeLeftSec > 0) {
-        if (!inDrivingContext || isRealMenuNow || obs.s1 === "map" || obs.s1 === "in_water" || k3EngineOff || sinceDestInMinimapSec <= 12.0 || uC < 0.24) {
+        // v156-pit183 (#1248/#1250 nit): Cancel `guardrail_escape_detour` on real riverside waterfront cliff
+        // (`landConf >= 0.35 && waterAhead >= 0.35`) while staying immune to 1★ blue siren flash saturation (`wA>=0.95, wL>=0.95, wR>=0.90`)!
+        const mgGr = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+        const grRealWaterCliff = Boolean(
+          mgGr &&
+          Number(mgGr.landConf) >= 0.35 &&
+          Number(mgGr.waterAhead) >= 0.35 &&
+          !(Number(mgGr.waterAhead) >= 0.95 && Number(mgGr.waterLeft) >= 0.95 && Number(mgGr.waterRight) >= 0.90)
+        );
+        if (!inDrivingContext || isRealMenuNow || obs.s1 === "map" || obs.s1 === "in_water" || k3EngineOff || sinceDestInMinimapSec <= 12.0 || uC < 0.24 || grRealWaterCliff) {
           guardrailEscapeLeftSec = 0;
           guardrailClearAsphaltSec = 0;
         } else if (!activeTag) {
@@ -3909,15 +3926,41 @@
       // guard against police flash)!
       const mgBoat = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
       const mgBoatConf = mgBoat ? Number(mgBoat.landConf) : 0;
-      const mgBoatWaterSum = mgBoat
-        ? ((Number(mgBoat.waterAhead) || 0) + (Number(mgBoat.waterLeft) || 0) + (Number(mgBoat.waterRight) || 0))
-        : 0;
+      const mgBoatWA = mgBoat ? (Number(mgBoat.waterAhead) || 0) : 0;
+      const mgBoatWL = mgBoat ? (Number(mgBoat.waterLeft) || 0) : 0;
+      const mgBoatWR = mgBoat ? (Number(mgBoat.waterRight) || 0) : 0;
+      const mgBoatWaterSum = mgBoatWA + mgBoatWL + mgBoatWR;
       const mgBoatRoadAhead = mgBoat ? (Number(mgBoat.roadAhead) || 0) : 1.0;
+      // v156-pit183 (#1250 E183 c06 f=1150..1403 1★ Blue Police-Siren Flash Boat-Bailout Cure!):
+      // During 1★ red/blue siren minimap flashes, `landConf` alternates `0.00` (red) <-> `0.30..0.88` with saturated
+      // `wA=1.00, wL=1.00, wR=1.00` (blue) while driving a dry downtown sedan (`gps=1.0, rf=0.22, maxRoad9=0.65`)!
+      // Suppress `boat_minimap_abandon` on `wantedRetryNow`, `landConf<=0.01` within `4.0s`, land-driving proof
+      // (`gps>=0.45 && (rf>=0.14 || maxRoad9>=0.35)`), or saturated blue flash on dry asphalt!
+      if (mgBoat && Number.isFinite(mgBoatConf) && mgBoatConf <= 0.01) {
+        boatZeroLandConfRecentSec = 4.0;
+      } else if (boatZeroLandConfRecentSec > 0) {
+        boatZeroLandConfRecentSec = Math.max(0, boatZeroLandConfRecentSec - dt);
+      }
+      const hasRfBoat = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+      const rfBoat = hasRfBoat ? Number(obs.roadFrac) : 0.0;
+      const landDrivingProofBoat = Boolean(
+        (Number(obs.minimapGpsConf) || 0) >= 0.45 &&
+        ((hasRfBoat && rfBoat >= 0.14) || maxRoad9 >= 0.35)
+      );
+      const blueSirenSaturatedBoat = Boolean(mgBoatWA >= 0.95 && mgBoatWL >= 0.95 && mgBoatWR >= 0.90);
+      const sirenFlashSpoofBoat = Boolean(
+        wantedRetryNow ||
+        boatZeroLandConfRecentSec > 0 ||
+        landDrivingProofBoat ||
+        (blueSirenSaturatedBoat && ((hasRfBoat && rfBoat >= 0.10) || maxRoad9 >= 0.25))
+      );
       const hasMmBoat = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
       const mmBoat = hasMmBoat ? Number(obs.minimapDiff) : 0.0;
       const openOceanWaterValid = Boolean(
-        (Number.isFinite(mgBoatConf) && mgBoatConf >= 0.25) ||
-        (!wantedRetryNow && mgBoatWaterSum >= 2.10 && mgBoatRoadAhead <= 0.05)
+        !sirenFlashSpoofBoat && (
+          (Number.isFinite(mgBoatConf) && mgBoatConf >= 0.25) ||
+          (mgBoatWaterSum >= 2.10 && mgBoatRoadAhead <= 0.05)
+        )
       );
       const inBoatMinimapNow = Boolean(
         (obs.s1 === "in_vehicle" || (inDrivingContext && (Number(obs.minimapGpsConf) || 0) >= 0.20)) &&

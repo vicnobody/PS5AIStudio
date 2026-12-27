@@ -796,6 +796,9 @@
     let nadirFloorStareSec = 0.0;
     let nadirCameraCooldownSec = 0.0;
     let marinaPierSec = 0.0;
+    let sirenFlashPierSuppressSec = 0.0;
+    let prevPierZeroConf = false;
+    let prevPierAllWater = false;
     let marinaPierActive = false;
     // v134-pit159 (#1116 E159 c05 bayfront boardwalk walk-in when minimapGeo.landConf === 0!):
     let waterfrontVisualSec = 0.0;
@@ -1397,12 +1400,32 @@
         } else if (nightWaterFracNow < 0.08) {
           nightWaterEdgeSign = 0.0;
         }
+        // v156-pit183 (#1250 E183 c06/c07 23.8s dry cafe-alley 1★ blue siren flash `marina_pier_escape` cure!):
+        // Under 1★ red/blue police siren flash, `minimapGeo` alternates `landConf=0` <-> `wA>=0.90, wL>=0.90, wR>=0.90`
+        // (`97.5%` saturated blue flash while `maxRoad9=0.94..0.96`, impossible on real piers where `wSum_max=0.79`!).
+        const curPierZeroConf = Boolean(Number.isFinite(pConf) && pConf <= 0.01);
+        const curPierAllWater = Boolean(pWA >= 0.90 && pWL >= 0.90 && pWR >= 0.90);
+        if ((prevPierZeroConf && curPierAllWater) || (prevPierAllWater && curPierZeroConf)) {
+          sirenFlashPierSuppressSec = 4.0;
+        } else if (sirenFlashPierSuppressSec > 0) {
+          sirenFlashPierSuppressSec = Math.max(0.0, sirenFlashPierSuppressSec - dtProbe);
+        }
+        prevPierZeroConf = curPierZeroConf;
+        prevPierAllWater = curPierAllWater;
+        const hasRfPier = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+        const pureBlueFlashSatPier = Boolean(
+          pWA >= 0.95 && pWL >= 0.95 && pWR >= 0.90 &&
+          (corridor.maxRoad9 >= 0.65 || (hasRfPier && Number(obs.roadFrac) >= 0.20))
+        );
+        const sirenFlashPierVeto = Boolean(sirenFlashPierSuppressSec > 0 || pureBlueFlashSatPier);
         const onMarinaPierNow = Boolean(
-          (pConf >= 0.25 && pRoad < 0.08 && pWaterSum >= 0.45) ||
-          (pConf >= 0.45 && pWA >= 0.30 && pRoad <= 0.18 && pVehFrac < 0.10 && closeContactStreakSec < 0.04 && Number(obs.qteCls) !== 1)
+          !sirenFlashPierVeto && (
+            (pConf >= 0.25 && pRoad < 0.08 && pWaterSum >= 0.45) ||
+            (pConf >= 0.45 && pWA >= 0.30 && pRoad <= 0.18 && pVehFrac < 0.10 && closeContactStreakSec < 0.04 && Number(obs.qteCls) !== 1)
+          )
         );
         if (marinaPierActive) {
-          if (pRoad >= 0.20 || pConf < 0.25 || (pWaterSum < 0.15 && pWA < 0.15)) {
+          if (sirenFlashPierVeto || pRoad >= 0.20 || pConf < 0.25 || (pWaterSum < 0.15 && pWA < 0.15)) {
             marinaPierActive = false;
             marinaPierSec = 0.0;
           }
