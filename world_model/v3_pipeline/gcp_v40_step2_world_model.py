@@ -100,6 +100,7 @@ from models_v3 import (
     OBJ_MEM_SLOTS,
     OBJ_MEM_DIM,
     NAV_HINT_DIM,
+    MATRYOSHKA_DESC_CH,
     SharedLatentDecoderV3,
     VisionV3_ConvNeXtFemto,
     compute_continuous_rope,
@@ -117,6 +118,10 @@ from models_v33 import (
 from gcp_v3_step2_world_model import (
     BTN_IDX_SQUARE,
     BTN_IDX_TRIANGLE,
+    HALF_FOV_COS,
+    HFOV_RAD,
+    NMS_ANGLE_COS,
+    NMS_DEPTH_THR,
     bin_f1_np,
     build_ego_memory_slots,
     fit_temperature_1d,
@@ -709,6 +714,227 @@ class V40StratifiedBatchSampler(Sampler):
             yield batch
 
 
+def _empty_ego_memory_info() -> Dict[str, Any]:
+    return {
+        "obj_mem_slots": np.zeros((OBJ_MEM_SLOTS, OBJ_MEM_DIM), dtype=np.float32),
+        "obj_mem_mask": np.zeros((OBJ_MEM_SLOTS,), dtype=np.float32),
+        "mem_bearing_gt": np.array([0.0, 1.0], dtype=np.float32),
+        "mem_hit_gt": 0.0,
+        "mem_is_oof": 0.0,
+        "query_cls": -1,
+        "mask_znow_box": None,
+        "num_valid_slots": 0,
+    }
+
+
+def build_ego_memory_slots_fast_ram(
+    i: int,
+    ep_start_i: int,
+    ts_sec: np.ndarray,
+    yaw_cum: np.ndarray,
+    boxes_arr: np.ndarray,
+    student_u3: np.ndarray,
+    z_mm,
+    cam_pose: np.ndarray,
+    is_train: bool = True,
+    force_oof_curriculum: bool = False,
+    rng: Optional[np.random.Generator] = None,
+) -> Dict[str, Any]:
+    """
+    Zero-Disk-Depth 32-Slot Ego-Centric Object Memory Builder (100% faithful to V3 Tensor Contract):
+      - Eliminates 24x random seeks per sample into 26 GB `teacher_depth_144x256.f16` on `pd-standard`!
+      - Uses in-RAM `boxes_arr` (~50 MB) + in-RAM `student_u3` (VisionV31 L/C/R 3-band depth, ~4 MB)
+        + RAM-resident `z_wm` (25.1 GiB hot inside 31.4 GiB RAM page cache!).
+    """
+    if rng is None:
+        rng = np.random.default_rng()
+
+    t_now = float(ts_sec[i])
+    yaw_now = float(yaw_cum[i])
+    horizon_sec = 10.0
+
+    kf_rev = [i]
+    last_t = t_now
+    idx = i - 1
+    while idx >= ep_start_i and len(kf_rev) < 24:
+        tj = float(ts_sec[idx])
+        if t_now - tj > horizon_sec:
+            break
+        if last_t - tj >= 0.35:
+            kf_rev.append(idx)
+            last_t = tj
+        idx -= 1
+    keyframes = list(reversed(kf_rev))
+
+    active = []
+    for j in keyframes:
+        b_j = boxes_arr[j]
+        valid_rows = [
+            r for r in range(b_j.shape[0])
+            if b_j[r, 5] >= 0.35 and not (b_j[r, 0] < 0.24 and b_j[r, 1] > 0.72)
+        ]
+        if not valid_rows:
+            continue
+        age_sec = max(0.0, t_now - float(ts_sec[j]))
+        dpsi = yaw_now - float(yaw_cum[j])
+        u3_j = student_u3[j]
+        z_j = z_mm[j]
+        cp_j = float(cam_pose[j, 0])
+
+        for r in valid_rows[:3]:
+            cx, cy, bw, bh, cls_f, conf = (
+                float(b_j[r, 0]),
+                float(b_j[r, 1]),
+                float(b_j[r, 2]),
+                float(b_j[r, 3]),
+                float(b_j[r, 4]),
+                float(b_j[r, 5]),
+            )
+            cls_id = int(np.clip(round(cls_f), 0, NUM_DET_CLASSES - 1))
+            az_j = (cx - 0.5) * HFOV_RAD
+            az_now = az_j - dpsi
+            sin_az = math.sin(az_now)
+            cos_az = math.cos(az_now)
+            band = 0 if cx < 0.375 else (1 if cx < 0.625 else 2)
+            d_norm = float(np.clip(u3_j[band], 0.0, 1.0))
+            area_norm = float(np.clip(bw * bh, 0.0, 1.0))
+            gy = int(np.clip(cy * (WM_H - 1), 0, WM_H - 1))
+            gx = int(np.clip(cx * (WM_W - 1), 0, WM_W - 1))
+            desc16 = np.asarray(z_j[:MATRYOSHKA_DESC_CH, gy, gx], dtype=np.float32)
+
+            merged = False
+            for sl in active:
+                if sl["cls"] == cls_id:
+                    cos_diff = sin_az * sl["sin_az"] + cos_az * sl["cos_az"]
+                    if cos_diff >= NMS_ANGLE_COS and abs(d_norm - sl["depth"]) < NMS_DEPTH_THR:
+                        dt_upd = max(0.1, sl["age"] - age_sec)
+                        d_az = math.atan2(
+                            sin_az * sl["cos_az"] - cos_az * sl["sin_az"],
+                            max(-1.0, min(1.0, cos_diff)),
+                        )
+                        sl["rel_vx"] = float(np.clip(d_az / dt_upd, -1.0, 1.0))
+                        sl["rel_vy"] = float(np.clip((d_norm - sl["depth"]) / dt_upd, -1.0, 1.0))
+                        sl["sin_az"] = sin_az
+                        sl["cos_az"] = cos_az
+                        sl["depth"] = d_norm
+                        sl["area"] = area_norm
+                        sl["age"] = age_sec
+                        sl["conf"] = conf
+                        sl["pitch"] = cp_j
+                        sl["desc16"] = desc16
+                        sl["last_box"] = (cx, cy, bw, bh)
+                        sl["first_age"] = max(sl["first_age"], age_sec)
+                        merged = True
+                        break
+            if not merged:
+                active.append({
+                    "cls": cls_id,
+                    "sin_az": sin_az,
+                    "cos_az": cos_az,
+                    "depth": d_norm,
+                    "area": area_norm,
+                    "age": age_sec,
+                    "first_age": age_sec,
+                    "conf": conf,
+                    "rel_vx": 0.0,
+                    "rel_vy": 0.0,
+                    "pitch": cp_j,
+                    "desc16": desc16,
+                    "last_box": (cx, cy, bw, bh),
+                })
+                if len(active) > OBJ_MEM_SLOTS:
+                    active.pop(0)
+
+    mem_slots = np.zeros((OBJ_MEM_SLOTS, OBJ_MEM_DIM), dtype=np.float32)
+    mem_mask = np.zeros((OBJ_MEM_SLOTS,), dtype=np.float32)
+    mem_bearing_gt = np.array([0.0, 1.0], dtype=np.float32)
+    mem_hit_gt = 0.0
+    mem_is_oof = 0.0
+    query_cls = -1
+    mask_znow_box = None
+
+    if len(active) > 0:
+        do_negative = (is_train and not force_oof_curriculum and rng.random() < 0.25)
+        if do_negative:
+            present_classes = {sl["cls"] for sl in active}
+            absent_classes = [c for c in range(3) if c not in present_classes]
+            query_cls = int(absent_classes[int(rng.integers(0, len(absent_classes)))]) if absent_classes else 3
+            mem_hit_gt = 0.0
+        else:
+            do_oof_curr = force_oof_curriculum or (is_train and rng.random() < 0.50)
+            oof_2_8 = [sl for sl in active if (2.0 <= sl["age"] <= 8.0 and sl["cos_az"] < HALF_FOV_COS)]
+            oof_any = [sl for sl in active if (sl["age"] >= 0.8 and sl["cos_az"] < HALF_FOV_COS)]
+            old_2_8 = [sl for sl in active if (2.0 <= sl["age"] <= 8.0)]
+            old_any = [sl for sl in active if sl["age"] >= 1.0]
+
+            target_sl = None
+            if do_oof_curr:
+                if oof_2_8:
+                    target_sl = max(oof_2_8, key=lambda s: s["conf"] * (1.0 - 0.35 * min(1.0, s["age"] / 10.0)))
+                    mem_is_oof = 1.0
+                elif oof_any:
+                    target_sl = max(oof_any, key=lambda s: s["conf"] * (1.0 - 0.35 * min(1.0, s["age"] / 10.0)))
+                    mem_is_oof = 1.0
+                elif old_2_8:
+                    target_sl = max(old_2_8, key=lambda s: s["conf"] * (1.0 - 0.35 * min(1.0, s["age"] / 10.0)))
+                    mem_is_oof = 1.0 if target_sl["cos_az"] < HALF_FOV_COS else 0.0
+                    if is_train and target_sl["cos_az"] >= HALF_FOV_COS:
+                        mask_znow_box = target_sl["last_box"]
+                elif old_any:
+                    target_sl = max(old_any, key=lambda s: s["conf"] * (1.0 - 0.35 * min(1.0, s["age"] / 10.0)))
+                    mem_is_oof = 1.0 if target_sl["cos_az"] < HALF_FOV_COS else 0.0
+                    if is_train and target_sl["cos_az"] >= HALF_FOV_COS:
+                        mask_znow_box = target_sl["last_box"]
+
+            if target_sl is None:
+                target_sl = max(active, key=lambda s: s["conf"] * (1.0 - 0.35 * min(1.0, s["age"] / 10.0)))
+                mem_is_oof = 1.0 if target_sl["cos_az"] < HALF_FOV_COS else 0.0
+
+            query_cls = target_sl["cls"]
+            if do_oof_curr and target_sl["age"] >= 1.5:
+                active = [
+                    sl for sl in active
+                    if (sl is target_sl) or (sl["cls"] != query_cls) or (sl["age"] >= 1.5 and sl["cos_az"] < HALF_FOV_COS)
+                ]
+            matching = [sl for sl in active if sl["cls"] == query_cls]
+            if matching:
+                best_m = max(matching, key=lambda s: s["conf"] * (1.0 - 0.35 * min(1.0, s["age"] / 10.0)))
+                mem_bearing_gt = np.array([best_m["sin_az"], best_m["cos_az"]], dtype=np.float32)
+                norm_b = float(np.linalg.norm(mem_bearing_gt))
+                if norm_b > 1e-6:
+                    mem_bearing_gt /= norm_b
+                mem_hit_gt = 1.0
+                mem_is_oof = 1.0 if best_m["cos_az"] < HALF_FOV_COS else 0.0
+            else:
+                mem_hit_gt = 0.0
+
+    for k, sl in enumerate(active[:OBJ_MEM_SLOTS]):
+        mem_mask[k] = 1.0
+        mem_slots[k, sl["cls"]] = 1.0
+        mem_slots[k, 6] = sl["sin_az"]
+        mem_slots[k, 7] = sl["cos_az"]
+        mem_slots[k, 8] = sl["depth"]
+        mem_slots[k, 9] = sl["area"]
+        mem_slots[k, 10] = float(np.clip(sl["age"] / 10.0, 0.0, 1.0))
+        mem_slots[k, 11] = sl["conf"]
+        mem_slots[k, 12] = sl["rel_vx"]
+        mem_slots[k, 13] = sl["rel_vy"]
+        mem_slots[k, 14] = sl["pitch"]
+        mem_slots[k, 15] = 1.0 if (sl["cls"] == query_cls) else 0.0
+        mem_slots[k, 16:32] = sl["desc16"]
+
+    return {
+        "obj_mem_slots": mem_slots,
+        "obj_mem_mask": mem_mask,
+        "mem_bearing_gt": mem_bearing_gt,
+        "mem_hit_gt": mem_hit_gt,
+        "mem_is_oof": mem_is_oof,
+        "query_cls": query_cls,
+        "mask_znow_box": mask_znow_box,
+        "num_valid_slots": min(len(active), OBJ_MEM_SLOTS),
+    }
+
+
 class V40WorldModelDataset(Dataset):
     """
     Zero-copy Multi-Shard V4.0 Dataset providing:
@@ -726,16 +952,29 @@ class V40WorldModelDataset(Dataset):
         split: int = 0,
         z_noise_min: float = 0.02,
         z_noise_max: float = 0.04,
+        skip_rgb: Optional[bool] = None,
+        use_inram_depth_for_mem: bool = True,
     ):
         assert len(shard_descriptors) >= 1
         self.split = int(split)
         self.z_noise_min = float(z_noise_min)
         self.z_noise_max = float(z_noise_max)
         self.shard_descriptors = list(shard_descriptors)
+        # RAM-Resident I/O Optimization (`#1237`):
+        # - Training (`split == 0`) skips 158 GB `frames_288x512_rgb.u8` reads (GPU decodes 32.2 dB `z_gt` in <1.5 ms!),
+        #   keeping all 25.1 GiB `z_wm` + 2.3 GiB `dis_flow` hot inside 31.4 GiB RAM!
+        # - Validation (`split == 1`) & Gate E ALWAYS read real `frames_288x512_rgb.u8` ground-truth pixels!
+        self.skip_rgb: bool = (self.split == 0) if skip_rgb is None else bool(skip_rgb)
+        self.skip_ego_memory: bool = False
+        self.skip_future_dynamics: bool = False
+        self.active_phase: str = "A"
+        self.active_roll_k: int = MAX_TRAIN_ROLL_K
+        self.use_inram_depth_for_mem: bool = bool(use_inram_depth_for_mem)
 
         frames_list, z_list, dep_list, boxes_list = [], [], [], []
         rcx_list, hroad_list, flow_gt_list, flow_val_list = [], [], [], []
         u3_list, sp_gt_list, has_sp_list = [], [], []
+        self._evict_file_paths: List[str] = []
         metas: List[Tuple[Dict[str, Any], int]] = []
 
         for sd in shard_descriptors:
@@ -744,10 +983,15 @@ class V40WorldModelDataset(Dataset):
             n = int(meta["total_n"]) if "total_n" in meta else int(len(meta["ep_id"]))
             metas.append((meta, n))
 
-            frames_list.append(np.memmap(os.path.join(cdir, "frames_288x512_rgb.u8"), dtype=np.uint8, mode="r", shape=(n, IMG_H, IMG_W, 3)))
+            fr_p = os.path.join(cdir, "frames_288x512_rgb.u8")
+            dep_p = os.path.join(cdir, "teacher_depth_144x256.f16")
+            self._evict_file_paths.extend([fr_p, dep_p])
+            frames_list.append(np.memmap(fr_p, dtype=np.uint8, mode="r", shape=(n, IMG_H, IMG_W, 3)))
             z_list.append(np.memmap(sd["z_path"], dtype=np.float16, mode="r", shape=(n, WM_CH, WM_H, WM_W)))
-            dep_list.append(np.memmap(os.path.join(cdir, "teacher_depth_144x256.f16"), dtype=np.float16, mode="r", shape=(n, SEM_H, SEM_W)))
-            boxes_list.append(np.memmap(os.path.join(cdir, "teacher_obj_boxes_6x6.f32"), dtype=np.float32, mode="r", shape=(n, 6, 6)))
+            dep_list.append(np.memmap(dep_p, dtype=np.float16, mode="r", shape=(n, SEM_H, SEM_W)))
+            # Preload compact boxes (~50 MB total across 357K frames) into RAM -> 0 disk seeks!
+            boxes_mm = np.memmap(os.path.join(cdir, "teacher_obj_boxes_6x6.f32"), dtype=np.float32, mode="r", shape=(n, 6, 6))
+            boxes_list.append(np.array(boxes_mm, dtype=np.float32))
             rcx_list.append(np.fromfile(os.path.join(cdir, "teacher_road_cx.f32"), dtype=np.float32)[:n])
             hroad_list.append(np.fromfile(os.path.join(cdir, "teacher_has_road.u8"), dtype=np.uint8)[:n])
             flow_gt_list.append(np.memmap(sd["flow_path"], dtype=np.float16, mode="r", shape=(n, len(HORIZONS), 2, WM_H, WM_W)))
@@ -762,7 +1006,7 @@ class V40WorldModelDataset(Dataset):
         self.frames = ConcatMemmapView(frames_list)
         self.z = ConcatMemmapView(z_list)
         self.dep = ConcatMemmapView(dep_list)
-        self.boxes = ConcatMemmapView(boxes_list)
+        self.boxes = np.concatenate(boxes_list, axis=0)
         self.flow_gt = ConcatMemmapView(flow_gt_list)
         self.flow_valid = ConcatMemmapView(flow_val_list)
 
@@ -933,6 +1177,41 @@ class V40WorldModelDataset(Dataset):
             return 1
         return -1
 
+    def set_phase_mode(self, phase: str, rollout_k: int = MAX_TRAIN_ROLL_K) -> None:
+        """
+        Phase-aware zero-waste I/O routing (`#1237`):
+          - Phase A (`train`): skip 24-seek `build_ego_memory_slots` (0.0 weight in Ph-A!) & skip 158 GB RGB reads!
+          - Phase B (`train`): skip 158 GB RGB & future dynamics reads (frozen trunk!), run RAM-resident ego memory!
+          - Validation (`split == 1`): ALWAYS reads real RGB + RAM-resident ego memory!
+        """
+        ph = phase.strip().upper()
+        self.active_phase = ph
+        self.active_roll_k = max(1, min(int(rollout_k), MAX_TRAIN_ROLL_K))
+        if self.split == 0:
+            self.skip_rgb = True
+            self.skip_ego_memory = (ph == "A")
+            self.skip_future_dynamics = (ph == "B")
+        else:
+            self.skip_rgb = False
+            self.skip_ego_memory = False
+            self.skip_future_dynamics = False
+
+    def evict_frames_from_page_cache(self) -> None:
+        """Tell Linux kernel to drop `frames` & `teacher_depth` from page cache so 25.1 GiB `z_wm` stays RAM-hot!"""
+        if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+            return
+        for p in self._evict_file_paths:
+            if not os.path.isfile(p):
+                continue
+            try:
+                fd = os.open(p, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+
     def __len__(self) -> int:
         return len(self.valid_idx)
 
@@ -965,21 +1244,42 @@ class V40WorldModelDataset(Dataset):
             + [0.0 if (j != i and int(self.drop_frame_mask[j]) == 1) else 1.0 for j in src_idxs],
             dtype=np.float32,
         )
-        z_seq = np.stack([self.z[j] for j in full_idxs]).astype(np.float32)
-        z_now_clean = np.asarray(self.z[i], dtype=np.float32)
 
-        mem_info = build_ego_memory_slots(
-            i=i,
-            ep_start_i=ep_s,
-            ts_sec=self.ts,
-            yaw_cum=self.yaw_cum,
-            boxes_mm=self.boxes,
-            depth_mm=self.dep,
-            z_mm=self.z,
-            cam_pose=self.cam_pose,
-            is_train=(self.split == 0),
-            rng=rng,
-        )
+        # Single contiguous slice read of `z_wm` covering history + needed future steps (1 read instead of 14!)
+        z_lo = int(full_idxs[0])
+        z_hi = min(self.total_n - 1, i + (1 if self.skip_future_dynamics else 10))
+        z_span = np.asarray(self.z[z_lo : z_hi + 1], dtype=np.float32)
+        z_seq = np.stack([z_span[j - z_lo] for j in full_idxs], axis=0)
+        z_now_clean = z_span[i - z_lo].copy()
+
+        if self.skip_ego_memory:
+            mem_info = _empty_ego_memory_info()
+        elif self.use_inram_depth_for_mem:
+            mem_info = build_ego_memory_slots_fast_ram(
+                i=i,
+                ep_start_i=ep_s,
+                ts_sec=self.ts,
+                yaw_cum=self.yaw_cum,
+                boxes_arr=self.boxes,
+                student_u3=self.student_u3,
+                z_mm=self.z,
+                cam_pose=self.cam_pose,
+                is_train=(self.split == 0),
+                rng=rng,
+            )
+        else:
+            mem_info = build_ego_memory_slots(
+                i=i,
+                ep_start_i=ep_s,
+                ts_sec=self.ts,
+                yaw_cum=self.yaw_cum,
+                boxes_mm=self.boxes,
+                depth_mm=self.dep,
+                z_mm=self.z,
+                cam_pose=self.cam_pose,
+                is_train=(self.split == 0),
+                rng=rng,
+            )
 
         if self.split == 0 and mem_info["mask_znow_box"] is not None:
             cx, cy, bw, bh = mem_info["mask_znow_box"]
@@ -1068,8 +1368,6 @@ class V40WorldModelDataset(Dataset):
             else:
                 break
 
-        img_now_144 = cv2.resize(np.array(self.frames[i]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-
         # Strictly boundary-masked 5-step Closed-Loop Autoregressive Rollout targets (`s = 0..4` -> `i+1..i+5`)
         roll_z_gt = np.zeros((MAX_TRAIN_ROLL_K, WM_CH, WM_H, WM_W), dtype=np.float32)
         roll_act = np.zeros((MAX_TRAIN_ROLL_K, ACT_DIM), dtype=np.float32)
@@ -1077,11 +1375,33 @@ class V40WorldModelDataset(Dataset):
         roll_flow_gt = np.zeros((MAX_TRAIN_ROLL_K, 2, WM_H, WM_W), dtype=np.float32)
         roll_flow_valid = np.zeros((MAX_TRAIN_ROLL_K,), dtype=np.float32)
         roll_valid = np.zeros((MAX_TRAIN_ROLL_K,), dtype=np.float32)
-        roll_img_144 = np.zeros((MAX_TRAIN_ROLL_K, SEM_H, SEM_W, 3), dtype=np.float32)
+
+        if self.skip_rgb:
+            img_now_144_t = torch.zeros((1,), dtype=torch.float32)
+            img_next_144_t = torch.zeros((1,), dtype=torch.float32)
+            img_next5_144_t = torch.zeros((1,), dtype=torch.float32)
+            roll_img_144_t = torch.zeros((1,), dtype=torch.float32)
+            has_rgb_gt_val = 0.0
+            frames_span = None
+        else:
+            fr_hi = min(self.total_n, i + MAX_TRAIN_ROLL_K + 1)
+            frames_span = np.asarray(self.frames[i:fr_hi], dtype=np.uint8)
+            img_now_144 = cv2.resize(frames_span[0], (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+            roll_img_144 = np.zeros((MAX_TRAIN_ROLL_K, SEM_H, SEM_W, 3), dtype=np.float32)
+            last_valid_img = img_now_144
+            has_rgb_gt_val = 1.0
+
+        # Single contiguous flow_gt slice read when dynamics supervision is active
+        if not self.skip_future_dynamics:
+            fl_hi = min(self.total_n, i + MAX_TRAIN_ROLL_K)
+            fl_span = np.asarray(self.flow_gt[i:fl_hi], dtype=np.float32)
+            flv_span = np.asarray(self.flow_valid[i:fl_hi], dtype=np.uint8)
+        else:
+            fl_span = None
+            flv_span = None
 
         chain_ok = True
-        last_valid_z = np.asarray(self.z[i], dtype=np.float32)
-        last_valid_img = img_now_144
+        last_valid_z = z_now_clean
         for s in range(MAX_TRAIN_ROLL_K):
             j_cur = i + s
             j_nxt = i + s + 1
@@ -1095,41 +1415,56 @@ class V40WorldModelDataset(Dataset):
             ):
                 dt_s = float(self.ts[j_nxt] - self.ts[j_cur])
                 dt_s = float(np.clip(dt_s, 0.02, 0.35)) if dt_s > 1e-4 else 0.04
-                z_s = np.asarray(self.z[j_nxt], dtype=np.float32)
-                img_s = cv2.resize(np.array(self.frames[j_nxt]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+                z_s = z_span[j_nxt - z_lo] if j_nxt <= z_hi else last_valid_z
                 roll_z_gt[s] = z_s
                 roll_act[s] = self.act16[j_cur]
                 roll_dt[s, 0] = dt_s
-                roll_flow_gt[s] = np.asarray(self.flow_gt[j_cur, 0], dtype=np.float32)
-                roll_flow_valid[s] = float(self.flow_valid[j_cur, 0])
+                if fl_span is not None and s < len(fl_span):
+                    roll_flow_gt[s] = fl_span[s, 0]
+                    roll_flow_valid[s] = float(flv_span[s, 0])
                 roll_valid[s] = 1.0
-                roll_img_144[s] = img_s
+                if not self.skip_rgb and frames_span is not None and (s + 1) < len(frames_span):
+                    img_s = cv2.resize(frames_span[s + 1], (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+                    roll_img_144[s] = img_s
+                    last_valid_img = img_s
                 last_valid_z = z_s
-                last_valid_img = img_s
             else:
                 chain_ok = False
                 roll_z_gt[s] = last_valid_z
-                roll_img_144[s] = last_valid_img
+                if not self.skip_rgb:
+                    roll_img_144[s] = last_valid_img
+
+        if not self.skip_rgb:
+            img_now_144_t = torch.from_numpy(img_now_144).permute(2, 0, 1)
+            img_next_144_t = torch.from_numpy(roll_img_144[0]).permute(2, 0, 1)
+            img_next5_144_t = torch.from_numpy(roll_img_144[4]).permute(2, 0, 1)
+            roll_img_144_t = torch.from_numpy(roll_img_144).permute(0, 3, 1, 2)
 
         z_next = roll_z_gt[0]
         dt_next = float(roll_dt[0, 0])
 
-        fl1 = np.array(self.flow_gt[i, 0], dtype=np.float32)
-        fl5 = np.array(self.flow_gt[i, 1], dtype=np.float32)
-        fl10 = np.array(self.flow_gt[i, 2], dtype=np.float32)
-        vf1 = float(self.flow_valid[i, 0]) * float(roll_valid[0])
-        vf5 = float(self.flow_valid[i, 1]) * float(roll_valid[4])
-        vf10 = float(self.flow_valid[i, 2])
+        if fl_span is not None and len(fl_span) > 0:
+            fl1 = fl_span[0, 0]
+            fl5 = fl_span[0, 1]
+            fl10 = fl_span[0, 2]
+            vf1 = float(flv_span[0, 0]) * float(roll_valid[0])
+            vf5 = float(flv_span[0, 1]) * float(roll_valid[4])
+            vf10 = float(flv_span[0, 2])
+        else:
+            fl1 = np.zeros((2, WM_H, WM_W), dtype=np.float32)
+            fl5 = np.zeros((2, WM_H, WM_W), dtype=np.float32)
+            fl10 = np.zeros((2, WM_H, WM_W), dtype=np.float32)
+            vf1, vf5, vf10 = 0.0, 0.0, 0.0
 
         def _horizon_aux(k_step: int, is_v: float):
             j = i + k_step
-            if is_v > 0.5 and j < self.total_n:
+            if (not self.skip_future_dynamics) and is_v > 0.5 and j <= z_hi:
                 dt_k = float(self.ts[j] - self.ts[i])
                 if dt_k <= 1e-4 or dt_k > 1.5:
                     dt_k = 0.04 * k_step
                 dt_k = float(np.clip(dt_k, 0.04, 1.20))
                 a_k = self.act16[i:j].mean(axis=0).astype(np.float32)
-                z_k = np.asarray(self.z[j], dtype=np.float32)
+                z_k = z_span[j - z_lo]
                 return z_k, a_k, dt_k
             return z_next.copy(), a_target.copy(), float(0.04 * k_step)
 
@@ -1212,10 +1547,11 @@ class V40WorldModelDataset(Dataset):
             "roll_flow_gt": torch.from_numpy(roll_flow_gt),
             "roll_flow_valid": torch.from_numpy(roll_flow_valid),
             "roll_valid": torch.from_numpy(roll_valid),
-            "roll_img_144": torch.from_numpy(roll_img_144).permute(0, 3, 1, 2),
-            "img_now_144": torch.from_numpy(img_now_144).permute(2, 0, 1),
-            "img_next_144": torch.from_numpy(roll_img_144[0]).permute(2, 0, 1),
-            "img_next5_144": torch.from_numpy(roll_img_144[4]).permute(2, 0, 1),
+            "has_rgb_gt": torch.tensor(has_rgb_gt_val, dtype=torch.float32),
+            "roll_img_144": roll_img_144_t,
+            "img_now_144": img_now_144_t,
+            "img_next_144": img_next_144_t,
+            "img_next5_144": img_next5_144_t,
             "risk": torch.tensor([float(self.risk05[i])], dtype=torch.float32),
             "risk_soft": torch.tensor([float(self.risk_soft[i])], dtype=torch.float32),
             "stuck": torch.tensor([float(self.stuck[i])], dtype=torch.float32),
@@ -1436,6 +1772,7 @@ def compute_v40_wm_loss(
     roll_z_det_for_critic: Optional[torch.Tensor] = None
     cf_z_plus_det_for_critic: Optional[torch.Tensor] = None
     cf_z_minus_det_for_critic: Optional[torch.Tensor] = None
+    fast_phase_b = (phase_u == "B" and not return_preds)
 
     with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
         out = model(
@@ -1455,39 +1792,9 @@ def compute_v40_wm_loss(
             audio_feat8=batch["audio_feat8"],
             return_aux=True,
         )
-        pred_rgb_1 = shared_decoder(out["z_next_pred"])
-
-        z_now = batch["z_seq"][:, -1]
-        ego_sp = out["ego_speed"]
-        flow_5f, z_pred_5, flow_iner_5f, df_act_5f = model.predict_future_flow_and_z_decomposed(
-            out["h_now"], z_now, out["z_vel"], batch["a_exec5"], batch["dt_next5"], ego_speed=ego_sp
-        )
-        flow_10f, z_pred_10, _, _ = model.predict_future_flow_and_z_decomposed(
-            out["h_now"], z_now, out["z_vel"], batch["a_exec10"], batch["dt_next10"], ego_speed=ego_sp
-        )
-
-        # Horizontal-Flip Symmetric Counterfactual Loss (`L_cf_sym`) + 2x Mirror Residual Flow
-        z_now_det = z_now.detach()
-        z_now_flip = torch.flip(z_now_det, dims=[-1])
-        ego_sp_det = ego_sp.detach()
-        dt5_use = batch["dt_next5"]
-
-        if model.training:
-            lx_mag = torch.empty((B,), device=dev, dtype=z_now.dtype).uniform_(0.55, 1.00)
-        else:
-            lx_mag = torch.full((B,), 0.85, device=dev, dtype=z_now.dtype)
-        a_probe_pos = torch.zeros((B, ACT_DIM), device=dev, dtype=z_now.dtype)
-        a_probe_pos[:, 0] = lx_mag
-        a_probe_pos[:, 4] = batch["a_exec5"][:, 4].clamp(0.35, 0.85)
-        a_probe_neg = flip_action_horizontal(a_probe_pos)
-
-        df_sym_pos = model.delta_flow_action(z_now_det, a_probe_pos, ego_sp_det, dt5_use)
-        df_sym_neg_flip = model.delta_flow_action(z_now_flip, a_probe_neg, ego_sp_det, dt5_use)
-        df_mirror_pred = model.delta_flow_action(
-            z_now_flip, flip_action_horizontal(batch["a_exec5"]), ego_sp_det, dt5_use
-        )
-
-        # Closed-Loop Autoregressive Rollout (`K = 1 -> 2 -> 4 -> 5`) + 5-Step Opposite-Action Rollout
+        pred_rgb_1 = None
+        flow_5f = flow_10f = z_pred_5 = z_pred_10 = flow_iner_5f = df_act_5f = None
+        df_sym_pos = df_sym_neg_flip = df_mirror_pred = None
         ro_real = None
         ro_rgb_steps: List[torch.Tensor] = []
         ro_plus = None
@@ -1498,77 +1805,110 @@ def compute_v40_wm_loss(
         flow_5f_cf = None
         z_pred_5_cf = None
 
-        if run_rollout_and_cf and phase_u == "A":
-            # Step 0 is already computed cleanly in `out`, and for K >= 2 we slide the window closed-loop!
-            if K >= 2:
-                ro_real = model.rollout_closed_loop(
-                    z_seq=batch["z_seq"],
-                    a_hist=batch["a_hist"],
-                    dt_seq=batch["dt_seq"],
-                    valid_mask=batch["vm"],
-                    act_future_seq=batch["roll_act"][:, :K],
-                    dt_future_seq=batch["roll_dt"][:, :K],
-                    audio_feat8=batch["audio_feat8"],
-                    rollout_noise_std=0.025 if model.training else 0.0,
-                )
-                roll_z_det_for_critic = ro_real["z_preds"].detach()
-                b_dec = max(1, B // 2)
-                for s_i in range(1, K):
-                    ro_rgb_steps.append(shared_decoder(ro_real["z_preds"][:b_dec, s_i]))
+        if not fast_phase_b:
+            pred_rgb_1 = shared_decoder(out["z_next_pred"])
+
+            z_now = batch["z_seq"][:, -1]
+            ego_sp = out["ego_speed"]
+            flow_5f, z_pred_5, flow_iner_5f, df_act_5f = model.predict_future_flow_and_z_decomposed(
+                out["h_now"], z_now, out["z_vel"], batch["a_exec5"], batch["dt_next5"], ego_speed=ego_sp
+            )
+            flow_10f, z_pred_10, _, _ = model.predict_future_flow_and_z_decomposed(
+                out["h_now"], z_now, out["z_vel"], batch["a_exec10"], batch["dt_next10"], ego_speed=ego_sp
+            )
+
+            # Horizontal-Flip Symmetric Counterfactual Loss (`L_cf_sym`) + 2x Mirror Residual Flow
+            z_now_det = z_now.detach()
+            z_now_flip = torch.flip(z_now_det, dims=[-1])
+            ego_sp_det = ego_sp.detach()
+            dt5_use = batch["dt_next5"]
+
+            if model.training:
+                lx_mag = torch.empty((B,), device=dev, dtype=z_now.dtype).uniform_(0.55, 1.00)
             else:
-                roll_z_det_for_critic = out["z_next_pred"].detach().unsqueeze(1)
+                lx_mag = torch.full((B,), 0.85, device=dev, dtype=z_now.dtype)
+            a_probe_pos = torch.zeros((B, ACT_DIM), device=dev, dtype=z_now.dtype)
+            a_probe_pos[:, 0] = lx_mag
+            a_probe_pos[:, 4] = batch["a_exec5"][:, 4].clamp(0.35, 0.85)
+            a_probe_neg = flip_action_horizontal(a_probe_pos)
 
-            # 5-Step Opposite-Action Counterfactual Rollout (`+a` vs `-a`) + Mirror Symmetry Pair
-            b_cf = min(B, max(2, int(cf_batch_size)))
-            a_plus_5, a_minus_5 = build_opposite_action_sequences(batch["roll_act"][:b_cf], training=model.training)
-            dt_5_seq = batch["roll_dt"][:b_cf]
-
-            ro_plus = model.rollout_closed_loop(
-                z_seq=batch["z_seq"][:b_cf],
-                a_hist=batch["a_hist"][:b_cf],
-                dt_seq=batch["dt_seq"][:b_cf],
-                valid_mask=batch["vm"][:b_cf],
-                act_future_seq=a_plus_5,
-                dt_future_seq=dt_5_seq,
-                audio_feat8=None,
-                rollout_noise_std=0.0,
-            )
-            ro_minus = model.rollout_closed_loop(
-                z_seq=batch["z_seq"][:b_cf],
-                a_hist=batch["a_hist"][:b_cf],
-                dt_seq=batch["dt_seq"][:b_cf],
-                valid_mask=batch["vm"][:b_cf],
-                act_future_seq=a_minus_5,
-                dt_future_seq=dt_5_seq,
-                audio_feat8=None,
-                rollout_noise_std=0.0,
-            )
-            cf_z_plus_det_for_critic = ro_plus["z_preds"].detach()
-            cf_z_minus_det_for_critic = ro_minus["z_preds"].detach()
-
-            # Horizontal-mirror 5-step symmetry rollout on subset `b_sym`
-            b_sym = min(b_cf, 4)
-            ro_mirror = model.rollout_closed_loop(
-                z_seq=torch.flip(batch["z_seq"][:b_sym].detach(), dims=[-1]),
-                a_hist=flip_action_horizontal(batch["a_hist"][:b_sym]),
-                dt_seq=batch["dt_seq"][:b_sym],
-                valid_mask=batch["vm"][:b_sym],
-                act_future_seq=a_minus_5[:b_sym],
-                dt_future_seq=dt_5_seq[:b_sym],
-                audio_feat8=None,
-                rollout_noise_std=0.0,
+            df_sym_pos = model.delta_flow_action(z_now_det, a_probe_pos, ego_sp_det, dt5_use)
+            df_sym_neg_flip = model.delta_flow_action(z_now_flip, a_probe_neg, ego_sp_det, dt5_use)
+            df_mirror_pred = model.delta_flow_action(
+                z_now_flip, flip_action_horizontal(batch["a_exec5"]), ego_sp_det, dt5_use
             )
 
-            a_cf5 = make_counterfactual_action(batch["a_exec5"])
-            flow_5f_cf, z_pred_5_cf, _, _ = model.predict_future_flow_and_z_decomposed(
-                out["h_now"], z_now, out["z_vel"], a_cf5, batch["dt_next5"], ego_speed=ego_sp
-            )
-        elif run_rollout_and_cf:
-            # Phase B lightweight counterfactual check (physics trunk frozen!)
-            a_cf5 = make_counterfactual_action(batch["a_exec5"])
-            flow_5f_cf, z_pred_5_cf, _, _ = model.predict_future_flow_and_z_decomposed(
-                out["h_now"], z_now, out["z_vel"], a_cf5, batch["dt_next5"], ego_speed=ego_sp
-            )
+            if run_rollout_and_cf and phase_u == "A":
+                # Step 0 is already computed cleanly in `out`, and for K >= 2 we slide the window closed-loop!
+                if K >= 2:
+                    ro_real = model.rollout_closed_loop(
+                        z_seq=batch["z_seq"],
+                        a_hist=batch["a_hist"],
+                        dt_seq=batch["dt_seq"],
+                        valid_mask=batch["vm"],
+                        act_future_seq=batch["roll_act"][:, :K],
+                        dt_future_seq=batch["roll_dt"][:, :K],
+                        audio_feat8=batch["audio_feat8"],
+                        rollout_noise_std=0.025 if model.training else 0.0,
+                    )
+                    roll_z_det_for_critic = ro_real["z_preds"].detach()
+                    b_dec = max(1, B // 2)
+                    for s_i in range(1, K):
+                        ro_rgb_steps.append(shared_decoder(ro_real["z_preds"][:b_dec, s_i]))
+                else:
+                    roll_z_det_for_critic = out["z_next_pred"].detach().unsqueeze(1)
+
+                # 5-Step Opposite-Action Counterfactual Rollout (`+a` vs `-a`) + Mirror Symmetry Pair
+                b_cf = min(B, max(2, int(cf_batch_size)))
+                a_plus_5, a_minus_5 = build_opposite_action_sequences(batch["roll_act"][:b_cf], training=model.training)
+                dt_5_seq = batch["roll_dt"][:b_cf]
+
+                ro_plus = model.rollout_closed_loop(
+                    z_seq=batch["z_seq"][:b_cf],
+                    a_hist=batch["a_hist"][:b_cf],
+                    dt_seq=batch["dt_seq"][:b_cf],
+                    valid_mask=batch["vm"][:b_cf],
+                    act_future_seq=a_plus_5,
+                    dt_future_seq=dt_5_seq,
+                    audio_feat8=None,
+                    rollout_noise_std=0.0,
+                )
+                ro_minus = model.rollout_closed_loop(
+                    z_seq=batch["z_seq"][:b_cf],
+                    a_hist=batch["a_hist"][:b_cf],
+                    dt_seq=batch["dt_seq"][:b_cf],
+                    valid_mask=batch["vm"][:b_cf],
+                    act_future_seq=a_minus_5,
+                    dt_future_seq=dt_5_seq,
+                    audio_feat8=None,
+                    rollout_noise_std=0.0,
+                )
+                cf_z_plus_det_for_critic = ro_plus["z_preds"].detach()
+                cf_z_minus_det_for_critic = ro_minus["z_preds"].detach()
+
+                # Horizontal-mirror 5-step symmetry rollout on subset `b_sym`
+                b_sym = min(b_cf, 4)
+                ro_mirror = model.rollout_closed_loop(
+                    z_seq=torch.flip(batch["z_seq"][:b_sym].detach(), dims=[-1]),
+                    a_hist=flip_action_horizontal(batch["a_hist"][:b_sym]),
+                    dt_seq=batch["dt_seq"][:b_sym],
+                    valid_mask=batch["vm"][:b_sym],
+                    act_future_seq=a_minus_5[:b_sym],
+                    dt_future_seq=dt_5_seq[:b_sym],
+                    audio_feat8=None,
+                    rollout_noise_std=0.0,
+                )
+
+                a_cf5 = make_counterfactual_action(batch["a_exec5"])
+                flow_5f_cf, z_pred_5_cf, _, _ = model.predict_future_flow_and_z_decomposed(
+                    out["h_now"], z_now, out["z_vel"], a_cf5, batch["dt_next5"], ego_speed=ego_sp
+                )
+            elif run_rollout_and_cf:
+                # Phase B validation lightweight counterfactual check (physics trunk frozen!)
+                a_cf5 = make_counterfactual_action(batch["a_exec5"])
+                flow_5f_cf, z_pred_5_cf, _, _ = model.predict_future_flow_and_z_decomposed(
+                    out["h_now"], z_now, out["z_vel"], a_cf5, batch["dt_next5"], ego_speed=ego_sp
+                )
 
     # =========================================================================
     # ALL LOSSES COMPUTED IN FP32 OUTSIDE AUTOCAST!
@@ -1701,6 +2041,66 @@ def compute_v40_wm_loss(
         else torch.tensor(0.0, device=dev)
     )
 
+    # Fast Phase-B Training Return: ENTIRE Physics/Risk trunk is STRICTLY FROZEN (`0.000000` drift!).
+    # Skips all zero-weight flow/RGB/decoder/critic computations -> ~3x faster GPU step in Phase B!
+    if fast_phase_b:
+        loss = (
+            2.80 * l_act_chunk
+            + 0.18 * l_conf
+            + 1.35 * l_k6_dpo
+            + 1.00 * l_btn
+            + 4.0 * l_tri_sup
+            + 3.0 * l_anti_climb
+            + 0.45 * l_stuck
+            + 0.70 * l_traj
+            + 0.75 * l_road
+            + 1.20 * l_mem_ang
+            + 0.80 * l_mem_hit
+            + 0.60 * l_skill
+            + 0.50 * l_stage_done
+        )
+        logs = {
+            "loss": float(loss.item()),
+            "act_chunk": float(l_act_chunk.item()),
+            "k6_dpo": float(l_k6_dpo.item()),
+            "dpo_win": dpo_win,
+            "btn": float(l_btn.item()),
+            "skill": float(l_skill.item()),
+            "stage_done": float(l_stage_done.item()),
+            "risk": float(l_risk.item()),
+            "ego_speed": float(l_ego_speed.item()),
+            "zero_spd": float(l_zero_spd.item()),
+            "flow_yaw": float(l_flow_yaw.item()),
+            "flow_1": 0.0,
+            "flow_5": 0.0,
+            "flow_10": 0.0,
+            "ar_lat": 0.0,
+            "ar_flow": 0.0,
+            "ar_px": 0.0,
+            "opp5_sep": 0.0,
+            "opp5_lat_div": 0.0,
+            "cf5_sym": 0.0,
+            "idm_gen": 0.0,
+            "idm_acc_sep": 0.0,
+            "gan_real": 0.0,
+            "gan_fm": 0.0,
+            "cf_sym": 0.0,
+            "cf_mirror_gt": 0.0,
+            "warp_1": 0.0,
+            "warp_5": 0.0,
+            "dyn_lat": 0.0,
+            "cf5_win": 0.0,
+            "cf5_flow_delta": 0.0,
+            "psnr_pred": 0.0,
+            "psnr_copy": 0.0,
+        }
+        critic_payload = {
+            "roll_z_det": None,
+            "cf_z_plus_det": None,
+            "cf_z_minus_det": None,
+        }
+        return loss, logs, critic_payload
+
     # 4. Direct Multi-Horizon Flow + Photometric Warp + Horizontal-Flip Symmetry (`L_cf_sym`)
     f1_p = out["flow_1f"].float()
     f5_p = flow_5f.float()
@@ -1732,9 +2132,20 @@ def compute_v40_wm_loss(
         F.smooth_l1_loss(df_act_5f.float(), emp_act_res_5, beta=0.03, reduction="none").mean(dim=(1, 2, 3)) * vf5
     ).sum() / vf5.sum().clamp_min(1.0)
 
-    now_144 = batch["img_now_144"].float()
-    gt_144 = batch["img_next_144"].float()
-    gt5_144 = batch["img_next5_144"].float()
+    # Zero-Disk-RGB Training Target: when `has_rgb_gt == 0` (RAM-resident Phase A training),
+    # decode ground-truth `z_gt` on GPU via frozen 32.2 dB `shared_decoder` (<1.5 ms on L4!)
+    # instead of thrashing 158 GB off `pd-standard`! Validation & Gate E ALWAYS use real RGB!
+    has_rgb_gt = bool(batch.get("has_rgb_gt", torch.ones((1,), device=dev)).float().mean().item() > 0.5)
+    if has_rgb_gt:
+        now_144 = batch["img_now_144"].float()
+        gt_144 = batch["img_next_144"].float()
+        gt5_144 = batch["img_next5_144"].float()
+    else:
+        with torch.no_grad():
+            with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
+                z_dec_cat = torch.cat([batch["z_now_clean"], batch["z_next"], batch["z_next5"]], dim=0)
+                rgb_dec_cat = shared_decoder(z_dec_cat).float().clamp(0.0, 1.0)
+            now_144, gt_144, gt5_144 = rgb_dec_cat.chunk(3, dim=0)
     warp_rgb_1 = warp_with_norm_flow(now_144, f1_p, base_grid=grid_144)
     warp_rgb_5 = warp_with_norm_flow(now_144, f5_p, base_grid=grid_144)
     l_warp_1 = ((warp_rgb_1 - gt_144).abs().mean(dim=(1, 2, 3)) * vf1).sum() / vf1.sum().clamp_min(1.0) + 0.4 * ms_grad_loss(
@@ -1766,7 +2177,14 @@ def compute_v40_wm_loss(
         roll_fl_gt = batch["roll_flow_gt"].float()
         roll_fl_v = batch["roll_flow_valid"].float()
         roll_v = batch["roll_valid"].float()
-        roll_img_gt = batch["roll_img_144"].float()
+        if has_rgb_gt:
+            roll_img_gt = batch["roll_img_144"].float()
+        else:
+            with torch.no_grad():
+                with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
+                    z_rem = batch["roll_z_gt"][:, 1:K].reshape(-1, WM_CH, WM_H, WM_W)
+                    dec_rem = shared_decoder(z_rem).float().clamp(0.0, 1.0).reshape(B, K - 1, 3, SEM_H, SEM_W)
+                roll_img_gt = torch.cat([gt_144.unsqueeze(1), dec_rem], dim=1)
         b_dec = ro_rgb_steps[0].shape[0] if ro_rgb_steps else max(1, B // 2)
 
         ar_lat_sum, ar_fl_sum, ar_px_sum = [], [], []
@@ -2643,8 +3061,14 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             )
 
         cur_roll_k = get_rollout_curriculum_k(ep, phase_a_epochs, max_k=args.rollout_max_k) if cur_phase == "A" else 1
+        ds_tr.set_phase_mode(cur_phase, cur_roll_k)
+        ds_tr.evict_frames_from_page_cache()
         sampler.set_epoch(ep)
-        dl_tr = DataLoader(ds_tr, batch_sampler=sampler, num_workers=args.workers, pin_memory=(device.type == "cuda"))
+        dl_kwargs: Dict[str, Any] = {"batch_sampler": sampler, "num_workers": args.workers, "pin_memory": (device.type == "cuda")}
+        if args.workers > 0:
+            dl_kwargs["prefetch_factor"] = 2
+        dl_tr = DataLoader(ds_tr, **dl_kwargs)
+        total_steps_ep = len(dl_tr)
 
         model.train()
         if cur_phase == "B":
@@ -2653,7 +3077,8 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
 
         tr_logs = []
         d_idm_losses, d_real_losses = [], []
-        for batch in dl_tr:
+        t_ep_loop = time.time()
+        for step_i, batch in enumerate(dl_tr, start=1):
             global_step += 1
             b = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
             adv_scale = min(1.0, float(global_step) / float(max(1, args.critic_warmup_steps))) if cur_phase == "A" else 0.0
@@ -2702,6 +3127,19 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 d_idm_losses.append(c_res["d_idm_loss"])
                 d_real_losses.append(c_res["d_real_loss"])
+
+            if step_i == 1 or (step_i % 250 == 0) or step_i == total_steps_ep:
+                el = max(1e-3, time.time() - t_ep_loop)
+                it_s = step_i / el
+                eta_m = max(0.0, (total_steps_ep - step_i) / max(1e-4, it_s)) / 60.0
+                avg_l = float(np.mean([d["loss"] for d in tr_logs[-50:]]))
+                avg_idm = float(np.mean(d_idm_losses[-50:])) if d_idm_losses else 0.0
+                avg_dr = float(np.mean(d_real_losses[-50:])) if d_real_losses else 0.0
+                print(
+                    f"  [Ep {ep:02d}/{args.epochs} | Ph{cur_phase} K={cur_roll_k}] step {step_i}/{total_steps_ep} "
+                    f"| loss={avg_l:.3f} | d_idm={avg_idm:.3f} | d_real={avg_dr:.3f} | {it_s:.2f} it/s | eta={eta_m:.1f}m",
+                    flush=True,
+                )
 
         sched.step()
 
@@ -2837,6 +3275,8 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             max_clips=min(args.gate_e_clips, 24),
             render_mp4_path="",
         )
+        # Drop validation RGB pages immediately so 25.1 GiB `z_wm` stays RAM-hot across all 16 epochs!
+        ds_va.evict_frames_from_page_cache()
 
         vm = {k: round(float(np.mean([d[k] for d in va_logs])), 4) for k in va_logs[0]}
         tm_loss = round(float(np.mean([d["loss"] for d in tr_logs])), 4) if tr_logs else 0.0
@@ -3046,6 +3486,12 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
 
         with open(hist_path, "w") as f:
             json.dump(history, f, indent=2)
+        if args.gcs_dir:
+            _gcs_sync_file(hist_path, args.gcs_dir.rstrip("/") + "/stage2_v40_history.json")
+            if os.path.isfile(best_ckpt_path) and active_sel_score >= best_overall_score:
+                _gcs_sync_file(best_ckpt_path, args.gcs_dir.rstrip("/") + "/" + os.path.basename(best_ckpt_path))
+            if cur_phase == "A" and os.path.isfile(phase_a_ckpt_path) and phys_score >= best_phase_a_score:
+                _gcs_sync_file(phase_a_ckpt_path, args.gcs_dir.rstrip("/") + "/" + os.path.basename(phase_a_ckpt_path))
 
     # =========================================================================
     # Post-Hoc Validation Temperature Calibration + Final Gate E + 3-Col MP4 Proof!
@@ -3054,6 +3500,9 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     model.load_state_dict(ck["model"], strict=True)
     model.eval()
 
+    # Calibration never uses RGB — skip frames reads during dl_va_cal, then restore real RGB for Gate E!
+    prev_va_skip_rgb = ds_va.skip_rgb
+    ds_va.skip_rgb = True
     r_l, r_g_soft, b_l, b_g, m_l, m_g, sd_l, sd_g = [], [], [], [], [], [], [], []
     with torch.no_grad():
         for batch in dl_va_cal:
@@ -3077,6 +3526,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             m_g.append(b["mem_hit_gt"].squeeze(-1).float().cpu().numpy())
             sd_l.append(out["stage_done_logit"].squeeze(-1).float().cpu().numpy())
             sd_g.append(b["stage_done_gt"].squeeze(-1).float().cpu().numpy())
+    ds_va.skip_rgb = prev_va_skip_rgb
 
     tr_t, rn0, rn1 = fit_temperature_1d(np.concatenate(r_l), np.concatenate(r_g_soft), soft=True) if r_l else (1.0, 0.0, 0.0)
     tb_t, bn0, bn1 = fit_temperature_1d(np.concatenate(b_l), np.concatenate(b_g), soft=False) if b_l else (1.0, 0.0, 0.0)
