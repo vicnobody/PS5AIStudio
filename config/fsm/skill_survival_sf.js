@@ -1870,7 +1870,9 @@
           hasMmEv && mmEv >= 2.2 &&
           hasFlowEv && flowEv >= 0.012
         );
-        const hcHighSpeedMmEv = Boolean(hasMmEv && mmEv >= 10.0);
+        // v153-pit180b (#1231 E173 c09): Gate `hcHighSpeedMmEv` on `flowEv >= 0.018` so 1★ red/blue minimap flash
+        // spoofs (`mmd>=10, flow=0.004..0.012`) on a high-centered curb NEVER reset `hcEv`!
+        const hcHighSpeedMmEv = Boolean(hasMmEv && mmEv >= 10.0 && (!hasFlowEv || flowEv >= 0.018));
         if ((hasFlowEv && flowEv >= 0.026) || hcHighSpeedMmEv || nightOpenRollEv) {
           hcEv.moveResetSec += dt;
           if (hcEv.moveResetSec >= 1.2) {

@@ -19587,6 +19587,45 @@ test("Pit Stop 180 (#1225 Live-Swift Zero-`waterFrac` Bonus — 4/4 Post-Swim Ni
   assert.ok(pivotTicks >= 8, `zero-waterFrac post-swim night pier void MUST fire pos:night_water_edge_pivot, got ${pivotTicks}`);
 });
 
+test("Pit Stop 180b (#1231 v153-pit180b Regression Guard — 1★ Siren-Spoofed `mmd=15.0 + flow=0.008` on E173 c09 High-Centered Curb): neither `opt_a_toggle_shield` (`hcOpt`) nor `evade_police_sf` (`hcEv`) resets on siren-spoofed `mmd>=10` when `flow=0.008 < 0.018`, AND both cleanly fire `vehicle_wedged_abandoned, highCenteredAbandoned: true`!", () => {
+  // (a) opt_a_toggle_shield with 1★ siren-spoofed mmd=15.0 + flow=0.008 -> NEVER resets hcOpt & fires abandon!
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.2, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  h.start("opt_a_toggle_shield", {
+    durationSec: 8.0, causalVehicleLatch: true, preserveHighCenteredState: true, disableSurvivalReflex: true,
+  });
+  let resOpt = null;
+  for (let i = 0; i < 30; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 1,
+      minimapDiff: 15.0, flowMagMean: 0.008, egoSpeed: 0.02, motion: 1.0,
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.7, 0.7, 0.7, 0.7, 0.6, 0.5],
+    }));
+    if (r.done) { resOpt = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resOpt && resOpt.reason === "vehicle_wedged_abandoned" && resOpt.highCenteredAbandoned === true, `opt_a MUST NOT reset on 1★ mmd=15+flow=0.008, got ${JSON.stringify(resOpt)}`);
+
+  // (b) evade_police_sf with 1★ siren-spoofed mmd=15.0 + flow=0.008 -> NEVER resets hcEv & fires abandon!
+  h.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 11.2, failedUnstucks: 1, moveResetSec: 0, evadeInterrupted: true };
+  h.start("evade_police_sf", { maxDurationSec: 8.0, preserveHighCenteredState: true });
+  let resEv = null;
+  for (let i = 0; i < 55; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 1,
+      minimapDiff: 15.0, flowMagMean: 0.008, egoSpeed: 0.02, motion: 1.0,
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.7, 0.7, 0.7, 0.7, 0.6, 0.5],
+    }));
+    if (r.done) { resEv = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resEv && resEv.reason === "vehicle_wedged_abandoned" && resEv.highCenteredAbandoned === true, `evade_police MUST NOT reset on 1★ mmd=15+flow=0.008, got ${JSON.stringify(resEv)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
