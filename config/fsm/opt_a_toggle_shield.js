@@ -458,6 +458,12 @@
     let zeroMotionTrappedSec = 0;
     let overheadCamGpsSec = 0;
     const exitOnTrapped = Boolean(c.exitOnTrapped);
+    // v185: Entering driving shield cleanly resets any prior on-foot waterfront promenade breakout accumulator.
+    globalThis.__WATERFRONT_PROMENADE_NO_CAR_SEC__ = 0;
+    globalThis.__WATERFRONT_PROMENADE_WATER_SEC__ = 0;
+    globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
+    globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0;
+    globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0;
     let hotwireRingConfirmStreak = 0;
     let treeCanopyPinSec = 0;
     let falseInVehImpostorSec = 0;
@@ -528,6 +534,10 @@
     let confirmedStolenSedanInSeat = Boolean(c.confirmedStolenSedan || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__);
     let bicycleRiderSec = 0;
     let destInMinimapHoldSec = 0;
+    let destInMinimapCloseHoldSec = 0;
+    let destInMinimapCloseFrames = 0;
+    let fastLoopEmaDt = 0;
+    let recentOcrFarFromShopSec = 0;
     let destHomingCoastArmed = false;
     let lastPulloutSteerUsed = 0;
     // v155-pit182 (#1242/#1243 E182 c07 89s grassy highway embankment guardrail pin cure!):
@@ -786,42 +796,83 @@
       } else if (everSawGps) {
         gpsClearedSec += dt;
       }
+      fastLoopEmaDt = fastLoopEmaDt <= 0 ? dt : (0.7 * fastLoopEmaDt + 0.3 * dt);
       const ocrDistTrack = (C && typeof C.parsePayNSprayDistanceMiles === "function")
         ? C.parsePayNSprayDistanceMiles(obs)
         : null;
       const ocrDistMilesNow = (typeof ocrDistTrack === "number" && Number.isFinite(ocrDistTrack))
         ? ocrDistTrack
         : (ocrDistTrack && Number.isFinite(Number(ocrDistTrack.miles)) ? Number(ocrDistTrack.miles) : null);
-      const ocrFarFromShopNow = Boolean(
+      // v185-promenade-breakout-and-dest-debounce (#1566 E215 c14 f=1830..2626 false intersection destInMinimap cure!):
+      // 1) Reject >= 0.15 英里 (>= 792 ft) AND hold a 6.0s recent-OCR far latch across ~1.3s live OCR intervals
+      //    (cleared immediately on any close OCR < 0.15 mi such as "200 英尺"), aborting any stale bay-realign too!
+      // 2) Require sustained `destInMinimap === true && destDistNorm <= 0.65` for `>= 0.40s` (and >= 12 frames at live
+      //    20-60Hz `fastLoopEmaDt <= 0.065`) on live PS5 or street speed (`mm >= 5.5`) BEFORE arming `final_garage_homing`,
+      //    `destHomingCoastArmed`, or `sinceCloseBaySec` (`courtyard_bay_offset_realign`)!
+      const ocrFarNowRaw = Boolean(
         ocrDistMilesNow !== null &&
-        ocrDistMilesNow >= 0.20
+        ocrDistMilesNow >= 0.15
       );
-      if (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true && !ocrFarFromShopNow) {
+      if (ocrFarNowRaw) {
+        recentOcrFarFromShopSec = 6.0;
+      } else if (ocrDistMilesNow !== null && ocrDistMilesNow < 0.15) {
+        recentOcrFarFromShopSec = 0;
+      } else if (recentOcrFarFromShopSec > 0) {
+        recentOcrFarFromShopSec = Math.max(0, recentOcrFarFromShopSec - dt);
+      }
+      const ocrFarFromShopNow = Boolean(ocrFarNowRaw || recentOcrFarFromShopSec > 0);
+      const rawDestInNow = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
+      const rawDestDistNow = (rawDestInNow && Number.isFinite(Number(obs.route.destDistNorm)))
+        ? clamp(Number(obs.route.destDistNorm), 0.0, 1.0)
+        : 1.0;
+      const hasMmDestNow = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmDestNow = hasMmDestNow ? Number(obs.minimapDiff) : 0;
+      const requireSustainedCloseDest = Boolean((hasMmDestNow && mmDestNow >= 5.5) || fastLoopEmaDt <= 0.065);
+      let destCloseSustainedNow = false;
+      if (rawDestInNow && !ocrFarFromShopNow) {
         destInMinimapHoldSec += dt;
         closeBayDriveAwaySec = 0;
-        if ((destInMinimapHoldSec + 1e-6) >= 0.10) {
+        if (rawDestDistNow <= 0.65) {
+          destInMinimapCloseHoldSec += dt;
+          destInMinimapCloseFrames += 1;
+        } else {
+          destInMinimapCloseHoldSec = 0;
+          destInMinimapCloseFrames = 0;
+        }
+        destCloseSustainedNow = requireSustainedCloseDest
+          ? Boolean(rawDestDistNow <= 0.65 && (destInMinimapCloseHoldSec + 1e-6) >= 0.40 && (fastLoopEmaDt > 0.065 || destInMinimapCloseFrames >= 12))
+          : Boolean(rawDestDistNow <= 0.65);
+        if (destCloseSustainedNow && (requireSustainedCloseDest || (destInMinimapHoldSec + 1e-6) >= 0.10)) {
           destHomingCoastArmed = true;
         }
-        sinceDestInMinimapSec = 0;
-        if (Number.isFinite(Number(obs.route.destBearing))) {
-          lastDestBearing = clamp(Number(obs.route.destBearing), -1.0, 1.0);
-        }
-        if (Number.isFinite(Number(obs.route.destDistNorm))) {
-          lastDestDistNorm = clamp(Number(obs.route.destDistNorm), 0.0, 1.0);
-          if (lastDestDistNorm <= 0.28 && (obs.s1 === "in_vehicle" || causalVehicleLatched || everInVehicle) && !(obs.isWanted === true || Number(obs.wantedLevel) > 0)) {
-            sinceCloseBaySec = 0;
-          } else if (lastDestDistNorm > 0.65) {
-            closeBayOffsetAttempts = 0;
+        if (destCloseSustainedNow || rawDestDistNow > 0.65) {
+          sinceDestInMinimapSec = 0;
+          if (Number.isFinite(Number(obs.route.destBearing))) {
+            lastDestBearing = clamp(Number(obs.route.destBearing), -1.0, 1.0);
+          }
+          if (Number.isFinite(Number(obs.route.destDistNorm))) {
+            lastDestDistNorm = rawDestDistNow;
+            if (destCloseSustainedNow && lastDestDistNorm <= 0.28 && (obs.s1 === "in_vehicle" || causalVehicleLatched || everInVehicle) && !(obs.isWanted === true || Number(obs.wantedLevel) > 0)) {
+              sinceCloseBaySec = 0;
+            } else if (lastDestDistNorm > 0.65) {
+              closeBayOffsetAttempts = 0;
+            }
           }
         }
       } else {
         destInMinimapHoldSec = 0;
+        destInMinimapCloseHoldSec = 0;
+        destInMinimapCloseFrames = 0;
         if (ocrFarFromShopNow) {
           destHomingCoastArmed = false;
           sinceDestInMinimapSec = 999;
           sinceCloseBaySec = 999;
           closeBayOffsetAttempts = 0;
           closeBayDriveAwaySec = 0;
+          closeBayOffsetPhase1LeftSec = 0;
+          closeBayOffsetPhase2LeftSec = 0;
+          courtyardBayRealignLeftSec = 0;
+          courtyardBayPullInLeftSec = 0;
         } else {
           sinceDestInMinimapSec = Math.min(999, sinceDestInMinimapSec + dt);
           // v167-pit195 (#1338 E195 c05 f=2999..3400): A 0.22s overpass `destDistNorm <= 0.28` blip armed
@@ -3358,7 +3409,7 @@
       // `destInMinimap && destDistNorm <= 0.62` and we are in a vehicle (`inDrivingContext || egoCarVisible || causalVehicleLatched || everInVehicle`)!
       const inCourtyardVehicleNow = Boolean(
         inDrivingContext ||
-        (notMenuOrMap && obs.s1 !== "in_water" && liveDestInH && liveDestDistH <= 0.62 &&
+        (notMenuOrMap && obs.s1 !== "in_water" && liveDestInH && liveDestDistH <= 0.62 && destCloseSustainedNow &&
           (causalVehicleLatched || everInVehicle || vehicleConfirmedDriven || Boolean(obs.engineRunning) || Boolean(obs.traffic && obs.traffic.egoCarVisible === true)))
       );
       const inCloseBayArrowOverlapWindow = Boolean(
@@ -3467,7 +3518,7 @@
         !k3EngineOff &&
         !allDrivingOff &&
         C && typeof C.computeFinalGarageHomingAction === "function" && (
-          (liveDestInH && liveDestDistH <= 0.62) ||
+          (liveDestInH && liveDestDistH <= 0.62 && destCloseSustainedNow) ||
           homingCoastingNow
         )
       );

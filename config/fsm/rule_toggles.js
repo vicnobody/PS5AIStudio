@@ -3889,11 +3889,13 @@
     }
     function scanLine(line) {
       const s = normDigits(line).replace(/\$\s*[\d,.]+/g, " ");
-      // 1) Miles: `0.68 英里`, `1.12 mi`, `0.72 miles`, `0.8 哩`
-      let m = s.match(/(\d+(?:[.,]\d+)?)\s*(?:英里|哩)/);
+      // 1) Miles: `0.68 英里`, `1.12 mi`, `0.72 miles`, `0.8 哩`, `0.43.英里`, `◎.43 英里` (OCR `0`->`◎` glyph)
+      let m = s.match(/[◎○●◯]\s*([.,]\d+)\.?\s*(?:英里|哩)/);
+      if (!m) m = s.match(/(\d+(?:[.,]\d+)?)\.?\s*(?:英里|哩)/);
       if (!m) m = s.match(/(\d+(?:[.,]\d+)?)\s*mi(?:les?)?(?![a-z])/i);
       if (m) {
-        const val = parseNum(m[1], false);
+        const rawNum = m[1].startsWith(".") || m[1].startsWith(",") ? ("0" + m[1]) : m[1];
+        const val = parseNum(rawNum, false);
         if (Number.isFinite(val) && val >= 0 && val <= 50) return val;
       }
       // 2) Kilometers: `1.2 公里`, `1.5 km`

@@ -24374,6 +24374,194 @@ test("Pit Stop 215 (v184-tire-fakeladder-and-waterfront-cure — 3/3 Post-Busted
   assert.equal(fwdDuringDropout, 0, `dark-lawn landConf=0 dropout after wA=0.53 MUST hold inland pivot (0 forward steps off seawall!), got ${fwdDuringDropout}`);
 });
 
+test("Pit Stop 216 (v185-promenade-breakout-and-dest-debounce — 1/2 Brick Waterfront Promenade Zero-Car Inland Breakout on E215 c06..c10): (a) wide brick promenade (roadAhead=0.60, wA=0.33/wL=0.90, vehFrac=0) persists across 24s lock timeout and fires 11s water-shielded pos:waterfront_promenade_escape (pivots away when wA>=0.20, then sprints inland ly=-0.95 cross, 0 K6 masks), (b) unlocked e-scooter (vehFrac=0.04) ALSO triggers while dry inland street (wA=wL=wR=0) triggers 0 ticks, (c) close real car (vehFrac=0.14) exits escape immediately!", () => {
+  // (a) Brick waterfront promenade crossing 24s lock_and_approach_target boundary -> triggers at >=25s, pivots away from canal, then sprints inland!
+  const h = createHost({ matcher: () => 0.0 });
+  let escPivotTicks = 0;
+  let escSprintTicks = 0;
+  let fwdIntoWater = 0;
+  // First 20s attempt (timeoutSec=20s) + second attempt continuing on same brick promenade -> crosses 25s seamlessly!
+  for (let attempt = 0; attempt < 2; attempt++) {
+    h.start("lock_and_approach_target", { timeoutSec: 20.0 });
+    const ticks = attempt === 0 ? 200 : 220;
+    for (let i = 0; i < ticks; i++) {
+      const globalTick = attempt * 200 + i;
+      const turnedInland = globalTick >= 270; // after 2.0s pivot away from canal, facing dry inland plaza!
+      const r = h.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 2.0, minimapDiff: 2.0, vehFrac: 0.0, roadFrac: 0.40,
+        upperHoodLCR: [0.85, 0.85, 0.85],
+        corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.86, 0.85, 0.84, 0.82, 0.80],
+        corridorRoad9:  [0.45, 0.50, 0.55, 0.60, 0.60, 0.60, 0.55, 0.50, 0.45],
+        minimapGeo: turnedInland
+          ? { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.65, landBearing: 0.0, landConf: 0.95 }
+          : { waterAhead: 0.35, waterLeft: 0.85, waterRight: 0.0, roadAhead: 0.60, landBearing: 1.0, landConf: 0.95 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (!turnedInland && r.action.ly < -0.05) fwdIntoWater++;
+      if (r.action.tag === "pos:waterfront_promenade_escape") {
+        if (r.action.ly >= -0.05) {
+          escPivotTicks++;
+          assert.ok(r.action.lx >= 0.65, `water on LEFT must pivot RIGHT (+lx), got lx=${r.action.lx}`);
+          assert.equal((r.action.buttons || []).length, 0, "pivot facing water must NOT press cross!");
+        } else if (r.action.ly <= -0.85 && (r.action.buttons || []).includes("cross")) {
+          escSprintTicks++;
+        }
+      }
+    }
+  }
+  assert.equal(fwdIntoWater, 0, `MUST NEVER walk forward into waterAhead=0.35, got ${fwdIntoWater}`);
+  assert.ok(escPivotTicks >= 15, `must pivot away from canal while facing waterAhead=0.35, got ${escPivotTicks}`);
+  assert.ok(escSprintTicks >= 80, `once facing inland, must execute sustained >=8s inland breakout sprint, got ${escSprintTicks} ticks`);
+
+  // (b1) Unlocked e-scooter on brick promenade (`vehFrac=0.04, wA=0.33, roadAhead=0.67`) ALSO triggers breakout!
+  const hScoot = createHost({ matcher: () => 0.0 });
+  hScoot.start("lock_and_approach_target", { timeoutSec: 35.0 });
+  let scootEscTicks = 0;
+  for (let i = 0; i < 300; i++) {
+    const r = hScoot.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 1.5, minimapDiff: 1.5, vehFrac: 0.04, roadFrac: 0.26,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: [0.82, 0.84, 0.85, 0.85, 0.85, 0.85, 0.85, 0.84, 0.82],
+      corridorRoad9:  [0.50, 0.55, 0.60, 0.65, 0.67, 0.65, 0.60, 0.55, 0.50],
+      minimapGeo: { waterAhead: 0.33, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.67, landBearing: 0.95, landConf: 0.94 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:waterfront_promenade_escape") scootEscTicks++;
+  }
+  assert.ok(scootEscTicks >= 20, `E215 c09/c10 e-scooter brick promenade trap MUST trigger pos:waterfront_promenade_escape, got ${scootEscTicks}`);
+
+  // (b2) Dry inland street (wA=wL=wR=0, roadAhead=0.80) NEVER triggers waterfront_promenade_escape!
+  const hDry = createHost({ matcher: () => 0.0 });
+  hDry.start("lock_and_approach_target", { timeoutSec: 35.0 });
+  let dryEscTicks = 0;
+  for (let i = 0; i < 320; i++) {
+    const r = hDry.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, minimapDiff: 2.0, vehFrac: 0.0, roadFrac: 0.50,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9:  [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.80, landBearing: 0.0, landConf: 0.95 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:waterfront_promenade_escape") dryEscTicks++;
+  }
+  assert.equal(dryEscTicks, 0, `dry inland city street must NEVER trigger pos:waterfront_promenade_escape, got ${dryEscTicks}`);
+
+  // (c) Real close car (`vehFrac=0.14, wA=0`) aborts active waterfront_promenade_escape immediately!
+  const hCar = createHost({ matcher: () => 0.0 });
+  hCar.sandbox.globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 9.0;
+  hCar.start("lock_and_approach_target", { timeoutSec: 5.0 });
+  const rCar = hCar.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0, vehFrac: 0.14, roadFrac: 0.50,
+    upperHoodLCR: [0.80, 0.80, 0.80],
+    corridorDepth9: [0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80],
+    corridorRoad9:  [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+    minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.80, landBearing: 0.0, landConf: 0.95 },
+  }));
+  assert.notEqual(rCar.action.tag, "pos:waterfront_promenade_escape", "real close street car (vehFrac=0.14) must immediately exit promenade escape!");
+});
+
+test("Pit Stop 216 (v185-promenade-breakout-and-dest-debounce — 2/2 Sustained >=0.40s destInMinimap Debounce & >=0.15mi OCR Veto on E215 c14): (a) 50Hz intersection glints (6f/0.12s, 2f/0.04s, 5f/0.10s at ddn=0.04..0.52, mm=11..21) emit 0 final_garage_homing & 0 courtyard_bay_offset_realign, (b) 0.16mi / '0.43.英里' / '◎.43 英里' OCR vetoes homing AND aborts active bay realign while '200 英尺' clears latch, (c) genuine 50Hz sustained >=0.40s arrival STILL enters pos:final_garage_homing!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["0.43.英里"]) - 0.43) < 0.001, "0.43.英里 must parse to 0.43");
+  assert.ok(Math.abs(C.parsePayNSprayDistanceMiles(["◎.43 英里"]) - 0.43) < 0.001, "◎.43 英里 must parse to 0.43");
+
+  // (a) Exact E215 c14 50Hz false intersection glints (f=10..15 6f, f=20..21 2f, f=30..31 2f, f=50..54 5f) followed by traffic stop:
+  h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+  let homingTicks = 0;
+  let bayRealignTicks = 0;
+  for (let i = 0; i < 220; i++) {
+    const g1 = i >= 10 && i <= 15;
+    const g2 = i >= 20 && i <= 21;
+    const g3 = i >= 30 && i <= 31;
+    const g4 = i >= 50 && i <= 54;
+    const isGlint = g1 || g2 || g3 || g4;
+    const isStop = i >= 120;
+    const r = h.tick(makeObs({
+      dt: 0.02, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: isStop ? 0.02 : 0.12,
+      motion: isStop ? 0.2 : 6.0,
+      minimapDiff: isStop ? 0.2 : 16.0,
+      minimapGpsConf: isGlint && g4 ? 0.40 : (i >= 55 && i < 85 ? 0.0 : 1.0),
+      minimapNavSteer: 0.95, minimapNearSteer: 0.85, minimapFarSteer: 1.0, minimapTurnAhead: 1.0,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      route: isGlint
+        ? { active: true, destInMinimap: true, destDistNorm: g3 ? 0.044 : (g4 ? 0.518 : 0.113), destBearing: g4 ? 1.0 : -0.80 }
+        : { active: !isStop, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:final_garage_homing") homingTicks++;
+    if (r.action.tag === "pos:courtyard_bay_offset_realign") bayRealignTicks++;
+  }
+  assert.equal(homingTicks, 0, `E215 c14 <=6f intersection glints MUST emit 0 final_garage_homing ticks, got ${homingTicks}`);
+  assert.equal(bayRealignTicks, 0, `E215 c14 <=6f glints MUST NEVER arm courtyard_bay_offset_realign, got ${bayRealignTicks}`);
+  assert.ok(Number(h.sandbox.globalThis.__CLOSE_BAY_SINCE_SEC__) >= 900, "sinceCloseBaySec must stay unarmed (999) after brief glints!");
+
+  // (b) 0.16 英里 OCR (>= 0.15 mi) vetoes homing across inter-sample empty ticks AND aborts active courtyard_bay_offset_realign; "200 英尺" clears latch!
+  const hOcr = createHost({ matcher: () => 0.0 });
+  hOcr.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+  // Arm genuine slow close bay -> trigger courtyard_bay_offset_realign -> then live OCR reports "0.16 英里" -> MUST abort realign immediately!
+  let sawRealignPreOcr = false;
+  let realignAfterFarOcr = 0;
+  let homingDuringFarOcr = 0;
+  for (let i = 0; i < 40; i++) {
+    const isArm = i < 4;
+    const isFarOcr = i === 18; // single OCR pulse at 0.16 mi -> followed by empty OCR ticks i=19..29!
+    const isCloseOcr = i >= 30;
+    const r = hOcr.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: isCloseOcr ? 0.15 : 0.02,
+      motion: isCloseOcr ? 2.5 : 0.15,
+      minimapDiff: isCloseOcr ? 3.0 : 0.15,
+      minimapGpsConf: 0.20,
+      upperHoodLCR: [0.70, 0.70, 0.70],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      route: (isArm || isCloseOcr || (i >= 20 && i < 25))
+        ? { active: true, destInMinimap: true, destDistNorm: 0.22, destBearing: 0.25 }
+        : { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+      v3LiveOCRSample: isFarOcr ? ["0.16 英里"] : (isCloseOcr ? ["200 英尺"] : []),
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (i < 18 && r.action.tag === "pos:courtyard_bay_offset_realign") sawRealignPreOcr = true;
+    if (i >= 18 && i < 30 && r.action.tag === "pos:courtyard_bay_offset_realign") realignAfterFarOcr++;
+    if (i >= 18 && i < 30 && r.action.tag === "pos:final_garage_homing") homingDuringFarOcr++;
+  }
+  assert.equal(sawRealignPreOcr, true, "pre-OCR close-bay stall must arm courtyard_bay_offset_realign as baseline");
+  assert.equal(realignAfterFarOcr, 0, `0.16 英里 OCR MUST immediately abort active courtyard_bay_offset_realign, got ${realignAfterFarOcr}`);
+  assert.equal(homingDuringFarOcr, 0, `0.16 英里 OCR latch MUST block final_garage_homing across empty inter-sample ticks, got ${homingDuringFarOcr}`);
+
+  // (c) Genuine 50Hz sustained >= 0.40s arrival (`20+` frames at dt=0.02) STILL engages pos:final_garage_homing cleanly!
+  const hGen = createHost({ matcher: () => 0.0 });
+  hGen.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+  let earlyHoming = 0;
+  let sustainedHoming = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = hGen.tick(makeObs({
+      dt: 0.02, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.16, motion: 2.5, minimapDiff: 3.5, minimapGpsConf: 0.10,
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.65, 0.70, 0.75, 0.80, 0.82, 0.80, 0.75, 0.70, 0.65],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      route: { active: true, destInMinimap: true, destDistNorm: 0.42, destBearing: -0.35 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (i < 19 && r.action.tag === "pos:final_garage_homing") earlyHoming++;
+    if (i >= 19 && r.action.tag === "pos:final_garage_homing") sustainedHoming++;
+  }
+  assert.equal(earlyHoming, 0, `50Hz frames < 0.40s (i<19) must NOT prematurely fire final_garage_homing, got ${earlyHoming}`);
+  assert.ok(sustainedHoming >= 18, `once sustained >= 0.40s (20f at 50Hz), genuine bay MUST enter pos:final_garage_homing, got ${sustainedHoming}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

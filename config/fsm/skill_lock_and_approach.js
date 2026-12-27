@@ -1055,7 +1055,10 @@
       return null;
     }
 
-    while (totalElapsed < resolveLiveConfig().timeoutSec) {
+    while (
+      totalElapsed < resolveLiveConfig().timeoutSec ||
+      (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0)
+    ) {
       const o = resolveLiveConfig();
       const obs = ctx.obs || {};
       if (obs.s1 === "menu") {
@@ -1069,6 +1072,9 @@
       // Pit Stop 38 (#628): Never lock onto passing sailboats/jet-skis while swimming in water!
       const S_wat = globalThis.__FSM_SURVIVAL_SF__;
       if (S_wat && typeof S_wat.isInWaterNow === "function" && S_wat.isInWaterNow(obs, ctx)) {
+        globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
+        globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0;
+        globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0;
         return {
           ok: false,
           reason: "interrupt_in_water",
@@ -1106,11 +1112,16 @@
           ? ((inVehConfirmSec + 1e-6) >= 0.45 && hasVehCorroborationNow)
           : (hasVehCorroborationNow || (inVehConfirmSec + 1e-6) >= 0.45);
         if (confirmedSeatedLock) {
-          // v142-pit167 (#1153 audit nit 1) + v143-pit168 + v176: clear post-swim, seated-frozen, & marina-yacht timers on vehicle entry!
+          // v142-pit167 (#1153 audit nit 1) + v143-pit168 + v176 + v185: clear post-swim, seated-frozen, marina-yacht, & promenade timers on vehicle entry!
           globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
           globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
           globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
           globalThis.__MARINA_YACHT_VETO_SEC__ = 0;
+          globalThis.__WATERFRONT_PROMENADE_NO_CAR_SEC__ = 0;
+          globalThis.__WATERFRONT_PROMENADE_WATER_SEC__ = 0;
+          globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
+          globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0;
+          globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0;
           return {
             ok: true,
             reason: "already_in_vehicle",
@@ -1500,6 +1511,7 @@
       // `waterAhead + waterLeft + waterRight >= 0.45`, `landConf >= 0.25`), VETO vehicle lock (`track.locked = false`)
       // and sprint strictly inland toward `landBearing` (`pos:marina_pier_escape`, automatically guarded by
       // `static_guards.js` water-cliff shield!) until `roadAhead >= 0.20`!
+      let sirenFlashPierVetoNow = false;
       if (obs.s1 === "on_foot" && mgPier) {
         const pConf = Number(mgPier.landConf) || 0.0;
         const pRoad = Number(mgPier.roadAhead) || 0.0;
@@ -1585,6 +1597,51 @@
           (corridor.maxRoad9 >= 0.65 || (hasRfPier && Number(obs.roadFrac) >= 0.20))
         );
         const sirenFlashPierVeto = Boolean(sirenFlashPierSuppressSec > 0 || pureBlueFlashSatPier);
+        sirenFlashPierVetoNow = sirenFlashPierVeto;
+        // v185-promenade-breakout-and-dest-debounce (#1566 E215 c06..c11 9-min Brick Waterfront Promenade Zero-Car Trap!):
+        // On wide brick pedestrian promenades, `minimapGeo.roadAhead` reads `0.50..0.67` so `marina_pier_escape` (`pRoad<=0.18`)
+        // stays silent while Jason paces beside the seawall with `0` stealable cars (`vehFrac<0.02` or tiny e-scooter `<0.08`
+        // unlocked) and massive cumulative waterfront exposure (`wA>=0.30 || wL+wR>=0.60` >= 4.0s). Persist timers across
+        // `lock_and_approach_target`'s 24s timeout via `globalThis` so `>=25s` triggers a clean `11s` inland breakout!
+        if (!sirenFlashPierVeto) {
+          let promNoCar = Number(globalThis.__WATERFRONT_PROMENADE_NO_CAR_SEC__) || 0.0;
+          let promWater = Number(globalThis.__WATERFRONT_PROMENADE_WATER_SEC__) || 0.0;
+          const promEscLeftPre = Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0.0;
+          const promWaterExpNow = Boolean(pConf >= 0.25 && (pWA >= 0.30 || (pWL + pWR) >= 0.60));
+          let promRealCarHold = Number(globalThis.__WATERFRONT_PROMENADE_REAL_CAR_SEC__) || 0.0;
+          const realCarFrameProm = Boolean(
+            (Number(obs.qteCls) === 1 && pVehFrac >= 0.06) ||
+            (pVehFrac >= 0.14 && pWA < 0.15)
+          );
+          if (realCarFrameProm) {
+            promRealCarHold += dtProbe;
+          } else {
+            promRealCarHold = Math.max(0.0, promRealCarHold - dtProbe * 2.0);
+          }
+          globalThis.__WATERFRONT_PROMENADE_REAL_CAR_SEC__ = promRealCarHold;
+          const realCarResetProm = Boolean(
+            (Number(obs.qteCls) === 1 && pVehFrac >= 0.06 && promRealCarHold >= 0.25) ||
+            promRealCarHold >= 1.5
+          );
+          if (realCarResetProm) {
+            promNoCar = 0.0;
+            promWater = 0.0;
+          } else if (promEscLeftPre <= 0.0) {
+            if (pVehFrac < 0.02) {
+              promNoCar += dtProbe;
+            } else if (!track.locked && pVehFrac < 0.08) {
+              promNoCar += dtProbe * (promWaterExpNow ? 1.0 : 0.75);
+            }
+            if (promWaterExpNow) {
+              promWater += dtProbe;
+            } else if (pConf >= 0.40 && pWA < 0.05 && pWL < 0.05 && pWR < 0.05 && pRoad >= 0.25) {
+              promWater = Math.max(0.0, promWater - dtProbe * 0.5);
+              if (promWater <= 0.0) promNoCar = Math.max(0.0, promNoCar - dtProbe * 0.5);
+            }
+          }
+          globalThis.__WATERFRONT_PROMENADE_NO_CAR_SEC__ = promNoCar;
+          globalThis.__WATERFRONT_PROMENADE_WATER_SEC__ = promWater;
+        }
         const onMarinaPierNow = Boolean(
           !sirenFlashPierVeto && (
             (pConf >= 0.25 && pRoad < 0.08 && pWaterSum >= 0.45) ||
@@ -1683,6 +1740,159 @@
         marinaPierSec = 0.0;
         marinaPierLowConfSec = 0.0;
         marinaPierLockedSign = 0.0;
+      }
+
+      // v185-promenade-breakout-and-dest-debounce (#1566 E215 c06..c11 Brick Waterfront Promenade Inland Breakout!):
+      // After `>= 25.0s` on_foot without any real stealable car (`vehFrac < 0.02` / unlocked e-scooter `< 0.08`) AND
+      // `>= 4.0s` cumulative waterfront exposure (`wA >= 0.30 || wL + wR >= 0.60`, even with `roadAhead >= 0.20`!),
+      // arm an `11.0s` water-shielded `180°` inland breakout sprint (`pos:waterfront_promenade_escape`) to walk off
+      // the brick promenade back to a real car street!
+      if (obs.s1 === "on_foot" && !sirenFlashPierVetoNow && !marinaPierActive) {
+        const pmConf = mgPier ? (Number(mgPier.landConf) || 0.0) : 0.0;
+        const pmWA = mgPier ? (Number(mgPier.waterAhead) || 0.0) : 0.0;
+        const pmWL = mgPier ? (Number(mgPier.waterLeft) || 0.0) : 0.0;
+        const pmWR = mgPier ? (Number(mgPier.waterRight) || 0.0) : 0.0;
+        const pmLandBear = (mgPier && Number.isFinite(Number(mgPier.landBearing))) ? clamp(Number(mgPier.landBearing), -1.0, 1.0) : 0.0;
+        const pmVeh = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac))) ? Number(obs.vehFrac) : 0.0;
+        let pmEscLeft = Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0.0;
+        const pmNoCar = Number(globalThis.__WATERFRONT_PROMENADE_NO_CAR_SEC__) || 0.0;
+        const pmWater = Number(globalThis.__WATERFRONT_PROMENADE_WATER_SEC__) || 0.0;
+        if (pmEscLeft <= 0.0 && (pmNoCar + 1e-6) >= 25.0 && (pmWater + 1e-6) >= 4.0) {
+          pmEscLeft = 11.0;
+          globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = pmEscLeft;
+          globalThis.__WATERFRONT_PROMENADE_NO_CAR_SEC__ = 0.0;
+          globalThis.__WATERFRONT_PROMENADE_WATER_SEC__ = 0.0;
+          globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0.0;
+          let initSign = 1.0;
+          if (pmConf >= 0.25 && Math.abs(pmWL - pmWR) >= 0.15) {
+            initSign = pmWL > pmWR ? 1.0 : -1.0;
+          } else if (pmConf >= 0.25 && Math.abs(pmLandBear) >= 0.15) {
+            initSign = pmLandBear >= 0 ? 1.0 : -1.0;
+          }
+          globalThis.__WATERFRONT_PROMENADE_ESCAPE_SIGN__ = initSign;
+          const initPivotExtra = (pmConf >= 0.25 && pmWA >= 0.20)
+            ? 1.0
+            : ((pmConf >= 0.25 && (pmWL >= 0.45 || pmWR >= 0.45)) ? 1.2 : 0.0);
+          globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = initPivotExtra;
+        }
+        if (pmEscLeft > 0.0) {
+          if (Number(obs.qteCls) === 1 || (pmVeh >= 0.12 && pmWA < 0.15)) {
+            globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0.0;
+            globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0.0;
+            globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0.0;
+          } else {
+            track.locked = false;
+            track.dipStreak = 0;
+            closeContactStreakSec = 0.0;
+            phase = "acquire_target";
+            const escSign = (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_SIGN__) || 1.0) >= 0 ? 1.0 : -1.0;
+            let pivotExtra = Number(globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__) || 0.0;
+            let pmStall = Number(globalThis.__WATERFRONT_PROMENADE_STALL_SEC__) || 0.0;
+            let outLx = 0.0;
+            let outLy = -0.95;
+            let outRx = 0.0;
+            let outBtns = ["cross"];
+            if ((pmConf >= 0.25 && pmWA >= 0.20) || (pmConf < 0.25 && pivotExtra > 0.0)) {
+              // Facing canal/seawall: pivot cleanly in place away from water (ZERO forward push into seawall!)
+              outLx = round4(escSign * 0.78);
+              outLy = 0.0;
+              outRx = round4(escSign * 0.45);
+              outBtns = [];
+              if (pmConf >= 0.25 && pmWA >= 0.20) {
+                pivotExtra = Math.max(pivotExtra, 0.9);
+              }
+              pmEscLeft = Math.max(0.0, pmEscLeft - dtProbe * 0.35);
+              pmStall = 0.0;
+            } else if (pivotExtra > 0.0) {
+              // Finish perpendicular 90°/180° inland rotation before sprinting!
+              outLx = round4(escSign * 0.78);
+              outLy = 0.0;
+              outRx = round4(escSign * 0.45);
+              outBtns = [];
+              pivotExtra = Math.max(0.0, pivotExtra - dtProbe);
+              pmEscLeft = Math.max(0.0, pmEscLeft - dtProbe * 0.35);
+              pmStall = 0.0;
+            } else {
+              // Facing inland away from canal: sustained inland sprint off the brick promenade!
+              const hasMmPm = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+              const mmPm = hasMmPm ? Number(obs.minimapDiff) : 99.0;
+              const uCPm = Number(corridor.hood[1]) || 0.85;
+              if ((hasMmPm && mmPm < 0.45) || uCPm < 0.26) {
+                pmStall += dtProbe;
+              } else {
+                pmStall = Math.max(0.0, pmStall - dtProbe * 2.0);
+              }
+              let deepIdxPm = 4;
+              let deepValPm = -1.0;
+              for (let di = 0; di < 9; di++) {
+                const dv = Number(corridor.D[di]) || 0.5;
+                if (dv > deepValPm) { deepValPm = dv; deepIdxPm = di; }
+              }
+              const xDeepPm = CORRIDOR_X[deepIdxPm];
+              if (uCPm < 0.26 || pmStall >= 0.8) {
+                const leftDPm = ((Number(corridor.D[0]) || 0.5) + (Number(corridor.D[1]) || 0.5) + (Number(corridor.D[2]) || 0.5)) / 3.0;
+                const rightDPm = ((Number(corridor.D[6]) || 0.5) + (Number(corridor.D[7]) || 0.5) + (Number(corridor.D[8]) || 0.5)) / 3.0;
+                let avoidSign = rightDPm >= leftDPm ? 1.0 : -1.0;
+                if (pmWL >= 0.30 && pmWR < 0.15) avoidSign = 1.0;
+                else if (pmWR >= 0.30 && pmWL < 0.15) avoidSign = -1.0;
+                outLx = round4(clamp(avoidSign * 0.65, -0.75, 0.75));
+                outLy = -0.85;
+                outRx = round4(clamp(avoidSign * 0.32, -0.35, 0.35));
+                outBtns = ["cross"];
+              } else if (pmConf >= 0.25 && pmWL >= 0.25 && pmWL > pmWR + 0.10) {
+                outLx = 0.55;
+                outLy = -0.95;
+                outRx = 0.28;
+                outBtns = ["cross"];
+              } else if (pmConf >= 0.25 && pmWR >= 0.25 && pmWR > pmWL + 0.10) {
+                outLx = -0.55;
+                outLy = -0.95;
+                outRx = -0.28;
+                outBtns = ["cross"];
+              } else if (pmConf >= 0.25 && Math.abs(pmLandBear) >= 0.20 && (pmWA + pmWL + pmWR) >= 0.15) {
+                outLx = round4(clamp(pmLandBear * 0.55, -0.55, 0.55));
+                outLy = -0.95;
+                outRx = round4(clamp(pmLandBear * 0.28, -0.30, 0.30));
+                outBtns = ["cross"];
+              } else {
+                outLx = round4(clamp(xDeepPm * 0.35, -0.45, 0.45));
+                outLy = -0.95;
+                outRx = round4(clamp(xDeepPm * 0.18, -0.25, 0.25));
+                outBtns = ["cross"];
+              }
+              pmEscLeft = Math.max(0.0, pmEscLeft - dtProbe);
+            }
+            const C_geoPm = globalThis.__FSM_DRIVING_CORE__;
+            const geoPm = (C_geoPm && typeof C_geoPm.readMinimapGeoShield === "function") ? C_geoPm.readMinimapGeoShield(obs) : null;
+            if (geoPm && (geoPm.cliffActive || geoPm.waterAhead >= 0.25)) {
+              outLx = round4(geoPm.cliffLx);
+              outLy = round4(Math.max(0.0, geoPm.cliffLy));
+              outRx = round4(geoPm.cliffRx);
+              outBtns = [];
+            }
+            globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = pmEscLeft;
+            globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = pivotExtra;
+            globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = pmStall;
+            yield {
+              lx: outLx,
+              ly: outLy,
+              rx: outRx,
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: outBtns,
+              stage: "on_foot",
+              tag: "pos:waterfront_promenade_escape",
+            };
+            const pmdt = stepDt(ctx.obs);
+            totalElapsed += pmdt;
+            continue;
+          }
+        }
+      } else if (obs.s1 !== "on_foot") {
+        globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0.0;
+        globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0.0;
+        globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0.0;
       }
 
       // v134-pit159 (#1116 E159 c05) + v141-pit166 (#1145 E166 c06 f=1195..1255 wooden pier drop-off guard!):

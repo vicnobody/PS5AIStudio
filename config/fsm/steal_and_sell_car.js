@@ -3574,7 +3574,8 @@
             // the deepest horizon depth bin (or road bin if visible) with ZERO radar oscillation to break out
             // of pedestrian malls / restaurants back onto open streets!
             let courtyardSuspectedInVeh = false;
-            if (!globalShadow && !useAssumeAtDoor && onFootNoVehicleSec >= courtyardEscapeAfterSec && ctx.obs && ctx.obs.s1 === "on_foot" && hasOnFootCorridorObs(ctx.obs)) {
+            const promEscActiveNow = Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0;
+            if (!globalShadow && !useAssumeAtDoor && !promEscActiveNow && onFootNoVehicleSec >= courtyardEscapeAfterSec && ctx.obs && ctx.obs.s1 === "on_foot" && hasOnFootCorridorObs(ctx.obs)) {
               onFootNoVehicleSec = 0;
               courtyardBreakouts++;
               const tieSign = (courtyardBreakouts % 2 === 1) ? 1.0 : -1.0;
