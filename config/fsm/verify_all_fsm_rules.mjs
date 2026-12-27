@@ -17296,6 +17296,173 @@ test("Pit Stop 163 (#1129 v138-pit163 — 4/4 Transient 6-Frame On-Foot `s1=in_v
   assert.equal(prematureExit, false, "6-frame uncorroborated s1=in_vehicle blip on foot must NOT exit lock_and_approach_target as already_in_vehicle!");
 });
 
+test("Pit Stop 164 (#1135 v139-pit164 — 1/4 Dead-End Barge/Seawall V-Corner 180° Reverse Open-Water Escape on E164 c04 f=2800): pinched between steel barge left (D[0]=0.08, uL=0.20) & concrete seawall right (D[8]=0.28, uR=0.39) with open water left (wL=1.00, wR=0.00, lB=+1.00) & low optical flow (flw=0.012), executes pos:swim_to_shore_reverse_180 Phase A (ly=+1.0, rx=-0.42 LEFT toward open water!) + Phase B (ly=-1.0, rx=0.0 open-water stroke, 0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.85 });
+  h.start("swim_to_shore_sf", { maxDurationSec: 20.0 });
+  let phaseATicks = 0;
+  let phaseBTicks = 0;
+  let firstRevTick = -1;
+  for (let i = 0; i < 160; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 3.5,
+      minimapDiff: 1.86,
+      flowMagMean: 0.012,
+      waterFrac: 0.25,
+      upperHoodLCR: [0.20, 0.85, 0.39],
+      corridorDepth9: [0.08, 0.27, 0.91, 0.92, 0.91, 0.80, 0.58, 0.42, 0.28],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.94, waterAhead: 0.50, waterLeft: 1.00, waterRight: 0.00, landBearing: 1.00, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masked inputs in reverse_180");
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") {
+      if (firstRevTick < 0) firstRevTick = i;
+      assert.equal(r.action.stage, "on_foot");
+      if (r.action.ly >= 0.9) {
+        assert.ok(r.action.rx <= -0.35, `Phase A must rotate LEFT toward open waterLeft=1.00, got rx=${r.action.rx}`);
+        phaseATicks++;
+      } else if (r.action.ly <= -0.9) {
+        assert.equal(r.action.rx, 0.0, "Phase B must swim straight out into open water");
+        phaseBTicks++;
+      }
+    }
+  }
+  assert.ok(firstRevTick >= 0 && firstRevTick <= 55, `dual-wall V-notch must trigger reverse_180 within ~5s, got tick=${firstRevTick}`);
+  assert.ok(phaseATicks >= 30, `Phase A 3.6s reverse-180 back-out must run >=30 ticks, got ${phaseATicks}`);
+  assert.ok(phaseBTicks >= 40, `Phase B 9.5s open-water escape must run >=40 ticks, got ${phaseBTicks}`);
+});
+
+test("Pit Stop 164 (#1135 v139-pit164 — 2/4 Cross-Slice Water-Edge `on_foot` Amnesia Guard): fake `reached_shore` while still surrounded by water (`wL=1.00, wA=0.50, roadFrac=0`) preserves `__SWIM_V_CORNER_TRAP_SEC__` across slice re-entry so `pos:swim_to_shore_reverse_180` fires reliably, while genuine dry asphalt (`roadFrac=0.30`) cleanly resets it to 0!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  // Slice 1: 10s pinned beside seawall (flw=0.012) -> 3.0s water-edge s1=on_foot flicker -> exits reached_shore
+  h.start("swim_to_shore_sf", { maxDurationSec: 18.0 });
+  for (let i = 0; i < 140; i++) {
+    const flickerFoot = i >= 100;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: flickerFoot ? "on_foot" : "in_water",
+      motion: 3.5,
+      minimapDiff: 2.8,
+      flowMagMean: 0.012,
+      roadFrac: 0.0,
+      waterFrac: flickerFoot ? 0.0 : 0.25,
+      upperHoodLCR: [0.80, 0.78, 0.32],
+      corridorDepth9: [0.82, 0.81, 0.83, 0.84, 0.85, 0.70, 0.52, 0.35, 0.19],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.95, waterAhead: 0.50, waterLeft: 1.00, waterRight: 0.00, landBearing: 1.00, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+  }
+  assert.ok(Number(h.sandbox.globalThis.__SWIM_V_CORNER_TRAP_SEC__) >= 8.0, "water-edge fake reached_shore must preserve __SWIM_V_CORNER_TRAP_SEC__!");
+
+  // Slice 2: re-enters water -> only needs ~4-5s more to trigger pos:swim_to_shore_reverse_180!
+  h.start("swim_to_shore_sf", { maxDurationSec: 15.0 });
+  let sawRevSlice2 = false;
+  for (let i = 0; i < 80; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 3.5,
+      minimapDiff: 2.8,
+      flowMagMean: 0.012,
+      roadFrac: 0.0,
+      waterFrac: 0.25,
+      upperHoodLCR: [0.80, 0.78, 0.32],
+      corridorDepth9: [0.82, 0.81, 0.83, 0.84, 0.85, 0.70, 0.52, 0.35, 0.19],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.95, waterAhead: 0.50, waterLeft: 1.00, waterRight: 0.00, landBearing: 1.00, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") { sawRevSlice2 = true; break; }
+  }
+  assert.equal(sawRevSlice2, true, "preserved __SWIM_V_CORNER_TRAP_SEC__ must trigger pos:swim_to_shore_reverse_180 rapidly on slice 2!");
+
+  // Slice 3: genuine dry asphalt (`roadFrac=0.30, waterSum=0`) resets __SWIM_V_CORNER_TRAP_SEC__ to 0!
+  h.sandbox.globalThis.__SWIM_V_CORNER_TRAP_SEC__ = 10.0;
+  h.sandbox.globalThis.__SWIM_REV180_LEFT_SEC__ = 0;
+  h.start("swim_to_shore_sf", { maxDurationSec: 6.0 });
+  for (let i = 0; i < 40; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.30, waterFrac: 0.0,
+      corridorRoad9: [0.2, 0.4, 0.6, 0.7, 0.7, 0.7, 0.6, 0.4, 0.2],
+      minimapGeo: { landConf: 0.95, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.80 },
+    }));
+    if (r.done) break;
+  }
+  assert.equal(Number(h.sandbox.globalThis.__SWIM_V_CORNER_TRAP_SEC__) || 0, 0, "genuine dry asphalt shore exit must cleanly reset __SWIM_V_CORNER_TRAP_SEC__!");
+});
+
+test("Pit Stop 164 (#1135 v139-pit164 — 3/4 Post-Detour Fast Escalation to 180° Reverse Swim): once seawall_detour has already completed once without freeing Jason (`__SWIM_DETOUR_COMPLETED_COUNT__ >= 1`), remaining low-flow pinned beside a seawall escalates to `pos:swim_to_shore_reverse_180` within 6.5s (0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.85 });
+  h.sandbox.globalThis.__SWIM_DETOUR_COMPLETED_COUNT__ = 1;
+  h.start("swim_to_shore_sf", { maxDurationSec: 12.0 });
+  let revTick = -1;
+  for (let i = 0; i < 90; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 3.5,
+      minimapDiff: 3.0,
+      flowMagMean: 0.013,
+      waterFrac: 0.25,
+      upperHoodLCR: [0.76, 0.74, 0.32],
+      corridorDepth9: [0.80, 0.80, 0.80, 0.80, 0.80, 0.72, 0.55, 0.38, 0.25],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.90, waterAhead: 0.08, waterLeft: 1.00, waterRight: 0.00, landBearing: 1.00, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") { revTick = i; break; }
+  }
+  assert.ok(revTick >= 0 && revTick <= 68, `post-detour pin must escalate to reverse_180 within ~6.5s, got tick=${revTick}`);
+});
+
+test("Pit Stop 164 (#1135 v139-pit164 — 4/4 `lock_and_approach_target` False `seawall_ladder_climb_up` Breaker on E164 c04 f=400): (a) open-water bobbing (`u=[0.82, 0.84, 0.78], mot=6.45, flw=0.010`) NEVER triggers false `seawall_ladder_climb_up`, (b) after 2 failed angled climbs without reaching asphalt, triggers K6-clean 180° back-out `pos:swim_to_shore_reverse_180` (`ly=+1.0, rx=-0.42`!) instead of pushing into wall forever!", () => {
+  // (a) Exact E164 c04 f=400 open-water bobbing -> MUST NOT trigger seawall_ladder_climb_up!
+  const hBob = createHost({ matcher: () => 0.0 });
+  hBob.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 10.0;
+  hBob.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let falseClimbBob = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = hBob.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 6.45, motionEma: 6.45, flowMagMean: 0.010, roadFrac: 0.0, vehFrac: 0.0,
+      upperHoodLCR: [0.82, 0.84, 0.78],
+      corridorDepth9: [0.81, 0.83, 0.81, 0.85, 0.85, 0.84, 0.80, 0.78, 0.77],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.73, waterAhead: 0.00, waterLeft: 1.00, waterRight: 0.21, landBearing: 0.68, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up") falseClimbBob++;
+  }
+  assert.equal(falseClimbBob, 0, "open-water bobbing (u=[0.82,0.84,0.78], mot=6.45) must NEVER trigger false seawall_ladder_climb_up!");
+
+  // (b) After 2 failed angled ladder climbs without reaching asphalt -> triggers 180° back-out (`ly=+1.0, rx=-0.42`)!
+  const hFail = createHost({ matcher: () => 0.0 });
+  hFail.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 10.0;
+  hFail.sandbox.globalThis.__SEAWALL_LADDER_UP_FAILS__ = 2;
+  hFail.start("lock_and_approach_target", { timeoutSec: 6.0 });
+  let rev180LockTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hFail.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.70, motionEma: 0.70, flowMagMean: 0.015, roadFrac: 0.0, vehFrac: 0.0,
+      upperHoodLCR: [0.75, 0.35, 0.30],
+      corridorDepth9: [0.75, 0.70, 0.60, 0.45, 0.35, 0.35, 0.32, 0.30, 0.28],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.85, waterAhead: 0.05, waterLeft: 1.00, waterRight: 0.00, landBearing: 1.00, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") {
+      assert.equal(r.action.ly, 1.0);
+      assert.ok(r.action.rx <= -0.35);
+      rev180LockTicks++;
+    }
+  }
+  assert.ok(rev180LockTicks >= 15, `after 2 failed angled ladder climbs, must execute 180° reverse back-out, got ${rev180LockTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

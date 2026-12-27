@@ -2155,6 +2155,14 @@
     // Track consecutive failed 2.5s `swim_to_shore_ladder_climb` holds — after >=2 failed climbs against
     // a smooth concrete wall (even when `minimapGeo.landConf === 0`!), immediately launch a 12s parallel seawall detour!
     let consecutiveFailedLadderClimbs = Number(globalThis.__SWIM_FAILED_LADDER_CLIMBS__) || 0;
+    // v139-pit164 (#1135 E164 c03..c07 408s barge/seawall V-corner dead-end trap!):
+    // Persistent cross-slice V-corner trap timer + 180° reverse open-water back-out escape (`ly=+1.0, rx=±0.42`
+    // Phase A 3.6s -> open-water escape stroke Phase B 9.5s, 0 K6 masks!). Only cleared on genuine dry asphalt/land!
+    let vCornerTrapSec = Number(globalThis.__SWIM_V_CORNER_TRAP_SEC__) || 0;
+    let rev180LeftSec = Number(globalThis.__SWIM_REV180_LEFT_SEC__) || 0;
+    let rev180PhaseASec = Number(globalThis.__SWIM_REV180_PHASEA_SEC__) || 0;
+    let rev180TurnSign = Number(globalThis.__SWIM_REV180_TURN_SIGN__) || -1.0;
+    let detourCompletedCount = Number(globalThis.__SWIM_DETOUR_COMPLETED_COUNT__) || 0;
     let swimHoodAnchor = null;
     let noDivePromptSec = 0;
     let everSawDivePrompt = false;
@@ -2277,13 +2285,47 @@
 
       if (!isInWaterNow(obs, ctx, { alreadyInSwim: true })) {
         outOfWaterSec += dt;
-        if (s1 === "in_vehicle" || outOfWaterSec >= p.shoreExitConfirmSec) {
+        const mgExitPre = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+        const exitWaterSumPre = mgExitPre
+          ? ((Number(mgExitPre.waterAhead) || 0) + (Number(mgExitPre.waterLeft) || 0) + (Number(mgExitPre.waterRight) || 0))
+          : 0.0;
+        const exitRoadFracPre = Number(obs.roadFrac) || 0.0;
+        const exitRoad9Pre = extractRoad9(obs).R;
+        let exitMaxRoad9Pre = 0.0;
+        for (let ri = 0; ri < 9; ri++) { if (exitRoad9Pre[ri] > exitMaxRoad9Pre) exitMaxRoad9Pre = exitRoad9Pre[ri]; }
+        const minimapSaysWaterPre = Boolean(
+          mgExitPre &&
+          Number(mgExitPre.landConf) >= 0.45 &&
+          (
+            (exitWaterSumPre >= 0.65 && (Number(mgExitPre.roadAhead) || 0) < 0.08) ||
+            (exitWaterSumPre >= 0.85 && exitMaxRoad9Pre < 0.08)
+          )
+        );
+        const genuinelyOnDryLand = Boolean(
+          s1 === "in_vehicle" ||
+          (!minimapSaysWaterPre && (
+            exitRoadFracPre >= 0.05 ||
+            exitMaxRoad9Pre >= 0.10 ||
+            (mgExitPre && Number(mgExitPre.landConf) >= 0.50 && exitWaterSumPre < 0.35) ||
+            (!mgExitPre && exitRoadFracPre >= 0.02)
+          ))
+        );
+        // v139-pit164 (#1135): Never let a water-edge `s1="on_foot"` flicker abort an active 180° reverse back-out
+        // before Phase A+B finishes unless Jason is genuinely on dry land/road!
+        if (s1 === "in_vehicle" || (outOfWaterSec >= p.shoreExitConfirmSec && !(rev180LeftSec > 0 && !genuinelyOnDryLand))) {
           globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
           globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = 0;
           globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
           globalThis.__SWIM_DETOUR_LEFT_SEC__ = 0;
           globalThis.__SWIM_DETOUR_AWAY_SEC__ = 0;
           globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
+          if (genuinelyOnDryLand) {
+            globalThis.__SWIM_V_CORNER_TRAP_SEC__ = 0;
+            globalThis.__SWIM_DETOUR_COMPLETED_COUNT__ = 0;
+            globalThis.__SWIM_REV180_LEFT_SEC__ = 0;
+            globalThis.__SWIM_REV180_PHASEA_SEC__ = 0;
+            globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+          }
           if (s1 !== "in_vehicle") {
             globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
           }
@@ -2341,6 +2383,100 @@
       const mgDetConf = mgDetPre ? (Number(mgDetPre.landConf) || 0.0) : 0.0;
       const mgDetLB = (mgDetPre && Number.isFinite(Number(mgDetPre.landBearing))) ? Number(mgDetPre.landBearing) : 0.0;
       const jammedAgainstSeawallNow = Boolean(mgDetPre && mgDetWA < 0.12 && mgDetConf >= 0.75);
+
+      // v139-pit164 (#1135 E164 c03..c07 408s steel barge hull + concrete seawall V-corner water trap!):
+      // Detect dead-end water pocket via:
+      //  (a) Dual-wall V-notch (`min(uL, D[0], D[1]) < 0.42 && min(uR, D[7], D[8]) < 0.42`) with low optical flow
+      //      or low progress -> fast 4.5s breakout!
+      //  (b) Single-wall low-flow pin (`flowMagMean < 0.020` beside seawall/barge `min(uL/D01, uR/D78) < 0.46` or
+      //      asymmetric minimap water `wL+wR >= 0.85 && min(wL,wR) <= 0.15`) or low-displacement dead-end (`mmDiff < 2.2`)
+      //      -> triggers at 14.0s (or 6.0s if `seawall_detour` already ran once without escaping!).
+      // Executes uninterrupted 13.1s `pos:swim_to_shore_reverse_180` (Phase A 3.6s `ly=+1.0` reverse back-out +
+      // `rx=±0.42` 180° camera turn toward open water -> Phase B 9.5s sustained open-water escape stroke, 0 K6 masks!).
+      const hasFlowSw = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+      const flowSw = hasFlowSw ? Number(obs.flowMagMean) : 99.0;
+      const leftPinchD = Math.min(uL, D[0], D[1]);
+      const rightPinchD = Math.min(uR, D[7], D[8]);
+      const bothSidesVNotch = Boolean(leftPinchD < 0.42 && rightPinchD < 0.42 && (uC >= 0.50 || D[4] >= 0.55));
+      const sideWallLowFlowPin = Boolean(
+        hasFlowSw && flowSw < 0.020 && (
+          leftPinchD < 0.46 ||
+          rightPinchD < 0.46 ||
+          frontWallClose ||
+          (mgDetConf >= 0.50 && (mgDetWL + mgDetWR) >= 0.85 && Math.min(mgDetWL, mgDetWR) <= 0.15)
+        )
+      );
+      const mmLowProgDeadEnd = Boolean(
+        hasMmDiffSwim && mmDiffSwim < 2.2 && motion < 2.5 &&
+        (leftPinchD < 0.48 || rightPinchD < 0.48 || frontWallClose)
+      );
+      if (rev180LeftSec <= 0 && seawallDetourLeftSec <= 0) {
+        if (bothSidesVNotch && ((hasFlowSw && flowSw < 0.024) || (hasMmDiffSwim && mmDiffSwim < 3.5) || motion < 2.5)) {
+          vCornerTrapSec += dt * 3.0;
+        } else if (sideWallLowFlowPin || mmLowProgDeadEnd) {
+          vCornerTrapSec += dt;
+        } else if ((hasFlowSw && flowSw >= 0.032) || (hasMmDiffSwim && mmDiffSwim >= 6.5 && !bothSidesVNotch)) {
+          vCornerTrapSec = Math.max(0, vCornerTrapSec - dt * 0.5);
+        }
+        globalThis.__SWIM_V_CORNER_TRAP_SEC__ = vCornerTrapSec;
+        const trigRev180 = Boolean(
+          (!jammedAgainstSeawallNow && (vCornerTrapSec + 1e-6) >= 14.0) ||
+          (detourCompletedCount >= 1 && (vCornerTrapSec + 1e-6) >= 6.0) ||
+          (vCornerTrapSec + 1e-6) >= 35.0
+        );
+        if (trigRev180) {
+          vCornerTrapSec = 0;
+          globalThis.__SWIM_V_CORNER_TRAP_SEC__ = 0;
+          globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
+          seawallFailSec = 0;
+          seawallDetourLeftSec = 0;
+          seawallDetourAwaySec = 0;
+          globalThis.__SWIM_DETOUR_LEFT_SEC__ = 0;
+          globalThis.__SWIM_DETOUR_AWAY_SEC__ = 0;
+          committedWallFollowLeftSec = 0;
+          committedTurnLeftSec = 0;
+          climbPulseLeftSec = 0;
+          ladderClimbHoldLeftSec = 0;
+          // Choose turn direction STRICTLY toward open water (away from concrete seawall / landBearing!)
+          rev180TurnSign = (mgDetConf >= 0.30 && Math.abs(mgDetWL - mgDetWR) >= 0.25)
+            ? (mgDetWL > mgDetWR ? -1.0 : 1.0)
+            : ((mgDetConf >= 0.30 && Math.abs(mgDetLB) >= 0.25)
+              ? (mgDetLB >= 0 ? -1.0 : 1.0)
+              : (uL >= uR ? -1.0 : 1.0));
+          rev180PhaseASec = 3.6;
+          rev180LeftSec = 13.1; // 3.6s Phase A reverse-180 back-out + 9.5s Phase B sustained open-water escape!
+          globalThis.__SWIM_REV180_TURN_SIGN__ = rev180TurnSign;
+          globalThis.__SWIM_REV180_PHASEA_SEC__ = rev180PhaseASec;
+          globalThis.__SWIM_REV180_LEFT_SEC__ = rev180LeftSec;
+        }
+      }
+      if (rev180LeftSec > 0) {
+        const periodRev = Math.max(0.18, p.strokePulsePeriodSec);
+        const strokeTapRev = (strokeClock % periodRev) < (periodRev * 0.45);
+        const inRevPhaseA = rev180PhaseASec > 0;
+        const revLx = inRevPhaseA
+          ? clamp(rev180TurnSign * 0.35, -0.85, 0.85)
+          : clamp(rev180TurnSign * 0.20, -0.85, 0.85);
+        const revLy = inRevPhaseA ? 1.0 : -1.0;
+        const revRx = inRevPhaseA ? clamp(rev180TurnSign * 0.42, -0.42, 0.42) : 0.0;
+        rev180LeftSec = Math.max(0, rev180LeftSec - dt);
+        rev180PhaseASec = Math.max(0, rev180PhaseASec - dt);
+        globalThis.__SWIM_REV180_LEFT_SEC__ = rev180LeftSec;
+        globalThis.__SWIM_REV180_PHASEA_SEC__ = rev180PhaseASec;
+        yield {
+          lx: revLx,
+          ly: revLy,
+          rx: revRx,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: strokeTapRev ? ["cross"] : [],
+          stage: "on_foot",
+          tag: "pos:swim_to_shore_reverse_180",
+        };
+        elapsed += dt;
+        continue;
+      }
       if (seawallDetourLeftSec <= 0) {
         if (jammedAgainstSeawallNow) {
           globalThis.__SWIM_SEAWALL_TRAP_SEC__ = (Number(globalThis.__SWIM_SEAWALL_TRAP_SEC__) || 0) + dt;
@@ -2384,6 +2520,10 @@
         seawallDetourAwaySec = Math.max(0, seawallDetourAwaySec - dt);
         globalThis.__SWIM_DETOUR_LEFT_SEC__ = seawallDetourLeftSec;
         globalThis.__SWIM_DETOUR_AWAY_SEC__ = seawallDetourAwaySec;
+        if (seawallDetourLeftSec <= 0) {
+          detourCompletedCount++;
+          globalThis.__SWIM_DETOUR_COMPLETED_COUNT__ = detourCompletedCount;
+        }
         yield {
           lx: clamp(detLx, -0.85, 0.85),
           ly: -1.0,

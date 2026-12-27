@@ -722,6 +722,8 @@
     let waterfrontRetreatCount = 0;
     let seawallLadderStallSec = 0.0;
     let seawallLadderClimbLeftSec = 0.0;
+    let seawallRev180LeftSec = 0.0;
+    let seawallRev180Sign = -1.0;
     let fastTrafficOnlySec = 0.0;
     let glassWallStallSec = 0.0;
     let inVehConfirmSec = 0.0;
@@ -928,7 +930,18 @@
           c.recentlyExitedWater ||
           (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0)
         );
-        const lowHorizOrWallLad = Boolean(uCValLad < 0.45 || minULad < 0.35 || motLad < 1.2 || (hasFlowLad && flowLad < 0.025));
+        // v139-pit164 (#1135 E164 c03/c04 1,787f false `seawall_ladder_climb_up` pushing into barge/seawall V-corner):
+        // Reset ladder-up fail counter on dry road; require genuine close wall or stalled climbing (`uC < 0.50 || minU < 0.40 || mot < 1.5`)
+        // so bobbing in open water (`u=[0.82, 0.84, 0.78], mot=6.45, flw=0.010`) NEVER triggers false ladder climbs;
+        // and after >=2 failed angled climbs without reaching asphalt, pivot 180° back out into open water (`pos:swim_to_shore_reverse_180`)!
+        if (corridor.maxRoad9 >= 0.12 || (Number(obs.roadFrac) || 0) >= 0.08) {
+          globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+        }
+        const ladderUpFailsNow = Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0;
+        const lowHorizOrWallLad = Boolean(
+          (uCValLad < 0.45 || minULad < 0.35 || motLad < 1.2) ||
+          (hasFlowLad && flowLad < 0.025 && (uCValLad < 0.50 || minULad < 0.40 || motLad < 1.5))
+        );
         const headOnLadderNow = Boolean(
           mgPier && lWA <= 0.05 && lWL >= 0.45 && lWR >= 0.45 && lConf >= 0.80 && Math.abs(lBear) <= 0.35
         );
@@ -941,6 +954,51 @@
           (wfLad >= 0.10 || uCValLad < 0.45 || minULad < 0.35) &&
           (motLad < 1.2 || (hasFlowLad && flowLad < 0.025))
         );
+        if (seawallRev180LeftSec > 0) {
+          seawallRev180LeftSec = Math.max(0.0, seawallRev180LeftSec - dtProbe);
+          track.locked = false;
+          phase = "acquire_target";
+          yield {
+            lx: clamp(seawallRev180Sign * 0.35, -0.85, 0.85),
+            ly: 1.0,
+            rx: clamp(seawallRev180Sign * 0.42, -0.42, 0.42),
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:swim_to_shore_reverse_180",
+          };
+          const rdt180 = stepDt(ctx.obs);
+          totalElapsed += rdt180;
+          continue;
+        }
+        const blockedByRepeatedLadderFails = Boolean(!headOnLadderNow && ladderUpFailsNow >= 2 && (angledGeoLadderNow || washedOutRecentLadderNow));
+        if (blockedByRepeatedLadderFails) {
+          globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+          seawallLadderStallSec = 0.0;
+          seawallLadderClimbLeftSec = 0.0;
+          seawallRev180Sign = (lConf >= 0.30 && Math.abs(lWL - lWR) >= 0.25)
+            ? (lWL > lWR ? -1.0 : 1.0)
+            : (uLLad >= uRLad ? -1.0 : 1.0);
+          seawallRev180LeftSec = 3.6;
+          track.locked = false;
+          phase = "acquire_target";
+          yield {
+            lx: clamp(seawallRev180Sign * 0.35, -0.85, 0.85),
+            ly: 1.0,
+            rx: clamp(seawallRev180Sign * 0.42, -0.42, 0.42),
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:swim_to_shore_reverse_180",
+          };
+          const rdt180b = stepDt(ctx.obs);
+          totalElapsed += rdt180b;
+          continue;
+        }
         const onSeawallLadderNow = headOnLadderNow || angledGeoLadderNow || washedOutRecentLadderNow;
         if (onSeawallLadderNow) {
           if (motLad < 1.2 || recentWaterExitNow) {
@@ -961,6 +1019,9 @@
         }
         if (seawallLadderClimbLeftSec > 0) {
           seawallLadderClimbLeftSec = Math.max(0.0, seawallLadderClimbLeftSec - dtProbe);
+          if (seawallLadderClimbLeftSec <= 0 && corridor.maxRoad9 < 0.08 && (Number(obs.roadFrac) || 0) < 0.05) {
+            globalThis.__SEAWALL_LADDER_UP_FAILS__ = (Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0) + 1;
+          }
           track.locked = false;
           track.dipStreak = 0;
           closeContactStreakSec = 0.0;
