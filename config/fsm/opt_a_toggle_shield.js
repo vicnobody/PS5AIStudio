@@ -359,6 +359,8 @@
     let causalVehicleLatched = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
     let everSawGps = Boolean(c.hadActiveGps);
     let sawLiveGpsInSlice = false;
+    let lastGpsSeenSec = Boolean(c.payNSprayMarked || c.hadActiveGps) ? 0.0 : 999.0;
+    let staleGpsOnFootSec = 0;
     let gpsClearedSec = 0;
     const latchedExitOnFootSec = Math.max(exitOnFootSec, 3.5);
     let stuckThrottleSec = 0;
@@ -1077,7 +1079,20 @@
         const destOpenStealthOpt = Boolean(rtStealthOpt && rtStealthOpt.destInMinimap === true && rtStealthOpt.destOnCooldown !== true);
         const destDistStealthOpt = (destOpenStealthOpt && Number.isFinite(Number(rtStealthOpt.destDistNorm))) ? Number(rtStealthOpt.destDistNorm) : 1.0;
         const inVehStealthOpt = Boolean(obs.s1 === "in_vehicle" || causalVehicleLatched);
-        const hasPayNSprayRouteOpt = Boolean(gpsActiveNow || destOpenStealthOpt);
+        // v177-stealth-gps-and-conversion-cure (#1490 E207 c07 f=1767 1★ flash washout & c09 f=3992 map-close repaint):
+        // Latch `lastGpsSeenSec` (<= 12.0s grace across red/blue minimap flash washouts) AND honor `c.payNSprayMarked`
+        // / `c.hadActiveGps` so 1-frame GPS dropouts under 1★/2★ NEVER hijack a Pay 'n' Spray drive into `evade_police_drive`!
+        if (gpsActiveNow || destOpenStealthOpt) {
+          lastGpsSeenSec = 0;
+        } else {
+          lastGpsSeenSec = Math.min(999, lastGpsSeenSec + dt);
+        }
+        const hasPayNSprayRouteOpt = Boolean(
+          gpsActiveNow ||
+          destOpenStealthOpt ||
+          lastGpsSeenSec <= 12.0 ||
+          Boolean(c.payNSprayMarked || c.hadActiveGps)
+        );
         const shopOcrStealthOpt = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
         const sirenStealthOpt = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
         const inHiddenAlleyOpt = Boolean(
@@ -1942,6 +1957,45 @@
             elapsed: elapsed,
           };
         }
+        // v177-stealth-gps-and-conversion-cure (#1490 E207 c16 25s stale gps=1.00 standing outside open SUV door!):
+        // Never let stale `minimapGpsConf >= 0.35` sustain driving while `s1 === "on_foot"` AND live Stage-5.3 traffic
+        // confirms no ego vehicle (`egoCarVisible === false && egoCarCoverage <= 0.08 && egoHeightFrac <= 0.05 && vehFrac < 0.08`)
+        // for >= 2.0s (or >= 0.5s when on-foot prompts `觀看`/`打開`/`複製鑰匙` are visible)!
+        const trStaleGps = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+        const evStaleGps = (trStaleGps && trStaleGps.egoVehicle && typeof trStaleGps.egoVehicle === "object") ? trStaleGps.egoVehicle : null;
+        const noEgoCarStandingOnFoot = Boolean(
+          obs.s1 === "on_foot" &&
+          gpsActiveNow &&
+          trStaleGps &&
+          trStaleGps.egoCarVisible === false &&
+          (!Number.isFinite(Number(trStaleGps.egoCarCoverage)) || Number(trStaleGps.egoCarCoverage) <= 0.08) &&
+          (!evStaleGps || !Number.isFinite(Number(evStaleGps.egoHeightFrac)) || Number(evStaleGps.egoHeightFrac) <= 0.05) &&
+          (obs.vehFrac === undefined || obs.vehFrac === null || Number(obs.vehFrac) < 0.08)
+        );
+        const onFootPromptStanding = Boolean(
+          noEgoCarStandingOnFoot &&
+          Array.isArray(obs.v3LiveOCRSample) &&
+          /(?:觀看|打開|複製鑰匙)/.test(obs.v3LiveOCRSample.join(" ").replace(/\s+/g, ""))
+        );
+        if (noEgoCarStandingOnFoot) {
+          staleGpsOnFootSec += dt;
+        } else {
+          staleGpsOnFootSec = 0;
+        }
+        if ((staleGpsOnFootSec + 1e-6) >= (onFootPromptStanding ? 0.50 : 2.0)) {
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          return {
+            ok: true,
+            reason: "stale_gps_standing_on_foot",
+            s1: "on_foot",
+            needsHotwire: sawK3,
+            causalVehicleLatched: false,
+            vehicleConfirmedDriven: false,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        }
         if (obs.s1 === "map" && (mapStateSec + 1e-6) >= 1.0) {
           // Pit Stop 27 (#571 c05 33.9s map zoom-out): Return state_changed:map after 1.0s debounce
           // so steal_and_sell_car immediately closes the Map with K6-clean circle taps!
@@ -2192,13 +2246,20 @@
       // and NOT under wanted police pursuit or active reverse/unstuck/bay-realign.
       // Emits K6-clean `stage: "qte_lockpick"` (`r2=0, l2=0, lx=0, rx=sameSign(arrowHeadingDeg)*[0.55..0.85]`) until
       // `|arrowHeadingDeg| <= 18°` (2.5s max-hold safety timeout + 4.0s cooldown; 0 edits to static_guards.js!).
+      // v177-stealth-gps-and-conversion-cure (#1490 E207 c05->c06 f=0..18 `賽樂斯特 PMP 700` drag-out in 0.3s!):
+      // Suppress stationary `r2=0` `camera_align_to_car_nose` for the first 3.5s after a fresh steal or Map close
+      // (`suppressEarlyCameraAlignSec` / `postStealWindowSec > 0`) so angry owners cannot yank Jason out!
+      const earlyCameraAlignSuppressSec = Number(c.suppressEarlyCameraAlignSec) > 0
+        ? Number(c.suppressEarlyCameraAlignSec)
+        : (Number(c.postStealWindowSec) > 0 ? 3.5 : 0);
       const inActiveEscapeOrBayAlign = Boolean(
         egoUnstuckLeftSec > 0 || unstuckLeftSec > 0 || guardrailEscapeLeftSec > 0 ||
         courtyardBayRealignLeftSec > 0 || courtyardBayPullInLeftSec > 0 ||
         closeBayOffsetPhase1LeftSec > 0 || closeBayOffsetPhase2LeftSec > 0 ||
         flippedRollPhase1LeftSec > 0 || flippedRollPhase2LeftSec > 0 ||
         wantedActiveThisTick ||
-        sinceWantedSec <= 3.5
+        sinceWantedSec <= 3.5 ||
+        (earlyCameraAlignSuppressSec > 0 && elapsed < earlyCameraAlignSuppressSec)
       );
       const k3EngineOffAlign = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
       const canCameraAlignNow = Boolean(
@@ -2538,6 +2599,7 @@
         inDrivingContext &&
         !isRealMenuNow &&
         obs.s1 !== "map" &&
+        !(obs.s1 === "on_foot" && obs.traffic && obs.traffic.egoCarVisible === false && (!Number.isFinite(Number(obs.traffic.egoCarCoverage)) || Number(obs.traffic.egoCarCoverage) <= 0.08) && (obs.vehFrac === undefined || obs.vehFrac === null || Number(obs.vehFrac) < 0.08)) &&
         passengerSeatProbeCooldownSec <= 0 &&
         passengerSeatProbesUsed < 2 &&
         C && typeof C.detectPassengerSeatOcr === "function" &&

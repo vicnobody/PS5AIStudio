@@ -23330,6 +23330,176 @@ test("Pit Stop 207 (#1479 v176-onfoot-canopy-marina-alcove-cure — 4/4 Top-Down
   assert.ok(ledgeSideTicks >= 16, `E206 c15 ledge escape MUST follow pitch reset with 1.8s pos:ledge_sidestep_escape, got ${ledgeSideTicks}`);
 });
 
+test("Pit Stop 208 (#1490 v177-stealth-gps-and-conversion-cure — 1/4 1★/2★ GPS Flash-Washout & Map-Close Repaint Stealth Immunity (E207 c07 & c09)): (a) 1★ red minimap flash washing gps 0.95->0.00 for 2s stays cleanly in corridor_sf_drive (0 evade detours), (b) payNSprayMarked=true with 1-frame gps=0.00 repaint stays on route, (c) un-marked no-GPS wanted STILL launches evade_police_sf!", () => {
+  // (a) E207 c07 f=1766..1767: 1★ rolling with GPS 0.95 -> flashes to 0.00 for 2.0s -> 0 evade detours!
+  const hFlash = createHost({ matcher: () => 0.0 });
+  hFlash.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let flashEvade = 0, flashDrive = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hFlash.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 6.0, egoSpeed: 0.25, minimapDiff: 8.5,
+      minimapGpsConf: i < 5 ? 0.95 : 0.0, // 1★ red flash washes out cyan GPS!
+      minimapNavSteer: 0.10, isWanted: true, wantedLevel: 1,
+      upperHoodLCR: [0.80, 0.85, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.88, 0.85, 0.85, 0.8, 0.8],
+      corridorRoad9:  [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag && r.action.tag.indexOf("evade_police") >= 0) flashEvade++;
+    if (r.action.tag === "pos:corridor_sf_drive") flashDrive++;
+  }
+  assert.equal(flashEvade, 0, `1★ GPS flash washout (2.5s <= 12s grace) MUST NOT detour to evade_police_sf, got ${flashEvade}`);
+  assert.ok(flashDrive >= 25, `must stay steadily in corridor_sf_drive across red minimap flash, got ${flashDrive}`);
+
+  // (b) E207 c09 f=3992: payNSprayMarked=true right after closing Map (before HUD paints cyan GPS -> gps=0.00)!
+  const hMarked = createHost({ matcher: () => 0.0 });
+  hMarked.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, payNSprayMarked: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let markedEvade = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = hMarked.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 5.0, egoSpeed: 0.22, minimapDiff: 6.0,
+      minimapGpsConf: i < 5 ? 0.0 : 1.0, isWanted: true, wantedLevel: 1,
+      upperHoodLCR: [0.80, 0.85, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.88, 0.85, 0.85, 0.8, 0.8],
+      corridorRoad9:  [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+    }));
+    if (r.done) break;
+    if (r.action.tag && r.action.tag.indexOf("evade_police") >= 0) markedEvade++;
+  }
+  assert.equal(markedEvade, 0, `payNSprayMarked=true with 0.5s map-close GPS repaint MUST emit 0 evade detours, got ${markedEvade}`);
+
+  // (c) Unmarked no-GPS wanted (`payNSprayMarked=false, gps=0.0` from tick 0) STILL launches evade_police_sf!
+  const hNoGps = createHost({ matcher: () => 0.0 });
+  hNoGps.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, payNSprayMarked: false });
+  let sawNoGpsEvade = false;
+  for (let i = 0; i < 15; i++) {
+    const r = hNoGps.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 5.0, egoSpeed: 0.22, minimapDiff: 6.0,
+      minimapGpsConf: 0.0, isWanted: true, wantedLevel: 1,
+      upperHoodLCR: [0.80, 0.85, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.88, 0.85, 0.85, 0.8, 0.8],
+      corridorRoad9:  [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+    }));
+    if (r.done) break;
+    if (r.action.tag && r.action.tag.indexOf("evade_police") >= 0) { sawNoGpsEvade = true; break; }
+  }
+  assert.equal(sawNoGpsEvade, true, "unmarked no-GPS wanted MUST still launch evade_police_sf!");
+});
+
+test("Pit Stop 208 (#1490 v177-stealth-gps-and-conversion-cure — 2/4 Suppress Stationary camera_align_to_car_nose for First 3.5s After Steal/Map-Close (E207 c05->c06 f=0..18)): postStealWindowSec/suppressEarlyCameraAlignSec pulls away with r2>0 (0 camera_align stops during 0..3.5s) and resumes Option A alignment after 3.5s!", () => {
+  const hEarly = createHost({ matcher: () => 0.0 });
+  hEarly.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, postStealWindowSec: 35.0, suppressEarlyCameraAlignSec: 3.5, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let earlyAlignTicks = 0, earlyThrottleTicks = 0, post35AlignTicks = 0;
+  for (let i = 0; i < 50; i++) {
+    const r = hEarly.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 4.0, egoSpeed: 0.18, minimapDiff: 6.0,
+      minimapGpsConf: 1.0,
+      arrowDetected: true, arrowHeadingDeg: 115.0, arrowConfidence: 0.90, carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+      upperHoodLCR: [0.80, 0.85, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.88, 0.85, 0.85, 0.8, 0.8],
+      corridorRoad9:  [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (i < 34) {
+      if (r.action.tag === "pos:camera_align_to_car_nose") earlyAlignTicks++;
+      if (r.action.r2 > 0) earlyThrottleTicks++;
+    } else if (i >= 36) {
+      if (r.action.tag === "pos:camera_align_to_car_nose") post35AlignTicks++;
+    }
+  }
+  assert.equal(earlyAlignTicks, 0, `first 3.5s after steal/Map-close MUST emit 0 stationary camera_align_to_car_nose stops, got ${earlyAlignTicks}`);
+  assert.ok(earlyThrottleTicks >= 30, `fresh steal/Map-close MUST pull away cleanly with r2>0, got ${earlyThrottleTicks}`);
+  assert.ok(post35AlignTicks >= 5, `after 3.5s safety pull-away, normal Option A camera_align_to_car_nose MUST still engage, got ${post35AlignTicks}`);
+});
+
+test("Pit Stop 208 (#1490 v177-stealth-gps-and-conversion-cure — 3/4 Stale gps=1.00 Standing on_foot Breakout (E207 c16 25s)): (a) s1=on_foot + gps=1.00 + egoCarVisible=false + cov=0.03 exits opt_a_toggle_shield in <=2.0s (<=0.5s with 觀看 R3), (b) real seated overpass (egoCarVisible=true, cov=0.42, 觀看 R3) NEVER exits!", () => {
+  // (a1) Standing outside door with stale gps=1.00 & empty OCR -> exits in <= 2.0s!
+  const hStale = createHost({ matcher: () => 0.0 });
+  hStale.start("opt_a_toggle_shield", { durationSec: 10.0, exitOnStateChange: true, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let staleRes = null, staleTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    staleTicks++;
+    const r = hStale.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 0.1, minimapDiff: 0.05, minimapGpsConf: 1.0,
+      vehFrac: 0.03, v3LiveOCRSample: [],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.03 },
+    }));
+    if (r.done) { staleRes = r.result; break; }
+  }
+  assert.ok(staleRes && staleRes.reason === "stale_gps_standing_on_foot" && staleRes.causalVehicleLatched === false, `expected stale_gps_standing_on_foot, got ${JSON.stringify(staleRes)}`);
+  assert.ok(staleTicks <= 22, `must exit stale gps standing on_foot within ~2.0s, took ${staleTicks} ticks`);
+
+  // (a2) With `觀看 R3` on-foot prompt -> exits even faster (<= 0.6s)!
+  const hPrompt = createHost({ matcher: () => 0.0 });
+  hPrompt.start("opt_a_toggle_shield", { durationSec: 10.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let promptRes = null, promptTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    promptTicks++;
+    const r = hPrompt.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 0.1, minimapDiff: 0.05, minimapGpsConf: 1.0,
+      vehFrac: 0.03, v3LiveOCRSample: ["觀看 R3"],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.03 },
+    }));
+    if (r.done) { promptRes = r.result; break; }
+  }
+  assert.ok(promptRes && promptRes.reason === "stale_gps_standing_on_foot", `觀看 R3 standing on_foot must exit rapidly, got ${JSON.stringify(promptRes)}`);
+  assert.ok(promptTicks <= 7, `with 觀看 R3 prompt must exit within ~0.5s, took ${promptTicks} ticks`);
+
+  // (b) Seated overpass flicker (egoCarVisible=true, cov=0.42, even with scenic 觀看 R3) -> stays seated!
+  const hSeated = createHost({ matcher: () => 0.0 });
+  hSeated.start("opt_a_toggle_shield", { durationSec: 3.5, exitOnStateChange: true, causalVehicleLatch: true });
+  let seatedRes = null;
+  for (let i = 0; i < 30; i++) {
+    const r = hSeated.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: true, motion: 5.0, minimapDiff: 8.0, minimapGpsConf: 1.0,
+      vehFrac: 0.40, v3LiveOCRSample: ["觀看 R3"],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.42 },
+    }));
+    if (r.done) { seatedRes = r.result; break; }
+  }
+  assert.equal(seatedRes, null, `real seated car passing scenic 觀看 R3 MUST stay in driving, got ${JSON.stringify(seatedRes)}`);
+});
+
+test("Pit Stop 208 (#1490 v177-stealth-gps-and-conversion-cure — 4/4 Instant Reject 猛騾/旋風雷電/汗血寶馬 & Clean pos:set_paynspray_skip_branch Tag): (a) unconditional banner & map-card rejection for E207 repeated 沒有興趣 vehicles while protecting sellable PMP 700 / 追捕者 XL / 絕緻 茜影, (b) dpad_down branch-skip emits pos:set_paynspray_skip_branch (K6-clean map_waypoint)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  for (const ocr of [["麥霸子", "猛騾"], ["旋風雷電"], ["古羅帝汗血寶馬"], ["古羅帝汗血賣馬"]]) {
+    const cls = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ocr, traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.54, egoHeightFrac: 0.40 } } }));
+    assert.equal(cls.unsellableCommercial, true, `E207 沒有興趣 banner ${JSON.stringify(ocr)} MUST unconditionally set unsellableCommercial=true!`);
+    const card = C.inspectPayNSprayMapCardOcr(makeObs({ v3LiveOCRSample: ["對" + ocr.join("") + "沒有興趣"] }));
+    assert.equal(card.heavyUnsellableCard, true, `Map card for ${JSON.stringify(ocr)} MUST set heavyUnsellableCard=true!`);
+  }
+  for (const sellable of [["賽樂斯特 PMP 700"], ["敦追里追捕者 XL"], ["絕緻 茜影"]]) {
+    const clsOk = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: sellable, traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.52, egoHeightFrac: 0.42 } } }));
+    assert.equal(clsOk.unsellableCommercial, false, `Sellable car ${JSON.stringify(sellable)} MUST stay unsellableCommercial=false!`);
+  }
+  // (b) Clean branch-skip tag `pos:set_paynspray_skip_branch` mapped cleanly to K6 `map_waypoint`!
+  const { resolveActionStage } = h.sandbox;
+  assert.equal(resolveActionStage({ s1: "map" }, { buttons: ["dpad_down"], tag: "pos:set_paynspray_skip_branch" }), "map_waypoint");
+  const mockAtlasSkip = function* () { return { ok: true, reason: "expanded", stepsUsed: 2 }; };
+  h.sandbox.globalThis.navigate_menu_atlas = mockAtlasSkip;
+  h.sandbox.registerSkill("navigate_menu_atlas", mockAtlasSkip);
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: true, atlasGapSec: 0.1, useWallClock: false });
+  let sawSkipTag = false, sawCrossWpTag = false;
+  for (let i = 0; i < 90; i++) {
+    const onRow1 = sawSkipTag;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: sawCrossWpTag ? "in_vehicle" : "map", minimapGpsConf: sawCrossWpTag ? 0.90 : 0.0,
+      v3LiveOCRSample: sawCrossWpTag ? [] : (onRow1
+        ? ["給點顏色噴漆店 - 索爾頓", "對絕緻茜影有興趣", "出售價值", "註冊費", "$1,595", "$5,250", "0.42 英里"]
+        : ["給點顏色噴漆店 - 市中心", "對絕緻茜影沒有興趣", "能提供載具維修"]),
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `tick ${i} MUST have 0 K6 masks`);
+    if (r.action.tag === "pos:set_paynspray_skip_branch" && Array.from(r.action.buttons || []).includes("dpad_down")) sawSkipTag = true;
+    if (r.action.tag === "pos:set_paynspray_waypoint" && Array.from(r.action.buttons || []).includes("cross")) sawCrossWpTag = true;
+  }
+  assert.equal(sawSkipTag, true, "skipping 沒有興趣 branch MUST emit pos:set_paynspray_skip_branch!");
+  assert.equal(sawCrossWpTag, true, "locking open branch MUST emit pos:set_paynspray_waypoint on cross!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

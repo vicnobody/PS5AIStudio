@@ -1176,14 +1176,15 @@
           t += (wallSec >= 0.06 && wallSec <= 2.5) ? wallSec : atlasDt(ctx.obs);
         }
       }
-      function* atlasTap(btns) {
+      function* atlasTap(btns, customTag) {
         let held = 0;
         let ticks = 0;
         const obsDtNow = atlasDt(ctx.obs);
         const minTicks = obsDtNow < 0.05 ? 5 : 1;
+        const tapTag = customTag ? String(customTag) : "pos:set_paynspray_waypoint";
         while (true) {
           const t0 = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
-          yield { buttons: btns, stage: "map_waypoint", tag: "pos:set_paynspray_waypoint" };
+          yield { buttons: btns, stage: "map_waypoint", tag: tapTag };
           ticks++;
           const t1 = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
           const wallSec = (t0 > 0 && t1 >= t0) ? ((t1 - t0) / 1000.0) : 0;
@@ -1402,7 +1403,7 @@
           if (branchTry + 1 < maxBranchTries && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
             skippedCooldownBranch = true;
             activeBranchIdx = (activeBranchIdx + 1) % 6;
-            yield* atlasTap(["dpad_down"]);
+            yield* atlasTap(["dpad_down"], "pos:set_paynspray_skip_branch");
             yield* atlasWait(Math.min(atlasGapSec, 0.50));
             continue;
           }
@@ -1434,7 +1435,7 @@
           if (isTooCloseNow) skippedTooCloseBranches++;
           if (needSkipUnparsedRow0) skippedUnparsedRow0 = true;
           activeBranchIdx = (activeBranchIdx + 1) % 6;
-          yield* atlasTap(["dpad_down"]);
+          yield* atlasTap(["dpad_down"], "pos:set_paynspray_skip_branch");
           yield* atlasWait(Math.min(atlasGapSec, 0.50));
           continue;
         }
@@ -2488,11 +2489,23 @@
       if (!obs || obs.s1 === "map" || (obs.s1 === "menu" && !isFalseMenuLiveDriveMission(obs))) return false;
       const gpsRaw = hasRealGps(obs, 0.35);
       if (!gpsRaw) return false;
-      // Reject cyan water pool / shop icon false-positive GPS when on foot with 0% vehicle pixels!
+      // Reject cyan water pool / shop icon / stale outside-door GPS when on foot with no ego vehicle!
       if (obs.s1 === "on_foot") {
         const hasVehSeg = obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0 &&
           obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0;
         if (hasVehSeg && Number(obs.vehFrac) < 0.08 && Number(obs.lowerCenterVehFrac) < 0.08) {
+          return false;
+        }
+        // v177 (#1490 E207 c16): Live Swift omits `lowerCenterVehFrac`; check live Stage-5.3 `obs.traffic`!
+        const trGps = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+        const evGps = (trGps && trGps.egoVehicle && typeof trGps.egoVehicle === "object") ? trGps.egoVehicle : null;
+        if (
+          trGps &&
+          trGps.egoCarVisible === false &&
+          (!Number.isFinite(Number(trGps.egoCarCoverage)) || Number(trGps.egoCarCoverage) <= 0.08) &&
+          (!evGps || !Number.isFinite(Number(evGps.egoHeightFrac)) || Number(evGps.egoHeightFrac) <= 0.05) &&
+          (obs.vehFrac === undefined || obs.vehFrac === null || Number(obs.vehFrac) < 0.08)
+        ) {
           return false;
         }
       }
@@ -2500,6 +2513,7 @@
     }
 
     let causalVehicleLatched = hasCredibleVehicleGps(ctx.obs);
+    let sinceLastGpsTopSec = causalVehicleLatched ? 0.0 : 999.0;
     let waypointFailCooldownSec = 0;
     let consecutiveApproachTimeouts = 0;
     let railingUturnCount = 0;
@@ -2948,6 +2962,12 @@
             // When seated in vehicle with active Pay 'n' Spray GPS/dest (`gpsDetected`/`minimapGpsConf>=0.35`/`destInMinimap`)
             // and `wantedLevel <= 2`, do NOT divert across main avenues into `evade_police_sf` — keep driving straight
             // into `opt_a_toggle_shield` toward the hidden Pay 'n' Spray (still evades on >=3★, on foot, or no GPS yet)!
+            // v173 (#1433/#1434) + v177 (#1490 E207 c09 f=3992 map-close GPS repaint & c07 1★ flash washout):
+            // Honor `summary.payNSprayMarked` + 12.0s `sinceLastGpsTopSec` grace so a 1-frame GPS repaint or red
+            // siren flash NEVER hijacks a marked Pay 'n' Spray drive into `evade_police_sf`!
+            if (hasCredibleVehicleGps(ctx.obs) || Boolean(ctx.obs.route && ctx.obs.route.destInMinimap === true && ctx.obs.route.destOnCooldown !== true)) {
+              sinceLastGpsTopSec = 0.0;
+            }
             const wantedLvlTop = Number(ctx.obs.wantedLevel) || 0;
             const inVehTopStealth = Boolean(
               causalVehicleLatched ||
@@ -2956,7 +2976,9 @@
             const hasPayNSprayRouteTop = Boolean(
               (Number(ctx.obs.minimapGpsConf) || 0) >= 0.35 ||
               Boolean(ctx.obs.gpsDetected) ||
-              Boolean(ctx.obs.route && ctx.obs.route.destInMinimap === true && ctx.obs.route.destOnCooldown !== true)
+              Boolean(ctx.obs.route && ctx.obs.route.destInMinimap === true && ctx.obs.route.destOnCooldown !== true) ||
+              Boolean(summary.payNSprayMarked) ||
+              sinceLastGpsTopSec <= 12.0
             );
             const keepDirectPayNSprayTop = Boolean(inVehTopStealth && hasPayNSprayRouteTop && wantedLvlTop <= 2);
             if (!keepDirectPayNSprayTop) {
@@ -5299,7 +5321,9 @@
               failedIgnitionAttempts: failedIgnitionAttempts,
               recentHotwireGraceSec: postHotwireGraceSec,
               hadActiveGps: summary.payNSprayMarked,
+              payNSprayMarked: Boolean(summary.payNSprayMarked),
               postStealWindowSec: postStealWindowLeftSec,
+              suppressEarlyCameraAlignSec: (slice === 1 || postStealWindowLeftSec > 0 || sinceLastWaypointSec <= 3.5) ? 3.5 : 0,
               initialNonVehicleSec: causalVehicleLatched ? carryNonVehicleSec : 0,
               enableRetryGpsLock: Boolean(wantAutoMark && !globalShadow && waypointAttemptsInVeh < 5),
               initialCleanDriveNoGpsSec: carryCleanDriveNoGpsSec,
@@ -5315,6 +5339,20 @@
           summary.lastDrive = driveRes;
           const sliceElapsedNow = (driveRes && Number(driveRes.elapsed)) ? Number(driveRes.elapsed) : 0;
           sinceLastWaypointSec += sliceElapsedNow;
+          if (hasCredibleVehicleGps(ctx.obs) || (driveRes && Number(driveRes.sliceGpsSec) > 0) || summary.payNSprayMarked) {
+            sinceLastGpsTopSec = 0.0;
+          } else {
+            sinceLastGpsTopSec = Math.min(999.0, sinceLastGpsTopSec + sliceElapsedNow);
+          }
+          if (driveRes && driveRes.reason === "stale_gps_standing_on_foot") {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            sinceLastGpsTopSec = 999.0;
+            summary.payNSprayMarked = false;
+            summary.payNSpraySkippedAlreadyActive = false;
+            clearStolenSedanConfirmation();
+            break;
+          }
           if (postHotwireGraceSec > 0) {
             postHotwireGraceSec = Math.max(0, postHotwireGraceSec - sliceElapsedNow);
           }
