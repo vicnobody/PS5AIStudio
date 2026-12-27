@@ -109,7 +109,7 @@ case "$CMD" in
         done
       ) &
       HEARTBEAT_PID=\$!
-      python3 -c \"import transformers, einops, timm, safetensors, accelerate; assert hasattr(transformers, 'VJEPA2Model')\" 2>/dev/null || pip install -q -U transformers accelerate safetensors einops timm
+      python3 -c \"import transformers, einops, timm, safetensors, accelerate; assert hasattr(transformers, '\''VJEPA2Model'\'')\" 2>/dev/null || pip install -q -U transformers accelerate safetensors einops timm
       cd \"\${V5_ABS}\"
       write_status \"extracting_vjepa2_teacher\" 0
       python3 -u v5_jepa/v50_jepa_extract_teacher.py \
