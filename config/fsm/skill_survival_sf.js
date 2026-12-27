@@ -2349,6 +2349,10 @@
           }
           if (s1 !== "in_vehicle") {
             globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
+            // v141-pit166 (#1145 E166 c06 @10s -> @35s wooden pier walk-back into water):
+            // Arm a 5.5s post-swim inland escape sprint + 35s waterfront drop-off guard (works even without obs.waterFrac!)
+            globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 5.5;
+            globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 35.0;
           }
           return {
             ok: true,
@@ -2913,6 +2917,8 @@
     const stillWaterEnd = isInWaterNow(ctx.obs, ctx);
     if (!stillWaterEnd && ctx.obs && ctx.obs.s1 !== "in_vehicle") {
       globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
+      globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 5.5;
+      globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 35.0;
     }
     return {
       ok: !stillWaterEnd,

@@ -203,7 +203,8 @@
         R[3] = 0.5 * (R[2] + R[4]);
       }
     }
-    return { D: D, R: R, rawD4: rawD4, hood: hood };
+    const maxRoad9 = hasR ? Math.max.apply(null, R) : 0.0;
+    return { D: D, R: R, rawD4: rawD4, hood: hood, hasR: hasR, maxRoad9: maxRoad9 };
   }
 
   function matchDoorPromptSig(ctx, sig, thresh) {
@@ -720,6 +721,8 @@
     let waterfrontRetreatLeftSec = 0.0;
     let waterfrontRetreatSign = 1.0;
     let waterfrontRetreatCount = 0;
+    let postSwimInlandElapsed = 0.0;
+    let postSwimSprintClock = 0.0;
     let seawallLadderStallSec = 0.0;
     let seawallLadderClimbLeftSec = 0.0;
     let seawallRev180LeftSec = 0.0;
@@ -908,6 +911,9 @@
       if (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0) {
         globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = Math.max(0.0, globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ - dtProbe);
       }
+      if (Number.isFinite(globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__) && globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0) {
+        globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = Math.max(0.0, globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ - dtProbe);
+      }
       if (obs.s1 === "on_foot") {
         const lConf = mgPier ? (Number(mgPier.landConf) || 0.0) : 0.0;
         const lWA = mgPier ? (Number(mgPier.waterAhead) || 0.0) : 0.0;
@@ -1048,6 +1054,111 @@
         seawallLadderClimbLeftSec = 0.0;
       }
 
+      // v141-pit166 (#1145 E166 c06 @10s -> @35s): Post-Swim Inland Escape Sprint (`5.5s`, K6 `on_foot` clean!).
+      // Immediately after climbing out of water onto a wooden pier/seawall (`__POST_SWIM_INLAND_SPRINT_SEC__ > 0`),
+      // DO NOT spin in place on the pier edge hunting cars! Sprint decisively INLAND toward `landBearing` or
+      // highest dry `corridorRoad9`/`corridorDepth9` bin (pivoting cleanly at `ly=0` if `waterAhead >= 0.20`
+      // OR facing a dead-ahead zero-road drop-off while dry road lies to the side!) until deep inland!
+      if (
+        obs.s1 === "on_foot" &&
+        Number.isFinite(globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) &&
+        globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ > 0 &&
+        !((Number(obs.qteCls) || 0) === 1 && (Number(obs.vehFrac) || 0) >= 0.08) &&
+        (Number(obs.vehFrac) || 0) < 0.14
+      ) {
+        const psMgConf = mgPier ? (Number(mgPier.landConf) || 0.0) : 0.0;
+        const psWA = mgPier ? (Number(mgPier.waterAhead) || 0.0) : 0.0;
+        const psWL = mgPier ? (Number(mgPier.waterLeft) || 0.0) : 0.0;
+        const psWR = mgPier ? (Number(mgPier.waterRight) || 0.0) : 0.0;
+        const psWaterSum = psWA + psWL + psWR;
+        const psLB = (mgPier && Number.isFinite(Number(mgPier.landBearing))) ? clamp(Number(mgPier.landBearing), -1.0, 1.0) : 0.0;
+        const psMaxRoad9 = corridor.hasR ? corridor.maxRoad9 : 0.0;
+        const psCenterRoadAvg = ((Number(corridor.R[3]) || 0) + (Number(corridor.R[4]) || 0) + (Number(corridor.R[5]) || 0)) / 3.0;
+        const psLeftRoadMax = Math.max(Number(corridor.R[0]) || 0, Number(corridor.R[1]) || 0, Number(corridor.R[2]) || 0);
+        const psRightRoadMax = Math.max(Number(corridor.R[6]) || 0, Number(corridor.R[7]) || 0, Number(corridor.R[8]) || 0);
+        const deepInlandNow = Boolean(
+          postSwimInlandElapsed >= 2.5 &&
+          psMaxRoad9 >= 0.50 &&
+          (Number(obs.roadFrac) || 0) >= 0.25 &&
+          (psMgConf < 0.25 || psWaterSum < 0.10) &&
+          (Number(obs.waterFrac) || 0) < 0.10
+        );
+        if (deepInlandNow) {
+          globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0.0;
+          postSwimInlandElapsed = 0.0;
+        } else {
+          globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = Math.max(0.0, globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ - dtProbe);
+          postSwimInlandElapsed += dtProbe;
+          postSwimSprintClock += dtProbe;
+          track.locked = false;
+          track.dipStreak = 0;
+          closeContactStreakSec = 0.0;
+          phase = "acquire_target";
+          const psSprintTap = (postSwimSprintClock % 0.36) < 0.16;
+          const psAheadZeroRoadDropOff = Boolean(
+            corridor.hasR &&
+            psMaxRoad9 >= 0.35 &&
+            psCenterRoadAvg < 0.08 &&
+            (Number(corridor.R[4]) || 0) < 0.08 &&
+            Math.abs(psLeftRoadMax - psRightRoadMax) >= 0.25
+          );
+          if (psMgConf >= 0.25 && psWA >= 0.20) {
+            const drySidePs = psWL <= psWR ? -1.0 : 1.0;
+            yield {
+              lx: round4(drySidePs * 0.75),
+              ly: 0.0,
+              rx: round4(drySidePs * 0.42),
+              ry: 0, r2: 0, l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:post_swim_inland_sprint",
+            };
+          } else if (psAheadZeroRoadDropOff) {
+            const drySideRoad = psLeftRoadMax >= psRightRoadMax ? -1.0 : 1.0;
+            yield {
+              lx: round4(drySideRoad * 0.75),
+              ly: 0.0,
+              rx: round4(drySideRoad * 0.45),
+              ry: 0, r2: 0, l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:post_swim_inland_sprint",
+            };
+          } else {
+            let psSteer = 0.0;
+            if (psMgConf >= 0.25 && Math.abs(psLB) >= 0.15) {
+              psSteer = clamp(psLB * 0.85, -0.80, 0.80);
+            } else {
+              let bestPsIdx = 4;
+              let bestPsSc = -1.0;
+              for (let bi = 0; bi < 9; bi++) {
+                const rv = Number(corridor.R[bi]) || 0.0;
+                const dv = Number(corridor.D[bi]) || 0.5;
+                // Strictly penalize zero-road drop-offs when real road (`psMaxRoad9 >= 0.25`) exists elsewhere!
+                const dropOffPen = (psMaxRoad9 >= 0.25 && rv < 0.08) ? 0.25 : 1.0;
+                const sc = (2.5 * rv + 0.8 * dv) * dropOffPen;
+                if (sc > bestPsSc) { bestPsSc = sc; bestPsIdx = bi; }
+              }
+              psSteer = clamp((bestPsIdx - 4) * 0.20, -0.75, 0.75);
+            }
+            yield {
+              lx: round4(psSteer),
+              ly: -1.0,
+              rx: round4(clamp(psSteer * 0.45, -0.42, 0.42)),
+              ry: 0, r2: 0, l2: 0,
+              buttons: psSprintTap ? ["cross"] : [],
+              stage: "on_foot",
+              tag: "pos:post_swim_inland_sprint",
+            };
+          }
+          const psDt = stepDt(ctx.obs);
+          totalElapsed += psDt;
+          continue;
+        }
+      } else if (obs.s1 !== "on_foot") {
+        postSwimInlandElapsed = 0.0;
+      }
+
       // Pit Stop 100 (#903 E100 c04..c08 Yacht Marina Pier & Jet-Ski Trap Cure!):
       // When `s1 === "on_foot"` on a marina pier / waterfront promenade surrounded by boats/yachts (`roadAhead < 0.08`,
       // `waterAhead + waterLeft + waterRight >= 0.45`, `landConf >= 0.25`), VETO vehicle lock (`track.locked = false`)
@@ -1121,20 +1232,33 @@
         marinaPierSec = 0.0;
       }
 
-      // v134-pit159 (#1116 E159 c05 Bayfront Boardwalk Walk-In Guard — works EVEN when `minimapGeo.landConf === 0`!):
-      // When `s1 === "on_foot"` faces open bay water (`obs.waterFrac >= 0.18`, `vehFrac < 0.12`, `qteCls === 0`),
-      // STOP walking forward into the bay (`ly = -0.98` off the boardwalk!), drop any phantom waterfront lock,
-      // backstep + pivot 180° away from the water (`ly = +0.55, lx = ±0.80, rx = ±0.42`, K6 `on_foot` clean!),
-      // then walk inland toward higher `corridorRoad9` once facing dry land (`waterFrac < 0.16`)!
+      // v134-pit159 (#1116 E159 c05) + v141-pit166 (#1145 E166 c06 f=1195..1255 wooden pier drop-off guard!):
+      // Works BOTH when `obs.waterFrac >= 0.18` AND (even when live Swift omits `obs.waterFrac`!) during the 35s
+      // post-swim waterfront guard (`__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0`) whenever `s1 === "on_foot"` faces a
+      // zero-road pier drop-off (`centerRoadAvg < 0.08`, one side `roadMax < 0.05` while the opposite side has bright
+      // dry road `>= 0.55`, `vehFrac < 0.08`, `qteCls === 0`) — immediately drops phantom water targets & retreats inland!
       if (obs.s1 === "on_foot") {
         const wfNow = (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)))
           ? Number(obs.waterFrac) : 0.0;
         const vehFracWf = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac)))
           ? Number(obs.vehFrac) : 0.0;
         const qteWf = Number(obs.qteCls) || 0;
-        if (wfNow >= 0.18 && vehFracWf < 0.12 && qteWf === 0) {
+        const postSwimGuardOn = Number.isFinite(globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__) && globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0;
+        const centerRoadAvgWf = ((Number(corridor.R[3]) || 0) + (Number(corridor.R[4]) || 0) + (Number(corridor.R[5]) || 0)) / 3.0;
+        const leftRoadMaxWf = Math.max(Number(corridor.R[0]) || 0, Number(corridor.R[1]) || 0, Number(corridor.R[2]) || 0);
+        const rightRoadMaxWf = Math.max(Number(corridor.R[6]) || 0, Number(corridor.R[7]) || 0, Number(corridor.R[8]) || 0);
+        const pierDropOffZeroRoad = Boolean(
+          postSwimGuardOn &&
+          vehFracWf < 0.08 &&
+          qteWf === 0 &&
+          centerRoadAvgWf < 0.08 &&
+          ((leftRoadMaxWf >= 0.55 && rightRoadMaxWf < 0.05) || (rightRoadMaxWf >= 0.55 && leftRoadMaxWf < 0.05))
+        );
+        if ((wfNow >= 0.18 && vehFracWf < 0.12 && qteWf === 0) || pierDropOffZeroRoad) {
           waterfrontVisualSec += dtProbe;
-          const wfTrigger = (wfNow >= 0.30 && (waterfrontVisualSec + 1e-6) >= 0.30) || (waterfrontVisualSec + 1e-6) >= 0.70;
+          const wfTrigger = pierDropOffZeroRoad
+            ? ((waterfrontVisualSec + 1e-6) >= 0.15)
+            : ((wfNow >= 0.30 && (waterfrontVisualSec + 1e-6) >= 0.30) || (waterfrontVisualSec + 1e-6) >= 0.70);
           if (wfTrigger && waterfrontRetreatLeftSec <= 0.0) {
             waterfrontRetreatLeftSec = 2.8;
             waterfrontVisualSec = 0.0;
@@ -1152,7 +1276,7 @@
               waterfrontRetreatSign = (waterfrontRetreatCount % 2 === 1) ? 1.0 : -1.0;
             }
           }
-        } else if (wfNow < 0.12) {
+        } else if (wfNow < 0.12 && !pierDropOffZeroRoad) {
           waterfrontVisualSec = Math.max(0.0, waterfrontVisualSec - dtProbe * 1.5);
         }
         if (waterfrontRetreatLeftSec > 0.0) {

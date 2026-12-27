@@ -17582,6 +17582,115 @@ test("Pit Stop 165 (#1138 v140-pit165 — 4/4 Frozen-Screen `rfd=0.1, mot=0.2, m
   assert.ok(revTick >= 35 && revTick <= 55, `frozen-frame rfd=0.10, mot=0.20, mmd=1.50 must fire pos:ego_stuck_rev at ~4.5s, got tick=${revTick}`);
 });
 
+test("Pit Stop 166 (#1145 v141-pit166 — 1/4 Post-Swim Inland Escape Sprint Armed by `swim_to_shore_sf` on `reached_shore`): exiting water sets `__POST_SWIM_INLAND_SPRINT_SEC__ = 5.5` & `__POST_SWIM_WATERFRONT_GUARD_SEC__ = 35.0`, causing `lock_and_approach_target` to immediately sprint inland (`pos:post_swim_inland_sprint`) instead of spinning on a wooden pier edge (0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("swim_to_shore_sf", { maxDurationSec: 6.0 });
+  for (let i = 0; i < 40; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.15, waterFrac: 0.0,
+      corridorRoad9: [0.2, 0.3, 0.4, 0.4, 0.4, 0.3, 0.2, 0.1, 0.0],
+      minimapGeo: { landConf: 0.70, waterAhead: 0.0, waterLeft: 0.1, waterRight: 0.0, landBearing: -0.5, roadAhead: 0.5 },
+    }));
+    if (r.done) break;
+  }
+  assert.ok(Number(h.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) >= 5.0, "reached_shore must arm __POST_SWIM_INLAND_SPRINT_SEC__!");
+  assert.ok(Number(h.sandbox.globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__) >= 30.0, "reached_shore must arm __POST_SWIM_WATERFRONT_GUARD_SEC__!");
+
+  // Next call to lock_and_approach_target MUST run pos:post_swim_inland_sprint steering inland (lx < 0 toward landBearing=-0.5)!
+  h.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let sprintTicks = 0;
+  let inlandLeftTicks = 0;
+  for (let i = 0; i < 45; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 3.5, roadFrac: 0.12, vehFrac: 0.01,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0.2, 0.4, 0.5, 0.3, 0.2, 0.0, 0.0, 0.0, 0.0],
+      minimapGeo: { landConf: 0.50, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.5, landBearing: -0.60, roadAhead: 0.3 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:post_swim_inland_sprint") {
+      sprintTicks++;
+      if (r.action.lx < -0.25 && r.action.ly <= -0.9) inlandLeftTicks++;
+    }
+  }
+  assert.ok(sprintTicks >= 35, `must run pos:post_swim_inland_sprint inland, got ${sprintTicks}`);
+  assert.ok(inlandLeftTicks >= 35, `must steer strictly inland toward landBearing=-0.60, got ${inlandLeftTicks}`);
+});
+
+test("Pit Stop 166 (#1145 v141-pit166 — 2/4 Post-Swim Inland Sprint Water-Ahead Pivot Safety): when `waterAhead >= 0.20` during `pos:post_swim_inland_sprint`, NEVER sprints forward into water (`ly === 0.0`) and pivots cleanly toward the drier side (`waterLeft < waterRight -> lx < 0, rx < 0`, 0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 5.5;
+  h.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let safePivotTicks = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, roadFrac: 0.05, vehFrac: 0.0,
+      minimapGeo: { landConf: 0.60, waterAhead: 0.45, waterLeft: 0.05, waterRight: 0.85, landBearing: -0.80, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.equal(r.action.tag, "pos:post_swim_inland_sprint");
+    assert.equal(r.action.ly, 0.0, "must NEVER walk forward when waterAhead >= 0.20!");
+    assert.ok(r.action.lx < -0.50 && r.action.rx < -0.30, "must pivot toward dry waterLeft side!");
+    safePivotTicks++;
+  }
+  assert.ok(safePivotTicks >= 10);
+});
+
+test("Pit Stop 166 (#1145 v141-pit166 — 3/4 Live-Swift Zero-`waterFrac` Wooden Pier Drop-Off Guard on E166 c06 f=1225..1255): even when `obs.waterFrac` is omitted (`undefined`, exact live Swift!), during the 35s post-swim guard facing zero-road water drop-off right (`R9=[0.29,0.47,1.0, 0,0,0, 0,0,0]`) drops phantom target & retreats LEFT (`pos:waterfront_boardwalk_retreat, ly=+0.55, rx=-0.42`, 0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 25.0;
+  h.start("lock_and_approach_target", { timeoutSec: 6.0 });
+  let retreatTicks = 0;
+  let retreatLeftRx = 0;
+  for (let i = 0; i < 25; i++) {
+    const obsNoWf = makeObs({
+      dt: 0.10, s1: "on_foot", motion: 5.5, roadFrac: 0.18, vehFrac: 0.01,
+      corridorDepth9: [0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75],
+      corridorRoad9:  [0.29, 0.47, 1.00, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.0 },
+      traffic: {
+        parkedCarTarget: { present: true, cx: 0.55, area: 0.03, dist: 0.40, isMovingFast: false, isSedanCandidate: true },
+      },
+    });
+    delete obsNoWf.waterFrac; // exact live Swift V3MinimalFSMObservation!
+    const r = h.tick(obsNoWf);
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:waterfront_boardwalk_retreat") {
+      retreatTicks++;
+      if (r.action.ly >= 0.50 && r.action.rx <= -0.35) retreatLeftRx++;
+    }
+  }
+  assert.ok(retreatTicks >= 18, `zero-waterFrac pier drop-off must trigger waterfront_boardwalk_retreat, got ${retreatTicks}`);
+  assert.ok(retreatLeftRx >= 12, `must backstep & pivot LEFT toward bright dry road R[0..2], got ${retreatLeftRx}`);
+});
+
+test("Pit Stop 166 (#1145 v141-pit166 — 4/4 Post-Swim Inland Sprint Early Exit Once Deep Inland on Dry Road): once on real city road (`maxRoad9>=0.50, roadFrac>=0.25, waterSum=0`) for `>= 2.5s`, cleanly exits `pos:post_swim_inland_sprint` and resumes car hunting without wasting time!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 5.5;
+  h.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let sprintCount = 0;
+  let resumedHunt = false;
+  for (let i = 0; i < 45; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 4.0, roadFrac: 0.35, vehFrac: 0.05, waterFrac: 0.0,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0.3, 0.5, 0.7, 0.8, 0.8, 0.8, 0.7, 0.5, 0.3],
+      minimapGeo: { landConf: 0.90, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.85 },
+      traffic: {
+        parkedCarTarget: { present: true, cx: 0.25, area: 0.04, dist: 0.35, isMovingFast: false, isSedanCandidate: true },
+      },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:post_swim_inland_sprint") sprintCount++;
+    else if (sprintCount > 0 && r.action.tag === "pos:lock_approach_flank") { resumedHunt = true; break; }
+  }
+  assert.ok(sprintCount >= 24 && sprintCount <= 28, `must exit early right at ~2.5s when deep inland on city road, got ${sprintCount}`);
+  assert.equal(resumedHunt, true, "must immediately resume car approach once deep inland!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
