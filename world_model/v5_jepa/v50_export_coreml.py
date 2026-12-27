@@ -222,6 +222,35 @@ def main() -> None:
     assert all_fin, "CoreML Pure-ANE benchmark produced non-finite output!"
     assert p50_ms <= args.max_p50_ms, f"VisionV50 M4 ANE P50={p50_ms:.3f} ms exceeded target {args.max_p50_ms:.2f} ms!"
 
+    manifest = {
+        "schemaVersion": 1,
+        "engineId": "v5",
+        "modelVersion": f"V5.0-JEPA-Vision-{model.arch_preset}",
+        "latentSpaceId": "jepa_v50_64x18x32",
+        "latentShape": [WM_CH, WM_H, WM_W],
+        "visionModel": f"{args.model_name}.mlmodelc",
+        "visionStateful": True,
+        "visionInputs": ["image", "prev_z_jepa", "dt_prev", "prev_valid"],
+        "visionDropResetDtSec": 0.25,
+        "worldModel": "WorldModelV50_JEPA.mlmodelc",
+        "temperatures": {
+            "temp_risk": 1.0,
+            "temp_btn": 1.0,
+            "temp_mem": 1.0,
+            "temp_stage_done": 1.0,
+            "temp_skill": 1.0,
+        },
+        "capabilities": {
+            "egoSpeedV33": True,
+            "actChunk4": True,
+            "skillRouter12": True,
+            "neuralFlowYaw": True,
+            "wmSurprise": True,
+            "jepaGlobal": True,
+            "audio8": True,
+        },
+    }
+
     report = {
         "status": "PASS",
         "modelClass": f"VisionV50_JEPADistilled[{model.arch_preset}]",
@@ -229,12 +258,16 @@ def main() -> None:
         "deployParams": deploy_n,
         "deployParamsM": round(deploy_n / 1e6, 4),
         "targetMaxP50Ms": args.max_p50_ms,
+        "engineManifest": manifest,
         "benchmark": bench,
     }
     if not args.smoke_test:
         rep_path = os.path.join(args.out_dir, f"{args.model_name}_ane_report.json")
         with open(rep_path, "w") as f:
             json.dump(report, f, indent=2)
+        man_path = os.path.join(args.out_dir, "engine_manifest.json")
+        with open(man_path, "w") as f:
+            json.dump(manifest, f, indent=2)
     else:
         # Keep workspace clean on --smoke-test
         if os.path.isdir(args.out_dir) and not os.listdir(args.out_dir):

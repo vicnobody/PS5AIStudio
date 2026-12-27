@@ -236,6 +236,36 @@ def main() -> None:
             keep_artifacts=keep_art,
         )
 
+    temps = {
+        "temp_risk": round(float(wm.temp_risk.detach().cpu().item()), 4),
+        "temp_btn": round(float(wm.temp_btn.detach().cpu().item()), 4),
+        "temp_mem": round(float(wm.temp_mem.detach().cpu().item()), 4),
+        "temp_stage_done": round(float(wm.temp_stage_done.detach().cpu().item()), 4),
+        "temp_skill": round(float(wm.temp_skill.detach().cpu().item()), 4),
+    }
+    engine_manifest = {
+        "schemaVersion": 1,
+        "engineId": "v4",
+        "modelVersion": "V4.0-CausalFlow-ActionChunk",
+        "latentSpaceId": "vis_v31_64x18x32",
+        "latentShape": [WM_CH, WM_H, WM_W],
+        "visionModel": "VisionV31_ConvNeXtFemto.mlmodelc",
+        "visionStateful": False,
+        "worldModel": f"{args.model_name}.mlmodelc",
+        "worldModelB3": f"{args.model_name}_B3.mlmodelc" if (3 in batch_sizes) else "",
+        "temperatures": temps,
+        "calibration": temps,
+        "capabilities": {
+            "egoSpeedV33": True,
+            "actChunk4": True,
+            "skillRouter12": True,
+            "neuralFlowYaw": True,
+            "wmSurprise": True,
+            "jepaGlobal": False,
+            "audio8": bool(args.with_audio),
+        },
+    }
+
     report = {
         "modelClass": cls_name,
         "archConfig": wm.get_arch_config(),
@@ -243,11 +273,16 @@ def main() -> None:
         "paramsMillions": round(sum(p.numel() for p in wm.parameters()) / 1e6, 4),
         "deltaFlowZeroAtZeroFp16": zero_at_zero_fp16,
         "includeAudioInput": bool(args.with_audio),
+        "engineManifest": engine_manifest,
         "benchmarks": benchmarks,
     }
     rep_path = os.path.join(args.out_dir, f"{args.model_name}_ane_report.json")
     with open(rep_path, "w") as f:
         json.dump(report, f, indent=2)
+    if not args.smoke_test:
+        for man_name in ("engine_manifest.json", "v40_manifest.json"):
+            with open(os.path.join(args.out_dir, man_name), "w") as mf:
+                json.dump(engine_manifest, mf, indent=2)
     print(json.dumps(report, indent=2))
 
     for b_key, b_res in benchmarks.items():
