@@ -18020,6 +18020,61 @@ test("Pit Stop 168 (#1157 v143-pit168 — 4/4 `@sf-live-reviewer` Post-Swim Balu
   assert.equal(vaultCount, 0, "post-swim balustrade facing zero center road MUST strictly veto pos:phantom_escape_vault_cross!");
 });
 
+test("Pit Stop 168 (#1167 v143-pit168 — 5/5 Anti-Sticky-Flag Regression after `pos:escape_flipped_car_tri`): after Probe #1 runs `fwd` -> `rev` -> `pos:escape_flipped_car_tri` and Jason exits cleanly onto the sidewalk (`s1=\"on_foot\", mot=3.5, rfd=2.8, mmd=3.0`), the next search iteration MUST resume normal `lock_and_approach_target` with ZERO spurious `pos:seated_vehicle_probe_fwd` or `pos:corridor_sf_drive` on foot!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  // Simulate hot-load without static_guards.js reload: stale global must be zeroed at steal_and_sell_car entry!
+  h.sandbox.globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 9.9;
+  h.start("steal_and_sell_car", {
+    continuous: true,
+    useLockAndApproachSkill: true,
+    autoMarkPayNSpray: false,
+    driveSliceSec: 2.0,
+  });
+  let sawTriExit = false;
+  let exitedOnFootTicks = 0;
+  let postExitProbeFwd = 0;
+  let postExitCorridorDrive = 0;
+  let postExitLockAcquireOrFlank = 0;
+  for (let i = 0; i < 160; i++) {
+    // Phase 1: frozen inside dead car until pos:escape_flipped_car_tri completes;
+    // Phase 2: Jason steps out onto healthy sidewalk walking freely (mot=3.5, rfd=2.8, mmd=3.0)!
+    const walkingFree = sawTriExit && exitedOnFootTicks >= 15;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      engineRunning: false,
+      qteCls: 0,
+      motion: walkingFree ? 3.5 : 0.15,
+      motionEma: walkingFree ? 3.5 : 0.15,
+      rawFrameDiff: walkingFree ? 2.8 : 0.05,
+      minimapDiff: walkingFree ? 3.0 : 0.05,
+      flowMagMean: walkingFree ? 0.035 : 0.011,
+      vehFrac: 0.00,
+      roadFrac: 0.53,
+      minimapGpsConf: 0.0,
+      pillarCenterProx: walkingFree ? 0.05 : 0.65,
+      upperHoodLCR: [0.61, 0.50, 0.60],
+      corridorDepth9: [0.60, 0.61, 0.61, 0.59, 0.42, 0.55, 0.58, 0.61, 0.64],
+      corridorRoad9:  [1.00, 0.98, 1.00, 0.89, 0.00, 0.00, 0.00, 0.15, 0.42],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: !walkingFree, cx: 0.02, area: 0.012, dist: 0.55, isMovingFast: false } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const tag = String(r.action.tag || "");
+    if (tag === "pos:escape_flipped_car_tri") sawTriExit = true;
+    if (sawTriExit) exitedOnFootTicks++;
+    if (walkingFree) {
+      if (tag === "pos:seated_vehicle_probe_fwd" || tag === "pos:seated_vehicle_probe_rev") postExitProbeFwd++;
+      if (tag.includes("corridor_sf_drive")) postExitCorridorDrive++;
+      if (tag === "pos:lock_acquire_target" || tag === "pos:lock_approach_flank") postExitLockAcquireOrFlank++;
+    }
+  }
+  assert.equal(sawTriExit, true, "Phase 1 must reach pos:escape_flipped_car_tri!");
+  assert.equal(postExitProbeFwd, 0, "after exiting onto healthy sidewalk, MUST NOT re-fire sticky seated_vehicle_probe!");
+  assert.equal(postExitCorridorDrive, 0, "after exiting onto healthy sidewalk, MUST NOT enter corridor_sf_drive on foot!");
+  assert.ok(postExitLockAcquireOrFlank >= 10, `must cleanly resume on-foot lock_and_approach_target after triangle exit, got ${postExitLockAcquireOrFlank}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

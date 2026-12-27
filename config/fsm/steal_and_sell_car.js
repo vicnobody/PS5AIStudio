@@ -2239,6 +2239,9 @@
     let missionWreckedFrozenSec = 0;
     let missionWreckedTriTried = false;
     let courtyardBreakouts = 0;
+    // v143-pit168 (#1167 hot-load hygiene): clear cross-call frozen-walk accumulator on skill entry
+    // so live hot-load does not depend on startup-only static_guards.js reload!
+    globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
     const courtyardEscapeAfterSec = (c.courtyardEscapeAfterSec !== undefined && Number.isFinite(Number(c.courtyardEscapeAfterSec)))
       ? Math.max(1.0, Number(c.courtyardEscapeAfterSec))
       : 45.0;
@@ -2868,11 +2871,11 @@
             // If on_foot goes > 45s without boarding any vehicle, commit to an 8.0s straight sprint toward
             // the deepest horizon depth bin (or road bin if visible) with ZERO radar oscillation to break out
             // of pedestrian malls / restaurants back onto open streets!
+            let courtyardSuspectedInVeh = false;
             if (!globalShadow && !useAssumeAtDoor && onFootNoVehicleSec >= courtyardEscapeAfterSec && ctx.obs && ctx.obs.s1 === "on_foot" && hasOnFootCorridorObs(ctx.obs)) {
               onFootNoVehicleSec = 0;
               courtyardBreakouts++;
               const tieSign = (courtyardBreakouts % 2 === 1) ? 1.0 : -1.0;
-              let courtyardSuspectedInVeh = false;
               let cs = 0;
               while (cs < courtyardEscapeSprintSec && ctx.obs && ctx.obs.s1 === "on_foot") {
                 const vfNow = Number((ctx.obs && ctx.obs.vehFrac) || 0);
@@ -2979,9 +2982,6 @@
                   }
                 }
               }
-              if (courtyardSuspectedInVeh) {
-                summary.targetApproach = { ok: false, reason: "suspected_seated_in_vehicle", suspectedInVehicle: true };
-              }
             }
 
             if (!useAssumeAtDoor) {
@@ -3000,14 +3000,18 @@
                   c.targetApproach || {}
                 );
                 suppressFlankingNext = false;
-                const lockRes = (summary.targetApproach && summary.targetApproach.suspectedInVehicle)
-                  ? summary.targetApproach
+                // v143-pit168 (#1167 single-shot local handoff — NEVER read stale summary.targetApproach.suspectedInVehicle!)
+                const fromCourtyardSeated = Boolean(courtyardSuspectedInVeh);
+                courtyardSuspectedInVeh = false;
+                const lockRes = fromCourtyardSeated
+                  ? { ok: false, reason: "suspected_seated_in_vehicle", suspectedInVehicle: true }
                   : (yield* safeCall(ctx, "lock_and_approach_target", lockCallCfg));
                 summary.targetApproach = lockRes;
                 if (lockRes && lockRes.stats && Number(lockRes.stats.elapsedSec) > 0) {
                   onFootNoVehicleSec += Number(lockRes.stats.elapsedSec);
                 }
                 if (lockRes && lockRes.suspectedInVehicle) {
+                  summary.targetApproach = null;
                   globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
                   // First-Principles Seated-In-Vehicle Probe + Pit Stop 140 + v143-pit168 (#1160/#1162):
                   // Zero displacement on foot walk stick (e.g. dark garage or overhanging tree canopy with S1="on_foot"
