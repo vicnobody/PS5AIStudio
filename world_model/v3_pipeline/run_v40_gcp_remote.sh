@@ -25,12 +25,13 @@ SHIFT_ARG="${2:-}"
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 GCP_PROJECT="${GCP_PROJECT:-gta-agent-train-2026}"
-GCP_VM_NAME="${GCP_VM_NAME:-gta-v3-l4-run1}"
-GCP_ZONE="${GCP_ZONE:-us-central1-a}"
+GCP_VM_NAME="${GCP_VM_NAME:-gta-v40-l4-run1}"
+GCP_ZONE="${GCP_ZONE:-us-central1-b}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/gcp_v40_ed25519}"
 REMOTE_DIR="${REMOTE_DIR:-~/v40_train_workspace}"
 REMOTE_BASE_125K="${REMOTE_BASE_125K:-~/v3_work/v3_cache}"
-REMOTE_VISION_CKPT="${REMOTE_VISION_CKPT:-~/v3_work/v3_checkpoints/vision_v31_best.pt}"
+REMOTE_VISION_CKPT="${REMOTE_VISION_CKPT:-~/v3_work/v31_checkpoints/vision_v31_best.pt}"
+REMOTE_BUNDLE_DIR="${REMOTE_BUNDLE_DIR:-~/v3_work/gcp_v2_bundle}"
 GCS_BUCKET="${GCS_BUCKET:-gs://gta-agent-train-2026-bucket}"
 GCS_RAW_STAGING="${GCS_RAW_STAGING:-$GCS_BUCKET/v40_raw_staging}"
 GCS_OUT_DIR="${GCS_OUT_DIR:-$GCS_BUCKET/v40_run1}"
@@ -54,7 +55,7 @@ run_ssh() {
     ssh -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new "$GCP_HOST" "$@"
   else
     [[ -n "$GCLOUD_BIN" ]] || { echo "ERROR: gcloud CLI not found!" >&2; exit 2; }
-    "$GCLOUD_BIN" compute ssh "$GCP_VM_NAME" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --command "$*"
+    "$GCLOUD_BIN" compute ssh "$GCP_VM_NAME" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet --ssh-flag="-o StrictHostKeyChecking=accept-new" --command "$*"
   fi
 }
 
@@ -66,7 +67,7 @@ run_rsync_to_remote() {
       -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=accept-new" "$src" "$GCP_HOST:$dst"
   else
     [[ -n "$GCLOUD_BIN" ]] || { echo "ERROR: gcloud CLI not found!" >&2; exit 2; }
-    "$GCLOUD_BIN" compute scp --recurse --project="$GCP_PROJECT" --zone="$GCP_ZONE" "$src" "$GCP_VM_NAME:$dst"
+    "$GCLOUD_BIN" compute scp --recurse --quiet --project="$GCP_PROJECT" --zone="$GCP_ZONE" "$src" "$GCP_VM_NAME:$dst"
   fi
 }
 
@@ -77,7 +78,7 @@ run_rsync_from_remote() {
     rsync -avz --progress -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=accept-new" "$GCP_HOST:$src" "$dst"
   else
     [[ -n "$GCLOUD_BIN" ]] || { echo "ERROR: gcloud CLI not found!" >&2; exit 2; }
-    "$GCLOUD_BIN" compute scp --recurse --project="$GCP_PROJECT" --zone="$GCP_ZONE" "$GCP_VM_NAME:$src" "$dst"
+    "$GCLOUD_BIN" compute scp --recurse --quiet --project="$GCP_PROJECT" --zone="$GCP_ZONE" "$GCP_VM_NAME:$src" "$dst"
   fi
 }
 
@@ -150,6 +151,8 @@ case "$CMD" in
       REMOTE_ABS=\"\${REMOTE_RAW/#\~/\$HOME}\"
       BASE_125K_RAW=\"$REMOTE_BASE_125K\"
       BASE_125K_ABS=\"\${BASE_125K_RAW/#\~/\$HOME}\"
+      BUNDLE_RAW=\"$REMOTE_BUNDLE_DIR\"
+      BUNDLE_ABS=\"\${BUNDLE_RAW/#\~/\$HOME}\"
       LOG_FILE=\"\${REMOTE_ABS}/out_v40/train_v40_master.log\"
       HIST_FILE=\"\${REMOTE_ABS}/out_v40/stage2_v40_history.json\"
       STATUS_FILE=\"\${REMOTE_ABS}/out_v40/v40_run_status.json\"
@@ -230,7 +233,7 @@ EOF
       write_status \"training_v40\" 0
       # Resolve VisionV31 frozen checkpoint
       VIS_CKPT=\"\"
-      for vc in $REMOTE_VISION_CKPT \"\${REMOTE_ABS}/vision_v31_best.pt\" \"\${HOME}/v3_work/v31_checkpoints/vision_v31_best.pt\"; do
+      for vc in \"\${HOME}/v3_work/v31_checkpoints/vision_v31_best.pt\" $REMOTE_VISION_CKPT \"\${REMOTE_ABS}/vision_v31_best.pt\"; do
         if [[ -f \"\$vc\" ]]; then VIS_CKPT=\"\$vc\"; break; fi
       done
       python3 -u v3_pipeline/gcp_v40_step2_world_model.py \
@@ -239,6 +242,7 @@ EOF
         --extra-shard-dir \"\${REMOTE_ABS}/shards\" \
         --out-dir \"\${REMOTE_ABS}/out_v40\" \
         --vision-ckpt \"\$VIS_CKPT\" \
+        --bundle-dir \"\${BUNDLE_ABS}\" \
         --gcs-dir \"$GCS_OUT_DIR\" \
         --epochs \"$EPOCHS\" \
         --phase-a-epochs \"$PHASE_A_EPOCHS\" \

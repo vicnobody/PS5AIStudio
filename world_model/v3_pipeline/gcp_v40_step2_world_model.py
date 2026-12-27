@@ -219,7 +219,7 @@ class ConcatMemmapView:
 def _find_meta_npz(folder: str, explicit_meta: str = "") -> str:
     if explicit_meta and os.path.isfile(explicit_meta):
         return explicit_meta
-    for fn in ("v40_meta.npz", "v3_meta.npz", "v2_meta.npz"):
+    for fn in ("v40_meta.npz", "v31_unified_125k_meta_clean.npz", "v3_meta.npz", "v2_meta.npz"):
         p = os.path.join(folder, fn)
         if os.path.isfile(p):
             return p
