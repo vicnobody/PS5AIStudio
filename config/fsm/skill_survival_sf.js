@@ -768,6 +768,14 @@
     let evadeIgnitionCooldownSec = 0;
     let evadeIgnitionsTried = 0;
     let everInVehicle = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
+    // v137-pit162 (#1125/#1127 E162 c03/c04 river-plunge overturned dark car under 1★ wanted):
+    // Track whether this chase started in a vehicle + dead-frozen timers for BOTH driving and misclassified on-foot
+    // sprint inside an overturned dark car so we immediately bail via K6-clean △ (`pos:overturned_car_tri_exit`)!
+    let evadeEverWasInVehicle = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
+    let evadeOverturnedDeadSec = 0;
+    let evadeSprintTrappedSec = 0;
+    let evadeOverturnedTriCooldownSec = 0;
+    let evadeOverturnedTriCount = 0;
     // Pit Stop 122 (#985 v115-pit122 E122 c05 `落網` passenger-seat chase escape!):
     let evadeHasMovedSinceEntry = Boolean(c.vehicleConfirmedDriven || c.hasMovedSinceEntry);
     let evadeMovedConfirmSec = 0;
@@ -910,9 +918,13 @@
       const inVehFrame = s1 === "in_vehicle" || egoCarCrossModalEv || (!confirmedEjectedOnFoot && s1 !== "menu" && gpsActive);
       if (inVehFrame) {
         everInVehicle = true;
+        evadeEverWasInVehicle = true;
         nonVehicleSec = 0;
       } else {
         nonVehicleSec += dt;
+      }
+      if (evadeOverturnedTriCooldownSec > 0) {
+        evadeOverturnedTriCooldownSec = Math.max(0, evadeOverturnedTriCooldownSec - dt);
       }
       const inVehicleNow = !confirmedEjectedOnFoot && (inVehFrame || (everInVehicle && nonVehicleSec < 2.5));
       lastMode = inVehicleNow ? "vehicle" : "on_foot";
@@ -928,6 +940,78 @@
       const D = extractDepth9(obs, uL, uC, uR);
       const roadInfo = extractRoad9(obs);
       const R = roadInfo.R;
+
+      // v137-pit162 (#1125/#1127 E162 c03/c04 river-plunge overturned dark car under 1★ wanted):
+      // Unified overturned/destroyed-engine bailout BEFORE `if (inVehicleNow)` so dead-zero timer persists cleanly
+      // across Vision `in_vehicle` <-> `on_foot` <-> `loading` flickers inside a pitch-black flipped car!
+      const hasMmOv = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmOv = hasMmOv ? Number(obs.minimapDiff) : 99.0;
+      const hasRfdOv = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+      const rfdOv = hasRfdOv ? Number(obs.rawFrameDiff) : 99.0;
+      const destroyedEngineEvNow = Boolean(
+        C && typeof C.detectDestroyedEngineOcr === "function" && C.detectDestroyedEngineOcr(obs)
+      );
+      const deadOverturnedEvNow = Boolean(
+        (evadeEverWasInVehicle || s1 === "loading") &&
+        hasMmOv && mmOv < 0.35 &&
+        hasRfdOv && rfdOv < 0.60 &&
+        motion < 1.15
+      );
+      if (deadOverturnedEvNow) {
+        evadeOverturnedDeadSec += dt;
+      } else if ((hasMmOv && mmOv >= 1.20) || (hasRfdOv && rfdOv >= 1.20 && motion >= 1.80)) {
+        evadeOverturnedDeadSec = 0;
+      }
+      const needOverturnedBailEv = Boolean(
+        evadeOverturnedTriCooldownSec <= 0 &&
+        (evadeEverWasInVehicle || s1 === "loading") &&
+        (
+          destroyedEngineEvNow ||
+          (inVehicleNow && reverseCount >= 1 && (evadeOverturnedDeadSec + 1e-6) >= 2.5) ||
+          (!inVehicleNow && (evadeOverturnedDeadSec + 1e-6) >= 2.2) ||
+          (evadeOverturnedDeadSec + 1e-6) >= 3.0
+        )
+      );
+      if (needOverturnedBailEv) {
+        evadeOverturnedDeadSec = 0;
+        evadeSprintTrappedSec = 0;
+        evadeDeadEngineSec = 0;
+        evadeHoodAnchor = null;
+        pinnedSec = 0;
+        reverseLeftSec = 0;
+        let ovEvTri = 0;
+        while (ovEvTri < 0.35 && elapsed < maxDurationSec) {
+          const ovEvObs = ctx.obs || {};
+          if (ovEvObs.s1 === "menu" || ovEvObs.s1 === "map") break;
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: ["triangle"],
+            stage: "door_prompt_triangle",
+            tag: "pos:overturned_car_tri_exit",
+          };
+          const ovEvDt = stepDt(ctx.obs);
+          ovEvTri += ovEvDt;
+          elapsed += ovEvDt;
+        }
+        everInVehicle = false;
+        rawOnFootStreakSec = 9.0;
+        nonVehicleSec = 9.0;
+        evadeOverturnedTriCooldownSec = 6.0;
+        evadeOverturnedTriCount++;
+        if (evadeOverturnedTriCount >= 2 && deadOverturnedEvNow) {
+          return {
+            ok: true,
+            reason: "overturned_car_escaped",
+            overturnedEscaped: true,
+            mode: "on_foot",
+            escaped: false,
+            inVehicle: false,
+            reverseEscapes: reverseCount,
+            elapsed: elapsed,
+          };
+        }
+        continue;
+      }
 
       if (inVehicleNow) {
         if (reverseCooldownSec > 0) {
@@ -1017,10 +1101,22 @@
           evadeHoodAnchor = null;
           evadeDeadEngineSec = 0;
         }
+        // v137-pit162 (#1125 E162 c03 f=4136..4362 & c04 f=0..843): NEVER burn 16s in blind `qte_lockpick` sweeps
+        // when Vision doesn't even see an intact vehicle (`s1 !== "in_vehicle" && vehFrac < 0.15 && mmDiff < 0.80`)
+        // and no `(R)` ring is visible (overturned pitch-black car interior!).
+        const overturnedDarkNoRing = Boolean(
+          !chaseRingVisible &&
+          s1 !== "in_vehicle" &&
+          obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac)) &&
+          Number(obs.vehFrac) < 0.15 &&
+          hasMmOv && mmOv < 0.80
+        );
         const needDeadEngineIgn =
-          chaseRingVisible ||
-          (!obs.engineRunning && (evadeDeadEngineSec + 1e-6) >= 1.2) ||
-          (reverseCount >= 1 && motion < 0.35 && (evadeDeadEngineSec + 1e-6) >= 2.4);
+          !overturnedDarkNoRing && (
+            chaseRingVisible ||
+            (!obs.engineRunning && (evadeDeadEngineSec + 1e-6) >= 1.2) ||
+            (reverseCount >= 1 && motion < 0.35 && (evadeDeadEngineSec + 1e-6) >= 2.4)
+          );
         if (
           evadeIgnitionCooldownSec <= 0 &&
           evadeIgnitionsTried < 2 &&

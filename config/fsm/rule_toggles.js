@@ -2544,16 +2544,73 @@
       const low = txt.toLowerCase();
       if (
         compact.indexOf("引擎受損") >= 0 ||
+        compact.indexOf("引擎嚴重受損") >= 0 ||
+        compact.indexOf("引擎已被摧毀") >= 0 ||
+        compact.indexOf("引擎被摧毀") >= 0 ||
+        compact.indexOf("引擎已摧毀") >= 0 ||
+        compact.indexOf("引擎摧毀") >= 0 ||
         compact.indexOf("發動機受損") >= 0 ||
+        compact.indexOf("發動機嚴重受損") >= 0 ||
+        compact.indexOf("發動機已被摧毀") >= 0 ||
+        compact.indexOf("發動機已摧毀") >= 0 ||
         compact.indexOf("載具受損") >= 0 ||
+        compact.indexOf("載具嚴重受損") >= 0 ||
+        compact.indexOf("載具已被摧毀") >= 0 ||
+        compact.indexOf("載具已摧毀") >= 0 ||
+        compact.indexOf("載具摧毀") >= 0 ||
         low.indexOf("engine damaged") >= 0 ||
         low.indexOf("engine is damaged") >= 0 ||
-        low.indexOf("vehicle damaged") >= 0
+        low.indexOf("engine severely damaged") >= 0 ||
+        low.indexOf("engine destroyed") >= 0 ||
+        low.indexOf("engine is destroyed") >= 0 ||
+        low.indexOf("vehicle damaged") >= 0 ||
+        low.indexOf("vehicle destroyed") >= 0
       ) {
         return true;
       }
     }
     return false;
+  }
+
+  // v137-pit162 (#1126/#1127 E162 c03[71..81s] river-plunge overturned car):
+  // Detect irreversible destroyed-engine toasts (`引擎已被摧毀` / `載具已被摧毀` / `engine destroyed`)
+  // so both `opt_a_toggle_shield` and `evade_police_sf` immediately fire K6-clean △ to bail out!
+  function detectDestroyedEngineOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    const low = raw.toLowerCase();
+    const shopCheck = detectPayNSprayShopOcr(obs);
+    if (
+      (shopCheck && (shopCheck.shopOpen || shopCheck.strongShopMenu || shopCheck.pauseOrSettingsUi || shopCheck.sellConfirmModal)) ||
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("繼續遊戲") >= 0
+    ) {
+      return false;
+    }
+    return Boolean(
+      compact.indexOf("引擎已被摧毀") >= 0 ||
+      compact.indexOf("引擎被摧毀") >= 0 ||
+      compact.indexOf("引擎已摧毀") >= 0 ||
+      compact.indexOf("引擎摧毀") >= 0 ||
+      compact.indexOf("發動機已被摧毀") >= 0 ||
+      compact.indexOf("發動機已摧毀") >= 0 ||
+      compact.indexOf("載具已被摧毀") >= 0 ||
+      compact.indexOf("載具已摧毀") >= 0 ||
+      compact.indexOf("載具摧毀") >= 0 ||
+      low.indexOf("engine destroyed") >= 0 ||
+      low.indexOf("engine is destroyed") >= 0 ||
+      low.indexOf("vehicle destroyed") >= 0
+    );
   }
 
   function detectAntiTheftTrapCarOcr(obs) {
@@ -2639,10 +2696,12 @@
     }
     return Boolean(
       low.indexOf("lombike") >= 0 ||
+      compact.indexOf("華特羅姆") >= 0 ||
       compact.indexOf("自行車") >= 0 ||
       compact.indexOf("腳踏車") >= 0 ||
       compact.indexOf("租借單車") >= 0 ||
       compact.indexOf("單車") >= 0 ||
+      compact.indexOf("單弹") >= 0 ||
       compact.indexOf("踩踏") >= 0 ||
       low.indexOf("bicycle") >= 0 ||
       low.indexOf("tri-cycles") >= 0 ||
@@ -3225,9 +3284,12 @@
     const hasCard = Boolean(hasDetailBody || hasSellVal || hasRegFee || ownText || unsellableText);
     if (!hasCard) return empty;
     const abortOwnCar = Boolean(ownText || (hasSellVal && !hasRegFee && (hasDetailBody || lines.length >= 4)));
-    // Pit Stop 92 (#876) + Pit Stop 94 (#883): Any explicit negative/unsellable text (`沒有興趣`/`沒興趣`/`無興趣`/
-    // `不感興趣`/`無法`/`不接受`/`不收購`) OR full detail card missing `出售價值` IMMEDIATELY sets `abortUnsellable = true`!
-    const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車/i;
+    // Pit Stop 92 (#876) + Pit Stop 94 (#883) + v137-pit162 (#1125 E162 c01 `華特羅姆單車`/`單弹`):
+    // Any explicit negative/unsellable text (`沒有興趣`/`沒興趣`/`無興趣`/`不感興趣`/`無法`/`不接受`/`不收購`)
+    // OR full detail card missing `出售價值` IMMEDIATELY sets `abortUnsellable = true`!
+    // Heavy/work vehicles AND bicycles (`華特羅姆`/`單車`/`單弹`/`自行車`/`腳踏車`/`lombike`/`bicycle`) set
+    // `heavyUnsellableCard = true` (`noInterestBranch = false`) so Row 0 aborts immediately without checking branches 2..6!
+    const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車|華特羅姆|單車|單弹|自行車|腳踏車|lombike|bicycle/i;
     const heavyUnsellableCard = Boolean(
       !abortOwnCar &&
       unsellableText &&
@@ -3443,6 +3505,7 @@
     detectPayNSprayShopOcr: detectPayNSprayShopOcr,
     detectPassengerSeatOcr: detectPassengerSeatOcr,
     detectDamagedEngineOcr: detectDamagedEngineOcr,
+    detectDestroyedEngineOcr: detectDestroyedEngineOcr,
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
     detectBicycleOcr: detectBicycleOcr,
     isFalseMenuInLiveDriving: isFalseMenuInLiveDriving,

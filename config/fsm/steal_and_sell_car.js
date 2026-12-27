@@ -4229,19 +4229,30 @@
             break;
           }
 
-          if (driveRes && driveRes.reason === "vehicle_wedged_abandoned") {
-            // Pit Stop 119 (#974 v112-pit119): Upside-down / wedged car already exited cleanly via △ after roll-rock ->
-            // increment abandonedStubbornCars, walk away cleanly (`pos:abandon_stubborn_car_walk`), & find a fresh sellable sedan!
+          if (driveRes && (driveRes.reason === "vehicle_wedged_abandoned" || driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true)) {
+            // Pit Stop 119 (#974 v112-pit119) + v137-pit162 (#1125 E162 c03/c04 overturned dark car):
+            // Upside-down / destroyed-engine / wedged car already exited cleanly via K6-clean △ ->
+            // clear ALL vehicle latches; if currently wanted, break immediately so `evade_police_sf` sprints away on foot,
+            // otherwise walk away cleanly (`pos:abandon_stubborn_car_walk`) and hunt a fresh sellable sedan!
             summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
-            let fWalk = 0;
-            while (fWalk < 2.2 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
-              cycleYielded = true;
-              yield { lx: 0.35, ly: -0.95, rx: 0.18, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
-              fWalk += stepDt(ctx.obs);
+            if (driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true) {
+              summary.overturnedCarEscapes = (summary.overturnedCarEscapes || 0) + 1;
+            }
+            const S_ov = globalThis.__FSM_SURVIVAL_SF__;
+            const wantedAfterOv = Boolean(S_ov && typeof S_ov.isWantedNow === "function" && S_ov.isWantedNow(ctx.obs, ctx));
+            if (!wantedAfterOv) {
+              let fWalk = 0;
+              while (fWalk < 2.2 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+                cycleYielded = true;
+                yield { lx: 0.35, ly: -0.95, rx: 0.18, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
+                fWalk += stepDt(ctx.obs);
+              }
             }
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
+            globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
             summary.payNSprayMarked = false;
+            summary.payNSpraySkippedAlreadyActive = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
             globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;

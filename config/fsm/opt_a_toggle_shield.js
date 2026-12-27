@@ -358,6 +358,7 @@
     let everInVehicle = false;
     let causalVehicleLatched = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
     let everSawGps = Boolean(c.hadActiveGps);
+    let sawLiveGpsInSlice = false;
     let gpsClearedSec = 0;
     const latchedExitOnFootSec = Math.max(exitOnFootSec, 3.5);
     let stuckThrottleSec = 0;
@@ -469,6 +470,11 @@
     let frozenPunchAnchor = null;
     let everIndoorsInSlice = false;
     let nonBayLoadingSec = 0;
+    // v137-pit162 (#1125 E162 c04 overturned dark car `s1="loading"` trap):
+    // Track dead-zero dark loading (`mmd < 0.20, rfd < 0.08, mot < 0.25, !egoCarVisible`) far from Pay 'n' Spray
+    // + failed `cutscene_wake_pulse` cycles so we fire K6-clean △ (`pos:overturned_car_tri_exit`) instead of looping 363f!
+    let deadDarkLoadingSec = 0;
+    let cutsceneWakeCycles = 0;
     let sinceWantedSec = 999;
     let sinceOnFootSec = 999;
     let burnoutPinSec = 0;
@@ -621,6 +627,7 @@
         : Boolean(obs.gpsDetected);
       if (gpsActiveNow) {
         everSawGps = true;
+        sawLiveGpsInSlice = true;
         gpsClearedSec = 0;
         sliceGpsSec += dt;
       } else if (everSawGps) {
@@ -1060,12 +1067,120 @@
       }
       // Pit Stop 35 (#608 Fix A): Block `paynspray_bay_settle` on `s1 === "loading"` if wanted within last 20s
       // OR if player was on foot within 3.0s right before loading (classic `落網` arrest pull-out -> black screen!).
+      // v137-pit162 (#1125/#1127 E162 c03/c04 river-plunge overturned dark car):
+      // 1) If irreversible destroyed-engine OCR (`引擎已被摧毀`/`載具已被摧毀`) appears while in vehicle, immediately
+      //    fire K6-clean △ (`pos:overturned_car_tri_exit`) and return `overturned_car_escaped`!
+      // 2) On dead-frozen dark `s1 === "loading"` far from Pay 'n' Spray (`mmd < 0.20 && rfd < 0.08 && mot < 0.25 &&
+      //    !egoCarVisible && !everIndoorsInSlice && sinceDestInMinimapSec > 25.0`), NEVER let stale `c.hadActiveGps`
+      //    masquerade as `pos:paynspray_bay_settle` — and after `>= 4.0s` (or 1 failed `cutscene_wake_pulse` cycle),
+      //    fire K6-clean △ (`pos:overturned_car_tri_exit`) to bail out of the overturned car!
+      const destroyedEngineNow = Boolean(
+        !isRealMenuNow &&
+        obs.s1 !== "map" &&
+        (obs.s1 === "in_vehicle" || causalVehicleLatched || everInVehicle) &&
+        C && typeof C.detectDestroyedEngineOcr === "function" &&
+        C.detectDestroyedEngineOcr(obs)
+      );
+      if (destroyedEngineNow) {
+        let deTri = 0;
+        while (deTri < 0.35 && elapsed < durationSec) {
+          const deObs = ctx.obs || {};
+          if (deObs.s1 === "menu" || deObs.s1 === "map") break;
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: ["triangle"],
+            stage: "door_prompt_triangle",
+            tag: "pos:overturned_car_tri_exit",
+          };
+          const deDt = stepDt(ctx.obs);
+          deTri += deDt;
+          elapsed += deDt;
+        }
+        causalVehicleLatched = false;
+        vehicleConfirmedDriven = false;
+        globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+        return {
+          ok: true,
+          reason: "overturned_car_escaped",
+          overturnedEscaped: true,
+          engineDestroyed: true,
+          causalVehicleLatched: false,
+          interventions: interventions,
+          elapsed: elapsed,
+        };
+      }
+
+      const hasMmLoad = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmLoad = hasMmLoad ? Number(obs.minimapDiff) : 99.0;
+      const hasRfdLoad = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+      const rfdLoad = hasRfdLoad ? Number(obs.rawFrameDiff) : 99.0;
+      const motLoad = Number(obs.motion) || 0.0;
+      const egoCarVisLoad = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible === true);
+      const deadDarkOverturnedLoad = Boolean(
+        obs.s1 === "loading" &&
+        !everIndoorsInSlice &&
+        sinceDestInMinimapSec > 25.0 &&
+        !egoCarVisLoad &&
+        hasMmLoad && mmLoad < 0.25 &&
+        hasRfdLoad && rfdLoad < 0.10 &&
+        motLoad < 0.30
+      );
+      const darkNoGpsLoadingFarFromShop = Boolean(
+        obs.s1 === "loading" &&
+        !sawLiveGpsInSlice &&
+        !everIndoorsInSlice &&
+        sinceDestInMinimapSec > 25.0 &&
+        !egoCarVisLoad &&
+        hasMmLoad && mmLoad < 0.35 &&
+        hasRfdLoad && rfdLoad < 0.20
+      );
+      if (deadDarkOverturnedLoad && (causalVehicleLatched || everInVehicle || c.hadActiveGps)) {
+        deadDarkLoadingSec += dt;
+      } else if (!deadDarkOverturnedLoad) {
+        deadDarkLoadingSec = 0;
+      }
+      if (
+        deadDarkOverturnedLoad &&
+        (causalVehicleLatched || everInVehicle || c.hadActiveGps) &&
+        ((deadDarkLoadingSec + 1e-6) >= 3.5 || cutsceneWakeCycles >= 1)
+      ) {
+        deadDarkLoadingSec = 0;
+        cutsceneWakeCycles = 0;
+        let ovTri = 0;
+        while (ovTri < 0.35 && elapsed < durationSec) {
+          const ovObs = ctx.obs || {};
+          if (ovObs.s1 === "menu" || ovObs.s1 === "map") break;
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: ["triangle"],
+            stage: "door_prompt_triangle",
+            tag: "pos:overturned_car_tri_exit",
+          };
+          const ovDt = stepDt(ctx.obs);
+          ovTri += ovDt;
+          elapsed += ovDt;
+        }
+        causalVehicleLatched = false;
+        vehicleConfirmedDriven = false;
+        globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+        return {
+          ok: true,
+          reason: "overturned_car_escaped",
+          overturnedEscaped: true,
+          causalVehicleLatched: false,
+          interventions: interventions,
+          elapsed: elapsed,
+        };
+      }
+
       const wasWantedRecently = sinceWantedSec <= 20.0;
       const wasOnFootBeforeLoading = sinceOnFootSec <= 3.0;
       const hadRecentPayNSprayContext = Boolean(
         (everSawGps || c.hadActiveGps || everIndoorsInSlice) &&
         !wasWantedRecently &&
-        !wasOnFootBeforeLoading
+        !wasOnFootBeforeLoading &&
+        !deadDarkOverturnedLoad &&
+        !darkNoGpsLoadingFarFromShop
       );
       if (obs.s1 === "loading" && !hadRecentPayNSprayContext) {
         nonBayLoadingSec += dt;
@@ -1134,6 +1249,7 @@
           };
           if (cutsceneWakeLeftSec <= 0) {
             cutsceneSettleSec = 0;
+            cutsceneWakeCycles++;
             unstuckCount++;
           }
           elapsed += dt;
@@ -1176,6 +1292,7 @@
       } else {
         cutsceneSettleSec = 0;
         cutsceneWakeLeftSec = 0;
+        cutsceneWakeCycles = 0;
       }
 
       const inGarageBayTransition = Boolean(

@@ -16964,6 +16964,177 @@ test("Pit Stop 161 (#1122 v136-pit161 — 4/4 Storefront Glass Wall 3.5s Escape 
   assert.equal(doneRes && doneRes.reason, "storefront_glass_aborted");
 });
 
+test("Pit Stop 162 (#1125/#1127 v137-pit162 — 1/4 `華特羅姆單車` & OCR Typo `單弹` + `引擎已被摧毀`/`引擎嚴重受損` OCR): detectBicycleOcr & MAPCARD_HEAVY_RE immediately classify `對華特羅姆單車沒有興趣`/`對華特羅姆單弹沒有興趣` as heavyUnsellableCard (Row-0 instant abort!), and detectDamagedEngineOcr/detectDestroyedEngineOcr catch `引擎已被摧毀` & `引擎嚴重受損` while ignoring Pause/Shop menus!", () => {
+  const hOcr = createHost({ matcher: () => 0.0 });
+  const C = hOcr.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  // (a) `華特羅姆單車` + live E162 c01 OCR typo `華特羅姆單弹` in detectBicycleOcr & inspectPayNSprayMapCardOcr
+  assert.equal(C.detectBicycleOcr({ v3LiveOCRSample: ["華特羅姆單車", "南區"] }), true);
+  assert.equal(C.detectBicycleOcr({ v3LiveOCRSample: ["華特羅姆單弹"] }), true);
+  assert.equal(C.detectBicycleOcr({ v3LiveOCRSample: ["絕緻 越影", "南區"] }), false);
+
+  const cardExact = C.inspectPayNSprayMapCardOcr({
+    s1: "map",
+    v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "5 對華特羅姆單車沒有興趣", "能提供載具維修與重新噴漆以降"],
+  });
+  assert.equal(cardExact.hasCard, true);
+  assert.equal(cardExact.heavyUnsellableCard, true, "華特羅姆單車 must trigger heavyUnsellableCard for Row-0 abort!");
+  assert.equal(cardExact.noInterestBranch, false, "heavyUnsellableCard must suppress branch 2..6 cycling!");
+  assert.equal(cardExact.abortUnsellable, true);
+
+  const cardTypo = C.inspectPayNSprayMapCardOcr({
+    s1: "map",
+    v3LiveOCRSample: ["給點顏色噴漆店-市中心", "$ 對華特羅姆單弹沒有興趣", "能提供載具維修與重新嘖漆以降"],
+  });
+  assert.equal(cardTypo.heavyUnsellableCard, true, "OCR typo 華特羅姆單弹 must ALSO trigger Row-0 heavyUnsellableCard abort!");
+  assert.equal(cardTypo.noInterestBranch, false);
+  assert.equal(cardTypo.abortUnsellable, true);
+
+  // (b) Destroyed / severely damaged engine OCR (`引擎已被摧毀` / `引擎嚴重受損`)
+  assert.equal(C.detectDamagedEngineOcr({ v3LiveOCRSample: ["引擎已被摧毀"] }), true);
+  assert.equal(C.detectDamagedEngineOcr({ v3LiveOCRSample: ["引擎嚴重受損"] }), true);
+  assert.equal(C.detectDestroyedEngineOcr({ v3LiveOCRSample: ["引擎已被摧毀"] }), true);
+  assert.equal(C.detectDestroyedEngineOcr({ v3LiveOCRSample: ["引擎嚴重受損"] }), false, "severely damaged is not yet destroyed");
+  assert.equal(C.detectDestroyedEngineOcr({ v3LiveOCRSample: ["儲存遊戲", "引擎已被摧毀"] }), false, "Pause menu guard must stay sacred");
+});
+
+test("Pit Stop 162 (#1125 v137-pit162 — 2/4 Overturned Dark Car `s1=loading` Trap on E162 c04): dead-zero dark `s1=loading` (`mmd=0.00, rfd=0.01, mot=0.02, !egoCarVisible`) with stale `hadActiveGps=true` far from Pay 'n' Spray NEVER emits pos:paynspray_bay_settle and fires K6-clean △ (`pos:overturned_car_tri_exit`) within ~3.5s returning `overturned_car_escaped` (0 K6 masks, 0% r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", {
+    durationSec: 10.0,
+    hadActiveGps: true,
+    causalVehicleLatch: true,
+    exitOnStateChange: true,
+  });
+  let falseBaySettle = 0;
+  let triExitTicks = 0;
+  let doneRes = null;
+  for (let i = 0; i < 80; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: "loading",
+      minimapGpsConf: 0.0,
+      gpsDetected: false,
+      minimapDiff: 0.00,
+      rawFrameDiff: 0.01,
+      motion: 0.02,
+      vehFrac: 0.01,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+    }));
+    if (r.done) { doneRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masked inputs");
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "0% simultaneous r2+l2");
+    if (r.action.tag === "pos:paynspray_bay_settle") falseBaySettle++;
+    if (r.action.tag === "pos:overturned_car_tri_exit") {
+      assert.equal(r.action.stage, "door_prompt_triangle");
+      assert.equal(JSON.stringify(r.action.buttons), JSON.stringify(["triangle"]));
+      triExitTicks++;
+    }
+  }
+  assert.equal(falseBaySettle, 0, "dead dark overturned loading must NEVER emit pos:paynspray_bay_settle!");
+  assert.ok(triExitTicks >= 3, `must fire K6-clean △ pos:overturned_car_tri_exit, got ${triExitTicks}`);
+  assert.equal(doneRes && doneRes.reason, "overturned_car_escaped");
+  assert.equal(doneRes && doneRes.overturnedEscaped, true);
+
+  // Instant destroyed-engine OCR (`引擎已被摧毀`) bails out immediately on tick 0!
+  const hDest = createHost({ matcher: () => 0.0 });
+  hDest.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true });
+  const r0 = hDest.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", v3LiveOCRSample: ["引擎已被摧毀"],
+  }));
+  assert.equal(r0.action.tag, "pos:overturned_car_tri_exit");
+  assert.equal(JSON.stringify(r0.action.buttons), JSON.stringify(["triangle"]));
+  assert.equal(r0.flags.lastMaskedInputs.length, 0);
+});
+
+test("Pit Stop 162 (#1125 v137-pit162 — 3/4 `evade_police_sf` Overturned Dark Car Escape under 1★ Wanted): (a) dead-frozen vehicle (`mmd=0.01, rfd=0.02, mot=0.05`) under 1★ NEVER calls blind `lockpick_sweep`, fires K6-clean △ (`pos:overturned_car_tri_exit`), and switches to `pos:evade_police_sprint`, (b) destroyed-engine OCR (`引擎已被摧毀`) fires △ immediately (0 K6 masks, 0% r2+l2)!", () => {
+  // (a) In-vehicle overturned dark car under 1★ wanted (simulates c03 f=3857..4150)
+  const hVeh = createHost({ matcher: () => 0.0 });
+  hVeh.start("evade_police_sf", { maxDurationSec: 12.0, causalVehicleLatch: true });
+  let sawTriVeh = 0;
+  let sawSprintAfter = 0;
+  let sawLockpickSweep = 0;
+  for (let i = 0; i < 85; i++) {
+    const escapedYet = sawTriVeh >= 4;
+    const r = hVeh.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      wantedLevel: 1,
+      isWanted: true,
+      engineRunning: true,
+      minimapDiff: escapedYet ? 6.5 : 0.01,
+      rawFrameDiff: escapedYet ? 1.8 : 0.02,
+      motion: escapedYet ? 4.5 : 0.05,
+      vehFrac: 0.02,
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masked inputs");
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "0% r2+l2");
+    if (String(r.action.tag || "").indexOf("lockpick") >= 0) sawLockpickSweep++;
+    if (r.action.tag === "pos:overturned_car_tri_exit") {
+      assert.equal(r.action.stage, "door_prompt_triangle");
+      assert.equal(JSON.stringify(r.action.buttons), JSON.stringify(["triangle"]));
+      sawTriVeh++;
+    }
+    if (sawTriVeh > 0 && r.action.tag === "pos:evade_police_sprint") sawSprintAfter++;
+  }
+  assert.equal(sawLockpickSweep, 0, "overturned dark car with vehFrac=0.02 & no (R) ring must NEVER burn time in lockpick_sweep!");
+  assert.ok(sawTriVeh >= 3, `evade_police_sf must fire △ pos:overturned_car_tri_exit, got ${sawTriVeh}`);
+  assert.ok(sawSprintAfter >= 5, `after △ bailout, evade_police_sf must immediately sprint away on foot, got ${sawSprintAfter}`);
+
+  // (b) Destroyed-engine OCR under 1★ wanted immediately triggers △ bailout!
+  const hDe = createHost({ matcher: () => 0.0 });
+  hDe.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  const rDe = hDe.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", wantedLevel: 1, isWanted: true, v3LiveOCRSample: ["引擎已被摧毀"],
+  }));
+  assert.equal(rDe.action.tag, "pos:overturned_car_tri_exit");
+  assert.equal(JSON.stringify(rDe.action.buttons), JSON.stringify(["triangle"]));
+  assert.equal(rDe.flags.lastMaskedInputs.length, 0);
+});
+
+test("Pit Stop 162 (#1125 v137-pit162 — 4/4 End-to-End `steal_and_sell_car` Overturned Car Recovery): when `opt_a_toggle_shield` returns `overturned_car_escaped` on dead-frozen dark `s1=loading`, `steal_and_sell_car` clears ALL vehicle latches & walks cleanly away (`pos:abandon_stubborn_car_walk`) without re-entering paynspray_bay_settle (0 K6 masks, 0% r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 5.0;
+  h.start("steal_and_sell_car", {
+    alreadyInVehicle: true,
+    skipWaypoint: true,
+    continuous: false,
+    maxDriveSec: 10.0,
+    maxLoops: 1,
+  });
+  let sawTri = 0;
+  let sawWalkAway = 0;
+  let sawFalseBay = 0;
+  let doneRes = null;
+  for (let i = 0; i < 120; i++) {
+    const drivingIntro = i < 2;
+    const walkedYet = sawTri >= 4;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: drivingIntro ? "in_vehicle" : (walkedYet ? "on_foot" : "loading"),
+      engineRunning: drivingIntro,
+      minimapGpsConf: 0.0,
+      gpsDetected: false,
+      minimapDiff: (drivingIntro || walkedYet) ? 5.0 : 0.00,
+      rawFrameDiff: (drivingIntro || walkedYet) ? 1.5 : 0.01,
+      motion: (drivingIntro || walkedYet) ? 3.5 : 0.02,
+      vehFrac: drivingIntro ? 0.25 : 0.01,
+      traffic: { egoCarVisible: drivingIntro, egoCarCoverage: drivingIntro ? 0.45 : 0.0 },
+    }));
+    if (r.done) { doneRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masked inputs");
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "0% r2+l2");
+    if (r.action.tag === "pos:paynspray_bay_settle") sawFalseBay++;
+    if (r.action.tag === "pos:overturned_car_tri_exit") sawTri++;
+    if (r.action.tag === "pos:abandon_stubborn_car_walk") sawWalkAway++;
+  }
+  assert.equal(sawFalseBay, 0, "steal_and_sell_car overturned recovery must have 0 paynspray_bay_settle frames!");
+  assert.ok(sawTri >= 3, `must fire pos:overturned_car_tri_exit, got ${sawTri}`);
+  assert.ok(sawWalkAway >= 5, `must walk away cleanly via pos:abandon_stubborn_car_walk, got ${sawWalkAway}`);
+  assert.equal(Number(h.sandbox.globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__) || 0, 0, "must clear __CONFIRMED_LOW_SEDAN_SLICE_SEC__ on overturned exit!");
+  assert.ok(doneRes && doneRes.summary && doneRes.summary.overturnedCarEscapes >= 1, "must record overturnedCarEscapes >= 1");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
