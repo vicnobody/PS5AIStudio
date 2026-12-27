@@ -4810,13 +4810,19 @@
           continue;
         }
         if (wpRes && wpRes.abortVehicle) {
-          // Pit Stop 90 (#868) + Pit Stop 97 (#893) + Pit Stop 134 (#1021 v122-pit134 E134 c06 61s Pause Map loop!):
-          // First drain ANY lingering Pause Menu / Map / Loading fade (`circle`) so `s1` returns to live gameplay
-          // BEFORE pressing `triangle` (`pos:own_car_or_nonsedan_bailout`), guaranteeing bailout NEVER gets skipped!
-          for (let mcClr = 0; mcClr < 6 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "loading"); mcClr++) {
-            if (ctx.obs.s1 === "loading") {
+          // Pit Stop 90 (#868) + Pit Stop 97 (#893) + Pit Stop 134 (#1021 v122-pit134 E134 c06 61s Pause Map loop!)
+          // + v167-pit195 (#1338 E195 c07 f=1585..1650): Blurred Pause Menu (`VI | 地圖 | 遊戲 | ◎商店 | ③ 協助`)
+          // can misread as `s1="on_foot"/"in_vehicle"` — ALWAYS check `C.detectPauseOrMapMenuOcr(ctx.obs)` in BOTH
+          // `mcClr` `circle`-drain AND `mcTri`/`mcWalk` loops so `✕` NEVER re-opens `地圖`!
+          const isPauseOcrMc = (oCheck) => {
+            const C_pmc = globalThis.__FSM_DRIVING_CORE__;
+            return Boolean(C_pmc && typeof C_pmc.detectPauseOrMapMenuOcr === "function" && C_pmc.detectPauseOrMapMenuOcr(oCheck));
+          };
+          const isMenuOrMapMc = (oCheck) => Boolean(oCheck && (oCheck.s1 === "menu" || oCheck.s1 === "map" || isPauseOcrMc(oCheck)));
+          for (let mcClr = 0; mcClr < 8 && ctx.obs && (ctx.obs.s1 === "loading" || isMenuOrMapMc(ctx.obs)); mcClr++) {
+            if (ctx.obs.s1 === "loading" && !isPauseOcrMc(ctx.obs)) {
               let lwt = 0;
-              while (lwt < 0.35 && ctx.obs && ctx.obs.s1 === "loading") {
+              while (lwt < 0.35 && ctx.obs && ctx.obs.s1 === "loading" && !isPauseOcrMc(ctx.obs)) {
                 cycleYielded = true;
                 yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
                 lwt += stepDt(ctx.obs);
@@ -4824,13 +4830,13 @@
               continue;
             }
             let cT = 0;
-            while (cT < 0.20 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map")) {
+            while (cT < 0.20 && ctx.obs && isMenuOrMapMc(ctx.obs)) {
               cycleYielded = true;
               yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
               cT += stepDt(ctx.obs);
             }
             let cW = 0;
-            while (cW < 0.40 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "loading")) {
+            while (cW < 0.40 && ctx.obs && (ctx.obs.s1 === "loading" || isMenuOrMapMc(ctx.obs))) {
               cycleYielded = true;
               yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
               cW += stepDt(ctx.obs);
@@ -4843,7 +4849,7 @@
               (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12
             )
           );
-          while (mcTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+          while (mcTri < 0.35 && ctx.obs && !isMenuOrMapMc(ctx.obs)) {
             if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
               sawRedMcBailout = true;
             }
@@ -4854,7 +4860,7 @@
           let mcWalk = 0;
           let sawOnFootMcSec = 0;
           const mcWalkSec = (wpRes && (wpRes.unsellableVehicle || wpRes.unsellableCommercial)) ? 9.5 : 7.5;
-          while (mcWalk < mcWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+          while (mcWalk < mcWalkSec && ctx.obs && !isMenuOrMapMc(ctx.obs) && ctx.obs.s1 !== "in_water") {
             if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
               sawRedMcBailout = true;
             }
@@ -5437,10 +5443,15 @@
               break;
             }
             if (reWp && reWp.abortVehicle) {
-              for (let rClr = 0; rClr < 6 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "loading"); rClr++) {
-                if (ctx.obs.s1 === "loading") {
+              const isPauseOcrRe = (oCheck) => {
+                const C_pre = globalThis.__FSM_DRIVING_CORE__;
+                return Boolean(C_pre && typeof C_pre.detectPauseOrMapMenuOcr === "function" && C_pre.detectPauseOrMapMenuOcr(oCheck));
+              };
+              const isMenuOrMapRe = (oCheck) => Boolean(oCheck && (oCheck.s1 === "menu" || oCheck.s1 === "map" || isPauseOcrRe(oCheck)));
+              for (let rClr = 0; rClr < 8 && ctx.obs && (ctx.obs.s1 === "loading" || isMenuOrMapRe(ctx.obs)); rClr++) {
+                if (ctx.obs.s1 === "loading" && !isPauseOcrRe(ctx.obs)) {
                   let rlw = 0;
-                  while (rlw < 0.35 && ctx.obs && ctx.obs.s1 === "loading") {
+                  while (rlw < 0.35 && ctx.obs && ctx.obs.s1 === "loading" && !isPauseOcrRe(ctx.obs)) {
                     cycleYielded = true;
                     yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
                     rlw += stepDt(ctx.obs);
@@ -5448,27 +5459,27 @@
                   continue;
                 }
                 let rcT = 0;
-                while (rcT < 0.20 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map")) {
+                while (rcT < 0.20 && ctx.obs && isMenuOrMapRe(ctx.obs)) {
                   cycleYielded = true;
                   yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
                   rcT += stepDt(ctx.obs);
                 }
                 let rcW = 0;
-                while (rcW < 0.40 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "loading")) {
+                while (rcW < 0.40 && ctx.obs && (ctx.obs.s1 === "loading" || isMenuOrMapRe(ctx.obs))) {
                   cycleYielded = true;
                   yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
                   rcW += stepDt(ctx.obs);
                 }
               }
               let rTri = 0;
-              while (rTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              while (rTri < 0.35 && ctx.obs && !isMenuOrMapRe(ctx.obs)) {
                 cycleYielded = true;
                 yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
                 rTri += stepDt(ctx.obs);
               }
               let rWalk = 0;
               const rWalkSec = (reWp && (reWp.unsellableVehicle || reWp.unsellableCommercial)) ? 9.5 : 7.5;
-              while (rWalk < rWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+              while (rWalk < rWalkSec && ctx.obs && !isMenuOrMapRe(ctx.obs) && ctx.obs.s1 !== "in_water") {
                 cycleYielded = true;
                 yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
                 rWalk += stepDt(ctx.obs);

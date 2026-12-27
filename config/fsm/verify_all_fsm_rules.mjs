@@ -21585,6 +21585,132 @@ test("Pit Stop 194 (#1328/#1330 v166-pit194 — 4/4 `LOMBIKE` / `LOMB/KE` / `[�
   assert.equal(rSt.result && rSt.result.reason, "bicycle_rental_kiosk_veto");
 });
 
+test("Pit Stop 195 (#1338 v167-pit195 — 1/4 Clear Stale `sinceCloseBaySec` After Open-Street Drive-Away (`E195 c05 f=2999..3400`)): (a) 0.25s false overpass `destDistNorm=0.26` blip followed by 2.5s open-street driving (`gps=1.0, mm=12`) clears `__CLOSE_BAY_SINCE_SEC__ = 999` so a subsequent bumper pin fires `ego_stuck_rev` (NEVER suppressed!), (b) real Pay 'n' Spray bay doorway stall (`mm=0.2`) keeps `sinceCloseBaySec < 25`!", () => {
+  // (a) False overpass blip -> 2.5s open-street drive -> bumper pin MUST reverse!
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+  let sawRevAfterBlip = false;
+  let sawWreckTri = false;
+  let clearedCloseBay = false;
+  for (let i = 0; i < 110; i++) {
+    const isBlip = i < 3;
+    const isDriveAway = i >= 3 && i < 30;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: isDriveAway || isBlip ? "in_vehicle" : "on_foot", engineRunning: true,
+      minimapGpsConf: 1.0,
+      minimapDiff: isDriveAway ? 12.0 : (isBlip ? 15.0 : 0.15),
+      motion: isDriveAway ? 8.0 : (isBlip ? 12.0 : 0.15),
+      rawFrameDiff: isDriveAway ? 8.0 : 0.05,
+      egoSpeed: isDriveAway ? 0.35 : 0.22, // inflated by street traffic while pinned!
+      flowMagMean: isDriveAway ? 0.030 : 0.004,
+      route: isBlip ? { destInMinimap: true, destDistNorm: 0.26, destBearing: 0.1 } : { destInMinimap: false, destDistNorm: 1.0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45 },
+      upperHoodLCR: isDriveAway ? [0.82, 0.85, 0.82] : [0.35, 0.22, 0.35],
+      corridorDepth9: isDriveAway ? [0.8, 0.8, 0.8, 0.85, 0.85, 0.85, 0.8, 0.8, 0.8] : [0.4, 0.4, 0.35, 0.22, 0.18, 0.22, 0.35, 0.4, 0.4],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    }));
+    if (i === 29 && Number(h.sandbox.globalThis.__CLOSE_BAY_SINCE_SEC__) >= 900) clearedCloseBay = true;
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:wrecked_car_tri_exit") sawWreckTri = true;
+    if (/ego_stuck_rev|courtyard_bay_offset_realign|wall_wedge_rev/.test(r.action.tag || "")) {
+      sawRevAfterBlip = true;
+      break;
+    }
+  }
+  assert.equal(clearedCloseBay, true, "2.5s open-street driving MUST clear stale sinceCloseBaySec to 999!");
+  assert.equal(sawRevAfterBlip, true, "subsequent bumper pin MUST fire reverse escape instead of stalling!");
+  assert.equal(sawWreckTri, false, "MUST NOT eject via wrecked_car_tri_exit before reversing!");
+});
+
+test("Pit Stop 195 (#1338 v167-pit195 — 2/4 `stalledCloseBayNow` Minimap/FrameDiff Truth & `wrecked_car_tri_exit` Never-Before-First-Reverse Guard (`E195 c06 f=0..380`)): (a) genuine close-bay bumper pin with traffic-inflated `egoSpeed=0.25` STILL triggers `courtyard_bay_offset_realign` via `mm<0.65 & mot<1.0 & rfd<0.8`, (b) visible running car (`egoCarVisible=true, stuckReversesInSlice=0`) NEVER fires `wrecked_car_tri_exit`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+  let sawOffsetRealign = false;
+  let sawWreckTri = false;
+  for (let i = 0; i < 40; i++) {
+    const isCloseBayArm = i < 3;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapGpsConf: 1.0,
+      minimapDiff: 0.15, motion: 0.20, rawFrameDiff: 0.10,
+      egoSpeed: 0.25, // inflated by nearby street traffic!
+      route: isCloseBayArm ? { destInMinimap: true, destDistNorm: 0.20, destBearing: 0.0 } : { destInMinimap: false, destDistNorm: 1.0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      corridorDepth9: [0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:wrecked_car_tri_exit") sawWreckTri = true;
+    if (r.action.tag === "pos:courtyard_bay_offset_realign") {
+      sawOffsetRealign = true;
+      break;
+    }
+  }
+  assert.equal(sawOffsetRealign, true, "close-bay stall with mm=0.15 & traffic-inflated egoSpeed=0.25 MUST trigger courtyard_bay_offset_realign!");
+  assert.equal(sawWreckTri, false, "visible drivable car MUST NOT fire wrecked_car_tri_exit before reverse!");
+});
+
+test("Pit Stop 195 (#1338 v167-pit195 — 3/4 Blurred Pause-Menu OCR `circle`-Drain & `mcTri`/`mcWalk` Guard (`E195 c07 f=1585..1650`)): when `set_paynspray_waypoint` returns `abortVehicle:true` while blurred Pause Menu (`VI | 地圖 | 遊戲 | ◎商店 | ③ 協助`) reads `s1='on_foot'/'in_vehicle'`, `mcClr` drains with K6-clean `circle` and NEVER emits `triangle` or `cross` into the Pause Menu!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+    return { ok: false, abortVehicle: true, unsellableCommercial: true, reason: "unsellable_heavy" };
+  });
+  h.start("steal_and_sell_car", {
+    continuous: false,
+    alreadyInVehicle: true,
+    autoMarkPayNSpray: true,
+    maxSearchAttempts: 1,
+    maxDriveSlices: 1,
+  });
+  let pauseCircles = 0;
+  let badBtnsOnPause = 0;
+  let triAfterPauseCleared = 0;
+  for (let i = 0; i < 45; i++) {
+    const pauseVisible = i < 12;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: pauseVisible ? (i % 2 === 0 ? "on_foot" : "in_vehicle") : "in_vehicle",
+      engineRunning: true,
+      v3LiveOCRSample: pauseVisible ? ["VI", "地圖", "遊戲", "◎商店", "③ 協助", "設定"] : [],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const btns = r.action.buttons || [];
+    if (pauseVisible) {
+      if (btns.includes("circle")) pauseCircles++;
+      if (btns.includes("triangle") || btns.includes("cross")) badBtnsOnPause++;
+    } else if (btns.includes("triangle") && r.action.tag === "pos:own_car_or_nonsedan_bailout") {
+      triAfterPauseCleared++;
+    }
+  }
+  assert.ok(pauseCircles >= 1, `blurred Pause Menu OCR MUST trigger K6-clean circle drain, got ${pauseCircles}`);
+  assert.equal(badBtnsOnPause, 0, `MUST emit 0 triangle/cross presses while Pause Menu OCR is visible, got ${badBtnsOnPause}`);
+  assert.ok(triAfterPauseCleared >= 1, "after Pause Menu clears, MUST cleanly emit pos:own_car_or_nonsedan_bailout triangle!");
+});
+
+test("Pit Stop 195 (#1338 v167-pit195 — 4/4 Tow Truck `州際 '80 拖曳者` / `ROLLIN' WHEELS AUTOCARE` Blacklist Protecting Regular Sedans/SUVs (`E195 c06/c07`)): tow truck banners & Map Card trigger `unsellableCommercial:true` & `heavyUnsellableCard:true` while `威皮 峻嶺 XL`, `威皮 低調強者`, `$3,495` `威皮 夕浮`, & `Maibatsu Penumbra` remain 100% sellable!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  for (const ocr of [["州際 '80 拖曳者"], ["州際180 拖北者"], ["ROLLIN' WHEELS AUTOCARE", "24 HOUR RECOVERY"]]) {
+    const cls = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ocr, traffic: { egoCarVisible: true, egoCarCoverage: 0.50 } }));
+    assert.equal(cls.unsellableCommercial, true, `Tow truck OCR ${JSON.stringify(ocr)} MUST be unsellableCommercial!`);
+  }
+  const towCard = C.inspectPayNSprayMapCardOcr(makeObs({
+    v3LiveOCRSample: ["5 對州際180 拖北者沒有興趣。"],
+  }));
+  assert.equal(towCard.heavyUnsellableCard, true, "Tow truck Map Card MUST set heavyUnsellableCard=true for Row-0 abort!");
+
+  for (const okOcr of [["威皮 峻嶺 XL"], ["威皮 低調強者"], ["威皮 夕浮", "CORKED WINES"], ["Maibatsu Penumbra"]]) {
+    const cls = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: okOcr, traffic: { egoCarVisible: true, egoCarCoverage: 0.44 } }));
+    assert.equal(cls.unsellableCommercial, false, `Sellable vehicle ${JSON.stringify(okOcr)} MUST NOT be blacklisted!`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

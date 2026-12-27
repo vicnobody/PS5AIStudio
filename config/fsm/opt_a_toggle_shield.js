@@ -644,6 +644,7 @@
     // so `final_garage_homing` glides calmly into the open Pay 'n' Spray bay (cancelled immediately on 2★+,
     // nearby siren >= 0.55, leaving destInMinimap, or GTA VI's police-locked-shop toast!).
     let destHomingEvadeSuppressSec = 0;
+    let closeBayDriveAwaySec = 0;
 
     function* executePassengerSlideToDriver(tagName) {
       let pt = 0;
@@ -749,6 +750,7 @@
       );
       if (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true && !ocrFarFromShopNow) {
         destInMinimapHoldSec += dt;
+        closeBayDriveAwaySec = 0;
         if ((destInMinimapHoldSec + 1e-6) >= 0.10) {
           destHomingCoastArmed = true;
         }
@@ -769,8 +771,32 @@
         if (ocrFarFromShopNow) {
           destHomingCoastArmed = false;
           sinceDestInMinimapSec = 999;
+          sinceCloseBaySec = 999;
+          closeBayOffsetAttempts = 0;
+          closeBayDriveAwaySec = 0;
         } else {
           sinceDestInMinimapSec = Math.min(999, sinceDestInMinimapSec + dt);
+          // v167-pit195 (#1338 E195 c05 f=2999..3400): A 0.22s overpass `destDistNorm <= 0.28` blip armed
+          // `sinceCloseBaySec = 0`, then 10s of open-street driving (`gps>=0.70 & mm>=5.0` or `mm>=10.0`) left
+          // `sinceCloseBaySec <= 25s` active and zeroed ALL stuck/reverse timers at `0.34 mi`! Clear stale
+          // `sinceCloseBaySec` after `2.0s` of open-street drive-away (preserving real bay stalls at `mm < 2.0`).
+          if (sinceCloseBaySec < 999) {
+            const hasMmCbDa = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+            const mmCbDa = hasMmCbDa ? Number(obs.minimapDiff) : 0;
+            const gpsCbDa = Number(obs.minimapGpsConf) || 0;
+            if ((gpsCbDa >= 0.70 && mmCbDa >= 5.0) || mmCbDa >= 10.0) {
+              closeBayDriveAwaySec += dt;
+              if ((closeBayDriveAwaySec + 1e-6) >= 2.0) {
+                sinceCloseBaySec = 999;
+                closeBayOffsetAttempts = 0;
+                closeBayDriveAwaySec = 0;
+              }
+            } else {
+              closeBayDriveAwaySec = Math.max(0, closeBayDriveAwaySec - dt * 0.5);
+            }
+          } else {
+            closeBayDriveAwaySec = 0;
+          }
         }
       }
       if (sinceCloseBaySec < 999) {
@@ -1104,11 +1130,24 @@
       // Track dead-zero movement (`minimapDiff < 0.35 && motion < 0.50`) EVEN if `s1==="on_foot"` & `egoVis===false`!
       // At >= 8.0s: stop looping `dismiss_smartphone_wait` and fire K6-clean △ (`pos:wrecked_car_tri_exit`);
       // if still frozen at >= 14.0s: fire K6-clean `touchpad` (`pos:wrecked_car_touchpad_reset`, `stage: "map_waypoint"`)!
+      // v167-pit195 (#1338 E195 c06 f=380 `0.34 mi` near-sell): NEVER eject Jason via △ from a visible, running
+      // drivable vehicle (`egoCarVisible === true && !k3EngineOff && stuckReversesInSlice === 0`) before a single
+      // reverse has even been attempted (`Pit Stop 78` concrete-stairs `egoVis=false` stays 100% intact!).
       const hasMmWreckPre = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
       const mmWreckPre = hasMmWreckPre ? Number(obs.minimapDiff) : 99.0;
       const motWreckPre = Number(obs.motion) || 0;
+      const egoVisWreckPre = Boolean(obs.traffic && obs.traffic.egoCarVisible === true);
+      const k3OffWreckPre = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
+      const drivingCtxWreckPre = Boolean(obs.s1 === "in_vehicle" || causalVehicleLatched || everInVehicle);
+      const blockWreckTriBeforeFirstRev = Boolean(
+        drivingCtxWreckPre &&
+        egoVisWreckPre &&
+        !k3OffWreckPre &&
+        stuckReversesInSlice === 0
+      );
       if (
         !allDrivingOff &&
+        !blockWreckTriBeforeFirstRev &&
         !(flippedRollPhase1LeftSec > 0 || flippedRollPhase2LeftSec > 0 || flippedRollPostCheckSec > 0) &&
         hasMmWreckPre &&
         mmWreckPre < 0.35 &&
@@ -3025,8 +3064,18 @@
         burnoutPinSec = 0;
         stuckThrottleSec = 0;
         const hasMmCb = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const hasRawDiffCb = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+        const rawDiffCb = hasRawDiffCb ? Number(obs.rawFrameDiff) : 0;
+        // v167-pit195 (#1338 E195 c06): Passing street traffic can inflate V3.3 `egoSpeed` (`0.18..0.28`) while
+        // bumper-pinned (`mm < 0.65, motion < 1.0, rawFrameDiff < 0.8`)! Trust minimap/frame-diff truth too!
+        const mmFrozenCloseBay = Boolean(
+          hasMmCb &&
+          Number(obs.minimapDiff) < 0.65 &&
+          motion < 1.0 &&
+          (!hasRawDiffCb || rawDiffCb < 0.8)
+        );
         const stalledCloseBayNow = egoInfo.hasEgoField
-          ? (egoInfo.egoSpeed < 0.08)
+          ? (egoInfo.egoSpeed < 0.08 || mmFrozenCloseBay)
           : (hasMmCb && Number(obs.minimapDiff) < 1.5);
         if (stalledCloseBayNow) {
           closeBayStallSec += dt;

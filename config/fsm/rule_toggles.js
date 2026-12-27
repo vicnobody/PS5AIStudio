@@ -3292,11 +3292,13 @@
     // plus geometry-gated side-body livery (`HOUSEHOLD ORDER`, `BIN OPERATIONS`). NEVER blacklist sellable `賽樂斯特`!
     // v156-pit183 (#1249/#1250 E183 c03/c08): Add unsellable commercial cargo vans `威皮 勁速` (`Vapid Speedo`) &
     // `威皮 瀾波` (`Rumpo`), plus geometry-gated side liveries (`R&J ASPHALT`, `DTH=`, `1.999.389.5836`).
-    const OWN_COMMERCIAL_BANNER_RE = /班森|州際\s*'97|州際\s*'?97\s*班森|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b/i;
+    // v167-pit195 (#1338 E195 c06/c07): Add unsellable tow truck `州際 '80 拖曳者` (`拖北者`, `拖吊車`, `tow truck`)
+    // plus geometry-gated `ROLLIN' WHEELS AUTOCARE 24 HOUR RECOVERY` (167-clip corpus: 1/167 TP, 0/166 FP!).
+    const OWN_COMMERCIAL_BANNER_RE = /班森|州際\s*'97|州際\s*'?97\s*班森|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|州際\s*['「1]?80|拖曳者|拖北者|拖吊車|tow\s*truck/i;
     // v161-pit188 (#1294): Add `\bryder\b|平板貨車|工程車` (STRICTLY NEVER bare `maibatsu`/`麥霸子` — Penumbra is sellable!).
     // v164-pit192 (#1315): Add `national\s*mail|mail\s*service|郵政` (`U.S. NATIONAL MAIL SERVICE` mail van).
     // v165-pit193 (#1321/#1323): Add `旭浮[\s\-–—]*e|翩[\s\-–—]*e|滑板車|電動滑板車|\bscooter\b` (e-scooter banner; `lombike`/`華特羅姆` handled by `detectBicycleOcr` with roadside-stand guard; STRICTLY preserves `威皮 夕浮`!).
-    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'97|州際\s*'?97\s*班森|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|household\s*order|bin\s*operations|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|r\s*&\s*j\s*asphalt|asphalt\s*co|dth\s*=|1[.\-\s]?999[.\-\s]?389[.\-\s]?5836|\bryder\b|平板貨車|工程車|national\s*mail|mail\s*service|郵政|旭浮[\s\-–—]*e|翩[\s\-–—]*e|滑板車|電動滑板車|\bscooter\b/i;
+    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'97|州際\s*'?97\s*班森|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|household\s*order|bin\s*operations|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|r\s*&\s*j\s*asphalt|asphalt\s*co|dth\s*=|1[.\-\s]?999[.\-\s]?389[.\-\s]?5836|\bryder\b|平板貨車|工程車|national\s*mail|mail\s*service|郵政|旭浮[\s\-–—]*e|翩[\s\-–—]*e|滑板車|電動滑板車|\bscooter\b|州際\s*['「1]?80|拖曳者|拖北者|拖吊車|tow\s*truck|rollin'?[\s\-]*wheels|autocare|24\s*hour\s*recovery/i;
     if (obs && typeof obs === "object") {
       const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
       for (let i = 0; i < flds.length; i++) {
@@ -3638,7 +3640,7 @@
     // OR full detail card missing `出售價值` IMMEDIATELY sets `abortUnsellable = true`!
     // Heavy/work vehicles AND bicycles (`華特羅姆`/`單車`/`單弹`/`自行車`/`腳踏車`/`lombike`/`bicycle`) set
     // `heavyUnsellableCard = true` (`noInterestBranch = false`) so Row 0 aborts immediately without checking branches 2..6!
-    const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'?97|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|貨櫃車|廂型貨車|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車|華特羅姆|單車|單弹|自行車|腳踏車|lombike|bicycle|\bryder\b|平板貨車|工程車|national\s*mail|mail\s*service|郵政|旭浮[\s\-–—]*e|翩[\s\-–—]*e|滑板車|電動滑板車|\bscooter\b/i;
+    const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'?97|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|貨櫃車|廂型貨車|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車|華特羅姆|單車|單弹|自行車|腳踏車|lombike|bicycle|\bryder\b|平板貨車|工程車|national\s*mail|mail\s*service|郵政|旭浮[\s\-–—]*e|翩[\s\-–—]*e|滑板車|電動滑板車|\bscooter\b|州際\s*['「1]?80|拖曳者|拖北者|拖吊車|tow\s*truck/i;
     const heavyVehicleNameMatch = Boolean(MAPCARD_HEAVY_RE.test(low) || MAPCARD_HEAVY_RE.test(compact));
     const heavyUnsellableCard = Boolean(
       !abortOwnCar &&
