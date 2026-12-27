@@ -2680,6 +2680,170 @@
     return egoVis || hasInCarClock || hasLiveMmDiff || hasVehSeg;
   }
 
+  // v133-pit158 (#1110 E157 c02..c07 8-min iFruit smartphone guard):
+  // Detect Jason's in-game `iFruit` smartphone UI (home, notifications, SMS inbox, apps, bottom-right bar)
+  // while strictly excluding Pay 'n' Spray shop, Pause Menu, Full-Screen Map, Save Game, and Anti-Theft EV!
+  function detectSmartphoneOcr(obs, opts) {
+    if (!obs || typeof obs !== "object") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    if (!raw.trim()) return false;
+    const compact = raw.replace(/\s+/g, "");
+    const low = raw.toLowerCase();
+
+    // Strict exclusions: Pay 'n' Spray shop, Pause/Map/Save/Settings, Anti-Theft EV!
+    const shopCheck = detectPayNSprayShopOcr(obs);
+    if (shopCheck && (
+      shopCheck.shopOpen ||
+      shopCheck.strongShopMenu ||
+      shopCheck.sellConfirmModal ||
+      shopCheck.payoutToast ||
+      shopCheck.pauseOrSettingsUi ||
+      shopCheck.rejected ||
+      shopCheck.explicitRejection ||
+      shopCheck.ownCarProtected ||
+      shopCheck.noSellOptionInShop
+    )) {
+      return false;
+    }
+    if (detectAntiTheftTrapCarOcr(obs)) return false;
+    if (
+      compact.indexOf("給點顏色") >= 0 ||
+      compact.indexOf("噴漆店") >= 0 ||
+      compact.indexOf("出售") >= 0 ||
+      compact.indexOf("修理") >= 0 ||
+      compact.indexOf("重新噴漆") >= 0 ||
+      compact.indexOf("登記") >= 0 ||
+      compact.indexOf("確認") >= 0 ||
+      compact.indexOf("無法替此") >= 0 ||
+      compact.indexOf("提供服務") >= 0 ||
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("繼續遊戲") >= 0 ||
+      compact.indexOf("控制模式") >= 0 ||
+      compact.indexOf("攝影工坊") >= 0 ||
+      compact.indexOf("地圖") >= 0 ||
+      compact.indexOf("遊戲") >= 0 ||
+      compact.indexOf("設定") >= 0 ||
+      compact.indexOf("協助") >= 0 ||
+      compact.indexOf("商店") >= 0 ||
+      compact.indexOf("重新置") >= 0 ||
+      compact.indexOf("新增標記") >= 0 ||
+      compact.indexOf("設定目的地") >= 0 ||
+      compact.indexOf("移除目的地") >= 0 ||
+      compact.indexOf("關閉選單") >= 0 ||
+      compact.indexOf("改裝商店") >= 0 ||
+      compact.indexOf("加油站") >= 0 ||
+      compact.indexOf("洗車中心") >= 0
+    ) {
+      return false;
+    }
+
+    // Explicit unmistakable GTA VI `iFruit` smartphone app/UI phrases:
+    if (
+      compact.indexOf("小提醒") >= 0 ||
+      compact.indexOf("則新訊息") >= 0 ||
+      compact.indexOf("新訊息") >= 0 ||
+      compact.indexOf("警用無線電") >= 0 ||
+      compact.indexOf("鑰匙複製器") >= 0 ||
+      compact.indexOf("哩賀") >= 0 ||
+      compact.indexOf("快速存檔") >= 0 ||
+      compact.indexOf("通訊錄") >= 0 ||
+      compact.indexOf("網際網路") >= 0 ||
+      compact.indexOf("電子郵件") >= 0 ||
+      low.indexOf("snapmatic") >= 0 ||
+      low.indexOf("ifruit") >= 0 ||
+      low.indexOf("eyefind") >= 0 ||
+      (compact.indexOf("桌面") >= 0 && (compact.indexOf("鈴聲") >= 0 || compact.indexOf("靜音") >= 0 || compact.indexOf("震動") >= 0)) ||
+      (compact.indexOf("傳送") >= 0 && compact.indexOf("返回") >= 0) ||
+      (compact.indexOf("捲動") >= 0 && compact.indexOf("返回") >= 0) ||
+      (compact.indexOf("訊息") >= 0 && (compact.indexOf("返回") >= 0 || compact.indexOf("選擇") >= 0 || compact.indexOf("傑森") >= 0))
+    ) {
+      return true;
+    }
+
+    // Bottom-right iFruit phone bar (`選擇 ✕ 返回 ○` / `選擇 ✕ 離開 ○`) outside genuine menu/map & Pay 'n' Spray:
+    const o = opts && typeof opts === "object" ? opts : {};
+    const s1 = String(obs.s1 || obs.s1State || "unknown");
+    const destInMinimap = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
+    if (s1 !== "menu" && s1 !== "map" && !destInMinimap && o.nearPayNSpray !== true) {
+      if (compact.indexOf("選擇") >= 0 && (compact.indexOf("返回") >= 0 || compact.indexOf("離開") >= 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function detectPauseOrMapMenuOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (detectSmartphoneOcr(obs)) return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const compact = parts.join(" ").replace(/\s+/g, "");
+    if (
+      compact.indexOf("重新置") >= 0 ||
+      compact.indexOf("新增標記") >= 0 ||
+      compact.indexOf("設定目的地") >= 0 ||
+      compact.indexOf("移除目的地") >= 0 ||
+      compact.indexOf("關閉選單") >= 0
+    ) {
+      return true;
+    }
+    if (
+      compact.indexOf("地圖") >= 0 &&
+      (compact.indexOf("遊戲") >= 0 || compact.indexOf("設定") >= 0 || compact.indexOf("攝影工坊") >= 0 || compact.indexOf("商店") >= 0 || compact.indexOf("協助") >= 0)
+    ) {
+      return true;
+    }
+    if (
+      compact.indexOf("載具") >= 0 &&
+      (compact.indexOf("改裝商店") >= 0 || compact.indexOf("給點顏色噴漆店") >= 0 || compact.indexOf("加油站") >= 0 || compact.indexOf("洗車中心") >= 0)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  // Strict `dpad_up` Anti-Smartphone Guard (`v133-pit158`):
+  // NEVER permit `dpad_up` outside verified Pause Menu / Full-Screen Map!
+  function isPauseOrMapVerifiedForDpadUp(obs, opts) {
+    if (!obs || typeof obs !== "object") return false;
+    if (detectSmartphoneOcr(obs)) return false;
+    const s1 = String(obs.s1 || obs.s1State || "unknown");
+    if (s1 === "map") return true;
+    if (s1 === "menu") {
+      return !isFalseMenuInLiveDriving(obs);
+    }
+    if (s1 === "on_foot" || s1 === "in_water" || s1 === "in_combat") {
+      return false;
+    }
+    const o = opts && typeof opts === "object" ? opts : {};
+    const hasCvMenuConfirm = Boolean(o.cvPauseOrMapConfirmed === true);
+    const hasOcrMenuConfirm = detectPauseOrMapMenuOcr(obs);
+    if (!hasCvMenuConfirm && !hasOcrMenuConfirm) return false;
+    const mmNow = (obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff)))
+      ? Number(obs.minimapDiff)
+      : 0;
+    const egoNow = (obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed)))
+      ? Number(obs.egoSpeed)
+      : 0;
+    if (mmNow >= 1.5 || egoNow >= 0.12) return false;
+    return true;
+  }
+
   function inspectEgoVehicleClass(obs) {
     const tr = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
     const ev = (tr && tr.egoVehicle && typeof tr.egoVehicle === "object") ? tr.egoVehicle : null;
@@ -3240,6 +3404,9 @@
     detectDamagedEngineOcr: detectDamagedEngineOcr,
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
     isFalseMenuInLiveDriving: isFalseMenuInLiveDriving,
+    detectSmartphoneOcr: detectSmartphoneOcr,
+    detectPauseOrMapMenuOcr: detectPauseOrMapMenuOcr,
+    isPauseOrMapVerifiedForDpadUp: isPauseOrMapVerifiedForDpadUp,
     readPersonalCarMinimap: readPersonalCarMinimap,
     inspectEgoVehicleClass: inspectEgoVehicleClass,
     MIN_SELL_BRANCH_MILES: MIN_SELL_BRANCH_MILES,

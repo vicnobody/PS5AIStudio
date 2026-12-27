@@ -417,6 +417,10 @@
     );
 
     const is3dGameplayS1 = s1 === "in_vehicle" || s1 === "on_foot" || s1 === "in_water";
+    const obsMotAtlas = (ctx && ctx.obs && ctx.obs.motion !== undefined && Number.isFinite(Number(ctx.obs.motion)))
+      ? Number(ctx.obs.motion)
+      : 0;
+    const isMovingOnFoot3d = (s1 === "on_foot" || s1 === "in_water" || s1 === "in_combat") && obsMotAtlas >= 2.0;
     if (hasPauseGameForbidden) {
       screen = "pause_game_submenu";
       screenTitleZh = "暫停選單 → 遊戲 (含禁區儲存遊戲防護)";
@@ -426,7 +430,7 @@
     } else if (isMapVisual) {
       screen = "map_collapsed_rail";
       screenTitleZh = "全螢幕地圖 → 左側分類圖示列";
-    } else if (hasViLogo || pausePromptSc >= 0.66 || s1 === "menu" || (pauseHi.valid && !is3dGameplayS1)) {
+    } else if (s1 === "menu" || (!isMovingOnFoot3d && (hasViLogo || pausePromptSc >= 0.66 || (pauseHi.valid && !is3dGameplayS1)))) {
       screen = "pause_menu";
       screenTitleZh = "暫停主選單";
     }
@@ -647,6 +651,47 @@
       stepsUsed++;
     }
 
+    function isSmartphoneOpenAtlas() {
+      const C_m = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_m && typeof C_m.detectSmartphoneOcr === "function" && C_m.detectSmartphoneOcr(ctx.obs));
+    }
+
+    function canSendDpadUpAtlas(visNow) {
+      const C_m = globalThis.__FSM_DRIVING_CORE__;
+      const cvConfirmed = Boolean(visNow && visNow.screen !== "gameplay");
+      if (C_m && typeof C_m.isPauseOrMapVerifiedForDpadUp === "function") {
+        return C_m.isPauseOrMapVerifiedForDpadUp(ctx.obs, { cvPauseOrMapConfirmed: cvConfirmed });
+      }
+      const s1Now = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+      return s1Now === "map" || s1Now === "menu";
+    }
+
+    function* dismissSmartphoneAtlas() {
+      trace.push("dismiss_ifruit_phone_in_atlas");
+      for (let tap = 0; tap < 5 && elapsed < maxTotalSec; tap++) {
+        if (tap > 0 && !isSmartphoneOpenAtlas()) break;
+        let h = 0;
+        while (h < 0.18 && elapsed < maxTotalSec) {
+          const t0 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:dismiss_ifruit_phone" };
+          const t1 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+          const dt = measureDt(t0, t1);
+          h += dt;
+          elapsed += dt;
+        }
+        let w = 0;
+        while (w < 0.40 && elapsed < maxTotalSec) {
+          if (!isSmartphoneOpenAtlas()) break;
+          const t0 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "dismiss_phone", tag: "pos:dismiss_ifruit_phone_wait" };
+          const t1 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+          const dt = measureDt(t0, t1);
+          w += dt;
+          elapsed += dt;
+        }
+      }
+    }
+
     function* guardAgainstForbiddenSave() {
       const saveSc = matchSingleEntryPrompt(ctx, "pause_sub_save_forbidden");
       if (saveSc >= 0.80) {
@@ -668,6 +713,9 @@
       const cap = isPauseMap ? Math.min(maxSteps || 5, 5) : (maxSteps || 7);
       let lockedY = -1;
       for (let step = 0; step < cap && elapsed < maxTotalSec - 1.0; step++) {
+        if (isSmartphoneOpenAtlas()) {
+          return { ok: false, phoneDetected: true, reason: "aborted_ifruit_smartphone_detected" };
+        }
         yield* guardAgainstForbiddenSave();
         const scan = scanMenuAtlasSlots(ctx, pauseEntry);
         if (scan.isHighlighted) {
@@ -699,12 +747,30 @@
           const upDist = ((scan.highlightedSlot - pauseEntry.defaultSlotIndex) % n + n) % n;
           dir = (upDist <= downDist) ? "dpad_up" : "dpad_down";
         }
+        // v133-pit158 (#1110 E157 c02 f=3183): Strict Anti-Smartphone Guard before sending `dpad_up`!
+        if (dir === "dpad_up" && !canSendDpadUpAtlas(identifyVisibleMenuState(ctx))) {
+          trace.push("abort_pause_nav_dpad_up_not_in_pause_or_map");
+          return { ok: false, abortedDpadUp: true, reason: "aborted_dpad_up_not_in_pause_or_map" };
+        }
         trace.push("pause_step:" + dir + "(hi=" + scan.highlightedSlot + "->tgt=" + scan.targetSlot + ")");
         yield* tapBtn([dir], "pause_nav");
         yield* waitNeutral(stepGapSec, "pause_settle");
       }
       const finalScan = scanMenuAtlasSlots(ctx, pauseEntry);
       return { ok: finalScan.isHighlighted, scan: finalScan };
+    }
+
+    // v133-pit158 (#1110): If Jason's `iFruit` smartphone is already open on entry, dismiss immediately & abort!
+    if (isSmartphoneOpenAtlas()) {
+      yield* dismissSmartphoneAtlas();
+      return {
+        ok: false,
+        reason: "aborted_ifruit_smartphone_detected",
+        phoneDetected: true,
+        stepsUsed: stepsUsed,
+        trace: trace,
+        elapsed: elapsed,
+      };
     }
 
     // =========================================================================
@@ -758,6 +824,13 @@
       }
       const pRes = yield* seekPauseTab(targetEntry, 7);
       if (!pRes.ok) {
+        if (pRes.phoneDetected) {
+          yield* dismissSmartphoneAtlas();
+          return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+        }
+        if (pRes.abortedDpadUp) {
+          return { ok: false, reason: "aborted_dpad_up_not_in_pause_or_map", abortedDpadUp: true, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+        }
         return { ok: false, reason: "pause_tab_not_reached:" + targetEntry.id, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
       }
       if (action === "cross" && !targetEntry.forbidden) {
@@ -792,6 +865,13 @@
       for (let enterTry = 0; enterTry < 3 && elapsed < maxTotalSec - 2.0; enterTry++) {
         const pMap = yield* seekPauseTab(mapTab, 7);
         if (!pMap.ok) {
+          if (pMap.phoneDetected) {
+            yield* dismissSmartphoneAtlas();
+            return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+          }
+          if (pMap.abortedDpadUp) {
+            return { ok: false, reason: "aborted_dpad_up_not_in_pause_or_map", abortedDpadUp: true, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+          }
           // #435 Fix c: NEVER leave Pause Menu open on failure! Back out cleanly with circle to gameplay (0s Unintended Pause!)
           for (let b = 0; b < 2 && elapsed < maxTotalSec; b++) {
             const curV = identifyVisibleMenuState(ctx);
@@ -804,6 +884,10 @@
         trace.push("enter_full_map_try" + (enterTry + 1));
         yield* tapBtn(["cross"], "enter_map", { minTicks: 6, pressSec: 0.14 });
         yield* waitNeutral(enterTry === 0 ? mapOpenSettleSec : Math.min(mapOpenSettleSec, 0.90), "map_fade_settle");
+        if (isSmartphoneOpenAtlas()) {
+          yield* dismissSmartphoneAtlas();
+          return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+        }
         vis = identifyVisibleMenuState(ctx);
         if (vis.screen !== "pause_menu" && vis.screen !== "pause_game_submenu") {
           enteredMap = true;
@@ -858,6 +942,10 @@
       let sweepDir = "dpad_down";
 
       for (let rStep = 0; rStep < 10 && elapsed < maxTotalSec - 2.0; rStep++) {
+        if (isSmartphoneOpenAtlas()) {
+          yield* dismissSmartphoneAtlas();
+          return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, targetId: targetEntry.id, titleZh: targetEntry.titleZh, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+        }
         const railHi = detectCursorHighlight(ctx, "map_category");
         const cScan = scanMenuAtlasSlots(ctx, catEntry, { cursorHighlight: railHi });
 
@@ -888,6 +976,10 @@
           dir = sweepDir;
         }
         prevHiY = railHi.y;
+        if (dir === "dpad_up" && !canSendDpadUpAtlas(identifyVisibleMenuState(ctx))) {
+          trace.push("abort_rail_nav_dpad_up_not_in_pause_or_map");
+          return { ok: false, reason: "aborted_dpad_up_not_in_pause_or_map", abortedDpadUp: true, targetId: targetEntry.id, titleZh: targetEntry.titleZh, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+        }
         trace.push("rail_step:" + dir + "(hiSlot=" + railHi.slot + ",tgtSlot=" + lockedRailSlot + ",uns=" + cScan.unselectedScore.toFixed(2) + ")");
         yield* tapBtn([dir], "rail_nav");
         yield* waitNeutral(stepGapSec, "rail_settle");
@@ -997,16 +1089,30 @@
         dir = "dpad_up";
       }
       prevSubHiY = subHi.y;
-      // Pit Stop 15 (#510 Fix 3): Anti-Smartphone Guard inside sub_nav!
-      // NEVER send dpad_up if Pause/Map UI already closed to 3D gameplay (dpad_up opens GTA VI smartphone!).
+      if (isSmartphoneOpenAtlas()) {
+        yield* dismissSmartphoneAtlas();
+        return {
+          ok: false,
+          reason: "aborted_ifruit_smartphone_detected",
+          phoneDetected: true,
+          targetId: targetEntry.id,
+          titleZh: targetEntry.titleZh,
+          stepsUsed: stepsUsed,
+          trace: trace,
+          elapsed: elapsed,
+        };
+      }
+      // Pit Stop 15 (#510 Fix 3) + v133-pit158 (#1110): Strict Anti-Smartphone Guard inside sub_nav!
+      // NEVER send dpad_up unless Pause/Map UI is genuinely verified open!
       if (dir === "dpad_up") {
         const visSub = identifyVisibleMenuState(ctx);
         const s1Sub = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
-        if (visSub.screen === "gameplay" && s1Sub !== "menu" && s1Sub !== "map") {
+        if ((visSub.screen === "gameplay" && s1Sub !== "menu" && s1Sub !== "map") || !canSendDpadUpAtlas(visSub)) {
           trace.push("abort_sub_nav_dpad_up_in_gameplay");
           return {
             ok: false,
             reason: "aborted_exited_to_gameplay_prevent_phone",
+            abortedDpadUp: true,
             targetId: targetEntry.id,
             titleZh: targetEntry.titleZh,
             stepsUsed: stepsUsed,

@@ -718,6 +718,45 @@
         };
       }
 
+      // v133-pit158 (#1110 E157 c02..c07 8-min iFruit Smartphone Auto-Dismiss):
+      // Overrides driving/walking immediately (even when VisionV31 misclassifies held phone as `in_vehicle` or
+      // motion is 2.8..5.4!) and taps K6-clean `circle` (`stage: "dismiss_phone"`, `pos:dismiss_ifruit_phone`)
+      // until the smartphone closes! Strictly excludes real Pay 'n' Spray / Pause / Save UI.
+      if (
+        !allDrivingOff &&
+        !isRealMenuNow &&
+        obs.s1 !== "map" &&
+        C && typeof C.detectSmartphoneOcr === "function" &&
+        C.detectSmartphoneOcr(obs, { nearPayNSpray: sinceDestInMinimapSec <= 15.0 })
+      ) {
+        for (let ipTap = 0; ipTap < 5 && elapsed < durationSec; ipTap++) {
+          if (ipTap > 0 && (!ctx.obs || !C.detectSmartphoneOcr(ctx.obs, { nearPayNSpray: sinceDestInMinimapSec <= 15.0 }))) {
+            break;
+          }
+          let ipH = 0;
+          while (ipH < 0.18 && elapsed < durationSec) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:dismiss_ifruit_phone" };
+            const ipDt = stepDt(ctx.obs);
+            ipH += ipDt;
+            elapsed += ipDt;
+          }
+          let ipW = 0;
+          while (ipW < 0.40 && elapsed < durationSec) {
+            if (ctx.obs && !C.detectSmartphoneOcr(ctx.obs, { nearPayNSpray: sinceDestInMinimapSec <= 15.0 })) break;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "dismiss_phone", tag: "pos:dismiss_ifruit_phone_wait" };
+            const ipDt2 = stepDt(ctx.obs);
+            ipW += ipDt2;
+            elapsed += ipDt2;
+          }
+        }
+        interventions++;
+        if (ctx.obs && ctx.obs.s1 === "on_foot" && (Number(ctx.obs.minimapGpsConf) || 0) < 0.35 && !(ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true)) {
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+        }
+        continue;
+      }
+
       // High-priority Survival Reflex Interrupts (swim_to_shore_sf -> evade_police_sf)
       // Epoch 14 Mid-Run Hotfix #1: Debounce `isInWaterNow` (`>= 0.45s` while driving/latched) so a 1-frame VisionV31
       // `is_in_water` blip on sunny concrete/silver paint NEVER aborts a Pay 'n' Spray drive and wipes `causalVehicleLatched`!

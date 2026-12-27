@@ -16354,6 +16354,165 @@ test("Pit Stop 157 (#1107 v132-pit157 — 4/4 Instant Anti-Theft EV Breakout Acr
   assert.equal(evadePoliceTicks, 0, "must break out of Anti-Theft EV BEFORE falling into evade_police_sf");
 });
 
+test("Pit Stop 158 (#1110 v133-pit158 — 1/4 detectSmartphoneOcr Precision & Recall): catches all GTA VI iFruit phone screens (小提醒 / 則新訊息 / 警用無線電 / 鑰匙複製器 / 哩賀 / Snapmatic / 桌面+鈴聲 / 傳送+返回 / 捲動+返回 / 選擇+返回) while strictly excluding Pay 'n' Spray, Pause/Map/Save, and Anti-Theft EV!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(typeof C.detectSmartphoneOcr, "function");
+  assert.equal(typeof C.isPauseOrMapVerifiedForDpadUp, "function");
+
+  const positives = [
+    { s1: "on_foot", v3LiveOCRSample: ["小提醒 (19)", "選擇", "離開"] },
+    { s1: "in_vehicle", v3LiveOCRSample: ["3 則新訊息"] },
+    { s1: "on_foot", v3LiveOCRSample: ["警用無線電", "鑰匙複製器"] },
+    { s1: "on_foot", v3LiveOCRSample: ["哩賀", "Snapmatic"] },
+    { s1: "on_foot", v3LiveOCRSample: ["桌面", "鈴聲", "震動"] },
+    { s1: "on_foot", v3LiveOCRSample: ["傑森、露", "傳送 X", "返回 ◎"] },
+    { s1: "in_vehicle", v3LiveOCRSample: ["捲動", "返回 ◎"] },
+    { s1: "in_vehicle", v3LiveOCRSample: ["選擇 X", "返回 ◎"] },
+  ];
+  for (const obs of positives) {
+    assert.equal(C.detectSmartphoneOcr(obs), true, `must detect iFruit smartphone OCR: ${obs.v3LiveOCRSample.join(" ")}`);
+  }
+
+  const negatives = [
+    { s1: "menu", v3LiveOCRSample: ["給點顏色噴漆店", "修理", "重新噴漆", "出售", "選擇 X", "返回 ◎"] },
+    { s1: "in_vehicle", route: { destInMinimap: true }, v3LiveOCRSample: ["選擇 X", "返回 ◎"] },
+    { s1: "menu", v3LiveOCRSample: ["VI", "地圖", "遊戲", "攝影工坊", "設定", "選擇", "返回"] },
+    { s1: "menu", v3LiveOCRSample: ["儲存遊戲", "載入遊戲", "選擇", "返回"] },
+    { s1: "map", v3LiveOCRSample: ["重新置", "新增標記", "設定目的地", "離開"] },
+    { s1: "in_vehicle", v3LiveOCRSample: ["□ 擊破窗戶", "自駕系統的防盜體驗", "返回"] },
+    { s1: "in_vehicle", v3LiveOCRSample: ["菲斯特", "怒吼者", "8:05下午"] },
+  ];
+  for (const obs of negatives) {
+    assert.equal(C.detectSmartphoneOcr(obs), false, `must NOT false-trigger on non-phone UI: ${obs.v3LiveOCRSample.join(" ")}`);
+  }
+});
+
+test("Pit Stop 158 (#1110 v133-pit158 — 2/4 Strict dpad_up Anti-Smartphone Guard on E157 c02 f=3183): blocks dpad_up outside verified Pause/Map even with stale Pause OCR & noisy pink CV match on foot (0 dpad_up pressed!), while permitting genuine s1=map & s1=menu!", () => {
+  // (a) Predicate checks
+  const hPred = createHost({ matcher: () => 0.0 });
+  const C = hPred.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.isPauseOrMapVerifiedForDpadUp({ s1: "map" }), true);
+  assert.equal(C.isPauseOrMapVerifiedForDpadUp({ s1: "menu", v3LiveOCRSample: ["地圖", "遊戲"] }), true);
+  assert.equal(C.isPauseOrMapVerifiedForDpadUp({ s1: "on_foot", motion: 4.9, v3LiveOCRSample: ["VI", "地圖", "遊戲", "設定"] }, { cvPauseOrMapConfirmed: true }), false, "moving on_foot with stale Pause OCR MUST block dpad_up!");
+  assert.equal(C.isPauseOrMapVerifiedForDpadUp({ s1: "in_vehicle", minimapDiff: 5.0, egoSpeed: 0.30, v3LiveOCRSample: ["VI", "地圖", "遊戲"] }, { cvPauseOrMapConfirmed: true }), false, "actively driving vehicle with stale Pause OCR MUST block dpad_up!");
+  assert.equal(C.isPauseOrMapVerifiedForDpadUp({ s1: "menu", v3LiveOCRSample: ["小提醒 (19)"] }), false, "open smartphone MUST block dpad_up!");
+
+  // (b) Live navigate_menu_atlas under exact E157 c02 f=3183 conditions (noisy pause logo + stale Pause OCR + on_foot mot=4.9):
+  const hAtlas = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      if (id === "prompt_pause_vi_logo") return 0.90;
+      if (id === "pause_menu_cursor_hi") return 0.0;
+      return 0.05;
+    },
+  });
+  hAtlas.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", useWallClock: false, maxTotalSec: 3.0 });
+  let dpadUpCount = 0;
+  let atlasDone = null;
+  for (let i = 0; i < 60; i++) {
+    const r = hAtlas.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 4.9,
+      v3LiveOCRSample: ["VI", "1地圖", "遊戲", "◎ 商店", "設定", "選擇", "返回"],
+    }));
+    if (r.done) { atlasDone = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (Array.isArray(r.action.buttons) && r.action.buttons.includes("dpad_up")) dpadUpCount++;
+  }
+  assert.equal(dpadUpCount, 0, `navigate_menu_atlas MUST emit 0 dpad_up on foot (E157 c02 f=3183), got ${dpadUpCount}`);
+  assert.ok(atlasDone && atlasDone.ok === false, "must abort cleanly instead of opening iFruit smartphone");
+});
+
+test("Pit Stop 158 (#1110 v133-pit158 — 3/4 Instant iFruit Smartphone Auto-Dismiss Under in_vehicle Misclassification & High Motion): opt_a_toggle_shield & steal_and_sell_car immediately tap K6-clean circle (pos:dismiss_ifruit_phone) even when s1=in_vehicle and mot=4.5, then resume cleanly (0 K6 masks, 0% r2+l2)!", () => {
+  // (a) Inside opt_a_toggle_shield with VisionV31 misclassifying held iFruit smartphone as in_vehicle at mot=4.5!
+  const hDrv = createHost({ matcher: () => 0.0 });
+  hDrv.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let phoneCircleTicks = 0;
+  let resumedDriveTicks = 0;
+  for (let i = 0; i < 35; i++) {
+    const phoneStillOpen = phoneCircleTicks < 3;
+    const r = hDrv.tick(makeObs({
+      dt: 0.08,
+      s1: "in_vehicle",
+      engineRunning: true,
+      motion: 4.5,
+      minimapGpsConf: 0.85,
+      minimapNavSteer: 0.0,
+      upperHoodLCR: [0.85, 0.88, 0.85],
+      corridorDepth9: [0.82, 0.84, 0.86, 0.88, 0.88, 0.88, 0.86, 0.84, 0.82],
+      corridorRoad9:  [0.60, 0.70, 0.80, 0.88, 0.90, 0.88, 0.80, 0.70, 0.60],
+      route: { active: true, destInMinimap: false, destDistNorm: 1.0 },
+      v3LiveOCRSample: phoneStillOpen ? ["選擇 X", "返回 ◎"] : [],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masked inputs during iFruit dismiss");
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0), "0% simultaneous r2+l2");
+    if (r.action.tag === "pos:dismiss_ifruit_phone" && Array.isArray(r.action.buttons) && r.action.buttons.includes("circle")) {
+      assert.equal(r.action.stage, "dismiss_phone");
+      phoneCircleTicks++;
+    } else if (!phoneStillOpen && r.action.stage === "driving" && r.action.r2 > 0.2) {
+      resumedDriveTicks++;
+    }
+  }
+  assert.ok(phoneCircleTicks >= 3, `opt_a_toggle_shield must immediately dismiss iFruit with circle, got ${phoneCircleTicks}`);
+  assert.ok(resumedDriveTicks >= 5, `must resume driving cleanly after phone closes, got ${resumedDriveTicks}`);
+
+  // (b) Inside steal_and_sell_car on foot with iFruit home/notifications open (`小提醒 ◎`)
+  const hMis = createHost({ matcher: () => 0.0 });
+  hMis.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false });
+  let topPhoneDismiss = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hMis.tick(makeObs({
+      dt: 0.08,
+      s1: "on_foot",
+      motion: 3.2,
+      minimapGpsConf: 0.0,
+      v3LiveOCRSample: topPhoneDismiss < 3 ? ["小提醒 ◎", "選擇", "離開 ◎"] : [],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks in steal_and_sell_car iFruit dismiss");
+    if (r.action.tag === "pos:dismiss_ifruit_phone" && r.action.buttons.includes("circle")) {
+      assert.equal(r.action.stage, "dismiss_phone");
+      topPhoneDismiss++;
+    }
+    if (topPhoneDismiss >= 3 && r.action.tag !== "pos:dismiss_ifruit_phone" && r.action.tag !== "pos:dismiss_ifruit_phone_wait") break;
+  }
+  assert.ok(topPhoneDismiss >= 3, `steal_and_sell_car must dismiss on-foot iFruit phone immediately, got ${topPhoneDismiss}`);
+});
+
+test("Pit Stop 158 (#1110 v133-pit158 — 4/4 Mid-Atlas Smartphone Auto-Dismiss): if iFruit smartphone opens mid-atlas (`傳送 X | 返回 ◎` / `小提醒`), navigate_menu_atlas emits 0 dpad_down/dpad_left SMS-scroll presses, dismisses via circle (pos:dismiss_ifruit_phone), and returns aborted_ifruit_smartphone_detected (0 K6 masks)!", () => {
+  const h = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: () => 0.0,
+  });
+  h.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", useWallClock: false, maxTotalSec: 5.0 });
+  let scrollBtns = 0;
+  let dismissCircle = 0;
+  let res = null;
+  for (let i = 0; i < 40; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.08,
+      s1: "on_foot",
+      motion: 1.7,
+      v3LiveOCRSample: dismissCircle < 3 ? ["們準備要⋯", "傳送 X", "返回 ◎"] : [],
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masked inputs in mid-atlas phone dismiss");
+    const btns = Array.isArray(r.action.buttons) ? r.action.buttons : [];
+    if (btns.includes("dpad_down") || btns.includes("dpad_left") || btns.includes("dpad_up") || btns.includes("cross")) scrollBtns++;
+    if (r.action.tag === "pos:dismiss_ifruit_phone" && btns.includes("circle")) {
+      assert.equal(r.action.stage, "dismiss_phone");
+      dismissCircle++;
+    }
+  }
+  assert.equal(scrollBtns, 0, `must emit 0 SMS-scrolling buttons when iFruit is open, got ${scrollBtns}`);
+  assert.ok(dismissCircle >= 3, `must dismiss iFruit phone via circle inside atlas, got ${dismissCircle}`);
+  assert.equal(res && res.reason, "aborted_ifruit_smartphone_detected");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

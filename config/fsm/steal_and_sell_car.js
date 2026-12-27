@@ -1394,6 +1394,34 @@
     let sawCat5Match = false;
     let lastDownsUsed = 0;
     let pauseUpStepsUsed = 0;
+    let dpadUpBlockedByPhoneGuard = false;
+    let phoneDetectedInWaypoint = false;
+
+    function isSmartphoneOpenWp() {
+      const C_w = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_w && typeof C_w.detectSmartphoneOcr === "function" && C_w.detectSmartphoneOcr(ctx.obs));
+    }
+
+    function* dismissSmartphoneWp() {
+      for (let ip = 0; ip < 5 && elapsed < maxTotalSec; ip++) {
+        if (ip > 0 && !isSmartphoneOpenWp()) break;
+        let h = 0;
+        while (h < 0.18 && elapsed < maxTotalSec) {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:dismiss_ifruit_phone" };
+          const dt = stepDtWp(ctx.obs);
+          h += dt;
+          elapsed += dt;
+        }
+        let w = 0;
+        while (w < 0.40 && elapsed < maxTotalSec) {
+          if (!isSmartphoneOpenWp()) break;
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "dismiss_phone", tag: "pos:dismiss_ifruit_phone_wait" };
+          const dt2 = stepDtWp(ctx.obs);
+          w += dt2;
+          elapsed += dt2;
+        }
+      }
+    }
 
     // Neutral wait helper (measures real wall-clock across yield suspension so low-Hz V3 ticks always settle >= sec!)
     function* waitNeutral(sec) {
@@ -1409,11 +1437,33 @@
       }
     }
 
-    // Single-tick discrete Map button tap (#334 Fix #1):
+    // Single-tick discrete Map button tap (#334 Fix #1) + v133-pit158 (#1110) Strict `dpad_up` Anti-Smartphone Guard:
     // - On live V3 (~1.5–10 Hz, wallSec >= 0.05s), yields `{buttons: btns}` for EXACTLY 1 FSM TICK so `dpad_right`
     //   NEVER holds across 2 ticks or auto-repeats into `改裝商店` sub-folder!
     // - In 60Hz synchronous unit tests (wallSec < 2ms), holds ~0.08s (<=5 ticks).
+    // - NEVER emits `dpad_up` unless Pause Menu / Full-Screen Map is genuinely verified open!
     function* tapMapBtn(btns) {
+      if (isSmartphoneOpenWp()) {
+        phoneDetectedInWaypoint = true;
+        yield* dismissSmartphoneWp();
+        return;
+      }
+      if (Array.isArray(btns) && btns.indexOf("dpad_up") >= 0) {
+        const C_w = globalThis.__FSM_DRIVING_CORE__;
+        const pbW = matchCvSig(ctx, BLIND_MATCHER_PROBE_MISSION_SIG);
+        const cvMenuOk = Boolean(
+          isPauseLogoVisible(ctx, pbW) ||
+          matchCvSig(ctx, PAUSE_MENU_MAP_ROW_SIG) >= pauseMatchThresh ||
+          matchCat5RailSig(ctx, pbW) >= cat5MatchThresh
+        );
+        const allowedUp = (C_w && typeof C_w.isPauseOrMapVerifiedForDpadUp === "function")
+          ? C_w.isPauseOrMapVerifiedForDpadUp(ctx.obs, { cvPauseOrMapConfirmed: cvMenuOk })
+          : (String((ctx.obs && ctx.obs.s1) || "") === "map" || String((ctx.obs && ctx.obs.s1) || "") === "menu" || cvMenuOk);
+        if (!allowedUp) {
+          dpadUpBlockedByPhoneGuard = true;
+          return;
+        }
+      }
       let held = 0;
       let ticks = 0;
       const maxHold = c.waypointPressSec !== undefined ? Math.min(0.18, Math.max(0.04, Number(c.waypointPressSec))) : 0.11;
@@ -1499,6 +1549,15 @@
             (String((ctx.obs && ctx.obs.s1) || "") === "menu" || pRowScore > 0.02 || isPauseLogoVisible(ctx, probeBaseline))
           ) {
             yield* tapMapBtn(["dpad_up"]);
+            if (phoneDetectedInWaypoint || dpadUpBlockedByPhoneGuard) {
+              return {
+                ok: false,
+                reason: phoneDetectedInWaypoint ? "aborted_ifruit_smartphone_detected" : "aborted_dpad_up_not_in_pause_or_map",
+                phoneDetected: phoneDetectedInWaypoint,
+                abortedDpadUp: dpadUpBlockedByPhoneGuard,
+                elapsed: elapsed,
+              };
+            }
             upSteps++;
             pauseUpStepsUsed++;
             yield* waitNeutral(stepGapSec);
@@ -2318,6 +2377,28 @@
         if (isShopOpenTop()) {
           continue;
         }
+      }
+
+      // v133-pit158 (#1110 E157 c02..c07 8-min iFruit Smartphone Auto-Dismiss):
+      // Top-of-loop unconditional iFruit phone dismiss across BOTH on_foot & in_vehicle & unknown states!
+      if (!globalShadow && C_topShop && typeof C_topShop.detectSmartphoneOcr === "function" && C_topShop.detectSmartphoneOcr(ctx.obs)) {
+        for (let ipTop = 0; ipTop < 5; ipTop++) {
+          if (ipTop > 0 && (!ctx.obs || !C_topShop.detectSmartphoneOcr(ctx.obs))) break;
+          let ipH = 0;
+          while (ipH < 0.18 && ctx.obs && ctx.obs.s1 !== "map") {
+            cycleYielded = true;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:dismiss_ifruit_phone" };
+            ipH += stepDt(ctx.obs);
+          }
+          let ipW = 0;
+          while (ipW < 0.40 && ctx.obs && ctx.obs.s1 !== "map" && C_topShop.detectSmartphoneOcr(ctx.obs)) {
+            cycleYielded = true;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "dismiss_phone", tag: "pos:dismiss_ifruit_phone_wait" };
+            ipW += stepDt(ctx.obs);
+          }
+        }
+        summary.dismissedIFruitPhones = (summary.dismissedIFruitPhones || 0) + 1;
+        continue;
       }
 
       for (let driveCycle = 0; driveCycle <= maxDriveRetries; driveCycle++) {
