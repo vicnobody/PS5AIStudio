@@ -326,8 +326,22 @@
       };
     }
 
+    function getSellRowKey(obs, ocrR) {
+      if (ocrR && ocrR.payoutToast) return "payout";
+      if (ocrR && ocrR.sellConfirmModal) return "modal";
+      if (ocrR && ocrR.sellRowDesc && !ocrR.nonSellRowDesc) return "row3";
+      const arr = (obs && Array.isArray(obs.v3LiveOCRSample)) ? obs.v3LiveOCRSample : [];
+      if (arr.length === 0) return "";
+      const cmp = arr.join(" ").replace(/\s+/g, "");
+      if (cmp.indexOf("更換車牌") >= 0 || cmp.indexOf("登記在您名下") >= 0) return "row2";
+      if (cmp.indexOf("變更載具的顏色") >= 0 || cmp.indexOf("降低辨識度") >= 0) return "row1";
+      if (cmp.indexOf("修復引擎") >= 0 || cmp.indexOf("碰撞損傷") >= 0) return "row0";
+      return "";
+    }
+
     for (let step = 0; step < downSteps && elapsed < timeoutSec && isSellMenuOpenNow(); step++) {
       const preStepOcr = readShopOcrSell(ctx.obs);
+      const preStepRowKey = getSellRowKey(ctx.obs, preStepOcr);
       // v108-user-driving-polish (#941 Item 1) + v128-pit150 (#1076): If already on Row 3 `出售` (`出售載具賺錢` / `可出售`)
       // OR the 2nd-step `要以$...出售嗎？ | 此操作無法復原。` confirmation modal is already open, stop stepping down immediately!
       if (preStepOcr && (preStepOcr.sellConfirmModal || (preStepOcr.sellRowDesc && !preStepOcr.nonSellRowDesc))) {
@@ -369,9 +383,9 @@
         elapsed += dt;
       }
       if (landedOnSellMidStep) break;
-      // v128-pit150 (#1076 E149 c04 Row-3 OCR-lag wrap cure): On the final `downSteps - 1` press, allow up to `0.85s`
-      // for 1-2 Hz Swift ROI OCR to refresh from stale Row 2 (`更換車牌`) to Row 3 (`出售載具賺錢 | 可出售`), breaking
-      // IMMEDIATELY the millisecond Row 3 or `sellConfirmModal` appears so we NEVER wrap back around to Row 0 (`修理`)!
+      // v128-pit150 (#1076 E149 c04 Row-3 OCR-lag wrap cure) + v188 (#1601 Event-Driven Fast Sell Menu):
+      // Keep `0.55s` (`0.85s` on final Row-3 step) as MAX safety timeout, while breaking early once `t >= 0.22s`
+      // as soon as live OCR confirms the highlight moved to the next row (`curRowKey !== preStepRowKey`)!
       const stepSettleTarget = (step === downSteps - 1) ? Math.max(settleSec, 0.85) : settleSec;
       t = 0;
       while (t < stepSettleTarget && elapsed < timeoutSec && isSellMenuOpenNow()) {
@@ -379,6 +393,12 @@
         if (settleOcr && (settleOcr.sellConfirmModal || (settleOcr.sellRowDesc && !settleOcr.nonSellRowDesc))) {
           landedOnSellMidStep = true;
           break;
+        }
+        if (step < downSteps - 1 && (t + 1e-6) >= 0.22 && preStepRowKey) {
+          const curRowKey = getSellRowKey(ctx.obs, settleOcr);
+          if (curRowKey && curRowKey !== preStepRowKey) {
+            break;
+          }
         }
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
         const dt = stepDtSell(ctx.obs);
@@ -415,6 +435,7 @@
       if (preConfirmOcr && !preConfirmOcr.sellConfirmModal && preConfirmOcr.nonSellRowDesc && !preConfirmOcr.sellRowDesc) {
         if (guardedExtraDowns < 6) {
           guardedExtraDowns++;
+          const preExtraRowKey = getSellRowKey(ctx.obs, preConfirmOcr);
           let td = 0;
           let extraLanded = false;
           while (td < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
@@ -435,6 +456,12 @@
             const exSettleOcr = readShopOcrSell(ctx.obs);
             if (exSettleOcr && (exSettleOcr.sellConfirmModal || (exSettleOcr.sellRowDesc && !exSettleOcr.nonSellRowDesc))) {
               break;
+            }
+            if ((td + 1e-6) >= 0.22 && preExtraRowKey) {
+              const curExKey = getSellRowKey(ctx.obs, exSettleOcr);
+              if (curExKey && curExKey !== preExtraRowKey) {
+                break;
+              }
             }
             yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
             const dt = stepDtSell(ctx.obs);
@@ -1165,14 +1192,30 @@
       const maxAtlasSec = c.maxWaypointSec !== undefined ? Number(c.maxWaypointSec) : 20.0;
       const atlasGapSec = Math.max(0.18, Number(c.waypointGapSec) || 0.65);
       const atlasDt = makeMissionDtTracker();
-      function* atlasWait(sec) {
+      function* atlasWait(sec, waitOpts) {
         let t = 0;
+        const wo = (waitOpts && typeof waitOpts === "object") ? waitOpts : null;
+        const hasEv = Boolean(wo && typeof wo.isTransitioned === "function");
+        const minW = hasEv ? Math.min(sec, Math.max(0.0, wo.minWaitSec !== undefined ? Number(wo.minWaitSec) : 0.20)) : sec;
+        const stableW = hasEv ? Math.max(0.0, wo.stableSec !== undefined ? Number(wo.stableSec) : 0.08) : 0.0;
+        let stableFor = 0;
         while (t < sec) {
           const t0 = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
           yield { buttons: [], stage: "map_waypoint", tag: "pos:set_paynspray_waypoint_wait" };
           const t1 = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
           const wallSec = (t0 > 0 && t1 >= t0) ? ((t1 - t0) / 1000.0) : 0;
-          t += (wallSec >= 0.06 && wallSec <= 2.5) ? wallSec : atlasDt(ctx.obs);
+          const stepW = (wallSec >= 0.06 && wallSec <= 2.5) ? wallSec : atlasDt(ctx.obs);
+          t += stepW;
+          if (hasEv && (t + 1e-6) >= minW) {
+            let okNow = false;
+            try { okNow = Boolean(wo.isTransitioned()); } catch (_e) { okNow = false; }
+            if (okNow) {
+              stableFor += stepW;
+              if ((stableFor + 1e-6) >= stableW) break;
+            } else {
+              stableFor = 0;
+            }
+          }
         }
       }
       function* atlasTap(btns, customTag) {
@@ -1400,10 +1443,18 @@
             break;
           }
           if (branchTry + 1 < maxBranchTries && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+            const preSkipOcr = (Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
             skippedCooldownBranch = true;
             activeBranchIdx = (activeBranchIdx + 1) % 6;
             yield* atlasTap(["dpad_down"], "pos:set_paynspray_skip_branch");
-            yield* atlasWait(Math.min(atlasGapSec, 0.50));
+            yield* atlasWait(Math.min(atlasGapSec, 0.50), {
+              minWaitSec: 0.20,
+              stableSec: 0.08,
+              isTransitioned: function () {
+                const curO = (ctx.obs && Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
+                return Boolean(curO && preSkipOcr && curO !== preSkipOcr);
+              },
+            });
             continue;
           }
           break;
@@ -1431,11 +1482,19 @@
           !skippedUnparsedRow0
         );
         if ((isTooCloseNow || needSkipUnparsedRow0) && branchTry + 1 < maxBranchTries && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          const preCloseOcr = (Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
           if (isTooCloseNow) skippedTooCloseBranches++;
           if (needSkipUnparsedRow0) skippedUnparsedRow0 = true;
           activeBranchIdx = (activeBranchIdx + 1) % 6;
           yield* atlasTap(["dpad_down"], "pos:set_paynspray_skip_branch");
-          yield* atlasWait(Math.min(atlasGapSec, 0.50));
+          yield* atlasWait(Math.min(atlasGapSec, 0.50), {
+            minWaitSec: 0.20,
+            stableSec: 0.08,
+            isTransitioned: function () {
+              const curO = (ctx.obs && Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
+              return Boolean(curO && preCloseOcr && curO !== preCloseOcr);
+            },
+          });
           continue;
         }
         break;
@@ -1531,7 +1590,13 @@
       let verifiedAtlas = alreadyMarkedAtlas;
       if (!alreadyMarkedAtlas) {
         yield* atlasTap(["cross"]);
-        yield* atlasWait(atlasGapSec);
+        yield* atlasWait(atlasGapSec, {
+          minWaitSec: 0.22,
+          stableSec: 0.08,
+          isTransitioned: function () {
+            return isMapRemoveDestPromptActive(ctx, pbAtlas);
+          },
+        });
         // v148-pit175 (#1195/#1196 E175 c01 f=2857) + v169-pit197 (#1354 E197 c05 f=3372..3385 `$1,530` `賽樂斯特 PMP 700`):
         // Belt-and-suspenders post-`X` Map-Card OCR check! Once a stolen sedan was ALREADY confirmed on this Map open
         // (`stolenSedanConfirmedAtlas || everConfirmedStolenSedanThisMap`), NEVER abort on a transient Row-0->Row-1 pan
@@ -1587,10 +1652,20 @@
       }
 
       yield* atlasTap(["options"]);
-      yield* atlasWait(1.05);
+      yield* atlasWait(1.05, {
+        minWaitSec: 0.28,
+        stableSec: 0.10,
+        isTransitioned: function () {
+          if (!ctx.obs || ctx.obs.s1 === "map" || ctx.obs.s1 === "menu" || ctx.obs.s1 === "loading") return false;
+          const visExit = typeof globalThis.identifyVisibleMenuState === "function"
+            ? globalThis.identifyVisibleMenuState(ctx, { screenOnly: true })
+            : null;
+          return !visExit || visExit.screen === "gameplay";
+        },
+      });
       for (let bt = 0; bt < 3; bt++) {
         const visNow = typeof globalThis.identifyVisibleMenuState === "function"
-          ? globalThis.identifyVisibleMenuState(ctx)
+          ? globalThis.identifyVisibleMenuState(ctx, { screenOnly: true })
           : null;
         const stillInUi = (visNow && visNow.screen !== "gameplay") ||
           isMapOrPauseObs(ctx.obs) ||

@@ -24858,6 +24858,379 @@ test("Pit Stop 218 (v187-trunk-flank-trailer-veto-and-evade-foot-cure — 3/3 On
   assert.equal(hNit.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__, false, "s1='loading' must clear stale __FSM_VEHICLE_EVER_MOVED__!");
 });
 
+test("Pit Stop 219 (v188-hybrid-mutex-audio-burnout-fast-menu — 1/4 Unconditional 0.000% r2+l2 Mutual Exclusion in Hybrid neural_passthrough): (a) open-road E219 c04 overlap ml=(r2:0.149,l2:0.345) resolves l2=0, r2>=0.32, (b) obstacle-ahead ml=(r2:0.20,l2:0.40) zeroes r2=0 preserving braking, (c) obstacle-ahead ml=(r2:0.55,l2:0.25) zeroes l2=0, (d) allOff/phantomL2Filter=false ablation stays intact", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__FSM_OVERRIDES__ = {
+    version: 1,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.60, takeoverOodConf: 0.35 } },
+  };
+  h.start("opt_a_toggle_shield", { durationSec: 10.0 });
+
+  // (a) Exact E219 c04 Hybrid neural_passthrough overlap on open road (`uC=0.75, rawL2=0.345 < 0.35`)
+  const tOpen = h.tick(makeObs({
+    dt: 1 / 30, s1: "in_vehicle", actConf: 0.92, oodConf: 0.88,
+    upperHoodLCR: [0.75, 0.78, 0.76], rawFrameDiff: 6.0,
+    corridorDepth9: [0.7, 0.75, 0.8, 0.8, 0.78, 0.8, 0.75, 0.7, 0.65],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.85, 0.8, 0.7, 0.6, 0.5],
+    mlAct: { lx: 0.05, r2: 0.149, l2: 0.345, buttons: [] },
+  }));
+  assert.equal(tOpen.action.l2, 0, `open-road overlap must zero l2, got l2=${tOpen.action.l2}`);
+  assert.ok(tOpen.action.r2 >= 0.32, `open-road overlap must preserve/floor throttle, got r2=${tOpen.action.r2}`);
+  assert.ok(!(tOpen.action.r2 > 0.05 && tOpen.action.l2 > 0.05));
+  assert.equal(tOpen.flags.lastMaskedInputs.length, 0);
+
+  // (b) Obstacle ahead (`uC=0.38 < 0.45`) with l2 > r2 -> clean braking (r2=0, l2=0.40)
+  const tBrake = h.tick(makeObs({
+    dt: 1 / 30, s1: "in_vehicle", actConf: 0.92, oodConf: 0.88,
+    upperHoodLCR: [0.40, 0.38, 0.42], rawFrameDiff: 4.0,
+    corridorDepth9: [0.4, 0.4, 0.4, 0.38, 0.38, 0.38, 0.4, 0.4, 0.4],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.7, 0.7, 0.7, 0.7, 0.6, 0.5],
+    mlAct: { lx: -0.10, r2: 0.20, l2: 0.40, buttons: [] },
+  }));
+  assert.equal(tBrake.action.r2, 0, `obstacle-ahead l2>r2 must zero r2, got r2=${tBrake.action.r2}`);
+  assert.equal(tBrake.action.l2, 0.40, `obstacle-ahead l2>r2 must preserve l2=0.40, got l2=${tBrake.action.l2}`);
+  assert.ok(!(tBrake.action.r2 > 0.05 && tBrake.action.l2 > 0.05));
+
+  // (c) Obstacle ahead with r2 > l2 -> clean throttle (l2=0, r2=0.55)
+  const tGas = h.tick(makeObs({
+    dt: 1 / 30, s1: "in_vehicle", actConf: 0.92, oodConf: 0.88,
+    upperHoodLCR: [0.40, 0.38, 0.42], rawFrameDiff: 4.0,
+    corridorDepth9: [0.4, 0.4, 0.4, 0.38, 0.38, 0.38, 0.4, 0.4, 0.4],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.7, 0.7, 0.7, 0.7, 0.6, 0.5],
+    mlAct: { lx: 0.10, r2: 0.55, l2: 0.25, buttons: [] },
+  }));
+  assert.equal(tGas.action.l2, 0, `obstacle-ahead r2>l2 must zero l2, got l2=${tGas.action.l2}`);
+  assert.equal(tGas.action.r2, 0.55, `obstacle-ahead r2>l2 must preserve r2=0.55, got r2=${tGas.action.r2}`);
+
+  // (d) allOff ablation still passes verbatim
+  const hOff = createHost({ matcher: () => 0.0 });
+  hOff.start("opt_a_toggle_shield", { durationSec: 5.0, allOff: true });
+  const tOff = hOff.tick(makeObs({
+    dt: 1 / 30, s1: "in_vehicle", actConf: 0.92, oodConf: 0.88,
+    mlAct: { lx: 0.1, r2: 0.91, l2: 0.37, buttons: [] },
+  }));
+  assert.equal(tOff.action.r2, 0.91);
+  assert.equal(tOff.action.l2, 0.37);
+});
+
+test("Pit Stop 219 (v188-hybrid-mutex-audio-burnout-fast-menu — 2/4 Audio Wheelspin/Burnout Stuck Detector): (a) Hybrid neural_passthrough spinning tires (tireScreech=0.45, stalled egoSpeed=0.03, mm=0.18, mot=0.45) fires pos:ego_stuck_rev in <=1.1s even with overlapping ml=(r2:0.28,l2:0.22), (b) 100% SF high engineRpm=0.78 dead-stop fires <=1.1s, (c) normal fast driving & uphill rolling emit 0 false reverses", () => {
+  // (a) Hybrid neural_passthrough with tireScreech=0.45 + overlapping mlAct r2+l2
+  const hHyb = createHost({ matcher: () => 0.0 });
+  hHyb.sandbox.__FSM_OVERRIDES__ = {
+    version: 1,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.60, takeoverOodConf: 0.35 } },
+  };
+  hHyb.start("opt_a_toggle_shield", { durationSec: 10.0 });
+  let revTickHyb = -1;
+  for (let i = 0; i < 45; i++) {
+    const r = hHyb.tick(makeObs({
+      dt: 1 / 30, s1: "in_vehicle", modelVersion: "V4.0-Hybrid",
+      actConf: 0.92, oodConf: 0.90, engineRunning: true,
+      egoSpeed: 0.03, minimapDiff: 0.18, motion: 0.45, rawFrameDiff: 0.40,
+      upperHoodLCR: [0.68, 0.72, 0.70],
+      corridorDepth9: [0.65, 0.70, 0.72, 0.72, 0.72, 0.72, 0.70, 0.68, 0.65],
+      corridorRoad9:  [0.4, 0.5, 0.6, 0.7, 0.7, 0.7, 0.6, 0.5, 0.4],
+      audio: { active: true, tireScreech: 0.45, engineRpm: 0.50, crashImpact: 0.0 },
+      mlAct: { lx: 0.05, r2: 0.28, l2: 0.22, buttons: [] },
+    }));
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), `zero r2+l2 at tick ${i}`);
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:ego_stuck_rev") {
+      revTickHyb = i;
+      assert.equal(r.action.l2, 0.85);
+      assert.equal(r.action.r2, 0);
+      break;
+    }
+  }
+  assert.ok(revTickHyb >= 28 && revTickHyb <= 34, `Hybrid audio burnout must fire pos:ego_stuck_rev around 1.0s (tick 28..34), got ${revTickHyb}`);
+
+  // (b) 100% SF mode with high engineRpm=0.78 stalled on invisible curb (`uC=0.70`)
+  const hSf = createHost({ matcher: () => 0.0 });
+  hSf.sandbox.__FSM_OVERRIDES__ = {
+    version: 1,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 1.01, takeoverOodConf: 1.01 } },
+  };
+  hSf.start("opt_a_toggle_shield", { durationSec: 10.0 });
+  let revTickSf = -1;
+  for (let i = 0; i < 45; i++) {
+    const r = hSf.tick(makeObs({
+      dt: 1 / 30, s1: "in_vehicle", modelVersion: "V3.3-FlowWarp-PhysRisk",
+      actConf: 0.90, oodConf: 0.90, engineRunning: true,
+      egoSpeed: 0.04, minimapDiff: 0.22, motion: 0.60, rawFrameDiff: 0.30,
+      upperHoodLCR: [0.70, 0.70, 0.70],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      audio: { active: true, tireScreech: 0.02, engineRpm: 0.78, crashImpact: 0.0 },
+      mlAct: { lx: 0.0, r2: 0.0, l2: 0.0, buttons: [] },
+    }));
+    if (r.action.tag === "pos:ego_stuck_rev") {
+      revTickSf = i;
+      break;
+    }
+  }
+  assert.ok(revTickSf >= 28 && revTickSf <= 34, `100% SF engineRpm burnout must fire pos:ego_stuck_rev around 1.0s, got ${revTickSf}`);
+
+  // (c) False-positive immunity: normal driving (`egoSpeed=0.35, mm=6.0`) & uphill rolling (`uC=0.75, mm=0.42, screech=0.05`) -> 0 rev!
+  const hNorm = createHost({ matcher: () => 0.0 });
+  hNorm.sandbox.__FSM_OVERRIDES__ = {
+    version: 1,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.60, takeoverOodConf: 0.35 } },
+  };
+  hNorm.start("opt_a_toggle_shield", { durationSec: 10.0 });
+  for (let i = 0; i < 60; i++) {
+    const uphill = i >= 30;
+    const r = hNorm.tick(makeObs({
+      dt: 1 / 30, s1: "in_vehicle", modelVersion: "V4.0-Hybrid",
+      actConf: 0.92, oodConf: 0.90, engineRunning: true,
+      egoSpeed: uphill ? 0.07 : 0.35,
+      minimapDiff: uphill ? 0.42 : 6.0,
+      motion: uphill ? 0.95 : 4.5,
+      rawFrameDiff: 4.5,
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.75, 0.78, 0.8, 0.8, 0.8, 0.8, 0.8, 0.78, 0.75],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.85, 0.8, 0.7, 0.6, 0.5],
+      audio: { active: true, tireScreech: uphill ? 0.05 : 0.70, engineRpm: uphill ? 0.72 : 0.95, crashImpact: 0.0 },
+      mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+    }));
+    assert.notEqual(r.action.tag, "pos:ego_stuck_rev", `normal/uphill driving must NEVER false-trigger ego_stuck_rev (tick ${i})`);
+  }
+});
+
+test("Pit Stop 219 (v188-hybrid-mutex-audio-burnout-fast-menu — 3/4 Event-Driven Fast Menu Atlas & Fast sell_car_menu): (a) stateful navigate_menu_atlas uses screenOnly (~10x fewer cv.match calls) & event-driven early-exit finishing full Pause->Map->3-Rail->Sub->Waypoint in <5.5s (vs >12s fixed) while slow loading s1='loading' NEVER exits early, (b) sell_car_menu with row OCR progression sells cleanly in <2.8s", () => {
+  // (a) Full stateful Map navigation simulation with fast UI response (0.15s transition delay)
+  let screenState = "gameplay";
+  let railSlot = 0;
+  let subSlot = 0;
+  let loadingTicksLeft = 0;
+  let wpSet = false;
+  let cvCalls = 0;
+  let prevBtn = "";
+
+  const host = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: (roi, sig) => {
+      cvCalls++;
+      const id = String((sig && sig.id) || "");
+      if (screenState === "gameplay") return 0.05;
+      if (screenState === "pause_menu") {
+        if (id.indexOf("prompt_pause_vi_logo") >= 0) return 0.88;
+        if (id === "pause_map_combined" || id === "pause_map_icon" || id === "pause_map_text") return roi[1] < 0.24 ? 0.90 : 0.10;
+        if (id === "atlas_pause_cursor_hi_v1") return roi[1] < 0.24 ? 0.92 : 0.08;
+        return 0.05;
+      }
+      if (screenState === "map_collapsed_rail") {
+        if (id.indexOf("prompt_map_top_tab") >= 0) return 0.86;
+        if (id === "atlas_rail_cursor_hi_v2") {
+          const slotIdx = Math.round((roi[1] - 0.104) / 0.052);
+          return slotIdx === railSlot ? 0.92 : 0.08;
+        }
+        if (id.indexOf("map_cat_vehicles") >= 0) {
+          const slotIdx = Math.round((roi[1] - 0.10) / 0.052);
+          if (sig.polarity === "active") return (slotIdx === 3 && railSlot === 3) ? 0.90 : 0.10;
+          if (sig.polarity === "unselected") return (slotIdx === 3 && railSlot !== 3) ? 0.88 : 0.10;
+        }
+        return 0.05;
+      }
+      if (screenState === "map_expanded_list") {
+        if (id.indexOf("prompt_close_menu_circle") >= 0) return 0.85;
+        if (id.indexOf("prompt_remove_waypoint") >= 0) return wpSet ? 0.88 : 0.08;
+        if (id.indexOf("prompt_set_waypoint") >= 0) return wpSet ? 0.08 : 0.85;
+        if (id === "atlas_sub_cursor_hi_v1") {
+          const slotIdx = Math.round((roi[1] - 0.108) / 0.0583);
+          return slotIdx === subSlot ? 0.92 : 0.08;
+        }
+        if (id.indexOf("map_sub_paynspray") >= 0) {
+          const slotIdx = Math.round((roi[1] - 0.104) / 0.0583);
+          if (sig.polarity === "active") return (slotIdx === 1 && subSlot === 1) ? 0.90 : 0.10;
+          if (sig.polarity === "unselected") return (slotIdx === 1 && subSlot !== 1) ? 0.88 : 0.10;
+        }
+        return 0.05;
+      }
+      return 0.05;
+    },
+  });
+
+  host.start("navigate_menu_atlas", {
+    target: "給點顏色噴漆店",
+    action: "set_waypoint",
+    exitAfter: true,
+    useWallClock: false,
+    maxTotalSec: 18.0,
+  });
+
+  let simSec = 0;
+  let result = null;
+  let ocrSample = [];
+  for (let i = 0; i < 600; i++) {
+    const s1Now = loadingTicksLeft > 0
+      ? "loading"
+      : (screenState === "pause_menu" ? "menu" : (screenState.indexOf("map_") === 0 ? "map" : "in_vehicle"));
+    if (loadingTicksLeft > 0) loadingTicksLeft--;
+    const r = host.tick(makeObs({
+      dt: 0.02,
+      s1: s1Now,
+      gpsDetected: wpSet && screenState === "gameplay",
+      minimapGpsConf: (wpSet && screenState === "gameplay") ? 0.90 : 0.0,
+      v3LiveOCRSample: ocrSample,
+    }));
+    simSec += 0.02;
+    if (r.done) {
+      result = r.result;
+      break;
+    }
+    const btn = (r.action.buttons && r.action.buttons[0]) || "";
+    if (btn && btn !== prevBtn) {
+      if (btn === "options") {
+        if (screenState === "gameplay") {
+          screenState = "pause_menu";
+          loadingTicksLeft = 4;
+        } else {
+          screenState = "gameplay";
+        }
+      } else if (btn === "cross" && screenState === "pause_menu") {
+        screenState = "map_collapsed_rail";
+        loadingTicksLeft = 10;
+        ocrSample = ["重新置中", "3:43下午"];
+      } else if (btn === "dpad_down" && screenState === "map_collapsed_rail") {
+        railSlot = Math.min(8, railSlot + 1);
+      } else if (btn === "dpad_right" && screenState === "map_collapsed_rail") {
+        screenState = "map_expanded_list";
+        subSlot = 0;
+        ocrSample = ["載具", "改裝商店", "給點顏色噴漆店"];
+      } else if (btn === "dpad_down" && screenState === "map_expanded_list") {
+        subSlot = Math.min(6, subSlot + 1);
+      } else if (btn === "dpad_right" && screenState === "map_expanded_list") {
+        ocrSample = ["給點顏色噴漆店 - 市中心", "出售價值 $2,810", "註冊費 $7,250"];
+      } else if (btn === "cross" && screenState === "map_expanded_list") {
+        wpSet = true;
+      }
+    }
+    prevBtn = btn;
+  }
+  assert.ok(result && result.ok, `fast navigate_menu_atlas must succeed, got ${JSON.stringify(result)}`);
+  assert.equal(result.verifiedGps, true, "fast navigate_menu_atlas must verify GPS");
+  assert.ok(simSec < 5.5, `event-driven navigate_menu_atlas must finish < 5.5s (vs >12s fixed!), got ${simSec.toFixed(2)}s`);
+  assert.ok(cvCalls < 1200, `screenOnly must avoid 38-entry full scan bloat (<1200 cv.match calls), got ${cvCalls}`);
+
+  // (b) Event-driven fast sell_car_menu with live row-description OCR updates
+  const hSell = createHost({ matcher: () => 0.0 });
+  hSell.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuTimeoutSec: 12.0 });
+  let sellRow = 0;
+  let inModal = false;
+  let paidOut = false;
+  let prevSellBtn = "";
+  let sellSec = 0;
+  let sellRes = null;
+  const rowOcr = [
+    ["給點顏色噴漆店 - 巴爾塞羅", "修理", "重新噴漆", "登記", "出售載具與貨物", "修復引擎和碰撞損傷。"],
+    ["給點顏色噴漆店 - 巴爾塞羅", "修理", "重新噴漆", "登記", "出售載具與貨物", "變更載具的顏色以降低辨識度。"],
+    ["給點顏色噴漆店 - 巴爾塞羅", "修理", "重新噴漆", "登記", "出售載具與貨物", "更換車牌並將此載具登記在您名下。"],
+    ["給點顏色噴漆店 - 巴爾塞羅", "修理", "重新噴漆", "登記", "出售載具與貨物", "出售載具賺錢", "可出售"],
+  ];
+  for (let i = 0; i < 300; i++) {
+    const ocrNow = paidOut
+      ? ["已交付您 $2,810"]
+      : (inModal ? ["給點顏色噴漆店 - 巴爾塞羅", "要以$2,810 出售嗎？", "此操作無法復原。"] : rowOcr[Math.min(3, sellRow)]);
+    const r = hSell.tick(makeObs({
+      dt: 0.02,
+      s1: paidOut ? "on_foot" : "in_vehicle",
+      v3LiveOCRSample: ocrNow,
+    }));
+    sellSec += 0.02;
+    if (r.done) {
+      sellRes = r.result;
+      break;
+    }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const b = (r.action.buttons && r.action.buttons[0]) || "";
+    if (b && b !== prevSellBtn) {
+      if (b === "dpad_down") sellRow = Math.min(3, sellRow + 1);
+      else if (b === "cross") {
+        if (!inModal && sellRow === 3) inModal = true;
+        else if (inModal) paidOut = true;
+      }
+    }
+    prevSellBtn = b;
+  }
+  assert.ok(sellRes && sellRes.sold === true, `fast sell_car_menu must confirm sale, got ${JSON.stringify(sellRes)}`);
+  assert.ok(sellSec < 2.8, `event-driven sell_car_menu must complete < 2.8s (vs ~5.1s fixed), got ${sellSec.toFixed(2)}s`);
+});
+
+test("Pit Stop 219 (v188-hybrid-mutex-audio-burnout-fast-menu — 4/4 Hybrid GF+SF 2.0 Sharp-GPS-Corner SF Handoff): (a) straight/gentle stays neural_passthrough, (b) sharp cyan GPS turn (gps>=0.55, turnAhead>=0.65) hands off to pos:corridor_sf_drive with v183 sharp-90 dynamics, (c) neural disagreement on sharp turn hands off, (d) releases back to neural_passthrough on straight, (e) pure neural (takeover=0) stays passthrough", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__FSM_OVERRIDES__ = {
+    version: 1,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.60, takeoverOodConf: 0.35 } },
+  };
+  h.start("opt_a_toggle_shield", { durationSec: 15.0 });
+
+  // (a) Straight / gentle curve with high V4.0 confidence -> stays neural_passthrough!
+  const tStraight = h.tick(makeObs({
+    dt: 1 / 30, s1: "in_vehicle", actConf: 0.90, oodConf: 0.88,
+    minimapGpsConf: 0.90, minimapTurnAhead: 0.20, minimapNavSteer: 0.18, minimapNearSteer: 0.15,
+    upperHoodLCR: [0.85, 0.85, 0.85],
+    corridorDepth9: [0.8, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.8],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6, 0.5],
+    mlAct: { lx: 0.12, r2: 0.55, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(tStraight.action.tag, "neural_passthrough", "open straight/gentle curve must stay in V4.0 neural_passthrough");
+  assert.equal(tStraight.action.lx, 0.12);
+  assert.equal(tStraight.action.r2, 0.55);
+
+  // (b) Imminent sharp 90° right cyan GPS turn while V4.0 straight-lines -> instant pos:corridor_sf_drive!
+  const tSharp = h.tick(makeObs({
+    dt: 1 / 30, s1: "in_vehicle", actConf: 0.90, oodConf: 0.88,
+    egoSpeed: 0.25,
+    minimapGpsConf: 0.85, minimapTurnAhead: 0.88, minimapNavSteer: 0.72, minimapNearSteer: 0.65,
+    upperHoodLCR: [0.80, 0.80, 0.80],
+    corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.85, 0.85, 0.85, 0.8],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.75, 0.75, 0.85, 0.90, 0.85, 0.75],
+    mlAct: { lx: 0.0, r2: 0.60, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(tSharp.action.tag, "pos:corridor_sf_drive", "sharp cyan GPS corner must hand off to pos:corridor_sf_drive");
+  assert.ok(tSharp.action.lx > 0.25, `sharp right GPS handoff must steer right, got lx=${tSharp.action.lx}`);
+
+  // (c) Neural disagrees on left turn (`gps=0.52, nav=-0.55, ml.lx=+0.20`) -> instant pos:corridor_sf_drive steering left!
+  const tDis = h.tick(makeObs({
+    dt: 1 / 30, s1: "in_vehicle", actConf: 0.90, oodConf: 0.88,
+    egoSpeed: 0.20,
+    minimapGpsConf: 0.52, minimapTurnAhead: 0.50, minimapNavSteer: -0.55, minimapNearSteer: -0.48,
+    upperHoodLCR: [0.80, 0.80, 0.80],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+    corridorRoad9:  [0.8, 0.9, 0.85, 0.75, 0.75, 0.7, 0.6, 0.5, 0.4],
+    mlAct: { lx: 0.20, r2: 0.50, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(tDis.action.tag, "pos:corridor_sf_drive", "neural steering disagreement on sharp GPS turn must hand off to pos:corridor_sf_drive");
+
+  // (d) Straight road right after corner -> releases immediately back to neural_passthrough!
+  const tRelease = h.tick(makeObs({
+    dt: 1 / 30, s1: "in_vehicle", actConf: 0.90, oodConf: 0.88,
+    minimapGpsConf: 0.90, minimapTurnAhead: 0.10, minimapNavSteer: 0.05, minimapNearSteer: 0.05,
+    upperHoodLCR: [0.85, 0.85, 0.85],
+    corridorDepth9: [0.8, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.8],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6, 0.5],
+    mlAct: { lx: -0.05, r2: 0.62, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(tRelease.action.tag, "neural_passthrough", "straight road after sharp turn must immediately release back to neural_passthrough");
+
+  // (e) Pure neural mode (`takeoverActConf=0, takeoverOodConf=0`) disables sharp-GPS handoff too!
+  const hPure = createHost({ matcher: () => 0.0 });
+  hPure.sandbox.__FSM_OVERRIDES__ = {
+    version: 1,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.0, takeoverOodConf: 0.0 } },
+  };
+  hPure.start("opt_a_toggle_shield", { durationSec: 10.0 });
+  const tPure = hPure.tick(makeObs({
+    dt: 1 / 30, s1: "in_vehicle", actConf: 0.90, oodConf: 0.88,
+    minimapGpsConf: 0.90, minimapTurnAhead: 0.90, minimapNavSteer: 0.80,
+    upperHoodLCR: [0.85, 0.85, 0.85],
+    corridorDepth9: [0.8, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.8],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6, 0.5],
+    mlAct: { lx: 0.02, r2: 0.55, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(tPure.action.tag, "neural_passthrough", "pure neural takeover=0 must disable sharp-GPS handoff");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

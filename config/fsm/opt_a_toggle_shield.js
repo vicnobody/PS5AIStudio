@@ -646,6 +646,8 @@
     // - `fastCrashStuckSec`: faster 0.85s post-crash reverse-first trigger (`r2 >= 0.25 && egoSpeed < 0.055 && minimapDiff < 0.45`) backing up >= 1.35s cleanly before steering forward!
     // - `hornPulseLeftSec` / `hornCooldownSec`: crisp 0.25s `l3` horn pulse (3.0s cooldown) when closing on a blocking NPC car!
     let fastCrashStuckSec = 0;
+    let audioBurnoutStuckSec = 0;
+    let hybridSharpCornerHoldSec = 0;
     let openRoadDeadStopSec = 0;
     let recentCrashAudioSec = 999;
     let nightOpenRoadRollingGraceSec = 0;
@@ -744,6 +746,7 @@
       }
       egoStuckTimer = 0;
       fastCrashStuckSec = 0;
+      audioBurnoutStuckSec = 0;
       openRoadDeadStopSec = 0;
       wallWedgeTimer = 0;
       // v140-pit165 (#1138 E165 c06 f=1435): Do not wipe dead-stop/wedged timers completely to 0 on a useless
@@ -2305,6 +2308,7 @@
       everPositiveEgoSpeed = egoInfo.everPositiveEgoSpeed;
 
       const act = copyMlAct(obs.mlAct);
+      const rawLx = Number(act.lx) || 0;
       const rawR2 = act.r2;
       const rawL2 = act.l2;
       const steerOpen = C.computeOpenSteer(uL, uR, act.lx);
@@ -2380,6 +2384,7 @@
         openRoadDeadStopSec = 0;
         hoodBlockedPinSec = 0;
         fastCrashStuckSec = 0;
+        audioBurnoutStuckSec = 0;
         if (steerDynState && typeof C.resetSteeringDynamics === "function") {
           C.resetSteeringDynamics(steerDynState);
         }
@@ -3610,7 +3615,7 @@
         courtyardParallelBaySec = 0;
       }
 
-      // Normal cruise / 3-in-1 Corridor SF / stuck recovery
+      // Normal cruise / 3-in-1 Corridor SF / Hybrid GF+SF 2.0 Sharp-GPS Handoff / stuck recovery
       if (!activeTag) {
         let oodIntervened = false;
         const hasCorridorInputs = C.hasActiveCorridorSensors(obs);
@@ -3623,9 +3628,48 @@
           (hasCorridorInputs || liveCfg.hasExplicitTakeoverCfg) &&
           (actConf < liveCfg.takeoverActConf || oodConf < liveCfg.takeoverOodConf);
 
+        // v188-hybrid-mutex-audio-burnout-fast-menu (#1600/#1601 Fix 4 — Hybrid GF+SF 2.0 Sharp-GPS-Corner SF Handoff):
+        // Keep V4.0 `neural_passthrough` on open straights & gentle curves, while automatically handing off to our
+        // full `v183` `pos:corridor_sf_drive` chassis on imminent sharp cyan GPS turns (`gps >= 0.55 && (turnAhead >= 0.65
+        // || |nav| >= 0.45 || gpsUturnNeeded)`) OR when neural steering disagrees / straight-lines into a sharp GPS turn
+        // (`gps >= 0.50 && (|nav| >= 0.45 || turnAhead >= 0.65)`). Uses crisp 0.35s apex hold releasing instantly on straights.
+        const gpsConfHyb = Number(obs.minimapGpsConf) || 0.0;
+        const turnAheadHyb = Number(obs.minimapTurnAhead) || 0.0;
+        const navSteerHyb = Number(obs.minimapNavSteer) || 0.0;
+        const absNavHyb = Math.abs(navSteerHyb);
+        const sharpGpsImminentHyb = Boolean(
+          gpsConfHyb >= 0.55 && (
+            turnAheadHyb >= 0.65 ||
+            absNavHyb >= 0.45 ||
+            Boolean(obs.gpsUturnNeeded)
+          )
+        );
+        const sharpGpsNeuralDisagreeHyb = Boolean(
+          gpsConfHyb >= 0.50 &&
+          (absNavHyb >= 0.45 || turnAheadHyb >= 0.65) && (
+            (absNavHyb >= 0.25 && (navSteerHyb * rawLx) < 0.08) ||
+            (absNavHyb >= 0.45 && Math.abs(rawLx) < 0.28)
+          )
+        );
+        if (!inDrivingContext || k3EngineOff || fullCorridorNow || liveCfg.corridorTakeoverDisabled) {
+          hybridSharpCornerHoldSec = 0;
+        } else if (sharpGpsImminentHyb || sharpGpsNeuralDisagreeHyb) {
+          hybridSharpCornerHoldSec = 0.35;
+        } else if (gpsConfHyb < 0.35 || (turnAheadHyb < 0.35 && absNavHyb < 0.22 && !obs.gpsUturnNeeded)) {
+          hybridSharpCornerHoldSec = 0;
+        } else if (hybridSharpCornerHoldSec > 0) {
+          hybridSharpCornerHoldSec = Math.max(0, hybridSharpCornerHoldSec - dt);
+        }
+        const hybridSharpGpsCorridorCond = Boolean(
+          !fullCorridorNow &&
+          !liveCfg.corridorTakeoverDisabled &&
+          (hasCorridorInputs || liveCfg.hasExplicitTakeoverCfg) &&
+          (sharpGpsImminentHyb || sharpGpsNeuralDisagreeHyb || hybridSharpCornerHoldSec > 0)
+        );
+
         let corridorTookOver = false;
         let obsForCorridor = obs;
-        if (inDrivingContext && !k3EngineOff && (fullCorridorNow || lowConfCorridorCond)) {
+        if (inDrivingContext && !k3EngineOff && (fullCorridorNow || lowConfCorridorCond || hybridSharpGpsCorridorCond)) {
           if ((Number(obs.minimapGpsConf) || 0) < 0.25) {
             const hudTurn = readGpsTurnHudHint(ctx, obs);
             if (hudTurn.active) {
@@ -3643,7 +3687,8 @@
         const corridorParamsWithDyn = steerDynState
           ? Object.assign({}, liveCfg.corridorParams, { _steerDynState: steerDynState })
           : liveCfg.corridorParams;
-        if (inDrivingContext && !k3EngineOff && fullCorridorNow) {
+
+        const runUnifiedCorridorSfChassis = function () {
           const cAct = C.computeCorridorSteerAndThrottle(
             obsForCorridor, uL, uC, uR, corridorParamsWithDyn, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
           );
@@ -3747,50 +3792,15 @@
               act.r2 = Math.min(Number(act.r2) || 0.0, 0.36);
             }
           }
+        };
+
+        if (inDrivingContext && !k3EngineOff && fullCorridorNow) {
+          runUnifiedCorridorSfChassis();
           activeTag = makeTag("corridor_sf_drive", toggles, true);
           corridorTookOver = true;
-        } else if (inDrivingContext && !k3EngineOff && lowConfCorridorCond) {
+        } else if (inDrivingContext && !k3EngineOff && (lowConfCorridorCond || hybridSharpGpsCorridorCond)) {
           if (toggles.oodCaution) {
-            const cAct = C.computeCorridorSteerAndThrottle(
-              obsForCorridor, uL, uC, uR, corridorParamsWithDyn, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
-            );
-            Object.assign(act, cAct);
-            if (steerDynState && typeof C.applySteeringDynamics === "function") {
-              act.lx = C.applySteeringDynamics(steerDynState, act.lx, egoInfo.egoSpeed, dt, {
-                isHoming: false,
-                emergency: uC < 0.25,
-                intentionalSharpTurn: Math.abs(act.lx) >= 0.55,
-                speedKv: 2.0,
-                enableFlowYawDamp: C.ENABLE_VISUAL_GYRO_DAMP,
-                flowYawRate: obsForCorridor.flowYawRate,
-                maxSteer: liveCfg.corridorParams.maxSteer,
-              });
-            }
-            const geoBoatLowNow = Boolean(
-              obs.minimapGeo && typeof obs.minimapGeo === "object" &&
-              (Number(obs.minimapGeo.landConf) || 0) >= 0.35 &&
-              (Number(obs.minimapGeo.waterAhead) || 0) >= 0.50 &&
-              (Number(obs.minimapGeo.roadAhead) || 0) < 0.05
-            );
-            if (typeof C.computeCornerApexR2Cap === "function" && Number(act.l2) <= 0.05 && !geoBoatLowNow && motion >= 1.5 && (!egoInfo.hasEgoField || egoInfo.egoSpeed >= 0.22)) {
-              const postDynCap2 = C.computeCornerApexR2Cap(act.lx, obsForCorridor.minimapNearSteer, obsForCorridor.minimapGpsConf);
-              if (postDynCap2 < 1.0) {
-                act.r2 = Math.min(Number(act.r2) || 0.0, postDynCap2);
-              }
-            }
-            if (straightBoostState && typeof C.applyStraightSpeedBoost === "function") {
-              C.applyStraightSpeedBoost(straightBoostState, obsForCorridor, act, dt, {
-                uL: uL,
-                uC: uC,
-                uR: uR,
-                openRoadRollingProven: openRoadRollingProven,
-                corridorCruiseR2: liveCfg.corridorParams.corridorCruiseR2,
-                steerDynState: steerDynState,
-                maxBoostR2: 0.84,
-                slewPerSec: 0.68,
-                laneKeepCapR2: 0.64,
-              });
-            }
+            runUnifiedCorridorSfChassis();
             activeTag = makeTag("corridor_sf_drive", toggles, true);
             corridorTookOver = true;
           } else if (!shadowTag) {
@@ -3829,6 +3839,17 @@
               } else if (!shadowTag) {
                 shadowTag = makeTag("ood_caution", toggles, false);
               }
+            }
+          }
+
+          // v188-hybrid-mutex-audio-burnout-fast-menu (#1600/#1601 Fix 1 — Pre-Stuck r2+l2 Mutual Exclusion on Hybrid neural_passthrough):
+          // Resolve simultaneous r2>0.05 && l2>0.05 emitted by V4.0 neural_passthrough BEFORE Rule E & stuck/audio-burnout checks!
+          if (inDrivingContext && !allDrivingOff && toggles.phantomL2Filter && Number(act.r2) > 0.05 && Number(act.l2) > 0.05) {
+            const openRoadMutexPre = uC >= 0.45 && uL >= 0.32 && uR >= 0.32 && rawDiff <= 15.0;
+            if (Number(act.r2) >= Number(act.l2) || openRoadMutexPre) {
+              act.l2 = 0;
+            } else {
+              act.r2 = 0;
             }
           }
 
@@ -3925,6 +3946,42 @@
           (fastCrashBaseCond && obstacleAheadForFast && mmFastPin < 0.45 && (fastCrashStuckSec + 1e-6) >= needFastObstacleSec) ||
           (fastCrashBaseCond && !obstacleAheadForFast && mmFastPin < 0.20 && (openRoadDeadStopSec + 1e-6) >= 1.60)
         );
+        // v188-hybrid-mutex-audio-burnout-fast-menu (#1600/#1601 Fix 2 — Audio Wheelspin / Burnout Stuck Detector):
+        // Detect wheels spinning in place (`tireScreech >= 0.28 || engineRpm >= 0.65`) while physically stalled
+        // (`egoSpeed < 0.09 && mm < 0.55 && motion < 1.3`, `act.r2 >= 0.20 && act.l2 < 0.15`) for `>= 1.0s`
+        // -> immediate `ego_stuck_rev` in BOTH 100% SF and Hybrid `neural_passthrough`!
+        const audioTireScreechHot = Boolean(
+          audioStuckNow && (Number(audioStuckNow.tireScreech) || 0) >= 0.28
+        );
+        const audioWheelspinActive = Boolean(
+          audioStuckNow &&
+          (audioTireScreechHot || (Number(audioStuckNow.engineRpm) || 0) >= 0.65)
+        );
+        const audioMmStalled = hasMmFastPin ? (mmFastPin < 0.55) : true;
+        const audioEgoStalled = egoInfo.hasEgoField ? (egoInfo.egoSpeed < 0.09) : true;
+        const audioBurnoutUphillSafe = Boolean(!openRoadRollingUphill || audioTireScreechHot || (hasMmFastPin && mmFastPin < 0.35));
+        const audioBurnoutBaseCond = Boolean(
+          inDrivingContext &&
+          egoStuckRecoveryOn &&
+          egoUnstuckCooldownSec <= 0 &&
+          !k3EngineOff &&
+          (allowStuckReverseNow || audioTireScreechHot) &&
+          !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) &&
+          audioWheelspinActive &&
+          audioBurnoutUphillSafe &&
+          egoInfo.isV33Active &&
+          Number(act.r2) >= 0.20 &&
+          Number(act.l2) < 0.15 &&
+          audioEgoStalled &&
+          audioMmStalled &&
+          motion < 1.3
+        );
+        if (audioBurnoutBaseCond) {
+          audioBurnoutStuckSec += dt;
+        } else {
+          audioBurnoutStuckSec = 0;
+        }
+        const audioBurnoutTriggered = Boolean(audioBurnoutBaseCond && (audioBurnoutStuckSec + 1e-6) >= 1.0);
         // Pit Stop 122 (#985 v115-pit122 Trigger 2 — Zero-OCR Passenger Seat Fast-Probe `pos:passenger_seat_switch_probe`):
         // When `!hasMovedSinceEntry` and pressing throttle/reverse (`r2 >= 0.20 || l2 >= 0.45`) with zero real car
         // displacement (`mmDiff < 1.2` or `flowMagMean < 0.015` immune to minimap flashes/blips like E122 c03!)
@@ -3972,9 +4029,9 @@
           continue;
         }
 
-        if (fastCrashTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
-          if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered) egoStuckTimer += dt;
-          if (fastCrashTriggered || egoStuckTimer >= egoStuckSec) {
+        if (fastCrashTriggered || audioBurnoutTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
+          if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered && !audioBurnoutTriggered) egoStuckTimer += dt;
+          if (fastCrashTriggered || audioBurnoutTriggered || egoStuckTimer >= egoStuckSec) {
             if (egoStuckRecoveryOn) {
               repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
               sinceLastStuckSec = 0;
@@ -3982,8 +4039,8 @@
               let revSteer = C.computeAwayFromCloserHoodSteer(
                 uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
               );
-              let revDur = fastCrashTriggered
-                ? Math.max(1.35, sinceDestInMinimapSec <= 12.0 ? 1.35 : Math.min(egoUnstuckSec, 1.6))
+              let revDur = (fastCrashTriggered || audioBurnoutTriggered)
+                ? Math.max(audioBurnoutTriggered ? 1.50 : 1.35, sinceDestInMinimapSec <= 12.0 ? 1.35 : Math.min(egoUnstuckSec, 1.8))
                 : (sinceDestInMinimapSec <= 12.0 ? 1.4 : egoUnstuckSec);
               // Pit Stop 39 (#635): Cycle Phase-2 steer polarity across consecutive retries (`away/left -> opposite -> straight`)
               // so a minor bumper rub against a box truck never repeats the same wedging angle!
@@ -4025,6 +4082,7 @@
               }
               egoStuckTimer = 0;
               fastCrashStuckSec = 0;
+              audioBurnoutStuckSec = 0;
               openRoadDeadStopSec = 0;
               wallWedgeTimer = 0;
               hoodBlockedPinSec = 0;
@@ -4041,9 +4099,10 @@
             }
           }
         } else {
+          // NOTE (v188): Only reset `egoStuckTimer` here! `fastCrashStuckSec`, `audioBurnoutStuckSec`,
+          // and `openRoadDeadStopSec` manage their own `else` resets above so Hybrid `r2=0.20..0.49`
+          // (`egoStuckCond=false`) NEVER wipes them to 0 before they reach their 0.65s/1.0s/1.6s thresholds!
           egoStuckTimer = 0;
-          fastCrashStuckSec = 0;
-          openRoadDeadStopSec = 0;
         }
 
         // Rule G: bumperUnstuck (V3.0 fallback ONLY when V3.3 egoStuckRecovery is not active — prevents false reverse at motion 1.2..3.0!)
@@ -4092,6 +4151,7 @@
       } else {
         egoStuckTimer = 0;
         fastCrashStuckSec = 0;
+        audioBurnoutStuckSec = 0;
         openRoadDeadStopSec = 0;
         if (motion >= bumperStuckMotionThresh || !inDrivingContext) {
           stuckThrottleSec = 0;
@@ -5989,6 +6049,18 @@
             act.r2 = 0;
           } else if (Number(act.r2) > 0.05) {
             act.l2 = 0;
+          }
+        } else if (!allDrivingOff && toggles.phantomL2Filter && Number(act.r2) > 0.05 && Number(act.l2) > 0.05) {
+          // v188-hybrid-mutex-audio-burnout-fast-menu (#1600/#1601 Fix 1 — Unconditional 0.000% r2+l2 Mutual Exclusion):
+          // Guarantee ZERO simultaneous r2>0.05 && l2>0.05 on Hybrid neural_passthrough frames (E219 1,870/26,257 -> 0)!
+          const openRoadFinalMutex = uC >= 0.45 && uL >= 0.32 && uR >= 0.32 && rawDiff <= 15.0;
+          if (Number(act.r2) >= Number(act.l2) || openRoadFinalMutex) {
+            act.l2 = 0;
+            if (openRoadFinalMutex && toggles.throttleFloor && uC >= 0.40 && Number(act.r2) < 0.32) {
+              act.r2 = 0.36;
+            }
+          } else {
+            act.r2 = 0;
           }
         }
         const hasTri = Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0;

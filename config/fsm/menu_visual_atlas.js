@@ -349,9 +349,9 @@
    * Pure-CPU (0% Vision OCR) live screen & active menu item recognizer for UI observability & closed-loop SFs.
    * Returns `{ screen, activeItem, activeScore, topMatches: [...] }`.
    */
-  function identifyVisibleMenuState(ctx) {
+  function identifyVisibleMenuState(ctx, opts) {
     try {
-      return _identifyVisibleMenuStateInner(ctx);
+      return _identifyVisibleMenuStateInner(ctx, opts);
     } catch (_err) {
       const fallback = {
         screen: "gameplay",
@@ -368,12 +368,15 @@
         hudCriminalPrompt: false,
         topMatches: [],
       };
-      globalThis.__LAST_MENU_ATLAS_STATE__ = fallback;
+      if (!(opts && opts.screenOnly)) {
+        globalThis.__LAST_MENU_ATLAS_STATE__ = fallback;
+      }
       return fallback;
     }
   }
 
-  function _identifyVisibleMenuStateInner(ctx) {
+  function _identifyVisibleMenuStateInner(ctx, opts) {
+    const screenOnly = Boolean(opts && opts.screenOnly);
     const obs = (ctx && ctx.obs) ? ctx.obs : {};
     const s1 = String(obs.s1 || obs.s1State || "unknown");
 
@@ -386,11 +389,15 @@
     const viLogoSc = matchSingleEntryPrompt(ctx, "prompt_pause_vi_logo");
     const saveForbiddenSc = matchSingleEntryPrompt(ctx, "pause_sub_save_forbidden");
     const loadGameSc = matchSingleEntryPrompt(ctx, "pause_sub_load_game");
-    const hudCrimSc = matchSingleEntryPrompt(ctx, "hud_criminal_prompt");
+    const hudCrimSc = screenOnly ? 0.0 : matchSingleEntryPrompt(ctx, "hud_criminal_prompt");
 
-    const pauseHi = detectCursorHighlight(ctx, "pause_tab");
-    const railHi = detectCursorHighlight(ctx, "map_category");
-    const subHi = detectCursorHighlight(ctx, "map_subitem");
+    // v188-hybrid-mutex-audio-burnout-fast-menu (#1601 Fix 3 — 20x Faster Screen-Only Classifier):
+    // When `screenOnly: true` (used inside `navigate_menu_atlas` loops that only inspect `vis.screen`),
+    // lazily skip unused cursor highlights and the 38-entry × 9-slot full atlas scan (~700 cv.match -> ~10 cv.match,
+    // eliminating the ~1.05s/step FSM thread stall measured on E217 c16 & E219 c06!).
+    let pauseHi = screenOnly ? null : detectCursorHighlight(ctx, "pause_tab");
+    let railHi = screenOnly ? null : detectCursorHighlight(ctx, "map_category");
+    let subHi = screenOnly ? null : detectCursorHighlight(ctx, "map_subitem");
 
     const matches = [];
 
@@ -437,17 +444,27 @@
       )
     );
     const isPauseVisual = hasViLogo || hasPauseGameForbidden || hasPauseTopOcr;
+    const isExpandedByPrompt = !isPauseVisual && (closeDrawerSc >= 0.66 && closeDrawerSc > exitMapSc + 0.06);
+    if (screenOnly && !isPauseVisual && !isExpandedByPrompt && mapTopSc < 0.60 && (setWpSc >= 0.56 || remWpSc >= 0.52)) {
+      subHi = detectCursorHighlight(ctx, "map_subitem");
+    }
     const isExpandedDrawer = !isPauseVisual && (
-      (closeDrawerSc >= 0.66 && closeDrawerSc > exitMapSc + 0.06) ||
-      (subHi.valid && mapTopSc < 0.60 && (setWpSc >= 0.56 || remWpSc >= 0.52))
+      isExpandedByPrompt ||
+      (Boolean(subHi && subHi.valid) && mapTopSc < 0.60 && (setWpSc >= 0.56 || remWpSc >= 0.52))
     );
-    const isMapVisual = !isPauseVisual && (
+    const isMapByDirect = !isPauseVisual && (
       isExpandedDrawer ||
       s1 === "map" ||
       mapTopSc >= 0.62 ||
-      (exitMapSc >= 0.58 && railHi.valid) ||
       (setWpSc >= 0.62 && pausePromptSc < 0.58) ||
       remWpSc >= 0.58
+    );
+    if (screenOnly && !isPauseVisual && !isMapByDirect && exitMapSc >= 0.58) {
+      railHi = detectCursorHighlight(ctx, "map_category");
+    }
+    const isMapVisual = !isPauseVisual && (
+      isMapByDirect ||
+      (exitMapSc >= 0.58 && Boolean(railHi && railHi.valid))
     );
 
     const is3dGameplayS1 = s1 === "in_vehicle" || s1 === "on_foot" || s1 === "in_water";
@@ -476,9 +493,32 @@
     } else if (isMapVisual && !isMovingOnFoot3d && !isMovingInVeh3d && !(is3dGameplayS1 && !hasMapHudOrCardOcr)) {
       screen = "map_collapsed_rail";
       screenTitleZh = "全螢幕地圖 → 左側分類圖示列";
-    } else if (s1 === "menu" || (!isMovingOnFoot3d && !isMovingInVeh3d && (hasViLogo || pausePromptSc >= 0.66 || (pauseHi.valid && !is3dGameplayS1)))) {
-      screen = "pause_menu";
-      screenTitleZh = "暫停主選單";
+    } else {
+      if (screenOnly && s1 !== "menu" && !isMovingOnFoot3d && !isMovingInVeh3d && !hasViLogo && pausePromptSc < 0.66 && !is3dGameplayS1) {
+        pauseHi = detectCursorHighlight(ctx, "pause_tab");
+      }
+      if (s1 === "menu" || (!isMovingOnFoot3d && !isMovingInVeh3d && (hasViLogo || pausePromptSc >= 0.66 || (Boolean(pauseHi && pauseHi.valid) && !is3dGameplayS1)))) {
+        screen = "pause_menu";
+        screenTitleZh = "暫停主選單";
+      }
+    }
+
+    if (screenOnly) {
+      return {
+        screen: screen,
+        screenTitleZh: screenTitleZh,
+        activeItem: null,
+        activeTitleZh: null,
+        activeScore: 0.0,
+        activeSlot: -1,
+        highlightedSlot: -1,
+        categoryHeader: null,
+        hasSetWaypointPrompt: setWpSc >= 0.58 && setWpSc >= remWpSc,
+        hasRemoveWaypointPrompt: remWpSc >= 0.55 && remWpSc > setWpSc + 0.04,
+        forbiddenSaveVisible: saveForbiddenSc >= 0.78 && !isMapVisual,
+        hudCriminalPrompt: false,
+        topMatches: [],
+      };
     }
 
     // Score relevant entries for the detected screen
@@ -644,9 +684,18 @@
     function measureDt(t0, t1) {
       if (useWallClock && t0 > 0 && t1 >= t0) {
         const w = (t1 - t0) / 1000.0;
-        if (w >= 0.015 && w <= 2.5) return w;
+        if (w >= 0.012 && w <= 2.5) return w;
       }
       return safeDt(ctx.obs);
+    }
+
+    function getCompactOcrNow(obsO) {
+      const arrO = (obsO && Array.isArray(obsO.v3LiveOCRSample)) ? obsO.v3LiveOCRSample : [];
+      return arrO.length > 0 ? arrO.join(" ").replace(/\s+/g, "") : "";
+    }
+
+    function identifyScreenFast() {
+      return identifyVisibleMenuState(ctx, { screenOnly: true });
     }
 
     const cardScanOut = (c.cardScanOut && typeof c.cardScanOut === "object") ? c.cardScanOut : null;
@@ -680,17 +729,49 @@
       }
     }
 
-    function* waitNeutral(sec, tagSuffix) {
+    // v188-hybrid-mutex-audio-burnout-fast-menu (#1601 Fix 3 — Event-Driven Early-Exit Menu Atlas):
+    // Keep `stepGapSec=0.58s` & `mapOpenSettleSec=1.55s` as MAX safety timeouts (ZERO Pit Stop 80 `GPS=0` regressions!),
+    // while exiting early once the UI transition (`isTransitioned()`) settles stably (`minWaitSec + stableSec`)!
+    function* waitNeutral(sec, tagSuffix, waitOpts) {
       let t = 0;
       const tg = "pos:menu_atlas_" + (tagSuffix || "wait");
+      const wo = (waitOpts && typeof waitOpts === "object") ? waitOpts : null;
+      const hasEvExit = Boolean(wo && typeof wo.isTransitioned === "function");
+      const minWaitSec = hasEvExit ? Math.min(sec, Math.max(0.0, wo.minWaitSec !== undefined ? Number(wo.minWaitSec) : 0.18)) : sec;
+      const stableNeedSec = hasEvExit ? Math.max(0.0, wo.stableSec !== undefined ? Number(wo.stableSec) : 0.10) : 0.0;
+      const pollEverySec = hasEvExit ? Math.max(0.03, wo.pollEverySec !== undefined ? Number(wo.pollEverySec) : 0.05) : 1.0;
+      let stableFor = 0;
+      let sincePoll = pollEverySec;
+      let lastTransOk = false;
+      let prevWallMs = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
       while (t < sec && elapsed < maxTotalSec) {
         observeMapCardOcrInAtlas(ctx.obs);
-        const t0 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+        const t0 = prevWallMs > 0 ? prevWallMs : ((useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0);
         yield { buttons: [], stage: "map_waypoint", tag: tg };
         const t1 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+        if (t1 > 0) prevWallMs = t1;
         const dt = measureDt(t0, t1);
         t += dt;
         elapsed += dt;
+        if (hasEvExit && (t + 1e-6) >= minWaitSec) {
+          sincePoll += dt;
+          if ((sincePoll + 1e-6) >= pollEverySec) {
+            sincePoll = 0;
+            try {
+              lastTransOk = Boolean(wo.isTransitioned());
+            } catch (_e) {
+              lastTransOk = false;
+            }
+          }
+          if (lastTransOk) {
+            stableFor += dt;
+            if ((stableFor + 1e-6) >= stableNeedSec) {
+              break;
+            }
+          } else {
+            stableFor = 0;
+          }
+        }
       }
       observeMapCardOcrInAtlas(ctx.obs);
     }
@@ -843,13 +924,22 @@
           dir = (upDist <= downDist) ? "dpad_up" : "dpad_down";
         }
         // v133-pit158 (#1110 E157 c02 f=3183): Strict Anti-Smartphone Guard before sending `dpad_up`!
-        if (dir === "dpad_up" && !canSendDpadUpAtlas(identifyVisibleMenuState(ctx))) {
+        if (dir === "dpad_up" && !canSendDpadUpAtlas(identifyScreenFast())) {
           trace.push("abort_pause_nav_dpad_up_not_in_pause_or_map");
           return { ok: false, abortedDpadUp: true, reason: "aborted_dpad_up_not_in_pause_or_map" };
         }
+        const prevPauseSlot = scan.highlightedSlot;
         trace.push("pause_step:" + dir + "(hi=" + scan.highlightedSlot + "->tgt=" + scan.targetSlot + ")");
         yield* tapBtn([dir], "pause_nav");
-        yield* waitNeutral(stepGapSec, "pause_settle");
+        yield* waitNeutral(stepGapSec, "pause_settle", {
+          minWaitSec: 0.18,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            if (prevPauseSlot < 0) return false;
+            const hiNow = detectCursorHighlight(ctx, "pause_tab");
+            return Boolean(hiNow && hiNow.valid && hiNow.slot !== prevPauseSlot);
+          },
+        });
       }
       const finalScan = scanMenuAtlasSlots(ctx, pauseEntry);
       return { ok: finalScan.isHighlighted, scan: finalScan };
@@ -871,26 +961,35 @@
     // =========================================================================
     // STAGE 1: Open Menu / Navigate Pause Menu
     // =========================================================================
-    let vis = identifyVisibleMenuState(ctx);
+    let vis = identifyScreenFast();
     for (let openTry = 0; openTry < 2 && vis.screen === "gameplay" && elapsed < maxTotalSec - 2.0; openTry++) {
       trace.push("open_options_from_gameplay");
       yield* tapBtn(["options"], "open_pause");
       let w = 0;
+      let openStable = 0;
       while (w < 1.80 && elapsed < maxTotalSec) {
         const s1OpenNow = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
-        vis = identifyVisibleMenuState(ctx);
-        // Pit Stop 80 (#824 E80 c02 t=33.5s): Do NOT exit wait_open early on a mid-fade `s1="loading"` frame!
-        if (vis.screen !== "gameplay" && s1OpenNow !== "loading") break;
-        yield* waitNeutral(0.18, "wait_open");
-        w += 0.18;
+        vis = identifyScreenFast();
+        // Pit Stop 80 (#824 E80 c02 t=33.5s) + v188 Event-Driven Fast Menu:
+        // Never exit on mid-fade `s1="loading"`, and exit cleanly once menu stabilizes for >=0.16s!
+        if (vis.screen !== "gameplay" && s1OpenNow !== "loading") {
+          openStable += 0.08;
+          if ((openStable + 1e-6) >= 0.16) break;
+        } else {
+          openStable = 0;
+        }
+        yield* waitNeutral(0.08, "wait_open");
+        w += 0.08;
       }
-      yield* waitNeutral(0.25, "open_settle");
+      if (openStable < 0.16) {
+        yield* waitNeutral(0.18, "open_settle");
+      }
       let wl = 0;
       while (wl < 0.90 && elapsed < maxTotalSec && String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "") === "loading") {
-        yield* waitNeutral(0.18, "open_loading_settle");
-        wl += 0.18;
+        yield* waitNeutral(0.10, "open_loading_settle");
+        wl += 0.10;
       }
-      vis = identifyVisibleMenuState(ctx);
+      vis = identifyScreenFast();
     }
 
     // Hard Anti-Smartphone Guard: NEVER press dpad_up/dpad_down if Pause Menu failed to open and we are still in 3D gameplay!
@@ -908,14 +1007,21 @@
     }
 
     yield* guardAgainstForbiddenSave();
-    vis = identifyVisibleMenuState(ctx);
+    vis = identifyScreenFast();
 
     if (targetEntry.kind === "pause_tab") {
       // If currently inside Map, back out to Pause Menu via circle
       for (let b = 0; b < 2 && (vis.screen === "map_expanded_list" || vis.screen === "map_collapsed_rail") && elapsed < maxTotalSec; b++) {
         yield* tapBtn(["circle"], "back_to_pause");
-        yield* waitNeutral(0.80, "back_settle");
-        vis = identifyVisibleMenuState(ctx);
+        yield* waitNeutral(0.80, "back_settle", {
+          minWaitSec: 0.22,
+          stableSec: 0.12,
+          isTransitioned: function () {
+            const vb = identifyScreenFast();
+            return vb.screen === "pause_menu";
+          },
+        });
+        vis = identifyScreenFast();
       }
       const pRes = yield* seekPauseTab(targetEntry, 7);
       if (!pRes.ok) {
@@ -969,7 +1075,7 @@
           }
           // #435 Fix c: NEVER leave Pause Menu open on failure! Back out cleanly with circle to gameplay (0s Unintended Pause!)
           for (let b = 0; b < 2 && elapsed < maxTotalSec; b++) {
-            const curV = identifyVisibleMenuState(ctx);
+            const curV = identifyScreenFast();
             if (curV.screen === "gameplay" && String((ctx.obs && ctx.obs.s1) || "") !== "menu") break;
             yield* tapBtn(["circle"], "abort_exit_pause");
             yield* waitNeutral(0.55, "abort_exit_settle");
@@ -978,12 +1084,29 @@
         }
         trace.push("enter_full_map_try" + (enterTry + 1));
         yield* tapBtn(["cross"], "enter_map", { minTicks: 6, pressSec: 0.14 });
-        yield* waitNeutral(enterTry === 0 ? mapOpenSettleSec : Math.min(mapOpenSettleSec, 0.90), "map_fade_settle");
+        const maxFadeSec = enterTry === 0 ? mapOpenSettleSec : Math.min(mapOpenSettleSec, 0.90);
+        yield* waitNeutral(maxFadeSec, "map_fade_settle", {
+          minWaitSec: 0.45,
+          stableSec: 0.18,
+          pollEverySec: 0.06,
+          isTransitioned: function () {
+            const s1Fade = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+            if (s1Fade === "loading" || s1Fade === "menu") return false;
+            const vf = identifyScreenFast();
+            if (vf.screen !== "map_collapsed_rail" && vf.screen !== "map_expanded_list") return false;
+            return s1Fade === "map" || getCompactOcrNow(ctx.obs).indexOf("重新置") >= 0;
+          },
+        });
+        let mfl = 0;
+        while (mfl < 0.45 && elapsed < maxTotalSec && String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "") === "loading") {
+          yield* waitNeutral(0.08, "map_fade_settle");
+          mfl += 0.08;
+        }
         if (isSmartphoneOpenAtlas()) {
           yield* dismissSmartphoneAtlas();
           return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
         }
-        vis = identifyVisibleMenuState(ctx);
+        vis = identifyScreenFast();
         if (vis.screen !== "pause_menu" && vis.screen !== "pause_game_submenu") {
           enteredMap = true;
           break;
@@ -992,7 +1115,7 @@
       if (!enteredMap) {
         trace.push("abort_map_did_not_open_from_pause");
         for (let b = 0; b < 2 && elapsed < maxTotalSec; b++) {
-          const curV = identifyVisibleMenuState(ctx);
+          const curV = identifyScreenFast();
           if (curV.screen === "gameplay" && String((ctx.obs && ctx.obs.s1) || "") !== "menu") break;
           yield* tapBtn(["circle"], "abort_exit_pause");
           yield* waitNeutral(0.55, "abort_exit_settle");
@@ -1055,7 +1178,7 @@
     if (!alreadyInTargetCategory && catEntry) {
       // If an expanded drawer or sub-folder is open on a DIFFERENT category, step left back to collapsed rail!
       for (let backL = 0; backL < 2 && elapsed < maxTotalSec - 2.0; backL++) {
-        vis = identifyVisibleMenuState(ctx);
+        vis = identifyScreenFast();
         if (isInGameplayOutsideMapAtlas(ctx.obs, vis)) {
           trace.push("abort_back_to_rail_outside_map_in_gameplay");
           return {
@@ -1071,7 +1194,13 @@
         if (vis.screen !== "map_expanded_list") break;
         trace.push("collapse_drawer_dpad_left");
         yield* tapBtn(["dpad_left"], "back_to_rail");
-        yield* waitNeutral(stepGapSec, "rail_settle");
+        yield* waitNeutral(stepGapSec, "rail_settle", {
+          minWaitSec: 0.18,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            return identifyScreenFast().screen === "map_collapsed_rail";
+          },
+        });
       }
 
       // Multi-slot closed-loop seek along the Category Rail (`rail_slot_0 .. rail_slot_8`)
@@ -1089,7 +1218,7 @@
           yield* dismissSmartphoneAtlas();
           return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, targetId: targetEntry.id, titleZh: targetEntry.titleZh, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
         }
-        const visRail = identifyVisibleMenuState(ctx);
+        const visRail = identifyScreenFast();
         if (isInGameplayOutsideMapAtlas(ctx.obs, visRail)) {
           trace.push("abort_rail_nav_outside_map_in_gameplay");
           return {
@@ -1164,23 +1293,48 @@
           dir = sweepDir;
         }
         prevHiY = railHi.y;
-        if (dir === "dpad_up" && !canSendDpadUpAtlas(identifyVisibleMenuState(ctx))) {
+        const prevRailSlotStep = railHi.valid ? railHi.slot : -1;
+        if (dir === "dpad_up" && !canSendDpadUpAtlas(identifyScreenFast())) {
           trace.push("abort_rail_nav_dpad_up_not_in_pause_or_map");
           return { ok: false, reason: "aborted_dpad_up_not_in_pause_or_map", abortedDpadUp: true, targetId: targetEntry.id, titleZh: targetEntry.titleZh, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
         }
         trace.push("rail_step:" + dir + "(hiSlot=" + railHi.slot + ",tgtSlot=" + lockedRailSlot + ",uns=" + cScan.unselectedScore.toFixed(2) + ")");
         yield* tapBtn([dir], "rail_nav");
-        yield* waitNeutral(stepGapSec, "rail_settle");
+        yield* waitNeutral(stepGapSec, "rail_settle", {
+          minWaitSec: 0.18,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            if (prevRailSlotStep < 0) return false;
+            const rHiNow = detectCursorHighlight(ctx, "map_category");
+            return Boolean(rHiNow && rHiNow.valid && rHiNow.slot !== prevRailSlotStep);
+          },
+        });
       }
 
       if (targetEntry.kind === "map_category") {
         if (action === "expand" || action === "dpad_right" || action === "cross") {
           yield* tapBtn(["dpad_right"], "expand_category");
-          yield* waitNeutral(stepGapSec, "expand_settle");
+          yield* waitNeutral(stepGapSec, "expand_settle", {
+            minWaitSec: 0.18,
+            stableSec: 0.10,
+            isTransitioned: function () {
+              const vsExp = identifyScreenFast();
+              if (vsExp.screen === "map_expanded_list") return true;
+              const shExp = detectCursorHighlight(ctx, "map_subitem");
+              return Boolean(shExp && shExp.valid);
+            },
+          });
         }
         if (exitAfter) {
           yield* tapBtn(["options"], "exit_map");
-          yield* waitNeutral(0.90, "exit_settle");
+          yield* waitNeutral(0.90, "exit_settle", {
+            minWaitSec: 0.25,
+            stableSec: 0.10,
+            isTransitioned: function () {
+              const s1e = String((ctx.obs && ctx.obs.s1) || "");
+              return s1e !== "menu" && s1e !== "map" && identifyScreenFast().screen === "gameplay";
+            },
+          });
         }
         return {
           ok: railLocked,
@@ -1203,7 +1357,7 @@
           yield* tapBtn(["options"], "exit_rail_miss");
           yield* waitNeutral(0.65, "exit_rail_miss_settle");
           for (let btR = 0; btR < 4 && elapsed < maxTotalSec; btR++) {
-            const curVisR = identifyVisibleMenuState(ctx);
+            const curVisR = identifyScreenFast();
             const s1NowR = String((ctx.obs && ctx.obs.s1) || "");
             if (curVisR.screen === "gameplay" && s1NowR !== "menu" && s1NowR !== "map") break;
             yield* tapBtn(["circle"], "exit_rail_miss_circle");
@@ -1222,9 +1376,21 @@
       }
 
       // Expand Category Sub-Item List (`dpad_right`)
+      const preExpCatOcr = getCompactOcrNow(ctx.obs);
       trace.push("expand_cat:" + catEntry.id);
       yield* tapBtn(["dpad_right"], "expand_cat");
-      yield* waitNeutral(stepGapSec, "expand_settle");
+      yield* waitNeutral(stepGapSec, "expand_settle", {
+        minWaitSec: 0.18,
+        stableSec: 0.10,
+        isTransitioned: function () {
+          const vsExp2 = identifyScreenFast();
+          if (vsExp2.screen === "map_expanded_list") return true;
+          const shExp2 = detectCursorHighlight(ctx, "map_subitem");
+          if (shExp2 && shExp2.valid) return true;
+          const curExpOcr = getCompactOcrNow(ctx.obs);
+          return Boolean(curExpOcr && curExpOcr !== preExpCatOcr && (curExpOcr.indexOf("改裝商店") >= 0 || curExpOcr.indexOf("給點顏色噴漆店") >= 0));
+        },
+      });
 
       // v172-atlas-polarity-cure (#1404/#1405): Immediate post-expand wrong-drawer check!
       if (isWrongVehicleDrawerOcr(ctx.obs)) {
@@ -1235,7 +1401,7 @@
           yield* tapBtn(["options"], "exit_wrong_drawer");
           yield* waitNeutral(0.65, "exit_wrong_drawer_settle");
           for (let btW = 0; btW < 4 && elapsed < maxTotalSec; btW++) {
-            const curVisW = identifyVisibleMenuState(ctx);
+            const curVisW = identifyScreenFast();
             const s1NowW = String((ctx.obs && ctx.obs.s1) || "");
             if (curVisW.screen === "gameplay" && s1NowW !== "menu" && s1NowW !== "map") break;
             yield* tapBtn(["circle"], "exit_wrong_drawer_circle");
@@ -1277,7 +1443,7 @@
 
     for (let sStep = 0; sStep < 12 && elapsed < maxTotalSec - 1.8; sStep++) {
       // v172-atlas-polarity-cure (#1404/#1405): Abort immediately if exited to 3D gameplay OR inside a wrong category drawer!
-      const visSubLoop = identifyVisibleMenuState(ctx);
+      const visSubLoop = identifyScreenFast();
       if (isInGameplayOutsideMapAtlas(ctx.obs, visSubLoop)) {
         trace.push("abort_sub_nav_outside_map_in_gameplay");
         return {
@@ -1298,7 +1464,7 @@
           yield* tapBtn(["options"], "exit_wrong_drawer");
           yield* waitNeutral(0.65, "exit_wrong_drawer_settle");
           for (let btW2 = 0; btW2 < 4 && elapsed < maxTotalSec; btW2++) {
-            const curVisW2 = identifyVisibleMenuState(ctx);
+            const curVisW2 = identifyScreenFast();
             const s1NowW2 = String((ctx.obs && ctx.obs.s1) || "");
             if (curVisW2.screen === "gameplay" && s1NowW2 !== "menu" && s1NowW2 !== "map") break;
             yield* tapBtn(["circle"], "exit_wrong_drawer_circle");
@@ -1338,7 +1504,7 @@
               yield* tapBtn(["options"], "exit_freecursor");
               yield* waitNeutral(0.65, "exit_freecursor_settle");
               for (let btF = 0; btF < 4 && elapsed < maxTotalSec; btF++) {
-                const curVisF = identifyVisibleMenuState(ctx);
+                const curVisF = identifyScreenFast();
                 const s1NowF = String((ctx.obs && ctx.obs.s1) || "");
                 if (curVisF.screen === "gameplay" && s1NowF !== "menu" && s1NowF !== "map") break;
                 yield* tapBtn(["circle"], "exit_freecursor_circle");
@@ -1392,7 +1558,7 @@
           yield* tapBtn(["options"], "exit_absent");
           yield* waitNeutral(0.85, "exit_absent_settle");
           for (let bt = 0; bt < 4 && elapsed < maxTotalSec; bt++) {
-            const curVis = identifyVisibleMenuState(ctx);
+            const curVis = identifyScreenFast();
             const s1Now = String((ctx.obs && ctx.obs.s1) || "");
             if (curVis.screen === "gameplay" && s1Now !== "menu" && s1Now !== "map") break;
             yield* tapBtn(["circle"], "exit_absent_circle");
@@ -1434,7 +1600,7 @@
       // Pit Stop 15 (#510 Fix 3) + v133-pit158 (#1110): Strict Anti-Smartphone Guard inside sub_nav!
       // NEVER send dpad_up unless Pause/Map UI is genuinely verified open!
       if (dir === "dpad_up") {
-        const visSub = identifyVisibleMenuState(ctx);
+        const visSub = identifyScreenFast();
         const s1Sub = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
         if ((visSub.screen === "gameplay" && s1Sub !== "menu" && s1Sub !== "map") || !canSendDpadUpAtlas(visSub)) {
           trace.push("abort_sub_nav_dpad_up_in_gameplay");
@@ -1450,9 +1616,22 @@
           };
         }
       }
+      const prevSubSlotStep = subHi.valid ? subHi.slot : -1;
+      const prevSubOcrStep = getCompactOcrNow(ctx.obs);
       trace.push("sub_step:" + dir + "(hi=" + subHi.slot + ",tgt=" + lockedSubSlot + ",sc=" + lastSubSc.toFixed(2) + ")");
       yield* tapBtn([dir], "sub_nav");
-      yield* waitNeutral(stepGapSec, "sub_settle");
+      yield* waitNeutral(stepGapSec, "sub_settle", {
+        minWaitSec: 0.18,
+        stableSec: 0.10,
+        isTransitioned: function () {
+          if (prevSubSlotStep >= 0) {
+            const shNow = detectCursorHighlight(ctx, "map_subitem");
+            if (shNow && shNow.valid && shNow.slot !== prevSubSlotStep) return true;
+          }
+          const curO = getCompactOcrNow(ctx.obs);
+          return Boolean(curO && prevSubOcrStep && curO !== prevSubOcrStep);
+        },
+      });
     }
 
     if (!subLocked) {
@@ -1460,7 +1639,7 @@
         yield* tapBtn(["options"], "exit_sub_timeout");
         yield* waitNeutral(0.85, "exit_sub_timeout_settle");
         for (let bt = 0; bt < 4 && elapsed < maxTotalSec; bt++) {
-          const curVis = identifyVisibleMenuState(ctx);
+          const curVis = identifyScreenFast();
           const s1Now = String((ctx.obs && ctx.obs.s1) || "");
           if (curVis.screen === "gameplay" && s1Now !== "menu" && s1Now !== "map") break;
           yield* tapBtn(["circle"], "exit_sub_circle");
@@ -1512,13 +1691,29 @@
 
     if (action === "set_waypoint") {
       if (targetEntry.hasSubmenu !== false) {
+        const preBrOcr1 = getCompactOcrNow(ctx.obs);
         trace.push("enter_branch_list_dpad_right");
         yield* tapBtn(["dpad_right"], "branch_open");
-        yield* waitNeutral(stepGapSec, "branch_settle");
+        yield* waitNeutral(stepGapSec, "branch_settle", {
+          minWaitSec: 0.18,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            const curBr = getCompactOcrNow(ctx.obs);
+            return Boolean(curBr && curBr !== preBrOcr1 && !isStillOnVehicleParentListOcr(ctx.obs));
+          },
+        });
         for (let er = 0; er < 2 && isStillOnVehicleParentListOcr(ctx.obs) && elapsed < maxTotalSec - 1.5; er++) {
+          const preBrRetry = getCompactOcrNow(ctx.obs);
           trace.push("branch_open_retry_dpad_right#" + (er + 1));
           yield* tapBtn(["dpad_right"], "branch_open");
-          yield* waitNeutral(Math.max(stepGapSec, 0.55), "branch_settle");
+          yield* waitNeutral(Math.max(stepGapSec, 0.55), "branch_settle", {
+            minWaitSec: 0.18,
+            stableSec: 0.10,
+            isTransitioned: function () {
+              const curBr = getCompactOcrNow(ctx.obs);
+              return Boolean(curBr && curBr !== preBrRetry && !isStillOnVehicleParentListOcr(ctx.obs));
+            },
+          });
         }
         if (isStillOnVehicleParentListOcr(ctx.obs)) {
           trace.push("abort_branch_open_stayed_on_parent_list");
@@ -1535,8 +1730,16 @@
         }
         const branchIndex = Math.max(0, Math.min(6, Math.floor(Number(c.branchIndex) || 0)));
         for (let b = 0; b < branchIndex && elapsed < maxTotalSec - 1.2; b++) {
+          const preBdOcr = getCompactOcrNow(ctx.obs);
           yield* tapBtn(["dpad_down"], "branch_down");
-          yield* waitNeutral(stepGapSec, "branch_down_settle");
+          yield* waitNeutral(stepGapSec, "branch_down_settle", {
+            minWaitSec: 0.18,
+            stableSec: 0.10,
+            isTransitioned: function () {
+              const curBd = getCompactOcrNow(ctx.obs);
+              return Boolean(curBd && preBdOcr && curBd !== preBdOcr);
+            },
+          });
         }
       }
 
@@ -1549,18 +1752,42 @@
       } else {
         trace.push("press_cross_set_waypoint");
         yield* tapBtn(["cross"], "set_waypoint_cross");
-        yield* waitNeutral(stepGapSec, "post_cross_settle");
+        yield* waitNeutral(stepGapSec, "post_cross_settle", {
+          minWaitSec: 0.20,
+          stableSec: 0.08,
+          isTransitioned: function () {
+            const remP = matchSingleEntryPrompt(ctx, "prompt_remove_waypoint");
+            const setP = matchSingleEntryPrompt(ctx, "prompt_set_waypoint");
+            return remP >= 0.54 && remP > setP + 0.04;
+          },
+        });
       }
     } else if (action === "cross") {
       yield* tapBtn(["cross"], "confirm_cross");
       yield* waitNeutral(stepGapSec, "confirm_settle");
     } else if (action === "expand" || action === "dpad_right") {
+      const preExpSubOcr = getCompactOcrNow(ctx.obs);
       yield* tapBtn(["dpad_right"], "expand_sub");
-      yield* waitNeutral(stepGapSec, "expand_sub_settle");
+      yield* waitNeutral(stepGapSec, "expand_sub_settle", {
+        minWaitSec: 0.18,
+        stableSec: 0.10,
+        isTransitioned: function () {
+          const curEs = getCompactOcrNow(ctx.obs);
+          return Boolean(curEs && curEs !== preExpSubOcr && !isStillOnVehicleParentListOcr(ctx.obs));
+        },
+      });
       for (let er2 = 0; er2 < 2 && isStillOnVehicleParentListOcr(ctx.obs) && elapsed < maxTotalSec - 1.5; er2++) {
+        const preExpSubRetry = getCompactOcrNow(ctx.obs);
         trace.push("expand_sub_retry_dpad_right#" + (er2 + 1));
         yield* tapBtn(["dpad_right"], "expand_sub");
-        yield* waitNeutral(Math.max(stepGapSec, 0.55), "expand_sub_settle");
+        yield* waitNeutral(Math.max(stepGapSec, 0.55), "expand_sub_settle", {
+          minWaitSec: 0.18,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            const curEs = getCompactOcrNow(ctx.obs);
+            return Boolean(curEs && curEs !== preExpSubRetry && !isStillOnVehicleParentListOcr(ctx.obs));
+          },
+        });
       }
       if (isStillOnVehicleParentListOcr(ctx.obs)) {
         trace.push("abort_expand_sub_stayed_on_parent_list");
@@ -1577,9 +1804,17 @@
       }
       const branchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.branchIndex) || 0)));
       for (let b = 0; b < branchIndex && elapsed < maxTotalSec - 1.2; b++) {
+        const preBd2 = getCompactOcrNow(ctx.obs);
         trace.push("branch_down#" + (b + 1));
         yield* tapBtn(["dpad_down"], "branch_down");
-        yield* waitNeutral(stepGapSec, "branch_down_settle");
+        yield* waitNeutral(stepGapSec, "branch_down_settle", {
+          minWaitSec: 0.18,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            const curBd = getCompactOcrNow(ctx.obs);
+            return Boolean(curBd && preBd2 && curBd !== preBd2);
+          },
+        });
       }
     }
 
@@ -1598,19 +1833,26 @@
       yield* tapBtn(["options"], "exit_map");
       let ew = 0;
       while (ew < 1.15 && elapsed < maxTotalSec) {
-        const curVis = identifyVisibleMenuState(ctx);
+        const curVis = identifyScreenFast();
         if (curVis.screen === "gameplay" && String((ctx.obs && ctx.obs.s1) || "") !== "menu" && String((ctx.obs && ctx.obs.s1) || "") !== "map") {
           break;
         }
-        yield* waitNeutral(0.20, "wait_exit");
-        ew += 0.20;
+        yield* waitNeutral(0.10, "wait_exit");
+        ew += 0.10;
       }
       for (let bt = 0; bt < 3 && elapsed < maxTotalSec; bt++) {
-        const curVis = identifyVisibleMenuState(ctx);
+        const curVis = identifyScreenFast();
         const s1Now = String((ctx.obs && ctx.obs.s1) || "");
         if (curVis.screen === "gameplay" && s1Now !== "menu" && s1Now !== "map") break;
         yield* tapBtn(["circle"], "exit_circle_fallback");
-        yield* waitNeutral(0.55, "exit_circle_settle");
+        yield* waitNeutral(0.55, "exit_circle_settle", {
+          minWaitSec: 0.18,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            const s1c = String((ctx.obs && ctx.obs.s1) || "");
+            return s1c !== "menu" && s1c !== "map" && identifyScreenFast().screen === "gameplay";
+          },
+        });
       }
       if (action === "set_waypoint") {
         let gw = 0;
