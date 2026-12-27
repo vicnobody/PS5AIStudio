@@ -18075,6 +18075,150 @@ test("Pit Stop 168 (#1167 v143-pit168 — 5/5 Anti-Sticky-Flag Regression after 
   assert.ok(postExitLockAcquireOrFlank >= 10, `must cleanly resume on-foot lock_and_approach_target after triangle exit, got ${postExitLockAcquireOrFlank}`);
 });
 
+test("Pit Stop 170 (#1173 v144-pit170 — 1/4 Mid-Steal Giant Box-Truck Lockpick Veto on E170 c02 f=2574..2855): (a) towering box truck (`egoTallBoxy=true, topY=0.333, hF=0.611, cov=0.75`) inside `steal_car`/`qte_lockpick` cancels lockpick (`circle`, ZERO window smash!) and `steal_and_sell_car` walks away (`pos:own_car_or_nonsedan_walkaway`), (b) brief 0.3s `egoTallBoxy` spike on real sellable `ST-D` SUV (`E168 c01`) is NOT falsely vetoed!", () => {
+  // (a) Giant white box truck during lockpick (exact E170 c02 f=2629..2855: tall=false in hold_tri, tall=true in lockpick_wait_ring!)
+  const hBox = createHost({ matcher: () => 0.0 });
+  hBox.start("steal_and_sell_car", {
+    continuous: true,
+    assumeAtDoor: true,
+    autoMarkPayNSpray: false,
+    maxSearchAttempts: 2,
+    steal: { skipWake: true, holdTriSec: 0.2, holdSettleSec: 0.1, lockpickWaitSec: 3.0 },
+  });
+  let sawCancel = false, sawBreakWindow = false, sawWalkaway = false, inLockpick = false;
+  for (let i = 0; i < 100; i++) {
+    const r = hBox.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: 0, vehFrac: 0.48, roadFrac: 0.20,
+      traffic: {
+        egoCarVisible: inLockpick, egoCarCoverage: inLockpick ? 0.75 : 0.15,
+        egoVehicle: { egoTallBoxy: inLockpick, egoTopY: inLockpick ? 0.333 : 0.48, egoHeightFrac: inLockpick ? 0.611 : 0.40, egoRedFrac: 0.0, egoYellowFrac: 0.0, egoOwnRedSuvRisk: false, egoYellowHeavy: false },
+      },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "lockpick_wait_ring") inLockpick = true;
+    if (r.action.tag === "steal_cancel_lockpick") sawCancel = true;
+    if (r.action.tag === "steal_break_window") sawBreakWindow = true;
+    if (r.action.tag === "pos:own_car_or_nonsedan_walkaway") { sawWalkaway = true; break; }
+  }
+  assert.equal(sawBreakWindow, false, "giant box truck vetoed in lockpick MUST NEVER smash window!");
+  assert.equal(sawCancel, true, "must cleanly tap circle (steal_cancel_lockpick) when aborting box-truck lockpick!");
+  assert.equal(sawWalkaway, true, "steal_and_sell_car must walk briskly away (pos:own_car_or_nonsedan_walkaway) from giant box truck!");
+
+  // (b) Brief 0.3s egoTallBoxy spike on sellable ST-D SUV (`E168 c01`) MUST NOT veto steal_car!
+  const hSuv = createHost({ matcher: () => 0.0 });
+  hSuv.start("steal_car", { skipWake: true, holdTriSec: 0.3, holdSettleSec: 0.2, lockpickWaitSec: 0.5, breakWindowOnlyOnRing: true });
+  let suvRes = null;
+  for (let i = 0; i < 40; i++) {
+    const briefTall = i < 3; // 0.3s spike (< 1.20s threshold)
+    const boarded = i >= 12;
+    const r = hSuv.tick(makeObs({
+      dt: 0.10, s1: boarded ? "in_vehicle" : "on_foot", engineRunning: boarded, qteCls: 0, vehFrac: 0.35, roadFrac: 0.30,
+      traffic: {
+        egoCarVisible: true, egoCarCoverage: 0.65,
+        egoVehicle: { egoTallBoxy: briefTall, egoTopY: briefTall ? 0.35 : 0.542, egoHeightFrac: briefTall ? 0.58 : 0.403, egoRedFrac: 0.0, egoYellowFrac: 0.0, egoOwnRedSuvRisk: false, egoYellowHeavy: false },
+      },
+    }));
+    if (r.done) { suvRes = r.result; break; }
+  }
+  assert.ok(suvRes && suvRes.ok === true && !suvRes.unsellableCommercialVetoed, `brief 0.3s ST-D spike must NOT veto sellable SUV, got ${JSON.stringify(suvRes)}`);
+});
+
+test("Pit Stop 170 (#1173 v144-pit170 — 2/4 Pre-Board Own Red SUV & Yellow Heavy Equipment Steal Veto): `steal_car` aborts within 0.4s during `steal_wake_cam` / `steal_hold_tri` on BOTH `egoOwnRedSuvRisk=true` (Iron Law #2) and `egoYellowHeavy=true` (Iron Law #1) BEFORE smashing glass or boarding!", () => {
+  for (const [label, evCfg, expectField] of [
+    ["Own Red SUV", { egoTallBoxy: false, egoTopY: 0.50, egoHeightFrac: 0.42, egoRedFrac: 0.30, egoYellowFrac: 0.0, egoOwnRedSuvRisk: true, egoYellowHeavy: false }, "ownRedSuvVetoed"],
+    ["Yellow Forklift", { egoTallBoxy: true, egoTopY: 0.38, egoHeightFrac: 0.50, egoRedFrac: 0.0, egoYellowFrac: 0.32, egoOwnRedSuvRisk: false, egoYellowHeavy: true }, "unsellableCommercialVetoed"],
+  ]) {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("steal_car", { skipWake: false });
+    let res = null;
+    for (let i = 0; i < 20; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: 0, vehFrac: 0.35, roadFrac: 0.30,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60, egoVehicle: evCfg },
+      }));
+      if (r.done) { res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.ok(res && res.ok === false && res[expectField] === true, `${label} must abort steal_car with ${expectField}=true within 0.4s, got ${JSON.stringify(res)}`);
+  }
+});
+
+test("Pit Stop 170 (#1173 v144-pit170 — 3/4 Fresh-Steal Map-Card Audit Cure Against Stale `gps=1.00` on E170 c02 f=2936): when a freshly stolen car had `sawTallBoxyDuringBoard=true` while stale `minimapGpsConf=1.00` lingered from the previous car, `steal_and_sell_car` forces `set_paynspray_waypoint({ force: true })` instead of skipping it, triggering immediate Map-Card bailout!", () => {
+  let wpSawForce = false;
+  const h = createHost({
+    extraScripts: [
+      `registerSkill("steal_car", function* () {
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:mock_box_steal" };
+         return { ok: true, reason: "car_stolen", sawTallBoxyDuringBoard: true, hotwired: false };
+       });`,
+      `registerSkill("set_paynspray_waypoint", function* (ctx, cfg) {
+         globalThis.__TEST_WP_FORCE__ = Boolean(cfg && cfg.force);
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mock_mapcard_audit" };
+         return { ok: false, abortVehicle: true, reason: "mapcard_heavy_box_truck" };
+       });`,
+    ],
+  });
+  h.start("steal_and_sell_car", {
+    continuous: true,
+    assumeAtDoor: true,
+    autoMarkPayNSpray: true,
+    maxSearchAttempts: 2,
+  });
+  let sawBail = false;
+  for (let i = 0; i < 60; i++) {
+    const seated = i >= 1;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: seated ? "in_vehicle" : "on_foot", engineRunning: seated,
+      minimapGpsConf: seated ? 1.00 : 0.00, // STALE GPS from previous car reappears on board (exact E170 c02 f=2936)!
+      route: { active: seated, destInMinimap: false, destDistNorm: 2.0 },
+      vehFrac: 0.25, roadFrac: 0.30,
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:own_car_or_nonsedan_bailout") { sawBail = true; break; }
+  }
+  wpSawForce = Boolean(h.sandbox.globalThis.__TEST_WP_FORCE__);
+  assert.equal(wpSawForce, true, "fresh steal with sawTallBoxyDuringBoard MUST pass force:true to set_paynspray_waypoint despite stale gps=1.00!");
+  assert.equal(sawBail, true, "Map-Card abortVehicle:true must immediately fire pos:own_car_or_nonsedan_bailout!");
+});
+
+test("Pit Stop 170 (#1173 v144-pit170 — 4/4 Seated Giant White Box-Truck Rear-Wall Bailout on E170 c02/c03): driving with giant white cargo door filling center (`uC=0.28, vf=0.02, cov=0.00, avgR9=0.95, mmd=4.0`) triggers `own_car_or_nonsedan_bailout` (`unsellableCommercial=true`) at ~2.5s, while normal black sedan (`uC=0.75, vf=0.16, cov=0.65`) NEVER false-triggers!", () => {
+  // (a) Giant white box truck rear-wall signature (`E170 c02 f=3000..3447` & `c03 f=0..1150`)
+  const hBox = createHost({ matcher: () => 0.0 });
+  hBox.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true });
+  let boxRes = null;
+  for (let i = 0; i < 45; i++) {
+    const r = hBox.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      vehFrac: 0.02, roadFrac: 0.90, minimapGpsConf: 1.0, minimapDiff: 4.0, motion: 5.0,
+      upperHoodLCR: [0.55, 0.28, 0.62],
+      corridorRoad9: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.30, 0.7, 0.7, 0.7, 0.7],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+    }));
+    if (r.done) { boxRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(boxRes && boxRes.reason === "own_car_or_nonsedan_bailout" && boxRes.unsellableCommercial === true, `giant white box truck rear-wall MUST bail out at ~2.5s, got ${JSON.stringify(boxRes)}`);
+
+  // (b) Normal black sedan (`uC=0.75, vf=0.16, cov=0.65`) MUST NEVER false-trigger!
+  const hSed = createHost({ matcher: () => 0.0 });
+  hSed.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true });
+  let sedRes = null;
+  for (let i = 0; i < 45; i++) {
+    const r = hSed.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      vehFrac: 0.16, roadFrac: 0.35, minimapGpsConf: 1.0, minimapDiff: 4.0, motion: 5.0,
+      upperHoodLCR: [0.75, 0.75, 0.75],
+      corridorRoad9: [0.8, 0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.8],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.65, egoVehicle: { egoTallBoxy: false, egoTopY: 0.542, egoHeightFrac: 0.403, egoRedFrac: 0.01, egoOwnRedSuvRisk: false, egoYellowHeavy: false } },
+    }));
+    if (r.done) { sedRes = r.result; break; }
+  }
+  assert.ok(!sedRes || sedRes.reason !== "own_car_or_nonsedan_bailout", `normal sedan must NEVER false-bail, got ${JSON.stringify(sedRes)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

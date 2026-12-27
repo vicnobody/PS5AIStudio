@@ -358,11 +358,66 @@
     let confirmStreak = 0;
     let sawRing = false;
     let inVehFallbackSweep = false;
+    // v144-pit170 (#1173 E170 c02 f=2740..2855 Giant Box-Truck Lockpick Veto — Iron Law #1 & #2!):
+    // During on-foot door lockpick (`!isIgnitionContext`), track towering box-truck silhouette
+    // (`egoTallBoxy && topY<=0.36 && hF>=0.55 && cov>=0.45` >= 1.20s — E170 box truck hit 2.4s vs sellable ST-D max 0.27s!)
+    // AND Own Red SUV / yellow heavy equipment (`>= 0.35s`) so we cancel lockpick BEFORE breaking glass or boarding!
+    let lpExtremeBoxSec = 0;
+    let lpOwnOrHeavySec = 0;
+    let lpTallHintSec = 0;
+    function checkDoorCommercialOrOwnVeto(obsV, dtV) {
+      if (isIgnitionContext || !obsV) return null;
+      const trV = (obsV.traffic && typeof obsV.traffic === "object") ? obsV.traffic : null;
+      const evV = (trV && trV.egoVehicle && typeof trV.egoVehicle === "object") ? trV.egoVehicle : null;
+      const covV = trV ? (Number(trV.egoCarCoverage) || 0) : 0;
+      const C_lp = globalThis.__FSM_DRIVING_CORE__;
+      const clsV = (C_lp && typeof C_lp.inspectEgoVehicleClass === "function") ? C_lp.inspectEgoVehicleClass(obsV) : null;
+      if (evV && evV.egoTallBoxy === true) {
+        lpTallHintSec += dtV;
+      }
+      const extremeBoxNow = Boolean(
+        evV &&
+        evV.egoTallBoxy === true &&
+        Number(evV.egoTopY) > 0 && Number(evV.egoTopY) <= 0.36 &&
+        Number(evV.egoHeightFrac) >= 0.55 &&
+        covV >= 0.45
+      );
+      if (extremeBoxNow) lpExtremeBoxSec += dtV;
+      else lpExtremeBoxSec = Math.max(0, lpExtremeBoxSec - dtV * 0.5);
+      const isOwnNow = Boolean(clsV && clsV.ownRedSuv);
+      const isHeavyNow = Boolean(
+        (clsV && (clsV.heavyWorkPrompt || clsV.trailerDetachPrompt)) ||
+        (evV && (evV.egoYellowHeavy === true || evV.egoOversizedCommercial === true || (Number(evV.egoYellowFrac) || 0) >= 0.18))
+      );
+      if (isOwnNow || isHeavyNow) lpOwnOrHeavySec += dtV;
+      else lpOwnOrHeavySec = Math.max(0, lpOwnOrHeavySec - dtV * 0.5);
+      if ((lpOwnOrHeavySec + 1e-6) >= 0.35) {
+        return {
+          ok: false,
+          reason: isOwnNow ? "own_red_suv_lockpick_veto" : "unsellable_commercial_lockpick_veto",
+          unsellableCommercialVetoed: !isOwnNow,
+          ownRedSuvVetoed: isOwnNow,
+          sawTallBoxyDuringBoard: lpTallHintSec >= 0.60,
+          elapsed,
+        };
+      }
+      if ((lpExtremeBoxSec + 1e-6) >= 1.20) {
+        return {
+          ok: false,
+          reason: "unsellable_commercial_lockpick_veto",
+          unsellableCommercialVetoed: true,
+          ownRedSuvVetoed: false,
+          sawTallBoxyDuringBoard: true,
+          elapsed,
+        };
+      }
+      return null;
+    }
     while (elapsed < effectiveWaitCap) {
       if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
-      if (checkUnlockedInVehicle(ctx.obs, safeDt(ctx.obs))) return { ok: true, reason: "already_in_vehicle" };
+      if (checkUnlockedInVehicle(ctx.obs, safeDt(ctx.obs))) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
       const r0 = readRingState(lp);
       if (r0.present) {
         confirmStreak++;
@@ -376,7 +431,9 @@
       yield { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
       const dt0 = stepDt(ctx.obs);
       elapsed += dt0;
-      if (checkUnlockedInVehicle(ctx.obs, dt0)) return { ok: true, reason: "already_in_vehicle" };
+      const veto0 = checkDoorCommercialOrOwnVeto(ctx.obs, dt0);
+      if (veto0) return veto0;
+      if (checkUnlockedInVehicle(ctx.obs, dt0)) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
     }
 
     const allowBlindSweep = o.allowBlindIgnitionSweep !== undefined
@@ -386,7 +443,7 @@
       if (isIgnitionContext && allowBlindSweep) {
         inVehFallbackSweep = true;
       } else {
-        return { ok: false, reason: "timeout_no_ring", elapsed };
+        return { ok: false, reason: "timeout_no_ring", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60, elapsed };
       }
     }
 
@@ -583,9 +640,11 @@
         totalAccRy += curRy * sdt;
         yield { rx: curRx, ry: curRy, stage: "qte_lockpick", tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
         elapsed += sdt;
+        const vetoSw = checkDoorCommercialOrOwnVeto(ctx.obs, sdt);
+        if (vetoSw) return vetoSw;
 
         if (checkUnlockedInVehicle(ctx.obs, sdt)) {
-          return { ok: true, reason: "unlocked", round, heldPeakOnce: heldPeakOnce, angleDeg: (angle * 180 / Math.PI) % 360 };
+          return { ok: true, reason: "unlocked", round, heldPeakOnce: heldPeakOnce, angleDeg: (angle * 180 / Math.PI) % 360, sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
         }
       }
     }

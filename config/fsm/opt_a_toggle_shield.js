@@ -490,6 +490,7 @@
     // v135-pit160 (#1119 E160 c02/c05/c06/c07): Track `bicycleRiderSec`, `destInMinimapHoldSec`/`destHomingCoastArmed`,
     // and `lastPulloutSteerUsed` to break bicycle rides, premature 0.48mi homing coasts, and repeated same-side curb pins!
     let ownOrNonSedanEgoSec = 0;
+    let whiteBoxWallDriveSec = 0;
     let sustainedOnFootSec = 0;
     let confirmedLowSedanSec = Number(globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__) || 0;
     // v138-pit163 (#1129 E163 c07 f=3633): Protect Map-Card-confirmed stolen sellable sedans (`出售價值` + `註冊費`,
@@ -3424,6 +3425,7 @@
         if (egoClsNow && egoClsNow.isConfirmedNonRedSedan) {
           confirmedLowSedanSec = Math.min(60.0, confirmedLowSedanSec + dt);
           globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = confirmedLowSedanSec;
+          whiteBoxWallDriveSec = 0;
           personalCarNearOnFootSec = 0;
           personalCarVanishedOnBoard = false;
           globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 0;
@@ -3460,33 +3462,70 @@
         confirmedStolenSedanInSeat ||
         (confirmedLowSedanSec >= 15.0 && everSawGps)
       );
-      const ownOrNonSedanNow = Boolean(
+      // v144-pit170 (#1173 E170 c02/c03 Giant White Box-Truck Rear-Wall Bailout — Iron Law #1!):
+      // When driving a towering solid-white cargo box truck, SemSeg misclassifies the flat white rear cargo door
+      // filling center-screen as road (`avgR9 >= 0.80`) with `vehFrac <= 0.06`, `egoCarCoverage <= 0.08`, and
+      // `uC <= 0.36` WHILE moving at road speed (`minimapDiff >= 1.5`) — 0 frames on real sedans (`E170 c02` black
+      // sedan = 0f vs `c02` box truck = 146f, `c03` box truck = 319f!). Strictly gated by `!confirmedStolenSedanInSeat
+      // && confirmedLowSedanSec < 1.5` so real sedans NEVER false-trigger!
+      const hasExpVfWb = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+      const hasMmWb = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const r9Wb = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+      let avgR9Wb = 0;
+      if (r9Wb) {
+        for (let wi = 0; wi < 9; wi++) avgR9Wb += (Number(r9Wb[wi]) || 0);
+        avgR9Wb /= 9.0;
+      }
+      const hoodWb = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : [0.85, 0.85, 0.85];
+      const covWb = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage))) ? Number(obs.traffic.egoCarCoverage) : 0.0;
+      const whiteBoxWallNow = Boolean(
         !allDrivingOff &&
-        obs.s1 === "in_vehicle" && (
-          (personalCarVanishedOnBoard && !immuneToNightTaillightRedSuv) ||
-          (egoClsNow && (
-            (egoClsNow.ownRedSuv && !immuneToNightTaillightRedSuv) ||
-            (egoClsNow.unsellableCommercial && !sedanImmuneToPassingBoxyOverlap)
-          ))
+        (obs.s1 === "in_vehicle" || (causalVehicleLatched && obs.s1 === "on_foot" && (Number(obs.minimapGpsConf) || 0) >= 0.45)) &&
+        !confirmedStolenSedanInSeat &&
+        confirmedLowSedanSec < 1.5 &&
+        hasExpVfWb && Number(obs.vehFrac) <= 0.06 &&
+        covWb <= 0.08 &&
+        Number(hoodWb[1]) <= 0.36 &&
+        r9Wb && avgR9Wb >= 0.80 &&
+        hasMmWb && Number(obs.minimapDiff) >= 1.5
+      );
+      if (whiteBoxWallNow) {
+        whiteBoxWallDriveSec += dt;
+      } else {
+        whiteBoxWallDriveSec = Math.max(0, whiteBoxWallDriveSec - dt * 0.25);
+      }
+      const whiteBoxTruckBailoutNow = whiteBoxWallDriveSec >= 2.0;
+      const ownOrNonSedanNow = Boolean(
+        !allDrivingOff && (
+          whiteBoxTruckBailoutNow || (
+            obs.s1 === "in_vehicle" && (
+              (personalCarVanishedOnBoard && !immuneToNightTaillightRedSuv) ||
+              (egoClsNow && (
+                (egoClsNow.ownRedSuv && !immuneToNightTaillightRedSuv) ||
+                (egoClsNow.unsellableCommercial && !sedanImmuneToPassingBoxyOverlap)
+              ))
+            )
+          )
         )
       );
       if (ownOrNonSedanNow) {
-        // Pit Stop 94 (#883): Instant bailout on explicit forklift (`移動貨叉`) / bulldozer (`移動機械手臂`) OCR!
-        ownOrNonSedanEgoSec += (egoClsNow && egoClsNow.heavyWorkPrompt) ? Math.max(dt, 0.50) : dt;
+        // Pit Stop 94 (#883) + v144-pit170: Instant bailout on explicit forklift/bulldozer OCR OR sustained white box-truck rear-wall!
+        ownOrNonSedanEgoSec += ((egoClsNow && egoClsNow.heavyWorkPrompt) || whiteBoxTruckBailoutNow) ? Math.max(dt, 0.50) : dt;
         if ((ownOrNonSedanEgoSec + 1e-6) >= 0.50) {
           ownOrNonSedanEgoSec = 0;
+          whiteBoxWallDriveSec = 0;
           confirmedLowSedanSec = 0;
           globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
           personalCarNearOnFootSec = 0;
           globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 0;
-          const isOwnProtect = Boolean(personalCarVanishedOnBoard || (egoClsNow && egoClsNow.ownRedSuv));
+          const isOwnProtect = Boolean(!whiteBoxTruckBailoutNow && (personalCarVanishedOnBoard || (egoClsNow && egoClsNow.ownRedSuv)));
           causalVehicleLatched = false;
           vehicleConfirmedDriven = false;
           return {
             ok: true,
             reason: "own_car_or_nonsedan_bailout",
             ownCarProtected: isOwnProtect,
-            unsellableCommercial: Boolean(egoClsNow && egoClsNow.unsellableCommercial),
+            unsellableCommercial: Boolean(whiteBoxTruckBailoutNow || (egoClsNow && egoClsNow.unsellableCommercial)),
             s1: obs.s1,
             needsHotwire: false,
             causalVehicleLatched: false,

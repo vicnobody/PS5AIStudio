@@ -299,6 +299,69 @@
       : Math.min(0.75, Math.max(0.18, Number(o.breakWindowSettleSec || 3.4) * 0.75));
     let inVehStreakSec = (ctx.obs && ctx.obs.s1 === "in_vehicle") ? 99.0 : 0.0;
 
+    // v144-pit170 (#1173 E170 c02 f=2574..2855 Iron Law #1 & #2 Pre-Board / Mid-Board Veto!):
+    // Track towering commercial box-truck silhouette (`egoTallBoxy && topY<=0.36 && hF>=0.55 && cov>=0.45` >= 1.20s)
+    // and Own Red SUV / yellow heavy equipment (`>= 0.35s`) across steal_wake_cam / steal_hold_tri / lockpick so we
+    // abort BEFORE smashing the window or climbing into an unsellable truck! Also reports `sawTallBoxyDuringBoard`
+    // (`egoTallBoxy` >= 0.60s) so `steal_and_sell_car` forces a Map-Card verification even if stale GPS=1.00 lingered!
+    let boardExtremeBoxSec = 0;
+    let boardOwnOrHeavySec = 0;
+    let boardTallHintSec = 0;
+    function updateBoardCommercialGuard(obsB, dtB) {
+      if (globalShadow || !obsB) return null;
+      const trB = (obsB.traffic && typeof obsB.traffic === "object") ? obsB.traffic : null;
+      const evB = (trB && trB.egoVehicle && typeof trB.egoVehicle === "object") ? trB.egoVehicle : null;
+      const covB = trB ? (Number(trB.egoCarCoverage) || 0) : 0;
+      const C_st = globalThis.__FSM_DRIVING_CORE__;
+      const clsB = (C_st && typeof C_st.inspectEgoVehicleClass === "function") ? C_st.inspectEgoVehicleClass(obsB) : null;
+      if (evB && evB.egoTallBoxy === true) {
+        boardTallHintSec += dtB;
+      }
+      const extremeBoxB = Boolean(
+        evB &&
+        evB.egoTallBoxy === true &&
+        Number(evB.egoTopY) > 0 && Number(evB.egoTopY) <= 0.36 &&
+        Number(evB.egoHeightFrac) >= 0.55 &&
+        covB >= 0.45
+      );
+      if (extremeBoxB) boardExtremeBoxSec += dtB;
+      else boardExtremeBoxSec = Math.max(0, boardExtremeBoxSec - dtB * 0.5);
+      const isOwnB = Boolean(clsB && clsB.ownRedSuv);
+      const isHeavyB = Boolean(
+        (clsB && (clsB.heavyWorkPrompt || clsB.trailerDetachPrompt)) ||
+        (evB && (evB.egoYellowHeavy === true || evB.egoOversizedCommercial === true || (Number(evB.egoYellowFrac) || 0) >= 0.18))
+      );
+      if (isOwnB || isHeavyB) boardOwnOrHeavySec += dtB;
+      else boardOwnOrHeavySec = Math.max(0, boardOwnOrHeavySec - dtB * 0.5);
+      if ((boardOwnOrHeavySec + 1e-6) >= 0.35) {
+        return {
+          ok: false,
+          reason: isOwnB ? "own_red_suv_steal_veto" : "unsellable_commercial_steal_veto",
+          unsellableCommercialVetoed: !isOwnB,
+          ownRedSuvVetoed: isOwnB,
+          airStealVetoed: true,
+          sawTallBoxyDuringBoard: boardTallHintSec >= 0.60,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+        };
+      }
+      if ((boardExtremeBoxSec + 1e-6) >= 1.20) {
+        return {
+          ok: false,
+          reason: "unsellable_commercial_steal_veto",
+          unsellableCommercialVetoed: true,
+          ownRedSuvVetoed: false,
+          airStealVetoed: true,
+          sawTallBoxyDuringBoard: true,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+        };
+      }
+      return null;
+    }
+
     function updateSeatedDebounce(obs, dtStep) {
       if (!obs) {
         inVehStreakSec = 0.0;
@@ -396,6 +459,8 @@
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        const vWk1 = updateBoardCommercialGuard(ctx.obs, dt);
+        if (vWk1) return vWk1;
         updateSeatedDebounce(ctx.obs, dt);
       }
       t = 0;
@@ -405,6 +470,8 @@
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_wake_cam_wait" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        const vWk2 = updateBoardCommercialGuard(ctx.obs, dt);
+        if (vWk2) return vWk2;
         updateSeatedDebounce(ctx.obs, dt);
       }
     }
@@ -436,6 +503,8 @@
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        const vHt1 = updateBoardCommercialGuard(ctx.obs, dt);
+        if (vHt1) return vHt1;
         updateSeatedDebounce(ctx.obs, dt);
       }
       t = 0;
@@ -446,6 +515,8 @@
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_settle" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        const vHt2 = updateBoardCommercialGuard(ctx.obs, dt);
+        if (vHt2) return vHt2;
         updateSeatedDebounce(ctx.obs, dt);
       }
     }
@@ -468,6 +539,31 @@
           o.lockpick || {}
         );
         lockpickRes = yield* ctx.call("qte_lockpick", lockpickCfg);
+        if (lockpickRes && (lockpickRes.unsellableCommercialVetoed || lockpickRes.ownRedSuvVetoed)) {
+          // v144-pit170: Dismiss door lockpick UI cleanly (`circle`) and immediately abort BEFORE breaking window!
+          let cLp = 0;
+          while (cLp < o.cancelLockpickTapSec && ctx.obs && ctx.obs.s1 !== "menu") {
+            yield { buttons: ["circle"], stage: "qte_mash_circle", tag: "steal_cancel_lockpick" };
+            cLp += stepDt(ctx.obs);
+          }
+          let cLpW = 0;
+          while (cLpW < 0.45 && ctx.obs && ctx.obs.s1 !== "menu") {
+            yield { buttons: [], stage: "qte_mash_circle", tag: "steal_cancel_lockpick_settle" };
+            cLpW += stepDt(ctx.obs);
+          }
+          return {
+            ok: false,
+            reason: lockpickRes.reason || "unsellable_commercial_lockpick_veto",
+            unsellableCommercialVetoed: Boolean(lockpickRes.unsellableCommercialVetoed),
+            ownRedSuvVetoed: Boolean(lockpickRes.ownRedSuvVetoed),
+            airStealVetoed: true,
+            sawTallBoxyDuringBoard: true,
+            hotwired: false,
+            canceledLockpickUI: true,
+            brokeWindow: false,
+            lockpick: lockpickRes,
+          };
+        }
         if (lockpickRes && lockpickRes.ok && (lockpickRes.reason === "unlocked" || lockpickRes.reason === "already_in_vehicle") && ctx.obs && ctx.obs.s1 === "in_vehicle") {
           inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
         } else {
@@ -904,6 +1000,7 @@
       };
     }
 
+    const sawTallBoxyBoardOut = Boolean(boardTallHintSec >= 0.60 || (lockpickRes && lockpickRes.sawTallBoxyDuringBoard));
     // Phase 5: steal_k3_hotwire (if ctx.flags.k3NeedsHotwire && toggles.hotwireK3)
     const needsK3 = Boolean((ctx.flags && ctx.flags.k3NeedsHotwire) || o.forceHotwire);
     if (needsK3) {
@@ -915,6 +1012,7 @@
         ok: true,
         reason: hwRes && hwRes.bypassed ? "car_stolen_k3_shadow" : "car_stolen",
         seatedByDriveProbe: seatedByDriveProbe,
+        sawTallBoxyDuringBoard: sawTallBoxyBoardOut,
         hotwired: Boolean((hwRes && hwRes.hotwired) || priorHotwired),
         canceledLockpickUI: canceledLockpickUI,
         brokeWindow: brokeWindow,
@@ -927,6 +1025,7 @@
       ok: true,
       reason: "car_stolen",
       seatedByDriveProbe: seatedByDriveProbe,
+      sawTallBoxyDuringBoard: sawTallBoxyBoardOut,
       hotwired: priorHotwired,
       canceledLockpickUI: canceledLockpickUI,
       brokeWindow: brokeWindow,

@@ -2515,6 +2515,8 @@
         // Fast-forward bypass when already inside a vehicle (solving front-hood/top-down (R) hotwire first if engine is off & ring is active!)
         // OR when Causal Vehicle Latch confirms we are seated inside a vehicle (survives dark-overpass s1="on_foot" flickers!)
         let stoleThisCycle = false;
+        let stoleAfterOnFootSec = 0;
+        let stoleSawTallBoxy = false;
         if (hasCredibleVehicleGps(ctx.obs)) {
           causalVehicleLatched = true;
         }
@@ -3685,9 +3687,43 @@
                 yield* runCombatEscapeSprint();
                 break;
               }
+              if (stealRes && (stealRes.unsellableCommercialVetoed || stealRes.ownRedSuvVetoed)) {
+                // v144-pit170 (#1173 E170 c02 Iron Law #1/#2): Immediately reject box truck / forklift / Own Red SUV
+                // and walk briskly away to hunt a real sedan (water-cliff guarded, K6-clean)!
+                if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+                  let vtTri = 0;
+                  while (vtTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                    cycleYielded = true;
+                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
+                    vtTri += stepDt(ctx.obs);
+                  }
+                }
+                let vtWalk = 0;
+                const vtSign = (summary.searchAttempts % 2 === 0) ? 1.0 : -1.0;
+                while (vtWalk < 4.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  cycleYielded = true;
+                  const C_vt = globalThis.__FSM_DRIVING_CORE__;
+                  const geoVt = (C_vt && typeof C_vt.readMinimapGeoShield === "function") ? C_vt.readMinimapGeoShield(ctx.obs) : null;
+                  if (geoVt && (geoVt.cliffActive || geoVt.waterAhead >= 0.15 || (geoVt.waterLeft + geoVt.waterRight) >= 0.70)) {
+                    yield { lx: Number((0.80 * geoVt.safeSign).toFixed(2)), ly: geoVt.waterAhead >= 0.15 ? 0.0 : -0.35, rx: Number((0.40 * geoVt.safeSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+                  } else {
+                    yield { lx: Number((0.45 * vtSign).toFixed(2)), ly: -1.0, rx: Number((0.25 * vtSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+                  }
+                  const vtdt = stepDt(ctx.obs);
+                  vtWalk += vtdt;
+                  onFootNoVehicleSec += vtdt;
+                }
+                causalVehicleLatched = false;
+                globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+                summary.lastCarSpotReason = null;
+                summary.lastNearDoorReason = null;
+                continue;
+              }
               if ((stealRes && stealRes.ok) || ctx.obs.s1 === "menu") {
                 summary.stolen = true;
                 stoleThisCycle = true;
+                stoleAfterOnFootSec = onFootNoVehicleSec;
+                stoleSawTallBoxy = Boolean(stealRes && stealRes.sawTallBoxyDuringBoard);
                 consecutiveStealFails = 0;
                 failedWalkawayCount = 0;
                 suppressFlankingNext = false;
@@ -4170,7 +4206,16 @@
             hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
             (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15)
           );
-          if (alreadyHasRouteNow) {
+          // v144-pit170 (#1173 E170 c02 f=2936): When a BRAND-NEW car was just stolen after walking on foot (`>=4.0s`)
+          // OR showed `egoTallBoxy` during boarding, NEVER let stale leftover `gps=1.00` from the previous car skip
+          // the Pay 'n' Spray Map-Card inspection! Force 1 clean Map-Card audit to enforce Iron Laws #1, #2, and #3!
+          const needFreshCarMapCardAudit = Boolean(
+            stoleThisCycle &&
+            !summary.stolenSedanConfirmed &&
+            !globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ &&
+            (stoleSawTallBoxy || stoleAfterOnFootSec >= 4.0)
+          );
+          if (alreadyHasRouteNow && !needFreshCarMapCardAudit) {
             summary.payNSprayMarked = true;
             summary.payNSpraySkippedAlreadyActive = true;
             causalVehicleLatched = true;
@@ -4181,6 +4226,7 @@
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
               branchIndex: payNSprayBranchIndex,
               allowSeatedCrossModal: stolenCrossModalPreMap,
+              force: needFreshCarMapCardAudit,
             }));
         if (wpRes && wpRes.noVehicleOnFoot) {
           // Pit Stop 97 (#893): Map card confirmed `$ 無載具可出售` (on foot!) -> return straight to sedan search (NO △ exit!).
