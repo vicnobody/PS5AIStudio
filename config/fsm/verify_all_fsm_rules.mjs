@@ -761,6 +761,7 @@ test("steal_and_sell_car: full 4-stage mission (approach -> steal -> >35s moving
         motion: 0.0,
         zDelta: 1.0,
         engineRunning: false,
+        v3LiveOCRSample: ["給點顏色噴漆店 - 索爾頓", "L1 服務", "修理", "出售"],
         mlAct: { lx: 0, ly: 0, r2: 0, l2: 0, buttons: [] },
       });
     } else {
@@ -1479,6 +1480,7 @@ test("opt_a_toggle_shield + steal_and_sell_car: exitOnFootFrames (150) absorbs 3
       s1,
       motion: s1 === "in_vehicle" ? 4.5 : 0.2,
       engineRunning: s1 === "in_vehicle",
+      v3LiveOCRSample: s1 === "menu" ? ["給點顏色噴漆店 - 索爾頓", "L1 服務", "修理", "出售"] : [],
       mlAct: { lx: 0, ly: 0, r2: s1 === "in_vehicle" ? 0.6 : 0, l2: 0, buttons: [] },
     }));
     assert.equal(step.stop, false);
@@ -1707,6 +1709,7 @@ test("Trial #5 fix: NPC pullout during Stage 3 re-enters Stage 1 -> steals 2nd c
       s1: stage === "sold" ? "on_foot" : stage,
       motion: stage === "in_vehicle" ? 3.5 : 0.3,
       engineRunning: stage === "in_vehicle",
+      v3LiveOCRSample: stage === "menu" ? ["給點顏色噴漆店 - 索爾頓", "L1 服務", "修理", "出售"] : [],
       mlAct: { lx: 0, ly: stage === "on_foot" ? -0.6 : 0, r2: stage === "in_vehicle" ? 0.6 : 0, l2: 0, buttons: [] },
     });
     const step = host.tick(obs);
@@ -3429,6 +3432,7 @@ test("main_loop: outer loop wraps steal_and_sell_car across multiple rounds (inc
       s1: stage,
       motion: stage === "in_vehicle" ? 3.5 : 0.5,
       engineRunning: stage === "in_vehicle",
+      v3LiveOCRSample: stage === "menu" ? ["給點顏色噴漆店 - 索爾頓", "L1 服務", "修理", "出售"] : [],
       mlAct: { lx: 0, ly: stage === "on_foot" ? -0.6 : 0, r2: stage === "in_vehicle" ? 0.6 : 0, l2: 0, buttons: [] },
     });
     const step = host.tick(obs);
@@ -5224,6 +5228,7 @@ test("Gap B + C: Pay 'n' Spray garage arrival (cutscene settle -> sell_car_menu 
       gpsDetected: gps,
       minimapGpsConf: gps ? 0.85 : 0.0,
       motion: s1 === "in_vehicle" ? 3.5 : 0.08,
+      v3LiveOCRSample: s1 === "menu" ? ["給點顏色噴漆店 - 索爾頓", "L1 服務", "修理", "出售"] : [],
       upperHoodLCR: s1 === "indoors" ? [0.40, 0.35, 0.42] : [0.85, 0.85, 0.85],
     }));
     assert.equal(step.stop, false);
@@ -6433,7 +6438,13 @@ test("User Shop Cooldown Insight (#494): main_loop rotates payNSprayBranchIndex 
     const inSell = (phaseTicks >= 4 && phaseTicks <= 8) || (phaseTicks >= 24 && phaseTicks <= 28);
     const soldFoot = (phaseTicks >= 9 && phaseTicks <= 15) || (phaseTicks >= 29);
     const s1Now = inSell ? "menu" : (soldFoot ? "on_foot" : "in_vehicle");
-    const step = hostLoop.tick(makeObs({ dt: 0.10, s1: s1Now, engineRunning: s1Now === "in_vehicle", motion: 3.0 }));
+    const step = hostLoop.tick(makeObs({
+      dt: 0.10,
+      s1: s1Now,
+      engineRunning: s1Now === "in_vehicle",
+      motion: 3.0,
+      v3LiveOCRSample: s1Now === "menu" ? ["給點顏色噴漆店 - 索爾頓", "L1 服務", "修理", "出售"] : [],
+    }));
     if (step.done) { loopRes = step.result; break; }
   }
   assert.ok(loopRes && loopRes.ok && loopRes.salesCount === 2, `expected 2 verified sales, got ${JSON.stringify(loopRes)}`);
@@ -11960,7 +11971,7 @@ test("Pit Stop 88 (v89-pit88 — 1/2 Pay 'n' Spray Shop-Overlay & Vehicle-Reject
       egoSpeed: i < 5 ? 0.15 : 0.0,
       minimapDiff: i < 5 ? 3.5 : 0.0,
       minimapGpsConf: i < 5 ? 0.8 : 0.0,
-      v3LiveOCRSample: inShopPhase ? "修復載具 出售載具 $490" : "",
+      v3LiveOCRSample: inShopPhase ? "給點顏色噴漆店 L1 服務 修理 出售 $490" : "",
       upperHoodLCR: [0.75, 0.78, 0.75],
       corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.80, 0.78, 0.75, 0.72],
       corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -12089,7 +12100,7 @@ test("Pit Stop 89 (v90-pit89 — 2/2 Suppress Map Re-Open Within 18s of <48ft Ar
   hostCut.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuDownSteps: 1, sellMenuTimeoutSec: 12.0 });
   let cutRes = null;
   for (let i = 0; i < 60; i++) {
-    const ocrLine = i < 12 ? ["修復載具", "出售載具 $850"] : (i < 22 ? ["確認出售"] : []);
+    const ocrLine = i < 12 ? ["給點顏色噴漆店", "L1 服務", "修理", "出售 $850"] : (i < 22 ? ["要以$850 出售嗎？", "此操作無法復原。"] : []);
     const s1Now = i >= 36 ? "on_foot" : "in_vehicle"; // stays 'in_vehicle' for 1.4s post-confirm cutscene!
     const step = hostCut.tick(makeObs({
       dt: 0.10, s1: s1Now, minimapGpsConf: 0.0, v3LiveOCRSample: ocrLine,
@@ -22930,6 +22941,194 @@ test("Pit Stop 204 (#1455 v174-e204-gwagon-bridge-cure — 3/3 Under-Bridge Mini
   assert.ok(bridgeBreakoutTicks >= 50, `E204 c17 under-bridge trap MUST trigger sustained pos:swim_to_shore_under_bridge breakout after 8.0s, got ${bridgeBreakoutTicks}`);
   assert.equal(firstBreakoutSigns.size, 1, "each 12s under-bridge breakout cycle must hold 1 committed lateral direction without oscillating");
   assert.ok(clearedBackToShoreTicks >= 15, `clearing bridge deck (waterAhead=0.45) MUST immediately resume normal shore stroke, got ${clearedBackToShoreTicks}`);
+});
+
+test("Pit Stop 206 (#1466/#1468 v175-map-rail-and-tooltip-cure — 1/3 Metal stride=2 Rail Lookahead 0.65 + sawAnyRailHi Blind-Expand Abort + 武裝國度 Wrong-Drawer Abort): (a) E205 Metal stride=2 Slot 5 UNS=0.651 locks cleanly via convergedOnLockedY, (b) visible railHi with no lock aborts aborted_rail_not_locked_wrong_category with 0 expand_cat, (c) 武裝國度 drawer presses dpad_left & aborts aborted_wrong_map_category_drawer!", () => {
+  // (a) E205 c04/c06 Metal stride=2 Slot 5 lookahead (UNS=0.651 vs #2 slot 0.640 < 0.65; atlas_rail_cursor_hi_v2=0.90 on cursor):
+  const slotYs = [0.12915, 0.18335, 0.23335, 0.28335, 0.3375, 0.39165, 0.44165, 0.49165, 0.54585];
+  let cursorSlot = 0;
+  let expandedVehicles = false;
+  const hMetal = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: (roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      const cy = Array.isArray(roi) && roi.length >= 4 ? (roi[1] + roi[3]) * 0.5 : 0;
+      if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+      if (id.indexOf("atlas_rail_cursor_hi") === 0) {
+        return Math.abs(cy - slotYs[cursorSlot]) < 0.022 ? 0.90 : 0.10;
+      }
+      if (id.indexOf("map_cat_vehicles") === 0 && sig && sig.polarity === "unselected") {
+        // Slot 5 (index 5, cy=0.39165) scores 0.651 under Metal stride=2 when unselected;
+        // non-target Slot 2 scores 0.640 (< 0.65)!
+        if (Math.abs(cy - slotYs[5]) < 0.022) return cursorSlot === 5 ? 0.35 : 0.651;
+        if (Math.abs(cy - slotYs[2]) < 0.022) return 0.640;
+        return 0.42;
+      }
+      if (id.indexOf("map_cat_vehicles") === 0) {
+        // Raw active score stays muted (0.553) under Metal stride=2!
+        return Math.abs(cy - slotYs[5]) < 0.022 && cursorSlot === 5 ? 0.553 : 0.52;
+      }
+      if (id.indexOf("map_sub_paynspray") === 0 && expandedVehicles) {
+        return Math.abs(cy - 0.19) < 0.04 ? 0.90 : 0.12;
+      }
+      if (id.indexOf("map_cat_vehicles_header") === 0 && expandedVehicles) return 0.86;
+      return 0.08;
+    },
+  });
+  hMetal.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.08, maxTotalSec: 12.0 });
+  let prevDownM = false;
+  let prevRightM = false;
+  let resMetal = null;
+  for (let i = 0; i < 200; i++) {
+    const r = hMetal.tick(makeObs({
+      dt: 0.10,
+      s1: "map",
+      v3LiveOCRSample: expandedVehicles ? ["載具", "改裝商店", "給點顏色噴漆店", "加油站", "2/12", "給點顏色噴漆店 - 索爾頓", "出售價值", "註冊費"] : ["重新置5", "關閉選單"],
+    }));
+    if (r.done) { resMetal = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((r.action && r.action.buttons) || []);
+    const isDown = btns.includes("dpad_down");
+    const isRight = btns.includes("dpad_right");
+    if (isDown && !prevDownM && !expandedVehicles && cursorSlot < 8) cursorSlot++;
+    if (isRight && !prevRightM && r.action.tag === "pos:menu_atlas_expand_cat") expandedVehicles = true;
+    prevDownM = isDown;
+    prevRightM = isRight;
+  }
+  assert.ok(resMetal && resMetal.ok === true, `Metal stride=2 Slot 5 UNS=0.651 MUST lock via convergedOnLockedY & succeed, got ${JSON.stringify(resMetal)}`);
+  assert.equal(cursorSlot, 5, `cursor MUST lock exactly on Slot 5 (idx 5), got idx=${cursorSlot}`);
+
+  // (b) sawAnyRailHi blind-expand guard: atlas_rail_cursor_hi_v2 visible on cursor, but UNS stays 0.50 (< 0.65) -> MUST abort without expand_cat!
+  let curSlotB = 0;
+  let sawExpandCatB = false;
+  const hNoLock = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: (roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      const cy = Array.isArray(roi) && roi.length >= 4 ? (roi[1] + roi[3]) * 0.5 : 0;
+      if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+      if (id.indexOf("atlas_rail_cursor_hi") === 0) return Math.abs(cy - slotYs[curSlotB]) < 0.022 ? 0.90 : 0.10;
+      if (id.indexOf("map_cat_vehicles") === 0) return 0.50;
+      return 0.08;
+    },
+  });
+  hNoLock.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.08, maxTotalSec: 12.0 });
+  let prevDownB = false;
+  let resNoLock = null;
+  for (let i = 0; i < 200; i++) {
+    const r = hNoLock.tick(makeObs({ dt: 0.10, s1: "map", v3LiveOCRSample: ["關閉選單"] }));
+    if (r.done) { resNoLock = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((r.action && r.action.buttons) || []);
+    if (r.action && r.action.tag === "pos:menu_atlas_expand_cat") sawExpandCatB = true;
+    const isDown = btns.includes("dpad_down");
+    if (isDown && !prevDownB && curSlotB < 8) curSlotB++;
+    prevDownB = isDown;
+  }
+  assert.equal(sawExpandCatB, false, "visible railHi without lock MUST NEVER blindly press dpad_right expand_cat!");
+  assert.ok(resNoLock && resNoLock.ok === false && resNoLock.reason === "aborted_rail_not_locked_wrong_category", `expected aborted_rail_not_locked_wrong_category, got ${JSON.stringify(resNoLock)}`);
+  assert.ok(Array.isArray(resNoLock.trace) && resNoLock.trace.some((t) => String(t).includes(":railHiSeen")), `expected :railHiSeen abort trace proving sawAnyRailHi fired, got ${JSON.stringify(resNoLock.trace)}`);
+
+  // (c) E205 c06 武裝國度 wrong-drawer OCR -> presses dpad_left & aborts aborted_wrong_map_category_drawer!
+  const hAmmu = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+      if (id.indexOf("map_cat_vehicles") === 0 && sig && sig.polarity === "active") return 0.90;
+      return 0.08;
+    },
+  });
+  hAmmu.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.08, maxTotalSec: 10.0 });
+  let sawDpadLeftAmmu = false;
+  let resAmmu = null;
+  for (let i = 0; i < 120; i++) {
+    const r = hAmmu.tick(makeObs({
+      dt: 0.10,
+      s1: "map",
+      v3LiveOCRSample: ["重新置5", "武裝國度", "习全部", "日常", "高級"],
+    }));
+    if (r.done) { resAmmu = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (Array.from((r.action && r.action.buttons) || []).includes("dpad_left")) sawDpadLeftAmmu = true;
+  }
+  assert.equal(sawDpadLeftAmmu, true, "武裝國度 wrong drawer MUST tap dpad_left to collapse!");
+  assert.ok(resAmmu && resAmmu.ok === false && resAmmu.reason === "aborted_wrong_map_category_drawer", `expected aborted_wrong_map_category_drawer, got ${JSON.stringify(resAmmu)}`);
+});
+
+test("Pit Stop 206 (#1465/#1466/#1468 v175-map-rail-and-tooltip-cure — 2/3 E205 c17 Post-Busted Tutorial Tooltip Hard-Reject & Zero False car_sold): (a) detectPayNSprayShopOcr returns empty on exact E205 c17 tooltip OCR variants, (b) steal_and_sell_car through exact E205 c17 s1=menu->on_foot+1f-menu-flicker tooltip emits 0 sell_menu_nav/confirm and NEVER returns car_sold!", () => {
+  const hCore = createHost({ matcher: () => 0.0 });
+  const C = hCore.sandbox.__FSM_DRIVING_CORE__;
+  const tipVariants = [
+    ["提示：在給點顏色噴漆", "店日 登記載具會移除它的", "追蹤器。"],
+    ["提示：在給點顏色噴漆", "店：", "登記載具曾移除它的", "追蹤器。"],
+    ["Tip: registering at Pay 'n' Spray removes its tracker."],
+  ];
+  for (const ocr of tipVariants) {
+    const info = C.detectPayNSprayShopOcr({ v3LiveOCRSample: ocr });
+    assert.equal(info.shopOpen, false, `tutorial tip ${JSON.stringify(ocr)} MUST return shopOpen=false`);
+    assert.equal(info.strongShopMenu, false, `tutorial tip ${JSON.stringify(ocr)} MUST return strongShopMenu=false`);
+    assert.equal(info.sellVisible, false, `tutorial tip ${JSON.stringify(ocr)} MUST return sellVisible=false`);
+  }
+
+  // (b) Full steal_and_sell_car simulation of E205 c17 (post-busted on_foot -> menu fade -> 1f menu flicker + tooltip):
+  const hC17 = createHost({ matcher: () => 0.0 });
+  hC17.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false });
+  let sellNavOrConfirmTicks = 0;
+  let resC17 = null;
+  for (let i = 0; i < 90; i++) {
+    // f=0..11: post-busted fade classified as menu (triggers accidentalPauseBeforeDrive)
+    // f=12..14: on_foot, f=15: 1-frame menu flicker WITH exact E205 c17 tutorial tooltip, f=16..55: on_foot WITH tooltip, f=56+: clear
+    const curS1 = (i < 12 || i === 15) ? "menu" : "on_foot";
+    const curOcr = (i >= 15 && i <= 55) ? tipVariants[i % 2] : [];
+    const r = hC17.tick(makeObs({ dt: 0.10, s1: curS1, minimapGpsConf: 0.0, v3LiveOCRSample: curOcr }));
+    if (r.done) { resC17 = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.equal(r.action.r2 > 0 && r.action.l2 > 0, false);
+    if (r.action.tag === "pos:sell_menu_nav" || r.action.tag === "pos:sell_menu_confirm") {
+      sellNavOrConfirmTicks++;
+    }
+  }
+  assert.equal(sellNavOrConfirmTicks, 0, `post-busted tooltip MUST NEVER trigger sell_menu_nav/confirm, got ${sellNavOrConfirmTicks}`);
+  if (resC17) {
+    assert.notEqual(resC17.reason, "car_sold", `post-busted tooltip MUST NEVER return car_sold, got ${JSON.stringify(resC17)}`);
+    assert.ok(!(resC17.summary && resC17.summary.sold), `summary.sold MUST stay false on tutorial tooltip, got ${JSON.stringify(resC17)}`);
+  }
+});
+
+test("Pit Stop 206 (#1465/#1466/#1468 v175-map-rail-and-tooltip-cure — 3/3 sell_car_menu On-Foot Reject & Uncorroborated car_sold Lock): (a) direct sell_car_menu on s1=on_foot without strongShopMenu aborts tick-0 with 0 presses, (b) OCR-empty s1=menu->on_foot after confirms NEVER returns car_sold, (c) genuine Pay 'n' Spray strongShopMenu/confirmModal STILL confirms car_sold!", () => {
+  // (a) Direct sell_car_menu on s1="on_foot" with weak shopOpen ("噴漆") -> tick-0 abort!
+  const hFoot = createHost({ matcher: () => 0.0 });
+  hFoot.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuDownSteps: 3, sellMenuTimeoutSec: 8.0 });
+  const r0 = hFoot.tick(makeObs({ dt: 0.10, s1: "on_foot", minimapGpsConf: 0.0, v3LiveOCRSample: ["噴漆"] }));
+  assert.equal(r0.done, true, "sell_car_menu on s1=on_foot without strongShopMenu MUST abort on tick 0");
+  assert.equal(r0.result.sold, false);
+  assert.equal(r0.result.reason, "aborted_on_foot_without_strong_shop");
+
+  // (b) Direct sell_car_menu on OCR-empty s1="menu" -> confirms -> s1="on_foot" -> MUST NOT return car_sold!
+  const hEmpty = createHost({ matcher: () => 0.0 });
+  hEmpty.start("sell_car_menu", { sellMenuDownSteps: 0, sellMenuTimeoutSec: 8.0 });
+  let resEmpty = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hEmpty.tick(makeObs({ dt: 0.10, s1: i < 12 ? "menu" : "on_foot", minimapGpsConf: 0.0, v3LiveOCRSample: [] }));
+    if (r.done) { resEmpty = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resEmpty && resEmpty.sold === false && resEmpty.ok === false, `OCR-empty menu->on_foot MUST NOT verify sold, got ${JSON.stringify(resEmpty)}`);
+  assert.equal(resEmpty.reason, "menu_exited_uncorroborated_no_shop_ocr", `expected menu_exited_uncorroborated_no_shop_ocr, got ${JSON.stringify(resEmpty)}`);
+
+  // (c) Genuine Pay 'n' Spray strongShopMenu -> confirmModal -> on_foot STILL returns car_sold!
+  const hReal = createHost({ matcher: () => 0.0 });
+  hReal.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuDownSteps: 0, sellMenuTimeoutSec: 10.0 });
+  let resReal = null;
+  for (let i = 0; i < 60; i++) {
+    const ocrR = i < 6 ? ["給點顏色噴漆店 - 索爾頓", "L1 服務", "修理", "出售", "出售載具賺錢"] : (i < 16 ? ["要以$3,340 出售嗎？", "此操作無法復原。"] : []);
+    const s1R = i < 16 ? "menu" : "on_foot";
+    const r = hReal.tick(makeObs({ dt: 0.10, s1: s1R, minimapGpsConf: 0.0, v3LiveOCRSample: ocrR }));
+    if (r.done) { resReal = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resReal && resReal.ok === true && resReal.sold === true && resReal.reason === "car_sold", `genuine Pay 'n' Spray MUST confirm car_sold cleanly, got ${JSON.stringify(resReal)}`);
 });
 
 // ---------------------------------------------------------------------------

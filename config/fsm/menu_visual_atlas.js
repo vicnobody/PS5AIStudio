@@ -1023,7 +1023,7 @@
         cmpW.indexOf("充電站") >= 0
       );
       if (hasVehicleShopTokW) return false;
-      return /(?:搶劫|蘭迪的願望清單|願望清單|房地產|資產|敵對|阿鄧的搶劫|與亞斯馬尼交談|替摩西竊取載具|銀行差事|非法行動)/.test(cmpW);
+      return /(?:搶劫|蘭迪的願望清單|願望清單|房地產|資產|敵對|武裝國度|阿鄧的搶劫|與亞斯馬尼交談|替摩西竊取載具|銀行差事|非法行動)/.test(cmpW);
     }
 
     if (isInGameplayOutsideMapAtlas(ctx.obs, vis)) {
@@ -1077,6 +1077,7 @@
       let lockedPeakUns = 0;
       let lockedBaseAct = 0;
       let railLocked = false;
+      let sawAnyRailHi = false;
       let prevHiY = -1;
       let sweepDir = "dpad_down";
 
@@ -1099,13 +1100,14 @@
           };
         }
         const railHi = detectCursorHighlight(ctx, "map_category");
+        if (railHi.valid) sawAnyRailHi = true;
         const cScan = scanMenuAtlasSlots(ctx, catEntry, { cursorHighlight: railHi });
 
         // Arrival check 1: active dark-on-white rail icon signature locked at cursor!
-        // Arrival check 2: cursor stepped onto the exact Y coordinate where unselected white-on-dark icon was spotted (>0.78)!
-        // Arrival check 3 (v172-atlas-polarity-cure #1404/#1405 E201 c02/c03):
+        // Arrival check 2: cursor stepped onto the exact Y coordinate where unselected white-on-dark icon was spotted (>=0.65)!
+        // Arrival check 3 (v172-atlas-polarity-cure #1404/#1405 E201 c02/c03 + v175 #1466/#1468):
         // On muted dark-gray rail highlights where RAIL_CURSOR_HI_SIG misses (`railHi.valid=false`) AND activeScore
-        // lands ~0.585 (< 0.80 threshold), the previously spotted unselected icon at `lockedRailSlot` (`UNS >= 0.70`)
+        // lands ~0.585 (< 0.80 threshold), the previously spotted unselected icon at `lockedRailSlot` (`UNS >= 0.65`)
         // undergoes a sharp polarity flip (`UNS <= lockedPeakUns - 0.16 && ACT >= 0.48 && (ACT >= lockedBaseAct + 0.10 || ACT >= 0.55)`)!
         const convergedOnLockedY = lockedRailY > 0 && railHi.valid && Math.abs(railHi.y - lockedRailY) <= 0.028;
         const lockedSlotData = (lockedRailSlot >= 0 && Array.isArray(cScan.slotScores) && cScan.slotScores[lockedRailSlot])
@@ -1113,7 +1115,7 @@
           : null;
         const polarityFlippedOnLockedSlot = Boolean(
           lockedSlotData &&
-          lockedPeakUns >= 0.70 &&
+          lockedPeakUns >= 0.65 &&
           (!railHi.valid || (lockedRailY > 0 && Math.abs(railHi.y - lockedRailY) <= 0.036)) &&
           lockedSlotData.unselectedScore <= lockedPeakUns - 0.16 &&
           lockedSlotData.activeScore >= 0.48 &&
@@ -1128,7 +1130,9 @@
           break;
         }
 
-        if (cScan.unselectedScore >= 0.70 && cScan.unselectedSlot >= 0) {
+        // v175 (#1466/#1468): gently lower unselected lookahead `0.70 -> 0.65` (above non-target 0.640..0.645,
+        // captures E205 Metal stride=2 Slot 5 0.651..0.665 while keeping strong margin once Swift Metal restores 0.903!).
+        if (cScan.unselectedScore >= 0.65 && cScan.unselectedSlot >= 0) {
           const candY = roiCenterY(catEntry.candidateSlotRois[cScan.unselectedSlot]);
           // Only trust unselected lookahead when it is NOT sitting on the currently highlighted white box!
           if (!railHi.valid || Math.abs(candY - railHi.y) > 0.026) {
@@ -1186,11 +1190,12 @@
         };
       }
 
-      // v172-atlas-polarity-cure (#1404/#1405): If we DID spot the category on the rail (`lockedRailSlot >= 0`)
-      // yet wrapped/timed out WITHOUT locking it (`!railLocked`), NEVER blindly press `dpad_right` into a wrong drawer!
-      // (Note: when `lockedRailSlot === -1` e.g. free-cursor mode, we still fall through so Stage 3's free-cursor detector fires cleanly!)
-      if (!railLocked && lockedRailSlot >= 0) {
-        trace.push("abort_rail_not_locked_wrong_category:" + catEntry.id + "@seenSlot" + lockedRailSlot);
+      // v172-atlas-polarity-cure (#1404/#1405) + v175-map-rail-and-tooltip-cure (#1466/#1468 E205 0/10 blind-expand cure):
+      // If the Category Rail WAS visible (`sawAnyRailHi`) OR we spotted the target category (`lockedRailSlot >= 0`),
+      // yet wrapped/timed out WITHOUT locking it (`!railLocked`), NEVER blindly press `dpad_right` into a wrong drawer
+      // (`搶劫` / `武裝國度`)! Preserve free-cursor Stage-3 fallthrough ONLY when `!sawAnyRailHi && lockedRailSlot === -1`!
+      if (!railLocked && (lockedRailSlot >= 0 || sawAnyRailHi)) {
+        trace.push("abort_rail_not_locked_wrong_category:" + catEntry.id + "@seenSlot" + lockedRailSlot + (sawAnyRailHi ? ":railHiSeen" : ""));
         if (exitAfter) {
           yield* tapBtn(["options"], "exit_rail_miss");
           yield* waitNeutral(0.65, "exit_rail_miss_settle");

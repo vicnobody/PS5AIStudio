@@ -2720,6 +2720,19 @@
     if (payoutToast) {
       return Object.assign({}, empty, { payoutToast: true, text: raw });
     }
+    // v175-map-rail-and-tooltip-cure (#1465/#1466/#1468 E205 c17 post-busted tooltip false car_sold):
+    // GTA VI displays post-busted / on-foot tutorial tips such as:
+    //   `提示：在給點顏色噴漆店 登記載具會移除它的追蹤器。` (or OCR glitch `登記載具曾移除它的`).
+    // Previously bare `噴漆` matched `shopOpen=true`, hijacking `sell_car_menu` on foot into bogus `car_sold`!
+    // Hard-reject tutorial tooltips immediately -> return `empty`!
+    const isTutorialTip = Boolean(
+      /提示[:：]|移除它的|追蹤器|登記載具[會曾]/.test(compact) ||
+      low.indexOf("tip:") >= 0 ||
+      low.indexOf("removes its tracker") >= 0
+    );
+    if (isTutorialTip) {
+      return empty;
+    }
     // v107-sell-menu-calibrated (#936 real Pay 'n' Spray interior OCR):
     // Title: `給點顏色噴漆店 - 索爾頓` | Tabs: `L1 服務` | `存放的載具 R1` | Rows: `修理` / `重新噴漆` / `登記` / `出售`
     const hasShopBrandAndService = Boolean(

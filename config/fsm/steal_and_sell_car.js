@@ -161,17 +161,22 @@
     function readShopOcrSell(obs) {
       if (C_sell && typeof C_sell.detectPayNSprayShopOcr === "function") {
         const res = C_sell.detectPayNSprayShopOcr(obs);
+        if (res && res.strongShopMenu) sawStrongShopMenu = true;
         if (res && res.payoutToast) sawPayoutToast = true;
         if (res && res.sellConfirmModal) sawConfirmModal = true;
         return res;
       }
       return { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
     }
+    function isStrongShopSell(obs) {
+      const r = readShopOcrSell(obs);
+      return Boolean(r && (r.strongShopMenu || r.sellConfirmModal));
+    }
     function isSellMenuOpenNow() {
       if (!ctx.obs) return false;
       const ocrNow = readShopOcrSell(ctx.obs);
       if (ocrNow && ocrNow.payoutToast) return false;
-      if (ocrNow && ocrNow.strongShopMenu) {
+      if (ocrNow && (ocrNow.strongShopMenu || ocrNow.sellConfirmModal)) {
         sawStrongShopMenu = true;
         return true;
       }
@@ -181,21 +186,22 @@
         }
         return true;
       }
-      if (allowShopOverlay && ocrNow && ocrNow.shopOpen) return true;
+      // v175 (#1468): NEVER keep sell_car_menu alive on weak `shopOpen` while `s1 === "on_foot"`!
+      if (allowShopOverlay && ctx.obs.s1 !== "on_foot" && ocrNow && ocrNow.shopOpen) return true;
       return false;
     }
 
     function* exitAccidentalPauseMenu() {
       let escSec = 0;
       while (escSec < 5.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
-        // v107-sell-menu-calibrated (#936 Bug #4): if dismissing Pause/Settings revealed the Pay 'n' Spray shop underneath,
-        // BREAK IMMEDIATELY and continue into `dpad_down x 3 -> cross -> cross` instead of aborting or closing the shop!
-        if (readShopOcrSell(ctx.obs).shopOpen) {
+        // v107-sell-menu-calibrated (#936 Bug #4) + v175 (#1468): only reveal shop under Pause on genuine
+        // `strongShopMenu || sellConfirmModal` (NEVER on weak tooltip/toast OCR!).
+        if (isStrongShopSell(ctx.obs)) {
           return { revealedShop: true };
         }
         let t = 0;
         while (t < pulseSec && escSec < 5.0) {
-          if (readShopOcrSell(ctx.obs).shopOpen) {
+          if (isStrongShopSell(ctx.obs)) {
             return { revealedShop: true };
           }
           yield { buttons: ["circle"], stage: "sell_car_menu", tag: "pos:sell_menu_exit_pause" };
@@ -205,7 +211,7 @@
         }
         t = 0;
         while (t < settleSec && escSec < 5.0) {
-          if (readShopOcrSell(ctx.obs).shopOpen) {
+          if (isStrongShopSell(ctx.obs)) {
             return { revealedShop: true };
           }
           yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
@@ -213,11 +219,11 @@
           t += dt;
           escSec += dt;
         }
-        if (readShopOcrSell(ctx.obs).shopOpen) {
+        if (isStrongShopSell(ctx.obs)) {
           return { revealedShop: true };
         }
       }
-      if (readShopOcrSell(ctx.obs).shopOpen) {
+      if (isStrongShopSell(ctx.obs)) {
         return { revealedShop: true };
       }
       return {
@@ -271,11 +277,27 @@
     // v132-pit157 (#1107 E156 c03 116s false s1="menu" loop fix):
     // If VisionV31 misclassified a dark live driving interior as `s1 === "menu"` far from Pay 'n' Spray,
     // abort IMMEDIATELY on tick 0 with 0 circle presses and 0 `sell_menu_wait` so driving resumes!
-    if (C_sell && typeof C_sell.isFalseMenuInLiveDriving === "function" && C_sell.isFalseMenuInLiveDriving(ctx.obs, readShopOcrSell(ctx.obs))) {
+    const entryShopOcrSell = readShopOcrSell(ctx.obs);
+    if (C_sell && typeof C_sell.isFalseMenuInLiveDriving === "function" && C_sell.isFalseMenuInLiveDriving(ctx.obs, entryShopOcrSell)) {
       return {
         ok: false,
         reason: "false_menu_live_driving_aborted",
         falseMenuLiveDriving: true,
+        sold: false,
+        confirms: 0,
+        elapsed: elapsed,
+      };
+    }
+    // v175-map-rail-and-tooltip-cure (#1465/#1466/#1468 E205 c17 post-busted false car_sold cure):
+    // NEVER execute `sell_car_menu` while `s1 === "on_foot"` without genuine `strongShopMenu || sellConfirmModal || payoutToast`!
+    if (
+      ctx.obs &&
+      ctx.obs.s1 === "on_foot" &&
+      !(entryShopOcrSell && (entryShopOcrSell.strongShopMenu || entryShopOcrSell.sellConfirmModal || entryShopOcrSell.payoutToast))
+    ) {
+      return {
+        ok: false,
+        reason: "aborted_on_foot_without_strong_shop",
         sold: false,
         confirms: 0,
         elapsed: elapsed,
@@ -504,9 +526,15 @@
     const exitedMenu = !isSellMenuOpenNow();
     const gpsStillSeated = Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.45;
     const pauseVisible = isPauseOrMapUiVisible(ctx);
+    // v175-map-rail-and-tooltip-cure (#1465/#1466/#1468 E205 c17 false car_sold cure):
+    // NEVER return `sellReason = "car_sold"` (or `sold: true`) without genuine Pay 'n' Spray corroboration
+    // (`sawStrongShopMenu || sawConfirmModal || sawPayoutToast`)! Prevents post-busted tooltips, Pause flickers,
+    // or OCR-empty dark screens from ever emitting a false `car_sold`!
+    const sawVerifiedShopEvidence = Boolean(sawStrongShopMenu || sawConfirmModal || sawPayoutToast);
     const verifiedSold =
       (sawPayoutToast && !pauseVisible) ||
-      (confirms >= 1 &&
+      (sawVerifiedShopEvidence &&
+        confirms >= 1 &&
         ctx.obs.s1 === "on_foot" &&
         !gpsStillSeated &&
         !pauseVisible);
@@ -518,12 +546,14 @@
         sellReason = "menu_flicker_aborted";
       } else if (gpsStillSeated) {
         sellReason = "menu_exited_still_in_vehicle_gps";
+      } else if (!sawVerifiedShopEvidence) {
+        sellReason = "menu_exited_uncorroborated_no_shop_ocr";
       } else {
         sellReason = "menu_exited";
       }
     }
     return {
-      ok: verifiedSold || (exitedMenu && confirms >= 1 && !gpsStillSeated && !pauseVisible),
+      ok: verifiedSold || (sawVerifiedShopEvidence && exitedMenu && confirms >= 1 && !gpsStillSeated && !pauseVisible),
       reason: sellReason,
       sold: verifiedSold,
       payoutToast: sawPayoutToast,
@@ -2686,7 +2716,20 @@
       const topShopOcr = (C_topShop && typeof C_topShop.detectPayNSprayShopOcr === "function")
         ? C_topShop.detectPayNSprayShopOcr(ctx.obs)
         : null;
-      if (!globalShadow && topShopOcr && (topShopOcr.strongShopMenu || (ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") && topShopOcr.shopOpen))) {
+      // v175-map-rail-and-tooltip-cure (#1465/#1466/#1468): NEVER enter `sell_car_menu` on `s1 === "on_foot"`
+      // without `strongShopMenu || sellConfirmModal`, and require sell-corroborated prior vehicle/drive context
+      // before weak `shopOpen` on `s1 === "map" | "menu"` can enter `sell_car_menu`!
+      const topHasStrongShop = Boolean(topShopOcr && (topShopOcr.strongShopMenu || topShopOcr.sellConfirmModal));
+      const topHasWeakMenuShop = Boolean(
+        topShopOcr &&
+        topShopOcr.shopOpen &&
+        topShopOcr.sellVisible &&
+        ctx.obs &&
+        ctx.obs.s1 !== "on_foot" &&
+        (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") &&
+        (summary.driveSlices > 0 || causalVehicleLatched || summary.alreadyInVehicle || summary.stolen)
+      );
+      if (!globalShadow && (topHasStrongShop || topHasWeakMenuShop)) {
         cycleYielded = true;
         const sellTopRes = yield* safeCall(ctx,
           "sell_car_menu",
@@ -6099,18 +6142,24 @@
               !summary.alreadyInVehicle &&
               !summary.stolen)
           );
+        const isStrongShopS4 = (obs) => {
+          const r = readShopS4(obs);
+          return Boolean(r && (r.strongShopMenu || r.sellConfirmModal));
+        };
         let revealedShopUnderPause = false;
         if (accidentalPauseBeforeDrive) {
           let escElapsed = 0;
           while (escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
-            if (readShopS4(ctx.obs).shopOpen) {
+            // v175 (#1468 E205 c17 exact path): inside `accidentalPauseBeforeDrive` (driveSlices===0),
+            // ONLY reveal shop on genuine `strongShopMenu || sellConfirmModal` (NEVER weak `shopOpen` toast!).
+            if (isStrongShopS4(ctx.obs)) {
               revealedShopUnderPause = true;
               allowOverlaySell = true;
               break;
             }
             let t = 0;
             while (t < 0.22 && escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
-              if (readShopS4(ctx.obs).shopOpen) {
+              if (isStrongShopS4(ctx.obs)) {
                 revealedShopUnderPause = true;
                 allowOverlaySell = true;
                 break;
@@ -6124,7 +6173,7 @@
             if (revealedShopUnderPause) break;
             t = 0;
             while (t < 0.65 && escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
-              if (readShopS4(ctx.obs).shopOpen) {
+              if (isStrongShopS4(ctx.obs)) {
                 revealedShopUnderPause = true;
                 allowOverlaySell = true;
                 break;
@@ -6135,7 +6184,7 @@
               t += dt;
               escElapsed += dt;
             }
-            if (revealedShopUnderPause || readShopS4(ctx.obs).shopOpen) {
+            if (revealedShopUnderPause || isStrongShopS4(ctx.obs)) {
               revealedShopUnderPause = true;
               allowOverlaySell = true;
               break;
