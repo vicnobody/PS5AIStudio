@@ -2060,7 +2060,7 @@
    * while strictly ignoring Pause/Map/Save text (`儲存遊戲`/`載入遊戲`/`移除目的地`/`繼續遊戲`)!
    */
   function detectPayNSprayShopOcr(obs) {
-    const empty = { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, payoutToast: false, text: "" };
+    const empty = { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
     if (!obs || typeof obs !== "object") return empty;
     const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
     const parts = [];
@@ -2142,7 +2142,20 @@
       low.indexOf("cops") >= 0 ||
       low.indexOf("pursuit") >= 0
     );
-    const explicitRejection = !policeBlocked && Boolean(
+    // v128-pit150 (#1076 E149 c04 48s Sell Confirmation Modal Cure!):
+    // GTA VI's 2nd-step Pay 'n' Spray confirmation modal literally reads:
+    //   `要以$3,340 出售嗎？ | 此操作無法復原。 | 是 | 否◎`
+    // Previously `compact.indexOf("無法") >= 0` matched `"此操作無法復原。"` and falsely returned `rejected=true, shopOpen=false`,
+    // forcing `sell_car_menu` to abort after 1 press and waste 42s! Detect `sellConfirmModal` FIRST & exempt it from `rejected`!
+    const sellConfirmModal = !policeBlocked && Boolean(
+      compact.indexOf("此操作無法復原") >= 0 ||
+      compact.indexOf("操作無法復原") >= 0 ||
+      /要以.{0,18}出售嗎/.test(compact) ||
+      compact.indexOf("出售嗎") >= 0 ||
+      low.indexOf("sell for $") >= 0 ||
+      low.indexOf("cannot be undone") >= 0
+    );
+    const explicitRejection = !policeBlocked && !sellConfirmModal && Boolean(
       compact.indexOf("無法替此載具提供服務") >= 0 ||
       compact.indexOf("無法替此載具") >= 0 ||
       compact.indexOf("提供服務") >= 0 ||
@@ -2154,7 +2167,7 @@
       low.indexOf("cannot sell") >= 0 ||
       low.indexOf("cannot service") >= 0
     );
-    const rejected = !policeBlocked && (explicitRejection || Boolean(
+    const rejected = !policeBlocked && !sellConfirmModal && (explicitRejection || Boolean(
       compact.indexOf("無法") >= 0 ||
       compact.indexOf("不能") >= 0 ||
       compact.indexOf("過大") >= 0 ||
@@ -2162,6 +2175,7 @@
       compact.indexOf("不接受") >= 0
     ));
     const sellVisible = Boolean(
+      sellConfirmModal ||
       compact.indexOf("出售") >= 0 ||
       compact.indexOf("賣出") >= 0 ||
       compact.indexOf("賣掉") >= 0 ||
@@ -2172,10 +2186,11 @@
     // Row 0 修理: `修復引擎和碰撞損傷` | Row 1 重新噴漆: `變更載具的顏色`/`必須先進行修理`
     // Row 2 登記: `更換車牌並將此載具登記在您名下`/`此載具已經登記` ($4,750 trap!) | Row 3 出售: `出售載具賺錢`/`可出售`
     const sellRowDesc = Boolean(
+      sellConfirmModal ||
       compact.indexOf("出售載具賺錢") >= 0 ||
       compact.indexOf("可出售") >= 0
     );
-    const nonSellRowDesc = Boolean(
+    const nonSellRowDesc = !sellConfirmModal && Boolean(
       compact.indexOf("更換車牌") >= 0 ||
       compact.indexOf("將此載具登記") >= 0 ||
       compact.indexOf("此載具已經登記") >= 0 ||
@@ -2192,20 +2207,23 @@
       low.indexOf("personal vehicle") >= 0
     );
     const strongShopMenu = !policeBlocked && !rejected && Boolean(
-      compact.indexOf("服務") >= 0 &&
-      (compact.indexOf("修理") >= 0 ||
-        compact.indexOf("重新噴漆") >= 0 ||
-        compact.indexOf("出售") >= 0 ||
-        compact.indexOf("存放的載具") >= 0)
+      sellConfirmModal ||
+      (compact.indexOf("服務") >= 0 &&
+        (compact.indexOf("修理") >= 0 ||
+          compact.indexOf("重新噴漆") >= 0 ||
+          compact.indexOf("出售") >= 0 ||
+          compact.indexOf("存放的載具") >= 0))
     );
     // Own-Red-SUV Double-Lock (#936): if full Pay 'n' Spray menu shows `服務` + `修理` WITHOUT `出售`, treat as protected!
     const noSellOptionInShop = Boolean(
+      !sellConfirmModal &&
       strongShopMenu &&
       compact.indexOf("服務") >= 0 &&
       compact.indexOf("修理") >= 0 &&
       !sellVisible
     );
     const shopOpen = !policeBlocked && !rejected && !ownCarProtected && Boolean(
+      sellConfirmModal ||
       strongShopMenu ||
       sellVisible ||
       compact.indexOf("噴漆") >= 0 ||
@@ -2229,6 +2247,7 @@
       sellVisible: sellVisible,
       sellRowDesc: sellRowDesc,
       nonSellRowDesc: nonSellRowDesc,
+      sellConfirmModal: sellConfirmModal,
       payoutToast: false,
       text: raw,
     };

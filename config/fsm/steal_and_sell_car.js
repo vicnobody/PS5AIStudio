@@ -149,13 +149,15 @@
     const C_sell = globalThis.__FSM_DRIVING_CORE__;
     let sawStrongShopMenu = false;
     let sawPayoutToast = false;
+    let sawConfirmModal = false;
     function readShopOcrSell(obs) {
       if (C_sell && typeof C_sell.detectPayNSprayShopOcr === "function") {
         const res = C_sell.detectPayNSprayShopOcr(obs);
         if (res && res.payoutToast) sawPayoutToast = true;
+        if (res && res.sellConfirmModal) sawConfirmModal = true;
         return res;
       }
-      return { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, payoutToast: false, text: "" };
+      return { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
     }
     function isSellMenuOpenNow() {
       if (!ctx.obs) return false;
@@ -277,9 +279,9 @@
 
     for (let step = 0; step < downSteps && elapsed < timeoutSec && isSellMenuOpenNow(); step++) {
       const preStepOcr = readShopOcrSell(ctx.obs);
-      // v108-user-driving-polish (#941 Item 1): If already highlighted on Row 3 `出售` (`出售載具賺錢` / `可出售`),
-      // stop stepping down early so we NEVER wrap back around to Row 0 `修理`!
-      if (preStepOcr && preStepOcr.sellRowDesc && !preStepOcr.nonSellRowDesc) {
+      // v108-user-driving-polish (#941 Item 1) + v128-pit150 (#1076): If already on Row 3 `出售` (`出售載具賺錢` / `可出售`)
+      // OR the 2nd-step `要以$...出售嗎？ | 此操作無法復原。` confirmation modal is already open, stop stepping down immediately!
+      if (preStepOcr && (preStepOcr.sellConfirmModal || (preStepOcr.sellRowDesc && !preStepOcr.nonSellRowDesc))) {
         break;
       }
       if (isPauseOrMapUiVisible(ctx)) {
@@ -295,6 +297,7 @@
         return { ok: false, reason: "paynspray_vehicle_rejected", vehicleRejected: true, sold: false, confirms: 0, elapsed: elapsed };
       }
       let t = 0;
+      let landedOnSellMidStep = false;
       while (t < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         if (isPauseOrMapUiVisible(ctx)) {
           const escPauseRes = yield* exitAccidentalPauseMenu();
@@ -306,18 +309,34 @@
         if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
           return yield* cancelOwnCarSellMenu();
         }
+        const midPulseOcr = readShopOcrSell(ctx.obs);
+        if (midPulseOcr && (midPulseOcr.sellConfirmModal || (midPulseOcr.sellRowDesc && !midPulseOcr.nonSellRowDesc))) {
+          landedOnSellMidStep = true;
+          break;
+        }
         yield { buttons: ["dpad_down"], stage: "sell_car_menu", tag: navTag };
         const dt = stepDtSell(ctx.obs);
         t += dt;
         elapsed += dt;
       }
+      if (landedOnSellMidStep) break;
+      // v128-pit150 (#1076 E149 c04 Row-3 OCR-lag wrap cure): On the final `downSteps - 1` press, allow up to `0.85s`
+      // for 1-2 Hz Swift ROI OCR to refresh from stale Row 2 (`更換車牌`) to Row 3 (`出售載具賺錢 | 可出售`), breaking
+      // IMMEDIATELY the millisecond Row 3 or `sellConfirmModal` appears so we NEVER wrap back around to Row 0 (`修理`)!
+      const stepSettleTarget = (step === downSteps - 1) ? Math.max(settleSec, 0.85) : settleSec;
       t = 0;
-      while (t < settleSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+      while (t < stepSettleTarget && elapsed < timeoutSec && isSellMenuOpenNow()) {
+        const settleOcr = readShopOcrSell(ctx.obs);
+        if (settleOcr && (settleOcr.sellConfirmModal || (settleOcr.sellRowDesc && !settleOcr.nonSellRowDesc))) {
+          landedOnSellMidStep = true;
+          break;
+        }
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
         const dt = stepDtSell(ctx.obs);
         t += dt;
         elapsed += dt;
       }
+      if (landedOnSellMidStep) break;
     }
 
     let confirms = 0;
@@ -340,21 +359,34 @@
       if (preConfirmOcr.rejected) {
         return { ok: false, reason: "paynspray_vehicle_rejected", vehicleRejected: true, sold: false, confirms: confirms, elapsed: elapsed };
       }
-      // v108-user-driving-polish (#941 Item 1 — OCR-Verified Row-3 `出售` Lock!):
-      // NEVER press `cross` while bottom-left description shows Row 0 (`修復引擎`), Row 1 (`變更載具的顏色`/`必須先進行修理`),
-      // or Row 2 (`更換車牌`/`將此載具登記` — $4,750 trap!!). Step `dpad_down` up to 4 guarded times instead; if still non-sell, abort cleanly with `circle`!
-      if (preConfirmOcr && preConfirmOcr.nonSellRowDesc && !preConfirmOcr.sellRowDesc) {
-        if (guardedExtraDowns < 4) {
+      // v108-user-driving-polish (#941 Item 1 — OCR-Verified Row-3 `出售` Lock!) + v128-pit150 (#1076):
+      // NEVER press `cross` while bottom-left description shows Row 0/1/2 (unless `sellConfirmModal` is open!).
+      // Step `dpad_down` up to 6 guarded times with `0.80s` OCR-aware settle (breaking immediately on Row 3 / modal!),
+      // and NEVER falsely fire `pos:sell_menu_protect_own_car` on a stolen vehicle that has `出售` visible!
+      if (preConfirmOcr && !preConfirmOcr.sellConfirmModal && preConfirmOcr.nonSellRowDesc && !preConfirmOcr.sellRowDesc) {
+        if (guardedExtraDowns < 6) {
           guardedExtraDowns++;
           let td = 0;
+          let extraLanded = false;
           while (td < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+            const exPulseOcr = readShopOcrSell(ctx.obs);
+            if (exPulseOcr && (exPulseOcr.sellConfirmModal || (exPulseOcr.sellRowDesc && !exPulseOcr.nonSellRowDesc))) {
+              extraLanded = true;
+              break;
+            }
             yield { buttons: ["dpad_down"], stage: "sell_car_menu", tag: navTag };
             const dt = stepDtSell(ctx.obs);
             td += dt;
             elapsed += dt;
           }
+          if (extraLanded) continue;
           td = 0;
-          while (td < settleSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+          const extraSettleTarget = Math.max(settleSec, 0.80);
+          while (td < extraSettleTarget && elapsed < timeoutSec && isSellMenuOpenNow()) {
+            const exSettleOcr = readShopOcrSell(ctx.obs);
+            if (exSettleOcr && (exSettleOcr.sellConfirmModal || (exSettleOcr.sellRowDesc && !exSettleOcr.nonSellRowDesc))) {
+              break;
+            }
             yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
             const dt = stepDtSell(ctx.obs);
             td += dt;
@@ -362,9 +394,13 @@
           }
           continue;
         } else {
-          return yield* cancelOwnCarSellMenu();
+          if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
+            return yield* cancelOwnCarSellMenu();
+          }
+          return { ok: false, reason: "sell_row_not_reached", sold: false, confirms: confirms, elapsed: elapsed };
         }
       }
+      const confirmModalActiveNow = Boolean(preConfirmOcr && preConfirmOcr.sellConfirmModal);
       let t = 0;
       while (t < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         const tickOcr = readShopOcrSell(ctx.obs);
@@ -372,7 +408,7 @@
           sawPayoutToast = true;
           break;
         }
-        if (tickOcr && tickOcr.nonSellRowDesc && !tickOcr.sellRowDesc) {
+        if (tickOcr && !tickOcr.sellConfirmModal && tickOcr.nonSellRowDesc && !tickOcr.sellRowDesc) {
           break;
         }
         if (isPauseOrMapUiVisible(ctx)) {
@@ -393,9 +429,15 @@
       if (sawPayoutToast) break;
       confirms++;
       t = 0;
-      while (t < confirmSettleSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
-        if (readShopOcrSell(ctx.obs).payoutToast) {
+      const effConfirmSettleSec = confirmModalActiveNow ? 0.65 : confirmSettleSec;
+      while (t < effConfirmSettleSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+        const postConfOcr = readShopOcrSell(ctx.obs);
+        if (postConfOcr && postConfOcr.payoutToast) {
           sawPayoutToast = true;
+          break;
+        }
+        // As soon as 1st press on Row 3 opens the `要以$...出售嗎？` modal, confirm `是` right after brief 0.25s settle!
+        if (!confirmModalActiveNow && postConfOcr && postConfOcr.sellConfirmModal && t >= 0.25) {
           break;
         }
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
@@ -407,8 +449,8 @@
     }
 
     // Pay 'n' Spray sell fade-out guard: if menu exited into cutscene/loading (or in-garage vehicle animation
-    // right after shop overlay closed with GPS cleared!), wait up to 5.0s neutral for spawn outside garage (`s1 === "on_foot"`)
-    // or official payout toast (`已元交您`/`已轉交您`/`已交付您`/`已支付您`) so `sold: true` is reliably captured!
+    // right after shop overlay closed with GPS cleared!), wait up to 7.5s (5.0s legacy) neutral for spawn outside garage
+    // (`s1 === "on_foot"`) or official payout toast (`已元交您`/`已轉交您`/`已交付您`/`已支付您`) so `sold: true` is captured!
     const needSellFadeWait = () => {
       if (!ctx.obs || isPauseOrMapUiVisible(ctx)) return false;
       if (readShopOcrSell(ctx.obs).payoutToast) {
@@ -416,12 +458,13 @@
         return false;
       }
       if (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading") return true;
-      if ((allowShopOverlay || sawStrongShopMenu) && ctx.obs.s1 !== "on_foot" && !(Number(ctx.obs.minimapGpsConf) >= 0.45)) return true;
+      if ((allowShopOverlay || sawStrongShopMenu || sawConfirmModal) && ctx.obs.s1 !== "on_foot" && !(Number(ctx.obs.minimapGpsConf) >= 0.45)) return true;
       return false;
     };
+    const maxFadeWaitSec = sawConfirmModal ? 7.5 : 5.0;
     if (confirms > 0 && !sawPayoutToast && needSellFadeWait()) {
       let postFadeSec = 0;
-      while (postFadeSec < 5.0 && elapsed < timeoutSec && needSellFadeWait()) {
+      while (postFadeSec < maxFadeWaitSec && elapsed < timeoutSec && needSellFadeWait()) {
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
         const dt = stepDtSell(ctx.obs);
         postFadeSec += dt;

@@ -15648,6 +15648,156 @@ test("Pit Stop 148 (#1071 v127-pit148 — 5/5 Stage-5.6.7b Live Zero-Bias Filter
   assert.ok(sAlign.filtYawRate > 0.35, `tauYaw=0.060s LPF must smooth 1-frame dropout without slamming filtYawRate to 0, got ${sAlign.filtYawRate}`);
 });
 
+test("Pit Stop 150 (#1076 v128-pit150 — 1/3 E149 c04 Sell Confirmation Modal ('要以$3,340 出售嗎？ | 此操作無法復原。') NEVER False-Rejected by '無法'): detectPayNSprayShopOcr returns sellConfirmModal=true, shopOpen=true, strongShopMenu=true, rejected=false while keeping genuine vehicle rejections & Red SUV protection 100% intact!", () => {
+  const host = createHost({ matcher: () => 0.0 });
+  const C = host.sandbox.__FSM_DRIVING_CORE__;
+
+  // (a) Exact E149 c04 t=49.3s 2nd-step sell confirmation modal OCR (contains "此操作無法復原。"!):
+  const modalOcr = [
+    "給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售載具與貨物",
+    "CORKED WINES", "要以$3,340 出售嗎？", "此操作無法復原。", "是", "否◎",
+  ];
+  const rMod = C.detectPayNSprayShopOcr({ v3LiveOCRSample: modalOcr });
+  assert.equal(rMod.sellConfirmModal, true, "must classify '要以$3,340 出售嗎？ | 此操作無法復原。' as sellConfirmModal=true");
+  assert.equal(rMod.rejected, false, "MUST NEVER misclassify '此操作無法復原。' as rejected=true via '無法'!");
+  assert.equal(rMod.explicitRejection, false, "explicitRejection must be false on sell confirmation modal");
+  assert.equal(rMod.shopOpen, true, "shopOpen must stay true on sell confirmation modal");
+  assert.equal(rMod.strongShopMenu, true, "strongShopMenu must stay true on sell confirmation modal");
+  assert.equal(rMod.sellRowDesc, true, "sellRowDesc must be true on sell confirmation modal");
+  assert.equal(rMod.nonSellRowDesc, false, "nonSellRowDesc must be false on sell confirmation modal");
+
+  // (b) Genuine Pay 'n' Spray rejection toast STILL returns rejected=true, explicitRejection=true, shopOpen=false!
+  const rRej = C.detectPayNSprayShopOcr({ v3LiveOCRSample: ["給點顏色噴漆店無法替此載具提供服務。"] });
+  assert.equal(rRej.sellConfirmModal, false);
+  assert.equal(rRej.rejected, true);
+  assert.equal(rRej.explicitRejection, true);
+  assert.equal(rRej.shopOpen, false);
+
+  // (c) Own registered Red SUV (已登記 / 服務+修理 without 出售) STILL protected!
+  const rOwn1 = C.detectPayNSprayShopOcr({ v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "服務", "修理", "重新噴漆", "此載具已經登記"] });
+  assert.equal(rOwn1.ownCarProtected, true);
+  assert.equal(rOwn1.shopOpen, false);
+  const rOwn2 = C.detectPayNSprayShopOcr({ v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "服務", "修理", "重新噴漆"] });
+  assert.equal(rOwn2.noSellOptionInShop, true);
+});
+
+test("Pit Stop 150 (#1076 v128-pit150 — 2/3 E149 c04 End-to-End Fast Sell Completion in <5.5s vs 48s): Row 0->1->2->OCR-lagged Row 3 ('出售載具與貨物 | 出售載具賺錢') -> cross #1 -> '要以$3,340 出售嗎？ | 此操作無法復原。' -> cross #2 -> '給點顏色噴漆店 已元交您 $3,340' completes cleanly with car_sold, ZERO protect_own_car, ZERO rejected abort, 0 K6 masks!", () => {
+  const host = createHost({ matcher: () => 0.0 });
+  host.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuTimeoutSec: 18.0 });
+  const row0 = ["給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售載具與貨物", "修復引擎和碰撞損傷。"];
+  const row1 = ["給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售載具與貨物", "變更載具的顏色以降低辨識度。"];
+  const row2 = ["給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售載具與貨物", "更換車牌並將此載具登記在您名下。"];
+  const row3 = ["給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售載具與貨物", "出售載具賺錢", "可出售"];
+  const modal = ["給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售載具與貨物", "要以$3,340 出售嗎？", "此操作無法復原。", "是", "否◎"];
+  const paid = ["給點顏色噴漆店 已元交您 $3,340"];
+
+  let rowIdx = 0;
+  let stage = "menu"; // "menu" -> "modal" -> "paid"
+  let prevDown = false;
+  let prevCross = false;
+  let row3LagSec = 0;
+  let sawProtectOwn = false;
+  let crossCount = 0;
+  let res = null;
+  let simSec = 0;
+
+  for (let i = 0; i < 120; i++) {
+    const dt = 0.10;
+    let curOcr = row0;
+    if (stage === "paid") curOcr = paid;
+    else if (stage === "modal") curOcr = modal;
+    else if (rowIdx === 0) curOcr = row0;
+    else if (rowIdx === 1) curOcr = row1;
+    else if (rowIdx === 2) curOcr = row2;
+    else {
+      // Simulate exact 0.70s Swift OCR lag on Row 3 arrival (stays on stale row2 for 0.70s before showing row3!)
+      curOcr = row3LagSec >= 0.70 ? row3 : row2;
+      row3LagSec += dt;
+    }
+    const step = host.tick(makeObs({
+      dt, s1: stage === "paid" ? "on_foot" : "in_vehicle",
+      engineRunning: true, motion: 0.0, minimapGpsConf: 0.0,
+      v3LiveOCRSample: curOcr,
+    }));
+    if (step.done) { res = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(step.action.r2 > 0 && step.action.l2 > 0));
+    if (step.action.tag === "pos:sell_menu_protect_own_car") sawProtectOwn = true;
+    const btns = Array.isArray(step.action.buttons) ? step.action.buttons : [];
+    const downNow = btns.indexOf("dpad_down") >= 0;
+    const crossNow = btns.indexOf("cross") >= 0;
+    if (downNow && !prevDown && stage === "menu") {
+      rowIdx = (rowIdx + 1) % 4;
+      if (rowIdx === 3) row3LagSec = 0;
+    }
+    if (crossNow && !prevCross) {
+      crossCount++;
+      if (stage === "menu" && rowIdx === 3) stage = "modal";
+      else if (stage === "modal") stage = "paid";
+    }
+    prevDown = downNow;
+    prevCross = crossNow;
+    simSec += dt;
+  }
+  assert.equal(sawProtectOwn, false, "stolen CORKED WINES van MUST NEVER trigger pos:sell_menu_protect_own_car!");
+  assert.ok(res && res.ok === true && res.sold === true && res.reason === "car_sold" && res.payoutToast === true, `expected fast car_sold with payoutToast, got ${JSON.stringify(res)}`);
+  assert.equal(crossCount, 2, `must press cross exactly 2x (Row 3 -> modal -> paid), got ${crossCount}`);
+  assert.ok(simSec <= 5.5, `entire sell_car_menu MUST complete in <=5.5s (was 48s!), got ${simSec.toFixed(2)}s`);
+});
+
+test("Pit Stop 150 (#1076 v128-pit150 — 3/3 Mid-Modal Hand-off & Red SUV Zero-Cross Lock): (a) opt_a_toggle_shield encountering open '要以$3,340 出售嗎？ | 此操作無法復原。' immediately hands off (NEVER ego_stuck_rev/blind_hotwire_probe), (b) sell_car_menu entered mid-modal skips dpad_down & presses cross in <1.0s, (c) Red SUV (egoOwnRedSuvRisk) STILL aborts with ZERO cross presses!", () => {
+  const modal = ["給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售載具與貨物", "要以$3,340 出售嗎？", "此操作無法復原。", "是", "否◎"];
+  // (a) opt_a_toggle_shield immediately returns paynspray_shop_overlay_detected on open modal (no driving/rev/hotwire!)
+  const hOpt = createHost({ matcher: () => 0.0 });
+  hOpt.start("opt_a_toggle_shield", {
+    durationSec: 10.0, exitOnStateChange: true, causalVehicleLatch: true, vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01, takeoverOodConf: 1.01,
+  });
+  let optRes = null;
+  for (let i = 0; i < 10; i++) {
+    const st = hOpt.tick(makeObs({ dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.0, minimapDiff: 0.0, v3LiveOCRSample: modal }));
+    if (st.done) { optRes = st.result; break; }
+  }
+  assert.ok(optRes && optRes.reason === "state_changed:menu" && optRes.shopOverlayDetected === true, `opt_a_toggle_shield MUST hand off immediately on sellConfirmModal, got ${JSON.stringify(optRes)}`);
+
+  // (b) sell_car_menu entered mid-modal skips ALL dpad_down presses and confirms cross immediately!
+  const hMid = createHost({ matcher: () => 0.0 });
+  hMid.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuTimeoutSec: 12.0 });
+  let sawDown = false, sawCross = false, midRes = null;
+  for (let i = 0; i < 20; i++) {
+    const st = hMid.tick(makeObs({
+      dt: 0.10, s1: sawCross ? "on_foot" : "in_vehicle", engineRunning: true, motion: 0.0, minimapGpsConf: 0.0,
+      v3LiveOCRSample: sawCross ? ["給點顏色噴漆店 已元交您 $3,340"] : modal,
+    }));
+    if (st.done) { midRes = st.result; break; }
+    assert.equal(st.flags.lastMaskedInputs.length, 0);
+    const btns = Array.isArray(st.action.buttons) ? st.action.buttons : [];
+    if (btns.indexOf("dpad_down") >= 0) sawDown = true;
+    if (btns.indexOf("cross") >= 0) sawCross = true;
+  }
+  assert.equal(sawDown, false, "mid-modal sell_car_menu MUST skip dpad_down completely!");
+  assert.equal(sawCross, true, "mid-modal sell_car_menu MUST immediately press cross (是)!");
+  assert.ok(midRes && midRes.sold === true && midRes.reason === "car_sold", `mid-modal must finish car_sold cleanly, got ${JSON.stringify(midRes)}`);
+
+  // (c) Own Red SUV with egoOwnRedSuvRisk=true MUST STILL cancel with ZERO cross presses!
+  const hRed = createHost({ matcher: () => 0.0 });
+  hRed.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuTimeoutSec: 8.0 });
+  let redCross = false, redCircle = false, redRes = null;
+  for (let i = 0; i < 50; i++) {
+    const st = hRed.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.0, egoOwnRedSuvRisk: true,
+      v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "服務", "修理", "重新噴漆", "已登記"],
+    }));
+    if (st.done) { redRes = st.result; break; }
+    const btns = Array.isArray(st.action.buttons) ? st.action.buttons : [];
+    if (btns.indexOf("cross") >= 0) redCross = true;
+    if (btns.indexOf("circle") >= 0 && st.action.tag === "pos:sell_menu_protect_own_car") redCircle = true;
+  }
+  assert.equal(redCross, false, "Red SUV MUST NEVER receive a single cross press!");
+  assert.equal(redCircle, true, "Red SUV MUST immediately press circle (pos:sell_menu_protect_own_car)!");
+  assert.ok(redRes && redRes.ownCarProtected === true, `Red SUV must return ownCarProtected=true, got ${JSON.stringify(redRes)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
