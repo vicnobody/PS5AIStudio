@@ -927,14 +927,35 @@
         everInVehicle &&
         s1 !== "menu" && s1 !== "map" && s1 !== "in_water"
       );
-      if (s1 === "on_foot" && !egoCarCrossModalEv) {
+      // v158-pit185 (#1266 E185 c04/c05 indoor hotel lobby `s1="in_vehicle"` flicker guard in evade_police_sf):
+      const r9EvF = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+      let maxR9EvF = -1.0;
+      if (r9EvF) {
+        maxR9EvF = 0.0;
+        for (let ei = 0; ei < 9; ei++) {
+          const erv = Number(r9EvF[ei]) || 0;
+          if (erv > maxR9EvF) maxR9EvF = erv;
+        }
+      }
+      const uncorroboratedIndoorEvFlicker = Boolean(
+        !everInVehicle &&
+        s1 === "in_vehicle" &&
+        obs.engineRunning !== true &&
+        (Number(obs.minimapGpsConf) || 0) < 0.25 && !obs.gpsDetected &&
+        obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac)) &&
+        Number(obs.vehFrac) < 0.15 &&
+        !(obs.traffic && obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.35) &&
+        maxR9EvF >= 0 && maxR9EvF < 0.10 &&
+        (obs.roadFrac === undefined || Number(obs.roadFrac) < 0.15)
+      );
+      if ((s1 === "on_foot" && !egoCarCrossModalEv) || uncorroboratedIndoorEvFlicker) {
         rawOnFootStreakSec += dt;
       } else if (s1 === "in_vehicle" || egoCarCrossModalEv) {
         rawOnFootStreakSec = 0;
       }
       const confirmedEjectedOnFoot = (rawOnFootStreakSec + 1e-6) >= 2.0;
       const gpsActive = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
-      const inVehFrame = s1 === "in_vehicle" || egoCarCrossModalEv || (!confirmedEjectedOnFoot && s1 !== "menu" && gpsActive);
+      const inVehFrame = (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && s1 !== "menu" && gpsActive);
       if (inVehFrame) {
         everInVehicle = true;
         evadeEverWasInVehicle = true;

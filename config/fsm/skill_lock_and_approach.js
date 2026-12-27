@@ -898,7 +898,7 @@
         ? Number(obs.traffic.egoCarCoverage) : 0.0;
       const hasRealDetectorBoxNow = Boolean(
         (snapVehNow && Number(snapVehNow.area) >= 0.025) ||
-        (track.locked && track.source !== "semantic_veh_frac" && track.source !== "road_depth_dip" && track.emaArea >= 0.025)
+        (track.locked && track.dropoutSec < 0.05 && track.source !== "semantic_veh_frac" && track.source !== "road_depth_dip" && track.emaArea >= 0.025 && (vehFrac < 0 || vehFrac >= 0.08))
       );
       const glassAlcoveFalseQte1 = Boolean(
         obs && obs.traffic && typeof obs.traffic === "object" &&
@@ -909,13 +909,57 @@
         vehFrac >= 0 && vehFrac < 0.12 &&
         maxRoad9Dock >= 0 && maxRoad9Dock < 0.10
       );
+      // v158-pit185 (#1266 E185 c04..c06 `PEACOCK BAY` hotel lobby `[△] 現金` & checkered tile 2,317-frame phantom dock cure!):
+      // Inside a building lobby, `corridorRoad9` is zero (`maxRoad9Dock < 0.10`), `roadFrac < 0.14`, `egoCarVisible === false`
+      // (even if brown wood desks produce noisy `egoCarCoverage = 0.10..0.20`!), `vehFrac < 0.12`, and no live parked/large
+      // sedan box exists. Never let stale `track.emaArea` or reception-desk `[△] 現金` (`qteCls === 1`) dock!
+      const carsDock = (obs && obs.traffic && Array.isArray(obs.traffic.cars)) ? obs.traffic.cars : null;
+      const hasLiveLargeSedanBoxDock = Boolean(
+        carsDock
+          ? carsDock.some((cItem) => cItem && !cItem.isOversizedCommercial && (Number(cItem.area) || 0) >= 0.06)
+          : (snapVehNow && Number(snapVehNow.area) >= 0.06)
+      );
+      const parkedLargeIndoorCarDock = Boolean(
+        obs && obs.traffic && obs.traffic.parkedCarTarget &&
+        obs.traffic.parkedCarTarget.present === true &&
+        (Number(obs.traffic.parkedCarTarget.area) || 0) >= 0.06
+      );
+      const rawOcrDock = obs && (obs.v3LiveOCRSample || obs.ocrText || obs.hudText);
+      const ocrDockStr = Array.isArray(rawOcrDock) ? rawOcrDock.join(" ")
+        : (rawOcrDock && typeof rawOcrDock === "object" ? JSON.stringify(rawOcrDock) : String(rawOcrDock || ""));
+      const indoorCashPromptVeto = Boolean(
+        ocrDockStr && /現金|收銀|櫃檯|cash\s*register|\bcash\b/i.test(ocrDockStr) &&
+        !egoVisDock &&
+        (maxRoad9Dock < 0 || maxRoad9Dock < 0.15) &&
+        (vehFrac < 0 || vehFrac < 0.15)
+      );
+      const rfDockVal = (obs && obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac)))
+        ? Number(obs.roadFrac) : -1.0;
+      const realIndoorEgoCarDock = Boolean(egoVisDock && egoCovDock >= 0.50 && (vehFrac < 0 || vehFrac >= 0.12));
+      const indoorZeroRoadNoCar = Boolean(
+        indoorCashPromptVeto || (
+          maxRoad9Dock >= 0 && maxRoad9Dock < 0.10 &&
+          !realIndoorEgoCarDock &&
+          !parkedLargeIndoorCarDock &&
+          !hasLiveLargeSedanBoxDock &&
+          vehFrac >= 0 && (
+            ((rfDockVal < 0 || rfDockVal < 0.14) && vehFrac < 0.12) ||
+            (rfDockVal >= 0 && rfDockVal < 0.06 && vehFrac < 0.22)
+          )
+        )
+      );
       const emptyAirNoCarNow = (
         (hasExplicitVehSeg && vehFrac < 0.04 && lowerVeh < 0.04 && !snapVehNow && !track.locked) ||
         (hasLiveEmptyVehSeg && !parkedTargetPresent && !hasCloseVehBoxNow) ||
-        glassAlcoveFalseQte1
+        glassAlcoveFalseQte1 ||
+        indoorZeroRoadNoCar
       );
       if (Number(obs && obs.qteCls) === 1 && !emptyAirNoCarNow) {
         return "qte_door_prompt";
+      }
+      if (indoorZeroRoadNoCar) {
+        closeContactStreakSec = 0.0;
+        return null;
       }
       const hasConfirmedVehTrack =
         (track.locked && (track.source === "nearest_veh" || track.peakConf >= o.acquireConfMin || vehFrac >= 0.18)) ||

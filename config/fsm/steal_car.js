@@ -1076,9 +1076,38 @@
         }
 
         // 2) Crisp 1.5s K6-clean forward throttle probe (`r2: 0.55`, `stage: "driving"`, 0 K6 masks, 0% simultaneous r2+l2)
+        // v158-pit185 (#1266 E185 c01 tree-canopy `貝飛特 XLS` cure):
+        // Chiaki streams video at ~15-20 Hz while FSM ticks at 40 Hz, so `rawFrameDiff` alternates between fresh
+        // bursts (`3.1..15.9`) and duplicate frames (`0.00..0.42`). Latch `hasCarBeforeProbe` before probing,
+        // NEVER hard-zero `probeMoveSec`/`revMoveSec` on single duplicate frames, and count >= 2 distinct burst
+        // frames (`rfd >= 1.5 && mot >= 2.5 && mm >= 1.5`) so dark canopy low-flow reversals confirm seated immediately!
+        const preProbeObs = ctx.obs || {};
+        const preProbeR9 = Array.isArray(preProbeObs.corridorRoad9) && preProbeObs.corridorRoad9.length >= 9 ? preProbeObs.corridorRoad9 : null;
+        let preProbeMaxR9 = -1.0;
+        if (preProbeR9) {
+          preProbeMaxR9 = 0.0;
+          for (let pri = 0; pri < 9; pri++) {
+            const prv = Number(preProbeR9[pri]) || 0;
+            if (prv > preProbeMaxR9) preProbeMaxR9 = prv;
+          }
+        }
+        const preProbeEgoVis = Boolean(preProbeObs.traffic && preProbeObs.traffic.egoCarVisible === true);
+        const preProbeVf = Number(preProbeObs.vehFrac) || 0;
+        const preProbeRoute = Boolean(
+          preProbeObs.route && typeof preProbeObs.route === "object" &&
+          preProbeObs.route.active === true && Number(preProbeObs.minimapGpsConf || 0) >= 0.25
+        );
+        const preProbeIndoorZeroCar = Boolean(
+          preProbeMaxR9 >= 0 && preProbeMaxR9 < 0.10 && !preProbeEgoVis && preProbeVf < 0.12 && !preProbeRoute
+        );
+        const hasCarBeforeProbe = Boolean(
+          !preProbeIndoorZeroCar && (preProbeEgoVis || preProbeVf >= 0.10 || preProbeMaxR9 >= 0.25 || preProbeRoute)
+        );
         if (!seated && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
           let probeT = 0;
           let probeMoveSec = 0;
+          let probeBurstCount = 0;
+          let probePrevWasBurst = false;
           while (probeT < 1.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
             const pObs = ctx.obs || {};
             const pHood = Array.isArray(pObs.upperHoodLCR) && pObs.upperHoodLCR.length >= 3
@@ -1106,24 +1135,33 @@
             const curObs = ctx.obs || {};
             const hasMmP = curObs.minimapDiff !== undefined && curObs.minimapDiff !== null && Number.isFinite(Number(curObs.minimapDiff));
             const hasFlowP = curObs.flowMagMean !== undefined && curObs.flowMagMean !== null && Number.isFinite(Number(curObs.flowMagMean));
+            const hasRfdP = curObs.rawFrameDiff !== undefined && curObs.rawFrameDiff !== null && Number.isFinite(Number(curObs.rawFrameDiff));
             const mmP = hasMmP ? Number(curObs.minimapDiff) : null;
             const flowP = hasFlowP ? Number(curObs.flowMagMean) : null;
+            const rfdP = hasRfdP ? Number(curObs.rawFrameDiff) : null;
+            const motP = Number(curObs.motionEma !== undefined && curObs.motionEma !== null ? curObs.motionEma : curObs.motion) || 0;
+            const dupFrameP = Boolean(hasRfdP && rfdP < 0.50);
+            const burstFwdNow = Boolean(hasCarBeforeProbe && hasRfdP && rfdP >= 1.8 && motP >= 2.5 && (!hasMmP || mmP >= 2.0));
+            if (burstFwdNow && !probePrevWasBurst) {
+              probeBurstCount++;
+            }
+            probePrevWasBurst = burstFwdNow;
             const rolledNow = (hasMmP || hasFlowP)
-              ? Boolean((hasMmP && mmP >= 2.0 && (!hasFlowP || flowP >= 0.018)) || (hasFlowP && flowP >= 0.025))
-              : Boolean((Number(curObs.motion) || 0) >= 0.85);
+              ? Boolean((hasMmP && mmP >= 2.0 && (!hasFlowP || flowP >= 0.018)) || (hasFlowP && flowP >= 0.025) || burstFwdNow)
+              : Boolean(motP >= 0.85);
             if (rolledNow) {
               probeMoveSec += pdt;
-              if (probeMoveSec >= 0.25) {
+              if (probeMoveSec >= 0.25 || probeBurstCount >= 2) {
                 seated = true;
                 seatedByDriveProbe = true;
                 break;
               }
-            } else {
-              probeMoveSec = 0;
+            } else if (!dupFrameP) {
+              probeMoveSec = Math.max(0, probeMoveSec - 0.5 * pdt);
             }
           }
 
-          // 3) Nose-in fallback (Pit Stop 140 + v143-pit168 #1160/#1162 E168 c01 f=588..646 tree-trunk pin!):
+          // 3) Nose-in fallback (Pit Stop 140 + v143-pit168 #1160/#1162 E168 c01 + v158-pit185 #1266 E185 c01!):
           //    If forward R2 probe yielded zero displacement while seated evidence is present (`hasRouteRev`,
           //    `egoCarVisible && egoCarCoverage >= 0.20`, `vehFrac >= 0.18`, OR nose-against-obstacle `uC < 0.32`),
           //    emit a crisp 1.15s K6-clean reverse probe (`l2: 0.85`, `r2: 0`, `stage: "driving"`, 0% r2+l2)
@@ -1143,6 +1181,8 @@
           if (!seated && (hasSeatedEvidenceRev || Number(curHoodRev[1]) < 0.32) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
             let revT = 0;
             let revMoveSec = 0;
+            let revBurstCount = 0;
+            let revPrevWasBurst = false;
             const revLx = Number(curHoodRev[2]) >= Number(curHoodRev[0]) ? -0.55 : 0.55;
             while (revT < 1.15 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
               yield {
@@ -1171,22 +1211,34 @@
               const flowR = hasFlowR ? Number(rObs.flowMagMean) : null;
               const rfdR = hasRfdR ? Number(rObs.rawFrameDiff) : null;
               const motR = Number(rObs.motionEma !== undefined && rObs.motionEma !== null ? rObs.motionEma : rObs.motion) || 0;
+              const dupFrameR = Boolean(hasRfdR && rfdR < 0.50);
+              const burstRevNow = Boolean(
+                (hasCarBeforeProbe || hasSeatedEvidenceRev) &&
+                hasRfdR && rfdR >= 1.5 && motR >= 2.5 && (!hasMmR || mmR >= 1.5)
+              );
+              if (burstRevNow && !revPrevWasBurst) {
+                revBurstCount++;
+              }
+              revPrevWasBurst = burstRevNow;
               const revMovedNow = (hasMmR || hasFlowR)
                 ? Boolean(
                     (hasMmR && mmR >= 2.0 && (!hasFlowR || flowR >= 0.018)) ||
                     (hasFlowR && flowR >= 0.025) ||
-                    (hasRfdR && rfdR >= 1.5 && motR >= 1.8)
+                    (hasRfdR && rfdR >= 1.5 && motR >= 1.8 && (!hasMmR || mmR >= 1.5))
                   )
                 : Boolean(motR >= 0.65);
               if (revMovedNow) {
                 revMoveSec += rdt;
-                if (revMoveSec >= 0.25) {
+                if (revMoveSec >= 0.16 || revBurstCount >= 2) {
                   seated = true;
                   seatedByDriveProbe = true;
                   break;
                 }
+              } else if (dupFrameR) {
+                // Chiaki 15-20Hz duplicate frame inside 40Hz tick loop: gentle decay only (NEVER wipe revMoveSec=0!)
+                revMoveSec = Math.max(0, revMoveSec - 0.15 * rdt);
               } else {
-                revMoveSec = 0;
+                revMoveSec = Math.max(0, revMoveSec - 0.50 * rdt);
               }
             }
           }

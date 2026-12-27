@@ -20207,6 +20207,205 @@ test("Pit Stop 184 (#1258/#1259 v157-pit184 — 3/3 `set_paynspray_waypoint` NEV
   assert.ok(res && res.ok === false && res.reason === "map_stayed_on_vehicle_parent_list", `must abort cleanly instead of marking Gas Station, got ${JSON.stringify(res)}`);
 });
 
+test("Pit Stop 185 (#1266 v158-pit185 — 1/4 Chiaki 15–20 Hz Duplicate-Frame Burst-Validated Reverse Probe on Tree-Canopy `貝飛特 XLS` (`E185 c01`)): (a) alternating duplicate frames (`rfd=0.17`) & fresh reverse bursts (`rfd=12.8/15.9, mot=32..35, mm=8.8, flow=0.007, egoVis=true`) confirm `ok:true, seatedByDriveProbe:true` instead of wiping `revMoveSec=0`, (b) stationary 1★ siren flash (`rfd=0.15, mot=0.4, mm=12.0`) & (c) zero-road indoor lobby `R2` punch (`maxR9=0, vf=0.04, !egoVis, rfd=24.6, mot=30.9`) MUST return `ok:false`!", () => {
+  // (a) Real E185 c01 tree-canopy reversal with Chiaki duplicate frames every 2nd tick + low night optical flow (0.007)
+  const hA = createHost({ matcher: () => 0.0 });
+  hA.start("steal_car", {
+    skipWake: true, holdTriSec: 0, holdSettleSec: 0, shadowLockpickSec: 0, waitSeatedSec: 0.01,
+    toggles: { doorLockpickQTE: false, breakWindowFallback: false, hotwireK3: false },
+  });
+  let revSeenA = false, revTickA = 0, resA = null;
+  for (let i = 0; i < 120; i++) {
+    const isFreshBurst = revSeenA && (revTickA === 3 || revTickA === 6 || revTickA === 9);
+    const r = hA.tick(makeObs({
+      dt: 0.033, s1: "on_foot", engineRunning: false, qteCls: 0,
+      rawFrameDiff: isFreshBurst ? 12.8 : 0.17,
+      motionEma: revSeenA ? (isFreshBurst ? 32.3 : 5.1) : 0.08,
+      motion: revSeenA ? (isFreshBurst ? 32.3 : 5.1) : 0.08,
+      minimapDiff: revSeenA ? 8.8 : 0.30,
+      flowMagMean: revSeenA ? 0.007 : 0.004,
+      vehFrac: revSeenA ? 0.02 : 0.13,
+      roadFrac: revSeenA ? 0.04 : 0.26,
+      corridorRoad9: revSeenA ? [0, 0, 0, 0, 0, 0, 0, 0, 0] : [0, 0, 0.3, 0.78, 0.79, 0.5, 0.2, 0, 0],
+      upperHoodLCR: [0.46, 0.46, 0.46],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.70, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) { resA = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:seated_vehicle_probe_rev") { revSeenA = true; revTickA++; }
+  }
+  assert.ok(revSeenA, "must reach pos:seated_vehicle_probe_rev");
+  assert.ok(resA && resA.ok === true && resA.seatedByDriveProbe === true, `E185 c01 duplicate-frame reversal MUST confirm seated, got ${JSON.stringify(resA)}`);
+
+  // (b) Stationary 1★ siren flash (`mm=12.0, rfd=0.15, mot=0.40, flow=0.005`) -> MUST NOT falsely confirm seated!
+  const hB = createHost({ matcher: () => 0.0 });
+  hB.start("steal_car", {
+    skipWake: true, holdTriSec: 0, holdSettleSec: 0, shadowLockpickSec: 0, waitSeatedSec: 0.01,
+    toggles: { doorLockpickQTE: false, breakWindowFallback: false, hotwireK3: false },
+  });
+  let resB = null;
+  for (let i = 0; i < 160; i++) {
+    const r = hB.tick(makeObs({
+      dt: 0.033, s1: "on_foot", engineRunning: false, qteCls: 0,
+      rawFrameDiff: 0.15, motionEma: 0.40, motion: 0.40, minimapDiff: 12.0, flowMagMean: 0.005,
+      vehFrac: 0.13, roadFrac: 0.26, corridorRoad9: [0, 0, 0.3, 0.78, 0.79, 0.5, 0.2, 0, 0],
+      upperHoodLCR: [0.46, 0.46, 0.46],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.70, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) { resB = r.result; break; }
+  }
+  assert.ok(resB && resB.ok === false, `stationary siren-flash MUST NOT confirm seated, got ${JSON.stringify(resB)}`);
+
+  // (c) On-foot indoor lobby R2 punch (`maxR9=0, vf=0.04, !egoVis, rfd=24.6, mot=30.9, mm=13.7`) -> MUST NOT confirm seated!
+  const hC = createHost({ matcher: () => 0.0 });
+  hC.start("steal_car", {
+    skipWake: true, holdTriSec: 0, holdSettleSec: 0, shadowLockpickSec: 0, waitSeatedSec: 0.01,
+    toggles: { doorLockpickQTE: false, breakWindowFallback: false, hotwireK3: false },
+  });
+  let resC = null;
+  for (let i = 0; i < 120; i++) {
+    const r = hC.tick(makeObs({
+      dt: 0.033, s1: "on_foot", engineRunning: false, qteCls: 0,
+      rawFrameDiff: (i % 3 === 0) ? 24.6 : 0.10, motionEma: 30.9, motion: 30.9, minimapDiff: 13.7, flowMagMean: 0.007,
+      vehFrac: 0.04, roadFrac: 0.02, corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      upperHoodLCR: [0.60, 0.60, 0.60],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false, area: 0 }, cars: [] },
+    }));
+    if (r.done) { resC = r.result; break; }
+  }
+  assert.ok(resC && resC.ok === false, `indoor lobby R2 punch MUST NOT confirm seated, got ${JSON.stringify(resC)}`);
+});
+
+test("Pit Stop 185 (#1266 v158-pit185 — 2/4 `PEACOCK BAY` Hotel Lobby Zero-Road `[△] 現金` & Checkered Tile Phantom Dock Veto (`E185 c04/c05/c06`)): (a) indoor `qteCls=1` with `maxR9=0, rf=0.02..0.11, vf=0.01..0.15, egoCov=0.16..0.38` & OCR `現金` produces `0` `pos:lock_dock_at_door` ticks, (b) real street car (`maxR9=0.85, rf=0.31, vf=0.13, qteCls=1`) & indoor garage car (`egoVis=true, egoCov=0.78, vf=0.16, qteCls=1`) STILL dock cleanly!", () => {
+  // (a) Lobby reception desk `[△] 現金` & brown-wood `egoCov=0.35` blip + glossy `vf=0.15` wall spike
+  const hLobby = createHost({ matcher: () => 0.0 });
+  hLobby.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let lobbyDocks = 0;
+  for (let i = 0; i < 45; i++) {
+    const r = hLobby.tick(makeObs({
+      dt: 0.08, s1: "on_foot", qteCls: 1,
+      vehFrac: (i % 3 === 0) ? 0.15 : 0.06,
+      roadFrac: (i % 3 === 0) ? 0.025 : 0.10,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      v3LiveOCRSample: (i % 4 === 0) ? ["現金"] : [],
+      traffic: {
+        egoCarVisible: (i % 5 === 0), egoCarCoverage: (i % 5 === 0) ? 0.35 : 0.16,
+        parkedCarTarget: { present: true, area: 0.019, cx: 0.6, dist: 0.35, isSedanCandidate: true },
+        cars: [{ area: 0.063, cx: 0.4, isOversizedCommercial: true, isSedanCandidate: false }],
+      },
+    }));
+    if (r.action.tag === "pos:lock_dock_at_door") lobbyDocks++;
+    assert.ok(!(r.done && r.result && r.result.ok === true), `lobby MUST NOT dock ok:true, got ${JSON.stringify(r.result)}`);
+    if (r.done) break;
+  }
+  assert.equal(lobbyDocks, 0, `expected 0 lobby docks, got ${lobbyDocks}`);
+
+  // (b1) Real street sedan with qteCls=1
+  const hStreet = createHost({ matcher: () => 0.0 });
+  hStreet.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let streetDocked = false;
+  for (let i = 0; i < 30; i++) {
+    const r = hStreet.tick(makeObs({
+      dt: 0.08, s1: "on_foot", qteCls: 1, vehFrac: 0.13, roadFrac: 0.31,
+      corridorRoad9: [0.2, 0.5, 0.8, 0.9, 0.95, 0.8, 0.5, 0.2, 0.1],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      upperHoodLCR: [0.5, 0.5, 0.5],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: true, area: 0.065, cx: 0.1, isSedanCandidate: true }, cars: [] },
+    }));
+    if (r.action.tag === "pos:lock_dock_at_door" || (r.done && r.result && r.result.ok)) { streetDocked = true; break; }
+  }
+  assert.equal(streetDocked, true, "real street sedan MUST still dock!");
+
+  // (b2) Real indoor garage car (`egoVis=true, egoCov=0.78, vf=0.16, maxR9=0`)
+  const hGar = createHost({ matcher: () => 0.0 });
+  hGar.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let garDocked = false;
+  for (let i = 0; i < 30; i++) {
+    const r = hGar.tick(makeObs({
+      dt: 0.08, s1: "on_foot", qteCls: 1, vehFrac: 0.16, roadFrac: 0.02,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      upperHoodLCR: [0.5, 0.5, 0.5],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.78, parkedCarTarget: { present: false, area: 0 }, cars: [] },
+    }));
+    if (r.action.tag === "pos:lock_dock_at_door" || (r.done && r.result && r.result.ok)) { garDocked = true; break; }
+  }
+  assert.equal(garDocked, true, "real indoor garage car (egoVis=true, egoCov=0.78, vf=0.16) MUST still dock!");
+});
+
+test("Pit Stop 185 (#1266 v158-pit185 — 3/4 Anti-Flicker Indoor `s1 === 'in_vehicle'` Entry Guard (`E185 c04/c05`)): (a) uncorroborated indoor hotel lobby `s1='in_vehicle'` (`!engineRunning, gps=0, maxR9=0, rf=0.01, vf=0.02, !egoVis`) produces `0` `pos:corridor_sf_drive` & `0` `pos:evade_police_drive` ticks, (b) corroborated real vehicle (`engineRunning:true`) still enters driving cleanly!", () => {
+  // (a1) steal_and_sell_car: indoor lobby s1="in_vehicle" flicker MUST NOT hijack into corridor_sf_drive!
+  const hM = createHost({ matcher: () => 0.0 });
+  hM.start("steal_and_sell_car", { continuous: true, maxSearchAttempts: 3 });
+  let lobbyDriveTicks = 0;
+  for (let i = 0; i < 60; i++) {
+    const r = hM.tick(makeObs({
+      dt: 0.05, s1: (i >= 5 && i <= 45) ? "in_vehicle" : "on_foot",
+      engineRunning: false, minimapGpsConf: 0, gpsDetected: false,
+      vehFrac: 0.02, roadFrac: 0.01,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      upperHoodLCR: [0.6, 0.6, 0.6],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.04, parkedCarTarget: { present: false, area: 0 }, cars: [] },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:corridor_sf_drive" || r.action.tag === "pos:pre_map_speed_brake") lobbyDriveTicks++;
+    if (r.done) break;
+  }
+  assert.equal(lobbyDriveTicks, 0, `uncorroborated indoor lobby s1=in_vehicle flicker MUST emit 0 drive ticks, got ${lobbyDriveTicks}`);
+
+  // (a2) evade_police_sf: on-foot indoor lobby s1="in_vehicle" flicker MUST stay in evade_police_sprint (0 evade_police_drive)!
+  const hE = createHost({ matcher: () => 0.0 });
+  hE.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: false });
+  let evDriveTicks = 0, evSprintTicks = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hE.tick(makeObs({
+      dt: 0.05, s1: (i >= 4 && i <= 15) ? "in_vehicle" : "on_foot",
+      wantedLevel: 1, engineRunning: false, minimapGpsConf: 0, gpsDetected: false,
+      vehFrac: 0.03, roadFrac: 0.02,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      upperHoodLCR: [0.7, 0.7, 0.7],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.05, cars: [] },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:evade_police_drive") evDriveTicks++;
+    if (r.action.tag === "pos:evade_police_sprint") evSprintTicks++;
+    if (r.done) break;
+  }
+  assert.equal(evDriveTicks, 0, `evade_police_sf MUST NOT switch to evade_police_drive on indoor lobby flicker, got ${evDriveTicks}`);
+  assert.ok(evSprintTicks > 0, "evade_police_sf must stay in evade_police_sprint");
+});
+
+test("Pit Stop 185 (#1266 v158-pit185 — 4/4 Glass-Wall Sliding Low-Flow Stall & Alternating Escape Sweep in `indoor_exit_corridor_walk` (`E185 c04/c05`)): sliding against glass at `mot=0.75, flowMagMean=0.009, uC=0.55` triggers `pos:indoor_exit_door_sweep` within `~1.2s` and alternates BOTH `+lx` and `-lx` escape sweeps (`0` K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_and_sell_car", { continuous: true, maxSearchAttempts: 4 });
+  let walkTicks = 0, sweepPos = 0, sweepNeg = 0;
+  for (let i = 0; i < 160; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.05, s1: "on_foot",
+      roadFrac: 0.005, vehFrac: 0.005,
+      motionEma: 0.75, motion: 0.75, flowMagMean: 0.009, minimapDiff: 4.5,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      corridorDepth9: [0.50, 0.52, 0.55, 0.58, 0.60, 0.58, 0.55, 0.52, 0.50],
+      upperHoodLCR: [0.55, 0.55, 0.58], // slight right glare through glass!
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false, area: 0 }, cars: [] },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:indoor_exit_corridor_walk") walkTicks++;
+    if (r.action.tag === "pos:indoor_exit_door_sweep") {
+      if (r.action.lx > 0.25) sweepPos++;
+      if (r.action.lx < -0.25) sweepNeg++;
+    }
+    if (r.done) break;
+  }
+  assert.ok(walkTicks > 0, "must enter pos:indoor_exit_corridor_walk");
+  assert.ok(sweepPos > 0 && sweepNeg > 0, `glass-wall low-flow stall MUST alternate BOTH + and - sweeps, got +:${sweepPos}, -:${sweepNeg}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

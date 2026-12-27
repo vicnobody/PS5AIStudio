@@ -2712,6 +2712,79 @@
           }
         }
 
+        const isUncorroboratedIndoorInVehFlicker = function (obs) {
+          // v158-pit185 (#1266 E185 c04 546t `pos:corridor_sf_drive` & c05 282t `evade_police_drive` indoor lobby cure!):
+          // Reject uncorroborated Vision `s1 === "in_vehicle"` flickers inside zero-road indoor hotel lobbies / hallways
+          // (`!engineRunning`, `gps < 0.25`, `maxRoad9 < 0.10 && rf < 0.15 && vf < 0.15 && !(egoVis && egoCov >= 0.35)`).
+          if (!obs || obs.s1 !== "in_vehicle" || obs.engineRunning === true) return false;
+          if (hasRealGps(obs, 0.25) || Boolean(obs.gpsDetected)) return false;
+          if (!hasOnFootCorridorObs(obs)) return false;
+          const hasVfU = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+          if (!hasVfU) return false;
+          const vfU = Number(obs.vehFrac);
+          const rfU = (obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac)))
+            ? Number(obs.roadFrac) : -1.0;
+          const r9U = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+          let maxR9U = -1.0;
+          if (r9U) {
+            maxR9U = 0.0;
+            for (let ui = 0; ui < 9; ui++) {
+              const urv = Number(r9U[ui]) || 0;
+              if (urv > maxR9U) maxR9U = urv;
+            }
+          }
+          const egoVisStrongU = Boolean(
+            obs.traffic && obs.traffic.egoCarVisible === true &&
+            (Number(obs.traffic.egoCarCoverage) || 0) >= 0.35
+          );
+          const egoVisAnyU = Boolean(obs.traffic && obs.traffic.egoCarVisible === true);
+          if (maxR9U >= 0 && maxR9U < 0.10 && (rfU < 0 || rfU < 0.15) && vfU < 0.15 && !egoVisStrongU) {
+            return true;
+          }
+          if (vfU < 0.08 && !egoVisAnyU && rfU >= 0 && rfU < 0.12 && (maxR9U < 0 || maxR9U < 0.15)) {
+            return true;
+          }
+          return false;
+        };
+        const isIndoorZeroRoadNoCarLobby = function (obs) {
+          // v158-pit185 (#1266 E185 c04..c06 `PEACOCK BAY` hotel lobby `[△] 現金` & checkered tile steal veto!):
+          if (!obs || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "in_vehicle") return false;
+          const rawOcrL = obs.v3LiveOCRSample || obs.ocrText || obs.hudText;
+          const ocrLStr = Array.isArray(rawOcrL) ? rawOcrL.join(" ")
+            : (rawOcrL && typeof rawOcrL === "object" ? JSON.stringify(rawOcrL) : String(rawOcrL || ""));
+          const egoVisL = Boolean(obs.traffic && obs.traffic.egoCarVisible === true);
+          const egoCovL = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage)))
+            ? Number(obs.traffic.egoCarCoverage) : 0.0;
+          const r9L = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+          let maxR9L = -1.0;
+          if (r9L) {
+            maxR9L = 0.0;
+            for (let li = 0; li < 9; li++) {
+              const lrv = Number(r9L[li]) || 0;
+              if (lrv > maxR9L) maxR9L = lrv;
+            }
+          }
+          const hasVfL = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+          const vfL = hasVfL ? Number(obs.vehFrac) : -1.0;
+          const realIndoorEgoCarL = Boolean(egoVisL && egoCovL >= 0.50 && (!hasVfL || vfL >= 0.12));
+          if (ocrLStr && /現金|收銀|櫃檯|cash\s*register|\bcash\b/i.test(ocrLStr) && !realIndoorEgoCarL && (maxR9L < 0 || maxR9L < 0.15) && (vfL < 0 || vfL < 0.15)) {
+            return true;
+          }
+          if (maxR9L < 0 || maxR9L >= 0.10 || realIndoorEgoCarL || !hasVfL) return false;
+          const rfL = (obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac)))
+            ? Number(obs.roadFrac) : 0;
+          const vfIndoorCap = rfL < 0.06 ? 0.22 : 0.12;
+          if (rfL >= 0.14 || vfL >= vfIndoorCap) return false;
+          const pkL = obs.traffic && obs.traffic.parkedCarTarget;
+          if (pkL && pkL.present === true && (Number(pkL.area) || 0) >= 0.06) return false;
+          const carsL = (obs.traffic && Array.isArray(obs.traffic.cars)) ? obs.traffic.cars : [];
+          for (let ci = 0; ci < carsL.length; ci++) {
+            const cItem = carsL[ci];
+            if (cItem && !cItem.isOversizedCommercial && (Number(cItem.area) || 0) >= 0.06) return false;
+          }
+          return true;
+        };
+
         // High-priority Survival Reflex Interrupts (swim_to_shore_sf -> evade_police_sf) before any mission stage
         const S = globalThis.__FSM_SURVIVAL_SF__;
         if (!globalShadow && c.disableSurvivalReflex !== true && S && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
@@ -2733,7 +2806,7 @@
             summary.survivalRecoveries++;
             const evRes = yield* safeCall(ctx, "evade_police_sf", Object.assign({
               maxDurationSec: 18.0,
-              causalVehicleLatch: causalVehicleLatched || ctx.obs.s1 === "in_vehicle",
+              causalVehicleLatch: causalVehicleLatched || (ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs)),
             }, c.evadePolice || {}));
             summary.lastSurvival = { skill: "evade_police_sf", result: evRes };
             if (evRes && (evRes.reason === "anti_theft_trap_escaped" || evRes.antiTheftEscaped === true)) {
@@ -2779,7 +2852,8 @@
         if (hasCredibleVehicleGps(ctx.obs)) {
           causalVehicleLatched = true;
         }
-        if (isAlreadyInVehicle(ctx.obs)) {
+        const indoorVehFlickerTop = !causalVehicleLatched && isUncorroboratedIndoorInVehFlicker(ctx.obs);
+        if (isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop) {
           summary.alreadyInVehicle = true;
           consecutiveApproachTimeouts = 0;
           consecutiveStealFails = 0;
@@ -2825,7 +2899,8 @@
           ctx.obs.s1 === "on_foot" ||
           ctx.obs.s1 === "unknown" ||
           ctx.obs.s1 === "in_combat" ||
-          ctx.obs.s1 === "indoors"
+          ctx.obs.s1 === "indoors" ||
+          indoorVehFlickerTop
         ) {
           const useAssumeAtDoor = o.assumeAtDoor && driveCycle === 0 && summary.cycles === 1;
           let sawOnFootThisSearch =
@@ -2878,6 +2953,10 @@
               return false;
             }
             if (obs.s1 !== "in_vehicle") {
+              onFootInVehStreakSec = 0;
+              return false;
+            }
+            if (isUncorroboratedIndoorInVehFlicker(obs)) {
               onFootInVehStreakSec = 0;
               return false;
             }
@@ -3015,25 +3094,51 @@
                 }
               }
               indoorExitSweeps++;
-              const doorSweepSign = (indoorExitSweeps % 2 === 1) ? 1.0 : -1.0;
+              let doorSweepSign = (indoorExitSweeps % 2 === 1) ? 1.0 : -1.0;
               let inNav = 0;
               let inStallSec = 0;
+              let inStallCount = 0;
               let inTurnLeftSec = 0;
-              while (inNav < 5.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_vehicle") {
+              while (inNav < 5.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && (ctx.obs.s1 !== "in_vehicle" || isUncorroboratedIndoorInVehFlicker(ctx.obs))) {
                 const curIn = ctx.obs || {};
-                if ((Number(curIn.roadFrac) || 0) >= 0.05 || (Number(curIn.vehFrac) || 0) >= 0.08) break;
-                if (!isIndoorZeroCarContext(curIn) && curIn.s1 === "on_foot" && (Number(curIn.roadFrac) || 0) >= 0.05) break;
                 const d9In = Array.isArray(curIn.corridorDepth9) && curIn.corridorDepth9.length >= 9 ? curIn.corridorDepth9 : null;
                 const r9In = Array.isArray(curIn.corridorRoad9) && curIn.corridorRoad9.length >= 9 ? curIn.corridorRoad9 : null;
-                const hoodIn = Array.isArray(curIn.upperHoodLCR) && curIn.upperHoodLCR.length >= 3 ? curIn.upperHoodLCR : [0.7, 0.7, 0.7];
-                const motIn = Number(curIn.motion) || 0;
-                if (motIn < 0.45 && inTurnLeftSec <= 0) {
-                  inStallSec += 0.10;
-                  if (inStallSec >= 0.90) {
-                    inStallSec = 0;
-                    inTurnLeftSec = 1.20;
+                let maxR9In = -1.0;
+                if (r9In) {
+                  maxR9In = 0.0;
+                  for (let ri = 0; ri < 9; ri++) {
+                    const rrv = Number(r9In[ri]) || 0;
+                    if (rrv > maxR9In) maxR9In = rrv;
                   }
-                } else if (motIn >= 0.90) {
+                }
+                const rfInNow = Number(curIn.roadFrac) || 0;
+                const vfInNow = Number(curIn.vehFrac) || 0;
+                if (vfInNow >= 0.08 || (rfInNow >= 0.05 && (maxR9In < 0 || maxR9In >= 0.10)) || rfInNow >= 0.14) break;
+                if (!isIndoorZeroCarContext(curIn) && curIn.s1 === "on_foot" && rfInNow >= 0.05 && (maxR9In < 0 || maxR9In >= 0.10)) break;
+                const hoodIn = Array.isArray(curIn.upperHoodLCR) && curIn.upperHoodLCR.length >= 3 ? curIn.upperHoodLCR : [0.7, 0.7, 0.7];
+                // v158-pit185 (#1266 E185 c04/c05 glass-wall stall cure in indoor_exit_corridor_walk):
+                // Read live `motionEma` + `flowMagMean`; glass-wall sliding yields `mot=0.5..1.1, flw=0.008..0.012`
+                // without hitting `mot < 0.45`. Trigger 1.45s alternating 90°-135° sweep after >= 1.15s low-flow stall!
+                const motIn = Number(curIn.motionEma !== undefined && curIn.motionEma !== null ? curIn.motionEma : curIn.motion) || 0;
+                const hasFlowIn = curIn.flowMagMean !== undefined && curIn.flowMagMean !== null && Number.isFinite(Number(curIn.flowMagMean));
+                const flowIn = hasFlowIn ? Number(curIn.flowMagMean) : 99.0;
+                const glassWallStallNow = Boolean(
+                  motIn < 0.45 ||
+                  (hasFlowIn && flowIn < 0.012) ||
+                  (hasFlowIn && motIn < 0.95 && flowIn < 0.015)
+                );
+                const stepInEst = safeDt(curIn);
+                if (glassWallStallNow && inTurnLeftSec <= 0) {
+                  inStallSec += stepInEst;
+                  if ((inStallSec + 1e-6) >= 1.15) {
+                    inStallSec = 0;
+                    inStallCount++;
+                    if (inStallCount >= 2) {
+                      doorSweepSign = -doorSweepSign;
+                    }
+                    inTurnLeftSec = 1.45;
+                  }
+                } else if ((!hasFlowIn && motIn >= 0.90) || (hasFlowIn && flowIn >= 0.020 && motIn >= 0.90)) {
                   inStallSec = 0;
                 }
                 let ix = 0.0;
@@ -3041,11 +3146,13 @@
                 let irx = 0.0;
                 let itag = "pos:indoor_exit_corridor_walk";
                 if (inTurnLeftSec > 0 || Number(hoodIn[1]) < 0.34) {
-                  const openInDir = Math.abs(Number(hoodIn[2]) - Number(hoodIn[0])) >= 0.06
-                    ? (Number(hoodIn[2]) >= Number(hoodIn[0]) ? 1.0 : -1.0)
-                    : doorSweepSign;
+                  const openInDir = (inStallCount >= 1)
+                    ? doorSweepSign
+                    : (Math.abs(Number(hoodIn[2]) - Number(hoodIn[0])) >= 0.06
+                      ? (Number(hoodIn[2]) >= Number(hoodIn[0]) ? 1.0 : -1.0)
+                      : doorSweepSign);
                   ix = 0.80 * openInDir;
-                  iy = Number(hoodIn[1]) < 0.28 ? 0.35 : -0.35;
+                  iy = (Number(hoodIn[1]) < 0.28 || inStallCount >= 1) ? 0.35 : -0.35;
                   irx = 0.42 * openInDir;
                   itag = "pos:indoor_exit_door_sweep";
                 } else if (d9In) {
@@ -3292,6 +3399,10 @@
                   }
                   let pt = 0;
                   let fwdMoveSec = 0;
+                  let fwdBurstCount = 0;
+                  let fwdPrevWasBurst = false;
+                  const prePrS = ctx.obs || {};
+                  const prePrIndoorZero = isIndoorZeroRoadNoCarLobby(prePrS);
                   while (!probeMoved && pt < 1.2 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
                     const pHood = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                       ? ctx.obs.upperHoodLCR
@@ -3300,7 +3411,7 @@
                     yield { lx: fwdLx, ly: 0, rx: 0, ry: 0, r2: 0.55, l2: 0, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_fwd" };
                     const pdt = stepDt(ctx.obs);
                     pt += pdt;
-                    if (ctx.obs.s1 === "in_vehicle") {
+                    if (ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs)) {
                       probeMoved = true;
                       break;
                     }
@@ -3311,15 +3422,21 @@
                     const flowP = hasFlowP ? Number(ctx.obs.flowMagMean) : null;
                     const rfdP = hasRfdP ? Number(ctx.obs.rawFrameDiff) : null;
                     const motP = Number(ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion) || 0;
+                    const dupP = Boolean(hasRfdP && rfdP < 0.50);
+                    const burstP = Boolean(!prePrIndoorZero && hasRfdP && rfdP >= 1.5 && motP >= 2.5 && (!hasMmP || mmP >= 1.5));
+                    if (burstP && !fwdPrevWasBurst) fwdBurstCount++;
+                    fwdPrevWasBurst = burstP;
                     if (hasMmP || hasFlowP) {
-                      if ((hasMmP && mmP >= 2.0 && (!hasFlowP || flowP >= 0.018)) || (hasFlowP && flowP >= 0.025) || (hasRfdP && rfdP >= 1.5 && motP >= 1.8)) {
+                      if ((hasMmP && mmP >= 2.0 && (!hasFlowP || flowP >= 0.018)) || (hasFlowP && flowP >= 0.025) || (hasRfdP && rfdP >= 1.5 && motP >= 1.8 && !prePrIndoorZero)) {
                         fwdMoveSec += pdt;
-                        if (fwdMoveSec >= 0.25) {
+                        if (fwdMoveSec >= 0.18 || fwdBurstCount >= 2) {
                           probeMoved = true;
                           break;
                         }
+                      } else if (dupP) {
+                        fwdMoveSec = Math.max(0, fwdMoveSec - 0.15 * pdt);
                       } else {
-                        fwdMoveSec = 0;
+                        fwdMoveSec = Math.max(0, fwdMoveSec - 0.50 * pdt);
                       }
                     } else if (motP >= 0.85) {
                       probeMoved = true;
@@ -3329,12 +3446,14 @@
                   if (!probeMoved) {
                     pt = 0;
                     let revMoveSec = 0;
+                    let revBurstCount = 0;
+                    let revPrevWasBurst = false;
                     const revProbeSign = ((summary.searchAttempts || 0) % 2 === 0) ? 1.0 : -1.0;
                     while (pt < 1.40 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
                       yield { lx: Number((0.70 * revProbeSign).toFixed(2)), ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.88, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_rev" };
                       const rdt = stepDt(ctx.obs);
                       pt += rdt;
-                      if (ctx.obs.s1 === "in_vehicle") {
+                      if (ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs)) {
                         probeMoved = true;
                         break;
                       }
@@ -3345,15 +3464,21 @@
                       const flowR = hasFlowR ? Number(ctx.obs.flowMagMean) : null;
                       const rfdR = hasRfdR ? Number(ctx.obs.rawFrameDiff) : null;
                       const motR = Number(ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion) || 0;
+                      const dupR = Boolean(hasRfdR && rfdR < 0.50);
+                      const burstR = Boolean(!prePrIndoorZero && hasRfdR && rfdR >= 1.5 && motR >= 2.5 && (!hasMmR || mmR >= 1.5));
+                      if (burstR && !revPrevWasBurst) revBurstCount++;
+                      revPrevWasBurst = burstR;
                       if (hasMmR || hasFlowR) {
-                        if ((hasMmR && mmR >= 2.0 && (!hasFlowR || flowR >= 0.018)) || (hasFlowR && flowR >= 0.025) || (hasRfdR && rfdR >= 1.5 && motR >= 1.8)) {
+                        if ((hasMmR && mmR >= 2.0 && (!hasFlowR || flowR >= 0.018)) || (hasFlowR && flowR >= 0.025) || (hasRfdR && rfdR >= 1.5 && motR >= 1.8 && !prePrIndoorZero)) {
                           revMoveSec += rdt;
-                          if (revMoveSec >= 0.25) {
+                          if (revMoveSec >= 0.16 || revBurstCount >= 2) {
                             probeMoved = true;
                             break;
                           }
+                        } else if (dupR) {
+                          revMoveSec = Math.max(0, revMoveSec - 0.15 * rdt);
                         } else {
-                          revMoveSec = 0;
+                          revMoveSec = Math.max(0, revMoveSec - 0.50 * rdt);
                         }
                       } else if (motR >= 0.65) {
                         probeMoved = true;
@@ -3697,7 +3822,7 @@
               !explicitDoorPromptNow &&
               !isTopdownHotwireActive(ctx)
             );
-            const indoorHardVetoSteal = Boolean(!globalShadow && !useAssumeAtDoor && isIndoorZeroCarContext(ctx.obs));
+            const indoorHardVetoSteal = Boolean(!globalShadow && !useAssumeAtDoor && (isIndoorZeroCarContext(ctx.obs) || isIndoorZeroRoadNoCarLobby(ctx.obs)));
             const emptyAirNoDoorOnLive = Boolean(
               indoorHardVetoSteal ||
               emptyBrickGroundNoCar ||
@@ -4363,7 +4488,7 @@
                 break;
               }
             } else {
-              summary.alreadyInVehicle = isAlreadyInVehicle(ctx.obs);
+              summary.alreadyInVehicle = isAlreadyInVehicle(ctx.obs) && (causalVehicleLatched || !isUncorroboratedIndoorInVehFlicker(ctx.obs));
               break;
             }
           }
