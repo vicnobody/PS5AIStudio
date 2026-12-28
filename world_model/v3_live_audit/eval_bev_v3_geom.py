@@ -112,12 +112,13 @@ KF_SIGMA_MEAS_X_M = 0.45             # lateral CenterNet+IPM measurement std
 KF_SIGMA_MEAS_Y_M = 0.65             # longitudinal CenterNet+IPM measurement std
 KF_GATE_MAHAL = 3.5                  # Mahalanobis association gate
 KF_GATE_EUCLID_M = 3.2               # hard Euclidean fallback gate
-KF_CONFIRM_HITS = 2                  # hits before predictive DWA / TTC active (or single hit prob >= 0.55)
+KF_CONFIRM_HITS = 3                  # hits before predictive DWA / <1.5s TTC active (eliminates 2-frame parked-car velocity spikes)
 KF_MAX_MISSED = 4                    # coast frames (~0.13s @ 30fps) before prune
 KF_MAX_SPEED_MPS = 35.0              # physical speed clamp for tracked vehicles
 KF_TTC_MAX_SEC = 5.0                 # TTC horizon cap
-KF_PRED_HORIZONS_SEC = (0.5, 1.0)    # predictive DWA check times
+KF_PRED_MAX_HORIZON_SEC = 1.0        # exact arrival-time predictive DWA horizon clamp [0.08, 1.0]s
 KF_PRED_MARGIN_M = 0.25              # safety inflation around predicted track footprint
+KF_SEED_EXTRA_FWD_M = 3.5            # extra lookahead beyond 8m grid for Kalman seeding (preserves night oncoming range under P3 pitch)
 
 # ---------------------------------------------------------------------------
 # Pillar #3 — Dynamic Pitch (Road Depth Slope) & Log-Odds Bayesian Constants
@@ -281,18 +282,20 @@ def extract_minimap_bev_prior(
     zeros = np.zeros((GRID_N, GRID_N), dtype=np.float32)
     h, w = bgr.shape[:2]
     if h < 64 or w < 64:
-        return {"mm_bldg": zeros, "mm_road": zeros, "mm_water": zeros, "mm_gps": zeros, "conf": 0.0, "mpp": MM_MPP_720P_BASE, "is_red": False, "is_night": False, "span": 0.0}
+        return {"mm_bldg": zeros, "mm_road": zeros, "mm_water": zeros, "mm_gps": zeros, "conf": 0.0, "mpp": MM_MPP_720P_BASE, "is_red": False, "is_night": False, "is_wanted": False, "flash_frac": 0.0, "roi_mean_b_minus_r": 0.0, "span": 0.0}
 
     x0, x1 = int(round(w * MM_ROI_X0)), int(round(w * MM_ROI_X1))
     y0, y1 = int(round(h * MM_ROI_Y0)), int(round(h * MM_ROI_Y1))
     roi = bgr[y0:y1, x0:x1]
     rh, rw = roi.shape[:2]
     if rh < 24 or rw < 24:
-        return {"mm_bldg": zeros, "mm_road": zeros, "mm_water": zeros, "mm_gps": zeros, "conf": 0.0, "mpp": MM_MPP_720P_BASE, "is_red": False, "is_night": False, "span": 0.0}
+        return {"mm_bldg": zeros, "mm_road": zeros, "mm_water": zeros, "mm_gps": zeros, "conf": 0.0, "mpp": MM_MPP_720P_BASE, "is_red": False, "is_night": False, "is_wanted": False, "flash_frac": 0.0, "roi_mean_b_minus_r": 0.0, "span": 0.0}
 
     rgb = cv2.cvtColor(roi, cv2.COLOR_BGR2RGB).astype(np.float32)
     r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
     lum = (r + g + b) / 3.0
+    roi_mean_b_minus_r = float((b - r).mean())
+    is_wanted_row = bool(row.get("isWanted") or (float(row.get("wantedLevel") or 0) > 0))
     cmax = np.maximum(np.maximum(r, g), b)
     cmin = np.minimum(np.minimum(r, g), b)
 
@@ -300,7 +303,7 @@ def extract_minimap_bev_prior(
     is_flash = ((r >= 195) & ((r - g) >= 105) & ((r - b) >= 105)) | ((b >= 165) & ((b - r) >= 60) & ((b - g) >= 35))
     flash_frac = float(is_flash.mean())
     if flash_frac >= MM_FLASH_ABORT_FRAC:
-        return {"mm_bldg": zeros, "mm_road": zeros, "mm_water": zeros, "mm_gps": zeros, "conf": 0.0, "mpp": MM_MPP_720P_BASE, "is_red": True, "is_night": False, "span": 0.0}
+        return {"mm_bldg": zeros, "mm_road": zeros, "mm_water": zeros, "mm_gps": zeros, "conf": 0.0, "mpp": MM_MPP_720P_BASE, "is_red": True, "is_night": False, "is_wanted": True, "flash_frac": flash_frac, "roi_mean_b_minus_r": roi_mean_b_minus_r, "span": 0.0}
 
     # 2) Active GPS route detection (Mint-Cyan / Purple / Yellow) BEFORE wanted un-mixing
     is_cyan_gps = (g > 170) & (b > 150) & ((g - r) > 55) & ((b - r) > 55) & (np.abs(g - b) <= 45) & ((b - g) < 42)
@@ -341,7 +344,7 @@ def extract_minimap_bev_prior(
     # 4) Detect daytime/nighttime theme & water (exact Swift Stage-5.6.8 thresholds!)
     non_black = (lum0 >= 12.0) & (~is_gps) & (~is_flash)
     if int(non_black.sum()) < 200:
-        return {"mm_bldg": zeros, "mm_road": zeros, "mm_water": zeros, "mm_gps": zeros, "conf": 0.0, "mpp": MM_MPP_720P_BASE, "is_red": is_red_wanted, "is_night": False, "span": 0.0}
+        return {"mm_bldg": zeros, "mm_road": zeros, "mm_water": zeros, "mm_gps": zeros, "conf": 0.0, "mpp": MM_MPP_720P_BASE, "is_red": is_red_wanted, "is_night": False, "is_wanted": is_wanted_row, "flash_frac": flash_frac, "roi_mean_b_minus_r": roi_mean_b_minus_r, "span": 0.0}
 
     p85_lum_all = float(np.percentile(lum0[non_black], 85))
     p85_br_all = float(np.percentile((b0 - r0)[non_black], 85))
@@ -467,6 +470,9 @@ def extract_minimap_bev_prior(
         "mpp": round(mpp, 4),
         "is_red": is_red_wanted,
         "is_night": is_night,
+        "is_wanted": is_wanted_row,
+        "flash_frac": round(flash_frac, 4),
+        "roi_mean_b_minus_r": round(roi_mean_b_minus_r, 2),
         "span": round(span, 2),
         "roi_vis": roi,
         "bldg_roi": bldg_roi,
@@ -489,12 +495,13 @@ class Kalman2DTrack:
         self.vx = 0.0
         self.vy = 0.0
         # Decoupled 2x2 covariances for (x, vx) and (y, vy) -> 6 scalar floats, ZERO matrix inversions!
+        # Tight initial velocity prior (`std_vx=3 m/s, std_vy=4 m/s`) prevents 2-frame velocity spikes on parked cars!
         self.pxx = KF_SIGMA_MEAS_X_M ** 2
         self.pxv = 0.0
-        self.pvv = 25.0  # initial velocity std = 5 m/s
+        self.pvv = 9.0
         self.pyy = KF_SIGMA_MEAS_Y_M ** 2
         self.pyv = 0.0
-        self.pvyv = 36.0  # initial velocity std = 6 m/s
+        self.pvyv = 16.0
         self.w_m = w_m
         self.l_m = l_m
         self.prob = prob
@@ -627,11 +634,16 @@ class Kalman2DVehicleTracker:
             tr = self.tracks[ti]
             det = detections[di]
             zx, zy = float(det["x"]), float(det["y"])
+            is_clipped = bool(det.get("clipped", False))
+            # Border-clip guard (#1801 Catch #3): when a roadside car clips the image border,
+            # inflate R_meas 4x and freeze velocity Kalman gain (`kx1 = ky1 = 0`) so bbox truncation
+            # never hallucinates cross-road velocity!
+            r_mult = 4.0 if is_clipped else 1.0
 
             # Closed-form scalar Kalman update for (x, vx)
-            sx = tr.pxx + rx2
+            sx = tr.pxx + rx2 * r_mult
             kx0 = tr.pxx / sx
-            kx1 = tr.pxv / sx
+            kx1 = 0.0 if is_clipped else (tr.pxv / sx)
             ix = zx - tr.x
             tr.x += kx0 * ix
             tr.vx = float(np.clip(tr.vx + kx1 * ix, -KF_MAX_SPEED_MPS, KF_MAX_SPEED_MPS))
@@ -641,9 +653,9 @@ class Kalman2DVehicleTracker:
             tr.pxx, tr.pxv, tr.pvv = pxx_n, pxv_n, pvv_n
 
             # Closed-form scalar Kalman update for (y, vy)
-            sy = tr.pyy + ry2
+            sy = tr.pyy + ry2 * r_mult
             ky0 = tr.pyy / sy
-            ky1 = tr.pyv / sy
+            ky1 = 0.0 if is_clipped else (tr.pyv / sy)
             iy = zy - tr.y
             tr.y += ky0 * iy
             tr.vy = float(np.clip(tr.vy + ky1 * iy, -KF_MAX_SPEED_MPS, KF_MAX_SPEED_MPS))
@@ -655,7 +667,8 @@ class Kalman2DVehicleTracker:
             tr.w_m = 0.70 * tr.w_m + 0.30 * float(det["w_m"])
             tr.l_m = 0.70 * tr.l_m + 0.30 * float(det["l_m"])
             tr.prob = max(tr.prob * 0.85, float(det["prob"]))
-            tr.hits += 1
+            if not is_clipped:
+                tr.hits += 1
             tr.missed = 0
 
         # 3) Spawn new tracks for unmatched detections (up to KF_MAX_TRACKS = 12)
@@ -678,13 +691,14 @@ class Kalman2DVehicleTracker:
         for tr in self.tracks:
             if tr.missed > KF_MAX_MISSED:
                 continue
-            if tr.y < (FWD_MIN_M - 1.5) or tr.y > (FWD_MAX_M + 2.5) or abs(tr.x) > (LAT_HALF_M + 1.5):
+            if tr.y < (FWD_MIN_M - 1.5) or tr.y > (FWD_MAX_M + KF_SEED_EXTRA_FWD_M + 1.5) or abs(tr.x) > (LAT_HALF_M + 2.0):
                 continue
             kept.append(tr)
-            confirmed = (tr.hits >= KF_CONFIRM_HITS) or (tr.prob >= 0.58)
-            # Relative velocity in ego frame (stationary parked car has vx=0, vy=0 -> vy_rel = -v_ego!)
-            vx_rel = tr.vx + yaw_ego_rad_s * tr.y
-            vy_rel = tr.vy - v_ego_mps - yaw_ego_rad_s * tr.x
+            confirmed = tr.hits >= KF_CONFIRM_HITS
+            # Exact time-derivative of ego rigid-body predict (`+dpsi` = yaw RIGHT in `+x=right, +y=fwd`):
+            #   x'(dt) = x + (vx - yaw*y)*dt ;  y'(dt) = y + (vy - v_ego + yaw*x)*dt
+            vx_rel = tr.vx - yaw_ego_rad_s * tr.y
+            vy_rel = tr.vy - v_ego_mps + yaw_ego_rad_s * tr.x
             ttc = compute_swept_box_ttc(tr.x, tr.y, vx_rel, vy_rel, tr.w_m, tr.l_m) if confirmed else 99.0
             tr.ttc_sec = ttc
             if confirmed:
@@ -824,6 +838,7 @@ class BEVV3ConfigurableGrid:
         self.cum_wallpin_drift_m = 0.0
         self.wallpin_frames = 0
         self.legacy_r2_drift_m = 0.0
+        self.recent_siren_sec = 0.0
 
     def reset(self) -> None:
         self.static_occ.fill(0.0)
@@ -845,6 +860,7 @@ class BEVV3ConfigurableGrid:
         self.cum_wallpin_drift_m = 0.0
         self.wallpin_frames = 0
         self.legacy_r2_drift_m = 0.0
+        self.recent_siren_sec = 0.0
 
     def _warp_layer(self, grid: np.ndarray, ds_m: float, dpsi_rad: float) -> np.ndarray:
         if abs(ds_m) < 1e-6 and abs(dpsi_rad) < 1e-6:
@@ -1065,7 +1081,8 @@ class BEVV3ConfigurableGrid:
             if not below_hor[v_bot, u_mid]:
                 continue
             z_bot = float(z_ipm[v_bot, u_mid])
-            if z_bot < 2.2 or z_bot > (CAM_BEHIND_EGO_M + FWD_MAX_M + 1.0):
+            # Widen Kalman seeding z_bot range (+3.5m beyond 8m grid) so steeper night P3 pitch never shortens oncoming tracking!
+            if z_bot < 2.2 or z_bot > (CAM_BEHIND_EGO_M + FWD_MAX_M + KF_SEED_EXTRA_FWD_M):
                 continue
             fwd_bot = z_bot - CAM_BEHIND_EGO_M
             lat_l = ((u_l - _CX) / FX_PX) * z_bot
@@ -1076,23 +1093,26 @@ class BEVV3ConfigurableGrid:
                 lat_l, lat_r = mid_lat - 0.5 * max_w, mid_lat + 0.5 * max_w
             obj_depth_m = 0.65 if ci == DET_CLS_PERSON else 2.4
             fwd_top = fwd_bot + obj_depth_m
-            if fwd_top < FWD_MIN_M or fwd_bot >= FWD_MAX_M:
+            if fwd_top < FWD_MIN_M or fwd_bot >= (FWD_MAX_M + KF_SEED_EXTRA_FWD_M):
                 continue
-            r0 = int(np.clip((FWD_MAX_M - fwd_top) / CELL_M, 0, GRID_N - 1))
-            r1 = int(np.clip((FWD_MAX_M - fwd_bot) / CELL_M, 0, GRID_N - 1))
-            c0 = int(np.clip((min(lat_l, lat_r) + LAT_HALF_M) / CELL_M, 0, GRID_N - 1))
-            c1 = int(np.clip((max(lat_l, lat_r) + LAT_HALF_M) / CELL_M, 0, GRID_N - 1))
-            if r1 >= r0 and c1 >= c0:
-                val_d = min(0.95, 0.35 + 0.65 * prob)
-                dyn_inst[r0 : r1 + 1, c0 : c1 + 1] = np.maximum(dyn_inst[r0 : r1 + 1, c0 : c1 + 1], val_d)
-                kf_dets.append({
-                    "ci": ci,
-                    "x": 0.5 * (lat_l + lat_r),
-                    "y": fwd_bot + 0.5 * obj_depth_m,
-                    "w_m": max(0.5, abs(lat_r - lat_l)),
-                    "l_m": obj_depth_m,
-                    "prob": prob,
-                })
+            border_clipped = (u0 <= 3) or (u1 >= SEM_W - 4) or (v1 >= SEM_H - 4)
+            kf_dets.append({
+                "ci": ci,
+                "x": 0.5 * (lat_l + lat_r),
+                "y": fwd_bot + 0.5 * obj_depth_m,
+                "w_m": max(0.5, abs(lat_r - lat_l)),
+                "l_m": obj_depth_m,
+                "prob": prob,
+                "clipped": border_clipped,
+            })
+            if fwd_bot < FWD_MAX_M:
+                r0 = int(np.clip((FWD_MAX_M - fwd_top) / CELL_M, 0, GRID_N - 1))
+                r1 = int(np.clip((FWD_MAX_M - fwd_bot) / CELL_M, 0, GRID_N - 1))
+                c0 = int(np.clip((min(lat_l, lat_r) + LAT_HALF_M) / CELL_M, 0, GRID_N - 1))
+                c1 = int(np.clip((max(lat_l, lat_r) + LAT_HALF_M) / CELL_M, 0, GRID_N - 1))
+                if r1 >= r0 and c1 >= c0:
+                    val_d = min(0.95, 0.35 + 0.65 * prob)
+                    dyn_inst[r0 : r1 + 1, c0 : c1 + 1] = np.maximum(dyn_inst[r0 : r1 + 1, c0 : c1 + 1], val_d)
 
         # Exclude ego car interior
         static_inst[_EGO_FP_MASK] = 0.0
@@ -1105,8 +1125,23 @@ class BEVV3ConfigurableGrid:
             "mm_road": np.zeros((GRID_N, GRID_N), dtype=np.float32),
             "mm_water": np.zeros((GRID_N, GRID_N), dtype=np.float32),
             "mm_gps": np.zeros((GRID_N, GRID_N), dtype=np.float32),
-            "conf": 0.0, "mpp": MM_MPP_720P_BASE, "is_red": False, "is_night": False, "span": 0.0,
+            "conf": 0.0, "mpp": MM_MPP_720P_BASE, "is_red": False, "is_night": False,
+            "is_wanted": False, "flash_frac": 0.0, "roi_mean_b_minus_r": 0.0, "span": 0.0,
         }
+        # Siren-fade cooldown (`1.5s`) protects `lo_water` against blue police strobe fade-in/out (#1801 Catch #2)
+        if mm_info["is_wanted"] or mm_info["is_red"] or float(mm_info["flash_frac"]) >= 0.05:
+            self.recent_siren_sec = 1.5
+        else:
+            self.recent_siren_sec = max(0.0, self.recent_siren_sec - dt)
+        mm_geo = row.get("minimapGeo") if isinstance(row.get("minimapGeo"), dict) else None
+        geo_water_ok = True if mm_geo is None else (max(float(mm_geo.get("waterAhead") or 0.0), float(mm_geo.get("waterLeft") or 0.0), float(mm_geo.get("waterRight") or 0.0)) > 0.05)
+        allow_mm_water = (
+            (not mm_info["is_wanted"])
+            and (not mm_info["is_red"])
+            and (self.recent_siren_sec <= 0.0)
+            and (float(mm_info["roi_mean_b_minus_r"]) < 10.0)
+            and geo_water_ok
+        )
         self.mm_bldg = mm_info["mm_bldg"]
         self.mm_road = mm_info["mm_road"]
         self.mm_gps = mm_info["mm_gps"]
@@ -1174,10 +1209,11 @@ class BEVV3ConfigurableGrid:
                     cur = self.lo_static[mm_rd_m]
                     self.lo_static[mm_rd_m] = np.where(cur > LO_MM_ROAD_FLOOR, np.maximum(LO_MM_ROAD_FLOOR, cur - dec), cur)
                     self.lo_road[mm_rd_m] = np.minimum(2.5, self.lo_road[mm_rd_m] + 0.35 * mm_conf * self.mm_road[mm_rd_m])
-                # Minimap water prior
-                mm_wat_m = (mm_info["mm_water"] >= 0.50) & (road_inst < 0.40)
-                if mm_wat_m.any():
-                    self.lo_water[mm_wat_m] = np.minimum(LO_MM_BLDG_CAP, self.lo_water[mm_wat_m] + 0.45 * mm_conf)
+                # Minimap water prior (strictly gated off during wanted / siren fade-in-out / blue ROI tint!)
+                if allow_mm_water:
+                    mm_wat_m = (mm_info["mm_water"] >= 0.50) & (road_inst < 0.40)
+                    if mm_wat_m.any():
+                        self.lo_water[mm_wat_m] = np.minimum(LO_MM_BLDG_CAP, self.lo_water[mm_wat_m] + 0.45 * mm_conf)
 
             self.lo_static[_EGO_FP_MASK] = LO_MIN
             self.lo_water[_EGO_FP_MASK] = LO_MIN
@@ -1346,32 +1382,28 @@ class BEVV3ConfigurableGrid:
                     blocked = True
                     break
 
-                # (b) Pillar #2 Predictive `t + 0.5s` & `t + 1.0s` Kalman Dynamic Trajectory Check!
+                # (b) Pillar #2 Predictive Kalman Dynamic Trajectory Check at ego's EXACT arrival time `tp = clamp(tau_s, 0.08, 1.0)`!
                 if tr_list:
-                    tau_s = min(1.0, s / eff_spd)
-                    hit_pred = False
-                    for tr in tr_list:
-                        # Only predict actively moving or approaching tracks (`hits >= 2`)
-                        if int(tr["hits"]) < KF_CONFIRM_HITS:
-                            continue
-                        hx = 0.5 * float(tr["wM"]) + EGO_HALF_W_M + KF_PRED_MARGIN_M
-                        hy = 0.5 * float(tr["lM"]) + 0.50 + KF_PRED_MARGIN_M
-                        for tp in (min(tau_s, KF_PRED_HORIZONS_SEC[0]), min(tau_s, KF_PRED_HORIZONS_SEC[1])):
-                            if tp <= 0.08:
+                    tau_s = s / eff_spd
+                    if 0.08 <= tau_s <= KF_PRED_MAX_HORIZON_SEC:
+                        tp = float(tau_s)
+                        hit_pred = False
+                        for tr in tr_list:
+                            if int(tr["hits"]) < KF_CONFIRM_HITS:
                                 continue
-                            # Predicted track center in current ego coordinates at time `t + tp`
+                            hx = 0.5 * float(tr["wM"]) + EGO_HALF_W_M + KF_PRED_MARGIN_M
+                            hy = 0.5 * float(tr["lM"]) + 0.50 + KF_PRED_MARGIN_M
+                            # Predicted track center in current ego coordinates at ego's arrival time `t + tp`
                             tx_p = float(tr["x"]) + float(tr["vx"]) * tp
                             ty_p = float(tr["y"]) + float(tr["vy"]) * tp
                             if abs(x_c - tx_p) <= hx and abs(y_c - ty_p) <= hy:
                                 hit_pred = True
                                 break
                         if hit_pred:
+                            blocked = True
+                            pred_blocked = True
+                            pred_extra_blocks += 1
                             break
-                    if hit_pred:
-                        blocked = True
-                        pred_blocked = True
-                        pred_extra_blocks += 1
-                        break
 
                 pts.append((x_c, y_c))
                 clear_m = s
@@ -1919,19 +1951,22 @@ def run_ablation(args: argparse.Namespace) -> Dict[str, Any]:
             "turnYawTaperRadS": [MM_TURN_YAW_START_RAD_S, MM_TURN_YAW_ZERO_RAD_S],
             "elevAttenOnMinimapRoad": MM_ELEV_ATTEN_ON_ROAD,
             "arrowHeadingSource": "minimapNav.arrowHeadingDeg (clamped [-45, +45] deg, fallback 0.0 deg camera-up)",
+            "waterSirenGuard": "Suppress mm_water whenever isWanted || isRedWanted || recentSirenSec(1.5s) > 0 || roiMean(B-R) >= 10 || (minimapGeo present && max(water) <= 0.05)",
             "iconExclusion": "(sat0 >= 38 && !isWater && !isGps) || lum0 >= 225 || distFromArrow <= arrowExclRadius",
             "bayOpenGuard": "route.destInMinimap && destDistNorm<=0.35 && !isWanted -> clear bldg prior in 1.6m radius at destBearing",
             "metalPassBudget": "Single 128x128 MTLTexture crop + 48x48 per-cell texture fetch (~0.04 ms M4 Metal)",
         },
         "pillar2KalmanTrackerAndPredictiveDWA": {
             "maxTracks": KF_MAX_TRACKS,
-            "stateVector": "[x, y, vx_ground_in_ego, vy_ground_in_ego] + decoupled 2x2 covariances (pxx, pxv, pvv, pyy, pyv, pvyv)",
+            "stateVector": "[x, y, vx_ground_in_ego, vy_ground_in_ego] + decoupled 2x2 covariances (pxx, pxv, pvv=9, pyy, pyv, pvyv=16)",
             "egoCompPredict": "x1=x+vx*dt; y1=y+vy*dt; x'=x1*cos(dpsi)-(y1-ds)*sin(dpsi); y'=x1*sin(dpsi)+(y1-ds)*cos(dpsi); rotate (vx,vy) by dpsi",
-            "relVelocityFormula": "vx_rel = vx + yaw_rad_s * y; vy_rel = vy - v_ego_mps - yaw_rad_s * x",
-            "noise": {"sigmaAccelMps2": KF_SIGMA_ACCEL_MPS2, "sigmaMeasXM": KF_SIGMA_MEAS_X_M, "sigmaMeasYM": KF_SIGMA_MEAS_Y_M},
+            "relVelocityFormula": "vx_rel = vx - yaw_rad_s * y; vy_rel = vy - v_ego_mps + yaw_rad_s * x",
+            "noise": {"sigmaAccelMps2": KF_SIGMA_ACCEL_MPS2, "sigmaMeasXM": KF_SIGMA_MEAS_X_M, "sigmaMeasYM": KF_SIGMA_MEAS_Y_M, "initVelVar": [9.0, 16.0]},
+            "borderClipGuard": "When u0<=3 || u1>=SEM_W-4 || v1>=SEM_H-4: inflate R_meas 4x and freeze velocity Kalman gain (kx1=ky1=0) + do not increment hits",
+            "seedingLookaheadExtraM": KF_SEED_EXTRA_FWD_M,
             "association": {"mahalGate": KF_GATE_MAHAL, "euclidGateM": KF_GATE_EUCLID_M, "confirmHits": KF_CONFIRM_HITS, "maxMissedFrames": KF_MAX_MISSED},
             "ttcFormula": "Closed-form 2D Minkowski slab intersection against ego (2.0m x 4.5m) + track (w_m x l_m) + 0.15m margin, capped [0, 5.0s]",
-            "predictiveDWA": {"horizonsSec": list(KF_PRED_HORIZONS_SEC), "marginM": KF_PRED_MARGIN_M, "minEffSpeedMps": 2.5},
+            "predictiveDWA": {"exactArrivalTimeRangeSec": [0.08, KF_PRED_MAX_HORIZON_SEC], "marginM": KF_PRED_MARGIN_M, "minEffSpeedMps": 2.5},
             "swiftCpuBudget": "< 0.02 ms CPU for 12 tracks (zero heap allocations, fixed stack/ContiguousArray)",
         },
         "pillar3DynamicPitchAndLogOdds": {
