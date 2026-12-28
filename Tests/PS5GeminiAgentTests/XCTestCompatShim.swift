@@ -296,6 +296,12 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func vfd_vehicleFrameDepthProjectionAllAnglesAndFSMSerialization() throws {
         try runSkipping { try WorldModelV40Tests().testVehicleFrameDepthProjectionAllAnglesAndFSMSerialization() }
     }
+    @Test func v41_packNavCond8OrderZeroAtZeroAndSymmetry() {
+        WorldModelV40Tests().testV41PackNavCond8OrderZeroAtZeroAndSymmetry()
+    }
+    @Test func v41_parseS0OutputSingleAxisPedal5DAndBundleDiscoveryPriority() throws {
+        try runSkipping { try WorldModelV40Tests().testV41ParseS0OutputSingleAxisPedal5DAndBundleDiscoveryPriority() }
+    }
 }
 
 @_cdecl("ps5_run_all_tests")
@@ -335,6 +341,8 @@ public func ps5_run_all_tests() -> Int32 {
         ("WorldModelV40Tests.testGPUFeatureRegistryPersistenceAndFSMCtxGpu", { try WorldModelV40Tests().testGPUFeatureRegistryPersistenceAndFSMCtxGpu() }),
         ("WorldModelV40Tests.testNighttimeDarkThemeMinimapWaterAndShoreDetection", { try WorldModelV40Tests().testNighttimeDarkThemeMinimapWaterAndShoreDetection() }),
         ("WorldModelV40Tests.testVehicleFrameDepthProjectionAllAnglesAndFSMSerialization", { try WorldModelV40Tests().testVehicleFrameDepthProjectionAllAnglesAndFSMSerialization() }),
+        ("WorldModelV40Tests.testV41PackNavCond8OrderZeroAtZeroAndSymmetry", { WorldModelV40Tests().testV41PackNavCond8OrderZeroAtZeroAndSymmetry() }),
+        ("WorldModelV40Tests.testV41ParseS0OutputSingleAxisPedal5DAndBundleDiscoveryPriority", { try WorldModelV40Tests().testV41ParseS0OutputSingleAxisPedal5DAndBundleDiscoveryPriority() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
     var passed = 0

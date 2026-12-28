@@ -1387,4 +1387,201 @@ final class WorldModelV40Tests: XCTestCase {
         XCTAssertGreaterThan(pTinyAngle.carClearanceLCR[1], 0.80, "Ego rear bumper at y>=77% must NOT contaminate carClearanceLCR[1]!")
         XCTAssertEqual(pTinyAngle.carUpperClearC, pZeroDepth.carUpperClearC, accuracy: 0.02)
     }
+
+    // MARK: - V4.1 Stage 0 CoreML I/O Contract Tests (#1702/#1704/#1705)
+
+    func testV41PackNavCond8OrderZeroAtZeroAndSymmetry() {
+        // 1) Active GPS navigation matching real E207/E208 .actions.jsonl values
+        let routeLeft = V3RouteSnapshot(
+            active: true,
+            steer4: [-0.354, -0.185, -0.267, -0.867],
+            turnAheadDeg: -65.0,
+            destInMinimap: true,
+            destBearing: -0.25,
+            destDistNorm: 0.30
+        )
+        let navLeft = V3MinimapNavSnapshot(
+            arrowDetected: true, arrowHeadingDeg: 0.0, arrowConfidence: 0.95, arrowNormX: 0.5, arrowNormY: 0.5,
+            gpsRouteDetected: true, gpsRouteColor: "mint_cyan", gpsConf: 0.92, gpsHeadingDeg: -30.0,
+            correctedTurnDeg: -30.0, correctedNavSteer: -0.3824, depthAlignedBias: 0.0,
+            minimapNearSteer: -0.2695, minimapFarSteer: -0.5649, minimapTurnAhead: 0.6214,
+            route: routeLeft
+        )
+        let fL = WorldModelV3Pipeline.packNavCond8(navLeft)
+        XCTAssertEqual(fL.count, 8)
+        XCTAssertEqual(Double(fL[0]), 1.0, accuracy: 1e-6)             // nav_valid
+        XCTAssertEqual(Double(fL[1]), 0.92, accuracy: 1e-5)            // gps_conf
+        XCTAssertEqual(Double(fL[2]), -0.3824, accuracy: 1e-4)         // nav_steer
+        XCTAssertEqual(Double(fL[3]), -0.2695, accuracy: 1e-4)         // near_steer
+        XCTAssertEqual(Double(fL[4]), -0.5649, accuracy: 1e-4)         // far_steer
+        XCTAssertEqual(Double(fL[5]), 0.6214, accuracy: 1e-4)          // turn_ahead_sev
+        XCTAssertEqual(Double(fL[6]), -65.0 / 90.0, accuracy: 1e-4)    // turn_ahead_signed
+        XCTAssertEqual(Double(fL[7]), 0.70, accuracy: 1e-5)            // dest_prox = 1 - 0.30
+
+        // 2) Counterfactual Left<->Right mirror symmetry: negating [2, 3, 4, 6] preserves [0, 1, 5, 7]!
+        let routeRight = V3RouteSnapshot(
+            active: true,
+            steer4: [0.354, 0.185, 0.267, 0.867],
+            turnAheadDeg: 65.0,
+            destInMinimap: true,
+            destBearing: 0.25,
+            destDistNorm: 0.30
+        )
+        let navRight = V3MinimapNavSnapshot(
+            arrowDetected: true, arrowHeadingDeg: 0.0, arrowConfidence: 0.95, arrowNormX: 0.5, arrowNormY: 0.5,
+            gpsRouteDetected: true, gpsRouteColor: "mint_cyan", gpsConf: 0.92, gpsHeadingDeg: 30.0,
+            correctedTurnDeg: 30.0, correctedNavSteer: 0.3824, depthAlignedBias: 0.0,
+            minimapNearSteer: 0.2695, minimapFarSteer: 0.5649, minimapTurnAhead: 0.6214,
+            route: routeRight
+        )
+        let fR = WorldModelV3Pipeline.packNavCond8(navRight)
+        for idx in [0, 1, 5, 7] { XCTAssertEqual(fR[idx], fL[idx], accuracy: 1e-6) }
+        for idx in [2, 3, 4, 6] { XCTAssertEqual(fR[idx], -fL[idx], accuracy: 1e-6) }
+
+        // 3) Strict Zero-at-Zero invariant when nav_valid == 0 (gpsConf < 0.25 && !route.active)
+        let staleInactive = V3MinimapNavSnapshot(
+            arrowDetected: false, arrowHeadingDeg: 0.0, arrowConfidence: 0.0, arrowNormX: 0.5, arrowNormY: 0.5,
+            gpsRouteDetected: false, gpsRouteColor: "none", gpsConf: 0.12, gpsHeadingDeg: 0.0,
+            correctedTurnDeg: 45.0, correctedNavSteer: 0.80, depthAlignedBias: 0.0,
+            minimapNearSteer: 0.70, minimapFarSteer: -0.90, minimapTurnAhead: 0.85,
+            route: V3RouteSnapshot(active: false, steer4: [0, 0, 0, 0], turnAheadDeg: -80.0, destInMinimap: true, destBearing: 0.1, destDistNorm: 0.2)
+        )
+        XCTAssertEqual(WorldModelV3Pipeline.packNavCond8(staleInactive), [0, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(WorldModelV3Pipeline.packNavCond8(.empty), [0, 0, 0, 0, 0, 0, 0, 0])
+
+        // 4) Non-finite & out-of-range clamping safety
+        let extremeNav = V3MinimapNavSnapshot(
+            arrowDetected: true, arrowHeadingDeg: 0.0, arrowConfidence: 1.0, arrowNormX: 0.5, arrowNormY: 0.5,
+            gpsRouteDetected: true, gpsRouteColor: "mint_cyan", gpsConf: 1.8, gpsHeadingDeg: 0.0,
+            correctedTurnDeg: 0.0, correctedNavSteer: .nan, depthAlignedBias: 0.0,
+            minimapNearSteer: -2.5, minimapFarSteer: 2.5, minimapTurnAhead: 1.5,
+            route: V3RouteSnapshot(active: true, steer4: [0, 0, 0, 0], turnAheadDeg: 180.0, destInMinimap: false, destBearing: 0.0, destDistNorm: 0.1)
+        )
+        let fE = WorldModelV3Pipeline.packNavCond8(extremeNav)
+        XCTAssertTrue(fE.allSatisfy { $0.isFinite })
+        XCTAssertEqual(fE[0], 1.0)
+        XCTAssertEqual(fE[1], 1.0)
+        XCTAssertEqual(fE[2], 0.0)
+        XCTAssertEqual(fE[3], -1.0)
+        XCTAssertEqual(fE[4], 1.0)
+        XCTAssertEqual(fE[5], 1.0)
+        XCTAssertEqual(fE[6], 1.0)
+        XCTAssertEqual(fE[7], 0.0) // destInMinimap == false -> dest_prox == 0.0
+    }
+
+    func testV41ParseS0OutputSingleAxisPedal5DAndBundleDiscoveryPriority() throws {
+        // 1) Pure single-axis pedal decoder invariant: r2 * l2 === 0.0 ALWAYS
+        for p in [-1.5, -1.0, -0.65, -0.001, 0.0, 0.001, 0.75, 1.0, 1.5, Double.nan, Double.infinity] {
+            let dec = WorldModelV3Pipeline.decodeSingleAxisPedal(p)
+            XCTAssertTrue(dec.r2.isFinite && dec.l2.isFinite)
+            XCTAssertGreaterThanOrEqual(dec.r2, 0.0)
+            XCTAssertLessThanOrEqual(dec.r2, 1.0)
+            XCTAssertGreaterThanOrEqual(dec.l2, 0.0)
+            XCTAssertLessThanOrEqual(dec.l2, 1.0)
+            XCTAssertEqual(dec.r2 * dec.l2, 0.0, accuracy: 1e-12, "Single-axis pedal MUST guarantee 0.0000% r2*l2 overlap!")
+        }
+
+        // 2) Auto-detected V4.1 5D act_cont [1, 5] & act_chunk [1, 4, 5] in parseS0Output
+        let pipe = WorldModelV3Pipeline()
+        let baseDict: [String: Any] = [
+            "act_conf": try makeArray1D([0.90]),
+            "btn_prob_cal": try makeArray1D([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            "risk_prob_cal": try makeArray1D([0.12]),
+            "stuck_logit": try makeArray1D([-3.5]),
+            "traj5": try makeArray2D([[0, 0.2], [0, 0.4], [0, 0.6], [0, 0.8], [0, 1.0]]),
+            "mem_target_bearing": try makeArray1D([0, 1]),
+            "mem_hit_prob": try makeArray1D([0.0]),
+            "stage_done_prob": try makeArray1D([0.05]),
+            "ego_speed": try makeArray1D([0.40, 0.02]),
+            "skill_logits": try makeArray1D([3.0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]),
+            "flow_yaw_rate": try makeArray1D([-0.35])
+        ]
+
+        // 2a) Throttle pedal (+0.72) + mixed throttle/brake/coast 4x5 act_chunk -> expands cleanly to 4x6 with 0.0000% r2+l2!
+        var thrDict = baseDict
+        thrDict["act_cont"] = try makeArray1D([-0.42, 0.05, 0.0, 0.0, 0.72])
+        thrDict["act_chunk"] = try makeArray2D([
+            [-0.42, 0.05, 0.0, 0.0, 0.72],
+            [-0.55, 0.00, 0.0, 0.0, -0.45],
+            [-0.30, 0.00, 0.0, 0.0, 0.00],
+            [0.10, 0.00, 0.0, 0.0, 0.60]
+        ])
+        let s0Thr = pipe.parseS0Output(
+            wmOut: try MLDictionaryFeatureProvider(dictionary: thrDict),
+            oodConf: 0.92, latentRmse: 0.03, intentBankKey: "drive_straight", validFrames: 8, wmMs: 1.65
+        )
+        XCTAssertTrue(s0Thr.hasV4Heads)
+        XCTAssertEqual(s0Thr.rawLx, -0.42, accuracy: 1e-2)
+        XCTAssertEqual(s0Thr.rawR2, 0.72, accuracy: 1e-2)
+        XCTAssertEqual(s0Thr.rawL2, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(s0Thr.actChunk.count, 4)
+        XCTAssertEqual(s0Thr.actChunk[0].count, 6)
+        XCTAssertEqual(s0Thr.actChunk[0][4], 0.72, accuracy: 1e-2)
+        XCTAssertEqual(s0Thr.actChunk[0][5], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(s0Thr.actChunk[1][4], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(s0Thr.actChunk[1][5], 0.45, accuracy: 1e-2)
+        XCTAssertEqual(s0Thr.actChunk[2][4], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(s0Thr.actChunk[2][5], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(s0Thr.actChunk[3][4], 0.60, accuracy: 1e-2)
+        XCTAssertEqual(s0Thr.actChunk[3][5], 0.0, accuracy: 1e-6)
+        for stepRow in s0Thr.actChunk {
+            XCTAssertEqual(stepRow[4] * stepRow[5], 0.0, accuracy: 1e-12)
+        }
+
+        // 2b) Brake pedal (-0.64) -> rawR2 === 0.0, rawL2 === 0.64!
+        var brkDict = baseDict
+        brkDict["act_cont"] = try makeArray1D([-0.80, 0.0, 0.0, 0.0, -0.64])
+        let s0Brk = pipe.parseS0Output(
+            wmOut: try MLDictionaryFeatureProvider(dictionary: brkDict),
+            oodConf: 0.92, latentRmse: 0.03, intentBankKey: "drive_straight", validFrames: 8, wmMs: 1.65
+        )
+        XCTAssertEqual(s0Brk.rawR2, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(s0Brk.rawL2, 0.64, accuracy: 1e-2)
+
+        // 3) V4.1 bundle discovery priority over V4.0 + clean fallback when V4.1 absent + "v41" parser alias
+        XCTAssertEqual(WorldModelEngineSelection.parse("v41"), .v4)
+        XCTAssertEqual(WorldModelEngineSelection.parse("v4.1"), .v4)
+
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("ps5_v41_probe_\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+        let v33Dir = tmpRoot.appendingPathComponent("world_model/v33_trained/coreml_v33", isDirectory: true)
+        let v40Dir = tmpRoot.appendingPathComponent("world_model/v40_trained/coreml_v40", isDirectory: true)
+        let v41Dir = tmpRoot.appendingPathComponent("world_model/v41_trained/coreml_v41", isDirectory: true)
+        try fm.createDirectory(at: v33Dir.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: v33Dir.appendingPathComponent("WorldModelV33_FlowWarp_PhysRisk.mlmodelc"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: v40Dir.appendingPathComponent("WorldModelV40_CausalFlow_ActionChunk.mlmodelc"), withIntermediateDirectories: true)
+
+        // Only V4.0 present -> resolves V4.0 cleanly
+        let b40 = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .v4)
+        XCTAssertEqual(b40.activeEngine, "v4")
+        XCTAssertEqual(b40.tier, "v4.0")
+        XCTAssertTrue(b40.worldModelURL.path.contains("coreml_v40"))
+
+        // Add V4.1 bundle + engine_manifest.json -> prefers V4.1 automatically!
+        try fm.createDirectory(at: v41Dir.appendingPathComponent("V41WorldModel.mlmodelc"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: v41Dir.appendingPathComponent("V41WorldModel_B3.mlmodelc"), withIntermediateDirectories: true)
+        let v41Man: [String: Any] = [
+            "schemaVersion": 1,
+            "engineId": "v4",
+            "modelVersion": "V4.1-NavCond-SinglePedal",
+            "latentSpaceId": "vis_v31_64x18x32",
+            "visionModel": "VisionV31_ConvNeXtFemto.mlmodelc",
+            "worldModel": "V41WorldModel.mlmodelc",
+            "worldModelB3": "V41WorldModel_B3.mlmodelc",
+            "capabilities": ["navCond8": true, "singleAxisPedal": true, "audio8": true]
+        ]
+        try JSONSerialization.data(withJSONObject: v41Man).write(to: v41Dir.appendingPathComponent("engine_manifest.json"))
+
+        let b41 = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .v4)
+        XCTAssertEqual(b41.activeEngine, "v4")
+        XCTAssertEqual(b41.tier, "v4.1")
+        XCTAssertEqual(b41.modelVersion, "V4.1-NavCond-SinglePedal")
+        XCTAssertTrue(b41.worldModelURL.lastPathComponent == "V41WorldModel.mlmodelc")
+        XCTAssertTrue(b41.v4B3Available)
+
+        let capsDict = V3EngineCapabilities(egoSpeedV33: true, actChunk4: true, skillRouter12: true, neuralFlowYaw: true, wmSurprise: true, jepaGlobal: false, audio8: true, navCond8: true, singleAxisPedal: true).toDictionary()
+        XCTAssertEqual(capsDict["navCond8"] as? Bool, true)
+        XCTAssertEqual(capsDict["singleAxisPedal"] as? Bool, true)
+    }
 }

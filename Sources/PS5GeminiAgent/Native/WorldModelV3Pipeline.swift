@@ -3268,6 +3268,8 @@ public struct V3EngineCapabilities: Codable, Equatable, Sendable {
     public let wmSurprise: Bool
     public let jepaGlobal: Bool
     public let audio8: Bool
+    public let navCond8: Bool
+    public let singleAxisPedal: Bool
 
     public static let empty = V3EngineCapabilities(
         egoSpeedV33: false,
@@ -3276,7 +3278,9 @@ public struct V3EngineCapabilities: Codable, Equatable, Sendable {
         neuralFlowYaw: false,
         wmSurprise: false,
         jepaGlobal: false,
-        audio8: false
+        audio8: false,
+        navCond8: false,
+        singleAxisPedal: false
     )
 
     public init(
@@ -3286,7 +3290,9 @@ public struct V3EngineCapabilities: Codable, Equatable, Sendable {
         neuralFlowYaw: Bool = false,
         wmSurprise: Bool = false,
         jepaGlobal: Bool = false,
-        audio8: Bool = false
+        audio8: Bool = false,
+        navCond8: Bool = false,
+        singleAxisPedal: Bool = false
     ) {
         self.egoSpeedV33 = egoSpeedV33
         self.actChunk4 = actChunk4
@@ -3295,6 +3301,8 @@ public struct V3EngineCapabilities: Codable, Equatable, Sendable {
         self.wmSurprise = wmSurprise
         self.jepaGlobal = jepaGlobal
         self.audio8 = audio8
+        self.navCond8 = navCond8
+        self.singleAxisPedal = singleAxisPedal
     }
 
     public func toDictionary() -> [String: Any] {
@@ -3305,7 +3313,9 @@ public struct V3EngineCapabilities: Codable, Equatable, Sendable {
             "neuralFlowYaw": neuralFlowYaw,
             "wmSurprise": wmSurprise,
             "jepaGlobal": jepaGlobal,
-            "audio8": audio8
+            "audio8": audio8,
+            "navCond8": navCond8,
+            "singleAxisPedal": singleAxisPedal
         ]
     }
 }
@@ -3374,7 +3384,7 @@ public enum WorldModelEngineSelection: String, CaseIterable, Codable, Identifiab
         switch trimmed {
         case "auto", "default": return .auto
         case "v3", "v3.3", "v33", "v3.1", "v3.0": return .v3
-        case "v4", "v4.0", "v40": return .v4
+        case "v4", "v4.0", "v40", "v4.1", "v41": return .v4
         case "v5", "v5.0", "v50", "jepa", "v5_jepa", "v50_jepa": return .v5
         default: return nil
         }
@@ -3531,6 +3541,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var wmDepthCueDataType: MLMultiArrayDataType = .float16
     private var wmExpectsAudioFeat8Flag: Bool = false
     private var wmAudioFeat8DataType: MLMultiArrayDataType = .float16
+    private var wmExpectsNavCond8Flag: Bool = false
+    private var wmNavCond8DataType: MLMultiArrayDataType = .float16
+    private var wmSingleAxisPedalFlag: Bool = false
     private var wmHasV4HeadsFlag: Bool = false
     private var visExpectsPrevZJepaFlag: Bool = false
     private var visPrevZJepaDataType: MLMultiArrayDataType = .float16
@@ -3588,6 +3601,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var cachedObjMemSlots: MLMultiArray? = nil
     private var cachedObjMemMask: MLMultiArray? = nil
     private var cachedDepthCueArr: MLMultiArray? = nil
+    private var cachedNavCond8Arr: MLMultiArray? = nil
     private var cachedAudioFeat8Arr: MLMultiArray? = nil
     // V5.0 Stateful JEPA Vision reusable input buffers (`prev_z_jepa`, `dt_prev`, `prev_valid`)
     private var cachedPrevZJepaArr: MLMultiArray? = nil
@@ -3965,7 +3979,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return !v.isEmpty && !w.isEmpty && v == w
     }
 
-    /// Probes `world_model/v40_trained/coreml_v40/` for V4.0 (`B=1` + optional `B=3` MPC) and frozen `VisionV31_ConvNeXtFemto.mlmodelc`.
+    /// Probes `world_model/v41_trained/coreml_v41/` (preferred when present & valid) and falls back to
+    /// `world_model/v40_trained/coreml_v40/` for V4.x (`B=1` + optional `B=3` MPC) + frozen `VisionV31_ConvNeXtFemto.mlmodelc`.
     public static func probeV4Availability(projectDir: String) -> V4ModelAvailability {
         let fm = FileManager.default
         let projURL = URL(fileURLWithPath: projectDir, isDirectory: true)
@@ -3974,44 +3989,85 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let legacy = projURL.appendingPathComponent("world_model_v1/\(relSubpath)", isDirectory: true)
             return fm.fileExists(atPath: primary.path) ? primary : legacy
         }
+        let v41Base = preferredBase("v41_trained/coreml_v41")
         let v40Base = preferredBase("v40_trained/coreml_v40")
         let v33Base = preferredBase("v33_trained/coreml_v33")
         let v31Base = preferredBase("v31_trained/coreml_v31")
-        let manifest = loadEngineManifest(in: v40Base)
 
-        let wmName = manifest?.worldModel ?? "WorldModelV40_CausalFlow_ActionChunk.mlmodelc"
-        let wmB3Name = manifest?.worldModelB3 ?? "WorldModelV40_CausalFlow_ActionChunk_B3.mlmodelc"
-        let visName = manifest?.visionModel ?? "VisionV31_ConvNeXtFemto.mlmodelc"
+        func probeDir(
+            _ base: URL,
+            defaultB1Names: [String],
+            defaultB3Names: [String]
+        ) -> V4ModelAvailability {
+            let manifest = loadEngineManifest(in: base)
+            let b1Candidates: [URL] = {
+                var cands: [URL] = []
+                if let mName = manifest?.worldModel, !mName.isEmpty {
+                    cands.append(base.appendingPathComponent(mName, isDirectory: true))
+                }
+                for n in defaultB1Names {
+                    cands.append(base.appendingPathComponent(n, isDirectory: true))
+                }
+                return cands
+            }()
+            let b3Candidates: [URL] = {
+                var cands: [URL] = []
+                if let mName = manifest?.worldModelB3, !mName.isEmpty {
+                    cands.append(base.appendingPathComponent(mName, isDirectory: true))
+                }
+                for n in defaultB3Names {
+                    cands.append(base.appendingPathComponent(n, isDirectory: true))
+                }
+                return cands
+            }()
+            let foundB1 = b1Candidates.first(where: { fm.fileExists(atPath: $0.path) })
+            let foundB3 = b3Candidates.first(where: { fm.fileExists(atPath: $0.path) })
+            let visName = manifest?.visionModel ?? "VisionV31_ConvNeXtFemto.mlmodelc"
+            let visCandidates = [
+                base.appendingPathComponent(visName, isDirectory: true),
+                v40Base.appendingPathComponent(visName, isDirectory: true),
+                v33Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true),
+                v31Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true)
+            ]
+            let foundVis = visCandidates.first(where: { fm.fileExists(atPath: $0.path) })
 
-        let wmB1 = v40Base.appendingPathComponent(wmName, isDirectory: true)
-        let wmB3 = v40Base.appendingPathComponent(wmB3Name, isDirectory: true)
-        let hasB1 = fm.fileExists(atPath: wmB1.path)
-        let hasB3 = fm.fileExists(atPath: wmB3.path)
+            var latentErr: String? = nil
+            if let manifest {
+                let vSpace = manifest.resolvedVisionLatentSpaceId
+                let wSpace = manifest.resolvedWorldModelLatentSpaceId
+                if !validateLatentSpaceCompatibility(visionLatentSpaceId: vSpace, worldModelLatentSpaceId: wSpace) {
+                    latentErr = "latent_space_mismatch: \(vSpace) != \(wSpace)"
+                }
+            }
+            let hasB1 = (foundB1 != nil)
+            let hasB3 = (foundB3 != nil)
+            let available = hasB1 && (foundVis != nil) && (latentErr == nil)
+            return V4ModelAvailability(
+                v4Available: available,
+                v4B3Available: hasB3 && (foundVis != nil) && (latentErr == nil),
+                visionURL: foundVis,
+                worldModelURL: foundB1,
+                worldModelB3URL: foundB3,
+                manifest: manifest,
+                latentSpaceError: latentErr
+            )
+        }
 
-        let visCandidates = [
-            v40Base.appendingPathComponent(visName, isDirectory: true),
-            v33Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true),
-            v31Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true)
-        ]
-        let foundVis = visCandidates.first(where: { fm.fileExists(atPath: $0.path) })
-
-        var latentErr: String? = nil
-        if let manifest {
-            let vSpace = manifest.resolvedVisionLatentSpaceId
-            let wSpace = manifest.resolvedWorldModelLatentSpaceId
-            if !validateLatentSpaceCompatibility(visionLatentSpaceId: vSpace, worldModelLatentSpaceId: wSpace) {
-                latentErr = "latent_space_mismatch: \(vSpace) != \(wSpace)"
+        // Prefer V4.1 (`coreml_v41/`) when present on disk; fall back seamlessly to V4.0 (`coreml_v40/`)
+        if fm.fileExists(atPath: v41Base.path) {
+            let v41Probe = probeDir(
+                v41Base,
+                defaultB1Names: ["V41WorldModel.mlmodelc", "WorldModelV41_CausalFlow_ActionChunk.mlmodelc"],
+                defaultB3Names: ["V41WorldModel_B3.mlmodelc", "WorldModelV41_CausalFlow_ActionChunk_B3.mlmodelc"]
+            )
+            if v41Probe.v4Available || v41Probe.latentSpaceError != nil {
+                return v41Probe
             }
         }
-        let available = hasB1 && (foundVis != nil) && (latentErr == nil)
-        return V4ModelAvailability(
-            v4Available: available,
-            v4B3Available: hasB3 && (foundVis != nil) && (latentErr == nil),
-            visionURL: foundVis,
-            worldModelURL: hasB1 ? wmB1 : nil,
-            worldModelB3URL: hasB3 ? wmB3 : nil,
-            manifest: manifest,
-            latentSpaceError: latentErr
+        return probeDir(
+            v40Base,
+            defaultB1Names: ["WorldModelV40_CausalFlow_ActionChunk.mlmodelc"],
+            defaultB3Names: ["WorldModelV40_CausalFlow_ActionChunk_B3.mlmodelc"]
         )
     }
 
@@ -4136,6 +4192,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
         let v50Base = preferredBase("v50_trained/coreml_v50_jepa")
         let v50AltBase = preferredBase("v50_trained/coreml_v50")
+        let v41Base = preferredBase("v41_trained/coreml_v41")
         let v40Base = preferredBase("v40_trained/coreml_v40")
         let v33Base = preferredBase("v33_trained/coreml_v33")
         let v31Base = preferredBase("v31_trained/coreml_v31")
@@ -4173,15 +4230,17 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             : nil
 
         if preference != .v3, v4Avail.v4Available, let v4Vis = v4Avail.visionURL, let v4Wm = v4Avail.worldModelURL {
-            let v4Ver = v4Avail.manifest?.modelVersion ?? "V4.0-CausalFlow-ActionChunk"
+            let wmDirName = v4Wm.deletingLastPathComponent().lastPathComponent.lowercased()
+            let isV41Bundle = wmDirName.contains("v41") || v4Wm.lastPathComponent.lowercased().contains("v41")
+            let v4Ver = v4Avail.manifest?.modelVersion ?? (isV41Bundle ? "V4.1-NavCond-SinglePedal" : "V4.0-CausalFlow-ActionChunk")
             let v4Space = v4Avail.manifest?.latentSpaceId ?? "vis_v31_64x18x32"
             return V3ResolvedModelBundle(
                 modelVersion: v4Ver,
-                tier: "v4.0",
+                tier: isV41Bundle ? "v4.1" : "v4.0",
                 isV3Architecture: true,
                 visionURL: v4Vis,
                 worldModelURL: v4Wm,
-                intentBankURL: resolveIntentBank(in: [v40Base, v33Base, v31Base, v30Base, v22Base]),
+                intentBankURL: resolveIntentBank(in: [v41Base, v40Base, v33Base, v31Base, v30Base, v22Base]),
                 requestedEngine: preference,
                 activeEngine: "v4",
                 fallbackReason: v5FallbackWhy,
@@ -4392,6 +4451,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let audioFeat8Desc = inputDescs["audio_feat8"]
         let expectsAudioFeat8 = (audioFeat8Desc != nil)
         let audioFeat8Type = audioFeat8Desc?.multiArrayConstraint?.dataType ?? .float16
+        let navCondDesc = inputDescs["nav_cond"]
+        let expectsNavCond8 = (navCondDesc != nil)
+        let navCondType = navCondDesc?.multiArrayConstraint?.dataType ?? .float16
+        let actContLastDim = outputDescs["act_cont"]?.multiArrayConstraint?.shape.last?.intValue ?? 6
+        let loadedManifest = Self.loadEngineManifest(in: resolved.worldModelURL.deletingLastPathComponent())
+        let usesSingleAxisPedal = (actContLastDim == 5) || (loadedManifest?.capabilities?["singleAxisPedal"] == true)
         let hasActChunk = (outputDescs["act_chunk"] != nil)
         let hasSkillRouter = (outputDescs["skill_logits"] != nil || outputDescs["skill_probs"] != nil)
         let hasNeuralYaw = (outputDescs["flow_yaw_rate"] != nil)
@@ -4407,7 +4472,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             neuralFlowYaw: hasNeuralYaw,
             wmSurprise: resolved.isV3Architecture && (outputDescs["z_next_pred"] != nil),
             jepaGlobal: outputsZJepaGlobal,
-            audio8: expectsAudioFeat8
+            audio8: expectsAudioFeat8,
+            navCond8: expectsNavCond8,
+            singleAxisPedal: usesSingleAxisPedal
         )
 
         var parsedBank: [String: [Float16]] = [:]
@@ -4445,6 +4512,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             self.wmDepthCueDataType = depthCueType
             self.wmExpectsAudioFeat8Flag = expectsAudioFeat8
             self.wmAudioFeat8DataType = audioFeat8Type
+            self.wmExpectsNavCond8Flag = expectsNavCond8
+            self.wmNavCond8DataType = navCondType
+            self.wmSingleAxisPedalFlag = usesSingleAxisPedal
             self.wmHasV4HeadsFlag = hasV4Heads
             self.visExpectsPrevZJepaFlag = expectsPrevZJepa
             self.visPrevZJepaDataType = prevZJepaType
@@ -4455,6 +4525,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             self.tempSkillScale = loadedTempSkill
             self.cachedDepthCueArr = nil
             self.cachedAudioFeat8Arr = nil
+            self.cachedNavCond8Arr = nil
             self.cachedPrevZJepaArr = nil
             self.cachedDtPrevArr = nil
             self.cachedPrevValidArr = nil
@@ -4473,7 +4544,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
         if committed {
             let fbTag = runtimeFallbackReason.map { " fallback=\($0)" } ?? ""
-            print("[WorldModelV3Pipeline] ✅ Loaded \(resolved.modelVersion) [\(resolved.latentSpaceId)] (\(resolved.visionURL.lastPathComponent) + \(resolved.worldModelURL.lastPathComponent), \(computeUnitsLabel), 0% GPU, depth_cue=\(expectsDepthCue), audio_feat8=\(expectsAudioFeat8), prev_z_jepa=\(expectsPrevZJepa), v4Heads=\(hasV4Heads), tempSkill=\(loadedTempSkill), \(parsedBank.count) intents)\(fbTag)")
+            print("[WorldModelV3Pipeline] ✅ Loaded \(resolved.modelVersion) [\(resolved.latentSpaceId)] (\(resolved.visionURL.lastPathComponent) + \(resolved.worldModelURL.lastPathComponent), \(computeUnitsLabel), 0% GPU, depth_cue=\(expectsDepthCue), audio_feat8=\(expectsAudioFeat8), nav_cond=\(expectsNavCond8), singlePedal=\(usesSingleAxisPedal), prev_z_jepa=\(expectsPrevZJepa), v4Heads=\(hasV4Heads), tempSkill=\(loadedTempSkill), \(parsedBank.count) intents)\(fbTag)")
         }
     }
 
@@ -4635,7 +4706,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     }
 
     public func configDictionary() -> [String: Any] {
-        let (vlmEn, mapSellOnly, invPitch, reqEng, actEng, latSpace, fbReason, v4Avail, v4B3Avail, v5Avail, audIn, v4Heads, visPrevJepa, caps) = lock.withLock {
+        let (vlmEn, mapSellOnly, invPitch, reqEng, actEng, latSpace, fbReason, v4Avail, v4B3Avail, v5Avail, audIn, navIn, singlePedal, v4Heads, visPrevJepa, caps) = lock.withLock {
             (
                 vlmAssistEnabledFlag,
                 vlmMapAndSellOnlyFlag,
@@ -4648,6 +4719,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 v4B3AvailableFlag,
                 v5AvailableFlag,
                 wmExpectsAudioFeat8Flag,
+                wmExpectsNavCond8Flag,
+                wmSingleAxisPedalFlag,
                 wmHasV4HeadsFlag,
                 visExpectsPrevZJepaFlag,
                 activeCapabilities
@@ -4666,6 +4739,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "v4B3Available": v4B3Avail,
             "v5Available": v5Avail,
             "audioInputEnabled": audIn,
+            "navCondInputEnabled": navIn,
+            "singleAxisPedalEnabled": singlePedal,
             "hasV4Heads": v4Heads,
             "visExpectsPrevZJepa": visPrevJepa,
             "caps": caps.toDictionary()
@@ -5399,7 +5474,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             loopAlert: v3LoopAlert,
             s2TargetClassIndex: s2TargetClsNow,
             depthCue6: depthCue6,
-            audioSnapshot: audioSnapshot
+            audioSnapshot: audioSnapshot,
+            minimapNav: minimapNav
         )
         guard let wmInputs,
               let wmProv = try? MLDictionaryFeatureProvider(dictionary: wmInputs),
@@ -5725,7 +5801,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             loopAlert: false,
             s2TargetClassIndex: 0,
             depthCue6: shadowDepthCue6,
-            audioSnapshot: audioSnapshot
+            audioSnapshot: audioSnapshot,
+            minimapNav: shadowMinimapNav
         )
         var s0 = V3S0PolicyOutput.empty
         if let wmIn,
@@ -10008,7 +10085,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         loopAlert: Bool = false,
         s2TargetClassIndex: Int? = 0,
         depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        audioSnapshot: V3AudioSnapshot = .empty
+        audioSnapshot: V3AudioSnapshot = .empty,
+        minimapNav: V3MinimapNavSnapshot = .empty
     ) -> ([String: MLFeatureValue]?, Int) {
         lock.withLock {
             // Keep up to 48 high-rate entries (~0.8s at 60 FPS) so 0.5s resampling always has exact targets!
@@ -10218,6 +10296,31 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                 }
 
+                // Dynamically pass V4.1 optional 14th input `nav_cond [1, 8]` ONLY when declared by the loaded WM model!
+                // Exact channel order locked in #1704/#1705 (`[0x8]` Zero-at-Zero when `nav_valid == 0`).
+                if wmExpectsNavCond8Flag {
+                    if cachedNavCond8Arr == nil || cachedNavCond8Arr?.dataType != wmNavCond8DataType {
+                        cachedNavCond8Arr = try? MLMultiArray(shape: [1, 8], dataType: wmNavCond8DataType)
+                    }
+                    if let navArr = cachedNavCond8Arr {
+                        let nav8 = Self.packNavCond8(minimapNav)
+                        switch navArr.dataType {
+                        case .float16:
+                            let nPtr = navArr.dataPointer.bindMemory(to: Float16.self, capacity: 8)
+                            for i in 0..<8 { nPtr[i] = Float16(nav8[i]) }
+                        case .float32:
+                            let nPtr = navArr.dataPointer.bindMemory(to: Float.self, capacity: 8)
+                            for i in 0..<8 { nPtr[i] = nav8[i] }
+                        case .double:
+                            let nPtr = navArr.dataPointer.bindMemory(to: Double.self, capacity: 8)
+                            for i in 0..<8 { nPtr[i] = Double(nav8[i]) }
+                        default:
+                            for i in 0..<8 { navArr[i] = NSNumber(value: nav8[i]) }
+                        }
+                        inputs["nav_cond"] = MLFeatureValue(multiArray: navArr)
+                    }
+                }
+
                 return (inputs, nValid)
             }
 
@@ -10259,6 +10362,47 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             clamp01(audio.horn),
             clamp01(audio.npcYell)
         ]
+    }
+
+    /// Exact V4.1 `nav_cond [8]` packing locked in #1704/#1705 matching `extract_v41_delta40.py` & `models_v41.py`:
+    /// `[nav_valid, gps_conf, nav_steer, near_steer, far_steer, turn_ahead_sev, turn_ahead_signed, dest_prox]`.
+    /// Strictly returns `[0, 0, 0, 0, 0, 0, 0, 0]` when `nav_valid == 0` (`gpsConf < 0.25 && !route.active`).
+    public static func packNavCond8(_ minimapNav: V3MinimapNavSnapshot) -> [Float] {
+        let gpsConfRaw = minimapNav.gpsConf.isFinite ? minimapNav.gpsConf : 0.0
+        let isValid = (gpsConfRaw >= 0.25) || minimapNav.route.active
+        guard isValid else {
+            return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+        @inline(__always)
+        func clamp01(_ v: Double) -> Float {
+            guard v.isFinite else { return 0.0 }
+            return Float(max(0.0, min(1.0, v)))
+        }
+        @inline(__always)
+        func clampM11(_ v: Double) -> Float {
+            guard v.isFinite else { return 0.0 }
+            return Float(max(-1.0, min(1.0, v)))
+        }
+        let navSteer = minimapNav.gpsRouteDetected ? minimapNav.correctedNavSteer : 0.0
+        let turnSigned = minimapNav.route.turnAheadDeg / 90.0
+        let destProx = minimapNav.route.destInMinimap ? (1.0 - minimapNav.route.destDistNorm) : 0.0
+        return [
+            1.0,
+            clamp01(gpsConfRaw),
+            clampM11(navSteer),
+            clampM11(minimapNav.minimapNearSteer),
+            clampM11(minimapNav.minimapFarSteer),
+            clamp01(minimapNav.minimapTurnAhead),
+            clampM11(turnSigned),
+            clamp01(destProx)
+        ]
+    }
+
+    /// Exact V4.1 single-axis `pedal ∈ [-1, +1]` decoder: `r2 = max(0, pedal)`, `l2 = max(0, -pedal)`.
+    /// Mathematically guarantees `r2 * l2 === 0.0` (0.0000% simultaneous throttle+brake burnout!).
+    public static func decodeSingleAxisPedal(_ pedal: Double) -> (r2: Double, l2: Double) {
+        let p = pedal.isFinite ? max(-1.0, min(1.0, pedal)) : 0.0
+        return (r2: max(0.0, p), l2: max(0.0, -p))
     }
 
     /// Numerically stable softmax on V4.0 `skill_logits [12]` with post-hoc `temp_skill` calibration (`>= 0.25`).
@@ -10313,7 +10457,36 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         isStationaryScene: Bool = false,
         skillTempOverride: Double? = nil
     ) -> V3S0PolicyOutput {
-        let act6 = Self.readFloatArray1D(wmOut.featureValue(for: "act_cont")?.multiArrayValue, count: 6)
+        let actContArr = wmOut.featureValue(for: "act_cont")?.multiArrayValue
+        let isActCont5D = (actContArr != nil) && ((actContArr!.shape.last?.intValue == 5) || actContArr!.count == 5)
+        let (decodedLx, decodedLy, decodedRx, decodedRy, decodedR2, decodedL2): (Double, Double, Double, Double, Double, Double) = {
+            if isActCont5D {
+                let act5 = Self.readFloatArray1D(actContArr, count: 5)
+                let (r2, l2) = Self.decodeSingleAxisPedal(act5[4])
+                return (
+                    act5[0].isFinite ? max(-1.0, min(1.0, act5[0])) : 0.0,
+                    act5[1].isFinite ? max(-1.0, min(1.0, act5[1])) : 0.0,
+                    act5[2].isFinite ? max(-1.0, min(1.0, act5[2])) : 0.0,
+                    act5[3].isFinite ? max(-1.0, min(1.0, act5[3])) : 0.0,
+                    r2,
+                    l2
+                )
+            }
+            let act6 = Self.readFloatArray1D(actContArr, count: 6)
+            var r2 = act6[4].isFinite ? max(0.0, min(1.0, act6[4])) : 0.0
+            var l2 = act6[5].isFinite ? max(0.0, min(1.0, act6[5])) : 0.0
+            if lock.withLock({ wmSingleAxisPedalFlag }) && r2 > 0.0 && l2 > 0.0 {
+                if r2 >= l2 { l2 = 0.0 } else { r2 = 0.0 }
+            }
+            return (
+                act6[0].isFinite ? max(-1.0, min(1.0, act6[0])) : 0.0,
+                act6[1].isFinite ? max(-1.0, min(1.0, act6[1])) : 0.0,
+                act6[2].isFinite ? max(-1.0, min(1.0, act6[2])) : 0.0,
+                act6[3].isFinite ? max(-1.0, min(1.0, act6[3])) : 0.0,
+                r2,
+                l2
+            )
+        }()
         let btn10 = Self.readFloatArray1D(wmOut.featureValue(for: "btn_prob_cal")?.multiArrayValue, count: 10)
             .map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0 }
         let rawActConfRaw = Self.readFloatScalar(wmOut.featureValue(for: "act_conf")?.multiArrayValue, fallback: 0.85)
@@ -10338,10 +10511,25 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let flowMetrics = Self.computeFlowMetrics(wmOut.featureValue(for: "flow_1f")?.multiArrayValue, dtNextSec: 0.066)
         let flowMagMean = flowMetrics.flowMagMean
 
-        // V4.0 optional outputs #13, #14, #15 (`act_chunk [1, 4, 6]`, `skill_logits [1, 12]`, `flow_yaw_rate [1, 1]`)
+        // V4.0 / V4.1 optional outputs #13, #14, #15 (`act_chunk [1, 4, 6]` or V4.1 `[1, 4, 5]` single-axis pedal, `skill_logits [1, 12]`, `flow_yaw_rate [1, 1]`)
         let actChunkArr = wmOut.featureValue(for: "act_chunk")?.multiArrayValue
         let actChunk: [[Double]] = {
             guard let arr = actChunkArr else { return [] }
+            let isChunk5D = (arr.shape.last?.intValue == 5) || (arr.count == 20)
+            if isChunk5D {
+                let rawMat5 = Self.readFloatMatrix2D(arr, rows: 4, cols: 5)
+                return rawMat5.map { row in
+                    let (r2, l2) = Self.decodeSingleAxisPedal(row[4])
+                    return [
+                        max(-1.0, min(1.0, row[0])),
+                        max(-1.0, min(1.0, row[1])),
+                        max(-1.0, min(1.0, row[2])),
+                        max(-1.0, min(1.0, row[3])),
+                        r2,
+                        l2
+                    ]
+                }
+            }
             let rawMat = Self.readFloatMatrix2D(arr, rows: 4, cols: 6)
             return rawMat.map { row in
                 [
@@ -10399,12 +10587,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
         return V3S0PolicyOutput(
             valid: true,
-            rawLx: act6[0].isFinite ? max(-1.0, min(1.0, act6[0])) : 0.0,
-            rawLy: act6[1].isFinite ? max(-1.0, min(1.0, act6[1])) : 0.0,
-            rawRx: act6[2].isFinite ? max(-1.0, min(1.0, act6[2])) : 0.0,
-            rawRy: act6[3].isFinite ? max(-1.0, min(1.0, act6[3])) : 0.0,
-            rawR2: act6[4].isFinite ? max(0.0, min(1.0, act6[4])) : 0.0,
-            rawL2: act6[5].isFinite ? max(0.0, min(1.0, act6[5])) : 0.0,
+            rawLx: decodedLx,
+            rawLy: decodedLy,
+            rawRx: decodedRx,
+            rawRy: decodedRy,
+            rawR2: decodedR2,
+            rawL2: decodedL2,
             btnProbs10: btn10,
             actConf: actConf,
             riskProbCal: riskProb,
