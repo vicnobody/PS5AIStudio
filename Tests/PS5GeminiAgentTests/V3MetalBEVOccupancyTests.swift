@@ -291,6 +291,27 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         )
         XCTAssertEqual(snapEgo.dynCells, 0, "Chase-cam ego SUV box must NEVER spawn dynamic obstacle cells")
 
+        // 2b) #1844 Catch #2: Compact chase-cam coupe (`area = 0.055 < 0.075`), ego-hood sub-peak (`cy = 0.653`),
+        //     AND on-foot ego avatar (`ci=1`, `fwdBot < 1.85m`) MUST be excluded (0 phantom tracks, minTtcSec=99, full fwdClear!)
+        let (depCoupe, semCoupe, hmCoupe, whCoupe) = try makeOpenRoadFrame()
+        setSemRect(semCoupe, cls: 3, x0: 96, x1: 160, y0: 76, y1: 120, logitHi: 5.5)
+        setSemRect(semCoupe, cls: 7, x0: 112, x1: 144, y0: 66, y1: 132, logitHi: 5.5)
+        setDetPeak(hmCoupe, whCoupe, ci: 0, gx: 32, gy: 20, logit: 2.6, bw: 0.25, bh: 0.22) // cy=0.569, area=0.055
+        setDetPeak(hmCoupe, whCoupe, ci: 0, gx: 32, gy: 23, logit: 2.6, bw: 0.14, bh: 0.16) // cy=0.653 inside ego hood
+        setDetPeak(hmCoupe, whCoupe, ci: 1, gx: 32, gy: 24, logit: 2.6, bw: 0.10, bh: 0.36) // on-foot ego avatar at fwdBot ~ +0.8m
+        var snapCoupe = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snapCoupe = sensor.update(
+                depthArr: depCoupe, semArr: semCoupe, detHmArr: hmCoupe, detWhArr: whCoupe,
+                camPitchNorm: 0.0, egoSpeed: 0.25, flowMagMean: 0.04, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.65, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.01 + Double(i) * 0.033
+            )
+        }
+        XCTAssertEqual(snapCoupe.dynCells, 0, "#1844 Catch #2: Compact coupe, ego-hood sub-peak & on-foot ego avatar must NEVER spawn phantom dynCells!")
+        XCTAssertEqual(snapCoupe.tracks.count, 0, "#1844 Catch #2: Compact coupe, ego-hood sub-peak & on-foot ego avatar must NEVER spawn phantom Kalman tracks!")
+        XCTAssertEqual(snapCoupe.minTtcSec, 99.0, accuracy: 1e-6, "#1844 Catch #2: Open road with ego coupe must keep minTtcSec=99!")
+        XCTAssertGreaterThanOrEqual(snapCoupe.bestFwdClearM, 5.25, "#1844 Catch #2: Ego hood leak must NEVER collapse bestFwdClearM to 0.0m!")
+
         // 3) Real adjacent-lane car WITH CenterNet peak (`logit=2.2`, `cx=0.75, cy=0.65`, `bw=0.14, bh=0.20` -> tires at v~107, z~8.5m, fwd~4.0m, outside ego hood!)
         let (depCar, semCar, hmCar, whCar) = try makeOpenRoadFrame()
         setSemRect(semCar, cls: 3, x0: 174, x1: 210, y0: 78, y1: 110, logitHi: 5.5)
@@ -655,6 +676,69 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
 
         // 7) #1834 Guard #2: Verify outer arrow drop-shadow ring (`r in [10.5..13px]`) in daytime frame produced 0 front static halo!
         XCTAssertEqual(snap.frontStaticMax, 0.0, accuracy: 0.05, "#1834 Guard #2: Dark arrow drop-shadow halo (`r<=14px`) must NEVER inject front static red wall!")
+
+        // 8) #1844 Catch #3: Daytime cool-blue shaded building (`RGB(55,62,82)` matching nightWater formula, 0 flashCells!)
+        //    MUST NOT create fake daytime waterCells even if hasMinimapWaterHint=true, while real dark night ocean (`nightSlate`) MUST still map waterCells!
+        sensor.reset()
+        let pbDayCool = try makeMinimapBGRAPixelBuffer(theme: .daytime)
+        CVPixelBufferLockBaseAddress(pbDayCool, [])
+        if let base = CVPixelBufferGetBaseAddress(pbDayCool) {
+            let stride = CVPixelBufferGetBytesPerRow(pbDayCool)
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            // Clear the localized siren icon on right flank so flashCells == 0 (clean 0-star daytime downtown!)
+            for y in 615...675 {
+                for x in 170...195 {
+                    let off = y * stride + x * 4
+                    bytes[off + 0] = 175; bytes[off + 1] = 175; bytes[off + 2] = 175; bytes[off + 3] = 255
+                }
+            }
+            // Paint cool-blue daytime shaded building (`RGB(55,62,82)`) on left flank inside BEV grid (`x=140..150, y=632..662`)
+            for y in 632...662 {
+                for x in 136...150 {
+                    let off = y * stride + x * 4
+                    bytes[off + 0] = 82; bytes[off + 1] = 62; bytes[off + 2] = 55; bytes[off + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pbDayCool, [])
+        var snapDayCool = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapDayCool = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 6.0 + Double(i) * 0.033,
+                pixelBuffer: pbDayCool, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: true,
+                isWanted: false, hasMinimapWaterHint: true
+            )
+        }
+        XCTAssertEqual(snapDayCool.waterCells, 0, "#1844 Catch #3: Cool-blue shaded daytime building must NEVER match nightWater and spawn fake waterCells!")
+
+        // 8b) Positive control: Same dark navy ocean color `RGB(55,62,82)` on real NIGHT minimap (`nightSlate`, `mmRoadThr <= 0.36`) MUST map real waterCells!
+        sensor.reset()
+        let pbNightOcean = try makeMinimapBGRAPixelBuffer(theme: .nightSlate)
+        CVPixelBufferLockBaseAddress(pbNightOcean, [])
+        if let base = CVPixelBufferGetBaseAddress(pbNightOcean) {
+            let stride = CVPixelBufferGetBytesPerRow(pbNightOcean)
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            for y in 632...662 {
+                for x in 136...150 {
+                    let off = y * stride + x * 4
+                    bytes[off + 0] = 82; bytes[off + 1] = 62; bytes[off + 2] = 55; bytes[off + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pbNightOcean, [])
+        var snapNightOcean = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapNightOcean = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 7.0 + Double(i) * 0.033,
+                pixelBuffer: pbNightOcean, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: true,
+                isWanted: false, hasMinimapWaterHint: true
+            )
+        }
+        XCTAssertGreaterThan(snapNightOcean.waterCells, 20, "#1844 Catch #3 Positive Control: Real nighttime navy ocean (`nightSlate`) MUST still map waterCells > 20!")
     }
 
     func testP2Kalman2DVelocityTTCAccuracyAndPredictiveDWA() throws {

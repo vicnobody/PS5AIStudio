@@ -5606,7 +5606,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
             let minimapVisNow = ruleHints.minimapVisible || minimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35
             let isWantedNow = s1.activeStates.contains("wanted") || s1.activeStates.contains("police")
-            let hasWaterGeoNow = (s1.minimapGeo.waterAhead > 0.05 || s1.minimapGeo.waterLeft > 0.05 || s1.minimapGeo.waterRight > 0.05 || s1.waterFrac > 0.04)
+            let hasWaterGeoNow = ((max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)) >= 0.25 && s1.minimapGeo.landConf < 0.80) || s1.waterFrac >= 0.08)
             let snap = metalBEVSensor.update(
                 depthArr: depthArrNow,
                 semArr: semArrNow,
@@ -5981,7 +5981,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
             let shadowMinimapVis = shadowMinimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35
             let shadowWanted = s1.activeStates.contains("wanted") || s1.activeStates.contains("police")
-            let shadowWaterGeo = (s1.minimapGeo.waterAhead > 0.05 || s1.minimapGeo.waterLeft > 0.05 || s1.minimapGeo.waterRight > 0.05 || s1.waterFrac > 0.04)
+            let shadowWaterGeo = ((max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)) >= 0.25 && s1.minimapGeo.landConf < 0.80) || s1.waterFrac >= 0.08)
             let snap = metalBEVSensor.update(
                 depthArr: shadowDepthArr,
                 semArr: visOut.featureValue(for: "sem_logits")?.multiArrayValue,

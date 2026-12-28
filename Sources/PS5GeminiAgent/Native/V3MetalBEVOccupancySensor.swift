@@ -747,21 +747,13 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
 
-        // Accumulate ROI-wide stats for blue siren wash & Stage-5.6.4 red-wanted on 2x2 subgrid (4x less M4 global atomic contention!)
-        bool sampleHist = ((gid.x & 1u) == 0u) && ((gid.y & 1u) == 0u);
-        if (sampleHist) {
-            atomic_fetch_add_explicit(&histBuf[HIST_MM_VALID_OFF], 1u, memory_order_relaxed);
-            if (b > r) {
-                atomic_fetch_add_explicit(&histBuf[HIST_MM_BR_SUM_OFF], uint((b - r) * 1000.0f), memory_order_relaxed);
-            }
-        }
-
         // 2) Active GPS route detection (Mint-Cyan / Purple / Yellow) BEFORE red-wanted un-mixing
         bool isCyanGps = (g > 0.6667f && b > 0.5882f && (g - r) > 0.2157f && (b - r) > 0.2157f && fabs(g - b) <= 0.1765f && (b - g) < 0.1647f);
         bool isPurpleGps = (r > 0.5098f && b > 0.5490f && g < min(r, b) * 0.72f && (r - g) > 0.1765f && (b - g) > 0.2157f);
         bool isYellowGps = (r > 0.7647f && g > 0.6471f && b < 0.4118f && (r - b) > 0.3725f);
         bool isGps = isCyanGps || isPurpleGps || isYellowGps;
 
+        bool sampleHist = ((gid.x & 1u) == 0u) && ((gid.y & 1u) == 0u);
         if (sampleHist && !isGps && lumRaw >= 0.1765f) {
             atomic_fetch_add_explicit(&histBuf[HIST_MM_BRIGHT_OFF], 1u, memory_order_relaxed);
             float rg = r - g;
@@ -798,21 +790,29 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         float cmin0 = min(r0, min(g0, b0));
         float sat0 = cmax0 - cmin0; // Additive chroma (Red-Team #1810 #2: immune to dark night slate HSV blowup!)
 
-        // 4) Water detection (Stage-5.6.8 Day / Night / Red-Wanted)
+        // 4) Water detection (Stage-5.6.8 Day / Night / Red-Wanted — #1844 Catch #3: gate `nightWater` strictly on dark night theme!)
         bool isWater = false;
         if (redUnmixed) {
             isWater = ((r - g) >= 0.0863f && (r - b) >= 0.0627f
                        && b0 >= r0 + 0.0784f && g0 >= r0 + 0.0392f && b0 >= g0 + 0.0039f && lum0 <= 0.4902f);
+        } else if (st.mmRoadThr <= 0.36f) {
+            isWater = ((b0 - r0) >= 0.0706f && (b0 - g0) >= 0.0667f
+                       && b0 >= 0.1882f && b0 <= 0.4118f && r0 <= 0.2549f && fabs(g0 - r0) <= 0.0549f);
         } else {
-            bool dayWater = ((g0 - r0) >= 0.0863f && (b0 - r0) >= 0.1020f
-                             && (b0 - g0) >= -0.0314f && (b0 - g0) <= 0.1333f
-                             && r0 <= 0.5882f && g0 >= 0.2941f && g0 <= 0.7529f && b0 >= 0.3333f && b0 <= 0.8314f);
-            bool nightWater = ((b0 - r0) >= 0.0706f && (b0 - g0) >= 0.0667f
-                               && b0 >= 0.1882f && b0 <= 0.4118f && r0 <= 0.2549f && fabs(g0 - r0) <= 0.0549f);
-            isWater = dayWater || nightWater;
+            isWater = ((g0 - r0) >= 0.0863f && (b0 - r0) >= 0.1020f
+                       && (b0 - g0) >= -0.0314f && (b0 - g0) <= 0.1333f
+                       && r0 <= 0.5882f && g0 >= 0.2941f && g0 <= 0.7529f && b0 >= 0.3333f && b0 <= 0.8314f);
         }
         if (isWater) {
             return float4(0.0f, 0.0f, 0.80f, 1.0f);
+        }
+
+        // Accumulate non-water/non-GPS ROI stats for blue police siren wash on 2x2 subgrid (so real ocean water never self-suppresses!)
+        if (sampleHist) {
+            atomic_fetch_add_explicit(&histBuf[HIST_MM_VALID_OFF], 1u, memory_order_relaxed);
+            if (b > r) {
+                atomic_fetch_add_explicit(&histBuf[HIST_MM_BR_SUM_OFF], uint((b - r) * 1000.0f), memory_order_relaxed);
+            }
         }
 
         // 5) HUD Icon Exclusion (`sat0 >= 38/255 = 0.149` OR `lum0 >= 225/255 = 0.882`)
@@ -1061,13 +1061,21 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         float bw = clamp(readScalar(whBuf, 0u * u.whStrideC + gy * u.whStrideH + gx * u.whStrideW, u.whIsFP16), 0.02f, 0.95f);
         float bh = clamp(readScalar(whBuf, 1u * u.whStrideC + gy * u.whStrideH + gx * u.whStrideW, u.whIsFP16), 0.02f, 0.95f);
 
-        if (ci == 0u && cx >= 0.34f && cx <= 0.66f && cy >= 0.56f && (bw * bh) >= 0.075f) {
-            uint prev = atomic_exchange_explicit(&boxCounter[1], 1u, memory_order_relaxed);
-            if (prev == 0u) {
-                st->egoU0 = max(float(SEM_W) * 0.30f, (cx - 0.52f * bw) * float(SEM_W));
-                st->egoU1 = min(float(SEM_W) * 0.70f, (cx + 0.52f * bw) * float(SEM_W));
-                st->egoV0 = max(float(SEM_H) * 0.54f, (cy - 0.52f * bh) * float(SEM_H));
-                st->hasEgoBox = 1u;
+        // #1844 Catch #2: Exclude BOTH full-size SUV/sedan/compact-coupe ego boxes (`cy>=0.55, area>=0.042, vBot>=0.67`)
+        // AND secondary ego-hood CenterNet sub-peaks (`cy>=0.625, vBot>=0.72`) inside chase-cam ego corridor `cx in [0.34, 0.66]`
+        // while strictly preserving real centered lead cars (`area < 0.042, cy < 0.625`)!
+        float vBotBox = cy + 0.5f * bh;
+        bool isEgoMain = (cy >= 0.55f && (bw * bh) >= 0.042f && vBotBox >= 0.67f);
+        bool isEgoHoodSubPeak = (cy >= 0.625f && vBotBox >= 0.72f);
+        if (ci == 0u && cx >= 0.34f && cx <= 0.66f && (isEgoMain || isEgoHoodSubPeak)) {
+            if (isEgoMain) {
+                uint prev = atomic_exchange_explicit(&boxCounter[1], 1u, memory_order_relaxed);
+                if (prev == 0u) {
+                    st->egoU0 = max(float(SEM_W) * 0.30f, (cx - 0.52f * bw) * float(SEM_W));
+                    st->egoU1 = min(float(SEM_W) * 0.70f, (cx + 0.52f * bw) * float(SEM_W));
+                    st->egoV0 = max(float(SEM_H) * 0.54f, (cy - 0.52f * bh) * float(SEM_H));
+                    st->hasEgoBox = 1u;
+                }
             }
             return;
         }
@@ -1347,6 +1355,15 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             // Emit projected 2D BEV centroid for P2 Kalman tracker (even slightly beyond FWD_MAX_M up to +11.5m!)
             float latMid = 0.5f * (latL + latR);
             float fwdMid = 0.5f * (fwdBot + fwdTop);
+            // #1844 Catch #2 (Defense-in-Depth): Reject physically impossible self-overlap inside ego's own footprint!
+            // - Ego vehicle (`ci==0`): rear bumper (`fwdBot`) cannot sit inside ego's body (`< +2.30m`) centered on ego (`|latMid| <= 1.35m`).
+            // - Ego 3rd-person on-foot avatar (`ci==1`): sits at ego origin (`|latMid| <= 1.25m, fwdBot < 1.85m, fwdTop > -1.85m`); real pedestrians ahead of bumper (`fwdBot >= 2.0m`) remain 100% detected!
+            if (b.ci == 0u && fabs(latMid) <= (EGO_HALF_W_M + 0.35f) && fwdBot < (EGO_HALF_L_M + 0.05f) && fwdTop > (-EGO_HALF_L_M + 0.15f)) {
+                return;
+            }
+            if (b.ci == 1u && fabs(latMid) <= (EGO_HALF_W_M + 0.25f) && fwdBot < (EGO_HALF_L_M - 0.05f) && fwdTop > (-EGO_HALF_L_M + 0.15f)) {
+                return;
+            }
             float halfW = clamp(0.5f * fabs(latR - latL), 0.35f, 1.5f);
             float halfL = 0.5f * objDepthM;
             outMeas[bIdx] = BEVProjMeas{ latMid, fwdMid, halfW, halfL, b.ci, b.prob, 1u, isClipped };
@@ -1533,7 +1550,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         // AND non-letterbox top bar (`meanLuma >= 0.03 -> sum >= 480`) + police siren flash-abort (`< 323`)!
         uint flashCells = atomic_load_explicit(&statsOut[9], memory_order_relaxed);
         uint mmValidN = histBuf[HIST_MM_VALID_OFF];
-        bool blueWash = (mmValidN >= 24u) && ((float(histBuf[HIST_MM_BR_SUM_OFF]) / float(mmValidN)) >= 39.2f);
+        float blueWashThr = (st->mmRoadThr <= 0.36f) ? 120.0f : 45.0f;
+        bool blueWash = (mmValidN >= 24u) && ((float(histBuf[HIST_MM_BR_SUM_OFF]) / float(mmValidN)) >= blueWashThr);
         bool mmArrowPresent = (histBuf[HIST_MM_ARROW_WHITE_OFF] >= 4u);
         bool notLetterbox = (histBuf[HIST_MM_TOPBAR_LUMA_OFF] >= 480u);
         bool minimapValid = (u.hasMinimap != 0u) && mmArrowPresent && notLetterbox && (flashCells < 323u);
