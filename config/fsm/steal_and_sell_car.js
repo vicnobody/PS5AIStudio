@@ -54,8 +54,32 @@
     );
   }
 
+  function hasSwimOcrInMission(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const S_sw = globalThis.__FSM_SURVIVAL_SF__;
+    if (S_sw && typeof S_sw.detectSwimOcrPrompt === "function") {
+      return Boolean(S_sw.detectSwimOcrPrompt(obs));
+    }
+    const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    for (let i = 0; i < flds.length; i++) {
+      const v = flds[i];
+      if (!v) continue;
+      const txt = Array.isArray(v) ? v.join(" ") : String(v);
+      const compact = txt.replace(/\s+/g, "");
+      if (compact.indexOf("儲存遊戲") >= 0 || compact.indexOf("載入遊戲") >= 0 || compact.indexOf("移除目的地") >= 0) return false;
+      if (compact.indexOf("潛水") >= 0 || compact.indexOf("浮上") >= 0 || compact.indexOf("上浮") >= 0 || compact.indexOf("游泳") >= 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function isAlreadyInVehicle(obs) {
-    return Boolean(obs && (obs.s1 === "in_vehicle" || isFalseMenuLiveDriveMission(obs)));
+    if (!obs) return false;
+    // v193 (E224 c10..c14 dark-water `s1="in_vehicle"` spoof while `潛水 R1` is on screen!):
+    // Explicit swim HUD OCR (`潛水`/`上浮`/`浮上`/`游泳`) WITHOUT active driving GPS hard-vetoes `in_vehicle`!
+    if (hasSwimOcrInMission(obs) && !hasRealGps(obs, 0.35)) return false;
+    return Boolean(obs.s1 === "in_vehicle" || isFalseMenuLiveDriveMission(obs));
   }
 
   // Pit Stop 19 (#531): Real Native 60Hz Mint-Cyan GPS check.
@@ -1089,6 +1113,16 @@
     ) {
       return true;
     }
+    // v193 (E224 c13@1773..1779 mid-swim Pause Map open during 4-frame 1Hz OCR dropout!):
+    // Bridge brief 1Hz OCR gaps after seeing `潛水` OCR whenever no driving GPS or confirmed egoCar is present!
+    if (
+      Number.isFinite(globalThis.__RECENT_SWIM_OCR_SEC__) &&
+      globalThis.__RECENT_SWIM_OCR_SEC__ > 0 &&
+      (Number(obs.minimapGpsConf) || 0) < 0.35 &&
+      !(obs.traffic && obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.35)
+    ) {
+      return true;
+    }
     const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
     for (let i = 0; i < flds.length; i++) {
       const v = flds[i];
@@ -1098,6 +1132,7 @@
       const low = txt.toLowerCase();
       if (
         compact.indexOf("潛水") >= 0 ||
+        compact.indexOf("浮上") >= 0 ||
         compact.indexOf("上浮") >= 0 ||
         compact.indexOf("游泳") >= 0 ||
         low.indexOf("dive") >= 0 ||
@@ -1381,6 +1416,53 @@
           cmpW.indexOf("提供載具維修") >= 0
         );
       };
+      // v193 (E224 c18@557..662 `故事 | 1 前往古董店 | 邀請露西亞 | 非強制` 3.76 mi Story Mission waypoint lock!):
+      // Hard-veto pressing `cross` when Map Card OCR explicitly proves we navigated into Story Missions (`故事`,
+      // `非強制`, `邀請露西亞`, `僅限露西亞`, `前往古董店`, `搶劫販毒`, `儲蓄未來`, `開始搶劫`, `差事`) or a
+      // non-Pay'n'Spray venue list (`改裝商店`/`加油站`/`洗車中心`/`充電站`/`渡輪碼頭`/`列車站`/`武裝國度`)
+      // WITHOUT any Pay 'n' Spray card text (`給點顏色噴漆店`/`噴漆店`/`出售價值`/`註冊費`/`無載具可出售`/`有興趣`)!
+      const isNonPayNSprayStoryOrOtherMapCardWp = (oChk) => {
+        if (!oChk || typeof oChk !== "object") return false;
+        const arrO = [];
+        const fldsO = [oChk.v3LiveOCRSample, oChk.ocrText, oChk.hudText];
+        for (let fi = 0; fi < fldsO.length; fi++) {
+          const fv = fldsO[fi];
+          if (!fv) continue;
+          arrO.push(Array.isArray(fv) ? fv.join(" ") : String(fv));
+        }
+        if (arrO.length === 0) return false;
+        const rawO = arrO.join(" ");
+        const cmpO = rawO.replace(/\s+/g, "");
+        if (
+          cmpO.indexOf("給點顏色噴漆店") >= 0 ||
+          cmpO.indexOf("噴漆店") >= 0 ||
+          cmpO.indexOf("出售價值") >= 0 ||
+          /[註注][冊册][費員買賣資]/.test(cmpO) ||
+          cmpO.indexOf("無載具可出售") >= 0 ||
+          cmpO.indexOf("提供載具維修") >= 0 ||
+          cmpO.indexOf("沒有興趣") >= 0 ||
+          /有[興具]趣/.test(cmpO)
+        ) {
+          return false;
+        }
+        return Boolean(
+          cmpO.indexOf("故事") >= 0 ||
+          cmpO.indexOf("非強制") >= 0 ||
+          cmpO.indexOf("邀請露西亞") >= 0 ||
+          cmpO.indexOf("僅限露西亞") >= 0 ||
+          cmpO.indexOf("前往古董店") >= 0 ||
+          cmpO.indexOf("搶劫販毒") >= 0 ||
+          cmpO.indexOf("開始搶劫") >= 0 ||
+          cmpO.indexOf("儲蓄未來") >= 0 ||
+          cmpO.indexOf("支援雅高") >= 0 ||
+          cmpO.indexOf("取回彼特") >= 0 ||
+          cmpO.indexOf("進行差事") >= 0 ||
+          cmpO.indexOf("武裝國度") >= 0 ||
+          cmpO.indexOf("服裝店") >= 0 ||
+          cmpO.indexOf("理髮店") >= 0 ||
+          /story\s*mission|optional\s*mission/i.test(rawO)
+        );
+      };
       if (isParentVehicleListOcrWp(ctx.obs) && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
         const cmpPre = (Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
         if (cmpPre.indexOf("3/12") >= 0) {
@@ -1427,6 +1509,7 @@
           // (`!isCardDecisive`), breaking immediately on tick 1 once `出售價值+註冊費` or `沒有興趣`/`已登記` settles!
           const mcWindowSec = c.mapCardOcrWaitSec !== undefined ? Math.max(0.0, Number(c.mapCardOcrWaitSec)) : 1.55;
           while (mcWaitT < mcWindowSec && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+            if (isNonPayNSprayStoryOrOtherMapCardWp(ctx.obs)) break;
             const t0m = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
             yield { buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_mapcard_ocr_read" };
             const t1m = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
@@ -1449,6 +1532,9 @@
           everConfirmedStolenSedanThisMap = true;
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = 0;
+        }
+        if (isNonPayNSprayStoryOrOtherMapCardWp(ctx.obs)) {
+          break;
         }
         // Immediate hard aborts (on-foot, own Red SUV, heavy unsellable commercial vehicle) ALWAYS take priority over distance!
         const ownCarConfirmedNow = Boolean(
@@ -1598,6 +1684,28 @@
         };
       }
       const stolenSedanConfirmedAtlas = Boolean(mapCardRes.confirmedStolenSedan || everConfirmedStolenSedanThisMap);
+
+      // v193 (E224 c18@557..662): Hard-veto pressing `cross` on Story Missions (`故事 | 前往古董店 | 邀請露西亞 | 非強制`)!
+      if (isNonPayNSprayStoryOrOtherMapCardWp(ctx.obs) && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+        for (let mcSt = 0; mcSt < 6 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu" || ctx.obs.s1 === "loading"); mcSt++) {
+          if (ctx.obs.s1 === "loading") {
+            yield* atlasWait(0.35);
+            continue;
+          }
+          let stP = 0;
+          while (stP < 0.20 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+            yield { buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_non_paynspray_story_abort" };
+            stP += atlasDt(ctx.obs);
+          }
+          yield* atlasWait(0.40);
+        }
+        return {
+          ok: false,
+          reason: "aborted_non_paynspray_story_card",
+          nonPayNSprayCard: true,
+          abortVehicle: false,
+        };
+      }
 
       // Final belt-and-suspenders guard: NEVER press `cross` if Map OCR is still on parent `載具` list (`3/12 加油站`)!
       if (isParentVehicleListOcrWp(ctx.obs) && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
@@ -2361,8 +2469,15 @@
   // (`vehFrac < 0.08 && minimapGpsConf < 0.35 && !engineRunning`). Prevents `steal_car`, `pos:steal_getaway`,
   // and `opt_a_toggle_shield` (`pos:corridor_sf_drive`) from ever running while Jason is swimming!
   function isSwimmingWithoutCar(obs, ctx) {
-    if (!obs || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "in_vehicle") return false;
+    if (!obs || obs.s1 === "menu" || obs.s1 === "map") return false;
     if ((Number(obs.minimapGpsConf) || 0) >= 0.35) return false;
+    // v193 (E224 c10..c14): Explicit `潛水` OCR without active driving GPS ALWAYS proves swimming — EVEN when
+    // dark water reflections spoof `s1 === "in_vehicle"`!
+    if (hasSwimOcrInMission(obs)) {
+      globalThis.__RECENT_SWIM_OCR_SEC__ = 3.0;
+      return true;
+    }
+    if (obs.s1 === "in_vehicle") return false;
     const S = globalThis.__FSM_SURVIVAL_SF__;
     const diveSc = (S && typeof S.matchSwimDivePromptCv === "function") ? S.matchSwimDivePromptCv(obs, ctx) : 0.0;
     // Pit Stop 75 (#808): Dry-land `minimapGeo` veto blocks false green-foliage `s1="in_water"`!
@@ -3705,7 +3820,7 @@
                     const C_cj = globalThis.__FSM_DRIVING_CORE__;
                     const geoCj = (C_cj && typeof C_cj.readMinimapGeoShield === "function") ? C_cj.readMinimapGeoShield(oCj) : null;
                     cycleYielded = true;
-                    if (geoCj && (geoCj.cliffActive || geoCj.waterAhead >= 0.25)) {
+                    if (geoCj && (geoCj.cliffActive || geoCj.waterAhead >= 0.20 || geoCj.waterLeft >= 0.40 || geoCj.waterRight >= 0.40)) {
                       yield { lx: geoCj.cliffLx, ly: Math.max(0.0, geoCj.cliffLy), rx: geoCj.cliffRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
                     } else {
                       const d9Cj = Array.isArray(oCj.corridorDepth9) && oCj.corridorDepth9.length >= 9 ? oCj.corridorDepth9 : null;
@@ -4621,7 +4736,7 @@
                   cycleYielded = true;
                   const C_jg = globalThis.__FSM_DRIVING_CORE__;
                   const geoJg = (C_jg && typeof C_jg.readMinimapGeoShield === "function") ? C_jg.readMinimapGeoShield(ctx.obs) : null;
-                  if (geoJg && (geoJg.waterAhead >= 0.32 || (Math.max(geoJg.waterLeft, geoJg.waterRight) >= 0.70 && geoJg.waterAhead >= 0.15))) {
+                  if (geoJg && (geoJg.cliffActive || geoJg.waterAhead >= 0.20 || geoJg.waterLeft >= 0.40 || geoJg.waterRight >= 0.40)) {
                     yield { lx: geoJg.cliffLx, ly: Math.max(0.0, geoJg.cliffLy), rx: geoJg.cliffRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
                   } else {
                     const hoodJ = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
@@ -4977,7 +5092,7 @@
                     cycleYielded = true;
                     const C_j1 = globalThis.__FSM_DRIVING_CORE__;
                     const geoJ1 = (C_j1 && typeof C_j1.readMinimapGeoShield === "function") ? C_j1.readMinimapGeoShield(ctx.obs) : null;
-                    if (geoJ1 && (geoJ1.waterAhead >= 0.32 || (Math.max(geoJ1.waterLeft, geoJ1.waterRight) >= 0.70 && geoJ1.waterAhead >= 0.15))) {
+                    if (geoJ1 && (geoJ1.cliffActive || geoJ1.waterAhead >= 0.20 || geoJ1.waterLeft >= 0.40 || geoJ1.waterRight >= 0.40)) {
                       yield { lx: geoJ1.cliffLx, ly: Math.max(0.0, geoJ1.cliffLy), rx: geoJ1.cliffRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
                     } else {
                       yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
@@ -5279,7 +5394,7 @@
                       cycleYielded = true;
                       const C_jp = globalThis.__FSM_DRIVING_CORE__;
                       const geoJp = (C_jp && typeof C_jp.readMinimapGeoShield === "function") ? C_jp.readMinimapGeoShield(ctx.obs) : null;
-                      if (geoJp && (geoJp.waterAhead >= 0.32 || (Math.max(geoJp.waterLeft, geoJp.waterRight) >= 0.70 && geoJp.waterAhead >= 0.15))) {
+                      if (geoJp && (geoJp.cliffActive || geoJp.waterAhead >= 0.20 || geoJp.waterLeft >= 0.40 || geoJp.waterRight >= 0.40)) {
                         yield { lx: geoJp.cliffLx, ly: Math.max(0.0, geoJp.cliffLy), rx: geoJp.cliffRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
                       } else {
                         yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };

@@ -25751,6 +25751,144 @@ test("Pit Stop 223 (v192-evade-alcove-and-open-corridor-uturn-cure — 2/2 `gara
   assert.ok(sprintTicks >= 15, `must immediately sprint down the aligned hallway, got ${sprintTicks}`);
 });
 
+test("Pit Stop 224 (v193-swim-ocr-inveh-veto-pier-breakout-and-story-card-guard — 1/3 `潛水` OCR Hard-Veto on Dark-Water `s1='in_vehicle'` & Mid-Swim Pause Map on E224 c11/c13): (a) `swim_to_shore_sf` refuses to exit on dark-water `s1='in_vehicle'` when `潛水 R1` is visible OR within 3.5s OCR-dropout gap without real GPS/egoCar, (b) `steal_and_sell_car` routes `s1='in_vehicle'` + `潛水 R1` straight into `swim_to_shore_sf` with 0 Pause Map opens (0 K6 masks)", () => {
+  // (a) swim_to_shore_sf stays swimming through dark-water s1="in_vehicle" + 4-frame OCR gap (E224 c13@1773..1779!)
+  const hSw = createHost({ matcher: () => 0.0 });
+  hSw.start("swim_to_shore_sf", { maxDurationSec: 8.0 });
+  let swExited = false;
+  for (let i = 0; i < 30; i++) {
+    const ocrGap = i >= 12 && i <= 16;
+    const spoofVeh = i >= 10 && i <= 22;
+    const r = hSw.tick(makeObs({
+      dt: 0.10,
+      s1: spoofVeh ? "in_vehicle" : "in_water",
+      minimapGpsConf: 0.0,
+      gpsDetected: false,
+      vehFrac: spoofVeh ? 0.22 : 0.0,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+      v3LiveOCRSample: ocrGap ? [] : ["潛水 R1"],
+      upperHoodLCR: [0.65, 0.70, 0.65],
+    }));
+    if (r.done) { swExited = true; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.equal(swExited, false, "swim_to_shore_sf MUST NOT exit on dark-water s1='in_vehicle' spoof while swimming!");
+
+  // (b) steal_and_sell_car encountering s1='in_vehicle' + 潛水 R1 opens 0 Pause Maps and enters swim_to_shore_sf!
+  const hM = createHost({ matcher: () => 0.0 });
+  hM.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: true });
+  let mapOpenedInWater = 0, swimTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hM.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, gpsDetected: false,
+      vehFrac: 0.20, traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+      v3LiveOCRSample: i < 15 ? ["潛水 R1"] : [],
+      upperHoodLCR: [0.60, 0.65, 0.60],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag && (r.action.tag.includes("menu_atlas") || r.action.tag.includes("set_paynspray_waypoint"))) mapOpenedInWater++;
+    if (r.action.tag && r.action.tag.includes("swim_to_shore")) swimTicks++;
+  }
+  assert.equal(mapOpenedInWater, 0, `MUST emit 0 Pause Map opens when 潛水 OCR is active, got ${mapOpenedInWater}`);
+  assert.ok(swimTicks >= 10, `MUST route straight into swim_to_shore_sf despite s1='in_vehicle' spoof, got ${swimTicks}`);
+});
+
+test("Pit Stop 224 (v193-swim-ocr-inveh-veto-pier-breakout-and-story-card-guard — 2/3 `relevel_horizon_jog` Pier Water-Cliff Veto (`wA>=0.20 || wL/wR>=0.40`) & Dark Pier Piling Climb Cap on E224 c09/c11): (a) `relevel_horizon_jog` at E224 c09@3721 (wA=0.23, wR=0.48) pivots inland (ly>=0) instead of jogging off pier, (b) `swim_to_shore_sf` cuts low-flow piling `ladder_climb` short when `潛水 R1` stays visible and escalates to `pos:swim_to_shore_seawall_detour`!", () => {
+  // (a) Pier piling climb cap -> escalates to seawall_detour even when jammedAgainstSeawallNow=true (E224 c11!)
+  const hPil = createHost({ matcher: () => 0.0 });
+  hPil.start("swim_to_shore_sf", { maxDurationSec: 18.0 });
+  let ladderTicks = 0, detourTicks = 0;
+  for (let i = 0; i < 140; i++) {
+    const r = hPil.tick(makeObs({
+      dt: 0.10, s1: "in_water", motion: 0.5, egoSpeed: 0.02, minimapDiff: 1.0, flowMagMean: 0.008,
+      upperHoodLCR: [0.25, 0.22, 0.30],
+      corridorDepth9: [0.25, 0.25, 0.22, 0.20, 0.22, 0.24, 0.28, 0.30, 0.32],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.90, landBearing: 0.10, roadAhead: 0.0, waterAhead: 0.05, waterLeft: 0.10, waterRight: 0.70 },
+      v3LiveOCRSample: ["潛水 R1"],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_ladder_climb") ladderTicks++;
+    if (r.action.tag === "pos:swim_to_shore_seawall_detour") detourTicks++;
+  }
+  assert.ok(ladderTicks <= 25, `capped piling ladder_climb while 潛水 visible must not burn 50+ ticks, got ${ladderTicks}`);
+  assert.ok(detourTicks >= 10, `must escalate after 2 capped piling climbs into pos:swim_to_shore_seawall_detour, got ${detourTicks}`);
+
+  // (b) relevel_horizon_jog water-cliff veto at E224 c09@3721 (wA=0.23, wR=0.48 -> ly>=0, NEVER ly=-0.95!)
+  const hJog = createHost({ matcher: () => 0.0 });
+  hJog.sandbox.registerSkill("lock_and_approach_target", function* () {
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:mock_empty_brick" };
+    return { ok: false, reason: "acquire_timeout", finalVehBox: null };
+  });
+  hJog.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, disableSurvivalReflex: true });
+  let jogFwdOffPier = 0, jogSafePivot = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hJog.tick(makeObs({
+      dt: 0.05, s1: "on_foot", qteCls: 0, vehFrac: 0.0, lowerCenterVehFrac: 0.0, roadFrac: 0.12,
+      upperHoodLCR: [0.80, 0.85, 0.80],
+      corridorDepth9: [0.65, 0.72, 0.78, 0.82, 0.82, 0.78, 0.70, 0.65, 0.60],
+      corridorRoad9:  [0.45, 0.50, 0.40, 0.30, 0.20, 0.10, 0.0, 0.0, 0.0],
+      minimapGeo: { landConf: 0.95, landBearing: -1.0, roadAhead: 0.76, waterAhead: 0.23, waterLeft: 0.0, waterRight: 0.48 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:relevel_horizon_jog") {
+      if (r.action.ly < -0.1) jogFwdOffPier++;
+      else jogSafePivot++;
+    }
+  }
+  assert.equal(jogFwdOffPier, 0, `relevel_horizon_jog at wA=0.23, wR=0.48 MUST NOT jog forward off pier, got ${jogFwdOffPier}`);
+  assert.ok(jogSafePivot >= 1, `relevel_horizon_jog at wA=0.23, wR=0.48 must pivot safely inland (ly>=0), got ${jogSafePivot}`);
+});
+
+test("Pit Stop 224 (v193-swim-ocr-inveh-veto-pier-breakout-and-story-card-guard — 3/3 `set_paynspray_waypoint` Story-Mission Hard-Veto on E224 c18 `故事 | 1 前往古董店 | 邀請露西亞` 3.76 mi): (a) Story Mission card aborts via pos:mapcard_non_paynspray_story_abort with ZERO `cross` presses, (b) genuine Pay 'n' Spray card (`給點顏色噴漆店 - 市中心 | 出售價值 $13,310 | 註冊費 $29,450`) STILL locks cleanly!", () => {
+  // (a) Story Mission card -> ZERO cross presses, aborts cleanly!
+  const hStory = createHost({ matcher: () => 0.0 });
+  const mockAtlasS = function* () {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_story" };
+    return { ok: true, reason: "expanded" };
+  };
+  hStory.sandbox.globalThis.navigate_menu_atlas = mockAtlasS;
+  hStory.sandbox.registerSkill("navigate_menu_atlas", mockAtlasS);
+  hStory.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, allowOnFoot: false, force: true });
+  let crossOnStory = 0, storyAbortTicks = 0, resStory = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hStory.tick(makeObs({
+      dt: 0.10, s1: i < 8 ? "map" : "in_vehicle",
+      v3LiveOCRSample: i < 8
+        ? ["前往古董店", "邀請露西亞", "重新置", "故事", "1 前往古董店", "搶劫販毒集團", "非強制", "儲蓄未來"]
+        : [],
+    }));
+    if (r.done) { resStory = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if ((r.action.buttons || []).includes("cross")) crossOnStory++;
+    if (r.action.tag === "pos:mapcard_non_paynspray_story_abort") storyAbortTicks++;
+  }
+  assert.equal(crossOnStory, 0, `MUST NEVER press cross on Story Mission card, got ${crossOnStory}`);
+  assert.ok(storyAbortTicks >= 1, "must cleanly back out with pos:mapcard_non_paynspray_story_abort");
+  assert.ok(resStory && resStory.ok === false && resStory.reason === "aborted_non_paynspray_story_card", `unexpected story result: ${JSON.stringify(resStory)}`);
+
+  // (b) Genuine Pay 'n' Spray card STILL locks cleanly!
+  const hShop = createHost({ matcher: () => 0.0 });
+  hShop.sandbox.globalThis.navigate_menu_atlas = mockAtlasS;
+  hShop.sandbox.registerSkill("navigate_menu_atlas", mockAtlasS);
+  hShop.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, allowOnFoot: false, force: true });
+  let crossOnShop = 0, resShop = null;
+  for (let i = 0; i < 50; i++) {
+    const locked = crossOnShop > 0 && i >= 12;
+    const r = hShop.tick(makeObs({
+      dt: 0.10, s1: locked ? "in_vehicle" : "map",
+      minimapGpsConf: locked ? 0.90 : 0.0, gpsDetected: locked,
+      v3LiveOCRSample: locked ? [] : ["給點顏色噴漆店 - 市中心", "0.19 英里", "$ 對菲斯特怒吼者有興趣", "出售價值", "註冊費", "$13,310", "$29,450"],
+    }));
+    if (r.done) { resShop = r.result; break; }
+    if ((r.action.buttons || []).includes("cross")) crossOnShop++;
+  }
+  assert.ok(crossOnShop >= 1 && resShop && resShop.ok === true && resShop.stolenSedanConfirmed === true, `Pay 'n' Spray card must still lock cleanly, got ${JSON.stringify(resShop)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

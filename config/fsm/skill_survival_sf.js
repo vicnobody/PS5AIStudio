@@ -544,13 +544,23 @@
     // 2) SemSeg `obs.waterFrac >= 0.22` sustained >= 1.5s while NOT in vehicle -> ALWAYS in water even under road bridges!
     const swimOcrNow = Boolean(
       detectSwimOcrPrompt(obs) &&
-      (s1 !== "in_vehicle" || (Number(obs.minimapGpsConf) || 0) < 0.25)
+      (s1 !== "in_vehicle" || (Number(obs.minimapGpsConf) || 0) < 0.35)
     );
     if (swimOcrNow) {
       foliageFalseWaterCooldownSec = 0;
       rawInWaterHoldSec = 4.0;
       waterFracHoldSec = 2.0;
+      globalThis.__RECENT_SWIM_OCR_SEC__ = 3.0;
       return true;
+    }
+    if (Number.isFinite(globalThis.__RECENT_SWIM_OCR_SEC__) && globalThis.__RECENT_SWIM_OCR_SEC__ > 0) {
+      const gpsNowClr = (Number(obs.minimapGpsConf) || 0) >= 0.35;
+      const egoCarClr = Boolean(obs.traffic && obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.35);
+      if (gpsNowClr || egoCarClr) {
+        globalThis.__RECENT_SWIM_OCR_SEC__ = 0;
+      } else if (isNewStepW) {
+        globalThis.__RECENT_SWIM_OCR_SEC__ = Math.max(0, globalThis.__RECENT_SWIM_OCR_SEC__ - safeDt(obs));
+      }
     }
     const hasWaterFracPre = Boolean(obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)));
     const waterFracValPre = hasWaterFracPre ? Number(obs.waterFrac) : 0.0;
@@ -2661,6 +2671,9 @@
     let climbPulseLeftSec = 0;
     let climbUseSquare = true;
     let ladderClimbHoldLeftSec = 0;
+    let ladderClimbElapsedSec = 0;
+    let swimInVehExitHoldSec = 0;
+    let recentSwimOcrInLoopSec = 0;
     let climbsAttempted = 0;
     let committedWallDir = 0;
     let committedWallFollowLeftSec = 0;
@@ -2736,6 +2749,12 @@
       // back out of the bush (`ly=+0.95` for 1.5s), steer 2.0s toward `maxRoad9`, and apply a 15s cooldown!
       const diveNowSc = matchSwimDivePromptCv(obs, ctx);
       const swimOcrInLoop = detectSwimOcrPrompt(obs);
+      if (swimOcrInLoop) {
+        recentSwimOcrInLoopSec = 3.5;
+        globalThis.__RECENT_SWIM_OCR_SEC__ = 3.0;
+      } else if (recentSwimOcrInLoopSec > 0) {
+        recentSwimOcrInLoopSec = Math.max(0, recentSwimOcrInLoopSec - dt);
+      }
       const waterFracInLoop = (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)))
         ? Number(obs.waterFrac)
         : 0.0;
@@ -2851,8 +2870,28 @@
           (Number(mgExitPre.waterAhead) || 0) >= 0.15 &&
           Math.abs(Number(mgExitPre.landBearing) || 0) >= 0.60
         );
+        // v193 (E224 c10..c14 6,800f dark-water `s1="in_vehicle"` spoof & c13@1777 mid-swim Pause Map open!):
+        // NEVER exit `swim_to_shore_sf` on dark-water `s1 === "in_vehicle"` reflections while `潛水` OCR is visible
+        // (or within 3.5s of `潛水` OCR without active driving GPS `>= 0.35`), AND when live `obs.traffic` exists
+        // require real GPS (`>= 0.35`) or sustained `egoCarVisible && egoCarCoverage >= 0.35` (`>= 0.45s`)!
+        const gpsExitSw = (Number(obs.minimapGpsConf) || 0) >= 0.35;
+        const hasTrafficSw = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible !== undefined);
+        const egoCarExitSw = Boolean(hasTrafficSw && obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.35);
+        const rawInVehExitAllowed = Boolean(
+          s1 === "in_vehicle" &&
+          !swimOcrInLoop &&
+          (gpsExitSw || (recentSwimOcrInLoopSec <= 0 && (!hasTrafficSw || egoCarExitSw)))
+        );
+        if (rawInVehExitAllowed) {
+          swimInVehExitHoldSec += dt;
+        } else {
+          swimInVehExitHoldSec = 0;
+        }
+        const confirmedInVehExitSw = Boolean(
+          rawInVehExitAllowed && (gpsExitSw || !hasTrafficSw || (swimInVehExitHoldSec + 1e-6) >= 0.45)
+        );
         const genuinelyOnDryLand = Boolean(
-          s1 === "in_vehicle" ||
+          confirmedInVehExitSw ||
           (!minimapSaysWaterPre && !riverStillAheadUnderPierExit && (
             exitRoadFracPre >= 0.05 ||
             exitMaxRoad9Pre >= 0.10 ||
@@ -2866,16 +2905,24 @@
           (Number(mgExitPre.landConf) || 0) >= 0.85 &&
           (Number(mgExitPre.waterAhead) || 0) <= 0.05
         );
-        // v139-pit164 (#1135) + v174 (#1455): Never let a water-edge `s1="on_foot"` flicker abort an active 180°
-        // reverse back-out OR an active 12s under-bridge lateral breakout while overhead bridge deck still reads roadAhead>=0.80!
-        if (s1 === "in_vehicle" || (outOfWaterSec >= p.shoreExitConfirmSec && !(rev180LeftSec > 0 && !genuinelyOnDryLand) && !(underBridgeBreakoutLeftSec > 0 && mgBridgeTrapExit))) {
+        // v139-pit164 (#1135) + v174 (#1455) + v193 (c13@1773 dark-water `s1="in_vehicle"` spoof!):
+        // Never let dark-water `s1="in_vehicle"` spoofs (with `!confirmedInVehExitSw`), water-edge `s1="on_foot"` flickers
+        // during 180° back-out, or overhead bridge deck `roadAhead>=0.80` abort `swim_to_shore_sf` mid-swim!
+        const nonSwimOnFootExit = Boolean(
+          s1 !== "in_vehicle" &&
+          recentSwimOcrInLoopSec <= 0 &&
+          outOfWaterSec >= p.shoreExitConfirmSec &&
+          !(rev180LeftSec > 0 && !genuinelyOnDryLand) &&
+          !(underBridgeBreakoutLeftSec > 0 && mgBridgeTrapExit)
+        );
+        if (confirmedInVehExitSw || nonSwimOnFootExit) {
           globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
           globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = 0;
           globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
           globalThis.__SWIM_DETOUR_LEFT_SEC__ = 0;
           globalThis.__SWIM_DETOUR_AWAY_SEC__ = 0;
           globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
-          if (s1 === "in_vehicle" || (genuinelyOnDryLand && !mgBridgeTrapExit)) {
+          if (confirmedInVehExitSw || (genuinelyOnDryLand && !mgBridgeTrapExit)) {
             globalThis.__SWIM_UNDER_BRIDGE_TRAP_SEC__ = 0;
             globalThis.__SWIM_UNDER_BRIDGE_BREAKOUT_LEFT_SEC__ = 0;
             globalThis.__SWIM_UNDER_BRIDGE_TURN_SEC__ = 0;
@@ -2887,7 +2934,7 @@
             globalThis.__SWIM_REV180_PHASEA_SEC__ = 0;
             globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
           }
-          if (s1 !== "in_vehicle") {
+          if (!confirmedInVehExitSw) {
             globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
             // v141-pit166 (#1145 E166 c06 @10s -> @35s wooden pier walk-back into water):
             // Arm a 5.5s post-swim inland escape sprint + 35s waterfront drop-off guard (works even without obs.waterFrac!)
@@ -2905,6 +2952,7 @@
         }
       } else {
         outOfWaterSec = 0;
+        swimInVehExitHoldSec = 0;
       }
 
       const hood = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3
@@ -3224,27 +3272,41 @@
       //     immediately launch uninterrupted 12.0s `pos:swim_to_shore_seawall_detour` (2.0s away/pivot + 10.0s parallel
       //     swim with `cross` stroke) EVEN when `minimapGeo.landConf === 0` (washed-out bayfront minimap)!
       if (ladderClimbHoldLeftSec > 0) {
+        // v193 (E224 c10..c14 79.3s climbing dark wooden pier pilings while `潛水 R1` stays visible on screen!):
+        // When `潛水` OCR is STILL on-screen after `>= 0.85s` of straight-up climb with stagnant flow (`< 0.020`),
+        // Jason is provably still floating in water against an unclimbable piling (NOT on a ladder!). Cut the hold
+        // short immediately and escalate to open-water channel detour after 2 failed piling climbs!
+        const pilingClimbAbortedBySwimOcr = Boolean(
+          swimOcrInLoop &&
+          (ladderClimbElapsedSec + 1e-6) >= 0.85 &&
+          (!hasFlowSw || flowSw < 0.020)
+        );
         if (dryPierClimbedNow && ladderClimbHoldLeftSec <= 2.0) {
           // Already climbed cleanly onto dry pier/road (`>= 0.5s` step-out completed) -> exit ladder_climb without
           // incrementing `consecutiveFailedLadderClimbs` or triggering `seawall_detour` off the pier!
           ladderClimbHoldLeftSec = 0;
+          ladderClimbElapsedSec = 0;
           sinceLastClimbSec = 0;
           consecutiveFailedLadderClimbs = 0;
           globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
         } else {
-          ladderClimbHoldLeftSec = Math.max(0, ladderClimbHoldLeftSec - dt);
-          yield {
-            lx: 0,
-            ly: -0.95,
-            rx: 0,
-            ry: 0,
-            r2: 0,
-            l2: 0,
-            buttons: [],
-            stage: "on_foot",
-            tag: "pos:swim_to_shore_ladder_climb",
-          };
+          ladderClimbHoldLeftSec = pilingClimbAbortedBySwimOcr ? 0 : Math.max(0, ladderClimbHoldLeftSec - dt);
+          ladderClimbElapsedSec += dt;
+          if (!pilingClimbAbortedBySwimOcr) {
+            yield {
+              lx: 0,
+              ly: -0.95,
+              rx: 0,
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:swim_to_shore_ladder_climb",
+            };
+          }
           if (ladderClimbHoldLeftSec <= 0) {
+            ladderClimbElapsedSec = 0;
             sinceLastClimbSec = 0;
             if (dryPierClimbedNow) {
               consecutiveFailedLadderClimbs = 0;
@@ -3252,7 +3314,11 @@
             } else {
               consecutiveFailedLadderClimbs++;
               globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = consecutiveFailedLadderClimbs;
-              if (!jammedAgainstSeawallNow && consecutiveFailedLadderClimbs >= 2) {
+              const allowPilingDetourNow = Boolean(
+                !jammedAgainstSeawallNow ||
+                (swimOcrInLoop && (!hasFlowSw || flowSw < 0.020))
+              );
+              if (allowPilingDetourNow && consecutiveFailedLadderClimbs >= 2) {
                 consecutiveFailedLadderClimbs = 0;
                 globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
                 globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
@@ -3275,8 +3341,10 @@
               }
             }
           }
-          elapsed += dt;
-          continue;
+          if (!pilingClimbAbortedBySwimOcr) {
+            elapsed += dt;
+            continue;
+          }
         }
       }
 
@@ -3290,9 +3358,10 @@
           (uC < 0.35 && (motion < 1.8 || lowEgoSpeedLad)) ||
           (committedWallFollowLeftSec > 0 && committedTurnLeftSec <= 0 && !(riverStillAheadUnderPierNow && uC >= 0.50) && (motion < 1.8 || lowEgoSpeedLad)) ||
           divePromptDropped ||
-          (sawInWaterState && s1 !== "in_water" && !riverStillAheadUnderPierNow && (uC < 0.45 || motion < 2.2 || lowEgoSpeedLad || divePromptDropped));
+          (sawInWaterState && s1 !== "in_water" && !(swimOcrInLoop && s1 === "in_vehicle") && !riverStillAheadUnderPierNow && (uC < 0.45 || motion < 2.2 || lowEgoSpeedLad || divePromptDropped));
         if (climbPulseLeftSec <= 0 && climbUseSquare && ladderGrabLikely) {
           ladderClimbHoldLeftSec = 2.5;
+          ladderClimbElapsedSec = 0;
         }
         if (climbUseSquare) {
           yield {
@@ -3350,9 +3419,10 @@
           (uC < 0.35 && (motion < 1.8 || lowEgoSpeedTrig)) ||
           (committedWallFollowLeftSec > 0 && committedTurnLeftSec <= 0 && !(riverStillAheadUnderPierNow && uC >= 0.50) && (motion < 1.8 || lowEgoSpeedTrig)) ||
           divePromptDroppedTrig ||
-          (sawInWaterState && s1 !== "in_water" && !riverStillAheadUnderPierNow && (uC < 0.45 || motion < 2.2 || lowEgoSpeedTrig || divePromptDroppedTrig));
+          (sawInWaterState && s1 !== "in_water" && !(swimOcrInLoop && s1 === "in_vehicle") && !riverStillAheadUnderPierNow && (uC < 0.45 || motion < 2.2 || lowEgoSpeedTrig || divePromptDroppedTrig));
         if (climbPulseLeftSec <= 0 && climbUseSquare && ladderGrabTrig) {
           ladderClimbHoldLeftSec = 2.5;
+          ladderClimbElapsedSec = 0;
         }
         if (climbUseSquare) {
           yield {
