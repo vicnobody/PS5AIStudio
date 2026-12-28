@@ -27798,6 +27798,29 @@ test("Pit Stop 248 (v203 Catch C — 3/3 90°-Flipped Car Bailout on E246 c08 #1
     if (r.action.tag === "pos:flipped_car_roll_rock" || r.action.tag === "pos:abandon_stubborn_car_tri") bayFlipTicks++;
   }
   assert.equal(bayFlipTicks, 0, `close Pay 'n' Spray bay pin MUST NEVER trigger flipped-car bailout, got ${bayFlipTicks}`);
+
+  // (c3) Sunlit smooth concrete cruising upright car (`#1872` E247 c09: `egoSpeed=0.28, mm=8.0, flow=0.002, wallPinZeroMotion=true`)
+  // MUST emit ZERO flipped_car_roll_rock / abandon_stubborn_car_tri AND decay/reset all __FLIPPED_* globals to 0!
+  const hSunlit = createHost({ matcher: () => 0.0 });
+  hSunlit.sandbox.globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 6.0;
+  hSunlit.sandbox.globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 1;
+  hSunlit.start("opt_a_toggle_shield", { durationSec: 15.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let sunlitFlipTicks = 0;
+  for (let i = 0; i < 140; i++) {
+    const r = hSunlit.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.28, minimapDiff: 8.0, flowMagMean: 0.002, motion: 3.5,
+      bev25cm: { wallPinZeroMotion: true },
+      minimapGpsConf: 0.80, minimapNavSteer: 0.0,
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:flipped_car_roll_rock" || r.action.tag === "pos:abandon_stubborn_car_tri") sunlitFlipTicks++;
+    if (r.done) break;
+  }
+  assert.equal(sunlitFlipTicks, 0, `35-mph sunlit concrete upright car MUST emit 0 flipped rock/bail ticks, got ${sunlitFlipTicks}`);
+  assert.equal(Number(hSunlit.sandbox.globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__), 0, "moving upright car MUST reset __FLIPPED_ZERO_FLOW_PUSH_SEC__ to 0!");
+  assert.equal(Number(hSunlit.sandbox.globalThis.__FLIPPED_ROLL_CYCLE_COUNT__), 0, "moving upright car MUST reset __FLIPPED_ROLL_CYCLE_COUNT__ to 0!");
 });
 
 let passed = 0;

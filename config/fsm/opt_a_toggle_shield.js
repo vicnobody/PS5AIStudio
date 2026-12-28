@@ -840,7 +840,9 @@
     if (!Number.isFinite(Number(globalThis.__FLIPPED_ROLL_CYCLE_COUNT__))) globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
     if (!Number.isFinite(Number(globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__))) globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
     if (!Number.isFinite(Number(globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__))) globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__ = 0;
+    if (!Number.isFinite(Number(globalThis.__FLIPPED_HIGH_MOVE_RESET_SEC__))) globalThis.__FLIPPED_HIGH_MOVE_RESET_SEC__ = 0;
     if (!Number.isFinite(Number(globalThis.__FLIPPED_MOTIONLESS_SEC__))) globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
+    if (typeof globalThis.__FLIPPED_SAW_REV__ !== "boolean") globalThis.__FLIPPED_SAW_REV__ = false;
     if (!Number.isFinite(Number(globalThis.__FSM_PCAR_SPOOF_CONFIRM_SEC__))) globalThis.__FSM_PCAR_SPOOF_CONFIRM_SEC__ = 0;
     if (!Number.isFinite(Number(globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__))) globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__ = 0;
     let cycleHadDisplacement = false;
@@ -3095,25 +3097,51 @@
         globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
         globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
         globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__ = 0;
+        globalThis.__FLIPPED_HIGH_MOVE_RESET_SEC__ = 0;
         globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
+        globalThis.__FLIPPED_SAW_REV__ = false;
         flippedOcrArmedRoll = false;
       } else if (hasFlowRollTrack) {
-        // v203 Catch C (#1853): Never wipe flipped-car counters on wheel-spin `egoSpeed >= 0.16` or minimap
-        // flicker `mm >= 1.5`! Reset ONLY on real sustained optical flow (`flowMagMean >= 0.012` for `>= 0.8s`).
+        // v203b Catch C (#1853/#1872): Never wipe flipped-car counters on noisy E246 c08 wheel-spin
+        // (`egoSpeed <= 0.176 < 0.20`) or icon-blink (`mm <= 2.92 < 3.5`), BUT DO reset cleanly on sunlit-concrete
+        // moving upright cars (`egoSpeed >= 0.20 && mm >= 3.5` OR `mm >= 4.5` sustained `>= 0.4s`, OR real optical flow
+        // `flowMagMean >= 0.012` sustained `>= 0.8s`), and decay `__FLIPPED_MOTIONLESS_SEC__` whenever moving!
+        const flipClearHighMoveNow = Boolean(
+          (hasMmRollTrack && mmRollTrack >= 4.5) ||
+          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.20 && hasMmRollTrack && mmRollTrack >= 3.5)
+        );
         if (flowRollTrack >= 0.012) {
           globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__ = (Number(globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__) || 0) + dt;
-          if ((Number(globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__) + 1e-6) >= 0.8) {
-            deadStoppedLockpickCount = 0;
-            globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
-            globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
-            globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
-            globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
-            flippedOcrArmedRoll = false;
-          }
         } else {
           globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__ = 0;
-          if (flowRollTrack < 0.006 && inDrivingContext && !isRealMenuNow && obs.s1 !== "map" && obs.s1 !== "in_water") {
+        }
+        if (flipClearHighMoveNow) {
+          globalThis.__FLIPPED_HIGH_MOVE_RESET_SEC__ = (Number(globalThis.__FLIPPED_HIGH_MOVE_RESET_SEC__) || 0) + dt;
+        } else {
+          globalThis.__FLIPPED_HIGH_MOVE_RESET_SEC__ = 0;
+        }
+        if (
+          (Number(globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__) + 1e-6) >= 0.8 ||
+          (Number(globalThis.__FLIPPED_HIGH_MOVE_RESET_SEC__) + 1e-6) >= 0.4
+        ) {
+          deadStoppedLockpickCount = 0;
+          globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+          globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
+          globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
+          globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
+          globalThis.__FLIPPED_SAW_REV__ = false;
+          flippedOcrArmedRoll = false;
+        } else {
+          const trulyMotionlessFlipTick = Boolean(
+            flowRollTrack < 0.006 &&
+            (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.20) &&
+            (!hasMmRollTrack || mmRollTrack < 3.5) &&
+            inDrivingContext && !isRealMenuNow && obs.s1 !== "map" && obs.s1 !== "in_water"
+          );
+          if (trulyMotionlessFlipTick) {
             globalThis.__FLIPPED_MOTIONLESS_SEC__ = (Number(globalThis.__FLIPPED_MOTIONLESS_SEC__) || 0) + dt;
+          } else {
+            globalThis.__FLIPPED_MOTIONLESS_SEC__ = Math.max(0, (Number(globalThis.__FLIPPED_MOTIONLESS_SEC__) || 0) - dt * 1.5);
           }
         }
       } else if ((hasMmRollTrack && mmRollTrack >= 1.5) || egoInfo.egoSpeed >= 0.16) {
@@ -3446,10 +3474,22 @@
           (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.08)
         )
       );
+      const leadCarFlip = (obs.traffic && obs.traffic.leadCar && typeof obs.traffic.leadCar === "object") ? obs.traffic.leadCar : null;
+      const inTrafficLeadWaitFlip = Boolean(
+        !flippedOcrNow &&
+        leadCarFlip &&
+        leadCarFlip.present === true &&
+        Number(leadCarFlip.width || 0) >= 0.10 &&
+        Number(leadCarFlip.dist || 1.0) >= 0.25 &&
+        Number(leadCarFlip.dist || 1.0) <= 0.80
+      );
       const lowFlowZeroMotionFlipNow = Boolean(
         hasFlowRollTrack &&
         flowRollTrack < 0.006 &&
-        bevWallPinFlipNow
+        bevWallPinFlipNow &&
+        !inTrafficLeadWaitFlip &&
+        (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.20) &&
+        (!hasMmRollTrack || mmRollTrack < 3.5)
       );
       const pushingPedalFlipNow = Boolean(prevCmdR2Flip > 0.15 || prevCmdL2Flip > 0.30);
       if (
@@ -3464,14 +3504,19 @@
       ) {
         if (lowFlowZeroMotionFlipNow && pushingPedalFlipNow && !inCloseBayFlipVeto) {
           globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = (Number(globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__) || 0) + dt;
+        } else if (!lowFlowZeroMotionFlipNow) {
+          globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = Math.max(0, (Number(globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__) || 0) - dt * 1.5);
         }
         const ocrFlippedArm = Boolean(
           flippedOcrNow &&
+          (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.20) &&
+          (!hasMmRollTrack || mmRollTrack < 3.5) &&
           (hasFlowRollTrack ? flowRollTrack < 0.008 : (!hasMmRollTrack || mmRollTrack < 0.6))
         );
         const pushFlippedArm = Boolean(
           !inCloseBayFlipVeto &&
           lowFlowZeroMotionFlipNow &&
+          (stuckReversesInSlice >= 1 || globalThis.__FLIPPED_SAW_REV__ === true) &&
           ((Number(globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__) || 0) + 1e-6) >= 9.0
         );
         if (ocrFlippedArm || pushFlippedArm) {
@@ -3485,12 +3530,24 @@
       // Phase 1 (1.4s): hold `lx = +1.0, r2 = 0, l2 = 0` (`pos:flipped_car_roll_rock`)
       // Phase 2 (1.4s): hold `lx = -1.0, r2 = 0, l2 = 0` (`pos:flipped_car_roll_rock`)
       // Phase 3 (0.45s): test forward throttle — if STILL dead-stopped, tap K6-clean `triangle` (`pos:abandon_stubborn_car_tri`)!
+      const highSpeedUprightAbortFlip = Boolean(
+        hasFlowRollTrack && (
+          (hasMmRollTrack && mmRollTrack >= 4.5) ||
+          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.20 && hasMmRollTrack && mmRollTrack >= 3.5)
+        )
+      );
       if (flippedRollPhase1LeftSec > 0 || flippedRollPhase2LeftSec > 0 || flippedRollPostCheckSec > 0) {
-        if (!inDrivingContext || isRealMenuNow || obs.s1 === "map" || obs.s1 === "in_water") {
+        if (!inDrivingContext || isRealMenuNow || obs.s1 === "map" || obs.s1 === "in_water" || highSpeedUprightAbortFlip) {
           flippedRollPhase1LeftSec = 0;
           flippedRollPhase2LeftSec = 0;
           flippedRollPostCheckSec = 0;
           flippedOcrArmedRoll = false;
+          if (highSpeedUprightAbortFlip) {
+            globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
+            globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
+            globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
+            globalThis.__FLIPPED_SAW_REV__ = false;
+          }
         } else {
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
@@ -3520,10 +3577,14 @@
             emergencyShieldActive = true;
             flippedRollPhase2LeftSec = Math.max(0, flippedRollPhase2LeftSec - dt);
           } else if (flippedRollPostCheckSec > 0) {
-            // v203 Catch C (#1853): When real optical flow is present, require genuine `flowMagMean >= 0.012`
-            // (NOT noisy wheel-spin `egoSpeed` or minimap icon jitter `mm >= 0.6`!) to consider the car righted!
+            // v203b Catch C (#1853/#1872): Recognize genuine recovery on `flow >= 0.012`, OR upright moving speed
+            // (`mm >= 4.5` or `egoSpeed >= 0.20 && mm >= 3.5`), while ignoring E246 c08 wheel-spin (`spd<=0.176, mm<=2.92`)!
             const recoveredFromFlip = hasFlowRollTrack
-              ? (flowRollTrack >= 0.012)
+              ? Boolean(
+                flowRollTrack >= 0.012 ||
+                (hasMmRollTrack && mmRollTrack >= 4.5) ||
+                (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.20 && hasMmRollTrack && mmRollTrack >= 3.5)
+              )
               : Boolean(
                 (hasMmRollTrack && mmRollTrack >= 0.6) ||
                 (!hasMmRollTrack && (egoInfo.egoSpeed >= 0.14 || motion >= 2.0))
@@ -3584,6 +3645,7 @@
                 globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
                 globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
                 globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
+                globalThis.__FLIPPED_SAW_REV__ = false;
                 return {
                   ok: true,
                   reason: "vehicle_wedged_abandoned",
@@ -3635,8 +3697,9 @@
           emergencyShieldActive = true;
           egoUnstuckElapsedSec += dt;
           egoUnstuckLeftSec -= dt;
+          globalThis.__FLIPPED_SAW_REV__ = true;
           const revRealDispNow = hasFlowRollTrack
-            ? (flowRollTrack >= 0.012)
+            ? Boolean(flowRollTrack >= 0.012 || (hasMmRollTrack && mmRollTrack >= 4.0))
             : ((hasMmRollTrack && mmRollTrack >= 0.4) || (!hasMmRollTrack && egoInfo.egoSpeed >= 0.12));
           if (revRealDispNow) {
             cycleHadDisplacement = true;
@@ -3720,7 +3783,13 @@
         if (!inDrivingContext || uC < 0.24) {
           unstuckPulloutLeftSec = 0;
           const pullAbortDeadStop = hasFlowRollTrack
-            ? (flowRollTrack < 0.006 && !cycleHadDisplacement)
+            ? Boolean(
+              flowRollTrack < 0.006 &&
+              !inTrafficLeadWaitFlip &&
+              (!hasMmRollTrack || mmRollTrack < 3.5) &&
+              (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.20) &&
+              !cycleHadDisplacement
+            )
             : (hasMmRollTrack && mmRollTrack < 0.4 && !cycleHadDisplacement);
           if (pullAbortDeadStop) {
             globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = (Number(globalThis.__FLIPPED_ROLL_CYCLE_COUNT__) || 0) + 1;
@@ -3740,7 +3809,7 @@
           act.lx = unstuckPulloutSteer;
           activeTag = makeTag("ego_unstuck_pullout", toggles, true);
           const pullRealDispNow = hasFlowRollTrack
-            ? (flowRollTrack >= 0.012)
+            ? Boolean(flowRollTrack >= 0.012 || (hasMmRollTrack && mmRollTrack >= 4.0))
             : ((hasMmRollTrack && mmRollTrack >= 0.4) || (!hasMmRollTrack && egoInfo.egoSpeed >= 0.12));
           if (pullRealDispNow) {
             cycleHadDisplacement = true;
@@ -3748,7 +3817,13 @@
           unstuckPulloutLeftSec = Math.max(0, unstuckPulloutLeftSec - dt);
           if (unstuckPulloutLeftSec <= 0) {
             const pullEndDeadStop = hasFlowRollTrack
-              ? (flowRollTrack < 0.006 && !cycleHadDisplacement)
+              ? Boolean(
+                flowRollTrack < 0.006 &&
+                !inTrafficLeadWaitFlip &&
+                (!hasMmRollTrack || mmRollTrack < 3.5) &&
+                (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.20) &&
+                !cycleHadDisplacement
+              )
               : (hasMmRollTrack && mmRollTrack < 0.4 && !cycleHadDisplacement);
             if (pullEndDeadStop) {
               globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = (Number(globalThis.__FLIPPED_ROLL_CYCLE_COUNT__) || 0) + 1;
