@@ -3249,6 +3249,38 @@
     );
   }
 
+  // v190-knockdown-rise-zero-bleed-and-pause-sell-guard (#1620/#1621 E221 c12@799..921 -> c13 BUSTED fix):
+  // Detects GTA VI's on-foot knocked-down prompt (`X | 起身` / `起身` / `Get Up`) so lockpick/hotwire/steal
+  // abort immediately on tick 0, tap `cross` to stand up, and sprint away instead of getting arrested!
+  function detectKnockdownStandUpOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "in_vehicle") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    if (
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("設定目的地") >= 0 ||
+      compact.indexOf("給點顏色噴漆店") >= 0 ||
+      compact.indexOf("出售價值") >= 0 ||
+      compact.indexOf("攝影工坊") >= 0
+    ) {
+      return false;
+    }
+    return Boolean(
+      compact.indexOf("起身") >= 0 ||
+      /\b(?:get|stand)\s*up\b/i.test(raw)
+    );
+  }
+
   // v151-pit178 (#1216/#1217 E178 c06 f=1030..1154 + 53-clip sweep: 4/4 TP, 0/49 FP!):
   // Detects GTA VI's top-left hostile civilian/gang combat alert (`警告 本地人`, `激怒 本地人`, `挑釁 遊客`)
   // while strictly excluding Pause Menu, Map, and Pay 'n' Spray Shop UI!
@@ -4305,6 +4337,7 @@
     detectDestroyedEngineOcr: detectDestroyedEngineOcr,
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
     detectHostileNpcCombatOcr: detectHostileNpcCombatOcr,
+    detectKnockdownStandUpOcr: detectKnockdownStandUpOcr,
     detectEonAutonomousEvOcr: detectEonAutonomousEvOcr,
     detectBicycleOcr: detectBicycleOcr,
     isFalseMenuInLiveDriving: isFalseMenuInLiveDriving,

@@ -175,6 +175,10 @@
       if (ctx.obs && ctx.obs.s1 === "menu") {
         return { ok: false, reason: "aborted_in_menu", hotwired: false, elapsed: elapsed };
       }
+      const C_hwKd = globalThis.__FSM_DRIVING_CORE__;
+      if (C_hwKd && typeof C_hwKd.detectKnockdownStandUpOcr === "function" && C_hwKd.detectKnockdownStandUpOcr(ctx.obs)) {
+        return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, hotwired: false, elapsed: elapsed };
+      }
       if (ctx.obs && ctx.obs.s1 === "in_combat") {
         return { ok: false, reason: "aborted_in_combat", inCombat: true, hotwired: false, elapsed: elapsed };
       }
@@ -327,8 +331,14 @@
     globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
     // Pit Stop 120 (#978 v113-pit120) + v151-pit178 (#1216 E178 c06):
     // NEVER stand still in `steal_hold_tri` / `lockpick` / `steal_post_lockpick_board` while under melee attack (`in_combat` or `警告 本地人`)!
+    function isStealKnockdownNow(obsK) {
+      if (!obsK || typeof obsK !== "object") return false;
+      const C_sk = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_sk && typeof C_sk.detectKnockdownStandUpOcr === "function" && C_sk.detectKnockdownStandUpOcr(obsK));
+    }
     function isStealCombatNow(obsC) {
       if (!obsC || typeof obsC !== "object") return false;
+      if (isStealKnockdownNow(obsC)) return true;
       if (obsC.s1 === "in_combat") return true;
       if (obsC.s1 === "on_foot") {
         const C_sc = globalThis.__FSM_DRIVING_CORE__;
@@ -337,7 +347,8 @@
       return false;
     }
     if (!globalShadow && isStealCombatNow(ctx.obs)) {
-      return { ok: false, reason: "aborted_in_combat", inCombat: true, bypassed: false, elapsed: 0 };
+      const kdInit = isStealKnockdownNow(ctx.obs);
+      return { ok: false, reason: kdInit ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdInit, inCombat: true, bypassed: false, elapsed: 0 };
     }
     if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) {
       return makeCargoPryVetoRes(ctx.obs);
@@ -589,9 +600,9 @@
     // Phase 1: steal_wake_cam (0.25s tap triangle + 1.2s wait; skipped via cfg.skipWake OR when △ door prompt qteCls===1 is already awake)
     const promptAlreadyAwake = Number(ctx.obs && ctx.obs.qteCls) === 1;
     let maxDoorApproachMotion = 0;
-    if (!o.skipWake && !promptAlreadyAwake && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+    if (!o.skipWake && !promptAlreadyAwake && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
       let t = 0;
-      while (t < o.wakeTapSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+      while (t < o.wakeTapSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" };
         const dt = stepDt(ctx.obs);
         t += dt;
@@ -602,7 +613,7 @@
         updateSeatedDebounce(ctx.obs, dt);
       }
       t = 0;
-      while (t < o.wakeWaitSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+      while (t < o.wakeWaitSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         const mw = Number(ctx.obs.motion) || 0;
         if (mw > maxDoorApproachMotion) maxDoorApproachMotion = mw;
@@ -620,8 +631,9 @@
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu" };
     }
-    if (ctx.obs && ctx.obs.s1 === "in_combat") {
-      return { ok: false, reason: "aborted_in_combat", inCombat: true };
+    if (isStealCombatNow(ctx.obs)) {
+      const kdWk = isStealKnockdownNow(ctx.obs);
+      return { ok: false, reason: kdWk ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdWk, inCombat: true };
     }
 
     // Phase 2: steal_hold_tri (1.35s+ hold triangle to trigger door lockpick / smart-key cloner + 0.6s settle)
@@ -631,7 +643,7 @@
     let maxMotionAfterHoldTri = 0;
     if (!skipLockpickForBreakWindow && !checkSeatedNow(ctx.obs)) {
       let t = 0;
-      while (!checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+      while (!checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
         const liveStealOv = getLiveStealParams();
         const liveTriHoldSec = (liveStealOv && liveStealOv.triHoldSec !== undefined && Number.isFinite(Number(liveStealOv.triHoldSec)))
           ? Math.max(0.05, Number(liveStealOv.triHoldSec))
@@ -651,7 +663,7 @@
         updateSeatedDebounce(ctx.obs, dt);
       }
       t = 0;
-      while (t < o.holdSettleSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+      while (t < o.holdSettleSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         const m = Number(ctx.obs.motion) || 0;
         if (m > maxMotionAfterHoldTri) maxMotionAfterHoldTri = m;
@@ -670,8 +682,9 @@
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu" };
     }
-    if (ctx.obs && ctx.obs.s1 === "in_combat") {
-      return { ok: false, reason: "aborted_in_combat", inCombat: true };
+    if (isStealCombatNow(ctx.obs)) {
+      const kdHt = isStealKnockdownNow(ctx.obs);
+      return { ok: false, reason: kdHt ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdHt, inCombat: true };
     }
 
     // v150-pit177 (#1209/#1210 E177 c01 f=2150..2485 & f=3177..3515 dark reflective glass alcove veto):
@@ -726,10 +739,12 @@
           o.lockpick || {}
         );
         lockpickRes = yield* ctx.call("qte_lockpick", lockpickCfg);
-        if (lockpickRes && (lockpickRes.inCombat || lockpickRes.reason === "aborted_in_combat")) {
+        if (lockpickRes && (lockpickRes.inCombat || lockpickRes.knockdownDetected || lockpickRes.reason === "aborted_in_combat" || lockpickRes.reason === "aborted_knockdown_standup") || isStealKnockdownNow(ctx.obs)) {
+          const kdLp = Boolean((lockpickRes && lockpickRes.knockdownDetected) || isStealKnockdownNow(ctx.obs));
           return {
             ok: false,
-            reason: "aborted_in_combat",
+            reason: kdLp ? "aborted_knockdown_standup" : "aborted_in_combat",
+            knockdownDetected: kdLp,
             inCombat: true,
             hotwired: false,
             canceledLockpickUI: false,
@@ -827,10 +842,12 @@
           hotwireSec: o.postLockpickHotwireSec,
           stopOnInVehicle: ctx.obs.s1 !== "in_vehicle",
         });
-        if (postLockpickHotwireRes && (postLockpickHotwireRes.inCombat || postLockpickHotwireRes.reason === "aborted_in_combat")) {
+        if (postLockpickHotwireRes && (postLockpickHotwireRes.inCombat || postLockpickHotwireRes.knockdownDetected || postLockpickHotwireRes.reason === "aborted_in_combat" || postLockpickHotwireRes.reason === "aborted_knockdown_standup") || isStealKnockdownNow(ctx.obs)) {
+          const kdHw1 = Boolean((postLockpickHotwireRes && postLockpickHotwireRes.knockdownDetected) || isStealKnockdownNow(ctx.obs));
           return {
             ok: false,
-            reason: "aborted_in_combat",
+            reason: kdHw1 ? "aborted_knockdown_standup" : "aborted_in_combat",
+            knockdownDetected: kdHw1,
             inCombat: true,
             hotwired: false,
             canceledLockpickUI: false,
@@ -1142,6 +1159,19 @@
             o.lockpick || {}
           );
           breakWindowIgnitionRes = yield* ctx.call("qte_lockpick", ignCfg);
+          if ((breakWindowIgnitionRes && (breakWindowIgnitionRes.inCombat || breakWindowIgnitionRes.knockdownDetected || breakWindowIgnitionRes.reason === "aborted_knockdown_standup")) || isStealKnockdownNow(ctx.obs)) {
+            const kdIgn = Boolean((breakWindowIgnitionRes && breakWindowIgnitionRes.knockdownDetected) || isStealKnockdownNow(ctx.obs));
+            return {
+              ok: false,
+              reason: kdIgn ? "aborted_knockdown_standup" : "aborted_in_combat",
+              knockdownDetected: kdIgn,
+              inCombat: true,
+              hotwired: false,
+              canceledLockpickUI: canceledLockpickUI,
+              brokeWindow: brokeWindow,
+              lockpick: lockpickRes,
+            };
+          }
           if (breakWindowIgnitionRes && breakWindowIgnitionRes.ok) {
             sawInVehicleDuringBreak = true;
             if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
@@ -1166,6 +1196,20 @@
             stopOnInVehicle: needForcedHotwire && !sawInVehicleDuringBreak,
             ignoreStaleEngineRunning: stillDeadFlowPostIgn,
           });
+          if ((breakWindowHotwireRes && (breakWindowHotwireRes.inCombat || breakWindowHotwireRes.knockdownDetected || breakWindowHotwireRes.reason === "aborted_knockdown_standup")) || isStealKnockdownNow(ctx.obs)) {
+            const kdHw2 = Boolean((breakWindowHotwireRes && breakWindowHotwireRes.knockdownDetected) || isStealKnockdownNow(ctx.obs));
+            return {
+              ok: false,
+              reason: kdHw2 ? "aborted_knockdown_standup" : "aborted_in_combat",
+              knockdownDetected: kdHw2,
+              inCombat: true,
+              hotwired: false,
+              canceledLockpickUI: canceledLockpickUI,
+              brokeWindow: brokeWindow,
+              lockpick: lockpickRes,
+              hotwire: breakWindowHotwireRes,
+            };
+          }
           if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
             inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
           }
@@ -1224,6 +1268,18 @@
         ? Math.min(o.waitSeatedSec, Math.max(0.2, Number(o.emptyAirWaitSeatedSec) || 1.0))
         : o.waitSeatedSec;
       while (waitSec < waitCap) {
+        if (isStealKnockdownNow(ctx.obs)) {
+          return {
+            ok: false,
+            reason: "aborted_knockdown_standup",
+            knockdownDetected: true,
+            inCombat: true,
+            hotwired: priorHotwired,
+            canceledLockpickUI: canceledLockpickUI,
+            brokeWindow: brokeWindow,
+            lockpick: lockpickRes,
+          };
+        }
         if (checkSeatedNow(ctx.obs)) {
           seated = true;
           break;

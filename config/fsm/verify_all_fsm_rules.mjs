@@ -25337,6 +25337,137 @@ test("Pit Stop 220 (v189-siren-immune-glass-wall-pin-cure — 2/2 Glass Reflecti
   assert.ok(realFlank >= 5, `genuine street parked sedan must lock & enter pos:lock_approach_flank, got ${realFlank}`);
 });
 
+test("Pit Stop 221 (v190-knockdown-rise-zero-bleed-and-pause-sell-guard — 1/3 Knockdown `X | 起身` Abort Steal/Lockpick/Hotwire + Tap `cross` + Sprint Flee on E221 c12@799..921 -> c13 BUSTED): (a) detectKnockdownStandUpOcr catches `X | 起身` & `Get Up` while excluding Pause/Shop/in_vehicle, (b) qte_lockpick & k3_hotwire & steal_car abort immediately on tick 0 of `X | 起身` (0 hotwire circles!), (c) steal_and_sell_car emits K6-clean pos:knockdown_standup_flee (rising-edge cross + sprint) -> pos:combat_escape_sprint", () => {
+  const host = createHost({ matcher: () => 0.0 });
+  const C = host.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.detectKnockdownStandUpOcr(makeObs({ s1: "on_foot", v3LiveOCRSample: ["X", "起身"] })), true);
+  assert.equal(C.detectKnockdownStandUpOcr(makeObs({ s1: "on_foot", v3LiveOCRSample: ["Get Up"] })), true);
+  assert.equal(C.detectKnockdownStandUpOcr(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ["X", "起身"] })), false);
+  assert.equal(C.detectKnockdownStandUpOcr(makeObs({ s1: "menu", v3LiveOCRSample: ["儲存遊戲", "起身"] })), false);
+
+  // (b) k3_hotwire aborts on tick 0 of `X | 起身` with 0 circle presses!
+  const hHw = createHost({ matcher: () => 0.0 });
+  hHw.start("k3_hotwire", { hotwireSec: 3.0 });
+  const hwRes = hHw.tick(makeObs({ dt: 0.02, s1: "on_foot", v3LiveOCRSample: ["X", "起身"] }));
+  assert.equal(hwRes.done, true, "k3_hotwire must abort immediately on tick 0 of X | 起身");
+  assert.equal(hwRes.result.knockdownDetected, true);
+  assert.equal(hwRes.result.inCombat, true);
+
+  // (c) End-to-end steal_and_sell_car during steal_car -> X | 起身 appears -> aborts steal (0 k3_hotwire!) -> pos:knockdown_standup_flee (cross tap) -> pos:combat_escape_sprint!
+  const hM = createHost({ matcher: () => 0.0 });
+  hM.start("steal_and_sell_car", { continuous: true, disableSurvivalReflex: true, assumeAtDoor: true, skipWake: true });
+  let sawKnockdownFlee = false;
+  let sawCrossTap = false;
+  let sawCombatSprintAfter = false;
+  let hotwireOnKnockdown = 0;
+  for (let i = 0; i < 60; i++) {
+    const knocked = i >= 2 && i <= 20;
+    const r = hM.tick(makeObs({
+      dt: 0.05,
+      s1: "on_foot",
+      v3LiveOCRSample: knocked ? ["X", "起身"] : [],
+      upperHoodLCR: [0.75, 0.80, 0.75],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.8, 0.8, 0.8, 0.8, 0.75, 0.7],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `0 K6 masks at tick ${i}`);
+    if (knocked && r.action.tag === "pos:steal_k3_hotwire") hotwireOnKnockdown++;
+    if (r.action.tag === "pos:knockdown_standup_flee") {
+      sawKnockdownFlee = true;
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("cross")) sawCrossTap = true;
+      assert.equal(r.action.ly, -1.0);
+    }
+    if (i > 20 && r.action.tag === "pos:combat_escape_sprint") sawCombatSprintAfter = true;
+  }
+  assert.equal(hotwireOnKnockdown, 0, "MUST emit 0 steal_k3_hotwire while knocked down with X | 起身!");
+  assert.equal(sawKnockdownFlee, true, "MUST emit pos:knockdown_standup_flee on X | 起身!");
+  assert.equal(sawCrossTap, true, "MUST tap cross to stand up during pos:knockdown_standup_flee!");
+  assert.equal(sawCombatSprintAfter, true, "MUST continue pos:combat_escape_sprint immediately after standing up!");
+});
+
+test("Pit Stop 221 (v190-knockdown-rise-zero-bleed-and-pause-sell-guard — 2/3 Zero Sub-Deadzone r2>0 && l2>0 Bleed on Hybrid neural_passthrough & on_foot): (a) in_vehicle sub-deadzone ml=(r2:0.42,l2:0.031) and (r2:0.018,l2:0.25) resolve to strict 0.000% (r2>0&&l2>0===false), (b) on_foot neural_passthrough zeroes both r2=0 and l2=0 (0 bleed)", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__FSM_OVERRIDES__ = {
+    version: 1,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.60, takeoverOodConf: 0.35 } },
+  };
+  h.start("opt_a_toggle_shield", { durationSec: 10.0, exitOnStateChange: false });
+
+  // (a1) Sub-deadzone brake noise (l2=0.031) with gas (r2=0.42) -> l2 strictly 0!
+  const t1 = h.tick(makeObs({
+    dt: 0.02, s1: "in_vehicle", actConf: 0.92, oodConf: 0.90,
+    upperHoodLCR: [0.80, 0.80, 0.80],
+    corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    mlAct: { lx: 0.05, r2: 0.42, l2: 0.031, buttons: [] },
+  }));
+  assert.equal(t1.action.l2, 0, `sub-deadzone l2=0.031 must be zeroed strictly to 0, got ${t1.action.l2}`);
+  assert.equal(t1.action.r2, 0.42);
+  assert.equal(t1.action.r2 > 0 && t1.action.l2 > 0, false);
+
+  // (a2) Sub-deadzone gas noise (r2=0.018) with obstacle braking (l2=0.25) -> r2 strictly 0!
+  const t2 = h.tick(makeObs({
+    dt: 0.02, s1: "in_vehicle", actConf: 0.92, oodConf: 0.90,
+    upperHoodLCR: [0.38, 0.36, 0.40],
+    corridorDepth9: [0.4, 0.4, 0.4, 0.38, 0.36, 0.38, 0.4, 0.4, 0.4],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.7, 0.7, 0.7, 0.7, 0.6, 0.5],
+    mlAct: { lx: -0.10, r2: 0.018, l2: 0.25, buttons: [] },
+  }));
+  assert.equal(t2.action.r2, 0, `sub-deadzone r2=0.018 with obstacle brake must be zeroed strictly to 0, got ${t2.action.r2}`);
+  assert.equal(t2.action.l2, 0.25);
+  assert.equal(t2.action.r2 > 0 && t2.action.l2 > 0, false);
+
+  // (b) on_foot non-driving frame in opt_a_toggle_shield -> strictly r2=0, l2=0 (0 bleed!)
+  const hFoot = createHost({ matcher: () => 0.0 });
+  hFoot.sandbox.__FSM_OVERRIDES__ = {
+    version: 1,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.60, takeoverOodConf: 0.35 } },
+  };
+  hFoot.start("opt_a_toggle_shield", { durationSec: 10.0, exitOnStateChange: false });
+  const tFoot = hFoot.tick(makeObs({
+    dt: 0.02, s1: "on_foot", gpsDetected: false, minimapGpsConf: 0.0, actConf: 0.92, oodConf: 0.90,
+    mlAct: { lx: 0.1, ly: -0.5, r2: 0.041, l2: 0.029, buttons: [] },
+  }));
+  assert.equal(tFoot.action.r2, 0, `on_foot neural_passthrough must zero r2, got ${tFoot.action.r2}`);
+  assert.equal(tFoot.action.l2, 0, `on_foot neural_passthrough must zero l2, got ${tFoot.action.l2}`);
+});
+
+test("Pit Stop 221 (v190-knockdown-rise-zero-bleed-and-pause-sell-guard — 3/3 Pause Menu `攝影工坊 | ◎商店` Never Trips sell_menu_wait on E221 c10@2866..3029): accidental Pause Menu exits cleanly via pos:exit_accidental_pause_menu (0 sell_menu_wait, 0 K6 masks) & immediately resumes driving once moving s1='in_vehicle' returns even if stale Pause OCR lingers", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_and_sell_car", { continuous: true, disableSurvivalReflex: true });
+  let sellMenuWaitTicks = 0;
+  let exitPauseCircleTicks = 0;
+  let resumedDriveTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    const inPause = i < 8;
+    const movingBack = i >= 8;
+    const r = h.tick(makeObs({
+      dt: 0.05,
+      s1: inPause ? "menu" : "in_vehicle",
+      minimapDiff: movingBack ? 4.5 : 0.0,
+      egoSpeed: movingBack ? 0.25 : 0.0,
+      motion: movingBack ? 4.0 : 0.0,
+      engineRunning: movingBack,
+      minimapGpsConf: movingBack ? 0.85 : 0.0,
+      gpsDetected: movingBack,
+      upperHoodLCR: [0.80, 0.80, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      // Stale Pause OCR lingers for 10 ticks even after moving s1='in_vehicle' resumes!
+      v3LiveOCRSample: i < 18 ? ["VI", "地圖", "遊戲", "◎商店", "攝影工坊", "設定"] : [],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `0 K6 masks at tick ${i}`);
+    if (r.action.tag === "pos:sell_menu_wait" || r.action.tag === "pos:sell_menu_exit_pause") sellMenuWaitTicks++;
+    if (r.action.tag === "pos:exit_accidental_pause_menu" && r.action.buttons.includes("circle")) exitPauseCircleTicks++;
+    if (movingBack && (r.action.tag === "pos:corridor_sf_drive" || r.action.tag === "neural_passthrough")) resumedDriveTicks++;
+  }
+  assert.equal(sellMenuWaitTicks, 0, `Pause Menu must emit 0 sell_menu_wait/sell_menu_exit_pause, got ${sellMenuWaitTicks}`);
+  assert.ok(exitPauseCircleTicks >= 1, `Pause Menu must cleanly tap circle via pos:exit_accidental_pause_menu, got ${exitPauseCircleTicks}`);
+  assert.ok(resumedDriveTicks >= 5, `moving s1='in_vehicle' must resume driving immediately despite lingering stale Pause OCR, got ${resumedDriveTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

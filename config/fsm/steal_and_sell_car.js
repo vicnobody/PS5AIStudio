@@ -918,8 +918,17 @@
       const pShopOcr = C_p.detectPayNSprayShopOcr(ctx.obs);
       // v107-sell-menu-calibrated (#936 Bug #4): NEVER mis-flag dark Pay 'n' Spray shop header as Pause Menu!
       if (pShopOcr && pShopOcr.strongShopMenu) return false;
+      // v190 (#1620/#1621 E221 c10@2866..3029): Ignore stale 1Hz Pause OCR (`攝影工坊 | ◎商店`) once car is
+      // actively rolling in live driving (`s1 === "in_vehicle"` & moving, ZERO `儲存遊戲`, ZERO VI logo)!
+      const staleMovingPauseOcr = Boolean(
+        ctx.obs &&
+        ctx.obs.s1 === "in_vehicle" &&
+        ((Number(ctx.obs.minimapDiff) || 0) >= 1.5 || (Number(ctx.obs.egoSpeed) || 0) >= 0.12) &&
+        !(pShopOcr && pShopOcr.text && String(pShopOcr.text).indexOf("儲存遊戲") >= 0) &&
+        !isPauseLogoVisible(ctx, matchCvSig(ctx, BLIND_MATCHER_PROBE_MISSION_SIG))
+      );
       // Pause/Settings/Save OCR (`儲存遊戲`/`控制模式`/`陸上/水上載具`/`攝影工坊`/`協助`/`商店`) is ALWAYS Pause/Map UI!
-      if (pShopOcr && pShopOcr.pauseOrSettingsUi) return true;
+      if (pShopOcr && pShopOcr.pauseOrSettingsUi && !staleMovingPauseOcr) return true;
     }
     const pb = matchCvSig(ctx, BLIND_MATCHER_PROBE_MISSION_SIG);
     if (isPauseLogoVisible(ctx, pb)) return true;
@@ -2780,9 +2789,12 @@
       const activeArr = Array.isArray(obs.s1ActiveStates) ? obs.s1ActiveStates : [];
       if (activeArr.indexOf("is_in_vehicle") >= 0) return false;
       if (isAlreadyInVehicle(obs) || causalVehicleLatched) return false;
+      const C_cb = globalThis.__FSM_DRIVING_CORE__;
+      if (C_cb && typeof C_cb.detectKnockdownStandUpOcr === "function" && C_cb.detectKnockdownStandUpOcr(obs)) {
+        return true;
+      }
       if (obs.s1 === "in_combat") return true;
       if (obs.s1 === "on_foot") {
-        const C_cb = globalThis.__FSM_DRIVING_CORE__;
         if (C_cb && typeof C_cb.detectHostileNpcCombatOcr === "function" && C_cb.detectHostileNpcCombatOcr(obs)) {
           return true;
         }
@@ -2835,6 +2847,16 @@
           escRx = -0.20;
         }
         cycleYielded = true;
+        const C_kdRun = globalThis.__FSM_DRIVING_CORE__;
+        const isKnockedDownNow = Boolean(
+          C_kdRun && typeof C_kdRun.detectKnockdownStandUpOcr === "function" && C_kdRun.detectKnockdownStandUpOcr(obsC)
+        );
+        // v190 (#1620/#1621 E221 c12@799..921 -> c13 BUSTED fix):
+        // When knocked down (`X | 起身`), pulse rising-edge `cross` (0.18s on / 0.12s off) to stand up immediately
+        // while holding full flee sprint direction (`pos:knockdown_standup_flee`, K6 on_foot clean, 0 masks)!
+        const escBtns = isKnockedDownNow
+          ? (((burstSec % 0.30) < 0.18) ? ["cross"] : [])
+          : ["cross"];
         yield {
           lx: escLx,
           ly: -1.0,
@@ -2842,9 +2864,9 @@
           ry: 0,
           r2: 0,
           l2: 0,
-          buttons: ["cross"],
+          buttons: escBtns,
           stage: "on_foot",
-          tag: "pos:combat_escape_sprint",
+          tag: isKnockedDownNow ? "pos:knockdown_standup_flee" : "pos:combat_escape_sprint",
         };
         const dtC = stepDt(ctx.obs);
         combatVetoLeftSec = Math.max(0, combatVetoLeftSec - dtC);
@@ -4794,7 +4816,7 @@
               const stealRes = yield* safeCall(ctx, "steal_car", stealCallCfg);
               summary.steal = stealRes;
               if (stealRes && stealRes.hotwired) summary.hotwireCount++;
-              if (stealRes && (stealRes.inCombat || stealRes.reason === "aborted_in_combat")) {
+              if (stealRes && (stealRes.inCombat || stealRes.knockdownDetected || stealRes.reason === "aborted_in_combat" || stealRes.reason === "aborted_knockdown_standup")) {
                 combatVetoLeftSec = 8.0;
                 causalVehicleLatched = false;
                 yield* runCombatEscapeSprint();
@@ -6751,6 +6773,9 @@
         };
         let revealedShopUnderPause = false;
         if (accidentalPauseBeforeDrive) {
+          // v190 (#1620/#1621 E221 c10@2866..3029): Dismiss Pause Menu (`攝影工坊 | ◎商店`) directly via K6-clean
+          // `map_waypoint` (`pos:exit_accidental_pause_menu` / `pos:exit_accidental_pause_wait`) with crisp 0.35s
+          // event-driven settle — NEVER emitting false `sell_menu_wait` or entering `sell_car_menu` on Pause Menu!
           let escElapsed = 0;
           while (escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
             // v175 (#1468 E205 c17 exact path): inside `accidentalPauseBeforeDrive` (driveSlices===0),
@@ -6761,31 +6786,34 @@
               break;
             }
             let t = 0;
-            while (t < 0.22 && escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
+            while (t < 0.18 && escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
               if (isStrongShopS4(ctx.obs)) {
                 revealedShopUnderPause = true;
                 allowOverlaySell = true;
                 break;
               }
               cycleYielded = true;
-              yield { buttons: ["circle"], stage: "sell_car_menu", tag: "pos:sell_menu_exit_pause" };
+              yield { buttons: ["circle"], stage: "map_waypoint", tag: "pos:exit_accidental_pause_menu" };
               const dt = stepDt(ctx.obs);
               t += dt;
               escElapsed += dt;
             }
             if (revealedShopUnderPause) break;
             t = 0;
-            while (t < 0.65 && escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
+            while (t < 0.35 && escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
               if (isStrongShopS4(ctx.obs)) {
                 revealedShopUnderPause = true;
                 allowOverlaySell = true;
                 break;
               }
               cycleYielded = true;
-              yield { buttons: [], stage: "sell_car_menu", tag: "pos:sell_menu_wait" };
+              yield { buttons: [], stage: "map_waypoint", tag: "pos:exit_accidental_pause_wait" };
               const dt = stepDt(ctx.obs);
               t += dt;
               escElapsed += dt;
+              if (t >= 0.16 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "loading" && !isPauseOrMapUiVisible(ctx)) {
+                break;
+              }
             }
             if (revealedShopUnderPause || isStrongShopS4(ctx.obs)) {
               revealedShopUnderPause = true;

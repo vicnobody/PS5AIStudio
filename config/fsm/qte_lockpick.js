@@ -390,8 +390,15 @@
     let lpTallHintSec = 0;
     let totalAccRy = 0;
 
+    function isKnockdownStandUpNow(obsK) {
+      if (!obsK || typeof obsK !== "object") return false;
+      const C_kd = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_kd && typeof C_kd.detectKnockdownStandUpOcr === "function" && C_kd.detectKnockdownStandUpOcr(obsK));
+    }
+
     function isLockpickCombatAbortNow(obsC) {
       if (!obsC || typeof obsC !== "object") return false;
+      if (isKnockdownStandUpNow(obsC)) return true;
       if (obsC.s1 === "in_combat") return true;
       if (obsC.s1 === "on_foot") {
         const C_cb = globalThis.__FSM_DRIVING_CORE__;
@@ -414,6 +421,7 @@
         ctx.obs.s1 === "menu" ||
         ctx.obs.s1 === "map" ||
         ctx.obs.s1 === "in_combat" ||
+        isKnockdownStandUpNow(ctx.obs) ||
         totalAccRy <= thRy
       ) {
         return false;
@@ -427,7 +435,7 @@
       const undoSec = Math.min(4.50, Math.max(0.20, (totalAccRy * 0.92) / Math.abs(undoRy)));
       let rl = 0;
       while (rl < undoSec) {
-        if (ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_vehicle" || ctx.obs.s1 === "in_combat")) break;
+        if (ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_vehicle" || ctx.obs.s1 === "in_combat" || isKnockdownStandUpNow(ctx.obs))) break;
         yield { rx: 0, ry: undoRy, stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
         const rdt = stepDt(ctx.obs);
         rl += rdt;
@@ -486,6 +494,7 @@
     while (elapsed < effectiveWaitCap) {
       if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
       if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
+      if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
       if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
@@ -562,6 +571,7 @@
         while (sHold < sectorHoldSec && elapsed < o.timeoutSec) {
           if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
           if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
+          if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
           if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
           const lpSec = getLiveLockpickParams(o);
           if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
@@ -655,6 +665,7 @@
       while (elapsed < o.timeoutSec) {
         if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
         if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
+        if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
         if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
         const lp = getLiveLockpickParams(o);
         const spinMotionTh = lp.spinGuardMotion;
@@ -712,6 +723,7 @@
           while (elapsed < o.timeoutSec) {
             if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
             if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
+            if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
             if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
             const lpHold = getLiveLockpickParams(o);
             const liveHoldSec = lpHold.holdSec;
@@ -816,6 +828,9 @@
           camSpinSec += sdt;
           if (camSpinSec >= spinAbortSec) {
             const relevelSpin = yield* unwindLockpickPitchIfNeeded(0.35);
+            if (isKnockdownStandUpNow(ctx.obs)) {
+              return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy: totalAccRy, relevelDone: relevelSpin, elapsed };
+            }
             return { ok: false, reason: "false_ring_camera_spun", accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelSpin, elapsed };
           }
         } else {
@@ -856,6 +871,9 @@
     }
 
     const relevelDone = yield* unwindLockpickPitchIfNeeded();
+    if (isKnockdownStandUpNow(ctx.obs)) {
+      return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, heldPeakOnce: heldPeakOnce, totalAccRy: totalAccRy, relevelDone: relevelDone, elapsed };
+    }
     return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, totalAccRy: totalAccRy, relevelDone: relevelDone, elapsed };
   }
 

@@ -3842,9 +3842,9 @@
             }
           }
 
-          // v188-hybrid-mutex-audio-burnout-fast-menu (#1600/#1601 Fix 1 — Pre-Stuck r2+l2 Mutual Exclusion on Hybrid neural_passthrough):
-          // Resolve simultaneous r2>0.05 && l2>0.05 emitted by V4.0 neural_passthrough BEFORE Rule E & stuck/audio-burnout checks!
-          if (inDrivingContext && !allDrivingOff && toggles.phantomL2Filter && Number(act.r2) > 0.05 && Number(act.l2) > 0.05) {
+          // v188 + v190 (#1620/#1621 Fix 2 — Zero Sub-Deadzone r2+l2 Bleed on Hybrid neural_passthrough):
+          // Resolve ANY simultaneous r2>0 && l2>0 emitted by V4.0 neural_passthrough BEFORE Rule E & stuck/audio-burnout checks!
+          if (inDrivingContext && !allDrivingOff && toggles.phantomL2Filter && Number(act.r2) > 0 && Number(act.l2) > 0) {
             const openRoadMutexPre = uC >= 0.45 && uL >= 0.32 && uR >= 0.32 && rawDiff <= 15.0;
             if (Number(act.r2) >= Number(act.l2) || openRoadMutexPre) {
               act.l2 = 0;
@@ -6049,14 +6049,18 @@
             act.r2 = 0;
           } else if (Number(act.r2) > 0.05) {
             act.l2 = 0;
+          } else if (Number(act.r2) > 0 && Number(act.l2) > 0) {
+            if (Number(act.r2) >= Number(act.l2)) act.l2 = 0;
+            else act.r2 = 0;
           }
-        } else if (!allDrivingOff && toggles.phantomL2Filter && Number(act.r2) > 0.05 && Number(act.l2) > 0.05) {
-          // v188-hybrid-mutex-audio-burnout-fast-menu (#1600/#1601 Fix 1 — Unconditional 0.000% r2+l2 Mutual Exclusion):
-          // Guarantee ZERO simultaneous r2>0.05 && l2>0.05 on Hybrid neural_passthrough frames (E219 1,870/26,257 -> 0)!
+        } else if (!allDrivingOff && toggles.phantomL2Filter && Number(act.r2) > 0 && Number(act.l2) > 0) {
+          // v188 + v190 (#1620/#1621 Fix 2 — Strict 0.0000% r2>0 && l2>0 Mutual Exclusion):
+          // Eliminate BOTH large (>0.05) AND sub-deadzone (0<min<=0.047) neural_passthrough r2+l2 bleed (1,305 -> 0)!
+          const hadSubstantialL2 = Number(act.l2) > 0.05;
           const openRoadFinalMutex = uC >= 0.45 && uL >= 0.32 && uR >= 0.32 && rawDiff <= 15.0;
           if (Number(act.r2) >= Number(act.l2) || openRoadFinalMutex) {
             act.l2 = 0;
-            if (openRoadFinalMutex && toggles.throttleFloor && uC >= 0.40 && Number(act.r2) < 0.32) {
+            if (hadSubstantialL2 && openRoadFinalMutex && toggles.throttleFloor && uC >= 0.40 && Number(act.r2) < 0.32) {
               act.r2 = 0.36;
             }
           } else {
@@ -6115,6 +6119,11 @@
       } else {
         hornPulseLeftSec = 0;
         act.stage = obs.s1 === "menu" ? "sell_car_menu" : "on_foot";
+        // v190 (#1620/#1621 Fix 2): Zero sub-deadzone V4.0 neural_passthrough r2/l2 bleed while non-driving (E221 836f on_foot -> 0)!
+        if (!allDrivingOff) {
+          act.r2 = 0;
+          act.l2 = 0;
+        }
       }
 
       if (allowUnmaskedBailoutAblation) {
