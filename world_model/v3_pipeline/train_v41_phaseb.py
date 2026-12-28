@@ -581,9 +581,16 @@ class V41PhaseBDataset(Dataset):
 
         traj_gt = np.zeros((5, 2), dtype=np.float32)
         ys_ref = [0.78, 0.70, 0.62, 0.55, 0.48]
+        last_valid_fi = i
         for ti in range(5):
-            fi = min(self.total_n - 1, i + 1 + ti)
-            traj_gt[ti, 0] = float(np.clip(self.road_cx[fi], -1.0, 1.0))
+            cand_fi = i + 1 + ti
+            if (
+                cand_fi < self.total_n
+                and self.ep_id[cand_fi] == self.ep_id[i]
+                and self.split_id[cand_fi] == self.split_id[i]
+            ):
+                last_valid_fi = cand_fi
+            traj_gt[ti, 0] = float(np.clip(self.road_cx[last_valid_fi], -1.0, 1.0))
             traj_gt[ti, 1] = ys_ref[ti] * 2.0 - 1.0
 
         is_on_foot = self.state13[i, 4] == 1
@@ -1943,12 +1950,13 @@ def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
             is_dagger_v40=np.zeros((80,), dtype=np.uint8),
         )
 
-        # Save a mock V4.0 Phase-A checkpoint + V4.0 Phase-B warmstart checkpoint (identical Phase-A, distinct `temp_risk=1.73`)
+        # Save a mock V4.0 Phase-A checkpoint (uncalibrated temp_risk=1.0) + V4.0 Phase-B warmstart (calibrated 0.7167!)
         v40_m = WorldModelV40_CausalFlow_ActionChunk(arch_preset=arch_preset).eval()
-        v40_m.temp_risk.fill_(1.73)
+        v40_m.temp_risk.fill_(1.0)
         pa_ckpt = os.path.join(tmp, "wm_v40_phase_a_physrisk_best.pt")
         pb_ckpt = os.path.join(tmp, "wm_v40_best.pt")
         torch.save({"model": v40_m.state_dict(), "arch_config": v40_m.get_arch_config()}, pa_ckpt)
+        v40_m.temp_risk.fill_(0.7167)
         torch.save({"model": v40_m.state_dict(), "arch_config": v40_m.get_arch_config()}, pb_ckpt)
 
         ns = argparse.Namespace(
@@ -1975,11 +1983,11 @@ def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
         assert res["frozen_phase_a_drift"] == 0.0
         assert res["nav_cf_final"]["r2_l2_simultaneous_count"] == 0
         assert res["nav_cf_final"]["nav_zero_at_zero_max"] == 0.0
-        assert abs(res["calibration"]["temp_risk_frozen"] - 1.73) < 1e-4
+        assert abs(res["calibration"]["temp_risk_frozen"] - 0.7167) < 1e-4
 
         # Verify saved `wm_v41_best.pt` loads cleanly into `export_v41_coreml.load_v41_model`!
         m_rel, cls_name = load_v41_model(res["best_ckpt"], arch_preset=arch_preset)
-        assert abs(float(m_rel.temp_risk.item()) - 1.73) < 1e-5
+        assert abs(float(m_rel.temp_risk.item()) - 0.7167) < 1e-4
         for name, t in m_rel.state_dict().items():
             assert torch.isfinite(t).all(), f"Non-finite saved tensor: {name}"
 

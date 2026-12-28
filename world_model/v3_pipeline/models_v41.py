@@ -296,6 +296,11 @@ class WorldModelV41_NavCond_SinglePedal(WorldModelV40_CausalFlow_ActionChunk):
                     if d > phase_a_cross_diff:
                         phase_a_cross_diff = d
 
+        # Preserve calibrated `temp_risk` from `warmstart_phase_b_ckpt` (e.g. V4.0 Ep 16 `0.7167`)
+        # whenever its frozen Phase-A weights match `phase_a_ckpt` bit-for-bit (`0.0` drift)!
+        if warm_src != phase_a_ckpt and "temp_risk" in sd_b and phase_a_cross_diff == 0.0:
+            own_sd["temp_risk"] = sd_b["temp_risk"].clone()
+
         loaded_phase_b = 0
         for k, v in own_sd.items():
             if k.startswith(phase_a_prefixes) or k in ("temp_risk", "dt_freqs", "causal_bias", "base_grid", "coord_grid"):
@@ -331,6 +336,7 @@ class WorldModelV41_NavCond_SinglePedal(WorldModelV40_CausalFlow_ActionChunk):
             "loaded_phase_a_tensors": loaded_phase_a,
             "loaded_phase_b_tensors": loaded_phase_b,
             "phase_a_cross_ckpt_max_diff": round(phase_a_cross_diff, 8),
+            "temp_risk_loaded": round(float(self.temp_risk.detach().float().cpu().item()), 6),
         }
 
     def forward(
@@ -635,7 +641,7 @@ def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
         assert len(t_outs) == 15
         assert tuple(t_outs[0].shape) == (B, 5) and tuple(t_outs[12].shape) == (B, 4, 5)
 
-        # 6. Verify loading from local V4.0 checkpoints if present (`0.0` Phase-A drift!)
+        # 6. Verify loading from local V4.0 checkpoints if present (`0.0` Phase-A & `risk_prob_cal` drift!)
         v40_pa = os.path.join(os.path.dirname(V3_DIR), "v40_trained", "wm_v40_phase_a_physrisk_best.pt")
         v40_best = os.path.join(os.path.dirname(V3_DIR), "v40_trained", "wm_v40_best.pt")
         v40_load_info = None
@@ -643,6 +649,17 @@ def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
             wm_loaded = WorldModelV41_NavCond_SinglePedal(arch_preset=arch_preset).eval()
             v40_load_info = wm_loaded.load_from_v40_checkpoints(v40_pa, v40_best if os.path.isfile(v40_best) else "")
             assert v40_load_info["phase_a_cross_ckpt_max_diff"] == 0.0
+            if os.path.isfile(v40_best):
+                v40_ref = WorldModelV40_CausalFlow_ActionChunk(arch_preset=arch_preset).eval()
+                raw_b = torch.load(v40_best, map_location="cpu", weights_only=False)
+                v40_ref.load_state_dict(raw_b.get("model") or raw_b.get("model_state_dict") or raw_b, strict=True)
+                assert abs(float(wm_loaded.temp_risk.item()) - float(v40_ref.temp_risk.item())) == 0.0
+                a_exec_probe = torch.zeros(B, ACT_DIM)
+                o40 = v40_ref(z_seq, a_hist, dt_seq, rc, rs, vm, ivec, nav4, dt_n, ms, mm, dc, a_exec_probe, aud)
+                o41 = wm_loaded(z_seq, a_hist, dt_seq, rc, rs, vm, ivec, nav4, dt_n, ms, mm, dc, a_exec_probe, aud, nav0)
+                risk_diff = float((o40["risk_prob_cal"] - o41["risk_prob_cal"]).abs().max().item())
+                assert risk_diff == 0.0, f"risk_prob_cal mismatch vs V4.0 best: {risk_diff}"
+                v40_load_info["risk_prob_cal_max_diff_vs_v40_best"] = risk_diff
 
     # 7. Verify Phase-B freeze counts (exact 0 trainable Phase-A params!)
     ph_b = wm.set_training_phase("B", freeze_action_flow_in_phase_b=True)

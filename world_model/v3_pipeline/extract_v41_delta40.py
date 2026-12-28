@@ -274,6 +274,22 @@ def backfill_existing_shard_nav_cond8(
     full8_ep_matched = 0
     full8_frames_upgraded = 0
     sell_ep_matched = 0
+    skipped_split_or_bridged_eps = 0
+    skipped_misaligned_eps = 0
+    nav_hint_meta = (
+        np.clip(meta["nav_hint"].astype(np.float32), -1.0, 1.0)
+        if ("nav_hint" in meta and len(meta["nav_hint"]) == total_n)
+        else np.zeros((total_n,), dtype=np.float32)
+    )
+    has_gps_meta = (
+        meta["has_gps"].astype(np.uint8)
+        if ("has_gps" in meta and len(meta["has_gps"]) == total_n)
+        else (
+            meta["has_nav_lbl"].astype(np.uint8)
+            if ("has_nav_lbl" in meta and len(meta["has_nav_lbl"]) == total_n)
+            else np.zeros((total_n,), dtype=np.uint8)
+        )
+    )
     summary_p = pathlib.Path(shard_dir) / "pack_v40_summary.json"
     if summary_p.is_file():
         summ = json.loads(summary_p.read_text(encoding="utf-8"))
@@ -284,6 +300,14 @@ def backfill_existing_shard_nav_cond8(
         uniq_ep, starts, counts = np.unique(sorted_ep, return_index=True, return_counts=True)
         for u, s, c in zip(uniq_ep.tolist(), starts.tolist(), counts.tolist()):
             ep_to_rows[int(u)] = order[s : s + c]
+
+        # Count how many sub-episodes share each MP4 stem (split clips reset `ts_sec` to 0 -> keep exact partial meta!)
+        stem_ep_counts: Dict[str, int] = {}
+        for ep_rec in summ.get("episodes") or []:
+            mp4_s = str(ep_rec.get("mp4") or "")
+            if mp4_s:
+                st = pathlib.Path(mp4_s).stem
+                stem_ep_counts[st] = stem_ep_counts.get(st, 0) + 1
 
         jsonl_cache: Dict[str, Tuple[List[float], List[np.ndarray]]] = {}
         for ep_rec in summ.get("episodes") or []:
@@ -298,6 +322,11 @@ def backfill_existing_shard_nav_cond8(
                 sell_ep_matched += 1
 
             stem = mp4_p.stem
+            # Blocker #2 safety guard: skip raw-JSONL overwrite for split clips (`>1` sub-ep) or `timebase_bridged`!
+            if stem_ep_counts.get(stem, 0) > 1 or bool(ep_rec.get("timebase_bridged", False)):
+                skipped_split_or_bridged_eps += 1
+                continue
+
             jp = jsonl_by_stem.get(stem)
             if jp is None:
                 continue
@@ -312,11 +341,11 @@ def backfill_existing_shard_nav_cond8(
             if not has_any_active:
                 continue
 
-            full8_ep_matched += 1
             t_ep = ts_sec[f_idxs]
-            # Align episode-local `ts_sec` against raw JSONL `t_vals`
+            # Align episode-local `ts_sec` against raw JSONL `t_vals` into a temporary buffer FIRST
             t_offset = float(t_ep[0]) if len(t_ep) > 0 and float(t_ep[0]) > 0.5 else 0.0
-            for gi in f_idxs.tolist():
+            cand_nav8 = np.zeros((len(f_idxs), NAV_COND_DIM), dtype=np.float32)
+            for loc_i, gi in enumerate(f_idxs.tolist()):
                 tq = max(0.0, float(ts_sec[gi]) - t_offset)
                 pos = bisect.bisect_left(t_vals, tq)
                 best_j = 0
@@ -327,9 +356,19 @@ def backfill_existing_shard_nav_cond8(
                         if dt < best_dt:
                             best_dt = dt
                             best_j = cj
-                nav8[gi] = nav_vals[best_j]
-                if nav_vals[best_j][0] > 0.5:
-                    full8_frames_upgraded += 1
+                cand_nav8[loc_i] = nav_vals[best_j]
+
+            # Alignment sanity gate (`#1713` Blocker #2): verify matched `nav_steer` agrees with `meta["nav_hint"]` (< 0.05)!
+            chk_mask = (cand_nav8[:, 0] > 0.5) & (has_gps_meta[f_idxs] > 0)
+            if np.any(chk_mask):
+                mean_steer_diff = float(np.mean(np.abs(cand_nav8[chk_mask, 2] - nav_hint_meta[f_idxs[chk_mask]])))
+                if mean_steer_diff >= 0.05:
+                    skipped_misaligned_eps += 1
+                    continue
+
+            nav8[f_idxs] = cand_nav8
+            full8_ep_matched += 1
+            full8_frames_upgraded += int((cand_nav8[:, 0] > 0.5).sum())
 
     # Enforce strict nav_valid == 0 zero-masking invariant on every single row!
     off_mask = nav8[:, 0] < 0.5
@@ -354,6 +393,8 @@ def backfill_existing_shard_nav_cond8(
         "partial_meta_nav_valid": partial_valid_n,
         "full8_episodes_matched": full8_ep_matched,
         "full8_frames_upgraded": full8_frames_upgraded,
+        "skipped_split_or_bridged_eps": skipped_split_or_bridged_eps,
+        "skipped_misaligned_eps": skipped_misaligned_eps,
         "final_nav_valid_frames": final_valid_n,
         "final_nav_valid_pct": round(100.0 * final_valid_n / max(1, total_n), 2),
         "sell_episodes_flagged": sell_ep_matched,
@@ -806,8 +847,10 @@ def extract_delta40_streaming(
                                 best_i = ci
                     matched_row = rows[best_i]
 
-                    # Align 8D `nav_cond` cleanly at the same video timestamp
-                    if nav_t_vals:
+                    # Align 8D `nav_cond`: direct 1:1 row index when `len(nav_vec_vals) == len(rows)` (0.000s drift!)
+                    if len(nav_vec_vals) == len(rows):
+                        nv8 = nav_vec_vals[best_i]
+                    elif nav_t_vals:
                         npos = bisect.bisect_left(nav_t_vals, t_vid)
                         nbest = 0
                         ndt = float("inf")
@@ -1065,29 +1108,64 @@ def run_self_test() -> Dict[str, Any]:
         assert not (out_shard / "frames_288x512_rgb.u8").exists(), "RGB memmap should NOT be written to disk!"
         assert summ["navValidPct"] > 95.0 and summ["sellFrames"] == summ["totalFrames"]
 
-        # Test Job B: Read-only backfill on a mock legacy shard
+        # Test Job B: Read-only backfill on a mock legacy shard (aligned ep + misaligned ep + split ep!)
         legacy_d = tmp_p / "legacy_shard"
         legacy_d.mkdir()
-        n_leg = 32
+        n_leg = 96
+        ep_arr = np.concatenate([
+            np.full((32,), 8000, dtype=np.int32),  # unsplit, aligned (-0.60 == -0.60) -> MUST upgrade
+            np.full((32,), 8001, dtype=np.int32),  # misaligned (+0.40 vs -0.60, diff=1.00 >= 0.05) -> MUST skip
+            np.full((16,), 8002, dtype=np.int32),  # split clip part 1 -> MUST skip
+            np.full((16,), 8003, dtype=np.int32),  # split clip part 2 -> MUST skip
+        ])
+        nav_h_arr = np.concatenate([
+            np.full((32,), -0.60, dtype=np.float32),
+            np.full((32,), +0.40, dtype=np.float32),
+            np.full((32,), -0.60, dtype=np.float32),
+        ])
+        ts_arr = np.concatenate([
+            np.linspace(0.0, 1.24, 32, dtype=np.float32),
+            np.linspace(0.0, 1.24, 32, dtype=np.float32),
+            np.linspace(0.0, 0.60, 16, dtype=np.float32),
+            np.linspace(0.0, 0.60, 16, dtype=np.float32),
+        ])
         np.savez_compressed(
             legacy_d / "v40_meta.npz",
             total_n=np.int64(n_leg),
-            ep_id=np.full((n_leg,), 8000, dtype=np.int32),
-            ts_sec=np.linspace(0.0, 1.24, n_leg, dtype=np.float32),
+            ep_id=ep_arr,
+            ts_sec=ts_arr,
             has_gps=np.ones((n_leg,), dtype=np.uint8),
-            nav_hint=np.full((n_leg,), 0.3, dtype=np.float32),
+            nav_hint=nav_h_arr,
             is_human_demo=np.zeros((n_leg,), dtype=np.uint8),
         )
+        # Put non-sell test JSONLs in a separate `gold_corridor_and_nearmiss` dir so only ep 8000 is flagged as sell!
+        corr_d = tmp_p / "mock_corr"
+        corr_d.mkdir()
+        shutil.copy(gold_d / "20261228_epoch221_SELL5_test.actions.jsonl", corr_d / "mock_misaligned.actions.jsonl")
+        shutil.copy(gold_d / "20261228_epoch221_SELL5_test.actions.jsonl", corr_d / "mock_split.actions.jsonl")
         (legacy_d / "pack_v40_summary.json").write_text(json.dumps({
-            "episodes": [{"ep_id": 8000, "mp4": str(gold_d / "20261228_epoch221_SELL5_test.mp4"), "frames": n_leg}]
+            "episodes": [
+                {"ep_id": 8000, "mp4": str(gold_d / "20261228_epoch221_SELL5_test.mp4"), "frames": 32, "timebase_bridged": False},
+                {"ep_id": 8001, "mp4": str(corr_d / "mock_misaligned.mp4"), "frames": 32, "timebase_bridged": False},
+                {"ep_id": 8002, "mp4": str(corr_d / "mock_split.mp4"), "frames": 16, "timebase_bridged": False},
+                {"ep_id": 8003, "mp4": str(corr_d / "mock_split.mp4"), "frames": 16, "timebase_bridged": False},
+            ]
         }))
+        bf_out = tmp_p / "legacy_v41_aux.npz"
         bf = backfill_existing_shard_nav_cond8(
             shard_dir=str(legacy_d),
-            out_aux_npz=str(tmp_p / "legacy_v41_aux.npz"),
-            raw_jsonl_dirs=[str(gold_d)],
+            out_aux_npz=str(bf_out),
+            raw_jsonl_dirs=[str(gold_d), str(corr_d)],
             shard_label="mock_legacy",
         )
-        assert bf["full8_episodes_matched"] == 1 and bf["final_nav_valid_frames"] == n_leg and bf["sell_frames_flagged"] == n_leg
+        assert bf["full8_episodes_matched"] == 1, f"Expected exact 1 aligned ep upgraded, got {bf}"
+        assert bf["skipped_misaligned_eps"] == 1, f"Expected 1 misaligned ep skipped, got {bf}"
+        assert bf["skipped_split_or_bridged_eps"] == 2, f"Expected 2 split sub-eps skipped, got {bf}"
+        assert bf["sell_frames_flagged"] == 32
+        bf_arr = np.load(bf_out)["nav_cond8"]
+        assert abs(float(bf_arr[0, 5]) - 0.80) < 1e-4, "Aligned ep 8000 missing full-8D turn_ahead!"
+        assert abs(float(bf_arr[32, 2]) - 0.40) < 1e-4 and abs(float(bf_arr[32, 5])) < 1e-6, "Misaligned ep 8001 was corrupted!"
+        assert abs(float(bf_arr[64, 5])) < 1e-6, "Split ep 8002/8003 should have kept partial meta!"
         res = {"status": "PASS", "delta40_summary": summ, "backfill_summary": bf}
         print(json.dumps(res, indent=2))
         return res
