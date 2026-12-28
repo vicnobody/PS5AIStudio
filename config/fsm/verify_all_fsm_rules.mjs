@@ -26040,24 +26040,50 @@ test("Pit Stop 225 (v194-mid-drive-lockpick-canopy-bailout-and-near-bay-stealth 
   assert.ok(canRes && canRes.reason === "vehicle_wedged_abandoned" && canRes.canopyTrappedAbandoned === true, `canopy loop must bail via canopyTrappedAbandoned=true, got ${JSON.stringify(canRes)}`);
   assert.ok(canTick >= 420 && canTick <= 580, `canopy bailout must fire near 45s (ticks 420..580), got tick=${canTick}`);
 
-  // (b) Healthy dark-night rolling avenue (`mm=4.5, flow=0.015, egoSpeed=0.22`, 0★) -> ZERO canopy bailout!
+  // (b) Healthy dark-night / shaded-downtown rolling avenue (`mm=6.5, flow=0.008, egoSpeed=0.14`, 0★) -> ZERO canopy bailout & maxStuckSec < 5s!
   const hNight = createHost({ matcher: () => 0.0 });
   hNight.start("opt_a_toggle_shield", {
     durationSec: 55.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true,
   });
-  let nightRes = null;
+  let nightRes = null, nightMaxCanopy = 0;
   for (let i = 0; i < 520; i++) {
     const r = hNight.tick(makeObs({
       dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
-      minimapDiff: 4.5, flowMagMean: 0.015, egoSpeed: 0.22, motion: 4.5,
+      minimapDiff: 6.5, flowMagMean: 0.008, egoSpeed: 0.14, motion: 4.5,
       upperHoodLCR: [0.75, 0.78, 0.75],
       corridorDepth9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
       corridorRoad9: [0.5, 0.7, 0.85, 0.9, 0.9, 0.9, 0.85, 0.7, 0.5],
     }));
+    const cs = hNight.sandbox.globalThis.__FSM_CANOPY_STUCK_STATE__;
+    if (cs && cs.stuckSec > nightMaxCanopy) nightMaxCanopy = cs.stuckSec;
     if (r.done) { nightRes = r.result; break; }
     assert.equal(r.flags.lastMaskedInputs.length, 0);
   }
-  assert.ok(!nightRes || !nightRes.abandonedWedgedCar, `healthy dark-night rolling avenue MUST NOT bail, got ${JSON.stringify(nightRes)}`);
+  assert.ok(!nightRes || !nightRes.abandonedWedgedCar, `healthy shaded/night rolling avenue MUST NOT bail, got ${JSON.stringify(nightRes)}`);
+  assert.ok(nightMaxCanopy < 5.0, `shaded/night rolling avenue must keep canopy stuckSec < 5s, got ${nightMaxCanopy}`);
+
+  // (c) Hard Bay Protection (#1662 SELL #5 c17:1790 `156 ft`, `destInMinimap=true`): even if pre-seeded at 44.5s & 4 cycles,
+  // entering `destInMinimap=true` OR `156 英尺` (<= 0.08 mi) MUST NEVER fire `canopyTrappedAbandoned`!
+  const hBay = createHost({ matcher: () => 0.0 });
+  hBay.sandbox.globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 44.5, trapCycles: 4, progressSec: 0, anchorHudMiles: 0.0295 };
+  hBay.start("opt_a_toggle_shield", {
+    durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, disableSurvivalReflex: true,
+  });
+  let bayBail = false;
+  for (let i = 0; i < 30; i++) {
+    const r = hBay.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+      minimapDiff: 0.5, flowMagMean: 0.005, egoSpeed: 0.00, motion: 0.5,
+      v3LiveOCRSample: ["156 英尺"],
+      route: { active: true, destInMinimap: i < 15, destOnCooldown: false, destBearing: 0.10, destDistNorm: 0.30 },
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    }));
+    if (r.done) { if (r.result && r.result.canopyTrappedAbandoned) bayBail = true; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.equal(bayBail, false, "destInMinimap=true / <=0.08 mi (156 英尺) MUST NEVER fire canopyTrappedAbandoned!");
 });
 
 test("Pit Stop 225 (v194-mid-drive-lockpick-canopy-bailout-and-near-bay-stealth — 3/3 `<=0.08 mi` `1★` Finish-to-Bay Priority on E225 c18 `191 ft` / `362 ft`): (a) within `<=0.08 mi` (`191 英尺`) under `1★` wanted, brief 3.5s cone bump keeps `corridor_sf_drive`/`ego_stuck_rev` (0 `evade_police_drive` hijacks!), (b) `evade_police_sf` entered at `191 英尺` under `1★` hands straight back via `paynspray_dest_homing_handoff`, (c) `2★` main-street box-in (`0.25 英里`) STILL breaks out to `evade_police_sf` at 2.0s!", () => {

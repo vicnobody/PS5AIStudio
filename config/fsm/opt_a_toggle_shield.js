@@ -2451,8 +2451,14 @@
         camAlignElapsedSec = 0;
         camAlignLastSign = vfdNow.arrowHeadingDeg >= 0 ? 1 : -1;
         // v194 (E225 c09..c12 Palm-Tree Canopy Zero-Displacement Bailout Cap):
-        // Count stationary `camera_align_to_car_nose` activations toward cumulative canopy trap cycles!
-        if (!wantedActiveThisTick && sinceWantedSec > 4.0 && sinceCloseBaySec > 25.0) {
+        // Count stationary `camera_align_to_car_nose` activations toward cumulative canopy trap cycles
+        // (NEVER near open Pay 'n' Spray bay `destInMinimap` / `<= 0.08 mi`!).
+        const inBayCanopyCamAl = Boolean(
+          (obs.route && obs.route.destInMinimap === true) ||
+          (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.08) ||
+          sinceCloseBaySec <= 25.0
+        );
+        if (!wantedActiveThisTick && sinceWantedSec > 4.0 && !inBayCanopyCamAl) {
           canopyOpt.trapCycles = (Number(canopyOpt.trapCycles) || 0) + 1;
         }
       }
@@ -2462,10 +2468,15 @@
         // (camera pan spins minimap `mm=3..10` while the car itself stays at `flow<0.016, egoSpeed<0.08`!).
         const hasFlowCamAl = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
         const flowCamAl = hasFlowCamAl ? Number(obs.flowMagMean) : 0.0;
+        const inBayCamAlTick = Boolean(
+          (obs.route && obs.route.destInMinimap === true) ||
+          (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.08) ||
+          sinceCloseBaySec <= 25.0
+        );
         if (
           !wantedActiveThisTick &&
           sinceWantedSec > 4.0 &&
-          sinceCloseBaySec > 25.0 &&
+          !inBayCamAlTick &&
           (!hasFlowCamAl || flowCamAl < 0.016) &&
           (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08)
         ) {
@@ -3428,7 +3439,12 @@
             gpsUturnCooldownSec = 8.0;
           } else if (uC < 0.28) {
             gpsUturnRevLeftSec = 1.2;
-            if (!wantedActiveThisTick && sinceWantedSec > 4.0 && sinceCloseBaySec > 25.0) {
+            const inBayUturnCanopy = Boolean(
+              (obs.route && obs.route.destInMinimap === true) ||
+              (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.08) ||
+              sinceCloseBaySec <= 25.0
+            );
+            if (!wantedActiveThisTick && sinceWantedSec > 4.0 && !inBayUturnCanopy) {
               canopyOpt.trapCycles = (Number(canopyOpt.trapCycles) || 0) + 1;
             }
             act.l2 = 0.85;
@@ -5646,10 +5662,16 @@
       // Track optical-flow zero-displacement persistence across BOTH `opt_a_toggle_shield` & `evade_police_sf`
       // on the SAME vehicle (`hcOpt`). Strictly gated on active forward throttle (`act.r2 >= 0.12`) OR active
       // unstuck reverse (`isActiveReverseNow`) so normal traffic/red-light stops NEVER accumulate!
+      const inNearPayNSprayBayCanopy = Boolean(
+        liveDestInH ||
+        (obs.route && obs.route.destInMinimap === true) ||
+        (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.08) ||
+        sinceCloseBaySec <= 25.0
+      );
       if (stuckReversesInSlice > prevStuckRevCountHc) {
         const revDeltaHc = stuckReversesInSlice - prevStuckRevCountHc;
         hcOpt.failedUnstucks += revDeltaHc;
-        if (!isPoliceActiveForBailoutOpt && sinceCloseBaySec > 25.0) {
+        if (!isPoliceActiveForBailoutOpt && !inNearPayNSprayBayCanopy) {
           canopyOpt.trapCycles = (Number(canopyOpt.trapCycles) || 0) + revDeltaHc;
         }
         prevStuckRevCountHc = stuckReversesInSlice;
@@ -5791,14 +5813,24 @@
           hcOpt.moveResetSec = Math.max(0, hcOpt.moveResetSec - dt * 0.25);
         }
 
-        // v194 (E225 c09..c12 4-Minute Palm-Tree Canopy Zero-Displacement Bailout Cap):
-        // Under palm fronds (`c09..c12`, `0.13 英里` unchanged 240s, `flow<0.015` 99.9%, `egoSpeed=0.00`),
+        // v194 (E225 c09..c12 4-Minute Palm-Tree Canopy Zero-Displacement Bailout Cap + #1662 SELL #5/#6 Guard):
+        // Under palm fronds (`c09..c12`, `0.13 英里` unchanged 240s, `flow<0.012`, `egoSpeed=0.00`),
         // `camera_align_to_car_nose` + `gps_uturn_rev` + `ego_stuck_rev` rotate the minimap (`mm=3..10`) without
-        // moving the car, continuously resetting `hcOpt`! Accumulate zero-displacement trap time across slices
-        // (strictly when `0★` non-police & outside open bay `sinceCloseBaySec > 25s`), reset ONLY on genuine
-        // forward progress (`flow>=0.022 && mm>=2.5`, OR dark-night `egoSpeed>=0.16 && mm>=3.0`, OR HUD dist drop
-        // `>= 0.03 mi`), and bail cleanly at `>= 45.0s` with `>= 3` trap cycles!
-        if (!isPoliceActiveForBailoutOpt && sinceCloseBaySec > 25.0) {
+        // moving the car, continuously resetting `hcOpt`!
+        // Hard invariants (#1662):
+        //  1) NEVER accumulate or bail near open Pay 'n' Spray bay (`destInMinimap === true` OR `activeHudDistMilesOpt <= 0.08`
+        //     OR `sinceCloseBaySec <= 25s`), and clear canopy accumulators immediately upon reaching `destInMinimap`!
+        //  2) NEVER accumulate during normal `s1 === "in_vehicle"` forward rolling (`mm >= 3.0` or `egoSpeed >= 0.06`) —
+        //     accumulate ONLY in active trap states (`camera_align`, `gps_uturn_rev/turn`, `isActiveReverseNow`),
+        //     canopy-spoofed `s1 === "on_foot"` (`flow < 0.012 && egoSpeed < 0.06`), or dead-stopped `in_vehicle` (`mm < 3.0`)!
+        //  3) Reset cleanly on real `in_vehicle` driving (`egoSpeed >= 0.08 && mm >= 3.0`, or `mm >= 6.0 && egoSpeed >= 0.05`
+        //     WITHOUT demanding `flow >= 0.012` so shaded downtown SELL #5 & night SELL #6 ALWAYS reset in <= 1.2s!).
+        if (liveDestInH || (obs.route && obs.route.destInMinimap === true)) {
+          canopyOpt.stuckSec = 0;
+          canopyOpt.trapCycles = 0;
+          canopyOpt.progressSec = 0;
+          canopyOpt.anchorHudMiles = (ocrDistMilesNow !== null && !isRealMenuNow && obs.s1 !== "map") ? ocrDistMilesNow : null;
+        } else if (!isPoliceActiveForBailoutOpt && !inNearPayNSprayBayCanopy) {
           if (ocrDistMilesNow !== null && !isRealMenuNow && obs.s1 !== "map") {
             if (canopyOpt.anchorHudMiles === null || !Number.isFinite(Number(canopyOpt.anchorHudMiles))) {
               canopyOpt.anchorHudMiles = ocrDistMilesNow;
@@ -5813,29 +5845,37 @@
             !camAlignActive &&
             gpsUturnRevLeftSec <= 0 &&
             egoUnstuckLeftSec <= 0 &&
+            !isActiveReverseNow &&
             (
               (hasFlowWedged && flowMagWedged >= 0.022 && (!hasMmDiffWedged || mmDiffWedged >= 2.5) && motion >= 2.0) ||
-              (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.16 && hasMmDiffWedged && mmDiffWedged >= 3.0 && (!hasFlowWedged || flowMagWedged >= 0.012)) ||
+              (obs.s1 === "in_vehicle" && egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.08 && hasMmDiffWedged && mmDiffWedged >= 3.0) ||
+              (obs.s1 === "in_vehicle" && hasMmDiffWedged && mmDiffWedged >= 6.0 && (!egoInfo.hasEgoField || egoInfo.egoSpeed >= 0.05)) ||
               (!hasFlowWedged && !egoInfo.hasEgoField && hasMmDiffWedged && mmDiffWedged >= 3.5)
             )
           );
           if (canopyRealProgressNow) {
             canopyOpt.progressSec = (Number(canopyOpt.progressSec) || 0) + dt;
-            if (canopyOpt.progressSec >= 2.0) {
+            if (canopyOpt.progressSec >= 1.2) {
               canopyOpt.stuckSec = 0;
               canopyOpt.trapCycles = 0;
               canopyOpt.progressSec = 0;
               canopyOpt.anchorHudMiles = (ocrDistMilesNow !== null && !isRealMenuNow && obs.s1 !== "map") ? ocrDistMilesNow : null;
             }
           } else {
+            const canopyDeadLowSpeed = Boolean(
+              hasFlowWedged &&
+              flowMagWedged < 0.012 &&
+              (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.06)
+            );
             const canopyZeroDispTick = Boolean(
               isActiveReverseNow ||
               gpsUturnRevLeftSec > 0 ||
               gpsUturnLeftSec > 0 ||
+              (obs.s1 === "on_foot" && canopyDeadLowSpeed) ||
               (
-                hasFlowWedged &&
-                flowMagWedged < 0.015 &&
-                (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08) &&
+                obs.s1 === "in_vehicle" &&
+                canopyDeadLowSpeed &&
+                (!hasMmDiffWedged || mmDiffWedged < 3.0) &&
                 (
                   (act.r2 >= 0.10 && act.l2 < 0.20) ||
                   act.l2 >= 0.45 ||
