@@ -588,21 +588,63 @@ struct V3CompactScoreboardV2Card: View {
     }
 }
 
-// MARK: - Live R2 / L2 / LX Control Waveform Oscilloscope Card (Zero-Bloat 10Hz Ring Buffer)
+// MARK: - Live R2 / L2 / LX Control Waveform Oscilloscope Card (Zero-Bloat 10Hz Ring Buffer, Live Model-Read)
+
+@MainActor
+final class V3ControlWaveformBuffer: ObservableObject {
+    struct Sample {
+        let r2: Double
+        let l2: Double
+        let lx: Double // [-1, +1]
+    }
+
+    @Published private(set) var samples: [Sample] = []
+    private var timer: Timer?
+    private static let maxSamples = 80
+
+    func start(model: NativePS5StudioModel) {
+        stop()
+        let t = Timer(timeInterval: 0.10, repeats: true) { [weak self, weak model] _ in
+            Task { @MainActor [weak self, weak model] in
+                guard let self, let model else { return }
+                let curOut = model.v3Output
+                let curTakeover = model.isHumanTakingOver || curOut.humanTakeover
+                let curR2 = max(0.0, min(1.0, max(Double(curOut.r2) / 255.0, Double(model.lastAppliedR2) / 255.0)))
+                let curL2 = max(0.0, min(1.0, max(Double(curOut.l2) / 255.0, Double(model.lastAppliedL2) / 255.0)))
+                let curLX: Double
+                if curTakeover {
+                    curLX = max(-1.0, min(1.0, model.leftStickX))
+                } else {
+                    let applied = Double(model.lastAppliedLX) / 32767.0
+                    let raw = Double(curOut.lx) / 32767.0
+                    curLX = max(-1.0, min(1.0, abs(applied) > 0.01 ? applied : raw))
+                }
+                self.samples.append(Sample(r2: curR2, l2: curL2, lx: curLX))
+                if self.samples.count > Self.maxSamples {
+                    self.samples.removeFirst(self.samples.count - Self.maxSamples)
+                }
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    deinit {
+        timer?.invalidate()
+    }
+}
 
 struct V3ControlWaveformCard: View {
     @ObservedObject var model: NativePS5StudioModel
     let out: V3PipelineOutput
     let isHumanTakeover: Bool
 
-    private struct Sample {
-        let r2: Double
-        let l2: Double
-        let lx: Double // [-1, +1]
-    }
-
-    @State private var samples: [Sample] = []
-    @State private var sampleTimer: Timer?
+    @StateObject private var buffer = V3ControlWaveformBuffer()
     private static let maxSamples = 80
 
     private var liveR2: Double {
@@ -665,12 +707,14 @@ struct V3ControlWaveformCard: View {
                 midPath.addLine(to: CGPoint(x: w, y: midY))
                 ctx.stroke(midPath, with: .color(.white.opacity(0.14)), style: StrokeStyle(lineWidth: 0.8, dash: [4, 4]))
 
-                let pts = samples.isEmpty ? [Sample(r2: r2Now, l2: l2Now, lx: lxNow)] : samples
+                let pts = buffer.samples.isEmpty
+                    ? [V3ControlWaveformBuffer.Sample(r2: r2Now, l2: l2Now, lx: lxNow)]
+                    : buffer.samples
                 let n = pts.count
                 let stepX = w / CGFloat(max(1, Self.maxSamples - 1))
                 let xOff = w - CGFloat(max(0, n - 1)) * stepX
 
-                func buildPath(_ valueAt: (Sample) -> Double) -> Path {
+                func buildPath(_ valueAt: (V3ControlWaveformBuffer.Sample) -> Double) -> Path {
                     var p = Path()
                     for (idx, s) in pts.enumerated() {
                         let x = xOff + CGFloat(idx) * stepX
@@ -723,25 +767,8 @@ struct V3ControlWaveformCard: View {
         .background(Color(red: 0.062, green: 0.084, blue: 0.132))
         .cornerRadius(9)
         .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.cyan.opacity(0.24), lineWidth: 0.9))
-        .onAppear { startSampling() }
-        .onDisappear {
-            sampleTimer?.invalidate()
-            sampleTimer = nil
-        }
-    }
-
-    private func startSampling() {
-        guard sampleTimer == nil else { return }
-        let t = Timer(timeInterval: 0.10, repeats: true) { _ in
-            Task { @MainActor in
-                samples.append(Sample(r2: liveR2, l2: liveL2, lx: liveLX))
-                if samples.count > Self.maxSamples {
-                    samples.removeFirst(samples.count - Self.maxSamples)
-                }
-            }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        sampleTimer = t
+        .onAppear { buffer.start(model: model) }
+        .onDisappear { buffer.stop() }
     }
 
     private func controlReadout(_ label: String, _ val: String, tint: Color) -> some View {

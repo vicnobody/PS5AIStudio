@@ -76,8 +76,11 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
     private static let maxOpaqueBoxes = 4096
     private static let maxTranslucentBoxes = 3072
     private static let maxLineVertices = 10240
+    private static let inflightSlots = 3
 
     private let lock = NSLock()
+    private let inFlightSemaphore = DispatchSemaphore(value: inflightSlots)
+    private var ringSlot: Int = 0
     public let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
     private let psoBoxOpaque: MTLRenderPipelineState?
@@ -86,9 +89,9 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
     private let depthOpaqueState: MTLDepthStencilState?
     private let depthTranslucentState: MTLDepthStencilState?
     private let unitCubeVertexBuf: MTLBuffer?
-    private let opaqueBoxBuf: MTLBuffer?
-    private let translucentBoxBuf: MTLBuffer?
-    private let lineVertexBuf: MTLBuffer?
+    private let opaqueBoxBufs: [MTLBuffer]
+    private let translucentBoxBufs: [MTLBuffer]
+    private let lineVertexBufs: [MTLBuffer]
 
     // Cached offscreen textures for fast deterministic snapshot/test rendering
     private var offscreenColorTex: MTLTexture?
@@ -236,9 +239,9 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             self.depthOpaqueState = nil
             self.depthTranslucentState = nil
             self.unitCubeVertexBuf = nil
-            self.opaqueBoxBuf = nil
-            self.translucentBoxBuf = nil
-            self.lineVertexBuf = nil
+            self.opaqueBoxBufs = []
+            self.translucentBoxBufs = []
+            self.lineVertexBufs = []
             self.isMetalActive = false
             self.initError = "Metal device unavailable"
             return
@@ -307,9 +310,21 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                 length: cubeVerts.count * MemoryLayout<CubeVertex>.stride,
                 options: .storageModeShared
             )
-            let ob = dev.makeBuffer(length: Self.maxOpaqueBoxes * MemoryLayout<VoxelBoxInstance>.stride, options: .storageModeShared)
-            let tb = dev.makeBuffer(length: Self.maxTranslucentBoxes * MemoryLayout<VoxelBoxInstance>.stride, options: .storageModeShared)
-            let lb = dev.makeBuffer(length: Self.maxLineVertices * MemoryLayout<LineVertex>.stride, options: .storageModeShared)
+            var obs: [MTLBuffer] = []
+            var tbs: [MTLBuffer] = []
+            var lbs: [MTLBuffer] = []
+            obs.reserveCapacity(Self.inflightSlots)
+            tbs.reserveCapacity(Self.inflightSlots)
+            lbs.reserveCapacity(Self.inflightSlots)
+            for _ in 0..<Self.inflightSlots {
+                if let ob = dev.makeBuffer(length: Self.maxOpaqueBoxes * MemoryLayout<VoxelBoxInstance>.stride, options: .storageModeShared),
+                   let tb = dev.makeBuffer(length: Self.maxTranslucentBoxes * MemoryLayout<VoxelBoxInstance>.stride, options: .storageModeShared),
+                   let lb = dev.makeBuffer(length: Self.maxLineVertices * MemoryLayout<LineVertex>.stride, options: .storageModeShared) {
+                    obs.append(ob)
+                    tbs.append(tb)
+                    lbs.append(lb)
+                }
+            }
 
             self.psoBoxOpaque = pOpaque
             self.psoBoxTranslucent = pTrans
@@ -317,11 +332,15 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             self.depthOpaqueState = dsOpaque
             self.depthTranslucentState = dsTrans
             self.unitCubeVertexBuf = cubeBuf
-            self.opaqueBoxBuf = ob
-            self.translucentBoxBuf = tb
-            self.lineVertexBuf = lb
-            self.isMetalActive = (cubeBuf != nil && ob != nil && tb != nil && lb != nil && dsOpaque != nil && dsTrans != nil)
-            self.initError = self.isMetalActive ? nil : "Failed to allocate 3D voxel Metal buffers"
+            self.opaqueBoxBufs = obs
+            self.translucentBoxBufs = tbs
+            self.lineVertexBufs = lbs
+            self.isMetalActive = (cubeBuf != nil
+                                  && obs.count == Self.inflightSlots
+                                  && tbs.count == Self.inflightSlots
+                                  && lbs.count == Self.inflightSlots
+                                  && dsOpaque != nil && dsTrans != nil)
+            self.initError = self.isMetalActive ? nil : "Failed to allocate 3D voxel Metal triple-buffered ring"
         } catch {
             self.psoBoxOpaque = nil
             self.psoBoxTranslucent = nil
@@ -329,9 +348,9 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             self.depthOpaqueState = nil
             self.depthTranslucentState = nil
             self.unitCubeVertexBuf = nil
-            self.opaqueBoxBuf = nil
-            self.translucentBoxBuf = nil
-            self.lineVertexBuf = nil
+            self.opaqueBoxBufs = []
+            self.translucentBoxBufs = []
+            self.lineVertexBufs = []
             self.isMetalActive = false
             self.initError = error.localizedDescription
         }
@@ -414,14 +433,16 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
 
     private func populateGeometryUnlocked(
         frame: V3BEV25cmGridFrame,
-        pulsePhase: Float
+        pulsePhase: Float,
+        slot: Int
     ) -> (opaqueCount: Int, translucentCount: Int, lineVertCount: Int) {
-        guard let opaqueBoxBuf, let translucentBoxBuf, let lineVertexBuf else {
+        guard slot >= 0, slot < opaqueBoxBufs.count,
+              slot < translucentBoxBufs.count, slot < lineVertexBufs.count else {
             return (0, 0, 0)
         }
-        let opPtr = opaqueBoxBuf.contents().assumingMemoryBound(to: VoxelBoxInstance.self)
-        let trPtr = translucentBoxBuf.contents().assumingMemoryBound(to: VoxelBoxInstance.self)
-        let lnPtr = lineVertexBuf.contents().assumingMemoryBound(to: LineVertex.self)
+        let opPtr = opaqueBoxBufs[slot].contents().assumingMemoryBound(to: VoxelBoxInstance.self)
+        let trPtr = translucentBoxBufs[slot].contents().assumingMemoryBound(to: VoxelBoxInstance.self)
+        let lnPtr = lineVertexBufs[slot].contents().assumingMemoryBound(to: LineVertex.self)
 
         var opN = 0
         var trN = 0
@@ -943,15 +964,21 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
         depthTexture: MTLTexture,
         frame: V3BEV25cmGridFrame,
         camera: CameraParams,
-        pulsePhase: Float
+        pulsePhase: Float,
+        slot: Int
     ) -> Bool {
         guard let psoBoxOpaque, let psoBoxTranslucent, let psoLines,
               let depthOpaqueState, let depthTranslucentState,
-              let unitCubeVertexBuf, let opaqueBoxBuf, let translucentBoxBuf, let lineVertexBuf else {
+              let unitCubeVertexBuf,
+              slot >= 0, slot < opaqueBoxBufs.count,
+              slot < translucentBoxBufs.count, slot < lineVertexBufs.count else {
             return false
         }
+        let opaqueBoxBuf = opaqueBoxBufs[slot]
+        let translucentBoxBuf = translucentBoxBufs[slot]
+        let lineVertexBuf = lineVertexBufs[slot]
 
-        let counts = populateGeometryUnlocked(frame: frame, pulsePhase: pulsePhase)
+        let counts = populateGeometryUnlocked(frame: frame, pulsePhase: pulsePhase, slot: slot)
         var uniforms = Self.makeUniforms(
             camera: camera,
             width: colorTexture.width,
@@ -1022,8 +1049,18 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
         pulsePhase: Float
     ) -> Bool {
         guard isMetalActive, let commandQueue else { return false }
+        // Non-blocking triple-buffered ring acquire: drops redundant >120Hz drags without ever stalling MainActor or racing GPU!
+        guard inFlightSemaphore.wait(timeout: .now() + .milliseconds(8)) == .success else { return false }
+        var semaphoreTransferredToGPU = false
+        defer {
+            if !semaphoreTransferredToGPU {
+                inFlightSemaphore.signal()
+            }
+        }
         return lock.withLock {
             let t0 = CFAbsoluteTimeGetCurrent()
+            let slot = ringSlot
+            ringSlot = (ringSlot + 1) % Self.inflightSlots
             guard let cmdBuf = commandQueue.makeCommandBuffer() else { return false }
             let ok = encodeRenderPassUnlocked(
                 commandBuffer: cmdBuf,
@@ -1031,9 +1068,15 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                 depthTexture: depthTexture,
                 frame: frame,
                 camera: camera,
-                pulsePhase: pulsePhase
+                pulsePhase: pulsePhase,
+                slot: slot
             )
             guard ok else { return false }
+            let sem = inFlightSemaphore
+            cmdBuf.addCompletedHandler { _ in
+                sem.signal()
+            }
+            semaphoreTransferredToGPU = true
             cmdBuf.present(drawable)
             cmdBuf.commit()
             lastRenderWallMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
@@ -1087,8 +1130,13 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
         let w = max(160, min(1920, width))
         let h = max(120, min(1200, height))
 
+        inFlightSemaphore.wait()
+        defer { inFlightSemaphore.signal() }
+
         return lock.withLock {
             let t0 = CFAbsoluteTimeGetCurrent()
+            let slot = ringSlot
+            ringSlot = (ringSlot + 1) % Self.inflightSlots
             guard let (cTex, dTex) = ensureOffscreenTexturesUnlocked(width: w, height: h),
                   let cmdBuf = commandQueue.makeCommandBuffer() else {
                 return nil
@@ -1099,7 +1147,8 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                 depthTexture: dTex,
                 frame: frame,
                 camera: camera,
-                pulsePhase: pulsePhase
+                pulsePhase: pulsePhase,
+                slot: slot
             ) else { return nil }
 
             cmdBuf.commit()
@@ -1237,13 +1286,15 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
 
         override func layout() {
             super.layout()
+            guard bounds.width.isFinite, bounds.height.isFinite else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             metalLayer.frame = bounds
-            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            let rawScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            let scale = rawScale.isFinite ? max(1.0, min(4.0, rawScale)) : 2.0
             metalLayer.contentsScale = scale
-            let pw = max(1, Int((bounds.width * scale).rounded()))
-            let ph = max(1, Int((bounds.height * scale).rounded()))
+            let pw = max(1, min(4096, Int((bounds.width * scale).rounded())))
+            let ph = max(1, min(4096, Int((bounds.height * scale).rounded())))
             if Int(metalLayer.drawableSize.width) != pw || Int(metalLayer.drawableSize.height) != ph {
                 metalLayer.drawableSize = CGSize(width: pw, height: ph)
             }
@@ -1295,9 +1346,13 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
         func renderNow() {
             guard renderer.isMetalActive,
                   window != nil,
+                  bounds.width.isFinite, bounds.height.isFinite,
                   bounds.width >= 8, bounds.height >= 8 else { return }
-            let pw = max(1, Int(metalLayer.drawableSize.width))
-            let ph = max(1, Int(metalLayer.drawableSize.height))
+            let rawW = metalLayer.drawableSize.width
+            let rawH = metalLayer.drawableSize.height
+            guard rawW.isFinite, rawH.isFinite, rawW >= 8, rawH >= 8 else { return }
+            let pw = max(1, min(4096, Int(rawW.rounded())))
+            let ph = max(1, min(4096, Int(rawH.rounded())))
             if depthW != pw || depthH != ph || depthTexture == nil {
                 depthTexture = renderer.makeDepthTexture(width: pw, height: ph)
                 depthW = pw
