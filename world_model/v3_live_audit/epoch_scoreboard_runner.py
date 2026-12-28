@@ -783,6 +783,7 @@ class EpochScoreEngine:
         driving_mode: str = "sf_100pct",
         takeover_act_conf: float = 1.01,
         takeover_ood_conf: float = 1.01,
+        v41_nav_cond_active: bool = False,
     ) -> None:
         self.epoch_id = int(epoch_id)
         self.duration_sec = int(duration_sec)
@@ -790,6 +791,7 @@ class EpochScoreEngine:
         self.driving_mode: str = str(driving_mode or "sf_100pct")
         self.takeover_act_conf: float = float(takeover_act_conf)
         self.takeover_ood_conf: float = float(takeover_ood_conf)
+        self.v41_nav_cond_active: bool = bool(v41_nav_cond_active)
         self.phase = "RUNNING"
         self.score_version: int = 2
 
@@ -2389,6 +2391,7 @@ class EpochScoreEngine:
             "scoreVersion": self.score_version,
             "epochId": self.epoch_id,
             "drivingMode": self.driving_mode,
+            "v41NavCondActive": bool(self.v41_nav_cond_active),
             "takeoverActConf": round(self.takeover_act_conf, 4),
             "takeoverOodConf": round(self.takeover_ood_conf, 4),
             "phase": self.phase,
@@ -2444,6 +2447,7 @@ class EpochScoreEngine:
             "scoreVersion": self.score_version,
             "epochId": self.epoch_id,
             "drivingMode": self.driving_mode,
+            "v41NavCondActive": bool(self.v41_nav_cond_active),
             "takeoverActConf": round(self.takeover_act_conf, 4),
             "takeoverOodConf": round(self.takeover_ood_conf, 4),
             "startedAt": self.started_at_iso,
@@ -2977,21 +2981,50 @@ def render_epoch_chart_png(
 # Live Runner (:8766 orchestration + bounded 60Hz 0%-HUD clip rotation)
 # ==============================================================================
 
+def _detect_v41_nav_cond8(status_obj: Optional[Dict[str, Any]]) -> bool:
+    """Return True when /api/v3/status reports V4.1 nav_cond8 capability (`caps.navCond8 == true`)."""
+    if not isinstance(status_obj, dict):
+        return False
+    caps = status_obj.get("caps")
+    if isinstance(caps, dict) and caps.get("navCond8") is True:
+        return True
+    cfg = status_obj.get("config")
+    if isinstance(cfg, dict):
+        cfg_caps = cfg.get("caps")
+        if isinstance(cfg_caps, dict) and cfg_caps.get("navCond8") is True:
+            return True
+    return False
+
+
+def _resolve_hybrid_takeover_act_conf(
+    cli_takeover_act_conf: Optional[float],
+    v41_nav_cond8: bool = False,
+) -> float:
+    """Resolve Hybrid takeoverActConf: explicit CLI value wins; else 0.48 for V4.1 navCond8, 0.60 for V4.0."""
+    if cli_takeover_act_conf is not None:
+        return round(float(cli_takeover_act_conf), 4)
+    return 0.48 if v41_nav_cond8 else 0.60
+
+
 def _build_driving_overrides_payload(
     cur_ov: Optional[Dict[str, Any]],
     hybrid_gf: bool = False,
-    takeover_act_conf: float = 0.60,
+    takeover_act_conf: Optional[float] = None,
     takeover_ood_conf: float = 0.35,
+    v41_nav_cond8: bool = False,
 ) -> Tuple[Dict[str, Any], str, float, float]:
-    """Build merged /api/v3/fsm/overrides payload for default 100% SF (1.01/1.01) or --hybrid-gf Hybrid 2.0 thresholds."""
+    """Build merged /api/v3/fsm/overrides payload for default 100% SF (1.01/1.01) or --hybrid-gf (V4.0 0.60/0.35, V4.1 navCond8 0.48/0.35 + v41NavCondActive)."""
     driving_mode = "hybrid_gf_sf" if hybrid_gf else "sf_100pct"
-    eff_act = round(float(takeover_act_conf), 4) if hybrid_gf else 1.01
+    v41_active = bool(hybrid_gf and v41_nav_cond8)
+    resolved_act = _resolve_hybrid_takeover_act_conf(takeover_act_conf, v41_nav_cond8=v41_nav_cond8)
+    eff_act = resolved_act if hybrid_gf else 1.01
     eff_ood = round(float(takeover_ood_conf), 4) if hybrid_gf else 1.01
     ov_body: Dict[str, Any] = {}
     if isinstance(cur_ov, dict):
         for k, v in cur_ov.items():
             if k not in ("ok", "minimalFSM"):
                 ov_body[k] = json.loads(json.dumps(v))
+    ov_body["v41NavCondActive"] = v41_active
     node_params = ov_body.setdefault("nodeParams", {})
     if isinstance(node_params, dict):
         for k in ("opt_a_toggle_shield", "opt_a_driving_shield"):
@@ -2999,6 +3032,7 @@ def _build_driving_overrides_payload(
             if isinstance(sub, dict):
                 sub["takeoverActConf"] = eff_act
                 sub["takeoverOodConf"] = eff_ood
+                sub["v41NavCondActive"] = v41_active
     return ov_body, driving_mode, eff_act, eff_ood
 
 
@@ -3006,15 +3040,22 @@ def _ensure_100pct_sf_and_main_loop(
     base_url: str,
     hotload_manifest: bool = True,
     hybrid_gf: bool = False,
-    takeover_act_conf: float = 0.60,
+    takeover_act_conf: Optional[float] = None,
     takeover_ood_conf: float = 0.35,
+    v41_nav_cond8: Optional[bool] = None,
 ) -> Dict[str, Any]:
+    if v41_nav_cond8 is None:
+        st_cap, v3_cap = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+        v41_nav_cond8 = _detect_v41_nav_cond8(v3_cap if st_cap == 200 else None)
+    v41_active = bool(hybrid_gf and v41_nav_cond8)
     driving_mode = "hybrid_gf_sf" if hybrid_gf else "sf_100pct"
-    eff_act = round(float(takeover_act_conf), 4) if hybrid_gf else 1.01
+    resolved_act = _resolve_hybrid_takeover_act_conf(takeover_act_conf, v41_nav_cond8=bool(v41_nav_cond8))
+    eff_act = resolved_act if hybrid_gf else 1.01
     eff_ood = round(float(takeover_ood_conf), 4) if hybrid_gf else 1.01
     report: Dict[str, Any] = {
         "ok": True,
         "drivingMode": driving_mode,
+        "v41NavCondActive": v41_active,
         "takeoverActConf": eff_act,
         "takeoverOodConf": eff_ood,
         "steps": [],
@@ -3029,19 +3070,21 @@ def _ensure_100pct_sf_and_main_loop(
     )
     report["steps"].append({"step": "config", "status": st, "ok": bool(res.get("ok"))})
 
-    # 2. Merge & enforce driving mode overrides (default 100% SF 1.01/1.01, or --hybrid-gf Hybrid 2.0 thresholds)
+    # 2. Merge & enforce driving mode overrides (default 100% SF 1.01/1.01, or --hybrid-gf Hybrid 2.0/2.5 thresholds)
     st_get, cur_ov = _http_json(f"{base_url}/api/v3/fsm/overrides", method="GET", timeout=3.0)
     ov_body, driving_mode, eff_act, eff_ood = _build_driving_overrides_payload(
         cur_ov if (st_get == 200 and isinstance(cur_ov, dict)) else None,
         hybrid_gf=hybrid_gf,
         takeover_act_conf=takeover_act_conf,
         takeover_ood_conf=takeover_ood_conf,
+        v41_nav_cond8=bool(v41_nav_cond8),
     )
     st_post, res_ov = _http_json(f"{base_url}/api/v3/fsm/overrides", method="POST", body=ov_body, timeout=3.0)
     report["steps"].append(
         {
             "step": "overrides_hybrid_gf_sf" if hybrid_gf else "overrides_100pct_sf",
             "drivingMode": driving_mode,
+            "v41NavCondActive": v41_active,
             "takeoverActConf": eff_act,
             "takeoverOodConf": eff_ood,
             "status": st_post,
@@ -3293,10 +3336,14 @@ def run_live_epoch(args: argparse.Namespace) -> int:
             print(f"[epoch {epoch_id:02d}] load_ai_slot settle: {json.dumps(settle_rep)}")
 
     hybrid_gf = bool(getattr(args, "hybrid_gf", False))
-    takeover_act_conf = float(getattr(args, "takeover_act_conf", 0.60))
+    cli_takeover_act_conf = getattr(args, "takeover_act_conf", None)
     takeover_ood_conf = float(getattr(args, "takeover_ood_conf", 0.35))
+    st_cap, v3_cap = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+    v41_nav_cond8 = _detect_v41_nav_cond8(v3_cap if st_cap == 200 else None)
+    v41_nav_cond_active = bool(hybrid_gf and v41_nav_cond8)
+    resolved_act_conf = _resolve_hybrid_takeover_act_conf(cli_takeover_act_conf, v41_nav_cond8=v41_nav_cond8)
     driving_mode = "hybrid_gf_sf" if hybrid_gf else "sf_100pct"
-    eff_act_conf = round(takeover_act_conf, 4) if hybrid_gf else 1.01
+    eff_act_conf = resolved_act_conf if hybrid_gf else 1.01
     eff_ood_conf = round(takeover_ood_conf, 4) if hybrid_gf else 1.01
 
     engine = EpochScoreEngine(
@@ -3305,6 +3352,7 @@ def run_live_epoch(args: argparse.Namespace) -> int:
         driving_mode=driving_mode,
         takeover_act_conf=eff_act_conf,
         takeover_ood_conf=eff_ood_conf,
+        v41_nav_cond_active=v41_nav_cond_active,
     )
     stop_flag = {"stop": False}
 
@@ -3362,14 +3410,15 @@ def run_live_epoch(args: argparse.Namespace) -> int:
 
     print(
         f"[epoch {epoch_id:02d}] Configuring {driving_mode} "
-        f"(takeoverActConf={eff_act_conf:.2f}, takeoverOodConf={eff_ood_conf:.2f}) + main_loop on {base_url} ..."
+        f"(takeoverActConf={eff_act_conf:.2f}, takeoverOodConf={eff_ood_conf:.2f}, v41NavCondActive={v41_nav_cond_active}) + main_loop on {base_url} ..."
     )
     setup_rep = _ensure_100pct_sf_and_main_loop(
         base_url,
         hotload_manifest=(not args.no_hotload),
         hybrid_gf=hybrid_gf,
-        takeover_act_conf=takeover_act_conf,
+        takeover_act_conf=cli_takeover_act_conf,
         takeover_ood_conf=takeover_ood_conf,
+        v41_nav_cond8=v41_nav_cond8,
     )
     print(f"[epoch {epoch_id:02d}] Setup: {json.dumps(setup_rep)}")
 
@@ -3522,8 +3571,9 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                         base_url,
                         hotload_manifest=(not args.no_hotload),
                         hybrid_gf=hybrid_gf,
-                        takeover_act_conf=takeover_act_conf,
+                        takeover_act_conf=cli_takeover_act_conf,
                         takeover_ood_conf=takeover_ood_conf,
+                        v41_nav_cond8=v41_nav_cond8,
                     )
                     _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
                     print(f"[epoch {epoch_id:02d}] FSM Auto-Heal ({stop_r}): {json.dumps(heal_rep)}")
@@ -4890,52 +4940,55 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     assert (not is_frz) and stale_s == 0.0
 
     # Scoreboard V2 Audit #27 & #28 (#1607 --hybrid-gf / --takeover-act-conf / --takeover-ood-conf CLI + Override Builder):
-    # 27) Default (no --hybrid-gf) preserves 100% SF (takeoverActConf=1.01, takeoverOodConf=1.01, drivingMode="sf_100pct")
+    # 27) Default (no --hybrid-gf) preserves 100% SF (takeoverActConf=1.01, takeoverOodConf=1.01, drivingMode="sf_100pct", v41NavCondActive=False)
     a_def = parse_args([])
-    assert a_def.hybrid_gf is False and abs(a_def.takeover_act_conf - 0.60) < 1e-6 and abs(a_def.takeover_ood_conf - 0.35) < 1e-6
+    assert a_def.hybrid_gf is False and a_def.takeover_act_conf is None and abs(a_def.takeover_ood_conf - 0.35) < 1e-6
     sample_ov = {
         "ok": True,
         "version": 1,
         "stageMasks": {"driving": True},
+        "v41NavCondActive": True,
         "nodeParams": {
-            "opt_a_toggle_shield": {"wRoad": 0.34, "takeoverActConf": 0.60, "takeoverOodConf": 0.35},
-            "opt_a_driving_shield": {"wRoad": 0.34, "takeoverActConf": 0.60, "takeoverOodConf": 0.35},
+            "opt_a_toggle_shield": {"wRoad": 0.34, "takeoverActConf": 0.48, "takeoverOodConf": 0.35, "v41NavCondActive": True},
+            "opt_a_driving_shield": {"wRoad": 0.34, "takeoverActConf": 0.48, "takeoverOodConf": 0.35, "v41NavCondActive": True},
         },
     }
-    ov_sf, mode_sf, act_sf, ood_sf = _build_driving_overrides_payload(sample_ov, hybrid_gf=False)
-    assert mode_sf == "sf_100pct" and act_sf == 1.01 and ood_sf == 1.01
+    ov_sf, mode_sf, act_sf, ood_sf = _build_driving_overrides_payload(sample_ov, hybrid_gf=False, v41_nav_cond8=True)
+    assert mode_sf == "sf_100pct" and act_sf == 1.01 and ood_sf == 1.01 and ov_sf["v41NavCondActive"] is False
     assert "ok" not in ov_sf and ov_sf["stageMasks"] == {"driving": True}
     for k_node in ("opt_a_toggle_shield", "opt_a_driving_shield"):
         assert ov_sf["nodeParams"][k_node]["takeoverActConf"] == 1.01
         assert ov_sf["nodeParams"][k_node]["takeoverOodConf"] == 1.01
+        assert ov_sf["nodeParams"][k_node]["v41NavCondActive"] is False
         assert ov_sf["nodeParams"][k_node]["wRoad"] == 0.34
-    assert payload["drivingMode"] == "sf_100pct" and payload["takeoverActConf"] == 1.01 and payload["takeoverOodConf"] == 1.01
+    assert payload["drivingMode"] == "sf_100pct" and payload["v41NavCondActive"] is False and payload["takeoverActConf"] == 1.01 and payload["takeoverOodConf"] == 1.01
     hist_def = eng.to_history_entry()
-    assert hist_def["drivingMode"] == "sf_100pct" and hist_def["takeoverActConf"] == 1.01 and hist_def["takeoverOodConf"] == 1.01
+    assert hist_def["drivingMode"] == "sf_100pct" and hist_def["v41NavCondActive"] is False and hist_def["takeoverActConf"] == 1.01 and hist_def["takeoverOodConf"] == 1.01
 
-    # 28) --hybrid-gf pushes Hybrid 2.0 thresholds (0.60/0.35 default & custom overrides) and tags drivingMode="hybrid_gf_sf"
+    # 28) --hybrid-gf on V4.0 (v41_nav_cond8=False) pushes Hybrid 2.0 thresholds (0.60/0.35 default & custom overrides, v41NavCondActive=False)
     a_hyb = parse_args(["--hybrid-gf"])
-    assert a_hyb.hybrid_gf is True and abs(a_hyb.takeover_act_conf - 0.60) < 1e-6 and abs(a_hyb.takeover_ood_conf - 0.35) < 1e-6
+    assert a_hyb.hybrid_gf is True and a_hyb.takeover_act_conf is None and abs(a_hyb.takeover_ood_conf - 0.35) < 1e-6
     ov_hyb, mode_hyb, act_hyb, ood_hyb = _build_driving_overrides_payload(
-        sample_ov, hybrid_gf=a_hyb.hybrid_gf, takeover_act_conf=a_hyb.takeover_act_conf, takeover_ood_conf=a_hyb.takeover_ood_conf
+        sample_ov, hybrid_gf=a_hyb.hybrid_gf, takeover_act_conf=a_hyb.takeover_act_conf, takeover_ood_conf=a_hyb.takeover_ood_conf, v41_nav_cond8=False
     )
-    assert mode_hyb == "hybrid_gf_sf" and act_hyb == 0.60 and ood_hyb == 0.35
+    assert mode_hyb == "hybrid_gf_sf" and act_hyb == 0.60 and ood_hyb == 0.35 and ov_hyb["v41NavCondActive"] is False
     for k_node in ("opt_a_toggle_shield", "opt_a_driving_shield"):
         assert ov_hyb["nodeParams"][k_node]["takeoverActConf"] == 0.60
         assert ov_hyb["nodeParams"][k_node]["takeoverOodConf"] == 0.35
+        assert ov_hyb["nodeParams"][k_node]["v41NavCondActive"] is False
         assert ov_hyb["nodeParams"][k_node]["wRoad"] == 0.34
     a_cust = parse_args(["--hybrid-gf", "--takeover-act-conf", "0.55", "--takeover-ood-conf", "0.30"])
     ov_cust, mode_cust, act_cust, ood_cust = _build_driving_overrides_payload(
-        sample_ov, hybrid_gf=a_cust.hybrid_gf, takeover_act_conf=a_cust.takeover_act_conf, takeover_ood_conf=a_cust.takeover_ood_conf
+        sample_ov, hybrid_gf=a_cust.hybrid_gf, takeover_act_conf=a_cust.takeover_act_conf, takeover_ood_conf=a_cust.takeover_ood_conf, v41_nav_cond8=False
     )
-    assert mode_cust == "hybrid_gf_sf" and act_cust == 0.55 and ood_cust == 0.30
+    assert mode_cust == "hybrid_gf_sf" and act_cust == 0.55 and ood_cust == 0.30 and ov_cust["v41NavCondActive"] is False
     assert ov_cust["nodeParams"]["opt_a_toggle_shield"]["takeoverActConf"] == 0.55
     assert ov_cust["nodeParams"]["opt_a_driving_shield"]["takeoverOodConf"] == 0.30
     eng_hyb = EpochScoreEngine(epoch_id=221, duration_sec=60, driving_mode="hybrid_gf_sf", takeover_act_conf=0.60, takeover_ood_conf=0.35)
     p_hyb = eng_hyb.to_live_payload()
     h_hyb = eng_hyb.to_history_entry()
-    assert p_hyb["drivingMode"] == "hybrid_gf_sf" and p_hyb["takeoverActConf"] == 0.60 and p_hyb["takeoverOodConf"] == 0.35
-    assert h_hyb["drivingMode"] == "hybrid_gf_sf" and h_hyb["takeoverActConf"] == 0.60 and h_hyb["takeoverOodConf"] == 0.35
+    assert p_hyb["drivingMode"] == "hybrid_gf_sf" and p_hyb["v41NavCondActive"] is False and p_hyb["takeoverActConf"] == 0.60 and p_hyb["takeoverOodConf"] == 0.35
+    assert h_hyb["drivingMode"] == "hybrid_gf_sf" and h_hyb["v41NavCondActive"] is False and h_hyb["takeoverActConf"] == 0.60 and h_hyb["takeoverOodConf"] == 0.35
     json.dumps(p_hyb, allow_nan=False)
     json.dumps(h_hyb, allow_nan=False)
 
@@ -4974,6 +5027,44 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         f"E236 RC Drone Van / uncorroborated payoutUsd=None MUST award 0 sells: {eng_e236.sell_events}"
     )
 
+    # Scoreboard V2 Audit #30 (#1744 V4.1 Hybrid 2.5 Auto-Wiring — caps.navCond8 == true -> v41NavCondActive=True & takeoverActConf=0.48 default):
+    assert _detect_v41_nav_cond8({"caps": {"navCond8": True, "singleAxisPedal": True}}) is True
+    assert _detect_v41_nav_cond8({"config": {"caps": {"navCond8": True}}}) is True
+    assert _detect_v41_nav_cond8({"caps": {"navCond8": False}}) is False
+    assert _detect_v41_nav_cond8({}) is False
+    assert _detect_v41_nav_cond8(None) is False
+    assert _resolve_hybrid_takeover_act_conf(None, v41_nav_cond8=True) == 0.48
+    assert _resolve_hybrid_takeover_act_conf(None, v41_nav_cond8=False) == 0.60
+    assert _resolve_hybrid_takeover_act_conf(0.52, v41_nav_cond8=True) == 0.52
+    assert _resolve_hybrid_takeover_act_conf(0.52, v41_nav_cond8=False) == 0.52
+
+    ov_v41, mode_v41, act_v41, ood_v41 = _build_driving_overrides_payload(
+        sample_ov, hybrid_gf=True, takeover_act_conf=a_hyb.takeover_act_conf, takeover_ood_conf=a_hyb.takeover_ood_conf, v41_nav_cond8=True
+    )
+    assert mode_v41 == "hybrid_gf_sf" and act_v41 == 0.48 and ood_v41 == 0.35 and ov_v41["v41NavCondActive"] is True
+    for k_node in ("opt_a_toggle_shield", "opt_a_driving_shield"):
+        assert ov_v41["nodeParams"][k_node]["v41NavCondActive"] is True
+        assert ov_v41["nodeParams"][k_node]["takeoverActConf"] == 0.48
+        assert ov_v41["nodeParams"][k_node]["takeoverOodConf"] == 0.35
+        assert ov_v41["nodeParams"][k_node]["wRoad"] == 0.34
+    # Explicit CLI --takeover-act-conf still wins on V4.1 while preserving v41NavCondActive=True!
+    a_v41_cli = parse_args(["--hybrid-gf", "--takeover-act-conf", "0.52", "--takeover-ood-conf", "0.30"])
+    ov_v41_cli, mode_v41_cli, act_v41_cli, ood_v41_cli = _build_driving_overrides_payload(
+        sample_ov, hybrid_gf=a_v41_cli.hybrid_gf, takeover_act_conf=a_v41_cli.takeover_act_conf, takeover_ood_conf=a_v41_cli.takeover_ood_conf, v41_nav_cond8=True
+    )
+    assert mode_v41_cli == "hybrid_gf_sf" and act_v41_cli == 0.52 and ood_v41_cli == 0.30 and ov_v41_cli["v41NavCondActive"] is True
+    assert ov_v41_cli["nodeParams"]["opt_a_toggle_shield"]["takeoverActConf"] == 0.52
+    assert ov_v41_cli["nodeParams"]["opt_a_toggle_shield"]["v41NavCondActive"] is True
+    eng_v41 = EpochScoreEngine(
+        epoch_id=238, duration_sec=60, driving_mode="hybrid_gf_sf", takeover_act_conf=0.48, takeover_ood_conf=0.35, v41_nav_cond_active=True
+    )
+    p_v41 = eng_v41.to_live_payload()
+    h_v41 = eng_v41.to_history_entry()
+    assert p_v41["v41NavCondActive"] is True and p_v41["takeoverActConf"] == 0.48 and p_v41["takeoverOodConf"] == 0.35
+    assert h_v41["v41NavCondActive"] is True and h_v41["takeoverActConf"] == 0.48 and h_v41["takeoverOodConf"] == 0.35
+    json.dumps(p_v41, allow_nan=False)
+    json.dumps(h_v41, allow_nan=False)
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -4992,7 +5083,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (29/29 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (30/30 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
@@ -5008,9 +5099,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--clip-chunk-sec", type=int, default=90, help="Max bounded 60Hz clip chunk length in seconds (<= 90)")
     p.add_argument("--no-clips", action="store_true", help="Disable 60Hz clip recording")
     p.add_argument("--no-hotload", action="store_true", help="Skip auto hot-loading fsm_bundle_manifest.json")
-    p.add_argument("--hybrid-gf", action="store_true", help="Enable Hybrid 2.0 GF+SF driving mode (pushes --takeover-act-conf/--takeover-ood-conf instead of 100%% SF 1.01/1.01)")
-    p.add_argument("--takeover-act-conf", type=float, default=0.60, help="Hybrid 2.0 takeoverActConf threshold when --hybrid-gf is set (default 0.60)")
-    p.add_argument("--takeover-ood-conf", type=float, default=0.35, help="Hybrid 2.0 takeoverOodConf threshold when --hybrid-gf is set (default 0.35)")
+    p.add_argument("--hybrid-gf", action="store_true", help="Enable Hybrid 2.0/2.5 GF+SF driving mode (auto-sets v41NavCondActive=true + 0.48 default when caps.navCond8==true, else 0.60)")
+    p.add_argument("--takeover-act-conf", type=float, default=None, help="Hybrid takeoverActConf threshold when --hybrid-gf is set (auto: 0.48 for V4.1 navCond8, 0.60 for V4.0)")
+    p.add_argument("--takeover-ood-conf", type=float, default=0.35, help="Hybrid takeoverOodConf threshold when --hybrid-gf is set (default 0.35)")
     p.add_argument("--skip-pause-exit", action="store_true", help="Preserve active interior shop UI at epoch start")
     p.add_argument("--load-ai-slot", type=int, default=None, help="Optional read-only AI fixture slot 2..6 to load before epoch (NEVER saves)")
     p.add_argument("--self-test", action="store_true", help="Run synthetic 60s self-test + PNG render + JSON audit")
