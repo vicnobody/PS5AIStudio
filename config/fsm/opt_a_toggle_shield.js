@@ -946,9 +946,21 @@
     let camAlignCooldownSec = 0;
     let camAlignLastSign = 1;
     let camAlignKeepLx = false;
-    // v173 (#1433/#1434 Pay 'n' Spray Stealth-First + Hidden Alley Cover):
+    // v173 (#1433/#1434 Pay 'n' Spray Stealth-First + Hidden Alley Cover)
+    // + v209 Fix 2D (#1981/#1982 E258 c01 46.5s & E260 c11..c12 45.7s infinite cross-slice stealth freeze cure!):
+    // Persist cumulative `alleyStealthWaitSec` & `alleyStealthCooldownSec` across 8s/20s slices (non-zombie: cleanly
+    // reset on loading/cutscene/menu/map, `!wantedNowOpt`, or `!inHiddenAlleyOpt`) so the 20.0s cap is reachable!
     let policeBoxedInSec = 0;
-    let alleyStealthWaitSec = 0;
+    let alleyStealthWaitSec = c.preserveHighCenteredState
+      ? Math.max(0, Number(globalThis.__FSM_ALLEY_STEALTH_WAIT_SEC__) || 0)
+      : 0;
+    let alleyStealthCooldownSec = c.preserveHighCenteredState
+      ? Math.max(0, Number(globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__) || 0)
+      : 0;
+    if (!c.preserveHighCenteredState) {
+      globalThis.__FSM_ALLEY_STEALTH_WAIT_SEC__ = 0;
+      globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__ = 0;
+    }
     let alleyHighSirenSec = 0;
     // v180-no-suicide-bailout-and-curb-rev-cure (#1515 E210 c07 119ft & c16 0.35mi):
     // Track physical vehicle motion during `ego_stuck_rev` so a car actively backing free always gets a clean
@@ -1016,7 +1028,13 @@
     // so slow live PS5 ticks (~634ms clamped to obs.dt=0.10s) never stretch 3s stuck timers to 19s or 20s slices to 132s!
     const stepDt = (C && typeof C.createStepDtTracker === "function") ? C.createStepDtTracker(0.5) : C.safeDt;
 
-    while (elapsed < durationSec) {
+    // v209 Fix 1D (#1981/#1982 E261 c10 f=474..502 -> f=503): Never slice-truncate an active close-bay reverse
+    // (`courtyard_bay_realign` or `courtyard_bay_offset_realign` Phase 1) at 0.57s! Grant bounded `+3.5s` grace
+    // ONLY while reversing in live gameplay (immediately cancelled on menu/map/loading/cutscene/in_water).
+    while (
+      elapsed < durationSec ||
+      ((courtyardBayRealignLeftSec > 0 || closeBayOffsetPhase1LeftSec > 0) && elapsed < durationSec + 3.5)
+    ) {
       const obs = ctx.obs || {};
       const dt = stepDt(obs);
       const forceCorridorSF = Boolean(ctx.flags && ctx.flags.forceCorridorSF);
@@ -1056,10 +1074,20 @@
       const rawGpsActivePreSpoof = hasMinimapConfField
         ? (rawGpsConfNow >= 0.35)
         : Boolean(obs.gpsDetected);
+      if (obs.s1 === "menu" || obs.s1 === "map") {
+        globalThis.__FSM_ALLEY_STEALTH_WAIT_SEC__ = 0;
+        globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__ = 0;
+        alleyStealthWaitSec = 0;
+        alleyStealthCooldownSec = 0;
+      }
       if (obs.s1 === "loading" || obs.s1 === "cutscene") {
         globalThis.__FSM_HUD_DIST_STATE__ = null;
         globalThis.__FSM_PCAR_GPS_SPOOF_CONFIRM_SEC__ = 0;
         globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__ = 0;
+        globalThis.__FSM_ALLEY_STEALTH_WAIT_SEC__ = 0;
+        globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__ = 0;
+        alleyStealthWaitSec = 0;
+        alleyStealthCooldownSec = 0;
         unifiedSlew.initialized = false;
         unifiedSlew.lx = 0.0;
         unifiedSlew.holdSign = 0;
@@ -1235,7 +1263,17 @@
           destInMinimapCloseHoldSec = 0;
           destInMinimapCloseFrames = 0;
         }
-        destCloseSustainedNow = requireSustainedCloseDest
+        // v209 Fix 1B (#1981/#1982 E261 c10 f=505..529, f=1219..1458 & c11 f=2263..2634):
+        // Once ALREADY hot-locked inside the close Pay 'n' Spray bay (`sinceCloseBaySec <= 8.0`,
+        // `gpsConf < 0.35`, `rawDestDistNow <= 0.45`), bypass the cold-start `0.40s / 12-frame` street-glint
+        // debounce across 1–2 frame `destInMinimap` flickers so `final_garage_homing` stays rock-solid instead
+        // of chattering into `neural_passthrough` / `cruise_floor` / `drop_phantom_l2` 20x in 5s!
+        const closeBayHotLockedNow = Boolean(
+          rawDestDistNow <= 0.45 &&
+          sinceCloseBaySec <= 8.0 &&
+          (Number(obs.minimapGpsConf) || 0) < 0.35
+        );
+        destCloseSustainedNow = (requireSustainedCloseDest && !closeBayHotLockedNow)
           ? Boolean(rawDestDistNow <= 0.65 && (destInMinimapCloseHoldSec + 1e-6) >= 0.40 && (fastLoopEmaDt > 0.065 || destInMinimapCloseFrames >= 12))
           : Boolean(rawDestDistNow <= 0.65);
         if (destCloseSustainedNow && (requireSustainedCloseDest || (destInMinimapHoldSec + 1e-6) >= 0.10)) {
@@ -1602,9 +1640,35 @@
         const wantedNowOpt = Boolean(typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx));
         const wantedLvlOpt = Number(obs.wantedLevel) || 0;
         const rtStealthOpt = (obs.route && typeof obs.route === "object") ? obs.route : null;
-        const destOpenStealthOpt = Boolean(rtStealthOpt && rtStealthOpt.destInMinimap === true && rtStealthOpt.destOnCooldown !== true);
+        // v209 Fix 2B (#1981/#1982 E258 c01 & E260 c11..c12): Respect `!personalCarSpoofingDestNow` AND veto
+        // Slot-6 own Red SUV spawn without any Pay 'n' Spray HUD/GPS proof from spoofing `destOpenStealthOpt`!
+        const ownRedSuvBehindMmOpt = Boolean(
+          typeof S.hasOwnRedSuvBehindMinimap === "function" && S.hasOwnRedSuvBehindMinimap(obs)
+        );
+        const ownRedSuvSpawnVetoOpt = Boolean(
+          ownRedSuvBehindMmOpt &&
+          !hasRecentCloseShopHudOpt &&
+          !hasAnyPayNSprayHudBannerOpt &&
+          rawGpsConfNow < 0.50
+        );
+        const destOpenStealthOpt = Boolean(
+          !personalCarSpoofingDestNow &&
+          !ownRedSuvSpawnVetoOpt &&
+          rtStealthOpt &&
+          rtStealthOpt.destInMinimap === true &&
+          rtStealthOpt.destOnCooldown !== true
+        );
         const destDistStealthOpt = (destOpenStealthOpt && Number.isFinite(Number(rtStealthOpt.destDistNorm))) ? Number(rtStealthOpt.destDistNorm) : 1.0;
         const inVehStealthOpt = Boolean(obs.s1 === "in_vehicle" || causalVehicleLatched);
+        if (obs.s1 === "menu" || obs.s1 === "map") {
+          alleyStealthWaitSec = 0;
+          alleyStealthCooldownSec = 0;
+          globalThis.__FSM_ALLEY_STEALTH_WAIT_SEC__ = 0;
+          globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__ = 0;
+        } else if (alleyStealthCooldownSec > 0) {
+          alleyStealthCooldownSec = Math.max(0, alleyStealthCooldownSec - dt);
+          globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__ = alleyStealthCooldownSec;
+        }
         // v177-stealth-gps-and-conversion-cure (#1490 E207 c07 f=1767 1★ flash washout & c09 f=3992 map-close repaint):
         // Latch `lastGpsSeenSec` (<= 12.0s grace across red/blue minimap flash washouts) AND honor `c.payNSprayMarked`
         // / `c.hadActiveGps` so 1-frame GPS dropouts under 1★/2★ NEVER hijack a Pay 'n' Spray drive into `evade_police_drive`!
@@ -1622,29 +1686,46 @@
         const shopOcrStealthOpt = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
         const sirenStealthOpt = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
         const inHiddenAlleyOpt = Boolean(
-          inVehStealthOpt && (
+          obs.s1 === "in_vehicle" &&
+          !ownRedSuvSpawnVetoOpt &&
+          !personalCarSpoofingDestNow && (
             (destOpenStealthOpt && destDistStealthOpt <= 0.42) ||
             sinceCloseBaySec <= 15.0
           )
         );
-        // v173 (#1433/#1434 Hidden Pay 'n' Spray Alley Cover):
-        // When tucked inside the quiet Pay 'n' Spray alley/forecourt while 1★/2★ stars are cooling down
-        // (`shopOcr.policeBlocked` or right outside bay door `destDistNorm <= 0.18`), hold stealth cover
-        // (`pos:paynspray_alley_stealth_wait`, max 20s < 30s K2/K5) instead of bolting onto main avenues;
-        // roll straight into `pos:final_garage_homing` and sell the moment wanted clears!
+        // v173 (#1433/#1434 Hidden Pay 'n' Spray Alley Cover) + v209 Fix 2B–2D (#1981/#1982):
+        // 1) Require genuine `obs.s1 === "in_vehicle"` (NEVER freeze `on_foot` and skip `exitOnFootSec`!).
+        // 2) Require `!personalCarSpoofingDestNow && !ownRedSuvSpawnVetoOpt` + real Pay 'n' Spray context
+        //    (`shopOcr.policeBlocked` OR `destDist <= 0.18` with HUD/marked/driven proof).
+        // 3) Enforce cross-slice global 20.0s cap + 15.0s cooldown so `8s`/`20s` slices can NEVER loop infinitely!
         if (wantedNowOpt && inHiddenAlleyOpt && wantedLvlOpt <= 2) {
           if (sirenStealthOpt >= 0.78) {
             alleyHighSirenSec += dt;
           } else {
             alleyHighSirenSec = 0;
           }
+          const genuineBayProximityStealth = Boolean(
+            destOpenStealthOpt &&
+            destDistStealthOpt <= 0.18 && (
+              hasRecentCloseShopHudOpt ||
+              hasAnyPayNSprayHudBannerOpt ||
+              Boolean(c.payNSprayMarked || c.hadActiveGps) ||
+              vehicleConfirmedDriven
+            )
+          );
           const needAlleyCoverNow = Boolean(
-            (Boolean(shopOcrStealthOpt && shopOcrStealthOpt.policeBlocked === true) || (destOpenStealthOpt && destDistStealthOpt <= 0.18)) &&
+            (Boolean(shopOcrStealthOpt && shopOcrStealthOpt.policeBlocked === true) || genuineBayProximityStealth) &&
+            alleyStealthCooldownSec <= 0 &&
             alleyStealthWaitSec < 20.0 &&
             alleyHighSirenSec < 2.0
           );
           if (needAlleyCoverNow) {
             alleyStealthWaitSec += dt;
+            globalThis.__FSM_ALLEY_STEALTH_WAIT_SEC__ = alleyStealthWaitSec;
+            if (alleyStealthWaitSec >= 20.0) {
+              alleyStealthCooldownSec = 15.0;
+              globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__ = alleyStealthCooldownSec;
+            }
             policeBoxedInSec = 0;
             egoStuckTimer = 0;
             fastCrashStuckSec = 0;
@@ -1667,10 +1748,15 @@
             elapsed += dt;
             continue;
           }
-        } else if (!wantedNowOpt) {
+        } else if (!wantedNowOpt || !inHiddenAlleyOpt) {
           alleyStealthWaitSec = 0;
-          alleyHighSirenSec = 0;
-          policeBoxedInSec = 0;
+          globalThis.__FSM_ALLEY_STEALTH_WAIT_SEC__ = 0;
+          if (!wantedNowOpt) {
+            alleyStealthCooldownSec = 0;
+            globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__ = 0;
+            alleyHighSirenSec = 0;
+            policeBoxedInSec = 0;
+          }
         }
         // Track physical police box-in/pin while staying on Pay 'n' Spray route (`egoSpeed < 0.04` for >= 2.0s)
         // v194 (E225 c18 `191 ft` / `362 ft` 1★ Finish-to-Bay Priority):
@@ -3566,8 +3652,22 @@
         if (!notMenuOrMap || obs.s1 === "in_water") {
           closeBayOffsetPhase1LeftSec = 0;
           closeBayOffsetPhase2LeftSec = 0;
-        } else if (!activeTag) {
+        } else if (!activeTag || (closeBayOffsetPhase1LeftSec > 0 && activeIsOverridableForReverse)) {
           if (closeBayOffsetPhase1LeftSec > 0) {
+            // v209 Fix 1C (#1981/#1982 E261 c10 f=1760..1800 & E259 c08 f=257..680):
+            // Uninterruptible Phase 1 reverse over `upper_hood_brake`/`proactive_depth_avoid` + closed-loop live
+            // bearing sign guard so reversing NEVER widens `|destBearing|` away from the open bay!
+            const rtOffP1 = (obs.route && typeof obs.route === "object") ? obs.route : null;
+            const liveDestOffP1 = Boolean(rtOffP1 && rtOffP1.destInMinimap === true && !personalCarSpoofingDestNow);
+            const liveBearOffP1 = (liveDestOffP1 && Number.isFinite(Number(rtOffP1.destBearing)))
+              ? clamp(Number(rtOffP1.destBearing), -1.0, 1.0)
+              : null;
+            if (liveBearOffP1 !== null && Math.abs(liveBearOffP1) >= 0.15 && (closeBayOffsetPhase1Lx * liveBearOffP1) > 0) {
+              const p1BayDir = liveBearOffP1 >= 0 ? 1.0 : -1.0;
+              const p1Mag = Math.max(0.45, Math.min(0.65, Math.abs(closeBayOffsetPhase1Lx) || 0.65));
+              closeBayOffsetPhase1Lx = Number((-p1BayDir * p1Mag).toFixed(4));
+              closeBayOffsetPhase2Lx = Number((p1BayDir * 0.24).toFixed(4));
+            }
             act.l2 = closeBayOffsetPhase1L2;
             act.r2 = 0;
             act.lx = closeBayOffsetPhase1Lx;
@@ -4467,9 +4567,34 @@
           unstuckCount++;
           stuckReversesInSlice++;
           const isEvenInit = (closeBayOffsetActiveAttempt % 2) === 0;
+          const liveBearOffInit = (liveDestInH && routeHoming && Number.isFinite(Number(routeHoming.destBearing)))
+            ? clamp(Number(routeHoming.destBearing), -1.0, 1.0)
+            : null;
+          // v209 Fix 1C (#1981/#1982 E261 c10 f=1002/f=1714, c11 f=3068 & E259 c07):
+          // When live `destInMinimap` shows which side the bay is on (`|liveBear| >= 0.06`), OR when asymmetric
+          // street-beside-bay depth confirms a known prior approach bearing (`|lastSignificantDestBearing| >= 0.12`),
+          // steer tail OPPOSITE the bay (`lx = -bayDir * 0.65` -> nose INTO the open bay!) on attempts 0 & 1!
+          // Preserves Pit Stop 106 blind alternating (`-0.65 / +0.65`) when `!liveDestInH` & symmetric bay!
+          const d9Off = (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9) ? obs.corridorDepth9 : null;
+          const asymOpenStreetBay = Boolean(
+            d9Off &&
+            Math.abs(lastSignificantDestBearing) >= 0.12 && (
+              (lastSignificantDestBearing < 0 && Math.max(Number(d9Off[6]) || 0, Number(d9Off[7]) || 0, Number(d9Off[8]) || 0) >= 0.78 && ((Number(d9Off[7]) || 0) - (Number(d9Off[1]) || 0)) >= 0.22) ||
+              (lastSignificantDestBearing > 0 && Math.max(Number(d9Off[0]) || 0, Number(d9Off[1]) || 0, Number(d9Off[2]) || 0) >= 0.78 && ((Number(d9Off[1]) || 0) - (Number(d9Off[7]) || 0)) >= 0.22)
+            )
+          );
+          const knownBayBearInit = (liveBearOffInit !== null && Math.abs(liveBearOffInit) >= 0.06)
+            ? liveBearOffInit
+            : (asymOpenStreetBay ? lastSignificantDestBearing : null);
           closeBayOffsetPhase1L2 = 0.48;
-          closeBayOffsetPhase1Lx = isEvenInit ? -0.65 : 0.65;
-          closeBayOffsetPhase2Lx = isEvenInit ? 0.18 : -0.18;
+          if (knownBayBearInit !== null && closeBayOffsetActiveAttempt < 2) {
+            const bayDirInit = knownBayBearInit >= 0 ? 1.0 : -1.0;
+            closeBayOffsetPhase1Lx = Number((-bayDirInit * 0.65).toFixed(4));
+            closeBayOffsetPhase2Lx = Number((bayDirInit * 0.24).toFixed(4));
+          } else {
+            closeBayOffsetPhase1Lx = isEvenInit ? -0.65 : 0.65;
+            closeBayOffsetPhase2Lx = isEvenInit ? 0.18 : -0.18;
+          }
           closeBayOffsetPhase1LeftSec = Math.max(0, 1.9 - dt);
           closeBayOffsetPhase2LeftSec = 2.4;
           act.l2 = closeBayOffsetPhase1L2;
@@ -4480,7 +4605,7 @@
         } else if ((forecourtZeroDispSec + 1e-6) >= 2.0) {
           // v201 P0 (E235 c07 2m-right forecourt zero-displacement stall where egoSpeed/mm jittered while flow<0.012):
           // Crisp 1.2s lateral-offset reverse (`l2=0.55, r2=0.0, |lx|=0.45`) swinging nose ~15° toward the open bay
-          // (`lastDestBearing` or deeper `corridorDepth9`/`corridorRoad9` side, alternating on retries) + 1.8s pull-in!
+          // (`liveBear` / `lastDestBearing` or deeper `corridorDepth9`/`corridorRoad9` side) + 1.8s pull-in!
           closeBayOffsetActiveAttempt = closeBayOffsetAttempts;
           closeBayOffsetAttempts++;
           forecourtZeroDispSec = 0;
@@ -4492,9 +4617,17 @@
           wallWedgeTimer = 0;
           unstuckCount++;
           stuckReversesInSlice++;
+          const liveBearForeOff = (liveDestInH && routeHoming && Number.isFinite(Number(routeHoming.destBearing)))
+            ? clamp(Number(routeHoming.destBearing), -1.0, 1.0)
+            : null;
           let bayTargetSide = 0.0;
-          if (Math.abs(lastDestBearing) >= 0.08) {
+          const hasLiveForeSide = Boolean(liveBearForeOff !== null && Math.abs(liveBearForeOff) >= 0.08);
+          if (hasLiveForeSide) {
+            bayTargetSide = liveBearForeOff >= 0 ? 1.0 : -1.0;
+          } else if (Math.abs(lastDestBearing) >= 0.08) {
             bayTargetSide = lastDestBearing >= 0 ? 1.0 : -1.0;
+          } else if (Math.abs(lastSignificantDestBearing) >= 0.12) {
+            bayTargetSide = lastSignificantDestBearing >= 0 ? 1.0 : -1.0;
           } else if (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9) {
             const d9Bay = obs.corridorDepth9;
             const r9Bay = (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) ? obs.corridorRoad9 : null;
@@ -4506,7 +4639,14 @@
           } else {
             bayTargetSide = -1.0;
           }
-          if ((closeBayOffsetActiveAttempt % 2) === 1) {
+          // v209 Fix 1C (E261 c10 f=1465): When we JUST saw a clear bay bearing (`|lastSignificantDestBearing| >= 0.12`
+          // within `<= 2.5s` ago, e.g. 1-frame arrow overlap right before trigger), do NOT blindly flip away from
+          // the open bay on attempt #1 (`closeBayOffsetActiveAttempt < 2`)!
+          const recentClearBayBearFore = Boolean(
+            Math.abs(lastSignificantDestBearing) >= 0.12 &&
+            sinceDestInMinimapSec <= 2.5
+          );
+          if ((closeBayOffsetActiveAttempt % 2) === 1 && !(recentClearBayBearFore && closeBayOffsetActiveAttempt < 2)) {
             bayTargetSide = -bayTargetSide;
           }
           closeBayOffsetPhase1L2 = 0.55;
@@ -4653,7 +4793,7 @@
         } else {
           const homAct = C.computeFinalGarageHomingAction(obs, {
             maxSteer: 0.85,
-            fallbackDestBearing: lastDestBearing,
+            fallbackDestBearing: Math.abs(lastDestBearing) >= 0.08 ? lastDestBearing : lastSignificantDestBearing,
             fallbackDestDistNorm: lastDestDistNorm,
             isCoasting: homingCoastingNow,
             forecourtNoDestMode: Boolean(forecourtBayHomingNow && !liveDestInH),

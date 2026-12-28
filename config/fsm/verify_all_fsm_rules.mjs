@@ -28477,6 +28477,280 @@ test("Pit Stop 256 (v208 #1950 — 3/3 Docked-Yacht steal_car Veto, Pier Back-St
   }
 });
 
+test("Pit Stop 257 (v209 #1981/#1982 — 1/2 Barcelo PURE LUBE Open-Bay Wing Sign-Flip Veto, Hot-Lock Continuity, Bearing-Directed Offset Realign & +3.5s Slice Grace): (1A) E261 c10 tight-bay dB=-0.211 & E259 c07 forecourtNoDest with left doorframe lw=[0.24,0.57] + right sunlit street d9[7..8]=0.83 NEVER flip lx RIGHT into yellow forklift while preserving Pit Stop 107 dead-ahead IBC nudge, (1B) 50Hz 2-frame destInMinimap flicker after hot-lock stays solidly in final_garage_homing, (1C) live-bearing courtyard_bay_offset_realign reverses nose INTO bay (lx=+0.65/+0.45) uninterruptibly over upper_hood_brake + closed-loop flips wrong-sign reverse, (1D) active courtyard_bay_realign completes full 2.8s past slice durationSec (+3.5s grace)!", () => {
+  // (1A) Barcelo PURE LUBE wing sign-flip veto vs Pit Stop 107 dead-ahead IBC preservation
+  const hH = createHost({ matcher: () => 0.0 });
+  const C = hH.sandbox.__FSM_DRIVING_CORE__;
+  const actE261 = C.computeFinalGarageHomingAction(makeObs({
+    s1: "in_vehicle", engineRunning: true, minimapDiff: 2.5, egoSpeed: 0.05,
+    lowerWingDepthLR: [0.24, 0.57],
+    corridorDepth9: [0.44, 0.47, 0.56, 0.66, 0.71, 0.77, 0.82, 0.83, 0.82],
+    route: { active: false, destInMinimap: true, destDistNorm: 0.224, destBearing: -0.211 },
+  }), { maxSteer: 0.85, egoSpeed: 0.05, hasEgoField: true });
+  assert.ok(actE261.lx <= -0.10, `E261 Barcelo bay (dB=-0.211 LEFT, lw=[0.24,0.57], right street=0.83) MUST steer LEFT into bay, not right into forklift! got lx=${actE261.lx}`);
+
+  const actE259 = C.computeFinalGarageHomingAction(makeObs({
+    s1: "in_vehicle", engineRunning: true, minimapDiff: 2.0, egoSpeed: 0.05,
+    lowerWingDepthLR: [0.16, 0.56],
+    corridorDepth9: [0.27, 0.33, 0.55, 0.68, 0.75, 0.78, 0.82, 0.84, 0.86],
+    route: { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+  }), { maxSteer: 0.85, fallbackDestBearing: -0.18, fallbackDestDistNorm: 0.22, forecourtNoDestMode: true, egoSpeed: 0.05, hasEgoField: true });
+  assert.ok(actE259.lx <= 0.0, `E259 forecourtNoDest (fallback=-0.18 LEFT, lw=[0.16,0.56], center open=0.75) MUST NOT steer right into forklift! got lx=${actE259.lx}`);
+
+  const actIbcDeadAhead = C.computeFinalGarageHomingAction(makeObs({
+    s1: "in_vehicle", engineRunning: true, minimapDiff: 2.5, egoSpeed: 0.12,
+    lowerWingDepthLR: [0.24, 0.78],
+    corridorDepth9: [0.40, 0.45, 0.55, 0.85, 0.90, 0.85, 0.55, 0.45, 0.40],
+    route: { active: false, destInMinimap: true, destDistNorm: 0.22, destBearing: 0.0 },
+  }), { maxSteer: 0.85, egoSpeed: 0.12, hasEgoField: true });
+  assert.ok(actIbcDeadAhead.lx >= 0.14, `Pit Stop 107 dead-ahead (dB=0.0) IBC tote MUST still nudge rightward, got lx=${actIbcDeadAhead.lx}`);
+
+  // (1B) 50Hz hot-lock continuity across 2-frame destInMinimap flicker
+  const hHot = createHost({ matcher: () => 0.0 });
+  hHot.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let dropoutsAfterFlicker = 0;
+  let homingAfterFlicker = 0;
+  for (let i = 0; i < 60; i++) {
+    const flickerOff = (i === 28 || i === 29 || i === 38 || i === 39);
+    const r = hHot.tick(makeObs({
+      dt: 0.02, s1: "in_vehicle", engineRunning: true, motion: 3.0, egoSpeed: 0.12, minimapDiff: 6.5,
+      minimapGpsConf: 0.0,
+      upperHoodLCR: [0.50, 0.72, 0.82],
+      lowerWingDepthLR: [0.35, 0.56],
+      corridorDepth9: [0.44, 0.47, 0.56, 0.66, 0.71, 0.77, 0.82, 0.83, 0.82],
+      mlAct: { lx: -0.90, ly: 0, rx: 0, ry: 0, r2: 0.0, l2: 0.50, buttons: [] },
+      route: flickerOff
+        ? { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 }
+        : { active: false, destInMinimap: true, destDistNorm: 0.23, destBearing: -0.20 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (i >= 30 && !flickerOff) {
+      if (r.action.tag === "pos:final_garage_homing") homingAfterFlicker++;
+      else if (/neural_passthrough|cruise_floor|drop_phantom_l2/.test(r.action.tag || "")) dropoutsAfterFlicker++;
+    }
+  }
+  assert.equal(dropoutsAfterFlicker, 0, `hot-locked 50Hz bay homing must have 0 chatter dropouts after 2f flicker, got ${dropoutsAfterFlicker}`);
+  assert.ok(homingAfterFlicker >= 25, `must stay locked in pos:final_garage_homing after 2f flicker, got ${homingAfterFlicker}`);
+
+  // (1C) Bearing-directed courtyard_bay_offset_realign + Phase 1 uninterruptible over upper_hood_brake + closed-loop flip
+  // Exact E261 c10 f=990..1002 pattern: armed close bay -> arrow-overlap stall (`dIn=false`) -> live `dIn=true, dB=-0.18`
+  // pops back on trigger frame (`mm=6.5` so `!destCloseSustainedNow` at high `dt`, or asymmetric Barcelo open street!).
+  const hOff = createHost({ matcher: () => 0.0 });
+  hOff.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let rightWayP1 = 0, wrongWayP1 = 0, uHoodInterrupt = 0;
+  for (let i = 0; i < 45; i++) {
+    const armedInit = i < 4;
+    const stalled = i >= 4;
+    const dInNow = armedInit || i >= 14;
+    const hoodDip = i >= 18 && i <= 23;
+    const r = hOff.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      motion: stalled ? 0.2 : 2.5, egoSpeed: stalled ? 0.01 : 0.15, minimapDiff: stalled ? 0.3 : 2.5,
+      flowMagMean: stalled ? 0.002 : 0.04,
+      minimapGpsConf: 0.0,
+      upperHoodLCR: hoodDip ? [0.20, 0.22, 0.78] : [0.46, 0.70, 0.83],
+      lowerWingDepthLR: [0.32, 0.56],
+      corridorDepth9: [0.44, 0.47, 0.56, 0.66, 0.71, 0.77, 0.82, 0.83, 0.82],
+      route: dInNow
+        ? { active: false, destInMinimap: true, destDistNorm: 0.22, destBearing: -0.18 }
+        : { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "strict 0 r2+l2");
+    if (r.action.tag === "pos:courtyard_bay_offset_realign" && r.action.l2 >= 0.45) {
+      if (r.action.lx >= 0.60) rightWayP1++;
+      else if (r.action.lx <= -0.40) wrongWayP1++;
+    } else if (hoodDip && rightWayP1 > 0 && /upper_hood_brake|proactive_depth_avoid/.test(r.action.tag || "")) {
+      uHoodInterrupt++;
+    }
+  }
+  assert.ok(rightWayP1 >= 17, `live/asymmetric dB=-0.18 LEFT offset_realign MUST reverse tail RIGHT (lx=+0.65 -> nose LEFT!), got ${rightWayP1}`);
+  assert.equal(wrongWayP1, 0, `MUST NEVER reverse nose away from live bay (lx=-0.65), got ${wrongWayP1}`);
+  assert.equal(uHoodInterrupt, 0, `upper_hood_brake/proactive_depth_avoid MUST NOT interrupt Phase 1 offset realign, got ${uHoodInterrupt}`);
+
+  // (1C-ii) Attempt 1 forecourtZeroDispSec>=2.0 right after seeing dB=-0.33 LEFT (`<= 2.5s` ago) must NOT invert away to lx=-0.45!
+  const hFore = createHost({ matcher: () => 0.0 });
+  hFore.start("opt_a_toggle_shield", {
+    durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true,
+    initialSinceCloseBaySec: 1.0, initialCloseBayOffsetAttempts: 1,
+  });
+  let foreRightWay = 0, foreWrongWay = 0;
+  for (let i = 0; i < 45; i++) {
+    const seeBayFirst = i < 3;
+    const r = hFore.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      motion: 1.5, egoSpeed: 0.12, minimapDiff: 6.0, flowMagMean: 0.005, minimapGpsConf: 0.0,
+      upperHoodLCR: [0.46, 0.70, 0.83],
+      lowerWingDepthLR: [0.32, 0.57],
+      corridorDepth9: [0.44, 0.47, 0.56, 0.66, 0.71, 0.77, 0.82, 0.83, 0.82],
+      route: seeBayFirst
+        ? { active: false, destInMinimap: true, destDistNorm: 0.224, destBearing: -0.33 }
+        : { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:courtyard_bay_offset_realign" && r.action.l2 >= 0.50) {
+      if (r.action.lx >= 0.40) foreRightWay++;
+      else if (r.action.lx <= -0.40) foreWrongWay++;
+    }
+  }
+  assert.ok(foreRightWay >= 10, `attempt #1 forecourtZeroDisp right after dB=-0.33 LEFT MUST reverse lx=+0.45 (nose LEFT), got ${foreRightWay}`);
+  assert.equal(foreWrongWay, 0, `attempt #1 right after dB=-0.33 MUST NOT invert to lx=-0.45, got ${foreWrongWay}`);
+
+  // (1C-iii) Closed-loop Phase 1 live-bearing flip when destInMinimap returns mid-reverse!
+  const hCl = createHost({ matcher: () => 0.0 });
+  hCl.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let sawFlippedRight = false;
+  for (let i = 0; i < 36; i++) {
+    const sawBayInit = i < 3;
+    const liveReturnMidRev = i >= 17;
+    const r = hCl.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      motion: sawBayInit ? 2.5 : 0.2, egoSpeed: sawBayInit ? 0.15 : 0.01, minimapDiff: sawBayInit ? 2.5 : 0.3,
+      minimapGpsConf: 0.0,
+      upperHoodLCR: [0.55, 0.75, 0.82],
+      corridorDepth9: [0.40, 0.45, 0.55, 0.85, 0.90, 0.85, 0.55, 0.45, 0.40],
+      route: (sawBayInit || liveReturnMidRev)
+        ? { active: false, destInMinimap: true, destDistNorm: 0.22, destBearing: -0.35 }
+        : { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+    }));
+    if (r.done) break;
+    if (liveReturnMidRev && r.action.tag === "pos:courtyard_bay_offset_realign" && r.action.l2 >= 0.45 && r.action.lx >= 0.60) {
+      sawFlippedRight = true;
+    }
+  }
+  assert.equal(sawFlippedRight, true, "closed-loop Phase 1 MUST flip wrong-sign lx=-0.65 to +0.65 when live dB=-0.35 returns mid-reverse!");
+
+  // (1D) Active courtyard_bay_realign completes full 2.8s past slice durationSec (+3.5s grace)
+  const hGr = createHost({ matcher: () => 0.0 });
+  hGr.start("opt_a_toggle_shield", { durationSec: 2.5, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let graceRevTicks = 0;
+  for (let i = 0; i < 65; i++) {
+    const r = hGr.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      motion: 0.3, egoSpeed: 0.12, minimapDiff: 0.5, minimapGpsConf: 0.0,
+      upperHoodLCR: [0.50, 0.70, 0.82],
+      corridorDepth9: [0.44, 0.47, 0.56, 0.66, 0.71, 0.77, 0.82, 0.83, 0.82],
+      route: { active: false, destInMinimap: true, destDistNorm: 0.224, destBearing: -0.211 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:courtyard_bay_realign") {
+      assert.equal(r.action.lx, 0.72);
+      assert.equal(r.action.l2, 0.72);
+      graceRevTicks++;
+    }
+    if (r.done) break;
+  }
+  assert.ok(graceRevTicks >= 26, `courtyard_bay_realign starting at t=1.8s in a 2.5s slice MUST complete full 2.8s (~28 ticks) via +3.5s grace, not truncate at 0.7s! got ${graceRevTicks}`);
+});
+
+test("Pit Stop 257 (v209 #1981/#1982 — 2/2 Slot-6 Red SUV Minimap Bleed Veto & paynspray_alley_stealth_wait Cross-Slice Global Cap): (2A) own Red SUV behind bottom-left minimap vetoes standalone WANTED_RED_MINIMAP_SIG at 0★ while preserving genuine top-right stars & wantedLevel>0, (2B/2C) exact E258 c01 (on_foot) & E260 c11 (ownRedSuv spawn) emit 0 paynspray_alley_stealth_wait ticks and E258 on_foot exits cleanly, (2D) genuine 1★ alley stealth caps strictly at <=20.0s across consecutive 8s slices and cleanly resets globals on loading/menu/wanted-clear (non-zombie)!", () => {
+  // (2A) Red SUV minimap red-bleed veto in matchWantedStarCv / isWantedNow
+  const redMapOnlyMatcher = (roi, sig) => (sig && sig.id === "wanted_red_minimap_v1" ? 0.96 : 0.0);
+  const hRed = createHost({ matcher: redMapOnlyMatcher });
+  const S = hRed.sandbox.__FSM_SURVIVAL_SF__;
+  const redSuvObs = makeObs({
+    dt: 0.10, s1: "on_foot", wantedLevel: 0, isWanted: false, minimapGpsConf: 0.0,
+    traffic: { cars: [{ isOwnRedSuvRisk: true, cx: -0.67, cy: 0.55, dist: 0.08 }] },
+  });
+  for (let i = 0; i < 8; i++) {
+    assert.equal(S.isWantedNow(redSuvObs, { cv: { match: redMapOnlyMatcher }, stepCount: i + 1 }), false, "own Red SUV behind minimap MUST veto standalone WANTED_RED_MINIMAP_SIG at 0★!");
+  }
+  // Genuine top-right stars + red badge MUST STILL return true even near Red SUV!
+  const starMatcher = (roi, sig) => {
+    if (!sig) return 0.0;
+    if (sig.id === "wanted_red_minimap_v1") return 0.96;
+    if (sig.id === "police_wanted_star_topright_v1" || sig.id === "police_wanted_red_badge_v1") return 0.92;
+    return 0.0;
+  };
+  const hStar = createHost({ matcher: starMatcher });
+  const S_star = hStar.sandbox.__FSM_SURVIVAL_SF__;
+  let sawRealStar = false;
+  for (let i = 0; i < 6; i++) {
+    if (S_star.isWantedNow(redSuvObs, { cv: { match: starMatcher }, stepCount: i + 1 })) sawRealStar = true;
+  }
+  assert.equal(sawRealStar, true, "genuine top-right wanted stars MUST still trigger isWantedNow even beside own Red SUV!");
+
+  // (2B/2C) Exact E258 c01 (s1=on_foot) & E260 c11 (s1=in_vehicle, egoOwnRedSuvRisk=true, no HUD/GPS) -> 0 stealth_wait & clean exit!
+  const hE258 = createHost({ matcher: redMapOnlyMatcher });
+  hE258.start("opt_a_toggle_shield", {
+    durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: false,
+    exitOnStateChange: true, exitOnFootSec: 3.5,
+  });
+  let e258Stealth = 0;
+  let e258ExitedOnFoot = false;
+  for (let i = 0; i < 70; i++) {
+    const r = hE258.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 2.0, minimapGpsConf: 0.0,
+      route: { active: false, destInMinimap: true, destOnCooldown: false, destBearing: -1.0, destDistNorm: 0.17, personalCarVisible: true, personalCarBearing: -1.0, personalCarDistNorm: 0.15 },
+      traffic: { egoCarVisible: false, egoVehicle: { egoOwnRedSuvRisk: false }, cars: [{ isOwnRedSuvRisk: true, cx: -0.68, cy: 0.55, dist: 0.04 }] },
+    }));
+    if (r.action.tag === "pos:paynspray_alley_stealth_wait") e258Stealth++;
+    if (r.done) {
+      e258ExitedOnFoot = Boolean(r.result && /on_foot/.test(String(r.result.reason || "")));
+      break;
+    }
+  }
+  assert.equal(e258Stealth, 0, `E258 c01 Slot-6 on_foot next to Red SUV MUST emit 0 paynspray_alley_stealth_wait ticks, got ${e258Stealth}`);
+  assert.equal(e258ExitedOnFoot, true, "E258 c01 on_foot MUST exit opt_a_toggle_shield via exitOnFootSec instead of freezing!");
+
+  const hE260 = createHost({ matcher: redMapOnlyMatcher });
+  hE260.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: false });
+  let e260Stealth = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = hE260.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.1, minimapGpsConf: 0.24,
+      route: { active: true, destInMinimap: true, destOnCooldown: false, destBearing: -1.0, destDistNorm: 0.174, personalCarVisible: false },
+      traffic: { egoVehicle: { egoOwnRedSuvRisk: true }, cars: [{ isOwnRedSuvRisk: true, cx: -0.67, cy: 0.55, dist: 0.09 }] },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:paynspray_alley_stealth_wait") e260Stealth++;
+  }
+  assert.equal(e260Stealth, 0, `E260 c11 Slot-6 Red SUV spawn MUST emit 0 paynspray_alley_stealth_wait ticks, got ${e260Stealth}`);
+
+  // (2D) Cross-slice global 20.0s cap across consecutive 8.0s slices + non-zombie reset!
+  const hCap = createHost({ matcher: () => 0.0 });
+  let totalStealthSec = 0;
+  let sawBreakoutEvade = false;
+  for (let slice = 1; slice <= 4; slice++) {
+    hCap.start("opt_a_toggle_shield", {
+      durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true,
+      payNSprayMarked: true, preserveHighCenteredState: slice > 1,
+    });
+    for (let i = 0; i < 85; i++) {
+      const r = hCap.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.1, egoSpeed: 0.01, minimapDiff: 0.1,
+        minimapGpsConf: 0.50, isWanted: true, wantedLevel: 1, audio: { active: true, siren: 0.05 },
+        v3LiveOCRSample: ["當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。"],
+        route: { active: true, destInMinimap: true, destOnCooldown: false, destBearing: 0.05, destDistNorm: 0.16 },
+        upperHoodLCR: [0.75, 0.80, 0.75],
+        corridorDepth9: [0.7, 0.75, 0.8, 0.85, 0.88, 0.85, 0.8, 0.75, 0.7],
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:paynspray_alley_stealth_wait") totalStealthSec += 0.10;
+      if (r.action.tag && r.action.tag.indexOf("evade_police") >= 0) sawBreakoutEvade = true;
+      if (r.done) break;
+    }
+  }
+  assert.ok(totalStealthSec >= 19.5 && totalStealthSec <= 20.5, `cross-slice alley stealth wait MUST cap strictly at ~20.0s across 8s slices (not infinite!), got ${totalStealthSec.toFixed(1)}s`);
+  assert.equal(sawBreakoutEvade, true, "once cross-slice 20.0s cap expires, MUST break out into evade_police_sf!");
+
+  // Non-zombie reset on loading / menu / wanted clear
+  for (const resetObs of [
+    makeObs({ dt: 0.10, s1: "loading" }),
+    makeObs({ dt: 0.10, s1: "menu" }),
+    makeObs({ dt: 0.10, s1: "in_vehicle", isWanted: false, wantedLevel: 0 }),
+  ]) {
+    const hR = createHost({ matcher: () => 0.0 });
+    hR.sandbox.globalThis.__FSM_ALLEY_STEALTH_WAIT_SEC__ = 18.0;
+    hR.sandbox.globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__ = 12.0;
+    hR.start("opt_a_toggle_shield", { durationSec: 2.0, preserveHighCenteredState: true, exitOnStateChange: false });
+    hR.tick(resetObs);
+    assert.equal(hR.sandbox.globalThis.__FSM_ALLEY_STEALTH_WAIT_SEC__, 0, `s1=${resetObs.s1} must reset __FSM_ALLEY_STEALTH_WAIT_SEC__`);
+    assert.equal(hR.sandbox.globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__, 0, `s1=${resetObs.s1} must reset __FSM_ALLEY_STEALTH_COOLDOWN_SEC__`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

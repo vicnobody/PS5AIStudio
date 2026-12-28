@@ -4346,6 +4346,16 @@
     const pole9 = (!vfdH.depthInvalidOutOfFov && Array.isArray(vfdH.pole9) && vfdH.pole9.length === 9) ? vfdH.pole9 : null;
     const binVisH = vfdH.binVisible9;
     const forecourtNoDest = Boolean(o.forecourtNoDestMode === true && !hasLiveBearing);
+    const centerBayOpenD9 = Boolean(d9 && (Number(d9[4]) || 0) >= 0.60);
+    const leftStreetFarOpen = Boolean(d9 && Math.max(Number(d9[0]) || 0, Number(d9[1]) || 0, Number(d9[2]) || 0) >= 0.78);
+    const rightStreetFarOpen = Boolean(d9 && Math.max(Number(d9[6]) || 0, Number(d9[7]) || 0, Number(d9[8]) || 0) >= 0.78);
+    const forecourtStreetSuppressOppSide = Boolean(
+      forecourtNoDest &&
+      d9 &&
+      (Number(d9[4]) || 0) >= 0.65 &&
+      Math.abs(destBearing) >= 0.08 &&
+      ((destBearing < 0 && rightStreetFarOpen) || (destBearing > 0 && leftStreetFarOpen))
+    );
     let openDoorwayDepthBias = destBearing;
     if (d9) {
       const binScores = new Array(9).fill(0.0);
@@ -4353,6 +4363,13 @@
       let bestSc = -1.0;
       for (let i = 0; i < 9; i++) {
         if (binVisH && binVisH[i] === false) continue;
+        // v209 Fix 1A (E259 c07/c08 & E261 c10/c11 Barcelo PURE LUBE sunlit street-beside-bay guard):
+        // In forecourtNoDest when center bay is open (>=0.65) and last bay bearing points LEFT/RIGHT,
+        // do not let the outer sunlit street bins on the opposite side (i>=7 or i<=1) drag steering into the forklift!
+        if (forecourtStreetSuppressOppSide) {
+          if (destBearing < 0 && i >= 7) continue;
+          if (destBearing > 0 && i <= 1) continue;
+        }
         const dv = clamp(Number(d9[i]) || 0.0, 0.0, 1.0);
         const rv = r9Fore ? clamp(Number(r9Fore[i]) || 0.0, 0.0, 1.0) : 0.0;
         const pv = pole9 ? clamp(Number(pole9[i]) || 0.0, 0.0, 1.0) : 0.0;
@@ -4410,9 +4427,36 @@
     // DO NOT let the doorway wall/flag on the SAME side as `destBearing` fight/crush `lxRaw` down to `+0.14`!
     // Give `destBearing` authoritative turning steer (`|lx| >= clamp(|brg|*0.85, 0.55, 0.82)` in `sign(destBearing)`)!
     const steepBayDoorTurn = Boolean(inStage562TightBay && Math.abs(destBearing) >= 0.45);
+    // v209 Fix 1A (#1981/#1982 E261 c10 f=465..527 & E259 c07 f=4320 / c08 f=0 Barcelo PURE LUBE forklift pinch):
+    // When approaching an open bay whose doorframe/palm sits on the SAME side as `destBearing` (`|destBearing| >= 0.12`
+    // in tight bay, or `>= 0.08` in `forecourtNoDest` with open center bay `d9[4] >= 0.65`) while the OPPOSITE side
+    // is the deeper sunlit adjacent street (`wingHom[opp] >= 0.50` & `oppFar >= 0.78`), DO NOT let `lowerWingDepthLR`
+    // (`±0.16` + `applyLowerWingCornerGuard`) flip `lxRaw` to the opposite sign of `destBearing` straight into the
+    // right-lip yellow HVY forklift! Preserves Pit Stop 107 dead-ahead (`destBearing === 0.0`) IBC-tote clearance 100%!
     const wingHom = readLowerWingDepthLR(obs);
+    const bayLeftOppStreetGuard = Boolean(
+      wingHom &&
+      wingHom[0] < 0.38 &&
+      wingHom[1] >= 0.50 &&
+      centerBayOpenD9 &&
+      rightStreetFarOpen && (
+        (inStage562TightBay && destBearing <= -0.12) ||
+        (forecourtStreetSuppressOppSide && destBearing <= -0.08)
+      )
+    );
+    const bayRightOppStreetGuard = Boolean(
+      wingHom &&
+      wingHom[1] < 0.38 &&
+      wingHom[0] >= 0.50 &&
+      centerBayOpenD9 &&
+      leftStreetFarOpen && (
+        (inStage562TightBay && destBearing >= 0.12) ||
+        (forecourtStreetSuppressOppSide && destBearing >= 0.08)
+      )
+    );
+    const suppressAwayFromBayWingPush = Boolean(bayLeftOppStreetGuard || bayRightOppStreetGuard);
     if (wingHom) {
-      if (!steepBayDoorTurn) {
+      if (!steepBayDoorTurn && !suppressAwayFromBayWingPush) {
         if (wingHom[0] < 0.38 && wingHom[1] >= 0.50) {
           lxRaw = clamp(lxRaw + 0.16, -maxSteer, maxSteer);
         } else if (wingHom[1] < 0.38 && wingHom[0] >= 0.50) {
@@ -4426,6 +4470,15 @@
         } else if (destBearing < 0 && wingHom[1] < 0.38 && wingHom[0] >= 0.50) {
           lxRaw = clamp(lxRaw - 0.16, -maxSteer, maxSteer);
         }
+      }
+    }
+    if (suppressAwayFromBayWingPush && !steepBayDoorTurn) {
+      const baySignV209 = destBearing >= 0 ? 1.0 : -1.0;
+      const minBayLxV209 = inStage562TightBay
+        ? Math.min(0.18, Math.abs(destBearing) * 0.55)
+        : 0.0;
+      if ((lxRaw * baySignV209) < minBayLxV209) {
+        lxRaw = clamp(baySignV209 * minBayLxV209, -maxSteer, maxSteer);
       }
     }
     if (steepBayDoorTurn) {

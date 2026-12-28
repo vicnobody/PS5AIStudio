@@ -308,13 +308,48 @@
     );
   }
 
+  // v209 (#1981/#1982 E258 c01 46.5s & E260 c11..c12 45.7s Slot-6 Red SUV 0★ minimap red-bleed veto):
+  // Jason's own bright Red Personal SUV sitting in the bottom-left foreground (`cx < -0.25, cy > 0.25` or
+  // `egoOwnRedSuvRisk === true`) shines straight through the translucent minimap `[0.025, 0.775, 0.215, 0.925]`,
+  // scoring `WANTED_RED_MINIMAP_SIG >= 0.72` at `0★`. Veto standalone red-minimap chroma while preserving
+  // genuine top-right wanted stars (`POLICE_WANTED_STAR_TOPRIGHT_SIG && POLICE_WANTED_RED_BADGE_SIG`) & `wantedLevel > 0`!
+  function hasOwnRedSuvBehindMinimap(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const tr = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+    if (!tr) return false;
+    if (tr.egoVehicle && tr.egoVehicle.egoOwnRedSuvRisk === true) return true;
+    if (Array.isArray(tr.cars)) {
+      for (let i = 0; i < tr.cars.length; i++) {
+        const car = tr.cars[i];
+        if (!car || car.isOwnRedSuvRisk !== true) continue;
+        const cx = Number(car.cx);
+        const cy = Number(car.cy);
+        const dist = Number(car.dist);
+        if (
+          (Number.isFinite(cx) && cx < -0.25 && Number.isFinite(cy) && cy > 0.25) ||
+          (Number.isFinite(dist) && dist <= 0.25)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function matchWantedStarCv(obs, ctx) {
     if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
     const s1 = String((obs && (obs.s1 || obs.s1State)) || "");
     if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene") return 0.0;
+    const redSuvMinimapBleed = Boolean(
+      Number(obs && obs.wantedLevel) <= 0 &&
+      !hasActiveState(obs, "is_wanted") &&
+      hasOwnRedSuvBehindMinimap(obs)
+    );
     let bestWantedSc = 0.0;
     try {
-      const redMapSc = Number(ctx.cv.match(WANTED_RED_MINIMAP_SIG.roi, WANTED_RED_MINIMAP_SIG)) || 0.0;
+      const redMapSc = redSuvMinimapBleed
+        ? 0.0
+        : (Number(ctx.cv.match(WANTED_RED_MINIMAP_SIG.roi, WANTED_RED_MINIMAP_SIG)) || 0.0);
       if (redMapSc >= WANTED_RED_MINIMAP_SIG.matchThreshold) {
         bestWantedSc = redMapSc;
       } else {
@@ -4057,6 +4092,7 @@
     isWantedNow: isWantedNow,
     isWantedForMapGuard: isWantedForMapGuard,
     isOnFootPoliceStealVetoNow: isOnFootPoliceStealVetoNow,
+    hasOwnRedSuvBehindMinimap: hasOwnRedSuvBehindMinimap,
     matchWantedStarCv: matchWantedStarCv,
     matchWantedBlueMinimapCv: matchWantedBlueMinimapCv,
     matchSwimDivePromptCv: matchSwimDivePromptCv,
