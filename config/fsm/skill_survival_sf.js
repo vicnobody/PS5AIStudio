@@ -499,50 +499,26 @@
     return wantedFlashHoldSec > 0;
   }
 
-  // v195 (E226 c09 & c13@3719 -> c14 `落網` BUSTED mid-steal/lockpick):
-  // High-precision on-foot police/wanted pre-steal & mid-lockpick veto detector (0 FP on 0★ dark-minimap steals
-  // like E225 c03 where `landConf=0` alone without siren/w111/wanted!). Tracks a 6.0s flash latch across 1★
-  // crimson-red <-> royal-blue alternations (`__ONFOOT_WANTED_FLASH_SEC__`), cleared immediately on loading/menu/in_vehicle.
+  // v195 + v195b (#1671/#1672):
+  // High-precision on-foot police/wanted pre-steal & mid-lockpick veto detector:
+  // - 0 FP on 0★ night car-alarm/ambient sirens (`E225 c03` `lc=0, wALR=[0,0,0]`),
+  // - True stepDelta*dtP decay (and tSec fallback) so `__ONFOOT_WANTED_FLASH_SEC__` NEVER zombies across non-calling steps,
+  // - Explicitly cleared on loading/cutscene/menu/in_vehicle AND when `evade_police_sf` returns `wanted_cleared` / escaped!
   let onFootWantedLastStep = -1;
-  let onFootSirenLc0Sec = 0;
-  function isOnFootPoliceStealVetoNow(obs, ctx) {
+  let onFootWantedLastTSec = -1;
+  function isLiveOnFootPoliceSignalNow(obs, ctx) {
     if (!obs || typeof obs !== "object") return false;
     const s1 = String(obs.s1 || obs.s1State || "");
-    if (s1 === "loading" || s1 === "cutscene" || s1 === "menu" || s1 === "map" || s1 === "in_vehicle") {
-      globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
-      onFootSirenLc0Sec = 0;
-      return false;
-    }
-    const stepNumP = ctx ? Number(ctx.stepCount) : NaN;
-    const isNewStepP = !Number.isFinite(stepNumP) || stepNumP !== onFootWantedLastStep;
-    const dtP = safeDt(obs);
-    if (isNewStepP) {
-      if (Number.isFinite(stepNumP)) onFootWantedLastStep = stepNumP;
-      const curHold = Number(globalThis.__ONFOOT_WANTED_FLASH_SEC__) || 0;
-      if (curHold > 0) {
-        globalThis.__ONFOOT_WANTED_FLASH_SEC__ = Math.max(0, curHold - dtP);
-      }
-    }
     if (s1 !== "on_foot") return false;
-    if (isWantedNow(obs, ctx) || isWantedForMapGuard(obs, ctx)) {
-      globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
-      return true;
-    }
-    // Check explicit arrest/wanted HUD OCR (`落網` / `投降` / `通緝` / `犯罪行為遭通報`)
+    if (isWantedNow(obs, ctx) || isWantedForMapGuard(obs, ctx)) return true;
     const ocrArrP = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample : [];
     const ocrStrP = ocrArrP.join(" ") + " " + String(obs.ocrText || "") + " " + String(obs.hudText || "");
-    if (/落網|投降|通緝|犯罪行為遭通報/.test(ocrStrP)) {
-      globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
-      return true;
-    }
+    if (/落網|投降|通緝|犯罪行為遭通報/.test(ocrStrP)) return true;
     const mgP = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
     if (mgP) {
       const wAP = Number(mgP.waterAhead) || 0.0;
       const wLP = Number(mgP.waterLeft) || 0.0;
       const wRP = Number(mgP.waterRight) || 0.0;
-      const lcP = (mgP.landConf !== undefined && mgP.landConf !== null && Number.isFinite(Number(mgP.landConf)))
-        ? Number(mgP.landConf) : 1.0;
-      // 1) Solid royal-blue 1★ police siren-flash saturation on dry city street (`wA,wL,wR >= 0.90` + road present)
       let maxR9P = Number(obs.roadFrac) || 0.0;
       if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9) {
         for (let ri = 0; ri < 9; ri++) {
@@ -551,30 +527,50 @@
         }
       }
       const hasDryRoadP = Boolean(maxR9P >= 0.45 || (Number(obs.roadFrac) || 0) >= 0.15);
-      if (wAP >= 0.90 && wLP >= 0.90 && wRP >= 0.90 && hasDryRoadP) {
-        globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
-        return true;
-      }
-      // 2) Flashing minimap (`landConf === 0`) corroborated by loud police siren (`>= 0.45` instant OR `>= 0.35`
-      //    sustained `>= 0.16s`, rejecting 2-frame `0.04s` 0★ car-alarm beeps like E225 c03[3783..3784] `0.383`!)
+      // 1) Solid royal-blue 1★ police siren-flash saturation on dry city street (`wA,wL,wR >= 0.90` + road present)
+      if (wAP >= 0.90 && wLP >= 0.90 && wRP >= 0.90 && hasDryRoadP) return true;
+      // 2) Corroborated 2-sector blue siren-flash (not in water!) + loud police siren (`>= 0.45`, catches
+      //    E226 c13@1040..1055 storefront/street red<->blue fade edge with 0 FP on 0★ night car-alarm `wALR=[0,0,0]` like E225 c03!)
       const sirenP = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
-      if (lcP <= 0.01 && sirenP >= 0.45) {
-        globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
-        return true;
-      }
-      if (isNewStepP) {
-        if (lcP <= 0.01 && sirenP >= 0.35) {
-          onFootSirenLc0Sec += dtP;
-        } else {
-          onFootSirenLc0Sec = Math.max(0, onFootSirenLc0Sec - dtP * 2.0);
+      if (wAP >= 0.90 && (wLP >= 0.90 || wRP >= 0.90) && (Number(obs.waterFrac) || 0) < 0.08 && sirenP >= 0.45) return true;
+    }
+    return false;
+  }
+  function isOnFootPoliceStealVetoNow(obs, ctx) {
+    if (!obs || typeof obs !== "object") return false;
+    const s1 = String(obs.s1 || obs.s1State || "");
+    const stepNumP = ctx ? Number(ctx.stepCount) : NaN;
+    const tSecP = (obs.tSec !== undefined && obs.tSec !== null && Number.isFinite(Number(obs.tSec))) ? Number(obs.tSec) : NaN;
+    if (s1 === "loading" || s1 === "cutscene" || s1 === "menu" || s1 === "map" || s1 === "in_vehicle") {
+      globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
+      if (Number.isFinite(stepNumP)) onFootWantedLastStep = stepNumP;
+      if (Number.isFinite(tSecP)) onFootWantedLastTSec = tSecP;
+      return false;
+    }
+    const dtP = safeDt(obs);
+    const isNewStepP = !Number.isFinite(stepNumP) || stepNumP !== onFootWantedLastStep;
+    if (isNewStepP) {
+      let elapsedDecayP = dtP;
+      if (Number.isFinite(stepNumP)) {
+        if (onFootWantedLastStep >= 0 && stepNumP > onFootWantedLastStep) {
+          elapsedDecayP = Math.min(stepNumP - onFootWantedLastStep, 10000) * dtP;
         }
+        onFootWantedLastStep = stepNumP;
+      } else if (Number.isFinite(tSecP)) {
+        if (onFootWantedLastTSec >= 0 && tSecP > onFootWantedLastTSec) {
+          elapsedDecayP = Math.min(tSecP - onFootWantedLastTSec, 60.0);
+        }
+        onFootWantedLastTSec = tSecP;
       }
-      if ((onFootSirenLc0Sec + 1e-6) >= 0.16) {
-        globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
-        return true;
+      const curHold = Number(globalThis.__ONFOOT_WANTED_FLASH_SEC__) || 0;
+      if (curHold > 0) {
+        globalThis.__ONFOOT_WANTED_FLASH_SEC__ = Math.max(0, curHold - elapsedDecayP);
       }
-    } else if (isNewStepP) {
-      onFootSirenLc0Sec = 0;
+    }
+    if (s1 !== "on_foot") return false;
+    if (isLiveOnFootPoliceSignalNow(obs, ctx)) {
+      globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
+      return true;
     }
     return (Number(globalThis.__ONFOOT_WANTED_FLASH_SEC__) || 0) > 0;
   }
@@ -1077,9 +1073,12 @@
       const isKnockedDownEvNow = Boolean(
         s1 === "on_foot" && C && typeof C.detectKnockdownStandUpOcr === "function" && C.detectKnockdownStandUpOcr(obs)
       );
-      if (!isWantedNow(obs, ctx) && !isKnockedDownEvNow) {
+      const liveOnFootPoliceEvNow = Boolean(s1 === "on_foot" && isLiveOnFootPoliceSignalNow(obs, ctx));
+      if (!isWantedNow(obs, ctx) && !isKnockedDownEvNow && !liveOnFootPoliceEvNow) {
         clearSec += dt;
         if (clearSec >= p.clearHoldSec) {
+          // v195b (#1671): Explicitly clear on-foot wanted flash latch when police pursuit genuinely clears!
+          globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
           return {
             ok: true,
             reason: "wanted_cleared",
@@ -2697,6 +2696,10 @@
       elapsed += dt;
     }
 
+    const escapedSliceEnd = !isWantedNow(ctx.obs, ctx) && !isLiveOnFootPoliceSignalNow(ctx.obs, ctx);
+    if (escapedSliceEnd) {
+      globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
+    }
     return {
       ok: true,
       reason: "evade_slice_complete",

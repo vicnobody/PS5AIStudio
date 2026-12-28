@@ -466,6 +466,12 @@
     globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0;
     globalThis.__MARINA_PIER_TRAP_COUNT__ = 0;
     globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
+    globalThis.__PATIO_WALL_PIN_COUNT__ = 0;
+    globalThis.__PATIO_LOW_FLOW_SEC__ = 0;
+    globalThis.__PATIO_OPEN_STREET_SEC__ = 0;
+    globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = 0;
+    globalThis.__PATIO_ROAD_EXIT_PIVOT_SEC__ = 0;
+    globalThis.__PATIO_ROAD_EXIT_STALL_SEC__ = 0;
     globalThis.__PARK_NO_ROAD_SEC__ = 0;
     globalThis.__PARK_REAL_VEH_SEC__ = 0;
     globalThis.__PARK_REAL_ROAD_SEC__ = 0;
@@ -575,6 +581,16 @@
     let guardrailClearAsphaltSec = 0;
     let guardrailActiveRevSteer = false;
     let lastGuardrailAvoidSign = 1;
+    // v196 P1 (E227 c07@540..960 `corridor_sf_drive` driving clean 0.83mi silver SUV off Bayside concrete quay!):
+    // Confirm high-confidence quay edge (`lc>=0.75, wA>=0.60, rd<=0.15, max(wL,wR)>=0.65, rf<0.15, maxR9<0.20`,
+    // excluding 1★ solid-blue `w111` siren flash & Pay 'n' Spray bay approach!) for >= 0.14s (0 FP on SELL #5/#6
+    // & E226 all 19 clips!), then brake+reverse with inland-nose steer (`r2=0, l2=0.90`, 0 r2+l2!) followed by
+    // gentle inland pull-away once `wA < 0.45`!
+    let quayCliffConfirmSec = 0;
+    let quayCliffRevLeftSec = 0;
+    let quayCliffTurnLeftSec = 0;
+    let quayCliffInlandSign = -1;
+    let quayCliffCooldownSec = 0;
     function inspectOffRoadGuardrailState(oGr, uLGr, uRGr) {
       const r9Gr = Array.isArray(oGr && oGr.corridorRoad9) && oGr.corridorRoad9.length === 9 ? oGr.corridorRoad9 : null;
       if (!r9Gr) return { isOffRoad: false, centerRoadMax: 1.0, barrierSideSign: 1, escapeSign: -1 };
@@ -3346,6 +3362,110 @@
       }
 
       const k3EngineOff = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
+
+      // v196 P1 (E227 c07@733..960 concrete quay water-cliff brake+reverse/inland guard, K6-clean, 0 r2+l2!):
+      if (quayCliffCooldownSec > 0) {
+        quayCliffCooldownSec = Math.max(0, quayCliffCooldownSec - dt);
+      }
+      {
+        const mgQc = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+        const qcWA = mgQc ? (Number(mgQc.waterAhead) || 0.0) : 0.0;
+        const qcWL = mgQc ? (Number(mgQc.waterLeft) || 0.0) : 0.0;
+        const qcWR = mgQc ? (Number(mgQc.waterRight) || 0.0) : 0.0;
+        const qcLc = mgQc ? (Number(mgQc.landConf) || 0.0) : 0.0;
+        const qcRd = mgQc ? (Number(mgQc.roadAhead) || 0.0) : 1.0;
+        const qcSirenAll3 = qcWA >= 0.85 && qcWL >= 0.85 && qcWR >= 0.85 && (Number(obs.waterFrac) || 0) < 0.08;
+        let qcMaxR9 = Number(obs.roadFrac) || 0.0;
+        if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9) {
+          qcMaxR9 = 0.0;
+          for (let qri = 0; qri < 9; qri++) {
+            const qrv = Number(obs.corridorRoad9[qri]) || 0.0;
+            if (qrv > qcMaxR9) qcMaxR9 = qrv;
+          }
+        }
+        const qcRf = (obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac)))
+          ? Number(obs.roadFrac) : 0.0;
+        const qcNearBay = Boolean(
+          (obs.route && obs.route.destInMinimap === true) ||
+          (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.08)
+        );
+        const quayCliffActiveNow = Boolean(
+          inDrivingContext &&
+          !isRealMenuNow &&
+          obs.s1 === "in_vehicle" &&
+          !k3EngineOff &&
+          !qcNearBay &&
+          mgQc &&
+          !qcSirenAll3 &&
+          qcLc >= 0.75 &&
+          qcWA >= 0.60 &&
+          qcRd <= 0.15 &&
+          Math.max(qcWL, qcWR) >= 0.65 &&
+          qcRf < 0.15 &&
+          qcMaxR9 < 0.20
+        );
+        if (!inDrivingContext || isRealMenuNow || obs.s1 !== "in_vehicle" || k3EngineOff || qcNearBay) {
+          quayCliffConfirmSec = 0;
+          quayCliffRevLeftSec = 0;
+          quayCliffTurnLeftSec = 0;
+        } else {
+          if (quayCliffActiveNow) {
+            quayCliffConfirmSec += dt;
+            if (quayCliffRevLeftSec <= 0 && quayCliffTurnLeftSec <= 0 && quayCliffCooldownSec <= 0 && (quayCliffConfirmSec + 1e-6) >= 0.14) {
+              const qcLb = Number(mgQc.landBearing);
+              if (Number.isFinite(qcLb) && Math.abs(qcLb) >= 0.15) {
+                quayCliffInlandSign = qcLb >= 0 ? 1.0 : -1.0;
+              } else {
+                quayCliffInlandSign = qcWR >= qcWL ? -1.0 : 1.0;
+              }
+              quayCliffRevLeftSec = 1.40;
+              quayCliffTurnLeftSec = 0.70;
+              quayCliffConfirmSec = 0;
+            }
+          } else {
+            quayCliffConfirmSec = Math.max(0, quayCliffConfirmSec - dt * 2.0);
+          }
+
+          if (!activeTag && quayCliffRevLeftSec > 0) {
+            // Reverse with opposite steering lock (`-quayCliffInlandSign`) to swing car nose INLAND away from quay water!
+            act.r2 = 0.0;
+            act.l2 = 0.90;
+            act.lx = clamp(-quayCliffInlandSign * 0.78, -0.85, 0.85);
+            act.buttons = [];
+            activeTag = makeTag("quay_water_cliff_brake_rev", toggles, true);
+            emergencyShieldActive = true;
+            quayCliffRevLeftSec = Math.max(0, quayCliffRevLeftSec - dt);
+            if (qcWA < 0.25 && qcRd >= 0.35 && quayCliffRevLeftSec <= 0.75) {
+              quayCliffRevLeftSec = 0;
+            } else if (quayCliffRevLeftSec <= 0 && qcLc >= 0.60 && qcWA >= 0.55 && !qcSirenAll3) {
+              // Water still directly ahead — keep reversing rather than driving into the bay!
+              quayCliffRevLeftSec = 0.60;
+            }
+          } else if (!activeTag && quayCliffTurnLeftSec > 0) {
+            if (qcLc >= 0.60 && qcWA >= 0.45 && !qcSirenAll3) {
+              // Abort forward pull-away immediately if water re-enters nose cone
+              quayCliffRevLeftSec = 0.90;
+              act.r2 = 0.0;
+              act.l2 = 0.90;
+              act.lx = clamp(-quayCliffInlandSign * 0.78, -0.85, 0.85);
+              act.buttons = [];
+              activeTag = makeTag("quay_water_cliff_brake_rev", toggles, true);
+              emergencyShieldActive = true;
+            } else {
+              act.r2 = 0.36;
+              act.l2 = 0.0;
+              act.lx = clamp(quayCliffInlandSign * 0.85, -0.85, 0.85);
+              act.buttons = [];
+              activeTag = makeTag("quay_water_cliff_brake_rev", toggles, true);
+              emergencyShieldActive = true;
+              quayCliffTurnLeftSec = Math.max(0, quayCliffTurnLeftSec - dt);
+              if (quayCliffTurnLeftSec <= 0) {
+                quayCliffCooldownSec = 2.0;
+              }
+            }
+          }
+        }
+      }
 
       // v155-pit182 (#1242/#1243 E182 c07 89s grassy highway embankment guardrail pin cure!):
       // After >=2nd off-road guardrail reverse, drive 4.5s (`pos:guardrail_escape_detour`) along the open grass depth
@@ -6330,6 +6450,7 @@
             activeTag.indexOf("bumper_unstuck") >= 0 ||
             activeTag.indexOf("upper_hood_reverse") >= 0 ||
             activeTag.indexOf("gps_uturn_rev") >= 0 ||
+            activeTag.indexOf("quay_water_cliff_brake_rev") >= 0 ||
             activeTag.indexOf("cutscene_wake_pulse") >= 0 ||
             activeTag.indexOf("crash_cut_brake") >= 0
           );

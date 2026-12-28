@@ -26222,7 +26222,7 @@ test("Pit Stop 226 (v195-marina-pier-inland-breakout-and-wanted-steal-veto — 1
   assert.equal(exitedOnRealDryCar, true, "genuine dry street car (vf=0.15, w=0) must exit promenade escape cleanly!");
 });
 
-test("Pit Stop 226 (v195-marina-pier-inland-breakout-and-wanted-steal-veto — 2/2 On-Foot Wanted Steal/Lockpick Pre-Start Veto on E226 c09 & c13@3719): (a) `steal_car` & `qte_lockpick` abort immediately on tick 0 (`aborted_wanted_on_foot`, 0 `steal_hold_tri`/`lockpick_wait_ring` ticks!) when 1★ wanted, dry-street solid-blue siren flash (`w111`), `lc=0 && siren>=0.35`, or `落網` OCR is active, (b) `steal_and_sell_car` routes straight into `evade_police_sf` (`pos:evade_police_sprint`, 0 K6 masks!), (c) 0★ dark-minimap steal (`lc=0, siren=0, w111=0` like E225 c03) STILL runs `steal_hold_tri` cleanly!", () => {
+test("Pit Stop 226 (v195/v195b — 2/2 On-Foot Wanted Steal/Lockpick Pre-Start Veto on E226 c09 & c13@1040/3575/3719): (a) `steal_car` & `qte_lockpick` abort immediately on tick 0 (`aborted_wanted_on_foot`, 0 `steal_hold_tri`/`lockpick_wait_ring` ticks!) under 1★ wanted, dry-street solid-blue flash (`w111`), 2-sector blue+siren (`wA,wL>=0.90 && siren>=0.45`), or `落網` OCR, (b) `steal_and_sell_car` routes straight into `evade_police_sf` (`pos:evade_police_sprint`, 0 K6 masks!), (c) 0★ night car-alarm (`lc=0, wALR=[0,0,0], siren=0.75` like E225 c03@3456/4144) STILL runs `steal_hold_tri` cleanly!", () => {
   // (a1) steal_car aborts on tick 0 under 1★ dry-street blue siren flash (`w111` + roadFrac=0.35)
   const hSt = createHost({ matcher: () => 0.0 });
   hSt.start("steal_car", { skipWake: true, assumeAtDoor: true });
@@ -26233,16 +26233,24 @@ test("Pit Stop 226 (v195-marina-pier-inland-breakout-and-wanted-steal-veto — 2
   assert.equal(rSt.done, true, "steal_car MUST abort on tick 0 under 1★ solid-blue siren flash!");
   assert.equal(rSt.result.reason, "aborted_wanted_on_foot");
 
-  // (a2) qte_lockpick (door lockpick) aborts on tick 0 under `lc=0 && siren=0.45` OR `落網` OCR
+  // (a2) qte_lockpick (door lockpick) aborts on tick 0 under 2-sector blue+siren (`E226 c13@1040`) AND `落網` OCR (`E226 c09@12`)
   const hLp = createHost({ matcher: () => 0.90 });
   hLp.start("qte_lockpick", { isIgnitionAttempt: false, timeoutSec: 8.0 });
   const rLp = hLp.tick(makeObs({
-    dt: 0.10, s1: "on_foot", vehFrac: 0.25,
-    audio: { active: true, siren: 0.45 },
-    minimapGeo: { waterAhead: 0, waterLeft: 0, waterRight: 0, roadAhead: 0, landBearing: 0, landConf: 0.0 },
+    dt: 0.10, s1: "on_foot", vehFrac: 0.25, roadFrac: 0.35,
+    audio: { active: true, siren: 0.55 },
+    minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 0.0, roadAhead: 0.5, landBearing: 0, landConf: 0.33 },
   }));
-  assert.equal(rLp.done, true, "on-foot door qte_lockpick MUST abort on tick 0 when lc=0 && siren>=0.35!");
+  assert.equal(rLp.done, true, "on-foot door qte_lockpick MUST abort on tick 0 under 2-sector blue+siren!");
   assert.equal(rLp.result.reason, "aborted_wanted_on_foot");
+
+  const hLpOcr = createHost({ matcher: () => 0.90 });
+  hLpOcr.start("qte_lockpick", { isIgnitionAttempt: false, timeoutSec: 8.0 });
+  const rLpOcr = hLpOcr.tick(makeObs({
+    dt: 0.10, s1: "on_foot", vehFrac: 0.25, v3LiveOCRSample: ["落網"],
+  }));
+  assert.equal(rLpOcr.done, true, "on-foot door qte_lockpick MUST abort on tick 0 on `落網` OCR!");
+  assert.equal(rLpOcr.result.reason, "aborted_wanted_on_foot");
 
   // (b) steal_and_sell_car with 1★ wanted at car door (`assumeAtDoor: true`) skips steal_car and runs evade_police_sprint!
   const hMis = createHost({ matcher: () => 0.0 });
@@ -26265,21 +26273,208 @@ test("Pit Stop 226 (v195-marina-pier-inland-breakout-and-wanted-steal-veto — 2
   assert.equal(sawStealTri, 0, `1★ wanted on foot MUST emit 0 steal_hold_tri/lockpick ticks, got ${sawStealTri}`);
   assert.ok(sawEvadeSprint >= 5, `1★ wanted on foot MUST immediately sprint via pos:evade_police_sprint, got ${sawEvadeSprint}`);
 
-  // (c) Negative control (E225 c03): 0★ dark-minimap steal (`lc=0, siren=0, w111=0`) MUST STILL run `steal_hold_tri`!
+  // (c) Negative control (E225 c03@3456/4144): 0★ night car-alarm (`lc=0, wALR=[0,0,0], siren=0.75`) MUST STILL run `steal_hold_tri`!
   const hZero = createHost({ matcher: () => 0.0 });
   hZero.start("steal_car", { skipWake: true, assumeAtDoor: true, holdTriSec: 0.4, holdSettleSec: 0.2 });
   let sawTriZero = 0;
   for (let i = 0; i < 8; i++) {
     const r = hZero.tick(makeObs({
       dt: 0.10, s1: "on_foot", vehFrac: 0.28, roadFrac: 0.35,
-      audio: { active: true, siren: 0.0 },
+      audio: { active: true, siren: 0.75 },
       minimapGeo: { waterAhead: 0, waterLeft: 0, waterRight: 0, roadAhead: 0, landBearing: 0, landConf: 0.0 },
     }));
     if (r.done) break;
     assert.equal(r.flags.lastMaskedInputs.length, 0);
     if (r.action.tag === "steal_hold_tri") sawTriZero++;
   }
-  assert.ok(sawTriZero >= 3, `0★ dark-minimap steal (E225 c03: lc=0, siren=0, w111=0) MUST NOT be false-vetoed, got ${sawTriZero}`);
+  assert.ok(sawTriZero >= 3, `0★ night car-alarm (E225 c03: lc=0, siren=0.75, wALR=[0,0,0]) MUST NOT be false-vetoed, got ${sawTriZero}`);
+});
+
+// ---------------------------------------------------------------------------
+// Pit Stop 227 (v195b + v196 — #1671/#1672/#1673 E227):
+//   #552 v195b Non-Zombie `__ONFOOT_WANTED_FLASH_SEC__` Step-Jump Decay & `evade_police_sf` `wanted_cleared` Reset
+//   #553 v196 P0 `lock_vault_railing_cross` `minimapGeo` Seawall Water-Cliff Guard (E227 c13@420..506)
+//   #554 v196 P1 `corridor_sf_drive` Concrete Quay Water-Cliff Brake+Reverse/Inland Guard (E227 c07@733..960)
+//   #555 v196 P2 `白狗巴士` Commercial Bus Rejection (E227 c02) & Bayside Cafe Patio Exit (E227 c16)
+// ---------------------------------------------------------------------------
+test("Pit Stop 227 (v195b — 1/4 Non-Zombie `__ONFOOT_WANTED_FLASH_SEC__` Step-Jump Decay & `evade_police_sf` Reset, #1671): (a) trigger veto at step 1 -> jump ctx.stepCount by +400 (+8s) on clean 0★ without intermediate calls -> flashSec decays straight to 0 & veto=false, (b) `steal_and_sell_car` (`assumeAtDoor: true`) escapes brief `w111` flash via `evade_police_sf`, clears latch on `wanted_cleared`, and steals the next 0★ car cleanly without infinite looping!", () => {
+  // (a) Direct step-jump decay test
+  const h = createHost({ matcher: () => 0.0 });
+  const S = h.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  const ctxMock = { stepCount: 1 };
+  const v1 = S.isOnFootPoliceStealVetoNow(makeObs({
+    dt: 0.02, s1: "on_foot", roadFrac: 0.40,
+    minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.5, landBearing: 0, landConf: 0.96 },
+  }), ctxMock);
+  assert.equal(v1, true, "step 1 w111 must trigger veto=true");
+  assert.equal(Number(h.sandbox.globalThis.__ONFOOT_WANTED_FLASH_SEC__), 6.0);
+  // Jump +400 steps (+8.0s) with zero intermediate calls on clean 0★
+  ctxMock.stepCount = 401;
+  const v2 = S.isOnFootPoliceStealVetoNow(makeObs({
+    dt: 0.02, s1: "on_foot", roadFrac: 0.40,
+    minimapGeo: { waterAhead: 0, waterLeft: 0, waterRight: 0, roadAhead: 0.7, landBearing: 0, landConf: 0.96 },
+  }), ctxMock);
+  assert.equal(v2, false, "+400 steps (+8s) on clean 0★ MUST decay latch to 0 and return veto=false!");
+  assert.equal(Number(h.sandbox.globalThis.__ONFOOT_WANTED_FLASH_SEC__), 0, "flashSec MUST be exact 0 after +8s step jump!");
+
+  // (b) End-to-end steal_and_sell_car recovery: w111 flash for 0.4s -> evade_police_sf clears on 0★ -> steals next 0★ car!
+  const hEnd = createHost({ matcher: () => 0.0 });
+  hEnd.start("steal_and_sell_car", { maxCycles: 1, assumeAtDoor: true, skipPayNSprayWaypoint: true, disableSurvivalReflex: true });
+  let sawEvade = 0, sawNextStealTri = 0;
+  for (let i = 0; i < 80; i++) {
+    const isFlash = i < 4;
+    const r = hEnd.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.25, roadFrac: 0.40,
+      upperHoodLCR: [0.75, 0.75, 0.75],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.75, 0.8, 0.75, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      minimapGeo: isFlash
+        ? { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.5, landBearing: 0, landConf: 0.96 }
+        : { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.7, landBearing: 0, landConf: 0.96 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:evade_police_sprint") sawEvade++;
+    if (i >= 10 && r.action.tag === "steal_hold_tri") { sawNextStealTri++; break; }
+  }
+  assert.ok(sawEvade >= 5, `must run evade_police_sprint during/after flash, got ${sawEvade}`);
+  assert.ok(sawNextStealTri >= 1, `after evade_police_sf wanted_cleared, MUST steal next 0★ car cleanly (no zombie loop!), got ${sawNextStealTri}`);
+});
+
+test("Pit Stop 227 (v196 P0 — 2/4 `lock_vault_railing_cross` `minimapGeo` Seawall Water-Cliff Guard on E227 c13@420..506): (a) concrete quay seawall (`lc=0.96, wA=0.77, wR=0.90, rd=0.23, rf=0.68`) emits ZERO `lock_vault_railing_cross` ticks and backs inland away from `wR=0.90` via `pos:railing_uturn_escape` (0 K6 masks), (b) dry downtown street low railing (`wALR=[0,0,0], lc=0.95`) STILL vaults cleanly via `pos:lock_vault_railing_cross`!", () => {
+  // (a) Concrete quay seawall (`E227 c13@390..420`: `wA=0.30, wR=0.50, lc=0.96, rf=0.68`, below hard cliff threshold
+  //     so `acquire_target` walks into the seawall railing and hits `waterfrontDropAcq` -> MUST emit 0 vaults and
+  //     immediately fire `pos:railing_uturn_escape` turning INLAND `rx < 0` away from `wR=0.50`!)
+  const hQuay = createHost({ matcher: () => 0.0 });
+  hQuay.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let quayVaultTicks = 0, quayBackoutTicks = 0, inlandTurnTicks = 0;
+  for (let i = 0; i < 80; i++) {
+    const r = hQuay.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.4, minimapDiff: 0.3, rawFrameDiff: 0.40, vehFrac: 0.01, roadFrac: 0.68,
+      nearestVeh: null, traffic: { egoCarVisible: false, cars: [], parkedCarTarget: { present: false } },
+      upperHoodLCR: [0.45, 0.26, 0.45],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.3, 0.26, 0.3, 0.5, 0.5, 0.5],
+      corridorRoad9: [0.6, 0.6, 0.6, 0.65, 0.65, 0.65, 0.6, 0.6, 0.6],
+      minimapGeo: { waterAhead: 0.28, waterLeft: 0.0, waterRight: 0.50, roadAhead: 0.23, landBearing: -0.95, landConf: 0.96 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:lock_vault_railing_cross" || r.action.tag === "pos:lock_vault_railing_step") quayVaultTicks++;
+    if (r.action.tag === "pos:railing_uturn_escape") {
+      quayBackoutTicks++;
+      if (r.action.rx < 0 && r.action.lx < 0) inlandTurnTicks++;
+    }
+  }
+  assert.equal(quayVaultTicks, 0, `concrete quay seawall (wA=0.30, wR=0.50) MUST emit 0 vault ticks, got ${quayVaultTicks}`);
+  assert.ok(quayBackoutTicks >= 5 && inlandTurnTicks >= 5, `concrete quay seawall must escape INLAND (rx<0, lx<0 away from wR=0.50) via pos:railing_uturn_escape, got back=${quayBackoutTicks}, inland=${inlandTurnTicks}`);
+
+  // (b) Dry downtown street railing (`wALR=[0,0,0]`) still vaults cleanly
+  const hDry = createHost({ matcher: () => 0.0 });
+  hDry.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let dryVaultTicks = 0;
+  for (let i = 0; i < 65; i++) {
+    const r = hDry.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.4, minimapDiff: 0.3, vehFrac: 0.01, roadFrac: 0.55,
+      rawFrameDiff: 0.40,
+      upperHoodLCR: [0.55, 0.26, 0.55],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.45, 0.26, 0.45, 0.5, 0.5, 0.5],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.6, 0.6, 0.6, 0.5, 0.5, 0.5],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.90, landBearing: 0.0, landConf: 0.95 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:lock_vault_railing_cross") { dryVaultTicks++; break; }
+  }
+  assert.ok(dryVaultTicks >= 1, `dry street railing (wALR=[0,0,0]) MUST still vault via lock_vault_railing_cross, got ${dryVaultTicks}`);
+});
+
+test("Pit Stop 227 (v196 P1 — 3/4 `corridor_sf_drive` Concrete Quay Water-Cliff Brake+Reverse/Inland Guard on E227 c07@733..960): (a) concrete quay cliff (`lc=0.96, wA=0.97, wR=1.00, rd=0.03, lb=-1.00, rf=0.03, maxR9=0.05`) fires K6-clean `pos:quay_water_cliff_brake_rev` (`r2=0, l2>=0.85, lx>0` swinging nose left toward land, 0 `r2+l2`), then pulls away inland (`r2>0, l2=0, lx<0`) once `wA<0.25`, (b) SELL #6 waterfront bridge asphalt (`rf=0.35, maxR9=0.60`), Pay 'n' Spray bay approach (`destInMinimap:true`), and 1★ solid-blue flash (`w111`) emit ZERO `pos:quay_water_cliff_brake_rev`!", () => {
+  // (a) E227 c07 concrete quay cliff -> brake+reverse -> inland pull-away
+  const hQ = createHost({ matcher: () => 0.0 });
+  hQ.start("opt_a_toggle_shield", { durationSec: 6.0, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let revTicks = 0, pullAwayTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    const cleared = i >= 18;
+    const r = hQ.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.5, egoSpeed: 0.28,
+      roadFrac: cleared ? 0.30 : 0.03,
+      corridorRoad9: cleared ? [0.4, 0.4, 0.5, 0.5, 0.5, 0.5, 0.4, 0.4, 0.4] : [0, 0, 0, 0, 0.05, 0, 0, 0, 0],
+      minimapGeo: cleared
+        ? { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.10, roadAhead: 0.85, landBearing: -1.0, landConf: 0.90 }
+        : { waterAhead: 0.97, waterLeft: 0.08, waterRight: 1.00, roadAhead: 0.03, landBearing: -1.0, landConf: 0.96 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0), "strict 0 r2+l2 violation!");
+    if (r.action.tag === "pos:quay_water_cliff_brake_rev") {
+      if (r.action.l2 >= 0.85 && r.action.r2 === 0 && r.action.lx > 0.5) revTicks++;
+      if (r.action.r2 > 0 && r.action.l2 === 0 && r.action.lx < -0.5) pullAwayTicks++;
+    }
+  }
+  assert.ok(revTicks >= 10, `quay cliff MUST reverse with r2=0, l2>=0.85, lx>0 (nose left toward lb=-1), got ${revTicks}`);
+  assert.ok(pullAwayTicks >= 3, `after water clears, MUST pull away inland (r2>0, l2=0, lx<0), got ${pullAwayTicks}`);
+
+  // (b) Negative controls: SELL #6 bridge asphalt, Pay 'n' Spray bay, and 1★ w111 siren flash -> 0 quay_water_cliff_brake_rev!
+  for (const [lbl, extraObs] of [
+    ["SELL6_bridge", { roadFrac: 0.35, corridorRoad9: [0.4, 0.5, 0.6, 0.6, 0.6, 0.5, 0.4, 0.3, 0.2], minimapGeo: { waterAhead: 0.95, waterLeft: 0.0, waterRight: 0.88, roadAhead: 0.0, landBearing: -0.95, landConf: 0.82 } }],
+    ["PayNSpray_bay", { roadFrac: 0.05, corridorRoad9: [0,0,0,0,0,0,0,0,0], route: { destInMinimap: true }, minimapGeo: { waterAhead: 0.95, waterLeft: 0.0, waterRight: 0.90, roadAhead: 0.0, landBearing: -1.0, landConf: 0.90 } }],
+    ["Police_w111", { roadFrac: 0.05, waterFrac: 0.0, corridorRoad9: [0,0,0,0,0,0,0,0,0], minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.95 } }],
+  ]) {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    hNeg.start("opt_a_toggle_shield", { durationSec: 2.0, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+    let fpTicks = 0;
+    for (let i = 0; i < 15; i++) {
+      const r = hNeg.tick(makeObs(Object.assign({ dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.5, egoSpeed: 0.25 }, extraObs)));
+      if (r.done) break;
+      if (r.action.tag === "pos:quay_water_cliff_brake_rev") fpTicks++;
+    }
+    assert.equal(fpTicks, 0, `${lbl} MUST emit 0 quay_water_cliff_brake_rev ticks, got ${fpTicks}`);
+  }
+});
+
+test("Pit Stop 227 (v196 P2 — 4/4 `白狗巴士` Commercial Bus Rejection on E227 c02 & Bayside Cafe Patio Exit on E227 c16): (a) `inspectEgoVehicleClass` & `inspectPayNSprayMapCardOcr` reject `對座弗勒白狗巴士沒有興趣` / `威弗勒 白狗巴士` even at night (`egoTopY=0.542`) while preserving sellable `菲斯特 怒吼者`, (b) repeated Bayside cafe patio pins (`roadFrac=0.02, vf=0.02, flow=0.005, rd=1.00`) escalate into sustained K6-clean `pos:patio_enclosure_road_exit` and exit cleanly on real street asphalt!", () => {
+  // (a) Bus OCR rejection
+  const hBus = createHost({ matcher: () => 0.0 });
+  const C = hBus.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  const clsBus = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["威弗勒 白狗巴士"],
+    traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.542 } },
+  });
+  assert.equal(clsBus.unsellableCommercial, true, "威弗勒 白狗巴士 must be unconditionally rejected even at night!");
+  const mcBus = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "對座弗勒白狗巴士沒有興趣"],
+  });
+  assert.equal(mcBus.heavyUnsellableCard, true, "Map Card `對座弗勒白狗巴士沒有興趣` must classify as heavyUnsellableCard!");
+  const clsSedan = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["菲斯特 怒吼者"],
+    traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.542 } },
+  });
+  assert.equal(clsSedan.unsellableCommercial, false, "sellable sedan `菲斯特 怒吼者` must NOT be false-rejected!");
+
+  // (b) Bayside cafe patio pin -> pos:patio_enclosure_road_exit -> exits cleanly on open street!
+  const hPat = createHost({ matcher: () => 0.0 });
+  hPat.sandbox.globalThis.__PATIO_WALL_PIN_COUNT__ = 3;
+  hPat.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let patioTicks = 0, exitedOnStreet = false;
+  for (let i = 0; i < 55; i++) {
+    const outOnStreet = i >= 35;
+    const r = hPat.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: outOnStreet ? 3.0 : 0.4,
+      roadFrac: outOnStreet ? 0.35 : 0.02,
+      vehFrac: outOnStreet ? 0.08 : 0.03,
+      flowMagMean: outOnStreet ? 0.035 : 0.005,
+      upperHoodLCR: [0.65, 0.65, 0.65],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.65, 0.7, 0.65, 0.6, 0.6, 0.6],
+      corridorRoad9: outOnStreet ? [0.5, 0.5, 0.6, 0.6, 0.6, 0.6, 0.5, 0.5, 0.5] : [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 1.0, landBearing: 0.0, landConf: 0.92 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (!outOnStreet && r.action.tag === "pos:patio_enclosure_road_exit") patioTicks++;
+    if (outOnStreet && i >= 45 && r.action.tag !== "pos:patio_enclosure_road_exit") exitedOnStreet = true;
+  }
+  assert.ok(patioTicks >= 25, `cafe patio pin must fire sustained pos:patio_enclosure_road_exit, got ${patioTicks}`);
+  assert.equal(exitedOnStreet, true, "reaching open street asphalt (rf=0.35, flow=0.035) must exit patio escape cleanly!");
 });
 
 let passed = 0;

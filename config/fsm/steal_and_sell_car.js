@@ -4450,9 +4450,23 @@
                         fwSc += stepDt(ctx.obs);
                       }
                     }
+                    const sirenAll3V = Boolean(
+                      mgTri2 &&
+                      (Number(mgTri2.waterAhead) || 0) >= 0.85 &&
+                      (Number(mgTri2.waterLeft) || 0) >= 0.85 &&
+                      (Number(mgTri2.waterRight) || 0) >= 0.85 &&
+                      (Number(obsV.waterFrac) || 0) < 0.08
+                    );
+                    const mgWaterCliffVaultVeto = Boolean(
+                      mgTri2 &&
+                      !sirenAll3V &&
+                      (Number(mgTri2.landConf) || 0) >= 0.25 &&
+                      ((Number(mgTri2.waterAhead) || 0) >= 0.25 || (Number(mgTri2.waterLeft) || 0) >= 0.45 || (Number(mgTri2.waterRight) || 0) >= 0.45)
+                    );
                     const canDryStreetVault = Boolean(
                       railingUturnCount >= 2 &&
                       !inWaterV &&
+                      !mgWaterCliffVaultVeto &&
                       maxRoad9V >= 0.15 &&
                       (Number(obsV.vehFrac) || 0) >= 0.04
                     );

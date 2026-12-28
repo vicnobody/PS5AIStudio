@@ -2601,6 +2601,148 @@
           globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = 0.0;
         }
       }
+      // v196 P0 (E227 c13@420..506 `lock_vault_railing_cross` over Bayside concrete quay seawall!):
+      // NEVER vault forward (`cross, ly=-0.95`) when `obs.minimapGeo` proves water straight ahead or beside
+      // (`landConf >= 0.25 && (waterAhead >= 0.25 || waterLeft >= 0.45 || waterRight >= 0.45)`), while staying
+      // immune to 1★ solid-blue siren flash saturation (`wA,wL,wR >= 0.85 && waterFrac < 0.08`)!
+      function isMinimapWaterfrontVaultCliff(oVf) {
+        if (!oVf || typeof oVf !== "object") return false;
+        const mgVf = (oVf.minimapGeo && typeof oVf.minimapGeo === "object") ? oVf.minimapGeo : null;
+        if (!mgVf) return false;
+        const lcVf = Number(mgVf.landConf) || 0.0;
+        if (lcVf < 0.25) return false;
+        const wAVf = Number(mgVf.waterAhead) || 0.0;
+        const wLVf = Number(mgVf.waterLeft) || 0.0;
+        const wRVf = Number(mgVf.waterRight) || 0.0;
+        const sirenAll3Vf = wAVf >= 0.85 && wLVf >= 0.85 && wRVf >= 0.85 && (Number(oVf.waterFrac) || 0) < 0.08;
+        if (sirenAll3Vf) return false;
+        return Boolean(wAVf >= 0.25 || wLVf >= 0.45 || wRVf >= 0.45);
+      }
+      function pickWaterfrontBackoutSign(oVf, fallbackSign) {
+        const mgVf = (oVf && oVf.minimapGeo && typeof oVf.minimapGeo === "object") ? oVf.minimapGeo : null;
+        if (mgVf && (Number(mgVf.landConf) || 0) >= 0.25) {
+          const wLVf = Number(mgVf.waterLeft) || 0.0;
+          const wRVf = Number(mgVf.waterRight) || 0.0;
+          if (Math.abs(wRVf - wLVf) >= 0.15) return wRVf > wLVf ? -1.0 : 1.0;
+          const lbVf = Number(mgVf.landBearing);
+          if (Number.isFinite(lbVf) && Math.abs(lbVf) >= 0.15) return lbVf >= 0 ? 1.0 : -1.0;
+        }
+        return fallbackSign;
+      }
+
+      // v196 P2b (E227 c16 Bayside outdoor cafe patio glass-door/table pin breakout!):
+      // Inside outdoor cafe patios (`roadFrac < 0.06 && vehFrac < 0.04 && flowMagMean < 0.018` sustained >= 15s,
+      // OR >= 3 repeated `garage_wall_pin_uturn` triggers while `roadFrac < 0.10`), street traffic outside the patio
+      // keeps `minimapGeo.roadAhead = 1.00`, causing short 2s wall-pin turns to immediately re-lock on passing cars
+      // through glass/railings! Escalate to a sustained 10.0s K6-clean water-cliff-guarded `pos:patio_enclosure_road_exit`
+      // that ignores `vehFrac < 0.16` cars behind glass and follows open depth corridors out to real street asphalt!
+      if (isOnFootOrFakeTealWallObs(obs) && !sirenFlashPierVetoNow && !marinaPierActive && !(Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0) && !(Number(globalThis.__PARK_ROAD_EXIT_LEFT_SEC__) > 0)) {
+        const ptRf = (obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac))) ? Number(obs.roadFrac) : 1.0;
+        const ptVf = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac))) ? Number(obs.vehFrac) : 0.0;
+        const ptHasFl = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const ptFl = ptHasFl ? Number(obs.flowMagMean) : 99.0;
+        const ptQte = Number(obs.qteCls) || 0;
+        let ptLowFl = Number(globalThis.__PATIO_LOW_FLOW_SEC__) || 0.0;
+        let ptOpenSt = Number(globalThis.__PATIO_OPEN_STREET_SEC__) || 0.0;
+        let ptPins = Number(globalThis.__PATIO_WALL_PIN_COUNT__) || 0;
+        let ptEscLeft = Number(globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) || 0.0;
+
+        if (ptQte === 1 && ptVf >= 0.12) {
+          ptLowFl = 0.0; ptPins = 0; ptEscLeft = 0.0; ptOpenSt = 0.0;
+        } else if (ptRf >= 0.25 && (!ptHasFl || ptFl >= 0.025)) {
+          ptOpenSt += dtProbe;
+          if (ptEscLeft > 0.0 && ptOpenSt >= 1.0) {
+            ptEscLeft = 0.0; ptLowFl = 0.0; ptPins = 0;
+          } else if (ptOpenSt >= 2.5) {
+            ptLowFl = 0.0; ptPins = 0;
+          }
+        } else {
+          ptOpenSt = Math.max(0.0, ptOpenSt - dtProbe * 1.5);
+          if (ptEscLeft <= 0.0) {
+            if (ptRf < 0.12 && ptVf < 0.06 && ptHasFl && ptFl < 0.016) {
+              ptLowFl += dtProbe;
+            } else if (ptHasFl && ptFl >= 0.025 && ptRf >= 0.20) {
+              ptLowFl = Math.max(0.0, ptLowFl - dtProbe * 1.5);
+            }
+          }
+        }
+        if (ptEscLeft <= 0.0 && ((ptLowFl + 1e-6) >= 9.0 || (ptPins >= 1 && (ptLowFl + 1e-6) >= 5.5) || (ptPins >= 2 && ptRf < 0.15 && ptVf < 0.10))) {
+          ptEscLeft = 10.0;
+          ptLowFl = 0.0;
+          ptPins = 0;
+          const ptPh = Number(globalThis.__PATIO_ROAD_EXIT_PHASE__) || 0;
+          globalThis.__PATIO_ROAD_EXIT_PHASE__ = (ptPh + 1) % 2;
+          globalThis.__PATIO_ROAD_EXIT_SIGN__ = (ptPh % 2 === 0) ? 1.0 : -1.0;
+          globalThis.__PATIO_ROAD_EXIT_PIVOT_SEC__ = 1.2;
+          globalThis.__PATIO_ROAD_EXIT_STALL_SEC__ = 0.0;
+        }
+        globalThis.__PATIO_LOW_FLOW_SEC__ = ptLowFl;
+        globalThis.__PATIO_OPEN_STREET_SEC__ = ptOpenSt;
+        globalThis.__PATIO_WALL_PIN_COUNT__ = ptPins;
+        globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = ptEscLeft;
+
+        if (ptEscLeft > 0.0) {
+          let ptPivot = Number(globalThis.__PATIO_ROAD_EXIT_PIVOT_SEC__) || 0.0;
+          let ptStall = Number(globalThis.__PATIO_ROAD_EXIT_STALL_SEC__) || 0.0;
+          const ptSign = Number(globalThis.__PATIO_ROAD_EXIT_SIGN__) || 1.0;
+          const C_ptGeo = globalThis.__FSM_DRIVING_CORE__;
+          const geoPt = (C_ptGeo && typeof C_ptGeo.readMinimapGeoShield === "function") ? C_ptGeo.readMinimapGeoShield(obs) : null;
+          let ptLx, ptLy, ptRx;
+          let ptBtns = [];
+          const uCPt = Number(corridor.hood[1]) || 0.0;
+          if (geoPt && (geoPt.cliffActive || geoPt.waterAhead >= 0.35)) {
+            ptLx = round4(geoPt.cliffLx);
+            ptLy = round4(Math.max(0.0, geoPt.cliffLy));
+            ptRx = round4(geoPt.cliffRx);
+          } else if (ptPivot > 0.0) {
+            ptLx = round4(0.85 * ptSign);
+            ptLy = 0.65;
+            ptRx = round4(0.45 * ptSign);
+            ptPivot = Math.max(0.0, ptPivot - dtProbe);
+          } else {
+            if (ptHasFl && ptFl < 0.014) ptStall += dtProbe;
+            else ptStall = Math.max(0.0, ptStall - dtProbe * 2.0);
+            if (uCPt < 0.34 || ptStall >= 1.4) {
+              if (ptStall >= 1.4) {
+                ptStall = 0.0;
+                ptPivot = 0.85;
+              }
+              const leftDPt = ((Number(corridor.D[0]) || 0.5) + (Number(corridor.D[1]) || 0.5) + (Number(corridor.D[2]) || 0.5)) / 3.0;
+              const rightDPt = ((Number(corridor.D[6]) || 0.5) + (Number(corridor.D[7]) || 0.5) + (Number(corridor.D[8]) || 0.5)) / 3.0;
+              const turnPt = Math.abs(rightDPt - leftDPt) >= 0.08 ? (rightDPt >= leftDPt ? 1.0 : -1.0) : ptSign;
+              ptLx = round4(0.82 * turnPt);
+              ptLy = 0.35;
+              ptRx = round4(0.44 * turnPt);
+            } else {
+              let bestPtIdx = 4, bestPtSc = -1.0;
+              for (let di = 0; di < 9; di++) {
+                const scPt = (Number(corridor.D[di]) || 0.5) + 0.9 * (Number(corridor.R[di]) || 0.0);
+                if (scPt > bestPtSc) { bestPtSc = scPt; bestPtIdx = di; }
+              }
+              const xPt = CORRIDOR_X[bestPtIdx];
+              ptLx = round4(clamp(xPt * 0.78, -0.82, 0.82));
+              ptLy = -1.0;
+              ptRx = round4(clamp(xPt * 0.38, -0.42, 0.42));
+              ptBtns = ((ptEscLeft % 0.36) < 0.18) ? ["cross"] : [];
+            }
+          }
+          ptEscLeft = Math.max(0.0, ptEscLeft - dtProbe);
+          globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = ptEscLeft;
+          globalThis.__PATIO_ROAD_EXIT_PIVOT_SEC__ = ptPivot;
+          globalThis.__PATIO_ROAD_EXIT_STALL_SEC__ = ptStall;
+          track.locked = false;
+          track.dipStreak = 0;
+          phase = "acquire_target";
+          yield {
+            lx: ptLx, ly: ptLy, rx: ptRx, ry: 0, r2: 0, l2: 0,
+            buttons: ptBtns, stage: "on_foot", tag: "pos:patio_enclosure_road_exit",
+          };
+          const ptDt = stepDt(ctx.obs);
+          totalElapsed += ptDt;
+          continue;
+        }
+      }
+
       function checkSirenImmuneGlassWallPin(curO, pushedLy, dtPin) {
         if (!curO || !isOnFootOrFakeTealWallObs(curO)) {
           sirenImmuneWallPinSec = 0.0;
@@ -2664,6 +2806,8 @@
         // aligns straight ahead so Jason sprints directly out the 90° hallway exit instead of spinning past it!
         const pivotMaxSecS = (flatWallPinCycleIdx % 3 === 0) ? 1.1 : 0.65;
         flatWallPinCycleIdx++;
+        const curPatioPinsS = (Number(globalThis.__PATIO_WALL_PIN_COUNT__) || 0) + 1;
+        globalThis.__PATIO_WALL_PIN_COUNT__ = curPatioPinsS;
         let pivotDoneS = false;
         let gwtS = 0.0;
         while (gwtS < 4.6 && totalElapsed < o.timeoutSec && isOnFootOrFakeTealWallObs(ctx.obs)) {
@@ -2675,9 +2819,10 @@
             const c3AvgGwS = ((Number(cGwS.D[3]) || 0) + (Number(cGwS.D[4]) || 0) + (Number(cGwS.D[5]) || 0)) / 3.0;
             const c3RoadGwS = Math.max(Number(cGwS.R[3]) || 0, Number(cGwS.R[4]) || 0, Number(cGwS.R[5]) || 0);
             const uCGwS = Number(cGwS.hood[1]) || 0.0;
+            const visRoadOkGwS = curPatioPinsS < 2 || c3RoadGwS >= 0.15 || (Number(ctx.obs && ctx.obs.roadFrac) || 0) >= 0.15;
             const openHallwayGwS = Boolean(
               (c3MinGwS >= 0.55 && c3AvgGwS >= 0.65 && uCGwS >= 0.55) ||
-              (geoGwS && geoGwS.roadAhead >= 0.15 && geoGwS.waterAhead < 0.20 && uCGwS >= 0.45) ||
+              (visRoadOkGwS && geoGwS && geoGwS.roadAhead >= 0.15 && geoGwS.waterAhead < 0.20 && uCGwS >= 0.45) ||
               (c3RoadGwS >= 0.30 && uCGwS >= 0.45)
             );
             if (openHallwayGwS || (gwtS + 1e-6) >= pivotMaxSecS) {
@@ -3104,6 +3249,7 @@
             flatWallTurnSign = -flatWallTurnSign;
             const pivotMaxSec = (flatWallPinCycleIdx % 3 === 0) ? 1.1 : 0.65;
             flatWallPinCycleIdx++;
+            globalThis.__PATIO_WALL_PIN_COUNT__ = (Number(globalThis.__PATIO_WALL_PIN_COUNT__) || 0) + 1;
             let pivotDone = false;
             let gwt = 0.0;
             while (gwt < 2.2 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
@@ -3203,7 +3349,7 @@
                     if (rv > maxRAcq) maxRAcq = rv;
                   }
                 }
-                const waterfrontDropAcq = (ctx.obs && ctx.obs.s1 === "in_water") || (Boolean(r9Acq) && maxRAcq < 0.12 && Math.max(auL, auC, auR) >= 0.60);
+                const waterfrontDropAcq = (ctx.obs && ctx.obs.s1 === "in_water") || isMinimapWaterfrontVaultCliff(ctx.obs) || (Boolean(r9Acq) && maxRAcq < 0.12 && Math.max(auL, auC, auR) >= 0.60);
                 if (waterfrontDropAcq) {
                   vaultFailedTallWall = true;
                 }
@@ -3241,10 +3387,12 @@
                   }
                 }
                 if (railingVaultAttempts >= 2 || vaultFailedTallWall) {
-                  const escSign = (railingVaultAttempts % 2 === 0) ? 1.0 : -1.0;
+                  const escSign = waterfrontDropAcq
+                    ? pickWaterfrontBackoutSign(ctx.obs, (railingVaultAttempts % 2 === 0) ? 1.0 : -1.0)
+                    : ((railingVaultAttempts % 2 === 0) ? 1.0 : -1.0);
                   let bt = 0.0;
                   while (bt < 3.50 && totalElapsed < o.timeoutSec) {
-                    yield { lx: round4(0.85 * escSign), ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
+                    yield { lx: round4(0.85 * escSign), ly: 1.0, rx: round4(0.45 * escSign), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
                     const bdt = stepDt(ctx.obs);
                     bt += bdt;
                     totalElapsed += bdt;
@@ -3868,7 +4016,7 @@
                     if (rv > maxRApp) maxRApp = rv;
                   }
                 }
-                const waterfrontDropApp = (ctx.obs && ctx.obs.s1 === "in_water") || (Boolean(r9App) && maxRApp < 0.12 && Math.max(uLNow, uCNow, uRNow) >= 0.60);
+                const waterfrontDropApp = (ctx.obs && ctx.obs.s1 === "in_water") || isMinimapWaterfrontVaultCliff(ctx.obs) || (Boolean(r9App) && maxRApp < 0.12 && Math.max(uLNow, uCNow, uRNow) >= 0.60);
                 if (waterfrontDropApp) {
                   vaultFailedTallWallApp = true;
                 }
@@ -3904,13 +4052,15 @@
                 }
                 if (railingVaultAttempts >= 2 || vaultFailedTallWallApp) {
                   // Unclimbable balcony railing OR tall 3m wall vault failure -> mandatory 3.5s 180° U-Turn Backout!
-                  const escSign = (railingVaultAttempts % 2 === 0) ? 1.0 : -1.0;
+                  const escSign = waterfrontDropApp
+                    ? pickWaterfrontBackoutSign(ctx.obs, (railingVaultAttempts % 2 === 0) ? 1.0 : -1.0)
+                    : ((railingVaultAttempts % 2 === 0) ? 1.0 : -1.0);
                   let bt = 0.0;
                   while (bt < 3.50 && totalElapsed < o.timeoutSec) {
                     yield {
                       lx: round4(0.85 * escSign),
                       ly: 1.0,
-                      rx: 0.45,
+                      rx: round4(0.45 * escSign),
                       ry: 0,
                       r2: 0,
                       l2: 0,
