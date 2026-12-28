@@ -28213,6 +28213,54 @@ test("Pit Stop 253 (v206 #1910/#1918 Slot-6 Personal-Car GPS Spoof -> NO_GPS & #
   }
 });
 
+test("Pit Stop 254 (v207 #1934/#1936 BEV V3.3 Empty-Grid Curved-Arc ±6m Lateral Boundary Unblocked Guard): (a) empty curved arc (cmdArcIdx=0, cmdArcClearM=8.25, dwaHorizonM=13.5) with explicit cmdArcBlocked=false emits ZERO throttle taper (r2===0.65) and ZERO steering bias, (b) same empty curved arc WITHOUT cmdArcBlocked (V3.3.1 fallback via ARC_GEO_MAX_M[0]=8.25) ALSO emits ZERO throttle taper (r2===0.65) and ZERO steering bias, (c) genuine blocked curved arc (cmdArcIdx=0, cmdArcClearM=6.0, cmdArcBlocked=true) tapers r2 smoothly (r2<0.60, l2===0)!", () => {
+  const mkCurveObs = (bevExtra) => makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.34, motion: 6.0,
+    actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+    mlAct: { lx: -0.90, r2: 0.65, l2: 0.0, buttons: [] },
+    bev: Object.assign({
+      bev3dVoxelActive: true, bevSubVersion: "3.3-3dvoxel-16m",
+      dwaHorizonM: 13.5, cmdArcIdx: 0, cmdArcClearM: 8.25, bestFwdClearM: 13.5,
+      bestFwdArcIdx: 3, bestArcSteer: 0.0,
+      farCells: 18, staticCells: 12, dynCells: 0, waterCells: 0,
+    }, bevExtra || {}),
+  });
+
+  // (a) Explicit cmdArcBlocked === false -> ZERO throttle taper (r2 === 0.65) & ZERO bias!
+  const hExp = createHost({ matcher: () => 0.0 });
+  hExp.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true, toggles: { bev16mSmoothAssist: true } });
+  for (let i = 0; i < 12; i++) {
+    const r = hExp.tick(mkCurveObs({ cmdArcBlocked: false }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.equal(r.action.l2, 0);
+    assert.equal(r.action.r2, 0.65, `empty curved arc with cmdArcBlocked=false MUST keep full r2=0.65, got ${r.action.r2}`);
+    assert.equal(hExp.sandbox.globalThis.__FSM_BEV16M_SMOOTH_STATE__.biasLx, 0);
+  }
+
+  // (b) V3.3.1 fallback (cmdArcBlocked omitted, cmdArcClearM=8.25 >= ARC_GEO_MAX_M[0]-0.50=7.75) -> ZERO taper & ZERO bias!
+  const hFb = createHost({ matcher: () => 0.0 });
+  hFb.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true, toggles: { bev16mSmoothAssist: true } });
+  for (let i = 0; i < 12; i++) {
+    const r = hFb.tick(mkCurveObs({ cmdArcIdx: undefined, cmdArcBlocked: undefined }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.equal(r.action.l2, 0);
+    assert.equal(r.action.r2, 0.65, `V3.3.1 ARC_GEO_MAX_M fallback on empty curved arc (8.25m) MUST keep full r2=0.65, got ${r.action.r2}`);
+    assert.equal(hFb.sandbox.globalThis.__FSM_BEV16M_SMOOTH_STATE__.biasLx, 0);
+  }
+
+  // (c) Genuine blocked curved arc (cmdArcClearM=6.0, cmdArcBlocked=true) -> tapers smoothly (r2 < 0.60, l2 === 0)!
+  const hBlk = createHost({ matcher: () => 0.0 });
+  hBlk.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true, toggles: { bev16mSmoothAssist: true } });
+  let sawBlockedTaper = false;
+  for (let i = 0; i < 12; i++) {
+    const r = hBlk.tick(mkCurveObs({ cmdArcClearM: 6.0, cmdArcBlocked: true }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.equal(r.action.l2, 0);
+    if (i >= 5 && r.action.r2 < 0.60) sawBlockedTaper = true;
+  }
+  assert.equal(sawBlockedTaper, true, "genuine blocked curved arc (cmdArcClearM=6.0, cmdArcBlocked=true) MUST smoothly taper r2!");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

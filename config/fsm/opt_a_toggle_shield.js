@@ -7467,7 +7467,30 @@
             );
           }
         } else {
-          const cmdClearM = clamp(Number(bevNowAssist.cmdArcClearM), 0.0, 16.0);
+          // v207 (#1934/#1936): Curved-arc empty-grid ±6.0m lateral boundary unblocked guard!
+          // An unblocked curved arc hits `|xc| >= 6.0m` at exact ceilings `ARC_GEO_MAX_M = [8.25, 9.25, 12.25, 13.50, 12.25, 9.25, 8.25]`.
+          // When Swift reports `cmdArcBlocked === false`, OR (V3.3.1 fallback when `cmdArcBlocked` is omitted)
+          // `rawCmdClearM >= min(dwaHorizonM, ARC_GEO_MAX_M[cmdArcIdx]) - 0.50`, treat the arc as UNBLOCKED (`16.0m`)
+          // so empty curved highways NEVER falsely taper throttle or bias steering!
+          const ARC_GEO_MAX_M = [8.25, 9.25, 12.25, 13.50, 12.25, 9.25, 8.25];
+          const rawCmdClearM = clamp(Number(bevNowAssist.cmdArcClearM), 0.0, 16.0);
+          const dwaHorizonMBev = clamp(Number(bevNowAssist.dwaHorizonM), 5.5, 16.0);
+          const fallbackLxBev = unifiedSlew.initialized
+            ? clamp(Number(unifiedSlew.lx) || 0, -1.0, 1.0)
+            : clamp(Number(act.lx) || 0, -1.0, 1.0);
+          const cmdArcIdxBev = (
+            bevNowAssist.cmdArcIdx !== undefined &&
+            bevNowAssist.cmdArcIdx !== null &&
+            Number.isFinite(Number(bevNowAssist.cmdArcIdx))
+          )
+            ? clamp(Math.round(Number(bevNowAssist.cmdArcIdx)), 0, 6)
+            : clamp(Math.round(fallbackLxBev * 3.0 + 3.0), 0, 6);
+          const arcGeoCapM = Math.min(dwaHorizonMBev, ARC_GEO_MAX_M[cmdArcIdxBev]) - 0.50;
+          const cmdArcUnblockedNow = Boolean(
+            bevNowAssist.cmdArcBlocked === false ||
+            (bevNowAssist.cmdArcBlocked !== true && rawCmdClearM >= arcGeoCapM)
+          );
+          const cmdClearM = cmdArcUnblockedNow ? 16.0 : rawCmdClearM;
           const alphaCmd = cmdClearM < bevSmoothState.emaCmdClearM ? 0.28 : 0.55;
           bevSmoothState.emaCmdClearM = bevSmoothState.emaCmdClearM + alphaCmd * (cmdClearM - bevSmoothState.emaCmdClearM);
           const taperStartM = clamp(10.0 + (egoInfo.egoSpeed - 0.24) * 14.0, 10.0, 14.0);
