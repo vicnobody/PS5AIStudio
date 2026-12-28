@@ -181,8 +181,8 @@ def _decode_centernet_dynamic_boxes(
                 continue
             bw = float(np.clip(det_wh[0, gy, gx], 0.02, 0.95))
             bh = float(np.clip(det_wh[1, gy, gx], 0.02, 0.95))
-            # Exclude chase-cam ego vehicle (`WorldModelV3Pipeline.isChaseCamEgoVehicleBox`)
-            if ci == DET_CLS_VEHICLE and (0.34 <= cx <= 0.66) and (cy >= 0.60) and ((bw * bh) >= 0.075):
+            # Exclude chase-cam ego vehicle (`WorldModelV3Pipeline.isChaseCamEgoVehicleBox` + #1764 `cy >= 0.56` SUV guard!)
+            if ci == DET_CLS_VEHICLE and (0.34 <= cx <= 0.66) and (cy >= 0.56) and ((bw * bh) >= 0.075):
                 ego_box = (cx, cy, bw, bh)
                 continue
             dyn_boxes.append({
@@ -207,7 +207,7 @@ def _build_analytic_excl_mask(ego_box: Optional[Tuple[float, float, float, float
         cx, cy, bw, bh = ego_box
         u0 = max(SEM_W * 0.30, (cx - 0.52 * bw) * SEM_W)
         u1 = min(SEM_W * 0.70, (cx + 0.52 * bw) * SEM_W)
-        v0 = max(SEM_H * 0.56, (cy - 0.52 * bh) * SEM_H)
+        v0 = max(SEM_H * 0.54, (cy - 0.52 * bh) * SEM_H)
         mask = mask | ((_UU >= u0) & (_UU <= u1) & (_VV >= v0))
     return mask
 
@@ -543,6 +543,9 @@ class BEV25cmDualLayerGrid:
         self.static_occ[clear_m] *= 0.45
         self.water_occ = np.clip(self.water_occ + 0.55 * water_inst * (1.0 - self.water_occ), 0.0, 1.0)
         self.dyn_occ = np.clip(np.maximum(self.dyn_occ, dyn_inst * 0.95), 0.0, 1.0)
+        # Red-Team #1764 catch (live deployed 82f2265 parity): clear stale warped dynamic vehicle echoes on confirmed open asphalt!
+        dyn_clear_m = (road_inst > 0.70) & (dyn_inst < 0.15)
+        self.dyn_occ[dyn_clear_m] *= 0.35
 
         # 8. Evaluate 7-Forward + 3-Reverse DWA Collision Clearance Overlay
         nav_steer = float(row.get("minimapNavSteer") or 0.0)
@@ -1017,8 +1020,8 @@ def _render_left_game_panel(
     cv2.rectangle(canvas, (10, ny), (panel_w - 10, panel_h - 10), (24, 29, 38), -1)
     cv2.rectangle(canvas, (10, ny), (panel_w - 10, panel_h - 10), (60, 72, 88), 1)
     cv2.putText(canvas, "2026 Signals: VisionV31 (CPU_AND_NE ~3ms) + Zero-Anchored egoSpeed + Visual Gyro flowYawRate", (18, ny + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (195, 215, 235), 1, cv2.LINE_AA)
-    cv2.putText(canvas, "Step-2 v2 Ref: Trunk-only SEM_VEG + below_hor<=1.6m + CenterNet det_hm>=0.35 + 7Fwd+3Rev DWA", (18, ny + 50), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 230, 185), 1, cv2.LINE_AA)
-    cv2.putText(canvas, "M4 Metal Compute Shader Estimate (48x48 dual-layer warp+fuse+10-arc, ZERO CPU CC): ~0.12 ms", (18, ny + 74), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 215, 120), 1, cv2.LINE_AA)
+    cv2.putText(canvas, "Step-2 V2 (82f2265): Trunk-VEG + below_hor<=1.6m + CenterNet>=0.35 + RoadDynClear + 7Fwd+3Rev", (18, ny + 50), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (150, 230, 185), 1, cv2.LINE_AA)
+    cv2.putText(canvas, "Live M4 Metal Compute Shader (82f2265): Pure GPU ~0.18 ms (ZERO CPU CC, shadow/advisory only)", (18, ny + 74), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (255, 215, 120), 1, cv2.LINE_AA)
     return canvas
 
 
@@ -1076,7 +1079,8 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
     ]
 
     sfx = str(args.suffix or "")
-    mp4_final = out_dir / f"20261228_bev_25cm_validation_3clips_HUD_SHOWCASE{sfx}.mp4"
+    mp4_name = str(args.mp4_name or "").strip() or f"20261228_bev_25cm_validation_3clips_HUD_SHOWCASE{sfx}.mp4"
+    mp4_final = out_dir / mp4_name
     mp4_raw = out_dir / f"_tmp_bev_25cm_raw{sfx}.mp4"
     writer = None if args.no_mp4 else cv2.VideoWriter(str(mp4_raw), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (1280, 720))
 
@@ -1321,6 +1325,7 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
                 "staticAddAlpha": 0.55,
                 "waterAddAlpha": 0.55,
                 "roadClearRule": "(road_inst > 0.65 && static_inst < 0.15) -> static_occ *= 0.45",
+                "dynRoadClearRule": "(road_inst > 0.70 && dyn_inst < 0.15) -> dyn_occ *= 0.35 (#1764 live 82f2265 parity)",
                 "dynUpdateRule": "max(dyn_occ, dyn_inst * 0.95)",
                 "egoInteriorClear": "|lat| <= 0.85 && |fwd| <= 2.00 -> 0.0",
             },
@@ -1335,7 +1340,7 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
                 "classes": {"vehicle": DET_CLS_VEHICLE, "person": DET_CLS_PERSON},
                 "confThresh": DET_CONF_THRESH,
                 "logitThresh": round(DET_LOGIT_THRESH, 6),
-                "nms": "3x3 local peak on 36x64; ignore minimap (cx<0.255 && cy>0.64); ignore ego (ci==0 && 0.34<=cx<=0.66 && cy>=0.60 && bw*bh>=0.075)",
+                "nms": "3x3 local peak on 36x64; ignore minimap (cx<0.255 && cy>0.64); ignore ego (ci==0 && 0.34<=cx<=0.66 && cy>=0.56 && bw*bh>=0.075)",
                 "semConfirmGate": "sem_match_frac >= 0.10 || prob >= 0.55",
                 "boxExtentM": {"vehicleDepth": 2.4, "vehicleMaxW": 3.0, "personDepth": 0.65, "personMaxW": 0.9},
             },
@@ -1405,6 +1410,7 @@ def main() -> None:
     ap.add_argument("--artifact-dir", default="/Users/hsucw/.gemini/antigravity/brain/6b0aeb08-4a36-4285-88e0-d3e0de5a8b07/bev_25cm_exp")
     ap.add_argument("--e235-mp4", default="", help="Optional local override path for E235 MP4 (reads .actions.jsonl from dataset dir)")
     ap.add_argument("--suffix", default="", help="Optional filename suffix (e.g. _v2)")
+    ap.add_argument("--mp4-name", default="", help="Optional output MP4 filename inside --out-dir")
     ap.add_argument("--no-mp4", action="store_true", help="Skip rendering full side-by-side MP4 (still renders 3x2 proof sheet & JSON)")
     args = ap.parse_args()
     run_experiment(args)
