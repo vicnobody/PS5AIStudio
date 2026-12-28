@@ -404,12 +404,19 @@
     let lastDestBearing = (sinceCloseBaySec <= 25.0 && Number.isFinite(Number(globalThis.__FSM_LAST_BAY_BEARING__)))
       ? clamp(Number(globalThis.__FSM_LAST_BAY_BEARING__), -1.0, 1.0)
       : 0.0;
+    // v203 Catch B (#1865/#1866 E247 c06[0..25s]): Preserve the last non-shallow (`|bear| >= 0.12`) Pay 'n' Spray
+    // approach bearing so a dead-ahead forklift/doorframe pin with noisy `+0.02..+0.04` bearing NEVER flips
+    // `courtyard_bay_realign` reverse steering to the wrong sign!
+    let lastSignificantDestBearing = (sinceCloseBaySec <= 25.0 && Number.isFinite(Number(globalThis.__FSM_LAST_SIG_BAY_BEARING__)))
+      ? clamp(Number(globalThis.__FSM_LAST_SIG_BAY_BEARING__), -1.0, 1.0)
+      : (Math.abs(lastDestBearing) >= 0.12 ? lastDestBearing : 0.0);
     let lastDestDistNorm = (sinceCloseBaySec <= 25.0 && Number.isFinite(Number(globalThis.__FSM_LAST_BAY_DIST__)))
       ? clamp(Number(globalThis.__FSM_LAST_BAY_DIST__), 0.0, 1.0)
       : 1.0;
     let garageHomingStuckSec = 0;
     let courtyardParallelBaySec = 0;
     let courtyardBayRealignLeftSec = 0;
+    let courtyardBayRealignElapsedSec = 0;
     let courtyardBayRealignLx = 0;
     let courtyardBayRealignCooldownSec = 0;
     let courtyardBayPullInLeftSec = 0;
@@ -825,16 +832,35 @@
     let hornPulseLeftSec = 0;
     let hornCooldownSec = 0;
     let destCooldownBadgeSec = 0;
-    // Pit Stop 119 (#974 v112-pit119 E118 c04..c05 68s upside-down SUV escape):
-    // Track zero-displacement (<0.4) rev+pullout cycles & repeated dead-stopped in-cab lockpick sweeps;
-    // execute GTA's native upside-down roll-back (`lx = +1.0` 1.4s -> `lx = -1.0` 1.4s, `pos:flipped_car_roll_rock`),
-    // then exit cleanly via `triangle` (`pos:abandon_stubborn_car_tri`) if still dead-stopped!
-    let flippedRollCycleCount = 0;
+    // Pit Stop 119 (#974 v112-pit119 E118 c04..c05 68s upside-down SUV escape)
+    // + v203 Catch C (#1853/#1866 90°-flipped car bailout):
+    // Promote flipped-car counters to `globalThis` so they persist across 12s slices, NEVER wipe on noisy
+    // `egoSpeed >= 0.16` or `minimapDiff >= 1.5` when real optical flow is present, and reset ONLY on real
+    // sustained optical flow (`flowMagMean >= 0.012` for `>= 0.8s`), non-dark `on_foot`, or `loading`/`cutscene`!
+    if (!Number.isFinite(Number(globalThis.__FLIPPED_ROLL_CYCLE_COUNT__))) globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
+    if (!Number.isFinite(Number(globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__))) globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
+    if (!Number.isFinite(Number(globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__))) globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__ = 0;
+    if (!Number.isFinite(Number(globalThis.__FLIPPED_MOTIONLESS_SEC__))) globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
+    if (!Number.isFinite(Number(globalThis.__FSM_PCAR_SPOOF_CONFIRM_SEC__))) globalThis.__FSM_PCAR_SPOOF_CONFIRM_SEC__ = 0;
+    if (!Number.isFinite(Number(globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__))) globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__ = 0;
     let cycleHadDisplacement = false;
     let deadStoppedLockpickCount = 0;
     let flippedRollPhase1LeftSec = 0;
     let flippedRollPhase2LeftSec = 0;
     let flippedRollPostCheckSec = 0;
+    let flippedOcrArmedRoll = false;
+    let prevCmdR2Flip = 0;
+    let prevCmdL2Flip = 0;
+    function detectFlippedCarOcr(oFlip) {
+      if (!oFlip || typeof oFlip !== "object") return false;
+      const parts = [];
+      if (Array.isArray(oFlip.v3LiveOCRSample)) parts.push(oFlip.v3LiveOCRSample.join(" "));
+      else if (oFlip.v3LiveOCRSample) parts.push(String(oFlip.v3LiveOCRSample));
+      if (oFlip.ocrText) parts.push(String(oFlip.ocrText));
+      if (oFlip.hudText) parts.push(String(oFlip.hudText));
+      if (parts.length === 0) return false;
+      return /側翻|翻覆|推正/.test(parts.join(" "));
+    }
     // Pit Stop 120 (#978 v113-pit120 E120 c04 anti-carjack yankout & rapid in_combat exit):
     // Track remaining seconds in 35s post-steal getaway guard + on-foot yankout combat timer.
     let postStealGuardLeftSec = c.postStealWindowSec !== undefined
@@ -1024,7 +1050,65 @@
         recentOcrFarFromShopSec = Math.max(0, recentOcrFarFromShopSec - dt);
       }
       const ocrFarFromShopNow = Boolean(ocrFarNowRaw || recentOcrFarFromShopSec > 0);
-      const rawDestInNow = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
+      // v203 Catch A (#1865/#1866 E247 c09..c14 12-min Slot-6 personal-car orbit cure!):
+      // Guard `final_garage_homing` / `courtyard_bay_realign` against false `route.destInMinimap === true` triggers
+      // caused by Jason's own bright-cyan `personalCar` icon (`|destBearing - personalCarBearing| < 0.45` circularly,
+      // plus rolling `10.5s` latch across 2..9.5s personal-car visibility flicker gaps once sustained `>= 0.35s`) when
+      // ZERO close Pay 'n' Spray HUD distance banner (`activeHudDistMilesOpt <= 0.12`) is present!
+      // Preserves 100% of genuine Pay 'n' Spray sells (all 6/6 GOLD sells + E247 c06 where `|dBear - pBear| = 0.98`!).
+      const rawDestInNowUnchecked = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
+      const rawDestBearForPC = (rawDestInNowUnchecked && Number.isFinite(Number(obs.route.destBearing)))
+        ? clamp(Number(obs.route.destBearing), -1.0, 1.0)
+        : null;
+      const pCarInfoOpt = (C && typeof C.readPersonalCarMinimapInfo === "function")
+        ? C.readPersonalCarMinimapInfo(obs)
+        : {
+          visible: Boolean(obs.route && obs.route.personalCarVisible === true),
+          distNorm: (obs.route && Number.isFinite(Number(obs.route.personalCarDistNorm)))
+            ? clamp(Number(obs.route.personalCarDistNorm), 0.0, 1.0) : 1.0,
+          bearing: (obs.route && Number.isFinite(Number(obs.route.personalCarBearing)))
+            ? clamp(Number(obs.route.personalCarBearing), -1.0, 1.0) : 0.0,
+        };
+      const hasRecentCloseShopHudOpt = Boolean(
+        activeHudDistMilesOpt !== null &&
+        activeHudDistMilesOpt > 0.0 &&
+        activeHudDistMilesOpt <= 0.12
+      );
+      let directPersonalCarSpoofNow = false;
+      if (obs.s1 === "loading" || obs.s1 === "cutscene" || hasRecentCloseShopHudOpt) {
+        globalThis.__FSM_PCAR_SPOOF_CONFIRM_SEC__ = 0;
+        globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__ = 0;
+      } else {
+        const pCarBearDiffRaw = (rawDestBearForPC !== null && pCarInfoOpt.visible)
+          ? Math.abs(rawDestBearForPC - pCarInfoOpt.bearing)
+          : 9.9;
+        const pCarCircBearDiff = Math.min(pCarBearDiffRaw, 2.0 - pCarBearDiffRaw);
+        directPersonalCarSpoofNow = Boolean(
+          rawDestInNowUnchecked &&
+          pCarInfoOpt.visible &&
+          pCarCircBearDiff < 0.45
+        );
+        if (directPersonalCarSpoofNow) {
+          globalThis.__FSM_PCAR_SPOOF_CONFIRM_SEC__ = Math.min(10.0, (Number(globalThis.__FSM_PCAR_SPOOF_CONFIRM_SEC__) || 0) + dt);
+          if ((Number(globalThis.__FSM_PCAR_SPOOF_CONFIRM_SEC__) + 1e-6) >= 0.35) {
+            globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__ = 10.5;
+          }
+        } else {
+          globalThis.__FSM_PCAR_SPOOF_CONFIRM_SEC__ = Math.max(0, (Number(globalThis.__FSM_PCAR_SPOOF_CONFIRM_SEC__) || 0) - dt * 0.5);
+          if (pCarInfoOpt.visible && pCarInfoOpt.distNorm <= 0.65 && (Number(globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__) || 0) > 0) {
+            globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__ = 10.5;
+          } else if ((Number(globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__) || 0) > 0) {
+            globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__ = Math.max(0, Number(globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__) - dt);
+          }
+        }
+      }
+      const personalCarSpoofingDestNow = Boolean(
+        !hasRecentCloseShopHudOpt && (
+          directPersonalCarSpoofNow ||
+          (Number(globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__) || 0) > 0
+        )
+      );
+      const rawDestInNow = Boolean(rawDestInNowUnchecked && !personalCarSpoofingDestNow);
       const rawDestDistNow = (rawDestInNow && Number.isFinite(Number(obs.route.destDistNorm)))
         ? clamp(Number(obs.route.destDistNorm), 0.0, 1.0)
         : 1.0;
@@ -1035,6 +1119,12 @@
       if (rawDestInNow && !ocrFarFromShopNow) {
         destInMinimapHoldSec += dt;
         closeBayDriveAwaySec = 0;
+        if (Number.isFinite(Number(obs.route.destBearing))) {
+          const curSigBear = clamp(Number(obs.route.destBearing), -1.0, 1.0);
+          if (Math.abs(curSigBear) >= 0.12) {
+            lastSignificantDestBearing = curSigBear;
+          }
+        }
         if (rawDestDistNow <= 0.65) {
           destInMinimapCloseHoldSec += dt;
           destInMinimapCloseFrames += 1;
@@ -1066,7 +1156,7 @@
         destInMinimapHoldSec = 0;
         destInMinimapCloseHoldSec = 0;
         destInMinimapCloseFrames = 0;
-        if (ocrFarFromShopNow) {
+        if (ocrFarFromShopNow || personalCarSpoofingDestNow) {
           destHomingCoastArmed = false;
           sinceDestInMinimapSec = 999;
           sinceCloseBaySec = 999;
@@ -1076,7 +1166,9 @@
           closeBayOffsetPhase2LeftSec = 0;
           forecourtZeroDispSec = 0;
           courtyardBayRealignLeftSec = 0;
+          courtyardBayRealignElapsedSec = 0;
           courtyardBayPullInLeftSec = 0;
+          lastSignificantDestBearing = 0.0;
         } else {
           sinceDestInMinimapSec = Math.min(999, sinceDestInMinimapSec + dt);
           // v167-pit195 (#1338 E195 c05 f=2999..3400): A 0.22s overpass `destDistNorm <= 0.28` blip armed
@@ -1133,12 +1225,14 @@
           lastDestDistNorm = 0.16;
         }
       }
-      if (sinceCloseBaySec <= 25.0 && !ocrFarFromShopNow) {
+      if (sinceCloseBaySec <= 25.0 && !ocrFarFromShopNow && !personalCarSpoofingDestNow) {
         globalThis.__FSM_LAST_BAY_BEARING__ = lastDestBearing;
         globalThis.__FSM_LAST_BAY_DIST__ = lastDestDistNorm;
+        globalThis.__FSM_LAST_SIG_BAY_BEARING__ = Math.abs(lastSignificantDestBearing) >= 0.12 ? lastSignificantDestBearing : null;
       } else {
         globalThis.__FSM_LAST_BAY_BEARING__ = null;
         globalThis.__FSM_LAST_BAY_DIST__ = null;
+        globalThis.__FSM_LAST_SIG_BAY_BEARING__ = null;
       }
       globalThis.__CLOSE_BAY_SINCE_SEC__ = sinceCloseBaySec;
       // Pit Stop 35 (#608 Fix A — c07 `落網` arrest false paynspray_bay_settle guard):
@@ -1544,7 +1638,12 @@
           alleyStealthWaitSec < 20.0 &&
           alleyHighSirenSec < 2.0
         );
-        if (destHomingEvadeSuppressSec <= 0 && (wantedNowOpt || blueFlashBoxedBreakout) && !stayOnPayNSprayStealthOpt) {
+        if (
+          destHomingEvadeSuppressSec <= 0 &&
+          !(flippedRollPhase1LeftSec > 0 || flippedRollPhase2LeftSec > 0 || flippedRollPostCheckSec > 0) &&
+          (wantedNowOpt || blueFlashBoxedBreakout) &&
+          !stayOnPayNSprayStealthOpt
+        ) {
           blueFlashBoxedSec = 0;
           survivalInterrupts++;
           egoStuckTimer = 0;
@@ -2940,7 +3039,7 @@
       const movingInVehHw = Boolean((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.10) || (hasMmHw && Number(obs.minimapDiff) >= 2.0));
       const inCloseBayNoLockpick = Boolean(
         sinceCloseBaySec <= 25.0 ||
-        (obs.route && obs.route.destInMinimap === true && Number.isFinite(Number(obs.route.destDistNorm)) && Number(obs.route.destDistNorm) <= 0.65)
+        (rawDestInNow && Number.isFinite(Number(obs.route.destDistNorm)) && Number(obs.route.destDistNorm) <= 0.65)
       );
       // Reset cross-slice dead-stopped lockpick counter once vehicle moves physically or exits to on_foot
       const hasMmRollTrack = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
@@ -2990,9 +3089,37 @@
       if (passengerSeatProbeCooldownSec > 0) {
         passengerSeatProbeCooldownSec = Math.max(0, passengerSeatProbeCooldownSec - dt);
       }
-      if ((hasMmRollTrack && mmRollTrack >= 1.5) || egoInfo.egoSpeed >= 0.16 || obs.s1 === "on_foot") {
+      if (obs.s1 === "loading" || obs.s1 === "cutscene" || (obs.s1 === "on_foot" && !seatedDarkVehOnFoot)) {
         deadStoppedLockpickCount = 0;
-        flippedRollCycleCount = 0;
+        globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+        globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
+        globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
+        globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__ = 0;
+        globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
+        flippedOcrArmedRoll = false;
+      } else if (hasFlowRollTrack) {
+        // v203 Catch C (#1853): Never wipe flipped-car counters on wheel-spin `egoSpeed >= 0.16` or minimap
+        // flicker `mm >= 1.5`! Reset ONLY on real sustained optical flow (`flowMagMean >= 0.012` for `>= 0.8s`).
+        if (flowRollTrack >= 0.012) {
+          globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__ = (Number(globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__) || 0) + dt;
+          if ((Number(globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__) + 1e-6) >= 0.8) {
+            deadStoppedLockpickCount = 0;
+            globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+            globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
+            globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
+            globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
+            flippedOcrArmedRoll = false;
+          }
+        } else {
+          globalThis.__FLIPPED_REAL_FLOW_RESET_SEC__ = 0;
+          if (flowRollTrack < 0.006 && inDrivingContext && !isRealMenuNow && obs.s1 !== "map" && obs.s1 !== "in_water") {
+            globalThis.__FLIPPED_MOTIONLESS_SEC__ = (Number(globalThis.__FLIPPED_MOTIONLESS_SEC__) || 0) + dt;
+          }
+        }
+      } else if ((hasMmRollTrack && mmRollTrack >= 1.5) || egoInfo.egoSpeed >= 0.16) {
+        deadStoppedLockpickCount = 0;
+        globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
+        globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
         globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
       }
 
@@ -3231,18 +3358,44 @@
         courtyardBayRealignCooldownSec = Math.max(0, courtyardBayRealignCooldownSec - dt);
       }
       if (courtyardBayRealignLeftSec > 0) {
-        if (!notMenuOrMap || obs.s1 === "in_water") {
+        if (!notMenuOrMap || obs.s1 === "in_water" || personalCarSpoofingDestNow) {
           courtyardBayRealignLeftSec = 0;
+          courtyardBayRealignElapsedSec = 0;
           courtyardBayPullInLeftSec = 0;
         } else if (!activeTag || activeIsOverridableForReverse) {
+          // v203 Catch B (#1865/#1866 E247 c06[0..25s]): Closed-loop live reverse sign correction + early dead-center
+          // exit so reversing ALWAYS swings the front nose TOWARD the open bay (`lx = -sign(liveBearCr) * 0.72`) and
+          // never blindly holds a wrong-sign steer while `destBearing` runs away to `-0.55..-1.00`!
+          const rtCr = (obs.route && typeof obs.route === "object") ? obs.route : null;
+          const liveDestCr = Boolean(rtCr && rtCr.destInMinimap === true && !personalCarSpoofingDestNow);
+          const liveBearCr = (liveDestCr && Number.isFinite(Number(rtCr.destBearing)))
+            ? clamp(Number(rtCr.destBearing), -1.0, 1.0)
+            : null;
+          const liveDistCr = (liveDestCr && Number.isFinite(Number(rtCr.destDistNorm)))
+            ? clamp(Number(rtCr.destDistNorm), 0.0, 1.0)
+            : null;
+          if (liveBearCr !== null && Math.abs(liveBearCr) >= 0.12) {
+            const clTailOpp = liveBearCr >= 0 ? -1.0 : 1.0;
+            courtyardBayRealignLx = Number((clTailOpp * 0.72).toFixed(4));
+            courtyardBayPullInSign = -clTailOpp;
+          }
           act.l2 = 0.72;
           act.r2 = 0;
           act.lx = courtyardBayRealignLx;
           activeTag = makeTag("courtyard_bay_realign", toggles, true);
           emergencyShieldActive = true;
+          courtyardBayRealignElapsedSec += dt;
           courtyardBayRealignLeftSec -= dt;
-          if (courtyardBayRealignLeftSec <= 0) {
+          const earlyAlignedClear = Boolean(
+            courtyardBayRealignElapsedSec >= 1.2 &&
+            liveBearCr !== null &&
+            Math.abs(liveBearCr) <= 0.12 &&
+            liveDistCr !== null &&
+            liveDistCr >= 0.28
+          );
+          if (courtyardBayRealignLeftSec <= 0 || earlyAlignedClear) {
             courtyardBayRealignLeftSec = 0;
+            courtyardBayRealignElapsedSec = 0;
             courtyardBayRealignCooldownSec = 2.0;
             garageHomingStuckSec = 0;
             egoStuckTimer = 0;
@@ -3250,13 +3403,13 @@
           }
         }
       } else if (courtyardBayPullInLeftSec > 0) {
-        if (!notMenuOrMap || obs.s1 === "in_water") {
+        if (!notMenuOrMap || obs.s1 === "in_water" || personalCarSpoofingDestNow) {
           courtyardBayPullInLeftSec = 0;
         } else if (!activeTag) {
           // Pit Stop 130 (#1011 v120-pit130): Clean forward pull-in right after 2.8s reverse clearance!
           // Steers smoothly from `sign(brg)*0.45 -> 0` tracking live `destBearing` straight through the open bay door!
           const rtPi = (obs.route && typeof obs.route === "object") ? obs.route : null;
-          const liveBearPi = (rtPi && rtPi.destInMinimap === true && Number.isFinite(Number(rtPi.destBearing)))
+          const liveBearPi = (rtPi && rtPi.destInMinimap === true && !personalCarSpoofingDestNow && Number.isFinite(Number(rtPi.destBearing)))
             ? clamp(Number(rtPi.destBearing), -1.0, 1.0)
             : null;
           const pullFrac = clamp(courtyardBayPullInLeftSec / 1.6, 0.0, 1.0);
@@ -3276,6 +3429,58 @@
           courtyardBayPullInLeftSec = Math.max(0, courtyardBayPullInLeftSec - dt);
         }
       }
+      // v203 Catch C (#1853/#1866 90°-Flipped Car Bailout):
+      // Accumulate cumulative zero-flow pedal-push duration (`r2 > 0.15 || l2 > 0.30` with `flowMagMean < 0.006`
+      // and BEV `wallPinZeroMotion` / zero-motion), or direct flipped OCR (`/側翻|翻覆|推正/`). At `>= 9.0s`
+      // (or `>= 2` zero-flow rev/pullout cycles), fire `flipped_car_roll_rock` (`lx=+1.0 1.4s -> -1.0 1.4s -> 0.45s`)
+      // and bail cleanly via K6 `triangle` (`pos:abandon_stubborn_car_tri`) if optical flow remains `< 0.006`!
+      const bevWallPinFlipNow = Boolean(
+        obs.wallPinZeroMotion === true ||
+        (obs.bev25cm && typeof obs.bev25cm === "object" && obs.bev25cm.wallPinZeroMotion === true)
+      );
+      const flippedOcrNow = detectFlippedCarOcr(obs);
+      const inCloseBayFlipVeto = Boolean(
+        !flippedOcrNow && (
+          (rawDestInNow && rawDestDistNow <= 0.50) ||
+          sinceCloseBaySec <= 25.0 ||
+          (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.08)
+        )
+      );
+      const lowFlowZeroMotionFlipNow = Boolean(
+        hasFlowRollTrack &&
+        flowRollTrack < 0.006 &&
+        bevWallPinFlipNow
+      );
+      const pushingPedalFlipNow = Boolean(prevCmdR2Flip > 0.15 || prevCmdL2Flip > 0.30);
+      if (
+        inDrivingContext &&
+        !isRealMenuNow &&
+        obs.s1 !== "map" &&
+        obs.s1 !== "in_water" &&
+        !k3OffWreckPre &&
+        flippedRollPhase1LeftSec <= 0 &&
+        flippedRollPhase2LeftSec <= 0 &&
+        flippedRollPostCheckSec <= 0
+      ) {
+        if (lowFlowZeroMotionFlipNow && pushingPedalFlipNow && !inCloseBayFlipVeto) {
+          globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = (Number(globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__) || 0) + dt;
+        }
+        const ocrFlippedArm = Boolean(
+          flippedOcrNow &&
+          (hasFlowRollTrack ? flowRollTrack < 0.008 : (!hasMmRollTrack || mmRollTrack < 0.6))
+        );
+        const pushFlippedArm = Boolean(
+          !inCloseBayFlipVeto &&
+          lowFlowZeroMotionFlipNow &&
+          ((Number(globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__) || 0) + 1e-6) >= 9.0
+        );
+        if (ocrFlippedArm || pushFlippedArm) {
+          flippedRollPhase1LeftSec = 1.4;
+          flippedRollPhase2LeftSec = 1.4;
+          flippedRollPostCheckSec = 0.45;
+          flippedOcrArmedRoll = ocrFlippedArm;
+        }
+      }
       // Pit Stop 119 (#974 v112-pit119 E118 c04..c05 Upside-Down Car Roll-Back & Escape!):
       // Phase 1 (1.4s): hold `lx = +1.0, r2 = 0, l2 = 0` (`pos:flipped_car_roll_rock`)
       // Phase 2 (1.4s): hold `lx = -1.0, r2 = 0, l2 = 0` (`pos:flipped_car_roll_rock`)
@@ -3285,6 +3490,7 @@
           flippedRollPhase1LeftSec = 0;
           flippedRollPhase2LeftSec = 0;
           flippedRollPostCheckSec = 0;
+          flippedOcrArmedRoll = false;
         } else {
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
@@ -3314,23 +3520,40 @@
             emergencyShieldActive = true;
             flippedRollPhase2LeftSec = Math.max(0, flippedRollPhase2LeftSec - dt);
           } else if (flippedRollPostCheckSec > 0) {
-            const recoveredFromFlip = Boolean(
-              (hasMmRollTrack && mmRollTrack >= 0.6) ||
-              (!hasMmRollTrack && (egoInfo.egoSpeed >= 0.14 || motion >= 2.0))
-            );
+            // v203 Catch C (#1853): When real optical flow is present, require genuine `flowMagMean >= 0.012`
+            // (NOT noisy wheel-spin `egoSpeed` or minimap icon jitter `mm >= 0.6`!) to consider the car righted!
+            const recoveredFromFlip = hasFlowRollTrack
+              ? (flowRollTrack >= 0.012)
+              : Boolean(
+                (hasMmRollTrack && mmRollTrack >= 0.6) ||
+                (!hasMmRollTrack && (egoInfo.egoSpeed >= 0.14 || motion >= 2.0))
+              );
             if (recoveredFromFlip) {
               flippedRollPostCheckSec = 0;
-              flippedRollCycleCount = 0;
+              flippedOcrArmedRoll = false;
+              globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
+              globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
+              globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
               deadStoppedLockpickCount = 0;
               globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
             } else {
               flippedRollPostCheckSec = Math.max(0, flippedRollPostCheckSec - dt);
               if (flippedRollPostCheckSec <= 0) {
-                // v198 P1: Never step out via `abandon_stubborn_car_tri` during an active `w111` solid-blue police chase!
+                // v198 P1 + v203 Catch C (#1853): Preserve `w111` solid-blue police bailout veto EXCEPT when a
+                // genuinely 90°-flipped car has been motionless (`flow < 0.006`) for `>= 12.0s` (or explicit flipped OCR)
+                // under `<= 1★`, where staying trapped inside a flipped car guarantees `Busted`!
                 const flipPolSync = syncInVehPoliceFlashLatches(ctx.obs, dt, false);
-                if (flipPolSync.solidBlueNow || (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0) {
+                const allow1StarFlippedBail = Boolean(
+                  Number(obs.wantedLevel || 0) <= 1 && (
+                    flippedOcrArmedRoll ||
+                    (hasFlowRollTrack && flowRollTrack < 0.006 && (Number(globalThis.__FLIPPED_MOTIONLESS_SEC__) || 0) >= 12.0)
+                  )
+                );
+                if (!allow1StarFlippedBail && (flipPolSync.solidBlueNow || (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0)) {
                   flippedRollPostCheckSec = 0;
-                  flippedRollCycleCount = 0;
+                  flippedOcrArmedRoll = false;
+                  globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
+                  globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
                   deadStoppedLockpickCount = 0;
                   globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
                   continue;
@@ -3356,7 +3579,11 @@
                   elapsed += fdt;
                 }
                 deadStoppedLockpickCount = 0;
+                flippedOcrArmedRoll = false;
                 globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+                globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
+                globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 0;
+                globalThis.__FLIPPED_MOTIONLESS_SEC__ = 0;
                 return {
                   ok: true,
                   reason: "vehicle_wedged_abandoned",
@@ -3408,7 +3635,10 @@
           emergencyShieldActive = true;
           egoUnstuckElapsedSec += dt;
           egoUnstuckLeftSec -= dt;
-          if ((hasMmRollTrack && mmRollTrack >= 0.4) || (!hasMmRollTrack && egoInfo.egoSpeed >= 0.12)) {
+          const revRealDispNow = hasFlowRollTrack
+            ? (flowRollTrack >= 0.012)
+            : ((hasMmRollTrack && mmRollTrack >= 0.4) || (!hasMmRollTrack && egoInfo.egoSpeed >= 0.12));
+          if (revRealDispNow) {
             cycleHadDisplacement = true;
           }
           // Pit Stop 17 (c07_sheet.jpg): Rear-Bumper Wall Early-Cut into 3-Point Pullout!
@@ -3489,16 +3719,19 @@
       } else if (unstuckPulloutLeftSec > 0) {
         if (!inDrivingContext || uC < 0.24) {
           unstuckPulloutLeftSec = 0;
-          if (hasMmRollTrack && mmRollTrack < 0.4 && !cycleHadDisplacement) {
-            flippedRollCycleCount++;
-            if (flippedRollCycleCount >= 2 && !(sinceCloseBaySec <= 25.0 && !(obs.route && obs.route.destInMinimap === true) && !wantedRetryNow)) {
+          const pullAbortDeadStop = hasFlowRollTrack
+            ? (flowRollTrack < 0.006 && !cycleHadDisplacement)
+            : (hasMmRollTrack && mmRollTrack < 0.4 && !cycleHadDisplacement);
+          if (pullAbortDeadStop) {
+            globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = (Number(globalThis.__FLIPPED_ROLL_CYCLE_COUNT__) || 0) + 1;
+            if (Number(globalThis.__FLIPPED_ROLL_CYCLE_COUNT__) >= 2 && !(sinceCloseBaySec <= 25.0 && !rawDestInNow && !wantedRetryNow)) {
               flippedRollPhase1LeftSec = 1.4;
               flippedRollPhase2LeftSec = 1.4;
               flippedRollPostCheckSec = 0.45;
-              flippedRollCycleCount = 0;
+              flippedOcrArmedRoll = false;
             }
           } else if (cycleHadDisplacement) {
-            flippedRollCycleCount = 0;
+            globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
           }
           cycleHadDisplacement = false;
         } else if (!activeTag) {
@@ -3506,21 +3739,27 @@
           act.l2 = 0;
           act.lx = unstuckPulloutSteer;
           activeTag = makeTag("ego_unstuck_pullout", toggles, true);
-          if ((hasMmRollTrack && mmRollTrack >= 0.4) || (!hasMmRollTrack && egoInfo.egoSpeed >= 0.12)) {
+          const pullRealDispNow = hasFlowRollTrack
+            ? (flowRollTrack >= 0.012)
+            : ((hasMmRollTrack && mmRollTrack >= 0.4) || (!hasMmRollTrack && egoInfo.egoSpeed >= 0.12));
+          if (pullRealDispNow) {
             cycleHadDisplacement = true;
           }
           unstuckPulloutLeftSec = Math.max(0, unstuckPulloutLeftSec - dt);
           if (unstuckPulloutLeftSec <= 0) {
-            if (hasMmRollTrack && mmRollTrack < 0.4 && !cycleHadDisplacement) {
-              flippedRollCycleCount++;
-              if (flippedRollCycleCount >= 2 && !(sinceCloseBaySec <= 25.0 && !(obs.route && obs.route.destInMinimap === true) && !wantedRetryNow)) {
+            const pullEndDeadStop = hasFlowRollTrack
+              ? (flowRollTrack < 0.006 && !cycleHadDisplacement)
+              : (hasMmRollTrack && mmRollTrack < 0.4 && !cycleHadDisplacement);
+            if (pullEndDeadStop) {
+              globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = (Number(globalThis.__FLIPPED_ROLL_CYCLE_COUNT__) || 0) + 1;
+              if (Number(globalThis.__FLIPPED_ROLL_CYCLE_COUNT__) >= 2 && !(sinceCloseBaySec <= 25.0 && !rawDestInNow && !wantedRetryNow)) {
                 flippedRollPhase1LeftSec = 1.4;
                 flippedRollPhase2LeftSec = 1.4;
                 flippedRollPostCheckSec = 0.45;
-                flippedRollCycleCount = 0;
+                flippedOcrArmedRoll = false;
               }
             } else if (cycleHadDisplacement) {
-              flippedRollCycleCount = 0;
+              globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 0;
             }
             cycleHadDisplacement = false;
           }
@@ -3829,7 +4068,7 @@
       // 2) Coast after losing `destInMinimap`: `2.0s` (`r2=0.30`) when `lastDestDistNorm <= 0.55` (crossed into lot/doorway),
       //    capped at `1.2s` if `lastDestDistNorm > 0.55`, and cut immediately if front obstacle `D[4] < 0.22`!
       const routeHoming = (obs.route && typeof obs.route === "object") ? obs.route : null;
-      const liveDestInH = Boolean(routeHoming && routeHoming.destInMinimap === true);
+      const liveDestInH = Boolean(routeHoming && routeHoming.destInMinimap === true && !personalCarSpoofingDestNow);
       const liveDestDistH = (routeHoming && Number.isFinite(Number(routeHoming.destDistNorm)))
         ? Number(routeHoming.destDistNorm)
         : 1.0;
@@ -3840,6 +4079,7 @@
       const homingCoastingNow = Boolean(
         !liveDestInH &&
         !ocrFarFromShopNow &&
+        !personalCarSpoofingDestNow &&
         destHomingCoastArmed &&
         sinceDestInMinimapSec <= maxHomingCoastSec &&
         (Number(obs.minimapGpsConf) || 0) < 0.15 &&
@@ -3861,6 +4101,7 @@
       const forecourtBayHomingNow = Boolean(
         !liveDestInH &&
         !ocrFarFromShopNow &&
+        !personalCarSpoofingDestNow &&
         !wantedRetryNow &&
         gpsConfForeH < 0.25 &&
         d4FrontH >= 0.22 && (
@@ -3882,6 +4123,7 @@
         !k3EngineOff &&
         !wantedRetryNow &&
         !ocrFarFromShopNow &&
+        !personalCarSpoofingDestNow &&
         notMenuOrMap && obs.s1 !== "in_water" &&
         (sinceCloseBaySec <= 25.0 || hudInForecourtNow) &&
         (inDrivingContext || causalVehicleLatched || everInVehicle || vehicleConfirmedDriven || Boolean(obs.engineRunning) || Boolean(obs.traffic && obs.traffic.egoCarVisible === true))
@@ -4032,6 +4274,7 @@
       const inFinalGarageHoming = Boolean(
         !activeTag &&
         !ocrFarFromShopNow &&
+        !personalCarSpoofingDestNow &&
         !deferHomingForBuildingWall &&
         inCourtyardVehicleNow &&
         !k3EngineOff &&
@@ -4074,15 +4317,23 @@
           )
         );
         if (needBayRealignNow) {
-          // Pit Stop 98 + Pit Stop 99 + Pit Stop 130 (#1011 v120-pit130 E130 c05 10-Inch Doorway Miss!):
-          // Extended 2.8s uninterruptible reverse clearance turning tail OPPOSITE `destBearing`
-          // (`l2=0.72, lx = -sign(destBearing)*0.72`, `pos:courtyard_bay_realign`) so the car clears the doorway
-          // jamb back into the open courtyard with nose swung squarely toward the open bay door, followed by 1.6s
-          // clean forward pull-in (`lx = sign(brg)*0.45 -> 0` tracking `destBearing`) dead center through the bay!
-          const tailOppSign = liveBearCourtyard >= 0 ? -1.0 : 1.0;
+          // Pit Stop 98 + Pit Stop 99 + Pit Stop 130 (#1011 v120-pit130 E130 c05 10-Inch Doorway Miss!)
+          // + v203 Catch B (#1865/#1866 E247 c06[0..25s] 47ft Open-Bay Forklift Pin Wrong-Sign Reverse Cure!):
+          // When pinned nearly straight ahead (`|liveBearCourtyard| < 0.12`, e.g. `+0.02..+0.04` forklift noise right
+          // after approaching from `dBear = -0.49 -> -0.15` LEFT), preserve `lastSignificantDestBearing` (`|.| >= 0.12`)
+          // so reversing (`lx = -sign(bayBear) * 0.72`) swings the FRONT NOSE TOWARD THE OPEN BAY (`lx = +0.72` ->
+          // tail RIGHT -> nose LEFT!), NOT away into the street! Use crisp `1.8s` reverse on shallow straight-ahead
+          // pins (`|liveBearCourtyard| < 0.15`) vs full `2.8s` on steep doorway angles (`|liveBearCourtyard| >= 0.15`)!
+          const shallowBayPinNow = Math.abs(liveBearCourtyard) < 0.15;
+          const effBayBearRealign = Math.abs(liveBearCourtyard) >= 0.12
+            ? liveBearCourtyard
+            : (Math.abs(lastSignificantDestBearing) >= 0.12 ? lastSignificantDestBearing : liveBearCourtyard);
+          const tailOppSign = effBayBearRealign >= 0 ? -1.0 : 1.0;
+          const bayRealignDurSec = shallowBayPinNow ? 1.8 : 2.8;
           courtyardBayRealignLx = Number((tailOppSign * 0.72).toFixed(4));
           courtyardBayPullInSign = -tailOppSign;
-          courtyardBayRealignLeftSec = Math.max(0, 2.8 - dt);
+          courtyardBayRealignElapsedSec = dt;
+          courtyardBayRealignLeftSec = Math.max(0, bayRealignDurSec - dt);
           courtyardBayPullInLeftSec = 1.6;
           garageHomingStuckSec = 0;
           courtyardParallelBaySec = 0;
@@ -7105,6 +7356,8 @@
         act.stage === "driving" &&
         Number(act.r2) >= 0.20
       );
+      prevCmdR2Flip = act.stage === "driving" ? (Number(act.r2) || 0) : 0;
+      prevCmdL2Flip = act.stage === "driving" ? (Number(act.l2) || 0) : 0;
       yield act;
       elapsed += dt;
     }

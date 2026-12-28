@@ -27569,6 +27569,237 @@ test("Pit Stop 240 (v202 Change 2 — 3/3 steal_and_sell_car railing_uturn_escap
   assert.ok(Number(hCs.sandbox.globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) >= 9.0, "low-roadFrac courtyard_exit_sprint abort MUST arm persistent wall-follower!");
 });
 
+// ---------------------------------------------------------------------------
+// Pit Stop 248 (v203 — #1865/#1866/#1853 SELL #7 Unlocks + 90°-Flipped Car Bailout):
+//   #570 v203 Catch A  Slot-6 Personal-Car False `destInMinimap` Orbit Cure (`E247 c09..c14`)
+//   #571 v203 Catch B  47 ft Open-Bay Forklift Pin Wrong-Sign Reverse & Closed-Loop Cure (`E247 c06[0..25s]`)
+//   #572 v203 Catch C  90°-Flipped Car Bailout (`__FLIPPED_ROLL_CYCLE_COUNT__`, real-flow reset, 9s wallPin, 1★>=12s/OCR)
+// ---------------------------------------------------------------------------
+test("Pit Stop 248 (v203 Catch A — 1/3 Slot-6 Personal-Car False `destInMinimap` Orbit Cure on E247 c09..c14): (a) bright-cyan personalCar matching `destBearing` (`|dB-pB|<0.45`) with ZERO Pay 'n' Spray HUD distance banner suppresses `pos:final_garage_homing` immediately AND arms rolling 10.5s latch across 5s `personalCarVisible=false` flicker gaps (0 false homing, 0 K6, 0 `r2+l2`), (b) genuine Pay 'n' Spray (`<=0.12 mi` HUD banner, distinct bearing `E247 c06 dB=+0.02 vs pB=-1.00`, or >10.5s after driving away from personalCar) enters `pos:final_garage_homing` cleanly!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 25.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let orbitHomTicks = 0;
+  // Phase 1 (2.0s): Direct personalCar match (`dB=+0.42, pB=+0.31`, diff=0.11 < 0.45, zero HUD distance) -> arms 10.5s latch
+  for (let i = 0; i < 20; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapDiff: 4.5, egoSpeed: 0.18, flowMagMean: 0.020,
+      minimapGpsConf: 0.55, minimapNavSteer: 0.10,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.34, destBearing: 0.42, personalCarVisible: true, personalCarDistNorm: 0.30, personalCarBearing: 0.31 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (String(r.action.tag).includes("final_garage_homing") || String(r.action.tag).includes("courtyard_bay")) orbitHomTicks++;
+  }
+  assert.ok(Number(h.sandbox.globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__) >= 10.0, "sustained personalCar spoof MUST arm 10.5s rolling latch!");
+  // Phase 2 (5.0s): personalCarVisible flickers FALSE (`E247 c10/c12` 4.5..9.5s gap) while false destInMinimap persists -> MUST stay suppressed!
+  for (let i = 0; i < 50; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapDiff: 4.5, egoSpeed: 0.18, flowMagMean: 0.020,
+      minimapGpsConf: 0.55, minimapNavSteer: 0.10,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.36, destBearing: -0.30, personalCarVisible: false, personalCarDistNorm: 1.0, personalCarBearing: 0.0 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (String(r.action.tag).includes("final_garage_homing") || String(r.action.tag).includes("courtyard_bay")) orbitHomTicks++;
+  }
+  assert.equal(orbitHomTicks, 0, `personalCar orbit + 5s flicker gap MUST emit 0 false homing ticks, got ${orbitHomTicks}`);
+
+  // Phase 3 (Non-zombie decay): driving away (`personalCarVisible=false` for 6.0s more -> total 11.0s > 10.5s) decays latch to 0!
+  for (let i = 0; i < 60; i++) {
+    h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapDiff: 8.0, egoSpeed: 0.30, flowMagMean: 0.030,
+      minimapGpsConf: 0.85, minimapNavSteer: 0.0,
+      route: { active: true, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0, personalCarVisible: false, personalCarDistNorm: 1.0, personalCarBearing: 0.0 },
+    }));
+  }
+  assert.equal(Number(h.sandbox.globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__), 0, "driving >10.5s away from personalCar MUST cleanly decay latch to 0 (non-zombie)!");
+
+  // Phase 4 (Negative control 1 — E247 c06 distinct bearing `dB=+0.02` ahead vs `pB=-1.00` behind, ZERO HUD dist): MUST allow homing!
+  let c06HomTicks = 0;
+  for (let i = 0; i < 10; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapDiff: 3.0, egoSpeed: 0.12, flowMagMean: 0.010,
+      minimapGpsConf: 0.0,
+      route: { active: false, destInMinimap: true, destDistNorm: 0.22, destBearing: 0.02, personalCarVisible: true, personalCarDistNorm: 0.45, personalCarBearing: -1.00 },
+    }));
+    if (r.action.tag === "pos:final_garage_homing") c06HomTicks++;
+  }
+  assert.ok(c06HomTicks >= 6, `E247 c06 distinct bearing (dB=+0.02 vs pB=-1.00) MUST NOT be vetoed, got ${c06HomTicks} homing ticks`);
+
+  // Phase 5 (Negative control 2 — Genuine Pay 'n' Spray with close HUD banner `85 英尺` <= 0.12 mi): clears any stale latch & homes even if pCar blips at matching bearing!
+  h.sandbox.globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__ = 10.0;
+  let hudHomTicks = 0;
+  for (let i = 0; i < 10; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapDiff: 3.0, egoSpeed: 0.12, flowMagMean: 0.010,
+      minimapGpsConf: 0.0, v3LiveOCRSample: ["85 英尺"],
+      route: { active: false, destInMinimap: true, destDistNorm: 0.25, destBearing: -0.20, personalCarVisible: true, personalCarDistNorm: 0.25, personalCarBearing: -0.25 },
+    }));
+    if (r.action.tag === "pos:final_garage_homing") hudHomTicks++;
+  }
+  assert.equal(Number(h.sandbox.globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__), 0, "close Pay 'n' Spray HUD banner <=0.12mi MUST clear personalCar spoof latch immediately!");
+  assert.ok(hudHomTicks >= 6, `genuine Pay 'n' Spray with '85 英尺' HUD MUST keep pos:final_garage_homing, got ${hudHomTicks}`);
+});
+
+test("Pit Stop 248 (v203 Catch B — 2/3 47 ft Open-Bay Forklift Pin Wrong-Sign Reverse & Closed-Loop Cure on E247 c06[0..25s]): (a) approaching from LEFT (`dB=-0.45 -> -0.22`) then stalling pinned at noisy `dB=+0.03` (`mm=1.0 >=1.8s`) preserves `lastSignificantDestBearing < -0.12` and reverses with `lx=+0.72` (tail RIGHT -> nose LEFT into open bay!) capped at ~1.8s (0 `negLx`, 0 K6, 0 `r2+l2`), (b) closed-loop reverse immediately flips `lx` from `-0.72` -> `+0.72` if live `destBearing` crosses `-0.18` mid-reverse AND early-exits into forward `pos:final_garage_homing` once aligned (`>=1.2s, |dB|<=0.10, dD>=0.30`)!", () => {
+  // (a) Exact E247 c06[0..25s] sequence: LEFT approach -> forklift pin at dB=+0.03 -> right-sign lx=+0.72 reverse!
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let revPosTicks = 0, revNegTicks = 0, pullInAfter = false;
+  for (let i = 0; i < 65; i++) {
+    const approaching = i < 10;
+    const step = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: approaching ? 8.0 : 1.0,
+      egoSpeed: approaching ? 0.18 : 0.01,
+      flowMagMean: approaching ? 0.012 : 0.002,
+      motion: approaching ? 2.5 : 0.3,
+      bev25cm: { wallPinZeroMotion: !approaching },
+      upperHoodLCR: [0.60, 0.70, 0.80],
+      corridorDepth9: [0.58, 0.58, 0.60, 0.70, 0.70, 0.70, 0.78, 0.80, 0.80],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      route: {
+        active: false, destInMinimap: true,
+        destBearing: approaching ? (-0.45 + i * 0.025) : 0.03,
+        destDistNorm: approaching ? (0.40 - i * 0.018) : 0.22,
+      },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(step.action.r2 > 0 && step.action.l2 > 0));
+    if (step.action.tag === "pos:courtyard_bay_realign") {
+      if (step.action.lx > 0.5) revPosTicks++;
+      if (step.action.lx < -0.5) revNegTicks++;
+    } else if (revPosTicks > 0 && step.action.tag === "pos:final_garage_homing") {
+      pullInAfter = true;
+      break;
+    }
+  }
+  assert.equal(revNegTicks, 0, `forklift pin after LEFT approach MUST emit 0 wrong-sign lx=-0.72 ticks, got ${revNegTicks}`);
+  assert.ok(revPosTicks >= 16 && revPosTicks <= 20, `shallow forklift pin MUST emit ~1.8s (16..20 ticks) right-sign lx=+0.72 reverse, got ${revPosTicks}`);
+  assert.equal(pullInAfter, true, "MUST resume pos:final_garage_homing pull-in right after 1.8s reverse clearance!");
+
+  // (b) Closed-loop sign correction (starts blind with NO prior approach at dB=+0.04 -> dB shifts to -0.18 -> flips to +0.72 -> aligns at dB=-0.05, dD=0.32 -> early exits at >=1.2s!)
+  const hCl = createHost({ matcher: () => 0.0 });
+  hCl.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let clStartIdx = -1, sawClFlipPos = false, clTotalTicks = 0;
+  for (let i = 0; i < 60; i++) {
+    const revElapsed = clStartIdx >= 0 ? (i - clStartIdx) : 0;
+    let dB = 0.04, dD = 0.22;
+    if (clStartIdx >= 0 && revElapsed >= 3 && revElapsed < 11) { dB = -0.18; dD = 0.26; }
+    else if (clStartIdx >= 0 && revElapsed >= 11) { dB = -0.05; dD = 0.32; }
+    const step = hCl.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: clStartIdx >= 0 ? 5.0 : 0.8, egoSpeed: 0.02, flowMagMean: 0.002, motion: 0.3,
+      route: { active: false, destInMinimap: true, destBearing: dB, destDistNorm: dD },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:courtyard_bay_realign") {
+      if (clStartIdx < 0) clStartIdx = i;
+      clTotalTicks++;
+      if (revElapsed >= 3 && step.action.lx >= 0.70) sawClFlipPos = true;
+    } else if (clStartIdx >= 0 && step.action.tag === "pos:final_garage_homing") {
+      break;
+    }
+  }
+  assert.equal(sawClFlipPos, true, "closed-loop reverse MUST immediately flip lx to +0.72 when live destBearing crosses -0.18!");
+  assert.ok(clTotalTicks >= 11 && clTotalTicks <= 14, `aligned reverse (|dB|<=0.10, dD>=0.30 at 1.2s) MUST early-exit before 1.8s, got ${clTotalTicks} ticks`);
+});
+
+test("Pit Stop 248 (v203 Catch C — 3/3 90°-Flipped Car Bailout on E246 c08 #1853): (a) wheel-spin `egoSpeed=0.176` & minimap jitter `mm=2.92` with `flowMagMean=0.002` + `bev25cm.wallPinZeroMotion=true` NEVER wipe `__FLIPPED_ROLL_CYCLE_COUNT__` or `__FLIPPED_ZERO_FLOW_PUSH_SEC__` (persisting across 12s slices!), trigger `pos:flipped_car_roll_rock` (`+1.0 -> -1.0`) at 9.0s, and exit cleanly via K6 `pos:abandon_stubborn_car_tri` (`flippedCarAbandoned=true`), (b) 1★ `w111` solid-blue flash STILL allows `pos:abandon_stubborn_car_tri` when motionless `>=12.0s` OR on flipped OCR `側翻`, (c) real sustained flow (`flowMagMean=0.025 >=0.8s`) resets all `__FLIPPED_*` globals to 0 AND close Pay 'n' Spray bay pin NEVER triggers flipped bailout!", () => {
+  // (a) Cross-slice 90°-flipped car with noisy wheel-spin egoSpeed=0.176 & mm=2.92 (flow=0.002, wallPinZeroMotion=true):
+  const h = createHost({ matcher: () => 0.0 });
+  const flippedObs = (i) => makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+    egoSpeed: (i % 2 === 0) ? 0.176 : 0.08,
+    minimapDiff: (i % 3 === 0) ? 2.92 : 1.75,
+    flowMagMean: 0.002, motion: 0.9, rawFrameDiff: 0.5,
+    minimapGpsConf: 0.80, minimapNavSteer: 0.05,
+    bev25cm: { wallPinZeroMotion: true },
+    upperHoodLCR: [0.40, 0.35, 0.40],
+    corridorDepth9: [0.45, 0.45, 0.45, 0.40, 0.35, 0.40, 0.45, 0.45, 0.45],
+    corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+  });
+  // Slice 1 (6.0s): builds 5.9s cumulative zero-flow push despite egoSpeed=0.176 & mm=2.92 spikes!
+  h.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  for (let i = 0; i < 65; i++) {
+    const r = h.tick(flippedObs(i));
+    if (r.done) break;
+  }
+  assert.ok(Number(h.sandbox.globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__) >= 5.0, `noisy egoSpeed/mm MUST NOT wipe __FLIPPED_ZERO_FLOW_PUSH_SEC__, got ${h.sandbox.globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__}`);
+
+  // Slice 2 (10.0s): persists counter -> crosses 9.0s in ~3.1s -> runs roll-rock -> exits via K6 triangle!
+  h.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let rockPos = 0, rockNeg = 0, triExit = false, bailRes = null;
+  for (let i = 0; i < 95; i++) {
+    const r = h.tick(flippedObs(i));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:flipped_car_roll_rock") {
+      if (r.action.lx >= 0.99) rockPos++;
+      if (r.action.lx <= -0.99) rockNeg++;
+    }
+    if (r.action.tag === "pos:abandon_stubborn_car_tri" && (r.action.buttons || []).includes("triangle")) triExit = true;
+    if (r.done) { bailRes = r.result; break; }
+  }
+  assert.ok(rockPos >= 13 && rockNeg >= 13, `90°-flipped car MUST execute full +1.0/-1.0 roll-rock, got pos=${rockPos} neg=${rockNeg}`);
+  assert.equal(triExit, true, "90°-flipped car still at flow=0.002 MUST exit via K6 pos:abandon_stubborn_car_tri!");
+  assert.equal(bailRes && bailRes.flippedCarAbandoned, true);
+
+  // (b) 1★ + w111 solid-blue police flash with flipped OCR `載具側翻` (and >=12s motionless) STILL exits cleanly!
+  const hPol = createHost({ matcher: () => 0.0 });
+  hPol.sandbox.globalThis.__FLIPPED_MOTIONLESS_SEC__ = 12.5;
+  hPol.sandbox.globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 5.5;
+  hPol.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+  let polTriExit = false, polRes = null;
+  for (let i = 0; i < 50; i++) {
+    const r = hPol.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.17, minimapDiff: 2.5, flowMagMean: 0.002, motion: 0.5,
+      wantedLevel: 1, isWanted: true,
+      v3LiveOCRSample: ["載具側翻"],
+      minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, landConf: 0.92, roadAhead: 0.0, landBearing: 0.0 },
+      waterFrac: 0.0,
+      bev25cm: { wallPinZeroMotion: true },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:abandon_stubborn_car_tri") polTriExit = true;
+    if (r.done) { polRes = r.result; break; }
+  }
+  assert.equal(polTriExit, true, "1★ 90°-flipped car motionless >=12s / OCR 側翻 MUST NOT stay trapped by w111 veto!");
+  assert.equal(polRes && polRes.flippedCarAbandoned, true);
+
+  // (c1) Real sustained optical flow (`flowMagMean=0.025 >= 0.8s`) resets ALL __FLIPPED_* globals to 0!
+  const hRst = createHost({ matcher: () => 0.0 });
+  hRst.sandbox.globalThis.__FLIPPED_ROLL_CYCLE_COUNT__ = 1;
+  hRst.sandbox.globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__ = 7.5;
+  hRst.sandbox.globalThis.__FLIPPED_MOTIONLESS_SEC__ = 8.0;
+  hRst.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  for (let i = 0; i < 10; i++) {
+    hRst.tick(makeObs({ dt: 0.10, s1: "in_vehicle", engineRunning: true, flowMagMean: 0.025, egoSpeed: 0.25, minimapDiff: 6.0 }));
+  }
+  assert.equal(Number(hRst.sandbox.globalThis.__FLIPPED_ROLL_CYCLE_COUNT__), 0, "real sustained flow >=0.012 for >=0.8s MUST reset __FLIPPED_ROLL_CYCLE_COUNT__!");
+  assert.equal(Number(hRst.sandbox.globalThis.__FLIPPED_ZERO_FLOW_PUSH_SEC__), 0, "real sustained flow >=0.012 for >=0.8s MUST reset __FLIPPED_ZERO_FLOW_PUSH_SEC__!");
+  assert.equal(Number(hRst.sandbox.globalThis.__FLIPPED_MOTIONLESS_SEC__), 0, "real sustained flow >=0.012 for >=0.8s MUST reset __FLIPPED_MOTIONLESS_SEC__!");
+
+  // (c2) Close Pay 'n' Spray bay forklift pin (`destInMinimap=true, destDistNorm=0.22, wallPinZeroMotion=true, flow=0.002`) MUST emit 0 flipped bailout!
+  const hBaySafe = createHost({ matcher: () => 0.0 });
+  hBaySafe.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let bayFlipTicks = 0;
+  for (let i = 0; i < 110; i++) {
+    const r = hBaySafe.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.01, minimapDiff: 1.0, flowMagMean: 0.002, motion: 0.2,
+      bev25cm: { wallPinZeroMotion: true },
+      route: { active: false, destInMinimap: true, destDistNorm: 0.22, destBearing: -0.20 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:flipped_car_roll_rock" || r.action.tag === "pos:abandon_stubborn_car_tri") bayFlipTicks++;
+  }
+  assert.equal(bayFlipTicks, 0, `close Pay 'n' Spray bay pin MUST NEVER trigger flipped-car bailout, got ${bayFlipTicks}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
