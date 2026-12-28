@@ -539,7 +539,9 @@
   function isOnFootPoliceStealVetoNow(obs, ctx) {
     if (!obs || typeof obs !== "object") return false;
     const s1 = String(obs.s1 || obs.s1State || "");
-    const stepNumP = ctx ? Number(ctx.stepCount) : NaN;
+    const stepNumP = (ctx && ctx.stepCount !== undefined && ctx.stepCount !== null && Number.isFinite(Number(ctx.stepCount)))
+      ? Number(ctx.stepCount)
+      : ((typeof __stepCount === "number" && Number.isFinite(__stepCount)) ? __stepCount : NaN);
     const tSecP = (obs.tSec !== undefined && obs.tSec !== null && Number.isFinite(Number(obs.tSec))) ? Number(obs.tSec) : NaN;
     if (s1 === "loading" || s1 === "cutscene" || s1 === "menu" || s1 === "map" || s1 === "in_vehicle") {
       globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;

@@ -539,6 +539,8 @@
     if (!c.preserveHighCenteredState) {
       globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
       globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
+      globalThis.__INVEH_POLICE_LAST_STEP__ = -1;
+      globalThis.__INVEH_POLICE_LAST_TSEC__ = -1;
     }
     const hcOpt = globalThis.__FSM_HIGH_CENTERED_STATE__;
     const canopyOpt = globalThis.__FSM_CANOPY_STUCK_STATE__;
@@ -548,8 +550,75 @@
     if (!Number.isFinite(Number(barricadeRevState.movedSec))) barricadeRevState.movedSec = 0;
     let barricadeEscActive = false;
     let blueFlashBoxedSec = 0;
-    let inVehPoliceLastStep = -1;
-    let inVehPoliceLastTSec = -1;
+    // v197b (#1682): Persist lastStep & lastTSec across live 12s slices (`preserveHighCenteredState: true`)
+    // and run idempotent-per-step decay BEFORE `blueFlashLatchedTop` so a +9s Pause Map gap decays straight to 0 on Slice 2 Frame 0!
+    function syncInVehPoliceFlashLatches(obsCur, dtCur, extraWantedNow) {
+      if (!obsCur || typeof obsCur !== "object") return { solidBlueNow: false, siren: 0, crimeOcr: false, wantedMapGuard: false };
+      const s1Cur = String(obsCur.s1 || obsCur.s1State || "");
+      const stepP = (ctx && ctx.stepCount !== undefined && ctx.stepCount !== null && Number.isFinite(Number(ctx.stepCount)))
+        ? Number(ctx.stepCount)
+        : ((typeof __stepCount === "number" && Number.isFinite(__stepCount)) ? __stepCount : NaN);
+      const tSecP = (obsCur.tSec !== undefined && obsCur.tSec !== null && Number.isFinite(Number(obsCur.tSec))) ? Number(obsCur.tSec) : NaN;
+      const lastStep = Number.isFinite(Number(globalThis.__INVEH_POLICE_LAST_STEP__)) ? Number(globalThis.__INVEH_POLICE_LAST_STEP__) : -1;
+      const lastTSec = Number.isFinite(Number(globalThis.__INVEH_POLICE_LAST_TSEC__)) ? Number(globalThis.__INVEH_POLICE_LAST_TSEC__) : -1;
+      const sirenCur = (obsCur.audio && Number.isFinite(Number(obsCur.audio.siren))) ? Number(obsCur.audio.siren) : 0.0;
+      const ocrCur = Array.isArray(obsCur.v3LiveOCRSample) ? obsCur.v3LiveOCRSample.join(" ") : "";
+      const crimeCur = /犯罪行為遭通報|通緝|警方/.test(ocrCur);
+      const mgCur = (obsCur.minimapGeo && typeof obsCur.minimapGeo === "object") ? obsCur.minimapGeo : null;
+      const solidBlueNow = Boolean(
+        s1Cur !== "in_water" &&
+        mgCur &&
+        (Number(mgCur.waterAhead) || 0) >= 0.90 &&
+        (Number(mgCur.waterLeft) || 0) >= 0.90 &&
+        (Number(mgCur.waterRight) || 0) >= 0.90 &&
+        (Number(obsCur.waterFrac) || 0) < 0.08
+      );
+      const S_pol = globalThis.__FSM_SURVIVAL_SF__;
+      const wantedMapGuard = Boolean(
+        S_pol && typeof S_pol.isWantedForMapGuard === "function" && S_pol.isWantedForMapGuard(obsCur, ctx)
+      );
+      const wantedBase = Boolean(
+        extraWantedNow ||
+        (Number(obsCur.wantedLevel) || 0) > 0 ||
+        (Array.isArray(obsCur.s1ActiveStates) && obsCur.s1ActiveStates.some(st => String(st || "").toLowerCase() === "is_wanted")) ||
+        sinceWantedSec <= 4.0 ||
+        (S_pol && typeof S_pol.isWantedNow === "function" && S_pol.isWantedNow(obsCur, ctx))
+      );
+      if (s1Cur === "loading" || s1Cur === "cutscene" || s1Cur === "menu" || s1Cur === "map" || s1Cur === "on_foot") {
+        globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
+        globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
+        if (Number.isFinite(stepP)) globalThis.__INVEH_POLICE_LAST_STEP__ = stepP;
+        if (Number.isFinite(tSecP)) globalThis.__INVEH_POLICE_LAST_TSEC__ = tSecP;
+        return { solidBlueNow: false, siren: sirenCur, crimeOcr: crimeCur, wantedMapGuard: wantedMapGuard };
+      }
+      const isNewStep = !Number.isFinite(stepP) || stepP !== lastStep;
+      if (isNewStep) {
+        let decayP = dtCur;
+        if (Number.isFinite(stepP)) {
+          if (lastStep >= 0 && stepP > lastStep) {
+            decayP = Math.max(decayP, Math.min(stepP - lastStep, 10000) * dtCur);
+          }
+          globalThis.__INVEH_POLICE_LAST_STEP__ = stepP;
+        }
+        if (Number.isFinite(tSecP)) {
+          if (lastTSec >= 0 && tSecP > lastTSec) {
+            decayP = Math.max(decayP, Math.min(tSecP - lastTSec, 60.0));
+          }
+          globalThis.__INVEH_POLICE_LAST_TSEC__ = tSecP;
+        }
+        const prevV = Number(globalThis.__INVEH_POLICE_FLASH_VETO_SEC__) || 0;
+        const prevB = Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0;
+        globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = Math.max(0, prevV - decayP);
+        globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = Math.max(0, prevB - decayP);
+      }
+      if (solidBlueNow) {
+        globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 6.0;
+        globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
+      } else if (wantedBase || wantedMapGuard || sirenCur >= 0.35 || crimeCur) {
+        globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
+      }
+      return { solidBlueNow: solidBlueNow, siren: sirenCur, crimeOcr: crimeCur, wantedMapGuard: wantedMapGuard };
+    }
     if (!Number.isFinite(Number(canopyOpt.stuckSec))) canopyOpt.stuckSec = 0;
     if (!Number.isFinite(Number(canopyOpt.trapCycles))) canopyOpt.trapCycles = 0;
     if (!Number.isFinite(Number(canopyOpt.progressSec))) canopyOpt.progressSec = 0;
@@ -1365,23 +1434,10 @@
         // Only break away to `evade_police_sf` on `>= 3★`, physical police box-in (`>= 2.0s`, or `>= 7.5s` within
         // `<= 0.08 mi` under `1★`), loud alley cruiser siren (`>= 0.78` for `>= 2.0s`), alley cover timeout (`>= 20.0s`),
         // `on_foot`, or no Pay 'n' Spray GPS yet!
-        // v197 P0 (E228 c15@4220..4365 Cop `219` solid-blue `w111` 1★ box-in):
-        // Even when Vision omits `wantedLevel`, solid royal-blue minimap flash (`wA,wL,wR >= 0.90, waterFrac < 0.08`)
-        // latched in `__INVEH_POLICE_BLUE_FLASH_SEC__ > 0` with zero optical flow (`flow < 0.014`) for >= 2.0s
-        // proves we are physically boxed-in by a cruiser — route straight into `evade_police_sf` (`evade_police_drive`)!
-        const mgBlueTop = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
-        const solidBlueTopNow = Boolean(
-          obs.s1 !== "in_water" &&
-          mgBlueTop &&
-          (Number(mgBlueTop.waterAhead) || 0) >= 0.90 &&
-          (Number(mgBlueTop.waterLeft) || 0) >= 0.90 &&
-          (Number(mgBlueTop.waterRight) || 0) >= 0.90 &&
-          (Number(obs.waterFrac) || 0) < 0.08
-        );
-        if (solidBlueTopNow && inVehStealthOpt) {
-          globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 6.0;
-          globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
-        }
+        // v197 P0 + v197b (#1682): Decay & sync cross-slice police-flash latches BEFORE checking `blueFlashLatchedTop`
+        // so Slice 2 Frame 0 after a +9s map gap decays straight to 0 (zero false red-light detours!), while live
+        // Cop `219` `w111` box-in (`flow < 0.014` for >= 2.0s) routes straight into `evade_police_sf`!
+        syncInVehPoliceFlashLatches(obs, dt, wantedNowOpt);
         const blueFlashLatchedTop = (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0;
         const hasFlowTopBox = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
         const flowTopBox = hasFlowTopBox ? Number(obs.flowMagMean) : 99.0;
@@ -5649,58 +5705,13 @@
         (S_wantedCheck && typeof S_wantedCheck.isWantedNow === "function" && S_wantedCheck.isWantedNow(obs, ctx))
       );
       const policeFlashActive = minimapGeoFlashing || isWantedWedgedNow;
-      // v194 + v197 P0 (E228 c15@4330..4365 Cop `219` solid royal-blue `w111` 1★ minimap bailout -> `投降`/`落網`!):
-      // Maintain a non-zombie `stepDelta * dt`-decayed `6.0s` in-vehicle police-flash veto latch across alternating
-      // blue (`wA,wL,wR >= 0.90, waterFrac < 0.08`) <-> red (`lc=0, w=[0,0,0]`) flashes & 12s slice boundaries!
-      const sirenBailOpt = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
-      const ocrBailStrOpt = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample.join(" ") : "";
-      const crimeOcrBailOpt = /犯罪行為遭通報|通緝|警方/.test(ocrBailStrOpt);
-      const mgBailOpt = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
-      const solidBlueInVehFlashNow = Boolean(
-        obs.s1 !== "in_water" &&
-        mgBailOpt &&
-        (Number(mgBailOpt.waterAhead) || 0) >= 0.90 &&
-        (Number(mgBailOpt.waterLeft) || 0) >= 0.90 &&
-        (Number(mgBailOpt.waterRight) || 0) >= 0.90 &&
-        (Number(obs.waterFrac) || 0) < 0.08
-      );
-      const wantedForMapGuardOpt = Boolean(
-        S_wantedCheck && typeof S_wantedCheck.isWantedForMapGuard === "function" && S_wantedCheck.isWantedForMapGuard(obs, ctx)
-      );
-      {
-        const stepP = ctx ? Number(ctx.stepCount) : NaN;
-        const tSecP = (obs.tSec !== undefined && obs.tSec !== null && Number.isFinite(Number(obs.tSec))) ? Number(obs.tSec) : NaN;
-        if (obs.s1 === "loading" || obs.s1 === "cutscene" || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "on_foot") {
-          globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
-          globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
-          if (Number.isFinite(stepP)) inVehPoliceLastStep = stepP;
-          if (Number.isFinite(tSecP)) inVehPoliceLastTSec = tSecP;
-        } else {
-          let decayP = dt;
-          if (Number.isFinite(stepP)) {
-            if (inVehPoliceLastStep >= 0 && stepP > inVehPoliceLastStep) {
-              decayP = Math.max(decayP, Math.min(stepP - inVehPoliceLastStep, 10000) * dt);
-            }
-            inVehPoliceLastStep = stepP;
-          }
-          if (Number.isFinite(tSecP)) {
-            if (inVehPoliceLastTSec >= 0 && tSecP > inVehPoliceLastTSec) {
-              decayP = Math.max(decayP, Math.min(tSecP - inVehPoliceLastTSec, 60.0));
-            }
-            inVehPoliceLastTSec = tSecP;
-          }
-          const prevV = Number(globalThis.__INVEH_POLICE_FLASH_VETO_SEC__) || 0;
-          const prevB = Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0;
-          globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = Math.max(0, prevV - decayP);
-          globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = Math.max(0, prevB - decayP);
-          if (solidBlueInVehFlashNow) {
-            globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 6.0;
-            globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
-          } else if (isWantedWedgedNow || wantedForMapGuardOpt || sirenBailOpt >= 0.35 || crimeOcrBailOpt) {
-            globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
-          }
-        }
-      }
+      // v194 + v197 P0 + v197b (#1682): Idempotent-per-step sync of cross-slice police-flash latches
+      // (already decayed if top-of-loop ran on this stepCount; decays cleanly here when `disableSurvivalReflex: true`!).
+      const polLatchSyncOpt = syncInVehPoliceFlashLatches(obs, dt, isWantedWedgedNow);
+      const sirenBailOpt = polLatchSyncOpt.siren;
+      const crimeOcrBailOpt = polLatchSyncOpt.crimeOcr;
+      const solidBlueInVehFlashNow = polLatchSyncOpt.solidBlueNow;
+      const wantedForMapGuardOpt = polLatchSyncOpt.wantedMapGuard;
       const inVehPoliceBlueFlashVetoActive = (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0;
       const inVehPoliceFlashVetoActive = (Number(globalThis.__INVEH_POLICE_FLASH_VETO_SEC__) || 0) > 0;
       const isPoliceActiveForBailoutOpt = Boolean(

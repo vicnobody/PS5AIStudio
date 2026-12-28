@@ -26517,21 +26517,46 @@ test("Pit Stop 228 (v197 P0 — 1/2 In-Vehicle Solid Royal-Blue `w111` 1★ Poli
   assert.equal(sawBailout, 0, `w111 solid-blue 1★ flash MUST hard-veto abandon_stubborn_car_exit / triangle, got ${sawBailout}`);
   assert.ok(sawEvadeDrive >= 5, `wedged cop-box-in on w111 MUST route straight into evade_police_sf (evade_police_drive), got ${sawEvadeDrive}`);
 
-  // (b) Non-zombie time-jump decay check (+8.0s gap on clean 0★)
+  // (b) Cross-slice non-zombie decay check (#1682 B6 + live-Swift `__stepCount` parity!):
+  //     Span 2 separate `opt_a_toggle_shield` calls (`preserveHighCenteredState: true`) with +450 step jump (+9.0s,
+  //     without tSec!) AND verify Slice 2 Frame 0 immediately decays BOTH latches to 0 BEFORE `blueFlashLatchedTop`!
   const hDec = createHost({ matcher: () => 0.0 });
-  hDec.start("opt_a_toggle_shield", { durationSec: 10.0, preserveHighCenteredState: true, disableSurvivalReflex: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
-  hDec.tick(makeObs({
-    dt: 0.02, tSec: 10.0, s1: "in_vehicle", engineRunning: true, waterFrac: 0.0,
-    minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.94 },
-  }));
+  hDec.start("opt_a_toggle_shield", { durationSec: 10.0, preserveHighCenteredState: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  for (let s = 10; s <= 14; s++) {
+    vm.runInContext(`__ctx.stepCount = ${s};`, hDec.sandbox);
+    hDec.tick(makeObs({
+      dt: 0.02, s1: "in_vehicle", engineRunning: true, waterFrac: 0.0,
+      minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.94 },
+    }));
+  }
   assert.equal(Number(hDec.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 6.0);
-  // Advance +8.0s on clean 0★ with zero intermediate calls -> MUST decay both latches straight to 0!
-  hDec.tick(makeObs({
-    dt: 0.02, tSec: 18.0, s1: "in_vehicle", engineRunning: true, waterFrac: 0.0,
+  assert.equal(Number(hDec.sandbox.__INVEH_POLICE_FLASH_VETO_SEC__), 6.0);
+  // Start Slice 2 after +450 steps (+9.0s) on clean 0★ (NO tSec field!) -> Frame 0 MUST decay both latches straight to 0!
+  vm.runInContext("__ctx.stepCount = 465;", hDec.sandbox);
+  hDec.start("opt_a_toggle_shield", { durationSec: 10.0, preserveHighCenteredState: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rSlice2 = hDec.tick(makeObs({
+    dt: 0.02, s1: "in_vehicle", engineRunning: true, waterFrac: 0.0, flowMagMean: 0.005,
     minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.8, landBearing: 0.0, landConf: 0.95 },
   }));
-  assert.equal(Number(hDec.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 0, "+8s gap MUST decay blue flash latch to 0!");
-  assert.equal(Number(hDec.sandbox.__INVEH_POLICE_FLASH_VETO_SEC__), 0, "+8s gap MUST decay police veto latch to 0!");
+  assert.equal(Number(hDec.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 0, "Slice 2 Frame 0 after +450 step jump (+9s) MUST decay blue flash latch to 0!");
+  assert.equal(Number(hDec.sandbox.__INVEH_POLICE_FLASH_VETO_SEC__), 0, "Slice 2 Frame 0 after +450 step jump (+9s) MUST decay police veto latch to 0!");
+  assert.notEqual(rSlice2.action && rSlice2.action.tag, "pos:evade_police_drive", "Slice 2 Frame 0 on clean 0★ MUST NOT falsely enter evade_police_drive!");
+  // Also verify live-Swift top-level `__stepCount` fallback when `ctx.stepCount === undefined`!
+  const hSw = createHost({ matcher: () => 0.0 });
+  vm.runInContext("var __stepCount = 10;", hSw.sandbox);
+  hSw.start("opt_a_toggle_shield", { durationSec: 10.0, preserveHighCenteredState: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  hSw.tick(makeObs({
+    dt: 0.02, s1: "in_vehicle", engineRunning: true, waterFrac: 0.0,
+    minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.94 },
+  }));
+  assert.equal(Number(hSw.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 6.0);
+  vm.runInContext("__stepCount = 465;", hSw.sandbox);
+  hSw.start("opt_a_toggle_shield", { durationSec: 10.0, preserveHighCenteredState: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  hSw.tick(makeObs({
+    dt: 0.02, s1: "in_vehicle", engineRunning: true, waterFrac: 0.0,
+    minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.8, landBearing: 0.0, landConf: 0.95 },
+  }));
+  assert.equal(Number(hSw.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 0, "live-Swift `__stepCount` fallback MUST decay blue latch to 0 across +455 ticks!");
 });
 
 test("Pit Stop 228 (v197 P1 — 2/2 Dead-End Construction Barricade Escalating 2.8s Hard Opposite-Lock Reverse on E228 c15 181ft BRAWLS): (a) across 2 consecutive low-displacement `ego_stuck_rev` triggers (persisting across 12s slice boundary via `preserveHighCenteredState: true`), the 2nd reverse escalates to `>= 2.7s` with hard opposite-lock `|lx| >= 0.85` after `<= 0.4s` straight-back (flipping opposite of 1st reverse sign, 0 K6, 0 `r2+l2`), (b) >= 2.0s clean street rolling resets `__FSM_BARRICADE_REV_STATE__.streak` back to 0!", () => {
