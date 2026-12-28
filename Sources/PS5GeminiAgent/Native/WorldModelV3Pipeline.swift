@@ -5634,7 +5634,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 destBearing: s1.route.destBearing,
                 lxNorm: prevLxN,
                 crashImpact: audioSnapshot.crashImpact,
-                isStuckRev: activeTagNow == "ego_stuck_rev"
+                isStuckRev: activeTagNow.contains("ego_stuck_rev")
             )
             if previewRelay.hasBEVSubscriber {
                 let shouldPub: Bool = lock.withLock {
