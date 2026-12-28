@@ -112,7 +112,9 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
     public let overheadCells: Int
     public let l5ContactLocked: Bool
     public let l5ContactCells: Int
+    public let cmdArcIdx: Int
     public let cmdArcClearM: Double
+    public let cmdArcBlocked: Bool
     public let corroboratedAebFlag: Bool
     public let dwaHorizonM: Double
     public let farCells: Int
@@ -152,7 +154,9 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
         overheadCells: Int = 0,
         l5ContactLocked: Bool = false,
         l5ContactCells: Int = 0,
+        cmdArcIdx: Int = 3,
         cmdArcClearM: Double = 5.5,
+        cmdArcBlocked: Bool = false,
         corroboratedAebFlag: Bool = false,
         dwaHorizonM: Double = 5.5,
         farCells: Int = 0,
@@ -191,7 +195,9 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
         self.overheadCells = max(0, overheadCells)
         self.l5ContactLocked = l5ContactLocked
         self.l5ContactCells = max(0, l5ContactCells)
+        self.cmdArcIdx = max(0, min(6, cmdArcIdx))
         self.cmdArcClearM = cmdArcClearM.isFinite ? max(0.0, min(16.0, cmdArcClearM)) : 0.0
+        self.cmdArcBlocked = cmdArcBlocked
         self.corroboratedAebFlag = corroboratedAebFlag
         self.dwaHorizonM = dwaHorizonM.isFinite ? max(5.5, min(16.0, dwaHorizonM)) : 5.5
         self.farCells = max(0, farCells)
@@ -221,7 +227,9 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
             "bestFwdArcIdx": bestFwdArcIdx,
             "bestFwdClearM": Self.r2(bestFwdClearM),
             "bestArcSteer": Self.r3(bestArcSteer),
+            "cmdArcIdx": cmdArcIdx,
             "cmdArcClearM": Self.r2(cmdArcClearM),
+            "cmdArcBlocked": cmdArcBlocked,
             "dwaHorizonM": Self.r2(dwaHorizonM),
             "bestRevDir": bestRevDir,
             "bestRevClearM": Self.r2(bestRevClearM),
@@ -3509,6 +3517,10 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     dwaRaw.score.0, dwaRaw.score.1, dwaRaw.score.2, dwaRaw.score.3, dwaRaw.score.4,
                     dwaRaw.score.5, dwaRaw.score.6, dwaRaw.score.7, dwaRaw.score.8, dwaRaw.score.9
                 ]
+                let blockedTuple = [
+                    dwaRaw.blocked.0, dwaRaw.blocked.1, dwaRaw.blocked.2, dwaRaw.blocked.3,
+                    dwaRaw.blocked.4, dwaRaw.blocked.5, dwaRaw.blocked.6
+                ]
                 let predBlockedTuple = [
                     dwaRaw.predBlocked.0, dwaRaw.predBlocked.1, dwaRaw.predBlocked.2, dwaRaw.predBlocked.3,
                     dwaRaw.predBlocked.4, dwaRaw.predBlocked.5, dwaRaw.predBlocked.6
@@ -3532,6 +3544,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 let leftClearM = max(fwdClear[0], max(fwdClear[1], fwdClear[2]))
                 let rightClearM = max(fwdClear[4], max(fwdClear[5], fwdClear[6]))
                 let cmdArcClearM = fwdClear[cmdArcIdx]
+                let cmdArcBlocked = (blockedTuple[cmdArcIdx] != 0)
                 // Red-Team #1879 Caveat #1 + #1904 Catch #2/#3 Corroborated AEB Flag:
                 //   post-speckle-filter cmd clearance <= 2.40m OR curved TTC <= 1.20s with <= 5.50m corridor occ!
                 let corroboratedAebFlag = (cmdArcClearM <= 2.40) || (minTtcSec <= 1.20 && dwaRaw.cmdCorridorOcc > 0)
@@ -3587,7 +3600,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     overheadCells: overheadCells,
                     l5ContactLocked: l5ContactCells > 0,
                     l5ContactCells: l5ContactCells,
+                    cmdArcIdx: cmdArcIdx,
                     cmdArcClearM: cmdArcClearM,
+                    cmdArcBlocked: cmdArcBlocked,
                     corroboratedAebFlag: corroboratedAebFlag,
                     dwaHorizonM: dwaHorizonM,
                     farCells: farCells,

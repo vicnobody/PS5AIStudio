@@ -429,6 +429,8 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                     && (typeof b.farCells === "number")
                     && (typeof b.lowCurbCells === "number")
                     && (typeof b.bestArcSteer === "number")
+                    && (typeof b.cmdArcIdx === "number")
+                    && (typeof b.cmdArcBlocked === "boolean")
                     && (typeof b.tallRoofGuardActive === "boolean")
                     && (typeof b.minTtcSec === "number")
                     && Array.isArray(b.tracks)
@@ -1348,6 +1350,70 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         }
         XCTAssertTrue(snapExt.tallRoofGuardActive, "tallRoofGuardActive must remain active during external vehicle check")
         XCTAssertGreaterThan(snapExt.dynCells, 0, "#1914: External upper vehicle body (`y=73..77 > prevEgoRoofVMin+2`) MUST NOT be masked by isTallRoofRim!")
+    }
+
+    func testV332CmdArcBlockedEmptyCurvedBoundaryVsRealObstacle() throws {
+        // `#1934` / `#1937`: Verify Metal directly exposes `cmdArcIdx` & `cmdArcBlocked` so empty curved arcs hitting
+        // the `±6.0m` lateral boundary report `cmdArcBlocked == false` (preventing false `bev16mSmoothAssist` slowdowns!),
+        // while a genuine obstacle on that same curved arc reports `cmdArcBlocked == true`!
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame()
+
+        // 1) Empty high-speed curved arc (`egoSpeed=0.45 -> v=21.6 m/s, dwaHorizonM=13.5m`) sweeping full-left (`lxNorm=-1.0 -> cmdArcIdx=0`)
+        //    and full-right (`lxNorm=+1.0 -> cmdArcIdx=6`): hits `±6.0m` lateral edge around `~8.25m`, MUST report `cmdArcBlocked == false`!
+        var snapLeftEmpty = V3BEV25cmSnapshot.empty
+        for i in 0..<4 {
+            snapLeftEmpty = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.45, flowMagMean: 0.06, flowYawRate: 0.0, flowDiv: 0.02,
+                r2Norm: 0.85, l2Norm: 0.0, gpsTarget: -1.0, dtSec: 0.033, nowTs: Double(i) * 0.033,
+                lxNorm: -1.0
+            )
+        }
+        XCTAssertEqual(snapLeftEmpty.cmdArcIdx, 0, "Full-left lxNorm=-1.0 must select cmdArcIdx=0")
+        XCTAssertGreaterThanOrEqual(snapLeftEmpty.dwaHorizonM, 13.0)
+        XCTAssertLessThan(snapLeftEmpty.cmdArcClearM, 10.0, "Curved Arc 0 terminates at ±6.0m lateral boundary (~8.25m, got \(snapLeftEmpty.cmdArcClearM))")
+        XCTAssertFalse(snapLeftEmpty.cmdArcBlocked, "#1934/#1937: Empty curved Arc 0 hitting ±6.0m lateral boundary MUST report cmdArcBlocked=false!")
+        XCTAssertFalse(snapLeftEmpty.corroboratedAebFlag)
+
+        let snapRightEmpty = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.45, flowMagMean: 0.06, flowYawRate: 0.0, flowDiv: 0.02,
+            r2Norm: 0.85, l2Norm: 0.0, gpsTarget: 1.0, dtSec: 0.033, nowTs: 0.20,
+            lxNorm: 1.0
+        )
+        XCTAssertEqual(snapRightEmpty.cmdArcIdx, 6, "Full-right lxNorm=+1.0 must select cmdArcIdx=6")
+        XCTAssertLessThan(snapRightEmpty.cmdArcClearM, 10.0)
+        XCTAssertFalse(snapRightEmpty.cmdArcBlocked, "#1934/#1937: Empty curved Arc 6 hitting ±6.0m lateral boundary MUST report cmdArcBlocked=false!")
+
+        // 2) Real concrete wall in right lane (`x=152..210, y=66..86, d=0.57 -> fwd~5.0m, lat~+1.23..+4.1m`)!
+        //    Arc 6 right wing (`+1.58m`) hits solidly -> `cmdArcBlocked == true`, while Arc 0 max right wing (`+0.84m`) stays `false`!
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame()
+        setSemRect(semWall, cls: 4, x0: 152, x1: 210, y0: 66, y1: 86, logitHi: 6.0)
+        setDepthRect(depWall, val: 0.57, x0: 152, x1: 210, y0: 66, y1: 86)
+        var snapRightHit = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snapRightHit = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.45, flowMagMean: 0.06, flowYawRate: 0.0, flowDiv: 0.02,
+                r2Norm: 0.85, l2Norm: 0.0, gpsTarget: 1.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                lxNorm: 1.0
+            )
+        }
+        XCTAssertEqual(snapRightHit.cmdArcIdx, 6)
+        XCTAssertTrue(snapRightHit.cmdArcBlocked, "#1937: Real obstacle sitting on right-curved Arc 6 MUST report cmdArcBlocked=true!")
+        XCTAssertLessThan(snapRightHit.cmdArcClearM, 5.0, "Real wall on Arc 6 must drop cmdArcClearM < 5.0m (got \(snapRightHit.cmdArcClearM))")
+
+        let snapLeftClear = sensor.update(
+            depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+            camPitchNorm: 0.0, egoSpeed: 0.45, flowMagMean: 0.06, flowYawRate: 0.0, flowDiv: 0.02,
+            r2Norm: 0.85, l2Norm: 0.0, gpsTarget: -1.0, dtSec: 0.033, nowTs: 1.20,
+            lxNorm: -1.0
+        )
+        XCTAssertEqual(snapLeftClear.cmdArcIdx, 0)
+        XCTAssertFalse(snapLeftClear.cmdArcBlocked, "Open left-curved Arc 0 away from right wall MUST stay cmdArcBlocked=false!")
     }
 
     func testMetalBEVSpeedBenchmarkUnder0p5ms() throws {
