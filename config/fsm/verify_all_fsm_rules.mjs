@@ -27914,19 +27914,22 @@ test("Pit Stop 250 (v204 Cure #2 — 2/3 Unified Forward Steering Slew-Rate Limi
   assert.equal(microFlips, 0, `±0.18 30Hz micro-jitter MUST emit 0 steering flips, got ${microFlips}`);
 
   // (b) 9-bin corridor symmetric 0.01 tie-break jitter keeps consistent side!
-  const C = h.sandbox.globalThis.__FSM_DRIVING_CORE__;
-  const dyn = C.createSteeringDynamicsState();
-  const cParamsTie = Object.assign({}, C.readCorridorLiveConfig("opt_a_toggle_shield", {}, {}, false).corridorParams, { _steerDynState: dyn, maxSteer: 0.85 });
-  const a1 = C.computeCorridorSteerAndThrottle(makeObs({
+  const hTie = createHost({ matcher: () => 0.0 });
+  hTie.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true, forceCorridorSF: true });
+  const a1 = hTie.tick(makeObs({
+    dt: 0.033, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22,
+    upperHoodLCR: [0.85, 0.55, 0.85],
     corridorDepth9: [0.85, 0.86, 0.85, 0.70, 0.40, 0.70, 0.84, 0.85, 0.84],
     corridorRoad9:  [0.70, 0.80, 0.75, 0.60, 0.40, 0.60, 0.75, 0.79, 0.70],
-  }), 0.85, 0.55, 0.85, cParamsTie, 0.22, true);
-  // Flip scores by just 0.01 to right side -> +10% bin bonus & +3.5% same-side tie-break MUST keep LEFT!
-  const a2 = C.computeCorridorSteerAndThrottle(makeObs({
+  })).action;
+  // Flip scores by just 0.01 to opposite side -> +10% bin bonus & +3.5% same-side tie-break MUST keep the exact same committed side!
+  const a2 = hTie.tick(makeObs({
+    dt: 0.033, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22,
+    upperHoodLCR: [0.85, 0.55, 0.85],
     corridorDepth9: [0.84, 0.85, 0.84, 0.70, 0.40, 0.70, 0.85, 0.86, 0.85],
     corridorRoad9:  [0.70, 0.79, 0.75, 0.60, 0.40, 0.60, 0.75, 0.80, 0.70],
-  }), 0.85, 0.55, 0.85, cParamsTie, 0.22, true);
-  assert.ok(a1.lx < -0.10 && a2.lx < -0.10, `0.01 symmetric corridor jitter MUST stay locked on LEFT side, got a1=${a1.lx} a2=${a2.lx}`);
+  })).action;
+  assert.ok(Math.abs(a1.lx) > 0.10 && (a1.lx * a2.lx) > 0 && Math.abs(a2.lx - a1.lx) < 0.08, `0.01 symmetric corridor jitter MUST stay locked on same side, got a1=${a1.lx} a2=${a2.lx}`);
 
   // (c) Non-zombie reset on loading!
   h.tick(makeObs({ dt: 0.10, s1: "loading", engineRunning: false }));

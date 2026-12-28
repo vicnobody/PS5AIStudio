@@ -1032,6 +1032,12 @@
       // 1★ Finish-to-Bay priority remain rock-solid between OCR samples!
       if (obs.s1 === "loading" || obs.s1 === "cutscene") {
         globalThis.__FSM_HUD_DIST_STATE__ = null;
+        unifiedSlew.initialized = false;
+        unifiedSlew.lx = 0.0;
+        unifiedSlew.holdSign = 0;
+        unifiedSlew.holdSec = 0.0;
+        unifiedSlew.crashCutLockSec = 0.0;
+        unifiedSlew.crashCutLockedSign = 0;
       } else if (
         ocrDistMilesNow !== null &&
         obs.s1 !== "menu" &&
