@@ -207,6 +207,14 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertTrue(lastSnap.wallPinZeroMotion)
         XCTAssertGreaterThanOrEqual(lastSnap.frontStaticMax, 0.45, "Wall directly ahead at ~3.0m must populate frontStaticMax >= 0.45")
         XCTAssertLessThan(lastSnap.fwdArcClearM[3], 3.5, "Center straight DWA arc must detect front wall and stop before 3.5m")
+
+        // Red-Team #1769 Blocker #2: reset() must wipe prior-episode static walls & wall-pin counters cleanly!
+        sensor.reset()
+        XCTAssertEqual(sensor.wallPinFrameCount, 0)
+        XCTAssertEqual(sensor.cumulativeWallPinDriftM, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(sensor.currentGridFrame.snapshot.staticCells, 0)
+        XCTAssertEqual(sensor.currentGridFrame.snapshot.frontStaticMax, 0.0, accuracy: 1e-9)
+        XCTAssertTrue(sensor.currentGridFrame.compactCells48x48.allSatisfy { $0 == 0 })
     }
 
     func testCatchAPalmCanopyAboveHorizonAndVegRejection() throws {

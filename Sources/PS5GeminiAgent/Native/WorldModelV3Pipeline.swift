@@ -4625,6 +4625,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             lastMinimapNavCameraUp = false
             lastMinimapNavAllowUnringed = false
             metalLaneSensor.resetCache()
+            metalBEVSensor.reset()
+            lastBEVRadarPublishTs = 0
             metalVisionPreprocessor.resetCache()
             lastProcessedFrameKey = 0
             hasProcessedFrameKey = false

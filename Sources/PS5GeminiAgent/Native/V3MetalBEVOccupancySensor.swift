@@ -670,15 +670,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
     }
 
-    // Pass 4 (FUSED 281-THREAD 1D DISPATCH):
+    // Pass 4 (FUSED 280-THREAD 1D DISPATCH — strictly READ-ONLY `const device BEVState& st` -> ZERO GPU race!):
     //   tid 0..255   -> O(1) ground-contact static column projection (ZERO 85-row loop!)
     //   tid 256..279 -> Project CenterNet Dynamic Vehicle/Person boxes (<= 24 boxes)
-    //   tid 280      -> Update vHor & kScale EMA for next frame
     kernel void bev_cols_dyn_and_state(
         const device void* depBuf [[buffer(0)]],
         const device uchar* semCls [[buffer(1)]],
         const device uint* histBuf [[buffer(2)]],
-        device BEVState* st [[buffer(3)]],
+        const device BEVState& st [[buffer(3)]],
         const device BEVDynBox* boxes [[buffer(4)]],
         const device uint* statsIn [[buffer(5)]],
         device atomic_uint* instStatic [[buffer(6)]],
@@ -696,12 +695,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
 
             if (vBase + 2 < int(SEM_H)) {
                 int checkV = min(int(SEM_H) - 1, vBase + 2);
-                if (isAnalyticExcl(fu, float(checkV), *st) && vBase < int(float(SEM_H) * 0.56f)) {
+                if (isAnalyticExcl(fu, float(checkV), st) && vBase < int(float(SEM_H) * 0.56f)) {
                     return;
                 }
             }
 
-            float thetaY = atan((float(vBase) - st->vHor) / FY_PX);
+            float thetaY = atan((float(vBase) - st.vHor) / FY_PX);
             if (thetaY <= BELOW_HOR_MIN_RAD) return;
             float zC = CAM_HEIGHT_M / tan(thetaY);
 
@@ -711,8 +710,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             } else {
                 float dBase = readScalar(depBuf, uint(vBase) * u.depStrideH + tid * u.depStrideW, u.depIsFP16);
                 if (zC <= 14.0f && dBase > 0.25f) {
-                    float dGround = clamp(st->kScale / max(zC, 1.5f), 0.0f, 1.0f);
-                    float zDep = st->kScale / dBase;
+                    float dGround = clamp(st.kScale / max(zC, 1.5f), 0.0f, 1.0f);
+                    float zDep = st.kScale / dBase;
                     if (zDep < zC && (dBase - dGround) > 0.12f) {
                         zC = 0.65f * zC + 0.35f * max(zDep, zC * 0.72f);
                     }
@@ -750,7 +749,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             int uRMatch = u0;
             for (int v = v0; v <= v1; v += stepV) {
                 for (int uu = u0; uu <= u1; uu += stepU) {
-                    if (isAnalyticExcl(float(uu), float(v), *st)) continue;
+                    if (isAnalyticExcl(float(uu), float(v), st)) continue;
                     validN += 1u;
                     uint cls = uint(semCls[uint(v) * SEM_W + uint(uu)]);
                     if (cls == targetSem) {
@@ -773,7 +772,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 int spanU = max(1, uRMatch - uLMatch);
                 int spanV = max(1, vBotMatch - v0);
                 int vBotSem = min(int(SEM_H) - 1, vBotMatch - int(0.06f * float(spanV)));
-                vBot = isAnalyticExcl(float((uLMatch + uRMatch) / 2), float(boxBotFallback), *st)
+                vBot = isAnalyticExcl(float((uLMatch + uRMatch) / 2), float(boxBotFallback), st)
                     ? max(vBotSem, boxBotFallback)
                     : vBotSem;
                 uL = uLMatch + int(0.10f * float(spanU));
@@ -785,7 +784,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 uR = u1;
             }
 
-            float thetaY = atan((float(vBot) - st->vHor) / FY_PX);
+            float thetaY = atan((float(vBot) - st.vHor) / FY_PX);
             if (thetaY <= BELOW_HOR_MIN_RAD) return;
             float zBot = CAM_HEIGHT_M / tan(thetaY);
             if (zBot < 2.2f || zBot > (CAM_BEHIND_EGO_M + FWD_MAX_M + 1.0f)) return;
@@ -813,11 +812,33 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     atomicMaxScaled(instDyn, r, c, valD);
                 }
             }
-            return;
         }
+    }
 
-        if (tid == SEM_W + MAX_DYN_BOXES) {
-            st->dynBoxCount = min(statsIn[5], MAX_DYN_BOXES);
+    // Pass 5: Fuse Dual-Layer Memory + Red-Team #1764 dyn_occ road-clear + stats + compact 48x48 + race-free state EMA (idx==0)!
+    kernel void bev_fuse_stats(
+        device float* curStatic [[buffer(0)]],
+        device float* curWater [[buffer(1)]],
+        device float* curDyn [[buffer(2)]],
+        device float* curRoad [[buffer(3)]],
+        const device uint* instStatic [[buffer(4)]],
+        const device uint* instWater [[buffer(5)]],
+        const device uint* instDyn [[buffer(6)]],
+        const device uint* instRoad [[buffer(7)]],
+        device uchar* compactOut [[buffer(8)]],
+        device atomic_uint* statsOut [[buffer(9)]],
+        const device uint* histBuf [[buffer(10)]],
+        device BEVState* st [[buffer(11)]],
+        constant BEVUniforms& u [[buffer(12)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= GRID_N || gid.y >= GRID_N) return;
+        uint idx = gid.y * GRID_N + gid.x;
+
+        // Race-free vHor / kScale / dynBoxCount EMA update strictly AFTER serial barrier following Pass 3 & Pass 4!
+        if (idx == 0u) {
+            uint boxCntRaw = atomic_load_explicit(&statsOut[5], memory_order_relaxed);
+            st->dynBoxCount = min(boxCntRaw, MAX_DYN_BOXES);
             uint roadTotal = 0u;
             uint skyTotal = 0u;
             for (uint r = 0u; r < SEM_H; ++r) {
@@ -876,24 +897,6 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 }
             }
         }
-    }
-
-    // Pass 5: Fuse Dual-Layer Memory + Red-Team #1764 dyn_occ road-clear + stats + compact 48x48 visualization byte
-    kernel void bev_fuse_stats(
-        device float* curStatic [[buffer(0)]],
-        device float* curWater [[buffer(1)]],
-        device float* curDyn [[buffer(2)]],
-        device float* curRoad [[buffer(3)]],
-        const device uint* instStatic [[buffer(4)]],
-        const device uint* instWater [[buffer(5)]],
-        const device uint* instDyn [[buffer(6)]],
-        const device uint* instRoad [[buffer(7)]],
-        device uchar* compactOut [[buffer(8)]],
-        device atomic_uint* statsOut [[buffer(9)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (gid.x >= GRID_N || gid.y >= GRID_N) return;
-        uint idx = gid.y * GRID_N + gid.x;
 
         float latM = -LAT_HALF_M + (float(gid.x) + 0.5f) * CELL_M;
         float fwdM = FWD_MAX_M - (float(gid.y) + 0.5f) * CELL_M;
@@ -1409,7 +1412,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 enc.dispatchThreads(MTLSize(width: Self.semW, height: Self.semH, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
 
-                // Pass 4 (FUSED 281 threads): O(1) column baselines + CenterNet dyn boxes + vHor/kScale EMA
+                // Pass 4 (FUSED 280 threads — strictly read-only stateBuf -> ZERO GPU data race!):
                 enc.setComputePipelineState(psoColsDynAndState)
                 enc.setBuffer(depStaged.0, offset: depStaged.1, index: 0)
                 enc.setBuffer(semClsBuf, offset: 0, index: 1)
@@ -1420,10 +1423,10 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 enc.setBuffer(instStaticU, offset: 0, index: 6)
                 enc.setBuffer(instDynU, offset: 0, index: 7)
                 enc.setBytes(&uniforms, length: MemoryLayout<BEVUniforms>.stride, index: 8)
-                enc.dispatchThreads(MTLSize(width: Self.semW + Self.maxDynBoxes + 1, height: 1, depth: 1),
+                enc.dispatchThreads(MTLSize(width: Self.semW + Self.maxDynBoxes, height: 1, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
 
-                // Pass 5: Fuse Dual-Layer Memory + Red-Team #1764 dyn_occ road-clear + stats + compact 48x48
+                // Pass 5: Fuse Dual-Layer Memory + Red-Team #1764 dyn_occ road-clear + stats + compact 48x48 + race-free state EMA!
                 enc.setComputePipelineState(psoFuseStats)
                 enc.setBuffer(cStatic, offset: 0, index: 0)
                 enc.setBuffer(cWater, offset: 0, index: 1)
@@ -1435,6 +1438,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 enc.setBuffer(instRoadU, offset: 0, index: 7)
                 enc.setBuffer(compactGridBuf, offset: 0, index: 8)
                 enc.setBuffer(statsU, offset: 0, index: 9)
+                enc.setBuffer(histBuf, offset: 0, index: 10)
+                enc.setBuffer(stateBuf, offset: 0, index: 11)
+                enc.setBytes(&uniforms, length: MemoryLayout<BEVUniforms>.stride, index: 12)
                 enc.dispatchThreads(MTLSize(width: Self.gridN, height: Self.gridN, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
 
