@@ -10,20 +10,30 @@ import CoreVideo
 import Foundation
 import QuartzCore
 
-/// Direct zero-SwiftUI-redraw 60 FPS `CALayer.contents` relay for V2.2 Depth & SemSeg previews.
+/// Weak sink protocol for zero-copy Metal 3D Occupancy Voxel live views (`V3MetalBEVVoxel3DView`).
+public protocol V3BEVGridFrameSink: AnyObject {
+    func didReceiveBEVGridFrame(_ frame: V3BEV25cmGridFrame)
+}
+
+/// Direct zero-SwiftUI-redraw 60 FPS `CALayer.contents` relay for V2.2 Depth & SemSeg previews + BEV 2D/3D Occupancy.
 public final class V3PreviewLayerRelay: @unchecked Sendable {
     public enum Channel { case depth, semSeg, depthFog, semSegVivid, bev25cm }
+    private struct WeakLayerBox { weak var layer: CALayer? }
+    private struct WeakBEV3DSinkBox { weak var sink: V3BEVGridFrameSink? }
+
     private let lock = NSLock()
     private weak var depthLayer: CALayer?
     private weak var semSegLayer: CALayer?
     private weak var depthFogLayer: CALayer?
     private weak var semSegVividLayer: CALayer?
-    private weak var bev25cmLayer: CALayer?
+    private var bev25cmLayers: [WeakLayerBox] = []
+    private var bev3DSinks: [WeakBEV3DSinkBox] = []
     private var lastDepth: CGImage?
     private var lastSemSeg: CGImage?
     private var lastDepthFog: CGImage?
     private var lastSemSegVivid: CGImage?
     private var lastBEV25cm: CGImage?
+    private var lastBEVGridFrame: V3BEV25cmGridFrame?
     private var previewTimestamps: [Double] = []
 
     public init() {}
@@ -33,7 +43,52 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
     }
 
     public var hasBEVSubscriber: Bool {
-        lock.withLock { bev25cmLayer != nil }
+        lock.withLock {
+            bev25cmLayers.removeAll { $0.layer == nil }
+            return !bev25cmLayers.isEmpty
+        }
+    }
+
+    public var hasBEV3DSubscriber: Bool {
+        lock.withLock {
+            bev3DSinks.removeAll { $0.sink == nil }
+            return !bev3DSinks.isEmpty
+        }
+    }
+
+    public func attachBEV3DSink(_ sink: V3BEVGridFrameSink) {
+        let initial: V3BEV25cmGridFrame? = lock.withLock {
+            bev3DSinks.removeAll { $0.sink == nil }
+            if !bev3DSinks.contains(where: { $0.sink === sink }) {
+                bev3DSinks.append(WeakBEV3DSinkBox(sink: sink))
+            }
+            return lastBEVGridFrame
+        }
+        if let initial {
+            DispatchQueue.main.async { [weak sink] in
+                sink?.didReceiveBEVGridFrame(initial)
+            }
+        }
+    }
+
+    public func detachBEV3DSink(_ sink: V3BEVGridFrameSink) {
+        lock.withLock {
+            bev3DSinks.removeAll { $0.sink == nil || $0.sink === sink }
+        }
+    }
+
+    public func publishBEVGridFrame(_ frame: V3BEV25cmGridFrame) {
+        let targets: [V3BEVGridFrameSink] = lock.withLock {
+            lastBEVGridFrame = frame
+            bev3DSinks.removeAll { $0.sink == nil }
+            return bev3DSinks.compactMap { $0.sink }
+        }
+        guard !targets.isEmpty else { return }
+        DispatchQueue.main.async {
+            for s in targets {
+                s.didReceiveBEVGridFrame(frame)
+            }
+        }
     }
 
     public func attach(layer: CALayer, channel: Channel) {
@@ -52,7 +107,10 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
                 semSegVividLayer = layer
                 return lastSemSegVivid
             case .bev25cm:
-                bev25cmLayer = layer
+                bev25cmLayers.removeAll { $0.layer == nil }
+                if !bev25cmLayers.contains(where: { $0.layer === layer }) {
+                    bev25cmLayers.append(WeakLayerBox(layer: layer))
+                }
                 return lastBEV25cm
             }
         }
@@ -73,21 +131,36 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
             case .semSeg: semSegLayer = nil
             case .depthFog: depthFogLayer = nil
             case .semSegVivid: semSegVividLayer = nil
-            case .bev25cm: bev25cmLayer = nil
+            case .bev25cm: bev25cmLayers.removeAll()
+            }
+        }
+    }
+
+    public func detach(layer: CALayer, channel: Channel) {
+        lock.withLock {
+            switch channel {
+            case .depth: if depthLayer === layer { depthLayer = nil }
+            case .semSeg: if semSegLayer === layer { semSegLayer = nil }
+            case .depthFog: if depthFogLayer === layer { depthFogLayer = nil }
+            case .semSegVivid: if semSegVividLayer === layer { semSegVividLayer = nil }
+            case .bev25cm: bev25cmLayers.removeAll { $0.layer == nil || $0.layer === layer }
             }
         }
     }
 
     public func publishBEV(_ image: CGImage) {
-        let target: CALayer? = lock.withLock {
+        let targets: [CALayer] = lock.withLock {
             lastBEV25cm = image
-            return bev25cmLayer
+            bev25cmLayers.removeAll { $0.layer == nil }
+            return bev25cmLayers.compactMap { $0.layer }
         }
-        guard let target else { return }
+        guard !targets.isEmpty else { return }
         DispatchQueue.main.async {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            target.contents = image
+            for layer in targets {
+                layer.contents = image
+            }
             CATransaction.commit()
         }
     }
@@ -5636,7 +5709,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 crashImpact: audioSnapshot.crashImpact,
                 isStuckRev: activeTagNow.contains("ego_stuck_rev")
             )
-            if previewRelay.hasBEVSubscriber {
+            if previewRelay.hasBEVSubscriber || previewRelay.hasBEV3DSubscriber {
                 let shouldPub: Bool = lock.withLock {
                     if nowTs - lastBEVRadarPublishTs >= 0.05 {
                         lastBEVRadarPublishTs = nowTs
@@ -5644,8 +5717,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                     return false
                 }
-                if shouldPub, let img = V3MetalBEVOccupancySensor.renderRadarCGImage(frame: metalBEVSensor.currentGridFrame, pixelSize: 192) {
-                    previewRelay.publishBEV(img)
+                if shouldPub {
+                    let gridFrame = metalBEVSensor.currentGridFrame
+                    if previewRelay.hasBEV3DSubscriber {
+                        previewRelay.publishBEVGridFrame(gridFrame)
+                    }
+                    if previewRelay.hasBEVSubscriber,
+                       let img = V3MetalBEVOccupancySensor.renderRadarCGImage(frame: gridFrame, pixelSize: 256) {
+                        previewRelay.publishBEV(img)
+                    }
                 }
             }
             return snap
@@ -6016,7 +6096,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 crashImpact: audioSnapshot.crashImpact,
                 isStuckRev: false
             )
-            if previewRelay.hasBEVSubscriber {
+            if previewRelay.hasBEVSubscriber || previewRelay.hasBEV3DSubscriber {
                 let shouldPub: Bool = lock.withLock {
                     if nowTs - lastBEVRadarPublishTs >= 0.05 {
                         lastBEVRadarPublishTs = nowTs
@@ -6024,8 +6104,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                     return false
                 }
-                if shouldPub, let img = V3MetalBEVOccupancySensor.renderRadarCGImage(frame: metalBEVSensor.currentGridFrame, pixelSize: 192) {
-                    previewRelay.publishBEV(img)
+                if shouldPub {
+                    let gridFrame = metalBEVSensor.currentGridFrame
+                    if previewRelay.hasBEV3DSubscriber {
+                        previewRelay.publishBEVGridFrame(gridFrame)
+                    }
+                    if previewRelay.hasBEVSubscriber,
+                       let img = V3MetalBEVOccupancySensor.renderRadarCGImage(frame: gridFrame, pixelSize: 256) {
+                        previewRelay.publishBEV(img)
+                    }
                 }
             }
             return snap

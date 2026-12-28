@@ -208,9 +208,10 @@ public struct WorldModelV3DashboardView: View {
                             }
                         )
 
-                        // Step-2 Apple M4 Metal GPU 25cm Dual-Layer BEV Occupancy Mini-Radar (Shadow / Advisory Only)
+                        // Step-2 Apple M4 Metal GPU 25cm Dual-Layer BEV 3D/2D/Dual Occupancy Card
                         V3BEV25cmMiniRadarCard(
                             previewRelay: model.worldModelV3.previewRelay,
+                            initialGridFrame: model.worldModelV3.latestBEVGridFrame,
                             bev: out.bev25cm
                         )
 
@@ -346,7 +347,7 @@ private enum V3Palette {
     ]
 }
 
-private struct V3CardContainer<Content: View>: View {
+struct V3CardContainer<Content: View>: View {
     let accent: Color
     let content: Content
 
@@ -370,7 +371,7 @@ private struct V3CardContainer<Content: View>: View {
 
 // MARK: - 1. Header & Hardware Bar
 
-private struct V3HeaderHardwareBar: View {
+struct V3HeaderHardwareBar: View {
     let modelVersionTag: String
     let isV3Model: Bool
     let isLoaded: Bool
@@ -632,7 +633,7 @@ private struct V3HeaderHardwareBar: View {
 
 // MARK: - 1B. V3 Telemetry & Safety Watchdog Status Bar (Item 5)
 
-private struct V3StatusIndicatorsBar: View {
+struct V3StatusIndicatorsBar: View {
     let v3: V3TelemetrySnapshot
     let k1k5: V3RuntimeWatchdogK1K5.Snapshot
     let stageRegressionCount: Int
@@ -1842,7 +1843,7 @@ private struct V3S1PerceptionMatrixCard: View {
 
 // MARK: - 4b. VLM / LLM / Jev Output Card (Menu Reading, Strategic Reasoning, Local Jev)
 
-private struct V3VLMAndLLMOutputCard: View {
+struct V3VLMAndLLMOutputCard: View {
     @ObservedObject var model: NativePS5StudioModel
     let needsVLMMenuAssist: Bool
 
@@ -2518,7 +2519,7 @@ private struct V3FSMStatusBanner: View {
 
 // MARK: - 6. RL / BC Rollout Recording & Data Collection Card
 
-private struct V3RolloutRecorderCard: View {
+struct V3RolloutRecorderCard: View {
     let isRecording: Bool
     let recordedFrames: Int
     let humanTakeoverFrames: Int
@@ -2641,7 +2642,7 @@ private struct V3RolloutRecorderCard: View {
     }
 }
 
-private struct V3CounterTile: View {
+struct V3CounterTile: View {
     let label: String
     let value: String
     let tint: Color
@@ -2672,186 +2673,17 @@ private struct V3CounterTile: View {
 
 // MARK: - Step-2 Live 25cm Metal GPU 2D BEV Dual-Layer Occupancy Mini-Radar Card (Shadow / Advisory Only)
 
-private struct V3BEV25cmMiniRadarCard: View {
+struct V3BEV25cmMiniRadarCard: View {
     let previewRelay: V3PreviewLayerRelay
+    let initialGridFrame: V3BEV25cmGridFrame
     let bev: V3BEV25cmSnapshot
 
-    private var revDirLabel: String {
-        switch bev.bestRevDir {
-        case -1: return "↖左倒"
-        case 1: return "↗右倒"
-        default: return "↓直倒"
-        }
-    }
-
-    private var ttcLabel: String {
-        if bev.minTtcSec >= 90.0 { return "SAFE" }
-        return String(format: "TTC %.1fs", bev.minTtcSec)
-    }
-
-    private var ttcColor: Color {
-        if bev.minTtcSec < 1.5 { return .red }
-        if bev.minTtcSec < 3.0 { return .orange }
-        return .mint
-    }
-
-    private var depthShortBadge: String {
-        bev.modelDepthVersion.lowercased().contains("dav2") ? "DAV2" : "V31"
-    }
-
     var body: some View {
-        V3CardContainer(accent: .cyan.opacity(0.65)) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 5) {
-                    Text("🧭 BEV V3.3 16m 3D-Voxel (48×64×8)")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.cyan)
-                    Text("SHADOW")
-                        .font(.system(size: 8, weight: .black, design: .monospaced))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Color.purple.opacity(0.24))
-                        .foregroundColor(.purple)
-                        .cornerRadius(3)
-                    if bev.bev3dVoxelActive {
-                        Text("16m")
-                            .font(.system(size: 8, weight: .black, design: .monospaced))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.cyan.opacity(0.22))
-                            .foregroundColor(Color(red: 0.45, green: 0.88, blue: 1.0))
-                            .cornerRadius(3)
-                    }
-                    if bev.minimapPriorActive {
-                        Text("MAP")
-                            .font(.system(size: 8, weight: .black, design: .monospaced))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.indigo.opacity(0.32))
-                            .foregroundColor(Color(red: 0.72, green: 0.74, blue: 1.0))
-                            .cornerRadius(3)
-                    }
-                    if bev.l5ContactLocked {
-                        Text("L5")
-                            .font(.system(size: 8, weight: .black, design: .monospaced))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.pink.opacity(0.28))
-                            .foregroundColor(Color(red: 1.0, green: 0.35, blue: 0.88))
-                            .cornerRadius(3)
-                    }
-                    if bev.corroboratedAebFlag {
-                        Text("AEB")
-                            .font(.system(size: 8, weight: .black, design: .monospaced))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.red.opacity(0.30))
-                            .foregroundColor(.red)
-                            .cornerRadius(3)
-                    }
-                    Text(ttcLabel)
-                        .font(.system(size: 8, weight: .black, design: .monospaced))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(ttcColor.opacity(0.22))
-                        .foregroundColor(ttcColor)
-                        .cornerRadius(3)
-                    if bev.wallPinZeroMotion {
-                        Text("0.000m 鎖定")
-                            .font(.system(size: 8, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.mint.opacity(0.20))
-                            .foregroundColor(.mint)
-                            .cornerRadius(3)
-                    }
-                    Spacer(minLength: 2)
-                    Text(String(format: "GPU %.2fms", bev.bevGpuMs))
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundColor(bev.bevGpuMs <= 0.80 ? .mint : .orange)
-                }
-
-                HStack(alignment: .top, spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(Color(red: 0.035, green: 0.048, blue: 0.075))
-                        V3LiveCALayerImageView(relay: previewRelay, channel: .bev25cm, pixelated: false)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                    .frame(width: 122, height: 122)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke((bev.frontStaticMax >= 0.45 || bev.minTtcSec < 1.5) ? Color.red.opacity(0.80) : Color.cyan.opacity(0.35), lineWidth: 1)
-                    )
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
-                            V3CounterTile(
-                                label: "前向最佳 Arc#\(bev.bestFwdArcIdx)",
-                                value: String(format: "%.2fm", bev.bestFwdClearM),
-                                tint: bev.bestFwdClearM >= 3.0 ? .cyan : (bev.bestFwdClearM >= 1.5 ? .yellow : .red)
-                            )
-                            V3CounterTile(
-                                label: "倒車 \(revDirLabel)",
-                                value: String(format: "%.2fm", bev.bestRevClearM),
-                                tint: .mint
-                            )
-                        }
-                        HStack(spacing: 6) {
-                            V3CounterTile(
-                                label: "左 / 右淨空",
-                                value: String(format: "%.1f / %.1fm", bev.leftClearM, bev.rightClearM),
-                                tint: .white
-                            )
-                            V3CounterTile(
-                                label: "正前峰值 / 追蹤",
-                                value: String(format: "%.0f%% · %dT", bev.frontStaticMax * 100.0, bev.tracks.count),
-                                tint: bev.frontStaticMax >= 0.45 ? .red : (bev.tracks.isEmpty ? .green : .yellow)
-                            )
-                        }
-                        HStack(spacing: 7) {
-                            Text("■靜\(bev.staticCells)")
-                                .foregroundColor(Color(red: 0.95, green: 0.30, blue: 0.30))
-                            Text("■動\(bev.dynCells)")
-                                .foregroundColor(.orange)
-                            Text("■路\(bev.roadCells)")
-                                .foregroundColor(.green)
-                            if bev.farCells > 0 {
-                                Text("■遠\(bev.farCells)")
-                                    .foregroundColor(Color(red: 0.55, green: 0.85, blue: 1.0))
-                            }
-                            if bev.lowCurbCells > 0 {
-                                Text("■緣\(bev.lowCurbCells)")
-                                    .foregroundColor(Color(red: 0.16, green: 0.90, blue: 0.82))
-                            }
-                            if bev.overheadCells > 0 {
-                                Text("■頂\(bev.overheadCells)")
-                                    .foregroundColor(Color(red: 0.35, green: 0.85, blue: 1.0))
-                            }
-                            if bev.l5ContactCells > 0 {
-                                Text("■碰\(bev.l5ContactCells)")
-                                    .foregroundColor(Color(red: 1.0, green: 0.35, blue: 0.88))
-                            }
-                            if bev.minimapBldgCells > 0 {
-                                Text("■圖\(bev.minimapBldgCells)")
-                                    .foregroundColor(Color(red: 0.65, green: 0.66, blue: 1.0))
-                            }
-                            if bev.waterCells > 0 {
-                                Text("■水\(bev.waterCells)")
-                                    .foregroundColor(.blue)
-                            }
-                            Spacer(minLength: 2)
-                            Text(String(format: "P%+.1f° %@%@", bev.pitchDeg, depthShortBadge, bev.predDwaBlockedArcs > 0 ? " ⚡P" : ""))
-                                .foregroundColor(.secondary)
-                        }
-                        .font(.system(size: 8.2, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-        }
+        V3BEVOccupancyViewportCard(
+            previewRelay: previewRelay,
+            initialGridFrame: initialGridFrame,
+            bev: bev,
+            style: .standard
+        )
     }
 }

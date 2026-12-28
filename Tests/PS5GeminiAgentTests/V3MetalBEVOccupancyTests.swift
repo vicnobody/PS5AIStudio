@@ -1459,4 +1459,159 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertLessThan(p50, 0.80, "BEV V3.3 Metal end-to-end Wall P50 latency MUST be < 0.80 ms on M4 GPU (got \(p50) ms)")
         XCTAssertLessThan(kP50, 0.35, "BEV V3.3 Metal pure GPU kernel P50 MUST be < 0.35 ms on M4 GPU (got \(kP50) ms)")
     }
+
+    func testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let renderer = V3MetalBEVVoxel3DRenderer()
+        XCTAssertTrue(renderer.isMetalActive, "3D Voxel Metal renderer MUST initialize cleanly: \(renderer.initError ?? "")")
+
+        // 1. Verify additive voxelZMask64x48 from real Metal sensor pass (wall + overhead bridge + road + dyn vehicle)
+        let (dep, sem, hm, wh) = try makeOpenRoadFrame(dataType: .float16)
+        // Left concrete barrier wall (x0=10..56, y0=60..112)
+        setSemRect(sem, cls: 4, x0: 10, x1: 56, y0: 60, y1: 112, logitHi: 5.0)
+        // Right barrier wall (x0=198..246, y0=60..112)
+        setSemRect(sem, cls: 4, x0: 198, x1: 246, y0: 60, y1: 112, logitHi: 5.0)
+        // Overhead highway bridge beam (>2.1m above road at y=36..54)
+        setSemRect(sem, cls: 4, x0: 70, x1: 186, y0: 36, y1: 54, logitHi: 5.0)
+        for y in 36..<54 {
+            for x in 70..<186 {
+                dep[[0, 0, y, x] as [NSNumber]] = NSNumber(value: Float(0.42))
+            }
+        }
+        // Dynamic car ahead-right
+        setSemRect(sem, cls: 3, x0: 138, x1: 168, y0: 70, y1: 96, logitHi: 5.0)
+        setDetPeak(hm, wh, ci: 0, gx: 38, gy: 21, logit: 2.3, bw: 0.13, bh: 0.16)
+
+        for i in 0..<4 {
+            _ = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.28, flowMagMean: 0.04, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.72, l2Norm: 0.0, gpsTarget: -0.15, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                lxNorm: 0.0
+            )
+        }
+        let liveFrame = sensor.currentGridFrame
+        XCTAssertEqual(liveFrame.voxelZMask64x48.count, V3MetalBEVOccupancySensor.gridCells)
+        let wallMaskCount = liveFrame.voxelZMask64x48.filter { ($0 & 0x3E) != 0 }.count
+        XCTAssertGreaterThan(wallMaskCount, 20, "Live Metal sensor MUST populate additive Z-slice bitmask for 3D walls (got \(wallMaskCount))")
+
+        // 2. Construct rich showcase 64x48x8 dual-res frame (road, low curbs, varied-height crimson walls,
+        //    amber dynamic vehicle + Kalman track, floating translucent cyan >2.1m highway overpass ABOVE road,
+        //    curved DWA arcs with cmdArcIdx & bestFwdArcIdx, and pulsing magenta L5 halo!)
+        var cells = Array(repeating: UInt8(0), count: V3MetalBEVOccupancySensor.gridCells)
+        var zMask = Array(repeating: UInt8(0), count: V3MetalBEVOccupancySensor.gridCells)
+        let gw = V3MetalBEVOccupancySensor.gridW
+        let gh = V3MetalBEVOccupancySensor.gridH
+        for r in 0..<gh {
+            for c in 0..<gw {
+                let idx = r * gw + c
+                let latM = -6.0 + (Double(c) + 0.5) * 0.25
+                let fwdM = V3MetalBEVOccupancySensor.rowToFwdM(r)
+                let inEgo = abs(latM) <= 1.0 && abs(fwdM) <= 2.25
+                if inEgo { continue }
+                if abs(latM) <= 3.75 {
+                    cells[idx] = 36 // Road surface
+                }
+                // Teal low-curbs at road shoulders
+                if abs(latM) >= 3.75 && abs(latM) < 4.35 {
+                    cells[idx] = 226
+                    zMask[idx] |= 0x01
+                }
+                // Crimson static walls of varying real physical heights (`bins 1..5`)
+                if latM <= -4.35 && latM >= -5.35 && fwdM >= -1.0 && fwdM <= 14.5 {
+                    cells[idx] = 88
+                    zMask[idx] |= (fwdM > 6.0 ? 0x3E : 0x1E) // 2.10m tall building far, 1.75m barrier near
+                }
+                if latM >= 4.35 && latM <= 5.35 && fwdM >= 1.5 && fwdM <= 13.0 {
+                    cells[idx] = 84
+                    zMask[idx] |= (fwdM > 8.0 ? 0x3E : 0x0E)
+                }
+                // Amber dynamic vehicle ahead-right (`lat=+1.6..+3.2, fwd=+5.5..+9.0`)
+                if latM >= 1.4 && latM <= 3.1 && fwdM >= 5.2 && fwdM <= 8.6 {
+                    cells[idx] = 138
+                    zMask[idx] |= 0x1E // bins 1..4 (1.75m SUV height)
+                }
+                // Floating >2.1m cyan overhead bridge spanning road (`fwd = +8.5..+11.5`) SIMULTANEOUSLY above road!
+                if fwdM >= 8.5 && fwdM <= 11.5 && abs(latM) <= 4.75 {
+                    zMask[idx] |= 0xC0 // bins 6..7 (`2.10..2.80m`)
+                    if cells[idx] == 0 { cells[idx] = 240 }
+                }
+            }
+        }
+
+        let showcaseTrack = V3BEV25cmTrack(
+            id: 1,
+            x: 2.25, y: 6.9, vx: -0.25, vy: 4.2,
+            ttcSec: 2.4, cls: 0,
+            halfW: 0.95, halfL: 1.85, ageFrames: 18
+        )
+        let showcaseSnap = V3BEV25cmSnapshot(
+            frontStaticMax: 0.35, leftClearM: 12.2, rightClearM: 4.1,
+            bestFwdArcIdx: 2, bestFwdClearM: 11.8, bestRevDir: 0, bestRevClearM: 3.4,
+            staticCells: 220, dynCells: 42, roadCells: 940, waterCells: 0,
+            bevGpuMs: 0.51, wallPinZeroMotion: false, vHorPx: 59.0, kScale: 5.4,
+            fwdArcClearM: [9.8, 11.2, 11.8, 10.6, 5.2, 3.6, 2.8],
+            revArcClearM: [3.0, 3.4, 2.9],
+            bevVersion: 3, minTtcSec: 2.4, tracks: [showcaseTrack], pitchDeg: 0.8,
+            minimapPriorActive: true, minimapRoadCells: 520, minimapBldgCells: 180,
+            predDwaBlockedArcs: 1, modelDepthVersion: "dav2",
+            bevSubVersion: "3.3-3dvoxel-16m", bev3dVoxelActive: true,
+            overheadCells: 180, l5ContactLocked: true, l5ContactCells: 6,
+            cmdArcIdx: 4, cmdArcClearM: 5.2, cmdArcBlocked: true,
+            corroboratedAebFlag: false, dwaHorizonM: 12.0, farCells: 96, lowCurbCells: 110,
+            bestArcSteer: -0.33, tallRoofGuardActive: false
+        )
+        let showcaseFrame = V3BEV25cmGridFrame(
+            snapshot: showcaseSnap,
+            compactCells64x48: cells,
+            voxelZMask64x48: zMask,
+            timestampSec: 123.45
+        )
+
+        // Warmup + Render Chase-Cam & Orbited PNGs
+        guard let pngChase = renderer.renderOffscreenPNGData(
+            frame: showcaseFrame, width: 960, height: 540, camera: .chaseDefault, pulsePhase: 0.35
+        ) else {
+            XCTFail("renderOffscreenPNGData (chase) returned nil")
+            return
+        }
+        let orbitCam = V3MetalBEVVoxel3DRenderer.CameraParams(yawDeg: 28.0, pitchDeg: 28.0, distance: 14.5)
+        guard let pngOrbit = renderer.renderOffscreenPNGData(
+            frame: showcaseFrame, width: 960, height: 540, camera: orbitCam, pulsePhase: 0.35
+        ) else {
+            XCTFail("renderOffscreenPNGData (orbit) returned nil")
+            return
+        }
+        XCTAssertGreaterThan(pngChase.count, 12000, "Rendered 960x540 3D Voxel PNG must be non-blank (got \(pngChase.count) B)")
+        XCTAssertGreaterThan(pngOrbit.count, 12000, "Orbited 960x540 3D Voxel PNG must be non-blank (got \(pngOrbit.count) B)")
+        XCTAssertTrue(pngChase != pngOrbit, "Interactive orbit yaw/pitch MUST change rendered 3D perspective!")
+        XCTAssertGreaterThan(renderer.lastOpaqueBoxCount, 400)
+        XCTAssertGreaterThan(renderer.lastTranslucentBoxCount, 80, "Floating >2.1m overhead bridge & ribbons must produce translucent instances!")
+        XCTAssertGreaterThan(renderer.lastLineVertexCount, 120, "Grid, 8m seam, 7 DWA arcs, ego wireframe & L5 shockwaves must emit line vertices!")
+
+        // Benchmark 30 offscreen Metal 3D renders (`720×405` 16:9) -> Pure GPU MUST be < 0.50 ms!
+        var gpuTimes: [Double] = []
+        gpuTimes.reserveCapacity(30)
+        for i in 0..<30 {
+            _ = renderer.renderOffscreenCGImage(
+                frame: showcaseFrame, width: 720, height: 405,
+                camera: .chaseDefault, pulsePhase: Float(i) * 0.1
+            )
+            gpuTimes.append(renderer.lastRenderGpuMs)
+        }
+        let sortedGpu = gpuTimes.sorted()
+        let gpuP50 = sortedGpu[sortedGpu.count / 2]
+        let gpuP95 = sortedGpu[Int(Double(sortedGpu.count) * 0.95)]
+        print(String(format: "[BENCH] Cockpit 2.0 Metal 3D Occupancy Voxel Renderer (720x405, %d opaque + %d translucent boxes + %d line verts): PureGPU P50=%.3fms (P95=%.3fms)",
+                     renderer.lastOpaqueBoxCount, renderer.lastTranslucentBoxCount, renderer.lastLineVertexCount, gpuP50, gpuP95))
+        XCTAssertLessThan(gpuP50, 0.50, "Metal 3D Occupancy Voxel PureGPU P50 MUST be < 0.50 ms on M4 GPU (got \(gpuP50) ms)")
+
+        // Write visual proof PNG for inspection if artifact dir exists
+        let proofDir = URL(fileURLWithPath: "/Users/hsucw/.gemini/antigravity/brain/6b0aeb08-4a36-4285-88e0-d3e0de5a8b07/bev_v3_exp")
+        if FileManager.default.fileExists(atPath: proofDir.path) {
+            try? pngChase.write(to: proofDir.appendingPathComponent("cockpit_v2_3dvoxel_preview.png"))
+            try? pngOrbit.write(to: proofDir.appendingPathComponent("cockpit_v2_3dvoxel_orbit_preview.png"))
+        }
+    }
 }

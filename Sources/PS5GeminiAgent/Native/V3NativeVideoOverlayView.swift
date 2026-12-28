@@ -14,6 +14,8 @@ struct V3LiveCALayerImageView: NSViewRepresentable {
 
     final class LayerHostView: NSView {
         let contentLayer = CALayer()
+        weak var attachedRelay: V3PreviewLayerRelay?
+        var attachedChannel: V3PreviewLayerRelay.Channel?
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
@@ -51,6 +53,8 @@ struct V3LiveCALayerImageView: NSViewRepresentable {
         v.contentLayer.contentsGravity = transparentBackground ? .resize : .resizeAspectFill
         v.contentLayer.magnificationFilter = pixelated ? .nearest : .linear
         v.contentLayer.minificationFilter = .linear
+        v.attachedRelay = relay
+        v.attachedChannel = channel
         relay.attach(layer: v.contentLayer, channel: channel)
         return v
     }
@@ -62,9 +66,22 @@ struct V3LiveCALayerImageView: NSViewRepresentable {
         }
         nsView.contentLayer.isOpaque = !transparentBackground
         nsView.contentLayer.contentsGravity = transparentBackground ? .resize : .resizeAspectFill
+        if nsView.attachedRelay !== relay || nsView.attachedChannel != channel {
+            if let prevRelay = nsView.attachedRelay, let prevCh = nsView.attachedChannel {
+                prevRelay.detach(layer: nsView.contentLayer, channel: prevCh)
+            }
+            nsView.attachedRelay = relay
+            nsView.attachedChannel = channel
+            relay.attach(layer: nsView.contentLayer, channel: channel)
+        }
     }
 
     static func dismantleNSView(_ nsView: LayerHostView, coordinator: ()) {
+        if let prevRelay = nsView.attachedRelay, let prevCh = nsView.attachedChannel {
+            prevRelay.detach(layer: nsView.contentLayer, channel: prevCh)
+        }
+        nsView.attachedRelay = nil
+        nsView.attachedChannel = nil
         nsView.contentLayer.contents = nil
     }
 }

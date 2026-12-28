@@ -359,6 +359,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev25cm_metalSpeedBenchmarkUnder0p5ms() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }
     }
+    @Test func bev25cm_cockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() }
+    }
 }
 
 @_cdecl("ps5_run_all_tests")
@@ -419,6 +422,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV331TallRoofRimDepthBoundPreservesExternalVehicle", { try V3MetalBEVOccupancyTests().testV331TallRoofRimDepthBoundPreservesExternalVehicle() }),
         ("V3MetalBEVOccupancyTests.testV332CmdArcBlockedEmptyCurvedBoundaryVsRealObstacle", { try V3MetalBEVOccupancyTests().testV332CmdArcBlockedEmptyCurvedBoundaryVsRealObstacle() }),
         ("V3MetalBEVOccupancyTests.testMetalBEVSpeedBenchmarkUnder0p5ms", { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }),
+        ("V3MetalBEVOccupancyTests.testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark", { try V3MetalBEVOccupancyTests().testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
     var passed = 0

@@ -312,9 +312,20 @@ struct ZeroLeakSegmentedPicker<SelectionValue: Hashable>: View {
 }
 
 /// Zero-copy GPU-backed AVSampleBufferDisplayLayer NSView for 60 FPS low-latency PS5 video.
-private struct HardwareVideoLayerView: NSViewRepresentable {
+struct HardwareVideoLayerView: NSViewRepresentable {
     let decoder: H264HardwareDecoder
     var isActive: Bool = true
+
+    final class Coordinator {
+        let decoder: H264HardwareDecoder
+        init(decoder: H264HardwareDecoder) {
+            self.decoder = decoder
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(decoder: decoder)
+    }
 
     func makeNSView(context: Context) -> VideoContainerNSView {
         let view = VideoContainerNSView()
@@ -332,12 +343,13 @@ private struct HardwareVideoLayerView: NSViewRepresentable {
         }
     }
 
-    static func dismantleNSView(_ nsView: VideoContainerNSView, coordinator: ()) {
+    static func dismantleNSView(_ nsView: VideoContainerNSView, coordinator: Coordinator) {
+        coordinator.decoder.detachDisplayLayer(nsView.displayLayer)
         nsView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
     }
 }
 
-private final class VideoContainerNSView: NSView {
+final class VideoContainerNSView: NSView {
     let displayLayer = AVSampleBufferDisplayLayer()
 
     override init(frame frameRect: NSRect) {
@@ -364,24 +376,14 @@ private final class VideoContainerNSView: NSView {
 
 public struct NativeStudioView: View {
     @ObservedObject var model: NativePS5StudioModel
-    @State private var studioMode: Int = 0 // 0 = 🧠 V3 世界模型, 1 = 🎬 純錄影訓練模式
+    @StateObject private var scoreboardMonitor = V3LiveScoreboardMonitor()
+    @State private var panelMode: StudioPanelMode = .cockpit // Default: 🚀 駕駛艙 (Zero-Scroll 50%/50% Equal 16:9 Video | 3D Voxel)
     @State private var showModelSetupSheet: Bool = false
     @State private var isResourceChartExpanded: Bool = true
     @State private var isVideoOverlayOn: Bool = false
     @State private var overlayDepthOn: Bool = true
     @State private var overlaySemOn: Bool = true
     @State private var overlayNavOn: Bool = true
-    @State private var isPerceptionRowCollapsed: Bool = false
-    @State private var dashboardSelectedTab: Int = 0
-    @State private var isWideCallGraphSidebar: Bool = false
-    @State private var customSidebarWidth: CGFloat? = nil
-    @State private var sidebarDragStartWidth: CGFloat? = nil
-    @State private var isHoveringSidebarDivider: Bool = false
-    @State private var isDraggingSidebarDivider: Bool = false
-    @AppStorage("ps5_studio_bottom_xpu_height") private var savedBottomXpuHeight: Double = 188.0
-    @State private var bottomXpuDragStartHeight: CGFloat? = nil
-    @State private var isHoveringVerticalDivider: Bool = false
-    @State private var isDraggingVerticalDivider: Bool = false
     @State private var isFullWindowCallGraphOpen: Bool = false
 
     public init(model: NativePS5StudioModel) {
@@ -389,32 +391,38 @@ public struct NativeStudioView: View {
     }
 
     public var body: some View {
-        let isPureTraining = (studioMode == 1)
+        let isPureTraining = (panelMode == .training)
         VStack(spacing: 0) {
             topBar
             Divider().background(Color.white.opacity(0.10))
 
-            GeometryReader { geo in
-                let defaultSidebarWidth: CGFloat = {
-                    if dashboardSelectedTab == 1 {
-                        if isWideCallGraphSidebar {
-                            return min(820, max(640, (geo.size.width * 0.52).rounded()))
-                        } else {
-                            return min(560, max(480, (geo.size.width * 0.37).rounded()))
-                        }
+            ZStack {
+                switch panelMode {
+                case .cockpit:
+                    V3CockpitOnePageView(
+                        model: model,
+                        scoreboardMonitor: scoreboardMonitor,
+                        isVideoOverlayOn: $isVideoOverlayOn,
+                        isFullWindowCallGraphOpen: $isFullWindowCallGraphOpen
+                    ) {
+                        liveVideoCanvas(allowOverlay: true)
                     }
-                    return 480
-                }()
-                let minSidebarW: CGFloat = 410
-                let maxSidebarW: CGFloat = max(520, min(920, geo.size.width - 360))
-                let rightSidebarWidth: CGFloat = min(
-                    maxSidebarW,
-                    max(minSidebarW, customSidebarWidth ?? defaultSidebarWidth)
-                )
 
-                ZStack {
-                    HStack(spacing: 0) {
-                        leftStage
+                case .engineering:
+                    V3EngineeringWorkbenchView(
+                        model: model,
+                        isVideoOverlayOn: $isVideoOverlayOn,
+                        isResourceChartExpanded: $isResourceChartExpanded,
+                        isFullWindowCallGraphOpen: $isFullWindowCallGraphOpen
+                    ) {
+                        liveVideoCanvas(allowOverlay: true)
+                    }
+
+                case .training:
+                    // Pure FULL-WIDTH LARGE 60 FPS PS5 Game Video — ZERO right-side 3D Voxel panel!
+                    VStack(spacing: 0) {
+                        liveVideoCanvas(allowOverlay: false)
+                            .frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 0)
                                     .stroke(
@@ -423,180 +431,51 @@ public struct NativeStudioView: View {
                                     )
                                     .allowsHitTesting(false)
                             )
-
-                        if !isPureTraining {
-                            sidebarResizeHandle(
-                                currentWidth: rightSidebarWidth,
-                                minWidth: minSidebarW,
-                                maxWidth: maxSidebarW
-                            )
-                            WorldModelV3DashboardView(
-                                model: model,
-                                selectedTabBinding: $dashboardSelectedTab,
-                                isWideCallGraphPanel: $isWideCallGraphSidebar,
-                                isFullWindowCallGraphOpen: $isFullWindowCallGraphOpen
-                            )
-                            .frame(width: rightSidebarWidth)
-                            .animation(
-                                isDraggingSidebarDivider ? nil : .easeInOut(duration: 0.18),
-                                value: rightSidebarWidth
-                            )
-                            .transition(.move(edge: .trailing))
-                        }
+                        Divider().background(Color.white.opacity(0.12))
+                        trainingBottomBar
                     }
+                }
 
-                    if !isPureTraining && isFullWindowCallGraphOpen {
-                        V3FullWindowCallGraphDebugView(
-                            model: model,
-                            out: model.v3Output,
-                            isHumanTakeover: model.isHumanTakingOver || model.v3Output.humanTakeover,
-                            isPresented: $isFullWindowCallGraphOpen
-                        )
-                        .transition(.opacity)
-                        .zIndex(20)
-                    }
+                if !isPureTraining && isFullWindowCallGraphOpen {
+                    V3FullWindowCallGraphDebugView(
+                        model: model,
+                        out: model.v3Output,
+                        isHumanTakeover: model.isHumanTakingOver || model.v3Output.humanTakeover,
+                        isPresented: $isFullWindowCallGraphOpen
+                    )
+                    .transition(.opacity)
+                    .zIndex(20)
                 }
             }
         }
         .background(Color(red: 0.043, green: 0.059, blue: 0.090))
-        .onChange(of: studioMode) { _, newMode in
-            model.setPureTrainingMode(newMode == 1)
-            model.setMiniTraceExpanded(newMode == 0)
-        }
-        .onChange(of: isWideCallGraphSidebar) { _, _ in
-            customSidebarWidth = nil
+        .onChange(of: panelMode) { _, newMode in
+            let trainingNow = (newMode == .training)
+            model.setPureTrainingMode(trainingNow)
+            model.setMiniTraceExpanded(!trainingNow)
+            if newMode == .cockpit {
+                scoreboardMonitor.start()
+            } else {
+                scoreboardMonitor.stop()
+            }
         }
         .preferredColorScheme(.dark)
         .onAppear {
-            model.setPureTrainingMode(studioMode == 1)
-            model.setMiniTraceExpanded(studioMode == 0)
+            let trainingNow = (panelMode == .training)
+            model.setPureTrainingMode(trainingNow)
+            model.setMiniTraceExpanded(!trainingNow)
             model.refreshAvailableLocalMetaVLMs()
+            if panelMode == .cockpit {
+                scoreboardMonitor.start()
+            }
         }
         .onDisappear {
+            scoreboardMonitor.stop()
             model.setMiniTraceExpanded(false)
         }
         .sheet(isPresented: $showModelSetupSheet) {
             LocalModelSetupSheet(model: model, onDismiss: { showModelSetupSheet = false })
         }
-    }
-
-    private func sidebarResizeHandle(
-        currentWidth: CGFloat,
-        minWidth: CGFloat,
-        maxWidth: CGFloat
-    ) -> some View {
-        let highlighted = isHoveringSidebarDivider || isDraggingSidebarDivider
-        return ZStack {
-            Color.clear
-            Rectangle()
-                .fill(highlighted ? Color.cyan.opacity(0.75) : Color.white.opacity(0.14))
-                .frame(width: highlighted ? 2 : 1)
-            Capsule()
-                .fill(highlighted ? Color.cyan : Color.white.opacity(0.28))
-                .frame(width: 3, height: 34)
-        }
-        .frame(width: 7)
-        .contentShape(Rectangle())
-        .onContinuousHover { phase in
-            switch phase {
-            case .active:
-                isHoveringSidebarDivider = true
-                NSCursor.resizeLeftRight.set()
-            case .ended:
-                isHoveringSidebarDivider = false
-                if !isDraggingSidebarDivider {
-                    NSCursor.arrow.set()
-                }
-            }
-        }
-        .onTapGesture(count: 2) {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                customSidebarWidth = nil
-            }
-        }
-        .gesture(
-            DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                .onChanged { value in
-                    if sidebarDragStartWidth == nil {
-                        sidebarDragStartWidth = currentWidth
-                    }
-                    isDraggingSidebarDivider = true
-                    NSCursor.resizeLeftRight.set()
-                    let startW = sidebarDragStartWidth ?? currentWidth
-                    let proposed = startW - value.translation.width
-                    customSidebarWidth = min(maxWidth, max(minWidth, proposed.rounded()))
-                }
-                .onEnded { _ in
-                    sidebarDragStartWidth = nil
-                    isDraggingSidebarDivider = false
-                    if isHoveringSidebarDivider {
-                        NSCursor.resizeLeftRight.set()
-                    } else {
-                        NSCursor.arrow.set()
-                    }
-                }
-        )
-        .help("拖曳調整右側面板寬度（雙擊還原預設寬度），SF 呼叫圖會隨寬度即時重新排版")
-    }
-
-    private func horizontalVideoXpuResizeHandle(
-        currentBottomHeight: CGFloat,
-        minHeight: CGFloat,
-        maxHeight: CGFloat
-    ) -> some View {
-        let highlighted = isHoveringVerticalDivider || isDraggingVerticalDivider
-        return ZStack {
-            Color(red: 0.045, green: 0.062, blue: 0.100)
-            Rectangle()
-                .fill(highlighted ? Color.cyan.opacity(0.80) : Color.white.opacity(0.14))
-                .frame(height: highlighted ? 2 : 1)
-            Capsule()
-                .fill(highlighted ? Color.cyan : Color.white.opacity(0.32))
-                .frame(width: 44, height: 3.5)
-        }
-        .frame(height: 8)
-        .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
-        .onContinuousHover { phase in
-            switch phase {
-            case .active:
-                isHoveringVerticalDivider = true
-                NSCursor.resizeUpDown.set()
-            case .ended:
-                isHoveringVerticalDivider = false
-                if !isDraggingVerticalDivider {
-                    NSCursor.arrow.set()
-                }
-            }
-        }
-        .onTapGesture(count: 2) {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                savedBottomXpuHeight = 188.0
-            }
-        }
-        .gesture(
-            DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                .onChanged { value in
-                    if bottomXpuDragStartHeight == nil {
-                        bottomXpuDragStartHeight = currentBottomHeight
-                    }
-                    isDraggingVerticalDivider = true
-                    NSCursor.resizeUpDown.set()
-                    let startH = bottomXpuDragStartHeight ?? currentBottomHeight
-                    let proposed = startH - value.translation.height
-                    savedBottomXpuHeight = Double(min(maxHeight, max(minHeight, proposed.rounded())))
-                }
-                .onEnded { _ in
-                    bottomXpuDragStartHeight = nil
-                    isDraggingVerticalDivider = false
-                    if isHoveringVerticalDivider {
-                        NSCursor.resizeUpDown.set()
-                    } else {
-                        NSCursor.arrow.set()
-                    }
-                }
-        )
-        .help("上下拖曳調整遊戲畫面與底部 xPU 監控面板比例（雙擊還原預設高度，自動記住偏好）")
     }
 
     private var topBar: some View {
@@ -776,173 +655,58 @@ public struct NativeStudioView: View {
             }
 
             ZeroLeakSegmentedPicker(
-                selection: $studioMode,
+                selection: $panelMode,
                 options: [
-                    .init(value: 0, label: "🧠 V3 世界模型"),
-                    .init(value: 1, label: "🎬 訓練錄影")
+                    .init(value: .cockpit, label: "🚀 駕駛艙"),
+                    .init(value: .engineering, label: "🔧 工程模式"),
+                    .init(value: .training, label: "🎬 訓練模式")
                 ],
-                accent: .blue,
-                fontSize: 10.5,
-                verticalPadding: 3.5
+                accent: .cyan,
+                fontSize: 10.2,
+                verticalPadding: 3.0
             )
-            .frame(width: 220)
+            .frame(width: 286)
+            .help("切換三大面板模式：駕駛艙 (50%/50% 畫面與 3D Voxel 同尺寸對照) / 工程模式 (1/4 畫面 + 全工程面板) / 訓練模式 (全寬 60 FPS 大畫面)")
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
         .background(Color(red: 0.06, green: 0.08, blue: 0.125))
         .clipped()
     }
 
-    private var leftStage: some View {
-        let isPureTraining = (studioMode == 1)
+    @ViewBuilder
+    private func liveVideoCanvas(allowOverlay: Bool) -> some View {
         let out = model.v3Output
-        let s1 = out.s1
-        return GeometryReader { stageGeo in
-            let minBottomXpuH: CGFloat = 112
-            let perceptionHeaderReserve: CGFloat = isPerceptionRowCollapsed ? 42 : 138
-            let maxBottomXpuH: CGFloat = max(210, stageGeo.size.height - 210 - perceptionHeaderReserve)
-            let clampedXpuH: CGFloat = min(maxBottomXpuH, max(minBottomXpuH, CGFloat(savedBottomXpuHeight)))
+        ZStack {
+            HardwareVideoLayerView(decoder: model.decoder, isActive: true)
 
-            VStack(spacing: 0) {
-                ZStack {
-                    HardwareVideoLayerView(decoder: model.decoder, isActive: true)
+            if allowOverlay && isVideoOverlayOn && model.isConnected {
+                V3NativeVideoOverlayView(
+                    previewRelay: model.worldModelV3.previewRelay,
+                    output: out,
+                    showDepthFog: overlayDepthOn,
+                    showSemSeg: overlaySemOn,
+                    showNavCorridor: overlayNavOn
+                )
+            }
 
-                    if !isPureTraining && isVideoOverlayOn && model.isConnected {
-                        V3NativeVideoOverlayView(
-                            previewRelay: model.worldModelV3.previewRelay,
-                            output: out,
-                            showDepthFog: overlayDepthOn,
-                            showSemSeg: overlaySemOn,
-                            showNavCorridor: overlayNavOn
-                        )
-                    }
-
-                    if !model.isConnected {
-                        VStack(spacing: 10) {
-                            ProgressView()
-                            Text(model.isConnecting ? "正在透過 libchiaki 直連 PS5（零拷貝 GPU 60 FPS）..." : "等待 PS5 串流畫面")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundColor(.secondary)
-                            Text("提示：PS5 同一時間只允許一個 Remote Play 連線，請勿同時開啟 chiaki-ng")
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary.opacity(0.8))
-                            if let err = model.errorMessage, !err.isEmpty {
-                                Text(err)
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(.orange)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(Color.orange.opacity(0.14))
-                                    .cornerRadius(6)
-                            }
-                        }
-                        .padding(24)
-                        .background(Color.black.opacity(0.75))
-                        .cornerRadius(12)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
-
-                if isPureTraining {
-                    Divider().background(Color.white.opacity(0.12))
-                    trainingBottomBar
-                } else {
-                    horizontalVideoXpuResizeHandle(
-                        currentBottomHeight: clampedXpuH,
-                        minHeight: minBottomXpuH,
-                        maxHeight: maxBottomXpuH
-                    )
-                    // Perception Strip Control Bar (synced with Web UI: 🎨 疊加到圖層 auto-collapses the 3-card strip!)
-                    HStack(spacing: 6) {
-                        Text("🌊 視覺感知圖層")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundColor(.cyan)
-                        Text(String(
-                            format: "L%.0f/C%.0f/R%.0f%% · 路心 %+.2f · %@",
-                            s1.depthClearanceLeft * 100,
-                            s1.depthClearanceCenter * 100,
-                            s1.depthClearanceRight * 100,
-                            s1.roadCenterX,
-                            s1.hasGpsAux ? String(format: "GPS %+.2f", s1.navSteerAux) : "GPS 無"
-                        ))
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+            if !model.isConnected {
+                VStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(model.isConnecting ? "直連 PS5 中 (60 FPS)..." : "等待 PS5 串流畫面")
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(.secondary)
-                        .lineLimit(1)
-
-                        Spacer(minLength: 4)
-
-                        if isVideoOverlayOn {
-                            Button(action: { overlayDepthOn.toggle() }) {
-                                Text("🌊 Depth")
-                                    .font(.system(size: 9.5, weight: .bold))
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(overlayDepthOn ? .cyan : .gray)
-                            .controlSize(.mini)
-
-                            Button(action: { overlaySemOn.toggle() }) {
-                                Text("🎨 SemSeg")
-                                    .font(.system(size: 9.5, weight: .bold))
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(overlaySemOn ? .purple : .gray)
-                            .controlSize(.mini)
-
-                            Button(action: { overlayNavOn.toggle() }) {
-                                Text("🧭 方位")
-                                    .font(.system(size: 9.5, weight: .bold))
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(overlayNavOn ? .mint : .gray)
-                            .controlSize(.mini)
-                        }
-
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                isVideoOverlayOn.toggle()
-                                if isVideoOverlayOn {
-                                    isPerceptionRowCollapsed = true
-                                }
-                            }
-                        } label: {
-                            Text(isVideoOverlayOn ? "🎨 疊加到圖層: ON" : "🎨 疊加到圖層")
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(isVideoOverlayOn ? .cyan : .blue.opacity(0.75))
-                        .controlSize(.mini)
-
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                isPerceptionRowCollapsed.toggle()
-                            }
-                        } label: {
-                            Text(isPerceptionRowCollapsed ? "▼ 展開" : "▲ 收合")
-                                .font(.system(size: 9.5, weight: .semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                    if let err = model.errorMessage, !err.isEmpty {
+                        Text(err)
+                            .font(.system(size: 10))
+                            .foregroundColor(.orange)
+                            .lineLimit(2)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color(red: 0.052, green: 0.070, blue: 0.112))
-
-                    if !isPerceptionRowCollapsed {
-                        V3PerceptionStripView(
-                            previewRelay: model.worldModelV3.previewRelay,
-                            depthImage: model.worldModelV3.latestDepthPreview,
-                            semSegImage: model.worldModelV3.latestSemSegPreview,
-                            s1: s1,
-                            traj5: out.s0.traj5
-                        )
-                    }
-
-                    Divider().background(Color.white.opacity(0.10))
-                    SystemResourceChartPanelView(model: model, isExpanded: $isResourceChartExpanded, fixedHeight: clampedXpuH)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color(red: 0.048, green: 0.064, blue: 0.102))
                 }
+                .padding(12)
+                .background(Color.black.opacity(0.76))
+                .cornerRadius(9)
             }
         }
     }
@@ -1117,6 +881,33 @@ public struct NativeStudioView: View {
                         }
                         .toggleStyle(.switch)
                         .controlSize(.small)
+
+                        HStack(spacing: 6) {
+                            Button {
+                                model.toggleV3RolloutRecording()
+                            } label: {
+                                Text(model.isV3RolloutRecording
+                                     ? "⏹ 停止 Rollout (\(model.worldModelV3.recorder.currentFrameCount)幀)"
+                                     : "📼 Rollout 錄製")
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(model.isV3RolloutRecording ? .red : .purple)
+                            .controlSize(.small)
+
+                            Button {
+                                if let url = URL(string: "http://127.0.0.1:8767") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            } label: {
+                                Text("🎯 ROI 特徵註冊")
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.mint)
+                            .controlSize(.small)
+                            .help("開啟 GPU Event ROI 特徵框選註冊面板")
+                        }
 
                         if !model.trainingStatusMessage.isEmpty {
                             Text(model.trainingStatusMessage)

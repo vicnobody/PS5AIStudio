@@ -278,12 +278,14 @@ public struct V3BEV25cmGridFrame: Sendable {
     public let snapshot: V3BEV25cmSnapshot
     public let compactCells48x48: [UInt8] // Near zone `rows 16..63` `[-4..+8m)` @ 25cm (100% backward-compatible!)
     public let compactCells64x48: [UInt8] // Full dual-res `64x48` (`rows 0..15` far 50cm + `rows 16..63` near 25cm)
+    public let voxelZMask64x48: [UInt8]   // Additive 8-bit exact Z-slice occupancy bitmask (`bit 0` low-curb, `bits 1..5` walls/dyn, `bits 6..7` overhead)
     public let timestampSec: Double
 
     public init(
         snapshot: V3BEV25cmSnapshot = .empty,
         compactCells48x48: [UInt8] = Array(repeating: 0, count: 48 * 48),
         compactCells64x48: [UInt8]? = nil,
+        voxelZMask64x48: [UInt8]? = nil,
         timestampSec: Double = 0.0
     ) {
         self.snapshot = snapshot
@@ -295,6 +297,11 @@ public struct V3BEV25cmGridFrame: Sendable {
             let near = compactCells48x48.count == 48 * 48 ? compactCells48x48 : Array(repeating: 0, count: 48 * 48)
             self.compactCells48x48 = near
             self.compactCells64x48 = Array(repeating: 0, count: 16 * 48) + near
+        }
+        if let zm = voxelZMask64x48, zm.count == 64 * 48 {
+            self.voxelZMask64x48 = zm
+        } else {
+            self.voxelZMask64x48 = Array(repeating: 0, count: 64 * 48)
         }
         self.timestampSec = timestampSec
     }
@@ -600,6 +607,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
 
     // Outputs
     private let compactGridBuf: MTLBuffer? // 3072 * uint8 (64x48 dual-res)
+    private let voxelZMaskBuf: MTLBuffer?  // 3072 * uint8 (64x48 additive 8-bin Z-slice mask for 3D Voxel UI)
     private let statsU: MTLBuffer?         // [0..8] counts + [9]=sirenFlash + [10]=overhead + [11]=l5Contact + [12]=lowCurb + [13]=farCells
     private let dwaOutBuf: MTLBuffer?      // BEVDWAOutput
 
@@ -2030,6 +2038,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         device BEVState* st [[buffer(14)]],
         const device float4* minimapPrior [[buffer(15)]],
         constant BEVUniforms& u [[buffer(16)]],
+        device uchar* voxelZMaskOut [[buffer(17)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
         if (gid.x >= GRID_W || gid.y >= GRID_H) return;
@@ -2224,16 +2233,32 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         float loUpperSt = LO_MIN;
         float loDyColl = LO_MIN;
         float loOverhead = LO_MIN;
+        uchar zMask = 0u;
         if (!insideEgo) {
             loLowCurb = float(curVoxStaticL[idx]);
+            if (loLowCurb > -0.25f && sigmoidf(loLowCurb + LO_BIAS) >= 0.35f) {
+                zMask |= 1u;
+            }
             for (uint b = 1u; b < WALL_COLL_END; ++b) {
-                loUpperSt = max(loUpperSt, float(curVoxStaticL[b * strideZ + idx]));
+                float loS = float(curVoxStaticL[b * strideZ + idx]);
+                loUpperSt = max(loUpperSt, loS);
+                if (loS > -0.25f && sigmoidf(loS + LO_BIAS) >= 0.35f) {
+                    zMask |= uchar(1u << b);
+                }
             }
             for (uint b = 1u; b < DYN_COLL_END; ++b) {
-                loDyColl = max(loDyColl, float(curVoxDynL[b * strideZ + idx]));
+                float loD = float(curVoxDynL[b * strideZ + idx]);
+                loDyColl = max(loDyColl, loD);
+                if (loD > -0.25f && sigmoidf(loD + LO_BIAS) >= 0.30f) {
+                    zMask |= uchar(1u << b);
+                }
             }
             for (uint b = OVERHEAD_START; b < Z_BINS; ++b) {
-                loOverhead = max(loOverhead, float(curVoxStaticL[b * strideZ + idx]));
+                float loO = float(curVoxStaticL[b * strideZ + idx]);
+                loOverhead = max(loOverhead, loO);
+                if (loO > -0.25f && sigmoidf(loO + LO_BIAS) >= 0.45f) {
+                    zMask |= uchar(1u << b);
+                }
             }
         }
         float loStColl = max(loLowCurb, loUpperSt);
@@ -2314,6 +2339,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             enc = uchar(1u + min(48u, uint(rf * 48.0f)));
         }
         compactOut[idx] = enc;
+        voxelZMaskOut[idx] = zMask;
     }
 
     // `#1904` Catch #3: 3x3 8-neighbor `dyn_occ` speckle filter before Vision DWA (`nb <= 1` of `dyn>=0.35 || static>=0.35` -> 0.0)
@@ -2509,6 +2535,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             self.instDynU = nil
             self.instRoadU = nil
             self.compactGridBuf = nil
+            self.voxelZMaskBuf = nil
             self.statsU = nil
             self.dwaOutBuf = nil
             self.isMetalActive = false
@@ -2597,6 +2624,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             self.instDynU = dev.makeBuffer(length: instBytes, options: .storageModeShared)
             self.instRoadU = dev.makeBuffer(length: instBytes, options: .storageModeShared)
             self.compactGridBuf = dev.makeBuffer(length: Self.gridCells, options: .storageModeShared)
+            self.voxelZMaskBuf = dev.makeBuffer(length: Self.gridCells, options: .storageModeShared)
             self.statsU = dev.makeBuffer(length: 16 * MemoryLayout<UInt32>.stride, options: .storageModeShared)
             self.dwaOutBuf = dev.makeBuffer(length: MemoryLayout<BEVDWAOutput>.stride, options: .storageModeShared)
 
@@ -2642,6 +2670,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             self.instDynU = nil
             self.instRoadU = nil
             self.compactGridBuf = nil
+            self.voxelZMaskBuf = nil
             self.statsU = nil
             self.dwaOutBuf = nil
             self.isMetalActive = false
@@ -2693,6 +2722,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             )
         }
         if let cb = compactGridBuf { memset(cb.contents(), 0, Self.gridCells) }
+        if let zm = voxelZMaskBuf { memset(zm.contents(), 0, Self.gridCells) }
     }
 
     public var currentGridFrame: V3BEV25cmGridFrame {
@@ -3157,7 +3187,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
               let semClsBuf, let semProbBuf, let histBuf, let stateBuf, let dynBoxBuf,
               let projMeasBuf, let predTrackBuf, let minimapPriorBuf,
               let instStaticU, let instWaterU, let instDynU, let instRoadU,
-              let compactGridBuf, let statsU, let dwaOutBuf else {
+              let compactGridBuf, let voxelZMaskBuf, let statsU, let dwaOutBuf else {
             return lock.withLock { latestFrame.snapshot }
         }
 
@@ -3455,6 +3485,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 enc.setBuffer(stateBuf, offset: 0, index: 14)
                 enc.setBuffer(minimapPriorBuf, offset: 0, index: 15)
                 enc.setBytes(&uniforms, length: MemoryLayout<BEVUniforms>.stride, index: 16)
+                enc.setBuffer(voxelZMaskBuf, offset: 0, index: 17)
                 enc.dispatchThreads(MTLSize(width: Self.gridW, height: Self.gridH, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
 
@@ -3613,7 +3644,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
 
                 let cBase = compactGridBuf.contents().assumingMemoryBound(to: UInt8.self)
                 let compactCopy = Array(UnsafeBufferPointer(start: cBase, count: Self.gridCells))
-                latestFrame = V3BEV25cmGridFrame(snapshot: snap, compactCells64x48: compactCopy, timestampSec: nowTs)
+                let zBase = voxelZMaskBuf.contents().assumingMemoryBound(to: UInt8.self)
+                let zMaskCopy = Array(UnsafeBufferPointer(start: zBase, count: Self.gridCells))
+                latestFrame = V3BEV25cmGridFrame(
+                    snapshot: snap,
+                    compactCells64x48: compactCopy,
+                    voxelZMask64x48: zMaskCopy,
+                    timestampSec: nowTs
+                )
                 return snap
             }
         }
