@@ -332,7 +332,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         var bayOpenGuardActive: UInt32
         var bayLatM: Float
         var bayFwdM: Float
-        var pad0: Float
+        var prevMmRoadThr: Float
     }
 
     private struct BEVState {
@@ -589,7 +589,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         uint bayOpenGuardActive;
         float bayLatM;
         float bayFwdM;
-        float pad0;
+        float prevMmRoadThr;
     };
 
     struct BEVState {
@@ -1550,7 +1550,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         // AND non-letterbox top bar (`meanLuma >= 0.03 -> sum >= 480`) + police siren flash-abort (`< 323`)!
         uint flashCells = atomic_load_explicit(&statsOut[9], memory_order_relaxed);
         uint mmValidN = histBuf[HIST_MM_VALID_OFF];
-        float blueWashThr = (st->mmRoadThr <= 0.36f) ? 120.0f : 45.0f;
+        float blueWashThr = (u.prevMmRoadThr <= 0.36f) ? 120.0f : 45.0f;
         bool blueWash = (mmValidN >= 24u) && ((float(histBuf[HIST_MM_BR_SUM_OFF]) / float(mmValidN)) >= blueWashThr);
         bool mmArrowPresent = (histBuf[HIST_MM_ARROW_WHITE_OFF] >= 4u);
         bool notLetterbox = (histBuf[HIST_MM_TOPBAR_LUMA_OFF] >= 480u);
@@ -2504,7 +2504,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     bayOpenGuardActive: bayGuardOn,
                     bayLatM: bayLatM,
                     bayFwdM: bayFwdM,
-                    pad0: 0.0
+                    prevMmRoadThr: stateBuf.contents().assumingMemoryBound(to: BEVState.self).pointee.mmRoadThr
                 )
 
                 // Pass 1a: Warp + Log-Odds decay + zero inst/hist/stats/projMeas (48x48)
