@@ -887,6 +887,13 @@
     let rawOnFootStreakSec = 0;
     let sinkingWaterSec = 0;
     let sprintCliffLatched = false;
+    let sirenBlueFlashSuppressSec = 0;
+    let sprintZeroFlowSec = 0;
+    let sprintAlcoveEscLeftSec = 0;
+    let sprintAlcovePhase = "pivot";
+    let sprintAlcovePivotSec = 0;
+    let sprintAlcoveTurnSign = 1;
+    let sprintAlcoveMoveSec = 0;
     let lastMode = "on_foot";
 
     while (elapsed < maxDurationSec) {
@@ -2359,6 +2366,10 @@
         }
 
         evadePrevWasBrake = (l2 > 0.05);
+        sprintZeroFlowSec = 0;
+        sprintAlcoveEscLeftSec = 0;
+        sprintAlcovePivotSec = 0;
+        sprintAlcoveMoveSec = 0;
         yield {
           lx: lx,
           ly: 0,
@@ -2400,19 +2411,119 @@
         let ly = -1.0;
         let rx;
         // Stage-5.2 + Pit Stop 70 (#791) Zero-Forward-On-Cliff Water Shield: NEVER sprint off seawalls/piers into water!
+        // v192 (E223 c09): 1★ wanted police siren flashes the entire minimap solid royal-blue (`waterAhead >= 0.75 &&
+        // waterLeft >= 0.75 && waterRight >= 0.75` with `waterFrac < 0.08`, impossible on a real pier/seawall edge where
+        // dry land occupies at least one side!). Latch 3.0s `sirenBlueFlashSuppressSec` across fade edges so
+        // `evade_police_sprint` NEVER backs (`ly=+0.50`) into a dry back-alley wall corner!
         const geoSprint = (C && typeof C.readMinimapGeoShield === "function") ? C.readMinimapGeoShield(obs) : null;
-        if (geoSprint) {
-          if (geoSprint.waterAhead >= 0.45) sprintCliffLatched = true;
-          else if (geoSprint.waterAhead < 0.25) sprintCliffLatched = false;
+        const sirenBlueAllThreeSatNow = Boolean(
+          geoSprint &&
+          geoSprint.waterAhead >= 0.75 &&
+          geoSprint.waterLeft >= 0.75 &&
+          geoSprint.waterRight >= 0.75 &&
+          (Number(obs.waterFrac) || 0) < 0.08
+        );
+        if (sirenBlueAllThreeSatNow) {
+          sirenBlueFlashSuppressSec = 3.0;
+        } else if (sirenBlueFlashSuppressSec > 0) {
+          sirenBlueFlashSuppressSec = Math.max(0, sirenBlueFlashSuppressSec - dt);
+        }
+        const sirenBlueMinimapFlashNow = Boolean(
+          sirenBlueAllThreeSatNow || (
+            sirenBlueFlashSuppressSec > 0 &&
+            geoSprint &&
+            geoSprint.waterAhead >= 0.50 &&
+            geoSprint.waterLeft >= 0.50 &&
+            geoSprint.waterRight >= 0.50 &&
+            (Number(obs.waterFrac) || 0) < 0.08
+          )
+        );
+        const effGeoSprint = sirenBlueMinimapFlashNow ? null : geoSprint;
+        if (effGeoSprint) {
+          if (effGeoSprint.waterAhead >= 0.45) sprintCliffLatched = true;
+          else if (effGeoSprint.waterAhead < 0.25) sprintCliffLatched = false;
         } else {
           sprintCliffLatched = false;
         }
+        // v192-evade-alcove-and-open-corridor-uturn-cure (#1644/#1645 E223 c09 83.4s 3-wall concrete back-alley alcove pin!):
+        // Track zero-flow wall-pin (`flowMagMean < 0.015` sustained `>= 2.0s` while NOT on a real water cliff).
+        // When pinned inside a 3-wall loading alcove, break out via K6-clean `pos:evade_alcove_wall_escape`:
+        // Phase 1 back-out pivot (stopping IMMEDIATELY once an open 3-bin depth corridor `>=0.65` or `roadAhead>=0.15`
+        // aligns!) -> Phase 2 open-corridor sprint (`cross` tap) instead of running 83s into cardboard boxes!
+        const hasFlowSpr = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const flowSpr = hasFlowSpr ? Number(obs.flowMagMean) : 99.0;
+        const realWaterCliffNow = Boolean(effGeoSprint && (effGeoSprint.cliffActive || sprintCliffLatched));
+        if (realWaterCliffNow) {
+          sprintZeroFlowSec = 0;
+          sprintAlcoveEscLeftSec = 0;
+          sprintAlcovePivotSec = 0;
+          sprintAlcoveMoveSec = 0;
+        } else if (sprintAlcoveEscLeftSec <= 0) {
+          if (hasFlowSpr && flowSpr < 0.015 && maxROnFoot < 0.15) {
+            sprintZeroFlowSec += dt;
+            if ((sprintZeroFlowSec + 1e-6) >= 2.0) {
+              sprintZeroFlowSec = 0;
+              sprintAlcoveEscLeftSec = 3.8;
+              sprintAlcovePhase = "pivot";
+              sprintAlcovePivotSec = 0;
+              sprintAlcoveMoveSec = 0;
+              const lAvgEv = ((Number(D[0]) || 0) + (Number(D[1]) || 0) + (Number(D[2]) || 0)) / 3.0;
+              const rAvgEv = ((Number(D[6]) || 0) + (Number(D[7]) || 0) + (Number(D[8]) || 0)) / 3.0;
+              if (Math.abs(rAvgEv - lAvgEv) >= 0.08) {
+                sprintAlcoveTurnSign = rAvgEv >= lAvgEv ? 1 : -1;
+              } else {
+                sprintAlcoveTurnSign = -sprintAlcoveTurnSign;
+              }
+            }
+          } else if (hasFlowSpr && flowSpr >= 0.025) {
+            sprintZeroFlowSec = 0;
+          } else {
+            sprintZeroFlowSec = Math.max(0, sprintZeroFlowSec - dt * 1.5);
+          }
+        }
         let suppressCliffSprintBtn = false;
-        if (geoSprint && (geoSprint.cliffActive || sprintCliffLatched)) {
-          lx = geoSprint.cliffLx;
-          ly = sprintCliffLatched ? Math.max(0.0, geoSprint.cliffLy) : geoSprint.cliffLy;
-          rx = geoSprint.cliffRx;
-          if (geoSprint.hardCliff || sprintCliffLatched) suppressCliffSprintBtn = true;
+        let sprintOutTag = "pos:evade_police_sprint";
+        if (realWaterCliffNow) {
+          lx = effGeoSprint.cliffLx;
+          ly = sprintCliffLatched ? Math.max(0.0, effGeoSprint.cliffLy) : effGeoSprint.cliffLy;
+          rx = effGeoSprint.cliffRx;
+          if (effGeoSprint.hardCliff || sprintCliffLatched) suppressCliffSprintBtn = true;
+        } else if (sprintAlcoveEscLeftSec > 0) {
+          sprintOutTag = "pos:evade_alcove_wall_escape";
+          const c3MinEv = Math.min(Number(D[3]) || 0, Number(D[4]) || 0, Number(D[5]) || 0);
+          const c3AvgEv = ((Number(D[3]) || 0) + (Number(D[4]) || 0) + (Number(D[5]) || 0)) / 3.0;
+          const c3RoadEv = Math.max(Number(R[3]) || 0, Number(R[4]) || 0, Number(R[5]) || 0);
+          const openHallwayEv = Boolean(
+            (c3MinEv >= 0.55 && c3AvgEv >= 0.65 && uC >= 0.55) ||
+            (effGeoSprint && effGeoSprint.roadAhead >= 0.15 && effGeoSprint.waterAhead < 0.20 && uC >= 0.45) ||
+            (c3RoadEv >= 0.30 && uC >= 0.45)
+          );
+          if (sprintAlcovePhase === "pivot") {
+            if ((sprintAlcovePivotSec + 1e-6) >= 0.35 && (openHallwayEv || (sprintAlcovePivotSec + 1e-6) >= 1.35)) {
+              sprintAlcovePhase = "sprint";
+            }
+          }
+          if (sprintAlcovePhase === "pivot") {
+            lx = clamp(sprintAlcoveTurnSign * 0.85, -0.85, 0.85);
+            ly = 0.65;
+            rx = clamp(sprintAlcoveTurnSign * 0.44, -0.44, 0.44);
+            suppressCliffSprintBtn = true;
+            sprintAlcovePivotSec += dt;
+            sprintAlcoveEscLeftSec = Math.max(0, sprintAlcoveEscLeftSec - dt * 0.5);
+          } else {
+            lx = clamp(target.xStar * 1.05, -0.85, 0.85);
+            ly = -1.0;
+            rx = Math.abs(target.xStar) > 0.18 ? clamp(target.xStar * 0.38, -0.42, 0.42) : 0.0;
+            sprintAlcoveEscLeftSec = Math.max(0, sprintAlcoveEscLeftSec - dt);
+            if (hasFlowSpr && flowSpr >= 0.025) {
+              sprintAlcoveMoveSec += dt;
+              if ((sprintAlcoveMoveSec + 1e-6) >= 0.55) {
+                sprintAlcoveEscLeftSec = 0;
+              }
+            } else {
+              sprintAlcoveMoveSec = 0;
+            }
+          }
         } else if (uC < 0.24 || D[4] < 0.24) {
           const turnSign = Math.abs(target.xStar) >= 0.20
             ? (target.xStar >= 0 ? 1 : -1)
@@ -2433,7 +2544,7 @@
           l2: 0,
           buttons: (sprintTap && !suppressCliffSprintBtn) ? ["cross"] : [],
           stage: "on_foot",
-          tag: "pos:evade_police_sprint",
+          tag: sprintOutTag,
         };
       }
 

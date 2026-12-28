@@ -832,6 +832,7 @@
     let alcoveTurnSign = 1.0;
     let flatWallPinSec = 0.0;
     let flatWallTurnSign = 1.0;
+    let flatWallPinCycleIdx = 0;
     let sirenImmuneWallPinSec = 0.0;
     let glassReflectionVetoSec = 0.0;
     let sawOnFootInLock = false;
@@ -2614,24 +2615,46 @@
       function* runSirenImmuneGarageWallPinUturn() {
         const gSignS = flatWallTurnSign;
         flatWallTurnSign = -flatWallTurnSign;
+        // v192 (E223 c10 3-wall dead-end alcove wall-to-wall 180° ping-pong cure!):
+        // Cycle pivot duration `[1.1s (~160°), 0.65s (~90°), 0.65s (~90° opposite)]` across consecutive wall pins,
+        // AND stop Phase 1 pivot EARLY (after `>= 0.35s`) the EXACT instant an open 3-bin depth corridor (`min>=0.55,
+        // avg>=0.65, uC>=0.55`), minimap street (`roadAhead>=0.15, waterAhead<0.20`), or road asphalt (`c3Road>=0.30`)
+        // aligns straight ahead so Jason sprints directly out the 90° hallway exit instead of spinning past it!
+        const pivotMaxSecS = (flatWallPinCycleIdx % 3 === 0) ? 1.1 : 0.65;
+        flatWallPinCycleIdx++;
+        let pivotDoneS = false;
         let gwtS = 0.0;
         while (gwtS < 4.6 && totalElapsed < o.timeoutSec && isOnFootOrFakeTealWallObs(ctx.obs)) {
           const cGwS = readCorridor9(ctx.obs);
           const C_geoGwS = globalThis.__FSM_DRIVING_CORE__;
           const geoGwS = (C_geoGwS && typeof C_geoGwS.readMinimapGeoShield === "function") ? C_geoGwS.readMinimapGeoShield(ctx.obs) : null;
+          if (!pivotDoneS && (gwtS + 1e-6) >= 0.35) {
+            const c3MinGwS = Math.min(Number(cGwS.D[3]) || 0, Number(cGwS.D[4]) || 0, Number(cGwS.D[5]) || 0);
+            const c3AvgGwS = ((Number(cGwS.D[3]) || 0) + (Number(cGwS.D[4]) || 0) + (Number(cGwS.D[5]) || 0)) / 3.0;
+            const c3RoadGwS = Math.max(Number(cGwS.R[3]) || 0, Number(cGwS.R[4]) || 0, Number(cGwS.R[5]) || 0);
+            const uCGwS = Number(cGwS.hood[1]) || 0.0;
+            const openHallwayGwS = Boolean(
+              (c3MinGwS >= 0.55 && c3AvgGwS >= 0.65 && uCGwS >= 0.55) ||
+              (geoGwS && geoGwS.roadAhead >= 0.15 && geoGwS.waterAhead < 0.20 && uCGwS >= 0.45) ||
+              (c3RoadGwS >= 0.30 && uCGwS >= 0.45)
+            );
+            if (openHallwayGwS || (gwtS + 1e-6) >= pivotMaxSecS) {
+              pivotDoneS = true;
+            }
+          }
           let gLxS, gLyS, gRxS;
           let gBtnsS = [];
           if (geoGwS && (geoGwS.cliffActive || geoGwS.waterAhead >= 0.35)) {
             gLxS = round4(geoGwS.cliffLx);
             gLyS = round4(Math.max(0.0, geoGwS.cliffLy));
             gRxS = round4(geoGwS.cliffRx);
-          } else if (gwtS < 1.1 - 1e-6) {
-            // Phase 1 (1.1s): 180° back-out pivot away from reflective glass / wall!
+          } else if (!pivotDoneS) {
+            // Phase 1: back-out pivot away from reflective glass / wall (locks early onto 90° open corridor exit!)
             gLxS = round4(0.85 * gSignS);
             gLyS = 0.70;
             gRxS = round4(0.45 * gSignS);
           } else {
-            // Phase 2 (3.5s): road-seeking breakout sprint along deepest open/road corridor!
+            // Phase 2: road-seeking breakout sprint along deepest open/road corridor!
             let dBestGwS = 4, dValGwS = -1;
             for (let di = 0; di < 9; di++) {
               const scGwS = cGwS.D[di] + 1.2 * cGwS.R[di];
@@ -3027,18 +3050,35 @@
             flatWallPinSec = 0.0;
             const gSign = flatWallTurnSign;
             flatWallTurnSign = -flatWallTurnSign;
+            const pivotMaxSec = (flatWallPinCycleIdx % 3 === 0) ? 1.1 : 0.65;
+            flatWallPinCycleIdx++;
+            let pivotDone = false;
             let gwt = 0.0;
             while (gwt < 2.2 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
               const cGw = readCorridor9(ctx.obs);
               const C_geoGw = globalThis.__FSM_DRIVING_CORE__;
               const geoGw = (C_geoGw && typeof C_geoGw.readMinimapGeoShield === "function") ? C_geoGw.readMinimapGeoShield(ctx.obs) : null;
+              if (!pivotDone && (gwt + 1e-6) >= 0.35) {
+                const c3MinGw = Math.min(Number(cGw.D[3]) || 0, Number(cGw.D[4]) || 0, Number(cGw.D[5]) || 0);
+                const c3AvgGw = ((Number(cGw.D[3]) || 0) + (Number(cGw.D[4]) || 0) + (Number(cGw.D[5]) || 0)) / 3.0;
+                const c3RoadGw = Math.max(Number(cGw.R[3]) || 0, Number(cGw.R[4]) || 0, Number(cGw.R[5]) || 0);
+                const uCGw = Number(cGw.hood[1]) || 0.0;
+                const openHallwayGw = Boolean(
+                  (c3MinGw >= 0.55 && c3AvgGw >= 0.65 && uCGw >= 0.55) ||
+                  (geoGw && geoGw.roadAhead >= 0.15 && geoGw.waterAhead < 0.20 && uCGw >= 0.45) ||
+                  (c3RoadGw >= 0.30 && uCGw >= 0.45)
+                );
+                if (openHallwayGw || (gwt + 1e-6) >= pivotMaxSec) {
+                  pivotDone = true;
+                }
+              }
               let gLx, gLy, gRx;
               let gBtns = [];
               if (geoGw && (geoGw.cliffActive || geoGw.waterAhead >= 0.35)) {
                 gLx = round4(geoGw.cliffLx);
                 gLy = round4(Math.max(0.0, geoGw.cliffLy));
                 gRx = round4(geoGw.cliffRx);
-              } else if (gwt < 1.1 - 1e-6) {
+              } else if (!pivotDone) {
                 gLx = round4(0.85 * gSign);
                 gLy = 0.70;
                 gRx = round4(0.45 * gSign);

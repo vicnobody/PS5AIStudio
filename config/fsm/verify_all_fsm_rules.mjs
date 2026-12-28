@@ -25671,6 +25671,86 @@ test("Pit Stop 222 (v191-red-sports-sell-park-exit-and-getaway-settle — 3/3 Po
   assert.ok(seatedGetawaySec >= 1.45, `Must hold >=1.5s actual seated s1='in_vehicle' before opening Map (was 0.82s in E222 c06->c07!), got ${seatedGetawaySec.toFixed(2)}s`);
 });
 
+test("Pit Stop 223 (v192-evade-alcove-and-open-corridor-uturn-cure — 1/2 `evade_police_sprint` 1★ Siren-Blue Immunity & Zero-Flow 3-Wall Alcove Breakout on E223 c09): (a) 1★ saturated solid-blue minimap flash (wA=1, wL=1, wR=1, waterFrac=0) does NOT reset zero-flow alcove timer so sustained flowMagMean<0.015 >=2.0s fires K6-clean pos:evade_alcove_wall_escape (back-out pivot stopping early on open hallway -> open-corridor sprint), (b) real pier edge (wA=0.92, wL=0.90, wR=0.10) STILL steps backward with 0 sprint button and 0 alcove escape", () => {
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.start("evade_police_sf", { maxDurationSec: 8.0 });
+  let firstAlcove = -1, alcovePivot = 0, alcoveSprint = 0;
+  for (let i = 0; i < 65; i++) {
+    const sirenBlue = i % 6 < 2; // 1★ blue siren flash painting all 3 sectors 1.0!
+    const alignedHallway = i >= 26; // open 90° hallway appears 0.6s into pivot!
+    const r = hEv.tick(makeObs({
+      dt: 0.10, s1: "on_foot", isWanted: true, s1ActiveStates: ["is_on_foot", "is_wanted"],
+      flowMagMean: i >= 38 ? 0.045 : 0.005,
+      rawFrameDiff: 0.35, motion: 1.5, waterFrac: 0.0,
+      upperHoodLCR: alignedHallway ? [0.60, 0.72, 0.60] : [0.35, 0.58, 0.36],
+      corridorDepth9: alignedHallway
+        ? [0.40, 0.50, 0.60, 0.70, 0.78, 0.72, 0.60, 0.50, 0.40]
+        : [0.25, 0.35, 0.45, 0.58, 0.66, 0.52, 0.42, 0.34, 0.28],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: sirenBlue
+        ? { landConf: 0.99, landBearing: 0.95, roadAhead: 0.0, waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0 }
+        : { landConf: 0.99, landBearing: 0.0, roadAhead: alignedHallway ? 0.35 : 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.stop, false);
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:evade_alcove_wall_escape") {
+      if (firstAlcove < 0) firstAlcove = i;
+      if (r.action.ly >= 0.40 && !sirenBlue) alcovePivot++;
+      if (r.action.ly <= -0.90) alcoveSprint++;
+    }
+  }
+  assert.ok(firstAlcove >= 18 && firstAlcove <= 22, `must NOT let 1★ siren-blue flash reset zero-flow timer (expected @~20, got @${firstAlcove})`);
+  assert.ok(alcovePivot >= 2 && alcovePivot <= 8, `must pivot out & stop early when open hallway aligns, got ${alcovePivot}`);
+  assert.ok(alcoveSprint >= 5, `must sprint out open hallway in pos:evade_alcove_wall_escape, got ${alcoveSprint}`);
+
+  // (b) Real pier/seawall edge (wR=0.10 < 0.75) STILL steps backward with 0 cross and NEVER fires alcove escape!
+  const hPier = createHost({ matcher: () => 0.0 });
+  hPier.start("evade_police_sf", { maxDurationSec: 3.5 });
+  let pierAlcove = 0;
+  for (let i = 0; i < 28; i++) {
+    const rP = hPier.tick(makeObs({
+      dt: 0.10, s1: "on_foot", isWanted: true, s1ActiveStates: ["is_on_foot", "is_wanted"],
+      flowMagMean: 0.005, waterFrac: 0.0, upperHoodLCR: [0.85, 0.85, 0.85],
+      minimapGeo: { landConf: 0.90, landBearing: 0.90, roadAhead: 0.0, waterAhead: 0.92, waterLeft: 0.90, waterRight: 0.10 },
+    }));
+    if (rP.done) break;
+    assert.ok(rP.action.ly >= 0.44 && rP.action.buttons.length === 0, "real pier edge must keep full water-cliff backout!");
+    if (rP.action.tag === "pos:evade_alcove_wall_escape") pierAlcove++;
+  }
+  assert.equal(pierAlcove, 0, "real pier edge must emit 0 evade_alcove_wall_escape!");
+});
+
+test("Pit Stop 223 (v192-evade-alcove-and-open-corridor-uturn-cure — 2/2 `garage_wall_pin_uturn` Open-Corridor Early-Exit on E223 c10): stops Phase-1 pivot early (~0.4–0.6s instead of blind 1.1s 180° ping-pong) the instant a 90° open hallway (`min(D[3..5])>=0.55 && avg>=0.65 && uC>=0.55` OR `roadAhead>=0.15`) aligns straight ahead, and immediately sprints out cleanly (0 K6 masks)", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let pivotTicks = 0, sprintTicks = 0, uturnStart = -1;
+  for (let i = 0; i < 65; i++) {
+    // 2.0s wall pin (i=0..19) -> uturn starts at ~i=20 -> 0.5s into pivot (i>=25) the 90° open hallway aligns!
+    const aligned = uturnStart >= 0 && (i - uturnStart) >= 5;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.002, roadFrac: 0.0,
+      minimapDiff: 5.0, motion: 3.0, motionEma: 3.0, rawFrameDiff: 0.25, flowMagMean: aligned ? 0.014 : 0.006,
+      upperHoodLCR: aligned ? [0.55, 0.72, 0.58] : [0.35, 0.48, 0.38],
+      corridorDepth9: aligned
+        ? [0.40, 0.52, 0.60, 0.68, 0.78, 0.70, 0.58, 0.48, 0.40]
+        : [0.45, 0.48, 0.50, 0.48, 0.50, 0.48, 0.46, 0.45, 0.44],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.98, landBearing: 0.0, roadAhead: aligned ? 0.60 : 0.0, waterAhead: 0, waterLeft: 0, waterRight: 0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:garage_wall_pin_uturn") {
+      if (uturnStart < 0) uturnStart = i;
+      if (r.action.ly >= 0.40) pivotTicks++;
+      if (r.action.ly <= -0.80) sprintTicks++;
+    }
+  }
+  assert.ok(uturnStart >= 18 && uturnStart <= 25, `expected wall-pin uturn around tick 20, got ${uturnStart}`);
+  assert.ok(pivotTicks >= 4 && pivotTicks <= 7, `must stop Phase-1 pivot early (~5 ticks) when 90° hallway aligns instead of full 11-tick 180°, got ${pivotTicks}`);
+  assert.ok(sprintTicks >= 15, `must immediately sprint down the aligned hallway, got ${sprintTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
