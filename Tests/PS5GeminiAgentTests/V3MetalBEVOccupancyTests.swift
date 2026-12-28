@@ -432,6 +432,8 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         case nightSlate       // SELL #6 night (`luma ~0.15 bldg / ~0.26 road`, blue-tinted dark slate)
         case redWanted2Star   // E241 2-star Stage-5.6.4 red-tinted minimap (`alpha=0.35` with `cRed=(235,35,45)`)
         case fullSirenFlash   // Full 2-star neon red/blue strobe (`>= 14%` -> abort!)
+        case afkLetterbox     // #1834 Guard #1: AFK cinematic black letterbox bar + NO minimap arrow!
+        case hiddenNoArrow    // #1834 Guard #1: Normal sky top bar + NO white ego arrow in minimap ROI!
     }
 
     /// Helper: Creates a 1280x720 IOSurface-backed BGRA CVPixelBuffer for zero-copy Metal minimap testing.
@@ -464,11 +466,29 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 }
             }
         }
+        func fillDisc(cx: Int, cy: Int, rMin: Double, rMax: Double, r: UInt8, g: UInt8, b: UInt8) {
+            let ri = Int(ceil(rMax))
+            for y in max(0, cy - ri)...min(h - 1, cy + ri) {
+                let dy = Double(y - cy)
+                let row = y * stride
+                for x in max(0, cx - ri)...min(w - 1, cx + ri) {
+                    let dx = Double(x - cx)
+                    let d = hypot(dx, dy)
+                    if d >= rMin && d <= rMax {
+                        let off = row + x * 4
+                        bytes[off + 0] = b
+                        bytes[off + 1] = g
+                        bytes[off + 2] = r
+                        bytes[off + 3] = 255
+                    }
+                }
+            }
+        }
 
         let roadRGB: (UInt8, UInt8, UInt8)
         let bldgRGB: (UInt8, UInt8, UInt8)
         switch theme {
-        case .daytime, .fullSirenFlash:
+        case .daytime, .fullSirenFlash, .afkLetterbox, .hiddenNoArrow:
             roadRGB = (175, 175, 175)
             bldgRGB = (62, 62, 64)
         case .nightSlate:
@@ -483,6 +503,13 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
 
         // Fill minimap background as building/neutral base (matches GTA VI minimap where blocks fill ROI)
         fillRect(x0: 0, x1: w - 1, y0: 0, y1: h - 1, r: bldgRGB.0, g: bldgRGB.1, b: bldgRGB.2)
+        // Top sky band (`y < 55`): black bar for AFK cinematic letterbox, sky for normal gameplay!
+        if theme == .afkLetterbox {
+            fillRect(x0: 0, x1: w - 1, y0: 0, y1: 55, r: 2, g: 2, b: 2)
+            fillRect(x0: 0, x1: w - 1, y0: h - 55, y1: h - 1, r: 2, g: 2, b: 2)
+        } else {
+            fillRect(x0: 0, x1: w - 1, y0: 0, y1: 55, r: 95, g: 120, b: 155)
+        }
         // Exact `metalShaderSpecV3` #1798 anchor: uv=(0.125, 0.919) -> px=(160, 662), mpp=0.30 -> pxPerM=3.333 px/m
         // Center road corridor ahead (`x in [151..169], y in [610..675]`)
         fillRect(x0: 151, x1: 169, y0: 610, y1: 675, r: roadRGB.0, g: roadRGB.1, b: roadRGB.2)
@@ -490,6 +517,12 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         fillRect(x0: 120, x1: 150, y0: 615, y1: 675, r: bldgRGB.0, g: bldgRGB.1, b: bldgRGB.2)
         // Right flank open road plaza (`x in [170..195], y in [615..675]`) unless siren flash
         fillRect(x0: 170, x1: 195, y0: 615, y1: 675, r: roadRGB.0, g: roadRGB.1, b: roadRGB.2)
+
+        // Paint realistic GTA white ego arrow core (`r <= 5px`) + 2.5px dark outer drop shadow (`r in [10..13px]`) when minimap is visible!
+        if theme != .afkLetterbox && theme != .hiddenNoArrow {
+            fillDisc(cx: 160, cy: 662, rMin: 10.5, rMax: 13.0, r: 16, g: 16, b: 18) // dark outer drop-shadow halo -> Guard #2 must suppress!
+            fillDisc(cx: 160, cy: 662, rMin: 0.0, rMax: 5.5, r: 246, g: 246, b: 248) // bright white ego arrow core -> Guard #1 presence!
+        }
 
         if theme == .fullSirenFlash {
             // Full 2-star flashing neon red/blue minimap (`> 20%` of grid -> triggers `flashAbortFrac = 0.14` abort!)
@@ -592,6 +625,36 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertEqual(snapAbort.minimapRoadCells, 0, "2-star full minimap flash (>=14%) must cleanly abort minimap road injection")
         XCTAssertEqual(snapAbort.minimapBldgCells, 0, "2-star full minimap flash (>=14%) must cleanly abort minimap bldg injection")
         XCTAssertEqual(snapAbort.waterCells, 0, "2-star blue siren flash must create ZERO fake waterCells")
+        XCTAssertFalse(snapAbort.minimapPriorActive, "Aborted minimap flash must report minimapPriorActive=false")
+
+        // 5) #1834 Guard #1: AFK cinematic letterbox cutscene (black top bar + hidden minimap) MUST suppress ALL minimap injection in 0 frames!
+        sensor.reset()
+        let pbLetterbox = try makeMinimapBGRAPixelBuffer(theme: .afkLetterbox)
+        let snapLB = sensor.update(
+            depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 4.0,
+            pixelBuffer: pbLetterbox, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: false
+        )
+        XCTAssertFalse(snapLB.minimapPriorActive, "#1834 Guard #1: AFK letterbox cutscene must force minimapPriorActive=false!")
+        XCTAssertEqual(snapLB.minimapRoadCells, 0, "#1834 Guard #1: AFK letterbox must inject 0 minimapRoadCells")
+        XCTAssertEqual(snapLB.minimapBldgCells, 0, "#1834 Guard #1: AFK letterbox must inject 0 minimapBldgCells")
+        XCTAssertEqual(snapLB.frontStaticMax, 0.0, accuracy: 0.05, "#1834 Guard #1: AFK letterbox must NEVER paint a red halo around ego!")
+
+        // 6) #1834 Guard #1: Hidden minimap (normal sky, NO white ego arrow at `(0.125, 0.919)`) MUST also suppress ALL minimap injection!
+        let pbNoArrow = try makeMinimapBGRAPixelBuffer(theme: .hiddenNoArrow)
+        let snapNoArrow = sensor.update(
+            depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 5.0,
+            pixelBuffer: pbNoArrow, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: false
+        )
+        XCTAssertFalse(snapNoArrow.minimapPriorActive, "#1834 Guard #1: Missing white ego arrow must force minimapPriorActive=false!")
+        XCTAssertEqual(snapNoArrow.minimapRoadCells, 0)
+        XCTAssertEqual(snapNoArrow.minimapBldgCells, 0)
+
+        // 7) #1834 Guard #2: Verify outer arrow drop-shadow ring (`r in [10.5..13px]`) in daytime frame produced 0 front static halo!
+        XCTAssertEqual(snap.frontStaticMax, 0.0, accuracy: 0.05, "#1834 Guard #2: Dark arrow drop-shadow halo (`r<=14px`) must NEVER inject front static red wall!")
     }
 
     func testP2Kalman2DVelocityTTCAccuracyAndPredictiveDWA() throws {

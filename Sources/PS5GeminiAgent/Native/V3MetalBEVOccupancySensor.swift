@@ -528,7 +528,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     constant uint SEM_WATER = 6u;
     constant uint SEM_PERSON = 7u;
 
-    // histBuf layout (736 uints total):
+    // histBuf layout (740 uints total):
     //   [0..143]   roadRowHist
     //   [144..287] skyRowHist
     //   [288..351] kScaleHist
@@ -536,7 +536,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     //   [608..613] 6-sum OLS road depth-slope d(v)=a*v+b: [608]=N, [609]=sum(vn*1024), [610]=sum(vn^2*1024), [611]=sum(d*1024), [612]=sum(vn*d*1024), [613]=sum(d^2*1024)
     //   [616..663] farRoadColHist (48 cols at fwd=+8m: confirms open road visible above chase-cam roof for ray-carving!)
     //   [664..727] minimap 64-bin neutral luma histogram (adaptive Day/Night bimodal [p20+0.35*span, p20+0.62*span])
-    //   [728..732] minimap stats: [728]=brightCnt, [729]=redVoteCnt, [730]=redRgSum*1000, [731]=bMinusRSum*1000, [732]=validCnt
+    //   [728..734] minimap stats: [728]=brightCnt, [729]=redVoteCnt, [730]=redRgSum*1000, [731]=bMinusRSum*1000, [732]=validCnt, [733]=arrowWhiteCnt, [734]=topBarLumaSum*1000
     constant uint HIST_SKY_OFF = 144u;
     constant uint HIST_KSCALE_OFF = 288u;
     constant uint HIST_COL_BASE_OFF = 352u;
@@ -548,6 +548,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     constant uint HIST_MM_RG_SUM_OFF = 730u;
     constant uint HIST_MM_BR_SUM_OFF = 731u;
     constant uint HIST_MM_VALID_OFF = 732u;
+    constant uint HIST_MM_ARROW_WHITE_OFF = 733u;
+    constant uint HIST_MM_TOPBAR_LUMA_OFF = 734u;
 
     constexpr sampler kLinearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
 
@@ -726,6 +728,16 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         float g = rgb.g;
         float b = rgb.b;
         float lumRaw = (r + g + b) * 0.33333334f;
+        float r2Px = dxPx * dxPx + dyPx * dyPx;
+
+        // #1834 Guard #1a: Verify real bright white ego arrow core inside `r <= 0.010 * 720 = 7.2px` (`r2 <= 51.84`)
+        // so AFK cinematic letterbox / fade / hidden-minimap frames NEVER inject fake minimap walls!
+        if (r2Px <= 51.84f) {
+            float chromaRaw = max(r, max(g, b)) - min(r, min(g, b));
+            if (lumRaw >= 0.72f && chromaRaw <= 0.20f) {
+                atomic_fetch_add_explicit(&histBuf[HIST_MM_ARROW_WHITE_OFF], 1u, memory_order_relaxed);
+            }
+        }
 
         // 1) Exact neon-red / royal-blue police siren flash guard (`eval_bev_v3_geom.py:298`)
         bool isFlash = (r >= 0.7647f && (r - g) >= 0.4118f && (r - b) >= 0.4118f)
@@ -761,7 +773,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
 
         // Ego white arrow disc exclusion (`r_excl = 0.0145 * 720 = 10.44px` -> `109 px^2`)
-        if ((dxPx * dxPx + dyPx * dyPx) <= 109.0f) {
+        if (r2Px <= 109.0f) {
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
         if (isGps) {
@@ -815,11 +827,13 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
 
         // 6) Adaptive Bimodal Road vs Building Classification (`span >= 14/255 = 0.0549`, `[p20+0.35*span, p20+0.62*span]`)
+        // #1834 + #1836 Guard #2: Suppress `mmBldg` within `r <= 15.0px` (`r2Px <= 225.0`) of arrow center so GTA's
+        // black drop-shadow outline around the ego arrow can NEVER paint a red halo around ego!
         if (st.mmSpan >= 0.0549f) {
             if (lum0 >= st.mmRoadThr) {
                 return float4(0.85f, 0.0f, 0.0f, 1.0f);
             }
-            if (lum0 <= st.mmBldgThr) {
+            if (lum0 <= st.mmBldgThr && r2Px > 225.0f) {
                 return float4(0.0f, 0.78f, 0.0f, 1.0f);
             }
         }
@@ -859,7 +873,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         if (u.hasMinimap == 0u) {
             minimapPrior[idx] = float4(0.0f);
         }
-        if (idx < 736u) histBuf[idx] = 0u;
+        if (idx < 740u) histBuf[idx] = 0u;
         if (idx < 12u) statsOut[idx] = 0u;
         if (idx < MAX_DYN_BOXES) {
             projMeas[idx].valid = 0u;
@@ -906,6 +920,23 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         return float4(uvX, uvY, dxPx, dyPx);
     }
 
+    // #1836 4-tap ±2px neighbor erosion check: strips 1-3px dark black icon/arrow outlines while preserving solid buildings!
+    inline bool isDarkBldgPixel(float3 rgb, const device BEVState& st) {
+        float r0 = rgb.r;
+        float g0 = rgb.g;
+        float b0 = rgb.b;
+        if (st.mmRedAlpha >= 0.10f) {
+            float a = clamp(st.mmRedAlpha, 0.10f, 0.55f);
+            float invA = 1.0f / max(0.35f, 1.0f - a);
+            r0 = clamp((r0 - a * 0.921569f) * invA, 0.0f, 1.0f);
+            g0 = clamp((g0 - a * 0.137255f) * invA, 0.0f, 1.0f);
+            b0 = clamp((b0 - a * 0.176471f) * invA, 0.0f, 1.0f);
+        }
+        float lum0 = (r0 + g0 + b0) * 0.33333334f;
+        float sat0 = max(r0, max(g0, b0)) - min(r0, min(g0, b0));
+        return (sat0 < 0.16f) && (lum0 >= 0.0471f) && (lum0 <= st.mmBldgThr + 0.04f);
+    }
+
     kernel void bev_minimap_prior_bgra(
         texture2d<float, access::sample> bgraTex [[texture(0)]],
         device float4* minimapPrior [[buffer(0)]],
@@ -916,6 +947,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         uint2 gid [[thread_position_in_grid]]
     ) {
         if (gid.x >= GRID_N || gid.y >= GRID_N) return;
+        // #1834 Guard #1b: Sample 16 points along top letterbox band (`v=0.025`) to detect AFK cinematic black bars (`meanLuma < 0.03`)!
+        if (gid.y == 0u && gid.x < 16u) {
+            float3 topRgb = bgraTex.sample(kLinearClamp, float2(0.10f + float(gid.x) * 0.05f, 0.025f)).rgb;
+            float topLum = (topRgb.r + topRgb.g + topRgb.b) * 0.33333334f;
+            atomic_fetch_add_explicit(&histBuf[HIST_MM_TOPBAR_LUMA_OFF], uint(topLum * 1000.0f), memory_order_relaxed);
+        }
         float latM = -LAT_HALF_M + (float(gid.x) + 0.5f) * CELL_M;
         float fwdM = FWD_MAX_M - (float(gid.y) + 0.5f) * CELL_M;
         float4 uvPx = bevCellToMinimapUVAndPx(latM, fwdM, u);
@@ -925,6 +962,15 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
         float3 rgb = bgraTex.sample(kLinearClamp, uvPx.xy).rgb;
         float4 pri = classifyMinimapRGB(rgb, uvPx.z, uvPx.w, gid, st, histBuf, &statsOut[9]);
+        if (pri.y > 0.0f) {
+            const float du = 2.0f / 1280.0f;
+            const float dv = 2.0f / 720.0f;
+            uint nSolid = uint(isDarkBldgPixel(bgraTex.sample(kLinearClamp, uvPx.xy + float2(du, 0.0f)).rgb, st))
+                        + uint(isDarkBldgPixel(bgraTex.sample(kLinearClamp, uvPx.xy - float2(du, 0.0f)).rgb, st))
+                        + uint(isDarkBldgPixel(bgraTex.sample(kLinearClamp, uvPx.xy + float2(0.0f, dv)).rgb, st))
+                        + uint(isDarkBldgPixel(bgraTex.sample(kLinearClamp, uvPx.xy - float2(0.0f, dv)).rgb, st));
+            if (nSolid < 3u) { pri.y = 0.0f; }
+        }
         if (u.bayOpenGuardActive != 0u && pri.y > 0.0f) {
             float dBay = length(float2(latM - u.bayLatM, fwdM - u.bayFwdM));
             if (dBay <= 1.60f) { pri.y = 0.0f; pri.x = max(pri.x, 0.65f); }
@@ -943,6 +989,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         uint2 gid [[thread_position_in_grid]]
     ) {
         if (gid.x >= GRID_N || gid.y >= GRID_N) return;
+        // #1834 Guard #1b: Sample 16 points along top letterbox band (`v=0.025`) to detect AFK cinematic black bars (`meanLuma < 0.03`)!
+        if (gid.y == 0u && gid.x < 16u) {
+            float3 topRgb = sampleNV12RGB(yTex, uvTex, float2(0.10f + float(gid.x) * 0.05f, 0.025f), u.isFullRangeYUV);
+            float topLum = (topRgb.r + topRgb.g + topRgb.b) * 0.33333334f;
+            atomic_fetch_add_explicit(&histBuf[HIST_MM_TOPBAR_LUMA_OFF], uint(topLum * 1000.0f), memory_order_relaxed);
+        }
         float latM = -LAT_HALF_M + (float(gid.x) + 0.5f) * CELL_M;
         float fwdM = FWD_MAX_M - (float(gid.y) + 0.5f) * CELL_M;
         float4 uvPx = bevCellToMinimapUVAndPx(latM, fwdM, u);
@@ -952,6 +1004,15 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
         float3 rgb = sampleNV12RGB(yTex, uvTex, uvPx.xy, u.isFullRangeYUV);
         float4 pri = classifyMinimapRGB(rgb, uvPx.z, uvPx.w, gid, st, histBuf, &statsOut[9]);
+        if (pri.y > 0.0f) {
+            const float du = 2.0f / 1280.0f;
+            const float dv = 2.0f / 720.0f;
+            uint nSolid = uint(isDarkBldgPixel(sampleNV12RGB(yTex, uvTex, uvPx.xy + float2(du, 0.0f), u.isFullRangeYUV), st))
+                        + uint(isDarkBldgPixel(sampleNV12RGB(yTex, uvTex, uvPx.xy - float2(du, 0.0f), u.isFullRangeYUV), st))
+                        + uint(isDarkBldgPixel(sampleNV12RGB(yTex, uvTex, uvPx.xy + float2(0.0f, dv), u.isFullRangeYUV), st))
+                        + uint(isDarkBldgPixel(sampleNV12RGB(yTex, uvTex, uvPx.xy - float2(0.0f, dv), u.isFullRangeYUV), st));
+            if (nSolid < 3u) { pri.y = 0.0f; }
+        }
         if (u.bayOpenGuardActive != 0u && pri.y > 0.0f) {
             float dBay = length(float2(latM - u.bayLatM, fwdM - u.bayFwdM));
             if (dBay <= 1.60f) { pri.y = 0.0f; pri.x = max(pri.x, 0.65f); }
@@ -1422,10 +1483,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 }
             }
 
-            // Red-Team #1810 #2: Race-free 1-frame-lag P1 Adaptive Day/Night Bimodal + Red-Wanted Alpha update!
+            // Red-Team #1810 #2 + #1834 Guard #1: Race-free 1-frame-lag P1 Adaptive Day/Night Bimodal + Red-Wanted Alpha update
+            // strictly gated on arrow presence (`arrowWhite >= 4`) & non-letterbox (`topBarMeanLuma >= 0.03 -> sum >= 480`)!
             if (u.hasMinimap != 0u) {
                 uint flashC = atomic_load_explicit(&statsOut[9], memory_order_relaxed);
-                if (flashC < 323u) {
+                bool mmPresentHere = (histBuf[HIST_MM_ARROW_WHITE_OFF] >= 4u) && (histBuf[HIST_MM_TOPBAR_LUMA_OFF] >= 480u);
+                if (mmPresentHere && flashC < 323u) {
                     uint brightN = histBuf[HIST_MM_BRIGHT_OFF];
                     uint redN = histBuf[HIST_MM_RED_OFF];
                     if (brightN >= 24u && (float(redN) / float(brightN)) >= 0.55f) {
@@ -1466,11 +1529,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         float fwdM = FWD_MAX_M - (float(gid.y) + 0.5f) * CELL_M;
         bool insideEgo = (fabs(latM) <= (EGO_HALF_W_M - 0.15f)) && (fabs(fwdM) <= (EGO_HALF_L_M - 0.25f));
 
-        // Police siren flash-abort (`flashAbortFrac=0.14`) + blue siren wash guard (`mean(b-r) >= 10/255 = 39.2/1000`)
+        // #1834 Guard #1 (0-frame lag!): Require real bright white ego arrow (`>= 4` cells in `r <= 7.2px`)
+        // AND non-letterbox top bar (`meanLuma >= 0.03 -> sum >= 480`) + police siren flash-abort (`< 323`)!
         uint flashCells = atomic_load_explicit(&statsOut[9], memory_order_relaxed);
         uint mmValidN = histBuf[HIST_MM_VALID_OFF];
         bool blueWash = (mmValidN >= 24u) && ((float(histBuf[HIST_MM_BR_SUM_OFF]) / float(mmValidN)) >= 39.2f);
-        bool minimapValid = (u.hasMinimap != 0u) && (flashCells < 323u);
+        bool mmArrowPresent = (histBuf[HIST_MM_ARROW_WHITE_OFF] >= 4u);
+        bool notLetterbox = (histBuf[HIST_MM_TOPBAR_LUMA_OFF] >= 480u);
+        bool minimapValid = (u.hasMinimap != 0u) && mmArrowPresent && notLetterbox && (flashCells < 323u);
         float4 mm = (minimapValid && !insideEgo) ? minimapPrior[idx] : float4(0.0f);
         float mmRoad = mm.x;
         float mmBldg = mm.y;
@@ -1793,7 +1859,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             let gridBytes = Self.gridCells * MemoryLayout<Float>.stride
             let instBytes = Self.gridCells * MemoryLayout<UInt32>.stride
             self.semClsBuf = dev.makeBuffer(length: Self.semH * Self.semW, options: .storageModeShared)
-            self.histBuf = dev.makeBuffer(length: 736 * MemoryLayout<UInt32>.stride, options: .storageModeShared)
+            self.histBuf = dev.makeBuffer(length: 740 * MemoryLayout<UInt32>.stride, options: .storageModeShared)
             self.stateBuf = dev.makeBuffer(length: MemoryLayout<BEVState>.stride, options: .storageModeShared)
             self.dynBoxBuf = dev.makeBuffer(length: Self.maxDynBoxes * MemoryLayout<BEVDynBox>.stride, options: .storageModeShared)
             self.projMeasBuf = dev.makeBuffer(length: Self.maxDynBoxes * MemoryLayout<BEVProjMeas>.stride, options: .storageModeShared)
@@ -2649,7 +2715,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     minTtcSec: minTtcSec,
                     tracks: activeTracks,
                     pitchDeg: Double(finalState.pitchRad) * 180.0 / Double.pi,
-                    minimapPriorActive: hasMinimap != 0,
+                    minimapPriorActive: (hasMinimap != 0 && (mmRoadCells > 0 || mmBldgCells > 0)),
                     minimapRoadCells: mmRoadCells,
                     minimapBldgCells: mmBldgCells,
                     predDwaBlockedArcs: predBlockedCnt,

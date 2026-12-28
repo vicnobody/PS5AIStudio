@@ -5604,7 +5604,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let gpsTarget = abs(s1.minimapNavSteer) > 0.05
                 ? s1.minimapNavSteer
                 : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
-            let minimapVisNow = ruleHints.minimapVisible || minimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35 || s1.state == .inVehicle || s1.state == .onFoot
+            let minimapVisNow = ruleHints.minimapVisible || minimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35
             let isWantedNow = s1.activeStates.contains("wanted") || s1.activeStates.contains("police")
             let hasWaterGeoNow = (s1.minimapGeo.waterAhead > 0.05 || s1.minimapGeo.waterLeft > 0.05 || s1.minimapGeo.waterRight > 0.05 || s1.waterFrac > 0.04)
             let snap = metalBEVSensor.update(
@@ -5979,7 +5979,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let gpsTarget = abs(s1.minimapNavSteer) > 0.05
                 ? s1.minimapNavSteer
                 : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
-            let shadowMinimapVis = shadowMinimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35 || s1.state == .inVehicle || s1.state == .onFoot
+            let shadowMinimapVis = shadowMinimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35
             let shadowWanted = s1.activeStates.contains("wanted") || s1.activeStates.contains("police")
             let shadowWaterGeo = (s1.minimapGeo.waterAhead > 0.05 || s1.minimapGeo.waterLeft > 0.05 || s1.minimapGeo.waterRight > 0.05 || s1.waterFrac > 0.04)
             let snap = metalBEVSensor.update(
