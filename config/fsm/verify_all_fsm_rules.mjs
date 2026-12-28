@@ -27122,6 +27122,281 @@ test("Pit Stop 231 (v200 P1 — 2/2 Dry Concrete Restroom Alcove False `s1=\"in_
   assert.ok(realWatDone && realWatDone.reason === "interrupt_in_water", `real ocean water MUST still trigger interrupt_in_water cleanly, got ${JSON.stringify(realWatDone)}`);
 });
 
+// ---------------------------------------------------------------------------
+// Pit Stop 237 (v201 — #1744/#1745 E234 c08, E235 c07, E236 V4.1 Hybrid 2.5 + TOPFUN RC Van):
+//   #564 v201 P0 Final 80–95 ft Pay 'n' Spray Forecourt Bay Homing & 1.2s Lateral-Offset Reverse (E235 c07)
+//   #565 v201 P1 V4.1-NavCond-SinglePedal Hybrid 2.5 Mid-Turn Autonomy (`v41NavCondActive === true`)
+//   #566 v201 P2a + P2b Yellow Ped-Sign Zero-Pedal Freeze (E234 c08) & TOPFUN RC Drone Van Blacklist (E236 c16/c17)
+// ---------------------------------------------------------------------------
+test("Pit Stop 237 (v201 P0 — 1/3 Final 80–95 ft Pay 'n' Spray Forecourt Bay Homing & 1.2s Offset Reverse on E235 c07): (a) after 1★->0★ clearance at dDist=0.08, dBear=-0.10 with destInMinimap=false & gps=0, stays continuously in pos:final_garage_homing past 2.15s steering LEFT into the deeper bay gap and persists __FSM_LAST_BAY_BEARING__/__FSM_LAST_BAY_DIST__ across 12s slices, (b) forecourt flowMagMean=0.005 >=2.0s (even with traffic-jittered egoSpeed=0.11 & mm=15) fires crisp 1.2s pos:courtyard_bay_offset_realign (l2=0.55, r2=0, lx=+0.45) + 1.8s pull-in (0 K6, 0 r2+l2), (c) HUD <=0.018mi ('85 英尺') arms forecourt homing directly!", () => {
+  // (a) 1★ alley stealth wait (destDistNorm=0.08, destBearing=-0.10) -> 0★ clears, destInMinimap=false, gps=0
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 12.0, takeoverActConf: 0.48, takeoverOodConf: 0.35 });
+  let homingPastCoastTicks = 0, leftSteerTicks = 0;
+  for (let i = 0; i < 65; i++) {
+    const isWanted1 = i < 10; // 1.0s at 1★ in alley
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      isWanted: isWanted1, wantedLevel: isWanted1 ? 1 : 0,
+      s1ActiveStates: isWanted1 ? ["is_in_vehicle", "is_wanted"] : ["is_in_vehicle"],
+      minimapGpsConf: 0.0, egoSpeed: 0.12, minimapDiff: 4.0, flowMagMean: 0.025, motion: 2.0,
+      upperHoodLCR: [0.55, 0.50, 0.45],
+      corridorDepth9: [0.40, 0.85, 0.85, 0.65, 0.42, 0.30, 0.25, 0.22, 0.20],
+      corridorRoad9: [0.20, 0.60, 0.65, 0.35, 0.15, 0.05, 0.0, 0.0, 0.0],
+      route: isWanted1
+        ? { active: true, destInMinimap: true, destDistNorm: 0.08, destBearing: -0.10 }
+        : { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+      mlAct: { lx: 0.0, r2: 0.30, l2: 0.0, actConf: 0.80, oodConf: 0.80 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (i >= 35) { // > 2.5s AFTER destInMinimap disappeared (past old 2.15s coast cap!)
+      if (r.action.tag === "pos:final_garage_homing") {
+        homingPastCoastTicks++;
+        if (r.action.lx <= -0.10) leftSteerTicks++;
+      }
+    }
+  }
+  assert.ok(homingPastCoastTicks >= 25, `forecourt bay homing MUST stay active past 2.15s coast, got ${homingPastCoastTicks}`);
+  assert.ok(leftSteerTicks >= 20, `forecourt bay homing MUST steer LEFT toward deeper bay gap (lx<=-0.10), got ${leftSteerTicks}`);
+  assert.ok(Math.abs(Number(h.sandbox.globalThis.__FSM_LAST_BAY_BEARING__) - (-0.10)) < 1e-6, "must persist __FSM_LAST_BAY_BEARING__");
+  assert.ok(Math.abs(Number(h.sandbox.globalThis.__FSM_LAST_BAY_DIST__) - 0.08) < 1e-6, "must persist __FSM_LAST_BAY_DIST__");
+
+  // Cross-slice persistence check (`initialSinceCloseBaySec: 3.0`) + (b) 2.0s forecourt zero-disp (flow=0.005, egoSpeed=0.11, mm=15) -> 1.2s offset reverse + 1.8s re-approach!
+  h.start("opt_a_toggle_shield", { durationSec: 12.0, initialSinceCloseBaySec: 3.0, takeoverActConf: 0.48, takeoverOodConf: 0.35 });
+  let revPhaseTicks = 0, pullInPhaseTicks = 0, sawRevLxPos = false, sawRevL2_055 = false, sawPullLxNeg = false;
+  for (let i = 0; i < 65; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapGpsConf: 0.0, egoSpeed: 0.11, minimapDiff: 15.0, flowMagMean: 0.005, motion: 1.5,
+      upperHoodLCR: [0.55, 0.45, 0.40],
+      corridorDepth9: [0.40, 0.85, 0.85, 0.65, 0.42, 0.30, 0.25, 0.22, 0.20],
+      corridorRoad9: [0.20, 0.60, 0.65, 0.35, 0.15, 0.05, 0.0, 0.0, 0.0],
+      route: { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+      mlAct: { lx: 0.0, r2: 0.30, l2: 0.0, actConf: 0.80, oodConf: 0.80 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:courtyard_bay_offset_realign") {
+      if (r.action.l2 > 0.3) {
+        revPhaseTicks++;
+        if (Math.abs(r.action.l2 - 0.55) < 0.02) sawRevL2_055 = true;
+        if (r.action.lx >= 0.40) sawRevLxPos = true; // bay on LEFT -> reverse steer RIGHT (+0.45) to swing nose LEFT!
+      } else if (r.action.r2 > 0.15) {
+        pullInPhaseTicks++;
+        if (r.action.lx <= -0.15) sawPullLxNeg = true;
+      }
+    }
+  }
+  assert.ok(revPhaseTicks >= 11 && revPhaseTicks <= 14, `forecourt zero-disp MUST execute crisp 1.2s reverse (11..14 ticks @0.1s), got ${revPhaseTicks}`);
+  assert.equal(sawRevL2_055, true, "forecourt offset reverse MUST use l2=0.55!");
+  assert.equal(sawRevLxPos, true, "forecourt offset reverse MUST steer lx=+0.45 (swinging nose LEFT toward bay)!");
+  assert.ok(pullInPhaseTicks >= 16 && pullInPhaseTicks <= 20, `forecourt re-approach MUST execute ~1.8s pull-in, got ${pullInPhaseTicks}`);
+  assert.equal(sawPullLxNeg, true, "forecourt re-approach MUST steer LEFT (lx<=-0.15) into open bay!");
+
+  // (c) Direct HUD <= 0.018 mi ('85 英尺') arming without prior destInMinimap!
+  const hHud = createHost({ matcher: () => 0.0 });
+  hHud.start("opt_a_toggle_shield", { durationSec: 4.0, takeoverActConf: 0.48, takeoverOodConf: 0.35 });
+  const rHud = hHud.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true,
+    minimapGpsConf: 0.0, egoSpeed: 0.12, minimapDiff: 3.0, flowMagMean: 0.025, motion: 2.0,
+    v3LiveOCRSample: ["85 英尺"],
+    upperHoodLCR: [0.55, 0.50, 0.45],
+    corridorDepth9: [0.40, 0.85, 0.85, 0.65, 0.42, 0.30, 0.25, 0.22, 0.20],
+    route: { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+    mlAct: { lx: 0.0, r2: 0.30, l2: 0.0, actConf: 0.80, oodConf: 0.80 },
+  }));
+  assert.equal(rHud.action.tag, "pos:final_garage_homing", "HUD <= 95 ft ('85 英尺') at 0★ gps=0 MUST enter pos:final_garage_homing directly!");
+});
+
+test("Pit Stop 237 (v201 P1 — 2/3 Unlock V4.1-NavCond-SinglePedal Hybrid 2.5 Mid-Turn Autonomy when v41NavCondActive === true): (a) moderate GPS curve (|nav|=0.50, turnAhead=0.72 at 0.30 mi) stays neural_passthrough under v41NavCondActive=true (including via top-level __FSM_OVERRIDES__) while v41NavCondActive=false STILL hands off to corridor_sf_drive, (b) sharp hairpin (|nav|=0.62, turnAhead=0.85) & <=0.08 mi final turn (310 ft, |nav|=0.50) STILL hand off to corridor_sf_drive, (c) moving pure V4.1 single-axis neural brake (r2=0, l2=0.45, egoSpeed=0.25, mm=8.0) skips drop_phantom_l2 while stopped (egoSpeed=0.05, mm=1.0) or V4.0 (v41NavCondActive=false) STILL drops phantom L2!", () => {
+  const baseMidTurnObs = {
+    dt: 0.10, s1: "in_vehicle", engineRunning: true,
+    egoSpeed: 0.28, minimapDiff: 9.0, motion: 5.5, flowMagMean: 0.04,
+    gpsDetected: true, minimapGpsConf: 0.90, minimapNavSteer: 0.50, minimapNearSteer: 0.45, minimapFarSteer: 0.50, minimapTurnAhead: 0.72,
+    upperHoodLCR: [0.75, 0.75, 0.75],
+    corridorDepth9: [0.7, 0.7, 0.75, 0.8, 0.8, 0.8, 0.75, 0.7, 0.7],
+    corridorRoad9: [0.4, 0.5, 0.6, 0.8, 0.8, 0.8, 0.6, 0.5, 0.4],
+    v3LiveOCRSample: ["0.30 英里"],
+    mlAct: { lx: 0.35, r2: 0.52, l2: 0.0, actConf: 0.72, oodConf: 0.75 },
+  };
+
+  // (a1) V4.1 Hybrid 2.5 active (via top-level __FSM_OVERRIDES__ like epoch_scoreboard_runner.py!) -> stays neural_passthrough on moderate curve!
+  const hV41 = createHost({ matcher: () => 0.0 });
+  hV41.sandbox.globalThis.__FSM_OVERRIDES__ = {
+    v41NavCondActive: true,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.48, takeoverOodConf: 0.35, v41NavCondActive: true } },
+  };
+  hV41.start("opt_a_toggle_shield", { durationSec: 4.0 });
+  const rV41Mid = hV41.tick(makeObs(baseMidTurnObs));
+  assert.equal(rV41Mid.action.tag, "neural_passthrough", "V4.1 Hybrid 2.5 MUST allow moderate GPS turn (|nav|=0.50, turnAhead=0.72 @0.30mi) to stay neural_passthrough!");
+  assert.ok(!(rV41Mid.action.r2 > 0 && rV41Mid.action.l2 > 0));
+
+  // (a2) V4.0 parity (v41NavCondActive=false) -> EXACT same moderate GPS turn STILL hands off to pos:corridor_sf_drive!
+  const hV40 = createHost({ matcher: () => 0.0 });
+  hV40.sandbox.globalThis.__FSM_OVERRIDES__ = {
+    v41NavCondActive: false,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.60, takeoverOodConf: 0.35, v41NavCondActive: false } },
+  };
+  hV40.start("opt_a_toggle_shield", { durationSec: 4.0 });
+  const rV40Mid = hV40.tick(makeObs(baseMidTurnObs));
+  assert.equal(rV40Mid.action.tag, "pos:corridor_sf_drive", "V4.0 (v41NavCondActive=false) MUST preserve exact 0.45/0.65 sharp-GPS handoff!");
+
+  // (b1) Very sharp hairpin (|nav|=0.62, turnAhead=0.85) STILL hands off to corridor_sf_drive even under V4.1!
+  const rV41Hairpin = hV41.tick(makeObs(Object.assign({}, baseMidTurnObs, { minimapNavSteer: 0.62, minimapTurnAhead: 0.85 })));
+  assert.equal(rV41Hairpin.action.tag, "pos:corridor_sf_drive", "V4.1 Hybrid 2.5 MUST STILL hand off hairpins (|nav|>=0.58 / turnAhead>=0.80) to corridor_sf_drive!");
+
+  // (b2) Near-shop final turn (`<= 0.08 mi` / `310 英尺`) STILL uses strict 0.45/0.65 handoff under V4.1!
+  const hV41Near = createHost({ matcher: () => 0.0 });
+  hV41Near.sandbox.globalThis.__FSM_OVERRIDES__ = {
+    v41NavCondActive: true,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.48, takeoverOodConf: 0.35, v41NavCondActive: true } },
+  };
+  hV41Near.start("opt_a_toggle_shield", { durationSec: 4.0 });
+  const rV41Near = hV41Near.tick(makeObs(Object.assign({}, baseMidTurnObs, { v3LiveOCRSample: ["310 英尺"] })));
+  assert.equal(rV41Near.action.tag, "pos:corridor_sf_drive", "V4.1 Hybrid 2.5 MUST preserve strict 0.45/0.65 handoff on <=0.08mi final turns!");
+
+  // (c1) Moving pure single-axis V4.1 neural brake (`r2=0, l2=0.45, egoSpeed=0.25, mm=8.0`) skips drop_phantom_l2!
+  const pureBrakeObs = {
+    dt: 0.10, s1: "in_vehicle", engineRunning: true,
+    egoSpeed: 0.25, minimapDiff: 8.0, motion: 5.0, rawFrameDiff: 8.0,
+    gpsDetected: true, minimapGpsConf: 0.90, minimapNavSteer: 0.20, minimapTurnAhead: 0.25,
+    upperHoodLCR: [0.75, 0.75, 0.75],
+    corridorDepth9: [0.7, 0.7, 0.75, 0.8, 0.8, 0.8, 0.75, 0.7, 0.7],
+    corridorRoad9: [0.4, 0.5, 0.6, 0.8, 0.8, 0.8, 0.6, 0.5, 0.4],
+    mlAct: { lx: -0.25, r2: 0.0, l2: 0.45, actConf: 0.75, oodConf: 0.75 },
+  };
+  const hBrk41 = createHost({ matcher: () => 0.0 });
+  hBrk41.sandbox.globalThis.__FSM_OVERRIDES__ = {
+    v41NavCondActive: true,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.48, takeoverOodConf: 0.35, v41NavCondActive: true } },
+  };
+  hBrk41.start("opt_a_toggle_shield", { durationSec: 4.0 });
+  const rBrkMove = hBrk41.tick(makeObs(pureBrakeObs));
+  assert.equal(rBrkMove.action.tag, "neural_passthrough", "V4.1 moving pure single-axis brake MUST skip drop_phantom_l2!");
+  assert.equal(rBrkMove.action.r2, 0.0);
+  assert.ok(Math.abs(rBrkMove.action.l2 - 0.45) < 1e-6);
+
+  // (c2) Stopped V4.1 brake (`egoSpeed=0.05, mm=1.0`) STILL drops phantom L2!
+  const rBrkStop = hBrk41.tick(makeObs(Object.assign({}, pureBrakeObs, { egoSpeed: 0.05, minimapDiff: 1.0, motion: 0.3 })));
+  assert.equal(rBrkStop.action.tag, "pos:drop_phantom_l2", "stopped open-road L2 MUST STILL fire pos:drop_phantom_l2 under V4.1!");
+  assert.equal(rBrkStop.action.l2, 0.0);
+  assert.ok(rBrkStop.action.r2 >= 0.42);
+
+  // (c3) V4.0 (v41NavCondActive=false) moving L2 STILL fires drop_phantom_l2!
+  const hBrk40 = createHost({ matcher: () => 0.0 });
+  hBrk40.sandbox.globalThis.__FSM_OVERRIDES__ = {
+    v41NavCondActive: false,
+    nodeParams: { opt_a_toggle_shield: { takeoverActConf: 0.60, takeoverOodConf: 0.35, v41NavCondActive: false } },
+  };
+  hBrk40.start("opt_a_toggle_shield", { durationSec: 4.0 });
+  const rBrk40 = hBrk40.tick(makeObs(pureBrakeObs));
+  assert.equal(rBrk40.action.tag, "pos:drop_phantom_l2", "V4.0 (v41NavCondActive=false) MUST STILL fire pos:drop_phantom_l2!");
+});
+
+test("Pit Stop 237 (v201 P2a + P2b — 3/3 Yellow Ped-Sign Zero-Pedal Freeze on E234 c08 & TOPFUN RC Drone Van Blacklist on E236 c16/c17): (a) corridor_sf_drive frozen at r2=0, l2=0 facing ped-sign (pillarCenterProx=0.84, poleProx9[4]=0.85, uC=0.22, flow=0.003, egoSpeed=0.05, spoofed narrow leadCar width=0.055) fires K6-clean 1.8s pos:ego_stuck_rev at >=3.0s (0 r2+l2) while normal wide red-light car (width=0.22, pProx=0.20) waits cleanly, (b) detectRcDroneVanOcr + lock_and_approach_target + steal_car + qte_lockpick + steal_and_sell_car reject TOPFUN/支付入場費/頂趣無人機/LEONIDA'S #LRC & MODEL STORE with 0 steal/lockpick ticks and 0 K6 masks!", () => {
+  // (a1) Exact E234 c08 yellow ped-sign zero-pedal freeze (`pProx=0.84, pole4=0.85, flow=0.003, mm=4.5, spoofed leadCar width=0.055`)
+  const hSign = createHost({ matcher: () => 0.0 });
+  hSign.start("opt_a_toggle_shield", { durationSec: 12.0, forceCorridorSF: true });
+  let signZeroPedalTicks = 0, signRevTicks = 0;
+  for (let i = 0; i < 60; i++) {
+    const r = hSign.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.05, minimapDiff: 4.5, flowMagMean: 0.003, motion: 0.4,
+      minimapGpsConf: 0.90, minimapNavSteer: 0.10, minimapNearSteer: 0.10, minimapTurnAhead: 0.15,
+      pillarCenterProx: 0.84,
+      poleProx9: [0.0, 0.0, 0.1, 0.4, 0.85, 0.4, 0.1, 0.0, 0.0],
+      upperHoodLCR: [0.65, 0.22, 0.65],
+      corridorDepth9: [0.7, 0.7, 0.6, 0.4, 0.18, 0.4, 0.6, 0.7, 0.7],
+      corridorRoad9: [0.5, 0.6, 0.6, 0.5, 0.4, 0.5, 0.6, 0.6, 0.5],
+      traffic: { egoCarVisible: true, leadCar: { present: true, dist: 0.14, width: 0.055 } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:corridor_sf_drive" && r.action.r2 < 0.10 && r.action.l2 < 0.10) signZeroPedalTicks++;
+    if (r.action.tag === "pos:ego_stuck_rev" && r.action.l2 >= 0.80 && r.action.r2 === 0) signRevTicks++;
+  }
+  assert.ok(signZeroPedalTicks >= 20, `baseline should hit zero-pedal pillar freeze before 3.0s, got ${signZeroPedalTicks}`);
+  assert.ok(signRevTicks >= 16, `>=3.0s yellow ped-sign freeze MUST break out with crisp ~1.8s pos:ego_stuck_rev, got ${signRevTicks}`);
+
+  // (a2) Negative control: genuine wide red-light car (`width=0.22, pProx=0.20, pole4=0.10, uC=0.29, d4=0.29, mm=3.5`) MUST wait cleanly!
+  const hLead = createHost({ matcher: () => 0.0 });
+  hLead.start("opt_a_toggle_shield", { durationSec: 8.0, forceCorridorSF: true });
+  let leadRevTicks = 0;
+  for (let i = 0; i < 45; i++) {
+    const r = hLead.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.02, minimapDiff: 3.5, flowMagMean: 0.004, motion: 0.5,
+      minimapGpsConf: 0.90, minimapNavSteer: 0.0, minimapNearSteer: 0.0,
+      pillarCenterProx: 0.20,
+      poleProx9: [0.0, 0.0, 0.0, 0.0, 0.10, 0.0, 0.0, 0.0, 0.0],
+      upperHoodLCR: [0.65, 0.29, 0.65],
+      corridorDepth9: [0.7, 0.7, 0.6, 0.4, 0.29, 0.4, 0.6, 0.7, 0.7],
+      corridorRoad9: [0.5, 0.6, 0.6, 0.5, 0.4, 0.5, 0.6, 0.6, 0.5],
+      traffic: { egoCarVisible: true, leadCar: { present: true, dist: 0.14, width: 0.22 } },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:ego_stuck_rev") leadRevTicks++;
+  }
+  assert.equal(leadRevTicks, 0, `normal wide red-light lead car MUST NOT trigger zeroPedalPillarFreeze, got ${leadRevTicks}`);
+
+  // (b) E236 c16/c17 TOPFUN RC Drone Van OCR blacklist across core, lock_and_approach, steal_car, qte_lockpick, steal_and_sell_car!
+  const C = hSign.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  assert.equal(C.detectRcDroneVanOcr({ v3LiveOCRSample: ["按右方向鍵支付入場費 $250"] }), true);
+  assert.equal(C.detectRcDroneVanOcr({ v3LiveOCRSample: ["費用已支付", "頂趣無人機1/4"] }), true);
+  assert.equal(C.detectRcDroneVanOcr({ v3LiveOCRSample: ["LEONIDA'S #LRC", "& MODEL STORE"] }), true);
+  assert.equal(C.detectRcDroneVanOcr({ v3LiveOCRSample: ["1-999-TOPFUN"] }), true);
+  assert.equal(C.detectRcDroneVanOcr({ v3LiveOCRSample: ["給點顏色噴漆店", "出售價值 $5,555", "奧北 8F"] }), false);
+
+  const rcObs = makeObs({
+    dt: 0.10, s1: "on_foot", vehFrac: 0.28, roadFrac: 0.40,
+    v3LiveOCRSample: ["LEONIDA'S #LRC & MODEL STORE", "支付入場費"],
+    upperHoodLCR: [0.70, 0.70, 0.70],
+    corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+    corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+  });
+
+  // (b1) lock_and_approach_target avoids RC Drone Van via pos:avoid_rc_drone_van
+  const hLa = createHost({ matcher: () => 0.0 });
+  hLa.start("lock_and_approach_target", { timeoutSec: 5.0 });
+  const rLa = hLa.tick(rcObs);
+  assert.equal(rLa.action.tag, "pos:avoid_rc_drone_van");
+  assert.equal(rLa.flags.lastMaskedInputs.length, 0);
+
+  // (b2) steal_car aborts on tick 0 (`aborted_rc_drone_van`, 0 steal_hold_tri)
+  const hSt = createHost({ matcher: () => 0.0 });
+  hSt.start("steal_car", { skipWake: true, assumeAtDoor: true });
+  const rSt = hSt.tick(rcObs);
+  assert.equal(rSt.done, true);
+  assert.equal(rSt.result.reason, "aborted_rc_drone_van");
+  assert.equal(rSt.result.rcDroneVan, true);
+
+  // (b3) qte_lockpick aborts on tick 0 (`aborted_rc_drone_van`, 0 lockpick_wait_ring/sweep)
+  const hLp = createHost({ matcher: () => 0.90 });
+  hLp.start("qte_lockpick", { isIgnitionAttempt: false, timeoutSec: 8.0 });
+  const rLp = hLp.tick(rcObs);
+  assert.equal(rLp.done, true);
+  assert.equal(rLp.result.reason, "aborted_rc_drone_van");
+  assert.equal(rLp.result.rcDroneVan, true);
+
+  // (b4) steal_and_sell_car walks away via pos:rc_drone_van_walkaway (0 steal_hold_tri, 0 K6 masks)
+  const hMis = createHost({ matcher: () => 0.0 });
+  hMis.start("steal_and_sell_car", { maxCycles: 1, assumeAtDoor: true, skipPayNSprayWaypoint: true });
+  let sawWalkaway = 0, sawStealTri = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hMis.tick(rcObs);
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:rc_drone_van_walkaway") sawWalkaway++;
+    if (r.action.tag === "steal_hold_tri" || r.action.tag === "lockpick_wait_ring") sawStealTri++;
+  }
+  assert.equal(sawStealTri, 0, `TOPFUN RC Drone Van MUST emit 0 steal_hold_tri/lockpick ticks, got ${sawStealTri}`);
+  assert.ok(sawWalkaway >= 10, `TOPFUN RC Drone Van MUST trigger pos:rc_drone_van_walkaway, got ${sawWalkaway}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

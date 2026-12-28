@@ -5125,6 +5125,16 @@
                 yield* runCombatEscapeSprint();
                 break;
               }
+              if (stealRes && (stealRes.rcDroneVan || stealRes.reason === "aborted_rc_drone_van")) {
+                // v201 P2b (E236 c16/c17 TOPFUN RC Drone Van `支付入場費 -$250` blacklist): walk cleanly away!
+                let rcWalk = 0;
+                while (rcWalk < 3.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+                  cycleYielded = true;
+                  yield { lx: 0.65, ly: rcWalk < 1.0 ? 0.55 : -1.0, rx: 0.38, ry: 0, r2: 0, l2: 0, buttons: rcWalk < 1.0 ? [] : ["cross"], stage: "on_foot", tag: "pos:rc_drone_van_walkaway" };
+                  rcWalk += stepDt(ctx.obs);
+                }
+                continue;
+              }
               if (stealRes && (stealRes.wantedOnFoot || stealRes.reason === "aborted_wanted_on_foot")) {
                 cycleYielded = true;
                 causalVehicleLatched = false;

@@ -360,6 +360,20 @@
       const kdInit = isStealKnockdownNow(ctx.obs);
       return { ok: false, reason: kdInit ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdInit, inCombat: true, bypassed: false, elapsed: 0 };
     }
+    function isStealRcDroneVanNow(obsR) {
+      const C_rc = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_rc && typeof C_rc.detectRcDroneVanOcr === "function" && C_rc.detectRcDroneVanOcr(obsR));
+    }
+    if (!globalShadow && isStealRcDroneVanNow(ctx.obs)) {
+      return {
+        ok: false,
+        reason: "aborted_rc_drone_van",
+        rcDroneVan: true,
+        hotwired: false,
+        canceledLockpickUI: false,
+        brokeWindow: false,
+      };
+    }
     if (!globalShadow && isStealWantedOnFootNow(ctx.obs)) {
       return {
         ok: false,
@@ -655,6 +669,9 @@
       const kdWk = isStealKnockdownNow(ctx.obs);
       return { ok: false, reason: kdWk ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdWk, inCombat: true };
     }
+    if (isStealRcDroneVanNow(ctx.obs)) {
+      return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, hotwired: false, canceledLockpickUI: false, brokeWindow: false };
+    }
     if (isStealWantedOnFootNow(ctx.obs)) {
       return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, hotwired: false, canceledLockpickUI: false, brokeWindow: false };
     }
@@ -708,6 +725,9 @@
     if (isStealCombatNow(ctx.obs)) {
       const kdHt = isStealKnockdownNow(ctx.obs);
       return { ok: false, reason: kdHt ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdHt, inCombat: true };
+    }
+    if (isStealRcDroneVanNow(ctx.obs)) {
+      return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, hotwired: false, canceledLockpickUI: false, brokeWindow: false };
     }
     if (isStealWantedOnFootNow(ctx.obs)) {
       return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, hotwired: false, canceledLockpickUI: false, brokeWindow: false };
@@ -772,6 +792,17 @@
             reason: kdLp ? "aborted_knockdown_standup" : "aborted_in_combat",
             knockdownDetected: kdLp,
             inCombat: true,
+            hotwired: false,
+            canceledLockpickUI: false,
+            brokeWindow: false,
+            lockpick: lockpickRes,
+          };
+        }
+        if ((lockpickRes && (lockpickRes.rcDroneVan || lockpickRes.reason === "aborted_rc_drone_van")) || isStealRcDroneVanNow(ctx.obs)) {
+          return {
+            ok: false,
+            reason: "aborted_rc_drone_van",
+            rcDroneVan: true,
             hotwired: false,
             canceledLockpickUI: false,
             brokeWindow: false,

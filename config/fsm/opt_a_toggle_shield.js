@@ -397,8 +397,16 @@
     let unstuckPulloutSteer = 0;
     let unstuckPulloutR2 = 0.55;
     let sinceDestInMinimapSec = 999;
-    let lastDestBearing = 0.0;
-    let lastDestDistNorm = 1.0;
+    // Pit Stop 106 (#923 E106 c04 0.5m open-bay arrow-overlap blindness + IBC tank loop!)
+    // + v201 P0 (E235 c07 80-95ft forecourt bay homing persistence across 12s slices):
+    // Track 25s close-bay window (`destInMinimap && destDistNorm <= 0.28` at 0★) + alternating 2-phase offset realign!
+    let sinceCloseBaySec = Number.isFinite(Number(c.initialSinceCloseBaySec)) ? Number(c.initialSinceCloseBaySec) : 999;
+    let lastDestBearing = (sinceCloseBaySec <= 25.0 && Number.isFinite(Number(globalThis.__FSM_LAST_BAY_BEARING__)))
+      ? clamp(Number(globalThis.__FSM_LAST_BAY_BEARING__), -1.0, 1.0)
+      : 0.0;
+    let lastDestDistNorm = (sinceCloseBaySec <= 25.0 && Number.isFinite(Number(globalThis.__FSM_LAST_BAY_DIST__)))
+      ? clamp(Number(globalThis.__FSM_LAST_BAY_DIST__), 0.0, 1.0)
+      : 1.0;
     let garageHomingStuckSec = 0;
     let courtyardParallelBaySec = 0;
     let courtyardBayRealignLeftSec = 0;
@@ -406,14 +414,16 @@
     let courtyardBayRealignCooldownSec = 0;
     let courtyardBayPullInLeftSec = 0;
     let courtyardBayPullInSign = 1.0;
-    // Pit Stop 106 (#923 E106 c04 0.5m open-bay arrow-overlap blindness + IBC tank loop!):
-    // Track 25s close-bay window (`destInMinimap && destDistNorm <= 0.28` at 0★) + alternating 2-phase offset realign!
-    let sinceCloseBaySec = Number.isFinite(Number(c.initialSinceCloseBaySec)) ? Number(c.initialSinceCloseBaySec) : 999;
     let closeBayOffsetAttempts = Number.isFinite(Number(c.initialCloseBayOffsetAttempts)) ? Number(c.initialCloseBayOffsetAttempts) : 0;
     let closeBayStallSec = 0;
+    let forecourtZeroDispSec = 0;
     let closeBayOffsetPhase1LeftSec = 0;
     let closeBayOffsetPhase2LeftSec = 0;
+    let closeBayOffsetPhase1L2 = 0.48;
+    let closeBayOffsetPhase1Lx = -0.65;
+    let closeBayOffsetPhase2Lx = 0.18;
     let closeBayOffsetActiveAttempt = 0;
+    let zeroPedalPillarFreezeSec = 0;
     globalThis.__CLOSE_BAY_SINCE_SEC__ = sinceCloseBaySec;
     // Pit Stop 107 (#926 v106-pit107 F1 Control Dynamics): Per-slice 2nd-order steering damper + bin hysteresis!
     const steerDynState = (C && typeof C.createSteeringDynamicsState === "function")
@@ -1064,6 +1074,7 @@
           closeBayDriveAwaySec = 0;
           closeBayOffsetPhase1LeftSec = 0;
           closeBayOffsetPhase2LeftSec = 0;
+          forecourtZeroDispSec = 0;
           courtyardBayRealignLeftSec = 0;
           courtyardBayPullInLeftSec = 0;
         } else {
@@ -1071,12 +1082,15 @@
           // v167-pit195 (#1338 E195 c05 f=2999..3400): A 0.22s overpass `destDistNorm <= 0.28` blip armed
           // `sinceCloseBaySec = 0`, then 10s of open-street driving (`gps>=0.70 & mm>=5.0` or `mm>=10.0`) left
           // `sinceCloseBaySec <= 25s` active and zeroed ALL stuck/reverse timers at `0.34 mi`! Clear stale
-          // `sinceCloseBaySec` after `2.0s` of open-street drive-away (preserving real bay stalls at `mm < 2.0`).
+          // `sinceCloseBaySec` after `2.0s` of open-street drive-away (preserving real bay stalls at `mm < 2.0`
+          // AND v201 P0 forecourt zero-flow pins where passing traffic jitters `mm >= 10` while `flow < 0.015`!).
           if (sinceCloseBaySec < 999) {
             const hasMmCbDa = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
             const mmCbDa = hasMmCbDa ? Number(obs.minimapDiff) : 0;
             const gpsCbDa = Number(obs.minimapGpsConf) || 0;
-            if ((gpsCbDa >= 0.70 && mmCbDa >= 5.0) || mmCbDa >= 10.0) {
+            const hasFlowCbDa = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+            const flowCbDa = hasFlowCbDa ? Number(obs.flowMagMean) : 1.0;
+            if (((gpsCbDa >= 0.70 && mmCbDa >= 5.0) || mmCbDa >= 10.0) && (!hasFlowCbDa || flowCbDa >= 0.015)) {
               closeBayDriveAwaySec += dt;
               if ((closeBayDriveAwaySec + 1e-6) >= 2.0) {
                 sinceCloseBaySec = 999;
@@ -1094,6 +1108,37 @@
       if (sinceCloseBaySec < 999) {
         sinceCloseBaySec = Math.min(999, sinceCloseBaySec + dt);
         if (sinceCloseBaySec > 25.0) closeBayOffsetAttempts = 0;
+      }
+      // v201 P0 (E235 c07 1★ -> 0★ clearance right outside open Pay 'n' Spray bay at <= 95 ft!):
+      // While waiting out 1★ in the Pay 'n' Spray alley (`destDistNorm <= 0.25`), `sinceCloseBaySec` was gated off
+      // by `isWanted`. The instant 1★ clears (`0★`), if we were just at `lastDestDistNorm <= 0.25` (`<= 12s` ago,
+      // `gps < 0.25`, `!ocrFarFromShopNow`) OR HUD reads `<= 0.018 mi (95 ft)`, arm `sinceCloseBaySec` immediately
+      // and persist `lastDestBearing`/`lastDestDistNorm` across 12s slices so bay homing stays locked into the bay!
+      const hudForecourtArmNow = Boolean(
+        activeHudDistMilesOpt !== null &&
+        activeHudDistMilesOpt > 0.0 &&
+        activeHudDistMilesOpt <= 0.018
+      );
+      if (
+        !ocrFarFromShopNow &&
+        !(obs.isWanted === true || Number(obs.wantedLevel) > 0) &&
+        (obs.s1 === "in_vehicle" || causalVehicleLatched || everInVehicle) &&
+        sinceCloseBaySec > 25.0 && (
+          (lastDestDistNorm <= 0.25 && sinceDestInMinimapSec <= 12.0 && (Number(obs.minimapGpsConf) || 0) < 0.25 && closeBayDriveAwaySec < 1.0) ||
+          (hudForecourtArmNow && (Number(obs.minimapGpsConf) || 0) < 0.25)
+        )
+      ) {
+        sinceCloseBaySec = Math.min(sinceDestInMinimapSec, 2.0);
+        if (lastDestDistNorm > 0.25 && hudForecourtArmNow) {
+          lastDestDistNorm = 0.16;
+        }
+      }
+      if (sinceCloseBaySec <= 25.0 && !ocrFarFromShopNow) {
+        globalThis.__FSM_LAST_BAY_BEARING__ = lastDestBearing;
+        globalThis.__FSM_LAST_BAY_DIST__ = lastDestDistNorm;
+      } else {
+        globalThis.__FSM_LAST_BAY_BEARING__ = null;
+        globalThis.__FSM_LAST_BAY_DIST__ = null;
       }
       globalThis.__CLOSE_BAY_SINCE_SEC__ = sinceCloseBaySec;
       // Pit Stop 35 (#608 Fix A — c07 `落網` arrest false paynspray_bay_settle guard):
@@ -3150,11 +3195,10 @@
           closeBayOffsetPhase1LeftSec = 0;
           closeBayOffsetPhase2LeftSec = 0;
         } else if (!activeTag) {
-          const isEvenAttempt = (closeBayOffsetActiveAttempt % 2) === 0;
           if (closeBayOffsetPhase1LeftSec > 0) {
-            act.l2 = 0.48;
+            act.l2 = closeBayOffsetPhase1L2;
             act.r2 = 0;
-            act.lx = isEvenAttempt ? -0.65 : 0.65;
+            act.lx = closeBayOffsetPhase1Lx;
             closeBayOffsetPhase1LeftSec = Math.max(0, closeBayOffsetPhase1LeftSec - dt);
           } else {
             const liveDestP2 = Boolean(obs.route && obs.route.destInMinimap === true && Number.isFinite(Number(obs.route.destBearing)));
@@ -3162,7 +3206,7 @@
             act.r2 = 0.24;
             act.lx = liveDestP2
               ? clamp(0.55 * Number(obs.route.destBearing), -0.55, 0.55)
-              : (isEvenAttempt ? 0.18 : -0.18);
+              : closeBayOffsetPhase2Lx;
             closeBayOffsetPhase2LeftSec = Math.max(0, closeBayOffsetPhase2LeftSec - dt);
           }
           activeTag = makeTag("courtyard_bay_offset_realign", toggles, true);
@@ -3180,6 +3224,7 @@
           mmDeadStopSec = 0;
           garageHomingStuckSec = 0;
           closeBayStallSec = 0;
+          forecourtZeroDispSec = 0;
         }
       }
       if (courtyardBayRealignCooldownSec > 0) {
@@ -3801,12 +3846,34 @@
         lastDestDistNorm <= 0.62 &&
         d4FrontH >= 0.22
       );
+      // v201 P0 (E235 c07 80-95ft Pay 'n' Spray forecourt bay homing continuity + 1.2s lateral-offset reverse):
+      // Inside the forecourt (`activeHudDistMilesOpt <= 0.018` / `<= 95 ft` OR `sinceCloseBaySec <= 25s && lastDestDistNorm <= 0.25`)
+      // when `gpsConf < 0.25` at `0★`, stay in `pos:final_garage_homing` steering toward the deepest open bay gap
+      // (NEVER fall back to straight `corridor_sf_drive` or `neural_passthrough`!), and if optical flow stays zero
+      // (`flowMagMean < 0.012`) for `>= 2.0s` without entering `sell_car_menu`, fire crisp `1.2s` lateral-offset
+      // reverse (`l2=0.55, r2=0.0, |lx|=0.45`) swinging nose ~15° toward the bay + `1.8s` gentle re-approach!
+      const gpsConfForeH = Number(obs.minimapGpsConf) || 0.0;
+      const hudInForecourtNow = Boolean(
+        activeHudDistMilesOpt !== null &&
+        activeHudDistMilesOpt > 0.0 &&
+        activeHudDistMilesOpt <= 0.018
+      );
+      const forecourtBayHomingNow = Boolean(
+        !liveDestInH &&
+        !ocrFarFromShopNow &&
+        !wantedRetryNow &&
+        gpsConfForeH < 0.25 &&
+        d4FrontH >= 0.22 && (
+          hudInForecourtNow ||
+          (sinceCloseBaySec <= 25.0 && lastDestDistNorm <= 0.25)
+        )
+      );
       // Pit Stop 98 (#896 E98 c06 Shaded Courtyard s1="on_foot" Homing Continuity!):
       // Fire `pos:final_garage_homing` cleanly regardless of shaded-courtyard `s1="on_foot"` flicker whenever
-      // `destInMinimap && destDistNorm <= 0.62` and we are in a vehicle (`inDrivingContext || egoCarVisible || causalVehicleLatched || everInVehicle`)!
+      // `destInMinimap && destDistNorm <= 0.62` (or `forecourtBayHomingNow`) and we are in a vehicle!
       const inCourtyardVehicleNow = Boolean(
         inDrivingContext ||
-        (notMenuOrMap && obs.s1 !== "in_water" && liveDestInH && liveDestDistH <= 0.62 && destCloseSustainedNow &&
+        (notMenuOrMap && obs.s1 !== "in_water" && ((liveDestInH && liveDestDistH <= 0.62 && destCloseSustainedNow) || forecourtBayHomingNow) &&
           (causalVehicleLatched || everInVehicle || vehicleConfirmedDriven || Boolean(obs.engineRunning) || Boolean(obs.traffic && obs.traffic.egoCarVisible === true)))
       );
       const inCloseBayArrowOverlapWindow = Boolean(
@@ -3814,8 +3881,9 @@
         !allDrivingOff &&
         !k3EngineOff &&
         !wantedRetryNow &&
+        !ocrFarFromShopNow &&
         notMenuOrMap && obs.s1 !== "in_water" &&
-        sinceCloseBaySec <= 25.0 &&
+        (sinceCloseBaySec <= 25.0 || hudInForecourtNow) &&
         (inDrivingContext || causalVehicleLatched || everInVehicle || vehicleConfirmedDriven || Boolean(obs.engineRunning) || Boolean(obs.traffic && obs.traffic.egoCarVisible === true))
       );
       if (inCloseBayArrowOverlapWindow && !liveDestInH) {
@@ -3828,6 +3896,8 @@
         const hasMmCb = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
         const hasRawDiffCb = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
         const rawDiffCb = hasRawDiffCb ? Number(obs.rawFrameDiff) : 0;
+        const hasFlowCb = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const flowMagCb = hasFlowCb ? Number(obs.flowMagMean) : 99.0;
         // v167-pit195 (#1338 E195 c06): Passing street traffic can inflate V3.3 `egoSpeed` (`0.18..0.28`) while
         // bumper-pinned (`mm < 0.65, motion < 1.0, rawFrameDiff < 0.8`)! Trust minimap/frame-diff truth too!
         const mmFrozenCloseBay = Boolean(
@@ -3844,10 +3914,16 @@
         } else {
           closeBayStallSec = 0;
         }
+        if (gpsConfForeH < 0.25 && hasFlowCb && flowMagCb < 0.012) {
+          forecourtZeroDispSec += dt;
+        } else {
+          forecourtZeroDispSec = 0;
+        }
         if ((closeBayStallSec + 1e-6) >= 1.0) {
           closeBayOffsetActiveAttempt = closeBayOffsetAttempts;
           closeBayOffsetAttempts++;
           closeBayStallSec = 0;
+          forecourtZeroDispSec = 0;
           garageHomingStuckSec = 0;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
@@ -3856,16 +3932,62 @@
           unstuckCount++;
           stuckReversesInSlice++;
           const isEvenInit = (closeBayOffsetActiveAttempt % 2) === 0;
+          closeBayOffsetPhase1L2 = 0.48;
+          closeBayOffsetPhase1Lx = isEvenInit ? -0.65 : 0.65;
+          closeBayOffsetPhase2Lx = isEvenInit ? 0.18 : -0.18;
           closeBayOffsetPhase1LeftSec = Math.max(0, 1.9 - dt);
           closeBayOffsetPhase2LeftSec = 2.4;
-          act.l2 = 0.48;
+          act.l2 = closeBayOffsetPhase1L2;
           act.r2 = 0;
-          act.lx = isEvenInit ? -0.65 : 0.65;
+          act.lx = closeBayOffsetPhase1Lx;
+          activeTag = makeTag("courtyard_bay_offset_realign", toggles, true);
+          emergencyShieldActive = true;
+        } else if ((forecourtZeroDispSec + 1e-6) >= 2.0) {
+          // v201 P0 (E235 c07 2m-right forecourt zero-displacement stall where egoSpeed/mm jittered while flow<0.012):
+          // Crisp 1.2s lateral-offset reverse (`l2=0.55, r2=0.0, |lx|=0.45`) swinging nose ~15° toward the open bay
+          // (`lastDestBearing` or deeper `corridorDepth9`/`corridorRoad9` side, alternating on retries) + 1.8s pull-in!
+          closeBayOffsetActiveAttempt = closeBayOffsetAttempts;
+          closeBayOffsetAttempts++;
+          forecourtZeroDispSec = 0;
+          closeBayStallSec = 0;
+          garageHomingStuckSec = 0;
+          egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
+          wallWedgeTimer = 0;
+          unstuckCount++;
+          stuckReversesInSlice++;
+          let bayTargetSide = 0.0;
+          if (Math.abs(lastDestBearing) >= 0.08) {
+            bayTargetSide = lastDestBearing >= 0 ? 1.0 : -1.0;
+          } else if (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9) {
+            const d9Bay = obs.corridorDepth9;
+            const r9Bay = (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) ? obs.corridorRoad9 : null;
+            const lBaySc = (Number(d9Bay[1]) || 0) + (Number(d9Bay[2]) || 0) + (Number(d9Bay[3]) || 0) +
+              (r9Bay ? 0.5 * ((Number(r9Bay[1]) || 0) + (Number(r9Bay[2]) || 0) + (Number(r9Bay[3]) || 0)) : 0);
+            const rBaySc = (Number(d9Bay[5]) || 0) + (Number(d9Bay[6]) || 0) + (Number(d9Bay[7]) || 0) +
+              (r9Bay ? 0.5 * ((Number(r9Bay[5]) || 0) + (Number(r9Bay[6]) || 0) + (Number(r9Bay[7]) || 0)) : 0);
+            bayTargetSide = rBaySc > lBaySc + 0.05 ? 1.0 : -1.0;
+          } else {
+            bayTargetSide = -1.0;
+          }
+          if ((closeBayOffsetActiveAttempt % 2) === 1) {
+            bayTargetSide = -bayTargetSide;
+          }
+          closeBayOffsetPhase1L2 = 0.55;
+          closeBayOffsetPhase1Lx = Number((-bayTargetSide * 0.45).toFixed(4));
+          closeBayOffsetPhase2Lx = Number((bayTargetSide * 0.22).toFixed(4));
+          closeBayOffsetPhase1LeftSec = Math.max(0, 1.2 - dt);
+          closeBayOffsetPhase2LeftSec = 1.8;
+          act.l2 = closeBayOffsetPhase1L2;
+          act.r2 = 0;
+          act.lx = closeBayOffsetPhase1Lx;
           activeTag = makeTag("courtyard_bay_offset_realign", toggles, true);
           emergencyShieldActive = true;
         }
       } else if (!inCloseBayArrowOverlapWindow) {
         closeBayStallSec = 0;
+        forecourtZeroDispSec = 0;
       }
 
       // v148-pit175 (#1195/#1196 E175 c03 f=1465..1510 & f=2120..2260 Downtown Pay 'n' Spray 21ft early right-turn cure!):
@@ -3916,7 +4038,8 @@
         !allDrivingOff &&
         C && typeof C.computeFinalGarageHomingAction === "function" && (
           (liveDestInH && liveDestDistH <= 0.62 && destCloseSustainedNow) ||
-          homingCoastingNow
+          homingCoastingNow ||
+          forecourtBayHomingNow
         )
       );
       if (inFinalGarageHoming) {
@@ -3989,6 +4112,7 @@
             fallbackDestBearing: lastDestBearing,
             fallbackDestDistNorm: lastDestDistNorm,
             isCoasting: homingCoastingNow,
+            forecourtNoDestMode: Boolean(forecourtBayHomingNow && !liveDestInH),
             egoSpeed: egoInfo.egoSpeed,
             hasEgoField: egoInfo.hasEgoField,
           });
@@ -4020,27 +4144,39 @@
           (hasCorridorInputs || liveCfg.hasExplicitTakeoverCfg) &&
           (actConf < liveCfg.takeoverActConf || oodConf < liveCfg.takeoverOodConf);
 
-        // v188-hybrid-mutex-audio-burnout-fast-menu (#1600/#1601 Fix 4 — Hybrid GF+SF 2.0 Sharp-GPS-Corner SF Handoff):
-        // Keep V4.0 `neural_passthrough` on open straights & gentle curves, while automatically handing off to our
-        // full `v183` `pos:corridor_sf_drive` chassis on imminent sharp cyan GPS turns (`gps >= 0.55 && (turnAhead >= 0.65
-        // || |nav| >= 0.45 || gpsUturnNeeded)`) OR when neural steering disagrees / straight-lines into a sharp GPS turn
-        // (`gps >= 0.50 && (|nav| >= 0.45 || turnAhead >= 0.65)`). Uses crisp 0.35s apex hold releasing instantly on straights.
+        // v188-hybrid-mutex-audio-burnout-fast-menu (#1600/#1601 Fix 4 — Hybrid GF+SF 2.0 Sharp-GPS-Corner SF Handoff)
+        // + v201 P1 (V4.1-NavCond-SinglePedal Hybrid 2.5 Mid-Turn Autonomy when `liveCfg.v41NavCondActive === true`):
+        // Keep V4.0 `neural_passthrough` on open straights & gentle curves (`0.45 / 0.65`). When V4.1-NavCond-SinglePedal
+        // is live (`liveCfg.v41NavCondActive === true`) AND `nav_valid` outside `<= 0.08 mi` final 90° turns, relax forced
+        // SF corner takeover to `|nav| >= 0.58 / turnAhead >= 0.80` so V4.1 drives mid-turns natively while keeping exact
+        // `0.45 / 0.65` safety on hairpins, U-turns, and final `<= 0.08 mi` Pay 'n' Spray turns (and exact V4.0 parity when off!).
         const gpsConfHyb = Number(obs.minimapGpsConf) || 0.0;
         const turnAheadHyb = Number(obs.minimapTurnAhead) || 0.0;
         const navSteerHyb = Number(obs.minimapNavSteer) || 0.0;
         const absNavHyb = Math.abs(navSteerHyb);
+        const v41NavValidHyb = Boolean(
+          liveCfg.v41NavCondActive === true &&
+          (gpsConfHyb >= 0.25 || obs.gpsDetected === true || Boolean(obs.route && obs.route.active === true))
+        );
+        const v41NearShopFinalTurn = Boolean(
+          (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.08) ||
+          (liveDestInH && liveDestDistH <= 0.70)
+        );
+        const v41RelaxSharpNow = Boolean(v41NavValidHyb && !v41NearShopFinalTurn);
+        const sharpTurnAheadThHyb = v41RelaxSharpNow ? 0.80 : 0.65;
+        const sharpAbsNavThHyb = v41RelaxSharpNow ? 0.58 : 0.45;
         const sharpGpsImminentHyb = Boolean(
           gpsConfHyb >= 0.55 && (
-            turnAheadHyb >= 0.65 ||
-            absNavHyb >= 0.45 ||
+            turnAheadHyb >= sharpTurnAheadThHyb ||
+            absNavHyb >= sharpAbsNavThHyb ||
             Boolean(obs.gpsUturnNeeded)
           )
         );
         const sharpGpsNeuralDisagreeHyb = Boolean(
           gpsConfHyb >= 0.50 &&
-          (absNavHyb >= 0.45 || turnAheadHyb >= 0.65) && (
-            (absNavHyb >= 0.25 && (navSteerHyb * rawLx) < 0.08) ||
-            (absNavHyb >= 0.45 && Math.abs(rawLx) < 0.28)
+          (absNavHyb >= sharpAbsNavThHyb || turnAheadHyb >= sharpTurnAheadThHyb) && (
+            (absNavHyb >= (v41RelaxSharpNow ? 0.35 : 0.25) && (navSteerHyb * rawLx) < 0.08) ||
+            (absNavHyb >= sharpAbsNavThHyb && Math.abs(rawLx) < 0.28)
           )
         );
         if (!inDrivingContext || k3EngineOff || fullCorridorNow || liveCfg.corridorTakeoverDisabled) {
@@ -4207,7 +4343,19 @@
 
         if (!corridorTookOver) {
           // Rule C: phantomL2Filter
+          // v201 P1: V4.1-NavCond-SinglePedal uses a single-axis pedal (`0.0000%` native `r2+l2`), so pure neural
+          // corner/traffic braking (`rawR2 <= 0.01`) while genuinely moving (`egoSpeed >= 0.14 && mm >= 4.0`) is
+          // intentional braking rather than dual-pedal phantom-L2 bleed! Stopped/slow braking STILL drops phantom L2.
+          const hasMmPhL2 = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+          const mmPhL2 = hasMmPhL2 ? Number(obs.minimapDiff) : 99.0;
+          const v41PureNeuralBrakeNow = Boolean(
+            liveCfg.v41NavCondActive === true &&
+            rawR2 <= 0.01 &&
+            (!egoInfo.hasEgoField || egoInfo.egoSpeed >= 0.14) &&
+            mmPhL2 >= 4.0
+          );
           const phantomL2Cond =
+            !v41PureNeuralBrakeNow &&
             uC >= 0.45 &&
             uL >= 0.32 &&
             uR >= 0.32 &&
@@ -6443,6 +6591,48 @@
         mmDeadStopSec = 0;
       }
 
+      // v201 P2a (E234 c08 45s yellow ped-sign `pProx >= 0.70` zero-pedal `corridor_sf_drive` freeze!):
+      // When zero-pedal (`r2 < 0.10 && l2 < 0.10`) is physically dead-stopped (`flow < 0.012 && egoSpeed < 0.10`)
+      // in front of a pole/sign/close obstruction (`pillarCenterProx >= 0.70 || poleProx9[4] >= 0.70 || (uC < 0.30
+      // && d4 < 0.30 && !wideLeadCar)`) outside Pay 'n' Spray for `>= 3.0s`, fire crisp `1.8s` `pos:ego_stuck_rev`!
+      // NOT gated on `!leadCar.present` because narrow yellow ped signs spoof `leadCar.width=0.055`, while normal
+      // wide red-light cars have `pillarCenterProx < 0.55` and `leadCar.width >= 0.14`!
+      const pilCenterFreeze = vfdNow ? vfdNow.pillarCenterProx : (Number(obs.pillarCenterProx) || 0);
+      const pole4Freeze = (Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9) ? (Number(obs.poleProx9[4]) || 0) : 0;
+      const wideLeadCarAheadFreeze = Boolean(
+        obs.traffic && obs.traffic.leadCar && obs.traffic.leadCar.present === true &&
+        Number(obs.traffic.leadCar.width) >= 0.14
+      );
+      const blockedSignOrPillarAhead = Boolean(
+        pilCenterFreeze >= 0.70 ||
+        pole4Freeze >= 0.70 ||
+        (uC < 0.30 && d4FrontH < 0.30 && !wideLeadCarAheadFreeze)
+      );
+      const zeroPedalPillarFreezeCond = Boolean(
+        drivingOrGpsContext &&
+        !isActiveReverseNow &&
+        !isActiveRollRockNow &&
+        !suppressGarageBayReverse &&
+        !k3EngineOff &&
+        obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "loading" && obs.s1 !== "cutscene" &&
+        sinceDestInMinimapSec > 12.0 &&
+        sinceCloseBaySec > 25.0 &&
+        act.r2 < 0.10 && act.l2 < 0.10 &&
+        blockedSignOrPillarAhead &&
+        hasFlowWedged && flowMagWedged < 0.012 &&
+        (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.10)
+      );
+      let triggeredZeroPedalPillarFreeze = false;
+      if (zeroPedalPillarFreezeCond) {
+        zeroPedalPillarFreezeSec += dt;
+        if ((zeroPedalPillarFreezeSec + 1e-6) >= 3.0) {
+          zeroPedalPillarFreezeSec = 0;
+          triggeredZeroPedalPillarFreeze = true;
+        }
+      } else if (!zeroPedalPillarFreezeCond || (hasFlowWedged && flowMagWedged >= 0.020)) {
+        zeroPedalPillarFreezeSec = 0;
+      }
+
       // v161-pit188 (#1294 E188 c03/c04 154s parallel-parked brake-creep resonant oscillator cure!):
       // When wedged parallel-parked between a parking meter & parked coupe, repeated `L2 >= 0.25` brake pulses
       // alternate with `r2 = 0.22` creep (227× in 88s!) spoofing `mm=10..13, egoSpeed=0.41..0.52` so normal
@@ -6501,14 +6691,15 @@
         }
       }
 
-      if (!(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) && (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop || triggeredBrakeCreepRock)) {
+      if (!(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) && (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop || triggeredZeroPedalPillarFreeze || triggeredBrakeCreepRock)) {
         if (wallWedgeCond) wallWedgeTimer += dt;
-        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop || triggeredBrakeCreepRock) {
+        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop || triggeredZeroPedalPillarFreeze || triggeredBrakeCreepRock) {
           treeCanopyPinSec = 0;
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
           highRiskAlleyPinSec = 0;
           mmDeadStopSec = 0;
+          zeroPedalPillarFreezeSec = 0;
           brakeCreepRockScore = 0;
           brakeCreepRockHealthySec = 0;
           brakeCreepRockPrevL2High = false;
@@ -6539,7 +6730,7 @@
                 awaySteer = Number(obs.minimapNavSteer) < 0 ? 0.85 : -0.85;
                 bcrSelectedSteer = true;
               }
-            } else if (triggeredMmDeadStop) {
+            } else if (triggeredMmDeadStop || triggeredZeroPedalPillarFreeze) {
               if (Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9) {
                 const lPole = Math.max(Number(obs.poleProx9[0]) || 0, Number(obs.poleProx9[1]) || 0, Number(obs.poleProx9[2]) || 0);
                 const rPole = Math.max(Number(obs.poleProx9[6]) || 0, Number(obs.poleProx9[7]) || 0, Number(obs.poleProx9[8]) || 0);
@@ -6554,7 +6745,7 @@
             }
             let revDur = sinceDestInMinimapSec <= 12.0
               ? 1.4
-              : (triggeredBrakeCreepRock ? Math.max(egoUnstuckSec, 2.3) : (triggeredMmDeadStop ? Math.max(egoUnstuckSec, 2.2) : (triggeredSustainedHoodPin ? Math.max(egoUnstuckSec, 2.5) : egoUnstuckSec)));
+              : (triggeredBrakeCreepRock ? Math.max(egoUnstuckSec, 2.3) : (triggeredMmDeadStop ? Math.max(egoUnstuckSec, 2.2) : (triggeredZeroPedalPillarFreeze ? Math.max(Math.min(egoUnstuckSec, 2.0), 1.8) : (triggeredSustainedHoodPin ? Math.max(egoUnstuckSec, 2.5) : egoUnstuckSec))));
             let curbRevSelectedW = false;
             if (!bcrSelectedSteer && repeatStuckStreak === 1) {
               const curbSteerW = computeCurbStraddleOpenRoadRevSteer(obs, uC);

@@ -379,12 +379,20 @@
       c.takeoverOodConf !== undefined ||
       (liveOv !== null && Object.keys(liveOv).length > 0)
     );
+    const rootOv = (globalThis.__FSM_OVERRIDES__ && typeof globalThis.__FSM_OVERRIDES__ === "object")
+      ? globalThis.__FSM_OVERRIDES__
+      : null;
+    const v41NavCondActive =
+      (liveOv && liveOv.v41NavCondActive !== undefined) ? (liveOv.v41NavCondActive === true) :
+      (c.v41NavCondActive !== undefined) ? (c.v41NavCondActive === true) :
+      Boolean(rootOv && rootOv.v41NavCondActive === true);
     return {
       liveOv: liveOv,
       takeoverActConf: takeoverActConf,
       takeoverOodConf: takeoverOodConf,
       egoHighSpeedThresh: egoHighSpeedThresh,
       corridorParams: corridorParams,
+      v41NavCondActive: v41NavCondActive,
       fullCorridorSF: takeoverActConf >= 1.01 || takeoverOodConf >= 1.01,
       corridorTakeoverDisabled: takeoverActConf <= 0.0 && takeoverOodConf <= 0.0,
       hasExplicitTakeoverCfg: hasExplicitTakeoverCfg,
@@ -4109,6 +4117,23 @@
     return { active: false, dir: 0, feet: null };
   }
 
+  /**
+   * v201 P2b (#1740/#1744 E236 c16/c17 `TOPFUN / 支付入場費 -$250` RC Drone Van Blacklist):
+   * Reject the TOPFUN RC Drone Van side-activity prompt so Jason never pays -$250 or wastes 60s lockpicking it!
+   */
+  function detectRcDroneVanOcr(obs) {
+    if (!obs) return false;
+    const parts = [];
+    if (Array.isArray(obs.v3LiveOCRSample)) parts.push(obs.v3LiveOCRSample.join(" "));
+    if (obs.ocrText) parts.push(String(obs.ocrText));
+    if (obs.hudText) parts.push(String(obs.hudText));
+    const compact = parts.join(" ").replace(/\s+/g, "");
+    if (!compact) return false;
+    if (/支付入場費|入場費|費用已支付|頂趣無人機|頂趣|無人機\d+\/\d+/i.test(compact)) return true;
+    if (/topfun|modelstore|leonida['’]?s#[1il]rc|#[1il]rc&?model/i.test(compact)) return true;
+    return false;
+  }
+
   function inspectPayNSprayMapCardOcr(obs) {
     const empty = {
       hasCard: false,
@@ -4301,8 +4326,12 @@
 
     const vfdH = resolveVehicleFrameSensors(obs);
     const d9 = (!vfdH.depthInvalidOutOfFov && Array.isArray(vfdH.depth9) && vfdH.depth9.length === 9) ? vfdH.depth9 : null;
+    const r9Fore = (!vfdH.depthInvalidOutOfFov && Array.isArray(vfdH.road9) && vfdH.road9.length === 9)
+      ? vfdH.road9
+      : (obs && Array.isArray(obs.roadSeg9) && obs.roadSeg9.length === 9 ? obs.roadSeg9 : null);
     const pole9 = (!vfdH.depthInvalidOutOfFov && Array.isArray(vfdH.pole9) && vfdH.pole9.length === 9) ? vfdH.pole9 : null;
     const binVisH = vfdH.binVisible9;
+    const forecourtNoDest = Boolean(o.forecourtNoDestMode === true && !hasLiveBearing);
     let openDoorwayDepthBias = destBearing;
     if (d9) {
       const binScores = new Array(9).fill(0.0);
@@ -4311,9 +4340,12 @@
       for (let i = 0; i < 9; i++) {
         if (binVisH && binVisH[i] === false) continue;
         const dv = clamp(Number(d9[i]) || 0.0, 0.0, 1.0);
+        const rv = r9Fore ? clamp(Number(r9Fore[i]) || 0.0, 0.0, 1.0) : 0.0;
         const pv = pole9 ? clamp(Number(pole9[i]) || 0.0, 0.0, 1.0) : 0.0;
         const poleMult = pv >= 0.70 ? 0.15 : (pv >= 0.55 ? 0.55 : 1.0);
-        const bearBonus = 0.24 * Math.max(0.0, 1.0 - Math.abs(CORRIDOR_X[i] - destBearing));
+        const bearBonus = forecourtNoDest
+          ? (0.14 * Math.max(0.0, 1.0 - Math.abs(CORRIDOR_X[i] - destBearing)) + 0.22 * rv + 0.10 * (1.0 - Math.abs(CORRIDOR_X[i])))
+          : (0.24 * Math.max(0.0, 1.0 - Math.abs(CORRIDOR_X[i] - destBearing)));
         const sc = (dv + bearBonus) * poleMult;
         binScores[i] = sc;
         if (sc > bestSc) {
@@ -4339,13 +4371,13 @@
     const liveDistH = (route && route.destInMinimap === true && Number.isFinite(Number(route.destDistNorm)))
       ? Number(route.destDistNorm)
       : (Number.isFinite(Number(o.fallbackDestDistNorm)) ? Number(o.fallbackDestDistNorm) : 0.30);
-    // Pit Stop 99 (#900 v100-pit99 — Stage-5.6.2 Unringed `[spray]` Courtyard Lock Pairing!):
-    // Inside tight courtyard (`destInMinimap && destDistNorm <= 0.35`, e.g. `e98_openbay_32s..38s` `dist=0.08..0.30`),
-    // give `destBearing` 0.82 steering weight (0.18 doorway depth bias) + smooth creeping throttle `r2 = 0.28..0.32`
-    // so the car pivots crisply straight through the open doorway instead of drifting 2m wide!
+    // Pit Stop 99 (#900 v100-pit99 — Stage-5.6.2 Unringed `[spray]` Courtyard Lock Pairing!)
+    // + v201 P0 (E235 c07 2m-right forecourt bay homing when `destInMinimap` & `gps` disappear at <= 95 ft!):
+    // When `forecourtNoDest` is active, trust `openDoorwayDepthBias` (0.65) + `destBearing` nudge (0.35, or 0 if ~0)
+    // so the car steers directly into the open doorway gap instead of creeping straight (`lx=0.00`) into a wall!
     const inStage562TightBay = Boolean(route && route.destInMinimap === true && liveDistH <= 0.35);
-    const bearWeight = inStage562TightBay ? 0.82 : 0.68;
-    const depthWeight = inStage562TightBay ? 0.18 : 0.32;
+    const bearWeight = forecourtNoDest ? (Math.abs(destBearing) >= 0.05 ? 0.35 : 0.0) : (inStage562TightBay ? 0.82 : 0.68);
+    const depthWeight = 1.0 - bearWeight;
     let lxRaw = clamp(bearWeight * destBearing + depthWeight * openDoorwayDepthBias, -maxSteer, maxSteer);
     // Pit Stop 88 (#856 E88 c08 48ft bay-corner wooden utility pole `poleProx9[4] >= 0.50`):
     // Gently nudge away from a center bay-corner pole toward the wider/cleaner doorway side without altering homing!
@@ -4496,6 +4528,7 @@
     detectKnockdownStandUpOcr: detectKnockdownStandUpOcr,
     detectEonAutonomousEvOcr: detectEonAutonomousEvOcr,
     detectBicycleOcr: detectBicycleOcr,
+    detectRcDroneVanOcr: detectRcDroneVanOcr,
     isFalseMenuInLiveDriving: isFalseMenuInLiveDriving,
     detectSmartphoneOcr: detectSmartphoneOcr,
     detectKeyClonePromptOcr: detectKeyClonePromptOcr,

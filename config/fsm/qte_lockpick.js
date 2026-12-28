@@ -304,8 +304,18 @@
       const S_lp = globalThis.__FSM_SURVIVAL_SF__;
       return Boolean(S_lp && typeof S_lp.isOnFootPoliceStealVetoNow === "function" && S_lp.isOnFootPoliceStealVetoNow(obsW, ctx));
     }
+    // v201 P2b (E236 c16/c17 TOPFUN RC Drone Van `支付入場費` blacklist):
+    // Never enter or continue door lockpick on a TOPFUN RC Drone Van!
+    function isLockpickRcDroneVanNow(obsRc) {
+      if (isIgnitionContext || !obsRc || typeof obsRc !== "object") return false;
+      const C_rc = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_rc && typeof C_rc.detectRcDroneVanOcr === "function" && C_rc.detectRcDroneVanOcr(obsRc));
+    }
     if (isLockpickWantedOnFootNow(ctx.obs)) {
       return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, elapsed: 0 };
+    }
+    if (isLockpickRcDroneVanNow(ctx.obs)) {
+      return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, elapsed: 0 };
     }
     const minIgnHold = Math.min(Math.max(Number(o.minIgnitionHoldSec) || 0.85, 0), o.holdSec);
     const needConfirm = Math.max(1, Number(o.confirmFrames) || 2);
@@ -516,6 +526,7 @@
       if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
       if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, elapsed };
       if (isLockpickWantedOnFootNow(ctx.obs)) return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, totalAccRy, elapsed };
+      if (isLockpickRcDroneVanNow(ctx.obs)) return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, totalAccRy, elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
       if (checkUnlockedInVehicle(ctx.obs, safeDt(ctx.obs))) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
@@ -688,6 +699,7 @@
         if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
         if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
         if (isLockpickWantedOnFootNow(ctx.obs)) return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, totalAccRy, elapsed };
+        if (isLockpickRcDroneVanNow(ctx.obs)) return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, totalAccRy, elapsed };
         const lp = getLiveLockpickParams(o);
         const spinMotionTh = lp.spinGuardMotion;
         const curRingState = readRingState(lp);
@@ -747,6 +759,7 @@
             if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
             if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
             if (isLockpickWantedOnFootNow(ctx.obs)) return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, totalAccRy, elapsed };
+            if (isLockpickRcDroneVanNow(ctx.obs)) return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, totalAccRy, elapsed };
             const lpHold = getLiveLockpickParams(o);
             const liveHoldSec = lpHold.holdSec;
             const liveMinIgnHold = Math.min(minIgnHold, liveHoldSec);

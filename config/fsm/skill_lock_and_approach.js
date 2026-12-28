@@ -2185,6 +2185,29 @@
         continue;
       }
 
+      // v201 P2b (E236 c16/c17 TOPFUN RC Drone Van `支付入場費` / `-$250` blacklist!):
+      // Never walk up to, pay `-$250`, or steal a TOPFUN RC Drone Van (`pos:avoid_rc_drone_van`)!
+      if (obs.s1 === "on_foot" && C_bikeLa && typeof C_bikeLa.detectRcDroneVanOcr === "function" && C_bikeLa.detectRcDroneVanOcr(obs)) {
+        track.locked = false;
+        track.dipStreak = 0;
+        closeContactStreakSec = 0.0;
+        phase = "acquire_target";
+        yield {
+          lx: 0.75,
+          ly: 0.55,
+          rx: 0.42,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: [],
+          stage: "on_foot",
+          tag: "pos:avoid_rc_drone_van",
+        };
+        const rcDt = stepDt(ctx.obs);
+        totalElapsed += rcDt;
+        continue;
+      }
+
       // Pit Stop 94 (#883 E94 c07..c09 / e94_end_frame.png Top-Down Nadir Floor-Stare Camera Recovery!):
       // While `s1 === "on_foot"` (not in water/menu/dock), whenever ALL 9 forward depth sectors read uniformly
       // close/ground (`Math.max(...D) < 0.42`, excluding nose-pinned 3m wall `uC < 0.25 && motion < 0.35`)
