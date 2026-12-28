@@ -338,6 +338,15 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev25cm_v32L5ContactMemoryZeroFPAndVisionIsolation() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testV32L5ContactMemoryZeroFalseTriggerAndVisionDWAIsolation() }
     }
+    @Test func bev25cm_v33DualResSeamWarpAndFarZoneMinus1Floor() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV33DualResSeamWarpContinuityAndFarZoneMinus1Floor() }
+    }
+    @Test func bev25cm_v33SpeckleFilter3x3AndCorroboratedAeb5p5m() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV33SpeckleFilter3x3AndCorroboratedAeb5p5mIsolation() }
+    }
+    @Test func bev25cm_v33TallRoofGuardAndLowCurbSubBin() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV33TallRoofGuard0p54AndLowCurb3x3SubBin() }
+    }
     @Test func bev25cm_metalSpeedBenchmarkUnder0p5ms() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }
     }
@@ -394,6 +403,9 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV32Local3DVoxelOverheadPassThroughAndClosedShutterBins1To4", { try V3MetalBEVOccupancyTests().testV32Local3DVoxelOverheadPassThroughAndClosedShutterBins1To4() }),
         ("V3MetalBEVOccupancyTests.testV32CurvedArcTTC7PhysicsScenariosAndCorroboratedAeb", { try V3MetalBEVOccupancyTests().testV32CurvedArcTTC7PhysicsScenariosAndCorroboratedAeb() }),
         ("V3MetalBEVOccupancyTests.testV32L5ContactMemoryZeroFalseTriggerAndVisionDWAIsolation", { try V3MetalBEVOccupancyTests().testV32L5ContactMemoryZeroFalseTriggerAndVisionDWAIsolation() }),
+        ("V3MetalBEVOccupancyTests.testV33DualResSeamWarpContinuityAndFarZoneMinus1Floor", { try V3MetalBEVOccupancyTests().testV33DualResSeamWarpContinuityAndFarZoneMinus1Floor() }),
+        ("V3MetalBEVOccupancyTests.testV33SpeckleFilter3x3AndCorroboratedAeb5p5mIsolation", { try V3MetalBEVOccupancyTests().testV33SpeckleFilter3x3AndCorroboratedAeb5p5mIsolation() }),
+        ("V3MetalBEVOccupancyTests.testV33TallRoofGuard0p54AndLowCurb3x3SubBin", { try V3MetalBEVOccupancyTests().testV33TallRoofGuard0p54AndLowCurb3x3SubBin() }),
         ("V3MetalBEVOccupancyTests.testMetalBEVSpeedBenchmarkUnder0p5ms", { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

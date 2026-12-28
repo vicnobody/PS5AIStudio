@@ -2703,7 +2703,7 @@ private struct V3BEV25cmMiniRadarCard: View {
         V3CardContainer(accent: .cyan.opacity(0.65)) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 5) {
-                    Text("🧭 BEV V3.2 3D-Voxel Metal (48×48×8)")
+                    Text("🧭 BEV V3.3 16m 3D-Voxel (48×64×8)")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.cyan)
                     Text("SHADOW")
@@ -2714,7 +2714,7 @@ private struct V3BEV25cmMiniRadarCard: View {
                         .foregroundColor(.purple)
                         .cornerRadius(3)
                     if bev.bev3dVoxelActive {
-                        Text("3D")
+                        Text("16m")
                             .font(.system(size: 8, weight: .black, design: .monospaced))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
@@ -2817,6 +2817,14 @@ private struct V3BEV25cmMiniRadarCard: View {
                                 .foregroundColor(.orange)
                             Text("■路\(bev.roadCells)")
                                 .foregroundColor(.green)
+                            if bev.farCells > 0 {
+                                Text("■遠\(bev.farCells)")
+                                    .foregroundColor(Color(red: 0.55, green: 0.85, blue: 1.0))
+                            }
+                            if bev.lowCurbCells > 0 {
+                                Text("■緣\(bev.lowCurbCells)")
+                                    .foregroundColor(Color(red: 0.16, green: 0.90, blue: 0.82))
+                            }
                             if bev.overheadCells > 0 {
                                 Text("■頂\(bev.overheadCells)")
                                     .foregroundColor(Color(red: 0.35, green: 0.85, blue: 1.0))
