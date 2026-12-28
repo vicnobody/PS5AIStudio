@@ -893,6 +893,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["ok"] = true
                 payload["valid"] = out.valid
                 payload["modelVersion"] = resolvedModelVersion
+                payload["modelDepthVersion"] = model.worldModelV3.modelDepthVersionTag
                 payload["egoSpeed"] = safeFinite(out.egoSpeed)
                 payload["closingRateC"] = safeFinite(out.closingRateC)
                 payload["depthCue6"] = safeDepthCue6

@@ -3418,7 +3418,7 @@ public enum WorldModelEngineSelection: String, CaseIterable, Codable, Identifiab
     }
 }
 
-/// Availability snapshot for V4.0 CoreML bundles on disk (reuses frozen `VisionV31_ConvNeXtFemto.mlmodelc`).
+/// Availability snapshot for V4.0 CoreML bundles on disk (reuses frozen `VisionV31_ConvNeXtFemto.mlmodelc`, or optional BEV V3 P4 `coreml_v33_depth_v2/` when present).
 public struct V4ModelAvailability: Equatable, Sendable {
     public let v4Available: Bool
     public let v4B3Available: Bool
@@ -3427,6 +3427,7 @@ public struct V4ModelAvailability: Equatable, Sendable {
     public let worldModelB3URL: URL?
     public let manifest: WorldModelEngineManifest?
     public let latentSpaceError: String?
+    public let modelDepthVersion: String
 
     public init(
         v4Available: Bool,
@@ -3435,7 +3436,8 @@ public struct V4ModelAvailability: Equatable, Sendable {
         worldModelURL: URL?,
         worldModelB3URL: URL?,
         manifest: WorldModelEngineManifest? = nil,
-        latentSpaceError: String? = nil
+        latentSpaceError: String? = nil,
+        modelDepthVersion: String = "v31_baseline"
     ) {
         self.v4Available = v4Available
         self.v4B3Available = v4B3Available
@@ -3444,6 +3446,7 @@ public struct V4ModelAvailability: Equatable, Sendable {
         self.worldModelB3URL = worldModelB3URL
         self.manifest = manifest
         self.latentSpaceError = latentSpaceError
+        self.modelDepthVersion = modelDepthVersion
     }
 }
 
@@ -3475,6 +3478,7 @@ public struct V3ResolvedModelBundle: Equatable, Sendable {
     public let latentSpaceId: String
     public let visionLatentSpaceId: String
     public let worldModelLatentSpaceId: String
+    public let modelDepthVersion: String
 
     public var isV4Architecture: Bool { activeEngine == "v4" }
     public var isV5Architecture: Bool { activeEngine == "v5" }
@@ -3495,7 +3499,8 @@ public struct V3ResolvedModelBundle: Equatable, Sendable {
         worldModelB3URL: URL? = nil,
         latentSpaceId: String = "vis_v31_64x18x32",
         visionLatentSpaceId: String? = nil,
-        worldModelLatentSpaceId: String? = nil
+        worldModelLatentSpaceId: String? = nil,
+        modelDepthVersion: String = "v31_baseline"
     ) {
         self.modelVersion = modelVersion
         self.tier = tier
@@ -3513,6 +3518,7 @@ public struct V3ResolvedModelBundle: Equatable, Sendable {
         self.latentSpaceId = latentSpaceId
         self.visionLatentSpaceId = visionLatentSpaceId ?? latentSpaceId
         self.worldModelLatentSpaceId = worldModelLatentSpaceId ?? latentSpaceId
+        self.modelDepthVersion = modelDepthVersion
     }
 }
 
@@ -3557,6 +3563,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var loadedWorldModelURL: URL? = nil
     private var isV3ModelLoadedFlag: Bool = false
     private var loadedModelVersionTag: String = "V2.2-Final"
+    private var loadedModelDepthVersionTag: String = "v31_baseline"
     private var enginePreference: WorldModelEngineSelection = .auto
     private var activeEngineTag: String = "v3"
     private var activeLatentSpaceTag: String = "vis_v31_64x18x32"
@@ -3746,6 +3753,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     public var modelVersionTag: String {
         lock.withLock { loadedModelVersionTag }
+    }
+
+    public var modelDepthVersionTag: String {
+        lock.withLock { loadedModelDepthVersionTag }
     }
 
     public var requestedEnginePreference: WorldModelEngineSelection {
@@ -4025,8 +4036,18 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
         let v41Base = preferredBase("v41_trained/coreml_v41")
         let v40Base = preferredBase("v40_trained/coreml_v40")
+        let v33DepthV2Base = preferredBase("v33_trained/coreml_v33_depth_v2")
         let v33Base = preferredBase("v33_trained/coreml_v33")
         let v31Base = preferredBase("v31_trained/coreml_v31")
+
+        func detectDepthVersion(for visURL: URL?) -> String {
+            guard let visURL else { return "v31_baseline" }
+            let low = visURL.path.lowercased()
+            if low.contains("coreml_v33_depth_v2") || low.contains("depth_v2") || low.contains("depthv2") || low.contains("dav2") {
+                return "dav2_distilled_v2"
+            }
+            return "v31_baseline"
+        }
 
         func probeDir(
             _ base: URL,
@@ -4057,7 +4078,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let foundB1 = b1Candidates.first(where: { fm.fileExists(atPath: $0.path) })
             let foundB3 = b3Candidates.first(where: { fm.fileExists(atPath: $0.path) })
             let visName = manifest?.visionModel ?? "VisionV31_ConvNeXtFemto.mlmodelc"
+            // BEV V3 Pillar #4 optional hook: prefer `world_model/v33_trained/coreml_v33_depth_v2/` when present,
+            // falling back seamlessly to bundle-local / `coreml_v33/` / `coreml_v31/`.
             let visCandidates = [
+                v33DepthV2Base.appendingPathComponent("VisionV31_ConvNeXtFemto_DepthV2.mlmodelc", isDirectory: true),
+                v33DepthV2Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true),
                 base.appendingPathComponent(visName, isDirectory: true),
                 v40Base.appendingPathComponent(visName, isDirectory: true),
                 v33Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true),
@@ -4083,7 +4108,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 worldModelURL: foundB1,
                 worldModelB3URL: foundB3,
                 manifest: manifest,
-                latentSpaceError: latentErr
+                latentSpaceError: latentErr,
+                modelDepthVersion: detectDepthVersion(for: foundVis)
             )
         }
 
@@ -4228,10 +4254,22 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let v50AltBase = preferredBase("v50_trained/coreml_v50")
         let v41Base = preferredBase("v41_trained/coreml_v41")
         let v40Base = preferredBase("v40_trained/coreml_v40")
+        let v33DepthV2Base = preferredBase("v33_trained/coreml_v33_depth_v2")
         let v33Base = preferredBase("v33_trained/coreml_v33")
         let v31Base = preferredBase("v31_trained/coreml_v31")
         let v30Base = preferredBase("v3_trained/coreml_v3")
         let v22Base = preferredBase("v2_1_trained/coreml_v2_2")
+
+        func resolveOptionalDepthV2Vision(fallback: URL) -> (URL, String) {
+            let depthV2Cands = [
+                v33DepthV2Base.appendingPathComponent("VisionV31_ConvNeXtFemto_DepthV2.mlmodelc", isDirectory: true),
+                v33DepthV2Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true)
+            ]
+            if let found = depthV2Cands.first(where: { fm.fileExists(atPath: $0.path) }) {
+                return (found, "dav2_distilled_v2")
+            }
+            return (fallback, "v31_baseline")
+        }
 
         let v5Avail = probeV5Availability(projectDir: projectDir)
         let v4Avail = probeV4Availability(projectDir: projectDir)
@@ -4282,7 +4320,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 v4B3Available: v4Avail.v4B3Available,
                 v5Available: v5Avail.v5Available,
                 worldModelB3URL: v4Avail.worldModelB3URL,
-                latentSpaceId: v4Space
+                latentSpaceId: v4Space,
+                modelDepthVersion: v4Avail.modelDepthVersion
             )
         }
 
@@ -4293,8 +4332,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             return nil
         }()
 
-        // Priority 1 (V3 tier): V3.3 Flow-Warp + 11D Exogenous PhysRisk
-        let v33Vis = v33Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true)
+        // Priority 1 (V3 tier): V3.3 Flow-Warp + 11D Exogenous PhysRisk (with optional P4 `coreml_v33_depth_v2/` upgrade!)
+        let v33VisDefault = v33Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true)
+        let (v33Vis, v33DepthVer) = resolveOptionalDepthV2Vision(fallback: v33VisDefault)
         let v33Wm = v33Base.appendingPathComponent("WorldModelV33_FlowWarp_PhysRisk.mlmodelc", isDirectory: true)
         if fm.fileExists(atPath: v33Vis.path) && fm.fileExists(atPath: v33Wm.path) {
             let v33Space = loadEngineManifest(in: v33Base)?.latentSpaceId ?? "vis_v31_64x18x32"
@@ -4312,7 +4352,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 v4B3Available: v4Avail.v4B3Available,
                 v5Available: v5Avail.v5Available,
                 worldModelB3URL: v4Avail.worldModelB3URL,
-                latentSpaceId: v33Space
+                latentSpaceId: v33Space,
+                modelDepthVersion: v33DepthVer
             )
         }
 
@@ -4460,7 +4501,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     v4B3Available: resolved.v4B3Available,
                     v5Available: resolved.v5Available,
                     worldModelB3URL: resolved.worldModelB3URL,
-                    latentSpaceId: v3Bundle.latentSpaceId
+                    latentSpaceId: v3Bundle.latentSpaceId,
+                    modelDepthVersion: v3Bundle.modelDepthVersion
                 )
                 (vis, wm) = try compileBundle(resolved)
             } else {
@@ -4536,6 +4578,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             self.loadedWorldModelURL = resolved.worldModelURL
             self.isV3ModelLoadedFlag = resolved.isV3Architecture
             self.loadedModelVersionTag = resolved.modelVersion
+            self.loadedModelDepthVersionTag = resolved.modelDepthVersion
             self.activeEngineTag = resolved.activeEngine
             self.activeLatentSpaceTag = resolved.latentSpaceId
             self.fallbackReasonMsg = runtimeFallbackReason
@@ -5015,6 +5058,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "appBuildTimestamp": AppBuildInfo.buildTimestamp,
             "appBuildBadge": AppBuildInfo.badgeText,
             "modelVersion": modelVersionTag,
+            "modelDepthVersion": modelDepthVersionTag,
             "isV3": isV3ModelLoaded,
             "worldModelEngine": engTuple.0,
             "requestedEngine": engTuple.0,
@@ -5549,17 +5593,20 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
         }
 
-        // 5b. Step-2 Apple M4 Metal GPU 25cm Dual-Layer BEV Occupancy Grid (STRICTLY SHADOW / ADVISORY ONLY!)
+        // 5b. BEV V3 Apple M4 Metal GPU 25cm Dual-Layer BEV Occupancy Grid + P1 Minimap + P2 Kalman/TTC + P3 Pitch/Log-Odds (STRICTLY SHADOW / ADVISORY ONLY!)
         let bev25cmSnap: V3BEV25cmSnapshot = {
             if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
                 return metalBEVSensor.currentGridFrame.snapshot
             }
-            let (prevR2N, prevL2N): (Double, Double) = lock.withLock {
-                (Double(lastExecAct16[4]), Double(lastExecAct16[5]))
+            let (prevR2N, prevL2N, depthVerNow): (Double, Double, String) = lock.withLock {
+                (Double(lastExecAct16[4]), Double(lastExecAct16[5]), loadedModelDepthVersionTag)
             }
             let gpsTarget = abs(s1.minimapNavSteer) > 0.05
                 ? s1.minimapNavSteer
                 : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
+            let minimapVisNow = ruleHints.minimapVisible || minimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35 || s1.state == .inVehicle || s1.state == .onFoot
+            let isWantedNow = s1.activeStates.contains("wanted") || s1.activeStates.contains("police")
+            let hasWaterGeoNow = (s1.minimapGeo.waterAhead > 0.05 || s1.minimapGeo.waterLeft > 0.05 || s1.minimapGeo.waterRight > 0.05 || s1.waterFrac > 0.04)
             let snap = metalBEVSensor.update(
                 depthArr: depthArrNow,
                 semArr: semArrNow,
@@ -5574,7 +5621,17 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 l2Norm: prevL2N,
                 gpsTarget: gpsTarget,
                 dtSec: v3Snap.dtSec,
-                nowTs: nowTs
+                nowTs: nowTs,
+                pixelBuffer: pixelBuffer,
+                minimapVisible: minimapVisNow,
+                arrowHeadingDeg: minimapNav.arrowHeadingDeg,
+                arrowDetected: minimapNav.arrowDetected,
+                modelDepthVersion: depthVerNow,
+                isWanted: isWantedNow,
+                hasMinimapWaterHint: hasWaterGeoNow,
+                destInMinimap: s1.route.destInMinimap,
+                destDistNorm: s1.route.destDistNorm,
+                destBearing: s1.route.destBearing
             )
             if previewRelay.hasBEVSubscriber {
                 let shouldPub: Bool = lock.withLock {
@@ -5916,10 +5973,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
                 return metalBEVSensor.currentGridFrame.snapshot
             }
-            let dtShadow = lock.withLock { lastPredictTs > 0 ? max(0.004, min(0.25, nowTs - lastPredictTs)) : 0.033 }
+            let (dtShadow, depthVerNow): (Double, String) = lock.withLock {
+                (lastPredictTs > 0 ? max(0.004, min(0.25, nowTs - lastPredictTs)) : 0.033, loadedModelDepthVersionTag)
+            }
             let gpsTarget = abs(s1.minimapNavSteer) > 0.05
                 ? s1.minimapNavSteer
                 : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
+            let shadowMinimapVis = shadowMinimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35 || s1.state == .inVehicle || s1.state == .onFoot
+            let shadowWanted = s1.activeStates.contains("wanted") || s1.activeStates.contains("police")
+            let shadowWaterGeo = (s1.minimapGeo.waterAhead > 0.05 || s1.minimapGeo.waterLeft > 0.05 || s1.minimapGeo.waterRight > 0.05 || s1.waterFrac > 0.04)
             let snap = metalBEVSensor.update(
                 depthArr: shadowDepthArr,
                 semArr: visOut.featureValue(for: "sem_logits")?.multiArrayValue,
@@ -5934,7 +5996,17 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 l2Norm: 0.0,
                 gpsTarget: gpsTarget,
                 dtSec: dtShadow,
-                nowTs: nowTs
+                nowTs: nowTs,
+                pixelBuffer: pixelBuffer,
+                minimapVisible: shadowMinimapVis,
+                arrowHeadingDeg: shadowMinimapNav.arrowHeadingDeg,
+                arrowDetected: shadowMinimapNav.arrowDetected,
+                modelDepthVersion: depthVerNow,
+                isWanted: shadowWanted,
+                hasMinimapWaterHint: shadowWaterGeo,
+                destInMinimap: s1.route.destInMinimap,
+                destDistNorm: s1.route.destDistNorm,
+                destBearing: s1.route.destBearing
             )
             if previewRelay.hasBEVSubscriber {
                 let shouldPub: Bool = lock.withLock {

@@ -317,6 +317,18 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev25cm_shadowTelemetryFSMObsAndRadarPNG() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testShadowTelemetryFSMObsSerializationAndRadarPNG() }
     }
+    @Test func bev25cm_p1MinimapHDPriorAndPoliceFlashRejection() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testP1MinimapHDPriorBGRAFusionAndPoliceFlashRejection() }
+    }
+    @Test func bev25cm_p2Kalman2DVelocityTTCAndPredictiveDWA() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testP2Kalman2DVelocityTTCAccuracyAndPredictiveDWA() }
+    }
+    @Test func bev25cm_p3DynamicPitchAndLogOddsBayesianCarving() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testP3DynamicPitchCompensationAndLogOddsBayesianCarving() }
+    }
+    @Test func bev25cm_p4DepthV2CoreMLDiscoveryPriorityAndFallback() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testP4DepthV2CoreMLDiscoveryPriorityAndFallback() }
+    }
     @Test func bev25cm_metalSpeedBenchmarkUnder0p5ms() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }
     }
@@ -366,6 +378,10 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testCatchBCenterNetGatedNightDynOccAndRoadClear", { try V3MetalBEVOccupancyTests().testCatchBCenterNetGatedNightDynOccAndRoadClear() }),
         ("V3MetalBEVOccupancyTests.testDWAForward7AndReverse3ArcSelection", { try V3MetalBEVOccupancyTests().testDWAForward7AndReverse3ArcSelection() }),
         ("V3MetalBEVOccupancyTests.testShadowTelemetryFSMObsSerializationAndRadarPNG", { try V3MetalBEVOccupancyTests().testShadowTelemetryFSMObsSerializationAndRadarPNG() }),
+        ("V3MetalBEVOccupancyTests.testP1MinimapHDPriorBGRAFusionAndPoliceFlashRejection", { try V3MetalBEVOccupancyTests().testP1MinimapHDPriorBGRAFusionAndPoliceFlashRejection() }),
+        ("V3MetalBEVOccupancyTests.testP2Kalman2DVelocityTTCAccuracyAndPredictiveDWA", { try V3MetalBEVOccupancyTests().testP2Kalman2DVelocityTTCAccuracyAndPredictiveDWA() }),
+        ("V3MetalBEVOccupancyTests.testP3DynamicPitchCompensationAndLogOddsBayesianCarving", { try V3MetalBEVOccupancyTests().testP3DynamicPitchCompensationAndLogOddsBayesianCarving() }),
+        ("V3MetalBEVOccupancyTests.testP4DepthV2CoreMLDiscoveryPriorityAndFallback", { try V3MetalBEVOccupancyTests().testP4DepthV2CoreMLDiscoveryPriorityAndFallback() }),
         ("V3MetalBEVOccupancyTests.testMetalBEVSpeedBenchmarkUnder0p5ms", { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

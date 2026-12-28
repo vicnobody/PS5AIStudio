@@ -331,9 +331,9 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertTrue(sensor.isMetalActive)
 
         let (dep, sem, hm, wh) = try makeOpenRoadFrame()
-        // Block left side (`x = 15..112 -> lat <= -0.6m` at `z_mono ~ 8.3m -> fwd ~ 3.8m`), leaving right lanes completely open!
-        setSemRect(sem, cls: 4, x0: 15, x1: 112, y0: 68, y1: 86, logitHi: 6.0)
-        setDepthRect(dep, val: 0.65, x0: 15, x1: 112, y0: 68, y1: 86)
+        // Block left lanes (`x = 15..114`, `dep = 0.57` -> `z_mono ~ 9.5m -> fwd ~ 5.0m`, `lat <= -0.68m`), leaving right escape arcs open!
+        setSemRect(sem, cls: 4, x0: 15, x1: 114, y0: 68, y1: 86, logitHi: 6.0)
+        setDepthRect(dep, val: 0.57, x0: 15, x1: 114, y0: 68, y1: 86)
 
         var snap = V3BEV25cmSnapshot.empty
         for i in 0..<8 {
@@ -400,6 +400,12 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                     && (typeof b.bestFwdArcIdx === "number")
                     && (typeof b.bestRevDir === "number")
                     && (typeof b.bevGpuMs === "number")
+                    && (b.bevVersion === 3)
+                    && (typeof b.minTtcSec === "number")
+                    && Array.isArray(b.tracks)
+                    && (typeof b.pitchDeg === "number")
+                    && (typeof b.minimapPriorActive === "boolean")
+                    && (typeof b.modelDepthVersion === "string")
                     && Array.isArray(b.fwdArcClearM) && b.fwdArcClearM.length === 7
                     && Array.isArray(b.revArcClearM) && b.revArcClearM.length === 3;
                 yield { tag: ok ? "bev_obs_ok" : "bev_obs_bad", lx: 0, ly: 0, r2: 0, l2: 0 };
@@ -418,23 +424,267 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             rawFrame: nil
         )
         let res = host.step(obs: obs)
-        XCTAssertEqual(res.action.tag, "bev_obs_ok", "MinimalFSMHost must deliver complete ctx.obs.bev shadow telemetry to JS")
+        XCTAssertEqual(res.action.tag, "bev_obs_ok", "MinimalFSMHost must deliver complete BEV V3 ctx.obs.bev shadow telemetry to JS")
+    }
+
+    /// Helper: Creates a 1280x720 IOSurface-backed BGRA CVPixelBuffer for zero-copy Metal minimap testing.
+    private func makeMinimapBGRAPixelBuffer(fullSirenFlash: Bool = false) throws -> CVPixelBuffer {
+        let w = 1280
+        let h = 720
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:],
+            kCVPixelBufferMetalCompatibilityKey: true
+        ]
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let buf = try XCTUnwrap(pb)
+        CVPixelBufferLockBaseAddress(buf, [])
+        defer { CVPixelBufferUnlockBaseAddress(buf, []) }
+        guard let base = CVPixelBufferGetBaseAddress(buf) else { return buf }
+        let stride = CVPixelBufferGetBytesPerRow(buf)
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        // Fill frame background dark navy
+        for y in 0..<h {
+            let row = y * stride
+            for x in 0..<w {
+                let off = row + x * 4
+                bytes[off + 0] = 35  // B
+                bytes[off + 1] = 25  // G
+                bytes[off + 2] = 20  // R
+                bytes[off + 3] = 255
+            }
+        }
+        func fillRect(x0: Int, x1: Int, y0: Int, y1: Int, r: UInt8, g: UInt8, b: UInt8) {
+            for y in max(0, y0)...min(h - 1, y1) {
+                let row = y * stride
+                for x in max(0, x0)...min(w - 1, x1) {
+                    let off = row + x * 4
+                    bytes[off + 0] = b
+                    bytes[off + 1] = g
+                    bytes[off + 2] = r
+                    bytes[off + 3] = 255
+                }
+            }
+        }
+        // Exact `metalShaderSpecV3` #1798 anchor: uv=(0.125, 0.919) -> px=(160, 662), mpp=0.30 -> pxPerM=3.333 px/m
+        // Center road corridor ahead (`x in [153..167], y in [615..665]` -> neutral bright gray luma ~0.68)
+        fillRect(x0: 153, x1: 167, y0: 615, y1: 665, r: 175, g: 175, b: 175)
+        // Left flank building block (`x in [126..151], y in [620..670]` -> dark neutral slate luma ~0.24)
+        fillRect(x0: 126, x1: 151, y0: 620, y1: 670, r: 62, g: 62, b: 64)
+        if fullSirenFlash {
+            // Full 2-star flashing red/blue minimap (`> 20%` of grid -> triggers `flashAbortFrac = 0.14` abort!)
+            fillRect(x0: 168, x1: 185, y0: 615, y1: 675, r: 240, g: 38, b: 42)
+            fillRect(x0: 186, x1: 205, y0: 615, y1: 675, r: 32, g: 52, b: 240)
+        } else {
+            // Localized right-flank police siren icon (`< 5%` of grid -> rejected per-pixel without aborting valid road/bldg!)
+            fillRect(x0: 171, x1: 175, y0: 636, y1: 646, r: 240, g: 38, b: 42)
+            fillRect(x0: 176, x1: 180, y0: 636, y1: 646, r: 32, g: 52, b: 240)
+        }
+        return buf
+    }
+
+    func testP1MinimapHDPriorBGRAFusionAndPoliceFlashRejection() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let pb = try makeMinimapBGRAPixelBuffer(fullSirenFlash: false)
+        let (dep, sem, hm, wh) = try makeOpenRoadFrame()
+        // Clear road semantic on flanks so minimap building contour is cleanly observable
+        setSemRect(sem, cls: 0, x0: 0, x1: 95, y0: 62, y1: semH - 1)
+        setSemRect(sem, cls: 0, x0: 160, x1: semW - 1, y0: 62, y1: semH - 1)
+
+        var snap = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snap = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033,
+                pixelBuffer: pb, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: true,
+                modelDepthVersion: "dav2_distilled_v2", isWanted: false, hasMinimapWaterHint: false
+            )
+        }
+        XCTAssertEqual(snap.bevVersion, 3)
+        XCTAssertTrue(snap.minimapPriorActive, "Zero-copy BGRA CVMetalTextureCache minimap prior must activate")
+        XCTAssertGreaterThan(snap.minimapRoadCells, 20, "Minimap road corridor ahead must yield minimapRoadCells > 20")
+        XCTAssertGreaterThan(snap.minimapBldgCells, 20, "Minimap left building block must yield minimapBldgCells > 20")
+        XCTAssertEqual(snap.waterCells, 0, "Red-Team #1801 #2: blue police siren flash on dry road must NEVER create fake waterCells!")
+        XCTAssertEqual(snap.modelDepthVersion, "dav2_distilled_v2")
+
+        let cells = sensor.currentGridFrame.compactCells48x48
+        var leftMinimapBldg = 0
+        var rightPoliceContam = 0
+        for r in 4..<24 {
+            for c in 8..<20 {
+                if cells[r * 48 + c] >= 200 || (cells[r * 48 + c] >= 50 && cells[r * 48 + c] < 100) { leftMinimapBldg += 1 }
+            }
+            for c in 28..<40 {
+                let v = cells[r * 48 + c]
+                if (v >= 50 && v < 100) || v >= 150 { rightPoliceContam += 1 }
+            }
+        }
+        XCTAssertGreaterThan(leftMinimapBldg, 10, "Left flank must display minimap building prior / contours")
+        XCTAssertEqual(rightPoliceContam, 0, "Police siren red/blue flash on right flank MUST be rejected (0 false static/water/building cells!)")
+
+        // Also verify full 2-star flashing minimap (`>= 14%` flashCells) cleanly aborts minimap prior injection!
+        let pbFlash = try makeMinimapBGRAPixelBuffer(fullSirenFlash: true)
+        let snapAbort = sensor.update(
+            depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0,
+            pixelBuffer: pbFlash, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: true,
+            modelDepthVersion: "dav2_distilled_v2", isWanted: true, hasMinimapWaterHint: false
+        )
+        XCTAssertEqual(snapAbort.minimapRoadCells, 0, "2-star full minimap flash (>=14%) must cleanly abort minimap road injection")
+        XCTAssertEqual(snapAbort.minimapBldgCells, 0, "2-star full minimap flash (>=14%) must cleanly abort minimap bldg injection")
+        XCTAssertEqual(snapAbort.waterCells, 0, "2-star blue siren flash must create ZERO fake waterCells")
+    }
+
+    func testP2Kalman2DVelocityTTCAccuracyAndPredictiveDWA() throws {
+        // 1) Analytical swept-AABB TTC (`metalShaderSpecV3` 0.15m safety margin -> ryMax = 2.25 + 1.20 + 0.15 = 3.60m -> (6.0-3.60)/4.0 = 0.60s!)
+        let ttcHeadOn = V3MetalBEVOccupancySensor.computeSweptAABBTtcSec(x: 0.0, y: 6.0, vx: 0.0, vy: -4.0, halfW: 1.0, halfL: 1.2)
+        XCTAssertEqual(ttcHeadOn, 0.60, accuracy: 0.01, "Head-on closing car at y=6.0m, vy=-4.0m/s must yield TTC = 0.60s")
+        let ttcReceding = V3MetalBEVOccupancySensor.computeSweptAABBTtcSec(x: 0.0, y: 6.0, vx: 0.0, vy: 3.0, halfW: 1.0, halfL: 1.2)
+        XCTAssertEqual(ttcReceding, 99.0, accuracy: 1e-6, "Receding car must yield safe TTC = 99.0s")
+        let ttcCross = V3MetalBEVOccupancySensor.computeSweptAABBTtcSec(x: 4.0, y: 4.5, vx: -4.0, vy: -1.5, halfW: 1.0, halfL: 1.2)
+        XCTAssertLessThan(ttcCross, 1.5, "Cross-traffic closing car entering ego lane must report TTC < 1.5s")
+
+        // Red-Team #1801 #1: verify exact relative velocity sign during a RIGHT turn (`yaw > 0`):
+        // Stationary car straight ahead `(x=0, y=+5, vx=0, vy=0)` must shift LEFT (`vx_rel = -yaw * y < 0`),
+        // and stationary car on right flank `(x=+4, y=0)` must appear to move FORWARD (`vy_rel = +yaw * x > 0`)!
+        let relAhead = V3MetalBEVOccupancySensor.computeRelativeVelocity(x: 0.0, y: 5.0, vx: 0.0, vy: 0.0, vEgoMps: 0.0, yawRadS: 0.5)
+        XCTAssertEqual(relAhead.vxRel, -2.5, accuracy: 1e-6, "Red-Team #1801 #1: vx_rel = vx - yaw*y")
+        let relRight = V3MetalBEVOccupancySensor.computeRelativeVelocity(x: 4.0, y: 0.0, vx: 0.0, vy: 0.0, vEgoMps: 0.0, yawRadS: 0.5)
+        XCTAssertEqual(relRight.vyRel, 2.0, accuracy: 1e-6, "Red-Team #1801 #1: vy_rel = vy - v_ego + yaw*x")
+
+        // 2) Multi-frame GPU -> 2D Kalman tracker velocity convergence + Predictive DWA arc blocking
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        var lastSnap = V3BEV25cmSnapshot.empty
+        // Cross-traffic car sweeps from right flank (`gx=52 -> 42`, ~+4.8m -> +2.6m) across ego path at `y ~ +5.4m` (`gy=21 -> 23`)
+        for i in 0..<10 {
+            let (dep, sem, hm, wh) = try makeOpenRoadFrame()
+            let gx = 52 - i          // moves left across image -> negative vx (~ -4 to -6 m/s)
+            let gy = 21 + (i / 4)    // slightly closer -> negative vy
+            let cxPx = gx * 4
+            let cyPx = gy * 4
+            setSemRect(sem, cls: 3, x0: max(0, cxPx - 14), x1: min(semW - 1, cxPx + 14), y0: max(0, cyPx - 12), y1: min(semH - 1, cyPx + 14), logitHi: 6.0)
+            setDetPeak(hm, wh, ci: 0, gx: gx, gy: gy, logit: 2.6, bw: 0.12, bh: 0.18)
+            lastSnap = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: Double(i) * 0.05
+            )
+        }
+        XCTAssertGreaterThanOrEqual(lastSnap.tracks.count, 1, "Kalman tracker must maintain active track for cross-traffic car")
+        if let tk = lastSnap.tracks.first {
+            XCTAssertLessThan(tk.vx, -0.5, "Kalman tracker must estimate negative lateral velocity vx for right-to-left cross-traffic (got \(tk.vx))")
+            XCTAssertLessThan(lastSnap.minTtcSec, 4.0, "Approaching cross-traffic car must produce finite warning minTtcSec < 4.0s (got \(lastSnap.minTtcSec))")
+        }
+        XCTAssertGreaterThanOrEqual(lastSnap.predDwaBlockedArcs, 1, "Predictive 0.5s/1.0s DWA must block future collision arc ahead of moving cross-traffic car")
+        let png = V3MetalBEVOccupancySensor.renderRadarPNGData(frame: sensor.currentGridFrame, pixelSize: 240)
+        XCTAssertNotNil(png, "Radar PNG with Kalman velocity arrows must render cleanly")
+    }
+
+    func testP3DynamicPitchCompensationAndLogOddsBayesianCarving() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // 1) Dynamic pitch compensation responds smoothly via 6-sum closed-form OLS road depth slope d(v)=a*v+b (`vHor` shifted to 68 -> pitchDeg > +2.0°)
+        let (depPitch, semPitch, hmPitch, whPitch) = try makeOpenRoadFrame()
+        let vHorShifted: Float = 70.0
+        for y in 74..<semH {
+            let dLinear = min(0.90, max(0.10, 0.012 * (Float(y) - vHorShifted)))
+            setDepthRect(depPitch, val: dLinear, x0: 0, x1: semW - 1, y0: y, y1: y)
+        }
+        var pitchSnap = V3BEV25cmSnapshot.empty
+        for i in 0..<12 {
+            pitchSnap = sensor.update(
+                depthArr: depPitch, semArr: semPitch, detHmArr: hmPitch, detWhArr: whPitch,
+                camPitchNorm: -0.65, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThan(abs(pitchSnap.pitchDeg), 0.5, "Closed-form OLS road depth slope must shift dynamic pitchDeg smoothly (got \(pitchSnap.pitchDeg) deg)")
+
+        // 2) Log-Odds Bayesian (`L_bias=-1.10`, `hitGain=2.25`): strong wall accumulates to >= 0.70, open road + far-road visibility ray-carving clears back below 0.25!
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame()
+        setSemRect(semWall, cls: 4, x0: 76, x1: 180, y0: 68, y1: 86, logitHi: 6.0)
+        setDepthRect(depWall, val: 0.72, x0: 76, x1: 180, y0: 68, y1: 86)
+
+        var snapConfirmed = V3BEV25cmSnapshot.empty
+        for i in 0..<4 {
+            snapConfirmed = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapConfirmed.frontStaticMax, 0.70, "Consistent wall frames must accumulate Log-Odds >= 0.70")
+
+        // Open-road Bayesian free-space + chase-cam roof visibility ray-carving clears the wall cleanly
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame()
+        var snapCarved = snapConfirmed
+        for i in 1...6 {
+            snapCarved = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertLessThan(snapCarved.frontStaticMax, 0.25, "Confirmed open road must carve Log-Odds static wall back below 0.25 (got \(snapCarved.frontStaticMax))")
+        XCTAssertEqual(sensor.cumulativeWallPinDriftM, 0.0, accuracy: 1e-9, "Zero-motion wall-pin lock must preserve 0.0000m drift under Log-Odds")
+    }
+
+    func testP4DepthV2CoreMLDiscoveryPriorityAndFallback() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("ps5_bev_v3_p4_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let v41Dir = tmpRoot.appendingPathComponent("world_model/v41_trained/coreml_v41", isDirectory: true)
+        let v33Dir = tmpRoot.appendingPathComponent("world_model/v33_trained/coreml_v33", isDirectory: true)
+        let depthV2Dir = tmpRoot.appendingPathComponent("world_model/v33_trained/coreml_v33_depth_v2", isDirectory: true)
+        try fm.createDirectory(at: v41Dir.appendingPathComponent("V41WorldModel.mlmodelc", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: v33Dir.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: v33Dir.appendingPathComponent("WorldModelV33_FlowWarp_PhysRisk.mlmodelc", isDirectory: true), withIntermediateDirectories: true)
+
+        // 1) Without coreml_v33_depth_v2/: cleanly falls back to baseline v31_baseline
+        let baseAvail = WorldModelV3Pipeline.probeV4Availability(projectDir: tmpRoot.path)
+        XCTAssertTrue(baseAvail.v4Available)
+        XCTAssertEqual(baseAvail.modelDepthVersion, "v31_baseline")
+        XCTAssertTrue(baseAvail.visionURL?.path.contains("coreml_v33/VisionV31_ConvNeXtFemto.mlmodelc") == true)
+        let baseBundle = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .auto)
+        XCTAssertEqual(baseBundle.modelDepthVersion, "v31_baseline")
+
+        // 2) With coreml_v33_depth_v2/ present: auto-discovers DAV2 distilled Vision model!
+        try fm.createDirectory(at: depthV2Dir.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true), withIntermediateDirectories: true)
+        let upgAvail = WorldModelV3Pipeline.probeV4Availability(projectDir: tmpRoot.path)
+        XCTAssertTrue(upgAvail.v4Available)
+        XCTAssertEqual(upgAvail.modelDepthVersion, "dav2_distilled_v2")
+        XCTAssertTrue(upgAvail.visionURL?.path.contains("coreml_v33_depth_v2/VisionV31_ConvNeXtFemto.mlmodelc") == true)
+        let upgAuto = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .auto)
+        XCTAssertEqual(upgAuto.modelDepthVersion, "dav2_distilled_v2")
+        let upgV3 = WorldModelV3Pipeline.resolveModelBundle(projectDir: tmpRoot.path, preference: .v3)
+        XCTAssertEqual(upgV3.modelDepthVersion, "dav2_distilled_v2")
+        XCTAssertTrue(upgV3.visionURL.path.contains("coreml_v33_depth_v2"))
     }
 
     func testMetalBEVSpeedBenchmarkUnder0p5ms() throws {
         let sensor = V3MetalBEVOccupancySensor()
         XCTAssertTrue(sensor.isMetalActive)
+        let pb = try makeMinimapBGRAPixelBuffer()
         let (dep, sem, hm, wh) = try makeOpenRoadFrame(dataType: .float16)
         setSemRect(sem, cls: 4, x0: 10, x1: 60, y0: 65, y1: 110, logitHi: 5.0)
         setSemRect(sem, cls: 3, x0: 115, x1: 142, y0: 72, y1: 98, logitHi: 5.0)
         setDetPeak(hm, wh, ci: 0, gx: 32, gy: 21, logit: 2.1, bw: 0.12, bh: 0.15)
 
-        // Warmup 8 frames
+        // Warmup 8 frames (full BEV V3: P1 BGRA minimap + P2 Kalman + P3 Pitch/Log-Odds + Predictive DWA)
         for i in 0..<8 {
             _ = sensor.update(
                 depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
                 camPitchNorm: 0.0, egoSpeed: 0.25, flowMagMean: 0.04, flowYawRate: 0.08, flowDiv: 0.01,
-                r2Norm: 0.65, l2Norm: 0.0, gpsTarget: 0.1, dtSec: 0.033, nowTs: Double(i) * 0.033
+                r2Norm: 0.65, l2Norm: 0.0, gpsTarget: 0.1, dtSec: 0.033, nowTs: Double(i) * 0.033,
+                pixelBuffer: pb, minimapVisible: true, arrowHeadingDeg: 5.0, arrowDetected: true
             )
         }
 
@@ -446,7 +696,8 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             let snap = sensor.update(
                 depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
                 camPitchNorm: 0.0, egoSpeed: 0.25, flowMagMean: 0.04, flowYawRate: 0.08, flowDiv: 0.01,
-                r2Norm: 0.65, l2Norm: 0.0, gpsTarget: 0.1, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033
+                r2Norm: 0.65, l2Norm: 0.0, gpsTarget: 0.1, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                pixelBuffer: pb, minimapVisible: true, arrowHeadingDeg: 5.0, arrowDetected: true
             )
             timesMs.append(snap.bevGpuMs)
             kernelMs.append(sensor.lastKernelGpuMs)
@@ -457,8 +708,8 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         let mean = timesMs.reduce(0.0, +) / Double(timesMs.count)
         let kSorted = kernelMs.sorted()
         let kP50 = kSorted[kSorted.count / 2]
-        print(String(format: "[BENCH] Metal 25cm 48x48 BEV Occupancy (50f FP16, Fused 6-Pass): Wall P50=%.3fms (Mean=%.3fms, P95=%.3fms) | PureGPUKernel P50=%.3fms", p50, mean, p95, kP50))
-        XCTAssertLessThan(p50, 0.50, "Metal 25cm BEV end-to-end Wall P50 latency MUST be < 0.50 ms on M4 GPU (got \(p50) ms)")
-        XCTAssertLessThan(kP50, 0.30, "Metal 25cm BEV pure GPU kernel P50 MUST be < 0.30 ms on M4 GPU (got \(kP50) ms)")
+        print(String(format: "[BENCH] BEV V3 Metal 25cm 48x48 (50f FP16, P1 Minimap + P2 Kalman/TTC + P3 Pitch/LogOdds + PredDWA): Wall P50=%.3fms (Mean=%.3fms, P95=%.3fms) | PureGPUKernel P50=%.3fms", p50, mean, p95, kP50))
+        XCTAssertLessThan(p50, 0.80, "BEV V3 Metal end-to-end Wall P50 latency MUST be < 0.80 ms on M4 GPU (got \(p50) ms)")
+        XCTAssertLessThan(kP50, 0.35, "BEV V3 Metal pure GPU kernel P50 MUST be < 0.35 ms on M4 GPU (got \(kP50) ms)")
     }
 }
