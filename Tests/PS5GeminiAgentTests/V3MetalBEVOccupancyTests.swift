@@ -893,6 +893,146 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertTrue(upgV3.visionURL.path.contains("coreml_v33_depth_v2"))
     }
 
+    func testV32Local3DVoxelOverheadPassThroughAndClosedShutterBins1To4() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // 1) Overhead highway bridge deck (`h ~ 2.25..2.55m -> bins 6..7 >= 2.10m`) at `z_obs ~ 8.5m (fwd=4.0m)`, open road beneath!
+        let (depBridge, semBridge, hmBridge, whBridge) = try makeOpenRoadFrame()
+        // At zCam = 8.5m, h = 2.275m -> v = 59.04 + 189.77 * (2.15 - 2.275)/8.5 = 56.25; h = 2.625m -> v = 48.4!
+        // Depth = kScale (5.4) / 8.5 = 0.635! Open road remains at y = 63..143!
+        setSemRect(semBridge, cls: 4, x0: 60, x1: 196, y0: 47, y1: 58, logitHi: 6.0)
+        setDepthRect(depBridge, val: 0.635, x0: 60, x1: 196, y0: 47, y1: 58)
+        var snapBridge = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snapBridge = sensor.update(
+                depthArr: depBridge, semArr: semBridge, detHmArr: hmBridge, detWhArr: whBridge,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
+            )
+        }
+        XCTAssertTrue(snapBridge.bev3dVoxelActive, "BEV V3.2 must report bev3dVoxelActive=true")
+        XCTAssertEqual(snapBridge.bevSubVersion, "3.2-3dvoxel")
+        XCTAssertGreaterThan(snapBridge.overheadCells, 10, "Overhead bridge deck (`bins 6..7 >= 2.10m`) MUST populate overheadCells > 10 (got \(snapBridge.overheadCells))")
+        XCTAssertEqual(snapBridge.frontStaticMax, 0.0, accuracy: 0.05, "Overhead bridge deck (`>= 2.10m`) must NEVER trigger front static red wall!")
+        XCTAssertGreaterThanOrEqual(snapBridge.bestFwdClearM, 5.25, "Open road beneath overhead bridge deck MUST keep full 5.5m DWA clearance!")
+        XCTAssertFalse(snapBridge.corroboratedAebFlag, "Overhead bridge deck must NEVER trigger corroboratedAebFlag!")
+        let bridgeSkyCells = sensor.currentGridFrame.compactCells48x48.filter { $0 >= 230 && $0 < 245 }.count
+        XCTAssertGreaterThan(bridgeSkyCells, 10, "Radar compact grid must encode sky-blue overhead voxels (`230..244`)")
+
+        // 2) Close Pay 'n' Spray closed shutter (`fwd = 4.2m`, `1.95m` ahead of ego bumper, above SUV hood `y=62..86`, `d=0.62 -> z=8.7m`)
+        //    verifying `bin 5` (`h=1.925m`, `v=64`) + `bins 1..4` ground-contact anchor lock without being free-carved!
+        sensor.reset()
+        let (depShut, semShut, hmShut, whShut) = try makeOpenRoadFrame()
+        setSemRect(semShut, cls: 4, x0: 76, x1: 180, y0: 62, y1: 86, logitHi: 6.0)
+        setDepthRect(depShut, val: 0.62, x0: 76, x1: 180, y0: 62, y1: 86)
+        var snapShut = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snapShut = sensor.update(
+                depthArr: depShut, semArr: semShut, detHmArr: hmShut, detWhArr: whShut,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapShut.frontStaticMax, 0.65, "#1879 Caveat #2: Featureless closed shutter MUST lock frontStaticMax >= 0.65 via bins 1..4 anchor!")
+        XCTAssertLessThanOrEqual(snapShut.cmdArcClearM, 2.40, "Closed shutter ahead MUST drop cmdArcClearM <= 2.40m (got \(snapShut.cmdArcClearM))")
+        XCTAssertTrue(snapShut.corroboratedAebFlag, "Closed shutter blocking commanded corridor MUST set corroboratedAebFlag=true!")
+
+        // 3) Dark garage parked SUV WITHOUT CenterNet peak (elevated `SEM_VEHICLE` `exc >= 0.25` in `bins 1..4`) MUST populate `dynCells > 0`!
+        sensor.reset()
+        let (depDarkVeh, semDarkVeh, hmDarkVeh, whDarkVeh) = try makeOpenRoadFrame()
+        // Parked dark SUV on right-front lane (`lat ~ +2.0m, fwd ~ 4.0m -> zCam=8.5m, u~172, v~70..92, d=5.4/8.5=0.635 vs dGround~0.35 -> exc=0.285!`)
+        setSemRect(semDarkVeh, cls: 3, x0: 158, x1: 205, y0: 70, y1: 96, logitHi: 6.0)
+        setDepthRect(depDarkVeh, val: 0.635, x0: 158, x1: 205, y0: 70, y1: 96)
+        var snapDarkVeh = V3BEV25cmSnapshot.empty
+        for i in 0..<4 {
+            snapDarkVeh = sensor.update(
+                depthArr: depDarkVeh, semArr: semDarkVeh, detHmArr: hmDarkVeh, detWhArr: whDarkVeh,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThan(snapDarkVeh.dynCells, 0, "Dark garage elevated parked SUV (0 CenterNet peaks, exc>=0.16) MUST populate 3D dynCells > 0!")
+    }
+
+    func testV32CurvedArcTTC7PhysicsScenariosAndCorroboratedAeb() throws {
+        // Exact 7 deterministic Curved-Arc Unicycle TTC scenarios from `eval_bev_candg1_ttc_and_unseen2.py` (`#1878/#1879`)!
+        // 1) Parallel adjacent-lane car passing on straight road (`x=+2.35m`, same speed) -> SAFE (> 5.0s)
+        let t1 = V3MetalBEVOccupancySensor.computeCurvedArcTtcSec(x: 2.35, y: 5.0, vx: 0.0, vy: 10.0, halfW: 1.3, halfL: 2.1, vEgoMps: 10.0, yawEgoRadS: 0.0)
+        XCTAssertGreaterThan(t1, 5.0, "1) straight_adjacent_lane_pass MUST be SAFE (>5s, got \(t1))")
+
+        // 2) Passing scooter closely beside ego (`x=+2.15m, y=3.0m, parallel vy=8m/s`) -> SAFE (> 5.0s)
+        let t2 = V3MetalBEVOccupancySensor.computeCurvedArcTtcSec(x: 2.15, y: 3.0, vx: 0.0, vy: 8.0, halfW: 1.1, halfL: 0.9, vEgoMps: 10.0, yawEgoRadS: 0.0)
+        XCTAssertGreaterThan(t2, 5.0, "2) adjacent_scooter_pass MUST be SAFE (>5s, got \(t2))")
+
+        // 3) 90-deg RIGHT turn (`w=+0.60 rad/s, v=8 m/s`) past left-lane car `(-2.8, 6.0)` -> SAFE (> 5.0s)
+        let t3 = V3MetalBEVOccupancySensor.computeCurvedArcTtcSec(x: -2.8, y: 6.0, vx: 0.0, vy: 0.0, halfW: 1.0, halfL: 2.0, vEgoMps: 8.0, yawEgoRadS: 0.60)
+        XCTAssertGreaterThan(t3, 5.0, "3) right_turn_left_lane_car MUST be SAFE (>5s, got \(t3))")
+
+        // 4) 90-deg LEFT turn (`w=-0.55 rad/s, v=8 m/s`) past right-side parked car `(+3.4, 5.5)` -> SAFE (> 5.0s)
+        let t4 = V3MetalBEVOccupancySensor.computeCurvedArcTtcSec(x: 3.4, y: 5.5, vx: 0.0, vy: 0.0, halfW: 1.0, halfL: 2.0, vEgoMps: 8.0, yawEgoRadS: -0.55)
+        XCTAssertGreaterThan(t4, 5.0, "4) left_turn_right_parked_car MUST be SAFE (>5s, got \(t4))")
+
+        // 5) Real head-on oncoming car in ego lane `(0.3, 10.0, vy=-8, vEgo=8)` -> HIT in [0.1, 0.8]s!
+        let t5 = V3MetalBEVOccupancySensor.computeCurvedArcTtcSec(x: 0.3, y: 10.0, vx: 0.0, vy: -8.0, halfW: 0.95, halfL: 2.1, vEgoMps: 8.0, yawEgoRadS: 0.0)
+        XCTAssertTrue(t5 >= 0.1 && t5 <= 0.8, "5) headon_oncoming_in_lane MUST hit in [0.1, 0.8]s (got \(t5))")
+
+        // 6) Real rear-end into slower lead SUV `(0.2, 7.0, vy=+2, vEgo=12)` -> HIT in [0.1, 0.8]s!
+        let t6 = V3MetalBEVOccupancySensor.computeCurvedArcTtcSec(x: 0.2, y: 7.0, vx: 0.0, vy: 2.0, halfW: 1.0, halfL: 2.25, vEgoMps: 12.0, yawEgoRadS: 0.0)
+        XCTAssertTrue(t6 >= 0.1 && t6 <= 0.8, "6) rearend_slower_lead_suv MUST hit in [0.1, 0.8]s (got \(t6))")
+
+        // 7) Real lateral cut-in `(2.8, 6.5, vx=-3, vy=+4, vEgo=10)` -> HIT in [0.2, 1.2]s!
+        let t7 = V3MetalBEVOccupancySensor.computeCurvedArcTtcSec(x: 2.8, y: 6.5, vx: -3.0, vy: 4.0, halfW: 0.95, halfL: 2.0, vEgoMps: 10.0, yawEgoRadS: 0.0)
+        XCTAssertTrue(t7 >= 0.2 && t7 <= 1.2, "7) lateral_cutin_collision MUST hit in [0.2, 1.2]s (got \(t7))")
+    }
+
+    func testV32L5ContactMemoryZeroFalseTriggerAndVisionDWAIsolation() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let (dep, sem, hm, wh) = try makeOpenRoadFrame()
+
+        // 1) Standing-start launch bass/rev spike (`#1863` Catch #1: `spd=0, r2=0.55, ci=0.48, pin=0.13s < 0.35s`) -> ZERO FP!
+        var snap = V3BEV25cmSnapshot.empty
+        for i in 0..<4 {
+            snap = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.55, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033,
+                lxNorm: 0.0, crashImpact: 0.48, isStuckRev: false
+            )
+        }
+        XCTAssertFalse(snap.l5ContactLocked, "#1863 Catch #1: Standing-start audio spike (`pin < 0.35s`) must produce 0 L5 FP!")
+        XCTAssertEqual(snap.l5ContactCells, 0)
+
+        // 2) High-speed metal drawbridge thump (`E213`: `spd=0.30, flow=0.05, dv=0, ci=0.65`) -> ZERO FP!
+        for i in 0..<10 {
+            snap = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.30, flowMagMean: 0.05, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.70, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                lxNorm: 0.0, crashImpact: 0.65, isStuckRev: false
+            )
+        }
+        XCTAssertFalse(snap.l5ContactLocked, "High-speed drawbridge thump (`dv=0`) must produce 0 L5 FP!")
+        XCTAssertEqual(snap.l5ContactCells, 0)
+
+        // 3) Real bumper pin (`r2=0.55, spd=0.02, flow=0.002` for `>= 0.90s`) -> locks L5 magenta barrier, ZERO Vision DWA inflation!
+        for i in 0..<28 {
+            snap = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.02, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.55, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033,
+                lxNorm: 0.0, crashImpact: 0.0, isStuckRev: false
+            )
+        }
+        XCTAssertTrue(snap.l5ContactLocked, "Sustained bumper pin (`>= 0.85s`) MUST lock L5 contact memory!")
+        XCTAssertGreaterThan(snap.l5ContactCells, 10, "L5 bumper barrier must populate >10 magenta contact cells")
+        XCTAssertGreaterThanOrEqual(snap.bestFwdClearM, 5.25, "#1863 Catch #1: L5 contact memory MUST stay strictly outside Vision DWA (0 pre-impact inflation)!")
+        let magentaCells = sensor.currentGridFrame.compactCells48x48.filter { $0 >= 245 }.count
+        XCTAssertGreaterThan(magentaCells, 10, "Radar compact grid must encode magenta L5 bumper lock (`>= 245`)")
+        XCTAssertNotNil(V3MetalBEVOccupancySensor.renderRadarPNGData(frame: sensor.currentGridFrame, pixelSize: 240))
+    }
+
     func testMetalBEVSpeedBenchmarkUnder0p5ms() throws {
         let sensor = V3MetalBEVOccupancySensor()
         XCTAssertTrue(sensor.isMetalActive)
@@ -902,7 +1042,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         setSemRect(sem, cls: 3, x0: 115, x1: 142, y0: 72, y1: 98, logitHi: 5.0)
         setDetPeak(hm, wh, ci: 0, gx: 32, gy: 21, logit: 2.1, bw: 0.12, bh: 0.15)
 
-        // Warmup 8 frames (full BEV V3: P1 BGRA minimap + P2 Kalman + P3 Pitch/Log-Odds + Predictive DWA)
+        // Warmup 8 frames (full BEV V3.2: 48x48x8 3D Voxels + P1 BGRA minimap + P2 Curved-Arc Kalman + P3 Pitch/Log-Odds + L5 + PredDWA)
         for i in 0..<8 {
             _ = sensor.update(
                 depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
@@ -932,8 +1072,8 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         let mean = timesMs.reduce(0.0, +) / Double(timesMs.count)
         let kSorted = kernelMs.sorted()
         let kP50 = kSorted[kSorted.count / 2]
-        print(String(format: "[BENCH] BEV V3 Metal 25cm 48x48 (50f FP16, P1 Minimap + P2 Kalman/TTC + P3 Pitch/LogOdds + PredDWA): Wall P50=%.3fms (Mean=%.3fms, P95=%.3fms) | PureGPUKernel P50=%.3fms", p50, mean, p95, kP50))
-        XCTAssertLessThan(p50, 0.80, "BEV V3 Metal end-to-end Wall P50 latency MUST be < 0.80 ms on M4 GPU (got \(p50) ms)")
-        XCTAssertLessThan(kP50, 0.35, "BEV V3 Metal pure GPU kernel P50 MUST be < 0.35 ms on M4 GPU (got \(kP50) ms)")
+        print(String(format: "[BENCH] BEV V3.2 Metal 48x48x8 3D-Voxel (50f FP16, 72KB Voxels + P1 Minimap + P2 CurvedTTC + P3 Pitch + L5): Wall P50=%.3fms (Mean=%.3fms, P95=%.3fms) | PureGPUKernel P50=%.3fms", p50, mean, p95, kP50))
+        XCTAssertLessThan(p50, 0.80, "BEV V3.2 Metal end-to-end Wall P50 latency MUST be < 0.80 ms on M4 GPU (got \(p50) ms)")
+        XCTAssertLessThan(kP50, 0.35, "BEV V3.2 Metal pure GPU kernel P50 MUST be < 0.35 ms on M4 GPU (got \(kP50) ms)")
     }
 }

@@ -329,6 +329,15 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev25cm_p4DepthV2CoreMLDiscoveryPriorityAndFallback() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testP4DepthV2CoreMLDiscoveryPriorityAndFallback() }
     }
+    @Test func bev25cm_v32Local3DVoxelOverheadAndClosedShutter() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV32Local3DVoxelOverheadPassThroughAndClosedShutterBins1To4() }
+    }
+    @Test func bev25cm_v32CurvedArcTTC7PhysicsScenarios() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV32CurvedArcTTC7PhysicsScenariosAndCorroboratedAeb() }
+    }
+    @Test func bev25cm_v32L5ContactMemoryZeroFPAndVisionIsolation() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV32L5ContactMemoryZeroFalseTriggerAndVisionDWAIsolation() }
+    }
     @Test func bev25cm_metalSpeedBenchmarkUnder0p5ms() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }
     }
@@ -382,6 +391,9 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testP2Kalman2DVelocityTTCAccuracyAndPredictiveDWA", { try V3MetalBEVOccupancyTests().testP2Kalman2DVelocityTTCAccuracyAndPredictiveDWA() }),
         ("V3MetalBEVOccupancyTests.testP3DynamicPitchCompensationAndLogOddsBayesianCarving", { try V3MetalBEVOccupancyTests().testP3DynamicPitchCompensationAndLogOddsBayesianCarving() }),
         ("V3MetalBEVOccupancyTests.testP4DepthV2CoreMLDiscoveryPriorityAndFallback", { try V3MetalBEVOccupancyTests().testP4DepthV2CoreMLDiscoveryPriorityAndFallback() }),
+        ("V3MetalBEVOccupancyTests.testV32Local3DVoxelOverheadPassThroughAndClosedShutterBins1To4", { try V3MetalBEVOccupancyTests().testV32Local3DVoxelOverheadPassThroughAndClosedShutterBins1To4() }),
+        ("V3MetalBEVOccupancyTests.testV32CurvedArcTTC7PhysicsScenariosAndCorroboratedAeb", { try V3MetalBEVOccupancyTests().testV32CurvedArcTTC7PhysicsScenariosAndCorroboratedAeb() }),
+        ("V3MetalBEVOccupancyTests.testV32L5ContactMemoryZeroFalseTriggerAndVisionDWAIsolation", { try V3MetalBEVOccupancyTests().testV32L5ContactMemoryZeroFalseTriggerAndVisionDWAIsolation() }),
         ("V3MetalBEVOccupancyTests.testMetalBEVSpeedBenchmarkUnder0p5ms", { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

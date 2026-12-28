@@ -2703,7 +2703,7 @@ private struct V3BEV25cmMiniRadarCard: View {
         V3CardContainer(accent: .cyan.opacity(0.65)) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 5) {
-                    Text("🧭 BEV V3 25cm Metal 雷達 (48×48)")
+                    Text("🧭 BEV V3.2 3D-Voxel Metal (48×48×8)")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.cyan)
                     Text("SHADOW")
@@ -2713,6 +2713,15 @@ private struct V3BEV25cmMiniRadarCard: View {
                         .background(Color.purple.opacity(0.24))
                         .foregroundColor(.purple)
                         .cornerRadius(3)
+                    if bev.bev3dVoxelActive {
+                        Text("3D")
+                            .font(.system(size: 8, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.cyan.opacity(0.22))
+                            .foregroundColor(Color(red: 0.45, green: 0.88, blue: 1.0))
+                            .cornerRadius(3)
+                    }
                     if bev.minimapPriorActive {
                         Text("MAP")
                             .font(.system(size: 8, weight: .black, design: .monospaced))
@@ -2720,6 +2729,24 @@ private struct V3BEV25cmMiniRadarCard: View {
                             .padding(.vertical, 1)
                             .background(Color.indigo.opacity(0.32))
                             .foregroundColor(Color(red: 0.72, green: 0.74, blue: 1.0))
+                            .cornerRadius(3)
+                    }
+                    if bev.l5ContactLocked {
+                        Text("L5")
+                            .font(.system(size: 8, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.pink.opacity(0.28))
+                            .foregroundColor(Color(red: 1.0, green: 0.35, blue: 0.88))
+                            .cornerRadius(3)
+                    }
+                    if bev.corroboratedAebFlag {
+                        Text("AEB")
+                            .font(.system(size: 8, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.red.opacity(0.30))
+                            .foregroundColor(.red)
                             .cornerRadius(3)
                     }
                     Text(ttcLabel)
@@ -2790,6 +2817,14 @@ private struct V3BEV25cmMiniRadarCard: View {
                                 .foregroundColor(.orange)
                             Text("■路\(bev.roadCells)")
                                 .foregroundColor(.green)
+                            if bev.overheadCells > 0 {
+                                Text("■頂\(bev.overheadCells)")
+                                    .foregroundColor(Color(red: 0.35, green: 0.85, blue: 1.0))
+                            }
+                            if bev.l5ContactCells > 0 {
+                                Text("■碰\(bev.l5ContactCells)")
+                                    .foregroundColor(Color(red: 1.0, green: 0.35, blue: 0.88))
+                            }
                             if bev.minimapBldgCells > 0 {
                                 Text("■圖\(bev.minimapBldgCells)")
                                     .foregroundColor(Color(red: 0.65, green: 0.66, blue: 1.0))

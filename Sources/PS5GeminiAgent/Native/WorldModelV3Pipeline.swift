@@ -5593,13 +5593,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
         }
 
-        // 5b. BEV V3 Apple M4 Metal GPU 25cm Dual-Layer BEV Occupancy Grid + P1 Minimap + P2 Kalman/TTC + P3 Pitch/Log-Odds (STRICTLY SHADOW / ADVISORY ONLY!)
+        // 5b. BEV V3.2 Apple M4 Metal GPU 25cm 48x48x8 Local 3D Occupancy Voxels + Curved-Arc TTC + L5 Contact (STRICTLY SHADOW / ADVISORY ONLY!)
         let bev25cmSnap: V3BEV25cmSnapshot = {
             if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
                 return metalBEVSensor.currentGridFrame.snapshot
             }
-            let (prevR2N, prevL2N, depthVerNow): (Double, Double, String) = lock.withLock {
-                (Double(lastExecAct16[4]), Double(lastExecAct16[5]), loadedModelDepthVersionTag)
+            let (prevLxN, prevR2N, prevL2N, depthVerNow, activeTagNow): (Double, Double, Double, String, String) = lock.withLock {
+                (Double(lastExecAct16[0]), Double(lastExecAct16[4]), Double(lastExecAct16[5]), loadedModelDepthVersionTag, liveVitalityActiveTag)
             }
             let gpsTarget = abs(s1.minimapNavSteer) > 0.05
                 ? s1.minimapNavSteer
@@ -5631,7 +5631,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 hasMinimapWaterHint: hasWaterGeoNow,
                 destInMinimap: s1.route.destInMinimap,
                 destDistNorm: s1.route.destDistNorm,
-                destBearing: s1.route.destBearing
+                destBearing: s1.route.destBearing,
+                lxNorm: prevLxN,
+                crashImpact: audioSnapshot.crashImpact,
+                isStuckRev: activeTagNow == "ego_stuck_rev"
             )
             if previewRelay.hasBEVSubscriber {
                 let shouldPub: Bool = lock.withLock {
@@ -5973,8 +5976,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
                 return metalBEVSensor.currentGridFrame.snapshot
             }
-            let (dtShadow, depthVerNow): (Double, String) = lock.withLock {
-                (lastPredictTs > 0 ? max(0.004, min(0.25, nowTs - lastPredictTs)) : 0.033, loadedModelDepthVersionTag)
+            let (dtShadow, depthVerNow, shLx, shR2, shL2): (Double, String, Double, Double, Double) = lock.withLock {
+                (lastPredictTs > 0 ? max(0.004, min(0.25, nowTs - lastPredictTs)) : 0.033,
+                 loadedModelDepthVersionTag,
+                 Double(lastExecAct16[0]), Double(lastExecAct16[4]), Double(lastExecAct16[5]))
             }
             let gpsTarget = abs(s1.minimapNavSteer) > 0.05
                 ? s1.minimapNavSteer
@@ -5992,8 +5997,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 flowMagMean: s0.flowMagMean,
                 flowYawRate: s0.flowYawRate,
                 flowDiv: s0.flowDiv,
-                r2Norm: 0.0,
-                l2Norm: 0.0,
+                r2Norm: shR2,
+                l2Norm: shL2,
                 gpsTarget: gpsTarget,
                 dtSec: dtShadow,
                 nowTs: nowTs,
@@ -6006,7 +6011,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 hasMinimapWaterHint: shadowWaterGeo,
                 destInMinimap: s1.route.destInMinimap,
                 destDistNorm: s1.route.destDistNorm,
-                destBearing: s1.route.destBearing
+                destBearing: s1.route.destBearing,
+                lxNorm: shLx,
+                crashImpact: audioSnapshot.crashImpact,
+                isStuckRev: false
             )
             if previewRelay.hasBEVSubscriber {
                 let shouldPub: Bool = lock.withLock {
