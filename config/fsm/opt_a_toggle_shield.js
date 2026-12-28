@@ -433,9 +433,32 @@
     let zeroPedalPillarFreezeSec = 0;
     globalThis.__CLOSE_BAY_SINCE_SEC__ = sinceCloseBaySec;
     // Pit Stop 107 (#926 v106-pit107 F1 Control Dynamics): Per-slice 2nd-order steering damper + bin hysteresis!
+    // v204 (#1891 SELL #7 steering-wobble cure): Persist unified forward steering slew state + crash_cut_brake
+    // 0.45s direction-lock across 12s slices (cleanly reset on non-dark on_foot/loading/cutscene — non-zombie!).
     const steerDynState = (C && typeof C.createSteeringDynamicsState === "function")
       ? C.createSteeringDynamicsState()
       : null;
+    if (
+      !c.preserveHighCenteredState ||
+      !globalThis.__FSM_UNIFIED_STEER_SLEW__ ||
+      typeof globalThis.__FSM_UNIFIED_STEER_SLEW__ !== "object"
+    ) {
+      globalThis.__FSM_UNIFIED_STEER_SLEW__ = {
+        initialized: false,
+        lx: 0.0,
+        holdSign: 0,
+        holdSec: 0.0,
+        crashCutLockSec: 0.0,
+        crashCutLockedSign: 0,
+      };
+    }
+    const unifiedSlew = globalThis.__FSM_UNIFIED_STEER_SLEW__;
+    if (steerDynState && unifiedSlew.initialized && Number.isFinite(Number(unifiedSlew.lx))) {
+      steerDynState.initialized = true;
+      steerDynState.prevOutLx = Number(unifiedSlew.lx);
+      steerDynState.prevTargetLx = Number(unifiedSlew.lx);
+      steerDynState.lpTarget = Number(unifiedSlew.lx);
+    }
     // Pit Stop 152 (#1087 v130-pit152 Open-Road Straight Speed Boost): Per-slice slew-limited straight throttle state!
     const straightBoostState = (C && typeof C.createStraightSpeedBoostState === "function")
       ? C.createStraightSpeedBoostState()
@@ -853,6 +876,7 @@
     let flippedOcrArmedRoll = false;
     let prevCmdR2Flip = 0;
     let prevCmdL2Flip = 0;
+    let prevWasCorridorSlew = false;
     function detectFlippedCarOcr(oFlip) {
       if (!oFlip || typeof oFlip !== "object") return false;
       const parts = [];
@@ -2701,12 +2725,54 @@
       let shadowTag = null;
       let emergencyShieldActive = false;
 
+      // v204 (#1891): Non-zombie reset of unified forward steering slew + crash-cut direction lock on non-driving scenes
+      if (obs.s1 === "loading" || obs.s1 === "cutscene" || (obs.s1 === "on_foot" && !causalVehicleLatched && !everInVehicle)) {
+        unifiedSlew.initialized = false;
+        unifiedSlew.lx = 0.0;
+        unifiedSlew.holdSign = 0;
+        unifiedSlew.holdSec = 0.0;
+        unifiedSlew.crashCutLockSec = 0.0;
+        unifiedSlew.crashCutLockedSign = 0;
+      } else if (unifiedSlew.crashCutLockSec > 0) {
+        unifiedSlew.crashCutLockSec = Math.max(0, Number(unifiedSlew.crashCutLockSec) - dt);
+        if (unifiedSlew.crashCutLockSec <= 0) unifiedSlew.crashCutLockedSign = 0;
+      }
+
       // Rule A: crashCutBrake
-      if (rawDiff > 35.0) {
+      // v204 Cure #1 (#1891 SELL #7 c08 t=4.0s/4.9s/7.0s):
+      // 1) NEVER interrupt active reverse/pullout/bay-realign/roll-rock escapes with 1-frame opposite-sign crash_cut_brake!
+      // 2) Lock `crashCutLockedSign` for `>= 0.45s` with `0.08` uR/uL hysteresis deadband so `crash_cut_brake` and
+      //    `corridor_sf_drive` NEVER ping-pong `+0.65 <-> -0.65` at 10 Hz!
+      const crashCutBlockedByActiveEscape = Boolean(
+        egoUnstuckLeftSec > 0 ||
+        unstuckPulloutLeftSec > 0 ||
+        unstuckLeftSec > 0 ||
+        courtyardBayRealignLeftSec > 0 ||
+        courtyardBayPullInLeftSec > 0 ||
+        closeBayOffsetPhase1LeftSec > 0 ||
+        closeBayOffsetPhase2LeftSec > 0 ||
+        flippedRollPhase1LeftSec > 0 ||
+        flippedRollPhase2LeftSec > 0 ||
+        flippedRollPostCheckSec > 0
+      );
+      if (rawDiff > 35.0 && !crashCutBlockedByActiveEscape) {
         if (toggles.crashCutBrake) {
           act.l2 = 0.88;
           act.r2 = 0;
-          act.lx = uR > uL ? 0.65 : -0.65;
+          let ccSign = Number(unifiedSlew.crashCutLockedSign) || 0;
+          const strongOppOpening = Boolean(ccSign !== 0 && ((uR - uL) * ccSign) <= -0.30);
+          if (ccSign === 0 || Number(unifiedSlew.crashCutLockSec) <= 0 || strongOppOpening) {
+            if (Math.abs(uR - uL) >= 0.08) {
+              ccSign = uR > uL ? 1 : -1;
+            } else if (unifiedSlew.initialized && Math.abs(Number(unifiedSlew.lx) || 0) >= 0.15) {
+              ccSign = Number(unifiedSlew.lx) >= 0 ? 1 : -1;
+            } else {
+              ccSign = uR > uL ? 1 : -1;
+            }
+          }
+          unifiedSlew.crashCutLockedSign = ccSign;
+          unifiedSlew.crashCutLockSec = 0.45;
+          act.lx = ccSign * 0.65;
           activeTag = makeTag("crash_cut_brake", toggles, true);
           emergencyShieldActive = true;
         } else if (!shadowTag) {
@@ -2800,22 +2866,55 @@
         hoodBlockedPinSec = 0;
         fastCrashStuckSec = 0;
         audioBurnoutStuckSec = 0;
-        if (steerDynState && typeof C.resetSteeringDynamics === "function") {
-          C.resetSteeringDynamics(steerDynState);
+        // v204 Cure #3 (#1891 SELL #7 c08 t=5.7s `-0.84 -> 0` mid-turn snap!):
+        // When aligning camera (`rx`) while genuinely moving forward (`egoSpeed >= 0.12` or `motion >= 2.2`)
+        // away from waterfront cliffs, preserve the smoothed driving steering `lx` using K6-clean `stage: "on_foot"`
+        // (the unique K6 stage permitting both `lx` and `rx` in `[-0.45, +0.45]` -> 0 K6 masks, NO mid-turn `lx->0` snap!).
+        // Stationary camera pre-align (`egoSpeed < 0.12` & `motion < 2.2`, e.g. Pit Stop 204) keeps fast `qte_lockpick` `lx = 0`!
+        const movingDuringCamAlign = Boolean(
+          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.12) ||
+          (!egoInfo.hasEgoField && motion >= 2.2)
+        );
+        const nearWaterCamAlign = Boolean(
+          obs.minimapGeo && typeof obs.minimapGeo === "object" &&
+          (Number(obs.minimapGeo.waterAhead) || 0) >= 0.30
+        );
+        const curSlewLxCam = unifiedSlew.initialized ? clamp(Number(unifiedSlew.lx) || 0, -0.85, 0.85) : 0.0;
+        const alignLx = (movingDuringCamAlign && !nearWaterCamAlign && Math.abs(curSlewLxCam) >= 0.05)
+          ? Number(curSlewLxCam.toFixed(4))
+          : 0;
+        const alignStage = alignLx !== 0 ? "on_foot" : "qte_lockpick";
+        const alignRxSafe = alignLx !== 0
+          ? Number(clamp(alignRx, -0.45, 0.45).toFixed(3))
+          : alignRx;
+        if (alignLx === 0) {
+          if (steerDynState && typeof C.resetSteeringDynamics === "function") {
+            C.resetSteeringDynamics(steerDynState);
+          }
+          unifiedSlew.lx = 0.0;
+        } else {
+          unifiedSlew.initialized = true;
+          unifiedSlew.lx = alignLx;
+          if (steerDynState) {
+            steerDynState.initialized = true;
+            steerDynState.prevOutLx = alignLx;
+            steerDynState.prevTargetLx = alignLx;
+            steerDynState.lpTarget = alignLx;
+          }
         }
         if (straightBoostState && typeof C.resetStraightSpeedBoostState === "function") {
           C.resetStraightSpeedBoostState(straightBoostState);
         }
         interventions++;
         yield {
-          lx: 0,
+          lx: alignLx,
           ly: 0,
-          rx: alignRx,
+          rx: alignRxSafe,
           ry: 0,
           r2: 0,
           l2: 0,
           buttons: [],
-          stage: "qte_lockpick",
+          stage: alignStage,
           tag: makeTag("camera_align_to_car_nose", toggles, true),
         };
         elapsed += dt;
@@ -4548,6 +4647,9 @@
             obsForCorridor, uL, uC, uR, corridorParamsWithDyn, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
           );
           Object.assign(act, cAct);
+          if (forceCorridorSF && !prevWasCorridorSlew && steerDynState && typeof C.resetSteeringDynamics === "function") {
+            C.resetSteeringDynamics(steerDynState);
+          }
           if (steerDynState && typeof C.applySteeringDynamics === "function") {
             const r9Sharp = Array.isArray(obsForCorridor.corridorRoad9) && obsForCorridor.corridorRoad9.length === 9 ? obsForCorridor.corridorRoad9 : null;
             let maxR9Sharp = 1.0;
@@ -7289,7 +7391,10 @@
             activeTag.indexOf("proactive_depth_avoid") < 0 &&
             activeTag.indexOf("gps_uturn_turn") < 0 &&
             activeTag.indexOf("guardrail_escape_detour") < 0 &&
-            activeTag.indexOf("anti_carjack_getaway") < 0
+            activeTag.indexOf("anti_carjack_getaway") < 0 &&
+            activeTag.indexOf("cruise_floor") < 0 &&
+            activeTag.indexOf("drop_phantom_l2") < 0 &&
+            activeTag.indexOf("crash_cut_brake") < 0
           ) {
             C.resetSteeringDynamics(steerDynState);
           }
@@ -7418,6 +7523,117 @@
         act.tag = shadowTag;
       } else {
         act.tag = makeTag("neural_passthrough", toggles, false);
+      }
+
+      // v204 Cure #2 (#1891 SELL #7 steering-wobble cure):
+      // Unified dt-scaled forward-driving steering slew-rate limiter across ALL forward driving modes
+      // (`neural_passthrough`, `corridor_sf_drive`, `cruise_floor`, `drop_phantom_l2`, `final_garage_homing`,
+      // `proactive_depth_avoid`, `crash_cut_brake`, `ego_unstuck_pullout`, `gps_uturn_turn`), eliminating
+      // single-frame mode-handoff snaps (`|Δlx| >= 0.45`) and corridor/neural micro-flip chatter!
+      // Preserves exact verbatim `mlAct` on `allDrivingOff` / shadow ablation AND exact lock on stationary reverses/roll-rock!
+      if (inDrivingContext && !allDrivingOff && act.stage === "driving") {
+        const curTagSlew = String(act.tag || "");
+        const isReverseOrRollExactTag = Boolean(
+          curTagSlew.indexOf("ego_stuck_rev") >= 0 ||
+          curTagSlew.indexOf("ego_unstuck_pullout") >= 0 ||
+          curTagSlew.indexOf("guardrail_escape_detour") >= 0 ||
+          curTagSlew.indexOf("bumper_unstuck") >= 0 ||
+          curTagSlew.indexOf("courtyard_bay_realign") >= 0 ||
+          curTagSlew.indexOf("courtyard_bay_offset_realign") >= 0 ||
+          curTagSlew.indexOf("flipped_car_roll_rock") >= 0 ||
+          curTagSlew.indexOf("gps_uturn_rev") >= 0 ||
+          curTagSlew.indexOf("upper_hood_brake") >= 0 ||
+          curTagSlew.indexOf("upper_hood_pullout") >= 0 ||
+          curTagSlew.indexOf("upper_hood_reverse") >= 0 ||
+          curTagSlew.indexOf("highspeed_steer") >= 0 ||
+          curTagSlew.indexOf("quay_water_cliff_brake_rev") >= 0 ||
+          curTagSlew.indexOf("anti_carjack_rev") >= 0 ||
+          (curTagSlew.indexOf("crash_cut_brake") >= 0 && Math.abs(uR - uL) >= 0.35) ||
+          (forceCorridorSF && curTagSlew.indexOf("corridor_sf_drive") >= 0 && !prevWasCorridorSlew)
+        );
+        const isEmergencyForwardSlewTag = Boolean(
+          emergencyShieldActive ||
+          curTagSlew.indexOf("crash_cut_brake") >= 0 ||
+          curTagSlew.indexOf("proactive_depth_avoid") >= 0 ||
+          curTagSlew.indexOf("gps_uturn_turn") >= 0
+        );
+        const targetLxSlew = clamp(Number(act.lx) || 0, -1.0, 1.0);
+        if (!unifiedSlew.initialized || isReverseOrRollExactTag) {
+          unifiedSlew.initialized = true;
+          unifiedSlew.lx = targetLxSlew;
+          const initSgn = targetLxSlew >= 0.12 ? 1 : (targetLxSlew <= -0.12 ? -1 : 0);
+          if (initSgn !== 0) {
+            unifiedSlew.holdSign = initSgn;
+            unifiedSlew.holdSec = 0.25;
+          }
+          if (steerDynState && curTagSlew.indexOf("ego_unstuck_pullout") >= 0) {
+            steerDynState.initialized = true;
+            steerDynState.prevOutLx = targetLxSlew;
+            steerDynState.prevTargetLx = targetLxSlew;
+            steerDynState.lpTarget = targetLxSlew;
+          }
+        } else {
+          let desiredLxSlew = targetLxSlew;
+          // Gentle anti-chatter sign-flip deadband on non-emergency, non-homing, non-sharp-corner cruise:
+          // ignore tiny opposite-sign jitter (`|target| < 0.24`) while recent direction hold (`<= 0.45s`) is active!
+          const sharpCornerNowSlew = Boolean(
+            (Number(obs.minimapGpsConf) || 0) >= 0.55 &&
+            ((Number(obs.minimapTurnAhead) || 0) >= 0.65 || Math.abs(Number(obs.minimapNearSteer) || 0) >= 0.45)
+          );
+          const isGentleCruiseTag = Boolean(
+            !isEmergencyForwardSlewTag &&
+            curTagSlew.indexOf("final_garage_homing") < 0
+          );
+          if (unifiedSlew.holdSec > 0) {
+            unifiedSlew.holdSec = Math.max(0, Number(unifiedSlew.holdSec) - dt);
+          }
+          if (
+            isGentleCruiseTag &&
+            unifiedSlew.holdSign !== 0 &&
+            unifiedSlew.holdSec > 0 &&
+            (desiredLxSlew * unifiedSlew.holdSign) < 0 &&
+            Math.abs(desiredLxSlew) < 0.28
+          ) {
+            desiredLxSlew = 0.0;
+          }
+          const isHomingSlewTag = curTagSlew.indexOf("final_garage_homing") >= 0;
+          const effDtSlew = clamp(dt, 0.005, 0.20);
+          const maxRateSlew = isEmergencyForwardSlewTag ? 5.5 : ((isHomingSlewTag || sharpCornerNowSlew) ? 4.5 : 3.2);
+          const maxStepSlew = maxRateSlew * effDtSlew;
+          const prevLxSlew = Number(unifiedSlew.lx) || 0.0;
+          // Always allow high-speed safety cap (`egoSpeed > 0.35`) to reduce `|lx|` immediately toward 0!
+          const highSpeedSafetyClampDown = Boolean(
+            egoInfo.hasEgoField &&
+            egoInfo.egoSpeed > 0.35 &&
+            (desiredLxSlew * prevLxSlew) >= 0 &&
+            Math.abs(desiredLxSlew) < Math.abs(prevLxSlew)
+          );
+          const nextLxSlew = highSpeedSafetyClampDown
+            ? Number(desiredLxSlew.toFixed(4))
+            : Number(clamp(prevLxSlew + clamp(desiredLxSlew - prevLxSlew, -maxStepSlew, maxStepSlew), -1.0, 1.0).toFixed(4));
+          act.lx = nextLxSlew;
+          unifiedSlew.lx = nextLxSlew;
+          const outSgn = nextLxSlew >= 0.12 ? 1 : (nextLxSlew <= -0.12 ? -1 : 0);
+          if (outSgn !== 0) {
+            unifiedSlew.holdSign = outSgn;
+            unifiedSlew.holdSec = 0.45;
+          }
+          // Keep `steerDynState.prevOutLx` synchronized across `neural_passthrough` / `cruise_floor` / `crash_cut_brake`
+          // so handing back to `corridor_sf_drive` NEVER starts from a stale or zeroed damper!
+          if (steerDynState && curTagSlew.indexOf("corridor_sf_drive") < 0 && curTagSlew.indexOf("final_garage_homing") < 0) {
+            steerDynState.initialized = true;
+            steerDynState.prevOutLx = nextLxSlew;
+            steerDynState.prevTargetLx = nextLxSlew;
+            steerDynState.lpTarget = nextLxSlew;
+          }
+        }
+        prevWasCorridorSlew = curTagSlew.indexOf("corridor_sf_drive") >= 0;
+      } else if (!inDrivingContext) {
+        prevWasCorridorSlew = false;
+        unifiedSlew.initialized = false;
+        unifiedSlew.lx = 0.0;
+        unifiedSlew.holdSign = 0;
+        unifiedSlew.holdSec = 0.0;
       }
 
       if (activeTag && activeTag.indexOf("ego_unstuck_pullout") >= 0 && Math.abs(Number(act.lx)) >= 0.25) {

@@ -1201,14 +1201,25 @@
       }
     }
 
-    // Pit Stop 107 (#926 v106-pit107 F1 Control Dynamics — Bin-Selection Hysteresis):
-    // Eliminate hard argmax bin-hopping jitter (`1.52` L<->R oscillations/sec!) by giving a gentle `+6%`
-    // score bonus to `prevBestIdx` whenever it remains safe (`scores[prevBestIdx] > 0.0`).
+    // Pit Stop 107 (#926 v106-pit107 F1 Control Dynamics — Bin-Selection Hysteresis)
+    // + v204 Cure #2 (#1891 SELL #7 corridor anti-flip smoothing):
+    // Eliminate hard argmax bin-hopping jitter by giving a `+10%` score bonus to `prevBestIdx` whenever it
+    // remains safe (`scores[prevBestIdx] > 0.0`), plus a `+3.5%` same-side tie-break bonus so `0.01` score
+    // jitter across symmetric left/right bins NEVER flips steering sign!
     const dynStateC = (params && params._steerDynState && typeof params._steerDynState === "object")
       ? params._steerDynState
       : null;
     if (dynStateC && Number.isInteger(dynStateC.prevBestIdx) && dynStateC.prevBestIdx >= 0 && dynStateC.prevBestIdx < 9 && scores[dynStateC.prevBestIdx] > 0.0) {
-      scores[dynStateC.prevBestIdx] *= 1.06;
+      scores[dynStateC.prevBestIdx] *= 1.10;
+      const prevBinSide = dynStateC.prevBestIdx < 4 ? -1 : (dynStateC.prevBestIdx > 4 ? 1 : 0);
+      if (prevBinSide !== 0) {
+        for (let si = 0; si < 9; si++) {
+          const curBinSide = si < 4 ? -1 : (si > 4 ? 1 : 0);
+          if (curBinSide === prevBinSide && si !== dynStateC.prevBestIdx && scores[si] > 0.0) {
+            scores[si] *= 1.035;
+          }
+        }
+      }
       bestScore = -1.0;
       for (let i = 0; i < 9; i++) {
         if (scores[i] > bestScore) {

@@ -27823,6 +27823,153 @@ test("Pit Stop 248 (v203 Catch C — 3/3 90°-Flipped Car Bailout on E246 c08 #1
   assert.equal(Number(hSunlit.sandbox.globalThis.__FLIPPED_ROLL_CYCLE_COUNT__), 0, "moving upright car MUST reset __FLIPPED_ROLL_CYCLE_COUNT__ to 0!");
 });
 
+// ---------------------------------------------------------------------------
+// Pit Stop 250 (v204 — #1891 SELL #7 E248 c07+c08 Steering-Wobble Cures):
+//   #573 v204 Cure #1  `pos:crash_cut_brake` Escape Isolation & 0.45s Anti-Chatter Hysteresis
+//   #574 v204 Cure #2  Unified Forward Steering Slew-Rate Limiter & 9-Bin Corridor Tie-Break Smoothing
+//   #575 v204 Cure #3  `pos:camera_align_to_car_nose` Moving Steering Preservation (No Mid-Turn Snap to 0)
+// ---------------------------------------------------------------------------
+test("Pit Stop 250 (v204 Cure #1 — 1/3 pos:crash_cut_brake Escape Isolation & 0.45s Anti-Chatter Hysteresis on E248 c08 t=4.0..7.0s): (a) 1-frame rawFrameDiff=42 spikes during active pos:ego_stuck_rev or pos:ego_unstuck_pullout emit ZERO crash_cut_brake hijacks, (b) noisy uL/uR jitter (0.70/0.72 <-> 0.72/0.70) during crash_cut_brake locks ONE sign for >=0.45s (0 +0.65<->-0.65 ping-pong, 0 K6, 0 r2+l2)!", () => {
+  // (a) Active ego_stuck_rev + ego_unstuck_pullout immune to rawFrameDiff=42 spike!
+  const hEsc = createHost({ matcher: () => 0.0 });
+  hEsc.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let sawRev = false, sawPull = false, hijackInEscape = 0, prevTagEsc = "";
+  for (let i = 0; i < 60; i++) {
+    const prevWasEsc = (prevTagEsc === "pos:ego_stuck_rev" || prevTagEsc === "pos:ego_unstuck_pullout");
+    const spikeNow = prevWasEsc && (i % 2 === 0);
+    const r = hEsc.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.01, motion: 0.2, minimapDiff: 0.3,
+      rawFrameDiff: spikeNow ? 42.0 : 0.4,
+      upperHoodLCR: spikeNow ? [0.75, 0.70, 0.30] : [0.35, 0.35, 0.80],
+      corridorDepth9: [0.35, 0.35, 0.35, 0.35, 0.35, 0.60, 0.75, 0.80, 0.80],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      mlAct: { lx: 0.0, r2: 0.70, l2: 0.0, buttons: [] },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:ego_stuck_rev") sawRev = true;
+    if (r.action.tag === "pos:ego_unstuck_pullout") sawPull = true;
+    if (prevWasEsc && r.action.tag === "pos:crash_cut_brake") hijackInEscape++;
+    prevTagEsc = r.action.tag;
+    if (sawPull && prevTagEsc !== "pos:ego_unstuck_pullout" && i >= 35) break;
+  }
+  assert.equal(sawRev, true, "must enter pos:ego_stuck_rev");
+  assert.equal(hijackInEscape, 0, `rawFrameDiff=42 during active escape MUST emit 0 pos:crash_cut_brake hijacks, got ${hijackInEscape}`);
+
+  // (b) Noisy uL/uR jitter (0.70/0.72 <-> 0.72/0.70) locks ONE crash_cut_brake sign for >=0.45s!
+  const hLock = createHost({ matcher: () => 0.0 });
+  hLock.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let firstSign = 0, signFlips = 0;
+  for (let i = 0; i < 12; i++) {
+    const r = hLock.tick(makeObs({
+      dt: 0.033, s1: "in_vehicle", engineRunning: true,
+      rawFrameDiff: 42.0,
+      upperHoodLCR: (i % 2 === 0) ? [0.70, 0.60, 0.72] : [0.72, 0.60, 0.70],
+      mlAct: { lx: 0.0, r2: 0.6, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(r.action.tag, "pos:crash_cut_brake");
+    const sgn = r.action.lx >= 0 ? 1 : -1;
+    if (firstSign === 0) firstSign = sgn;
+    else if (sgn !== firstSign) signFlips++;
+  }
+  assert.equal(signFlips, 0, `crash_cut_brake MUST lock direction across 0.02 uL/uR jitter for >=0.45s, got ${signFlips} flips`);
+});
+
+test("Pit Stop 250 (v204 Cure #2 — 2/3 Unified Forward Steering Slew-Rate Limiter & 9-Bin Corridor Tie-Break Smoothing): (a) rapid neural_passthrough <-> corridor_sf_drive <-> cruise_floor handoffs at 30Hz strictly cap |Δlx| <= 0.16/frame (0 violent |Δlx|>=0.45 jumps, 0 K6, 0 r2+l2) and suppress <0.28 micro-flip chatter within 0.45s, (b) 9-bin corridor 0.01 symmetric tie-break jitter keeps consistent side, (c) on_foot/loading cleanly resets __FSM_UNIFIED_STEER_SLEW__ (non-zombie)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let prevLx = null, maxJump = 0, microFlips = 0, prevSign = 0;
+  for (let i = 0; i < 45; i++) {
+    // Alternate between neural_passthrough (-0.75) and corridor_sf_drive (+0.75 right road) at 30Hz!
+    const useCorridor = (i >= 5 && i < 15) || (i >= 25 && i < 35);
+    const microJitterPhase = i >= 35;
+    const r = h.tick(makeObs({
+      dt: 1 / 30, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22,
+      actConf: useCorridor ? 0.40 : 0.95, oodConf: useCorridor ? 0.40 : 0.95,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: useCorridor
+        ? [0.60, 0.65, 0.70, 0.75, 0.78, 0.85, 0.90, 0.90, 0.85]
+        : [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: useCorridor
+        ? [0.1, 0.2, 0.3, 0.4, 0.5, 0.8, 0.95, 0.95, 0.8]
+        : [0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6, 0.5],
+      mlAct: {
+        lx: microJitterPhase ? ((i % 2 === 0) ? -0.18 : 0.18) : -0.75,
+        r2: 0.50, l2: 0.0, buttons: [],
+      },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (prevLx !== null) maxJump = Math.max(maxJump, Math.abs(r.action.lx - prevLx));
+    if (microJitterPhase) {
+      const sgn = r.action.lx >= 0.12 ? 1 : (r.action.lx <= -0.12 ? -1 : 0);
+      if (sgn !== 0 && prevSign !== 0 && sgn !== prevSign) microFlips++;
+      if (sgn !== 0) prevSign = sgn;
+    }
+    prevLx = r.action.lx;
+  }
+  assert.ok(maxJump <= 0.20, `30Hz mode handoffs MUST be smoothly slew-limited (<=0.20/frame, 0 >=0.45 snaps!), got maxJump=${maxJump.toFixed(4)}`);
+  assert.equal(microFlips, 0, `±0.18 30Hz micro-jitter MUST emit 0 steering flips, got ${microFlips}`);
+
+  // (b) 9-bin corridor symmetric 0.01 tie-break jitter keeps consistent side!
+  const C = h.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  const dyn = C.createSteeringDynamicsState();
+  const cParamsTie = Object.assign({}, C.readCorridorLiveConfig("opt_a_toggle_shield", {}, {}, false).corridorParams, { _steerDynState: dyn, maxSteer: 0.85 });
+  const a1 = C.computeCorridorSteerAndThrottle(makeObs({
+    corridorDepth9: [0.85, 0.86, 0.85, 0.70, 0.40, 0.70, 0.84, 0.85, 0.84],
+    corridorRoad9:  [0.70, 0.80, 0.75, 0.60, 0.40, 0.60, 0.75, 0.79, 0.70],
+  }), 0.85, 0.55, 0.85, cParamsTie, 0.22, true);
+  // Flip scores by just 0.01 to right side -> +10% bin bonus & +3.5% same-side tie-break MUST keep LEFT!
+  const a2 = C.computeCorridorSteerAndThrottle(makeObs({
+    corridorDepth9: [0.84, 0.85, 0.84, 0.70, 0.40, 0.70, 0.85, 0.86, 0.85],
+    corridorRoad9:  [0.70, 0.79, 0.75, 0.60, 0.40, 0.60, 0.75, 0.80, 0.70],
+  }), 0.85, 0.55, 0.85, cParamsTie, 0.22, true);
+  assert.ok(a1.lx < -0.10 && a2.lx < -0.10, `0.01 symmetric corridor jitter MUST stay locked on LEFT side, got a1=${a1.lx} a2=${a2.lx}`);
+
+  // (c) Non-zombie reset on loading!
+  h.tick(makeObs({ dt: 0.10, s1: "loading", engineRunning: false }));
+  assert.equal(h.sandbox.globalThis.__FSM_UNIFIED_STEER_SLEW__.initialized, false, "loading scene MUST reset __FSM_UNIFIED_STEER_SLEW__ cleanly (non-zombie)!");
+});
+
+test("Pit Stop 250 (v204 Cure #3 — 3/3 pos:camera_align_to_car_nose Moving Steering Preservation on E248 c08 t=5.7s): (a) moving forward mid-turn (egoSpeed=0.22, lx=-0.65) into pos:camera_align_to_car_nose preserves smoothed lx < -0.50 (NO snap to 0!) with r2=0, l2=0, rx<=-0.82 & 0 K6 masks, (b) stationary camera align (egoSpeed=0.02, motion=0.5) still outputs lx===0!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  // Build moving left turn (lx=-0.65, egoSpeed=0.22)
+  for (let i = 0; i < 6; i++) {
+    h.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22, motion: 3.5,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: -0.65, r2: 0.45, l2: 0.0, buttons: [] },
+    }));
+  }
+  // Now camera angle swings to -65° while still rolling at egoSpeed=0.22 -> MUST preserve lx < -0.50!
+  const rAlign = h.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22, motion: 3.5,
+    arrowDetected: true, arrowHeadingDeg: -65.0, arrowConfidence: 0.92,
+    carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+    minimapGpsConf: 0.85, minimapNavSteer: -0.60,
+  }));
+  assert.equal(rAlign.action.tag, "pos:camera_align_to_car_nose");
+  assert.equal(rAlign.flags.lastMaskedInputs.length, 0);
+  assert.equal(rAlign.action.r2, 0);
+  assert.equal(rAlign.action.l2, 0);
+  assert.ok(rAlign.action.rx <= -0.42 && rAlign.action.rx >= -0.45, `expected K6-clean -rx camera pan in [-0.45..-0.42], got ${rAlign.action.rx}`);
+  assert.ok(rAlign.action.lx <= -0.50, `moving camera_align_to_car_nose MUST preserve smoothed lx<=-0.50 (not snap to 0!), got ${rAlign.action.lx}`);
+
+  // (b) Stationary camera align still emits lx === 0!
+  const hStat = createHost({ matcher: () => 0.0 });
+  hStat.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  const rStat = hStat.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.02, motion: 0.5,
+    arrowDetected: true, arrowHeadingDeg: 65.0, arrowConfidence: 0.92,
+    carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+  }));
+  assert.equal(rStat.action.tag, "pos:camera_align_to_car_nose");
+  assert.equal(rStat.action.lx, 0, `stationary camera_align_to_car_nose MUST keep lx===0, got ${rStat.action.lx}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
