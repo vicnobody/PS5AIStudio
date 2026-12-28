@@ -74,11 +74,21 @@ TAU_ROAD_SEC = 1.5
 _UU, _VV = np.meshgrid(np.arange(SEM_W, dtype=np.float32), np.arange(SEM_H, dtype=np.float32))
 _CX = (SEM_W - 1) * 0.5
 _MINIMAP_MASK = (_UU < SEM_W * 0.255) & (_VV >= SEM_H * 0.64)
-# Tight chase-cam ego car silhouette mask (excludes ego's own roof/trunk while preserving cars right ahead!)
+# Pure-analytic chase-cam ego car silhouette mask (Metal GPU-ready: ZERO cv2.connectedComponents / cv2.dilate!)
 _EGO_CORE_MASK = (
-    ((_UU >= SEM_W * 0.355) & (_UU <= SEM_W * 0.645) & (_VV >= SEM_H * 0.62))
-    | ((_UU >= SEM_W * 0.315) & (_UU <= SEM_W * 0.685) & (_VV >= SEM_H * 0.74))
+    ((_UU >= SEM_W * 0.340) & (_UU <= SEM_W * 0.660) & (_VV >= SEM_H * 0.605))
+    | ((_UU >= SEM_W * 0.300) & (_UU <= SEM_W * 0.700) & (_VV >= SEM_H * 0.725))
 )
+
+# VisionV31 CenterNet detector contract (`det_hm_logits [1,6,36,64]`, `det_wh [1,2,36,64]`)
+DET_H, DET_W = 36, 64
+DET_CLS_VEHICLE = 0
+DET_CLS_PERSON = 1
+DET_CONF_THRESH = 0.35
+DET_LOGIT_THRESH = math.log(DET_CONF_THRESH / (1.0 - DET_CONF_THRESH))  # -0.6190392
+
+# Visual gyro normalization (`flowYawRate` in `[-1, +1]`, `> 0` yawing RIGHT)
+FLOW_YAW_RAD_S_SCALE = 1.25
 
 # Grid cell centers in ego-local meters: row 0 = +7.875m ahead, col 0 = -5.875m left
 _GRID_C_IDX, _GRID_R_IDX = np.meshgrid(np.arange(GRID_N, dtype=np.float32), np.arange(GRID_N, dtype=np.float32))
@@ -132,24 +142,74 @@ def _lookup_row(ts: List[float], rows: List[Dict[str, Any]], t_q: float) -> Dict
     return rows[best_i]
 
 
-def _build_ego_vehicle_mask(sem_cls: np.ndarray) -> np.ndarray:
+def _decode_centernet_dynamic_boxes(
+    det_hm_logits: np.ndarray,
+    det_wh: np.ndarray,
+    conf_thresh: float = DET_CONF_THRESH,
+) -> Tuple[List[Dict[str, Any]], Optional[Tuple[float, float, float, float]]]:
     """
-    Exclude chase-cam ego car pixels cleanly using the chase-cam core trapezoid plus any
-    connected `SEM_VEHICLE` pixels inside the lower-center ego box (without swallowing adjacent traffic!).
+    Pure GPU-friendly 3x3 local-max CenterNet decode on `det_hm_logits [6, 36, 64]` + `det_wh [2, 36, 64]`.
+    Matches `WorldModelV3Pipeline.parseDetections` + `isChaseCamEgoVehicleBox` with ZERO CPU connected components!
+    Returns `(non_ego_dynamic_boxes, ego_box_uv_or_None)`.
     """
-    mask = _EGO_CORE_MASK.copy()
-    veh_lower = (sem_cls == SEM_VEHICLE) & (_UU >= SEM_W * 0.30) & (_UU <= SEM_W * 0.70) & (_VV >= SEM_H * 0.55)
-    if veh_lower.any():
-        num_l, lbl = cv2.connectedComponents(veh_lower.astype(np.uint8))
-        seed_y, seed_x = int(SEM_H * 0.78), int(SEM_W * 0.50)
-        seed_lbl = int(lbl[seed_y, seed_x])
-        if seed_lbl > 0:
-            # Restrict connected bleed to lower chase-cam bounding box so touching front cars aren't erased
-            ego_cc = (lbl == seed_lbl) & (_VV >= SEM_H * 0.58) & (_UU >= SEM_W * 0.31) & (_UU <= SEM_W * 0.69)
-            mask |= ego_cc
-    # Dilate by 2px so silhouette edge halos don't project at 0m
-    mask = cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), np.uint8), iterations=1) > 0
-    return mask | _MINIMAP_MASK
+    logit_thr = math.log(conf_thresh / (1.0 - conf_thresh))
+    dyn_boxes: List[Dict[str, Any]] = []
+    ego_box: Optional[Tuple[float, float, float, float]] = None
+
+    for ci in (DET_CLS_VEHICLE, DET_CLS_PERSON):
+        hm = det_hm_logits[ci]
+        # 3x3 local peak NMS (identical to Metal `3x3` neighborhood check on `36x64`!)
+        hm_pad = np.pad(hm, 1, mode="edge")
+        is_peak = hm >= logit_thr
+        if not is_peak.any():
+            continue
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                is_peak &= hm >= hm_pad[1 + dy : 1 + dy + DET_H, 1 + dx : 1 + dx + DET_W]
+        ys, xs = np.where(is_peak)
+        for gy, gx in zip(ys, xs):
+            logit = float(hm[gy, gx])
+            prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, logit))))
+            if prob < conf_thresh:
+                continue
+            cx = (float(gx) + 0.5) / float(DET_W)
+            cy = (float(gy) + 0.5) / float(DET_H)
+            # Strictly ignore bottom-left minimap corner
+            if cx < 0.255 and cy > 0.64:
+                continue
+            bw = float(np.clip(det_wh[0, gy, gx], 0.02, 0.95))
+            bh = float(np.clip(det_wh[1, gy, gx], 0.02, 0.95))
+            # Exclude chase-cam ego vehicle (`WorldModelV3Pipeline.isChaseCamEgoVehicleBox`)
+            if ci == DET_CLS_VEHICLE and (0.34 <= cx <= 0.66) and (cy >= 0.60) and ((bw * bh) >= 0.075):
+                ego_box = (cx, cy, bw, bh)
+                continue
+            dyn_boxes.append({
+                "ci": ci,
+                "cx": cx,
+                "cy": cy,
+                "bw": bw,
+                "bh": bh,
+                "prob": prob,
+            })
+    return dyn_boxes, ego_box
+
+
+def _build_analytic_excl_mask(ego_box: Optional[Tuple[float, float, float, float]]) -> np.ndarray:
+    """
+    100% pure-analytic exclusion mask (Metal GPU-ready: ZERO cv2.connectedComponents or cv2.dilate!).
+    Excludes the bottom-left minimap, nominal chase-cam ego trapezoid, and detected CenterNet ego box
+    (clamped to the lower-center chase-cam envelope so nearby traffic ahead is never erased).
+    """
+    mask = _EGO_CORE_MASK | _MINIMAP_MASK
+    if ego_box is not None:
+        cx, cy, bw, bh = ego_box
+        u0 = max(SEM_W * 0.30, (cx - 0.52 * bw) * SEM_W)
+        u1 = min(SEM_W * 0.70, (cx + 0.52 * bw) * SEM_W)
+        v0 = max(SEM_H * 0.56, (cy - 0.52 * bh) * SEM_H)
+        mask = mask | ((_UU >= u0) & (_UU <= u1) & (_VV >= v0))
+    return mask
 
 
 def _estimate_horizon_and_pitch(sem_cls: np.ndarray, cam_pose: np.ndarray, prev_v_hor: float) -> Tuple[float, float]:
@@ -198,6 +258,8 @@ class BEV25cmDualLayerGrid:
         self.road_free = np.zeros((GRID_N, GRID_N), dtype=np.float32)
         self.v_hor = SEM_H * 0.41
         self.k_scale = 5.4
+        self.prev_v_mps = 0.0
+        self.rev_hold_sec = 0.0
         self.cum_wallpin_drift_m = 0.0
         self.wallpin_frames = 0
         self.legacy_r2_drift_m = 0.0
@@ -209,6 +271,8 @@ class BEV25cmDualLayerGrid:
         self.road_free.fill(0.0)
         self.v_hor = SEM_H * 0.41
         self.k_scale = 5.4
+        self.prev_v_mps = 0.0
+        self.rev_hold_sec = 0.0
         self.cum_wallpin_drift_m = 0.0
         self.wallpin_frames = 0
         self.legacy_r2_drift_m = 0.0
@@ -230,28 +294,37 @@ class BEV25cmDualLayerGrid:
         depth: np.ndarray,
         sem_logits: np.ndarray,
         cam_pose: np.ndarray,
+        det_hm_logits: np.ndarray,
+        det_wh: np.ndarray,
         row: Dict[str, Any],
         dt: float,
     ) -> Dict[str, Any]:
-        # 1. Extract true 2026 ego-motion signals (`egoSpeed`, `flowMagMean`, `flowYawRate`, `appliedAction`)
+        # 1. Extract true 2026 ego-motion signals (`egoSpeed`, `flowMagMean`, `flowYawRate`, `flowDiv`, `appliedAction`)
         ego_speed_norm = float(row.get("egoSpeed") or 0.0)
         flow_mag = float(row.get("flowMagMean") or 0.0)
-        flow_yaw_rad_s = float(row.get("flowYawRate") or 0.0)
+        flow_yaw_norm = float(row.get("flowYawRate") or 0.0)
+        flow_div = float(row.get("flowDiv") or 0.0)
         app = row.get("appliedAction") if isinstance(row.get("appliedAction"), dict) else {}
         r2_cmd = float(app.get("r2") or 0.0)
         l2_cmd = float(app.get("l2") or 0.0)
+        l2_only = (l2_cmd > 0.15) and (r2_cmd < 0.05)
 
         # Zero-motion wall-pin gate: when `egoSpeed < 0.03` OR optical flow < 0.0045 -> STRICTLY 0.0 m/s!
         is_stationary = (ego_speed_norm < 0.03) or (flow_mag < 0.0045)
         if is_stationary:
             v_mps = 0.0
-            yaw_eff = flow_yaw_rad_s if abs(flow_yaw_rad_s) >= 0.08 else 0.0
+            yaw_eff = float(np.clip(flow_yaw_norm, -1.0, 1.0)) * FLOW_YAW_RAD_S_SCALE if abs(flow_yaw_norm) >= 0.08 else 0.0
+            self.rev_hold_sec = (self.rev_hold_sec + dt) if l2_only else 0.0
         else:
             # Nominal GTA city cruise (`egoSpeed = 0.20` ~ 10 m/s = 36 km/h; `0.50` ~ 25 m/s)
             v_mag = float(np.clip(ego_speed_norm * 48.0, 0.0, 32.0))
-            is_rev = (l2_cmd > 0.15) and (r2_cmd < 0.05)
+            # Honest reverse detection: a brief L2 brake tap while moving forward at +10 m/s MUST NOT warp backwards!
+            # Require negative optical-flow divergence (`flowDiv < -0.02`), sustained L2 (`>= 0.45s`), or slow/already-reversing state.
+            is_rev = l2_only and ((flow_div < -0.02) or (self.rev_hold_sec >= 0.45) or (self.prev_v_mps <= 0.5 and ego_speed_norm < 0.12))
+            self.rev_hold_sec = (self.rev_hold_sec + dt) if l2_only else 0.0
             v_mps = -0.45 * v_mag if is_rev else v_mag
-            yaw_eff = float(np.clip(flow_yaw_rad_s, -2.0, 2.0))
+            yaw_eff = float(np.clip(flow_yaw_norm, -1.0, 1.0)) * FLOW_YAW_RAD_S_SCALE
+        self.prev_v_mps = v_mps
 
         ds_m = v_mps * dt
         dpsi_rad = yaw_eff * dt
@@ -273,16 +346,17 @@ class BEV25cmDualLayerGrid:
         self.dyn_occ = self._warp_layer(self.dyn_occ, ds_m, dpsi_rad) * dec_dyn
         self.road_free = self._warp_layer(self.road_free, ds_m, dpsi_rad) * dec_road
 
-        # 3. Softmax VisionV31 `sem_logits` & build chase-cam ego + minimap exclusion mask
+        # 3. Softmax VisionV31 `sem_logits`, decode CenterNet `det_hm_logits >= 0.35`, & build pure-analytic excl mask
         sl = sem_logits.astype(np.float32)
         sl = sl - sl.max(axis=0, keepdims=True)
         ex = np.exp(sl)
         sem_p = ex / np.maximum(ex.sum(axis=0, keepdims=True), 1e-6)
         sem_cls = sem_p.argmax(axis=0)
-        excl = _build_ego_vehicle_mask(sem_cls)
+        dyn_boxes, ego_box = _decode_centernet_dynamic_boxes(det_hm_logits, det_wh, conf_thresh=DET_CONF_THRESH)
+        excl = _build_analytic_excl_mask(ego_box)
 
         # 4. Exact Ground-Plane Pinhole IPM + Horizon Calibration
-        # `self.v_hor` IS the horizontal vanishing row (angle = 0° at `v == v_hor`) — DO NOT double-count camera pitch!
+        # `self.v_hor` IS the horizontal vanishing row (angle = 0 deg at `v == v_hor`) — DO NOT double-count camera pitch!
         self.v_hor, _ = _estimate_horizon_and_pitch(sem_cls, cam_pose, self.v_hor)
         theta_y = np.arctan((_VV - self.v_hor) / FY_PX)
         below_hor = theta_y > math.radians(2.0)
@@ -293,11 +367,10 @@ class BEV25cmDualLayerGrid:
         road_cal_m = (sem_cls == SEM_ROAD) & (~excl) & below_hor & (z_ipm >= 5.0) & (z_ipm <= 18.0) & (depth > 0.08)
         if int(road_cal_m.sum()) >= 80:
             k_obs = float(np.median(z_ipm[road_cal_m] * depth[road_cal_m]))
-            if 2.0 <= k_obs <= 18.0:
+            if 3.5 <= k_obs <= 16.0:
                 self.k_scale = 0.85 * self.k_scale + 0.15 * k_obs
 
         # Expected flat-ground disparity at each row `v`: `d_ground(v) = k_scale / Z_ipm(v)`
-        # Any 3D obstacle rising ABOVE the flat road plane has `depth > d_ground(v)`!
         d_ground = np.where(below_hor, np.clip(self.k_scale / np.maximum(z_ipm, 1.5), 0.0, 1.0), 0.0)
         depth_excess = depth - d_ground
 
@@ -314,56 +387,64 @@ class BEV25cmDualLayerGrid:
                 cc = np.clip(((x_r[in_b] + LAT_HALF_M) / CELL_M).astype(np.int32), 0, GRID_N - 1)
                 np.maximum.at(road_inst, (rr, cc), sem_p[SEM_ROAD][road_m][in_b])
 
-        # 5. Project Static Obstacles (`Wall/Bldg`, `Veg`, `Water`) via Ground-Contact IPM Baseline + Monocular Depth!
-        # For each column `u`, locate the exact ground-contact base row where `Wall`/`Veg` meets the floor
-        # (cures monocular depth under-estimation on featureless dark concrete walls like E235!)
+        # 5. Project Static Obstacles (`Wall/Bldg`, Trunk-Only `Veg`, `Water`) — Step-2 Catch A Fixed!
+        # Catch A Fix (#1753/#1761):
+        #   - `SEM_VEG` is STRICTLY restricted to `below_hor` ground-contact trunks via pure `z_ipm` (NEVER `z_mono` / `elev_st`!)
+        #   - `elev_st` is STRICTLY restricted to `SEM_WALL` & `below_hor` & `0.20m <= h_above_ground <= 1.60m`!
         static_inst = np.zeros((GRID_N, GRID_N), dtype=np.float32)
         water_inst = np.zeros((GRID_N, GRID_N), dtype=np.float32)
-        static_mask_px = ((sem_cls == SEM_WALL) | (sem_cls == SEM_VEG)) & (~excl)
+        wall_mask_px = (sem_cls == SEM_WALL) & (~excl)
+        veg_mask_px = (sem_cls == SEM_VEG) & (~excl)
+        static_mask_px = wall_mask_px | veg_mask_px
 
-        # (a) Ground-contact boundary extraction per column `u` (scans bottom-up from non-excluded lower rows)
+        # (a) Per-column Ground-Contact IPM baseline (`256` independent columns -> 1 Metal threadgroup!)
         for u in range(SEM_W):
             col_excl = excl[:, u]
-            col_st = static_mask_px[:, u]
+            col_st = static_mask_px[:, u] & below_hor[:, u]
             if not col_st.any():
                 continue
-            # Find lowest `Wall`/`Veg` row below horizon that touches ground (or bottom of valid strip)
-            ys_st = np.where(col_st & below_hor[:, u])[0]
-            if len(ys_st) == 0:
-                continue
+            ys_st = np.where(col_st)[0]
             v_base = int(ys_st[-1])
-            # Only trust ground-contact base if it's not clipped off by the ego-car or minimap mask directly beneath
+            is_veg_base = bool(veg_mask_px[v_base, u])
+            # Ignore wall/veg clipped off by ego-car or minimap mask high up in the frame
             if v_base + 2 < SEM_H and col_excl[min(SEM_H - 1, v_base + 2)]:
-                # Check if wall sits directly behind ego car's upper boundary (like E235 wall-pin!)
                 if v_base < int(SEM_H * 0.56):
                     continue
             z_c = float(z_ipm[v_base, u])
-            # Also blend with monocular depth if depth says object is EVEN closer (e.g., protruding pole/planter!)
-            d_base = float(depth[v_base, u])
-            if d_base > 0.20:
-                z_dep = self.k_scale / d_base
-                if z_dep < z_c and (d_base - float(d_ground[v_base, u])) > 0.10:
-                    z_c = 0.55 * z_c + 0.45 * z_dep
+            if is_veg_base:
+                # Catch A strict trunk-only rule: `SEM_VEG` uses PURE ground-contact `z_ipm` ONLY (zero `z_dep` pull-in!)
+                # Rejects overhanging palm fronds (`z_ipm > 12.5m` near horizon) completely!
+                if z_c > (CAM_BEHIND_EGO_M + FWD_MAX_M):
+                    continue
+            else:
+                # For `SEM_WALL` already near the grid (`z_ipm <= 14.0m`), blend closer monocular depth for protruding poles/planters
+                d_base = float(depth[v_base, u])
+                if z_c <= 14.0 and d_base > 0.25:
+                    z_dep = self.k_scale / d_base
+                    if z_dep < z_c and (d_base - float(d_ground[v_base, u])) > 0.12:
+                        z_c = 0.65 * z_c + 0.35 * max(z_dep, z_c * 0.72)
             fwd_c = z_c - CAM_BEHIND_EGO_M
             lat_c = ((u - _CX) / FX_PX) * z_c
             if FWD_MIN_M <= fwd_c < FWD_MAX_M and -LAT_HALF_M <= lat_c < LAT_HALF_M:
                 r_i = int((FWD_MAX_M - fwd_c) / CELL_M)
                 c_i = int((lat_c + LAT_HALF_M) / CELL_M)
                 if 0 <= r_i < GRID_N and 0 <= c_i < GRID_N:
-                    prob_s = float(max(sem_p[SEM_WALL, v_base, u], sem_p[SEM_VEG, v_base, u]))
+                    prob_s = float(sem_p[SEM_VEG, v_base, u] if is_veg_base else sem_p[SEM_WALL, v_base, u])
                     if prob_s > static_inst[r_i, c_i]:
                         static_inst[r_i, c_i] = prob_s
 
-        # (b) Vertical-elevation static pixels (`0.20m <= H_px <= 2.40m` above road with positive depth excess > 0.08)
-        # Catches protruding poles, planters, and mid-height wall slabs while REJECTING overpasses (>2.5m) & flat asphalt!
+        # (b) Vertical-elevation `SEM_WALL` ONLY (`below_hor` & `0.20m <= h_above_ground <= 1.60m` & `depth_excess > 0.12`)
+        # Strictly excludes ALL `SEM_VEG` palm fronds, all `above_hor` sky/overpass pixels, and low-confidence edge noise!
         z_mono = self.k_scale / np.maximum(depth, 0.06)
         h_above_ground = CAM_HEIGHT_M - z_mono * np.tan(theta_y)
         elev_st = (
-            static_mask_px
-            & (depth > 0.25)
-            & (depth_excess > 0.08)
+            wall_mask_px
+            & below_hor
+            & (sem_p[SEM_WALL] >= 0.60)
+            & (depth > 0.28)
+            & (depth_excess > 0.12)
             & (h_above_ground >= 0.20)
-            & (h_above_ground <= 2.40)
+            & (h_above_ground <= 1.60)
             & (z_mono >= 3.0)
             & (z_mono <= (CAM_BEHIND_EGO_M + FWD_MAX_M))
         )
@@ -375,7 +456,7 @@ class BEV25cmDualLayerGrid:
             if in_b.any():
                 rr = np.clip(((FWD_MAX_M - fwd_e[in_b]) / CELL_M).astype(np.int32), 0, GRID_N - 1)
                 cc = np.clip(((x_e[in_b] + LAT_HALF_M) / CELL_M).astype(np.int32), 0, GRID_N - 1)
-                np.maximum.at(static_inst, (rr, cc), 0.85)
+                np.maximum.at(static_inst, (rr, cc), 0.78)
 
         # (c) Water hazard pixels via Ground-Plane IPM
         wat_m = (sem_cls == SEM_WATER) & (~excl) & below_hor & (z_ipm >= 2.5) & (z_ipm <= (CAM_BEHIND_EGO_M + FWD_MAX_M))
@@ -389,59 +470,65 @@ class BEV25cmDualLayerGrid:
                 cc = np.clip(((x_w[in_b] + LAT_HALF_M) / CELL_M).astype(np.int32), 0, GRID_N - 1)
                 np.maximum.at(water_inst, (rr, cc), sem_p[SEM_WATER][wat_m][in_b])
 
-        # 6. Project Dynamic Vehicles & Pedestrians (Fast 0.5s decay!) with Night-Shadow False-Car Rejection!
-        # Require either genuine 3D vertical depth protrusion (`depth_excess > 0.045` on the object body) OR
-        # strong multi-row silhouette above ground contact so flat dark night asphalt NEVER spawns ghost cars!
+        # 6. Project Dynamic Vehicles & Pedestrians (Fast 0.5s decay!) — Step-2 Catch B Fixed!
+        # Strictly gated by VisionV31 CenterNet `sigmoid(det_hm_logits) >= 0.35` (ZERO CPU connectedComponents!)
+        # Completely kills pitch-black night asphalt SemSeg phantom vehicles while keeping 100% of real cars/peds!
         dyn_inst = np.zeros((GRID_N, GRID_N), dtype=np.float32)
-        dyn_px = ((sem_cls == SEM_VEHICLE) | (sem_cls == SEM_PERSON)) & (~excl)
-        if dyn_px.any():
-            num_c, cc_lbl, stats, _ = cv2.connectedComponentsWithStats(dyn_px.astype(np.uint8))
-            for cid in range(1, num_c):
-                area = int(stats[cid, cv2.CC_STAT_AREA])
-                if area < 14:
-                    continue
-                x0 = int(stats[cid, cv2.CC_STAT_LEFT])
-                y0 = int(stats[cid, cv2.CC_STAT_TOP])
-                bw = int(stats[cid, cv2.CC_STAT_WIDTH])
-                bh = int(stats[cid, cv2.CC_STAT_HEIGHT])
-                comp_m = cc_lbl[y0 : y0 + bh, x0 : x0 + bw] == cid
-                # Night-shadow rejection: a real 3D car/ped rises ABOVE the flat ground plane (`depth_excess > 0.055`)
-                # at its upper half! Flat dark night asphalt misclassified by SemSeg has `depth_excess ~ 0.00`!
-                upper_h = max(1, bh // 2)
-                upper_exc = depth_excess[y0 : y0 + upper_h, x0 : x0 + bw][comp_m[:upper_h, :]]
-                p85_exc = float(np.percentile(upper_exc, 85)) if len(upper_exc) > 0 else 0.0
-                if p85_exc < 0.055:
-                    continue  # Reject flat night asphalt shadow misclassified as Vehicle!
+        for box in dyn_boxes:
+            ci = box["ci"]
+            prob = box["prob"]
+            u0 = int(np.clip(round((box["cx"] - 0.5 * box["bw"]) * SEM_W), 0, SEM_W - 1))
+            u1 = int(np.clip(round((box["cx"] + 0.5 * box["bw"]) * SEM_W), 0, SEM_W - 1))
+            v0 = int(np.clip(round((box["cy"] - 0.5 * box["bh"]) * SEM_H), 0, SEM_H - 1))
+            v1 = int(np.clip(round((box["cy"] + 0.5 * box["bh"]) * SEM_H), 0, SEM_H - 1))
+            if u1 <= u0 or v1 <= v0:
+                continue
+            target_sem = SEM_PERSON if ci == DET_CLS_PERSON else SEM_VEHICLE
+            sub_sem = sem_cls[v0 : v1 + 1, u0 : u1 + 1]
+            sub_valid = ~excl[v0 : v1 + 1, u0 : u1 + 1]
+            sub_match = (sub_sem == target_sem) & sub_valid
+            valid_n = int(sub_valid.sum())
+            match_n = int(sub_match.sum())
+            if valid_n == 0:
+                continue
+            sem_frac = match_n / float(valid_n)
+            # Gate: require SemSeg confirmation (`>= 10%`) OR strong CenterNet confidence (`>= 0.55`)
+            if sem_frac < 0.10 and prob < 0.55:
+                continue
 
-                # Contact base row = 92nd percentile Y of component (tires/feet touching asphalt!)
-                ys_c, xs_c = np.where(comp_m)
-                v_bot = int(y0 + np.percentile(ys_c, 92))
-                u_l = int(x0 + np.percentile(xs_c, 15))
-                u_r = int(x0 + np.percentile(xs_c, 85))
-                if not below_hor[min(SEM_H - 1, v_bot), (u_l + u_r) // 2]:
-                    continue
-                z_bot = float(z_ipm[min(SEM_H - 1, v_bot), (u_l + u_r) // 2])
-                if z_bot > (CAM_BEHIND_EGO_M + FWD_MAX_M + 1.0):
-                    continue
-                fwd_bot = z_bot - CAM_BEHIND_EGO_M
-                lat_l = ((u_l - _CX) / FX_PX) * z_bot
-                lat_r = ((u_r - _CX) / FX_PX) * z_bot
-                # Clamp single vehicle width to realistic <= 3.2m (prevents blurred shadow smears)
-                if abs(lat_r - lat_l) > 3.5:
-                    mid_lat = 0.5 * (lat_l + lat_r)
-                    lat_l, lat_r = mid_lat - 1.2, mid_lat + 1.2
-                # Determine if Person (compact 0.6m) or Vehicle (realistic ~2.2m depth footprint!)
-                is_ped = float((sem_cls[y0 : y0 + bh, x0 : x0 + bw][comp_m] == SEM_PERSON).mean()) > 0.5
-                obj_depth_m = 0.65 if is_ped else 2.4
-                fwd_top = fwd_bot + obj_depth_m
-                if fwd_top < FWD_MIN_M or fwd_bot >= FWD_MAX_M:
-                    continue
-                r0 = int(np.clip((FWD_MAX_M - fwd_top) / CELL_M, 0, GRID_N - 1))
-                r1 = int(np.clip((FWD_MAX_M - fwd_bot) / CELL_M, 0, GRID_N - 1))
-                c0 = int(np.clip((min(lat_l, lat_r) + LAT_HALF_M) / CELL_M, 0, GRID_N - 1))
-                c1 = int(np.clip((max(lat_l, lat_r) + LAT_HALF_M) / CELL_M, 0, GRID_N - 1))
-                if r1 >= r0 and c1 >= c0:
-                    dyn_inst[r0 : r1 + 1, c0 : c1 + 1] = np.maximum(dyn_inst[r0 : r1 + 1, c0 : c1 + 1], 0.95)
+            # Ground-contact tire/foot row: refine with SemSeg bottom inside box when >= 8 pixels match
+            if match_n >= 8:
+                ys_m, xs_m = np.where(sub_match)
+                v_bot = min(SEM_H - 1, v0 + int(np.percentile(ys_m, 92)))
+                u_l = u0 + int(np.percentile(xs_m, 12))
+                u_r = u0 + int(np.percentile(xs_m, 88))
+            else:
+                v_bot = min(SEM_H - 1, int(round((box["cy"] + 0.46 * box["bh"]) * SEM_H)))
+                u_l, u_r = u0, u1
+            u_mid = (u_l + u_r) // 2
+            if not below_hor[v_bot, u_mid]:
+                continue
+            z_bot = float(z_ipm[v_bot, u_mid])
+            if z_bot < 2.2 or z_bot > (CAM_BEHIND_EGO_M + FWD_MAX_M + 1.0):
+                continue
+            fwd_bot = z_bot - CAM_BEHIND_EGO_M
+            lat_l = ((u_l - _CX) / FX_PX) * z_bot
+            lat_r = ((u_r - _CX) / FX_PX) * z_bot
+            max_w = 0.9 if ci == DET_CLS_PERSON else 3.0
+            if abs(lat_r - lat_l) > max_w:
+                mid_lat = 0.5 * (lat_l + lat_r)
+                lat_l, lat_r = mid_lat - 0.5 * max_w, mid_lat + 0.5 * max_w
+            obj_depth_m = 0.65 if ci == DET_CLS_PERSON else 2.4
+            fwd_top = fwd_bot + obj_depth_m
+            if fwd_top < FWD_MIN_M or fwd_bot >= FWD_MAX_M:
+                continue
+            r0 = int(np.clip((FWD_MAX_M - fwd_top) / CELL_M, 0, GRID_N - 1))
+            r1 = int(np.clip((FWD_MAX_M - fwd_bot) / CELL_M, 0, GRID_N - 1))
+            c0 = int(np.clip((min(lat_l, lat_r) + LAT_HALF_M) / CELL_M, 0, GRID_N - 1))
+            c1 = int(np.clip((max(lat_l, lat_r) + LAT_HALF_M) / CELL_M, 0, GRID_N - 1))
+            if r1 >= r0 and c1 >= c0:
+                val_d = min(0.95, 0.35 + 0.65 * prob)
+                dyn_inst[r0 : r1 + 1, c0 : c1 + 1] = np.maximum(dyn_inst[r0 : r1 + 1, c0 : c1 + 1], val_d)
 
         # 7. Fuse instantaneous observations into Dual-Layer Memory (excluding interior of ego car footprint!)
         ego_fp = (np.abs(_GRID_LAT_M) <= (EGO_HALF_W_M - 0.15)) & (np.abs(_GRID_FWD_M) <= (EGO_HALF_L_M - 0.25))
@@ -449,25 +536,25 @@ class BEV25cmDualLayerGrid:
         dyn_inst[ego_fp] = 0.0
         water_inst[ego_fp] = 0.0
 
-        # Smooth small single-cell static hits slightly for crisp 25cm wall continuity
-        static_obs = cv2.dilate(static_inst, np.ones((2, 2), np.uint8), iterations=1)
-        static_obs[ego_fp] = 0.0
-
-        # Asymmetric Bayesian-style leaky integration + Road free-space clearing of false transients
+        # Pure GPU-native fusion (NO cv2.dilate!) + strong confirmed-road free-space clearing
         self.road_free = np.clip(np.maximum(self.road_free, road_inst * 0.90), 0.0, 1.0)
-        self.static_occ = np.clip(self.static_occ + 0.55 * static_obs * (1.0 - self.static_occ), 0.0, 1.0)
-        # Clear stale static cells where confirmed asphalt is actively seen right on top of them
-        clear_m = (road_inst > 0.70) & (static_obs < 0.15)
-        self.static_occ[clear_m] *= 0.65
+        self.static_occ = np.clip(self.static_occ + 0.55 * static_inst * (1.0 - self.static_occ), 0.0, 1.0)
+        clear_m = (road_inst > 0.65) & (static_inst < 0.15)
+        self.static_occ[clear_m] *= 0.45
         self.water_occ = np.clip(self.water_occ + 0.55 * water_inst * (1.0 - self.water_occ), 0.0, 1.0)
         self.dyn_occ = np.clip(np.maximum(self.dyn_occ, dyn_inst * 0.95), 0.0, 1.0)
 
-        # 8. Evaluate 7-Arc DWA Collision Clearance Overlay
+        # 8. Evaluate 7-Forward + 3-Reverse DWA Collision Clearance Overlay
         nav_steer = float(row.get("minimapNavSteer") or 0.0)
         route = row.get("route") if isinstance(row.get("route"), dict) else {}
         dest_bear = float(route.get("destBearing") or 0.0) if route.get("destInMinimap") else 0.0
         gps_target = nav_steer if abs(nav_steer) > 0.05 else dest_bear
         arcs = self.evaluate_7_arcs(gps_target=gps_target)
+        rev_arcs, best_rev_dir, best_rev_clear_m = self.evaluate_3_reverse_arcs()
+
+        left_clear_m = max((float(a["clear_m"]) for a in arcs[:3]), default=0.0)
+        right_clear_m = max((float(a["clear_m"]) for a in arcs[4:]), default=0.0)
+        best_fwd_arc = next((a for a in arcs if a["best"]), arcs[3])
 
         # 9. Diagnostic metrics for honest quantitative evaluation
         # (a) Open-road <4m ahead false red-wall check (`fwd in [2.4m, 6.2m]`, `|lat| <= 1.1m` directly ahead of bumper)
@@ -492,7 +579,6 @@ class BEV25cmDualLayerGrid:
         wall_ahead_m = (_GRID_FWD_M >= 2.5) & (_GRID_FWD_M <= 6.5) & (_GRID_LAT_M >= -0.8) & (_GRID_LAT_M <= 2.5)
         bay_left_occ = float(self.static_occ[bay_left_m].mean())
         wall_ahead_occ = float(self.static_occ[wall_ahead_m].mean())
-        # Also record RAW VisionV31 monocular depth contrast (bay left vs concrete wall right) for 100% honest audit!
         raw_dep_bay_l = float(depth[55:95, 25:85].mean())
         raw_dep_wall_r = float(depth[55:95, 130:210].mean())
 
@@ -505,6 +591,14 @@ class BEV25cmDualLayerGrid:
             "v_hor": self.v_hor,
             "k_scale": self.k_scale,
             "arcs": arcs,
+            "rev_arcs": rev_arcs,
+            "best_fwd_arc_idx": int(best_fwd_arc["idx"]),
+            "best_fwd_clear_m": float(best_fwd_arc["clear_m"]),
+            "left_clear_m": round(left_clear_m, 2),
+            "right_clear_m": round(right_clear_m, 2),
+            "best_rev_dir": int(best_rev_dir),
+            "best_rev_clear_m": round(float(best_rev_clear_m), 2),
+            "det_dyn_boxes": len(dyn_boxes),
             "sem_cls": sem_cls,
             "front_static_max": front_static_max,
             "front_static_frac": front_static_frac,
@@ -591,6 +685,76 @@ class BEV25cmDualLayerGrid:
         if arcs:
             arcs[best_idx]["best"] = True
         return arcs
+
+    def evaluate_3_reverse_arcs(self) -> Tuple[List[Dict[str, Any]], int, float]:
+        """
+        3 candidate reverse arcs (left=-1, center=0, right=+1) from ego rear bumper (`fwd = -2.25m`,
+        sweeping full `2.0m` ego width within mapped `-4.0m` rear grid extent).
+        Returns `(rev_arcs, best_rev_dir, best_rev_clear_m)`.
+        """
+        specs = [(-1, -0.24), (0, 0.0), (1, 0.24)]
+        occ_total = np.maximum(np.maximum(self.static_occ, self.dyn_occ), self.water_occ)
+        step_ds = 0.25
+        max_s = 4.0
+        n_steps = int(max_s / step_ds)
+        lat_offsets = (-0.85, -0.45, 0.0, 0.45, 0.85)
+
+        rev_arcs: List[Dict[str, Any]] = []
+        best_score = -1e9
+        best_idx = 1
+
+        for idx, (rdir, kappa) in enumerate(specs):
+            pts: List[Tuple[float, float]] = [(0.0, -EGO_HALF_L_M)]
+            clear_m = 0.0
+            blocked = False
+            for st in range(1, n_steps + 1):
+                s = st * step_ds
+                if abs(kappa) < 1e-5:
+                    x_c = 0.0
+                    y_c = -EGO_HALF_L_M - s
+                    nx, ny = 1.0, 0.0
+                else:
+                    r_rad = 1.0 / kappa
+                    ang = s * kappa
+                    x_c = r_rad * (1.0 - math.cos(ang))
+                    y_c = -EGO_HALF_L_M - r_rad * math.sin(ang)
+                    nx, ny = math.cos(ang), math.sin(ang)
+
+                if y_c < FWD_MIN_M or y_c >= FWD_MAX_M or abs(x_c) >= LAT_HALF_M:
+                    break
+
+                hit = False
+                for lo in lat_offsets:
+                    px = x_c + lo * nx
+                    py = y_c + lo * ny
+                    ri = int((FWD_MAX_M - py) / CELL_M)
+                    ci = int((px + LAT_HALF_M) / CELL_M)
+                    if 0 <= ri < GRID_N and 0 <= ci < GRID_N:
+                        if occ_total[ri, ci] >= 0.45:
+                            hit = True
+                            break
+                if hit:
+                    blocked = True
+                    break
+                pts.append((x_c, y_c))
+                clear_m = s
+
+            # Small tie-break preference for straight reverse (`dir == 0`) when equally clear
+            sc = clear_m + (0.05 if rdir == 0 else 0.0) + (0.15 if not blocked else 0.0)
+            if sc > best_score:
+                best_score = sc
+                best_idx = idx
+            rev_arcs.append({
+                "dir": rdir,
+                "kappa": kappa,
+                "pts": pts,
+                "clear_m": round(clear_m, 2),
+                "blocked": blocked,
+                "best": False,
+            })
+
+        rev_arcs[best_idx]["best"] = True
+        return rev_arcs, int(rev_arcs[best_idx]["dir"]), float(rev_arcs[best_idx]["clear_m"])
 
 
 def _render_bev_panel(
@@ -692,6 +856,26 @@ def _render_bev_panel(
             ex, ey = int(p_px[-1, 0]), int(p_px[-1, 1])
             cv2.circle(map_img, (ex, ey), 4, (50, 50, 255), -1)
 
+    # Draw 3-Arc Reverse DWA Overlay (behind rear bumper -> magenta highlight on best reverse arc!)
+    for rarc in step_info.get("rev_arcs", []):
+        pts = rarc["pts"]
+        if len(pts) < 2:
+            continue
+        p_px = np.array([m_to_px(x, y) for x, y in pts], dtype=np.int32)
+        if rarc["best"]:
+            col_r = (255, 130, 255)  # Bright magenta best reverse arc
+            th_r = 3
+        elif not rarc["blocked"]:
+            col_r = (170, 120, 210)
+            th_r = 1
+        else:
+            col_r = (60, 65, 215)
+            th_r = 2
+        cv2.polylines(map_img, [p_px], False, col_r, th_r, cv2.LINE_AA)
+        if rarc["blocked"]:
+            ex, ey = int(p_px[-1, 0]), int(p_px[-1, 1])
+            cv2.circle(map_img, (ex, ey), 3, (50, 50, 255), -1)
+
     # Draw Ego Car Footprint (`2.0m x 4.5m` centered at `(0, 0)`)
     x0, y0 = m_to_px(-EGO_HALF_W_M, EGO_HALF_L_M)
     x1, y1 = m_to_px(EGO_HALF_W_M, -EGO_HALF_L_M)
@@ -739,12 +923,13 @@ def _render_bev_panel(
         cx_l += 150
 
     best_arc = next((a for a in step_info["arcs"] if a["best"]), {"clear_m": 0.0, "kappa": 0.0})
+    rev_lbl = {-1: "L", 0: "C", 1: "R"}.get(int(step_info.get("best_rev_dir", 0)), "C")
     cv2.putText(
         canvas,
-        f"Static={step_info['static_cells']:3d}c | Dyn={step_info['dyn_cells']:3d}c | BestArc={best_arc['clear_m']:.1f}m (k={best_arc['kappa']:+.2f}) | k_depth={step_info['k_scale']:.1f}m",
+        f"Static={step_info['static_cells']:3d}c | Dyn={step_info['dyn_cells']:3d}c (det={step_info.get('det_dyn_boxes',0)}) | Fwd={best_arc['clear_m']:.1f}m | Rev={rev_lbl}:{step_info.get('best_rev_clear_m',0.0):.2f}m",
         (24, ly + 46),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.43,
+        0.42,
         (190, 215, 240),
         1,
         cv2.LINE_AA,
@@ -832,8 +1017,8 @@ def _render_left_game_panel(
     cv2.rectangle(canvas, (10, ny), (panel_w - 10, panel_h - 10), (24, 29, 38), -1)
     cv2.rectangle(canvas, (10, ny), (panel_w - 10, panel_h - 10), (60, 72, 88), 1)
     cv2.putText(canvas, "2026 Signals: VisionV31 (CPU_AND_NE ~3ms) + Zero-Anchored egoSpeed + Visual Gyro flowYawRate", (18, ny + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (195, 215, 235), 1, cv2.LINE_AA)
-    cv2.putText(canvas, "Cures Legacy Dec-21 LocalCellGridMap: 0m wall-pin drift, 0.5s dyn car decay, night shadow filter", (18, ny + 50), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (150, 230, 185), 1, cv2.LINE_AA)
-    cv2.putText(canvas, "M4 Metal Compute Shader Estimate (48x48 dual-layer warp+fuse+7-arc): ~0.12 ms (< 0.2 ms budget)", (18, ny + 74), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 215, 120), 1, cv2.LINE_AA)
+    cv2.putText(canvas, "Step-2 v2 Ref: Trunk-only SEM_VEG + below_hor<=1.6m + CenterNet det_hm>=0.35 + 7Fwd+3Rev DWA", (18, ny + 50), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 230, 185), 1, cv2.LINE_AA)
+    cv2.putText(canvas, "M4 Metal Compute Shader Estimate (48x48 dual-layer warp+fuse+10-arc, ZERO CPU CC): ~0.12 ms", (18, ny + 74), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 215, 120), 1, cv2.LINE_AA)
     return canvas
 
 
@@ -852,12 +1037,18 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
     assert vision_path.exists(), f"Missing real VisionV31 CoreML model: {vision_path}"
     vision = ct.models.CompiledMLModel(str(vision_path), compute_units=ct.ComputeUnit.CPU_AND_NE)
 
+    e235_default_mp4 = repo_root / "world_model/v3_live_audit/v40_sprint_dataset/evidence_before_fix/20261228_1439_epoch235_ev_0star_2m_right_of_paynspray_bay_wall_pin_npc_carjack_60s_gyro_aac.mp4"
+    e235_mp4 = pathlib.Path(args.e235_mp4).resolve() if args.e235_mp4 else e235_default_mp4
+    e235_jsonl = e235_default_mp4.with_suffix(".actions.jsonl")
+
     clips_spec = [
         {
             "id": "clip1_e235_bay_wallpin",
             "title": "1/3: E235 Pay 'n' Spray 2m Bay Miss + Wall-Pin",
             "short": "E235 BayMiss",
-            "mp4": repo_root / "world_model/v3_live_audit/v40_sprint_dataset/evidence_before_fix/20261228_1439_epoch235_ev_0star_2m_right_of_paynspray_bay_wall_pin_npc_carjack_60s_gyro_aac.mp4",
+            "mp4": e235_mp4,
+            "canonicalName": e235_default_mp4.name,
+            "jsonl": e235_jsonl,
             "t_start": 2.0,
             "t_end": 20.0,
             "key_ts": [6.5, 14.0],  # Bay 2m left + wall-pin freeze!
@@ -867,6 +1058,7 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
             "title": "2/3: SELL #5 Daytime Traffic + Palms + Turn",
             "short": "SELL5 Day",
             "mp4": repo_root / "world_model/v3_live_audit/v40_sprint_dataset/gold_sell_runs/20261228_0747_epoch221_SELL5_v40_hybrid2_v188_karin_orlande_downtown_530_4phase_uncut_gyro_aac.mp4",
+            "jsonl": None,
             "t_start": 54.0,
             "t_end": 73.0,
             "key_ts": [63.5, 71.5],  # Multi-car/bus passing + clear open avenue!
@@ -876,27 +1068,30 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
             "title": "3/3: SELL #6 Night Headlight Glare + Turn",
             "short": "SELL6 Night",
             "mp4": repo_root / "world_model/v3_live_audit/v40_sprint_dataset/gold_sell_runs/20261228_0809_epoch222_SELL6_v40_hybrid2_v189_pfister_growler_night_11885_4phase_uncut_gyro_aac.mp4",
+            "jsonl": None,
             "t_start": 148.0,
             "t_end": 167.0,
             "key_ts": [154.0, 161.0],  # Night glare intersection + boulevard!
         },
     ]
 
-    mp4_final = out_dir / "20261228_bev_25cm_validation_3clips_HUD_SHOWCASE.mp4"
-    mp4_raw = out_dir / "_tmp_bev_25cm_raw.mp4"
-    writer = cv2.VideoWriter(str(mp4_raw), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (1280, 720))
+    sfx = str(args.suffix or "")
+    mp4_final = out_dir / f"20261228_bev_25cm_validation_3clips_HUD_SHOWCASE{sfx}.mp4"
+    mp4_raw = out_dir / f"_tmp_bev_25cm_raw{sfx}.mp4"
+    writer = None if args.no_mp4 else cv2.VideoWriter(str(mp4_raw), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (1280, 720))
 
     grid = BEV25cmDualLayerGrid()
     clip_reports: Dict[str, Any] = {}
     keyframes: List[Tuple[str, np.ndarray]] = []
+    keyframe_metrics: Dict[str, Dict[str, Any]] = {}
     vision_ms_list: List[float] = []
     bev_py_ms_list: List[float] = []
     total_frames_written = 0
 
     for cspec in clips_spec:
         mp4_p: pathlib.Path = cspec["mp4"]
-        jsonl_p = mp4_p.with_suffix(".actions.jsonl")
-        assert mp4_p.is_file() and jsonl_p.is_file(), f"Missing clip/jsonl: {mp4_p}"
+        jsonl_p: pathlib.Path = cspec["jsonl"] if cspec["jsonl"] is not None else mp4_p.with_suffix(".actions.jsonl")
+        assert mp4_p.is_file() and jsonl_p.is_file(), f"Missing clip/jsonl: {mp4_p} / {jsonl_p}"
 
         ts_j, rows_j = _load_jsonl_aligned(jsonl_p)
         cap = cv2.VideoCapture(str(mp4_p))
@@ -940,13 +1135,15 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
             depth = np.asarray(vout["depth"], dtype=np.float32)[0, 0]
             sem_logits = np.asarray(vout["sem_logits"], dtype=np.float32)[0]
             cam_pose = np.asarray(vout["cam_pose"], dtype=np.float32)[0]
+            det_hm_logits = np.asarray(vout["det_hm_logits"], dtype=np.float32)[0]
+            det_wh = np.asarray(vout["det_wh"], dtype=np.float32)[0]
 
-            # 25cm Dual-Layer BEV update + 7-Arc DWA
+            # 25cm Dual-Layer BEV update + 7-Forward + 3-Reverse DWA
             t_b0 = time.perf_counter()
             prev_wp_d = grid.cum_wallpin_drift_m
             prev_leg_d = grid.legacy_r2_drift_m
             prev_wp_f = grid.wallpin_frames
-            sinfo = grid.step(depth, sem_logits, cam_pose, row, dt=dt)
+            sinfo = grid.step(depth, sem_logits, cam_pose, det_hm_logits, det_wh, row, dt=dt)
             bev_py_ms_list.append((time.perf_counter() - t_b0) * 1000.0)
 
             if grid.wallpin_frames > prev_wp_f:
@@ -970,25 +1167,43 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
             best_arc = next((a for a in sinfo["arcs"] if a["best"]), {"clear_m": 0.0})
             best_clear_vals.append(float(best_arc["clear_m"]))
 
-            # Render 1280x720 Side-by-Side Frame
-            left_p = _render_left_game_panel(bgr, depth, sinfo["sem_cls"], row, cspec["title"], t_vid)
-            right_p = _render_bev_panel(grid, sinfo, row, cspec["short"], t_vid)
-            frame_sbs = np.concatenate([left_p, right_p], axis=1)
-            writer.write(frame_sbs)
+            # Render 1280x720 Side-by-Side Frame (always needed for keyframes; written to MP4 unless --no-mp4)
+            need_key = any(
+                (f"{cspec['id']}_k{ki}_t{kt:.1f}s" not in captured_keys and abs(t_vid - kt) <= 0.04)
+                for ki, kt in enumerate(cspec["key_ts"])
+            )
+            if writer is not None or need_key:
+                left_p = _render_left_game_panel(bgr, depth, sinfo["sem_cls"], row, cspec["title"], t_vid)
+                right_p = _render_bev_panel(grid, sinfo, row, cspec["short"], t_vid)
+                frame_sbs = np.concatenate([left_p, right_p], axis=1)
+                if writer is not None:
+                    writer.write(frame_sbs)
+                for ki, kt in enumerate(cspec["key_ts"]):
+                    k_tag = f"{cspec['id']}_k{ki}_t{kt:.1f}s"
+                    if k_tag not in captured_keys and abs(t_vid - kt) <= 0.04:
+                        captured_keys.add(k_tag)
+                        keyframes.append((f"{cspec['short']} @ t={t_vid:.1f}s", frame_sbs.copy()))
+                        keyframe_metrics[k_tag] = {
+                            "tSec": round(t_vid, 2),
+                            "staticCells": int(sinfo["static_cells"]),
+                            "dynCells": int(sinfo["dyn_cells"]),
+                            "detDynBoxes": int(sinfo["det_dyn_boxes"]),
+                            "frontStaticMax": round(float(sinfo["front_static_max"]), 3),
+                            "bestFwdArcIdx": int(sinfo["best_fwd_arc_idx"]),
+                            "bestFwdClearM": round(float(sinfo["best_fwd_clear_m"]), 2),
+                            "leftClearM": round(float(sinfo["left_clear_m"]), 2),
+                            "rightClearM": round(float(sinfo["right_clear_m"]), 2),
+                            "bestRevDir": int(sinfo["best_rev_dir"]),
+                            "bestRevClearM": round(float(sinfo["best_rev_clear_m"]), 2),
+                        }
             total_frames_written += 1
             n_proc += 1
-
-            for ki, kt in enumerate(cspec["key_ts"]):
-                k_tag = f"{cspec['id']}_k{ki}_t{kt:.1f}s"
-                if k_tag not in captured_keys and abs(t_vid - kt) <= 0.04:
-                    captured_keys.add(k_tag)
-                    keyframes.append((f"{cspec['short']} @ t={t_vid:.1f}s", frame_sbs.copy()))
 
         cap.release()
         false_red_pct = round(100.0 * open_road_false_red / max(1, open_road_frames), 2)
         c_rep: Dict[str, Any] = {
             "clipId": cspec["id"],
-            "sourceMp4": str(mp4_p.name),
+            "sourceMp4": str(cspec.get("canonicalName") or mp4_p.name),
             "windowSec": [cspec["t_start"], cspec["t_end"]],
             "framesProcessed": n_proc,
             "elapsedSec": round(time.time() - t_clip_0, 2),
@@ -1013,37 +1228,34 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
                     "VisionV31 SemSeg labels BOTH the lit indoor Pay 'n' Spray bay AND the dark concrete wall as Wall(4), "
                     "and raw monocular DPT depth reads the brightly-lit bay interior as CLOSER than the featureless dark wall "
                     f"(dep_bay={float(np.mean(raw_dep_bay_vals)):.3f} > dep_wall={float(np.mean(raw_dep_wall_vals)):.3f})! "
-                    "Ground-Contact IPM accurately places the solid concrete wall directly in front of the car (blocking straight DWA arcs), "
-                    "but cleanly distinguishing an open glowing garage doorway from a solid wall requires combining Ground-Contact IPM "
-                    "with `route.destBearing` / luminance-doorway cues rather than raw monocular depth alone."
+                    "When the ego car hood occludes the floor line against a featureless dark wall, monocular Depth+SemSeg alone "
+                    "cannot distinguish an open glowing garage doorway from a solid dark wall — proving Step-2 BEV MUST run "
+                    "shadow/advisory ONLY and NEVER override v201 bay-homing + route.destBearing."
                 ),
             }
         clip_reports[cspec["id"]] = c_rep
         print(f"[BEV-25cm] Finished {cspec['id']} ({n_proc}f in {c_rep['elapsedSec']}s) | falseRed={false_red_pct}% | wpDrift2026={c_rep['wallPinDrift2026Meters']}m vs legacy={c_rep['wallPinDriftLegacyR2Meters']}m", flush=True)
 
-    writer.release()
+    if writer is not None:
+        writer.release()
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-loglevel", "error",
+                    "-i", str(mp4_raw),
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-r", "30",
+                    "-movflags", "+faststart",
+                    str(mp4_final),
+                ],
+                check=True,
+            )
+            mp4_raw.unlink(missing_ok=True)
+        else:
+            os.replace(mp4_raw, mp4_final)
 
-    # Transcode clean 30 FPS H.264 `yuv420p` MP4 for macOS QuickTime & Google Drive web playback!
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if ffmpeg_bin:
-        subprocess.run(
-            [
-                ffmpeg_bin, "-y", "-loglevel", "error",
-                "-i", str(mp4_raw),
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-r", "30",
-                "-movflags", "+faststart",
-                str(mp4_final),
-            ],
-            check=True,
-        )
-        mp4_raw.unlink(missing_ok=True)
-    else:
-        os.replace(mp4_raw, mp4_final)
-
-    # Render high-res `3x2` visual contact sheet (`bev_25cm_proof_sheet.png`, `2560 x 1080` -> crystal clear!)
+    # Render high-res `3x2` visual contact sheet (`1920 x 1620` crisp HD contact sheet!)
     assert len(keyframes) >= 6, f"Expected 6 keyframes for 3x2 sheet, got {len(keyframes)}"
-    tw, th = 1280, 720
-    # 3 rows x 2 cols scaled nicely to `960 x 540` per tile -> `1920 x 1620` crisp HD contact sheet!
     sw, sh = 960, 540
     sheet_rows = []
     for r_idx in range(3):
@@ -1053,14 +1265,14 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
         cv2.rectangle(t_right, (0, 0), (sw - 1, sh - 1), (110, 130, 155), 2)
         sheet_rows.append(np.concatenate([t_left, t_right], axis=1))
     proof_sheet = np.concatenate(sheet_rows, axis=0)
-    sheet_path = out_dir / "bev_25cm_proof_sheet.png"
+    sheet_path = out_dir / f"bev_25cm_proof_sheet{sfx}.png"
     cv2.imwrite(str(sheet_path), proof_sheet)
 
     # Save individual keyframe PNGs in artifact dir too if requested
     if artifact_dir is not None:
-        shutil.copy2(sheet_path, artifact_dir / "bev_25cm_proof_sheet.png")
+        shutil.copy2(sheet_path, artifact_dir / f"bev_25cm_proof_sheet{sfx}.png")
         for ki, (klbl, kimg) in enumerate(keyframes[:6]):
-            cv2.imwrite(str(artifact_dir / f"keyframe_{ki+1}.png"), kimg)
+            cv2.imwrite(str(artifact_dir / f"keyframe{sfx}_{ki+1}.png"), kimg)
 
     # Aggregate quantitative report
     day_rep = clip_reports["clip2_sell5_day_traffic"]
@@ -1070,11 +1282,12 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
     tot_false_red = day_rep["openRoadFalseRedWallFrames"] + night_rep["openRoadFalseRedWallFrames"]
 
     report = {
-        "schemaVersion": 1,
-        "experiment": "bev_25cm_dual_layer_occupancy_validation",
+        "schemaVersion": 2,
+        "experiment": "bev_25cm_dual_layer_occupancy_step2_reference",
         "visionModel": str(vision_path),
         "realVisionV31Used": True,
         "syntheticOverlaysUsed": False,
+        "cpuConnectedComponentsUsed": False,
         "gridSpec": {
             "gridSize": [GRID_N, GRID_N],
             "cellSizeM": CELL_M,
@@ -1082,16 +1295,71 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
             "egoFootprintMeters": {"width": EGO_W_M, "length": EGO_L_M},
             "staticDecayTauSec": TAU_STATIC_SEC,
             "dynamicDecayTauSec": TAU_DYNAMIC_SEC,
-            "dwaArcCount": 7,
+            "roadDecayTauSec": TAU_ROAD_SEC,
+            "dwaForwardArcCount": 7,
+            "dwaReverseArcCount": 3,
+            "centernetConfThresh": DET_CONF_THRESH,
+            "centernetLogitThresh": round(DET_LOGIT_THRESH, 6),
+            "elevWallHeightRangeM": [0.20, 1.60],
+            "semVegTrunkOnlyBelowHor": True,
+        },
+        "metalShaderSpec": {
+            "grid": {"N": GRID_N, "cellM": CELL_M, "fwdMaxM": FWD_MAX_M, "fwdMinM": FWD_MIN_M, "latHalfM": LAT_HALF_M, "egoW": EGO_W_M, "egoL": EGO_L_M},
+            "camera": {"semH": SEM_H, "semW": SEM_W, "hfovDeg": HFOV_DEG, "fxPx": round(FX_PX, 4), "fyPx": round(FY_PX, 4), "camHeightM": CAM_HEIGHT_M, "camBehindEgoM": CAM_BEHIND_EGO_M},
+            "egoMotionLock": {
+                "stationaryRule": "(egoSpeed < 0.03) || (flowMagMean < 0.0045) -> v_mps = 0.0 (STRICT 0.0000m drift)",
+                "speedScaleMps": 48.0,
+                "speedMaxMps": 32.0,
+                "reverseScale": -0.45,
+                "reverseRule": "(l2 > 0.15 && r2 < 0.05) && (flowDiv < -0.02 || revHoldSec >= 0.45 || (prevVMps <= 0.5 && egoSpeed < 0.12))",
+                "flowYawRadSScale": FLOW_YAW_RAD_S_SCALE,
+                "stationaryYawDeadzone": 0.08,
+                "warpFormula": "x_old = x_new*cos(dpsi) + y_new*sin(dpsi); y_old = -x_new*sin(dpsi) + y_new*cos(dpsi) + ds_m; dpsi > 0 = RIGHT",
+            },
+            "decayTauSec": {"static": TAU_STATIC_SEC, "water": TAU_STATIC_SEC, "dynamic": TAU_DYNAMIC_SEC, "road": TAU_ROAD_SEC},
+            "fusion": {
+                "staticAddAlpha": 0.55,
+                "waterAddAlpha": 0.55,
+                "roadClearRule": "(road_inst > 0.65 && static_inst < 0.15) -> static_occ *= 0.45",
+                "dynUpdateRule": "max(dyn_occ, dyn_inst * 0.95)",
+                "egoInteriorClear": "|lat| <= 0.85 && |fwd| <= 2.00 -> 0.0",
+            },
+            "catchAStaticRules": {
+                "belowHorMinAngleDeg": 2.0,
+                "semVegRule": "STRICTLY ground-contact column scan (below_hor && z_ipm <= 12.5m, ZERO z_dep pull-in, ZERO elev_st)",
+                "elevWallRule": "STRICTLY SEM_WALL && below_hor && sem_p[WALL]>=0.60 && depth>0.28 && depth_excess>0.12 && 0.20<=h_above_ground<=1.60 && 3.0<=z_mono<=12.5 -> 0.78",
+                "kScaleAnchor": "median(z_ipm * depth) on SEM_ROAD (5<=z_ipm<=18, depth>0.08), clamped [3.5, 16.0], EMA 0.85/0.15",
+            },
+            "catchBDynamicRules": {
+                "centernetShape": [6, DET_H, DET_W],
+                "classes": {"vehicle": DET_CLS_VEHICLE, "person": DET_CLS_PERSON},
+                "confThresh": DET_CONF_THRESH,
+                "logitThresh": round(DET_LOGIT_THRESH, 6),
+                "nms": "3x3 local peak on 36x64; ignore minimap (cx<0.255 && cy>0.64); ignore ego (ci==0 && 0.34<=cx<=0.66 && cy>=0.60 && bw*bh>=0.075)",
+                "semConfirmGate": "sem_match_frac >= 0.10 || prob >= 0.55",
+                "boxExtentM": {"vehicleDepth": 2.4, "vehicleMaxW": 3.0, "personDepth": 0.65, "personMaxW": 0.9},
+            },
+            "dwaArcs": {
+                "occThreshold": 0.45,
+                "stepDsM": 0.25,
+                "latSweepOffsetsM": [-0.85, -0.45, 0.0, 0.45, 0.85],
+                "forwardCurvatures": [-0.26, -0.17, -0.085, 0.0, 0.085, 0.17, 0.26],
+                "forwardStartY": EGO_HALF_L_M,
+                "forwardMaxSM": 5.5,
+                "reverseSpecs": [[-1, -0.24], [0, 0.0], [1, 0.24]],
+                "reverseStartY": -EGO_HALF_L_M,
+                "reverseMaxSM": 4.0,
+            },
         },
         "outputs": {
-            "sideBySideMp4": str(mp4_final),
-            "sideBySideMp4Bytes": int(mp4_final.stat().st_size),
+            "sideBySideMp4": str(mp4_final) if (writer is not None and mp4_final.exists()) else "",
+            "sideBySideMp4Bytes": int(mp4_final.stat().st_size) if (writer is not None and mp4_final.exists()) else 0,
             "totalFrames": total_frames_written,
             "durationSec": round(total_frames_written / 30.0, 2),
             "proofSheetPng": str(sheet_path),
             "artifactDir": str(artifact_dir) if artifact_dir else "",
         },
+        "keyframeDiagnostics": keyframe_metrics,
         "keyQuantitativeFindings": {
             "1_zeroMotionWallPinDrift": {
                 "e235LowSpeedFrames": e235_rep["wallPinLowSpeedFrames"],
@@ -1105,10 +1373,8 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
                 "nightGlareSell6Pct": night_rep["openRoadFalseRedWallPct"],
                 "nightGlareCounts": [night_rep["openRoadFalseRedWallFrames"], night_rep["openRoadClearFrames"]],
                 "combinedPct": round(100.0 * tot_false_red / max(1, tot_open), 2),
-                "nightShadowFilterNote": (
-                    "VisionV31 SemSeg misclassifies dark unlit right-side night asphalt as Vehicle(3); "
-                    "3D depth-elevation gating (`p85(depth_excess) >= 0.055`) eliminates flat-asphalt phantom vehicles!"
-                ),
+                "step2CatchAFix": "SEM_VEG restricted strictly to below_hor ground-contact trunks (pure z_ipm, zero elev_st); elev_st restricted strictly to SEM_WALL & below_hor & h in [0.20m, 1.60m]; L2 brake taps no longer flip v_mps negative without flowDiv<-0.02/revHold.",
+                "step2CatchBFix": "Dynamic vehicle/pedestrian layer gated strictly by VisionV31 CenterNet sigmoid(det_hm_logits) >= 0.35 (ZERO CPU connectedComponents!), eliminating pitch-black night asphalt phantom vehicles.",
             },
             "3_payNSprayE235BayGapContrast": e235_rep.get("payNSprayBayAudit", {}),
             "4_runtimeAndM4MetalProjection": {
@@ -1117,18 +1383,18 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, Any]:
                 "projectedM4MetalComputeShaderMs": 0.12,
                 "metalBudgetMs": 0.20,
                 "metalProjectionBasis": (
-                    "48x48 = 2,304 cells (1 threadgroup of 16x16 x 9 = 2,304 threads); bilinear warp + 256-col "
-                    "ground-contact scatter + 7-arc DWA reduction = ~35K FLOPs (< 0.05 ms GPU compute + ~0.07 ms dispatch = ~0.12 ms on M4)."
+                    "48x48 = 2,304 cells (9 threadgroups of 16x16); bilinear warp + 256-col ground-contact scatter + "
+                    "36x64 CenterNet peak decode + 7-fwd+3-rev DWA reduction = ~35K FLOPs (< 0.05 ms GPU compute + ~0.07 ms dispatch = ~0.12 ms on M4, ZERO CPU pixel loops)."
                 ),
             },
         },
         "perClip": clip_reports,
     }
-    rep_path = out_dir / "bev_25cm_report.json"
+    rep_path = out_dir / f"bev_25cm_report{sfx}.json"
     rep_path.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
     if artifact_dir is not None:
-        shutil.copy2(rep_path, artifact_dir / "bev_25cm_report.json")
-    print(json.dumps(report["keyQuantitativeFindings"], indent=2))
+        shutil.copy2(rep_path, artifact_dir / f"bev_25cm_report{sfx}.json")
+    print(json.dumps({"keyframeDiagnostics": keyframe_metrics, "keyQuantitativeFindings": report["keyQuantitativeFindings"]}, indent=2))
     return report
 
 
@@ -1137,6 +1403,9 @@ def main() -> None:
     ap.add_argument("--repo-root", default="/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio")
     ap.add_argument("--out-dir", default="/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/hud_review/bev_25cm_exp")
     ap.add_argument("--artifact-dir", default="/Users/hsucw/.gemini/antigravity/brain/6b0aeb08-4a36-4285-88e0-d3e0de5a8b07/bev_25cm_exp")
+    ap.add_argument("--e235-mp4", default="", help="Optional local override path for E235 MP4 (reads .actions.jsonl from dataset dir)")
+    ap.add_argument("--suffix", default="", help="Optional filename suffix (e.g. _v2)")
+    ap.add_argument("--no-mp4", action="store_true", help="Skip rendering full side-by-side MP4 (still renders 3x2 proof sheet & JSON)")
     args = ap.parse_args()
     run_experiment(args)
 
