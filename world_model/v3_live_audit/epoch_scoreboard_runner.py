@@ -655,23 +655,59 @@ def _has_real_paynspray_menu_ocr(ocr_compact: str) -> bool:
 
 
 def _parse_payout_toast_usd(ocr_lines: List[str]) -> Tuple[bool, Optional[int]]:
-    """Detect verified GTA VI Pay 'n' Spray payout toast OCR ('已移交您'/'已元交您'/'已付款'/'已支付') + optional USD amount."""
+    """Detect verified GTA VI Pay 'n' Spray payout toast OCR + optional USD amount.
+
+    Strictly excludes fee/purchase receipts (e.g. TOPFUN RC Drone Van '頂趣無人機1/4 費用已支付' /
+    '支付入場費（$250）'), race timers, and save/load menus so paying a fee NEVER fires car_sold.
+    """
     if not ocr_lines:
         return False, None
     joined = _norm_ocr_digits(" ".join(str(x) for x in ocr_lines))
     compact = re.sub(r"\s+", "", joined).lower()
-    if any(bad in compact for bad in ("儲存遊戲", "載入遊戲", "savegame", "loadgame")):
+    reject_tokens = (
+        "儲存遊戲",
+        "載入遊戲",
+        "savegame",
+        "loadgame",
+        "費用已支付",
+        "已支付費用",
+        "費用",
+        "入場費",
+        "支付入場",
+        "頂趣",
+        "無人機",
+        "topfun",
+        "modelstore",
+        "leonida's#1rc",
+        "#1rc",
+        "標準時間",
+        "個人最佳",
+    )
+    if any(bad in compact for bad in reject_tokens):
         return False, None
-    toast_tokens = ("已移交您", "已移交", "已元交您", "已元交", "已付款", "已支付", "已交付您", "paidyou", "soldfor")
-    if not any(tok in compact for tok in toast_tokens):
+
+    unambiguous_tokens = ("已移交您", "已移交", "已元交您", "已元交", "已交付您", "已售出", "paidyou", "soldfor")
+    generic_tokens = ("已付款", "已支付")
+    sale_context_tokens = ("給點顏色噴漆店", "噴漆店", "出售", "已售出", "獲得", "+$")
+
+    has_unambiguous = any(tok in compact for tok in unambiguous_tokens)
+    has_generic = any(tok in compact for tok in generic_tokens)
+    if not (has_unambiguous or has_generic):
         return False, None
+
     payout: Optional[int] = None
-    m = re.search(r"\$\s*([0-9][0-9,]{1,9})", joined)
+    m = re.search(r"(?<!-)\$\s*([0-9][0-9,]{1,9})", joined)
     if m:
         try:
             payout = int(m.group(1).replace(",", ""))
         except Exception:
             payout = None
+
+    if not has_unambiguous:
+        # Generic '已付款'/'已支付' MUST carry either an explicit >= $500 sale payout OR Pay 'n' Spray / sale context.
+        has_sale_ctx = any(ctx in compact for ctx in sale_context_tokens)
+        if not ((payout is not None and payout >= 500) or has_sale_ctx):
+            return False, None
     return True, payout
 
 
@@ -2136,7 +2172,20 @@ class EpochScoreEngine:
 
         # Verified GTA VI Pay 'n' Spray payout toast ('已移交您'/'已元交您 $X') is ground-truth sale proof;
         # never let stale pre-shop cash deltas veto it (only veto if simultaneous red -$NNN fine on the same frame).
-        sell_sig_a = payout_toast_hit and sell_safety_ok and (not neg_cash_hit)
+        # If OCR missed the $ amount (payout_toast_usd is None), require shop/GPS corroboration and block lockpick/steal tags
+        # so uncorroborated fee/toast OCR hallucinations can never award a ghost sell.
+        payout_amount_or_corroborated = (
+            (payout_toast_usd is not None and payout_toast_usd >= 500)
+            or (
+                (
+                    has_shop_or_gps_corroboration
+                    or (t_sec - self._sell_menu_confirmed_t) <= 30.0
+                    or (t_sec - self._sell_modal_seen_t) <= 30.0
+                )
+                and (not any(bad in last_tag for bad in ("lockpick", "steal_target", "lock_acquire")))
+            )
+        )
+        sell_sig_a = payout_toast_hit and payout_amount_or_corroborated and sell_safety_ok and (not neg_cash_hit)
         # If payout toast arrives a few seconds after fsm_car_sold already logged with payoutUsd=None, backfill exact USD!
         if (
             sell_sig_a
@@ -4890,6 +4939,41 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     json.dumps(p_hyb, allow_nan=False)
     json.dumps(h_hyb, allow_nan=False)
 
+    # Scoreboard V2 Audit #29 (#1740 Exact E236 c16/c17 TOPFUN RC Drone Van Fee False-Sell Regression Guard):
+    # Paying the $250 RC Drone Van entry fee triggers '頂趣無人機1/4 費用已支付' ('Fee paid'), which previously
+    # matched generic '已支付' with payoutUsd=None! Must return (False, None) and award 0 sells while preserving
+    # genuine Pay 'n' Spray payout toasts ('已移交您 $3,060', '已元交您 $3,060', '已付款 $2,100', '已支付 $1,850').
+    e236_rc_c16 = ["TURFLV", "WONLINE！", "碩頂趣無人機1/4", "費用已支付", "LEONIDA'S #1 RC", "& MODEL STORE"]
+    e236_rc_c17 = ["FUIE", "1-999-TOPFUN", "頂趣無人機1/4", "費用已支付、", "LEONIDA'S #1RC", "& MODEL STORE"]
+    e236_rc_fee_prompt = ["支付入場費（$250）", "頂趣無人機1/4"]
+    assert _parse_payout_toast_usd(e236_rc_c16) == (False, None), "E236 c16 RC Drone Van '費用已支付' MUST be rejected"
+    assert _parse_payout_toast_usd(e236_rc_c17) == (False, None), "E236 c17 TOPFUN RC Drone Van '費用已支付' MUST be rejected"
+    assert _parse_payout_toast_usd(e236_rc_fee_prompt) == (False, None), "RC entry fee prompt MUST be rejected"
+    assert _parse_payout_toast_usd(["費用已支付"]) == (False, None), "Bare '費用已支付' fee toast MUST be rejected"
+    assert _parse_payout_toast_usd(["已支付"]) == (False, None), "Bare '已支付' without USD/shop context MUST be rejected"
+    assert _parse_payout_toast_usd(["已支付 $250"]) == (False, None), "Small $250 generic fee payment MUST be rejected"
+    assert _parse_payout_toast_usd(["給點顏色噴漆店", "已元交您 $3,060"]) == (True, 3060)
+    assert _parse_payout_toast_usd(["給點顏色噴漆店", "已移交您 $3,060"]) == (True, 3060)
+    assert _parse_payout_toast_usd(["已付款 $2,100"]) == (True, 2100)
+    assert _parse_payout_toast_usd(["已支付 $1,850"]) == (True, 1850)
+
+    eng_e236 = EpochScoreEngine(epoch_id=236, duration_sec=60, started_at_iso="2026-12-28T15:02:00+08:00")
+    for sec, ocr_rows in enumerate([e236_rc_fee_prompt, e236_rc_c16, e236_rc_c17, ["費用已支付"], ["已支付"]], start=1):
+        eng_e236.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.1, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": ocr_rows},
+            {"ok": True, "active": True, "stepCount": sec * 60, "activeCallStack": ["main_loop", "steal_and_sell_car", "qte_lockpick"], "lastTag": "pos:lockpick_wait_ring"},
+            dt_sec=1.0, minimap_diff=1.0,
+        )
+    # Even an unambiguous token with payoutUsd=None during on_foot lockpick without GPS/shop corroboration MUST award 0 sells!
+    eng_e236.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 0.9, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": ["已移交您"]},
+        {"ok": True, "active": True, "stepCount": 360, "activeCallStack": ["main_loop", "steal_and_sell_car", "qte_lockpick"], "lastTag": "pos:lockpick_wait_ring"},
+        dt_sec=1.0, minimap_diff=0.8,
+    )
+    assert eng_e236.milestone_counts["car_sold"] == 0 and not eng_e236.sell_events, (
+        f"E236 RC Drone Van / uncorroborated payoutUsd=None MUST award 0 sells: {eng_e236.sell_events}"
+    )
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -4908,7 +4992,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (28/28 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (29/29 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
