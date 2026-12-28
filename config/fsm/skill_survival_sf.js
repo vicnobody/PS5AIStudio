@@ -3252,10 +3252,21 @@
           }
           if (!confirmedInVehExitSw) {
             globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
-            // v141-pit166 (#1145 E166 c06 @10s -> @35s wooden pier walk-back into water):
-            // Arm a 5.5s post-swim inland escape sprint + 35s waterfront drop-off guard (works even without obs.waterFrac!)
-            globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 5.5;
+            // v141-pit166 + v208 (#1950 E254/E256 罪惡市河 canal-pier plunge cure):
+            // Arm an 8.0s post-swim inland escape retreat + 35s waterfront drop-off guard,
+            // and reset pier-trap breakout timers cleanly for the fresh dry-land exit!
+            globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 8.0;
             globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 35.0;
+            globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = 0.0;
+            globalThis.__POST_SWIM_CLIFF_CONFLICT_SEC__ = 0.0;
+            globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = 0.0;
+            globalThis.__POST_SWIM_CAM_TURN_CD_SEC__ = 0.0;
+            globalThis.__MARINA_PIER_STALL_SEC__ = 0.0;
+            globalThis.__MARINA_PIER_CLIFF_CONFLICT_SEC__ = 0.0;
+            globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 0.0;
+            globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = 0.0;
+            globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.0;
+            globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0.0;
           }
           return {
             ok: true,
@@ -4016,8 +4027,18 @@
     const stillWaterEnd = isInWaterNow(ctx.obs, ctx);
     if (!stillWaterEnd && ctx.obs && ctx.obs.s1 !== "in_vehicle") {
       globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
-      globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 5.5;
+      globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 8.0;
       globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 35.0;
+      globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = 0.0;
+      globalThis.__POST_SWIM_CLIFF_CONFLICT_SEC__ = 0.0;
+      globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = 0.0;
+      globalThis.__POST_SWIM_CAM_TURN_CD_SEC__ = 0.0;
+      globalThis.__MARINA_PIER_STALL_SEC__ = 0.0;
+      globalThis.__MARINA_PIER_CLIFF_CONFLICT_SEC__ = 0.0;
+      globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 0.0;
+      globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = 0.0;
+      globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.0;
+      globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0.0;
     }
     return {
       ok: !stillWaterEnd,

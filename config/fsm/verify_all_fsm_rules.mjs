@@ -28261,6 +28261,222 @@ test("Pit Stop 254 (v207 #1934/#1936 BEV V3.3 Empty-Grid Curved-Arc ±6m Lateral
   assert.equal(sawBlockedTaper, true, "genuine blocked curved arc (cmdArcClearM=6.0, cmdArcBlocked=true) MUST smoothly taper r2!");
 });
 
+test("Pit Stop 256 (v208 #1950 — 1/3 E254 Post-Swim Canal Pier Inland Retreat, Anti-Glare Pure-Camera Turn & Zero Mid-Pier Interruptions): (a) swim_to_shore_sf exiting water arms 8.0s __POST_SWIM_INLAND_SPRINT_SEC__, (b) facing canal cliff with sunlit concrete glare opposing landBearing (wA=0.50, wR=1.00, lB=-1.00, rR-rL=0.90) fires K6-clean pure-camera pos:post_swim_inland_cam_turn (stage=qte_lockpick, lx=0, ly=0, rx<-0.50 aligned with lB) within ~0.7s with ZERO relevel/dismiss interruptions, (c) once aligned inland (wA=0, wR=0.18, lB=-0.10) biases strictly LEFT away from wR=0.18 and holds past 8.0s until water<0.08!", () => {
+  // (a) Exiting water arms 8.0s post-swim inland retreat
+  const hSw = createHost({ matcher: () => 0.0 });
+  hSw.start("swim_to_shore_sf", { maxDurationSec: 6.0 });
+  for (let i = 0; i < 40; i++) {
+    const r = hSw.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.15, waterFrac: 0.0,
+      corridorRoad9: [0.2, 0.3, 0.4, 0.4, 0.4, 0.3, 0.2, 0.1, 0.0],
+      minimapGeo: { landConf: 0.85, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.20, landBearing: -0.4, roadAhead: 0.5 },
+    }));
+    if (r.done) break;
+  }
+  assert.ok(Number(hSw.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) >= 7.5, "v208 reached_shore must arm >=8.0s __POST_SWIM_INLAND_SPRINT_SEC__!");
+
+  // (b) E254 c10/c18 canal pier sunlit glare opposing landBearing=-1.00 -> pure-camera inland turn (ZERO relevel/dismiss!)
+  const hE254 = createHost({ matcher: () => 0.0 });
+  hE254.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 8.0;
+  hE254.sandbox.globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 35.0;
+  hE254.sandbox.globalThis.matchPhoneBackCircle = () => true; // simulate bright waterfront reflection false-positive!
+  hE254.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, disableSurvivalReflex: true });
+  let camTurnTicks = 0;
+  let camTurnWrongSign = 0;
+  let relevelOrDismiss = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hE254.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.0, lowerCenterVehFrac: 0.0, roadFrac: 0.05, flowMagMean: 0.008,
+      upperHoodLCR: [0.60, 0.64, 0.80],
+      corridorDepth9: [0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.85, 0.90, 0.95, 0.95], // glare roadDrySign=+1 fighting lB=-1.00!
+      minimapGeo: { landConf: 0.90, waterAhead: 0.50, waterLeft: 0.0, waterRight: 1.00, landBearing: -1.00, roadAhead: 0.30 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const tag = String(r.action.tag || "");
+    if (tag.includes("relevel_") || tag.includes("dismiss_onfoot")) relevelOrDismiss++;
+    if (tag === "pos:post_swim_inland_cam_turn") {
+      camTurnTicks++;
+      assert.equal(r.action.lx, 0, "pure-camera inland turn must keep lx===0!");
+      assert.equal(r.action.ly, 0, "pure-camera inland turn must keep ly===0!");
+      assert.deepEqual(Array.from(r.action.buttons || []), []);
+      if (r.action.rx >= -0.50) camTurnWrongSign++;
+    }
+  }
+  assert.equal(relevelOrDismiss, 0, `must NEVER interrupt post-swim inland retreat with relevel/dismiss, got ${relevelOrDismiss}`);
+  assert.ok(camTurnTicks >= 5, `sunlit glare opposing lB=-1.00 must trigger pos:post_swim_inland_cam_turn within ~0.7s, got ${camTurnTicks}`);
+  assert.equal(camTurnWrongSign, 0, "post_swim_inland_cam_turn must strictly rotate LEFT (rx<-0.50) along lB=-1.00!");
+
+  // (c) Aligned inland with slight side water (wR=0.18, lB=-0.10): biases LEFT away from wR and extends hold past 8s until w<0.08!
+  const hHold = createHost({ matcher: () => 0.0 });
+  hHold.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 8.0;
+  hHold.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let biasedLeftTicks = 0;
+  let heldPast8s = false;
+  let exitedOnDryRoad = false;
+  for (let i = 0; i < 125; i++) {
+    const clearInland = i >= 95;
+    const r = hHold.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 3.5, roadFrac: clearInland ? 0.35 : 0.10, vehFrac: 0.0, waterFrac: 0.0,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9:  clearInland ? [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5] : [0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.6, 0.7, 0.8],
+      minimapGeo: { landConf: 0.90, waterAhead: 0.0, waterLeft: 0.0, waterRight: clearInland ? 0.0 : 0.18, landBearing: clearInland ? 0.0 : -0.10, roadAhead: 0.80 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:post_swim_inland_sprint") {
+      if (!clearInland && r.action.lx < -0.25 && r.action.ly === -1.0) biasedLeftTicks++;
+      if (i >= 85 && !clearInland) heldPast8s = true;
+    } else if (clearInland) {
+      exitedOnDryRoad = true;
+      break;
+    }
+  }
+  assert.ok(biasedLeftTicks >= 70, `must steer strictly LEFT away from wR=0.18 even when |lB|=0.10<0.15, got ${biasedLeftTicks}`);
+  assert.equal(heldPast8s, true, "must hold post_swim_inland_sprint past 8.0s while wR=0.18 >= 0.08!");
+  assert.equal(exitedOnDryRoad, true, "must cleanly exit post_swim_inland_sprint once deep inland dry road (w=0) reached!");
+});
+
+test("Pit Stop 256 (v208 #1950/#1951 — 2/3 E256 Wooden Marina Pier 28k-Frame Railing Glare & Under-Deck Beam Deadlock Cure): (a) E256 c07..c13 wooden railing glare opposing landBearing=-0.95 triggers K6-clean pos:marina_pier_cam_turn (stage=qte_lockpick, lx=0, ly=0, rx<-0.65) in <1s with 0 opposite-sign fighting and 0 square vaults facing water, (b) E256 c15..c17 under-deck beams (wA=0, uC=0.00, flow=0.004) strips cross, fires K6-clean pos:marina_pier_vault_square (stage=qte_mash_square, buttons=['square']) at ~2.2s, and escalates to pos:marina_pier_pin_detour (ly=+0.48 back-out then open-side strafe, 0 K6 masks) at ~3.0s!", () => {
+  // (a) E256 c07..c13 railing glare phase-lock breakout
+  const hRail = createHost({ matcher: () => 0.0 });
+  hRail.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let camTurnTicks = 0;
+  let squareFacingWater = 0;
+  for (let i = 0; i < 35; i++) {
+    const r = hRail.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.4, flowMagMean: 0.002, minimapDiff: 2.5, vehFrac: 0.08,
+      upperHoodLCR: [0.48, 0.36, 0.16],
+      corridorDepth9: [0.5, 0.5, 0.4, 0.36, 0.36, 0.3, 0.25, 0.2, 0.16],
+      corridorRoad9:  [0.60, 0.62, 0.61, 0.61, 0.70, 0.94, 0.94, 0.94, 0.94], // sunlit pier planks rR-rL=0.33 >= 0.25!
+      minimapGeo: { landConf: 0.85, waterAhead: 0.64, waterLeft: 0.0, waterRight: 0.54, landBearing: -0.95, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:marina_pier_cam_turn") {
+      camTurnTicks++;
+      assert.equal(r.action.lx, 0);
+      assert.equal(r.action.ly, 0);
+      assert.ok(r.action.rx <= -0.65, `marina_pier_cam_turn must turn strictly LEFT along lB=-0.95, got rx=${r.action.rx}`);
+      assert.deepEqual(Array.from(r.action.buttons || []), []);
+    }
+    if ((r.action.buttons || []).includes("square")) squareFacingWater++;
+  }
+  assert.ok(camTurnTicks >= 10, `E256 c07..c13 railing glare must trigger pos:marina_pier_cam_turn, got ${camTurnTicks}`);
+  assert.equal(squareFacingWater, 0, "must NEVER press square vault while facing water (wA=0.64)!");
+
+  // (b) E256 c15..c17 under-deck beam pin (wA=0, uC=0.00, flow=0.004) -> strip cross, vault square, then back-out detour!
+  const hBeam = createHost({ matcher: () => 0.0 });
+  hBeam.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let vaultTicks = 0;
+  let detourBackTicks = 0;
+  let detourStrafeTicks = 0;
+  let crossIntoZeroBeam = 0;
+  for (let i = 0; i < 75; i++) {
+    const r = hBeam.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.3, flowMagMean: 0.004, minimapDiff: 1.1, vehFrac: 0.08,
+      upperHoodLCR: [0.22, 0.0, 0.0],
+      corridorDepth9: [0.28, 0.24, 0.20, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0],
+      corridorRoad9:  [0.9, 0.9, 0.9, 0.9, 0.8, 0.6, 0.5, 0.4, 0.3],
+      minimapGeo: { landConf: 0.90, waterAhead: 0.0, waterLeft: 0.52, waterRight: 0.0, landBearing: 0.79, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:marina_pier_escape" && (r.action.buttons || []).includes("cross")) crossIntoZeroBeam++;
+    if (r.action.tag === "pos:marina_pier_vault_square") {
+      vaultTicks++;
+      assert.deepEqual(Array.from(r.action.buttons || []), ["square"]);
+    }
+    if (r.action.tag === "pos:marina_pier_pin_detour") {
+      if (r.action.ly >= 0.40 && r.action.ly < 0.55) detourBackTicks++;
+      else if (r.action.ly <= -0.50) detourStrafeTicks++;
+      assert.deepEqual(Array.from(r.action.buttons || []), []);
+    }
+  }
+  assert.equal(crossIntoZeroBeam, 0, "marina_pier_escape must NEVER mash cross sprint into uC=0.00 beams!");
+  assert.ok(vaultTicks >= 2, `must emit K6-clean pos:marina_pier_vault_square at >=2.2s stall, got ${vaultTicks}`);
+  assert.ok(detourBackTicks >= 8 && detourStrafeTicks >= 10, `must escalate to pos:marina_pier_pin_detour back-out (${detourBackTicks}) + open-side strafe (${detourStrafeTicks})!`);
+});
+
+test("Pit Stop 256 (v208 #1950 — 3/3 Docked-Yacht steal_car Veto, Pier Back-Step Ban & Non-Zombie Resets): (a) E256 c13 yacht L35P (vehFrac=0.17, qteCls=0, wA=0.79 + 1-frame wA=0.00 flicker while __MARINA_PIER_RECENT_SEC__>0) NEVER enters steal_car or relevel_horizon_jog, (b) railing_uturn_escape near canal bank (wL=0.35, lB=+0.85) pivots at ly===0.0 inland RIGHT (NEVER ly===1.0 backward off pier!), (c) in_vehicle and loading cleanly reset all v208 pier globals (non-zombie)!", () => {
+  // (a) Docked yacht steal_car veto across 1-frame wA=0.00 flicker
+  const hY = createHost({ matcher: () => 0.0 });
+  hY.sandbox.globalThis.__MARINA_PIER_RECENT_SEC__ = 6.0;
+  hY.sandbox.registerSkill("lock_and_approach_target", function* () {
+    yield { lx: -0.7, ly: 0.0, rx: -0.35, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:marina_pier_escape" };
+    return { ok: false, reason: "acquire_timeout", finalVehBox: null };
+  });
+  hY.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, disableSurvivalReflex: true });
+  let yachtStealTicks = 0;
+  let relevelTicks = 0;
+  for (let i = 0; i < 35; i++) {
+    const flicker = i === 1;
+    const r = hY.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.17, lowerCenterVehFrac: 0.10, roadFrac: 0.05,
+      upperHoodLCR: [0.30, 0.25, 0.20],
+      corridorDepth9: [0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4],
+      corridorRoad9:  [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+      minimapGeo: flicker
+        ? { landConf: 0.56, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 1.0 }
+        : { landConf: 0.88, waterAhead: 0.79, waterLeft: 0.0, waterRight: 0.48, landBearing: -0.95, roadAhead: 0.20 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const tag = String(r.action.tag || "");
+    if (tag.includes("steal_hold_tri") || tag.includes("lockpick_wait_ring") || tag.includes("steal_break_window")) yachtStealTicks++;
+    if (tag.includes("relevel_")) relevelTicks++;
+  }
+  assert.equal(yachtStealTicks, 0, `must NEVER steal_car a docked yacht across 1-frame flicker, got ${yachtStealTicks}`);
+  assert.equal(relevelTicks, 0, `must NEVER run relevel_* on marina pier cliff, got ${relevelTicks}`);
+
+  // (b) railing_uturn_escape near canal bank (wL=0.35, lB=+0.85) -> ly===0.0, lx>0, rx>0!
+  const hRu = createHost({ matcher: () => 0.0 });
+  hRu.sandbox.registerSkill("lock_and_approach_target", function* () {
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:mock_timeout" };
+    return { ok: false, reason: "railing_trap_escaped", finalVehBox: null };
+  });
+  hRu.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, disableSurvivalReflex: true });
+  let ruTicks = 0;
+  let ruBackOnPier = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hRu.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, qteCls: 0, vehFrac: 0.0, roadFrac: 0.15,
+      upperHoodLCR: [0.35, 0.35, 0.65],
+      corridorDepth9: [0.4, 0.4, 0.4, 0.4, 0.4, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      minimapGeo: { landConf: 0.92, waterAhead: 0.0, waterLeft: 0.35, waterRight: 0.0, landBearing: 0.85, roadAhead: 0.10 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:railing_uturn_escape") {
+      ruTicks++;
+      if (r.action.ly > 0.01) ruBackOnPier++;
+      assert.ok(r.action.lx > 0.50 && r.action.rx > 0.30, `railing_uturn_escape near wL=0.35 must turn inland RIGHT, got lx=${r.action.lx} rx=${r.action.rx}`);
+    }
+  }
+  assert.ok(ruTicks >= 5, `must emit pos:railing_uturn_escape, got ${ruTicks}`);
+  assert.equal(ruBackOnPier, 0, `railing_uturn_escape near canal bank must NEVER walk backward (ly>0), got ${ruBackOnPier}`);
+
+  // (c) Non-zombie resets on in_vehicle and loading
+  for (const state of ["in_vehicle", "loading"]) {
+    const hClr = createHost({ matcher: () => 0.0 });
+    hClr.sandbox.globalThis.__MARINA_PIER_STALL_SEC__ = 4.5;
+    hClr.sandbox.globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 1.2;
+    hClr.sandbox.globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.2;
+    hClr.sandbox.globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 2.5;
+    hClr.sandbox.globalThis.__MARINA_PIER_RECENT_SEC__ = 5.0;
+    hClr.sandbox.globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = 9.0;
+    hClr.sandbox.globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = 1.0;
+    hClr.start("lock_and_approach_target", { timeoutSec: 4.0 });
+    hClr.tick(makeObs({ dt: 0.10, s1: state, engineRunning: state === "in_vehicle" }));
+    assert.equal(hClr.sandbox.globalThis.__MARINA_PIER_STALL_SEC__, 0, `${state} must reset __MARINA_PIER_STALL_SEC__`);
+    assert.equal(hClr.sandbox.globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__, 0, `${state} must reset __MARINA_PIER_CAM_TURN_LEFT_SEC__`);
+    assert.equal(hClr.sandbox.globalThis.__MARINA_PIER_VAULT_LEFT_SEC__, 0, `${state} must reset __MARINA_PIER_VAULT_LEFT_SEC__`);
+    assert.equal(hClr.sandbox.globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__, 0, `${state} must reset __MARINA_PIER_DETOUR_LEFT_SEC__`);
+    assert.equal(hClr.sandbox.globalThis.__MARINA_PIER_RECENT_SEC__, 0, `${state} must reset __MARINA_PIER_RECENT_SEC__`);
+    assert.equal(hClr.sandbox.globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__, 0, `${state} must reset __POST_SWIM_INLAND_HOLD_TOTAL_SEC__`);
+    assert.equal(hClr.sandbox.globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__, 0, `${state} must reset __POST_SWIM_CAM_TURN_LEFT_SEC__`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

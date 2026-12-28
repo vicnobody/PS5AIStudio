@@ -658,11 +658,44 @@
     };
   }
 
+  function resetV208WaterfrontEscapeState() {
+    globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = 0.0;
+    globalThis.__POST_SWIM_CLIFF_CONFLICT_SEC__ = 0.0;
+    globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = 0.0;
+    globalThis.__POST_SWIM_CAM_TURN_CD_SEC__ = 0.0;
+    globalThis.__POST_SWIM_CAM_TURN_SIGN__ = 0.0;
+    globalThis.__MARINA_PIER_STALL_SEC__ = 0.0;
+    globalThis.__MARINA_PIER_CLIFF_CONFLICT_SEC__ = 0.0;
+    globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 0.0;
+    globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = 0.0;
+    globalThis.__MARINA_PIER_CAM_TURN_SIGN__ = 0.0;
+    globalThis.__MARINA_PIER_CAM_TURN_COUNT__ = 0;
+    globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.0;
+    globalThis.__MARINA_PIER_VAULT_CD_SEC__ = 0.0;
+    globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0.0;
+    globalThis.__MARINA_PIER_DETOUR_SIGN__ = 1.0;
+    globalThis.__MARINA_PIER_DETOUR_CYCLE__ = 0;
+    globalThis.__MARINA_PIER_RECENT_SEC__ = 0.0;
+  }
+
+  // Exact mirror of immutable static_guards.js camera-space `corridorRoad9` cross-modal sign veto so
+  // waterfront pier escape can detect sunlit-wood / concrete glare conflicts and rotate camera cleanly inland!
+  function computeStaticGuardRoadDrySign(obsR) {
+    const r9g = Array.isArray(obsR && obsR.corridorRoad9) && obsR.corridorRoad9.length >= 9 ? obsR.corridorRoad9 : null;
+    if (!r9g) return 0;
+    const rLeftAvg = ((Number(r9g[0]) || 0) + (Number(r9g[1]) || 0) + (Number(r9g[2]) || 0) + (Number(r9g[3]) || 0)) * 0.25;
+    const rRightAvg = ((Number(r9g[5]) || 0) + (Number(r9g[6]) || 0) + (Number(r9g[7]) || 0) + (Number(r9g[8]) || 0)) * 0.25;
+    if ((rRightAvg - rLeftAvg) >= 0.25 && rRightAvg >= 0.30) return 1.0;
+    if ((rLeftAvg - rRightAvg) >= 0.25 && rLeftAvg >= 0.30) return -1.0;
+    return 0;
+  }
+
   function* lock_and_approach_target(ctx, cfg) {
     const stepDt = makeDtTracker();
     const c = cfg && typeof cfg === "object" ? cfg : {};
 
     if (ctx.obs && ctx.obs.s1 === "menu") {
+      resetV208WaterfrontEscapeState();
       return { ok: false, reason: "aborted_in_menu", finalVehBox: null };
     }
     const initObsEntry = ctx.obs || {};
@@ -677,11 +710,12 @@
       (Number(initObsEntry.minimapGpsConf) || 0) < 0.25
     );
     if (ctx.obs && ctx.obs.s1 === "in_vehicle" && Boolean(ctx.obs.engineRunning) && !entryTrafficNoEgo) {
-      // v142-pit167 (#1153 audit nit 1) + v143-pit168 + v176: clear post-swim, seated-frozen, & marina-yacht timers on vehicle entry!
+      // v142-pit167 (#1153 audit nit 1) + v143-pit168 + v176 + v208: clear post-swim, seated-frozen, marina-yacht, & pier-escape timers on vehicle entry!
       globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
       globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
       globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
       globalThis.__MARINA_YACHT_VETO_SEC__ = 0;
+      resetV208WaterfrontEscapeState();
       return { ok: true, reason: "already_in_vehicle", finalVehBox: null };
     }
 
@@ -858,6 +892,7 @@
     let postSwimInlandElapsed = 0.0;
     let postSwimSprintClock = 0.0;
     let postSwimNightTurnSign = 0.0;
+    let postSwimInlandSign = 0.0;
     let nightWaterEdgeSign = 0.0;
     let seawallLadderStallSec = 0.0;
     let seawallLadderClimbLeftSec = 0.0;
@@ -1142,18 +1177,23 @@
 
     while (
       totalElapsed < resolveLiveConfig().timeoutSec ||
+      (Number(globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0) ||
       (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0) ||
       (Number(globalThis.__PARK_ROAD_EXIT_LEFT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0)
     ) {
       const o = resolveLiveConfig();
       const obs = ctx.obs || {};
       if (obs.s1 === "menu") {
+        resetV208WaterfrontEscapeState();
         return {
           ok: false,
           reason: "aborted_in_menu",
           finalVehBox: track.lastBox,
           stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
         };
+      }
+      if (obs.s1 === "loading" || obs.s1 === "cutscene" || obs.s1 === "map") {
+        resetV208WaterfrontEscapeState();
       }
       // Pit Stop 38 (#628): Never lock onto passing sailboats/jet-skis while swimming in water!
       const S_wat = globalThis.__FSM_SURVIVAL_SF__;
@@ -1164,6 +1204,7 @@
         globalThis.__PARK_NO_ROAD_SEC__ = 0;
         globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = 0;
         globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = 0;
+        resetV208WaterfrontEscapeState();
         return {
           ok: false,
           reason: "interrupt_in_water",
@@ -1218,6 +1259,7 @@
           globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = 0;
           globalThis.__PARK_ROAD_EXIT_SWEEP_SEC__ = 0;
           globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = 0;
+          resetV208WaterfrontEscapeState();
           return {
             ok: true,
             reason: "already_in_vehicle",
@@ -1251,6 +1293,9 @@
       }
       if (Number.isFinite(globalThis.__MARINA_YACHT_VETO_SEC__) && globalThis.__MARINA_YACHT_VETO_SEC__ > 0) {
         globalThis.__MARINA_YACHT_VETO_SEC__ = Math.max(0.0, globalThis.__MARINA_YACHT_VETO_SEC__ - dtProbe);
+      }
+      if (Number.isFinite(globalThis.__MARINA_PIER_RECENT_SEC__) && globalThis.__MARINA_PIER_RECENT_SEC__ > 0) {
+        globalThis.__MARINA_PIER_RECENT_SEC__ = Math.max(0.0, globalThis.__MARINA_PIER_RECENT_SEC__ - dtProbe);
       }
       if (obs.s1 === "on_foot") {
         const lConf = mgPier ? (Number(mgPier.landConf) || 0.0) : 0.0;
@@ -1466,11 +1511,16 @@
         seawallLadderClimbLeftSec = 0.0;
       }
 
-      // v141-pit166 (#1145 E166 c06 @10s -> @35s): Post-Swim Inland Escape Sprint (`5.5s`, K6 `on_foot` clean!).
-      // Immediately after climbing out of water onto a wooden pier/seawall (`__POST_SWIM_INLAND_SPRINT_SEC__ > 0`),
-      // DO NOT spin in place on the pier edge hunting cars! Sprint decisively INLAND toward `landBearing` or
-      // highest dry `corridorRoad9`/`corridorDepth9` bin (pivoting cleanly at `ly=0` if `waterAhead >= 0.20`
-      // OR facing a dead-ahead zero-road drop-off while dry road lies to the side!) until deep inland!
+      // v141-pit166 (#1145 E166 c06) + v208 (#1950 E254 c09..c18 & E256 c05..c06 罪惡市河 Canal-Pier Retreat Cure!):
+      // Immediately after climbing out of water onto a wooden/concrete pier (`__POST_SWIM_INLAND_SPRINT_SEC__ > 0`):
+      //   1) Hold inland retreat until truly clear of water (`wA/wL/wR < 0.08`, strictly capped at 12.0s non-zombie!).
+      //   2) Turn-camera-first (`ly=0, buttons=[]`) strictly toward pure minimap `landBearing`/dry side whenever
+      //      `wA >= 0.15`, narrow pier (`wL >= 0.65 && wR >= 0.65`), or sharp sideways inland bearing (`|lB| >= 0.72` with side water).
+      //   3) When sunlit pier glare flips immutable `static_guards` `roadDrySign` opposite `landBearing` (E254 c10/c18!)
+      //      or cliff pivot stalls >= 2.2s, run K6-clean pure-camera `stage: "qte_lockpick"` (`pos:post_swim_inland_cam_turn`,
+      //      `lx=0, ly=0, rx=drySign*0.72, ry=-0.10, buttons=[]`) to rotate cleanly 120°+ inland with ZERO footsteps!
+      //   4) Once facing inland (`wA < 0.15`), steer strictly away from `wL/wR >= 0.12` even if `|lB| < 0.15`, and suppress
+      //      erratic `cross` sprint while bordering water (`wL/wR >= 0.22 || wA >= 0.08`).
       if (
         obs.s1 === "on_foot" &&
         Number.isFinite(globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) &&
@@ -1484,22 +1534,74 @@
         const psWR = mgPier ? (Number(mgPier.waterRight) || 0.0) : 0.0;
         const psWaterSum = psWA + psWL + psWR;
         const psLB = (mgPier && Number.isFinite(Number(mgPier.landBearing))) ? clamp(Number(mgPier.landBearing), -1.0, 1.0) : 0.0;
+        const psWaterFrac = Number(obs.waterFrac) || 0.0;
+        const psSirenAll3 = Boolean(psWA >= 0.85 && psWL >= 0.85 && psWR >= 0.85 && psWaterFrac < 0.08);
         const psMaxRoad9 = corridor.hasR ? corridor.maxRoad9 : 0.0;
         const psCenterRoadAvg = ((Number(corridor.R[3]) || 0) + (Number(corridor.R[4]) || 0) + (Number(corridor.R[5]) || 0)) / 3.0;
         const psLeftRoadMax = Math.max(Number(corridor.R[0]) || 0, Number(corridor.R[1]) || 0, Number(corridor.R[2]) || 0);
         const psRightRoadMax = Math.max(Number(corridor.R[6]) || 0, Number(corridor.R[7]) || 0, Number(corridor.R[8]) || 0);
+        const psClearOfAllWater = Boolean(
+          psMgConf < 0.25 || psSirenAll3 || (psWA < 0.08 && psWL < 0.08 && psWR < 0.08)
+        );
         const deepInlandNow = Boolean(
           postSwimInlandElapsed >= 2.5 &&
           psMaxRoad9 >= 0.50 &&
           (Number(obs.roadFrac) || 0) >= 0.25 &&
-          (psMgConf < 0.25 || psWaterSum < 0.10) &&
-          (Number(obs.waterFrac) || 0) < 0.10
+          psClearOfAllWater &&
+          psWaterFrac < 0.08
         );
         if (deepInlandNow) {
           globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0.0;
+          globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = 0.0;
+          globalThis.__POST_SWIM_CLIFF_CONFLICT_SEC__ = 0.0;
+          globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = 0.0;
           postSwimInlandElapsed = 0.0;
         } else {
-          globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = Math.max(0.0, globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ - dtProbe);
+          let psHoldTot = (Number(globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__) || 0.0) + dtProbe;
+          globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = psHoldTot;
+          let psCamCd = Math.max(0.0, (Number(globalThis.__POST_SWIM_CAM_TURN_CD_SEC__) || 0.0) - dtProbe);
+          globalThis.__POST_SWIM_CAM_TURN_CD_SEC__ = psCamCd;
+          let psCamLeft = Number(globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__) || 0.0;
+          let psConflictSec = Number(globalThis.__POST_SWIM_CLIFF_CONFLICT_SEC__) || 0.0;
+
+          const psHasFlow = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+          const psFlowVal = psHasFlow ? Number(obs.flowMagMean) : 99.0;
+          const psDrySign = (psMgConf >= 0.25 && !psSirenAll3)
+            ? (Math.abs(psLB) >= 0.15
+              ? (psLB >= 0 ? 1.0 : -1.0)
+              : (Math.abs(psWL - psWR) >= 0.05 ? (psWL > psWR ? 1.0 : -1.0) : (postSwimInlandSign !== 0.0 ? postSwimInlandSign : -1.0)))
+            : (postSwimInlandSign !== 0.0 ? postSwimInlandSign : -1.0);
+          if (psMgConf >= 0.25 && !psSirenAll3) {
+            postSwimInlandSign = psDrySign;
+          }
+
+          // Anti-glare / pinned-cliff pure-camera inland turn detector (`stage: "qte_lockpick"`, 0 K6 masks, lx=0, ly=0!)
+          const psRoadDry = computeStaticGuardRoadDrySign(obs);
+          const psGlareConflict = Boolean(psMgConf >= 0.25 && !psSirenAll3 && psWA >= 0.30 && psRoadDry !== 0 && psRoadDry !== psDrySign);
+          const psCliffStall = Boolean(psMgConf >= 0.25 && !psSirenAll3 && psWA >= 0.30 && ((psHasFlow && psFlowVal < 0.010) || psWA >= 0.50));
+          if (psCamLeft <= 0.0 && psCamCd <= 0.0) {
+            if (psGlareConflict) {
+              psConflictSec += dtProbe * 3.5;
+            } else if (psCliffStall) {
+              psConflictSec += dtProbe;
+            } else {
+              psConflictSec = Math.max(0.0, psConflictSec - dtProbe * 2.0);
+            }
+            if ((psConflictSec + 1e-6) >= 2.2) {
+              psCamLeft = 1.35;
+              globalThis.__POST_SWIM_CAM_TURN_SIGN__ = psDrySign;
+              psConflictSec = 0.0;
+            }
+          }
+          globalThis.__POST_SWIM_CLIFF_CONFLICT_SEC__ = psConflictSec;
+
+          // Hold inland retreat cleanly up to 12.0s total cap while water still borders Jason (`wA/wL/wR >= 0.08`)!
+          const psDecRate = psCamLeft > 0.0 ? 0.25 : 1.0;
+          let psRemainNext = Math.max(0.0, globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ - dtProbe * psDecRate);
+          if (psRemainNext <= 0.25 && !psClearOfAllWater && psHoldTot < 12.0) {
+            psRemainNext = 0.50;
+          }
+          globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = psRemainNext;
           postSwimInlandElapsed += dtProbe;
           postSwimSprintClock += dtProbe;
           track.locked = false;
@@ -1507,7 +1609,6 @@
           closeContactStreakSec = 0.0;
           phase = "acquire_target";
           const psSprintTap = (postSwimSprintClock % 0.36) < 0.16;
-          const psWaterFrac = Number(obs.waterFrac) || 0.0;
           const psAheadZeroRoadDropOff = Boolean(
             corridor.hasR &&
             psMaxRoad9 >= 0.35 &&
@@ -1515,17 +1616,49 @@
             (Number(corridor.R[4]) || 0) < 0.08 &&
             Math.abs(psLeftRoadMax - psRightRoadMax) >= 0.25
           );
-          // v152-pit179 (#1221/#1222 E179 c08 f=810..890 & f=1030..1100 nighttime dark river pier re-drop!):
-          // At night `minimapGeo.landConf` drops to `0.00` (dark purple river minimap). NEVER sprint forward
-          // (`ly=-1.0 + cross`) into `waterFrac >= 0.16` OR pitch-black zero-road void (`psMaxRoad9 < 0.15` when
-          // `psMgConf < 0.25`)! Pivot cleanly in place (`ly=0`, constant single-sign `|rx|=0.45`, `buttons=[]`)
-          // until dry inland road lights up ahead!
           const psNightWaterOrVoidDropOff = Boolean(
             psWaterFrac >= 0.16 ||
             (psMgConf < 0.25 && corridor.hasR && psMaxRoad9 < 0.15)
           );
-          if (psMgConf >= 0.25 && psWA >= 0.20) {
-            const drySidePs = psWL <= psWR ? -1.0 : 1.0;
+          const psNeedTurnCameraFirst = Boolean(
+            psMgConf >= 0.25 && !psSirenAll3 && (
+              psWA >= 0.15 ||
+              (psWL >= 0.65 && psWR >= 0.65) ||
+              (Math.max(psWL, psWR) >= 0.25 && Math.abs(psLB) >= 0.72)
+            )
+          );
+
+          if (psCamLeft > 0.0) {
+            if (psMgConf >= 0.25 && !psSirenAll3 && psWA < 0.12 && Math.abs(psLB) < 0.45) {
+              psCamLeft = 0.0;
+              globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = 0.0;
+              globalThis.__POST_SWIM_CAM_TURN_CD_SEC__ = 2.5;
+            } else {
+              psCamLeft = Math.max(0.0, psCamLeft - dtProbe);
+              globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = psCamLeft;
+              if (psCamLeft <= 0.0) globalThis.__POST_SWIM_CAM_TURN_CD_SEC__ = 2.5;
+              const camTurnSignPs = (Number(globalThis.__POST_SWIM_CAM_TURN_SIGN__) || psDrySign) >= 0 ? 1.0 : -1.0;
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: round4(camTurnSignPs * 0.72),
+                ry: -0.10,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "qte_lockpick",
+                tag: "pos:post_swim_inland_cam_turn",
+              };
+              const psDtCam = stepDt(ctx.obs);
+              totalElapsed += psDtCam;
+              continue;
+            }
+          }
+
+          if (psNeedTurnCameraFirst) {
+            const drySidePs = psWA >= 0.20 && Math.abs(psWL - psWR) >= 0.12
+              ? (psWL <= psWR ? -1.0 : 1.0)
+              : psDrySign;
             yield {
               lx: round4(drySidePs * 0.75),
               ly: 0.0,
@@ -1569,8 +1702,12 @@
           } else {
             postSwimNightTurnSign = 0.0;
             let psSteer = 0.0;
-            if (psMgConf >= 0.25 && Math.abs(psLB) >= 0.15) {
+            if (psMgConf >= 0.25 && !psSirenAll3 && Math.abs(psLB) >= 0.15) {
               psSteer = clamp(psLB * 0.85, -0.80, 0.80);
+            } else if (psMgConf >= 0.25 && !psSirenAll3 && (psWL >= 0.12 || psWR >= 0.12)) {
+              // Strictly bias away from side canal bank even when |landBearing| < 0.15 (cures E256 c05 t=60.5s!)
+              const bankBias = psWL > psWR ? 1.0 : -1.0;
+              psSteer = clamp(bankBias * Math.max(0.35, Math.max(psWL, psWR) * 1.4), -0.75, 0.75);
             } else {
               let bestPsIdx = 4;
               let bestPsSc = -1.0;
@@ -1584,12 +1721,13 @@
               }
               psSteer = clamp((bestPsIdx - 4) * 0.20, -0.75, 0.75);
             }
+            const psNearSideBank = Boolean(psMgConf >= 0.25 && !psSirenAll3 && (psWA >= 0.08 || psWL >= 0.22 || psWR >= 0.22));
             yield {
               lx: round4(psSteer),
               ly: -1.0,
               rx: round4(clamp(psSteer * 0.45, -0.42, 0.42)),
               ry: 0, r2: 0, l2: 0,
-              buttons: psSprintTap ? ["cross"] : [],
+              buttons: (psSprintTap && !psNearSideBank) ? ["cross"] : [],
               stage: "on_foot",
               tag: "pos:post_swim_inland_sprint",
             };
@@ -1600,6 +1738,8 @@
         }
       } else if (obs.s1 !== "on_foot") {
         postSwimInlandElapsed = 0.0;
+        globalThis.__POST_SWIM_CLIFF_CONFLICT_SEC__ = 0.0;
+        globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = 0.0;
       }
 
       // Pit Stop 100 (#903 E100 c04..c08 Yacht Marina Pier & Jet-Ski Trap Cure!):
@@ -1798,14 +1938,165 @@
           marinaPierSec = 0.0;
         }
         if (marinaPierActive) {
+          globalThis.__MARINA_PIER_RECENT_SEC__ = 6.0;
           track.locked = false;
           track.dipStreak = 0;
           closeContactStreakSec = 0.0;
           phase = "acquire_target";
-          // Pit Stop 101 (#906 E101 c04/c05 narrow marina finger-pier water-basin guard!) + v184 (E214 c17):
+          // v208 (#1950/#1951 E256 c07..c17 28,473-frame `marina_pier_escape` railing glare & under-deck pin cure!):
+          //   1) Anti-glare / pinned-cliff pure-camera breakout (`pos:marina_pier_cam_turn`, `stage: "qte_lockpick"`,
+          //      `lx=0, ly=0, rx=inlandSign*0.78, ry=-0.15/+0.20, buttons=[]`, 0 K6 masks!): breaks E256 c07..c13
+          //      wooden-railing `roadDrySign` ±5° phase-lock in ~0.63s (49.2% oppSignLb -> 0.0%!) with ZERO water footsteps!
+          //   2) Railing / curb vault pulse (`pos:marina_pier_vault_square`, `stage: "qte_mash_square"`, `buttons: ["square"]`,
+          //      0.24s, 0 K6 masks!) when stalled >= 2.2s facing inland (`pWA < 0.15`)!
+          //   3) Under-deck / railing back-out + open-side detour (`pos:marina_pier_pin_detour`, `ly=+0.48` back-out
+          //      then open-side strafe, 0 K6 masks!) when stalled >= 3.0s against `uC < 0.24` beams (E256 c15..c17)!
+          const mpHasFlow = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+          const mpFlowVal = mpHasFlow ? Number(obs.flowMagMean) : 99.0;
+          const mpHasMm = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+          const mpMmVal = mpHasMm ? Number(obs.minimapDiff) : 99.0;
+          const mpUL = Number.isFinite(Number(corridor.hood[0])) ? Number(corridor.hood[0]) : 0.85;
+          const mpUC = Number.isFinite(Number(corridor.hood[1])) ? Number(corridor.hood[1]) : 0.85;
+          const mpUR = Number.isFinite(Number(corridor.hood[2])) ? Number(corridor.hood[2]) : 0.85;
+
+          let mpCamLeft = Number(globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__) || 0.0;
+          let mpCamCd = Math.max(0.0, (Number(globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__) || 0.0) - dtProbe);
+          globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = mpCamCd;
+          let mpVaultLeft = Number(globalThis.__MARINA_PIER_VAULT_LEFT_SEC__) || 0.0;
+          let mpVaultCd = Math.max(0.0, (Number(globalThis.__MARINA_PIER_VAULT_CD_SEC__) || 0.0) - dtProbe);
+          globalThis.__MARINA_PIER_VAULT_CD_SEC__ = mpVaultCd;
+          let mpDetourLeft = Number(globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__) || 0.0;
+          let mpCliffSec = Number(globalThis.__MARINA_PIER_CLIFF_CONFLICT_SEC__) || 0.0;
+          let mpStallSec = Number(globalThis.__MARINA_PIER_STALL_SEC__) || 0.0;
+
+          const mpInlandSign = (pConf >= 0.25 && Math.abs(pLandBear) >= 0.15)
+            ? (pLandBear >= 0 ? 1.0 : -1.0)
+            : (pConf >= 0.25 && Math.abs(pWL - pWR) >= 0.12
+              ? (pWL <= pWR ? -1.0 : 1.0)
+              : (marinaPierLockedSign !== 0.0 ? marinaPierLockedSign : -1.0));
+
+          // Active pure-camera inland breakout (`qte_lockpick`, 0 K6 masks, zero foot motion)
+          if (mpCamLeft > 0.0) {
+            if (pConf >= 0.25 && pWA < 0.12 && Math.abs(pLandBear) < 0.45) {
+              mpCamLeft = 0.0;
+              globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 0.0;
+              globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = 2.5;
+            } else {
+              mpCamLeft = Math.max(0.0, mpCamLeft - dtProbe);
+              globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = mpCamLeft;
+              if (mpCamLeft <= 0.0) globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = 2.5;
+              const camSgn = (Number(globalThis.__MARINA_PIER_CAM_TURN_SIGN__) || mpInlandSign) >= 0 ? 1.0 : -1.0;
+              const camCnt = Number(globalThis.__MARINA_PIER_CAM_TURN_COUNT__) || 1;
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: round4(camSgn * 0.78),
+                ry: camCnt % 2 === 1 ? -0.15 : 0.20,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "qte_lockpick",
+                tag: "pos:marina_pier_cam_turn",
+              };
+              const pdtCam = stepDt(ctx.obs);
+              totalElapsed += pdtCam;
+              continue;
+            }
+          }
+
+          // Active railing/curb `square` vault pulse (`qte_mash_square`, 0 K6 masks — ONLY while facing inland `pWA < 0.15`!)
+          if (mpVaultLeft > 0.0) {
+            if (pConf >= 0.25 && pWA >= 0.18) {
+              globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.0;
+            } else {
+              mpVaultLeft = Math.max(0.0, mpVaultLeft - dtProbe);
+              globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = mpVaultLeft;
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: ["square"],
+                stage: "qte_mash_square",
+                tag: "pos:marina_pier_vault_square",
+              };
+              const pdtVlt = stepDt(ctx.obs);
+              totalElapsed += pdtVlt;
+              continue;
+            }
+          }
+
+          // Active under-deck / railing back-out + open-side detour (`on_foot`, 0 K6 masks!)
+          if (mpDetourLeft > 0.0) {
+            if (pConf >= 0.25 && pWA >= 0.25) {
+              globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0.0;
+            } else {
+              mpDetourLeft = Math.max(0.0, mpDetourLeft - dtProbe);
+              globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = mpDetourLeft;
+              const detSgn = (Number(globalThis.__MARINA_PIER_DETOUR_SIGN__) || mpInlandSign) >= 0 ? 1.0 : -1.0;
+              const inBackPhase = mpDetourLeft > 1.8;
+              yield {
+                lx: round4(detSgn * (inBackPhase ? 0.80 : 0.78)),
+                ly: inBackPhase ? 0.48 : (pWA >= 0.15 ? 0.0 : -0.65),
+                rx: round4(detSgn * (inBackPhase ? 0.42 : 0.38)),
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "on_foot",
+                tag: "pos:marina_pier_pin_detour",
+              };
+              const pdtDet = stepDt(ctx.obs);
+              totalElapsed += pdtDet;
+              continue;
+            }
+          }
+
+          // Pit Stop 101 (#906 E101 c04/c05 narrow marina finger-pier water-basin guard!) + v184 + v208:
           // ALWAYS check `pWA >= 0.20` OR dark-lawn dropout (`pConf < 0.25`) — NEVER sprint forward off the seawall!
-          // Lock turn sign on symmetric water walls (`|pWL - pWR| < 0.20`) so `landBearing` ±0.95 flips NEVER ping-pong on the lip!
+          // Detect glare conflict (`roadDrySign === -mpInlandSign`) or pinned low-flow cliff stall to trigger `pos:marina_pier_cam_turn`!
           if (pWA >= 0.20 || pConf < 0.25) {
+            mpStallSec = Math.max(0.0, mpStallSec - dtProbe);
+            globalThis.__MARINA_PIER_STALL_SEC__ = mpStallSec;
+            if (pConf >= 0.25 && pWA >= 0.30 && mpCamCd <= 0.0) {
+              const mpRoadDry = computeStaticGuardRoadDrySign(obs);
+              const mpGlareConflict = Boolean(mpRoadDry !== 0 && mpRoadDry !== mpInlandSign);
+              if (mpGlareConflict) {
+                mpCliffSec += dtProbe * 3.5;
+              } else if (mpHasFlow && mpFlowVal < 0.010) {
+                mpCliffSec += dtProbe * 1.1;
+              } else {
+                mpCliffSec += dtProbe * 0.65;
+              }
+              if ((mpCliffSec + 1e-6) >= 2.2) {
+                globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 1.50;
+                globalThis.__MARINA_PIER_CAM_TURN_SIGN__ = mpInlandSign;
+                globalThis.__MARINA_PIER_CAM_TURN_COUNT__ = (Number(globalThis.__MARINA_PIER_CAM_TURN_COUNT__) || 0) + 1;
+                mpCliffSec = 0.0;
+                globalThis.__MARINA_PIER_CLIFF_CONFLICT_SEC__ = 0.0;
+                const camCntNow = Number(globalThis.__MARINA_PIER_CAM_TURN_COUNT__) || 1;
+                yield {
+                  lx: 0,
+                  ly: 0,
+                  rx: round4(mpInlandSign * 0.78),
+                  ry: camCntNow % 2 === 1 ? -0.15 : 0.20,
+                  r2: 0,
+                  l2: 0,
+                  buttons: [],
+                  stage: "qte_lockpick",
+                  tag: "pos:marina_pier_cam_turn",
+                };
+                const pdtCam0 = stepDt(ctx.obs);
+                totalElapsed += pdtCam0;
+                continue;
+              }
+            } else {
+              mpCliffSec = Math.max(0.0, mpCliffSec - dtProbe);
+            }
+            globalThis.__MARINA_PIER_CLIFF_CONFLICT_SEC__ = mpCliffSec;
+
             let drySideSign;
             if (pConf >= 0.25 && Math.abs(pWL - pWR) >= 0.20) {
               drySideSign = pWL <= pWR ? -1.0 : 1.0;
@@ -1828,6 +2119,80 @@
               tag: "pos:marina_pier_escape",
             };
           } else {
+            mpCliffSec = Math.max(0.0, mpCliffSec - dtProbe * 2.0);
+            globalThis.__MARINA_PIER_CLIFF_CONFLICT_SEC__ = mpCliffSec;
+
+            // Track railing / under-deck beam stall while facing inland (`pWA < 0.20`)!
+            const mpPinnedNow = Boolean(
+              (mpHasFlow && mpFlowVal < 0.010) ||
+              mpUC < 0.24 ||
+              (mpHasMm && mpMmVal < 1.5 && mpUC < 0.40)
+            );
+            if (mpPinnedNow) {
+              mpStallSec += dtProbe;
+            } else {
+              mpStallSec = Math.max(0.0, mpStallSec - dtProbe * 2.0);
+              if (mpHasFlow && mpFlowVal >= 0.018 && mpUC >= 0.45 && pWA < 0.10) {
+                globalThis.__MARINA_PIER_DETOUR_CYCLE__ = 0;
+              }
+            }
+            globalThis.__MARINA_PIER_STALL_SEC__ = mpStallSec;
+
+            if ((mpStallSec + 1e-6) >= 2.2 && pWA < 0.15 && mpVaultCd <= 0.0) {
+              globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.24;
+              globalThis.__MARINA_PIER_VAULT_CD_SEC__ = 5.0;
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: ["square"],
+                stage: "qte_mash_square",
+                tag: "pos:marina_pier_vault_square",
+              };
+              const pdtVlt0 = stepDt(ctx.obs);
+              totalElapsed += pdtVlt0;
+              continue;
+            }
+            if ((mpStallSec + 1e-6) >= 3.0) {
+              const detCycle = (Number(globalThis.__MARINA_PIER_DETOUR_CYCLE__) || 0) + 1;
+              globalThis.__MARINA_PIER_DETOUR_CYCLE__ = detCycle;
+              const d0 = Number.isFinite(Number(corridor.D[0])) ? Number(corridor.D[0]) : 0.5;
+              const d1 = Number.isFinite(Number(corridor.D[1])) ? Number(corridor.D[1]) : 0.5;
+              const d2 = Number.isFinite(Number(corridor.D[2])) ? Number(corridor.D[2]) : 0.5;
+              const d6 = Number.isFinite(Number(corridor.D[6])) ? Number(corridor.D[6]) : 0.5;
+              const d7 = Number.isFinite(Number(corridor.D[7])) ? Number(corridor.D[7]) : 0.5;
+              const d8 = Number.isFinite(Number(corridor.D[8])) ? Number(corridor.D[8]) : 0.5;
+              const openL = mpUL + (d0 + d1 + d2) / 3.0;
+              const openR = mpUR + (d6 + d7 + d8) / 3.0;
+              let detSgn = Math.abs(openL - openR) >= 0.08
+                ? (openL > openR ? -1.0 : 1.0)
+                : mpInlandSign;
+              // Prefer dry side if open side faces heavy water and opposite side isn't solid zero
+              if (detSgn < 0 && pWL >= 0.55 && pWR < 0.15 && mpUR >= 0.12) detSgn = 1.0;
+              else if (detSgn > 0 && pWR >= 0.55 && pWL < 0.15 && mpUL >= 0.12) detSgn = -1.0;
+              if (detCycle >= 2 && detCycle % 2 === 0) detSgn = -detSgn;
+              globalThis.__MARINA_PIER_DETOUR_SIGN__ = detSgn;
+              globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 3.0;
+              globalThis.__MARINA_PIER_STALL_SEC__ = 0.0;
+              yield {
+                lx: round4(detSgn * 0.80),
+                ly: 0.48,
+                rx: round4(detSgn * 0.42),
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "on_foot",
+                tag: "pos:marina_pier_pin_detour",
+              };
+              const pdtDet0 = stepDt(ctx.obs);
+              totalElapsed += pdtDet0;
+              continue;
+            }
+
             const pierSign = Math.abs(pLandBear) >= 0.15 ? (pLandBear >= 0 ? 1.0 : -1.0) : (pWR >= pWL ? -1.0 : 1.0);
             const pierLx = round4(clamp(Math.abs(pLandBear) >= 0.15 ? (pLandBear * 0.85) : (pierSign * 0.45), -0.85, 0.85));
             const pierRx = round4(clamp(Math.abs(pLandBear) >= 0.15 ? (pLandBear * 0.42) : (pierSign * 0.25), -0.45, 0.45));
@@ -1838,7 +2203,7 @@
               ry: 0,
               r2: 0,
               l2: 0,
-              buttons: ["cross"],
+              buttons: mpUC < 0.30 ? [] : ["cross"],
               stage: "on_foot",
               tag: "pos:marina_pier_escape",
             };
@@ -1939,6 +2304,99 @@
             const escSign = (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_SIGN__) || 1.0) >= 0 ? 1.0 : -1.0;
             let pivotExtra = Number(globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__) || 0.0;
             let pmStall = Number(globalThis.__WATERFRONT_PROMENADE_STALL_SEC__) || 0.0;
+            // v208 (#1950/#1951 E256 c07..c17): Apply anti-glare pure-camera breakout + railing vault + under-deck back-out
+            // inside `waterfront_promenade_escape` as well so Jason never grinds into railings/beams for 253s!
+            const pmInlandSign = (pmConf >= 0.25 && Math.abs(pmLandBear) >= 0.15)
+              ? (pmLandBear >= 0 ? 1.0 : -1.0)
+              : escSign;
+            let pmCamLeft = Number(globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__) || 0.0;
+            let pmCamCd = Math.max(0.0, (Number(globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__) || 0.0) - dtProbe);
+            globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = pmCamCd;
+            let pmVaultLeft = Number(globalThis.__MARINA_PIER_VAULT_LEFT_SEC__) || 0.0;
+            let pmVaultCd = Math.max(0.0, (Number(globalThis.__MARINA_PIER_VAULT_CD_SEC__) || 0.0) - dtProbe);
+            globalThis.__MARINA_PIER_VAULT_CD_SEC__ = pmVaultCd;
+            if (pmCamLeft > 0.0) {
+              if (pmConf >= 0.25 && pmWA < 0.12 && Math.abs(pmLandBear) < 0.45) {
+                globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 0.0;
+                globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = 2.5;
+              } else {
+                pmCamLeft = Math.max(0.0, pmCamLeft - dtProbe);
+                globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = pmCamLeft;
+                if (pmCamLeft <= 0.0) globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = 2.5;
+                const pmCamSgn = (Number(globalThis.__MARINA_PIER_CAM_TURN_SIGN__) || pmInlandSign) >= 0 ? 1.0 : -1.0;
+                const pmCamCnt = Number(globalThis.__MARINA_PIER_CAM_TURN_COUNT__) || 1;
+                yield {
+                  lx: 0,
+                  ly: 0,
+                  rx: round4(pmCamSgn * 0.78),
+                  ry: pmCamCnt % 2 === 1 ? -0.15 : 0.20,
+                  r2: 0,
+                  l2: 0,
+                  buttons: [],
+                  stage: "qte_lockpick",
+                  tag: "pos:waterfront_promenade_cam_turn",
+                };
+                const pmdtCam = stepDt(ctx.obs);
+                totalElapsed += pmdtCam;
+                continue;
+              }
+            }
+            if (pmVaultLeft > 0.0) {
+              if (pmConf >= 0.25 && pmWA >= 0.18) {
+                globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.0;
+              } else {
+                pmVaultLeft = Math.max(0.0, pmVaultLeft - dtProbe);
+                globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = pmVaultLeft;
+                yield {
+                  lx: 0,
+                  ly: 0,
+                  rx: 0,
+                  ry: 0,
+                  r2: 0,
+                  l2: 0,
+                  buttons: ["square"],
+                  stage: "qte_mash_square",
+                  tag: "pos:waterfront_promenade_vault_square",
+                };
+                const pmdtVlt = stepDt(ctx.obs);
+                totalElapsed += pmdtVlt;
+                continue;
+              }
+            }
+            if (pmConf >= 0.25 && pmWA >= 0.30 && pmCamCd <= 0.0) {
+              const pmRoadDry = computeStaticGuardRoadDrySign(obs);
+              const pmHasFlowC = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+              let pmCliffSec = Number(globalThis.__MARINA_PIER_CLIFF_CONFLICT_SEC__) || 0.0;
+              if (pmRoadDry !== 0 && pmRoadDry !== pmInlandSign) {
+                pmCliffSec += dtProbe * 3.5;
+              } else if (pmHasFlowC && Number(obs.flowMagMean) < 0.010) {
+                pmCliffSec += dtProbe * 1.1;
+              } else {
+                pmCliffSec += dtProbe * 0.5;
+              }
+              if ((pmCliffSec + 1e-6) >= 2.2) {
+                globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 1.50;
+                globalThis.__MARINA_PIER_CAM_TURN_SIGN__ = pmInlandSign;
+                globalThis.__MARINA_PIER_CAM_TURN_COUNT__ = (Number(globalThis.__MARINA_PIER_CAM_TURN_COUNT__) || 0) + 1;
+                globalThis.__MARINA_PIER_CLIFF_CONFLICT_SEC__ = 0.0;
+                const pmCamCnt0 = Number(globalThis.__MARINA_PIER_CAM_TURN_COUNT__) || 1;
+                yield {
+                  lx: 0,
+                  ly: 0,
+                  rx: round4(pmInlandSign * 0.78),
+                  ry: pmCamCnt0 % 2 === 1 ? -0.15 : 0.20,
+                  r2: 0,
+                  l2: 0,
+                  buttons: [],
+                  stage: "qte_lockpick",
+                  tag: "pos:waterfront_promenade_cam_turn",
+                };
+                const pmdtCam0 = stepDt(ctx.obs);
+                totalElapsed += pmdtCam0;
+                continue;
+              }
+              globalThis.__MARINA_PIER_CLIFF_CONFLICT_SEC__ = pmCliffSec;
+            }
             let outLx = 0.0;
             let outLy = -0.95;
             let outRx = 0.0;
@@ -1970,11 +2428,33 @@
               const mmPm = hasMmPm ? Number(obs.minimapDiff) : 99.0;
               const hasFlowPm = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
               const flowPm = hasFlowPm ? Number(obs.flowMagMean) : 99.0;
-              const uCPm = Number(corridor.hood[1]) || 0.85;
+              const uLPm = Number.isFinite(Number(corridor.hood[0])) ? Number(corridor.hood[0]) : 0.85;
+              const uCPm = Number.isFinite(Number(corridor.hood[1])) ? Number(corridor.hood[1]) : 0.85;
+              const uRPm = Number.isFinite(Number(corridor.hood[2])) ? Number(corridor.hood[2]) : 0.85;
               if ((hasMmPm && mmPm < 0.45) || (hasFlowPm && flowPm < 0.012 && uCPm < 0.42) || uCPm < 0.28) {
                 pmStall += dtProbe;
               } else {
                 pmStall = Math.max(0.0, pmStall - dtProbe * 2.0);
+              }
+              // v208: If stalled >= 2.2s facing inland (`pmWA < 0.15`), fire 0.24s `square` railing vault pulse!
+              if ((pmStall + 1e-6) >= 2.2 && pmWA < 0.15 && pmVaultCd <= 0.0) {
+                globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.24;
+                globalThis.__MARINA_PIER_VAULT_CD_SEC__ = 5.0;
+                globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = pmStall;
+                yield {
+                  lx: 0,
+                  ly: 0,
+                  rx: 0,
+                  ry: 0,
+                  r2: 0,
+                  l2: 0,
+                  buttons: ["square"],
+                  stage: "qte_mash_square",
+                  tag: "pos:waterfront_promenade_vault_square",
+                };
+                const pmdtVlt0 = stepDt(ctx.obs);
+                totalElapsed += pmdtVlt0;
+                continue;
               }
               let deepIdxPm = 4;
               let deepValPm = -1.0;
@@ -1984,27 +2464,34 @@
               }
               const xDeepPm = CORRIDOR_X[deepIdxPm];
               if (pmStall >= 1.6) {
-                // Patio railing / planter trap behind pier: crisp detour pivot along deepest open walkway!
-                const leftDPm2 = ((Number(corridor.D[0]) || 0.5) + (Number(corridor.D[1]) || 0.5) + (Number(corridor.D[2]) || 0.5)) / 3.0;
-                const rightDPm2 = ((Number(corridor.D[6]) || 0.5) + (Number(corridor.D[7]) || 0.5) + (Number(corridor.D[8]) || 0.5)) / 3.0;
+                // Patio railing / under-deck beam trap behind pier: back out (`ly=+0.48`) when crushed (`uC<0.22`)
+                // else crisp detour pivot along deepest open walkway!
+                const d0p = Number.isFinite(Number(corridor.D[0])) ? Number(corridor.D[0]) : 0.5;
+                const d1p = Number.isFinite(Number(corridor.D[1])) ? Number(corridor.D[1]) : 0.5;
+                const d2p = Number.isFinite(Number(corridor.D[2])) ? Number(corridor.D[2]) : 0.5;
+                const d6p = Number.isFinite(Number(corridor.D[6])) ? Number(corridor.D[6]) : 0.5;
+                const d7p = Number.isFinite(Number(corridor.D[7])) ? Number(corridor.D[7]) : 0.5;
+                const d8p = Number.isFinite(Number(corridor.D[8])) ? Number(corridor.D[8]) : 0.5;
+                const leftDPm2 = uLPm + (d0p + d1p + d2p) / 3.0;
+                const rightDPm2 = uRPm + (d6p + d7p + d8p) / 3.0;
                 let avoidSign2 = rightDPm2 >= leftDPm2 ? 1.0 : -1.0;
-                if (pmWL >= 0.25 && pmWR < 0.15) avoidSign2 = 1.0;
-                else if (pmWR >= 0.25 && pmWL < 0.15) avoidSign2 = -1.0;
+                if (pmWL >= 0.35 && pmWR < 0.15 && uRPm >= 0.12) avoidSign2 = 1.0;
+                else if (pmWR >= 0.35 && pmWL < 0.15 && uLPm >= 0.12) avoidSign2 = -1.0;
                 outLx = round4(clamp(avoidSign2 * 0.78, -0.82, 0.82));
-                outLy = -0.55;
+                outLy = uCPm < 0.22 ? 0.48 : -0.55;
                 outRx = round4(clamp(avoidSign2 * 0.42, -0.45, 0.45));
-                outBtns = pmWA < 0.10 ? ["cross"] : [];
-                if (pmStall >= 2.4) pmStall = 0.0;
+                outBtns = (pmWA < 0.10 && uCPm >= 0.22) ? ["cross"] : [];
+                if (pmStall >= 2.6) pmStall = 0.0;
               } else if (uCPm < 0.28 || pmStall >= 0.8) {
                 const leftDPm = ((Number(corridor.D[0]) || 0.5) + (Number(corridor.D[1]) || 0.5) + (Number(corridor.D[2]) || 0.5)) / 3.0;
                 const rightDPm = ((Number(corridor.D[6]) || 0.5) + (Number(corridor.D[7]) || 0.5) + (Number(corridor.D[8]) || 0.5)) / 3.0;
                 let avoidSign = rightDPm >= leftDPm ? 1.0 : -1.0;
-                if (pmWL >= 0.30 && pmWR < 0.15) avoidSign = 1.0;
-                else if (pmWR >= 0.30 && pmWL < 0.15) avoidSign = -1.0;
+                if (pmWL >= 0.30 && pmWR < 0.15 && uRPm >= 0.12) avoidSign = 1.0;
+                else if (pmWR >= 0.30 && pmWL < 0.15 && uLPm >= 0.12) avoidSign = -1.0;
                 outLx = round4(clamp(avoidSign * 0.65, -0.75, 0.75));
-                outLy = -0.85;
+                outLy = uCPm < 0.16 ? 0.40 : -0.85;
                 outRx = round4(clamp(avoidSign * 0.32, -0.35, 0.35));
-                outBtns = ["cross"];
+                outBtns = uCPm < 0.24 ? [] : ["cross"];
               } else if (pmConf >= 0.25 && pmWL >= 0.25 && pmWL > pmWR + 0.10) {
                 outLx = 0.55;
                 outLy = -0.95;
@@ -2918,15 +3405,24 @@
           }
           let gLxS, gLyS, gRxS;
           let gBtnsS = [];
+          const mgGwS = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+          const sirenGwS = Boolean(mgGwS && (Number(mgGwS.waterAhead) || 0) >= 0.85 && (Number(mgGwS.waterLeft) || 0) >= 0.85 && (Number(mgGwS.waterRight) || 0) >= 0.85 && (Number(ctx.obs && ctx.obs.waterFrac) || 0) < 0.08);
+          const nearWaterGwS = Boolean(
+            mgGwS && !sirenGwS && (Number(mgGwS.landConf) || 0) >= 0.30 &&
+            ((Number(mgGwS.waterAhead) || 0) >= 0.15 || (Number(mgGwS.waterLeft) || 0) >= 0.25 || (Number(mgGwS.waterRight) || 0) >= 0.25)
+          );
           if (geoGwS && (geoGwS.cliffActive || geoGwS.waterAhead >= 0.35)) {
             gLxS = round4(geoGwS.cliffLx);
             gLyS = round4(Math.max(0.0, geoGwS.cliffLy));
             gRxS = round4(geoGwS.cliffRx);
           } else if (!pivotDoneS) {
-            // Phase 1: back-out pivot away from reflective glass / wall (locks early onto 90° open corridor exit!)
-            gLxS = round4(0.85 * gSignS);
-            gLyS = 0.70;
-            gRxS = round4(0.45 * gSignS);
+            // Phase 1: back-out pivot away from reflective glass / wall (never walk backward off a waterfront pier!)
+            const effSignS = nearWaterGwS
+              ? (Math.abs(Number(mgGwS.landBearing) || 0) >= 0.15 ? ((Number(mgGwS.landBearing) || 0) >= 0 ? 1.0 : -1.0) : ((Number(mgGwS.waterLeft) || 0) >= (Number(mgGwS.waterRight) || 0) ? 1.0 : -1.0))
+              : gSignS;
+            gLxS = round4(0.85 * effSignS);
+            gLyS = nearWaterGwS ? 0.0 : 0.70;
+            gRxS = round4(0.45 * effSignS);
           } else {
             // Phase 2: road-seeking breakout sprint along deepest open/road corridor!
             let dBestGwS = 4, dValGwS = -1;
@@ -3359,14 +3855,23 @@
               }
               let gLx, gLy, gRx;
               let gBtns = [];
+              const mgGw = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+              const sirenGw = Boolean(mgGw && (Number(mgGw.waterAhead) || 0) >= 0.85 && (Number(mgGw.waterLeft) || 0) >= 0.85 && (Number(mgGw.waterRight) || 0) >= 0.85 && (Number(ctx.obs && ctx.obs.waterFrac) || 0) < 0.08);
+              const nearWaterGw = Boolean(
+                mgGw && !sirenGw && (Number(mgGw.landConf) || 0) >= 0.30 &&
+                ((Number(mgGw.waterAhead) || 0) >= 0.15 || (Number(mgGw.waterLeft) || 0) >= 0.25 || (Number(mgGw.waterRight) || 0) >= 0.25)
+              );
               if (geoGw && (geoGw.cliffActive || geoGw.waterAhead >= 0.35)) {
                 gLx = round4(geoGw.cliffLx);
                 gLy = round4(Math.max(0.0, geoGw.cliffLy));
                 gRx = round4(geoGw.cliffRx);
               } else if (!pivotDone) {
-                gLx = round4(0.85 * gSign);
-                gLy = 0.70;
-                gRx = round4(0.45 * gSign);
+                const effSignGw = nearWaterGw
+                  ? (Math.abs(Number(mgGw.landBearing) || 0) >= 0.15 ? ((Number(mgGw.landBearing) || 0) >= 0 ? 1.0 : -1.0) : ((Number(mgGw.waterLeft) || 0) >= (Number(mgGw.waterRight) || 0) ? 1.0 : -1.0))
+                  : gSign;
+                gLx = round4(0.85 * effSignGw);
+                gLy = nearWaterGw ? 0.0 : 0.70;
+                gRx = round4(0.45 * effSignGw);
               } else {
                 let dBestGw = 4, dValGw = -1;
                 for (let di = 0; di < 9; di++) {

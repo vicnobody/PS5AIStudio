@@ -3252,7 +3252,13 @@
 
         // Epoch 39 Mid-Run Hotfix #1 (live_t2m.jpg & live_t5m.jpg): Auto-dismiss accidental on-foot `返回 ○`
         // (`望尻` collectible scanner / smartphone overlay) using K6-clean `dismiss_phone` circle tap!
-        if (!globalShadow && ctx.obs && ctx.obs.s1 === "on_foot" && typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, ctx.obs)) {
+        // v208 (#1950 E254 c10/c12/c16/c18): Never freeze on a canal pier rim during active post-swim inland retreat
+        // or waterfront promenade breakout for a CV heuristic reflection (real smartphone OCR is already dismissed above)!
+        const postSwimOrPromActiveNow = Boolean(
+          (Number(globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) || 0) > 0 ||
+          (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0) > 0
+        );
+        if (!globalShadow && !postSwimOrPromActiveNow && ctx.obs && ctx.obs.s1 === "on_foot" && typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, ctx.obs)) {
           let dtP = 0;
           let pticks = 0;
           while ((dtP < 0.16 || pticks < 3) && pticks < 9 && ctx.obs && ctx.obs.s1 === "on_foot") {
@@ -4174,6 +4180,21 @@
                       globalThis.__ENCLOSURE_WALL_FOLLOW_AGE_SEC__ = 0.0;
                     }
                     csHand = csHand >= 0 ? 1.0 : -1.0;
+                    // v208 (#1950 E254 c12 t=45.9s): Near a canal bank (`wL/wR >= 0.20 || wA >= 0.15`), ALWAYS turn away from water!
+                    const mgGc0 = (csObsNow.minimapGeo && typeof csObsNow.minimapGeo === "object") ? csObsNow.minimapGeo : null;
+                    const sirenAll3Gc0 = Boolean(
+                      mgGc0 && (Number(mgGc0.waterAhead) || 0) >= 0.85 && (Number(mgGc0.waterLeft) || 0) >= 0.85 &&
+                      (Number(mgGc0.waterRight) || 0) >= 0.85 && (Number(csObsNow.waterFrac) || 0) < 0.08
+                    );
+                    if (mgGc0 && !sirenAll3Gc0 && (Number(mgGc0.landConf) || 0) >= 0.30) {
+                      const gWA0 = Number(mgGc0.waterAhead) || 0;
+                      const gWL0 = Number(mgGc0.waterLeft) || 0;
+                      const gWR0 = Number(mgGc0.waterRight) || 0;
+                      const gLB0 = Number.isFinite(Number(mgGc0.landBearing)) ? Number(mgGc0.landBearing) : 0;
+                      if (gWA0 >= 0.15 || gWL0 >= 0.20 || gWR0 >= 0.20) {
+                        csHand = Math.abs(gLB0) >= 0.15 ? (gLB0 >= 0 ? 1.0 : -1.0) : (gWL0 >= gWR0 ? 1.0 : -1.0);
+                      }
+                    }
                     if ((Number(csObsNow.roadFrac) || 0) < 0.15) {
                       globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = Math.max(Number(globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) || 0.0, 10.0);
                       globalThis.__PATIO_ROAD_EXIT_SIGN__ = csHand;
@@ -4186,10 +4207,19 @@
                     while (gct < 2.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
                       const C_gc = globalThis.__FSM_DRIVING_CORE__;
                       const geoGc = (C_gc && typeof C_gc.readMinimapGeoShield === "function") ? C_gc.readMinimapGeoShield(ctx.obs) : null;
+                      const mgGc = (ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                      const sirenAll3Gc = Boolean(
+                        mgGc && (Number(mgGc.waterAhead) || 0) >= 0.85 && (Number(mgGc.waterLeft) || 0) >= 0.85 &&
+                        (Number(mgGc.waterRight) || 0) >= 0.85 && (Number(ctx.obs.waterFrac) || 0) < 0.08
+                      );
+                      const nearWaterGc = Boolean(
+                        mgGc && !sirenAll3Gc && (Number(mgGc.landConf) || 0) >= 0.30 &&
+                        ((Number(mgGc.waterAhead) || 0) >= 0.15 || (Number(mgGc.waterLeft) || 0) >= 0.20 || (Number(mgGc.waterRight) || 0) >= 0.20)
+                      );
                       let gcLx = Number((0.85 * csHand).toFixed(3));
-                      let gcLy = gct < 1.1 - 1e-6 ? 0.70 : -0.95;
+                      let gcLy = gct < 1.1 - 1e-6 ? (nearWaterGc ? 0.0 : 0.70) : -0.95;
                       let gcRx = Number((0.45 * csHand).toFixed(3));
-                      let gcBtns = gct < 1.1 - 1e-6 ? [] : ["cross"];
+                      let gcBtns = (gct < 1.1 - 1e-6 || nearWaterGc) ? [] : ["cross"];
                       if (geoGc && (geoGc.cliffActive || geoGc.waterAhead >= 0.35)) {
                         gcLx = Number(geoGc.cliffLx.toFixed(3));
                         gcLy = Number(Math.max(0.0, geoGc.cliffLy).toFixed(3));
@@ -4409,6 +4439,13 @@
                     causalVehicleLatched = true;
                     globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
                     globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
+                    globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = 0;
+                    globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = 0;
+                    globalThis.__MARINA_PIER_STALL_SEC__ = 0;
+                    globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 0;
+                    globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0;
+                    globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0;
+                    globalThis.__MARINA_PIER_RECENT_SEC__ = 0;
                     globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
                     break;
                   }
@@ -4656,7 +4693,19 @@
                         //    aligns ahead with clear `uC >= 0.45`!
                         let ut = 0;
                         while (ut < 2.00 && ctx.obs && ctx.obs.s1 !== "menu") {
-                          yield { lx: 0.85 * turnSign, ly: 1.0, rx: 0.45 * turnSign, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
+                          // v208 (#1950 E254/E256): NEVER walk full backward (`ly=1.0`) off a canal/marina pier rim during `railing_uturn_escape`!
+                          const mgRu0 = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                          const ruConf0 = mgRu0 ? (Number(mgRu0.landConf) || 0) : 0;
+                          const ruWA0 = mgRu0 ? (Number(mgRu0.waterAhead) || 0) : 0;
+                          const ruWL0 = mgRu0 ? (Number(mgRu0.waterLeft) || 0) : 0;
+                          const ruWR0 = mgRu0 ? (Number(mgRu0.waterRight) || 0) : 0;
+                          const ruLB0 = (mgRu0 && Number.isFinite(Number(mgRu0.landBearing))) ? Number(mgRu0.landBearing) : 0;
+                          const ruSiren3 = Boolean(ruWA0 >= 0.85 && ruWL0 >= 0.85 && ruWR0 >= 0.85 && (Number(ctx.obs && ctx.obs.waterFrac) || 0) < 0.08);
+                          const ruNearWater = Boolean(ruConf0 >= 0.30 && !ruSiren3 && (ruWA0 >= 0.15 || ruWL0 >= 0.25 || ruWR0 >= 0.25));
+                          const effRuSign = ruNearWater
+                            ? (Math.abs(ruLB0) >= 0.15 ? (ruLB0 >= 0 ? 1.0 : -1.0) : (ruWL0 >= ruWR0 ? 1.0 : -1.0))
+                            : turnSign;
+                          yield { lx: Number((0.85 * effRuSign).toFixed(2)), ly: ruNearWater ? 0.0 : 1.0, rx: Number((0.45 * effRuSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
                           ut += stepDt(ctx.obs);
                           if ((ut + 1e-6) >= 0.70 && ctx.obs) {
                             const mgRu = (ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
@@ -4886,7 +4935,12 @@
                 !isTopdownHotwireActive(ctx)
               )
             );
-            if (emptyBrickGroundNoCar && ctx.obs && ctx.obs.s1 === "on_foot") {
+            const postSwimInlandGuardVeto = Boolean(
+              (Number(globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) || 0) > 0 ||
+              (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0) > 0 ||
+              (Number(globalThis.__MARINA_PIER_RECENT_SEC__) || 0) > 0
+            );
+            if (emptyBrickGroundNoCar && !postSwimInlandGuardVeto && ctx.obs && ctx.obs.s1 === "on_foot") {
               summary.lastNearDoorReason = null;
               // Pit Stop 71 (#794 Epoch 71 c03/c04 1,782-frame top-down `relevel_horizon_jog` loop fix!):
               // 1) If a car is already right beside/under player (`vehFrac >= 0.20`), tap K6-clean △ to board & auto-reset GTA camera!
@@ -4910,7 +4964,20 @@
                 let brk = 0;
                 while (brk < 1.6 && ctx.obs && ctx.obs.s1 === "on_foot") {
                   cycleYielded = true;
-                  yield { lx: Number((0.80 * brkSign).toFixed(2)), ly: 0.55, rx: Number((0.42 * brkSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_cap_breakaway" };
+                  // v208 (#1950 E254 c15/c16/c18): NEVER walk backward (`ly=+0.55`) off a canal/pier rim during `relevel_cap_breakaway`!
+                  const mgBk = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                  const bkConf = mgBk ? (Number(mgBk.landConf) || 0) : 0;
+                  const bkWA = mgBk ? (Number(mgBk.waterAhead) || 0) : 0;
+                  const bkWL = mgBk ? (Number(mgBk.waterLeft) || 0) : 0;
+                  const bkWR = mgBk ? (Number(mgBk.waterRight) || 0) : 0;
+                  const bkLB = (mgBk && Number.isFinite(Number(mgBk.landBearing))) ? Number(mgBk.landBearing) : 0;
+                  const bkSirenAll3 = Boolean(bkWA >= 0.85 && bkWL >= 0.85 && bkWR >= 0.85 && (Number(ctx.obs && ctx.obs.waterFrac) || 0) < 0.08);
+                  if (bkConf >= 0.30 && !bkSirenAll3 && (bkWA >= 0.18 || bkWL >= 0.25 || bkWR >= 0.25)) {
+                    const safeBkSign = Math.abs(bkLB) >= 0.15 ? (bkLB >= 0 ? 1.0 : -1.0) : (bkWL >= bkWR ? 1.0 : -1.0);
+                    yield { lx: Number((0.80 * safeBkSign).toFixed(2)), ly: 0.0, rx: Number((0.42 * safeBkSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_cap_breakaway" };
+                  } else {
+                    yield { lx: Number((0.80 * brkSign).toFixed(2)), ly: 0.55, rx: Number((0.42 * brkSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_cap_breakaway" };
+                  }
                   const bkdt = stepDt(ctx.obs);
                   brk += bkdt;
                   onFootNoVehicleSec += bkdt;
@@ -5128,7 +5195,26 @@
               }
               continue;
             }
-            if ((justDockedOnFoot || !confirmedInVehicleDuringSearch(ctx.obs, 0)) && ctx.obs.s1 !== "menu" && !emptyAirNoDoorOnLive) {
+            // v208 (#1950 E256 c13/c14 yacht L35P phantom steal_car veto + post-swim inland retreat protection):
+            // Never call `steal_car` (when `!explicitDoorPromptNow && !useAssumeAtDoor`) while on a marina pier facing
+            // open basin water (`wA >= 0.35 || (wA >= 0.20 && max(wL,wR) >= 0.40)`) or during active post-swim retreat!
+            const mgYachtVetoSt = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+            const yvWA = mgYachtVetoSt ? (Number(mgYachtVetoSt.waterAhead) || 0) : 0;
+            const yvWL = mgYachtVetoSt ? (Number(mgYachtVetoSt.waterLeft) || 0) : 0;
+            const yvWR = mgYachtVetoSt ? (Number(mgYachtVetoSt.waterRight) || 0) : 0;
+            const yvConf = mgYachtVetoSt ? (Number(mgYachtVetoSt.landConf) || 0) : 0;
+            const yvSirenAll3 = Boolean(yvWA >= 0.85 && yvWL >= 0.85 && yvWR >= 0.85 && (Number(ctx.obs && ctx.obs.waterFrac) || 0) < 0.08);
+            const marinaYachtFacingStealVeto = Boolean(
+              !globalShadow &&
+              !useAssumeAtDoor &&
+              !explicitDoorPromptNow &&
+              ctx.obs &&
+              ctx.obs.s1 === "on_foot" && (
+                postSwimInlandGuardVeto ||
+                (yvConf >= 0.30 && !yvSirenAll3 && (yvWA >= 0.35 || (yvWA >= 0.20 && Math.max(yvWL, yvWR) >= 0.40)))
+              )
+            );
+            if ((justDockedOnFoot || !confirmedInVehicleDuringSearch(ctx.obs, 0)) && ctx.obs.s1 !== "menu" && !emptyAirNoDoorOnLive && !marinaYachtFacingStealVeto) {
               // v195 (E226 c09 & c13@3719 -> c14 `落網` BUSTED mid-steal/lockpick):
               // Before starting `steal_car` (`steal_hold_tri` / `qte_lockpick`) on foot, if 1★+ police pursuit / siren flash
               // is active, abort straight into `evade_police_sf` (`evade_police_sprint`) instead of standing still getting cuffed!
@@ -5260,6 +5346,13 @@
                   globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 0;
                   globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
                   globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
+                  globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = 0;
+                  globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = 0;
+                  globalThis.__MARINA_PIER_STALL_SEC__ = 0;
+                  globalThis.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 0;
+                  globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0;
+                  globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0;
+                  globalThis.__MARINA_PIER_RECENT_SEC__ = 0;
                 }
                 break;
               }
