@@ -427,8 +427,15 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertEqual(res.action.tag, "bev_obs_ok", "MinimalFSMHost must deliver complete BEV V3 ctx.obs.bev shadow telemetry to JS")
     }
 
+    private enum MinimapTestTheme {
+        case daytime
+        case nightSlate       // SELL #6 night (`luma ~0.15 bldg / ~0.26 road`, blue-tinted dark slate)
+        case redWanted2Star   // E241 2-star Stage-5.6.4 red-tinted minimap (`alpha=0.35` with `cRed=(235,35,45)`)
+        case fullSirenFlash   // Full 2-star neon red/blue strobe (`>= 14%` -> abort!)
+    }
+
     /// Helper: Creates a 1280x720 IOSurface-backed BGRA CVPixelBuffer for zero-copy Metal minimap testing.
-    private func makeMinimapBGRAPixelBuffer(fullSirenFlash: Bool = false) throws -> CVPixelBuffer {
+    private func makeMinimapBGRAPixelBuffer(theme: MinimapTestTheme = .daytime) throws -> CVPixelBuffer {
         let w = 1280
         let h = 720
         var pb: CVPixelBuffer?
@@ -444,17 +451,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         guard let base = CVPixelBufferGetBaseAddress(buf) else { return buf }
         let stride = CVPixelBufferGetBytesPerRow(buf)
         let bytes = base.assumingMemoryBound(to: UInt8.self)
-        // Fill frame background dark navy
-        for y in 0..<h {
-            let row = y * stride
-            for x in 0..<w {
-                let off = row + x * 4
-                bytes[off + 0] = 35  // B
-                bytes[off + 1] = 25  // G
-                bytes[off + 2] = 20  // R
-                bytes[off + 3] = 255
-            }
-        }
+
         func fillRect(x0: Int, x1: Int, y0: Int, y1: Int, r: UInt8, g: UInt8, b: UInt8) {
             for y in max(0, y0)...min(h - 1, y1) {
                 let row = y * stride
@@ -467,19 +464,41 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 }
             }
         }
+
+        let roadRGB: (UInt8, UInt8, UInt8)
+        let bldgRGB: (UInt8, UInt8, UInt8)
+        switch theme {
+        case .daytime, .fullSirenFlash:
+            roadRGB = (175, 175, 175)
+            bldgRGB = (62, 62, 64)
+        case .nightSlate:
+            // SELL #6 night minimap: road luma=0.26 (RGB 58,66,74 -> HSV sat=0.22, additive chroma=0.063), bldg luma=0.145 (RGB 33,37,43)
+            roadRGB = (58, 66, 74)
+            bldgRGB = (33, 37, 43)
+        case .redWanted2Star:
+            // E241 2-star Stage-5.6.4 linear alpha=0.35 over daytime road(175)/bldg(62) with cRed=(235,35,45)
+            roadRGB = (196, 126, 130)
+            bldgRGB = (123, 53, 57)
+        }
+
+        // Fill minimap background as building/neutral base (matches GTA VI minimap where blocks fill ROI)
+        fillRect(x0: 0, x1: w - 1, y0: 0, y1: h - 1, r: bldgRGB.0, g: bldgRGB.1, b: bldgRGB.2)
         // Exact `metalShaderSpecV3` #1798 anchor: uv=(0.125, 0.919) -> px=(160, 662), mpp=0.30 -> pxPerM=3.333 px/m
-        // Center road corridor ahead (`x in [153..167], y in [615..665]` -> neutral bright gray luma ~0.68)
-        fillRect(x0: 153, x1: 167, y0: 615, y1: 665, r: 175, g: 175, b: 175)
-        // Left flank building block (`x in [126..151], y in [620..670]` -> dark neutral slate luma ~0.24)
-        fillRect(x0: 126, x1: 151, y0: 620, y1: 670, r: 62, g: 62, b: 64)
-        if fullSirenFlash {
-            // Full 2-star flashing red/blue minimap (`> 20%` of grid -> triggers `flashAbortFrac = 0.14` abort!)
+        // Center road corridor ahead (`x in [151..169], y in [610..675]`)
+        fillRect(x0: 151, x1: 169, y0: 610, y1: 675, r: roadRGB.0, g: roadRGB.1, b: roadRGB.2)
+        // Left flank building block (`x in [120..150], y in [615..675]`)
+        fillRect(x0: 120, x1: 150, y0: 615, y1: 675, r: bldgRGB.0, g: bldgRGB.1, b: bldgRGB.2)
+        // Right flank open road plaza (`x in [170..195], y in [615..675]`) unless siren flash
+        fillRect(x0: 170, x1: 195, y0: 615, y1: 675, r: roadRGB.0, g: roadRGB.1, b: roadRGB.2)
+
+        if theme == .fullSirenFlash {
+            // Full 2-star flashing neon red/blue minimap (`> 20%` of grid -> triggers `flashAbortFrac = 0.14` abort!)
             fillRect(x0: 168, x1: 185, y0: 615, y1: 675, r: 240, g: 38, b: 42)
             fillRect(x0: 186, x1: 205, y0: 615, y1: 675, r: 32, g: 52, b: 240)
-        } else {
+        } else if theme == .daytime {
             // Localized right-flank police siren icon (`< 5%` of grid -> rejected per-pixel without aborting valid road/bldg!)
-            fillRect(x0: 171, x1: 175, y0: 636, y1: 646, r: 240, g: 38, b: 42)
-            fillRect(x0: 176, x1: 180, y0: 636, y1: 646, r: 32, g: 52, b: 240)
+            fillRect(x0: 173, x1: 177, y0: 636, y1: 646, r: 240, g: 38, b: 42)
+            fillRect(x0: 178, x1: 182, y0: 636, y1: 646, r: 32, g: 52, b: 240)
         }
         return buf
     }
@@ -487,26 +506,27 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     func testP1MinimapHDPriorBGRAFusionAndPoliceFlashRejection() throws {
         let sensor = V3MetalBEVOccupancySensor()
         XCTAssertTrue(sensor.isMetalActive)
-        let pb = try makeMinimapBGRAPixelBuffer(fullSirenFlash: false)
+        let pbDay = try makeMinimapBGRAPixelBuffer(theme: .daytime)
         let (dep, sem, hm, wh) = try makeOpenRoadFrame()
         // Clear road semantic on flanks so minimap building contour is cleanly observable
         setSemRect(sem, cls: 0, x0: 0, x1: 95, y0: 62, y1: semH - 1)
         setSemRect(sem, cls: 0, x0: 160, x1: semW - 1, y0: 62, y1: semH - 1)
 
+        // 1) Daytime minimap + localized siren rejection
         var snap = V3BEV25cmSnapshot.empty
         for i in 0..<5 {
             snap = sensor.update(
                 depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
                 camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
                 r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033,
-                pixelBuffer: pb, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: true,
+                pixelBuffer: pbDay, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: true,
                 modelDepthVersion: "dav2_distilled_v2", isWanted: false, hasMinimapWaterHint: false
             )
         }
         XCTAssertEqual(snap.bevVersion, 3)
         XCTAssertTrue(snap.minimapPriorActive, "Zero-copy BGRA CVMetalTextureCache minimap prior must activate")
-        XCTAssertGreaterThan(snap.minimapRoadCells, 20, "Minimap road corridor ahead must yield minimapRoadCells > 20")
-        XCTAssertGreaterThan(snap.minimapBldgCells, 20, "Minimap left building block must yield minimapBldgCells > 20")
+        XCTAssertGreaterThan(snap.minimapRoadCells, 20, "Day minimap road corridor ahead must yield minimapRoadCells > 20")
+        XCTAssertGreaterThan(snap.minimapBldgCells, 20, "Day minimap left building block must yield minimapBldgCells > 20")
         XCTAssertEqual(snap.waterCells, 0, "Red-Team #1801 #2: blue police siren flash on dry road must NEVER create fake waterCells!")
         XCTAssertEqual(snap.modelDepthVersion, "dav2_distilled_v2")
 
@@ -525,12 +545,47 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertGreaterThan(leftMinimapBldg, 10, "Left flank must display minimap building prior / contours")
         XCTAssertEqual(rightPoliceContam, 0, "Police siren red/blue flash on right flank MUST be rejected (0 false static/water/building cells!)")
 
-        // Also verify full 2-star flashing minimap (`>= 14%` flashCells) cleanly aborts minimap prior injection!
-        let pbFlash = try makeMinimapBGRAPixelBuffer(fullSirenFlash: true)
+        // 2) Red-Team #1810 #2: Nighttime minimap (`SELL #6` dark blue-slate: road luma=0.26, bldg luma=0.145)
+        sensor.reset()
+        let pbNight = try makeMinimapBGRAPixelBuffer(theme: .nightSlate)
+        var snapNight = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snapNight = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                pixelBuffer: pbNight, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: true,
+                isWanted: false, hasMinimapWaterHint: false
+            )
+        }
+        XCTAssertGreaterThan(snapNight.minimapRoadCells, 20, "Red-Team #1810 #2: Adaptive bimodal night minimap MUST classify dark night road (luma~0.26) as ROAD!")
+        XCTAssertGreaterThan(snapNight.minimapBldgCells, 20, "Red-Team #1810 #2: Adaptive bimodal night minimap MUST classify dark night bldg (luma~0.145) as BLDG!")
+        XCTAssertEqual(snapNight.frontStaticMax, 0.0, accuracy: 0.05, "Red-Team #1810 #2: Dark night open road ahead MUST NOT become false static red wall!")
+        XCTAssertEqual(snapNight.waterCells, 0, "Dark night slate road must NOT trigger false waterCells")
+
+        // 3) Red-Team #1810 #2: 2-Star Red-Wanted minimap (`E241` Stage-5.6.4 linear alpha=0.35 un-mixing!)
+        sensor.reset()
+        let pbRed = try makeMinimapBGRAPixelBuffer(theme: .redWanted2Star)
+        var snapRed = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snapRed = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033,
+                pixelBuffer: pbRed, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: true,
+                isWanted: true, hasMinimapWaterHint: false
+            )
+        }
+        XCTAssertGreaterThan(snapRed.minimapRoadCells, 20, "Red-Team #1810 #2: Stage-5.6.4 red-wanted un-mixing MUST recover road cells (>20)!")
+        XCTAssertGreaterThan(snapRed.minimapBldgCells, 20, "Red-Team #1810 #2: Stage-5.6.4 red-wanted un-mixing MUST recover building cells (>20)!")
+        XCTAssertEqual(snapRed.waterCells, 0, "Red-wanted un-mixed minimap on dry concrete must yield 0 waterCells")
+
+        // 4) Full 2-star flashing neon siren strobe (`>= 14%` flashCells) cleanly aborts minimap prior injection!
+        let pbFlash = try makeMinimapBGRAPixelBuffer(theme: .fullSirenFlash)
         let snapAbort = sensor.update(
             depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
             camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
-            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 3.0,
             pixelBuffer: pbFlash, minimapVisible: true, arrowHeadingDeg: 0.0, arrowDetected: true,
             modelDepthVersion: "dav2_distilled_v2", isWanted: true, hasMinimapWaterHint: false
         )
@@ -583,6 +638,28 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(lastSnap.predDwaBlockedArcs, 1, "Predictive 0.5s/1.0s DWA must block future collision arc ahead of moving cross-traffic car")
         let png = V3MetalBEVOccupancySensor.renderRadarPNGData(frame: sensor.currentGridFrame, pixelSize: 240)
         XCTAssertNotNil(png, "Radar PNG with Kalman velocity arrows must render cleanly")
+
+        // 3) Red-Team #1810 #1 Moving-Ego Parity Test (`egoSpeed = 0.25 -> v = 12 m/s`):
+        //    A lead car matching ego speed stays at constant image position (`gx=32, gy=21`, `y ~ +7m`, `vy_ground -> +12 m/s`, `vy_rel -> 0`)!
+        //    Verify: (a) ground velocity `tk.vy > +6.0 m/s`, (b) `ttcSec > 3.0s` (NOT closing!), and (c) Predictive DWA does NOT double-count ego velocity!
+        sensor.reset()
+        var leadSnap = V3BEV25cmSnapshot.empty
+        for i in 0..<12 {
+            let (dep, sem, hm, wh) = try makeOpenRoadFrame()
+            setSemRect(sem, cls: 3, x0: 112, x1: 144, y0: 66, y1: 92, logitHi: 6.0)
+            setDetPeak(hm, wh, ci: 0, gx: 32, gy: 20, logit: 2.6, bw: 0.12, bh: 0.16)
+            leadSnap = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.25, flowMagMean: 0.04, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.70, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 2.0 + Double(i) * 0.05
+            )
+        }
+        XCTAssertGreaterThanOrEqual(leadSnap.tracks.count, 1, "Moving-ego lead car must be tracked")
+        if let leadTk = leadSnap.tracks.first {
+            XCTAssertGreaterThan(leadTk.vy, 6.0, "Red-Team #1810 #1: Same-speed lead car ground vy must converge toward +12 m/s (got \(leadTk.vy))")
+            XCTAssertGreaterThan(leadTk.ttcSec, 3.0, "Red-Team #1810 #1: Same-speed lead car must NOT trigger false imminent TTC (got \(leadTk.ttcSec))")
+        }
+        XCTAssertEqual(leadSnap.predDwaBlockedArcs, 0, "Red-Team #1810 #1: Same-speed lead car advancing at +12 m/s must NOT falsely trigger Predictive DWA double-count block!")
     }
 
     func testP3DynamicPitchCompensationAndLogOddsBayesianCarving() throws {
