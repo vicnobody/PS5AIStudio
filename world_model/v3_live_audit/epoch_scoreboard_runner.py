@@ -3237,30 +3237,110 @@ def _attempt_chiaki_reconnect(base_url: str, reason: str = "disconnected") -> Di
     }
 
 
+def _is_clean_gameplay_status(v3: Dict[str, Any]) -> bool:
+    s1 = str(v3.get("s1State") or "").lower()
+    active = [str(x).lower() for x in (v3.get("s1ActiveStates") or [])]
+    if any(k in active for k in ("is_menu", "is_map", "is_pause", "is_loading", "is_cutscene")):
+        return False
+    return s1 in ("on_foot", "in_vehicle", "in_water")
+
+
+def _is_menu_or_pause_status(v3: Dict[str, Any]) -> bool:
+    s1 = str(v3.get("s1State") or "").lower()
+    active = [str(x).lower() for x in (v3.get("s1ActiveStates") or [])]
+    return s1 in ("menu", "map", "pause", "menu_persisted") or any(
+        k in active for k in ("is_menu", "is_map", "is_pause")
+    )
+
+
+def _ensure_clean_gameplay_before_slot_load(
+    base_url: str,
+    max_circle_taps: int = 4,
+    max_options_taps: int = 2,
+    tap_sleep_sec: float = 0.85,
+    http_fn: Any = _http_json,
+    sleep_fn: Any = time.sleep,
+) -> Dict[str, Any]:
+    """#1957 Pre-load menu exit: exit ANY Pause/Map menu via safe circle/options taps until clean gameplay (on_foot/in_vehicle/in_water).
+    Unlike _safe_exit_pause_menu_if_needed, does NOT preserve '給點顏色噴漆店' OCR because Pause Map POI legends contain that token
+    and load_ai_slot is intentionally loading a fresh read-only AI fixture slot (NEVER presses cross/save!)."""
+    circle_taps = 0
+    options_taps = 0
+    last_state = "unknown"
+    total_steps = max_circle_taps + max_options_taps + 1
+    for step_idx in range(total_steps):
+        st, v3 = http_fn(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+        if st != 200 or not isinstance(v3, dict) or not v3.get("connected", False):
+            return {
+                "ok": False,
+                "state": "disconnected",
+                "circleTaps": circle_taps,
+                "optionsTaps": options_taps,
+            }
+        last_state = str(v3.get("s1State") or "unknown").lower()
+        if _is_clean_gameplay_status(v3):
+            return {
+                "ok": True,
+                "state": last_state,
+                "circleTaps": circle_taps,
+                "optionsTaps": options_taps,
+            }
+        if step_idx >= max_circle_taps + max_options_taps:
+            break
+        if _is_menu_or_pause_status(v3):
+            if circle_taps < max_circle_taps:
+                btn = "circle"
+                circle_taps += 1
+            elif options_taps < max_options_taps:
+                btn = "options"
+                options_taps += 1
+            else:
+                break
+            http_fn(
+                f"{base_url}/api/control",
+                method="POST",
+                body={"buttons": [btn], "duration": 0.14},
+                timeout=2.5,
+            )
+        sleep_fn(tap_sleep_sec)
+    return {
+        "ok": False,
+        "state": last_state or "menu_persisted",
+        "circleTaps": circle_taps,
+        "optionsTaps": options_taps,
+    }
+
+
 def _wait_for_ai_slot_load_complete(
     base_url: str,
     min_wait_sec: float = 14.0,
-    max_wait_sec: float = 28.0,
+    max_wait_sec: float = 34.0,
     poll_interval_sec: float = 1.0,
+    http_fn: Any = _http_json,
+    sleep_fn: Any = time.sleep,
+    clock_fn: Any = time.monotonic,
 ) -> Dict[str, Any]:
     """Wait for async POST /api/v3/fixture/load_ai_slot macro + loading screen to finish cleanly before any circle taps."""
-    t0 = time.monotonic()
+    t0 = clock_fn()
     saw_menu_or_loading = False
+    saw_loading = False
     gameplay_streak = 0
     last_s1 = "unknown"
     while True:
-        elapsed = time.monotonic() - t0
-        st, v3 = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+        elapsed = clock_fn() - t0
+        st, v3 = http_fn(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
         if st == 200 and isinstance(v3, dict):
             s1 = str(v3.get("s1State") or "unknown").lower()
             active = [str(x).lower() for x in (v3.get("s1ActiveStates") or [])]
             last_s1 = s1
-            if s1 in ("menu", "map", "loading", "cutscene") or any(
-                k in active for k in ("is_menu", "is_map", "is_loading", "is_cutscene")
-            ):
+            if s1 in ("loading", "cutscene") or any(k in active for k in ("is_loading", "is_cutscene")):
+                saw_loading = True
                 saw_menu_or_loading = True
                 gameplay_streak = 0
-            elif s1 in ("on_foot", "in_vehicle"):
+            elif s1 in ("menu", "map", "pause") or any(k in active for k in ("is_menu", "is_map", "is_pause")):
+                saw_menu_or_loading = True
+                gameplay_streak = 0
+            elif s1 in ("on_foot", "in_vehicle", "in_water"):
                 if elapsed >= min_wait_sec:
                     gameplay_streak += 1
                     if gameplay_streak >= 2:
@@ -3270,6 +3350,7 @@ def _wait_for_ai_slot_load_complete(
                             "elapsedSec": round(elapsed, 2),
                             "s1State": last_s1,
                             "sawMenuOrLoading": saw_menu_or_loading,
+                            "sawLoading": saw_loading,
                         }
             else:
                 gameplay_streak = 0
@@ -3280,8 +3361,113 @@ def _wait_for_ai_slot_load_complete(
                 "elapsedSec": round(elapsed, 2),
                 "s1State": last_s1,
                 "sawMenuOrLoading": saw_menu_or_loading,
+                "sawLoading": saw_loading,
             }
-        time.sleep(poll_interval_sec)
+        sleep_fn(poll_interval_sec)
+
+
+def _load_ai_slot_with_verify(
+    base_url: str,
+    slot: int,
+    epoch_id: int = 0,
+    min_wait_sec: float = 14.0,
+    max_wait_sec: float = 34.0,
+    poll_interval_sec: float = 1.0,
+    tap_sleep_sec: float = 0.85,
+    retry_suspicious_sec: float = 20.0,
+    http_fn: Any = _http_json,
+    sleep_fn: Any = time.sleep,
+    clock_fn: Any = time.monotonic,
+) -> Dict[str, Any]:
+    """#1957 Hardened read-only AI slot loader:
+    1) Exits any Pause/Map menu via safe circle/options taps until clean gameplay (on_foot/in_vehicle/in_water).
+    2) Triggers POST /api/v3/fixture/load_ai_slot and waits for settle.
+    3) If settle finishes in < 20.0s without a real loading screen (or fails to settle), ensures clean gameplay and retries ONCE!"""
+    if not (2 <= int(slot) <= 6):
+        return {"ok": False, "error": f"forbidden_slot_{slot}", "attempts": 0, "retried": False}
+
+    pre_exit = _ensure_clean_gameplay_before_slot_load(
+        base_url,
+        tap_sleep_sec=tap_sleep_sec,
+        http_fn=http_fn,
+        sleep_fn=sleep_fn,
+    )
+    print(f"[epoch {epoch_id:02d}] load_ai_slot pre-exit: {json.dumps(pre_exit)}")
+
+    st_slot, res_slot = http_fn(
+        f"{base_url}/api/v3/fixture/load_ai_slot",
+        method="POST",
+        body={"slot": int(slot)},
+        timeout=10.0,
+    )
+    print(f"[epoch {epoch_id:02d}] load_ai_slot({slot}) attempt 1 -> HTTP {st_slot} ok={res_slot.get('ok')}")
+    settle_rep: Dict[str, Any] = {}
+    if st_slot == 200 and res_slot.get("ok"):
+        settle_rep = _wait_for_ai_slot_load_complete(
+            base_url,
+            min_wait_sec=min_wait_sec,
+            max_wait_sec=max_wait_sec,
+            poll_interval_sec=poll_interval_sec,
+            http_fn=http_fn,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+        )
+        print(f"[epoch {epoch_id:02d}] load_ai_slot settle (attempt 1): {json.dumps(settle_rep)}")
+
+    # #1957 Post-Load Sanity Check: if settled in < 20.0s without a real loading screen (or failed to settle), retry ONCE!
+    elapsed1 = float(settle_rep.get("elapsedSec") or 0.0)
+    saw_loading1 = bool(settle_rep.get("sawLoading", False))
+    settled1 = bool(settle_rep.get("settled", False))
+    needs_retry = (st_slot == 200 and bool(res_slot.get("ok"))) and (
+        (not settled1) or (elapsed1 < retry_suspicious_sec and not saw_loading1)
+    )
+
+    retried = False
+    retry_pre_exit: Optional[Dict[str, Any]] = None
+    retry_settle: Optional[Dict[str, Any]] = None
+    if needs_retry:
+        retried = True
+        print(
+            f"[epoch {epoch_id:02d}] load_ai_slot({slot}) suspicious settle "
+            f"(settled={settled1}, elapsedSec={elapsed1:.2f}s < {retry_suspicious_sec:.1f}s, sawLoading={saw_loading1}) -> retrying ONCE after clean gameplay check"
+        )
+        retry_pre_exit = _ensure_clean_gameplay_before_slot_load(
+            base_url,
+            tap_sleep_sec=tap_sleep_sec,
+            http_fn=http_fn,
+            sleep_fn=sleep_fn,
+        )
+        print(f"[epoch {epoch_id:02d}] load_ai_slot retry pre-exit: {json.dumps(retry_pre_exit)}")
+        st_r, res_r = http_fn(
+            f"{base_url}/api/v3/fixture/load_ai_slot",
+            method="POST",
+            body={"slot": int(slot)},
+            timeout=10.0,
+        )
+        print(f"[epoch {epoch_id:02d}] load_ai_slot({slot}) attempt 2 -> HTTP {st_r} ok={res_r.get('ok')}")
+        if st_r == 200 and res_r.get("ok"):
+            retry_settle = _wait_for_ai_slot_load_complete(
+                base_url,
+                min_wait_sec=min_wait_sec,
+                max_wait_sec=max_wait_sec,
+                poll_interval_sec=poll_interval_sec,
+                http_fn=http_fn,
+                sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
+            )
+            print(f"[epoch {epoch_id:02d}] load_ai_slot settle (attempt 2): {json.dumps(retry_settle)}")
+
+    final_settle = retry_settle if retry_settle is not None else settle_rep
+    return {
+        "ok": bool(final_settle.get("settled", False)),
+        "slot": int(slot),
+        "attempts": 2 if retried else 1,
+        "retried": retried,
+        "preExit": pre_exit,
+        "settle": settle_rep,
+        "retryPreExit": retry_pre_exit,
+        "retrySettle": retry_settle,
+    }
 
 
 def _safe_exit_pause_menu_if_needed(base_url: str, max_taps: int = 3) -> Dict[str, Any]:
@@ -3324,16 +3510,7 @@ def run_live_epoch(args: argparse.Namespace) -> int:
         if st_chk == 200 and v3_chk.get("connected") is False:
             rc_slot = _attempt_chiaki_reconnect(base_url, reason="pre_slot_load_disconnected")
             print(f"[epoch {epoch_id:02d}] Pre-slot Chiaki RECONN: {json.dumps(rc_slot)}")
-        st_slot, res_slot = _http_json(
-            f"{base_url}/api/v3/fixture/load_ai_slot",
-            method="POST",
-            body={"slot": int(args.load_ai_slot)},
-            timeout=10.0,
-        )
-        print(f"[epoch {epoch_id:02d}] load_ai_slot({args.load_ai_slot}) -> HTTP {st_slot} ok={res_slot.get('ok')}")
-        if st_slot == 200 and res_slot.get("ok"):
-            settle_rep = _wait_for_ai_slot_load_complete(base_url, min_wait_sec=14.0, max_wait_sec=28.0)
-            print(f"[epoch {epoch_id:02d}] load_ai_slot settle: {json.dumps(settle_rep)}")
+        _load_ai_slot_with_verify(base_url, int(args.load_ai_slot), epoch_id=epoch_id)
 
     hybrid_gf = bool(getattr(args, "hybrid_gf", False))
     cli_takeover_act_conf = getattr(args, "takeover_act_conf", None)
@@ -5065,6 +5242,78 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     json.dumps(p_v41, allow_nan=False)
     json.dumps(h_v41, allow_nan=False)
 
+    # Scoreboard V2 Audit #31 (#1957 Hardened load_ai_slot: pre-load Pause/Map exit even with '給點顏色噴漆店' legend + <20s no-loading retry ONCE!)
+    # Case A: Stuck on Pause Map with '給點顏色噴漆店' legend -> circle tap exits to on_foot BEFORE load_ai_slot;
+    #         Attempt 1 settles fast at 15.0s (< 20.0s) WITHOUT loading -> triggers retry ONCE -> Attempt 2 sees loading screen & settles!
+    sim_t = {"now": 0.0}
+    sim_calls: List[Tuple[str, Any]] = []
+    sim_status_queue = (
+        [
+            # Pre-exit check 1: stuck on Pause Map with Pay 'n' Spray legend token!
+            {"connected": True, "s1State": "map", "s1ActiveStates": ["is_map"], "v3LiveOCRSample": ["給點顏色噴漆店"]},
+            # Pre-exit check 2 (after circle tap): back in clean gameplay!
+            {"connected": True, "s1State": "on_foot", "s1ActiveStates": []},
+        ]
+        # Attempt 1 settle (1s/poll): menu for 4s, then on_foot -> hits min_wait_sec=14.0 at t=14s (streak=1) and t=15s (streak=2) -> elapsed=15.0 < 20.0!
+        + [{"connected": True, "s1State": "menu", "s1ActiveStates": ["is_menu"]}] * 4
+        + [{"connected": True, "s1State": "on_foot", "s1ActiveStates": []}] * 12
+        # Retry pre-exit check: already clean gameplay (in_water counts as clean gameplay -> 0 taps!)
+        + [{"connected": True, "s1State": "in_water", "s1ActiveStates": []}]
+        # Attempt 2 settle (1s/poll): menu 4s -> real loading screen 14s -> on_foot -> settles at 20s with sawLoading=True!
+        + [{"connected": True, "s1State": "menu", "s1ActiveStates": ["is_menu"]}] * 4
+        + [{"connected": True, "s1State": "loading", "s1ActiveStates": ["is_loading"]}] * 14
+        + [{"connected": True, "s1State": "on_foot", "s1ActiveStates": []}] * 4
+    )
+    sim_idx = {"i": 0}
+    def _mock_http_retry(url: str, method: str = "GET", body: Any = None, timeout: float = 2.0) -> Tuple[int, Dict[str, Any]]:
+        sim_calls.append((url.split("/api/")[-1], body))
+        if url.endswith("/api/v3/status"):
+            j = min(sim_idx["i"], len(sim_status_queue) - 1)
+            sim_idx["i"] += 1
+            return 200, sim_status_queue[j]
+        if url.endswith("/api/v3/fixture/load_ai_slot"):
+            return 200, {"ok": True}
+        return 200, {"ok": True}
+    def _mock_sleep(sec: float) -> None:
+        sim_t["now"] += float(sec)
+    rep_retry = _load_ai_slot_with_verify(
+        "http://127.0.0.1:8766", 6, epoch_id=258,
+        min_wait_sec=14.0, max_wait_sec=34.0, poll_interval_sec=1.0, tap_sleep_sec=0.0,
+        retry_suspicious_sec=20.0, http_fn=_mock_http_retry, sleep_fn=_mock_sleep, clock_fn=lambda: sim_t["now"],
+    )
+    assert rep_retry["preExit"]["ok"] is True and rep_retry["preExit"]["circleTaps"] == 1, f"Expected 1 pre-exit circle tap: {rep_retry}"
+    assert rep_retry["retried"] is True and rep_retry["attempts"] == 2, f"Expected 1 retry on <20s no-loading settle: {rep_retry}"
+    assert rep_retry["settle"]["sawLoading"] is False and rep_retry["settle"]["elapsedSec"] < 20.0
+    assert rep_retry["retryPreExit"]["ok"] is True and rep_retry["retryPreExit"]["circleTaps"] == 0, "in_water must be treated as clean gameplay (0 taps)"
+    assert rep_retry["retrySettle"]["sawLoading"] is True and rep_retry["ok"] is True
+    # Verify circle tap happened BEFORE the first load_ai_slot POST!
+    first_ctrl_i = next(i for i, (ep, _) in enumerate(sim_calls) if ep == "control")
+    first_slot_i = next(i for i, (ep, _) in enumerate(sim_calls) if ep == "v3/fixture/load_ai_slot")
+    assert first_ctrl_i < first_slot_i, "Pre-load circle exit MUST run BEFORE load_ai_slot!"
+
+    # Case B: Clean normal load with real loading screen settles on attempt 1 with ZERO retry!
+    sim_t2 = {"now": 0.0}
+    sim_q2 = (
+        [{"connected": True, "s1State": "on_foot", "s1ActiveStates": []}]
+        + [{"connected": True, "s1State": "loading", "s1ActiveStates": ["is_loading"]}] * 14
+        + [{"connected": True, "s1State": "on_foot", "s1ActiveStates": []}] * 4
+    )
+    sim_i2 = {"i": 0}
+    def _mock_http_ok(url: str, method: str = "GET", body: Any = None, timeout: float = 2.0) -> Tuple[int, Dict[str, Any]]:
+        if url.endswith("/api/v3/status"):
+            j = min(sim_i2["i"], len(sim_q2) - 1)
+            sim_i2["i"] += 1
+            return 200, sim_q2[j]
+        return 200, {"ok": True}
+    def _mock_sleep2(sec: float) -> None:
+        sim_t2["now"] += float(sec)
+    rep_ok = _load_ai_slot_with_verify(
+        "http://127.0.0.1:8766", 6, epoch_id=258,
+        min_wait_sec=14.0, max_wait_sec=34.0, poll_interval_sec=1.0, tap_sleep_sec=0.0,
+        retry_suspicious_sec=20.0, http_fn=_mock_http_ok, sleep_fn=_mock_sleep2, clock_fn=lambda: sim_t2["now"],
+    )
+    assert rep_ok["ok"] is True and rep_ok["attempts"] == 1 and rep_ok["retried"] is False and rep_ok["settle"]["sawLoading"] is True
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -5083,7 +5332,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (30/30 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (31/31 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
