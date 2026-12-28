@@ -4495,6 +4495,54 @@
     return false;
   }
 
+  // v206 (#1910/#1918 E252 c09..c18 19-min Slot-6 personal-car GPS spoof cure):
+  // Jason's cyan personal-car icon in Slot-6 lot spoofs Swift `minimapGpsConf` (`0.35..0.67`, NEVER >= 0.70!)
+  // & `route.active/destInMinimap` with ZERO top-compass Pay 'n' Spray distance banner (`ocrDist = 0 / 32,335`).
+  // Treating weak personal-car-spoofed GPS (`gpsConf < 0.70` & no HUD banner) as `NO_GPS` triggers
+  // `set_paynspray_waypoint` cleanly while preserving 100% of genuine Pay 'n' Spray routes (`10/10` GOLD sells)!
+  function hasLivePayNSprayHudBanner(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (typeof parsePayNSprayDistanceMiles === "function") {
+      const parsed = parsePayNSprayDistanceMiles(obs);
+      if (typeof parsed === "number" && Number.isFinite(parsed)) return true;
+      if (parsed && Number.isFinite(Number(parsed.miles))) return true;
+    }
+    const hudSt = globalThis.__FSM_HUD_DIST_STATE__;
+    if (hudSt && typeof hudSt === "object" && Number.isFinite(Number(hudSt.miles)) && Number(hudSt.staleSec) <= 40.0) {
+      return true;
+    }
+    if (Array.isArray(obs.v3LiveOCRSample)) {
+      for (let i = 0; i < obs.v3LiveOCRSample.length; i++) {
+        const s = String(obs.v3LiveOCRSample[i] || "");
+        if (/給點顏色|噴漆店|pay\s*['’]?\s*n['’]?\s*spray/i.test(s)) return true;
+      }
+    }
+    return false;
+  }
+
+  function isPersonalCarSpoofingGps(obs, opts) {
+    if (!obs || typeof obs !== "object") return false;
+    const o = opts && typeof opts === "object" ? opts : {};
+    if (o.hasHudBanner === true || hasLivePayNSprayHudBanner(obs)) return false;
+    const hasGpsConf = obs.minimapGpsConf !== undefined && obs.minimapGpsConf !== null && Number.isFinite(Number(obs.minimapGpsConf));
+    const gpsConf = hasGpsConf ? Number(obs.minimapGpsConf) : 0.0;
+    if (hasGpsConf && gpsConf >= 0.70) return false;
+    const pInfo = readPersonalCarMinimap(obs);
+    const directNearPersonalCar = Boolean(pInfo && pInfo.visible === true);
+    const destLatch = (Number(globalThis.__FSM_PCAR_SPOOF_LATCH_SEC__) || 0) > 0;
+    const gpsLatch = (Number(globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__) || 0) > 0;
+    if (hasGpsConf) {
+      return Boolean(directNearPersonalCar || destLatch || gpsLatch);
+    }
+    if (destLatch || gpsLatch) return true;
+    const rt = obs.route && typeof obs.route === "object" ? obs.route : null;
+    if (directNearPersonalCar && rt && rt.destInMinimap === true && Number.isFinite(Number(rt.destBearing))) {
+      const rawDiff = Math.abs(clamp(Number(rt.destBearing), -1.0, 1.0) - pInfo.bearing);
+      if (Math.min(rawDiff, 2.0 - rawDiff) < 0.45) return true;
+    }
+    return false;
+  }
+
   globalThis.RULE_TOGGLE_DEFAULTS = RULE_TOGGLE_DEFAULTS;
   globalThis.isGlobalShadowMode = isGlobalShadowMode;
   globalThis.resolveToggles = resolveToggles;
@@ -4549,6 +4597,8 @@
     detectPauseOrMapMenuOcr: detectPauseOrMapMenuOcr,
     isPauseOrMapVerifiedForDpadUp: isPauseOrMapVerifiedForDpadUp,
     readPersonalCarMinimap: readPersonalCarMinimap,
+    hasLivePayNSprayHudBanner: hasLivePayNSprayHudBanner,
+    isPersonalCarSpoofingGps: isPersonalCarSpoofingGps,
     inspectEgoVehicleClass: inspectEgoVehicleClass,
     MIN_SELL_BRANCH_MILES: MIN_SELL_BRANCH_MILES,
     MAX_PREFERRED_SELL_BRANCH_MILES: MAX_PREFERRED_SELL_BRANCH_MILES,

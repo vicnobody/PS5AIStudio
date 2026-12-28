@@ -82,12 +82,17 @@
     return Boolean(obs.s1 === "in_vehicle" || isFalseMenuLiveDriveMission(obs));
   }
 
-  // Pit Stop 19 (#531): Real Native 60Hz Mint-Cyan GPS check.
+  function isPersonalCarSpoofingGpsMission(obs) {
+    const C_m = globalThis.__FSM_DRIVING_CORE__;
+    return Boolean(C_m && typeof C_m.isPersonalCarSpoofingGps === "function" && C_m.isPersonalCarSpoofingGps(obs));
+  }
+
+  // Pit Stop 19 (#531) + v206 (#1910/#1918 Slot-6 personal-car GPS spoof -> NO_GPS):
   // When `obs.minimapGpsConf` is reported (always present on live Swift `:8766`), require `minimapGpsConf >= th`
-  // so noisy legacy `obs.gpsDetected === true` on purple shop icons / harbor water NEVER skips Pay 'n' Spray waypoint
-  // or false-latches "in_vehicle" on foot! Fall back to `obs.gpsDetected === true` ONLY when `minimapGpsConf` is omitted.
+  // AND NOT personal-car cyan icon spoofing (`gpsConf < 0.70`, no top-compass HUD banner, personalCar visible/latched)!
   function hasRealGps(obs, minConf) {
     if (!obs || typeof obs !== "object") return false;
+    if (isPersonalCarSpoofingGpsMission(obs)) return false;
     const th = (minConf !== undefined && Number.isFinite(Number(minConf))) ? Number(minConf) : 0.35;
     if (obs.minimapGpsConf !== undefined && obs.minimapGpsConf !== null && Number.isFinite(Number(obs.minimapGpsConf))) {
       return Number(obs.minimapGpsConf) >= th;
@@ -1219,8 +1224,9 @@
     // If Mint-Cyan GPS (`minimapGpsConf >= 0.18` or `route.active === true`) is ALREADY present upon re-entering
     // the car, skip re-opening the Pause/Map menu and drive straight to Pay 'n' Spray!
     const effAlreadyConf = c.gpsAlreadyActiveConf !== undefined ? checkConf : 0.18;
-    const routeActiveGps = Boolean(ctx.obs && ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15);
-    if (!c.force && (hasActiveGpsRoute(ctx.obs, effAlreadyConf) || routeActiveGps)) {
+    const pCarSpoofSkipMap = isPersonalCarSpoofingGpsMission(ctx.obs);
+    const routeActiveGps = Boolean(!pCarSpoofSkipMap && ctx.obs && ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15);
+    if (!c.force && !pCarSpoofSkipMap && (hasActiveGpsRoute(ctx.obs, effAlreadyConf) || routeActiveGps)) {
       return { ok: true, reason: "gps_already_active", skipped: true, verifiedGps: true, elapsed: 0 };
     }
 
@@ -5925,6 +5931,7 @@
           // give up to 1.2s of gentle wake throttle (`r2=0.25`, `stage:"driving"`, 0 K6 masks) breaking on the FIRST tick
           // that GTA restores the HUD minimap and detects an active Cyan GPS or Pay 'n' Spray destination!
           const hasPreMapMmField = Boolean(ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff)));
+          const pCarSpoofPreMap = isPersonalCarSpoofingGpsMission(ctx.obs);
           const needRelayHudWake = Boolean(
             c.skipHudWake !== true &&
             !stoleThisCycle &&
@@ -5933,16 +5940,17 @@
             ctx.obs && ctx.obs.s1 === "in_vehicle" &&
             hasPreMapMmField && preMapMm < 1.5 &&
             !hasActiveGpsRoute(ctx.obs, skipMapGpsConf) &&
-            !(ctx.obs.route && ctx.obs.route.destInMinimap === true)
+            !(!pCarSpoofPreMap && ctx.obs.route && ctx.obs.route.destInMinimap === true)
           );
           if (needRelayHudWake) {
             summary.relayHudWakeTried = true;
             let wakeT = 0;
             while (wakeT < 1.2 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+              const pCarSpoofWake = isPersonalCarSpoofingGpsMission(ctx.obs);
               if (
                 hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
-                (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15) ||
-                (ctx.obs.route && ctx.obs.route.destInMinimap === true)
+                (!pCarSpoofWake && ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15) ||
+                (!pCarSpoofWake && ctx.obs.route && ctx.obs.route.destInMinimap === true)
               ) {
                 break;
               }
@@ -5964,6 +5972,7 @@
           // v191 (E222 c06@4308..c07@4): If `pos:steal_getaway` broke early (e.g. parked bumper `uC < 0.25`) with
           // `< 1.2s` actual seated `in_vehicle` time, hold a brief K6-clean seated settle before opening Pause Map
           // so GTA VI finishes latching the newly stolen car instead of printing `無載具可出售`!
+          const pCarSpoofPostSteal = isPersonalCarSpoofingGpsMission(ctx.obs);
           const needPostStealSeatSettle = Boolean(
             stoleThisCycle &&
             waypointAttemptsInVeh === 0 &&
@@ -5972,15 +5981,16 @@
             (c.postStealGetawaySec === undefined || Number(c.postStealGetawaySec) >= 1.2) &&
             ctx.obs && ctx.obs.s1 === "in_vehicle" &&
             !hasActiveGpsRoute(ctx.obs, skipMapGpsConf) &&
-            !(ctx.obs.route && ctx.obs.route.destInMinimap === true)
+            !(!pCarSpoofPostSteal && ctx.obs.route && ctx.obs.route.destInMinimap === true)
           );
           if (needPostStealSeatSettle) {
             const settleNeed = Math.max(0, 1.2 - seatedGetawaySec);
             let settleT = 0;
             while (settleT < settleNeed && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+              const pCarSpoofSettle = isPersonalCarSpoofingGpsMission(ctx.obs);
               if (
                 hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
-                (ctx.obs.route && ctx.obs.route.destInMinimap === true)
+                (!pCarSpoofSettle && ctx.obs.route && ctx.obs.route.destInMinimap === true)
               ) {
                 break;
               }
@@ -6004,10 +6014,13 @@
               seatedGetawaySec += sdt;
             }
           }
+          const pCarSpoofAlready = isPersonalCarSpoofingGpsMission(ctx.obs);
           const alreadyHasRouteNow = Boolean(
-            hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
-            (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15) ||
-            (ctx.obs.route && ctx.obs.route.destInMinimap === true && Number(ctx.obs.route.destDistNorm || 1.0) <= 0.65)
+            !pCarSpoofAlready && (
+              hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
+              (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15) ||
+              (ctx.obs.route && ctx.obs.route.destInMinimap === true && Number(ctx.obs.route.destDistNorm || 1.0) <= 0.65)
+            )
           );
           // v144-pit170 (#1173 E170 c02 f=2936) + v160-pit187 (#1284 E187 c01->c04): When a BRAND-NEW car was just stolen
           // after walking on foot (`>=4.0s`) OR showed `egoTallBoxy`/`redHue` during boarding, NEVER let stale leftover
@@ -6621,6 +6634,7 @@
             ? Number(driveRes.lastDestDistNorm)
             : 1.0;
           const liveDestCloseNow = Boolean(
+            !isPersonalCarSpoofingGpsMission(ctx.obs) &&
             ctx.obs && ctx.obs.route && ctx.obs.route.destInMinimap === true &&
             Number.isFinite(Number(ctx.obs.route.destDistNorm)) && Number(ctx.obs.route.destDistNorm) <= 0.65
           );

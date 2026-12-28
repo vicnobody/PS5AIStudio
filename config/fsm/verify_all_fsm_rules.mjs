@@ -28128,6 +28128,91 @@ test("Pit Stop 252 (v205 Phase-2 BEV V3.3 16m Smooth Assist Scaffold & Live obs.
   assert.equal(hOn.sandbox.globalThis.__FSM_BEV16M_SMOOTH_STATE__.biasLx, 0.0);
 });
 
+test("Pit Stop 253 (v206 #1910/#1918 Slot-6 Personal-Car GPS Spoof -> NO_GPS & #1916 origR2Bev=0.16 No-Lift Nit): (a) personalCarVisible + minimapGpsConf=0.52 + route.active/destInMinimap with ZERO HUD distance banner yields sliceGpsRatio===0, does NOT skip set_paynspray_waypoint as gps_already_active, and opens Map cleanly, (b) genuine Pay 'n' Spray route (minimapGpsConf>=0.70 OR top-compass HUD distance OCR '467 英尺') keeps sliceGpsRatio===1.0 and skips redundant map open, (c) loading cleanly clears __FSM_PCAR_GPS_SPOOF_LATCH_SEC__ (non-zombie), (d) bev16mSmoothAssist=true with origR2Bev=0.16 NEVER lifts r2 above 0.16 (l2===0)!", () => {
+  // (a1) opt_a_toggle_shield sliceGpsRatio===0 on Slot-6 personal-car cyan spoof (E252 c09..c18 signature!)
+  const hOpt = createHost({ matcher: () => 0.0 });
+  hOpt.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let sliceRes = null;
+  for (let i = 0; i < 30; i++) {
+    const r = hOpt.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.18, motion: 3.5, minimapDiff: 5.0,
+      minimapGpsConf: 0.52,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.35, destBearing: 0.10, personalCarVisible: true, personalCarDistNorm: 0.35, personalCarBearing: 0.12 },
+      v3LiveOCRSample: [],
+      mlAct: { lx: 0.0, r2: 0.45, l2: 0.0, buttons: [] },
+    }));
+    if (r.done) { sliceRes = r.result; break; }
+  }
+  assert.ok(sliceRes && sliceRes.sliceGpsRatio === 0, `Slot-6 personal-car spoof (gps=0.52, no HUD banner) MUST yield sliceGpsRatio===0, got ${sliceRes && sliceRes.sliceGpsRatio}`);
+  assert.ok(hOpt.sandbox.globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__ > 0, "sustained personal-car GPS spoof must arm 10.5s latch across visibility flickers");
+
+  // (a2) set_paynspray_waypoint MUST NOT skip as gps_already_active under personal-car spoof!
+  const hWpSpoof = createHost({ matcher: () => 0.0 });
+  hWpSpoof.start("set_paynspray_waypoint", { gpsAlreadyActiveConf: 0.35 });
+  const rWp0 = hWpSpoof.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.12, minimapDiff: 2.0,
+    minimapGpsConf: 0.52,
+    route: { active: true, destInMinimap: true, destDistNorm: 0.35, destBearing: 0.10, personalCarVisible: true, personalCarDistNorm: 0.35, personalCarBearing: 0.12 },
+    v3LiveOCRSample: [],
+  }));
+  assert.equal(rWp0.done, false, "set_paynspray_waypoint MUST NOT skip as gps_already_active when personalCar is spoofing minimapGpsConf=0.52!");
+  assert.equal(rWp0.action.tag, "pos:set_paynspray_waypoint");
+  assert.ok(rWp0.action.buttons.includes("options"), `expected options tap to open Pause Map, got ${JSON.stringify(rWp0.action.buttons)}`);
+
+  // (b1) Genuine Pay 'n' Spray route with strong continuous cyan line (minimapGpsConf=0.92, even with personalCarVisible!) skips redundant map open!
+  const hWpRealStrong = createHost({ matcher: () => 0.0 });
+  hWpRealStrong.start("set_paynspray_waypoint", { gpsAlreadyActiveConf: 0.35 });
+  const rWpStrong = hWpRealStrong.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.92,
+    route: { active: true, destInMinimap: false, personalCarVisible: true, personalCarDistNorm: 0.30, personalCarBearing: 0.10 },
+    v3LiveOCRSample: [],
+  }));
+  assert.equal(rWpStrong.done, true);
+  assert.equal(rWpStrong.result.reason, "gps_already_active", "real minimapGpsConf=0.92 MUST remain active GPS even with personalCarVisible=true!");
+
+  // (b2) Genuine Pay 'n' Spray route with HUD distance banner ('467 英尺') even when minimapGpsConf=0.48 keeps sliceGpsRatio===1.0!
+  const hHud = createHost({ matcher: () => 0.0 });
+  hHud.start("opt_a_toggle_shield", { durationSec: 1.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let hudRes = null;
+  for (let i = 0; i < 15; i++) {
+    const r = hHud.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22, motion: 4.0,
+      minimapGpsConf: 0.48,
+      route: { active: true, destInMinimap: false, personalCarVisible: true, personalCarDistNorm: 0.35, personalCarBearing: 0.10 },
+      v3LiveOCRSample: ["467 英尺"],
+      mlAct: { lx: 0.0, r2: 0.45, l2: 0.0, buttons: [] },
+    }));
+    if (r.done) { hudRes = r.result; break; }
+  }
+  assert.ok(hudRes && hudRes.sliceGpsRatio >= 0.99, `genuine HUD distance banner ('467 英尺') MUST keep sliceGpsRatio===1.0, got ${hudRes && hudRes.sliceGpsRatio}`);
+
+  // (c) Loading resets __FSM_PCAR_GPS_SPOOF_LATCH_SEC__ cleanly (non-zombie)!
+  const hReset = createHost({ matcher: () => 0.0 });
+  hReset.sandbox.globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__ = 10.5;
+  hReset.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, engineRunning: true });
+  hReset.tick(makeObs({ dt: 0.10, s1: "loading", engineRunning: false }));
+  assert.equal(hReset.sandbox.globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__, 0, "loading MUST clear __FSM_PCAR_GPS_SPOOF_LATCH_SEC__ (non-zombie)!");
+
+  // (d) #1916 Nit: bev16mSmoothAssist=true with origR2Bev=0.16 NEVER lifts r2 above 0.16!
+  const hNit = createHost({ matcher: () => 0.0 });
+  hNit.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true, toggles: { bev16mSmoothAssist: true, throttleFloor: false } });
+  for (let i = 0; i < 12; i++) {
+    const r = hNit.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.36, motion: 6.0,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: 0.0, r2: 0.16, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.3-3dvoxel-16m",
+        dwaHorizonM: 13.5, cmdArcClearM: 6.5, bestFwdClearM: 14.0,
+        bestFwdArcIdx: 5, bestArcSteer: 0.654,
+        farCells: 22, staticCells: 18, dynCells: 4, waterCells: 0,
+      },
+    }));
+    assert.equal(r.action.l2, 0);
+    assert.ok(r.action.r2 <= 0.16 + 1e-6, `origR2Bev=0.16 MUST NEVER be lifted above 0.16 by bev16mSmoothAssist, got ${r.action.r2}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -1036,20 +1036,11 @@
         }
       }
 
-      // Pit Stop 19 (#531): Trust Native 60Hz Swift Mint-Cyan GPS (`minimapGpsConf >= 0.35`) whenever reported;
-      // fall back to legacy `obs.gpsDetected` ONLY when `minimapGpsConf` is omitted (legacy synthetic tests).
-      const hasMinimapConfField = obs.minimapGpsConf !== undefined && obs.minimapGpsConf !== null && Number.isFinite(Number(obs.minimapGpsConf));
-      const gpsActiveNow = hasMinimapConfField
-        ? (Number(obs.minimapGpsConf) >= 0.35)
-        : Boolean(obs.gpsDetected);
-      if (gpsActiveNow) {
-        everSawGps = true;
-        sawLiveGpsInSlice = true;
-        gpsClearedSec = 0;
-        sliceGpsSec += dt;
-      } else if (everSawGps) {
-        gpsClearedSec += dt;
-      }
+      // Pit Stop 19 (#531) + v206 (#1910/#1918 E252 c09..c18 19-min Slot-6 personal-car GPS spoof cure):
+      // Parse top-compass Pay 'n' Spray HUD distance banner FIRST so weak cyan personal-car icon spoofs
+      // (`minimapGpsConf < 0.70` + `personalCarVisible` + ZERO HUD banner) are cleanly treated as `NO_GPS`
+      // (`gpsActiveNow = false`, `sliceGpsSec` not inflated -> `set_paynspray_waypoint` triggers cleanly!),
+      // while genuine Pay 'n' Spray routes (`minimapGpsConf >= 0.70` OR HUD distance banner) are 100% preserved!
       fastLoopEmaDt = fastLoopEmaDt <= 0 ? dt : (0.7 * fastLoopEmaDt + 0.3 * dt);
       const ocrDistTrack = (C && typeof C.parsePayNSprayDistanceMiles === "function")
         ? C.parsePayNSprayDistanceMiles(obs)
@@ -1060,8 +1051,15 @@
       // v194: Maintain cross-call HUD Pay 'n' Spray distance state (`__FSM_HUD_DIST_STATE__`) across 1Hz live OCR
       // intervals so mid-drive lockpick veto (`< 0.50 mi`), canopy zero-displacement progress checks, and `<= 0.08 mi`
       // 1★ Finish-to-Bay priority remain rock-solid between OCR samples!
+      const hasMinimapConfField = obs.minimapGpsConf !== undefined && obs.minimapGpsConf !== null && Number.isFinite(Number(obs.minimapGpsConf));
+      const rawGpsConfNow = hasMinimapConfField ? Number(obs.minimapGpsConf) : 0.0;
+      const rawGpsActivePreSpoof = hasMinimapConfField
+        ? (rawGpsConfNow >= 0.35)
+        : Boolean(obs.gpsDetected);
       if (obs.s1 === "loading" || obs.s1 === "cutscene") {
         globalThis.__FSM_HUD_DIST_STATE__ = null;
+        globalThis.__FSM_PCAR_GPS_SPOOF_CONFIRM_SEC__ = 0;
+        globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__ = 0;
         unifiedSlew.initialized = false;
         unifiedSlew.lx = 0.0;
         unifiedSlew.holdSign = 0;
@@ -1075,7 +1073,7 @@
         ocrDistMilesNow !== null &&
         obs.s1 !== "menu" &&
         obs.s1 !== "map" &&
-        (gpsActiveNow || obs.s1 === "in_vehicle" || causalVehicleLatched || everInVehicle)
+        (rawGpsActivePreSpoof || obs.s1 === "in_vehicle" || causalVehicleLatched || everInVehicle)
       ) {
         globalThis.__FSM_HUD_DIST_STATE__ = { miles: ocrDistMilesNow, staleSec: 0 };
       } else if (globalThis.__FSM_HUD_DIST_STATE__ && typeof globalThis.__FSM_HUD_DIST_STATE__ === "object") {
@@ -1092,6 +1090,46 @@
         : (hudStateOpt && Number.isFinite(Number(hudStateOpt.miles)) && Number(hudStateOpt.staleSec) <= 40.0
           ? Number(hudStateOpt.miles)
           : null);
+      const hasAnyPayNSprayHudBannerOpt = Boolean(
+        activeHudDistMilesOpt !== null ||
+        (C && typeof C.hasLivePayNSprayHudBanner === "function" && C.hasLivePayNSprayHudBanner(obs))
+      );
+      const pCarGpsInfoPre = (C && typeof C.readPersonalCarMinimap === "function")
+        ? C.readPersonalCarMinimap(obs)
+        : {
+          visible: Boolean(obs.route && obs.route.personalCarVisible === true),
+          distNorm: (obs.route && Number.isFinite(Number(obs.route.personalCarDistNorm)))
+            ? clamp(Number(obs.route.personalCarDistNorm), 0.0, 1.0) : 1.0,
+          bearing: (obs.route && Number.isFinite(Number(obs.route.personalCarBearing)))
+            ? clamp(Number(obs.route.personalCarBearing), -1.0, 1.0) : 0.0,
+        };
+      if (obs.s1 === "loading" || obs.s1 === "cutscene" || hasAnyPayNSprayHudBannerOpt || (hasMinimapConfField && rawGpsConfNow >= 0.70)) {
+        globalThis.__FSM_PCAR_GPS_SPOOF_CONFIRM_SEC__ = 0;
+        globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__ = 0;
+      } else if (hasMinimapConfField && rawGpsConfNow >= 0.15 && rawGpsConfNow < 0.70 && pCarGpsInfoPre.visible) {
+        globalThis.__FSM_PCAR_GPS_SPOOF_CONFIRM_SEC__ = Math.min(10.0, (Number(globalThis.__FSM_PCAR_GPS_SPOOF_CONFIRM_SEC__) || 0) + dt);
+        if ((Number(globalThis.__FSM_PCAR_GPS_SPOOF_CONFIRM_SEC__) + 1e-6) >= 0.35) {
+          globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__ = 10.5;
+        }
+      } else {
+        globalThis.__FSM_PCAR_GPS_SPOOF_CONFIRM_SEC__ = Math.max(0, (Number(globalThis.__FSM_PCAR_GPS_SPOOF_CONFIRM_SEC__) || 0) - dt * 0.5);
+        if ((Number(globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__) || 0) > 0) {
+          globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__ = Math.max(0, Number(globalThis.__FSM_PCAR_GPS_SPOOF_LATCH_SEC__) - dt);
+        }
+      }
+      const personalCarSpoofingGpsNow = Boolean(
+        C && typeof C.isPersonalCarSpoofingGps === "function" &&
+        C.isPersonalCarSpoofingGps(obs, { hasHudBanner: hasAnyPayNSprayHudBannerOpt })
+      );
+      const gpsActiveNow = !personalCarSpoofingGpsNow && rawGpsActivePreSpoof;
+      if (gpsActiveNow) {
+        everSawGps = true;
+        sawLiveGpsInSlice = true;
+        gpsClearedSec = 0;
+        sliceGpsSec += dt;
+      } else if (everSawGps) {
+        gpsClearedSec += dt;
+      }
       const midDriveNearPayNSprayHudOpt = Boolean(
         gpsActiveNow &&
         activeHudDistMilesOpt !== null &&
@@ -2303,7 +2341,7 @@
       // `steal_and_sell_car` immediately locks Pay 'n' Spray GPS instead of cruising aimlessly for 89s!
       const hasMmRetryGps = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
       const mmRetryGps = hasMmRetryGps ? Number(obs.minimapDiff) : 0.0;
-      const gpsConfRetry = Number(obs.minimapGpsConf) || 0.0;
+      const gpsConfRetry = personalCarSpoofingGpsNow ? 0.0 : (Number(obs.minimapGpsConf) || 0.0);
       const wantedRetryNow = Boolean(
         S_wantedCheck && (
           (typeof S_wantedCheck.isWantedNow === "function" && S_wantedCheck.isWantedNow(obs, ctx)) ||
@@ -7448,7 +7486,8 @@
             const taperFrac = clamp((bevSmoothState.emaCmdClearM - 4.5) / Math.max(1.0, taperStartM - 4.5), 0.0, 1.0);
             const r2Scale = 0.42 + 0.58 * taperFrac;
             const origR2Bev = Number(act.r2) || 0;
-            act.r2 = Number(Math.max(0.18, Math.min(origR2Bev, origR2Bev * r2Scale)).toFixed(4));
+            // v206 (#1916/#1918): Never lift origR2Bev ∈ (0.15, 0.18) upward while tapering!
+            act.r2 = Number(Math.min(origR2Bev, Math.max(0.18, origR2Bev * r2Scale)).toFixed(4));
             act.l2 = 0;
           }
           // Module B: Soft Lookahead Obstacle-Bias (`|Δlx_bias| <= 0.18`, rate-limited `0.90/s`)
