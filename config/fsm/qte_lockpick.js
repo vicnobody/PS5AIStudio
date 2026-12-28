@@ -260,16 +260,16 @@
       maxRounds: 3,
       timeoutSec: 12.0,
       waitRingTimeoutSec: null,
-      inVehicleWaitRingSec: 0.6, // #246: bright-sunlight white-roof fallback wait before sweeping in-vehicle (R) ignition
+      inVehicleWaitRingSec: 0.35, // v210 (#2003): faster bright-sunlight white-roof fallback wait (0.6 -> 0.35s)
       exitOnInVehicle: undefined, // auto-disabled when started already s1 === "in_vehicle" (Trial #10a in-car ignition ring!)
       isIgnitionAttempt: false, // Round 2+3: top-down / front-hood post-break-window in-cab (R) hotwire mode
       allowBlindIgnitionSweep: undefined, // defaults to true unless started already in_vehicle without explicit ring (so ○-mash cars don't sweep 15s)
-      coarseDegPerSec: 100,
+      coarseDegPerSec: 185, // v210 (#2003): 1.85x faster sweep (100 -> 185 deg/s), capped at maxCoarseStepDeg=22° so low-Hz ticks never jump sweet-spot
       maxCoarseStepDeg: 22, // Round 2: prevent low-Hz V3 ticks from jumping >22° over a 25° red sweet-spot!
-      fineDegPerSec: 19,
-      maxFineStepDeg: 8,
+      fineDegPerSec: 44, // v210 (#2003): 2.3x faster fine hunt (19 -> 44 deg/s) with immediate peak-overshoot -10° snap-back
+      maxFineStepDeg: 10,
       holdSec: 1.35,
-      minIgnitionHoldSec: 0.85,
+      minIgnitionHoldSec: 0.60, // v210 (#2003): snappier ignition confirmation (0.85 -> 0.60s)
       maxHotHoldSec: 3.5,
       confirmFrames: 2,
       falseRingMotionThresh: 6.5,
@@ -317,7 +317,7 @@
     if (isLockpickRcDroneVanNow(ctx.obs)) {
       return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, elapsed: 0 };
     }
-    const minIgnHold = Math.min(Math.max(Number(o.minIgnitionHoldSec) || 0.85, 0), o.holdSec);
+    const minIgnHold = Math.min(Math.max(Number(o.minIgnitionHoldSec) || 0.60, 0), o.holdSec);
     const needConfirm = Math.max(1, Number(o.confirmFrames) || 2);
     const initialWaitCap =
       o.waitRingTimeoutSec !== null && o.waitRingTimeoutSec !== undefined
@@ -325,12 +325,12 @@
         : o.timeoutSec;
     const inVehWaitCap = Math.min(
       initialWaitCap,
-      Math.max(0.1, Number(o.inVehicleWaitRingSec) || 0.6)
+      Math.max(0.1, Number(o.inVehicleWaitRingSec) || 0.35)
     );
     const effectiveWaitCap = isIgnitionContext ? inVehWaitCap : initialWaitCap;
     const topdownWeakTh = Number(o.topdownWeakScore) || 0.58;
     const maxCoarseDeg = Math.max(5, Number(o.maxCoarseStepDeg) || 22);
-    const maxFineDeg = Math.max(2, Number(o.maxFineStepDeg) || 8);
+    const maxFineDeg = Math.max(2, Number(o.maxFineStepDeg) || 10);
 
     let elapsed = 0;
     let angle = 0;
@@ -338,7 +338,7 @@
     let inVehExitSec = 0;
     const inVehDebounceSec = o.inVehicleConfirmSec !== undefined
       ? Math.max(0, Number(o.inVehicleConfirmSec) || 0)
-      : Math.min(0.45, Math.max(0.10, Number(o.timeoutSec || 12.0) * 0.25));
+      : Math.min(0.14, Math.max(0.10, Number(o.timeoutSec || 12.0) * 0.25));
 
     function checkUnlockedInVehicle(obs, dtStep) {
       if (!exitOnInVehicle) return false;
@@ -529,7 +529,9 @@
       if (isLockpickRcDroneVanNow(ctx.obs)) return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, totalAccRy, elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
-      if (checkUnlockedInVehicle(ctx.obs, safeDt(ctx.obs))) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
+      // v210: Pass dtStep=0 pre-yield so a single 10Hz SUV roof s1="in_vehicle" blip is NEVER double-counted
+      // before and after `yield` (still immediately returns if `engineRunning === true`!).
+      if (checkUnlockedInVehicle(ctx.obs, 0)) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
       const r0 = readRingState(lp);
       if (r0.present) {
         confirmStreak++;
@@ -587,7 +589,7 @@
     const baselineRedScore = readRedScore();
     let triedStaticBaselineHold = false;
     if (isIgnitionContext && !standingOnFootNoCarRed && baselineRedScore >= 0.85) {
-      const sectorHoldSec = 1.35;
+      const sectorHoldSec = 0.90; // v210 (#2003): faster 8-sector red-car sweep (1.35 -> 0.90s/sector)
       let secSpinSec = 0;
       for (let secIdx = 0; secIdx < 8 && elapsed < o.timeoutSec; secIdx++) {
         const secAngle = (secIdx * Math.PI) / 4;
@@ -690,6 +692,8 @@
       // 物理防呆：真正的 (R) 勾鎖畫面鏡頭鎖死（obs.motion 低）；若無鎖環卻誤觸，推 rx/ry 會讓 3D 鏡頭狂轉（motion >= 6.5），0.45s 立刻熔斷！
       let camSpinSec = 0;
       let sweepRingGoneSec = 0;
+      let peakFineRed = 0;
+      let snapBackCount = 0;
       let accRx = 0;
       let accRy = 0;
       const spinAbortSec = Number(o.falseRingAbortSec);
@@ -736,9 +740,33 @@
           allowFirstBrightTick0Hold
         );
         const isTopdownWhiteArcRing = Boolean(isIgnitionContext && curRingState.tdScore >= 0.44);
+        const hasRedDeltaFinePre = Boolean(
+          baselineRedScore < 0.25 ||
+          (redScore - baselineRedScore) >= 0.12 ||
+          allowStaticBgShortMock
+        );
+        if (!isTopdownWhiteArcRing && redScore >= o.redFineScore && hasRedDeltaFinePre && redScore > peakFineRed) {
+          peakFineRed = redScore;
+        }
+        // v210 (#2003): Immediate peak-overshoot snap-back! If hotRed climbed >= redFineScore while sweeping
+        // and then drops sharply below redFineScore (-0.14 drop), immediately step back -10° and hold peak
+        // instead of wasting another full 360° crawl!
+        const peakOvershootSnapBack = Boolean(
+          !isTopdownWhiteArcRing &&
+          curRingState.present &&
+          snapBackCount < 2 &&
+          peakFineRed >= o.redFineScore &&
+          redScore < o.redFineScore &&
+          (peakFineRed - redScore) >= 0.14
+        );
         const redPeakConfirmed = Boolean((isIgnitionContext || curRingState.present) && redScore >= lp.redHoldScore && hasRedDeltaHold);
         const doorLockConfirmed = Boolean(!isTopdownWhiteArcRing && doorScore >= o.lockScore);
-        if (redPeakConfirmed || doorLockConfirmed) {
+        if (redPeakConfirmed || doorLockConfirmed || peakOvershootSnapBack) {
+          if (peakOvershootSnapBack && !redPeakConfirmed && !doorLockConfirmed) {
+            snapBackCount++;
+            angle -= (10 * Math.PI) / 180;
+          }
+          peakFineRed = 0;
           if (allowFirstBrightTick0Hold && (redScore - baselineRedScore) < redDeltaNeedHold) {
             triedStaticBaselineHold = true;
           }

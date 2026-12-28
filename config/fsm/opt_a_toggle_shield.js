@@ -551,6 +551,7 @@
     let hotwireRingConfirmStreak = 0;
     let treeCanopyPinSec = 0;
     let physicalZeroDispPinSec = 0;
+    let bevWallPinFastSec = 0;
     let grassHedgeWheelspinSec = 0;
     let falseInVehImpostorSec = 0;
     let recentHotwireGraceSec = Number(c.recentHotwireGraceSec) || 0;
@@ -5224,10 +5225,77 @@
           audioBurnoutStuckSec = 0;
         }
         const audioBurnoutTriggered = Boolean(audioBurnoutBaseCond && (audioBurnoutStuckSec + 1e-6) >= 1.0);
-        // v194 (E225 c14[4050..4351] -> c15[0..140] `9.6s` police-roadblock dead-stop cure):
-        // When BOTH minimap displacement (`mm < 0.35`) AND optical flow (`flow < 0.008`) prove the vehicle is
-        // physically dead-stopped for `>= 2.5s` while pressing forward throttle (`r2 >= 0.25 && l2 < 0.15`),
-        // immediately fire `ego_stuck_rev` EVEN IF neural `egoSpeed` hallucinates `0.11..0.26`!
+        // v194 (E225 c14[4050..4351] -> c15[0..140] `9.6s` police-roadblock dead-stop cure)
+        // + v210 Fix 1 (#2003 E264 wall-pin speedup): Tighten `physicalZeroDispPin` fallback from `2.5s -> 1.45s`
+        // (max across all 19 GOLD corridor clips = 1.40s -> 0 FP!) and add instant 3D-Voxel `bevWallPinFastTrigger`:
+        //   Path A (all BEV versions): `(wallPin || l5 || blk<=1.25)` + strict zero-minimap stall
+        //          (`(flow < 0.010 && mm < 0.45) || (egoSpeed < 0.08 && mm < 0.55)`).
+        //   Path B (3D-voxel hard contact, immune to minimap traffic jitter):
+        //          `((l5 && (wallPin || bestFwdClearM <= 2.5)) || blk<=1.25)` + `flow < 0.008 && egoSpeed < 0.12`.
+        // Triggers crisp 2-phase `pos:ego_stuck_rev` in `0.45s` (`l5`/`audioCrashHard`) or `0.55s` (`wallPin`/`blk<=1.25`)!
+        const bevWpNow = readObsBev(obs);
+        const bevWpFlag = Boolean(obs.wallPinZeroMotion === true || (bevWpNow && bevWpNow.wallPinZeroMotion === true));
+        const bevL5Flag = Boolean(bevWpNow && bevWpNow.l5ContactLocked === true);
+        const bevBlk125Flag = Boolean(
+          bevWpNow &&
+          bevWpNow.cmdArcBlocked === true &&
+          bevWpNow.cmdArcClearM !== null &&
+          bevWpNow.cmdArcClearM !== undefined &&
+          Number.isFinite(Number(bevWpNow.cmdArcClearM)) &&
+          Number(bevWpNow.cmdArcClearM) <= 1.25
+        );
+        const bevBestFwdClearM = (
+          bevWpNow &&
+          bevWpNow.bestFwdClearM !== null &&
+          bevWpNow.bestFwdClearM !== undefined &&
+          Number.isFinite(Number(bevWpNow.bestFwdClearM))
+        )
+          ? Number(bevWpNow.bestFwdClearM)
+          : 99.0;
+        const bevAnyPinNow = Boolean(bevWpFlag || bevL5Flag || bevBlk125Flag);
+        const bevHardContactNow = Boolean(
+          bevBlk125Flag ||
+          (bevL5Flag && (bevWpFlag || bevBestFwdClearM <= 2.5))
+        );
+        const bevZeroDispPathA = Boolean(
+          (hasFlowTopNow && flowTopNow < 0.010 && hasMmFastPin && mmFastPin < 0.45) ||
+          (egoInfo.hasEgoField && egoInfo.egoSpeed < 0.08 && hasMmFastPin && mmFastPin < 0.55)
+        );
+        const bevZeroDispPathB = Boolean(
+          bevHardContactNow &&
+          hasFlowTopNow &&
+          flowTopNow < 0.008 &&
+          (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.12) &&
+          !(hasMmFastPin && mmFastPin >= 8.0 && bevBestFwdClearM >= 3.5 && !bevBlk125Flag)
+        );
+        const bevUphillSafeNow = Boolean(
+          !openRoadRollingProven &&
+          (!openRoadRollingUphill || bevHardContactNow)
+        );
+        const bevWallPinFastBase = Boolean(
+          inDrivingContext &&
+          egoStuckRecoveryOn &&
+          egoUnstuckCooldownSec <= 0 &&
+          !k3EngineOff &&
+          allowStuckReverseNow &&
+          bevUphillSafeNow &&
+          !liveDestInH &&
+          !(obs.route && obs.route.destInMinimap === true) &&
+          sinceCloseBaySec > 25.0 &&
+          Number(act.r2) >= 0.22 &&
+          Number(act.l2) < 0.15 &&
+          bevAnyPinNow &&
+          (bevZeroDispPathA || bevZeroDispPathB)
+        );
+        if (bevWallPinFastBase) {
+          bevWallPinFastSec += dt;
+        } else {
+          bevWallPinFastSec = 0;
+        }
+        const bevWallPinNeedSec = (bevL5Flag || audioCrashHard) ? 0.45 : 0.55;
+        const bevWallPinFastTriggered = Boolean(
+          bevWallPinFastBase && (bevWallPinFastSec + 1e-6) >= bevWallPinNeedSec
+        );
         const physicalZeroDispPinBase = Boolean(
           inDrivingContext &&
           egoStuckRecoveryOn &&
@@ -5248,7 +5316,7 @@
         } else {
           physicalZeroDispPinSec = 0;
         }
-        const physicalZeroDispPinTriggered = Boolean(physicalZeroDispPinBase && (physicalZeroDispPinSec + 1e-6) >= 2.5);
+        const physicalZeroDispPinTriggered = Boolean(physicalZeroDispPinBase && (physicalZeroDispPinSec + 1e-6) >= 1.45);
         // v198 P0 (E229 c08..c09 `3 FULL MINUTES` grass/hedge wheelspin stuck at `0.27 mi` 3m from open parking lot!):
         // Spinning tires in grass against a tall green hedge hallucinate `egoSpeed=0.16..0.26` & `mm=1.4..7.2` while
         // `flowMagMean < 0.010 && roadFrac < 0.08 && maxRoad9 < 0.15` (0.08s max on SELL #5, 0.00s on SELL #6!).
@@ -5337,9 +5405,9 @@
           continue;
         }
 
-        if (fastCrashTriggered || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
-          if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered && !audioBurnoutTriggered && !physicalZeroDispPinTriggered && !grassHedgeWheelspinTriggered) egoStuckTimer += dt;
-          if (fastCrashTriggered || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || egoStuckTimer >= egoStuckSec) {
+        if (fastCrashTriggered || bevWallPinFastTriggered || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
+          if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered && !bevWallPinFastTriggered && !audioBurnoutTriggered && !physicalZeroDispPinTriggered && !grassHedgeWheelspinTriggered) egoStuckTimer += dt;
+          if (fastCrashTriggered || bevWallPinFastTriggered || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || egoStuckTimer >= egoStuckSec) {
             if (egoStuckRecoveryOn) {
               repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
               sinceLastStuckSec = 0;
@@ -5347,7 +5415,7 @@
               let revSteer = C.computeAwayFromCloserHoodSteer(
                 uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
               );
-              let revDur = (fastCrashTriggered || audioBurnoutTriggered)
+              let revDur = (fastCrashTriggered || bevWallPinFastTriggered || audioBurnoutTriggered)
                 ? Math.max(audioBurnoutTriggered ? 1.50 : 1.35, sinceDestInMinimapSec <= 12.0 ? 1.35 : Math.min(egoUnstuckSec, 1.8))
                 : (sinceDestInMinimapSec <= 12.0 ? 1.4 : egoUnstuckSec);
               // Pit Stop 39 (#635): Cycle Phase-2 steer polarity across consecutive retries (`away/left -> opposite -> straight`)
@@ -5419,6 +5487,7 @@
               fastCrashStuckSec = 0;
               audioBurnoutStuckSec = 0;
               physicalZeroDispPinSec = 0;
+              bevWallPinFastSec = 0;
               grassHedgeWheelspinSec = 0;
               openRoadDeadStopSec = 0;
               wallWedgeTimer = 0;
@@ -5489,6 +5558,8 @@
         egoStuckTimer = 0;
         fastCrashStuckSec = 0;
         audioBurnoutStuckSec = 0;
+        physicalZeroDispPinSec = 0;
+        bevWallPinFastSec = 0;
         openRoadDeadStopSec = 0;
         if (motion >= bumperStuckMotionThresh || !inDrivingContext) {
           stuckThrottleSec = 0;

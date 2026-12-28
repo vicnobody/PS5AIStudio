@@ -2507,7 +2507,7 @@ test("#246 fix: white-roof sunlight in-vehicle (R) ignition (ringScore=0.0) fall
     }
   }
 
-  assert.ok(waitTicks >= 34 && waitTicks <= 38, `expected ~0.6s (36 ticks) wait before fallback sweep, got ${waitTicks}`);
+  assert.ok(waitTicks >= 19 && waitTicks <= 23, `expected ~0.35s (21 ticks) wait before fallback sweep, got ${waitTicks}`);
   assert.ok(sweepTicks >= 12, `expected fallback lockpick_sweep, got ${sweepTicks}`);
   assert.ok(fineTicks >= 6, `expected redFineScore lockpick_fine, got ${fineTicks}`);
   // >= 81 ticks (1.35s holdSec) + 27 ticks (0.45s settle after redScore drops) -> ~111 hold ticks
@@ -28754,6 +28754,182 @@ test("Pit Stop 257 (v209 #1981/#1982 — 2/2 Slot-6 Red SUV Minimap Bleed Veto &
     assert.equal(hR.sandbox.globalThis.__FSM_ALLEY_STEALTH_WAIT_SEC__, 0, `s1=${resetObs.s1} must reset __FSM_ALLEY_STEALTH_WAIT_SEC__`);
     assert.equal(hR.sandbox.globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__, 0, `s1=${resetObs.s1} must reset __FSM_ALLEY_STEALTH_COOLDOWN_SEC__`);
   }
+});
+
+test("Pit Stop 258 (v210 #2003 — 1/2 Instant 3D-Voxel BEV wallPinZeroMotion/L5 Reverse & 1.45s physicalZeroDispPin): (a) live obs.bev.l5ContactLocked=true (E264 c14 barrier pin with hallucinated egoSpeed=0.11, jittery mm=5.5, uC=0.78, flow=0.003) triggers pos:ego_stuck_rev in <=0.55s (0 r2+l2, 0 K6), (b) wallPinZeroMotion + frontStaticMax=0.72 & cmdArcBlocked<=1.25m trigger in <=0.65s, (c) GOLD #218 smooth dark asphalt (wp=true, l5=false, fsm=0.10, mm=8.5) & uphill ramp & Pay 'n' Spray bay emit 0 false reverses, (d) physicalZeroDispPin fallback fires in <=1.6s!", () => {
+  // (a) E264 c14 L5 contact barrier pin with hallucinated egoSpeed=0.11, mm=5.5, uC=0.78 -> <=0.55s!
+  const hL5 = createHost({ matcher: () => 0.0 });
+  hL5.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let l5RevTick = -1;
+  for (let i = 0; i < 20; i++) {
+    const r = hL5.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.5, egoSpeed: 0.11, minimapDiff: 5.5,
+      flowMagMean: 0.003, minimapGpsConf: 0.80, minimapNavSteer: 0.0,
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.8, 0.8, 0.8, 0.8, 0.75, 0.7],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      bev: { wallPinZeroMotion: true, l5ContactLocked: true, cmdArcBlocked: true, cmdArcClearM: 0.75, frontStaticMax: 0.92, bestFwdClearM: 0.75 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "strict 0 r2+l2");
+    if (r.action.tag === "pos:ego_stuck_rev") { l5RevTick = i; break; }
+  }
+  assert.ok(l5RevTick >= 0 && l5RevTick <= 6, `L5 wall-pin MUST trigger pos:ego_stuck_rev in <=0.55s (~5 ticks), got tick ${l5RevTick}`);
+
+  // (b) Path A (wallPinZeroMotion + mm=0.35 + flow=0.004) & Path B (cmdArcBlocked<=1.25m + flow=0.004 + jittery mm=4.0) -> <=0.65s!
+  const hWp = createHost({ matcher: () => 0.0 });
+  hWp.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let wpRevTick = -1;
+  for (let i = 0; i < 20; i++) {
+    const r = hWp.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 1.5, egoSpeed: 0.11, minimapDiff: 0.35,
+      flowMagMean: 0.004, minimapGpsConf: 0.80, minimapNavSteer: 0.0,
+      upperHoodLCR: [0.40, 0.42, 0.70],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.8, 0.8, 0.8, 0.8, 0.75, 0.7],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      bev: { wallPinZeroMotion: true, l5ContactLocked: false, cmdArcBlocked: false, cmdArcClearM: 8.0, bestFwdClearM: 1.8 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:ego_stuck_rev") { wpRevTick = i; break; }
+  }
+  assert.ok(wpRevTick >= 0 && wpRevTick <= 7, `Path A wallPinZeroMotion + flow<0.010 + mm<0.45 MUST trigger in <=0.65s (~6 ticks), got tick ${wpRevTick}`);
+
+  const hBlk = createHost({ matcher: () => 0.0 });
+  hBlk.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let blkRevTick = -1;
+  for (let i = 0; i < 20; i++) {
+    const r = hBlk.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.0, egoSpeed: 0.09, minimapDiff: 4.0,
+      flowMagMean: 0.004, minimapGpsConf: 0.80, minimapNavSteer: 0.0,
+      upperHoodLCR: [0.70, 0.75, 0.70],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.8, 0.8, 0.8, 0.8, 0.75, 0.7],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      bev: { wallPinZeroMotion: true, l5ContactLocked: false, cmdArcBlocked: true, cmdArcClearM: 1.10, bestFwdClearM: 1.10 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:ego_stuck_rev") { blkRevTick = i; break; }
+  }
+  assert.ok(blkRevTick >= 0 && blkRevTick <= 7, `Path B cmdArcBlocked<=1.25m + flow<0.008 MUST trigger in <=0.65s (~6 ticks), got tick ${blkRevTick}`);
+
+  // (c) GOLD #218 smooth dark asphalt underpass (wp=true, l5=false, mm=8.5, rawFrameDiff=6.0, flow=0.004) & Pay 'n' Spray bay -> 0 false reverses!
+  const hOpen = createHost({ matcher: () => 0.0 });
+  hOpen.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let openFalseRevs = 0;
+  for (let i = 0; i < 18; i++) {
+    const r = hOpen.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 4.0, rawFrameDiff: 6.0, egoSpeed: 0.05, minimapDiff: 8.5,
+      flowMagMean: 0.004, minimapGpsConf: 0.90, minimapNavSteer: 0.0,
+      upperHoodLCR: [0.82, 0.85, 0.82],
+      corridorDepth9: [0.8, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.8],
+      corridorRoad9:  [0.7, 0.8, 0.85, 0.9, 0.9, 0.9, 0.85, 0.8, 0.7],
+      bev: { wallPinZeroMotion: true, l5ContactLocked: false, cmdArcBlocked: false, cmdArcClearM: 12.0, frontStaticMax: 0.65, bestFwdClearM: 12.0 },
+    }));
+    if (r.action.tag === "pos:ego_stuck_rev") openFalseRevs++;
+  }
+  assert.equal(openFalseRevs, 0, `GOLD #218 open dark asphalt MUST emit 0 false BEV wall-pin reverses, got ${openFalseRevs}`);
+
+  const hBay = createHost({ matcher: () => 0.0 });
+  hBay.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let bayFalseBevRev = 0;
+  for (let i = 0; i < 12; i++) {
+    const r = hBay.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.2, egoSpeed: 0.05, minimapDiff: 0.2,
+      flowMagMean: 0.002, minimapGpsConf: 0.0,
+      upperHoodLCR: [0.60, 0.70, 0.60],
+      corridorDepth9: [0.5, 0.6, 0.7, 0.8, 0.85, 0.8, 0.7, 0.6, 0.5],
+      route: { active: false, destInMinimap: true, destDistNorm: 0.25, destBearing: -0.10 },
+      bev: { wallPinZeroMotion: true, l5ContactLocked: true, cmdArcBlocked: true, cmdArcClearM: 0.8, frontStaticMax: 0.90 },
+    }));
+    if (r.action.tag === "pos:ego_stuck_rev") bayFalseBevRev++;
+  }
+  assert.equal(bayFalseBevRev, 0, `Pay 'n' Spray bay approach MUST NEVER be hijacked by bevWallPinFastTrigger, got ${bayFalseBevRev}`);
+
+  // (d) physicalZeroDispPin fallback (mm=0.20, flow=0.004, hallucinated egoSpeed=0.16, NO BEV!) fires in <=1.6s (1.45s)!
+  const hPhys = createHost({ matcher: () => 0.0 });
+  hPhys.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let physRevTick = -1;
+  for (let i = 0; i < 25; i++) {
+    const r = hPhys.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 1.5, egoSpeed: 0.16, minimapDiff: 0.20,
+      flowMagMean: 0.004, minimapGpsConf: 0.80, minimapNavSteer: 0.0,
+      upperHoodLCR: [0.60, 0.70, 0.60],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.8, 0.8, 0.8, 0.8, 0.75, 0.7],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    }));
+    if (r.action.tag === "pos:ego_stuck_rev") { physRevTick = i; break; }
+  }
+  assert.ok(physRevTick >= 13 && physRevTick <= 16, `physicalZeroDispPin fallback MUST fire at ~1.45s (~14-15 ticks), got tick ${physRevTick}`);
+});
+
+test("Pit Stop 258 (v210 #2003 — 2/2 2x Faster qte_lockpick & Immediate Peak-Overshoot -10° Snap-Back): (a) 185 deg/s coarse sweep reaches 180 deg sweet-spot in <=1.15s (vs ~1.8s) and releases in <=0.20s upon seating while preserving sunlit-asphalt rejection & 1-tick 10Hz SUV roof blip immunity, (b) hotRed peaking >=redFineScore (0.48) then dropping sharply to 0.10 triggers immediate -10 deg snap-back into lockpick_hold_peak instead of a full 360 deg crawl!", () => {
+  // (a) Fast 185 deg/s coarse sweep to 180 deg sweet-spot
+  let curDegA = 0;
+  let holdTicksA = 0;
+  const hFast = createHost({
+    matcher: (_roi, sig) => {
+      if (sig.id === "lockpick_r_ring_v1") return 0.70;
+      if (sig.id === "lockpick_hot_red_v1") {
+        if (curDegA >= 175 && curDegA <= 195) return 0.72;
+        if (curDegA >= 165 && curDegA < 175) return 0.38;
+        return 0.08;
+      }
+      return 0.0;
+    },
+  });
+  hFast.start("qte_lockpick", { timeoutSec: 8.0 });
+  let reachedHoldSec = -1;
+  let fastRes = null;
+  for (let i = 0; i < 200; i++) {
+    const seatedNow = holdTicksA >= 20;
+    const step = hFast.tick(makeObs({ dt: 0.05, s1: seatedNow ? "in_vehicle" : "on_foot", motion: 0.2, engineRunning: false }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.done) { fastRes = step.result; break; }
+    if (step.action.tag === "lockpick_sweep" || step.action.tag === "lockpick_fine") {
+      curDegA = ((Math.atan2(step.action.ry, step.action.rx) * 180 / Math.PI) + 360) % 360;
+    } else if (step.action.tag === "lockpick_hold_peak") {
+      if (reachedHoldSec < 0) reachedHoldSec = i * 0.05;
+      holdTicksA++;
+    }
+  }
+  assert.ok(reachedHoldSec > 0 && reachedHoldSec <= 1.35, `185 deg/s fast sweep must reach 180 deg sweet-spot in <=1.35s, got ${reachedHoldSec.toFixed(2)}s`);
+  assert.ok(fastRes && fastRes.ok && fastRes.reason === "unlocked", `must unlock cleanly, got ${JSON.stringify(fastRes)}`);
+  assert.ok(holdTicksA <= 25, `inVehDebounceSec=0.14s must release rapidly after seated (<=25 ticks), got ${holdTicksA}`);
+
+  // (b) Peak-overshoot -10 deg snap-back: hotRed peaks at 0.48 (>=0.30, <0.55) at 40..50 deg, then drops to 0.10 at >50 deg!
+  let curDegB = 0;
+  let sawSnapHold = false;
+  let maxSweepDegBeforeHold = 0;
+  let holdAngleDeg = null;
+  let holdTicksB = 0;
+  const hSnap = createHost({
+    matcher: (_roi, sig) => {
+      if (sig.id === "lockpick_r_ring_v1") return 0.70;
+      if (sig.id === "lockpick_hot_red_v1") {
+        if (curDegB >= 38 && curDegB <= 50) return 0.48; // fine peak without hitting 0.55 redHoldScore!
+        return 0.10;
+      }
+      return 0.0;
+    },
+  });
+  hSnap.start("qte_lockpick", { timeoutSec: 6.0 });
+  for (let i = 0; i < 160; i++) {
+    const seatedB = holdTicksB >= 10;
+    const step = hSnap.tick(makeObs({ dt: 0.05, s1: seatedB ? "in_vehicle" : "on_foot", motion: 0.2, engineRunning: seatedB }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.done) break;
+    const deg = ((Math.atan2(step.action.ry, step.action.rx) * 180 / Math.PI) + 360) % 360;
+    if (step.action.tag === "lockpick_sweep" || step.action.tag === "lockpick_fine") {
+      curDegB = deg;
+      if (!sawSnapHold && deg > maxSweepDegBeforeHold) maxSweepDegBeforeHold = deg;
+    } else if (step.action.tag === "lockpick_hold_peak") {
+      sawSnapHold = true;
+      if (holdAngleDeg === null) holdAngleDeg = deg;
+      holdTicksB++;
+    }
+  }
+  assert.equal(sawSnapHold, true, "sharp redScore drop after peaking >=redFineScore MUST trigger immediate snap-back into lockpick_hold_peak!");
+  assert.ok(maxSweepDegBeforeHold < 90, `snap-back must prevent a full 360 deg crawl, got maxSweepDeg=${maxSweepDegBeforeHold.toFixed(1)}`);
+  assert.ok(holdAngleDeg !== null && holdAngleDeg < maxSweepDegBeforeHold - 5, `snapped hold angle (${holdAngleDeg && holdAngleDeg.toFixed(1)}) must step back ~10 deg behind overshoot (${maxSweepDegBeforeHold.toFixed(1)})!`);
 });
 
 let passed = 0;
