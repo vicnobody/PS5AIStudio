@@ -297,6 +297,16 @@
     ) {
       return { ok: false, reason: "mid_drive_ever_moved_lockpick_veto", elapsed: 0 };
     }
+    // v195 (E226 c09 & c14@0 `落網` BUSTED in `lockpick_wait_ring`):
+    // Never stand frozen on foot waiting for a door lockpick ring while 1★+ police pursuit/siren flash is active!
+    function isLockpickWantedOnFootNow(obsW) {
+      if (isIgnitionContext || !obsW || typeof obsW !== "object" || obsW.s1 !== "on_foot") return false;
+      const S_lp = globalThis.__FSM_SURVIVAL_SF__;
+      return Boolean(S_lp && typeof S_lp.isOnFootPoliceStealVetoNow === "function" && S_lp.isOnFootPoliceStealVetoNow(obsW, ctx));
+    }
+    if (isLockpickWantedOnFootNow(ctx.obs)) {
+      return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, elapsed: 0 };
+    }
     const minIgnHold = Math.min(Math.max(Number(o.minIgnitionHoldSec) || 0.85, 0), o.holdSec);
     const needConfirm = Math.max(1, Number(o.confirmFrames) || 2);
     const initialWaitCap =
@@ -505,6 +515,7 @@
       if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
       if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
       if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, elapsed };
+      if (isLockpickWantedOnFootNow(ctx.obs)) return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, totalAccRy, elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
       if (checkUnlockedInVehicle(ctx.obs, safeDt(ctx.obs))) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
@@ -676,6 +687,7 @@
         if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
         if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
         if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
+        if (isLockpickWantedOnFootNow(ctx.obs)) return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, totalAccRy, elapsed };
         const lp = getLiveLockpickParams(o);
         const spinMotionTh = lp.spinGuardMotion;
         const curRingState = readRingState(lp);
@@ -734,6 +746,7 @@
             if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
             if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
             if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
+            if (isLockpickWantedOnFootNow(ctx.obs)) return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, totalAccRy, elapsed };
             const lpHold = getLiveLockpickParams(o);
             const liveHoldSec = lpHold.holdSec;
             const liveMinIgnHold = Math.min(minIgnHold, liveHoldSec);

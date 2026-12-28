@@ -499,6 +499,86 @@
     return wantedFlashHoldSec > 0;
   }
 
+  // v195 (E226 c09 & c13@3719 -> c14 `落網` BUSTED mid-steal/lockpick):
+  // High-precision on-foot police/wanted pre-steal & mid-lockpick veto detector (0 FP on 0★ dark-minimap steals
+  // like E225 c03 where `landConf=0` alone without siren/w111/wanted!). Tracks a 6.0s flash latch across 1★
+  // crimson-red <-> royal-blue alternations (`__ONFOOT_WANTED_FLASH_SEC__`), cleared immediately on loading/menu/in_vehicle.
+  let onFootWantedLastStep = -1;
+  let onFootSirenLc0Sec = 0;
+  function isOnFootPoliceStealVetoNow(obs, ctx) {
+    if (!obs || typeof obs !== "object") return false;
+    const s1 = String(obs.s1 || obs.s1State || "");
+    if (s1 === "loading" || s1 === "cutscene" || s1 === "menu" || s1 === "map" || s1 === "in_vehicle") {
+      globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
+      onFootSirenLc0Sec = 0;
+      return false;
+    }
+    const stepNumP = ctx ? Number(ctx.stepCount) : NaN;
+    const isNewStepP = !Number.isFinite(stepNumP) || stepNumP !== onFootWantedLastStep;
+    const dtP = safeDt(obs);
+    if (isNewStepP) {
+      if (Number.isFinite(stepNumP)) onFootWantedLastStep = stepNumP;
+      const curHold = Number(globalThis.__ONFOOT_WANTED_FLASH_SEC__) || 0;
+      if (curHold > 0) {
+        globalThis.__ONFOOT_WANTED_FLASH_SEC__ = Math.max(0, curHold - dtP);
+      }
+    }
+    if (s1 !== "on_foot") return false;
+    if (isWantedNow(obs, ctx) || isWantedForMapGuard(obs, ctx)) {
+      globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
+      return true;
+    }
+    // Check explicit arrest/wanted HUD OCR (`落網` / `投降` / `通緝` / `犯罪行為遭通報`)
+    const ocrArrP = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample : [];
+    const ocrStrP = ocrArrP.join(" ") + " " + String(obs.ocrText || "") + " " + String(obs.hudText || "");
+    if (/落網|投降|通緝|犯罪行為遭通報/.test(ocrStrP)) {
+      globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
+      return true;
+    }
+    const mgP = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+    if (mgP) {
+      const wAP = Number(mgP.waterAhead) || 0.0;
+      const wLP = Number(mgP.waterLeft) || 0.0;
+      const wRP = Number(mgP.waterRight) || 0.0;
+      const lcP = (mgP.landConf !== undefined && mgP.landConf !== null && Number.isFinite(Number(mgP.landConf)))
+        ? Number(mgP.landConf) : 1.0;
+      // 1) Solid royal-blue 1★ police siren-flash saturation on dry city street (`wA,wL,wR >= 0.90` + road present)
+      let maxR9P = Number(obs.roadFrac) || 0.0;
+      if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9) {
+        for (let ri = 0; ri < 9; ri++) {
+          const rv = Number(obs.corridorRoad9[ri]) || 0.0;
+          if (rv > maxR9P) maxR9P = rv;
+        }
+      }
+      const hasDryRoadP = Boolean(maxR9P >= 0.45 || (Number(obs.roadFrac) || 0) >= 0.15);
+      if (wAP >= 0.90 && wLP >= 0.90 && wRP >= 0.90 && hasDryRoadP) {
+        globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
+        return true;
+      }
+      // 2) Flashing minimap (`landConf === 0`) corroborated by loud police siren (`>= 0.45` instant OR `>= 0.35`
+      //    sustained `>= 0.16s`, rejecting 2-frame `0.04s` 0★ car-alarm beeps like E225 c03[3783..3784] `0.383`!)
+      const sirenP = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
+      if (lcP <= 0.01 && sirenP >= 0.45) {
+        globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
+        return true;
+      }
+      if (isNewStepP) {
+        if (lcP <= 0.01 && sirenP >= 0.35) {
+          onFootSirenLc0Sec += dtP;
+        } else {
+          onFootSirenLc0Sec = Math.max(0, onFootSirenLc0Sec - dtP * 2.0);
+        }
+      }
+      if ((onFootSirenLc0Sec + 1e-6) >= 0.16) {
+        globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 6.0;
+        return true;
+      }
+    } else if (isNewStepP) {
+      onFootSirenLc0Sec = 0;
+    }
+    return (Number(globalThis.__ONFOOT_WANTED_FLASH_SEC__) || 0) > 0;
+  }
+
   // Pit Stop 75 (#808 Epoch 75 c02/c07 44s false `s1="in_water"` inside green park trees/canopy):
   // When Stage-5.2 `obs.minimapGeo` proves 100% dry city block (`landConf >= 0.35 && waterAhead < 0.08 &&
   // waterLeft < 0.08 && waterRight < 0.08`) AND `waterFrac < 0.10`, VETO false foliage `s1="in_water"`!
@@ -994,7 +1074,10 @@
         };
       }
 
-      if (!isWantedNow(obs, ctx)) {
+      const isKnockedDownEvNow = Boolean(
+        s1 === "on_foot" && C && typeof C.detectKnockdownStandUpOcr === "function" && C.detectKnockdownStandUpOcr(obs)
+      );
+      if (!isWantedNow(obs, ctx) && !isKnockedDownEvNow) {
         clearSec += dt;
         if (clearSec >= p.clearHoldSec) {
           return {
@@ -2510,7 +2593,7 @@
         const hasFlowSpr = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
         const flowSpr = hasFlowSpr ? Number(obs.flowMagMean) : 99.0;
         const realWaterCliffNow = Boolean(effGeoSprint && (effGeoSprint.cliffActive || sprintCliffLatched));
-        if (realWaterCliffNow) {
+        if (realWaterCliffNow || isKnockedDownEvNow) {
           sprintZeroFlowSec = 0;
           sprintAlcoveEscLeftSec = 0;
           sprintAlcovePivotSec = 0;
@@ -2592,6 +2675,12 @@
           lx = clamp(target.xStar * 1.15, -0.85, 0.85);
           rx = Math.abs(target.xStar) > 0.22 ? clamp(target.xStar * 0.35, -0.42, 0.42) : 0.0;
         }
+        // v195 (E221 c12@770..922 regression + real cop-tackle protection):
+        // If knocked down (`X | 起身`) while evading police on foot, pulse rising-edge `cross` (`0.18s on / 0.12s off`)
+        // via K6-clean `pos:knockdown_standup_flee` so Lucia stands right back up instead of getting cuffed on the ground!
+        const outBtnsEv = isKnockedDownEvNow
+          ? (((elapsed % 0.30) < 0.18) ? ["cross"] : [])
+          : ((sprintTap && !suppressCliffSprintBtn) ? ["cross"] : []);
         yield {
           lx: lx,
           ly: ly,
@@ -2599,9 +2688,9 @@
           ry: 0,
           r2: 0,
           l2: 0,
-          buttons: (sprintTap && !suppressCliffSprintBtn) ? ["cross"] : [],
+          buttons: outBtnsEv,
           stage: "on_foot",
-          tag: sprintOutTag,
+          tag: isKnockedDownEvNow ? "pos:knockdown_standup_flee" : sprintOutTag,
         };
       }
 
@@ -3766,6 +3855,7 @@
   globalThis.__FSM_SURVIVAL_SF__ = {
     isWantedNow: isWantedNow,
     isWantedForMapGuard: isWantedForMapGuard,
+    isOnFootPoliceStealVetoNow: isOnFootPoliceStealVetoNow,
     matchWantedStarCv: matchWantedStarCv,
     matchWantedBlueMinimapCv: matchWantedBlueMinimapCv,
     matchSwimDivePromptCv: matchSwimDivePromptCv,

@@ -26152,6 +26152,136 @@ test("Pit Stop 225 (v194-mid-drive-lockpick-canopy-bailout-and-near-bay-stealth 
   assert.equal(saw2StarEvade, true, "2★ box-in at 0.25 英里 MUST STILL break out to evade_police_sf at 2.0s!");
 });
 
+test("Pit Stop 226 (v195-marina-pier-inland-breakout-and-wanted-steal-veto — 1/2 Bayside Yacht Marina Pier T-Junction Docked-Yacht Veto & Sustained Inland Breakout on E226 c15..c19): (a) heavy marina surround (`wSum>=0.45, wA>=0.22`) or post-yacht veto suppresses docked white yacht re-locks (`area=0.12, vehFrac=0.13`) and arms sustained 15s `pos:waterfront_promenade_escape` (backing gently `ly=0.40` while pivoting `rx=±0.45` facing water, then sprinting inland past patio railings without aborting on yachts!), (b) genuine dry street car (`vehFrac=0.15, wA=0, wL=0, wR=0`) STILL locks/aborts cleanly!", () => {
+  // (a) Simulate E226 c18 marina pier T-junction: waterAhead=0.33, wL=0.07, wR=0.07 (wSum=0.47 >= 0.45), docked white yacht (area=0.12, vehFrac=0.13)
+  const hM = createHost({ matcher: () => 0.0 });
+  hM.sandbox.globalThis.__MARINA_YACHT_VETO_SEC__ = 15.0;
+  hM.sandbox.globalThis.__MARINA_PIER_TRAP_COUNT__ = 1;
+  hM.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let yachtApproachTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = hM.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 1.5, minimapDiff: 1.5, vehFrac: 0.13, roadFrac: 0.45,
+      upperHoodLCR: [0.65, 0.65, 0.65],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.7, 0.7, 0.7, 0.8, 0.8, 0.8, 0.7, 0.7, 0.7],
+      traffic: { parkedCarTarget: { present: true, cx: 0.50, area: 0.12, isSedanCandidate: true } },
+      minimapGeo: { waterAhead: 0.30, waterLeft: 0.07, waterRight: 0.07, roadAhead: 0.70, landBearing: -0.95, landConf: 0.94 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:lock_approach_flank") yachtApproachTicks++;
+  }
+  assert.equal(yachtApproachTicks, 0, `docked marina yacht (vehFrac=0.13, area=0.12, wA=0.30) MUST be vetoed, got ${yachtApproachTicks} approach ticks!`);
+
+  // (b) 2nd marina_yacht_inland_turn arms sustained 15s waterfront_promenade_escape, which does NOT abort on docked yacht (`vehFrac=0.13, wA=0.12`)
+  //     and backs gently (`ly=0.40`) while pivoting away from water, then sprints inland (`ly<=-0.85, cross`), 0 K6 masks!
+  const hEsc = createHost({ matcher: () => 0.0 });
+  hEsc.sandbox.globalThis.__MARINA_PIER_TRAP_COUNT__ = 1;
+  hEsc.start("lock_and_approach_target", { timeoutSec: 15.0 });
+  let resEsc1 = null;
+  for (let i = 0; i < 60; i++) {
+    const r = hEsc.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 1.2, minimapDiff: 1.0, vehFrac: 0.12, roadFrac: 0.50,
+      upperHoodLCR: [0.65, 0.65, 0.65],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.7, 0.7, 0.7, 0.8, 0.8, 0.8, 0.7, 0.7, 0.7],
+      traffic: { parkedCarTarget: { present: true, cx: 0.50, area: 0.09, isSedanCandidate: true } },
+      minimapGeo: { waterAhead: 0.32, waterLeft: 0.03, waterRight: 0.03, roadAhead: 0.68, landBearing: -0.95, landConf: 0.94 },
+    }));
+    if (r.done) { resEsc1 = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resEsc1 && resEsc1.reason === "marina_yacht_vetoed_inland", `must exit via marina_yacht_vetoed_inland, got ${JSON.stringify(resEsc1)}`);
+  assert.ok((Number(hEsc.sandbox.globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0) >= 14.0, "2nd yacht abort must arm >=14s sustained waterfront_promenade_escape!");
+  assert.ok((Number(hEsc.sandbox.globalThis.__MARINA_YACHT_VETO_SEC__) || 0) >= 20.0, "marina yacht abort must arm >=20s docked-yacht veto!");
+
+  // Now run next lock_and_approach_target: must hold waterfront_promenade_escape EVEN with docked yacht `vehFrac=0.13, wA=0.12`
+  // and only exit once genuine dry street car (`vehFrac=0.15, wA=0, wL=0, wR=0`) appears!
+  hEsc.start("lock_and_approach_target", { timeoutSec: 15.0 });
+  let promTicksOnYacht = 0, exitedOnRealDryCar = false;
+  for (let i = 0; i < 45; i++) {
+    const isDryRealCar = i >= 35;
+    const r = hEsc.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 1.5, minimapDiff: 1.5,
+      vehFrac: isDryRealCar ? 0.15 : 0.13,
+      roadFrac: 0.50,
+      upperHoodLCR: [0.75, 0.75, 0.75],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.7, 0.7, 0.7, 0.8, 0.8, 0.8, 0.7, 0.7, 0.7],
+      minimapGeo: isDryRealCar
+        ? { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.80, landBearing: 0.0, landConf: 0.96 }
+        : { waterAhead: i < 15 ? 0.30 : 0.12, waterLeft: 0.05, waterRight: 0.05, roadAhead: 0.70, landBearing: -0.95, landConf: 0.94 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (!isDryRealCar && r.action.tag === "pos:waterfront_promenade_escape") promTicksOnYacht++;
+    if (isDryRealCar && r.action.tag !== "pos:waterfront_promenade_escape") exitedOnRealDryCar = true;
+  }
+  assert.ok(promTicksOnYacht >= 30, `waterfront_promenade_escape must NOT abort on docked yacht (vf=0.13, wA=0.12), got ${promTicksOnYacht}`);
+  assert.equal(exitedOnRealDryCar, true, "genuine dry street car (vf=0.15, w=0) must exit promenade escape cleanly!");
+});
+
+test("Pit Stop 226 (v195-marina-pier-inland-breakout-and-wanted-steal-veto — 2/2 On-Foot Wanted Steal/Lockpick Pre-Start Veto on E226 c09 & c13@3719): (a) `steal_car` & `qte_lockpick` abort immediately on tick 0 (`aborted_wanted_on_foot`, 0 `steal_hold_tri`/`lockpick_wait_ring` ticks!) when 1★ wanted, dry-street solid-blue siren flash (`w111`), `lc=0 && siren>=0.35`, or `落網` OCR is active, (b) `steal_and_sell_car` routes straight into `evade_police_sf` (`pos:evade_police_sprint`, 0 K6 masks!), (c) 0★ dark-minimap steal (`lc=0, siren=0, w111=0` like E225 c03) STILL runs `steal_hold_tri` cleanly!", () => {
+  // (a1) steal_car aborts on tick 0 under 1★ dry-street blue siren flash (`w111` + roadFrac=0.35)
+  const hSt = createHost({ matcher: () => 0.0 });
+  hSt.start("steal_car", { skipWake: true, assumeAtDoor: true });
+  const rSt = hSt.tick(makeObs({
+    dt: 0.10, s1: "on_foot", vehFrac: 0.25, roadFrac: 0.35,
+    minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.5, landBearing: 0, landConf: 0.95 },
+  }));
+  assert.equal(rSt.done, true, "steal_car MUST abort on tick 0 under 1★ solid-blue siren flash!");
+  assert.equal(rSt.result.reason, "aborted_wanted_on_foot");
+
+  // (a2) qte_lockpick (door lockpick) aborts on tick 0 under `lc=0 && siren=0.45` OR `落網` OCR
+  const hLp = createHost({ matcher: () => 0.90 });
+  hLp.start("qte_lockpick", { isIgnitionAttempt: false, timeoutSec: 8.0 });
+  const rLp = hLp.tick(makeObs({
+    dt: 0.10, s1: "on_foot", vehFrac: 0.25,
+    audio: { active: true, siren: 0.45 },
+    minimapGeo: { waterAhead: 0, waterLeft: 0, waterRight: 0, roadAhead: 0, landBearing: 0, landConf: 0.0 },
+  }));
+  assert.equal(rLp.done, true, "on-foot door qte_lockpick MUST abort on tick 0 when lc=0 && siren>=0.35!");
+  assert.equal(rLp.result.reason, "aborted_wanted_on_foot");
+
+  // (b) steal_and_sell_car with 1★ wanted at car door (`assumeAtDoor: true`) skips steal_car and runs evade_police_sprint!
+  const hMis = createHost({ matcher: () => 0.0 });
+  hMis.start("steal_and_sell_car", { maxCycles: 1, assumeAtDoor: true, skipPayNSprayWaypoint: true });
+  let sawStealTri = 0, sawEvadeSprint = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hMis.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.22, roadFrac: 0.40,
+      isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_on_foot", "is_wanted"],
+      upperHoodLCR: [0.75, 0.75, 0.75],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.75, 0.8, 0.75, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      minimapGeo: { waterAhead: 0, waterLeft: 0, waterRight: 0, roadAhead: 0.6, landBearing: 0, landConf: 0.95 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "steal_hold_tri" || r.action.tag === "lockpick_wait_ring") sawStealTri++;
+    if (r.action.tag === "pos:evade_police_sprint") sawEvadeSprint++;
+  }
+  assert.equal(sawStealTri, 0, `1★ wanted on foot MUST emit 0 steal_hold_tri/lockpick ticks, got ${sawStealTri}`);
+  assert.ok(sawEvadeSprint >= 5, `1★ wanted on foot MUST immediately sprint via pos:evade_police_sprint, got ${sawEvadeSprint}`);
+
+  // (c) Negative control (E225 c03): 0★ dark-minimap steal (`lc=0, siren=0, w111=0`) MUST STILL run `steal_hold_tri`!
+  const hZero = createHost({ matcher: () => 0.0 });
+  hZero.start("steal_car", { skipWake: true, assumeAtDoor: true, holdTriSec: 0.4, holdSettleSec: 0.2 });
+  let sawTriZero = 0;
+  for (let i = 0; i < 8; i++) {
+    const r = hZero.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.28, roadFrac: 0.35,
+      audio: { active: true, siren: 0.0 },
+      minimapGeo: { waterAhead: 0, waterLeft: 0, waterRight: 0, roadAhead: 0, landBearing: 0, landConf: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "steal_hold_tri") sawTriZero++;
+  }
+  assert.ok(sawTriZero >= 3, `0★ dark-minimap steal (E225 c03: lc=0, siren=0, w111=0) MUST NOT be false-vetoed, got ${sawTriZero}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

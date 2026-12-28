@@ -4978,6 +4978,38 @@
               continue;
             }
             if ((justDockedOnFoot || !confirmedInVehicleDuringSearch(ctx.obs, 0)) && ctx.obs.s1 !== "menu" && !emptyAirNoDoorOnLive) {
+              // v195 (E226 c09 & c13@3719 -> c14 `落網` BUSTED mid-steal/lockpick):
+              // Before starting `steal_car` (`steal_hold_tri` / `qte_lockpick`) on foot, if 1★+ police pursuit / siren flash
+              // is active, abort straight into `evade_police_sf` (`evade_police_sprint`) instead of standing still getting cuffed!
+              const C_preKd = globalThis.__FSM_DRIVING_CORE__;
+              if (
+                !globalShadow &&
+                ctx.obs &&
+                ctx.obs.s1 === "on_foot" &&
+                C_preKd &&
+                typeof C_preKd.detectKnockdownStandUpOcr === "function" &&
+                C_preKd.detectKnockdownStandUpOcr(ctx.obs)
+              ) {
+                combatVetoLeftSec = 8.0;
+                causalVehicleLatched = false;
+                yield* runCombatEscapeSprint();
+                break;
+              }
+              const S_preSteal = globalThis.__FSM_SURVIVAL_SF__;
+              if (
+                !globalShadow &&
+                ctx.obs &&
+                ctx.obs.s1 === "on_foot" &&
+                S_preSteal &&
+                typeof S_preSteal.isOnFootPoliceStealVetoNow === "function" &&
+                S_preSteal.isOnFootPoliceStealVetoNow(ctx.obs, ctx)
+              ) {
+                cycleYielded = true;
+                causalVehicleLatched = false;
+                yield* safeCall(ctx, "evade_police_sf", Object.assign({ maxDurationSec: 16.0, causalVehicleLatch: false }, c.evadePolice || {}));
+                summary.survivalRecoveries++;
+                continue;
+              }
               const vehicleConfirmed = Boolean(
                 useAssumeAtDoor ||
                 summary.lastCarSpotReason ||
@@ -5004,6 +5036,13 @@
                 causalVehicleLatched = false;
                 yield* runCombatEscapeSprint();
                 break;
+              }
+              if (stealRes && (stealRes.wantedOnFoot || stealRes.reason === "aborted_wanted_on_foot")) {
+                cycleYielded = true;
+                causalVehicleLatched = false;
+                yield* safeCall(ctx, "evade_police_sf", Object.assign({ maxDurationSec: 16.0, causalVehicleLatch: false }, c.evadePolice || {}));
+                summary.survivalRecoveries++;
+                continue;
               }
               if (stealRes && (stealRes.unsellableCommercialVetoed || stealRes.ownRedSuvVetoed)) {
                 // v144-pit170 (#1173 E170 c02 Iron Law #1/#2): Immediately reject box truck / forklift / Own Red SUV

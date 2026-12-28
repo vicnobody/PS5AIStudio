@@ -1206,6 +1206,7 @@
           globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
           globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
           globalThis.__MARINA_YACHT_VETO_SEC__ = 0;
+          globalThis.__MARINA_PIER_TRAP_COUNT__ = 0;
           globalThis.__WATERFRONT_PROMENADE_NO_CAR_SEC__ = 0;
           globalThis.__WATERFRONT_PROMENADE_WATER_SEC__ = 0;
           globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
@@ -1751,6 +1752,22 @@
         }
         if (marinaPierActive) {
           if (sirenFlashPierVeto || (pConf >= 0.25 && pRoad >= 0.20 && pWA < 0.15) || (pConf >= 0.25 && pWaterSum < 0.15 && pWA < 0.15)) {
+            // v195 (E226 c18/c19 Bayside Yacht Marina Pier T-Junction):
+            // Concrete pier decks read `pRoad=0.67..0.80`, so when `marina_pier_escape` exits merely because `pWA`
+            // dipped <0.15 while water surround STILL lingers (`pWaterSum >= 0.20`), latch 22s docked-yacht veto
+            // AND arm a sustained 14s `waterfront_promenade_escape` inland breakout so Jason walks completely off the pier!
+            if (!sirenFlashPierVeto && pConf >= 0.25 && pWaterSum >= 0.20) {
+              globalThis.__MARINA_YACHT_VETO_SEC__ = Math.max(Number(globalThis.__MARINA_YACHT_VETO_SEC__) || 0.0, 22.0);
+              if ((Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0.0) <= 0.0) {
+                globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 14.0;
+                const mEscSign = marinaPierLockedSign !== 0.0
+                  ? marinaPierLockedSign
+                  : (Math.abs(pLandBear) >= 0.15 ? (pLandBear >= 0 ? 1.0 : -1.0) : (pWL > pWR ? 1.0 : -1.0));
+                globalThis.__WATERFRONT_PROMENADE_ESCAPE_SIGN__ = mEscSign;
+                globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 1.2;
+                globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0.0;
+              }
+            }
             marinaPierActive = false;
             marinaPierSec = 0.0;
             marinaPierLowConfSec = 0.0;
@@ -1889,7 +1906,17 @@
           globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = initPivotExtra;
         }
         if (pmEscLeft > 0.0) {
-          if (Number(obs.qteCls) === 1 || (pmVeh >= 0.12 && pmWA < 0.15)) {
+          // v195 (E226 c18/c19): Only abort waterfront_promenade_escape on genuine dry street car
+          // (`qteCls === 1` OR `pmVeh >= 0.14` with ZERO surrounding water `pmWA < 0.05 && pmWL < 0.05 && pmWR < 0.05`),
+          // NEVER on docked white marina yachts (`pmVeh=0.10..0.13` with `pmWA >= 0.10`)!
+          const pmDryClearNow = Boolean(
+            pmConf >= 0.40 && pmWA < 0.05 && pmWL < 0.05 && pmWR < 0.05 &&
+            (mgPier ? (Number(mgPier.roadAhead) || 0.0) : 0.0) >= 0.25
+          );
+          if (pmDryClearNow) {
+            globalThis.__MARINA_PIER_TRAP_COUNT__ = 0;
+          }
+          if (Number(obs.qteCls) === 1 || (pmVeh >= 0.14 && pmWA < 0.05 && pmWL < 0.05 && pmWR < 0.05)) {
             globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0.0;
             globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0.0;
             globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0.0;
@@ -1906,9 +1933,10 @@
             let outRx = 0.0;
             let outBtns = ["cross"];
             if ((pmConf >= 0.25 && pmWA >= 0.20) || (pmConf < 0.25 && pivotExtra > 0.0)) {
-              // Facing canal/seawall: pivot cleanly in place away from water (ZERO forward push into seawall!)
+              // v195 (E226 c18/c19): Facing canal/marina yachts -> gently step back (`ly=0.40 < 0.55`, K6 & Rule-2 safe!)
+              // while pivoting sharply (`lx=±0.78, rx=±0.45`, ZERO `cross`!) so Jason backs off the pier rail and swings 180° inland!
               outLx = round4(escSign * 0.78);
-              outLy = 0.0;
+              outLy = 0.40;
               outRx = round4(escSign * 0.45);
               outBtns = [];
               if (pmConf >= 0.25 && pmWA >= 0.20) {
@@ -1919,18 +1947,20 @@
             } else if (pivotExtra > 0.0) {
               // Finish perpendicular 90°/180° inland rotation before sprinting!
               outLx = round4(escSign * 0.78);
-              outLy = 0.0;
+              outLy = 0.25;
               outRx = round4(escSign * 0.45);
               outBtns = [];
               pivotExtra = Math.max(0.0, pivotExtra - dtProbe);
               pmEscLeft = Math.max(0.0, pmEscLeft - dtProbe * 0.35);
               pmStall = 0.0;
             } else {
-              // Facing inland away from canal: sustained inland sprint off the brick promenade!
+              // Facing inland away from canal: sustained inland sprint off the brick promenade / marina pier!
               const hasMmPm = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
               const mmPm = hasMmPm ? Number(obs.minimapDiff) : 99.0;
+              const hasFlowPm = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+              const flowPm = hasFlowPm ? Number(obs.flowMagMean) : 99.0;
               const uCPm = Number(corridor.hood[1]) || 0.85;
-              if ((hasMmPm && mmPm < 0.45) || uCPm < 0.26) {
+              if ((hasMmPm && mmPm < 0.45) || (hasFlowPm && flowPm < 0.012 && uCPm < 0.42) || uCPm < 0.28) {
                 pmStall += dtProbe;
               } else {
                 pmStall = Math.max(0.0, pmStall - dtProbe * 2.0);
@@ -1942,7 +1972,19 @@
                 if (dv > deepValPm) { deepValPm = dv; deepIdxPm = di; }
               }
               const xDeepPm = CORRIDOR_X[deepIdxPm];
-              if (uCPm < 0.26 || pmStall >= 0.8) {
+              if (pmStall >= 1.6) {
+                // Patio railing / planter trap behind pier: crisp detour pivot along deepest open walkway!
+                const leftDPm2 = ((Number(corridor.D[0]) || 0.5) + (Number(corridor.D[1]) || 0.5) + (Number(corridor.D[2]) || 0.5)) / 3.0;
+                const rightDPm2 = ((Number(corridor.D[6]) || 0.5) + (Number(corridor.D[7]) || 0.5) + (Number(corridor.D[8]) || 0.5)) / 3.0;
+                let avoidSign2 = rightDPm2 >= leftDPm2 ? 1.0 : -1.0;
+                if (pmWL >= 0.25 && pmWR < 0.15) avoidSign2 = 1.0;
+                else if (pmWR >= 0.25 && pmWL < 0.15) avoidSign2 = -1.0;
+                outLx = round4(clamp(avoidSign2 * 0.78, -0.82, 0.82));
+                outLy = -0.55;
+                outRx = round4(clamp(avoidSign2 * 0.42, -0.45, 0.45));
+                outBtns = pmWA < 0.10 ? ["cross"] : [];
+                if (pmStall >= 2.4) pmStall = 0.0;
+              } else if (uCPm < 0.28 || pmStall >= 0.8) {
                 const leftDPm = ((Number(corridor.D[0]) || 0.5) + (Number(corridor.D[1]) || 0.5) + (Number(corridor.D[2]) || 0.5)) / 3.0;
                 const rightDPm = ((Number(corridor.D[6]) || 0.5) + (Number(corridor.D[7]) || 0.5) + (Number(corridor.D[8]) || 0.5)) / 3.0;
                 let avoidSign = rightDPm >= leftDPm ? 1.0 : -1.0;
@@ -2719,19 +2761,29 @@
           const tgtBear = clamp((Number(tgt.cx) - 0.50) * 2.0, -1.0, 1.0);
           return Math.abs(tgtBear - pcAcq.bearing) < 0.45;
         };
-        // v176-onfoot-canopy-marina-alcove-cure (#1479 E206 c01/c05/c06 marina boardwalk yacht veto):
-        // During 10s post-yacht-abort cooldown while water lies ahead (`waterAhead >= 0.18 && landConf >= 0.25`),
-        // suppress re-locking distant/small water-side yacht blobs (`area < 0.08 && vehFrac < 0.10`).
+        // v176-onfoot-canopy-marina-alcove-cure (#1479) + v195 (E226 c15..c19 Bayside Yacht Marina Pier T-Junction):
+        // Suppress re-locking docked white yachts (`area < 0.18 && vehFrac < 0.20 && qteCls !== 1`) whenever:
+        //   (a) Post-yacht / post-pier veto (`__MARINA_YACHT_VETO_SEC__ > 0`) is active with ANY marina water (`wA>=0.10 || wSum>=0.20`), OR
+        //   (b) Heavy marina water surround is active right now (`wSum >= 0.45 && wA >= 0.22`)!
+        // Preserves 100% of dry-street cars AND Pit Stop 207's initial 2.0s yacht inland-turn trigger (`wSum=0.30`).
+        const acqWA = mgPier ? (Number(mgPier.waterAhead) || 0.0) : 0.0;
+        const acqWL = mgPier ? (Number(mgPier.waterLeft) || 0.0) : 0.0;
+        const acqWR = mgPier ? (Number(mgPier.waterRight) || 0.0) : 0.0;
+        const acqWSum = acqWA + acqWL + acqWR;
+        const acqConf = mgPier ? (Number(mgPier.landConf) || 0.0) : 0.0;
         const yachtVetoWaterAheadNow = Boolean(
-          Number(globalThis.__MARINA_YACHT_VETO_SEC__) > 0 &&
+          !sirenFlashPierVetoNow &&
           mgPier &&
-          (Number(mgPier.waterAhead) || 0) >= 0.18 &&
-          (Number(mgPier.landConf) || 0) >= 0.25 &&
-          !((Number(mgPier.waterAhead) || 0) >= 0.95 && (Number(mgPier.waterLeft) || 0) >= 0.95 && (Number(mgPier.waterRight) || 0) >= 0.90) &&
-          (Number(obs.vehFrac) || 0) < 0.10 &&
-          Number(obs.qteCls) !== 1
+          acqConf >= 0.25 &&
+          !(acqWA >= 0.95 && acqWL >= 0.95 && acqWR >= 0.90) &&
+          (Number(obs.vehFrac) || 0) < 0.20 &&
+          Number(obs.qteCls) !== 1 &&
+          (
+            (Number(globalThis.__MARINA_YACHT_VETO_SEC__) > 0 && (acqWA >= 0.10 || acqWSum >= 0.20)) ||
+            (acqWSum >= 0.45 && acqWA >= 0.22 && (Boolean(obs.traffic) || totalElapsed >= 0.30))
+          )
         );
-        const isSuppressedWaterYacht = (tgt) => Boolean(yachtVetoWaterAheadNow && tgt && (Number(tgt.area) || 0) < 0.08);
+        const isSuppressedWaterYacht = (tgt) => Boolean(yachtVetoWaterAheadNow && tgt && (Number(tgt.area) || 0) < 0.18);
         const isSuppressedGlassTarget = (tgt) => Boolean(
           glassReflectionVetoSec > 0.0 &&
           corridor.hasR &&
@@ -3550,13 +3602,13 @@
           !yachtSirenFlashVeto &&
           yConf >= 0.25 &&
           yWA >= 0.18 &&
-          curAppSize < 0.10 &&
+          curAppSize < 0.18 &&
           closeContactStreakSec < 0.04 &&
           Number(curObsFence.qteCls) !== 1
         );
         if (waterSideYachtNow) {
           marinaYachtStallSec += dt;
-        } else if (yWA < 0.08 || curAppSize >= 0.12) {
+        } else if (yWA < 0.08 || curAppSize >= 0.20) {
           marinaYachtStallSec = 0.0;
         }
         if (curAppSize >= approachPeakSize + 0.025 || curAppSize >= 0.12) {
@@ -3590,10 +3642,25 @@
           track.locked = false;
           track.holdTicks = 0;
           phase = "acquire_target";
-          globalThis.__MARINA_YACHT_VETO_SEC__ = 10.0;
-          const inlandSign = Math.abs(yBear) >= 0.30
+          globalThis.__MARINA_YACHT_VETO_SEC__ = 22.0;
+          const prevMarinaTraps = Number(globalThis.__MARINA_PIER_TRAP_COUNT__) || 0;
+          globalThis.__MARINA_PIER_TRAP_COUNT__ = prevMarinaTraps + 1;
+          const baseInlandSign = Math.abs(yBear) >= 0.30
             ? (yBear >= 0 ? 1.0 : -1.0)
             : (yWL > yWR ? 1.0 : -1.0);
+          // Lock breakout parity across repeated yacht aborts so symmetric T-junction `landBearing` ±0.95 wraps NEVER ping-pong!
+          const inlandSign = (prevMarinaTraps >= 1 && Number(globalThis.__MARINA_BREAKOUT_SIGN__))
+            ? (Number(globalThis.__MARINA_BREAKOUT_SIGN__) >= 0 ? 1.0 : -1.0)
+            : baseInlandSign;
+          globalThis.__MARINA_BREAKOUT_SIGN__ = inlandSign;
+          // v195 (E226 c18/c19): On >= 2nd marina yacht abort (or heavy surround `yWA+yWL+yWR >= 0.40`), arm a sustained
+          // 15.0s inland breakout (`pos:waterfront_promenade_escape`) so Jason walks completely past the pier & railings!
+          if ((prevMarinaTraps + 1) >= 2 || (yWA + yWL + yWR) >= 0.40) {
+            globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 15.0;
+            globalThis.__WATERFRONT_PROMENADE_ESCAPE_SIGN__ = inlandSign;
+            globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 1.6;
+            globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0.0;
+          }
           let myt = 0.0;
           while (myt < 2.20 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
             const mgYCur = (ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;

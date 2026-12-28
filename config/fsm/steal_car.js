@@ -348,9 +348,27 @@
       }
       return false;
     }
+    // v195 (E226 c09 & c13@3719 -> c14 `落網` BUSTED mid-steal):
+    // Never stand still holding △ or waiting for lockpick ring on foot while 1★+ police pursuit / siren flash is active!
+    function isStealWantedOnFootNow(obsW) {
+      if (globalShadow || !obsW || typeof obsW !== "object") return false;
+      if (checkSeatedNow(obsW) || obsW.s1 !== "on_foot") return false;
+      const S_st = globalThis.__FSM_SURVIVAL_SF__;
+      return Boolean(S_st && typeof S_st.isOnFootPoliceStealVetoNow === "function" && S_st.isOnFootPoliceStealVetoNow(obsW, ctx));
+    }
     if (!globalShadow && isStealCombatNow(ctx.obs)) {
       const kdInit = isStealKnockdownNow(ctx.obs);
       return { ok: false, reason: kdInit ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdInit, inCombat: true, bypassed: false, elapsed: 0 };
+    }
+    if (!globalShadow && isStealWantedOnFootNow(ctx.obs)) {
+      return {
+        ok: false,
+        reason: "aborted_wanted_on_foot",
+        wantedOnFoot: true,
+        hotwired: false,
+        canceledLockpickUI: false,
+        brokeWindow: false,
+      };
     }
     if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) {
       return makeCargoPryVetoRes(ctx.obs);
@@ -602,9 +620,9 @@
     // Phase 1: steal_wake_cam (0.25s tap triangle + 1.2s wait; skipped via cfg.skipWake OR when △ door prompt qteCls===1 is already awake)
     const promptAlreadyAwake = Number(ctx.obs && ctx.obs.qteCls) === 1;
     let maxDoorApproachMotion = 0;
-    if (!o.skipWake && !promptAlreadyAwake && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
+    if (!o.skipWake && !promptAlreadyAwake && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
       let t = 0;
-      while (t < o.wakeTapSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
+      while (t < o.wakeTapSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" };
         const dt = stepDt(ctx.obs);
         t += dt;
@@ -615,7 +633,7 @@
         updateSeatedDebounce(ctx.obs, dt);
       }
       t = 0;
-      while (t < o.wakeWaitSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
+      while (t < o.wakeWaitSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         const mw = Number(ctx.obs.motion) || 0;
         if (mw > maxDoorApproachMotion) maxDoorApproachMotion = mw;
@@ -637,6 +655,9 @@
       const kdWk = isStealKnockdownNow(ctx.obs);
       return { ok: false, reason: kdWk ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdWk, inCombat: true };
     }
+    if (isStealWantedOnFootNow(ctx.obs)) {
+      return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, hotwired: false, canceledLockpickUI: false, brokeWindow: false };
+    }
 
     // Phase 2: steal_hold_tri (1.35s+ hold triangle to trigger door lockpick / smart-key cloner + 0.6s settle)
     // Never abort mid-hold on a 1-frame S1 in_vehicle roof flicker!
@@ -645,7 +666,7 @@
     let maxMotionAfterHoldTri = 0;
     if (!skipLockpickForBreakWindow && !checkSeatedNow(ctx.obs)) {
       let t = 0;
-      while (!checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
+      while (!checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
         const liveStealOv = getLiveStealParams();
         const liveTriHoldSec = (liveStealOv && liveStealOv.triHoldSec !== undefined && Number.isFinite(Number(liveStealOv.triHoldSec)))
           ? Math.max(0.05, Number(liveStealOv.triHoldSec))
@@ -665,7 +686,7 @@
         updateSeatedDebounce(ctx.obs, dt);
       }
       t = 0;
-      while (t < o.holdSettleSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
+      while (t < o.holdSettleSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         const m = Number(ctx.obs.motion) || 0;
         if (m > maxMotionAfterHoldTri) maxMotionAfterHoldTri = m;
@@ -687,6 +708,9 @@
     if (isStealCombatNow(ctx.obs)) {
       const kdHt = isStealKnockdownNow(ctx.obs);
       return { ok: false, reason: kdHt ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdHt, inCombat: true };
+    }
+    if (isStealWantedOnFootNow(ctx.obs)) {
+      return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, hotwired: false, canceledLockpickUI: false, brokeWindow: false };
     }
 
     // v150-pit177 (#1209/#1210 E177 c01 f=2150..2485 & f=3177..3515 dark reflective glass alcove veto):
@@ -748,6 +772,17 @@
             reason: kdLp ? "aborted_knockdown_standup" : "aborted_in_combat",
             knockdownDetected: kdLp,
             inCombat: true,
+            hotwired: false,
+            canceledLockpickUI: false,
+            brokeWindow: false,
+            lockpick: lockpickRes,
+          };
+        }
+        if ((lockpickRes && (lockpickRes.wantedOnFoot || lockpickRes.reason === "aborted_wanted_on_foot")) || isStealWantedOnFootNow(ctx.obs)) {
+          return {
+            ok: false,
+            reason: "aborted_wanted_on_foot",
+            wantedOnFoot: true,
             hotwired: false,
             canceledLockpickUI: false,
             brokeWindow: false,

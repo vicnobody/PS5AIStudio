@@ -464,6 +464,8 @@
     globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
     globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0;
     globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0;
+    globalThis.__MARINA_PIER_TRAP_COUNT__ = 0;
+    globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
     globalThis.__PARK_NO_ROAD_SEC__ = 0;
     globalThis.__PARK_REAL_VEH_SEC__ = 0;
     globalThis.__PARK_REAL_ROAD_SEC__ = 0;
