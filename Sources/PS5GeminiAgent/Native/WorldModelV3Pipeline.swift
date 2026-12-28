@@ -12,22 +12,28 @@ import QuartzCore
 
 /// Direct zero-SwiftUI-redraw 60 FPS `CALayer.contents` relay for V2.2 Depth & SemSeg previews.
 public final class V3PreviewLayerRelay: @unchecked Sendable {
-    public enum Channel { case depth, semSeg, depthFog, semSegVivid }
+    public enum Channel { case depth, semSeg, depthFog, semSegVivid, bev25cm }
     private let lock = NSLock()
     private weak var depthLayer: CALayer?
     private weak var semSegLayer: CALayer?
     private weak var depthFogLayer: CALayer?
     private weak var semSegVividLayer: CALayer?
+    private weak var bev25cmLayer: CALayer?
     private var lastDepth: CGImage?
     private var lastSemSeg: CGImage?
     private var lastDepthFog: CGImage?
     private var lastSemSegVivid: CGImage?
+    private var lastBEV25cm: CGImage?
     private var previewTimestamps: [Double] = []
 
     public init() {}
 
     public var hasOverlaySubscribers: Bool {
         lock.withLock { depthFogLayer != nil || semSegVividLayer != nil }
+    }
+
+    public var hasBEVSubscriber: Bool {
+        lock.withLock { bev25cmLayer != nil }
     }
 
     public func attach(layer: CALayer, channel: Channel) {
@@ -45,6 +51,9 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
             case .semSegVivid:
                 semSegVividLayer = layer
                 return lastSemSegVivid
+            case .bev25cm:
+                bev25cmLayer = layer
+                return lastBEV25cm
             }
         }
         if let initial {
@@ -64,7 +73,22 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
             case .semSeg: semSegLayer = nil
             case .depthFog: depthFogLayer = nil
             case .semSegVivid: semSegVividLayer = nil
+            case .bev25cm: bev25cmLayer = nil
             }
+        }
+    }
+
+    public func publishBEV(_ image: CGImage) {
+        let target: CALayer? = lock.withLock {
+            lastBEV25cm = image
+            return bev25cmLayer
+        }
+        guard let target else { return }
+        DispatchQueue.main.async {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            target.contents = image
+            CATransaction.commit()
         }
     }
 
@@ -2425,6 +2449,7 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public let v3: V3TelemetrySnapshot
     public let ruleAudit: V3RuleAuditSnapshot
     public let modelVersion: String
+    public let bev25cm: V3BEV25cmSnapshot
 
     /// Convenience forwarding accessors for V3.3/V4.0 exogenous physics & action-chunking telemetry (`s0`).
     public var egoSpeed: Double { s0.egoSpeed }
@@ -2465,7 +2490,8 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         timestampSec: Double,
         v3: V3TelemetrySnapshot = .empty,
         ruleAudit: V3RuleAuditSnapshot = .mlOnly,
-        modelVersion: String = ""
+        modelVersion: String = "",
+        bev25cm: V3BEV25cmSnapshot = .empty
     ) {
         self.valid = valid
         self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
@@ -2486,6 +2512,7 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         self.v3 = v3
         self.ruleAudit = ruleAudit
         self.modelVersion = modelVersion
+        self.bev25cm = bev25cm
     }
 
     public static let empty = V3PipelineOutput(
@@ -3577,7 +3604,14 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var minimapOdometer = V3MinimapOdometer()
     private var horizonVisualGyro = V3HorizonVisualGyro()
     private let metalLaneSensor = V3MetalLaneCurbSensor()
+    private let metalBEVSensor = V3MetalBEVOccupancySensor()
+    private var lastBEVRadarPublishTs: TimeInterval = 0
     private var trafficTracker = V3TrafficTracker()
+
+    /// Latest 48x48 25cm Dual-Layer BEV Occupancy grid + shadow summary for `/api/v3/bev25cm` & Dashboard Radar.
+    public var latestBEVGridFrame: V3BEV25cmGridFrame {
+        metalBEVSensor.currentGridFrame
+    }
     /// Stage-5.6.2: Timestamp of last real 4-arc Mint-Cyan ring / GPS terminus arrival lock (bounds post-arrival unringed `[spray]` tracking to 45s!).
     private var lastRingedDestAtTs: TimeInterval = 0
     /// 25 Hz minimap scan cache (<36ms freshness matches 30fps GTA VI stream while cutting 60Hz redundant minimap scans in half!).
@@ -5048,6 +5082,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "traffic": out.s1.traffic.toDictionary(),
             "route": out.s1.route.toDictionary(),
             "minimapGeo": out.s1.minimapGeo.toDictionary(),
+            "bev25cm": out.bev25cm.toDictionary(),
             "vehicleFrameDepth": out.s1.vehicleFrameDepth.toDictionary(),
             "arrowDetected": out.s1.vehicleFrameDepth.arrowDetected,
             "arrowHeadingDeg": (out.s1.vehicleFrameDepth.arrowHeadingDeg * 10.0).rounded() / 10.0,
@@ -5512,6 +5547,48 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
         }
 
+        // 5b. Step-2 Apple M4 Metal GPU 25cm Dual-Layer BEV Occupancy Grid (STRICTLY SHADOW / ADVISORY ONLY!)
+        let bev25cmSnap: V3BEV25cmSnapshot = {
+            if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
+                return metalBEVSensor.currentGridFrame.snapshot
+            }
+            let (prevR2N, prevL2N): (Double, Double) = lock.withLock {
+                (Double(lastExecAct16[4]), Double(lastExecAct16[5]))
+            }
+            let gpsTarget = abs(s1.minimapNavSteer) > 0.05
+                ? s1.minimapNavSteer
+                : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
+            let snap = metalBEVSensor.update(
+                depthArr: depthArrNow,
+                semArr: semArrNow,
+                detHmArr: visOut.featureValue(for: "det_hm_logits")?.multiArrayValue,
+                detWhArr: visOut.featureValue(for: "det_wh")?.multiArrayValue,
+                camPitchNorm: visionCamPose3[0],
+                egoSpeed: s0.egoSpeed,
+                flowMagMean: s0.flowMagMean,
+                flowYawRate: s0.flowYawRate,
+                flowDiv: s0.flowDiv,
+                r2Norm: prevR2N,
+                l2Norm: prevL2N,
+                gpsTarget: gpsTarget,
+                dtSec: v3Snap.dtSec,
+                nowTs: nowTs
+            )
+            if previewRelay.hasBEVSubscriber {
+                let shouldPub: Bool = lock.withLock {
+                    if nowTs - lastBEVRadarPublishTs >= 0.05 {
+                        lastBEVRadarPublishTs = nowTs
+                        return true
+                    }
+                    return false
+                }
+                if shouldPub, let img = V3MetalBEVOccupancySensor.renderRadarCGImage(frame: metalBEVSensor.currentGridFrame, pixelSize: 192) {
+                    previewRelay.publishBEV(img)
+                }
+            }
+            return snap
+        }()
+
         // 6. Pure V3.3 CoreML Neural Policy Output + Pure 60 Hz Perception (0 legacy S0 rules; SF/GF runs in MinimalFSM)
         let totalAneMs = (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0
         let output = buildPureNeuralOutput(
@@ -5522,7 +5599,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             nowTs: nowTs,
             humanTakeover: humanTakeover,
             totalAneMs: totalAneMs,
-            ruleHints: ruleHints
+            ruleHints: ruleHints,
+            bev25cm: bev25cmSnap
         )
 
         // Commit pure perception state + default causal action `a[t]` (overwritten by MinimalFSM live execution) + rolling FPS meter
@@ -5832,6 +5910,44 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 }
             }
         }
+        let shadowBEVSnap: V3BEV25cmSnapshot = {
+            if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
+                return metalBEVSensor.currentGridFrame.snapshot
+            }
+            let dtShadow = lock.withLock { lastPredictTs > 0 ? max(0.004, min(0.25, nowTs - lastPredictTs)) : 0.033 }
+            let gpsTarget = abs(s1.minimapNavSteer) > 0.05
+                ? s1.minimapNavSteer
+                : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
+            let snap = metalBEVSensor.update(
+                depthArr: shadowDepthArr,
+                semArr: visOut.featureValue(for: "sem_logits")?.multiArrayValue,
+                detHmArr: visOut.featureValue(for: "det_hm_logits")?.multiArrayValue,
+                detWhArr: visOut.featureValue(for: "det_wh")?.multiArrayValue,
+                camPitchNorm: shadowCamPose3[0],
+                egoSpeed: s0.egoSpeed,
+                flowMagMean: s0.flowMagMean,
+                flowYawRate: s0.flowYawRate,
+                flowDiv: s0.flowDiv,
+                r2Norm: 0.0,
+                l2Norm: 0.0,
+                gpsTarget: gpsTarget,
+                dtSec: dtShadow,
+                nowTs: nowTs
+            )
+            if previewRelay.hasBEVSubscriber {
+                let shouldPub: Bool = lock.withLock {
+                    if nowTs - lastBEVRadarPublishTs >= 0.05 {
+                        lastBEVRadarPublishTs = nowTs
+                        return true
+                    }
+                    return false
+                }
+                if shouldPub, let img = V3MetalBEVOccupancySensor.renderRadarCGImage(frame: metalBEVSensor.currentGridFrame, pixelSize: 192) {
+                    previewRelay.publishBEV(img)
+                }
+            }
+            return snap
+        }()
         let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         lock.withLock {
             lastPredictTs = nowTs
@@ -5851,7 +5967,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             fullSFTakeoverActive: fullSFNow,
             needsVLMMenuAssist: false, humanTakeover: true, totalAneMs: totalMs,
             rewardProxy: 0.0, explanationZh: "shadow", timestampSec: nowTs,
-            modelVersion: modelVersionTag
+            modelVersion: modelVersionTag,
+            bev25cm: shadowBEVSnap
         )
     }
 
@@ -10636,7 +10753,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         nowTs: TimeInterval,
         humanTakeover: Bool,
         totalAneMs: Double,
-        ruleHints: V3RuleHints
+        ruleHints: V3RuleHints,
+        bev25cm: V3BEV25cmSnapshot = .empty
     ) -> V3PipelineOutput {
         let neuralBtnMasks: [UInt32] = [
             UInt32(CB_BTN_CROSS),
@@ -10709,7 +10827,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             timestampSec: nowTs,
             v3: v3,
             ruleAudit: .mlOnly,
-            modelVersion: verTag
+            modelVersion: verTag,
+            bev25cm: bev25cm
         )
     }
 

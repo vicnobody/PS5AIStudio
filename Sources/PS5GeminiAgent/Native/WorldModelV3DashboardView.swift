@@ -208,6 +208,12 @@ public struct WorldModelV3DashboardView: View {
                             }
                         )
 
+                        // Step-2 Apple M4 Metal GPU 25cm Dual-Layer BEV Occupancy Mini-Radar (Shadow / Advisory Only)
+                        V3BEV25cmMiniRadarCard(
+                            previewRelay: model.worldModelV3.previewRelay,
+                            bev: out.bev25cm
+                        )
+
                         // Collapsible Advanced Engineering Controls (matches Web `🛠️ 進階工程控制`, folded by default)
                         V3CardContainer(accent: .purple.opacity(0.55)) {
                             DisclosureGroup(isExpanded: $showAdvTools) {
@@ -2661,5 +2667,110 @@ private struct V3CounterTile: View {
             RoundedRectangle(cornerRadius: 6)
                 .stroke(Color.white.opacity(0.07), lineWidth: 0.7)
         )
+    }
+}
+
+// MARK: - Step-2 Live 25cm Metal GPU 2D BEV Dual-Layer Occupancy Mini-Radar Card (Shadow / Advisory Only)
+
+private struct V3BEV25cmMiniRadarCard: View {
+    let previewRelay: V3PreviewLayerRelay
+    let bev: V3BEV25cmSnapshot
+
+    private var revDirLabel: String {
+        switch bev.bestRevDir {
+        case -1: return "↖左倒"
+        case 1: return "↗右倒"
+        default: return "↓直倒"
+        }
+    }
+
+    var body: some View {
+        V3CardContainer(accent: .cyan.opacity(0.65)) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("🧭 25cm Metal 2D BEV 雷達 (48×48)")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.cyan)
+                    Text("SHADOW")
+                        .font(.system(size: 8, weight: .black, design: .monospaced))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.purple.opacity(0.24))
+                        .foregroundColor(.purple)
+                        .cornerRadius(3)
+                    if bev.wallPinZeroMotion {
+                        Text("0.000m 鎖定")
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.mint.opacity(0.20))
+                            .foregroundColor(.mint)
+                            .cornerRadius(3)
+                    }
+                    Spacer(minLength: 2)
+                    Text(String(format: "GPU %.2fms", bev.bevGpuMs))
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(bev.bevGpuMs <= 0.5 ? .mint : .orange)
+                }
+
+                HStack(alignment: .top, spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color(red: 0.035, green: 0.048, blue: 0.075))
+                        V3LiveCALayerImageView(relay: previewRelay, channel: .bev25cm, pixelated: false)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .frame(width: 122, height: 122)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(bev.frontStaticMax >= 0.45 ? Color.red.opacity(0.75) : Color.cyan.opacity(0.35), lineWidth: 1)
+                    )
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            V3CounterTile(
+                                label: "前向最佳 Arc#\(bev.bestFwdArcIdx)",
+                                value: String(format: "%.2fm", bev.bestFwdClearM),
+                                tint: bev.bestFwdClearM >= 3.0 ? .cyan : (bev.bestFwdClearM >= 1.5 ? .yellow : .red)
+                            )
+                            V3CounterTile(
+                                label: "倒車 \(revDirLabel)",
+                                value: String(format: "%.2fm", bev.bestRevClearM),
+                                tint: .mint
+                            )
+                        }
+                        HStack(spacing: 6) {
+                            V3CounterTile(
+                                label: "左 / 右淨空",
+                                value: String(format: "%.1f / %.1fm", bev.leftClearM, bev.rightClearM),
+                                tint: .white
+                            )
+                            V3CounterTile(
+                                label: "正前靜態峰值",
+                                value: String(format: "%.0f%%", bev.frontStaticMax * 100.0),
+                                tint: bev.frontStaticMax >= 0.45 ? .red : .green
+                            )
+                        }
+                        HStack(spacing: 8) {
+                            Text("■靜態\(bev.staticCells)c")
+                                .foregroundColor(Color(red: 0.95, green: 0.30, blue: 0.30))
+                            Text("■動態\(bev.dynCells)c")
+                                .foregroundColor(.orange)
+                            Text("■道路\(bev.roadCells)c")
+                                .foregroundColor(.green)
+                            if bev.waterCells > 0 {
+                                Text("■水\(bev.waterCells)c")
+                                    .foregroundColor(.blue)
+                            }
+                        }
+                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
     }
 }

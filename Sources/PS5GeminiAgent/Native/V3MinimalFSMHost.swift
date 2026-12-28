@@ -67,6 +67,7 @@ public struct MinimalObs {
     public let traffic: V3TrafficSnapshot
     public let route: V3RouteSnapshot
     public let minimapGeo: V3MinimapGeoSnapshot
+    public let bev25cm: V3BEV25cmSnapshot
     public let vehicleFrameDepth: V3VehicleFrameDepthSnapshot
     public let audio: V3AudioSnapshot
     public let gpuFeatures: [String: Double]
@@ -134,6 +135,7 @@ public struct MinimalObs {
         traffic: V3TrafficSnapshot = .empty,
         route: V3RouteSnapshot = .empty,
         minimapGeo: V3MinimapGeoSnapshot = .empty,
+        bev25cm: V3BEV25cmSnapshot = .empty,
         vehicleFrameDepth: V3VehicleFrameDepthSnapshot = .empty,
         audio: V3AudioSnapshot = .empty,
         gpuFeatures: [String: Double] = [:],
@@ -225,6 +227,7 @@ public struct MinimalObs {
         self.traffic = traffic
         self.route = route
         self.minimapGeo = minimapGeo
+        self.bev25cm = bev25cm
         self.vehicleFrameDepth = vehicleFrameDepth
         self.audio = audio
         var cleanGpuFeats: [String: Double] = [:]
@@ -894,6 +897,7 @@ public final class V3MinimalFSMHost {
             "traffic": obs.traffic.toDictionary(),
             "route": obs.route.toDictionary(),
             "minimapGeo": obs.minimapGeo.toDictionary(),
+            "bev": obs.bev25cm.toDictionary(),
             "arrowDetected": obs.vehicleFrameDepth.arrowDetected,
             "arrowHeadingDeg": safeFinite(obs.vehicleFrameDepth.arrowHeadingDeg),
             "arrowConfidence": max(0.0, min(1.0, safeFinite(obs.vehicleFrameDepth.arrowConfidence))),

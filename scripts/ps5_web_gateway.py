@@ -1904,6 +1904,16 @@ async def api_v3_minimap_nav() -> Response:
     return await _cached_upstream_get("v3_minimap_nav", "/api/v3/minimap_nav", 0.060, "application/json", timeout=1.5, empty_204=False)
 
 
+@app.get("/api/v3/bev25cm")
+async def api_v3_bev25cm() -> Response:
+    return await _cached_upstream_get("v3_bev25cm", "/api/v3/bev25cm", 0.060, "application/json", timeout=1.5, empty_204=False)
+
+
+@app.get("/api/v3/bev25cm.png")
+async def api_v3_bev25cm_png() -> Response:
+    return await _cached_upstream_get("v3_bev25cm_png", "/api/v3/bev25cm.png", 0.080, "image/png", timeout=1.8, empty_204=False)
+
+
 @app.get("/api/v3/gpu/features")
 async def api_v3_gpu_features_get(eval: int = 1) -> Response:
     assert _client is not None

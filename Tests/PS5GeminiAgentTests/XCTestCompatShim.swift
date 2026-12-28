@@ -302,6 +302,24 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func v41_parseS0OutputSingleAxisPedal5DAndBundleDiscoveryPriority() throws {
         try runSkipping { try WorldModelV40Tests().testV41ParseS0OutputSingleAxisPedal5DAndBundleDiscoveryPriority() }
     }
+    @Test func bev25cm_zeroMotionWallPinDriftLock() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testZeroMotionWallPinDriftLock() }
+    }
+    @Test func bev25cm_catchAPalmCanopyAndVegRejection() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testCatchAPalmCanopyAboveHorizonAndVegRejection() }
+    }
+    @Test func bev25cm_catchBCenterNetGatedNightDynAndRoadClear() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testCatchBCenterNetGatedNightDynOccAndRoadClear() }
+    }
+    @Test func bev25cm_dwaForward7AndReverse3ArcSelection() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testDWAForward7AndReverse3ArcSelection() }
+    }
+    @Test func bev25cm_shadowTelemetryFSMObsAndRadarPNG() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testShadowTelemetryFSMObsSerializationAndRadarPNG() }
+    }
+    @Test func bev25cm_metalSpeedBenchmarkUnder0p5ms() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }
+    }
 }
 
 @_cdecl("ps5_run_all_tests")
@@ -343,6 +361,12 @@ public func ps5_run_all_tests() -> Int32 {
         ("WorldModelV40Tests.testVehicleFrameDepthProjectionAllAnglesAndFSMSerialization", { try WorldModelV40Tests().testVehicleFrameDepthProjectionAllAnglesAndFSMSerialization() }),
         ("WorldModelV40Tests.testV41PackNavCond8OrderZeroAtZeroAndSymmetry", { WorldModelV40Tests().testV41PackNavCond8OrderZeroAtZeroAndSymmetry() }),
         ("WorldModelV40Tests.testV41ParseS0OutputSingleAxisPedal5DAndBundleDiscoveryPriority", { try WorldModelV40Tests().testV41ParseS0OutputSingleAxisPedal5DAndBundleDiscoveryPriority() }),
+        ("V3MetalBEVOccupancyTests.testZeroMotionWallPinDriftLock", { try V3MetalBEVOccupancyTests().testZeroMotionWallPinDriftLock() }),
+        ("V3MetalBEVOccupancyTests.testCatchAPalmCanopyAboveHorizonAndVegRejection", { try V3MetalBEVOccupancyTests().testCatchAPalmCanopyAboveHorizonAndVegRejection() }),
+        ("V3MetalBEVOccupancyTests.testCatchBCenterNetGatedNightDynOccAndRoadClear", { try V3MetalBEVOccupancyTests().testCatchBCenterNetGatedNightDynOccAndRoadClear() }),
+        ("V3MetalBEVOccupancyTests.testDWAForward7AndReverse3ArcSelection", { try V3MetalBEVOccupancyTests().testDWAForward7AndReverse3ArcSelection() }),
+        ("V3MetalBEVOccupancyTests.testShadowTelemetryFSMObsSerializationAndRadarPNG", { try V3MetalBEVOccupancyTests().testShadowTelemetryFSMObsSerializationAndRadarPNG() }),
+        ("V3MetalBEVOccupancyTests.testMetalBEVSpeedBenchmarkUnder0p5ms", { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
     var passed = 0

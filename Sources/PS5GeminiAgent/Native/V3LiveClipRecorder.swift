@@ -112,6 +112,8 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let traffic: V3TrafficSnapshot
     public let route: V3RouteSnapshot
     public let minimapGeo: V3MinimapGeoSnapshot
+    // Step-2 Apple M4 Metal GPU 25cm Dual-Layer BEV Occupancy shadow telemetry (`bev25cm`)
+    public let bev25cm: V3BEV25cmSnapshot
     // Stage-5.6.5: Real-time acoustic event snapshot (`obs.audio`) logged into telemetry.jsonl
     public let audio: V3AudioSnapshot
     // Stage-5.6.1: Event-gated ROI-only CPU Vision OCR lines logged into telemetry.jsonl for live auditability
@@ -190,6 +192,7 @@ public struct V3ClipFrameTelemetry: Sendable {
         traffic: V3TrafficSnapshot = .empty,
         route: V3RouteSnapshot = .empty,
         minimapGeo: V3MinimapGeoSnapshot = .empty,
+        bev25cm: V3BEV25cmSnapshot = .empty,
         audio: V3AudioSnapshot = .empty,
         v3LiveOCRSample: [String] = [],
         modelVersion: String = "",
@@ -248,6 +251,7 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.traffic = traffic
         self.route = route
         self.minimapGeo = minimapGeo
+        self.bev25cm = bev25cm
         self.audio = audio
         self.v3LiveOCRSample = Array(v3LiveOCRSample.prefix(20))
         self.modelVersion = modelVersion
@@ -309,6 +313,7 @@ public struct V3ClipFrameTelemetry: Sendable {
             "traffic": traffic.toDictionary(),
             "route": route.toDictionary(),
             "minimapGeo": minimapGeo.toDictionary(),
+            "bev25cm": bev25cm.toDictionary(),
             "audio": audio.toDictionary(),
             "v3LiveOCRSample": Array(v3LiveOCRSample.prefix(20)),
             "modelVersion": modelVersion,

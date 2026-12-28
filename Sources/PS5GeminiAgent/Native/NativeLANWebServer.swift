@@ -842,11 +842,36 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 resp["traffic"] = out.s1.traffic.toDictionary()
                 resp["route"] = out.s1.route.toDictionary()
                 resp["minimapGeo"] = out.s1.minimapGeo.toDictionary()
+                resp["bev25cm"] = out.bev25cm.toDictionary()
                 resp["audio"] = model.audioEventAnalyzer.currentSnapshot().toDictionary()
                 resp["roadCenterX"] = (out.s1.roadCenterX * 1000.0).rounded() / 1000.0
                 resp["hasRoad"] = out.s1.hasRoad
                 let data = (try? JSONSerialization.data(withJSONObject: resp, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)
                 self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "GET" && (path == "/api/v3/bev25cm" || path == "/api/v3/bev25cm.png") {
+            self.model?.touchWebV3PreviewLease()
+            let wantPNG = (path == "/api/v3/bev25cm.png") || rawPath.lowercased().contains("format=png")
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let frame = model.worldModelV3.latestBEVGridFrame
+                if wantPNG {
+                    if let png = V3MetalBEVOccupancySensor.renderRadarPNGData(frame: frame, pixelSize: 240) {
+                        self.sendResponse(connection, status: "200 OK", contentType: "image/png", body: png)
+                    } else {
+                        self.sendResponse(connection, status: "500 Internal Server Error", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    }
+                } else {
+                    let obj = frame.toEndpointDictionary()
+                    let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                }
             }
             return
         }
@@ -898,6 +923,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["hasV4Heads"] = model.worldModelV3.wmHasV4Heads
                 payload["visExpectsPrevZJepa"] = model.worldModelV3.visExpectsPrevZJepa
                 payload["caps"] = model.worldModelV3.capabilities.toDictionary()
+                payload["bev25cm"] = out.bev25cm.toDictionary()
                 payload["rawNeuralRiskProb"] = safeFinite(out.s0.rawNeuralRiskProb)
                 payload["visionMs"] = safeFinite(out.s1.visionMs)
                 payload["wmMs"] = safeFinite(out.s0.wmMs)

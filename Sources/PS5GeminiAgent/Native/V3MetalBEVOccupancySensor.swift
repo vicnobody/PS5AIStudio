@@ -1,0 +1,1691 @@
+// V3MetalBEVOccupancySensor.swift — Step-2 Apple M4 Metal GPU 25cm Dual-Layer BEV Occupancy Grid
+// (`48x48 @ 0.25 m/cell`: `+8m..-4m` fwd x `+/-6m` lat; `2.0m x 4.5m` ego footprint).
+//
+// Exact parity with locked Step-2A reference (`eval_bev_25cm_occupancy.py` @ `efa6ad8`) + Red-Team #1764 catches:
+//   - Zero-motion wall-pin lock (`egoSpeed < 0.03 || flowMagMean < 0.0045` -> strict `0.0000m` drift!)
+//   - Asymmetric dual-layer temporal memory (`3.0s` static/water, `0.5s` dynamic vehicles, `1.5s` road)
+//   - Catch-A cure: `SEM_VEG` strictly `below_hor` ground-contact trunks (`z_ipm <= 12.5m`, zero `elev_st`),
+//     `elev_st` strictly `SEM_WALL && below_hor && h in [0.20, 1.60]m`
+//   - Catch-B cure: Dynamic Vehicle/Person layer gated strictly by CenterNet `sigmoid(det_hm_logits) >= 0.35`
+//     (zero CPU connected-components!) + Red-Team #1764 open-road `dyn_occ *= 0.35` clearing + `cy >= 0.56` SUV guard
+//   - 7 Forward + 3 Reverse DWA collision-checked trajectories (`occ_total >= 0.45`, full 2.0m ego sweep)
+//   - Strictly SHADOW / ADVISORY ONLY (ZERO control override of `v201` Pay 'n' Spray bay homing!)
+//   - Fused 6-pass single MTLCommandBuffer, O(1) atomic column baseline (0 serial column loops),
+//     zero per-frame Metal allocations, `autoreleasepool` hygiene, `< 0.5 ms` budget.
+
+import CoreGraphics
+import CoreML
+import Foundation
+import ImageIO
+import Metal
+import UniformTypeIdentifiers
+
+// MARK: - Shadow / Advisory Snapshot (`bev25cm` in `/api/v3/status`, `telemetry.jsonl`, `ctx.obs.bev`)
+
+public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
+    public let frontStaticMax: Double
+    public let leftClearM: Double
+    public let rightClearM: Double
+    public let bestFwdArcIdx: Int
+    public let bestFwdClearM: Double
+    public let bestRevDir: Int
+    public let bestRevClearM: Double
+    public let staticCells: Int
+    public let dynCells: Int
+    public let roadCells: Int
+    public let waterCells: Int
+    public let bevGpuMs: Double
+    public let wallPinZeroMotion: Bool
+    public let vHorPx: Double
+    public let kScale: Double
+    public let fwdArcClearM: [Double]
+    public let revArcClearM: [Double]
+
+    public init(
+        frontStaticMax: Double = 0.0,
+        leftClearM: Double = 5.5,
+        rightClearM: Double = 5.5,
+        bestFwdArcIdx: Int = 3,
+        bestFwdClearM: Double = 5.5,
+        bestRevDir: Int = 0,
+        bestRevClearM: Double = 1.75,
+        staticCells: Int = 0,
+        dynCells: Int = 0,
+        roadCells: Int = 0,
+        waterCells: Int = 0,
+        bevGpuMs: Double = 0.0,
+        wallPinZeroMotion: Bool = false,
+        vHorPx: Double = 144.0 * 0.41,
+        kScale: Double = 5.4,
+        fwdArcClearM: [Double] = [5.5, 5.5, 5.5, 5.5, 5.5, 5.5, 5.5],
+        revArcClearM: [Double] = [1.75, 1.75, 1.75]
+    ) {
+        self.frontStaticMax = frontStaticMax.isFinite ? max(0.0, min(1.0, frontStaticMax)) : 0.0
+        self.leftClearM = leftClearM.isFinite ? max(0.0, min(8.0, leftClearM)) : 0.0
+        self.rightClearM = rightClearM.isFinite ? max(0.0, min(8.0, rightClearM)) : 0.0
+        self.bestFwdArcIdx = max(0, min(6, bestFwdArcIdx))
+        self.bestFwdClearM = bestFwdClearM.isFinite ? max(0.0, min(8.0, bestFwdClearM)) : 0.0
+        self.bestRevDir = bestRevDir < 0 ? -1 : (bestRevDir > 0 ? 1 : 0)
+        self.bestRevClearM = bestRevClearM.isFinite ? max(0.0, min(4.0, bestRevClearM)) : 0.0
+        self.staticCells = max(0, staticCells)
+        self.dynCells = max(0, dynCells)
+        self.roadCells = max(0, roadCells)
+        self.waterCells = max(0, waterCells)
+        self.bevGpuMs = bevGpuMs.isFinite ? max(0.0, bevGpuMs) : 0.0
+        self.wallPinZeroMotion = wallPinZeroMotion
+        self.vHorPx = vHorPx.isFinite ? vHorPx : (144.0 * 0.41)
+        self.kScale = kScale.isFinite ? kScale : 5.4
+        self.fwdArcClearM = fwdArcClearM.count == 7 ? fwdArcClearM.map { $0.isFinite ? max(0.0, min(8.0, $0)) : 0.0 } : [5.5, 5.5, 5.5, 5.5, 5.5, 5.5, 5.5]
+        self.revArcClearM = revArcClearM.count == 3 ? revArcClearM.map { $0.isFinite ? max(0.0, min(4.0, $0)) : 0.0 } : [1.75, 1.75, 1.75]
+    }
+
+    public static let empty = V3BEV25cmSnapshot()
+
+    private static func r3(_ v: Double) -> Double {
+        v.isFinite ? (v * 1000.0).rounded() / 1000.0 : 0.0
+    }
+
+    private static func r2(_ v: Double) -> Double {
+        v.isFinite ? (v * 100.0).rounded() / 100.0 : 0.0
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "frontStaticMax": Self.r3(frontStaticMax),
+            "leftClearM": Self.r2(leftClearM),
+            "rightClearM": Self.r2(rightClearM),
+            "bestFwdArcIdx": bestFwdArcIdx,
+            "bestFwdClearM": Self.r2(bestFwdClearM),
+            "bestRevDir": bestRevDir,
+            "bestRevClearM": Self.r2(bestRevClearM),
+            "staticCells": staticCells,
+            "dynCells": dynCells,
+            "roadCells": roadCells,
+            "waterCells": waterCells,
+            "bevGpuMs": Self.r3(bevGpuMs),
+            "wallPinZeroMotion": wallPinZeroMotion,
+            "vHorPx": Self.r2(vHorPx),
+            "kScale": Self.r2(kScale),
+            "fwdArcClearM": fwdArcClearM.map { Self.r2($0) },
+            "revArcClearM": revArcClearM.map { Self.r2($0) }
+        ]
+    }
+}
+
+/// Compact immutable 48x48 grid + snapshot for `/api/v3/bev25cm`, `/api/v3/bev25cm.png`, and Dashboard Mini-Radar.
+/// Compact cell encoding per byte (`2,304` bytes total):
+///   `0`: unknown/empty
+///   `1..49`: road free-space intensity `(val * 48)`
+///   `50..99`: static wall/trunk occupancy (`50 + val * 48`)
+///   `100..149`: dynamic vehicle/person occupancy (`100 + val * 48`)
+///   `150..199`: water hazard occupancy (`150 + val * 48`)
+public struct V3BEV25cmGridFrame: Sendable {
+    public let snapshot: V3BEV25cmSnapshot
+    public let compactCells48x48: [UInt8]
+    public let timestampSec: Double
+
+    public init(snapshot: V3BEV25cmSnapshot = .empty, compactCells48x48: [UInt8] = Array(repeating: 0, count: 48 * 48), timestampSec: Double = 0.0) {
+        self.snapshot = snapshot
+        self.compactCells48x48 = compactCells48x48.count == 48 * 48 ? compactCells48x48 : Array(repeating: 0, count: 48 * 48)
+        self.timestampSec = timestampSec
+    }
+
+    public static let empty = V3BEV25cmGridFrame()
+
+    public func base64Grid() -> String {
+        Data(compactCells48x48).base64EncodedString()
+    }
+
+    public func toEndpointDictionary() -> [String: Any] {
+        [
+            "ok": true,
+            "gridN": V3MetalBEVOccupancySensor.gridN,
+            "cellM": V3MetalBEVOccupancySensor.cellM,
+            "fwdMaxM": V3MetalBEVOccupancySensor.fwdMaxM,
+            "fwdMinM": V3MetalBEVOccupancySensor.fwdMinM,
+            "latHalfM": V3MetalBEVOccupancySensor.latHalfM,
+            "egoW": V3MetalBEVOccupancySensor.egoWM,
+            "egoL": V3MetalBEVOccupancySensor.egoLM,
+            "encoding": "u8_layer50: 0=empty,1..49=road,50..99=static,100..149=dyn,150..199=water",
+            "timestampSec": timestampSec,
+            "bev25cm": snapshot.toDictionary(),
+            "grid48x48Base64": base64Grid()
+        ]
+    }
+}
+
+// MARK: - Apple M4 Metal Compute 25cm Dual-Layer BEV Occupancy Sensor (Fused 6-Pass Zero-Loop GPU Pipeline)
+
+public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
+    public static let gridN: Int = 48
+    public static let gridCells: Int = 48 * 48 // 2,304
+    public static let cellM: Double = 0.25
+    public static let fwdMaxM: Double = 8.0
+    public static let fwdMinM: Double = -4.0
+    public static let latHalfM: Double = 6.0
+    public static let egoWM: Double = 2.0
+    public static let egoLM: Double = 4.5
+    public static let semH: Int = 144
+    public static let semW: Int = 256
+    public static let detH: Int = 36
+    public static let detW: Int = 64
+    public static let maxDynBoxes: Int = 24
+
+    // Exact locked Step-2A camera & temporal constants (`efa6ad8`)
+    public static let hfovDeg: Double = 68.0
+    public static let fxPx: Float = Float((256.0 * 0.5) / tan(68.0 * Double.pi / 360.0)) // 189.7678
+    public static let fyPx: Float = fxPx
+    public static let cxPx: Float = 127.5
+    public static let camHeightM: Float = 2.15
+    public static let camBehindEgoM: Float = 4.50
+    public static let tauStaticSec: Double = 3.0
+    public static let tauDynamicSec: Double = 0.5
+    public static let tauRoadSec: Double = 1.5
+    public static let flowYawRadSScale: Double = 1.25
+    public static let detConfThresh: Float = 0.35
+    public static let detLogitThresh: Float = logf(0.35 / 0.65) // -0.6190392
+
+    private struct BEVUniforms {
+        var depStrideH: UInt32
+        var depStrideW: UInt32
+        var depIsFP16: UInt32
+        var semStrideC: UInt32
+        var semStrideH: UInt32
+        var semStrideW: UInt32
+        var semIsFP16: UInt32
+        var hmStrideC: UInt32
+        var hmStrideH: UInt32
+        var hmStrideW: UInt32
+        var hmIsFP16: UInt32
+        var whStrideC: UInt32
+        var whStrideH: UInt32
+        var whStrideW: UInt32
+        var whIsFP16: UInt32
+        var hasDet: UInt32
+        var dsM: Float
+        var dpsiRad: Float
+        var decStatic: Float
+        var decDyn: Float
+        var decRoad: Float
+        var pitchNorm: Float
+        var gpsTarget: Float
+        var isStationary: UInt32
+    }
+
+    private struct BEVState {
+        var vHor: Float
+        var kScale: Float
+        var egoU0: Float
+        var egoU1: Float
+        var egoV0: Float
+        var hasEgoBox: UInt32
+        var dynBoxCount: UInt32
+        var pad0: UInt32
+    }
+
+    private struct BEVDynBox {
+        var ci: UInt32
+        var cx: Float
+        var cy: Float
+        var bw: Float
+        var bh: Float
+        var prob: Float
+    }
+
+    private struct BEVDWAOutput {
+        var clearM: (Float, Float, Float, Float, Float, Float, Float, Float, Float, Float)
+        var score: (Float, Float, Float, Float, Float, Float, Float, Float, Float, Float)
+        var blocked: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)
+    }
+
+    private let lock = NSLock()
+    private let device: MTLDevice?
+    private let commandQueue: MTLCommandQueue?
+
+    // Fused 6-pass Metal compute pipeline
+    private let psoWarpDecay: MTLComputePipelineState?
+    private let psoCenterNet: MTLComputePipelineState?
+    private let psoSemProjectAll: MTLComputePipelineState?
+    private let psoColsDynAndState: MTLComputePipelineState?
+    private let psoFuseStats: MTLComputePipelineState?
+    private let psoDWAArcs: MTLComputePipelineState?
+
+    // Preallocated shared unified-memory buffers (0 per-frame allocations)
+    private var depStageBuf: MTLBuffer?
+    private var semStageBuf: MTLBuffer?
+    private var hmStageBuf: MTLBuffer?
+    private var whStageBuf: MTLBuffer?
+
+    private let semClsBuf: MTLBuffer?     // 144*256 * uint8 (36 KB)
+    private let histBuf: MTLBuffer?       // 144(road) + 144(sky) + 64(kscale) + 256(colLowestStatic) = 608 uint32
+    private let stateBuf: MTLBuffer?      // BEVState
+    private let dynBoxBuf: MTLBuffer?     // 24 * BEVDynBox
+
+    // Ping-pong 48x48 dual-layer grids (A/B)
+    private let staticGridBuf: [MTLBuffer?]
+    private let waterGridBuf: [MTLBuffer?]
+    private let dynGridBuf: [MTLBuffer?]
+    private let roadGridBuf: [MTLBuffer?]
+    private var pingIndex: Int = 0
+
+    // Instantaneous fixed-point 0..10000 atomic accumulation grids (48x48 each)
+    private let instStaticU: MTLBuffer?
+    private let instWaterU: MTLBuffer?
+    private let instDynU: MTLBuffer?
+    private let instRoadU: MTLBuffer?
+
+    // Outputs
+    private let compactGridBuf: MTLBuffer? // 2304 * uint8
+    private let statsU: MTLBuffer?         // [0]=static, [1]=dyn, [2]=road, [3]=water, [4]=frontStaticMaxU, [5]=dynBoxCnt, [6]=egoFound
+    private let dwaOutBuf: MTLBuffer?      // BEVDWAOutput
+
+    // Temporal kinematic state
+    private var prevVMps: Double = 0.0
+    private var revHoldSec: Double = 0.0
+    public private(set) var cumulativeWallPinDriftM: Double = 0.0
+    public private(set) var wallPinFrameCount: Int = 0
+    public private(set) var lastKernelGpuMs: Double = 0.0
+    private var latestFrame: V3BEV25cmGridFrame = .empty
+
+    public let isMetalActive: Bool
+    public let metalInitError: String?
+
+    private static let mslSource: String = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    constant uint GRID_N = 48u;
+    constant float CELL_M = 0.25f;
+    constant float FWD_MAX_M = 8.0f;
+    constant float FWD_MIN_M = -4.0f;
+    constant float LAT_HALF_M = 6.0f;
+    constant float EGO_HALF_W_M = 1.0f;
+    constant float EGO_HALF_L_M = 2.25f;
+
+    constant uint SEM_H = 144u;
+    constant uint SEM_W = 256u;
+    constant uint DET_H = 36u;
+    constant uint DET_W = 64u;
+    constant uint MAX_DYN_BOXES = 24u;
+
+    constant float FX_PX = 189.76782f;
+    constant float FY_PX = 189.76782f;
+    constant float CX_PX = 127.5f;
+    constant float CAM_HEIGHT_M = 2.15f;
+    constant float CAM_BEHIND_EGO_M = 4.50f;
+    constant float BELOW_HOR_MIN_RAD = 0.034906585f; // 2.0 deg
+    constant float DET_LOGIT_THRESH = -0.6190392f;   // sigmoid = 0.35
+
+    constant uint SEM_SKY = 1u;
+    constant uint SEM_ROAD = 2u;
+    constant uint SEM_VEHICLE = 3u;
+    constant uint SEM_WALL = 4u;
+    constant uint SEM_VEG = 5u;
+    constant uint SEM_WATER = 6u;
+    constant uint SEM_PERSON = 7u;
+
+    // histBuf layout (608 uints total):
+    //   [0..143]   roadRowHist
+    //   [144..287] skyRowHist
+    //   [288..351] kScaleHist
+    //   [352..607] colLowestStaticRow (packed: (v << 16) | (pQuant13 << 3) | cls)
+    constant uint HIST_SKY_OFF = 144u;
+    constant uint HIST_KSCALE_OFF = 288u;
+    constant uint HIST_COL_BASE_OFF = 352u;
+
+    struct BEVUniforms {
+        uint depStrideH;
+        uint depStrideW;
+        uint depIsFP16;
+        uint semStrideC;
+        uint semStrideH;
+        uint semStrideW;
+        uint semIsFP16;
+        uint hmStrideC;
+        uint hmStrideH;
+        uint hmStrideW;
+        uint hmIsFP16;
+        uint whStrideC;
+        uint whStrideH;
+        uint whStrideW;
+        uint whIsFP16;
+        uint hasDet;
+        float dsM;
+        float dpsiRad;
+        float decStatic;
+        float decDyn;
+        float decRoad;
+        float pitchNorm;
+        float gpsTarget;
+        uint isStationary;
+    };
+
+    struct BEVState {
+        float vHor;
+        float kScale;
+        float egoU0;
+        float egoU1;
+        float egoV0;
+        uint hasEgoBox;
+        uint dynBoxCount;
+        uint pad0;
+    };
+
+    struct BEVDynBox {
+        uint ci;
+        float cx;
+        float cy;
+        float bw;
+        float bh;
+        float prob;
+    };
+
+    struct BEVDWAOutput {
+        float clearM[10];
+        float score[10];
+        uint blocked[10];
+    };
+
+    inline float readScalar(const device void* buf, uint idx, uint isFP16) {
+        if (isFP16 != 0u) {
+            return float((reinterpret_cast<const device half*>(buf))[idx]);
+        }
+        return (reinterpret_cast<const device float*>(buf))[idx];
+    }
+
+    inline bool isStaticExclBase(float u, float v) {
+        bool minimap = (u < 65.28f) && (v >= 92.16f);
+        bool egoA = (u >= 87.04f) && (u <= 168.96f) && (v >= 87.12f);
+        bool egoB = (u >= 76.80f) && (u <= 179.20f) && (v >= 104.40f);
+        return minimap || egoA || egoB;
+    }
+
+    inline bool isAnalyticExcl(float u, float v, const device BEVState& st) {
+        if (isStaticExclBase(u, v)) return true;
+        if (st.hasEgoBox != 0u) {
+            if (u >= st.egoU0 && u <= st.egoU1 && v >= st.egoV0) return true;
+        }
+        return false;
+    }
+
+    inline void atomicMaxScaled(device atomic_uint* grid, int r, int c, float val) {
+        if (r < 0 || r >= int(GRID_N) || c < 0 || c >= int(GRID_N)) return;
+        uint v = uint(clamp(val, 0.0f, 1.0f) * 10000.0f);
+        if (v == 0u) return;
+        atomic_fetch_max_explicit(&grid[uint(r) * GRID_N + uint(c)], v, memory_order_relaxed);
+    }
+
+    inline float sampleBilinearGrid(const device float* grid, float gx, float gy) {
+        if (gx < -0.5f || gy < -0.5f || gx > float(GRID_N) - 0.5f || gy > float(GRID_N) - 0.5f) {
+            return 0.0f;
+        }
+        int x0 = int(floor(gx));
+        int y0 = int(floor(gy));
+        float fx = gx - float(x0);
+        float fy = gy - float(y0);
+        auto at = [&](int y, int x) -> float {
+            if (x < 0 || x >= int(GRID_N) || y < 0 || y >= int(GRID_N)) return 0.0f;
+            return grid[uint(y) * GRID_N + uint(x)];
+        };
+        float v00 = at(y0, x0);
+        float v10 = at(y0, x0 + 1);
+        float v01 = at(y0 + 1, x0);
+        float v11 = at(y0 + 1, x0 + 1);
+        return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+    }
+
+    // Pass 1: Rigid-body ego-motion warp + asymmetric decay + clear inst buffers & histograms (48x48)
+    kernel void bev_warp_decay(
+        const device float* prevStatic [[buffer(0)]],
+        const device float* prevWater [[buffer(1)]],
+        const device float* prevDyn [[buffer(2)]],
+        const device float* prevRoad [[buffer(3)]],
+        device float* curStatic [[buffer(4)]],
+        device float* curWater [[buffer(5)]],
+        device float* curDyn [[buffer(6)]],
+        device float* curRoad [[buffer(7)]],
+        device uint* instStatic [[buffer(8)]],
+        device uint* instWater [[buffer(9)]],
+        device uint* instDyn [[buffer(10)]],
+        device uint* instRoad [[buffer(11)]],
+        device uint* histBuf [[buffer(12)]],
+        device uint* statsOut [[buffer(13)]],
+        device BEVState* st [[buffer(14)]],
+        constant BEVUniforms& u [[buffer(15)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= GRID_N || gid.y >= GRID_N) return;
+        uint idx = gid.y * GRID_N + gid.x;
+        instStatic[idx] = 0u;
+        instWater[idx] = 0u;
+        instDyn[idx] = 0u;
+        instRoad[idx] = 0u;
+        if (idx < 608u) histBuf[idx] = 0u;
+        if (idx < 8u) statsOut[idx] = 0u;
+        if (idx == 0u) {
+            st->hasEgoBox = 0u;
+            st->dynBoxCount = 0u;
+        }
+
+        if (fabs(u.dsM) < 1e-6f && fabs(u.dpsiRad) < 1e-6f) {
+            curStatic[idx] = prevStatic[idx] * u.decStatic;
+            curWater[idx] = prevWater[idx] * u.decStatic;
+            curDyn[idx] = prevDyn[idx] * u.decDyn;
+            curRoad[idx] = prevRoad[idx] * u.decRoad;
+            return;
+        }
+
+        float xNew = -LAT_HALF_M + (float(gid.x) + 0.5f) * CELL_M;
+        float yNew = FWD_MAX_M - (float(gid.y) + 0.5f) * CELL_M;
+        float c = cos(u.dpsiRad);
+        float s = sin(u.dpsiRad);
+        float xOld = xNew * c + yNew * s;
+        float yOld = -xNew * s + yNew * c + u.dsM;
+        float mapX = (xOld + LAT_HALF_M) / CELL_M - 0.5f;
+        float mapY = (FWD_MAX_M - yOld) / CELL_M - 0.5f;
+
+        curStatic[idx] = sampleBilinearGrid(prevStatic, mapX, mapY) * u.decStatic;
+        curWater[idx] = sampleBilinearGrid(prevWater, mapX, mapY) * u.decStatic;
+        curDyn[idx] = sampleBilinearGrid(prevDyn, mapX, mapY) * u.decDyn;
+        curRoad[idx] = sampleBilinearGrid(prevRoad, mapX, mapY) * u.decRoad;
+    }
+
+    // Pass 2: CenterNet 3x3 local-max NMS on det_hm_logits[0..1, 36, 64] (Catch-B + cy>=0.56 SUV ego guard!)
+    kernel void bev_centernet_nms(
+        const device void* hmBuf [[buffer(0)]],
+        const device void* whBuf [[buffer(1)]],
+        device BEVState* st [[buffer(2)]],
+        device BEVDynBox* outBoxes [[buffer(3)]],
+        device atomic_uint* boxCounter [[buffer(4)]], // [0]=dynCount, [1]=egoFound
+        constant BEVUniforms& u [[buffer(5)]],
+        uint3 gid [[thread_position_in_grid]]
+    ) {
+        if (u.hasDet == 0u) return;
+        uint gx = gid.x;
+        uint gy = gid.y;
+        uint ci = gid.z; // 0=vehicle, 1=person
+        if (gx >= DET_W || gy >= DET_H || ci >= 2u) return;
+
+        uint baseIdx = ci * u.hmStrideC + gy * u.hmStrideH + gx * u.hmStrideW;
+        float val = readScalar(hmBuf, baseIdx, u.hmIsFP16);
+        if (val < DET_LOGIT_THRESH) return;
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            int ny = clamp(int(gy) + dy, 0, int(DET_H) - 1);
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = clamp(int(gx) + dx, 0, int(DET_W) - 1);
+                float nb = readScalar(hmBuf, ci * u.hmStrideC + uint(ny) * u.hmStrideH + uint(nx) * u.hmStrideW, u.hmIsFP16);
+                if (nb > val) return;
+                if (nb == val && (ny < int(gy) || (ny == int(gy) && nx < int(gx)))) return;
+            }
+        }
+
+        float prob = 1.0f / (1.0f + exp(-clamp(val, -20.0f, 20.0f)));
+        if (prob < 0.35f) return;
+
+        float cx = (float(gx) + 0.5f) / float(DET_W);
+        float cy = (float(gy) + 0.5f) / float(DET_H);
+        if (cx < 0.255f && cy > 0.64f) return;
+
+        float bw = clamp(readScalar(whBuf, 0u * u.whStrideC + gy * u.whStrideH + gx * u.whStrideW, u.whIsFP16), 0.02f, 0.95f);
+        float bh = clamp(readScalar(whBuf, 1u * u.whStrideC + gy * u.whStrideH + gx * u.whStrideW, u.whIsFP16), 0.02f, 0.95f);
+
+        // Matches WorldModelV3Pipeline.isChaseCamEgoVehicleBox + Red-Team #1764 cy>=0.56 SUV roof guard
+        if (ci == 0u && cx >= 0.34f && cx <= 0.66f && cy >= 0.56f && (bw * bh) >= 0.075f) {
+            uint prev = atomic_exchange_explicit(&boxCounter[1], 1u, memory_order_relaxed);
+            if (prev == 0u) {
+                st->egoU0 = max(float(SEM_W) * 0.30f, (cx - 0.52f * bw) * float(SEM_W));
+                st->egoU1 = min(float(SEM_W) * 0.70f, (cx + 0.52f * bw) * float(SEM_W));
+                st->egoV0 = max(float(SEM_H) * 0.54f, (cy - 0.52f * bh) * float(SEM_H));
+                st->hasEgoBox = 1u;
+            }
+            return;
+        }
+
+        uint slot = atomic_fetch_add_explicit(&boxCounter[0], 1u, memory_order_relaxed);
+        if (slot < MAX_DYN_BOXES) {
+            outBoxes[slot] = BEVDynBox{ ci, cx, cy, bw, bh, prob };
+        }
+    }
+
+    // Pass 3 (FUSED SINGLE 256x144 PASS!):
+    //   1. Argmax sem_logits ONCE (skip exp() on Sky/Other/Excluded!)
+    //   2. Populate horizon/kScale histograms
+    //   3. Project Road, Water, and Catch-A Elev Wall directly into inst grids
+    //   4. Atomically track lowest below_hor static (Wall/Veg) row per column -> O(1) column baseline in Pass 4!
+    kernel void bev_sem_project_all(
+        const device void* depBuf [[buffer(0)]],
+        const device void* semBuf [[buffer(1)]],
+        device uchar* outSemCls [[buffer(2)]],
+        device atomic_uint* histBuf [[buffer(3)]],
+        const device BEVState& st [[buffer(4)]],
+        device atomic_uint* instStatic [[buffer(5)]],
+        device atomic_uint* instWater [[buffer(6)]],
+        device atomic_uint* instRoad [[buffer(7)]],
+        constant BEVUniforms& u [[buffer(8)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= SEM_W || gid.y >= SEM_H) return;
+        uint px = gid.y * SEM_W + gid.x;
+        float fu = float(gid.x);
+        float fv = float(gid.y);
+
+        if (isAnalyticExcl(fu, fv, st)) {
+            outSemCls[px] = 0u;
+            return;
+        }
+
+        float logits[8];
+        float maxL = -1e9f;
+        uint bestCls = 0u;
+        for (uint c = 0u; c < 8u; ++c) {
+            uint sIdx = c * u.semStrideC + gid.y * u.semStrideH + gid.x * u.semStrideW;
+            float lv = readScalar(semBuf, sIdx, u.semIsFP16);
+            logits[c] = lv;
+            if (lv > maxL) {
+                maxL = lv;
+                bestCls = c;
+            }
+        }
+        outSemCls[px] = uchar(bestCls);
+
+        if (bestCls == SEM_SKY) {
+            atomic_fetch_add_explicit(&histBuf[HIST_SKY_OFF + gid.y], 1u, memory_order_relaxed);
+            return;
+        }
+        if (bestCls == 0u) return;
+
+        float thetaY = atan((fv - st.vHor) / FY_PX);
+        if (bestCls == SEM_ROAD) {
+            atomic_fetch_add_explicit(&histBuf[gid.y], 1u, memory_order_relaxed);
+        }
+        if (thetaY <= BELOW_HOR_MIN_RAD) return;
+
+        // Single-cycle Apple M4 SFU exp2 softmax ONLY for projecting classes below horizon!
+        float sumE = 0.0f;
+        for (uint c = 0u; c < 8u; ++c) {
+            sumE += exp2((logits[c] - maxL) * 1.44269504f);
+        }
+        float prob = clamp(1.0f / max(sumE, 1e-6f), 0.0f, 1.0f);
+        float tanTheta = tan(thetaY);
+        float zIpm = CAM_HEIGHT_M / tanTheta;
+
+        if (bestCls == SEM_ROAD) {
+            if (zIpm >= 5.0f && zIpm <= 18.0f) {
+                float d = readScalar(depBuf, gid.y * u.depStrideH + gid.x * u.depStrideW, u.depIsFP16);
+                if (d > 0.08f) {
+                    float kObs = zIpm * d;
+                    if (kObs >= 2.0f && kObs <= 18.0f) {
+                        uint bin = min(63u, uint(((kObs - 2.0f) / 16.0f) * 64.0f));
+                        atomic_fetch_add_explicit(&histBuf[HIST_KSCALE_OFF + bin], 1u, memory_order_relaxed);
+                    }
+                }
+            }
+            if (zIpm >= 2.5f && zIpm <= (CAM_BEHIND_EGO_M + FWD_MAX_M + 1.0f)) {
+                float fwd = zIpm - CAM_BEHIND_EGO_M;
+                float lat = ((fu - CX_PX) / FX_PX) * zIpm;
+                if (fwd >= FWD_MIN_M && fwd < FWD_MAX_M && lat >= -LAT_HALF_M && lat < LAT_HALF_M) {
+                    int r = int((FWD_MAX_M - fwd) / CELL_M);
+                    int c = int((lat + LAT_HALF_M) / CELL_M);
+                    atomicMaxScaled(instRoad, r, c, prob);
+                }
+            }
+        } else if (bestCls == SEM_WATER) {
+            if (zIpm >= 2.5f && zIpm <= (CAM_BEHIND_EGO_M + FWD_MAX_M)) {
+                float fwd = zIpm - CAM_BEHIND_EGO_M;
+                float lat = ((fu - CX_PX) / FX_PX) * zIpm;
+                if (fwd >= FWD_MIN_M && fwd < FWD_MAX_M && lat >= -LAT_HALF_M && lat < LAT_HALF_M) {
+                    int r = int((FWD_MAX_M - fwd) / CELL_M);
+                    int c = int((lat + LAT_HALF_M) / CELL_M);
+                    atomicMaxScaled(instWater, r, c, prob);
+                }
+            }
+        } else if (bestCls == SEM_WALL || bestCls == SEM_VEG) {
+            // O(1) per-column lowest ground-contact tracker (highest v wins via bits 16..23!)
+            uint pQuant = uint(prob * 8191.0f);
+            uint packed = (gid.y << 16u) | (pQuant << 3u) | bestCls;
+            atomic_fetch_max_explicit(&histBuf[HIST_COL_BASE_OFF + gid.x], packed, memory_order_relaxed);
+
+            // Catch-A strict elev_st: SEM_WALL ONLY, below_hor, prob>=0.60, depth>0.28, depth_excess>0.12, h in [0.20, 1.60]m!
+            if (bestCls == SEM_WALL && prob >= 0.60f) {
+                float d = readScalar(depBuf, gid.y * u.depStrideH + gid.x * u.depStrideW, u.depIsFP16);
+                if (d > 0.28f) {
+                    float dGround = clamp(st.kScale / max(zIpm, 1.5f), 0.0f, 1.0f);
+                    if ((d - dGround) > 0.12f) {
+                        float zMono = st.kScale / max(d, 0.06f);
+                        float hAbove = CAM_HEIGHT_M - zMono * tanTheta;
+                        if (hAbove >= 0.20f && hAbove <= 1.60f && zMono >= 3.0f && zMono <= (CAM_BEHIND_EGO_M + FWD_MAX_M)) {
+                            float fwd = zMono - CAM_BEHIND_EGO_M;
+                            float lat = ((fu - CX_PX) / FX_PX) * zMono;
+                            if (fwd >= FWD_MIN_M && fwd < FWD_MAX_M && lat >= -LAT_HALF_M && lat < LAT_HALF_M) {
+                                int r = int((FWD_MAX_M - fwd) / CELL_M);
+                                int c = int((lat + LAT_HALF_M) / CELL_M);
+                                atomicMaxScaled(instStatic, r, c, 0.78f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 4 (FUSED 281-THREAD 1D DISPATCH):
+    //   tid 0..255   -> O(1) ground-contact static column projection (ZERO 85-row loop!)
+    //   tid 256..279 -> Project CenterNet Dynamic Vehicle/Person boxes (<= 24 boxes)
+    //   tid 280      -> Update vHor & kScale EMA for next frame
+    kernel void bev_cols_dyn_and_state(
+        const device void* depBuf [[buffer(0)]],
+        const device uchar* semCls [[buffer(1)]],
+        const device uint* histBuf [[buffer(2)]],
+        device BEVState* st [[buffer(3)]],
+        const device BEVDynBox* boxes [[buffer(4)]],
+        const device uint* statsIn [[buffer(5)]],
+        device atomic_uint* instStatic [[buffer(6)]],
+        device atomic_uint* instDyn [[buffer(7)]],
+        constant BEVUniforms& u [[buffer(8)]],
+        uint tid [[thread_position_in_grid]]
+    ) {
+        if (tid < SEM_W) {
+            uint packed = histBuf[HIST_COL_BASE_OFF + tid];
+            if (packed == 0u) return;
+            int vBase = int(packed >> 16u);
+            uint baseCls = packed & 7u;
+            float baseProb = float((packed >> 3u) & 0x1FFFu) / 8191.0f;
+            float fu = float(tid);
+
+            if (vBase + 2 < int(SEM_H)) {
+                int checkV = min(int(SEM_H) - 1, vBase + 2);
+                if (isAnalyticExcl(fu, float(checkV), *st) && vBase < int(float(SEM_H) * 0.56f)) {
+                    return;
+                }
+            }
+
+            float thetaY = atan((float(vBase) - st->vHor) / FY_PX);
+            if (thetaY <= BELOW_HOR_MIN_RAD) return;
+            float zC = CAM_HEIGHT_M / tan(thetaY);
+
+            if (baseCls == SEM_VEG) {
+                // Catch-A strict trunk-only rule: pure z_ipm <= 12.5m ONLY (zero z_dep pull-in!)
+                if (zC > (CAM_BEHIND_EGO_M + FWD_MAX_M)) return;
+            } else {
+                float dBase = readScalar(depBuf, uint(vBase) * u.depStrideH + tid * u.depStrideW, u.depIsFP16);
+                if (zC <= 14.0f && dBase > 0.25f) {
+                    float dGround = clamp(st->kScale / max(zC, 1.5f), 0.0f, 1.0f);
+                    float zDep = st->kScale / dBase;
+                    if (zDep < zC && (dBase - dGround) > 0.12f) {
+                        zC = 0.65f * zC + 0.35f * max(zDep, zC * 0.72f);
+                    }
+                }
+            }
+
+            float fwd = zC - CAM_BEHIND_EGO_M;
+            float lat = ((fu - CX_PX) / FX_PX) * zC;
+            if (fwd >= FWD_MIN_M && fwd < FWD_MAX_M && lat >= -LAT_HALF_M && lat < LAT_HALF_M) {
+                int r = int((FWD_MAX_M - fwd) / CELL_M);
+                int c = int((lat + LAT_HALF_M) / CELL_M);
+                atomicMaxScaled(instStatic, r, c, baseProb);
+            }
+            return;
+        }
+
+        if (tid < SEM_W + MAX_DYN_BOXES) {
+            uint bIdx = tid - SEM_W;
+            uint boxCnt = min(statsIn[5], MAX_DYN_BOXES);
+            if (bIdx >= boxCnt) return;
+            BEVDynBox b = boxes[bIdx];
+            int u0 = clamp(int(round((b.cx - 0.5f * b.bw) * float(SEM_W))), 0, int(SEM_W) - 1);
+            int u1 = clamp(int(round((b.cx + 0.5f * b.bw) * float(SEM_W))), 0, int(SEM_W) - 1);
+            int v0 = clamp(int(round((b.cy - 0.5f * b.bh) * float(SEM_H))), 0, int(SEM_H) - 1);
+            int v1 = clamp(int(round((b.cy + 0.5f * b.bh) * float(SEM_H))), 0, int(SEM_H) - 1);
+            if (u1 <= u0 || v1 <= v0) return;
+
+            uint targetSem = (b.ci == 1u) ? SEM_PERSON : SEM_VEHICLE;
+            uint validN = 0u;
+            uint matchN = 0u;
+            int stepU = (u1 - u0 > 48) ? 2 : 1;
+            int stepV = (v1 - v0 > 36) ? 2 : 1;
+            int vBotMatch = v0;
+            int uLMatch = u1;
+            int uRMatch = u0;
+            for (int v = v0; v <= v1; v += stepV) {
+                for (int uu = u0; uu <= u1; uu += stepU) {
+                    if (isAnalyticExcl(float(uu), float(v), *st)) continue;
+                    validN += 1u;
+                    uint cls = uint(semCls[uint(v) * SEM_W + uint(uu)]);
+                    if (cls == targetSem) {
+                        matchN += 1u;
+                        if (v > vBotMatch) vBotMatch = v;
+                        if (uu < uLMatch) uLMatch = uu;
+                        if (uu > uRMatch) uRMatch = uu;
+                    }
+                }
+            }
+            if (validN == 0u) return;
+            float semFrac = float(matchN) / float(validN);
+            if (semFrac < 0.10f && b.prob < 0.55f) return;
+
+            int vBot;
+            int uL;
+            int uR;
+            int boxBotFallback = min(int(SEM_H) - 1, int(round((b.cy + 0.46f * b.bh) * float(SEM_H))));
+            if (matchN >= 6u) {
+                int spanU = max(1, uRMatch - uLMatch);
+                int spanV = max(1, vBotMatch - v0);
+                int vBotSem = min(int(SEM_H) - 1, vBotMatch - int(0.06f * float(spanV)));
+                vBot = isAnalyticExcl(float((uLMatch + uRMatch) / 2), float(boxBotFallback), *st)
+                    ? max(vBotSem, boxBotFallback)
+                    : vBotSem;
+                uL = uLMatch + int(0.10f * float(spanU));
+                uR = uRMatch - int(0.10f * float(spanU));
+                if (uR < uL) { uL = uLMatch; uR = uRMatch; }
+            } else {
+                vBot = boxBotFallback;
+                uL = u0;
+                uR = u1;
+            }
+
+            float thetaY = atan((float(vBot) - st->vHor) / FY_PX);
+            if (thetaY <= BELOW_HOR_MIN_RAD) return;
+            float zBot = CAM_HEIGHT_M / tan(thetaY);
+            if (zBot < 2.2f || zBot > (CAM_BEHIND_EGO_M + FWD_MAX_M + 1.0f)) return;
+
+            float fwdBot = zBot - CAM_BEHIND_EGO_M;
+            float latL = ((float(uL) - CX_PX) / FX_PX) * zBot;
+            float latR = ((float(uR) - CX_PX) / FX_PX) * zBot;
+            float maxW = (b.ci == 1u) ? 0.9f : 3.0f;
+            if (fabs(latR - latL) > maxW) {
+                float midLat = 0.5f * (latL + latR);
+                latL = midLat - 0.5f * maxW;
+                latR = midLat + 0.5f * maxW;
+            }
+            float objDepthM = (b.ci == 1u) ? 0.65f : 2.4f;
+            float fwdTop = fwdBot + objDepthM;
+            if (fwdTop < FWD_MIN_M || fwdBot >= FWD_MAX_M) return;
+
+            int r0 = clamp(int((FWD_MAX_M - fwdTop) / CELL_M), 0, int(GRID_N) - 1);
+            int r1 = clamp(int((FWD_MAX_M - fwdBot) / CELL_M), 0, int(GRID_N) - 1);
+            int c0 = clamp(int((min(latL, latR) + LAT_HALF_M) / CELL_M), 0, int(GRID_N) - 1);
+            int c1 = clamp(int((max(latL, latR) + LAT_HALF_M) / CELL_M), 0, int(GRID_N) - 1);
+            float valD = min(0.95f, 0.35f + 0.65f * b.prob);
+            for (int r = r0; r <= r1; ++r) {
+                for (int c = c0; c <= c1; ++c) {
+                    atomicMaxScaled(instDyn, r, c, valD);
+                }
+            }
+            return;
+        }
+
+        if (tid == SEM_W + MAX_DYN_BOXES) {
+            st->dynBoxCount = min(statsIn[5], MAX_DYN_BOXES);
+            uint roadTotal = 0u;
+            uint skyTotal = 0u;
+            for (uint r = 0u; r < SEM_H; ++r) {
+                roadTotal += histBuf[r];
+                skyTotal += histBuf[HIST_SKY_OFF + r];
+            }
+            float vEst = st->vHor;
+            if (roadTotal >= 120u) {
+                uint targetR = max(1u, uint(float(roadTotal) * 0.03f));
+                uint accR = 0u;
+                float rTop = st->vHor;
+                for (uint r = 0u; r < SEM_H; ++r) {
+                    accR += histBuf[r];
+                    if (accR >= targetR) { rTop = float(r); break; }
+                }
+                if (skyTotal >= 40u) {
+                    uint targetS = max(1u, uint(float(skyTotal) * 0.95f));
+                    uint accS = 0u;
+                    float sBot = st->vHor;
+                    for (uint r = 0u; r < SEM_H; ++r) {
+                        accS += histBuf[HIST_SKY_OFF + r];
+                        if (accS >= targetS) { sBot = float(r); break; }
+                    }
+                    vEst = 0.5f * (rTop + sBot);
+                } else {
+                    vEst = rTop - 6.0f;
+                }
+            } else if (skyTotal >= 40u) {
+                uint targetS = max(1u, uint(float(skyTotal) * 0.95f));
+                uint accS = 0u;
+                float sBot = st->vHor;
+                for (uint r = 0u; r < SEM_H; ++r) {
+                    accS += histBuf[HIST_SKY_OFF + r];
+                    if (accS >= targetS) { sBot = float(r); break; }
+                }
+                vEst = sBot + 4.0f;
+            }
+            float vNom = float(SEM_H) * (0.41f - 0.08f * clamp(u.pitchNorm, -1.0f, 1.0f));
+            float vFused = clamp(0.72f * vEst + 0.28f * vNom, float(SEM_H) * 0.28f, float(SEM_H) * 0.58f);
+            st->vHor = 0.80f * st->vHor + 0.20f * vFused;
+
+            uint kTotal = 0u;
+            for (uint b = 0u; b < 64u; ++b) kTotal += histBuf[HIST_KSCALE_OFF + b];
+            if (kTotal >= 80u) {
+                uint halfK = kTotal / 2u;
+                uint accK = 0u;
+                for (uint b = 0u; b < 64u; ++b) {
+                    accK += histBuf[HIST_KSCALE_OFF + b];
+                    if (accK >= halfK) {
+                        float kObs = 2.0f + ((float(b) + 0.5f) / 64.0f) * 16.0f;
+                        if (kObs >= 3.5f && kObs <= 16.0f) {
+                            st->kScale = 0.85f * st->kScale + 0.15f * kObs;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 5: Fuse Dual-Layer Memory + Red-Team #1764 dyn_occ road-clear + stats + compact 48x48 visualization byte
+    kernel void bev_fuse_stats(
+        device float* curStatic [[buffer(0)]],
+        device float* curWater [[buffer(1)]],
+        device float* curDyn [[buffer(2)]],
+        device float* curRoad [[buffer(3)]],
+        const device uint* instStatic [[buffer(4)]],
+        const device uint* instWater [[buffer(5)]],
+        const device uint* instDyn [[buffer(6)]],
+        const device uint* instRoad [[buffer(7)]],
+        device uchar* compactOut [[buffer(8)]],
+        device atomic_uint* statsOut [[buffer(9)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= GRID_N || gid.y >= GRID_N) return;
+        uint idx = gid.y * GRID_N + gid.x;
+
+        float latM = -LAT_HALF_M + (float(gid.x) + 0.5f) * CELL_M;
+        float fwdM = FWD_MAX_M - (float(gid.y) + 0.5f) * CELL_M;
+        bool insideEgo = (fabs(latM) <= (EGO_HALF_W_M - 0.15f)) && (fabs(fwdM) <= (EGO_HALF_L_M - 0.25f));
+
+        float rInst = float(instRoad[idx]) * 0.0001f;
+        float sInst = insideEgo ? 0.0f : (float(instStatic[idx]) * 0.0001f);
+        float wInst = insideEgo ? 0.0f : (float(instWater[idx]) * 0.0001f);
+        float dInst = insideEgo ? 0.0f : (float(instDyn[idx]) * 0.0001f);
+
+        float rf = clamp(max(curRoad[idx], rInst * 0.90f), 0.0f, 1.0f);
+        float so = clamp(curStatic[idx] + 0.55f * sInst * (1.0f - curStatic[idx]), 0.0f, 1.0f);
+        if (rInst > 0.65f && sInst < 0.15f) {
+            so *= 0.45f;
+        }
+        float wo = clamp(curWater[idx] + 0.55f * wInst * (1.0f - curWater[idx]), 0.0f, 1.0f);
+        float doVal = clamp(max(curDyn[idx], dInst * 0.95f), 0.0f, 1.0f);
+        // Red-Team #1764 catch: clear stale warped dynamic vehicle echoes on confirmed open asphalt!
+        if (rInst > 0.70f && dInst < 0.15f) {
+            doVal *= 0.35f;
+        }
+
+        curRoad[idx] = rf;
+        curStatic[idx] = so;
+        curWater[idx] = wo;
+        curDyn[idx] = doVal;
+
+        if (so >= 0.45f) atomic_fetch_add_explicit(&statsOut[0], 1u, memory_order_relaxed);
+        if (doVal >= 0.45f) atomic_fetch_add_explicit(&statsOut[1], 1u, memory_order_relaxed);
+        if (rf >= 0.45f) atomic_fetch_add_explicit(&statsOut[2], 1u, memory_order_relaxed);
+        if (wo >= 0.45f) atomic_fetch_add_explicit(&statsOut[3], 1u, memory_order_relaxed);
+
+        if (fwdM >= 2.4f && fwdM <= 6.2f && fabs(latM) <= 1.1f) {
+            uint fU = uint(clamp(so, 0.0f, 1.0f) * 10000.0f);
+            atomic_fetch_max_explicit(&statsOut[4], fU, memory_order_relaxed);
+        }
+
+        uchar enc = 0u;
+        if (wo >= 0.20f && wo >= so && wo >= doVal) {
+            enc = uchar(150u + min(49u, uint(wo * 49.0f)));
+        } else if (doVal >= 0.20f && doVal >= so) {
+            enc = uchar(100u + min(49u, uint(doVal * 49.0f)));
+        } else if (so >= 0.20f) {
+            enc = uchar(50u + min(49u, uint(so * 49.0f)));
+        } else if (rf >= 0.20f) {
+            enc = uchar(1u + min(48u, uint(rf * 48.0f)));
+        }
+        compactOut[idx] = enc;
+    }
+
+    // Pass 6: 7-Forward + 3-Reverse DWA Collision Clearance (10 threads)
+    kernel void bev_dwa_arcs(
+        const device float* curStatic [[buffer(0)]],
+        const device float* curWater [[buffer(1)]],
+        const device float* curDyn [[buffer(2)]],
+        device BEVDWAOutput* out [[buffer(3)]],
+        constant BEVUniforms& u [[buffer(4)]],
+        uint tid [[thread_position_in_grid]]
+    ) {
+        if (tid >= 10u) return;
+        const float latOff[5] = { -0.85f, -0.45f, 0.0f, 0.45f, 0.85f };
+        const float stepDs = 0.25f;
+
+        if (tid < 7u) {
+            const float curv[7] = { -0.26f, -0.17f, -0.085f, 0.0f, 0.085f, 0.17f, 0.26f };
+            float kappa = curv[tid];
+            float clearM = 0.0f;
+            uint blocked = 0u;
+            for (int st = 1; st <= 22; ++st) {
+                float s = float(st) * stepDs;
+                float xc, yc, nx, ny;
+                if (fabs(kappa) < 1e-5f) {
+                    xc = 0.0f; yc = EGO_HALF_L_M + s; nx = 1.0f; ny = 0.0f;
+                } else {
+                    float rRad = 1.0f / kappa;
+                    float ang = s * kappa;
+                    xc = rRad * (1.0f - cos(ang));
+                    yc = EGO_HALF_L_M + rRad * sin(ang);
+                    nx = cos(ang); ny = -sin(ang);
+                }
+                if (yc >= FWD_MAX_M || yc < FWD_MIN_M || fabs(xc) >= LAT_HALF_M) break;
+                bool hit = false;
+                for (int k = 0; k < 5; ++k) {
+                    float px = xc + latOff[k] * nx;
+                    float py = yc + latOff[k] * ny;
+                    int ri = int((FWD_MAX_M - py) / CELL_M);
+                    int ci = int((px + LAT_HALF_M) / CELL_M);
+                    if (ri >= 0 && ri < int(GRID_N) && ci >= 0 && ci < int(GRID_N)) {
+                        uint gIdx = uint(ri) * GRID_N + uint(ci);
+                        if (max(curStatic[gIdx], max(curDyn[gIdx], curWater[gIdx])) >= 0.45f) { hit = true; break; }
+                    }
+                }
+                if (hit) { blocked = 1u; break; }
+                clearM = s;
+            }
+            float normK = kappa / 0.26f;
+            float alignPen = fabs(normK - clamp(u.gpsTarget, -1.0f, 1.0f));
+            out->clearM[tid] = clearM;
+            out->score[tid] = clearM - 1.35f * alignPen + (blocked == 0u ? 0.25f : 0.0f);
+            out->blocked[tid] = blocked;
+        } else {
+            uint rIdx = tid - 7u;
+            const float revCurv[3] = { -0.24f, 0.0f, 0.24f };
+            float kappa = revCurv[rIdx];
+            float clearM = 0.0f;
+            uint blocked = 0u;
+            for (int st = 1; st <= 16; ++st) {
+                float s = float(st) * stepDs;
+                float xc, yc, nx, ny;
+                if (fabs(kappa) < 1e-5f) {
+                    xc = 0.0f; yc = -EGO_HALF_L_M - s; nx = 1.0f; ny = 0.0f;
+                } else {
+                    float rRad = 1.0f / kappa;
+                    float ang = s * kappa;
+                    xc = rRad * (1.0f - cos(ang));
+                    yc = -EGO_HALF_L_M - rRad * sin(ang);
+                    nx = cos(ang); ny = sin(ang);
+                }
+                if (yc < FWD_MIN_M || yc >= FWD_MAX_M || fabs(xc) >= LAT_HALF_M) break;
+                bool hit = false;
+                for (int k = 0; k < 5; ++k) {
+                    float px = xc + latOff[k] * nx;
+                    float py = yc + latOff[k] * ny;
+                    int ri = int((FWD_MAX_M - py) / CELL_M);
+                    int ci = int((px + LAT_HALF_M) / CELL_M);
+                    if (ri >= 0 && ri < int(GRID_N) && ci >= 0 && ci < int(GRID_N)) {
+                        uint gIdx = uint(ri) * GRID_N + uint(ci);
+                        if (max(curStatic[gIdx], max(curDyn[gIdx], curWater[gIdx])) >= 0.45f) { hit = true; break; }
+                    }
+                }
+                if (hit) { blocked = 1u; break; }
+                clearM = s;
+            }
+            out->clearM[tid] = clearM;
+            out->score[tid] = clearM + (rIdx == 1u ? 0.05f : 0.0f) + (blocked == 0u ? 0.15f : 0.0f);
+            out->blocked[tid] = blocked;
+        }
+    }
+    """
+
+    public init() {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let q = dev.makeCommandQueue() else {
+            self.device = nil
+            self.commandQueue = nil
+            self.psoWarpDecay = nil
+            self.psoCenterNet = nil
+            self.psoSemProjectAll = nil
+            self.psoColsDynAndState = nil
+            self.psoFuseStats = nil
+            self.psoDWAArcs = nil
+            self.semClsBuf = nil
+            self.histBuf = nil
+            self.stateBuf = nil
+            self.dynBoxBuf = nil
+            self.staticGridBuf = [nil, nil]
+            self.waterGridBuf = [nil, nil]
+            self.dynGridBuf = [nil, nil]
+            self.roadGridBuf = [nil, nil]
+            self.instStaticU = nil
+            self.instWaterU = nil
+            self.instDynU = nil
+            self.instRoadU = nil
+            self.compactGridBuf = nil
+            self.statsU = nil
+            self.dwaOutBuf = nil
+            self.isMetalActive = false
+            self.metalInitError = "Metal device unavailable"
+            return
+        }
+
+        self.device = dev
+        self.commandQueue = q
+
+        do {
+            let lib = try dev.makeLibrary(source: Self.mslSource, options: nil)
+            func makePSO(_ name: String) throws -> MTLComputePipelineState {
+                guard let fn = lib.makeFunction(name: name) else {
+                    throw NSError(domain: "V3MetalBEV", code: -1, userInfo: [NSLocalizedDescriptionKey: "Missing MSL function \(name)"])
+                }
+                return try dev.makeComputePipelineState(function: fn)
+            }
+            let p1 = try makePSO("bev_warp_decay")
+            let p2 = try makePSO("bev_centernet_nms")
+            let p3 = try makePSO("bev_sem_project_all")
+            let p4 = try makePSO("bev_cols_dyn_and_state")
+            let p5 = try makePSO("bev_fuse_stats")
+            let p6 = try makePSO("bev_dwa_arcs")
+            self.psoWarpDecay = p1
+            self.psoCenterNet = p2
+            self.psoSemProjectAll = p3
+            self.psoColsDynAndState = p4
+            self.psoFuseStats = p5
+            self.psoDWAArcs = p6
+
+            let gridBytes = Self.gridCells * MemoryLayout<Float>.stride
+            let instBytes = Self.gridCells * MemoryLayout<UInt32>.stride
+            self.semClsBuf = dev.makeBuffer(length: Self.semH * Self.semW, options: .storageModeShared)
+            self.histBuf = dev.makeBuffer(length: 608 * MemoryLayout<UInt32>.stride, options: .storageModeShared)
+            self.stateBuf = dev.makeBuffer(length: MemoryLayout<BEVState>.stride, options: .storageModeShared)
+            self.dynBoxBuf = dev.makeBuffer(length: Self.maxDynBoxes * MemoryLayout<BEVDynBox>.stride, options: .storageModeShared)
+            self.staticGridBuf = [
+                dev.makeBuffer(length: gridBytes, options: .storageModeShared),
+                dev.makeBuffer(length: gridBytes, options: .storageModeShared)
+            ]
+            self.waterGridBuf = [
+                dev.makeBuffer(length: gridBytes, options: .storageModeShared),
+                dev.makeBuffer(length: gridBytes, options: .storageModeShared)
+            ]
+            self.dynGridBuf = [
+                dev.makeBuffer(length: gridBytes, options: .storageModeShared),
+                dev.makeBuffer(length: gridBytes, options: .storageModeShared)
+            ]
+            self.roadGridBuf = [
+                dev.makeBuffer(length: gridBytes, options: .storageModeShared),
+                dev.makeBuffer(length: gridBytes, options: .storageModeShared)
+            ]
+            self.instStaticU = dev.makeBuffer(length: instBytes, options: .storageModeShared)
+            self.instWaterU = dev.makeBuffer(length: instBytes, options: .storageModeShared)
+            self.instDynU = dev.makeBuffer(length: instBytes, options: .storageModeShared)
+            self.instRoadU = dev.makeBuffer(length: instBytes, options: .storageModeShared)
+            self.compactGridBuf = dev.makeBuffer(length: Self.gridCells, options: .storageModeShared)
+            self.statsU = dev.makeBuffer(length: 8 * MemoryLayout<UInt32>.stride, options: .storageModeShared)
+            self.dwaOutBuf = dev.makeBuffer(length: MemoryLayout<BEVDWAOutput>.stride, options: .storageModeShared)
+
+            self.depStageBuf = dev.makeBuffer(length: Self.semH * Self.semW * 4, options: .storageModeShared)
+            self.semStageBuf = dev.makeBuffer(length: 8 * Self.semH * Self.semW * 4, options: .storageModeShared)
+            self.hmStageBuf = dev.makeBuffer(length: 6 * Self.detH * Self.detW * 4, options: .storageModeShared)
+            self.whStageBuf = dev.makeBuffer(length: 2 * Self.detH * Self.detW * 4, options: .storageModeShared)
+
+            self.isMetalActive = (self.stateBuf != nil && self.dwaOutBuf != nil && self.staticGridBuf[0] != nil)
+            self.metalInitError = self.isMetalActive ? nil : "Failed to allocate BEV Metal buffers"
+            resetStateUnlocked()
+        } catch {
+            self.psoWarpDecay = nil
+            self.psoCenterNet = nil
+            self.psoSemProjectAll = nil
+            self.psoColsDynAndState = nil
+            self.psoFuseStats = nil
+            self.psoDWAArcs = nil
+            self.semClsBuf = nil
+            self.histBuf = nil
+            self.stateBuf = nil
+            self.dynBoxBuf = nil
+            self.staticGridBuf = [nil, nil]
+            self.waterGridBuf = [nil, nil]
+            self.dynGridBuf = [nil, nil]
+            self.roadGridBuf = [nil, nil]
+            self.instStaticU = nil
+            self.instWaterU = nil
+            self.instDynU = nil
+            self.instRoadU = nil
+            self.compactGridBuf = nil
+            self.statsU = nil
+            self.dwaOutBuf = nil
+            self.isMetalActive = false
+            self.metalInitError = error.localizedDescription
+        }
+    }
+
+    public func reset() {
+        lock.withLock {
+            resetStateUnlocked()
+        }
+    }
+
+    private func resetStateUnlocked() {
+        prevVMps = 0.0
+        revHoldSec = 0.0
+        cumulativeWallPinDriftM = 0.0
+        wallPinFrameCount = 0
+        lastKernelGpuMs = 0.0
+        pingIndex = 0
+        latestFrame = .empty
+
+        let gridBytes = Self.gridCells * MemoryLayout<Float>.stride
+        for i in 0..<2 {
+            if let b = staticGridBuf[i] { memset(b.contents(), 0, gridBytes) }
+            if let b = waterGridBuf[i] { memset(b.contents(), 0, gridBytes) }
+            if let b = dynGridBuf[i] { memset(b.contents(), 0, gridBytes) }
+            if let b = roadGridBuf[i] { memset(b.contents(), 0, gridBytes) }
+        }
+        if let sb = stateBuf {
+            sb.contents().assumingMemoryBound(to: BEVState.self).pointee = BEVState(
+                vHor: Float(Self.semH) * 0.41,
+                kScale: 5.4,
+                egoU0: 0, egoU1: 0, egoV0: 0,
+                hasEgoBox: 0, dynBoxCount: 0, pad0: 0
+            )
+        }
+        if let cb = compactGridBuf { memset(cb.contents(), 0, Self.gridCells) }
+    }
+
+    public var currentGridFrame: V3BEV25cmGridFrame {
+        lock.withLock { latestFrame }
+    }
+
+    private func stageMultiArray(
+        _ arr: MLMultiArray,
+        target: inout MTLBuffer?,
+        expectedH: Int,
+        expectedW: Int,
+        expectedC: Int
+    ) -> (MTLBuffer, Int, UInt32, UInt32, UInt32, UInt32)? {
+        guard let dev = device else { return nil }
+        let isFP16: UInt32
+        let elemBytes: Int
+        switch arr.dataType {
+        case .float16:
+            isFP16 = 1
+            elemBytes = 2
+        case .float32:
+            isFP16 = 0
+            elemBytes = 4
+        default:
+            return nil
+        }
+
+        let ndim = arr.shape.count
+        let sC: Int
+        let sH: Int
+        let sW: Int
+        if ndim == 4 {
+            guard arr.shape[1].intValue >= expectedC,
+                  arr.shape[2].intValue >= expectedH,
+                  arr.shape[3].intValue >= expectedW else { return nil }
+            sC = arr.strides[1].intValue
+            sH = arr.strides[2].intValue
+            sW = arr.strides[3].intValue
+        } else if ndim == 3 {
+            guard arr.shape[0].intValue >= expectedC,
+                  arr.shape[1].intValue >= expectedH,
+                  arr.shape[2].intValue >= expectedW else { return nil }
+            sC = arr.strides[0].intValue
+            sH = arr.strides[1].intValue
+            sW = arr.strides[2].intValue
+        } else if ndim == 2 && expectedC == 1 {
+            guard arr.shape[0].intValue >= expectedH,
+                  arr.shape[1].intValue >= expectedW else { return nil }
+            sC = 0
+            sH = arr.strides[0].intValue
+            sW = arr.strides[1].intValue
+        } else {
+            return nil
+        }
+
+        let maxIdx = (expectedC - 1) * sC + (expectedH - 1) * sH + (expectedW - 1) * sW
+        let neededBytes = max(16, (maxIdx + 1) * elemBytes)
+        // Strictly reuse preallocated shared MTLBuffer (ZERO per-frame IOKit makeBuffer syscalls!)
+        if target == nil || target!.length < neededBytes {
+            target = dev.makeBuffer(length: neededBytes, options: .storageModeShared)
+        }
+        guard let dst = target else { return nil }
+        memcpy(dst.contents(), arr.dataPointer, neededBytes)
+        return (dst, 0, UInt32(sC), UInt32(sH), UInt32(sW), isFP16)
+    }
+
+    public func update(
+        depthArr: MLMultiArray?,
+        semArr: MLMultiArray?,
+        detHmArr: MLMultiArray?,
+        detWhArr: MLMultiArray?,
+        camPitchNorm: Double,
+        egoSpeed: Double,
+        flowMagMean: Double,
+        flowYawRate: Double,
+        flowDiv: Double,
+        r2Norm: Double,
+        l2Norm: Double,
+        gpsTarget: Double,
+        dtSec: Double,
+        nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) -> V3BEV25cmSnapshot {
+        guard isMetalActive,
+              let depthArr, let semArr,
+              let queue = commandQueue,
+              let psoWarpDecay, let psoCenterNet, let psoSemProjectAll,
+              let psoColsDynAndState, let psoFuseStats, let psoDWAArcs,
+              let semClsBuf, let histBuf, let stateBuf, let dynBoxBuf,
+              let instStaticU, let instWaterU, let instDynU, let instRoadU,
+              let compactGridBuf, let statsU, let dwaOutBuf else {
+            return lock.withLock { latestFrame.snapshot }
+        }
+
+        return lock.withLock {
+            autoreleasepool {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let dt = max(0.004, min(0.25, dtSec.isFinite ? dtSec : 0.033))
+
+                let speedNorm = egoSpeed.isFinite ? max(0.0, egoSpeed) : 0.0
+                let flowMag = flowMagMean.isFinite ? max(0.0, flowMagMean) : 0.0
+                let flowYaw = flowYawRate.isFinite ? max(-1.0, min(1.0, flowYawRate)) : 0.0
+                let fDiv = flowDiv.isFinite ? flowDiv : 0.0
+                let l2Only = (l2Norm > 0.15) && (r2Norm < 0.05)
+
+                let isStationary = (speedNorm < 0.03) || (flowMag < 0.0045)
+                let vMps: Double
+                let yawEff: Double
+                if isStationary {
+                    vMps = 0.0
+                    yawEff = abs(flowYaw) >= 0.08 ? (flowYaw * Self.flowYawRadSScale) : 0.0
+                    revHoldSec = l2Only ? (revHoldSec + dt) : 0.0
+                } else {
+                    let vMag = max(0.0, min(32.0, speedNorm * 48.0))
+                    let isRev = l2Only && ((fDiv < -0.02) || (revHoldSec >= 0.45) || (prevVMps <= 0.5 && speedNorm < 0.12))
+                    revHoldSec = l2Only ? (revHoldSec + dt) : 0.0
+                    vMps = isRev ? (-0.45 * vMag) : vMag
+                    yawEff = flowYaw * Self.flowYawRadSScale
+                }
+                prevVMps = vMps
+                let dsM = vMps * dt
+                let dpsiRad = yawEff * dt
+                if speedNorm < 0.03 {
+                    wallPinFrameCount += 1
+                    cumulativeWallPinDriftM += abs(dsM)
+                }
+
+                guard let depStaged = stageMultiArray(depthArr, target: &depStageBuf, expectedH: Self.semH, expectedW: Self.semW, expectedC: 1),
+                      let semStaged = stageMultiArray(semArr, target: &semStageBuf, expectedH: Self.semH, expectedW: Self.semW, expectedC: 8) else {
+                    return latestFrame.snapshot
+                }
+                let hmStaged: (MTLBuffer, Int, UInt32, UInt32, UInt32, UInt32)? = detHmArr.flatMap {
+                    stageMultiArray($0, target: &hmStageBuf, expectedH: Self.detH, expectedW: Self.detW, expectedC: 2)
+                }
+                let whStaged: (MTLBuffer, Int, UInt32, UInt32, UInt32, UInt32)? = detWhArr.flatMap {
+                    stageMultiArray($0, target: &whStageBuf, expectedH: Self.detH, expectedW: Self.detW, expectedC: 2)
+                }
+                let hasDet: UInt32 = (hmStaged != nil && whStaged != nil) ? 1 : 0
+
+                let prevIdx = pingIndex
+                let curIdx = 1 - pingIndex
+                guard let pStatic = staticGridBuf[prevIdx], let cStatic = staticGridBuf[curIdx],
+                      let pWater = waterGridBuf[prevIdx], let cWater = waterGridBuf[curIdx],
+                      let pDyn = dynGridBuf[prevIdx], let cDyn = dynGridBuf[curIdx],
+                      let pRoad = roadGridBuf[prevIdx], let cRoad = roadGridBuf[curIdx],
+                      let cmdBuf = queue.makeCommandBuffer(),
+                      let enc = cmdBuf.makeComputeCommandEncoder() else {
+                    return latestFrame.snapshot
+                }
+
+                var uniforms = BEVUniforms(
+                    depStrideH: depStaged.3,
+                    depStrideW: depStaged.4,
+                    depIsFP16: depStaged.5,
+                    semStrideC: semStaged.2,
+                    semStrideH: semStaged.3,
+                    semStrideW: semStaged.4,
+                    semIsFP16: semStaged.5,
+                    hmStrideC: hmStaged?.2 ?? 0,
+                    hmStrideH: hmStaged?.3 ?? 0,
+                    hmStrideW: hmStaged?.4 ?? 0,
+                    hmIsFP16: hmStaged?.5 ?? 0,
+                    whStrideC: whStaged?.2 ?? 0,
+                    whStrideH: whStaged?.3 ?? 0,
+                    whStrideW: whStaged?.4 ?? 0,
+                    whIsFP16: whStaged?.5 ?? 0,
+                    hasDet: hasDet,
+                    dsM: Float(dsM),
+                    dpsiRad: Float(dpsiRad),
+                    decStatic: Float(exp(-dt / Self.tauStaticSec)),
+                    decDyn: Float(exp(-dt / Self.tauDynamicSec)),
+                    decRoad: Float(exp(-dt / Self.tauRoadSec)),
+                    pitchNorm: Float(camPitchNorm.isFinite ? max(-1.0, min(1.0, camPitchNorm)) : 0.0),
+                    gpsTarget: Float(gpsTarget.isFinite ? max(-1.0, min(1.0, gpsTarget)) : 0.0),
+                    isStationary: isStationary ? 1 : 0
+                )
+
+                // Pass 1: Warp + decay + zero inst/hist/stats (48x48)
+                enc.setComputePipelineState(psoWarpDecay)
+                enc.setBuffer(pStatic, offset: 0, index: 0)
+                enc.setBuffer(pWater, offset: 0, index: 1)
+                enc.setBuffer(pDyn, offset: 0, index: 2)
+                enc.setBuffer(pRoad, offset: 0, index: 3)
+                enc.setBuffer(cStatic, offset: 0, index: 4)
+                enc.setBuffer(cWater, offset: 0, index: 5)
+                enc.setBuffer(cDyn, offset: 0, index: 6)
+                enc.setBuffer(cRoad, offset: 0, index: 7)
+                enc.setBuffer(instStaticU, offset: 0, index: 8)
+                enc.setBuffer(instWaterU, offset: 0, index: 9)
+                enc.setBuffer(instDynU, offset: 0, index: 10)
+                enc.setBuffer(instRoadU, offset: 0, index: 11)
+                enc.setBuffer(histBuf, offset: 0, index: 12)
+                enc.setBuffer(statsU, offset: 0, index: 13)
+                enc.setBuffer(stateBuf, offset: 0, index: 14)
+                enc.setBytes(&uniforms, length: MemoryLayout<BEVUniforms>.stride, index: 15)
+                enc.dispatchThreads(MTLSize(width: Self.gridN, height: Self.gridN, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+
+                // Pass 2: CenterNet 3x3 NMS (64x36x2) -> populates egoBox & dynBoxBuf
+                if hasDet != 0, let hmSt = hmStaged, let whSt = whStaged {
+                    enc.setComputePipelineState(psoCenterNet)
+                    enc.setBuffer(hmSt.0, offset: hmSt.1, index: 0)
+                    enc.setBuffer(whSt.0, offset: whSt.1, index: 1)
+                    enc.setBuffer(stateBuf, offset: 0, index: 2)
+                    enc.setBuffer(dynBoxBuf, offset: 0, index: 3)
+                    enc.setBuffer(statsU, offset: 5 * MemoryLayout<UInt32>.stride, index: 4)
+                    enc.setBytes(&uniforms, length: MemoryLayout<BEVUniforms>.stride, index: 5)
+                    enc.dispatchThreads(MTLSize(width: Self.detW, height: Self.detH, depth: 2),
+                                        threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                }
+
+                // Pass 3 (FUSED): SemSeg argmax + hist + Road/Water/ElevWall + O(1) colLowestStaticRow (256x144)
+                enc.setComputePipelineState(psoSemProjectAll)
+                enc.setBuffer(depStaged.0, offset: depStaged.1, index: 0)
+                enc.setBuffer(semStaged.0, offset: semStaged.1, index: 1)
+                enc.setBuffer(semClsBuf, offset: 0, index: 2)
+                enc.setBuffer(histBuf, offset: 0, index: 3)
+                enc.setBuffer(stateBuf, offset: 0, index: 4)
+                enc.setBuffer(instStaticU, offset: 0, index: 5)
+                enc.setBuffer(instWaterU, offset: 0, index: 6)
+                enc.setBuffer(instRoadU, offset: 0, index: 7)
+                enc.setBytes(&uniforms, length: MemoryLayout<BEVUniforms>.stride, index: 8)
+                enc.dispatchThreads(MTLSize(width: Self.semW, height: Self.semH, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+
+                // Pass 4 (FUSED 281 threads): O(1) column baselines + CenterNet dyn boxes + vHor/kScale EMA
+                enc.setComputePipelineState(psoColsDynAndState)
+                enc.setBuffer(depStaged.0, offset: depStaged.1, index: 0)
+                enc.setBuffer(semClsBuf, offset: 0, index: 1)
+                enc.setBuffer(histBuf, offset: 0, index: 2)
+                enc.setBuffer(stateBuf, offset: 0, index: 3)
+                enc.setBuffer(dynBoxBuf, offset: 0, index: 4)
+                enc.setBuffer(statsU, offset: 0, index: 5)
+                enc.setBuffer(instStaticU, offset: 0, index: 6)
+                enc.setBuffer(instDynU, offset: 0, index: 7)
+                enc.setBytes(&uniforms, length: MemoryLayout<BEVUniforms>.stride, index: 8)
+                enc.dispatchThreads(MTLSize(width: Self.semW + Self.maxDynBoxes + 1, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+
+                // Pass 5: Fuse Dual-Layer Memory + Red-Team #1764 dyn_occ road-clear + stats + compact 48x48
+                enc.setComputePipelineState(psoFuseStats)
+                enc.setBuffer(cStatic, offset: 0, index: 0)
+                enc.setBuffer(cWater, offset: 0, index: 1)
+                enc.setBuffer(cDyn, offset: 0, index: 2)
+                enc.setBuffer(cRoad, offset: 0, index: 3)
+                enc.setBuffer(instStaticU, offset: 0, index: 4)
+                enc.setBuffer(instWaterU, offset: 0, index: 5)
+                enc.setBuffer(instDynU, offset: 0, index: 6)
+                enc.setBuffer(instRoadU, offset: 0, index: 7)
+                enc.setBuffer(compactGridBuf, offset: 0, index: 8)
+                enc.setBuffer(statsU, offset: 0, index: 9)
+                enc.dispatchThreads(MTLSize(width: Self.gridN, height: Self.gridN, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+
+                // Pass 6: 7-Forward + 3-Reverse DWA Collision Clearance (10 threads)
+                enc.setComputePipelineState(psoDWAArcs)
+                enc.setBuffer(cStatic, offset: 0, index: 0)
+                enc.setBuffer(cWater, offset: 0, index: 1)
+                enc.setBuffer(cDyn, offset: 0, index: 2)
+                enc.setBuffer(dwaOutBuf, offset: 0, index: 3)
+                enc.setBytes(&uniforms, length: MemoryLayout<BEVUniforms>.stride, index: 4)
+                enc.dispatchThreads(MTLSize(width: 10, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 10, height: 1, depth: 1))
+
+                enc.endEncoding()
+                cmdBuf.commit()
+                cmdBuf.waitUntilCompleted()
+
+                pingIndex = curIdx
+                let wallMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                let kernelMs = (cmdBuf.gpuEndTime > cmdBuf.gpuStartTime)
+                    ? (cmdBuf.gpuEndTime - cmdBuf.gpuStartTime) * 1000.0
+                    : wallMs
+                lastKernelGpuMs = kernelMs
+
+                let sPtr = statsU.contents().assumingMemoryBound(to: UInt32.self)
+                let staticCells = Int(sPtr[0])
+                let dynCells = Int(sPtr[1])
+                let roadCells = Int(sPtr[2])
+                let waterCells = Int(sPtr[3])
+                let frontStaticMax = Double(sPtr[4]) * 0.0001
+
+                let dwaPtr = dwaOutBuf.contents().assumingMemoryBound(to: Float.self)
+                var fwdClear: [Double] = []
+                fwdClear.reserveCapacity(7)
+                var bestFwdIdx = 3
+                var bestFwdScore = -Float.greatestFiniteMagnitude
+                for i in 0..<7 {
+                    let cm = Double(dwaPtr[i])
+                    let sc = dwaPtr[10 + i]
+                    fwdClear.append(cm)
+                    if sc > bestFwdScore {
+                        bestFwdScore = sc
+                        bestFwdIdx = i
+                    }
+                }
+                let leftClearM = max(fwdClear[0], max(fwdClear[1], fwdClear[2]))
+                let rightClearM = max(fwdClear[4], max(fwdClear[5], fwdClear[6]))
+
+                var revClear: [Double] = []
+                revClear.reserveCapacity(3)
+                var bestRevIdx = 1
+                var bestRevScore = -Float.greatestFiniteMagnitude
+                for j in 0..<3 {
+                    let cm = Double(dwaPtr[7 + j])
+                    let sc = dwaPtr[17 + j]
+                    revClear.append(cm)
+                    if sc > bestRevScore {
+                        bestRevScore = sc
+                        bestRevIdx = j
+                    }
+                }
+                let bestRevDir = bestRevIdx - 1
+                let finalState = stateBuf.contents().assumingMemoryBound(to: BEVState.self).pointee
+
+                let snap = V3BEV25cmSnapshot(
+                    frontStaticMax: frontStaticMax,
+                    leftClearM: leftClearM,
+                    rightClearM: rightClearM,
+                    bestFwdArcIdx: bestFwdIdx,
+                    bestFwdClearM: fwdClear[bestFwdIdx],
+                    bestRevDir: bestRevDir,
+                    bestRevClearM: revClear[bestRevIdx],
+                    staticCells: staticCells,
+                    dynCells: dynCells,
+                    roadCells: roadCells,
+                    waterCells: waterCells,
+                    bevGpuMs: wallMs,
+                    wallPinZeroMotion: isStationary,
+                    vHorPx: Double(finalState.vHor),
+                    kScale: Double(finalState.kScale),
+                    fwdArcClearM: fwdClear,
+                    revArcClearM: revClear
+                )
+
+                let cBase = compactGridBuf.contents().assumingMemoryBound(to: UInt8.self)
+                let compactCopy = Array(UnsafeBufferPointer(start: cBase, count: Self.gridCells))
+                latestFrame = V3BEV25cmGridFrame(snapshot: snap, compactCells48x48: compactCopy, timestampSec: nowTs)
+                return snap
+            }
+        }
+    }
+
+    // MARK: - On-Demand Crisp 2D Radar CGImage & PNG Renderer (Zero overhead when nobody subscribes!)
+
+    public static func renderRadarCGImage(frame: V3BEV25cmGridFrame, pixelSize: Int = 192) -> CGImage? {
+        let size = max(96, min(384, pixelSize))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: size * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        ctx.translateBy(x: 0, y: CGFloat(size))
+        ctx.scaleBy(x: 1, y: -1)
+
+        ctx.setFillColor(red: 0.035, green: 0.048, blue: 0.075, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+
+        let cellPx = CGFloat(size) / CGFloat(gridN)
+        let cells = frame.compactCells48x48
+        for r in 0..<gridN {
+            let y = CGFloat(r) * cellPx
+            let rowBase = r * gridN
+            for c in 0..<gridN {
+                let enc = cells[rowBase + c]
+                if enc == 0 { continue }
+                let x = CGFloat(c) * cellPx
+                if enc < 50 {
+                    let t = CGFloat(enc) / 49.0
+                    ctx.setFillColor(red: 0.09, green: 0.34 + 0.32 * t, blue: 0.22, alpha: 0.30 + 0.45 * t)
+                } else if enc < 100 {
+                    let t = CGFloat(enc - 50) / 49.0
+                    ctx.setFillColor(red: 0.92, green: 0.18, blue: 0.20, alpha: 0.35 + 0.62 * t)
+                } else if enc < 150 {
+                    let t = CGFloat(enc - 100) / 49.0
+                    ctx.setFillColor(red: 1.00, green: 0.68, blue: 0.12, alpha: 0.45 + 0.52 * t)
+                } else {
+                    let t = CGFloat(enc - 150) / 49.0
+                    ctx.setFillColor(red: 0.12, green: 0.62, blue: 0.96, alpha: 0.40 + 0.55 * t)
+                }
+                ctx.fill(CGRect(x: x, y: y, width: cellPx + 0.35, height: cellPx + 0.35))
+            }
+        }
+
+        func toPx(latM: Double, fwdM: Double) -> CGPoint {
+            let px = ((latM + latHalfM) / (2.0 * latHalfM)) * Double(size)
+            let py = ((fwdMaxM - fwdM) / (fwdMaxM - fwdMinM)) * Double(size)
+            return CGPoint(x: px, y: py)
+        }
+
+        ctx.setStrokeColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.08)
+        ctx.setLineWidth(0.75)
+        for m in stride(from: -4.0, through: 6.0, by: 2.0) {
+            let p0 = toPx(latM: -latHalfM, fwdM: m)
+            let p1 = toPx(latM: latHalfM, fwdM: m)
+            ctx.move(to: p0); ctx.addLine(to: p1)
+            let q0 = toPx(latM: m, fwdM: fwdMinM)
+            let q1 = toPx(latM: m, fwdM: fwdMaxM)
+            ctx.move(to: q0); ctx.addLine(to: q1)
+        }
+        ctx.strokePath()
+
+        let snap = frame.snapshot
+        let fwdCurv = [-0.26, -0.17, -0.085, 0.0, 0.085, 0.17, 0.26]
+        for (idx, kappa) in fwdCurv.enumerated() {
+            let clearM = idx < snap.fwdArcClearM.count ? snap.fwdArcClearM[idx] : 0.0
+            let isBest = (idx == snap.bestFwdArcIdx)
+            let blocked = clearM < 5.25
+            if isBest {
+                ctx.setStrokeColor(red: 0.08, green: 0.96, blue: 1.00, alpha: 0.96)
+                ctx.setLineWidth(2.2)
+            } else if blocked {
+                ctx.setStrokeColor(red: 1.00, green: 0.32, blue: 0.32, alpha: 0.48)
+                ctx.setLineWidth(1.0)
+            } else {
+                ctx.setStrokeColor(red: 0.24, green: 0.90, blue: 0.45, alpha: 0.52)
+                ctx.setLineWidth(1.0)
+            }
+            ctx.move(to: toPx(latM: 0.0, fwdM: 2.25))
+            let steps = max(1, Int((clearM / 0.25).rounded()))
+            for st in 1...steps {
+                let s = Double(st) * 0.25
+                let xc: Double
+                let yc: Double
+                if abs(kappa) < 1e-5 {
+                    xc = 0.0; yc = 2.25 + s
+                } else {
+                    let r = 1.0 / kappa
+                    let ang = s * kappa
+                    xc = r * (1.0 - cos(ang))
+                    yc = 2.25 + r * sin(ang)
+                }
+                ctx.addLine(to: toPx(latM: xc, fwdM: yc))
+            }
+            ctx.strokePath()
+        }
+
+        let revCurv = [-0.24, 0.0, 0.24]
+        for (j, kappa) in revCurv.enumerated() {
+            let clearM = j < snap.revArcClearM.count ? snap.revArcClearM[j] : 0.0
+            let isBest = ((j - 1) == snap.bestRevDir)
+            if isBest {
+                ctx.setStrokeColor(red: 0.40, green: 1.00, blue: 0.78, alpha: 0.92)
+                ctx.setLineWidth(1.9)
+            } else {
+                ctx.setStrokeColor(red: 0.65, green: 0.78, blue: 0.95, alpha: 0.40)
+                ctx.setLineWidth(0.9)
+            }
+            ctx.move(to: toPx(latM: 0.0, fwdM: -2.25))
+            let steps = max(1, Int((clearM / 0.25).rounded()))
+            for st in 1...steps {
+                let s = Double(st) * 0.25
+                let xc: Double
+                let yc: Double
+                if abs(kappa) < 1e-5 {
+                    xc = 0.0; yc = -2.25 - s
+                } else {
+                    let r = 1.0 / kappa
+                    let ang = s * kappa
+                    xc = r * (1.0 - cos(ang))
+                    yc = -2.25 - r * sin(ang)
+                }
+                ctx.addLine(to: toPx(latM: xc, fwdM: yc))
+            }
+            ctx.strokePath()
+        }
+
+        let tl = toPx(latM: -1.0, fwdM: 2.25)
+        let br = toPx(latM: 1.0, fwdM: -2.25)
+        let egoRect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+        ctx.setFillColor(red: 0.14, green: 0.22, blue: 0.34, alpha: 0.92)
+        ctx.fill(egoRect)
+        ctx.setStrokeColor(red: 0.94, green: 0.97, blue: 1.0, alpha: 0.95)
+        ctx.setLineWidth(1.5)
+        ctx.stroke(egoRect)
+
+        let noseTip = toPx(latM: 0.0, fwdM: 1.85)
+        let noseL = toPx(latM: -0.55, fwdM: 0.85)
+        let noseR = toPx(latM: 0.55, fwdM: 0.85)
+        ctx.setStrokeColor(red: 0.08, green: 0.96, blue: 1.00, alpha: 0.95)
+        ctx.setLineWidth(1.5)
+        ctx.move(to: noseL); ctx.addLine(to: noseTip); ctx.addLine(to: noseR)
+        ctx.strokePath()
+
+        return ctx.makeImage()
+    }
+
+    public static func renderRadarPNGData(frame: V3BEV25cmGridFrame, pixelSize: Int = 240) -> Data? {
+        guard let cg = renderRadarCGImage(frame: frame, pixelSize: pixelSize) else { return nil }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cg, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+}
