@@ -1074,11 +1074,22 @@
         s1 === "on_foot" && C && typeof C.detectKnockdownStandUpOcr === "function" && C.detectKnockdownStandUpOcr(obs)
       );
       const liveOnFootPoliceEvNow = Boolean(s1 === "on_foot" && isLiveOnFootPoliceSignalNow(obs, ctx));
-      if (!isWantedNow(obs, ctx) && !isKnockedDownEvNow && !liveOnFootPoliceEvNow) {
+      const mgInVehEv = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+      const liveInVehBlueFlashEvNow = Boolean(
+        s1 === "in_vehicle" &&
+        mgInVehEv &&
+        (Number(mgInVehEv.waterAhead) || 0) >= 0.90 &&
+        (Number(mgInVehEv.waterLeft) || 0) >= 0.90 &&
+        (Number(mgInVehEv.waterRight) || 0) >= 0.90 &&
+        (Number(obs.waterFrac) || 0) < 0.08
+      );
+      if (!isWantedNow(obs, ctx) && !isKnockedDownEvNow && !liveOnFootPoliceEvNow && !liveInVehBlueFlashEvNow) {
         clearSec += dt;
         if (clearSec >= p.clearHoldSec) {
-          // v195b (#1671): Explicitly clear on-foot wanted flash latch when police pursuit genuinely clears!
+          // v195b + v197 (#1671/#1679): Explicitly clear on-foot & in-vehicle police flash latches when pursuit genuinely clears!
           globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
+          globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
+          globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
           return {
             ok: true,
             reason: "wanted_cleared",
@@ -2699,6 +2710,8 @@
     const escapedSliceEnd = !isWantedNow(ctx.obs, ctx) && !isLiveOnFootPoliceSignalNow(ctx.obs, ctx);
     if (escapedSliceEnd) {
       globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
+      globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
+      globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
     }
     return {
       ok: true,

@@ -533,8 +533,23 @@
     if (!c.preserveHighCenteredState || !globalThis.__FSM_CANOPY_STUCK_STATE__ || typeof globalThis.__FSM_CANOPY_STUCK_STATE__ !== "object") {
       globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
     }
+    if (!c.preserveHighCenteredState || !globalThis.__FSM_BARRICADE_REV_STATE__ || typeof globalThis.__FSM_BARRICADE_REV_STATE__ !== "object") {
+      globalThis.__FSM_BARRICADE_REV_STATE__ = { streak: 0, lastSign: 1, movedSec: 0 };
+    }
+    if (!c.preserveHighCenteredState) {
+      globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
+      globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
+    }
     const hcOpt = globalThis.__FSM_HIGH_CENTERED_STATE__;
     const canopyOpt = globalThis.__FSM_CANOPY_STUCK_STATE__;
+    const barricadeRevState = globalThis.__FSM_BARRICADE_REV_STATE__;
+    if (!Number.isFinite(Number(barricadeRevState.streak))) barricadeRevState.streak = 0;
+    if (!Number.isFinite(Number(barricadeRevState.lastSign)) || barricadeRevState.lastSign === 0) barricadeRevState.lastSign = 1;
+    if (!Number.isFinite(Number(barricadeRevState.movedSec))) barricadeRevState.movedSec = 0;
+    let barricadeEscActive = false;
+    let blueFlashBoxedSec = 0;
+    let inVehPoliceLastStep = -1;
+    let inVehPoliceLastTSec = -1;
     if (!Number.isFinite(Number(canopyOpt.stuckSec))) canopyOpt.stuckSec = 0;
     if (!Number.isFinite(Number(canopyOpt.trapCycles))) canopyOpt.trapCycles = 0;
     if (!Number.isFinite(Number(canopyOpt.progressSec))) canopyOpt.progressSec = 0;
@@ -550,6 +565,8 @@
       canopyOpt.trapCycles = 0;
       canopyOpt.progressSec = 0;
       canopyOpt.anchorHudMiles = null;
+      barricadeRevState.streak = 0;
+      barricadeRevState.movedSec = 0;
       zeroDispUnstuckFails = 0;
     }
     let prevStuckRevCountHc = 0;
@@ -1348,8 +1365,42 @@
         // Only break away to `evade_police_sf` on `>= 3★`, physical police box-in (`>= 2.0s`, or `>= 7.5s` within
         // `<= 0.08 mi` under `1★`), loud alley cruiser siren (`>= 0.78` for `>= 2.0s`), alley cover timeout (`>= 20.0s`),
         // `on_foot`, or no Pay 'n' Spray GPS yet!
+        // v197 P0 (E228 c15@4220..4365 Cop `219` solid-blue `w111` 1★ box-in):
+        // Even when Vision omits `wantedLevel`, solid royal-blue minimap flash (`wA,wL,wR >= 0.90, waterFrac < 0.08`)
+        // latched in `__INVEH_POLICE_BLUE_FLASH_SEC__ > 0` with zero optical flow (`flow < 0.014`) for >= 2.0s
+        // proves we are physically boxed-in by a cruiser — route straight into `evade_police_sf` (`evade_police_drive`)!
+        const mgBlueTop = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+        const solidBlueTopNow = Boolean(
+          obs.s1 !== "in_water" &&
+          mgBlueTop &&
+          (Number(mgBlueTop.waterAhead) || 0) >= 0.90 &&
+          (Number(mgBlueTop.waterLeft) || 0) >= 0.90 &&
+          (Number(mgBlueTop.waterRight) || 0) >= 0.90 &&
+          (Number(obs.waterFrac) || 0) < 0.08
+        );
+        if (solidBlueTopNow && inVehStealthOpt) {
+          globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 6.0;
+          globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
+        }
+        const blueFlashLatchedTop = (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0;
+        const hasFlowTopBox = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const flowTopBox = hasFlowTopBox ? Number(obs.flowMagMean) : 99.0;
+        if (blueFlashLatchedTop && inVehStealthOpt && hasFlowTopBox && flowTopBox < 0.014 && (!egoStealthInfo.hasEgoField || egoStealthInfo.egoSpeed < 0.12)) {
+          blueFlashBoxedSec += dt;
+        } else if (!blueFlashLatchedTop || (hasFlowTopBox && flowTopBox >= 0.025)) {
+          blueFlashBoxedSec = 0;
+        } else {
+          blueFlashBoxedSec = Math.max(0, blueFlashBoxedSec - dt * 0.5);
+        }
+        const blueFlashBoxedBreakout = Boolean(
+          !nearBayFinish1StarOpt &&
+          blueFlashLatchedTop &&
+          inVehStealthOpt &&
+          (blueFlashBoxedSec + 1e-6) >= 2.0
+        );
         const boxInBreakSecOpt = nearBayFinish1StarOpt ? 7.5 : 2.0;
         const stayOnPayNSprayStealthOpt = Boolean(
+          !blueFlashBoxedBreakout &&
           inVehStealthOpt &&
           hasPayNSprayRouteOpt &&
           wantedLvlOpt <= 2 &&
@@ -1357,7 +1408,8 @@
           alleyStealthWaitSec < 20.0 &&
           alleyHighSirenSec < 2.0
         );
-        if (destHomingEvadeSuppressSec <= 0 && wantedNowOpt && !stayOnPayNSprayStealthOpt) {
+        if (destHomingEvadeSuppressSec <= 0 && (wantedNowOpt || blueFlashBoxedBreakout) && !stayOnPayNSprayStealthOpt) {
+          blueFlashBoxedSec = 0;
           survivalInterrupts++;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
@@ -3202,7 +3254,7 @@
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
         } else if (!activeTag || activeIsOverridableForReverse) {
-          const effStraightBackSec = guardrailActiveRevSteer ? 0.30 : STRAIGHT_BACK_SEC;
+          const effStraightBackSec = guardrailActiveRevSteer ? 0.30 : (barricadeEscActive ? 0.35 : STRAIGHT_BACK_SEC);
           const inStraightBackPhase = egoUnstuckElapsedSec < effStraightBackSec;
           act.l2 = egoUnstuckRevL2;
           act.r2 = 0;
@@ -3231,6 +3283,7 @@
             egoUnstuckElapsedSec = 0;
             egoRevBlockedSec = 0;
             egoRevMovedOnce = false;
+            barricadeEscActive = false;
             egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
             stuckThrottleSec = 0;
             wallWedgeTimer = 0;
@@ -4333,6 +4386,25 @@
                 revSteer = grAdj1.revSteer;
                 revDur = grAdj1.revDur;
               }
+              // v197 P1 (E228 c15 `181 ft` BRAWLS dead-end construction barricade 1m reverse oscillation cure!):
+              // Persist consecutive low-displacement reverse streak across 12s slices (`barricadeRevState`):
+              // on >=2nd consecutive trigger without 2s of clean street rolling (outside tight Pay 'n' Spray bay doorway),
+              // escalate to 2.8s hard opposite-lock reverse (`|lx| >= 0.85`, short 0.35s straight phase) flipping opposite
+              // of the previous reverse sign so the vehicle actually pivots out around dead-end barricades!
+              barricadeRevState.streak = (Number(barricadeRevState.streak) || 0) + 1;
+              barricadeRevState.movedSec = 0;
+              const inTightBayForBarricade1 = Boolean(liveDestInH && liveDestDistH <= 0.30);
+              barricadeEscActive = false;
+              if (!guardrailActiveRevSteer && barricadeRevState.streak >= 2 && !inTightBayForBarricade1 && (repeatStuckStreak <= 1 || sinceDestInMinimapSec <= 12.0)) {
+                barricadeEscActive = true;
+                revDur = Math.max(revDur, 2.8);
+                const oppBarSign1 = (Number(barricadeRevState.lastSign) || 1) >= 0 ? -1.0 : 1.0;
+                const magBar1 = Math.max(Math.abs(revSteer), 0.85);
+                revSteer = clamp(oppBarSign1 * magBar1, -0.95, 0.95);
+              }
+              if (Math.abs(revSteer) >= 0.10) {
+                barricadeRevState.lastSign = revSteer >= 0 ? 1 : -1;
+              }
               unstuckCount++;
               stuckReversesInSlice++;
               lastRevSteerUsed = revSteer;
@@ -4475,6 +4547,21 @@
               const grAdjB = armGuardrailReverseIfNeeded(obs, uL, uR, revSteerB, revDurB);
               revSteerB = grAdjB.revSteer;
               revDurB = grAdjB.revDur;
+            }
+            // v197 P1: Mirror cross-slice escalating 2.8s hard opposite-lock barricade reverse on burnout-pin retries too!
+            barricadeRevState.streak = (Number(barricadeRevState.streak) || 0) + 1;
+            barricadeRevState.movedSec = 0;
+            const inTightBayForBarricadeB = Boolean(liveDestInH && liveDestDistH <= 0.30);
+            barricadeEscActive = false;
+            if (!guardrailActiveRevSteer && barricadeRevState.streak >= 2 && !inTightBayForBarricadeB && (repeatStuckStreak <= 1 || sinceDestInMinimapSec <= 12.0)) {
+              barricadeEscActive = true;
+              revDurB = Math.max(revDurB, 2.8);
+              const oppBarSignB = (Number(barricadeRevState.lastSign) || 1) >= 0 ? -1.0 : 1.0;
+              const magBarB = Math.max(Math.abs(revSteerB), 0.85);
+              revSteerB = clamp(oppBarSignB * magBarB, -0.95, 0.95);
+            }
+            if (Math.abs(revSteerB) >= 0.10) {
+              barricadeRevState.lastSign = revSteerB >= 0 ? 1 : -1;
             }
             unstuckCount++;
             stuckReversesInSlice++;
@@ -5562,18 +5649,89 @@
         (S_wantedCheck && typeof S_wantedCheck.isWantedNow === "function" && S_wantedCheck.isWantedNow(obs, ctx))
       );
       const policeFlashActive = minimapGeoFlashing || isWantedWedgedNow;
-      // v194 (E225 c14@1831 -> c15 `落網` BUSTED cure):
-      // Detect any active police pursuit / siren / red-blue flash / crime-reported OCR so we NEVER voluntarily step
-      // out of the car into handcuffs via premature `zeroDispUnstuckFails` or `openRoadDestroyedEngineBail`!
+      // v194 + v197 P0 (E228 c15@4330..4365 Cop `219` solid royal-blue `w111` 1★ minimap bailout -> `投降`/`落網`!):
+      // Maintain a non-zombie `stepDelta * dt`-decayed `6.0s` in-vehicle police-flash veto latch across alternating
+      // blue (`wA,wL,wR >= 0.90, waterFrac < 0.08`) <-> red (`lc=0, w=[0,0,0]`) flashes & 12s slice boundaries!
       const sirenBailOpt = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
       const ocrBailStrOpt = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample.join(" ") : "";
       const crimeOcrBailOpt = /犯罪行為遭通報|通緝|警方/.test(ocrBailStrOpt);
+      const mgBailOpt = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+      const solidBlueInVehFlashNow = Boolean(
+        obs.s1 !== "in_water" &&
+        mgBailOpt &&
+        (Number(mgBailOpt.waterAhead) || 0) >= 0.90 &&
+        (Number(mgBailOpt.waterLeft) || 0) >= 0.90 &&
+        (Number(mgBailOpt.waterRight) || 0) >= 0.90 &&
+        (Number(obs.waterFrac) || 0) < 0.08
+      );
+      const wantedForMapGuardOpt = Boolean(
+        S_wantedCheck && typeof S_wantedCheck.isWantedForMapGuard === "function" && S_wantedCheck.isWantedForMapGuard(obs, ctx)
+      );
+      {
+        const stepP = ctx ? Number(ctx.stepCount) : NaN;
+        const tSecP = (obs.tSec !== undefined && obs.tSec !== null && Number.isFinite(Number(obs.tSec))) ? Number(obs.tSec) : NaN;
+        if (obs.s1 === "loading" || obs.s1 === "cutscene" || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "on_foot") {
+          globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
+          globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
+          if (Number.isFinite(stepP)) inVehPoliceLastStep = stepP;
+          if (Number.isFinite(tSecP)) inVehPoliceLastTSec = tSecP;
+        } else {
+          let decayP = dt;
+          if (Number.isFinite(stepP)) {
+            if (inVehPoliceLastStep >= 0 && stepP > inVehPoliceLastStep) {
+              decayP = Math.max(decayP, Math.min(stepP - inVehPoliceLastStep, 10000) * dt);
+            }
+            inVehPoliceLastStep = stepP;
+          }
+          if (Number.isFinite(tSecP)) {
+            if (inVehPoliceLastTSec >= 0 && tSecP > inVehPoliceLastTSec) {
+              decayP = Math.max(decayP, Math.min(tSecP - inVehPoliceLastTSec, 60.0));
+            }
+            inVehPoliceLastTSec = tSecP;
+          }
+          const prevV = Number(globalThis.__INVEH_POLICE_FLASH_VETO_SEC__) || 0;
+          const prevB = Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0;
+          globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = Math.max(0, prevV - decayP);
+          globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = Math.max(0, prevB - decayP);
+          if (solidBlueInVehFlashNow) {
+            globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 6.0;
+            globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
+          } else if (isWantedWedgedNow || wantedForMapGuardOpt || sirenBailOpt >= 0.35 || crimeOcrBailOpt) {
+            globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
+          }
+        }
+      }
+      const inVehPoliceBlueFlashVetoActive = (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0;
+      const inVehPoliceFlashVetoActive = (Number(globalThis.__INVEH_POLICE_FLASH_VETO_SEC__) || 0) > 0;
       const isPoliceActiveForBailoutOpt = Boolean(
         isWantedWedgedNow ||
+        wantedForMapGuardOpt ||
+        inVehPoliceFlashVetoActive ||
+        solidBlueInVehFlashNow ||
         sirenBailOpt >= 0.35 ||
         (minimapGeoFlashing && (gpsActiveNow || obs.s1 === "in_vehicle")) ||
         crimeOcrBailOpt
       );
+      // v197 P1: Reset barricade reverse streak once genuine clean street rolling persists >= 2.0s!
+      if (
+        inDrivingContext &&
+        !isActiveReverseNow &&
+        (
+          openRoadRollingProven ||
+          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.14 && (!hasMmDiffWedged || mmDiffWedged >= 4.0)) ||
+          (hasMmDiffWedged && mmDiffWedged >= 6.0 && (!hasFlowWedged || flowMagWedged >= 0.022))
+        )
+      ) {
+        barricadeRevState.movedSec = (Number(barricadeRevState.movedSec) || 0) + dt;
+        if (barricadeRevState.movedSec >= 2.0) {
+          barricadeRevState.streak = 0;
+          barricadeRevState.movedSec = 0;
+        }
+      } else if (isActiveReverseNow) {
+        barricadeRevState.movedSec = 0;
+      } else {
+        barricadeRevState.movedSec = Math.max(0, (Number(barricadeRevState.movedSec) || 0) - dt * 0.5);
+      }
       const rawHeadingWedged = (obs.minimapNav && obs.minimapNav.arrowHeadingDeg !== undefined && Number.isFinite(Number(obs.minimapNav.arrowHeadingDeg)))
         ? Number(obs.minimapNav.arrowHeadingDeg)
         : ((obs.arrowHeadingDeg !== undefined && obs.arrowHeadingDeg !== null && Number.isFinite(Number(obs.arrowHeadingDeg)))
@@ -5729,6 +5887,8 @@
           const needZeroDispFailsToBail = isProtectedSellRouteCar ? 5 : 2;
           const suppressZeroDispBailPolice = Boolean(
             isWantedWedgedNow ||
+            inVehPoliceFlashVetoActive ||
+            solidBlueInVehFlashNow ||
             sirenBailOpt >= 0.35 ||
             crimeOcrBailOpt ||
             (isProtectedSellRouteCar && isPoliceActiveForBailoutOpt)
@@ -5879,13 +6039,61 @@
           hcOpt.zeroFlowSec += dt;
           const hcNeedFails = isProtectedSellRouteCar ? 5 : 2;
           const hcNeedSec = isProtectedSellRouteCar ? 35.0 : 13.5;
-          if (
+          const hcWouldAbandonNow = Boolean(
             !isActiveReverseNow &&
             !activelyBreakingFreeNow &&
-            (isWantedWedgedNow || !hasMmDiffWedged || mmDiffWedged < 2.0) &&
+            (isWantedWedgedNow || inVehPoliceFlashVetoActive || !hasMmDiffWedged || mmDiffWedged < 2.0) &&
             ((hcOpt.failedUnstucks >= hcNeedFails && (hcOpt.zeroFlowSec + 1e-6) >= hcNeedSec) ||
               (!isProtectedSellRouteCar && hcOpt.evadeInterrupted && hcOpt.failedUnstucks >= 1 && (hcOpt.zeroFlowSec + 1e-6) >= 13.5))
-          ) {
+          );
+          // v197 P0 (E228 c15@4345 Cop `219` solid-blue `w111` 1★ bailout -> `投降`/`落網` cure!):
+          // NEVER press `triangle` (`pos:abandon_stubborn_car_exit`) into a cop cruiser's headlights while
+          // solid-blue `w111` flash is latched OR before `evade_police_sf` has even attempted a breakout!
+          // Route wedged cop-box-in straight into `evade_police_sf` (`pos:evade_police_drive`) — strictly
+          // preserving Pit Stop 180/180b `E173 c08->c09` high-centered curb abandon (where `evadeInterrupted=true` & no `w111`)!
+          const hcPoliceBailoutVetoedNow = Boolean(
+            hcWouldAbandonNow && (
+              inVehPoliceBlueFlashVetoActive ||
+              solidBlueInVehFlashNow ||
+              (isProtectedSellRouteCar && inVehPoliceFlashVetoActive && !hcOpt.evadeInterrupted)
+            )
+          );
+          if (hcPoliceBailoutVetoedNow) {
+            hcOpt.zeroFlowSec = Math.min(hcOpt.zeroFlowSec, 6.0);
+            hcOpt.evadeInterrupted = true;
+            if (!c.disableSurvivalReflex && typeof ctx.call === "function") {
+              survivalInterrupts++;
+              egoStuckTimer = 0;
+              fastCrashStuckSec = 0;
+              openRoadDeadStopSec = 0;
+              wallWedgeTimer = 0;
+              egoUnstuckLeftSec = 0;
+              stuckThrottleSec = 0;
+              unstuckLeftSec = 0;
+              const evWedgedRes = yield* ctx.call("evade_police_sf", Object.assign({
+                maxDurationSec: 18.0,
+                causalVehicleLatch: true,
+                preserveHighCenteredState: true,
+              }, c.evadePolice || {}));
+              sinceWantedSec = 0;
+              elapsed += (evWedgedRes && Number(evWedgedRes.elapsed)) ? Number(evWedgedRes.elapsed) : dt;
+              continue;
+            } else {
+              // Standalone shield (disableSurvivalReflex=true): break out via 2.8s hard opposite-lock reverse instead of stepping out!
+              const oppPolSign = (Number(barricadeRevState.lastSign) || 1) >= 0 ? -1.0 : 1.0;
+              barricadeRevState.lastSign = oppPolSign;
+              barricadeEscActive = true;
+              egoUnstuckSteer = oppPolSign * 0.85;
+              egoUnstuckRevL2 = 0.90;
+              egoUnstuckElapsedSec = dt;
+              egoUnstuckLeftSec = Math.max(0, 2.8 - dt);
+              act.l2 = 0.90;
+              act.r2 = 0;
+              act.lx = egoUnstuckSteer;
+              activeTag = makeTag("ego_stuck_rev", toggles, true);
+              emergencyShieldActive = true;
+            }
+          } else if (hcWouldAbandonNow) {
             hcOpt.zeroFlowSec = 0;
             hcOpt.failedUnstucks = 0;
             hcOpt.moveResetSec = 0;
@@ -6259,6 +6467,23 @@
               const grAdjW = armGuardrailReverseIfNeeded(obs, uL, uR, awaySteer, revDur);
               awaySteer = grAdjW.revSteer;
               revDur = grAdjW.revDur;
+            }
+            // v197 P1 (E228 c15 `181 ft` BRAWLS dead-end construction barricade 1m reverse oscillation cure!):
+            // Mirror cross-slice escalating 2.8s hard opposite-lock reverse (`|lx| >= 0.85`, short 0.35s straight phase,
+            // alternating L/R opposite of `barricadeRevState.lastSign`) on wallWedge / zeroDispWedged / hoodPin triggers too!
+            barricadeRevState.streak = (Number(barricadeRevState.streak) || 0) + 1;
+            barricadeRevState.movedSec = 0;
+            const inTightBayForBarricadeW = Boolean(liveDestInH && liveDestDistH <= 0.30);
+            barricadeEscActive = false;
+            if (!guardrailActiveRevSteer && barricadeRevState.streak >= 2 && !inTightBayForBarricadeW && (repeatStuckStreak <= 1 || sinceDestInMinimapSec <= 12.0)) {
+              barricadeEscActive = true;
+              revDur = Math.max(revDur, 2.8);
+              const oppBarSignW = (Number(barricadeRevState.lastSign) || 1) >= 0 ? -1.0 : 1.0;
+              const magBarW = Math.max(Math.abs(awaySteer), 0.85);
+              awaySteer = clamp(oppBarSignW * magBarW, -0.95, 0.95);
+            }
+            if (Math.abs(awaySteer) >= 0.10) {
+              barricadeRevState.lastSign = awaySteer >= 0 ? 1 : -1;
             }
             unstuckCount++;
             stuckReversesInSlice++;

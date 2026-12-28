@@ -26477,6 +26477,117 @@ test("Pit Stop 227 (v196 P2 — 4/4 `白狗巴士` Commercial Bus Rejection on E
   assert.equal(exitedOnStreet, true, "reaching open street asphalt (rf=0.35, flow=0.035) must exit patio escape cleanly!");
 });
 
+// ---------------------------------------------------------------------------
+// Pit Stop 228 (v197 — #1678/#1679 E228 c15):
+//   #556 v197 P0 In-Vehicle Solid Royal-Blue `w111` 1★ Police-Bailout Hard-Veto & Evade Routing (E228 c15@4330..4365)
+//   #557 v197 P1 Dead-End Construction Barricade Escalating 2.8s Hard Opposite-Lock Reverse (E228 c15 181ft BRAWLS)
+// ---------------------------------------------------------------------------
+test("Pit Stop 228 (v197 P0 — 1/2 In-Vehicle Solid Royal-Blue `w111` 1★ Police-Bailout Hard-Veto & Evade Routing on E228 c15@4330..4365): (a) solid royal-blue `w111` flash (`w=[1,0.93,1], lc=0.91, wf=0.0005, siren=0, isWanted=undefined`) followed by red-half `lc=0, w=[0,0,0]` with wedged `hcOpt` emits ZERO `pos:abandon_stubborn_car_exit` / `triangle` presses and routes straight into `evade_police_sf` (`pos:evade_police_drive`, 0 K6, 0 `r2+l2`), (b) non-zombie step-jump decay: +400 steps (+8s) on clean 0★ decays `__INVEH_POLICE_FLASH_VETO_SEC__` & `__INVEH_POLICE_BLUE_FLASH_SEC__` to 0!", () => {
+  // (a) Cop 219 solid-blue `w111` flash -> alternating red-half at hcOpt threshold -> ZERO bailout, routes to evade_police_drive!
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 36.0, failedUnstucks: 5, moveResetSec: 0, evadeInterrupted: false };
+  h.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    preserveHighCenteredState: true,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let sawBailout = 0, sawEvadeDrive = 0;
+  for (let i = 0; i < 25; i++) {
+    const isBlueHalf = i < 4;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.0, minimapDiff: 0.2, flowMagMean: 0.001, motion: 0.2, waterFrac: 0.0005,
+      audio: { active: true, siren: 0.0 },
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      corridorDepth9: [0.6, 0.6, 0.65, 0.7, 0.75, 0.7, 0.65, 0.6, 0.6],
+      corridorRoad9: [0.5, 0.5, 0.6, 0.7, 0.7, 0.7, 0.6, 0.5, 0.5],
+      minimapGeo: isBlueHalf
+        ? { waterAhead: 1.0, waterLeft: 0.93, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.91 }
+        : { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:abandon_stubborn_car_exit" || (r.action.buttons || []).includes("triangle")) sawBailout++;
+    if (r.action.tag === "pos:evade_police_drive" || r.action.tag === "pos:evade_police_rev") sawEvadeDrive++;
+  }
+  assert.equal(sawBailout, 0, `w111 solid-blue 1★ flash MUST hard-veto abandon_stubborn_car_exit / triangle, got ${sawBailout}`);
+  assert.ok(sawEvadeDrive >= 5, `wedged cop-box-in on w111 MUST route straight into evade_police_sf (evade_police_drive), got ${sawEvadeDrive}`);
+
+  // (b) Non-zombie time-jump decay check (+8.0s gap on clean 0★)
+  const hDec = createHost({ matcher: () => 0.0 });
+  hDec.start("opt_a_toggle_shield", { durationSec: 10.0, preserveHighCenteredState: true, disableSurvivalReflex: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  hDec.tick(makeObs({
+    dt: 0.02, tSec: 10.0, s1: "in_vehicle", engineRunning: true, waterFrac: 0.0,
+    minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.94 },
+  }));
+  assert.equal(Number(hDec.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 6.0);
+  // Advance +8.0s on clean 0★ with zero intermediate calls -> MUST decay both latches straight to 0!
+  hDec.tick(makeObs({
+    dt: 0.02, tSec: 18.0, s1: "in_vehicle", engineRunning: true, waterFrac: 0.0,
+    minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.8, landBearing: 0.0, landConf: 0.95 },
+  }));
+  assert.equal(Number(hDec.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 0, "+8s gap MUST decay blue flash latch to 0!");
+  assert.equal(Number(hDec.sandbox.__INVEH_POLICE_FLASH_VETO_SEC__), 0, "+8s gap MUST decay police veto latch to 0!");
+});
+
+test("Pit Stop 228 (v197 P1 — 2/2 Dead-End Construction Barricade Escalating 2.8s Hard Opposite-Lock Reverse on E228 c15 181ft BRAWLS): (a) across 2 consecutive low-displacement `ego_stuck_rev` triggers (persisting across 12s slice boundary via `preserveHighCenteredState: true`), the 2nd reverse escalates to `>= 2.7s` with hard opposite-lock `|lx| >= 0.85` after `<= 0.4s` straight-back (flipping opposite of 1st reverse sign, 0 K6, 0 `r2+l2`), (b) >= 2.0s clean street rolling resets `__FSM_BARRICADE_REV_STATE__.streak` back to 0!", () => {
+  // (a) Slice 1 triggers 1st reverse; Slice 2 (`preserveHighCenteredState: true`) triggers 2nd reverse -> escalates to 2.8s hard opposite-lock!
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__FSM_BARRICADE_REV_STATE__ = { streak: 1, lastSign: 1, movedSec: 0 };
+  h.start("opt_a_toggle_shield", {
+    durationSec: 10.0,
+    preserveHighCenteredState: true,
+    vehicleConfirmedDriven: true,
+    causalVehicleLatch: true,
+    disableSurvivalReflex: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let revTicks = 0, hardOppLockTicks = 0;
+  for (let i = 0; i < 65; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: i === 0 ? 0.10 : 0.0, minimapDiff: 0.1, flowMagMean: 0.002, motion: 0.1,
+      upperHoodLCR: [0.32, 0.25, 0.35],
+      corridorDepth9: [0.5, 0.45, 0.4, 0.3, 0.25, 0.3, 0.4, 0.45, 0.5],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:ego_stuck_rev") {
+      revTicks++;
+      if (r.action.lx <= -0.84) hardOppLockTicks++;
+    } else if (revTicks > 0) {
+      break;
+    }
+  }
+  assert.ok(revTicks >= 27, `2nd consecutive barricade ego_stuck_rev MUST escalate to ~2.8s (>=27 ticks @0.1s), got ${revTicks}`);
+  assert.ok(hardOppLockTicks >= 22, `2nd barricade reverse MUST hold hard opposite-lock lx <= -0.85 (opposite of lastSign=+1) after <=0.35s straight phase, got ${hardOppLockTicks}`);
+
+  // (b) 2.5s of clean rolling (`egoSpeed=0.25, mm=6.0`) resets streak to 0!
+  h.start("opt_a_toggle_shield", {
+    durationSec: 4.0,
+    preserveHighCenteredState: true,
+    disableSurvivalReflex: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  for (let i = 0; i < 25; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.25, minimapDiff: 6.5, flowMagMean: 0.04, motion: 8.0,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+    }));
+    if (r.done) break;
+  }
+  assert.equal(Number(h.sandbox.__FSM_BARRICADE_REV_STATE__.streak), 0, ">= 2.0s clean street driving MUST reset barricade reverse streak to 0!");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
