@@ -543,6 +543,7 @@
       globalThis.__INVEH_POLICE_LAST_STEP__ = -1;
       globalThis.__INVEH_POLICE_LAST_TSEC__ = -1;
       globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
+      globalThis.__FSM_EVADE_BLUE_REV_STATE__ = { count: 0, lastSign: 1 };
     }
     const hcOpt = globalThis.__FSM_HIGH_CENTERED_STATE__;
     const canopyOpt = globalThis.__FSM_CANOPY_STUCK_STATE__;
@@ -667,6 +668,9 @@
       canopyOpt.anchorHudMiles = null;
       barricadeRevState.streak = 0;
       barricadeRevState.movedSec = 0;
+      if (globalThis.__FSM_EVADE_BLUE_REV_STATE__ && typeof globalThis.__FSM_EVADE_BLUE_REV_STATE__ === "object") {
+        globalThis.__FSM_EVADE_BLUE_REV_STATE__.count = 0;
+      }
       zeroDispUnstuckFails = 0;
     }
     let prevStuckRevCountHc = 0;

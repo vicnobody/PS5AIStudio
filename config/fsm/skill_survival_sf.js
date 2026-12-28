@@ -934,6 +934,75 @@
     }
     const hcEv = globalThis.__FSM_HIGH_CENTERED_STATE__;
     hcEv.evadeInterrupted = true;
+    // v199 P1 (#1692/#1693 E230 c16@4406..4427 -> c18_incident_busted `-93s`!):
+    // Separate cross-slice counter (keeps `__FSM_HIGH_CENTERED_STATE__` exact 4-key Pit Stop 180 shape!)
+    // tracking escalated `2.8s` opposite-lock reverse breakout cycles under live blue police flash.
+    if (!c.preserveHighCenteredState || !globalThis.__FSM_EVADE_BLUE_REV_STATE__ || typeof globalThis.__FSM_EVADE_BLUE_REV_STATE__ !== "object") {
+      globalThis.__FSM_EVADE_BLUE_REV_STATE__ = { count: 0, lastSign: 1 };
+    }
+    const evBlueRev = globalThis.__FSM_EVADE_BLUE_REV_STATE__;
+    function syncEvadeBluePoliceFlashLatch(obsEv, dtEv) {
+      const oEv = obsEv || {};
+      const s1Ev = String(oEv.s1 || oEv.s1State || "");
+      const mgEv = (oEv.minimapGeo && typeof oEv.minimapGeo === "object") ? oEv.minimapGeo : null;
+      const wA = mgEv ? (Number(mgEv.waterAhead) || 0) : 0;
+      const wL = mgEv ? (Number(mgEv.waterLeft) || 0) : 0;
+      const wR = mgEv ? (Number(mgEv.waterRight) || 0) : 0;
+      const wfEv = Number(oEv.waterFrac) || 0;
+      const liveBlueEv = Boolean(
+        s1Ev !== "in_water" &&
+        s1Ev !== "loading" &&
+        s1Ev !== "cutscene" &&
+        s1Ev !== "menu" &&
+        s1Ev !== "map" &&
+        wA >= 0.90 &&
+        (wL >= 0.70 || wR >= 0.70) &&
+        wfEv < 0.08
+      );
+      const stepEv = (ctx && ctx.stepCount !== undefined && ctx.stepCount !== null && Number.isFinite(Number(ctx.stepCount)))
+        ? Number(ctx.stepCount)
+        : ((typeof __stepCount === "number" && Number.isFinite(__stepCount)) ? __stepCount : NaN);
+      const tSecEv = (oEv.tSec !== undefined && oEv.tSec !== null && Number.isFinite(Number(oEv.tSec))) ? Number(oEv.tSec) : NaN;
+      const lastStepEv = Number.isFinite(Number(globalThis.__INVEH_POLICE_LAST_STEP__)) ? Number(globalThis.__INVEH_POLICE_LAST_STEP__) : -1;
+      const lastTSecEv = Number.isFinite(Number(globalThis.__INVEH_POLICE_LAST_TSEC__)) ? Number(globalThis.__INVEH_POLICE_LAST_TSEC__) : -1;
+      if (s1Ev === "loading" || s1Ev === "cutscene" || s1Ev === "menu" || s1Ev === "map") {
+        globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
+        globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
+        globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
+        if (Number.isFinite(stepEv)) globalThis.__INVEH_POLICE_LAST_STEP__ = stepEv;
+        if (Number.isFinite(tSecEv)) globalThis.__INVEH_POLICE_LAST_TSEC__ = tSecEv;
+        return { liveBlueNow: false, blueFlashActive: false };
+      }
+      const isNewStepEv = !Number.isFinite(stepEv) || stepEv !== lastStepEv;
+      if (isNewStepEv) {
+        let decEv = dtEv;
+        if (Number.isFinite(stepEv)) {
+          if (lastStepEv >= 0 && stepEv > lastStepEv) {
+            decEv = Math.min(stepEv - lastStepEv, 10000) * dtEv;
+          }
+          globalThis.__INVEH_POLICE_LAST_STEP__ = stepEv;
+        }
+        if (Number.isFinite(tSecEv)) {
+          if (lastTSecEv >= 0 && tSecEv > lastTSecEv) {
+            decEv = Math.max(decEv, Math.min(tSecEv - lastTSecEv, 60.0));
+          }
+          globalThis.__INVEH_POLICE_LAST_TSEC__ = tSecEv;
+        }
+        const prevB = Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0;
+        const prevV = Number(globalThis.__INVEH_POLICE_FLASH_VETO_SEC__) || 0;
+        globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = Math.max(0, prevB - decEv);
+        globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = Math.max(0, prevV - decEv);
+      }
+      if (liveBlueEv) {
+        globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 6.0;
+        globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
+        globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
+      }
+      return {
+        liveBlueNow: liveBlueEv,
+        blueFlashActive: Boolean(liveBlueEv || (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0),
+      };
+    }
     let hcFastRollEvSec = 0;
     let evadeActiveMovingTagSec = 0;
     let evadeActiveTagPhase = 0;
@@ -1076,23 +1145,20 @@
         s1 === "on_foot" && C && typeof C.detectKnockdownStandUpOcr === "function" && C.detectKnockdownStandUpOcr(obs)
       );
       const liveOnFootPoliceEvNow = Boolean(s1 === "on_foot" && isLiveOnFootPoliceSignalNow(obs, ctx));
-      const mgInVehEv = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+      const evBlueSync = syncEvadeBluePoliceFlashLatch(obs, dt);
+      const evadeBluePoliceActive = evBlueSync.blueFlashActive;
       const liveInVehBlueFlashEvNow = Boolean(
-        s1 === "in_vehicle" &&
-        mgInVehEv &&
-        (Number(mgInVehEv.waterAhead) || 0) >= 0.90 &&
-        (Number(mgInVehEv.waterLeft) || 0) >= 0.90 &&
-        (Number(mgInVehEv.waterRight) || 0) >= 0.90 &&
-        (Number(obs.waterFrac) || 0) < 0.08
+        (s1 === "in_vehicle" || everInVehicle) && evBlueSync.liveBlueNow
       );
       if (!isWantedNow(obs, ctx) && !isKnockedDownEvNow && !liveOnFootPoliceEvNow && !liveInVehBlueFlashEvNow) {
         clearSec += dt;
         if (clearSec >= p.clearHoldSec) {
-          // v195b + v197 + v198 (#1671/#1679/#1687): Explicitly clear on-foot & in-vehicle police flash latches when pursuit genuinely clears!
+          // v195b + v197 + v198 + v199 (#1671/#1679/#1687/#1693): Explicitly clear on-foot & in-vehicle police flash latches when pursuit genuinely clears!
           globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
           globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
           globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
           globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
+          evBlueRev.count = 0;
           return {
             ok: true,
             reason: "wanted_cleared",
@@ -2074,14 +2140,43 @@
           evadeMmWedgedSec += dt;
           const wantedLvNow = Number(obs.wantedLevel) || 0;
           const protectDrivable1Star = (wantedLvNow <= 1 && mmEvPre >= 0.20);
-          const minCyclesForBail = protectDrivable1Star ? 4 : 2;
+          const minCyclesForBail = (protectDrivable1Star || evadeBluePoliceActive) ? 4 : 2;
           const minStallForBail = protectDrivable1Star ? 14.0 : 5.5;
           const mmNeedAbandon =
             (evadeMmCycles >= minCyclesForBail && evadeMmTotalStallSec >= minStallForBail) ||
             (evadeMmCycles >= minCyclesForBail && (evadeMmWedgedSec + 1e-6) >= 2.4);
           if (mmNeedAbandon) {
+            if (evadeBluePoliceActive && evBlueRev.count < 4) {
+              // v199 P1 (E230 c16@4406): Under live blue police flash, escalate >= 4 full 2.8s opposite-lock
+              // `evade_police_rev` cycles BEFORE ever permitting `abandon_stubborn_car_exit`!
+              evBlueRev.count++;
+              const oppSignMm = (Number(evBlueRev.lastSign) || 1) >= 0 ? -1.0 : 1.0;
+              evBlueRev.lastSign = oppSignMm;
+              reverseCount++;
+              reverseSteer = oppSignMm * 0.90;
+              reverseL2Mag = 0.95;
+              reverseLeftSec = Math.max(0, 2.8 - dt);
+              evadeMmWedgedSec = 0;
+              evadeMmTotalStallSec = 0;
+              hcEv.zeroFlowSec = Math.min(hcEv.zeroFlowSec, 4.0);
+              evadePrevWasBrake = true;
+              yield {
+                lx: reverseSteer,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0,
+                l2: reverseL2Mag,
+                buttons: [],
+                stage: "driving",
+                tag: "pos:evade_police_rev",
+              };
+              elapsed += dt;
+              continue;
+            }
             evadeMmWedgedSec = 0;
             evadeMmTotalStallSec = 0;
+            evBlueRev.count = 0;
             let abtMm = 0;
             while (abtMm < 0.35 && elapsed < maxDurationSec) {
               const aObsMm = ctx.obs || {};
@@ -2202,6 +2297,34 @@
           if ((evadeFlashWedgedSec + 1e-6) >= 6.0) {
             evadeFlashWedgedSec = 0;
             if (evadeWedgedFails >= 2) {
+              if (evadeBluePoliceActive && evBlueRev.count < 4) {
+                // v199 P1 (E230 c16@4406): Under live blue police flash, escalate >= 4 full 2.8s opposite-lock
+                // `evade_police_rev` cycles BEFORE ever permitting `abandon_stubborn_car_exit`!
+                evBlueRev.count++;
+                const oppSignFl = (Number(evBlueRev.lastSign) || 1) >= 0 ? -1.0 : 1.0;
+                evBlueRev.lastSign = oppSignFl;
+                reverseCount++;
+                reverseSteer = oppSignFl * 0.90;
+                reverseL2Mag = 0.95;
+                reverseLeftSec = Math.max(0, 2.8 - dt);
+                evadeMmWedgedSec = 0;
+                hcEv.zeroFlowSec = Math.min(hcEv.zeroFlowSec, 4.0);
+                evadePrevWasBrake = true;
+                yield {
+                  lx: reverseSteer,
+                  ly: 0,
+                  rx: 0,
+                  ry: 0,
+                  r2: 0,
+                  l2: reverseL2Mag,
+                  buttons: [],
+                  stage: "driving",
+                  tag: "pos:evade_police_rev",
+                };
+                elapsed += dt;
+                continue;
+              }
+              evBlueRev.count = 0;
               let abtEv = 0;
               while (abtEv < 0.35 && elapsed < maxDurationSec) {
                 const aObsEv = ctx.obs || {};
@@ -2291,6 +2414,7 @@
             hcEv.moveResetSec = 0;
             hcFastRollEvSec = 0;
             hcEv.evadeInterrupted = false;
+            evBlueRev.count = 0;
           }
         } else if ((hasFlowEv && flowEv < 0.018 && r2 >= 0.12 && l2 < 0.20) || hcFrozenWheelspinEv) {
           hcEv.moveResetSec = Math.max(0, hcEv.moveResetSec - dt * 0.5);
@@ -2302,11 +2426,46 @@
               ((hcEv.zeroFlowSec + 1e-6) >= 10.5 && hcEv.failedUnstucks >= 2)
             )
           ) {
+            if (evadeBluePoliceActive && evBlueRev.count < 4) {
+              // v199 P1 (E230 c16@4406 -> c18_incident_busted `-93s`!):
+              // Under live blue police flash (`wA>=0.90 && (wL>=0.70 || wR>=0.70)` or latched
+              // `__INVEH_POLICE_BLUE_FLASH_SEC__ > 0`), NEVER press `triangle` into cops after 1-2 short reverses!
+              // Escalate to >= 4 full 2.8s opposite-lock `|lx|=0.90` `evade_police_rev` cycles first, preserving
+              // Pit Stop 68/180 last-resort escape only after all 4 cycles genuinely fail!
+              evBlueRev.count++;
+              const oppSignHc = (Number(evBlueRev.lastSign) || 1) >= 0 ? -1.0 : 1.0;
+              evBlueRev.lastSign = oppSignHc;
+              reverseCount++;
+              reverseSteer = oppSignHc * 0.90;
+              reverseL2Mag = 0.95;
+              reverseLeftSec = Math.max(0, 2.8 - dt);
+              hcEv.zeroFlowSec = Math.min(hcEv.zeroFlowSec, 4.0);
+              pinnedSec = 0;
+              evadeBurnoutPinSec = 0;
+              evadeZeroPedalPinSec = 0;
+              evadeFlashWedgedSec = 0;
+              evadeMmWedgedSec = 0;
+              evadePrevWasBrake = true;
+              yield {
+                lx: reverseSteer,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0,
+                l2: reverseL2Mag,
+                buttons: [],
+                stage: "driving",
+                tag: "pos:evade_police_rev",
+              };
+              elapsed += dt;
+              continue;
+            }
             hcEv.zeroFlowSec = 0;
             hcEv.failedUnstucks = 0;
             hcEv.moveResetSec = 0;
             hcFastRollEvSec = 0;
             hcEv.evadeInterrupted = false;
+            evBlueRev.count = 0;
             let abtHcEv = 0;
             while (abtHcEv < 0.35 && elapsed < maxDurationSec) {
               const aObsHc = ctx.obs || {};
@@ -2716,6 +2875,7 @@
       globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
       globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
       globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
+      evBlueRev.count = 0;
     }
     return {
       ok: true,

@@ -26808,6 +26808,193 @@ test("Pit Stop 229 (v198 P1 — 2/2 Pillar Camera-Clip `s1=\"on_foot\"` `w111` L
   assert.equal(cleanBailTriggered, true, "after +450 step jump cleanly decays latch on 0★ trapped car, normal abandon_stubborn_car_tri MUST still work (non-zombie)!");
 });
 
+// ---------------------------------------------------------------------------
+// Pit Stop 230 (v199 — #1692/#1693 E230 c15@325 & c16@4406 -> c18_incident_busted):
+//   #560 v199 P0 Map Card OCR `雲世售價值` False-Abort Cure (`$3,245` sellable `威皮 公路霸者 GT`, E230 c15@325)
+//   #561 v199 P1 `evade_police_sf` `>= 4 × 2.8s` Hard Opposite-Lock Reverse Escalation Under Live Blue Flash (E230 c16@4406)
+// ---------------------------------------------------------------------------
+test("Pit Stop 230 (v199 P0 — 1/2 Map Card OCR `雲世售價值` False-Abort Cure on E230 c15@325): (a) exact E230 c15@325 `$3,245` `威皮 公路霸者 GT` Map Card with OCR typo `雲世售價值` (+ `售償值`/`出售價`, `註冊費` + 2×`$`, and partial-settle `對...有興趣`) classifies as sellable (`abortOwnCar=false, abortUnsellable=false, missingSellValOnFullDetailCard=false, confirmedStolenSedan=true, vehicleMapCardSellable=true`), (b) Iron Law #2 Own Registered Car (`已登記` OR single-price `出售價值`/`雲世售價值` without `註冊費` & without `有興趣`) STILL sets `abortOwnCar=true`, and unsellable `白狗巴士` / `州際'97班森` STILL set `heavyUnsellableCard=true, abortUnsellable=true`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.globalThis.__FSM_DRIVING_CORE__;
+
+  // (a1) Exact E230 c15@325 OCR payload (`雲世售價值` instead of `出售價值`)
+  const c15Card = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: [
+      "給點顏色噴漆店- 市中心",
+      "5 對威皮公路霸者GT 有興趣",
+      "能提供載具維修與重新噴漆以降",
+      "低辨識度 日 的車廠。店家也會",
+      "收購並登記裝有標準追蹤器的載",
+      "具＆",
+      "雲世售價值",
+      "註冊費",
+      "$3,245",
+      "$10,750",
+    ],
+  });
+  assert.equal(c15Card.abortOwnCar, false, "E230 c15@325 sellable GT must NOT abort as own car!");
+  assert.equal(c15Card.missingSellValOnFullDetailCard, false, "OCR typo `雲世售價值` must NOT trigger missingSellValOnFullDetailCard!");
+  assert.equal(c15Card.abortUnsellable, false, "E230 c15@325 sellable GT must NOT abort as unsellable!");
+  assert.equal(c15Card.confirmedStolenSedan, true, "E230 c15@325 must confirm stolen sellable sedan!");
+  assert.equal(c15Card.vehicleMapCardSellable, true, "E230 c15@325 must classify as vehicleMapCardSellable!");
+
+  // (a2) Missing sell-value label completely, but `註冊費` + 2×`$` prices present
+  const twoPriceCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: [
+      "給點顏色噴漆店 - 市中心",
+      "對威皮公路霸者GT 有興趣",
+      "能提供載具維修與重新噴漆",
+      "收購並登記裝有標準追蹤器的載具",
+      "註冊費",
+      "$3,245",
+      "$10,750",
+    ],
+  });
+  assert.equal(twoPriceCard.abortOwnCar, false);
+  assert.equal(twoPriceCard.abortUnsellable, false);
+  assert.equal(twoPriceCard.vehicleMapCardSellable, true);
+
+  // (a3) Partial-settle card showing `對...有興趣` + `提供載具維修` before prices finish OCRing -> must NOT false-abort as own car or unsellable!
+  const partialInterestCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: [
+      "給點顏色噴漆店 - 市中心",
+      "對威皮公路霸者GT 有興趣",
+      "能提供載具維修與重新噴漆",
+      "低辨識度的車廠。店家也會",
+      "收購並登記裝有標準追蹤器的載具",
+      "0.42 英里",
+    ],
+  });
+  assert.equal(partialInterestCard.abortOwnCar, false, "partial-settle `對...有興趣` card must NEVER false-abort as own car!");
+  assert.equal(partialInterestCard.abortUnsellable, false, "partial-settle `對...有興趣` card must NEVER false-abort as unsellable!");
+
+  // (b) Iron Law #2 Own Registered Car & Unsellable Heavy/Bus/Truck negative controls!
+  const ownRegCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: [
+      "給點顏色噴漆店 - 市中心",
+      "能提供載具維修與重新噴漆",
+      "已登記",
+      "出售價值",
+      "$4,200",
+    ],
+  });
+  assert.equal(ownRegCard.abortOwnCar, true, "Own car with `已登記` MUST abortOwnCar!");
+  assert.equal(ownRegCard.vehicleMapCardSellable, false);
+
+  const ownSinglePriceTypoCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: [
+      "給點顏色噴漆店 - 市中心",
+      "能提供載具維修與重新噴漆",
+      "低辨識度的車廠",
+      "雲世售價值",
+      "$4,200",
+    ],
+  });
+  assert.equal(ownSinglePriceTypoCard.abortOwnCar, true, "Own car with single-price `雲世售價值` & no `註冊費` & no `有興趣` MUST still abortOwnCar!");
+  assert.equal(ownSinglePriceTypoCard.vehicleMapCardSellable, false);
+
+  const busCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: [
+      "給點顏色噴漆店 - 市中心",
+      "對座弗勒白狗巴士沒有興趣",
+      "能提供載具維修與重新噴漆",
+      "低辨識度的車廠",
+      "收購並登記裝有標準追蹤器的載具",
+      "0.30 英里",
+    ],
+  });
+  assert.equal(busCard.heavyUnsellableCard, true);
+  assert.equal(busCard.abortUnsellable, true);
+  assert.equal(busCard.vehicleMapCardSellable, false);
+
+  const bensonCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: [
+      "給點顏色噴漆店 - 市中心",
+      "對州際'97班森沒有興趣",
+      "能提供載具維修與重新噴漆",
+      "低辨識度的車廠",
+      "收購並登記裝有標準追蹤器的載具",
+      "0.30 英里",
+    ],
+  });
+  assert.equal(bensonCard.heavyUnsellableCard, true);
+  assert.equal(bensonCard.abortUnsellable, true);
+  assert.equal(bensonCard.vehicleMapCardSellable, false);
+});
+
+test("Pit Stop 230 (v199 P1 — 2/2 `evade_police_sf` `>= 4 × 2.8s` Opposite-Lock Reverse Escalation Under Live Blue Police Flash on E230 c16@4406): (a) under live blue flash `w=[1.00, 0.77, 1.00]` (even on fence camera-clip `s1='on_foot'` with `egoCarVisible=true`), wedged `hcEv` escalates through 4 alternating `2.8s` hard opposite-lock `|lx|>=0.85, l2=0.95` `pos:evade_police_rev` cycles (0 premature `abandon_stubborn_car_exit` / `triangle`, 0 K6, 0 `r2+l2`), and ONLY permits last-resort `pos:abandon_stubborn_car_exit` once all 4 escalated cycles genuinely fail, (b) live-Swift top-level `__stepCount` (+450 step jump) cleanly decays `__INVEH_POLICE_BLUE_FLASH_SEC__` to 0 (non-zombie)!", () => {
+  // (a) Wedged SUV pinned on sidewalk fence during live `w=[1.00, 0.77, 1.00]` blue flash across 2 slices (`preserveHighCenteredState: true`)
+  const h = createHost({ matcher: () => 0.0 });
+  vm.runInContext("var __stepCount = 10;", h.sandbox);
+  h.sandbox.__FSM_VEHICLE_EVER_MOVED__ = true;
+  h.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.0, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  h.sandbox.__FSM_EVADE_BLUE_REV_STATE__ = { count: 0, lastSign: 1 };
+  let revBursts = 0, prevTag = "", curBurstTicks = 0, maxBurstTicks = 0;
+  let hardOppL = 0, hardOppR = 0, prematureBail = 0, lastResortBail = 0;
+  let stepN = 10;
+  for (let slice = 0; slice < 3 && lastResortBail === 0; slice++) {
+    h.start("evade_police_sf", {
+      maxDurationSec: 22.0,
+      causalVehicleLatch: true,
+      preserveHighCenteredState: true,
+    });
+    for (let i = 0; i < 220; i++) {
+      stepN++;
+      vm.runInContext(`__stepCount = ${stepN}; __ctx.stepCount = undefined;`, h.sandbox);
+      const r = h.tick(makeObs({
+        dt: 0.10, s1: "on_foot", wantedLevel: 1, isWanted: true, engineRunning: false,
+        waterFrac: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, minimapDiff: 1.10, motion: 0.4, rawFrameDiff: 0.5,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.45, cars: [] },
+        upperHoodLCR: [0.65, 0.85, 0.65],
+        corridorDepth9: [0.6, 0.65, 0.7, 0.8, 0.85, 0.8, 0.7, 0.65, 0.6],
+        corridorRoad9: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3],
+        minimapGeo: { waterAhead: 1.00, waterLeft: 0.77, waterRight: 1.00, roadAhead: 0.0, landBearing: 0.0, landConf: 1.00 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0), "strict 0 r2+l2 violation!");
+      const tag = r.action.tag || "";
+      if (tag === "pos:evade_police_rev") {
+        if (prevTag !== "pos:evade_police_rev") {
+          revBursts++;
+          curBurstTicks = 0;
+        }
+        curBurstTicks++;
+        if (curBurstTicks > maxBurstTicks) maxBurstTicks = curBurstTicks;
+        if (r.action.lx <= -0.85) hardOppL++;
+        if (r.action.lx >= 0.85) hardOppR++;
+      }
+      if (tag === "pos:abandon_stubborn_car_exit") {
+        if (revBursts < 4) prematureBail++;
+        else lastResortBail++;
+      }
+      prevTag = tag;
+    }
+  }
+  assert.equal(prematureBail, 0, `MUST emit 0 premature abandon_stubborn_car_exit before 4 escalated reverses under blue flash, got ${prematureBail}`);
+  assert.ok(revBursts >= 4, `MUST execute >= 4 escalated evade_police_rev bursts before last-resort bail, got ${revBursts}`);
+  assert.ok(maxBurstTicks >= 27, `escalated blue-flash reverse MUST hold ~2.8s (>=27 ticks @0.1s), got ${maxBurstTicks}`);
+  assert.ok(hardOppL >= 40 && hardOppR >= 40, `escalated reverses MUST alternate hard opposite-lock |lx|>=0.85 L & R, got L=${hardOppL}, R=${hardOppR}`);
+  assert.ok(lastResortBail >= 1, "after all 4 escalated 2.8s reverses fail on truly wedged car, last-resort abandon_stubborn_car_exit MUST still be permitted!");
+
+  // (b) Non-zombie live-Swift top-level `__stepCount` decay: +450 step jump on clean non-blue frames decays latch to 0!
+  const hDec = createHost({ matcher: () => 0.0 });
+  vm.runInContext("var __stepCount = 10;", hDec.sandbox);
+  hDec.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true, preserveHighCenteredState: true });
+  vm.runInContext("__ctx.stepCount = undefined;", hDec.sandbox);
+  hDec.tick(makeObs({
+    dt: 0.02, s1: "in_vehicle", wantedLevel: 1, isWanted: true, engineRunning: true, waterFrac: 0.0,
+    minimapGeo: { waterAhead: 1.0, waterLeft: 0.77, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0, landConf: 1.0 },
+  }));
+  assert.equal(Number(hDec.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 6.0);
+  vm.runInContext("__stepCount = 465; __ctx.stepCount = undefined;", hDec.sandbox);
+  hDec.tick(makeObs({
+    dt: 0.02, s1: "in_vehicle", wantedLevel: 1, isWanted: true, engineRunning: true, waterFrac: 0.0,
+    minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.9, landBearing: 0.0, landConf: 1.0 },
+  }));
+  assert.equal(Number(hDec.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 0, "+455 live-Swift __stepCount jump MUST decay blue latch to 0 inside evade_police_sf!");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

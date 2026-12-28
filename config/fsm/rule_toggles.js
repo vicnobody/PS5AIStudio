@@ -4072,7 +4072,6 @@
     );
     const hasInterest = Boolean(!unsellableText && /有[興具]趣/.test(compact));
 
-    const hasSellVal = Boolean(compact.indexOf("出售價值") >= 0 || low.indexOf("sell value") >= 0);
     // v169-pit197 (#1354 E197 c01 f=2026 `$2,490` `奧北 艾尼牧斯`): Vision OCR reads `註冊費` as `註冊員`!
     // 188-clip corpus proof: Own Registered Cars NEVER print `註冊*` (they print `已登記`/`個人載具` or omit col 2).
     const hasRegFee = Boolean(/[註注][冊册][費員買賣資]/.test(compact) || low.indexOf("registration") >= 0);
@@ -4094,9 +4093,26 @@
       compact.indexOf("你的載具") >= 0 ||
       low.indexOf("personal vehicle") >= 0
     );
+    // v199 P0 (#1692/#1693 E230 c15@325..330 `$3,245` sellable `威皮 公路霸者 GT` OCR `雲世售價值` false-abort!):
+    // Vision OCR occasionally corrupts the leading `出` of `出售價值` (`雲世售價值`, `售償值`, `出售價`).
+    // Accept those OCR variants, OR (`hasRegFee && hasTwoDollarPrices` when `!ownText && !unsellableText`),
+    // OR confirmed interest (`hasInterest && !unsellableText && !ownText`), so `missingSellValOnFullDetailCard`
+    // NEVER aborts a confirmed interested sellable car while preserving 100% Own Red SUV & unsellable rejections!
+    const hasSellValLabel = Boolean(
+      /出售價值|售[價償]值|出售價/.test(compact) ||
+      low.indexOf("sell value") >= 0
+    );
+    const hasSellVal = Boolean(
+      hasSellValLabel ||
+      (!ownText && !unsellableText && hasRegFee && hasTwoDollarPrices) ||
+      (!ownText && !unsellableText && hasInterest)
+    );
     const hasCard = Boolean(hasDetailBody || hasSellVal || hasRegFee || ownText || unsellableText);
     if (!hasCard) return empty;
-    const abortOwnCar = Boolean(ownText || (hasSellVal && !hasRegFee && !hasTwoDollarPrices && (hasDetailBody || lines.length >= 4)));
+    const abortOwnCar = Boolean(
+      ownText ||
+      (hasSellValLabel && !hasRegFee && !hasTwoDollarPrices && (hasDetailBody || lines.length >= 4))
+    );
     // Pit Stop 92 (#876) + Pit Stop 94 (#883) + v137-pit162 (#1125 E162 c01 `華特羅姆單車`/`單弹`):
     // Any explicit negative/unsellable text (`沒有興趣`/`沒興趣`/`無興趣`/`不感興趣`/`無法`/`不接受`/`不收購`)
     // OR full detail card missing `出售價值` IMMEDIATELY sets `abortUnsellable = true`!
