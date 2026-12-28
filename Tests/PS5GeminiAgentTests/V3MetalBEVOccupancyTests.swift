@@ -1219,6 +1219,137 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertGreaterThan(snapCurb.lowCurbCells, 0, "Coherent 3x3>=4px knee-high concrete curb/planter MUST populate lowCurbCells > 0 (got \(snapCurb.lowCurbCells))")
     }
 
+    func testV331MinimapPersonalCarCyanMaskStopsGpsAndDestSpoof() throws {
+        // `#1910` / `#1919`: Verify Swift `scanMinimapNavigation` masks out Jason's cyan personal-car icon (`±14px` @ 720p)
+        // BEFORE scanning `minimapGpsConf`, `route.active`, `steer4`, and `route.destInMinimap` — while preserving real GPS routes!
+        let w = 1280
+        let h = 720
+        func makeFrame(withRealGPSLine: Bool) throws -> CVPixelBuffer {
+            var pb: CVPixelBuffer?
+            let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:]]
+            let st = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+            XCTAssertEqual(st, kCVReturnSuccess)
+            let buf = try XCTUnwrap(pb)
+            CVPixelBufferLockBaseAddress(buf, [])
+            defer { CVPixelBufferUnlockBaseAddress(buf, []) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buf))
+            let stride = CVPixelBufferGetBytesPerRow(buf)
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+
+            func fillRect(_ x0: Int, _ x1: Int, _ y0: Int, _ y1: Int, _ r: UInt8, _ g: UInt8, _ b: UInt8) {
+                for y in max(0, y0)...min(h - 1, y1) {
+                    let row = y * stride
+                    for x in max(0, x0)...min(w - 1, x1) {
+                        let off = row + x * 4
+                        bytes[off + 0] = b; bytes[off + 1] = g; bytes[off + 2] = r; bytes[off + 3] = 255
+                    }
+                }
+            }
+
+            // Neutral daytime minimap asphalt background (`RGB 150,150,150`)
+            fillRect(0, w - 1, 0, h - 1, 150, 150, 150)
+
+            // White player arrow inside dark disc at `(160, 662)` pointing straight up (`0°`)
+            for y in 648...676 {
+                for x in 146...174 {
+                    let dx = Double(x - 160), dy = Double(y - 662)
+                    let d2 = dx * dx + dy * dy
+                    if d2 <= 100.0 {
+                        let off = y * stride + x * 4
+                        let inTri = (dy <= 5.0 && dy >= -7.0 && abs(dx) <= (7.0 + dy) * 0.55)
+                        let inNotch = (dy > 1.0 && abs(dx) < (dy - 0.5) * 1.15)
+                        let isChev = inTri && !inNotch
+                        let v: UInt8 = isChev ? 245 : 22
+                        bytes[off + 0] = v; bytes[off + 1] = v; bytes[off + 2] = v; bytes[off + 3] = 255
+                    }
+                }
+            }
+
+            // Draw Jason's unframed cyan-green personal vehicle glyph (`25x21` @ 720p) at top-left `(x0=198, y0=598)` -> center `(210.5, 608.5)`
+            // Matches exact 7-part GTA VI geometry: dark roof, open sloped corners, dark windshield, Mint-Cyan hood, dark bumper, 2 tires, open axle gap!
+            let gx = 198, gy = 598
+            fillRect(gx + 6, gx + 18, gy + 0, gy + 3, 18, 18, 20)     // dark top roof center (`24..76%`, `0..16%`)
+            fillRect(gx + 5, gx + 19, gy + 4, gy + 8, 18, 18, 20)     // dark trapezoid windshield (`20..42%`)
+            fillRect(gx + 3, gx + 21, gy + 9, gy + 15, 78, 218, 206)  // Mint-Cyan hood fill (`16..84%`, `45..76%`) — would spoof GPS without mask!
+            fillRect(gx + 6, gx + 18, gy + 16, gy + 18, 18, 18, 20)   // dark horizontal bumper (`28..72%`, `78..91%`)
+            fillRect(gx + 0, gx + 5, gy + 17, gy + 20, 18, 18, 20)    // left tire nub (`0..26%`, `84..100%`)
+            fillRect(gx + 19, gx + 24, gy + 17, gy + 20, 18, 18, 20)  // right tire nub (`74..100%`, `84..100%`)
+            fillRect(gx + 8, gx + 16, gy + 19, gy + 20, 150, 150, 150) // open center axle gap (`32..68%`, `88..100%`)
+
+            if withRealGPSLine {
+                // Real Mint-Cyan Pay 'n' Spray vertical route line straight ahead of player arrow (`x=158..162, y=554..646`)
+                fillRect(158, 162, 554, 646, 82, 216, 206)
+            }
+            return buf
+        }
+
+        // 1) Negative control: ONLY cyan personal-car icon in Slot-6 lot, NO GPS route!
+        let pbOnlyCar = try makeFrame(withRealGPSLine: false)
+        let navSpoof = WorldModelV3Pipeline.scanMinimapNavigation(pbOnlyCar)
+        XCTAssertTrue(navSpoof.route.personalCarVisible, "Personal-car icon radar must still detect Jason's cyan personal car")
+        XCTAssertFalse(navSpoof.gpsRouteDetected, "#1910: Cyan personal-car icon MUST be masked (`±14px`) so gpsRouteDetected stays false!")
+        XCTAssertEqual(navSpoof.gpsConf, 0.0, accuracy: 1e-6, "#1910: Cyan personal-car icon MUST yield minimapGpsConf == 0.0 (got \(navSpoof.gpsConf))")
+        XCTAssertFalse(navSpoof.route.active, "#1910: Cyan personal-car icon MUST NOT set route.active=true!")
+        XCTAssertFalse(navSpoof.route.destInMinimap, "#1910: Cyan personal-car icon MUST NOT spoof route.destInMinimap=true!")
+
+        // 2) Positive control: BOTH cyan personal-car icon AND genuine straight Pay 'n' Spray GPS route line!
+        let pbWithRoute = try makeFrame(withRealGPSLine: true)
+        let navReal = WorldModelV3Pipeline.scanMinimapNavigation(pbWithRoute)
+        XCTAssertTrue(navReal.route.personalCarVisible, "Personal-car icon must remain detected alongside active GPS route")
+        XCTAssertTrue(navReal.gpsRouteDetected, "Genuine Pay 'n' Spray Mint-Cyan route line MUST still be detected when personal car is visible")
+        XCTAssertGreaterThanOrEqual(navReal.gpsConf, 0.35, "Genuine Pay 'n' Spray route must maintain gpsConf >= 0.35 (got \(navReal.gpsConf))")
+        XCTAssertTrue(navReal.route.active)
+        XCTAssertLessThan(abs(navReal.correctedNavSteer), 0.25, "Masking personal-car icon must keep navSteer centered on real straight route (got \(navReal.correctedNavSteer))")
+    }
+
+    func testV331TallRoofRimDepthBoundPreservesExternalVehicle() throws {
+        // `#1914` / `#1919`: Verify depth + rim-band bounds on `isTallRoofRim` (`vi <= prevEgoRoofVMin + 2` AND `dVox >= max(0.30, prevEgoRoofDMin - 0.14)`)
+        // still suppress ego's own `+3px` upward tall-roof rim while NEVER masking an external upper vehicle body behind a tall SUV!
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // 1) Settle tall SUV roof (`y=69..87, d=0.82`, `egoA y=88..135, d=0.85` -> `prevEgoRoofDMin=0.61`, `prevEgoRoofVMin=69`, rim band `[66..71]`, `dBound=0.47`)
+        let (dep, sem, hm, wh) = try makeOpenRoadFrame()
+        setSemRect(sem, cls: 3, x0: 92, x1: 164, y0: 69, y1: 135, logitHi: 6.0)
+        setDepthRect(dep, val: 0.85, x0: 92, x1: 164, y0: 88, y1: 135)
+        setDepthRect(dep, val: 0.82, x0: 92, x1: 164, y0: 69, y1: 87)
+        // `+3px` upward ego roof rim (`y=66..68, d=0.58 >= 0.47`) -> MUST remain masked!
+        setSemRect(sem, cls: 3, x0: 96, x1: 160, y0: 66, y1: 68, logitHi: 6.0)
+        setDepthRect(dep, val: 0.58, x0: 96, x1: 160, y0: 66, y1: 68)
+        var snapEgo = V3BEV25cmSnapshot.empty
+        for i in 0..<18 {
+            snapEgo = sensor.update(
+                depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
+            )
+        }
+        XCTAssertTrue(snapEgo.tallRoofGuardActive, "Tall SUV roof (`v=69 < 78`) must activate tallRoofGuardActive")
+        XCTAssertEqual(snapEgo.dynCells, 0, "Ego tall-roof `+3px` rim (`d=0.58 >= 0.47`, `vi in [66..71]`) must stay 100% masked")
+
+        // 2) External tall vehicle upper body right in the upper-center corridor (`x=105..150, y=73..77` > `69+2=71`, `d=0.54` -> `fwd=5.5m <= 6.5m`)!
+        //    Previously masked by unbounded `vi < 78`; MUST now populate `dynCells > 0`!
+        let (depExt, semExt, hmExt, whExt) = try makeOpenRoadFrame()
+        setSemRect(semExt, cls: 3, x0: 92, x1: 164, y0: 88, y1: 135, logitHi: 6.0)
+        setDepthRect(depExt, val: 0.85, x0: 92, x1: 164, y0: 88, y1: 135)
+        // Tall roof antenna/rack keeping `egoRoofVMin = 69` on left flank (`x=92..100, y=69..87, d=0.82`)
+        setSemRect(semExt, cls: 3, x0: 92, x1: 100, y0: 69, y1: 87, logitHi: 6.0)
+        setDepthRect(depExt, val: 0.82, x0: 92, x1: 100, y0: 69, y1: 87)
+        // External bus/truck upper body ahead at `x=108..156, y=73..77, d=0.54` (`zObs=10.0m, fwd=5.5m <= 6.5m`, `vi > 71`)
+        setSemRect(semExt, cls: 3, x0: 108, x1: 156, y0: 73, y1: 77, logitHi: 6.0)
+        setDepthRect(depExt, val: 0.54, x0: 108, x1: 156, y0: 73, y1: 77)
+        var snapExt = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snapExt = sensor.update(
+                depthArr: depExt, semArr: semExt, detHmArr: hmExt, detWhArr: whExt,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertTrue(snapExt.tallRoofGuardActive, "tallRoofGuardActive must remain active during external vehicle check")
+        XCTAssertGreaterThan(snapExt.dynCells, 0, "#1914: External upper vehicle body (`y=73..77 > prevEgoRoofVMin+2`) MUST NOT be masked by isTallRoofRim!")
+    }
+
     func testMetalBEVSpeedBenchmarkUnder0p5ms() throws {
         let sensor = V3MetalBEVOccupancySensor()
         XCTAssertTrue(sensor.isMetalActive)

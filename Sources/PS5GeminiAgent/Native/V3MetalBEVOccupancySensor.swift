@@ -1707,8 +1707,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     float probVox = float(semProb[px]) * (1.0f / 255.0f);
                     float dVox = readScalar(depBuf, uint(vi) * u.depStrideH + uint(ui) * u.depStrideW, u.depIsFP16);
 
-                    // Depth-gated ego-roof exclusion + `#1904` Catch #4 Tall-Vehicle Roof Guard (`< 0.54*H`, `+3px` upward rim,
-                    // strictly `SEM_VEHICLE`-only, NEVER masks `SEM_WALL` shutters or `vi >= 78` or `fwdM > 6.5m`!)
+                    // Depth-gated ego-roof exclusion + `#1904` Catch #4 & `#1914` Depth-Bounded Tall-Vehicle Roof Guard
+                    // (`< 0.54*H`, `+3px` upward rim `vi in [prevEgoRoofVMin-3 .. prevEgoRoofVMin+2]`, `dVox >= max(0.30, prevEgoRoofDMin - 0.14)`,
+                    // strictly `SEM_VEHICLE`-only, NEVER masks `SEM_WALL` shutters or external upper vehicle bodies behind ego!)
                     bool isEgoRoof = (cls == SEM_VEHICLE)
                                   && (ui >= 69 && ui <= 187 && vi >= 58)
                                   && (fwdM <= 4.0f)
@@ -1717,7 +1718,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                       && (u.prevEgoRoofVMin < 78.0f)
                                       && (ui >= 77 && ui <= 179)
                                       && (vi >= max(43, int(u.prevEgoRoofVMin) - 3))
-                                      && (vi < 78)
+                                      && (vi <= min(77, int(u.prevEgoRoofVMin) + 2))
+                                      && (dVox >= max(0.30f, u.prevEgoRoofDMin - 0.14f))
                                       && (fwdM <= 6.5f);
                     if (!isEgoRoof && !isTallRoofRim) {
                         float zObs = st.kScale / max(dVox, 0.056f);
