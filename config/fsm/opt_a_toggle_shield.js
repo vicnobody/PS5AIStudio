@@ -473,6 +473,7 @@
     globalThis.__PARK_ROAD_EXIT_ROAD_LOCK_SEC__ = 0;
     let hotwireRingConfirmStreak = 0;
     let treeCanopyPinSec = 0;
+    let physicalZeroDispPinSec = 0;
     let falseInVehImpostorSec = 0;
     let recentHotwireGraceSec = Number(c.recentHotwireGraceSec) || 0;
     let gpsOnFootStreak = 0;
@@ -521,7 +522,15 @@
     if (!c.preserveHighCenteredState || !globalThis.__FSM_HIGH_CENTERED_STATE__ || typeof globalThis.__FSM_HIGH_CENTERED_STATE__ !== "object") {
       globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
     }
+    if (!c.preserveHighCenteredState || !globalThis.__FSM_CANOPY_STUCK_STATE__ || typeof globalThis.__FSM_CANOPY_STUCK_STATE__ !== "object") {
+      globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
+    }
     const hcOpt = globalThis.__FSM_HIGH_CENTERED_STATE__;
+    const canopyOpt = globalThis.__FSM_CANOPY_STUCK_STATE__;
+    if (!Number.isFinite(Number(canopyOpt.stuckSec))) canopyOpt.stuckSec = 0;
+    if (!Number.isFinite(Number(canopyOpt.trapCycles))) canopyOpt.trapCycles = 0;
+    if (!Number.isFinite(Number(canopyOpt.progressSec))) canopyOpt.progressSec = 0;
+    if (canopyOpt.anchorHudMiles === undefined) canopyOpt.anchorHudMiles = null;
     let hcFastRollOptSec = 0;
     function resetHcAfterIgnition() {
       hcOpt.zeroFlowSec = 0;
@@ -529,6 +538,10 @@
       hcOpt.moveResetSec = 0;
       hcFastRollOptSec = 0;
       hcOpt.evadeInterrupted = false;
+      canopyOpt.stuckSec = 0;
+      canopyOpt.trapCycles = 0;
+      canopyOpt.progressSec = 0;
+      canopyOpt.anchorHudMiles = null;
       zeroDispUnstuckFails = 0;
     }
     let prevStuckRevCountHc = 0;
@@ -813,6 +826,37 @@
       const ocrDistMilesNow = (typeof ocrDistTrack === "number" && Number.isFinite(ocrDistTrack))
         ? ocrDistTrack
         : (ocrDistTrack && Number.isFinite(Number(ocrDistTrack.miles)) ? Number(ocrDistTrack.miles) : null);
+      // v194: Maintain cross-call HUD Pay 'n' Spray distance state (`__FSM_HUD_DIST_STATE__`) across 1Hz live OCR
+      // intervals so mid-drive lockpick veto (`< 0.50 mi`), canopy zero-displacement progress checks, and `<= 0.08 mi`
+      // 1★ Finish-to-Bay priority remain rock-solid between OCR samples!
+      if (obs.s1 === "loading" || obs.s1 === "cutscene") {
+        globalThis.__FSM_HUD_DIST_STATE__ = null;
+      } else if (
+        ocrDistMilesNow !== null &&
+        obs.s1 !== "menu" &&
+        obs.s1 !== "map" &&
+        (gpsActiveNow || obs.s1 === "in_vehicle" || causalVehicleLatched || everInVehicle)
+      ) {
+        globalThis.__FSM_HUD_DIST_STATE__ = { miles: ocrDistMilesNow, staleSec: 0 };
+      } else if (globalThis.__FSM_HUD_DIST_STATE__ && typeof globalThis.__FSM_HUD_DIST_STATE__ === "object") {
+        globalThis.__FSM_HUD_DIST_STATE__.staleSec = Math.min(999, (Number(globalThis.__FSM_HUD_DIST_STATE__.staleSec) || 0) + dt);
+        if (globalThis.__FSM_HUD_DIST_STATE__.staleSec > 45.0) {
+          globalThis.__FSM_HUD_DIST_STATE__ = null;
+        }
+      }
+      const hudStateOpt = (globalThis.__FSM_HUD_DIST_STATE__ && typeof globalThis.__FSM_HUD_DIST_STATE__ === "object")
+        ? globalThis.__FSM_HUD_DIST_STATE__
+        : null;
+      const activeHudDistMilesOpt = (ocrDistMilesNow !== null && obs.s1 !== "menu" && obs.s1 !== "map")
+        ? ocrDistMilesNow
+        : (hudStateOpt && Number.isFinite(Number(hudStateOpt.miles)) && Number(hudStateOpt.staleSec) <= 40.0
+          ? Number(hudStateOpt.miles)
+          : null);
+      const midDriveNearPayNSprayHudOpt = Boolean(
+        gpsActiveNow &&
+        activeHudDistMilesOpt !== null &&
+        activeHudDistMilesOpt < 0.50
+      );
       // v185-promenade-breakout-and-dest-debounce (#1566 E215 c14 f=1830..2626 false intersection destInMinimap cure!):
       // 1) Reject >= 0.15 英里 (>= 792 ft) AND hold a 6.0s recent-OCR far latch across ~1.3s live OCR intervals
       //    (cleared immediately on any close OCR < 0.15 mi such as "200 英尺"), aborting any stale bay-realign too!
@@ -1159,8 +1203,15 @@
           destHomingEvadeSuppressSec = Math.max(0, destHomingEvadeSuppressSec - dt);
           const rtSup = (obs.route && typeof obs.route === "object") ? obs.route : null;
           const sirenSup = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
+          const nearBayHudSup = Boolean(
+            activeHudDistMilesOpt !== null &&
+            activeHudDistMilesOpt <= 0.08 &&
+            (gpsActiveNow || lastGpsSeenSec <= 12.0 || Boolean(c.payNSprayMarked || c.hadActiveGps)) &&
+            (Number(obs.wantedLevel) || 0) <= 1 &&
+            !(rtSup && rtSup.destOnCooldown === true)
+          );
           if (
-            !(rtSup && rtSup.destInMinimap === true && rtSup.destOnCooldown !== true) ||
+            (!(rtSup && rtSup.destInMinimap === true && rtSup.destOnCooldown !== true) && !nearBayHudSup) ||
             (Number(obs.wantedLevel) || 0) >= 3 ||
             sirenSup >= 0.78
           ) {
@@ -1241,6 +1292,22 @@
           policeBoxedInSec = 0;
         }
         // Track physical police box-in/pin while staying on Pay 'n' Spray route (`egoSpeed < 0.04` for >= 2.0s)
+        // v194 (E225 c18 `191 ft` / `362 ft` 1★ Finish-to-Bay Priority):
+        // When `hudDist <= 0.08 mi` (~422 ft) under `1★` ONLY (with active Pay 'n' Spray route & siren < 0.78),
+        // keep `corridor_sf_drive` / `ego_stuck_rev` finishing the final turn straight into the Pay 'n' Spray bay
+        // instead of letting a brief 2.0s cone/curb bump hijack into `evade_police_drive` (`7.5s` box-in tolerance,
+        // paused while actively reversing off a curb/cone!). `2★`/`3★` and `> 0.08 mi` keep exact `2.0s` box-in breakout!
+        const nearBayFinish1StarOpt = Boolean(
+          inVehStealthOpt &&
+          hasPayNSprayRouteOpt &&
+          wantedLvlOpt <= 1 &&
+          sirenStealthOpt < 0.78 &&
+          !(rtStealthOpt && rtStealthOpt.destOnCooldown === true) &&
+          (
+            (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.08) ||
+            (destOpenStealthOpt && destDistStealthOpt <= 0.55)
+          )
+        );
         const egoStealthInfo = (C && typeof C.detectV33EgoSpeed === "function") ? C.detectV33EgoSpeed(obs, everPositiveEgoSpeed) : { hasEgoField: false, egoSpeed: 0 };
         const hasMmStealthOpt = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
         const mmStealthOpt = hasMmStealthOpt ? Number(obs.minimapDiff) : 99.0;
@@ -1249,22 +1316,26 @@
             ? (egoStealthInfo.egoSpeed < 0.04 && (!hasMmStealthOpt || mmStealthOpt < 1.2))
             : (hasMmStealthOpt && mmStealthOpt < 0.50);
           if (boxedNow) {
-            policeBoxedInSec += dt;
+            if (!(nearBayFinish1StarOpt && (egoUnstuckLeftSec > 0 || unstuckPulloutLeftSec > 0))) {
+              policeBoxedInSec += dt;
+            }
           } else if ((egoStealthInfo.hasEgoField && egoStealthInfo.egoSpeed >= 0.08) || (hasMmStealthOpt && mmStealthOpt >= 1.8)) {
             policeBoxedInSec = 0;
           }
         } else {
           policeBoxedInSec = 0;
         }
-        // v173 (#1433/#1434 Stealth-First Direct Drive-Through):
+        // v173 (#1433/#1434 Stealth-First Direct Drive-Through) + v194 (`<= 0.08 mi` 1★ Finish-to-Bay Priority):
         // When `in_vehicle` with active Pay 'n' Spray GPS/dest, stay on route through `1★` & non-pinned `2★`!
-        // Only break away to `evade_police_sf` on `>= 3★`, physical police box-in (`>= 2.0s`), loud alley cruiser
-        // siren (`>= 0.78` for `>= 2.0s`), alley cover timeout (`>= 20.0s`), `on_foot`, or no Pay 'n' Spray GPS yet!
+        // Only break away to `evade_police_sf` on `>= 3★`, physical police box-in (`>= 2.0s`, or `>= 7.5s` within
+        // `<= 0.08 mi` under `1★`), loud alley cruiser siren (`>= 0.78` for `>= 2.0s`), alley cover timeout (`>= 20.0s`),
+        // `on_foot`, or no Pay 'n' Spray GPS yet!
+        const boxInBreakSecOpt = nearBayFinish1StarOpt ? 7.5 : 2.0;
         const stayOnPayNSprayStealthOpt = Boolean(
           inVehStealthOpt &&
           hasPayNSprayRouteOpt &&
           wantedLvlOpt <= 2 &&
-          (policeBoxedInSec + 1e-6) < 2.0 &&
+          (policeBoxedInSec + 1e-6) < boxInBreakSecOpt &&
           alleyStealthWaitSec < 20.0 &&
           alleyHighSirenSec < 2.0
         );
@@ -2379,9 +2450,28 @@
         camAlignActive = true;
         camAlignElapsedSec = 0;
         camAlignLastSign = vfdNow.arrowHeadingDeg >= 0 ? 1 : -1;
+        // v194 (E225 c09..c12 Palm-Tree Canopy Zero-Displacement Bailout Cap):
+        // Count stationary `camera_align_to_car_nose` activations toward cumulative canopy trap cycles!
+        if (!wantedActiveThisTick && sinceWantedSec > 4.0 && sinceCloseBaySec > 25.0) {
+          canopyOpt.trapCycles = (Number(canopyOpt.trapCycles) || 0) + 1;
+        }
       }
       if (camAlignActive) {
         camAlignElapsedSec += dt;
+        // v194 (E225 c09..c12): Accumulate canopy trap time during stationary `camera_align_to_car_nose`
+        // (camera pan spins minimap `mm=3..10` while the car itself stays at `flow<0.016, egoSpeed<0.08`!).
+        const hasFlowCamAl = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const flowCamAl = hasFlowCamAl ? Number(obs.flowMagMean) : 0.0;
+        if (
+          !wantedActiveThisTick &&
+          sinceWantedSec > 4.0 &&
+          sinceCloseBaySec > 25.0 &&
+          (!hasFlowCamAl || flowCamAl < 0.016) &&
+          (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08)
+        ) {
+          canopyOpt.stuckSec = (Number(canopyOpt.stuckSec) || 0) + dt;
+          canopyOpt.progressSec = Math.max(0, (Number(canopyOpt.progressSec) || 0) - dt * 0.5);
+        }
         // Empirically verified `#1426` + `#1498`: push `rx` SAME SIGN as initial `arrowHeadingDeg`, LOCKING
         // `camAlignLastSign` for the entire <=1.4s burst (`[0.82..0.95]` fast pan -> ~3x faster than 0.55 crawl, 0 ping-pong!).
         const rxMagAlign = clamp(0.82 + ((Math.max(55.0, vfdNow.absHeadingDeg) - 55.0) / 125.0) * 0.13, 0.82, 0.95);
@@ -2647,7 +2737,7 @@
       // on sustained `minimapDiff >= 8.0` for `>= 1.0s` even if dark-night `flowMagMean < 0.018`!
       const seatedDarkVehOnFoot = Boolean(
         inDrivingContext &&
-        ((obs.traffic && obs.traffic.egoCarVisible === true) || (Number(obs.vehFrac) || 0) >= 0.10)
+        (gpsActiveNow || (obs.traffic && obs.traffic.egoCarVisible === true) || (Number(obs.vehFrac) || 0) >= 0.10)
       );
       if (obs.s1 === "on_foot") {
         passengerProbeStallSec = 0;
@@ -2710,6 +2800,7 @@
         !vehicleConfirmedDriven &&
         !hasMovedSinceEntry &&
         globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true &&
+        !midDriveNearPayNSprayHudOpt &&
         !movingInVehHw &&
         !inCloseBayNoLockpick &&
         !(isQte2DeadEngineNow && exitOnK3) &&
@@ -3337,6 +3428,9 @@
             gpsUturnCooldownSec = 8.0;
           } else if (uC < 0.28) {
             gpsUturnRevLeftSec = 1.2;
+            if (!wantedActiveThisTick && sinceWantedSec > 4.0 && sinceCloseBaySec > 25.0) {
+              canopyOpt.trapCycles = (Number(canopyOpt.trapCycles) || 0) + 1;
+            }
             act.l2 = 0.85;
             act.r2 = 0;
             act.lx = clamp(-gpsUturnDir * 0.95, -0.95, 0.95);
@@ -3989,6 +4083,31 @@
           audioBurnoutStuckSec = 0;
         }
         const audioBurnoutTriggered = Boolean(audioBurnoutBaseCond && (audioBurnoutStuckSec + 1e-6) >= 1.0);
+        // v194 (E225 c14[4050..4351] -> c15[0..140] `9.6s` police-roadblock dead-stop cure):
+        // When BOTH minimap displacement (`mm < 0.35`) AND optical flow (`flow < 0.008`) prove the vehicle is
+        // physically dead-stopped for `>= 2.5s` while pressing forward throttle (`r2 >= 0.25 && l2 < 0.15`),
+        // immediately fire `ego_stuck_rev` EVEN IF neural `egoSpeed` hallucinates `0.11..0.26`!
+        const physicalZeroDispPinBase = Boolean(
+          inDrivingContext &&
+          egoStuckRecoveryOn &&
+          egoUnstuckCooldownSec <= 0 &&
+          !k3EngineOff &&
+          allowStuckReverseNow &&
+          !openRoadRollingUphill &&
+          sinceCloseBaySec > 25.0 &&
+          Number(act.r2) >= 0.25 &&
+          Number(act.l2) < 0.15 &&
+          hasMmFastPin &&
+          mmFastPin < 0.35 &&
+          hasFlowTopNow &&
+          flowTopNow < 0.008
+        );
+        if (physicalZeroDispPinBase) {
+          physicalZeroDispPinSec += dt;
+        } else {
+          physicalZeroDispPinSec = 0;
+        }
+        const physicalZeroDispPinTriggered = Boolean(physicalZeroDispPinBase && (physicalZeroDispPinSec + 1e-6) >= 2.5);
         // Pit Stop 122 (#985 v115-pit122 Trigger 2 — Zero-OCR Passenger Seat Fast-Probe `pos:passenger_seat_switch_probe`):
         // When `!hasMovedSinceEntry` and pressing throttle/reverse (`r2 >= 0.20 || l2 >= 0.45`) with zero real car
         // displacement (`mmDiff < 1.2` or `flowMagMean < 0.015` immune to minimap flashes/blips like E122 c03!)
@@ -4036,9 +4155,9 @@
           continue;
         }
 
-        if (fastCrashTriggered || audioBurnoutTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
-          if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered && !audioBurnoutTriggered) egoStuckTimer += dt;
-          if (fastCrashTriggered || audioBurnoutTriggered || egoStuckTimer >= egoStuckSec) {
+        if (fastCrashTriggered || audioBurnoutTriggered || physicalZeroDispPinTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
+          if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered && !audioBurnoutTriggered && !physicalZeroDispPinTriggered) egoStuckTimer += dt;
+          if (fastCrashTriggered || audioBurnoutTriggered || physicalZeroDispPinTriggered || egoStuckTimer >= egoStuckSec) {
             if (egoStuckRecoveryOn) {
               repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
               sinceLastStuckSec = 0;
@@ -4090,6 +4209,7 @@
               egoStuckTimer = 0;
               fastCrashStuckSec = 0;
               audioBurnoutStuckSec = 0;
+              physicalZeroDispPinSec = 0;
               openRoadDeadStopSec = 0;
               wallWedgeTimer = 0;
               hoodBlockedPinSec = 0;
@@ -4740,6 +4860,8 @@
         obs.s1 === "in_vehicle" &&
         !hoodBlockedByObstacle &&
         !obs.engineRunning &&
+        globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true &&
+        !midDriveNearPayNSprayHudOpt &&
         recentHotwireGraceSec <= 0 &&
         act.r2 >= 0.18 &&
         act.l2 < 0.20 &&
@@ -4835,7 +4957,7 @@
         obs.s1 !== "map" &&
         hasFlowTopNow &&
         flowTopNow < 0.018 &&
-        ((!vehicleConfirmedDriven && !hasMovedSinceEntry && globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true) || (hasRingOcrNow && flowTopNow < 0.016)) &&
+        ((!vehicleConfirmedDriven && !hasMovedSinceEntry && globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true && !midDriveNearPayNSprayHudOpt) || (hasRingOcrNow && flowTopNow < 0.016)) &&
         uC >= 0.30 &&
         Math.max(uL, uR) >= 0.35 &&
         (act.r2 >= 0.12 || act.l2 >= 0.25 || (egoInfo.egoSpeed >= 0.15 && flowTopNow < 0.016) || hasRingOcrNow)
@@ -4919,6 +5041,7 @@
         !vehicleConfirmedDriven &&
         !hasMovedSinceEntry &&
         globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true &&
+        !midDriveNearPayNSprayHudOpt &&
         recentHotwireGraceSec <= 0 &&
         (
           (!hoodBlockedByObstacle && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && act.r2 >= 0.25 && act.l2 < 0.10) ||
@@ -5301,6 +5424,18 @@
         (S_wantedCheck && typeof S_wantedCheck.isWantedNow === "function" && S_wantedCheck.isWantedNow(obs, ctx))
       );
       const policeFlashActive = minimapGeoFlashing || isWantedWedgedNow;
+      // v194 (E225 c14@1831 -> c15 `落網` BUSTED cure):
+      // Detect any active police pursuit / siren / red-blue flash / crime-reported OCR so we NEVER voluntarily step
+      // out of the car into handcuffs via premature `zeroDispUnstuckFails` or `openRoadDestroyedEngineBail`!
+      const sirenBailOpt = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
+      const ocrBailStrOpt = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample.join(" ") : "";
+      const crimeOcrBailOpt = /犯罪行為遭通報|通緝|警方/.test(ocrBailStrOpt);
+      const isPoliceActiveForBailoutOpt = Boolean(
+        isWantedWedgedNow ||
+        sirenBailOpt >= 0.35 ||
+        (minimapGeoFlashing && (gpsActiveNow || obs.s1 === "in_vehicle")) ||
+        crimeOcrBailOpt
+      );
       const rawHeadingWedged = (obs.minimapNav && obs.minimapNav.arrowHeadingDeg !== undefined && Number.isFinite(Number(obs.minimapNav.arrowHeadingDeg)))
         ? Number(obs.minimapNav.arrowHeadingDeg)
         : ((obs.arrowHeadingDeg !== undefined && obs.arrowHeadingDeg !== null && Number.isFinite(Number(obs.arrowHeadingDeg)))
@@ -5437,12 +5572,16 @@
               }
             }
           }
-          // v157-pit184 (#1258/#1259 E184 c04/c05) + v180 (#1515): Open-road destroyed-engine physics signature!
-          // Require dead-stop motion (`!activelyBreakingFreeNow`) so an actively reversing car (`c07 f=4351`) NEVER false-bails!
+          // v157-pit184 (#1258/#1259 E184 c04/c05) + v180 (#1515) + v194 (E225 c14[1831] `0.15 mi` healthy car cure):
+          // Require dead-stop motion (`!activelyBreakingFreeNow`), NO active police pursuit (`!isPoliceActiveForBailoutOpt`),
+          // AND either `!obs.engineRunning`, explicit `引擎已損壞` OCR, non-sell-route car, or `>= 3` failed unstucks
+          // so a healthy running sellable car briefly bumper-blocked in traffic at `0.15 mi` NEVER bails on try #1!
           const openRoadDestroyedEngineBail = Boolean(
+            !isPoliceActiveForBailoutOpt &&
             !activelyBreakingFreeNow &&
             (vehicleConfirmedDriven || everDisplacedInSlice) &&
             zeroDispUnstuckFails >= 1 &&
+            (!obs.engineRunning || damagedEngineTopNow || !isProtectedSellRouteCar || zeroDispUnstuckFails >= 3) &&
             uC >= 0.55 &&
             motion < 1.2 &&
             (!hasRawFrameDiffNow || rawFrameDiffNow < 0.45) &&
@@ -5450,10 +5589,17 @@
             (!hasFlowWedged || flowMagWedged < 0.016)
           );
           const needZeroDispFailsToBail = isProtectedSellRouteCar ? 5 : 2;
-          if (!zeroDispBreakingFreeNow && (zeroDispUnstuckFails >= needZeroDispFailsToBail || openRoadDestroyedEngineBail)) {
+          const suppressZeroDispBailPolice = Boolean(
+            isWantedWedgedNow ||
+            sirenBailOpt >= 0.35 ||
+            crimeOcrBailOpt ||
+            (isProtectedSellRouteCar && isPoliceActiveForBailoutOpt)
+          );
+          if (!suppressZeroDispBailPolice && !zeroDispBreakingFreeNow && (zeroDispUnstuckFails >= needZeroDispFailsToBail || openRoadDestroyedEngineBail)) {
             // 2 consecutive unstuck attempts failed (or 1 failed on wide-open already-driven destroyed engine!) -> K6-clean △ abandon!
             resetHcAfterIgnition();
             globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+            globalThis.__FSM_HUD_DIST_STATE__ = null;
             let abt = 0;
             while (abt < 0.35 && elapsed < durationSec) {
               const aObs = ctx.obs || {};
@@ -5501,7 +5647,11 @@
       // on the SAME vehicle (`hcOpt`). Strictly gated on active forward throttle (`act.r2 >= 0.12`) OR active
       // unstuck reverse (`isActiveReverseNow`) so normal traffic/red-light stops NEVER accumulate!
       if (stuckReversesInSlice > prevStuckRevCountHc) {
-        hcOpt.failedUnstucks += (stuckReversesInSlice - prevStuckRevCountHc);
+        const revDeltaHc = stuckReversesInSlice - prevStuckRevCountHc;
+        hcOpt.failedUnstucks += revDeltaHc;
+        if (!isPoliceActiveForBailoutOpt && sinceCloseBaySec > 25.0) {
+          canopyOpt.trapCycles = (Number(canopyOpt.trapCycles) || 0) + revDeltaHc;
+        }
         prevStuckRevCountHc = stuckReversesInSlice;
       }
       if (
@@ -5552,9 +5702,16 @@
         } else {
           hcFastRollOptSec = Math.max(0, hcFastRollOptSec - dt * 0.5);
         }
-        const hcRollingNonWanted = Boolean(!isWantedWedgedNow && hasMmDiffWedged && mmDiffWedged >= 3.5);
+        const canopySpinInPlaceMmSpoof = Boolean(
+          hasFlowWedged &&
+          flowMagWedged < 0.012 &&
+          egoInfo.hasEgoField &&
+          egoInfo.egoSpeed < 0.05 &&
+          (gpsUturnRevLeftSec > 0 || gpsUturnLeftSec > 0 || egoUnstuckLeftSec > 0)
+        );
+        const hcRollingNonWanted = Boolean(!isWantedWedgedNow && !canopySpinInPlaceMmSpoof && hasMmDiffWedged && mmDiffWedged >= 3.5);
         const hcHighSpeedMm = Boolean(hasMmDiffWedged && mmDiffWedged >= 10.0 && (!hasFlowWedged || flowMagWedged >= 0.018));
-        const hcNonWantedMovingNow = Boolean(!isWantedWedgedNow && hasMmDiffWedged && mmDiffWedged >= 2.5);
+        const hcNonWantedMovingNow = Boolean(!isWantedWedgedNow && !canopySpinInPlaceMmSpoof && hasMmDiffWedged && mmDiffWedged >= 2.5);
         if (hcFastMotionRoll || hcRollingNonWanted || hcHighSpeedMm || (hcOpt.failedUnstucks === 0 && openRoadRollingProven)) {
           hcOpt.moveResetSec += dt;
           if (hcOpt.moveResetSec >= 1.2 || hcFastRollOptSec >= 0.40) {
@@ -5590,6 +5747,12 @@
             hcOpt.moveResetSec = 0;
             hcFastRollOptSec = 0;
             hcOpt.evadeInterrupted = false;
+            canopyOpt.stuckSec = 0;
+            canopyOpt.trapCycles = 0;
+            canopyOpt.progressSec = 0;
+            canopyOpt.anchorHudMiles = null;
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+            globalThis.__FSM_HUD_DIST_STATE__ = null;
             let abtHc = 0;
             while (abtHc < 0.35 && elapsed < durationSec) {
               const aObsHc = ctx.obs || {};
@@ -5626,6 +5789,101 @@
           }
         } else {
           hcOpt.moveResetSec = Math.max(0, hcOpt.moveResetSec - dt * 0.25);
+        }
+
+        // v194 (E225 c09..c12 4-Minute Palm-Tree Canopy Zero-Displacement Bailout Cap):
+        // Under palm fronds (`c09..c12`, `0.13 英里` unchanged 240s, `flow<0.015` 99.9%, `egoSpeed=0.00`),
+        // `camera_align_to_car_nose` + `gps_uturn_rev` + `ego_stuck_rev` rotate the minimap (`mm=3..10`) without
+        // moving the car, continuously resetting `hcOpt`! Accumulate zero-displacement trap time across slices
+        // (strictly when `0★` non-police & outside open bay `sinceCloseBaySec > 25s`), reset ONLY on genuine
+        // forward progress (`flow>=0.022 && mm>=2.5`, OR dark-night `egoSpeed>=0.16 && mm>=3.0`, OR HUD dist drop
+        // `>= 0.03 mi`), and bail cleanly at `>= 45.0s` with `>= 3` trap cycles!
+        if (!isPoliceActiveForBailoutOpt && sinceCloseBaySec > 25.0) {
+          if (ocrDistMilesNow !== null && !isRealMenuNow && obs.s1 !== "map") {
+            if (canopyOpt.anchorHudMiles === null || !Number.isFinite(Number(canopyOpt.anchorHudMiles))) {
+              canopyOpt.anchorHudMiles = ocrDistMilesNow;
+            } else if ((Number(canopyOpt.anchorHudMiles) - ocrDistMilesNow) >= 0.03) {
+              canopyOpt.stuckSec = 0;
+              canopyOpt.trapCycles = 0;
+              canopyOpt.progressSec = 0;
+              canopyOpt.anchorHudMiles = ocrDistMilesNow;
+            }
+          }
+          const canopyRealProgressNow = Boolean(
+            !camAlignActive &&
+            gpsUturnRevLeftSec <= 0 &&
+            egoUnstuckLeftSec <= 0 &&
+            (
+              (hasFlowWedged && flowMagWedged >= 0.022 && (!hasMmDiffWedged || mmDiffWedged >= 2.5) && motion >= 2.0) ||
+              (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.16 && hasMmDiffWedged && mmDiffWedged >= 3.0 && (!hasFlowWedged || flowMagWedged >= 0.012)) ||
+              (!hasFlowWedged && !egoInfo.hasEgoField && hasMmDiffWedged && mmDiffWedged >= 3.5)
+            )
+          );
+          if (canopyRealProgressNow) {
+            canopyOpt.progressSec = (Number(canopyOpt.progressSec) || 0) + dt;
+            if (canopyOpt.progressSec >= 2.0) {
+              canopyOpt.stuckSec = 0;
+              canopyOpt.trapCycles = 0;
+              canopyOpt.progressSec = 0;
+              canopyOpt.anchorHudMiles = (ocrDistMilesNow !== null && !isRealMenuNow && obs.s1 !== "map") ? ocrDistMilesNow : null;
+            }
+          } else {
+            const canopyZeroDispTick = Boolean(
+              isActiveReverseNow ||
+              gpsUturnRevLeftSec > 0 ||
+              gpsUturnLeftSec > 0 ||
+              (
+                hasFlowWedged &&
+                flowMagWedged < 0.015 &&
+                (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08) &&
+                (
+                  (act.r2 >= 0.10 && act.l2 < 0.20) ||
+                  act.l2 >= 0.45 ||
+                  (activeTag && activeTag.indexOf("proactive_depth_avoid") >= 0)
+                )
+              )
+            );
+            if (canopyZeroDispTick) {
+              canopyOpt.progressSec = Math.max(0, (Number(canopyOpt.progressSec) || 0) - dt * 0.5);
+              canopyOpt.stuckSec = (Number(canopyOpt.stuckSec) || 0) + dt;
+            }
+          }
+          if (
+            !isActiveReverseNow &&
+            !activelyBreakingFreeNow &&
+            (Number(canopyOpt.trapCycles) || 0) >= 3 &&
+            ((Number(canopyOpt.stuckSec) || 0) + 1e-6) >= 45.0
+          ) {
+            resetHcAfterIgnition();
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+            globalThis.__FSM_HUD_DIST_STATE__ = null;
+            let abtCan = 0;
+            while (abtCan < 0.35 && elapsed < durationSec) {
+              const aObsCan = ctx.obs || {};
+              if (aObsCan.s1 === "menu" || aObsCan.s1 === "map") break;
+              yield {
+                lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                buttons: ["triangle"],
+                stage: "door_prompt_triangle",
+                tag: "pos:abandon_stubborn_car_exit",
+              };
+              const adtCan = stepDt(ctx.obs);
+              abtCan += adtCan;
+              elapsed += adtCan;
+            }
+            return {
+              ok: true,
+              reason: "vehicle_wedged_abandoned",
+              vehicleTrapped: true,
+              abandonedWedgedCar: true,
+              canopyTrappedAbandoned: true,
+              causalVehicleLatched: false,
+              vehicleConfirmedDriven: false,
+              stuckReversesInSlice: stuckReversesInSlice,
+              interventions: interventions,
+              elapsed: elapsed,
+            };
+          }
         }
       }
 

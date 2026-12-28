@@ -2799,12 +2799,60 @@
     // Clear cross-call accumulators on skill entry so live hot-load is 100% self-contained!
     globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
     globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
+    globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
     globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+    globalThis.__FSM_HUD_DIST_STATE__ = null;
     function clearStolenSedanConfirmation() {
       summary.stolenSedanConfirmed = false;
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
       globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
+      globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+      globalThis.__FSM_HUD_DIST_STATE__ = null;
+    }
+    // v194 (E225 c11/c14/c15): Shared mission-level Mid-Drive Lockpick Hard-Veto & Police-Bailout Hard-Veto helpers!
+    function getActiveHudDistMilesMission(obsM) {
+      const C_hd = globalThis.__FSM_DRIVING_CORE__;
+      if (obsM && obsM.s1 !== "map" && obsM.s1 !== "menu" && C_hd && typeof C_hd.parsePayNSprayDistanceMiles === "function") {
+        const rawM = C_hd.parsePayNSprayDistanceMiles(obsM);
+        const valM = (typeof rawM === "number" && Number.isFinite(rawM))
+          ? rawM
+          : (rawM && Number.isFinite(Number(rawM.miles)) ? Number(rawM.miles) : null);
+        if (valM !== null) {
+          globalThis.__FSM_HUD_DIST_STATE__ = { miles: valM, staleSec: 0 };
+          return valM;
+        }
+      }
+      const stM = (globalThis.__FSM_HUD_DIST_STATE__ && typeof globalThis.__FSM_HUD_DIST_STATE__ === "object")
+        ? globalThis.__FSM_HUD_DIST_STATE__
+        : null;
+      if (stM && Number.isFinite(Number(stM.miles)) && Number(stM.staleSec) <= 40.0) {
+        return Number(stM.miles);
+      }
+      return null;
+    }
+    function isMidDriveLockpickVetoedMission(obsM, payNSprayMarkedFlag) {
+      if (Number(obsM && obsM.qteCls) === 2) return false;
+      if (globalThis.__FSM_VEHICLE_EVER_MOVED__ === true) return true;
+      const hudM = getActiveHudDistMilesMission(obsM);
+      const gpsM = Boolean(hasCredibleVehicleGps(obsM) || payNSprayMarkedFlag);
+      return Boolean(gpsM && hudM !== null && hudM < 0.50);
+    }
+    function isPoliceActiveForBailoutMission(obsM, ctxM) {
+      if (!obsM || typeof obsM !== "object") return false;
+      const S_pb = globalThis.__FSM_SURVIVAL_SF__;
+      if (S_pb && typeof S_pb.isWantedNow === "function" && S_pb.isWantedNow(obsM, ctxM)) return true;
+      if (S_pb && typeof S_pb.isWantedForMapGuard === "function" && S_pb.isWantedForMapGuard(obsM, ctxM)) return true;
+      if (obsM.isWanted === true || Number(obsM.wantedLevel) > 0) return true;
+      if (Array.isArray(obsM.s1ActiveStates) && obsM.s1ActiveStates.some((st) => String(st || "").toLowerCase() === "is_wanted")) return true;
+      if (obsM.audio && Number.isFinite(Number(obsM.audio.siren)) && Number(obsM.audio.siren) >= 0.35) return true;
+      const mgPb = (obsM.minimapGeo && typeof obsM.minimapGeo === "object") ? obsM.minimapGeo : null;
+      if (mgPb && mgPb.landConf !== undefined && mgPb.landConf !== null && Number(mgPb.landConf) === 0 && (hasCredibleVehicleGps(obsM) || obsM.s1 === "in_vehicle")) {
+        return true;
+      }
+      const ocrPb = Array.isArray(obsM.v3LiveOCRSample) ? obsM.v3LiveOCRSample.join(" ") : "";
+      if (/犯罪行為遭通報|通緝|警方/.test(ocrPb)) return true;
+      return false;
     }
     // v154-pit181 (#1234/#1235 E181 c05->c07): Road-guided, water-safe post-bailout walkaway!
     // Replaces blind constant `{lx:0.45, rx:0.25}` (which arced 180° into the boatyard dumpster!) with
@@ -3388,7 +3436,7 @@
           suppressFlankingNext = false;
           relevelHorizonTotalSec = 0;
           onFootNoVehicleSec = 0;
-          if (!globalShadow && !ctx.obs.engineRunning && isTopdownHotwireActive(ctx)) {
+          if (!globalShadow && !ctx.obs.engineRunning && !isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && isTopdownHotwireActive(ctx)) {
             cycleYielded = true;
             const fhRes = yield* safeCall(ctx, "qte_lockpick", Object.assign(
               { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.6, timeoutSec: 15.0 },
@@ -3398,7 +3446,7 @@
             summary.hotwireCount++;
             if (fhRes && fhRes.ok) causalVehicleLatched = true;
           }
-        } else if (!globalShadow && isTopdownHotwireActive(ctx)) {
+        } else if (!globalShadow && !isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && isTopdownHotwireActive(ctx)) {
           cycleYielded = true;
           const hwRingRes = yield* safeCall(ctx, "qte_lockpick", Object.assign(
             { isIgnitionAttempt: true, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
@@ -6075,21 +6123,20 @@
             if (driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true) {
               summary.overturnedCarEscapes = (summary.overturnedCarEscapes || 0) + 1;
             }
-            const S_ov = globalThis.__FSM_SURVIVAL_SF__;
-            const wantedAfterOv = Boolean(S_ov && typeof S_ov.isWantedNow === "function" && S_ov.isWantedNow(ctx.obs, ctx));
+            const wantedAfterOv = isPoliceActiveForBailoutMission(ctx.obs, ctx);
             if (!wantedAfterOv) {
               // v170-pit198 (#1364 E198 c03 f=1142 & c04 f=172 wedged-car re-steal loop cure!):
               // Wait up to 1.5s for door-exit animation (`s1 === "in_vehicle"`) to finish BEFORE counting walkaway time,
               // then pivot cleanly away (`rx: 0.65` for `0.65s`) and sprint away (`buttons: ["cross"]`, `ly: -1.0`) for
               // `>= 4.5s` on foot so Jason leaves the wedged car far behind instead of immediately re-stealing it!
               let fExit = 0;
-              while (fExit < 1.5 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+              while (fExit < 1.5 && ctx.obs && ctx.obs.s1 === "in_vehicle" && !isPoliceActiveForBailoutMission(ctx.obs, ctx)) {
                 cycleYielded = true;
                 yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
                 fExit += stepDt(ctx.obs);
               }
               let fWalk = 0;
-              while (fWalk < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+              while (fWalk < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" && !isPoliceActiveForBailoutMission(ctx.obs, ctx)) {
                 cycleYielded = true;
                 const rxPivotAb = fWalk < 0.85 ? 0.44 : 0.18;
                 yield { lx: 0.45, ly: -1.0, rx: rxPivotAb, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
@@ -6645,7 +6692,7 @@
             // If triggered by open-hood dead engine or visible (R) hotwire ring, solve (R) ignition first, then k3_hotwire ○ fallback!
             let solvedByRing = false;
             let lpCamSpunRunningCar = false;
-            if ((driveRes && driveRes.openHoodDeadEngine) || isTopdownHotwireActive(ctx)) {
+            if (!isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && ((driveRes && driveRes.openHoodDeadEngine) || isTopdownHotwireActive(ctx))) {
               // v181-no-false-lockpick-in-running-car (#1532 E211 c15): Enable 20.0 chase-cam spin guard (`0.45s`) so
               // an unexpected `qte_lockpick` inside an already-running car aborts in 0.45s instead of spinning for 12s!
               const lpIgn = yield* safeCall(ctx, "qte_lockpick", Object.assign(
@@ -6726,7 +6773,16 @@
             (Number(obsAb.egoSpeed) >= 0.25 && Number(obsAb.motion) >= 2.0) ||
             rollingNightOpenRoadAb
           );
-          if (!globalShadow && !currentlyRollingFreely && !suppressAbandonNearOpenBay && (failedIgnitionAttempts >= 3 || consecutiveFrozenSlices >= 3 || consecutiveTrappedSlices >= 2 || boxedInFencedYard)) {
+          const policeActiveForAbandonVeto = isPoliceActiveForBailoutMission(ctx.obs, ctx);
+          if (policeActiveForAbandonVeto && (consecutiveTrappedSlices >= 2 || consecutiveFrozenSlices >= 3 || boxedInFencedYard)) {
+            // v194 (E225 c14 -> c15 `落網` BUSTED cure): NEVER step out of a vehicle via `abandon_stubborn_car_tri`
+            // / `abandon_stubborn_car_walk` while `1★+` police wanted/siren is active — stay in car and drive/reverse away!
+            consecutiveTrappedSlices = 0;
+            consecutiveFrozenSlices = 0;
+            gpsLockedFailedRevTotal = 0;
+            gpsLockedZeroProgressSec = 0;
+          }
+          if (!globalShadow && !policeActiveForAbandonVeto && !currentlyRollingFreely && !suppressAbandonNearOpenBay && (failedIgnitionAttempts >= 3 || consecutiveFrozenSlices >= 3 || consecutiveTrappedSlices >= 2 || boxedInFencedYard)) {
             summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
             const stillSeatedInVeh = () =>
               ctx.obs.s1 === "in_vehicle" || Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.35;
@@ -6784,7 +6840,7 @@
               let abT = 0;
               let railBlockedSec = 0;
               let vaultCooldownSec = 0;
-              while (abT < 7.50 && ctx.obs.s1 !== "menu" && !gpsSeatedNow()) {
+              while (abT < 7.50 && ctx.obs.s1 !== "menu" && !gpsSeatedNow() && !isPoliceActiveForBailoutMission(ctx.obs, ctx)) {
                 cycleYielded = true;
                 const d9 = Array.isArray(ctx.obs && ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9
                   ? ctx.obs.corridorDepth9

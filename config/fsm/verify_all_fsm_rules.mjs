@@ -25892,6 +25892,240 @@ test("Pit Stop 224 (v193-swim-ocr-inveh-veto-pier-breakout-and-story-card-guard 
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
+test("Pit Stop 225 (v194-mid-drive-lockpick-canopy-bailout-and-near-bay-stealth — 1/3 Mid-Drive Lockpick Hard-Veto & Police-Bailout Hard-Veto + 2.5s Physical Zero-Disp Reverse on E225 c11/c14/c15): (a) `qte_lockpick` & `steal_and_sell_car` & `opt_a_toggle_shield` emit ZERO `lockpick_sweep`/`lockpick_hold_peak` once `__FSM_VEHICLE_EVER_MOVED__=true` or active Pay 'n' Spray GPS `<0.50 mi`, (b) `abandon_stubborn_car_exit`/`walk` is hard-vetoed under `1★+` police wanted/siren AND healthy running sell-route car at `0.15 mi` (`c14[1831]`) does NOT premature-bail on try #1, (c) `mm=0.0, flow=0.002` with hallucinated `egoSpeed=0.20` (`c14[4050..4351]`) fires `pos:ego_stuck_rev` in <=2.6s!", () => {
+  // (a1) qte_lockpick defense-in-depth rejects isIgnitionAttempt when __FSM_VEHICLE_EVER_MOVED__ === true (unless qteCls===2)
+  const hLp = createHost({ matcher: () => 0.90 });
+  hLp.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+  hLp.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, timeoutSec: 8.0 });
+  const rLp = hLp.tick(makeObs({ dt: 0.10, s1: "on_foot", minimapGpsConf: 1.0, qteCls: 0 }));
+  assert.equal(rLp.done, true, "qte_lockpick(isIgnitionAttempt) MUST abort on tick 0 when __FSM_VEHICLE_EVER_MOVED__=true!");
+  assert.equal(rLp.result.reason, "mid_drive_ever_moved_lockpick_veto");
+
+  // (a2) opt_a_toggle_shield with active Pay 'n' Spray HUD < 0.50 mi (`0.15 英里`) & strong false (R) ring match -> ZERO lockpick ticks!
+  const hOptLp = createHost({ matcher: () => 0.92 });
+  hOptLp.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, disableSurvivalReflex: true });
+  let lpTicksOpt = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hOptLp.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: false, minimapGpsConf: 1.0,
+      minimapDiff: 0.2, flowMagMean: 0.004, egoSpeed: 0.02, motion: 0.1,
+      v3LiveOCRSample: ["0.15 英里"],
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.82, 0.82, 0.82, 0.8, 0.75, 0.7],
+      corridorRoad9: [0.5, 0.7, 0.9, 0.95, 0.95, 0.95, 0.9, 0.7, 0.5],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag && r.action.tag.indexOf("lockpick") >= 0) lpTicksOpt++;
+  }
+  assert.equal(lpTicksOpt, 0, `opt_a_toggle_shield with HUD 0.15 英里 (<0.50 mi) MUST emit 0 lockpick ticks, got ${lpTicksOpt}`);
+
+  // (b1) E225 c14[1831]: healthy running sell-route car (`engineRunning=true`, `payNSprayMarked=true`, `0.15 英里`)
+  // blocked for 15s (only 1-2 unstuck tries) MUST NOT premature-bail via `openRoadDestroyedEngineBail`!
+  const hC14 = createHost({ matcher: () => 0.0 });
+  hC14.start("opt_a_toggle_shield", {
+    durationSec: 16.0, causalVehicleLatch: true, vehicleConfirmedDriven: true,
+    payNSprayMarked: true, disableSurvivalReflex: true,
+  });
+  let c14Abandon = false, c14RevTicks = 0;
+  for (let i = 0; i < 155; i++) {
+    const r = hC14.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+      minimapDiff: 0.2, rawFrameDiff: 0.05, flowMagMean: 0.002, egoSpeed: 0.04, motion: 0.3,
+      v3LiveOCRSample: ["0.15 英里"],
+      audio: { active: true, engineRpm: 0.32, siren: 0 },
+      upperHoodLCR: [0.81, 0.82, 0.69],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.82, 0.82, 0.82, 0.8, 0.75, 0.7],
+      corridorRoad9: [0.5, 0.7, 0.9, 0.95, 0.95, 0.95, 0.9, 0.7, 0.5],
+    }));
+    if (r.done) { if (r.result && r.result.abandonedWedgedCar) c14Abandon = true; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:abandon_stubborn_car_exit") c14Abandon = true;
+    if (r.action.tag === "pos:ego_stuck_rev") c14RevTicks++;
+  }
+  assert.equal(c14Abandon, false, "healthy running sell-route car at 0.15 英里 MUST NOT premature-bail after 1 bumper stop!");
+  assert.ok(c14RevTicks >= 10, `must keep reversing to clear traffic bumper, got ${c14RevTicks} rev ticks`);
+
+  // (b2) Police-bailout veto in steal_and_sell_car: under 1★ wanted/siren, NEVER emit `abandon_stubborn_car_tri`/`walk`!
+  const hPol = createHost({ matcher: () => 0.0 });
+  let mockSlices = 0;
+  hPol.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+    mockSlices++;
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:corridor_sf_drive" };
+    return {
+      ok: true, reason: "vehicle_trapped_zero_motion", vehicleTrapped: true,
+      elapsed: 12.0, stuckReversesInSlice: 3, sliceSustainedDriveSec: 0, sliceLowMotionSec: 11.0,
+      sliceMovedPhysically: false, causalVehicleLatched: true,
+    };
+  });
+  hPol.start("steal_and_sell_car", {
+    maxCycles: 1, maxDriveSlices: 3, skipPayNSprayWaypoint: true,
+    drive: { durationSec: 12.0 },
+  });
+  let polAbandonTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = hPol.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+      wantedLevel: 1, isWanted: true, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+      minimapDiff: 0.1, flowMagMean: 0.002, egoSpeed: 0.02, motion: 0.2,
+      audio: { active: true, siren: 0.60 },
+      v3LiveOCRSample: ["犯罪行為遭通報"],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag && r.action.tag.indexOf("abandon_stubborn_car") >= 0) polAbandonTicks++;
+  }
+  assert.equal(polAbandonTicks, 0, `1★ wanted/siren MUST hard-veto abandon_stubborn_car_tri/walk, got ${polAbandonTicks}`);
+  assert.ok(mockSlices >= 2, `must stay inside vehicle across slices instead of walking into cops, got ${mockSlices}`);
+
+  // (c) E225 c14[4050..4351] physical zero-disp pin (`mm=0.0, flow=0.002` with hallucinated `egoSpeed=0.20`) -> fires ego_stuck_rev in <=2.8s!
+  const hPin = createHost({ matcher: () => 0.0 });
+  hPin.start("opt_a_toggle_shield", {
+    durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true,
+  });
+  let revAtTick = -1;
+  for (let i = 0; i < 40; i++) {
+    const r = hPin.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+      minimapDiff: 0.0, flowMagMean: 0.002, egoSpeed: 0.20, motion: 2.5,
+      upperHoodLCR: [0.74, 0.80, 0.79],
+      corridorDepth9: [0.7, 0.75, 0.78, 0.78, 0.78, 0.78, 0.78, 0.75, 0.7],
+      corridorRoad9: [0.5, 0.7, 0.9, 0.9, 0.9, 0.9, 0.9, 0.7, 0.5],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:ego_stuck_rev") { revAtTick = i; break; }
+  }
+  assert.ok(revAtTick >= 0 && revAtTick <= 28, `physical zero-disp pin (mm=0, flow=0.002, egoSpd=0.20) must trigger ego_stuck_rev in <=2.8s, got tick=${revAtTick}`);
+});
+
+test("Pit Stop 225 (v194-mid-drive-lockpick-canopy-bailout-and-near-bay-stealth — 2/3 Palm-Tree Canopy 45s Zero-Displacement Bailout Cap on E225 c09..c12): (a) 0★ car cycling `gps_uturn_rev` / `camera_align_to_car_nose` / `ego_stuck_rev` with minimap-rotation `mm=6.5` but `flow=0.005, egoSpeed=0.00` fires K6-clean `pos:abandon_stubborn_car_exit` (`canopyTrappedAbandoned:true`) at ~45s (instead of 240s!), (b) dark night rolling avenue (`mm=4.5, flow=0.015, egoSpeed=0.22`) NEVER fires canopy bailout!", () => {
+  // (a) E225 c10 canopy trap: mm=6.5 (minimap rotation!), flow=0.005, egoSpeed=0.00, 0★, gpsUturnNeeded cycling!
+  const hCan = createHost({ matcher: () => 0.0 });
+  hCan.start("opt_a_toggle_shield", {
+    durationSec: 65.0, causalVehicleLatch: true, vehicleConfirmedDriven: true,
+    payNSprayMarked: true, disableSurvivalReflex: true,
+  });
+  let canRes = null, canTick = -1, sawCamAl = 0, sawUturnRev = 0;
+  for (let i = 0; i < 620; i++) {
+    const phase = i % 60;
+    const isCamPhase = phase < 12;
+    const isUturnBuild = phase >= 12 && phase < 36;
+    const isUturnCurb = phase >= 36 && phase < 48;
+    const r = hCan.tick(makeObs({
+      dt: 0.10,
+      s1: isCamPhase ? "in_vehicle" : "on_foot",
+      engineRunning: true,
+      minimapGpsConf: 1.0,
+      gpsUturnNeeded: isUturnBuild || isUturnCurb,
+      minimapNavSteer: -0.90,
+      arrowDetected: true,
+      arrowHeadingDeg: isCamPhase ? 95.0 : 10.0,
+      arrowConfidence: 0.90,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+      minimapDiff: 6.5,
+      flowMagMean: 0.005,
+      egoSpeed: 0.00,
+      motion: isUturnCurb ? 1.5 : 9.5,
+      upperHoodLCR: isUturnCurb ? [0.40, 0.25, 0.40] : [0.55, 0.55, 0.55],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    }));
+    if (r.done) { canRes = r.result; canTick = i; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:camera_align_to_car_nose") sawCamAl++;
+    if (r.action.tag === "pos:gps_uturn_rev") sawUturnRev++;
+  }
+  assert.ok(sawCamAl >= 10 && sawUturnRev >= 5, `must exercise camera_align (${sawCamAl}) & gps_uturn_rev (${sawUturnRev})`);
+  assert.ok(canRes && canRes.reason === "vehicle_wedged_abandoned" && canRes.canopyTrappedAbandoned === true, `canopy loop must bail via canopyTrappedAbandoned=true, got ${JSON.stringify(canRes)}`);
+  assert.ok(canTick >= 420 && canTick <= 580, `canopy bailout must fire near 45s (ticks 420..580), got tick=${canTick}`);
+
+  // (b) Healthy dark-night rolling avenue (`mm=4.5, flow=0.015, egoSpeed=0.22`, 0★) -> ZERO canopy bailout!
+  const hNight = createHost({ matcher: () => 0.0 });
+  hNight.start("opt_a_toggle_shield", {
+    durationSec: 55.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true,
+  });
+  let nightRes = null;
+  for (let i = 0; i < 520; i++) {
+    const r = hNight.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+      minimapDiff: 4.5, flowMagMean: 0.015, egoSpeed: 0.22, motion: 4.5,
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+      corridorRoad9: [0.5, 0.7, 0.85, 0.9, 0.9, 0.9, 0.85, 0.7, 0.5],
+    }));
+    if (r.done) { nightRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(!nightRes || !nightRes.abandonedWedgedCar, `healthy dark-night rolling avenue MUST NOT bail, got ${JSON.stringify(nightRes)}`);
+});
+
+test("Pit Stop 225 (v194-mid-drive-lockpick-canopy-bailout-and-near-bay-stealth — 3/3 `<=0.08 mi` `1★` Finish-to-Bay Priority on E225 c18 `191 ft` / `362 ft`): (a) within `<=0.08 mi` (`191 英尺`) under `1★` wanted, brief 3.5s cone bump keeps `corridor_sf_drive`/`ego_stuck_rev` (0 `evade_police_drive` hijacks!), (b) `evade_police_sf` entered at `191 英尺` under `1★` hands straight back via `paynspray_dest_homing_handoff`, (c) `2★` main-street box-in (`0.25 英里`) STILL breaks out to `evade_police_sf` at 2.0s!", () => {
+  // (a) 1★ at `191 英尺` (`0.036 mi <= 0.08 mi`) with 3.5s cone bump -> stays on Pay 'n' Spray route (0 evade ticks!)
+  const hNear = createHost({ matcher: () => 0.0 });
+  hNear.start("opt_a_toggle_shield", {
+    durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, payNSprayMarked: true,
+  });
+  let nearEvadeTicks = 0, nearDriveOrRevTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = hNear.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+      minimapNavSteer: 0.65, isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+      egoSpeed: 0.01, minimapDiff: 0.2, motion: 0.2, flowMagMean: 0.003,
+      audio: { active: true, siren: 0.05 },
+      v3LiveOCRSample: i < 5 ? ["191 英尺", "右轉 75 英尺"] : [],
+      upperHoodLCR: [0.65, 0.70, 0.65],
+      corridorDepth9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+      corridorRoad9: [0.5, 0.7, 0.85, 0.9, 0.9, 0.9, 0.85, 0.7, 0.5],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag && r.action.tag.indexOf("evade_police") >= 0) nearEvadeTicks++;
+    if (r.action.tag === "pos:corridor_sf_drive" || r.action.tag === "pos:ego_stuck_rev" || r.action.tag === "pos:ego_unstuck_pullout") nearDriveOrRevTicks++;
+  }
+  assert.equal(nearEvadeTicks, 0, `<=0.08 mi (191 英尺) 1★ cone bump MUST NOT hijack into evade_police_drive, got ${nearEvadeTicks}`);
+  assert.ok(nearDriveOrRevTicks >= 25, `must stay in corridor_sf_drive/ego_stuck_rev to finish turn into bay, got ${nearDriveOrRevTicks}`);
+
+  // (b) Direct evade_police_sf call at `191 英尺` under `1★` with GPS -> hands back via paynspray_dest_homing_handoff!
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  let evHandRes = null;
+  for (let i = 0; i < 15; i++) {
+    const r = hEv.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+      isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+      egoSpeed: 0.20, minimapDiff: 5.0, motion: 4.0,
+      audio: { active: true, siren: 0.05 },
+      v3LiveOCRSample: ["191 英尺"],
+    }));
+    if (r.done) { evHandRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(evHandRes && evHandRes.reason === "paynspray_dest_homing_handoff", `evade_police_sf at 191 英尺 (1★) must hand back via paynspray_dest_homing_handoff, got ${JSON.stringify(evHandRes)}`);
+
+  // (c) `2★` box-in at `0.25 英里` (> 0.08 mi) STILL breaks out to evade_police_sf in ~2.0s!
+  const h2s = createHost({ matcher: () => 0.0 });
+  h2s.start("opt_a_toggle_shield", {
+    durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, payNSprayMarked: true,
+  });
+  let saw2StarEvade = false;
+  for (let i = 0; i < 30; i++) {
+    const r = h2s.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90,
+      isWanted: true, wantedLevel: 2, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+      egoSpeed: 0.01, minimapDiff: 0.2, motion: 0.2,
+      v3LiveOCRSample: ["0.25 英里"],
+      upperHoodLCR: [0.65, 0.70, 0.65],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag && r.action.tag.indexOf("evade_police") >= 0) { saw2StarEvade = true; break; }
+  }
+  assert.equal(saw2StarEvade, true, "2★ box-in at 0.25 英里 MUST STILL break out to evade_police_sf at 2.0s!");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

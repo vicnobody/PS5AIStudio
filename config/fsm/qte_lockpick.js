@@ -288,6 +288,15 @@
       ? Boolean(o.exitOnInVehicle)
       : !startedInVehicle;
     const isIgnitionContext = Boolean(!exitOnInVehicle || o.isIgnitionAttempt);
+    // v194 (E225 c11[3023..3116] & c14): Never enter in-cab ignition sweep once the vehicle has physically
+    // moved (`__FSM_VEHICLE_EVER_MOVED__ === true`), unless explicit `qteCls === 2` proves a real (R) QTE!
+    if (
+      o.isIgnitionAttempt === true &&
+      globalThis.__FSM_VEHICLE_EVER_MOVED__ === true &&
+      Number(ctx.obs && ctx.obs.qteCls) !== 2
+    ) {
+      return { ok: false, reason: "mid_drive_ever_moved_lockpick_veto", elapsed: 0 };
+    }
     const minIgnHold = Math.min(Math.max(Number(o.minIgnitionHoldSec) || 0.85, 0), o.holdSec);
     const needConfirm = Math.max(1, Number(o.confirmFrames) || 2);
     const initialWaitCap =

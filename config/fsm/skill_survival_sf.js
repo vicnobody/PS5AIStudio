@@ -1214,13 +1214,51 @@
         const sirenEvPre = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
         const shopEvOcrPre = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
         const policeBlockedToastEv = Boolean(shopEvOcrPre && shopEvOcrPre.policeBlocked === true);
-        const nearOpenPayNSprayEv = Boolean(
-          routeEvPre &&
-          routeEvPre.destInMinimap === true &&
-          routeEvPre.destOnCooldown !== true &&
+        // v194 (E225 c18 `191 ft` / `362 ft` 1★ Finish-to-Bay Priority):
+        // Sync live HUD distance (`parsePayNSprayDistanceMiles`) with cross-call `__FSM_HUD_DIST_STATE__` so even
+        // when `destInMinimap` flickers false under 1★ red/blue minimap flashing, a vehicle within `<= 0.08 mi`
+        // (~422 ft) under `1★` with active GPS immediately hands back to `opt_a_toggle_shield` (`corridor_sf_drive` /
+        // `final_garage_homing`) instead of veering away into sidewalk cones!
+        const ocrDistEvRaw = (C && typeof C.parsePayNSprayDistanceMiles === "function")
+          ? C.parsePayNSprayDistanceMiles(obs)
+          : null;
+        const ocrDistEvMiles = (typeof ocrDistEvRaw === "number" && Number.isFinite(ocrDistEvRaw))
+          ? ocrDistEvRaw
+          : (ocrDistEvRaw && Number.isFinite(Number(ocrDistEvRaw.miles)) ? Number(ocrDistEvRaw.miles) : null);
+        if (ocrDistEvMiles !== null && s1 !== "map" && s1 !== "menu") {
+          globalThis.__FSM_HUD_DIST_STATE__ = { miles: ocrDistEvMiles, staleSec: 0 };
+        } else if (globalThis.__FSM_HUD_DIST_STATE__ && typeof globalThis.__FSM_HUD_DIST_STATE__ === "object") {
+          globalThis.__FSM_HUD_DIST_STATE__.staleSec = Math.min(999, (Number(globalThis.__FSM_HUD_DIST_STATE__.staleSec) || 0) + dt);
+          if (globalThis.__FSM_HUD_DIST_STATE__.staleSec > 45.0) {
+            globalThis.__FSM_HUD_DIST_STATE__ = null;
+          }
+        }
+        const hudStateEv = (globalThis.__FSM_HUD_DIST_STATE__ && typeof globalThis.__FSM_HUD_DIST_STATE__ === "object")
+          ? globalThis.__FSM_HUD_DIST_STATE__
+          : null;
+        const activeHudMilesEv = ocrDistEvMiles !== null
+          ? ocrDistEvMiles
+          : (hudStateEv && Number.isFinite(Number(hudStateEv.miles)) && Number(hudStateEv.staleSec) <= 35.0
+            ? Number(hudStateEv.miles)
+            : null);
+        const nearBayHud1StarEv = Boolean(
+          activeHudMilesEv !== null &&
+          activeHudMilesEv <= 0.08 &&
+          (Number(obs.minimapGpsConf) || 0) >= 0.35 &&
+          !(routeEvPre && routeEvPre.destOnCooldown === true) &&
           wantedLvEvPre <= 1 &&
           !policeBlockedToastEv &&
           sirenEvPre < 0.55
+        );
+        const nearOpenPayNSprayEv = Boolean(
+          (
+            routeEvPre &&
+            routeEvPre.destInMinimap === true &&
+            routeEvPre.destOnCooldown !== true &&
+            wantedLvEvPre <= 1 &&
+            !policeBlockedToastEv &&
+            sirenEvPre < 0.55
+          ) || nearBayHud1StarEv
         );
         if (nearOpenPayNSprayEv && (s1 === "in_vehicle" || inVehicleNow)) {
           destInMinimapHoldSec += dt;
@@ -1293,8 +1331,17 @@
           Number(obs.vehFrac) < 0.15 &&
           hasMmOv && mmOv < 0.80
         );
+        // v194 (E225 c11/c14): Never trigger mid-drive `qte_lockpick` once `__FSM_VEHICLE_EVER_MOVED__` is latched
+        // OR while driving with active Pay 'n' Spray GPS `< 0.50 mi` (unless explicit `qteCls === 2`)!
+        const midDriveNoLockpickEv = Boolean(
+          Number(obs.qteCls) !== 2 && (
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ === true ||
+            (activeHudMilesEv !== null && activeHudMilesEv < 0.50 && (Number(obs.minimapGpsConf) || 0) >= 0.35)
+          )
+        );
         const needDeadEngineIgn =
-          !overturnedDarkNoRing && (
+          !overturnedDarkNoRing &&
+          !midDriveNoLockpickEv && (
             chaseRingVisible ||
             (!obs.engineRunning && (evadeDeadEngineSec + 1e-6) >= 1.2) ||
             (reverseCount >= 1 && motion < 0.35 && (evadeDeadEngineSec + 1e-6) >= 2.4)
