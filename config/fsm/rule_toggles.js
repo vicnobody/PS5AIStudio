@@ -1395,10 +1395,73 @@
         preCornerStraightClamp = true;
       }
     }
+    // v200 P0 (#1698/#1699 E231 c05 `北罪惡大街 336 -> 252 ft` sharp 90° final-approach turn overshoot cure!):
+    // Within `<= 0.10 mi` (`<= 528 ft`) of the marked Pay 'n' Spray, when GPS demands a sharp turn
+    // (`|gpsBear| >= 0.45` OR HUD `左轉/右轉 <= 100 英尺`), elevate GPS turn steering authority (preventing
+    // opposite-side drift & shallow inner-curb `lowerWingDepthLR` cancellation) and cap cornering speed
+    // (`egoSpeed <= 0.16`, `r2 <= 0.25`, brief mutually-exclusive brake `l2` ONLY when `egoSpeed > 0.20` with `r2 === 0`).
+    const hudDistFor90 = (params && params.activeHudDistMiles !== undefined && params.activeHudDistMiles !== null && Number.isFinite(Number(params.activeHudDistMiles)))
+      ? Number(params.activeHudDistMiles)
+      : parsePayNSprayDistanceMiles(obs);
+    const hudNearTurn90 = detectHudNearTurnInstruction(obs);
+    const routeFor90 = (obs.route && typeof obs.route === "object") ? obs.route : null;
+    const destDistPre90 = (routeFor90 && routeFor90.destInMinimap === true && Number.isFinite(Number(routeFor90.destDistNorm)))
+      ? Number(routeFor90.destDistNorm) : 1.0;
+    const withinFinalApproach10Mi = Boolean(
+      (hudDistFor90 !== null && hudDistFor90 <= 0.10) ||
+      (destInMinimapPre && destDistPre90 > 0.45) ||
+      (hudNearTurn90 && hudNearTurn90.active)
+    );
+    const rawNavFor90 = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+      ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
+      : null;
+    const gpsBearFinal90 = (minimapConf >= 0.45)
+      ? (Math.abs(nearSteerCommit) >= 0.45
+          ? nearSteerCommit
+          : (rawNavFor90 !== null && Math.abs(rawNavFor90) >= 0.45
+              ? rawNavFor90
+              : (farSteer !== null && Math.abs(farSteer) >= 0.70 && turnAhead >= 0.80 ? farSteer : 0.0)))
+      : 0.0;
+    const final90Dir = Math.abs(gpsBearFinal90) >= 0.45
+      ? (gpsBearFinal90 >= 0 ? 1.0 : -1.0)
+      : ((hudNearTurn90 && hudNearTurn90.active) ? hudNearTurn90.dir : 0.0);
+    const final90TurnSideHood = final90Dir < 0 ? uL : uR;
+    const final90TurnSideDepth = final90Dir < 0 ? Math.max(D[0], D[1], D[2]) : Math.max(D[6], D[7], D[8]);
+    const final90TurnSideRoad = final90Dir < 0 ? leftRoadMax : rightRoadMax;
+    const final90TurnSideClear = Boolean(
+      final90Dir !== 0 &&
+      uC >= 0.35 &&
+      final90TurnSideHood >= 0.50 &&
+      final90TurnSideDepth >= 0.55 &&
+      (final90TurnSideRoad >= 0.20 || (rawNavFor90 !== null && Math.abs(rawNavFor90) >= 0.70))
+    );
+    const finalApproachSharp90Now = Boolean(
+      withinFinalApproach10Mi &&
+      final90Dir !== 0 &&
+      final90TurnSideClear
+    );
+    if (finalApproachSharp90Now) {
+      const commitReady90 = Boolean(
+        Math.abs(nearSteerCommit) >= 0.45 ||
+        (rawNavFor90 !== null && Math.abs(rawNavFor90) >= 0.45) ||
+        (hudNearTurn90 && hudNearTurn90.active && hudNearTurn90.feet <= 60)
+      );
+      if (commitReady90) {
+        const mag90 = Math.max(Math.abs(nearSteerCommit), Math.abs(rawNavFor90 || 0), 0.62);
+        const commit90Floor = clamp(mag90 * 0.92, 0.60, maxSteer);
+        if ((lx * final90Dir) < commit90Floor) {
+          lx = clamp(final90Dir * commit90Floor, -maxSteer, maxSteer);
+        }
+      } else if ((lx * final90Dir) < -0.10) {
+        // Pre-turn approach (`farSteer >= 0.70` before `near` crosses 0.45): never drift hard opposite to the turn!
+        lx = clamp(-final90Dir * 0.10, -maxSteer, maxSteer);
+      }
+    }
     const rawMinimapSteerForCap = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
       ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
       : null;
     const urgent90TurnCapRelax = Boolean(
+      finalApproachSharp90Now ||
       fovBlind90Active ||
       nightBlindCornerActive || (
         minimapConf >= 0.45 &&
@@ -1722,7 +1785,16 @@
         curbAsphaltSideDepth >= 0.65 &&
         asphaltSideLowerW >= 0.16
       );
-      if (!skipAsphaltSideWingPush) {
+      const turnSideLowerW90 = final90Dir < 0 ? wingLR[0] : wingLR[1];
+      const skipFinal90InnerWingPush = Boolean(
+        finalApproachSharp90Now &&
+        (finalOut.lx * final90Dir) > 0.20 &&
+        final90TurnSideHood >= 0.65 &&
+        final90TurnSideDepth >= 0.65 &&
+        final90TurnSideRoad >= 0.20 &&
+        turnSideLowerW90 >= 0.14
+      );
+      if (!skipAsphaltSideWingPush && !skipFinal90InnerWingPush) {
         finalOut.lx = applyLowerWingCornerGuard(finalOut.lx, wingLR, maxSteer);
       }
     }
@@ -1808,6 +1880,32 @@
         finalOut.l2 <= 0.05
       ) {
         finalOut.r2 = clamp(Math.max(finalOut.r2, 0.48), 0.0, 1.0);
+      }
+    }
+    // v200 P0 (#1698/#1699 E231 c05 `北罪惡大街 336 -> 252 ft` sharp 90° final-approach speed cap):
+    // Within `<= 0.10 mi` (`<= 528 ft`) when GPS demands a sharp turn (`|gpsBear| >= 0.45` or HUD `左轉/右轉 <= 100 英尺`),
+    // cap cornering speed (`egoSpeed <= 0.16`, `r2 <= 0.25`, brief mutually-exclusive brake `l2` ONLY when `egoSpeed > 0.20`
+    // and `canBrakeForward(obs)` with STRICT `r2 === 0.0`), while preserving dead-stop launch (`egoSpeed < 0.08 && mm < 2.5`)!
+    if (finalApproachSharp90Now) {
+      finalOut._v200Final90Active = true;
+      const deadStopLaunch90 = Boolean(
+        hasEgoField && egoSpeed < 0.08 && hasMmLaunch && mmLaunch < 2.5 && uC >= 0.45 && centerPillarClearForGlide
+      );
+      if (hasEgoField && egoSpeed > 0.20 && canBrakeForward(obs)) {
+        finalOut.r2 = 0.0;
+        const brake90Mag = clamp(0.28 + (egoSpeed - 0.20) * 1.40, 0.28, 0.58);
+        finalOut.l2 = Math.max(Number(finalOut.l2) || 0.0, brake90Mag);
+      } else if (!deadStopLaunch90) {
+        if ((Number(finalOut.l2) || 0.0) <= 0.05) {
+          finalOut.l2 = 0.0;
+          const capR290 = (hasEgoField && egoSpeed > 0.16) ? 0.20 : 0.25;
+          finalOut.r2 = Math.min(Number(finalOut.r2) || 0.0, capR290);
+        } else {
+          finalOut.r2 = 0.0;
+        }
+      }
+      if ((Number(finalOut.l2) || 0.0) > 0.0) {
+        finalOut.r2 = 0.0;
       }
     }
     return finalOut;
@@ -3983,6 +4081,34 @@
     return fallbackDist;
   }
 
+  /**
+   * v200 P0 (#1698/#1699): Parse HUD turn guidance within <= 100 ft (`左轉 49 英尺`, `右轉 80 ft`).
+   */
+  function detectHudNearTurnInstruction(obs) {
+    if (!obs) return { active: false, dir: 0, feet: null };
+    const rawLines = [];
+    if (Array.isArray(obs.v3LiveOCRSample)) {
+      for (let i = 0; i < obs.v3LiveOCRSample.length; i++) {
+        if (obs.v3LiveOCRSample[i] !== null && obs.v3LiveOCRSample[i] !== undefined) {
+          rawLines.push(String(obs.v3LiveOCRSample[i]));
+        }
+      }
+    }
+    if (obs.ocrText) rawLines.push(String(obs.ocrText));
+    if (obs.hudText) rawLines.push(String(obs.hudText));
+    for (let i = 0; i < rawLines.length; i++) {
+      const s = rawLines[i].replace(/\s+/g, "");
+      const m = s.match(/(左轉|右轉)(\d{1,4})(?:英尺|英呎|呎|ft)/i);
+      if (m) {
+        const ft = Number(m[2]);
+        if (Number.isFinite(ft) && ft >= 0 && ft <= 100) {
+          return { active: true, dir: m[1] === "左轉" ? -1.0 : 1.0, feet: ft };
+        }
+      }
+    }
+    return { active: false, dir: 0, feet: null };
+  }
+
   function inspectPayNSprayMapCardOcr(obs) {
     const empty = {
       hasCard: false,
@@ -4380,6 +4506,7 @@
     MIN_SELL_BRANCH_MILES: MIN_SELL_BRANCH_MILES,
     MAX_PREFERRED_SELL_BRANCH_MILES: MAX_PREFERRED_SELL_BRANCH_MILES,
     parsePayNSprayDistanceMiles: parsePayNSprayDistanceMiles,
+    detectHudNearTurnInstruction: detectHudNearTurnInstruction,
     inspectPayNSprayMapCardOcr: inspectPayNSprayMapCardOcr,
     readMinimapGeoShield: readMinimapGeoShield,
     canBrakeForward: canBrakeForward,

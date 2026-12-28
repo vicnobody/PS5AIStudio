@@ -4076,9 +4076,10 @@
             }
           }
         }
-        const corridorParamsWithDyn = steerDynState
-          ? Object.assign({}, liveCfg.corridorParams, { _steerDynState: steerDynState })
-          : liveCfg.corridorParams;
+        const corridorParamsWithDyn = Object.assign({}, liveCfg.corridorParams, {
+          _steerDynState: steerDynState || undefined,
+          activeHudDistMiles: activeHudDistMilesOpt,
+        });
 
         const runUnifiedCorridorSfChassis = function () {
           const cAct = C.computeCorridorSteerAndThrottle(
@@ -4103,6 +4104,7 @@
               uC >= 0.45
             );
             const sharpIntentNow = Boolean(
+              cAct._v200Final90Active === true ||
               Math.abs(act.lx) >= 0.55 ||
               (Number(obsForCorridor.minimapTurnAhead) || 0) >= 0.65 ||
               nightBlindSharpNow ||
@@ -4115,10 +4117,12 @@
               (obsForCorridor.lane && Number(obsForCorridor.lane.onSidewalkRisk) >= 0.45)
             );
             const committed90CornerTurnIn = Boolean(
-              Math.abs(act.lx) >= 0.65 &&
-              (Number(obsForCorridor.minimapGpsConf) || 0) >= 0.55 &&
-              (Number(obsForCorridor.minimapTurnAhead) || 0) >= 0.85 &&
-              Math.abs(Number(obsForCorridor.minimapNearSteer) || 0) >= 0.25
+              cAct._v200Final90Active === true || (
+                Math.abs(act.lx) >= 0.65 &&
+                (Number(obsForCorridor.minimapGpsConf) || 0) >= 0.55 &&
+                (Number(obsForCorridor.minimapTurnAhead) || 0) >= 0.85 &&
+                Math.abs(Number(obsForCorridor.minimapNearSteer) || 0) >= 0.25
+              )
             );
             act.lx = C.applySteeringDynamics(steerDynState, act.lx, egoInfo.egoSpeed, dt, {
               isHoming: false,
@@ -4153,7 +4157,8 @@
             }
           }
           // v131-pit156-human-calibrated (#1098): Open-Road Straight Speed Boost (`0.42 -> 0.84 @ +0.68/s`, lane-keep `0.64`):
-          if (depthInvalidNow) {
+          // v200 P0: Also suppress & reset straight boost during final-approach `<= 0.10 mi` sharp 90° turns!
+          if (depthInvalidNow || cAct._v200Final90Active === true) {
             if (straightBoostState && typeof C.resetStraightSpeedBoostState === "function") {
               C.resetStraightSpeedBoostState(straightBoostState);
             }

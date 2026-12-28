@@ -1854,10 +1854,21 @@
         marinaPierLockedSign = 0.0;
       }
 
+      // v200 P1 (#1698/#1699 E231 c11..c12 `MEN` dry concrete park restroom false `s1="in_water"`, `wat=1,070f`):
+      // Treat dry-land minimap-vetoed `s1 === "in_water"` (`isDryLandMinimapVeto` OR `lc>=0.25 && wALR<0.15 && wf<0.12`)
+      // identically to `on_foot` across `patio_enclosure_road_exit`, `garage_wall_pin_uturn`, `alcove_uturn_escape`,
+      // `relevel_nadir_camera_up`, and `ledge_sidestep_escape` — while preserving 100% real ocean/harbor swim detection!
       function isOnFootOrFakeTealWallObs(oW) {
         if (!oW) return false;
         if (oW.s1 === "on_foot") return true;
         if (oW.s1 === "in_water") {
+          const wfW = (oW.waterFrac !== undefined && oW.waterFrac !== null && Number.isFinite(Number(oW.waterFrac)))
+            ? Number(oW.waterFrac) : 0.0;
+          if (wfW >= 0.12) return false;
+          const S_dryW = globalThis.__FSM_SURVIVAL_SF__;
+          if (S_dryW && typeof S_dryW.isDryLandMinimapVeto === "function" && S_dryW.isDryLandMinimapVeto(oW)) {
+            return true;
+          }
           const mgW = (oW.minimapGeo && typeof oW.minimapGeo === "object") ? oW.minimapGeo : null;
           if (
             mgW &&
@@ -2185,7 +2196,7 @@
         nadirCameraCooldownSec = Math.max(0.0, nadirCameraCooldownSec - dtProbe);
         nadirFloorStareSec = 0.0;
       } else if (
-        obs.s1 === "on_foot" &&
+        isOnFootOrFakeTealWallObs(obs) &&
         phase !== "dock_at_door" &&
         Array.isArray(obs.corridorDepth9) &&
         obs.corridorDepth9.length >= 9
@@ -2227,7 +2238,7 @@
             nadirFloorStareSec = 0.0;
             nadirCameraCooldownSec = 4.0;
             let nrt = 0.0;
-            while (nrt < 1.2 - 1e-6 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+            while (nrt < 1.2 - 1e-6 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
               yield {
                 lx: 0,
                 ly: 0,
@@ -2278,7 +2289,7 @@
               const aSignH = alcoveTurnSign;
               alcoveTurnSign = -alcoveTurnSign;
               let altH = 0.0;
-              while (altH < 2.4 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+              while (altH < 2.4 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
                 const cAlcH = readCorridor9(ctx.obs);
                 const C_geoAlcH = globalThis.__FSM_DRIVING_CORE__;
                 const geoAlcH = (C_geoAlcH && typeof C_geoAlcH.readMinimapGeoShield === "function") ? C_geoAlcH.readMinimapGeoShield(ctx.obs) : null;
@@ -3184,7 +3195,7 @@
             const aSign = alcoveTurnSign;
             alcoveTurnSign = -alcoveTurnSign;
             let alt = 0.0;
-            while (alt < 2.4 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+            while (alt < 2.4 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
               const cAlc = readCorridor9(ctx.obs);
               const C_geoAlc = globalThis.__FSM_DRIVING_CORE__;
               const geoAlc = (C_geoAlc && typeof C_geoAlc.readMinimapGeoShield === "function") ? C_geoAlc.readMinimapGeoShield(ctx.obs) : null;
@@ -3252,7 +3263,7 @@
             globalThis.__PATIO_WALL_PIN_COUNT__ = (Number(globalThis.__PATIO_WALL_PIN_COUNT__) || 0) + 1;
             let pivotDone = false;
             let gwt = 0.0;
-            while (gwt < 2.2 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+            while (gwt < 2.2 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
               const cGw = readCorridor9(ctx.obs);
               const C_geoGw = globalThis.__FSM_DRIVING_CORE__;
               const geoGw = (C_geoGw && typeof C_geoGw.readMinimapGeoShield === "function") ? C_geoGw.readMinimapGeoShield(ctx.obs) : null;
@@ -3349,7 +3360,7 @@
                     if (rv > maxRAcq) maxRAcq = rv;
                   }
                 }
-                const waterfrontDropAcq = (ctx.obs && ctx.obs.s1 === "in_water") || isMinimapWaterfrontVaultCliff(ctx.obs) || (Boolean(r9Acq) && maxRAcq < 0.12 && Math.max(auL, auC, auR) >= 0.60);
+                const waterfrontDropAcq = (ctx.obs && ctx.obs.s1 === "in_water" && !isOnFootOrFakeTealWallObs(ctx.obs)) || isMinimapWaterfrontVaultCliff(ctx.obs) || (Boolean(r9Acq) && maxRAcq < 0.12 && Math.max(auL, auC, auR) >= 0.60);
                 if (waterfrontDropAcq) {
                   vaultFailedTallWall = true;
                 }
@@ -3700,7 +3711,7 @@
             const lPitchRy = Number((0.65 * ledgePitchSign).toFixed(2));
             ledgePitchSign = -ledgePitchSign;
             let lpt = 0.0;
-            while (lpt < 0.80 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+            while (lpt < 0.80 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
               yield {
                 lx: 0, ly: 0, rx: 0, ry: lPitchRy, r2: 0, l2: 0,
                 buttons: [], stage: "qte_lockpick", tag: "pos:ledge_relevel_pitch",
@@ -3713,7 +3724,7 @@
             const rightDepthL = corridor.D[6] + corridor.D[7] + corridor.D[8];
             const ledgeEscSign = rightDepthL >= leftDepthL ? 1.0 : -1.0;
             let lst = 0.0;
-            while (lst < 1.80 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+            while (lst < 1.80 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
               const C_geoLdg = globalThis.__FSM_DRIVING_CORE__;
               const geoLdg = (C_geoLdg && typeof C_geoLdg.readMinimapGeoShield === "function") ? C_geoLdg.readMinimapGeoShield(ctx.obs) : null;
               const lLx = (geoLdg && (geoLdg.cliffActive || geoLdg.waterAhead >= 0.35)) ? round4(geoLdg.cliffLx) : round4(0.85 * ledgeEscSign);
@@ -4016,7 +4027,7 @@
                     if (rv > maxRApp) maxRApp = rv;
                   }
                 }
-                const waterfrontDropApp = (ctx.obs && ctx.obs.s1 === "in_water") || isMinimapWaterfrontVaultCliff(ctx.obs) || (Boolean(r9App) && maxRApp < 0.12 && Math.max(uLNow, uCNow, uRNow) >= 0.60);
+                const waterfrontDropApp = (ctx.obs && ctx.obs.s1 === "in_water" && !isOnFootOrFakeTealWallObs(ctx.obs)) || isMinimapWaterfrontVaultCliff(ctx.obs) || (Boolean(r9App) && maxRApp < 0.12 && Math.max(uLNow, uCNow, uRNow) >= 0.60);
                 if (waterfrontDropApp) {
                   vaultFailedTallWallApp = true;
                 }

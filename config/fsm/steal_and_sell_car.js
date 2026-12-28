@@ -3482,6 +3482,24 @@
           continue;
         }
         const indoorVehFlickerTop = !causalVehicleLatched && isUncorroboratedIndoorInVehFlicker(ctx.obs);
+        const isDryLandFakeWaterOnFoot = (obsD) => {
+          if (!obsD || obsD.s1 !== "in_water") return false;
+          const wfD = (obsD.waterFrac !== undefined && obsD.waterFrac !== null && Number.isFinite(Number(obsD.waterFrac)))
+            ? Number(obsD.waterFrac) : 0.0;
+          if (wfD >= 0.12) return false;
+          const S_dryM = globalThis.__FSM_SURVIVAL_SF__;
+          if (S_dryM && typeof S_dryM.isDryLandMinimapVeto === "function" && S_dryM.isDryLandMinimapVeto(obsD)) {
+            return true;
+          }
+          const mgD = (obsD.minimapGeo && typeof obsD.minimapGeo === "object") ? obsD.minimapGeo : null;
+          return Boolean(
+            mgD &&
+            (Number(mgD.landConf) || 0) >= 0.35 &&
+            (Number(mgD.waterAhead) || 0) < 0.08 &&
+            (Number(mgD.waterLeft) || 0) < 0.08 &&
+            (Number(mgD.waterRight) || 0) < 0.08
+          );
+        };
         if (isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop) {
           summary.alreadyInVehicle = true;
           consecutiveApproachTimeouts = 0;
@@ -3529,13 +3547,15 @@
           ctx.obs.s1 === "unknown" ||
           ctx.obs.s1 === "in_combat" ||
           ctx.obs.s1 === "indoors" ||
-          indoorVehFlickerTop
+          indoorVehFlickerTop ||
+          isDryLandFakeWaterOnFoot(ctx.obs)
         ) {
           const useAssumeAtDoor = o.assumeAtDoor && driveCycle === 0 && summary.cycles === 1;
           let sawOnFootThisSearch =
             ctx.obs.s1 === "on_foot" ||
             ctx.obs.s1 === "in_combat" ||
-            ctx.obs.s1 === "indoors";
+            ctx.obs.s1 === "indoors" ||
+            isDryLandFakeWaterOnFoot(ctx.obs);
           let onFootInVehStreakSec = 0;
           const initialScanSign = computePreferredScanSign(ctx.obs);
           let indoorCircleCooldownSec = 0;
@@ -3551,7 +3571,7 @@
             if (obs.s1 === "indoors") return true;
             const hasRfVf = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac)) &&
               obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
-            return Boolean(obs.s1 === "on_foot" && hasRfVf && Number(obs.roadFrac) < 0.02 && Number(obs.vehFrac) < 0.02);
+            return Boolean((obs.s1 === "on_foot" || isDryLandFakeWaterOnFoot(obs)) && hasRfVf && Number(obs.roadFrac) < 0.02 && Number(obs.vehFrac) < 0.02);
           }
 
           function isInVehicleOrGpsActive(obs) {

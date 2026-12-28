@@ -26995,6 +26995,133 @@ test("Pit Stop 230 (v199 P1 — 2/2 `evade_police_sf` `>= 4 × 2.8s` Opposite-Lo
   assert.equal(Number(hDec.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 0, "+455 live-Swift __stepCount jump MUST decay blue latch to 0 inside evade_police_sf!");
 });
 
+// ---------------------------------------------------------------------------
+// Pit Stop 231 (v200 — #1698/#1699 E231 c05 336->252 ft & c11..c12 MEN restroom):
+//   #562 v200 P0 Sharp 90° Final-Approach Turn Speed-Cap & GPS Authority (<= 0.10 mi / <= 528 ft, E231 c05)
+//   #563 v200 P1 Dry Concrete Restroom Alcove False `s1="in_water"` Veto (E231 c11..c12 `wat=1,070f`)
+// ---------------------------------------------------------------------------
+test("Pit Stop 231 (v200 P0 — 1/2 Sharp 90° Final-Approach Turn Speed-Cap & GPS Authority on E231 c05 252 ft): (a) within `<= 0.10 mi` (`252 英尺`) with `nav=-0.89, near=-0.89`, open left road `uL=0.80, d9[0..2]=0.8, r9[0..2]=0.4`, and shallow inner-corner `lowerWingDepthLR=[0.17, 0.53]`, fast entry (`egoSpeed=0.25, mm=8.0`) emits STRICTLY mutually-exclusive `r2===0, l2>=0.28` + authoritative `lx<=-0.60`; slowed apex (`egoSpeed=0.15, mm=4.0`) emits `l2===0, r2<=0.25` + `lx<=-0.60`; HUD `左轉 49 英尺` activates `detectHudNearTurnInstruction`, (b) far highway (`0.40 英里`) stays normal cruise, and dead-stopped car (`egoSpeed=0.02, mm=1.0`) preserves launch (`l2===0, r2>=0.28`)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  const baseParams = {
+    minBinClearance: 0.30, wRoad: 0.55, wNav: 0.45, wCenter: 0.15,
+    wRoadNoNav: 0.65, wCenterNoNav: 0.25, corridorSteerGain: 1.0,
+    maxSteer: 0.85, hoodNearThresh: 0.50, egoHighSpeedThresh: 0.45,
+    corridorCruiseR2: 0.42, activeHudDistMiles: 0.048,
+  };
+
+  // (a1) Fast approach at `252 英尺` (`egoSpeed=0.25, mm=12.0 >= 10.0`) with shallow inner curb `lowerWingDepthLR=[0.17, 0.53]` (exact E231 c05@2200!)
+  const obsFast = makeObs({
+    s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, minimapDiff: 12.0, motion: 6.0,
+    minimapGpsConf: 1.0, minimapNavSteer: -0.89, minimapNearSteer: -0.89, minimapFarSteer: -0.89, minimapTurnAhead: 0.98,
+    upperHoodLCR: [0.80, 0.73, 0.63],
+    lowerWingDepthLR: [0.17, 0.53],
+    corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.7, 0.6, 0.6],
+    corridorRoad9: [0.4, 0.4, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    v3LiveOCRSample: ["252 英尺"],
+  });
+  const outFast = C.computeCorridorSteerAndThrottle(obsFast, 0.80, 0.73, 0.63, baseParams, 0.25, true);
+  assert.equal(outFast._v200Final90Active, true);
+  assert.equal(outFast.r2, 0.0, "fast final-approach 90° entry (>0.20, mm>=10) MUST cut r2=0.0 when braking (strict 0 r2+l2)!");
+  assert.ok(outFast.l2 >= 0.28 && outFast.l2 <= 0.60, `fast final-approach 90° entry (>0.20, mm>=10) MUST apply clean brake l2, got ${outFast.l2}`);
+  assert.ok(outFast.lx <= -0.60, `inner-curb wlr=0.17 MUST NOT zero out 90° left turn (expected lx <= -0.60), got ${outFast.lx}`);
+
+  // (a1b) Medium speed below reverse-gear brake threshold (`mm=8.0 < 10.0, egoSpeed=0.25`) -> coast/trim r2<=0.20, l2===0 (never reverse gear!)
+  const outMidTrim = C.computeCorridorSteerAndThrottle(Object.assign({}, obsFast, { minimapDiff: 8.0 }), 0.80, 0.73, 0.63, baseParams, 0.25, true);
+  assert.equal(outMidTrim.l2, 0.0, "mm=8.0 (<10.0 canBrakeForward) MUST NOT brake into reverse gear!");
+  assert.ok(outMidTrim.r2 <= 0.20 + 1e-6, `mm=8.0 egoSpeed=0.25 MUST trim throttle r2<=0.20, got ${outMidTrim.r2}`);
+  assert.ok(outMidTrim.lx <= -0.60);
+
+  // (a2) Slowed apex (`egoSpeed=0.15, mm=4.0`) -> `l2===0, r2<=0.25, lx<=-0.60`!
+  const obsApex = Object.assign({}, obsFast, { egoSpeed: 0.15, minimapDiff: 4.0 });
+  const outApex = C.computeCorridorSteerAndThrottle(obsApex, 0.80, 0.73, 0.63, baseParams, 0.15, true);
+  assert.equal(outApex.l2, 0.0, "slowed apex (<=0.16) MUST release brake (l2===0)!");
+  assert.ok(outApex.r2 > 0.0 && outApex.r2 <= 0.25 + 1e-6, `slowed apex MUST cap r2<=0.25, got ${outApex.r2}`);
+  assert.ok(outApex.lx <= -0.60, `slowed apex MUST hold strong left turn lx<=-0.60, got ${outApex.lx}`);
+
+  // (a3) HUD turn instruction parser (`左轉 49 英尺`, `右轉 80 ft`, >100 ft ignored)
+  const turnL = C.detectHudNearTurnInstruction({ v3LiveOCRSample: ["北罪惡大街", "左轉 49 英尺"] });
+  assert.equal(turnL.active, true);
+  assert.equal(turnL.dir, -1.0);
+  assert.equal(turnL.feet, 49);
+  const turnFar = C.detectHudNearTurnInstruction({ v3LiveOCRSample: ["左轉 250 英尺"] });
+  assert.equal(turnFar.active, false);
+
+  // (b) Negative controls: far highway (`0.40 mi`) & dead-stop launch (`egoSpeed=0.02, mm=1.0`)!
+  const outFar = C.computeCorridorSteerAndThrottle(
+    Object.assign({}, obsApex, { v3LiveOCRSample: ["0.40 英里"] }),
+    0.80, 0.73, 0.63, Object.assign({}, baseParams, { activeHudDistMiles: 0.40 }), 0.15, true
+  );
+  assert.ok(!outFar._v200Final90Active, "far highway 0.40 mi must NOT trigger v200 final-approach 90° speed cap!");
+
+  const outLaunch = C.computeCorridorSteerAndThrottle(
+    Object.assign({}, obsFast, { egoSpeed: 0.02, minimapDiff: 1.0, motion: 0.2 }),
+    0.80, 0.73, 0.63, baseParams, 0.02, true
+  );
+  assert.equal(outLaunch.l2, 0.0, "dead-stopped car at 252 ft MUST NOT brake into reverse!");
+  assert.ok(outLaunch.r2 >= 0.28, `dead-stopped car at 252 ft MUST preserve launch throttle >= 0.28, got ${outLaunch.r2}`);
+});
+
+test("Pit Stop 231 (v200 P1 — 2/2 Dry Concrete Restroom Alcove False `s1=\"in_water\"` Veto on E231 c11..c12): (a) `lock_and_approach_target` completes `pos:garage_wall_pin_uturn` & `pos:patio_enclosure_road_exit` cleanly across dry concrete `s1=\"in_water\"` flickers (`lc=0.95, w=[0,0,0], wf=0.000, rf=0.00, vf=0.00`) with 0 `interrupt_in_water` & 0 K6 masks, (b) `steal_and_sell_car` enters on-foot / indoor exit cleanly on dry concrete `s1=\"in_water\"` (0 `mission_continuous_idle`, 0 `swim_to_shore_sf`), (c) real ocean water (`w=[0.95, 0.90, 0.90]` or `waterFrac=0.35`) STILL triggers `interrupt_in_water` immediately!", () => {
+  // (a) lock_and_approach_target in dry concrete MEN restroom flickering s1="in_water" -> completes garage_wall_pin_uturn!
+  const hLock = createHost({ matcher: () => 0.0 });
+  hLock.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let wallUturnTicks = 0, waterInterrupt = false;
+  for (let i = 0; i < 60; i++) {
+    const r = hLock.tick(makeObs({
+      dt: 0.10, s1: (i % 2 === 0) ? "in_water" : "on_foot",
+      waterFrac: 0.0, roadFrac: 0.0, vehFrac: 0.0, rawFrameDiff: 0.01, flowMagMean: 0.004, motion: 0.2,
+      upperHoodLCR: [0.45, 0.45, 0.45],
+      corridorDepth9: [0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.95 },
+    }));
+    if (r.done) {
+      if (r.result && r.result.reason === "interrupt_in_water") waterInterrupt = true;
+      break;
+    }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:garage_wall_pin_uturn") wallUturnTicks++;
+  }
+  assert.equal(waterInterrupt, false, "dry concrete MEN restroom (lc=0.95, w=[0,0,0], wf=0) MUST NOT trigger interrupt_in_water!");
+  assert.ok(wallUturnTicks >= 15, `garage_wall_pin_uturn MUST NOT break early on dry s1=in_water flickers, got ${wallUturnTicks}`);
+
+  // (b) steal_and_sell_car encountering dry concrete `s1="in_water"` -> 0 `mission_continuous_idle`, 0 `swim_to_shore_sf`!
+  const hMis = createHost({ matcher: () => 0.0 });
+  hMis.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false });
+  let idleTicks = 0, swimTicks = 0, activeWalkTicks = 0;
+  for (let i = 0; i < 25; i++) {
+    const r = hMis.tick(makeObs({
+      dt: 0.10, s1: "in_water", waterFrac: 0.0, roadFrac: 0.0, vehFrac: 0.0, flowMagMean: 0.006, motion: 0.2,
+      upperHoodLCR: [0.45, 0.45, 0.45],
+      corridorDepth9: [0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.99 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "mission_continuous_idle") idleTicks++;
+    if (String(r.action.tag || "").includes("swim_to_shore")) swimTicks++;
+    if (String(r.action.tag || "").includes("indoor_exit") || String(r.action.tag || "").includes("lock_") || String(r.action.tag || "").includes("patio_")) activeWalkTicks++;
+  }
+  assert.equal(idleTicks, 0, `dry concrete s1=in_water MUST emit 0 mission_continuous_idle, got ${idleTicks}`);
+  assert.equal(swimTicks, 0, `dry concrete s1=in_water MUST emit 0 swim_to_shore ticks, got ${swimTicks}`);
+  assert.ok(activeWalkTicks >= 10, `dry concrete s1=in_water MUST actively walk/exit instead of idling, got ${activeWalkTicks}`);
+
+  // (c) Real ocean water (`w=[0.95, 0.90, 0.90]` & `waterFrac=0.35` sustained >= 1.5s) STILL triggers `interrupt_in_water`!
+  const hRealWat = createHost({ matcher: () => 0.0 });
+  hRealWat.start("lock_and_approach_target", { timeoutSec: 5.0 });
+  let realWatDone = null;
+  for (let i = 0; i < 20; i++) {
+    const rWat = hRealWat.tick(makeObs({
+      dt: 0.10, s1: "in_water", waterFrac: 0.35, roadFrac: 0.0, vehFrac: 0.0,
+      minimapGeo: { waterAhead: 0.95, waterLeft: 0.90, waterRight: 0.90, roadAhead: 0.0, landBearing: 0.0, landConf: 0.95 },
+    }));
+    if (rWat.done) { realWatDone = rWat.result; break; }
+  }
+  assert.ok(realWatDone && realWatDone.reason === "interrupt_in_water", `real ocean water MUST still trigger interrupt_in_water cleanly, got ${JSON.stringify(realWatDone)}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
