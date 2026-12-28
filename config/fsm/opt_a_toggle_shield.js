@@ -458,12 +458,19 @@
     let zeroMotionTrappedSec = 0;
     let overheadCamGpsSec = 0;
     const exitOnTrapped = Boolean(c.exitOnTrapped);
-    // v185: Entering driving shield cleanly resets any prior on-foot waterfront promenade breakout accumulator.
+    // v185 / v191: Entering driving shield cleanly resets prior on-foot waterfront promenade & park-exit accumulators.
     globalThis.__WATERFRONT_PROMENADE_NO_CAR_SEC__ = 0;
     globalThis.__WATERFRONT_PROMENADE_WATER_SEC__ = 0;
     globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
     globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0;
     globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0;
+    globalThis.__PARK_NO_ROAD_SEC__ = 0;
+    globalThis.__PARK_REAL_VEH_SEC__ = 0;
+    globalThis.__PARK_REAL_ROAD_SEC__ = 0;
+    globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = 0;
+    globalThis.__PARK_ROAD_EXIT_SWEEP_SEC__ = 0;
+    globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = 0;
+    globalThis.__PARK_ROAD_EXIT_ROAD_LOCK_SEC__ = 0;
     let hotwireRingConfirmStreak = 0;
     let treeCanopyPinSec = 0;
     let falseInVehImpostorSec = 0;

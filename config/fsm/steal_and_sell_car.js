@@ -158,15 +158,17 @@
     let sawStrongShopMenu = false;
     let sawPayoutToast = false;
     let sawConfirmModal = false;
+    let sawStolenCarRegisterOffer = false;
     function readShopOcrSell(obs) {
       if (C_sell && typeof C_sell.detectPayNSprayShopOcr === "function") {
         const res = C_sell.detectPayNSprayShopOcr(obs);
         if (res && res.strongShopMenu) sawStrongShopMenu = true;
         if (res && res.payoutToast) sawPayoutToast = true;
         if (res && res.sellConfirmModal) sawConfirmModal = true;
+        if (res && res.canRegisterStolenCar) sawStolenCarRegisterOffer = true;
         return res;
       }
-      return { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
+      return { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, ownCarProtected: false, noSellOptionInShop: false, canRegisterStolenCar: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
     }
     function isStrongShopSell(obs) {
       const r = readShopOcrSell(obs);
@@ -238,7 +240,24 @@
     function isOwnRegisteredVehicleInSellMenu(obs) {
       if (!obs) return false;
       const ocrS = readShopOcrSell(obs);
+      // Hard Iron Law #2: explicit shop OCR proof of own/registered vehicle ALWAYS aborts & protects unconditionally!
       if (ocrS && (ocrS.ownCarProtected || ocrS.noSellOptionInShop)) return true;
+      // v191-red-sports-sell-park-exit-and-getaway-settle (E222 c09@2746..3130 $11,885 Crimson Red Pfister Growler):
+      // Suppress ONLY the visual-only pixel fallback `ec.ownRedSuv` when EITHER:
+      //  (a) current Pay 'n' Spray shop session explicitly displayed Row 2 `更換車牌並將此載具登記在您名下`
+      //      (`sawStolenCarRegisterOffer`, impossible on an already-registered personal vehicle!), OR
+      //  (b) Pay 'n' Spray Map Card explicitly confirmed `出售價值` + `註冊費` (`confirmedStolenSedan`)
+      //      for this seated vehicle AND current shop OCR shows `sellVisible || sellConfirmModal` with zero own-car text!
+      const confirmedStolenByMapCard = Boolean(
+        (c && c.confirmedStolenSedan === true) ||
+        globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ === true
+      );
+      if (
+        sawStolenCarRegisterOffer ||
+        (confirmedStolenByMapCard && ocrS && (ocrS.sellVisible || ocrS.sellConfirmModal))
+      ) {
+        return false;
+      }
       if (C_sell && typeof C_sell.inspectEgoVehicleClass === "function") {
         const ec = C_sell.inspectEgoVehicleClass(obs);
         if (ec && ec.ownRedSuv) return true;
@@ -2909,6 +2928,7 @@
             sellMenuTimeoutSec: o.sellMenuTimeoutSec,
             sellMenuDownSteps: o.sellMenuDownSteps,
             allowShopOverlayInVehicle: true,
+            confirmedStolenSedan: Boolean(summary.stolenSedanConfirmed || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__),
           })
         );
         summary.sell = sellTopRes;
@@ -3726,7 +3746,7 @@
             // the deepest horizon depth bin (or road bin if visible) with ZERO radar oscillation to break out
             // of pedestrian malls / restaurants back onto open streets!
             let courtyardSuspectedInVeh = false;
-            const promEscActiveNow = Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0;
+            const promEscActiveNow = Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0 || Number(globalThis.__PARK_ROAD_EXIT_LEFT_SEC__) > 0;
             if (!globalShadow && !useAssumeAtDoor && !promEscActiveNow && onFootNoVehicleSec >= courtyardEscapeAfterSec && ctx.obs && ctx.obs.s1 === "on_foot" && hasOnFootCorridorObs(ctx.obs)) {
               onFootNoVehicleSec = 0;
               courtyardBreakouts++;
@@ -5318,6 +5338,7 @@
           }
           continue;
         }
+        let seatedGetawaySec = 0;
         if (
           stoleThisCycle &&
           !globalShadow &&
@@ -5329,11 +5350,23 @@
           const getawayCap = hotwiredThisCycle && c.postStealGetawaySec === undefined
             ? Math.min(Math.max(baseGetaway, 2.5), 4.0)
             : Math.min(Math.max(baseGetaway, 0), 4.0);
+          // v191 (E222 c06@4308..c07@4 premature Map open 0.08s after steal_getaway -> `無載具可出售` 11s waste):
+          // Climbing into the stolen car consumes ~1.1s of `gt` while `s1 === "on_foot"`. Guarantee at least `1.5s`
+          // of ACTUAL seated `s1 === "in_vehicle"` driving (capped at `getawayCap + 1.5s`, respecting smaller explicit
+          // unit-test `c.postStealGetawaySec`) so GTA VI finishes latching vehicle ownership before opening Pause Map!
+          const minSeatedGetawaySec = (c.postStealGetawaySec !== undefined && Number(c.postStealGetawaySec) < 1.5)
+            ? Math.max(0, Number(c.postStealGetawaySec))
+            : (getawayCap > 0 ? 1.5 : 0);
+          const maxGetawaySeatedCap = Math.min(4.2, Math.max(getawayCap, minSeatedGetawaySec) + 1.5);
           const getawayR2 = Math.min(Math.max(Number(o.postStealGetawayR2) || 0.65, 0.2), 1.0);
           let gt = 0;
           let getawayHighMmSec = 0;
           let getawayBusRollSec = 0;
-          while (gt < getawayCap && ctx.obs.s1 !== "menu" && (ctx.obs.s1 === "in_vehicle" || hotwiredThisCycle || gt < 1.8)) {
+          while (
+            (gt < getawayCap || (ctx.obs.s1 === "in_vehicle" && seatedGetawaySec < minSeatedGetawaySec && gt < maxGetawaySeatedCap)) &&
+            ctx.obs.s1 !== "menu" &&
+            (ctx.obs.s1 === "in_vehicle" || hotwiredThisCycle || gt < 1.8)
+          ) {
             if (isSwimmingWithoutCar(ctx.obs, ctx)) {
               causalVehicleLatched = false;
               break;
@@ -5377,6 +5410,9 @@
             };
             const gdt = stepDt(ctx.obs);
             gt += gdt;
+            if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+              seatedGetawaySec += gdt;
+            }
             // v170-pit198 (#1364 E198 c05 f=1679..1781 dark G-Wagon getaway `mm=10..20` with `s1=on_foot` flicker):
             // Latch `__FSM_VEHICLE_EVER_MOVED__ = true` once `steal_getaway` sustains `minimapDiff >= 8.0` for `>= 1.0s`
             // while seated (`s1 === "in_vehicle" || egoCarVisible || vehFrac >= 0.10`) so `opt_a` NEVER re-triggers hotwire!
@@ -5566,6 +5602,49 @@
                 tag: "pos:relay_hud_wake",
               };
               wakeT += stepDt(ctx.obs);
+            }
+          }
+          // v191 (E222 c06@4308..c07@4): If `pos:steal_getaway` broke early (e.g. parked bumper `uC < 0.25`) with
+          // `< 1.2s` actual seated `in_vehicle` time, hold a brief K6-clean seated settle before opening Pause Map
+          // so GTA VI finishes latching the newly stolen car instead of printing `無載具可出售`!
+          const needPostStealSeatSettle = Boolean(
+            stoleThisCycle &&
+            waypointAttemptsInVeh === 0 &&
+            seatedGetawaySec < 1.2 &&
+            c.skipHudWake !== true &&
+            (c.postStealGetawaySec === undefined || Number(c.postStealGetawaySec) >= 1.2) &&
+            ctx.obs && ctx.obs.s1 === "in_vehicle" &&
+            !hasActiveGpsRoute(ctx.obs, skipMapGpsConf) &&
+            !(ctx.obs.route && ctx.obs.route.destInMinimap === true)
+          );
+          if (needPostStealSeatSettle) {
+            const settleNeed = Math.max(0, 1.2 - seatedGetawaySec);
+            let settleT = 0;
+            while (settleT < settleNeed && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+              if (
+                hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
+                (ctx.obs.route && ctx.obs.route.destInMinimap === true)
+              ) {
+                break;
+              }
+              const hSet = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+                ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
+              const uCSet = Number(hSet[1]);
+              cycleYielded = true;
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: uCSet < 0.25 ? 0 : 0.22,
+                l2: 0,
+                buttons: [],
+                stage: "driving",
+                tag: "pos:post_steal_seat_settle",
+              };
+              const sdt = stepDt(ctx.obs);
+              settleT += sdt;
+              seatedGetawaySec += sdt;
             }
           }
           const alreadyHasRouteNow = Boolean(
@@ -6830,6 +6909,7 @@
               sellMenuTimeoutSec: o.sellMenuTimeoutSec,
               sellMenuDownSteps: o.sellMenuDownSteps,
               allowShopOverlayInVehicle: allowOverlaySell,
+              confirmedStolenSedan: Boolean(summary.stolenSedanConfirmed || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__),
             })
           );
           summary.sell = sellRes;

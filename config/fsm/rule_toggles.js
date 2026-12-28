@@ -2834,7 +2834,7 @@
    * while strictly ignoring Pause/Map/Save text (`儲存遊戲`/`載入遊戲`/`移除目的地`/`繼續遊戲`)!
    */
   function detectPayNSprayShopOcr(obs) {
-    const empty = { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
+    const empty = { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, noSellOptionInShop: false, canRegisterStolenCar: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
     if (!obs || typeof obs !== "object") return empty;
     const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
     const parts = [];
@@ -3009,6 +3009,17 @@
       compact.indexOf("修理") >= 0 &&
       !sellVisible
     );
+    // v191-red-sports-sell-park-exit-and-getaway-settle (E222 c09@2679..3130 $11,885 Crimson Red Pfister Growler):
+    // Explicit unregistered-stolen-car proof inside Pay 'n' Spray shop menu (`更換車牌` / `將此載具登記` / `登記在您名下`).
+    // An already-registered personal vehicle shows `此載具已經登記` (`ownCarProtected=true`), NEVER a new-plate registration offer!
+    const canRegisterStolenCar = Boolean(
+      !ownCarProtected &&
+      !noSellOptionInShop &&
+      strongShopMenu &&
+      (compact.indexOf("更換車牌") >= 0 ||
+        compact.indexOf("將此載具登記") >= 0 ||
+        compact.indexOf("登記在您名下") >= 0)
+    );
     const shopOpen = !policeBlocked && !rejected && !ownCarProtected && Boolean(
       sellConfirmModal ||
       strongShopMenu ||
@@ -3031,6 +3042,7 @@
       policeBlocked: policeBlocked,
       ownCarProtected: ownCarProtected,
       noSellOptionInShop: noSellOptionInShop,
+      canRegisterStolenCar: canRegisterStolenCar,
       sellVisible: sellVisible,
       sellRowDesc: sellRowDesc,
       nonSellRowDesc: nonSellRowDesc,

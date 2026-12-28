@@ -1141,7 +1141,8 @@
 
     while (
       totalElapsed < resolveLiveConfig().timeoutSec ||
-      (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0)
+      (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0) ||
+      (Number(globalThis.__PARK_ROAD_EXIT_LEFT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0)
     ) {
       const o = resolveLiveConfig();
       const obs = ctx.obs || {};
@@ -1159,6 +1160,9 @@
         globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
         globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0;
         globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0;
+        globalThis.__PARK_NO_ROAD_SEC__ = 0;
+        globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = 0;
+        globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = 0;
         return {
           ok: false,
           reason: "interrupt_in_water",
@@ -1206,6 +1210,12 @@
           globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
           globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0;
           globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0;
+          globalThis.__PARK_NO_ROAD_SEC__ = 0;
+          globalThis.__PARK_REAL_VEH_SEC__ = 0;
+          globalThis.__PARK_REAL_ROAD_SEC__ = 0;
+          globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = 0;
+          globalThis.__PARK_ROAD_EXIT_SWEEP_SEC__ = 0;
+          globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = 0;
           return {
             ok: true,
             reason: "already_in_vehicle",
@@ -1826,6 +1836,24 @@
         marinaPierLockedSign = 0.0;
       }
 
+      function isOnFootOrFakeTealWallObs(oW) {
+        if (!oW) return false;
+        if (oW.s1 === "on_foot") return true;
+        if (oW.s1 === "in_water") {
+          const mgW = (oW.minimapGeo && typeof oW.minimapGeo === "object") ? oW.minimapGeo : null;
+          if (
+            mgW &&
+            (Number(mgW.landConf) || 0) >= 0.25 &&
+            (Number(mgW.waterAhead) || 0) < 0.15 &&
+            (Number(mgW.waterLeft) || 0) < 0.15 &&
+            (Number(mgW.waterRight) || 0) < 0.15
+          ) {
+            return true;
+          }
+        }
+        return false;
+      }
+
       // v185-promenade-breakout-and-dest-debounce (#1566 E215 c06..c11 Brick Waterfront Promenade Inland Breakout!):
       // After `>= 25.0s` on_foot without any real stealable car (`vehFrac < 0.02` / unlocked e-scooter `< 0.08`) AND
       // `>= 4.0s` cumulative waterfront exposure (`wA >= 0.30 || wL + wR >= 0.60`, even with `roadAhead >= 0.20`!),
@@ -2351,22 +2379,184 @@
       if (glassReflectionVetoSec > 0.0) {
         glassReflectionVetoSec = Math.max(0.0, glassReflectionVetoSec - dtProbe);
       }
-      function isOnFootOrFakeTealWallObs(oW) {
-        if (!oW) return false;
-        if (oW.s1 === "on_foot") return true;
-        if (oW.s1 === "in_water") {
-          const mgW = (oW.minimapGeo && typeof oW.minimapGeo === "object") ? oW.minimapGeo : null;
-          if (
-            mgW &&
-            (Number(mgW.landConf) || 0) >= 0.25 &&
-            (Number(mgW.waterAhead) || 0) < 0.15 &&
-            (Number(mgW.waterLeft) || 0) < 0.15 &&
-            (Number(mgW.waterRight) || 0) < 0.15
-          ) {
-            return true;
+      // v191-red-sports-sell-park-exit-and-getaway-settle (#1631/#1632 E222 c16/c17/c18 Bayfront Park Bleachers Exit!):
+      // Inside Bayfront Park / concrete amphitheater bleachers, blue seats spoof `vehFrac`/`s1="in_water"` and grey
+      // walkways spoof `corridorRoad9`, while `minimapGeo.roadAhead <= 0.02` (with `landConf >= 0.40`) stays `0` for
+      // `97.3%` of 3 minutes (`max=3.7s` across all 35 non-park E221+E222 clips vs `13.4s/28.9s/31.1s` on c16/c17/c18!).
+      // After `>= 12.0s` persistent zero-road park isolation, drop phantom bleacher locks and run a `10.0s` K6-clean
+      // road-radar sweep + inland road-edge breakout sprint (`pos:park_road_exit_sprint`), locking onto `roadAhead >= 0.12`!
+      if (isOnFootOrFakeTealWallObs(obs) && !sirenFlashPierVetoNow && !marinaPierActive && !(Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0)) {
+        const pkConf = mgPier ? (Number(mgPier.landConf) || 0.0) : 0.0;
+        const pkRoad = mgPier ? (Number(mgPier.roadAhead) || 0.0) : 0.0;
+        const pkWA = mgPier ? (Number(mgPier.waterAhead) || 0.0) : 0.0;
+        const pkWL = mgPier ? (Number(mgPier.waterLeft) || 0.0) : 0.0;
+        const pkWR = mgPier ? (Number(mgPier.waterRight) || 0.0) : 0.0;
+        const pkLB = (mgPier && Number.isFinite(Number(mgPier.landBearing))) ? clamp(Number(mgPier.landBearing), -1.0, 1.0) : 0.0;
+        const pkVf = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac))) ? Number(obs.vehFrac) : 0.0;
+        const pkQte = Number(obs.qteCls) || 0;
+        let pkNoRoad = Number(globalThis.__PARK_NO_ROAD_SEC__) || 0.0;
+        let pkRealVeh = Number(globalThis.__PARK_REAL_VEH_SEC__) || 0.0;
+        let pkRealRoad = Number(globalThis.__PARK_REAL_ROAD_SEC__) || 0.0;
+        let pkEscLeft = Number(globalThis.__PARK_ROAD_EXIT_LEFT_SEC__) || 0.0;
+
+        if (pkQte === 1 && pkVf >= 0.06) {
+          pkNoRoad = 0.0; pkRealVeh = 0.0; pkRealRoad = 0.0; pkEscLeft = 0.0;
+        } else {
+          if (pkVf >= 0.14) pkRealVeh += dtProbe;
+          else pkRealVeh = Math.max(0.0, pkRealVeh - dtProbe * 2.0);
+          if (pkConf >= 0.35 && pkRoad >= 0.20) pkRealRoad += dtProbe;
+          else pkRealRoad = Math.max(0.0, pkRealRoad - dtProbe * 2.0);
+          if (pkEscLeft <= 0.0) {
+            if (pkRealVeh >= 1.2 || pkRealRoad >= 1.5) {
+              pkNoRoad = 0.0;
+            } else if ((pkConf >= 0.35 && pkRoad >= 0.12) || pkVf >= 0.10) {
+              pkNoRoad = Math.max(0.0, pkNoRoad - dtProbe * 2.0);
+            } else if (pkConf >= 0.40 && pkRoad <= 0.02 && pkWA < 0.25 && pkVf < 0.06) {
+              pkNoRoad += dtProbe;
+            }
           }
         }
-        return false;
+        if (pkEscLeft <= 0.0 && (pkNoRoad + 1e-6) >= 12.0) {
+          pkEscLeft = 10.0;
+          pkNoRoad = 0.0;
+          const prevPkSign = Number(globalThis.__PARK_ROAD_EXIT_SIGN__) || -1.0;
+          let initPkSign = -prevPkSign;
+          if (pkConf >= 0.30 && Math.abs(pkWL - pkWR) >= 0.10) {
+            initPkSign = pkWL > pkWR ? 1.0 : -1.0;
+          } else if (pkConf >= 0.30 && Math.abs(pkLB) >= 0.15) {
+            initPkSign = pkLB >= 0 ? 1.0 : -1.0;
+          }
+          globalThis.__PARK_ROAD_EXIT_SIGN__ = initPkSign;
+          globalThis.__PARK_ROAD_EXIT_PHASE__ = "sweep";
+          globalThis.__PARK_ROAD_EXIT_SWEEP_SEC__ = 0.0;
+          globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = 0.0;
+          globalThis.__PARK_ROAD_EXIT_ROAD_LOCK_SEC__ = 0.0;
+        }
+        globalThis.__PARK_NO_ROAD_SEC__ = pkNoRoad;
+        globalThis.__PARK_REAL_VEH_SEC__ = pkRealVeh;
+        globalThis.__PARK_REAL_ROAD_SEC__ = pkRealRoad;
+
+        if (pkEscLeft > 0.0) {
+          let pkRoadLock = Number(globalThis.__PARK_ROAD_EXIT_ROAD_LOCK_SEC__) || 0.0;
+          if (pkConf >= 0.35 && pkRoad >= 0.28 && pkWA < 0.20) {
+            pkRoadLock += dtProbe;
+          } else {
+            pkRoadLock = Math.max(0.0, pkRoadLock - dtProbe * 2.0);
+          }
+          globalThis.__PARK_ROAD_EXIT_ROAD_LOCK_SEC__ = pkRoadLock;
+          const pkExitReachedStreet = Boolean(
+            (pkQte === 1 && pkVf >= 0.06) ||
+            (pkVf >= 0.18 && pkConf >= 0.30 && pkRoad >= 0.12) ||
+            pkRoadLock >= 1.0
+          );
+          if (pkExitReachedStreet) {
+            globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = 0.0;
+            globalThis.__PARK_ROAD_EXIT_SWEEP_SEC__ = 0.0;
+            globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = 0.0;
+            globalThis.__PARK_ROAD_EXIT_ROAD_LOCK_SEC__ = 0.0;
+          } else {
+            track.locked = false;
+            track.dipStreak = 0;
+            closeContactStreakSec = 0.0;
+            phase = "acquire_target";
+            const pkSign = (Number(globalThis.__PARK_ROAD_EXIT_SIGN__) || 1.0) >= 0 ? 1.0 : -1.0;
+            let pkPhase = String(globalThis.__PARK_ROAD_EXIT_PHASE__ || "sweep");
+            let pkSweepSec = Number(globalThis.__PARK_ROAD_EXIT_SWEEP_SEC__) || 0.0;
+            let pkStallSec = Number(globalThis.__PARK_ROAD_EXIT_STALL_SEC__) || 0.0;
+            const C_geoPk = globalThis.__FSM_DRIVING_CORE__;
+            const geoPk = (C_geoPk && typeof C_geoPk.readMinimapGeoShield === "function") ? C_geoPk.readMinimapGeoShield(obs) : null;
+
+            let pkLx = 0.0;
+            let pkLy = -0.95;
+            let pkRx = 0.0;
+            let pkBtns = [];
+            if (geoPk && (geoPk.cliffActive || geoPk.waterAhead >= 0.25)) {
+              pkLx = round4(clamp(geoPk.safeSign * 0.80, -0.85, 0.85));
+              pkLy = geoPk.waterAhead >= 0.45 ? 0.50 : 0.0;
+              pkRx = round4(clamp(geoPk.safeSign * 0.42, -0.44, 0.44));
+              pkBtns = [];
+              pkStallSec = 0.0;
+            } else if (pkPhase === "sweep") {
+              // Phase 1: Use minimapGeo.roadAhead as a directional road radar (stop rotating IMMEDIATELY on roadAhead >= 0.12!)
+              if (pkConf >= 0.30 && pkRoad >= 0.12 && pkWA < 0.20) {
+                pkPhase = "sprint";
+                pkLx = 0.0;
+                pkLy = -0.95;
+                pkRx = 0.0;
+                pkBtns = ["cross"];
+              } else {
+                pkLx = round4(pkSign * 0.55);
+                pkLy = 0.0;
+                pkRx = round4(pkSign * 0.44);
+                pkBtns = [];
+                pkSweepSec += dtProbe;
+                if ((pkSweepSec + 1e-6) >= 3.6) {
+                  pkPhase = "sprint";
+                }
+              }
+              pkEscLeft = Math.max(0.0, pkEscLeft - dtProbe * 0.5);
+            } else {
+              // Phase 2: Sustained breakout sprint toward detected road edge / inland deepest corridor!
+              const uCPk = Number(corridor.hood[1]) || 0.85;
+              const hasFlPk = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+              const flPk = hasFlPk ? Number(obs.flowMagMean) : 99.0;
+              if (uCPk < 0.28 || (hasFlPk && flPk < 0.015)) {
+                pkStallSec += dtProbe;
+              } else {
+                pkStallSec = Math.max(0.0, pkStallSec - dtProbe * 2.0);
+              }
+              if (uCPk < 0.28 || pkStallSec >= 0.9) {
+                const leftDPk = ((Number(corridor.D[0]) || 0.5) + (Number(corridor.D[1]) || 0.5) + (Number(corridor.D[2]) || 0.5)) / 3.0;
+                const rightDPk = ((Number(corridor.D[6]) || 0.5) + (Number(corridor.D[7]) || 0.5) + (Number(corridor.D[8]) || 0.5)) / 3.0;
+                let avoidPkSign = rightDPk >= leftDPk ? 1.0 : -1.0;
+                if (pkWL >= 0.20 && pkWR < 0.10) avoidPkSign = 1.0;
+                else if (pkWR >= 0.20 && pkWL < 0.10) avoidPkSign = -1.0;
+                pkLx = round4(avoidPkSign * 0.82);
+                pkLy = -0.35;
+                pkRx = round4(avoidPkSign * 0.42);
+                pkBtns = [];
+              } else {
+                let bestPkIdx = 4;
+                let bestPkSc = -1.0;
+                for (let di = 0; di < 9; di++) {
+                  const dVal = Number(corridor.D[di]) || 0.5;
+                  const rVal = Number(corridor.R[di]) || 0.0;
+                  const bearBias = (pkConf >= 0.30 && (pkWL + pkWR) >= 0.08)
+                    ? (0.35 * Math.max(0.0, 1.0 - Math.abs(CORRIDOR_X[di] - pkLB)))
+                    : 0.0;
+                  const sc = dVal + 0.45 * rVal + bearBias;
+                  if (sc > bestPkSc) { bestPkSc = sc; bestPkIdx = di; }
+                }
+                const xPk = CORRIDOR_X[bestPkIdx];
+                pkLx = round4(clamp(xPk * 0.72, -0.78, 0.78));
+                pkLy = -0.95;
+                pkRx = round4(clamp(xPk * 0.35, -0.40, 0.40));
+                pkBtns = ((pkEscLeft % 0.36) < 0.18) ? ["cross"] : [];
+              }
+              pkEscLeft = Math.max(0.0, pkEscLeft - dtProbe);
+            }
+            globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = pkEscLeft;
+            globalThis.__PARK_ROAD_EXIT_PHASE__ = pkPhase;
+            globalThis.__PARK_ROAD_EXIT_SWEEP_SEC__ = pkSweepSec;
+            globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = pkStallSec;
+            yield {
+              lx: pkLx,
+              ly: pkLy,
+              rx: pkRx,
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: pkBtns,
+              stage: "on_foot",
+              tag: "pos:park_road_exit_sprint",
+            };
+            const pkDt = stepDt(ctx.obs);
+            totalElapsed += pkDt;
+            continue;
+          }
+        } else {
+          globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = 0.0;
+        }
       }
       function checkSirenImmuneGlassWallPin(curO, pushedLy, dtPin) {
         if (!curO || !isOnFootOrFakeTealWallObs(curO)) {
@@ -2966,6 +3156,13 @@
                     const bdt = stepDt(ctx.obs);
                     bt += bdt;
                     totalElapsed += bdt;
+                    // v191 (E222 c18@707): Stop rotating once the camera actually locks onto real minimap street road
+                    // (`roadAhead >= 0.15, waterAhead < 0.20, uC >= 0.45`) instead of spinning past it back into bleachers!
+                    const mgRl = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                    const hRl = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3 ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
+                    if (bt >= 0.80 && mgRl && (Number(mgRl.landConf) || 0) >= 0.35 && (Number(mgRl.roadAhead) || 0) >= 0.15 && (Number(mgRl.waterAhead) || 0) < 0.20 && Number(hRl[1]) >= 0.45) {
+                      break;
+                    }
                   }
                   return {
                     ok: false,

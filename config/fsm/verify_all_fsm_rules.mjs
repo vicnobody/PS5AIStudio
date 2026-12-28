@@ -25468,6 +25468,209 @@ test("Pit Stop 221 (v190-knockdown-rise-zero-bleed-and-pause-sell-guard — 3/3 
   assert.ok(resumedDriveTicks >= 5, `moving s1='in_vehicle' must resume driving immediately despite lingering stale Pause OCR, got ${resumedDriveTicks}`);
 });
 
+test("Pit Stop 222 (v191-red-sports-sell-park-exit-and-getaway-settle — 1/3 Stolen Red Sports Car Sell-Menu Protection on E222 c09 $11,885 `菲斯特 怒吼者` + 100% Iron Law #2 Own Red SUV Lock): (a) red stolen car that saw Row 2 `登記 | 更換車牌並將此載具登記在您名下` sells with 0 pos:sell_menu_protect_own_car even when egoOwnRedSuvRisk spikes on the $11,885 modal, (b) Map-Card confirmed stolen red car (`confirmedStolenSedan:true`) sells cleanly without protect-abort, (c) real Own Registered Red SUV (without registration offer / Map Card, OR with `已登記`/`noSellOptionInShop` even if confirmedStolenSedan were stale!) STILL immediately cancels with 0 cross presses!", () => {
+  const row0 = ["給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售", "修復引擎和碰撞損傷。"];
+  const row2Reg = ["給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售", "$29,450", "更換車牌並將此載具登記在您名下。"];
+  const row3Sell = ["給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售", "+$11,885", "出售載具賺錢", "可出售"];
+  const modal11885 = ["給點顏色噴漆店 - 市中心", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售", "要以 $11,885 出售嗎？", "此操作無法復原。", "◎ 否", "x 是"];
+  const paid11885 = ["給點顏色噴漆店", "已元交您 $11,885"];
+
+  // (a) Crimson Red stolen Pfister Growler: Row 2 proves unregistered stolen car -> modal with egoOwnRedSuvRisk=true sells with ZERO protect-aborts!
+  const hRedStolen = createHost({ matcher: () => 0.0 });
+  const C_rs = hRedStolen.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C_rs.detectPayNSprayShopOcr({ v3LiveOCRSample: row2Reg }).canRegisterStolenCar, true);
+  assert.equal(C_rs.detectPayNSprayShopOcr({ v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "服務", "修理", "登記", "此載具已經登記"] }).canRegisterStolenCar, false);
+
+  hRedStolen.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuTimeoutSec: 12.0 });
+  let rowIdx = 0, stage = "menu", prevDown = false, prevCross = false, protectTicksA = 0, resA = null;
+  for (let i = 0; i < 160; i++) {
+    const ocr = stage === "paid" ? paid11885 : (stage === "modal" ? modal11885 : (rowIdx === 0 ? row0 : (rowIdx === 2 ? row2Reg : (rowIdx === 3 ? row3Sell : row0))));
+    const ev = stage === "modal"
+      ? { egoOwnRedSuvRisk: true, egoRedFrac: 0.28, egoHeightFrac: 0.39, egoTopY: 0.542 }
+      : { egoOwnRedSuvRisk: true, egoRedFrac: 0.33, egoHeightFrac: 0.264, egoTopY: 0.542 };
+    const st = hRedStolen.tick(makeObs({
+      dt: 0.05, s1: stage === "paid" ? "on_foot" : "menu",
+      minimapGpsConf: 0.0, traffic: { egoVehicle: ev }, v3LiveOCRSample: ocr,
+    }));
+    if (st.done) { resA = st.result; break; }
+    assert.equal(st.flags.lastMaskedInputs.length, 0);
+    if (st.action.tag === "pos:sell_menu_protect_own_car") protectTicksA++;
+    const btns = Array.isArray(st.action.buttons) ? st.action.buttons : [];
+    const dNow = btns.includes("dpad_down"), xNow = btns.includes("cross");
+    if (dNow && !prevDown && stage === "menu") rowIdx = Math.min(3, rowIdx + 1);
+    if (xNow && !prevCross) {
+      if (stage === "menu" && rowIdx === 3) stage = "modal";
+      else if (stage === "modal") stage = "paid";
+    }
+    prevDown = dNow; prevCross = xNow;
+  }
+  assert.equal(protectTicksA, 0, `Stolen red sports car with Row 2 registration offer must emit 0 protect_own_car, got ${protectTicksA}`);
+  assert.ok(resA && resA.sold === true && resA.reason === "car_sold", `Stolen red sports car must sell cleanly, got ${JSON.stringify(resA)}`);
+
+  // (b) Map-Card confirmed stolen red car entering directly on modal (even without seeing Row 2 first) sells cleanly!
+  const hMapConf = createHost({ matcher: () => 0.0 });
+  hMapConf.start("sell_car_menu", { allowShopOverlayInVehicle: true, confirmedStolenSedan: true, sellMenuTimeoutSec: 8.0 });
+  let confDone = false, protectTicksB = 0, resB = null;
+  for (let i = 0; i < 60; i++) {
+    const st = hMapConf.tick(makeObs({
+      dt: 0.05, s1: confDone ? "on_foot" : "menu",
+      minimapGpsConf: 0.0,
+      traffic: { egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.30, egoHeightFrac: 0.40 } },
+      v3LiveOCRSample: confDone ? paid11885 : modal11885,
+    }));
+    if (st.done) { resB = st.result; break; }
+    if (st.action.tag === "pos:sell_menu_protect_own_car") protectTicksB++;
+    if ((st.action.buttons || []).includes("cross")) confDone = true;
+  }
+  assert.equal(protectTicksB, 0);
+  assert.ok(resB && resB.sold === true, `Map-Card confirmed red stolen car must sell cleanly, got ${JSON.stringify(resB)}`);
+
+  // (c1) Real Own Registered Red SUV (no Row 2 reg offer, no Map Card confirmation) -> IMMEDIATELY aborts with 0 cross presses!
+  const hOwn1 = createHost({ matcher: () => 0.0 });
+  hOwn1.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuTimeoutSec: 8.0 });
+  let own1Cross = 0, own1Circle = 0, resO1 = null;
+  for (let i = 0; i < 40; i++) {
+    const st = hOwn1.tick(makeObs({
+      dt: 0.10, s1: i < 10 ? "menu" : "in_vehicle",
+      traffic: { egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.32, egoHeightFrac: 0.42 } },
+      v3LiveOCRSample: i < 10 ? row0 : [],
+    }));
+    if (st.done) { resO1 = st.result; break; }
+    if ((st.action.buttons || []).includes("cross")) own1Cross++;
+    if (st.action.tag === "pos:sell_menu_protect_own_car" && (st.action.buttons || []).includes("circle")) own1Circle++;
+  }
+  assert.equal(own1Cross, 0, "Own Red SUV MUST receive 0 cross presses!");
+  assert.ok(own1Circle >= 1, "Own Red SUV MUST fire pos:sell_menu_protect_own_car!");
+  assert.equal(resO1 && resO1.ownCarProtected, true);
+
+  // (c2) Hard Iron Law #2 override: explicit `此載具已經登記` or `noSellOptionInShop` STILL aborts EVEN IF confirmedStolenSedan were stale!
+  const hOwn2 = createHost({ matcher: () => 0.0 });
+  hOwn2.start("sell_car_menu", { allowShopOverlayInVehicle: true, confirmedStolenSedan: true, sellMenuTimeoutSec: 8.0 });
+  let own2Cross = 0, own2Circle = 0, resO2 = null;
+  for (let i = 0; i < 40; i++) {
+    const st = hOwn2.tick(makeObs({
+      dt: 0.10, s1: i < 10 ? "menu" : "in_vehicle",
+      traffic: { egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.32, egoHeightFrac: 0.42 } },
+      v3LiveOCRSample: i < 10 ? ["給點顏色噴漆店 - 市中心", "服務", "修理", "重新噴漆", "登記", "此載具已經登記"] : [],
+    }));
+    if (st.done) { resO2 = st.result; break; }
+    if ((st.action.buttons || []).includes("cross")) own2Cross++;
+    if (st.action.tag === "pos:sell_menu_protect_own_car" && (st.action.buttons || []).includes("circle")) own2Circle++;
+  }
+  assert.equal(own2Cross, 0, "Explicit `此載具已經登記` MUST override stale confirmedStolenSedan with 0 cross presses!");
+  assert.ok(own2Circle >= 1 && resO2 && resO2.ownCarProtected === true);
+});
+
+test("Pit Stop 222 (v191-red-sports-sell-park-exit-and-getaway-settle — 2/3 Bayfront Park Bleachers Road-Radar Exit `pos:park_road_exit_sprint` on E222 c16..c18): (a) sustained `minimapGeo.roadAhead<=0.02, landConf>=0.40, vf<0.06` >=12s across fake blue-seat `s1='in_water'` fires K6-clean `pos:park_road_exit_sprint` (sweep -> locks onto `roadAhead>=0.12` -> sprints out -> exits on street `roadAhead>=0.28`), (b) normal street/parking-lot hunt with real cars/road emits 0 park_road_exit_sprint", () => {
+  const hPark = createHost({ matcher: () => 0.0 });
+  hPark.start("lock_and_approach_target", { timeoutSec: 26.0 });
+  let parkSweepTicks = 0, parkSprintTicks = 0, exitedAfterStreet = false;
+  for (let i = 0; i < 340; i++) {
+    const dt = 0.10;
+    const isFakeBlueSeatWater = i >= 60 && i <= 74; // mimics E222 c17 fake s1="in_water" on blue bleachers (waterAhead=Left=Right=0)!
+    const foundRoadHeading = i >= 135 && i < 155;
+    const onStreetNow = i >= 155;
+    const hoodWobble = Number((0.72 + 0.14 * Math.sin(i * 0.5)).toFixed(3));
+    const st = hPark.tick(makeObs({
+      dt,
+      s1: isFakeBlueSeatWater ? "in_water" : "on_foot",
+      vehFrac: onStreetNow ? 0.12 : 0.015,
+      roadFrac: onStreetNow ? 0.45 : 0.12,
+      waterFrac: 0.0,
+      upperHoodLCR: [hoodWobble, hoodWobble, hoodWobble],
+      corridorDepth9: [0.65, 0.72, 0.80, 0.85, 0.88, 0.85, 0.80, 0.72, 0.65],
+      corridorRoad9: onStreetNow ? [0.4, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.4] : [0, 0, 0.1, 0.2, 0.2, 0.1, 0, 0, 0],
+      minimapGeo: {
+        landConf: 0.92,
+        landBearing: -0.35,
+        roadAhead: onStreetNow ? 0.42 : (foundRoadHeading ? 0.20 : 0.0),
+        waterAhead: 0.0, waterLeft: 0.0, waterRight: isFakeBlueSeatWater ? 0.0 : 0.12,
+      },
+      flowMagMean: 0.04,
+      rawFrameDiff: 2.0,
+      motion: 4.0,
+    }));
+    if (st.done) break;
+    assert.equal(st.flags.lastMaskedInputs.length, 0, `0 K6 masks at tick ${i}`);
+    assert.equal(st.action.r2 > 0 || st.action.l2 > 0, false);
+    if (st.action.tag === "pos:park_road_exit_sprint") {
+      if (st.action.ly === 0) parkSweepTicks++;
+      if (st.action.ly <= -0.9) parkSprintTicks++;
+    } else if (i >= 175 && parkSprintTicks > 0) {
+      exitedAfterStreet = true;
+      break;
+    }
+  }
+  assert.ok(parkSweepTicks >= 5, `Must run road-radar sweep phase inside pos:park_road_exit_sprint, got ${parkSweepTicks}`);
+  assert.ok(parkSprintTicks >= 5, `Must lock onto roadAhead>=0.12 and sprint out in pos:park_road_exit_sprint, got ${parkSprintTicks}`);
+  assert.equal(exitedAfterStreet, true, "Must exit pos:park_road_exit_sprint cleanly once sustained street roadAhead>=0.28 is reached!");
+
+  // (b) Healthy street / parking-lot hunt (`E222 c06 SELL #6` style: vf=0.14 or roadAhead=0.35) -> 0 park_road_exit_sprint!
+  const hStr = createHost({ matcher: () => 0.0 });
+  hStr.start("lock_and_approach_target", { timeoutSec: 18.0 });
+  let streetParkTicks = 0;
+  for (let i = 0; i < 160; i++) {
+    const st = hStr.tick(makeObs({
+      dt: 0.10, s1: "on_foot",
+      vehFrac: i % 20 < 12 ? 0.14 : 0.03,
+      minimapGeo: { landConf: 0.90, landBearing: 0.0, roadAhead: i % 30 < 10 ? 0.35 : 0.0, waterAhead: 0, waterLeft: 0, waterRight: 0 },
+      upperHoodLCR: [0.80, 0.80, 0.80],
+    }));
+    if (st.done) break;
+    if (st.action.tag === "pos:park_road_exit_sprint") streetParkTicks++;
+  }
+  assert.equal(streetParkTicks, 0, `Healthy street/parking-lot hunt must emit 0 park_road_exit_sprint, got ${streetParkTicks}`);
+});
+
+test("Pit Stop 222 (v191-red-sports-sell-park-exit-and-getaway-settle — 3/3 Post-`steal_getaway` Seated Settle on E222 c06->c07): when 1.2s of `pos:steal_getaway` is spent climbing in (`s1='on_foot'`), getaway holds >=1.5s actual seated `s1='in_vehicle'` driving BEFORE opening Pause Map so GTA VI latches vehicle ownership on attempt #1 (0 K6 masks, 0 r2+l2)", () => {
+  let holdTicks = 0;
+  let getawayFrames = 0;
+  const hGt = createHost({
+    matcher: (_roi, sig) => (sig.id === "lockpick_hot_red_v1" ? 0.10 : 0.90),
+  });
+  hGt.start("steal_and_sell_car", {
+    continuous: false,
+    assumeAtDoor: true,
+    skipWake: true,
+    autoMarkPayNSpray: true,
+    driveSliceSec: 0.5,
+    maxDriveSlices: 1,
+    steal: { holdTriSec: 0.15, holdSettleSec: 0.1, lockpick: { holdSec: 0.15 } },
+  });
+  let seatedGetawaySec = 0;
+  let sawMapAfterSeated = false;
+  for (let i = 0; i < 500; i++) {
+    const dt = 0.05;
+    // Exact E222 c06@4300..c07@4 sequence: lockpick finishes -> brief s1="in_vehicle" triggers steal_getaway ->
+    // first 20 ticks (1.00s) of steal_getaway flicker s1="on_foot" during door-close/cam-swing -> seated s1="in_vehicle"!
+    const inVehNow = holdTicks >= 6 && !(getawayFrames >= 1 && getawayFrames < 21);
+    const st = hGt.tick(makeObs({
+      dt,
+      s1: inVehNow ? "in_vehicle" : "on_foot",
+      engineRunning: inVehNow,
+      motion: inVehNow ? 3.5 : 0.5,
+      minimapDiff: inVehNow ? 3.0 : 0.5,
+      minimapGpsConf: 0.0,
+      gpsDetected: false,
+      upperHoodLCR: [0.85, 0.88, 0.85],
+    }));
+    if (st.done) break;
+    assert.equal(st.flags.lastMaskedInputs.length, 0);
+    assert.equal(st.action.r2 > 0 && st.action.l2 > 0, false);
+    if (st.action.tag === "lockpick_hold_peak") holdTicks++;
+    if (st.action.tag === "pos:steal_getaway" || st.action.tag === "pos:post_steal_seat_settle") {
+      getawayFrames++;
+      if (inVehNow) seatedGetawaySec += dt;
+    }
+    if (st.action.tag && (st.action.tag.includes("menu_atlas") || st.action.tag.includes("set_paynspray_waypoint"))) {
+      sawMapAfterSeated = true;
+      break;
+    }
+  }
+  assert.equal(sawMapAfterSeated, true, "Must still open Pause Map cleanly after seated getaway settle!");
+  assert.ok(seatedGetawaySec >= 1.45, `Must hold >=1.5s actual seated s1='in_vehicle' before opening Map (was 0.82s in E222 c06->c07!), got ${seatedGetawaySec.toFixed(2)}s`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
