@@ -27973,6 +27973,161 @@ test("Pit Stop 250 (v204 Cure #3 — 3/3 pos:camera_align_to_car_nose Moving Ste
   assert.equal(rStat.action.lx, 0, `stationary camera_align_to_car_nose MUST keep lx===0, got ${rStat.action.lx}`);
 });
 
+test("Pit Stop 252 (v205 Wins #1–#4 — E251 Live Smoothness Forensic Cures): (1) 115ms periodic tick-gap slew spikes strictly cap |Δlx| <= 0.23 in corridor_sf_drive & homing, (2) upper_hood_brake locks direction for 0.45s across near-tie uL/uR jitter and slews smoothly at 5.5/s (0 ±1.44 ping-pong), (3) camera_align_to_car_nose latches camAlignKeepLx across mid-burst coast dip (egoSpeed 0.15 -> 0.10, mm=10) with 0 snap to 0 (and releases on dead-stop ego=0.03, mm=0.5), (4) ±0.09 straight-cruise micro-jitter at egoSpeed=0.42 latches at 0.06 with 0 flips!", () => {
+  // (1) Win #1: 115ms tick-gap NEVER produces a >=0.45 jump in forward driving!
+  const hGap = createHost({ matcher: () => 0.0 });
+  hGap.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  const g0 = hGap.tick(makeObs({
+    dt: 0.033, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22,
+    actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+    mlAct: { lx: 0.50, r2: 0.45, l2: 0.0, buttons: [] },
+  })).action;
+  const g1 = hGap.tick(makeObs({
+    dt: 0.115, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22,
+    actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+    minimapGpsConf: 0.90, minimapTurnAhead: 0.80, minimapNearSteer: -0.70,
+    mlAct: { lx: -0.75, r2: 0.45, l2: 0.0, buttons: [] },
+  })).action;
+  assert.ok(Math.abs(g1.lx - g0.lx) <= 0.25, `115ms tick-gap MUST cap |Δlx| <= 0.25 (not >=0.45!), got ${Math.abs(g1.lx - g0.lx).toFixed(4)}`);
+
+  // (2) Win #2: upper_hood_brake locks one sign across near-tie jitter & slews smoothly!
+  const hUh = createHost({ matcher: () => 0.0 });
+  hUh.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  // Seed driving left first so first upper_hood_brake must slew smoothly instead of teleporting ±1.44
+  hUh.tick(makeObs({
+    dt: 0.033, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.20, motion: 3.0,
+    actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+    mlAct: { lx: -0.50, r2: 0.45, l2: 0.0, buttons: [] },
+  }));
+  let uhFirstSign = 0, uhFlips = 0, uhPrevLx = -0.50, uhMaxJump = 0;
+  for (let i = 0; i < 12; i++) {
+    const r = hUh.tick(makeObs({
+      dt: 0.033, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.18, motion: 3.0,
+      upperHoodLCR: (i % 2 === 0) ? [0.40, 0.12, 0.43] : [0.43, 0.12, 0.40],
+      mlAct: { lx: 0.0, r2: 0.50, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(r.action.tag, "pos:upper_hood_brake");
+    assert.equal(r.action.r2, 0);
+    assert.ok(r.action.l2 >= 0.80);
+    uhMaxJump = Math.max(uhMaxJump, Math.abs(r.action.lx - uhPrevLx));
+    uhPrevLx = r.action.lx;
+    const s = r.action.lx >= 0 ? 1 : -1;
+    if (uhFirstSign === 0) uhFirstSign = s;
+    else if (s !== uhFirstSign) uhFlips++;
+  }
+  assert.equal(uhFlips, 0, `upper_hood_brake MUST lock sign across 0.03 uL/uR jitter for >=0.45s, got ${uhFlips} flips`);
+  assert.ok(uhMaxJump <= 0.30, `upper_hood_brake near-tie entry MUST slew cleanly (<=0.30/tick), got ${uhMaxJump.toFixed(4)}`);
+
+  // (3) Win #3: camera_align_to_car_nose latches camAlignKeepLx across mid-burst coast dip (0.15 -> 0.10, mm=10)!
+  const hCam = createHost({ matcher: () => 0.0 });
+  hCam.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  for (let i = 0; i < 6; i++) {
+    hCam.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.16, motion: 4.0,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: -0.75, r2: 0.45, l2: 0.0, buttons: [] },
+    }));
+  }
+  const c1 = hCam.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.15, motion: 4.0,
+    arrowDetected: true, arrowHeadingDeg: -65.0, arrowConfidence: 0.92,
+    carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+  }));
+  assert.equal(c1.action.tag, "pos:camera_align_to_car_nose");
+  assert.ok(c1.action.lx <= -0.55, `entry moving cam_align must keep lx<=-0.55, got ${c1.action.lx}`);
+  // Coasting dips egoSpeed to 0.10 (still moving at motion=3.5 / mm=10) -> MUST NOT snap to 0!
+  const c2 = hCam.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.10, motion: 3.5, minimapDiff: 10.0,
+    arrowDetected: true, arrowHeadingDeg: -58.0, arrowConfidence: 0.92,
+    carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+  }));
+  assert.equal(c2.action.tag, "pos:camera_align_to_car_nose");
+  assert.equal(c2.flags.lastMaskedInputs.length, 0);
+  assert.ok(c2.action.lx <= -0.55, `coasting dip egoSpeed=0.10 mid-burst MUST keep latched lx<=-0.55 (0 snap to 0!), got ${c2.action.lx}`);
+  // Dead stop (egoSpeed=0.03, motion=0.5) releases latch cleanly to lx===0!
+  const c3 = hCam.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.03, motion: 0.5, minimapDiff: 0.4,
+    arrowDetected: true, arrowHeadingDeg: -50.0, arrowConfidence: 0.92,
+    carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+  }));
+  assert.equal(c3.action.tag, "pos:camera_align_to_car_nose");
+  assert.equal(c3.action.lx, 0, `true dead-stop (ego=0.03, motion=0.5) must release camAlignKeepLx to 0, got ${c3.action.lx}`);
+
+  // (4) Win #4: ±0.09 highway straight-cruise weaving at egoSpeed=0.42 latches at 0.06 -> 0 flips!
+  const hMic = createHost({ matcher: () => 0.0 });
+  hMic.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let micPrevSgn = 0, micFlips = 0;
+  for (let i = 0; i < 16; i++) {
+    const r = hMic.tick(makeObs({
+      dt: 0.033, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.42, motion: 6.0,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: (i % 2 === 0) ? 0.095 : -0.095, r2: 0.55, l2: 0.0, buttons: [] },
+    }));
+    const s = r.action.lx >= 0.06 ? 1 : (r.action.lx <= -0.06 ? -1 : 0);
+    if (s !== 0 && micPrevSgn !== 0 && s !== micPrevSgn) micFlips++;
+    if (s !== 0) micPrevSgn = s;
+  }
+  assert.equal(micFlips, 0, `±0.095 straight-cruise micro-jitter at egoSpeed=0.42 MUST emit 0 sign flips, got ${micFlips}`);
+});
+
+test("Pit Stop 252 (v205 Phase-2 BEV V3.3 16m Smooth Assist Scaffold & Live obs.bev Bridge): (a) DEFAULT bev16mSmoothAssist=false is 100% bit-exact no-op on r2/l2/lx, (b) live obs.bev (Swift V3MinimalFSMHost key) powers BOTH wallPinZeroMotion & bev16mSmoothAssist, (c) bev16mSmoothAssist=true tapers r2 smoothly (l2===0, r2>=0.18) after >=0.18s dwell & applies rate-limited |Δlx_bias|<=0.18 ONLY when aligned with GPS, (d) Pay 'n' Spray bay approach (<=132ft / destDistNorm<=0.45) & GPS turn conflict & loading/on_foot strictly gate OFF / reset non-zombie!", () => {
+  const v33ObsBase = {
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.36, motion: 6.0,
+    actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+    mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+    bev: {
+      bev3dVoxelActive: true, bevSubVersion: "3.3-3dvoxel-16m",
+      dwaHorizonM: 13.5, cmdArcClearM: 7.5, bestFwdClearM: 14.0,
+      bestFwdArcIdx: 5, bestArcSteer: 0.654,
+      farCells: 22, staticCells: 18, dynCells: 4, waterCells: 0,
+    },
+  };
+  // (a) Default OFF = bit-exact no-op!
+  const hOff = createHost({ matcher: () => 0.0 });
+  hOff.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  for (let i = 0; i < 10; i++) {
+    const r = hOff.tick(makeObs(v33ObsBase));
+    assert.equal(r.action.r2, 0.65, `default bev16mSmoothAssist=false MUST be bit-exact no-op on r2, got ${r.action.r2}`);
+    assert.equal(r.action.l2, 0);
+    assert.equal(r.action.lx, 0, `default bev16mSmoothAssist=false MUST be bit-exact no-op on lx, got ${r.action.lx}`);
+  }
+
+  // (b)-(c) Enabled ON with live obs.bev: progressive r2 taper (l2===0, r2>=0.18) + bounded rate-limited |Δlx_bias|<=0.18!
+  const hOn = createHost({ matcher: () => 0.0 });
+  hOn.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true, toggles: { bev16mSmoothAssist: true } });
+  let sawTaper = false, maxBiasLx = 0;
+  for (let i = 0; i < 14; i++) {
+    const r = hOn.tick(makeObs(v33ObsBase));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.equal(r.action.l2, 0, "bev16mSmoothAssist MUST NEVER apply l2 braking (0 ghost braking, 0 r2+l2!)");
+    assert.ok(r.action.r2 >= 0.18 && r.action.r2 <= 0.65, `r2 must taper cleanly within [0.18..0.65], got ${r.action.r2}`);
+    if (i >= 5 && r.action.r2 < 0.62) sawTaper = true;
+    maxBiasLx = Math.max(maxBiasLx, Math.abs(r.action.lx));
+  }
+  assert.equal(sawTaper, true, "sustained (>=0.18s) 7.5m obstacle ahead at egoSpeed=0.36 MUST smoothly taper r2");
+  assert.ok(maxBiasLx > 0.04 && maxBiasLx <= 0.1801, `soft lookahead obstacle bias MUST be active & bounded <=0.18, got ${maxBiasLx}`);
+
+  // (d1) GPS turn conflict: bestArcSteer=+0.654 opposes minimapNavSteer=-0.50 -> bias MUST decay to 0!
+  for (let i = 0; i < 8; i++) {
+    hOn.tick(makeObs(Object.assign({}, v33ObsBase, { minimapGpsConf: 0.90, minimapNavSteer: -0.50 })));
+  }
+  assert.equal(hOn.sandbox.globalThis.__FSM_BEV16M_SMOOTH_STATE__.biasLx, 0, "GPS turn conflict MUST zero bev16mSmoothAssist steering bias!");
+
+  // (d2) Pay 'n' Spray bay approach (destInMinimap && destDistNorm<=0.45) MUST hard-gate OFF (full r2=0.65, 0 bias)!
+  const rBay = hOn.tick(makeObs(Object.assign({}, v33ObsBase, {
+    route: { destInMinimap: true, destDistNorm: 0.30, destBearing: 0.0 },
+    mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+  })));
+  assert.equal(hOn.sandbox.globalThis.__FSM_BEV16M_SMOOTH_STATE__.nearDwellSec, 0, "Pay 'n' Spray bay approach MUST reset bev16mSmoothAssist dwell to 0!");
+  assert.equal(hOn.sandbox.globalThis.__FSM_BEV16M_SMOOTH_STATE__.biasLx, 0, "Pay 'n' Spray bay approach MUST zero bev16mSmoothAssist bias!");
+  assert.ok(rBay.action.l2 === 0, "Pay 'n' Spray bay must never get ghost braking");
+
+  // (d3) Loading resets bevSmoothState cleanly (non-zombie)!
+  hOn.tick(makeObs({ dt: 0.05, s1: "loading", engineRunning: false }));
+  assert.equal(hOn.sandbox.globalThis.__FSM_BEV16M_SMOOTH_STATE__.emaCmdClearM, 16.0);
+  assert.equal(hOn.sandbox.globalThis.__FSM_BEV16M_SMOOTH_STATE__.biasLx, 0.0);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

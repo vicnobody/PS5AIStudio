@@ -450,9 +450,38 @@
         holdSec: 0.0,
         crashCutLockSec: 0.0,
         crashCutLockedSign: 0,
+        upperHoodLockSec: 0.0,
+        upperHoodLockedSign: 0,
       };
     }
     const unifiedSlew = globalThis.__FSM_UNIFIED_STEER_SLEW__;
+    if (unifiedSlew.upperHoodLockSec === undefined) unifiedSlew.upperHoodLockSec = 0.0;
+    if (unifiedSlew.upperHoodLockedSign === undefined) unifiedSlew.upperHoodLockedSign = 0;
+    if (
+      !c.preserveHighCenteredState ||
+      !globalThis.__FSM_BEV16M_SMOOTH_STATE__ ||
+      typeof globalThis.__FSM_BEV16M_SMOOTH_STATE__ !== "object"
+    ) {
+      globalThis.__FSM_BEV16M_SMOOTH_STATE__ = {
+        emaCmdClearM: 16.0,
+        nearDwellSec: 0.0,
+        biasDwellSec: 0.0,
+        biasLx: 0.0,
+      };
+    }
+    const bevSmoothState = globalThis.__FSM_BEV16M_SMOOTH_STATE__;
+    function resetBevSmoothState() {
+      bevSmoothState.emaCmdClearM = 16.0;
+      bevSmoothState.nearDwellSec = 0.0;
+      bevSmoothState.biasDwellSec = 0.0;
+      bevSmoothState.biasLx = 0.0;
+    }
+    function readObsBev(o) {
+      if (!o || typeof o !== "object") return null;
+      if (o.bev && typeof o.bev === "object") return o.bev;
+      if (o.bev25cm && typeof o.bev25cm === "object") return o.bev25cm;
+      return null;
+    }
     if (steerDynState && unifiedSlew.initialized && Number.isFinite(Number(unifiedSlew.lx))) {
       steerDynState.initialized = true;
       steerDynState.prevOutLx = Number(unifiedSlew.lx);
@@ -916,6 +945,7 @@
     let camAlignElapsedSec = 0;
     let camAlignCooldownSec = 0;
     let camAlignLastSign = 1;
+    let camAlignKeepLx = false;
     // v173 (#1433/#1434 Pay 'n' Spray Stealth-First + Hidden Alley Cover):
     let policeBoxedInSec = 0;
     let alleyStealthWaitSec = 0;
@@ -1038,6 +1068,9 @@
         unifiedSlew.holdSec = 0.0;
         unifiedSlew.crashCutLockSec = 0.0;
         unifiedSlew.crashCutLockedSign = 0;
+        unifiedSlew.upperHoodLockSec = 0.0;
+        unifiedSlew.upperHoodLockedSign = 0;
+        resetBevSmoothState();
       } else if (
         ocrDistMilesNow !== null &&
         obs.s1 !== "menu" &&
@@ -2731,7 +2764,7 @@
       let shadowTag = null;
       let emergencyShieldActive = false;
 
-      // v204 (#1891): Non-zombie reset of unified forward steering slew + crash-cut direction lock on non-driving scenes
+      // v204 (#1891) + v205 (#1908): Non-zombie reset of unified forward steering slew, crash-cut/upper-hood locks & BEV smooth state
       if (obs.s1 === "loading" || obs.s1 === "cutscene" || (obs.s1 === "on_foot" && !causalVehicleLatched && !everInVehicle)) {
         unifiedSlew.initialized = false;
         unifiedSlew.lx = 0.0;
@@ -2739,9 +2772,18 @@
         unifiedSlew.holdSec = 0.0;
         unifiedSlew.crashCutLockSec = 0.0;
         unifiedSlew.crashCutLockedSign = 0;
-      } else if (unifiedSlew.crashCutLockSec > 0) {
-        unifiedSlew.crashCutLockSec = Math.max(0, Number(unifiedSlew.crashCutLockSec) - dt);
-        if (unifiedSlew.crashCutLockSec <= 0) unifiedSlew.crashCutLockedSign = 0;
+        unifiedSlew.upperHoodLockSec = 0.0;
+        unifiedSlew.upperHoodLockedSign = 0;
+        resetBevSmoothState();
+      } else {
+        if (unifiedSlew.crashCutLockSec > 0) {
+          unifiedSlew.crashCutLockSec = Math.max(0, Number(unifiedSlew.crashCutLockSec) - dt);
+          if (unifiedSlew.crashCutLockSec <= 0) unifiedSlew.crashCutLockedSign = 0;
+        }
+        if (unifiedSlew.upperHoodLockSec > 0) {
+          unifiedSlew.upperHoodLockSec = Math.max(0, Number(unifiedSlew.upperHoodLockSec) - dt);
+          if (unifiedSlew.upperHoodLockSec <= 0) unifiedSlew.upperHoodLockedSign = 0;
+        }
       }
 
       // Rule A: crashCutBrake
@@ -2822,6 +2864,7 @@
         if (!canCameraAlignNow || vfdNow.absHeadingDeg <= 28.0 || camAlignElapsedSec >= 1.4) {
           const timedOutAlign = Boolean(canCameraAlignNow && vfdNow.absHeadingDeg > 28.0 && camAlignElapsedSec >= 1.4);
           camAlignActive = false;
+          camAlignKeepLx = false;
           camAlignElapsedSec = 0;
           camAlignCooldownSec = timedOutAlign ? 4.5 : 1.0;
         }
@@ -2829,6 +2872,19 @@
         camAlignActive = true;
         camAlignElapsedSec = 0;
         camAlignLastSign = vfdNow.arrowHeadingDeg >= 0 ? 1 : -1;
+        // v205 Win #3 (#1907/#1908 E251 7/7 mid-burst `±0.85 -> 0` snap cure!):
+        // Latch `camAlignKeepLx` at burst entry so coasting (`r2=0`) dipping `egoSpeed` from `0.13 -> 0.11`
+        // mid-burst NEVER flips stage `on_foot -> qte_lockpick` or snaps `lx` to `0`!
+        const movingEntryCamAl = Boolean(
+          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.12) ||
+          (!egoInfo.hasEgoField && motion >= 2.2)
+        );
+        const nearWaterEntryCamAl = Boolean(
+          obs.minimapGeo && typeof obs.minimapGeo === "object" &&
+          (Number(obs.minimapGeo.waterAhead) || 0) >= 0.30
+        );
+        const entrySlewLxCamAl = unifiedSlew.initialized ? clamp(Number(unifiedSlew.lx) || 0, -0.85, 0.85) : 0.0;
+        camAlignKeepLx = Boolean(movingEntryCamAl && !nearWaterEntryCamAl && Math.abs(entrySlewLxCamAl) >= 0.05);
         // v194 (E225 c09..c12 Palm-Tree Canopy Zero-Displacement Bailout Cap):
         // Count stationary `camera_align_to_car_nose` activations toward cumulative canopy trap cycles
         // (NEVER near open Pay 'n' Spray bay `destInMinimap` / `<= 0.08 mi`!).
@@ -2872,21 +2928,23 @@
         hoodBlockedPinSec = 0;
         fastCrashStuckSec = 0;
         audioBurnoutStuckSec = 0;
-        // v204 Cure #3 (#1891 SELL #7 c08 t=5.7s `-0.84 -> 0` mid-turn snap!):
-        // When aligning camera (`rx`) while genuinely moving forward (`egoSpeed >= 0.12` or `motion >= 2.2`)
-        // away from waterfront cliffs, preserve the smoothed driving steering `lx` using K6-clean `stage: "on_foot"`
-        // (the unique K6 stage permitting both `lx` and `rx` in `[-0.45, +0.45]` -> 0 K6 masks, NO mid-turn `lx->0` snap!).
-        // Stationary camera pre-align (`egoSpeed < 0.12` & `motion < 2.2`, e.g. Pit Stop 204) keeps fast `qte_lockpick` `lx = 0`!
-        const movingDuringCamAlign = Boolean(
-          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.12) ||
-          (!egoInfo.hasEgoField && motion >= 2.2)
-        );
+        // v204 Cure #3 + v205 Win #3 (#1907/#1908):
+        // Preserve latched `camAlignKeepLx` across the entire moving camera-align burst (releasing ONLY on
+        // waterfront danger OR true dead-stop `egoSpeed < 0.05 && motion < 1.2`) using K6-clean `stage: "on_foot"`
+        // (`rx ∈ [-0.45, +0.45]` -> 0 K6 masks, 0 mid-burst `±0.85 -> 0` snaps!).
         const nearWaterCamAlign = Boolean(
           obs.minimapGeo && typeof obs.minimapGeo === "object" &&
           (Number(obs.minimapGeo.waterAhead) || 0) >= 0.30
         );
+        const genuinelyStoppedCamAlign = Boolean(
+          (egoInfo.hasEgoField ? egoInfo.egoSpeed < 0.05 : true) &&
+          motion < 1.2
+        );
+        if (nearWaterCamAlign || genuinelyStoppedCamAlign) {
+          camAlignKeepLx = false;
+        }
         const curSlewLxCam = unifiedSlew.initialized ? clamp(Number(unifiedSlew.lx) || 0, -0.85, 0.85) : 0.0;
-        const alignLx = (movingDuringCamAlign && !nearWaterCamAlign && Math.abs(curSlewLxCam) >= 0.05)
+        const alignLx = (camAlignKeepLx && Math.abs(curSlewLxCam) >= 0.05)
           ? Number(curSlewLxCam.toFixed(4))
           : 0;
         const alignStage = alignLx !== 0 ? "on_foot" : "qte_lockpick";
@@ -2949,7 +3007,23 @@
             if (isMoving) {
               act.l2 = 0.84;
               act.r2 = 0;
-              act.lx = uL < uR ? 0.72 : -0.72;
+              // v205 Win #2 (#1907/#1908 E251 c13/c15/c06 42x upper_hood_brake ±0.72 45Hz ping-pong cure!):
+              // Lock `upperHoodLockedSign` for `>= 0.45s` (`0.08` |uR-uL| deadband, `0.30` strong opposing override)
+              // matching `crash_cut_brake` so near-tie depth noise NEVER slams `+0.72 <-> -0.72` at 45 Hz!
+              let uhSign = Number(unifiedSlew.upperHoodLockedSign) || 0;
+              const strongOppUh = Boolean(uhSign !== 0 && ((uR - uL) * uhSign) <= -0.30);
+              if (uhSign === 0 || Number(unifiedSlew.upperHoodLockSec) <= 0 || strongOppUh) {
+                if (Math.abs(uR - uL) >= 0.08) {
+                  uhSign = uR > uL ? 1 : -1;
+                } else if (unifiedSlew.initialized && Math.abs(Number(unifiedSlew.lx) || 0) >= 0.15) {
+                  uhSign = Number(unifiedSlew.lx) >= 0 ? 1 : -1;
+                } else {
+                  uhSign = uL < uR ? 1 : -1;
+                }
+              }
+              unifiedSlew.upperHoodLockedSign = uhSign;
+              unifiedSlew.upperHoodLockSec = 0.45;
+              act.lx = uhSign * 0.72;
             } else if (frontWallReverse) {
               act.l2 = (uC < 0.16 || (uC < 0.26 && riskProb >= 0.55)) ? 0.85 : 0.78;
               act.r2 = 0;
@@ -3567,9 +3641,10 @@
       // and BEV `wallPinZeroMotion` / zero-motion), or direct flipped OCR (`/側翻|翻覆|推正/`). At `>= 9.0s`
       // (or `>= 2` zero-flow rev/pullout cycles), fire `flipped_car_roll_rock` (`lx=+1.0 1.4s -> -1.0 1.4s -> 0.45s`)
       // and bail cleanly via K6 `triangle` (`pos:abandon_stubborn_car_tri`) if optical flow remains `< 0.006`!
+      const bevNowFlip = readObsBev(obs);
       const bevWallPinFlipNow = Boolean(
         obs.wallPinZeroMotion === true ||
-        (obs.bev25cm && typeof obs.bev25cm === "object" && obs.bev25cm.wallPinZeroMotion === true)
+        (bevNowFlip && bevNowFlip.wallPinZeroMotion === true)
       );
       const flippedOcrNow = detectFlippedCarOcr(obs);
       const inCloseBayFlipVeto = Boolean(
@@ -7259,6 +7334,164 @@
         wallWedgeTimer = 0;
       }
 
+      // v205 Phase-2 BEV V3.3 (16m) Gentle Lookahead Smooth-Driving Assist Scaffold (`#1907/#1908`)
+      // STRICTLY DORMANT BY DEFAULT (`bev16mSmoothAssist: false` — bit-exact no-op until live Metal V3.3 Shadow passes audit!).
+      // When explicitly enabled (`cfg.toggles.bev16mSmoothAssist === true`, `cfg.bev16mSmoothAssist === true`, or live override):
+      //   - Module A: Progressive far-field `r2`-ONLY throttle tapering (`10–14m -> 4.5m`, `42%` creep floor >= 0.18, STRICTLY `l2 === 0`!)
+      //   - Module B: Soft lookahead obstacle-bias (`|Δlx_bias| <= 0.18`, rate-limited `0.90/s`) with HARD GPS-turn & deliberate-steer non-conflict!
+      //   - Hard-OFF on Pay 'n' Spray bay approach (`<= 132 ft` / `destDistNorm <= 0.45` / `sinceCloseBaySec <= 25s` / homing), wanted, reverse, or slow crawl (`egoSpeed < 0.24`)!
+      const liveNodeOvBev = (C && typeof C.getLiveNodeParams === "function")
+        ? C.getLiveNodeParams("opt_a_toggle_shield")
+        : null;
+      const bev16mSmoothAssistOn = allDrivingOff
+        ? false
+        : (nestedToggles.bev16mSmoothAssist !== undefined
+          ? Boolean(nestedToggles.bev16mSmoothAssist)
+          : (c.bev16mSmoothAssist !== undefined
+            ? Boolean(c.bev16mSmoothAssist)
+            : (liveNodeOvBev && liveNodeOvBev.bev16mSmoothAssist !== undefined
+              ? Boolean(liveNodeOvBev.bev16mSmoothAssist)
+              : false)));
+      if (!bev16mSmoothAssistOn) {
+        resetBevSmoothState();
+      } else {
+        const bevNowAssist = readObsBev(obs);
+        const curAssistTag = String(activeTag || "");
+        const bevBlockedByTag = Boolean(
+          emergencyShieldActive ||
+          curAssistTag.indexOf("final_garage_homing") >= 0 ||
+          curAssistTag.indexOf("courtyard_bay") >= 0 ||
+          curAssistTag.indexOf("close_bay") >= 0 ||
+          curAssistTag.indexOf("sell") >= 0 ||
+          curAssistTag.indexOf("rev") >= 0 ||
+          curAssistTag.indexOf("unstuck") >= 0 ||
+          curAssistTag.indexOf("roll_rock") >= 0 ||
+          curAssistTag.indexOf("water_cliff") >= 0 ||
+          curAssistTag.indexOf("upper_hood") >= 0 ||
+          curAssistTag.indexOf("crash_cut") >= 0 ||
+          curAssistTag.indexOf("proactive_depth_avoid") >= 0 ||
+          curAssistTag.indexOf("camera_align") >= 0 ||
+          curAssistTag.indexOf("evade") >= 0
+        );
+        const bevBlockedByPayNSprayOrWanted = Boolean(
+          wantedActiveThisTick ||
+          sinceCloseBaySec <= 25.0 ||
+          (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.025) ||
+          (
+            obs.route && typeof obs.route === "object" &&
+            obs.route.destInMinimap === true &&
+            !personalCarSpoofingDestNow &&
+            Number.isFinite(Number(obs.route.destDistNorm)) &&
+            Number(obs.route.destDistNorm) <= 0.45
+          )
+        );
+        const bevV33ValidNow = Boolean(
+          bevNowAssist &&
+          bevNowAssist.bev3dVoxelActive === true &&
+          String(bevNowAssist.bevSubVersion || "").indexOf("3.3") === 0 &&
+          Number.isFinite(Number(bevNowAssist.cmdArcClearM)) &&
+          Number.isFinite(Number(bevNowAssist.dwaHorizonM)) &&
+          Number(bevNowAssist.dwaHorizonM) >= 9.0 &&
+          (Number(bevNowAssist.waterCells) || 0) === 0
+        );
+        const bevEligibleNow = Boolean(
+          inDrivingContext &&
+          !isRealMenuNow &&
+          obs.s1 === "in_vehicle" &&
+          !k3EngineOff &&
+          !bevBlockedByTag &&
+          !bevBlockedByPayNSprayOrWanted &&
+          bevV33ValidNow &&
+          Number(act.l2) <= 0.05 &&
+          Number(act.r2) > 0.15 &&
+          egoInfo.hasEgoField &&
+          egoInfo.egoSpeed >= 0.24 &&
+          motion >= 3.5
+        );
+        if (!bevEligibleNow) {
+          if (
+            !inDrivingContext ||
+            obs.s1 !== "in_vehicle" ||
+            bevBlockedByPayNSprayOrWanted ||
+            bevBlockedByTag
+          ) {
+            resetBevSmoothState();
+          } else {
+            // Gentle decay back to neutral while waiting for cruise speed / sensor readiness
+            bevSmoothState.nearDwellSec = Math.max(0, bevSmoothState.nearDwellSec - dt * 2.0);
+            bevSmoothState.biasDwellSec = Math.max(0, bevSmoothState.biasDwellSec - dt * 2.5);
+            const effDtDecay = clamp(dt, 0.005, 0.050);
+            const stepDecay = 0.90 * effDtDecay;
+            bevSmoothState.biasLx = clamp(
+              bevSmoothState.biasLx + clamp(0.0 - bevSmoothState.biasLx, -stepDecay, stepDecay),
+              -0.18,
+              0.18
+            );
+          }
+        } else {
+          const cmdClearM = clamp(Number(bevNowAssist.cmdArcClearM), 0.0, 16.0);
+          const alphaCmd = cmdClearM < bevSmoothState.emaCmdClearM ? 0.28 : 0.55;
+          bevSmoothState.emaCmdClearM = bevSmoothState.emaCmdClearM + alphaCmd * (cmdClearM - bevSmoothState.emaCmdClearM);
+          const taperStartM = clamp(10.0 + (egoInfo.egoSpeed - 0.24) * 14.0, 10.0, 14.0);
+          const hasBevOccSupport = Boolean(
+            (Number(bevNowAssist.farCells) || 0) > 0 ||
+            (Number(bevNowAssist.staticCells) || 0) >= 4 ||
+            (Number(bevNowAssist.dynCells) || 0) >= 2
+          );
+          // Module A: Progressive Far-Field Throttle Tapering (`r2` ONLY, STRICTLY `l2 = 0`!)
+          if (cmdClearM < taperStartM && hasBevOccSupport) {
+            bevSmoothState.nearDwellSec += dt;
+          } else {
+            bevSmoothState.nearDwellSec = Math.max(0, bevSmoothState.nearDwellSec - dt * 2.0);
+          }
+          if (bevSmoothState.nearDwellSec >= 0.18 && bevSmoothState.emaCmdClearM < taperStartM && hasBevOccSupport) {
+            const taperFrac = clamp((bevSmoothState.emaCmdClearM - 4.5) / Math.max(1.0, taperStartM - 4.5), 0.0, 1.0);
+            const r2Scale = 0.42 + 0.58 * taperFrac;
+            const origR2Bev = Number(act.r2) || 0;
+            act.r2 = Number(Math.max(0.18, Math.min(origR2Bev, origR2Bev * r2Scale)).toFixed(4));
+            act.l2 = 0;
+          }
+          // Module B: Soft Lookahead Obstacle-Bias (`|Δlx_bias| <= 0.18`, rate-limited `0.90/s`)
+          const DWA_ARC_STEER7 = [-1.0, -0.654, -0.327, 0.0, 0.327, 0.654, 1.0];
+          const bestArcSteerBev = Number.isFinite(Number(bevNowAssist.bestArcSteer))
+            ? clamp(Number(bevNowAssist.bestArcSteer), -1.0, 1.0)
+            : (Number.isFinite(Number(bevNowAssist.bestFwdArcIdx))
+              ? DWA_ARC_STEER7[clamp(Math.round(Number(bevNowAssist.bestFwdArcIdx)), 0, 6)]
+              : 0.0);
+          const bestClearM = Number.isFinite(Number(bevNowAssist.bestFwdClearM))
+            ? clamp(Number(bevNowAssist.bestFwdClearM), 0.0, 16.0)
+            : cmdClearM;
+          const clearAdvM = bestClearM - cmdClearM;
+          if (clearAdvM >= 2.2 && cmdClearM <= 11.0 && Math.abs(bestArcSteerBev) >= 0.20 && hasBevOccSupport) {
+            bevSmoothState.biasDwellSec += dt;
+          } else {
+            bevSmoothState.biasDwellSec = Math.max(0, bevSmoothState.biasDwellSec - dt * 2.5);
+          }
+          let biasTarget = 0.0;
+          if (bevSmoothState.biasDwellSec >= 0.20 && clearAdvM >= 2.2 && cmdClearM <= 11.0 && Math.abs(bestArcSteerBev) >= 0.20) {
+            const navSteerBev = Number(obs.minimapNavSteer) || 0.0;
+            const gpsConfBev = Number(obs.minimapGpsConf) || 0.0;
+            const conflictsGpsBev = Boolean(gpsConfBev >= 0.45 && Math.abs(navSteerBev) >= 0.20 && (bestArcSteerBev * navSteerBev) < 0);
+            const curActLxBev = Number(act.lx) || 0.0;
+            const conflictsDelibSteerBev = Boolean(Math.abs(curActLxBev) >= 0.30 && (bestArcSteerBev * curActLxBev) < 0);
+            if (!conflictsGpsBev && !conflictsDelibSteerBev) {
+              const biasGain = clamp((clearAdvM - 2.2) / 5.0, 0.0, 1.0);
+              biasTarget = clamp(bestArcSteerBev * 0.18 * biasGain, -0.18, 0.18);
+            }
+          }
+          const effDtBev = clamp(dt, 0.005, 0.050);
+          const maxBiasStep = 0.90 * effDtBev;
+          bevSmoothState.biasLx = Number(clamp(
+            bevSmoothState.biasLx + clamp(biasTarget - bevSmoothState.biasLx, -maxBiasStep, maxBiasStep),
+            -0.18,
+            0.18
+          ).toFixed(4));
+          if (Math.abs(bevSmoothState.biasLx) >= 0.005) {
+            act.lx = Number(clamp((Number(act.lx) || 0) + bevSmoothState.biasLx, -1.0, 1.0).toFixed(4));
+          }
+        }
+      }
+
       // Rule H (V3.3): high-speed steering clamp (relaxed to >=0.72..0.85 during urgent / FOV-blind 90-deg Mint-Cyan GPS intersection turns!)
       if (!emergencyShieldActive && inDrivingContext && egoInfo.hasEgoField && egoInfo.egoSpeed > liveCfg.egoHighSpeedThresh) {
         const urgentNavSteerH = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
@@ -7548,17 +7781,18 @@
           curTagSlew.indexOf("courtyard_bay_offset_realign") >= 0 ||
           curTagSlew.indexOf("flipped_car_roll_rock") >= 0 ||
           curTagSlew.indexOf("gps_uturn_rev") >= 0 ||
-          curTagSlew.indexOf("upper_hood_brake") >= 0 ||
           curTagSlew.indexOf("upper_hood_pullout") >= 0 ||
           curTagSlew.indexOf("upper_hood_reverse") >= 0 ||
           curTagSlew.indexOf("highspeed_steer") >= 0 ||
           curTagSlew.indexOf("quay_water_cliff_brake_rev") >= 0 ||
           curTagSlew.indexOf("anti_carjack_rev") >= 0 ||
+          (curTagSlew.indexOf("upper_hood_brake") >= 0 && Math.abs(uR - uL) >= 0.45) ||
           (curTagSlew.indexOf("crash_cut_brake") >= 0 && Math.abs(uR - uL) >= 0.35) ||
           (forceCorridorSF && curTagSlew.indexOf("corridor_sf_drive") >= 0 && !prevWasCorridorSlew)
         );
         const isEmergencyForwardSlewTag = Boolean(
           emergencyShieldActive ||
+          curTagSlew.indexOf("upper_hood_brake") >= 0 ||
           curTagSlew.indexOf("crash_cut_brake") >= 0 ||
           curTagSlew.indexOf("proactive_depth_avoid") >= 0 ||
           curTagSlew.indexOf("gps_uturn_turn") >= 0
@@ -7567,7 +7801,7 @@
         if (!unifiedSlew.initialized || isReverseOrRollExactTag) {
           unifiedSlew.initialized = true;
           unifiedSlew.lx = targetLxSlew;
-          const initSgn = targetLxSlew >= 0.12 ? 1 : (targetLxSlew <= -0.12 ? -1 : 0);
+          const initSgn = targetLxSlew >= 0.06 ? 1 : (targetLxSlew <= -0.06 ? -1 : 0);
           if (initSgn !== 0) {
             unifiedSlew.holdSign = initSgn;
             unifiedSlew.holdSec = 0.25;
@@ -7581,7 +7815,7 @@
         } else {
           let desiredLxSlew = targetLxSlew;
           // Gentle anti-chatter sign-flip deadband on non-emergency, non-homing, non-sharp-corner cruise:
-          // ignore tiny opposite-sign jitter (`|target| < 0.24`) while recent direction hold (`<= 0.45s`) is active!
+          // ignore tiny opposite-sign jitter (`|target| < 0.28`) while recent direction hold (`0.45s` / `0.55s` straight cruise) is active!
           const sharpCornerNowSlew = Boolean(
             (Number(obs.minimapGpsConf) || 0) >= 0.55 &&
             ((Number(obs.minimapTurnAhead) || 0) >= 0.65 || Math.abs(Number(obs.minimapNearSteer) || 0) >= 0.45)
@@ -7589,6 +7823,12 @@
           const isGentleCruiseTag = Boolean(
             !isEmergencyForwardSlewTag &&
             curTagSlew.indexOf("final_garage_homing") < 0
+          );
+          const straightOpenCruiseSlew = Boolean(
+            isGentleCruiseTag &&
+            !sharpCornerNowSlew &&
+            egoInfo.hasEgoField &&
+            egoInfo.egoSpeed >= 0.22
           );
           if (unifiedSlew.holdSec > 0) {
             unifiedSlew.holdSec = Math.max(0, Number(unifiedSlew.holdSec) - dt);
@@ -7603,7 +7843,9 @@
             desiredLxSlew = 0.0;
           }
           const isHomingSlewTag = curTagSlew.indexOf("final_garage_homing") >= 0;
-          const effDtSlew = clamp(dt, 0.005, 0.20);
+          // v205 Win #1 (#1907/#1908 E251 periodic ~100ms tick-gap slew-spike cure!):
+          // Cap `effDtSlew <= 0.050s` so 95-184ms live OCR/capture hiccups NEVER jump >=0.45 in one tick!
+          const effDtSlew = clamp(dt, 0.005, 0.050);
           const maxRateSlew = isEmergencyForwardSlewTag ? 5.5 : ((isHomingSlewTag || sharpCornerNowSlew) ? 4.5 : 3.2);
           const maxStepSlew = maxRateSlew * effDtSlew;
           const prevLxSlew = Number(unifiedSlew.lx) || 0.0;
@@ -7619,12 +7861,14 @@
             : Number(clamp(prevLxSlew + clamp(desiredLxSlew - prevLxSlew, -maxStepSlew, maxStepSlew), -1.0, 1.0).toFixed(4));
           act.lx = nextLxSlew;
           unifiedSlew.lx = nextLxSlew;
-          const outSgn = nextLxSlew >= 0.12 ? 1 : (nextLxSlew <= -0.12 ? -1 : 0);
+          // v205 Win #4 (#1907/#1908): Lower latch threshold `0.12 -> 0.06` (`0.55s` hold on straight open cruise `egoSpeed>=0.22`)
+          // to kill ±0.08..±0.11 highway weaving without dulling real corners!
+          const outSgn = nextLxSlew >= 0.06 ? 1 : (nextLxSlew <= -0.06 ? -1 : 0);
           if (outSgn !== 0) {
             unifiedSlew.holdSign = outSgn;
-            unifiedSlew.holdSec = 0.45;
+            unifiedSlew.holdSec = straightOpenCruiseSlew ? 0.55 : 0.45;
           }
-          // Keep `steerDynState.prevOutLx` synchronized across `neural_passthrough` / `cruise_floor` / `crash_cut_brake`
+          // Keep `steerDynState.prevOutLx` synchronized across `neural_passthrough` / `cruise_floor` / `crash_cut_brake` / `upper_hood_brake`
           // so handing back to `corridor_sf_drive` NEVER starts from a stale or zeroed damper!
           if (steerDynState && curTagSlew.indexOf("corridor_sf_drive") < 0 && curTagSlew.indexOf("final_garage_homing") < 0) {
             steerDynState.initialized = true;
@@ -7640,6 +7884,9 @@
         unifiedSlew.lx = 0.0;
         unifiedSlew.holdSign = 0;
         unifiedSlew.holdSec = 0.0;
+        unifiedSlew.upperHoodLockSec = 0.0;
+        unifiedSlew.upperHoodLockedSign = 0;
+        resetBevSmoothState();
       }
 
       if (activeTag && activeTag.indexOf("ego_unstuck_pullout") >= 0 && Math.abs(Number(act.lx)) >= 0.25) {

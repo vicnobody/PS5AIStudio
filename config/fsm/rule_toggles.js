@@ -2227,7 +2227,10 @@
     const emergency = Boolean(o.emergency);
     const intentionalSharpTurn = Boolean(o.intentionalSharpTurn);
     const v = Number.isFinite(Number(egoSpeed)) ? Math.max(0.0, Number(egoSpeed)) : 0.0;
-    const effDt = (Number.isFinite(Number(dt)) && Number(dt) > 1e-4) ? clamp(Number(dt), 0.005, 0.25) : (1 / 60);
+    // v205 Win #1 (#1907/#1908 E251 periodic ~100ms tick-gap slew-spike cure):
+    // Cap non-emergency per-tick steering dynamics dt to 0.050s so 100-180ms OCR/capture hiccups NEVER multiply slew into a >=0.45 snap!
+    // Emergency roadblock swerves (e.g. evade_police_swerve) keep up to 0.10s agility.
+    const effDt = (Number.isFinite(Number(dt)) && Number(dt) > 1e-4) ? clamp(Number(dt), 0.005, emergency ? 0.10 : 0.050) : (1 / 60);
 
     const rawTarget = clamp(Number(targetLx) || 0.0, -maxSteer, maxSteer);
     // 1) Speed-scheduled gain: `1 / (1 + k_v * v^2)` for straight/gentle tracking (default `k_v = 1.70`, tunable
