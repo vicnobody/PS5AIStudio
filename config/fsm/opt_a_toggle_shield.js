@@ -1079,6 +1079,11 @@
         globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__ = 0;
         alleyStealthWaitSec = 0;
         alleyStealthCooldownSec = 0;
+        courtyardBayRealignLeftSec = 0;
+        courtyardBayRealignElapsedSec = 0;
+        courtyardBayPullInLeftSec = 0;
+        closeBayOffsetPhase1LeftSec = 0;
+        closeBayOffsetPhase2LeftSec = 0;
       }
       if (obs.s1 === "loading" || obs.s1 === "cutscene") {
         globalThis.__FSM_HUD_DIST_STATE__ = null;
@@ -1088,6 +1093,11 @@
         globalThis.__FSM_ALLEY_STEALTH_COOLDOWN_SEC__ = 0;
         alleyStealthWaitSec = 0;
         alleyStealthCooldownSec = 0;
+        courtyardBayRealignLeftSec = 0;
+        courtyardBayRealignElapsedSec = 0;
+        courtyardBayPullInLeftSec = 0;
+        closeBayOffsetPhase1LeftSec = 0;
+        closeBayOffsetPhase2LeftSec = 0;
         unifiedSlew.initialized = false;
         unifiedSlew.lx = 0.0;
         unifiedSlew.holdSign = 0;

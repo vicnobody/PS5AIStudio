@@ -28645,7 +28645,7 @@ test("Pit Stop 257 (v209 #1981/#1982 — 1/2 Barcelo PURE LUBE Open-Bay Wing Sig
 });
 
 test("Pit Stop 257 (v209 #1981/#1982 — 2/2 Slot-6 Red SUV Minimap Bleed Veto & paynspray_alley_stealth_wait Cross-Slice Global Cap): (2A) own Red SUV behind bottom-left minimap vetoes standalone WANTED_RED_MINIMAP_SIG at 0★ while preserving genuine top-right stars & wantedLevel>0, (2B/2C) exact E258 c01 (on_foot) & E260 c11 (ownRedSuv spawn) emit 0 paynspray_alley_stealth_wait ticks and E258 on_foot exits cleanly, (2D) genuine 1★ alley stealth caps strictly at <=20.0s across consecutive 8s slices and cleanly resets globals on loading/menu/wanted-clear (non-zombie)!", () => {
-  // (2A) Red SUV minimap red-bleed veto in matchWantedStarCv / isWantedNow
+  // (2A) Red SUV minimap red-bleed veto in matchWantedStarCv / isWantedNow (BOTH wantedLevel:0 AND live Swift wantedLevel:undefined!)
   const redMapOnlyMatcher = (roi, sig) => (sig && sig.id === "wanted_red_minimap_v1" ? 0.96 : 0.0);
   const hRed = createHost({ matcher: redMapOnlyMatcher });
   const S = hRed.sandbox.__FSM_SURVIVAL_SF__;
@@ -28653,9 +28653,14 @@ test("Pit Stop 257 (v209 #1981/#1982 — 2/2 Slot-6 Red SUV Minimap Bleed Veto &
     dt: 0.10, s1: "on_foot", wantedLevel: 0, isWanted: false, minimapGpsConf: 0.0,
     traffic: { cars: [{ isOwnRedSuvRisk: true, cx: -0.67, cy: 0.55, dist: 0.08 }] },
   });
+  const liveSwiftRedSuvObs = Object.assign({}, redSuvObs);
+  delete liveSwiftRedSuvObs.wantedLevel;
+  delete liveSwiftRedSuvObs.isWanted;
   for (let i = 0; i < 8; i++) {
-    assert.equal(S.isWantedNow(redSuvObs, { cv: { match: redMapOnlyMatcher }, stepCount: i + 1 }), false, "own Red SUV behind minimap MUST veto standalone WANTED_RED_MINIMAP_SIG at 0★!");
+    assert.equal(S.isWantedNow(redSuvObs, { cv: { match: redMapOnlyMatcher }, stepCount: i + 1 }), false, "own Red SUV behind minimap MUST veto standalone WANTED_RED_MINIMAP_SIG at wantedLevel=0!");
+    assert.equal(S.isWantedNow(liveSwiftRedSuvObs, { cv: { match: redMapOnlyMatcher }, stepCount: i + 101 }), false, "own Red SUV behind minimap MUST veto standalone WANTED_RED_MINIMAP_SIG when live Swift omits obs.wantedLevel (undefined)!");
   }
+  assert.equal(S.isWantedNow(Object.assign({}, liveSwiftRedSuvObs, { isWanted: true }), { cv: { match: redMapOnlyMatcher }, stepCount: 201 }), true, "explicit isWanted:true MUST still return true even beside own Red SUV!");
   // Genuine top-right stars + red badge MUST STILL return true even near Red SUV!
   const starMatcher = (roi, sig) => {
     if (!sig) return 0.0;

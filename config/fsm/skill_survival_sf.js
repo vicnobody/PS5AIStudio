@@ -341,7 +341,8 @@
     const s1 = String((obs && (obs.s1 || obs.s1State)) || "");
     if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene") return 0.0;
     const redSuvMinimapBleed = Boolean(
-      Number(obs && obs.wantedLevel) <= 0 &&
+      !(obs && obs.isWanted === true) &&
+      (Number(obs && obs.wantedLevel) || 0) <= 0 &&
       !hasActiveState(obs, "is_wanted") &&
       hasOwnRedSuvBehindMinimap(obs)
     );
