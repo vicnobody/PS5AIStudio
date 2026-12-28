@@ -4131,22 +4131,58 @@
                 // `scooterFrozenMmSec` (`mm < 0.35 && uC >= 0.45 && !onLadderCs && !waterfront`), immune to
                 // handlebar/pedestrian `mot >= 1.2`, firing 1 K6-clean `triangle` dismount tap at `>= 5.0s`!
                 const csObsNow = ctx.obs || {};
-                // v179 (#1506 E209 c07 f=2250 underground concrete garage wall-pin in courtyard_exit_sprint!):
-                // When sprinting forward into a flat concrete wall (`rawFrameDiff < 0.05 && vf < 0.03 && (mot < 1.0 || flw < 0.016)`)
-                // persists >= 1.5s, abort the blind sprint & yaw 135°..180° away (`pos:garage_wall_pin_uturn`, K6-clean)!
+                const csHasMm = csObsNow.minimapDiff !== undefined && csObsNow.minimapDiff !== null && Number.isFinite(Number(csObsNow.minimapDiff));
+                const csMm = csHasMm ? Number(csObsNow.minimapDiff) : 99;
+                const csUC = Number(hoodC[1]);
+                const vetoTriOnWaterfrontCs = Boolean(
+                  mgCs && (Number(mgCs.waterLeft) || 0) >= 0.40 && (Number(mgCs.waterRight) || 0) >= 0.40
+                );
+                // v179 (#1506 E209 c07 f=2250 underground concrete garage wall-pin in courtyard_exit_sprint!)
+                // + v202 Change 2b (E238/E239/E240 reflective glass & chain-link fence 8s wall-ram cure!):
+                // Reflections & passing cars behind fences keep `rawFrameDiff >= 0.05` (`0.65..2.21`) while optical flow
+                // proves Jason is dead-stopped (`flow < 0.012`). Abort in `1.8s` (preserving Pit Stop 193 e-scooter
+                // handlebar-rock `mm < 0.35 && mot >= 1.2` dismount!) and hand off to our consistent-hand wall-follower!
                 const csHasRfd = csObsNow.rawFrameDiff !== undefined && csObsNow.rawFrameDiff !== null && Number.isFinite(Number(csObsNow.rawFrameDiff));
                 const csRfd = csHasRfd ? Number(csObsNow.rawFrameDiff) : 99;
-                if (!onLadderCs && Math.abs(sprLy) >= 0.30 && csHasRfd && csRfd < 0.05 && vfNow < 0.03 && (motCs < 1.0 || (hasFlowCs && flowCs < 0.016)) && (Number(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__) || 0) < 1.2) {
+                const csFlatWallPinNow = Boolean(
+                  !onLadderCs && Math.abs(sprLy) >= 0.30 &&
+                  csHasRfd && csRfd < 0.05 && vfNow < 0.03 &&
+                  (motCs < 1.0 || (hasFlowCs && flowCs < 0.016)) &&
+                  (Number(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__) || 0) < 1.2
+                );
+                const csFlowGlassFencePinNow = Boolean(
+                  !onLadderCs && sprLy <= -0.30 &&
+                  hasFlowCs && flowCs < 0.012 && vfNow < 0.06 &&
+                  (!csHasMm || csMm >= 0.35 || motCs < 1.2) &&
+                  (Number(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__) || 0) < 1.2
+                );
+                if (csFlatWallPinNow || csFlowGlassFencePinNow) {
                   csWallPinSec += csDt;
-                  if ((csWallPinSec + 1e-6) >= 1.5) {
+                  const csPinThresh = csFlatWallPinNow ? 1.5 : 1.8;
+                  if ((csWallPinSec + 1e-6) >= csPinThresh) {
                     csWallPinSec = 0;
+                    let csHand = Number(globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__) || 0;
+                    if (csHand === 0) {
+                      csHand = tieSign;
+                      globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__ = csHand;
+                      globalThis.__ENCLOSURE_WALL_FOLLOW_AGE_SEC__ = 0.0;
+                    }
+                    csHand = csHand >= 0 ? 1.0 : -1.0;
+                    if ((Number(csObsNow.roadFrac) || 0) < 0.15) {
+                      globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = Math.max(Number(globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) || 0.0, 10.0);
+                      globalThis.__PATIO_ROAD_EXIT_SIGN__ = csHand;
+                      globalThis.__PATIO_ROAD_EXIT_PIVOT_SEC__ = 0.0;
+                      globalThis.__PATIO_ROAD_EXIT_SLIDE_SEC__ = 2.2;
+                      globalThis.__PATIO_ROAD_EXIT_FLOW_OK_SEC__ = 0.0;
+                      globalThis.__PATIO_ROAD_EXIT_STALL_SEC__ = 0.0;
+                    }
                     let gct = 0;
                     while (gct < 2.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
                       const C_gc = globalThis.__FSM_DRIVING_CORE__;
                       const geoGc = (C_gc && typeof C_gc.readMinimapGeoShield === "function") ? C_gc.readMinimapGeoShield(ctx.obs) : null;
-                      let gcLx = Number((0.85 * tieSign).toFixed(3));
+                      let gcLx = Number((0.85 * csHand).toFixed(3));
                       let gcLy = gct < 1.1 - 1e-6 ? 0.70 : -0.95;
-                      let gcRx = Number((0.45 * tieSign).toFixed(3));
+                      let gcRx = Number((0.45 * csHand).toFixed(3));
                       let gcBtns = gct < 1.1 - 1e-6 ? [] : ["cross"];
                       if (geoGc && (geoGc.cliffActive || geoGc.waterAhead >= 0.35)) {
                         gcLx = Number(geoGc.cliffLx.toFixed(3));
@@ -4161,17 +4197,11 @@
                     }
                     break;
                   }
-                } else if (vfNow >= 0.06 || (csRfd >= 0.25 && motCs >= 2.2)) {
+                } else if (vfNow >= 0.06 || (hasFlowCs && flowCs >= 0.022) || (!hasFlowCs && csRfd >= 0.25 && motCs >= 2.2)) {
                   csWallPinSec = 0;
-                } else if (csRfd >= 0.12) {
+                } else if (csRfd >= 0.12 && (!hasFlowCs || flowCs >= 0.015)) {
                   csWallPinSec = Math.max(0, csWallPinSec - csDt * 1.5);
                 }
-                const csHasMm = csObsNow.minimapDiff !== undefined && csObsNow.minimapDiff !== null && Number.isFinite(Number(csObsNow.minimapDiff));
-                const csMm = csHasMm ? Number(csObsNow.minimapDiff) : 99;
-                const csUC = Number(hoodC[1]);
-                const vetoTriOnWaterfrontCs = Boolean(
-                  mgCs && (Number(mgCs.waterLeft) || 0) >= 0.40 && (Number(mgCs.waterRight) || 0) >= 0.40
-                );
                 if (csHasMm && csMm >= 1.2) {
                   scooterFrozenMmSec = 0;
                 } else if (!onLadderCs && !vetoTriOnWaterfrontCs && csHasMm && csMm < 0.35 && csUC >= 0.45) {
@@ -4613,10 +4643,37 @@
                             fw2 += stepDt(ctx.obs);
                           }
                         }
+                        // v202 Change 2a (E238/E239/E240 `railing_uturn_escape` self-fighting `rx=+0.45` & blind 3.5s spin cure!):
+                        // 1) Fix hardcoded `rx: 0.45` -> `0.45 * turnSign` so left-stick and camera ALWAYS turn coherently!
+                        // 2) Cap blind turn at `2.0s` (~160-180° instead of 3.50s full circle!) AND early-exit at `>= 0.70s`
+                        //    the instant open street (`minimapGeo.roadAhead >= 0.15 && waterAhead < 0.20` or `maxRoad9 >= 0.25`)
+                        //    aligns ahead with clear `uC >= 0.45`!
                         let ut = 0;
-                        while (ut < 3.50 && ctx.obs.s1 !== "menu") {
-                          yield { lx: 0.85 * turnSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
+                        while (ut < 2.00 && ctx.obs && ctx.obs.s1 !== "menu") {
+                          yield { lx: 0.85 * turnSign, ly: 1.0, rx: 0.45 * turnSign, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
                           ut += stepDt(ctx.obs);
+                          if ((ut + 1e-6) >= 0.70 && ctx.obs) {
+                            const mgRu = (ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                            const hRu = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3 ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
+                            const r9Ru = Array.isArray(ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length === 9 ? ctx.obs.corridorRoad9 : null;
+                            let maxR9Ru = 0.0;
+                            if (r9Ru) {
+                              let nonDefRu = false;
+                              for (let ri = 0; ri < 9; ri++) {
+                                const rv = Number(r9Ru[ri]);
+                                if (Number.isFinite(rv) && Math.abs(rv - 0.50) > 1e-6) nonDefRu = true;
+                              }
+                              if (nonDefRu) {
+                                for (let ri = 0; ri < 9; ri++) {
+                                  const rv = Number(r9Ru[ri]) || 0.0;
+                                  if (rv > maxR9Ru) maxR9Ru = rv;
+                                }
+                              }
+                            }
+                            const clearAheadRu = Number(hRu[1]) >= 0.45;
+                            const geoRoadExitRu = Boolean(mgRu && (Number(mgRu.landConf) || 0) >= 0.35 && (Number(mgRu.roadAhead) || 0) >= 0.15 && (Number(mgRu.waterAhead) || 0) < 0.20);
+                            if (clearAheadRu && (geoRoadExitRu || maxR9Ru >= 0.25)) break;
+                          }
                         }
                       }
                     }

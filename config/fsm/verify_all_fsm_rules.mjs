@@ -27397,6 +27397,178 @@ test("Pit Stop 237 (v201 P2a + P2b — 3/3 Yellow Ped-Sign Zero-Pedal Freeze on 
   assert.ok(sawWalkaway >= 10, `TOPFUN RC Drone Van MUST trigger pos:rc_drone_van_walkaway, got ${sawWalkaway}`);
 });
 
+// ---------------------------------------------------------------------------
+// Pit Stop 240 (v202 — #1775/#1776 E238 544s Fenced Lot & E239 326s K·E·X Glass Arcade On-Foot Cure):
+//   #567 v202 Change 1a Consistent-Hand Wall-Follower & Committed Lateral Wall-Slide in patio_enclosure_road_exit
+//   #568 v202 Change 1b Behind-Fence mm>=3.5 Non-Reset & >=2 Consecutive fenced_car_aborted Escalation
+//   #569 v202 Change 2  railing_uturn_escape rx=0.45*turnSign + <=2.0s/Early Exit & courtyard_exit_sprint Flow Abort
+// ---------------------------------------------------------------------------
+test("Pit Stop 240 (v202 Change 1a — 1/3 Consistent-Hand Wall-Follower & Committed Glass/Fence Slide Hold on E239 c06/c08): (a) repeated low-flow stalls behind high-depth glass (`d4=0.72, uC=0.58, flow=0.006, roadFrac=0.02`) keep ONE persistent `__ENCLOSURE_WALL_FOLLOW_HAND__` across consecutive `patio_enclosure_road_exit` entries (0 CW<->CCW ping-pong!), run 0.90s pivot + 2.2s committed lateral slide ignoring glass depth spike ahead, and clear hand on real street exit (`roadFrac=0.30, flow=0.030` >=1.5s), (b) after >=45s without street exit, flips hand cleanly to opposite perimeter direction (0 K6 masks, 0 r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.globalThis.__PATIO_LOW_FLOW_SEC__ = 9.0;
+  h.start("lock_and_approach_target", { timeoutSec: 20.0 });
+  const glassObs = makeObs({
+    dt: 0.10, s1: "on_foot", roadFrac: 0.02, vehFrac: 0.005, flowMagMean: 0.006, minimapDiff: 8.0, motion: 1.5,
+    upperHoodLCR: [0.60, 0.58, 0.60],
+    // Glass storefront right in front (`d4=0.85`) trying to yank Jason straight back into the glass!
+    corridorDepth9: [0.35, 0.40, 0.45, 0.65, 0.85, 0.65, 0.45, 0.40, 0.35],
+    corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.95 },
+  });
+  let handInit = 0, slideTicks = 0, pivotTicks = 0, oppositeSignTicks = 0;
+  for (let i = 0; i < 60; i++) {
+    const r = h.tick(glassObs);
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:patio_enclosure_road_exit") {
+      const curH = Number(h.sandbox.globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__) || 0;
+      if (handInit === 0 && curH !== 0) handInit = curH;
+      if (handInit !== 0) assert.equal(curH, handInit, "wall-follow hand MUST stay consistent across repeated stalls within 45s!");
+      if (r.action.ly > 0.2) pivotTicks++;
+      if (r.action.ly < -0.5 && r.action.lx * handInit >= 0.45) slideTicks++;
+      if (r.action.lx * handInit < -0.15) oppositeSignTicks++;
+    }
+  }
+  assert.ok(handInit === 1 || handInit === -1, `must lock a persistent wall-follow hand, got ${handInit}`);
+  assert.ok(pivotTicks >= 15, `repeated glass stalls must execute 0.90s pivots, got ${pivotTicks}`);
+  assert.ok(slideTicks >= 20, `after each pivot must hold 2.2s committed lateral wall-slide ignoring center glass depth spike, got ${slideTicks}`);
+  assert.equal(oppositeSignTicks, 0, `consistent-hand wall-follower must NOT snap opposite of committed hand, got ${oppositeSignTicks}`);
+
+  // Simulate 2nd patio_enclosure_road_exit entry after 10s expires -> MUST keep the EXACT same hand (no CW<->CCW flip!)
+  h.sandbox.globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = 0.0;
+  h.sandbox.globalThis.__PATIO_LOW_FLOW_SEC__ = 9.0;
+  const r2nd = h.tick(glassObs);
+  assert.equal(r2nd.action.tag, "pos:patio_enclosure_road_exit");
+  assert.equal(Number(h.sandbox.globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__), handInit, "2nd patio escape in same enclosure MUST keep identical hand (zero CW<->CCW ping-pong)!");
+
+  // (b) After >=45s without escaping, flips hand cleanly to `-handInit`!
+  h.sandbox.globalThis.__ENCLOSURE_WALL_FOLLOW_AGE_SEC__ = 44.95;
+  h.tick(glassObs);
+  assert.equal(Number(h.sandbox.globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__), -handInit, "after >=45s without escape, wall-follow hand MUST flip to opposite perimeter direction!");
+
+  // Real street exit (`roadFrac=0.30, flow=0.030` >= 1.5s) clears hand back to 0!
+  for (let i = 0; i < 18; i++) {
+    h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.30, vehFrac: 0.0, flowMagMean: 0.030, minimapDiff: 6.0, motion: 3.0,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.4, 0.5, 0.6, 0.7, 0.7, 0.7, 0.6, 0.5, 0.4],
+    }));
+  }
+  assert.equal(Number(h.sandbox.globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__), 0, "sustained real open street exit MUST reset __ENCLOSURE_WALL_FOLLOW_HAND__ to 0!");
+});
+
+test("Pit Stop 240 (v202 Change 1b — 2/3 Behind-Fence mm>=3.5 Non-Reset & >=2 Consecutive fenced_car_aborted Escalation on E238 c01–c13): (a) behind chain-link fence (`flow=0.006, vf=0.03`, passing traffic spoofing `mm=6.5 >= 3.5`), `fencedCarTrapSec` does NOT reset and fires `pos:fenced_car_abort_pivot`, (b) 2nd consecutive `fenced_car_aborted` arms `__PATIO_ROAD_EXIT_LEFT_SEC__ >= 10.0` so the next `lock_and_approach_target` call immediately wall-follows along the fence perimeter (`pos:patio_enclosure_road_exit`) instead of re-locking passing cars (0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const fencedCarObs = makeObs({
+    dt: 0.10, s1: "on_foot", roadFrac: 0.16, vehFrac: 0.032, flowMagMean: 0.006, minimapDiff: 6.5, motion: 1.5,
+    upperHoodLCR: [0.65, 0.65, 0.65],
+    corridorDepth9: [0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65],
+    corridorRoad9: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+    traffic: { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0.55, dist: 0.55, area: 0.012, isMovingFast: false, isSedanCandidate: true } },
+  });
+
+  // Attempt #1 behind fence with spoofed mm=6.5 -> must STILL abort via fenced_car_abort_pivot (fencedCarTrapSec not reset by mm!)
+  let res1 = null, sawPivot1 = false;
+  h.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  for (let i = 0; i < 110; i++) {
+    const r = h.tick(fencedCarObs);
+    if (r.done) { res1 = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:fenced_car_abort_pivot") sawPivot1 = true;
+  }
+  assert.equal(sawPivot1, true, "fenced car with flow=0.006 and spoofed mm=6.5 MUST still trigger pos:fenced_car_abort_pivot!");
+  assert.equal(res1 && res1.reason, "fenced_car_aborted");
+  assert.equal(Number(h.sandbox.globalThis.__FENCED_CAR_ABORT_STREAK__), 1);
+  assert.equal(Number(h.sandbox.globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) || 0, 0, "1st fenced abort alone should preserve Pit Stop 174 without arming patio exit yet");
+
+  // Attempt #2 behind fence -> escalates and arms 12.0s single-hand perimeter wall-follower!
+  let res2 = null;
+  h.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  for (let i = 0; i < 110; i++) {
+    const r = h.tick(fencedCarObs);
+    if (r.done) { res2 = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.equal(res2 && res2.reason, "fenced_car_aborted");
+  assert.ok(Number(h.sandbox.globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) >= 10.0, "2nd consecutive fenced_car_aborted MUST arm sustained >=10s perimeter wall-follower!");
+
+  // Next lock_and_approach_target immediately runs pos:patio_enclosure_road_exit instead of re-locking the fenced car!
+  h.start("lock_and_approach_target", { timeoutSec: 5.0 });
+  const rEsc = h.tick(fencedCarObs);
+  assert.equal(rEsc.action.tag, "pos:patio_enclosure_road_exit", "post-escalation call MUST immediately wall-follow along fence perimeter!");
+  assert.equal(rEsc.flags.lastMaskedInputs.length, 0);
+});
+
+test("Pit Stop 240 (v202 Change 2 — 3/3 steal_and_sell_car railing_uturn_escape rx=0.45*turnSign + <=2.0s/Early Exit & courtyard_exit_sprint Flow Glass/Fence Abort on E238/E239/E240): (a) railing_uturn_escape across BOTH turnSign=+1 and -1 NEVER emits lx*rx<0, caps blind spin at <=2.0s, and exits early at >=0.70s when open road appears, (b) courtyard_exit_sprint ramming reflective glass/fence (`rawFrameDiff=1.80, flow=0.006, mm=5.0, d4=0.65`) aborts at ~1.8s into K6-clean pos:garage_wall_pin_uturn and arms wall-follower when roadFrac<0.15, while healthy walking (`flow=0.030`) completes sprint cleanly!", () => {
+  // (a) Mock lock_and_approach_target returning railing_trap_escaped so steal_and_sell_car executes railing_uturn_escape across 2 cycles (turnSign=+1 and -1)!
+  const hRail = createHost({ matcher: () => 0.0 });
+  let mockCalls = 0;
+  hRail.sandbox.registerSkill("lock_and_approach_target", function* () {
+    mockCalls++;
+    yield { lx: 0, ly: -0.4, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "mock_lock" };
+    return { ok: false, reason: "railing_trap_escaped", escapedRailing: true };
+  });
+  hRail.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false, disableSurvivalReflex: true });
+  let railTicks = 0, railConflicts = 0, sawPosRx = false, sawNegRx = false;
+  let burst1Ticks = 0, burst2Ticks = 0, inBurst = 0, prevWasRail = false;
+  for (let i = 0; i < 140; i++) {
+    // On burst #2 (after 0.8s into burst #2), present open street roadAhead=0.50 -> MUST early-exit!
+    const showRoadNow = inBurst >= 2 && burst2Ticks >= 8;
+    const r = hRail.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.02, vehFrac: 0.0, motion: 2.0, minimapDiff: 4.0, flowMagMean: 0.02,
+      upperHoodLCR: [0.70, 0.70, 0.70],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: showRoadNow ? 0.50 : 0.0, landBearing: 0.0, landConf: 0.95 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const isRail = r.action.tag === "pos:railing_uturn_escape";
+    if (isRail) {
+      if (!prevWasRail) inBurst++;
+      railTicks++;
+      if (inBurst === 1) burst1Ticks++;
+      if (inBurst === 2) burst2Ticks++;
+      if (r.action.lx * r.action.rx < -0.05) railConflicts++;
+      if (r.action.rx > 0.2) sawPosRx = true;
+      if (r.action.rx < -0.2) sawNegRx = true;
+    }
+    prevWasRail = isRail;
+    if (inBurst >= 2 && !isRail && burst2Ticks > 0) break;
+  }
+  assert.equal(railConflicts, 0, `railing_uturn_escape MUST NEVER fight lx*rx<0, got ${railConflicts}`);
+  assert.ok(sawPosRx && sawNegRx, `railing_uturn_escape MUST turn camera BOTH +rx and -rx matching turnSign, got pos=${sawPosRx} neg=${sawNegRx}`);
+  assert.ok(burst1Ticks >= 18 && burst1Ticks <= 22, `blind railing_uturn_escape must be capped at ~2.0s (not 3.5s!), got ${burst1Ticks} ticks`);
+  assert.ok(burst2Ticks >= 7 && burst2Ticks <= 12, `railing_uturn_escape MUST early-exit on roadAhead>=0.15, got ${burst2Ticks} ticks`);
+
+  // (b) courtyard_exit_sprint optical-flow glass/fence wall-pin abort (`rawFrameDiff=1.80 >= 0.05`, `flow=0.006 < 0.012`, `mm=5.0`)!
+  const hCs = createHost({ matcher: () => 0.0 });
+  hCs.sandbox.registerSkill("lock_and_approach_target", function* () {
+    yield { lx: 0, ly: -0.4, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "mock_lock" };
+    return { ok: false, reason: "timeout", stats: { elapsedSec: 12.0 } };
+  });
+  hCs.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false, disableSurvivalReflex: true, courtyardEscapeAfterSec: 0.1, courtyardEscapeSprintSec: 8.0 });
+  let csSprintTicks = 0, csAbortUturnTicks = 0;
+  for (let i = 0; i < 160; i++) {
+    const r = hCs.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.05, vehFrac: 0.01, rawFrameDiff: 1.80, motion: 1.8, minimapDiff: 5.0, flowMagMean: 0.006,
+      upperHoodLCR: [0.65, 0.65, 0.65],
+      corridorDepth9: [0.6, 0.6, 0.65, 0.65, 0.70, 0.65, 0.65, 0.6, 0.6],
+      corridorRoad9: [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.95 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:courtyard_exit_sprint") csSprintTicks++;
+    if (r.action.tag === "pos:garage_wall_pin_uturn") csAbortUturnTicks++;
+    if (csAbortUturnTicks >= 15) break;
+  }
+  assert.ok(csSprintTicks >= 15 && csSprintTicks <= 24, `glass/fence courtyard_exit_sprint MUST abort at ~1.8s (not ram 8.0s!), got ${csSprintTicks} ticks`);
+  assert.ok(csAbortUturnTicks >= 15, `aborted glass/fence courtyard_exit_sprint MUST execute pos:garage_wall_pin_uturn, got ${csAbortUturnTicks}`);
+  assert.ok(Number(hCs.sandbox.globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) >= 9.0, "low-roadFrac courtyard_exit_sprint abort MUST arm persistent wall-follower!");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

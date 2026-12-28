@@ -2683,12 +2683,20 @@
 
         if (ptQte === 1 && ptVf >= 0.12) {
           ptLowFl = 0.0; ptPins = 0; ptEscLeft = 0.0; ptOpenSt = 0.0;
+          globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__ = 0;
+          globalThis.__ENCLOSURE_WALL_FOLLOW_AGE_SEC__ = 0.0;
+          globalThis.__FENCED_CAR_ABORT_STREAK__ = 0;
         } else if (ptRf >= 0.25 && (!ptHasFl || ptFl >= 0.025)) {
           ptOpenSt += dtProbe;
           if (ptEscLeft > 0.0 && ptOpenSt >= 1.0) {
             ptEscLeft = 0.0; ptLowFl = 0.0; ptPins = 0;
           } else if (ptOpenSt >= 2.5) {
             ptLowFl = 0.0; ptPins = 0;
+          }
+          if (ptOpenSt >= 1.5) {
+            globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__ = 0;
+            globalThis.__ENCLOSURE_WALL_FOLLOW_AGE_SEC__ = 0.0;
+            globalThis.__FENCED_CAR_ABORT_STREAK__ = 0;
           }
         } else {
           ptOpenSt = Math.max(0.0, ptOpenSt - dtProbe * 1.5);
@@ -2704,10 +2712,22 @@
           ptEscLeft = 10.0;
           ptLowFl = 0.0;
           ptPins = 0;
-          const ptPh = Number(globalThis.__PATIO_ROAD_EXIT_PHASE__) || 0;
-          globalThis.__PATIO_ROAD_EXIT_PHASE__ = (ptPh + 1) % 2;
-          globalThis.__PATIO_ROAD_EXIT_SIGN__ = (ptPh % 2 === 0) ? 1.0 : -1.0;
-          globalThis.__PATIO_ROAD_EXIT_PIVOT_SEC__ = 1.2;
+          // v202 Change 1a (E239 K·E·X glass arcade & E238 fenced courtyard consistent-hand wall-follower!):
+          // Hold ONE persistent wall-following hand (`__ENCLOSURE_WALL_FOLLOW_HAND__`) across consecutive stalls
+          // inside the same enclosure (instead of flipping CW<->CCW every 10s, which causes zero net perimeter progress!).
+          // Only flip hand after >= 45s without reaching real open street!
+          let committedHand = Number(globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__) || 0;
+          if (committedHand === 0) {
+            const ptPh = Number(globalThis.__PATIO_ROAD_EXIT_PHASE__) || 0;
+            globalThis.__PATIO_ROAD_EXIT_PHASE__ = (ptPh + 1) % 2;
+            committedHand = (ptPh % 2 === 0) ? 1.0 : -1.0;
+            globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__ = committedHand;
+            globalThis.__ENCLOSURE_WALL_FOLLOW_AGE_SEC__ = 0.0;
+          }
+          globalThis.__PATIO_ROAD_EXIT_SIGN__ = committedHand;
+          globalThis.__PATIO_ROAD_EXIT_PIVOT_SEC__ = 0.95;
+          globalThis.__PATIO_ROAD_EXIT_SLIDE_SEC__ = 2.2;
+          globalThis.__PATIO_ROAD_EXIT_FLOW_OK_SEC__ = 0.0;
           globalThis.__PATIO_ROAD_EXIT_STALL_SEC__ = 0.0;
         }
         globalThis.__PATIO_LOW_FLOW_SEC__ = ptLowFl;
@@ -2717,36 +2737,62 @@
 
         if (ptEscLeft > 0.0) {
           let ptPivot = Number(globalThis.__PATIO_ROAD_EXIT_PIVOT_SEC__) || 0.0;
+          let ptSlide = Number(globalThis.__PATIO_ROAD_EXIT_SLIDE_SEC__) || 0.0;
+          let ptFlowOk = Number(globalThis.__PATIO_ROAD_EXIT_FLOW_OK_SEC__) || 0.0;
           let ptStall = Number(globalThis.__PATIO_ROAD_EXIT_STALL_SEC__) || 0.0;
-          const ptSign = Number(globalThis.__PATIO_ROAD_EXIT_SIGN__) || 1.0;
+          let handAge = (Number(globalThis.__ENCLOSURE_WALL_FOLLOW_AGE_SEC__) || 0.0) + dtProbe;
+          let ptHand = Number(globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__) || Number(globalThis.__PATIO_ROAD_EXIT_SIGN__) || 1.0;
+          ptHand = ptHand >= 0 ? 1.0 : -1.0;
+          if ((handAge + 1e-6) >= 45.0) {
+            ptHand = -ptHand;
+            handAge = 0.0;
+          }
+          globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__ = ptHand;
+          globalThis.__ENCLOSURE_WALL_FOLLOW_AGE_SEC__ = handAge;
+          globalThis.__PATIO_ROAD_EXIT_SIGN__ = ptHand;
+          const ptSign = ptHand;
           const C_ptGeo = globalThis.__FSM_DRIVING_CORE__;
           const geoPt = (C_ptGeo && typeof C_ptGeo.readMinimapGeoShield === "function") ? C_ptGeo.readMinimapGeoShield(obs) : null;
           let ptLx, ptLy, ptRx;
           let ptBtns = [];
           const uCPt = Number(corridor.hood[1]) || 0.0;
+          const c3RoadPt = Math.max(Number(corridor.R[3]) || 0.0, Number(corridor.R[4]) || 0.0, Number(corridor.R[5]) || 0.0);
+          const openAsphaltPt = Boolean(c3RoadPt >= 0.28 && ptRf >= 0.20 && uCPt >= 0.40);
           if (geoPt && (geoPt.cliffActive || geoPt.waterAhead >= 0.35)) {
             ptLx = round4(geoPt.cliffLx);
             ptLy = round4(Math.max(0.0, geoPt.cliffLy));
             ptRx = round4(geoPt.cliffRx);
           } else if (ptPivot > 0.0) {
             ptLx = round4(0.85 * ptSign);
-            ptLy = 0.65;
+            ptLy = 0.45;
             ptRx = round4(0.45 * ptSign);
             ptPivot = Math.max(0.0, ptPivot - dtProbe);
           } else {
             if (ptHasFl && ptFl < 0.014) ptStall += dtProbe;
             else ptStall = Math.max(0.0, ptStall - dtProbe * 2.0);
-            if (uCPt < 0.34 || ptStall >= 1.4) {
-              if (ptStall >= 1.4) {
+            if (ptHasFl && ptFl >= 0.020) ptFlowOk += dtProbe;
+            else ptFlowOk = 0.0;
+            if (uCPt < 0.34 || (ptStall + 1e-6) >= 1.1) {
+              if ((ptStall + 1e-6) >= 1.1) {
                 ptStall = 0.0;
-                ptPivot = 0.85;
+                ptPivot = 0.90;
+                ptSlide = 2.2;
+                ptFlowOk = 0.0;
               }
-              const leftDPt = ((Number(corridor.D[0]) || 0.5) + (Number(corridor.D[1]) || 0.5) + (Number(corridor.D[2]) || 0.5)) / 3.0;
-              const rightDPt = ((Number(corridor.D[6]) || 0.5) + (Number(corridor.D[7]) || 0.5) + (Number(corridor.D[8]) || 0.5)) / 3.0;
-              const turnPt = Math.abs(rightDPt - leftDPt) >= 0.08 ? (rightDPt >= leftDPt ? 1.0 : -1.0) : ptSign;
-              ptLx = round4(0.82 * turnPt);
+              // Turn consistently along committed wall-follow hand `ptSign` (never flip L<->R on noisy glass depth!)
+              ptLx = round4(0.85 * ptSign);
               ptLy = 0.35;
-              ptRx = round4(0.44 * turnPt);
+              ptRx = round4(0.45 * ptSign);
+            } else if (ptSlide > 0.0 && !openAsphaltPt) {
+              // Committed lateral wall-slide along `ptSign` so glass/fence depth illusion straight ahead cannot yank Jason back!
+              ptLx = round4(0.55 * ptSign);
+              ptLy = -0.92;
+              ptRx = round4(0.22 * ptSign);
+              ptBtns = ((ptEscLeft % 0.36) < 0.18) ? ["cross"] : [];
+              ptSlide = Math.max(0.0, ptSlide - dtProbe);
+              if ((ptFlowOk + 1e-6) >= 0.40) {
+                ptSlide = 0.0;
+              }
             } else {
               let bestPtIdx = 4, bestPtSc = -1.0;
               for (let di = 0; di < 9; di++) {
@@ -2763,6 +2809,8 @@
           ptEscLeft = Math.max(0.0, ptEscLeft - dtProbe);
           globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = ptEscLeft;
           globalThis.__PATIO_ROAD_EXIT_PIVOT_SEC__ = ptPivot;
+          globalThis.__PATIO_ROAD_EXIT_SLIDE_SEC__ = ptSlide;
+          globalThis.__PATIO_ROAD_EXIT_FLOW_OK_SEC__ = ptFlowOk;
           globalThis.__PATIO_ROAD_EXIT_STALL_SEC__ = ptStall;
           track.locked = false;
           track.dipStreak = 0;
@@ -2831,8 +2879,15 @@
         return false;
       }
       function* runSirenImmuneGarageWallPinUturn() {
-        const gSignS = flatWallTurnSign;
-        flatWallTurnSign = -flatWallTurnSign;
+        const curPatioPinsS = (Number(globalThis.__PATIO_WALL_PIN_COUNT__) || 0) + 1;
+        globalThis.__PATIO_WALL_PIN_COUNT__ = curPatioPinsS;
+        const committedHandGw = Number(globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__) || 0;
+        const gSignS = (curPatioPinsS >= 2 && committedHandGw !== 0)
+          ? (committedHandGw >= 0 ? 1.0 : -1.0)
+          : flatWallTurnSign;
+        if (curPatioPinsS < 2 || committedHandGw === 0) {
+          flatWallTurnSign = -flatWallTurnSign;
+        }
         // v192 (E223 c10 3-wall dead-end alcove wall-to-wall 180° ping-pong cure!):
         // Cycle pivot duration `[1.1s (~160°), 0.65s (~90°), 0.65s (~90° opposite)]` across consecutive wall pins,
         // AND stop Phase 1 pivot EARLY (after `>= 0.35s`) the EXACT instant an open 3-bin depth corridor (`min>=0.55,
@@ -2840,8 +2895,6 @@
         // aligns straight ahead so Jason sprints directly out the 90° hallway exit instead of spinning past it!
         const pivotMaxSecS = (flatWallPinCycleIdx % 3 === 0) ? 1.1 : 0.65;
         flatWallPinCycleIdx++;
-        const curPatioPinsS = (Number(globalThis.__PATIO_WALL_PIN_COUNT__) || 0) + 1;
-        globalThis.__PATIO_WALL_PIN_COUNT__ = curPatioPinsS;
         let pivotDoneS = false;
         let gwtS = 0.0;
         while (gwtS < 4.6 && totalElapsed < o.timeoutSec && isOnFootOrFakeTealWallObs(ctx.obs)) {
@@ -3796,6 +3849,9 @@
         if (curAppSize >= approachPeakSize + 0.025 || curAppSize >= 0.12) {
           approachPeakSize = Math.max(approachPeakSize, curAppSize);
           approachNoGrowthSec = 0.0;
+          if (curAppSize >= 0.14 && (!hasFlowFence || flowFence >= 0.022)) {
+            globalThis.__FENCED_CAR_ABORT_STREAK__ = 0;
+          }
         } else if (
           hasStage53TrafficApp &&
           curVehFracApp >= 0.0 &&
@@ -3806,9 +3862,12 @@
         ) {
           approachNoGrowthSec += dt;
         }
+        // v202 Change 1b (E238 c01-c13 149s behind-fence lock_approach_flank cure!):
+        // Do NOT let passing-car / camera-jitter `mm >= 3.5` reset `fencedCarTrapSec` when optical flow proves
+        // Jason is physically blocked behind a chain-link fence (`hasFlowFence && flowFence < 0.022`)!
         if (fencedCarStallNow) {
           fencedCarTrapSec += dt;
-        } else if ((hasFlowFence && flowFence >= 0.022) || (hasMmFence && mmFence >= 3.5)) {
+        } else if ((hasFlowFence && flowFence >= 0.022) || (!hasFlowFence && hasMmFence && mmFence >= 3.5)) {
           fencedCarTrapSec = 0.0;
         }
         const triggeredFencedOrUnreachable = Boolean(
@@ -3899,12 +3958,32 @@
           const pivotSign = bestRoadIdxF >= 0
             ? (CORRIDOR_X[bestRoadIdxF] >= 0 ? 1.0 : -1.0)
             : -fencedSide;
+          // v202 Change 1b: Escalate >= 2 consecutive behind-fence aborts directly into sustained 12.0s single-hand
+          // perimeter wall-following (`pos:patio_enclosure_road_exit`) so Jason walks along the fence to the open gate!
+          const fencedStreakNow = (Number(globalThis.__FENCED_CAR_ABORT_STREAK__) || 0) + 1;
+          globalThis.__FENCED_CAR_ABORT_STREAK__ = fencedStreakNow;
+          const escHandF = Number(globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__) || 0;
+          const effectivePivotSign = (fencedStreakNow >= 2 && escHandF !== 0)
+            ? (escHandF >= 0 ? 1.0 : -1.0)
+            : pivotSign;
+          if (fencedStreakNow >= 2) {
+            if (escHandF === 0) {
+              globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__ = effectivePivotSign;
+              globalThis.__ENCLOSURE_WALL_FOLLOW_AGE_SEC__ = 0.0;
+            }
+            globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = Math.max(Number(globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) || 0.0, 12.0);
+            globalThis.__PATIO_ROAD_EXIT_SIGN__ = Number(globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__) || effectivePivotSign;
+            globalThis.__PATIO_ROAD_EXIT_PIVOT_SEC__ = 0.0;
+            globalThis.__PATIO_ROAD_EXIT_SLIDE_SEC__ = 2.2;
+            globalThis.__PATIO_ROAD_EXIT_FLOW_OK_SEC__ = 0.0;
+            globalThis.__PATIO_ROAD_EXIT_STALL_SEC__ = 0.0;
+          }
           let ptF = 0.0;
           while (ptF < 2.60 && totalElapsed < o.timeoutSec) {
             yield {
-              lx: round4(clamp(pivotSign * 0.78, -0.85, 0.85)),
+              lx: round4(clamp(effectivePivotSign * 0.78, -0.85, 0.85)),
               ly: -0.65,
-              rx: round4(clamp(pivotSign * 0.42, -0.45, 0.45)),
+              rx: round4(clamp(effectivePivotSign * 0.42, -0.45, 0.45)),
               ry: 0,
               r2: 0,
               l2: 0,
