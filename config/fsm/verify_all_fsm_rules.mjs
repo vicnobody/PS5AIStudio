@@ -26613,6 +26613,201 @@ test("Pit Stop 228 (v197 P1 — 2/2 Dead-End Construction Barricade Escalating 2
   assert.equal(Number(h.sandbox.__FSM_BARRICADE_REV_STATE__.streak), 0, ">= 2.0s clean street driving MUST reset barricade reverse streak to 0!");
 });
 
+// ---------------------------------------------------------------------------
+// Pit Stop 229 (v198 — #1686/#1687 E229 c08..c09 & c14..c15@712):
+//   #558 v198 P0 Off-Road Grass/Hedge Wheelspin Escalating 2.8s Hard Opposite-Lock Reverse (E229 c08..c09 0.27 mi)
+//   #559 v198 P1 Pillar Camera-Clip `s1="on_foot"` `w111` Latch Persistence & `abandon_stubborn_car_tri` Hard-Veto (E229 c14..c15@712)
+// ---------------------------------------------------------------------------
+test("Pit Stop 229 (v198 P0 — 1/2 Off-Road Grass/Hedge Wheelspin 2.8s Hard Opposite-Lock Reverse on E229 c08..c09): (a) sustained `>= 3.5s` `flowMagMean < 0.010 && roadFrac < 0.08 && maxRoad9 < 0.15` while pushing forward (`r2>=0.15, l2<0.15`) with hallucinated tire-spin `egoSpeed=0.22, mm=4.5, uLCR=[0.50,0.70,0.80]` triggers immediate K6-clean `2.8s` hard opposite-lock `pos:ego_stuck_rev` (`|lx|>=0.85`, `<=0.4s` straight phase, `0` `r2+l2`, `0` K6) without resetting barricade streak, (b) negative controls: dark night asphalt (`flow=0.016, rf=0.02`) and Pay 'n' Spray bay approach (`destInMinimap:true`) emit ZERO grass-wheelspin reverses!", () => {
+  // (a) E229 c08/c09 grass/hedge tire-spin: egoSpeed=0.22 & mm=4.5 hallucinate rolling while flow=0.004 & rf=0.02, maxR9=0!
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.__FSM_BARRICADE_REV_STATE__ = { streak: 1, lastSign: 1, movedSec: 0 };
+  h.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    preserveHighCenteredState: true,
+    vehicleConfirmedDriven: true,
+    causalVehicleLatch: true,
+    disableSurvivalReflex: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let revTicks = 0, hardOppTicks = 0, firstRevTick = -1;
+  for (let i = 0; i < 85; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.22, minimapDiff: 4.5, flowMagMean: 0.004, motion: 1.8,
+      roadFrac: 0.02,
+      upperHoodLCR: [0.50, 0.70, 0.80],
+      corridorDepth9: [0.50, 0.55, 0.62, 0.68, 0.70, 0.72, 0.76, 0.78, 0.80],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0), "strict 0 r2+l2 violation!");
+    if (r.action.tag === "pos:ego_stuck_rev") {
+      if (firstRevTick < 0) firstRevTick = i;
+      revTicks++;
+      if (r.action.lx <= -0.84) hardOppTicks++;
+    } else if (revTicks > 0) {
+      break;
+    }
+  }
+  assert.ok(firstRevTick >= 33 && firstRevTick <= 40, `grass/hedge wheelspin MUST fire at ~3.5s (tick 34..36), got tick=${firstRevTick}`);
+  assert.ok(revTicks >= 27, `grass/hedge wheelspin reverse MUST hold ~2.8s (>=27 ticks @0.1s), got ${revTicks}`);
+  assert.ok(hardOppTicks >= 22, `grass/hedge reverse MUST hold hard opposite-lock lx <= -0.85 (streak preserved across wheelspin!), got ${hardOppTicks}`);
+
+  // (b) Negative controls: dark night asphalt (`flow=0.016`) and Pay 'n' Spray bay approach (`destInMinimap: true`) -> 0 reverses!
+  for (const [lbl, extraObs] of [
+    ["DarkNightAsphalt_flow016", { flowMagMean: 0.016, roadFrac: 0.02, corridorRoad9: [0,0,0,0,0,0,0,0,0] }],
+    ["PayNSprayBay_destInMinimap", { flowMagMean: 0.004, roadFrac: 0.02, corridorRoad9: [0,0,0,0,0,0,0,0,0], route: { destInMinimap: true, destDistNorm: 0.25 } }],
+  ]) {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    hNeg.start("opt_a_toggle_shield", {
+      durationSec: 6.0,
+      vehicleConfirmedDriven: true,
+      causalVehicleLatch: true,
+      disableSurvivalReflex: true,
+      takeoverActConf: 1.01,
+      takeoverOodConf: 1.01,
+    });
+    let negRev = 0;
+    for (let i = 0; i < 55; i++) {
+      const r = hNeg.tick(makeObs(Object.assign({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true,
+        egoSpeed: 0.22, minimapDiff: 4.5, motion: 1.8,
+        upperHoodLCR: [0.55, 0.75, 0.80],
+        corridorDepth9: [0.55, 0.60, 0.65, 0.72, 0.75, 0.76, 0.78, 0.80, 0.80],
+      }, extraObs)));
+      if (r.done) break;
+      if (r.action.tag === "pos:ego_stuck_rev") negRev++;
+    }
+    assert.equal(negRev, 0, `${lbl} MUST emit 0 grass/hedge wheelspin reverses, got ${negRev}`);
+  }
+});
+
+test("Pit Stop 229 (v198 P1 — 2/2 Pillar Camera-Clip `s1=\"on_foot\"` `w111` Latch Persistence & `abandon_stubborn_car_tri` Hard-Veto on E229 c14..c15@712): (a) `w111` blue flash followed by `1.0s` pillar camera-clip `s1=\"on_foot\"` (`w=[0,0,0], gps=0.0`) KEEPS `__INVEH_POLICE_BLUE_FLASH_SEC__ > 0`; `w=[1,1,1]` during `s1=\"on_foot\"` refreshes both latches to `6.0`; sustained `>= 2.0s` genuine non-blue `s1=\"on_foot\"` (`gps=0.0`) cleanly clears both latches to `0`, (b) `steal_and_sell_car` trapped driving slices ending on `s1=\"on_foot\"` + `w=[0.04,0,0]` right after `w=[1,1,1]` emit ZERO `pos:abandon_stubborn_car_tri`/`exit`/`turn` ticks, AND live-Swift top-level `__stepCount` (+450 jump) decays `isPoliceActiveForBailoutMission` cleanly to non-zombie 0!", () => {
+  // (a) opt_a_toggle_shield `syncInVehPoliceFlashLatches`: 1.0s on_foot flicker keeps latch; w111 during on_foot refreshes; >=2.0s real on_foot clears!
+  const hOpt = createHost({ matcher: () => 0.0 });
+  hOpt.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    exitOnStateChange: false,
+    preserveHighCenteredState: true,
+    causalVehicleLatch: true,
+    disableSurvivalReflex: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  // Ticks 0..2: in_vehicle w=[1,1,1] -> sets latches to 6.0
+  for (let i = 0; i < 3; i++) {
+    hOpt.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, waterFrac: 0.0, minimapGpsConf: 1.0,
+      minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.94 },
+    }));
+  }
+  assert.equal(Number(hOpt.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 6.0);
+  // Ticks 3..12 (1.0s): pillar camera-clip s1="on_foot" with w=[0,0,0], gps=0.0 -> MUST NOT clear (< 2.0s debounce)!
+  for (let i = 0; i < 10; i++) {
+    hOpt.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, waterFrac: 0.0, minimapGpsConf: 0.0,
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.0 },
+    }));
+  }
+  assert.ok(Number(hOpt.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__) > 4.5, `1.0s on_foot flicker MUST keep blue flash latch > 4.5s, got ${hOpt.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__}`);
+  // Tick 13: w=[1,1,1] during s1="on_foot" (exact E229 c15@710!) -> MUST refresh both latches back to 6.0!
+  hOpt.tick(makeObs({
+    dt: 0.10, s1: "on_foot", engineRunning: false, waterFrac: 0.0, minimapGpsConf: 1.0,
+    minimapGeo: { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.94 },
+  }));
+  assert.equal(Number(hOpt.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 6.0, "w=[1,1,1] during pillar camera-clip s1=on_foot MUST refresh blue latch to 6.0!");
+  assert.equal(Number(hOpt.sandbox.__INVEH_POLICE_FLASH_VETO_SEC__), 6.0, "w=[1,1,1] during pillar camera-clip s1=on_foot MUST refresh police veto latch to 6.0!");
+  // Ticks 14..35 (2.2s): genuine non-blue s1="on_foot" (gps=0.0) -> MUST cleanly clear both latches to 0!
+  for (let i = 0; i < 22; i++) {
+    hOpt.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, waterFrac: 0.0, minimapGpsConf: 0.0,
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.8, landBearing: 0.0, landConf: 0.95 },
+    }));
+  }
+  assert.equal(Number(hOpt.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 0, ">= 2.0s genuine non-blue on_foot MUST clear blue latch to 0!");
+  assert.equal(Number(hOpt.sandbox.__INVEH_POLICE_FLASH_VETO_SEC__), 0, ">= 2.0s genuine non-blue on_foot MUST clear police veto latch to 0!");
+
+  // (b) steal_and_sell_car trapped slices ending on E229 c15@720 (`s1="on_foot", w=[0.04,0,0], lc=0.97, srn=0.19`)
+  //     after w=[1,1,1] -> MUST emit ZERO `abandon_stubborn_car_tri`/`exit`/`turn`!
+  //     AND after +450 live-Swift `__stepCount` jump on clean 0★, trapped slices MUST allow normal bailout (non-zombie)!
+  const hMission = createHost({
+    extraScripts: [
+      `registerSkill("opt_a_toggle_shield", function* (ctx) {
+         // Simulate 1 tick inside opt_a_toggle_shield ending in vehicle_trapped_zero_motion!
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.8, buttons: [], stage: "driving", tag: "pos:ego_stuck_rev" };
+         return { ok: true, reason: "vehicle_trapped_zero_motion", elapsed: 12.0, s1: ctx.obs.s1, causalVehicleLatched: true, revCount: 3, sustainedDriveSec: 0 };
+       });`,
+    ],
+  });
+  vm.runInContext("var __stepCount = 100;", hMission.sandbox);
+  hMission.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__ = 5.5;
+  hMission.sandbox.__INVEH_POLICE_FLASH_VETO_SEC__ = 5.5;
+  hMission.sandbox.__INVEH_POLICE_LAST_STEP__ = 100;
+  hMission.sandbox.__INVEH_POLICE_LAST_TSEC__ = -1;
+  hMission.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: false,
+    maxDriveSlices: 2,
+    driveSliceSec: 12.0,
+    drive: { durationSec: 12.0 },
+  });
+  let missionBailsUnderBlue = 0;
+  for (let i = 0; i < 6; i++) {
+    vm.runInContext(`__stepCount = ${101 + i}; __ctx.stepCount = undefined;`, hMission.sandbox);
+    const r = hMission.tick(makeObs({
+      dt: 0.02, s1: "on_foot", engineRunning: false, waterFrac: 0.0, minimapGpsConf: 0.96,
+      egoSpeed: 0.0, motion: 0.1, flowMagMean: 0.002,
+      audio: { active: true, siren: 0.19 },
+      minimapGeo: { waterAhead: 0.04, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.97 },
+    }));
+    if (r.done) break;
+    if (String(r.action.tag || "").startsWith("pos:abandon_stubborn_car")) missionBailsUnderBlue++;
+  }
+  assert.equal(missionBailsUnderBlue, 0, `steal_and_sell_car MUST emit 0 abandon_stubborn_car ticks on c15@720 while blue latch is active, got ${missionBailsUnderBlue}`);
+
+  // Now verify non-zombie live-Swift `__stepCount` (+450 jump = +9.0s) decays latch to 0 and allows normal 0★ bailout!
+  const hClean = createHost({
+    extraScripts: [
+      `registerSkill("opt_a_toggle_shield", function* (ctx) {
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.8, buttons: [], stage: "driving", tag: "pos:ego_stuck_rev" };
+         return { ok: true, reason: "vehicle_trapped_zero_motion", elapsed: 12.0, s1: ctx.obs.s1, causalVehicleLatched: true, revCount: 3, sustainedDriveSec: 0 };
+       });`,
+    ],
+  });
+  vm.runInContext("var __stepCount = 100;", hClean.sandbox);
+  hClean.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__ = 5.5;
+  hClean.sandbox.__INVEH_POLICE_FLASH_VETO_SEC__ = 5.5;
+  hClean.sandbox.__INVEH_POLICE_LAST_STEP__ = 100;
+  hClean.sandbox.__INVEH_POLICE_LAST_TSEC__ = -1;
+  hClean.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: false,
+    maxDriveSlices: 2,
+    driveSliceSec: 12.0,
+    drive: { durationSec: 12.0 },
+  });
+  let cleanBailTriggered = false;
+  for (let i = 0; i < 8; i++) {
+    vm.runInContext(`__stepCount = ${550 + i}; __ctx.stepCount = undefined;`, hClean.sandbox);
+    const r = hClean.tick(makeObs({
+      dt: 0.02, s1: "in_vehicle", engineRunning: true, waterFrac: 0.0, minimapGpsConf: 0.90,
+      egoSpeed: 0.0, motion: 0.1, flowMagMean: 0.002,
+      audio: { active: true, siren: 0.0 },
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.8, landBearing: 0.0, landConf: 0.95 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:abandon_stubborn_car_tri") {
+      cleanBailTriggered = true;
+      break;
+    }
+  }
+  assert.equal(Number(hClean.sandbox.__INVEH_POLICE_BLUE_FLASH_SEC__), 0, "+450 live-Swift __stepCount jump MUST decay blue latch to 0 in steal_and_sell_car!");
+  assert.equal(cleanBailTriggered, true, "after +450 step jump cleanly decays latch on 0★ trapped car, normal abandon_stubborn_car_tri MUST still work (non-zombie)!");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

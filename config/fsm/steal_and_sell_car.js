@@ -2850,6 +2850,60 @@
       if (mgPb && mgPb.landConf !== undefined && mgPb.landConf !== null && Number(mgPb.landConf) === 0 && (hasCredibleVehicleGps(obsM) || obsM.s1 === "in_vehicle")) {
         return true;
       }
+      // v198 P1 (E229 c14..c15@712 pillar camera-clip `s1="on_foot"` + `w=[1,1,1]` -> `abandon_stubborn_car_tri` BUSTED!):
+      // Hard-veto `abandon_stubborn_car_tri`/`exit`/`walk` on live `w111` solid royal-blue 1★ minimap flash (even during
+      // pillar camera-clip `s1="on_foot"` flickers!) AND on non-zombie step-decayed `__INVEH_POLICE_BLUE_FLASH_SEC__` /
+      // `__INVEH_POLICE_FLASH_VETO_SEC__` latches from `opt_a_toggle_shield`!
+      const stepM = (ctxM && ctxM.stepCount !== undefined && ctxM.stepCount !== null && Number.isFinite(Number(ctxM.stepCount)))
+        ? Number(ctxM.stepCount)
+        : ((typeof __stepCount === "number" && Number.isFinite(__stepCount)) ? __stepCount : NaN);
+      const tSecM = (obsM.tSec !== undefined && obsM.tSec !== null && Number.isFinite(Number(obsM.tSec))) ? Number(obsM.tSec) : NaN;
+      const solidBlueMissionNow = Boolean(
+        obsM.s1 !== "in_water" &&
+        obsM.s1 !== "loading" &&
+        obsM.s1 !== "cutscene" &&
+        obsM.s1 !== "menu" &&
+        obsM.s1 !== "map" &&
+        mgPb &&
+        (Number(mgPb.waterAhead) || 0) >= 0.90 &&
+        (Number(mgPb.waterLeft) || 0) >= 0.90 &&
+        (Number(mgPb.waterRight) || 0) >= 0.90 &&
+        (Number(obsM.waterFrac) || 0) < 0.08
+      );
+      if (solidBlueMissionNow) {
+        globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 6.0;
+        globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
+        globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
+        if (Number.isFinite(stepM)) globalThis.__INVEH_POLICE_LAST_STEP__ = stepM;
+        if (Number.isFinite(tSecM)) globalThis.__INVEH_POLICE_LAST_TSEC__ = tSecM;
+        return true;
+      }
+      // Decay cross-slice latches by stepDelta*dt / tSec (live-Swift `__stepCount` parity!) before reading them
+      const curBlueM = Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0;
+      const curFlashM = Number(globalThis.__INVEH_POLICE_FLASH_VETO_SEC__) || 0;
+      if (curBlueM > 0 || curFlashM > 0) {
+        const dtM = stepDt(obsM);
+        const lastStepM = Number.isFinite(Number(globalThis.__INVEH_POLICE_LAST_STEP__)) ? Number(globalThis.__INVEH_POLICE_LAST_STEP__) : -1;
+        const lastTSecM = Number.isFinite(Number(globalThis.__INVEH_POLICE_LAST_TSEC__)) ? Number(globalThis.__INVEH_POLICE_LAST_TSEC__) : -1;
+        let decM = 0;
+        if (Number.isFinite(stepM) && stepM !== lastStepM) {
+          decM = (lastStepM >= 0 && stepM > lastStepM) ? Math.min(stepM - lastStepM, 10000) * dtM : dtM;
+          globalThis.__INVEH_POLICE_LAST_STEP__ = stepM;
+        }
+        if (Number.isFinite(tSecM)) {
+          if (lastTSecM >= 0 && tSecM > lastTSecM) {
+            decM = Math.max(decM, Math.min(tSecM - lastTSecM, 60.0));
+          }
+          globalThis.__INVEH_POLICE_LAST_TSEC__ = tSecM;
+        }
+        if (decM > 0) {
+          globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = Math.max(0, curBlueM - decM);
+          globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = Math.max(0, curFlashM - decM);
+        }
+        if ((Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0 || (Number(globalThis.__INVEH_POLICE_FLASH_VETO_SEC__) || 0) > 0) {
+          return true;
+        }
+      }
       const ocrPb = Array.isArray(obsM.v3LiveOCRSample) ? obsM.v3LiveOCRSample.join(" ") : "";
       if (/犯罪行為遭通報|通緝|警方/.test(ocrPb)) return true;
       return false;

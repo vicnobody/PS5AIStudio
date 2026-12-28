@@ -1088,10 +1088,11 @@
       if (!isWantedNow(obs, ctx) && !isKnockedDownEvNow && !liveOnFootPoliceEvNow && !liveInVehBlueFlashEvNow) {
         clearSec += dt;
         if (clearSec >= p.clearHoldSec) {
-          // v195b + v197 (#1671/#1679): Explicitly clear on-foot & in-vehicle police flash latches when pursuit genuinely clears!
+          // v195b + v197 + v198 (#1671/#1679/#1687): Explicitly clear on-foot & in-vehicle police flash latches when pursuit genuinely clears!
           globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
           globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
           globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
+          globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
           return {
             ok: true,
             reason: "wanted_cleared",
@@ -2714,6 +2715,7 @@
       globalThis.__ONFOOT_WANTED_FLASH_SEC__ = 0;
       globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
       globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
+      globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
     }
     return {
       ok: true,

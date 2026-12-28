@@ -482,6 +482,7 @@
     let hotwireRingConfirmStreak = 0;
     let treeCanopyPinSec = 0;
     let physicalZeroDispPinSec = 0;
+    let grassHedgeWheelspinSec = 0;
     let falseInVehImpostorSec = 0;
     let recentHotwireGraceSec = Number(c.recentHotwireGraceSec) || 0;
     let gpsOnFootStreak = 0;
@@ -541,6 +542,7 @@
       globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
       globalThis.__INVEH_POLICE_LAST_STEP__ = -1;
       globalThis.__INVEH_POLICE_LAST_TSEC__ = -1;
+      globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
     }
     const hcOpt = globalThis.__FSM_HIGH_CENTERED_STATE__;
     const canopyOpt = globalThis.__FSM_CANOPY_STUCK_STATE__;
@@ -584,14 +586,16 @@
         sinceWantedSec <= 4.0 ||
         (S_pol && typeof S_pol.isWantedNow === "function" && S_pol.isWantedNow(obsCur, ctx))
       );
-      if (s1Cur === "loading" || s1Cur === "cutscene" || s1Cur === "menu" || s1Cur === "map" || s1Cur === "on_foot") {
+      if (s1Cur === "loading" || s1Cur === "cutscene" || s1Cur === "menu" || s1Cur === "map") {
         globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
         globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
+        globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
         if (Number.isFinite(stepP)) globalThis.__INVEH_POLICE_LAST_STEP__ = stepP;
         if (Number.isFinite(tSecP)) globalThis.__INVEH_POLICE_LAST_TSEC__ = tSecP;
         return { solidBlueNow: false, siren: sirenCur, crimeOcr: crimeCur, wantedMapGuard: wantedMapGuard };
       }
       const isNewStep = !Number.isFinite(stepP) || stepP !== lastStep;
+      let decayAppliedP = 0;
       if (isNewStep) {
         let decayP = dtCur;
         if (Number.isFinite(stepP)) {
@@ -606,16 +610,43 @@
           }
           globalThis.__INVEH_POLICE_LAST_TSEC__ = tSecP;
         }
+        decayAppliedP = decayP;
         const prevV = Number(globalThis.__INVEH_POLICE_FLASH_VETO_SEC__) || 0;
         const prevB = Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0;
         globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = Math.max(0, prevV - decayP);
         globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = Math.max(0, prevB - decayP);
       }
+      // v198 P1 (E229 c14..c15@712 pillar camera-clip `s1="on_foot"` flicker while `w=[1,1,1]` is live!):
+      // NEVER clear police-flash latches on frame 1 of `s1="on_foot"` — refuse to clear while `solidBlueNow` (`w111`)
+      // is active (refreshing both latches!), and debounce genuine non-blue `on_foot` (`minimapGpsConf < 0.45`)
+      // clearing by `>= 2.0s` continuous on-foot!
       if (solidBlueNow) {
+        globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
         globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 6.0;
         globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
-      } else if (wantedBase || wantedMapGuard || sirenCur >= 0.35 || crimeCur) {
-        globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
+      } else if (s1Cur === "on_foot") {
+        if ((Number(obsCur.minimapGpsConf) || 0) < 0.45) {
+          if (isNewStep) {
+            const nextOnFootClr = (Number(globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__) || 0) + decayAppliedP;
+            globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = nextOnFootClr;
+            if ((nextOnFootClr + 1e-6) >= 2.0) {
+              globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
+              globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
+            }
+          }
+        } else {
+          // Pillar camera-clip `s1="on_foot"` with active GPS: hold existing latch without prematurely wiping it,
+          // and refresh ONLY on real wanted/crime (never on a 0★ distant siren blip like E225 c10@2500!).
+          globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
+          if (wantedBase || wantedMapGuard || crimeCur) {
+            globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
+          }
+        }
+      } else {
+        globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
+        if (wantedBase || wantedMapGuard || sirenCur >= 0.35 || crimeCur) {
+          globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 6.0;
+        }
       }
       return { solidBlueNow: solidBlueNow, siren: sirenCur, crimeOcr: crimeCur, wantedMapGuard: wantedMapGuard };
     }
@@ -3246,6 +3277,15 @@
             } else {
               flippedRollPostCheckSec = Math.max(0, flippedRollPostCheckSec - dt);
               if (flippedRollPostCheckSec <= 0) {
+                // v198 P1: Never step out via `abandon_stubborn_car_tri` during an active `w111` solid-blue police chase!
+                const flipPolSync = syncInVehPoliceFlashLatches(ctx.obs, dt, false);
+                if (flipPolSync.solidBlueNow || (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0) {
+                  flippedRollPostCheckSec = 0;
+                  flippedRollCycleCount = 0;
+                  deadStoppedLockpickCount = 0;
+                  globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+                  continue;
+                }
                 // Still dead-stopped after full ±1.0 roll-rock -> exit cleanly via K6 `door_prompt_triangle`!
                 let flpTri = 0;
                 while (flpTri < 0.35 && elapsed < durationSec) {
@@ -4355,6 +4395,47 @@
           physicalZeroDispPinSec = 0;
         }
         const physicalZeroDispPinTriggered = Boolean(physicalZeroDispPinBase && (physicalZeroDispPinSec + 1e-6) >= 2.5);
+        // v198 P0 (E229 c08..c09 `3 FULL MINUTES` grass/hedge wheelspin stuck at `0.27 mi` 3m from open parking lot!):
+        // Spinning tires in grass against a tall green hedge hallucinate `egoSpeed=0.16..0.26` & `mm=1.4..7.2` while
+        // `flowMagMean < 0.010 && roadFrac < 0.08 && maxRoad9 < 0.15` (0.08s max on SELL #5, 0.00s on SELL #6!).
+        // After >= 3.5s sustained off-road grass/hedge wheelspin, fire escalating 2.8s hard opposite-lock reverse
+        // (`|lx| >= 0.85`, short 0.35s straight phase) away from the hedge into the open parking lot!
+        const hasRfGrass = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+        const rfGrass = hasRfGrass ? Number(obs.roadFrac) : 1.0;
+        let maxR9Grass = 0.0;
+        if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9) {
+          for (let gri = 0; gri < 9; gri++) {
+            const grv = Number(obs.corridorRoad9[gri]) || 0.0;
+            if (grv > maxR9Grass) maxR9Grass = grv;
+          }
+        }
+        const grassHedgeWheelspinBase = Boolean(
+          inDrivingContext &&
+          egoStuckRecoveryOn &&
+          egoUnstuckCooldownSec <= 0 &&
+          !k3EngineOff &&
+          allowStuckReverseNow &&
+          !liveDestInH &&
+          !(obs.route && obs.route.destInMinimap === true) &&
+          sinceCloseBaySec > 25.0 &&
+          Number(act.r2) >= 0.15 &&
+          Number(act.l2) < 0.15 &&
+          egoInfo.hasEgoField &&
+          egoInfo.egoSpeed >= 0.08 &&
+          hasFlowTopNow &&
+          flowTopNow < 0.010 &&
+          hasRfGrass &&
+          rfGrass < 0.08 &&
+          maxR9Grass < 0.15
+        );
+        if (grassHedgeWheelspinBase) {
+          grassHedgeWheelspinSec += dt;
+        } else if ((hasFlowTopNow && flowTopNow >= 0.022) || (hasRfGrass && rfGrass >= 0.20) || !inDrivingContext) {
+          grassHedgeWheelspinSec = 0;
+        } else {
+          grassHedgeWheelspinSec = Math.max(0, grassHedgeWheelspinSec - dt * 1.5);
+        }
+        const grassHedgeWheelspinTriggered = Boolean(grassHedgeWheelspinBase && (grassHedgeWheelspinSec + 1e-6) >= 3.5);
         // Pit Stop 122 (#985 v115-pit122 Trigger 2 — Zero-OCR Passenger Seat Fast-Probe `pos:passenger_seat_switch_probe`):
         // When `!hasMovedSinceEntry` and pressing throttle/reverse (`r2 >= 0.20 || l2 >= 0.45`) with zero real car
         // displacement (`mmDiff < 1.2` or `flowMagMean < 0.015` immune to minimap flashes/blips like E122 c03!)
@@ -4402,9 +4483,9 @@
           continue;
         }
 
-        if (fastCrashTriggered || audioBurnoutTriggered || physicalZeroDispPinTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
-          if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered && !audioBurnoutTriggered && !physicalZeroDispPinTriggered) egoStuckTimer += dt;
-          if (fastCrashTriggered || audioBurnoutTriggered || physicalZeroDispPinTriggered || egoStuckTimer >= egoStuckSec) {
+        if (fastCrashTriggered || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
+          if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered && !audioBurnoutTriggered && !physicalZeroDispPinTriggered && !grassHedgeWheelspinTriggered) egoStuckTimer += dt;
+          if (fastCrashTriggered || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || egoStuckTimer >= egoStuckSec) {
             if (egoStuckRecoveryOn) {
               repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
               sinceLastStuckSec = 0;
@@ -4451,7 +4532,15 @@
               barricadeRevState.movedSec = 0;
               const inTightBayForBarricade1 = Boolean(liveDestInH && liveDestDistH <= 0.30);
               barricadeEscActive = false;
-              if (!guardrailActiveRevSteer && barricadeRevState.streak >= 2 && !inTightBayForBarricade1 && (repeatStuckStreak <= 1 || sinceDestInMinimapSec <= 12.0)) {
+              if (grassHedgeWheelspinTriggered) {
+                // v198 P0: Off-road grass/hedge wheelspin -> immediate 2.8s hard opposite-lock reverse away from hedge!
+                barricadeEscActive = true;
+                revDur = Math.max(revDur, 2.8);
+                const grassSign = (barricadeRevState.streak >= 2)
+                  ? ((Number(barricadeRevState.lastSign) || 1) >= 0 ? -1.0 : 1.0)
+                  : (revSteer >= 0 ? 1.0 : -1.0);
+                revSteer = clamp(grassSign * Math.max(Math.abs(revSteer), 0.85), -0.95, 0.95);
+              } else if (!guardrailActiveRevSteer && barricadeRevState.streak >= 2 && !inTightBayForBarricade1 && (repeatStuckStreak <= 1 || sinceDestInMinimapSec <= 12.0)) {
                 barricadeEscActive = true;
                 revDur = Math.max(revDur, 2.8);
                 const oppBarSign1 = (Number(barricadeRevState.lastSign) || 1) >= 0 ? -1.0 : 1.0;
@@ -4476,6 +4565,7 @@
               fastCrashStuckSec = 0;
               audioBurnoutStuckSec = 0;
               physicalZeroDispPinSec = 0;
+              grassHedgeWheelspinSec = 0;
               openRoadDeadStopSec = 0;
               wallWedgeTimer = 0;
               hoodBlockedPinSec = 0;
@@ -5723,13 +5813,14 @@
         (minimapGeoFlashing && (gpsActiveNow || obs.s1 === "in_vehicle")) ||
         crimeOcrBailOpt
       );
-      // v197 P1: Reset barricade reverse streak once genuine clean street rolling persists >= 2.0s!
+      // v197 P1 + v198 P0: Reset barricade reverse streak once genuine clean street rolling persists >= 2.0s
+      // (requiring flow >= 0.012 when flow is present so grass/hedge tire-spin `egoSpeed=0.22, flow=0.004` NEVER resets streak!)
       if (
         inDrivingContext &&
         !isActiveReverseNow &&
         (
           openRoadRollingProven ||
-          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.14 && (!hasMmDiffWedged || mmDiffWedged >= 4.0)) ||
+          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.14 && (!hasMmDiffWedged || mmDiffWedged >= 4.0) && (!hasFlowWedged || flowMagWedged >= 0.012)) ||
           (hasMmDiffWedged && mmDiffWedged >= 6.0 && (!hasFlowWedged || flowMagWedged >= 0.022))
         )
       ) {
