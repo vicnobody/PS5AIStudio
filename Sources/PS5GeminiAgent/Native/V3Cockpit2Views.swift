@@ -588,45 +588,95 @@ struct V3CompactScoreboardV2Card: View {
     }
 }
 
-// MARK: - Live R2 / L2 / LX Control Waveform Oscilloscope Card (Zero-Bloat 10Hz Ring Buffer, Live Model-Read)
+// MARK: - Live DualSense + Audio FFT Telemetry Poller (Zero-Bloat 12.5Hz, Weak Model-Read)
 
 @MainActor
 final class V3ControlWaveformBuffer: ObservableObject {
-    struct Sample {
-        let r2: Double
-        let l2: Double
-        let lx: Double // [-1, +1]
+    struct LiveTelemetry: Equatable {
+        let lx: Double       // [-1, +1]
+        let ly: Double       // [-1, +1]
+        let rx: Double       // [-1, +1]
+        let ry: Double       // [-1, +1]
+        let r2: Double       // [0, 1]
+        let l2: Double       // [0, 1]
+        let rawR2: Double    // [0, 1] neural pre-taper R2
+        let activeKeys: Set<String>
+        let isHumanTakeover: Bool
+        let audio: V3AudioSnapshot
+
+        static let zero = LiveTelemetry(
+            lx: 0, ly: 0, rx: 0, ry: 0,
+            r2: 0, l2: 0, rawR2: 0,
+            activeKeys: [],
+            isHumanTakeover: false,
+            audio: .empty
+        )
     }
 
-    @Published private(set) var samples: [Sample] = []
+    @Published private(set) var live: LiveTelemetry = .zero
     private var timer: Timer?
-    private static let maxSamples = 80
 
     func start(model: NativePS5StudioModel) {
         stop()
-        let t = Timer(timeInterval: 0.10, repeats: true) { [weak self, weak model] _ in
+        sampleOnce(model: model)
+        let t = Timer(timeInterval: 0.08, repeats: true) { [weak self, weak model] _ in
             Task { @MainActor [weak self, weak model] in
                 guard let self, let model else { return }
-                let curOut = model.v3Output
-                let curTakeover = model.isHumanTakingOver || curOut.humanTakeover
-                let curR2 = max(0.0, min(1.0, max(Double(curOut.r2) / 255.0, Double(model.lastAppliedR2) / 255.0)))
-                let curL2 = max(0.0, min(1.0, max(Double(curOut.l2) / 255.0, Double(model.lastAppliedL2) / 255.0)))
-                let curLX: Double
-                if curTakeover {
-                    curLX = max(-1.0, min(1.0, model.leftStickX))
-                } else {
-                    let applied = Double(model.lastAppliedLX) / 32767.0
-                    let raw = Double(curOut.lx) / 32767.0
-                    curLX = max(-1.0, min(1.0, abs(applied) > 0.01 ? applied : raw))
-                }
-                self.samples.append(Sample(r2: curR2, l2: curL2, lx: curLX))
-                if self.samples.count > Self.maxSamples {
-                    self.samples.removeFirst(self.samples.count - Self.maxSamples)
-                }
+                self.sampleOnce(model: model)
             }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
+    }
+
+    private func sampleOnce(model: NativePS5StudioModel) {
+        let curOut = model.v3Output
+        let curTakeover = model.isHumanTakingOver || curOut.humanTakeover
+        let useAI = curOut.valid && !curTakeover
+
+        let clampStick: (Double) -> Double = { v in
+            v.isFinite ? max(-1.0, min(1.0, v)) : 0.0
+        }
+        let clamp01: (Double) -> Double = { v in
+            v.isFinite ? max(0.0, min(1.0, v)) : 0.0
+        }
+
+        let appliedLX = Double(model.lastAppliedLX) / 32767.0
+        let appliedLY = Double(model.lastAppliedLY) / 32767.0
+        let curLX: Double = curTakeover
+            ? clampStick(model.leftStickX)
+            : clampStick(abs(appliedLX) > 0.01 ? appliedLX : (abs(model.leftStickX) > 0.01 ? model.leftStickX : Double(curOut.lx) / 32767.0))
+        let curLY: Double = curTakeover
+            ? clampStick(model.leftStickY)
+            : clampStick(abs(appliedLY) > 0.01 ? appliedLY : (abs(model.leftStickY) > 0.01 ? model.leftStickY : Double(curOut.ly) / 32767.0))
+
+        let curRX: Double = curTakeover
+            ? clampStick(model.rightStickX)
+            : clampStick(abs(model.rightStickX) > 0.01 ? model.rightStickX : Double(curOut.rx) / 32767.0)
+        let curRY: Double = curTakeover
+            ? clampStick(model.rightStickY)
+            : clampStick(abs(model.rightStickY) > 0.01 ? model.rightStickY : Double(curOut.ry) / 32767.0)
+
+        let curR2 = clamp01(max(Double(model.lastAppliedR2) / 255.0, useAI ? Double(curOut.r2) / 255.0 : 0.0))
+        let curL2 = clamp01(max(Double(model.lastAppliedL2) / 255.0, useAI ? Double(curOut.l2) / 255.0 : 0.0))
+        let curRawR2 = useAI ? clamp01(curOut.s0.rawR2) : 0.0
+
+        var keys = model.activeKeys
+        if useAI {
+            keys.formUnion(curOut.activeKeys)
+        }
+        let audioNow = model.audioEventAnalyzer.currentSnapshot()
+        let next = LiveTelemetry(
+            lx: curLX, ly: curLY,
+            rx: curRX, ry: curRY,
+            r2: curR2, l2: curL2, rawR2: curRawR2,
+            activeKeys: keys,
+            isHumanTakeover: curTakeover,
+            audio: audioNow
+        )
+        if next != live {
+            live = next
+        }
     }
 
     func stop() {
@@ -639,180 +689,592 @@ final class V3ControlWaveformBuffer: ObservableObject {
     }
 }
 
-struct V3ControlWaveformCard: View {
-    @ObservedObject var model: NativePS5StudioModel
+// MARK: - Crisp DualSense Live Telemetry Pad (`[L2] [D-Pad] [圓心雙色 L/R 搖桿靶] [△○✕□] [R2]`)
+
+struct V3DualSenseTelemetryPadCard: View {
+    let live: V3ControlWaveformBuffer.LiveTelemetry
     let out: V3PipelineOutput
-    let isHumanTakeover: Bool
+    let activeEngine: String
 
-    @StateObject private var buffer = V3ControlWaveformBuffer()
-    private static let maxSamples = 80
+    private static let cyanL = Color(red: 0.22, green: 0.74, blue: 0.97)    // #38BDF8 Left Stick
+    private static let orangeR = Color(red: 0.98, green: 0.57, blue: 0.24)  // #FB923C Right Stick
+    private static let roseL2 = Color(red: 0.96, green: 0.25, blue: 0.37)   // #F43F5E L2 Trigger
+    private static let emeraldR2 = Color(red: 0.13, green: 0.77, blue: 0.37) // #22C55E R2 Trigger
 
-    private var liveR2: Double {
-        max(0.0, min(1.0, max(Double(out.r2) / 255.0, Double(model.lastAppliedR2) / 255.0)))
-    }
-
-    private var liveL2: Double {
-        max(0.0, min(1.0, max(Double(out.l2) / 255.0, Double(model.lastAppliedL2) / 255.0)))
-    }
-
-    private var liveLX: Double {
-        if isHumanTakeover {
-            return max(-1.0, min(1.0, model.leftStickX))
+    private func isPressed(_ names: [String]) -> Bool {
+        for n in names {
+            if live.activeKeys.contains(n) { return true }
         }
-        let applied = Double(model.lastAppliedLX) / 32767.0
-        let raw = Double(out.lx) / 32767.0
-        return max(-1.0, min(1.0, abs(applied) > 0.01 ? applied : raw))
+        return false
     }
 
     var body: some View {
-        let r2Now = liveR2
-        let l2Now = liveL2
-        let lxNow = liveLX
         let speedInfo = V3MeaningInterpreter.calibratedSpeedInfo(
             s1State: out.s1.state,
             motionEma: out.s1.motionEma,
             egoSpeed: out.s0.egoSpeed,
             flowMagMean: out.s0.flowMagMean,
-            finalR2: r2Now,
-            finalL2: l2Now
+            finalR2: live.r2,
+            finalL2: live.l2
         )
+        let sourceLabel: String = live.isHumanTakeover
+            ? "🎮 手把接管"
+            : (!out.fsmOverride.isEmpty ? "⚡ SF" : "🧠 \(activeEngine.uppercased())")
+        let sourceTint: Color = live.isHumanTakeover
+            ? .green
+            : (!out.fsmOverride.isEmpty ? .orange : .cyan)
 
         VStack(alignment: .leading, spacing: 5) {
+            // Header
             HStack(spacing: 5) {
-                Text("🎛️ 即時控制波形 (R2 / L2 / LX)")
+                Text("🎮 DualSense 即時遙測")
                     .font(.system(size: 10.2, weight: .bold))
                     .foregroundColor(.cyan)
                     .lineLimit(1)
+                Text(sourceLabel)
+                    .font(.system(size: 7.8, weight: .black, design: .monospaced))
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(sourceTint.opacity(0.22))
+                    .foregroundColor(sourceTint)
+                    .cornerRadius(3.5)
                 Spacer(minLength: 2)
                 Text(speedInfo.shortBadgeZh)
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 8.3, weight: .bold, design: .monospaced))
                     .foregroundColor(speedInfo.color)
                     .lineLimit(1)
             }
 
-            HStack(spacing: 5) {
-                controlReadout("R2 油門", String(format: "%3.0f%%", r2Now * 100.0), tint: .green)
-                controlReadout("L2 煞/倒", String(format: "%3.0f%%", l2Now * 100.0), tint: .red)
-                controlReadout("LX 轉向", String(format: "%+.2f", lxNow), tint: .cyan)
+            // Main 5-Zone Telemetry Pad: [L2] [D-Pad] [Concentric L/R Target] [△○✕□] [R2]
+            HStack(alignment: .center, spacing: 8) {
+                triggerBar(
+                    label: "L2",
+                    value: live.l2,
+                    taperRef: nil,
+                    tint: Self.roseL2
+                )
+
+                dpadCross
+
+                concentricStickTarget
+
+                faceButtonCross
+
+                triggerBar(
+                    label: "R2",
+                    value: live.r2,
+                    taperRef: (live.rawR2 > live.r2 + 0.08) ? live.rawR2 : nil,
+                    tint: Self.emeraldR2
+                )
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Canvas { ctx, size in
-                let w = size.width
-                let h = size.height
-                guard w > 8, h > 8 else { return }
-
-                let midY = h * 0.5
-                var midPath = Path()
-                midPath.move(to: CGPoint(x: 0, y: midY))
-                midPath.addLine(to: CGPoint(x: w, y: midY))
-                ctx.stroke(midPath, with: .color(.white.opacity(0.14)), style: StrokeStyle(lineWidth: 0.8, dash: [4, 4]))
-
-                let pts = buffer.samples.isEmpty
-                    ? [V3ControlWaveformBuffer.Sample(r2: r2Now, l2: l2Now, lx: lxNow)]
-                    : buffer.samples
-                let n = pts.count
-                let stepX = w / CGFloat(max(1, Self.maxSamples - 1))
-                let xOff = w - CGFloat(max(0, n - 1)) * stepX
-
-                func buildPath(_ valueAt: (V3ControlWaveformBuffer.Sample) -> Double) -> Path {
-                    var p = Path()
-                    for (idx, s) in pts.enumerated() {
-                        let x = xOff + CGFloat(idx) * stepX
-                        let yNorm = max(0.0, min(1.0, valueAt(s)))
-                        let y = h - CGFloat(yNorm) * (h - 6.0) - 3.0
-                        if idx == 0 { p.move(to: CGPoint(x: x, y: y)) }
-                        else { p.addLine(to: CGPoint(x: x, y: y)) }
-                    }
-                    return p
+            // Bottom Aux Shoulder / Utility Pills (`L1 / R1 / L3 / R3 / OPT / PAD`)
+            HStack(spacing: 4) {
+                auxPill("L1", active: isPressed(["l1"]))
+                auxPill("R1", active: isPressed(["r1"]))
+                auxPill("L3", active: isPressed(["l3", "focus"]))
+                auxPill("R3", active: isPressed(["r3", "focus"]))
+                auxPill("OPT", active: isPressed(["options"]))
+                auxPill("PAD", active: isPressed(["touchpad"]))
+                Spacer(minLength: 2)
+                if live.rawR2 > live.r2 + 0.08 {
+                    Text(String(format: "⚡限速 %.0f→%.0f%%", live.rawR2 * 100.0, live.r2 * 100.0))
+                        .font(.system(size: 7.8, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(.orange)
+                        .lineLimit(1)
                 }
-
-                let r2Line = buildPath { $0.r2 }
-                var r2Fill = r2Line
-                if n >= 1 {
-                    let lastX = xOff + CGFloat(n - 1) * stepX
-                    r2Fill.addLine(to: CGPoint(x: lastX, y: h))
-                    r2Fill.addLine(to: CGPoint(x: xOff, y: h))
-                    r2Fill.closeSubpath()
-                    ctx.fill(r2Fill, with: .color(.green.opacity(0.16)))
-                }
-                ctx.stroke(r2Line, with: .color(.green.opacity(0.92)), lineWidth: 1.6)
-
-                let l2Line = buildPath { $0.l2 }
-                var l2Fill = l2Line
-                if n >= 1 {
-                    let lastX = xOff + CGFloat(n - 1) * stepX
-                    l2Fill.addLine(to: CGPoint(x: lastX, y: h))
-                    l2Fill.addLine(to: CGPoint(x: xOff, y: h))
-                    l2Fill.closeSubpath()
-                    ctx.fill(l2Fill, with: .color(.red.opacity(0.18)))
-                }
-                ctx.stroke(l2Line, with: .color(.red.opacity(0.92)), lineWidth: 1.5)
-
-                let lxLine = buildPath { 0.5 + $0.lx * 0.46 }
-                ctx.stroke(lxLine, with: .color(.cyan.opacity(0.96)), lineWidth: 1.7)
-            }
-            .frame(maxWidth: .infinity, minHeight: 50, maxHeight: .infinity)
-            .background(Color(red: 0.032, green: 0.044, blue: 0.072))
-            .cornerRadius(6)
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.10), lineWidth: 0.7))
-
-            HStack(spacing: 6) {
-                miniBar("actConf", out.s0.actConf, tint: out.s0.actConf >= 0.48 ? .mint : .orange)
-                miniBar("oodConf", out.s0.oodConf, tint: out.s0.oodConf >= 0.35 ? .cyan : .red)
-                miniBar("stuck", out.s0.stuckProb, tint: out.s0.stuckProb >= 0.50 ? .red : .green)
             }
         }
         .padding(8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(red: 0.062, green: 0.084, blue: 0.132))
         .cornerRadius(9)
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.cyan.opacity(0.24), lineWidth: 0.9))
-        .onAppear { buffer.start(model: model) }
-        .onDisappear { buffer.stop() }
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.cyan.opacity(0.28), lineWidth: 0.9))
     }
 
-    private func controlReadout(_ label: String, _ val: String, tint: Color) -> some View {
-        HStack(spacing: 4) {
+    private func triggerBar(label: String, value: Double, taperRef: Double?, tint: Color) -> some View {
+        let clamped = max(0.0, min(1.0, value))
+        return VStack(spacing: 3) {
             Text(label)
-                .font(.system(size: 8.0, weight: .semibold))
-                .foregroundColor(.secondary)
-            Spacer(minLength: 1)
-            Text(val)
-                .font(.system(size: 9.8, weight: .heavy, design: .monospaced))
+                .font(.system(size: 8.8, weight: .heavy, design: .monospaced))
+                .foregroundColor(clamped > 0.04 ? tint : .secondary)
+
+            GeometryReader { g in
+                let h = max(12, g.size.height)
+                let fillH = CGFloat(clamped) * h
+                ZStack(alignment: .bottom) {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color(red: 0.032, green: 0.044, blue: 0.072))
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(
+                            LinearGradient(
+                                colors: [tint.opacity(0.65), tint],
+                                startPoint: .bottom,
+                                endPoint: .top
+                            )
+                        )
+                        .frame(height: clamped > 0.01 ? max(3, fillH) : 0)
+                        .shadow(color: clamped > 0.15 ? tint.opacity(0.55) : .clear, radius: 4)
+
+                    if let ref = taperRef {
+                        let refY = h * CGFloat(1.0 - max(0.0, min(1.0, ref)))
+                        Rectangle()
+                            .fill(Color.orange)
+                            .frame(height: 2)
+                            .offset(y: -(h - refY - 1))
+                    }
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(clamped > 0.04 ? tint.opacity(0.65) : Color.white.opacity(0.14), lineWidth: 0.9)
+                )
+            }
+            .frame(width: 24)
+            .frame(minHeight: 62, maxHeight: 92)
+
+            Text(String(format: "%.0f%%", clamped * 100.0))
+                .font(.system(size: 8.2, weight: .bold, design: .monospaced))
                 .monospacedDigit()
-                .foregroundColor(tint)
+                .foregroundColor(clamped > 0.04 ? tint : .secondary)
+                .frame(width: 30)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .frame(maxWidth: .infinity)
-        .background(Color(red: 0.036, green: 0.048, blue: 0.076))
-        .cornerRadius(5)
-        .overlay(RoundedRectangle(cornerRadius: 5).stroke(tint.opacity(0.22), lineWidth: 0.7))
     }
 
-    private func miniBar(_ label: String, _ val: Double, tint: Color) -> some View {
-        let clamped = max(0.0, min(1.0, val.isFinite ? val : 0.0))
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 2) {
-                Text(label)
-                    .font(.system(size: 7.6, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.secondary)
-                Spacer(minLength: 1)
-                Text(String(format: "%.0f%%", clamped * 100.0))
-                    .font(.system(size: 7.8, weight: .bold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundColor(tint)
+    private var dpadCross: some View {
+        VStack(spacing: 3) {
+            dpadKey("▲", active: isPressed(["dpad_up", "move_forward"]))
+            HStack(spacing: 3) {
+                dpadKey("◀", active: isPressed(["dpad_left", "move_left"]))
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(Color.white.opacity(0.06))
+                    .frame(width: 14, height: 14)
+                dpadKey("▶", active: isPressed(["dpad_right", "move_right"]))
             }
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1.5).fill(Color.white.opacity(0.08))
-                    RoundedRectangle(cornerRadius: 1.5).fill(tint.opacity(0.88))
-                        .frame(width: clamped > 0.005 ? max(2, g.size.width * CGFloat(clamped)) : 0)
+            dpadKey("▼", active: isPressed(["dpad_down", "move_back"]))
+        }
+    }
+
+    private func dpadKey(_ symbol: String, active: Bool) -> some View {
+        Text(symbol)
+            .font(.system(size: 9.5, weight: .black))
+            .frame(width: 22, height: 21)
+            .background(active ? Self.cyanL : Color(red: 0.036, green: 0.048, blue: 0.076))
+            .foregroundColor(active ? .black : .white.opacity(0.52))
+            .cornerRadius(4.5)
+            .overlay(
+                RoundedRectangle(cornerRadius: 4.5)
+                    .stroke(active ? Self.cyanL : Color.white.opacity(0.14), lineWidth: active ? 1.2 : 0.8)
+            )
+            .shadow(color: active ? Self.cyanL.opacity(0.80) : .clear, radius: 5)
+    }
+
+    private var concentricStickTarget: some View {
+        VStack(spacing: 3) {
+            Canvas { ctx, size in
+                let side = min(size.width, size.height)
+                let cx = size.width * 0.5
+                let cy = size.height * 0.5
+                let rad = max(14, side * 0.45)
+
+                // Outer ring + 50% dashed ring
+                let outerRect = CGRect(x: cx - rad, y: cy - rad, width: rad * 2, height: rad * 2)
+                ctx.fill(Path(ellipseIn: outerRect), with: .color(Color(red: 0.030, green: 0.042, blue: 0.068)))
+                ctx.stroke(Path(ellipseIn: outerRect), with: .color(.white.opacity(0.24)), lineWidth: 1.1)
+
+                let midRad = rad * 0.5
+                let midRect = CGRect(x: cx - midRad, y: cy - midRad, width: midRad * 2, height: midRad * 2)
+                ctx.stroke(Path(ellipseIn: midRect), with: .color(.white.opacity(0.12)), style: StrokeStyle(lineWidth: 0.7, dash: [3, 3]))
+
+                // Crosshair X / Y axes
+                var axes = Path()
+                axes.move(to: CGPoint(x: cx - rad, y: cy))
+                axes.addLine(to: CGPoint(x: cx + rad, y: cy))
+                axes.move(to: CGPoint(x: cx, y: cy - rad))
+                axes.addLine(to: CGPoint(x: cx, y: cy + rad))
+                ctx.stroke(axes, with: .color(.white.opacity(0.15)), lineWidth: 0.8)
+
+                // Origin dot
+                ctx.fill(Path(ellipseIn: CGRect(x: cx - 2, y: cy - 2, width: 4, height: 4)), with: .color(.white.opacity(0.35)))
+
+                func drawStick(x: Double, y: Double, col: Color, dotR: CGFloat) {
+                    let mag = hypot(x, y)
+                    let scale = mag > 1.0 ? (1.0 / mag) : 1.0
+                    let px = cx + CGFloat(x * scale) * rad
+                    let py = cy + CGFloat(y * scale) * rad
+
+                    if mag > 0.03 {
+                        var vec = Path()
+                        vec.move(to: CGPoint(x: cx, y: cy))
+                        vec.addLine(to: CGPoint(x: px, y: py))
+                        ctx.stroke(vec, with: .color(col.opacity(0.92)), lineWidth: 2.0)
+                    }
+                    // Soft glow halo
+                    let haloR = dotR + 3.0
+                    ctx.fill(
+                        Path(ellipseIn: CGRect(x: px - haloR, y: py - haloR, width: haloR * 2, height: haloR * 2)),
+                        with: .color(col.opacity(mag > 0.03 ? 0.32 : 0.16))
+                    )
+                    // Solid stick dot
+                    let dotRect = CGRect(x: px - dotR, y: py - dotR, width: dotR * 2, height: dotR * 2)
+                    ctx.fill(Path(ellipseIn: dotRect), with: .color(col))
+                    ctx.stroke(Path(ellipseIn: dotRect), with: .color(.white.opacity(0.88)), lineWidth: 0.9)
+                }
+
+                // Plot Right Stick (Orange) first, then Left Stick (Cyan) on top
+                drawStick(x: live.rx, y: live.ry, col: Self.orangeR, dotR: 4.2)
+                drawStick(x: live.lx, y: live.ly, col: Self.cyanL, dotR: 4.8)
+            }
+            .frame(width: 74, height: 74)
+
+            // Crisp numeric coordinates right below target: L (x,y) & R (x,y)
+            VStack(spacing: 1) {
+                Text(String(format: "L (%+.2f,%+.2f)", live.lx, live.ly))
+                    .foregroundColor(Self.cyanL)
+                Text(String(format: "R (%+.2f,%+.2f)", live.rx, live.ry))
+                    .foregroundColor(Self.orangeR)
+            }
+            .font(.system(size: 8.0, weight: .bold, design: .monospaced))
+            .monospacedDigit()
+            .lineLimit(1)
+        }
+    }
+
+    private var faceButtonCross: some View {
+        VStack(spacing: 3) {
+            faceKey("△", color: Color(red: 0.13, green: 0.77, blue: 0.37), active: isPressed(["triangle"]))
+            HStack(spacing: 14) {
+                faceKey("□", color: Color(red: 0.93, green: 0.28, blue: 0.60), active: isPressed(["square"]))
+                faceKey("○", color: Color(red: 0.94, green: 0.27, blue: 0.27), active: isPressed(["circle"]))
+            }
+            faceKey("✕", color: Color(red: 0.23, green: 0.51, blue: 0.96), active: isPressed(["cross"]))
+        }
+    }
+
+    private func faceKey(_ symbol: String, color: Color, active: Bool) -> some View {
+        Text(symbol)
+            .font(.system(size: 11.0, weight: .heavy))
+            .frame(width: 23, height: 23)
+            .background(active ? color : Color(red: 0.036, green: 0.048, blue: 0.076))
+            .foregroundColor(active ? .white : color.opacity(0.85))
+            .clipShape(Circle())
+            .overlay(Circle().stroke(color.opacity(active ? 1.0 : 0.65), lineWidth: active ? 1.8 : 1.1))
+            .shadow(color: active ? color.opacity(0.88) : .clear, radius: 6)
+    }
+
+    private func auxPill(_ label: String, active: Bool) -> some View {
+        Text(label)
+            .font(.system(size: 7.6, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(active ? Color.cyan.opacity(0.32) : Color.white.opacity(0.05))
+            .foregroundColor(active ? .white : .secondary.opacity(0.72))
+            .cornerRadius(3.5)
+            .overlay(RoundedRectangle(cornerRadius: 3.5).stroke(active ? Color.cyan : Color.white.opacity(0.10), lineWidth: 0.7))
+    }
+}
+
+// MARK: - Rich Intermediate Pipeline Artifacts Strip (`🔬 中間產物：感知 × 神經 × 音訊 × 幾何`)
+
+struct V3IntermediateArtifactsStripView: View {
+    let previewRelay: V3PreviewLayerRelay
+    let out: V3PipelineOutput
+    let audio: V3AudioSnapshot
+    let activeCallStack: [String]
+    let activeEngine: String
+    let isHumanTakeover: Bool
+
+    private func top2States() -> [(name: String, prob: Double)] {
+        let probs = out.s1.stateProbs13
+        let names = V3S1Perception.gameStateNames13
+        guard probs.count == names.count else {
+            return [(out.s1.state.rawValue, 1.0)]
+        }
+        let pairs = zip(names, probs).map { (name: $0.0.replacingOccurrences(of: "is_", with: ""), prob: $0.1) }
+        return Array(pairs.sorted { $0.prob > $1.prob }.prefix(2))
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            depthAndMinimapModule
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            neuralV41Module
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            audioFFTModule
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            voxelAndFsmModule
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // Module 1: Live dav2 Depth Thumbnail + Minimap/Route/Water Geometry
+    private var depthAndMinimapModule: some View {
+        let route = out.s1.route
+        let geo = out.s1.minimapGeo
+        let bev = out.bev25cm
+        let depthTag = bev.modelDepthVersion.lowercased().contains("dav2") ? "DAV2" : "V31"
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text("🔬 深度 & 路線幾何")
+                    .font(.system(size: 9.3, weight: .bold))
+                    .foregroundColor(.cyan)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text(depthTag)
+                    .font(.system(size: 7.4, weight: .black, design: .monospaced))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 0.8)
+                    .background(Color.cyan.opacity(0.20))
+                    .foregroundColor(.cyan)
+                    .cornerRadius(3)
+            }
+
+            HStack(spacing: 6) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4.5)
+                        .fill(Color(red: 0.030, green: 0.042, blue: 0.068))
+                    V3LiveCALayerImageView(relay: previewRelay, channel: .depth, pixelated: false)
+                        .clipShape(RoundedRectangle(cornerRadius: 4.5))
+                }
+                .frame(width: 96)
+                .frame(maxHeight: .infinity)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4.5)
+                        .stroke(out.s1.depthClearanceCenter < 0.22 ? Color.red.opacity(0.8) : Color.cyan.opacity(0.28), lineWidth: 0.8)
+                )
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    kvRow("destB/D",
+                          route.destInMinimap
+                            ? String(format: "%+.2f · %.2f", route.destBearing, route.destDistNorm)
+                            : "無目標",
+                          tint: route.destInMinimap ? .mint : .secondary)
+                    kvRow("gps/mm",
+                          String(format: "%.0f%% · %.1f", out.s1.minimapGpsConf * 100.0, out.s1.minimapDiff),
+                          tint: out.s1.minimapGpsConf >= 0.35 ? .cyan : .white.opacity(0.78))
+                    kvRow("water/land",
+                          String(format: "%.0f%% · %+.2f", geo.waterAhead * 100.0, geo.landBearing),
+                          tint: geo.waterAhead >= 0.18 ? .blue : .white.opacity(0.78))
+                    kvRow("pitch",
+                          String(format: "%+.1f° · %+.2f", bev.pitchDeg, out.s1.minimapNavSteer),
+                          tint: .secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .padding(7)
+        .background(Color(red: 0.062, green: 0.084, blue: 0.132))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.22), lineWidth: 0.8))
+    }
+
+    // Module 2: Neural WorldModel V4.1 Intermediates
+    private var neuralV41Module: some View {
+        let top2 = top2States()
+        let s0 = out.s0
+        let srcLabel: String = isHumanTakeover ? "手把" : (!out.fsmOverride.isEmpty ? "SF 接管" : activeEngine.uppercased())
+        let srcTint: Color = isHumanTakeover ? .green : (!out.fsmOverride.isEmpty ? .orange : .purple)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text("🧠 V4.1 神經中間量")
+                    .font(.system(size: 9.3, weight: .bold))
+                    .foregroundColor(.purple)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text(srcLabel)
+                    .font(.system(size: 7.4, weight: .black, design: .monospaced))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 0.8)
+                    .background(srcTint.opacity(0.22))
+                    .foregroundColor(srcTint)
+                    .cornerRadius(3)
+            }
+
+            // S1 Top-1 / Top-2
+            HStack(spacing: 4) {
+                ForEach(Array(top2.enumerated()), id: \.offset) { idx, item in
+                    Text(String(format: "%@ %.0f%%", item.name, item.prob * 100.0))
+                        .font(.system(size: 7.8, weight: idx == 0 ? .black : .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1.5)
+                        .background(idx == 0 ? Color.blue.opacity(0.26) : Color.white.opacity(0.06))
+                        .foregroundColor(idx == 0 ? .cyan : .secondary)
+                        .cornerRadius(3.5)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+
+            // 2×3 Compact Metric Grid
+            HStack(spacing: 5) {
+                VStack(alignment: .leading, spacing: 2.5) {
+                    kvRow("ActConf", String(format: "%.0f%%", s0.actConf * 100.0), tint: s0.actConf >= 0.48 ? .mint : .orange)
+                    kvRow("Risk", String(format: "%.0f%%", s0.riskProbCal * 100.0), tint: s0.riskProbCal >= 0.45 ? .red : .green)
+                    kvRow("EgoSpd", String(format: "%.2f", s0.egoSpeed), tint: .cyan)
+                }
+                .frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 2.5) {
+                    kvRow("OOD", String(format: "%.0f%%", s0.oodConf * 100.0), tint: s0.oodConf >= 0.35 ? .cyan : .red)
+                    kvRow("Surprise", String(format: "%.2f", s0.wmSurprise), tint: s0.wmSurprise >= 0.85 ? .orange : .white.opacity(0.84))
+                    kvRow("YawRate", String(format: "%+.2f", s0.flowYawRate), tint: .white.opacity(0.84))
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(7)
+        .background(Color(red: 0.062, green: 0.084, blue: 0.132))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.purple.opacity(0.26), lineWidth: 0.8))
+    }
+
+    // Module 3: Live Audio FFT Intermediates (`Crash`, `Screech`, `RPM`, `Siren`)
+    private var audioFFTModule: some View {
+        let topEvt = audio.topEvent.isEmpty || audio.topEvent == "none"
+            ? String(format: "%.0fdB", audio.rmsDb)
+            : audio.topEvent.uppercased()
+        let evtAlert = (audio.crashImpact >= 0.35 || audio.siren >= 0.35)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text("🔊 音訊 FFT 特徵")
+                    .font(.system(size: 9.3, weight: .bold))
+                    .foregroundColor(.orange)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text(audio.active ? topEvt : "MUTE")
+                    .font(.system(size: 7.4, weight: .black, design: .monospaced))
+                    .monospacedDigit()
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 0.8)
+                    .background(evtAlert ? Color.red.opacity(0.28) : Color.white.opacity(0.08))
+                    .foregroundColor(evtAlert ? .red : .secondary)
+                    .cornerRadius(3)
+            }
+
+            VStack(spacing: 3.5) {
+                audioMiniBar("Crash", audio.crashImpact, tint: .red)
+                audioMiniBar("Screech", audio.tireScreech, tint: .orange)
+                audioMiniBar("RPM", audio.engineRpm, tint: .mint)
+                audioMiniBar("Siren", audio.siren, tint: Color(red: 0.35, green: 0.65, blue: 1.0))
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .padding(7)
+        .background(Color(red: 0.062, green: 0.084, blue: 0.132))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(evtAlert ? Color.red.opacity(0.55) : Color.orange.opacity(0.24), lineWidth: 0.8))
+    }
+
+    // Module 4: Live 3D Voxel & FSM Intermediates
+    private var voxelAndFsmModule: some View {
+        let bev = out.bev25cm
+        let stackText = activeCallStack.isEmpty ? "idle" : activeCallStack.joined(separator: " → ")
+        let tagText = out.fsmOverride.isEmpty ? "NEURAL" : out.fsmOverride
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text("🧊 3D Voxel & FSM")
+                    .font(.system(size: 9.3, weight: .bold))
+                    .foregroundColor(.mint)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text(String(format: "%.2fms · %.0fm", bev.bevGpuMs, bev.dwaHorizonM))
+                    .font(.system(size: 7.6, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(.mint)
+            }
+
+            HStack(spacing: 5) {
+                Text(String(format: "Arc#%d %.1fm %@", bev.cmdArcIdx, bev.cmdArcClearM, bev.cmdArcBlocked ? "阻擋" : "暢通"))
+                    .font(.system(size: 8.0, weight: .black, design: .monospaced))
+                    .monospacedDigit()
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1.5)
+                    .background(bev.cmdArcBlocked ? Color.red.opacity(0.25) : Color.green.opacity(0.22))
+                    .foregroundColor(bev.cmdArcBlocked ? .red : .green)
+                    .cornerRadius(3.5)
+                Spacer(minLength: 2)
+                Text(String(format: "靜%d 動%d 遠%d 頂%d 緣%d L5:%d",
+                            bev.staticCells, bev.dynCells, bev.farCells,
+                            bev.overheadCells, bev.lowCurbCells, bev.l5ContactCells))
+                    .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(.white.opacity(0.80))
+                    .lineLimit(1)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text("Tag:")
+                        .foregroundColor(.secondary)
+                    Text(tagText)
+                        .foregroundColor(.orange)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                HStack(spacing: 4) {
+                    Text("Stack:")
+                        .foregroundColor(.secondary)
+                    Text(stackText)
+                        .foregroundColor(.cyan)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
-            .frame(height: 3)
+            .font(.system(size: 7.9, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(red: 0.036, green: 0.048, blue: 0.076))
+            .cornerRadius(4.5)
         }
-        .frame(maxWidth: .infinity)
+        .padding(7)
+        .background(Color(red: 0.062, green: 0.084, blue: 0.132))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.mint.opacity(0.24), lineWidth: 0.8))
+    }
+
+    private func kvRow(_ k: String, _ v: String, tint: Color) -> some View {
+        HStack(spacing: 3) {
+            Text(k)
+                .font(.system(size: 7.6, weight: .semibold, design: .monospaced))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 1)
+            Text(v)
+                .font(.system(size: 7.9, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(tint)
+                .lineLimit(1)
+        }
+    }
+
+    private func audioMiniBar(_ label: String, _ value: Double, tint: Color) -> some View {
+        let clamped = max(0.0, min(1.0, value.isFinite ? value : 0.0))
+        return HStack(spacing: 5) {
+            Text(label)
+                .font(.system(size: 7.6, weight: .bold, design: .monospaced))
+                .foregroundColor(.secondary)
+                .frame(width: 40, alignment: .leading)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.08))
+                    RoundedRectangle(cornerRadius: 2).fill(tint.opacity(0.90))
+                        .frame(width: clamped > 0.008 ? max(2, g.size.width * CGFloat(clamped)) : 0)
+                }
+            }
+            .frame(height: 5)
+            Text(String(format: "%2.0f%%", clamped * 100.0))
+                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(clamped >= 0.30 ? tint : .secondary)
+                .frame(width: 24, alignment: .trailing)
+        }
     }
 }
 
@@ -934,6 +1396,8 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
     @Binding var isFullWindowCallGraphOpen: Bool
     let videoSlot: () -> VideoSlot
 
+    @StateObject private var liveBuffer = V3ControlWaveformBuffer()
+
     var body: some View {
         let out = model.v3Output
         let plan = out.valid ? out.s2 : model.worldModelV3.planner.snapshot()
@@ -968,19 +1432,22 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
             let pad: CGFloat = 8
             let gap: CGFloat = 8
             let innerW = max(600, geo.size.width - pad * 2)
-            let innerH = max(500, geo.size.height - pad * 2)
+            let innerH = max(540, geo.size.height - pad * 2)
 
             // EXACT 50% / 50% EQUAL WIDTH & EQUAL HEIGHT (`16:9` box!) for Left PS5 Video & Right 3D Occupancy Voxel
             let halfCardW = floor((innerW - gap) * 0.5)
             let innerViewportW = max(240, halfCardW - 16)
             // Card chrome = 24px header + 24px footer + 10px spacing + 16px vertical padding = 74px
             let cardChromeH: CGFloat = 74
-            let minBottomRowH: CGFloat = 215
-            let maxTopViewportH = max(180, innerH - gap - minBottomRowH - cardChromeH)
+            // Reserve comfortable zero-scroll height for Middle Row (DualSense Pad + Brain + Score/xPU) + Bottom Intermediate Artifacts Strip
+            let minBottomHalfH: CGFloat = 296
+            let maxTopViewportH = max(180, innerH - gap - minBottomHalfH - cardChromeH)
             let exact16x9H = floor(innerViewportW * 9.0 / 16.0)
             let equalViewportH = min(maxTopViewportH, exact16x9H)
             let topCardH = equalViewportH + cardChromeH
-            let botRowH = max(180, innerH - topCardH - gap)
+            let botHalfH = max(284, innerH - topCardH - gap)
+            let artifactsRowH = min(132, max(112, floor((botHalfH - gap) * 0.40)))
+            let midRowH = max(164, botHalfH - artifactsRowH - gap)
 
             VStack(spacing: gap) {
                 // TOP HALF: EXACT 50% / 50% EQUAL 16:9 LEFT PS5 VIDEO | RIGHT 3D OCCUPANCY VOXEL
@@ -1084,7 +1551,7 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                 }
                 .frame(height: topCardH)
 
-                // BOTTOM HALF: Zero-Scroll Compact AI Brain / Mission / R2-L2-LX Waveforms / V2 Score + xPU Bars
+                // MIDDLE ROW: AI Brain & Mission | DualSense Live Telemetry Pad | V2 Score + M4 xPU
                 HStack(spacing: gap) {
                     bottomCausalMissionCard(
                         meaning: meaning,
@@ -1092,25 +1559,37 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                         out: out,
                         plan: plan
                     )
-                    .frame(width: floor(innerW * 0.35), height: botRowH)
+                    .frame(width: floor(innerW * 0.31), height: midRowH)
 
-                    // Col 2 (34%): Live R2 / L2 / LX Control Waveform + S0 Safety
-                    V3ControlWaveformCard(
-                        model: model,
+                    V3DualSenseTelemetryPadCard(
+                        live: liveBuffer.live,
                         out: out,
-                        isHumanTakeover: isTakeover
+                        activeEngine: model.activeWorldModelEngine
                     )
-                    .frame(width: floor(innerW * 0.34), height: botRowH)
+                    .frame(width: floor(innerW * 0.40), height: midRowH)
 
-                    // Col 3 (31%): V2 Score / Sells Summary + Compact CPU/GPU/ANE xPU Bars
                     bottomScoreAndXpuCard(out: out, isTakeover: isTakeover)
-                        .frame(maxWidth: .infinity, minHeight: botRowH, maxHeight: botRowH, alignment: .topLeading)
+                        .frame(maxWidth: .infinity, minHeight: midRowH, maxHeight: midRowH, alignment: .topLeading)
                 }
-                .frame(height: botRowH)
+                .frame(height: midRowH)
+
+                // BOTTOM ROW: Rich Intermediate Pipeline Artifacts (`🔬 中間產物：感知 × 神經 × 音訊 × 幾何`)
+                V3IntermediateArtifactsStripView(
+                    previewRelay: model.worldModelV3.previewRelay,
+                    out: out,
+                    audio: liveBuffer.live.audio,
+                    activeCallStack: activeStack,
+                    activeEngine: model.activeWorldModelEngine,
+                    isHumanTakeover: isTakeover
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: artifactsRowH)
             }
             .padding(pad)
         }
         .background(Color(red: 0.043, green: 0.059, blue: 0.090))
+        .onAppear { liveBuffer.start(model: model) }
+        .onDisappear { liveBuffer.stop() }
     }
 
     private func bottomCausalMissionCard(
