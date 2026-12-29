@@ -1,0 +1,1076 @@
+// active_spatial_explore.js — Pure-Code Active-Perception & Spatial-Memory Exploration Intent Chain (FSM v213)
+// Independent intent chain (`entrySkill: "active_spatial_explore"`) leaving `main_loop` & `steal_and_sell_car` 100% intact.
+//
+// Core Loop per Waypoint Spot (`cfg.mode`: "on_foot" | "driving" | "mixed", `cfg.roundIndex`: 1..10):
+//   1. Standing 360° + Bird's-Eye RY Scan (`L=0`, K6-clean `stage: "qte_lockpick"` allowing `rx, ry`):
+//      - Verifies RY bird's-eye polarity against live `obs.bev.pitchDeg` / `camPitchEst` / `vHorPx`
+//      - Sweeps 360° with bird's-eye tilt + gentle ±5° (`rx = ±0.18`) micro-parallax wobble to populate 3D voxels
+//        into an ego-anchored 48×48 @ 0.5m (±12m) Local Spatial Memory Grid (`UNKNOWN / FREE / OCCUPIED / VERIFIED / CONFLICT`)
+//   2. Pure-Code A* Route Planner: plans unobstructed waypoint 5–12m away (water-cliff & obstacle clearance safe)
+//   3. Execute Move + Real-Time Memory Consistency Check & Conflict Correction:
+//      - Continuously compares live `obs.bev` / depth / `wallPinZeroMotion` / `cmdArcBlocked` against predicted FREE cells
+//      - On ANY conflict: stops/backs out immediately, corrects the grid cell(s), runs a slow/idle ±5° micro-parallax
+//        scan (`L=0`, NEVER at high speed!) to refine voxel geometry, re-plans around the obstacle, and advances to a new spot!
+//
+// Strict Invariants: 0% r2+l2, 0 K6 masks, 0 NaN, logical dt timers (never Date.now()), live-Swift `obs.bev` first,
+// non-zombie resets on menu/map/loading/cutscene.
+
+(function () {
+  const CELL_UNKNOWN = 0;
+  const CELL_FREE = 1;
+  const CELL_OCCUPIED = 2;
+  const CELL_VERIFIED = 3;
+  const CELL_CONFLICT = 4;
+
+  const GRID_SIZE = 48;
+  const CELL_M = 0.5;
+  const HALF_GRID = GRID_SIZE >> 1; // 24 cells = 12.0m
+  const CORRIDOR_ANGLES_RAD = [-0.63, -0.47, -0.31, -0.16, 0.0, 0.16, 0.31, 0.47, 0.63];
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
+
+  function round4(v) {
+    return Number.isFinite(v) ? Number(v.toFixed(4)) : 0;
+  }
+
+  function readFinite(val, fallback) {
+    return (val !== undefined && val !== null && Number.isFinite(Number(val)))
+      ? Number(val)
+      : fallback;
+  }
+
+  function readObsBevSpatial(obs) {
+    if (!obs || typeof obs !== "object") return null;
+    if (obs.bev && typeof obs.bev === "object") return obs.bev;
+    if (obs.bev25cm && typeof obs.bev25cm === "object") return obs.bev25cm;
+    return null;
+  }
+
+  function safeDt(obs) {
+    const raw = obs && obs.dt !== undefined && obs.dt !== null ? Number(obs.dt) : NaN;
+    if (Number.isFinite(raw) && raw > 0.001 && raw <= 0.25) return raw;
+    return 1.0 / 30.0;
+  }
+
+  function makeDtTracker() {
+    let lastTSec = null;
+    return function stepDt(obs) {
+      const hasT = obs && obs.tSec !== undefined && obs.tSec !== null && Number.isFinite(Number(obs.tSec));
+      if (hasT) {
+        const t = Number(obs.tSec);
+        if (lastTSec !== null && t > lastTSec && (t - lastTSec) <= 0.25) {
+          const d = t - lastTSec;
+          lastTSec = t;
+          return d;
+        }
+        lastTSec = t;
+      }
+      return safeDt(obs);
+    };
+  }
+
+  function wrapAngleRad(a) {
+    let x = a;
+    while (x > Math.PI) x -= 2.0 * Math.PI;
+    while (x < -Math.PI) x += 2.0 * Math.PI;
+    return x;
+  }
+
+  function readPitchInfo(obs) {
+    const bev = readObsBevSpatial(obs);
+    const hasPitchDeg = Boolean(bev && bev.pitchDeg !== undefined && bev.pitchDeg !== null && Number.isFinite(Number(bev.pitchDeg)));
+    const hasCamPitch = Boolean(bev && bev.camPitchEst !== undefined && bev.camPitchEst !== null && Number.isFinite(Number(bev.camPitchEst)));
+    const hasVHor = Boolean(bev && bev.vHorPx !== undefined && bev.vHorPx !== null && Number.isFinite(Number(bev.vHorPx)));
+    const hasTopProb = Boolean(bev && bev.topdownProb !== undefined && bev.topdownProb !== null && Number.isFinite(Number(bev.topdownProb)));
+    const pitchDeg = hasPitchDeg ? Number(bev.pitchDeg) : (hasCamPitch ? Number(bev.camPitchEst) : null);
+    const vHorPx = hasVHor ? Number(bev.vHorPx) : null;
+    const topdownProb = hasTopProb ? Number(bev.topdownProb) : 0.0;
+    const topDownActive = Boolean(
+      (bev && bev.topDownActive === true) ||
+      (pitchDeg !== null && pitchDeg <= -25.0) ||
+      topdownProb >= 0.55
+    );
+    return {
+      hasSignal: hasPitchDeg || hasCamPitch || hasVHor || hasTopProb,
+      pitchDeg: pitchDeg,
+      vHorPx: vHorPx,
+      topdownProb: topdownProb,
+      topDownActive: topDownActive,
+    };
+  }
+
+  /**
+   * Verifies `RY` bird's-eye camera polarity directly from pre-probe vs post-probe live pitch telemetry.
+   * Convention (PS5 GTA VI default): `ry > 0` tilts camera UP/overhead looking down (`pitchDeg` decreases
+   * toward `-70°`, `vHorPx` decreases, `topdownProb` increases). If inverted camera moves pitch the opposite way,
+   * automatically returns `-1.0` so bird's-eye scanning always tilts overhead cleanly!
+   */
+  function verifyPitchPolarity(beforeInfo, afterInfo, probedRy) {
+    const sign = probedRy >= 0 ? 1.0 : -1.0;
+    if (!beforeInfo || !afterInfo) {
+      return { verified: false, birdseyeSign: 1.0, deltaPitchDeg: 0.0 };
+    }
+    if (beforeInfo.pitchDeg !== null && afterInfo.pitchDeg !== null) {
+      const dp = afterInfo.pitchDeg - beforeInfo.pitchDeg;
+      if (Math.abs(dp) >= 2.0) {
+        // Negative dp = steeper overhead bird's-eye look-down
+        return {
+          verified: true,
+          birdseyeSign: dp < 0 ? sign : -sign,
+          deltaPitchDeg: round4(dp),
+        };
+      }
+    }
+    if (beforeInfo.vHorPx !== null && afterInfo.vHorPx !== null) {
+      const dv = afterInfo.vHorPx - beforeInfo.vHorPx;
+      if (Math.abs(dv) >= 8.0) {
+        return {
+          verified: true,
+          birdseyeSign: dv < 0 ? sign : -sign,
+          deltaPitchDeg: 0.0,
+        };
+      }
+    }
+    if (afterInfo.topDownActive && !beforeInfo.topDownActive) {
+      return { verified: true, birdseyeSign: sign, deltaPitchDeg: -25.0 };
+    }
+    return { verified: false, birdseyeSign: 1.0, deltaPitchDeg: 0.0 };
+  }
+
+  /**
+   * Ego-Anchored Local Spatial Memory Grid (`48×48` @ `0.5m` = `±12m`).
+   * World local frame: `+Y` = initial forward, `+X` = initial right.
+   */
+  function createSpatialMemoryGrid() {
+    const n = GRID_SIZE * GRID_SIZE;
+    const cells = new Uint8Array(n);
+    const hits = new Uint8Array(n);
+    const clearStreak = new Uint8Array(n);
+    return {
+      size: GRID_SIZE,
+      cellM: CELL_M,
+      halfCells: HALF_GRID,
+      egoX: 0.0,
+      egoY: 0.0,
+      egoYaw: 0.0,
+      cells: cells,
+      hits: hits,
+      clearStreak: clearStreak,
+      stats: {
+        memSpots: 0,
+        memChecked: 0,
+        memConsistent: 0,
+        memConflicts: 0,
+        memCorrected: 0,
+        memConsistencyPct: 100.0,
+        parallaxScans: 0,
+        ryPolarityVerified: false,
+        ryBirdseyeSign: 1.0,
+        pitchMinDeg: null,
+        pitchMaxDeg: null,
+      },
+      worldToCell: function (wx, wy) {
+        const gx = Math.floor(wx / CELL_M) + HALF_GRID;
+        const gy = Math.floor(wy / CELL_M) + HALF_GRID;
+        return { gx: gx, gy: gy };
+      },
+      cellToWorld: function (gx, gy) {
+        return {
+          wx: (gx - HALF_GRID + 0.5) * CELL_M,
+          wy: (gy - HALF_GRID + 0.5) * CELL_M,
+        };
+      },
+      inBounds: function (gx, gy) {
+        return gx >= 0 && gx < GRID_SIZE && gy >= 0 && gy < GRID_SIZE;
+      },
+      getCell: function (gx, gy) {
+        if (!this.inBounds(gx, gy)) return CELL_OCCUPIED;
+        return this.cells[gy * GRID_SIZE + gx];
+      },
+      setCell: function (gx, gy, state) {
+        if (!this.inBounds(gx, gy)) return;
+        const idx = gy * GRID_SIZE + gx;
+        this.cells[idx] = state;
+        if (this.hits[idx] < 255) this.hits[idx]++;
+      },
+      recomputePct: function () {
+        this.stats.memConsistencyPct = this.stats.memChecked > 0
+          ? Number(((this.stats.memConsistent / this.stats.memChecked) * 100.0).toFixed(1))
+          : 100.0;
+      },
+      /**
+       * Shifts the grid so ego remains near center `(0, 0)` while preserving overlapping memory cells!
+       */
+      recenterOnEgo: function () {
+        const shiftX = Math.trunc(this.egoX / CELL_M);
+        const shiftY = Math.trunc(this.egoY / CELL_M);
+        if (shiftX === 0 && shiftY === 0) return;
+        const nextCells = new Uint8Array(GRID_SIZE * GRID_SIZE);
+        const nextHits = new Uint8Array(GRID_SIZE * GRID_SIZE);
+        const nextStreak = new Uint8Array(GRID_SIZE * GRID_SIZE);
+        for (let gy = 0; gy < GRID_SIZE; gy++) {
+          const srcY = gy + shiftY;
+          if (srcY < 0 || srcY >= GRID_SIZE) continue;
+          for (let gx = 0; gx < GRID_SIZE; gx++) {
+            const srcX = gx + shiftX;
+            if (srcX < 0 || srcX >= GRID_SIZE) continue;
+            const dstIdx = gy * GRID_SIZE + gx;
+            const srcIdx = srcY * GRID_SIZE + srcX;
+            nextCells[dstIdx] = this.cells[srcIdx];
+            nextHits[dstIdx] = this.hits[srcIdx];
+            nextStreak[dstIdx] = this.clearStreak[srcIdx];
+          }
+        }
+        this.cells = nextCells;
+        this.hits = nextHits;
+        this.clearStreak = nextStreak;
+        this.egoX -= shiftX * CELL_M;
+        this.egoY -= shiftY * CELL_M;
+      },
+      /**
+       * Marks an obstacle cell and checks whether memory previously predicted FREE/VERIFIED there.
+       */
+      observeOccupied: function (wx, wy, inflateRadiusCells, checkConflict) {
+        const pt = this.worldToCell(wx, wy);
+        let sawConflict = false;
+        const rad = Math.max(0, inflateRadiusCells || 0);
+        for (let dy = -rad; dy <= rad; dy++) {
+          for (let dx = -rad; dx <= rad; dx++) {
+            const gx = pt.gx + dx;
+            const gy = pt.gy + dy;
+            if (!this.inBounds(gx, gy)) continue;
+            const idx = gy * GRID_SIZE + gx;
+            const prev = this.cells[idx];
+            if (checkConflict && dx === 0 && dy === 0 && (prev === CELL_FREE || prev === CELL_VERIFIED)) {
+              sawConflict = true;
+              this.stats.memChecked++;
+              this.stats.memConflicts++;
+              this.cells[idx] = CELL_CONFLICT;
+              // Correct immediately to OCCUPIED after recording conflict so A* blocks it cleanly!
+              this.cells[idx] = CELL_OCCUPIED;
+              this.stats.memCorrected++;
+              this.clearStreak[idx] = 0;
+            } else {
+              this.cells[idx] = CELL_OCCUPIED;
+              this.clearStreak[idx] = 0;
+              if (this.hits[idx] < 255) this.hits[idx]++;
+            }
+          }
+        }
+        this.recomputePct();
+        return sawConflict;
+      },
+      /**
+       * Marks a free ray cell; upgrades FREE -> VERIFIED on re-confirmation, or corrects stale OCCUPIED on 3-hit opening!
+       */
+      observeFree: function (wx, wy, verifyConsistency) {
+        const pt = this.worldToCell(wx, wy);
+        if (!this.inBounds(pt.gx, pt.gy)) return false;
+        const idx = pt.gy * GRID_SIZE + pt.gx;
+        const prev = this.cells[idx];
+        if (prev === CELL_UNKNOWN) {
+          this.cells[idx] = CELL_FREE;
+          this.hits[idx] = 1;
+          this.clearStreak[idx] = 1;
+          return false;
+        }
+        if (prev === CELL_FREE || prev === CELL_VERIFIED) {
+          if (verifyConsistency) {
+            this.stats.memChecked++;
+            this.stats.memConsistent++;
+          }
+          if (this.hits[idx] < 255) this.hits[idx]++;
+          if (this.hits[idx] >= 2) this.cells[idx] = CELL_VERIFIED;
+          this.clearStreak[idx] = Math.min(255, this.clearStreak[idx] + 1);
+          this.recomputePct();
+          return false;
+        }
+        if (prev === CELL_OCCUPIED || prev === CELL_CONFLICT) {
+          // Surprise opening: require >= 3 consistent clear rays before correcting OCCUPIED -> FREE
+          this.clearStreak[idx] = Math.min(255, this.clearStreak[idx] + 1);
+          if (this.clearStreak[idx] >= 3) {
+            if (verifyConsistency) {
+              this.stats.memChecked++;
+              this.stats.memConflicts++;
+              this.stats.memCorrected++;
+            }
+            this.cells[idx] = CELL_FREE;
+            this.hits[idx] = 1;
+            this.recomputePct();
+            return true;
+          }
+        }
+        return false;
+      },
+    };
+  }
+
+  /**
+   * Projects live BEV 3D occupancy + 9-bin corridor depth + minimap water sectors into the Local Spatial Memory Grid.
+   * Returns `{ conflict: boolean, reason: string, blockedAheadM: number, waterCliffAhead: boolean }`.
+   */
+  function fuseObsIntoSpatialGrid(grid, obs, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const checkConflict = Boolean(o.checkConflict);
+    const verifyFree = Boolean(o.verifyFree);
+    const bev = readObsBevSpatial(obs);
+    const pInfo = readPitchInfo(obs);
+    if (pInfo.pitchDeg !== null) {
+      if (grid.stats.pitchMinDeg === null || pInfo.pitchDeg < grid.stats.pitchMinDeg) {
+        grid.stats.pitchMinDeg = round4(pInfo.pitchDeg);
+      }
+      if (grid.stats.pitchMaxDeg === null || pInfo.pitchDeg > grid.stats.pitchMaxDeg) {
+        grid.stats.pitchMaxDeg = round4(pInfo.pitchDeg);
+      }
+    }
+
+    // Ego cell itself is always VERIFIED when standing on dry ground
+    grid.observeFree(grid.egoX, grid.egoY, false);
+
+    const hasBfc = Boolean(bev && bev.bestFwdClearM !== undefined && bev.bestFwdClearM !== null && Number.isFinite(Number(bev.bestFwdClearM)));
+    const bfcM = hasBfc ? clamp(Number(bev.bestFwdClearM), 0.0, 11.0) : null;
+    const hasCmdC = Boolean(bev && bev.cmdArcClearM !== undefined && bev.cmdArcClearM !== null && Number.isFinite(Number(bev.cmdArcClearM)));
+    const cmdClearM = hasCmdC ? clamp(Number(bev.cmdArcClearM), 0.0, 11.0) : null;
+    const cmdBlocked = Boolean(bev && bev.cmdArcBlocked === true);
+    const fsMax = readFinite(bev && bev.frontStaticMax, 0.0);
+    const l5Locked = Boolean(bev && bev.l5ContactLocked === true);
+    const wpZero = Boolean((obs && obs.wallPinZeroMotion === true) || (bev && bev.wallPinZeroMotion === true));
+    const hasLeftC = Boolean(bev && bev.leftClearM !== undefined && bev.leftClearM !== null && Number.isFinite(Number(bev.leftClearM)));
+    const hasRightC = Boolean(bev && bev.rightClearM !== undefined && bev.rightClearM !== null && Number.isFinite(Number(bev.rightClearM)));
+    const leftClearM = hasLeftC ? clamp(Number(bev.leftClearM), 0.0, 10.0) : null;
+    const rightClearM = hasRightC ? clamp(Number(bev.rightClearM), 0.0, 10.0) : null;
+
+    const d9 = Array.isArray(obs && obs.corridorDepth9) && obs.corridorDepth9.length >= 9 ? obs.corridorDepth9 : null;
+    const hood = Array.isArray(obs && obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : [0.85, 0.85, 0.85];
+    const uC = readFinite(hood[1], 0.85);
+
+    let conflictFound = false;
+    let conflictReason = "";
+
+    // 1) Raycast 9 forward corridor rays (combining depth + BEV front clearance)
+    for (let bi = 0; bi < 9; bi++) {
+      const ang = grid.egoYaw + CORRIDOR_ANGLES_RAD[bi];
+      const sinA = Math.sin(ang);
+      const cosA = Math.cos(ang);
+      const dBin = d9 ? clamp(readFinite(d9[bi], 0.70), 0.0, 1.0) : 0.70;
+      let rayDistM = clamp(dBin * 10.0, 0.5, 10.0);
+      let hitWall = dBin < 0.35;
+      if (bi >= 3 && bi <= 5) {
+        if (cmdBlocked && cmdClearM !== null && cmdClearM < rayDistM) {
+          rayDistM = cmdClearM;
+          hitWall = true;
+        }
+        if (bfcM !== null && fsMax >= 0.45 && bfcM < rayDistM) {
+          rayDistM = bfcM;
+          hitWall = true;
+        }
+        if (l5Locked || wpZero) {
+          rayDistM = Math.min(rayDistM, 0.75);
+          hitWall = true;
+        }
+      }
+      const freeLimit = Math.max(0.0, rayDistM - CELL_M);
+      for (let r = CELL_M; r <= freeLimit && r <= 9.5; r += CELL_M) {
+        const wx = grid.egoX + sinA * r;
+        const wy = grid.egoY + cosA * r;
+        const verifyThisRay = verifyFree && bi === 4 && r <= 3.0;
+        const surpriseOpen = grid.observeFree(wx, wy, verifyThisRay);
+        if (surpriseOpen && bi === 4 && r <= 2.5 && !conflictFound) {
+          conflictFound = true;
+          conflictReason = "surprise_opening_corrected";
+        }
+      }
+      if (hitWall && rayDistM <= 6.0) {
+        const obsDist = Math.max(CELL_M, rayDistM);
+        const wx = grid.egoX + sinA * obsDist;
+        const wy = grid.egoY + cosA * obsDist;
+        const isCenterClose = (bi >= 3 && bi <= 5 && obsDist <= 2.2);
+        const hitConf = grid.observeOccupied(wx, wy, isCenterClose ? 1 : 0, checkConflict && isCenterClose);
+        if (hitConf && !conflictFound) {
+          conflictFound = true;
+          conflictReason = l5Locked ? "l5_contact_conflict" : (wpZero ? "wall_pin_conflict" : "bev_obstacle_conflict");
+        }
+      }
+    }
+
+    // 2) Lateral BEV clearance rays (±70°)
+    if (leftClearM !== null) {
+      const angL = grid.egoYaw - 1.22;
+      for (let r = CELL_M; r <= Math.min(leftClearM - CELL_M, 8.0); r += CELL_M) {
+        grid.observeFree(grid.egoX + Math.sin(angL) * r, grid.egoY + Math.cos(angL) * r, false);
+      }
+      if (leftClearM <= 4.0) {
+        grid.observeOccupied(grid.egoX + Math.sin(angL) * Math.max(CELL_M, leftClearM), grid.egoY + Math.cos(angL) * Math.max(CELL_M, leftClearM), 0, false);
+      }
+    }
+    if (rightClearM !== null) {
+      const angR = grid.egoYaw + 1.22;
+      for (let r = CELL_M; r <= Math.min(rightClearM - CELL_M, 8.0); r += CELL_M) {
+        grid.observeFree(grid.egoX + Math.sin(angR) * r, grid.egoY + Math.cos(angR) * r, false);
+      }
+      if (rightClearM <= 4.0) {
+        grid.observeOccupied(grid.egoX + Math.sin(angR) * Math.max(CELL_M, rightClearM), grid.egoY + Math.cos(angR) * Math.max(CELL_M, rightClearM), 0, false);
+      }
+    }
+
+    // 3) Minimap water-cliff hazard projection (excluding 1★ blue all-3 police siren flash!)
+    const mg = (obs && obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+    const wA = mg ? readFinite(mg.waterAhead, 0.0) : 0.0;
+    const wL = mg ? readFinite(mg.waterLeft, 0.0) : 0.0;
+    const wR = mg ? readFinite(mg.waterRight, 0.0) : 0.0;
+    const lConf = mg ? readFinite(mg.landConf, 0.0) : 0.0;
+    const wf = readFinite(obs && obs.waterFrac, 0.0);
+    const sirenAll3 = Boolean(wA >= 0.85 && wL >= 0.85 && wR >= 0.85 && wf < 0.08);
+    const waterCliffAhead = Boolean(!sirenAll3 && lConf >= 0.30 && wA >= 0.25);
+    if (!sirenAll3 && lConf >= 0.30) {
+      if (wA >= 0.25) {
+        const hitW = grid.observeOccupied(grid.egoX + Math.sin(grid.egoYaw) * 1.5, grid.egoY + Math.cos(grid.egoYaw) * 1.5, 1, checkConflict);
+        if (hitW && !conflictFound) {
+          conflictFound = true;
+          conflictReason = "water_cliff_conflict";
+        }
+      }
+      if (wL >= 0.40) {
+        grid.observeOccupied(grid.egoX + Math.sin(grid.egoYaw - 1.35) * 1.5, grid.egoY + Math.cos(grid.egoYaw - 1.35) * 1.5, 1, false);
+      }
+      if (wR >= 0.40) {
+        grid.observeOccupied(grid.egoX + Math.sin(grid.egoYaw + 1.35) * 1.5, grid.egoY + Math.cos(grid.egoYaw + 1.35) * 1.5, 1, false);
+      }
+    }
+
+    // 4) Direct hard-contact conflict check even if cell wasn't yet marked FREE
+    const blockedAheadM = Math.min(
+      cmdBlocked && cmdClearM !== null ? cmdClearM : 99.0,
+      fsMax >= 0.60 && bfcM !== null ? bfcM : 99.0,
+      uC < 0.28 ? 0.8 : 99.0,
+      (l5Locked || wpZero) ? 0.6 : 99.0
+    );
+    if (checkConflict && !conflictFound && (l5Locked || wpZero || blockedAheadM <= 1.20 || waterCliffAhead)) {
+      const distC = Math.max(CELL_M, Math.min(blockedAheadM, 1.5));
+      grid.observeOccupied(grid.egoX + Math.sin(grid.egoYaw) * distC, grid.egoY + Math.cos(grid.egoYaw) * distC, 1, false);
+      grid.stats.memChecked++;
+      grid.stats.memConflicts++;
+      grid.stats.memCorrected++;
+      grid.recomputePct();
+      conflictFound = true;
+      conflictReason = waterCliffAhead ? "water_cliff_conflict" : (l5Locked ? "l5_contact_conflict" : (wpZero ? "wall_pin_conflict" : "close_wall_conflict"));
+    }
+
+    return {
+      conflict: conflictFound,
+      reason: conflictReason,
+      blockedAheadM: blockedAheadM,
+      waterCliffAhead: waterCliffAhead,
+    };
+  }
+
+  /**
+   * Pure-Code 8-Connected A* Route Planner on the `48×48` Spatial Memory Grid.
+   * Soft-penalizes cells adjacent to `OCCUPIED` (+2.5) so paths stay centered in open corridors.
+   */
+  function planAStarPath(grid, startGx, startGy, goalGx, goalGy, maxExpansions) {
+    if (!grid.inBounds(startGx, startGy) || !grid.inBounds(goalGx, goalGy)) return null;
+    if (grid.getCell(goalGx, goalGy) === CELL_OCCUPIED || grid.getCell(goalGx, goalGy) === CELL_CONFLICT) return null;
+    const total = GRID_SIZE * GRID_SIZE;
+    const gScore = new Float32Array(total);
+    gScore.fill(1e9);
+    const fScore = new Float32Array(total);
+    fScore.fill(1e9);
+    const cameFrom = new Int32Array(total);
+    cameFrom.fill(-1);
+    const closed = new Uint8Array(total);
+    const inOpen = new Uint8Array(total);
+
+    const startIdx = startGy * GRID_SIZE + startGx;
+    const goalIdx = goalGy * GRID_SIZE + goalGx;
+    gScore[startIdx] = 0;
+    fScore[startIdx] = Math.hypot(goalGx - startGx, goalGy - startGy);
+    const openList = [startIdx];
+    inOpen[startIdx] = 1;
+
+    const DIRS = [
+      [0, 1, 1.0], [1, 0, 1.0], [0, -1, 1.0], [-1, 0, 1.0],
+      [1, 1, 1.414], [1, -1, 1.414], [-1, 1, 1.414], [-1, -1, 1.414],
+    ];
+    const budget = Math.max(100, Number(maxExpansions) || 1200);
+    let expanded = 0;
+
+    while (openList.length > 0 && expanded < budget) {
+      let bestPos = 0;
+      let bestF = fScore[openList[0]];
+      for (let i = 1; i < openList.length; i++) {
+        const fi = fScore[openList[i]];
+        if (fi < bestF) {
+          bestF = fi;
+          bestPos = i;
+        }
+      }
+      const curIdx = openList[bestPos];
+      openList[bestPos] = openList[openList.length - 1];
+      openList.pop();
+      inOpen[curIdx] = 0;
+      if (curIdx === goalIdx) {
+        const path = [];
+        let c = curIdx;
+        while (c !== -1) {
+          path.push({ gx: c % GRID_SIZE, gy: Math.floor(c / GRID_SIZE) });
+          c = cameFrom[c];
+        }
+        path.reverse();
+        return path;
+      }
+      closed[curIdx] = 1;
+      expanded++;
+      const cx = curIdx % GRID_SIZE;
+      const cy = Math.floor(curIdx / GRID_SIZE);
+
+      for (let d = 0; d < DIRS.length; d++) {
+        const nx = cx + DIRS[d][0];
+        const ny = cy + DIRS[d][1];
+        if (!grid.inBounds(nx, ny)) continue;
+        const nIdx = ny * GRID_SIZE + nx;
+        if (closed[nIdx]) continue;
+        const cellVal = grid.cells[nIdx];
+        if (cellVal === CELL_OCCUPIED || cellVal === CELL_CONFLICT) continue;
+
+        // Soft obstacle clearance margin (+2.5 if touching any OCCUPIED neighbor)
+        let clearancePen = cellVal === CELL_UNKNOWN ? 0.8 : 0.0;
+        for (let oy = -1; oy <= 1; oy++) {
+          for (let ox = -1; ox <= 1; ox++) {
+            if (ox === 0 && oy === 0) continue;
+            const ax = nx + ox;
+            const ay = ny + oy;
+            if (grid.inBounds(ax, ay) && grid.cells[ay * GRID_SIZE + ax] === CELL_OCCUPIED) {
+              clearancePen += 2.5;
+              oy = 2;
+              break;
+            }
+          }
+        }
+        const tentG = gScore[curIdx] + DIRS[d][2] + clearancePen;
+        if (tentG < gScore[nIdx]) {
+          cameFrom[nIdx] = curIdx;
+          gScore[nIdx] = tentG;
+          fScore[nIdx] = tentG + Math.hypot(goalGx - nx, goalGy - ny);
+          if (!inOpen[nIdx]) {
+            openList.push(nIdx);
+            inOpen[nIdx] = 1;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Selects the highest-value unobstructed exploration waypoint `5–11m` away and returns an A* path.
+   */
+  function pickExplorationWaypointAndPath(grid, obs, preferredYawRad) {
+    const start = grid.worldToCell(grid.egoX, grid.egoY);
+    const mg = (obs && obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+    const lConf = mg ? readFinite(mg.landConf, 0.0) : 0.0;
+    const landBearing = mg ? clamp(readFinite(mg.landBearing, 0.0), -1.0, 1.0) : 0.0;
+    const hasWaterNear = Boolean(mg && lConf >= 0.30 && (readFinite(mg.waterAhead, 0) + readFinite(mg.waterLeft, 0) + readFinite(mg.waterRight, 0)) >= 0.25);
+
+    const candidates = [];
+    for (let gy = 2; gy < GRID_SIZE - 2; gy += 2) {
+      for (let gx = 2; gx < GRID_SIZE - 2; gx += 2) {
+        const val = grid.getCell(gx, gy);
+        if (val !== CELL_FREE && val !== CELL_VERIFIED) continue;
+        const w = grid.cellToWorld(gx, gy);
+        const distM = Math.hypot(w.wx - grid.egoX, w.wy - grid.egoY);
+        if (distM < 5.0 || distM > 11.2) continue;
+
+        // Must have >= 1.0m clearance around goal cell
+        let nearOcc = false;
+        let unknownNeighbors = 0;
+        for (let oy = -2; oy <= 2; oy++) {
+          for (let ox = -2; ox <= 2; ox++) {
+            const nv = grid.getCell(gx + ox, gy + oy);
+            if (Math.abs(ox) <= 1 && Math.abs(oy) <= 1 && (nv === CELL_OCCUPIED || nv === CELL_CONFLICT)) {
+              nearOcc = true;
+            }
+            if (nv === CELL_UNKNOWN) unknownNeighbors++;
+          }
+        }
+        if (nearOcc) continue;
+
+        const targetYaw = Math.atan2(w.wx - grid.egoX, w.wy - grid.egoY);
+        const prefDiff = Math.abs(wrapAngleRad(targetYaw - preferredYawRad));
+        let score = 2.0 * Math.min(distM, 9.5) + 0.35 * unknownNeighbors - 1.2 * prefDiff;
+        if (val === CELL_FREE) score += 1.5; // prefer fresh frontier over already-revisited cells
+        if (hasWaterNear) {
+          const relYaw = wrapAngleRad(targetYaw - grid.egoYaw);
+          const inlandYaw = landBearing * 1.35;
+          score -= 2.5 * Math.abs(wrapAngleRad(relYaw - inlandYaw));
+        }
+        candidates.push({ gx: gx, gy: gy, wx: w.wx, wy: w.wy, distM: distM, score: score });
+      }
+    }
+    candidates.sort(function (a, b) { return b.score - a.score; });
+
+    for (let i = 0; i < Math.min(candidates.length, 6); i++) {
+      const cand = candidates[i];
+      const path = planAStarPath(grid, start.gx, start.gy, cand.gx, cand.gy, 900);
+      if (path && path.length >= 2) {
+        return { goal: cand, path: path };
+      }
+    }
+
+    // Fallback: pick deepest clear direction `6.0m` away along preferred heading
+    const d9 = Array.isArray(obs && obs.corridorDepth9) && obs.corridorDepth9.length >= 9 ? obs.corridorDepth9 : null;
+    let bestAng = preferredYawRad;
+    if (d9) {
+      let bestD = -1.0;
+      for (let bi = 0; bi < 9; bi++) {
+        const dv = readFinite(d9[bi], 0.5);
+        if (dv > bestD) { bestD = dv; bestAng = grid.egoYaw + CORRIDOR_ANGLES_RAD[bi]; }
+      }
+    }
+    const fbWx = clamp(grid.egoX + Math.sin(bestAng) * 6.0, -10.5, 10.5);
+    const fbWy = clamp(grid.egoY + Math.cos(bestAng) * 6.0, -10.5, 10.5);
+    const fbCell = grid.worldToCell(fbWx, fbWy);
+    return {
+      goal: { gx: fbCell.gx, gy: fbCell.gy, wx: fbWx, wy: fbWy, distM: 6.0, score: 0 },
+      path: [start, fbCell],
+    };
+  }
+
+  function publishSpatialStats(grid, mode, roundIndex, phaseName) {
+    globalThis.__FSM_SPATIAL_MEMORY_STATS__ = Object.assign({}, grid.stats, {
+      mode: mode,
+      roundIndex: roundIndex,
+      phase: phaseName,
+      egoX: round4(grid.egoX),
+      egoY: round4(grid.egoY),
+      egoYawDeg: round4(grid.egoYaw * 180.0 / Math.PI),
+    });
+  }
+
+  /**
+   * Independent Active-Perception & Spatial-Memory Exploration Skill (`active_spatial_explore`).
+   * Modes: `"on_foot"` | `"driving"` | `"mixed"`.
+   */
+  function* active_spatial_explore(ctx, cfg) {
+    const c = cfg && typeof cfg === "object" ? cfg : {};
+    const stepDt = makeDtTracker();
+    const mode = (c.mode === "on_foot" || c.mode === "driving" || c.mode === "mixed") ? c.mode : "mixed";
+    const roundIndex = clamp(Math.round(readFinite(c.roundIndex, 1)), 1, 10);
+    const maxDurationSec = readFinite(c.maxDurationSec, Infinity);
+    const maxSpots = Math.max(1, readFinite(c.maxSpots, Infinity));
+    const walkSpeedMps = clamp(readFinite(c.walkSpeedMps, 2.8), 1.0, 5.0);
+    const yawRateScaleRad = clamp(readFinite(c.yawRateScaleRad, 2.2), 0.8, 4.5);
+    const spotMoveMaxSec = clamp(readFinite(c.spotMoveMaxSec, 7.5), 2.0, 15.0);
+
+    const grid = createSpatialMemoryGrid();
+    let elapsed = 0.0;
+    let spotIdx = 0;
+    let drivingPhaseCounter = 0;
+    let ryPolarityProbed = false;
+    let ryBirdseyeSign = 1.0;
+
+    function resetNonZombieOnInterrupt() {
+      grid.egoX = 0.0;
+      grid.egoY = 0.0;
+      grid.egoYaw = 0.0;
+      publishSpatialStats(grid, mode, roundIndex, "reset");
+    }
+
+    function* runStandingMicroParallax(durSec, tag) {
+      grid.stats.parallaxScans++;
+      const totalDur = clamp(readFinite(durSec, 0.80), 0.20, 2.0);
+      const halfDur = totalDur * 0.5;
+      let t = 0.0;
+      while (t < totalDur && elapsed < maxDurationSec) {
+        const obsP = ctx.obs || {};
+        const s1P = String(obsP.s1 || obsP.s1State || "unknown");
+        if (s1P === "menu" || s1P === "map" || s1P === "loading" || s1P === "cutscene") {
+          resetNonZombieOnInterrupt();
+          break;
+        }
+        const rxCmd = t < halfDur ? 0.18 : -0.18;
+        yield {
+          lx: 0, ly: 0, rx: rxCmd, ry: 0, r2: 0, l2: 0,
+          buttons: [],
+          stage: "qte_lockpick",
+          tag: tag || "pos:spatial_micro_parallax",
+        };
+        const dt = stepDt(ctx.obs);
+        const fy = readFinite(obsP.flowYawRate, NaN);
+        grid.egoYaw = wrapAngleRad(grid.egoYaw + (Number.isFinite(fy) ? fy * dt : rxCmd * yawRateScaleRad * dt));
+        fuseObsIntoSpatialGrid(grid, ctx.obs || obsP, { checkConflict: false, verifyFree: false });
+        t += dt;
+        elapsed += dt;
+      }
+      publishSpatialStats(grid, mode, roundIndex, "parallax");
+    }
+
+    function* runStanding360AndBirdseyeScan() {
+      const scanDir = ((roundIndex + spotIdx) % 2 === 0) ? 1.0 : -1.0;
+
+      // Step 1a: Verify RY bird's-eye polarity once per session against live `obs.bev.pitchDeg`/`vHorPx`
+      if (!ryPolarityProbed) {
+        const prePitch = readPitchInfo(ctx.obs || {});
+        let pt = 0.0;
+        while (pt < 0.40 && elapsed < maxDurationSec) {
+          const s1Pr = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+          if (s1Pr === "menu" || s1Pr === "map" || s1Pr === "loading" || s1Pr === "cutscene") {
+            resetNonZombieOnInterrupt();
+            return;
+          }
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0.55, r2: 0, l2: 0,
+            buttons: [],
+            stage: "qte_lockpick",
+            tag: "pos:spatial_ry_polarity_probe",
+          };
+          const dt = stepDt(ctx.obs);
+          fuseObsIntoSpatialGrid(grid, ctx.obs || {}, { checkConflict: false, verifyFree: false });
+          pt += dt;
+          elapsed += dt;
+        }
+        const postPitch = readPitchInfo(ctx.obs || {});
+        const pol = verifyPitchPolarity(prePitch, postPitch, 0.55);
+        ryPolarityProbed = true;
+        ryBirdseyeSign = pol.birdseyeSign;
+        grid.stats.ryPolarityVerified = pol.verified;
+        grid.stats.ryBirdseyeSign = ryBirdseyeSign;
+      }
+
+      // Step 1b: Tilt into bird's-eye view (`topDownActive || pitchDeg <= -25°`, capped at 0.80s)
+      let tiltT = 0.0;
+      while (tiltT < 0.80 && elapsed < maxDurationSec) {
+        const oT = ctx.obs || {};
+        const s1T = String(oT.s1 || oT.s1State || "unknown");
+        if (s1T === "menu" || s1T === "map" || s1T === "loading" || s1T === "cutscene") {
+          resetNonZombieOnInterrupt();
+          return;
+        }
+        const piT = readPitchInfo(oT);
+        if (piT.topDownActive) break;
+        yield {
+          lx: 0, ly: 0, rx: 0, ry: round4(ryBirdseyeSign * 0.65), r2: 0, l2: 0,
+          buttons: [],
+          stage: "qte_lockpick",
+          tag: "pos:spatial_scan_360_ry",
+        };
+        const dt = stepDt(ctx.obs);
+        fuseObsIntoSpatialGrid(grid, ctx.obs || oT, { checkConflict: false, verifyFree: false });
+        tiltT += dt;
+        elapsed += dt;
+      }
+
+      // Step 1c: Smooth 360° yaw scan (4 quadrants × ~0.75s sweep + 0.40s ±5° micro-parallax wobble per quadrant!)
+      for (let q = 0; q < 4 && elapsed < maxDurationSec; q++) {
+        let swT = 0.0;
+        while (swT < 0.72 && elapsed < maxDurationSec) {
+          const oS = ctx.obs || {};
+          const s1S = String(oS.s1 || oS.s1State || "unknown");
+          if (s1S === "menu" || s1S === "map" || s1S === "loading" || s1S === "cutscene") {
+            resetNonZombieOnInterrupt();
+            return;
+          }
+          const rxSweep = round4(scanDir * 0.58);
+          yield {
+            lx: 0, ly: 0, rx: rxSweep, ry: 0, r2: 0, l2: 0,
+            buttons: [],
+            stage: "qte_lockpick",
+            tag: "pos:spatial_scan_360_ry",
+          };
+          const dt = stepDt(ctx.obs);
+          const fyS = readFinite(oS.flowYawRate, NaN);
+          grid.egoYaw = wrapAngleRad(grid.egoYaw + (Number.isFinite(fyS) ? fyS * dt : rxSweep * yawRateScaleRad * dt));
+          fuseObsIntoSpatialGrid(grid, ctx.obs || oS, { checkConflict: false, verifyFree: false });
+          swT += dt;
+          elapsed += dt;
+        }
+        yield* runStandingMicroParallax(0.44, "pos:spatial_micro_parallax");
+      }
+
+      // Step 1d: Smoothly re-level camera back toward driving/walking horizon (`pitchDeg >= -12°`, max 0.60s)
+      let lvlT = 0.0;
+      while (lvlT < 0.60 && elapsed < maxDurationSec) {
+        const oL = ctx.obs || {};
+        const s1L = String(oL.s1 || oL.s1State || "unknown");
+        if (s1L === "menu" || s1L === "map" || s1L === "loading" || s1L === "cutscene") {
+          resetNonZombieOnInterrupt();
+          return;
+        }
+        const piL = readPitchInfo(oL);
+        if (piL.pitchDeg !== null && piL.pitchDeg >= -12.0) break;
+        yield {
+          lx: 0, ly: 0, rx: 0, ry: round4(-ryBirdseyeSign * 0.50), r2: 0, l2: 0,
+          buttons: [],
+          stage: "qte_lockpick",
+          tag: "pos:spatial_scan_360_ry",
+        };
+        const dt = stepDt(ctx.obs);
+        fuseObsIntoSpatialGrid(grid, ctx.obs || oL, { checkConflict: false, verifyFree: false });
+        lvlT += dt;
+        elapsed += dt;
+      }
+      publishSpatialStats(grid, mode, roundIndex, "scan_complete");
+    }
+
+    function* runOnFootSpotMove() {
+      const prefYaw = wrapAngleRad(((roundIndex * 0.618 + spotIdx * 0.785) % (2.0 * Math.PI)) - Math.PI);
+      let plan = pickExplorationWaypointAndPath(grid, ctx.obs || {}, prefYaw);
+      let pathStepIdx = 1;
+      let moveSec = 0.0;
+      let lowFlowSec = 0.0;
+      let conflictsInSpot = 0;
+
+      while (moveSec < spotMoveMaxSec && elapsed < maxDurationSec) {
+        const obsM = ctx.obs || {};
+        const s1M = String(obsM.s1 || obsM.s1State || "unknown");
+        if (s1M === "menu" || s1M === "map" || s1M === "loading" || s1M === "cutscene") {
+          resetNonZombieOnInterrupt();
+          return;
+        }
+        // High-priority survival interrupts (swim_to_shore_sf & evade_police_sf)
+        const S = globalThis.__FSM_SURVIVAL_SF__;
+        if (S && typeof S.isInWaterNow === "function" && S.isInWaterNow(obsM, ctx) && typeof ctx.call === "function") {
+          yield* ctx.call("swim_to_shore_sf", { maxDurationSec: 16.0 });
+          resetNonZombieOnInterrupt();
+          return;
+        }
+        if (S && typeof S.isWantedNow === "function" && S.isWantedNow(obsM, ctx) && typeof ctx.call === "function") {
+          yield* ctx.call("evade_police_sf", { maxDurationSec: 14.0, causalVehicleLatch: false });
+          resetNonZombieOnInterrupt();
+          return;
+        }
+
+        // Real-time spatial memory consistency check against live BEV/depth/water sensors
+        const check = fuseObsIntoSpatialGrid(grid, obsM, { checkConflict: true, verifyFree: true });
+        const hasFlM = obsM.flowMagMean !== undefined && obsM.flowMagMean !== null && Number.isFinite(Number(obsM.flowMagMean));
+        const flM = hasFlM ? Number(obsM.flowMagMean) : 0.02;
+        if (hasFlM && flM < 0.008) {
+          lowFlowSec += safeDt(obsM);
+        } else {
+          lowFlowSec = Math.max(0.0, lowFlowSec - safeDt(obsM));
+        }
+
+        const stallConflict = Boolean(!check.conflict && lowFlowSec >= 0.65);
+        if (stallConflict) {
+          lowFlowSec = 0.0;
+          grid.observeOccupied(grid.egoX + Math.sin(grid.egoYaw) * 1.0, grid.egoY + Math.cos(grid.egoYaw) * 1.0, 1, false);
+          grid.stats.memChecked++;
+          grid.stats.memConflicts++;
+          grid.stats.memCorrected++;
+          grid.recomputePct();
+        }
+
+        if (check.conflict || stallConflict) {
+          conflictsInSpot++;
+          const backSign = (conflictsInSpot % 2 === 1) ? -1.0 : 1.0;
+          // Immediately stop/back out (clamping ly = 0 near water!)
+          let bt = 0.0;
+          while (bt < 0.65 && elapsed < maxDurationSec) {
+            const oB = ctx.obs || {};
+            const s1B = String(oB.s1 || oB.s1State || "unknown");
+            if (s1B === "menu" || s1B === "map" || s1B === "loading" || s1B === "cutscene") {
+              resetNonZombieOnInterrupt();
+              return;
+            }
+            const C_geo = globalThis.__FSM_DRIVING_CORE__;
+            const geoB = (C_geo && typeof C_geo.readMinimapGeoShield === "function") ? C_geo.readMinimapGeoShield(oB) : null;
+            const safeSignB = (geoB && (geoB.cliffActive || geoB.waterAhead >= 0.20)) ? geoB.safeSign : backSign;
+            const safeLyB = (geoB && (geoB.waterLeft >= 0.35 || geoB.waterRight >= 0.35 || geoB.waterAhead >= 0.25)) ? 0.0 : 0.65;
+            yield {
+              lx: round4(safeSignB * 0.65),
+              ly: safeLyB,
+              rx: round4(clamp(safeSignB * 0.38, -0.42, 0.42)),
+              ry: 0, r2: 0, l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:spatial_conflict_backout",
+            };
+            const bdt = stepDt(ctx.obs);
+            bt += bdt;
+            elapsed += bdt;
+          }
+          // Refine 3D voxels around the conflict with standing L=0 ±5° micro-parallax scan
+          yield* runStandingMicroParallax(0.80, "pos:spatial_conflict_parallax");
+          // Re-plan A* detour around the newly marked OCCUPIED cells!
+          const detourPrefYaw = wrapAngleRad(grid.egoYaw + backSign * 1.15);
+          plan = pickExplorationWaypointAndPath(grid, ctx.obs || {}, detourPrefYaw);
+          pathStepIdx = 1;
+          if (conflictsInSpot >= 3) break;
+          continue;
+        }
+
+        // Advance along A* path
+        const distToGoal = Math.hypot(plan.goal.wx - grid.egoX, plan.goal.wy - grid.egoY);
+        if (distToGoal <= 1.50) {
+          break;
+        }
+        let targetCell = plan.path[Math.min(pathStepIdx, plan.path.length - 1)];
+        let targetW = grid.cellToWorld(targetCell.gx, targetCell.gy);
+        while (pathStepIdx < plan.path.length - 1 && Math.hypot(targetW.wx - grid.egoX, targetW.wy - grid.egoY) < 1.25) {
+          pathStepIdx++;
+          targetCell = plan.path[pathStepIdx];
+          targetW = grid.cellToWorld(targetCell.gx, targetCell.gy);
+        }
+
+        const desiredYaw = Math.atan2(targetW.wx - grid.egoX, targetW.wy - grid.egoY);
+        const yawErr = wrapAngleRad(desiredYaw - grid.egoYaw);
+        const lxCmd = round4(clamp(yawErr * 0.70, -0.82, 0.82));
+        const rxCmd = round4(clamp(yawErr * 0.36, -0.42, 0.42));
+        const lyCmd = Math.abs(yawErr) >= 1.15 ? 0.0 : -0.90;
+        const sprintOk = Boolean(Math.abs(yawErr) < 0.40 && check.blockedAheadM >= 3.5 && !check.waterCliffAhead);
+
+        yield {
+          lx: lxCmd,
+          ly: lyCmd,
+          rx: rxCmd,
+          ry: 0, r2: 0, l2: 0,
+          buttons: sprintOk && ((moveSec % 0.40) < 0.16) ? ["cross"] : [],
+          stage: "on_foot",
+          tag: "pos:spatial_walk_exec",
+        };
+        const dt = stepDt(ctx.obs);
+        const fyM = readFinite(obsM.flowYawRate, NaN);
+        grid.egoYaw = wrapAngleRad(grid.egoYaw + (Number.isFinite(fyM) ? fyM * dt : rxCmd * yawRateScaleRad * dt));
+        // Only integrate forward odometry when actually moving (not wall-pinned!)
+        const movedNow = !hasFlM || flM >= 0.008;
+        if (lyCmd < -0.20 && movedNow) {
+          const stepM = (-lyCmd) * walkSpeedMps * dt;
+          grid.egoX += Math.sin(grid.egoYaw) * stepM;
+          grid.egoY += Math.cos(grid.egoYaw) * stepM;
+        }
+        moveSec += dt;
+        elapsed += dt;
+      }
+
+      grid.stats.memSpots++;
+      grid.recenterOnEgo();
+      publishSpatialStats(grid, mode, roundIndex, "spot_done");
+    }
+
+    function* runDrivingExploreSegment() {
+      // If on foot, acquire and steal a car cleanly via existing battle-tested skills
+      if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && typeof ctx.call === "function") {
+        const lkRes = yield* ctx.call("lock_and_approach_target", { timeoutSec: 16.0 });
+        elapsed += readFinite(lkRes && lkRes.stats && lkRes.stats.elapsedSec, 2.0);
+        if (ctx.obs && ctx.obs.s1 === "on_foot" && lkRes && lkRes.ok) {
+          const stRes = yield* ctx.call("steal_car", { skipWake: false, breakWindowOnlyOnRing: true });
+          elapsed += readFinite(stRes && stRes.elapsed, 2.0);
+        }
+      }
+      if (!ctx.obs || ctx.obs.s1 !== "in_vehicle") {
+        // Fallback smoothly to on-foot exploration if no vehicle found nearby
+        yield* runOnFootSpotMove();
+        return;
+      }
+      // Stationary/idle ±5° micro-parallax voxel refinement BEFORE driving off (L=0, r2=0, l2=0, NEVER at high speed!)
+      const preSpd = readFinite(ctx.obs.egoSpeed, 0.0);
+      if (preSpd < 0.10) {
+        yield* runStandingMicroParallax(0.80, "pos:spatial_driving_idle_parallax");
+      }
+      if (typeof ctx.call === "function") {
+        const drvRes = yield* ctx.call("opt_a_toggle_shield", {
+          durationSec: Math.min(10.0, Math.max(2.0, maxDurationSec - elapsed)),
+          causalVehicleLatch: true,
+          exitOnStateChange: true,
+          enableDrivingMicroParallax: true,
+        });
+        elapsed += readFinite(drvRes && drvRes.elapsed, 2.0);
+        // Update spatial consistency accounting from live driving segment
+        const checkD = fuseObsIntoSpatialGrid(grid, ctx.obs || {}, { checkConflict: true, verifyFree: true });
+        if (drvRes && Number(drvRes.stuckReversesInSlice) > 0 && !checkD.conflict) {
+          grid.stats.memChecked++;
+          grid.stats.memConflicts++;
+          grid.stats.memCorrected++;
+          grid.recomputePct();
+        } else {
+          grid.stats.memChecked++;
+          grid.stats.memConsistent++;
+          grid.recomputePct();
+        }
+      }
+      grid.stats.memSpots++;
+      grid.recenterOnEgo();
+      publishSpatialStats(grid, mode, roundIndex, "driving_spot_done");
+
+      // In mixed mode, cleanly stop & dismount after 2 driving segments to alternate back to on-foot active scanning
+      drivingPhaseCounter++;
+      if (mode === "mixed" && drivingPhaseCounter >= 2 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+        drivingPhaseCounter = 0;
+        let brkT = 0.0;
+        while (brkT < 0.60 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle" && readFinite(ctx.obs.egoSpeed, 0.0) >= 0.08) {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.65, buttons: [], stage: "driving", tag: "pos:spatial_mixed_stop_brake" };
+          const dt = stepDt(ctx.obs);
+          brkT += dt;
+          elapsed += dt;
+        }
+        let exT = 0.0;
+        while (exT < 0.30 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:spatial_mixed_dismount" };
+          const dt = stepDt(ctx.obs);
+          exT += dt;
+          elapsed += dt;
+        }
+      }
+    }
+
+    while (elapsed < maxDurationSec && grid.stats.memSpots < maxSpots) {
+      const obsTop = ctx.obs || {};
+      const s1Top = String(obsTop.s1 || obsTop.s1State || "unknown");
+      if (s1Top === "menu" || s1Top === "map") {
+        resetNonZombieOnInterrupt();
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "map_waypoint", tag: "pos:spatial_exit_menu" };
+        elapsed += stepDt(ctx.obs);
+        continue;
+      }
+      if (s1Top === "loading" || s1Top === "cutscene") {
+        resetNonZombieOnInterrupt();
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:spatial_wait_loading" };
+        elapsed += stepDt(ctx.obs);
+        continue;
+      }
+
+      const wantDrivingNow = (mode === "driving") || (mode === "mixed" && ((spotIdx % 4) >= 2));
+      if (wantDrivingNow) {
+        yield* runDrivingExploreSegment();
+      } else {
+        yield* runStanding360AndBirdseyeScan();
+        if (elapsed < maxDurationSec) {
+          yield* runOnFootSpotMove();
+        }
+      }
+      spotIdx++;
+    }
+
+    publishSpatialStats(grid, mode, roundIndex, "completed");
+    return {
+      ok: true,
+      reason: grid.stats.memSpots >= maxSpots ? "max_spots_reached" : "duration_complete",
+      mode: mode,
+      roundIndex: roundIndex,
+      elapsed: round4(elapsed),
+      stats: Object.assign({}, grid.stats),
+    };
+  }
+
+  globalThis.__FSM_ACTIVE_SPATIAL_EXPLORE__ = {
+    CELL_UNKNOWN: CELL_UNKNOWN,
+    CELL_FREE: CELL_FREE,
+    CELL_OCCUPIED: CELL_OCCUPIED,
+    CELL_VERIFIED: CELL_VERIFIED,
+    CELL_CONFLICT: CELL_CONFLICT,
+    GRID_SIZE: GRID_SIZE,
+    CELL_M: CELL_M,
+    createSpatialMemoryGrid: createSpatialMemoryGrid,
+    fuseObsIntoSpatialGrid: fuseObsIntoSpatialGrid,
+    planAStarPath: planAStarPath,
+    pickExplorationWaypointAndPath: pickExplorationWaypointAndPath,
+    verifyPitchPolarity: verifyPitchPolarity,
+    readPitchInfo: readPitchInfo,
+  };
+
+  if (typeof registerSkill === "function") {
+    registerSkill("active_spatial_explore", active_spatial_explore);
+  }
+})();

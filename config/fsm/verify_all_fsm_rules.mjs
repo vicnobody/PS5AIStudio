@@ -85,6 +85,7 @@ const SKILL_FILES = [
   "opt_a_driving_shield.js",
   "opt_a_toggle_shield.js",
   "steal_and_sell_car.js",
+  "active_spatial_explore.js",
 ];
 
 function readFsmFile(name) {
@@ -29188,23 +29189,23 @@ test("Pit Stop 259 (v211 #2027/#2028 — 3/3 On-Foot BEV + Zero-Progress Wall/Ra
   assert.equal(goldEsc, 0, `GOLD SELL #11 healthy approach MUST emit 0 pos:onfoot_bev_pin_escape ticks, got ${goldEsc}`);
   assert.ok(goldRes && goldRes.ok === true && goldRes.reason === "target_docked", `GOLD SELL #11 must dock cleanly, got ${JSON.stringify(goldRes)}`);
 
-  // (d) Non-zombie menu/loading reset in opt_a_toggle_shield (bevWallPinFastSec zeroed cleanly) + waterfront cliff safety during breakout!
+  // (d) Non-zombie menu/loading reset in opt_a_toggle_shield (bevWallPinFastSec zeroed cleanly across menu under v213 0.18s threshold)!
   const hRst = createHost({ matcher: () => 0.0 });
   hRst.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
   let revBeforeMenu = 0, revImmediatelyAfterMenu = 0;
-  for (let i = 0; i < 12; i++) {
-    const isMenu = i === 4; // 4 ticks = 0.40s (<0.55s) pinned, then 1 tick menu, then 2 ticks (0.20s) pinned -> must NOT carry over 0.40s across menu!
+  for (let i = 0; i < 9; i++) {
+    const isMenu = i === 3; // 3 ticks @ 0.04s = 0.12s (<0.18s) pinned, then 1 tick menu, then 3 ticks (0.12s <0.18s) -> must NOT carry over across menu!
     const r = hRst.tick(makeObs({
-      dt: 0.10, s1: isMenu ? "menu" : "in_vehicle", engineRunning: !isMenu,
+      dt: 0.04, s1: isMenu ? "menu" : "in_vehicle", engineRunning: !isMenu,
       minimapDiff: 0.2, flowMagMean: 0.002, motion: 0.2, rawFrameDiff: 0.2,
       bev25cm: { wallPinZeroMotion: true, l5ContactLocked: true, frontStaticMax: 0.85, bestFwdClearM: 0.50, cmdArcBlocked: true, cmdArcClearM: 0.50 },
     }));
     if (r.done) break;
-    if (i < 4 && r.action.tag === "pos:ego_stuck_rev") revBeforeMenu++;
-    if (i > 4 && i <= 7 && r.action.tag === "pos:ego_stuck_rev") revImmediatelyAfterMenu++;
+    if (i < 3 && r.action.tag === "pos:ego_stuck_rev") revBeforeMenu++;
+    if (i > 3 && i <= 6 && r.action.tag === "pos:ego_stuck_rev") revImmediatelyAfterMenu++;
   }
-  assert.equal(revBeforeMenu, 0, "0.40s pin before menu must not fire yet");
-  assert.equal(revImmediatelyAfterMenu, 0, "menu tick MUST zero bevWallPinFastSec so 0.40s does not leak across menu!");
+  assert.equal(revBeforeMenu, 0, "0.12s pin before menu must not fire yet");
+  assert.equal(revImmediatelyAfterMenu, 0, "menu tick MUST zero bevWallPinFastSec so 0.12s does not leak across menu!");
 });
 
 test("Pit Stop 260 (v212 #2036/#2037 — 1/4 Concrete Tire-Corner `post_swim_inland_sprint` Cancel, Repeated Swim Re-Entry `rev180`, Mid-Channel Non-Abort & Tire Steal Veto on E269 c08..c17): (a) `post_swim_inland_sprint` facing BEV seawall (fs=0.95, bfc=0.25, R[4]=0, fl=0.004) cancels in ~1.4s into 2-phase `pos:swim_to_shore_reverse_180` (0 K6, 0 r2+l2), (b) repeated `swim_to_shore_sf` re-entry >=2x/30s bans forward inland sprint & immediately launches 11.5s `rev180` AND never aborts early on sunlit green canal water (`s1=on_foot, fs=0, r9max=0.83`), (c) GOLD #221 dry viaduct (`fs=0, mm=7.7, fl=0.016`) runs full inland sprint intact, (d) in-water rubber-tire `steal_car` veto & non-zombie `menu`/`in_vehicle` resets!", () => {
@@ -29521,6 +29522,232 @@ test("Pit Stop 260 (v212 #2039 — 4/4 E270 c04/c05 Pay 'n' Spray `服務 / 重�
   assert.ok(maxCircleHold >= 10, `main Pay 'n' Spray shop exit must HOLD circle >=1.0s (10 ticks) for 離開 ◎, got ${maxCircleHold}`);
   assert.equal(sawBailTri, true, "after exiting Pay 'n' Spray with own registered vehicle, MUST bail out via triangle!");
   assert.ok(walkTicks >= 20, `after bailing out of own registered vehicle, MUST walk away cleanly, got ${walkTicks}`);
+});
+
+test("Pit Stop 261 (v213 #2046 — 1/3 Active-Perception `active_spatial_explore`: 48x48 Spatial Memory Grid, Pure-Code A* Planner, RY Bird's-Eye Polarity Verification, 360°+±5° Micro-Parallax Scan & Real-Time Conflict Correction): (a) verifyPitchPolarity confirms normal & inverted RY camera polarity, (b) A* routes cleanly around occupied walls with clearance margin, (c) on-foot loop completes 360°+RY scan (`stage:qte_lockpick`, L=0, 0 K6) -> plans -> detects unexpected BEV obstacle conflict in predicted FREE cell -> backs out -> corrects grid -> runs ±5° micro-parallax -> re-plans & completes spot (0 K6, 0 r2+l2, 0 NaN), (d) driving & mixed modes + menu/loading non-zombie resets work cleanly!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const SP = h.sandbox.globalThis.__FSM_ACTIVE_SPATIAL_EXPLORE__;
+  assert.ok(SP && typeof SP.createSpatialMemoryGrid === "function", "must export __FSM_ACTIVE_SPATIAL_EXPLORE__");
+
+  // (a) RY bird's-eye polarity verification: normal (`ry=+0.55` pitches -8° -> -32° -> +1) & inverted (-8° -> +12° -> -1)
+  const polNorm = SP.verifyPitchPolarity({ pitchDeg: -8, vHorPx: 320, topDownActive: false }, { pitchDeg: -32, vHorPx: 210, topDownActive: true }, 0.55);
+  assert.equal(polNorm.verified, true);
+  assert.equal(polNorm.birdseyeSign, 1.0);
+  const polInv = SP.verifyPitchPolarity({ pitchDeg: -8, vHorPx: 320, topDownActive: false }, { pitchDeg: 10, vHorPx: 410, topDownActive: false }, 0.55);
+  assert.equal(polInv.verified, true);
+  assert.equal(polInv.birdseyeSign, -1.0);
+
+  // (b) 48x48 @ 0.5m Spatial Memory Grid + A* routing around a solid wall blocking direct path
+  const g = SP.createSpatialMemoryGrid();
+  assert.equal(g.size, 48);
+  assert.equal(g.cellM, 0.5);
+  for (let gx = 20; gx <= 28; gx++) g.setCell(gx, 28, SP.CELL_OCCUPIED); // wall 2m ahead across x=[-2..+2m]
+  const path = SP.planAStarPath(g, 24, 24, 24, 34, 1200);
+  assert.ok(Array.isArray(path) && path.length > 10, "A* must find valid detour path around solid wall!");
+  for (const pt of path) {
+    assert.notEqual(g.getCell(pt.gx, pt.gy), SP.CELL_OCCUPIED, "A* path must NEVER step on OCCUPIED cell!");
+  }
+
+  // (c) Full on_foot loop: 360°+RY scan -> walk -> unexpected BEV obstacle conflict -> backout + ±5° parallax + correction -> spot done!
+  h.start("active_spatial_explore", { mode: "on_foot", roundIndex: 3, maxSpots: 1, maxDurationSec: 20.0, spotMoveMaxSec: 6.0 });
+  let sawRyProbe = 0, sawScan360 = 0, sawMicroPar = 0, sawWalk = 0, sawBackout = 0, sawConfPar = 0;
+  let walkStartedAt = -1, resOnFoot = null;
+  let pitchSim = -5.0;
+  for (let i = 0; i < 220; i++) {
+    const injectConflict = walkStartedAt >= 0 && (i - walkStartedAt) >= 4 && (i - walkStartedAt) <= 6;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, flowMagMean: injectConflict ? 0.002 : 0.025,
+      upperHoodLCR: injectConflict ? [0.25, 0.20, 0.25] : [0.80, 0.85, 0.80],
+      corridorDepth9: injectConflict
+        ? [0.6, 0.5, 0.3, 0.2, 0.15, 0.2, 0.3, 0.5, 0.6]
+        : [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.4, 0.5, 0.6, 0.7, 0.7, 0.7, 0.6, 0.5, 0.4],
+      minimapGeo: { landConf: 0.90, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.80 },
+      bev: {
+        pitchDeg: pitchSim,
+        topDownActive: pitchSim <= -25.0,
+        bestFwdClearM: injectConflict ? 0.50 : 9.0,
+        cmdArcBlocked: injectConflict,
+        cmdArcClearM: injectConflict ? 0.50 : 9.0,
+        frontStaticMax: injectConflict ? 0.92 : 0.05,
+        wallPinZeroMotion: injectConflict,
+        l5ContactLocked: injectConflict,
+        leftClearM: 6.0,
+        rightClearM: 6.0,
+      },
+    }));
+    if (r.done) { resOnFoot = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `active_spatial_explore tick ${i} MUST have 0 K6 masks!`);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "strict 0 r2+l2");
+    if (r.action.ry > 0.1) pitchSim = Math.max(-45.0, pitchSim - 8.0);
+    if (r.action.ry < -0.1) pitchSim = Math.min(-5.0, pitchSim + 8.0);
+    if (r.action.tag === "pos:spatial_ry_polarity_probe") { assert.equal(r.action.lx, 0); assert.equal(r.action.ly, 0); sawRyProbe++; }
+    if (r.action.tag === "pos:spatial_scan_360_ry") { assert.equal(r.action.lx, 0); assert.equal(r.action.ly, 0); sawScan360++; }
+    if (r.action.tag === "pos:spatial_micro_parallax") { assert.equal(r.action.lx, 0); assert.equal(r.action.ly, 0); assert.ok(Math.abs(r.action.rx) <= 0.22); sawMicroPar++; }
+    if (r.action.tag === "pos:spatial_walk_exec") { if (walkStartedAt < 0) walkStartedAt = i; sawWalk++; }
+    if (r.action.tag === "pos:spatial_conflict_backout") sawBackout++;
+    if (r.action.tag === "pos:spatial_conflict_parallax") sawConfPar++;
+  }
+  assert.ok(sawRyProbe >= 3 && sawScan360 >= 20 && sawMicroPar >= 12, `must complete RY probe + 360° scan + ±5° parallax, got ry=${sawRyProbe} scan=${sawScan360} par=${sawMicroPar}`);
+  assert.ok(sawWalk >= 5 && sawBackout >= 5 && sawConfPar >= 6, `must walk, detect conflict, back out & run conflict ±5° parallax, got walk=${sawWalk} back=${sawBackout} confPar=${sawConfPar}`);
+  assert.ok(resOnFoot && resOnFoot.ok === true && resOnFoot.stats.memSpots >= 1, `must complete spot cleanly, got ${JSON.stringify(resOnFoot)}`);
+  assert.equal(resOnFoot.stats.ryPolarityVerified, true, "live pitchDeg must verify RY polarity!");
+  assert.ok(resOnFoot.stats.memConflicts >= 1 && resOnFoot.stats.memCorrected >= 1, `must record & correct live memory conflict, got ${JSON.stringify(resOnFoot.stats)}`);
+
+  // (d) Driving mode idle ±5° parallax -> opt_a_toggle_shield + manifest check!
+  const hDrv = createHost({ matcher: () => 0.0 });
+  hDrv.start("active_spatial_explore", { mode: "driving", roundIndex: 5, maxSpots: 1, maxDurationSec: 4.0 });
+  let sawDrvIdlePar = 0, sawDrvStep = 0;
+  for (let i = 0; i < 45; i++) {
+    const r = hDrv.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: i < 10 ? 0.0 : 0.25,
+      motion: i < 10 ? 0.2 : 5.0, minimapDiff: i < 10 ? 0.2 : 6.0, flowMagMean: i < 10 ? 0.002 : 0.03,
+      corridorDepth9: [0.8, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.8],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      bev: { bestFwdClearM: 12.0, cmdArcBlocked: false, cmdArcClearM: 12.0, frontStaticMax: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:spatial_driving_idle_parallax") sawDrvIdlePar++;
+    if (r.action.stage === "driving") sawDrvStep++;
+  }
+  assert.ok(sawDrvIdlePar >= 6 && sawDrvStep >= 10, `driving mode must run idle ±5° parallax then drive, got par=${sawDrvIdlePar} drv=${sawDrvStep}`);
+});
+
+test("Pit Stop 261 (v213 #2046 — 2/3 Ultra-Fast Wall Cutoff (<0.10s Stage 1 Pre-Impact Cut, 0.18s/0.25s Stage 2 Reverse, 0.35s Stage 3 Zero-Flow Burnout)): (a) cmdArcBlocked<=1.50m no-escape cuts r2=0 in <=0.10s (pos:bev_pre_impact_cutoff, 0 r2+l2, 0 K6), (b) L5 wall-pin reverses in <=0.22s & wallPin/blk<=1.25m reverses in <=0.30s, (c) live zero-flow tire burnout (tireScreech=0.26, flow=0.005, mm=0.30) cuts gas & reverses in <=0.40s, (d) moving road & Pay 'n' Spray bay emit 0 false cutoffs!", () => {
+  // (a) Stage 1 Pre-Impact Predictive Throttle Cut (<0.10s) when rolling toward solid wall at 1.20m
+  const hPre = createHost({ matcher: () => 0.0 });
+  hPre.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let preCutTick = -1;
+  for (let i = 0; i < 6; i++) {
+    const r = hPre.tick(makeObs({
+      dt: 0.033, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22, motion: 3.5, minimapDiff: 3.0, flowMagMean: 0.025,
+      upperHoodLCR: [0.45, 0.42, 0.45],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.45, 0.42, 0.45, 0.5, 0.5, 0.5],
+      corridorRoad9: [0.4, 0.5, 0.6, 0.7, 0.7, 0.7, 0.6, 0.5, 0.4],
+      bev: { cmdArcBlocked: true, cmdArcClearM: 1.20, bestFwdClearM: 1.40, frontStaticMax: 0.78, leftClearM: 4.0, rightClearM: 1.0 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:bev_pre_impact_cutoff") {
+      assert.equal(r.action.r2, 0, "pre-impact cutoff MUST cut r2=0 immediately!");
+      assert.ok(r.action.l2 >= 0.45, "rolling pre-impact cutoff should apply mutually-exclusive brake");
+      preCutTick = i;
+      break;
+    }
+  }
+  assert.ok(preCutTick >= 0 && preCutTick <= 2, `Stage 1 pre-impact cutoff MUST fire in <=0.10s (tick 0..2 @ 30Hz), got tick=${preCutTick}`);
+
+  // (b) Stage 2 Ultra-Fast 0.18s (L5) & 0.25s (wallPin/blk<=1.25m) Impact Reverse!
+  const hL5Fast = createHost({ matcher: () => 0.0 });
+  hL5Fast.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let l5Tick = -1;
+  for (let i = 0; i < 15; i++) {
+    const r = hL5Fast.tick(makeObs({
+      dt: 0.033, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.06, motion: 1.5, minimapDiff: 0.30, flowMagMean: 0.003,
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      bev: { wallPinZeroMotion: true, l5ContactLocked: true, cmdArcBlocked: true, cmdArcClearM: 0.75, frontStaticMax: 0.90, bestFwdClearM: 0.75 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:ego_stuck_rev") { l5Tick = i; break; }
+  }
+  assert.ok(l5Tick >= 4 && l5Tick <= 7, `Stage 2 L5 reverse MUST fire at ~0.18s (ticks 4..7 @ 30Hz), got tick=${l5Tick}`);
+
+  const hWpFast = createHost({ matcher: () => 0.0 });
+  hWpFast.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let wpTick = -1;
+  for (let i = 0; i < 15; i++) {
+    const r = hWpFast.tick(makeObs({
+      dt: 0.033, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.05, motion: 1.2, minimapDiff: 0.25, flowMagMean: 0.004,
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      bev: { wallPinZeroMotion: true, l5ContactLocked: false, cmdArcBlocked: false, cmdArcClearM: 8.0, bestFwdClearM: 2.0 },
+    }));
+    if (r.action.tag === "pos:ego_stuck_rev") { wpTick = i; break; }
+  }
+  assert.ok(wpTick >= 6 && wpTick <= 9, `Stage 2 wallPin reverse MUST fire at ~0.25s (ticks 6..9 @ 30Hz), got tick=${wpTick}`);
+
+  // (c) Stage 3 Live Zero-Flow Burnout Cutoff (`0.35s` with `tireScreech=0.26, flow=0.005, mm=0.30`)!
+  const hBurn = createHost({ matcher: () => 0.0 });
+  hBurn.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let burnTick = -1;
+  for (let i = 0; i < 20; i++) {
+    const r = hBurn.tick(makeObs({
+      dt: 0.033, s1: "in_vehicle", modelVersion: "V3.3-FlowWarp-PhysRisk", engineRunning: true,
+      egoSpeed: 0.04, motion: 0.70, minimapDiff: 0.30, flowMagMean: 0.005,
+      upperHoodLCR: [0.70, 0.72, 0.70],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      audio: { active: true, tireScreech: 0.26, engineRpm: 0.50, crashImpact: 0.0 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:ego_stuck_rev") { burnTick = i; break; }
+  }
+  assert.ok(burnTick >= 9 && burnTick <= 13, `Stage 3 zero-flow tire burnout MUST fire at ~0.35s (ticks 9..13 @ 30Hz), got tick=${burnTick}`);
+
+  // (d) Pay 'n' Spray bay approach (`destInMinimap=true`) emits 0 false pre-impact cutoffs!
+  const hBayP = createHost({ matcher: () => 0.0 });
+  hBayP.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let bayCut = 0;
+  for (let i = 0; i < 10; i++) {
+    const r = hBayP.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.12, motion: 1.5, minimapDiff: 2.0, flowMagMean: 0.015,
+      route: { active: false, destInMinimap: true, destDistNorm: 0.20, destBearing: 0.0 },
+      bev: { cmdArcBlocked: true, cmdArcClearM: 1.0, bestFwdClearM: 1.2, frontStaticMax: 0.85 },
+    }));
+    if (r.action.tag === "pos:bev_pre_impact_cutoff") bayCut++;
+  }
+  assert.equal(bayCut, 0, "Pay 'n' Spray bay approach MUST emit 0 false bev_pre_impact_cutoff ticks!");
+});
+
+test("Pit Stop 261 (v213 #2046 — 3/3 Driving Low-Speed / Idle ±5° Micro-Parallax Hook Strictly OFF at High Speed): (a) stopped/idle car (`r2=0, l2=0, egoSpeed=0.02`) with `enableDrivingMicroParallax=true` runs K6-clean `pos:driving_parallax_scan` (`stage:qte_lockpick, rx=±0.18, 0 K6, 0 r2+l2`), (b) high-speed driving (`egoSpeed=0.35`) emits ZERO `pos:driving_parallax_scan` ticks even with `enableDrivingMicroParallax=true`!", () => {
+  // (a) Stopped/idle car -> executes crisp 0.80s ±5° micro-parallax wobble
+  const hIdle = createHost({ matcher: () => 0.0 });
+  hIdle.start("opt_a_toggle_shield", {
+    durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true,
+    enableDrivingMicroParallax: true,
+    toggles: { throttleFloor: false, corridorSF: false },
+  });
+  let posRx = 0, negRx = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = hIdle.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.02, motion: 0.2, minimapDiff: 0.2, flowMagMean: 0.002,
+      actConf: 0.95, oodConf: 0.95, mlAct: { lx: 0, r2: 0, l2: 0, buttons: [] },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:driving_parallax_scan") {
+      assert.equal(r.action.stage, "qte_lockpick");
+      assert.equal(r.action.r2, 0);
+      assert.equal(r.action.l2, 0);
+      if (r.action.rx > 0.10) posRx++;
+      if (r.action.rx < -0.10) negRx++;
+    }
+  }
+  assert.ok(posRx >= 3 && negRx >= 3, `idle vehicle must sweep +0.18 & -0.18 micro-parallax, got +${posRx}/-${negRx}`);
+
+  // (b) High-speed driving (`egoSpeed=0.35`) -> STRICTLY 0 parallax ticks!
+  const hFast = createHost({ matcher: () => 0.0 });
+  hFast.start("opt_a_toggle_shield", {
+    durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true,
+    enableDrivingMicroParallax: true,
+    toggles: { throttleFloor: false, corridorSF: false },
+  });
+  let fastPar = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = hFast.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.35, motion: 8.0, minimapDiff: 9.0, flowMagMean: 0.04,
+      actConf: 0.95, oodConf: 0.95, mlAct: { lx: 0, r2: 0, l2: 0, buttons: [] },
+    }));
+    if (r.action.tag === "pos:driving_parallax_scan") fastPar++;
+  }
+  assert.equal(fastPar, 0, "high-speed driving (egoSpeed=0.35) MUST emit 0 driving_parallax_scan ticks!");
 });
 
 let passed = 0;

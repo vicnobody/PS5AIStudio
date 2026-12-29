@@ -552,6 +552,11 @@
     let treeCanopyPinSec = 0;
     let physicalZeroDispPinSec = 0;
     let bevWallPinFastSec = 0;
+    let bevPreImpactSec = 0;
+    let audioBurnoutFastSec = 0;
+    let drivingParallaxLeftSec = 0;
+    let drivingParallaxCooldownSec = 0;
+    let drivingParallaxTotalDur = 0.80;
     let grassHedgeWheelspinSec = 0;
     let falseInVehImpostorSec = 0;
     let recentHotwireGraceSec = Number(c.recentHotwireGraceSec) || 0;
@@ -1086,6 +1091,9 @@
         closeBayOffsetPhase1LeftSec = 0;
         closeBayOffsetPhase2LeftSec = 0;
         bevWallPinFastSec = 0;
+        bevPreImpactSec = 0;
+        audioBurnoutFastSec = 0;
+        drivingParallaxLeftSec = 0;
       }
       if (obs.s1 === "loading" || obs.s1 === "cutscene") {
         globalThis.__FSM_HUD_DIST_STATE__ = null;
@@ -1101,6 +1109,9 @@
         closeBayOffsetPhase1LeftSec = 0;
         closeBayOffsetPhase2LeftSec = 0;
         bevWallPinFastSec = 0;
+        bevPreImpactSec = 0;
+        audioBurnoutFastSec = 0;
+        drivingParallaxLeftSec = 0;
         unifiedSlew.initialized = false;
         unifiedSlew.lx = 0.0;
         unifiedSlew.holdSign = 0;
@@ -5200,20 +5211,52 @@
           (fastCrashBaseCond && obstacleAheadForFast && mmFastPin < 0.45 && (fastCrashStuckSec + 1e-6) >= needFastObstacleSec) ||
           (fastCrashBaseCond && !obstacleAheadForFast && mmFastPin < 0.20 && (openRoadDeadStopSec + 1e-6) >= 1.60)
         );
-        // v188-hybrid-mutex-audio-burnout-fast-menu (#1600/#1601 Fix 2 — Audio Wheelspin / Burnout Stuck Detector):
-        // Detect wheels spinning in place (`tireScreech >= 0.28 || engineRpm >= 0.65`) while physically stalled
-        // (`egoSpeed < 0.09 && mm < 0.55 && motion < 1.3`, `act.r2 >= 0.20 && act.l2 < 0.15`) for `>= 1.0s`
-        // -> immediate `ego_stuck_rev` in BOTH 100% SF and Hybrid `neural_passthrough`!
+        // v188-hybrid-mutex-audio-burnout-fast-menu + v213 Stage 3 (#2046 Ultra-Fast 0.35s Burnout Cutoff):
+        // - Live zero-flow path (`hasFlowTopNow && flow < 0.012 && mm < 0.45`): `tireScreech >= 0.25 || engineRpm >= 0.60`
+        //   cuts `r2 = 0` and reverses in **`0.35s`**!
+        // - Legacy fallback (when `flowMagMean` is absent): retains `1.0s` (`tireScreech >= 0.28 || engineRpm >= 0.65`).
         const audioTireScreechHot = Boolean(
           audioStuckNow && (Number(audioStuckNow.tireScreech) || 0) >= 0.28
+        );
+        const audioTireScreechFast = Boolean(
+          audioStuckNow && (Number(audioStuckNow.tireScreech) || 0) >= 0.25
         );
         const audioWheelspinActive = Boolean(
           audioStuckNow &&
           (audioTireScreechHot || (Number(audioStuckNow.engineRpm) || 0) >= 0.65)
         );
+        const audioWheelspinFast = Boolean(
+          audioStuckNow &&
+          (audioTireScreechFast || (Number(audioStuckNow.engineRpm) || 0) >= 0.60)
+        );
         const audioMmStalled = hasMmFastPin ? (mmFastPin < 0.55) : true;
         const audioEgoStalled = egoInfo.hasEgoField ? (egoInfo.egoSpeed < 0.09) : true;
         const audioBurnoutUphillSafe = Boolean(!openRoadRollingUphill || audioTireScreechHot || (hasMmFastPin && mmFastPin < 0.35));
+        const audioBurnoutFastCond = Boolean(
+          inDrivingContext &&
+          egoStuckRecoveryOn &&
+          egoUnstuckCooldownSec <= 0 &&
+          !k3EngineOff &&
+          (allowStuckReverseNow || audioTireScreechFast) &&
+          !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) &&
+          audioWheelspinFast &&
+          audioBurnoutUphillSafe &&
+          egoInfo.isV33Active &&
+          Number(act.r2) >= 0.20 &&
+          Number(act.l2) < 0.15 &&
+          audioEgoStalled &&
+          hasFlowTopNow &&
+          flowTopNow < 0.012 &&
+          hasMmFastPin &&
+          mmFastPin < 0.45 &&
+          motion < 1.8
+        );
+        if (audioBurnoutFastCond) {
+          audioBurnoutFastSec += dt;
+        } else {
+          audioBurnoutFastSec = 0;
+        }
+        const audioBurnoutFastTriggered = Boolean(audioBurnoutFastCond && (audioBurnoutFastSec + 1e-6) >= 0.35);
         const audioBurnoutBaseCond = Boolean(
           inDrivingContext &&
           egoStuckRecoveryOn &&
@@ -5235,26 +5278,27 @@
         } else {
           audioBurnoutStuckSec = 0;
         }
-        const audioBurnoutTriggered = Boolean(audioBurnoutBaseCond && (audioBurnoutStuckSec + 1e-6) >= 1.0);
-        // v194 (E225 c14[4050..4351] -> c15[0..140] `9.6s` police-roadblock dead-stop cure)
-        // + v210 Fix 1 (#2003 E264 wall-pin speedup): Tighten `physicalZeroDispPin` fallback from `2.5s -> 1.45s`
-        // (max across all 19 GOLD corridor clips = 1.40s -> 0 FP!) and add instant 3D-Voxel `bevWallPinFastTrigger`:
+        const audioBurnoutTriggered = Boolean(
+          audioBurnoutFastTriggered ||
+          (audioBurnoutBaseCond && (audioBurnoutStuckSec + 1e-6) >= 1.0)
+        );
+        // v194 + v210 + v213 Stage 2 (#2046 Ultra-Fast 0.18s–0.25s BEV Wall-Pin Impact Reverse):
         //   Path A (all BEV versions): `(wallPin || l5 || blk<=1.25)` + strict zero-minimap stall
         //          (`(flow < 0.010 && mm < 0.45) || (egoSpeed < 0.08 && mm < 0.55)`).
         //   Path B (3D-voxel hard contact, immune to minimap traffic jitter):
         //          `((l5 && (wallPin || bestFwdClearM <= 2.5)) || blk<=1.25)` + `flow < 0.008 && egoSpeed < 0.12`.
-        // Triggers crisp 2-phase `pos:ego_stuck_rev` in `0.45s` (`l5`/`audioCrashHard`) or `0.55s` (`wallPin`/`blk<=1.25`)!
+        // Triggers crisp 2-phase `pos:ego_stuck_rev` in `0.18s` (`l5`/`audioCrashHard`) or `0.25s` (`wallPin`/`blk<=1.25`)!
         const bevWpNow = readObsBev(obs);
         const bevWpFlag = Boolean(obs.wallPinZeroMotion === true || (bevWpNow && bevWpNow.wallPinZeroMotion === true));
         const bevL5Flag = Boolean(bevWpNow && bevWpNow.l5ContactLocked === true);
-        const bevBlk125Flag = Boolean(
+        const bevHasCmdClear = Boolean(
           bevWpNow &&
-          bevWpNow.cmdArcBlocked === true &&
           bevWpNow.cmdArcClearM !== null &&
           bevWpNow.cmdArcClearM !== undefined &&
-          Number.isFinite(Number(bevWpNow.cmdArcClearM)) &&
-          Number(bevWpNow.cmdArcClearM) <= 1.25
+          Number.isFinite(Number(bevWpNow.cmdArcClearM))
         );
+        const bevCmdClearMVal = bevHasCmdClear ? Number(bevWpNow.cmdArcClearM) : 99.0;
+        const bevBlk125Flag = Boolean(bevWpNow && bevWpNow.cmdArcBlocked === true && bevHasCmdClear && bevCmdClearMVal <= 1.25);
         const bevBestFwdClearM = (
           bevWpNow &&
           bevWpNow.bestFwdClearM !== null &&
@@ -5263,7 +5307,21 @@
         )
           ? Number(bevWpNow.bestFwdClearM)
           : 99.0;
-        const bevAnyPinNow = Boolean(bevWpFlag || bevL5Flag || bevBlk125Flag);
+        const bevFsMaxNow = (
+          bevWpNow &&
+          bevWpNow.frontStaticMax !== null &&
+          bevWpNow.frontStaticMax !== undefined &&
+          Number.isFinite(Number(bevWpNow.frontStaticMax))
+        )
+          ? Number(bevWpNow.frontStaticMax)
+          : 0.0;
+        const bevWpObstacleCorroborated = Boolean(
+          bevFsMaxNow >= 0.35 ||
+          bevBestFwdClearM <= 2.5 ||
+          uC < 0.50 ||
+          Math.min(uL, uR) < 0.40
+        );
+        const bevAnyPinNow = Boolean((bevWpFlag && bevWpObstacleCorroborated) || bevL5Flag || bevBlk125Flag);
         const bevHardContactNow = Boolean(
           bevBlk125Flag ||
           (bevL5Flag && (bevWpFlag || bevBestFwdClearM <= 2.5))
@@ -5303,10 +5361,62 @@
         } else {
           bevWallPinFastSec = 0;
         }
-        const bevWallPinNeedSec = (bevL5Flag || audioCrashHard) ? 0.45 : 0.55;
+        const bevWallPinNeedSec = (bevL5Flag || audioCrashHard) ? 0.18 : 0.25;
         const bevWallPinFastTriggered = Boolean(
           bevWallPinFastBase && (bevWallPinFastSec + 1e-6) >= bevWallPinNeedSec
         );
+        // v213 Stage 1 (#2046 Pre-Impact Predictive Throttle Cut < 0.10s):
+        // When `cmdArcBlocked && cmdArcClearM <= 1.50m` (no immediate open turn `bestFwdClearM <= 2.20m`) OR
+        // `l5ContactLocked` with imminent closing (`closingRateC >= 0.06 || fs >= 0.55 || uC < 0.48 || wallPinZeroMotion`),
+        // immediately cut `r2 = 0` in `< 0.10s` (`0.05s` dwell) BEFORE pressing gas into the wall!
+        // Evaluated cleanly AFTER `bevWallPinFastBase` reads `act.r2` so Stage 2 0.18s–0.25s reverse is never starved!
+        const hasClosingPreImp = obs.closingRateC !== undefined && obs.closingRateC !== null && Number.isFinite(Number(obs.closingRateC));
+        const closingPreImp = hasClosingPreImp ? Number(obs.closingRateC) : 0.0;
+        const bevNoEscapeArc15 = Boolean(
+          bevWpNow &&
+          bevWpNow.cmdArcBlocked === true &&
+          bevHasCmdClear &&
+          bevCmdClearMVal <= 1.50 &&
+          bevBestFwdClearM <= 2.20 &&
+          (bevFsMaxNow >= 0.45 || uC < 0.50 || (egoInfo.hasEgoField && egoInfo.egoSpeed < 0.12))
+        );
+        const bevForwardWideOpenClear = Boolean(
+          !(bevWpNow && bevWpNow.cmdArcBlocked === true) &&
+          bevBestFwdClearM >= 3.5 &&
+          bevFsMaxNow < 0.25 &&
+          uC >= 0.65
+        );
+        const bevL5ClosingImp = Boolean(
+          bevL5Flag &&
+          !bevForwardWideOpenClear && (
+            closingPreImp >= 0.06 ||
+            bevFsMaxNow >= 0.55 ||
+            uC < 0.48 ||
+            bevWpFlag ||
+            bevBestFwdClearM <= 1.80
+          )
+        );
+        const bevPreImpactBase = Boolean(
+          inDrivingContext &&
+          !allDrivingOff &&
+          egoStuckRecoveryOn &&
+          !k3EngineOff &&
+          !bevWallPinFastTriggered &&
+          !audioBurnoutTriggered &&
+          !fastCrashTriggered &&
+          !liveDestInH &&
+          !(obs.route && obs.route.destInMinimap === true) &&
+          sinceCloseBaySec > 25.0 &&
+          Number(act.r2) >= 0.12 &&
+          Number(act.l2) < 0.10 &&
+          (bevNoEscapeArc15 || bevL5ClosingImp)
+        );
+        if (bevPreImpactBase) {
+          bevPreImpactSec += dt;
+        } else {
+          bevPreImpactSec = 0;
+        }
+        const bevPreImpactTriggered = Boolean(bevPreImpactBase && (bevPreImpactSec + 1e-6) >= 0.05);
         const physicalZeroDispPinBase = Boolean(
           inDrivingContext &&
           egoStuckRecoveryOn &&
@@ -5497,8 +5607,10 @@
               egoStuckTimer = 0;
               fastCrashStuckSec = 0;
               audioBurnoutStuckSec = 0;
+              audioBurnoutFastSec = 0;
               physicalZeroDispPinSec = 0;
               bevWallPinFastSec = 0;
+              bevPreImpactSec = 0;
               grassHedgeWheelspinSec = 0;
               openRoadDeadStopSec = 0;
               wallWedgeTimer = 0;
@@ -5520,6 +5632,23 @@
           // and `openRoadDeadStopSec` manage their own `else` resets above so Hybrid `r2=0.20..0.49`
           // (`egoStuckCond=false`) NEVER wipes them to 0 before they reach their 0.65s/1.0s/1.6s thresholds!
           egoStuckTimer = 0;
+          if (bevPreImpactTriggered) {
+            // v213 Stage 1 (#2046 Pre-Impact Predictive Throttle Cut < 0.10s):
+            // Stop pressing gas (`r2 = 0`) BEFORE wall impact; apply mutually-exclusive brake only if rolling (`egoSpeed >= 0.14`)!
+            act.r2 = 0.0;
+            if (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.14 && fwdBrakeCooldownSec <= 0) {
+              act.l2 = Number(clamp(0.45 + 0.35 * (1.0 - Math.min(bevCmdClearMVal, 1.50) / 1.50), 0.45, 0.80).toFixed(3));
+            } else {
+              act.l2 = 0.0;
+            }
+            if (bevWpNow && bevWpNow.leftClearM !== undefined && bevWpNow.rightClearM !== undefined &&
+                Number.isFinite(Number(bevWpNow.leftClearM)) && Number.isFinite(Number(bevWpNow.rightClearM)) &&
+                Math.abs(Number(bevWpNow.rightClearM) - Number(bevWpNow.leftClearM)) >= 0.50) {
+              act.lx = Number(bevWpNow.rightClearM) >= Number(bevWpNow.leftClearM) ? 0.65 : -0.65;
+            }
+            activeTag = makeTag("bev_pre_impact_cutoff", toggles, true);
+            emergencyShieldActive = true;
+          }
         }
 
         // Rule G: bumperUnstuck (V3.0 fallback ONLY when V3.3 egoStuckRecovery is not active — prevents false reverse at motion 1.2..3.0!)
@@ -5569,8 +5698,10 @@
         egoStuckTimer = 0;
         fastCrashStuckSec = 0;
         audioBurnoutStuckSec = 0;
+        audioBurnoutFastSec = 0;
         physicalZeroDispPinSec = 0;
         bevWallPinFastSec = 0;
+        bevPreImpactSec = 0;
         openRoadDeadStopSec = 0;
         if (motion >= bumperStuckMotionThresh || !inDrivingContext) {
           stuckThrottleSec = 0;
@@ -8043,6 +8174,72 @@
           act.r2 = 0;
           act.l2 = 0;
         }
+      }
+
+      // v213 Stage 4 (#2046 Driving Low-Speed / Stuck / Idle ±5° Micro-Parallax Hook):
+      // Trigger STRICTLY when stopped/idle (`r2 < 0.05 && l2 < 0.05 && egoSpeed < 0.10`), NEVER at high speed,
+      // NEVER interrupting pre-impact/fast wall-pin reverse, and NEVER during Pay 'n' Spray bay approach,
+      // using K6-clean `stage: "qte_lockpick"` (`0` K6 masks, `0%` r2+l2)!
+      const ovRootPar = globalThis.__FSM_OVERRIDES__;
+      const liveNodeOvPar = (ovRootPar && typeof ovRootPar === "object" && ovRootPar.nodeParams && typeof ovRootPar.nodeParams === "object")
+        ? ovRootPar.nodeParams.opt_a_toggle_shield
+        : null;
+      const drivingParallaxEnabled = Boolean(
+        c.enableDrivingMicroParallax === true ||
+        (liveNodeOvPar && liveNodeOvPar.enableDrivingMicroParallax === true)
+      );
+      if (drivingParallaxCooldownSec > 0) {
+        drivingParallaxCooldownSec = Math.max(0, drivingParallaxCooldownSec - dt);
+      }
+      const bevParNow = readObsBev(obs);
+      const bevParPinned = Boolean(
+        bevParNow && (
+          bevParNow.wallPinZeroMotion === true ||
+          bevParNow.l5ContactLocked === true ||
+          (bevParNow.cmdArcBlocked === true && Number.isFinite(Number(bevParNow.cmdArcClearM)) && Number(bevParNow.cmdArcClearM) <= 1.50)
+        )
+      );
+      const drivingSlowOrStoppedNow = Boolean(
+        inDrivingContext &&
+        !allDrivingOff &&
+        !k3EngineOff &&
+        obs.s1 === "in_vehicle" &&
+        !liveDestInH &&
+        !(obs.route && obs.route.destInMinimap === true) &&
+        egoInfo.hasEgoField &&
+        egoInfo.egoSpeed < 0.10 &&
+        (!hasFlowTopNow || flowTopNow < 0.015) &&
+        Number(act.r2) < 0.05 &&
+        Number(act.l2) < 0.05 &&
+        bevWallPinFastSec <= 0 &&
+        bevPreImpactSec <= 0
+      );
+      if (!drivingSlowOrStoppedNow) {
+        drivingParallaxLeftSec = 0;
+      } else if (drivingParallaxLeftSec <= 0 && drivingParallaxCooldownSec <= 0 && drivingParallaxEnabled) {
+        drivingParallaxTotalDur = 0.80;
+        drivingParallaxLeftSec = drivingParallaxTotalDur;
+      }
+      if (drivingParallaxLeftSec > 0 && drivingSlowOrStoppedNow) {
+        const halfPar = drivingParallaxTotalDur * 0.5;
+        const rxPar = drivingParallaxLeftSec > halfPar ? 0.18 : -0.18;
+        drivingParallaxLeftSec = Math.max(0, drivingParallaxLeftSec - dt);
+        if (drivingParallaxLeftSec <= 0) {
+          drivingParallaxCooldownSec = 6.0;
+        }
+        yield {
+          lx: 0,
+          ly: 0,
+          rx: rxPar,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: [],
+          stage: "qte_lockpick",
+          tag: "pos:driving_parallax_scan",
+        };
+        elapsed += dt;
+        continue;
       }
 
       if (allowUnmaskedBailoutAblation) {

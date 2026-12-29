@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "bundleVersion": "2026.12.29-sprint-v208-canal-pier-inland-retreat-and-railing-breakout",
+  "bundleVersion": "2026.12.29-sprint-v213-active-spatial-explore-and-instant-wall-cutoff",
   "description": "100% SF End-to-End Sell Car + Survival SFs (evade_police_sf, swim_to_shore_sf) dependency-ordered hot-load bundle for 0.2s pit-stop deployment via POST /api/v3/fsm/load.",
   "loadEndpoint": "/api/v3/fsm/load",
   "overridesEndpoint": "/api/v3/fsm/overrides",
@@ -19,7 +19,8 @@
     "skill_survival_sf.js",
     "steal_car.js",
     "opt_a_toggle_shield.js",
-    "steal_and_sell_car.js"
+    "steal_and_sell_car.js",
+    "active_spatial_explore.js"
   ],
   "expectedRegisteredSkills": [
     "qte_lockpick",
@@ -36,7 +37,8 @@
     "sell_car_menu",
     "set_paynspray_waypoint",
     "steal_and_sell_car",
-    "main_loop"
+    "main_loop",
+    "active_spatial_explore"
   ],
   "hotReloadRequestBody": {
     "entrySkill": "main_loop",
@@ -54,7 +56,8 @@
       "skill_survival_sf.js",
       "steal_car.js",
       "opt_a_toggle_shield.js",
-      "steal_and_sell_car.js"
+      "steal_and_sell_car.js",
+      "active_spatial_explore.js"
     ]
   }
 }
