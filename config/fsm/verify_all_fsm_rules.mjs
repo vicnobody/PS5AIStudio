@@ -32674,6 +32674,157 @@ test("FSM v225h (#2325 Pit-Stop #292 — E292 Open-Arc Escape, Wanted Breakout, 
   }
 });
 
+test("FSM v225i (#2347 Pit-Stop #293 — E293 Post-Carjack >=4s Driveaway + Post-Map Anti-Pullout + Cinderblock Alcove 180° Breakout + L10196/CBF Closure): (a) fresh steal with live BEV drives >=4.0s (or >=25m) BEFORE opening Pause Map, (b) map->in_vehicle re-arms 4.0s post-map anti-pullout driveaway overriding mpc_traffic_yield/camera_align while strictly obeying BEV CBF, (c) mouse_maze_escape commits to continuous single-direction 180° turn on >=4s alcove/pitch oscillation then walks out, (d) L10196 anti-carjack getaway on mpc_rear_peek with cC=0.0 NEVER bypasses BEV CBF (r2=0) & mpc_fence_parallel_detour/ego_unstuck_pullout clamp cC<=2.25 to r2=0!", () => {
+  // (a) Stage 3a drives >=4.0s seated before opening Pause Map on live BEV steal (and exits early once >=25m!)
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    let mapCalledAt = null;
+    let driveSec = 0;
+    h.sandbox.registerSkill("lock_and_approach_target", function* () {
+      yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_approach" };
+      return { ok: true, reason: "target_docked" };
+    });
+    h.sandbox.registerSkill("steal_car", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
+      return { ok: true, hotwired: true, reason: "boarded_in_vehicle" };
+    });
+    h.sandbox.registerSkill("set_paynspray_waypoint", function* () { mapCalledAt = driveSec; return { ok: true }; });
+    h.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxSearchAttempts: 1, maxDriveSlices: 1, drive: { durationSec: 0.2 } });
+    for (let i = 0; i < 120; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: i < 2 ? "on_foot" : "in_vehicle", engineRunning: i >= 2, egoSpeed: 0.05, minimapDiff: 6.0, minimapGpsConf: 0.0, motion: 4.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5, fwdArcClearM: [6, 7, 7.5, 7.5, 7.5, 7, 6], staticCells: 80 },
+      }));
+      if (r.done) break;
+      if (i >= 2 && mapCalledAt === null && r.action.stage === "driving") driveSec += 0.05;
+      if (mapCalledAt !== null) break;
+    }
+    assert.ok(mapCalledAt !== null && mapCalledAt >= 3.9, `fresh live-BEV carjack MUST drive >=3.9s before opening Map, got ${mapCalledAt}`);
+  }
+
+  // (b) Post-map-close anti-pullout overrides stationary yield/camera_align when open (`bfc=4.5m`) & obeys CBF when blocked (`cC=1.5m`)
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 6.0, forceCorridorSF: false, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    // Tick 0: on Map
+    h.tick(makeObs({ dt: 0.05, s1: "map", egoSpeed: 0.0 }));
+    // Tick 1..5: Map closes into `in_vehicle` with open road (`bfc=4.5m, cC=4.0m`) + crossing track trying to trigger `mpc_traffic_yield`!
+    let sawDriveaway = false;
+    for (let i = 0; i < 6; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.06, motion: 3.0, minimapDiff: 4.0, roadFrac: 0.35,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: false, cmdArcClearM: 4.0, bestFwdClearM: 4.5,
+          fwdArcClearM: [3.5, 4.0, 4.0, 4.0, 4.5, 4.0, 3.5], staticCells: 120, dynCells: 40,
+          tracks: [{ id: 1, cls: 1, x: -1.5, y: 4.5, vx: 1.8, vy: 0.0, ttcSec: 0.8 }],
+        },
+      }));
+      assert.equal(r.action.r2 > 0 && r.action.l2 > 0, false, "0% r2+l2");
+      if (r.action.r2 >= 0.28 && r.action.l2 === 0) sawDriveaway = true;
+    }
+    assert.equal(sawDriveaway, true, "post-Map close MUST drive away (>=0.28 r2) overriding stationary yield when bfc>=4.0m!");
+    // Tick 6: Wall suddenly closes to `cC=1.5m` -> BEV CBF MUST STILL cut `r2 === 0.0`!
+    const rBlk = h.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.06, motion: 3.0, minimapDiff: 4.0, roadFrac: 0.35,
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 1.5, fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5], staticCells: 400 },
+    }));
+    assert.equal(rBlk.action.r2, 0.0, `post-Map driveaway MUST still obey BEV CBF at cC=1.5m (got r2=${rBlk.action.r2})`);
+  }
+
+  // (c) `mouse_maze_escape` 3-sided dark cinderblock alcove (`pitchDeg=-36°`, 2+ walls `<2.5m`) commits to single-direction 180° turn then walks out!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("mouse_maze_escape", { maxDurationSec: 14.0, exitDispM: 10.0 });
+    let singleDirPivots = 0, lockedSign = 0, sawWalkout = false, finalRes = null;
+    for (let i = 0; i < 240; i++) {
+      // Alcove commits to single-direction 180° turn at i=46 (after 2nd pitch bounce); exit opens at i=100 (~2.7s into sweep) -> immediate walkout!
+      const openNow = i >= 100;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", egoSpeed: openNow ? 0.14 : 0.0, flowMagMean: openNow ? 0.03 : 0.0, roadFrac: openNow ? 0.35 : 0.02,
+        bev: openNow
+          ? { bev3dVoxelActive: true, cmdArcClearM: 7.5, bestFwdClearM: 7.5, leftClearM: 5.0, rightClearM: 5.0, fwdArcClearM: [5, 6, 7, 7.5, 7, 6, 5], pitchDeg: -2.0, frontStaticMax: 0.15, wallPinZeroMotion: false }
+          : { bev3dVoxelActive: true, cmdArcClearM: 0.75, bestFwdClearM: 1.25, leftClearM: 1.0, rightClearM: 1.25, fwdArcClearM: [1, 1, 0.75, 0.75, 1, 1.25, 1], pitchDeg: -36.0, frontStaticMax: 0.85, wallPinZeroMotion: true },
+      }));
+      if (r.done) { finalRes = r.value; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 violations in alcove breakout");
+      if (r.action.tag === "pos:mouse_maze_pivot" && i >= 46 && i < 100) {
+        const sgn = r.action.rx >= 0 ? 1 : -1;
+        if (lockedSign === 0) lockedSign = sgn;
+        assert.equal(sgn, lockedSign, "committed alcove 180° turn MUST lock a single yaw direction without oscillating!");
+        singleDirPivots++;
+      }
+      if (r.action.tag === "pos:mouse_maze_alcove_walkout" && r.action.ly <= -0.9) sawWalkout = true;
+    }
+    assert.ok(singleDirPivots >= 25, `alcove trap MUST execute continuous single-direction 180° turn (>=25 ticks), got ${singleDirPivots}`);
+    assert.equal(sawWalkout, true, "alcove breakout MUST transition to pos:mouse_maze_alcove_walkout once >=4.5m exit opens!");
+  }
+
+  // (d) L10196 anti-carjack getaway on `mpc_rear_peek` frame with `cC=0.0` MUST NOT bypass BEV CBF (`r2 === 0`, NOT `pos:mpc_rear_peek`!)
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 4.0, forceCorridorSF: false, causalVehicleLatch: true, vehicleConfirmedDriven: true, postStealWindowSec: 35.0, exitOnStateChange: false });
+    for (let i = 0; i < 8; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.0, motion: 0.5, minimapDiff: 0.5, roadFrac: 0.25,
+        upperHoodLCR: [0.60, 0.55, 0.60],
+        audio: { npcYell: 0.72 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.25, fwdArcClearM: [0.25, 0.25, 0.25, 0, 0, 0, 0], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, staticCells: 1800, frontStaticMax: 0.70 },
+      }));
+      assert.equal(r.action.r2, 0.0, `L10196 npcYell getaway on cC=0.0 MUST be cut to r2=0 by BEV CBF (never inherit mpc_rear_peek!), got r2=${r.action.r2} tag=${r.action.tag}`);
+      assert.equal(r.action.r2 > 0 && r.action.l2 > 0, false, "0% r2+l2");
+    }
+  }
+
+  // (e) Red-Team #2353 P1 regression: Stage 3a `pos:steal_getaway` with crossing track (`cmdArcBlocked=false, cC=4.0, bfc=6.0, st=120`)
+  // MUST cap `r2 <= 0.35` (`0` blk55 leaks!) AND cut `r2 === 0` at `cC=2.0`, AND open-lot sky-stare (`bfc=12m, L=6, R=6`) does NOT fire 180° alcove breakout!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.registerSkill("lock_and_approach_target", function* () {
+      yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_approach" };
+      return { ok: true, reason: "target_docked" };
+    });
+    h.sandbox.registerSkill("steal_car", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
+      return { ok: true, hotwired: true, reason: "boarded_in_vehicle" };
+    });
+    h.sandbox.registerSkill("set_paynspray_waypoint", function* () { return { ok: true }; });
+    h.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxSearchAttempts: 1, maxDriveSlices: 1, drive: { durationSec: 0.2 } });
+    for (let i = 0; i < 16; i++) {
+      const close2m = i >= 10;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: i < 2 ? "on_foot" : "in_vehicle", engineRunning: i >= 2, egoSpeed: 0.06, minimapDiff: 4.0, minimapGpsConf: 0.0, motion: 3.0, roadFrac: 0.35,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: false,
+          cmdArcClearM: close2m ? 2.0 : 4.0, bestFwdClearM: close2m ? 2.0 : 6.0,
+          fwdArcClearM: close2m ? [2, 2, 2, 2, 2, 2, 2] : [4, 4, 4, 4, 6, 6, 4],
+          staticCells: 120, dynCells: 40,
+          tracks: [{ id: 1, cls: 1, x: -1.5, y: 4.5, vx: 1.8, vy: 0.0, ttcSec: 0.8 }],
+        },
+      }));
+      if (r.done) break;
+      if (i >= 2 && r.action.stage === "driving") {
+        if (close2m) assert.equal(r.action.r2, 0.0, `Stage 3a cC=2.0m (cmdArcBlocked=false, st=120) MUST cut r2=0, got ${r.action.r2}`);
+        else assert.ok(r.action.r2 <= 0.355, `Stage 3a cC=4.0m (cmdArcBlocked=false, bfc=6.0m, st=120) MUST cap r2<=0.35, got ${r.action.r2}`);
+      }
+    }
+
+    // Open-lot sky-stare (`bfc=12m, left=6m, right=6m, blockedSidesCount=0`) must NOT trigger 180° alcove breakout!
+    const hOpen = createHost({ matcher: () => 0.0 });
+    hOpen.start("mouse_maze_escape", { maxDurationSec: 8.0, exitDispM: 20.0 });
+    let openAlcoveRes = null;
+    for (let i = 0; i < 170; i++) {
+      const r = hOpen.tick(makeObs({
+        dt: 0.05, s1: "on_foot", egoSpeed: 0.0, roadFrac: 0.35,
+        bev: { bev3dVoxelActive: true, cmdArcClearM: 12.0, bestFwdClearM: 12.0, leftClearM: 6.0, rightClearM: 6.0, fwdArcClearM: [10, 11, 12, 12, 12, 11, 10], pitchDeg: 14.0, frontStaticMax: 0.10, wallPinZeroMotion: false },
+      }));
+      if (r.done) { openAlcoveRes = r.value; break; }
+    }
+    assert.equal(Number((openAlcoveRes && openAlcoveRes.alcoveBreakouts) || 0), 0, `open-lot sky-stare (bfc=12m, L=6, R=6) MUST NOT fire 180° alcove breakout!`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -1020,14 +1020,16 @@
         outTag = "pos:mpc_exit_reverse";
       } else if (inPhaseBCommit) {
         outR2 = Math.min(0.35, clearR2Cap > 0 ? Math.max(clearR2Cap, 0.35) : 0.0);
-        if (bev && bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) < 5.5) {
+        if (bev && readFinite(bev.cmdArcClearM, 99.0) <= 2.25) {
+          outR2 = 0.0;
+        } else if (bev && bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) < 5.5) {
           outR2 = Math.min(outR2, 0.32);
         }
         outTag = cfg.fenceDetourActive === true ? "pos:mpc_fence_parallel_detour" : "pos:mpc_lattice_turn";
       } else if (bestFwd.clearDist < 2.60 && !liveBevOpenRoadNow) {
         if (canOpenArcDriveEscape && (vMps <= 1.2 || wantedActiveMpc)) {
           outLx = ARC_STEER7_MPC[bestOpenArcIdx];
-          if (bev.cmdArcBlocked === true && liveBevCmdClearNow <= 2.25) {
+          if (liveBevCmdBlocked225 || liveBevCmdClearNow <= 2.25) {
             outL2 = 0.0;
             outR2 = 0.0;
             outTag = "pos:mpc_open_arc_steer_align";

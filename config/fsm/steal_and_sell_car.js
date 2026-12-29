@@ -6198,19 +6198,41 @@
           (effGetawayCfgSec > 0 || (hotwiredThisCycle && c.postStealGetawaySec === undefined))
         ) {
           const baseGetaway = effGetawayCfgSec > 0 ? effGetawayCfgSec : 0;
-          const getawayCap = hotwiredThisCycle && c.postStealGetawaySec === undefined
-            ? Math.min(Math.max(baseGetaway, 2.5), 4.0)
-            : Math.min(Math.max(baseGetaway, 0), 4.0);
+          // FSM v225i (#2347 P0 #1 — E293 c05->c06 post-carjack Map pause letting angry owner yank Jason out!):
+          // On live PS5 telemetry (`bev`/`egoSpeed`/`minimapDiff` present or `hotwiredThisCycle`, default prod config
+          // `c.postStealGetawaySec === undefined`), drive away FIRST (`>= 4.0s` seated OR `>= 25m` displacement /
+          // `>= 1.5s` sustained `egoSpeed >= 0.25` once `>= 2.0s` seated, capped at `6.5s` max) BEFORE opening Pause Map!
+          const gInitObs = ctx.obs || {};
+          const hasLiveTelemetryGetaway = Boolean(
+            hotwiredThisCycle ||
+            (gInitObs.bev && typeof gInitObs.bev === "object") ||
+            (gInitObs.bev25cm && typeof gInitObs.bev25cm === "object") ||
+            (gInitObs.egoSpeed !== undefined && gInitObs.egoSpeed !== null && Number.isFinite(Number(gInitObs.egoSpeed))) ||
+            (gInitObs.minimapDiff !== undefined && gInitObs.minimapDiff !== null && Number.isFinite(Number(gInitObs.minimapDiff)) && Number(gInitObs.minimapDiff) > 0)
+          );
+          const isProdDefaultGetaway = Boolean(
+            hasLiveTelemetryGetaway &&
+            c.postStealGetawaySec === undefined
+          );
+          const getawayCap = isProdDefaultGetaway
+            ? Math.min(Math.max(baseGetaway, 4.0), 6.0)
+            : (hotwiredThisCycle && c.postStealGetawaySec === undefined
+              ? Math.min(Math.max(baseGetaway, 2.5), 4.0)
+              : Math.min(Math.max(baseGetaway, 0), 4.0));
           // v191 (E222 c06@4308..c07@4 premature Map open 0.08s after steal_getaway -> `無載具可出售` 11s waste):
           // Climbing into the stolen car consumes ~1.1s of `gt` while `s1 === "on_foot"`. Guarantee at least `1.5s`
-          // of ACTUAL seated `s1 === "in_vehicle"` driving (capped at `getawayCap + 1.5s`, respecting smaller explicit
-          // unit-test `c.postStealGetawaySec`) so GTA VI finishes latching vehicle ownership before opening Pause Map!
+          // (or `4.0s` default production anti-carjack escape unless `>= 25m` / `egoSpeed >= 0.25` achieved!)
+          // of ACTUAL seated `s1 === "in_vehicle"` driving before opening Pause Map!
           const minSeatedGetawaySec = (c.postStealGetawaySec !== undefined && Number(c.postStealGetawaySec) < 1.5)
             ? Math.max(0, Number(c.postStealGetawaySec))
-            : (getawayCap > 0 ? 1.5 : 0);
-          const maxGetawaySeatedCap = Math.min(4.2, Math.max(getawayCap, minSeatedGetawaySec) + 1.5);
+            : (isProdDefaultGetaway ? 4.0 : (getawayCap > 0 ? 1.5 : 0));
+          const maxGetawaySeatedCap = isProdDefaultGetaway
+            ? 6.5
+            : Math.min(4.2, Math.max(getawayCap, minSeatedGetawaySec) + 1.5);
           const getawayR2 = Math.min(Math.max(Number(o.postStealGetawayR2) || 0.65, 0.2), 1.0);
           let gt = 0;
+          let getawayDispM = 0;
+          let getawayFastSec = 0;
           let getawayHighMmSec = 0;
           let getawayBusRollSec = 0;
           const getawayCbfState = { parallaxDwellSec: 0.0, emaParFrontMinM: 32.0, stallRevSec: 0.0 };
@@ -6218,7 +6240,13 @@
           const getawayMpcState = (MPC_G && typeof MPC_G.createMpcState === "function") ? MPC_G.createMpcState() : null;
           let getawayBrakePulseSec = 0;
           let getawayBrakeCooldownSec = 0;
+          const hasClearedOwnerAway = () => Boolean(
+            isProdDefaultGetaway &&
+            seatedGetawaySec >= 2.0 &&
+            (getawayDispM >= 25.0 || getawayFastSec >= 1.5)
+          );
           while (
+            !hasClearedOwnerAway() &&
             (gt < getawayCap || (ctx.obs.s1 === "in_vehicle" && seatedGetawaySec < minSeatedGetawaySec && gt < maxGetawaySeatedCap)) &&
             ctx.obs.s1 !== "menu" &&
             (ctx.obs.s1 === "in_vehicle" || hotwiredThisCycle || gt < 1.8)
@@ -6309,6 +6337,29 @@
                     mTagG.indexOf("mpc_rev_stop") >= 0 ||
                     mTagG.indexOf("mpc_rev_brake") >= 0
                   );
+                  // FSM v225i (#2347 P0 #1): During urgent post-steal getaway on an open street (`bfc >= 3.5m && cC > 2.25m`),
+                  // never let stationary `mpc_traffic_yield`/`mpc_coast`/`mpc_clearance_hold` or low-speed `mpc_emergency_brake`
+                  // freeze the car in place while the angry owner sprints to the door (CBF below still enforces hard safety!).
+                  const gBfcOpen = Number.isFinite(Number(bevG.bestFwdClearM)) ? Number(bevG.bestFwdClearM) : 0.0;
+                  const gCmdOpen = Number.isFinite(Number(bevG.cmdArcClearM)) ? Number(bevG.cmdArcClearM) : 0.0;
+                  const gLead = (ctx.obs && ctx.obs.traffic && ctx.obs.traffic.leadCar && typeof ctx.obs.traffic.leadCar === "object") ? ctx.obs.traffic.leadCar : null;
+                  const gCloseLead = Boolean(gLead && gLead.present === true && Math.abs(Number(gLead.cx) || 0) <= 0.45 && Number.isFinite(Number(gLead.dist)) && Number(gLead.dist) < 0.22);
+                  const gFrozenMpcTag = Boolean(
+                    mTagG.indexOf("mpc_traffic_yield") >= 0 ||
+                    mTagG.indexOf("mpc_coast") >= 0 ||
+                    mTagG.indexOf("mpc_clearance_hold") >= 0 ||
+                    mTagG.indexOf("mpc_rear_peek") >= 0 ||
+                    (mTagG.indexOf("mpc_emergency_brake") >= 0 && (!egoGHas || egoGSpd < 0.14))
+                  );
+                  if (!indoorGarageG && !gCloseLead && gFrozenMpcTag && gBfcOpen >= 3.5 && gCmdOpen > 2.25 && !(bevG.cmdArcBlocked === true && gCmdOpen <= 2.25)) {
+                    if (((gCmdOpen <= 3.0 && gBfcOpen >= 4.0) || (gCmdOpen < 4.5 && gBfcOpen >= 5.5)) && Number.isFinite(Number(bevG.bestArcSteer))) {
+                      getawayLx = Number(bevG.bestArcSteer) || getawayLx;
+                    }
+                    getawayOutR2 = Math.min(getawayR2, (gBfcOpen >= 5.5 && gCmdOpen >= 5.5) ? 0.42 : 0.32);
+                    getawayOutL2 = 0.0;
+                    getawayTag = "pos:steal_getaway";
+                    getawayMpcRevExempt = false;
+                  }
                 }
               }
             }
@@ -6361,6 +6412,38 @@
               if (!getawayMpcRevExempt && cbfG.r2Cap < 1.0 && getawayOutR2 > cbfG.r2Cap) {
                 getawayOutR2 = cbfG.r2Cap;
               }
+              // FSM v225i (#2353 Red-Team P1 cure): Mirror `opt_a_toggle_shield.js` unconditional corroborated-hazard
+              // post-CBF clamp inside Stage 3a `steal_getaway` so `cC < 5.5m` (`cmdArcBlocked: false`) NEVER leaks `r2 > 0.35`
+              // and `cC <= 2.25m` ALWAYS cuts `r2 = 0.0`!
+              if (!getawayMpcRevExempt && bevG) {
+                const stG = Number(bevG.staticCells) || 0;
+                const dyG = Number(bevG.dynCells) || 0;
+                const faG = Number(bevG.farCells) || 0;
+                const fsG = Number(bevG.frontStaticMax) || 0;
+                const cCG = Number.isFinite(Number(bevG.cmdArcClearM)) ? Number(bevG.cmdArcClearM) : 99.0;
+                const bfcG = Number.isFinite(Number(bevG.bestFwdClearM)) ? Number(bevG.bestFwdClearM) : 99.0;
+                const zeroGridG = Boolean(cCG <= 0.01 && bfcG <= 0.01 && stG < 4 && dyG < 2 && faG < 4 && fsG < 0.20 && bevG.l5ContactLocked !== true && bevG.wallPinZeroMotion !== true);
+                const hasExplicitBlkG = bevG.cmdArcBlocked === true || bevG.cmdArcBlocked === false;
+                const corrHazG = Boolean(
+                  bevG.cmdArcBlocked === true ||
+                  (hasExplicitBlkG && (stG >= 60 || dyG >= 40 || fsG >= 0.30 || bevG.l5ContactLocked === true || bevG.wallPinZeroMotion === true))
+                );
+                if (!zeroGridG && corrHazG) {
+                  const hasFwd7G = Array.isArray(bevG.fwdArcClearM) && bevG.fwdArcClearM.length >= 7;
+                  const lxIdxG = Math.max(0, Math.min(6, Math.round(((Number(getawayLx) || 0.0) + 1.0) * 3.0)));
+                  const outArcG = hasFwd7G && Number.isFinite(Number(bevG.fwdArcClearM[lxIdxG])) ? Number(bevG.fwdArcClearM[lxIdxG]) : 99.0;
+                  const ctrArcG = hasFwd7G && Number.isFinite(Number(bevG.fwdArcClearM[3])) ? Number(bevG.fwdArcClearM[3]) : 99.0;
+                  const minClrG = Math.min(cCG, outArcG, Math.abs(Number(getawayLx) || 0.0) <= 0.22 ? ctrArcG : 99.0);
+                  if (minClrG <= 2.25 || (bevG.cmdArcBlocked === true && cCG <= 2.40)) {
+                    if (getawayOutR2 > 0.0) {
+                      getawayOutR2 = 0.0;
+                      getawayTag = "pos:bev_cbf_r2_cut";
+                    }
+                  } else if ((minClrG < 5.5 || (bevG.cmdArcBlocked === true && cCG < 5.5)) && getawayOutR2 > 0.35) {
+                    getawayOutR2 = 0.35;
+                  }
+                }
+              }
               if (getawayOutL2 > 0.05) getawayOutR2 = 0.0;
               else if (getawayOutR2 > 0.05) getawayOutL2 = 0.0;
             }
@@ -6380,6 +6463,19 @@
             gt += gdt;
             if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
               seatedGetawaySec += gdt;
+              const gSpdStep = (ctx.obs.egoSpeed !== undefined && ctx.obs.egoSpeed !== null && Number.isFinite(Number(ctx.obs.egoSpeed)))
+                ? Math.max(0.0, Number(ctx.obs.egoSpeed))
+                : 0.0;
+              const gMmStep = (ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff)))
+                ? Math.max(0.0, Number(ctx.obs.minimapDiff))
+                : 0.0;
+              const gEstMps = gSpdStep >= 0.05 ? Math.min(25.0, gSpdStep * 35.0) : (gMmStep >= 6.0 ? 4.5 : 0.0);
+              getawayDispM += gEstMps * gdt;
+              if (gSpdStep >= 0.25) {
+                getawayFastSec += gdt;
+              } else {
+                getawayFastSec = Math.max(0, getawayFastSec - gdt * 0.5);
+              }
             }
             // v170-pit198 (#1364 E198 c05 f=1679..1781 dark G-Wagon getaway `mm=10..20` with `s1=on_foot` flicker):
             // Latch `__FSM_VEHICLE_EVER_MOVED__ = true` once `steal_getaway` sustains `minimapDiff >= 8.0` for `>= 1.0s`
@@ -6920,6 +7016,7 @@
               hadActiveGps: summary.payNSprayMarked,
               payNSprayMarked: Boolean(summary.payNSprayMarked),
               postStealWindowSec: postStealWindowLeftSec,
+              postMapCloseDriveawaySec: (slice === 1 && waypointAttemptsInVeh > 0) ? 4.0 : 0.0,
               suppressEarlyCameraAlignSec: (slice === 1 || postStealWindowLeftSec > 0 || sinceLastWaypointSec <= 3.5) ? 3.5 : 0,
               initialNonVehicleSec: causalVehicleLatched ? carryNonVehicleSec : 0,
               enableRetryGpsLock: Boolean(wantAutoMark && !globalShadow && waypointAttemptsInVeh < 5),

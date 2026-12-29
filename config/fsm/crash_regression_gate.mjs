@@ -2899,8 +2899,279 @@ function runFixture29CbfHolesDockHomingAndRev15s() {
   return stats;
 }
 
+function runFixture30PostCarjackMapYieldAndCbf() {
+  const allRows = loadFixtureRows("30_e293_c05_c06_post_carjack_map_yield_and_cbf.jsonl.gz");
+  const c05Rows = allRows.filter((r) => r.part === "c05_getaway");
+  const c06Rows = allRows.filter((r) => r.part === "c06_postmap");
+  const c08YellRows = allRows.filter((r) => r.part === "c08_rearpeek_yell");
+  const c08FenceRows = allRows.filter((r) => r.part === "c08_fence_detour");
+  const c09PullRows = allRows.filter((r) => r.part === "c09_pullout_pinch");
+
+  const stats = {
+    c05GetawaySecBeforeMap: 0,
+    c05MapOpenedTooEarly: false,
+    c06Frames: 0,
+    c06PostMapDriveawayTicks: 0,
+    c06PostMapYieldFreezeTicks: 0,
+    c08CbfFrames: 0,
+    c08YellBlk55: 0,
+    c08YellBlk225: 0,
+    c08FenceBlk225: 0,
+    c09PulloutBlk225: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function checkStrictBev30(bev, act) {
+    const r2 = Number(act.r2 || 0);
+    if (!bev || isTrueEmptyZeroGrid(bev)) return { blk225: 0, blk55: 0 };
+    const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+    const stC = Number(bev.staticCells || 0);
+    const dyC = Number(bev.dynCells || 0);
+    const fsC = Number(bev.frontStaticMax || 0);
+    const hasHaz = bev.cmdArcBlocked === true || stC >= 60 || dyC >= 40 || fsC >= 0.30;
+    return {
+      blk225: (hasHaz && cC <= 2.25 && r2 > 0.01) ? 1 : 0,
+      blk55: (hasHaz && cC < 5.5 && r2 > 0.355) ? 1 : 0,
+    };
+  }
+
+  // Part 30A: Real E293 c05 post-carjack black SUV getaway (`t=82.8..86.2s` looped cleanly) MUST drive away >= 4.0s
+  // before ever invoking `set_paynspray_waypoint` (Pause Map)!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    let mapCalledAtSec = null;
+    let elapsedA = 0;
+    sandbox.registerSkill("lock_and_approach_target", function* () {
+      yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_approach" };
+      return { ok: true, reason: "target_docked" };
+    });
+    sandbox.registerSkill("steal_car", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
+      return { ok: true, hotwired: true, reason: "boarded_in_vehicle" };
+    });
+    sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      if (mapCalledAtSec === null) mapCalledAtSec = elapsedA;
+      return { ok: true };
+    });
+    const gen = skills.get("steal_and_sell_car")(ctx, {
+      continuous: false,
+      useLockAndApproachSkill: true,
+      autoMarkPayNSpray: true,
+      maxSearchAttempts: 1,
+      maxDriveSlices: 1,
+      drive: { durationSec: 0.2 },
+    });
+    // Loop c05 rows cleanly with 0.05s dt while slow (`egoSpeed < 0.10`) so we measure exact getaway hold time!
+    for (let i = 0; i < 160; i++) {
+      const r = c05Rows[Math.min(i, c05Rows.length - 1)] || c05Rows[0];
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm, { cmdArcClearM: 7.25, bestFwdClearM: 7.25, cmdArcBlocked: false, fwdArcClearM: [4, 5.5, 7, 7.25, 3.5, 3.5, 3.5] }) : null;
+      const obs = Object.assign({}, r, {
+        dt: 0.05,
+        s1: i < 2 ? "on_foot" : "in_vehicle",
+        engineRunning: i >= 2,
+        egoSpeed: i < 2 ? 0.0 : 0.06,
+        minimapDiff: 8.0,
+        minimapGpsConf: 0.0,
+        motion: 5.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (i >= 2 && mapCalledAtSec === null && act.stage === "driving") {
+        elapsedA += 0.05;
+      }
+      if (mapCalledAtSec !== null) break;
+    }
+    stats.c05GetawaySecBeforeMap = Number((mapCalledAtSec !== null ? mapCalledAtSec : elapsedA).toFixed(2));
+    stats.c05MapOpenedTooEarly = Boolean(mapCalledAtSec !== null && mapCalledAtSec < 3.8);
+  }
+
+  // Part 30B: Real E293 c06 Map-close (`t=5.8..12.2s`, `s1: menu -> on_foot -> in_vehicle`, open `bfc=3.5..5.25m`)
+  // MUST re-arm `4.0s` anti-pullout driveaway overriding `mpc_traffic_yield` / low-speed `mpc_emergency_brake` / `camera_align`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 12.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      postStealWindowSec: 35.0,
+      postMapCloseDriveawaySec: 4.0,
+      exitOnStateChange: false,
+      exitOnFootFrames: 200,
+    });
+    let lastT = null;
+    for (let i = 0; i < c06Rows.length; i++) {
+      const r = c06Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.025;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma ?? 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c06Frames++;
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      const l2 = Number(act.l2 || 0);
+      const bfc = (bev && Number.isFinite(Number(bev.bestFwdClearM))) ? Number(bev.bestFwdClearM) : 0;
+      const cC = (bev && Number.isFinite(Number(bev.cmdArcClearM))) ? Number(bev.cmdArcClearM) : 0;
+      if (obs.s1 === "in_vehicle" && bfc >= 3.5 && cC > 2.25) {
+        if (r2 >= 0.25 && l2 <= 0.01) {
+          stats.c06PostMapDriveawayTicks++;
+        } else if (tg.indexOf("mpc_traffic_yield") >= 0 || tg.indexOf("camera_align") >= 0) {
+          stats.c06PostMapYieldFreezeTicks++;
+        }
+      }
+      const chk = checkStrictBev30(bev, act);
+      stats.c08YellBlk225 += chk.blk225;
+      stats.c08YellBlk55 += chk.blk55;
+    }
+  }
+
+  // Part 30C: Real E293 c08 (`f=315` `mpc_rear_peek` + `npcYell >= 0.45` with `cC=0.0, blk=True`), c08 `mpc_fence_parallel_detour`,
+  // & c09 `ego_unstuck_pullout` pinched corner -> MUST have ZERO `blk55` and ZERO `blk225`!
+  for (const [subset, targetKey] of [
+    [c08YellRows, "yell"],
+    [c08FenceRows, "fence"],
+    [c09PullRows, "pull"],
+  ]) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 10.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      postStealWindowSec: 35.0,
+      exitOnStateChange: false,
+      exitOnFootFrames: 200,
+    });
+    let lastT = null;
+    for (let i = 0; i < subset.length; i++) {
+      const r = subset[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.025;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const aud = targetKey === "yell"
+        ? Object.assign({}, r.audio || {}, { npcYell: Math.max(0.65, Number((r.audio && r.audio.npcYell) || 0)) })
+        : r.audio;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma ?? 0),
+        audio: aud,
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c08CbfFrames++;
+      const chk = checkStrictBev30(bev, act);
+      if (targetKey === "yell") {
+        stats.c08YellBlk55 += chk.blk55;
+        stats.c08YellBlk225 += chk.blk225;
+      } else if (targetKey === "fence") {
+        stats.c08FenceBlk225 += chk.blk225;
+        stats.c08YellBlk55 += chk.blk55;
+      } else {
+        stats.c09PulloutBlk225 += chk.blk225;
+        stats.c08YellBlk55 += chk.blk55;
+      }
+    }
+  }
+  return stats;
+}
+
+function runFixture31CinderblockAlcoveBreakout() {
+  const rows = loadFixtureRows("31_e293_c04_cinderblock_alcove_oscillation.jsonl.gz");
+  const { sandbox, skills, ctx } = createSandbox();
+  const fn = skills.get("mouse_maze_escape");
+  const gen = fn(ctx, { maxDurationSec: 25.0, exitDispM: 12.0 });
+
+  const stats = {
+    frames: 0,
+    alcoveBreakouts: 0,
+    pitchCureTicks: 0,
+    pivotTicks: 0,
+    walkoutTicks: 0,
+    maxPivotStreakSingleSign: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  let lastT = null;
+  let curPivSign = 0, curPivStreak = 0;
+  let finalRes = null;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const t = Number(r.tSec);
+    const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+    lastT = t;
+    const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+    const obs = Object.assign({}, r, {
+      dt,
+      s1: r.s1State || "on_foot",
+      motion: Number(r.motionEma ?? 0),
+      bev,
+    });
+    ctx.obs = obs;
+    const st = gen.next();
+    if (st.done) {
+      finalRes = st.value;
+      break;
+    }
+    const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+    stats.frames++;
+    const tg = String(act.tag || "");
+    if (tg === "pos:mouse_maze_pitch_level") {
+      stats.pitchCureTicks++;
+      curPivSign = 0;
+      curPivStreak = 0;
+    } else if (tg === "pos:mouse_maze_pivot") {
+      stats.pivotTicks++;
+      const sgn = Number(act.rx || 0) >= 0 ? 1 : -1;
+      if (sgn === curPivSign) curPivStreak++;
+      else { curPivSign = sgn; curPivStreak = 1; }
+      if (curPivStreak > stats.maxPivotStreakSingleSign) stats.maxPivotStreakSingleSign = curPivStreak;
+    } else if (tg === "pos:mouse_maze_alcove_walkout") {
+      stats.walkoutTicks++;
+      curPivSign = 0;
+      curPivStreak = 0;
+    } else {
+      curPivSign = 0;
+      curPivStreak = 0;
+    }
+  }
+  if (!finalRes) {
+    // Drain gracefully to read alcoveBreakouts if rows ended before 25s
+    for (let k = 0; k < 200; k++) {
+      ctx.obs = { dt: 0.20, s1: "on_foot", bev: { bestFwdClearM: 12.0, leftClearM: 6.0, rightClearM: 6.0, pitchDeg: 0, frontStaticMax: 0.1 }, roadFrac: 0.40, egoSpeed: 0.15 };
+      const st = gen.next();
+      if (st.done) { finalRes = st.value; break; }
+    }
+  }
+  stats.alcoveBreakouts = Number((finalRes && finalRes.alcoveBreakouts) || 0);
+  return stats;
+}
+
 // ============================================================================
-// Execute All 26 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E291 Gates
+// Execute All 31 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E293 Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -3418,6 +3689,40 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 30: FSM v225i Real E293 c05/c06/c08/c09 Post-Carjack >=4s Getaway, Post-Map Driveaway & Zero L10196/CBF Leaks
+{
+  const m = runFixture30PostCarjackMapYieldAndCbf();
+  evaluateGate("30", "E293 c05/c06/c08/c09 carjack escape + 0 CBF leaks", m, [
+    ["c05GetawaySecBeforeMap >= 3.8", m.c05GetawaySecBeforeMap >= 3.8, `got ${m.c05GetawaySecBeforeMap}s`],
+    ["c05MapOpenedTooEarly == false", m.c05MapOpenedTooEarly === false, `got ${m.c05MapOpenedTooEarly}`],
+    ["c06Frames >= 200", m.c06Frames >= 200, `got ${m.c06Frames}`],
+    ["c06PostMapDriveawayTicks >= 20", m.c06PostMapDriveawayTicks >= 20, `got ${m.c06PostMapDriveawayTicks}`],
+    ["c06PostMapYieldFreezeTicks == 0", m.c06PostMapYieldFreezeTicks === 0, `got ${m.c06PostMapYieldFreezeTicks}`],
+    ["c08CbfFrames >= 80", m.c08CbfFrames >= 80, `got ${m.c08CbfFrames}`],
+    ["c08YellBlk55 == 0", m.c08YellBlk55 === 0, `got ${m.c08YellBlk55}`],
+    ["c08YellBlk225 == 0", m.c08YellBlk225 === 0, `got ${m.c08YellBlk225}`],
+    ["c08FenceBlk225 == 0", m.c08FenceBlk225 === 0, `got ${m.c08FenceBlk225}`],
+    ["c09PulloutBlk225 == 0", m.c09PulloutBlk225 === 0, `got ${m.c09PulloutBlk225}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 31: FSM v225i Real E293 c04 3-Sided Dark Cinderblock Alcove Committed Single-Direction 180° Breakout
+{
+  const m = runFixture31CinderblockAlcoveBreakout();
+  evaluateGate("31", "E293 c04 cinderblock alcove 180° committed breakout", m, [
+    ["frames >= 300", m.frames >= 300, `got ${m.frames}`],
+    ["alcoveBreakouts >= 1", m.alcoveBreakouts >= 1, `got ${m.alcoveBreakouts}`],
+    ["maxPivotStreakSingleSign >= 30", m.maxPivotStreakSingleSign >= 30, `got ${m.maxPivotStreakSingleSign}`],
+    ["walkoutTicks >= 10", m.walkoutTicks >= 10, `got ${m.walkoutTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -3481,6 +3786,10 @@ for (const r of results) {
     detail = `opt[exit=${m.optExited}@${m.optExitSec}s(${m.optExitReason}),rev=${m.optPhantomRevTicks}] walk=${m.walkawayTicks}(phantom=${m.walkawayPhantomDriveTicks}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "29") {
     detail = `c03[f=${m.c03Frames},blk=${m.c03Blk225}/${m.c03Blk55},dock=${m.c03DockWallHomingGas}] c02[f=${m.c02Frames},blk=${m.c02Blk225}/${m.c02Blk55}] c05[f=${m.c05Frames},burst=${m.c05RevBurstMaxSec}s,15s=${m.c05Rev15sMaxSec}s,hold=${m.c05OpenArcHoldTicks},blk=${m.c05Blk225}/${m.c05Blk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "30") {
+    detail = `c05Getaway=${m.c05GetawaySecBeforeMap}s(early=${m.c05MapOpenedTooEarly}) c06PostMap[drv=${m.c06PostMapDriveawayTicks},frz=${m.c06PostMapYieldFreezeTicks}] cbf[yell=${m.c08YellBlk55}/${m.c08YellBlk225},fnc=${m.c08FenceBlk225},pull=${m.c09PulloutBlk225}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "31") {
+    detail = `f=${m.frames} breakouts=${m.alcoveBreakouts} max1DirPiv=${m.maxPivotStreakSingleSign} walkout=${m.walkoutTicks} pitch=${m.pitchCureTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

@@ -852,6 +852,23 @@
     let indoorGarageOutSec = 0.0;
     let indoorGarageActive = false;
     let sprintClock = 0.0;
+    // FSM v225i (#2347 P0 #2 — E293 c04 ~70s 3-sided dark cinderblock alcove oscillation cure):
+    // Track true 2D Euclidean displacement from anchor `(alcoveRefX, alcoveRefY)` (NOT `netDispM` from origin,
+    // so perimeter wall-following in an open 12m×12m lot never false-triggers!). When boxed on 2+ sides `< 2.5m`
+    // with sustained zero displacement (`< 1.5m` from anchor for `>= 4.0s` OR `>= 2` pitch-level bounces), commit
+    // to a continuous single-direction `180°` yaw turn (`tag: "pos:mouse_maze_pivot"`), suppressing `pitch_level <->
+    // pivot` oscillation until a deep `>= 4.5m` open corridor appears ahead, then walk briskly out!
+    let alcoveBlockedSec = 0.0;
+    let alcoveRefX = 0.0;
+    let alcoveRefY = 0.0;
+    let alcovePitchBounces = 0;
+    let alcoveTurnActive = false;
+    let alcoveTurnDir = -grid.handedness;
+    let alcoveTurnElapsedSec = 0.0;
+    let alcoveOpenConfirmSec = 0.0;
+    let alcoveWalkoutSec = 0.0;
+    let alcoveCooldownSec = 0.0;
+    let alcoveBreakouts = 0;
 
     while (elapsed < maxDurationSec) {
       const obs = (ctx && ctx.obs && typeof ctx.obs === "object") ? ctx.obs : {};
@@ -911,6 +928,147 @@
       if (pitchCureCooldownSec > 0) {
         pitchCureCooldownSec = Math.max(0.0, pitchCureCooldownSec - dt);
       }
+      if (alcoveCooldownSec > 0) {
+        alcoveCooldownSec = Math.max(0.0, alcoveCooldownSec - dt);
+      }
+
+      const centerAlcoveM = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7)
+        ? readFinite(bev.fwdArcClearM[3], bfc)
+        : (bev ? readFinite(bev.cmdArcClearM, bfc) : bfc);
+      const blockedSidesCount = (centerAlcoveM < 2.5 ? 1 : 0) + (leftM < 2.5 ? 1 : 0) + (rightM < 2.5 ? 1 : 0);
+      const dispSinceAlcoveAnchor = Math.hypot((Number(grid.x) || 0) - alcoveRefX, (Number(grid.y) || 0) - alcoveRefY);
+      if (dispSinceAlcoveAnchor >= 2.0) {
+        // Genuine walking displacement along a corridor or lot perimeter -> reset alcove anchor cleanly!
+        alcoveBlockedSec = 0.0;
+        alcovePitchBounces = 0;
+        alcoveRefX = Number(grid.x) || 0;
+        alcoveRefY = Number(grid.y) || 0;
+      } else if (!alcoveTurnActive && alcoveWalkoutSec <= 0) {
+        const alcoveSqueezedNow = Boolean(
+          (blockedSidesCount >= 2 && (bfc < 2.5 || wp || pitchDeg < -22.0 || pitchDeg > 5.0 || readFinite(obs.egoSpeed, 0.0) < 0.05)) ||
+          ((pitchDeg < -22.0 || pitchDeg > 5.0) && (blockedSidesCount >= 1 || bfc < 4.5 || wp))
+        );
+        if (alcoveSqueezedNow) {
+          alcoveBlockedSec += dt;
+        } else if (bfc >= 4.5 && centerAlcoveM >= 4.5 && blockedSidesCount === 0) {
+          alcoveBlockedSec = Math.max(0.0, alcoveBlockedSec - dt * 1.5);
+        }
+      }
+
+      // Trigger committed single-direction 180° alcove breakout turn after >= 4.0s squeezed/bouncing
+      // with < 2.0m true 2D displacement (or >= 2 pitch-level bounces within < 2.0m)!
+      if (
+        !alcoveTurnActive &&
+        alcoveWalkoutSec <= 0 &&
+        alcoveCooldownSec <= 0 &&
+        (alcoveBlockedSec >= 4.0 || (alcovePitchBounces >= 2 && dispSinceAlcoveAnchor < 2.0 && alcoveBlockedSec >= 2.0))
+      ) {
+        alcoveTurnActive = true;
+        alcoveBreakouts++;
+        alcoveTurnElapsedSec = 0.0;
+        alcoveOpenConfirmSec = 0.0;
+        alcoveBlockedSec = 0.0;
+        alcovePitchBounces = 0;
+        alcoveRefX = Number(grid.x) || 0;
+        alcoveRefY = Number(grid.y) || 0;
+        pitchCureSec = 0.0;
+        pitchCureDir = 0;
+        // Pick ONE locked turn direction biased toward brighter/wider exit (never oscillating!)
+        const rampBrightBias = computeGarageRampLightBias(obs);
+        if (Math.abs(rampBrightBias) >= 0.06) {
+          alcoveTurnDir = rampBrightBias >= 0 ? 1 : -1;
+        } else if (Math.abs(rightM - leftM) >= 1.2) {
+          alcoveTurnDir = rightM > leftM ? 1 : -1;
+        } else {
+          alcoveTurnDir = -grid.handedness;
+        }
+        grid.markCurrentDeadEnd();
+      }
+
+      if (alcoveTurnActive) {
+        alcoveTurnElapsedSec += dt;
+        const deepExitAhead = Boolean(
+          centerAlcoveM >= 4.5 &&
+          bfc >= 4.5 &&
+          fsMax < 0.45 &&
+          pitchDeg >= -20.0 &&
+          pitchDeg <= 5.0
+        );
+        if (deepExitAhead && alcoveTurnElapsedSec >= 1.50) {
+          alcoveOpenConfirmSec += dt;
+        } else {
+          alcoveOpenConfirmSec = Math.max(0.0, alcoveOpenConfirmSec - dt * 2.0);
+        }
+        if ((alcoveOpenConfirmSec + 1e-6) >= 0.18 || alcoveTurnElapsedSec >= 3.20) {
+          alcoveTurnActive = false;
+          alcoveWalkoutSec = 2.20;
+          alcoveCooldownSec = 2.50;
+          alcoveRefX = Number(grid.x) || 0;
+          alcoveRefY = Number(grid.y) || 0;
+          pivotLockSec = 0.0;
+        } else {
+          const aDir = alcoveTurnDir >= 0 ? 1 : -1;
+          const outRxA = round4(clamp(aDir * 0.42, -0.42, 0.42));
+          const outLxA = round4(clamp(aDir * 0.55, -0.75, 0.75));
+          grid.integrateStep({
+            dt: dt,
+            rx: outRxA,
+            ly: 0.0,
+            egoSpeed: readFinite(obs.egoSpeed, 0.0),
+            flowMagMean: obs.flowMagMean,
+            wallPinned: true,
+            yawRateRadPerSec: obs.flowYawRate,
+          });
+          yield {
+            lx: outLxA,
+            ly: 0.0,
+            rx: outRxA,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:mouse_maze_pivot",
+          };
+          elapsed += dt;
+          continue;
+        }
+      }
+
+      if (alcoveWalkoutSec > 0) {
+        alcoveWalkoutSec = Math.max(0.0, alcoveWalkoutSec - dt);
+        if (bfc < 1.5 && centerAlcoveM < 1.5) {
+          alcoveWalkoutSec = 0.0;
+        } else {
+          const bestSteerAlc = (bev && Number.isFinite(Number(bev.bestArcSteer))) ? clamp(Number(bev.bestArcSteer), -0.65, 0.65) : 0.0;
+          const walkRxA = round4(clamp(bestSteerAlc * 0.30, -0.35, 0.35));
+          const walkLxA = round4(clamp(bestSteerAlc * 0.55, -0.65, 0.65));
+          sprintClock += dt;
+          const walkBtnsA = (centerAlcoveM >= 2.5 && ((sprintClock % 0.40) < 0.16)) ? ["cross"] : [];
+          grid.integrateStep({
+            dt: dt,
+            rx: walkRxA,
+            ly: -0.95,
+            egoSpeed: readFinite(obs.egoSpeed, 0.0),
+            flowMagMean: obs.flowMagMean,
+            wallPinned: Boolean(wp || centerAlcoveM < 1.25),
+            yawRateRadPerSec: obs.flowYawRate,
+          });
+          yield {
+            lx: walkLxA,
+            ly: -0.95,
+            rx: walkRxA,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: walkBtnsA,
+            stage: "on_foot",
+            tag: "pos:mouse_maze_alcove_walkout",
+          };
+          elapsed += dt;
+          continue;
+        }
+      }
 
       // Step A (FSM v224 #2169 E286 c07 `-64°` floor-nadir cure!):
       // Floor-Nadir (`pitchDeg < -24°`) sustains `ry = -0.55` up to `1.40s` until `pitchDeg >= -16°` (`0.90s` cooldown);
@@ -929,6 +1087,7 @@
       if ((needSkyDown || needFloorUp || stillLeveling) && pitchCureCooldownSec <= 0 && pitchCureSec < maxCureDur) {
         if (pitchCureSec <= 0) {
           pitchCures++;
+          alcovePitchBounces++;
           pitchCureDir = needFloorUp ? -1 : 1;
         }
         const ryCmd = pitchCureDir < 0 ? -0.55 : 0.42;
@@ -1187,6 +1346,7 @@
       handednessFlips: grid.handednessFlips,
       deadEndsMarked: grid.deadEndsMarked,
       pitchCures: pitchCures,
+      alcoveBreakouts: alcoveBreakouts,
     };
   }
 

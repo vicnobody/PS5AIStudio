@@ -1797,6 +1797,12 @@
     let postStealGuardLeftSec = c.postStealWindowSec !== undefined
       ? Math.max(0, Number(c.postStealWindowSec))
       : (c.recentlyStolen ? 35.0 : 0.0);
+    // FSM v225i (#2347 P0 #1 — E293 c06 t=6.4..11.0s post-Map-close anti-pullout driveaway):
+    // Re-arm a 4.0s driveaway window right after Pause Map closes (either passed from `steal_and_sell_car`
+    // OR detected on `map/menu -> in_vehicle` transition!) overriding stationary `mpc_traffic_yield` /
+    // `camera_align_to_car_nose` / low-speed `mpc_emergency_brake` when forward road is open (`bfc >= 3.5m`)!
+    let postMapCloseDriveawaySec = Math.max(0, Number(c.postMapCloseDriveawaySec) || 0.0);
+    let prevRawS1ForMapClose = "";
     let yankedInCombatSec = 0;
     let npcDragoutSec = 0;
     let everSawEgoCarVisible = false;
@@ -3655,6 +3661,14 @@
       if (postStealGuardLeftSec > 0) {
         postStealGuardLeftSec = Math.max(0, postStealGuardLeftSec - dt);
       }
+      const curRawS1ForMapClose = String(obs.s1 || "");
+      if (postMapCloseDriveawaySec > 0) {
+        postMapCloseDriveawaySec = Math.max(0, postMapCloseDriveawaySec - dt);
+      }
+      if ((prevRawS1ForMapClose === "map" || prevRawS1ForMapClose === "menu") && curRawS1ForMapClose !== "map" && curRawS1ForMapClose !== "menu") {
+        postMapCloseDriveawaySec = Math.max(postMapCloseDriveawaySec, 4.0);
+      }
+      prevRawS1ForMapClose = curRawS1ForMapClose;
       // FSM v225e (#2297 P0 #3 — E289 c08/c09 ambient idling car `aud_rpm=0.40` on_foot trap cure):
       // Accumulate BEFORE `exitOnStateChange` & `passenger_seat_switch_probe` so dead-stopped `on_foot` beside an
       // idling car exits cleanly in `<= 3.2s`! Also advance the exact 15.0s sliding-window reverse clock once per tick.
@@ -5711,11 +5725,19 @@
               Math.abs(Number(bevPullNow.bestArcSteer)) >= 0.20) {
             unstuckPulloutSteer = clamp(Number(bevPullNow.bestArcSteer) * 0.85, -0.85, 0.85);
           }
-          // FSM v225d..v225g (#2290/#2297/#2315 P1 #2): Under live 3D-voxel BEV, cut `r2=0` at `cC <= 2.40`,
+          // FSM v225d..v225i (#2290/#2297/#2315/#2347 P1 #3): Under live 3D-voxel BEV, cut `r2=0` at `cC <= 2.25`
+          // (or `cmdArcBlocked && cC <= 2.40`, or pinched 1-arc corner with >=6/7 arcs <= 1.5m & `cC <= 3.75m`!),
           // cap blocked `<5.5m` to `<= 0.28` (`0.20` if rolling `egoSpeed >= 0.16`), and `<= 0.35` open!
           let pulloutR2Out = unstuckPulloutR2;
           if (bevPullNow && bevPullNow.bev3dVoxelActive === true) {
-            if (bevPullNow.cmdArcBlocked === true && bevPullCmdC <= 2.40) pulloutR2Out = 0.0;
+            const pullArcs7 = Array.isArray(bevPullNow.fwdArcClearM) && bevPullNow.fwdArcClearM.length >= 7 ? bevPullNow.fwdArcClearM : null;
+            const pinchedCornerPull = Boolean(
+              pullArcs7 &&
+              bevPullNow.cmdArcBlocked === true &&
+              bevPullCmdC <= 3.75 &&
+              pullArcs7.filter((v) => Number.isFinite(Number(v)) && Number(v) <= 1.5).length >= 6
+            );
+            if (bevPullCmdC <= 2.25 || (bevPullNow.cmdArcBlocked === true && bevPullCmdC <= 2.40) || pinchedCornerPull) pulloutR2Out = 0.0;
             else if (bevPullNow.cmdArcBlocked === true && bevPullCmdC < 5.5) {
               pulloutR2Out = Math.min(pulloutR2Out, (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.16) ? 0.20 : 0.28);
             } else {
@@ -10195,10 +10217,63 @@
           } else {
             act.r2 = Math.max(Number(act.r2) || 0, 0.65);
             act.l2 = 0.0;
-            if (!activeTag || activeTag.indexOf("corridor_sf_drive") >= 0 || activeTag.indexOf("proactive_depth_avoid") >= 0) {
-              activeTag = makeTag("anti_carjack_getaway", toggles, true);
-            }
+            // FSM v225i (#2347 P1 #3 — E293 c08 f=315 sole blk55 leak!):
+            // ALWAYS overwrite `activeTag` to `anti_carjack_getaway` so it NEVER inherits an exempt tag
+            // like `pos:mpc_rear_peek` and bypasses final-stage BEV CBF!
+            activeTag = makeTag("anti_carjack_getaway", toggles, true);
           }
+        }
+      }
+
+      // FSM v225i (#2347 P0 #1 — E293 c06 t=6.4..11.0s Post-Map-Close Anti-Pullout Driveaway):
+      // For `4.0s` right after Pause Map closes while slow (`egoSpeed < 0.22`) on an open street (`bfc >= 3.5m`),
+      // override stationary `mpc_traffic_yield` / `mpc_clearance_hold` / `mpc_coast` / `mpc_rear_peek` /
+      // `camera_align_to_car_nose` / low-speed `mpc_emergency_brake` so an angry carjack owner cannot yank Jason out!
+      // Flows straight into the un-bypassable final-stage BEV CBF below (`0` blk225 / `0` blk55 / `0%` r2+l2)!
+      if (
+        inDrivingContext &&
+        !allDrivingOff &&
+        !k3EngineOff &&
+        !isActiveRollRockNow &&
+        !isRealMenuNow &&
+        obs.s1 !== "map" &&
+        postMapCloseDriveawaySec > 0 &&
+        (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.22)
+      ) {
+        const bevPm = readObsBev(obs);
+        const pmBfc = (bevPm && Number.isFinite(Number(bevPm.bestFwdClearM))) ? Number(bevPm.bestFwdClearM) : 0.0;
+        const pmCmdC = (bevPm && Number.isFinite(Number(bevPm.cmdArcClearM))) ? Number(bevPm.cmdArcClearM) : 0.0;
+        const pmLead = (obs.traffic && obs.traffic.leadCar && typeof obs.traffic.leadCar === "object") ? obs.traffic.leadCar : null;
+        const pmCloseLead = Boolean(
+          pmLead && pmLead.present === true &&
+          Math.abs(Number(pmLead.cx) || 0.0) <= 0.45 &&
+          Number.isFinite(Number(pmLead.dist)) && Number(pmLead.dist) < 0.22
+        );
+        const pmTagNow = String(activeTag || "");
+        const pmStationaryFreezeTag = Boolean(
+          pmTagNow.indexOf("mpc_traffic_yield") >= 0 ||
+          pmTagNow.indexOf("mpc_coast") >= 0 ||
+          pmTagNow.indexOf("mpc_clearance_hold") >= 0 ||
+          pmTagNow.indexOf("mpc_rear_peek") >= 0 ||
+          pmTagNow.indexOf("camera_align") >= 0 ||
+          (pmTagNow.indexOf("mpc_emergency_brake") >= 0 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.14))
+        );
+        const pmOpenRoad = Boolean(
+          bevPm &&
+          !pmCloseLead &&
+          pmBfc >= 3.5 &&
+          !(bevPm.cmdArcBlocked === true && pmCmdC <= 2.25) &&
+          (pmCmdC > 2.25 || pmBfc >= 4.0)
+        );
+        if (pmStationaryFreezeTag && pmOpenRoad) {
+          if (pmCmdC <= 2.5 && pmBfc >= 4.0 && Number.isFinite(Number(bevPm.bestArcSteer))) {
+            act.lx = clamp(Number(bevPm.bestArcSteer), -0.85, 0.85);
+          }
+          act.rx = 0.0;
+          act.ry = 0.0;
+          act.l2 = 0.0;
+          act.r2 = Math.max(Number(act.r2) || 0, pmBfc >= 5.5 ? 0.40 : 0.32);
+          activeTag = makeTag("anti_carjack_post_map_getaway", toggles, true);
         }
       }
 
@@ -10284,6 +10359,29 @@
             tagPreCbf.indexOf("final_garage_homing") >= 0
           ))
         );
+        // FSM v225i (#2347 P1 #3): Non-forward reverse/peek/stop/align tags are ONLY exempt from forward BEV CBF
+        // when `Number(act.r2) <= 0.05` — makes any future tag-inheritance forward `r2` CBF bypass structurally impossible!
+        const nonFwdRevOrPeekTagCbf = Boolean(
+          Number(act.r2) <= 0.05 && (
+            tagPreCbf.indexOf("ego_stuck_rev") >= 0 ||
+            tagPreCbf.indexOf("anti_carjack_rev") >= 0 ||
+            tagPreCbf.indexOf("bumper_unstuck") >= 0 ||
+            tagPreCbf.indexOf("upper_hood_reverse") >= 0 ||
+            tagPreCbf.indexOf("upper_hood_brake") >= 0 ||
+            tagPreCbf.indexOf("crash_cut_brake") >= 0 ||
+            tagPreCbf.indexOf("gps_uturn_rev") >= 0 ||
+            tagPreCbf.indexOf("quay_water_cliff_brake_rev") >= 0 ||
+            tagPreCbf.indexOf("cutscene_wake_pulse") >= 0 ||
+            tagPreCbf.indexOf("rear_look_r3_") >= 0 ||
+            tagPreCbf.indexOf("rev_rear_impact_cut") >= 0 ||
+            tagPreCbf.indexOf("mpc_gentle_reverse") >= 0 ||
+            tagPreCbf.indexOf("mpc_garage_rev_escape") >= 0 ||
+            tagPreCbf.indexOf("mpc_rear_peek") >= 0 ||
+            tagPreCbf.indexOf("mpc_rev_stop") >= 0 ||
+            tagPreCbf.indexOf("mpc_rev_brake") >= 0 ||
+            tagPreCbf.indexOf("camera_align") >= 0
+          )
+        );
         const isExemptTagCbf = Boolean(
           k3EngineOff ||
           isActiveRollRockNow ||
@@ -10294,23 +10392,7 @@
           (obs.s1 === "in_water" && !dryLandWaterCbfVeto) ||
           isActualBayHomingTagCbf ||
           isSafeArcEscCbf ||
-          tagPreCbf.indexOf("ego_stuck_rev") >= 0 ||
-          tagPreCbf.indexOf("anti_carjack_rev") >= 0 ||
-          tagPreCbf.indexOf("bumper_unstuck") >= 0 ||
-          tagPreCbf.indexOf("upper_hood_reverse") >= 0 ||
-          tagPreCbf.indexOf("upper_hood_brake") >= 0 ||
-          tagPreCbf.indexOf("crash_cut_brake") >= 0 ||
-          tagPreCbf.indexOf("gps_uturn_rev") >= 0 ||
-          tagPreCbf.indexOf("quay_water_cliff_brake_rev") >= 0 ||
-          tagPreCbf.indexOf("cutscene_wake_pulse") >= 0 ||
-          tagPreCbf.indexOf("rear_look_r3_") >= 0 ||
-          tagPreCbf.indexOf("rev_rear_impact_cut") >= 0 ||
-          tagPreCbf.indexOf("mpc_gentle_reverse") >= 0 ||
-          tagPreCbf.indexOf("mpc_garage_rev_escape") >= 0 ||
-          tagPreCbf.indexOf("mpc_rear_peek") >= 0 ||
-          tagPreCbf.indexOf("mpc_rev_stop") >= 0 ||
-          tagPreCbf.indexOf("mpc_rev_brake") >= 0 ||
-          tagPreCbf.indexOf("camera_align") >= 0 ||
+          nonFwdRevOrPeekTagCbf ||
           tagPreCbf.indexOf("flipped_car_roll_rock") >= 0 ||
           tagPreCbf.indexOf("sell") >= 0
         );
