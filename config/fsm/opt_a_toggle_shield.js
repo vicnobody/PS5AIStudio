@@ -582,6 +582,340 @@
     };
   }
 
+  /**
+   * FSM v221 (#2144 — True BEV-First Hard Safety Envelope / Control Barrier Function):
+   * Un-bypassable final-stage BEV obstacle & parallax barrier executing right AFTER Rule H (`highspeed_steer`)
+   * and BEFORE Rule F (`fwdBrakeCooldownSec` / `r2 vs l2` mutex) & unified `7.5/s` emergency slew across ALL
+   * forward driving paths (`neural_passthrough`, `pos:highspeed_steer`, `pos:cruise_floor`, `pos:corridor_sf_drive`,
+   * `pos:evade_police_drive`, `pos:guardrail_escape_detour`, `pos:ego_unstuck_pullout`, `pos:gps_uturn_turn`,
+   * `pos:proactive_depth_avoid`).
+   *
+   * Pillar 1 — Arc-Rejection Steering Override (`lx` CBF) at ALL speeds (`egoSpeed >= 0.03`):
+   *   When `(cmdArcBlocked || sustainedPar)` and `(effClearM < 5.5 || (egoSpeed >= 0.20 && effClearM < 9.0))`,
+   *   and `bestFwdClearM >= max(6.5, effClearM + 3.5)` (or `<2.25m` with `bestFwdClearM >= max(4.5, effClearM + 2.5)`),
+   *   INCLUDING `bestArcSteer === 0.00` straight ahead, blend `lx` strongly toward `bestArcSteer`
+   *   (`w = 1.00` for `<3.0m`, `0.80..0.90` for `3.0..5.5m`, `0.65..0.80` for `5.5..9.0m`).
+   *
+   * Pillar 2 — Hard Physics `r2` Ceiling & Speed-Proportional Braking (`r2/l2` CBF, NEVER bypassed by cooldown!):
+   *   - Band A (`effClearM < 2.25m`): `r2Cap = 0.0` ALWAYS (even during `fwdBrakeCooldownSec > 0`!);
+   *     if `egoSpeed >= 0.12 && cooldown <= 0 && canBrakeFwd` -> progressive `l2 = 0.45..0.75` (`bev_cbf_emergency_brake`);
+   *     if `egoSpeed < 0.06 && bestFwdClearM < 4.5m` for `>= 0.25s` -> `escalateRev = true` (arms `v218b` R3 rear-peek + gentle reverse).
+   *   - Band B (`effClearM ∈ [2.25..5.5m)`):
+   *     if `egoSpeed >= 0.20` -> `r2Cap = 0.0` (+ progressive `l2 = 0.30..0.55` when `egoSpeed >= 0.24 && cooldown <= 0 && canBrakeFwd && bestFwdClearM < 8.5m`);
+   *     else -> `r2Cap = 0.22 + 0.04 * (effClearM - 2.25)` (`0.22..0.35`).
+   *   - Band C (`effClearM ∈ [5.5..12.0m)`):
+   *     if `egoSpeed >= 0.24` -> `r2Cap = 0.35 + 0.06 * (effClearM - 5.5)` (`0.35..0.74`).
+   *   - Open road (`effClearM >= 12.0m` or `(!cmdArcBlocked && !sustainedPar)`): ZERO cap (`r2Cap = 1.0`).
+   *   - Strict `0.0000%` `r2 + l2` mutual exclusion (`if (outL2 > 0.05) outR2 = 0.0`).
+   */
+  function computeFinalBevSafetyCBF(p) {
+    const x = p && typeof p === "object" ? p : {};
+    const bev = x.bev && typeof x.bev === "object" ? x.bev : null;
+    const state = x.state && typeof x.state === "object" ? x.state : {};
+    const dt = clamp(Number(x.dt) || 0.033, 0.005, 0.10);
+    const hasEgoField = x.hasEgoField !== undefined ? Boolean(x.hasEgoField) : Number.isFinite(Number(x.egoSpeed));
+    const egoSpeed = Number.isFinite(Number(x.egoSpeed)) ? Math.max(0.0, Number(x.egoSpeed)) : 0.0;
+    const origLx = clamp(Number(x.actLx) || 0.0, -1.0, 1.0);
+    const origR2 = clamp(Number(x.actR2) || 0.0, 0.0, 1.0);
+    const origL2 = clamp(Number(x.actL2) || 0.0, 0.0, 1.0);
+    const canBrakeFwd = x.canBrakeFwd !== false;
+    const fwdBrakeCooldownSec = Number.isFinite(Number(x.fwdBrakeCooldownSec)) ? Math.max(0.0, Number(x.fwdBrakeCooldownSec)) : 0.0;
+    const isExempt = Boolean(x.isExempt);
+
+    if (!Number.isFinite(Number(state.parallaxDwellSec))) state.parallaxDwellSec = 0.0;
+    if (!Number.isFinite(Number(state.emaParFrontMinM))) state.emaParFrontMinM = 32.0;
+    if (!Number.isFinite(Number(state.stallRevSec))) state.stallRevSec = 0.0;
+
+    if (!bev || isExempt) {
+      if (!bev || x.hardResetState === true) {
+        state.parallaxDwellSec = 0.0;
+        state.emaParFrontMinM = 32.0;
+      }
+      state.stallRevSec = 0.0;
+      return {
+        applied: false,
+        steerOverridden: false,
+        r2Cut: false,
+        r2Capped: false,
+        braked: false,
+        lx: origLx,
+        r2: origR2,
+        l2: origL2,
+        r2Cap: 1.0,
+        tag: null,
+        escalateRev: false,
+        effClearM: 32.0,
+        band: "exempt",
+      };
+    }
+
+    const subVer = String(bev.bevSubVersion || "");
+    const hasBevRange = bev.bevRangeM !== undefined && bev.bevRangeM !== null && Number.isFinite(Number(bev.bevRangeM));
+    const hasDwaH = bev.dwaHorizonM !== undefined && bev.dwaHorizonM !== null && Number.isFinite(Number(bev.dwaHorizonM));
+    const rawDwaH = hasDwaH ? Number(bev.dwaHorizonM) : 13.5;
+    const isV35 = Boolean(
+      subVer.indexOf("3.5") === 0 ||
+      (hasBevRange && Number(bev.bevRangeM) > 18.0) ||
+      rawDwaH > 16.5
+    );
+    const bevRangeM = hasBevRange
+      ? clamp(Number(bev.bevRangeM), 12.0, 40.0)
+      : (isV35 ? 32.0 : 16.0);
+
+    const hasCmdClear = bev.cmdArcClearM !== undefined && bev.cmdArcClearM !== null && Number.isFinite(Number(bev.cmdArcClearM));
+    const rawCmdClearM = hasCmdClear ? clamp(Number(bev.cmdArcClearM), 0.0, bevRangeM) : bevRangeM;
+
+    const DWA_ARC_STEER7 = [-1.0, -0.654, -0.327, 0.0, 0.327, 0.654, 1.0];
+    let hasBestClear = bev.bestFwdClearM !== undefined && bev.bestFwdClearM !== null && Number.isFinite(Number(bev.bestFwdClearM));
+    let bestFwdClearM = hasBestClear ? clamp(Number(bev.bestFwdClearM), 0.0, bevRangeM) : rawCmdClearM;
+    let hasBestSteer = bev.bestArcSteer !== undefined && bev.bestArcSteer !== null && Number.isFinite(Number(bev.bestArcSteer));
+    let bestArcSteer = hasBestSteer ? clamp(Number(bev.bestArcSteer), -1.0, 1.0) : 0.0;
+    if (!hasBestSteer && bev.bestFwdArcIdx !== undefined && bev.bestFwdArcIdx !== null && Number.isFinite(Number(bev.bestFwdArcIdx))) {
+      bestArcSteer = DWA_ARC_STEER7[clamp(Math.round(Number(bev.bestFwdArcIdx)), 0, 6)];
+      hasBestSteer = true;
+    }
+    if (Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7) {
+      let scanBestIdx = 3;
+      let scanBestM = -1.0;
+      for (let ai = 0; ai < 7; ai++) {
+        const av = Number(bev.fwdArcClearM[ai]);
+        if (Number.isFinite(av) && av > scanBestM) {
+          scanBestM = av;
+          scanBestIdx = ai;
+        }
+      }
+      if (scanBestM >= 0.0) {
+        if (!hasBestClear) {
+          bestFwdClearM = clamp(scanBestM, 0.0, bevRangeM);
+          hasBestClear = true;
+        }
+        if (!hasBestSteer) {
+          bestArcSteer = DWA_ARC_STEER7[scanBestIdx];
+          hasBestSteer = true;
+        }
+      }
+    }
+
+    const hasFs = bev.frontStaticMax !== undefined && bev.frontStaticMax !== null && Number.isFinite(Number(bev.frontStaticMax));
+    const fsMax = hasFs ? clamp(Number(bev.frontStaticMax), 0.0, 1.0) : 0.0;
+    const hasSt = bev.staticCells !== undefined && bev.staticCells !== null && Number.isFinite(Number(bev.staticCells));
+    const staticCells = hasSt ? Number(bev.staticCells) : 0;
+    const hasDyn = bev.dynCells !== undefined && bev.dynCells !== null && Number.isFinite(Number(bev.dynCells));
+    const dynCells = hasDyn ? Number(bev.dynCells) : 0;
+    const hasFar = bev.farCells !== undefined && bev.farCells !== null && Number.isFinite(Number(bev.farCells));
+    const farCells = hasFar ? Number(bev.farCells) : 0;
+
+    // Parallax hazard integration: fast high-density confirmation (`pCells >= 18 && pMinM < 6.5m`) or `>= 0.12s` dwell
+    const pCells = (bev.parallaxCells !== undefined && bev.parallaxCells !== null && Number.isFinite(Number(bev.parallaxCells)))
+      ? Number(bev.parallaxCells) : 0;
+    const hasPMin = bev.parallaxFrontMinM !== undefined && bev.parallaxFrontMinM !== null && Number.isFinite(Number(bev.parallaxFrontMinM));
+    const pMinM = hasPMin ? Number(bev.parallaxFrontMinM) : 99.0;
+    const rawPar = Boolean(pCells >= 6 && hasPMin && pMinM > 0.10 && pMinM < 12.0);
+    if (rawPar) {
+      state.parallaxDwellSec += dt;
+      state.emaParFrontMinM = state.parallaxDwellSec <= (dt * 1.5)
+        ? pMinM
+        : (0.50 * state.emaParFrontMinM + 0.50 * pMinM);
+    } else {
+      state.parallaxDwellSec = Math.max(0.0, state.parallaxDwellSec - dt * 3.0);
+      if (state.parallaxDwellSec <= 0.0) state.emaParFrontMinM = 32.0;
+    }
+    const sustainedPar = Boolean(
+      rawPar && ((state.parallaxDwellSec + 1e-6) >= 0.12 || (pCells >= 18 && pMinM < 6.5))
+    );
+
+    // Zero-grid glitch guard: ignore empty-frame `cC<=0.01 && bfc<=0.01 && fs<0.20`
+    const isZeroGridGlitch = Boolean(rawCmdClearM <= 0.01 && bestFwdClearM <= 0.01 && fsMax < 0.20 && !sustainedPar);
+    const hasAnyOccFields = hasSt || hasDyn || hasFar || hasFs;
+    const hasRealObstacle = Boolean(
+      !hasAnyOccFields ||
+      staticCells >= 4 ||
+      dynCells >= 2 ||
+      farCells >= 4 ||
+      fsMax >= 0.20 ||
+      sustainedPar ||
+      bev.l5ContactLocked === true ||
+      bev.wallPinZeroMotion === true
+    );
+    const cmdBlockedNow = bev.cmdArcBlocked === true;
+
+    if (isZeroGridGlitch || !hasRealObstacle || (!cmdBlockedNow && !sustainedPar)) {
+      state.stallRevSec = Math.max(0.0, state.stallRevSec - dt * 3.0);
+      return {
+        applied: false,
+        steerOverridden: false,
+        r2Cut: false,
+        r2Capped: false,
+        braked: false,
+        lx: origLx,
+        r2: origR2,
+        l2: origL2,
+        r2Cap: 1.0,
+        tag: null,
+        escalateRev: false,
+        effClearM: bevRangeM,
+        band: "open",
+      };
+    }
+
+    const cmdClearM = cmdBlockedNow ? rawCmdClearM : bevRangeM;
+    const effClearM = sustainedPar ? Math.min(cmdClearM, state.emaParFrontMinM) : cmdClearM;
+
+    if (effClearM >= 12.0) {
+      state.stallRevSec = Math.max(0.0, state.stallRevSec - dt * 3.0);
+      return {
+        applied: false,
+        steerOverridden: false,
+        r2Cut: false,
+        r2Capped: false,
+        braked: false,
+        lx: origLx,
+        r2: origR2,
+        l2: origL2,
+        r2Cap: 1.0,
+        tag: null,
+        escalateRev: false,
+        effClearM: Number(effClearM.toFixed(2)),
+        band: "open",
+      };
+    }
+
+    // Pillar 1 — Un-Bypassable Arc-Rejection Steering Override (`lx` CBF) at ALL speeds (`egoSpeed >= 0.03`)
+    let outLx = origLx;
+    let steerOverridden = false;
+    const speedForSteerCbf = (!hasEgoField && origR2 >= 0.15) || egoSpeed >= 0.03;
+    const steerZoneActive = Boolean(
+      speedForSteerCbf &&
+      hasBestClear &&
+      hasBestSteer && (
+        effClearM < 5.5 ||
+        (egoSpeed >= 0.20 && effClearM < 9.0)
+      )
+    );
+    const minEscapeClearM = effClearM < 2.25
+      ? Math.max(4.5, effClearM + 2.5)
+      : Math.max(6.5, effClearM + 3.5);
+    if (steerZoneActive && bestFwdClearM >= minEscapeClearM) {
+      let w = 0.0;
+      if (effClearM < 3.0) {
+        w = 1.00;
+      } else if (effClearM < 5.5) {
+        w = 0.90 - 0.10 * ((effClearM - 3.0) / 2.5);
+      } else {
+        w = 0.80 - 0.15 * ((effClearM - 5.5) / 3.5);
+      }
+      const blendedLx = Number(clamp(origLx * (1.0 - w) + bestArcSteer * w, -1.0, 1.0).toFixed(4));
+      if (Math.abs(blendedLx - origLx) >= 0.08) {
+        outLx = blendedLx;
+        steerOverridden = true;
+      }
+    }
+
+    // Pillar 2 — Hard Physics `r2` Ceiling & Speed-Proportional Braking (`r2/l2` CBF, NEVER bypassed by cooldown!)
+    let r2Cap = 1.0;
+    let outR2 = origR2;
+    let outL2 = origL2;
+    let braked = false;
+    let band = "open";
+    let tag = null;
+    let escalateRev = false;
+
+    if (effClearM < 2.25) {
+      band = "A_critical";
+      r2Cap = 0.0;
+      outR2 = 0.0;
+      if ((!hasEgoField || egoSpeed < 0.06) && bestFwdClearM < 4.5) {
+        state.stallRevSec += dt;
+        if ((state.stallRevSec + 1e-6) >= 0.25) {
+          escalateRev = true;
+        }
+      } else {
+        state.stallRevSec = Math.max(0.0, state.stallRevSec - dt * 3.0);
+      }
+      if (egoSpeed >= 0.12 && fwdBrakeCooldownSec <= 0 && canBrakeFwd) {
+        const sevA = clamp((2.25 - effClearM) / 2.25, 0.0, 1.0);
+        const l2TargetA = Number(clamp(0.45 + 0.30 * sevA, 0.45, 0.75).toFixed(3));
+        if (l2TargetA > outL2) {
+          outL2 = l2TargetA;
+          braked = true;
+        }
+        tag = "bev_cbf_emergency_brake";
+      } else if (origR2 > 0.02 || steerOverridden) {
+        tag = steerOverridden ? "bev_cbf_steer_avoid" : "bev_cbf_r2_cut";
+      }
+    } else if (effClearM < 5.5) {
+      band = "B_danger";
+      state.stallRevSec = Math.max(0.0, state.stallRevSec - dt * 3.0);
+      if (egoSpeed >= 0.20) {
+        r2Cap = 0.0;
+        outR2 = 0.0;
+        if (egoSpeed >= 0.24 && fwdBrakeCooldownSec <= 0 && canBrakeFwd && bestFwdClearM < 8.5) {
+          const sevB = clamp((5.5 - effClearM) / 3.25, 0.0, 1.0);
+          const l2TargetB = Number(clamp(0.30 + 0.25 * sevB, 0.30, 0.55).toFixed(3));
+          if (l2TargetB > outL2) {
+            outL2 = l2TargetB;
+            braked = true;
+          }
+          tag = "bev_cbf_brake";
+        } else if (origR2 > 0.02 || steerOverridden) {
+          tag = steerOverridden ? "bev_cbf_steer_avoid" : "bev_cbf_r2_cut";
+        }
+      } else {
+        r2Cap = Number(clamp(0.22 + 0.04 * (effClearM - 2.25), 0.22, 0.35).toFixed(4));
+        if (outR2 > r2Cap) {
+          outR2 = r2Cap;
+        }
+        if (steerOverridden) {
+          tag = "bev_cbf_steer_avoid";
+        } else if ((origR2 - outR2) >= 0.02) {
+          tag = "bev_cbf_r2_cap";
+        }
+      }
+    } else {
+      band = "C_caution";
+      state.stallRevSec = Math.max(0.0, state.stallRevSec - dt * 3.0);
+      if (egoSpeed >= 0.24) {
+        r2Cap = Number(clamp(0.35 + 0.06 * (effClearM - 5.5), 0.35, 0.74).toFixed(4));
+        if (outR2 > r2Cap) {
+          outR2 = r2Cap;
+        }
+      }
+      if (steerOverridden) {
+        tag = "bev_cbf_steer_avoid";
+      } else if ((origR2 - outR2) >= 0.02) {
+        tag = "bev_cbf_r2_cap";
+      }
+    }
+
+    if (outL2 > 0.05) {
+      outR2 = 0.0;
+    } else if (outR2 > 0.05) {
+      outL2 = 0.0;
+    } else if (outR2 > 0 && outL2 > 0) {
+      if (outL2 >= outR2) outR2 = 0.0;
+      else outL2 = 0.0;
+    }
+
+    const r2Cut = Boolean(r2Cap === 0.0 && origR2 > 0.02);
+    const r2Capped = Boolean((origR2 - outR2) >= 0.02);
+    const applied = Boolean(steerOverridden || r2Cut || r2Capped || braked || escalateRev);
+    return {
+      applied: applied,
+      steerOverridden: steerOverridden,
+      r2Cut: r2Cut,
+      r2Capped: r2Capped,
+      braked: braked,
+      lx: outLx,
+      r2: outR2,
+      l2: outL2,
+      r2Cap: r2Cap,
+      tag: tag,
+      escalateRev: escalateRev,
+      effClearM: Number(effClearM.toFixed(2)),
+      band: band,
+    };
+  }
+
   function getToggles(cfg) {
     if (typeof globalThis.resolveToggles === "function") {
       return globalThis.resolveToggles(cfg);
@@ -923,6 +1257,15 @@
       };
     }
     const bevSmoothState = globalThis.__FSM_BEV16M_SMOOTH_STATE__;
+    if (!c.preserveHighCenteredState || !globalThis.__FSM_BEV_CBF_STATE__ || typeof globalThis.__FSM_BEV_CBF_STATE__ !== "object") {
+      globalThis.__FSM_BEV_CBF_STATE__ = {
+        parallaxDwellSec: 0.0,
+        emaParFrontMinM: 32.0,
+        stallRevSec: 0.0,
+      };
+    }
+    const bevCbfState = globalThis.__FSM_BEV_CBF_STATE__;
+    let bevCbfStallRevArmed = false;
     function resetBevSmoothState() {
       bevSmoothState.emaCmdClearM = 16.0;
       bevSmoothState.nearDwellSec = 0.0;
@@ -931,6 +1274,10 @@
       bevSmoothState.pinchBrakeDwellSec = 0.0;
       bevSmoothState.parallaxHazardDwellSec = 0.0;
       bevSmoothState.emaParallaxFrontMinM = 32.0;
+      bevCbfState.parallaxDwellSec = 0.0;
+      bevCbfState.emaParFrontMinM = 32.0;
+      bevCbfState.stallRevSec = 0.0;
+      bevCbfStallRevArmed = false;
     }
     function readObsBev(o) {
       if (!o || typeof o !== "object") return null;
@@ -1049,6 +1396,9 @@
     let unstuckNonVehHoldSec = 0;
     let mapStateSec = 0;
     let onFootNoGpsNoEngineSec = 0;
+    let onFootOwnRedSuvSec = 0;
+    let onFootStationaryNoCarSec = 0;
+    let everSawS1InVehicle = Boolean(c.vehicleConfirmedDriven || c.engineRunning);
     let wreckedFrozenSec = 0;
     let wreckedTriTried = false;
     let frozenPunchImpostorSec = 0;
@@ -1591,6 +1941,10 @@
         rearPeekSettleLeftSec = 0;
         rearPeekMeasuredClearM = null;
         drivingParallaxLeftSec = 0;
+        bevCbfState.parallaxDwellSec = 0.0;
+        bevCbfState.emaParFrontMinM = 32.0;
+        bevCbfState.stallRevSec = 0.0;
+        bevCbfStallRevArmed = false;
       }
       if (obs.s1 === "loading" || obs.s1 === "cutscene") {
         globalThis.__FSM_HUD_DIST_STATE__ = null;
@@ -2958,10 +3312,70 @@
       }
       // Pit Stop 29 (#580) + Pit Stop 73 (#801) + Pit Stop 78 (#818): Keep seated driving & unstuck alive whenever
       // `egoCarCrossModalLatch` is active OR while `wreckedFrozenSec >= 4.0` is arming `wrecked_car_tri_exit`/`touchpad_reset`!
+      if (obs.s1 === "in_vehicle" || Boolean(obs.engineRunning) || gpsActiveNow) {
+        everSawS1InVehicle = true;
+      }
       if (obs.s1 === "on_foot" && !gpsActiveNow && !obs.engineRunning && !egoCarCrossModalLatch && wreckedFrozenSec < 2.5) {
         onFootNoGpsNoEngineSec += dt;
       } else {
         onFootNoGpsNoEngineSec = 0;
+      }
+      // FSM v221 Pillar 3 (#2144 — E285 c01 On-Foot Red-SUV Drive-Tag Leak Fix):
+      // Standing `s1 === "on_foot"` beside own Red Personal SUV (`egoCarCoverage=0.592`) kept `egoCarCrossModalLatch`
+      // latched and emitted `pos:cruise_floor`/`pos:ego_stuck_rev` on foot! Exit cleanly at `1.5s` (own Red SUV)
+      // or `2.0s` (stationary unconfirmed on-foot with explicit zero optical flow & open hood), while keeping
+      // shaded-palm moving driving (`Stage-5.3`, `mm=8.5`) & wall-pinned shaded-palm (`Pit Stop 73`, `uC=0.24`) 100% latched!
+      const hasEgoSpP3 = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
+      const egoSpP3 = hasEgoSpP3 ? Number(obs.egoSpeed) : 0.0;
+      const hasMmP3 = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmP3 = hasMmP3 ? Number(obs.minimapDiff) : 99.0;
+      const hasFlowP3 = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+      const flowP3 = hasFlowP3 ? Number(obs.flowMagMean) : 99.0;
+      const uCP3 = (Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 2 && Number.isFinite(Number(obs.upperHoodLCR[1])))
+        ? Number(obs.upperHoodLCR[1])
+        : 0.85;
+      const shadedCourtyardP3 = Boolean(
+        obs.s1 === "on_foot" &&
+        obs.route && typeof obs.route === "object" &&
+        obs.route.destInMinimap === true &&
+        Number.isFinite(Number(obs.route.destDistNorm)) &&
+        Number(obs.route.destDistNorm) <= 0.62
+      );
+      const egoClsP3 = (C && typeof C.classifyEgoVehicle === "function") ? C.classifyEgoVehicle(obs) : null;
+      const ownRedSuvP3 = Boolean(
+        (egoClsP3 && egoClsP3.ownRedSuv) ||
+        (obs.traffic && obs.traffic.egoVehicle && obs.traffic.egoVehicle.egoOwnRedSuvRisk === true)
+      );
+      const stationaryOwnRedSuvOnFootNow = Boolean(
+        obs.s1 === "on_foot" &&
+        !gpsActiveNow &&
+        !shadedCourtyardP3 &&
+        ownRedSuvP3 &&
+        (hasEgoSpP3 ? (egoSpP3 < 0.08 && (!hasMmP3 || mmP3 < 3.5)) : ((!hasMmP3 || mmP3 < 1.2) && obsMotionPre < 1.5)) &&
+        wreckedFrozenSec < 2.5
+      );
+      if (stationaryOwnRedSuvOnFootNow) {
+        onFootOwnRedSuvSec += dt;
+      } else {
+        onFootOwnRedSuvSec = 0;
+      }
+      const stationaryUnconfirmedOnFootNow = Boolean(
+        obs.s1 === "on_foot" &&
+        !gpsActiveNow &&
+        !obs.engineRunning &&
+        !everSawS1InVehicle &&
+        !vehicleConfirmedDriven &&
+        !shadedCourtyardP3 &&
+        (!hasEgoSpP3 || egoSpP3 < 0.08) &&
+        hasMmP3 && mmP3 < 1.2 &&
+        hasFlowP3 && flowP3 < 0.008 &&
+        uCP3 >= 0.45 &&
+        wreckedFrozenSec < 2.5
+      );
+      if (stationaryUnconfirmedOnFootNow) {
+        onFootStationaryNoCarSec += dt;
+      } else {
+        onFootStationaryNoCarSec = 0;
       }
 
       // Pit Stop 81 (#827 E81 c08 89s GPS-less cruise): When driving cleanly (`isEffectivelyInVehicle && minimapDiff >= 4.0`)
@@ -3206,6 +3620,24 @@
             s1: "map",
             needsHotwire: sawK3,
             causalVehicleLatched: causalVehicleLatched,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        } else if ((onFootOwnRedSuvSec + 1e-6) >= 1.5 || (onFootStationaryNoCarSec + 1e-6) >= 2.0) {
+          const isOwnRedExit = (onFootOwnRedSuvSec + 1e-6) >= 1.5;
+          onFootOwnRedSuvSec = 0;
+          onFootStationaryNoCarSec = 0;
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          resetBevSmoothState();
+          return {
+            ok: true,
+            reason: "false_in_vehicle_on_foot",
+            ownCarProtected: isOwnRedExit,
+            s1: "on_foot",
+            needsHotwire: sawK3,
+            causalVehicleLatched: false,
+            vehicleConfirmedDriven: false,
             interventions: interventions,
             elapsed: elapsed,
           };
@@ -6354,11 +6786,23 @@
           bevStaticBlockedPinSec = 0;
         }
         const bevStaticBlockedPinTriggered = Boolean(bevStaticBlockedPinBase && (bevStaticBlockedPinSec + 1e-6) >= 0.45);
+        const bevCbfStallRevTriggered = Boolean(
+          bevCbfStallRevArmed &&
+          inDrivingContext &&
+          egoStuckRecoveryOn &&
+          egoUnstuckCooldownSec <= 0 &&
+          allowStuckReverseNow &&
+          !k3EngineOff &&
+          !liveDestInH &&
+          !(obs.route && obs.route.destInMinimap === true) &&
+          sinceCloseBaySec > 25.0
+        );
         const bevFastRevCombined = Boolean(
           bevWallPinFastTriggered ||
           bevPreImpactEscTriggered ||
           audioCrashWallPinTriggered ||
-          bevStaticBlockedPinTriggered
+          bevStaticBlockedPinTriggered ||
+          bevCbfStallRevTriggered
         );
         const physicalZeroDispPinBase = Boolean(
           inDrivingContext &&
@@ -6549,6 +6993,8 @@
               bevPreImpactHoldSec = 0;
               audioCrashWallPinSec = 0;
               bevStaticBlockedPinSec = 0;
+              bevCbfStallRevArmed = false;
+              bevCbfState.stallRevSec = 0.0;
               grassHedgeWheelspinSec = 0;
               openRoadDeadStopSec = 0;
               wallWedgeTimer = 0;
@@ -9054,6 +9500,103 @@
         }
       }
 
+      // FSM v221 (#2144 — Pillars 1 & 2: Un-Bypassable Final-Stage BEV-First Hard Safety Envelope / CBF):
+      // Executes right AFTER Rule H (`highspeed_steer`) and BEFORE Rule F (`fwdBrakeCooldownSec` / `r2 vs l2` mutex)
+      // & unified `7.5/s` emergency slew across ALL forward driving paths (`neural_passthrough`, `pos:highspeed_steer`,
+      // `pos:cruise_floor`, `pos:corridor_sf_drive`, `pos:guardrail_escape_detour`, `pos:ego_unstuck_pullout`,
+      // `pos:gps_uturn_turn`, `pos:proactive_depth_avoid`).
+      let cbfHardR2Cap = 1.0;
+      if (inDrivingContext && !allDrivingOff) {
+        const tagPreCbf = String(activeTag || "");
+        const rawBevPreCbf = readObsBev(obs);
+        const payNSprayBayExemptCbf = Boolean(
+          obs.route && typeof obs.route === "object" &&
+          obs.route.destInMinimap === true &&
+          Number.isFinite(Number(obs.route.destDistNorm)) &&
+          Number(obs.route.destDistNorm) <= 0.45
+        );
+        const isSafeArcEscCbf = Boolean(
+          tagPreCbf.indexOf("bev_arc_escape_steer") >= 0 &&
+          rawBevPreCbf &&
+          rawBevPreCbf.cmdArcClearM !== undefined &&
+          rawBevPreCbf.cmdArcClearM !== null &&
+          Number.isFinite(Number(rawBevPreCbf.cmdArcClearM)) &&
+          Number(rawBevPreCbf.cmdArcClearM) >= 1.25
+        );
+        const isExemptTagCbf = Boolean(
+          k3EngineOff ||
+          isActiveRollRockNow ||
+          isRealMenuNow ||
+          obs.s1 === "map" ||
+          obs.s1 === "loading" ||
+          obs.s1 === "cutscene" ||
+          obs.s1 === "in_water" ||
+          payNSprayBayExemptCbf ||
+          isSafeArcEscCbf ||
+          tagPreCbf.indexOf("ego_stuck_rev") >= 0 ||
+          tagPreCbf.indexOf("anti_carjack_rev") >= 0 ||
+          tagPreCbf.indexOf("courtyard_bay") >= 0 ||
+          tagPreCbf.indexOf("close_bay") >= 0 ||
+          tagPreCbf.indexOf("final_garage_homing") >= 0 ||
+          tagPreCbf.indexOf("bumper_unstuck") >= 0 ||
+          tagPreCbf.indexOf("upper_hood_reverse") >= 0 ||
+          tagPreCbf.indexOf("upper_hood_brake") >= 0 ||
+          tagPreCbf.indexOf("crash_cut_brake") >= 0 ||
+          tagPreCbf.indexOf("gps_uturn_rev") >= 0 ||
+          tagPreCbf.indexOf("quay_water_cliff_brake_rev") >= 0 ||
+          tagPreCbf.indexOf("cutscene_wake_pulse") >= 0 ||
+          tagPreCbf.indexOf("rear_look_r3_") >= 0 ||
+          tagPreCbf.indexOf("rev_rear_impact_cut") >= 0 ||
+          tagPreCbf.indexOf("camera_align") >= 0 ||
+          tagPreCbf.indexOf("flipped_car_roll_rock") >= 0 ||
+          tagPreCbf.indexOf("sell") >= 0
+        );
+        const canBrakeFwdCbf = Boolean(
+          (!hasMmTopNow || mmTopNow >= 3.0) &&
+          motion >= 2.5 &&
+          (
+            (!hasFlowTopNow || flowTopNow >= 0.012) ||
+            (hasMmTopNow && mmTopNow >= 5.0 && egoInfo.egoSpeed >= 0.14 && flowTopNow >= 0.006)
+          )
+        );
+        const cbfOut = computeFinalBevSafetyCBF({
+          bev: rawBevPreCbf,
+          state: bevCbfState,
+          dt: dt,
+          hasEgoField: egoInfo.hasEgoField,
+          egoSpeed: egoInfo.egoSpeed,
+          actLx: act.lx,
+          actR2: act.r2,
+          actL2: act.l2,
+          canBrakeFwd: canBrakeFwdCbf,
+          fwdBrakeCooldownSec: fwdBrakeCooldownSec,
+          isExempt: isExemptTagCbf,
+          hardResetState: Boolean(payNSprayBayExemptCbf || obs.s1 === "in_water" || obs.s1 === "loading" || obs.s1 === "cutscene" || obs.s1 === "menu" || obs.s1 === "map"),
+        });
+        cbfHardR2Cap = cbfOut.r2Cap;
+        bevCbfStallRevArmed = Boolean(cbfOut.escalateRev);
+        if (cbfOut.applied) {
+          act.lx = cbfOut.lx;
+          act.r2 = cbfOut.r2;
+          act.l2 = cbfOut.l2;
+          const keepExistingStage01Tag = Boolean(
+            tagPreCbf.indexOf("bev_horizon_pre_brake") >= 0 ||
+            tagPreCbf.indexOf("bev_parallax_pre_brake") >= 0 ||
+            tagPreCbf.indexOf("bev_pre_impact_cutoff") >= 0
+          );
+          if (cbfOut.tag && !keepExistingStage01Tag) {
+            if (cbfOut.braked || cbfOut.r2Cut || cbfOut.steerOverridden || !activeTag) {
+              activeTag = makeTag(cbfOut.tag, toggles, true);
+            }
+          }
+          if (cbfOut.braked || cbfOut.band === "A_critical") {
+            emergencyShieldActive = true;
+          }
+        }
+      } else {
+        bevCbfStallRevArmed = false;
+      }
+
       // Rule F: blockVehicleBailout & strict driving action-space lock
       // Pit Stop 59 (#724 Fix #2): Enforce strict `r2` vs `l2` mutual exclusion in driving SF so we NEVER
       // lock the vehicle dead by pressing gas (`r2=0.28`) and brake (`l2=0.25`) simultaneously!
@@ -9094,12 +9637,14 @@
             activeTag.indexOf("drop_phantom_l2") < 0 &&
             activeTag.indexOf("crash_cut_brake") < 0 &&
             activeTag.indexOf("bev_horizon_pre_brake") < 0 &&
-            activeTag.indexOf("bev_parallax_pre_brake") < 0
+            activeTag.indexOf("bev_parallax_pre_brake") < 0 &&
+            activeTag.indexOf("bev_cbf_") < 0
           ) {
             C.resetSteeringDynamics(steerDynState);
           }
-          // Pit Stop 77 (#815): Hard `maxBrakePulseSec = 0.65s` + `1.20s` cooldown on ALL non-unstuck forward braking
-          // (`corridor_sf_drive`, `proactive_depth_avoid`, `gps_uturn_turn`, etc.) so `L2` NEVER engages Reverse Gear!
+          // Pit Stop 77 (#815) + FSM v221 (#2144): Hard `maxBrakePulseSec = 0.65s` + `1.20s` cooldown on ALL non-unstuck
+          // forward braking so `L2` NEVER engages Reverse Gear — AND `fwdBrakeCooldownSec > 0` MUST respect `cbfHardR2Cap`
+          // (never re-injecting `r2 = 0.22` into a `<2.25m` wall when `cbfHardR2Cap === 0.0`!).
           const isIntentionalReverseTag = Boolean(
             activeTag.indexOf("ego_stuck_rev") >= 0 ||
             activeTag.indexOf("anti_carjack_rev") >= 0 ||
@@ -9115,7 +9660,9 @@
           if (!isIntentionalReverseTag && Number(act.l2) > 0.05) {
             if (fwdBrakeCooldownSec > 0) {
               act.l2 = 0.0;
-              if (Number(act.r2) < 0.05 && uC >= 0.35) act.r2 = 0.22;
+              if (Number(act.r2) < 0.05 && uC >= 0.35 && cbfHardR2Cap > 0.05) {
+                act.r2 = Number(Math.min(0.22, cbfHardR2Cap).toFixed(4));
+              }
             } else {
               fwdBrakePulseSec += dt;
               if ((fwdBrakePulseSec + 1e-6) >= 0.65) {
@@ -9127,6 +9674,9 @@
             }
           } else if (!isIntentionalReverseTag) {
             fwdBrakePulseSec = Math.max(0, fwdBrakePulseSec - dt * 2.0);
+          }
+          if (!isIntentionalReverseTag && cbfHardR2Cap < 1.0 && Number(act.r2) > cbfHardR2Cap) {
+            act.r2 = cbfHardR2Cap;
           }
           if (Number(act.l2) > 0.05) {
             act.r2 = 0;
@@ -9345,8 +9895,10 @@
           (curTagSlew.indexOf("crash_cut_brake") >= 0 && Math.abs(uR - uL) >= 0.35) ||
           (forceCorridorSF && curTagSlew.indexOf("corridor_sf_drive") >= 0 && !prevWasCorridorSlew)
         );
+        const isBevCbfSlewTag = curTagSlew.indexOf("bev_cbf_") >= 0;
         const isEmergencyForwardSlewTag = Boolean(
           emergencyShieldActive ||
+          isBevCbfSlewTag ||
           curTagSlew.indexOf("upper_hood_brake") >= 0 ||
           curTagSlew.indexOf("crash_cut_brake") >= 0 ||
           curTagSlew.indexOf("proactive_depth_avoid") >= 0 ||
@@ -9401,7 +9953,9 @@
           // v205 Win #1 (#1907/#1908 E251 periodic ~100ms tick-gap slew-spike cure!):
           // Cap `effDtSlew <= 0.050s` so 95-184ms live OCR/capture hiccups NEVER jump >=0.45 in one tick!
           const effDtSlew = clamp(dt, 0.005, 0.050);
-          const maxRateSlew = isEmergencyForwardSlewTag ? 5.5 : ((isHomingSlewTag || sharpCornerNowSlew) ? 4.5 : 3.2);
+          const maxRateSlew = isBevCbfSlewTag
+            ? 7.5
+            : (isEmergencyForwardSlewTag ? 5.5 : ((isHomingSlewTag || sharpCornerNowSlew) ? 4.5 : 3.2));
           const maxStepSlew = maxRateSlew * effDtSlew;
           const prevLxSlew = Number(unifiedSlew.lx) || 0.0;
           // Always allow high-speed safety cap (`egoSpeed > 0.35`) to reduce `|lx|` immediately toward 0!
@@ -9494,6 +10048,7 @@
     planReverseFromRearPeek: planReverseFromRearPeek,
     canEmitR3RearPeek: canEmitR3RearPeek,
     computeStage0HorizonAvoidance: computeStage0HorizonAvoidance,
+    computeFinalBevSafetyCBF: computeFinalBevSafetyCBF,
   };
   if (typeof registerSkill === "function") {
     registerSkill("opt_a_toggle_shield", opt_a_toggle_shield);

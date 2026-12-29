@@ -1014,6 +1014,7 @@
     // v140-pit165 (#1138 E165 c06 f=2367..2491): Never sit paralyzed at `r2=0, l2=0` when a police cruiser/car blocks
     // our nose (`69/125` zero-pedal frames right before Busted!) — immediately fire `pos:evade_police_rev` in 0.65s!
     let evadeZeroPedalPinSec = 0;
+    const evadeCbfState = { parallaxDwellSec: 0.0, emaParFrontMinM: 32.0, stallRevSec: 0.0 };
     let evadeFlashWedgedSec = 0;
     let evadeWedgedMoveSec = 0;
     let evadeWedgedFails = 0;
@@ -1063,6 +1064,9 @@
       const lastStepEv = Number.isFinite(Number(globalThis.__INVEH_POLICE_LAST_STEP__)) ? Number(globalThis.__INVEH_POLICE_LAST_STEP__) : -1;
       const lastTSecEv = Number.isFinite(Number(globalThis.__INVEH_POLICE_LAST_TSEC__)) ? Number(globalThis.__INVEH_POLICE_LAST_TSEC__) : -1;
       if (s1Ev === "loading" || s1Ev === "cutscene" || s1Ev === "menu" || s1Ev === "map") {
+        evadeCbfState.parallaxDwellSec = 0.0;
+        evadeCbfState.emaParFrontMinM = 32.0;
+        evadeCbfState.stallRevSec = 0.0;
         globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
         globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
         globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
@@ -2754,6 +2758,63 @@
           }
         }
 
+        // FSM v221 (#2144): Final-Stage BEV-First Hard Safety Envelope (CBF) inside `evade_police_drive`!
+        // Prevents police chase driving from slamming `r2=0.75..0.95` into <5.5m walls/barriers when an open
+        // escape arc (`bestArcSteer`, including 0.00 straight ahead) exists, with `7.5/s` smooth emergency slew
+        // and strict `0.0000%` `r2+l2` mutual exclusion!
+        let evadeCbfR2Cap = 1.0;
+        const optHelpersEv = globalThis.__FSM_OPT_A_HELPERS__;
+        if (optHelpersEv && typeof optHelpersEv.computeFinalBevSafetyCBF === "function") {
+          const bevEv = (obs.bev && typeof obs.bev === "object")
+            ? obs.bev
+            : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
+          const hasEgoEvCbf = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
+          const canBrakeFwdEv = Boolean(
+            (!hasMmEv || mmEv >= 3.0) &&
+            motion >= 2.5 &&
+            (
+              (!hasFlowEv || flowEv >= 0.012) ||
+              (hasMmEv && mmEv >= 5.0 && egoSpeed >= 0.14 && flowEv >= 0.006)
+            )
+          );
+          const cbfEvOut = optHelpersEv.computeFinalBevSafetyCBF({
+            bev: bevEv,
+            state: evadeCbfState,
+            dt: dt,
+            hasEgoField: hasEgoEvCbf,
+            egoSpeed: egoSpeed,
+            actLx: lx,
+            actR2: r2,
+            actL2: l2,
+            canBrakeFwd: canBrakeFwdEv,
+            fwdBrakeCooldownSec: evadeFwdBrakeCooldownSec,
+            isExempt: Boolean(s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || s1 === "in_water"),
+            hardResetState: Boolean(s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || s1 === "in_water"),
+          });
+          evadeCbfR2Cap = cbfEvOut.r2Cap;
+          if (cbfEvOut.applied) {
+            if (cbfEvOut.steerOverridden) {
+              const effDtCbfEv = clamp(dt, 0.005, 0.050);
+              const maxStepCbfEv = 7.5 * effDtCbfEv;
+              const prevLxCbfEv = (evadeSteerDynState && evadeSteerDynState.initialized && Number.isFinite(Number(evadeSteerDynState.prevOutLx)))
+                ? Number(evadeSteerDynState.prevOutLx)
+                : lx;
+              lx = Number(clamp(prevLxCbfEv + clamp(cbfEvOut.lx - prevLxCbfEv, -maxStepCbfEv, maxStepCbfEv), -1.0, 1.0).toFixed(4));
+              if (evadeSteerDynState) {
+                evadeSteerDynState.initialized = true;
+                evadeSteerDynState.prevOutLx = lx;
+                evadeSteerDynState.prevTargetLx = lx;
+                evadeSteerDynState.lpTarget = lx;
+              }
+            }
+            r2 = cbfEvOut.r2;
+            l2 = cbfEvOut.l2;
+            if (cbfEvOut.tag && (cbfEvOut.braked || cbfEvOut.r2Cut || cbfEvOut.steerOverridden)) {
+              tag = "pos:" + cbfEvOut.tag;
+            }
+          }
+        }
+
         // Hard 0.65s forward-brake pulse limiter + 1.20s cooldown in evade_police_drive (never shift into reverse gear!)
         // + strict r2 vs l2 mutual exclusion (`0.000%` simultaneous r2+l2!).
         if (l2 > 0.05) {
@@ -2769,6 +2830,9 @@
           }
         } else {
           evadeFwdBrakePulseSec = Math.max(0, evadeFwdBrakePulseSec - dt * 2.0);
+        }
+        if (evadeCbfR2Cap < 1.0 && r2 > evadeCbfR2Cap) {
+          r2 = evadeCbfR2Cap;
         }
         if (l2 > 0.05) {
           r2 = 0.0;
@@ -2794,6 +2858,9 @@
           tag: tag,
         };
       } else {
+        evadeCbfState.parallaxDwellSec = 0.0;
+        evadeCbfState.emaParFrontMinM = 32.0;
+        evadeCbfState.stallRevSec = 0.0;
         if (evadeSteerDynState && C && typeof C.resetSteeringDynamics === "function") {
           C.resetSteeringDynamics(evadeSteerDynState);
         }

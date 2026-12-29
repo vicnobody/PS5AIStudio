@@ -31010,6 +31010,247 @@ test("Pit Stop 269 (FSM v220 #2136/#2137 — E283 279s Red-SUV `own_car_or_nonse
   assert.ok(earlyTri >= 2 && earlyWalk >= 38, `must dismount & walk away after 2nd <3s exit, got tri=${earlyTri} walk=${earlyWalk}`);
 });
 
+test("Pit Stop 270 (FSM v221 #2144 — True BEV-First Hard Safety Envelope CBF + On-Foot Red-SUV Exit Guard): (a) all 6 E283 c08 smoking-gun scenarios across neural_passthrough, pos:highspeed_steer, pos:guardrail_escape_detour & pos:evade_police_drive cut r2 & steer cleanly onto open bestArcSteer (including 0.00 straight ahead!) with 0% r2+l2 & 0 K6, (b) fwdBrakeCooldownSec > 0 NEVER bypasses Band A (<2.25m) r2===0 ceiling & dead-stop (<2.25m, sp<0.06, bfc<4.5) escalates cleanly at 0.25s to v218b R3 rear-peek / gentle reverse (<=0.42), (c) open road (>=14m / !cmdArcBlocked), zero-grid glitch (cC=0,bfc=0,fs=0), and Pay 'n' Spray bay approach emit ZERO CBF cap/brake, (d) E285 c01 standing on_foot beside own Red Personal SUV (egoCarCoverage=0.592, egoOwnRedSuvRisk=true) exits at 1.5s (false_in_vehicle_on_foot, ownCarProtected:true) & unconfirmed stationary on_foot exits at 2.0s while moving shaded-palm driving stays 100% latched!", () => {
+  const hHelp = createHost({ matcher: () => 0.0 });
+  const H = hHelp.sandbox.globalThis.__FSM_OPT_A_HELPERS__;
+  assert.ok(H && typeof H.computeFinalBevSafetyCBF === "function", "computeFinalBevSafetyCBF must be exported");
+
+  // (a1) All 6 E283 c08 smoking-gun timestamps verified directly through opt_a_toggle_shield!
+  const smokingGuns = [
+    {
+      name: "t=48.35 neural_passthrough (cC=4.25, bfc=10, bS=+0.327)",
+      obs: {
+        egoSpeed: 0.27, motion: 18.0, minimapDiff: 10.3, flowMagMean: 0.0225,
+        mlAct: { lx: -0.10, r2: 0.96, l2: 0.0, buttons: [] },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 4.25, bestFwdClearM: 10.0, bestArcSteer: 0.327, frontStaticMax: 0.0, staticCells: 178, dynCells: 230, parallaxCells: 4, parallaxFrontMinM: 99 },
+      },
+      check(a) {
+        assert.equal(a.r2, 0, "t=48.35 Band B at sp=0.27 MUST cut r2===0!");
+        assert.ok(a.lx > 0.15, `t=48.35 MUST steer right toward bS=+0.327, got lx=${a.lx}`);
+      },
+    },
+    {
+      name: "t=66.67 pos:highspeed_steer + parallax (cC=11.5, pMin=5.62, bfc=24, bS=0.0)",
+      obs: {
+        egoSpeed: 0.44, motion: 17.2, minimapDiff: 11.2, flowMagMean: 0.0136,
+        mlAct: { lx: -0.85, r2: 0.96, l2: 0.0, buttons: [] },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 11.5, bestFwdClearM: 24.0, bestArcSteer: 0.0, frontStaticMax: 0.0, staticCells: 722, dynCells: 0, parallaxCells: 54, parallaxFrontMinM: 5.62 },
+      },
+      check(a) {
+        assert.ok(a.r2 <= 0.37, `t=66.67 Band C pMin=5.62 MUST cap r2<=0.37 (down from 0.85), got r2=${a.r2}`);
+        assert.ok(Math.abs(a.lx) <= 0.15, `t=66.67 MUST straighten toward bS=0.0 (24m open), got lx=${a.lx}`);
+      },
+    },
+    {
+      name: "t=69.34 neural_passthrough into 1.0m fence while straight bS=0.0 is 13.5m open",
+      obs: {
+        egoSpeed: 0.25, motion: 8.2, minimapDiff: 12.1, flowMagMean: 0.0116,
+        mlAct: { lx: -0.62, r2: 0.95, l2: 0.0, buttons: [] },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 1.0, bestFwdClearM: 13.5, bestArcSteer: 0.0, frontStaticMax: 0.548, staticCells: 379, dynCells: 0, parallaxCells: 83, parallaxFrontMinM: 99 },
+      },
+      check(a) {
+        assert.equal(a.r2, 0, "t=69.34 Band A (<2.25m) MUST cut r2===0!");
+        assert.ok(a.l2 >= 0.45 && a.l2 <= 0.75, `t=69.34 moving Band A MUST emergency-brake [0.45..0.75], got l2=${a.l2}`);
+        assert.equal(a.lx, 0.0, `t=69.34 MUST reject -0.62 left fence onto bS=0.00 straight ahead, got lx=${a.lx}`);
+      },
+    },
+    {
+      name: "t=71.67 pos:highspeed_steer overriding Rule H clamp onto bS=-0.654 (9.5m open)",
+      obs: {
+        egoSpeed: 0.38, motion: 23.8, minimapDiff: 11.8, flowMagMean: 0.0221,
+        mlAct: { lx: -0.83, r2: 0.74, l2: 0.0, buttons: [] },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 2.5, bestFwdClearM: 9.5, bestArcSteer: -0.654, frontStaticMax: 0.0, staticCells: 387, dynCells: 144, parallaxCells: 3, parallaxFrontMinM: 99 },
+      },
+      check(a) {
+        assert.equal(a.r2, 0, "t=71.67 Band B at sp=0.38 MUST cut r2===0!");
+        assert.ok(a.lx <= -0.60, `t=71.67 MUST bypass Rule H -0.44 clamp onto bS=-0.654, got lx=${a.lx}`);
+      },
+    },
+    {
+      name: "t=72.06 neural_passthrough into 2.0m wall while bS=-0.654 is 9.5m open",
+      obs: {
+        egoSpeed: 0.25, motion: 15.0, minimapDiff: 12.7, flowMagMean: 0.0134,
+        mlAct: { lx: -0.58, r2: 0.58, l2: 0.0, buttons: [] },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 2.0, bestFwdClearM: 9.5, bestArcSteer: -0.654, frontStaticMax: 0.0, staticCells: 409, dynCells: 58, parallaxCells: 51, parallaxFrontMinM: 99 },
+      },
+      check(a) {
+        assert.equal(a.r2, 0, "t=72.06 Band A (<2.25m) MUST cut r2===0!");
+        assert.ok(a.l2 >= 0.45 && a.l2 <= 0.75, `t=72.06 MUST apply emergency brake, got l2=${a.l2}`);
+      },
+    },
+    {
+      name: "t=77.68 guardrail/wall blocked 1.75m while straight bS=0.0 is 9.5m open",
+      obs: {
+        egoSpeed: 0.18, motion: 16.3, minimapDiff: 13.5, flowMagMean: 0.0087,
+        mlAct: { lx: -0.34, r2: 0.54, l2: 0.0, buttons: [] },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 1.75, bestFwdClearM: 9.5, bestArcSteer: 0.0, frontStaticMax: 0.33, staticCells: 1378, dynCells: 6, parallaxCells: 5, parallaxFrontMinM: 99 },
+      },
+      check(a) {
+        assert.equal(a.r2, 0, "t=77.68 Band A (<2.25m) MUST cut r2===0!");
+        assert.ok(a.l2 >= 0.45 && a.l2 <= 0.75, `t=77.68 rolling wall approach MUST apply emergency brake, got l2=${a.l2}`);
+        assert.equal(a.lx, 0.0, `t=77.68 MUST steer onto bS=0.00 straight ahead, got lx=${a.lx}`);
+      },
+    },
+  ];
+  for (const sg of smokingGuns) {
+    const hSg = createHost({ matcher: () => 0.0 });
+    hSg.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+    const r = hSg.tick(makeObs(Object.assign({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.80, 0.80, 0.80],
+    }, sg.obs)));
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `${sg.name}: 0 K6 masks`);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), `${sg.name}: strict 0% r2+l2`);
+    for (const k of ["lx", "ly", "rx", "ry", "r2", "l2"]) assert.ok(Number.isFinite(Number(r.action[k] || 0)), `${sg.name}: 0 NaN`);
+    sg.check(r.action);
+  }
+
+  // (a2) `evade_police_drive` inside `skill_survival_sf.js` also obeys final-stage BEV CBF!
+  const hEvCbf = createHost({ matcher: () => 0.0 });
+  hEvCbf.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  let evCutTicks = 0, evBrkTicks = 0;
+  for (let i = 0; i < 6; i++) {
+    const r = hEvCbf.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 1,
+      egoSpeed: 0.30, motion: 10.0, minimapDiff: 9.0, flowMagMean: 0.022,
+      upperHoodLCR: [0.75, 0.72, 0.75],
+      corridorDepth9: [0.70, 0.70, 0.70, 0.72, 0.72, 0.72, 0.70, 0.70, 0.70],
+      corridorRoad9:  [0.70, 0.75, 0.80, 0.85, 0.85, 0.85, 0.80, 0.75, 0.70],
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 12.0, bestArcSteer: 0.327, frontStaticMax: 0.50, staticCells: 220 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "evade_police_drive CBF strict 0% r2+l2");
+    if (r.action.r2 === 0) evCutTicks++;
+    if (r.action.l2 >= 0.45) evBrkTicks++;
+  }
+  assert.equal(evCutTicks, 6, `evade_police_drive blocked <2.25m MUST hold r2===0 on all 6 ticks, got ${evCutTicks}`);
+  assert.ok(evBrkTicks >= 5, `evade_police_drive blocked <2.25m at sp=0.30 MUST emergency brake, got ${evBrkTicks}`);
+
+  // (b1) Brake-cooldown non-bypass: after 0.65s braking arms 1.20s fwdBrakeCooldownSec, Band A (<2.25m) MUST STILL hold r2===0 (NEVER re-injecting 0.22..0.96)!
+  const hCoolWall = createHost({ matcher: () => 0.0 });
+  hCoolWall.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let brkCountB = 0, coolZeroR2Ticks = 0, coolLeakR2 = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hCoolWall.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, motion: 8.0, minimapDiff: 8.0, flowMagMean: 0.020,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.80, 0.80, 0.80],
+      mlAct: { lx: 0.0, r2: 0.96, l2: 0.0, buttons: [] },
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 1.4, bestFwdClearM: 10.0, bestArcSteer: 0.0, frontStaticMax: 0.45, staticCells: 300 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.l2 >= 0.45) brkCountB++;
+    else if (brkCountB >= 10) {
+      if (r.action.r2 === 0) coolZeroR2Ticks++;
+      else coolLeakR2++;
+    }
+  }
+  assert.ok(brkCountB >= 12 && brkCountB <= 14, `expected ~0.65s (13 ticks) brake pulse before cooldown, got ${brkCountB}`);
+  assert.equal(coolLeakR2, 0, `fwdBrakeCooldownSec > 0 MUST NEVER leak r2>0 into <2.25m wall, got ${coolLeakR2} leaks!`);
+  assert.ok(coolZeroR2Ticks >= 12, `expected >=12 cooldown ticks holding r2===0, got ${coolZeroR2Ticks}`);
+
+  // (b2) Band A dead-stop (`effClearM<2.25 && sp<0.06 && bfc<4.5`) escalates cleanly at >=0.25s to v218b R3 rear-peek + gentle reverse (<=0.42)!
+  const hStallEsc = createHost({ matcher: () => 0.0 });
+  hStallEsc.sandbox.globalThis.__FSM_OVERRIDES__ = { stageMasks: { driving: { allowButtons: ["l3", "r3"] } } };
+  hStallEsc.start("opt_a_toggle_shield", {
+    durationSec: 5.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true, enableRearLookR3Peek: true,
+  });
+  let sawR3Peek = 0, sawGentleRev = 0, maxRevL2 = 0, stallGasLeaks = 0;
+  for (let i = 0; i < 32; i++) {
+    const isPeeking = sawR3Peek > 0 && sawR3Peek <= 10;
+    const r = hStallEsc.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.02, motion: 0.2, minimapDiff: 0.1, flowMagMean: 0.001,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.75, 0.75, 0.75],
+      mlAct: { lx: 0.0, r2: 0.80, l2: 0.0, buttons: [] },
+      bev: isPeeking
+        ? { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: false, cmdArcClearM: 6.0, bestFwdClearM: 6.0, leftClearM: 5.0, rightClearM: 3.0, frontStaticMax: 0.05, staticCells: 20 }
+        : { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 1.2, bestFwdClearM: 2.5, bestArcSteer: 0.0, frontStaticMax: 0.35, staticCells: 240 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:rear_look_r3_peek") sawR3Peek++;
+    else if (r.action.tag === "pos:ego_stuck_rev") { sawGentleRev++; maxRevL2 = Math.max(maxRevL2, r.action.l2); }
+    else if (r.action.r2 > 0.01) stallGasLeaks++;
+  }
+  assert.equal(stallGasLeaks, 0, `Band A dead-stop MUST leak 0 gas while arming R3 escalation, got ${stallGasLeaks}`);
+  assert.ok(sawR3Peek >= 8, `Band A dead-stop MUST escalate to v218b pos:rear_look_r3_peek at 0.25s, got ${sawR3Peek}`);
+  assert.ok(sawGentleRev >= 3 && maxRevL2 <= 0.44, `after R3 peek MUST run gentle reverse <=0.44, got ticks=${sawGentleRev} maxL2=${maxRevL2}`);
+
+  // (c) Exemptions: open road (>=14m / !cmdArcBlocked), zero-grid glitch (cC=0,bfc=0,fs=0), and Pay 'n' Spray bay approach -> ZERO CBF cap/brake!
+  const cbfOpen = H.computeFinalBevSafetyCBF({
+    bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, cmdArcBlocked: false, cmdArcClearM: 20.0, bestFwdClearM: 26.0, bestArcSteer: 0.0, staticCells: 120 },
+    state: {}, dt: 0.05, egoSpeed: 0.45, actLx: -0.12, actR2: 0.85, actL2: 0.0,
+  });
+  assert.equal(cbfOpen.applied, false);
+  assert.equal(cbfOpen.r2, 0.85);
+  assert.equal(cbfOpen.l2, 0.0);
+
+  const cbfZeroGlitch = H.computeFinalBevSafetyCBF({
+    bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, frontStaticMax: 0.0, staticCells: 18 },
+    state: {}, dt: 0.05, egoSpeed: 0.45, actLx: 0.0, actR2: 0.85, actL2: 0.0,
+  });
+  assert.equal(cbfZeroGlitch.applied, false, "zero-grid glitch (cC=0, bfc=0, fs=0) MUST be a CBF no-op!");
+  assert.equal(cbfZeroGlitch.r2, 0.85);
+
+  const hBayCbf = createHost({ matcher: () => 0.0 });
+  hBayCbf.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  for (let i = 0; i < 6; i++) {
+    const r = hBayCbf.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, motion: 6.0, minimapDiff: 6.0, flowMagMean: 0.020,
+      route: { destInMinimap: true, destDistNorm: 0.30, destBearing: 0.0 },
+      mlAct: { lx: 0.0, r2: 0.50, l2: 0.0, buttons: [] },
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 2.0, frontStaticMax: 0.80, staticCells: 400 },
+    }));
+    assert.ok(!String(r.action.tag || "").includes("bev_cbf_"), `Pay 'n' Spray bay approach MUST exempt CBF, got ${r.action.tag}`);
+  }
+
+  // (d1) Pillar 3 — E285 c01 standing s1="on_foot" beside own Red Personal SUV (egoCarVisible=true, egoCarCoverage=0.592, egoOwnRedSuvRisk=true, sp=0.02, gps=0) exits cleanly at 1.5s!
+  const hOnFootRed = createHost({ matcher: () => 0.0 });
+  hOnFootRed.start("opt_a_toggle_shield", { durationSec: 8.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let redExitRes = null, redExitTick = -1;
+  for (let i = 0; i < 40; i++) {
+    const r = hOnFootRed.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, egoSpeed: 0.02, motion: 0.2, minimapGpsConf: 0.0, minimapDiff: 0.2, flowMagMean: 0.002,
+      upperHoodLCR: [0.80, 0.80, 0.80],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.592, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.45 } },
+    }));
+    if (r.done) { redExitRes = r.result; redExitTick = i; break; }
+  }
+  assert.ok(redExitRes && redExitRes.reason === "false_in_vehicle_on_foot" && redExitRes.ownCarProtected === true,
+    `E285 c01 on_foot beside own Red SUV MUST exit cleanly with false_in_vehicle_on_foot + ownCarProtected:true, got ${JSON.stringify(redExitRes)}`);
+  assert.ok(redExitTick >= 13 && redExitTick <= 16, `expected clean 1.5s debounce exit, got tick=${redExitTick}`);
+  assert.equal(redExitRes.causalVehicleLatched, false);
+
+  // (d2) Pillar 3 — Unconfirmed stationary s1="on_foot" with explicit zero optical flow & open hood exits cleanly at 2.0s!
+  const hOnFootStat = createHost({ matcher: () => 0.0 });
+  hOnFootStat.start("opt_a_toggle_shield", { durationSec: 8.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let statExitRes = null, statExitTick = -1;
+  for (let i = 0; i < 40; i++) {
+    const r = hOnFootStat.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, egoSpeed: 0.01, motion: 0.1, minimapGpsConf: 0.0, minimapDiff: 0.15, flowMagMean: 0.002,
+      upperHoodLCR: [0.80, 0.80, 0.80],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.40 },
+    }));
+    if (r.done) { statExitRes = r.result; statExitTick = i; break; }
+  }
+  assert.ok(statExitRes && statExitRes.reason === "false_in_vehicle_on_foot",
+    `unconfirmed stationary on_foot with zero flow MUST exit at 2.0s, got ${JSON.stringify(statExitRes)}`);
+  assert.ok(statExitTick >= 18 && statExitTick <= 21, `expected clean 2.0s debounce exit, got tick=${statExitTick}`);
+
+  // (d3) Pillar 3 anti-FP — Moving shaded-palm driving (Stage-5.3, mm=8.5, mot=3.5) stays 100% latched!
+  const hShadeOk = createHost({ matcher: () => 0.0 });
+  hShadeOk.start("opt_a_toggle_shield", { durationSec: 4.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let shadeExited = false;
+  for (let i = 0; i < 30; i++) {
+    const r = hShadeOk.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 3.5, minimapGpsConf: 0.0, minimapDiff: 8.5, flowMagMean: 0.025,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.34 },
+    }));
+    if (r.done) { shadeExited = true; break; }
+  }
+  assert.equal(shadeExited, false, "moving shaded-palm driving (Stage-5.3, mm=8.5) MUST stay 100% latched!");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
