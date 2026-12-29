@@ -32065,6 +32065,148 @@ test("FSM v225: Unified Lattice MPC live driving, indoor garage escape, V3.7 wal
   }
 });
 
+test("FSM v225c (#2276 Pit-Stop #287 — E287 P0/P1 Cures): (a) evade_police_sf routes through MPC+CBF+R3+rev<=0.44 under live BEV V3.7, (b) MPC ignores stationary roadside parked cars on clear 7.5m street (0 false mpc_emergency_brake) + emits R3 peek on 112x64 BEV, (c) opt_a_toggle_shield has 0 on_foot MPC brakes & 0 menu K6 leaks, (d) canSafelyVaultFence blocks 1.5m dead-end fence strip & steal_car rejects 18-wheeler semi-cab pre-board!", () => {
+  function makeBev112B64(drawFn) {
+    const raw = Buffer.alloc(112 * 64, 32);
+    const setMetric = (lat, fwd, val) => {
+      if (fwd > 32.0 || fwd < -12.0 || lat < -12.0 || lat > 12.0) return;
+      const r = fwd >= 8.0 ? Math.min(47, Math.max(0, ((32.0 - fwd) * 2.0) | 0))
+        : (fwd >= -4.0 ? 48 + Math.min(47, Math.max(0, ((8.0 - fwd) * 4.0) | 0))
+        : 96 + Math.min(15, Math.max(0, ((-4.0 - fwd) * 2.0) | 0)));
+      const c = lat < -6.0 ? Math.min(7, Math.max(0, ((lat + 12.0) * 1.3333333) | 0))
+        : (lat <= 6.0 ? 8 + Math.min(47, Math.max(0, ((lat + 6.0) * 4.0) | 0))
+        : 56 + Math.min(7, Math.max(0, ((lat - 6.0) * 1.3333333) | 0)));
+      raw[r * 64 + c] = val;
+    };
+    const fill = (x0, x1, y0, y1, val) => {
+      for (let f = y0; f <= y1; f += 0.20) {
+        for (let l = x0; l <= x1; l += 0.20) setMetric(l, f, val);
+      }
+    };
+    drawFn(fill);
+    return raw.toString("base64");
+  }
+
+  // (a) evade_police_sf with live BEV V3.7: MPC+CBF cuts blocked forward throttle, peeks R3, and caps reverse L2 <= 0.44!
+  {
+    const h = createHost();
+    h.sandbox.__FSM_OVERRIDES__ = JSON.parse(fs.readFileSync(path.join(__dirname, "fsm_node_overrides.json"), "utf8"));
+    h.start("evade_police_sf", { maxDurationSec: 15.0, causalVehicleLatch: true });
+    let blk225 = 0, r3Ticks = 0, revTicks = 0, maxRevL2 = 0;
+    for (let i = 0; i < 65; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 2,
+        motion: 0.2, egoSpeed: 0.01, flowMagMean: 0.002,
+        upperHoodLCR: [0.30, 0.20, 0.30],
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: true, cmdArcClearM: 0.8, bestFwdClearM: 0.8, bestRevClearM: 4.0,
+          frontStaticMax: 0.78, staticCells: 600, wallPinZeroMotion: true,
+          fwdArcClearM: [1.0, 0.9, 0.8, 0.8, 0.8, 0.9, 1.0],
+          revArcClearM: [4.0, 4.0, 4.0],
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "evade_police_sf MPC+CBF+R3 must incur 0 K6 mask violations");
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "0% simultaneous r2+l2");
+      if (r.action.r2 > 0.01) blk225++;
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("r3")) r3Ticks++;
+      if (r.action.l2 > 0.05 && (String(r.action.tag || "").includes("rev") || String(r.action.tag || "").includes("mpc_gentle_reverse"))) {
+        revTicks++;
+        if (r.action.l2 > maxRevL2) maxRevL2 = r.action.l2;
+      }
+    }
+    assert.equal(blk225, 0, "evade_police_sf MUST cut r2=0 on 0.8m blocked wall");
+    assert.ok(r3Ticks >= 1, `evade_police_sf MUST peek R3 before reversing, got ${r3Ticks}`);
+    assert.ok(revTicks >= 3 && maxRevL2 <= 0.44, `evade_police_sf live BEV reverse must cap l2<=0.44, got revTicks=${revTicks}, maxRevL2=${maxRevL2}`);
+  }
+
+  // (b) MPC stationary roadside parked car filter on clear 7.5m street + R3 rear-peek on 112x64 BEV
+  {
+    const h = createHost();
+    h.sandbox.__FSM_OVERRIDES__ = JSON.parse(fs.readFileSync(path.join(__dirname, "fsm_node_overrides.json"), "utf8"));
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const clearB64 = makeBev112B64((fill) => {
+      fill(-10.0, -5.0, -8.0, 20.0, 55);
+      fill(5.0, 10.0, -8.0, 20.0, 55);
+    });
+    const stClear = MPC.createMpcState();
+    const actClear = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", egoSpeed: 0.32,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+        grid112x64Base64: clearB64, egoSpeed: 6.5,
+        cmdArcBlocked: false, cmdArcClearM: 7.8, bestFwdClearM: 7.8, frontStaticMax: 0.05,
+        tracks: [{ x: 2.41, y: 1.85, vx: 0, vy: 0, speed: 0, ttcSec: 99, cls: 2 }],
+      },
+    }, stClear, { enableRearPeek: true });
+    assert.notEqual(actClear.tag, "pos:mpc_emergency_brake", "stationary parked car at x=2.41m on clear 7.8m road MUST NOT trigger false mpc_emergency_brake!");
+    assert.ok(actClear.r2 >= 0.14 && actClear.l2 === 0, `clear 7.8m road must drive smoothly, got r2=${actClear.r2}, l2=${actClear.l2}`);
+
+    const wallB64 = makeBev112B64((fill) => { fill(-7.0, 7.0, 2.55, 3.8, 55); });
+    const stPeek = MPC.createMpcState();
+    let peekCount = 0;
+    for (let i = 0; i < 25; i++) {
+      const a = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0,
+        bev: { bev3dVoxelActive: true, grid112x64Base64: wallB64, egoSpeed: 0.0, bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+      }, stPeek, { enableRearPeek: true });
+      if (a.tag === "pos:mpc_rear_peek" && Array.isArray(a.buttons) && a.buttons.includes("r3")) peekCount++;
+    }
+    assert.ok(peekCount >= 3, `112x64 BEV wall pin MUST emit R3 rear-peek before reversing, got ${peekCount}`);
+  }
+
+  // (c) opt_a_toggle_shield: 0 on_foot mpc_emergency_brake + 0 menu K6 leaks on rear_look_r3_peek
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, exitOnFootFrames: 120 });
+    for (let i = 0; i < 20; i++) {
+      const s1Now = i < 10 ? "on_foot" : "menu";
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: s1Now, engineRunning: false, motion: 0.2,
+        upperHoodLCR: [0.05, 0.05, 0.05],
+        mlAct: { lx: 0.3, ly: -0.5, rx: 0.4, ry: 0.2, r2: 0.1, l2: 0, buttons: [] },
+        bev: { bev3dVoxelActive: true, cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, frontStaticMax: 0.85, staticCells: 500 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, `s1=${s1Now} MUST incur 0 K6 mask violations, got ${JSON.stringify(r.flags.lastMaskedInputs)}`);
+      if (s1Now === "on_foot") {
+        assert.notEqual(String(r.action.tag || ""), "pos:mpc_emergency_brake", "on_foot MUST NEVER emit mpc_emergency_brake!");
+      }
+    }
+  }
+
+  // (d) canSafelyVaultFence blocks 1.5m dead-end fence strip + steal_car rejects towering 18-wheeler semi-truck cab
+  {
+    const h = createHost();
+    const MZ = h.sandbox.__FSM_MOUSE_MAZE__;
+    const deadB64 = makeBev112B64((fill) => {
+      fill(-5.0, 5.0, 0.8, 1.15, 55);
+      fill(-5.0, 5.0, 2.5, 3.8, 55);
+      fill(-3.0, -1.2, 1.0, 3.5, 55);
+      fill(1.2, 3.0, 1.0, 3.5, 55);
+    });
+    const openB64 = makeBev112B64((fill) => { fill(-5.0, 5.0, 0.8, 1.15, 55); });
+    assert.equal(MZ.canSafelyVaultFence({ s1: "on_foot", roadFrac: 0.2 }, { grid112x64Base64: deadB64, leftClearM: 1.2, rightClearM: 1.2, bestFwdClearM: 2.5 }), false, "1.5m dead-end fence strip MUST block vaulting");
+    assert.equal(MZ.canSafelyVaultFence({ s1: "on_foot", roadFrac: 0.35 }, { grid112x64Base64: openB64, leftClearM: 6.0, rightClearM: 6.0, bestFwdClearM: 12.0 }), true, "open >=4m street behind thin fence MUST allow vaulting");
+
+    h.start("steal_car", { skipWake: true, holdTriSec: 1.35, holdSettleSec: 0.6 });
+    let semiRes = null;
+    for (let i = 0; i < 20; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false,
+        traffic: {
+          cars: [{ cx: 0.02, cy: 0.35, w: 0.45, h: 0.72, topY: 0.01, area: 0.32, dist: 0.15, isOversizedCommercial: true, isSedanCandidate: false }],
+          parkedCarTarget: { present: false },
+        },
+      }));
+      if (r.done) { semiRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.ok(semiRes && semiRes.ok === false && semiRes.reason === "unsellable_commercial_steal_veto", `18-wheeler semi-cab must pre-board veto immediately, got ${JSON.stringify(semiRes)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

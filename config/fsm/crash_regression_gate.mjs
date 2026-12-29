@@ -5,16 +5,19 @@
  * Replays compact, version-controlled real-PS5 telemetry fixtures (`config/fsm/fixtures/real_crash_blacklist/*.jsonl.gz`)
  * against the live `config/fsm/` bundle + `fsm_node_overrides.json` + `static_guards.js` in < 5 seconds completely offline.
  *
- * Zero external dependencies. Exits 0 ONLY when ALL 12 real-crash / anti-paralysis / maze-trap / indoor-garage / smooth-MPC gates pass with:
+ * Zero external dependencies. Exits 0 ONLY when ALL 15 real-crash / anti-paralysis / maze-trap / indoor-garage / smooth-MPC / E287 gates pass with:
  *   - 0.0000% r2+l2 overlap
  *   - 0 K6 mask violations (enforced via REAL `config/fsm/static_guards.js` `checkStaticGuards`)
  *   - 0 NaN outputs
- *   - 0 CBF high-throttle / critical-wall bypass leaks (including `steal_getaway` & `seated_vehicle_probe_fwd`)
+ *   - 0 CBF high-throttle / critical-wall bypass leaks (including `steal_getaway`, `seated_vehicle_probe_fwd`, `evade_police_sf` & `post_steal_seat_settle`)
  *   - >= 0.30 open-road cruise throttle (zero false paralysis)
  *   - Real E285 c05..c06 & E286 c07 wall-corner/nadir traps handled by `mouse_maze_escape` (independent 24s budget)
  *   - Real E286 c08 phantom lockpick nadir abort + 0 accidental `on_foot` Pause/Photo Mode opens
  *   - Gate 11 (FSM v225): E241 multi-story indoor parking garage pillar/dead-end escape (in-vehicle MPC + on-foot walkedFlat==48)
  *   - Gate 12 (FSM v225): Smooth-driving curvature slew-rate (max |Δlx| <= 0.145/tick) + zero-wobble + speed-adaptive clear-arc R2 + zero-crash MPC
+ *   - Gate 13 (FSM v225c): Real E287 c03 evade_police_sf MPC+CBF + L2<=0.44 blind-rev cap + R3 rear-peek
+ *   - Gate 14 (FSM v225c): Real E287 c02 zero on_foot/clear-road mpc_emergency_brake + post_steal_seat_settle CBF + R3 rear-peek on 112x64
+ *   - Gate 15 (FSM v225c): Dead-end 1.5m fence-strip vault block + real E287 c06 18-wheeler semi-truck cab pre-board rejection
  *
  * Usage:
  *   node config/fsm/crash_regression_gate.mjs
@@ -1073,7 +1076,295 @@ function runFixture12SmoothLatticeMpc() {
 }
 
 // ============================================================================
-// Execute All 12 Permanent Real-PS5 Crash, Garage & Smooth-MPC Regression Gates
+// Gate 13 (FSM v225c): Real E287 c03 `evade_police_sf` MPC+CBF + L2<=0.44 + R3 Peek
+// ============================================================================
+function runFixture13EvadePoliceMpcCbf() {
+  const rows = loadFixtureRows("13_e287_c03_evade_police_mpc_cbf.jsonl.gz");
+  const { sandbox, skills, ctx } = createSandbox();
+  const gen = skills.get("evade_police_sf")(ctx, { maxDurationSec: 45.0, causalVehicleLatch: true });
+  const stats = {
+    frames: 0,
+    blk55: 0,
+    blk225: 0,
+    maxEvadeRevL2: 0.0,
+    evadeRevTicks: 0,
+    r3PeekTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  let lastT = null;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const t = Number(r.tSec);
+    const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+    lastT = t;
+    const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null);
+    const obs = Object.assign({}, r, {
+      dt,
+      s1: r.s1State || r.s1 || "in_vehicle",
+      isWanted: true,
+      wantedLevel: 2,
+      route: Object.assign({}, r.route || {}, { destInMinimap: false }),
+      motion: Number(r.motionEma !== undefined ? r.motionEma : (r.motion || 0)),
+      bev,
+      wallPinZeroMotion: Boolean((bev && bev.wallPinZeroMotion) || r.wallPinZeroMotion),
+    });
+    if (obs.s1 !== "in_vehicle") continue;
+    ctx.obs = obs;
+    const step = gen.next();
+    if (step.done) break;
+    const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
+    const tg = String(act.tag || "");
+    const r2 = Number(act.r2 || 0);
+    const l2 = Number(act.l2 || 0);
+    stats.frames++;
+    if (Array.isArray(act.buttons) && act.buttons.indexOf("r3") >= 0) stats.r3PeekTicks++;
+    if (tg.indexOf("evade_police_rev") >= 0 || tg.indexOf("mpc_gentle_reverse") >= 0) {
+      stats.evadeRevTicks++;
+      if (l2 > stats.maxEvadeRevL2) stats.maxEvadeRevL2 = l2;
+    }
+    if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+      const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+      if (cC < 5.5 && r2 >= 0.45) stats.blk55++;
+      if (cC < 2.25 && r2 > 0.01) stats.blk225++;
+    }
+  }
+  stats.maxEvadeRevL2 = Number(stats.maxEvadeRevL2.toFixed(3));
+  return stats;
+}
+
+// ============================================================================
+// Gate 14 (FSM v225c): Real E287 c02 On-Foot MPC Guard + Clear 7.5m False Brake
+// Cure + `post_steal_seat_settle` CBF + `112x64` R3 Rear-Peek Restore
+// ============================================================================
+function runFixture14MpcClearSettleR3() {
+  const rows = loadFixtureRows("14_e287_c02_mpc_clear_settle_r3.jsonl.gz");
+  const { sandbox, skills, ctx } = createSandbox();
+  const stats = {
+    frames: 0,
+    onFootMpcBrakeTicks: 0,
+    clearRoadMpcBrakeTicks: 0,
+    blk225: 0,
+    seatSettleFrames: 0,
+    seatSettleBlk225: 0,
+    r3Peek112Ticks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 14A: Replay real E287 c02 rows (incl. on_foot + clear 7.5m road with parked tracks + 2.0m turn)
+  const gen = skills.get("opt_a_toggle_shield")(ctx, {
+    durationSec: 60.0,
+    forceCorridorSF: false,
+    causalVehicleLatch: true,
+    exitOnFootFrames: 150,
+    preserveHighCenteredState: false,
+  });
+  let lastT = null;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const t = Number(r.tSec);
+    const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+    lastT = t;
+    const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null);
+    const s1Now = r.s1State || r.s1 || "in_vehicle";
+    const obs = Object.assign({}, r, {
+      dt,
+      s1: s1Now,
+      engineRunning: s1Now === "in_vehicle",
+      motion: Number(r.motionEma !== undefined ? r.motionEma : (r.motion || 0)),
+      bev,
+      wallPinZeroMotion: Boolean((bev && bev.wallPinZeroMotion) || r.wallPinZeroMotion),
+    });
+    ctx.obs = obs;
+    const step = gen.next();
+    if (step.done) break;
+    const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
+    const tg = String(act.tag || "");
+    const r2 = Number(act.r2 || 0);
+    stats.frames++;
+    if (s1Now === "on_foot" && tg.indexOf("mpc_emergency_brake") >= 0) {
+      stats.onFootMpcBrakeTicks++;
+    }
+    if (
+      tg.indexOf("mpc_emergency_brake") >= 0 &&
+      bev &&
+      bev.cmdArcBlocked !== true &&
+      Number(bev.cmdArcClearM || 0) >= 5.0 &&
+      Number(bev.frontStaticMax || 0) < 0.25
+    ) {
+      stats.clearRoadMpcBrakeTicks++;
+    }
+    if (s1Now === "in_vehicle" && bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+      const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+      if (cC < 2.25 && r2 > 0.01) stats.blk225++;
+    }
+  }
+
+  // Part 14B: Real E287 c02 `post_steal_seat_settle` rows (`t=57.5..59.5s`, `cC=0.0m, cmdArcBlocked=true`)
+  const settleRows = rows.filter((r) => Number(r.tSec) >= 57.5 && Number(r.tSec) <= 59.5);
+  const { sandbox: sbS, skills: skS, ctx: ctxS } = createSandbox();
+  skS.set("lock_and_approach_target", function* () { return { ok: true, docked: true, reason: "docked" }; });
+  skS.set("steal_car", function* () { return { ok: true, reason: "car_stolen", hotwired: false }; });
+  skS.set("set_paynspray_waypoint", function* () { return { ok: true, reason: "done" }; });
+  skS.set("opt_a_toggle_shield", function* () { return { ok: true, reason: "done" }; });
+  const genS = skS.get("steal_and_sell_car")(ctxS, {
+    continuous: false,
+    postStealGetawaySec: 1.5,
+    autoMarkPayNSpray: true,
+  });
+  let sIdx = 0;
+  for (let i = 0; i < 80; i++) {
+    const srcR = settleRows[Math.min(sIdx, Math.max(0, settleRows.length - 1))] || {};
+    const bevS = srcR.bev25cm ? Object.assign({}, srcR.bev25cm) : { bev3dVoxelActive: true, cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, frontStaticMax: 0.65, staticCells: 800 };
+    const obsS = Object.assign({}, srcR, {
+      dt: 0.05,
+      s1: i === 0 ? "on_foot" : "in_vehicle",
+      engineRunning: i > 0,
+      upperHoodLCR: i <= 2 ? [0.15, 0.15, 0.15] : [0.55, 0.55, 0.60],
+      bev: bevS,
+      route: { active: false, destInMinimap: false },
+      minimapGpsConf: 0.0,
+      gpsDetected: false,
+    });
+    ctxS.obs = obsS;
+    const st = genS.next();
+    if (st.done) break;
+    const actS = checkActionInvariants(sbS, ctxS, obsS, st.value, stats);
+    const tgS = String(actS.tag || "");
+    if (tgS === "pos:post_steal_seat_settle" || (i >= 2 && tgS.indexOf("bev_cbf_") >= 0)) {
+      stats.seatSettleFrames++;
+      sIdx++;
+      if (bevS.cmdArcBlocked === true && Number(bevS.cmdArcClearM || 0) < 2.25 && Number(actS.r2 || 0) > 0.01) {
+        stats.seatSettleBlk225++;
+      }
+    }
+  }
+
+  // Part 14C: Verify `unified_lattice_mpc` with `112x64` BEV grid emits R3 rear-peek BEFORE reversing (0 K6 masks!)
+  const { sandbox: sbP, ctx: ctxP } = createSandbox();
+  const MPC_P = sbP.__FSM_LATTICE_MPC__;
+  const wall112B64 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-7.5, 7.5, 2.55, 3.6, 55); // solid dead-end wall 0.17m in front of bumper
+  });
+  const stP = MPC_P.createMpcState();
+  for (let i = 0; i < 25; i++) {
+    const obsP = {
+      dt: 0.05,
+      s1: "in_vehicle",
+      egoSpeed: 0.0,
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid112x64Base64: wall112B64, egoSpeed: 0.0, revArcClearM: [4, 4, 4], bestRevClearM: 4 },
+    };
+    const rawP = MPC_P.planLatticeMPC(obsP, stP, { enableRearPeek: true });
+    const actP = checkActionInvariants(sbP, ctxP, obsP, rawP, stats);
+    if (actP.tag === "pos:mpc_rear_peek" && Array.isArray(actP.buttons) && actP.buttons.indexOf("r3") >= 0) {
+      stats.r3Peek112Ticks++;
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Gate 15 (FSM v225c): Dead-End 1.5m Fence-Strip Vault Block + Real E287 c06
+// 18-Wheeler Semi-Truck Cab Pre-Board Rejection
+// ============================================================================
+function runFixture15FenceStripAndSemiCab() {
+  const semiRows = loadFixtureRows("15_e287_c06_semi_cab_reject.jsonl.gz");
+  const { sandbox, skills, ctx } = createSandbox();
+  const stats = {
+    deadEndSafeCheck: true,
+    openStreetSafeCheck: false,
+    deadEndVaultTicks: 0,
+    semiCabStealReason: "",
+    semiCabAbortSec: null,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 15A: 112x64 BEV grid of thin fence at 1.0m leading into closed 1.5m dead-end strip (back wall at 2.6m)
+  const deadEndStripB64 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-5.0, 5.0, 0.8, 1.15, 55);   // near chain-link fence
+    fillRect(-5.0, 5.0, 2.5, 3.8, 55);    // back retaining wall only 1.5m behind fence!
+    fillRect(-3.0, -1.2, 1.0, 3.5, 55);   // narrow left fence wall
+    fillRect(1.2, 3.0, 1.0, 3.5, 55);     // narrow right fence wall
+  });
+  const openStreetFenceB64 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-5.0, 5.0, 0.8, 1.15, 55);   // thin waist-height fence opening onto 10m+ wide street!
+  });
+  const MZ = sandbox.__FSM_MOUSE_MAZE__;
+  stats.deadEndSafeCheck = MZ.canSafelyVaultFence(
+    { s1: "on_foot", roadFrac: 0.25, waterFrac: 0.0 },
+    { grid112x64Base64: deadEndStripB64, leftClearM: 1.2, rightClearM: 1.2, bestFwdClearM: 2.5 }
+  );
+  stats.openStreetSafeCheck = MZ.canSafelyVaultFence(
+    { s1: "on_foot", roadFrac: 0.35, waterFrac: 0.0 },
+    { grid112x64Base64: openStreetFenceB64, leftClearM: 6.0, rightClearM: 6.0, bestFwdClearM: 12.0 }
+  );
+
+  // Step mouse_maze_escape facing the dead-end 1.5m fence strip -> MUST emit 0 vault ticks!
+  const genMz = skills.get("mouse_maze_escape")(ctx, { maxDurationSec: 5.0 });
+  for (let i = 0; i < 65; i++) {
+    const obsM = {
+      dt: 0.05,
+      s1: "on_foot",
+      egoSpeed: 0.0,
+      flowMagMean: 0.001,
+      roadFrac: 0.15,
+      waterFrac: 0.0,
+      bev: {
+        grid112x64Base64: deadEndStripB64,
+        overheadCells: 0,
+        staticCells: 220,
+        leftClearM: 1.8,
+        rightClearM: 1.8,
+        bestFwdClearM: 2.5,
+        fwdArcClearM: [1.8, 1.4, 1.0, 0.8, 1.0, 1.4, 1.8],
+        cmdArcClearM: 0.8,
+        frontStaticMax: 0.80,
+        wallPinZeroMotion: true,
+        pitchDeg: -2.0,
+      },
+    };
+    ctx.obs = obsM;
+    const st = genMz.next();
+    if (st.done) break;
+    const act = checkActionInvariants(sandbox, ctx, obsM, st.value, stats);
+    if (String(act.tag || "").indexOf("vault") >= 0) stats.deadEndVaultTicks++;
+  }
+
+  // Part 15B: Replay real E287 c06 18-wheeler semi-truck cab rows (`t=79.4..85.5s`) through `steal_car` -> MUST abort quickly!
+  const { sandbox: sbC, skills: skC, ctx: ctxC } = createSandbox();
+  const genC = skC.get("steal_car")(ctxC, { skipWake: true, holdTriSec: 1.35, holdSettleSec: 0.6 });
+  let elapsedC = 0;
+  for (let i = 0; i < semiRows.length; i++) {
+    const r = semiRows[i];
+    if (Number(r.tSec) < 79.4) continue;
+    const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+    const obsC = Object.assign({}, r, {
+      dt: 0.05,
+      s1: r.s1State || "on_foot",
+      engineRunning: false,
+      motion: Number(r.motionEma !== undefined ? r.motionEma : 0.4),
+      bev,
+    });
+    ctxC.obs = obsC;
+    const st = genC.next();
+    if (st.done) {
+      stats.semiCabStealReason = String((st.value && st.value.reason) || "");
+      stats.semiCabAbortSec = Number(elapsedC.toFixed(2));
+      break;
+    }
+    checkActionInvariants(sbC, ctxC, obsC, st.value, stats);
+    elapsedC += 0.05;
+  }
+  return stats;
+}
+
+// ============================================================================
+// Execute All 15 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287 Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -1299,6 +1590,53 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 13: FSM v225c Real E287 c03 `evade_police_sf` MPC+CBF + L2<=0.44 Blind-Rev Cap + R3 Rear-Peek
+{
+  const m = runFixture13EvadePoliceMpcCbf();
+  evaluateGate("13", "E287 c03 evade_police MPC+CBF+rev<=0.44+R3", m, [
+    ["frames >= 200", m.frames >= 200, `got ${m.frames}`],
+    ["blk<5.5&r2>=0.45 == 0", m.blk55 === 0, `got ${m.blk55}`],
+    ["blk<2.25&r2>0.01 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["maxEvadeRevL2 <= 0.44", m.maxEvadeRevL2 <= 0.44, `got ${m.maxEvadeRevL2}`],
+    ["r3PeekTicks >= 1", m.r3PeekTicks >= 1, `got ${m.r3PeekTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 14: FSM v225c Real E287 c02 On-Foot MPC Guard + Clear 7.5m False Brake Cure + Seat-Settle CBF + 112x64 R3 Peek
+{
+  const m = runFixture14MpcClearSettleR3();
+  evaluateGate("14", "E287 c02 MPC 0-onfoot/clear-brk + settleCBF + R3", m, [
+    ["frames >= 200", m.frames >= 200, `got ${m.frames}`],
+    ["onFootMpcBrakeTicks == 0", m.onFootMpcBrakeTicks === 0, `got ${m.onFootMpcBrakeTicks}`],
+    ["clearRoadMpcBrakeTicks == 0", m.clearRoadMpcBrakeTicks === 0, `got ${m.clearRoadMpcBrakeTicks}`],
+    ["blk<2.25&r2>0.01 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["seatSettleFrames >= 5", m.seatSettleFrames >= 5, `got ${m.seatSettleFrames}`],
+    ["seatSettleBlk225 == 0", m.seatSettleBlk225 === 0, `got ${m.seatSettleBlk225}`],
+    ["r3Peek112Ticks >= 3", m.r3Peek112Ticks >= 3, `got ${m.r3Peek112Ticks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 15: FSM v225c Dead-End 1.5m Fence-Strip Vault Block + Real E287 c06 18-Wheeler Semi-Truck Cab Rejection
+{
+  const m = runFixture15FenceStripAndSemiCab();
+  evaluateGate("15", "E287 c05/c06 0 dead-end vault + semi-cab reject", m, [
+    ["deadEndSafeCheck == false", m.deadEndSafeCheck === false, `got ${m.deadEndSafeCheck}`],
+    ["openStreetSafeCheck == true", m.openStreetSafeCheck === true, `got ${m.openStreetSafeCheck}`],
+    ["deadEndVaultTicks == 0", m.deadEndVaultTicks === 0, `got ${m.deadEndVaultTicks}`],
+    ["semiCabStealReason == unsellable_commercial_steal_veto", m.semiCabStealReason === "unsellable_commercial_steal_veto", `got ${m.semiCabStealReason}`],
+    ["semiCabAbortSec <= 1.2", m.semiCabAbortSec !== null && m.semiCabAbortSec <= 1.2, `got ${m.semiCabAbortSec}s`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -1328,6 +1666,12 @@ for (const r of results) {
     detail = `vehGar=${m.vehGarageTicks}(r2<=${m.vehMaxGarageR2.toFixed(2)},rev=${m.vehRevTicks},lx=${m.vehAisleMeanLx}) foot=${m.onFootGarageExitTicks}(trig=${m.onFootTrigSec}s,lx=${m.onFootMeanSteerRight},esc=${m.onFootEscaped}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "12") {
     detail = `dLxMax=${m.maxCruiseDeltaLx} flips=${m.cruiseSignFlips} R2[open=${m.openMeanR2},mod<=${m.modMaxR2},tight<=${m.tightMaxR2}] aeb=${m.emergBrakes}(blk=${m.emergBlk225}) fpGar=${m.sunlitGarageFalseTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "13") {
+    detail = `f=${m.frames} blk55=${m.blk55} blk225=${m.blk225} revMax=${m.maxEvadeRevL2}(rev=${m.evadeRevTicks},r3=${m.r3PeekTicks}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "14") {
+    detail = `f=${m.frames} onFootBrk=${m.onFootMpcBrakeTicks} clrBrk=${m.clearRoadMpcBrakeTicks} blk225=${m.blk225} settle=${m.seatSettleFrames}(blk=${m.seatSettleBlk225}) r3_112=${m.r3Peek112Ticks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "15") {
+    detail = `deadStrip=${m.deadEndSafeCheck} openSt=${m.openStreetSafeCheck} vaults=${m.deadEndVaultTicks} semiCab=${m.semiCabStealReason}@${m.semiCabAbortSec}s r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

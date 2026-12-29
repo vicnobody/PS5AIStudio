@@ -431,7 +431,43 @@
       if (extremeBoxB) boardExtremeBoxSec += dtB;
       else boardExtremeBoxSec = Math.max(0, boardExtremeBoxSec - dtB * 0.5);
       const isOwnB = Boolean(clsB && clsB.ownRedSuv);
+      // FSM v225c (#2276 P1 — E287 c06..c07 18-wheeler semi-truck cab pre-board reject!):
+      // Detect close towering semi-truck cabs (`isOversizedCommercial && !isSedanCandidate && area>=0.14 && h>=0.55 && topY<=0.08 && dist<=0.40`,
+      // with no competing sedan box) BEFORE boarding & wasting 105s in a loading bay!
+      let semiCabPreBoardB = false;
+      if (trB && Array.isArray(trB.cars) && trB.cars.length > 0 && obsB.s1 !== "in_vehicle") {
+        let hasSedanCompetingB = false;
+        for (let ciB = 0; ciB < trB.cars.length; ciB++) {
+          const cb = trB.cars[ciB];
+          if (!cb) continue;
+          if (cb.isSedanCandidate === true && cb.isOversizedCommercial !== true && (Number(cb.area) || 0) >= 0.03) {
+            hasSedanCompetingB = true;
+            break;
+          }
+        }
+        if (!hasSedanCompetingB) {
+          for (let ciB = 0; ciB < trB.cars.length; ciB++) {
+            const cb = trB.cars[ciB];
+            if (!cb) continue;
+            const cH = Number(cb.h !== undefined ? cb.h : cb.heightFrac) || 0;
+            const cTopY = (cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY))) ? Number(cb.topY) : 1.0;
+            const cDist = Number.isFinite(Number(cb.dist)) ? Number(cb.dist) : 1.0;
+            if (
+              cb.isOversizedCommercial === true &&
+              cb.isSedanCandidate !== true &&
+              (Number(cb.area) || 0) >= 0.14 &&
+              cH >= 0.55 &&
+              cTopY <= 0.08 &&
+              cDist <= 0.40
+            ) {
+              semiCabPreBoardB = true;
+              break;
+            }
+          }
+        }
+      }
       const isHeavyB = Boolean(
+        semiCabPreBoardB ||
         (clsB && (clsB.heavyWorkPrompt || clsB.trailerDetachPrompt)) ||
         (evB && (evB.egoYellowHeavy === true || evB.egoOversizedCommercial === true || (Number(evB.egoYellowFrac) || 0) >= 0.18))
       );

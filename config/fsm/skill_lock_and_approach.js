@@ -951,13 +951,14 @@
     }
 
     function inspectCloseOversizedTrailerTrap(obsOv) {
-      if (!obsOv || Number(obsOv.qteCls) !== 0) return { trapped: false, awaySign: 1.0 };
+      if (!obsOv) return { trapped: false, awaySign: 1.0 };
       const trOv = (obsOv.traffic && typeof obsOv.traffic === "object") ? obsOv.traffic : null;
       if (!trOv || !Array.isArray(trOv.cars) || trOv.cars.length === 0) return { trapped: false, awaySign: 1.0 };
       const pkOv = trOv.parkedCarTarget;
       if (pkOv && pkOv.present === true && pkOv.isOversizedCommercial !== true && (Number(pkOv.area) || 0) >= 0.025) {
         return { trapped: false, awaySign: 1.0 };
       }
+      const qteIsZero = Number(obsOv.qteCls) === 0;
       let dominantTrailer = null;
       let dominantArea = 0;
       for (let i = 0; i < trOv.cars.length; i++) {
@@ -974,12 +975,14 @@
         const ovTopY = hasOvTopY ? Number(car.topY) : 1.0;
         const hasOvAr = car.aspectRatio !== undefined && car.aspectRatio !== null && Number.isFinite(Number(car.aspectRatio));
         const ovAr = hasOvAr ? Number(car.aspectRatio) : 1.0;
-        // Distinguish true towering 40-ft shipping container trailers (`h>=0.50, topY<=0.24, AR<=2.1`, E217 c15/c12)
+        // Distinguish true towering 40-ft shipping container trailers (`h>=0.50, topY<=0.24, AR<=2.1`) AND close-up
+        // 18-wheeler semi-truck cabs (`h>=0.58, topY<=0.08, area>=0.16`, E287 c06/c07 — even if qteCls==1 or wide!)
         // from close wide street sedans mis-tagged isOversizedCommercial (`h=0.39..0.47, topY=0.28..0.29, AR=2.6..4.6`, E184 c06)!
+        const isToweringSemiCab = Boolean(hasOvH && hasOvTopY && ovH >= 0.58 && ovTopY <= 0.08 && cArea >= 0.16 && cDist <= 0.45);
         const isTallTrailerGeom = (hasOvH && hasOvTopY)
-          ? Boolean(ovH >= 0.50 && ovTopY <= 0.24 && (!hasOvAr || ovAr <= 2.1))
-          : true;
-        if (car.isOversizedCommercial === true && car.isSedanCandidate !== true && cArea >= 0.08 && cDist <= 0.42 && isTallTrailerGeom && cArea > dominantArea) {
+          ? Boolean(isToweringSemiCab || (qteIsZero && ovH >= 0.50 && ovTopY <= 0.24 && (!hasOvAr || ovAr <= 2.1)))
+          : qteIsZero;
+        if (car.isOversizedCommercial === true && car.isSedanCandidate !== true && cArea >= 0.08 && cDist <= 0.45 && isTallTrailerGeom && cArea > dominantArea) {
           dominantArea = cArea;
           dominantTrailer = car;
         }
@@ -4465,11 +4468,13 @@
                     if (rv > maxRAcq) maxRAcq = rv;
                   }
                 }
+                const mzVaultAcq = globalThis.__FSM_MOUSE_MAZE__;
+                const bevVaultBlockedAcq = Boolean(mzVaultAcq && typeof mzVaultAcq.canSafelyVaultFence === "function" && !mzVaultAcq.canSafelyVaultFence(ctx.obs));
                 const waterfrontDropAcq = (ctx.obs && ctx.obs.s1 === "in_water" && !isOnFootOrFakeTealWallObs(ctx.obs)) || isMinimapWaterfrontVaultCliff(ctx.obs) || (Boolean(r9Acq) && maxRAcq < 0.12 && Math.max(auL, auC, auR) >= 0.60);
-                if (waterfrontDropAcq) {
+                if (waterfrontDropAcq || bevVaultBlockedAcq) {
                   vaultFailedTallWall = true;
                 }
-                if (railingVaultAttempts === 1 && !waterfrontDropAcq) {
+                if (railingVaultAttempts === 1 && !waterfrontDropAcq && !bevVaultBlockedAcq) {
                   // Pit Stop 107b (#930 Direct User Teaching: 「要跨過一般障礙物，按下 X 就可以了。」):
                   // Crisp 0.22s `cross` vault tap (`ly=-0.95`, `stage="on_foot"`, 0 K6 masks) over planters/low walls/railings!
                   const preVaultHood = [auL, auC, auR];
@@ -5174,11 +5179,13 @@
                     if (rv > maxRApp) maxRApp = rv;
                   }
                 }
+                const mzVaultApp = globalThis.__FSM_MOUSE_MAZE__;
+                const bevVaultBlockedApp = Boolean(mzVaultApp && typeof mzVaultApp.canSafelyVaultFence === "function" && !mzVaultApp.canSafelyVaultFence(ctx.obs));
                 const waterfrontDropApp = (ctx.obs && ctx.obs.s1 === "in_water" && !isOnFootOrFakeTealWallObs(ctx.obs)) || isMinimapWaterfrontVaultCliff(ctx.obs) || (Boolean(r9App) && maxRApp < 0.12 && Math.max(uLNow, uCNow, uRNow) >= 0.60);
-                if (waterfrontDropApp) {
+                if (waterfrontDropApp || bevVaultBlockedApp) {
                   vaultFailedTallWallApp = true;
                 }
-                if (railingVaultAttempts === 1 && !waterfrontDropApp) {
+                if (railingVaultAttempts === 1 && !waterfrontDropApp && !bevVaultBlockedApp) {
                   const preVaultHoodApp = [uLNow, uCNow, uRNow];
                   // Pit Stop 107b (#930 Direct User Teaching): K6-clean ✕ cross vault (`0.22s`, `ly=-0.95`) over waist-high railing/planter/fence!
                   let vt = 0.0;

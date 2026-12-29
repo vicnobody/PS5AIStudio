@@ -141,7 +141,7 @@
     return { col: false, soft, road: (cC >= 1 && cC <= 49) ? 1.0 : 0.0, walked: isWalkedFlat(cC) ? 1.0 : 0.0 };
   }
 
-  function evalDynamicTracks(tracks, px, py, theta, tSec) {
+  function evalDynamicTracks(tracks, px, py, theta, tSec, gridPresent, bevClearOpen) {
     if (!Array.isArray(tracks) || tracks.length === 0) return { col: false, soft: SOFT_MARGIN_M };
     const sT = Math.sin(theta), cT = Math.cos(theta);
     let minSoft = SOFT_MARGIN_M;
@@ -153,14 +153,27 @@
       if (!Number.isFinite(lat0) || !Number.isFinite(fwd0)) continue;
       const vLat = readFinite(tr.vLat !== undefined ? tr.vLat : tr.vx, 0.0);
       const vFwd = readFinite(tr.vFwd !== undefined ? tr.vFwd : tr.vy, 0.0);
-      const trR = Math.max(readFinite(tr.radius, 1.60), Math.hypot(readFinite(tr.halfW, 1.0), readFinite(tr.halfL, 2.2)) * 0.75);
-      const tOffs = Math.hypot(vLat, vFwd) >= 1.2 ? [-0.70, 0.0, 0.85] : [0.0];
+      const trSpeed = Math.hypot(vLat, vFwd);
+      const trTtc = readFinite(tr.ttcSec, 99.0);
+      // FSM v225c (#2275/#2276 c01[672] & c02[8] false mpc_emergency_brake cure!):
+      // Stationary roadside parked cars (`|lat|>1.85m, speed<0.6, ttc>=15`) are already encoded at 25cm in `grid112`;
+      // never inflate them into 3.5m spheres that slam brakes on wide-open 7.5m streets!
+      if (gridPresent && bevClearOpen && trSpeed < 0.6 && trTtc >= 15.0 && Math.abs(lat0) > 1.85) continue;
+      const isPed = Number(tr.cls) === 1;
+      const hasExplicitDim = (tr.radius !== undefined && tr.radius !== null) || (tr.halfW !== undefined && tr.halfW !== null);
+      const trR = isPed
+        ? 0.45
+        : (hasExplicitDim
+          ? Math.max(readFinite(tr.radius, 1.60), Math.hypot(readFinite(tr.halfW, 1.0), readFinite(tr.halfL, 2.2)) * 0.75)
+          : 0.95);
+      const marginM = isPed ? 0.30 : (hasExplicitDim ? 0.50 : 0.25);
+      const tOffs = trSpeed >= 1.2 ? [-0.70, 0.0, 0.85] : [0.0];
       for (let oi = 0; oi < tOffs.length; oi++) {
         const ts = Math.max(0.0, tSec + tOffs[oi]);
         const tx = lat0 + vLat * ts, ty = fwd0 + vFwd * ts;
         for (let bi = -1; bi <= 1; bi++) {
           const d = Math.hypot(px + sT * (bi * 1.45) - tx, py + cT * (bi * 1.45) - ty) - (HARD_W + trR);
-          if (d <= 0.50) return { col: true, soft: 0.0 };
+          if (d <= marginM) return { col: true, soft: 0.0 };
           if (d < minSoft) minSoft = d;
         }
       }
@@ -195,6 +208,12 @@
     const ds = sMax / steps, dir = isReverse ? -1.0 : 1.0;
     let px = 0.0, py = 0.0, theta = 0.0, clearDist = sMax, minSoft = SOFT_MARGIN_M, roadSum = 0.0, walkedSum = 0.0, safeSteps = 0, hitDyn = false;
 
+    const bevClearOpenNow = Boolean(
+      bev &&
+      bev.cmdArcBlocked !== true &&
+      readFinite(bev.cmdArcClearM, 0.0) >= 5.0 &&
+      readFinite(bev.frontStaticMax, 0.0) < 0.25
+    );
     if (grid) {
       const parCells = bev ? readFinite(bev.parallaxCells, 0) : 0;
       const parMin = bev ? readFinite(bev.parallaxFrontMinM, 99.0) : 99.0;
@@ -206,7 +225,7 @@
         const gRes = evalPoseOnGrid(grid, px, py, theta, isReverse);
         if (gRes.col) { clearDist = (k - 1) * ds; break; }
         if (!isReverse && parCells >= 6 && parMin < 14.0 && Math.abs(px) <= 1.6 && py >= parMin - 0.5) { clearDist = (k - 1) * ds; break; }
-        const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5));
+        const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), true, bevClearOpenNow);
         if (dRes.col) { clearDist = (k - 1) * ds; hitDyn = true; break; }
         if (gRes.soft < minSoft) minSoft = gRes.soft;
         if (dRes.soft < minSoft) minSoft = dRes.soft;
@@ -224,7 +243,7 @@
           if (s > clearDist) break;
           const dTh = dir * kappa * ds, midTh = theta + 0.5 * dTh;
           px += dir * Math.sin(midTh) * ds; py += dir * Math.cos(midTh) * ds; theta += dTh;
-          const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5));
+          const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), false, bevClearOpenNow);
           if (dRes.col) { clearDist = (k - 1) * ds; hitDyn = true; minSoft = 0.0; break; }
           if (dRes.soft < minSoft) minSoft = dRes.soft;
         }
@@ -506,7 +525,9 @@
       outL2 = vMps > 0.20 ? clamp(0.50 + 0.09 * vMps, 0.50, 0.92) : 0.0;
       outTag = "pos:mpc_traffic_yield";
     } else if (wantReverse) {
-      const needPeek = Boolean(cfg.enableRearPeek !== false && !st.rearPeekDone && (!grid || grid.h < 112) && isR3AllowedInDriving());
+      // FSM v225c (#2276 P1): Restore R3 rear-peek before reversing even on BEV V3.7 `112x64` grids!
+      // A freshly stolen or stopped car has unverified rear space until R3 peeks behind (`0.45s`, 0 K6 masks).
+      const needPeek = Boolean(cfg.enableRearPeek !== false && !st.rearPeekDone && isR3AllowedInDriving());
       if (needPeek && st.rearPeekSec < 0.45) {
         st.rearPeekSec += dt;
         if (st.rearPeekSec >= 0.45) st.rearPeekDone = true;
@@ -562,17 +583,32 @@
       outLx = clamp(st.prevLx + clamp(bestFwd.kNorm - st.prevLx, -maxStepLx, maxStepLx), -1.0, 1.0);
 
       // Speed-adaptive clear-arc R2 throttle envelope + strict <= 0.28 indoor multi-story garage cap!
+      // FSM v225c (#2276 c02[3297]): Enforce hard `clearR2Cap = 0.0` when live BEV summary confirms `cmdArcBlocked && cmdArcClearM < 2.25`!
+      const liveBevCmdBlocked225 = Boolean(bev && bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) < 2.25);
+      const liveBevOpenRoadNow = Boolean(
+        bev &&
+        bev.cmdArcBlocked !== true &&
+        readFinite(bev.cmdArcClearM, 0.0) >= 5.0 &&
+        readFinite(bev.bestFwdClearM, 0.0) >= 5.0 &&
+        readFinite(bev.frontStaticMax, 0.0) < 0.25 &&
+        !bestFwd.hitDyn
+      );
       let clearR2Cap = 0.82;
-      if (effClearForR2 < 6.0) clearR2Cap = 0.25;
+      if (liveBevCmdBlocked225) clearR2Cap = 0.0;
+      else if (effClearForR2 < 6.0) clearR2Cap = 0.25;
       else if (effClearForR2 < 20.0) clearR2Cap = clamp(0.25 + ((effClearForR2 - 6.0) / 14.0) * 0.35, 0.25, 0.60);
       if (indoorGarage) clearR2Cap = Math.min(clearR2Cap, 0.28);
 
       if (vMps < -0.25) {
-        outR2 = bestFwd.clearDist >= 2.25 ? Math.min(0.35, clearR2Cap) : 0.0;
+        outR2 = (!liveBevCmdBlocked225 && bestFwd.clearDist >= 2.25) ? Math.min(0.35, clearR2Cap) : 0.0;
         outTag = "pos:mpc_exit_reverse";
-      } else if (bestFwd.clearDist < 2.60) {
+      } else if (bestFwd.clearDist < 2.60 && !liveBevOpenRoadNow) {
         outL2 = vMps > 0.45 ? clamp(0.48 + 0.09 * vMps, 0.48, 0.90) : 0.0;
         outTag = outL2 > 0 ? "pos:mpc_emergency_brake" : "pos:mpc_clearance_hold";
+      } else if (bestFwd.clearDist < 2.60 && liveBevOpenRoadNow) {
+        // Clear 5m+ street with uncorroborated single-pixel near noise: smooth gentle coast/crawl, NEVER panic slam-brake!
+        outR2 = vMps < 4.5 ? Math.min(0.22, clearR2Cap) : 0.0;
+        outTag = outR2 > 0 ? "pos:mpc_lattice_cruise" : "pos:mpc_coast";
       } else {
         const vErr = vTarget - vMps;
         if (vErr > 0.15) {

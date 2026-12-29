@@ -170,22 +170,84 @@
     return total > 0 ? hits / total : 0.0;
   }
 
+  // FSM v225c (#2276 P1 — c05/c09 dead-end 1.5m fence-strip vault cure!):
+  // Require BOTH >= 4.0m contiguous open depth beyond the near fence (`d = 1.8..6.2m` along center 0°)
+  // AND wide lateral clearance (`>= 3.0m` beyond along at least one ±18° flank) so Jason NEVER vaults over
+  // chain-link/wooden perimeter fences into closed 1.5m dead-end strips!
   function hasClearSpaceBeyondThinFence(grid112, bev) {
     if (grid112) {
       let sawNearSolid = false;
-      let beyondFree = 0;
-      for (let d = 0.4; d <= 5.5; d += 0.35) {
-        const c = sampleGrid112Code(grid112, 0.0, d);
-        if (d <= 1.45 && isSolidGrid112Code(c)) {
-          sawNearSolid = true;
-        } else if (d >= 1.80 && !isSolidGrid112Code(c)) {
-          beyondFree++;
-        }
+      for (let d = 0.4; d <= 1.45; d += 0.35) {
+        if (isSolidGrid112Code(sampleGrid112Code(grid112, 0.0, d))) { sawNearSolid = true; break; }
       }
-      if (sawNearSolid && beyondFree >= 5) return true;
+      if (!sawNearSolid) return false;
+      let centerFreeM = 0.0;
+      for (let d = 1.80; d <= 6.20; d += 0.35) {
+        if (isSolidGrid112Code(sampleGrid112Code(grid112, 0.0, d))) break;
+        centerFreeM = d - 1.45;
+      }
+      if (centerFreeM < 4.0) return false;
+      let leftFlankM = 0.0, rightFlankM = 0.0;
+      const s18 = Math.sin(18.0 * DEG2RAD), c18 = Math.cos(18.0 * DEG2RAD);
+      for (let d = 1.80; d <= 5.50; d += 0.35) {
+        if (isSolidGrid112Code(sampleGrid112Code(grid112, -s18 * d, c18 * d))) break;
+        leftFlankM = d - 1.45;
+      }
+      for (let d = 1.80; d <= 5.50; d += 0.35) {
+        if (isSolidGrid112Code(sampleGrid112Code(grid112, s18 * d, c18 * d))) break;
+        rightFlankM = d - 1.45;
+      }
+      return Math.max(leftFlankM, rightFlankM) >= 3.0;
     }
     const bfc = bev ? readFinite(bev.bestFwdClearM, 0.0) : 0.0;
-    return bfc >= 2.5;
+    const lM = bev ? readFinite(bev.leftClearM, 0.0) : 0.0;
+    const rM = bev ? readFinite(bev.rightClearM, 0.0) : 0.0;
+    return Boolean(bfc >= 4.0 && Math.max(lM, rM) >= 2.25);
+  }
+
+  /**
+   * Shared on-foot fence-vault safety gate (`lock_vault_railing`, `dry_street_guardrail_vault`,
+   * `phantom_escape_vault_cross`, `mouse_maze_vault`).
+   * Returns `true` when legacy tests omit `bev`; when live `bev` is present, blocks vaulting into
+   * narrow `< 4.0m` dead-end fence strips, indoor concrete garages, or waterfront cliffs!
+   */
+  function canSafelyVaultFence(obs, bevIn) {
+    const o = obs && typeof obs === "object" ? obs : {};
+    const b = bevIn && typeof bevIn === "object" ? bevIn : readObsBev(o);
+    if (!b) return true;
+    const wf = clamp(readFinite(o.waterFrac, 0.0), 0.0, 1.0);
+    const mg = o.minimapGeo && typeof o.minimapGeo === "object" ? o.minimapGeo : null;
+    if (wf >= 0.12 || (mg && readFinite(mg.waterAhead, 0.0) >= 0.25)) return false;
+    if (detectOnFootIndoorGarage(o, b)) return false;
+    const g112 = extractBevGrid112(b);
+    if (g112) {
+      // Check beyond near fence (1.8..6.2m) along 0° and ±18°: NEVER vault into a 1.5m closed strip!
+      let centerFreeM = 0.0;
+      for (let d = 1.80; d <= 6.20; d += 0.35) {
+        if (isSolidGrid112Code(sampleGrid112Code(g112, 0.0, d))) break;
+        centerFreeM = d - 1.45;
+      }
+      if (centerFreeM < 4.0) return false;
+      let leftFlankM = 0.0, rightFlankM = 0.0;
+      const s18 = Math.sin(18.0 * DEG2RAD), c18 = Math.cos(18.0 * DEG2RAD);
+      for (let d = 1.80; d <= 5.50; d += 0.35) {
+        if (isSolidGrid112Code(sampleGrid112Code(g112, -s18 * d, c18 * d))) break;
+        leftFlankM = d - 1.45;
+      }
+      for (let d = 1.80; d <= 5.50; d += 0.35) {
+        if (isSolidGrid112Code(sampleGrid112Code(g112, s18 * d, c18 * d))) break;
+        rightFlankM = d - 1.45;
+      }
+      return Math.max(leftFlankM, rightFlankM) >= 3.0;
+    }
+    const bfc = readFinite(b.bestFwdClearM, 9.0);
+    const cC = readFinite(b.cmdArcClearM, bfc);
+    const lM = readFinite(b.leftClearM, 9.0);
+    const rM = readFinite(b.rightClearM, 9.0);
+    const rf = readFinite(o.roadFrac, 0.20);
+    if (bfc < 4.0 || (lM < 2.0 && rM < 2.0 && bfc < 4.5)) return false;
+    if (cC < 2.2 && bfc < 4.5 && rf < 0.20) return false;
+    return true;
   }
 
   function detectOnFootIndoorGarage(obs, bevIn) {
@@ -1131,6 +1193,7 @@
     detectOnFootIndoorGarage: detectOnFootIndoorGarage,
     computeGarageRampLightBias: computeGarageRampLightBias,
     hasClearSpaceBeyondThinFence: hasClearSpaceBeyondThinFence,
+    canSafelyVaultFence: canSafelyVaultFence,
   };
 
   if (typeof registerSkill === "function") {

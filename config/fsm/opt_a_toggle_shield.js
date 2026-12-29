@@ -4199,6 +4199,8 @@
               // v218 (#2097): If R3 rear-view peek is allowed & off cooldown (outside Pay 'n' Spray bay),
               // peek behind with R3 FIRST before initiating blind upper_hood_reverse!
               const uhCanR3 = Boolean(
+                !isRealMenuNow &&
+                obs.s1 === "in_vehicle" &&
                 upperHoodRevElapsedSec <= 0 &&
                 !rearPeekActive &&
                 rearPeekCooldownSec <= 0 &&
@@ -5121,7 +5123,7 @@
       // v218 (#2097 `pos:rear_look_r3_peek`): Hold R3 continuously for 0.45s (sampling 180° rear BEV/depth
       // during 0.15s..0.45s after camera-flip transient), release for 0.10s settle, then act on measured rear clearance!
       if (rearPeekActive && !rearPeekStartedThisTick) {
-        if (!inDrivingContext || isRealMenuNow || obs.s1 === "map" || obs.s1 === "loading" || obs.s1 === "cutscene" || obs.s1 === "in_water" || k3EngineOffAlign) {
+        if (!inDrivingContext || isRealMenuNow || obs.s1 !== "in_vehicle" || k3EngineOffAlign) {
           rearPeekActive = false;
           rearPeekElapsedSec = 0;
           rearPeekSettleLeftSec = 0;
@@ -6158,16 +6160,15 @@
         flippedRollPhase2LeftSec > 0 ||
         flippedRollPostCheckSec > 0
       );
+      // FSM v225c (#2276 P1): Hard-gate MPC on confirmed `obs.s1 === "in_vehicle"` (NEVER run MPC / emit
+      // `pos:mpc_emergency_brake` while `obs.s1 === "on_foot"` during `exitOnFootFrames`!).
       const canEvalMpcNow = Boolean(
         inDrivingContext &&
+        obs.s1 === "in_vehicle" &&
         !allDrivingOff &&
         !k3EngineOff &&
         !isRealMenuNow &&
-        !isRollRockPreMpc &&
-        obs.s1 !== "map" &&
-        obs.s1 !== "loading" &&
-        obs.s1 !== "cutscene" &&
-        obs.s1 !== "in_water"
+        !isRollRockPreMpc
       );
       const indoorGarageMpcNow = Boolean(
         canEvalMpcNow &&
@@ -7193,6 +7194,8 @@
               stuckThrottleSec = 0;
               // v218 (#2097): Before reversing blind outside Pay 'n' Spray bay, hold R3 for 0.45s to measure rear clearance!
               const shouldR3PeekNow = Boolean(
+                !isRealMenuNow &&
+                obs.s1 === "in_vehicle" &&
                 canEmitR3RearPeek(c) &&
                 !rearPeekActive &&
                 rearPeekCooldownSec <= 0 &&
@@ -9872,10 +9875,16 @@
             activeTag.indexOf("mpc_garage_rev_escape") >= 0 ||
             activeTag.indexOf("mpc_rear_peek") >= 0
           );
+          const bevBlocked225RuleF = Boolean(
+            rawBevMpcNow &&
+            rawBevMpcNow.cmdArcBlocked === true &&
+            Number.isFinite(Number(rawBevMpcNow.cmdArcClearM)) &&
+            Number(rawBevMpcNow.cmdArcClearM) < 2.25
+          );
           if (!isIntentionalReverseTag && Number(act.l2) > 0.05) {
             if (fwdBrakeCooldownSec > 0) {
               act.l2 = 0.0;
-              if (Number(act.r2) < 0.05 && uC >= 0.35 && cbfHardR2Cap > 0.05) {
+              if (Number(act.r2) < 0.05 && uC >= 0.35 && cbfHardR2Cap > 0.05 && !bevBlocked225RuleF) {
                 act.r2 = Number(Math.min(0.22, cbfHardR2Cap).toFixed(4));
               }
             } else {
@@ -9978,10 +9987,21 @@
       } else {
         hornPulseLeftSec = 0;
         act.stage = obs.s1 === "menu" ? "sell_car_menu" : "on_foot";
-        // v190 (#1620/#1621 Fix 2): Zero sub-deadzone V4.0 neural_passthrough r2/l2 bleed while non-driving (E221 836f on_foot -> 0)!
+        // v190 (#1620/#1621 Fix 2) + v225c (#2276 K6 menu hygiene):
+        // Zero sub-deadzone V4.0 neural_passthrough r2/l2 bleed while non-driving, AND on `sell_car_menu`
+        // strictly clear analog axes & non-menu buttons (e.g. R3) so K6 NEVER leaks when `exitOnStateChange:false`!
         if (!allDrivingOff) {
           act.r2 = 0;
           act.l2 = 0;
+          if (act.stage === "sell_car_menu") {
+            act.lx = 0;
+            act.ly = 0;
+            act.rx = 0;
+            act.ry = 0;
+            if (Array.isArray(act.buttons) && act.buttons.length > 0) {
+              act.buttons = act.buttons.filter((b) => b === "cross" || b === "circle" || b === "dpad_up" || b === "dpad_down" || b === "dpad_left" || b === "dpad_right");
+            }
+          }
         }
       }
 

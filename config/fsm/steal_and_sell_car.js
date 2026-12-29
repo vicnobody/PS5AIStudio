@@ -4866,10 +4866,13 @@
                       (Number(mgTri2.landConf) || 0) >= 0.25 &&
                       ((Number(mgTri2.waterAhead) || 0) >= 0.25 || (Number(mgTri2.waterLeft) || 0) >= 0.45 || (Number(mgTri2.waterRight) || 0) >= 0.45)
                     );
+                    const mzVaultChkDry = globalThis.__FSM_MOUSE_MAZE__;
+                    const bevVaultSafeDry = !(mzVaultChkDry && typeof mzVaultChkDry.canSafelyVaultFence === "function") || mzVaultChkDry.canSafelyVaultFence(obsV);
                     const canDryStreetVault = Boolean(
                       railingUturnCount >= 2 &&
                       !inWaterV &&
                       !mgWaterCliffVaultVeto &&
+                      bevVaultSafeDry &&
                       maxRoad9V >= 0.15 &&
                       (Number(obsV.vehFrac) || 0) >= 0.04
                     );
@@ -5918,15 +5921,18 @@
                     const hasFlowWa = ctx.obs && ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
                     const flowWa = hasFlowWa ? Number(ctx.obs.flowMagMean) : 99;
                     const motWa = Number(ctx.obs && (ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion)) || 0;
+                    const mzVaultChkWa = globalThis.__FSM_MOUSE_MAZE__;
+                    const bevVaultSafeWa = !(mzVaultChkWa && typeof mzVaultChkWa.canSafelyVaultFence === "function") || mzVaultChkWa.canSafelyVaultFence(ctx.obs);
                     const waistHighWallAhead = Boolean(
                       !nearWaterWa &&
+                      bevVaultSafeWa &&
                       isPhantomWallOrCart &&
                       d9w &&
                       Number(hoodW[1]) < 0.42 &&
                       d4Wa >= 0.45 &&
                       roadBeyondWa
                     );
-                    if (!alleyVaultActive && !nearWaterWa && isPhantomWallOrCart && alleyVaultAttempts < 2 && alleyVaultCooldownSec <= 0) {
+                    if (!alleyVaultActive && !nearWaterWa && bevVaultSafeWa && isPhantomWallOrCart && alleyVaultAttempts < 2 && alleyVaultCooldownSec <= 0) {
                       const pushingWallSlow = Boolean(
                         d9w &&
                         sprintLy <= -0.5 &&
@@ -6560,17 +6566,52 @@
               const hSet = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                 ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
               const uCSet = Number(hSet[1]);
+              // FSM v225c (#2276 P1 — c02[2855] post_steal_seat_settle CBF bypass cure!):
+              // Route `pos:post_steal_seat_settle` through `computeFinalBevSafetyCBF` so it NEVER pushes
+              // `r2=0.22` into a `0.0m` blocked wall/vehicle right after boarding!
+              let settleLx = 0, settleR2 = uCSet < 0.25 ? 0 : 0.22, settleL2 = 0;
+              let settleTag = "pos:post_steal_seat_settle";
+              const bevSet = (ctx.obs && ctx.obs.bev && typeof ctx.obs.bev === "object")
+                ? ctx.obs.bev
+                : ((ctx.obs && ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+              const optHSet = globalThis.__FSM_OPT_A_HELPERS__;
+              if (bevSet && optHSet && typeof optHSet.computeFinalBevSafetyCBF === "function") {
+                const cbfSet = optHSet.computeFinalBevSafetyCBF({
+                  bev: bevSet,
+                  state: { parallaxDwellSec: 0, emaParFrontMinM: 32, stallRevSec: 0 },
+                  dt: 0.033,
+                  hasEgoField: Number.isFinite(Number(ctx.obs.egoSpeed)),
+                  egoSpeed: Number(ctx.obs.egoSpeed) || 0,
+                  actLx: 0,
+                  actR2: settleR2,
+                  actL2: 0,
+                  canBrakeFwd: false,
+                  fwdBrakeCooldownSec: 0,
+                  isExempt: false,
+                });
+                if (cbfSet.applied) {
+                  settleLx = cbfSet.lx;
+                  settleR2 = cbfSet.r2;
+                  settleL2 = cbfSet.l2;
+                  if (cbfSet.r2Cut || cbfSet.braked) settleTag = "pos:" + (cbfSet.tag || "bev_cbf_r2_cut");
+                }
+                if (bevSet.cmdArcBlocked === true && Number.isFinite(Number(bevSet.cmdArcClearM)) && Number(bevSet.cmdArcClearM) < 2.25) {
+                  settleR2 = 0;
+                }
+                if (settleL2 > 0.05) settleR2 = 0;
+                else if (settleR2 > 0.05) settleL2 = 0;
+              }
               cycleYielded = true;
               yield {
-                lx: 0,
+                lx: settleLx,
                 ly: 0,
                 rx: 0,
                 ry: 0,
-                r2: uCSet < 0.25 ? 0 : 0.22,
-                l2: 0,
+                r2: settleR2,
+                l2: settleL2,
                 buttons: [],
                 stage: "driving",
-                tag: "pos:post_steal_seat_settle",
+                tag: settleTag,
               };
               const sdt = stepDt(ctx.obs);
               settleT += sdt;
