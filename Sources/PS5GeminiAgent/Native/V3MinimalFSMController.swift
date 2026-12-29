@@ -14,7 +14,9 @@ public final class V3MinimalFSMController {
     private var _isActive: Bool = false
     private var _isDryRun: Bool = false
     private var _entrySkill: String = ""
+    private var _entryCfg: [String: Any] = [:]
     private var _previousEntrySkill: String? = nil
+    private var _previousEntryCfg: [String: Any] = [:]
     private var _hasPreviousScript: Bool = false
     private var _hasCurrentScript: Bool = false
     private var _loadedFromDefaultBundle: Bool = false
@@ -411,10 +413,11 @@ public final class V3MinimalFSMController {
     }
 
     /// Re-initializes and activates the currently loaded Slot 2 script (e.g., custom script loaded via `/api/v3/fsm/load` or after `stop()`).
+    /// When `entryCfg` is `nil`, preserves the previously loaded `_entryCfg` so mid-epoch auto-restart never wipes custom round configs!
     @discardableResult
     public func activateCurrentScript(
         entrySkill: String? = nil,
-        entryCfg: [String: Any] = [:],
+        entryCfg: [String: Any]? = nil,
         dryRun: Bool? = nil
     ) -> (ok: Bool, error: String?) {
         lock.lock()
@@ -423,15 +426,17 @@ public final class V3MinimalFSMController {
             return (false, "No current script loaded")
         }
         let targetSkill = (entrySkill?.isEmpty == false) ? entrySkill! : _entrySkill
+        let targetCfg = entryCfg ?? _entryCfg
         let nextDryRun = dryRun ?? _isDryRun
         lock.unlock()
 
-        let result = h.restartCurrent(entrySkill: targetSkill, entryCfg: entryCfg)
+        let result = h.restartCurrent(entrySkill: targetSkill, entryCfg: targetCfg)
         lock.lock()
         defer { lock.unlock() }
         switch result {
         case .success:
             _entrySkill = targetSkill
+            _entryCfg = targetCfg
             _isActive = true
             _isDryRun = nextDryRun
             _stepCount = 0
@@ -472,11 +477,13 @@ public final class V3MinimalFSMController {
         case .success:
             if _hasCurrentScript {
                 _previousEntrySkill = _entrySkill
+                _previousEntryCfg = _entryCfg
                 _hasPreviousScript = true
             }
             _hasCurrentScript = true
             _loadedFromDefaultBundle = false
             _entrySkill = entrySkill
+            _entryCfg = entryCfg
             _isActive = activate
             _isDryRun = dryRun
             _stepCount = 0
@@ -497,9 +504,10 @@ public final class V3MinimalFSMController {
             return .failure(NSError(domain: "V3MinimalFSM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Host not initialized"]))
         }
         let targetSkill = (entrySkill?.isEmpty == false) ? entrySkill! : (_previousEntrySkill ?? _entrySkill)
+        let targetCfg = _previousEntryCfg
         lock.unlock()
 
-        let result = h.rollback(entrySkill: targetSkill)
+        let result = h.rollback(entrySkill: targetSkill, entryCfg: targetCfg)
         if case .success = result, !activate {
             h.stop()
         }
@@ -508,6 +516,7 @@ public final class V3MinimalFSMController {
         switch result {
         case .success:
             _entrySkill = targetSkill
+            _entryCfg = _previousEntryCfg
             _loadedFromDefaultBundle = false
             _isActive = activate
             _stepCount = 0
@@ -571,6 +580,7 @@ public final class V3MinimalFSMController {
             "fullSFTakeoverConfigured": fullSFConfigured,
             "fullSFTakeover": fullSFActive,
             "entrySkill": _entrySkill,
+            "entryCfg": _entryCfg,
             "hasCurrentScript": _hasCurrentScript,
             "hasPreviousScript": _hasPreviousScript,
             "staticGuardsPath": staticGuardsPath,

@@ -619,15 +619,15 @@ public final class V3MinimalFSMHost {
         out.reserveCapacity(raw.count)
         for (k, v) in raw {
             guard let key = k as? String, !key.isEmpty else { continue }
-            if let b = v as? Bool {
-                out[key] = b
-            } else if let n = v as? NSNumber {
+            // Check NSNumber BEFORE Bool because ObjC/JSC NSNumber(0)/NSNumber(1) bridges `as? Bool` to false/true!
+            if let n = v as? NSNumber {
                 if CFGetTypeID(n) == CFBooleanGetTypeID() {
                     out[key] = n.boolValue
                 } else {
                     let d = n.doubleValue
                     if d.isFinite {
-                        out[key] = (d == d.rounded() && abs(d) < 1e9 && !key.lowercased().contains("pct") && !key.lowercased().contains("deg")) ? Int(d) : (d * 1000.0).rounded() / 1000.0
+                        let isFloatField = key.lowercased().contains("pct") || key.lowercased().contains("deg") || key.lowercased().contains("sign")
+                        out[key] = (d == d.rounded() && abs(d) < 1e9 && !isFloatField) ? Int(d) : (d * 1000.0).rounded() / 1000.0
                     }
                 }
             } else if let s = v as? String {
@@ -813,14 +813,14 @@ public final class V3MinimalFSMHost {
         )
     }
 
-    public func rollback(entrySkill: String) -> Result<Void, Error> {
+    public func rollback(entrySkill: String, entryCfg: [String: Any] = [:]) -> Result<Void, Error> {
         lock.lock()
         let prev = previousTaskSource
         lock.unlock()
         guard let prev else {
             return .failure(NSError(domain: "V3MinimalFSM", code: 4, userInfo: [NSLocalizedDescriptionKey: "No previous script"]))
         }
-        return hotReload(taskScripts: [prev], entrySkill: entrySkill)
+        return hotReload(taskScripts: [prev], entrySkill: entrySkill, entryCfg: entryCfg)
     }
 
     /// Read-only status snapshot exposing `registeredSkills`, `activeCallStack`, `callCounts`, and `recentTransitions`.

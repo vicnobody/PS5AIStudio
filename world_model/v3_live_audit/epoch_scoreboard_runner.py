@@ -966,7 +966,9 @@ class EpochScoreEngine:
         last_tag: str,
         recent_transitions: List[Any],
     ) -> None:
-        bev = v3_status.get("bev25cm") if isinstance(v3_status.get("bev25cm"), dict) else {}
+        bev = v3_status.get("bev25cm") if isinstance(v3_status.get("bev25cm"), dict) else (
+            v3_status.get("bev") if isinstance(v3_status.get("bev"), dict) else {}
+        )
         if bev:
             if "pitchDeg" in bev and bev.get("pitchDeg") is not None:
                 p_deg = _safe_float(bev.get("pitchDeg"), 0.0)

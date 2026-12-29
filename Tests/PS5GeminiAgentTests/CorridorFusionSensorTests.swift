@@ -3354,28 +3354,60 @@ final class CorridorFusionSensorTests: XCTestCase {
         let (radioSnap, _) = feedStereo(radioAn, mono: radioWave, ts: 500.0)
         XCTAssertEqual(radioSnap.npcYell, 0.0, accuracy: 1e-6, "Continuous steady radio singing/talk (>4s, -22dB) must produce 0 npcYell FP (got \(radioSnap.npcYell))")
 
-        // 6) Track A <-> Track B Bridge: globalThis.__FSM_SPATIAL_MEMORY_STATS__ surfaces cleanly in V3MinimalFSMHost.spatialMemoryStats
+        // 6) Track A <-> Track B Bridge: globalThis.__FSM_SPATIAL_MEMORY_STATS__ preserves numeric 0/1 vs JS booleans (NO NSNumber->Bool corruption!)
         let guardsJS = "function applyStaticGuards(obs, act) { return { action: act, flags: {} }; }"
         let spatialProbeJS = """
         registerSkill("probe_spatial_mem_bridge", function*(ctx, cfg) {
+          const mode = String((cfg && cfg.mode) || "unset");
+          const roundIdx = Number((cfg && cfg.roundIndex) || 0);
           globalThis.__FSM_SPATIAL_MEMORY_STATS__ = {
-            memSpots: 3, memChecked: 24, memConsistent: 22, memConflicts: 2, memCorrected: 2,
-            memConsistencyPct: 91.7, ryPolarityVerified: true, ryBirdseyeSign: 1.0,
-            pitchMinDeg: -46.5, pitchMaxDeg: 4.0, parallaxScans: 5, badNan: NaN
+            memSpots: 1, memChecked: 24, memConsistent: 24, memConflicts: 0, memCorrected: 1,
+            memConsistencyPct: 100.0, roundIndex: roundIdx, egoX: 0, egoY: 1,
+            ryPolarityVerified: true, flagFalse: false, ryBirdseyeSign: 1.0,
+            pitchMinDeg: -46.5, pitchMaxDeg: 4.0, parallaxScans: 1, badNan: NaN, mode: mode
           };
-          yield { lx: 0, ly: 0, tag: "ap:probe" };
+          yield { lx: 0, ly: 0, tag: "ap:" + mode + ":r" + roundIdx };
         });
         """
         let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
-        try host.hotReload(taskScripts: [spatialProbeJS], entrySkill: "probe_spatial_mem_bridge").get()
+        try host.hotReload(taskScripts: [spatialProbeJS], entrySkill: "probe_spatial_mem_bridge", entryCfg: ["mode": "on_foot", "roundIndex": 1]).get()
         _ = host.step(obs: MinimalObs(s1: "on_foot", motion: 0.0, zDelta: 0.0, dt: 1.0 / 30.0, engineRunning: false, mlAct: MinimalAction(), rawFrame: nil))
         let sm = host.spatialMemoryStats
-        XCTAssertEqual(sm["memSpots"] as? Int, 3)
-        XCTAssertEqual(sm["memChecked"] as? Int, 24)
-        XCTAssertEqual(sm["memConflicts"] as? Int, 2)
-        XCTAssertEqual(sm["ryPolarityVerified"] as? Bool, true)
         XCTAssertNil(sm["badNan"], "Non-finite NaN values must be stripped before JSONSerialization!")
         XCTAssertTrue(JSONSerialization.isValidJSONObject(sm))
+        let smData = try JSONSerialization.data(withJSONObject: sm, options: [.sortedKeys])
+        let smJson = String(data: smData, encoding: .utf8) ?? ""
+        XCTAssertTrue(smJson.contains("\"memSpots\":1"), "Numeric 1 must serialize as JSON integer 1, NOT true! got: \(smJson)")
+        XCTAssertTrue(smJson.contains("\"memConflicts\":0"), "Numeric 0 must serialize as JSON integer 0, NOT false! got: \(smJson)")
+        XCTAssertTrue(smJson.contains("\"egoX\":0"), "Numeric egoX=0 must serialize as JSON 0, got: \(smJson)")
+        XCTAssertTrue(smJson.contains("\"roundIndex\":1"), "Numeric roundIndex=1 must serialize as JSON 1, got: \(smJson)")
+        XCTAssertTrue(smJson.contains("\"ryBirdseyeSign\":1"), "Numeric ryBirdseyeSign=1.0 must serialize as JSON number, NOT true! got: \(smJson)")
+        XCTAssertTrue(smJson.contains("\"ryPolarityVerified\":true"), "Genuine JS boolean true must remain true, got: \(smJson)")
+        XCTAssertTrue(smJson.contains("\"flagFalse\":false"), "Genuine JS boolean false must remain false, got: \(smJson)")
+
+        // 7) P1 #2: V3MinimalFSMController.activateCurrentScript() MUST preserve entryCfg across stop/auto-restart!
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ps5_fsm_cfg_preserve_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let ctrl = V3MinimalFSMController()
+        try ctrl.hotReload(
+            projectDir: tmpDir.path,
+            taskScripts: [spatialProbeJS],
+            entrySkill: "probe_spatial_mem_bridge",
+            entryCfg: ["mode": "on_foot", "roundIndex": 1],
+            activate: true,
+            dryRun: false
+        ).get()
+        ctrl.stop()
+        let react = ctrl.activateCurrentScript()
+        XCTAssertTrue(react.ok, "activateCurrentScript() must succeed: \(react.error ?? "")")
+        let stepAfterRestart = ctrl.step(obs: MinimalObs(s1: "on_foot", motion: 0.0, zDelta: 0.0, dt: 1.0 / 30.0, engineRunning: false, mlAct: MinimalAction(), rawFrame: nil))
+        XCTAssertEqual(stepAfterRestart?.action.tag, "ap:on_foot:r1", "activateCurrentScript() MUST preserve entryCfg={mode:'on_foot', roundIndex:1}!")
+        let statusDict = ctrl.statusDictionary()
+        let smStatus = statusDict["spatialMemory"] as? [String: Any]
+        XCTAssertEqual(smStatus?["mode"] as? String, "on_foot")
+        let statusCfg = statusDict["entryCfg"] as? [String: Any]
+        XCTAssertEqual(statusCfg?["mode"] as? String, "on_foot")
     }
 
     func testStage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR() throws {
