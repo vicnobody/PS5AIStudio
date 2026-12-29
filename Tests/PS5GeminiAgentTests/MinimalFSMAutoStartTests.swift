@@ -312,6 +312,82 @@ final class MinimalFSMAutoStartTests: XCTestCase {
         XCTAssertFalse(pipeline.isMinimalFSMFullSFTakeoverActive)
         XCTAssertEqual(pipeline.statusDictionary()["fullSFTakeover"] as? Bool, false)
     }
+
+    func testLoadDefaultBundleReadsManifestScriptOrderAndFallsBackCleanly() throws {
+        // 1) Real project manifest loads dynamically (including unified_lattice_mpc & mouse_maze_escape)
+        let resolvedReal = V3MinimalFSMController.resolveBundleScriptFiles(projectDir: projectRootURL)
+        XCTAssertTrue(resolvedReal.loadedFromManifest, "Expected real config/fsm/fsm_bundle_manifest.json to be loaded")
+        XCTAssertTrue(resolvedReal.files.contains("unified_lattice_mpc.js"))
+        XCTAssertTrue(resolvedReal.files.contains("mouse_maze_escape.js"))
+
+        let realController = V3MinimalFSMController()
+        let realRes = realController.loadDefaultBundle(projectDir: projectRootURL, entrySkill: "main_loop", dryRun: false)
+        XCTAssertTrue(realRes.ok, "Real manifest bundle load failed: \(realRes.error ?? "")")
+        XCTAssertTrue(realController.isLoadedFromManifest)
+        let realFsmDir = projectRootURL.appendingPathComponent("config/fsm", isDirectory: true)
+        let expectedExistingRealFiles = resolvedReal.files.filter {
+            FileManager.default.fileExists(atPath: realFsmDir.appendingPathComponent($0).path)
+        }
+        XCTAssertEqual(realController.loadedBundleFiles, expectedExistingRealFiles)
+        let realReg = Set(realController.registeredSkills)
+        XCTAssertTrue(realReg.contains("unified_lattice_mpc"))
+        XCTAssertTrue(realReg.contains("mouse_maze_escape"))
+        XCTAssertTrue(realReg.contains("main_loop"))
+        XCTAssertEqual(realController.statusDictionary()["loadedFromManifest"] as? Bool, true)
+
+        // 2) Custom manifest with strict dependency order + path-traversal rejection
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fsm_manifest_order_\(UUID().uuidString)", isDirectory: true)
+        let fsmDir = tmpDir.appendingPathComponent("config/fsm", isDirectory: true)
+        try FileManager.default.createDirectory(at: fsmDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let depFirst = """
+        globalThis.__TEST_MANIFEST_ORDER__ = ["first"];
+        """
+        let consumerSecond = """
+        if (!Array.isArray(globalThis.__TEST_MANIFEST_ORDER__) || globalThis.__TEST_MANIFEST_ORDER__[0] !== "first") {
+          throw new Error("manifest_order_violation");
+        }
+        globalThis.__TEST_MANIFEST_ORDER__.push("second");
+        registerSkill("manifest_ordered_entry", function*(ctx, cfg) {
+          yield { tag: "order:" + globalThis.__TEST_MANIFEST_ORDER__.join(",") };
+          return { ok: true };
+        });
+        """
+        try depFirst.write(to: fsmDir.appendingPathComponent("dep_first.js"), atomically: true, encoding: .utf8)
+        try consumerSecond.write(to: fsmDir.appendingPathComponent("consumer_second.js"), atomically: true, encoding: .utf8)
+
+        let manifestJSON = """
+        {
+          "schemaVersion": 1,
+          "scripts": ["../forbidden.js", "/etc/passwd", "dep_first.js", "missing_optional.js", "consumer_second.js", "dep_first.js"]
+        }
+        """
+        try manifestJSON.write(to: fsmDir.appendingPathComponent("fsm_bundle_manifest.json"), atomically: true, encoding: .utf8)
+
+        let resolvedCustom = V3MinimalFSMController.resolveBundleScriptFiles(projectDir: tmpDir)
+        XCTAssertTrue(resolvedCustom.loadedFromManifest)
+        XCTAssertEqual(resolvedCustom.files, ["dep_first.js", "missing_optional.js", "consumer_second.js"])
+
+        let orderedController = V3MinimalFSMController()
+        let ordRes = orderedController.loadDefaultBundle(projectDir: tmpDir, entrySkill: "manifest_ordered_entry", dryRun: false)
+        XCTAssertTrue(ordRes.ok, "Manifest-ordered load failed: \(ordRes.error ?? "")")
+        XCTAssertTrue(orderedController.isLoadedFromManifest)
+        XCTAssertEqual(orderedController.loadedBundleFiles, ["dep_first.js", "consumer_second.js"])
+        let tick = try XCTUnwrap(orderedController.step(obs: makeObs()))
+        XCTAssertEqual(tick.action.tag, "order:first,second")
+
+        // 3) Malformed manifest falls back cleanly to Self.defaultBundleFiles
+        try "{not_valid_json".write(to: fsmDir.appendingPathComponent("fsm_bundle_manifest.json"), atomically: true, encoding: .utf8)
+        let resolvedFallback = V3MinimalFSMController.resolveBundleScriptFiles(projectDir: tmpDir)
+        XCTAssertFalse(resolvedFallback.loadedFromManifest)
+        XCTAssertEqual(resolvedFallback.files, V3MinimalFSMController.defaultBundleFiles)
+
+        // 4) FlashOccM4Sidecar default cadence is 8 Hz (0.125s)
+        let defaultSidecar = FlashOccM4Sidecar()
+        XCTAssertEqual(defaultSidecar.minIntervalSec, 0.125, accuracy: 1e-6)
+    }
 }
 
 #if !canImport(XCTest)
@@ -336,6 +412,10 @@ struct MinimalFSMAutoStartSwiftTestingBridge {
     @Test func fullSFTakeoverSuppressesLowConfCautionWhileKeepingShadowTelemetry() throws {
         try MinimalFSMAutoStartTests().testFullSFTakeoverSuppressesLowConfCautionWhileKeepingShadowTelemetry()
     }
+
+    @Test func loadDefaultBundleReadsManifestScriptOrderAndFallsBackCleanly() throws {
+        try MinimalFSMAutoStartTests().testLoadDefaultBundleReadsManifestScriptOrderAndFallsBackCleanly()
+    }
 }
 
 @_cdecl("ps5_run_minimal_fsm_autostart_tests")
@@ -355,6 +435,9 @@ public func ps5_run_minimal_fsm_autostart_tests() -> Int32 {
         }),
         ("MinimalFSMAutoStartTests.testFullSFTakeoverSuppressesLowConfCautionWhileKeepingShadowTelemetry", {
             try MinimalFSMAutoStartTests().testFullSFTakeoverSuppressesLowConfCautionWhileKeepingShadowTelemetry()
+        }),
+        ("MinimalFSMAutoStartTests.testLoadDefaultBundleReadsManifestScriptOrderAndFallsBackCleanly", {
+            try MinimalFSMAutoStartTests().testLoadDefaultBundleReadsManifestScriptOrderAndFallsBackCleanly()
         }),
     ]
     var failed = 0

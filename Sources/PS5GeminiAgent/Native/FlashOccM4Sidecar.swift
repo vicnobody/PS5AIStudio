@@ -329,7 +329,7 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
     private let stateLock = NSLock()
     private let inferenceQueue = DispatchQueue(label: "com.ps5aistudio.bev.flashocc.m4.ane", qos: .utility)
 
-    /// Minimum interval between async Pure-ANE submissions (`0.10 s` = `10 Hz`, ~3.5% ANE duty cycle, 0% GPU!).
+    /// Minimum interval between async Pure-ANE submissions (`0.125 s` = `8 Hz`, ~2.8% ANE duty cycle, 0% GPU!).
     public let minIntervalSec: Double
 
     // Protected by `stateLock`
@@ -371,7 +371,7 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
     private var arg0Fo: [UInt8] = [UInt8](repeating: 0, count: foCells)
     private var needEmptyBodySoft: [UInt8] = [UInt8](repeating: 0, count: foCells)
 
-    public init(minIntervalSec: Double = 0.10) {
+    public init(minIntervalSec: Double = 0.125) {
         self.minIntervalSec = max(0.05, min(1.0, minIntervalSec))
         self.rgbStagingArr = try? MLMultiArray(shape: [1, 3, NSNumber(value: Self.imgH), NSNumber(value: Self.imgW)], dataType: .float16)
         self.bevMemPrevArr = try? MLMultiArray(shape: [1, NSNumber(value: Self.foCh), NSNumber(value: Self.foH), NSNumber(value: Self.foW)], dataType: .float16)
@@ -1091,7 +1091,6 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
 
         let foH = Self.foH
         let foW = Self.foW
-        let foCells = Self.foCells
 
         // Zero scratch flags & probability maps cleanly
         pEmptyBodyFo.withUnsafeMutableBytes { if let b = $0.baseAddress { memset(b, 0, $0.count) } }

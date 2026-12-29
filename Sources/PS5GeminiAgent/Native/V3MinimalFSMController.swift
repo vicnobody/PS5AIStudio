@@ -20,6 +20,8 @@ public final class V3MinimalFSMController {
     private var _hasPreviousScript: Bool = false
     private var _hasCurrentScript: Bool = false
     private var _loadedFromDefaultBundle: Bool = false
+    private var _loadedFromManifest: Bool = false
+    private var _loadedBundleFiles: [String] = []
     private var _stepCount: Int = 0
     private var _lastResult: MinimalStepResult? = nil
     private var _lastError: String? = nil
@@ -31,20 +33,68 @@ public final class V3MinimalFSMController {
     private var _overridesPath: String = ""
     private var _lastOverridesUpdatedAt: Double = 0
 
-    /// Dependency-ordered Slot 2 Skill FSM bundle in `<projectDir>/config/fsm/`.
+    /// Fallback dependency-ordered Slot 2 Skill FSM bundle in `<projectDir>/config/fsm/`
+    /// when `fsm_bundle_manifest.json` is absent or invalid. Missing optional files are skipped gracefully.
     public static let defaultBundleFiles: [String] = [
         "rule_toggles.js",
+        "bev_topo_planner.js",
+        "bev_safety_cbf.js",
         "qte_lockpick.js",
         "qte_mash_square.js",
         "qte_prompt_guard.js",
         "qte_switch_seat.js",
         "menu_visual_atlas.js",
+        "mouse_maze_escape.js",
         "skill_lock_and_approach.js",
         "skill_survival_sf.js",
         "steal_car.js",
+        "unified_lattice_mpc.js",
+        "v230_driving_supervisor.js",
+        "opt_a_legacy_fallback.js",
         "opt_a_toggle_shield.js",
-        "steal_and_sell_car.js"
+        "steal_and_sell_car.js",
+        "active_spatial_explore.js"
     ]
+
+    /// Resolves the ordered JS script filenames to load from `<projectDir>/config/fsm/fsm_bundle_manifest.json`
+    /// (`scriptPaths` or `scripts`, or `hotReloadRequestBody.scriptPaths`), falling back to `defaultBundleFiles`
+    /// if the manifest is missing, malformed, or empty. Rejects path-traversal entries (`..` or absolute paths).
+    public static func resolveBundleScriptFiles(projectDir: URL) -> (files: [String], loadedFromManifest: Bool) {
+        let manifestURL = projectDir
+            .appendingPathComponent("config/fsm", isDirectory: true)
+            .appendingPathComponent("fsm_bundle_manifest.json")
+        guard FileManager.default.fileExists(atPath: manifestURL.path),
+              let data = try? Data(contentsOf: manifestURL),
+              let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return (Self.defaultBundleFiles, false)
+        }
+        let rawList: [Any]? = (obj["scriptPaths"] as? [Any])
+            ?? (obj["scripts"] as? [Any])
+            ?? ((obj["hotReloadRequestBody"] as? [String: Any])?["scriptPaths"] as? [Any])
+            ?? ((obj["hotReloadRequestBody"] as? [String: Any])?["scripts"] as? [Any])
+        guard let rawList else {
+            return (Self.defaultBundleFiles, false)
+        }
+        var seen = Set<String>()
+        var sanitized: [String] = []
+        for item in rawList {
+            guard let rawStr = item as? String else { continue }
+            let trimmed = rawStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.hasPrefix("/"),
+                  !trimmed.hasPrefix("~"),
+                  !trimmed.contains("..") else {
+                continue
+            }
+            if seen.insert(trimmed).inserted {
+                sanitized.append(trimmed)
+            }
+        }
+        if sanitized.isEmpty {
+            return (Self.defaultBundleFiles, false)
+        }
+        return (sanitized, true)
+    }
 
     /// Embedded read-only fallback copy of `config/fsm/static_guards.js` (K2–K5 + 30s single-state hard cap).
     private static let fallbackStaticGuardsJS = """
@@ -313,6 +363,18 @@ public final class V3MinimalFSMController {
         return _loadedFromDefaultBundle
     }
 
+    public var isLoadedFromManifest: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _loadedFromManifest
+    }
+
+    public var loadedBundleFiles: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _loadedBundleFiles
+    }
+
     public var registeredSkills: [String] {
         lock.lock()
         let h = host
@@ -342,7 +404,8 @@ public final class V3MinimalFSMController {
         return h?.recentTransitions ?? []
     }
 
-    /// Loads and activates the dependency-ordered JS Skill FSM bundle from `<projectDir>/config/fsm/`.
+    /// Loads and activates the dependency-ordered JS Skill FSM bundle from `<projectDir>/config/fsm/`,
+    /// reading `fsm_bundle_manifest.json` dynamically (falling back to `Self.defaultBundleFiles` if missing/invalid).
     /// Missing optional files are skipped gracefully; fails only if `entrySkill` is not registered or JS evaluation fails.
     @discardableResult
     public func loadDefaultBundle(
@@ -353,12 +416,15 @@ public final class V3MinimalFSMController {
         ensureInitialized(projectDir: projectDir.path)
         autoLoadOverridesIfPresent(projectDir: projectDir, onlyIfNotLoaded: false)
         let fsmDir = projectDir.appendingPathComponent("config/fsm", isDirectory: true)
+        let resolved = Self.resolveBundleScriptFiles(projectDir: projectDir)
         var scripts: [String] = []
-        for filename in Self.defaultBundleFiles {
+        var loadedFiles: [String] = []
+        for filename in resolved.files {
             let fileURL = fsmDir.appendingPathComponent(filename)
             guard FileManager.default.fileExists(atPath: fileURL.path) else { continue }
             if let src = try? String(contentsOf: fileURL, encoding: .utf8), !src.isEmpty {
                 scripts.append("// --- \(filename) ---\n" + src)
+                loadedFiles.append(filename)
             }
         }
         if scripts.isEmpty {
@@ -395,6 +461,8 @@ public final class V3MinimalFSMController {
         case .success:
             lock.lock()
             _loadedFromDefaultBundle = true
+            _loadedFromManifest = resolved.loadedFromManifest
+            _loadedBundleFiles = loadedFiles
             lock.unlock()
             return (true, nil)
         case .failure(let err):
@@ -482,6 +550,8 @@ public final class V3MinimalFSMController {
             }
             _hasCurrentScript = true
             _loadedFromDefaultBundle = false
+            _loadedFromManifest = false
+            _loadedBundleFiles = []
             _entrySkill = entrySkill
             _entryCfg = entryCfg
             _isActive = activate
@@ -518,6 +588,8 @@ public final class V3MinimalFSMController {
             _entrySkill = targetSkill
             _entryCfg = _previousEntryCfg
             _loadedFromDefaultBundle = false
+            _loadedFromManifest = false
+            _loadedBundleFiles = []
             _isActive = activate
             _stepCount = 0
             _lastResult = nil
@@ -583,6 +655,8 @@ public final class V3MinimalFSMController {
             "entryCfg": _entryCfg,
             "hasCurrentScript": _hasCurrentScript,
             "hasPreviousScript": _hasPreviousScript,
+            "loadedFromManifest": _loadedFromManifest,
+            "loadedBundleFiles": _loadedBundleFiles,
             "staticGuardsPath": staticGuardsPath,
             "staticGuardsLoadedFromDisk": staticGuardsLoadedFromDisk,
             "stepCount": _stepCount,
