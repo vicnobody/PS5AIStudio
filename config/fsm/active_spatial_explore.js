@@ -672,6 +672,20 @@
         const prefDiff = Math.abs(wrapAngleRad(targetYaw - preferredYawRad));
         let score = 2.0 * Math.min(distM, 9.5) + 0.35 * unknownNeighbors - 1.2 * prefDiff;
         if (val === CELL_FREE) score += 1.5; // prefer fresh frontier over already-revisited cells
+        // FSM v225 (#2265): BEV V3.7 `walkedFlat` (`enc == 48`) anti-backtrack preference!
+        const mzHelpersWp = globalThis.__FSM_MOUSE_MAZE__;
+        const bevWp = readObsBevSpatial(obs);
+        if (mzHelpersWp && typeof mzHelpersWp.extractBevGrid112 === "function" && bevWp) {
+          const g112Wp = mzHelpersWp.extractBevGrid112(bevWp);
+          if (g112Wp) {
+            const relYawWp = wrapAngleRad(targetYaw - grid.egoYaw);
+            if (Math.abs(relYawWp) <= 1.35) {
+              const wfWp = mzHelpersWp.sampleWalkedFlatArcFrac(g112Wp, relYawWp, Math.min(distM, 10.0));
+              score -= 4.5 * wfWp;
+              if (wfWp < 0.10) score += 1.8;
+            }
+          }
+        }
         if (hasWaterNear) {
           const relYaw = wrapAngleRad(targetYaw - grid.egoYaw);
           const inlandYaw = landBearing * 1.35;
@@ -1188,6 +1202,7 @@
       let moveSec = 0.0;
       let pushedFwdSec = 0.0;
       let lowFlowSec = 0.0;
+      let indoorGarageSpotSec = 0.0;
       let postDetourGraceSec = 0.0;
       let conflictsInSpot = 0;
       let frozenWalkTag = formatSpatialTag("pos:spatial_walk_exec", grid.stats);
@@ -1215,6 +1230,23 @@
           yield* ctx.call("evade_police_sf", { maxDurationSec: 14.0, causalVehicleLatch: false });
           resetNonZombieOnInterrupt();
           return;
+        }
+        // FSM v225 (#2265): Sustained multi-story indoor parking garage on-foot escalation -> `mouse_maze_escape`!
+        const mzSp = globalThis.__FSM_MOUSE_MAZE__;
+        const bevSpNow = readObsBevSpatial(obsM);
+        if (mzSp && typeof mzSp.detectOnFootIndoorGarage === "function" && mzSp.detectOnFootIndoorGarage(obsM, bevSpNow)) {
+          indoorGarageSpotSec += safeDt(obsM);
+          if ((indoorGarageSpotSec + 1e-6) >= 2.5 && typeof ctx.call === "function") {
+            const mzGarageRes = yield* ctx.call("mouse_maze_escape", { maxDurationSec: 24.0 });
+            if (mzGarageRes && Number.isFinite(Number(mzGarageRes.elapsed))) {
+              elapsed += Number(mzGarageRes.elapsed);
+            }
+            indoorGarageSpotSec = 0.0;
+            grid.recenterOnEgo();
+            break;
+          }
+        } else {
+          indoorGarageSpotSec = Math.max(0.0, indoorGarageSpotSec - safeDt(obsM) * 1.5);
         }
 
         // Real-time spatial memory consistency check against live BEV/depth/water sensors

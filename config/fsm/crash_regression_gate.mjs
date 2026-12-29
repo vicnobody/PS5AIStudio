@@ -5,7 +5,7 @@
  * Replays compact, version-controlled real-PS5 telemetry fixtures (`config/fsm/fixtures/real_crash_blacklist/*.jsonl.gz`)
  * against the live `config/fsm/` bundle + `fsm_node_overrides.json` + `static_guards.js` in < 5 seconds completely offline.
  *
- * Zero external dependencies. Exits 0 ONLY when ALL 10 real-crash / anti-paralysis / maze-trap / pause-guard gates pass with:
+ * Zero external dependencies. Exits 0 ONLY when ALL 12 real-crash / anti-paralysis / maze-trap / indoor-garage / smooth-MPC gates pass with:
  *   - 0.0000% r2+l2 overlap
  *   - 0 K6 mask violations (enforced via REAL `config/fsm/static_guards.js` `checkStaticGuards`)
  *   - 0 NaN outputs
@@ -13,6 +13,8 @@
  *   - >= 0.30 open-road cruise throttle (zero false paralysis)
  *   - Real E285 c05..c06 & E286 c07 wall-corner/nadir traps handled by `mouse_maze_escape` (independent 24s budget)
  *   - Real E286 c08 phantom lockpick nadir abort + 0 accidental `on_foot` Pause/Photo Mode opens
+ *   - Gate 11 (FSM v225): E241 multi-story indoor parking garage pillar/dead-end escape (in-vehicle MPC + on-foot walkedFlat==48)
+ *   - Gate 12 (FSM v225): Smooth-driving curvature slew-rate (max |Δlx| <= 0.145/tick) + zero-wobble + speed-adaptive clear-arc R2 + zero-crash MPC
  *
  * Usage:
  *   node config/fsm/crash_regression_gate.mjs
@@ -53,6 +55,7 @@ function createSandbox() {
     Object,
     JSON,
     Uint8Array,
+    Int8Array,
     Int32Array,
     Float32Array,
     isFinite,
@@ -672,7 +675,409 @@ function runFixture10SeatedProbeCbf() {
 }
 
 // ============================================================================
-// Execute All 10 Permanent Real-PS5 Crash & Trap Regression Gates
+// Gate 11 (FSM v225): E241 Multi-Story Indoor Parking Garage Pillar/Dead-End
+// Escape (In-Vehicle Unified Lattice MPC + On-Foot BEV V3.7 walkedFlat == 48)
+// ============================================================================
+// Exact BEV V3.6/V3.7 3-band piecewise metric encoder (112x64: fwd [-12,+32m], lat [-12,+12m])
+function buildSyntheticBev112Base64(paintFn) {
+  const w = 64, h = 112;
+  const buf = new Uint8Array(w * h);
+  buf.fill(32); // walkable/drivable flat ground
+  function setMetric(lat, fwd, code) {
+    if (fwd > 32.0 || fwd < -12.0 || lat < -12.0 || lat > 12.0) return;
+    const r = fwd >= 8.0 ? Math.min(47, Math.max(0, ((32.0 - fwd) * 2.0) | 0))
+      : (fwd >= -4.0 ? 48 + Math.min(47, Math.max(0, ((8.0 - fwd) * 4.0) | 0))
+      : 96 + Math.min(15, Math.max(0, ((-4.0 - fwd) * 2.0) | 0)));
+    const c = lat < -6.0 ? Math.min(7, Math.max(0, ((lat + 12.0) * 1.3333333) | 0))
+      : (lat <= 6.0 ? 8 + Math.min(47, Math.max(0, ((lat + 6.0) * 4.0) | 0))
+      : 56 + Math.min(7, Math.max(0, ((lat - 6.0) * 1.3333333) | 0)));
+    buf[r * w + c] = code;
+  }
+  if (typeof paintFn === "function") {
+    paintFn(setMetric, (lat0, lat1, fwd0, fwd1, code) => {
+      for (let f = fwd0; f <= fwd1; f += 0.20) {
+        for (let l = lat0; l <= lat1; l += 0.20) {
+          setMetric(l, f, code);
+        }
+      }
+    });
+  }
+  return Buffer.from(buf).toString("base64");
+}
+
+function runFixture11IndoorGarageEscape() {
+  const { sandbox, skills, ctx } = createSandbox();
+  const stats = {
+    vehGarageTicks: 0,
+    vehRevTicks: 0,
+    vehMaxGarageR2: 0.0,
+    vehMaxRevL2: 0.0,
+    vehAisleMeanLx: 0.0,
+    vehBlk225: 0,
+    onFootTrigSec: null,
+    onFootTrigReason: "",
+    onFootGarageExitTicks: 0,
+    onFootMeanSteerRight: 0.0,
+    onFootEscaped: false,
+    onFootPrematureCeilingExit: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // --- Part 11A: In-Vehicle Multi-Story Garage (dead-end bay reverse + walkedFlat==48 anti-loop aisle!) ---
+  const deadEndBayB64 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-7.5, 7.5, 2.55, 3.6, 120);   // concrete dead-end parking bay wall 0.17m in front of bumper (+2.38m)
+    fillRect(-7.5, -2.6, -2.0, 4.5, 120);  // left bay pillar/wall
+    fillRect(2.6, 7.5, -2.0, 4.5, 120);    // right bay pillar/wall
+    // rear behind (-1.5..-7.5m) stays open flat (32) for clean reverse!
+  });
+  const pillarAisleB64 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-1.1, 1.1, 6.8, 8.0, 120);    // center concrete support pillar ahead in garage deck
+    fillRect(-11.5, -7.2, -4.0, 24.0, 120); // far left concrete garage wall
+    fillRect(7.2, 11.5, -4.0, 24.0, 120);   // far right concrete garage wall
+    // Left aisle (-6.8..-1.2m) is already driven (`walkedFlat == 48`)!
+    fillRect(-6.8, -1.2, 1.0, 18.0, 48);
+    // Right aisle (+1.2..+6.8m) is fresh unwalked floor (32) leading to bright daylight ramp!
+  });
+
+  const genVeh = skills.get("opt_a_toggle_shield")(ctx, {
+    durationSec: 20.0,
+    forceCorridorSF: false,
+    preserveHighCenteredState: false,
+  });
+
+  let aisleLxSum = 0.0, aisleLxN = 0;
+  for (let i = 0; i < 85; i++) {
+    const inDeadEnd = i < 35;
+    const obs = {
+      dt: 0.05,
+      s1: "in_vehicle",
+      isIndoors: true,
+      s1ActiveStates: ["in_vehicle", "is_indoors"],
+      engineRunning: true,
+      egoSpeed: inDeadEnd ? 0.01 : 0.12,
+      speedMps: inDeadEnd ? 0.2 : 3.2,
+      motion: inDeadEnd ? 0.4 : 3.5,
+      minimapDiff: inDeadEnd ? 0.3 : 3.2,
+      flowMagMean: inDeadEnd ? 0.002 : 0.025,
+      rawFrameDiff: inDeadEnd ? 0.4 : 4.0,
+      roadFrac: 0.04,
+      skyFrac: 0.02,
+      waterFrac: 0.0,
+      upperHoodLCR: inDeadEnd ? [0.22, 0.18, 0.22] : [0.75, 0.72, 0.80],
+      corridorBright9: inDeadEnd
+        ? [0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10]
+        : [0.12, 0.12, 0.14, 0.18, 0.20, 0.28, 0.65, 0.78, 0.85],
+      corridorRoad9: [0.05, 0.05, 0.05, 0.06, 0.06, 0.08, 0.12, 0.16, 0.20],
+      minimapGeo: { roadAhead: 0.0, landConf: 0.9, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.38 },
+      mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+      actConf: 0.85,
+      oodConf: 0.85,
+      bev: {
+        bev3dVoxelActive: true,
+        bevSubVersion: "3.7-persistent-64m",
+        grid112x64Base64: inDeadEnd ? deadEndBayB64 : pillarAisleB64,
+        overheadCells: 280,
+        staticCells: 340,
+        dynCells: 0,
+        waterCells: 0,
+        leftClearM: inDeadEnd ? 1.8 : 4.5,
+        rightClearM: inDeadEnd ? 1.8 : 4.8,
+        bestFwdClearM: inDeadEnd ? 1.8 : 16.0,
+        cmdArcClearM: inDeadEnd ? 1.8 : 4.2,
+        cmdArcBlocked: inDeadEnd,
+        frontStaticMax: inDeadEnd ? 0.92 : 0.35,
+        revArcClearM: [6.0, 7.0, 6.0],
+        bestRevClearM: 7.0,
+        wallPinZeroMotion: inDeadEnd && i >= 12,
+      },
+    };
+    ctx.obs = obs;
+    const step = genVeh.next();
+    if (step.done) break;
+    const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
+    const tg = String(act.tag || "");
+    const r2 = Number(act.r2 || 0);
+    const l2 = Number(act.l2 || 0);
+    if (tg.indexOf("mpc_garage_") >= 0) {
+      stats.vehGarageTicks++;
+      if (r2 > stats.vehMaxGarageR2) stats.vehMaxGarageR2 = r2;
+    }
+    if (tg.indexOf("mpc_garage_rev_escape") >= 0 || tg.indexOf("mpc_gentle_reverse") >= 0 || tg.indexOf("ego_stuck_rev") >= 0) {
+      stats.vehRevTicks++;
+      if (l2 > stats.vehMaxRevL2) stats.vehMaxRevL2 = l2;
+    }
+    if (inDeadEnd && r2 > 0.01) {
+      stats.vehBlk225++;
+    }
+    if (!inDeadEnd && i >= 45) {
+      if (r2 > stats.vehMaxGarageR2) stats.vehMaxGarageR2 = r2;
+      aisleLxSum += Number(act.lx || 0);
+      aisleLxN++;
+    }
+  }
+  stats.vehAisleMeanLx = aisleLxN > 0 ? Number((aisleLxSum / aisleLxN).toFixed(3)) : 0.0;
+
+  // --- Part 11B: On-Foot Multi-Story Parking Garage Trap Trigger + WalkedFlat==48 Walk-Out ---
+  const MZ = sandbox.__FSM_MOUSE_MAZE__;
+  const tr = MZ.createTrapTracker();
+  for (let i = 0; i < 120; i++) {
+    const obsTr = {
+      dt: 0.05,
+      s1: "on_foot",
+      isIndoors: true,
+      s1ActiveStates: ["on_foot", "is_indoors"],
+      egoSpeed: 0.02,
+      flowMagMean: 0.006,
+      roadFrac: 0.03,
+      skyFrac: 0.01,
+      waterFrac: 0.0,
+      minimapGeo: { roadAhead: 0.0, landConf: 0.9, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+      bev: {
+        overheadCells: 260,
+        staticCells: 260,
+        leftClearM: 3.0,
+        rightClearM: 3.5,
+        bestFwdClearM: 6.0,
+        frontStaticMax: 0.30,
+        pitchDeg: -4.0,
+      },
+    };
+    const resTr = MZ.updateTrapTracker(tr, obsTr, 0.05, { ly: -0.9, rx: 0 });
+    if (resTr.trigger) {
+      stats.onFootTrigSec = Number(((i + 1) * 0.05).toFixed(2));
+      stats.onFootTrigReason = resTr.reason;
+      break;
+    }
+  }
+
+  const onFootGarageB64 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-7.5, -6.0, 0.0, 18.0, 120); // left garage wall
+    fillRect(6.0, 7.5, 0.0, 18.0, 120);   // right garage wall
+    fillRect(-5.6, -0.5, 1.0, 14.0, 48);  // left side already walked (`walkedFlat == 48`)!
+    // Right corridor (+0.5..+5.6m) is fresh unwalked floor (32) toward bright ramp!
+  });
+  sandbox.resetStaticGuards();
+  const genFoot = skills.get("mouse_maze_escape")(ctx, { maxDurationSec: 20.0, exitDispM: 10.0, openHoldSec: 1.0 });
+  let footSteerSum = 0.0, footSteerN = 0;
+  let footDist = 0.0;
+  for (let i = 0; i < 320; i++) {
+    const stillInside = i < 140; // first 7.0s under concrete ceiling (>10m displacement reached inside -> MUST NOT exit early!)
+    const obsF = {
+      dt: 0.05,
+      s1: "on_foot",
+      isIndoors: stillInside,
+      s1ActiveStates: stillInside ? ["on_foot", "is_indoors"] : ["on_foot"],
+      egoSpeed: 0.18,
+      flowMagMean: 0.030,
+      roadFrac: stillInside ? 0.03 : 0.35,
+      skyFrac: stillInside ? 0.01 : 0.30,
+      waterFrac: 0.0,
+      corridorBright9: stillInside
+        ? [0.10, 0.12, 0.14, 0.18, 0.22, 0.35, 0.70, 0.82, 0.90]
+        : [0.75, 0.78, 0.80, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+      corridorRoad9: stillInside
+        ? [0.02, 0.02, 0.03, 0.05, 0.08, 0.15, 0.35, 0.45, 0.50]
+        : [0.40, 0.45, 0.50, 0.60, 0.65, 0.60, 0.50, 0.45, 0.40],
+      minimapGeo: { roadAhead: stillInside ? 0.0 : 0.85, landConf: 0.95, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+      bev: {
+        bev3dVoxelActive: true,
+        bevSubVersion: "3.7-persistent-64m",
+        grid112x64Base64: stillInside ? onFootGarageB64 : null,
+        overheadCells: stillInside ? 260 : 0,
+        staticCells: stillInside ? 260 : 20,
+        leftClearM: stillInside ? 5.5 : 12.0,
+        rightClearM: stillInside ? 5.5 : 12.0,
+        bestFwdClearM: stillInside ? 11.0 : 18.0,
+        fwdArcClearM: stillInside ? [10.0, 10.5, 11.0, 11.0, 11.0, 10.5, 10.0] : [14, 16, 18, 18, 18, 16, 14],
+        cmdArcClearM: stillInside ? 11.0 : 18.0,
+        cmdArcBlocked: false,
+        frontStaticMax: 0.10,
+        pitchDeg: -2.0,
+      },
+    };
+    ctx.obs = obsF;
+    const step = genFoot.next();
+    if (step.done) {
+      if (stillInside && step.value && step.value.escaped) stats.onFootPrematureCeilingExit = true;
+      stats.onFootEscaped = Boolean(step.value && step.value.escaped);
+      break;
+    }
+    const act = checkActionInvariants(sandbox, ctx, obsF, step.value, stats);
+    const tg = String(act.tag || "");
+    if (tg === "pos:mouse_maze_garage_exit") {
+      stats.onFootGarageExitTicks++;
+      footSteerSum += Number(act.lx || 0);
+      footSteerN++;
+    }
+    footDist += Math.abs(Number(act.ly || 0)) * 2.5 * 0.05;
+  }
+  stats.onFootMeanSteerRight = footSteerN > 0 ? Number((footSteerSum / footSteerN).toFixed(3)) : 0.0;
+  return stats;
+}
+
+// ============================================================================
+// Gate 12 (FSM v225): Smooth-Driving Curvature Slew-Rate (<= 0.145/tick),
+// Zero-Wobble, Speed-Adaptive Clear-Arc Throttle & Zero-Crash Emergency MPC
+// ============================================================================
+function runFixture12SmoothLatticeMpc() {
+  const { sandbox, skills, ctx } = createSandbox();
+  const stats = {
+    cruiseFrames: 0,
+    maxCruiseDeltaLx: 0.0,
+    cruiseSignFlips: 0,
+    openMeanR2: 0.0,
+    openMaxR2: 0.0,
+    modMaxR2: 0.0,
+    tightMaxR2: 0.0,
+    emergBrakes: 0,
+    emergBlk225: 0,
+    sunlitGarageFalseTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Wide open curving boulevard (lat edges at ±11.2m so smooth S-curve arcs stay clear while sweeping right/left!)
+  const openRoadB64 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-11.9, -11.0, -8.0, 30.0, 120); // far left curb
+    fillRect(11.0, 11.9, -8.0, 30.0, 120);   // far right curb
+  });
+  const modCorridorB64 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-11.5, -4.5, -8.0, 30.0, 120);
+    fillRect(4.5, 11.5, -8.0, 30.0, 120);
+    fillRect(-4.5, 4.5, 13.0, 14.5, 120);   // solid wall across 13m ahead (~10m bumper clearance)
+  });
+  const tightCorridorB64 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-11.5, -3.5, -8.0, 30.0, 120);
+    fillRect(3.5, 11.5, -8.0, 30.0, 120);
+    fillRect(-3.5, 3.5, 7.2, 8.5, 120);     // solid barrier across 7.2m ahead (~4.5m bumper clearance)
+  });
+  const emergWallB64 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-11.5, 11.5, 3.8, 5.2, 120);   // sudden pop-in wall 1.1m from front bumper!
+  });
+
+  const gen = skills.get("opt_a_toggle_shield")(ctx, {
+    durationSec: 25.0,
+    forceCorridorSF: false,
+    preserveHighCenteredState: false,
+  });
+
+  let prevCruiseLx = null;
+  let prevNonZeroSign = 0;
+  let openR2Sum = 0.0, openR2N = 0;
+
+  // Phase 1 (0..59): Smooth open-road S-curve cruise (20m clear) with micro-noise on nav steer -> max |Δlx| <= 0.145, 0 chatter!
+  // Phase 2 (60..84): Moderate 10m corridor -> R2 smoothly adapts down <= 0.45
+  // Phase 3 (85..104): Tight 4.6m corridor -> R2 stays gentle <= 0.26
+  // Phase 4 (105..119): Sudden 1.9m wall pop-in -> instant emergency brake, 0 wall leaks!
+  // Phase 5 (120..149): Sunlit outdoor tree-lined boulevard (ov=180, st=220, roadFrac=0.28, roadAhead=0.90) -> 0 false garage ticks!
+  for (let i = 0; i < 150; i++) {
+    let phase = "open";
+    let b64 = openRoadB64;
+    let speedMps = 5.5;
+    let egoSpeed = 0.20;
+    let navSteer = Math.sin(i * 0.10) * 0.48 + ((i % 2 === 0 ? 1 : -1) * 0.04);
+    let ov = 0, stC = 60, rf = 0.32, ra = 0.90, skyF = 0.35, bfc = 20.0, cC = 20.0, blk = false;
+
+    if (i >= 60 && i < 85) {
+      phase = "mod"; b64 = modCorridorB64; speedMps = 5.5; egoSpeed = 0.20; navSteer = 0.0; bfc = 10.0; cC = 10.0;
+    } else if (i >= 85 && i < 105) {
+      phase = "tight"; b64 = tightCorridorB64; speedMps = 2.5; egoSpeed = 0.09; navSteer = 0.0; bfc = 4.6; cC = 4.6;
+    } else if (i >= 105 && i < 120) {
+      phase = "emerg"; b64 = emergWallB64; speedMps = 6.5; egoSpeed = 0.23; navSteer = 0.0; bfc = 1.9; cC = 1.9; blk = true;
+    } else if (i >= 120) {
+      phase = "sunlit"; b64 = openRoadB64; speedMps = 7.5; egoSpeed = 0.27; navSteer = 0.0; ov = 180; stC = 220; rf = 0.28; ra = 0.90; skyF = 0.25; bfc = 20.0; cC = 20.0;
+    }
+
+    const obs = {
+      dt: 0.05,
+      s1: "in_vehicle",
+      engineRunning: true,
+      egoSpeed: egoSpeed,
+      speedMps: speedMps,
+      motion: 5.0,
+      minimapDiff: 5.5,
+      flowMagMean: 0.035,
+      rawFrameDiff: 5.5,
+      roadFrac: rf,
+      skyFrac: skyF,
+      waterFrac: 0.0,
+      minimapGpsConf: 0.90,
+      minimapNavSteer: navSteer,
+      minimapNearSteer: navSteer,
+      upperHoodLCR: phase === "emerg" ? [0.18, 0.15, 0.18] : [0.85, 0.85, 0.85],
+      corridorRoad9: [0.25, 0.35, 0.55, 0.80, 0.85, 0.80, 0.55, 0.35, 0.25],
+      minimapGeo: { roadAhead: ra, landConf: 0.95, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.35 },
+      mlAct: { lx: 0.0, r2: 0.60, l2: 0.0, buttons: [] },
+      actConf: 0.85,
+      oodConf: 0.85,
+      bev: {
+        bev3dVoxelActive: true,
+        bevSubVersion: "3.7-persistent-64m",
+        grid112x64Base64: b64,
+        overheadCells: ov,
+        staticCells: stC,
+        dynCells: 0,
+        waterCells: 0,
+        leftClearM: phase === "emerg" ? 1.8 : 5.0,
+        rightClearM: phase === "emerg" ? 1.8 : 5.0,
+        bestFwdClearM: bfc,
+        cmdArcClearM: cC,
+        cmdArcBlocked: blk,
+        frontStaticMax: phase === "emerg" ? 0.95 : 0.10,
+      },
+    };
+    ctx.obs = obs;
+    const step = gen.next();
+    if (step.done) break;
+    const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
+    const tg = String(act.tag || "");
+    const lx = Number(act.lx || 0);
+    const r2 = Number(act.r2 || 0);
+    const l2 = Number(act.l2 || 0);
+
+    if (phase === "open") {
+      stats.cruiseFrames++;
+      if (prevCruiseLx !== null) {
+        const dLx = Math.abs(lx - prevCruiseLx);
+        if (dLx > stats.maxCruiseDeltaLx) stats.maxCruiseDeltaLx = dLx;
+      }
+      prevCruiseLx = lx;
+      const sgn = lx >= 0.08 ? 1 : (lx <= -0.08 ? -1 : 0);
+      if (sgn !== 0) {
+        if (prevNonZeroSign !== 0 && sgn !== prevNonZeroSign) stats.cruiseSignFlips++;
+        prevNonZeroSign = sgn;
+      }
+      if (i >= 10) {
+        openR2Sum += r2;
+        openR2N++;
+        if (r2 > stats.openMaxR2) stats.openMaxR2 = r2;
+      }
+    } else if (phase === "mod" && i >= 65) {
+      if (r2 > stats.modMaxR2) stats.modMaxR2 = r2;
+    } else if (phase === "tight" && i >= 90) {
+      if (r2 > stats.tightMaxR2) stats.tightMaxR2 = r2;
+    } else if (phase === "emerg") {
+      if (r2 > 0.01) stats.emergBlk225++;
+      if (l2 >= 0.40) stats.emergBrakes++;
+    } else if (phase === "sunlit") {
+      if (tg.indexOf("mpc_garage_") >= 0) stats.sunlitGarageFalseTicks++;
+    }
+  }
+  stats.openMeanR2 = openR2N > 0 ? Number((openR2Sum / openR2N).toFixed(3)) : 0.0;
+  stats.maxCruiseDeltaLx = Number(stats.maxCruiseDeltaLx.toFixed(4));
+  stats.openMaxR2 = Number(stats.openMaxR2.toFixed(3));
+  stats.modMaxR2 = Number(stats.modMaxR2.toFixed(3));
+  stats.tightMaxR2 = Number(stats.tightMaxR2.toFixed(3));
+  return stats;
+}
+
+// ============================================================================
+// Execute All 12 Permanent Real-PS5 Crash, Garage & Smooth-MPC Regression Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -854,6 +1259,49 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 11: FSM v225 E241 Multi-Story Indoor Parking Garage Pillar/Dead-End Escape (In-Vehicle MPC + On-Foot walkedFlat==48)
+{
+  const m = runFixture11IndoorGarageEscape();
+  evaluateGate("11", "E241 multi-story garage escape (veh+onfoot V3.7)", m, [
+    ["vehGarageTicks >= 20", m.vehGarageTicks >= 20, `got ${m.vehGarageTicks}`],
+    ["vehRevTicks >= 5", m.vehRevTicks >= 5, `got ${m.vehRevTicks}`],
+    ["vehMaxGarageR2 <= 0.285", m.vehMaxGarageR2 <= 0.285, `got ${m.vehMaxGarageR2.toFixed(3)}`],
+    ["vehMaxRevL2 <= 0.44", m.vehMaxRevL2 <= 0.44, `got ${m.vehMaxRevL2.toFixed(2)}`],
+    ["vehBlk225 == 0", m.vehBlk225 === 0, `got ${m.vehBlk225}`],
+    ["vehAisleSteerRight > 0.05 (avoids walkedFlat=48)", m.vehAisleMeanLx > 0.05, `got ${m.vehAisleMeanLx}`],
+    ["onFootTrig == indoor_parking_garage_escape", m.onFootTrigReason === "indoor_parking_garage_escape", `got ${m.onFootTrigReason}@${m.onFootTrigSec}s`],
+    ["onFootGarageExitTicks >= 40", m.onFootGarageExitTicks >= 40, `got ${m.onFootGarageExitTicks}`],
+    ["onFootSteerRight > 0.05 (avoids walkedFlat=48)", m.onFootMeanSteerRight > 0.05, `got ${m.onFootMeanSteerRight}`],
+    ["onFootPrematureCeilingExit == false", m.onFootPrematureCeilingExit === false, `got ${m.onFootPrematureCeilingExit}`],
+    ["onFootEscaped == true", m.onFootEscaped === true, `got ${m.onFootEscaped}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 12: FSM v225 Smooth-Driving Curvature Slew-Rate (<=0.145/tick) + Zero-Wobble + Clear-Arc R2 + Zero-Crash MPC
+{
+  const m = runFixture12SmoothLatticeMpc();
+  evaluateGate("12", "v225 smooth MPC slew<=0.145 + clear-arc R2 + AEB", m, [
+    ["cruiseFrames >= 50", m.cruiseFrames >= 50, `got ${m.cruiseFrames}`],
+    ["maxCruiseDeltaLx >= 0.02 (active curving)", m.maxCruiseDeltaLx >= 0.02, `got ${m.maxCruiseDeltaLx}`],
+    ["maxCruiseDeltaLx <= 0.145", m.maxCruiseDeltaLx <= 0.145, `got ${m.maxCruiseDeltaLx}`],
+    ["cruiseSignFlips <= 4 (0 wobble)", m.cruiseSignFlips <= 4, `got ${m.cruiseSignFlips}`],
+    ["openMeanR2 >= 0.40", m.openMeanR2 >= 0.40, `got ${m.openMeanR2}`],
+    ["openMaxR2 >= 0.55", m.openMaxR2 >= 0.55, `got ${m.openMaxR2}`],
+    ["openMaxR2 <= 0.825", m.openMaxR2 <= 0.825, `got ${m.openMaxR2}`],
+    ["modMaxR2 <= 0.45", m.modMaxR2 <= 0.45, `got ${m.modMaxR2}`],
+    ["tightMaxR2 <= 0.255", m.tightMaxR2 <= 0.255, `got ${m.tightMaxR2}`],
+    ["emergBrakes >= 1", m.emergBrakes >= 1, `got ${m.emergBrakes}`],
+    ["emergBlk225 == 0", m.emergBlk225 === 0, `got ${m.emergBlk225}`],
+    ["sunlitGarageFalseTicks == 0", m.sunlitGarageFalseTicks === 0, `got ${m.sunlitGarageFalseTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -879,6 +1327,10 @@ for (const r of results) {
     detail = `lpAbort=${m.lockpickAbortReason} relevel=${m.lockpickRelevelTicks} pauseOpen=${m.pauseOpenTicks} opt=${m.optionsPressTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "10") {
     detail = `f=${m.frames} cbfCuts=${m.cbfCuts} blk55=${m.blk55} blk225=${m.blk225} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "11") {
+    detail = `vehGar=${m.vehGarageTicks}(r2<=${m.vehMaxGarageR2.toFixed(2)},rev=${m.vehRevTicks},lx=${m.vehAisleMeanLx}) foot=${m.onFootGarageExitTicks}(trig=${m.onFootTrigSec}s,lx=${m.onFootMeanSteerRight},esc=${m.onFootEscaped}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "12") {
+    detail = `dLxMax=${m.maxCruiseDeltaLx} flips=${m.cruiseSignFlips} R2[open=${m.openMeanR2},mod<=${m.modMaxR2},tight<=${m.tightMaxR2}] aeb=${m.emergBrakes}(blk=${m.emergBlk225}) fpGar=${m.sunlitGarageFalseTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

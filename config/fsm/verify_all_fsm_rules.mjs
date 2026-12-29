@@ -84,6 +84,7 @@ const SKILL_FILES = [
   "skill_survival_sf.js",
   "steal_car.js",
   "opt_a_driving_shield.js",
+  "unified_lattice_mpc.js",
   "opt_a_toggle_shield.js",
   "steal_and_sell_car.js",
   "active_spatial_explore.js",
@@ -103,6 +104,10 @@ function createHost({ matcher = () => 0, extraScripts = [] } = {}) {
     Object,
     Array,
     Error,
+    Uint8Array,
+    Int8Array,
+    Int32Array,
+    Float32Array,
     __nativeMatch: matcher,
   };
   sandbox.globalThis = sandbox;
@@ -31831,6 +31836,136 @@ test("Pit Stop 273 (FSM v224 #2169 E286 Pit Stop #286 — Independent 24s Mouse-
     }
     assert.equal(probeLeak, 0, `seated_vehicle_probe_fwd facing 0.0m BEV wall MUST emit 0 r2>0.01 leaks, got ${probeLeak}`);
     assert.ok(sawCbfProbeCut >= 5, `expected >=5 bev_cbf_* ticks in seated_vehicle_probe_fwd, got ${sawCbfProbeCut}`);
+  }
+});
+
+test("FSM v225: Unified Lattice MPC live driving, indoor garage escape, V3.7 walkedFlat==48 anti-backtrack & waist-height fence vault", () => {
+  function makeBev112B64(paintFn) {
+    const w = 64, h = 112;
+    const buf = new Uint8Array(w * h);
+    buf.fill(32);
+    function setM(lat, fwd, code) {
+      if (fwd > 32.0 || fwd < -12.0 || lat < -12.0 || lat > 12.0) return;
+      const r = fwd >= 8.0 ? Math.min(47, Math.max(0, ((32.0 - fwd) * 2.0) | 0))
+        : (fwd >= -4.0 ? 48 + Math.min(47, Math.max(0, ((8.0 - fwd) * 4.0) | 0))
+        : 96 + Math.min(15, Math.max(0, ((-4.0 - fwd) * 2.0) | 0)));
+      const c = lat < -6.0 ? Math.min(7, Math.max(0, ((lat + 12.0) * 1.3333333) | 0))
+        : (lat <= 6.0 ? 8 + Math.min(47, Math.max(0, ((lat + 6.0) * 4.0) | 0))
+        : 56 + Math.min(7, Math.max(0, ((lat - 6.0) * 1.3333333) | 0)));
+      buf[r * w + c] = code;
+    }
+    if (typeof paintFn === "function") {
+      paintFn((lat0, lat1, fwd0, fwd1, code) => {
+        for (let f = fwd0; f <= fwd1; f += 0.20) {
+          for (let l = lat0; l <= lat1; l += 0.20) {
+            setM(l, f, code);
+          }
+        }
+      });
+    }
+    return Buffer.from(buf).toString("base64");
+  }
+
+  // (a) opt_a_toggle_shield wires unified_lattice_mpc when 112x64 grid is present: max |Δlx| <= 0.145/tick & clear-arc R2
+  {
+    const h = createHost();
+    const openB64 = makeBev112B64((fill) => {
+      fill(-11.5, -5.8, -8.0, 30.0, 120);
+      fill(5.8, 11.5, -8.0, 30.0, 120);
+    });
+    const tightB64 = makeBev112B64((fill) => {
+      fill(-11.5, -3.5, -8.0, 30.0, 120);
+      fill(3.5, 11.5, -8.0, 30.0, 120);
+      fill(-3.5, 3.5, 7.2, 8.5, 120);
+    });
+    h.start("opt_a_toggle_shield", { durationSec: 12.0, forceCorridorSF: false });
+    let prevLx = null, maxDeltaLx = 0, mpcTicks = 0, tightMaxR2 = 0;
+    for (let i = 0; i < 45; i++) {
+      const tight = i >= 25;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: tight ? 0.08 : 0.25, speedMps: tight ? 2.2 : 7.0,
+        motion: 4.5, minimapDiff: 5.0, flowMagMean: 0.03, rawFrameDiff: 5.0, roadFrac: 0.30, skyFrac: 0.30,
+        minimapGpsConf: 0.90, minimapNavSteer: tight ? 0.0 : (i < 12 ? 0.35 : -0.35),
+        minimapNearSteer: tight ? 0.0 : (i < 12 ? 0.35 : -0.35),
+        minimapGeo: { roadAhead: 0.90, landConf: 0.95, waterAhead: 0, waterLeft: 0, waterRight: 0 },
+        upperHoodLCR: [0.85, 0.85, 0.85], mlAct: { lx: 0, r2: 0.65, l2: 0, buttons: [] },
+        bev: { bev3dVoxelActive: true, grid112x64Base64: tight ? tightB64 : openB64, overheadCells: 0, staticCells: 80, leftClearM: 5.0, rightClearM: 5.0, bestFwdClearM: tight ? 4.5 : 20.0, cmdArcClearM: tight ? 4.5 : 20.0, frontStaticMax: 0.1 },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+      if (String(r.action.tag || "").indexOf("mpc_") >= 0) mpcTicks++;
+      if (!tight) {
+        if (prevLx !== null) maxDeltaLx = Math.max(maxDeltaLx, Math.abs(r.action.lx - prevLx));
+        prevLx = r.action.lx;
+      } else if (i >= 30) {
+        tightMaxR2 = Math.max(tightMaxR2, r.action.r2);
+      }
+    }
+    assert.ok(mpcTicks >= 30, `expected >=30 mpc_* ticks in opt_a_toggle_shield, got ${mpcTicks}`);
+    assert.ok(maxDeltaLx <= 0.145, `normal cruise max |Δlx| must be <= 0.145, got ${maxDeltaLx}`);
+    assert.ok(tightMaxR2 <= 0.255, `tight <6m corridor R2 must stay <= 0.255, got ${tightMaxR2}`);
+  }
+
+  // (b) Indoor multi-story garage zero-FP check (sunlit tree-lined boulevard NEVER triggers garage mode; real indoor garage DOES!)
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const stSun = MPC.createMpcState();
+    for (let i = 0; i < 40; i++) {
+      const det = MPC.detectIndoorGarageMode(
+        { dt: 0.05, egoSpeed: 0.20, roadFrac: 0.26, minimapGeo: { roadAhead: 0.85 } },
+        { overheadCells: 210, staticCells: 350, leftClearM: 4.5, rightClearM: 4.5, bestFwdClearM: 6.5 },
+        null, stSun, 0.05
+      );
+      assert.equal(det, false, "sunlit outdoor boulevard with overhead trees MUST NOT trigger indoor garage mode!");
+    }
+    const stGar = MPC.createMpcState();
+    let garLatched = false;
+    for (let i = 0; i < 25; i++) {
+      garLatched = MPC.detectIndoorGarageMode(
+        { dt: 0.05, isIndoors: true, egoSpeed: 0.10, roadFrac: 0.03, skyFrac: 0.01, minimapGeo: { roadAhead: 0.0 } },
+        { overheadCells: 260, staticCells: 320, leftClearM: 3.0, rightClearM: 3.0, bestFwdClearM: 6.0 },
+        null, stGar, 0.05
+      );
+    }
+    assert.equal(garLatched, true, "sustained indoor concrete garage MUST latch indoorGarageActive=true");
+  }
+
+  // (c) mouse_maze_escape: BEV V3.7 walkedFlat==48 anti-backtrack + clean waist-height fence vault (`qte_mash_square`, 0 K6 masks!)
+  {
+    const h = createHost();
+    const MZ = h.sandbox.__FSM_MOUSE_MAZE__;
+    const grid = MZ.createBreadcrumbGrid(32, 1.0);
+    const walkedLeftB64 = makeBev112B64((fill) => {
+      fill(-6.0, 0.4, 1.0, 12.0, 48); // left + straight corridor already walked; right corridor (+0.5..+6.0m) unwalked!
+    });
+    const dec = MZ.chooseMazeArc(
+      { grid112x64Base64: walkedLeftB64, leftClearM: 8.0, rightClearM: 8.0, bestFwdClearM: 12.0, fwdArcClearM: [10, 10, 10, 10, 10, 10, 10] },
+      grid, null, { indoorGarage: false }
+    );
+    assert.equal(dec.mode, "follow");
+    assert.ok(dec.steer > 0, `expected mouse_maze_escape to steer RIGHT away from walkedFlat==48 on left, got steer=${dec.steer}`);
+
+    // Waist-height thin fence (<1.2m solid wall with clear space 2..5.5m beyond) -> single clean square vault, 0 K6 masks!
+    const thinFenceB64 = makeBev112B64((fill) => {
+      fill(-5.0, 5.0, 0.75, 1.15, 120); // thin waist-height fence at 0.75..1.15m, open flat (32) beyond 1.8..5.5m!
+    });
+    h.start("mouse_maze_escape", { maxDurationSec: 6.0 });
+    let sawVault = 0;
+    for (let i = 0; i < 55; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", egoSpeed: 0.0, flowMagMean: 0.001, roadFrac: 0.10, waterFrac: 0.0,
+        bev: { grid112x64Base64: thinFenceB64, overheadCells: 0, staticCells: 80, leftClearM: 1.8, rightClearM: 1.8, bestFwdClearM: 2.8, fwdArcClearM: [1.8, 1.4, 1.0, 0.8, 1.0, 1.4, 1.8], cmdArcClearM: 0.8, frontStaticMax: 0.75, wallPinZeroMotion: true, pitchDeg: -3.0 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "mouse_maze_vault MUST incur 0 K6 mask violations!");
+      if (r.action.tag === "pos:mouse_maze_vault") {
+        assert.equal(r.action.stage, "qte_mash_square");
+        assert.deepEqual(Array.from(r.action.buttons), ["square"]);
+        sawVault++;
+      }
+    }
+    assert.ok(sawVault >= 1, `expected >=1 clean waist-height fence vault tick, got ${sawVault}`);
   }
 });
 

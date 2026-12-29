@@ -44,6 +44,207 @@
   }
 
   /**
+   * FSM v225 (#2265): BEV V3.7 `112x64` grid extractor + `walkedFlat` (`enc == 48`) arc sampler
+   * + thin waist-height fence detector + zero-FP indoor multi-story parking garage detector!
+   */
+  const B64_LUT_MZ = new Int8Array(128).fill(-1);
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".split("").forEach((ch, idx) => {
+    B64_LUT_MZ[ch.charCodeAt(0)] = idx;
+  });
+
+  function decodeBase64U8Local(b64) {
+    if (typeof b64 !== "string" || !b64.length) return null;
+    let n = b64.length;
+    while (n > 0 && b64.charCodeAt(n - 1) === 61) n--;
+    const out = new Uint8Array((n * 3) >> 2);
+    let o = 0, buf = 0, bits = 0;
+    for (let i = 0; i < n; i++) {
+      const cc = b64.charCodeAt(i);
+      if (cc >= 128) continue;
+      const v = B64_LUT_MZ[cc];
+      if (v < 0) continue;
+      buf = (buf << 6) | v;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out[o++] = (buf >> bits) & 255;
+      }
+    }
+    return o === out.length ? out : out.subarray(0, o);
+  }
+
+  function extractBevGrid112(bev) {
+    const mpc = globalThis.__FSM_LATTICE_MPC__;
+    if (mpc && typeof mpc.extractGrid === "function") {
+      const g = mpc.extractGrid(bev);
+      if (g) return g;
+    }
+    if (!bev || typeof bev !== "object") return null;
+    if (bev.grid && bev.grid.length === 112 * 64) return { data: bev.grid, w: 64, h: 112 };
+    if (typeof bev.grid112x64Base64 === "string" && bev.grid112x64Base64.length > 0) {
+      const d = decodeBase64U8Local(bev.grid112x64Base64);
+      if (d && d.length === 112 * 64) return { data: d, w: 64, h: 112 };
+    }
+    if (typeof bev.grid96x64Base64 === "string" && bev.grid96x64Base64.length > 0) {
+      const d = decodeBase64U8Local(bev.grid96x64Base64);
+      if (d && d.length === 96 * 64) return { data: d, w: 64, h: 96 };
+    }
+    return null;
+  }
+
+  // Exact BEV V3.6/V3.7 piecewise metric lookup (delegating to unified_lattice_mpc when loaded)
+  function sampleGrid112Code(grid112, latM, fwdM) {
+    if (!grid112 || !grid112.data) return 0;
+    const mpc = globalThis.__FSM_LATTICE_MPC__;
+    if (mpc && typeof mpc.sampleGridCode === "function") {
+      return mpc.sampleGridCode(grid112, latM, fwdM);
+    }
+    const h = grid112.h, w = grid112.w;
+    let r;
+    if (h === 112) {
+      if (fwdM > 32.0 || fwdM < -12.0) return 0;
+      r = fwdM >= 8.0 ? Math.min(47, Math.max(0, ((32.0 - fwdM) * 2.0) | 0))
+        : (fwdM >= -4.0 ? 48 + Math.min(47, Math.max(0, ((8.0 - fwdM) * 4.0) | 0))
+        : 96 + Math.min(15, Math.max(0, ((-4.0 - fwdM) * 2.0) | 0)));
+    } else if (h === 96) {
+      if (fwdM > 32.0 || fwdM < -4.0) return 0;
+      r = fwdM >= 8.0 ? Math.min(47, Math.max(0, ((32.0 - fwdM) * 2.0) | 0))
+        : 48 + Math.min(47, Math.max(0, ((8.0 - fwdM) * 4.0) | 0));
+    } else {
+      return 0;
+    }
+    let c;
+    if (w === 64) {
+      if (latM < -12.0 || latM > 12.0) return 0;
+      c = latM < -6.0 ? Math.min(7, Math.max(0, ((latM + 12.0) * 1.3333333) | 0))
+        : (latM <= 6.0 ? 8 + Math.min(47, Math.max(0, ((latM + 6.0) * 4.0) | 0))
+        : 56 + Math.min(7, Math.max(0, ((latM - 6.0) * 1.3333333) | 0)));
+    } else {
+      return 0;
+    }
+    return grid112.data[r * w + c];
+  }
+
+  function isSolidGrid112Code(c) {
+    return (c >= 80 && c <= 140) || (c >= 141 && c <= 200) || c >= 220;
+  }
+
+  function raycastGrid112ArcClearM(grid112, angleRad, maxDistM) {
+    if (!grid112) return 0.0;
+    const lim = clamp(readFinite(maxDistM, 16.0), 1.0, 28.0);
+    const sinA = Math.sin(angleRad), cosA = Math.cos(angleRad);
+    for (let d = 0.5; d <= lim; d += 0.35) {
+      const lat = sinA * d;
+      const fwd = cosA * d;
+      if (Math.abs(lat) > 11.5 || fwd > 31.5) return d;
+      const c0 = sampleGrid112Code(grid112, lat, fwd);
+      const cL = sampleGrid112Code(grid112, lat - 0.35, fwd);
+      const cR = sampleGrid112Code(grid112, lat + 0.35, fwd);
+      if (isSolidGrid112Code(c0) || isSolidGrid112Code(cL) || isSolidGrid112Code(cR)) {
+        return Math.max(0.0, d - 0.35);
+      }
+    }
+    return lim;
+  }
+
+  function sampleWalkedFlatArcFrac(grid112, angleRad, maxDistM) {
+    const mpc = globalThis.__FSM_LATTICE_MPC__;
+    if (mpc && typeof mpc.sampleWalkedFlatArcFrac === "function") {
+      return mpc.sampleWalkedFlatArcFrac(grid112, angleRad, maxDistM);
+    }
+    if (!grid112) return 0.0;
+    const sinA = Math.sin(angleRad), cosA = Math.cos(angleRad);
+    const dLim = clamp(readFinite(maxDistM, 8.0), 1.5, 16.0);
+    let hits = 0, total = 0;
+    for (let d = 1.0; d <= dLim; d += 0.5) {
+      const lat = sinA * d, fwd = cosA * d;
+      if (Math.abs(lat) > 11.5 || fwd < 0.25 || fwd > 31.5) break;
+      const c = sampleGrid112Code(grid112, lat, fwd);
+      total++;
+      if (c === 48) hits++;
+      if (isSolidGrid112Code(c)) break;
+    }
+    return total > 0 ? hits / total : 0.0;
+  }
+
+  function hasClearSpaceBeyondThinFence(grid112, bev) {
+    if (grid112) {
+      let sawNearSolid = false;
+      let beyondFree = 0;
+      for (let d = 0.4; d <= 5.5; d += 0.35) {
+        const c = sampleGrid112Code(grid112, 0.0, d);
+        if (d <= 1.45 && isSolidGrid112Code(c)) {
+          sawNearSolid = true;
+        } else if (d >= 1.80 && !isSolidGrid112Code(c)) {
+          beyondFree++;
+        }
+      }
+      if (sawNearSolid && beyondFree >= 5) return true;
+    }
+    const bfc = bev ? readFinite(bev.bestFwdClearM, 0.0) : 0.0;
+    return bfc >= 2.5;
+  }
+
+  function detectOnFootIndoorGarage(obs, bevIn) {
+    const o = obs && typeof obs === "object" ? obs : {};
+    const b = bevIn && typeof bevIn === "object" ? bevIn : readObsBev(o);
+    if (!b) return false;
+    const wf = clamp(readFinite(o.waterFrac, 0.0), 0.0, 1.0);
+    if (wf >= 0.12) return false;
+    const pitchDeg = readFinite(b.pitchDeg, 0.0);
+    if (pitchDeg > 5.0 || pitchDeg < -24.0) return false;
+    const ovCells = Math.max(0, readFinite(b.overheadCells, 0));
+    if (ovCells < 120) return false;
+    const hasSky = o.skyFrac !== undefined && o.skyFrac !== null && Number.isFinite(Number(o.skyFrac));
+    if (hasSky && Number(o.skyFrac) >= 0.10) return false;
+    const hasRoadFrac = o.roadFrac !== undefined && o.roadFrac !== null && Number.isFinite(Number(o.roadFrac));
+    const roadFrac = hasRoadFrac ? clamp(Number(o.roadFrac), 0.0, 1.0) : 0.0;
+    const mg = o.minimapGeo && typeof o.minimapGeo === "object" ? o.minimapGeo : null;
+    const hasRoadAhead = Boolean(mg && mg.roadAhead !== undefined && mg.roadAhead !== null && Number.isFinite(Number(mg.roadAhead)));
+    const roadAhead = hasRoadAhead ? clamp(Number(mg.roadAhead), 0.0, 1.0) : 0.0;
+    const isIndoorsFlag = Boolean(
+      o.isIndoors === true ||
+      o.s1 === "indoors" ||
+      (Array.isArray(o.s1ActiveStates) && o.s1ActiveStates.indexOf("is_indoors") >= 0)
+    );
+    const lowSkyOrOffStreet = Boolean(
+      isIndoorsFlag ||
+      (hasSky && Number(o.skyFrac) < 0.08) ||
+      (hasRoadFrac && roadFrac < 0.14 && (!hasRoadAhead || roadAhead < 0.25)) ||
+      (!hasSky && !hasRoadFrac && !hasRoadAhead)
+    );
+    if (!lowSkyOrOffStreet) return false;
+    if (hasRoadAhead && roadAhead >= 0.45 && roadFrac >= 0.18) return false;
+    const stCells = Math.max(0, readFinite(b.staticCells, 0));
+    const leftM = readFinite(b.leftClearM, 8.0);
+    const rightM = readFinite(b.rightClearM, 8.0);
+    const bfc = readFinite(b.bestFwdClearM, 16.0);
+    const denseEnclosure = Boolean(
+      stCells >= 140 ||
+      (stCells >= 90 && (leftM + rightM < 12.0 || bfc < 8.5)) ||
+      (ovCells >= 150 && (leftM < 5.0 || rightM < 5.0 || bfc < 9.0))
+    );
+    return denseEnclosure;
+  }
+
+  function computeGarageRampLightBias(obs) {
+    if (!obs || typeof obs !== "object") return 0.0;
+    const b9 = Array.isArray(obs.corridorBright9) && obs.corridorBright9.length >= 9 ? obs.corridorBright9 : null;
+    const r9 = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+    let lSum = 0.0, rSum = 0.0;
+    if (b9) {
+      lSum += (readFinite(b9[0], 0) + readFinite(b9[1], 0) + readFinite(b9[2], 0)) / 3.0;
+      rSum += (readFinite(b9[6], 0) + readFinite(b9[7], 0) + readFinite(b9[8], 0)) / 3.0;
+    }
+    if (r9) {
+      lSum += 0.65 * (readFinite(r9[0], 0) + readFinite(r9[1], 0) + readFinite(r9[2], 0)) / 3.0;
+      rSum += 0.65 * (readFinite(r9[6], 0) + readFinite(r9[7], 0) + readFinite(r9[8], 0)) / 3.0;
+    }
+    const diff = rSum - lSum;
+    return Math.abs(diff) >= 0.08 ? clamp(diff * 1.4, -1.0, 1.0) : 0.0;
+  }
+
+  /**
    * 32x32 @ 1.0m Tremaux Breadcrumb Grid (`0=Unvisited`, `1=Visited`, `2=DeadEnd`).
    * Integrates local heading (0 = initial forward +Y, + = clockwise/right matching PS5 `rx > 0`)
    * and walking displacement so Jason remembers dead-end corners and never bounces back into them.
@@ -187,13 +388,17 @@
    * Tremaux Breadcrumb Grid to select either the best wall-following forward arc (`mode: "follow"`)
    * or a smooth corner pivot (`mode: "pivot"`) away from the hugged wall.
    */
-  function chooseMazeArc(bev, grid, minimapGeo) {
+  function chooseMazeArc(bev, grid, minimapGeo, optsIn) {
     const b = bev && typeof bev === "object" ? bev : {};
     const mg = minimapGeo && typeof minimapGeo === "object" ? minimapGeo : null;
+    const opts = optsIn && typeof optsIn === "object" ? optsIn : {};
+    const indoorGarage = Boolean(opts.indoorGarage === true);
+    const rampBias = clamp(readFinite(opts.rampBias, 0.0), -1.0, 1.0);
+    const grid112 = opts.grid112 || extractBevGrid112(b);
     const hand = grid && grid.handedness === -1 ? -1 : 1;
 
-    const leftM = readFinite(b.leftClearM, 0.0);
-    const rightM = readFinite(b.rightClearM, 0.0);
+    const leftM = readFinite(b.leftClearM, grid112 ? raycastGrid112ArcClearM(grid112, -55.0 * DEG2RAD, 12.0) : 0.0);
+    const rightM = readFinite(b.rightClearM, grid112 ? raycastGrid112ArcClearM(grid112, 55.0 * DEG2RAD, 12.0) : 0.0);
     const bestFwdM = readFinite(b.bestFwdClearM, Math.max(leftM, rightM));
     const fsMax = clamp(readFinite(b.frontStaticMax, 0.0), 0.0, 1.0);
     const wpNow = Boolean(b.wallPinZeroMotion === true);
@@ -205,6 +410,11 @@
       arcs = [];
       for (let i = 0; i < 7; i++) {
         arcs.push(clamp(readFinite(b.fwdArcClearM[i], 0.0), 0.0, 32.0));
+      }
+    } else if (grid112) {
+      arcs = [];
+      for (let i = 0; i < 7; i++) {
+        arcs.push(raycastGrid112ArcClearM(grid112, DWA_ARC_DEG7[i] * DEG2RAD, 16.0));
       }
     } else {
       // Synthesize 7 arcs cleanly from left/center/right when fwdArcClearM is omitted
@@ -264,11 +474,24 @@
       if (st === CELL_UNVISITED) score += 42.0;
       else if (st === CELL_DEADEND) score -= 100.0;
 
-      // Open corridor / exit-gap reward
-      if (clr >= 14.0) score += 26.0;
-      else if (clr >= 6.0) score += 18.0;
-      else if (clr >= 3.0) score += 10.0 + (clr - 3.0) * 1.5;
+      // FSM v225 (#2265): BEV V3.7 `walkedFlat` (`enc == 48`) anti-backtrack penalty + unwalked corridor boost!
+      if (grid112) {
+        const walkedFrac = sampleWalkedFlatArcFrac(grid112, relRad, clamp(clr, 2.0, 12.0));
+        score -= (indoorGarage ? 34.0 : 26.0) * walkedFrac;
+        if (walkedFrac < 0.15 && clr >= 3.5) {
+          score += 12.0;
+        }
+      }
+
+      // Open corridor / exit-gap reward (boosted for wide driving aisles / ramp exits in indoor parking garages)
+      if (clr >= 14.0) score += (indoorGarage ? 36.0 : 26.0);
+      else if (clr >= 6.0) score += (indoorGarage ? 28.0 : 18.0);
+      else if (clr >= 3.0) score += 10.0 + (clr - 3.0) * (indoorGarage ? 2.4 : 1.5);
       else score += clr * 1.2;
+
+      if (indoorGarage && Math.abs(rampBias) >= 0.08) {
+        score += 18.0 * (steer * rampBias);
+      }
 
       // True 2-phase Right-Hand Wall-Follower:
       // Phase 1 (!wallAcquired): walk straight toward the first wall or open exit (NEVER spin in circles in an open lot!)
@@ -394,6 +617,7 @@
       estY: 0.0,
       estHeading: 0.0,
       skyStareSec: 0.0,
+      indoorGarageSec: 0.0,
       cooldownSec: 0.0,
       trappedFramesSec: 0.0,
     };
@@ -407,6 +631,7 @@
     tr.estY = 0.0;
     tr.estHeading = 0.0;
     tr.skyStareSec = 0.0;
+    tr.indoorGarageSec = 0.0;
     tr.trappedFramesSec = 0.0;
   }
 
@@ -464,6 +689,13 @@
       tr.skyStareSec = Math.max(0.0, tr.skyStareSec - dt * 2.0);
     }
 
+    // Trigger 4 (FSM v225 #2265): Sustained indoor multi-story parking garage ceiling + dense walls/pillars
+    if (detectOnFootIndoorGarage(o, bev) && rf < 0.35) {
+      tr.indoorGarageSec = (Number(tr.indoorGarageSec) || 0.0) + dt;
+    } else {
+      tr.indoorGarageSec = Math.max(0.0, (Number(tr.indoorGarageSec) || 0.0) - dt * 1.5);
+    }
+
     // Track walking net displacement over sliding 12s window
     const c = cmd && typeof cmd === "object" ? cmd : {};
     const ly = readFinite(c.ly, -0.5);
@@ -499,6 +731,9 @@
     if ((tr.skyStareSec + 1e-6) >= 1.8) {
       return { trigger: true, reason: pitchDeg > 6.0 ? "sky_stare_alcove_trap" : "nadir_wall_corner_trap" };
     }
+    if (((Number(tr.indoorGarageSec) || 0.0) + 1e-6) >= 4.0 && netDisp < 8.0) {
+      return { trigger: true, reason: "indoor_parking_garage_escape" };
+    }
     if ((tr.windowSec + 1e-6) >= 12.0 && netDisp < 3.5 && tr.trappedFramesSec >= 4.0) {
       return { trigger: true, reason: "low_displacement_corner_trap" };
     }
@@ -525,8 +760,13 @@
     let pivotLockSec = 0.0;
     let pivotDirLock = -grid.handedness;
     let allBlockedSec = 0.0;
-    let vaultUsed = false;
+    let noseFenceBlockedSec = 0.0;
+    let vaultCount = 0;
+    let vaultCooldownSec = 0.0;
     let vaultLeftSec = 0.0;
+    let indoorGarageHoldSec = 0.0;
+    let indoorGarageOutSec = 0.0;
+    let indoorGarageActive = false;
     let sprintClock = 0.0;
 
     while (elapsed < maxDurationSec) {
@@ -676,55 +916,101 @@
         grid.openSpaceSec = 0.0;
       }
 
-      // Choose next arc via Right-Hand Wall-Follower + Tremaux Breadcrumb Grid
-      const decision = chooseMazeArc(bev, grid, mgNow);
+      // Update indoor multi-story parking garage latch (FSM v225 #2265)
+      const grid112Now = extractBevGrid112(bev);
+      const ovCellsNow = bev ? Math.max(0, readFinite(bev.overheadCells, 0)) : 0;
+      if (detectOnFootIndoorGarage(obs, bev)) {
+        indoorGarageHoldSec += dt;
+        indoorGarageOutSec = 0.0;
+        if (indoorGarageHoldSec >= 0.45) indoorGarageActive = true;
+      } else if (ovCellsNow < 60) {
+        indoorGarageHoldSec = Math.max(0.0, indoorGarageHoldSec - dt * 1.5);
+        indoorGarageOutSec += dt;
+        if (indoorGarageOutSec >= 1.0) indoorGarageActive = false;
+      }
+      if (vaultCooldownSec > 0) {
+        vaultCooldownSec = Math.max(0.0, vaultCooldownSec - dt);
+      }
 
-      // Clean escape exit check (Step D)
+      // Choose next arc via Right-Hand Wall-Follower + Tremaux Breadcrumb Grid + BEV V3.7 walkedFlat + Garage Ramp bias
+      const decision = chooseMazeArc(bev, grid, mgNow, {
+        grid112: grid112Now,
+        indoorGarage: indoorGarageActive,
+        rampBias: indoorGarageActive ? computeGarageRampLightBias(obs) : 0.0,
+      });
+
+      // Clean escape exit check (Step D) — never exit prematurely while still under dense indoor garage ceiling
+      const stillUnderGarageCeiling = Boolean(indoorGarageActive && ovCellsNow >= 120 && bfc < 14.0);
       const openCorridorNow = Boolean(
-        (bfc >= 8.0 && (!bev || bev.cmdArcBlocked !== true) && fsMax < 0.35) ||
-        (rf >= 0.25 && bfc >= 4.0 && fsMax < 0.40)
+        !stillUnderGarageCeiling && (
+          (bfc >= 8.0 && (!bev || bev.cmdArcBlocked !== true) && fsMax < 0.35) ||
+          (rf >= 0.25 && bfc >= 4.0 && fsMax < 0.40)
+        )
       );
       if (openCorridorNow) {
         openCorridorSec += dt;
       } else {
         openCorridorSec = Math.max(0.0, openCorridorSec - dt * 2.0);
       }
-      if (grid.netDispM >= exitDispM && ((openCorridorSec + 1e-6) >= openHoldNeedSec || (rf >= 0.25 && bfc >= 4.5))) {
+      if (grid.netDispM >= exitDispM && !stillUnderGarageCeiling && ((openCorridorSec + 1e-6) >= openHoldNeedSec || (rf >= 0.25 && bfc >= 4.5))) {
         return {
           ok: true,
           escaped: true,
-          reason: "escaped_maze",
+          reason: indoorGarageActive ? "escaped_indoor_garage" : "escaped_maze",
           netDispM: Number(grid.netDispM.toFixed(2)),
           elapsed: Number(elapsed.toFixed(2)),
           handednessFlips: grid.handednessFlips,
           deadEndsMarked: grid.deadEndsMarked,
           pitchCures: pitchCures,
+          vaultCount: vaultCount,
         };
       }
 
-      // Check all-sides boxed-in for optional single vault
+      const centerClearPreVault = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7)
+        ? readFinite(bev.fwdArcClearM[3], bfc)
+        : (bev ? readFinite(bev.cmdArcClearM, bfc) : bfc);
+
+      // Clean waist-height fence vault (`stage: "qte_mash_square"`, 0 K6 masks!):
+      // Fires ONLY when !waterDanger, cooldown elapsed (<= 2 vaults), AND either:
+      //  (a) boxed in on all 3 sides `< 1.5m` for >= 2.0s, OR
+      //  (b) outdoor nose stuck `< 1.20m` for >= 1.50s with verified clear space beyond the fence!
       if (bfc < 1.5 && leftM < 1.5 && rightM < 1.5 && !decision.waterDanger) {
         allBlockedSec += dt;
-        if ((allBlockedSec + 1e-6) >= 2.0 && !vaultUsed) {
-          vaultUsed = true;
-          vaultLeftSec = 0.22;
-          allBlockedSec = 0.0;
-          yield {
-            lx: 0,
-            ly: 0,
-            rx: 0,
-            ry: 0,
-            r2: 0,
-            l2: 0,
-            buttons: ["square"],
-            stage: "qte_mash_square",
-            tag: "pos:mouse_maze_vault",
-          };
-          elapsed += dt;
-          continue;
-        }
       } else {
         allBlockedSec = Math.max(0.0, allBlockedSec - dt * 2.0);
+      }
+      if (!indoorGarageActive && !decision.waterDanger && centerClearPreVault < 1.20 && (wp || fsMax >= 0.45) && hasClearSpaceBeyondThinFence(grid112Now, bev)) {
+        noseFenceBlockedSec += dt;
+      } else {
+        noseFenceBlockedSec = Math.max(0.0, noseFenceBlockedSec - dt * 2.0);
+      }
+      const wantVaultNow = Boolean(
+        !decision.waterDanger &&
+        vaultCooldownSec <= 0 &&
+        vaultCount < 2 && (
+          ((allBlockedSec + 1e-6) >= 2.0 && vaultCount === 0) ||
+          (noseFenceBlockedSec + 1e-6) >= 1.50
+        )
+      );
+      if (wantVaultNow) {
+        vaultCount++;
+        vaultCooldownSec = 6.0;
+        vaultLeftSec = 0.22;
+        allBlockedSec = 0.0;
+        noseFenceBlockedSec = 0.0;
+        yield {
+          lx: 0,
+          ly: 0,
+          rx: 0,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: ["square"],
+          stage: "qte_mash_square",
+          tag: "pos:mouse_maze_vault",
+        };
+        elapsed += dt;
+        continue;
       }
 
       let outLx = 0.0;
@@ -781,7 +1067,7 @@
         if (decision.clearM >= 4.0 && centerClearM >= 2.5 && !decision.waterDanger && ((sprintClock % 0.40) < 0.16)) {
           outBtns = ["cross"];
         }
-        outTag = "pos:mouse_maze_follow";
+        outTag = indoorGarageActive ? "pos:mouse_maze_garage_exit" : "pos:mouse_maze_follow";
       }
 
       grid.integrateStep({
@@ -830,6 +1116,11 @@
     resetTrapTracker: resetTrapTracker,
     recordPinEvent: recordPinEvent,
     updateTrapTracker: updateTrapTracker,
+    extractBevGrid112: extractBevGrid112,
+    sampleWalkedFlatArcFrac: sampleWalkedFlatArcFrac,
+    detectOnFootIndoorGarage: detectOnFootIndoorGarage,
+    computeGarageRampLightBias: computeGarageRampLightBias,
+    hasClearSpaceBeyondThinFence: hasClearSpaceBeyondThinFence,
   };
 
   if (typeof registerSkill === "function") {

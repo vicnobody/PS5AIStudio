@@ -1281,6 +1281,14 @@
       };
     }
     const bevCbfState = globalThis.__FSM_BEV_CBF_STATE__;
+    const MPC = globalThis.__FSM_LATTICE_MPC__;
+    if (!c.preserveHighCenteredState || !globalThis.__FSM_LATTICE_MPC_STATE__ || typeof globalThis.__FSM_LATTICE_MPC_STATE__ !== "object") {
+      globalThis.__FSM_LATTICE_MPC_STATE__ = (MPC && typeof MPC.createMpcState === "function")
+        ? MPC.createMpcState()
+        : null;
+    }
+    const latticeMpcState = globalThis.__FSM_LATTICE_MPC_STATE__;
+    let latticeMpcActivePrevTick = false;
     let bevCbfStallRevArmed = false;
     function resetBevSmoothState() {
       bevSmoothState.emaCmdClearM = 16.0;
@@ -1294,6 +1302,12 @@
       bevCbfState.emaParFrontMinM = 32.0;
       bevCbfState.stallRevSec = 0.0;
       bevCbfStallRevArmed = false;
+    }
+    function resetLatticeMpcState() {
+      latticeMpcActivePrevTick = false;
+      if (MPC && typeof MPC.resetMpcState === "function" && latticeMpcState) {
+        MPC.resetMpcState(latticeMpcState);
+      }
     }
     function readObsBev(o) {
       if (!o || typeof o !== "object") return null;
@@ -2001,6 +2015,7 @@
         unifiedSlew.upperHoodLockSec = 0.0;
         unifiedSlew.upperHoodLockedSign = 0;
         resetBevSmoothState();
+        resetLatticeMpcState();
       } else if (
         ocrDistMilesNow !== null &&
         obs.s1 !== "menu" &&
@@ -3920,6 +3935,7 @@
         unifiedSlew.upperHoodLockSec = 0.0;
         unifiedSlew.upperHoodLockedSign = 0;
         resetBevSmoothState();
+        resetLatticeMpcState();
       } else {
         if (unifiedSlew.crashCutLockSec > 0) {
           unifiedSlew.crashCutLockSec = Math.max(0, Number(unifiedSlew.crashCutLockSec) - dt);
@@ -6133,9 +6149,105 @@
         courtyardParallelBaySec = 0;
       }
 
+      // FSM v225 (#2265): Continuous indoor multi-story parking garage detector + BEV V3.7 112x64 Lattice MPC tracking
+      const rawBevMpcNow = readObsBev(obs);
+      const mpcGridNow = (MPC && typeof MPC.extractGrid === "function") ? MPC.extractGrid(rawBevMpcNow) : null;
+      const isRollRockPreMpc = Boolean(
+        activeTag === "pos:flipped_car_roll_rock" ||
+        flippedRollPhase1LeftSec > 0 ||
+        flippedRollPhase2LeftSec > 0 ||
+        flippedRollPostCheckSec > 0
+      );
+      const canEvalMpcNow = Boolean(
+        inDrivingContext &&
+        !allDrivingOff &&
+        !k3EngineOff &&
+        !isRealMenuNow &&
+        !isRollRockPreMpc &&
+        obs.s1 !== "map" &&
+        obs.s1 !== "loading" &&
+        obs.s1 !== "cutscene" &&
+        obs.s1 !== "in_water"
+      );
+      const indoorGarageMpcNow = Boolean(
+        canEvalMpcNow &&
+        MPC &&
+        typeof MPC.detectIndoorGarageMode === "function" &&
+        latticeMpcState &&
+        rawBevMpcNow &&
+        MPC.detectIndoorGarageMode(obs, rawBevMpcNow, mpcGridNow, latticeMpcState, dt)
+      );
+      const payNSprayCloseMpcExempt = Boolean(
+        sinceCloseBaySec <= 25.0 ||
+        (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.025) ||
+        (liveDestInH && liveDestDistH <= 0.45)
+      );
+
+      // Unified Lattice MPC (v225): runs BEFORE legacy corridor/stuck fallback whenever BEV 112x64/96x64 grid
+      // OR indoor multi-story concrete garage is active, while keeping BEV CBF + Rule F mutex + unified slew afterward!
+      const mpcLiveEligible = Boolean(
+        !activeTag &&
+        canEvalMpcNow &&
+        !payNSprayCloseMpcExempt &&
+        !liveCfg.corridorTakeoverDisabled &&
+        MPC &&
+        typeof MPC.planLatticeMPC === "function" &&
+        latticeMpcState &&
+        (mpcGridNow !== null || indoorGarageMpcNow)
+      );
+      if (mpcLiveEligible) {
+        let mpcTargetSteer = 0.0;
+        const gpsConfMpc = Number(obs.minimapGpsConf) || 0.0;
+        if (gpsConfMpc >= 0.45) {
+          const nearMpc = (obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer)))
+            ? Number(obs.minimapNearSteer) : 0.0;
+          const navMpc = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+            ? Number(obs.minimapNavSteer) : 0.0;
+          mpcTargetSteer = clamp(Math.abs(nearMpc) >= 0.08 ? nearMpc : navMpc, -1.0, 1.0);
+        } else if (obs.route && obs.route.destInMinimap === true && Number.isFinite(Number(obs.route.destBearing))) {
+          mpcTargetSteer = clamp(Number(obs.route.destBearing), -1.0, 1.0);
+        }
+        if (!latticeMpcActivePrevTick && unifiedSlew.initialized && Number.isFinite(Number(unifiedSlew.lx))) {
+          latticeMpcState.prevLx = clamp(Number(unifiedSlew.lx), -1.0, 1.0);
+        }
+        const obsForMpc = Object.assign({}, obs, {
+          dt: dt,
+          targetSteer: mpcTargetSteer,
+          egoSpeed: egoInfo.hasEgoField ? egoInfo.egoSpeed : (Number(obs.egoSpeed) || 0.0),
+        });
+        const mpcRes = MPC.planLatticeMPC(obsForMpc, latticeMpcState, {
+          indoorGarage: indoorGarageMpcNow,
+          maxCruiseStepLx: 0.14,
+          enableRearPeek: canEmitR3RearPeek(c),
+        });
+        const mpcRawTag = String(mpcRes && mpcRes.tag ? mpcRes.tag : "pos:mpc_lattice_cruise");
+        if (mpcRawTag.indexOf("pos:mpc_reset:") !== 0) {
+          act.lx = clamp(Number(mpcRes.lx) || 0.0, -1.0, 1.0);
+          act.r2 = clamp(Number(mpcRes.r2) || 0.0, 0.0, 1.0);
+          act.l2 = clamp(Number(mpcRes.l2) || 0.0, 0.0, 1.0);
+          act.buttons = Array.isArray(mpcRes.buttons) ? mpcRes.buttons.slice() : [];
+          const cleanMpcName = mpcRawTag.replace(/^(pos|neg):/, "");
+          activeTag = makeTag(cleanMpcName, toggles, true);
+          latticeMpcActivePrevTick = true;
+          if (
+            cleanMpcName === "mpc_emergency_brake" ||
+            cleanMpcName === "mpc_traffic_yield" ||
+            cleanMpcName === "mpc_gentle_reverse" ||
+            cleanMpcName === "mpc_garage_rev_escape"
+          ) {
+            emergencyShieldActive = true;
+          }
+        } else {
+          latticeMpcActivePrevTick = false;
+        }
+      } else {
+        latticeMpcActivePrevTick = false;
+      }
+
       // Normal cruise / 3-in-1 Corridor SF / Hybrid GF+SF 2.0 Sharp-GPS Handoff / stuck recovery
       if (!activeTag) {
         let oodIntervened = false;
+        let corridorTookOver = false;
         const hasCorridorInputs = C.hasActiveCorridorSensors(obs);
         const fullCorridorNow = Boolean(
           forceCorridorSF ||
@@ -6197,9 +6309,8 @@
           (sharpGpsImminentHyb || sharpGpsNeuralDisagreeHyb || hybridSharpCornerHoldSec > 0)
         );
 
-        let corridorTookOver = false;
         let obsForCorridor = obs;
-        if (inDrivingContext && !k3EngineOff && (fullCorridorNow || lowConfCorridorCond || hybridSharpGpsCorridorCond)) {
+        if (!corridorTookOver && inDrivingContext && !k3EngineOff && (fullCorridorNow || lowConfCorridorCond || hybridSharpGpsCorridorCond)) {
           if ((Number(obs.minimapGpsConf) || 0) < 0.25) {
             const hudTurn = readGpsTurnHudHint(ctx, obs);
             if (hudTurn.active) {
@@ -6332,11 +6443,11 @@
           }
         };
 
-        if (inDrivingContext && !k3EngineOff && fullCorridorNow) {
+        if (!corridorTookOver && inDrivingContext && !k3EngineOff && fullCorridorNow) {
           runUnifiedCorridorSfChassis();
           activeTag = makeTag("corridor_sf_drive", toggles, true);
           corridorTookOver = true;
-        } else if (inDrivingContext && !k3EngineOff && (lowConfCorridorCond || hybridSharpGpsCorridorCond)) {
+        } else if (!corridorTookOver && inDrivingContext && !k3EngineOff && (lowConfCorridorCond || hybridSharpGpsCorridorCond)) {
           if (toggles.oodCaution) {
             runUnifiedCorridorSfChassis();
             activeTag = makeTag("corridor_sf_drive", toggles, true);
@@ -9127,7 +9238,14 @@
         }
       }
 
-      if (!(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) && (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop || triggeredZeroPedalPillarFreeze || triggeredBrakeCreepRock)) {
+      const mpcActiveReverseNow = Boolean(
+        activeTag && (
+          activeTag.indexOf("mpc_gentle_reverse") >= 0 ||
+          activeTag.indexOf("mpc_garage_rev_escape") >= 0 ||
+          activeTag.indexOf("mpc_rear_peek") >= 0
+        )
+      );
+      if (!mpcActiveReverseNow && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) && (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop || triggeredZeroPedalPillarFreeze || triggeredBrakeCreepRock)) {
         if (wallWedgeCond) wallWedgeTimer += dt;
         if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop || triggeredZeroPedalPillarFreeze || triggeredBrakeCreepRock) {
           treeCanopyPinSec = 0;
@@ -9321,7 +9439,8 @@
           curAssistTag.indexOf("proactive_depth_avoid") >= 0 ||
           curAssistTag.indexOf("camera_align") >= 0 ||
           curAssistTag.indexOf("evade") >= 0 ||
-          curAssistTag.indexOf("rear_look_r3") >= 0
+          curAssistTag.indexOf("rear_look_r3") >= 0 ||
+          curAssistTag.indexOf("mpc_") >= 0
         );
         const bevBlockedByPayNSprayOrWanted = Boolean(
           wantedActiveThisTick ||
@@ -9338,7 +9457,9 @@
         const bevSubVerSupported = Boolean(
           bevSubVerAssist.indexOf("3.3") === 0 ||
           bevSubVerAssist.indexOf("3.4") === 0 ||
-          bevSubVerAssist.indexOf("3.5") === 0
+          bevSubVerAssist.indexOf("3.5") === 0 ||
+          bevSubVerAssist.indexOf("3.6") === 0 ||
+          bevSubVerAssist.indexOf("3.7") === 0
         );
         const bevV33ValidNow = Boolean(
           bevNowAssist &&
@@ -9600,6 +9721,11 @@
           tagPreCbf.indexOf("cutscene_wake_pulse") >= 0 ||
           tagPreCbf.indexOf("rear_look_r3_") >= 0 ||
           tagPreCbf.indexOf("rev_rear_impact_cut") >= 0 ||
+          tagPreCbf.indexOf("mpc_gentle_reverse") >= 0 ||
+          tagPreCbf.indexOf("mpc_garage_rev_escape") >= 0 ||
+          tagPreCbf.indexOf("mpc_rear_peek") >= 0 ||
+          tagPreCbf.indexOf("mpc_rev_stop") >= 0 ||
+          tagPreCbf.indexOf("mpc_rev_brake") >= 0 ||
           tagPreCbf.indexOf("camera_align") >= 0 ||
           tagPreCbf.indexOf("flipped_car_roll_rock") >= 0 ||
           tagPreCbf.indexOf("sell") >= 0
@@ -9691,7 +9817,8 @@
             activeTag.indexOf("crash_cut_brake") < 0 &&
             activeTag.indexOf("bev_horizon_pre_brake") < 0 &&
             activeTag.indexOf("bev_parallax_pre_brake") < 0 &&
-            activeTag.indexOf("bev_cbf_") < 0
+            activeTag.indexOf("bev_cbf_") < 0 &&
+            activeTag.indexOf("mpc_") < 0
           ) {
             C.resetSteeringDynamics(steerDynState);
           }
@@ -9708,7 +9835,10 @@
             activeTag.indexOf("gps_uturn_rev") >= 0 ||
             activeTag.indexOf("quay_water_cliff_brake_rev") >= 0 ||
             activeTag.indexOf("cutscene_wake_pulse") >= 0 ||
-            activeTag.indexOf("crash_cut_brake") >= 0
+            activeTag.indexOf("crash_cut_brake") >= 0 ||
+            activeTag.indexOf("mpc_gentle_reverse") >= 0 ||
+            activeTag.indexOf("mpc_garage_rev_escape") >= 0 ||
+            activeTag.indexOf("mpc_rear_peek") >= 0
           );
           if (!isIntentionalReverseTag && Number(act.l2) > 0.05) {
             if (fwdBrakeCooldownSec > 0) {
@@ -9770,7 +9900,11 @@
             }
           }
         } else if (toggles.blockVehicleBailout) {
-          if (activeTag === "pos:rear_look_r3_peek" && Array.isArray(act.buttons) && act.buttons.indexOf("r3") >= 0) {
+          if (
+            (activeTag === "pos:rear_look_r3_peek" || activeTag === "pos:mpc_rear_peek") &&
+            Array.isArray(act.buttons) &&
+            act.buttons.indexOf("r3") >= 0
+          ) {
             act.buttons = ["r3"];
           } else {
             act.buttons = [];
@@ -9947,14 +10081,26 @@
           curTagSlew.indexOf("anti_carjack_rev") >= 0 ||
           curTagSlew.indexOf("rear_look_r3_") >= 0 ||
           curTagSlew.indexOf("rev_rear_impact_cut") >= 0 ||
+          curTagSlew.indexOf("mpc_gentle_reverse") >= 0 ||
+          curTagSlew.indexOf("mpc_garage_rev_escape") >= 0 ||
+          curTagSlew.indexOf("mpc_rear_peek") >= 0 ||
+          curTagSlew.indexOf("mpc_rev_stop") >= 0 ||
+          curTagSlew.indexOf("mpc_rev_brake") >= 0 ||
           (curTagSlew.indexOf("upper_hood_brake") >= 0 && Math.abs(uR - uL) >= 0.45) ||
           (curTagSlew.indexOf("crash_cut_brake") >= 0 && Math.abs(uR - uL) >= 0.35) ||
           (forceCorridorSF && curTagSlew.indexOf("corridor_sf_drive") >= 0 && !prevWasCorridorSlew)
+        );
+        const isMpcForwardSlewTag = Boolean(curTagSlew.indexOf("pos:mpc_") === 0 && !isReverseOrRollExactTag);
+        const isMpcEmergencySlewTag = Boolean(
+          curTagSlew.indexOf("mpc_emergency_brake") >= 0 ||
+          curTagSlew.indexOf("mpc_traffic_yield") >= 0 ||
+          curTagSlew.indexOf("mpc_clearance_hold") >= 0
         );
         const isBevCbfSlewTag = curTagSlew.indexOf("bev_cbf_") >= 0;
         const isEmergencyForwardSlewTag = Boolean(
           emergencyShieldActive ||
           isBevCbfSlewTag ||
+          isMpcEmergencySlewTag ||
           curTagSlew.indexOf("upper_hood_brake") >= 0 ||
           curTagSlew.indexOf("crash_cut_brake") >= 0 ||
           curTagSlew.indexOf("proactive_depth_avoid") >= 0 ||
@@ -9998,6 +10144,7 @@
           }
           if (
             isGentleCruiseTag &&
+            !isMpcForwardSlewTag &&
             unifiedSlew.holdSign !== 0 &&
             unifiedSlew.holdSec > 0 &&
             (desiredLxSlew * unifiedSlew.holdSign) < 0 &&
@@ -10012,7 +10159,9 @@
           const maxRateSlew = isBevCbfSlewTag
             ? 7.5
             : (isEmergencyForwardSlewTag ? 5.5 : ((isHomingSlewTag || sharpCornerNowSlew) ? 4.5 : 3.2));
-          const maxStepSlew = maxRateSlew * effDtSlew;
+          const maxStepSlew = (isMpcForwardSlewTag && !isEmergencyForwardSlewTag)
+            ? Math.min(0.14, maxRateSlew * effDtSlew)
+            : (maxRateSlew * effDtSlew);
           const prevLxSlew = Number(unifiedSlew.lx) || 0.0;
           // Always allow high-speed safety cap (`egoSpeed > 0.35`) to reduce `|lx|` immediately toward 0!
           const highSpeedSafetyClampDown = Boolean(
@@ -10026,6 +10175,9 @@
             : Number(clamp(prevLxSlew + clamp(desiredLxSlew - prevLxSlew, -maxStepSlew, maxStepSlew), -1.0, 1.0).toFixed(4));
           act.lx = nextLxSlew;
           unifiedSlew.lx = nextLxSlew;
+          if (latticeMpcState && isMpcForwardSlewTag) {
+            latticeMpcState.prevLx = nextLxSlew;
+          }
           // v205 Win #4 (#1907/#1908): Lower latch threshold `0.12 -> 0.06` (`0.55s` hold on straight open cruise `egoSpeed>=0.22`)
           // to kill ±0.08..±0.11 highway weaving without dulling real corners!
           const outSgn = nextLxSlew >= 0.06 ? 1 : (nextLxSlew <= -0.06 ? -1 : 0);
@@ -10052,6 +10204,7 @@
         unifiedSlew.upperHoodLockSec = 0.0;
         unifiedSlew.upperHoodLockedSign = 0;
         resetBevSmoothState();
+        resetLatticeMpcState();
       }
 
       if (activeTag && activeTag.indexOf("ego_unstuck_pullout") >= 0 && Math.abs(Number(act.lx)) >= 0.25) {

@@ -17,6 +17,7 @@
   function round4(v) { const n = Number(v); return Number.isFinite(n) ? Number(n.toFixed(4)) : 0; }
   function readFinite(v, fb) { if (v === undefined || v === null) return fb; const n = Number(v); return Number.isFinite(n) ? n : fb; }
   function isHardObs(c) { return (c >= 50 && c <= 229) || c >= 245; }
+  function isWalkedFlat(c) { return c === 48; }
 
   function decodeBase64U8(b64) {
     if (typeof b64 !== "string" || b64.length < 4) return null;
@@ -101,14 +102,17 @@
   const BUMPER_LATS = [-1.18, -0.82, -0.42, 0.0, 0.42, 0.82, 1.18];
   const SIDE_LATS = [-1.18, -0.82, 0.82, 1.18];
   const BUMPER_LONGS = [CORNER_L + 0.28, CORNER_L, -CORNER_L];
+  const REV_BUMPER_LONGS = [-CORNER_L - 0.28, -CORNER_L, CORNER_L];
   const SIDE_LONGS = [1.45, 0.55, -0.55, -1.45];
-  function evalPoseOnGrid(grid, px, py, theta) {
+  function evalPoseOnGrid(grid, px, py, theta, isReverse) {
     const sT = Math.sin(theta), cT = Math.cos(theta), nX = cT, nY = -sT;
     const cC = sampleGridCode(grid, px, py);
     if (isHardObs(cC)) return { col: true, soft: 0, road: 0 };
-    // Front lead band (+2.66m), front bumper (+2.38m), rear bumper (-2.38m): full 7-point Nyquist sweep
+    // Forward protects front lead (+2.66m), front bumper (+2.38m), rear bumper (-2.38m);
+    // Reverse protects rear lead (-2.66m), rear bumper (-2.38m), and physical front bumper (+2.38m)!
+    const bLongs = isReverse ? REV_BUMPER_LONGS : BUMPER_LONGS;
     for (let li = 0; li < 3; li++) {
-      const bx = px + sT * BUMPER_LONGS[li], by = py + cT * BUMPER_LONGS[li];
+      const bx = px + sT * bLongs[li], by = py + cT * bLongs[li];
       for (let wi = 0; wi < 7; wi++) {
         const wv = BUMPER_LATS[wi];
         if (isHardObs(sampleGridCode(grid, bx + nX * wv, by + nY * wv))) return { col: true, soft: 0, road: 0 };
@@ -134,7 +138,7 @@
       isHardObs(sampleGridCode(grid, fX + nX * (HARD_W + 1.15), fY + nY * (HARD_W + 1.15))) ||
       isHardObs(sampleGridCode(grid, fX - nX * (HARD_W + 1.15), fY - nY * (HARD_W + 1.15)))
     ) soft = 0.95;
-    return { col: false, soft, road: (cC >= 1 && cC <= 49) ? 1.0 : 0.0 };
+    return { col: false, soft, road: (cC >= 1 && cC <= 49) ? 1.0 : 0.0, walked: isWalkedFlat(cC) ? 1.0 : 0.0 };
   }
 
   function evalDynamicTracks(tracks, px, py, theta, tSec) {
@@ -187,9 +191,9 @@
   }
 
   function evaluateRollout(opts) {
-    const { kappa, isReverse, sMax, steps, vEval, grid, bev, tracks, targetSteer, prevKappaNorm } = opts;
+    const { kappa, isReverse, sMax, steps, vEval, grid, bev, tracks, targetSteer, prevKappaNorm, indoorGarage, rampBias } = opts;
     const ds = sMax / steps, dir = isReverse ? -1.0 : 1.0;
-    let px = 0.0, py = 0.0, theta = 0.0, clearDist = sMax, minSoft = SOFT_MARGIN_M, roadSum = 0.0, safeSteps = 0, hitDyn = false;
+    let px = 0.0, py = 0.0, theta = 0.0, clearDist = sMax, minSoft = SOFT_MARGIN_M, roadSum = 0.0, walkedSum = 0.0, safeSteps = 0, hitDyn = false;
 
     if (grid) {
       const parCells = bev ? readFinite(bev.parallaxCells, 0) : 0;
@@ -199,7 +203,7 @@
         px += dir * Math.sin(midTh) * ds;
         py += dir * Math.cos(midTh) * ds;
         theta += dTh;
-        const gRes = evalPoseOnGrid(grid, px, py, theta);
+        const gRes = evalPoseOnGrid(grid, px, py, theta, isReverse);
         if (gRes.col) { clearDist = (k - 1) * ds; break; }
         if (!isReverse && parCells >= 6 && parMin < 14.0 && Math.abs(px) <= 1.6 && py >= parMin - 0.5) { clearDist = (k - 1) * ds; break; }
         const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5));
@@ -207,6 +211,7 @@
         if (gRes.soft < minSoft) minSoft = gRes.soft;
         if (dRes.soft < minSoft) minSoft = dRes.soft;
         roadSum += gRes.road;
+        walkedSum += gRes.walked;
         safeSteps++;
       }
     } else {
@@ -228,21 +233,142 @@
 
     const kNorm = clamp(kappa / MAX_KAPPA, -1.0, 1.0);
     const roadFrac = safeSteps > 0 ? (roadSum / safeSteps) : 0.0;
+    const walkedFrac = safeSteps > 0 ? (walkedSum / safeSteps) : 0.0;
     const steerErr = isReverse ? Math.abs(-kNorm - targetSteer) : Math.abs(kNorm - targetSteer);
-    let score = 3.4 * Math.min(clearDist, sMax) + 6.2 * Math.min(minSoft, SOFT_MARGIN_M) + 2.0 * roadFrac -
-      (isReverse ? 5.5 : 10.5) * steerErr - 3.0 * Math.abs(kNorm - prevKappaNorm) - 1.0 * Math.abs(kNorm);
+    const softW = indoorGarage ? 8.8 : 6.2;
+    const dampW = indoorGarage ? 3.8 : 3.6;
+    const steerW = isReverse ? 5.5 : (indoorGarage ? 6.5 : 10.5);
+    let score = 3.4 * Math.min(clearDist, sMax) + softW * Math.min(minSoft, SOFT_MARGIN_M) + 2.0 * roadFrac -
+      steerW * steerErr - dampW * Math.abs(kNorm - prevKappaNorm) - 1.0 * Math.abs(kNorm);
+    // BEV V3.7 anti-loop walkedFlat (`enc == 48`) preference in indoor garages / lots:
+    // prefer unvisited wide aisles over already-driven loops whenever clearDist >= 4.5m!
+    if (!isReverse && grid && walkedFrac > 0.05 && clearDist >= 4.5) {
+      score -= (indoorGarage ? 12.0 : 3.2) * walkedFrac;
+    }
+    if (!isReverse && indoorGarage && Number.isFinite(rampBias) && Math.abs(rampBias) > 0.05) {
+      score += 4.5 * clamp(kNorm * rampBias, -1.0, 1.0);
+    }
     if (clearDist < 2.5) score -= 50.0;
     if (hitDyn && clearDist < 8.0) score -= 18.0;
-    return { kappa, kNorm, isReverse, clearDist, minSoft, roadFrac, hitDyn, score };
+    return { kappa, kNorm, isReverse, clearDist, minSoft, roadFrac, walkedFrac, hitDyn, score };
   }
 
   function createMpcState() {
-    return { prevLx: 0, prevR2: 0, prevL2: 0, prevKappaNorm: 0, reverseModeSec: 0, rearPeekSec: 0, rearPeekDone: false, stuckFwdSec: 0 };
+    return {
+      prevLx: 0, prevR2: 0, prevL2: 0, prevKappaNorm: 0,
+      reverseModeSec: 0, rearPeekSec: 0, rearPeekDone: false, stuckFwdSec: 0,
+      indoorGarageSec: 0, indoorClearSec: 0, indoorGarageActive: false,
+    };
   }
   function resetMpcState(st) {
     if (!st || typeof st !== "object") return;
     st.prevLx = 0; st.prevR2 = 0; st.prevL2 = 0; st.prevKappaNorm = 0;
     st.reverseModeSec = 0; st.rearPeekSec = 0; st.rearPeekDone = false; st.stuckFwdSec = 0;
+    st.indoorGarageSec = 0; st.indoorClearSec = 0; st.indoorGarageActive = false;
+  }
+
+  /**
+   * FSM v225 Indoor Multi-Story Parking Garage Detector (0% FP on sunlit tree-lined boulevards!).
+   * Requires sustained concrete ceiling (`overheadCells >= 120` for >= 0.65s) corroborated by dense
+   * walls/pillars (`staticCells >= 180`, flanking walls `< 4.0m`, `pillarCenterProx >= 0.45`, or explicit low `skyFrac < 0.08`)
+   * AND non-highway speed (`egoSpeed < 0.24`). Releases cleanly once open sky / wide outdoor road returns (`>= 0.90s`).
+   */
+  function detectIndoorGarageMode(obs, bevIn, grid, st, dtIn) {
+    const o = obs && typeof obs === "object" ? obs : {};
+    const bev = bevIn && typeof bevIn === "object" ? bevIn : ((o.bev && typeof o.bev === "object") ? o.bev : (o.bev25cm || {}));
+    const dt = clamp(readFinite(dtIn, readFinite(o.dt, 0.05)), 0.005, 0.25);
+    const ov = readFinite(bev.overheadCells, 0);
+    const stCells = readFinite(bev.staticCells, 0);
+    const leftM = readFinite(bev.leftClearM, 12.0);
+    const rightM = readFinite(bev.rightClearM, 12.0);
+    const bfc = readFinite(bev.bestFwdClearM, 12.0);
+    const hasSky = o.skyFrac !== undefined && o.skyFrac !== null && Number.isFinite(Number(o.skyFrac));
+    const skyFrac = hasSky ? clamp(Number(o.skyFrac), 0.0, 1.0) : 0.25;
+    const hasRoadFrac = o.roadFrac !== undefined && o.roadFrac !== null && Number.isFinite(Number(o.roadFrac));
+    const roadFrac = hasRoadFrac ? clamp(Number(o.roadFrac), 0.0, 1.0) : 0.0;
+    const mg = o.minimapGeo && typeof o.minimapGeo === "object" ? o.minimapGeo : null;
+    const hasRoadAhead = Boolean(mg && mg.roadAhead !== undefined && mg.roadAhead !== null && Number.isFinite(Number(mg.roadAhead)));
+    const roadAhead = hasRoadAhead ? clamp(Number(mg.roadAhead), 0.0, 1.0) : 0.0;
+    const isIndoorsFlag = Boolean(
+      o.isIndoors === true ||
+      o.s1 === "indoors" ||
+      (Array.isArray(o.s1ActiveStates) && o.s1ActiveStates.indexOf("is_indoors") >= 0)
+    );
+    const hasEgo = o.egoSpeed !== undefined && o.egoSpeed !== null && Number.isFinite(Number(o.egoSpeed));
+    const egoSpd = hasEgo ? Math.max(0.0, Number(o.egoSpeed)) : 0.0;
+    const pillarProx = readFinite(o.pillarCenterProx, readFinite(o.carPillarCenterProx, 0.0));
+
+    const denseWalls = Boolean(
+      stCells >= 180 ||
+      (stCells >= 110 && (Math.min(leftM, rightM) < 4.0 || bfc < 8.5)) ||
+      pillarProx >= 0.45
+    );
+    // Distinguish real multi-story concrete garages from outdoor streets with trees/gantries:
+    // require explicit indoor/low-sky OR off-street concrete deck (`roadFrac < 0.14 && roadAhead < 0.25`).
+    const lowSkyOrOffStreet = Boolean(
+      isIndoorsFlag ||
+      (hasSky && skyFrac < 0.08) ||
+      (hasRoadFrac && roadFrac < 0.14 && (!hasRoadAhead || roadAhead < 0.25)) ||
+      (!hasSky && !hasRoadFrac && !hasRoadAhead)
+    );
+    const outdoorStreetNow = Boolean(
+      (hasSky && skyFrac >= 0.14) ||
+      (hasRoadAhead && roadAhead >= 0.45 && roadFrac >= 0.18)
+    );
+    const ceilingNow = Boolean(
+      !outdoorStreetNow &&
+      lowSkyOrOffStreet &&
+      denseWalls &&
+      (!hasEgo || egoSpd < 0.24) &&
+      (ov >= 120 || (ov >= 75 && ((hasSky && skyFrac < 0.06) || isIndoorsFlag)))
+    );
+    const openOutdoorNow = Boolean(
+      outdoorStreetNow ||
+      (ov < 55 && (!hasSky || skyFrac >= 0.14)) ||
+      (bfc >= 18.0 && stCells < 130 && ov < 110) ||
+      (hasEgo && egoSpd >= 0.28 && bfc >= 10.0 && ov < 160)
+    );
+
+    if (st && typeof st === "object") {
+      if (ceilingNow) {
+        st.indoorGarageSec = (readFinite(st.indoorGarageSec, 0) + dt);
+        st.indoorClearSec = 0.0;
+        if (st.indoorGarageSec >= 0.65) st.indoorGarageActive = true;
+      } else if (openOutdoorNow) {
+        st.indoorClearSec = (readFinite(st.indoorClearSec, 0) + dt);
+        st.indoorGarageSec = Math.max(0.0, readFinite(st.indoorGarageSec, 0) - dt * 2.0);
+        if (st.indoorClearSec >= 0.90) st.indoorGarageActive = false;
+      } else {
+        st.indoorGarageSec = Math.max(0.0, readFinite(st.indoorGarageSec, 0) - dt * 0.5);
+      }
+      return Boolean(st.indoorGarageActive);
+    }
+    return ceilingNow;
+  }
+
+  function computeRampExitBias(obs) {
+    const o = obs && typeof obs === "object" ? obs : {};
+    const arr = (Array.isArray(o.corridorBright9) && o.corridorBright9.length >= 9)
+      ? o.corridorBright9
+      : ((Array.isArray(o.corridorRoad9) && o.corridorRoad9.length >= 9) ? o.corridorRoad9 : null);
+    if (!arr) return 0.0;
+    const lSum = readFinite(arr[0], 0) + readFinite(arr[1], 0) + readFinite(arr[2], 0);
+    const rSum = readFinite(arr[6], 0) + readFinite(arr[7], 0) + readFinite(arr[8], 0);
+    const diff = (rSum - lSum) / 3.0;
+    return Math.abs(diff) >= 0.10 ? clamp(diff * 2.2, -1.0, 1.0) : 0.0;
+  }
+
+  function sampleWalkedFlatArcFrac(grid, angleRad, maxDistM) {
+    if (!grid || !grid.data) return 0.0;
+    const dEnd = clamp(readFinite(maxDistM, 6.0), 1.5, 10.0);
+    const nSteps = 6;
+    const sA = Math.sin(angleRad), cA = Math.cos(angleRad);
+    let hit = 0;
+    for (let k = 1; k <= nSteps; k++) {
+      const d = 1.0 + ((dEnd - 1.0) * k) / nSteps;
+      if (isWalkedFlat(sampleGridCode(grid, sA * d, cA * d))) hit++;
+    }
+    return hit / nSteps;
   }
   function isR3AllowedInDriving() {
     const btns = globalThis.__FSM_OVERRIDES__ && globalThis.__FSM_OVERRIDES__.stageMasks &&
@@ -296,6 +422,12 @@
       }
     }
 
+    const indoorGarage = Boolean(
+      cfg.indoorGarage === true ||
+      (cfg.indoorGarage !== false && detectIndoorGarageMode(o, bev, grid, st, dt))
+    );
+    const rampBias = indoorGarage ? computeRampExitBias(o) : 0.0;
+
     const sMaxFwd = clamp(Math.max(vAbs, 3.0) * 1.4, 8.0, 28.0);
     const fwdSteps = Math.min(22, Math.max(16, Math.ceil(sMaxFwd / 0.55)));
     let bestFwd = null, bestGoalAlignedClear = 0.0;
@@ -303,6 +435,7 @@
       const cand = evaluateRollout({
         kappa: FWD_KAPPAS[i], isReverse: false, sMax: sMaxFwd, steps: fwdSteps,
         vEval: Math.max(vAbs, 3.0), grid, bev, tracks, targetSteer, prevKappaNorm: st.prevKappaNorm,
+        indoorGarage, rampBias,
       });
       if (!bestFwd || cand.score > bestFwd.score) bestFwd = cand;
       if (Math.abs(cand.kNorm - targetSteer) <= 0.45 && cand.clearDist > bestGoalAlignedClear) bestGoalAlignedClear = cand.clearDist;
@@ -315,31 +448,38 @@
       const cand = evaluateRollout({
         kappa: REV_KAPPAS[i], isReverse: true, sMax: sMaxRev, steps: revSteps,
         vEval: 2.6, grid, bev, tracks, targetSteer, prevKappaNorm: st.prevKappaNorm,
+        indoorGarage, rampBias: 0.0,
       });
       if (!bestRev || cand.score > bestRev.score) bestRev = cand;
     }
 
     const wpNow = Boolean(bev.wallPinZeroMotion === true || bev.l5ContactLocked === true);
     const minTtcSec = readFinite(bev.minTtcSec, 99.0);
-    const vCruise = clamp(readFinite(cfg.vCruiseMps, 15.0), 4.0, 24.0);
+    const vCruise = indoorGarage
+      ? Math.min(4.8, clamp(readFinite(cfg.vCruiseMps, 15.0), 3.0, 24.0))
+      : clamp(readFinite(cfg.vCruiseMps, 15.0), 4.0, 24.0);
     const aComfort = clamp(readFinite(cfg.aComfort, 4.2), 1.5, 8.0);
     const aLatMax = clamp(readFinite(cfg.aLatMax, 4.8), 2.0, 8.5);
     const maxRevL2 = clamp(readFinite(cfg.maxRevL2, 0.42), 0.20, 0.42);
+    const maxCruiseStepLx = clamp(readFinite(cfg.maxCruiseStepLx, 0.14), 0.06, 0.35);
 
-    const allFwdBlocked = bestFwd.clearDist < 2.50 && !dynCrossYield;
-    if ((allFwdBlocked || (wpNow && bestFwd.clearDist < 3.5 && !dynCrossYield)) && vMps < 0.75) st.stuckFwdSec += dt;
+    const blkFwdThr = indoorGarage ? 2.85 : 2.50;
+    const allFwdBlocked = bestFwd.clearDist < blkFwdThr && !dynCrossYield;
+    if ((allFwdBlocked || (wpNow && bestFwd.clearDist < 3.8 && !dynCrossYield)) && vMps < 0.75) st.stuckFwdSec += dt;
     else if (bestFwd.clearDist >= 4.2) st.stuckFwdSec = 0.0;
 
-    const revExitOpen = Boolean(bestGoalAlignedClear >= 6.5 || (bestFwd.clearDist >= 9.0 && Math.abs(targetSteer) < 0.65));
+    const revExitOpen = indoorGarage
+      ? Boolean(bestGoalAlignedClear >= 4.8 || (bestFwd.clearDist >= 5.5 && Math.abs(targetSteer) < 0.75))
+      : Boolean(bestGoalAlignedClear >= 6.5 || (bestFwd.clearDist >= 9.0 && Math.abs(targetSteer) < 0.65));
     const wantReverse = Boolean(
       !dynCrossYield && (
         (st.reverseModeSec > 0 && !revExitOpen && st.reverseModeSec < 4.5 && bestRev.clearDist >= 1.85) ||
         (allFwdBlocked && vMps <= 0.65 && (bestRev.clearDist >= 1.85 || !st.rearPeekDone)) ||
-        (st.stuckFwdSec >= 0.35 && vMps <= 0.65 && bestRev.clearDist >= 1.85)
+        (st.stuckFwdSec >= (indoorGarage ? 0.25 : 0.35) && vMps <= 0.65 && bestRev.clearDist >= 1.85)
       )
     );
 
-    let outLx = 0.0, outR2 = 0.0, outL2 = 0.0, outBtns = [], outTag = "pos:mpc_lattice_cruise", vTarget = 0.0;
+    let outLx = 0.0, outR2 = 0.0, outL2 = 0.0, outBtns = [], outTag = indoorGarage ? "pos:mpc_garage_crawl" : "pos:mpc_lattice_cruise", vTarget = 0.0;
 
     if (dynCrossYield) {
       outLx = clamp(st.prevLx + clamp(clamp(targetSteer * 0.32, -0.25, 0.25) - st.prevLx, -4.0 * dt, 4.0 * dt), -1.0, 1.0);
@@ -362,39 +502,70 @@
           const revScale = bestRev.clearDist < 3.2 ? 0.60 : (bestRev.clearDist < 5.0 ? 0.80 : 1.0);
           const vRevCap = Math.min(2.6, Math.sqrt(2.0 * 2.2 * Math.max(0.0, bestRev.clearDist - 1.75)));
           if (-vMps >= vRevCap + 0.35) { outR2 = 0.28; outTag = "pos:mpc_rev_brake"; }
-          else { outL2 = (-vMps >= vRevCap) ? 0.0 : clamp(maxRevL2 * revScale, 0.22, maxRevL2); outTag = "pos:mpc_gentle_reverse"; }
+          else { outL2 = (-vMps >= vRevCap) ? 0.0 : clamp(maxRevL2 * revScale, 0.22, maxRevL2); outTag = indoorGarage ? "pos:mpc_garage_rev_escape" : "pos:mpc_gentle_reverse"; }
         }
       }
     } else {
       if (st.reverseModeSec > 0) { st.reverseModeSec = 0; st.rearPeekSec = 0; st.rearPeekDone = false; }
+      // Extend clear lookahead up to 22m ONLY on genuinely wide-open gentle/straight arcs
+      // (`|kappa| <= 0.06`, `minSoft >= 0.90`, `bestFwd` reached 100% of `sMaxFwd` with zero obstacle hit),
+      // using 0.50m Nyquist steps so cluttered parking-lot poles/cars NEVER get stepped over!
+      let effClearForR2 = bestFwd.clearDist;
+      if (bestFwd.clearDist >= sMaxFwd - 0.15 && sMaxFwd < 22.0 && Math.abs(bestFwd.kappa) <= 0.06 && bestFwd.minSoft >= 0.90) {
+        if (grid) {
+          let ePx = 0.0, ePy = 0.0, eTh = 0.0, extClear = 22.0;
+          const eKap = bestFwd.kappa;
+          for (let es = 0.5; es <= 22.0; es += 0.5) {
+            const dThE = eKap * 0.5;
+            ePx += Math.sin(eTh + 0.5 * dThE) * 0.5;
+            ePy += Math.cos(eTh + 0.5 * dThE) * 0.5;
+            eTh += dThE;
+            if (evalPoseOnGrid(grid, ePx, ePy, eTh, false).col) { extClear = es - 0.5; break; }
+          }
+          effClearForR2 = Math.max(bestFwd.clearDist, extClear);
+        } else {
+          effClearForR2 = Math.max(bestFwd.clearDist, readFinite(bev.bestFwdClearM, bestFwd.clearDist));
+        }
+      }
       const stopMargin = bestFwd.hitDyn ? 3.5 : 2.15;
-      const vDist = bestFwd.clearDist <= (stopMargin + 0.25) ? 0.0 : Math.sqrt(2.0 * aComfort * Math.max(0.0, bestFwd.clearDist - stopMargin));
+      const vDist = effClearForR2 <= (stopMargin + 0.25) ? 0.0 : Math.sqrt(2.0 * aComfort * Math.max(0.0, effClearForR2 - stopMargin));
       const vCurv = Math.sqrt(aLatMax / Math.max(Math.abs(bestFwd.kappa), 0.01));
       const vTurn = turnAheadDeg >= 45.0 ? clamp(12.5 - 0.07 * turnAheadDeg, 5.5, vCruise) : vCruise;
       const vSoft = bestFwd.minSoft < 0.60 ? Math.min(vCruise, 5.2 + 8.0 * bestFwd.minSoft) : vCruise;
       const vTtc = minTtcSec < 2.5 ? Math.max(0.0, vAbs * clamp((minTtcSec - 0.6) / 1.9, 0.0, 1.0)) : vCruise;
       vTarget = Math.min(vCruise, vDist, vCurv, vTurn, vSoft, vTtc);
 
-      const maxStepLx = (Math.abs(bestFwd.kNorm) > 0.55 || bestFwd.clearDist < 5.0 ? 5.2 : 3.8) * dt;
+      // FSM v225 Smoothness (`Goal #4`): strict `max |Δlx| <= 0.14/tick` during open normal cruising;
+      // faster emergency slew ONLY when obstacle clearance < 6.5m, side clearance < 1.0m, dynamic hazard, or tight escape!
+      const urgentSteerNow = Boolean(bestFwd.clearDist < 6.5 || bestFwd.hitDyn || bestFwd.minSoft < 1.0 || Math.abs(bestFwd.kNorm) > 0.68);
+      const maxStepLx = urgentSteerNow ? (5.2 * dt) : Math.min(maxCruiseStepLx, 2.8 * dt);
       outLx = clamp(st.prevLx + clamp(bestFwd.kNorm - st.prevLx, -maxStepLx, maxStepLx), -1.0, 1.0);
 
+      // Speed-adaptive clear-arc R2 throttle envelope + strict <= 0.28 indoor multi-story garage cap!
+      let clearR2Cap = 0.82;
+      if (effClearForR2 < 6.0) clearR2Cap = 0.25;
+      else if (effClearForR2 < 20.0) clearR2Cap = clamp(0.25 + ((effClearForR2 - 6.0) / 14.0) * 0.35, 0.25, 0.60);
+      if (indoorGarage) clearR2Cap = Math.min(clearR2Cap, 0.28);
+
       if (vMps < -0.25) {
-        outR2 = bestFwd.clearDist >= 2.25 ? 0.35 : 0.0;
+        outR2 = bestFwd.clearDist >= 2.25 ? Math.min(0.35, clearR2Cap) : 0.0;
         outTag = "pos:mpc_exit_reverse";
-      } else if (bestFwd.clearDist < 2.25) {
+      } else if (bestFwd.clearDist < 2.60) {
         outL2 = vMps > 0.45 ? clamp(0.48 + 0.09 * vMps, 0.48, 0.90) : 0.0;
         outTag = outL2 > 0 ? "pos:mpc_emergency_brake" : "pos:mpc_clearance_hold";
       } else {
         const vErr = vTarget - vMps;
         if (vErr > 0.15) {
-          const rawR2 = clamp(0.18 + 0.085 * vErr + 0.018 * vTarget, 0.12, 0.82);
-          outR2 = clamp(st.prevR2 + clamp(rawR2 - st.prevR2, -3.0 * dt, 3.0 * dt), 0.0, 0.82);
-          outTag = Math.abs(bestFwd.kNorm) >= 0.35 ? "pos:mpc_lattice_turn" : "pos:mpc_lattice_cruise";
+          const rawR2 = clamp(0.18 + 0.085 * vErr + 0.018 * vTarget, 0.12, clearR2Cap);
+          outR2 = clamp(st.prevR2 + clamp(rawR2 - st.prevR2, -3.0 * dt, 3.0 * dt), 0.0, clearR2Cap);
+          outTag = indoorGarage
+            ? "pos:mpc_garage_crawl"
+            : (Math.abs(bestFwd.kNorm) >= 0.35 ? "pos:mpc_lattice_turn" : "pos:mpc_lattice_cruise");
         } else if (vErr < -0.50 && vMps > 0.55) {
           outL2 = clamp(0.28 + 0.22 * Math.abs(vErr), 0.28, 0.90);
           outTag = "pos:mpc_speed_brake";
         } else {
-          outTag = "pos:mpc_coast";
+          outTag = indoorGarage ? "pos:mpc_garage_crawl" : "pos:mpc_coast";
         }
       }
       st.prevKappaNorm = bestFwd.kNorm;
@@ -412,8 +583,10 @@
       lx: outLx, ly: 0, rx: 0, ry: 0, r2: outR2, l2: outL2, buttons: outBtns, stage: "driving", tag: outTag,
       debug: {
         mode: dynCrossYield ? "yield" : (wantReverse ? "reverse" : "forward"),
+        indoorGarage: indoorGarage,
         bestFwdClearM: Number(bestFwd.clearDist.toFixed(2)), bestFwdSoftM: Number(bestFwd.minSoft.toFixed(2)),
-        bestFwdKappa: bestFwd.kappa, bestRevClearM: Number(bestRev.clearDist.toFixed(2)),
+        bestFwdKappa: bestFwd.kappa, bestFwdWalkedFrac: Number(bestFwd.walkedFrac.toFixed(2)),
+        bestRevClearM: Number(bestRev.clearDist.toFixed(2)),
         vTargetMps: Number(vTarget.toFixed(2)), hasGrid: Boolean(grid), gridH: grid ? grid.h : 0,
       },
     };
@@ -435,7 +608,8 @@
   }
 
   globalThis.__FSM_LATTICE_MPC__ = {
-    FWD_KAPPAS, REV_KAPPAS, createMpcState, resetMpcState, planLatticeMPC, extractGrid, sampleGridCode, decodeBase64U8,
+    FWD_KAPPAS, REV_KAPPAS, createMpcState, resetMpcState, planLatticeMPC,
+    detectIndoorGarageMode, sampleWalkedFlatArcFrac, extractGrid, sampleGridCode, decodeBase64U8,
   };
   if (typeof registerSkill === "function") registerSkill("unified_lattice_mpc", unified_lattice_mpc_drive);
 })();

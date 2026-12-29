@@ -6146,6 +6146,8 @@
           let getawayHighMmSec = 0;
           let getawayBusRollSec = 0;
           const getawayCbfState = { parallaxDwellSec: 0.0, emaParFrontMinM: 32.0, stallRevSec: 0.0 };
+          const MPC_G = globalThis.__FSM_LATTICE_MPC__;
+          const getawayMpcState = (MPC_G && typeof MPC_G.createMpcState === "function") ? MPC_G.createMpcState() : null;
           let getawayBrakePulseSec = 0;
           let getawayBrakeCooldownSec = 0;
           while (
@@ -6204,6 +6206,36 @@
             const bevG = (ctx.obs && ctx.obs.bev && typeof ctx.obs.bev === "object")
               ? ctx.obs.bev
               : ((ctx.obs && ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+            // FSM v225 (#2265): Wire Unified Lattice MPC into post-steal getaway whenever 112x64/96x64 BEV grid
+            // OR indoor multi-story concrete garage is active, keeping BEV CBF as final un-bypassable safety backstop!
+            let getawayMpcRevExempt = false;
+            if (bevG && MPC_G && typeof MPC_G.planLatticeMPC === "function" && getawayMpcState) {
+              const mpcGridG = typeof MPC_G.extractGrid === "function" ? MPC_G.extractGrid(bevG) : null;
+              const indoorGarageG = Boolean(
+                typeof MPC_G.detectIndoorGarageMode === "function" &&
+                MPC_G.detectIndoorGarageMode(ctx.obs, bevG, mpcGridG, getawayMpcState, gdtPre)
+              );
+              if (mpcGridG !== null || indoorGarageG) {
+                const mpcActG = MPC_G.planLatticeMPC(
+                  Object.assign({}, ctx.obs, { dt: gdtPre, egoSpeed: egoGHas ? egoGSpd : 0.0 }),
+                  getawayMpcState,
+                  { indoorGarage: indoorGarageG, maxCruiseStepLx: 0.14, enableRearPeek: false }
+                );
+                const mTagG = String(mpcActG && mpcActG.tag ? mpcActG.tag : "pos:mpc_steal_getaway");
+                if (mTagG.indexOf("pos:mpc_reset:") !== 0) {
+                  getawayLx = Number(mpcActG.lx) || 0;
+                  getawayOutR2 = Math.min(Number(mpcActG.r2) || 0, indoorGarageG ? 0.28 : getawayR2);
+                  getawayOutL2 = Number(mpcActG.l2) || 0;
+                  getawayTag = mTagG;
+                  getawayMpcRevExempt = Boolean(
+                    mTagG.indexOf("mpc_gentle_reverse") >= 0 ||
+                    mTagG.indexOf("mpc_garage_rev_escape") >= 0 ||
+                    mTagG.indexOf("mpc_rev_stop") >= 0 ||
+                    mTagG.indexOf("mpc_rev_brake") >= 0
+                  );
+                }
+              }
+            }
             if (bevG && optHelpersG && typeof optHelpersG.computeFinalBevSafetyCBF === "function") {
               const gHasMmPre = ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
               const gMmPre = gHasMmPre ? Number(ctx.obs.minimapDiff) : 99.0;
@@ -6223,10 +6255,10 @@
                 egoSpeed: egoGSpd,
                 actLx: getawayLx,
                 actR2: getawayOutR2,
-                actL2: 0.0,
+                actL2: getawayOutL2,
                 canBrakeFwd: canBrakeFwdG,
                 fwdBrakeCooldownSec: getawayBrakeCooldownSec,
-                isExempt: false,
+                isExempt: getawayMpcRevExempt,
               });
               if (cbfG.applied) {
                 getawayLx = cbfG.lx;
@@ -6236,7 +6268,7 @@
                   getawayTag = "pos:" + cbfG.tag;
                 }
               }
-              if (getawayOutL2 > 0.05) {
+              if (!getawayMpcRevExempt && getawayOutL2 > 0.05) {
                 if (getawayBrakeCooldownSec > 0) {
                   getawayOutL2 = 0.0;
                 } else {
@@ -6247,10 +6279,10 @@
                     getawayOutL2 = 0.0;
                   }
                 }
-              } else {
+              } else if (!getawayMpcRevExempt) {
                 getawayBrakePulseSec = Math.max(0, getawayBrakePulseSec - gdtPre * 2.0);
               }
-              if (cbfG.r2Cap < 1.0 && getawayOutR2 > cbfG.r2Cap) {
+              if (!getawayMpcRevExempt && cbfG.r2Cap < 1.0 && getawayOutR2 > cbfG.r2Cap) {
                 getawayOutR2 = cbfG.r2Cap;
               }
               if (getawayOutL2 > 0.05) getawayOutR2 = 0.0;

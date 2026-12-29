@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "bundleVersion": "2026.12.29-sprint-v224-maze-budget-nadir-pause-probe-cbf",
+  "bundleVersion": "2026.12.29-sprint-v225-lattice-mpc-smooth-garage-walkedflat",
   "description": "100% SF End-to-End Sell Car + Survival SFs (evade_police_sf, swim_to_shore_sf) dependency-ordered hot-load bundle for 0.2s pit-stop deployment via POST /api/v3/fsm/load.",
   "loadEndpoint": "/api/v3/fsm/load",
   "overridesEndpoint": "/api/v3/fsm/overrides",
@@ -19,6 +19,7 @@
     "skill_lock_and_approach.js",
     "skill_survival_sf.js",
     "steal_car.js",
+    "unified_lattice_mpc.js",
     "opt_a_toggle_shield.js",
     "steal_and_sell_car.js",
     "active_spatial_explore.js"
@@ -35,6 +36,7 @@
     "swim_to_shore_sf",
     "k3_hotwire",
     "steal_car",
+    "unified_lattice_mpc",
     "opt_a_toggle_shield",
     "sell_car_menu",
     "set_paynspray_waypoint",
@@ -58,6 +60,7 @@
       "skill_lock_and_approach.js",
       "skill_survival_sf.js",
       "steal_car.js",
+      "unified_lattice_mpc.js",
       "opt_a_toggle_shield.js",
       "steal_and_sell_car.js",
       "active_spatial_explore.js"
