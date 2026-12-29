@@ -5712,7 +5712,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 rxNorm: prevRxN,
                 ryNorm: prevRyN,
                 camPitchEstDeg: Double(v3Snap.camPitchEst),
-                topdownProb: visionCamPose3[2]
+                topdownProb: visionCamPose3[2],
+                isOnFoot: (s1.state == .onFoot || s1.state == .inCombat)
             )
             if previewRelay.hasBEVSubscriber || previewRelay.hasBEV3DSubscriber {
                 let shouldPub: Bool = lock.withLock {
@@ -6110,7 +6111,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 rxNorm: shRx,
                 ryNorm: shRy,
                 camPitchEstDeg: shPitchEstDeg,
-                topdownProb: shadowCamPose3[2]
+                topdownProb: shadowCamPose3[2],
+                isOnFoot: (s1.state == .onFoot || s1.state == .inCombat)
             )
             if previewRelay.hasBEVSubscriber || previewRelay.hasBEV3DSubscriber {
                 let shouldPub: Bool = lock.withLock {

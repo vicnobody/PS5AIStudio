@@ -371,6 +371,12 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev25cm_v35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() }
     }
+    @Test func bev25cm_v36Persistent360SpinRetentionRearMemoryAndVisualGyro() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV36Persistent360SpinRetentionRearMemoryAndVisualGyro() }
+    }
+    @Test func bev25cm_v36b50fpsDuplicateFrameVisualGyroOnFootOdometryAndAvatarMask() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV36b50fpsDuplicateFrameVisualGyroOnFootOdometryAndAvatarMask() }
+    }
     @Test func lint_fixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap() throws {
         try runSkipping { try RealFrameOfflineLintTests().testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap() }
     }
@@ -454,6 +460,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo", { try V3MetalBEVOccupancyTests().testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() }),
         ("V3MetalBEVOccupancyTests.testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard", { try V3MetalBEVOccupancyTests().testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() }),
         ("V3MetalBEVOccupancyTests.testV36Persistent360SpinRetentionRearMemoryAndVisualGyro", { try V3MetalBEVOccupancyTests().testV36Persistent360SpinRetentionRearMemoryAndVisualGyro() }),
+        ("V3MetalBEVOccupancyTests.testV36b50fpsDuplicateFrameVisualGyroOnFootOdometryAndAvatarMask", { try V3MetalBEVOccupancyTests().testV36b50fpsDuplicateFrameVisualGyroOnFootOdometryAndAvatarMask() }),
         ("RealFrameOfflineLintTests.testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap", { try RealFrameOfflineLintTests().testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap() }),
         ("RealFrameOfflineLintTests.testFixture2OpenStreetCleanDrivingClearCorridorAndHighSpeedVeto", { try RealFrameOfflineLintTests().testFixture2OpenStreetCleanDrivingClearCorridorAndHighSpeedVeto() }),
         ("RealFrameOfflineLintTests.testFixture3FenceWallApproachRealMetalPlaneParallaxDetection", { try RealFrameOfflineLintTests().testFixture3FenceWallApproachRealMetalPlaneParallaxDetection() }),
@@ -516,6 +523,7 @@ public func ps5_run_offline_lint_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo", { try V3MetalBEVOccupancyTests().testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() }),
         ("V3MetalBEVOccupancyTests.testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard", { try V3MetalBEVOccupancyTests().testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() }),
         ("V3MetalBEVOccupancyTests.testV36Persistent360SpinRetentionRearMemoryAndVisualGyro", { try V3MetalBEVOccupancyTests().testV36Persistent360SpinRetentionRearMemoryAndVisualGyro() }),
+        ("V3MetalBEVOccupancyTests.testV36b50fpsDuplicateFrameVisualGyroOnFootOdometryAndAvatarMask", { try V3MetalBEVOccupancyTests().testV36b50fpsDuplicateFrameVisualGyroOnFootOdometryAndAvatarMask() }),
         ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
         ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
     ]

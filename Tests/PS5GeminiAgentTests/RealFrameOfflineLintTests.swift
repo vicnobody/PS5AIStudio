@@ -248,7 +248,7 @@ final class RealFrameOfflineLintTests: XCTestCase {
                 topdownProb: fm.topdownProb
             )
             assertFiniteSnapshot(snap, label: "\(fixtureName)#\(idx)")
-            XCTAssertEqual(snap.bevSubVersion, "3.6-persistent-360")
+            XCTAssertEqual(snap.bevSubVersion, "3.6b-persistent-360")
             XCTAssertEqual(snap.bevRangeM, 32.0, accuracy: 1e-6)
             XCTAssertEqual(snap.bevRearRangeM, 12.0, accuracy: 1e-6)
             XCTAssertEqual(snap.bevHalfWidthM, 12.0, accuracy: 1e-6)

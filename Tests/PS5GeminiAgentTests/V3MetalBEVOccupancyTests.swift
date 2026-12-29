@@ -424,7 +424,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                     && (typeof b.bestRevDir === "number")
                     && (typeof b.bevGpuMs === "number")
                     && (b.bevVersion === 3)
-                    && (b.bevSubVersion === "3.6-persistent-360")
+                    && (b.bevSubVersion === "3.6b-persistent-360")
                     && (b.bevRangeM === 32)
                     && (b.bevHalfWidthM === 12)
                     && (typeof b.parallaxCells === "number")
@@ -928,7 +928,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             )
         }
         XCTAssertTrue(snapBridge.bev3dVoxelActive, "BEV V3.5 must report bev3dVoxelActive=true")
-        XCTAssertEqual(snapBridge.bevSubVersion, "3.6-persistent-360")
+        XCTAssertEqual(snapBridge.bevSubVersion, "3.6b-persistent-360")
         XCTAssertGreaterThan(snapBridge.overheadCells, 10, "Overhead bridge deck (`bins 6..7 >= 2.10m`) MUST populate overheadCells > 10 (got \(snapBridge.overheadCells))")
         XCTAssertEqual(snapBridge.frontStaticMax, 0.0, accuracy: 0.05, "Overhead bridge deck (`>= 2.10m`) must NEVER trigger front static red wall!")
         XCTAssertGreaterThanOrEqual(snapBridge.bestFwdClearM, 5.25, "Open road beneath overhead bridge deck MUST keep full 5.5m DWA clearance!")
@@ -1073,7 +1073,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 r2Norm: 0.85, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
             )
         }
-        XCTAssertEqual(snapFast.bevSubVersion, "3.6-persistent-360")
+        XCTAssertEqual(snapFast.bevSubVersion, "3.6b-persistent-360")
         XCTAssertGreaterThanOrEqual(snapFast.dwaHorizonM, 24.0, "High-speed V3.6 DWA horizon must adapt up to ~24.8m (got \(snapFast.dwaHorizonM))")
         XCTAssertGreaterThanOrEqual(snapFast.bestFwdClearM, 24.0, "Open 32m highway must report bestFwdClearM >= 24.0m (got \(snapFast.bestFwdClearM))")
         XCTAssertEqual(snapFast.farCells, 0, "Open highway far zone must have 0 false farCells")
@@ -1573,7 +1573,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             bevVersion: 3, minTtcSec: 2.4, tracks: [showcaseTrack], pitchDeg: 0.8,
             minimapPriorActive: true, minimapRoadCells: 520, minimapBldgCells: 180,
             predDwaBlockedArcs: 1, modelDepthVersion: "dav2",
-            bevSubVersion: "3.6-persistent-360", bev3dVoxelActive: true,
+            bevSubVersion: "3.6b-persistent-360", bev3dVoxelActive: true,
             overheadCells: 180, l5ContactLocked: true, l5ContactCells: 6,
             cmdArcIdx: 4, cmdArcClearM: 5.2, cmdArcBlocked: true,
             corroboratedAebFlag: false, dwaHorizonM: 25.0, farCells: 96, lowCurbCells: 110,
@@ -1746,7 +1746,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 r2Norm: 0.90, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
             )
         }
-        XCTAssertEqual(snap32Open.bevSubVersion, "3.6-persistent-360")
+        XCTAssertEqual(snap32Open.bevSubVersion, "3.6b-persistent-360")
         XCTAssertEqual(snap32Open.bevRangeM, 32.0, accuracy: 1e-6)
         XCTAssertEqual(snap32Open.bevRearRangeM, 12.0, accuracy: 1e-6)
         XCTAssertEqual(snap32Open.bevHalfWidthM, 12.0, accuracy: 1e-6)
@@ -2201,7 +2201,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.10, nowTs: Double(i) * 0.10
             )
         }
-        XCTAssertEqual(snap0.bevSubVersion, "3.6-persistent-360")
+        XCTAssertEqual(snap0.bevSubVersion, "3.6b-persistent-360")
         XCTAssertEqual(snap0.bevRearRangeM, 12.0, accuracy: 1e-6)
         let cells0 = sensor.currentGridFrame.compactCells112x64
         var fwdWallIndices0: [Int] = []
@@ -2280,5 +2280,142 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         let (topPNG, orbPNG) = V3MetalBEVVoxel3DRenderer.shared.render360SnapshotPairPNGData(frame: sensor.currentGridFrame, width: 640, height: 480)
         XCTAssertGreaterThan(topPNG?.count ?? 0, 5_000, "Top-Down 360° 3D Voxel PNG must render cleanly")
         XCTAssertGreaterThan(orbPNG?.count ?? 0, 5_000, "Orbit 360° 3D Voxel PNG must render cleanly")
+    }
+
+    func testV36b50fpsDuplicateFrameVisualGyroOnFootOdometryAndAvatarMask() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+
+        // Helper: 256x144 BGRA synthetic skyline rotated by exact spherical pinhole angle `yawRad` (`GYRO_FX = 154.4px`)
+        func makeSkylineBGRA(yawRad: Double) throws -> CVPixelBuffer {
+            let w = 256, h = 144
+            var pbOpt: CVPixelBuffer?
+            let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:]]
+            let st = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt)
+            XCTAssertEqual(st, kCVReturnSuccess)
+            let pb = try XCTUnwrap(pbOpt)
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let gyroFx = 154.4
+            let cx = 127.5
+            for y in 0..<h {
+                let row = base.advanced(by: y * bpr)
+                for x in 0..<w {
+                    let v: UInt8
+                    if y < 56 {
+                        let az = yawRad + atan((Double(x) - cx) / gyroFx)
+                        let sig = 0.5 + 0.25 * sin(az * 7.0) + 0.15 * cos(az * 17.0 + 0.6) + 0.10 * sin(az * 29.0 - 0.4)
+                        let buildingMod = (y > 26 && sin(az * 11.0 + 0.3) > 0.15) ? 0.55 : 1.0
+                        v = UInt8(max(12, min(245, Int((sig * buildingMod) * 230.0))))
+                    } else {
+                        v = 90
+                    }
+                    row[x * 4 + 0] = v
+                    row[x * 4 + 1] = v
+                    row[x * 4 + 2] = v
+                    row[x * 4 + 3] = 255
+                }
+            }
+            return pb
+        }
+
+        // 1) BUG #1: 50 FPS Stream with 66.7% Identical Duplicate Frames (2 dupes per 1 unique 30Hz step!) + Phantom `egoSpeed = 0.31`:
+        //    Previously under-integrated by -38.6% (`221° / 360°`) & drifted 40m! Keyframe-anchored gyro must hit `|err| <= 3%` & `egoSpeedMps == 0.0`!
+        let totalUniqueSteps = 120
+        let totalFrames50 = totalUniqueSteps * 3 // 360 frames @ 50 FPS = 7.2s, 66.7% exact duplicates!
+        var lastSpinSnap = V3BEV25cmSnapshot.empty
+        var curPB = try makeSkylineBGRA(yawRad: 0.0)
+        for f in 0...totalFrames50 {
+            if f % 3 == 0 {
+                let step = f / 3
+                let yaw = (Double(step) / Double(totalUniqueSteps)) * (2.0 * Double.pi)
+                curPB = try makeSkylineBGRA(yawRad: yaw)
+            }
+            lastSpinSnap = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.31, flowMagMean: 0.008, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.020, nowTs: 10.0 + Double(f) * 0.020,
+                pixelBuffer: curPB, minimapVisible: false, rxNorm: 0.72, isOnFoot: true
+            )
+            XCTAssertEqual(lastSpinSnap.egoSpeedMps, 0.0, accuracy: 1e-6, "Standing on foot MUST ignore phantom car egoSpeed=0.31!")
+        }
+        let spinErrPct = abs(lastSpinSnap.cumulativeYawDeg - 360.0) / 360.0 * 100.0
+        print(String(format: "[V3.6b 50fps 67%%-Dup Gyro] cumYaw=%.2f° (err=%.2f%%) visYaw=%.3f rad/s",
+                     lastSpinSnap.cumulativeYawDeg, spinErrPct, lastSpinSnap.visualYawRadS))
+        XCTAssertLessThanOrEqual(spinErrPct, 4.0, "50 FPS 67%-duplicate spin MUST integrate within <= 4% of 360° (got \(lastSpinSnap.cumulativeYawDeg)°)")
+        XCTAssertEqual(lastSpinSnap.bevSubVersion, "3.6b-persistent-360")
+
+        // 2) BUG #2: On-Foot Walking Translation Odometry (`ly=-0.65`) + Wall-Pin Stop (`flowMag < 0.0025`):
+        sensor.reset()
+        let walkSnap = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.008, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.020, nowTs: 30.0,
+            lyNorm: -0.65, isOnFoot: true
+        )
+        XCTAssertGreaterThan(walkSnap.egoSpeedMps, 1.45, "On-foot walking at ly=-0.65 must report ~1.61 m/s (got \(walkSnap.egoSpeedMps))")
+        XCTAssertLessThan(walkSnap.egoSpeedMps, 1.85)
+        XCTAssertFalse(walkSnap.wallPinZeroMotion, "Actively walking on foot with flowMag=0.008 must NOT be wall-pinned")
+        let walkDict = walkSnap.toDictionary()
+        XCTAssertGreaterThan(walkDict["egoSpeed"] as? Double ?? 0.0, 1.45, "toDictionary() MUST export egoSpeed for ps5_sandbox_probe.py!")
+
+        let pinSnap = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.001, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.020, nowTs: 30.02,
+            lyNorm: -0.65, isOnFoot: true
+        )
+        XCTAssertEqual(pinSnap.egoSpeedMps, 0.0, accuracy: 1e-6, "Wall-pinned on-foot walk (flowMag=0.001) MUST stop cleanly at 0.0 m/s")
+        XCTAssertTrue(pinSnap.wallPinZeroMotion)
+
+        // 3) BUG #3A: On-Foot Ego-Body Self-Hit Mask (`SEM_PERSON` + CenterNet `ci == 1` at protagonist silhouette -> 0 self-hit!):
+        sensor.reset()
+        let (depAvatar, semAvatar, hmAvatar, whAvatar) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semAvatar, cls: 7, x0: 84, x1: 142, y0: 30, y1: 140, logitHi: 7.0)
+        setDepthRect(depAvatar, val: 0.85, x0: 84, x1: 142, y0: 30, y1: 140)
+        let hmPtr = hmAvatar.dataPointer.assumingMemoryBound(to: Float16.self)
+        let whPtr = whAvatar.dataPointer.assumingMemoryBound(to: Float16.self)
+        let detStrideC = 36 * 64
+        // CenterNet person peak at cx=0.45 (gx=29), cy=0.60 (gy=22), bw=0.22, bh=0.58 -> vBot=0.89 (Jason!)
+        hmPtr[1 * detStrideC + 22 * 64 + 29] = Float16(3.5)
+        whPtr[0 * detStrideC + 22 * 64 + 29] = Float16(0.22)
+        whPtr[1 * detStrideC + 22 * 64 + 29] = Float16(0.58)
+        var avatarSnap = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            avatarSnap = sensor.update(
+                depthArr: depAvatar, semArr: semAvatar, detHmArr: hmAvatar, detWhArr: whAvatar,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.008, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.020, nowTs: 40.0 + Double(i) * 0.020,
+                lyNorm: -0.65, isOnFoot: true
+            )
+        }
+        XCTAssertEqual(avatarSnap.dynCells, 0, "On-foot protagonist avatar MUST produce 0 dynCells self-hit (got \(avatarSnap.dynCells))")
+        XCTAssertGreaterThanOrEqual(avatarSnap.cmdArcClearM, 7.0, "On-foot open lot MUST NOT report 0.38m self-hit (got \(avatarSnap.cmdArcClearM)m)")
+
+        // 4) BUG #3B: On-Foot Parked Car (`SEM_VEHICLE` + stationary CenterNet `ci == 0` @ fwd=7.5m -> Persistent STATIC red, NOT yellow dyn!):
+        sensor.reset()
+        let (depCar, semCar, hmCar, whCar) = try makeOpenRoadFrame(dataType: .float16)
+        // Parked car at zCam=12.0m (fwd=7.5m, lat=+2.2m -> u≈162, vBot≈101, vTop≈77)
+        setSemRect(semCar, cls: 3, x0: 148, x1: 184, y0: 76, y1: 102, logitHi: 7.0)
+        setDepthRect(depCar, val: 0.45, x0: 148, x1: 184, y0: 76, y1: 102)
+        let hmCarPtr = hmCar.dataPointer.assumingMemoryBound(to: Float16.self)
+        let whCarPtr = whCar.dataPointer.assumingMemoryBound(to: Float16.self)
+        hmCarPtr[0 * detStrideC + 22 * 64 + 41] = Float16(3.5)
+        whCarPtr[0 * detStrideC + 22 * 64 + 41] = Float16(0.16)
+        whCarPtr[1 * detStrideC + 22 * 64 + 41] = Float16(0.18)
+        var carSnap = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            carSnap = sensor.update(
+                depthArr: depCar, semArr: semCar, detHmArr: hmCar, detWhArr: whCar,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.008, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.020, nowTs: 50.0 + Double(i) * 0.020,
+                lyNorm: -0.65, isOnFoot: true
+            )
+        }
+        XCTAssertGreaterThan(carSnap.staticCells, 4, "On-foot parked car MUST lock into persistent staticCells (got \(carSnap.staticCells))")
+        XCTAssertEqual(carSnap.dynCells, 0, "On-foot parked car MUST NOT smear yellow dynCells (got \(carSnap.dynCells))")
     }
 }

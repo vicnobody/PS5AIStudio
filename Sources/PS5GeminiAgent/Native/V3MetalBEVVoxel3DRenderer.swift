@@ -630,7 +630,8 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                     let zm: UInt8 = hasZMask ? zMasks[idx] : 0
                     let pm: UInt8 = hasParMask ? parMasks[idx] : 0
                     let isParallaxHit = (pm >= 90) && (v < 245)
-                    let isPureRoad = (v >= 1 && v <= 49) && !isParallaxHit
+                    let isPaintStripe = (v == 49) && !isParallaxHit
+                    let isPureRoad = (v >= 1 && v <= 48) && !isParallaxHit
                     if !isPureRoad {
                         flushRoadRun(endExclusive: c)
                     }
@@ -644,6 +645,15 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                         if roadRunStart < 0 { roadRunStart = c }
                         roadRunSumV += Float(v)
                         roadRunCount += 1
+                    } else if isPaintStripe {
+                        // BEV V3.6b Painted Parking-Stall / Lane Ground Marking (`enc == 49`, drivable road!)
+                        pushOpaque(
+                            cx: latM, cy: 0.022, cz: fwdM,
+                            hx: hx * 1.02, hy: 0.018, hz: hz * 1.03,
+                            col: SIMD4<Float>(0.78, 0.84, 0.90, 1.0),
+                            edge: SIMD4<Float>(0.94, 0.97, 1.00, 0.70),
+                            bevel: 0.25
+                        )
                     } else if v >= 245 {
                         // L5 Contact Memory Bumper Lock (vivid pulsing magenta block!)
                         let h: Float = 0.78 + 0.22 * pulse
