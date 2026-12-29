@@ -1364,7 +1364,355 @@ function runFixture15FenceStripAndSemiCab() {
 }
 
 // ============================================================================
-// Execute All 15 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287 Gates
+// Gate 16 (FSM v225d): Real E288 c08 + c06 Runaway Reverse Cap + Off-Asphalt
+// Veto (`roadFrac < 0.14`) + Full-Lock 3-Point Lot Exit!
+// ============================================================================
+function runFixture16RunawayRevAnd3PtExit() {
+  const rows = loadFixtureRows("16_e288_c08_c06_runaway_rev_3pt_exit.jsonl.gz");
+  const c08Rows = rows.filter((r) => r.src === "c08");
+  const c06Rows = rows.filter((r) => r.src === "c06");
+  const stats = {
+    c08Frames: 0,
+    c08MaxBurstSec: 0,
+    c08Max15sRevSec: 0,
+    c08OffAsphaltRevTicks: 0,
+    c08Blk225: 0,
+    c08Blk55: 0,
+    c06Frames: 0,
+    c06Max15sRevSec: 0,
+    c06Blk225: 0,
+    phaseAOppSteerOk: false,
+    phaseBFwdCommitTicks: 0,
+    phaseBFwdMeanLx: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function replayLotDrive(srcRows, isC08) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 70.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null;
+    let burstSec = 0;
+    const revEvents = []; // { t, dt }
+    let simT = 0;
+    for (let i = 0; i < srcRows.length; i++) {
+      const r = srcRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.06;
+      lastT = t;
+      simT += dt;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const s1Now = r.s1State || "in_vehicle";
+      if (s1Now !== "in_vehicle") continue;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+        wallPinZeroMotion: Boolean((bev && bev.wallPinZeroMotion) || r.wallPinZeroMotion),
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      const l2 = Number(act.l2 || 0);
+      const isRevTick = Boolean(
+        l2 > 0.05 && (
+          tg.indexOf("ego_stuck_rev") >= 0 ||
+          tg.indexOf("mpc_gentle_reverse") >= 0 ||
+          tg.indexOf("mpc_garage_rev_escape") >= 0 ||
+          tg.indexOf("upper_hood_reverse") >= 0
+        )
+      );
+      if (isRevTick) {
+        burstSec += dt;
+        revEvents.push({ t: simT, dt });
+        if (isC08 && burstSec > stats.c08MaxBurstSec) stats.c08MaxBurstSec = burstSec;
+      } else {
+        burstSec = 0;
+      }
+      while (revEvents.length > 0 && (simT - revEvents[0].t) > 15.0) revEvents.shift();
+      let winRev = 0;
+      for (let k = 0; k < revEvents.length; k++) winRev += revEvents[k].dt;
+      if (isC08) {
+        stats.c08Frames++;
+        if (winRev > stats.c08Max15sRevSec) stats.c08Max15sRevSec = winRev;
+        const rf = Number.isFinite(Number(obs.roadFrac)) ? Number(obs.roadFrac) : 0.35;
+        const cC = (bev && Number.isFinite(Number(bev.cmdArcClearM))) ? Number(bev.cmdArcClearM) : 99.0;
+        if (isRevTick && rf < 0.14 && (!bev || bev.cmdArcBlocked !== true || cC >= 4.0)) {
+          stats.c08OffAsphaltRevTicks++;
+        }
+        if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+          if (cC < 2.25 && r2 > 0.01) stats.c08Blk225++;
+          if (cC < 5.5 && r2 >= 0.45) stats.c08Blk55++;
+        }
+      } else {
+        stats.c06Frames++;
+        if (winRev > stats.c06Max15sRevSec) stats.c06Max15sRevSec = winRev;
+        if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+          const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+          if (cC < 2.25 && r2 > 0.01) stats.c06Blk225++;
+        }
+      }
+    }
+  }
+  replayLotDrive(c08Rows, true);
+  replayLotDrive(c06Rows, false);
+
+  // Part 16B: Direct 3-Point Lot Exit proof (`c06` 3 blue doors ahead `cC=1.5m`, wide-open RIGHT driveway `rightClearM=7.5m`):
+  // Phase A reverses with OPPOSITE steer (`lx < -0.5`, `l2 <= 0.40`) swinging nose RIGHT, then Phase B commits FULL-LOCK RIGHT (`lx > 0.5`)!
+  const { sandbox: sb3, ctx: ctx3 } = createSandbox();
+  const MPC3 = sb3.__FSM_LATTICE_MPC__;
+  const st3 = MPC3.createMpcState();
+  let phaseAOppTicks = 0, phaseBLxSum = 0;
+  for (let i = 0; i < 90; i++) {
+    const inPhaseB = i >= 50; // after Phase A reverse swing opens forward arc to >= 5.5m
+    const obs3 = {
+      dt: 0.05,
+      s1: "in_vehicle",
+      egoSpeed: inPhaseB ? 0.12 : 0.0,
+      roadFrac: 0.35,
+      flowMagMean: inPhaseB ? 0.014 : 0.001,
+      bev: inPhaseB
+        ? { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: false, cmdArcClearM: 6.5, bestFwdClearM: 7.5, leftClearM: 2.0, rightClearM: 7.5, bestArcSteer: 0.85, fwdArcClearM: [2.0, 2.5, 3.5, 5.5, 6.5, 7.5, 7.5], revArcClearM: [4.0, 4.0, 4.0], bestRevClearM: 4.0, frontStaticMax: 0.15, staticCells: 500 }
+        : { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 7.5, leftClearM: 2.0, rightClearM: 7.5, bestArcSteer: 0.85, fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 2.0, 2.2, 2.2], revArcClearM: [4.5, 4.5, 4.5], bestRevClearM: 4.5, frontStaticMax: 0.78, staticCells: 850 },
+    };
+    const raw3 = MPC3.planLatticeMPC(obs3, st3, { enableRearPeek: false });
+    const act3 = checkActionInvariants(sb3, ctx3, obs3, raw3, stats);
+    if (!inPhaseB && act3.tag === "pos:mpc_gentle_reverse" && act3.lx <= -0.50 && act3.l2 <= 0.405) {
+      phaseAOppTicks++;
+    }
+    if (inPhaseB && act3.r2 >= 0.15 && act3.l2 === 0 && act3.lx >= 0.50) {
+      stats.phaseBFwdCommitTicks++;
+      phaseBLxSum += act3.lx;
+    }
+  }
+  stats.phaseAOppSteerOk = phaseAOppTicks >= 10;
+  stats.phaseBFwdMeanLx = stats.phaseBFwdCommitTicks > 0 ? Number((phaseBLxSum / stats.phaseBFwdCommitTicks).toFixed(3)) : 0;
+  stats.c08MaxBurstSec = Number(stats.c08MaxBurstSec.toFixed(2));
+  stats.c08Max15sRevSec = Number(stats.c08Max15sRevSec.toFixed(2));
+  stats.c06Max15sRevSec = Number(stats.c06Max15sRevSec.toFixed(2));
+  return stats;
+}
+
+// ============================================================================
+// Gate 17 (FSM v225d): Real E288 c06 + c08 Zero Residual `mpc_*`/`ego_unstuck_pullout`
+// CBF Leaks + `R3` Rear-Peek `< 2.0m` Immediate Reverse Stop!
+// ============================================================================
+function runFixture17CbfLeaksAndRearPeekStop() {
+  const rows = loadFixtureRows("17_e288_c06_c08_cbf_leaks_rear_peek_stop.jsonl.gz");
+  const stats = {
+    frames: 0,
+    blk225: 0,
+    blk55: 0,
+    mpcBrakeGasLeaks: 0,
+    r3CloseRearPeekTicks: 0,
+    r3CloseRevL2AfterPeek: 0,
+    revArcCloseL2Ticks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  for (const srcKey of ["c06", "c08"]) {
+    const sub = rows.filter((r) => r.src === srcKey);
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 50.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null;
+    for (let i = 0; i < sub.length; i++) {
+      const r = sub[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      if ((r.s1State || "in_vehicle") !== "in_vehicle") continue;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+        wallPinZeroMotion: Boolean((bev && bev.wallPinZeroMotion) || r.wallPinZeroMotion),
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      stats.frames++;
+      if ((tg.indexOf("mpc_emergency_brake") >= 0 || tg.indexOf("mpc_traffic_yield") >= 0) && r2 > 0.01) {
+        stats.mpcBrakeGasLeaks++;
+      }
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC < 2.25 && r2 > 0.01) stats.blk225++;
+        if (cC < 5.5 && r2 >= 0.45) stats.blk55++;
+      }
+    }
+  }
+
+  // Part 17B: `R3` rear-peek measuring `< 2.0m` silver sedan behind stall (`c08 t=15.84s` cure!) -> immediate L2=0 stop!
+  const { sandbox: sbR, ctx: ctxR } = createSandbox();
+  const MPCR = sbR.__FSM_LATTICE_MPC__;
+  const wall112 = buildSyntheticBev112Base64((_, fillRect) => {
+    fillRect(-7.5, 7.5, 2.55, 3.6, 55);
+  });
+  const stR = MPCR.createMpcState();
+  let peekFinished = false;
+  for (let i = 0; i < 25; i++) {
+    const inPeekSample = i >= 3 && i <= 10;
+    const obsR = {
+      dt: 0.05,
+      s1: "in_vehicle",
+      egoSpeed: 0.0,
+      bev: {
+        bev3dVoxelActive: true,
+        bevSubVersion: "3.7-persistent-64m",
+        grid112x64Base64: wall112,
+        egoSpeed: 0.0,
+        bestFwdClearM: inPeekSample ? 1.35 : 0.5,
+        cmdArcClearM: inPeekSample ? 1.35 : 0.5,
+        bestRevClearM: 4.0,
+        revArcClearM: [4.0, 4.0, 4.0],
+      },
+    };
+    const rawR = MPCR.planLatticeMPC(obsR, stR, { enableRearPeek: true });
+    const actR = checkActionInvariants(sbR, ctxR, obsR, rawR, stats);
+    if (actR.tag === "pos:mpc_rear_peek") stats.r3CloseRearPeekTicks++;
+    else if (stats.r3CloseRearPeekTicks > 0) {
+      peekFinished = true;
+      if (actR.l2 > 0.05) stats.r3CloseRevL2AfterPeek++;
+    }
+  }
+  if (!peekFinished) stats.r3CloseRevL2AfterPeek = 99;
+
+  // Part 17C: Live `revArcClearM = [1.5, 1.5, 1.5]` (< 2.0m) -> ZERO reverse `l2 > 0.05` ticks!
+  const stR2 = MPCR.createMpcState();
+  for (let i = 0; i < 15; i++) {
+    const obsR2 = {
+      dt: 0.05,
+      s1: "in_vehicle",
+      egoSpeed: 0.0,
+      bev: {
+        bev3dVoxelActive: true,
+        bevSubVersion: "3.7-persistent-64m",
+        grid112x64Base64: wall112,
+        egoSpeed: 0.0,
+        bestRevClearM: 1.5,
+        revArcClearM: [1.5, 1.5, 1.5],
+      },
+    };
+    const rawR2 = MPCR.planLatticeMPC(obsR2, stR2, { enableRearPeek: false });
+    const actR2 = checkActionInvariants(sbR, ctxR, obsR2, rawR2, stats);
+    if (actR2.l2 > 0.05) stats.revArcCloseL2Ticks++;
+  }
+  return stats;
+}
+
+// ============================================================================
+// Gate 18 (FSM v225d): Real E288 c01/c02 Zero See-Through Chain-Link Vaults
+// + Zero `on_foot` `pos:menu_atlas_open_pause` Stale-CrossModal Race!
+// ============================================================================
+function runFixture18ChainlinkVaultAndOnFootPause() {
+  const rows = loadFixtureRows("18_e288_c01_c02_chainlink_vault_onfoot_pause.jsonl.gz");
+  const c01VaultRows = rows.filter((r) => r.src === "c01_vault");
+  const c02VaultRows = rows.filter((r) => r.src === "c02_vault");
+  const c01PauseRows = rows.filter((r) => r.src === "c01_pause");
+  const stats = {
+    c01VaultAllowed: 0,
+    c02VaultAllowed: 0,
+    c01Checked: 0,
+    c02Checked: 0,
+    lockVaultTicks: 0,
+    onFootPauseOptionsTicks: 0,
+    pauseAbortReason: "",
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  const { sandbox, skills, ctx } = createSandbox();
+  const MZ = sandbox.__FSM_MOUSE_MAZE__;
+  for (const r of c01VaultRows) {
+    if (Number(r.tSec) < 34.4 || Number(r.tSec) > 35.4) continue;
+    stats.c01Checked++;
+    if (MZ.canSafelyVaultFence(Object.assign({}, r, { s1: "on_foot", bev: r.bev25cm }), r.bev25cm)) {
+      stats.c01VaultAllowed++;
+    }
+  }
+  for (const r of c02VaultRows) {
+    if (Number(r.tSec) < 46.0 || Number(r.tSec) > 47.2) continue;
+    stats.c02Checked++;
+    if (MZ.canSafelyVaultFence(Object.assign({}, r, { s1: "on_foot", bev: r.bev25cm }), r.bev25cm)) {
+      stats.c02VaultAllowed++;
+    }
+  }
+
+  // Replay c01_vault through lock_and_approach_target (forcing frozen approach window -> MUST NOT emit lock_vault_railing_cross!)
+  const genLk = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 8.0 });
+  for (let i = 0; i < c01VaultRows.length; i++) {
+    const r = c01VaultRows[i];
+    const obsL = Object.assign({}, r, {
+      dt: 0.08,
+      s1: "on_foot",
+      motion: 0.1,
+      flowMagMean: 0.002,
+      bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+    });
+    ctx.obs = obsL;
+    const st = genLk.next();
+    if (st.done) break;
+    const act = checkActionInvariants(sandbox, ctx, obsL, st.value, stats);
+    if (String(act.tag || "").indexOf("vault") >= 0) stats.lockVaultTicks++;
+  }
+
+  // Part 18B: Replay real E288 c01 t=65.26s `on_foot` stale `allowSeatedCrossModal: true` race through `navigate_menu_atlas`!
+  const latePauseRows = c01PauseRows.filter((r) => Number(r.tSec) >= 64.8);
+  const { sandbox: sbM, skills: skM, ctx: ctxM } = createSandbox();
+  const genM = skM.get("navigate_menu_atlas")(ctxM, {
+    target: "給點顏色噴漆店",
+    action: "expand",
+    requireSeatedOrExplicit: true,
+    allowSeatedCrossModal: true, // stale true from 3s earlier when Jason stepped out!
+    allowOnFoot: false,
+    maxTotalSec: 6.0,
+  });
+  for (let i = 0; i < latePauseRows.length; i++) {
+    const r = latePauseRows[i];
+    const obsM = Object.assign({}, r, { dt: 0.05, s1: r.s1State || "on_foot" });
+    ctxM.obs = obsM;
+    const st = genM.next();
+    if (st.done) {
+      stats.pauseAbortReason = String((st.value && st.value.reason) || "");
+      break;
+    }
+    const actM = checkActionInvariants(sbM, ctxM, obsM, st.value, stats);
+    if (String(actM.tag || "").indexOf("open_pause") >= 0 || (Array.isArray(actM.buttons) && actM.buttons.indexOf("options") >= 0)) {
+      stats.onFootPauseOptionsTicks++;
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Execute All 18 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287/E288 Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -1637,6 +1985,62 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 16: FSM v225d Real E288 c08 + c06 Runaway Reverse Cap + Off-Asphalt Veto + Full-Lock 3-Point Lot Exit
+{
+  const m = runFixture16RunawayRevAnd3PtExit();
+  evaluateGate("16", "E288 c08/c06 rev cap + off-asphalt + 3-pt exit", m, [
+    ["c08Frames >= 400", m.c08Frames >= 400, `got ${m.c08Frames}`],
+    ["c08MaxBurstSec <= 2.7", m.c08MaxBurstSec <= 2.7, `got ${m.c08MaxBurstSec}s`],
+    ["c08Max15sRevSec <= 4.8", m.c08Max15sRevSec <= 4.8, `got ${m.c08Max15sRevSec}s`],
+    ["c08OffAsphaltRevTicks == 0", m.c08OffAsphaltRevTicks === 0, `got ${m.c08OffAsphaltRevTicks}`],
+    ["c08Blk225 == 0", m.c08Blk225 === 0, `got ${m.c08Blk225}`],
+    ["c08Blk55 == 0", m.c08Blk55 === 0, `got ${m.c08Blk55}`],
+    ["c06Frames >= 350", m.c06Frames >= 350, `got ${m.c06Frames}`],
+    ["c06Max15sRevSec <= 4.8", m.c06Max15sRevSec <= 4.8, `got ${m.c06Max15sRevSec}s`],
+    ["c06Blk225 == 0", m.c06Blk225 === 0, `got ${m.c06Blk225}`],
+    ["phaseAOppSteerOk == true", m.phaseAOppSteerOk === true, `got ${m.phaseAOppSteerOk}`],
+    ["phaseBFwdCommitTicks >= 20", m.phaseBFwdCommitTicks >= 20, `got ${m.phaseBFwdCommitTicks}`],
+    ["phaseBFwdMeanLx >= 0.50", m.phaseBFwdMeanLx >= 0.50, `got ${m.phaseBFwdMeanLx}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 17: FSM v225d Real E288 c06/c08 Zero Residual CBF Leaks + `R3` Rear-Peek `< 2.0m` Reverse Stop
+{
+  const m = runFixture17CbfLeaksAndRearPeekStop();
+  evaluateGate("17", "E288 c06/c08 0 CBF leaks + R3 <2.0m rev stop", m, [
+    ["frames >= 500", m.frames >= 500, `got ${m.frames}`],
+    ["blk<2.25&r2>0.01 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["blk<5.5&r2>=0.45 == 0", m.blk55 === 0, `got ${m.blk55}`],
+    ["mpcBrakeGasLeaks == 0", m.mpcBrakeGasLeaks === 0, `got ${m.mpcBrakeGasLeaks}`],
+    ["r3CloseRearPeekTicks >= 5", m.r3CloseRearPeekTicks >= 5, `got ${m.r3CloseRearPeekTicks}`],
+    ["r3CloseRevL2AfterPeek == 0", m.r3CloseRevL2AfterPeek === 0, `got ${m.r3CloseRevL2AfterPeek}`],
+    ["revArcCloseL2Ticks == 0", m.revArcCloseL2Ticks === 0, `got ${m.revArcCloseL2Ticks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 18: FSM v225d Real E288 c01/c02 Zero See-Through Chain-Link Vaults + Zero `on_foot` Pause Race
+{
+  const m = runFixture18ChainlinkVaultAndOnFootPause();
+  evaluateGate("18", "E288 c01/c02 0 chainlink vault + 0 onfoot pause", m, [
+    ["c01Checked >= 20", m.c01Checked >= 20, `got ${m.c01Checked}`],
+    ["c02Checked >= 20", m.c02Checked >= 20, `got ${m.c02Checked}`],
+    ["c01VaultAllowed == 0", m.c01VaultAllowed === 0, `got ${m.c01VaultAllowed}`],
+    ["c02VaultAllowed == 0", m.c02VaultAllowed === 0, `got ${m.c02VaultAllowed}`],
+    ["lockVaultTicks == 0", m.lockVaultTicks === 0, `got ${m.lockVaultTicks}`],
+    ["onFootPauseOptionsTicks == 0", m.onFootPauseOptionsTicks === 0, `got ${m.onFootPauseOptionsTicks}`],
+    ["pauseAbortReason == aborted_on_foot_no_pause", m.pauseAbortReason === "aborted_on_foot_no_pause", `got ${m.pauseAbortReason}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -1672,6 +2076,12 @@ for (const r of results) {
     detail = `f=${m.frames} onFootBrk=${m.onFootMpcBrakeTicks} clrBrk=${m.clearRoadMpcBrakeTicks} blk225=${m.blk225} settle=${m.seatSettleFrames}(blk=${m.seatSettleBlk225}) r3_112=${m.r3Peek112Ticks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "15") {
     detail = `deadStrip=${m.deadEndSafeCheck} openSt=${m.openStreetSafeCheck} vaults=${m.deadEndVaultTicks} semiCab=${m.semiCabStealReason}@${m.semiCabAbortSec}s r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "16") {
+    detail = `c08[f=${m.c08Frames},burst=${m.c08MaxBurstSec}s,15s=${m.c08Max15sRevSec}s,offAsph=${m.c08OffAsphaltRevTicks},blk=${m.c08Blk225}/${m.c08Blk55}] c06[f=${m.c06Frames},15s=${m.c06Max15sRevSec}s,blk=${m.c06Blk225}] 3pt[A=${m.phaseAOppSteerOk},B=${m.phaseBFwdCommitTicks}(lx=${m.phaseBFwdMeanLx})] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "17") {
+    detail = `f=${m.frames} blk225=${m.blk225} blk55=${m.blk55} mpcBrkGas=${m.mpcBrakeGasLeaks} r3Stop[pk=${m.r3CloseRearPeekTicks},l2=${m.r3CloseRevL2AfterPeek}] revArcL2=${m.revArcCloseL2Ticks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "18") {
+    detail = `c01=${m.c01VaultAllowed}/${m.c01Checked} c02=${m.c02VaultAllowed}/${m.c02Checked} lkVault=${m.lockVaultTicks} pauseOpt=${m.onFootPauseOptionsTicks}(${m.pauseAbortReason}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

@@ -219,6 +219,25 @@
     const mg = o.minimapGeo && typeof o.minimapGeo === "object" ? o.minimapGeo : null;
     if (wf >= 0.12 || (mg && readFinite(mg.waterAhead, 0.0) >= 0.25)) return false;
     if (detectOnFootIndoorGarage(o, b)) return false;
+    const bfc = readFinite(b.bestFwdClearM, 9.0);
+    const cC = readFinite(b.cmdArcClearM, bfc);
+    const lM = readFinite(b.leftClearM, 9.0);
+    const rM = readFinite(b.rightClearM, 9.0);
+    const rf = readFinite(o.roadFrac, 0.20);
+    const stCellsV = readFinite(b.staticCells, 0);
+    // FSM v225d (#2290 P1 `c01 t=34.6s` & `c02 t=46.3s` see-through chain-link perimeter fence cure!):
+    // Chain-link mesh lets monocular depth read `cC=5.0..7.5m, bfc=7.5m` straight through the wire while BEV
+    // shows a long perimeter fence/retaining-wall boundary (`staticCells >= 350`) AND wide-open parallel lot/sidewalk
+    // (`max(leftClearM, rightClearM) >= 3.5m`). Prefer walking along the open parallel flank instead of jumping over
+    // the perimeter fence into a `1.5m` retaining-wall strip!
+    const seeThroughPerimeterFence = Boolean(
+      Math.max(lM, rM) >= 3.5 &&
+      stCellsV >= 350 && (
+        (cC >= 3.5 && bfc >= 5.0) ||
+        (b.bev3dVoxelActive === true && (cC >= 3.0 || Math.min(lM, rM) >= 3.5))
+      )
+    );
+    if (seeThroughPerimeterFence) return false;
     const g112 = extractBevGrid112(b);
     if (g112) {
       // Check beyond near fence (1.8..6.2m) along 0° and ±18°: NEVER vault into a 1.5m closed strip!
@@ -240,11 +259,6 @@
       }
       return Math.max(leftFlankM, rightFlankM) >= 3.0;
     }
-    const bfc = readFinite(b.bestFwdClearM, 9.0);
-    const cC = readFinite(b.cmdArcClearM, bfc);
-    const lM = readFinite(b.leftClearM, 9.0);
-    const rM = readFinite(b.rightClearM, 9.0);
-    const rf = readFinite(o.roadFrac, 0.20);
     if (bfc < 4.0 || (lM < 2.0 && rM < 2.0 && bfc < 4.5)) return false;
     if (cC < 2.2 && bfc < 4.5 && rf < 0.20) return false;
     return true;

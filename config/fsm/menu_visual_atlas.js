@@ -963,10 +963,19 @@
     // =========================================================================
     let vis = identifyScreenFast();
     for (let openTry = 0; openTry < 2 && vis.screen === "gameplay" && elapsed < maxTotalSec - 2.0; openTry++) {
-      // FSM v224 (#2169 E286 c08): Defense-in-depth — NEVER press `options` (`pos:menu_atlas_open_pause`) while
-      // `s1 === "on_foot"` unless explicitly authorized (`allowOnFoot` or verified cross-modal seated vehicle proof)!
+      // FSM v224 (#2169 E286 c08) + FSM v225d (#2290 P1 E288 c01 t=65.26s stale allowSeatedCrossModal race cure!):
+      // Re-verify LIVE `ctx.obs` on EVERY `openTry` — NEVER press `options` (`pos:menu_atlas_open_pause`) while
+      // `s1 === "on_foot"` once live `egoCarVisible && egoCarCoverage >= 0.25` is gone!
       const s1PreOpen = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
-      if (c.requireSeatedOrExplicit === true && !c.allowOnFoot && s1PreOpen === "on_foot" && !c.allowSeatedCrossModal) {
+      const liveEgoVisOpen = Boolean(
+        ctx.obs && ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
+        (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.25
+      );
+      const liveSeatedStillValid = Boolean(
+        s1PreOpen === "in_vehicle" ||
+        (c.allowSeatedCrossModal === true && liveEgoVisOpen)
+      );
+      if (c.requireSeatedOrExplicit === true && !c.allowOnFoot && s1PreOpen === "on_foot" && !liveSeatedStillValid) {
         return {
           ok: false,
           reason: "aborted_on_foot_no_pause",

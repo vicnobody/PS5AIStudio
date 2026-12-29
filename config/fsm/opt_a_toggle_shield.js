@@ -1808,6 +1808,25 @@
     // so `final_garage_homing` glides calmly into the open Pay 'n' Spray bay (cancelled immediately on 2★+,
     // nearby siren >= 0.55, leaving destInMinimap, or GTA VI's police-locked-shop toast!).
     let destHomingEvadeSuppressSec = 0;
+    // FSM v225d (#2290 P0): Sliding 15s cumulative reverse budget (`<= 4.5s`) + off-asphalt reverse veto
+    // + 3-point turn open-flank helper shared with `ego_stuck_rev` / `ego_unstuck_pullout`!
+    let egoRevWindowCumSec = 0;
+    let egoCleanFwdWindowSec = 0;
+    let egoThreePointOpenSign = 0;
+    let unifiedRevBurstSec = 0;
+    function detectBevOpenFlankExitSign(bObj) {
+      if (!bObj || typeof bObj !== "object" || bObj.bev3dVoxelActive !== true) return 0;
+      const cC = (bObj.cmdArcClearM !== undefined && bObj.cmdArcClearM !== null && Number.isFinite(Number(bObj.cmdArcClearM))) ? Number(bObj.cmdArcClearM) : 99.0;
+      const bfc = (bObj.bestFwdClearM !== undefined && bObj.bestFwdClearM !== null && Number.isFinite(Number(bObj.bestFwdClearM))) ? Number(bObj.bestFwdClearM) : 0.0;
+      const lM = (bObj.leftClearM !== undefined && bObj.leftClearM !== null && Number.isFinite(Number(bObj.leftClearM))) ? Number(bObj.leftClearM) : 0.0;
+      const rM = (bObj.rightClearM !== undefined && bObj.rightClearM !== null && Number.isFinite(Number(bObj.rightClearM))) ? Number(bObj.rightClearM) : 0.0;
+      const bSt = (bObj.bestArcSteer !== undefined && bObj.bestArcSteer !== null && Number.isFinite(Number(bObj.bestArcSteer))) ? Number(bObj.bestArcSteer) : 0.0;
+      if (cC >= 4.5 && bObj.cmdArcBlocked !== true) return 0;
+      if (Math.max(lM, rM) < 5.5 && !(bfc >= 5.5 && Math.abs(bSt) >= 0.25)) return 0;
+      if (Math.abs(rM - lM) >= 1.0) return rM > lM ? 1 : -1;
+      if (Math.abs(bSt) >= 0.20) return bSt >= 0 ? 1 : -1;
+      return 0;
+    }
     let closeBayDriveAwaySec = 0;
     // v173-vehicle-frame-depth (#1419/#1421/#1423 Option A — Camera-First Friendly-View Pre-Align):
     // When `in_vehicle` & trusted minimap arrow shows severe misalignment (`|arrowHeadingDeg| > 32°`),
@@ -5225,6 +5244,16 @@
         }
       }
 
+      if (egoUnstuckLeftSec <= 0) {
+        egoRevWindowCumSec = Math.max(0, egoRevWindowCumSec - dt * (4.5 / 15.0));
+        if (inDrivingContext && egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.16 && motion >= 2.5) {
+          egoCleanFwdWindowSec += dt;
+          if (egoCleanFwdWindowSec >= 2.0) egoRevWindowCumSec = 0;
+        } else {
+          egoCleanFwdWindowSec = 0;
+        }
+      }
+
       if (egoUnstuckLeftSec > 0 && !rearPeekActive && !rearPeekFinishedThisTick) {
         if (!inDrivingContext) {
           egoUnstuckLeftSec = 0;
@@ -5242,15 +5271,45 @@
           trafficImmuneNosePinSec = 0;
         } else if (!activeTag || activeIsOverridableForReverse) {
           const egoRevBev = readObsBev(obs);
+          const egoRevBevLive = Boolean(egoRevBev && egoRevBev.bev3dVoxelActive === true);
           const egoHasRevC = Boolean(egoRevBev && egoRevBev.bestRevClearM !== undefined && egoRevBev.bestRevClearM !== null && Number.isFinite(Number(egoRevBev.bestRevClearM)));
+          let egoMinRevClearM = egoHasRevC ? Number(egoRevBev.bestRevClearM) : 99.0;
+          if (egoRevBev && Array.isArray(egoRevBev.revArcClearM) && egoRevBev.revArcClearM.length >= 3) {
+            for (let eri = 0; eri < egoRevBev.revArcClearM.length; eri++) {
+              const erv = Number(egoRevBev.revArcClearM[eri]);
+              if (Number.isFinite(erv) && erv < egoMinRevClearM) egoMinRevClearM = erv;
+            }
+          }
+          if (rearPeekMeasuredClearM !== null && Number.isFinite(Number(rearPeekMeasuredClearM))) {
+            egoMinRevClearM = Math.min(egoMinRevClearM, Number(rearPeekMeasuredClearM));
+          }
+          const hasRfRevEgo = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+          const rfRevEgo = hasRfRevEgo ? Number(obs.roadFrac) : 0.35;
+          const egoRevCmdC = (egoRevBev && egoRevBev.cmdArcClearM !== undefined && egoRevBev.cmdArcClearM !== null && Number.isFinite(Number(egoRevBev.cmdArcClearM))) ? Number(egoRevBev.cmdArcClearM) : 99.0;
+          const egoRevBfc = (egoRevBev && egoRevBev.bestFwdClearM !== undefined && egoRevBev.bestFwdClearM !== null && Number.isFinite(Number(egoRevBev.bestFwdClearM))) ? Number(egoRevBev.bestFwdClearM) : 0.0;
+          const egoRevIndoors = Boolean(latticeMpcState && latticeMpcState.indoorGarageActive === true);
+          const offAsphaltRevCut = Boolean(
+            egoRevBevLive &&
+            !egoRevIndoors &&
+            hasRfRevEgo &&
+            rfRevEgo < 0.14 && (
+              egoRevBev.cmdArcBlocked !== true ||
+              egoRevCmdC >= 4.0 ||
+              egoRevBfc >= 4.0 ||
+              egoRevWindowCumSec >= 1.8
+            )
+          );
+          const rearTooClose2mCut = Boolean(egoRevBevLive && !egoRevIndoors && egoMinRevClearM < 2.0);
+          const revWindowCapCut = Boolean(egoRevBevLive && !egoRevIndoors && ((egoRevWindowCumSec + 1e-6) >= 4.4 || (egoUnstuckElapsedSec + 1e-6) >= 2.45 || (unifiedRevBurstSec + 1e-6) >= 2.45));
           if (egoHasRevC && Number(egoRevBev.bestRevClearM) <= 0.75 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08) && (!hasFlowRollTrack || flowRollTrack < 0.010)) {
             egoRevRearStallSec += dt;
           } else {
             egoRevRearStallSec = 0;
           }
           const egoRearCut = checkRearImpactReverseCut(obs, egoRevBev, egoUnstuckElapsedSec, egoRevRearStallSec, egoRevStartCrashPeak1s, egoRevStartScrapePeak1s);
-          if (egoRearCut.cut) {
-            // v218 (#2096 Rear-Impact Instant Reverse Cut): immediately cut l2 = 0 and end reverse burst cleanly!
+          if (egoRearCut.cut || rearTooClose2mCut || offAsphaltRevCut || revWindowCapCut) {
+            // v218 (#2096) + v225d (#2290): Instant reverse stop on rear impact, `<2.0m` rear obstacle,
+            // off-asphalt grass embankment (`roadFrac < 0.14`), or 2.5s burst / 4.5s cumulative reverse cap!
             act.l2 = 0.0;
             act.r2 = 0.0;
             act.lx = 0.0;
@@ -5268,6 +5327,15 @@
             wallWedgeTimer = 0;
             hoodBlockedPinSec = 0;
             trafficImmuneNosePinSec = 0;
+            if (rearTooClose2mCut || offAsphaltRevCut || revWindowCapCut) {
+              const openPullSign = egoThreePointOpenSign !== 0
+                ? egoThreePointOpenSign
+                : (detectBevOpenFlankExitSign(egoRevBev) || (egoUnstuckSteer >= 0 ? -1 : 1));
+              unstuckPulloutSteer = clamp(openPullSign * 0.95, -0.95, 0.95);
+              unstuckPulloutR2 = 0.35;
+              unstuckPulloutLeftSec = 2.5;
+              egoThreePointOpenSign = 0;
+            }
           } else {
           const effStraightBackSec = guardrailActiveRevSteer ? 0.30 : (barricadeEscActive ? 0.35 : (rearPeekMeasuredClearM !== null ? 0.25 : STRAIGHT_BACK_SEC));
           const inStraightBackPhase = egoUnstuckElapsedSec < effStraightBackSec;
@@ -5280,6 +5348,7 @@
           activeTag = makeTag("ego_stuck_rev", toggles, true);
           emergencyShieldActive = true;
           egoUnstuckElapsedSec += dt;
+          egoRevWindowCumSec += dt;
           egoUnstuckLeftSec -= dt;
           globalThis.__FLIPPED_SAW_REV__ = true;
           const revRealDispNow = hasFlowRollTrack
@@ -5348,6 +5417,12 @@
               unstuckPulloutSteer = clamp(guardrailEscapeSign * 0.68, -0.85, 0.85);
               unstuckPulloutR2 = 0.52;
               unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : 1.25;
+            } else if (egoRevBevLive && egoThreePointOpenSign !== 0) {
+              // FSM v225d (#2290 P0): Phase B mandatory >= 2.5s full-lock forward commitment TOWARD open lot exit!
+              unstuckPulloutSteer = clamp(egoThreePointOpenSign * 0.95, -0.95, 0.95);
+              unstuckPulloutR2 = 0.35;
+              unstuckPulloutLeftSec = 2.5;
+              egoThreePointOpenSign = 0;
             } else if (repeatStuckStreak <= 1 && gpsPullConf >= 0.45 && Math.abs(gpsPullNav) >= 0.25 && gpsSideClear >= 0.35) {
               unstuckPulloutSteer = clamp(gpsPullSign * 0.85, -0.85, 0.85);
               unstuckPulloutR2 = 0.55;
@@ -5417,7 +5492,15 @@
               Math.abs(Number(bevPullNow.bestArcSteer)) >= 0.20) {
             unstuckPulloutSteer = clamp(Number(bevPullNow.bestArcSteer) * 0.85, -0.85, 0.85);
           }
-          act.r2 = unstuckPulloutR2;
+          // FSM v225d (#2290 P1 `c08 t=10.9s` `ego_unstuck_pullout` blk55 cure): Under live 3D-voxel BEV,
+          // keep pullout smooth & bounded (`<= 0.38`, `<= 0.32` if `blk && cC < 5.5`, `0.0` if `blk && cC < 2.25`)!
+          let pulloutR2Out = unstuckPulloutR2;
+          if (bevPullNow && bevPullNow.bev3dVoxelActive === true) {
+            if (bevPullNow.cmdArcBlocked === true && bevPullCmdC < 2.25) pulloutR2Out = 0.0;
+            else if (bevPullNow.cmdArcBlocked === true && bevPullCmdC < 5.5) pulloutR2Out = Math.min(pulloutR2Out, 0.32);
+            else pulloutR2Out = Math.min(pulloutR2Out, 0.38);
+          }
+          act.r2 = pulloutR2Out;
           act.l2 = 0;
           act.lx = unstuckPulloutSteer;
           activeTag = makeTag("ego_unstuck_pullout", toggles, true);
@@ -6237,6 +6320,14 @@
           if (!latticeMpcActivePrevTick && unifiedSlew.initialized && Number.isFinite(Number(unifiedSlew.lx))) {
             latticeMpcState.prevLx = clamp(Number(unifiedSlew.lx), -1.0, 1.0);
           }
+          // FSM v225d (#2290 P0): Sync unified cumulative reverse budget across BOTH `ego_stuck_rev` and `unified_lattice_mpc`
+          // so they can NEVER chain back-to-back past the 2.5s burst or 4.5s/15s sliding window cap!
+          if (!indoorGarageMpcNow) {
+            latticeMpcState.revCumSec = Math.max(Number(latticeMpcState.revCumSec) || 0, egoRevWindowCumSec);
+            if (unifiedRevBurstSec > 0) {
+              latticeMpcState.reverseModeSec = Math.max(Number(latticeMpcState.reverseModeSec) || 0, unifiedRevBurstSec);
+            }
+          }
           const obsForMpc = Object.assign({}, obs, {
             dt: dt,
             targetSteer: mpcTargetSteer,
@@ -6247,6 +6338,9 @@
             maxCruiseStepLx: 0.14,
             enableRearPeek: canEmitR3RearPeek(c),
           });
+          if (!indoorGarageMpcNow) {
+            egoRevWindowCumSec = Math.max(egoRevWindowCumSec, Number(latticeMpcState.revCumSec) || 0);
+          }
           const mpcRawTag = String(mpcRes && mpcRes.tag ? mpcRes.tag : "pos:mpc_lattice_cruise");
           if (mpcRawTag.indexOf("pos:mpc_reset:") !== 0) {
             act.lx = clamp(Number(mpcRes.lx) || 0.0, -1.0, 1.0);
@@ -7101,13 +7195,62 @@
           continue;
         }
 
-        // P1 #4b (#2267): Forward MPC driving STILL feeds Rule G0 / fast-crash / audio-burnout / zero-disp pin
-        // watchdogs so a curb/planter/fender pin is caught in 0.35s..1.45s even when BEV clearDist >= 3.8m!
-        // Only active MPC reverse/rear-peek (`mpcActiveRevOrPeek`) suppresses legacy stuck-reverse override.
-        if (!mpcActiveRevOrPeek && (fastCrashTriggered || bevFastRevCombined || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow)))) {
+        // P1 #4b (#2267) + FSM v225d (#2290 P0): Forward MPC driving feeds stuck watchdogs EXCEPT when
+        // MPC is actively executing Phase B 3-point forward commitment with live forward progress!
+        const mpcFwdCommitMakingProgress = Boolean(
+          latticeMpcState &&
+          latticeMpcState.fwdCommitSec > 0 &&
+          ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.08) || (hasFlowRollTrack && flowRollTrack >= 0.008))
+        );
+        if (!mpcActiveRevOrPeek && !mpcFwdCommitMakingProgress && (fastCrashTriggered || bevFastRevCombined || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow)))) {
           if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered && !bevFastRevCombined && !audioBurnoutTriggered && !physicalZeroDispPinTriggered && !grassHedgeWheelspinTriggered) egoStuckTimer += dt;
           if (fastCrashTriggered || bevFastRevCombined || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || egoStuckTimer >= egoStuckSec) {
             if (egoStuckRecoveryOn) {
+              // FSM v225d (#2290 P0): Check live BEV reverse budget (`<= 4.5s/15s`), off-asphalt veto (`roadFrac < 0.14`),
+              // and `< 2.0m` rear clearance BEFORE launching another `ego_stuck_rev` burst!
+              const preTrigBev = readObsBev(obs);
+              const preTrigBevLive = Boolean(preTrigBev && preTrigBev.bev3dVoxelActive === true);
+              const trigIndoors = Boolean(indoorGarageMpcNow || (latticeMpcState && latticeMpcState.indoorGarageActive === true));
+              const hasRfTrig = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+              const rfTrig = hasRfTrig ? Number(obs.roadFrac) : 0.35;
+              const trigCmdC = (preTrigBev && preTrigBev.cmdArcClearM !== undefined && preTrigBev.cmdArcClearM !== null && Number.isFinite(Number(preTrigBev.cmdArcClearM))) ? Number(preTrigBev.cmdArcClearM) : 99.0;
+              const trigBfc = (preTrigBev && preTrigBev.bestFwdClearM !== undefined && preTrigBev.bestFwdClearM !== null && Number.isFinite(Number(preTrigBev.bestFwdClearM))) ? Number(preTrigBev.bestFwdClearM) : 0.0;
+              const trigOpenSign = trigIndoors ? 0 : detectBevOpenFlankExitSign(preTrigBev);
+              const trigOffAsphaltVeto = Boolean(
+                preTrigBevLive &&
+                !trigIndoors &&
+                hasRfTrig &&
+                rfTrig < 0.14 &&
+                !grassHedgeWheelspinTriggered && (
+                  preTrigBev.cmdArcBlocked !== true ||
+                  trigCmdC >= 4.0 ||
+                  trigBfc >= 4.0 ||
+                  egoRevWindowCumSec >= 1.8
+                )
+              );
+              const trigRevBudgetExhausted = Boolean(preTrigBevLive && !trigIndoors && ((egoRevWindowCumSec + 1e-6) >= 4.4 || (unifiedRevBurstSec + 1e-6) >= 2.45));
+              if (trigOffAsphaltVeto || trigRevBudgetExhausted) {
+                const fwdExitSign = trigOpenSign !== 0 ? trigOpenSign : (lastRevSteerUsed >= 0 ? -1 : 1);
+                egoStuckTimer = 0;
+                fastCrashStuckSec = 0;
+                audioBurnoutStuckSec = 0;
+                audioBurnoutFastSec = 0;
+                physicalZeroDispPinSec = 0;
+                bevWallPinFastSec = 0;
+                bevPreImpactSec = 0;
+                bevPreImpactHoldSec = 0;
+                audioCrashWallPinSec = 0;
+                bevStaticBlockedPinSec = 0;
+                bevCbfStallRevArmed = false;
+                bevCbfState.stallRevSec = 0.0;
+                unstuckPulloutSteer = clamp(fwdExitSign * 0.95, -0.95, 0.95);
+                unstuckPulloutR2 = 0.35;
+                unstuckPulloutLeftSec = 2.5;
+                act.lx = unstuckPulloutSteer;
+                act.r2 = (preTrigBev && preTrigBev.cmdArcBlocked === true && trigCmdC < 2.25) ? 0.0 : 0.35;
+                act.l2 = 0.0;
+                activeTag = makeTag("ego_unstuck_pullout", toggles, true);
+              } else {
               repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
               sinceLastStuckSec = 0;
               healthyDriveSec = 0;
@@ -7117,6 +7260,7 @@
               let revDur = (fastCrashTriggered || bevFastRevCombined || audioBurnoutTriggered)
                 ? Math.max(audioBurnoutTriggered ? 1.50 : 1.35, sinceDestInMinimapSec <= 12.0 ? 1.35 : Math.min(egoUnstuckSec, 1.8))
                 : (sinceDestInMinimapSec <= 12.0 ? 1.4 : egoUnstuckSec);
+              egoThreePointOpenSign = trigOpenSign;
               // Pit Stop 39 (#635): Cycle Phase-2 steer polarity across consecutive retries (`away/left -> opposite -> straight`)
               // so a minor bumper rub against a box truck never repeats the same wedging angle!
               const polSlot = ((repeatStuckStreak - 1) % 3);
@@ -7167,6 +7311,16 @@
                 const oppBarSign1 = (Number(barricadeRevState.lastSign) || 1) >= 0 ? -1.0 : 1.0;
                 const magBar1 = Math.max(Math.abs(revSteer), 0.85);
                 revSteer = clamp(oppBarSign1 * magBar1, -0.95, 0.95);
+              }
+              // FSM v225d (#2290 P0): Under live 3D-voxel BEV, hard-cap single reverse burst to <= 2.5s
+              // AND if a wide-open flank exit is detected (`trigOpenSign !== 0`), steer OPPOSITE (`-trigOpenSign * 0.95`)
+              // so Phase A swings the nose directly toward the open lot exit!
+              if (preTrigBevLive) {
+                revDur = Math.min(revDur, 2.5);
+                if (trigOpenSign !== 0) {
+                  revSteer = -trigOpenSign * 0.95;
+                  revDur = Math.min(revDur, 2.2);
+                }
               }
               if (Math.abs(revSteer) >= 0.10) {
                 barricadeRevState.lastSign = revSteer >= 0 ? 1 : -1;
@@ -7234,6 +7388,7 @@
                 egoRevStartCrashPeak1s = readAudioPeakVal(obs, "crashImpactPeak1s");
                 egoRevStartScrapePeak1s = readAudioPeakVal(obs, "scrapePeak1s");
                 egoUnstuckElapsedSec = dt;
+                egoRevWindowCumSec += dt;
                 egoUnstuckLeftSec = Math.max(0, revDur - dt);
                 if (egoUnstuckLeftSec <= 0) {
                   egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
@@ -7245,6 +7400,7 @@
                 act.lx = guardrailActiveRevSteer ? revSteer : 0.0;
                 activeTag = makeTag("ego_stuck_rev", toggles, true);
                 emergencyShieldActive = true;
+              }
               }
             } else if (!shadowTag) {
               shadowTag = makeTag("ego_stuck_rev", toggles, false);
@@ -9807,6 +9963,32 @@
             emergencyShieldActive = true;
           }
         }
+        // FSM v225d (#2290 P1 `c06`/`c08` residual blk225/blk55 cure):
+        // Even if `fsMax` dipped to `0.00` (e.g. post-menu fade `c06 t=34.88` or `c08 t=10.90` `ego_unstuck_pullout`),
+        // NEVER allow `r2 > 0` at `cmdArcBlocked && cC < 2.25` OR `r2 >= 0.45` at `cmdArcBlocked && cC < 5.5`!
+        if (!isExemptTagCbf && rawBevPreCbf && rawBevPreCbf.cmdArcBlocked === true) {
+          const stCPre = Number(rawBevPreCbf.staticCells) || 0;
+          const dyCPre = Number(rawBevPreCbf.dynCells) || 0;
+          const faCPre = Number(rawBevPreCbf.farCells) || 0;
+          const fsCPre = Number(rawBevPreCbf.frontStaticMax) || 0;
+          const cCPre = Number.isFinite(Number(rawBevPreCbf.cmdArcClearM)) ? Number(rawBevPreCbf.cmdArcClearM) : 99.0;
+          const bfcPre = Number.isFinite(Number(rawBevPreCbf.bestFwdClearM)) ? Number(rawBevPreCbf.bestFwdClearM) : 99.0;
+          const zeroGridPre = Boolean(cCPre <= 0.01 && bfcPre <= 0.01 && stCPre < 4 && dyCPre < 2 && faCPre < 4 && fsCPre < 0.20 && rawBevPreCbf.l5ContactLocked !== true && rawBevPreCbf.wallPinZeroMotion !== true);
+          if (!zeroGridPre) {
+            if (cCPre < 2.25) {
+              cbfHardR2Cap = 0.0;
+              if (Number(act.r2) > 0.0) {
+                act.r2 = 0.0;
+                if (!activeTag || activeTag.indexOf("mpc_") >= 0 || activeTag.indexOf("ego_unstuck_pullout") >= 0) {
+                  activeTag = makeTag("bev_cbf_r2_cut", toggles, true);
+                }
+              }
+            } else if (cCPre < 5.5 && Number(act.r2) >= 0.45) {
+              cbfHardR2Cap = Math.min(cbfHardR2Cap, 0.35);
+              act.r2 = Math.min(Number(act.r2), cbfHardR2Cap);
+            }
+          }
+        }
       } else {
         bevCbfStallRevArmed = false;
       }
@@ -9879,12 +10061,24 @@
             rawBevMpcNow &&
             rawBevMpcNow.cmdArcBlocked === true &&
             Number.isFinite(Number(rawBevMpcNow.cmdArcClearM)) &&
-            Number(rawBevMpcNow.cmdArcClearM) < 2.25
+            Number(rawBevMpcNow.cmdArcClearM) <= 2.35
+          );
+          // FSM v225d (#2290 P1 `c06 t=59.46 / t=72.21` cure): NEVER re-inject forward gas `r2 = 0.22`
+          // during `fwdBrakeCooldownSec > 0` on MPC/CBF emergency-brake or yield tags — coast cleanly (`r2=0, l2=0`)!
+          const isSafetyBrakeNoGasTag = Boolean(
+            activeTag.indexOf("mpc_emergency_brake") >= 0 ||
+            activeTag.indexOf("mpc_traffic_yield") >= 0 ||
+            activeTag.indexOf("mpc_clearance_hold") >= 0 ||
+            activeTag.indexOf("mpc_speed_brake") >= 0 ||
+            activeTag.indexOf("bev_cbf_") >= 0 ||
+            activeTag.indexOf("bev_pre_impact") >= 0 ||
+            activeTag.indexOf("bev_horizon_pre_brake") >= 0 ||
+            activeTag.indexOf("bev_parallax_pre_brake") >= 0
           );
           if (!isIntentionalReverseTag && Number(act.l2) > 0.05) {
             if (fwdBrakeCooldownSec > 0) {
               act.l2 = 0.0;
-              if (Number(act.r2) < 0.05 && uC >= 0.35 && cbfHardR2Cap > 0.05 && !bevBlocked225RuleF) {
+              if (Number(act.r2) < 0.05 && uC >= 0.35 && cbfHardR2Cap > 0.05 && !bevBlocked225RuleF && !isSafetyBrakeNoGasTag) {
                 act.r2 = Number(Math.min(0.22, cbfHardR2Cap).toFixed(4));
               }
             } else {
@@ -9926,6 +10120,24 @@
           if (cbfHardR2Cap < 1.0 && Number(act.r2) > cbfHardR2Cap) {
             act.r2 = cbfHardR2Cap;
           }
+        }
+        // FSM v225d (#2290 P0): Track unified reverse burst duration across ALL reverse tags (`ego_stuck_rev`,
+        // `mpc_gentle_reverse`, `upper_hood_reverse`) so bursts can NEVER chain past <= 2.5s!
+        const tagBurstChk = String(activeTag || "");
+        const isRevBurstTickNow = Boolean(
+          Number(act.l2) > 0.05 && (
+            tagBurstChk.indexOf("ego_stuck_rev") >= 0 ||
+            tagBurstChk.indexOf("mpc_gentle_reverse") >= 0 ||
+            tagBurstChk.indexOf("upper_hood_reverse") >= 0
+          )
+        );
+        if (isRevBurstTickNow) {
+          unifiedRevBurstSec += dt;
+          if (!indoorGarageMpcNow && tagBurstChk.indexOf("upper_hood_reverse") >= 0) {
+            egoRevWindowCumSec += dt;
+          }
+        } else {
+          unifiedRevBurstSec = 0;
         }
         const hasTri = Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0;
         if (hasTri) {

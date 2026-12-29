@@ -32245,6 +32245,109 @@ test("FSM v225c (#2276 Pit-Stop #287 — E287 P0/P1 Cures): (a) evade_police_sf 
   }
 });
 
+test("FSM v225d (#2290 Pit-Stop #288 — E288 Runaway Reverse Cure, 3-Point Lot Exit, Residual CBF & Chain-Link/Pause Guards): (a) MPC enforces <=2.5s reverse burst, <=4.5s/15s window, off-asphalt roadFrac<0.14 veto, and full-lock 3-point opposite-swing -> forward exit, (b) R3 rear-peek <2.0m & revArcClearM <2.0m stop reverse immediately (L2=0), (c) fwdBrakeCooldownSec NEVER injects r2=0.22 on mpc_emergency_brake, (d) see-through chain-link perimeter fence returns canSafelyVaultFence=false & stale allowSeatedCrossModal on_foot aborts navigate_menu_atlas with 0 options presses!", () => {
+  // (a) Off-asphalt roadFrac<0.14 veto + <=2.5s burst + Phase A opposite-lock swing -> Phase B forward pullout
+  {
+    const h = createHost();
+    h.sandbox.__FSM_OVERRIDES__ = JSON.parse(fs.readFileSync(path.join(__dirname, "fsm_node_overrides.json"), "utf8"));
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const stGrass = MPC.createMpcState();
+    let grassRevTicks = 0;
+    for (let i = 0; i < 30; i++) {
+      const a = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0, roadFrac: 0.05,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: false, cmdArcClearM: 5.0, bestFwdClearM: 5.0, fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5], revArcClearM: [4, 4, 4], bestRevClearM: 4 },
+      }, stGrass, { enableRearPeek: false });
+      if (a.l2 > 0.05 && String(a.tag || "").includes("reverse")) grassRevTicks++;
+    }
+    assert.equal(grassRevTicks, 0, `off-asphalt roadFrac=0.05 with open 5m front MUST emit 0 reverse ticks, got ${grassRevTicks}`);
+
+    // 3-point turn: open right exit (`rightClearM=7.5`, wall ahead `1.5m`) -> Phase A swings lx <= -0.5, Phase B drives lx >= +0.5!
+    const st3 = MPC.createMpcState();
+    let phaseAOpp = 0, phaseBFwd = 0, burstMax = 0, curBurst = 0;
+    for (let i = 0; i < 110; i++) {
+      const openNow = i >= 55;
+      const a = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: openNow ? 0.10 : 0.0, roadFrac: 0.35, flowMagMean: openNow ? 0.014 : 0.001,
+        bev: openNow
+          ? { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: false, cmdArcClearM: 6.5, bestFwdClearM: 7.5, leftClearM: 2.0, rightClearM: 7.5, bestArcSteer: 0.85, fwdArcClearM: [2, 2.5, 4, 6, 7, 7.5, 7.5], revArcClearM: [4, 4, 4], bestRevClearM: 4 }
+          : { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 7.5, leftClearM: 2.0, rightClearM: 7.5, bestArcSteer: 0.85, fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 2.0, 2.2, 2.2], revArcClearM: [4.5, 4.5, 4.5], bestRevClearM: 4.5 },
+      }, st3, { enableRearPeek: false });
+      if (a.tag === "pos:mpc_gentle_reverse") {
+        curBurst += 0.05;
+        if (curBurst > burstMax) burstMax = curBurst;
+        if (a.lx <= -0.50 && a.l2 <= 0.405) phaseAOpp++;
+      } else {
+        curBurst = 0;
+      }
+      if (openNow && a.r2 >= 0.15 && a.l2 === 0 && a.lx >= 0.50) phaseBFwd++;
+    }
+    assert.ok(burstMax <= 2.60, `single reverse burst must cap <= 2.5s, got ${burstMax.toFixed(2)}s`);
+    assert.ok(phaseAOpp >= 10, `3-point Phase A must steer opposite open right flank (lx<=-0.50), got ${phaseAOpp}`);
+    assert.ok(phaseBFwd >= 20, `3-point Phase B must commit forward pullout right (lx>=+0.50), got ${phaseBFwd}`);
+  }
+
+  // (b) `revArcClearM = [1.5, 1.5, 1.5]` (< 2.0m) stops reverse immediately (`L2 = 0`)
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    let revL2Ticks = 0;
+    for (let i = 0; i < 20; i++) {
+      const a = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 1.0, bestFwdClearM: 1.0, fwdArcClearM: [1, 1, 1, 1, 1, 1, 1], revArcClearM: [1.5, 1.5, 1.5], bestRevClearM: 1.5 },
+      }, st, { enableRearPeek: false });
+      if (a.l2 > 0.05) revL2Ticks++;
+    }
+    assert.equal(revL2Ticks, 0, `revArcClearM < 2.0m MUST emit 0 reverse L2 ticks, got ${revL2Ticks}`);
+  }
+
+  // (c) `fwdBrakeCooldownSec > 0` NEVER injects `r2=0.22` onto `pos:mpc_emergency_brake` (0 gas leaks!)
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let brakeGasLeaks = 0, blk225Leaks = 0;
+    for (let i = 0; i < 40; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, motion: 4.0,
+        upperHoodLCR: [0.75, 0.72, 0.75],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 1.75, bestFwdClearM: 1.75, fwdArcClearM: [1.5, 1.5, 1.75, 1.75, 1.75, 1.5, 1.5], revArcClearM: [1.2, 1.2, 1.2], bestRevClearM: 1.2, frontStaticMax: 0.0, staticCells: 1200 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+      if (r.action.r2 > 0.01) blk225Leaks++;
+      if (String(r.action.tag || "").includes("mpc_emergency_brake") && r.action.r2 > 0.01) brakeGasLeaks++;
+    }
+    assert.equal(blk225Leaks, 0, `blocked 1.75m with fs=0.00, stC=1200 MUST emit 0 r2>0.01 leaks, got ${blk225Leaks}`);
+    assert.equal(brakeGasLeaks, 0, `mpc_emergency_brake during brake cooldown MUST emit 0 r2>0.01 leaks, got ${brakeGasLeaks}`);
+  }
+
+  // (d) See-through chain-link perimeter fence (`cC=5..7.5, L=5.75..7.5, R=7.5, stC=706`) vetoes vault + stale `allowSeatedCrossModal` on_foot aborts Pause Menu!
+  {
+    const h = createHost({ extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+    const MZ = h.sandbox.__FSM_MOUSE_MAZE__;
+    assert.equal(MZ.canSafelyVaultFence(
+      { s1: "on_foot", roadFrac: 0.40, waterFrac: 0.0 },
+      { bev3dVoxelActive: true, cmdArcClearM: 5.0, bestFwdClearM: 7.5, leftClearM: 5.75, rightClearM: 7.5, staticCells: 706 }
+    ), false, "see-through chain-link perimeter fence with wide-open parallel flanks MUST return false!");
+
+    h.start("navigate_menu_atlas", { target: "給點顏色噴漆店", requireSeatedOrExplicit: true, allowSeatedCrossModal: true, allowOnFoot: false, maxTotalSec: 4.0 });
+    let optPresses = 0, res = null;
+    for (let i = 0; i < 10; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.02 },
+      }));
+      if (r.done) { res = r.result; break; }
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("options")) optPresses++;
+    }
+    assert.equal(optPresses, 0, "stale allowSeatedCrossModal with s1=on_foot & egoCarVisible=false MUST emit 0 options presses!");
+    assert.ok(res && res.reason === "aborted_on_foot_no_pause", `expected aborted_on_foot_no_pause, got ${JSON.stringify(res)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
