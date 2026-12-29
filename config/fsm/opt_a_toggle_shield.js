@@ -132,6 +132,184 @@
     return v < lo ? lo : (v > hi ? hi : v);
   }
 
+  function readObsBevTop(o) {
+    if (!o || typeof o !== "object") return null;
+    if (o.bev && typeof o.bev === "object") return o.bev;
+    if (o.bev25cm && typeof o.bev25cm === "object") return o.bev25cm;
+    return null;
+  }
+
+  function readAudioPeakVal(obs, key) {
+    if (!obs || !obs.audio || typeof obs.audio !== "object" || obs.audio.active !== true) return 0.0;
+    const raw = obs.audio[key];
+    return (raw !== undefined && raw !== null && Number.isFinite(Number(raw))) ? Number(raw) : 0.0;
+  }
+
+  /**
+   * FSM v218 (#2096 Gentle Controlled Blind Reverse):
+   * Softens blind reverse creep from `0.72..0.90` -> `0.24..0.44`:
+   * - Unknown rear clearance OR `bestRevClearM < 2.0m`: starts gently at `0.36`.
+   * - Confirmed rear clearance `bestRevClearM >= 2.0m`: starts gently at `0.42`.
+   * - Dynamically tapers to `0.24–0.30` once the vehicle begins rolling backward
+   *   (`egoSpeed >= 0.08 || flowMagMean >= 0.014 || minimapDiff >= 3.5`).
+   * Forward emergency braking (`crashCutBrake`, `upper_hood_brake`, `proactive_depth_avoid`,
+   * `bev_pre_impact_cutoff`, `quay_water_cliff_brake_rev`) is NEVER passed through this helper!
+   */
+  function computeControlledReverseL2(obs, bev, baseL2) {
+    const o = obs && typeof obs === "object" ? obs : {};
+    const b = (bev && typeof bev === "object") ? bev : readObsBevTop(o);
+    const hasRevClear = Boolean(
+      b &&
+      b.bestRevClearM !== undefined &&
+      b.bestRevClearM !== null &&
+      Number.isFinite(Number(b.bestRevClearM))
+    );
+    const revClearM = hasRevClear ? Number(b.bestRevClearM) : 0.0;
+    const rearClearOk = Boolean(hasRevClear && revClearM >= 2.0);
+    const startL2 = rearClearOk ? 0.42 : 0.36;
+    const hasSpd = o.egoSpeed !== undefined && o.egoSpeed !== null && Number.isFinite(Number(o.egoSpeed));
+    const spd = hasSpd ? Number(o.egoSpeed) : 0.0;
+    const hasFl = o.flowMagMean !== undefined && o.flowMagMean !== null && Number.isFinite(Number(o.flowMagMean));
+    const fl = hasFl ? Number(o.flowMagMean) : 0.0;
+    const hasMm = o.minimapDiff !== undefined && o.minimapDiff !== null && Number.isFinite(Number(o.minimapDiff));
+    const mm = hasMm ? Number(o.minimapDiff) : 0.0;
+    const rollingBackNow = Boolean(spd >= 0.08 || fl >= 0.014 || mm >= 3.5);
+    let outL2 = startL2;
+    if (rollingBackNow) {
+      const rollMetric = Math.max(spd, fl * 6.0, mm * 0.025);
+      const spdFrac = clamp((rollMetric - 0.08) / 0.14, 0.0, 1.0);
+      const hiRoll = rearClearOk ? 0.30 : 0.28;
+      const loRoll = rearClearOk ? 0.26 : 0.24;
+      outL2 = hiRoll - (hiRoll - loRoll) * spdFrac;
+    }
+    const maxCap = (baseL2 !== undefined && baseL2 !== null && Number.isFinite(Number(baseL2)))
+      ? Math.min(0.44, Math.max(0.24, Number(baseL2)))
+      : 0.44;
+    return Number(clamp(outL2, 0.24, maxCap).toFixed(3));
+  }
+
+  /**
+   * FSM v218 (#2096 Rear-Impact Instant Reverse Cut):
+   * Immediately cuts `l2 = 0` and ends an active reverse burst if:
+   *  (A) Audio V3.4 detects a genuine NEW rear impact (`crashImpactPeak1s >= 0.40`) or scrape
+   *      (`scrapePeak1s >= 0.35`) after `>= 0.25s` of reversing (ignoring a lingering pre-reverse front-hit peak), OR
+   *  (B) Reverse stalls with zero rear clearance (`bestRevClearM <= 0.75m`) for `>= 0.60s`.
+   */
+  function checkRearImpactReverseCut(obs, bev, revElapsedSec, revRearStallSec, startCrashPeak1s, startScrapePeak1s) {
+    const o = obs && typeof obs === "object" ? obs : {};
+    const b = (bev && typeof bev === "object") ? bev : readObsBevTop(o);
+    const elSec = Number(revElapsedSec) || 0.0;
+    const stallSec = Number(revRearStallSec) || 0.0;
+    const baseCr = Number(startCrashPeak1s) || 0.0;
+    const baseSc = Number(startScrapePeak1s) || 0.0;
+    if (o.audio && typeof o.audio === "object" && o.audio.active === true && (elSec + 1e-6) >= 0.25) {
+      const rawCr = readAudioPeakVal(o, "crashImpact");
+      const pkCr = readAudioPeakVal(o, "crashImpactPeak1s");
+      const rawSc = readAudioPeakVal(o, "scrape");
+      const pkSc = readAudioPeakVal(o, "scrapePeak1s");
+      const newCrashHit = Boolean(
+        rawCr >= 0.40 ||
+        (pkCr >= 0.40 && (baseCr < 0.35 || pkCr > baseCr + 0.05 || elSec >= 1.05))
+      );
+      const newScrapeHit = Boolean(
+        rawSc >= 0.35 ||
+        (pkSc >= 0.35 && (baseSc < 0.30 || pkSc > baseSc + 0.05 || elSec >= 1.05))
+      );
+      if (newCrashHit) return { cut: true, reason: "rear_audio_crash" };
+      if (newScrapeHit) return { cut: true, reason: "rear_audio_scrape" };
+    }
+    const hasRevC = Boolean(
+      b &&
+      b.bestRevClearM !== undefined &&
+      b.bestRevClearM !== null &&
+      Number.isFinite(Number(b.bestRevClearM))
+    );
+    if (hasRevC && Number(b.bestRevClearM) <= 0.75 && (elSec + 1e-6) >= 0.60 && (stallSec + 1e-6) >= 0.60) {
+      return { cut: true, reason: "rear_zero_clear_stall" };
+    }
+    return { cut: false, reason: "" };
+  }
+
+  /**
+   * FSM v218 (#2097 R3 Rear-View Distance Peek Planner):
+   * Uses live 180° rear-camera BEV/depth readings sampled during `0.15s..0.45s` of holding `R3`:
+   *   - 180° mirror kinematics: `avgLeftM` (left of rear-view screen) = car's RIGHT (passenger side)
+   *     -> reversing with `lx > 0` swings the rear bumper toward car's RIGHT (into `avgLeftM`).
+   *     `avgRightM` (right of rear-view screen) = car's LEFT (driver side)
+   *     -> reversing with `lx < 0` swings the rear bumper toward car's LEFT (into `avgRightM`).
+   *   - Blocked rear (`<= 1.20m` or `frontStaticMax >= 0.70`): skips reverse for open-flank pullout if
+   *     forward flank `>= 2.50m`, else ultra-gentle `l2 <= 0.26` creep for `<= 0.45s`.
+   *   - Open rear (`>= 2.20m`): controlled gentle reverse (`l2 <= 0.42`, tapering `0.26–0.30` once rolling)
+   *     with duration scaled proportionally to measured `measuredClearM`, steering toward wider rear side.
+   */
+  function planReverseFromRearPeek(p) {
+    const x = p && typeof p === "object" ? p : {};
+    const hasSamples = (Number(x.sampleCount) || 0) > 0;
+    const clearM = hasSamples && Number.isFinite(Number(x.measuredClearM)) ? clamp(Number(x.measuredClearM), 0.0, 12.0) : 1.50;
+    const fsMax = hasSamples && Number.isFinite(Number(x.measuredFs)) ? clamp(Number(x.measuredFs), 0.0, 1.0) : 0.0;
+    const avgL = hasSamples && Number.isFinite(Number(x.avgLeftM)) ? Number(x.avgLeftM) : 0.0;
+    const avgR = hasSamples && Number.isFinite(Number(x.avgRightM)) ? Number(x.avgRightM) : 0.0;
+    const fallbackSteer = Number.isFinite(Number(x.pendingRevSteer)) ? clamp(Number(x.pendingRevSteer), -0.95, 0.95) : 0.0;
+    const fallbackDur = Number.isFinite(Number(x.pendingRevDur)) ? clamp(Number(x.pendingRevDur), 0.45, 3.0) : 1.35;
+    const fwdBfc = Number.isFinite(Number(x.forwardBfc)) ? Number(x.forwardBfc) : 0.0;
+    const fwdSteer = Number.isFinite(Number(x.forwardBestArcSteer)) ? clamp(Number(x.forwardBestArcSteer), -1.0, 1.0) : 0.0;
+
+    // 180° mirrored rear-view steer: left of rear screen = car RIGHT -> lx > 0 swings tail right into open space!
+    const steerFromRear = (hasSamples && Math.abs(avgL - avgR) >= 0.50)
+      ? (avgL > avgR ? 0.78 : -0.78)
+      : fallbackSteer;
+
+    if (clearM <= 1.20 || fsMax >= 0.70) {
+      if (fwdBfc >= 2.50 && Math.abs(fwdSteer) >= 0.20) {
+        return {
+          action: "flank_pullout",
+          pulloutSteer: Number(clamp(fwdSteer * 0.85, -0.85, 0.85).toFixed(4)),
+          pulloutR2: 0.36,
+          pulloutDur: 0.85,
+          revL2Cap: 0.0,
+          revDur: 0.0,
+          revSteer: 0.0,
+          measuredClearM: Number(clearM.toFixed(2)),
+        };
+      }
+      return {
+        action: "ultra_gentle_rev",
+        revL2Cap: 0.26,
+        revDur: 0.45,
+        revSteer: steerFromRear,
+        measuredClearM: Number(clearM.toFixed(2)),
+      };
+    }
+    if (clearM >= 2.20) {
+      const scaledDur = clamp(0.85 + (clearM - 2.20) * 0.25, 0.90, Math.min(Math.max(fallbackDur, 1.35), 2.20));
+      return {
+        action: "controlled_rev",
+        revL2Cap: 0.42,
+        revDur: Number(scaledDur.toFixed(3)),
+        revSteer: steerFromRear,
+        measuredClearM: Number(clearM.toFixed(2)),
+      };
+    }
+    const modDur = clamp(clearM * 0.45, 0.55, 1.00);
+    return {
+      action: "controlled_rev",
+      revL2Cap: 0.36,
+      revDur: Number(modDur.toFixed(3)),
+      revSteer: steerFromRear,
+      measuredClearM: Number(clearM.toFixed(2)),
+    };
+  }
+
+  function canEmitR3RearPeek(cfg) {
+    if (cfg && cfg.enableRearLookR3Peek === false) return false;
+    const ov = globalThis.__FSM_OVERRIDES__;
+    const drvMask = ov && ov.stageMasks && ov.stageMasks.driving;
+    if (drvMask && Array.isArray(drvMask.allowButtons) && drvMask.allowButtons.indexOf("r3") >= 0) {
+      return true;
+    }
+    return Boolean(cfg && cfg.enableRearLookR3Peek === true);
+  }
+
   function getToggles(cfg) {
     if (typeof globalThis.resolveToggles === "function") {
       return globalThis.resolveToggles(cfg);
@@ -557,6 +735,31 @@
     let audioCrashWallPinSec = 0;
     let bevStaticBlockedPinSec = 0;
     let audioBurnoutFastSec = 0;
+    let egoRevRearStallSec = 0;
+    let egoRevStartCrashPeak1s = 0;
+    let egoRevStartScrapePeak1s = 0;
+    let bumperRevRearStallSec = 0;
+    let bumperRevStartCrashPeak1s = 0;
+    let bumperRevStartScrapePeak1s = 0;
+    let upperHoodRevElapsedSec = 0;
+    let upperHoodRevRearStallSec = 0;
+    let upperHoodRevStartCrashPeak1s = 0;
+    let upperHoodRevStartScrapePeak1s = 0;
+    // v218 (#2097 R3 Rear-View Distance Peek state): continuous 0.45s R3 hold + 0.10s settle + 2.5s cooldown
+    let rearPeekActive = false;
+    let rearPeekElapsedSec = 0;
+    let rearPeekSettleLeftSec = 0;
+    let rearPeekCooldownSec = 0;
+    let rearPeekPendingRevSteer = 0;
+    let rearPeekPendingRevDur = 1.35;
+    let rearPeekMinClearM = 99.0;
+    let rearPeekMaxFs = 0.0;
+    let rearPeekLeftSum = 0.0;
+    let rearPeekRightSum = 0.0;
+    let rearPeekSampleCount = 0;
+    let rearPeekMeasuredClearM = null;
+    let rearPeekSavedFwdBfc = 0.0;
+    let rearPeekSavedFwdSteer = 0.0;
     let drivingParallaxLeftSec = 0;
     let drivingParallaxCooldownSec = 0;
     let drivingParallaxTotalDur = 0.80;
@@ -874,7 +1077,7 @@
     const boatAbandonSec = (c.boatAbandonSec !== undefined && Number.isFinite(Number(c.boatAbandonSec)))
       ? Math.max(1.0, Number(c.boatAbandonSec))
       : 15.0;
-    let egoUnstuckRevL2 = 0.85;
+    let egoUnstuckRevL2 = 0.42;
     // Pit Stop 77 (#815): Hard non-unstuck forward-brake pulse cap (`0.65s` max hold + `1.20s` cooldown)
     // so `L2` can NEVER hold long enough to shift a forward-driving car into Reverse Gear!
     let fwdBrakePulseSec = 0;
@@ -1099,6 +1302,14 @@
         audioCrashWallPinSec = 0;
         bevStaticBlockedPinSec = 0;
         audioBurnoutFastSec = 0;
+        egoRevRearStallSec = 0;
+        bumperRevRearStallSec = 0;
+        upperHoodRevElapsedSec = 0;
+        upperHoodRevRearStallSec = 0;
+        rearPeekActive = false;
+        rearPeekElapsedSec = 0;
+        rearPeekSettleLeftSec = 0;
+        rearPeekMeasuredClearM = null;
         drivingParallaxLeftSec = 0;
       }
       if (obs.s1 === "loading" || obs.s1 === "cutscene") {
@@ -1120,6 +1331,14 @@
         audioCrashWallPinSec = 0;
         bevStaticBlockedPinSec = 0;
         audioBurnoutFastSec = 0;
+        egoRevRearStallSec = 0;
+        bumperRevRearStallSec = 0;
+        upperHoodRevElapsedSec = 0;
+        upperHoodRevRearStallSec = 0;
+        rearPeekActive = false;
+        rearPeekElapsedSec = 0;
+        rearPeekSettleLeftSec = 0;
+        rearPeekMeasuredClearM = null;
         drivingParallaxLeftSec = 0;
         unifiedSlew.initialized = false;
         unifiedSlew.lx = 0.0;
@@ -3151,6 +3370,9 @@
         continue;
       }
 
+      let rearPeekStartedThisTick = false;
+      let rearPeekFinishedThisTick = false;
+
       // Rule B: upperHoodShield (User Feedback #508 Fix 1 + Pit Stop 59 #724 active reverse on close pole/center pin)
       // v173: Suppressed when `!carHeadingDepthValid` (`depthInvalidNow`) so sideways/rear camera depth NEVER triggers phantom braking!
       if (!activeTag && !depthInvalidNow) {
@@ -3162,6 +3384,12 @@
 
         if (upperHoodCond) {
           const isMoving = motion >= 2.2;
+          // v218 (#2097): When stationary (`!isMoving`), defer `upper_hood_reverse` / `upper_hood_pullout`
+          // while an `R3` rear-view peek or peek-planned reverse / flank-pullout is already executing;
+          // moving forward emergency brake (`upper_hood_brake`, `isMoving === true`) ALWAYS stays highest priority!
+          if (!isMoving && (rearPeekActive || egoUnstuckLeftSec > 0 || unstuckPulloutLeftSec > 0)) {
+            // Let active R3 rear peek / planned reverse / planned flank pullout execute uninterrupted below.
+          } else {
           const frontWallReverse =
             !isMoving &&
             (uC < 0.16 || (uC < 0.26 && riskProb >= 0.55) || uC < 0.28 || pilCenterNow >= 0.75) &&
@@ -3191,13 +3419,78 @@
               unifiedSlew.upperHoodLockSec = 0.45;
               act.lx = uhSign * 0.72;
             } else if (frontWallReverse) {
-              act.l2 = (uC < 0.16 || (uC < 0.26 && riskProb >= 0.55)) ? 0.85 : 0.78;
-              act.r2 = 0;
-              act.lx = (uC < 0.16) ? 0.0 : (uL < uR ? -0.65 : 0.65);
+              const uhBev = readObsBev(obs);
+              // v218 (#2097): If R3 rear-view peek is allowed & off cooldown (outside Pay 'n' Spray bay),
+              // peek behind with R3 FIRST before initiating blind upper_hood_reverse!
+              const uhCanR3 = Boolean(
+                upperHoodRevElapsedSec <= 0 &&
+                !rearPeekActive &&
+                rearPeekCooldownSec <= 0 &&
+                canEmitR3RearPeek(c) &&
+                sinceCloseBaySec > 25.0 &&
+                !(obs.route && obs.route.destInMinimap === true) &&
+                egoUnstuckLeftSec <= 0 &&
+                unstuckLeftSec <= 0
+              );
+              if (uhCanR3) {
+                rearPeekActive = true;
+                rearPeekStartedThisTick = true;
+                rearPeekElapsedSec = dt;
+                rearPeekSettleLeftSec = 0;
+                rearPeekPendingRevSteer = (uC < 0.16) ? 0.0 : (uL < uR ? -0.65 : 0.65);
+                rearPeekPendingRevDur = 1.25;
+                rearPeekMinClearM = 99.0;
+                rearPeekMaxFs = 0.0;
+                rearPeekLeftSum = 0.0;
+                rearPeekRightSum = 0.0;
+                rearPeekSampleCount = 0;
+                rearPeekMeasuredClearM = null;
+                rearPeekSavedFwdBfc = (uhBev && uhBev.bestFwdClearM !== undefined && uhBev.bestFwdClearM !== null && Number.isFinite(Number(uhBev.bestFwdClearM)))
+                  ? Number(uhBev.bestFwdClearM) : 0.0;
+                rearPeekSavedFwdSteer = (uhBev && uhBev.bestArcSteer !== undefined && uhBev.bestArcSteer !== null && Number.isFinite(Number(uhBev.bestArcSteer)))
+                  ? Number(uhBev.bestArcSteer) : 0.0;
+                act.lx = 0.0;
+                act.r2 = 0.0;
+                act.l2 = 0.0;
+                act.buttons = ["r3"];
+                activeTag = makeTag("rear_look_r3_peek", toggles, true);
+              } else {
+              if (upperHoodRevElapsedSec <= 0) {
+                upperHoodRevStartCrashPeak1s = readAudioPeakVal(obs, "crashImpactPeak1s");
+                upperHoodRevStartScrapePeak1s = readAudioPeakVal(obs, "scrapePeak1s");
+                upperHoodRevRearStallSec = 0;
+              }
+              const uhHasRevC = Boolean(uhBev && uhBev.bestRevClearM !== undefined && uhBev.bestRevClearM !== null && Number.isFinite(Number(uhBev.bestRevClearM)));
+              const uhHasFlow = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+              const uhFlow = uhHasFlow ? Number(obs.flowMagMean) : 0.0;
+              const uhStalledRear = Boolean(uhHasRevC && Number(uhBev.bestRevClearM) <= 0.75 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08) && (!uhHasFlow || uhFlow < 0.010));
+              if (uhStalledRear) upperHoodRevRearStallSec += dt;
+              else upperHoodRevRearStallSec = 0;
+              const uhRearCut = checkRearImpactReverseCut(obs, uhBev, upperHoodRevElapsedSec, upperHoodRevRearStallSec, upperHoodRevStartCrashPeak1s, upperHoodRevStartScrapePeak1s);
+              if (uhRearCut.cut) {
+                act.l2 = 0.0;
+                act.r2 = 0.0;
+                act.lx = 0.0;
+                upperHoodRevElapsedSec = 0;
+                upperHoodRevRearStallSec = 0;
+                activeTag = makeTag("rev_rear_impact_cut", toggles, true);
+              } else {
+                const uhBevForRev = (rearPeekMeasuredClearM !== null)
+                  ? Object.assign({}, uhBev || {}, { bestRevClearM: rearPeekMeasuredClearM })
+                  : uhBev;
+                act.l2 = computeControlledReverseL2(obs, uhBevForRev, 0.44);
+                act.r2 = 0;
+                act.lx = (uC < 0.16) ? 0.0 : (uL < uR ? -0.65 : 0.65);
+                upperHoodRevElapsedSec += dt;
+                activeTag = makeTag(base, toggles, true);
+              }
+              }
             } else {
+              upperHoodRevElapsedSec = 0;
+              upperHoodRevRearStallSec = 0;
               // Active pullout / reverse when center-blocked (`uC < 0.28 || pil >= 0.75`): NEVER coast at r2=0, l2=0!
               if (uC < 0.28 || pilCenterNow >= 0.75) {
-                act.l2 = 0.78;
+                act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.42);
                 act.r2 = 0;
                 act.lx = uL < uR ? -0.65 : 0.65;
               } else {
@@ -3206,12 +3499,23 @@
                 act.lx = uL < uR ? 0.65 : -0.65;
               }
             }
-            activeTag = makeTag(base, toggles, true);
+            if (!activeTag) {
+              activeTag = makeTag(base, toggles, true);
+            }
             emergencyShieldActive = true;
           } else if (!shadowTag) {
+            upperHoodRevElapsedSec = 0;
+            upperHoodRevRearStallSec = 0;
             shadowTag = makeTag(base, toggles, false);
           }
+          }
+        } else {
+          upperHoodRevElapsedSec = 0;
+          upperHoodRevRearStallSec = 0;
         }
+      } else {
+        upperHoodRevElapsedSec = 0;
+        upperHoodRevRearStallSec = 0;
       }
 
       // Rule B2 (User High-Priority Driving Audit #482 + v127-pit148 #1069 Direct User Driving Physics):
@@ -3766,7 +4070,7 @@
             courtyardBayRealignLx = Number((clTailOpp * 0.72).toFixed(4));
             courtyardBayPullInSign = -clTailOpp;
           }
-          act.l2 = 0.72;
+          act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.42);
           act.r2 = 0;
           act.lx = courtyardBayRealignLx;
           activeTag = makeTag("courtyard_bay_realign", toggles, true);
@@ -3851,7 +4155,7 @@
         (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.20) &&
         (!hasMmRollTrack || mmRollTrack < 3.5)
       );
-      const pushingPedalFlipNow = Boolean(prevCmdR2Flip > 0.15 || prevCmdL2Flip > 0.30);
+      const pushingPedalFlipNow = Boolean(prevCmdR2Flip > 0.15 || prevCmdL2Flip >= 0.22);
       if (
         inDrivingContext &&
         !isRealMenuNow &&
@@ -4034,11 +4338,122 @@
       if (egoUnstuckCooldownSec > 0) {
         egoUnstuckCooldownSec = Math.max(0, egoUnstuckCooldownSec - dt);
       }
-      if (egoUnstuckLeftSec > 0) {
+      if (rearPeekCooldownSec > 0) {
+        rearPeekCooldownSec = Math.max(0, rearPeekCooldownSec - dt);
+      }
+
+      // v218 (#2097 `pos:rear_look_r3_peek`): Hold R3 continuously for 0.45s (sampling 180° rear BEV/depth
+      // during 0.15s..0.45s after camera-flip transient), release for 0.10s settle, then act on measured rear clearance!
+      if (rearPeekActive && !rearPeekStartedThisTick) {
+        if (!inDrivingContext || isRealMenuNow || obs.s1 === "map" || obs.s1 === "loading" || obs.s1 === "cutscene" || obs.s1 === "in_water" || k3EngineOffAlign) {
+          rearPeekActive = false;
+          rearPeekElapsedSec = 0;
+          rearPeekSettleLeftSec = 0;
+          rearPeekMeasuredClearM = null;
+        } else if (rearPeekSettleLeftSec > 0) {
+          // 0.10s release settle so GTA's camera flips back forward before rolling
+          act.lx = 0.0;
+          act.r2 = 0.0;
+          act.l2 = 0.0;
+          act.buttons = [];
+          activeTag = makeTag("rear_look_r3_settle", toggles, true);
+          emergencyShieldActive = true;
+          rearPeekSettleLeftSec = Math.max(0, rearPeekSettleLeftSec - dt);
+          if (rearPeekSettleLeftSec <= 0) {
+            rearPeekActive = false;
+            rearPeekFinishedThisTick = true;
+            rearPeekElapsedSec = 0;
+            rearPeekCooldownSec = 2.5;
+            const fwdBevAfterPeek = readObsBev(obs);
+            const fwdBfcAfter = (fwdBevAfterPeek && fwdBevAfterPeek.bestFwdClearM !== undefined && fwdBevAfterPeek.bestFwdClearM !== null && Number.isFinite(Number(fwdBevAfterPeek.bestFwdClearM)))
+              ? Number(fwdBevAfterPeek.bestFwdClearM) : 0.0;
+            const fwdSteerAfter = (fwdBevAfterPeek && fwdBevAfterPeek.bestArcSteer !== undefined && fwdBevAfterPeek.bestArcSteer !== null && Number.isFinite(Number(fwdBevAfterPeek.bestArcSteer)))
+              ? Number(fwdBevAfterPeek.bestArcSteer) : 0.0;
+            const effFwdBfc = Math.max(fwdBfcAfter, rearPeekSavedFwdBfc);
+            const effFwdSteer = (fwdBfcAfter >= 2.50 && Math.abs(fwdSteerAfter) >= 0.20) ? fwdSteerAfter : rearPeekSavedFwdSteer;
+            const avgLeftRear = rearPeekSampleCount > 0 ? (rearPeekLeftSum / rearPeekSampleCount) : 0.0;
+            const avgRightRear = rearPeekSampleCount > 0 ? (rearPeekRightSum / rearPeekSampleCount) : 0.0;
+            const peekPlan = planReverseFromRearPeek({
+              measuredClearM: rearPeekMinClearM,
+              measuredFs: rearPeekMaxFs,
+              avgLeftM: avgLeftRear,
+              avgRightM: avgRightRear,
+              sampleCount: rearPeekSampleCount,
+              pendingRevSteer: rearPeekPendingRevSteer,
+              pendingRevDur: rearPeekPendingRevDur,
+              forwardBfc: effFwdBfc,
+              forwardBestArcSteer: effFwdSteer,
+            });
+            rearPeekMeasuredClearM = peekPlan.measuredClearM;
+            if (peekPlan.action === "flank_pullout") {
+              egoUnstuckLeftSec = 0;
+              egoUnstuckElapsedSec = 0;
+              egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
+              unstuckPulloutSteer = peekPlan.pulloutSteer;
+              unstuckPulloutR2 = peekPlan.pulloutR2;
+              unstuckPulloutLeftSec = peekPlan.pulloutDur;
+            } else {
+              egoUnstuckSteer = peekPlan.revSteer;
+              egoUnstuckRevL2 = peekPlan.revL2Cap;
+              egoRevRearStallSec = 0;
+              egoRevStartCrashPeak1s = readAudioPeakVal(obs, "crashImpactPeak1s");
+              egoRevStartScrapePeak1s = readAudioPeakVal(obs, "scrapePeak1s");
+              egoUnstuckElapsedSec = 0;
+              egoUnstuckLeftSec = peekPlan.revDur;
+            }
+          }
+        } else {
+          // Continuous R3 hold (`0.0s .. 0.45s`), sampling live rear BEV/depth during `0.15s .. 0.45s`
+          if (rearPeekElapsedSec >= 0.15) {
+            const pkBev = readObsBev(obs);
+            const pkD9 = (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9) ? obs.corridorDepth9 : null;
+            let sampleClearM = null;
+            if (pkBev) {
+              const hasBfcP = pkBev.bestFwdClearM !== undefined && pkBev.bestFwdClearM !== null && Number.isFinite(Number(pkBev.bestFwdClearM));
+              const hasCmdP = pkBev.cmdArcClearM !== undefined && pkBev.cmdArcClearM !== null && Number.isFinite(Number(pkBev.cmdArcClearM));
+              if (hasBfcP && hasCmdP) sampleClearM = Math.min(Number(pkBev.bestFwdClearM), Number(pkBev.cmdArcClearM));
+              else if (hasBfcP) sampleClearM = Number(pkBev.bestFwdClearM);
+              else if (hasCmdP) sampleClearM = Number(pkBev.cmdArcClearM);
+              if (pkBev.frontStaticMax !== undefined && pkBev.frontStaticMax !== null && Number.isFinite(Number(pkBev.frontStaticMax))) {
+                rearPeekMaxFs = Math.max(rearPeekMaxFs, Number(pkBev.frontStaticMax));
+              }
+            }
+            if (sampleClearM === null && pkD9) {
+              sampleClearM = clamp(Number(pkD9[4]) || 0.5, 0.0, 1.0) * 10.0;
+            }
+            if (sampleClearM !== null) {
+              rearPeekMinClearM = Math.min(rearPeekMinClearM, sampleClearM);
+              const lVal = (pkBev && pkBev.leftClearM !== undefined && pkBev.leftClearM !== null && Number.isFinite(Number(pkBev.leftClearM)))
+                ? Number(pkBev.leftClearM)
+                : (pkD9 ? ((Number(pkD9[1]) + Number(pkD9[2])) * 5.0) : sampleClearM);
+              const rVal = (pkBev && pkBev.rightClearM !== undefined && pkBev.rightClearM !== null && Number.isFinite(Number(pkBev.rightClearM)))
+                ? Number(pkBev.rightClearM)
+                : (pkD9 ? ((Number(pkD9[6]) + Number(pkD9[7])) * 5.0) : sampleClearM);
+              rearPeekLeftSum += lVal;
+              rearPeekRightSum += rVal;
+              rearPeekSampleCount++;
+            }
+          }
+          act.lx = 0.0;
+          act.r2 = 0.0;
+          act.l2 = 0.0;
+          act.buttons = ["r3"];
+          activeTag = makeTag("rear_look_r3_peek", toggles, true);
+          emergencyShieldActive = true;
+          rearPeekElapsedSec += dt;
+          if ((rearPeekElapsedSec + 1e-6) >= 0.45) {
+            rearPeekSettleLeftSec = 0.10;
+          }
+        }
+      }
+
+      if (egoUnstuckLeftSec > 0 && !rearPeekActive && !rearPeekFinishedThisTick) {
         if (!inDrivingContext) {
           egoUnstuckLeftSec = 0;
           egoUnstuckElapsedSec = 0;
           egoRevBlockedSec = 0;
+          egoRevRearStallSec = 0;
+          rearPeekMeasuredClearM = null;
           egoRevMovedOnce = false;
           unstuckPulloutLeftSec = 0;
           egoStuckTimer = 0;
@@ -4048,9 +4463,40 @@
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
         } else if (!activeTag || activeIsOverridableForReverse) {
-          const effStraightBackSec = guardrailActiveRevSteer ? 0.30 : (barricadeEscActive ? 0.35 : STRAIGHT_BACK_SEC);
+          const egoRevBev = readObsBev(obs);
+          const egoHasRevC = Boolean(egoRevBev && egoRevBev.bestRevClearM !== undefined && egoRevBev.bestRevClearM !== null && Number.isFinite(Number(egoRevBev.bestRevClearM)));
+          if (egoHasRevC && Number(egoRevBev.bestRevClearM) <= 0.75 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08) && (!hasFlowRollTrack || flowRollTrack < 0.010)) {
+            egoRevRearStallSec += dt;
+          } else {
+            egoRevRearStallSec = 0;
+          }
+          const egoRearCut = checkRearImpactReverseCut(obs, egoRevBev, egoUnstuckElapsedSec, egoRevRearStallSec, egoRevStartCrashPeak1s, egoRevStartScrapePeak1s);
+          if (egoRearCut.cut) {
+            // v218 (#2096 Rear-Impact Instant Reverse Cut): immediately cut l2 = 0 and end reverse burst cleanly!
+            act.l2 = 0.0;
+            act.r2 = 0.0;
+            act.lx = 0.0;
+            activeTag = makeTag("rev_rear_impact_cut", toggles, true);
+            emergencyShieldActive = true;
+            egoUnstuckLeftSec = 0;
+            egoUnstuckElapsedSec = 0;
+            egoRevBlockedSec = 0;
+            egoRevRearStallSec = 0;
+            rearPeekMeasuredClearM = null;
+            egoRevMovedOnce = false;
+            barricadeEscActive = false;
+            egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
+            stuckThrottleSec = 0;
+            wallWedgeTimer = 0;
+            hoodBlockedPinSec = 0;
+            trafficImmuneNosePinSec = 0;
+          } else {
+          const effStraightBackSec = guardrailActiveRevSteer ? 0.30 : (barricadeEscActive ? 0.35 : (rearPeekMeasuredClearM !== null ? 0.25 : STRAIGHT_BACK_SEC));
           const inStraightBackPhase = egoUnstuckElapsedSec < effStraightBackSec;
-          act.l2 = egoUnstuckRevL2;
+          const bevForRevL2 = (rearPeekMeasuredClearM !== null && (!egoHasRevC || rearPeekMeasuredClearM < Number(egoRevBev.bestRevClearM)))
+            ? Object.assign({}, egoRevBev || {}, { bestRevClearM: rearPeekMeasuredClearM })
+            : egoRevBev;
+          act.l2 = computeControlledReverseL2(obs, bevForRevL2, egoUnstuckRevL2);
           act.r2 = 0;
           act.lx = inStraightBackPhase ? 0.0 : egoUnstuckSteer;
           activeTag = makeTag("ego_stuck_rev", toggles, true);
@@ -4080,6 +4526,8 @@
             egoUnstuckLeftSec = 0;
             egoUnstuckElapsedSec = 0;
             egoRevBlockedSec = 0;
+            egoRevRearStallSec = 0;
+            rearPeekMeasuredClearM = null;
             egoRevMovedOnce = false;
             barricadeEscActive = false;
             egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
@@ -4138,8 +4586,9 @@
               unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : (repeatStuckStreak >= 2 ? 1.25 : 0.85);
             }
           }
+          }
         }
-      } else if (unstuckPulloutLeftSec > 0) {
+      } else if (unstuckPulloutLeftSec > 0 && !rearPeekActive && !rearPeekFinishedThisTick) {
         // v217 (#2088 E277 c09 f=3824..3868): Abort `ego_unstuck_pullout` immediately on live 3D-voxel BEV
         // hard blockage (`l5ContactLocked` or `cmdArcBlocked && cC <= 1.25 && bfc <= 1.75`, outside Pay 'n' Spray bay),
         // or redirect steering onto open `bestArcSteer` when `cC <= 2.0 && bfc >= 2.5` instead of ramming `r2=0.55` into walls!
@@ -4161,7 +4610,7 @@
           act.l2 = 0.0;
           activeTag = makeTag("bev_pre_impact_cutoff", toggles, true);
           emergencyShieldActive = true;
-        } else if (!inDrivingContext || uC < 0.24) {
+        } else if (!inDrivingContext || (uC < 0.24 && !(bevPullNow && bevPullBfc >= 2.50))) {
           unstuckPulloutLeftSec = 0;
           const pullAbortDeadStop = hasFlowRollTrack
             ? Boolean(
@@ -4235,13 +4684,36 @@
         if (!inDrivingContext) {
           unstuckLeftSec = 0;
           unstuckElapsedSec = 0;
+          bumperRevRearStallSec = 0;
           stuckThrottleSec = 0;
           wallWedgeTimer = 0;
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
         } else if (!activeTag || activeIsOverridableForReverse) {
+          const bumpRevBev = readObsBev(obs);
+          const bumpHasRevC = Boolean(bumpRevBev && bumpRevBev.bestRevClearM !== undefined && bumpRevBev.bestRevClearM !== null && Number.isFinite(Number(bumpRevBev.bestRevClearM)));
+          if (bumpHasRevC && Number(bumpRevBev.bestRevClearM) <= 0.75 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08) && (!hasFlowRollTrack || flowRollTrack < 0.010)) {
+            bumperRevRearStallSec += dt;
+          } else {
+            bumperRevRearStallSec = 0;
+          }
+          const bumpRearCut = checkRearImpactReverseCut(obs, bumpRevBev, unstuckElapsedSec, bumperRevRearStallSec, bumperRevStartCrashPeak1s, bumperRevStartScrapePeak1s);
+          if (bumpRearCut.cut) {
+            act.l2 = 0.0;
+            act.r2 = 0.0;
+            act.lx = 0.0;
+            activeTag = makeTag("rev_rear_impact_cut", toggles, true);
+            emergencyShieldActive = true;
+            unstuckLeftSec = 0;
+            unstuckElapsedSec = 0;
+            bumperRevRearStallSec = 0;
+            unstuckCooldownSec = bumperUnstuckCooldownSec;
+            wallWedgeTimer = 0;
+            hoodBlockedPinSec = 0;
+            trafficImmuneNosePinSec = 0;
+          } else {
           const inStraightPhaseFallback = unstuckElapsedSec < STRAIGHT_BACK_SEC;
-          act.l2 = 0.85;
+          act.l2 = computeControlledReverseL2(obs, bumpRevBev, 0.44);
           act.r2 = 0;
           act.lx = inStraightPhaseFallback ? 0.0 : unstuckSteer;
           activeTag = makeTag("bumper_unstuck", toggles, true);
@@ -4251,10 +4723,12 @@
           if (unstuckLeftSec <= 0) {
             unstuckLeftSec = 0;
             unstuckElapsedSec = 0;
+            bumperRevRearStallSec = 0;
             unstuckCooldownSec = bumperUnstuckCooldownSec;
             wallWedgeTimer = 0;
             hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
+          }
           }
         }
       }
@@ -4455,7 +4929,7 @@
         gpsUturnRevLeftSec = 0;
       } else if (!activeTag) {
         if (gpsUturnRevLeftSec > 0) {
-          act.l2 = 0.85;
+          act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.44);
           act.r2 = 0;
           act.lx = clamp(-gpsUturnDir * 0.95, -0.95, 0.95);
           activeTag = makeTag("gps_uturn_rev", toggles, true);
@@ -4480,7 +4954,7 @@
             if (!wantedActiveThisTick && sinceWantedSec > 4.0 && !inBayUturnCanopy) {
               canopyOpt.trapCycles = (Number(canopyOpt.trapCycles) || 0) + 1;
             }
-            act.l2 = 0.85;
+            act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.44);
             act.r2 = 0;
             act.lx = clamp(-gpsUturnDir * 0.95, -0.95, 0.95);
             activeTag = makeTag("gps_uturn_rev", toggles, true);
@@ -4853,7 +5327,7 @@
           courtyardParallelBaySec = 0;
           unstuckCount++;
           stuckReversesInSlice++;
-          act.l2 = 0.72;
+          act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.42);
           act.r2 = 0;
           act.lx = courtyardBayRealignLx;
           activeTag = makeTag("courtyard_bay_realign", toggles, true);
@@ -4863,10 +5337,13 @@
           unstuckCount++;
           stuckReversesInSlice++;
           egoUnstuckSteer = clamp(-lastDestBearing * 0.75, -0.75, 0.75);
-          egoUnstuckRevL2 = 0.85;
+          egoUnstuckRevL2 = 0.44;
+          egoRevRearStallSec = 0;
+          egoRevStartCrashPeak1s = readAudioPeakVal(obs, "crashImpactPeak1s");
+          egoRevStartScrapePeak1s = readAudioPeakVal(obs, "scrapePeak1s");
           egoUnstuckElapsedSec = dt;
           egoUnstuckLeftSec = Math.max(0, 1.2 - dt);
-          act.l2 = 0.85;
+          act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.44);
           act.r2 = 0;
           act.lx = 0.0;
           activeTag = makeTag("ego_stuck_rev", toggles, true);
@@ -5657,7 +6134,7 @@
           passengerSeatProbeCooldownSec <= 0 &&
           passengerSeatProbesUsed < 2 &&
           zeroDispForPassengerProbe &&
-          (act.r2 >= 0.20 || act.l2 >= 0.45)
+          (act.r2 >= 0.20 || act.l2 >= 0.24)
         );
         if (passengerStallCond) {
           passengerProbeStallSec += dt;
@@ -5747,14 +6224,6 @@
               unstuckCount++;
               stuckReversesInSlice++;
               lastRevSteerUsed = revSteer;
-              egoUnstuckSteer = revSteer;
-              egoUnstuckRevL2 = 0.85;
-              egoUnstuckElapsedSec = dt;
-              egoUnstuckLeftSec = Math.max(0, revDur - dt);
-              if (egoUnstuckLeftSec <= 0) {
-                egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
-                egoUnstuckElapsedSec = 0;
-              }
               egoStuckTimer = 0;
               fastCrashStuckSec = 0;
               audioBurnoutStuckSec = 0;
@@ -5771,12 +6240,58 @@
               hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
               stuckThrottleSec = 0;
-              // Phase 1: pure straight reverse (lx=0.0, l2=0.85) before turning (or immediate counter-steer on >=2nd guardrail pin)!
-              act.l2 = 0.85;
-              act.r2 = 0;
-              act.lx = guardrailActiveRevSteer ? revSteer : 0.0;
-              activeTag = makeTag("ego_stuck_rev", toggles, true);
-              emergencyShieldActive = true;
+              // v218 (#2097): Before reversing blind outside Pay 'n' Spray bay, hold R3 for 0.45s to measure rear clearance!
+              const shouldR3PeekNow = Boolean(
+                canEmitR3RearPeek(c) &&
+                !rearPeekActive &&
+                rearPeekCooldownSec <= 0 &&
+                !liveDestInH &&
+                !(obs.route && obs.route.destInMinimap === true) &&
+                sinceCloseBaySec > 25.0 &&
+                (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.14)
+              );
+              if (shouldR3PeekNow) {
+                const prePeekBev = readObsBev(obs);
+                rearPeekActive = true;
+                rearPeekElapsedSec = dt;
+                rearPeekSettleLeftSec = 0;
+                rearPeekPendingRevSteer = revSteer;
+                rearPeekPendingRevDur = revDur;
+                rearPeekMinClearM = 99.0;
+                rearPeekMaxFs = 0.0;
+                rearPeekLeftSum = 0.0;
+                rearPeekRightSum = 0.0;
+                rearPeekSampleCount = 0;
+                rearPeekMeasuredClearM = null;
+                rearPeekSavedFwdBfc = (prePeekBev && prePeekBev.bestFwdClearM !== undefined && prePeekBev.bestFwdClearM !== null && Number.isFinite(Number(prePeekBev.bestFwdClearM)))
+                  ? Number(prePeekBev.bestFwdClearM) : 0.0;
+                rearPeekSavedFwdSteer = (prePeekBev && prePeekBev.bestArcSteer !== undefined && prePeekBev.bestArcSteer !== null && Number.isFinite(Number(prePeekBev.bestArcSteer)))
+                  ? Number(prePeekBev.bestArcSteer) : 0.0;
+                act.lx = 0.0;
+                act.r2 = 0.0;
+                act.l2 = 0.0;
+                act.buttons = ["r3"];
+                activeTag = makeTag("rear_look_r3_peek", toggles, true);
+                emergencyShieldActive = true;
+              } else {
+                egoUnstuckSteer = revSteer;
+                egoUnstuckRevL2 = 0.44;
+                egoRevRearStallSec = 0;
+                egoRevStartCrashPeak1s = readAudioPeakVal(obs, "crashImpactPeak1s");
+                egoRevStartScrapePeak1s = readAudioPeakVal(obs, "scrapePeak1s");
+                egoUnstuckElapsedSec = dt;
+                egoUnstuckLeftSec = Math.max(0, revDur - dt);
+                if (egoUnstuckLeftSec <= 0) {
+                  egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
+                  egoUnstuckElapsedSec = 0;
+                }
+                // Phase 1: pure straight reverse (lx=0.0, gentle controlled l2) before turning!
+                act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.44);
+                act.r2 = 0;
+                act.lx = guardrailActiveRevSteer ? revSteer : 0.0;
+                activeTag = makeTag("ego_stuck_rev", toggles, true);
+                emergencyShieldActive = true;
+              }
             } else if (!shadowTag) {
               shadowTag = makeTag("ego_stuck_rev", toggles, false);
             }
@@ -5864,14 +6379,17 @@
               }
               unstuckCount++;
               stuckReversesInSlice++;
+              bumperRevRearStallSec = 0;
+              bumperRevStartCrashPeak1s = readAudioPeakVal(obs, "crashImpactPeak1s");
+              bumperRevStartScrapePeak1s = readAudioPeakVal(obs, "scrapePeak1s");
               unstuckElapsedSec = dt;
               unstuckLeftSec = Math.max(0, bumperUnstuckSec - dt);
               stuckThrottleSec = 0;
               wallWedgeTimer = 0;
               hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
-              // Phase 1 (first 0.85s): pure straight reverse (lx=0.0, l2=0.85) before turning!
-              act.l2 = 0.85;
+              // Phase 1 (first 0.85s): pure straight gentle reverse before turning!
+              act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.44);
               act.r2 = 0;
               act.lx = 0.0;
               activeTag = makeTag("bumper_unstuck", toggles, true);
@@ -5972,7 +6490,10 @@
             stuckReversesInSlice++;
             lastRevSteerUsed = revSteerB;
             egoUnstuckSteer = revSteerB;
-            egoUnstuckRevL2 = 0.90;
+            egoUnstuckRevL2 = 0.44;
+            egoRevRearStallSec = 0;
+            egoRevStartCrashPeak1s = readAudioPeakVal(obs, "crashImpactPeak1s");
+            egoRevStartScrapePeak1s = readAudioPeakVal(obs, "scrapePeak1s");
             egoUnstuckElapsedSec = dt;
             egoUnstuckLeftSec = Math.max(0, revDurB - dt);
             if (egoUnstuckLeftSec <= 0) {
@@ -5988,8 +6509,8 @@
             hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
             stuckThrottleSec = 0;
-            // Phase 1 (first 0.85s): pure straight-back reverse (`lx=0, l2=0.90`), then Phase 2 full steer!
-            act.l2 = 0.90;
+            // Phase 1 (first 0.85s): pure straight-back gentle controlled reverse, then Phase 2 full steer!
+            act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.44);
             act.r2 = 0;
             act.lx = 0.0;
             activeTag = makeTag("ego_stuck_rev", toggles, true);
@@ -6383,7 +6904,7 @@
       const noCarOnScreen = hasVehSemSeg &&
         inDrivingContext &&
         !vehicleConfirmedDriven &&
-        (act.r2 >= 0.30 || act.l2 >= 0.40) &&
+        (act.r2 >= 0.30 || act.l2 >= 0.24) &&
         Number(obs.lowerCenterVehFrac) < 0.08 &&
         Number(obs.vehFrac) < 0.08;
       const lowMotionImpostor = Boolean(noCarOnScreen && motion < 0.60);
@@ -6590,7 +7111,7 @@
         ((!vehicleConfirmedDriven && !hasMovedSinceEntry && globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true && !midDriveNearPayNSprayHudOpt) || (hasRingOcrNow && flowTopNow < 0.016)) &&
         uC >= 0.30 &&
         Math.max(uL, uR) >= 0.35 &&
-        (act.r2 >= 0.12 || act.l2 >= 0.25 || (egoInfo.egoSpeed >= 0.15 && flowTopNow < 0.016) || hasRingOcrNow)
+        (act.r2 >= 0.12 || act.l2 >= 0.22 || (egoInfo.egoSpeed >= 0.15 && flowTopNow < 0.016) || hasRingOcrNow)
       ) {
         if (!zeroFlowDeadEngineAnchor) {
           zeroFlowDeadEngineAnchor = [uL, uC, uR];
@@ -6662,7 +7183,7 @@
         exitOnK3 &&
         inDrivingContext &&
         motion < 0.28 &&
-        (act.r2 >= 0.30 || act.l2 >= 0.45)
+        (act.r2 >= 0.30 || act.l2 >= 0.24)
       );
       const overheadCamGpsNow = overheadCamGpsSec >= 1.0;
       const frozenEligible = Boolean(
@@ -6832,7 +7353,7 @@
       if (
         exitOnTrapped &&
         inDrivingContext &&
-        (act.r2 >= 0.30 || act.l2 >= 0.45) &&
+        (act.r2 >= 0.30 || act.l2 >= 0.24) &&
         motion < 0.25 &&
         obs.s1 !== "cutscene" &&
         obs.s1 !== "loading"
@@ -6944,7 +7465,7 @@
         obs.s1 === "in_vehicle" &&
         blindHotwireCooldownSec <= 0 &&
         blindHotwireAttempts < 2 &&
-        (act.r2 >= 0.25 || act.l2 >= 0.25) &&
+        (act.r2 >= 0.25 || act.l2 >= 0.22) &&
         motion < 0.9 &&
         hasRawDiffBlind && rawDiffBlind < 1.2 &&
         mmDiffBlind < 1.5
@@ -7022,7 +7543,7 @@
           recentHotwireGraceSec = 10.0;
           continue;
         }
-      } else if (!(act.r2 >= 0.25 || act.l2 >= 0.25)) {
+      } else if (!(act.r2 >= 0.25 || act.l2 >= 0.22) && act.tag !== "pos:rear_look_r3_peek" && act.tag !== "pos:rear_look_r3_settle") {
         blindHotwireDeadSec = 0;
       }
 
@@ -7360,7 +7881,7 @@
           hasMmDiffWedged &&
           mmDiffWedged < 0.8 &&
           motion < 1.5 &&
-          ((act.r2 >= 0.18 && act.l2 < 0.20) || act.l2 >= 0.45 || isActiveReverseNow)
+          ((act.r2 >= 0.18 && act.l2 < 0.20) || act.l2 >= 0.24 || isActiveReverseNow)
         );
         if (hcFastMotionRoll) {
           hcFastRollOptSec += dt;
@@ -7445,10 +7966,13 @@
               barricadeRevState.lastSign = oppPolSign;
               barricadeEscActive = true;
               egoUnstuckSteer = oppPolSign * 0.85;
-              egoUnstuckRevL2 = 0.90;
+              egoUnstuckRevL2 = 0.44;
+              egoRevRearStallSec = 0;
+              egoRevStartCrashPeak1s = readAudioPeakVal(obs, "crashImpactPeak1s");
+              egoRevStartScrapePeak1s = readAudioPeakVal(obs, "scrapePeak1s");
               egoUnstuckElapsedSec = dt;
               egoUnstuckLeftSec = Math.max(0, 2.8 - dt);
-              act.l2 = 0.90;
+              act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.44);
               act.r2 = 0;
               act.lx = egoUnstuckSteer;
               activeTag = makeTag("ego_stuck_rev", toggles, true);
@@ -7569,7 +8093,7 @@
                 (!hasMmDiffWedged || mmDiffWedged < 3.0) &&
                 (
                   (act.r2 >= 0.10 && act.l2 < 0.20) ||
-                  act.l2 >= 0.45 ||
+                  act.l2 >= 0.24 ||
                   (activeTag && activeTag.indexOf("proactive_depth_avoid") >= 0)
                 )
               )
@@ -7897,6 +8421,10 @@
             stuckThrottleSec = 0;
             if (egoInfo.isV33Active && egoStuckRecoveryOn) {
               egoUnstuckSteer = awaySteer;
+              egoUnstuckRevL2 = 0.44;
+              egoRevRearStallSec = 0;
+              egoRevStartCrashPeak1s = readAudioPeakVal(obs, "crashImpactPeak1s");
+              egoRevStartScrapePeak1s = readAudioPeakVal(obs, "scrapePeak1s");
               egoUnstuckElapsedSec = dt;
               egoUnstuckLeftSec = Math.max(0, revDur - dt);
               if (egoUnstuckLeftSec <= 0) {
@@ -7906,6 +8434,9 @@
               activeTag = makeTag("ego_stuck_rev", toggles, true);
             } else {
               unstuckSteer = awaySteer;
+              bumperRevRearStallSec = 0;
+              bumperRevStartCrashPeak1s = readAudioPeakVal(obs, "crashImpactPeak1s");
+              bumperRevStartScrapePeak1s = readAudioPeakVal(obs, "scrapePeak1s");
               unstuckElapsedSec = dt;
               unstuckLeftSec = Math.max(0, Math.max(bumperUnstuckSec, revDur) - dt);
               if (unstuckLeftSec <= 0) {
@@ -7914,8 +8445,8 @@
               }
               activeTag = makeTag("bumper_unstuck", toggles, true);
             }
-            // Phase 1 (first 0.85s): pure straight reverse (lx=0.0, l2=0.85) before turning!
-            act.l2 = 0.85;
+            // Phase 1 (first 0.85s): pure straight gentle reverse before turning!
+            act.l2 = computeControlledReverseL2(obs, readObsBev(obs), 0.44);
             act.r2 = 0;
             act.lx = 0.0;
             emergencyShieldActive = true;
@@ -8323,7 +8854,11 @@
             }
           }
         } else if (toggles.blockVehicleBailout) {
-          act.buttons = [];
+          if (activeTag === "pos:rear_look_r3_peek" && Array.isArray(act.buttons) && act.buttons.indexOf("r3") >= 0) {
+            act.buttons = ["r3"];
+          } else {
+            act.buttons = [];
+          }
         }
         // v108-user-driving-polish (#941 Item 4 — Blocking NPC Car Horn `l3` Pulse):
         // Crisp 0.25s `buttons: ["l3"]` (3.0s cooldown, K6 driving-mask clean -> 0 masked inputs!) when closing on
@@ -8569,7 +9104,7 @@
       }
       prevCmdDrivingActuation = Boolean(
         act.stage === "driving" &&
-        (Number(act.r2) >= 0.25 || Number(act.l2) >= 0.40)
+        (Number(act.r2) >= 0.25 || Number(act.l2) >= 0.24)
       );
       prevCmdMoveThrottle = Boolean(
         act.stage === "driving" &&
@@ -8608,6 +9143,12 @@
 
   globalThis.PHONE_BACK_CIRCLE_SIG = PHONE_BACK_CIRCLE_SIG;
   globalThis.matchPhoneBackCircle = matchPhoneBackCircle;
+  globalThis.__FSM_OPT_A_HELPERS__ = {
+    computeControlledReverseL2: computeControlledReverseL2,
+    checkRearImpactReverseCut: checkRearImpactReverseCut,
+    planReverseFromRearPeek: planReverseFromRearPeek,
+    canEmitR3RearPeek: canEmitR3RearPeek,
+  };
   if (typeof registerSkill === "function") {
     registerSkill("opt_a_toggle_shield", opt_a_toggle_shield);
   }

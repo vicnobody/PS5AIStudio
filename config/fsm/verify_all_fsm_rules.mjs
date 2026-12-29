@@ -2115,7 +2115,7 @@ test("Trial #24b fix: bumperUnstuck triggers reverse+steer on pinned burnout (uC
       if (firstUnstuckTick < 0) firstUnstuckTick = i;
       unstuckTicks++;
       sawSteer = r.action.lx;
-      assert.equal(r.action.l2, 0.85);
+      assert.ok(r.action.l2 >= 0.24 && r.action.l2 <= 0.44, `v218 gentle bumper_unstuck l2 in [0.24..0.44], got ${r.action.l2}`);
       assert.equal(r.action.r2, 0);
       assert.equal(r.action.buttons.includes("triangle"), false, "must also strip triangle during unstuck");
     }
@@ -2334,7 +2334,7 @@ test("V3.3 opt_a_driving_shield & opt_a_toggle_shield: R2>=0.50 && motion<1.2 &&
       }));
       assert.equal(r.action.buttons.includes("triangle"), false, `${skillName}: must strip triangle during stuck & rev`);
       if (r.action.tag === expectedTag) {
-        assert.equal(r.action.l2, 0.85, `${skillName}: ego stuck rev must apply l2=0.85`);
+        assert.ok(skillName === "opt_a_toggle_shield" ? (r.action.l2 >= 0.24 && r.action.l2 <= 0.44) : r.action.l2 === 0.85, `${skillName}: ego stuck rev l2 invalid (${r.action.l2})`);
         assert.equal(r.action.r2, 0, `${skillName}: ego stuck rev must zero r2`);
         // #508 Fix 2: opt_a_toggle_shield reverses straight back (lx=0) for 0.85s FIRST, then steers LEFT <= -0.80!
         assert.ok((skillName === "opt_a_toggle_shield" && r.action.lx === 0) || r.action.lx <= -0.80, `${skillName}: closer left hood uL=0.35 < uR=0.85 in reverse must be straight (0) or steer LEFT <= -0.80, got ${r.action.lx}`);
@@ -2556,7 +2556,7 @@ test("#249 fix: V3.3 calibrated egoStuckSpeedMax (egoSpeed<0.24 && motion<1.8) t
       if (r.action.tag === expectedTag) {
         if (firstTrigger < 0) firstTrigger = i;
         revTicks++;
-        assert.equal(r.action.l2, 0.85);
+        assert.ok(skillName === "opt_a_toggle_shield" ? (r.action.l2 >= 0.24 && r.action.l2 <= 0.44) : r.action.l2 === 0.85);
         assert.equal(r.action.r2, 0);
       }
     }
@@ -3015,7 +3015,7 @@ test("3-in-1 Corridor Driving SF: (c) takeoverActConf=1.01 gives 100% SF takeove
       }));
       if (rStuck.action.tag === stuckTag) {
         sawStuckRev = true;
-        assert.equal(rStuck.action.l2, 0.85);
+        assert.ok(skillName === "opt_a_toggle_shield" ? (rStuck.action.l2 >= 0.24 && rStuck.action.l2 <= 0.44) : rStuck.action.l2 === 0.85);
         assert.equal(rStuck.action.r2, 0);
         break;
       }
@@ -5020,7 +5020,7 @@ test("17:26 Pillar-Wedge Zero-Motion Reverse: motion=0.05 + traffic-inflated ego
         } else if (secondRevTick < 0) {
           secondRevTick = i;
         }
-        assert.equal(step.action.l2, 0.85, `${skillName}: wall-wedge reverse must apply l2=0.85`);
+        assert.ok(skillName === "opt_a_toggle_shield" ? (step.action.l2 >= 0.24 && step.action.l2 <= 0.44) : step.action.l2 === 0.85, `${skillName}: wall-wedge reverse l2 invalid (${step.action.l2})`);
         assert.equal(step.action.r2, 0, `${skillName}: wall-wedge reverse must zero r2`);
         // #508 Fix 2: opt_a_toggle_shield reverses straight back (lx=0) for 0.85s FIRST, then steers right >= +0.65!
         assert.ok((skillName === "opt_a_toggle_shield" && step.action.lx === 0) || step.action.lx >= 0.65, `${skillName}: closer right hood (uR=0.42 < uL=0.56) in reverse must be straight (0) or steer right >= +0.65, got ${step.action.lx}`);
@@ -5055,14 +5055,14 @@ test("17:26 Pillar-Wedge Zero-Motion Reverse: motion=0.05 + traffic-inflated ego
       }));
       if (step.action.tag === "pos:upper_hood_reverse") {
         sawDirectWallRev = true;
-        assert.equal(step.action.l2, 0.85);
+        assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44);
         assert.equal(step.action.r2, 0);
         assert.equal(step.action.lx, 0.0);
       }
       if (step.action.tag === expectedRevTag) {
         if (noseRevTick < 0) noseRevTick = i;
         noseRevTicks++;
-        assert.ok(step.action.l2 >= 0.85);
+        assert.ok(skillName === "opt_a_toggle_shield" ? (step.action.l2 >= 0.24 && step.action.l2 <= 0.44) : step.action.l2 >= 0.85);
         assert.equal(step.action.r2, 0);
         if (skillName === "opt_a_driving_shield") {
           assert.ok(step.action.lx <= -0.65, `${skillName}: closer left hood (uL=0.25 < uR=0.68) in reverse must steer left <= -0.65, got ${step.action.lx}`);
@@ -6397,7 +6397,7 @@ test("Pit Stop 12 (#490): Native Swift obs.gpsUturnNeeded >= 2.0s executes K6-cl
     }
     if (step.action.tag === "pos:gps_uturn_rev") {
       sawUturnRev = true;
-      assert.ok(step.action.lx >= 0.90 && step.action.l2 >= 0.80 && step.action.r2 === 0, `expected opposite-lock 3-point reverse, got ${JSON.stringify(step.action)}`);
+      assert.ok(step.action.lx >= 0.90 && step.action.l2 >= 0.24 && step.action.l2 <= 0.44 && step.action.r2 === 0, `expected gentle opposite-lock 3-point reverse, got ${JSON.stringify(step.action)}`);
     }
     if (sawUturnRev && !uturnNow && step.action.tag === "pos:corridor_sf_drive") {
       resumedCorridor = true;
@@ -6672,7 +6672,7 @@ test("User Feedback #508 F1 Hotfix: (a) uC<0.16 reverses straight back instead o
     upperHoodLCR: [0.22, 0.12, 0.70],
   }));
   assert.equal(rWall.action.tag, "pos:upper_hood_reverse");
-  assert.equal(rWall.action.l2, 0.85);
+  assert.ok(rWall.action.l2 >= 0.24 && rWall.action.l2 <= 0.44);
   assert.equal(rWall.action.r2, 0);
   assert.equal(rWall.action.lx, 0.0);
 
@@ -6698,10 +6698,10 @@ test("User Feedback #508 F1 Hotfix: (a) uC<0.16 reverses straight back instead o
     assert.equal(step.flags.lastMaskedInputs.length, 0);
     if (step.action.tag === "pos:ego_stuck_rev") {
       if (firstRevTick < 0) firstRevTick = i;
-      if (step.action.lx === 0.0 && step.action.l2 === 0.85) {
+      if (step.action.lx === 0.0 && step.action.l2 >= 0.24 && step.action.l2 <= 0.44) {
         assert.equal(turnedRevTicks, 0, "straight-back phase must strictly precede turned reverse phase");
         straightRevTicks++;
-      } else if (step.action.lx <= -0.65 && step.action.l2 === 0.85) {
+      } else if (step.action.lx <= -0.65 && step.action.l2 >= 0.24 && step.action.l2 <= 0.44) {
         turnedRevTicks++;
       } else {
         assert.fail(`unexpected reverse action during 2-phase pin escape: ${JSON.stringify(step.action)}`);
@@ -6991,7 +6991,7 @@ test("Epoch 18 Mid-Run Hotfix #1 (live_t6m40.jpg): Side-fence/curb pin (uL=0.38,
     assert.equal(step.flags.lastMaskedInputs.length, 0);
     if (step.action.tag === "pos:ego_stuck_rev") {
       sawFenceRev = true;
-      assert.equal(step.action.l2, 0.85);
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44);
       if (step.action.lx === 0) sawStraightPhase = true;
       break;
     }
@@ -7054,7 +7054,7 @@ test("Pit Stop 19 (#531 e19_c08_gps.jpg): (a) Universal driven-car frozen-hood r
     assert.equal(step.flags.lastMaskedInputs.length, 0);
     if (step.action.tag === "pos:ego_stuck_rev") {
       sawSaplingRev = true;
-      assert.equal(step.action.l2, 0.85);
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44);
       if (step.action.lx === 0) sawStraightPhase = true;
       break;
     }
@@ -7105,7 +7105,7 @@ test("Epoch 20 Mid-Run Hotfix #1 (live_t5m30.jpg): Swaying palm fronds inflating
     assert.equal(step.flags.lastMaskedInputs.length, 0);
     if (step.action.tag === "pos:ego_stuck_rev") {
       sawRev = true;
-      assert.equal(step.action.l2, 0.85);
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44);
       if (step.action.lx === 0) sawStraight = true;
       break;
     }
@@ -7242,7 +7242,7 @@ test("Epoch 21 Mid-Run Hotfix #1 (live_t2m.jpg 362ft from Pay 'n' Spray): Burnou
     assert.equal(step.flags.lastMaskedInputs.length, 0);
     if (step.action.tag === "pos:ego_stuck_rev") {
       sawRev = true;
-      assert.equal(step.action.l2, 0.85);
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44);
       if (step.action.lx === 0) sawStraight = true;
       break;
     }
@@ -8447,10 +8447,10 @@ test("Pit Stop 37 (#621 c08/c09 3-min burnout-smoke palm-tree pin): Smoke-proof 
     assert.equal(step.flags.lastMaskedInputs.length, 0);
     if (step.action.tag === "pos:ego_stuck_rev") {
       if (revTriggerTick < 0) revTriggerTick = i;
-      if (step.action.lx === 0.0 && Math.abs(step.action.l2 - 0.90) < 1e-6) {
+      if (step.action.lx === 0.0 && step.action.l2 >= 0.24 && step.action.l2 <= 0.44) {
         sawStraightRev90 = true;
       }
-      if (sawStraightRev90 && Math.abs(step.action.lx) >= 0.40 && Math.abs(step.action.l2 - 0.90) < 1e-6) {
+      if (sawStraightRev90 && Math.abs(step.action.lx) >= 0.40 && step.action.l2 >= 0.24 && step.action.l2 <= 0.44) {
         sawPhase2TurnRev = true;
         break;
       }
@@ -8781,7 +8781,7 @@ test("Pit Stop 41 (#644 Fix A+B + Ep41 Bonus): (a) Traffic-immune nose-pin rever
     }));
     if (step.done) break;
     assert.equal(step.flags.lastMaskedInputs.length, 0);
-    if (step.action.tag === "pos:ego_stuck_rev" && step.action.l2 >= 0.85) {
+    if (step.action.tag === "pos:ego_stuck_rev" && step.action.l2 >= 0.24 && step.action.l2 <= 0.44) {
       sawNosePinRev = true;
       nosePinRevTick = i;
       break;
@@ -9805,7 +9805,7 @@ test("Pit Stop 57 (#717 Stage-4 c04 Clinkers alley ramming & c08 turquoise mural
     }
     if (step.action.tag === "pos:ego_stuck_rev") {
       assert.equal(step.action.r2, 0);
-      assert.ok(step.action.l2 >= 0.85);
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44);
       revTickAlley = i;
       break;
     }
@@ -9933,11 +9933,11 @@ test("Pit Stop 59 (#724 Epoch 59 c07/c08 0.14mi G-Wagon pole deadlock): (a) s1=o
     assert.equal(step.flags.lastMaskedInputs.length, 0, `Pit 59 pole tick ${i} must have 0 K6 masks!`);
     if (String(step.action.tag || "").indexOf("neural_passthrough") >= 0) sawPassthroughLeak = true;
     if (step.action.r2 > 0.05 && step.action.l2 > 0.05) sawBothR2L2 = true;
-    if (step.action.l2 >= 0.75 && step.action.r2 === 0) sawActiveReverseOnPole = true;
+    if (step.action.l2 >= 0.24 && step.action.l2 <= 0.44 && step.action.r2 === 0) sawActiveReverseOnPole = true;
   }
   assert.equal(sawPassthroughLeak, false, "seated G-Wagon with gps=1.0 behind pole must NEVER fall through to neural_passthrough!");
   assert.equal(sawBothR2L2, false, "driving SF must enforce strict r2 vs l2 mutual exclusion!");
-  assert.ok(sawActiveReverseOnPole, "close center pole pin (uC=0.16, pil=0.88) must actively command reverse (l2>=0.75, r2=0) instead of r2=0/l2=0 coast!");
+  assert.ok(sawActiveReverseOnPole, "close center pole pin (uC=0.16, pil=0.88) must actively command gentle reverse (l2 in [0.24..0.44], r2=0) instead of r2=0/l2=0 coast!");
 
   // (c) Zero-throttle dead-stop (`r2=0` from high-risk clamp, `mmDiff=0.2 < 1.2`) triggers `pos:ego_stuck_rev` at 4.5s -> `pos:ego_unstuck_pullout`!
   const hostDead = createHost({ matcher: () => 0.0 });
@@ -9974,7 +9974,7 @@ test("Pit Stop 59 (#724 Epoch 59 c07/c08 0.14mi G-Wagon pole deadlock): (a) s1=o
     if (deadRevTick < 0 && step.action.tag === "pos:ego_stuck_rev") {
       deadRevTick = i;
       assert.equal(step.action.r2, 0);
-      assert.ok(step.action.l2 >= 0.85);
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44);
     }
     if (deadRevTick >= 0 && step.action.tag === "pos:ego_unstuck_pullout") {
       assert.ok(step.action.r2 >= 0.45 && step.action.l2 === 0);
@@ -12809,7 +12809,7 @@ test("Pit Stop 98 (v99-pit98 -> v120-pit130 — 2/2 Courtyard Bay Edge Reverse-R
     if (step.done) break;
     assert.equal(step.flags.lastMaskedInputs.length, 0);
     if (step.action.tag === "pos:courtyard_bay_realign") {
-      assert.equal(step.action.l2, 0.72);
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44);
       assert.equal(step.action.r2, 0);
       // destBearing = -0.55 (bay is LEFT!) -> tail turns RIGHT (`+0.72`) so nose swings LEFT into open bay!
       assert.equal(step.action.lx, 0.72, `destBearing=-0.55 must reverse with lx=+0.72 (opposite bearing), got ${step.action.lx}`);
@@ -12864,7 +12864,7 @@ test("Pit Stop 99 (v100-pit99 -> v120-pit130 — 2/2 Stage-5.6.2 Parallel-to-Bay
     if (step.done) break;
     assert.equal(step.flags.lastMaskedInputs.length, 0);
     if (step.action.tag === "pos:courtyard_bay_realign") {
-      assert.equal(step.action.l2, 0.72);
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44);
       assert.equal(step.action.r2, 0);
       assert.equal(step.action.lx, 0.72);
       realignTicks++;
@@ -13561,7 +13561,7 @@ test("Pit Stop 110 (v108-user-driving-polish — 2/5 Faster 0.85s Post-Crash Rev
     if (step.action.tag === "pos:ego_stuck_rev") {
       if (firstRevTick < 0) firstRevTick = i;
       revTicks++;
-      assert.ok(step.action.l2 >= 0.80 && step.action.r2 === 0, "reverse phase must hold l2>=0.80 & r2=0");
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44 && step.action.r2 === 0, "reverse phase must hold gentle controlled l2 in [0.24..0.44] & r2=0");
     } else if (step.action.tag === "pos:ego_unstuck_pullout" && firstPulloutTick < 0) {
       firstPulloutTick = i;
     }
@@ -14792,7 +14792,7 @@ test("Pit Stop 130 (#1011 v120-pit130 — 2/2 E130 c05 Uninterruptible 2.8s cour
     if (step.done) break;
     assert.equal(step.flags.lastMaskedInputs.length, 0);
     if (step.action.tag === "pos:courtyard_bay_realign") {
-      assert.equal(step.action.l2, 0.72);
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44);
       assert.equal(step.action.r2, 0);
       assert.equal(step.action.lx, -0.72);
       revTicks++;
@@ -15292,7 +15292,7 @@ test("Pit Stop 144 (#1045 v125-pit144 — 2/2 Genuine Night Wall-Pin, Pillar-Sta
     assert.ok(!(step.action.r2 > 0 && step.action.l2 > 0));
     if (pinned && step.action.tag === "pos:ego_stuck_rev") {
       wallRevTick = i;
-      assert.ok(step.action.l2 >= 0.80 && step.action.r2 === 0);
+      assert.ok(step.action.l2 >= 0.24 && step.action.l2 <= 0.44 && step.action.r2 === 0);
       break;
     }
   }
@@ -24942,7 +24942,7 @@ test("Pit Stop 219 (v188-hybrid-mutex-audio-burnout-fast-menu — 2/4 Audio Whee
     assert.equal(r.flags.lastMaskedInputs.length, 0);
     if (r.action.tag === "pos:ego_stuck_rev") {
       revTickHyb = i;
-      assert.equal(r.action.l2, 0.85);
+      assert.ok(r.action.l2 >= 0.24 && r.action.l2 <= 0.44);
       assert.equal(r.action.r2, 0);
       break;
     }
@@ -27318,7 +27318,7 @@ test("Pit Stop 237 (v201 P2a + P2b — 3/3 Yellow Ped-Sign Zero-Pedal Freeze on 
     assert.equal(r.flags.lastMaskedInputs.length, 0);
     assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
     if (r.action.tag === "pos:corridor_sf_drive" && r.action.r2 < 0.10 && r.action.l2 < 0.10) signZeroPedalTicks++;
-    if (r.action.tag === "pos:ego_stuck_rev" && r.action.l2 >= 0.80 && r.action.r2 === 0) signRevTicks++;
+    if (r.action.tag === "pos:ego_stuck_rev" && r.action.l2 >= 0.24 && r.action.l2 <= 0.44 && r.action.r2 === 0) signRevTicks++;
   }
   assert.ok(signZeroPedalTicks >= 20, `baseline should hit zero-pedal pillar freeze before 3.0s, got ${signZeroPedalTicks}`);
   assert.ok(signRevTicks >= 16, `>=3.0s yellow ped-sign freeze MUST break out with crisp ~1.8s pos:ego_stuck_rev, got ${signRevTicks}`);
@@ -28637,7 +28637,7 @@ test("Pit Stop 257 (v209 #1981/#1982 — 1/2 Barcelo PURE LUBE Open-Bay Wing Sig
     assert.equal(r.flags.lastMaskedInputs.length, 0);
     if (r.action.tag === "pos:courtyard_bay_realign") {
       assert.equal(r.action.lx, 0.72);
-      assert.equal(r.action.l2, 0.72);
+      assert.ok(r.action.l2 >= 0.24 && r.action.l2 <= 0.44);
       graceRevTicks++;
     }
     if (r.done) break;
@@ -30295,6 +30295,212 @@ test("Pit Stop 266 (v217 Round 6 E277 #2088 — Zero-FP Wall-Push & Cutoff Cure 
     if (r.action.tag === "pos:bev_pre_impact_cutoff" || r.action.tag === "pos:bev_arc_escape_steer" || r.action.tag === "pos:ego_stuck_rev") bayBad++;
   }
   assert.equal(bayBad, 0, "Pay 'n' Spray bay approach MUST emit 0 v217 cutoffs/escapes/reverses!");
+});
+
+test("Pit Stop 267 (FSM v218 #2096/#2097 — Gentle Controlled Reverse + Rear-Impact Instant Cut + R3 180° Rear-View Peek): (a) blind reverse capped <=0.42/0.36 tapering to 0.24..0.30 while forward emergency braking stays sharp (>=0.75), (b) NEW rear crash/scrape audio (>=0.40/0.35 after 0.25s) & zero rear clearance stall (<=0.75m for 0.60s) fire instant l2=0 pos:rev_rear_impact_cut while ignoring lingering pre-reverse front-crash 1s peak-hold, (c) R3 rear peek holds 0.45s (0 K6 masks with fsm_node_overrides.json), ignores 0..0.15s flip transient, settles 0.10s, skips reverse on blocked rear (flank pullout or <=0.26/<=0.45s creep), applies 180° mirrored steer on open rear (avgLeft>avgRight -> lx>0; avgRight>avgLeft -> lx<0), suppresses inside Pay 'n' Spray bay, and resets cleanly on menu/in_water!", () => {
+  const ovPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "fsm_node_overrides.json");
+  const liveOv = JSON.parse(fs.readFileSync(ovPath, "utf8"));
+  assert.ok(
+    Array.isArray(liveOv.stageMasks?.driving?.allowButtons) &&
+    liveOv.stageMasks.driving.allowButtons.includes("l3") &&
+    liveOv.stageMasks.driving.allowButtons.includes("r3"),
+    "fsm_node_overrides.json stageMasks.driving.allowButtons MUST include both l3 and r3!"
+  );
+
+  // (a) Direct helper + live forward emergency brake preservation
+  const hA = createHost({ matcher: () => 0.0 });
+  const H = hA.sandbox.globalThis.__FSM_OPT_A_HELPERS__;
+  assert.ok(H && typeof H.computeControlledReverseL2 === "function" && typeof H.checkRearImpactReverseCut === "function" && typeof H.planReverseFromRearPeek === "function", "v218 helpers must be exported");
+  assert.equal(H.computeControlledReverseL2({ egoSpeed: 0.02, flowMagMean: 0.002, minimapDiff: 0.2 }, null, 0.44), 0.36);
+  assert.equal(H.computeControlledReverseL2({ egoSpeed: 0.02, flowMagMean: 0.002, minimapDiff: 0.2 }, { bestRevClearM: 3.5 }, 0.44), 0.42);
+  const rolledUnknown = H.computeControlledReverseL2({ egoSpeed: 0.18, flowMagMean: 0.020, minimapDiff: 4.5 }, null, 0.44);
+  const rolledClear = H.computeControlledReverseL2({ egoSpeed: 0.18, flowMagMean: 0.020, minimapDiff: 4.5 }, { bestRevClearM: 4.0 }, 0.44);
+  assert.ok(rolledUnknown >= 0.24 && rolledUnknown <= 0.28, `rolling unknown rear must taper to 0.24..0.28, got ${rolledUnknown}`);
+  assert.ok(rolledClear >= 0.26 && rolledClear <= 0.30, `rolling clear rear must taper to 0.26..0.30, got ${rolledClear}`);
+
+  // Forward emergency braking (`upper_hood_brake` & `crash_cut_brake`) MUST remain 100% sharp!
+  hA.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  const rFwdBrake = hA.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 8.0, egoSpeed: 0.45,
+    upperHoodLCR: [0.65, 0.14, 0.72],
+    corridorDepth9: [0.65, 0.65, 0.50, 0.30, 0.14, 0.30, 0.50, 0.70, 0.72],
+    mlAct: { lx: 0.0, r2: 0.80, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(rFwdBrake.action.tag, "pos:upper_hood_brake");
+  assert.ok(rFwdBrake.action.l2 >= 0.80 && rFwdBrake.action.r2 === 0, `forward emergency brake must stay sharp >=0.80, got ${rFwdBrake.action.l2}`);
+
+  // (b1) Rear-Impact Instant Cut on NEW audio crash after >=0.25s + (b2) ignores pre-existing front-crash peak-hold!
+  const hCut = createHost({ matcher: () => 0.0 });
+  hCut.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let revStartedAt = -1;
+  let cutAt = -1;
+  let revTicksBeforeCut = 0;
+  for (let i = 0; i < 45; i++) {
+    // Front crash at tick 0..10 leaves lingering crashImpactPeak1s=0.54; NEW rear hit at revElapsed>=0.40s spikes raw crashImpact=0.48!
+    const inRev = revStartedAt >= 0;
+    const revAge = inRev ? (i - revStartedAt) : 0;
+    const r = hCut.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.03, motion: 0.3, minimapDiff: 0.1, flowMagMean: 0.002,
+      upperHoodLCR: [0.40, 0.45, 0.65],
+      corridorDepth9: [0.45, 0.45, 0.45, 0.45, 0.45, 0.55, 0.65, 0.68, 0.70],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.75, 0.75, 0.75, 0.70, 0.60, 0.50],
+      audio: {
+        active: true,
+        crashImpact: (inRev && revAge === 5) ? 0.48 : 0.0,
+        crashImpactPeak1s: (inRev && revAge >= 5) ? 0.62 : 0.54,
+        scrape: 0.0,
+        scrapePeak1s: 0.0,
+      },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:ego_stuck_rev") {
+      if (revStartedAt < 0) revStartedAt = i;
+      revTicksBeforeCut++;
+      assert.ok(r.action.l2 >= 0.24 && r.action.l2 <= 0.44, `rev l2 must be gentle, got ${r.action.l2}`);
+    } else if (r.action.tag === "pos:rev_rear_impact_cut") {
+      cutAt = i;
+      assert.equal(r.action.l2, 0, "rev_rear_impact_cut MUST cut l2=0 immediately!");
+      assert.equal(r.action.r2, 0);
+      break;
+    }
+  }
+  assert.ok(revStartedAt >= 0, "expected ego_stuck_rev to start");
+  assert.ok(revTicksBeforeCut >= 4, `lingering front-crash peak1s=0.54 MUST NOT falsely cut reverse at 0.25s, got revTicks=${revTicksBeforeCut}`);
+  assert.equal(cutAt, revStartedAt + 5, `NEW rear impact crashImpact=0.48 MUST instantaneously cut reverse on the exact impact tick, got cutAt=${cutAt} vs revStartedAt=${revStartedAt}`);
+
+  // (b3) Zero rear clearance stall (`bestRevClearM=0.55 <= 0.75m` for >=0.60s) cuts cleanly!
+  const stallCutNo = H.checkRearImpactReverseCut({ audio: { active: false } }, { bestRevClearM: 0.55 }, 0.40, 0.40, 0, 0);
+  const stallCutYes = H.checkRearImpactReverseCut({ audio: { active: false } }, { bestRevClearM: 0.55 }, 0.60, 0.60, 0, 0);
+  assert.equal(stallCutNo.cut, false);
+  assert.equal(stallCutYes.cut, true);
+  assert.equal(stallCutYes.reason, "rear_zero_clear_stall");
+
+  // (c1) R3 Rear-View Peek: Open Rear + 180° Mirrored Steer (`avgLeftM=6.0 > avgRightM=1.0` -> car RIGHT -> `lx > 0`) + 0 K6 masks!
+  const hPeekOpen = createHost({ matcher: () => 0.0 });
+  hPeekOpen.sandbox.__FSM_OVERRIDES__ = JSON.parse(JSON.stringify(liveOv));
+  hPeekOpen.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let peekTicks = 0, settleTicks = 0, revAfterPeekTicks = 0, sawMirroredRightSteer = false, maxPeekRevL2 = 0, secondPeekWithinCooldown = false;
+  let peekStartedAt = -1, peekEndedAt = -1;
+  for (let i = 0; i < 60; i++) {
+    const inPeekTransient = peekStartedAt >= 0 && (i - peekStartedAt) <= 1; // 0..0.15s flip transient!
+    const inPeekSample = peekStartedAt >= 0 && peekEndedAt < 0 && (i - peekStartedAt) >= 2; // 0.15..0.45s live rear view!
+    const r = hPeekOpen.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: revAfterPeekTicks >= 3 ? 0.14 : 0.02,
+      motion: 0.3, minimapDiff: 0.1, flowMagMean: 0.002,
+      upperHoodLCR: [0.35, 0.12, 0.40], // nose close to wall -> triggers upper_hood_reverse -> R3 peek first!
+      corridorDepth9: inPeekSample
+        ? [0.65, 0.62, 0.60, 0.55, 0.55, 0.20, 0.12, 0.10, 0.10]
+        : [0.35, 0.35, 0.35, 0.25, 0.12, 0.25, 0.40, 0.40, 0.40],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.7, 0.7, 0.7, 0.6, 0.5, 0.4],
+      bev: inPeekTransient
+        // Transient garbage (`0.2m` wall during 0..0.15s flip!) MUST be ignored!
+        ? { bestFwdClearM: 0.20, cmdArcClearM: 0.20, frontStaticMax: 0.95, leftClearM: 0.2, rightClearM: 0.2 }
+        : (inPeekSample
+          // Live 180° rear camera: wide open `5.5m` behind, LEFT of rear-view screen `6.0m` (car RIGHT) >> RIGHT `1.0m` (car LEFT)!
+          ? { bestFwdClearM: 5.5, cmdArcClearM: 5.5, frontStaticMax: 0.10, leftClearM: 6.0, rightClearM: 1.0 }
+          : { bestFwdClearM: 0.8, cmdArcClearM: 0.8, frontStaticMax: 0.60, bestArcSteer: 0.0 }),
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `R3 peek tick ${i} MUST have 0 K6 masked inputs!`);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:rear_look_r3_peek") {
+      if (peekStartedAt < 0) peekStartedAt = i;
+      if (peekEndedAt >= 0 && (i - peekEndedAt) < 20) secondPeekWithinCooldown = true;
+      peekTicks++;
+      assert.deepEqual(Array.from(r.action.buttons), ["r3"]);
+      assert.equal(r.action.r2, 0);
+      assert.equal(r.action.l2, 0);
+      assert.equal(r.action.lx, 0);
+    } else if (r.action.tag === "pos:rear_look_r3_settle") {
+      settleTicks++;
+      assert.deepEqual(Array.from(r.action.buttons), []);
+      assert.equal(r.action.r2, 0);
+      assert.equal(r.action.l2, 0);
+      peekEndedAt = i;
+    } else if (peekEndedAt >= 0 && r.action.tag === "pos:ego_stuck_rev") {
+      revAfterPeekTicks++;
+      maxPeekRevL2 = Math.max(maxPeekRevL2, r.action.l2);
+      if (r.action.lx >= 0.50) sawMirroredRightSteer = true;
+    }
+  }
+  assert.ok(peekTicks >= 4 && peekTicks <= 6, `expected ~0.45s (5 ticks @ 10Hz) continuous R3 hold, got ${peekTicks}`);
+  assert.ok(settleTicks >= 1, `expected >=1 settle tick after R3 release, got ${settleTicks}`);
+  assert.ok(revAfterPeekTicks >= 10, `open 5.5m rear must execute scaled gentle reverse after ignoring 0..0.15s transient, got ${revAfterPeekTicks} ticks`);
+  assert.ok(maxPeekRevL2 <= 0.42 + 1e-6, `controlled peek reverse max l2 must be <= 0.42, got ${maxPeekRevL2}`);
+  assert.equal(sawMirroredRightSteer, true, "180° mirrored rear steer: left-of-rear-view 6.0m > right 1.0m MUST steer lx > 0 (car RIGHT)!");
+  assert.equal(secondPeekWithinCooldown, false, "R3 peek MUST enforce >=2.5s cooldown!");
+
+  // (c2) Symmetric 180° Mirrored Steer: right-of-rear-view `6.0m` > left `1.0m` -> car LEFT -> `lx < 0`!
+  const planMirrorLeft = H.planReverseFromRearPeek({
+    measuredClearM: 5.0, measuredFs: 0.10, avgLeftM: 1.0, avgRightM: 6.0, sampleCount: 3,
+    pendingRevSteer: 0.0, pendingRevDur: 1.5, forwardBfc: 0.8, forwardBestArcSteer: 0.0,
+  });
+  assert.equal(planMirrorLeft.action, "controlled_rev");
+  assert.ok(planMirrorLeft.revSteer <= -0.70, `avgRightM 6.0 > avgLeftM 1.0 MUST yield lx < 0, got ${planMirrorLeft.revSteer}`);
+
+  // (c3a) Blocked rear (`0.9m`) + open forward flank (`4.5m`, `bestArcSteer: +0.65`) -> skips reverse into flank pullout!
+  const hPeekBlkFlank = createHost({ matcher: () => 0.0 });
+  hPeekBlkFlank.sandbox.__FSM_OVERRIDES__ = JSON.parse(JSON.stringify(liveOv));
+  hPeekBlkFlank.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let flankPullTicks = 0, blkRevTicks = 0, blkPeekDone = false, maxFlankLx = 0;
+  for (let i = 0; i < 15; i++) {
+    const inRearViewNow = i >= 1 && i <= 4; // tick 0 is forward camera pre-R3; ticks 1..4 are 180° rear camera; tick 5+ is back forward!
+    const r = hPeekBlkFlank.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.02, motion: 0.3, minimapDiff: 0.1, flowMagMean: 0.002,
+      upperHoodLCR: [0.35, 0.12, 0.72],
+      corridorDepth9: [0.35, 0.35, 0.35, 0.25, 0.12, 0.45, 0.72, 0.78, 0.80],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.6],
+      bev: inRearViewNow
+        ? { bestFwdClearM: 0.90, cmdArcClearM: 0.90, frontStaticMax: 0.82, leftClearM: 0.9, rightClearM: 0.9 }
+        : { bestFwdClearM: 4.50, cmdArcClearM: 2.80, cmdArcBlocked: false, frontStaticMax: 0.15, bestArcSteer: 0.65 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:rear_look_r3_settle") blkPeekDone = true;
+    else if (blkPeekDone && r.action.tag === "pos:ego_unstuck_pullout") {
+      flankPullTicks++;
+      maxFlankLx = Math.max(maxFlankLx, r.action.lx);
+      assert.ok(r.action.lx > 0.15 && r.action.r2 <= 0.40 && r.action.l2 === 0);
+    } else if (blkPeekDone && (r.action.tag === "pos:ego_stuck_rev" || r.action.tag === "pos:upper_hood_reverse")) {
+      blkRevTicks++;
+    }
+  }
+  assert.ok(flankPullTicks >= 5 && maxFlankLx >= 0.45, `blocked rear + open forward flank MUST pull out forward instead of reversing into rear obstacle, got ticks=${flankPullTicks} maxLx=${maxFlankLx}`);
+  assert.equal(blkRevTicks, 0, `blocked rear + open forward flank MUST skip reverse, got ${blkRevTicks} rev ticks`);
+
+  // (c3b) Blocked rear (`0.9m`) + boxed-in front (`0.8m`) -> ultra-gentle `l2 <= 0.26` creep for `<= 0.45s`!
+  const planBoxed = H.planReverseFromRearPeek({
+    measuredClearM: 0.90, measuredFs: 0.82, avgLeftM: 0.9, avgRightM: 0.9, sampleCount: 3,
+    pendingRevSteer: 0.0, pendingRevDur: 1.8, forwardBfc: 0.8, forwardBestArcSteer: 0.1,
+  });
+  assert.equal(planBoxed.action, "ultra_gentle_rev");
+  assert.ok(planBoxed.revL2Cap <= 0.26 && planBoxed.revDur <= 0.45);
+
+  // (c4) Pay 'n' Spray bay suppression & non-zombie reset on s1=menu!
+  const hPeekBay = createHost({ matcher: () => 0.0 });
+  hPeekBay.sandbox.__FSM_OVERRIDES__ = JSON.parse(JSON.stringify(liveOv));
+  hPeekBay.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let bayR3Ticks = 0;
+  for (let i = 0; i < 12; i++) {
+    const r = hPeekBay.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.02, motion: 0.2,
+      upperHoodLCR: [0.35, 0.12, 0.40],
+      route: { active: false, destInMinimap: true, destDistNorm: 0.18, destBearing: 0.0 },
+    }));
+    if (r.action.tag === "pos:rear_look_r3_peek") bayR3Ticks++;
+  }
+  assert.equal(bayR3Ticks, 0, "Pay 'n' Spray bay approach MUST emit 0 R3 peeks!");
+
+  // Non-zombie reset on s1=in_water mid-peek
+  const hPeekReset = createHost({ matcher: () => 0.0 });
+  hPeekReset.sandbox.__FSM_OVERRIDES__ = JSON.parse(JSON.stringify(liveOv));
+  hPeekReset.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+  const p0 = hPeekReset.tick(makeObs({ dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.02, motion: 0.2, upperHoodLCR: [0.35, 0.12, 0.40] }));
+  assert.equal(p0.action.tag, "pos:rear_look_r3_peek");
+  const pWater = hPeekReset.tick(makeObs({ dt: 0.10, s1: "in_water", engineRunning: false, egoSpeed: 0.0, motion: 0.2, upperHoodLCR: [0.80, 0.80, 0.80] }));
+  assert.ok(!pWater.action.buttons.includes("r3"), "s1=in_water MUST cancel R3 peek immediately (non-zombie)!");
+  const pResume = hPeekReset.tick(makeObs({ dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, motion: 4.0, upperHoodLCR: [0.80, 0.80, 0.80] }));
+  assert.ok(!pResume.action.buttons.includes("r3") && pResume.action.tag !== "pos:rear_look_r3_peek", "resumed driving MUST NOT leak stale R3 peek!");
 });
 
 let passed = 0;
