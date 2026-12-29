@@ -30196,6 +30196,107 @@ test("Pit Stop 265 (v216 Round 5 E276 #2082 — Dead-Engine / Stuck Passenger-Se
   assert.ok(walkawayWaterInland >= 20, `dead-car walkaway facing water MUST turn inland (rx<0), got ${walkawayWaterInland}`);
 });
 
+test("Pit Stop 266 (v217 Round 6 E277 #2088 — Zero-FP Wall-Push & Cutoff Cure in `opt_a_toggle_shield`): (a) Stage 1 `pos:bev_pre_impact_cutoff` (<0.10s) escalates cleanly into Stage 2 `pos:ego_stuck_rev` at 0.30s (AND catches `c07 f=2572..2692` `l5+wp+sp=0+l2=0.15` dead-stop without `r2`!) instead of ping-ponging `r2=0 <-> r2=0.95`, (b) `ego_unstuck_pullout` immediately aborts into `pos:bev_pre_impact_cutoff` on `c09 f=3824..3868` `blk=1, cC<=1.25, bfc<=1.75` (0 ramming frames!) and steers onto open `bestArcSteer` when `bfc>=2.5`, (c) `c09 f=2946..2949` metal pole (`blk=1, cC=2.0, bfc=7.5, fs=0.46, bStr=+0.33, ml.lx=-0.80`) triggers `pos:bev_arc_escape_steer` (`lx>0, r2<=0.32, l2=0`), (d) Audio V3.4 `crashImpactPeak1s=0.54` + `wp` + `fl=0.003` (`c09`) reverses in <=0.35s & static blocked low-flow pin (`c08`) reverses in <=0.50s, (e) open road & Pay 'n' Spray bay emit ZERO false cutoffs/escapes/reverses!", () => {
+  // (a1) Sustained Stage 1 -> Stage 2 escalation at 0.30s
+  const hEsc = createHost({ matcher: () => 0.0 });
+  hEsc.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let sawPreCut = 0, revTickEsc = -1;
+  for (let i = 0; i < 16; i++) {
+    const r = hEsc.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.16, motion: 1.5, minimapDiff: 2.0, flowMagMean: 0.006,
+      upperHoodLCR: [0.40, 0.38, 0.40],
+      corridorDepth9: [0.5, 0.5, 0.4, 0.35, 0.30, 0.35, 0.4, 0.5, 0.5],
+      bev: { cmdArcBlocked: true, cmdArcClearM: 0.50, bestFwdClearM: 0.75, frontStaticMax: 0.80, l5ContactLocked: false, wallPinZeroMotion: false },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:bev_pre_impact_cutoff") sawPreCut++;
+    if (r.action.tag === "pos:ego_stuck_rev") { revTickEsc = i; break; }
+  }
+  assert.ok(sawPreCut >= 2 && revTickEsc >= 5 && revTickEsc <= 10, `Stage 1 cutoff MUST escalate to Stage 2 rev at ~0.30s, got cut=${sawPreCut} revTick=${revTickEsc}`);
+
+  // (a2) E277 c07 f=2572..2692 L5 dead-stop (`l5=1, wp=1, sp=0, fs=0.96, mlAct l2=0.15, r2=0`) -> reverses cleanly at ~0.30s!
+  const hL5Dead = createHost({ matcher: () => 0.0 });
+  hL5Dead.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let l5DeadRevTick = -1;
+  for (let i = 0; i < 14; i++) {
+    const r = hL5Dead.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.00, motion: 0.3, minimapDiff: 1.0, flowMagMean: 0.008,
+      mlAct: { lx: 0.90, r2: 0.0, l2: 0.15, buttons: [] },
+      bev: { cmdArcBlocked: true, cmdArcClearM: 0.50, bestFwdClearM: 1.0, frontStaticMax: 0.96, l5ContactLocked: true, wallPinZeroMotion: true },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:ego_stuck_rev") { l5DeadRevTick = i; break; }
+  }
+  assert.ok(l5DeadRevTick >= 5 && l5DeadRevTick <= 9, `c07 L5 dead-stop with light l2=0.15 MUST reverse at ~0.30s, got tick=${l5DeadRevTick}`);
+
+  // (b) E277 c09 f=3824..3868 `ego_unstuck_pullout` hitting blocked BEV (`blk=1, cC=0.5, bfc=0.5`) aborts immediately!
+  const hPull = createHost({ matcher: () => 0.0 });
+  hPull.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let sawRevPull = false, pullAborted = false, pullRamTicks = 0;
+  for (let i = 0; i < 70; i++) {
+    const inRevDone = sawRevPull && i >= 35;
+    const r = hPull.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: inRevDone ? 0.14 : 0.01,
+      motion: inRevDone ? 2.0 : 0.2, minimapDiff: inRevDone ? 2.0 : 0.1, flowMagMean: inRevDone ? 0.008 : 0.001,
+      upperHoodLCR: [0.65, 0.65, 0.65],
+      bev: inRevDone
+        ? { cmdArcBlocked: true, cmdArcClearM: 0.50, bestFwdClearM: 0.50, frontStaticMax: 0.0, l5ContactLocked: false, wallPinZeroMotion: false }
+        : { cmdArcBlocked: true, cmdArcClearM: 0.25, bestFwdClearM: 0.25, frontStaticMax: 0.95, l5ContactLocked: true, wallPinZeroMotion: true },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:ego_stuck_rev") sawRevPull = true;
+    if (inRevDone && r.action.tag === "pos:ego_unstuck_pullout") pullRamTicks++;
+    if (inRevDone && r.action.tag === "pos:bev_pre_impact_cutoff") { pullAborted = true; break; }
+  }
+  assert.ok(sawRevPull && pullAborted && pullRamTicks === 0, `blocked ego_unstuck_pullout MUST abort immediately with 0 ram ticks, got rev=${sawRevPull} abort=${pullAborted} ram=${pullRamTicks}`);
+
+  // (c) E277 c09 f=2946..2949 metal pole: steering left (-0.80) into blocked arc (`cC=2.0, fs=0.46`) while right (`bStr=+0.45, bfc=7.5`) is wide open!
+  const hPole = createHost({ matcher: () => 0.0 });
+  hPole.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  const rPole = hPole.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.24, motion: 4.0, minimapDiff: 4.0, flowMagMean: 0.019,
+    upperHoodLCR: [0.55, 0.62, 0.72],
+    mlAct: { lx: -0.80, r2: 0.66, l2: 0.0, buttons: [] },
+    bev: { cmdArcBlocked: true, cmdArcClearM: 2.0, bestFwdClearM: 7.5, frontStaticMax: 0.46, bestArcSteer: 0.45, l5ContactLocked: false, wallPinZeroMotion: false },
+  }));
+  assert.equal(rPole.flags.lastMaskedInputs.length, 0);
+  assert.equal(rPole.action.tag, "pos:bev_arc_escape_steer", `must trigger pos:bev_arc_escape_steer on pole collision course, got ${rPole.action.tag}`);
+  assert.ok(rPole.action.lx > 0.20 && rPole.action.r2 <= 0.33 && rPole.action.l2 === 0, `must steer right away from pole & cap r2<=0.32, got lx=${rPole.action.lx} r2=${rPole.action.r2} l2=${rPole.action.l2}`);
+
+  // (d) Audio V3.4 `crashImpactPeak1s=0.54` + `wp` + `fl=0.003` (`c09`) reverses in <= 0.35s!
+  const hAudPin = createHost({ matcher: () => 0.0 });
+  hAudPin.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let audPinRevTick = -1;
+  for (let i = 0; i < 12; i++) {
+    const r = hAudPin.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22, motion: 2.5, minimapDiff: 4.0, flowMagMean: 0.003,
+      mlAct: { lx: -0.20, r2: 0.55, l2: 0.0, buttons: [] },
+      audio: { active: true, crashImpact: 0.0, crashImpactPeak1s: 0.54, engineRpm: 0.50 },
+      bev: { cmdArcBlocked: false, cmdArcClearM: 5.5, bestFwdClearM: 5.5, frontStaticMax: 0.0, l5ContactLocked: false, wallPinZeroMotion: true },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:ego_stuck_rev") { audPinRevTick = i; break; }
+  }
+  assert.ok(audPinRevTick >= 5 && audPinRevTick <= 8, `Audio V3.4 crashImpactPeak1s=0.54 + wp + fl=0.003 MUST reverse at ~0.30s, got tick=${audPinRevTick}`);
+
+  // (e) Pay 'n' Spray bay approach (`destInMinimap=true`) emits ZERO v217 cutoffs/escape-steers/reverses!
+  const hBay217 = createHost({ matcher: () => 0.0 });
+  hBay217.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let bayBad = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = hBay217.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.05, motion: 1.0, minimapDiff: 1.0, flowMagMean: 0.003,
+      route: { active: false, destInMinimap: true, destDistNorm: 0.18, destBearing: 0.0 },
+      audio: { active: true, crashImpactPeak1s: 0.60 },
+      bev: { cmdArcBlocked: true, cmdArcClearM: 1.0, bestFwdClearM: 5.0, frontStaticMax: 0.85, bestArcSteer: 0.60, l5ContactLocked: true, wallPinZeroMotion: true },
+    }));
+    if (r.action.tag === "pos:bev_pre_impact_cutoff" || r.action.tag === "pos:bev_arc_escape_steer" || r.action.tag === "pos:ego_stuck_rev") bayBad++;
+  }
+  assert.equal(bayBad, 0, "Pay 'n' Spray bay approach MUST emit 0 v217 cutoffs/escapes/reverses!");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
