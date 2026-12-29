@@ -101,6 +101,9 @@ struct V3BEVOccupancyViewportCard: View {
                 if bev.corroboratedAebFlag {
                     badge("AEB", fg: .red, bg: Color.red.opacity(0.28))
                 }
+                if bev.flashOccActive {
+                    badge(String(format: "ANE %.1fms", bev.flashOccAneMs), fg: Color(red: 0.96, green: 0.98, blue: 1.0), bg: Color.white.opacity(0.18))
+                }
                 badge(ttcLabel, fg: ttcColor, bg: ttcColor.opacity(0.20))
 
                 Spacer(minLength: 2)
@@ -303,6 +306,7 @@ struct V3BEVOccupancyViewportCard: View {
             Text("35° 3D-Voxel").foregroundColor(.cyan)
             Text("■牆").foregroundColor(Color(red: 0.96, green: 0.30, blue: 0.34))
             Text("■車").foregroundColor(.orange)
+            Text("■標線").foregroundColor(.white)
             Text("■緣").foregroundColor(Color(red: 0.16, green: 0.90, blue: 0.82))
             Text("■橋>2.1m").foregroundColor(Color(red: 0.36, green: 0.90, blue: 1.0))
             if style == .heroEqual16x9 {

@@ -141,6 +141,12 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
     // BEV V3.7.1 (#2267/#2269): Cached `112x64` compact grid base64 computed ONCE per BEV update (~25Hz),
     // exported to live JS FSM (`V3MinimalFSMHost`) via `toDictionary(includeGridBase64: true)` with zero 60Hz re-encoding!
     public let grid112x64Base64: String?
+    // BEV V3.8a (#2345): Async Pure-ANE `4.0 m` Range-Handoff Sidecar (`FlashOcc-M4 v3`, 0% Metal GPU!)
+    public let flashOccActive: Bool
+    public let flashOccAneMs: Double
+    public let flashOccStripeCells: Int
+    public let flashOccCarCells: Int
+    public let flashOccPoleCells: Int
 
     public init(
         frontStaticMax: Double = 0.0,
@@ -200,7 +206,12 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
         cumulativeYawDeg: Double = 0.0,
         visualYawRadS: Double = 0.0,
         egoSpeedMps: Double = 0.0,
-        grid112x64Base64: String? = nil
+        grid112x64Base64: String? = nil,
+        flashOccActive: Bool = false,
+        flashOccAneMs: Double = 0.0,
+        flashOccStripeCells: Int = 0,
+        flashOccCarCells: Int = 0,
+        flashOccPoleCells: Int = 0
     ) {
         self.frontStaticMax = frontStaticMax.isFinite ? max(0.0, min(1.0, frontStaticMax)) : 0.0
         self.leftClearM = leftClearM.isFinite ? max(0.0, min(32.0, leftClearM)) : 0.0
@@ -262,6 +273,11 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
         self.visualYawRadS = visualYawRadS.isFinite ? max(-4.0, min(4.0, visualYawRadS)) : 0.0
         self.egoSpeedMps = egoSpeedMps.isFinite ? max(0.0, min(40.0, abs(egoSpeedMps))) : 0.0
         self.grid112x64Base64 = (grid112x64Base64?.isEmpty == false) ? grid112x64Base64 : nil
+        self.flashOccActive = flashOccActive
+        self.flashOccAneMs = flashOccAneMs.isFinite ? max(0.0, flashOccAneMs) : 0.0
+        self.flashOccStripeCells = max(0, flashOccStripeCells)
+        self.flashOccCarCells = max(0, flashOccCarCells)
+        self.flashOccPoleCells = max(0, flashOccPoleCells)
     }
 
     public static let empty = V3BEV25cmSnapshot()
@@ -333,7 +349,13 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
             "minimapRoadCells": minimapRoadCells,
             "minimapBldgCells": minimapBldgCells,
             "predDwaBlockedArcs": predDwaBlockedArcs,
-            "modelDepthVersion": modelDepthVersion
+            "modelDepthVersion": modelDepthVersion,
+            "flashOccActive": flashOccActive,
+            "flashOccAneMs": Self.r3(flashOccAneMs),
+            "flashOccStripeCells": flashOccStripeCells,
+            "flashOccCarCells": flashOccCarCells,
+            "flashOccPoleCells": flashOccPoleCells,
+            "bevSidecarVersion": flashOccActive ? FlashOccM4Sidecar.sidecarVersionTag : "none"
         ]
         if includeGridBase64, let b64 = grid112x64Base64, !b64.isEmpty {
             out["grid112x64Base64"] = b64
@@ -5361,6 +5383,10 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         lock.withLock { latestFrame }
     }
 
+    public var currentEgoWorldPose: (x: Double, y: Double, headingRad: Double) {
+        lock.withLock { (egoWorldX, egoWorldY, egoHeadingRad) }
+    }
+
     // MARK: - Pillar #2 Exact Swept-AABB TTC & Zero-Allocation 2D Constant-Velocity Kalman Tracker
 
     /// Exact swept-AABB Minkowski-slab Time-To-Collision (`ttcSec`) between ego car (`2.0m x 4.5m`) and a track `[x, y, vxRel, vyRel]`,
@@ -5857,7 +5883,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         ryNorm: Double = 0.0,
         camPitchEstDeg: Double = 0.0,
         topdownProb: Double = 0.0,
-        isOnFoot: Bool = false
+        isOnFoot: Bool = false,
+        flashOccOverlay: FlashOccOverlayFrame? = nil
     ) -> V3BEV25cmSnapshot {
         guard isMetalActive,
               let depthArr, let semArr,
@@ -6857,7 +6884,28 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 let topDownActiveNow = (resolvedPitchDeg <= -25.0) || (cleanTopdownProb >= 0.55)
 
                 let cBase = compactGridBuf.contents().assumingMemoryBound(to: UInt8.self)
-                let compactCopy = Array(UnsafeBufferPointer(start: cBase, count: Self.gridCells))
+                var compactCopy = Array(UnsafeBufferPointer(start: cBase, count: Self.gridCells))
+                let zBase = voxelZMaskBuf.contents().assumingMemoryBound(to: UInt8.self)
+                var zMaskCopy = Array(UnsafeBufferPointer(start: zBase, count: Self.gridCells))
+                let pBase = parallaxMaskBuf.contents().assumingMemoryBound(to: UInt8.self)
+                let parMaskCopy = Array(UnsafeBufferPointer(start: pBase, count: Self.gridCells))
+
+                // BEV V3.8a: Non-destructive pose-compensated Pure-ANE FlashOcc-M4 4.0m range-handoff overlay (<0.015ms CPU, 0% GPU!)
+                // Strictly writes ONLY onto `compactCopy < 48` (never touches walkedFlat=48, static>=50, dyn, or parallax!)
+                let foStats: FlashOccOverlayApplyStats = {
+                    guard let overlay = flashOccOverlay else { return .inactive }
+                    return FlashOccM4Sidecar.applyOverlay(
+                        overlay,
+                        toCompactGrid: &compactCopy,
+                        zMask: &zMaskCopy,
+                        parallaxMask: parMaskCopy,
+                        nowTs: nowTs,
+                        egoWorldX: egoWorldX,
+                        egoWorldY: egoWorldY,
+                        egoHeadingRad: egoHeadingRad
+                    )
+                }()
+                let finalStaticCells = staticCells + foStats.carCells + foStats.poleCells
                 let grid112B64Cached = Data(compactCopy).base64EncodedString()
                 let snap = V3BEV25cmSnapshot(
                     frontStaticMax: frontStaticMax,
@@ -6867,7 +6915,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     bestFwdClearM: fwdClear[bestFwdIdx],
                     bestRevDir: bestRevDir,
                     bestRevClearM: revClear[bestRevIdx],
-                    staticCells: staticCells,
+                    staticCells: finalStaticCells,
                     dynCells: dynCells,
                     roadCells: roadCells,
                     waterCells: waterCells,
@@ -6917,13 +6965,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     cumulativeYawDeg: egoHeadingRad * 180.0 / Double.pi,
                     visualYawRadS: visualYawNow,
                     egoSpeedMps: egoSpeedMagMps,
-                    grid112x64Base64: grid112B64Cached
+                    grid112x64Base64: grid112B64Cached,
+                    flashOccActive: foStats.applied,
+                    flashOccAneMs: foStats.aneMs,
+                    flashOccStripeCells: foStats.stripeCells,
+                    flashOccCarCells: foStats.carCells,
+                    flashOccPoleCells: foStats.poleCells
                 )
 
-                let zBase = voxelZMaskBuf.contents().assumingMemoryBound(to: UInt8.self)
-                let zMaskCopy = Array(UnsafeBufferPointer(start: zBase, count: Self.gridCells))
-                let pBase = parallaxMaskBuf.contents().assumingMemoryBound(to: UInt8.self)
-                let parMaskCopy = Array(UnsafeBufferPointer(start: pBase, count: Self.gridCells))
                 latestFrame = V3BEV25cmGridFrame(
                     snapshot: snap,
                     compactCells112x64: compactCopy,
@@ -6983,8 +7032,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     let t = CGFloat(pm) / 255.0
                     ctx.setFillColor(red: 0.14 + 0.68 * t, green: 0.92 - 0.50 * t, blue: 1.00, alpha: 0.65 + 0.35 * t)
                 } else if enc == 49 {
-                    // BEV V3.6b Painted Parking-Stall / Lane Ground Marking (drivable road!)
-                    ctx.setFillColor(red: 0.86, green: 0.91, blue: 0.96, alpha: 0.85)
+                    // BEV V3.6b / V3.8a Painted Parking-Stall / Lane Ground Marking (drivable road — crisp pure white!)
+                    ctx.setFillColor(red: 0.96, green: 0.98, blue: 1.00, alpha: 0.95)
                 } else if enc == 48 {
                     // BEV V3.7 Permanent Zero-Decay Walked-Flat Ground Lock (crisp teal-mint flat pavement!)
                     ctx.setFillColor(red: 0.14, green: 0.72, blue: 0.62, alpha: 0.78)

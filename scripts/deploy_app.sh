@@ -34,6 +34,16 @@ if [[ -f "$PROJECT_DIR/assets/AppIcon.icns" ]]; then
 fi
 rm -rf "$APP_BUNDLE/Contents/Resources/web"
 
+# BEV V3.8a: Bundle Pure-ANE FP16 StreamingFlashOccM4 sidecar model into Contents/Resources/Models when present (CI-safe fallback when absent)
+FLASHOCC_MODEL_SRC="$PROJECT_DIR/world_model/v32_geobev/coreml_flashocc_m4/StreamingFlashOccM4_512x288_grid_sample.mlmodelc"
+FLASHOCC_MODEL_DST="$APP_BUNDLE/Contents/Resources/Models/StreamingFlashOccM4_512x288_grid_sample.mlmodelc"
+rm -rf "$FLASHOCC_MODEL_DST"
+if [[ -d "$FLASHOCC_MODEL_SRC" ]]; then
+  mkdir -p "$APP_BUNDLE/Contents/Resources/Models"
+  cp -R "$FLASHOCC_MODEL_SRC" "$FLASHOCC_MODEL_DST"
+  echo "🧠 Bundled FlashOcc-M4 Pure-ANE model into $FLASHOCC_MODEL_DST"
+fi
+
 BUILD_VER="${PS5_BUILD_VERSION:-v4.0-gpu}"
 BUILD_TS="$(date '+%Y-%m-%d %H:%M')"
 

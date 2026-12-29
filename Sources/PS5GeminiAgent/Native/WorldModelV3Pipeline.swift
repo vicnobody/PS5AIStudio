@@ -3706,8 +3706,14 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var horizonVisualGyro = V3HorizonVisualGyro()
     private let metalLaneSensor = V3MetalLaneCurbSensor()
     private let metalBEVSensor = V3MetalBEVOccupancySensor()
+    private let flashOccSidecar = FlashOccM4Sidecar()
     private var lastBEVRadarPublishTs: TimeInterval = 0
     private var trafficTracker = V3TrafficTracker()
+
+    /// Whether the BEV V3.8a Pure-ANE FlashOcc-M4 sidecar model is loaded and active (`0%` Metal GPU).
+    public var isFlashOccSidecarLoaded: Bool {
+        flashOccSidecar.isLoaded
+    }
 
     /// Latest 48x48 25cm Dual-Layer BEV Occupancy grid + shadow summary for `/api/v3/bev25cm` & Dashboard Radar.
     public var latestBEVGridFrame: V3BEV25cmGridFrame {
@@ -4717,6 +4723,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             return true
         }
         if committed {
+            // BEV V3.8a: Load optional Pure-ANE FP16 FlashOcc-M4 sidecar asynchronously (0% Metal GPU, CI-safe graceful fallback!)
+            flashOccSidecar.loadAsyncIfAvailable(projectDir: projectDir)
             let fbTag = runtimeFallbackReason.map { " fallback=\($0)" } ?? ""
             print("[WorldModelV3Pipeline] ✅ Loaded \(resolved.modelVersion) [\(resolved.latentSpaceId)] (\(resolved.visionURL.lastPathComponent) + \(resolved.worldModelURL.lastPathComponent), \(computeUnitsLabel), 0% GPU, depth_cue=\(expectsDepthCue), audio_feat8=\(expectsAudioFeat8), nav_cond=\(expectsNavCond8), singlePedal=\(usesSingleAxisPedal), prev_z_jepa=\(expectsPrevZJepa), v4Heads=\(hasV4Heads), tempSkill=\(loadedTempSkill), \(parsedBank.count) intents)\(fbTag)")
         }
@@ -4769,6 +4777,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             lastMinimapNavAllowUnringed = false
             metalLaneSensor.resetCache()
             metalBEVSensor.reset()
+            flashOccSidecar.reset()
             lastBEVRadarPublishTs = 0
             metalVisionPreprocessor.resetCache()
             lastProcessedFrameKey = 0
@@ -5742,6 +5751,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let minimapVisNow = ruleHints.minimapVisible || minimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35
             let isWantedNow = s1.activeStates.contains("wanted") || s1.activeStates.contains("police")
             let hasWaterGeoNow = ((max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)) >= 0.25 && s1.minimapGeo.landConf < 0.80) || s1.waterFrac >= 0.08)
+            let latestFlashOverlay = flashOccSidecar.latestOverlay
             let snap = metalBEVSensor.update(
                 depthArr: depthArrNow,
                 semArr: semArrNow,
@@ -5775,7 +5785,18 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 ryNorm: prevRyN,
                 camPitchEstDeg: Double(v3Snap.camPitchEst),
                 topdownProb: visionCamPose3[2],
-                isOnFoot: (s1.state == .onFoot || s1.state == .inCombat)
+                isOnFoot: (s1.state == .onFoot || s1.state == .inCombat),
+                flashOccOverlay: latestFlashOverlay
+            )
+            // BEV V3.8a: Non-blocking ~10 Hz Pure-ANE submission fed with BEV V3.7.2's exact visual-gyro yaw & speed (0% GPU!)
+            let bevPoseNow = metalBEVSensor.currentEgoWorldPose
+            flashOccSidecar.submitIfDue(
+                rgbArray512x288: imgArray,
+                cumulativeYawDeg: snap.cumulativeYawDeg,
+                egoSpeedMps: snap.egoSpeedMps,
+                egoWorldX: bevPoseNow.x,
+                egoWorldY: bevPoseNow.y,
+                nowTs: nowTs
             )
             let has3DSub = previewRelay.hasBEV3DSubscriber
             let has2DSub = previewRelay.hasBEVSubscriber
@@ -6159,6 +6180,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let shadowMinimapVis = shadowMinimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35
             let shadowWanted = s1.activeStates.contains("wanted") || s1.activeStates.contains("police")
             let shadowWaterGeo = ((max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)) >= 0.25 && s1.minimapGeo.landConf < 0.80) || s1.waterFrac >= 0.08)
+            let latestShadowFlashOverlay = flashOccSidecar.latestOverlay
             let snap = metalBEVSensor.update(
                 depthArr: shadowDepthArr,
                 semArr: visOut.featureValue(for: "sem_logits")?.multiArrayValue,
@@ -6192,7 +6214,18 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 ryNorm: shRy,
                 camPitchEstDeg: shPitchEstDeg,
                 topdownProb: shadowCamPose3[2],
-                isOnFoot: (s1.state == .onFoot || s1.state == .inCombat)
+                isOnFoot: (s1.state == .onFoot || s1.state == .inCombat),
+                flashOccOverlay: latestShadowFlashOverlay
+            )
+            // BEV V3.8a: Non-blocking ~10 Hz Pure-ANE sidecar tick during shadow perception as well!
+            let shadowBevPose = metalBEVSensor.currentEgoWorldPose
+            flashOccSidecar.submitIfDue(
+                rgbArray512x288: imgArray,
+                cumulativeYawDeg: snap.cumulativeYawDeg,
+                egoSpeedMps: snap.egoSpeedMps,
+                egoWorldX: shadowBevPose.x,
+                egoWorldY: shadowBevPose.y,
+                nowTs: nowTs
             )
             let has3DSub = previewRelay.hasBEV3DSubscriber
             let has2DSub = previewRelay.hasBEVSubscriber

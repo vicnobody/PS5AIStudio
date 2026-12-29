@@ -656,12 +656,12 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                             bevel: 0.22
                         )
                     } else if isPaintStripe {
-                        // BEV V3.6b Painted Parking-Stall / Lane Ground Marking (`enc == 49`, drivable road!)
+                        // BEV V3.6b / V3.8a Painted Parking-Stall / Lane Ground Marking (`enc == 49`, flat drivable road — crisp pure white!)
                         pushOpaque(
                             cx: latM, cy: 0.022, cz: fwdM,
                             hx: hx * 1.02, hy: 0.018, hz: hz * 1.03,
-                            col: SIMD4<Float>(0.78, 0.84, 0.90, 1.0),
-                            edge: SIMD4<Float>(0.94, 0.97, 1.00, 0.70),
+                            col: SIMD4<Float>(0.94, 0.97, 1.00, 1.0),
+                            edge: SIMD4<Float>(1.00, 1.00, 1.00, 0.88),
                             bevel: 0.25
                         )
                     } else if v >= 245 {
