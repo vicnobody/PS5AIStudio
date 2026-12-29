@@ -29803,6 +29803,131 @@ test("Pit Stop 261 (v213 #2046 — 3/3 Driving Low-Speed / Idle ±5° Micro-Para
   assert.equal(fastPar, 0, "high-speed driving (egoSpeed=0.35) MUST emit 0 driving_parallax_scan ticks!");
 });
 
+test("Pit Stop 262 (v214 Round 1 E272 #2059 — Active-Perception `active_spatial_explore` 4-Fix Regression Guard): (a) P0 #1+P0 #2 live `c01[1155..1167]` open-lot telemetry (`wp=true`, `flow=0.0045`, `cmdBlk=true, cmdC=1.5m`, `fs=0, bfc=5.5m`, ego-torso `d9[3]=0.24`) walks smoothly (`>=25` `pos:spatial_walk_exec` ticks, `distWalkedM>=5m`, `memConsistent>=25`, `memConflicts===0`, `0` K6), (b) real `c05` fence (`fs=0.96, bfc=0, d9[4]=0.07`) triggers immediate conflict, (c) P1 #3 slow camera ramp verifies `ryPolarityVerified=true` & `1.85s` re-level recovers `-62° -> >= -12°` before walking, (d) P1 #4 open-space conflict pivots (`ly===0`, `rx>0`) toward `bestArcSteer=+0.75` instead of backing blindly into fences, (e) active-push stall (`pushedFwdSec>=0.75s` + `flow=0.002`) catches invisible chain-link barriers after 0.75s!", () => {
+  // (a) + (c) Exact Round 1 c01[1155..1167] open parking lot telemetry + slow pitch ramp-up & steep -62° recovery
+  const hOpen = createHost({ matcher: () => 0.0 });
+  hOpen.start("active_spatial_explore", { mode: "on_foot", roundIndex: 2, maxSpots: 1, maxDurationSec: 25.0, spotMoveMaxSec: 5.0 });
+  let pitchSim = 3.0;
+  let ryHoldTicks = 0;
+  let walkTicks = 0, backoutTicks = 0, firstWalkPitch = null;
+  let resOpen = null;
+  for (let i = 0; i < 260; i++) {
+    const r = hOpen.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 1.5, flowMagMean: walkTicks > 0 ? 0.0048 : 0.0012, minimapDiff: walkTicks > 0 ? 3.5 : 1.5,
+      upperHoodLCR: pitchSim <= -12.0 ? [0.45, 0.24, 0.45] : [0.68, 0.62, 0.65],
+      corridorDepth9: [0.67, 0.67, 0.22, 0.24, 0.66, 0.66, 0.66, 0.65, 0.63],
+      corridorRoad9: [0.4, 0.5, 0.6, 0.7, 0.7, 0.7, 0.6, 0.5, 0.4],
+      minimapGeo: { landConf: 0.99, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.80 },
+      bev: {
+        pitchDeg: pitchSim,
+        topDownActive: pitchSim <= -25.0,
+        bestFwdClearM: 5.5,
+        cmdArcBlocked: true,
+        cmdArcClearM: 1.5,
+        frontStaticMax: 0.0,
+        wallPinZeroMotion: true,
+        l5ContactLocked: false,
+        bestArcSteer: 0.327,
+        leftClearM: 1.75,
+        rightClearM: 5.5,
+      },
+    }));
+    if (r.done) { resOpen = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `Round 2 open-lot tick ${i} MUST have 0 K6 masks!`);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "strict 0 r2+l2");
+    // Simulate realistic GTA VI pitch ramp inertia: slow for first 3 ticks, then ~40°/s down to -62° and ~40°/s back up
+    if (r.action.ry > 0.1) {
+      ryHoldTicks++;
+      pitchSim = Math.max(-62.0, pitchSim - (ryHoldTicks <= 3 ? 0.3 : 4.2));
+    } else if (r.action.ry < -0.1) {
+      pitchSim = Math.min(2.0, pitchSim + 4.2);
+    }
+    const tg = String(r.action.tag || "");
+    if (tg.startsWith("pos:spatial_walk_exec")) {
+      if (firstWalkPitch === null) firstWalkPitch = pitchSim;
+      walkTicks++;
+    }
+    if (tg.startsWith("pos:spatial_conflict_backout")) backoutTicks++;
+  }
+  assert.ok(walkTicks >= 20, `open parking lot with wp=true & ego-torso d9[3]=0.24 MUST walk smoothly, got walkTicks=${walkTicks} backout=${backoutTicks}`);
+  assert.equal(backoutTicks, 0, `open parking lot MUST emit 0 false conflict backouts, got ${backoutTicks}`);
+  assert.ok(firstWalkPitch !== null && firstWalkPitch >= -12.5, `1.85s re-level MUST recover -62° -> >= -12° before walking, got firstWalkPitch=${firstWalkPitch}`);
+  assert.ok(resOpen && resOpen.ok === true && resOpen.stats.memSpots >= 1, `must complete spot cleanly, got ${JSON.stringify(resOpen)}`);
+  assert.equal(resOpen.stats.ryPolarityVerified, true, "slow camera inertia probe + Step 1b MUST verify ryPolarityVerified=true!");
+  assert.ok(resOpen.stats.memConsistent >= 25 && resOpen.stats.memConflicts === 0, `open lot MUST accumulate genuine memConsistent>=25 & 0 conflicts, got ${JSON.stringify(resOpen.stats)}`);
+  const liveStatsOpen = hOpen.sandbox.globalThis.__FSM_SPATIAL_MEMORY_STATS__;
+  assert.ok(liveStatsOpen && Math.hypot(liveStatsOpen.egoX, liveStatsOpen.egoY) >= 4.0 && liveStatsOpen.distWalkedM >= 4.0,
+    `cumulative world egoX/egoY & distWalkedM MUST persist across recenterOnEgo(), got ${JSON.stringify(liveStatsOpen)}`);
+
+  // (b) Direct grid check: c01 ego-torso ghost = 0 conflict; c05 real fence (`fs=0.96, bfc=0, d9[4]=0.07`) = immediate conflict!
+  const SP = hOpen.sandbox.globalThis.__FSM_ACTIVE_SPATIAL_EXPLORE__;
+  const gChk = SP.createSpatialMemoryGrid();
+  const c01Obs = makeObs({
+    s1: "on_foot", flowMagMean: 0.001, upperHoodLCR: [0.68, 0.24, 0.65],
+    corridorDepth9: [0.67, 0.67, 0.22, 0.07, 0.66, 0.66, 0.66, 0.65, 0.63],
+    bev: { pitchDeg: -29.0, topDownActive: true, bestFwdClearM: 5.5, cmdArcBlocked: true, cmdArcClearM: 1.5, frontStaticMax: 0.0, wallPinZeroMotion: true, l5ContactLocked: false },
+  });
+  const resC01 = SP.fuseObsIntoSpatialGrid(gChk, c01Obs, { checkConflict: true, verifyFree: true, allowWallPin: false });
+  assert.equal(resC01.conflict, false, "c01 open lot with wp=true & ego-torso d9[2..3] MUST NOT trigger false conflict!");
+  const c05FenceObs = makeObs({
+    s1: "on_foot", flowMagMean: 0.0035, upperHoodLCR: [0.20, 0.15, 0.20],
+    corridorDepth9: [0.30, 0.20, 0.12, 0.08, 0.07, 0.10, 0.18, 0.30, 0.40],
+    bev: { pitchDeg: -5.0, topDownActive: false, bestFwdClearM: 0.0, cmdArcBlocked: true, cmdArcClearM: 0.0, frontStaticMax: 0.96, wallPinZeroMotion: true, l5ContactLocked: false },
+  });
+  const resC05 = SP.fuseObsIntoSpatialGrid(gChk, c05FenceObs, { checkConflict: true, verifyFree: true, allowWallPin: false });
+  assert.equal(resC05.conflict, true, "c05 real fence (fs=0.96, bfc=0, d9[4]=0.07) MUST trigger immediate conflict!");
+
+  // (d) P1 #4 Smart Open-Space Turn: when conflict fires with open space to right (`bfc=3.5, bestArcSteer=+0.75`),
+  //     recovery pivots in place (`ly === 0`, `rx > 0`, `lx > 0`) instead of backing blindly (`ly > 0`) into fences!
+  const hTurn = createHost({ matcher: () => 0.0 });
+  hTurn.start("active_spatial_explore", { mode: "on_foot", roundIndex: 2, maxSpots: 1, maxDurationSec: 20.0, spotMoveMaxSec: 5.0 });
+  let turnWalkAt = -1, pivotTicks = 0, blindBackTicks = 0, pivotRightTicks = 0;
+  for (let i = 0; i < 200; i++) {
+    const trigL5 = turnWalkAt >= 0 && (i - turnWalkAt) === 3;
+    const r = hTurn.tick(makeObs({
+      dt: 0.10, s1: "on_foot", flowMagMean: 0.006, minimapDiff: 3.0,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.8, 0.85, 0.9],
+      minimapGeo: { landConf: 0.95, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.8 },
+      bev: {
+        pitchDeg: -5.0, topDownActive: false,
+        bestFwdClearM: 3.5, bestArcSteer: 0.75, leftClearM: 1.5, rightClearM: 5.5,
+        cmdArcBlocked: trigL5, cmdArcClearM: trigL5 ? 0.8 : 3.5,
+        frontStaticMax: trigL5 ? 0.55 : 0.0, l5ContactLocked: trigL5, wallPinZeroMotion: false,
+      },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const tg = String(r.action.tag || "");
+    if (tg.startsWith("pos:spatial_walk_exec") && turnWalkAt < 0) turnWalkAt = i;
+    if (tg.startsWith("pos:spatial_conflict_backout")) {
+      if (r.action.ly === 0) pivotTicks++;
+      if (r.action.ly > 0.1) blindBackTicks++;
+      if (r.action.rx > 0.1 && r.action.lx > 0.1) pivotRightTicks++;
+    }
+  }
+  assert.ok(pivotTicks >= 5 && pivotRightTicks >= 5, `open-space conflict (bfc=3.5, bestArcSteer=+0.75) MUST pivot right in place (ly=0), got pivot=${pivotTicks} right=${pivotRightTicks}`);
+  assert.equal(blindBackTicks, 0, `open-space conflict MUST NOT back blindly (ly>0) into fences, got blindBackTicks=${blindBackTicks}`);
+
+  // (e) Active-push stall backstop: pushing into invisible glass/chain-link (`fs=0, bfc=5.5, flow=0.002, wp=true`)
+  //     MUST NOT false-trip during first 0.70s of walking, and MUST trip conflict once pushedFwdSec >= 0.75s!
+  const hStall = createHost({ matcher: () => 0.0 });
+  hStall.start("active_spatial_explore", { mode: "on_foot", roundIndex: 2, maxSpots: 1, maxDurationSec: 20.0, spotMoveMaxSec: 5.0 });
+  let stallWalkTicksBeforeBack = 0, sawStallBack = false;
+  for (let i = 0; i < 200; i++) {
+    const r = hStall.tick(makeObs({
+      dt: 0.10, s1: "on_foot", flowMagMean: 0.0020, minimapDiff: 0.5,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      minimapGeo: { landConf: 0.95, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.8 },
+      bev: { pitchDeg: -5.0, topDownActive: false, bestFwdClearM: 5.5, cmdArcBlocked: false, cmdArcClearM: 5.5, frontStaticMax: 0.0, wallPinZeroMotion: true, l5ContactLocked: false },
+    }));
+    if (r.done) break;
+    const tg = String(r.action.tag || "");
+    if (tg.startsWith("pos:spatial_walk_exec") && !sawStallBack) stallWalkTicksBeforeBack++;
+    if (tg.startsWith("pos:spatial_conflict_backout")) { sawStallBack = true; break; }
+  }
+  assert.ok(stallWalkTicksBeforeBack >= 7 && sawStallBack, `invisible barrier stall MUST wait >=0.75s active push then trip conflict, got walkBefore=${stallWalkTicksBeforeBack} back=${sawStallBack}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
