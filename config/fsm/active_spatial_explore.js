@@ -649,6 +649,17 @@
     });
   }
 
+  function formatSpatialTag(baseTag, stats) {
+    const st = stats || {};
+    return String(baseTag || "pos:spatial_explore") +
+      "|memSpots=" + (Number(st.memSpots) || 0) +
+      ",memChecked=" + (Number(st.memChecked) || 0) +
+      ",memConsistent=" + (Number(st.memConsistent) || 0) +
+      ",memConflicts=" + (Number(st.memConflicts) || 0) +
+      ",memCorrected=" + (Number(st.memCorrected) || 0) +
+      ",memConsistencyPct=" + (Number.isFinite(Number(st.memConsistencyPct)) ? Number(st.memConsistencyPct).toFixed(1) : "100.0");
+  }
+
   /**
    * Independent Active-Perception & Spatial-Memory Exploration Skill (`active_spatial_explore`).
    * Modes: `"on_foot"` | `"driving"` | `"mixed"`.
@@ -678,15 +689,80 @@
       publishSpatialStats(grid, mode, roundIndex, "reset");
     }
 
+    function* runSpotTelemetrySync(durSec) {
+      // Frozen >= 1.15s spot-sync checkpoint so 1 Hz epoch_scoreboard_runner.py polling ALWAYS captures updated mem* stats!
+      const syncDur = clamp(readFinite(durSec, 1.15), 0.20, 2.0);
+      const frozenSyncTag = formatSpatialTag("pos:spatial_spot_sync", grid.stats);
+      let st = 0.0;
+      while (st < syncDur && elapsed < maxDurationSec) {
+        const s1Sy = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+        if (s1Sy === "menu" || s1Sy === "map" || s1Sy === "loading" || s1Sy === "cutscene") {
+          resetNonZombieOnInterrupt();
+          break;
+        }
+        yield {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+          buttons: [],
+          stage: "qte_lockpick",
+          tag: frozenSyncTag,
+        };
+        const dt = stepDt(ctx.obs);
+        st += dt;
+        elapsed += dt;
+      }
+    }
+
+    function* ensureOnFootDismount() {
+      // P1 #2 (#2051): Guarantee vehicle is stopped & exited (`s1 !== "in_vehicle"`) before any on-foot scan or walk!
+      for (let attempt = 0; attempt < 2 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle"; attempt++) {
+        let brkT = 0.0;
+        const brkTag = formatSpatialTag("pos:spatial_dismount_brake", grid.stats);
+        while (brkT < 1.20 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle" && readFinite(ctx.obs.egoSpeed, 0.0) >= 0.08) {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.65, buttons: [], stage: "driving", tag: brkTag };
+          const dt = stepDt(ctx.obs);
+          brkT += dt;
+          elapsed += dt;
+        }
+        if (!ctx.obs || ctx.obs.s1 !== "in_vehicle" || elapsed >= maxDurationSec) break;
+        let triT = 0.0;
+        const triTag = formatSpatialTag("pos:spatial_dismount_tri", grid.stats);
+        while (triT < 0.25 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: triTag };
+          const dt = stepDt(ctx.obs);
+          triT += dt;
+          elapsed += dt;
+        }
+        // Wait up to 2.2s for GTA VI's ~1.5s door-exit animation to flip s1 !== "in_vehicle"
+        let waitT = 0.0;
+        const waitTag = formatSpatialTag("pos:spatial_dismount_wait", grid.stats);
+        while (waitT < 2.20 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: waitTag };
+          const dt = stepDt(ctx.obs);
+          waitT += dt;
+          elapsed += dt;
+        }
+      }
+    }
+
+    function isSurvivalInterruptNow(oChk) {
+      const S_chk = globalThis.__FSM_SURVIVAL_SF__;
+      if (!S_chk) return false;
+      return Boolean(
+        (typeof S_chk.isInWaterNow === "function" && S_chk.isInWaterNow(oChk, ctx)) ||
+        (typeof S_chk.isWantedNow === "function" && S_chk.isWantedNow(oChk, ctx))
+      );
+    }
+
     function* runStandingMicroParallax(durSec, tag) {
       grid.stats.parallaxScans++;
       const totalDur = clamp(readFinite(durSec, 0.80), 0.20, 2.0);
       const halfDur = totalDur * 0.5;
+      const frozenParTag = formatSpatialTag(tag || "pos:spatial_micro_parallax", grid.stats);
       let t = 0.0;
       while (t < totalDur && elapsed < maxDurationSec) {
         const obsP = ctx.obs || {};
         const s1P = String(obsP.s1 || obsP.s1State || "unknown");
-        if (s1P === "menu" || s1P === "map" || s1P === "loading" || s1P === "cutscene") {
+        if (s1P === "menu" || s1P === "map" || s1P === "loading" || s1P === "cutscene" || isSurvivalInterruptNow(obsP)) {
           resetNonZombieOnInterrupt();
           break;
         }
@@ -695,7 +771,7 @@
           lx: 0, ly: 0, rx: rxCmd, ry: 0, r2: 0, l2: 0,
           buttons: [],
           stage: "qte_lockpick",
-          tag: tag || "pos:spatial_micro_parallax",
+          tag: frozenParTag,
         };
         const dt = stepDt(ctx.obs);
         const fy = readFinite(obsP.flowYawRate, NaN);
@@ -709,14 +785,16 @@
 
     function* runStanding360AndBirdseyeScan() {
       const scanDir = ((roundIndex + spotIdx) % 2 === 0) ? 1.0 : -1.0;
+      const frozenScanTag = formatSpatialTag("pos:spatial_scan_360_ry", grid.stats);
 
       // Step 1a: Verify RY bird's-eye polarity once per session against live `obs.bev.pitchDeg`/`vHorPx`
       if (!ryPolarityProbed) {
         const prePitch = readPitchInfo(ctx.obs || {});
+        const frozenProbeTag = formatSpatialTag("pos:spatial_ry_polarity_probe", grid.stats);
         let pt = 0.0;
         while (pt < 0.40 && elapsed < maxDurationSec) {
           const s1Pr = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
-          if (s1Pr === "menu" || s1Pr === "map" || s1Pr === "loading" || s1Pr === "cutscene") {
+          if (s1Pr === "menu" || s1Pr === "map" || s1Pr === "loading" || s1Pr === "cutscene" || isSurvivalInterruptNow(ctx.obs)) {
             resetNonZombieOnInterrupt();
             return;
           }
@@ -724,7 +802,7 @@
             lx: 0, ly: 0, rx: 0, ry: 0.55, r2: 0, l2: 0,
             buttons: [],
             stage: "qte_lockpick",
-            tag: "pos:spatial_ry_polarity_probe",
+            tag: frozenProbeTag,
           };
           const dt = stepDt(ctx.obs);
           fuseObsIntoSpatialGrid(grid, ctx.obs || {}, { checkConflict: false, verifyFree: false });
@@ -744,7 +822,7 @@
       while (tiltT < 0.80 && elapsed < maxDurationSec) {
         const oT = ctx.obs || {};
         const s1T = String(oT.s1 || oT.s1State || "unknown");
-        if (s1T === "menu" || s1T === "map" || s1T === "loading" || s1T === "cutscene") {
+        if (s1T === "menu" || s1T === "map" || s1T === "loading" || s1T === "cutscene" || isSurvivalInterruptNow(oT)) {
           resetNonZombieOnInterrupt();
           return;
         }
@@ -754,7 +832,7 @@
           lx: 0, ly: 0, rx: 0, ry: round4(ryBirdseyeSign * 0.65), r2: 0, l2: 0,
           buttons: [],
           stage: "qte_lockpick",
-          tag: "pos:spatial_scan_360_ry",
+          tag: frozenScanTag,
         };
         const dt = stepDt(ctx.obs);
         fuseObsIntoSpatialGrid(grid, ctx.obs || oT, { checkConflict: false, verifyFree: false });
@@ -768,7 +846,7 @@
         while (swT < 0.72 && elapsed < maxDurationSec) {
           const oS = ctx.obs || {};
           const s1S = String(oS.s1 || oS.s1State || "unknown");
-          if (s1S === "menu" || s1S === "map" || s1S === "loading" || s1S === "cutscene") {
+          if (s1S === "menu" || s1S === "map" || s1S === "loading" || s1S === "cutscene" || isSurvivalInterruptNow(oS)) {
             resetNonZombieOnInterrupt();
             return;
           }
@@ -777,7 +855,7 @@
             lx: 0, ly: 0, rx: rxSweep, ry: 0, r2: 0, l2: 0,
             buttons: [],
             stage: "qte_lockpick",
-            tag: "pos:spatial_scan_360_ry",
+            tag: frozenScanTag,
           };
           const dt = stepDt(ctx.obs);
           const fyS = readFinite(oS.flowYawRate, NaN);
@@ -794,7 +872,7 @@
       while (lvlT < 0.60 && elapsed < maxDurationSec) {
         const oL = ctx.obs || {};
         const s1L = String(oL.s1 || oL.s1State || "unknown");
-        if (s1L === "menu" || s1L === "map" || s1L === "loading" || s1L === "cutscene") {
+        if (s1L === "menu" || s1L === "map" || s1L === "loading" || s1L === "cutscene" || isSurvivalInterruptNow(oL)) {
           resetNonZombieOnInterrupt();
           return;
         }
@@ -804,7 +882,7 @@
           lx: 0, ly: 0, rx: 0, ry: round4(-ryBirdseyeSign * 0.50), r2: 0, l2: 0,
           buttons: [],
           stage: "qte_lockpick",
-          tag: "pos:spatial_scan_360_ry",
+          tag: frozenScanTag,
         };
         const dt = stepDt(ctx.obs);
         fuseObsIntoSpatialGrid(grid, ctx.obs || oL, { checkConflict: false, verifyFree: false });
@@ -821,6 +899,7 @@
       let moveSec = 0.0;
       let lowFlowSec = 0.0;
       let conflictsInSpot = 0;
+      let frozenWalkTag = formatSpatialTag("pos:spatial_walk_exec", grid.stats);
 
       while (moveSec < spotMoveMaxSec && elapsed < maxDurationSec) {
         const obsM = ctx.obs || {};
@@ -828,6 +907,11 @@
         if (s1M === "menu" || s1M === "map" || s1M === "loading" || s1M === "cutscene") {
           resetNonZombieOnInterrupt();
           return;
+        }
+        if (s1M === "in_vehicle") {
+          yield* ensureOnFootDismount();
+          if (ctx.obs && ctx.obs.s1 === "in_vehicle") return;
+          continue;
         }
         // High-priority survival interrupts (swim_to_shore_sf & evade_police_sf)
         const S = globalThis.__FSM_SURVIVAL_SF__;
@@ -865,6 +949,7 @@
         if (check.conflict || stallConflict) {
           conflictsInSpot++;
           const backSign = (conflictsInSpot % 2 === 1) ? -1.0 : 1.0;
+          const frozenBackTag = formatSpatialTag("pos:spatial_conflict_backout", grid.stats);
           // Immediately stop/back out (clamping ly = 0 near water!)
           let bt = 0.0;
           while (bt < 0.65 && elapsed < maxDurationSec) {
@@ -885,7 +970,7 @@
               ry: 0, r2: 0, l2: 0,
               buttons: [],
               stage: "on_foot",
-              tag: "pos:spatial_conflict_backout",
+              tag: frozenBackTag,
             };
             const bdt = stepDt(ctx.obs);
             bt += bdt;
@@ -893,6 +978,7 @@
           }
           // Refine 3D voxels around the conflict with standing L=0 ±5° micro-parallax scan
           yield* runStandingMicroParallax(0.80, "pos:spatial_conflict_parallax");
+          frozenWalkTag = formatSpatialTag("pos:spatial_walk_exec", grid.stats);
           // Re-plan A* detour around the newly marked OCCUPIED cells!
           const detourPrefYaw = wrapAngleRad(grid.egoYaw + backSign * 1.15);
           plan = pickExplorationWaypointAndPath(grid, ctx.obs || {}, detourPrefYaw);
@@ -928,7 +1014,7 @@
           ry: 0, r2: 0, l2: 0,
           buttons: sprintOk && ((moveSec % 0.40) < 0.16) ? ["cross"] : [],
           stage: "on_foot",
-          tag: "pos:spatial_walk_exec",
+          tag: frozenWalkTag,
         };
         const dt = stepDt(ctx.obs);
         const fyM = readFinite(obsM.flowYawRate, NaN);
@@ -947,6 +1033,7 @@
       grid.stats.memSpots++;
       grid.recenterOnEgo();
       publishSpatialStats(grid, mode, roundIndex, "spot_done");
+      yield* runSpotTelemetrySync(1.15);
     }
 
     function* runDrivingExploreSegment() {
@@ -994,25 +1081,13 @@
       grid.recenterOnEgo();
       publishSpatialStats(grid, mode, roundIndex, "driving_spot_done");
 
-      // In mixed mode, cleanly stop & dismount after 2 driving segments to alternate back to on-foot active scanning
+      // In mixed mode, cleanly stop & dismount (waiting for s1 !== "in_vehicle"!) after 2 driving segments
       drivingPhaseCounter++;
       if (mode === "mixed" && drivingPhaseCounter >= 2 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
         drivingPhaseCounter = 0;
-        let brkT = 0.0;
-        while (brkT < 0.60 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle" && readFinite(ctx.obs.egoSpeed, 0.0) >= 0.08) {
-          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.65, buttons: [], stage: "driving", tag: "pos:spatial_mixed_stop_brake" };
-          const dt = stepDt(ctx.obs);
-          brkT += dt;
-          elapsed += dt;
-        }
-        let exT = 0.0;
-        while (exT < 0.30 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
-          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:spatial_mixed_dismount" };
-          const dt = stepDt(ctx.obs);
-          exT += dt;
-          elapsed += dt;
-        }
+        yield* ensureOnFootDismount();
       }
+      yield* runSpotTelemetrySync(1.15);
     }
 
     while (elapsed < maxDurationSec && grid.stats.memSpots < maxSpots) {
@@ -1020,14 +1095,27 @@
       const s1Top = String(obsTop.s1 || obsTop.s1State || "unknown");
       if (s1Top === "menu" || s1Top === "map") {
         resetNonZombieOnInterrupt();
-        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "map_waypoint", tag: "pos:spatial_exit_menu" };
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "map_waypoint", tag: formatSpatialTag("pos:spatial_exit_menu", grid.stats) };
         elapsed += stepDt(ctx.obs);
         continue;
       }
       if (s1Top === "loading" || s1Top === "cutscene") {
         resetNonZombieOnInterrupt();
-        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:spatial_wait_loading" };
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: formatSpatialTag("pos:spatial_wait_loading", grid.stats) };
         elapsed += stepDt(ctx.obs);
+        continue;
+      }
+
+      // P2 Nit #1 (#2051): Run high-priority survival interrupts BEFORE standing 360° scan so water/police never wait 6.4s!
+      const S_top = globalThis.__FSM_SURVIVAL_SF__;
+      if (S_top && typeof S_top.isInWaterNow === "function" && S_top.isInWaterNow(obsTop, ctx) && typeof ctx.call === "function") {
+        yield* ctx.call("swim_to_shore_sf", { maxDurationSec: 16.0 });
+        resetNonZombieOnInterrupt();
+        continue;
+      }
+      if (S_top && typeof S_top.isWantedNow === "function" && S_top.isWantedNow(obsTop, ctx) && typeof ctx.call === "function") {
+        yield* ctx.call("evade_police_sf", { maxDurationSec: 14.0, causalVehicleLatch: s1Top === "in_vehicle" });
+        resetNonZombieOnInterrupt();
         continue;
       }
 
@@ -1035,6 +1123,13 @@
       if (wantDrivingNow) {
         yield* runDrivingExploreSegment();
       } else {
+        // P1 #2 (#2051): If currently seated inside a vehicle when entering an on-foot spot, dismount cleanly first!
+        if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+          yield* ensureOnFootDismount();
+          if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            continue;
+          }
+        }
         yield* runStanding360AndBirdseyeScan();
         if (elapsed < maxDurationSec) {
           yield* runOnFootSpotMove();
@@ -1068,6 +1163,7 @@
     pickExplorationWaypointAndPath: pickExplorationWaypointAndPath,
     verifyPitchPolarity: verifyPitchPolarity,
     readPitchInfo: readPitchInfo,
+    formatSpatialTag: formatSpatialTag,
   };
 
   if (typeof registerSkill === "function") {

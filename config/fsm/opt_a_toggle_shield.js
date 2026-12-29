@@ -8191,14 +8191,6 @@
       if (drivingParallaxCooldownSec > 0) {
         drivingParallaxCooldownSec = Math.max(0, drivingParallaxCooldownSec - dt);
       }
-      const bevParNow = readObsBev(obs);
-      const bevParPinned = Boolean(
-        bevParNow && (
-          bevParNow.wallPinZeroMotion === true ||
-          bevParNow.l5ContactLocked === true ||
-          (bevParNow.cmdArcBlocked === true && Number.isFinite(Number(bevParNow.cmdArcClearM)) && Number(bevParNow.cmdArcClearM) <= 1.50)
-        )
-      );
       const drivingSlowOrStoppedNow = Boolean(
         inDrivingContext &&
         !allDrivingOff &&

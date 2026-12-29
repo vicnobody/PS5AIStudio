@@ -29579,14 +29579,23 @@ test("Pit Stop 261 (v213 #2046 — 1/3 Active-Perception `active_spatial_explore
     if (r.done) { resOnFoot = r.result; break; }
     assert.equal(r.flags.lastMaskedInputs.length, 0, `active_spatial_explore tick ${i} MUST have 0 K6 masks!`);
     assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "strict 0 r2+l2");
+    const tg = String(r.action.tag || "");
     if (r.action.ry > 0.1) pitchSim = Math.max(-45.0, pitchSim - 8.0);
     if (r.action.ry < -0.1) pitchSim = Math.min(-5.0, pitchSim + 8.0);
-    if (r.action.tag === "pos:spatial_ry_polarity_probe") { assert.equal(r.action.lx, 0); assert.equal(r.action.ly, 0); sawRyProbe++; }
-    if (r.action.tag === "pos:spatial_scan_360_ry") { assert.equal(r.action.lx, 0); assert.equal(r.action.ly, 0); sawScan360++; }
-    if (r.action.tag === "pos:spatial_micro_parallax") { assert.equal(r.action.lx, 0); assert.equal(r.action.ly, 0); assert.ok(Math.abs(r.action.rx) <= 0.22); sawMicroPar++; }
-    if (r.action.tag === "pos:spatial_walk_exec") { if (walkStartedAt < 0) walkStartedAt = i; sawWalk++; }
-    if (r.action.tag === "pos:spatial_conflict_backout") sawBackout++;
-    if (r.action.tag === "pos:spatial_conflict_parallax") sawConfPar++;
+    if (tg.startsWith("pos:spatial_ry_polarity_probe")) { assert.equal(r.action.lx, 0); assert.equal(r.action.ly, 0); sawRyProbe++; }
+    if (tg.startsWith("pos:spatial_scan_360_ry")) { assert.equal(r.action.lx, 0); assert.equal(r.action.ly, 0); sawScan360++; }
+    if (tg.startsWith("pos:spatial_micro_parallax")) { assert.equal(r.action.lx, 0); assert.equal(r.action.ly, 0); assert.ok(Math.abs(r.action.rx) <= 0.22); sawMicroPar++; }
+    if (tg.startsWith("pos:spatial_walk_exec")) { if (walkStartedAt < 0) walkStartedAt = i; sawWalk++; }
+    if (tg.startsWith("pos:spatial_conflict_backout")) sawBackout++;
+    if (tg.startsWith("pos:spatial_conflict_parallax")) sawConfPar++;
+    if (tg.startsWith("pos:spatial_spot_sync")) {
+      assert.match(tg, /memSpots=1/, "spot_sync tag MUST expose exact memSpots for epoch_scoreboard_runner.py!");
+      assert.match(tg, /memChecked=\d+/, "spot_sync tag MUST expose memChecked!");
+      assert.match(tg, /memConsistent=\d+/, "spot_sync tag MUST expose memConsistent!");
+      assert.match(tg, /memConflicts=[1-9]\d*/, "spot_sync tag MUST expose memConflicts>=1!");
+      assert.match(tg, /memCorrected=[1-9]\d*/, "spot_sync tag MUST expose memCorrected>=1!");
+      assert.match(tg, /memConsistencyPct=[0-9]+(?:\.[0-9]+)?/, "spot_sync tag MUST expose memConsistencyPct!");
+    }
   }
   assert.ok(sawRyProbe >= 3 && sawScan360 >= 20 && sawMicroPar >= 12, `must complete RY probe + 360° scan + ±5° parallax, got ry=${sawRyProbe} scan=${sawScan360} par=${sawMicroPar}`);
   assert.ok(sawWalk >= 5 && sawBackout >= 5 && sawConfPar >= 6, `must walk, detect conflict, back out & run conflict ±5° parallax, got walk=${sawWalk} back=${sawBackout} confPar=${sawConfPar}`);
@@ -29594,11 +29603,11 @@ test("Pit Stop 261 (v213 #2046 — 1/3 Active-Perception `active_spatial_explore
   assert.equal(resOnFoot.stats.ryPolarityVerified, true, "live pitchDeg must verify RY polarity!");
   assert.ok(resOnFoot.stats.memConflicts >= 1 && resOnFoot.stats.memCorrected >= 1, `must record & correct live memory conflict, got ${JSON.stringify(resOnFoot.stats)}`);
 
-  // (d) Driving mode idle ±5° parallax -> opt_a_toggle_shield + manifest check!
+  // (d) Driving mode idle ±5° parallax -> opt_a_toggle_shield + runner-visible spot_sync tags!
   const hDrv = createHost({ matcher: () => 0.0 });
-  hDrv.start("active_spatial_explore", { mode: "driving", roundIndex: 5, maxSpots: 1, maxDurationSec: 4.0 });
-  let sawDrvIdlePar = 0, sawDrvStep = 0;
-  for (let i = 0; i < 45; i++) {
+  hDrv.start("active_spatial_explore", { mode: "driving", roundIndex: 5, maxSpots: 1, maxDurationSec: 6.0 });
+  let sawDrvIdlePar = 0, sawDrvStep = 0, sawDrvSpotSync = 0;
+  for (let i = 0; i < 65; i++) {
     const r = hDrv.tick(makeObs({
       dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: i < 10 ? 0.0 : 0.25,
       motion: i < 10 ? 0.2 : 5.0, minimapDiff: i < 10 ? 0.2 : 6.0, flowMagMean: i < 10 ? 0.002 : 0.03,
@@ -29609,10 +29618,54 @@ test("Pit Stop 261 (v213 #2046 — 1/3 Active-Perception `active_spatial_explore
     if (r.done) break;
     assert.equal(r.flags.lastMaskedInputs.length, 0);
     assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
-    if (r.action.tag === "pos:spatial_driving_idle_parallax") sawDrvIdlePar++;
+    const dtg = String(r.action.tag || "");
+    if (dtg.startsWith("pos:spatial_driving_idle_parallax")) sawDrvIdlePar++;
     if (r.action.stage === "driving") sawDrvStep++;
+    if (dtg.startsWith("pos:spatial_spot_sync") && /memSpots=1/.test(dtg)) sawDrvSpotSync++;
   }
   assert.ok(sawDrvIdlePar >= 6 && sawDrvStep >= 10, `driving mode must run idle ±5° parallax then drive, got par=${sawDrvIdlePar} drv=${sawDrvStep}`);
+
+  // (e) P1 #2 (#2051): Starting `mode: "on_foot"` while seated in a moving vehicle (`s1="in_vehicle", egoSpeed=0.20`)
+  //     MUST brake -> press `triangle` (`door_prompt_triangle`) -> wait for ~1.5s exit animation -> emit ZERO `stage: "on_foot"`
+  //     walking commands inside the car, then cleanly begin standing 360° scan once `s1 === "on_foot"`!
+  const hDis = createHost({ matcher: () => 0.0 });
+  hDis.start("active_spatial_explore", { mode: "on_foot", roundIndex: 1, maxSpots: 1, maxDurationSec: 10.0 });
+  let brakeTicksDis = 0, triTicksDis = 0, waitTicksDis = 0, walkInsideCar = 0, scanAfterDismount = 0;
+  let triPressedAt = -1;
+  for (let i = 0; i < 60; i++) {
+    const exitedNow = triPressedAt >= 0 && (i - triPressedAt) >= 14; // simulate GTA ~1.4s door-exit animation!
+    const spdDis = brakeTicksDis >= 3 ? 0.02 : 0.20;
+    const r = hDis.tick(makeObs({
+      dt: 0.10, s1: exitedNow ? "on_foot" : "in_vehicle", engineRunning: !exitedNow,
+      egoSpeed: exitedNow ? 0.0 : spdDis, motion: 1.0, flowMagMean: 0.01,
+      corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+      bev: { pitchDeg: -8.0, bestFwdClearM: 8.0, frontStaticMax: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    const tDis = String(r.action.tag || "");
+    if (tDis.startsWith("pos:spatial_dismount_brake")) brakeTicksDis++;
+    if (tDis.startsWith("pos:spatial_dismount_tri") && (r.action.buttons || []).includes("triangle")) {
+      if (triPressedAt < 0) triPressedAt = i;
+      triTicksDis++;
+    }
+    if (tDis.startsWith("pos:spatial_dismount_wait")) waitTicksDis++;
+    if (!exitedNow && tDis.startsWith("pos:spatial_walk_exec")) walkInsideCar++;
+    if (exitedNow && (tDis.startsWith("pos:spatial_ry_polarity_probe") || tDis.startsWith("pos:spatial_scan_360_ry"))) scanAfterDismount++;
+  }
+  assert.ok(brakeTicksDis >= 3 && triTicksDis >= 2 && waitTicksDis >= 10, `must brake -> triangle -> wait for door-exit animation, got brk=${brakeTicksDis} tri=${triTicksDis} wait=${waitTicksDis}`);
+  assert.equal(walkInsideCar, 0, "MUST emit 0 spatial_walk_exec ticks while still seated inside vehicle!");
+  assert.ok(scanAfterDismount >= 5, `must cleanly transition to 360° scan once dismounted, got ${scanAfterDismount}`);
+
+  // (f) P2 Nit #1 (#2051): Starting in water (`s1="in_water"`, `潛水 R1`) immediately calls `swim_to_shore_sf` on tick 0 (0 wasted scan ticks)!
+  const hWat = createHost({ matcher: () => 0.0 });
+  hWat.start("active_spatial_explore", { mode: "on_foot", roundIndex: 2, maxSpots: 1, maxDurationSec: 5.0 });
+  const rWat0 = hWat.tick(makeObs({
+    dt: 0.10, s1: "in_water", waterFrac: 0.45, v3LiveOCRSample: ["潛水 R1"],
+    minimapGeo: { landConf: 0.85, waterAhead: 0.80, waterLeft: 0.80, waterRight: 0.80, landBearing: -0.5, roadAhead: 0.0 },
+  }));
+  assert.ok(String(rWat0.action.tag || "").includes("swim_to_shore"), `in_water MUST trigger swim_to_shore_sf immediately before scanning, got ${rWat0.action.tag}`);
 });
 
 test("Pit Stop 261 (v213 #2046 — 2/3 Ultra-Fast Wall Cutoff (<0.10s Stage 1 Pre-Impact Cut, 0.18s/0.25s Stage 2 Reverse, 0.35s Stage 3 Zero-Flow Burnout)): (a) cmdArcBlocked<=1.50m no-escape cuts r2=0 in <=0.10s (pos:bev_pre_impact_cutoff, 0 r2+l2, 0 K6), (b) L5 wall-pin reverses in <=0.22s & wallPin/blk<=1.25m reverses in <=0.30s, (c) live zero-flow tire burnout (tireScreech=0.26, flow=0.005, mm=0.30) cuts gas & reverses in <=0.40s, (d) moving road & Pay 'n' Spray bay emit 0 false cutoffs!", () => {
