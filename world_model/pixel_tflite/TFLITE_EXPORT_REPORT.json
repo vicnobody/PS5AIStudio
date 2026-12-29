@@ -1,0 +1,2379 @@
+{
+  "schemaVersion": 1,
+  "generatedUtc": "2026-12-29T04:57:46Z",
+  "toolchain": {
+    "python": "3.11.15",
+    "hostPlatform": "Darwin arm64",
+    "torch": "2.16.0",
+    "litertTorch": "0.12.0",
+    "litertQuantizer": "0.13.0"
+  },
+  "precisionAudit": {
+    "pytorchTrainingAutocast": {
+      "visionV31Stage1Base": "BF16 autocast (GCP NVIDIA L4 CUDA, torch.bfloat16) + FP32 master weights & FP32 losses",
+      "visionV31DepthV2Distill": "Pure FP32 on Apple M4 MPS (depth_neck only; frozen backbone SHA-256 bit-exact; DAV2 teacher inference in FP16)",
+      "worldModelV40PhaseA_and_V41PhaseB": "BF16 autocast (GCP NVIDIA L4 CUDA, torch.bfloat16) + FP32 master weights & explicit FP32 loss computation"
+    },
+    "savedPtCheckpoints": {
+      "vision_v31_depth_v2.pt": {
+        "file": "vision_v31_depth_v2.pt",
+        "sizeBytes": 36574277,
+        "sizeMb": 34.88,
+        "sha256": "88b3c19fc9a8bdea85cf33d0119245aa5cc14028433efab4c3aae3c3d3101f4e",
+        "tensorCountsByDtype": {
+          "torch.float32": 348,
+          "torch.int64": 23
+        },
+        "elementCountsByDtype": {
+          "torch.float32": 9109144,
+          "torch.int64": 23
+        },
+        "totalElements": 9109167,
+        "totalParams": 9106114,
+        "deployParams": 5460649,
+        "strippedTrainOnlyParams": 3645465,
+        "weightsDtype": "FP32 (torch.float32)"
+      },
+      "wm_v41_best.pt": {
+        "file": "wm_v41_best.pt",
+        "sizeBytes": 70058429,
+        "sizeMb": 66.81,
+        "sha256": "93e34229110b1e4649f0f73dfe73ca25a5df7e51f5b234307a56a82c3bcfc951",
+        "tensorCountsByDtype": {
+          "torch.float32": 347,
+          "torch.int64": 24
+        },
+        "elementCountsByDtype": {
+          "torch.float32": 17481184,
+          "torch.int64": 24
+        },
+        "totalElements": 17481208,
+        "totalParams": 17470615,
+        "deployParams": 17470615,
+        "archPreset": "17m",
+        "weightsDtype": "FP32 (torch.float32)"
+      }
+    },
+    "appleM4CoreMLReference": {
+      "visionV31": {
+        "bundle": "world_model/v33_trained/coreml_v33_depth_v2/VisionV31_ConvNeXtFemto.mlmodelc",
+        "precision": "FP16 weights + FP16 activations + FP16 I/O (CPU_AND_NE, 0% Metal GPU)",
+        "sizeMb": 11.0,
+        "m4AneP50Ms": 2.826,
+        "m4AneFpsP50": 353.8
+      },
+      "worldModelV41": {
+        "bundle": "world_model/v41_trained/coreml_v41/V41WorldModel.mlmodelc",
+        "precision": "FP16 weights + FP16 activations + FP16 I/O (CPU_AND_NE, 0% Metal GPU)",
+        "sizeMb": 33.61,
+        "m4AneP50MsB1": 1.892,
+        "m4AneFpsP50B1": 528.7,
+        "m4AneP50MsB3": 3.335,
+        "m4AneFpsP50B3": 299.9
+      }
+    }
+  },
+  "calibrationAndEvalData": {
+    "visionInt8FullCalibrationFrames": 48,
+    "visionInt8FullCalibrationSources": [
+      "20261228_0747_epoch221_SELL5_v40_hybrid2_v188_karin_orlande_downtown_530_4phase_uncut_gyro_aac.mp4 (6f)",
+      "20261228_0809_epoch222_SELL6_v40_hybrid2_v189_pfister_growler_night_11885_4phase_uncut_gyro_aac.mp4 (6f)",
+      "20261228_1750_epoch241_v41_bev25cm_ev_indoor_parking_garage_level1_pillar_trap_30s_gyro_aac.mp4 (6f)",
+      "20261228_2247_epoch251_SELL10_v41_v204_bev32_3dvoxel_declasse_granger_3600lx_barcelo_1940_uncut_gyro_aac.mp4 (6f)",
+      "20261228_2108_epoch248_SELL7_v41_bev31_dav2_obey_tailgater_s_barcelo_1785_4phase_uncut_gyro_aac.mp4 (6f)",
+      "20261228_2133_epoch249_SELL8_v41_v203b_bev31_dav2_bf_greta_barcelo_605_4phase_uncut_gyro_aac.mp4 (6f)",
+      "20261228_0553_epoch217_SELL4_v40_v185_vapid_speedo_mail_barcelo_2810_4phase_uncut_gyro_aac.mp4 (6f)",
+      "20261229_0653_epoch265_SELL11_v41_v209_bev16m_declasse_20_impaler_barcelo_1310_4phase_uncut_gyro_aac.mp4 (6f)"
+    ],
+    "visionHeldOutEvalFrames": 8,
+    "visionHeldOutEvalSources": [
+      "20261228_0254_epoch211_SELL3_v40_dinka_sugoi_downtown_3060_4phase_uncut_gyro_aac.mp4 (2f)",
+      "20261228_2148_epoch249_SELL9_v41_v203b_bev31_dav2_bravado_74_youga_barcelo_1325_uncut_gyro_aac.mp4 (2f)",
+      "20261227_0803_epoch149_SELL2_vapid_speedo_corked_wines_downtown_3340_4phase_aac.mp4 (2f)",
+      "20261229_1209_epoch277_v41_v215_vapid_van_14th_st_excursion_fence_smash_bev_cutoff_gyro_aac.mp4 (2f)"
+    ],
+    "wm41HeldOutEvalClips": 8
+  },
+  "models": {
+    "vision_v31_depth_v2": {
+      "architecture": "VisionV3_ConvNeXtFemto (DAV2 Metric-Outdoor Depth V2, chaseCamDepthScaleCal=1.33, kRefExportMeters=5.985)",
+      "deployParams": 5460649,
+      "inputContract": {
+        "name": "image",
+        "layout": "NCHW",
+        "shape": [
+          1,
+          3,
+          288,
+          512
+        ],
+        "range": "RGB in [0.0, 1.0] (ImageNet mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225] baked inside graph!)"
+      },
+      "variants": {
+        "fp32": {
+          "description": "FP32 weights + FP32 activations + FP32 I/O (reference baseline)",
+          "metadata": {
+            "file": "vision_v31_depth_v2_fp32.tflite",
+            "sizeBytes": 22092800,
+            "sizeMb": 21.07,
+            "sha256": "59b6e1fc19483ac42aaec62c3d59fbcc9f814c9679ebe37c18b450169026bc4f",
+            "totalOps": 520,
+            "uniqueOpCount": 25,
+            "uniqueOps": [
+              "ADD",
+              "CONCATENATION",
+              "CONV_2D",
+              "DEPTHWISE_CONV_2D",
+              "DIV",
+              "FULLY_CONNECTED",
+              "GELU",
+              "LOGISTIC",
+              "MAXIMUM",
+              "MAX_POOL_2D",
+              "MEAN",
+              "MUL",
+              "PAD",
+              "POW",
+              "REDUCE_MAX",
+              "RELU_0_TO_1",
+              "RESHAPE",
+              "RESIZE_BILINEAR",
+              "RSQRT",
+              "SLICE",
+              "SQRT",
+              "SUB",
+              "SUM",
+              "TANH",
+              "TRANSPOSE"
+            ],
+            "customOrFlexOps": [],
+            "pureBuiltinOps": true,
+            "tensorCountsByDtype": {
+              "float32": 743,
+              "int32": 34
+            },
+            "tensorFootprintMbByDtype": {
+              "float32": 316.17,
+              "int32": 0.0
+            },
+            "inputs": {
+              "image": {
+                "shape": [
+                  1,
+                  3,
+                  288,
+                  512
+                ],
+                "dtype": "float32"
+              }
+            },
+            "outputs": {
+              "cam_pose": {
+                "shape": [
+                  1,
+                  3
+                ],
+                "dtype": "float32"
+              },
+              "clip": {
+                "shape": [
+                  1,
+                  512
+                ],
+                "dtype": "float32"
+              },
+              "depth": {
+                "shape": [
+                  1,
+                  1,
+                  144,
+                  256
+                ],
+                "dtype": "float32"
+              },
+              "det_hm_logits": {
+                "shape": [
+                  1,
+                  6,
+                  36,
+                  64
+                ],
+                "dtype": "float32"
+              },
+              "det_wh": {
+                "shape": [
+                  1,
+                  2,
+                  36,
+                  64
+                ],
+                "dtype": "float32"
+              },
+              "game_state_logits": {
+                "shape": [
+                  1,
+                  13
+                ],
+                "dtype": "float32"
+              },
+              "nav_aux": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "float32"
+              },
+              "qte_logits": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "float32"
+              },
+              "s0_act_btn_logits": {
+                "shape": [
+                  1,
+                  10
+                ],
+                "dtype": "float32"
+              },
+              "s0_act_cont": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "float32"
+              },
+              "s0_route_logits": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "float32"
+              },
+              "sem_logits": {
+                "shape": [
+                  1,
+                  8,
+                  144,
+                  256
+                ],
+                "dtype": "float32"
+              },
+              "z_wm": {
+                "shape": [
+                  1,
+                  64,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              }
+            }
+          },
+          "parityVsPyTorchFp32": {
+            "numEvalSamples": 8,
+            "allOutputsFinite": true,
+            "perTensor": {
+              "z_wm": {
+                "maxAbsDiff": 5e-06,
+                "meanAbsDiff": 1e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "sem_logits": {
+                "maxAbsDiff": 3.1e-05,
+                "meanAbsDiff": 4e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0,
+                "argmaxPixelAgreePct": 100.0
+              },
+              "depth": {
+                "maxAbsDiff": 1.6e-05,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "det_hm_logits": {
+                "maxAbsDiff": 1.4e-05,
+                "meanAbsDiff": 1e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "det_wh": {
+                "maxAbsDiff": 2e-06,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "clip": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "game_state_logits": {
+                "maxAbsDiff": 1.3e-05,
+                "meanAbsDiff": 3e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "qte_logits": {
+                "maxAbsDiff": 9e-06,
+                "meanAbsDiff": 2e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "nav_aux": {
+                "maxAbsDiff": 1.1e-05,
+                "meanAbsDiff": 3e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "s0_route_logits": {
+                "maxAbsDiff": 7e-06,
+                "meanAbsDiff": 2e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "s0_act_cont": {
+                "maxAbsDiff": 1e-06,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "s0_act_btn_logits": {
+                "maxAbsDiff": 1.1e-05,
+                "meanAbsDiff": 4e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "cam_pose": {
+                "maxAbsDiff": 1.1e-05,
+                "meanAbsDiff": 2e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              }
+            }
+          },
+          "hostCpuXnnpackBench": {
+            "hostPlatform": "Darwin arm64 (LiteRT XNNPACK CPU, 4 threads)",
+            "warmupIters": 5,
+            "benchIters": 20,
+            "p50Ms": 37.0,
+            "meanMs": 37.1,
+            "minMs": 36.19,
+            "fpsP50": 27.0
+          }
+        },
+        "fp16": {
+          "description": "FP16 weights + FP32 I/O (optimal for Pixel Mali/Immortalis GPU Delegate)",
+          "metadata": {
+            "file": "vision_v31_depth_v2_fp16.tflite",
+            "sizeBytes": 11256400,
+            "sizeMb": 10.73,
+            "sha256": "5ddc3beabc150d1ad40497a52faaed3b9f9d3c8cf80cfceaadbc1516ecdb2654",
+            "totalOps": 611,
+            "uniqueOpCount": 26,
+            "uniqueOps": [
+              "ADD",
+              "CONCATENATION",
+              "CONV_2D",
+              "DEPTHWISE_CONV_2D",
+              "DEQUANTIZE",
+              "DIV",
+              "FULLY_CONNECTED",
+              "GELU",
+              "LOGISTIC",
+              "MAXIMUM",
+              "MAX_POOL_2D",
+              "MEAN",
+              "MUL",
+              "PAD",
+              "POW",
+              "REDUCE_MAX",
+              "RELU_0_TO_1",
+              "RESHAPE",
+              "RESIZE_BILINEAR",
+              "RSQRT",
+              "SLICE",
+              "SQRT",
+              "SUB",
+              "SUM",
+              "TANH",
+              "TRANSPOSE"
+            ],
+            "customOrFlexOps": [],
+            "pureBuiltinOps": true,
+            "tensorCountsByDtype": {
+              "float32": 743,
+              "float16": 91,
+              "int32": 34
+            },
+            "tensorFootprintMbByDtype": {
+              "float32": 316.17,
+              "float16": 10.366,
+              "int32": 0.0
+            },
+            "inputs": {
+              "image": {
+                "shape": [
+                  1,
+                  3,
+                  288,
+                  512
+                ],
+                "dtype": "float32"
+              }
+            },
+            "outputs": {
+              "cam_pose": {
+                "shape": [
+                  1,
+                  3
+                ],
+                "dtype": "float32"
+              },
+              "clip": {
+                "shape": [
+                  1,
+                  512
+                ],
+                "dtype": "float32"
+              },
+              "depth": {
+                "shape": [
+                  1,
+                  1,
+                  144,
+                  256
+                ],
+                "dtype": "float32"
+              },
+              "det_hm_logits": {
+                "shape": [
+                  1,
+                  6,
+                  36,
+                  64
+                ],
+                "dtype": "float32"
+              },
+              "det_wh": {
+                "shape": [
+                  1,
+                  2,
+                  36,
+                  64
+                ],
+                "dtype": "float32"
+              },
+              "game_state_logits": {
+                "shape": [
+                  1,
+                  13
+                ],
+                "dtype": "float32"
+              },
+              "nav_aux": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "float32"
+              },
+              "qte_logits": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "float32"
+              },
+              "s0_act_btn_logits": {
+                "shape": [
+                  1,
+                  10
+                ],
+                "dtype": "float32"
+              },
+              "s0_act_cont": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "float32"
+              },
+              "s0_route_logits": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "float32"
+              },
+              "sem_logits": {
+                "shape": [
+                  1,
+                  8,
+                  144,
+                  256
+                ],
+                "dtype": "float32"
+              },
+              "z_wm": {
+                "shape": [
+                  1,
+                  64,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              }
+            }
+          },
+          "parityVsPyTorchFp32": {
+            "numEvalSamples": 8,
+            "allOutputsFinite": true,
+            "perTensor": {
+              "z_wm": {
+                "maxAbsDiff": 0.002113,
+                "meanAbsDiff": 0.00025,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "sem_logits": {
+                "maxAbsDiff": 0.011533,
+                "meanAbsDiff": 0.001523,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0,
+                "argmaxPixelAgreePct": 99.99
+              },
+              "depth": {
+                "maxAbsDiff": 0.001961,
+                "meanAbsDiff": 5.1e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "det_hm_logits": {
+                "maxAbsDiff": 0.004182,
+                "meanAbsDiff": 0.00042,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "det_wh": {
+                "maxAbsDiff": 0.000738,
+                "meanAbsDiff": 9.1e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "clip": {
+                "maxAbsDiff": 0.000199,
+                "meanAbsDiff": 3.3e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "game_state_logits": {
+                "maxAbsDiff": 0.005708,
+                "meanAbsDiff": 0.002067,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "qte_logits": {
+                "maxAbsDiff": 0.00207,
+                "meanAbsDiff": 0.000449,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "nav_aux": {
+                "maxAbsDiff": 0.006403,
+                "meanAbsDiff": 0.001104,
+                "cosineSimMean": 0.999999,
+                "cosineSimPooled": 0.999999
+              },
+              "s0_route_logits": {
+                "maxAbsDiff": 0.001766,
+                "meanAbsDiff": 0.000613,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "s0_act_cont": {
+                "maxAbsDiff": 0.001096,
+                "meanAbsDiff": 7e-05,
+                "cosineSimMean": 0.999998,
+                "cosineSimPooled": 0.999999
+              },
+              "s0_act_btn_logits": {
+                "maxAbsDiff": 0.008334,
+                "meanAbsDiff": 0.001625,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "cam_pose": {
+                "maxAbsDiff": 0.003632,
+                "meanAbsDiff": 0.000414,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              }
+            }
+          },
+          "hostCpuXnnpackBench": {
+            "hostPlatform": "Darwin arm64 (LiteRT XNNPACK CPU, 4 threads)",
+            "warmupIters": 5,
+            "benchIters": 20,
+            "p50Ms": 38.15,
+            "meanMs": 38.01,
+            "minMs": 35.76,
+            "fpsP50": 26.2
+          }
+        },
+        "int8_drq": {
+          "description": "INT8 dynamic-range weights + FP32 activations + FP32 I/O (optimal for Pixel CPU XNNPACK)",
+          "metadata": {
+            "file": "vision_v31_depth_v2_int8_drq.tflite",
+            "sizeBytes": 5995104,
+            "sizeMb": 5.72,
+            "sha256": "9c6d2dcbdd9aa77ad547392a66c792519b54f183348c302d57a1d343d90c2611",
+            "totalOps": 520,
+            "uniqueOpCount": 25,
+            "uniqueOps": [
+              "ADD",
+              "CONCATENATION",
+              "CONV_2D",
+              "DEPTHWISE_CONV_2D",
+              "DIV",
+              "FULLY_CONNECTED",
+              "GELU",
+              "LOGISTIC",
+              "MAXIMUM",
+              "MAX_POOL_2D",
+              "MEAN",
+              "MUL",
+              "PAD",
+              "POW",
+              "REDUCE_MAX",
+              "RELU_0_TO_1",
+              "RESHAPE",
+              "RESIZE_BILINEAR",
+              "RSQRT",
+              "SLICE",
+              "SQRT",
+              "SUB",
+              "SUM",
+              "TANH",
+              "TRANSPOSE"
+            ],
+            "customOrFlexOps": [],
+            "pureBuiltinOps": true,
+            "tensorCountsByDtype": {
+              "float32": 652,
+              "int8": 91,
+              "int32": 34
+            },
+            "tensorFootprintMbByDtype": {
+              "float32": 295.438,
+              "int8": 5.183,
+              "int32": 0.0
+            },
+            "inputs": {
+              "image": {
+                "shape": [
+                  1,
+                  3,
+                  288,
+                  512
+                ],
+                "dtype": "float32"
+              }
+            },
+            "outputs": {
+              "cam_pose": {
+                "shape": [
+                  1,
+                  3
+                ],
+                "dtype": "float32"
+              },
+              "clip": {
+                "shape": [
+                  1,
+                  512
+                ],
+                "dtype": "float32"
+              },
+              "depth": {
+                "shape": [
+                  1,
+                  1,
+                  144,
+                  256
+                ],
+                "dtype": "float32"
+              },
+              "det_hm_logits": {
+                "shape": [
+                  1,
+                  6,
+                  36,
+                  64
+                ],
+                "dtype": "float32"
+              },
+              "det_wh": {
+                "shape": [
+                  1,
+                  2,
+                  36,
+                  64
+                ],
+                "dtype": "float32"
+              },
+              "game_state_logits": {
+                "shape": [
+                  1,
+                  13
+                ],
+                "dtype": "float32"
+              },
+              "nav_aux": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "float32"
+              },
+              "qte_logits": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "float32"
+              },
+              "s0_act_btn_logits": {
+                "shape": [
+                  1,
+                  10
+                ],
+                "dtype": "float32"
+              },
+              "s0_act_cont": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "float32"
+              },
+              "s0_route_logits": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "float32"
+              },
+              "sem_logits": {
+                "shape": [
+                  1,
+                  8,
+                  144,
+                  256
+                ],
+                "dtype": "float32"
+              },
+              "z_wm": {
+                "shape": [
+                  1,
+                  64,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              }
+            }
+          },
+          "parityVsPyTorchFp32": {
+            "numEvalSamples": 8,
+            "allOutputsFinite": true,
+            "perTensor": {
+              "z_wm": {
+                "maxAbsDiff": 0.25141,
+                "meanAbsDiff": 0.023423,
+                "cosineSimMean": 0.99825,
+                "cosineSimPooled": 0.998303
+              },
+              "sem_logits": {
+                "maxAbsDiff": 1.361279,
+                "meanAbsDiff": 0.113989,
+                "cosineSimMean": 0.99938,
+                "cosineSimPooled": 0.999395,
+                "argmaxPixelAgreePct": 99.13
+              },
+              "depth": {
+                "maxAbsDiff": 0.279518,
+                "meanAbsDiff": 0.006129,
+                "cosineSimMean": 0.999587,
+                "cosineSimPooled": 0.999567
+              },
+              "det_hm_logits": {
+                "maxAbsDiff": 0.715516,
+                "meanAbsDiff": 0.040895,
+                "cosineSimMean": 0.999912,
+                "cosineSimPooled": 0.99991
+              },
+              "det_wh": {
+                "maxAbsDiff": 0.100388,
+                "meanAbsDiff": 0.008214,
+                "cosineSimMean": 0.999676,
+                "cosineSimPooled": 0.999618
+              },
+              "clip": {
+                "maxAbsDiff": 0.011432,
+                "meanAbsDiff": 0.001375,
+                "cosineSimMean": 0.999123,
+                "cosineSimPooled": 0.999123
+              },
+              "game_state_logits": {
+                "maxAbsDiff": 0.485867,
+                "meanAbsDiff": 0.14592,
+                "cosineSimMean": 0.999943,
+                "cosineSimPooled": 0.999815
+              },
+              "qte_logits": {
+                "maxAbsDiff": 0.13462,
+                "meanAbsDiff": 0.04752,
+                "cosineSimMean": 0.999867,
+                "cosineSimPooled": 0.99982
+              },
+              "nav_aux": {
+                "maxAbsDiff": 0.670325,
+                "meanAbsDiff": 0.087318,
+                "cosineSimMean": 0.99803,
+                "cosineSimPooled": 0.996191
+              },
+              "s0_route_logits": {
+                "maxAbsDiff": 0.126939,
+                "meanAbsDiff": 0.042143,
+                "cosineSimMean": 0.999494,
+                "cosineSimPooled": 0.999521
+              },
+              "s0_act_cont": {
+                "maxAbsDiff": 0.017806,
+                "meanAbsDiff": 0.001273,
+                "cosineSimMean": 0.998915,
+                "cosineSimPooled": 0.999778
+              },
+              "s0_act_btn_logits": {
+                "maxAbsDiff": 0.335787,
+                "meanAbsDiff": 0.108215,
+                "cosineSimMean": 0.99996,
+                "cosineSimPooled": 0.999896
+              },
+              "cam_pose": {
+                "maxAbsDiff": 0.43568,
+                "meanAbsDiff": 0.073748,
+                "cosineSimMean": 0.999998,
+                "cosineSimPooled": 0.999807
+              }
+            }
+          },
+          "hostCpuXnnpackBench": {
+            "hostPlatform": "Darwin arm64 (LiteRT XNNPACK CPU, 4 threads)",
+            "warmupIters": 5,
+            "benchIters": 20,
+            "p50Ms": 36.46,
+            "meanMs": 36.78,
+            "minMs": 35.24,
+            "fpsP50": 27.4
+          }
+        },
+        "int8_full": {
+          "description": "Full static INT8 weights + INT8 activations + INT8 I/O (calibrated on 48 real GTA-6 frames -> Pixel Tensor NPU / LiteRT NPU)",
+          "metadata": {
+            "file": "vision_v31_depth_v2_int8_full.tflite",
+            "sizeBytes": 6214240,
+            "sizeMb": 5.93,
+            "sha256": "dc86031a03e98dd6d27888dc19515b6838a036db20f6e4c1593e46cebf3f1b5e",
+            "totalOps": 532,
+            "uniqueOpCount": 27,
+            "uniqueOps": [
+              "ADD",
+              "CONCATENATION",
+              "CONV_2D",
+              "DEPTHWISE_CONV_2D",
+              "DEQUANTIZE",
+              "DIV",
+              "FULLY_CONNECTED",
+              "GELU",
+              "LOGISTIC",
+              "MAXIMUM",
+              "MAX_POOL_2D",
+              "MEAN",
+              "MUL",
+              "PAD",
+              "POW",
+              "QUANTIZE",
+              "REDUCE_MAX",
+              "RELU_0_TO_1",
+              "RESHAPE",
+              "RESIZE_BILINEAR",
+              "RSQRT",
+              "SLICE",
+              "SQRT",
+              "SUB",
+              "SUM",
+              "TANH",
+              "TRANSPOSE"
+            ],
+            "customOrFlexOps": [],
+            "pureBuiltinOps": true,
+            "tensorCountsByDtype": {
+              "int8": 658,
+              "int32": 125,
+              "float32": 9
+            },
+            "tensorFootprintMbByDtype": {
+              "int8": 79.026,
+              "int32": 0.067,
+              "float32": 0.844
+            },
+            "inputs": {
+              "image": {
+                "shape": [
+                  1,
+                  3,
+                  288,
+                  512
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.00391632,
+                  "zeroPoint": -128
+                }
+              }
+            },
+            "outputs": {
+              "cam_pose": {
+                "shape": [
+                  1,
+                  3
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.04238395,
+                  "zeroPoint": 119
+                }
+              },
+              "clip": {
+                "shape": [
+                  1,
+                  512
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.00180748,
+                  "zeroPoint": 23
+                }
+              },
+              "depth": {
+                "shape": [
+                  1,
+                  1,
+                  144,
+                  256
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.00392157,
+                  "zeroPoint": -128
+                }
+              },
+              "det_hm_logits": {
+                "shape": [
+                  1,
+                  6,
+                  36,
+                  64
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.0454965,
+                  "zeroPoint": 78
+                }
+              },
+              "det_wh": {
+                "shape": [
+                  1,
+                  2,
+                  36,
+                  64
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.00390625,
+                  "zeroPoint": -128
+                }
+              },
+              "game_state_logits": {
+                "shape": [
+                  1,
+                  13
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.08154996,
+                  "zeroPoint": 99
+                }
+              },
+              "nav_aux": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.01535203,
+                  "zeroPoint": 5
+                }
+              },
+              "qte_logits": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.03136095,
+                  "zeroPoint": 50
+                }
+              },
+              "s0_act_btn_logits": {
+                "shape": [
+                  1,
+                  10
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.06319904,
+                  "zeroPoint": 127
+                }
+              },
+              "s0_act_cont": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.00022779,
+                  "zeroPoint": 88
+                }
+              },
+              "s0_route_logits": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.01610946,
+                  "zeroPoint": 4
+                }
+              },
+              "sem_logits": {
+                "shape": [
+                  1,
+                  8,
+                  144,
+                  256
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.09775874,
+                  "zeroPoint": -2
+                }
+              },
+              "z_wm": {
+                "shape": [
+                  1,
+                  64,
+                  18,
+                  32
+                ],
+                "dtype": "int8",
+                "quantization": {
+                  "scale": 0.01997844,
+                  "zeroPoint": 0
+                }
+              }
+            }
+          },
+          "parityVsPyTorchFp32": {
+            "numEvalSamples": 8,
+            "allOutputsFinite": true,
+            "perTensor": {
+              "z_wm": {
+                "maxAbsDiff": 0.775774,
+                "meanAbsDiff": 0.068501,
+                "cosineSimMean": 0.985202,
+                "cosineSimPooled": 0.985569
+              },
+              "sem_logits": {
+                "maxAbsDiff": 4.433714,
+                "meanAbsDiff": 0.436421,
+                "cosineSimMean": 0.991029,
+                "cosineSimPooled": 0.991229,
+                "argmaxPixelAgreePct": 96.41
+              },
+              "depth": {
+                "maxAbsDiff": 0.984314,
+                "meanAbsDiff": 0.022105,
+                "cosineSimMean": 0.996525,
+                "cosineSimPooled": 0.995521
+              },
+              "det_hm_logits": {
+                "maxAbsDiff": 2.451905,
+                "meanAbsDiff": 0.130611,
+                "cosineSimMean": 0.999124,
+                "cosineSimPooled": 0.999094
+              },
+              "det_wh": {
+                "maxAbsDiff": 0.284334,
+                "meanAbsDiff": 0.026705,
+                "cosineSimMean": 0.996411,
+                "cosineSimPooled": 0.996075
+              },
+              "clip": {
+                "maxAbsDiff": 0.037804,
+                "meanAbsDiff": 0.004501,
+                "cosineSimMean": 0.99041,
+                "cosineSimPooled": 0.990294
+              },
+              "game_state_logits": {
+                "maxAbsDiff": 4.147005,
+                "meanAbsDiff": 0.407771,
+                "cosineSimMean": 0.998774,
+                "cosineSimPooled": 0.997933
+              },
+              "qte_logits": {
+                "maxAbsDiff": 2.349013,
+                "meanAbsDiff": 0.325853,
+                "cosineSimMean": 0.994692,
+                "cosineSimPooled": 0.989034
+              },
+              "nav_aux": {
+                "maxAbsDiff": 2.806942,
+                "meanAbsDiff": 0.337306,
+                "cosineSimMean": 0.973232,
+                "cosineSimPooled": 0.945215
+              },
+              "s0_route_logits": {
+                "maxAbsDiff": 1.562054,
+                "meanAbsDiff": 0.260395,
+                "cosineSimMean": 0.982456,
+                "cosineSimPooled": 0.974911
+              },
+              "s0_act_cont": {
+                "maxAbsDiff": 0.881853,
+                "meanAbsDiff": 0.028243,
+                "cosineSimMean": 0.865747,
+                "cosineSimPooled": 0.735303
+              },
+              "s0_act_btn_logits": {
+                "maxAbsDiff": 1.409067,
+                "meanAbsDiff": 0.253543,
+                "cosineSimMean": 0.999333,
+                "cosineSimPooled": 0.99917
+              },
+              "cam_pose": {
+                "maxAbsDiff": 9.32748,
+                "meanAbsDiff": 0.966194,
+                "cosineSimMean": 0.999325,
+                "cosineSimPooled": 0.972729
+              }
+            }
+          },
+          "hostCpuXnnpackBench": {
+            "hostPlatform": "Darwin arm64 (LiteRT XNNPACK CPU, 4 threads)",
+            "warmupIters": 5,
+            "benchIters": 20,
+            "p50Ms": 62.67,
+            "meanMs": 62.94,
+            "minMs": 59.79,
+            "fpsP50": 16.0
+          }
+        }
+      }
+    },
+    "wm_v41": {
+      "architecture": "WorldModelV41_NavCond_SinglePedal[17m] (NavCond8 Zero-at-Zero + Single-Axis Pedal + Pure-Physics 11D Risk)",
+      "deployParams": 17470615,
+      "tfliteOptimizationNotes": {
+        "gridSamplePure1DGatherPatchMaxAbsDiff": 0.0,
+        "gridSampleBenefit": "Replaced PyTorch aten.grid_sampler_2d 5D BROADCAST_TO/bool/SELECT_V2 lowering with bit-exact 1D index_select bilinear sampler (0.0 diff, 152x less int32 scratch memory, >2x faster XNNPACK CPU, 100% pure built-in TFLite ops).",
+        "staticInt8Note": "Full static INT8 (static_wi8_ai8) intentionally omitted for WM V4.1: litert_quantizer hits rank mismatch on broadcast scalar clamps and 8-bit activation quantization degrades continuous RoPE attention / sub-pixel optical flow / single-axis pedal precision. Use FP16 on Pixel GPU Delegate or INT8 DRQ on CPU XNNPACK."
+      },
+      "variants": {
+        "fp32": {
+          "description": "FP32 weights + FP32 activations + FP32 I/O (reference baseline)",
+          "metadata": {
+            "file": "wm_v41_fp32.tflite",
+            "sizeBytes": 70267648,
+            "sizeMb": 67.01,
+            "sha256": "fbd2c46318cdd421021433bc235af8a111f31f4acb7847dde6c8777950e27fc5",
+            "totalOps": 1143,
+            "uniqueOpCount": 33,
+            "uniqueOps": [
+              "ADD",
+              "BATCH_MATMUL",
+              "CAST",
+              "CONCATENATION",
+              "CONV_2D",
+              "COS",
+              "DEPTHWISE_CONV_2D",
+              "DIV",
+              "EXP",
+              "FLOOR",
+              "FULLY_CONNECTED",
+              "GATHER_ND",
+              "GELU",
+              "LOGISTIC",
+              "MAXIMUM",
+              "MEAN",
+              "MINIMUM",
+              "MUL",
+              "PAD",
+              "REDUCE_MAX",
+              "RELU",
+              "RELU_0_TO_1",
+              "RESHAPE",
+              "RESIZE_BILINEAR",
+              "RSQRT",
+              "SIN",
+              "SLICE",
+              "SOFTMAX",
+              "SQRT",
+              "SUB",
+              "SUM",
+              "TANH",
+              "TRANSPOSE"
+            ],
+            "customOrFlexOps": [],
+            "pureBuiltinOps": true,
+            "tensorCountsByDtype": {
+              "float32": 1429,
+              "int32": 135
+            },
+            "tensorFootprintMbByDtype": {
+              "float32": 119.454,
+              "int32": 0.05
+            },
+            "inputs": {
+              "a_hist": {
+                "shape": [
+                  1,
+                  8,
+                  16
+                ],
+                "dtype": "float32"
+              },
+              "audio_feat8": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "depth_cue": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "float32"
+              },
+              "dt_next": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "dt_seq": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "intent_vec": {
+                "shape": [
+                  1,
+                  512
+                ],
+                "dtype": "float32"
+              },
+              "nav_cond": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "nav_hint": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "float32"
+              },
+              "obj_mem_mask": {
+                "shape": [
+                  1,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "obj_mem_slots": {
+                "shape": [
+                  1,
+                  32,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "rope_cos": {
+                "shape": [
+                  1,
+                  8,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "rope_sin": {
+                "shape": [
+                  1,
+                  8,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "valid_mask": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "z_seq": {
+                "shape": [
+                  1,
+                  8,
+                  64,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              }
+            },
+            "outputs": {
+              "act_chunk": {
+                "shape": [
+                  1,
+                  4,
+                  5
+                ],
+                "dtype": "float32"
+              },
+              "act_conf": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "act_cont": {
+                "shape": [
+                  1,
+                  5
+                ],
+                "dtype": "float32"
+              },
+              "btn_prob_cal": {
+                "shape": [
+                  1,
+                  10
+                ],
+                "dtype": "float32"
+              },
+              "ego_speed": {
+                "shape": [
+                  1,
+                  2
+                ],
+                "dtype": "float32"
+              },
+              "flow_1f": {
+                "shape": [
+                  1,
+                  2,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "flow_yaw_rate": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "mem_hit_prob": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "mem_target_bearing": {
+                "shape": [
+                  1,
+                  2
+                ],
+                "dtype": "float32"
+              },
+              "risk_prob_cal": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "skill_logits": {
+                "shape": [
+                  1,
+                  12
+                ],
+                "dtype": "float32"
+              },
+              "stage_done_prob": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "stuck_logit": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "traj5": {
+                "shape": [
+                  1,
+                  5,
+                  2
+                ],
+                "dtype": "float32"
+              },
+              "z_next_pred": {
+                "shape": [
+                  1,
+                  64,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              }
+            }
+          },
+          "parityVsPyTorchFp32": {
+            "numEvalSamples": 8,
+            "allOutputsFinite": true,
+            "perTensor": {
+              "act_cont": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "act_conf": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "btn_prob_cal": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "risk_prob_cal": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "stuck_logit": {
+                "maxAbsDiff": 1e-06,
+                "meanAbsDiff": 1e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "traj5": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "z_next_pred": {
+                "maxAbsDiff": 5e-06,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "mem_target_bearing": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "mem_hit_prob": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "stage_done_prob": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "ego_speed": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "flow_1f": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "act_chunk": {
+                "maxAbsDiff": 1e-06,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "skill_logits": {
+                "maxAbsDiff": 2e-06,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "flow_yaw_rate": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              }
+            }
+          },
+          "v41Invariants": {
+            "navValidZeroGateMaxDiff": 1.2e-07,
+            "navCounterfactualRightMinusLeftLx": 0.14087,
+            "singleAxisPedalR2L2Max": 0.0
+          },
+          "hostCpuXnnpackBench": {
+            "hostPlatform": "Darwin arm64 (LiteRT XNNPACK CPU, 4 threads)",
+            "warmupIters": 5,
+            "benchIters": 20,
+            "p50Ms": 8.6,
+            "meanMs": 8.67,
+            "minMs": 8.32,
+            "fpsP50": 116.3
+          }
+        },
+        "fp16": {
+          "description": "FP16 weights + FP32 I/O (optimal for Pixel Mali/Immortalis GPU Delegate)",
+          "metadata": {
+            "file": "wm_v41_fp16.tflite",
+            "sizeBytes": 35457312,
+            "sizeMb": 33.81,
+            "sha256": "ac2f9f4e4a744fc0318573ed16010a74f5c12c73a297cce29c07b7c7b6e6325e",
+            "totalOps": 1265,
+            "uniqueOpCount": 34,
+            "uniqueOps": [
+              "ADD",
+              "BATCH_MATMUL",
+              "CAST",
+              "CONCATENATION",
+              "CONV_2D",
+              "COS",
+              "DEPTHWISE_CONV_2D",
+              "DEQUANTIZE",
+              "DIV",
+              "EXP",
+              "FLOOR",
+              "FULLY_CONNECTED",
+              "GATHER_ND",
+              "GELU",
+              "LOGISTIC",
+              "MAXIMUM",
+              "MEAN",
+              "MINIMUM",
+              "MUL",
+              "PAD",
+              "REDUCE_MAX",
+              "RELU",
+              "RELU_0_TO_1",
+              "RESHAPE",
+              "RESIZE_BILINEAR",
+              "RSQRT",
+              "SIN",
+              "SLICE",
+              "SOFTMAX",
+              "SQRT",
+              "SUB",
+              "SUM",
+              "TANH",
+              "TRANSPOSE"
+            ],
+            "customOrFlexOps": [],
+            "pureBuiltinOps": true,
+            "tensorCountsByDtype": {
+              "float32": 1429,
+              "int32": 135,
+              "float16": 122
+            },
+            "tensorFootprintMbByDtype": {
+              "float32": 119.454,
+              "int32": 0.05,
+              "float16": 33.226
+            },
+            "inputs": {
+              "a_hist": {
+                "shape": [
+                  1,
+                  8,
+                  16
+                ],
+                "dtype": "float32"
+              },
+              "audio_feat8": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "depth_cue": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "float32"
+              },
+              "dt_next": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "dt_seq": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "intent_vec": {
+                "shape": [
+                  1,
+                  512
+                ],
+                "dtype": "float32"
+              },
+              "nav_cond": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "nav_hint": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "float32"
+              },
+              "obj_mem_mask": {
+                "shape": [
+                  1,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "obj_mem_slots": {
+                "shape": [
+                  1,
+                  32,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "rope_cos": {
+                "shape": [
+                  1,
+                  8,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "rope_sin": {
+                "shape": [
+                  1,
+                  8,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "valid_mask": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "z_seq": {
+                "shape": [
+                  1,
+                  8,
+                  64,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              }
+            },
+            "outputs": {
+              "act_chunk": {
+                "shape": [
+                  1,
+                  4,
+                  5
+                ],
+                "dtype": "float32"
+              },
+              "act_conf": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "act_cont": {
+                "shape": [
+                  1,
+                  5
+                ],
+                "dtype": "float32"
+              },
+              "btn_prob_cal": {
+                "shape": [
+                  1,
+                  10
+                ],
+                "dtype": "float32"
+              },
+              "ego_speed": {
+                "shape": [
+                  1,
+                  2
+                ],
+                "dtype": "float32"
+              },
+              "flow_1f": {
+                "shape": [
+                  1,
+                  2,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "flow_yaw_rate": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "mem_hit_prob": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "mem_target_bearing": {
+                "shape": [
+                  1,
+                  2
+                ],
+                "dtype": "float32"
+              },
+              "risk_prob_cal": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "skill_logits": {
+                "shape": [
+                  1,
+                  12
+                ],
+                "dtype": "float32"
+              },
+              "stage_done_prob": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "stuck_logit": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "traj5": {
+                "shape": [
+                  1,
+                  5,
+                  2
+                ],
+                "dtype": "float32"
+              },
+              "z_next_pred": {
+                "shape": [
+                  1,
+                  64,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              }
+            }
+          },
+          "parityVsPyTorchFp32": {
+            "numEvalSamples": 8,
+            "allOutputsFinite": true,
+            "perTensor": {
+              "act_cont": {
+                "maxAbsDiff": 0.000197,
+                "meanAbsDiff": 3.3e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "act_conf": {
+                "maxAbsDiff": 7e-06,
+                "meanAbsDiff": 3e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "btn_prob_cal": {
+                "maxAbsDiff": 0.000124,
+                "meanAbsDiff": 3e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "risk_prob_cal": {
+                "maxAbsDiff": 5.2e-05,
+                "meanAbsDiff": 2.1e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "stuck_logit": {
+                "maxAbsDiff": 0.004377,
+                "meanAbsDiff": 0.000986,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 0.999997
+              },
+              "traj5": {
+                "maxAbsDiff": 0.000103,
+                "meanAbsDiff": 2e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "z_next_pred": {
+                "maxAbsDiff": 0.000686,
+                "meanAbsDiff": 1.5e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "mem_target_bearing": {
+                "maxAbsDiff": 0.000122,
+                "meanAbsDiff": 5.2e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "mem_hit_prob": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "stage_done_prob": {
+                "maxAbsDiff": 0.000244,
+                "meanAbsDiff": 3.4e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "ego_speed": {
+                "maxAbsDiff": 8.6e-05,
+                "meanAbsDiff": 1.3e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "flow_1f": {
+                "maxAbsDiff": 2.3e-05,
+                "meanAbsDiff": 2e-06,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "act_chunk": {
+                "maxAbsDiff": 0.000322,
+                "meanAbsDiff": 4.2e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "skill_logits": {
+                "maxAbsDiff": 0.00071,
+                "meanAbsDiff": 0.000156,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "flow_yaw_rate": {
+                "maxAbsDiff": 2.2e-05,
+                "meanAbsDiff": 1e-05,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              }
+            }
+          },
+          "v41Invariants": {
+            "navValidZeroGateMaxDiff": 1.8e-07,
+            "navCounterfactualRightMinusLeftLx": 0.14091,
+            "singleAxisPedalR2L2Max": 0.0
+          },
+          "hostCpuXnnpackBench": {
+            "hostPlatform": "Darwin arm64 (LiteRT XNNPACK CPU, 4 threads)",
+            "warmupIters": 5,
+            "benchIters": 20,
+            "p50Ms": 8.28,
+            "meanMs": 8.28,
+            "minMs": 7.7,
+            "fpsP50": 120.8
+          }
+        },
+        "int8_drq": {
+          "description": "INT8 dynamic-range weights + FP32 activations + FP32 I/O (optimal for Pixel CPU XNNPACK / low-RAM)",
+          "metadata": {
+            "file": "wm_v41_int8_drq.tflite",
+            "sizeBytes": 18415856,
+            "sizeMb": 17.56,
+            "sha256": "ace07938d3816b59b755227b3c7fddfb01751b4c49322b4f8187c36665f70e60",
+            "totalOps": 1143,
+            "uniqueOpCount": 33,
+            "uniqueOps": [
+              "ADD",
+              "BATCH_MATMUL",
+              "CAST",
+              "CONCATENATION",
+              "CONV_2D",
+              "COS",
+              "DEPTHWISE_CONV_2D",
+              "DIV",
+              "EXP",
+              "FLOOR",
+              "FULLY_CONNECTED",
+              "GATHER_ND",
+              "GELU",
+              "LOGISTIC",
+              "MAXIMUM",
+              "MEAN",
+              "MINIMUM",
+              "MUL",
+              "PAD",
+              "REDUCE_MAX",
+              "RELU",
+              "RELU_0_TO_1",
+              "RESHAPE",
+              "RESIZE_BILINEAR",
+              "RSQRT",
+              "SIN",
+              "SLICE",
+              "SOFTMAX",
+              "SQRT",
+              "SUB",
+              "SUM",
+              "TANH",
+              "TRANSPOSE"
+            ],
+            "customOrFlexOps": [],
+            "pureBuiltinOps": true,
+            "tensorCountsByDtype": {
+              "float32": 1307,
+              "int32": 135,
+              "int8": 122
+            },
+            "tensorFootprintMbByDtype": {
+              "float32": 53.002,
+              "int32": 0.05,
+              "int8": 16.613
+            },
+            "inputs": {
+              "a_hist": {
+                "shape": [
+                  1,
+                  8,
+                  16
+                ],
+                "dtype": "float32"
+              },
+              "audio_feat8": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "depth_cue": {
+                "shape": [
+                  1,
+                  6
+                ],
+                "dtype": "float32"
+              },
+              "dt_next": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "dt_seq": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "intent_vec": {
+                "shape": [
+                  1,
+                  512
+                ],
+                "dtype": "float32"
+              },
+              "nav_cond": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "nav_hint": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "float32"
+              },
+              "obj_mem_mask": {
+                "shape": [
+                  1,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "obj_mem_slots": {
+                "shape": [
+                  1,
+                  32,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "rope_cos": {
+                "shape": [
+                  1,
+                  8,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "rope_sin": {
+                "shape": [
+                  1,
+                  8,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "valid_mask": {
+                "shape": [
+                  1,
+                  8
+                ],
+                "dtype": "float32"
+              },
+              "z_seq": {
+                "shape": [
+                  1,
+                  8,
+                  64,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              }
+            },
+            "outputs": {
+              "act_chunk": {
+                "shape": [
+                  1,
+                  4,
+                  5
+                ],
+                "dtype": "float32"
+              },
+              "act_conf": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "act_cont": {
+                "shape": [
+                  1,
+                  5
+                ],
+                "dtype": "float32"
+              },
+              "btn_prob_cal": {
+                "shape": [
+                  1,
+                  10
+                ],
+                "dtype": "float32"
+              },
+              "ego_speed": {
+                "shape": [
+                  1,
+                  2
+                ],
+                "dtype": "float32"
+              },
+              "flow_1f": {
+                "shape": [
+                  1,
+                  2,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              },
+              "flow_yaw_rate": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "mem_hit_prob": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "mem_target_bearing": {
+                "shape": [
+                  1,
+                  2
+                ],
+                "dtype": "float32"
+              },
+              "risk_prob_cal": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "skill_logits": {
+                "shape": [
+                  1,
+                  12
+                ],
+                "dtype": "float32"
+              },
+              "stage_done_prob": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "stuck_logit": {
+                "shape": [
+                  1,
+                  1
+                ],
+                "dtype": "float32"
+              },
+              "traj5": {
+                "shape": [
+                  1,
+                  5,
+                  2
+                ],
+                "dtype": "float32"
+              },
+              "z_next_pred": {
+                "shape": [
+                  1,
+                  64,
+                  18,
+                  32
+                ],
+                "dtype": "float32"
+              }
+            }
+          },
+          "parityVsPyTorchFp32": {
+            "numEvalSamples": 8,
+            "allOutputsFinite": true,
+            "perTensor": {
+              "act_cont": {
+                "maxAbsDiff": 0.013042,
+                "meanAbsDiff": 0.003031,
+                "cosineSimMean": 0.999768,
+                "cosineSimPooled": 0.9999
+              },
+              "act_conf": {
+                "maxAbsDiff": 0.001022,
+                "meanAbsDiff": 0.000315,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "btn_prob_cal": {
+                "maxAbsDiff": 0.015458,
+                "meanAbsDiff": 0.000254,
+                "cosineSimMean": 0.999927,
+                "cosineSimPooled": 0.999994
+              },
+              "risk_prob_cal": {
+                "maxAbsDiff": 0.010767,
+                "meanAbsDiff": 0.002615,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 0.999971
+              },
+              "stuck_logit": {
+                "maxAbsDiff": 0.049677,
+                "meanAbsDiff": 0.018953,
+                "cosineSimMean": 0.75,
+                "cosineSimPooled": 0.999443
+              },
+              "traj5": {
+                "maxAbsDiff": 0.008528,
+                "meanAbsDiff": 0.002314,
+                "cosineSimMean": 0.999944,
+                "cosineSimPooled": 0.999927
+              },
+              "z_next_pred": {
+                "maxAbsDiff": 0.023356,
+                "meanAbsDiff": 0.001672,
+                "cosineSimMean": 0.999989,
+                "cosineSimPooled": 0.999989
+              },
+              "mem_target_bearing": {
+                "maxAbsDiff": 0.071275,
+                "meanAbsDiff": 0.007549,
+                "cosineSimMean": 0.999637,
+                "cosineSimPooled": 0.999638
+              },
+              "mem_hit_prob": {
+                "maxAbsDiff": 0.0,
+                "meanAbsDiff": 0.0,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 1.0
+              },
+              "stage_done_prob": {
+                "maxAbsDiff": 0.001832,
+                "meanAbsDiff": 0.000501,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 0.999965
+              },
+              "ego_speed": {
+                "maxAbsDiff": 0.004421,
+                "meanAbsDiff": 0.002413,
+                "cosineSimMean": 0.749948,
+                "cosineSimPooled": 0.999886
+              },
+              "flow_1f": {
+                "maxAbsDiff": 0.001262,
+                "meanAbsDiff": 0.000141,
+                "cosineSimMean": 0.998666,
+                "cosineSimPooled": 0.999826
+              },
+              "act_chunk": {
+                "maxAbsDiff": 0.016332,
+                "meanAbsDiff": 0.003465,
+                "cosineSimMean": 0.999865,
+                "cosineSimPooled": 0.999867
+              },
+              "skill_logits": {
+                "maxAbsDiff": 0.043781,
+                "meanAbsDiff": 0.009392,
+                "cosineSimMean": 0.999985,
+                "cosineSimPooled": 0.999983
+              },
+              "flow_yaw_rate": {
+                "maxAbsDiff": 0.002778,
+                "meanAbsDiff": 0.001542,
+                "cosineSimMean": 1.0,
+                "cosineSimPooled": 0.998283
+              }
+            }
+          },
+          "v41Invariants": {
+            "navValidZeroGateMaxDiff": 0.0,
+            "navCounterfactualRightMinusLeftLx": 0.1523,
+            "singleAxisPedalR2L2Max": 0.0
+          },
+          "hostCpuXnnpackBench": {
+            "hostPlatform": "Darwin arm64 (LiteRT XNNPACK CPU, 4 threads)",
+            "warmupIters": 5,
+            "benchIters": 20,
+            "p50Ms": 10.45,
+            "meanMs": 10.62,
+            "minMs": 10.31,
+            "fpsP50": 95.7
+          }
+        }
+      }
+    }
+  }
+}
