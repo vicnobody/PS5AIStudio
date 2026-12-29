@@ -29928,6 +29928,119 @@ test("Pit Stop 262 (v214 Round 1 E272 #2059 — Active-Perception `active_spatia
   assert.ok(stallWalkTicksBeforeBack >= 7 && sawStallBack, `invisible barrier stall MUST wait >=0.75s active push then trip conflict, got walkBefore=${stallWalkTicksBeforeBack} back=${sawStallBack}`);
 });
 
+test("Pit Stop 263 (v214b Round 2 E273 #2066 — `pos:spatial_conflict_detour_turn` Eliminates Chained Backout/Parallax Loops on `c01[1330..1468]` `fs=0.96, bfc=0.25`): (a) hitting a simulated wall (`fs=0.96, bfc=0.25`) whose angular sector stays blocked until camera rotates `>= 55°` away executes `spatial_conflict_backout` -> `spatial_conflict_parallax` -> K6-clean `pos:spatial_conflict_detour_turn` (`ly===0, |rx|===0.42, stage:on_foot, 0 K6`) until open BEV clears -> resumes `pos:spatial_walk_exec` for `>=25` ticks with ONLY `1` conflict (ZERO chained conflicts #2/#3!), (b) `0.75s` post-detour grace suppresses residual edge `fs` re-triggers while hard `waterCliffAhead` & `l5ContactLocked` stay immediate (`0.0s` grace)!", () => {
+  // (a) Coupled-yaw camera wall simulation matching E273 c01[1330..1468] (`fs=0.96, bfc=0.25` in front sector ±55°)
+  const hDet = createHost({ matcher: () => 0.0 });
+  hDet.start("active_spatial_explore", { mode: "on_foot", roundIndex: 4, maxSpots: 1, maxDurationSec: 25.0, spotMoveMaxSec: 7.0 });
+  let wallYawRad = null;
+  let simYawRad = 0.0;
+  let pitchSim = -5.0;
+  let walkBefore = 0, backTicks = 0, parTicks = 0, turnTicks = 0, walkAfter = 0;
+  let backEpisodes = 0, turnEpisodes = 0, prevBaseTag = "";
+  let resDet = null;
+
+  for (let i = 0; i < 260; i++) {
+    // Once walking begins, place a real wall sector spanning ±0.95 rad (~±55°) centered at initial walk heading!
+    let facingWall = false;
+    if (wallYawRad !== null) {
+      let dYaw = simYawRad - wallYawRad;
+      while (dYaw > Math.PI) dYaw -= 2 * Math.PI;
+      while (dYaw < -Math.PI) dYaw += 2 * Math.PI;
+      facingWall = Math.abs(dYaw) < 0.95;
+    }
+    const r = hDet.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 1.5, flowMagMean: 0.008, minimapDiff: 4.0,
+      upperHoodLCR: facingWall ? [0.25, 0.18, 0.25] : [0.75, 0.78, 0.75],
+      corridorDepth9: facingWall
+        ? [0.65, 0.55, 0.30, 0.18, 0.15, 0.20, 0.35, 0.55, 0.65]
+        : [0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80],
+      minimapGeo: { landConf: 0.95, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.80 },
+      bev: {
+        pitchDeg: pitchSim,
+        topDownActive: pitchSim <= -25.0,
+        bestFwdClearM: facingWall ? 0.25 : 6.0,
+        cmdArcBlocked: facingWall,
+        cmdArcClearM: facingWall ? 0.25 : 6.0,
+        frontStaticMax: facingWall ? 0.96 : 0.0,
+        wallPinZeroMotion: false,
+        l5ContactLocked: false,
+        bestArcSteer: facingWall ? -0.85 : 0.0,
+        leftClearM: 5.5,
+        rightClearM: 1.0,
+      },
+    }));
+    if (r.done) { resDet = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `v214b tick ${i} MUST have 0 K6 masks!`);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "strict 0 r2+l2");
+    if (r.action.ry > 0.1) pitchSim = Math.max(-45.0, pitchSim - 8.0);
+    if (r.action.ry < -0.1) pitchSim = Math.min(-5.0, pitchSim + 8.0);
+    // Integrate realistic camera yaw (~1.8 rad/s * rx)
+    simYawRad += (r.action.rx || 0) * 1.8 * 0.10;
+
+    const tg = String(r.action.tag || "");
+    const baseTg = tg.split("|")[0];
+    if (baseTg === "pos:spatial_conflict_backout" && prevBaseTag !== "pos:spatial_conflict_backout") backEpisodes++;
+    if (baseTg === "pos:spatial_conflict_detour_turn" && prevBaseTag !== "pos:spatial_conflict_detour_turn") turnEpisodes++;
+    prevBaseTag = baseTg;
+    if (tg.startsWith("pos:spatial_walk_exec")) {
+      if (wallYawRad === null) wallYawRad = simYawRad;
+      if (turnTicks === 0) walkBefore++;
+      else walkAfter++;
+    }
+    if (tg.startsWith("pos:spatial_conflict_backout")) backTicks++;
+    if (tg.startsWith("pos:spatial_conflict_parallax")) parTicks++;
+    if (tg.startsWith("pos:spatial_conflict_detour_turn")) {
+      assert.equal(r.action.stage, "on_foot", "detour_turn MUST use K6-clean stage:on_foot!");
+      assert.equal(r.action.ly, 0, "detour_turn MUST rotate in place with ly===0!");
+      assert.equal(r.action.lx, 0, "detour_turn MUST rotate cleanly with lx===0!");
+      assert.ok(Math.abs(Math.abs(r.action.rx) - 0.42) < 0.01, `detour_turn MUST command |rx|===0.42, got ${r.action.rx}`);
+      turnTicks++;
+    }
+  }
+  assert.equal(backEpisodes, 1, `detour_turn MUST eliminate chained conflict backout loops (#2/#3), got backEpisodes=${backEpisodes}`);
+  assert.equal(turnEpisodes, 1, `detour_turn MUST execute once to clear wall, got turnEpisodes=${turnEpisodes}`);
+  assert.ok(backTicks >= 4 && parTicks >= 6 && turnTicks >= 4, `must execute backout -> parallax -> detour_turn, got back=${backTicks} par=${parTicks} turn=${turnTicks}`);
+  assert.ok(walkAfter >= 40, `after detour_turn clears wall, MUST walk cleanly for >=40 ticks, got walkAfter=${walkAfter}`);
+  assert.ok(resDet && resDet.ok === true && resDet.stats.memSpots === 1, `must complete spot cleanly, got ${JSON.stringify(resDet && resDet.stats)}`);
+
+  // (b) Post-detour `softConflictGrace` safety invariant: residual edge fs=0.75 suppressed, hard waterCliffAhead & l5Locked stay immediate!
+  const SP = hDet.sandbox.globalThis.__FSM_ACTIVE_SPATIAL_EXPLORE__;
+  const gSafe = SP.createSpatialMemoryGrid();
+  const edgeObs = makeObs({
+    s1: "on_foot", flowMagMean: 0.008, upperHoodLCR: [0.5, 0.5, 0.5],
+    corridorDepth9: [0.6, 0.6, 0.6, 0.25, 0.25, 0.25, 0.6, 0.6, 0.6],
+    minimapGeo: { landConf: 0.95, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+    bev: { pitchDeg: -5.0, bestFwdClearM: 1.0, cmdArcBlocked: true, cmdArcClearM: 1.0, frontStaticMax: 0.75, l5ContactLocked: false, wallPinZeroMotion: false },
+  });
+  assert.equal(SP.fuseObsIntoSpatialGrid(gSafe, edgeObs, { checkConflict: true, softConflictGrace: true, verifyFree: false, allowWallPin: false }).conflict, false, "softConflictGrace MUST suppress residual edge fs during 0.75s post-detour walk-out!");
+  const waterObs = makeObs({
+    s1: "on_foot", flowMagMean: 0.008,
+    minimapGeo: { landConf: 0.95, waterAhead: 0.55, waterLeft: 0.1, waterRight: 0.1 },
+    bev: { pitchDeg: -5.0, bestFwdClearM: 6.0, frontStaticMax: 0.0, l5ContactLocked: false },
+  });
+  assert.equal(SP.fuseObsIntoSpatialGrid(gSafe, waterObs, { checkConflict: true, softConflictGrace: true, verifyFree: false, allowWallPin: false }).conflict, true, "waterCliffAhead MUST ALWAYS trigger immediately even during softConflictGrace!");
+  const l5Obs = makeObs({
+    s1: "on_foot", flowMagMean: 0.002,
+    minimapGeo: { landConf: 0.95, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+    bev: { pitchDeg: -5.0, bestFwdClearM: 0.5, frontStaticMax: 0.90, l5ContactLocked: true },
+  });
+  assert.equal(SP.fuseObsIntoSpatialGrid(gSafe, l5Obs, { checkConflict: true, softConflictGrace: true, verifyFree: false, allowWallPin: false }).conflict, true, "l5ContactLocked MUST ALWAYS trigger immediately even during softConflictGrace!");
+
+  // (c) #2068 Round 3 dismount-noise `ryPolarityProbe` guard: brief rebound (-10° -> -3°, or +0.5° -> +4.5°, or topDownActive=true)
+  //     MUST NOT flip ryBirdseyeSign from +1 -> -1; ONLY sustained rise >= +6.0° AND post pitchDeg >= +2.0° && !topDownActive flips to -1!
+  const polReboundBelow2 = SP.verifyPitchPolarity({ pitchDeg: -10.0, topDownActive: false }, { pitchDeg: -3.0, topDownActive: false }, 0.70);
+  assert.equal(polReboundBelow2.birdseyeSign, 1.0, "dismount rebound -10° -> -3° (after < +2°) MUST stay +1.0!");
+  assert.equal(polReboundBelow2.verified, false);
+  const polSmallNoise = SP.verifyPitchPolarity({ pitchDeg: 0.5, topDownActive: false }, { pitchDeg: 4.5, topDownActive: false }, 0.70);
+  assert.equal(polSmallNoise.birdseyeSign, 1.0, "small noise +0.5° -> +4.5° (dp=+4° < +6°) MUST stay +1.0!");
+  assert.equal(polSmallNoise.verified, false);
+  const polTopDown = SP.verifyPitchPolarity({ pitchDeg: -35.0, topDownActive: true }, { pitchDeg: -26.0, topDownActive: true }, 0.70);
+  assert.equal(polTopDown.birdseyeSign, 1.0, "topDownActive=true rebound MUST stay +1.0!");
+  const polRealInv = SP.verifyPitchPolarity({ pitchDeg: -3.0, topDownActive: false }, { pitchDeg: 4.0, topDownActive: false }, 0.70);
+  assert.equal(polRealInv.verified, true, "genuine inverted camera (-3° -> +4°, dp=+7°>=6°, after=+4°>=2°, !topDown) MUST verify!");
+  assert.equal(polRealInv.birdseyeSign, -1.0);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
