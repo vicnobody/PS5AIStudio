@@ -32348,6 +32348,89 @@ test("FSM v225d (#2290 Pit-Stop #288 — E288 Runaway Reverse Cure, 3-Point Lot 
   }
 });
 
+test("FSM v225e (#2297 Pit-Stop #289 — E289 Phantom Track Yield Freeze, Overpass Shadow Front-Blocked Reverse, Ambient RPM On-Foot Exit & Low-Cov On-Foot Pause Cure): (a) stationary parked SUV emitting phantom vx=-4,vy=+6.85 is filtered & NEVER freezes mpc_traffic_yield >2.5s, (b) front-blocked SUV under overpass shadow (roadFrac=0.08, egoSpeed=0.06, bestRev=4.0m) escalates out of mpc_emergency_brake into gentle reverse <=0.42, (c) ambient idling car (engineRunning=true, egoVis=true) while dead-stopped s1=on_foot exits opt_a_toggle_shield in <=3.5s (false_in_vehicle_on_foot_ambient_rpm) & aborts navigate_menu_atlas with 0 options presses!", () => {
+  // (a) Phantom velocity on parked SUV (`c04` id=224: x=3.1, y=4.1, vx=-4.0, vy=+6.85, ttc=99, isParked=true) -> 0 yield freeze!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    let yieldTicks = 0, fwdTicks = 0;
+    for (let i = 0; i < 40; i++) {
+      const a = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0, roadFrac: 0.35,
+        traffic: { cars: [{ cx: 0.73, cy: 0.57, isParked: true, relVx: 0.005 }] },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+          fwdArcClearM: [6, 7, 7.5, 7.5, 7.5, 7, 6], revArcClearM: [4, 4, 4], bestRevClearM: 4,
+          tracks: [{ id: 224, cls: 0, x: 3.1 + (i % 2) * 0.05, y: 4.1, vx: -4.0, vy: 6.85, ttcSec: 99 }],
+        },
+      }, st, { enableRearPeek: false });
+      if (a.tag === "pos:mpc_traffic_yield") yieldTicks++;
+      if (a.r2 >= 0.12 && a.l2 === 0) fwdTicks++;
+    }
+    assert.equal(yieldTicks, 0, `parked SUV phantom velocity with cC=7.5m, ttc=99 MUST emit 0 mpc_traffic_yield ticks, got ${yieldTicks}`);
+    assert.ok(fwdTicks >= 30, `must drive forward smoothly past parked SUV, got ${fwdTicks}`);
+  }
+
+  // (b) Front-blocked SUV under overpass shadow (`roadFrac=0.08`, optical-flow noise `egoSpeed=0.06 -> vMps=1.68`, `bestRevClearM=4.0m`)
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    let revTicks = 0, maxRevL2 = 0;
+    for (let i = 0; i < 40; i++) {
+      const a = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.06, flowMagMean: 0.004, roadFrac: 0.08,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 1.75,
+          fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 1.75, 1.5, 1.5], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+          frontStaticMax: 0.95, staticCells: 1200,
+        },
+      }, st, { enableRearPeek: false });
+      if (a.tag === "pos:mpc_gentle_reverse" && a.l2 > 0.05) {
+        revTicks++;
+        if (a.l2 > maxRevL2) maxRevL2 = a.l2;
+      }
+    }
+    assert.ok(revTicks >= 15, `front-blocked SUV under overpass shadow (roadFrac=0.08, rev=4m) MUST reverse cleanly (NOT freeze in brake!), got ${revTicks}`);
+    assert.ok(maxRevL2 <= 0.425, `reverse L2 must stay <= 0.42, got ${maxRevL2}`);
+  }
+
+  // (c) Ambient idling car (`engineRunning=true, egoVis=true, cov=0.28, s1=on_foot, sp=0, flw=0.001`) exits opt_a in <=3.5s & blocks Pause Menu!
+  {
+    const h = createHost({ extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+    h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, exitOnStateChange: true, exitOnFootFrames: 150 });
+    let exitRes = null, exitSec = null;
+    for (let i = 0; i < 80; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: true, egoSpeed: 0.0, flowMagMean: 0.001, motion: 0.05,
+        minimapGpsConf: 0.0, vehFrac: 0.39,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.28 },
+        bev: { bev3dVoxelActive: true, cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, frontStaticMax: 0.90, staticCells: 800 },
+      }));
+      if (r.done) { exitRes = r.result; exitSec = Number(((i + 1) * 0.05).toFixed(2)); break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.ok(exitRes && exitRes.reason === "false_in_vehicle_on_foot_ambient_rpm", `ambient idling-car on_foot trap must exit cleanly, got ${JSON.stringify(exitRes)}`);
+    assert.ok(exitSec !== null && exitSec <= 3.5, `must exit within <=3.5s, got ${exitSec}s`);
+
+    h.start("navigate_menu_atlas", { target: "給點顏色噴漆店", requireSeatedOrExplicit: true, allowSeatedCrossModal: true, allowOnFoot: false, maxTotalSec: 4.0 });
+    let optP = 0, mRes = null;
+    for (let i = 0; i < 10; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: true, egoSpeed: 0.0, flowMagMean: 0.001, minimapGpsConf: 0.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.28 },
+      }));
+      if (r.done) { mRes = r.result; break; }
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("options")) optP++;
+    }
+    assert.equal(optP, 0, "dead-stopped on_foot beside idling car (cov=0.28, gps=0) MUST emit 0 options presses!");
+    assert.ok(mRes && mRes.reason === "aborted_on_foot_no_pause", `expected aborted_on_foot_no_pause, got ${JSON.stringify(mRes)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

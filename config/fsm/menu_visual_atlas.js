@@ -967,13 +967,22 @@
       // Re-verify LIVE `ctx.obs` on EVERY `openTry` — NEVER press `options` (`pos:menu_atlas_open_pause`) while
       // `s1 === "on_foot"` once live `egoCarVisible && egoCarCoverage >= 0.25` is gone!
       const s1PreOpen = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+      const liveCovOpen = (ctx.obs && ctx.obs.traffic && Number.isFinite(Number(ctx.obs.traffic.egoCarCoverage)))
+        ? Number(ctx.obs.traffic.egoCarCoverage) : 0;
       const liveEgoVisOpen = Boolean(
         ctx.obs && ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
-        (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.25
+        liveCovOpen >= 0.25
+      );
+      const liveDeadStoppedStandingOnFoot = Boolean(
+        s1PreOpen === "on_foot" &&
+        liveCovOpen < 0.35 &&
+        (Number(ctx.obs && ctx.obs.minimapGpsConf) || 0) < 0.10 &&
+        ctx.obs && Number.isFinite(Number(ctx.obs.egoSpeed)) && Number(ctx.obs.egoSpeed) < 0.015 &&
+        Number.isFinite(Number(ctx.obs.flowMagMean)) && Number(ctx.obs.flowMagMean) < 0.004
       );
       const liveSeatedStillValid = Boolean(
         s1PreOpen === "in_vehicle" ||
-        (c.allowSeatedCrossModal === true && liveEgoVisOpen)
+        (c.allowSeatedCrossModal === true && liveEgoVisOpen && !liveDeadStoppedStandingOnFoot)
       );
       if (c.requireSeatedOrExplicit === true && !c.allowOnFoot && s1PreOpen === "on_foot" && !liveSeatedStillValid) {
         return {

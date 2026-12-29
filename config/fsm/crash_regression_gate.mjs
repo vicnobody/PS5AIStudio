@@ -1712,7 +1712,260 @@ function runFixture18ChainlinkVaultAndOnFootPause() {
 }
 
 // ============================================================================
-// Execute All 18 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287/E288 Gates
+// Gate 19 (FSM v225e): Real E289 c04 Phantom BEV Track Velocity on Parked SUV
+// Zero 26.4s `mpc_traffic_yield` Freeze + Clean Driving + Zero `blk225`!
+// ============================================================================
+function runFixture19PhantomTrackYieldFreeze() {
+  const rows = loadFixtureRows("19_e289_c04_phantom_track_yield_freeze.jsonl.gz");
+  const { sandbox, skills, ctx } = createSandbox();
+  const gen = skills.get("opt_a_toggle_shield")(ctx, {
+    durationSec: 50.0,
+    forceCorridorSF: false,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    exitOnFootFrames: 150,
+  });
+  const stats = {
+    frames: 0,
+    yieldTicks: 0,
+    yieldMaxSec: 0,
+    driveForwardTicks: 0,
+    blk225: 0,
+    blk55: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  function replayC04Slice(sliceRows) {
+    const { sandbox: sb4, skills: sk4, ctx: ctx4 } = createSandbox();
+    const gen4 = sk4.get("opt_a_toggle_shield")(ctx4, {
+      durationSec: 50.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null, curYieldSec = 0;
+    for (let i = 0; i < sliceRows.length; i++) {
+      const r = sliceRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      if ((r.s1State || "in_vehicle") !== "in_vehicle") continue;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+        wallPinZeroMotion: Boolean((bev && bev.wallPinZeroMotion) || r.wallPinZeroMotion),
+      });
+      ctx4.obs = obs;
+      const st = gen4.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb4, ctx4, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      stats.frames++;
+      if (tg === "pos:mpc_traffic_yield") {
+        stats.yieldTicks++;
+        curYieldSec += dt;
+        if (curYieldSec > stats.yieldMaxSec) stats.yieldMaxSec = curYieldSec;
+      } else {
+        curYieldSec = 0;
+      }
+      if (t >= 15.0 && t <= 44.0 && r2 >= 0.12) stats.driveForwardTicks++;
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC < 2.25 && r2 > 0.01) stats.blk225++;
+        if (cC < 5.5 && r2 >= 0.45) stats.blk55++;
+      }
+    }
+  }
+  replayC04Slice(rows);
+  // Also replay t>=48.0s (chain-link pullout & t=53.88 blk225 window!)
+  replayC04Slice(rows.filter((r) => Number(r.tSec) >= 48.0));
+  stats.yieldMaxSec = Number(stats.yieldMaxSec.toFixed(2));
+  return stats;
+}
+
+// ============================================================================
+// Gate 20 (FSM v225e): Real E289 c07 Overpass Shadow (`roadFrac=0.06..0.12`)
+// Front-Blocked `mpc_emergency_brake` Deadlock Cure -> Clean Reverse Escape!
+// ============================================================================
+function runFixture20OverpassShadowReverseEscape() {
+  const rows = loadFixtureRows("20_e289_c07_overpass_shadow_brake_freeze.jsonl.gz");
+  const { sandbox, skills, ctx } = createSandbox();
+  const gen = skills.get("opt_a_toggle_shield")(ctx, {
+    durationSec: 50.0,
+    forceCorridorSF: false,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    exitOnFootFrames: 150,
+  });
+  const stats = {
+    frames: 0,
+    firstRevEscapeSec: null,
+    revEscapeTicks: 0,
+    maxRevL2: 0,
+    max15sRevSec: 0,
+    r3PeekTicks: 0,
+    maxBrakeFreezeSec: 0,
+    blk225: 0,
+    blk55: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  let lastT = null, elapsed = 0, curBrakeSec = 0;
+  const revWin = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const t = Number(r.tSec);
+    const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+    lastT = t;
+    if ((r.s1State || "in_vehicle") !== "in_vehicle") continue;
+    const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+    const obs = Object.assign({}, r, {
+      dt,
+      s1: "in_vehicle",
+      engineRunning: true,
+      motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+      bev,
+      wallPinZeroMotion: Boolean((bev && bev.wallPinZeroMotion) || r.wallPinZeroMotion),
+    });
+    ctx.obs = obs;
+    const st = gen.next();
+    if (st.done) break;
+    const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+    const tg = String(act.tag || "");
+    const r2 = Number(act.r2 || 0);
+    const l2 = Number(act.l2 || 0);
+    stats.frames++;
+    elapsed += dt;
+    if (Array.isArray(act.buttons) && act.buttons.indexOf("r3") >= 0) stats.r3PeekTicks++;
+    if (l2 > 0.05 && (tg.indexOf("mpc_gentle_reverse") >= 0 || tg.indexOf("mpc_garage_rev_escape") >= 0 || tg.indexOf("ego_stuck_rev") >= 0)) {
+      if (stats.firstRevEscapeSec === null) stats.firstRevEscapeSec = Number(elapsed.toFixed(2));
+      stats.revEscapeTicks++;
+      if (l2 > stats.maxRevL2) stats.maxRevL2 = l2;
+      revWin.push({ t: elapsed, dt });
+      curBrakeSec = 0;
+    } else if (tg === "pos:mpc_emergency_brake") {
+      curBrakeSec += dt;
+      if (curBrakeSec > stats.maxBrakeFreezeSec) stats.maxBrakeFreezeSec = curBrakeSec;
+    } else {
+      curBrakeSec = 0;
+    }
+    while (revWin.length > 0 && revWin[0].t < elapsed - 15.0) revWin.shift();
+    let wSum = 0;
+    for (let wi = 0; wi < revWin.length; wi++) wSum += revWin[wi].dt;
+    if (wSum > stats.max15sRevSec) stats.max15sRevSec = wSum;
+    if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+      const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+      if (cC < 2.25 && r2 > 0.01) stats.blk225++;
+      if (cC < 5.5 && r2 >= 0.45) stats.blk55++;
+    }
+  }
+  stats.maxRevL2 = Number(stats.maxRevL2.toFixed(3));
+  stats.max15sRevSec = Number(stats.max15sRevSec.toFixed(2));
+  stats.maxBrakeFreezeSec = Number(stats.maxBrakeFreezeSec.toFixed(2));
+  return stats;
+}
+
+// ============================================================================
+// Gate 21 (FSM v225e): Real E289 c08 + c09 Ambient Idling-Car (`aud_rpm=0.40`)
+// On-Foot `bev_cbf_r2_cut` Exit <= 4.0s + Zero `on_foot` Pause Open (`c08 t=14.42`)!
+// ============================================================================
+function runFixture21AmbientRpmOnFootExit() {
+  const rows = loadFixtureRows("21_e289_c08_c09_ambient_rpm_onfoot_cbf_trap.jsonl.gz");
+  const c08Rows = rows.filter((r) => r.src === "c08");
+  const c09Rows = rows.filter((r) => r.src === "c09");
+  const stats = {
+    c08Exited: false,
+    c08ExitSec: null,
+    c08Reason: "",
+    c09Exited: false,
+    c09ExitSec: null,
+    c09Reason: "",
+    c08PauseOptionsTicks: 0,
+    c08PauseAbortReason: "",
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function testAmbientExit(subRows, key) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 20.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: false,
+      exitOnStateChange: true,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null, elapsed = 0;
+    for (let i = 0; i < subRows.length; i++) {
+      const r = subRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "on_foot",
+        engineRunning: true, // ambient idling car `aud_rpm=0.40..0.71`!
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        stats[key + "Exited"] = true;
+        stats[key + "ExitSec"] = Number(elapsed.toFixed(2));
+        stats[key + "Reason"] = String((st.value && st.value.reason) || "");
+        break;
+      }
+      checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      elapsed += dt;
+    }
+  }
+  // Start c08 from t>=2.3s (once Jason finished stepping out and stands dead-stopped on_foot beside idling SUV!)
+  testAmbientExit(c08Rows.filter((r) => Number(r.tSec) >= 2.3), "c08");
+  testAmbientExit(c09Rows, "c09");
+
+  // Part 21C: Real c08 t=14.42s `s1=on_foot, egoVis=true, cov=0.28, sp=0, flw=0.001, gps=0` -> ZERO `options` Pause open!
+  const pauseSlice = c08Rows.filter((r) => Number(r.tSec) >= 14.2 && Number(r.tSec) <= 15.2);
+  const { sandbox: sbP, skills: skP, ctx: ctxP } = createSandbox();
+  sbP.__FSM_VEHICLE_EVER_MOVED__ = true; // stale flag from c07!
+  const genP = skP.get("navigate_menu_atlas")(ctxP, {
+    target: "給點顏色噴漆店",
+    action: "expand",
+    requireSeatedOrExplicit: true,
+    allowSeatedCrossModal: true,
+    allowOnFoot: false,
+    maxTotalSec: 4.0,
+  });
+  for (let i = 0; i < pauseSlice.length; i++) {
+    const r = pauseSlice[i];
+    const obsP = Object.assign({}, r, { dt: 0.05, s1: r.s1State || "on_foot", engineRunning: true });
+    ctxP.obs = obsP;
+    const st = genP.next();
+    if (st.done) {
+      stats.c08PauseAbortReason = String((st.value && st.value.reason) || "");
+      break;
+    }
+    const actP = checkActionInvariants(sbP, ctxP, obsP, st.value, stats);
+    if (String(actP.tag || "").indexOf("open_pause") >= 0 || (Array.isArray(actP.buttons) && actP.buttons.indexOf("options") >= 0)) {
+      stats.c08PauseOptionsTicks++;
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Execute All 21 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E289 Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -2041,6 +2294,57 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 19: FSM v225e Real E289 c04 Phantom BEV Track Velocity on Parked SUV (`0` 26s `mpc_traffic_yield` Freeze!)
+{
+  const m = runFixture19PhantomTrackYieldFreeze();
+  evaluateGate("19", "E289 c04 phantom track parked SUV (0 yield freeze)", m, [
+    ["frames >= 600", m.frames >= 600, `got ${m.frames}`],
+    ["yieldMaxSec <= 2.6", m.yieldMaxSec <= 2.6, `got ${m.yieldMaxSec}s`],
+    ["driveForwardTicks >= 100", m.driveForwardTicks >= 100, `got ${m.driveForwardTicks}`],
+    ["blk<2.25&r2>0.01 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["blk<5.5&r2>=0.45 == 0", m.blk55 === 0, `got ${m.blk55}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 20: FSM v225e Real E289 c07 Overpass Shadow (`roadFrac=0.06..0.12`) Front-Blocked Reverse Escape
+{
+  const m = runFixture20OverpassShadowReverseEscape();
+  evaluateGate("20", "E289 c07 overpass shadow front-blk rev escape", m, [
+    ["frames >= 600", m.frames >= 600, `got ${m.frames}`],
+    ["firstRevEscapeSec <= 4.0", m.firstRevEscapeSec !== null && m.firstRevEscapeSec <= 4.0, `got ${m.firstRevEscapeSec}s`],
+    ["revEscapeTicks >= 150", m.revEscapeTicks >= 150, `got ${m.revEscapeTicks}`],
+    ["max15sRevSec <= 4.8", m.max15sRevSec <= 4.8, `got ${m.max15sRevSec}s`],
+    ["maxRevL2 <= 0.44", m.maxRevL2 <= 0.44, `got ${m.maxRevL2}`],
+    ["maxBrakeFreezeSec <= 4.0", m.maxBrakeFreezeSec <= 4.0, `got ${m.maxBrakeFreezeSec}s`],
+    ["blk<2.25&r2>0.01 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["blk<5.5&r2>=0.45 == 0", m.blk55 === 0, `got ${m.blk55}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 21: FSM v225e Real E289 c08/c09 Ambient Idling-Car (`aud_rpm=0.40`) On-Foot Exit <= 4.0s + Zero Pause Open
+{
+  const m = runFixture21AmbientRpmOnFootExit();
+  evaluateGate("21", "E289 c08/c09 ambient RPM on_foot exit + 0 pause", m, [
+    ["c08Exited == true", m.c08Exited === true, `got ${m.c08Exited}`],
+    ["c08ExitSec <= 4.0", m.c08ExitSec !== null && m.c08ExitSec <= 4.0, `got ${m.c08ExitSec}s`],
+    ["c08Reason == false_in_vehicle_on_foot_ambient_rpm", m.c08Reason === "false_in_vehicle_on_foot_ambient_rpm", `got ${m.c08Reason}`],
+    ["c09Exited == true", m.c09Exited === true, `got ${m.c09Exited}`],
+    ["c09ExitSec <= 4.0", m.c09ExitSec !== null && m.c09ExitSec <= 4.0, `got ${m.c09ExitSec}s`],
+    ["c09Reason == false_in_vehicle_on_foot_ambient_rpm", m.c09Reason === "false_in_vehicle_on_foot_ambient_rpm", `got ${m.c09Reason}`],
+    ["c08PauseOptionsTicks == 0", m.c08PauseOptionsTicks === 0, `got ${m.c08PauseOptionsTicks}`],
+    ["c08PauseAbortReason == aborted_on_foot_no_pause", m.c08PauseAbortReason === "aborted_on_foot_no_pause", `got ${m.c08PauseAbortReason}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -2082,6 +2386,12 @@ for (const r of results) {
     detail = `f=${m.frames} blk225=${m.blk225} blk55=${m.blk55} mpcBrkGas=${m.mpcBrakeGasLeaks} r3Stop[pk=${m.r3CloseRearPeekTicks},l2=${m.r3CloseRevL2AfterPeek}] revArcL2=${m.revArcCloseL2Ticks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "18") {
     detail = `c01=${m.c01VaultAllowed}/${m.c01Checked} c02=${m.c02VaultAllowed}/${m.c02Checked} lkVault=${m.lockVaultTicks} pauseOpt=${m.onFootPauseOptionsTicks}(${m.pauseAbortReason}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "19") {
+    detail = `f=${m.frames} yieldMax=${m.yieldMaxSec}s(ticks=${m.yieldTicks}) fwd=${m.driveForwardTicks} blk225=${m.blk225} blk55=${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "20") {
+    detail = `f=${m.frames} 1stRev=${m.firstRevEscapeSec}s revEsc=${m.revEscapeTicks}(15s=${m.max15sRevSec}s,maxL2=${m.maxRevL2},r3=${m.r3PeekTicks}) maxBrkFreeze=${m.maxBrakeFreezeSec}s blk225=${m.blk225} blk55=${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "21") {
+    detail = `c08=${m.c08ExitSec}s(${m.c08Reason}) c09=${m.c09ExitSec}s(${m.c09Reason}) pauseOpt=${m.c08PauseOptionsTicks}(${m.c08PauseAbortReason}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

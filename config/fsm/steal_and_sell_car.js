@@ -1271,10 +1271,19 @@
       );
       if (wpPitchNadir) return false;
       if (wpEgoVis && wpCov >= 0.35 && (curO.vehFrac === undefined || Number(curO.vehFrac) >= 0.08)) return true;
-      // v186 (#1575 E216 c12 Giant White Coach Bus) + FSM v224 (#2169 E286 c08):
-      // Require genuine visual car proof (`cov >= 0.20` or `egoCarVisible` when cov omitted) — NEVER bypass on raw `minimapDiff >= 2.5`
-      // while `s1 === "on_foot"` with `egoCarVisible === false && cov === 0` (prevents opening Photo Mode while getting beaten on foot)!
+      // v186 (#1575 E216 c12 Giant White Coach Bus) + FSM v224/v225e (#2169/#2297 E289 c08 t=14.42s):
+      // Require genuine visual car proof (`cov >= 0.20`), AND NEVER open Pause Map while dead-stopped `on_foot`
+      // next to an idling car (`cov < 0.35 && gps < 0.10 && egoSpeed < 0.015 && flowMagMean < 0.004 && mmDiff < 1.2`)!
       const hasWpCov = Boolean(curO.traffic && curO.traffic.egoCarCoverage !== undefined && curO.traffic.egoCarCoverage !== null && Number.isFinite(Number(curO.traffic.egoCarCoverage)));
+      const wpDeadStoppedNearIdlingCar = Boolean(
+        curO.s1 === "on_foot" &&
+        wpCov < 0.35 &&
+        (Number(curO.minimapGpsConf) || 0) < 0.10 &&
+        Number.isFinite(Number(curO.egoSpeed)) && Number(curO.egoSpeed) < 0.015 &&
+        Number.isFinite(Number(curO.flowMagMean)) && Number(curO.flowMagMean) < 0.004 &&
+        (!Number.isFinite(Number(curO.minimapDiff)) || Number(curO.minimapDiff) < 1.2)
+      );
+      if (wpDeadStoppedNearIdlingCar) return false;
       return Boolean(
         globalThis.__FSM_VEHICLE_EVER_MOVED__ === true &&
         (hasWpCov ? wpCov >= 0.20 : wpEgoVis)
@@ -7160,7 +7169,8 @@
             (driveRes.reason === "state_changed:on_foot" ||
               driveRes.reason === "state_changed:in_combat" ||
               driveRes.reason === "survival_recovery:swim_to_shore" ||
-              driveRes.reason === "false_in_vehicle_on_foot")
+              driveRes.reason === "false_in_vehicle_on_foot" ||
+              driveRes.reason === "false_in_vehicle_on_foot_ambient_rpm")
           ) {
             // #435 Fix a + Pit Stop 120 (#978): ALWAYS clear vehicle latch & flags cleanly on exit to on_foot / in_combat!
             causalVehicleLatched = false;
@@ -7192,7 +7202,7 @@
             noGpsReversesInVeh = 0;
             waypointAttemptsInVeh = 0;
             atlasFailedInVeh = false;
-            if (driveRes.reason === "false_in_vehicle_on_foot" && !globalShadow) {
+            if ((driveRes.reason === "false_in_vehicle_on_foot" || driveRes.reason === "false_in_vehicle_on_foot_ambient_rpm") && !globalShadow) {
               // #435 Fix b: walk decisively off the shiny glass bridge / patio toward the street (K6-clean on_foot!)
               const hoodOff = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                 ? ctx.obs.upperHoodLCR

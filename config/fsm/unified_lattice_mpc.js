@@ -277,11 +277,14 @@
       prevLx: 0, prevR2: 0, prevL2: 0, prevKappaNorm: 0,
       reverseModeSec: 0, rearPeekSec: 0, rearPeekDone: false, stuckFwdSec: 0,
       indoorGarageSec: 0, indoorClearSec: 0, indoorGarageActive: false,
-      // FSM v225d (#2290): Runaway reverse cap (<=2.5s burst, <=4.5s/15s window),
-      // R3 rear-peek measured clearance (<2.0m stop), and 3-point turn Phase B commitment!
-      revCumSec: 0, cleanFwdSec: 0,
+      // FSM v225d (#2290) + v225e (#2297): Runaway reverse cap (<=2.5s burst, <=4.5s/15s window),
+      // R3 rear-peek measured clearance (<2.0m stop), 3-point turn Phase B commitment,
+      // phantom-velocity static track filter, yield hold cap, and overpass-shadow emergency-brake escalation!
+      revCumSec: 0, revWinEvents: [], revWinClockSec: 0, cleanFwdSec: 0,
       fwdCommitSec: 0, fwdCommitSteer: 0, lastOpenFlankSign: 0,
-      rearPeekPreFwdM: 99.0, rearPeekMinClearM: 99.0, rearPeekMeasuredClearM: null,
+      rearPeekPreFwdM: 99.0, rearPeekMinClearM: 99.0, rearPeekMeasuredClearM: null, rearPeekMeasuredAgeSec: 0,
+      trackPosHist: {}, yieldHoldSec: 0, yieldBypassSec: 0,
+      emergencyBrakeHoldSec: 0, startedRevOnAsphalt: false,
     };
   }
   function resetMpcState(st) {
@@ -289,9 +292,83 @@
     st.prevLx = 0; st.prevR2 = 0; st.prevL2 = 0; st.prevKappaNorm = 0;
     st.reverseModeSec = 0; st.rearPeekSec = 0; st.rearPeekDone = false; st.stuckFwdSec = 0;
     st.indoorGarageSec = 0; st.indoorClearSec = 0; st.indoorGarageActive = false;
-    st.revCumSec = 0; st.cleanFwdSec = 0;
+    st.revCumSec = 0; st.revWinEvents = []; st.revWinClockSec = 0; st.cleanFwdSec = 0;
     st.fwdCommitSec = 0; st.fwdCommitSteer = 0; st.lastOpenFlankSign = 0;
-    st.rearPeekPreFwdM = 99.0; st.rearPeekMinClearM = 99.0; st.rearPeekMeasuredClearM = null;
+    st.rearPeekPreFwdM = 99.0; st.rearPeekMinClearM = 99.0; st.rearPeekMeasuredClearM = null; st.rearPeekMeasuredAgeSec = 0;
+    st.trackPosHist = {}; st.yieldHoldSec = 0; st.yieldBypassSec = 0;
+    st.emergencyBrakeHoldSec = 0; st.startedRevOnAsphalt = false;
+  }
+
+  /**
+   * FSM v225e (#2297 P0 #1 — E289 c04 phantom BEV track velocity cure):
+   * Filter stationary parked vehicles whose BEV tracker emits phantom velocity (`vx=-4, vy=+6.85` while `(x,y)`
+   * barely moves `< 0.65m` over `>= 0.80s` OR `traffic.cars` confirms `isParked: true` with `|relVx| < 0.08` & `ttc >= 15`).
+   */
+  function filterPhantomStaticTracks(rawTracks, obs, st, dt, vAbs) {
+    if (!Array.isArray(rawTracks) || rawTracks.length === 0) return [];
+    if (!st.trackPosHist || typeof st.trackPosHist !== "object") st.trackPosHist = {};
+    const hist = st.trackPosHist;
+    const cars = (obs && obs.traffic && Array.isArray(obs.traffic.cars)) ? obs.traffic.cars : [];
+    const seenIds = {};
+    const out = [];
+    for (let i = 0; i < rawTracks.length; i++) {
+      const tr = rawTracks[i];
+      if (!tr || typeof tr !== "object") continue;
+      const lat = readFinite(tr.lat !== undefined ? tr.lat : tr.x, NaN);
+      const fwd = readFinite(tr.fwd !== undefined ? tr.fwd : tr.y, NaN);
+      if (!Number.isFinite(lat) || !Number.isFinite(fwd)) continue;
+      const vLat = readFinite(tr.vLat !== undefined ? tr.vLat : tr.vx, 0.0);
+      const vFwd = readFinite(tr.vFwd !== undefined ? tr.vFwd : tr.vy, 0.0);
+      const trSpeed = Math.hypot(vLat, vFwd);
+      const trTtc = readFinite(tr.ttcSec, 99.0);
+      let isPhantomStatic = false;
+
+      if (tr.id !== undefined && tr.id !== null) {
+        const key = String(tr.id);
+        seenIds[key] = true;
+        let rec = hist[key];
+        if (!rec) {
+          rec = { ax: lat, ay: fwd, staticSec: 0 };
+          hist[key] = rec;
+        }
+        const dispM = Math.hypot(lat - rec.ax, fwd - rec.ay);
+        if (dispM < 0.65 && trSpeed >= 1.8) {
+          rec.staticSec += dt;
+          if (rec.staticSec >= 0.80) isPhantomStatic = true;
+        } else {
+          rec.ax = lat;
+          rec.ay = fwd;
+          rec.staticSec = 0;
+        }
+      }
+
+      if (!isPhantomStatic && trSpeed >= 1.2 && trTtc >= 15.0 && vAbs < 0.60 && cars.length > 0) {
+        for (let ci = 0; ci < cars.length; ci++) {
+          const car = cars[ci];
+          if (!car || car.isParked !== true) continue;
+          const relVx = Math.abs(readFinite(car.relVx, 0.0));
+          const cx = readFinite(car.cx, 0.5);
+          const sameSide = (lat > 0.3 && cx >= 0.52) || (lat < -0.3 && cx <= 0.48) || Math.abs(lat) <= 1.5;
+          if (relVx < 0.08 && sameSide) {
+            isPhantomStatic = true;
+            break;
+          }
+        }
+      }
+
+      if (isPhantomStatic) {
+        out.push(Object.assign({}, tr, { vx: 0, vy: 0, vLat: 0, vFwd: 0, phantomStaticFiltered: true }));
+      } else {
+        out.push(tr);
+      }
+    }
+    const keys = Object.keys(hist);
+    if (keys.length > 24) {
+      for (let ki = 0; ki < keys.length; ki++) {
+        if (!seenIds[keys[ki]]) delete hist[keys[ki]];
+      }
+    }
+    return out;
   }
 
   /**
@@ -426,12 +503,13 @@
     const dt = clamp(readFinite(o.dt, 0.05), 0.005, 0.25);
     const bev = (o.bev && typeof o.bev === "object") ? o.bev : ((o.bev25cm && typeof o.bev25cm === "object") ? o.bev25cm : {});
     const grid = extractGrid(bev);
-    const tracks = Array.isArray(bev.tracks) ? bev.tracks : (Array.isArray(o.tracks) ? o.tracks : []);
+    const rawTracks = Array.isArray(bev.tracks) ? bev.tracks : (Array.isArray(o.tracks) ? o.tracks : []);
     const hasBevMps = bev.egoSpeed !== undefined && bev.egoSpeed !== null && Number.isFinite(Number(bev.egoSpeed)) && Number(bev.egoSpeed) > 0.05;
     const vMps = (o.speedMps !== undefined && o.speedMps !== null && Number.isFinite(Number(o.speedMps)))
       ? Number(o.speedMps)
       : (hasBevMps ? Number(bev.egoSpeed) : (Math.max(0.0, readFinite(o.egoSpeed, 0.0)) * 28.0));
     const vAbs = Math.abs(vMps);
+    const tracks = filterPhantomStaticTracks(rawTracks, o, st, dt, vAbs);
     const route = o.route && typeof o.route === "object" ? o.route : null;
     const targetSteer = clamp(
       o.targetSteer !== undefined ? readFinite(o.targetSteer, 0)
@@ -449,24 +527,45 @@
       : (rawMmTurn > 1.0 ? rawMmTurn : (rawMmTurn * 90.0));
 
     // Proactive intersection cross-traffic yield BEFORE entering the crossing lane
+    // FSM v225e (#2297 P0 #1): NEVER freeze stationary (`egoSpeed < 0.02`) on a `ttc >= 15` parked-car track when
+    // `!cmdArcBlocked && cmdArcClearM >= 5.0`, and cap stationary yield hold on `cC >= 5.0m` to `<= 2.5s`!
+    if (!Number.isFinite(Number(st.yieldHoldSec))) st.yieldHoldSec = 0;
+    if (!Number.isFinite(Number(st.yieldBypassSec))) st.yieldBypassSec = 0;
+    if (st.yieldBypassSec > 0) st.yieldBypassSec = Math.max(0.0, st.yieldBypassSec - dt);
+    const bevCmdClearYield = readFinite(bev.cmdArcClearM, 0.0);
+    const bevClearOpenForYield = Boolean(bev && bev.cmdArcBlocked !== true && bevCmdClearYield >= 5.0);
     let dynCrossYield = false;
-    for (let ti = 0; ti < tracks.length; ti++) {
-      const tr = tracks[ti];
-      if (!tr) continue;
-      const lat = readFinite(tr.lat !== undefined ? tr.lat : tr.x, 99);
-      const fwd = readFinite(tr.fwd !== undefined ? tr.fwd : tr.y, 99);
-      const vLat = readFinite(tr.vLat !== undefined ? tr.vLat : tr.vx, 0);
-      const vFwd = readFinite(tr.vFwd !== undefined ? tr.vFwd : tr.vy, 0);
-      if (fwd > 1.5 && fwd < 18.0 && Math.abs(vLat) >= 2.0) {
-        if ((lat * vLat < 0 && Math.abs(lat) <= 15.0) || Math.abs(lat) <= 4.6) {
-          const tCross = Math.abs(lat) <= 4.6 ? 0.0 : (Math.abs(lat) - 3.5) / Math.abs(vLat);
-          const tClear = (Math.abs(lat) + 4.8) / Math.abs(vLat);
-          const tEgo = Math.max(0.0, fwd - 3.2) / Math.max(vMps, 2.5);
-          if (tCross <= tEgo + 1.4 && tEgo <= tClear + 0.6 && fwd <= Math.max(8.0, vMps * 1.9 + 3.5)) { dynCrossYield = true; break; }
+    if (st.yieldBypassSec <= 0) {
+      for (let ti = 0; ti < tracks.length; ti++) {
+        const tr = tracks[ti];
+        if (!tr || tr.phantomStaticFiltered) continue;
+        const lat = readFinite(tr.lat !== undefined ? tr.lat : tr.x, 99);
+        const fwd = readFinite(tr.fwd !== undefined ? tr.fwd : tr.y, 99);
+        const vLat = readFinite(tr.vLat !== undefined ? tr.vLat : tr.vx, 0);
+        const vFwd = readFinite(tr.vFwd !== undefined ? tr.vFwd : tr.vy, 0);
+        const trTtcY = readFinite(tr.ttcSec, 99.0);
+        if (vAbs < 0.56 && trTtcY >= 15.0 && bevClearOpenForYield) continue;
+        if (fwd > 1.5 && fwd < 18.0 && Math.abs(vLat) >= 2.0) {
+          if ((lat * vLat < 0 && Math.abs(lat) <= 15.0) || Math.abs(lat) <= 4.6) {
+            const tCross = Math.abs(lat) <= 4.6 ? 0.0 : (Math.abs(lat) - 3.5) / Math.abs(vLat);
+            const tClear = (Math.abs(lat) + 4.8) / Math.abs(vLat);
+            const tEgo = Math.max(0.0, fwd - 3.2) / Math.max(vMps, 2.5);
+            if (tCross <= tEgo + 1.4 && tEgo <= tClear + 0.6 && fwd <= Math.max(8.0, vMps * 1.9 + 3.5)) { dynCrossYield = true; break; }
+          }
+        } else if (fwd > 1.5 && fwd < 15.0 && Math.abs(lat) < 2.8 && vFwd < -1.0) {
+          if ((fwd - 3.2) / Math.max(1.0, vMps - vFwd) < 1.8) { dynCrossYield = true; break; }
         }
-      } else if (fwd > 1.5 && fwd < 15.0 && Math.abs(lat) < 2.8 && vFwd < -1.0) {
-        if ((fwd - 3.2) / Math.max(1.0, vMps - vFwd) < 1.8) { dynCrossYield = true; break; }
       }
+    }
+    if (dynCrossYield && vAbs < 0.56 && bevCmdClearYield >= 5.0) {
+      st.yieldHoldSec += dt;
+      if ((st.yieldHoldSec + 1e-6) >= 2.5) {
+        dynCrossYield = false;
+        st.yieldHoldSec = 0;
+        st.yieldBypassSec = 3.0;
+      }
+    } else if (!dynCrossYield || vAbs >= 0.80) {
+      st.yieldHoldSec = 0;
     }
 
     const indoorGarage = Boolean(
@@ -512,12 +611,31 @@
 
     const blkFwdThr = indoorGarage ? 2.85 : 2.50;
     const allFwdBlocked = bestFwd.clearDist < blkFwdThr && !dynCrossYield;
-    if ((allFwdBlocked || (wpNow && bestFwd.clearDist < 3.8 && !dynCrossYield)) && vMps < 0.75) st.stuckFwdSec += dt;
+    if (!Number.isFinite(Number(st.emergencyBrakeHoldSec))) st.emergencyBrakeHoldSec = 0;
+    if (typeof st.startedRevOnAsphalt !== "boolean") st.startedRevOnAsphalt = false;
+    const hasFlowFieldMpc = o.flowMagMean !== undefined && o.flowMagMean !== null && Number.isFinite(Number(o.flowMagMean));
+    const flowMagMpc = hasFlowFieldMpc ? Number(o.flowMagMean) : 0.0;
+    // FSM v225e (#2297 P0 #2 — E289 c07 overpass-shadow freeze cure):
+    // Stationary SUV optical-flow noise (`egoSpeed = 0.04..0.10 -> vMps = 1.1..2.8`) MUST NOT freeze in
+    // `mpc_emergency_brake` for 46s while rear is open (`bestRevClearM >= 2.5m`)!
+    if (allFwdBlocked && vMps <= 3.5) {
+      st.emergencyBrakeHoldSec += dt;
+    } else if (!allFwdBlocked && bestFwd.clearDist >= 3.5) {
+      st.emergencyBrakeHoldSec = 0.0;
+    }
+    const effectivelyStoppedForRev = Boolean(
+      vMps <= 0.65 ||
+      (hasFlowFieldMpc && flowMagMpc < 0.005) ||
+      (hasFlowFieldMpc && flowMagMpc < 0.015 && vMps <= 3.2) ||
+      (allFwdBlocked && (st.emergencyBrakeHoldSec + 1e-6) >= 0.65 && vMps <= 4.0)
+    );
+    if ((allFwdBlocked || (wpNow && bestFwd.clearDist < 3.8 && !dynCrossYield)) && (vMps < 0.75 || effectivelyStoppedForRev)) st.stuckFwdSec += dt;
     else if (bestFwd.clearDist >= 4.2) st.stuckFwdSec = 0.0;
 
-    // FSM v225d (#2290 P0/P1): Runaway-reverse rolling 15s budget (<=2.5s burst, <=4.5s cumulative),
-    // off-asphalt veto (`roadFrac < 0.14`), measured R3/revArcClearM `<2.0m` rear stop, and
-    // true full-lock 3-point turn exit (Phase A opposite-lock swing -> Phase B >=2.5s forward pullout)!
+    // FSM v225d (#2290) + v225e (#2297): True 15.0s sliding-window reverse budget (<=2.5s burst, <=4.5s/15s),
+    // front-blocked-safe off-asphalt veto, measured R3/revArcClearM `<2.0m` rear stop, and 3-point turn exit!
+    if (!Array.isArray(st.revWinEvents)) st.revWinEvents = [];
+    if (!Number.isFinite(Number(st.revWinClockSec))) st.revWinClockSec = 0;
     if (!Number.isFinite(Number(st.revCumSec))) st.revCumSec = 0;
     if (!Number.isFinite(Number(st.cleanFwdSec))) st.cleanFwdSec = 0;
     if (!Number.isFinite(Number(st.fwdCommitSec))) st.fwdCommitSec = 0;
@@ -525,17 +643,33 @@
     if (!Number.isFinite(Number(st.rearPeekMinClearM))) st.rearPeekMinClearM = 99.0;
     if (st.rearPeekMeasuredClearM === undefined) st.rearPeekMeasuredClearM = null;
 
-    if (st.reverseModeSec <= 0) {
-      st.revCumSec = Math.max(0.0, st.revCumSec - dt * (4.5 / 15.0));
+    st.revWinClockSec += dt;
+    const revCutoffMpc = st.revWinClockSec - 15.0;
+    while (st.revWinEvents.length > 0 && st.revWinEvents[0].t < revCutoffMpc) {
+      st.revWinEvents.shift();
     }
-    const flowMagMpc = readFinite(obs.flowMagMean, 0.0);
-    const activeFwdProgressNow = Boolean(vMps >= 0.60 || (flowMagMpc >= 0.008 && !allFwdBlocked));
-    if (vMps >= 1.50 && !allFwdBlocked) {
+    let revWinSumMpc = 0.0;
+    for (let rwi = 0; rwi < st.revWinEvents.length; rwi++) revWinSumMpc += st.revWinEvents[rwi].dt;
+    st.revCumSec = revWinSumMpc;
+
+    if (st.reverseModeSec <= 0) {
+      st.startedRevOnAsphalt = false;
+    }
+    const activeFwdProgressNow = Boolean(
+      (!allFwdBlocked && vMps >= 0.60 && (!hasFlowFieldMpc || flowMagMpc >= 0.008)) ||
+      (hasFlowFieldMpc && flowMagMpc >= 0.008 && !allFwdBlocked)
+    );
+    if (vMps >= 3.50 && !allFwdBlocked && (!hasFlowFieldMpc || flowMagMpc >= 0.015)) {
       st.cleanFwdSec += dt;
-      if (st.cleanFwdSec >= 2.0) st.revCumSec = 0.0;
+      if (st.cleanFwdSec >= 3.0) {
+        st.revWinEvents = [];
+        st.revCumSec = 0.0;
+      }
     } else {
       st.cleanFwdSec = 0.0;
     }
+    const extRevWinSecMpc = Number.isFinite(Number(o.extRevWinSec)) ? Number(o.extRevWinSec) : 0.0;
+    const effRevWinCumSec = Math.max(st.revCumSec, extRevWinSecMpc);
 
     const bevCmdClearMpc = readFinite(bev.cmdArcClearM, bestFwd.clearDist);
     const bevBestFwdMpc = Math.max(bestFwd.clearDist, readFinite(bev.bestFwdClearM, bestFwd.clearDist));
@@ -568,25 +702,44 @@
         if (Number.isFinite(rv) && rv < summaryRevMinM) summaryRevMinM = rv;
       }
     }
+    if (st.rearPeekMeasuredClearM !== null && Number.isFinite(Number(st.rearPeekMeasuredClearM))) {
+      st.rearPeekMeasuredAgeSec = (Number(st.rearPeekMeasuredAgeSec) || 0) + dt;
+      if (st.reverseModeSec <= 0 && st.rearPeekMeasuredAgeSec >= 1.5) {
+        st.rearPeekMeasuredClearM = null;
+        st.rearPeekMeasuredAgeSec = 0;
+        st.rearPeekDone = false;
+        st.rearPeekSec = 0;
+      }
+    } else {
+      st.rearPeekMeasuredAgeSec = 0;
+    }
     let effRevClearM = Math.min(bestRev.clearDist, summaryRevMinM);
     if (st.rearPeekMeasuredClearM !== null && Number.isFinite(Number(st.rearPeekMeasuredClearM))) {
       effRevClearM = Math.min(effRevClearM, Number(st.rearPeekMeasuredClearM));
     }
 
-    // Off-asphalt reverse veto (`c08` grass embankment cure): NEVER keep reversing off asphalt (`roadFrac < 0.14`) outdoors!
-    const hasRoadFracMpc = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
-    const roadFracMpc = hasRoadFracMpc ? Number(obs.roadFrac) : 0.35;
+    // FSM v225e (#2297 P0 #2 — E289 c07 overpass shadow cure):
+    // NEVER veto reverse on `roadFrac < 0.14` when front-blocked (`cmdArcBlocked && bfc < 2.5m`) with open rear (`>= 2.5m`)!
+    // Only veto off-asphalt reverse when forward is ALREADY open (`!cmdArcBlocked && bfc >= 4.0m`) OR when car started
+    // reversing on asphalt and actively backed off onto grass (`startedRevOnAsphalt && !frontHardBlockedWithRearOpen`)!
+    const hasRoadFracMpc = o.roadFrac !== undefined && o.roadFrac !== null && Number.isFinite(Number(o.roadFrac));
+    const roadFracMpc = hasRoadFracMpc ? Number(o.roadFrac) : 0.35;
+    const frontHardBlockedWithRearOpen = Boolean(
+      bev && bev.cmdArcBlocked === true &&
+      readFinite(bev.bestFwdClearM, bestFwd.clearDist) < 2.5 &&
+      effRevClearM >= 2.5
+    );
     const offAsphaltRevVeto = Boolean(
       !indoorGarage &&
+      !frontHardBlockedWithRearOpen &&
       hasRoadFracMpc &&
       roadFracMpc < 0.14 && (
-        bev.cmdArcBlocked !== true ||
+        (bev.cmdArcBlocked !== true && bevBestFwdMpc >= 4.0) ||
         bevCmdClearMpc >= 4.0 ||
-        bevBestFwdMpc >= 4.0 ||
-        st.revCumSec >= 1.8
+        st.startedRevOnAsphalt === true
       )
     );
-    const revBudgetAvailable = Boolean(st.revCumSec < 4.5 && !offAsphaltRevVeto);
+    const revBudgetAvailable = Boolean((effRevWinCumSec + 1e-6) < 4.35 && !offAsphaltRevVeto);
     const narrowDeadEndJTurn = Boolean(grid && openFlankSign === 0 && !offAsphaltRevVeto && !hasRoadFracMpc && bestGoalAlignedClear < 6.5 && Math.abs(targetSteer) >= 0.65 && effRevClearM >= 3.0);
     const maxSingleRevBurstSec = indoorGarage ? 4.2 : (narrowDeadEndJTurn ? 4.2 : 2.5);
     const minRevClearStopM = indoorGarage ? 1.85 : 2.0;
@@ -615,10 +768,10 @@
     const wantReverse = Boolean(
       !dynCrossYield &&
       !suppressRevForFwdCommit &&
-      (indoorGarage || revBudgetAvailable) && (
+      revBudgetAvailable && (
         (st.reverseModeSec > 0 && !revExitOpen && st.reverseModeSec < maxSingleRevBurstSec && effRevClearM >= minRevClearStopM) ||
-        (allFwdBlocked && vMps <= 0.65 && revRearClearOk) ||
-        (st.stuckFwdSec >= (indoorGarage ? 0.25 : 0.35) && vMps <= 0.65 && effRevClearM >= minRevClearStopM && (indoorGarage || !activeFwdProgressNow))
+        (allFwdBlocked && effectivelyStoppedForRev && revRearClearOk) ||
+        (st.stuckFwdSec >= (indoorGarage ? 0.25 : 0.35) && effectivelyStoppedForRev && effRevClearM >= minRevClearStopM && (indoorGarage || !activeFwdProgressNow))
       )
     );
 
@@ -641,19 +794,25 @@
           st.rearPeekMeasuredClearM = null;
         }
         // Only record flipped-camera rear sample once camera actually changed from pre-peek forward wall view
-        // (`|pkCurM - rearPeekPreFwdM| >= 0.25`, preventing static front-wall fixtures from poisoning open 7m rear grids)!
-        if (st.rearPeekSec >= 0.15 && Math.abs(pkCurM - readFinite(st.rearPeekPreFwdM, 99.0)) >= 0.25) {
+        // (`|pkCurM - rearPeekPreFwdM| >= 0.35` and not a jitter drop below an already-close `<=1.2m` front wall!).
+        const preFwdVal = readFinite(st.rearPeekPreFwdM, 99.0);
+        if (st.rearPeekSec >= 0.22 && Math.abs(pkCurM - preFwdVal) >= 0.35 && !(preFwdVal <= 1.2 && pkCurM <= preFwdVal)) {
           if (pkCurM < st.rearPeekMinClearM) st.rearPeekMinClearM = pkCurM;
         }
         st.rearPeekSec += dt;
         if (st.rearPeekSec >= 0.45) {
           st.rearPeekDone = true;
-          if (st.rearPeekMinClearM < 90.0) st.rearPeekMeasuredClearM = st.rearPeekMinClearM;
+          if (st.rearPeekMinClearM < 90.0) {
+            st.rearPeekMeasuredClearM = st.rearPeekMinClearM;
+            st.rearPeekMeasuredAgeSec = 0;
+          }
         }
         outBtns = ["r3"]; outTag = "pos:mpc_rear_peek";
       } else {
+        if (st.reverseModeSec <= 1e-6) {
+          st.startedRevOnAsphalt = Boolean(hasRoadFracMpc && roadFracMpc >= 0.14);
+        }
         st.reverseModeSec += dt;
-        st.revCumSec += dt;
         if (openFlankSign !== 0) st.lastOpenFlankSign = openFlankSign;
         const effOpenSign = openFlankSign !== 0 ? openFlankSign : (Number(st.lastOpenFlankSign) || 0);
         // Phase A 3-Point Swing: when an open flank exit is known, steer OPPOSITE to the open side (`-effOpenSign * 0.95`)
@@ -679,8 +838,15 @@
           const vRevCap = Math.min(2.6, Math.sqrt(2.0 * 2.2 * Math.max(0.0, effRevClearM - 1.75)));
           const effMaxRevL2 = effOpenSign !== 0 ? Math.min(maxRevL2, 0.40) : maxRevL2;
           if (-vMps >= vRevCap + 0.35) { outR2 = 0.28; outTag = "pos:mpc_rev_brake"; }
-          else { outL2 = (-vMps >= vRevCap) ? 0.0 : clamp(effMaxRevL2 * revScale, 0.22, effMaxRevL2); outTag = indoorGarage ? "pos:mpc_garage_rev_escape" : "pos:mpc_gentle_reverse"; }
-          if (!indoorGarage && (effOpenSign !== 0 || bestGoalAlignedClear >= 5.0) && ((st.reverseModeSec + 1e-6) >= maxSingleRevBurstSec || (st.revCumSec + 1e-6) >= 4.5)) {
+          else {
+            outL2 = (-vMps >= vRevCap) ? 0.0 : clamp(effMaxRevL2 * revScale, 0.22, effMaxRevL2);
+            outTag = indoorGarage ? "pos:mpc_garage_rev_escape" : "pos:mpc_gentle_reverse";
+            if (outL2 > 0.05) {
+              st.revWinEvents.push({ t: st.revWinClockSec, dt: dt });
+              st.revCumSec += dt;
+            }
+          }
+          if (!indoorGarage && (effOpenSign !== 0 || bestGoalAlignedClear >= 5.0) && ((st.reverseModeSec + 1e-6) >= maxSingleRevBurstSec || (Math.max(st.revCumSec, effRevWinCumSec + (outL2 > 0.05 ? dt : 0)) + 1e-6) >= 4.35)) {
             st.fwdCommitSec = 2.5;
             st.fwdCommitSteer = effOpenSign !== 0 ? (effOpenSign * 0.95) : clamp(bevBestArcSteerMpc || bestFwd.kNorm || -desiredRevLx, -0.95, 0.95);
           }
