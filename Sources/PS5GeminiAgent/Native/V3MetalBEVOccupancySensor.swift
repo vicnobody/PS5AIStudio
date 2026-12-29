@@ -1545,7 +1545,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         threadgroup float3 tgT;
         threadgroup uint tgUseFb;
 
-        if (u.hasPrevLuma == 0u || st.pitchRad < -0.34906585f) {
+        if (u.hasPrevLuma == 0u || st.pitchRad < -0.34906585f || (u.orbitalAllowed == 0u && u.parDsOdo < 0.12f)) {
             if (lid == 0u) {
                 parSt->wx = 0.0f; parSt->wy = 0.0f; parSt->wz = 0.0f;
                 parSt->tx = 0.0f; parSt->ty = 0.0f; parSt->tz = 0.0f;
@@ -1825,6 +1825,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 tz = 0.4f * tz + 0.6f * dsOdo;
             }
             float tNorm = length(float2(tx, tz));
+            bool rotWhipVeto = (orbActive == 0u) && (fabs(wy) > 0.12f) && (tz < 0.25f);
+            bool hasBaseline = (orbActive != 0u) || (dsOdo >= 0.12f);
             parSt->wx = tgOmega.x;
             parSt->wy = tgOmega.y;
             parSt->wz = tgOmega.z;
@@ -1833,7 +1835,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             parSt->tz = tz;
             parSt->tNorm = tNorm;
             parSt->orbitalActive = orbActive;
-            parSt->valid = (tNorm >= 0.14f) ? 1u : 0u;
+            parSt->valid = (!rotWhipVeto && hasBaseline && tNorm >= 0.14f) ? 1u : 0u;
         }
     }
 
@@ -2915,11 +2917,20 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         } else if (hitBand && b >= 1u) {
                             bool stHit = false;
                             if (isUltraFar) {
-                                // `#2115` Ultra-Far (`+16..+32m`, rows 0..31): `p_road < 0.25`, `prob >= 0.58`, `3x3 >= 4px` coherence,
-                                // and scale-invariant disparity excess (`exc >= 0.16` OR `exc >= 0.075 && dEff >= 1.45*dGround`, i.e. `h >= 0.67m` at ANY `kScale` & `16..32m`!)
-                                bool excOkUF = (excVox >= 0.16f) || (excVox >= 0.075f && dEff >= 1.45f * dGround);
+                                // `#2128` BEV V3.5b P1 #2: Guard scale-invariant excess STRICTLY on `belowHor && dGround > 0.02f`
+                                // so above-horizon (`dGround = 0.0f`) distant skyline/tree haze NEVER floods `staticCells`/`farCells`/`overheadCells`!
+                                bool excOkUF = (belowHor && dGround > 0.02f)
+                                    ? ((excVox >= 0.16f) || (excVox >= 0.075f && dEff >= 1.45f * dGround))
+                                    : (dEff >= 0.24f && probVox >= 0.65f);
                                 if (!roadProbGe025 && (cls == SEM_WALL || cls == SEM_VEG) && probVox >= 0.58f && excOkUF) {
-                                    bool zValidUF = (b < DYN_COLL_END) ? belowHor : (b >= OVERHEAD_START || (b == 5u && cls == SEM_WALL && dEff >= 0.16f));
+                                    bool zValidUF = false;
+                                    if (b < DYN_COLL_END) {
+                                        zValidUF = belowHor && (dGround > 0.02f);
+                                    } else if (b == 5u) {
+                                        zValidUF = belowHor || (cls == SEM_WALL && dEff >= 0.26f && probVox >= 0.65f);
+                                    } else {
+                                        zValidUF = (dEff >= 0.24f && probVox >= 0.65f);
+                                    }
                                     if (zValidUF) {
                                         uint ufCnt = 0u;
                                         int y0u = max(0, vi - 1);
@@ -2943,15 +2954,17 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                     if (b < DYN_COLL_END) {
                                         stHit = belowHor;
                                     } else if (b == 5u) {
-                                        stHit = (dEff >= 0.24f);
+                                        stHit = (isFar || isOuterLat)
+                                            ? (belowHor ? (dEff >= 0.24f) : (dEff >= 0.26f && probVox >= 0.58f))
+                                            : (dEff >= 0.24f);
                                     } else {
-                                        stHit = true;
+                                        stHit = (isFar || isOuterLat) ? (dEff >= 0.22f) : true;
                                     }
                                 } else if (cls == SEM_VEG && probVox >= 0.55f && excVox >= 0.12f) {
                                     if (b < DYN_COLL_END) {
                                         stHit = belowHor;
                                     } else if (b >= OVERHEAD_START) {
-                                        stHit = true;
+                                        stHit = (isFar || isOuterLat) ? (dEff >= 0.22f) : true;
                                     }
                                 } else if (cls == SEM_OTHER && b < DYN_COLL_END && belowHor && !roadProbGe035) {
                                     if (excVox >= 0.21f) {
@@ -3561,8 +3574,11 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         float parOcc = (loParColl > 0.60f) ? sigmoidf(loParColl + LO_BIAS) : 0.0f;
         if (parOcc >= 0.45f) {
             atomic_fetch_add_explicit(&statsOut[16], 1u, memory_order_relaxed);
-            if (fwdM >= 0.40f && fabs(latM) <= 2.20f) {
-                uint fwdCm = uint(clamp(fwdM, 0.0f, 99.0f) * 100.0f);
+            // `#2128` P1 #1A + `#2129`: True front-bumper corridor (`fwdM >= 2.25m, |latM| <= 1.25m`) in bumper-relative
+            // meters (`fwdM - EGO_HALF_L_M`) matching `cmdArcClearM` & `FSM v219b` `bevParallaxClose18 <= 1.80m`!
+            if (fwdM >= EGO_HALF_L_M && fabs(latM) <= 1.25f) {
+                float bumperFwdM = max(0.0f, fwdM - EGO_HALF_L_M);
+                uint fwdCm = uint(clamp(bumperFwdM, 0.0f, 99.0f) * 100.0f);
                 atomic_fetch_min_explicit(&statsOut[17], fwdCm, memory_order_relaxed);
             }
         }
@@ -4775,7 +4791,10 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 let parDsOdo: Double = (hasPrevLuma != 0)
                     ? (0.5 * (abs(vMps) + abs(lumaRingVMps[prevLumaSlot])) * parDtBase)
                     : 0.0
-                let orbitalAllowed: UInt32 = (!highSpeedVeto && speedNorm < 0.12 && (abs(rxClamped) >= 0.10 || abs(flowYaw) >= 0.025)) ? 1 : 0
+                // `#2128` P1 #1B + `#2129`: Explicit gentle `±5° R` orbital gate (`rx ∈ [0.10..0.48]`, NOT `camera_align_to_car_nose` `rx==0`!)
+                // + stationary pure-rotation veto (`parallaxRunNow == 0` skips LK + Pass 3b-3d AND sets `u.hasPrevLuma = 0` so Pass 4b never reads stale `parCleanDepthBuf`!)
+                let orbitalAllowed: UInt32 = (!highSpeedVeto && speedNorm < 0.12 && abs(rxClamped) >= 0.10 && abs(rxClamped) <= 0.48) ? 1 : 0
+                let parallaxRunNow: UInt32 = (hasPrevLuma != 0 && (orbitalAllowed != 0 || parDsOdo >= 0.12)) ? 1 : 0
 
                 let clampedArrowDeg = max(-45.0, min(45.0, arrowDetected ? arrowHeadingDeg : 0.0))
                 let mmHeadingRad = Float(clampedArrowDeg * Double.pi / 180.0)
@@ -4862,7 +4881,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     topdownProbIn: Float(topdownProb.isFinite ? max(0.0, min(1.0, topdownProb)) : 0.0),
                     parallaxActive: parallaxActiveNow ? 1 : 0,
                     parallaxBoost: parallaxActiveNow ? 0.35 : 0.0,
-                    hasPrevLuma: hasPrevLuma,
+                    hasPrevLuma: parallaxRunNow,
                     orbitalAllowed: orbitalAllowed,
                     rxNormIn: Float(rxClamped),
                     parDtBase: Float(parDtBase),
@@ -4904,7 +4923,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     enc.dispatchThreads(MTLSize(width: Self.semW / 4, height: Self.semH / 4, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
 
-                    if hasPrevLuma != 0 {
+                    if parallaxRunNow != 0 {
                         // Level 2 (`64x36`)
                         var lk2 = LKUniforms(curW: UInt32(Self.semW / 4), curH: UInt32(Self.semH / 4), hasInitFlow: 0, isFinestLevel: 0)
                         enc.setComputePipelineState(psoLKStep)
@@ -5025,8 +5044,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 enc.dispatchThreads(MTLSize(width: Self.semW, height: Self.semH, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
 
-                // Pass 3b/3c/3d (BEV V3.5): Single-TG GPU 3-DOF Rotation + Road-Plane Translation Huber IRLS + Plane+Parallax Triangulation & Splat!
-                if hasPrevLuma != 0 {
+                // Pass 3b/3c/3d (BEV V3.5b): Single-TG GPU 3-DOF Rotation + Road-Plane Translation Huber IRLS + Plane+Parallax Triangulation & Splat!
+                if parallaxRunNow != 0 {
                     enc.setComputePipelineState(psoParallaxFitRT)
                     enc.setBuffer(flowL0Buf, offset: 0, index: 0)
                     enc.setBuffer(gmagBuf, offset: 0, index: 1)

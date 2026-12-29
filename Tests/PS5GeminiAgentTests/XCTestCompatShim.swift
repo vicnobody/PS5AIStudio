@@ -368,6 +368,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev25cm_v35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() }
     }
+    @Test func bev25cm_v35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() }
+    }
     @Test func audio_stage565DetectorsAndZeroSilenceFP() throws {
         try runSkipping { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }
     }
@@ -437,6 +440,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark", { try V3MetalBEVOccupancyTests().testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() }),
         ("V3MetalBEVOccupancyTests.testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion", { try V3MetalBEVOccupancyTests().testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion() }),
         ("V3MetalBEVOccupancyTests.testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo", { try V3MetalBEVOccupancyTests().testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() }),
+        ("V3MetalBEVOccupancyTests.testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard", { try V3MetalBEVOccupancyTests().testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() }),
         ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
         ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
     ]
