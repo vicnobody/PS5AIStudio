@@ -773,6 +773,73 @@
     return clamp(readFinite(cfgVal, defSec), 6.0, 90.0);
   }
 
+  const EXPLICIT_DRIVE_BAILOUT_REASONS = {
+    own_car_or_nonsedan_bailout: true,
+    bicycle_dismount_bailout: true,
+    boat_minimap_abandoned: true,
+    abandoned_watercraft: true,
+    vehicle_wedged_abandoned: true,
+    overturned_car_escaped: true,
+    anti_theft_trap_escaped: true,
+  };
+
+  /**
+   * FSM v220 (#2136/#2137): Classifies whether a finished `opt_a_toggle_shield` slice returned
+   * an explicit vehicle bailout (`own_car_or_nonsedan_bailout` / `ownCarProtected` / wedged / boat / bicycle /
+   * overturned / anti-theft) OR hit `>= 2` consecutive sub-3s early exits while still seated `in_vehicle`.
+   * Prevents the E283 279s Red-SUV `2.45s` `spot_sync` loop & fake `memSpots` inflation!
+   */
+  function classifyDrivingSliceBailout(drvRes, sliceSec, requestedSliceDur, stillInVehicle, prevEarlyExits) {
+    const res = drvRes && typeof drvRes === "object" ? drvRes : {};
+    const reason = String(res.reason || "");
+    if (EXPLICIT_DRIVE_BAILOUT_REASONS[reason] === true || res.ownCarProtected === true) {
+      return {
+        bailout: true,
+        skipSpotIncrement: true,
+        nextEarlyExits: 0,
+        reason: reason || "own_car_or_nonsedan_bailout",
+      };
+    }
+    const isInterrupt = Boolean(
+      reason.indexOf("state_changed:") === 0 ||
+      reason.indexOf("interrupt_") === 0 ||
+      reason.indexOf("survival_") === 0
+    );
+    const sSec = readFinite(sliceSec, 0.0);
+    const reqSec = readFinite(requestedSliceDur, 25.0);
+    if (isInterrupt) {
+      return {
+        bailout: false,
+        skipSpotIncrement: sSec < 3.0,
+        nextEarlyExits: 0,
+        reason: reason,
+      };
+    }
+    if (stillInVehicle && reqSec >= 3.0 && sSec < 3.0) {
+      const nextE = (Number(prevEarlyExits) || 0) + 1;
+      if (nextE >= 2) {
+        return {
+          bailout: true,
+          skipSpotIncrement: true,
+          nextEarlyExits: 0,
+          reason: "repeated_early_drive_exit:" + (reason || "short_slice"),
+        };
+      }
+      return {
+        bailout: false,
+        skipSpotIncrement: true,
+        nextEarlyExits: nextE,
+        reason: "early_drive_exit_1",
+      };
+    }
+    return {
+      bailout: false,
+      skipSpotIncrement: false,
+      nextEarlyExits: 0,
+      reason: "",
+    };
+  }
+
   /**
    * Independent Active-Perception & Spatial-Memory Exploration Skill (`active_spatial_explore`).
    * Modes: `"on_foot"` | `"driving"` | `"mixed"`.
@@ -793,6 +860,7 @@
     let elapsed = 0.0;
     let spotIdx = 0;
     let drivingPhaseCounter = 0;
+    let consecutiveEarlyDriveExits = 0;
     let ryPolarityProbed = false;
     let ryBirdseyeSign = 1.0;
 
@@ -800,6 +868,7 @@
       grid.egoX = 0.0;
       grid.egoY = 0.0;
       grid.egoYaw = 0.0;
+      consecutiveEarlyDriveExits = 0;
       publishSpatialStats(grid, mode, roundIndex, "reset");
     }
 
@@ -1396,8 +1465,9 @@
         // v216 (#2082): Wrap `opt_a_toggle_shield` generator to monitor REAL physical driving progress
         // (`meanFlow`, `meanRfd`, `audio.engineRpm/rmsDb`, persistent `觀看`/`R3` passenger-seat OCR,
         // failed `switch_to_driver_seat`) — NEVER trusting hallucinated `egoSpeed`!
+        const requestedSliceDur = Math.min(drivingSliceSec, Math.max(2.0, maxDurationSec - elapsed));
         const drvGen = ctx.call("opt_a_toggle_shield", {
-          durationSec: Math.min(drivingSliceSec, Math.max(2.0, maxDurationSec - elapsed)),
+          durationSec: requestedSliceDur,
           causalVehicleLatch: true,
           exitOnStateChange: true,
           enableDrivingMicroParallax: true,
@@ -1497,6 +1567,39 @@
           if (drvGen && typeof drvGen.return === "function") {
             try { drvGen.return(); } catch (_) {}
           }
+        }
+
+        const stillInVehAfterDrv = Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
+        const bailCheck = classifyDrivingSliceBailout(
+          drvRes,
+          sliceSec,
+          requestedSliceDur,
+          stillInVehAfterDrv,
+          consecutiveEarlyDriveExits
+        );
+        consecutiveEarlyDriveExits = bailCheck.nextEarlyExits;
+
+        if (bailCheck.bailout) {
+          // v220 (#2136/#2137): Own Red Personal SUV / commercial / boat / bicycle / wedged / repeated <3s early-exit
+          // bailout -> DO NOT increment memSpots++! Immediately dismount & walk 4.0s away to steal a valid street car!
+          grid.stats.deadCarBailouts++;
+          grid.stats.memChecked++;
+          grid.stats.memConflicts++;
+          grid.stats.memCorrected++;
+          grid.recomputePct();
+          publishSpatialStats(grid, mode, roundIndex, "vehicle_bailout:" + bailCheck.reason);
+          if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            yield* ensureOnFootDismount({ skipBrakeIfStationary: true });
+          }
+          if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && elapsed < maxDurationSec) {
+            yield* runDeadCarWalkaway(4.0);
+          }
+          return;
+        }
+        if (bailCheck.skipSpotIncrement && !earlyAbortVerdict.dead) {
+          // Sub-3s early exit or interrupt: never inflate memSpots or waste 1.15s in spot_sync!
+          publishSpatialStats(grid, mode, roundIndex, "early_drive_exit:" + bailCheck.reason);
+          return;
         }
 
         const finalVerdict = earlyAbortVerdict.dead
@@ -1637,6 +1740,7 @@
     readPitchInfo: readPitchInfo,
     formatSpatialTag: formatSpatialTag,
     resolveDrivingSliceSec: resolveDrivingSliceSec,
+    classifyDrivingSliceBailout: classifyDrivingSliceBailout,
     hasPassengerWatchOcr: hasPassengerWatchOcr,
     evaluateDeadVehicleSlice: evaluateDeadVehicleSlice,
   };

@@ -30885,6 +30885,131 @@ test("Pit Stop 268 (FSM v219 #2114 — Wide-Range 32m×±12m Early-Horizon Smoot
   assert.ok(Number.isFinite(nanCheckOut.r2) && Number.isFinite(nanCheckOut.l2) && Number.isFinite(nanCheckOut.lx) && Number.isFinite(nanCheckOut.effCmdClearM), "undefined cmdArcClearM MUST produce 0 NaN!");
 });
 
+test("Pit Stop 269 (FSM v220 #2136/#2137 — E283 279s Red-SUV `own_car_or_nonsedan_bailout` & Repeated `<3s` Early-Exit Cure in `active_spatial_explore`): (a) entering own Red Personal SUV (`own_car_or_nonsedan_bailout`, `ownCarProtected:true` at 0.50s) does NOT increment `memSpots++` (0 fake spots, 0 `spatial_spot_sync` loop!), immediately dismounts (`pos:spatial_dismount_tri`), and runs 4.0s K6-clean `pos:spatial_dead_car_walkaway` (`deadCarBailouts===1`, 0 K6, 0 r2+l2, 0 NaN), (b) `>=2` consecutive `<3.0s` early exits while still `in_vehicle` also trigger immediate dismount + walkaway with `memSpots===0`, (c) `classifyDrivingSliceBailout` exact matrix covers all 7 bailout reasons, interrupt immunity, and normal >=3s slice pass!", () => {
+  const hMat = createHost({ matcher: () => 0.0 });
+  const SP = hMat.sandbox.globalThis.__FSM_ACTIVE_SPATIAL_EXPLORE__;
+  assert.ok(SP && typeof SP.classifyDrivingSliceBailout === "function", "classifyDrivingSliceBailout must be exported");
+
+  // (c) Direct helper matrix verification
+  for (const rsn of [
+    "own_car_or_nonsedan_bailout",
+    "bicycle_dismount_bailout",
+    "boat_minimap_abandoned",
+    "abandoned_watercraft",
+    "vehicle_wedged_abandoned",
+    "overturned_car_escaped",
+    "anti_theft_trap_escaped",
+  ]) {
+    const out = SP.classifyDrivingSliceBailout({ ok: true, reason: rsn }, 0.50, 60.0, true, 0);
+    assert.equal(out.bailout, true, `${rsn} MUST trigger immediate bailout`);
+    assert.equal(out.skipSpotIncrement, true, `${rsn} MUST NOT increment memSpots`);
+  }
+  const ownFlag = SP.classifyDrivingSliceBailout({ ok: true, reason: "other", ownCarProtected: true }, 0.50, 60.0, true, 0);
+  assert.equal(ownFlag.bailout, true, "ownCarProtected:true MUST trigger immediate bailout");
+
+  // Interrupts (`state_changed:menu`, `interrupt_wanted`, `survival_interrupt`) NEVER false-bailout
+  const intrMenu = SP.classifyDrivingSliceBailout({ ok: true, reason: "state_changed:menu" }, 0.80, 60.0, false, 1);
+  assert.equal(intrMenu.bailout, false);
+  assert.equal(intrMenu.nextEarlyExits, 0);
+
+  // Repeated `<3.0s` early exits while still `in_vehicle`: #1 skips memSpots, #2 triggers bailout!
+  const early1 = SP.classifyDrivingSliceBailout({ ok: true, reason: "unexpected_short" }, 0.90, 60.0, true, 0);
+  assert.equal(early1.bailout, false);
+  assert.equal(early1.skipSpotIncrement, true);
+  assert.equal(early1.nextEarlyExits, 1);
+  const early2 = SP.classifyDrivingSliceBailout({ ok: true, reason: "unexpected_short" }, 0.90, 60.0, true, early1.nextEarlyExits);
+  assert.equal(early2.bailout, true);
+  assert.equal(early2.skipSpotIncrement, true);
+  assert.equal(early2.nextEarlyExits, 0);
+
+  // Normal >=3.0s slice resets counter cleanly and allows memSpots++
+  const norm = SP.classifyDrivingSliceBailout({ ok: true, reason: "duration_complete" }, 25.0, 25.0, true, 1);
+  assert.equal(norm.bailout, false);
+  assert.equal(norm.skipSpotIncrement, false);
+  assert.equal(norm.nextEarlyExits, 0);
+
+  // (a) Full end-to-end E283 c01..c05 Red Personal SUV live simulation (`active_spatial_explore` -> `opt_a_toggle_shield` returns `own_car_or_nonsedan_bailout` at 0.50s!):
+  const hRed = createHost({ matcher: () => 0.0 });
+  hRed.start("active_spatial_explore", { mode: "driving", drivingSliceSec: 60.0, maxDurationSec: 12.0, maxSpots: 5 });
+  let inVeh = true, triTicks = 0, walkawayTicks = 0, spotSyncTicks = 0;
+  for (let i = 0; i < 80; i++) {
+    const r = hRed.tick(makeObs({
+      dt: 0.10,
+      s1: inVeh ? "in_vehicle" : "on_foot",
+      engineRunning: inVeh,
+      egoSpeed: inVeh ? 0.01 : 0.0,
+      motion: 0.2,
+      rawFrameDiff: 0.3,
+      flowMagMean: 0.002,
+      minimapDiff: 0.1,
+      upperHoodLCR: [0.75, 0.75, 0.75],
+      corridorDepth9: [0.75, 0.75, 0.80, 0.80, 0.80, 0.80, 0.80, 0.75, 0.75],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      traffic: inVeh
+        ? { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.42, egoHeightFrac: 0.42, egoTopY: 0.48 } }
+        : { egoCarVisible: false },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `Red SUV bailout tick ${i} must have 0 K6 masks!`);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "0% r2+l2");
+    for (const k of ["lx", "ly", "rx", "ry", "r2", "l2"]) assert.ok(Number.isFinite(Number(r.action[k] || 0)), "0 NaN");
+    const tg = String(r.action.tag || "");
+    if (tg.indexOf("pos:spatial_spot_sync") >= 0) spotSyncTicks++;
+    if (tg.indexOf("pos:spatial_dismount_tri") >= 0) {
+      triTicks++;
+      if (triTicks >= 2) inVeh = false; // Jason exits his Red Personal SUV!
+    }
+    if (tg.indexOf("pos:spatial_dead_car_walkaway") >= 0) {
+      walkawayTicks++;
+      if (walkawayTicks >= 38) break;
+    }
+  }
+  const stRed = hRed.sandbox.globalThis.__FSM_SPATIAL_MEMORY_STATS__;
+  assert.equal(spotSyncTicks, 0, `Red SUV bailout MUST emit 0 spatial_spot_sync ticks, got ${spotSyncTicks}`);
+  assert.equal(stRed.memSpots, 0, `Red SUV bailout MUST NOT inflate memSpots, got ${stRed.memSpots}`);
+  assert.equal(stRed.deadCarBailouts, 1, `Red SUV bailout MUST record deadCarBailouts===1, got ${stRed.deadCarBailouts}`);
+  assert.ok(triTicks >= 2, `Red SUV bailout MUST press triangle to dismount immediately, got ${triTicks}`);
+  assert.ok(walkawayTicks >= 38, `Red SUV bailout MUST walk ~4.0s away from Red SUV, got ${walkawayTicks}`);
+
+  // (b) `>= 2` consecutive `<3.0s` early exits while still `in_vehicle` (non-Red-SUV stubbed early exit) -> immediate dismount + walkaway & memSpots===0!
+  const hEarly = createHost({ matcher: () => 0.0 });
+  // Override `opt_a_toggle_shield` in this isolated sandbox to simulate a mystery 0.5s early exit while still in_vehicle!
+  let earlyCalls = 0;
+  hEarly.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+    earlyCalls++;
+    for (let k = 0; k < 5; k++) {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.30, l2: 0, buttons: [], stage: "driving", tag: "pos:corridor_sf_drive" };
+    }
+    return { ok: true, reason: "mystery_short_exit", elapsed: 0.5 };
+  });
+  hEarly.start("active_spatial_explore", { mode: "driving", drivingSliceSec: 60.0, maxDurationSec: 12.0, maxSpots: 5 });
+  let earlyInVeh = true, earlyTri = 0, earlyWalk = 0, earlySync = 0;
+  for (let i = 0; i < 90; i++) {
+    const r = hEarly.tick(makeObs({
+      dt: 0.10, s1: earlyInVeh ? "in_vehicle" : "on_foot", engineRunning: earlyInVeh,
+      egoSpeed: 0.01, motion: 0.2, rawFrameDiff: 0.3, flowMagMean: 0.002, minimapDiff: 0.1,
+      corridorDepth9: [0.75, 0.75, 0.80, 0.80, 0.80, 0.80, 0.80, 0.75, 0.75],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const tg = String(r.action.tag || "");
+    if (tg.indexOf("pos:spatial_spot_sync") >= 0) earlySync++;
+    if (tg.indexOf("pos:spatial_dismount_tri") >= 0) {
+      earlyTri++;
+      if (earlyTri >= 2) earlyInVeh = false;
+    }
+    if (tg.indexOf("pos:spatial_dead_car_walkaway") >= 0) {
+      earlyWalk++;
+      if (earlyWalk >= 38) break;
+    }
+  }
+  const stEarly = hEarly.sandbox.globalThis.__FSM_SPATIAL_MEMORY_STATS__;
+  assert.equal(earlyCalls, 2, `must bailout on 2nd consecutive <3s early exit, got ${earlyCalls} calls`);
+  assert.equal(earlySync, 0, "consecutive <3s early exits MUST NOT enter spatial_spot_sync!");
+  assert.equal(stEarly.memSpots, 0, "consecutive <3s early exits MUST NOT inflate memSpots!");
+  assert.equal(stEarly.deadCarBailouts, 1);
+  assert.ok(earlyTri >= 2 && earlyWalk >= 38, `must dismount & walk away after 2nd <3s exit, got tri=${earlyTri} walk=${earlyWalk}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
