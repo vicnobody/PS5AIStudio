@@ -3223,6 +3223,159 @@ final class CorridorFusionSensorTests: XCTestCase {
         let obsSchema = helpDict["obsSchema"] as? [String: String]
         XCTAssertTrue((obsSchema?["audio"] ?? "").contains("tireScreech"))
         XCTAssertTrue((obsSchema?["audio"] ?? "").contains("crashImpact"))
+        XCTAssertTrue((obsSchema?["audio"] ?? "").contains("crashImpactPeak1s"))
+    }
+
+    func testV34AudioRecalibrationPeakHoldAndRadioRejection() throws {
+        let sr: UInt32 = 48_000
+        let srD = Double(sr)
+        func feedStereo(_ analyzer: V3AudioEventAnalyzer, mono: [Double], ts: TimeInterval) -> (V3AudioSnapshot, TimeInterval) {
+            var pcm = [Int16](repeating: 0, count: mono.count * 2)
+            for i in 0..<mono.count {
+                let s = max(-1.0, min(1.0, mono[i]))
+                let v = Int16((s * 32760.0).rounded())
+                pcm[i * 2] = v
+                pcm[i * 2 + 1] = v
+            }
+            var offset = 0
+            var curTs = ts
+            while offset < mono.count {
+                let chunk = min(480, mono.count - offset)
+                pcm.withUnsafeBufferPointer { ptr in
+                    analyzer.appendPCM(
+                        pcm: ptr.baseAddress! + offset * 2,
+                        samplesPerChannel: chunk,
+                        channels: 2,
+                        sampleRate: sr,
+                        nowTs: curTs
+                    )
+                }
+                offset += chunk
+                curTs += Double(chunk) / srD
+            }
+            return (analyzer.currentSnapshot(nowTs: curTs), curTs)
+        }
+
+        var rng: UInt64 = 0xCAFE_BABE_1234_5678
+        func nextNoise() -> Double {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            let u = Double((rng >> 33) & 0x7FFF_FFFF) / Double(0x7FFF_FFFF)
+            return u * 2.0 - 1.0
+        }
+
+        // 1) >= 0.5s & ~1.0s Peak-Hold Retention after a brief 42.7ms wall bang followed by quiet engine hum!
+        let holdAn = V3AudioEventAnalyzer()
+        var (_, ts) = feedStereo(holdAn, mono: [Double](repeating: 0.005, count: 9_600), ts: 100.0)
+        var bang = [Double](repeating: 0.0, count: 2_048)
+        for i in 0..<2_048 {
+            let t = Double(i) / srD
+            let env = exp(-t / 0.008)
+            bang[i] = env * (0.55 * sin(2 * .pi * 95 * t) + 0.35 * sin(2 * .pi * 175 * t) + 0.45 * nextNoise())
+        }
+        let (snapAtBang, tsBang) = feedStereo(holdAn, mono: bang, ts: ts)
+        XCTAssertGreaterThanOrEqual(snapAtBang.crashImpact, 0.55, "Direct wall-bang hop must fire crashImpact")
+        XCTAssertGreaterThanOrEqual(snapAtBang.crashImpactPeak500ms, snapAtBang.crashImpact)
+        XCTAssertGreaterThanOrEqual(snapAtBang.crashImpactPeak1s, snapAtBang.crashImpact)
+
+        // Feed 0.38s (9 hops) of quiet road hum -> instantaneous crashImpact decays < 0.12, yet Peak500ms & Peak1s STILL hold >= 0.55!
+        let hum380ms = (0..<18_432).map { i -> Double in 0.04 * sin(2 * .pi * 90 * Double(i) / srD) }
+        let (snap380, ts380) = feedStereo(holdAn, mono: hum380ms, ts: tsBang)
+        XCTAssertLessThan(snap380.crashImpact, 0.15, "Instantaneous crashImpact must decay rapidly after 380ms")
+        XCTAssertGreaterThanOrEqual(snap380.crashImpactPeak500ms, 0.55, "500ms peak-hold MUST retain 42.7ms wall bang at +380ms!")
+        XCTAssertGreaterThanOrEqual(snap380.crashImpactPeak1s, 0.55, "1s peak-hold MUST retain 42.7ms wall bang at +380ms!")
+        let holdDict = snap380.toDictionary()
+        XCTAssertGreaterThanOrEqual((holdDict["crashImpactPeak1s"] as? Double) ?? 0.0, 0.55)
+
+        // Feed another 0.40s (total +0.78s -> past 500ms window, still inside 1.0s window!)
+        let (snap780, ts780) = feedStereo(holdAn, mono: hum380ms, ts: ts380)
+        XCTAssertLessThan(snap780.crashImpactPeak500ms, 0.25, "500ms peak-hold should release after ~780ms")
+        XCTAssertGreaterThanOrEqual(snap780.crashImpactPeak1s, 0.55, "1s peak-hold MUST still retain wall bang at +780ms for 1Hz scoreboard!")
+
+        // Feed another 0.50s (total +1.28s -> past 1.0s window, cleanly cleared!)
+        let hum500ms = (0..<24_576).map { i -> Double in 0.04 * sin(2 * .pi * 90 * Double(i) / srD) }
+        let (snap1280, _) = feedStereo(holdAn, mono: hum500ms, ts: ts780)
+        XCTAssertLessThan(snap1280.crashImpactPeak1s, 0.05, "1s peak-hold must clear after 1.28s")
+
+        // 2) EDM Kick Drum Veto (125 BPM sub-bass 65 Hz kick over music bass bed: subCR>0.85, scrapeR<0.08, crest<3.2, subBlockSpike<2.2 -> 0 crash!)
+        let edmAn = V3AudioEventAnalyzer()
+        let edmPre = (0..<8_192).map { i -> Double in 0.14 * sin(2 * .pi * 90.0 * Double(i) / srD) }
+        (_, ts) = feedStereo(edmAn, mono: edmPre, ts: 200.0)
+        let edmKick = (0..<2_048).map { i -> Double in 0.42 * sin(2 * .pi * 65.0 * Double(i) / srD) }
+        let (edmSnap, _) = feedStereo(edmAn, mono: edmKick, ts: ts)
+        XCTAssertEqual(edmSnap.crashImpact, 0.0, accuracy: 1e-6, "Pure sub-bass EDM kick drum must be vetoed (got \(edmSnap.crashImpact))")
+
+        // 3) Country Fiddle Brief 2-Hop Blip Rejected (< 4-hop tonal streak) vs GTA Broadband Smoking Tire Burnout Caught!
+        let fiddleAn = V3AudioEventAnalyzer()
+        let fiddleBlip = (0..<4_096).map { i -> Double in 0.30 * sin(2 * .pi * 2400 * Double(i) / srD) }
+        let (fiddleSnap, _) = feedStereo(fiddleAn, mono: fiddleBlip, ts: 300.0)
+        XCTAssertEqual(fiddleSnap.tireScreech, 0.0, accuracy: 1e-6, "Brief 2-hop Country Fiddle blip must NOT trigger tireScreech!")
+
+        let burnoutAn = V3AudioEventAnalyzer()
+        var hpY = 0.0, lp1 = 0.0, lp2 = 0.0, prevX = 0.0
+        var burnoutWave = [Double](repeating: 0.0, count: 16_384)
+        for i in 0..<16_384 {
+            let t = Double(i) / srD
+            let x = nextNoise()
+            // Band-limited 1.8–5.5 kHz broadband rubber burnout hiss (2-pole LP) + roaring engine (`110 Hz` lowRatio >= 0.15)
+            hpY = 0.80 * (hpY + x - prevX)
+            prevX = x
+            lp1 = lp1 + 0.34 * (hpY - lp1)
+            lp2 = lp2 + 0.34 * (lp1 - lp2)
+            burnoutWave[i] = 0.075 * sin(2 * .pi * 110 * t) + 0.045 * sin(2 * .pi * 220 * t) + 1.05 * lp2
+        }
+        let (burnoutSnap, _) = feedStereo(burnoutAn, mono: burnoutWave, ts: 310.0)
+        XCTAssertGreaterThanOrEqual(burnoutSnap.tireScreech, 0.35, "Broadband GTA smoking tire burnout must fire tireScreech (got \(burnoutSnap.tireScreech))")
+        XCTAssertGreaterThanOrEqual(burnoutSnap.tireScreechPeak1s, 0.35)
+
+        // 4) Dual-Tone Alternating Car Horn (`420 Hz` <-> `560 Hz`, 140 Hz spread <= 180 Hz tolerance -> horn >= 0.35!)
+        let dualHornAn = V3AudioEventAnalyzer()
+        var dualHorn = [Double](repeating: 0.0, count: 16_384)
+        for i in 0..<16_384 {
+            let t = Double(i) / srD
+            let hop = i / 2_048
+            let a1 = (hop % 2 == 0) ? 0.28 : 0.21
+            let a2 = (hop % 2 == 0) ? 0.21 : 0.28
+            dualHorn[i] = a1 * sin(2 * .pi * 420 * t) + a2 * sin(2 * .pi * 560 * t)
+        }
+        let (dualHornSnap, _) = feedStereo(dualHornAn, mono: dualHorn, ts: 400.0)
+        XCTAssertGreaterThanOrEqual(dualHornSnap.horn, 0.35, "Alternating dual-tone horn (140Hz spread <= 180Hz) must pass hornStable (got \(dualHornSnap.horn))")
+
+        // 5) Continuous Country/Talk Radio Singing (4.5s steady multi-formant speech at ~-22 dB -> speechDuty > 0.60 -> npcYell == 0!)
+        let radioAn = V3AudioEventAnalyzer()
+        let radioSamples = 216_000 // 4.5s @ 48kHz (> 94 hops!)
+        var radioWave = [Double](repeating: 0.0, count: radioSamples)
+        for i in 0..<radioSamples {
+            let t = Double(i) / srD
+            let v = 0.045 * sin(2 * .pi * 540 * t) + 0.055 * sin(2 * .pi * 720 * t)
+                + 0.040 * sin(2 * .pi * 1120 * t) + 0.050 * sin(2 * .pi * 1480 * t)
+                + 0.035 * sin(2 * .pi * 2260 * t)
+            radioWave[i] = v
+        }
+        let (radioSnap, _) = feedStereo(radioAn, mono: radioWave, ts: 500.0)
+        XCTAssertEqual(radioSnap.npcYell, 0.0, accuracy: 1e-6, "Continuous steady radio singing/talk (>4s, -22dB) must produce 0 npcYell FP (got \(radioSnap.npcYell))")
+
+        // 6) Track A <-> Track B Bridge: globalThis.__FSM_SPATIAL_MEMORY_STATS__ surfaces cleanly in V3MinimalFSMHost.spatialMemoryStats
+        let guardsJS = "function applyStaticGuards(obs, act) { return { action: act, flags: {} }; }"
+        let spatialProbeJS = """
+        registerSkill("probe_spatial_mem_bridge", function*(ctx, cfg) {
+          globalThis.__FSM_SPATIAL_MEMORY_STATS__ = {
+            memSpots: 3, memChecked: 24, memConsistent: 22, memConflicts: 2, memCorrected: 2,
+            memConsistencyPct: 91.7, ryPolarityVerified: true, ryBirdseyeSign: 1.0,
+            pitchMinDeg: -46.5, pitchMaxDeg: 4.0, parallaxScans: 5, badNan: NaN
+          };
+          yield { lx: 0, ly: 0, tag: "ap:probe" };
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [spatialProbeJS], entrySkill: "probe_spatial_mem_bridge").get()
+        _ = host.step(obs: MinimalObs(s1: "on_foot", motion: 0.0, zDelta: 0.0, dt: 1.0 / 30.0, engineRunning: false, mlAct: MinimalAction(), rawFrame: nil))
+        let sm = host.spatialMemoryStats
+        XCTAssertEqual(sm["memSpots"] as? Int, 3)
+        XCTAssertEqual(sm["memChecked"] as? Int, 24)
+        XCTAssertEqual(sm["memConflicts"] as? Int, 2)
+        XCTAssertEqual(sm["ryPolarityVerified"] as? Bool, true)
+        XCTAssertNil(sm["badNan"], "Non-finite NaN values must be stripped before JSONSerialization!")
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(sm))
     }
 
     func testStage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR() throws {

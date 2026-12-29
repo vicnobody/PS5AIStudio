@@ -5671,8 +5671,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
                 return metalBEVSensor.currentGridFrame.snapshot
             }
-            let (prevLxN, prevR2N, prevL2N, depthVerNow, activeTagNow): (Double, Double, Double, String, String) = lock.withLock {
-                (Double(lastExecAct16[0]), Double(lastExecAct16[4]), Double(lastExecAct16[5]), loadedModelDepthVersionTag, liveVitalityActiveTag)
+            let (prevLxN, prevLyN, prevRxN, prevRyN, prevR2N, prevL2N, depthVerNow, activeTagNow): (Double, Double, Double, Double, Double, Double, String, String) = lock.withLock {
+                (Double(lastExecAct16[0]), Double(lastExecAct16[1]), Double(lastExecAct16[2]), Double(lastExecAct16[3]), Double(lastExecAct16[4]), Double(lastExecAct16[5]), loadedModelDepthVersionTag, liveVitalityActiveTag)
             }
             let gpsTarget = abs(s1.minimapNavSteer) > 0.05
                 ? s1.minimapNavSteer
@@ -5707,7 +5707,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 destBearing: s1.route.destBearing,
                 lxNorm: prevLxN,
                 crashImpact: audioSnapshot.crashImpact,
-                isStuckRev: activeTagNow.contains("ego_stuck_rev")
+                isStuckRev: activeTagNow.contains("ego_stuck_rev"),
+                lyNorm: prevLyN,
+                rxNorm: prevRxN,
+                ryNorm: prevRyN,
+                camPitchEstDeg: Double(v3Snap.camPitchEst),
+                topdownProb: visionCamPose3[2]
             )
             if previewRelay.hasBEVSubscriber || previewRelay.hasBEV3DSubscriber {
                 let shouldPub: Bool = lock.withLock {
@@ -6056,11 +6061,17 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
                 return metalBEVSensor.currentGridFrame.snapshot
             }
-            let (dtShadow, depthVerNow, shLx, shR2, shL2): (Double, String, Double, Double, Double) = lock.withLock {
+            let (dtShadow, depthVerNow, shLx, shLy, shRx, shRy, shR2, shL2): (Double, String, Double, Double, Double, Double, Double, Double) = lock.withLock {
                 (lastPredictTs > 0 ? max(0.004, min(0.25, nowTs - lastPredictTs)) : 0.033,
                  loadedModelDepthVersionTag,
-                 Double(lastExecAct16[0]), Double(lastExecAct16[4]), Double(lastExecAct16[5]))
+                 Double(lastExecAct16[0]), Double(lastExecAct16[1]), Double(lastExecAct16[2]), Double(lastExecAct16[3]), Double(lastExecAct16[4]), Double(lastExecAct16[5]))
             }
+            let shCamGeom = V3CameraPoseGuard.analyzeGeometry(depthArr: shadowDepthArr, semArr: visOut.featureValue(for: "sem_logits")?.multiArrayValue)
+            let shPitchEstDeg: Double = {
+                let ratioScore = max(0.0, min(1.0, (1.65 - Double(shCamGeom.depthVertRatio)) / 0.55))
+                let skyPenalty = shCamGeom.skyTopFrac < 0.08 ? 1.0 : max(0.0, (0.20 - Double(shCamGeom.skyTopFrac)) / 0.12)
+                return -(ratioScore * 0.65 + skyPenalty * 0.35) * 42.0
+            }()
             let gpsTarget = abs(s1.minimapNavSteer) > 0.05
                 ? s1.minimapNavSteer
                 : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
@@ -6094,7 +6105,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 destBearing: s1.route.destBearing,
                 lxNorm: shLx,
                 crashImpact: audioSnapshot.crashImpact,
-                isStuckRev: false
+                isStuckRev: false,
+                lyNorm: shLy,
+                rxNorm: shRx,
+                ryNorm: shRy,
+                camPitchEstDeg: shPitchEstDeg,
+                topdownProb: shadowCamPose3[2]
             )
             if previewRelay.hasBEVSubscriber || previewRelay.hasBEV3DSubscriber {
                 let shouldPub: Bool = lock.withLock {

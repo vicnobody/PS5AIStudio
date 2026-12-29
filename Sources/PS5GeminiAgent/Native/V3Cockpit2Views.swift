@@ -87,6 +87,12 @@ struct V3BEVOccupancyViewportCard: View {
                 if bev.l5ContactLocked {
                     badge("L5 碰撞", fg: Color(red: 1.0, green: 0.35, blue: 0.88), bg: Color.pink.opacity(0.28))
                 }
+                if bev.topDownActive {
+                    badge(String(format: "俯瞰 %.0f°", bev.pitchDeg), fg: Color(red: 0.72, green: 0.78, blue: 1.0), bg: Color.indigo.opacity(0.32))
+                }
+                if bev.parallaxFusionActive {
+                    badge(String(format: "✨視差×%d +%.0f%%", bev.parallaxFramesFused, bev.voxelConfidenceGain * 100.0), fg: .mint, bg: Color.mint.opacity(0.22))
+                }
                 if bev.corroboratedAebFlag {
                     badge("AEB", fg: .red, bg: Color.red.opacity(0.28))
                 }
@@ -1058,8 +1064,8 @@ struct V3IntermediateArtifactsStripView: View {
                           String(format: "%.0f%% · %+.2f", geo.waterAhead * 100.0, geo.landBearing),
                           tint: geo.waterAhead >= 0.18 ? .blue : .white.opacity(0.78))
                     kvRow("pitch",
-                          String(format: "%+.1f° · %+.2f", bev.pitchDeg, out.s1.minimapNavSteer),
-                          tint: .secondary)
+                          String(format: "%+.0f°(est %+.0f°)%@", bev.pitchDeg, bev.camPitchEst, bev.topDownActive ? " 俯" : ""),
+                          tint: bev.topDownActive ? Color(red: 0.72, green: 0.78, blue: 1.0) : .secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -1134,10 +1140,19 @@ struct V3IntermediateArtifactsStripView: View {
 
     // Module 3: Live Audio FFT Intermediates (`Crash`, `Screech`, `RPM`, `Siren`)
     private var audioFFTModule: some View {
-        let topEvt = audio.topEvent.isEmpty || audio.topEvent == "none"
-            ? String(format: "%.0fdB", audio.rmsDb)
-            : audio.topEvent.uppercased()
-        let evtAlert = (audio.crashImpact >= 0.35 || audio.siren >= 0.35)
+        let crashShown = max(audio.crashImpact, audio.crashImpactPeak500ms)
+        let screechShown = max(audio.tireScreech, audio.tireScreechPeak500ms)
+        let scrapeShown = max(audio.scrape, audio.scrapePeak500ms)
+        let topEvt: String = {
+            if !audio.topEvent.isEmpty && audio.topEvent != "none" {
+                return audio.topEvent.uppercased()
+            }
+            if crashShown >= 0.40 { return "CRASH" }
+            if scrapeShown >= 0.30 { return "SCRAPE" }
+            if screechShown >= 0.35 { return "SCREECH" }
+            return String(format: "%.0fdB", audio.rmsDb)
+        }()
+        let evtAlert = (crashShown >= 0.35 || scrapeShown >= 0.35 || audio.siren >= 0.35)
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
@@ -1157,8 +1172,8 @@ struct V3IntermediateArtifactsStripView: View {
             }
 
             VStack(spacing: 3.5) {
-                audioMiniBar("Crash", audio.crashImpact, tint: .red)
-                audioMiniBar("Screech", audio.tireScreech, tint: .orange)
+                audioMiniBar("Crash", crashShown, tint: .red)
+                audioMiniBar("Screech", screechShown, tint: .orange)
                 audioMiniBar("RPM", audio.engineRpm, tint: .mint)
                 audioMiniBar("Siren", audio.siren, tint: Color(red: 0.35, green: 0.65, blue: 1.0))
             }
@@ -1183,7 +1198,9 @@ struct V3IntermediateArtifactsStripView: View {
                     .foregroundColor(.mint)
                     .lineLimit(1)
                 Spacer(minLength: 2)
-                Text(String(format: "%.2fms · %.0fm", bev.bevGpuMs, bev.dwaHorizonM))
+                Text(bev.parallaxFusionActive
+                     ? String(format: "✨×%d +%.0f%% · %.2fms", bev.parallaxFramesFused, bev.voxelConfidenceGain * 100.0, bev.bevGpuMs)
+                     : String(format: "%.2fms · %.0fm", bev.bevGpuMs, bev.dwaHorizonM))
                     .font(.system(size: 7.6, weight: .bold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundColor(.mint)

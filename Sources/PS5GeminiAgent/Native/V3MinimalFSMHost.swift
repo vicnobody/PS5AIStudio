@@ -316,6 +316,7 @@ public final class V3MinimalFSMHost {
     private var _activeCallStack: [String] = []
     private var _callCounts: [String: Int] = [:]
     private var _recentTransitions: [[String: Any]] = []
+    private var _spatialMemoryStats: [String: Any] = [:]
 
     private static let preludeJS = """
     globalThis.__FSM_OVERRIDES__ = globalThis.__FSM_OVERRIDES__ || {};
@@ -607,6 +608,35 @@ public final class V3MinimalFSMHost {
         return _recentTransitions
     }
 
+    public var spatialMemoryStats: [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _spatialMemoryStats
+    }
+
+    private static func sanitizeSpatialStats(_ raw: [AnyHashable: Any]) -> [String: Any] {
+        var out: [String: Any] = [:]
+        out.reserveCapacity(raw.count)
+        for (k, v) in raw {
+            guard let key = k as? String, !key.isEmpty else { continue }
+            if let b = v as? Bool {
+                out[key] = b
+            } else if let n = v as? NSNumber {
+                if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                    out[key] = n.boolValue
+                } else {
+                    let d = n.doubleValue
+                    if d.isFinite {
+                        out[key] = (d == d.rounded() && abs(d) < 1e9 && !key.lowercased().contains("pct") && !key.lowercased().contains("deg")) ? Int(d) : (d * 1000.0).rounded() / 1000.0
+                    }
+                }
+            } else if let s = v as? String {
+                out[key] = s
+            }
+        }
+        return out
+    }
+
     public var hasCurrentScript: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -748,6 +778,7 @@ public final class V3MinimalFSMHost {
         _activeCallStack = initialStack
         _callCounts = initialCounts
         _recentTransitions = initialTransitions
+        _spatialMemoryStats = [:]
         lastError = nil
         lock.unlock()
         return .success(())
@@ -952,6 +983,11 @@ public final class V3MinimalFSMHost {
         _activeCallStack = (stop || done) ? [] : rawStack
         _callCounts = Self.normalizeCallCounts(res["callCounts"])
         _recentTransitions = Self.normalizeTransitions(res["recentTransitions"])
+        if let smVal = ctx.objectForKeyedSubscript("__FSM_SPATIAL_MEMORY_STATS__"),
+           !smVal.isUndefined, !smVal.isNull,
+           let smRaw = smVal.toDictionary() {
+            _spatialMemoryStats = Self.sanitizeSpatialStats(smRaw)
+        }
         return MinimalStepResult(action: act, emergencyStop: stop, stopReason: stopReason, guardFlags: flags, taskDone: done, callStack: _activeCallStack)
     }
 }

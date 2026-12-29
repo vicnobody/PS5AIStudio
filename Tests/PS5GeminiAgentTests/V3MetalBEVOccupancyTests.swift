@@ -1614,4 +1614,81 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             try? pngOrbit.write(to: proofDir.appendingPathComponent("cockpit_v2_3dvoxel_orbit_preview.png"))
         }
     }
+
+    func testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // 1. Wide Pitch `[-70°, +25°]` & Steep Top-Down Projection Stability (ZERO blowup / ZERO NaN!)
+        let (depTD, semTD, hmTD, whTD) = try makeOpenRoadFrame(dataType: .float16)
+        // Remove all sky -> fill entire frame with road (`cls 2`) and place a wall strip near left/center (`cls 4`) simulating steep bird's-eye view!
+        setSemRect(semTD, cls: 2, x0: 0, x1: 255, y0: 0, y1: 143, logitHi: 4.5)
+        for y in 0..<144 {
+            for x in 0..<256 {
+                depTD[[0, 0, y, x] as [NSNumber]] = NSNumber(value: Float(0.32 + 0.002 * Double(y)))
+            }
+        }
+        setSemRect(semTD, cls: 4, x0: 24, x1: 66, y0: 24, y1: 112, logitHi: 5.0)
+        for y in 24..<112 {
+            for x in 24..<66 {
+                depTD[[0, 0, y, x] as [NSNumber]] = NSNumber(value: Float(0.68))
+            }
+        }
+        var snapTD = V3BEV25cmSnapshot.empty
+        for i in 0..<18 {
+            snapTD = sensor.update(
+                depthArr: depTD, semArr: semTD, detHmArr: hmTD, detWhArr: whTD,
+                camPitchNorm: 0.90, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 1.0 + Double(i) * 0.05,
+                lxNorm: 0.0, lyNorm: 0.0, rxNorm: 0.0, ryNorm: 0.65,
+                camPitchEstDeg: -52.0, topdownProb: 0.88
+            )
+        }
+        XCTAssertLessThan(snapTD.pitchDeg, -30.0, "Wide pitch MUST unlock steep bird's-eye pitchDeg < -30° (got \(snapTD.pitchDeg))")
+        XCTAssertGreaterThanOrEqual(snapTD.pitchDeg, -70.0, "pitchDeg MUST stay clamped >= -70°")
+        XCTAssertTrue(snapTD.topDownActive, "topDownActive MUST be true when pitchDeg <= -25° || topdownProb >= 0.55")
+        XCTAssertTrue(snapTD.vHorPx.isFinite && snapTD.bestFwdClearM.isFinite && snapTD.frontStaticMax.isFinite, "Steep top-down projection MUST remain finite with zero blowup!")
+        let tdDict = snapTD.toDictionary()
+        XCTAssertNotNil(tdDict["camPitchEst"])
+        XCTAssertNotNil(tdDict["topdownProb"])
+        XCTAssertEqual(tdDict["topDownActive"] as? Bool, true)
+
+        // 2. Low-Speed / Idle ±5° Active Micro-Parallax 3D Voxel Fusion + STRICT Highway OFF Guard!
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semWall, cls: 4, x0: 100, x1: 156, y0: 62, y1: 112, logitHi: 5.0)
+        for y in 62..<112 {
+            for x in 100..<156 {
+                depWall[[0, 0, y, x] as [NSNumber]] = NSNumber(value: Float(0.62))
+            }
+        }
+        // Stationary / idle with gentle ±5° R-stick micro-parallax wobble (`rx = ±0.18`) -> MUST activate & fuse multi-frame voxels!
+        var snapParallax = V3BEV25cmSnapshot.empty
+        for i in 0..<8 {
+            let rxSweep = (i % 2 == 0) ? 0.18 : -0.18
+            snapParallax = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: rxSweep * 0.25, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 10.0 + Double(i) * 0.05,
+                lxNorm: 0.0, lyNorm: 0.0, rxNorm: rxSweep, ryNorm: 0.0,
+                camPitchEstDeg: -4.0, topdownProb: 0.05
+            )
+        }
+        XCTAssertTrue(snapParallax.parallaxFusionActive, "Low-speed/idle ±5° R micro-sweep MUST activate parallaxFusionActive!")
+        XCTAssertGreaterThanOrEqual(snapParallax.parallaxFramesFused, 6, "Must accumulate multi-frame parallax count (got \(snapParallax.parallaxFramesFused))")
+        XCTAssertGreaterThan(snapParallax.staticCells, 0, "Fused wall voxels must remain populated")
+        XCTAssertGreaterThanOrEqual(snapParallax.voxelConfidenceGain, 0.0, "voxelConfidenceGain must be finite >= 0")
+
+        // STRICT Highway Driving Guard (`egoSpeed >= 0.12` / cruising throttle): parallax MUST immediately shut OFF!
+        let snapHighway = sensor.update(
+            depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+            camPitchNorm: 0.0, egoSpeed: 0.42, flowMagMean: 0.055, flowYawRate: 0.05, flowDiv: 0.02,
+            r2Norm: 0.80, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 10.50,
+            lxNorm: 0.0, lyNorm: 0.0, rxNorm: 0.18, ryNorm: 0.0,
+            camPitchEstDeg: -2.0, topdownProb: 0.02
+        )
+        XCTAssertFalse(snapHighway.parallaxFusionActive, "STRICT HIGHWAY GUARD: parallaxFusionActive MUST be FALSE when egoSpeed >= 0.12!")
+        XCTAssertEqual(snapHighway.parallaxFramesFused, 0, "parallaxFramesFused MUST reset to 0 on highway driving!")
+        XCTAssertEqual(snapHighway.voxelConfidenceGain, 0.0, accuracy: 1e-6)
+    }
 }

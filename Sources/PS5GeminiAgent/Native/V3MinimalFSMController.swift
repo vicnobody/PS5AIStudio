@@ -617,6 +617,9 @@ public final class V3MinimalFSMController {
         dict["activeCallStack"] = activeSnapshot ? (h?.activeCallStack ?? []) : []
         dict["callCounts"] = h?.callCounts ?? [:]
         dict["recentTransitions"] = h?.recentTransitions ?? []
+        if let sm = h?.spatialMemoryStats, !sm.isEmpty {
+            dict["spatialMemory"] = sm
+        }
         return dict
     }
 }

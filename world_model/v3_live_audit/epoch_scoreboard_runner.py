@@ -784,6 +784,8 @@ class EpochScoreEngine:
         takeover_act_conf: float = 1.01,
         takeover_ood_conf: float = 1.01,
         v41_nav_cond_active: bool = False,
+        entry_skill: str = "main_loop",
+        entry_cfg: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.epoch_id = int(epoch_id)
         self.duration_sec = int(duration_sec)
@@ -792,6 +794,8 @@ class EpochScoreEngine:
         self.takeover_act_conf: float = float(takeover_act_conf)
         self.takeover_ood_conf: float = float(takeover_ood_conf)
         self.v41_nav_cond_active: bool = bool(v41_nav_cond_active)
+        self.entry_skill: str = str(entry_skill or "main_loop").strip() or "main_loop"
+        self.entry_cfg: Dict[str, Any] = dict(entry_cfg) if isinstance(entry_cfg, dict) else {}
         self.phase = "RUNNING"
         self.score_version: int = 2
 
@@ -828,6 +832,8 @@ class EpochScoreEngine:
         self._latest_hud_cash_usd: Optional[int] = None
         self._crash_events: int = 0
         self._last_crash_t: float = -999.0
+        self._ego_speed_hist_1s: List[Tuple[float, float]] = []
+        self._prev_l5_contact_locked: bool = False
         self._vehicle_active_sec: float = 0.0
         self._steer_flip_count: int = 0
         self._prev_steer_sign: int = 0
@@ -929,6 +935,159 @@ class EpochScoreEngine:
         self.clips: List[Dict[str, Any]] = []
         self.last_obs_summary: Dict[str, Any] = {}
         self._tick_count: int = 0
+
+        # Active-Perception & Spatial-Memory Telemetry (`#2045`)
+        self._ap_pitch_min_deg: Optional[float] = None
+        self._ap_pitch_max_deg: Optional[float] = None
+        self._ap_topdown_sec: float = 0.0
+        self._ap_parallax_active_sec: float = 0.0
+        self._ap_parallax_max_frames: int = 0
+        self._ap_parallax_peak_gain: float = 0.0
+        self._ap_parallax_gain_sum: float = 0.0
+        self._ap_parallax_gain_n: int = 0
+        self._ap_mem_spots: int = 0
+        self._ap_mem_checked: int = 0
+        self._ap_mem_consistent: int = 0
+        self._ap_mem_conflicts: int = 0
+        self._ap_mem_corrected: int = 0
+        self._ap_mem_consistency_pct: Optional[float] = None
+        self._ap_wall_pin_start_t: Optional[float] = None
+        self._ap_wall_pin_reacted: bool = False
+        self._ap_wall_reaction_latencies: List[float] = []
+
+    def _update_active_perception_metrics(
+        self,
+        v3_status: Dict[str, Any],
+        fsm: Dict[str, Any],
+        t_sec: float,
+        dt: float,
+        r2_val: float,
+        l2_val: float,
+        last_tag: str,
+        recent_transitions: List[Any],
+    ) -> None:
+        bev = v3_status.get("bev25cm") if isinstance(v3_status.get("bev25cm"), dict) else {}
+        if bev:
+            if "pitchDeg" in bev and bev.get("pitchDeg") is not None:
+                p_deg = _safe_float(bev.get("pitchDeg"), 0.0)
+                if math.isfinite(p_deg):
+                    if self._ap_pitch_min_deg is None or p_deg < self._ap_pitch_min_deg:
+                        self._ap_pitch_min_deg = p_deg
+                    if self._ap_pitch_max_deg is None or p_deg > self._ap_pitch_max_deg:
+                        self._ap_pitch_max_deg = p_deg
+                    if bool(bev.get("topDownActive")) or p_deg <= -25.0:
+                        self._ap_topdown_sec += dt
+            elif bool(bev.get("topDownActive")):
+                self._ap_topdown_sec += dt
+
+            if bool(bev.get("parallaxFusionActive")):
+                self._ap_parallax_active_sec += dt
+                pf = _safe_int(bev.get("parallaxFramesFused"), 0)
+                if pf > self._ap_parallax_max_frames:
+                    self._ap_parallax_max_frames = pf
+                pg = _safe_float(bev.get("voxelConfidenceGain"), 0.0)
+                if math.isfinite(pg) and pg >= 0.0:
+                    if pg > self._ap_parallax_peak_gain:
+                        self._ap_parallax_peak_gain = pg
+                    self._ap_parallax_gain_sum += pg
+                    self._ap_parallax_gain_n += 1
+
+            # Measure wall-pin / blocked-arc reaction latency (seconds until r2==0 cut or reverse/l2 breakout)
+            wall_hazard = bool(bev.get("l5ContactLocked")) or (
+                bool(bev.get("cmdArcBlocked")) and _safe_float(bev.get("cmdArcClearM"), 99.0) <= 1.50
+            )
+            if wall_hazard:
+                if self._ap_wall_pin_start_t is None:
+                    self._ap_wall_pin_start_t = t_sec
+                    self._ap_wall_pin_reacted = False
+                if (not self._ap_wall_pin_reacted) and (r2_val <= 0.05 or l2_val >= 0.15 or "ego_stuck_rev" in last_tag):
+                    lat = max(0.0, t_sec - float(self._ap_wall_pin_start_t))
+                    self._ap_wall_reaction_latencies.append(round(lat, 3))
+                    if len(self._ap_wall_reaction_latencies) > 200:
+                        self._ap_wall_reaction_latencies = self._ap_wall_reaction_latencies[-200:]
+                    self._ap_wall_pin_reacted = True
+            else:
+                self._ap_wall_pin_start_t = None
+                self._ap_wall_pin_reacted = False
+
+        # Parse spatial memory consistency stats from structured fsm fields OR lastTag / recentTransitions tokens
+        def _absorb_mem_dict(d: Dict[str, Any]) -> None:
+            if not isinstance(d, dict):
+                return
+            for k, attr in (
+                ("memSpots", "_ap_mem_spots"),
+                ("memChecked", "_ap_mem_checked"),
+                ("memConsistent", "_ap_mem_consistent"),
+                ("memConflicts", "_ap_mem_conflicts"),
+                ("memCorrected", "_ap_mem_corrected"),
+            ):
+                if k in d and d.get(k) is not None:
+                    setattr(self, attr, max(getattr(self, attr), _safe_int(d.get(k), 0)))
+            if "memConsistencyPct" in d and d.get("memConsistencyPct") is not None:
+                v = _safe_float(d.get("memConsistencyPct"), -1.0)
+                if 0.0 <= v <= 100.0:
+                    self._ap_mem_consistency_pct = round(v, 2)
+
+        for key in ("spatialMemory", "memoryStats", "activeSpatialExplore"):
+            if isinstance(fsm.get(key), dict):
+                _absorb_mem_dict(fsm[key])
+
+        def _absorb_mem_text(txt: str) -> None:
+            if not txt or "mem" not in txt.lower():
+                return
+            for pat, attr in (
+                (r"memSpots[=:](\d+)", "_ap_mem_spots"),
+                (r"memChecked[=:](\d+)", "_ap_mem_checked"),
+                (r"memConsistent[=:](\d+)", "_ap_mem_consistent"),
+                (r"memConflicts[=:](\d+)", "_ap_mem_conflicts"),
+                (r"memCorrected[=:](\d+)", "_ap_mem_corrected"),
+            ):
+                m = re.search(pat, txt, re.IGNORECASE)
+                if m:
+                    setattr(self, attr, max(getattr(self, attr), int(m.group(1))))
+            m_pct = re.search(r"memConsistencyPct[=:]([0-9]+(?:\.[0-9]+)?)", txt, re.IGNORECASE)
+            if m_pct:
+                v = _safe_float(m_pct.group(1), -1.0)
+                if 0.0 <= v <= 100.0:
+                    self._ap_mem_consistency_pct = round(v, 2)
+
+        _absorb_mem_text(str(fsm.get("lastTag") or ""))
+        for tr in recent_transitions[-6:]:
+            if isinstance(tr, dict):
+                _absorb_mem_text(str(tr.get("reason") or ""))
+                _absorb_mem_text(str(tr.get("tag") or ""))
+
+    def active_perception_summary(self) -> Dict[str, Any]:
+        lats = sorted(self._ap_wall_reaction_latencies)
+        p50_lat = round(lats[len(lats) // 2], 3) if lats else None
+        max_lat = round(lats[-1], 3) if lats else None
+        if self._ap_mem_consistency_pct is not None:
+            cons_pct: Optional[float] = self._ap_mem_consistency_pct
+        elif self._ap_mem_checked > 0:
+            cons_pct = round(100.0 * self._ap_mem_consistent / float(self._ap_mem_checked), 2)
+        else:
+            cons_pct = None
+        mean_gain = round(self._ap_parallax_gain_sum / float(self._ap_parallax_gain_n), 4) if self._ap_parallax_gain_n > 0 else 0.0
+        return {
+            "entrySkill": self.entry_skill,
+            "entryCfg": dict(self.entry_cfg),
+            "pitchMinDeg": round(self._ap_pitch_min_deg, 2) if self._ap_pitch_min_deg is not None else None,
+            "pitchMaxDeg": round(self._ap_pitch_max_deg, 2) if self._ap_pitch_max_deg is not None else None,
+            "topDownSec": round(self._ap_topdown_sec, 1),
+            "parallaxActiveSec": round(self._ap_parallax_active_sec, 1),
+            "parallaxMaxFramesFused": int(self._ap_parallax_max_frames),
+            "parallaxPeakConfGain": round(self._ap_parallax_peak_gain, 4),
+            "parallaxMeanConfGain": mean_gain,
+            "wallReactionCount": len(lats),
+            "wallReactionP50Sec": p50_lat,
+            "wallReactionMaxSec": max_lat,
+            "memSpots": int(self._ap_mem_spots),
+            "memChecked": int(self._ap_mem_checked),
+            "memConsistent": int(self._ap_mem_consistent),
+            "memConflicts": int(self._ap_mem_conflicts),
+            "memCorrected": int(self._ap_mem_corrected),
+            "memConsistencyPct": cons_pct,
+        }
 
     def _mark_checklist(self, stage_id: str, t_sec: float, done: bool = True, active: bool = False) -> None:
         item = self.checklist.get(stage_id)
@@ -1184,7 +1343,19 @@ class EpochScoreEngine:
             self._last_dest_in_minimap_t = t_sec
         audio_obj = v3_status.get("audio") if isinstance(v3_status.get("audio"), dict) else {}
         crash_impact = _safe_float(audio_obj.get("crashImpact"), 0.0)
+        crash_impact_peak_500ms = _safe_float(audio_obj.get("crashImpactPeak500ms"), 0.0)
+        crash_impact_peak_1s = _safe_float(audio_obj.get("crashImpactPeak1s"), 0.0)
+        crash_peak = max(crash_impact, crash_impact_peak_500ms, crash_impact_peak_1s)
         scrape_val = _safe_float(audio_obj.get("scrape"), 0.0)
+        scrape_peak_500ms = _safe_float(audio_obj.get("scrapePeak500ms"), 0.0)
+        scrape_peak_1s = _safe_float(audio_obj.get("scrapePeak1s"), 0.0)
+        scrape_peak = max(scrape_val, scrape_peak_500ms, scrape_peak_1s)
+        bev_for_crash = v3_status.get("bev25cm") if isinstance(v3_status.get("bev25cm"), dict) else (
+            v3_status.get("bev") if isinstance(v3_status.get("bev"), dict) else {}
+        )
+        l5_contact_locked = bool(bev_for_crash.get("l5ContactLocked", False))
+        fresh_l5_onset = l5_contact_locked and (not self._prev_l5_contact_locked)
+        self._prev_l5_contact_locked = l5_contact_locked
 
         call_stack = [str(x).lower() for x in (fsm.get("activeCallStack") or [])]
         last_tag = str(fsm.get("lastTag") or "").lower()
@@ -1196,6 +1367,17 @@ class EpochScoreEngine:
         last_action = fsm.get("lastAction") if isinstance(fsm.get("lastAction"), dict) else {}
         act_cont = v3_status.get("actCont") if isinstance(v3_status.get("actCont"), dict) else {}
         r2_val = max(_safe_float(last_action.get("r2"), 0.0), _safe_float(act_cont.get("r2"), 0.0) / 255.0)
+        l2_val = max(_safe_float(last_action.get("l2"), 0.0), _safe_float(act_cont.get("l2"), 0.0) / 255.0)
+        self._update_active_perception_metrics(
+            v3_status=v3_status,
+            fsm=fsm,
+            t_sec=t_sec,
+            dt=dt,
+            r2_val=r2_val,
+            l2_val=l2_val,
+            last_tag=last_tag,
+            recent_transitions=recent_transitions,
+        )
         if "lx" in last_action and last_action.get("lx") is not None:
             lx_val = _clamp(_safe_float(last_action.get("lx"), 0.0), -1.0, 1.0)
         elif "lx" in act_cont and act_cont.get("lx") is not None:
@@ -1772,10 +1954,21 @@ class EpochScoreEngine:
         if is_mission_menu and ocr_dist_km is not None:
             self._last_waypoint_dist_km = ocr_dist_km
 
-        # V2 Driving Quality Sensors: audio crashes/scrapes, vehicle-only ±0.12 steer flips, cruise speed
+        # V2/V3.4 Driving Quality Sensors: WAV-calibrated peak-hold + kinematic-corroborated crashes, steer flips, cruise speed
+        self._ego_speed_hist_1s.append((t_sec, ego_speed))
+        cutoff_sp_t = t_sec - 1.5
+        self._ego_speed_hist_1s = [(ts, sp) for (ts, sp) in self._ego_speed_hist_1s if ts >= cutoff_sp_t]
+        max_sp_1s = max((sp for (_, sp) in self._ego_speed_hist_1s), default=ego_speed)
+        ego_speed_drop_1s = max(0.0, max_sp_1s - ego_speed)
         if is_vehicle_latched and (not is_menu_or_map) and (not is_idle_cutscene):
             self._vehicle_active_sec += dt
-            if (crash_impact >= 0.55 or scrape_val >= 0.45) and (t_sec - self._last_crash_t) >= 4.0:
+            audio_kinematic_hit = (
+                (crash_peak >= 0.40 or scrape_peak >= 0.25)
+                and (fresh_l5_onset or ego_speed_drop_1s >= 0.10)
+            )
+            strong_audio_hit = (crash_peak >= 0.75) and (max_sp_1s >= 0.10 or l5_contact_locked)
+            hard_l5_wall_hit = l5_contact_locked and (max_sp_1s >= 0.18) and (ego_speed_drop_1s >= 0.15)
+            if (audio_kinematic_hit or strong_audio_hit or hard_l5_wall_hit) and (t_sec - self._last_crash_t) >= 4.0:
                 self._crash_events += 1
                 self._last_crash_t = t_sec
 
@@ -2390,6 +2583,8 @@ class EpochScoreEngine:
             "schemaVersion": 2,
             "scoreVersion": self.score_version,
             "epochId": self.epoch_id,
+            "entrySkill": self.entry_skill,
+            "entryCfg": dict(self.entry_cfg),
             "drivingMode": self.driving_mode,
             "v41NavCondActive": bool(self.v41_nav_cond_active),
             "takeoverActConf": round(self.takeover_act_conf, 4),
@@ -2438,6 +2633,7 @@ class EpochScoreEngine:
             "checklist": [self.checklist[k] for k, _ in CHECKLIST_STAGES],
             "milestones": self.milestones[-80:],
             "clips": self.clips[-20:],
+            "activePerception": self.active_perception_summary(),
             "lastObs": self.last_obs_summary,
             "series": self.series[-650:],
         }
@@ -2446,6 +2642,8 @@ class EpochScoreEngine:
         return {
             "scoreVersion": self.score_version,
             "epochId": self.epoch_id,
+            "entrySkill": self.entry_skill,
+            "entryCfg": dict(self.entry_cfg),
             "drivingMode": self.driving_mode,
             "v41NavCondActive": bool(self.v41_nav_cond_active),
             "takeoverActConf": round(self.takeover_act_conf, 4),
@@ -2479,6 +2677,7 @@ class EpochScoreEngine:
             "clipPaths": [c.get("clipPath", "") for c in self.clips if c.get("clipPath")],
             "topFailureCause": self.top_failure_cause(),
             "deadBreakdownSec": {k: round(v, 1) for k, v in self.dead_breakdown_sec.items()},
+            "activePerception": self.active_perception_summary(),
             "chartPath": str(chart_path) if chart_path else "",
             "chartFile": chart_path.name if chart_path else "",
         }
@@ -3043,9 +3242,14 @@ def _ensure_100pct_sf_and_main_loop(
     takeover_act_conf: Optional[float] = None,
     takeover_ood_conf: float = 0.35,
     v41_nav_cond8: Optional[bool] = None,
+    entry_skill: str = "main_loop",
+    entry_cfg: Optional[Dict[str, Any]] = None,
+    http_fn: Any = _http_json,
 ) -> Dict[str, Any]:
+    clean_entry_skill = str(entry_skill or "main_loop").strip() or "main_loop"
+    clean_entry_cfg: Dict[str, Any] = dict(entry_cfg) if isinstance(entry_cfg, dict) else {}
     if v41_nav_cond8 is None:
-        st_cap, v3_cap = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+        st_cap, v3_cap = http_fn(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
         v41_nav_cond8 = _detect_v41_nav_cond8(v3_cap if st_cap == 200 else None)
     v41_active = bool(hybrid_gf and v41_nav_cond8)
     driving_mode = "hybrid_gf_sf" if hybrid_gf else "sf_100pct"
@@ -3054,6 +3258,8 @@ def _ensure_100pct_sf_and_main_loop(
     eff_ood = round(float(takeover_ood_conf), 4) if hybrid_gf else 1.01
     report: Dict[str, Any] = {
         "ok": True,
+        "entrySkill": clean_entry_skill,
+        "entryCfg": clean_entry_cfg,
         "drivingMode": driving_mode,
         "v41NavCondActive": v41_active,
         "takeoverActConf": eff_act,
@@ -3061,17 +3267,17 @@ def _ensure_100pct_sf_and_main_loop(
         "steps": [],
     }
 
-    # 1. Ensure autoStartMinimalFSM + defaultMinimalFSMEntrySkill = main_loop
-    st, res = _http_json(
+    # 1. Ensure autoStartMinimalFSM + defaultMinimalFSMEntrySkill = clean_entry_skill
+    st, res = http_fn(
         f"{base_url}/api/v3/config",
         method="POST",
-        body={"autoStartMinimalFSM": True, "defaultMinimalFSMEntrySkill": "main_loop"},
+        body={"autoStartMinimalFSM": True, "defaultMinimalFSMEntrySkill": clean_entry_skill},
         timeout=3.0,
     )
-    report["steps"].append({"step": "config", "status": st, "ok": bool(res.get("ok"))})
+    report["steps"].append({"step": "config", "entrySkill": clean_entry_skill, "status": st, "ok": bool(res.get("ok"))})
 
     # 2. Merge & enforce driving mode overrides (default 100% SF 1.01/1.01, or --hybrid-gf Hybrid 2.0/2.5 thresholds)
-    st_get, cur_ov = _http_json(f"{base_url}/api/v3/fsm/overrides", method="GET", timeout=3.0)
+    st_get, cur_ov = http_fn(f"{base_url}/api/v3/fsm/overrides", method="GET", timeout=3.0)
     ov_body, driving_mode, eff_act, eff_ood = _build_driving_overrides_payload(
         cur_ov if (st_get == 200 and isinstance(cur_ov, dict)) else None,
         hybrid_gf=hybrid_gf,
@@ -3079,7 +3285,7 @@ def _ensure_100pct_sf_and_main_loop(
         takeover_ood_conf=takeover_ood_conf,
         v41_nav_cond8=bool(v41_nav_cond8),
     )
-    st_post, res_ov = _http_json(f"{base_url}/api/v3/fsm/overrides", method="POST", body=ov_body, timeout=3.0)
+    st_post, res_ov = http_fn(f"{base_url}/api/v3/fsm/overrides", method="POST", body=ov_body, timeout=3.0)
     report["steps"].append(
         {
             "step": "overrides_hybrid_gf_sf" if hybrid_gf else "overrides_100pct_sf",
@@ -3092,28 +3298,53 @@ def _ensure_100pct_sf_and_main_loop(
         }
     )
 
-    # 3. Optional hot-load from config/fsm/fsm_bundle_manifest.json if present
+    # 3. Optional hot-load from config/fsm/fsm_bundle_manifest.json if present (overriding entrySkill + entryCfg cleanly!)
     if hotload_manifest and BUNDLE_MANIFEST_PATH.exists():
         manifest = _load_json_safe(BUNDLE_MANIFEST_PATH, {})
         if isinstance(manifest, dict):
             req_body = manifest.get("hotReloadRequestBody")
             if isinstance(req_body, dict) and isinstance(req_body.get("scriptPaths"), list) and req_body["scriptPaths"]:
-                st_ld, res_ld = _http_json(
+                load_body = dict(req_body)
+                load_body["entrySkill"] = clean_entry_skill
+                if clean_entry_cfg:
+                    load_body["entryCfg"] = clean_entry_cfg
+                st_ld, res_ld = http_fn(
                     f"{base_url}/api/v3/fsm/load",
                     method="POST",
-                    body=req_body,
+                    body=load_body,
                     timeout=4.0,
                 )
-                report["steps"].append({"step": "hotload_manifest", "status": st_ld, "ok": bool(res_ld.get("ok")), "scripts": len(req_body["scriptPaths"])})
+                report["steps"].append({
+                    "step": "hotload_manifest",
+                    "entrySkill": clean_entry_skill,
+                    "hasEntryCfg": bool(clean_entry_cfg),
+                    "status": st_ld,
+                    "ok": bool(res_ld.get("ok")),
+                    "scripts": len(load_body["scriptPaths"]),
+                })
             elif isinstance(manifest.get("scriptPaths"), list) and manifest["scriptPaths"]:
-                entry_skill = str(manifest.get("entrySkill") or "main_loop")
-                st_ld, res_ld = _http_json(
+                load_body: Dict[str, Any] = {
+                    "entrySkill": clean_entry_skill,
+                    "scriptPaths": list(manifest["scriptPaths"]),
+                    "active": True,
+                    "dryRun": False,
+                }
+                if clean_entry_cfg:
+                    load_body["entryCfg"] = clean_entry_cfg
+                st_ld, res_ld = http_fn(
                     f"{base_url}/api/v3/fsm/load",
                     method="POST",
-                    body={"entrySkill": entry_skill, "scriptPaths": manifest["scriptPaths"], "active": True, "dryRun": False},
+                    body=load_body,
                     timeout=4.0,
                 )
-                report["steps"].append({"step": "hotload_manifest", "status": st_ld, "ok": bool(res_ld.get("ok")), "scripts": len(manifest["scriptPaths"])})
+                report["steps"].append({
+                    "step": "hotload_manifest",
+                    "entrySkill": clean_entry_skill,
+                    "hasEntryCfg": bool(clean_entry_cfg),
+                    "status": st_ld,
+                    "ok": bool(res_ld.get("ok")),
+                    "scripts": len(load_body["scriptPaths"]),
+                })
 
     return report
 
@@ -3515,6 +3746,20 @@ def run_live_epoch(args: argparse.Namespace) -> int:
     hybrid_gf = bool(getattr(args, "hybrid_gf", False))
     cli_takeover_act_conf = getattr(args, "takeover_act_conf", None)
     takeover_ood_conf = float(getattr(args, "takeover_ood_conf", 0.35))
+    entry_skill = str(getattr(args, "entry_skill", None) or "main_loop").strip() or "main_loop"
+    entry_cfg_raw = getattr(args, "entry_cfg_json", None)
+    entry_cfg: Dict[str, Any] = {}
+    if entry_cfg_raw:
+        try:
+            parsed_cfg = json.loads(entry_cfg_raw)
+        except Exception as exc:
+            print(f"[ERROR] Invalid --entry-cfg-json: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(parsed_cfg, dict):
+            print("[ERROR] --entry-cfg-json must decode to a JSON object (dict)", file=sys.stderr)
+            return 2
+        entry_cfg = parsed_cfg
+
     st_cap, v3_cap = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
     v41_nav_cond8 = _detect_v41_nav_cond8(v3_cap if st_cap == 200 else None)
     v41_nav_cond_active = bool(hybrid_gf and v41_nav_cond8)
@@ -3530,6 +3775,8 @@ def run_live_epoch(args: argparse.Namespace) -> int:
         takeover_act_conf=eff_act_conf,
         takeover_ood_conf=eff_ood_conf,
         v41_nav_cond_active=v41_nav_cond_active,
+        entry_skill=entry_skill,
+        entry_cfg=entry_cfg,
     )
     stop_flag = {"stop": False}
 
@@ -3587,7 +3834,8 @@ def run_live_epoch(args: argparse.Namespace) -> int:
 
     print(
         f"[epoch {epoch_id:02d}] Configuring {driving_mode} "
-        f"(takeoverActConf={eff_act_conf:.2f}, takeoverOodConf={eff_ood_conf:.2f}, v41NavCondActive={v41_nav_cond_active}) + main_loop on {base_url} ..."
+        f"(takeoverActConf={eff_act_conf:.2f}, takeoverOodConf={eff_ood_conf:.2f}, v41NavCondActive={v41_nav_cond_active}) "
+        f"+ entrySkill={entry_skill} entryCfg={json.dumps(entry_cfg)} on {base_url} ..."
     )
     setup_rep = _ensure_100pct_sf_and_main_loop(
         base_url,
@@ -3596,6 +3844,8 @@ def run_live_epoch(args: argparse.Namespace) -> int:
         takeover_act_conf=cli_takeover_act_conf,
         takeover_ood_conf=takeover_ood_conf,
         v41_nav_cond8=v41_nav_cond8,
+        entry_skill=entry_skill,
+        entry_cfg=entry_cfg,
     )
     print(f"[epoch {epoch_id:02d}] Setup: {json.dumps(setup_rep)}")
 
@@ -3751,6 +4001,8 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                         takeover_act_conf=cli_takeover_act_conf,
                         takeover_ood_conf=takeover_ood_conf,
                         v41_nav_cond8=v41_nav_cond8,
+                        entry_skill=entry_skill,
+                        entry_cfg=entry_cfg,
                     )
                     _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
                     print(f"[epoch {epoch_id:02d}] FSM Auto-Heal ({stop_r}): {json.dumps(heal_rep)}")
@@ -5314,6 +5566,128 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     )
     assert rep_ok["ok"] is True and rep_ok["attempts"] == 1 and rep_ok["retried"] is False and rep_ok["settle"]["sawLoading"] is True
 
+    # Audit #32: Active-Perception CLI (--entry-skill & --entry-cfg-json) + FSM load forwarding + Spatial-Memory / Pitch / Parallax / Wall-Reaction telemetry
+    parsed_ap_args = parse_args([
+        "--entry-skill", "active_spatial_explore",
+        "--entry-cfg-json", '{"mode":"mixed","roundIndex":3}',
+        "--hybrid-gf",
+    ])
+    assert parsed_ap_args.entry_skill == "active_spatial_explore"
+    assert json.loads(parsed_ap_args.entry_cfg_json) == {"mode": "mixed", "roundIndex": 3}
+
+    ap_calls: List[Tuple[str, Any]] = []
+    def _mock_ap_http(url: str, method: str = "GET", body: Any = None, timeout: float = 2.0) -> Tuple[int, Dict[str, Any]]:
+        ap_calls.append((url.split("/api/")[-1], body))
+        if url.endswith("/api/v3/fsm/overrides") and method == "GET":
+            return 200, {"overrides": {}}
+        return 200, {"ok": True}
+
+    ap_setup = _ensure_100pct_sf_and_main_loop(
+        "http://127.0.0.1:8766",
+        hotload_manifest=True,
+        hybrid_gf=True,
+        v41_nav_cond8=True,
+        entry_skill="active_spatial_explore",
+        entry_cfg={"mode": "mixed", "roundIndex": 3},
+        http_fn=_mock_ap_http,
+    )
+    assert ap_setup["entrySkill"] == "active_spatial_explore"
+    assert ap_setup["entryCfg"] == {"mode": "mixed", "roundIndex": 3}
+    cfg_posts = [b for ep, b in ap_calls if ep == "v3/config" and isinstance(b, dict)]
+    assert cfg_posts and cfg_posts[0]["defaultMinimalFSMEntrySkill"] == "active_spatial_explore"
+    load_posts = [b for ep, b in ap_calls if ep == "v3/fsm/load" and isinstance(b, dict)]
+    if BUNDLE_MANIFEST_PATH.exists():
+        assert load_posts and load_posts[0]["entrySkill"] == "active_spatial_explore"
+        assert load_posts[0]["entryCfg"] == {"mode": "mixed", "roundIndex": 3}
+
+    eng_ap = EpochScoreEngine(
+        epoch_id=999, duration_sec=60,
+        entry_skill="active_spatial_explore",
+        entry_cfg={"mode": "mixed", "roundIndex": 3},
+    )
+    for t_i in range(6):
+        pitch_v = -48.0 if t_i < 2 else (6.5 if t_i == 2 else -2.0)
+        p_active = (t_i in (1, 2))
+        wall_hit = (t_i in (3, 4))
+        eng_ap.step(
+            {
+                "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 1.2,
+                "bev25cm": {
+                    "pitchDeg": pitch_v, "topDownActive": pitch_v <= -25.0,
+                    "parallaxFusionActive": p_active, "parallaxFramesFused": 8 if p_active else 0,
+                    "voxelConfidenceGain": 0.24 if p_active else 0.0,
+                    "l5ContactLocked": wall_hit, "cmdArcBlocked": wall_hit, "cmdArcClearM": 0.9 if wall_hit else 9.0,
+                },
+            },
+            {
+                "active": True, "stepCount": t_i + 1,
+                "activeCallStack": ["active_spatial_explore"],
+                "lastTag": "ap:scan memSpots=4 memChecked=30 memConsistent=27 memConflicts=3 memCorrected=3 memConsistencyPct=90.0" if t_i >= 4 else "ap:scan",
+                "lastAction": {"r2": 0.65 if t_i == 3 else 0.0, "l2": 0.45 if t_i == 4 else 0.0},
+            },
+            dt_sec=1.0,
+        )
+    ap_live = eng_ap.to_live_payload()
+    ap_hist = eng_ap.to_history_entry()
+    ap_sum = ap_live["activePerception"]
+    assert ap_live["entrySkill"] == "active_spatial_explore" and ap_hist["entrySkill"] == "active_spatial_explore"
+    assert ap_sum["pitchMinDeg"] == -48.0 and ap_sum["pitchMaxDeg"] == 6.5 and ap_sum["topDownSec"] == 2.0
+    assert ap_sum["parallaxActiveSec"] == 2.0 and ap_sum["parallaxMaxFramesFused"] == 8 and ap_sum["parallaxPeakConfGain"] == 0.24
+    assert ap_sum["wallReactionCount"] == 1 and ap_sum["wallReactionP50Sec"] == 1.0
+    assert ap_sum["memSpots"] == 4 and ap_sum["memChecked"] == 30 and ap_sum["memConflicts"] == 3 and ap_sum["memCorrected"] == 3 and ap_sum["memConsistencyPct"] == 90.0
+    assert json.loads(json.dumps(ap_live, allow_nan=False))["activePerception"]["memConsistencyPct"] == 90.0
+
+    # Audit #33: V3.4 Honest Crash Counting (1s peak-hold + Audio/Kinematic corroboration + radio-drowned L5 hit + 0 FP EDM radio straight)
+    eng_honest_crash = EpochScoreEngine(epoch_id=97, duration_sec=30)
+    # 1) Clean EDM radio straight (`crashImpactPeak1s=0.48` kick drum with steady `egoSpeed=0.45`, no L5) -> MUST be 0 crashes!
+    for s_i in range(6):
+        eng_honest_crash.step(
+            {
+                "ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle",
+                "motionEma": 3.8, "egoSpeed": 0.45, "gpsDetected": True,
+                "audio": {"crashImpact": 0.12, "crashImpactPeak1s": 0.48, "scrape": 0.0, "scrapePeak1s": 0.05},
+                "bev25cm": {"l5ContactLocked": False},
+            },
+            {"active": True, "stepCount": s_i + 1, "activeCallStack": ["main_loop", "corridor_sf_drive"]},
+            dt_sec=1.0,
+        )
+    assert eng_honest_crash._crash_events == 0, f"Steady EDM kick straight must log 0 crashes, got {eng_honest_crash._crash_events}"
+    # 2) Real SELL #11 42.7ms wall bang (`crashImpact=0.08` decayed at 1Hz poll, `crashImpactPeak1s=0.46` + speed drop 0.45->0.18) -> MUST count 1 crash!
+    eng_honest_crash.step(
+        {
+            "ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle",
+            "motionEma": 1.1, "egoSpeed": 0.18, "gpsDetected": True,
+            "audio": {"crashImpact": 0.08, "crashImpactPeak1s": 0.46, "scrape": 0.0, "scrapePeak1s": 0.10},
+            "bev25cm": {"l5ContactLocked": False},
+        },
+        {"active": True, "stepCount": 7, "activeCallStack": ["main_loop", "corridor_sf_drive"]},
+        dt_sec=1.0,
+    )
+    assert eng_honest_crash._crash_events == 1, f"1s peak-hold + speed-drop hit must count 1 crash, got {eng_honest_crash._crash_events}"
+    # 3) Hard wall impact while radio drowns audio (`crashPeak=0.10`, `l5ContactLocked=True`, speed drop 0.30->0.04 after 4s cooldown) -> MUST count 2nd crash!
+    for s_i in range(4):
+        eng_honest_crash.step(
+            {
+                "ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle",
+                "motionEma": 2.4, "egoSpeed": 0.30, "gpsDetected": True,
+                "audio": {"crashImpact": 0.05, "crashImpactPeak1s": 0.10, "scrape": 0.0, "scrapePeak1s": 0.0},
+                "bev25cm": {"l5ContactLocked": False},
+            },
+            {"active": True, "stepCount": 8 + s_i, "activeCallStack": ["main_loop", "corridor_sf_drive"]},
+            dt_sec=1.0,
+        )
+    eng_honest_crash.step(
+        {
+            "ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle",
+            "motionEma": 0.4, "egoSpeed": 0.04, "gpsDetected": True,
+            "audio": {"crashImpact": 0.05, "crashImpactPeak1s": 0.10, "scrape": 0.0, "scrapePeak1s": 0.0},
+            "bev25cm": {"l5ContactLocked": True},
+        },
+        {"active": True, "stepCount": 12, "activeCallStack": ["main_loop", "corridor_sf_drive"]},
+        dt_sec=1.0,
+    )
+    assert eng_honest_crash._crash_events == 2, f"Radio-drowned L5 wall hit must count 2nd crash, got {eng_honest_crash._crash_events}"
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -5332,7 +5706,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (31/31 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (33/33 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
@@ -5348,6 +5722,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--clip-chunk-sec", type=int, default=90, help="Max bounded 60Hz clip chunk length in seconds (<= 90)")
     p.add_argument("--no-clips", action="store_true", help="Disable 60Hz clip recording")
     p.add_argument("--no-hotload", action="store_true", help="Skip auto hot-loading fsm_bundle_manifest.json")
+    p.add_argument("--entry-skill", default="main_loop", help="FSM entry skill name (default: main_loop; e.g. active_spatial_explore)")
+    p.add_argument("--entry-cfg-json", default=None, help="Optional JSON object string passed as entryCfg to /api/v3/fsm/load")
     p.add_argument("--hybrid-gf", action="store_true", help="Enable Hybrid 2.0/2.5 GF+SF driving mode (auto-sets v41NavCondActive=true + 0.48 default when caps.navCond8==true, else 0.60)")
     p.add_argument("--takeover-act-conf", type=float, default=None, help="Hybrid takeoverActConf threshold when --hybrid-gf is set (auto: 0.48 for V4.1 navCond8, 0.60 for V4.0)")
     p.add_argument("--takeover-ood-conf", type=float, default=0.35, help="Hybrid takeoverOodConf threshold when --hybrid-gf is set (default 0.35)")

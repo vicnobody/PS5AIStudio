@@ -27,6 +27,18 @@ public struct V3AudioSnapshot: Codable, Equatable, Sendable {
     public let npcYell: Double
     /// Highest active event above threshold (`"none" | "crash" | "scrape" | "tire_screech" | "siren" | "npc_yell" | "horn"`).
     public let topEvent: String
+    /// Rolling `~0.51s` (12-hop) peak-hold envelope of `crashImpact` in `[0, 1]` (prevents 30Hz FSM / UI miss on 42.7ms wall bangs).
+    public let crashImpactPeak500ms: Double
+    /// Rolling `~1.02s` (24-hop) peak-hold envelope of `crashImpact` in `[0, 1]` (prevents 1Hz scoreboard aliasing on 42.7ms wall bangs).
+    public let crashImpactPeak1s: Double
+    /// Rolling `~0.51s` (12-hop) peak-hold envelope of `scrape` in `[0, 1]`.
+    public let scrapePeak500ms: Double
+    /// Rolling `~1.02s` (24-hop) peak-hold envelope of `scrape` in `[0, 1]`.
+    public let scrapePeak1s: Double
+    /// Rolling `~0.51s` (12-hop) peak-hold envelope of `tireScreech` in `[0, 1]`.
+    public let tireScreechPeak500ms: Double
+    /// Rolling `~1.02s` (24-hop) peak-hold envelope of `tireScreech` in `[0, 1]`.
+    public let tireScreechPeak1s: Double
 
     public init(
         active: Bool = false,
@@ -38,7 +50,13 @@ public struct V3AudioSnapshot: Codable, Equatable, Sendable {
         scrape: Double = 0.0,
         horn: Double = 0.0,
         npcYell: Double = 0.0,
-        topEvent: String = "none"
+        topEvent: String = "none",
+        crashImpactPeak500ms: Double = 0.0,
+        crashImpactPeak1s: Double = 0.0,
+        scrapePeak500ms: Double = 0.0,
+        scrapePeak1s: Double = 0.0,
+        tireScreechPeak500ms: Double = 0.0,
+        tireScreechPeak1s: Double = 0.0
     ) {
         let clamp01: (Double) -> Double = { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0 }
         self.active = active
@@ -51,6 +69,39 @@ public struct V3AudioSnapshot: Codable, Equatable, Sendable {
         self.horn = clamp01(horn)
         self.npcYell = clamp01(npcYell)
         self.topEvent = topEvent.isEmpty ? "none" : topEvent
+        self.crashImpactPeak500ms = clamp01(max(crashImpact, crashImpactPeak500ms))
+        self.crashImpactPeak1s = clamp01(max(self.crashImpactPeak500ms, crashImpactPeak1s))
+        self.scrapePeak500ms = clamp01(max(scrape, scrapePeak500ms))
+        self.scrapePeak1s = clamp01(max(self.scrapePeak500ms, scrapePeak1s))
+        self.tireScreechPeak500ms = clamp01(max(tireScreech, tireScreechPeak500ms))
+        self.tireScreechPeak1s = clamp01(max(self.tireScreechPeak500ms, tireScreechPeak1s))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case active, rmsDb, engineRpm, tireScreech, siren, crashImpact, scrape, horn, npcYell, topEvent
+        case crashImpactPeak500ms, crashImpactPeak1s, scrapePeak500ms, scrapePeak1s, tireScreechPeak500ms, tireScreechPeak1s
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            active: try c.decodeIfPresent(Bool.self, forKey: .active) ?? false,
+            rmsDb: try c.decodeIfPresent(Double.self, forKey: .rmsDb) ?? -80.0,
+            engineRpm: try c.decodeIfPresent(Double.self, forKey: .engineRpm) ?? 0.0,
+            tireScreech: try c.decodeIfPresent(Double.self, forKey: .tireScreech) ?? 0.0,
+            siren: try c.decodeIfPresent(Double.self, forKey: .siren) ?? 0.0,
+            crashImpact: try c.decodeIfPresent(Double.self, forKey: .crashImpact) ?? 0.0,
+            scrape: try c.decodeIfPresent(Double.self, forKey: .scrape) ?? 0.0,
+            horn: try c.decodeIfPresent(Double.self, forKey: .horn) ?? 0.0,
+            npcYell: try c.decodeIfPresent(Double.self, forKey: .npcYell) ?? 0.0,
+            topEvent: try c.decodeIfPresent(String.self, forKey: .topEvent) ?? "none",
+            crashImpactPeak500ms: try c.decodeIfPresent(Double.self, forKey: .crashImpactPeak500ms) ?? 0.0,
+            crashImpactPeak1s: try c.decodeIfPresent(Double.self, forKey: .crashImpactPeak1s) ?? 0.0,
+            scrapePeak500ms: try c.decodeIfPresent(Double.self, forKey: .scrapePeak500ms) ?? 0.0,
+            scrapePeak1s: try c.decodeIfPresent(Double.self, forKey: .scrapePeak1s) ?? 0.0,
+            tireScreechPeak500ms: try c.decodeIfPresent(Double.self, forKey: .tireScreechPeak500ms) ?? 0.0,
+            tireScreechPeak1s: try c.decodeIfPresent(Double.self, forKey: .tireScreechPeak1s) ?? 0.0
+        )
     }
 
     public static let empty = V3AudioSnapshot()
@@ -67,7 +118,13 @@ public struct V3AudioSnapshot: Codable, Equatable, Sendable {
             "scrape": r3(scrape),
             "horn": r3(horn),
             "npcYell": r3(npcYell),
-            "topEvent": topEvent
+            "topEvent": topEvent,
+            "crashImpactPeak500ms": r3(crashImpactPeak500ms),
+            "crashImpactPeak1s": r3(crashImpactPeak1s),
+            "scrapePeak500ms": r3(scrapePeak500ms),
+            "scrapePeak1s": r3(scrapePeak1s),
+            "tireScreechPeak500ms": r3(tireScreechPeak500ms),
+            "tireScreechPeak1s": r3(tireScreechPeak1s)
         ]
     }
 }
@@ -79,6 +136,9 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
     private static let halfN = 1024
     private static let sirenHistoryLen = 24
     private static let hornHistoryLen = 6
+    private static let peakHold500msHops = 12
+    private static let peakHold1sHops = 24
+    private static let speechDutyWindowHops = 94
 
     private struct State {
         var hopBuffer: [Float]
@@ -103,6 +163,21 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
         var hornHistIdx: Int = 0
         var hornStreak: Int = 0
         var scrapeStreak: Int = 0
+        var screechTonalStreak: Int = 0
+        var screechBurnoutStreak: Int = 0
+
+        // Rolling 24-hop (~1.02s) peak-hold ring buffers (0 heap allocations in hot path)
+        var crashPeakHist: [Double]
+        var scrapePeakHist: [Double]
+        var screechPeakHist: [Double]
+        var peakHistIdx: Int = 0
+        var peakHistCount: Int = 0
+
+        // Rolling 94-hop (~4.0s) speech-band duty-cycle ring buffer (suppresses continuous radio vocals)
+        var speechDutyHist: [UInt8]
+        var speechDutyIdx: Int = 0
+        var speechDutyCount: Int = 0
+        var speechDutySum: Int = 0
 
         // Smoothed event envelopes
         var engineRpm: Double = 0.0
@@ -130,6 +205,10 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
             prevMag = [Float](repeating: 0, count: V3AudioEventAnalyzer.halfN)
             sirenFreqHist = [Double](repeating: 0, count: V3AudioEventAnalyzer.sirenHistoryLen)
             hornFreqHist = [Double](repeating: 0, count: V3AudioEventAnalyzer.hornHistoryLen)
+            crashPeakHist = [Double](repeating: 0, count: V3AudioEventAnalyzer.peakHold1sHops)
+            scrapePeakHist = [Double](repeating: 0, count: V3AudioEventAnalyzer.peakHold1sHops)
+            screechPeakHist = [Double](repeating: 0, count: V3AudioEventAnalyzer.peakHold1sHops)
+            speechDutyHist = [UInt8](repeating: 0, count: V3AudioEventAnalyzer.speechDutyWindowHops)
         }
     }
 
@@ -218,6 +297,54 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
 
     // MARK: - Private vDSP FFT & Acoustic Event Detectors
 
+    @inline(__always)
+    private func recordPeakHoldAndDutyLocked(
+        _ st: inout State,
+        crashVal: Double,
+        scrapeVal: Double,
+        screechVal: Double,
+        speechBandActive: UInt8
+    ) -> (crash500: Double, crash1s: Double, scrape500: Double, scrape1s: Double, screech500: Double, screech1s: Double) {
+        let pIdx = st.peakHistIdx
+        st.crashPeakHist[pIdx] = crashVal
+        st.scrapePeakHist[pIdx] = scrapeVal
+        st.screechPeakHist[pIdx] = screechVal
+        st.peakHistIdx = (pIdx + 1) % Self.peakHold1sHops
+        st.peakHistCount = min(Self.peakHold1sHops, st.peakHistCount + 1)
+
+        // Update 94-hop (~4.0s) O(1) speech-band duty ring buffer
+        let dIdx = st.speechDutyIdx
+        if st.speechDutyCount >= Self.speechDutyWindowHops {
+            st.speechDutySum -= Int(st.speechDutyHist[dIdx])
+        } else {
+            st.speechDutyCount += 1
+        }
+        st.speechDutyHist[dIdx] = speechBandActive
+        st.speechDutySum += Int(speechBandActive)
+        st.speechDutyIdx = (dIdx + 1) % Self.speechDutyWindowHops
+
+        var c500 = 0.0, c1s = 0.0
+        var s500 = 0.0, s1s = 0.0
+        var t500 = 0.0, t1s = 0.0
+        let total = st.peakHistCount
+        let cap500 = min(total, Self.peakHold500msHops)
+        for offset in 0..<total {
+            let slot = (pIdx - offset + Self.peakHold1sHops) % Self.peakHold1sHops
+            let cv = st.crashPeakHist[slot]
+            let sv = st.scrapePeakHist[slot]
+            let tv = st.screechPeakHist[slot]
+            if cv > c1s { c1s = cv }
+            if sv > s1s { s1s = sv }
+            if tv > t1s { t1s = tv }
+            if offset < cap500 {
+                if cv > c500 { c500 = cv }
+                if sv > s500 { s500 = sv }
+                if tv > t500 { t500 = tv }
+            }
+        }
+        return (c500, c1s, s500, s1s, t500, t1s)
+    }
+
     private func analyzeHopLocked(_ st: inout State, sampleRate: Double) {
         let n = Self.fftSize
         let halfN = Self.halfN
@@ -231,7 +358,7 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
         let peak = Double(peakF)
         let rmsDb = max(-80.0, 20.0 * log10(max(rms, 1e-4)))
 
-        // Strict silence gate -> guaranteed 0% FP on silence!
+        // Strict silence gate -> guaranteed 0% FP on silence while preserving prior rolling peak-hold decay!
         if rmsDb < -52.0 || rms < 0.0025 {
             st.prevRmsEma = st.prevRmsEma * 0.85 + rms * 0.15
             st.engineRpm = 0.0
@@ -243,10 +370,23 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
             st.npcYell = 0.0
             st.hornStreak = 0
             st.scrapeStreak = 0
+            st.screechTonalStreak = 0
+            st.screechBurnoutStreak = 0
             st.sirenFreqHist[st.sirenHistIdx] = 0
             st.sirenHistIdx = (st.sirenHistIdx + 1) % Self.sirenHistoryLen
             st.hasPrevMag = false
-            st.latest = V3AudioSnapshot(active: true, rmsDb: rmsDb, topEvent: "none")
+            let peaks = recordPeakHoldAndDutyLocked(&st, crashVal: 0.0, scrapeVal: 0.0, screechVal: 0.0, speechBandActive: 0)
+            st.latest = V3AudioSnapshot(
+                active: true,
+                rmsDb: rmsDb,
+                topEvent: "none",
+                crashImpactPeak500ms: peaks.crash500,
+                crashImpactPeak1s: peaks.crash1s,
+                scrapePeak500ms: peaks.scrape500,
+                scrapePeak1s: peaks.scrape1s,
+                tireScreechPeak500ms: peaks.screech500,
+                tireScreechPeak1s: peaks.screech1s
+            )
             return
         }
 
@@ -312,7 +452,7 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
         }
         let k35 = bin(35), k50 = bin(50), k250 = bin(250), k300 = bin(300), k350 = bin(350)
         let k600 = bin(600), k650 = bin(650), k800 = bin(800), k900 = bin(900)
-        let k1800 = bin(1800), k1900 = bin(1900), k3000 = bin(3000), k4200 = bin(4200), k4500 = bin(4500), k12k = bin(12000)
+        let k1800 = bin(1800), k1900 = bin(1900), k3000 = bin(3000), k4200 = bin(4200), k4500 = bin(4500), k8000 = bin(8000), k12k = bin(12000)
 
         var fluxSum = 0.0
         var magSum = 0.0
@@ -359,6 +499,7 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
         let speechS = bandStats(k300, k3000, peakHalfWidth: 1)
         let scrapeS = bandStats(k800, k4500, peakHalfWidth: 2)
         let screechS = bandStats(k1800, k4200, peakHalfWidth: 1)
+        let hiS = bandStats(k1800, k8000, peakHalfWidth: 1)
 
         // Formant sub-bands inside speech (`300-900`, `900-1900`, `1900-3000 Hz`)
         let f1E = bandStats(k300, k900).energy
@@ -375,12 +516,29 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
             ? clamp01((lowDb + 48.0) / 26.0) * clamp01((lowRatio - 0.16) / 0.45)
             : 0.0
 
-        // 4) Detector B: Tire Screech (`1.8–4.2 kHz` high-Q narrowband tonal)
+        // 4) Detector B: Tire Screech (V3.4 WAV-calibrated: sustained >=4-hop narrowband squeal OR broadband 1.8–8kHz rubber burnout hiss!)
         let screechRatio = screechS.energy / totE
         let screechPeakRatio = screechS.peakEnergy / max(screechS.energy, 1e-11)
-        let rawScreech = (screechRatio >= 0.28 && screechPeakRatio >= 0.42 && screechS.sfm <= 0.24)
-            ? loudGate * clamp01((screechRatio - 0.22) / 0.40) * clamp01((screechPeakRatio - 0.35) / 0.35) * clamp01((0.26 - screechS.sfm) / 0.18)
+        let isScreechTonal = (screechRatio >= 0.26 && screechPeakRatio >= 0.42 && screechS.sfm <= 0.24 && rmsDb >= -42.0)
+        if isScreechTonal {
+            st.screechTonalStreak = min(20, st.screechTonalStreak + 1)
+        } else {
+            st.screechTonalStreak = 0
+        }
+        let rawScreechTonal = (isScreechTonal && st.screechTonalStreak >= 4)
+            ? loudGate * clamp01((screechRatio - 0.20) / 0.38) * clamp01((screechPeakRatio - 0.35) / 0.35) * clamp01((0.26 - screechS.sfm) / 0.18)
             : 0.0
+        let hiRatio = hiS.energy / totE
+        let isScreechBurnout = (hiRatio >= 0.24 && hiS.sfm >= 0.12 && screechRatio >= 0.24 && lowRatio >= 0.15 && rmsDb >= -34.0)
+        if isScreechBurnout {
+            st.screechBurnoutStreak = min(20, st.screechBurnoutStreak + 1)
+        } else {
+            st.screechBurnoutStreak = max(0, st.screechBurnoutStreak - 1)
+        }
+        let rawScreechBurnout = (isScreechBurnout && st.screechBurnoutStreak >= 3)
+            ? clamp01((rmsDb + 36.0) / 16.0) * (0.50 * clamp01((hiRatio - 0.14) / 0.20) + 0.50 * clamp01((screechRatio - 0.14) / 0.18))
+            : 0.0
+        let rawScreech = max(rawScreechTonal, rawScreechBurnout)
 
         // 5) Detector C: Police Siren (`600–1,800 Hz` periodic FM wail/yelp sweep)
         let sirenRatio = sirenS.energy / totE
@@ -416,32 +574,33 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
             ? loudGate * clamp01((sRange - 120.0) / 360.0) * clamp01(Double(sweepSteps) / 7.0)
             : 0.0
 
-        // 6) Detector D: Crash Impact (broadband `< 350 Hz` transient impulse + high crest/sub-block/flux)
+        // 6) Detector D: Crash Impact (V3.4 WAV-calibrated: EDM-kick veto + softened transient ramps + no 4-way product collapse!)
+        let scrapeRatio = scrapeS.energy / totE
+        let scrapePeakRatio = scrapeS.peakEnergy / max(scrapeS.energy, 1e-11)
         let subCrashRatio = subCrashS.energy / totE
         let peakDb = max(-80.0, 20.0 * log10(max(peak, 1e-4)))
         let impactDb = max(rmsDb, peakDb - 8.0)
+        let isEdmKick = (subCrashRatio > 0.85 && scrapeRatio < 0.08 && crest < 3.2 && subBlockSpike < 2.2)
         let transientStrength = max(
-            clamp01((crest - 3.2) / 2.2),
-            max(clamp01((subBlockSpike - 2.0) / 1.8), clamp01((rmsJumpRatio - 2.2) / 2.2))
+            clamp01((crest - 3.0) / 1.8),
+            max(clamp01((subBlockSpike - 1.85) / 1.5), clamp01((rmsJumpRatio - 1.95) / 1.8))
         )
-        let rawCrash = (rmsDb >= -28.0 && subCrashRatio >= 0.18 && transientStrength >= 0.35 && spectralFlux >= 0.25)
-            ? clamp01((impactDb + 28.0) / 20.0) * clamp01(subCrashRatio / 0.30) * transientStrength * clamp01(spectralFlux / 0.38)
+        let rawCrash = (!isEdmKick && rmsDb >= -28.0 && subCrashRatio >= 0.18 && transientStrength >= 0.30 && spectralFlux >= 0.25)
+            ? clamp01(clamp01((impactDb + 26.0) / 16.0) * clamp01(subCrashRatio / 0.26) * transientStrength * (0.55 + 0.45 * clamp01(spectralFlux / 0.35)))
             : 0.0
 
-        // 7) Detector E: Metallic / Concrete Scrape (sustained `800–4,500 Hz` high-flatness broadband grinding)
-        let scrapeRatio = scrapeS.energy / totE
-        let scrapePeakRatio = scrapeS.peakEnergy / max(scrapeS.energy, 1e-11)
-        let isScrapeFrame = (scrapeRatio >= 0.35 && scrapeS.sfm >= 0.34 && scrapePeakRatio <= 0.28 && crest <= 5.2 && rmsDb >= -40.0)
+        // 7) Detector E: Metallic / Concrete Scrape (V3.4 WAV-calibrated for engine/radio floor)
+        let isScrapeFrame = (scrapeRatio >= 0.26 && scrapeS.sfm >= 0.28 && scrapePeakRatio <= 0.26 && crest <= 5.0 && rmsDb >= -38.0)
         if isScrapeFrame {
             st.scrapeStreak = min(20, st.scrapeStreak + 1)
         } else {
             st.scrapeStreak = max(0, st.scrapeStreak - 1)
         }
         let rawScrape = (isScrapeFrame && st.scrapeStreak >= 2)
-            ? loudGate * clamp01((scrapeRatio - 0.28) / 0.35) * clamp01((scrapeS.sfm - 0.30) / 0.24)
+            ? clamp01((rmsDb + 40.0) / 20.0) * clamp01((scrapeRatio - 0.20) / 0.30) * clamp01((scrapeS.sfm - 0.24) / 0.22)
             : 0.0
 
-        // 8) Detector F: Car Horn (steady `350–650 Hz` tonal / dual-tone harmonic, stable pitch)
+        // 8) Detector F: Car Horn (V3.4 WAV-calibrated: dual-tone pitch tolerance widened 85 -> 180 Hz)
         let hornRatio = hornS.energy / totE
         // Top-6 energy in horn band covers dual-tone (e.g., 400 Hz + 500 Hz = 2 separate peaks of 3 bins each!)
         var hornTop6 = 0.0
@@ -456,7 +615,7 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
             else if p > h6 { h6 = p }
         }
         hornTop6 = (h1 + h2 + h3 + h4 + h5 + h6) / max(hornS.energy, 1e-11)
-        let isHornTone = (hornRatio >= 0.26 && hornTop6 >= 0.55 && hornS.sfm <= 0.24 && rmsDb >= -40.0)
+        let isHornTone = (hornRatio >= 0.24 && hornTop6 >= 0.55 && hornS.sfm <= 0.28 && rmsDb >= -40.0)
         let hornPeakHz = isHornTone ? (Double(hornS.peakBin) * df) : 0.0
         st.hornFreqHist[st.hornHistIdx] = hornPeakHz
         st.hornHistIdx = (st.hornHistIdx + 1) % Self.hornHistoryLen
@@ -471,29 +630,32 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
             if hz < hMin { hMin = hz }
             if hz > hMax { hMax = hz }
         }
-        let hornStable = (hCnt >= 3 && (hMax - hMin) <= 85.0)
+        let hornStable = (hCnt >= 3 && (hMax - hMin) <= 180.0)
         let rawHorn = (isHornTone && st.hornStreak >= 3 && hornStable && rawSiren < 0.25)
-            ? loudGate * clamp01((hornRatio - 0.22) / 0.35) * clamp01((0.26 - hornS.sfm) / 0.18)
+            ? loudGate * clamp01((hornRatio - 0.20) / 0.35) * clamp01((0.30 - hornS.sfm) / 0.20)
             : 0.0
 
-        // 9) Detector G: NPC Yell (sudden `300–3,000 Hz` multi-formant vocal shouting burst)
+        // 9) Detector G: NPC Yell (V3.4 WAV-calibrated: removes bare spectralFlux radio trigger + 4.0s speech-band duty gate!)
         let speechRatio = speechS.energy / totE
         let speechPeakRatio = speechS.peakEnergy / max(speechS.energy, 1e-11)
         let fActive = (f1E >= speechS.energy * 0.10 ? 1 : 0)
             + (f2E >= speechS.energy * 0.10 ? 1 : 0)
             + (f3E >= speechS.energy * 0.08 ? 1 : 0)
+        let isSpeechBandActive: UInt8 = (speechRatio >= 0.50 && fActive >= 2 && speechS.sfm <= 0.34 && rmsDb >= -38.0) ? 1 : 0
+        let speechDuty = st.speechDutyCount > 0 ? (Double(st.speechDutySum) / Double(st.speechDutyCount)) : 0.0
+        let yellRmsFloor = (st.speechDutyCount >= 24 && speechDuty > 0.60) ? -20.0 : -26.0
         let vocalBurst = max(
-            clamp01((rmsJumpRatio - 1.35) / 1.4),
-            max(clamp01((spectralFlux - 0.18) / 0.28), clamp01((subBlockSpike - 1.35) / 1.2))
+            clamp01((rmsJumpRatio - 1.45) / 1.35),
+            clamp01((subBlockSpike - 1.55) / 1.15)
         )
         let nonVocalDominant = max(rawCrash, max(rawScreech, max(rawSiren, max(rawScrape, rawHorn))))
-        let rawYell = (rmsDb >= -32.0 && speechRatio >= 0.55 && fActive >= 2
+        let rawYell = (rmsDb >= yellRmsFloor && speechRatio >= 0.55 && fActive >= 2
                        && speechPeakRatio <= 0.65 && speechS.sfm >= 0.03 && speechS.sfm <= 0.34
                        && vocalBurst >= 0.30 && nonVocalDominant < 0.35)
             ? clamp01((rmsDb + 34.0) / 18.0) * clamp01((speechRatio - 0.45) / 0.35) * vocalBurst
             : 0.0
 
-        // 10) Smooth fast-attack / bounded-decay envelopes
+        // 10) Smooth fast-attack / bounded-decay envelopes + 500ms / 1.0s rolling peak-hold rings
         st.engineRpm = rawEngine >= st.engineRpm ? (st.engineRpm * 0.45 + rawEngine * 0.55) : (st.engineRpm * 0.78 + rawEngine * 0.22)
         st.tireScreech = max(rawScreech, st.tireScreech * 0.72)
         st.siren = rawSiren >= st.siren ? (st.siren * 0.35 + rawSiren * 0.65) : (st.siren * 0.85)
@@ -501,6 +663,14 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
         st.scrape = rawScrape >= st.scrape ? (st.scrape * 0.35 + rawScrape * 0.65) : (st.scrape * 0.74)
         st.horn = rawHorn >= st.horn ? (st.horn * 0.35 + rawHorn * 0.65) : (st.horn * 0.74)
         st.npcYell = max(rawYell, st.npcYell * 0.76)
+
+        let peaks = recordPeakHoldAndDutyLocked(
+            &st,
+            crashVal: rawCrash,
+            scrapeVal: rawScrape,
+            screechVal: rawScreech,
+            speechBandActive: isSpeechBandActive
+        )
 
         // Pick dominant alert event (`>= 0.35`)
         var topEvent = "none"
@@ -535,7 +705,13 @@ public final class V3AudioEventAnalyzer: @unchecked Sendable {
             scrape: st.scrape,
             horn: st.horn,
             npcYell: st.npcYell,
-            topEvent: topEvent
+            topEvent: topEvent,
+            crashImpactPeak500ms: peaks.crash500,
+            crashImpactPeak1s: peaks.crash1s,
+            scrapePeak500ms: peaks.scrape500,
+            scrapePeak1s: peaks.scrape1s,
+            tireScreechPeak500ms: peaks.screech500,
+            tireScreechPeak1s: peaks.screech1s
         )
     }
 }

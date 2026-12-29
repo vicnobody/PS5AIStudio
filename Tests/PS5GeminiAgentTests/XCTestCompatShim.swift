@@ -362,6 +362,15 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev25cm_cockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() }
     }
+    @Test func bev25cm_v34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion() }
+    }
+    @Test func audio_stage565DetectorsAndZeroSilenceFP() throws {
+        try runSkipping { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }
+    }
+    @Test func audio_v34RecalibrationPeakHoldAndRadioRejection() throws {
+        try runSkipping { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }
+    }
 }
 
 @_cdecl("ps5_run_all_tests")
@@ -423,6 +432,9 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV332CmdArcBlockedEmptyCurvedBoundaryVsRealObstacle", { try V3MetalBEVOccupancyTests().testV332CmdArcBlockedEmptyCurvedBoundaryVsRealObstacle() }),
         ("V3MetalBEVOccupancyTests.testMetalBEVSpeedBenchmarkUnder0p5ms", { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }),
         ("V3MetalBEVOccupancyTests.testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark", { try V3MetalBEVOccupancyTests().testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() }),
+        ("V3MetalBEVOccupancyTests.testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion", { try V3MetalBEVOccupancyTests().testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion() }),
+        ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
+        ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
     var passed = 0
