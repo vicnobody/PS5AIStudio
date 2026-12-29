@@ -189,6 +189,7 @@
         ryBirdseyeSign: 1.0,
         pitchMinDeg: null,
         pitchMaxDeg: null,
+        deadCarBailouts: 0,
       },
       worldToCell: function (wx, wy) {
         const gx = Math.floor(wx / CELL_M) + HALF_GRID;
@@ -731,6 +732,42 @@
       ",memConsistencyPct=" + (Number.isFinite(Number(st.memConsistencyPct)) ? Number(st.memConsistencyPct).toFixed(1) : "100.0");
   }
 
+  function hasPassengerWatchOcr(obs) {
+    const sample = obs && Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample : null;
+    if (!sample || sample.length === 0) return false;
+    for (let i = 0; i < sample.length; i++) {
+      const tok = String(sample[i] || "");
+      if (tok.indexOf("觀看") >= 0) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Evaluates whether a driving exploration slice was trapped in a dead-engine,
+   * stuck passenger-seat (`觀看`/`R3`), or motionless vehicle (ignoring hallucinated `egoSpeed`!).
+   */
+  function evaluateDeadVehicleSlice(m) {
+    if (!m || typeof m !== "object") return { dead: false, reason: "" };
+    if (m.deadAudioEngineSec >= 8.0) {
+      return { dead: true, reason: "dead_audio_engine" };
+    }
+    if ((m.switchSeatSec >= 0.40 && m.watchAfterSwitchSec >= 2.0) || (m.watchOcrSec >= 6.0 && m.motionlessSec >= 5.0)) {
+      return { dead: true, reason: "passenger_seat_watch_trapped" };
+    }
+    if (m.motionlessSec >= 10.0) {
+      return { dead: true, reason: "motionless_car_stall" };
+    }
+    if (m.sliceFinished && m.sliceSec >= 6.0 && m.flowCount >= 10 && m.rfdCount >= 10) {
+      if (m.meanFlow < 0.0070 && m.meanRfd < 3.0) {
+        return { dead: true, reason: "zero_progress_slice" };
+      }
+      if (m.audioCount >= 10 && m.meanEngineRpm < 0.25 && m.meanRmsDb < -40.0 && m.meanFlow < 0.0085 && m.meanRfd < 4.0) {
+        return { dead: true, reason: "dead_audio_engine_slice" };
+      }
+    }
+    return { dead: false, reason: "" };
+  }
+
   function resolveDrivingSliceSec(mode, cfgVal) {
     const defSec = (mode === "driving") ? 25.0 : 15.0;
     return clamp(readFinite(cfgVal, defSec), 6.0, 45.0);
@@ -789,16 +826,29 @@
       }
     }
 
-    function* ensureOnFootDismount() {
-      // P1 #2 (#2051): Guarantee vehicle is stopped & exited (`s1 !== "in_vehicle"`) before any on-foot scan or walk!
+    function* ensureOnFootDismount(dismountOpts) {
+      // P1 #2 (#2051) + v216 (#2082): Guarantee vehicle is stopped & exited (`s1 !== "in_vehicle"`).
+      // When `skipBrakeIfStationary` is true (dead/parked car bailout where neural `egoSpeed` can falsely read 0.20..0.37),
+      // skip braking if live flow/frameDiff prove the vehicle is already physically stationary!
+      const dOpts = dismountOpts && typeof dismountOpts === "object" ? dismountOpts : {};
       for (let attempt = 0; attempt < 2 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle"; attempt++) {
-        let brkT = 0.0;
-        const brkTag = formatSpatialTag("pos:spatial_dismount_brake", grid.stats);
-        while (brkT < 1.20 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle" && readFinite(ctx.obs.egoSpeed, 0.0) >= 0.08) {
-          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.65, buttons: [], stage: "driving", tag: brkTag };
-          const dt = stepDt(ctx.obs);
-          brkT += dt;
-          elapsed += dt;
+        const o0 = ctx.obs || {};
+        const hasFl0 = o0.flowMagMean !== undefined && o0.flowMagMean !== null && Number.isFinite(Number(o0.flowMagMean));
+        const hasRfd0 = o0.rawFrameDiff !== undefined && o0.rawFrameDiff !== null && Number.isFinite(Number(o0.rawFrameDiff));
+        const physStationary = Boolean(
+          dOpts.skipBrakeIfStationary === true &&
+          (!hasFl0 || Number(o0.flowMagMean) < 0.0070) &&
+          (!hasRfd0 || Number(o0.rawFrameDiff) < 3.5)
+        );
+        if (!physStationary) {
+          let brkT = 0.0;
+          const brkTag = formatSpatialTag("pos:spatial_dismount_brake", grid.stats);
+          while (brkT < 1.20 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle" && readFinite(ctx.obs.egoSpeed, 0.0) >= 0.08) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.65, buttons: [], stage: "driving", tag: brkTag };
+            const dt = stepDt(ctx.obs);
+            brkT += dt;
+            elapsed += dt;
+          }
         }
         if (!ctx.obs || ctx.obs.s1 !== "in_vehicle" || elapsed >= maxDurationSec) break;
         let triT = 0.0;
@@ -818,6 +868,54 @@
           waitT += dt;
           elapsed += dt;
         }
+      }
+    }
+
+    function* runDeadCarWalkaway(walkawaySec) {
+      // v216 (#2082): After abandoning a dead-engine / passenger-seat-trapped vehicle, walk cleanly away for 4.0s
+      // (K6-clean `stage: "on_foot"`, water-cliff safe & obstacle-avoiding) so we steal a FRESH car!
+      const dur = clamp(readFinite(walkawaySec, 4.0), 1.0, 8.0);
+      const turnDirInit = ((grid.stats.deadCarBailouts + spotIdx) % 2 === 0) ? 1.0 : -1.0;
+      const frozenWalkawayTag = formatSpatialTag("pos:spatial_dead_car_walkaway", grid.stats);
+      let wt = 0.0;
+      while (wt < dur && elapsed < maxDurationSec) {
+        const oW = ctx.obs || {};
+        const s1W = String(oW.s1 || oW.s1State || "unknown");
+        if (s1W === "menu" || s1W === "map" || s1W === "loading" || s1W === "cutscene" || isSurvivalInterruptNow(oW)) {
+          resetNonZombieOnInterrupt();
+          return;
+        }
+        if (s1W === "in_vehicle") break;
+        const C_geoW = globalThis.__FSM_DRIVING_CORE__;
+        const geoW = (C_geoW && typeof C_geoW.readMinimapGeoShield === "function") ? C_geoW.readMinimapGeoShield(oW) : null;
+        const waterDangerW = Boolean(geoW && (geoW.cliffActive || geoW.waterAhead >= 0.25));
+        const bevW = readObsBevSpatial(oW);
+        const bfcW = readFinite(bevW && bevW.bestFwdClearM, 5.0);
+        const fsW = readFinite(bevW && bevW.frontStaticMax, 0.0);
+        const steerW = readFinite(bevW && bevW.bestArcSteer, 0.0);
+        const blockedW = Boolean(fsW >= 0.45 && bfcW <= 1.75);
+        const steerSignW = waterDangerW
+          ? geoW.safeSign
+          : (Math.abs(steerW) >= 0.15 ? (steerW > 0 ? 1.0 : -1.0) : turnDirInit);
+        const lyW = (waterDangerW || blockedW) ? 0.0 : -0.90;
+        const lxW = (waterDangerW || blockedW)
+          ? round4(steerSignW * 0.65)
+          : (wt < 1.0 ? round4(steerSignW * 0.35) : round4(clamp(steerW * 0.55, -0.60, 0.60)));
+        const rxW = (waterDangerW || blockedW)
+          ? round4(clamp(steerSignW * 0.42, -0.42, 0.42))
+          : (wt < 1.0 ? round4(clamp(steerSignW * 0.38, -0.42, 0.42)) : round4(clamp(steerW * 0.30, -0.42, 0.42)));
+        yield {
+          lx: lxW,
+          ly: lyW,
+          rx: rxW,
+          ry: 0, r2: 0, l2: 0,
+          buttons: (!waterDangerW && !blockedW && wt >= 1.0 && ((wt % 0.40) < 0.16)) ? ["cross"] : [],
+          stage: "on_foot",
+          tag: frozenWalkawayTag,
+        };
+        const dt = stepDt(ctx.obs);
+        wt += dt;
+        elapsed += dt;
       }
     }
 
@@ -1291,13 +1389,149 @@
         yield* runStandingMicroParallax(0.80, "pos:spatial_driving_idle_parallax");
       }
       if (typeof ctx.call === "function") {
-        const drvRes = yield* ctx.call("opt_a_toggle_shield", {
+        // v216 (#2082): Wrap `opt_a_toggle_shield` generator to monitor REAL physical driving progress
+        // (`meanFlow`, `meanRfd`, `audio.engineRpm/rmsDb`, persistent `觀看`/`R3` passenger-seat OCR,
+        // failed `switch_to_driver_seat`) — NEVER trusting hallucinated `egoSpeed`!
+        const drvGen = ctx.call("opt_a_toggle_shield", {
           durationSec: Math.min(drivingSliceSec, Math.max(2.0, maxDurationSec - elapsed)),
           causalVehicleLatch: true,
           exitOnStateChange: true,
           enableDrivingMicroParallax: true,
         });
-        elapsed += readFinite(drvRes && drvRes.elapsed, 2.0);
+        let drvRes = null;
+        let sliceSec = 0.0;
+        let flowSum = 0.0, flowCount = 0;
+        let rfdSum = 0.0, rfdCount = 0;
+        let engSum = 0.0, dbSum = 0.0, audioCount = 0;
+        let deadAudioEngineSec = 0.0;
+        let watchOcrSec = 0.0;
+        let switchSeatSec = 0.0;
+        let watchAfterSwitchSec = 0.0;
+        let motionlessSec = 0.0;
+        let earlyAbortVerdict = { dead: false, reason: "" };
+
+        try {
+          while (elapsed < maxDurationSec) {
+            const stepD = drvGen.next();
+            if (stepD.done) {
+              drvRes = stepD.value;
+              break;
+            }
+            const actD = stepD.value;
+            const oD = ctx.obs || {};
+            const actTagD = String((actD && actD.tag) || "");
+
+            yield actD;
+
+            const dtD = stepDt(ctx.obs);
+            sliceSec += dtD;
+            elapsed += dtD;
+
+            const obsNowD = ctx.obs || oD;
+            const hasFlD = obsNowD.flowMagMean !== undefined && obsNowD.flowMagMean !== null && Number.isFinite(Number(obsNowD.flowMagMean));
+            const flD = hasFlD ? Number(obsNowD.flowMagMean) : NaN;
+            if (hasFlD) { flowSum += flD; flowCount++; }
+
+            const hasRfdD = obsNowD.rawFrameDiff !== undefined && obsNowD.rawFrameDiff !== null && Number.isFinite(Number(obsNowD.rawFrameDiff));
+            const rfdD = hasRfdD ? Number(obsNowD.rawFrameDiff) : NaN;
+            if (hasRfdD) { rfdSum += rfdD; rfdCount++; }
+
+            const audD = (obsNowD.audio && typeof obsNowD.audio === "object" && obsNowD.audio.active === true) ? obsNowD.audio : null;
+            const hasEngD = Boolean(audD && audD.engineRpm !== undefined && audD.engineRpm !== null && Number.isFinite(Number(audD.engineRpm)));
+            const hasDbD = Boolean(audD && audD.rmsDb !== undefined && audD.rmsDb !== null && Number.isFinite(Number(audD.rmsDb)));
+            const engD = hasEngD ? Number(audD.engineRpm) : NaN;
+            const dbD = hasDbD ? Number(audD.rmsDb) : NaN;
+            if (hasEngD && hasDbD) { engSum += engD; dbSum += dbD; audioCount++; }
+
+            const lowMotionD = (!hasFlD || flD < 0.0085) && (!hasRfdD || rfdD < 4.5);
+            const strictMotionlessD = (hasFlD && flD < 0.0070) && (hasRfdD && rfdD < 3.0);
+
+            if (hasEngD && hasDbD && engD < 0.25 && dbD < -40.0 && lowMotionD) {
+              deadAudioEngineSec += dtD;
+            } else {
+              deadAudioEngineSec = Math.max(0.0, deadAudioEngineSec - dtD * 2.0);
+            }
+
+            if (strictMotionlessD) {
+              motionlessSec += dtD;
+            } else if ((hasFlD && flD >= 0.0090) || (hasRfdD && rfdD >= 4.5)) {
+              motionlessSec = Math.max(0.0, motionlessSec - dtD * 2.0);
+            }
+
+            if (actTagD.indexOf("switch_to_driver_seat") >= 0) {
+              switchSeatSec += dtD;
+            }
+            if (hasPassengerWatchOcr(obsNowD) && lowMotionD) {
+              watchOcrSec += dtD;
+              if (switchSeatSec >= 0.40) {
+                watchAfterSwitchSec += dtD;
+              }
+            }
+
+            const midVerdict = evaluateDeadVehicleSlice({
+              sliceFinished: false,
+              sliceSec: sliceSec,
+              flowCount: flowCount,
+              meanFlow: flowCount > 0 ? flowSum / flowCount : 0.02,
+              rfdCount: rfdCount,
+              meanRfd: rfdCount > 0 ? rfdSum / rfdCount : 5.0,
+              audioCount: audioCount,
+              meanEngineRpm: audioCount > 0 ? engSum / audioCount : 0.60,
+              meanRmsDb: audioCount > 0 ? dbSum / audioCount : -30.0,
+              deadAudioEngineSec: deadAudioEngineSec,
+              watchOcrSec: watchOcrSec,
+              switchSeatSec: switchSeatSec,
+              watchAfterSwitchSec: watchAfterSwitchSec,
+              motionlessSec: motionlessSec,
+            });
+            if (midVerdict.dead) {
+              earlyAbortVerdict = midVerdict;
+              break;
+            }
+          }
+        } finally {
+          if (drvGen && typeof drvGen.return === "function") {
+            try { drvGen.return(); } catch (_) {}
+          }
+        }
+
+        const finalVerdict = earlyAbortVerdict.dead
+          ? earlyAbortVerdict
+          : evaluateDeadVehicleSlice({
+            sliceFinished: true,
+            sliceSec: sliceSec,
+            flowCount: flowCount,
+            meanFlow: flowCount > 0 ? flowSum / flowCount : 0.02,
+            rfdCount: rfdCount,
+            meanRfd: rfdCount > 0 ? rfdSum / rfdCount : 5.0,
+            audioCount: audioCount,
+            meanEngineRpm: audioCount > 0 ? engSum / audioCount : 0.60,
+            meanRmsDb: audioCount > 0 ? dbSum / audioCount : -30.0,
+            deadAudioEngineSec: deadAudioEngineSec,
+            watchOcrSec: watchOcrSec,
+            switchSeatSec: switchSeatSec,
+            watchAfterSwitchSec: watchAfterSwitchSec,
+            motionlessSec: motionlessSec,
+          });
+
+        if (finalVerdict.dead) {
+          // Dead-engine / stuck passenger-seat / zero-progress car -> DO NOT increment memSpots++!
+          // Immediately dismount (skipping brake if physically stationary!) + walk 4.0s away to steal a fresh car!
+          grid.stats.deadCarBailouts++;
+          grid.stats.memChecked++;
+          grid.stats.memConflicts++;
+          grid.stats.memCorrected++;
+          grid.recomputePct();
+          publishSpatialStats(grid, mode, roundIndex, "dead_car_bailout:" + finalVerdict.reason);
+          if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            yield* ensureOnFootDismount({ skipBrakeIfStationary: true });
+          }
+          if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && elapsed < maxDurationSec) {
+            yield* runDeadCarWalkaway(4.0);
+          }
+          return;
+        }
+
         // Update spatial consistency accounting from live driving segment
         const checkD = fuseObsIntoSpatialGrid(grid, ctx.obs || {}, { checkConflict: true, verifyFree: true });
         if (drvRes && Number(drvRes.stuckReversesInSlice) > 0 && !checkD.conflict) {
@@ -1399,6 +1633,8 @@
     readPitchInfo: readPitchInfo,
     formatSpatialTag: formatSpatialTag,
     resolveDrivingSliceSec: resolveDrivingSliceSec,
+    hasPassengerWatchOcr: hasPassengerWatchOcr,
+    evaluateDeadVehicleSlice: evaluateDeadVehicleSlice,
   };
 
   if (typeof registerSkill === "function") {

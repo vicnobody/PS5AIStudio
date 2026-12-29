@@ -30092,6 +30092,110 @@ test("Pit Stop 264 (v215 Round 6 #2077 — Street-Cruise `drivingSliceSec` Param
   assert.ok(drvTicks8 >= 72 && drvTicks8 <= 92, `custom drivingSliceSec=8.0 MUST run ~8s (72..92 ticks @ 10Hz), got ${drvTicks8}`);
 });
 
+test("Pit Stop 265 (v216 Round 5 E276 #2082 — Dead-Engine / Stuck Passenger-Seat `觀看 R3` Driving-Slice Bailout & 4.0s Walkaway): (a) live `E276 c02` dead passenger seat (`eng=0.09, db=-45, rfd=0.4, fl=0.002, ocr=['觀看','R3'], egoSpeed=0.30` hallucinated!) aborts within <=8.5s WITHOUT incrementing fake `memSpots`, skips braking on stationary wreck, presses `triangle` (`pos:spatial_dismount_tri`) -> waits for exit -> runs 4.0s K6-clean `pos:spatial_dead_car_walkaway` (`deadCarBailouts===1`, `0` K6, `0` r2+l2, `0` NaN), (b) healthy `E276 c01` driving (`eng=0.63, db=-32.4, rfd=6.55, fl=0.0073, ocr=[]`) emits `0` false bailouts & completes spot (`memSpots===1`), (c) walkaway facing waterfront cliff clamps `ly===0` inland, (d) `evaluateDeadVehicleSlice` & `hasPassengerWatchOcr` exact boundary check!", () => {
+  // (d) Direct helper unit checks
+  const hChk = createHost({ matcher: () => 0.0 });
+  const SP = hChk.sandbox.globalThis.__FSM_ACTIVE_SPATIAL_EXPLORE__;
+  assert.equal(SP.hasPassengerWatchOcr({ v3LiveOCRSample: ["觀看", "R3"] }), true);
+  assert.equal(SP.hasPassengerWatchOcr({ v3LiveOCRSample: ["觀看 R3）"] }), true);
+  assert.equal(SP.hasPassengerWatchOcr({ v3LiveOCRSample: ["N", "EXPRESS"] }), false);
+  assert.equal(SP.evaluateDeadVehicleSlice({ deadAudioEngineSec: 8.1, switchSeatSec: 0, watchAfterSwitchSec: 0, watchOcrSec: 0, motionlessSec: 2, sliceFinished: false }).dead, true);
+  assert.equal(SP.evaluateDeadVehicleSlice({ deadAudioEngineSec: 0, switchSeatSec: 0.5, watchAfterSwitchSec: 2.1, watchOcrSec: 2.5, motionlessSec: 2, sliceFinished: false }).dead, true);
+  assert.equal(SP.evaluateDeadVehicleSlice({ deadAudioEngineSec: 0, switchSeatSec: 0, watchAfterSwitchSec: 0, watchOcrSec: 0, motionlessSec: 0, sliceFinished: true, sliceSec: 10.0, flowCount: 50, meanFlow: 0.005, rfdCount: 50, meanRfd: 1.9, audioCount: 0 }).dead, true);
+  assert.equal(SP.evaluateDeadVehicleSlice({ deadAudioEngineSec: 0, switchSeatSec: 0, watchAfterSwitchSec: 0, watchOcrSec: 0, motionlessSec: 0, sliceFinished: true, sliceSec: 25.0, flowCount: 100, meanFlow: 0.0073, rfdCount: 100, meanRfd: 6.55, audioCount: 100, meanEngineRpm: 0.628, meanRmsDb: -32.4 }).dead, false);
+
+  // (a) Live E276 c02 dead passenger seat (`egoSpeed=0.30` hallucinated!) -> abort <= 8.5s -> 0 brake -> triangle -> 4.0s walkaway!
+  const hDead = createHost({ matcher: () => 0.0 });
+  hDead.start("active_spatial_explore", { mode: "driving", roundIndex: 7, maxSpots: 2, maxDurationSec: 20.0, drivingSliceSec: 25.0 });
+  let drvTicksDead = 0, brakeTicksDead = 0, triTicksDead = 0, waitTicksDead = 0, walkawayTicksDead = 0, walkawayFwdDead = 0;
+  let triAt = -1;
+  for (let i = 0; i < 160; i++) {
+    const exitedNow = triAt >= 0 && (i - triAt) >= 12;
+    const r = hDead.tick(makeObs({
+      dt: 0.10, s1: exitedNow ? "on_foot" : "in_vehicle", engineRunning: false,
+      egoSpeed: exitedNow ? 0.0 : 0.30, // hallucinated speed during parked stall!
+      motion: 0.4, minimapDiff: 6.5, rawFrameDiff: 0.4, flowMagMean: 0.0020,
+      v3LiveOCRSample: exitedNow ? [] : ["觀看", "R3"],
+      audio: { active: true, engineRpm: 0.09, rmsDb: -45.2, crashImpact: 0, scrape: 0, tireScreech: 0 },
+      minimapGeo: { landConf: 0.95, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.8 },
+      corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      bev: { bestFwdClearM: 5.5, cmdArcBlocked: false, cmdArcClearM: 5.5, frontStaticMax: 0.0, bestArcSteer: 0.4, wallPinZeroMotion: true },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `v216 dead-car bailout tick ${i} MUST have 0 K6 masks!`);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "strict 0 r2+l2");
+    const tg = String(r.action.tag || "");
+    if (!exitedNow && r.action.stage === "driving" && !tg.startsWith("pos:spatial_dismount_brake")) drvTicksDead++;
+    if (tg.startsWith("pos:spatial_dismount_brake")) brakeTicksDead++;
+    if (tg.startsWith("pos:spatial_dismount_tri") && (r.action.buttons || []).includes("triangle")) {
+      if (triAt < 0) triAt = i;
+      triTicksDead++;
+    }
+    if (tg.startsWith("pos:spatial_dismount_wait")) waitTicksDead++;
+    if (tg.startsWith("pos:spatial_dead_car_walkaway")) {
+      walkawayTicksDead++;
+      if ((r.action.ly || 0) <= -0.80) walkawayFwdDead++;
+    }
+    if (walkawayTicksDead >= 40) break;
+  }
+  const stDead = hDead.sandbox.globalThis.__FSM_SPATIAL_MEMORY_STATS__;
+  assert.ok(drvTicksDead <= 88, `E276 c02 dead passenger seat MUST abort in <= 8.5s (not loop 25s!), got drvTicks=${drvTicksDead}`);
+  assert.equal(brakeTicksDead, 0, `stationary dead car with hallucinated egoSpeed=0.30 MUST skip braking, got brakeTicks=${brakeTicksDead}`);
+  assert.ok(triTicksDead >= 2 && waitTicksDead >= 8, `must dismount via triangle -> wait, got tri=${triTicksDead} wait=${waitTicksDead}`);
+  assert.ok(walkawayTicksDead >= 38 && walkawayFwdDead >= 35, `must run 4.0s walkaway after bailout, got walkaway=${walkawayTicksDead} fwd=${walkawayFwdDead}`);
+  assert.equal(stDead.memSpots, 0, `dead-car bailout MUST NOT increment fake memSpots, got ${stDead.memSpots}`);
+  assert.equal(stDead.deadCarBailouts, 1, `must increment deadCarBailouts=1, got ${stDead.deadCarBailouts}`);
+
+  // (b) Healthy E276 c01 driving (`eng=0.63, db=-32.4, rfd=6.55, fl=0.0073, ocr=[]`) -> 0 false bailouts, completes spot cleanly!
+  const hOk = createHost({ matcher: () => 0.0 });
+  hOk.start("active_spatial_explore", { mode: "driving", roundIndex: 7, maxSpots: 1, maxDurationSec: 20.0, drivingSliceSec: 12.0 });
+  let resOk = null, sawWalkawayOk = 0;
+  for (let i = 0; i < 160; i++) {
+    const r = hOk.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25,
+      motion: 5.0, minimapDiff: 9.7, rawFrameDiff: 6.55, flowMagMean: 0.0073,
+      v3LiveOCRSample: [],
+      audio: { active: true, engineRpm: 0.628, rmsDb: -32.4, crashImpact: 0, scrape: 0, tireScreech: 0 },
+      corridorDepth9: [0.85, 0.85, 0.90, 0.92, 0.92, 0.92, 0.90, 0.85, 0.85],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      bev: { bestFwdClearM: 12.0, cmdArcBlocked: false, cmdArcClearM: 12.0, frontStaticMax: 0.0 },
+    }));
+    if (r.done) { resOk = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (String(r.action.tag || "").startsWith("pos:spatial_dead_car_walkaway")) sawWalkawayOk++;
+  }
+  assert.equal(sawWalkawayOk, 0, "healthy E276 c01 driving MUST emit 0 false dead-car bailouts!");
+  assert.ok(resOk && resOk.ok === true && resOk.stats.memSpots === 1 && resOk.stats.deadCarBailouts === 0,
+    `healthy driving MUST finish with memSpots=1 & deadCarBailouts=0, got ${JSON.stringify(resOk && resOk.stats)}`);
+
+  // (c) Water-cliff safety during `pos:spatial_dead_car_walkaway`: facing waterAhead=0.60 MUST clamp ly===0 and steer inland!
+  const hWatW = createHost({ matcher: () => 0.0 });
+  hWatW.start("active_spatial_explore", { mode: "driving", roundIndex: 7, maxSpots: 1, maxDurationSec: 20.0, drivingSliceSec: 25.0 });
+  let triAtW = -1, walkawayWaterFwd = 0, walkawayWaterInland = 0;
+  for (let i = 0; i < 150; i++) {
+    const exitedNow = triAtW >= 0 && (i - triAtW) >= 12;
+    const r = hWatW.tick(makeObs({
+      dt: 0.10, s1: exitedNow ? "on_foot" : "in_vehicle", engineRunning: false,
+      egoSpeed: 0.0, rawFrameDiff: 0.3, flowMagMean: 0.0015,
+      v3LiveOCRSample: exitedNow ? [] : ["觀看", "R3"],
+      audio: { active: true, engineRpm: 0.08, rmsDb: -46.0 },
+      minimapGeo: { landConf: 0.90, waterAhead: 0.32, waterLeft: 0.0, waterRight: 0.45, landBearing: -0.85, roadAhead: 0.0 },
+      bev: { bestFwdClearM: 5.5, frontStaticMax: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const tg = String(r.action.tag || "");
+    if (tg.startsWith("pos:spatial_dismount_tri") && triAtW < 0) triAtW = i;
+    if (tg.startsWith("pos:spatial_dead_car_walkaway")) {
+      if ((r.action.ly || 0) < -0.05) walkawayWaterFwd++;
+      if ((r.action.ly || 0) === 0 && (r.action.rx || 0) < -0.1) walkawayWaterInland++;
+    }
+  }
+  assert.equal(walkawayWaterFwd, 0, "dead-car walkaway facing waterAhead=0.60 MUST clamp ly===0 (0 forward steps into water)!");
+  assert.ok(walkawayWaterInland >= 20, `dead-car walkaway facing water MUST turn inland (rx<0), got ${walkawayWaterInland}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
