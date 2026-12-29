@@ -3171,7 +3171,255 @@ function runFixture31CinderblockAlcoveBreakout() {
 }
 
 // ============================================================================
-// Execute All 31 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E293 Gates
+// Fixture 32: FSM v225j Real E294 c06 Open-Lot Stale Stationary `l5ContactLocked=true`
+// & Moderate `frontStaticMax=0.26..0.44` Zero `pos:mpc_clearance_hold` Freeze!
+// ============================================================================
+function runFixture32OpenLotStaleL5ClearanceHold() {
+  const rows = loadFixtureRows("32_e294_c06_open_lot_stale_l5_clearance_hold.jsonl.gz");
+  const stats = {
+    frames: 0,
+    openAisleHoldTicks: 0,
+    openAisleDriveTicks: 0,
+    maxStaleL5R2: 0,
+    realCloseWallR2Leaks: 0,
+    highStaticR2Leaks: 0,
+    blk225: 0,
+    blk55: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Build exact `112x64` BEV V3.8a open-lot grid with `enc=49` white parking stripes + stale front-bumper `L5` contact (`enc=250` at rows 86..88)!
+  const gArr = new Uint8Array(112 * 64);
+  gArr.fill(15); // open sunlit flat asphalt
+  for (let r = 48; r <= 82; r++) {
+    gArr[r * 64 + 26] = 49; // painted white stall stripe (`49 < 50`, flat drivable road!)
+    gArr[r * 64 + 37] = 49;
+  }
+  for (let r = 86; r <= 88; r++) {
+    for (let c = 29; c <= 34; c++) {
+      gArr[r * 64 + c] = 250; // stale L5 contact memory stamped right on bumper (`bestFwd.clearDist < 2.60`)!
+    }
+  }
+  const staleL5GridB64 = Buffer.from(gArr).toString("base64");
+
+  const { sandbox, skills, ctx } = createSandbox();
+  const gen = skills.get("opt_a_toggle_shield")(ctx, {
+    durationSec: 25.0,
+    forceCorridorSF: false,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    exitOnStateChange: false,
+    exitOnFootFrames: 200,
+  });
+
+  let lastT = null;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const t = Number(r.tSec);
+    const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+    lastT = t;
+    const bev = r.bev25cm ? Object.assign({}, r.bev25cm, { grid112x64Base64: staleL5GridB64 }) : null;
+    const obs = Object.assign({}, r, {
+      dt,
+      s1: r.s1State || "in_vehicle",
+      engineRunning: true,
+      motion: Number(r.motionEma ?? 0),
+      bev,
+    });
+    ctx.obs = obs;
+    const st = gen.next();
+    if (st.done) break;
+    const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+    stats.frames++;
+    const tg = String(act.tag || "");
+    const r2 = Number(act.r2 || 0);
+    const l2 = Number(act.l2 || 0);
+    const isOpenAisle = Boolean(
+      bev &&
+      bev.cmdArcBlocked !== true &&
+      Number(bev.cmdArcClearM) >= 5.5 &&
+      Number(bev.bestFwdClearM) >= 5.5 &&
+      Array.isArray(bev.fwdArcClearM) && Number(bev.fwdArcClearM[3]) >= 5.5 &&
+      Number(bev.frontStaticMax) < 0.50 &&
+      bev.l5ContactLocked === true
+    );
+    if (isOpenAisle) {
+      if (tg.indexOf("mpc_clearance_hold") >= 0) stats.openAisleHoldTicks++;
+      if (r2 >= 0.15 && l2 <= 0.01) {
+        stats.openAisleDriveTicks++;
+        if (r2 > stats.maxStaleL5R2) stats.maxStaleL5R2 = r2;
+      }
+    }
+    if (bev && !isTrueEmptyZeroGrid(bev)) {
+      const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+      if (bev.cmdArcBlocked === true && cC <= 2.25 && r2 > 0.01) stats.blk225++;
+      if (bev.cmdArcBlocked === true && cC < 5.5 && r2 > 0.355) stats.blk55++;
+    }
+  }
+
+  // Safety counter-tests: real close wall (`cC=1.5, blk=true`) AND high frontStatic (`fs=0.60, l5=true`) MUST NOT crawl forward!
+  const MPC = sandbox.__FSM_LATTICE_MPC__;
+  const baseRow = rows.find((x) => x.bev25cm && x.bev25cm.l5ContactLocked === true && Number(x.bev25cm.cmdArcClearM) >= 7.0) || rows[0];
+  for (let k = 0; k < 5; k++) {
+    const stClose = MPC.createMpcState();
+    const actClose = MPC.planLatticeMPC(Object.assign({}, baseRow, {
+      dt: 0.04, s1: "in_vehicle", egoSpeed: 0.0,
+      bev: Object.assign({}, baseRow.bev25cm, { grid112x64Base64: staleL5GridB64, cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 1.5, fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5], l5ContactLocked: true }),
+    }), stClose, { enableRearPeek: false });
+    if (Number(actClose.r2 || 0) > 0.01) stats.realCloseWallR2Leaks++;
+
+    const stHighFs = MPC.createMpcState();
+    const actHighFs = MPC.planLatticeMPC(Object.assign({}, baseRow, {
+      dt: 0.04, s1: "in_vehicle", egoSpeed: 0.0,
+      bev: Object.assign({}, baseRow.bev25cm, { grid112x64Base64: staleL5GridB64, cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25], frontStaticMax: 0.60, l5ContactLocked: true }),
+    }), stHighFs, { enableRearPeek: false });
+    if (Number(actHighFs.r2 || 0) > 0.01) stats.highStaticR2Leaks++;
+  }
+  stats.maxStaleL5R2 = Number(stats.maxStaleL5R2.toFixed(3));
+  return stats;
+}
+
+// ============================================================================
+// Fixture 33: FSM v225j Real E294 c07/c08/c09 Boulevard `mpc_fence_parallel_detour`
+// Breakout (`bfc>=7m / mmRA>=0.45`) + Zero False Open-Street Arming + `5.5s` Cap!
+// ============================================================================
+function runFixture33BoulevardFenceDetourBreakout() {
+  const rows = loadFixtureRows("33_e294_c08_c09_boulevard_fence_detour_breakout.jsonl.gz");
+  const c07Rows = rows.filter((r) => r.src === "c07_open_street");
+  const c08Rows = rows.filter((r) => r.src === "c08_lot_exit");
+  const c09Rows = rows.filter((r) => r.src === "c09_boulevard");
+  const stats = {
+    c07Frames: 0,
+    detourBreakoutSec: null,
+    gpsCruiseAfterBreakoutTicks: 0,
+    detourTicksAfterBreakout: 0,
+    openStreetFalseArmTicks: 0,
+    c08c09Frames: 0,
+    c08c09DetourCancelled: false,
+    blk225: 0,
+    blk55: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 33A: Pre-seed active `fenceDetour` (`detourLeftSec=5.5, detourSign=-1`) on real E294 `c07` open street
+  // (`bfc=7.5..10.5m, spd=0.14..0.19, rf=0.33..0.36`) -> MUST break out in <= 2.0s & hand back to GPS cruise!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    sandbox.__FSM_FENCE_DETOUR_STATE__ = {
+      clockSec: 10.0, revBursts: [], detourLeftSec: 5.5, detourArmedClockSec: 10.0, detourSign: -1,
+      lastDetourEndClockSec: -99, cleanStreetSec: 0, activeRevDurSec: 0, lastBurstClockSec: 9.0,
+    };
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 25.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: false,
+      exitOnFootFrames: 200,
+    });
+    let lastT = null, elapsed = 0;
+    for (let i = 0; i < c07Rows.length; i++) {
+      const r = c07Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.06;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State || "in_vehicle", engineRunning: true, motion: Number(r.motionEma ?? 0), bev });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c07Frames++;
+      elapsed += dt;
+      const tg = String(act.tag || "");
+      const detLeft = Number(sandbox.__FSM_FENCE_DETOUR_STATE__.detourLeftSec || 0);
+      if (stats.detourBreakoutSec === null && detLeft <= 0) {
+        stats.detourBreakoutSec = Number(elapsed.toFixed(2));
+      } else if (stats.detourBreakoutSec !== null) {
+        if (tg.indexOf("mpc_fence_parallel_detour") >= 0) stats.detourTicksAfterBreakout++;
+        else if (Number(act.r2 || 0) >= 0.15 && Number(act.l2 || 0) <= 0.01) stats.gpsCruiseAfterBreakoutTicks++;
+      }
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC <= 2.25 && Number(act.r2 || 0) > 0.01) stats.blk225++;
+        if (cC < 5.5 && Number(act.r2 || 0) > 0.355) stats.blk55++;
+      }
+    }
+  }
+
+  // Part 33B: Pre-seed `revBursts = [{t:3},{t:9}]` while ALREADY cruising on real E294 `c07` open street
+  // (`mmRA>=0.45, rf>=0.22, bfc>=5.5, cC>=5.5, spd>=0.14`) -> MUST NEVER arm `fenceDetour`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const openRows = c07Rows.filter((r) => {
+      const b = r.bev25cm || {};
+      const mg = r.minimapGeo || {};
+      return b.cmdArcBlocked !== true && Number(b.bestFwdClearM) >= 5.5 && Number(b.cmdArcClearM) >= 5.5 &&
+        Number(mg.roadAhead) >= 0.45 && Number(r.roadFrac) >= 0.22 && Number(r.egoSpeed) >= 0.14;
+    });
+    sandbox.__FSM_FENCE_DETOUR_STATE__ = {
+      clockSec: 10.0, revBursts: [{ t: 3.0 }, { t: 9.0 }], detourLeftSec: 0, detourArmedClockSec: -99, detourSign: 1,
+      lastDetourEndClockSec: -99, cleanStreetSec: 0, activeRevDurSec: 0, lastBurstClockSec: 9.0,
+    };
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 15.0, forceCorridorSF: false, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false, exitOnFootFrames: 200,
+    });
+    for (let i = 0; i < Math.min(80, openRows.length); i++) {
+      const r = openRows[i];
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: Number(r.motionEma ?? 0), bev });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (String(act.tag || "").indexOf("mpc_fence_parallel_detour") >= 0 || Number(sandbox.__FSM_FENCE_DETOUR_STATE__.detourLeftSec || 0) > 0) {
+        stats.openStreetFalseArmTicks++;
+      }
+    }
+  }
+
+  // Part 33C: Replay real E294 `c08` exit + `c09` boulevard (`537` frames) starting with active `detourLeftSec=5.5`
+  // -> MUST cleanly cancel `detourLeftSec` with 0 `blk225`/`blk55`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    sandbox.__FSM_FENCE_DETOUR_STATE__ = {
+      clockSec: 10.0, revBursts: [], detourLeftSec: 5.5, detourArmedClockSec: 10.0, detourSign: -1,
+      lastDetourEndClockSec: -99, cleanStreetSec: 0, activeRevDurSec: 0, lastBurstClockSec: 9.0,
+    };
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 30.0, forceCorridorSF: false, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false, exitOnFootFrames: 200,
+    });
+    const combined = c08Rows.concat(c09Rows);
+    let lastT = null;
+    for (let i = 0; i < combined.length; i++) {
+      const r = combined[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State || "in_vehicle", engineRunning: true, motion: Number(r.motionEma ?? 0), bev });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c08c09Frames++;
+      if (Number(sandbox.__FSM_FENCE_DETOUR_STATE__.detourLeftSec || 0) <= 0) stats.c08c09DetourCancelled = true;
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC <= 2.25 && Number(act.r2 || 0) > 0.01) stats.blk225++;
+        if (cC < 5.5 && Number(act.r2 || 0) > 0.355) stats.blk55++;
+      }
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Execute All 33 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E294 Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -3723,6 +3971,43 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 32: FSM v225j Real E294 c06 Open-Lot Stale Stationary L5 & Moderate frontStaticMax Zero `mpc_clearance_hold` Freeze
+{
+  const m = runFixture32OpenLotStaleL5ClearanceHold();
+  evaluateGate("32", "E294 c06 open-lot stale L5 zero hold freeze", m, [
+    ["frames >= 300", m.frames >= 300, `got ${m.frames}`],
+    ["openAisleHoldTicks == 0", m.openAisleHoldTicks === 0, `got ${m.openAisleHoldTicks}`],
+    ["openAisleDriveTicks >= 200", m.openAisleDriveTicks >= 200, `got ${m.openAisleDriveTicks}`],
+    ["maxStaleL5R2 <= 0.285", m.maxStaleL5R2 <= 0.285, `got ${m.maxStaleL5R2}`],
+    ["realCloseWallR2Leaks == 0", m.realCloseWallR2Leaks === 0, `got ${m.realCloseWallR2Leaks}`],
+    ["highStaticR2Leaks == 0", m.highStaticR2Leaks === 0, `got ${m.highStaticR2Leaks}`],
+    ["blk225 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["blk55 == 0", m.blk55 === 0, `got ${m.blk55}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 33: FSM v225j Real E294 c07/c08/c09 Boulevard `mpc_fence_parallel_detour` Breakout + Zero False Open-Street Arm
+{
+  const m = runFixture33BoulevardFenceDetourBreakout();
+  evaluateGate("33", "E294 c07-c09 boulevard fenceDetour breakout", m, [
+    ["c07Frames >= 200", m.c07Frames >= 200, `got ${m.c07Frames}`],
+    ["detourBreakoutSec <= 2.0", m.detourBreakoutSec !== null && m.detourBreakoutSec <= 2.0, `got ${m.detourBreakoutSec}s`],
+    ["detourTicksAfterBreakout == 0", m.detourTicksAfterBreakout === 0, `got ${m.detourTicksAfterBreakout}`],
+    ["gpsCruiseAfterBreakoutTicks >= 100", m.gpsCruiseAfterBreakoutTicks >= 100, `got ${m.gpsCruiseAfterBreakoutTicks}`],
+    ["openStreetFalseArmTicks == 0", m.openStreetFalseArmTicks === 0, `got ${m.openStreetFalseArmTicks}`],
+    ["c08c09Frames >= 400", m.c08c09Frames >= 400, `got ${m.c08c09Frames}`],
+    ["c08c09DetourCancelled == true", m.c08c09DetourCancelled === true, `got ${m.c08c09DetourCancelled}`],
+    ["blk225 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["blk55 == 0", m.blk55 === 0, `got ${m.blk55}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -3790,6 +4075,10 @@ for (const r of results) {
     detail = `c05Getaway=${m.c05GetawaySecBeforeMap}s(early=${m.c05MapOpenedTooEarly}) c06PostMap[drv=${m.c06PostMapDriveawayTicks},frz=${m.c06PostMapYieldFreezeTicks}] cbf[yell=${m.c08YellBlk55}/${m.c08YellBlk225},fnc=${m.c08FenceBlk225},pull=${m.c09PulloutBlk225}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "31") {
     detail = `f=${m.frames} breakouts=${m.alcoveBreakouts} max1DirPiv=${m.maxPivotStreakSingleSign} walkout=${m.walkoutTicks} pitch=${m.pitchCureTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "32") {
+    detail = `f=${m.frames} openHold=${m.openAisleHoldTicks} openDrv=${m.openAisleDriveTicks}(r2<=${m.maxStaleL5R2}) safeClose/Fs=${m.realCloseWallR2Leaks}/${m.highStaticR2Leaks} blk=${m.blk225}/${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "33") {
+    detail = `c07[f=${m.c07Frames},brk=${m.detourBreakoutSec}s,afterDet=${m.detourTicksAfterBreakout},gpsDrv=${m.gpsCruiseAfterBreakoutTicks}] falseArm=${m.openStreetFalseArmTicks} c08c09[f=${m.c08c09Frames},cancel=${m.c08c09DetourCancelled}] blk=${m.blk225}/${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

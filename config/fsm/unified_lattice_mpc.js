@@ -790,11 +790,30 @@
       )
     );
     const wantedOpenEscapeSkipRev = Boolean(!indoorGarage && wantedActiveMpc && bestOpenArcIdx >= 0 && st.reverseModeSec <= 0);
+    // FSM v225j (#2359 P0 #2 + Red-Team #2362 P0 — E294 c06 stale stationary L5 open-lot freeze cure):
+    // Strictly requires `bev.l5ContactLocked === true` AND genuinely stationary (`vAbs < 1.15 && (!hasEgoSpdFieldMpc || egoSpeed < 0.04)`),
+    // PLUS wide-open vision BEV DWA arcs (`!cmdArcBlocked`, `cmd >= 5.5m`, `bfc >= 5.5m`, `fwdArc[3] >= 5.5m`, `fs < 0.50`, `!hitDyn`).
+    // NEVER activates when `l5ContactLocked !== true` or moving fast (preserving 100% of `pos:mpc_emergency_brake`!)!
+    const hasEgoSpdFieldMpc = o.egoSpeed !== undefined && o.egoSpeed !== null && Number.isFinite(Number(o.egoSpeed));
+    const staleStationaryL5OpenLot = Boolean(
+      bev &&
+      bev.l5ContactLocked === true &&
+      bev.cmdArcBlocked !== true &&
+      readFinite(bev.cmdArcClearM, 0.0) >= 5.5 &&
+      readFinite(bev.bestFwdClearM, 0.0) >= 5.5 &&
+      (!hasFwdArc7Pre || readFinite(bev.fwdArcClearM[3], 0.0) >= 5.5) &&
+      readFinite(bev.frontStaticMax, 0.0) < 0.50 &&
+      !bestFwd.hitDyn &&
+      vAbs < 1.15 &&
+      (!hasEgoSpdFieldMpc || Number(o.egoSpeed) < 0.04)
+    );
+    const staleL5SkipRev = Boolean(staleStationaryL5OpenLot && st.reverseModeSec <= 0);
     const revBurstWithinCap = Boolean((st.reverseModeSec + 1e-6) < maxSingleRevBurstSec && (indoorGarage || st.revBurstCooldownSec <= 0));
     const wantReverse = Boolean(
       !dynCrossYield &&
       !suppressRevForFwdCommit &&
       !wantedOpenEscapeSkipRev &&
+      !staleL5SkipRev &&
       revBudgetAvailable &&
       revBurstWithinCap && (
         (st.reverseModeSec > 0 && !revExitOpen && effRevClearM >= minRevClearStopM) ||
@@ -1000,7 +1019,7 @@
       );
       const canOpenArcDriveEscape = Boolean(
         canEscapeArcNow &&
-        bev.l5ContactLocked !== true &&
+        (bev.l5ContactLocked !== true || staleStationaryL5OpenLot) &&
         (!grid || bestOpenArcClear >= 5.0 || wantedActiveMpc)
       );
       let clearR2Cap = 0.82;
@@ -1035,7 +1054,8 @@
             outTag = "pos:mpc_open_arc_steer_align";
           } else {
             const rawEscCap = (bestOpenArcClear < 5.5 || liveBevCmdBlocked55) ? 0.35 : (wantedActiveMpc ? 0.52 : 0.40);
-            const escCap = indoorGarage ? Math.min(rawEscCap, 0.28) : rawEscCap;
+            const l5SafeCap = (bev && bev.l5ContactLocked === true && staleStationaryL5OpenLot) ? Math.min(rawEscCap, 0.28) : rawEscCap;
+            const escCap = indoorGarage ? Math.min(l5SafeCap, 0.28) : l5SafeCap;
             outL2 = 0.0;
             outR2 = clamp(wantedActiveMpc ? Math.max(0.35, escCap) : Math.min(0.35, escCap), Math.min(0.25, escCap), escCap);
             outTag = wantedActiveMpc
@@ -1044,6 +1064,11 @@
                 ? "pos:mpc_garage_crawl"
                 : (cfg.fenceDetourActive === true ? "pos:mpc_fence_parallel_detour" : "pos:mpc_open_arc_escape"));
           }
+        } else if (staleStationaryL5OpenLot && vMps <= 0.45) {
+          // Stale stationary L5 bumper lock on wide-open >=5.5m aisle (even without fwdArcClearM[7]): safe gentle crawl!
+          outL2 = 0.0;
+          outR2 = Math.min(0.28, clearR2Cap);
+          outTag = indoorGarage ? "pos:mpc_garage_crawl" : "pos:mpc_open_arc_escape";
         } else {
           outL2 = vMps > 0.45 ? clamp(0.48 + 0.09 * vMps, 0.48, 0.90) : 0.0;
           outTag = outL2 > 0 ? "pos:mpc_emergency_brake" : "pos:mpc_clearance_hold";

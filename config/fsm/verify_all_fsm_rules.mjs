@@ -32825,6 +32825,135 @@ test("FSM v225i (#2347 Pit-Stop #293 — E293 Post-Carjack >=4s Driveaway + Post
   }
 });
 
+test("FSM v225j (#2359 Pit-Stop #294 — E294 Boulevard fenceDetour Breakout & Open-Lot Stale L5 Zero Clearance-Hold Freeze): (a) active fenceDetour cancels <=1.6s on bfc=7.5m, rf=0.25, spd=0.16 (or <=1.0s with minimapGeo.roadAhead>=0.45), (b) fenceDetour NEVER arms on open street (mmRA>=0.45, rf>=0.22, bfc>=5.5, cC>=5.5, spd>=0.14) and caps new arm duration to 5.5s (<=5.5s vs old 10s), (c) stationary stale l5ContactLocked=true + frontStaticMax=0.364 on wide-open 7.5m aisle crawls cleanly (0 mpc_clearance_hold, r2<=0.28) while real close wall (cC=1.5m) & high frontStaticMax=0.60 STILL hold r2===0!", () => {
+  // (a) Breakout on `bfc=7.5m, rf=0.25, egoSpeed=0.16` (WITHOUT minimapGeo -> <=1.6s; WITH mmRA=0.80 -> <=1.0s!)
+  for (const useMm of [false, true]) {
+    const h = createHost();
+    h.sandbox.__FSM_FENCE_DETOUR_STATE__ = {
+      clockSec: 10.0, revBursts: [], detourLeftSec: 5.5, detourArmedClockSec: 10.0, detourSign: -1,
+      lastDetourEndClockSec: -99, cleanStreetSec: 0, activeRevDurSec: 0, lastBurstClockSec: 9.0,
+    };
+    h.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let cancelSec = null;
+    for (let i = 0; i < 60; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.16, motion: 4.0, minimapDiff: 6.0, flowMagMean: 0.025,
+        minimapGpsConf: 1.0, minimapNavSteer: 0.20, roadFrac: 0.26,
+        minimapGeo: useMm ? { roadAhead: 0.80 } : { roadAhead: 0.10 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+          leftClearM: 7.5, rightClearM: 7.5, bestArcSteer: 0.0,
+          fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+        },
+      }));
+      assert.equal(r.action.r2 > 0 && r.action.l2 > 0, false, "0% r2+l2");
+      if (cancelSec === null && Number(h.sandbox.__FSM_FENCE_DETOUR_STATE__.detourLeftSec || 0) <= 0) {
+        cancelSec = Number(((i + 1) * 0.05).toFixed(2));
+      }
+    }
+    const maxSec = useMm ? 1.0 : 1.65;
+    assert.ok(cancelSec !== null && cancelSec <= maxSec, `fenceDetour breakout (useMm=${useMm}) MUST cancel <=${maxSec}s, got ${cancelSec}s`);
+  }
+
+  // (b) Never arm on open street (`mmRA=0.85, rf=0.28, bfc=7.5, cC=7.5, spd=0.18`), AND arming inside tight lot sets `detourLeftSec <= 5.5`!
+  {
+    const hOpen = createHost();
+    hOpen.sandbox.__FSM_FENCE_DETOUR_STATE__ = {
+      clockSec: 10.0, revBursts: [{ t: 3.0 }, { t: 9.0 }], detourLeftSec: 0, detourArmedClockSec: -99, detourSign: 1,
+      lastDetourEndClockSec: -99, cleanStreetSec: 0, activeRevDurSec: 0, lastBurstClockSec: 9.0,
+    };
+    hOpen.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    for (let i = 0; i < 10; i++) {
+      const r = hOpen.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.18, motion: 5.0, minimapDiff: 7.0, flowMagMean: 0.03,
+        minimapGpsConf: 1.0, minimapNavSteer: 0.0, roadFrac: 0.28, minimapGeo: { roadAhead: 0.85 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25] },
+      }));
+      assert.equal(String(r.action.tag || "").includes("mpc_fence_parallel_detour"), false, `must NOT arm fenceDetour on open street, got ${r.action.tag}`);
+    }
+
+    const hLot = createHost();
+    hLot.sandbox.__FSM_FENCE_DETOUR_STATE__ = {
+      clockSec: 10.0, revBursts: [{ t: 3.0 }, { t: 9.0 }], detourLeftSec: 0, detourArmedClockSec: -99, detourSign: 1,
+      lastDetourEndClockSec: -99, cleanStreetSec: 0, activeRevDurSec: 0, lastBurstClockSec: 9.0,
+    };
+    hLot.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    hLot.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.08, motion: 1.0, minimapDiff: 1.0, flowMagMean: 0.01,
+      minimapGpsConf: 1.0, minimapNavSteer: 0.85, roadFrac: 0.15,
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 7.5, leftClearM: 8.5, rightClearM: 2.0, fwdArcClearM: [8.5, 8.0, 6.0, 1.5, 2.0, 2.0, 2.0] },
+    }));
+    const armedLeft = Number(hLot.sandbox.__FSM_FENCE_DETOUR_STATE__.detourLeftSec || 0);
+    assert.ok(armedLeft > 0 && armedLeft <= 5.51, `newly armed fenceDetour detourLeftSec MUST be <=5.5s (not 10s), got ${armedLeft}`);
+  }
+
+  // (c) Open-lot stale stationary `l5ContactLocked=true` + `frontStaticMax=0.364` on 7.5m wide-open aisle crawls (`r2<=0.28`, `0` hold!)
+  //     while close wall (`cC=1.5m`) and high static (`frontStaticMax=0.60`) STILL hold `r2===0`!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const gArr = new Uint8Array(112 * 64);
+    gArr.fill(15);
+    for (let r = 86; r <= 88; r++) for (let c = 29; c <= 34; c++) gArr[r * 64 + c] = 250; // bumper L5 cells
+    const b64 = Buffer.from(gArr).toString("base64");
+
+    const stOpen = MPC.createMpcState();
+    const actOpen = MPC.planLatticeMPC(makeObs({
+      dt: 0.04, s1: "in_vehicle", egoSpeed: 0.0, roadFrac: 0.34,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid112x64Base64: b64,
+        cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+        fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25],
+        frontStaticMax: 0.364, l5ContactLocked: true, minTtcSec: 99,
+      },
+    }), stOpen, { enableRearPeek: false });
+    assert.notEqual(actOpen.tag, "pos:mpc_clearance_hold", `stale stationary L5 on 7.5m open aisle MUST NOT freeze in mpc_clearance_hold!`);
+    assert.ok(actOpen.r2 >= 0.18 && actOpen.r2 <= 0.285 && actOpen.l2 === 0, `expected safe crawl r2 in [0.18..0.28], got r2=${actOpen.r2}, l2=${actOpen.l2}, tag=${actOpen.tag}`);
+
+    // Real close obstacle (`cC=1.5m`) MUST STILL hold `r2===0`!
+    const actClose = MPC.planLatticeMPC(makeObs({
+      dt: 0.04, s1: "in_vehicle", egoSpeed: 0.0, roadFrac: 0.34,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid112x64Base64: b64,
+        cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 1.5,
+        fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5],
+        frontStaticMax: 0.364, l5ContactLocked: true, minTtcSec: 99,
+      },
+    }), MPC.createMpcState(), { enableRearPeek: false });
+    assert.equal(actClose.r2, 0.0, `real close 1.5m obstacle with L5 MUST keep r2===0, got ${actClose.r2}`);
+
+    // High frontStaticMax (`0.60 >= 0.50`) with L5 MUST STILL hold `r2===0`!
+    const actHighFs = MPC.planLatticeMPC(makeObs({
+      dt: 0.04, s1: "in_vehicle", egoSpeed: 0.0, roadFrac: 0.34,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid112x64Base64: b64,
+        cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+        fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25],
+        frontStaticMax: 0.60, l5ContactLocked: true, minTtcSec: 99,
+      },
+    }), MPC.createMpcState(), { enableRearPeek: false });
+    assert.equal(actHighFs.r2, 0.0, `high frontStaticMax=0.60 with L5 MUST keep r2===0, got ${actHighFs.r2}`);
+
+    // Red-Team #2362 P0 regression: high-speed (`speedMps: 10.0`, omitted `egoSpeed`) facing a real 0.0m grid wall
+    // MUST emit `pos:mpc_emergency_brake` (`l2 >= 0.48, r2 === 0`) for BOTH `l5ContactLocked=false` AND `l5ContactLocked=true`!
+    for (const l5Val of [false, true]) {
+      const actFastWall = MPC.planLatticeMPC({
+        dt: 0.04, s1: "in_vehicle", speedMps: 10.0, roadFrac: 0.35,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid112x64Base64: b64,
+          cmdArcBlocked: false, cmdArcClearM: 6.0, bestFwdClearM: 6.0,
+          fwdArcClearM: [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0],
+          frontStaticMax: 0.40, l5ContactLocked: l5Val, minTtcSec: 99,
+        },
+      }, MPC.createMpcState(), { enableRearPeek: false });
+      assert.equal(actFastWall.tag, "pos:mpc_emergency_brake", `speedMps=10.0 into grid wall (l5=${l5Val}) MUST emergency-brake, got ${actFastWall.tag}`);
+      assert.equal(actFastWall.r2, 0.0, `speedMps=10.0 into grid wall (l5=${l5Val}) MUST cut r2===0, got ${actFastWall.r2}`);
+      assert.ok(actFastWall.l2 >= 0.48, `speedMps=10.0 into grid wall (l5=${l5Val}) MUST brake l2>=0.48, got ${actFastWall.l2}`);
+    }
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

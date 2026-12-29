@@ -7217,9 +7217,17 @@
         );
         const bevForwardWideOpenClear = Boolean(
           !(bevWpNow && bevWpNow.cmdArcBlocked === true) &&
-          bevBestFwdClearM >= 3.5 &&
-          bevFsMaxNow < 0.25 &&
-          uC >= 0.65
+          uC >= 0.65 && (
+            (bevBestFwdClearM >= 3.5 && bevFsMaxNow < 0.25) ||
+            (
+              bevHasCmdClear &&
+              bevCmdClearMVal >= 5.5 &&
+              bevBestFwdClearM >= 5.5 &&
+              (!Array.isArray(bevWpNow && bevWpNow.fwdArcClearM) || bevWpNow.fwdArcClearM.length < 7 || Number(bevWpNow.fwdArcClearM[3]) >= 5.5) &&
+              bevFsMaxNow < 0.50 &&
+              (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.04)
+            )
+          )
         );
         const bevL5ClosingImp = Boolean(
           bevL5Flag &&
@@ -10645,36 +10653,73 @@
         while (fenceDetourSt.revBursts.length > 0 && fenceDetourSt.revBursts[0].t < fenceDetourSt.clockSec - 18.0) {
           fenceDetourSt.revBursts.shift();
         }
+        const mmRoadAheadDet = (obs.minimapGeo && Number.isFinite(Number(obs.minimapGeo.roadAhead)))
+          ? Number(obs.minimapGeo.roadAhead) : 0.0;
+        const bfcDet = rawBevMpcNow ? (Number(rawBevMpcNow.bestFwdClearM) || 0) : 0;
+        const cCDet = rawBevMpcNow ? (Number(rawBevMpcNow.cmdArcClearM) || 0) : 0;
+        const rfDet = Number(obs.roadFrac) || 0;
+        // FSM v225j (#2359 P0 #1 — E294 c07/c08/c09 boulevard fence-detour breakout):
+        // Swift dwaHorizonM caps bfc at 7.5..10.5m at slow speed (old bfc >= 14.0m was mathematically unreachable!).
+        // Cancel detour after >= 1.5s at `bfc >= 7.0m && roadFrac >= 0.20 && egoSpeed >= 0.14`, OR fast breakout
+        // when cruising on an open boulevard (`minimapGeo.roadAhead >= 0.45 && roadFrac >= 0.20 && bfc >= 5.5m && !blk`),
+        // NEVER arm fenceDetour while already on an open street, and restore `detourLeftSec = 5.5s`!
+        const openStreetMinimapDet = Boolean(
+          !indoorGarageMpcNow &&
+          rawBevMpcNow &&
+          rawBevMpcNow.cmdArcBlocked !== true &&
+          bfcDet >= 5.5 &&
+          cCDet >= 5.5 &&
+          mmRoadAheadDet >= 0.45 &&
+          rfDet >= 0.20 &&
+          (!egoInfo.hasEgoField || egoInfo.egoSpeed >= 0.09)
+        );
         const openStreetBreakoutNow = Boolean(
           !indoorGarageMpcNow &&
           rawBevMpcNow &&
           rawBevMpcNow.cmdArcBlocked !== true &&
-          Number(rawBevMpcNow.bestFwdClearM) >= 14.0 &&
-          egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.20 &&
-          (Number(obs.roadFrac) || 0) >= 0.22
+          bfcDet >= 7.0 &&
+          egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.14 &&
+          rfDet >= 0.20
         );
-        if (openStreetBreakoutNow) {
+        if (openStreetBreakoutNow || openStreetMinimapDet) {
           fenceDetourSt.cleanStreetSec += dt;
-          if (fenceDetourSt.cleanStreetSec >= 2.0) {
+          const fastMinimapBreak = Boolean(
+            openStreetMinimapDet &&
+            fenceDetourSt.detourLeftSec > 0 &&
+            fenceDetourSt.cleanStreetSec >= 0.85
+          );
+          if (fastMinimapBreak || fenceDetourSt.cleanStreetSec >= 1.5) {
             fenceDetourSt.revBursts.length = 0;
             fenceDetourSt.detourLeftSec = 0;
+            if (fastMinimapBreak) fenceDetourSt.cleanStreetSec = 0;
           }
-        } else {
+        } else if (isAnyRevTickNow || !rawBevMpcNow || rawBevMpcNow.cmdArcBlocked === true || bfcDet < 4.5) {
           fenceDetourSt.cleanStreetSec = 0;
+        } else {
+          fenceDetourSt.cleanStreetSec = Math.max(0, fenceDetourSt.cleanStreetSec - dt * 0.75);
         }
         if (fenceDetourSt.detourLeftSec > 0) {
           const detourAgeSec = fenceDetourSt.clockSec - (Number(fenceDetourSt.detourArmedClockSec) || 0);
           // Count down `detourLeftSec` ONLY during actual forward aisle driving (`r2 > 0.05`) so reversing/peeking/braking
-          // never burns away the 6.0s aisle cruise before the car starts rolling (25s age failsafe cap)!
+          // never burns away the 5.5s aisle cruise before the car starts rolling (20s age failsafe cap)!
           if (Number(act.r2) > 0.05) {
             fenceDetourSt.detourLeftSec = Math.max(0, fenceDetourSt.detourLeftSec - dt);
           }
-          if (fenceDetourSt.detourLeftSec <= 0 || detourAgeSec >= 35.0) {
+          if (fenceDetourSt.detourLeftSec <= 0 || detourAgeSec >= 20.0) {
             fenceDetourSt.detourLeftSec = 0;
             fenceDetourSt.lastDetourEndClockSec = fenceDetourSt.clockSec;
           }
         }
-        if (fenceDetourSt.revBursts.length >= 2 && fenceDetourSt.detourLeftSec <= 0 && !indoorGarageMpcNow && !payNSprayCloseMpcExempt) {
+        const suppressArmOnOpenStreet = Boolean(
+          rawBevMpcNow &&
+          rawBevMpcNow.cmdArcBlocked !== true &&
+          bfcDet >= 5.5 &&
+          cCDet >= 5.5 &&
+          mmRoadAheadDet >= 0.45 &&
+          rfDet >= 0.22 &&
+          (!egoInfo.hasEgoField || egoInfo.egoSpeed >= 0.14)
+        );
+        if (fenceDetourSt.revBursts.length >= 2 && fenceDetourSt.detourLeftSec <= 0 && !indoorGarageMpcNow && !payNSprayCloseMpcExempt && !suppressArmOnOpenStreet) {
           const lMDet = rawBevMpcNow ? (Number(rawBevMpcNow.leftClearM) || 0) : 0;
           const rMDet = rawBevMpcNow ? (Number(rawBevMpcNow.rightClearM) || 0) : 0;
           const bArcDet = rawBevMpcNow ? (Number(rawBevMpcNow.bestArcSteer) || 0) : 0;
@@ -10692,7 +10737,7 @@
             chosenSign = navDet >= 0 ? -1 : 1;
           }
           fenceDetourSt.detourSign = chosenSign;
-          fenceDetourSt.detourLeftSec = 10.0;
+          fenceDetourSt.detourLeftSec = 5.5;
           fenceDetourSt.detourArmedClockSec = fenceDetourSt.clockSec;
           fenceDetourSt.revBursts.length = 0;
           fenceDetourSt.cleanStreetSec = 0;
