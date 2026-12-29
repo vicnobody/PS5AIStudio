@@ -3382,9 +3382,16 @@
         !hasAnyPayNSprayHudBannerOpt &&
         wreckedFrozenSec < 2.5
       );
+      const unconfirmedBlipDecayOk = Boolean(
+        !everSawS1InVehicle &&
+        !obs.engineRunning &&
+        !vehicleConfirmedDriven &&
+        rawGpsConfNow < 0.55 &&
+        !hasAnyPayNSprayHudBannerOpt
+      );
       if (ownRedSuvOnFootNow) {
         onFootOwnRedSuvSec += dt;
-      } else if (obs.s1 === "on_foot" && !obs.engineRunning && !vehicleConfirmedDriven && rawGpsConfNow < 0.55 && !hasAnyPayNSprayHudBannerOpt) {
+      } else if (unconfirmedBlipDecayOk && (obs.s1 === "on_foot" || obs.s1 === "in_vehicle")) {
         onFootOwnRedSuvSec = Math.max(0, onFootOwnRedSuvSec - dt * 0.4);
       } else {
         onFootOwnRedSuvSec = 0;
@@ -3404,6 +3411,8 @@
       );
       if (unconfirmedOnFootNow) {
         onFootStationaryNoCarSec += dt;
+      } else if (unconfirmedBlipDecayOk && obs.s1 === "in_vehicle") {
+        onFootStationaryNoCarSec = Math.max(0, onFootStationaryNoCarSec - dt * 0.4);
       } else {
         onFootStationaryNoCarSec = 0;
       }
@@ -3851,10 +3860,10 @@
       // siren flashes on the minimap (`mmd=5..22`) + passing traffic spoof `vehicleConfirmedDriven = true` and
       // lock out `(R)` ignition for 50+ seconds!
       const flowAllowsConfirmedDrive = !hasFlowTopNow || flowTopNow >= 0.018;
-      // FSM v222 (#2150/#2151): NEVER falsely latch `vehicleConfirmedDriven = true` while running `s1 === "on_foot"`
-      // without ever having sustained seated `s1 === "in_vehicle"` / `engineRunning` / strong GPS!
+      // FSM v222b (#2158 Red-Team P1): NEVER falsely latch `vehicleConfirmedDriven = true` on a single 17–76ms
+      // `s1 === "in_vehicle"` roof-reflection blip while running `on_foot` — require sustained `>= 0.50s`
+      // `everSawS1InVehicle`, live `engineRunning`, or strong Pay 'n' Spray GPS (`>= 0.55`)!
       const seatedAllowsConfirmedDrive = Boolean(
-        obs.s1 === "in_vehicle" ||
         Boolean(obs.engineRunning) ||
         everSawS1InVehicle ||
         rawGpsConfNow >= 0.55

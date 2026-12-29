@@ -31383,30 +31383,35 @@ test("Pit Stop 271 (FSM v222 #2150/#2151 — Zero Remaining CBF Leaks in `steal_
   }));
   assert.equal(rMux.action.r2, 0.0, `Rule-F neural_passthrough mutex MUST NOT lift r2 above cbfHardR2Cap=0, got ${rMux.action.r2}`);
 
-  // (c1) Exact E285 c01 running-on_foot beside Red Personal SUV (`sp=0.14..0.28`, `destInMinimap:true`, 3 scattered 50ms `in_vehicle` blips, flickering `ownRed`):
+  // (c1) Exact E285 c01 running-on_foot beside Red Personal SUV (`sp=0.14..0.28`, `destInMinimap:true`,
+  //      including Red-Team P1 #2158 mid-run 50ms `s1='in_vehicle'` blip at `elapsed=1.05s >= 0.8s` with `sd>=0.10, mot>=2.2, fl>=0.02`!):
   const hC01 = createHost({ matcher: () => 0.0 });
   hC01.start("opt_a_toggle_shield", { durationSec: 12.0, exitOnStateChange: true, causalVehicleLatch: true });
   let c01Res = null, c01Tick = -1;
   for (let i = 0; i < 80; i++) {
-    const isBlip = (i === 0 || i === 1); // brief 100ms roof-reflection blip (<0.50s)
+    const isEarlyBlip = (i === 0 || i === 1); // 100ms early roof-reflection blip (<0.50s)
+    const isMidRunBlip = (i === 21); // Red-Team P1 #2158: 50ms blip at elapsed=1.05s >= 0.8s!
     const ownRedNow = !(i >= 10 && i <= 15); // brief camera-turn flicker off!
     const r = hC01.tick(makeObs({
       dt: 0.05,
-      s1: isBlip ? "in_vehicle" : "on_foot",
+      s1: (isEarlyBlip || isMidRunBlip) ? "in_vehicle" : "on_foot",
       engineRunning: false,
       egoSpeed: 0.24, // running on foot!
-      motion: 18.0,
+      motion: 26.0,
       minimapGpsConf: 0.25,
       minimapDiff: 12.0,
-      flowMagMean: 0.018,
-      upperHoodLCR: [0.80, 0.78, 0.80],
+      flowMagMean: 0.021,
+      vehFrac: 0.30,
+      lowerCenterVehFrac: 0.30,
+      upperHoodLCR: i >= 20 ? [0.25, 0.80, 0.80] : [0.80, 0.20, 0.45], // sd >= 0.10 right across elapsed=1.05s blip!
       route: { active: true, destInMinimap: true, destDistNorm: 0.23, destBearing: 1.0 },
       traffic: { egoCarVisible: true, egoCarCoverage: 0.65, egoVehicle: { egoOwnRedSuvRisk: ownRedNow, egoRedFrac: ownRedNow ? 0.30 : 0.14 } },
     }));
     if (r.done) { c01Res = r.result; c01Tick = i; break; }
   }
   assert.ok(c01Res && c01Res.reason === "false_in_vehicle_on_foot" && c01Res.ownCarProtected === true,
-    `E285 c01 running on_foot beside Red SUV (destInMinimap=true, sp=0.24) MUST exit cleanly, got ${JSON.stringify(c01Res)}`);
+    `E285 c01 running on_foot beside Red SUV (even with mid-run 50ms in_vehicle blip at t=1.05s!) MUST exit cleanly, got ${JSON.stringify(c01Res)}`);
+  assert.equal(c01Res.vehicleConfirmedDriven, false, "mid-run 50ms roof-reflection blip MUST NOT latch vehicleConfirmedDriven!");
   assert.ok(c01Tick <= 55, `E285 c01 MUST exit in <=2.8s (<=55 ticks), got tick=${c01Tick}`);
 
   // (c2) Unconfirmed non-red running on_foot (`sp=0.22`, `!everSawS1InVehicle`, `!shadedCourtyard`) exits cleanly at 2.0s!
