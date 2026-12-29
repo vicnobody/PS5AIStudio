@@ -2766,6 +2766,8 @@
         postLoadingInVehStreakSec = 0;
         globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
         globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
+        globalThis.__FSM_REV_WIN_STATE__ = null;
+        globalThis.__FSM_FENCE_DETOUR_STATE__ = null;
         return;
       }
       if (postLoadingGraceLeftSec > 0) {
@@ -2930,6 +2932,8 @@
       globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
       globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
+      globalThis.__FSM_REV_WIN_STATE__ = null;
+      globalThis.__FSM_FENCE_DETOUR_STATE__ = null;
       globalThis.__FSM_HUD_DIST_STATE__ = null;
     }
     // v194 (E225 c11/c14/c15): Shared mission-level Mid-Drive Lockpick Hard-Veto & Police-Bailout Hard-Veto helpers!

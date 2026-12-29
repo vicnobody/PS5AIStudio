@@ -659,15 +659,6 @@
       (!allFwdBlocked && vMps >= 0.60 && (!hasFlowFieldMpc || flowMagMpc >= 0.008)) ||
       (hasFlowFieldMpc && flowMagMpc >= 0.008 && !allFwdBlocked)
     );
-    if (vMps >= 3.50 && !allFwdBlocked && (!hasFlowFieldMpc || flowMagMpc >= 0.015)) {
-      st.cleanFwdSec += dt;
-      if (st.cleanFwdSec >= 3.0) {
-        st.revWinEvents = [];
-        st.revCumSec = 0.0;
-      }
-    } else {
-      st.cleanFwdSec = 0.0;
-    }
     const extRevWinSecMpc = Number.isFinite(Number(o.extRevWinSec)) ? Number(o.extRevWinSec) : 0.0;
     const effRevWinCumSec = Math.max(st.revCumSec, extRevWinSecMpc);
 
@@ -814,7 +805,11 @@
         }
         st.reverseModeSec += dt;
         if (openFlankSign !== 0) st.lastOpenFlankSign = openFlankSign;
-        const effOpenSign = openFlankSign !== 0 ? openFlankSign : (Number(st.lastOpenFlankSign) || 0);
+        const effOpenSign = openFlankSign !== 0
+          ? openFlankSign
+          : (cfg.fenceDetourActive === true && Number(cfg.fenceDetourSign)
+            ? (Number(cfg.fenceDetourSign) >= 0 ? 1 : -1)
+            : (Number(st.lastOpenFlankSign) || 0));
         // Phase A 3-Point Swing: when an open flank exit is known, steer OPPOSITE to the open side (`-effOpenSign * 0.95`)
         // so the vehicle nose swings decisively TOWARD the open lot exit!
         const desiredRevLx = effOpenSign !== 0 ? (-effOpenSign * 0.95) : clamp(bestRev.kNorm, -1, 1);
@@ -899,8 +894,27 @@
       outLx = clamp(st.prevLx + clamp(targetFwdKNorm - st.prevLx, -maxStepLx, maxStepLx), -1.0, 1.0);
 
       // Speed-adaptive clear-arc R2 throttle envelope + strict <= 0.28 indoor multi-story garage cap!
-      // FSM v225c/v225d: Hard `clearR2Cap = 0.0` when `cmdArcBlocked && cmdArcClearM <= 2.35` (covers 1-frame 2.25->2.0 lag)!
-      const liveBevCmdBlocked225 = Boolean(bev && bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) <= 2.35);
+      // FSM v225c..v225g (#2315 P1 #2 — E291 c07 t=7.82 `blk55 r2=0.54..0.67 @ cC=4.0m` & `blk225` cure):
+      // Enforce BOTH `cmdArcBlocked` AND proactive `fwdArcClearM[outArcIdx]` / center `fwdArcClearM[3]` checks
+      // so 16ms async Swift/JS steer-bin crossings NEVER leak `r2 >= 0.45 @ <5.5m` or `r2 > 0 @ <=2.40m`!
+      const liveBevCmdClearNow = bev ? readFinite(bev.cmdArcClearM, 99.0) : 99.0;
+      const hasFwdArc7Mpc = Boolean(bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7);
+      const outArcIdxMpc = clamp(Math.round((outLx + 1.0) * 3.0), 0, 6);
+      const outArcClearMpc = hasFwdArc7Mpc ? readFinite(bev.fwdArcClearM[outArcIdxMpc], 99.0) : 99.0;
+      const centerArcClearMpc = hasFwdArc7Mpc ? readFinite(bev.fwdArcClearM[3], 99.0) : 99.0;
+      const proactiveArcClearMpc = Math.min(outArcClearMpc, Math.abs(outLx) <= 0.22 ? centerArcClearMpc : 99.0);
+      const liveBevCmdBlocked225 = Boolean(
+        bev && (
+          (bev.cmdArcBlocked === true && liveBevCmdClearNow <= 2.40) ||
+          (hasFwdArc7Mpc && outArcClearMpc <= 2.25 && !grid)
+        )
+      );
+      const liveBevCmdBlocked55 = Boolean(
+        bev && (
+          (bev.cmdArcBlocked === true && liveBevCmdClearNow < 5.5) ||
+          (hasFwdArc7Mpc && proactiveArcClearMpc < 5.5)
+        )
+      );
       const liveBevOpenRoadNow = Boolean(
         bev &&
         bev.cmdArcBlocked !== true &&
@@ -911,6 +925,7 @@
       );
       let clearR2Cap = 0.82;
       if (liveBevCmdBlocked225) clearR2Cap = 0.0;
+      else if (liveBevCmdBlocked55) clearR2Cap = Math.min(clearR2Cap, 0.35);
       else if (effClearForR2 < 6.0) clearR2Cap = 0.25;
       else if (effClearForR2 < 20.0) clearR2Cap = clamp(0.25 + ((effClearForR2 - 6.0) / 14.0) * 0.35, 0.25, 0.60);
       if (indoorGarage) clearR2Cap = Math.min(clearR2Cap, 0.28);
@@ -925,7 +940,7 @@
         if (bev && bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) < 5.5) {
           outR2 = Math.min(outR2, 0.32);
         }
-        outTag = "pos:mpc_lattice_turn";
+        outTag = cfg.fenceDetourActive === true ? "pos:mpc_fence_parallel_detour" : "pos:mpc_lattice_turn";
       } else if (bestFwd.clearDist < 2.60 && !liveBevOpenRoadNow) {
         outL2 = vMps > 0.45 ? clamp(0.48 + 0.09 * vMps, 0.48, 0.90) : 0.0;
         outTag = outL2 > 0 ? "pos:mpc_emergency_brake" : "pos:mpc_clearance_hold";
@@ -940,7 +955,9 @@
           outR2 = clamp(st.prevR2 + clamp(rawR2 - st.prevR2, -3.0 * dt, 3.0 * dt), 0.0, clearR2Cap);
           outTag = indoorGarage
             ? "pos:mpc_garage_crawl"
-            : (Math.abs(bestFwd.kNorm) >= 0.35 ? "pos:mpc_lattice_turn" : "pos:mpc_lattice_cruise");
+            : (cfg.fenceDetourActive === true
+              ? "pos:mpc_fence_parallel_detour"
+              : (Math.abs(bestFwd.kNorm) >= 0.35 ? "pos:mpc_lattice_turn" : "pos:mpc_lattice_cruise"));
         } else if (liveBevCmdBlocked225) {
           outR2 = 0.0;
           outTag = "pos:mpc_clearance_hold";

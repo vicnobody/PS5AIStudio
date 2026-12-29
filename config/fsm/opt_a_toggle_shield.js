@@ -1812,28 +1812,49 @@
     // so `final_garage_homing` glides calmly into the open Pay 'n' Spray bay (cancelled immediately on 2★+,
     // nearby siren >= 0.55, leaving destInMinimap, or GTA VI's police-locked-shop toast!).
     let destHomingEvadeSuppressSec = 0;
-    // FSM v225d (#2290 P0) + v225e (#2297): True 15.0s sliding-window cumulative reverse budget (`<= 4.35s/15s`)
-    // + off-asphalt reverse veto + 3-point turn open-flank helper shared across ALL reverse paths!
+    // FSM v225d..v225g (#2290/#2297/#2315 P1 #3): True 15.0s sliding-window cumulative reverse budget (`<= 4.35s/15s`)
+    // PERSISTED across 20s `opt_a_toggle_shield` slices (no early 3s wipe, natural 15.0s expiration only!) +
+    // P0 #1a Fence-Parallel Aisle Detour state (`>= 2` reverse bursts in 18s -> `6.0s` parallel aisle cruise)!
+    if (!globalThis.__FSM_REV_WIN_STATE__ || typeof globalThis.__FSM_REV_WIN_STATE__ !== "object") {
+      globalThis.__FSM_REV_WIN_STATE__ = { clockSec: 0, events: [] };
+    }
+    const revWinGlobal = globalThis.__FSM_REV_WIN_STATE__;
+    if (!Array.isArray(revWinGlobal.events)) revWinGlobal.events = [];
+    if (!Number.isFinite(Number(revWinGlobal.clockSec))) revWinGlobal.clockSec = 0;
     let egoRevWindowCumSec = 0;
-    const egoRevWinEvents = [];
-    let egoRevWinClockSec = 0;
     let egoCleanFwdWindowSec = 0;
     let egoThreePointOpenSign = 0;
     let unifiedRevBurstSec = 0;
     let egoStartedRevOnAsphalt = false;
     function advanceEgoRevWindow(dtStep, addRevDt) {
-      egoRevWinClockSec += dtStep;
+      revWinGlobal.clockSec += dtStep;
       if (addRevDt > 0) {
-        egoRevWinEvents.push({ t: egoRevWinClockSec, dt: addRevDt });
+        revWinGlobal.events.push({ t: revWinGlobal.clockSec, dt: addRevDt });
       }
-      const cutoff = egoRevWinClockSec - 15.0;
-      while (egoRevWinEvents.length > 0 && egoRevWinEvents[0].t < cutoff) {
-        egoRevWinEvents.shift();
+      const cutoff = revWinGlobal.clockSec - 15.0;
+      while (revWinGlobal.events.length > 0 && revWinGlobal.events[0].t < cutoff) {
+        revWinGlobal.events.shift();
       }
       let s = 0;
-      for (let i = 0; i < egoRevWinEvents.length; i++) s += egoRevWinEvents[i].dt;
+      for (let i = 0; i < revWinGlobal.events.length; i++) s += revWinGlobal.events[i].dt;
       egoRevWindowCumSec = s;
       return s;
+    }
+    if (!globalThis.__FSM_FENCE_DETOUR_STATE__ || typeof globalThis.__FSM_FENCE_DETOUR_STATE__ !== "object") {
+      globalThis.__FSM_FENCE_DETOUR_STATE__ = {
+        clockSec: 0, revBursts: [], detourLeftSec: 0, detourArmedClockSec: -99, detourSign: 1,
+        lastDetourEndClockSec: -99, cleanStreetSec: 0, activeRevDurSec: 0, lastBurstClockSec: -99,
+      };
+    }
+    const fenceDetourSt = globalThis.__FSM_FENCE_DETOUR_STATE__;
+    if (!Array.isArray(fenceDetourSt.revBursts)) fenceDetourSt.revBursts = [];
+    function resetRevAndFenceDetourState() {
+      revWinGlobal.events.length = 0;
+      egoRevWindowCumSec = 0;
+      fenceDetourSt.revBursts.length = 0;
+      fenceDetourSt.detourLeftSec = 0;
+      fenceDetourSt.cleanStreetSec = 0;
+      fenceDetourSt.activeRevDurSec = 0;
     }
     // FSM v225e (#2297 P0 #3 — E289 c08/c09 ambient idling car `aud_rpm=0.40` on_foot trap cure):
     let everSawLiveS1InVehAmbient = false;
@@ -3729,12 +3750,15 @@
             elapsed: elapsed,
           };
         }
-        // v177-stealth-gps-and-conversion-cure (#1490 E207 c16 25s stale gps=1.00 standing outside open SUV door!):
-        // Never let stale `minimapGpsConf >= 0.35` sustain driving while `s1 === "on_foot"` AND live Stage-5.3 traffic
-        // confirms no ego vehicle (`egoCarVisible === false && egoCarCoverage <= 0.08 && egoHeightFrac <= 0.05 && vehFrac < 0.08`)
-        // for >= 2.0s (or >= 0.5s when on-foot prompts `觀看`/`打開`/`複製鑰匙` are visible)!
+        // v177-stealth-gps-and-conversion-cure (#1490 E207 c16) + FSM v225g (#2315 P0 #1b E291 c08 t=53.4..77s):
+        // Never let stale `minimapGpsConf >= 0.35` sustain driving while truly standing on foot outside an open door
+        // (`E207 c16`: `!everSawLiveS1InVehAmbient`, `engineRunning: false`, or explicit `觀看`/`打開`/`複製鑰匙` OCR),
+        // BUT NEVER eject a confirmed seated running car under tree/fence shade occlusion (`everSawLiveS1InVehAmbient &&
+        // (vehicleConfirmedDriven || hasMovedSinceEntry)` + running engine/overhead shade + ZERO on-foot OCR prompts)
+        // unless sustained actual walking optical flow (`flowMagMean >= 0.010 && egoSpeed < 0.04`) persists `>= 4.0s`!
         const trStaleGps = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
         const evStaleGps = (trStaleGps && trStaleGps.egoVehicle && typeof trStaleGps.egoVehicle === "object") ? trStaleGps.egoVehicle : null;
+        const rawBevStaleGps = readObsBev(obs);
         const noEgoCarStandingOnFoot = Boolean(
           obs.s1 === "on_foot" &&
           gpsActiveNow &&
@@ -3749,14 +3773,35 @@
           Array.isArray(obs.v3LiveOCRSample) &&
           /(?:觀看|打開|複製鑰匙)/.test(obs.v3LiveOCRSample.join(" ").replace(/\s+/g, ""))
         );
+        const seatedShadeOcclusionVeto = Boolean(
+          everSawLiveS1InVehAmbient &&
+          (vehicleConfirmedDriven || hasMovedSinceEntry) &&
+          !onFootPromptStanding && (
+            Boolean(obs.engineRunning) ||
+            (obs.audio && Number.isFinite(Number(obs.audio.engineRpm)) && Number(obs.audio.engineRpm) >= 0.10) ||
+            (rawBevStaleGps && rawBevStaleGps.cmdArcBlocked === true && (Number(rawBevStaleGps.overheadCells) || 0) >= 80)
+          )
+        );
+        const actualWalkingFlowStale = Boolean(
+          obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean)) &&
+          Number(obs.flowMagMean) >= 0.010 &&
+          (!Number.isFinite(Number(obs.egoSpeed)) || Number(obs.egoSpeed) < 0.04)
+        );
         if (noEgoCarStandingOnFoot) {
-          staleGpsOnFootSec += dt;
+          if (seatedShadeOcclusionVeto) {
+            if (actualWalkingFlowStale) staleGpsOnFootSec += dt;
+            else staleGpsOnFootSec = Math.max(0, staleGpsOnFootSec - dt * 1.5);
+          } else {
+            staleGpsOnFootSec += dt;
+          }
         } else {
           staleGpsOnFootSec = 0;
         }
-        if ((staleGpsOnFootSec + 1e-6) >= (onFootPromptStanding ? 0.50 : 2.0)) {
+        const staleGpsNeedSec = onFootPromptStanding ? 0.50 : (seatedShadeOcclusionVeto ? 4.0 : 2.0);
+        if ((staleGpsOnFootSec + 1e-6) >= staleGpsNeedSec) {
           causalVehicleLatched = false;
           vehicleConfirmedDriven = false;
+          resetRevAndFenceDetourState();
           return {
             ok: true,
             reason: "stale_gps_standing_on_foot",
@@ -5350,15 +5395,7 @@
 
       if (egoUnstuckLeftSec <= 0) {
         egoStartedRevOnAsphalt = false;
-        if (inDrivingContext && egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.16 && motion >= 2.5 && (!hasFlowRollTrack || flowRollTrack >= 0.015)) {
-          egoCleanFwdWindowSec += dt;
-          if (egoCleanFwdWindowSec >= 3.0) {
-            egoRevWinEvents.length = 0;
-            egoRevWindowCumSec = 0;
-          }
-        } else {
-          egoCleanFwdWindowSec = 0;
-        }
+        egoCleanFwdWindowSec = 0;
       }
 
       if (egoUnstuckLeftSec > 0 && !rearPeekActive && !rearPeekFinishedThisTick) {
@@ -5604,12 +5641,11 @@
               Math.abs(Number(bevPullNow.bestArcSteer)) >= 0.20) {
             unstuckPulloutSteer = clamp(Number(bevPullNow.bestArcSteer) * 0.85, -0.85, 0.85);
           }
-          // FSM v225d/v225e (#2290/#2297 P1 `c08 t=10.9s`, `c04 t=52.4s`, `c05 t=5.12s` pullout cure):
-          // Under live 3D-voxel BEV, cut `r2=0` at `cC <= 2.35`, cap blocked `<5.5m` to `<= 0.28` (`0.20` if rolling
-          // `egoSpeed >= 0.16` to prevent fenced-lot edge bumps), and `<= 0.35` open!
+          // FSM v225d..v225g (#2290/#2297/#2315 P1 #2): Under live 3D-voxel BEV, cut `r2=0` at `cC <= 2.40`,
+          // cap blocked `<5.5m` to `<= 0.28` (`0.20` if rolling `egoSpeed >= 0.16`), and `<= 0.35` open!
           let pulloutR2Out = unstuckPulloutR2;
           if (bevPullNow && bevPullNow.bev3dVoxelActive === true) {
-            if (bevPullNow.cmdArcBlocked === true && bevPullCmdC <= 2.35) pulloutR2Out = 0.0;
+            if (bevPullNow.cmdArcBlocked === true && bevPullCmdC <= 2.40) pulloutR2Out = 0.0;
             else if (bevPullNow.cmdArcBlocked === true && bevPullCmdC < 5.5) {
               pulloutR2Out = Math.min(pulloutR2Out, (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.16) ? 0.20 : 0.28);
             } else {
@@ -6359,16 +6395,32 @@
         flippedRollPhase2LeftSec > 0 ||
         flippedRollPostCheckSec > 0
       );
-      // FSM v225c (#2276 P1) + FSM v225f (#2304 P0 #1 — E290 c05/c06 seated brown sedan `s1==="on_foot"` flicker cure):
-      // Keep `unified_lattice_mpc` active across transient `s1 === "on_foot"` flickers ONCE seated driving is confirmed
-      // (`everSawLiveS1InVehAmbient || vehicleConfirmedDriven || hasMovedSinceEntry`) AND live seated proof holds
-      // (`egoCarVisible && cov >= 0.50` OR `egoSpeed >= 0.08 && egoCarVisible !== false`), while STILL blocking MPC on
-      // unconfirmed pre-board / standing `on_foot` (`Gate 14` & `Gate 21` 100% preserved!).
-      const seatedOnFootMpcFlickerOk = Boolean(
+      // FSM v225c..v225g (#2276/#2304/#2315 P0 #1): Keep `unified_lattice_mpc` active across BOTH:
+      //  (a) seated `s1==="on_foot"` flickers (`cov>=0.50` or `egoSpeed>=0.08`), AND
+      //  (b) seated tree/fence shade-occlusion flickers (`gpsActiveNow && everSawLiveS1InVehAmbient && (vehicleConfirmedDriven || hasMovedSinceEntry)` + running engine/overhead shade, ZERO on-foot prompts — `E291 c08 t=53.4..77s` cure!)
+      // while STILL blocking MPC on unconfirmed pre-board / standing `on_foot` (`Gate 14` & `Gate 21` 100% preserved!).
+      const onFootOcrShadeChk = Boolean(
+        Array.isArray(obs.v3LiveOCRSample) &&
+        /(?:觀看|打開|複製鑰匙)/.test(obs.v3LiveOCRSample.join(" ").replace(/\s+/g, ""))
+      );
+      const seatedShadeOcclusionMpcOk = Boolean(
         obs.s1 === "on_foot" &&
-        (everSawLiveS1InVehAmbient || vehicleConfirmedDriven || hasMovedSinceEntry) && (
-          (obs.traffic && obs.traffic.egoCarVisible === true && Number(obs.traffic.egoCarCoverage) >= 0.50) ||
-          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.08 && (!obs.traffic || obs.traffic.egoCarVisible !== false))
+        gpsActiveNow &&
+        everSawLiveS1InVehAmbient &&
+        (vehicleConfirmedDriven || hasMovedSinceEntry) &&
+        !onFootOcrShadeChk && (
+          Boolean(obs.engineRunning) ||
+          (obs.audio && Number.isFinite(Number(obs.audio.engineRpm)) && Number(obs.audio.engineRpm) >= 0.10) ||
+          (rawBevMpcNow && rawBevMpcNow.cmdArcBlocked === true && (Number(rawBevMpcNow.overheadCells) || 0) >= 80)
+        )
+      );
+      const seatedOnFootMpcFlickerOk = Boolean(
+        seatedShadeOcclusionMpcOk || (
+          obs.s1 === "on_foot" &&
+          (everSawLiveS1InVehAmbient || vehicleConfirmedDriven || hasMovedSinceEntry) && (
+            (obs.traffic && obs.traffic.egoCarVisible === true && Number(obs.traffic.egoCarCoverage) >= 0.50) ||
+            (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.08 && (!obs.traffic || obs.traffic.egoCarVisible !== false))
+          )
         )
       );
       const canEvalMpcNow = Boolean(
@@ -6443,6 +6495,13 @@
               mpcTargetSteer = clamp((Number(obs.roadCenterX) - 0.5) * 1.4, -0.65, 0.65);
             }
           }
+          // FSM v225g (#2315 P0 #1a — E291 c08 see-through perimeter-fence lot loop escape):
+          // When `fenceDetourSt.detourLeftSec > 0` (armed after >=2 reverse bursts in 18s), override GPS heading
+          // across the fence by steering `±0.85` PARALLEL to the fence along the wider open aisle (`leftClearM`/`rightClearM`)!
+          const fenceDetourActiveNow = Boolean(!indoorGarageMpcNow && !payNSprayCloseMpcExempt && fenceDetourSt.detourLeftSec > 0);
+          if (fenceDetourActiveNow) {
+            mpcTargetSteer = clamp((Number(fenceDetourSt.detourSign) || 1) * 0.85, -0.90, 0.90);
+          }
           if (!latticeMpcActivePrevTick && unifiedSlew.initialized && Number.isFinite(Number(unifiedSlew.lx))) {
             latticeMpcState.prevLx = clamp(Number(unifiedSlew.lx), -1.0, 1.0);
           }
@@ -6460,6 +6519,8 @@
           });
           const mpcRes = MPC.planLatticeMPC(obsForMpc, latticeMpcState, {
             indoorGarage: indoorGarageMpcNow,
+            fenceDetourActive: fenceDetourActiveNow,
+            fenceDetourSign: fenceDetourActiveNow ? (Number(fenceDetourSt.detourSign) || 1) : 0,
             maxCruiseStepLx: 0.14,
             enableRearPeek: canEmitR3RearPeek(c),
           });
@@ -7798,6 +7859,7 @@
           globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
           globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
           globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+          resetRevAndFenceDetourState();
         }
         if (sustainedOnFootSec >= 2.0 && pcDriveNow && pcDriveNow.visible && pcDriveNow.distNorm < 0.35) {
           personalCarNearOnFootSec = 3.0;
@@ -7941,6 +8003,7 @@
           boardedNonRedVehicleSec = 0;
           globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
           globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
+          resetRevAndFenceDetourState();
           personalCarNearOnFootSec = 0;
           globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 0;
           const isOwnProtect = Boolean(!whiteBoxTruckBailoutNow && (personalCarVanishedOnBoard || (egoClsNow && egoClsNow.ownRedSuv)));
@@ -10157,10 +10220,10 @@
             emergencyShieldActive = true;
           }
         }
-        // FSM v225d (#2290 P1 `c06`/`c08` residual blk225/blk55 cure):
-        // Even if `fsMax` dipped to `0.00` (e.g. post-menu fade `c06 t=34.88` or `c08 t=10.90` `ego_unstuck_pullout`),
-        // NEVER allow `r2 > 0` at `cmdArcBlocked && cC < 2.25` OR `r2 >= 0.45` at `cmdArcBlocked && cC < 5.5`!
-        if (!isExemptTagCbf && rawBevPreCbf && rawBevPreCbf.cmdArcBlocked === true) {
+        // FSM v225d..v225g (#2290/#2315 P1 #2 `c06`/`c07`/`c08`/`c09` residual blk225/blk55 cure):
+        // NEVER allow `r2 > 0` at `cmdArcBlocked && cC <= 2.40` OR `r2 >= 0.45` at `cmdArcBlocked && cC < 5.5`
+        // (or when `fwdArcClearM[actArcIdx] < 5.5` on non-homing forward driving!).
+        if (!isExemptTagCbf && rawBevPreCbf) {
           const stCPre = Number(rawBevPreCbf.staticCells) || 0;
           const dyCPre = Number(rawBevPreCbf.dynCells) || 0;
           const faCPre = Number(rawBevPreCbf.farCells) || 0;
@@ -10168,16 +10231,25 @@
           const cCPre = Number.isFinite(Number(rawBevPreCbf.cmdArcClearM)) ? Number(rawBevPreCbf.cmdArcClearM) : 99.0;
           const bfcPre = Number.isFinite(Number(rawBevPreCbf.bestFwdClearM)) ? Number(rawBevPreCbf.bestFwdClearM) : 99.0;
           const zeroGridPre = Boolean(cCPre <= 0.01 && bfcPre <= 0.01 && stCPre < 4 && dyCPre < 2 && faCPre < 4 && fsCPre < 0.20 && rawBevPreCbf.l5ContactLocked !== true && rawBevPreCbf.wallPinZeroMotion !== true);
-          if (!zeroGridPre) {
-            if (cCPre <= 2.30) {
+          if (!zeroGridPre && rawBevPreCbf.cmdArcBlocked === true) {
+            if (cCPre <= 2.40) {
               cbfHardR2Cap = 0.0;
               if (Number(act.r2) > 0.0) {
                 act.r2 = 0.0;
-                if (!activeTag || activeTag.indexOf("mpc_") >= 0 || activeTag.indexOf("ego_unstuck_pullout") >= 0) {
+                if (!activeTag || activeTag.indexOf("mpc_") >= 0 || activeTag.indexOf("ego_unstuck_pullout") >= 0 || activeTag.indexOf("gps_uturn_turn") >= 0) {
                   activeTag = makeTag("bev_cbf_r2_cut", toggles, true);
                 }
               }
             } else if (cCPre < 5.5 && Number(act.r2) >= 0.45) {
+              cbfHardR2Cap = Math.min(cbfHardR2Cap, 0.35);
+              act.r2 = Math.min(Number(act.r2), cbfHardR2Cap);
+            }
+          } else if (!zeroGridPre && Array.isArray(rawBevPreCbf.fwdArcClearM) && rawBevPreCbf.fwdArcClearM.length >= 7 && Number(act.r2) >= 0.45) {
+            const actLxIdxCbf = clamp(Math.round(((Number(act.lx) || 0.0) + 1.0) * 3.0), 0, 6);
+            const arcClrCbf = Number(rawBevPreCbf.fwdArcClearM[actLxIdxCbf]);
+            const ctrClrCbf = Number(rawBevPreCbf.fwdArcClearM[3]);
+            const minArcCbf = Math.min(Number.isFinite(arcClrCbf) ? arcClrCbf : 99.0, Math.abs(Number(act.lx) || 0.0) <= 0.22 && Number.isFinite(ctrClrCbf) ? ctrClrCbf : 99.0);
+            if (minArcCbf < 5.5) {
               cbfHardR2Cap = Math.min(cbfHardR2Cap, 0.35);
               act.r2 = Math.min(Number(act.r2), cbfHardR2Cap);
             }
@@ -10339,6 +10411,72 @@
           unifiedRevBurstSec += dt;
         } else {
           unifiedRevBurstSec = 0;
+        }
+        // FSM v225g (#2315 P0 #1a — E291 c08 see-through perimeter-fence lot loop detector & 6.0s aisle detour):
+        fenceDetourSt.clockSec += dt;
+        if (isAnyRevTickNow) {
+          fenceDetourSt.activeRevDurSec += dt;
+        } else {
+          if (fenceDetourSt.activeRevDurSec >= 0.25 && (fenceDetourSt.clockSec - fenceDetourSt.lastBurstClockSec) >= 1.0) {
+            fenceDetourSt.revBursts.push({ t: fenceDetourSt.clockSec });
+            fenceDetourSt.lastBurstClockSec = fenceDetourSt.clockSec;
+          }
+          fenceDetourSt.activeRevDurSec = 0;
+        }
+        while (fenceDetourSt.revBursts.length > 0 && fenceDetourSt.revBursts[0].t < fenceDetourSt.clockSec - 18.0) {
+          fenceDetourSt.revBursts.shift();
+        }
+        const openStreetBreakoutNow = Boolean(
+          !indoorGarageMpcNow &&
+          rawBevMpcNow &&
+          rawBevMpcNow.cmdArcBlocked !== true &&
+          Number(rawBevMpcNow.bestFwdClearM) >= 14.0 &&
+          egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.20 &&
+          (Number(obs.roadFrac) || 0) >= 0.22
+        );
+        if (openStreetBreakoutNow) {
+          fenceDetourSt.cleanStreetSec += dt;
+          if (fenceDetourSt.cleanStreetSec >= 2.0) {
+            fenceDetourSt.revBursts.length = 0;
+            fenceDetourSt.detourLeftSec = 0;
+          }
+        } else {
+          fenceDetourSt.cleanStreetSec = 0;
+        }
+        if (fenceDetourSt.detourLeftSec > 0) {
+          const detourAgeSec = fenceDetourSt.clockSec - (Number(fenceDetourSt.detourArmedClockSec) || 0);
+          // Count down `detourLeftSec` ONLY during actual forward aisle driving (`r2 > 0.05`) so reversing/peeking/braking
+          // never burns away the 6.0s aisle cruise before the car starts rolling (25s age failsafe cap)!
+          if (Number(act.r2) > 0.05) {
+            fenceDetourSt.detourLeftSec = Math.max(0, fenceDetourSt.detourLeftSec - dt);
+          }
+          if (fenceDetourSt.detourLeftSec <= 0 || detourAgeSec >= 25.0) {
+            fenceDetourSt.detourLeftSec = 0;
+            fenceDetourSt.lastDetourEndClockSec = fenceDetourSt.clockSec;
+          }
+        }
+        if (fenceDetourSt.revBursts.length >= 2 && fenceDetourSt.detourLeftSec <= 0 && !indoorGarageMpcNow && !payNSprayCloseMpcExempt) {
+          const lMDet = rawBevMpcNow ? (Number(rawBevMpcNow.leftClearM) || 0) : 0;
+          const rMDet = rawBevMpcNow ? (Number(rawBevMpcNow.rightClearM) || 0) : 0;
+          const bArcDet = rawBevMpcNow ? (Number(rawBevMpcNow.bestArcSteer) || 0) : 0;
+          const navDet = Number(obs.minimapNavSteer) || 0;
+          let chosenSign = 1;
+          if (Math.max(lMDet, rMDet) >= 5.5 && Math.abs(rMDet - lMDet) >= 1.5) {
+            chosenSign = rMDet > lMDet ? 1 : -1;
+          } else if ((fenceDetourSt.clockSec - fenceDetourSt.lastDetourEndClockSec) <= 35.0) {
+            chosenSign = -(Number(fenceDetourSt.detourSign) || 1);
+          } else if (Math.abs(rMDet - lMDet) >= 1.0) {
+            chosenSign = rMDet > lMDet ? 1 : -1;
+          } else if (Math.abs(bArcDet) >= 0.20) {
+            chosenSign = bArcDet >= 0 ? 1 : -1;
+          } else {
+            chosenSign = navDet >= 0 ? -1 : 1;
+          }
+          fenceDetourSt.detourSign = chosenSign;
+          fenceDetourSt.detourLeftSec = 6.0;
+          fenceDetourSt.detourArmedClockSec = fenceDetourSt.clockSec;
+          fenceDetourSt.revBursts.length = 0;
+          fenceDetourSt.cleanStreetSec = 0;
         }
         prevTickZeroPedalOrCbfCut = Boolean(
           tagBurstChk.indexOf("bev_cbf_r2_cut") >= 0 ||

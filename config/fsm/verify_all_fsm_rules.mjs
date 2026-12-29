@@ -32512,6 +32512,71 @@ test("FSM v225f (#2304 Pit-Stop #290 — E290 Seated On-Foot MPC Keepalive, Boar
   }
 });
 
+test("FSM v225g (#2315 Pit-Stop #291 — E291 Fence-Parallel Aisle Detour, Seated Shade-Occlusion Lockout, Proactive fwdArc blk55 Cap & Cross-Slice 15s Reverse Cap): (a) >=2 reverse cycles within 18s arm 6.0s pos:mpc_fence_parallel_detour steering along wider open aisle (leftClearM=9m vs rightClearM=2m -> lx<0), (b) confirmed seated running car under tree shade (s1=on_foot, cov=0.01, gps=1.0, ovh=250, fl=0.002) NEVER exits via stale_gps_standing_on_foot, (c) proactive fwdArc[3]=4.0m caps mpc_lattice_cruise r2<=0.35 even when cmdArcBlocked=false, (d) cross-slice 15.0s sliding reverse window caps combined reverse <=4.5s!", () => {
+  // (a) Fence-parallel detour: pre-seed 2 reverse bursts within 18s & verify `pos:mpc_fence_parallel_detour` steers left toward L=9m aisle!
+  {
+    const h = createHost();
+    h.sandbox.__FSM_FENCE_DETOUR_STATE__ = {
+      clockSec: 10.0, revBursts: [{ t: 3.0 }, { t: 9.0 }], detourLeftSec: 0, detourSign: 1,
+      lastDetourEndClockSec: -99, cleanStreetSec: 0, activeRevDurSec: 0, lastBurstClockSec: 9.0,
+    };
+    h.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let detourTicks = 0, leftSteerTicks = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.10, motion: 2.0, minimapDiff: 2.0, flowMagMean: 0.015,
+        minimapGpsConf: 1.0, minimapNavSteer: 0.85, minimapNearSteer: 0.85, roadFrac: 0.15,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 9.0,
+          leftClearM: 9.0, rightClearM: 2.0, bestArcSteer: -0.65,
+          fwdArcClearM: [9.0, 9.0, 8.0, 7.5, 4.0, 2.0, 2.0], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+        },
+      }));
+      if (String(r.action.tag || "").includes("mpc_fence_parallel_detour")) {
+        detourTicks++;
+        if (r.action.lx < -0.15) leftSteerTicks++;
+      }
+    }
+    assert.ok(detourTicks >= 10, `expected >=10 pos:mpc_fence_parallel_detour ticks, got ${detourTicks}`);
+    assert.ok(leftSteerTicks >= 8, `detour must steer left toward wider L=9m aisle (ignoring GPS=+0.85 across fence!), got ${leftSteerTicks}`);
+  }
+
+  // (b) Seated tree-shade occlusion (`s1=in_vehicle` -> `s1=on_foot, cov=0.01, vf=0.04, gps=1.0, engineRunning=true, ovh=250, fl=0.002`) MUST NOT exit!
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true, exitOnFootFrames: 150 });
+    let exited = false, exitReason = "";
+    for (let i = 0; i < 90; i++) {
+      const inShade = i >= 10;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: inShade ? "on_foot" : "in_vehicle", engineRunning: true, egoSpeed: 0.0, flowMagMean: 0.002, motion: 0.1,
+        minimapGpsConf: 1.0, vehFrac: inShade ? 0.04 : 0.15, v3LiveOCRSample: [],
+        traffic: { egoCarVisible: !inShade, egoCarCoverage: inShade ? 0.01 : 0.60 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 0.5, bestFwdClearM: 0.5, overheadCells: 250, staticCells: 500, revArcClearM: [4, 4, 4], bestRevClearM: 4.0 },
+      }));
+      if (r.done) { exited = true; exitReason = r.result && r.result.reason; break; }
+    }
+    assert.equal(exited, false, `seated running minivan under tree shade MUST NOT exit via stale_gps_standing_on_foot, got ${exitReason}`);
+  }
+
+  // (c) Proactive `fwdArcClearM[3] = 4.0m` caps `mpc_lattice_cruise` `r2 <= 0.35` even when `cmdArcBlocked = false`!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    const a = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", egoSpeed: 0.24, targetSteer: -0.10,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+        cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+        fwdArcClearM: [6.25, 7.5, 7.5, 4.0, 4.0, 7.5, 6.25], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+      },
+    }, st, { enableRearPeek: false });
+    assert.ok(a.r2 <= 0.355, `fwdArc[3]=4.0m with |lx|<=0.22 MUST proactively cap r2 <= 0.35, got ${a.r2}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

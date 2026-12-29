@@ -2226,7 +2226,246 @@ function runFixture24RelayCruiseCbfAndSkyWater() {
 }
 
 // ============================================================================
-// Execute All 24 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E290 Gates
+// Gate 25 (FSM v225g): Real E291 c08 See-Through Perimeter-Fence Lot Loop
+// (`pos:mpc_fence_parallel_detour`) + Seated Tree-Shade Occlusion (`t=53..62s`)
+// Zero Premature `stale_gps_standing_on_foot` Exit!
+// ============================================================================
+function runFixture25FenceParallelDetourAndShadeLock() {
+  const rows = loadFixtureRows("25_e291_c08_fence_parallel_detour_shade_lock.jsonl.gz");
+  const fenceRows = rows.filter((r) => r.src === "c08_fence");
+  const shadeRows = rows.filter((r) => r.src === "c08_shade");
+  const stats = {
+    fenceFrames: 0,
+    fenceDetourTicks: 0,
+    fenceMax15sRevSec: 0,
+    shadeFrames: 0,
+    shadeExited: false,
+    shadeExitReason: "",
+    shadeMpcTicks: 0,
+    blk225: 0,
+    blk55: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 25A: Replay real E291 c08 `t=5..48s` perimeter-fence loop -> arms `pos:mpc_fence_parallel_detour` + `rev15s <= 4.8s`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 50.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: true,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null, elapsed = 0;
+    const revWin = [];
+    for (let i = 0; i < fenceRows.length; i++) {
+      const r = fenceRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.30) ? (t - lastT) : 0.06;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      const l2 = Number(act.l2 || 0);
+      stats.fenceFrames++;
+      elapsed += dt;
+      if (tg.indexOf("mpc_fence_parallel_detour") >= 0) stats.fenceDetourTicks++;
+      if (l2 > 0.05 && /reverse|rev_escape|stuck_rev|bumper_unstuck/.test(tg)) {
+        revWin.push({ t: elapsed, dt });
+      }
+      while (revWin.length > 0 && revWin[0].t < elapsed - 15.0) revWin.shift();
+      let ws = 0;
+      for (let wi = 0; wi < revWin.length; wi++) ws += revWin[wi].dt;
+      if (ws > stats.fenceMax15sRevSec) stats.fenceMax15sRevSec = ws;
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC < 2.25 && r2 > 0.01) stats.blk225++;
+        if (cC < 5.5 && r2 >= 0.45) stats.blk55++;
+      }
+    }
+  }
+
+  // Part 25B: Replay real E291 c08 `t=52.5..62.0s` tree-shade occlusion (`s1=in_vehicle -> s1=on_foot, cov=0.01, gps=1.0, ovh=250`)
+  // MUST NOT exit to on-foot `mouse_maze` (`stale_gps_standing_on_foot`)!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 20.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: true,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null;
+    for (let i = 0; i < shadeRows.length; i++) {
+      const r = shadeRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "on_foot",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        stats.shadeExited = true;
+        stats.shadeExitReason = String((st.value && st.value.reason) || "");
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.shadeFrames++;
+      if (String(act.tag || "").indexOf("pos:mpc_") === 0) stats.shadeMpcTicks++;
+    }
+  }
+  stats.fenceMax15sRevSec = Number(stats.fenceMax15sRevSec.toFixed(2));
+  return stats;
+}
+
+// ============================================================================
+// Gate 26 (FSM v225g): Real E291 c07 `blk55` (`r2<=0.35 @ cC=4.0m` / `fwdArc[3]=4.0m`)
+// + `c06`/`c08` `blk225 == 0` + Cross-Slice `c07 t=19.5..42s` `rev15sMax <= 4.8s`!
+// ============================================================================
+function runFixture26Blk55Blk225AndStrictRev15s() {
+  const rows = loadFixtureRows("26_e291_c07_c06_c08_blk55_blk225_rev15s.jsonl.gz");
+  const blk55Rows = rows.filter((r) => r.src === "c07_blk55");
+  const revRows = rows.filter((r) => r.src === "c07_rev15s");
+  const c06Rows = rows.filter((r) => r.src === "c06_blk225");
+  const c08Rows = rows.filter((r) => r.src === "c08_blk225");
+  const stats = {
+    blk55Frames: 0,
+    blk55Leaks: 0,
+    c07MaxR2At4m: 0,
+    blk225Leaks: 0,
+    revFrames: 0,
+    rev15sMaxSec: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 26A: Replay `c07_blk55`, `c06_blk225`, `c08_blk225` -> 0 blk55, 0 blk225, and proactive `r2 <= 0.35` when `fwdArc[3] == 4.0m`!
+  for (const [label, sub] of [["c07_blk55", blk55Rows], ["c06_blk225", c06Rows], ["c08_blk225", c08Rows]]) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 15.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: false,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null;
+    for (let i = 0; i < sub.length; i++) {
+      const r = sub[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State || "in_vehicle", engineRunning: true, motion: Number(r.motionEma ?? 0), bev });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const r2 = Number(act.r2 || 0);
+      if (label === "c07_blk55") {
+        stats.blk55Frames++;
+        if (bev && Array.isArray(bev.fwdArcClearM) && Number(bev.fwdArcClearM[3]) <= 4.0 && Math.abs(Number(act.lx || 0)) <= 0.22) {
+          if (r2 > stats.c07MaxR2At4m) stats.c07MaxR2At4m = r2;
+        }
+      }
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC < 5.5 && r2 >= 0.45) stats.blk55Leaks++;
+        if (cC < 2.25 && r2 > 0.01) stats.blk225Leaks++;
+      }
+    }
+  }
+
+  // Part 26B: Replay `c07_rev15s` ACROSS a mid-clip `opt_a_toggle_shield` slice restart (simulating live 20s slice boundary!)
+  // -> combined `ego_stuck_rev + mpc_gentle_reverse` MUST stay `<= 4.8s` in EVERY 15.0s sliding window!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    let gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 12.0, // forces slice_complete right inside the 19.5..42s window!
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      preserveHighCenteredState: true,
+      exitOnStateChange: false,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null, elapsed = 0;
+    const revWin = [];
+    for (let i = 0; i < revRows.length; i++) {
+      const r = revRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State || "in_vehicle", engineRunning: true, motion: Number(r.motionEma ?? 0), bev });
+      ctx.obs = obs;
+      let st = gen.next();
+      if (st.done) {
+        gen = skills.get("opt_a_toggle_shield")(ctx, {
+          durationSec: 20.0,
+          forceCorridorSF: false,
+          causalVehicleLatch: true,
+          vehicleConfirmedDriven: true,
+          preserveHighCenteredState: true,
+          exitOnStateChange: false,
+          exitOnFootFrames: 150,
+        });
+        st = gen.next();
+        if (st.done) break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      const l2 = Number(act.l2 || 0);
+      stats.revFrames++;
+      elapsed += dt;
+      if (l2 > 0.05 && /reverse|rev_escape|stuck_rev|bumper_unstuck/.test(tg)) {
+        revWin.push({ t: elapsed, dt });
+      }
+      while (revWin.length > 0 && revWin[0].t < elapsed - 15.0) revWin.shift();
+      let ws = 0;
+      for (let wi = 0; wi < revWin.length; wi++) ws += revWin[wi].dt;
+      if (ws > stats.rev15sMaxSec) stats.rev15sMaxSec = ws;
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC < 5.5 && r2 >= 0.45) stats.blk55Leaks++;
+        if (cC < 2.25 && r2 > 0.01) stats.blk225Leaks++;
+      }
+    }
+  }
+  stats.c07MaxR2At4m = Number(stats.c07MaxR2At4m.toFixed(3));
+  stats.rev15sMaxSec = Number(stats.rev15sMaxSec.toFixed(2));
+  return stats;
+}
+
+// ============================================================================
+// Execute All 26 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E291 Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -2654,6 +2893,40 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 25: FSM v225g Real E291 c08 Fence-Parallel Aisle Detour + Seated Tree-Shade Occlusion Zero `mouse_maze` Takeover
+{
+  const m = runFixture25FenceParallelDetourAndShadeLock();
+  evaluateGate("25", "E291 c08 fence detour + seated shade lock (0 exit)", m, [
+    ["fenceFrames >= 500", m.fenceFrames >= 500, `got ${m.fenceFrames}`],
+    ["fenceDetourTicks >= 10", m.fenceDetourTicks >= 10, `got ${m.fenceDetourTicks}`],
+    ["fenceMax15sRevSec <= 4.8", m.fenceMax15sRevSec <= 4.8, `got ${m.fenceMax15sRevSec}s`],
+    ["shadeFrames >= 300", m.shadeFrames >= 300, `got ${m.shadeFrames}`],
+    ["shadeExited == false", m.shadeExited === false, `got ${m.shadeExited} (${m.shadeExitReason})`],
+    ["shadeMpcTicks >= 50", m.shadeMpcTicks >= 50, `got ${m.shadeMpcTicks}`],
+    ["blk<2.25&r2>0.01 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["blk<5.5&r2>=0.45 == 0", m.blk55 === 0, `got ${m.blk55}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 26: FSM v225g Real E291 c07/c06/c08 Proactive `blk55 == 0`, `blk225 == 0` & Cross-Slice `rev15s <= 4.8s`
+{
+  const m = runFixture26Blk55Blk225AndStrictRev15s();
+  evaluateGate("26", "E291 c07/c06/c08 0 blk55/225 + cross-slice rev15s", m, [
+    ["blk55Frames >= 50", m.blk55Frames >= 50, `got ${m.blk55Frames}`],
+    ["c07MaxR2At4m <= 0.355", m.c07MaxR2At4m <= 0.355, `got ${m.c07MaxR2At4m}`],
+    ["blk55Leaks == 0", m.blk55Leaks === 0, `got ${m.blk55Leaks}`],
+    ["blk225Leaks == 0", m.blk225Leaks === 0, `got ${m.blk225Leaks}`],
+    ["revFrames >= 400", m.revFrames >= 400, `got ${m.revFrames}`],
+    ["rev15sMaxSec <= 4.8", m.rev15sMaxSec <= 4.8, `got ${m.rev15sMaxSec}s`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -2707,6 +2980,10 @@ for (const r of results) {
     detail = `f=${m.frames} redPeak=${m.redPeakSeen} silverBail=${m.silverBailedOut} realRedBail=${m.genuineRedSuvBailed} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "24") {
     detail = `bay[f=${m.bayFrames},blk225=${m.bayBlk225NonHoming},blk55=${m.bayBlk55}] relay=${m.relayBlk225}/${m.relayChecked} skyW=${m.skyWaterBlk225}/${m.skyWaterChecked} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "25") {
+    detail = `fence[f=${m.fenceFrames},detour=${m.fenceDetourTicks},15s=${m.fenceMax15sRevSec}s] shade[f=${m.shadeFrames},exit=${m.shadeExited},mpc=${m.shadeMpcTicks}] blk=${m.blk225}/${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "26") {
+    detail = `blk55[f=${m.blk55Frames},maxR2@4m=${m.c07MaxR2At4m},leaks=${m.blk55Leaks}] blk225=${m.blk225Leaks} rev[f=${m.revFrames},15s=${m.rev15sMaxSec}s] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
