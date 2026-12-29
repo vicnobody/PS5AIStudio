@@ -1414,6 +1414,7 @@
     let onFootNoGpsNoEngineSec = 0;
     let onFootOwnRedSuvSec = 0;
     let onFootStationaryNoCarSec = 0;
+    let sustainedS1InVehSec = 0;
     let everSawS1InVehicle = Boolean(c.vehicleConfirmedDriven || c.engineRunning);
     let wreckedFrozenSec = 0;
     let wreckedTriTried = false;
@@ -3328,21 +3329,30 @@
       }
       // Pit Stop 29 (#580) + Pit Stop 73 (#801) + Pit Stop 78 (#818): Keep seated driving & unstuck alive whenever
       // `egoCarCrossModalLatch` is active OR while `wreckedFrozenSec >= 4.0` is arming `wrecked_car_tri_exit`/`touchpad_reset`!
-      if (obs.s1 === "in_vehicle" || Boolean(obs.engineRunning) || gpsActiveNow) {
-        everSawS1InVehicle = true;
+      // FSM v222 (#2150/#2151): Require >=0.50s continuous `s1 === "in_vehicle"` (or `engineRunning`) to latch
+      // `everSawS1InVehicle` so 5 scattered 17ms roof-reflection blips on foot (`E285 c01`) never spoof seated state!
+      if (obs.s1 === "in_vehicle" || Boolean(obs.engineRunning)) {
+        sustainedS1InVehSec += dt;
+        if ((sustainedS1InVehSec + 1e-6) >= 0.50 || Boolean(obs.engineRunning)) {
+          everSawS1InVehicle = true;
+        }
+      } else {
+        sustainedS1InVehSec = 0;
       }
       if (obs.s1 === "on_foot" && !gpsActiveNow && !obs.engineRunning && !egoCarCrossModalLatch && wreckedFrozenSec < 2.5) {
         onFootNoGpsNoEngineSec += dt;
       } else {
         onFootNoGpsNoEngineSec = 0;
       }
-      // FSM v221 Pillar 3 (#2144 — E285 c01 On-Foot Red-SUV Drive-Tag Leak Fix):
-      // Standing `s1 === "on_foot"` beside own Red Personal SUV (`egoCarCoverage=0.592`) kept `egoCarCrossModalLatch`
-      // latched and emitted `pos:cruise_floor`/`pos:ego_stuck_rev` on foot! Exit cleanly at `1.5s` (own Red SUV)
-      // or `2.0s` (stationary unconfirmed on-foot with explicit zero optical flow & open hood), while keeping
-      // shaded-palm moving driving (`Stage-5.3`, `mm=8.5`) & wall-pinned shaded-palm (`Pit Stop 73`, `uC=0.24`) 100% latched!
+      // FSM v221 Pillar 3 (#2144) + FSM v222 (#2150/#2151 — E285 c01 27s Running-on_foot Leak Cure):
+      // 1) Own Red Personal SUV (`ownRedSuvP3`) on `s1 === "on_foot"` exits cleanly at `1.5s` REGARDLESS of running
+      //    speed (`sp=0.10..0.32`) or `destInMinimap` (we NEVER want to drive our own Red SUV into Pay 'n' Spray!),
+      //    decaying gently across camera-turn flickers instead of hard-zeroing.
+      // 2) Unconfirmed `s1 === "on_foot"` (`!everSawS1InVehicle && !vehicleConfirmedDriven && !engineRunning &&
+      //    rawGpsConfNow < 0.55 && !hasAnyPayNSprayHudBannerOpt`) exits at `2.0s` even when running on foot
+      //    (`hasEgoSpP3` live telemetry outside shaded courtyards with open hood `uC >= 0.45`, OR when `!egoCarCrossModalLatch`!),
+      //    while preserving `Pit Stop 98` (confirmed shaded courtyard), `Stage-5.3` (`mm=8.5`), and `Pit Stop 73` (`uC=0.24`)!
       const hasEgoSpP3 = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
-      const egoSpP3 = hasEgoSpP3 ? Number(obs.egoSpeed) : 0.0;
       const hasMmP3 = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
       const mmP3 = hasMmP3 ? Number(obs.minimapDiff) : 99.0;
       const hasFlowP3 = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
@@ -3362,33 +3372,37 @@
         (egoClsP3 && egoClsP3.ownRedSuv) ||
         (obs.traffic && obs.traffic.egoVehicle && obs.traffic.egoVehicle.egoOwnRedSuvRisk === true)
       );
-      const stationaryOwnRedSuvOnFootNow = Boolean(
+      const ownRedSuvOnFootNow = Boolean(
         obs.s1 === "on_foot" &&
-        !gpsActiveNow &&
-        !shadedCourtyardP3 &&
+        !obs.engineRunning &&
+        !vehicleConfirmedDriven &&
+        !confirmedStolenSedanInSeat &&
         ownRedSuvP3 &&
-        (hasEgoSpP3 ? (egoSpP3 < 0.08 && (!hasMmP3 || mmP3 < 3.5)) : ((!hasMmP3 || mmP3 < 1.2) && obsMotionPre < 1.5)) &&
+        rawGpsConfNow < 0.55 &&
+        !hasAnyPayNSprayHudBannerOpt &&
         wreckedFrozenSec < 2.5
       );
-      if (stationaryOwnRedSuvOnFootNow) {
+      if (ownRedSuvOnFootNow) {
         onFootOwnRedSuvSec += dt;
+      } else if (obs.s1 === "on_foot" && !obs.engineRunning && !vehicleConfirmedDriven && rawGpsConfNow < 0.55 && !hasAnyPayNSprayHudBannerOpt) {
+        onFootOwnRedSuvSec = Math.max(0, onFootOwnRedSuvSec - dt * 0.4);
       } else {
         onFootOwnRedSuvSec = 0;
       }
-      const stationaryUnconfirmedOnFootNow = Boolean(
+      const unconfirmedOnFootNow = Boolean(
         obs.s1 === "on_foot" &&
-        !gpsActiveNow &&
         !obs.engineRunning &&
         !everSawS1InVehicle &&
         !vehicleConfirmedDriven &&
-        !shadedCourtyardP3 &&
-        (!hasEgoSpP3 || egoSpP3 < 0.08) &&
-        hasMmP3 && mmP3 < 1.2 &&
-        hasFlowP3 && flowP3 < 0.008 &&
+        rawGpsConfNow < 0.55 &&
+        !hasAnyPayNSprayHudBannerOpt &&
         uCP3 >= 0.45 &&
-        wreckedFrozenSec < 2.5
+        wreckedFrozenSec < 2.5 && (
+          (shadedCourtyardP3 && !egoCarCrossModalLatch) ||
+          (egoCarCrossModalLatch && !shadedCourtyardP3 && (hasEgoSpP3 || (hasMmP3 && mmP3 < 1.2 && hasFlowP3 && flowP3 < 0.008)))
+        )
       );
-      if (stationaryUnconfirmedOnFootNow) {
+      if (unconfirmedOnFootNow) {
         onFootStationaryNoCarSec += dt;
       } else {
         onFootStationaryNoCarSec = 0;
@@ -3837,6 +3851,14 @@
       // siren flashes on the minimap (`mmd=5..22`) + passing traffic spoof `vehicleConfirmedDriven = true` and
       // lock out `(R)` ignition for 50+ seconds!
       const flowAllowsConfirmedDrive = !hasFlowTopNow || flowTopNow >= 0.018;
+      // FSM v222 (#2150/#2151): NEVER falsely latch `vehicleConfirmedDriven = true` while running `s1 === "on_foot"`
+      // without ever having sustained seated `s1 === "in_vehicle"` / `engineRunning` / strong GPS!
+      const seatedAllowsConfirmedDrive = Boolean(
+        obs.s1 === "in_vehicle" ||
+        Boolean(obs.engineRunning) ||
+        everSawS1InVehicle ||
+        rawGpsConfNow >= 0.55
+      );
       if (elapsed >= 0.8) {
         if (!sliceHoodAnchor) {
           sliceHoodAnchor = [uL, uC, uR];
@@ -3845,7 +3867,7 @@
           if (sd > sliceMaxHoodDrift) sliceMaxHoodDrift = sd;
           if (sd >= 0.10 && motion >= 2.2 && flowAllowsConfirmedDrive) {
             sliceMovedPhysically = true;
-            if (!semSegSaysNoCarNow) vehicleConfirmedDriven = true;
+            if (!semSegSaysNoCarNow && seatedAllowsConfirmedDrive) vehicleConfirmedDriven = true;
           }
         }
       }
@@ -3856,7 +3878,7 @@
         }
         if (sliceSustainedMoveSec >= 2.5 && flowAllowsConfirmedDrive) {
           sliceMovedPhysically = true;
-          if (!semSegSaysNoCarNow && (sliceMaxHoodDrift >= 0.06 || Boolean(obs.engineRunning) || openRoadRollingProven)) {
+          if (!semSegSaysNoCarNow && seatedAllowsConfirmedDrive && (sliceMaxHoodDrift >= 0.06 || Boolean(obs.engineRunning) || openRoadRollingProven)) {
             vehicleConfirmedDriven = true;
           }
         }
@@ -7124,7 +7146,8 @@
               ? Number(bevWpNow.bestArcSteer) : 0.0;
             if (Math.abs(escArcSteer) >= 0.25 && (escArcSteer * (Number(act.lx) || 0.0)) <= 0.0) {
               act.lx = Number(clamp(escArcSteer * 0.78, -0.80, 0.80).toFixed(4));
-              act.r2 = Number(Math.min(Number(act.r2), 0.32).toFixed(4));
+              // FSM v222 (#2150/#2151): Hold Band A hard r2 === 0.0 coast below 2.25m while steering cleanly onto open escape arc!
+              act.r2 = bevCmdClearMVal < 2.25 ? 0.0 : Number(Math.min(Number(act.r2), 0.24).toFixed(4));
               act.l2 = 0.0;
               activeTag = makeTag("bev_arc_escape_steer", toggles, true);
               emergencyShieldActive = true;
@@ -9714,11 +9737,14 @@
           const openRoadFinalMutex = uC >= 0.45 && uL >= 0.32 && uR >= 0.32 && rawDiff <= 15.0;
           if (Number(act.r2) >= Number(act.l2) || openRoadFinalMutex) {
             act.l2 = 0;
-            if (hadSubstantialL2 && openRoadFinalMutex && toggles.throttleFloor && uC >= 0.40 && Number(act.r2) < 0.32) {
-              act.r2 = 0.36;
+            if (hadSubstantialL2 && openRoadFinalMutex && toggles.throttleFloor && uC >= 0.40 && Number(act.r2) < 0.32 && cbfHardR2Cap > 0.05) {
+              act.r2 = Number(Math.min(0.36, cbfHardR2Cap).toFixed(4));
             }
           } else {
             act.r2 = 0;
+          }
+          if (cbfHardR2Cap < 1.0 && Number(act.r2) > cbfHardR2Cap) {
+            act.r2 = cbfHardR2Cap;
           }
         }
         const hasTri = Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0;

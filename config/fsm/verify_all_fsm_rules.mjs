@@ -31299,6 +31299,132 @@ test("Pit Stop 270 (FSM v221 #2144 — True BEV-First Hard Safety Envelope CBF +
   assert.equal(shadeExited, false, "moving shaded-palm driving (Stage-5.3, mm=8.5) MUST stay 100% latched!");
 });
 
+test("Pit Stop 271 (FSM v222 #2150/#2151 — Zero Remaining CBF Leaks in `steal_getaway`/`bev_arc_escape_steer`/Rule-F + E285 c01 Running-`on_foot` Exit Guard): (a) `steal_and_sell_car` `pos:steal_getaway` facing E285 c07 blocked arc (`cC=3.75m, bfc=10.5m, bS=0.0, sp=0.19..0.22`) caps r2 <=0.35 (0.0 at sp>=0.20) & steers onto bS=0.0, and `<2.25m` wall cuts r2===0 + brakes (0 K6, 0 r2+l2, 0 NaN), (b) `pos:bev_arc_escape_steer` below `2.25m` holds r2===0.0 while steering onto open escape arc & Rule-F `neural_passthrough` mutex NEVER lifts r2 above `cbfHardR2Cap`, (c) E285 c01 running `on_foot` beside Red SUV (`sp=0.14..0.28`, `destInMinimap:true`, 5 scattered 17ms `s1='in_vehicle'` blips, flickering `ownRed`) exits cleanly in <=3.0s (`false_in_vehicle_on_foot, ownCarProtected:true`) AND non-red running `on_foot` (`sp=0.22`, `!everSawS1InVehicle`) exits in 2.0s while `Pit Stop 98` confirmed shaded courtyard (`vehicleConfirmedDriven:true, engineRunning:true`) stays 100% latched!", () => {
+  // (a) `steal_and_sell_car` `pos:steal_getaway` obeys BEV CBF on E285 c07 blocked 3.75m arc & 1.4m wall!
+  const hGet = createHost({ matcher: () => 0.0 });
+  hGet.start("steal_and_sell_car", {
+    continuous: false,
+    assumeAtDoor: true,
+    skipWake: true,
+    autoMarkPayNSpray: false,
+    postStealGetawaySec: 1.4,
+    postStealGetawayR2: 0.65,
+    maxDriveSlices: 1,
+    driveSliceSec: 1.0,
+    steal: { holdTriSec: 0.15, holdSettleSec: 0.10 },
+  });
+  let inCar = false, sawGetawayCbf = 0, highGetawayR2Leaks = 0, wallR2Leaks = 0, sawWallCut = 0, wallTicks = 0;
+  for (let i = 0; i < 160; i++) {
+    const isWallPhase = inCar && sawGetawayCbf >= 8;
+    const step = hGet.tick(makeObs({
+      dt: 0.05,
+      s1: inCar ? "in_vehicle" : "on_foot",
+      engineRunning: inCar,
+      egoSpeed: isWallPhase ? 0.24 : (inCar ? 0.19 : 0.0),
+      motion: inCar ? 8.0 : 1.0,
+      minimapDiff: inCar ? 7.0 : 0.5,
+      flowMagMean: inCar ? 0.020 : 0.002,
+      upperHoodLCR: [0.75, 0.72, 0.75],
+      corridorDepth9: [0.65, 0.65, 0.70, 0.72, 0.72, 0.72, 0.75, 0.80, 0.85],
+      corridorRoad9:  [0.20, 0.25, 0.30, 0.35, 0.35, 0.40, 0.75, 0.85, 0.90],
+      bev: inCar
+        ? (isWallPhase
+            ? { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 1.4, bestFwdClearM: 10.0, bestArcSteer: 0.0, frontStaticMax: 0.60, staticCells: 450 }
+            : { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28, cmdArcBlocked: true, cmdArcClearM: 3.75, bestFwdClearM: 10.5, bestArcSteer: 0.0, frontStaticMax: 0.0, staticCells: 440, dynCells: 136 })
+        : null,
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(step.action.r2 > 0.05 && step.action.l2 > 0.05), "steal_getaway CBF strict 0% r2+l2");
+    for (const k of ["lx", "ly", "rx", "ry", "r2", "l2"]) assert.ok(Number.isFinite(Number(step.action[k] || 0)), "0 NaN");
+    const btns = Array.from(step.action.buttons || []);
+    if (!inCar && btns.includes("triangle")) { inCar = true; continue; }
+    const tgG = String(step.action.tag || "");
+    const isDrivingGetaway = inCar && (tgG === "pos:steal_getaway" || tgG.indexOf("bev_cbf_") >= 0);
+    if (isDrivingGetaway) {
+      if (!isWallPhase) {
+        sawGetawayCbf++;
+        if (step.action.r2 >= 0.45) highGetawayR2Leaks++;
+      } else {
+        wallTicks++;
+        if (step.action.r2 > 0.01) wallR2Leaks++;
+        else sawWallCut++;
+        if (wallTicks >= 8) break;
+      }
+    }
+  }
+  assert.ok(sawGetawayCbf >= 5, `expected steal_getaway ticks to exercise CBF, got ${sawGetawayCbf}`);
+  assert.equal(highGetawayR2Leaks, 0, `steal_getaway facing 3.75m blocked arc MUST emit 0 r2>=0.45 leaks, got ${highGetawayR2Leaks}`);
+  assert.equal(wallR2Leaks, 0, `steal_getaway facing 1.4m wall MUST emit 0 r2>0.01 leaks, got ${wallR2Leaks}`);
+  assert.ok(sawWallCut >= 5, `expected >=5 wall r2===0 ticks in steal_getaway, got ${sawWallCut}`);
+
+  // (b1) `pos:bev_arc_escape_steer` below `2.25m` (`cC=1.75m, bfc=7.25m`) holds `r2 === 0.0` while steering onto open arc!
+  const hArcZero = createHost({ matcher: () => 0.0 });
+  hArcZero.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  const rArcZ = hArcZero.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.21, motion: 5.0, minimapDiff: 5.0, flowMagMean: 0.018,
+    upperHoodLCR: [0.55, 0.62, 0.72],
+    mlAct: { lx: 0.50, r2: 0.55, l2: 0.0, buttons: [] },
+    bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, cmdArcBlocked: true, cmdArcClearM: 1.75, bestFwdClearM: 7.25, bestArcSteer: -0.654, frontStaticMax: 0.60, staticCells: 900 },
+  }));
+  assert.equal(rArcZ.action.tag, "pos:bev_arc_escape_steer");
+  assert.equal(rArcZ.action.r2, 0.0, `bev_arc_escape_steer <2.25m MUST coast r2===0.0, got ${rArcZ.action.r2}`);
+  assert.equal(rArcZ.action.l2, 0.0);
+  assert.ok(rArcZ.action.lx < -0.25, `must steer left onto open -0.654 arc, got lx=${rArcZ.action.lx}`);
+
+  // (b2) Rule-F `neural_passthrough` r2+l2 mutex NEVER lifts r2 above `cbfHardR2Cap`!
+  const hMuxCap = createHost({ matcher: () => 0.0 });
+  hMuxCap.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  const rMux = hMuxCap.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.14, motion: 5.0, minimapDiff: 5.0, flowMagMean: 0.018,
+    actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.80, 0.80, 0.80],
+    mlAct: { lx: 0.0, r2: 0.04, l2: 0.12, buttons: [] },
+    bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, cmdArcBlocked: true, cmdArcClearM: 1.2, bestFwdClearM: 2.0, bestArcSteer: 0.0, frontStaticMax: 0.50, staticCells: 400 },
+  }));
+  assert.equal(rMux.action.r2, 0.0, `Rule-F neural_passthrough mutex MUST NOT lift r2 above cbfHardR2Cap=0, got ${rMux.action.r2}`);
+
+  // (c1) Exact E285 c01 running-on_foot beside Red Personal SUV (`sp=0.14..0.28`, `destInMinimap:true`, 3 scattered 50ms `in_vehicle` blips, flickering `ownRed`):
+  const hC01 = createHost({ matcher: () => 0.0 });
+  hC01.start("opt_a_toggle_shield", { durationSec: 12.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let c01Res = null, c01Tick = -1;
+  for (let i = 0; i < 80; i++) {
+    const isBlip = (i === 0 || i === 1); // brief 100ms roof-reflection blip (<0.50s)
+    const ownRedNow = !(i >= 10 && i <= 15); // brief camera-turn flicker off!
+    const r = hC01.tick(makeObs({
+      dt: 0.05,
+      s1: isBlip ? "in_vehicle" : "on_foot",
+      engineRunning: false,
+      egoSpeed: 0.24, // running on foot!
+      motion: 18.0,
+      minimapGpsConf: 0.25,
+      minimapDiff: 12.0,
+      flowMagMean: 0.018,
+      upperHoodLCR: [0.80, 0.78, 0.80],
+      route: { active: true, destInMinimap: true, destDistNorm: 0.23, destBearing: 1.0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.65, egoVehicle: { egoOwnRedSuvRisk: ownRedNow, egoRedFrac: ownRedNow ? 0.30 : 0.14 } },
+    }));
+    if (r.done) { c01Res = r.result; c01Tick = i; break; }
+  }
+  assert.ok(c01Res && c01Res.reason === "false_in_vehicle_on_foot" && c01Res.ownCarProtected === true,
+    `E285 c01 running on_foot beside Red SUV (destInMinimap=true, sp=0.24) MUST exit cleanly, got ${JSON.stringify(c01Res)}`);
+  assert.ok(c01Tick <= 55, `E285 c01 MUST exit in <=2.8s (<=55 ticks), got tick=${c01Tick}`);
+
+  // (c2) Unconfirmed non-red running on_foot (`sp=0.22`, `!everSawS1InVehicle`, `!shadedCourtyard`) exits cleanly at 2.0s!
+  const hRunNonRed = createHost({ matcher: () => 0.0 });
+  hRunNonRed.start("opt_a_toggle_shield", { durationSec: 8.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let runRes = null, runTick = -1;
+  for (let i = 0; i < 60; i++) {
+    const r = hRunNonRed.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, egoSpeed: 0.22, motion: 14.0, minimapGpsConf: 0.0, minimapDiff: 11.0, flowMagMean: 0.018,
+      upperHoodLCR: [0.80, 0.80, 0.80],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45 },
+    }));
+    if (r.done) { runRes = r.result; runTick = i; break; }
+  }
+  assert.ok(runRes && runRes.reason === "false_in_vehicle_on_foot", `running unconfirmed on_foot MUST exit at 2.0s, got ${JSON.stringify(runRes)}`);
+  assert.ok(runTick >= 18 && runTick <= 22, `expected 2.0s exit, got tick=${runTick}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -6094,6 +6094,9 @@
           let gt = 0;
           let getawayHighMmSec = 0;
           let getawayBusRollSec = 0;
+          const getawayCbfState = { parallaxDwellSec: 0.0, emaParFrontMinM: 32.0, stallRevSec: 0.0 };
+          let getawayBrakePulseSec = 0;
+          let getawayBrakeCooldownSec = 0;
           while (
             (gt < getawayCap || (ctx.obs.s1 === "in_vehicle" && seatedGetawaySec < minSeatedGetawaySec && gt < maxGetawaySeatedCap)) &&
             ctx.obs.s1 !== "menu" &&
@@ -6112,6 +6115,10 @@
             if (uC < 0.25 && ctx.obs.s1 === "in_vehicle") break;
             let getawayLx = 0;
             const C = globalThis.__FSM_DRIVING_CORE__;
+            let egoGSpd = (ctx.obs.egoSpeed !== undefined && ctx.obs.egoSpeed !== null && Number.isFinite(Number(ctx.obs.egoSpeed)))
+              ? Math.max(0.0, Number(ctx.obs.egoSpeed))
+              : 0.0;
+            let egoGHas = Boolean(ctx.obs.egoSpeed !== undefined && ctx.obs.egoSpeed !== null && Number.isFinite(Number(ctx.obs.egoSpeed)));
             if (C && C.hasActiveCorridorSensors(ctx.obs)) {
               const liveCfgG = C.readCorridorLiveConfig("opt_a_toggle_shield", {
                 takeoverActConf: 1.01, takeoverOodConf: 1.01,
@@ -6121,6 +6128,8 @@
                 maxSteer: 0.85, minBinClearance: 0.35, hoodNearThresh: 0.56, egoHighSpeedThresh: 0.35,
               }, null, true);
               const egoG = C.detectV33EgoSpeed(ctx.obs, false);
+              egoGSpd = egoG.egoSpeed;
+              egoGHas = egoG.hasEgoField;
               const cActG = C.computeCorridorSteerAndThrottle(
                 ctx.obs, uL, uC, uR, liveCfgG.corridorParams, egoG.egoSpeed, egoG.hasEgoField, null
               );
@@ -6128,17 +6137,85 @@
             } else if (Math.abs(uR - uL) >= 0.08) {
               getawayLx = Math.max(-0.50, Math.min(0.50, (uR - uL) * 1.2));
             }
+            let getawayOutR2 = uC < 0.25 ? 0 : getawayR2;
+            let getawayOutL2 = 0;
+            let getawayTag = "pos:steal_getaway";
+            // FSM v222 (#2150/#2151 — Plug 97/110 E285 c07 pos:steal_getaway CBF leaks!):
+            // Route pos:steal_getaway through the unified final-stage BEV CBF so getaway NEVER slams r2=0.65
+            // into a <5.5m blocked arc when an open escape arc exists, with strict 0.0000% r2+l2 mutual exclusion!
+            const gdtPre = (ctx.obs && ctx.obs.dt !== undefined && ctx.obs.dt !== null && Number.isFinite(Number(ctx.obs.dt)))
+              ? Math.min(Math.max(Number(ctx.obs.dt), 0.005), 0.10)
+              : 0.033;
+            if (getawayBrakeCooldownSec > 0) {
+              getawayBrakeCooldownSec = Math.max(0, getawayBrakeCooldownSec - gdtPre);
+            }
+            const optHelpersG = globalThis.__FSM_OPT_A_HELPERS__;
+            const bevG = (ctx.obs && ctx.obs.bev && typeof ctx.obs.bev === "object")
+              ? ctx.obs.bev
+              : ((ctx.obs && ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+            if (bevG && optHelpersG && typeof optHelpersG.computeFinalBevSafetyCBF === "function") {
+              const gHasMmPre = ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
+              const gMmPre = gHasMmPre ? Number(ctx.obs.minimapDiff) : 99.0;
+              const gHasFlPre = ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
+              const gFlPre = gHasFlPre ? Number(ctx.obs.flowMagMean) : 99.0;
+              const gMotPre = Number(ctx.obs.motion) || 0;
+              const canBrakeFwdG = Boolean(
+                (!gHasMmPre || gMmPre >= 3.0) &&
+                gMotPre >= 2.5 &&
+                ((!gHasFlPre || gFlPre >= 0.012) || (gHasMmPre && gMmPre >= 5.0 && egoGSpd >= 0.14 && gFlPre >= 0.006))
+              );
+              const cbfG = optHelpersG.computeFinalBevSafetyCBF({
+                bev: bevG,
+                state: getawayCbfState,
+                dt: gdtPre,
+                hasEgoField: egoGHas,
+                egoSpeed: egoGSpd,
+                actLx: getawayLx,
+                actR2: getawayOutR2,
+                actL2: 0.0,
+                canBrakeFwd: canBrakeFwdG,
+                fwdBrakeCooldownSec: getawayBrakeCooldownSec,
+                isExempt: false,
+              });
+              if (cbfG.applied) {
+                getawayLx = cbfG.lx;
+                getawayOutR2 = cbfG.r2;
+                getawayOutL2 = cbfG.l2;
+                if (cbfG.tag && (cbfG.braked || cbfG.r2Cut || cbfG.steerOverridden)) {
+                  getawayTag = "pos:" + cbfG.tag;
+                }
+              }
+              if (getawayOutL2 > 0.05) {
+                if (getawayBrakeCooldownSec > 0) {
+                  getawayOutL2 = 0.0;
+                } else {
+                  getawayBrakePulseSec += gdtPre;
+                  if ((getawayBrakePulseSec + 1e-6) >= 0.65) {
+                    getawayBrakePulseSec = 0;
+                    getawayBrakeCooldownSec = 1.20;
+                    getawayOutL2 = 0.0;
+                  }
+                }
+              } else {
+                getawayBrakePulseSec = Math.max(0, getawayBrakePulseSec - gdtPre * 2.0);
+              }
+              if (cbfG.r2Cap < 1.0 && getawayOutR2 > cbfG.r2Cap) {
+                getawayOutR2 = cbfG.r2Cap;
+              }
+              if (getawayOutL2 > 0.05) getawayOutR2 = 0.0;
+              else if (getawayOutR2 > 0.05) getawayOutL2 = 0.0;
+            }
             cycleYielded = true;
             yield {
               lx: getawayLx,
               ly: 0,
               rx: 0,
               ry: 0,
-              r2: uC < 0.25 ? 0 : getawayR2,
-              l2: 0,
+              r2: getawayOutR2,
+              l2: getawayOutL2,
               buttons: [],
               stage: "driving",
-              tag: "pos:steal_getaway",
+              tag: getawayTag,
             };
             const gdt = stepDt(ctx.obs);
             gt += gdt;
