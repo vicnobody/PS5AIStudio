@@ -1703,16 +1703,44 @@
             if ((hasFlowEvPre && flowEvPre < 0.022) || evSurgeFrozenSpin) hcEv.failedUnstucks++;
           }
           evadePrevWasBrake = false;
+          // FSM v225c (#2281 Red-Team P1 fix): Route `evade_police_surge_fwd` continuation ticks through
+          // `computeFinalBevSafetyCBF` + `<2.25m` hard `r2=0` cut + strict `0% r2+l2` mutex!
+          let surgeContLx = evadeMmSurgeSteer;
+          let surgeContR2 = 0.75;
+          let surgeContL2 = 0;
+          let surgeContTag = "pos:evade_police_surge_fwd";
+          const bevSurgeCont = readObsBevEv(obs);
+          const optHSurgeCont = globalThis.__FSM_OPT_A_HELPERS__;
+          if (bevSurgeCont && optHSurgeCont && typeof optHSurgeCont.computeFinalBevSafetyCBF === "function") {
+            const hasEgoSurgeC = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
+            const egoSurgeC = hasEgoSurgeC ? Number(obs.egoSpeed) : 0;
+            const cbfSC = optHSurgeCont.computeFinalBevSafetyCBF({
+              bev: bevSurgeCont, state: evadeCbfState, dt: dt,
+              hasEgoField: hasEgoSurgeC, egoSpeed: egoSurgeC,
+              actLx: surgeContLx, actR2: surgeContR2, actL2: 0,
+              canBrakeFwd: false, fwdBrakeCooldownSec: evadeFwdBrakeCooldownSec, isExempt: false,
+            });
+            if (cbfSC.applied) {
+              surgeContLx = cbfSC.lx; surgeContR2 = cbfSC.r2; surgeContL2 = cbfSC.l2;
+              if (cbfSC.r2Cut || cbfSC.braked) surgeContTag = "pos:" + (cbfSC.tag || "bev_cbf_r2_cut");
+            }
+            if (bevSurgeCont.cmdArcBlocked === true && Number.isFinite(Number(bevSurgeCont.cmdArcClearM)) && Number(bevSurgeCont.cmdArcClearM) < 2.25) {
+              surgeContR2 = 0;
+              if (surgeContTag === "pos:evade_police_surge_fwd") surgeContTag = "pos:bev_cbf_r2_cut";
+            }
+            if (surgeContL2 > 0.05) surgeContR2 = 0;
+            else if (surgeContR2 > 0.05) surgeContL2 = 0;
+          }
           yield {
-            lx: evadeMmSurgeSteer,
+            lx: surgeContLx,
             ly: 0,
             rx: 0,
             ry: 0,
-            r2: 0.75,
-            l2: 0,
+            r2: surgeContR2,
+            l2: surgeContL2,
             buttons: [],
             stage: "driving",
-            tag: "pos:evade_police_surge_fwd",
+            tag: surgeContTag,
           };
           elapsed += dt;
           continue;
@@ -2412,6 +2440,10 @@
                 if (cbfS.applied) {
                   surgeOutLx = cbfS.lx; surgeOutR2 = cbfS.r2; surgeOutL2 = cbfS.l2;
                   if (cbfS.r2Cut || cbfS.braked) surgeTag = "pos:" + (cbfS.tag || "bev_cbf_r2_cut");
+                }
+                if (bevSurgeEv.cmdArcBlocked === true && Number.isFinite(Number(bevSurgeEv.cmdArcClearM)) && Number(bevSurgeEv.cmdArcClearM) < 2.25) {
+                  surgeOutR2 = 0;
+                  if (surgeTag === "pos:evade_police_surge_fwd") surgeTag = "pos:bev_cbf_r2_cut";
                 }
                 if (surgeOutL2 > 0.05) surgeOutR2 = 0;
                 else if (surgeOutR2 > 0.05) surgeOutL2 = 0;

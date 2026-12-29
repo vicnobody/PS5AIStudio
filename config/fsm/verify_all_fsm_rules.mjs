@@ -32205,6 +32205,44 @@ test("FSM v225c (#2276 Pit-Stop #287 — E287 P0/P1 Cures): (a) evade_police_sf 
     }
     assert.ok(semiRes && semiRes.ok === false && semiRes.reason === "unsellable_commercial_steal_veto", `18-wheeler semi-cab must pre-board veto immediately, got ${JSON.stringify(semiRes)}`);
   }
+
+  // (e) Red-Team P1 (#2281): `evade_police_surge_fwd` continuation loop (`evadeMmSurgeLeftSec > 0`) MUST route
+  // through `computeFinalBevSafetyCBF` and cut `r2 -> 0` when a blocked wall (`cmdArcBlocked && cmdArcClearM < 2.25m`) appears mid-surge!
+  {
+    const h = createHost();
+    h.start("evade_police_sf", { maxDurationSec: 25.0, causalVehicleLatch: true });
+    let sawSurgeStart = false;
+    let surgeBlockedTicks = 0;
+    let surgeBlockedR2Leaks = 0;
+    for (let i = 0; i < 160; i++) {
+      // Phase 1: wheelspin-spoofed dead stop (`minimapDiff=0.11`) triggers reverse -> next cycle enters `pos:evade_police_surge_fwd`!
+      // Phase 2: once surge starts, place a solid cruiser/wall (`cmdArcBlocked=true, cmdArcClearM=1.1m`) ahead during continuation ticks!
+      const wallNow = sawSurgeStart;
+      const r = h.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 2,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        motion: 4.5, egoSpeed: 0.45, rawFrameDiff: 4.0, minimapDiff: 0.11,
+        upperHoodLCR: [0.65, 0.70, 0.65],
+        corridorDepth9: [0.70, 0.74, 0.78, 0.80, 0.80, 0.78, 0.74, 0.70, 0.68],
+        corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.75, 0.65, 0.55, 0.45],
+        bev: wallNow
+          ? { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 1.1, bestFwdClearM: 1.1, frontStaticMax: 0.82, staticCells: 500 }
+          : { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: false, cmdArcClearM: 12.0, bestFwdClearM: 12.0, frontStaticMax: 0.05, staticCells: 80 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "evade_police_surge_fwd CBF continuation must incur 0 K6 mask violations");
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "0% simultaneous r2+l2 during evade_police_surge_fwd");
+      if (!sawSurgeStart && String(r.action.tag || "") === "pos:evade_police_surge_fwd") {
+        sawSurgeStart = true;
+      } else if (sawSurgeStart && surgeBlockedTicks < 12) {
+        surgeBlockedTicks++;
+        if (r.action.r2 > 0.01) surgeBlockedR2Leaks++;
+      }
+    }
+    assert.equal(sawSurgeStart, true, "must enter pos:evade_police_surge_fwd to test continuation CBF guard!");
+    assert.ok(surgeBlockedTicks >= 8, `expected >=8 blocked surge continuation ticks, got ${surgeBlockedTicks}`);
+    assert.equal(surgeBlockedR2Leaks, 0, `evade_police_surge_fwd continuation MUST cut r2=0 on 1.1m blocked wall, got ${surgeBlockedR2Leaks} leaks!`);
+  }
 });
 
 let passed = 0;
