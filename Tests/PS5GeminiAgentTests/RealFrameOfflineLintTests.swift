@@ -263,14 +263,15 @@ final class RealFrameOfflineLintTests: XCTestCase {
     func testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap() throws {
         let (_, snaps, kms) = try runRealFixture("01_open_lot_stationary")
         let last = try XCTUnwrap(snaps.last)
-        let warmGpu = snaps.dropFirst().map(\.bevGpuMs)
-        let p50WarmGpu = warmGpu.sorted()[warmGpu.count / 2]
+        let warmGpuSorted = snaps.dropFirst().map(\.bevGpuMs).sorted()
+        let p50WarmGpu = warmGpuSorted[warmGpuSorted.count / 2]
+        let p95WarmGpu = warmGpuSorted[min(warmGpuSorted.count - 1, Int((Double(warmGpuSorted.count - 1) * 0.95).rounded()))]
         let p50Kernel = kms.sorted()[kms.count / 2]
 
         print(String(
-            format: "[LINT Fixture 1: open_lot_stationary] st=%d far=%d ov=%d par=%d pMin=%.2fm orb=%@ warmGpuP50=%.2fms kernelP50=%.2fms",
+            format: "[LINT Fixture 1: open_lot_stationary] st=%d far=%d ov=%d par=%d pMin=%.2fm orb=%@ warmGpuP50=%.2fms warmGpuP95=%.2fms kernelP50=%.2fms",
             last.staticCells, last.farCells, last.overheadCells, last.parallaxCells,
-            last.parallaxFrontMinM, last.orbitalParallaxActive ? "true" : "false", p50WarmGpu, p50Kernel
+            last.parallaxFrontMinM, last.orbitalParallaxActive ? "true" : "false", p50WarmGpu, p95WarmGpu, p50Kernel
         ))
 
         for (i, s) in snaps.enumerated() {
@@ -279,7 +280,8 @@ final class RealFrameOfflineLintTests: XCTestCase {
             XCTAssertFalse(s.orbitalParallaxActive, "Stationary rx=0 frame #\(i) MUST NOT activate orbitalParallaxActive")
             XCTAssertLessThanOrEqual(s.overheadCells, 350, "P1 #2 overhead flood regression on frame #\(i): overheadCells=\(s.overheadCells) > 350")
         }
-        XCTAssertLessThanOrEqual(p50WarmGpu, 2.5, "BEV V3.6 warm GPU P50 latency must stay <= 2.5 ms (got \(p50WarmGpu) ms)")
+        XCTAssertLessThanOrEqual(p50WarmGpu, 2.00, "BEV V3.7.2 warm GPU P50 latency must stay <= 2.00 ms (got \(p50WarmGpu) ms)")
+        XCTAssertLessThanOrEqual(p95WarmGpu, 2.15, "BEV V3.7.2 warm GPU P95 latency must stay <= 2.15 ms (got \(p95WarmGpu) ms)")
     }
 
     // MARK: - Fixture 2: Real Open-Street Clean Driving (`Clear Corridor` + `highSpeedVeto` Gate)
@@ -289,14 +291,15 @@ final class RealFrameOfflineLintTests: XCTestCase {
         let last = try XCTUnwrap(snaps.last)
         let minCmdClear = snaps.dropFirst().map(\.cmdArcClearM).min() ?? last.cmdArcClearM
         let minParFront = snaps.map(\.parallaxFrontMinM).min() ?? 99.0
-        let warmGpu = snaps.dropFirst().map(\.bevGpuMs)
-        let p50WarmGpu = warmGpu.sorted()[warmGpu.count / 2]
+        let warmGpuSorted = snaps.dropFirst().map(\.bevGpuMs).sorted()
+        let p50WarmGpu = warmGpuSorted[warmGpuSorted.count / 2]
+        let p95WarmGpu = warmGpuSorted[min(warmGpuSorted.count - 1, Int((Double(warmGpuSorted.count - 1) * 0.95).rounded()))]
         let p50Kernel = kms.sorted()[kms.count / 2]
 
         print(String(
-            format: "[LINT Fixture 2: open_street_clean] cmdClearMin=%.2fm bestClear=%.2fm par=%d pMin=%.2fm st=%d far=%d ov=%d warmGpuP50=%.2fms kernelP50=%.2fms",
+            format: "[LINT Fixture 2: open_street_clean] cmdClearMin=%.2fm bestClear=%.2fm par=%d pMin=%.2fm st=%d far=%d ov=%d warmGpuP50=%.2fms warmGpuP95=%.2fms kernelP50=%.2fms",
             minCmdClear, last.bestFwdClearM, last.parallaxCells, minParFront,
-            last.staticCells, last.farCells, last.overheadCells, p50WarmGpu, p50Kernel
+            last.staticCells, last.farCells, last.overheadCells, p50WarmGpu, p95WarmGpu, p50Kernel
         ))
 
         XCTAssertGreaterThanOrEqual(minCmdClear, 6.0, "Open sunlit Barcelo avenue MUST stay unblocked (min cmdArcClearM=\(minCmdClear)m < 6.0m)")
@@ -305,7 +308,8 @@ final class RealFrameOfflineLintTests: XCTestCase {
             XCTAssertFalse(s.orbitalParallaxActive, "STRICT highSpeedVeto violated on open-street frame #\(i) (egoSpeed>=0.38)")
             XCTAssertFalse(s.parallaxFusionActive, "STRICT highSpeedVeto violated: parallaxFusionActive=true on frame #\(i)")
         }
-        XCTAssertLessThanOrEqual(p50WarmGpu, 2.5, "Open-street BEV V3.5b warm GPU P50 must stay <= 2.5 ms (got \(p50WarmGpu) ms)")
+        XCTAssertLessThanOrEqual(p50WarmGpu, 2.00, "Open-street BEV V3.7.2 warm GPU P50 must stay <= 2.00 ms (got \(p50WarmGpu) ms)")
+        XCTAssertLessThanOrEqual(p95WarmGpu, 2.15, "Open-street BEV V3.7.2 warm GPU P95 must stay <= 2.15 ms (got \(p95WarmGpu) ms)")
     }
 
     // MARK: - Fixture 3: Real Moving Fence / Sliding Gate / Wall Approach (`Plane + Parallax` Gate)
@@ -315,18 +319,20 @@ final class RealFrameOfflineLintTests: XCTestCase {
         let maxParCells = snaps.map(\.parallaxCells).max() ?? 0
         let maxStaticCells = snaps.map(\.staticCells).max() ?? 0
         let maxResP90 = snaps.map(\.parallaxResidualPxP90).max() ?? 0.0
-        let warmGpu = snaps.dropFirst().map(\.bevGpuMs)
-        let p50WarmGpu = warmGpu.sorted()[warmGpu.count / 2]
+        let warmGpuSorted = snaps.dropFirst().map(\.bevGpuMs).sorted()
+        let p50WarmGpu = warmGpuSorted[warmGpuSorted.count / 2]
+        let p95WarmGpu = warmGpuSorted[min(warmGpuSorted.count - 1, Int((Double(warmGpuSorted.count - 1) * 0.95).rounded()))]
         let p50Kernel = kms.sorted()[kms.count / 2]
 
         print(String(
-            format: "[LINT Fixture 3: fence_wall_approach] maxPar=%d maxSt=%d maxResP90=%.2fpx warmGpuP50=%.2fms kernelP50=%.2fms",
-            maxParCells, maxStaticCells, maxResP90, p50WarmGpu, p50Kernel
+            format: "[LINT Fixture 3: fence_wall_approach] maxPar=%d maxSt=%d maxResP90=%.2fpx warmGpuP50=%.2fms warmGpuP95=%.2fms kernelP50=%.2fms",
+            maxParCells, maxStaticCells, maxResP90, p50WarmGpu, p95WarmGpu, p50Kernel
         ))
 
         XCTAssertGreaterThan(maxParCells, 0, "Real 2-frame Metal Plane+Parallax MUST detect sliding metal gate / wall approach (got maxParCells=0)")
         XCTAssertGreaterThan(maxStaticCells, 0, "Real fence/wall approach MUST populate staticCells")
-        XCTAssertLessThanOrEqual(p50WarmGpu, 2.5, "Fence-approach BEV V3.5b warm GPU P50 must stay <= 2.5 ms (got \(p50WarmGpu) ms)")
+        XCTAssertLessThanOrEqual(p50WarmGpu, 2.00, "Fence-approach BEV V3.7.2 warm GPU P50 must stay <= 2.00 ms (got \(p50WarmGpu) ms)")
+        XCTAssertLessThanOrEqual(p95WarmGpu, 2.15, "Fence-approach BEV V3.7.2 warm GPU P95 must stay <= 2.15 ms (got \(p95WarmGpu) ms)")
     }
 
     // MARK: - Fixture 4: UI Hygiene Static Source Lint (`0` `.pickerStyle(.segmented)` in Sources/)

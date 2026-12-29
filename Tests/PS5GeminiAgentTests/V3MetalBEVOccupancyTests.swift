@@ -1463,9 +1463,11 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         let mean = timesMs.reduce(0.0, +) / Double(timesMs.count)
         let kSorted = kernelMs.sorted()
         let kP50 = kSorted[kSorted.count / 2]
-        print(String(format: "[BENCH] BEV V3.5 Metal 64x96x8 32m×±12m 3D-Voxel + 3-Level LK Plane+Parallax (50f FP16, 192KB Voxels + P1 Minimap + P2 CurvedTTC + P3 Pitch + L5 + LowCurb): Wall P50=%.3fms (Mean=%.3fms, P95=%.3fms) | PureGPUKernel P50=%.3fms", p50, mean, p95, kP50))
-        XCTAssertLessThan(p50, 2.50, "BEV V3.5 Metal end-to-end Wall P50 latency MUST be < 2.50 ms on M4 GPU (got \(p50) ms)")
-        XCTAssertLessThan(kP50, 2.00, "BEV V3.5 Metal pure GPU kernel P50 MUST be < 2.00 ms on M4 GPU (got \(kP50) ms)")
+        let kP95 = kSorted[Int(Double(kSorted.count) * 0.95)]
+        print(String(format: "[BENCH] BEV V3.7.2 Metal 64x112x8 + 64m World 3D-Voxel + Concurrent DAG + 3-Level LK Plane+Parallax (50f FP16, Private Buffers + P1 Minimap + P2 CurvedTTC + P3 Pitch + L5 + LowCurb): Wall P50=%.3fms (Mean=%.3fms, P95=%.3fms) | PureGPUKernel P50=%.3fms (P95=%.3fms)", p50, mean, p95, kP50, kP95))
+        XCTAssertLessThan(p50, 2.00, "BEV V3.7.2 Metal end-to-end Wall P50 latency MUST be < 2.00 ms on M4 GPU (got \(p50) ms)")
+        XCTAssertLessThanOrEqual(p95, 2.15, "BEV V3.7.2 Metal end-to-end Wall P95 latency MUST be <= 2.15 ms on M4 GPU (got \(p95) ms)")
+        XCTAssertLessThan(kP50, 1.00, "BEV V3.7.2 Metal pure GPU kernel P50 MUST be < 1.00 ms on M4 GPU (got \(kP50) ms)")
     }
 
     func testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() throws {
