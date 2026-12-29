@@ -770,7 +770,7 @@
 
   function resolveDrivingSliceSec(mode, cfgVal) {
     const defSec = (mode === "driving") ? 25.0 : 15.0;
-    return clamp(readFinite(cfgVal, defSec), 6.0, 45.0);
+    return clamp(readFinite(cfgVal, defSec), 6.0, 90.0);
   }
 
   /**
@@ -939,6 +939,10 @@
         const s1P = String(obsP.s1 || obsP.s1State || "unknown");
         if (s1P === "menu" || s1P === "map" || s1P === "loading" || s1P === "cutscene" || isSurvivalInterruptNow(obsP)) {
           resetNonZombieOnInterrupt();
+          break;
+        }
+        // v219 (#2114): Strict highSpeedVeto guard on in-vehicle idle parallax transitions!
+        if (s1P === "in_vehicle" && readFinite(obsP.egoSpeed, 0.0) >= 0.10) {
           break;
         }
         const rxCmd = t < halfDur ? 0.18 : -0.18;

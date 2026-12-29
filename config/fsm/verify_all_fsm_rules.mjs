@@ -30048,7 +30048,8 @@ test("Pit Stop 264 (v215 Round 6 #2077 — Street-Cruise `drivingSliceSec` Param
   assert.equal(SP.resolveDrivingSliceSec("mixed", undefined), 15.0);
   assert.equal(SP.resolveDrivingSliceSec("driving", 32.0), 32.0);
   assert.equal(SP.resolveDrivingSliceSec("driving", 2.0), 6.0);
-  assert.equal(SP.resolveDrivingSliceSec("mixed", 90.0), 45.0);
+  assert.equal(SP.resolveDrivingSliceSec("mixed", 90.0), 90.0);
+  assert.equal(SP.resolveDrivingSliceSec("mixed", 120.0), 90.0);
 
   // (b) Live `mode: "driving"` default 25s street-cruise slice (vs old hardcoded 10s!) + 0 high-speed parallax ticks!
   h.start("active_spatial_explore", { mode: "driving", roundIndex: 6, maxSpots: 1, maxDurationSec: 40.0 });
@@ -30554,6 +30555,233 @@ test("Pit Stop 267 (FSM v218 #2096/#2097 — Gentle Controlled Reverse + Rear-Im
   assert.ok(r3SettleParTicks >= 1, `enableDrivingMicroParallax:true MUST NOT hijack pos:rear_look_r3_settle (got settle=${r3SettleParTicks})`);
   assert.equal(parallaxHijackTicks, 0, `expected 0 pos:driving_parallax_scan hijack ticks during R3 peek/settle/rear-cut, got ${parallaxHijackTicks}`);
   assert.equal(revCutParTicks, 1, `expected pos:rev_rear_impact_cut to fire cleanly without parallax hijack, got ${revCutParTicks}`);
+});
+
+test("Pit Stop 268 (FSM v219 #2114 — Wide-Range 32m×±12m Early-Horizon Smooth Avoidance + BEV V3.5 Parallax Hazard + 60–90s Street Practice): (a) 32m V3.5 early-horizon smoothly feathers r2 & blends open-arc steer (l2===0) in 7..24m while empty curved 32m highway emits 0 false slowdown, (b) all-arcs-pinched <12m coasts in 7.5..12m and pre-brakes gently below 7.5m or TTC<1.3s (pos:bev_horizon_pre_brake, 0 r2+l2), (c) real BEV V3.5 parallaxFrontMinM (<14m, parallaxCells>=6) ignores 1-frame speckle (0 FP) while sustained chain-link fence/barrier feathers early & pre-brakes <7.5m (pos:bev_parallax_pre_brake) even when monocular depth sees 28m open, (d) Pay 'n' Spray bay strictly suppressed, 16m vs 32m backward-compatible, active_spatial_explore allows 60–90s drivingSliceSec, and low-speed (<0.10) unclear <6m obstacle triggers ±5° R micro-parallax with strict highSpeedVeto & 0 R3 hijack!", () => {
+  const hH = createHost({ matcher: () => 0.0 });
+  const H = hH.sandbox.globalThis.__FSM_OPT_A_HELPERS__;
+  assert.ok(H && typeof H.computeStage0HorizonAvoidance === "function", "computeStage0HorizonAvoidance must be exported");
+
+  // (a1) 32m V3.5 Early-Horizon Open Bypass Arc (egoSpeed=0.45 -> safeHorizonM=17.1m; cmd=13.0m blocked; right bypass=26.0m!)
+  //      Auto-activates on V3.5 without needing legacy override -> feathers r2 smoothly & steers RIGHT (+0.18..0.34), STRICTLY l2===0!
+  const h32Bypass = createHost({ matcher: () => 0.0 });
+  h32Bypass.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let saw32Feather = false, max32Lx = 0;
+  for (let i = 0; i < 16; i++) {
+    const r = h32Bypass.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.45, motion: 7.5, minimapDiff: 6.0,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m",
+        bevRangeM: 32.0, bevHalfWidthM: 12.0, dwaHorizonM: 28.0,
+        cmdArcIdx: 3, cmdArcClearM: 13.0, cmdArcBlocked: true,
+        fwdArcClearM: [12.0, 13.0, 13.5, 13.0, 21.0, 26.0, 18.0],
+        bestFwdArcIdx: 5, bestFwdClearM: 26.0, bestArcSteer: 0.654,
+        farCells: 30, staticCells: 24, dynCells: 0, waterCells: 0,
+        parallaxCells: 0, parallaxFrontMinM: 99.0, orbitalParallaxActive: false,
+      },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.equal(r.action.l2, 0, "open bypass arc at 13m MUST keep l2===0 (smooth feather + steer, never panic brake!)");
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (i >= 5 && r.action.r2 < 0.62) saw32Feather = true;
+    max32Lx = Math.max(max32Lx, r.action.lx);
+  }
+  assert.equal(saw32Feather, true, "32m early-horizon 13m obstacle at egoSpeed=0.45 MUST smoothly feather r2!");
+  assert.ok(max32Lx > 0.18 && max32Lx <= 0.3401, `32m early-horizon open bypass MUST steer smoothly right in (0.18..0.34], got ${max32Lx}`);
+
+  // (a2) Empty curved 32m highway (cmdArcBlocked:false, cmdArcClearM:15.0m) -> ZERO false slowdown, ZERO steer bias!
+  const h32Clean = createHost({ matcher: () => 0.0 });
+  h32Clean.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  for (let i = 0; i < 14; i++) {
+    const r = h32Clean.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.48, motion: 8.0, minimapDiff: 7.0,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: -0.25, r2: 0.65, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m",
+        bevRangeM: 32.0, bevHalfWidthM: 12.0, dwaHorizonM: 28.0,
+        cmdArcIdx: 0, cmdArcClearM: 15.0, cmdArcBlocked: false,
+        bestFwdArcIdx: 3, bestFwdClearM: 28.0, bestArcSteer: 0.0,
+        farCells: 20, staticCells: 14, dynCells: 0, waterCells: 0,
+      },
+    }));
+    assert.equal(r.action.r2, 0.65, `empty curved 32m highway MUST NOT slow down, got r2=${r.action.r2}`);
+    assert.equal(r.action.l2, 0);
+    assert.equal(h32Clean.sandbox.globalThis.__FSM_BEV16M_SMOOTH_STATE__.biasLx, 0);
+  }
+  // Zero-grid glitch (`cC=0, bfc=0, fs=0`) MUST NOT trigger pinched pre-brake!
+  const zeroGlitchOut = H.computeStage0HorizonAvoidance({
+    bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32.0, dwaHorizonM: 28.0, cmdArcClearM: 0, bestFwdClearM: 0, cmdArcBlocked: true, frontStaticMax: 0, staticCells: 18, farCells: 5 },
+    egoSpeed: 0.45, actR2: 0.65, actLx: 0.0, fallbackLx: 0.0, dt: 0.20, state: { pinchBrakeDwellSec: 0.20 },
+    canBrakeFwd: true, fwdBrakeCooldownSec: 0, motion: 10.0, movingForBrake: true,
+  });
+  assert.equal(zeroGlitchOut.l2, 0, "0.0m empty-grid glitch with fs=0 MUST emit l2===0!");
+
+  // (b1) Pinched-all-arcs `7.5..12.0m` (`bestFwd=10.5m, cmd=9.5m, egoSpeed=0.40`) -> coasts/feathers r2 down, l2===0!
+  const hPinchCoast = createHost({ matcher: () => 0.0 });
+  hPinchCoast.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let sawPinchCoast = false;
+  for (let i = 0; i < 10; i++) {
+    const r = hPinchCoast.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.40, motion: 7.0, minimapDiff: 6.0,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m",
+        bevRangeM: 32.0, bevHalfWidthM: 12.0, dwaHorizonM: 28.0,
+        cmdArcIdx: 3, cmdArcClearM: 9.5, cmdArcBlocked: true,
+        bestFwdClearM: 10.5, bestArcSteer: 0.0, minTtcSec: 2.5,
+        farCells: 24, staticCells: 24, dynCells: 0, waterCells: 0,
+      },
+    }));
+    assert.equal(r.action.l2, 0, "pinched 9.5m with TTC=2.5s MUST feather/coast (l2===0), not slam brake!");
+    if (i >= 3 && r.action.r2 < 0.45) sawPinchCoast = true;
+  }
+  assert.equal(sawPinchCoast, true, "all-arcs-pinched 9.5m at egoSpeed=0.40 MUST smoothly feather/coast r2 < 0.45!");
+
+  // (b2) Pinched-all-arcs `< 7.5m` (`cmd=5.5m, bestFwd=6.0m, egoSpeed=0.40`) -> cuts r2=0 & applies gentle progressive l2 (`pos:bev_horizon_pre_brake`)!
+  const hPinchBrk = createHost({ matcher: () => 0.0 });
+  hPinchBrk.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let sawHorizonPreBrake = false;
+  for (let i = 0; i < 8; i++) {
+    const r = hPinchBrk.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.40, motion: 7.0, minimapDiff: 6.0,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m",
+        bevRangeM: 32.0, bevHalfWidthM: 12.0, dwaHorizonM: 28.0,
+        cmdArcIdx: 3, cmdArcClearM: 5.5, cmdArcBlocked: true,
+        bestFwdClearM: 6.0, bestArcSteer: 0.0, minTtcSec: 1.5,
+        farCells: 24, staticCells: 28, dynCells: 0, waterCells: 0,
+      },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0), "strict 0% r2+l2 during horizon pre-brake!");
+    if (r.action.tag === "pos:bev_horizon_pre_brake") {
+      sawHorizonPreBrake = true;
+      assert.equal(r.action.r2, 0);
+      assert.ok(r.action.l2 >= 0.24 && r.action.l2 <= 0.56, `gentle progressive l2 in [0.24..0.56], got ${r.action.l2}`);
+    }
+  }
+  assert.equal(sawHorizonPreBrake, true, "pinched <7.5m wall at speed MUST fire pos:bev_horizon_pre_brake!");
+
+  // (c1) Real BEV V3.5 Parallax Hazard: 1-frame speckle MUST emit 0 false slowdown & 0 brake!
+  const hParSpeckle = createHost({ matcher: () => 0.0 });
+  hParSpeckle.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  for (let i = 0; i < 8; i++) {
+    const isSpeckle = (i === 3); // 1 single 50ms frame speckle!
+    const r = hParSpeckle.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.42, motion: 7.0, minimapDiff: 6.0,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m",
+        bevRangeM: 32.0, bevHalfWidthM: 12.0, dwaHorizonM: 28.0,
+        cmdArcIdx: 3, cmdArcClearM: 28.0, cmdArcBlocked: false,
+        bestFwdClearM: 28.0, bestArcSteer: 0.0,
+        farCells: 0, staticCells: 0, dynCells: 0, waterCells: 0,
+        parallaxCells: isSpeckle ? 10 : 0,
+        parallaxFrontMinM: isSpeckle ? 5.0 : 99.0,
+      },
+    }));
+    assert.equal(r.action.r2, 0.65, `1-frame parallax speckle at tick ${i} MUST NOT slow down, got r2=${r.action.r2}`);
+    assert.equal(r.action.l2, 0, `1-frame parallax speckle at tick ${i} MUST NOT brake, got l2=${r.action.l2}`);
+  }
+
+  // (c2) Sustained BEV V3.5 chain-link fence (`parallaxCells=16, parallaxFrontMinM=5.2m`) while monocular depth is BLIND (`28m open`)!
+  const hParFence = createHost({ matcher: () => 0.0 });
+  hParFence.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let sawParallaxBrake = false;
+  for (let i = 0; i < 8; i++) {
+    const r = hParFence.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.40, motion: 7.0, minimapDiff: 6.0,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m",
+        bevRangeM: 32.0, bevHalfWidthM: 12.0, dwaHorizonM: 28.0,
+        cmdArcIdx: 3, cmdArcClearM: 28.0, cmdArcBlocked: false,
+        bestFwdClearM: 28.0, bestArcSteer: 0.0,
+        farCells: 0, staticCells: 0, dynCells: 0, waterCells: 0,
+        parallaxCells: 16, parallaxFrontMinM: 5.2,
+      },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:bev_parallax_pre_brake") {
+      sawParallaxBrake = true;
+      assert.equal(r.action.r2, 0);
+      assert.ok(r.action.l2 >= 0.24 && r.action.l2 <= 0.56);
+    }
+  }
+  assert.equal(sawParallaxBrake, true, "sustained BEV V3.5 parallax chain-link fence (<7.5m) MUST fire pos:bev_parallax_pre_brake even when monocular depth sees 28m open!");
+
+  // (c3) Pay 'n' Spray bay approach strictly suppresses V3.5 parallax pre-brake!
+  const hParBay = createHost({ matcher: () => 0.0 });
+  hParBay.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  for (let i = 0; i < 8; i++) {
+    const r = hParBay.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.35, motion: 6.0, minimapDiff: 5.0,
+      route: { destInMinimap: true, destDistNorm: 0.25, destBearing: 0.0 },
+      mlAct: { lx: 0.0, r2: 0.45, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m",
+        bevRangeM: 32.0, bevHalfWidthM: 12.0, dwaHorizonM: 28.0,
+        cmdArcIdx: 3, cmdArcClearM: 5.0, cmdArcBlocked: true,
+        bestFwdClearM: 5.0, bestArcSteer: 0.0,
+        parallaxCells: 20, parallaxFrontMinM: 4.0,
+      },
+    }));
+    assert.notEqual(r.action.tag, "pos:bev_parallax_pre_brake");
+    assert.notEqual(r.action.tag, "pos:bev_horizon_pre_brake");
+  }
+
+  // (d1) active_spatial_explore drivingSliceSec supports 60s–90s street-driving practice cleanly!
+  const SP = hH.sandbox.globalThis.__FSM_ACTIVE_SPATIAL_EXPLORE__;
+  assert.equal(SP.resolveDrivingSliceSec("driving", 60.0), 60.0);
+  assert.equal(SP.resolveDrivingSliceSec("driving", 90.0), 90.0);
+  assert.equal(SP.resolveDrivingSliceSec("driving", 150.0), 90.0);
+
+  // (d2) Low-speed (<0.10) creeping toward unclear <6m obstacle with enableDrivingMicroParallax:true fires ±5° R parallax
+  //      and immediately aborts on highSpeedVeto (egoSpeed >= 0.10)!
+  const hObsPar = createHost({ matcher: () => 0.0 });
+  hObsPar.start("opt_a_toggle_shield", {
+    durationSec: 6.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true,
+    enableDrivingMicroParallax: true,
+  });
+  let sawCreepPar = 0, fastParViolations = 0;
+  for (let i = 0; i < 16; i++) {
+    const fastNow = i >= 6;
+    const r = hObsPar.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: fastNow ? 0.14 : 0.05,
+      motion: fastNow ? 3.5 : 0.6,
+      flowMagMean: fastNow ? 0.025 : 0.004,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.75, 0.70, 0.75],
+      mlAct: { lx: 0.0, r2: 0.22, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m",
+        bevRangeM: 32.0, bevHalfWidthM: 12.0, dwaHorizonM: 28.0,
+        cmdArcIdx: 3, cmdArcClearM: 4.5, cmdArcBlocked: true,
+        bestFwdClearM: 8.0, frontStaticMax: 0.30,
+      },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag === "pos:driving_parallax_scan") {
+      if (fastNow) fastParViolations++;
+      else {
+        sawCreepPar++;
+        assert.equal(r.flags.actionMaskStage, "qte_lockpick");
+        assert.ok(Math.abs(r.action.rx) >= 0.15 && r.action.r2 === 0 && r.action.l2 === 0);
+      }
+    }
+  }
+  assert.ok(sawCreepPar >= 4, `creeping (<0.10) toward unclear <6m obstacle MUST run ±5° micro-parallax, got ${sawCreepPar}`);
+  assert.equal(fastParViolations, 0, "highSpeedVeto MUST immediately abort micro-parallax once egoSpeed>=0.10!");
 });
 
 let passed = 0;

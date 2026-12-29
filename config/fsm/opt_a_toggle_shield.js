@@ -310,6 +310,277 @@
     return Boolean(cfg && cfg.enableRearLookR3Peek === true);
   }
 
+  /**
+   * FSM v219 (#2114 — Stage 0 Wide-Range `32m × ±12m` Early-Horizon Smooth Avoidance + Real `BEV V3.5` Parallax Hazard):
+   * 100% backward-compatible on BOTH `16m` (`V3.3`/`V3.4`) and `32m` (`V3.5-parallax-32m`):
+   *  - Computes dynamic safe horizon `safeHorizonM = min(dwaHorizonM, clamp(egoSpeed * 38.0, 9.0, 24.0))` on 32m BEV
+   *    (preserving legacy `10..14m` curve on 16m BEV for bit-clean Pit Stop 252/253/254 parity).
+   *  - Integrates `bev.parallaxFrontMinM` (`parallaxCells >= 6`, finite `(0.10, 14.0)m`) with conservative `>= 0.12s`
+   *    hysteresis so single-frame speckles never cause false brake taps on clean roads while chain-link fences / low
+   *    concrete barriers trigger authoritative early pre-slowing & steering!
+   *  - Open bypass arc (`bestFwdClearM >= effCmdClearM + 3.5m` on 32m / `+2.2m` on 16m): smoothly feathers `r2`
+   *    and blends steer toward `bestArcSteer` (`l2 = 0`, NEVER slamming `l2` unless `< 7.5m` or `TTC < 1.3s`).
+   *  - All forward arcs pinched `< 12.0m` at `egoSpeed >= 0.25` (or imminent parallax barrier `< 7.5m`):
+   *    coasts/feathers `r2` in `7.5..12.0m`, and cuts `r2 = 0` + applies gentle progressive `l2` (`0.24..0.56`)
+   *    below `< 7.5m` or `TTC < 1.3s` with strict ZERO `r2 + l2` overlap!
+   */
+  function computeStage0HorizonAvoidance(p) {
+    const x = p && typeof p === "object" ? p : {};
+    const bev = x.bev && typeof x.bev === "object" ? x.bev : null;
+    const state = x.state && typeof x.state === "object" ? x.state : {};
+    const dt = clamp(Number(x.dt) || 0.033, 0.005, 0.10);
+    const egoSpeed = Number.isFinite(Number(x.egoSpeed)) ? Number(x.egoSpeed) : 0.0;
+    const origR2 = clamp(Number(x.actR2) || 0.0, 0.0, 1.0);
+    const origLx = clamp(Number(x.actLx) || 0.0, -1.0, 1.0);
+    const fallbackLx = clamp(Number(x.fallbackLx) || origLx, -1.0, 1.0);
+    const motion = Number.isFinite(Number(x.motion)) ? Number(x.motion) : 0.0;
+    const gpsConf = Number.isFinite(Number(x.gpsConf)) ? Number(x.gpsConf) : 0.0;
+    const navSteer = Number.isFinite(Number(x.navSteer)) ? Number(x.navSteer) : 0.0;
+    const canBrakeFwd = x.canBrakeFwd !== false;
+    const fwdBrakeCooldownSec = Number.isFinite(Number(x.fwdBrakeCooldownSec)) ? Number(x.fwdBrakeCooldownSec) : 0.0;
+    const movingForBrake = x.movingForBrake !== undefined ? Boolean(x.movingForBrake) : (motion >= 3.5);
+
+    if (!bev) {
+      return { r2: origR2, l2: 0.0, lx: origLx, tag: null, parallaxConfirmed: false, effCmdClearM: 16.0 };
+    }
+    const subVer = String(bev.bevSubVersion || "");
+    const hasBevRange = bev.bevRangeM !== undefined && bev.bevRangeM !== null && Number.isFinite(Number(bev.bevRangeM));
+    const hasDwaH = bev.dwaHorizonM !== undefined && bev.dwaHorizonM !== null && Number.isFinite(Number(bev.dwaHorizonM));
+    const rawDwaH = hasDwaH ? Number(bev.dwaHorizonM) : 13.5;
+    const isV35 = Boolean(
+      subVer.indexOf("3.5") === 0 ||
+      (hasBevRange && Number(bev.bevRangeM) > 18.0) ||
+      rawDwaH > 16.5
+    );
+    const bevRangeM = hasBevRange
+      ? clamp(Number(bev.bevRangeM), 12.0, 40.0)
+      : (isV35 ? 32.0 : 16.0);
+    const hasHalfW = bev.bevHalfWidthM !== undefined && bev.bevHalfWidthM !== null && Number.isFinite(Number(bev.bevHalfWidthM));
+    const bevHalfWidthM = hasHalfW
+      ? clamp(Number(bev.bevHalfWidthM), 5.0, 16.0)
+      : (isV35 ? 12.0 : 6.0);
+    const dwaHorizonM = clamp(rawDwaH, 5.5, bevRangeM);
+
+    const ARC_GEO_MAX_M = bevHalfWidthM >= 10.0
+      ? [15.0, 18.0, 24.5, 28.0, 24.5, 18.0, 15.0]
+      : [8.25, 9.25, 12.25, 13.50, 12.25, 9.25, 8.25];
+    const DWA_ARC_STEER7 = [-1.0, -0.654, -0.327, 0.0, 0.327, 0.654, 1.0];
+
+    const rawCmdClearM = clamp(Number(bev.cmdArcClearM), 0.0, bevRangeM);
+    const cmdArcIdx = (
+      bev.cmdArcIdx !== undefined &&
+      bev.cmdArcIdx !== null &&
+      Number.isFinite(Number(bev.cmdArcIdx))
+    )
+      ? clamp(Math.round(Number(bev.cmdArcIdx)), 0, 6)
+      : clamp(Math.round(fallbackLx * 3.0 + 3.0), 0, 6);
+    const arcGeoCapM = Math.min(dwaHorizonM, ARC_GEO_MAX_M[cmdArcIdx]) - 0.50;
+    const cmdArcUnblocked = Boolean(
+      bev.cmdArcBlocked === false ||
+      (bev.cmdArcBlocked !== true && rawCmdClearM >= arcGeoCapM)
+    );
+    const cmdClearM = cmdArcUnblocked ? bevRangeM : rawCmdClearM;
+
+    // Pillar 2: Real BEV V3.5 Parallax Hazard Integration (`parallaxCells >= 6 && parallaxFrontMinM < 14m`) with >=0.12s hysteresis!
+    const pCells = (bev.parallaxCells !== undefined && bev.parallaxCells !== null && Number.isFinite(Number(bev.parallaxCells)))
+      ? Number(bev.parallaxCells) : 0;
+    const hasPMin = Boolean(
+      bev.parallaxFrontMinM !== undefined &&
+      bev.parallaxFrontMinM !== null &&
+      Number.isFinite(Number(bev.parallaxFrontMinM))
+    );
+    const pMinM = hasPMin ? Number(bev.parallaxFrontMinM) : 99.0;
+    const rawParallaxHazard = Boolean(pCells >= 6 && hasPMin && pMinM > 0.10 && pMinM < 14.0);
+    if (!Number.isFinite(Number(state.parallaxHazardDwellSec))) state.parallaxHazardDwellSec = 0.0;
+    if (!Number.isFinite(Number(state.emaParallaxFrontMinM))) state.emaParallaxFrontMinM = 32.0;
+    if (!Number.isFinite(Number(state.pinchBrakeDwellSec))) state.pinchBrakeDwellSec = 0.0;
+    if (rawParallaxHazard) {
+      state.parallaxHazardDwellSec += dt;
+      state.emaParallaxFrontMinM = state.parallaxHazardDwellSec <= (dt * 1.5)
+        ? pMinM
+        : (0.55 * state.emaParallaxFrontMinM + 0.45 * pMinM);
+    } else {
+      state.parallaxHazardDwellSec = Math.max(0.0, state.parallaxHazardDwellSec - dt * 3.0);
+      if (state.parallaxHazardDwellSec <= 0.0) state.emaParallaxFrontMinM = 32.0;
+    }
+    const parallaxConfirmed = Boolean(
+      rawParallaxHazard &&
+      ((state.parallaxHazardDwellSec + 1e-6) >= 0.12 || (pCells >= 18 && pMinM < 5.5))
+    );
+    const effCmdClearM = parallaxConfirmed ? Math.min(cmdClearM, state.emaParallaxFrontMinM) : cmdClearM;
+
+    // Dynamic safe lookahead: 32m uses `clamp(egoSpeed * 38.0, 9.0, 24.0)` capped by `dwaHorizonM`;
+    // 16m preserves proven `clamp(10.0 + (egoSpeed - 0.24) * 14.0, 10.0, 14.0)`.
+    const safeHorizonM = isV35
+      ? Math.min(dwaHorizonM, clamp(egoSpeed * 38.0, 9.0, 24.0))
+      : Math.min(dwaHorizonM, clamp(10.0 + (egoSpeed - 0.24) * 14.0, 10.0, 14.0));
+
+    if ((Number(state.nearDwellSec) || 0) <= 0.0 && effCmdClearM >= safeHorizonM) {
+      state.emaCmdClearM = Math.max(Number(state.emaCmdClearM) || bevRangeM, effCmdClearM);
+    } else {
+      const prevEma = Number.isFinite(Number(state.emaCmdClearM)) ? Number(state.emaCmdClearM) : bevRangeM;
+      const alphaCmd = effCmdClearM < prevEma ? 0.28 : 0.55;
+      state.emaCmdClearM = prevEma + alphaCmd * (effCmdClearM - prevEma);
+    }
+
+    const hasBevOccSupport = Boolean(
+      (Number(bev.farCells) || 0) > 0 ||
+      (Number(bev.staticCells) || 0) >= 4 ||
+      (Number(bev.dynCells) || 0) >= 2 ||
+      parallaxConfirmed
+    );
+
+    // Best forward arc across `fwdArcClearM[7]` / `bestFwdClearM`
+    let bestClearM = Number.isFinite(Number(bev.bestFwdClearM))
+      ? clamp(Number(bev.bestFwdClearM), 0.0, bevRangeM)
+      : effCmdClearM;
+    let bestArcSteer = Number.isFinite(Number(bev.bestArcSteer))
+      ? clamp(Number(bev.bestArcSteer), -1.0, 1.0)
+      : (Number.isFinite(Number(bev.bestFwdArcIdx))
+        ? DWA_ARC_STEER7[clamp(Math.round(Number(bev.bestFwdArcIdx)), 0, 6)]
+        : 0.0);
+    if (Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7) {
+      let scanBestIdx = 3;
+      let scanBestM = -1.0;
+      for (let ai = 0; ai < 7; ai++) {
+        const av = Number(bev.fwdArcClearM[ai]);
+        if (Number.isFinite(av) && av > scanBestM) {
+          scanBestM = av;
+          scanBestIdx = ai;
+        }
+      }
+      if (scanBestM >= 0.0 && !Number.isFinite(Number(bev.bestFwdClearM))) {
+        bestClearM = clamp(scanBestM, 0.0, bevRangeM);
+      }
+      if (scanBestM >= 0.0 && !Number.isFinite(Number(bev.bestArcSteer)) && !Number.isFinite(Number(bev.bestFwdArcIdx))) {
+        bestArcSteer = DWA_ARC_STEER7[scanBestIdx];
+      }
+    }
+    const clearAdvM = bestClearM - effCmdClearM;
+    const minBypassAdvM = isV35 ? 3.5 : 2.2;
+    const hasOpenBypassArc = Boolean(clearAdvM >= minBypassAdvM && Math.abs(bestArcSteer) >= 0.20);
+    const minTtcSec = (
+      bev.minTtcSec !== undefined &&
+      bev.minTtcSec !== null &&
+      Number.isFinite(Number(bev.minTtcSec)) &&
+      Number(bev.minTtcSec) > 0.0
+    )
+      ? Number(bev.minTtcSec) : 99.0;
+
+    // Smooth steer bias toward open bypass arc (`|Δlx| <= 0.34` on 32m, `<= 0.18` on 16m)
+    const steerMaxM = isV35 ? Math.min(safeHorizonM, 24.0) : 11.0;
+    const maxBias = isV35 ? 0.34 : 0.18;
+    const biasRate = isV35 ? 1.35 : 0.90;
+    if (hasOpenBypassArc && effCmdClearM <= steerMaxM && hasBevOccSupport) {
+      state.biasDwellSec = (Number(state.biasDwellSec) || 0.0) + dt;
+    } else {
+      state.biasDwellSec = Math.max(0.0, (Number(state.biasDwellSec) || 0.0) - dt * 2.5);
+    }
+    let biasTarget = 0.0;
+    if ((state.biasDwellSec + 1e-6) >= 0.20 && hasOpenBypassArc && effCmdClearM <= steerMaxM && hasBevOccSupport) {
+      const conflictsGps = Boolean(gpsConf >= 0.45 && Math.abs(navSteer) >= 0.20 && (bestArcSteer * navSteer) < 0);
+      const conflictsDelib = Boolean(Math.abs(origLx) >= 0.30 && (bestArcSteer * origLx) < 0);
+      if (!conflictsGps && !conflictsDelib) {
+        const biasGain = clamp((clearAdvM - minBypassAdvM) / (isV35 ? 6.5 : 5.0), 0.0, 1.0);
+        const urgBoost = isV35 ? clamp((safeHorizonM - effCmdClearM) / Math.max(4.0, safeHorizonM - 6.0), 0.35, 1.0) : 1.0;
+        biasTarget = clamp(bestArcSteer * maxBias * Math.max(biasGain, isV35 ? urgBoost * 0.75 : 0.0), -maxBias, maxBias);
+      }
+    }
+    const effDtBias = clamp(dt, 0.005, 0.050);
+    const maxBiasStep = biasRate * effDtBias;
+    const prevBias = Number.isFinite(Number(state.biasLx)) ? Number(state.biasLx) : 0.0;
+    state.biasLx = Number(clamp(
+      prevBias + clamp(biasTarget - prevBias, -maxBiasStep, maxBiasStep),
+      -maxBias,
+      maxBias
+    ).toFixed(4));
+    const outLx = Math.abs(state.biasLx) >= 0.005
+      ? Number(clamp(origLx + state.biasLx, -1.0, 1.0).toFixed(4))
+      : origLx;
+
+    // Branch 1: All forward arcs pinched `< 12.0m` at speed `>= 0.25` OR imminent confirmed parallax fence/barrier `< 7.5m`
+    // Anti-FP guard: ignore 0.0m empty-grid glitches (`rawCmdClearM<=0.01 && bestClearM<=0.01 && fs<0.20`) and require
+    // real V3.5 / parallax obstacle corroboration so legacy 16m overhead underpass shadows emit 0 false brake taps!
+    const bevFsStage0 = (bev.frontStaticMax !== undefined && bev.frontStaticMax !== null && Number.isFinite(Number(bev.frontStaticMax)))
+      ? Number(bev.frontStaticMax) : 0.0;
+    const isZeroGridGlitch = Boolean(rawCmdClearM <= 0.01 && bestClearM <= 0.01 && bevFsStage0 < 0.20 && !parallaxConfirmed);
+    const pinchedObstacleCorroborated = Boolean(
+      !isZeroGridGlitch &&
+      (isV35 || parallaxConfirmed) && (
+        bevFsStage0 >= 0.20 ||
+        parallaxConfirmed ||
+        (Number(bev.staticCells) || 0) >= 16 ||
+        (Number(bev.dynCells) || 0) >= 6
+      )
+    );
+    const allArcsPinched12 = Boolean(
+      pinchedObstacleCorroborated &&
+      bestClearM < 12.0 &&
+      effCmdClearM < 12.0 &&
+      (bev.cmdArcBlocked === true || parallaxConfirmed) &&
+      hasBevOccSupport &&
+      egoSpeed >= 0.25
+    );
+    const parallaxImminentWall = Boolean(
+      parallaxConfirmed &&
+      state.emaParallaxFrontMinM < 7.5 &&
+      (!hasOpenBypassArc || state.emaParallaxFrontMinM < 4.5) &&
+      egoSpeed >= 0.22
+    );
+    const wantEarlyBrake = Boolean(
+      (allArcsPinched12 && (effCmdClearM < 7.5 || minTtcSec < 1.3)) ||
+      parallaxImminentWall
+    );
+    if (wantEarlyBrake) {
+      state.pinchBrakeDwellSec += dt;
+    } else {
+      state.pinchBrakeDwellSec = Math.max(0.0, state.pinchBrakeDwellSec - dt * 3.0);
+    }
+    if (wantEarlyBrake && (state.pinchBrakeDwellSec + 1e-6) >= 0.12 && canBrakeFwd && fwdBrakeCooldownSec <= 0 && movingForBrake) {
+      const distForBrk = parallaxImminentWall ? Math.min(effCmdClearM, state.emaParallaxFrontMinM) : effCmdClearM;
+      const dSev = clamp((7.5 - Math.min(distForBrk, 7.5)) / 5.5, 0.0, 1.0);
+      const tSev = minTtcSec < 1.3 ? clamp((1.3 - minTtcSec) / 0.8, 0.0, 1.0) : 0.0;
+      const brakeL2 = Number(clamp(0.24 + 0.30 * Math.max(dSev, tSev), 0.24, 0.56).toFixed(3));
+      return {
+        r2: 0.0,
+        l2: brakeL2,
+        lx: outLx,
+        tag: parallaxImminentWall ? "bev_parallax_pre_brake" : "bev_horizon_pre_brake",
+        parallaxConfirmed: parallaxConfirmed,
+        effCmdClearM: Number(effCmdClearM.toFixed(2)),
+        safeHorizonM: Number(safeHorizonM.toFixed(2)),
+      };
+    }
+
+    // Branch 2: Smooth progressive throttle feathering (`r2` ONLY, strictly `l2 = 0`)
+    if (effCmdClearM < safeHorizonM && hasBevOccSupport) {
+      state.nearDwellSec = (Number(state.nearDwellSec) || 0.0) + dt;
+    } else {
+      state.nearDwellSec = Math.max(0.0, (Number(state.nearDwellSec) || 0.0) - dt * 2.0);
+    }
+    let outR2 = origR2;
+    if (allArcsPinched12 && (state.nearDwellSec + 1e-6) >= 0.12) {
+      // Pinched `7.5 .. 12.0m` coast/feather zone -> arrive slow & controlled with `l2 = 0`!
+      const pinchFrac = clamp((effCmdClearM - 7.5) / 4.5, 0.0, 1.0);
+      const pinchScale = 0.20 + 0.50 * pinchFrac;
+      outR2 = Number(Math.min(origR2, Math.max(0.12, origR2 * pinchScale)).toFixed(4));
+    } else if ((state.nearDwellSec + 1e-6) >= 0.18 && state.emaCmdClearM < safeHorizonM && hasBevOccSupport) {
+      const taperFrac = clamp((state.emaCmdClearM - 4.5) / Math.max(1.0, safeHorizonM - 4.5), 0.0, 1.0);
+      const r2Scale = 0.42 + 0.58 * taperFrac;
+      // v206 (#1916/#1918): Never lift origR2 ∈ (0.15, 0.18) upward while tapering!
+      outR2 = Number(Math.min(origR2, Math.max(0.18, origR2 * r2Scale)).toFixed(4));
+    }
+    return {
+      r2: outR2,
+      l2: 0.0,
+      lx: outLx,
+      tag: null,
+      parallaxConfirmed: parallaxConfirmed,
+      effCmdClearM: Number(effCmdClearM.toFixed(2)),
+      safeHorizonM: Number(safeHorizonM.toFixed(2)),
+    };
+  }
+
   function getToggles(cfg) {
     if (typeof globalThis.resolveToggles === "function") {
       return globalThis.resolveToggles(cfg);
@@ -645,6 +916,9 @@
         nearDwellSec: 0.0,
         biasDwellSec: 0.0,
         biasLx: 0.0,
+        pinchBrakeDwellSec: 0.0,
+        parallaxHazardDwellSec: 0.0,
+        emaParallaxFrontMinM: 32.0,
       };
     }
     const bevSmoothState = globalThis.__FSM_BEV16M_SMOOTH_STATE__;
@@ -653,6 +927,9 @@
       bevSmoothState.nearDwellSec = 0.0;
       bevSmoothState.biasDwellSec = 0.0;
       bevSmoothState.biasLx = 0.0;
+      bevSmoothState.pinchBrakeDwellSec = 0.0;
+      bevSmoothState.parallaxHazardDwellSec = 0.0;
+      bevSmoothState.emaParallaxFrontMinM = 32.0;
     }
     function readObsBev(o) {
       if (!o || typeof o !== "object") return null;
@@ -5921,6 +6198,25 @@
             bevBestFwdClearM <= 1.80
           )
         );
+        const bevParCellsPre = (
+          bevWpNow &&
+          bevWpNow.parallaxCells !== undefined &&
+          bevWpNow.parallaxCells !== null &&
+          Number.isFinite(Number(bevWpNow.parallaxCells))
+        ) ? Number(bevWpNow.parallaxCells) : 0;
+        const bevParFrontMinPre = (
+          bevWpNow &&
+          bevWpNow.parallaxFrontMinM !== undefined &&
+          bevWpNow.parallaxFrontMinM !== null &&
+          Number.isFinite(Number(bevWpNow.parallaxFrontMinM))
+        ) ? Number(bevWpNow.parallaxFrontMinM) : 99.0;
+        const bevParallaxClose18 = Boolean(
+          bevParCellsPre >= 12 &&
+          bevParFrontMinPre > 0.10 &&
+          bevParFrontMinPre <= 1.80 &&
+          ((Number(bevSmoothState.parallaxHazardDwellSec) || 0.0) + 1e-6) >= 0.12 &&
+          (bevFsMaxNow >= 0.20 || bevBestFwdClearM <= 3.0 || uC < 0.70 || (egoInfo.hasEgoField && egoInfo.egoSpeed < 0.14))
+        );
         const bevPreImpactBase = Boolean(
           inDrivingContext &&
           !allDrivingOff &&
@@ -5934,7 +6230,7 @@
           sinceCloseBaySec > 25.0 &&
           Number(act.r2) >= 0.12 &&
           Number(act.l2) < 0.10 &&
-          (bevNoEscapeArc15 || bevL5ClosingImp)
+          (bevNoEscapeArc15 || bevL5ClosingImp || bevParallaxClose18)
         );
         if (bevPreImpactBase) {
           bevPreImpactSec += dt;
@@ -8458,15 +8754,18 @@
         wallWedgeTimer = 0;
       }
 
-      // v205 Phase-2 BEV V3.3 (16m) Gentle Lookahead Smooth-Driving Assist Scaffold (`#1907/#1908`)
-      // STRICTLY DORMANT BY DEFAULT (`bev16mSmoothAssist: false` — bit-exact no-op until live Metal V3.3 Shadow passes audit!).
-      // When explicitly enabled (`cfg.toggles.bev16mSmoothAssist === true`, `cfg.bev16mSmoothAssist === true`, or live override):
-      //   - Module A: Progressive far-field `r2`-ONLY throttle tapering (`10–14m -> 4.5m`, `42%` creep floor >= 0.18, STRICTLY `l2 === 0`!)
-      //   - Module B: Soft lookahead obstacle-bias (`|Δlx_bias| <= 0.18`, rate-limited `0.90/s`) with HARD GPS-turn & deliberate-steer non-conflict!
-      //   - Hard-OFF on Pay 'n' Spray bay approach (`<= 132 ft` / `destDistNorm <= 0.45` / `sinceCloseBaySec <= 25s` / homing), wanted, reverse, or slow crawl (`egoSpeed < 0.24`)!
+      // v205 Phase-2 BEV V3.3 (16m) + v219 (#2114) Stage 0 Wide-Range `32m × ±12m` Early-Horizon Smooth Avoidance
+      // + Real `BEV V3.5` Parallax Hazard Integration:
+      // - Preserves 100% bit-exact no-op when `bev16mSmoothAssist` is false on legacy V3.3 (`16m`) telemetry!
+      // - Auto-activates on `BEV V3.5` (`bevSubVersion: "3.5-*"` or `bevRangeM > 18m` or `dwaHorizonM > 16.5m`)
+      //   unless explicitly disabled (`bev16mSmoothAssist: false`), AND supports `3.3` / `3.4` / `3.5` when enabled!
       const liveNodeOvBev = (C && typeof C.getLiveNodeParams === "function")
         ? C.getLiveNodeParams("opt_a_toggle_shield")
         : null;
+      const bevAssistExplicitOff = Boolean(
+        nestedToggles.bev16mSmoothAssist === false ||
+        c.bev16mSmoothAssist === false
+      );
       const bev16mSmoothAssistOn = allDrivingOff
         ? false
         : (nestedToggles.bev16mSmoothAssist !== undefined
@@ -8476,10 +8775,22 @@
             : (liveNodeOvBev && liveNodeOvBev.bev16mSmoothAssist !== undefined
               ? Boolean(liveNodeOvBev.bev16mSmoothAssist)
               : false)));
-      if (!bev16mSmoothAssistOn) {
+      const bevNowAssist = readObsBev(obs);
+      const bevSubVerAssist = String((bevNowAssist && bevNowAssist.bevSubVersion) || "");
+      const bevIsV35Auto = Boolean(
+        !allDrivingOff &&
+        !bevAssistExplicitOff &&
+        bevNowAssist &&
+        bevNowAssist.bev3dVoxelActive === true && (
+          bevSubVerAssist.indexOf("3.5") === 0 ||
+          (bevNowAssist.bevRangeM !== undefined && bevNowAssist.bevRangeM !== null && Number.isFinite(Number(bevNowAssist.bevRangeM)) && Number(bevNowAssist.bevRangeM) > 18.0) ||
+          (bevNowAssist.dwaHorizonM !== undefined && bevNowAssist.dwaHorizonM !== null && Number.isFinite(Number(bevNowAssist.dwaHorizonM)) && Number(bevNowAssist.dwaHorizonM) > 16.5)
+        )
+      );
+      const stage0BevAssistOn = Boolean(bev16mSmoothAssistOn || bevIsV35Auto);
+      if (!stage0BevAssistOn) {
         resetBevSmoothState();
       } else {
-        const bevNowAssist = readObsBev(obs);
         const curAssistTag = String(activeTag || "");
         const bevBlockedByTag = Boolean(
           emergencyShieldActive ||
@@ -8495,7 +8806,8 @@
           curAssistTag.indexOf("crash_cut") >= 0 ||
           curAssistTag.indexOf("proactive_depth_avoid") >= 0 ||
           curAssistTag.indexOf("camera_align") >= 0 ||
-          curAssistTag.indexOf("evade") >= 0
+          curAssistTag.indexOf("evade") >= 0 ||
+          curAssistTag.indexOf("rear_look_r3") >= 0
         );
         const bevBlockedByPayNSprayOrWanted = Boolean(
           wantedActiveThisTick ||
@@ -8509,14 +8821,34 @@
             Number(obs.route.destDistNorm) <= 0.45
           )
         );
+        const bevSubVerSupported = Boolean(
+          bevSubVerAssist.indexOf("3.3") === 0 ||
+          bevSubVerAssist.indexOf("3.4") === 0 ||
+          bevSubVerAssist.indexOf("3.5") === 0
+        );
         const bevV33ValidNow = Boolean(
           bevNowAssist &&
           bevNowAssist.bev3dVoxelActive === true &&
-          String(bevNowAssist.bevSubVersion || "").indexOf("3.3") === 0 &&
+          bevSubVerSupported &&
           Number.isFinite(Number(bevNowAssist.cmdArcClearM)) &&
           Number.isFinite(Number(bevNowAssist.dwaHorizonM)) &&
           Number(bevNowAssist.dwaHorizonM) >= 9.0 &&
           (Number(bevNowAssist.waterCells) || 0) === 0
+        );
+        const bevHasParallaxCue = Boolean(
+          bevNowAssist &&
+          Number.isFinite(Number(bevNowAssist.parallaxCells)) &&
+          Number(bevNowAssist.parallaxCells) >= 6 &&
+          bevNowAssist.parallaxFrontMinM !== undefined &&
+          bevNowAssist.parallaxFrontMinM !== null &&
+          Number.isFinite(Number(bevNowAssist.parallaxFrontMinM)) &&
+          Number(bevNowAssist.parallaxFrontMinM) > 0.10 &&
+          Number(bevNowAssist.parallaxFrontMinM) < 14.0
+        );
+        const bevMinSpeedReq = bevHasParallaxCue ? 0.22 : 0.24;
+        const movingForBevSmooth = Boolean(
+          motion >= 3.5 ||
+          (hasMmTopNow && mmTopNow >= 5.0 && (!hasFlowTopNow || flowTopNow >= 0.015))
         );
         const bevEligibleNow = Boolean(
           inDrivingContext &&
@@ -8529,8 +8861,8 @@
           Number(act.l2) <= 0.05 &&
           Number(act.r2) > 0.15 &&
           egoInfo.hasEgoField &&
-          egoInfo.egoSpeed >= 0.24 &&
-          motion >= 3.5
+          egoInfo.egoSpeed >= bevMinSpeedReq &&
+          movingForBevSmooth
         );
         if (!bevEligibleNow) {
           if (
@@ -8544,98 +8876,49 @@
             // Gentle decay back to neutral while waiting for cruise speed / sensor readiness
             bevSmoothState.nearDwellSec = Math.max(0, bevSmoothState.nearDwellSec - dt * 2.0);
             bevSmoothState.biasDwellSec = Math.max(0, bevSmoothState.biasDwellSec - dt * 2.5);
+            bevSmoothState.pinchBrakeDwellSec = Math.max(0, (Number(bevSmoothState.pinchBrakeDwellSec) || 0) - dt * 3.0);
+            bevSmoothState.parallaxHazardDwellSec = Math.max(0, (Number(bevSmoothState.parallaxHazardDwellSec) || 0) - dt * 3.0);
             const effDtDecay = clamp(dt, 0.005, 0.050);
             const stepDecay = 0.90 * effDtDecay;
             bevSmoothState.biasLx = clamp(
               bevSmoothState.biasLx + clamp(0.0 - bevSmoothState.biasLx, -stepDecay, stepDecay),
-              -0.18,
-              0.18
+              -0.34,
+              0.34
             );
           }
         } else {
-          // v207 (#1934/#1936): Curved-arc empty-grid ±6.0m lateral boundary unblocked guard!
-          // An unblocked curved arc hits `|xc| >= 6.0m` at exact ceilings `ARC_GEO_MAX_M = [8.25, 9.25, 12.25, 13.50, 12.25, 9.25, 8.25]`.
-          // When Swift reports `cmdArcBlocked === false`, OR (V3.3.1 fallback when `cmdArcBlocked` is omitted)
-          // `rawCmdClearM >= min(dwaHorizonM, ARC_GEO_MAX_M[cmdArcIdx]) - 0.50`, treat the arc as UNBLOCKED (`16.0m`)
-          // so empty curved highways NEVER falsely taper throttle or bias steering!
-          const ARC_GEO_MAX_M = [8.25, 9.25, 12.25, 13.50, 12.25, 9.25, 8.25];
-          const rawCmdClearM = clamp(Number(bevNowAssist.cmdArcClearM), 0.0, 16.0);
-          const dwaHorizonMBev = clamp(Number(bevNowAssist.dwaHorizonM), 5.5, 16.0);
           const fallbackLxBev = unifiedSlew.initialized
             ? clamp(Number(unifiedSlew.lx) || 0, -1.0, 1.0)
             : clamp(Number(act.lx) || 0, -1.0, 1.0);
-          const cmdArcIdxBev = (
-            bevNowAssist.cmdArcIdx !== undefined &&
-            bevNowAssist.cmdArcIdx !== null &&
-            Number.isFinite(Number(bevNowAssist.cmdArcIdx))
-          )
-            ? clamp(Math.round(Number(bevNowAssist.cmdArcIdx)), 0, 6)
-            : clamp(Math.round(fallbackLxBev * 3.0 + 3.0), 0, 6);
-          const arcGeoCapM = Math.min(dwaHorizonMBev, ARC_GEO_MAX_M[cmdArcIdxBev]) - 0.50;
-          const cmdArcUnblockedNow = Boolean(
-            bevNowAssist.cmdArcBlocked === false ||
-            (bevNowAssist.cmdArcBlocked !== true && rawCmdClearM >= arcGeoCapM)
+          const stage0CanBrakeFwd = Boolean(
+            (!hasMmTopNow || mmTopNow >= 3.0) &&
+            (!hasFlowTopNow || flowTopNow >= 0.012)
           );
-          const cmdClearM = cmdArcUnblockedNow ? 16.0 : rawCmdClearM;
-          const alphaCmd = cmdClearM < bevSmoothState.emaCmdClearM ? 0.28 : 0.55;
-          bevSmoothState.emaCmdClearM = bevSmoothState.emaCmdClearM + alphaCmd * (cmdClearM - bevSmoothState.emaCmdClearM);
-          const taperStartM = clamp(10.0 + (egoInfo.egoSpeed - 0.24) * 14.0, 10.0, 14.0);
-          const hasBevOccSupport = Boolean(
-            (Number(bevNowAssist.farCells) || 0) > 0 ||
-            (Number(bevNowAssist.staticCells) || 0) >= 4 ||
-            (Number(bevNowAssist.dynCells) || 0) >= 2
-          );
-          // Module A: Progressive Far-Field Throttle Tapering (`r2` ONLY, STRICTLY `l2 = 0`!)
-          if (cmdClearM < taperStartM && hasBevOccSupport) {
-            bevSmoothState.nearDwellSec += dt;
-          } else {
-            bevSmoothState.nearDwellSec = Math.max(0, bevSmoothState.nearDwellSec - dt * 2.0);
-          }
-          if (bevSmoothState.nearDwellSec >= 0.18 && bevSmoothState.emaCmdClearM < taperStartM && hasBevOccSupport) {
-            const taperFrac = clamp((bevSmoothState.emaCmdClearM - 4.5) / Math.max(1.0, taperStartM - 4.5), 0.0, 1.0);
-            const r2Scale = 0.42 + 0.58 * taperFrac;
-            const origR2Bev = Number(act.r2) || 0;
-            // v206 (#1916/#1918): Never lift origR2Bev ∈ (0.15, 0.18) upward while tapering!
-            act.r2 = Number(Math.min(origR2Bev, Math.max(0.18, origR2Bev * r2Scale)).toFixed(4));
-            act.l2 = 0;
-          }
-          // Module B: Soft Lookahead Obstacle-Bias (`|Δlx_bias| <= 0.18`, rate-limited `0.90/s`)
-          const DWA_ARC_STEER7 = [-1.0, -0.654, -0.327, 0.0, 0.327, 0.654, 1.0];
-          const bestArcSteerBev = Number.isFinite(Number(bevNowAssist.bestArcSteer))
-            ? clamp(Number(bevNowAssist.bestArcSteer), -1.0, 1.0)
-            : (Number.isFinite(Number(bevNowAssist.bestFwdArcIdx))
-              ? DWA_ARC_STEER7[clamp(Math.round(Number(bevNowAssist.bestFwdArcIdx)), 0, 6)]
-              : 0.0);
-          const bestClearM = Number.isFinite(Number(bevNowAssist.bestFwdClearM))
-            ? clamp(Number(bevNowAssist.bestFwdClearM), 0.0, 16.0)
-            : cmdClearM;
-          const clearAdvM = bestClearM - cmdClearM;
-          if (clearAdvM >= 2.2 && cmdClearM <= 11.0 && Math.abs(bestArcSteerBev) >= 0.20 && hasBevOccSupport) {
-            bevSmoothState.biasDwellSec += dt;
-          } else {
-            bevSmoothState.biasDwellSec = Math.max(0, bevSmoothState.biasDwellSec - dt * 2.5);
-          }
-          let biasTarget = 0.0;
-          if (bevSmoothState.biasDwellSec >= 0.20 && clearAdvM >= 2.2 && cmdClearM <= 11.0 && Math.abs(bestArcSteerBev) >= 0.20) {
-            const navSteerBev = Number(obs.minimapNavSteer) || 0.0;
-            const gpsConfBev = Number(obs.minimapGpsConf) || 0.0;
-            const conflictsGpsBev = Boolean(gpsConfBev >= 0.45 && Math.abs(navSteerBev) >= 0.20 && (bestArcSteerBev * navSteerBev) < 0);
-            const curActLxBev = Number(act.lx) || 0.0;
-            const conflictsDelibSteerBev = Boolean(Math.abs(curActLxBev) >= 0.30 && (bestArcSteerBev * curActLxBev) < 0);
-            if (!conflictsGpsBev && !conflictsDelibSteerBev) {
-              const biasGain = clamp((clearAdvM - 2.2) / 5.0, 0.0, 1.0);
-              biasTarget = clamp(bestArcSteerBev * 0.18 * biasGain, -0.18, 0.18);
+          const stage0Out = computeStage0HorizonAvoidance({
+            bev: bevNowAssist,
+            egoSpeed: egoInfo.egoSpeed,
+            actR2: Number(act.r2) || 0.0,
+            actLx: Number(act.lx) || 0.0,
+            fallbackLx: fallbackLxBev,
+            dt: dt,
+            state: bevSmoothState,
+            gpsConf: Number(obs.minimapGpsConf) || 0.0,
+            navSteer: Number(obs.minimapNavSteer) || 0.0,
+            canBrakeFwd: stage0CanBrakeFwd,
+            fwdBrakeCooldownSec: fwdBrakeCooldownSec,
+            motion: motion,
+            movingForBrake: movingForBevSmooth,
+          });
+          act.lx = stage0Out.lx;
+          if (stage0Out.l2 > 0.05) {
+            act.r2 = 0.0;
+            act.l2 = stage0Out.l2;
+            if (stage0Out.tag) {
+              activeTag = makeTag(stage0Out.tag, toggles, true);
             }
-          }
-          const effDtBev = clamp(dt, 0.005, 0.050);
-          const maxBiasStep = 0.90 * effDtBev;
-          bevSmoothState.biasLx = Number(clamp(
-            bevSmoothState.biasLx + clamp(biasTarget - bevSmoothState.biasLx, -maxBiasStep, maxBiasStep),
-            -0.18,
-            0.18
-          ).toFixed(4));
-          if (Math.abs(bevSmoothState.biasLx) >= 0.005) {
-            act.lx = Number(clamp((Number(act.lx) || 0) + bevSmoothState.biasLx, -1.0, 1.0).toFixed(4));
+          } else {
+            act.r2 = stage0Out.r2;
+            act.l2 = 0.0;
           }
         }
       }
@@ -8781,7 +9064,9 @@
             activeTag.indexOf("anti_carjack_getaway") < 0 &&
             activeTag.indexOf("cruise_floor") < 0 &&
             activeTag.indexOf("drop_phantom_l2") < 0 &&
-            activeTag.indexOf("crash_cut_brake") < 0
+            activeTag.indexOf("crash_cut_brake") < 0 &&
+            activeTag.indexOf("bev_horizon_pre_brake") < 0 &&
+            activeTag.indexOf("bev_parallax_pre_brake") < 0
           ) {
             C.resetSteeringDynamics(steerDynState);
           }
@@ -8918,6 +9203,22 @@
       if (drivingParallaxCooldownSec > 0) {
         drivingParallaxCooldownSec = Math.max(0, drivingParallaxCooldownSec - dt);
       }
+      const bevParObs = readObsBev(obs);
+      const parCmdClearM = (bevParObs && bevParObs.cmdArcClearM !== undefined && bevParObs.cmdArcClearM !== null && Number.isFinite(Number(bevParObs.cmdArcClearM)))
+        ? Number(bevParObs.cmdArcClearM) : 99.0;
+      const parFrontMin6 = (bevParObs && bevParObs.parallaxFrontMinM !== undefined && bevParObs.parallaxFrontMinM !== null && Number.isFinite(Number(bevParObs.parallaxFrontMinM)))
+        ? Number(bevParObs.parallaxFrontMinM) : 99.0;
+      const parFs6 = (bevParObs && bevParObs.frontStaticMax !== undefined && bevParObs.frontStaticMax !== null && Number.isFinite(Number(bevParObs.frontStaticMax)))
+        ? Number(bevParObs.frontStaticMax) : 0.0;
+      const unclearNearObstacle6m = Boolean(
+        Number(act.r2) <= 0.50 &&
+        motion < 2.2 && (
+          (bevParObs && bevParObs.cmdArcBlocked === true && parCmdClearM < 6.0) ||
+          (parCmdClearM > 0.10 && parCmdClearM < 6.0 && parFs6 < 0.55) ||
+          (parFrontMin6 > 0.10 && parFrontMin6 < 6.0) ||
+          (uC < 0.42 && parFs6 < 0.50)
+        )
+      );
       const drivingSlowOrStoppedNow = Boolean(
         inDrivingContext &&
         !allDrivingOff &&
@@ -8928,8 +9229,11 @@
         egoInfo.hasEgoField &&
         egoInfo.egoSpeed < 0.10 &&
         (!hasFlowTopNow || flowTopNow < 0.015) &&
-        Number(act.r2) < 0.05 &&
+        (Number(act.r2) < 0.05 || unclearNearObstacle6m) &&
         Number(act.l2) < 0.05 &&
+        !emergencyShieldActive &&
+        egoUnstuckLeftSec <= 0 &&
+        unstuckLeftSec <= 0 &&
         bevWallPinFastSec <= 0 &&
         bevPreImpactSec <= 0 &&
         !rearPeekActive &&
@@ -9155,6 +9459,7 @@
     checkRearImpactReverseCut: checkRearImpactReverseCut,
     planReverseFromRearPeek: planReverseFromRearPeek,
     canEmitR3RearPeek: canEmitR3RearPeek,
+    computeStage0HorizonAvoidance: computeStage0HorizonAvoidance,
   };
   if (typeof registerSkill === "function") {
     registerSkill("opt_a_toggle_shield", opt_a_toggle_shield);
