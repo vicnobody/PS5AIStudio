@@ -906,6 +906,17 @@
     let trailerSkipLeftSec = 0.0;
     let trailerSkipSign = 1.0;
     let trunkFlankLockAttempts = 0;
+    // v211 Fix 3 (#2027/#2028 E267 401.8s on-foot lock_acquire_target / lock_approach_flank wall/ramp/tree pin breakout):
+    let onFootBevPinSec = 0.0;
+    let onFootBevPinTurnSign = 1.0;
+    let onFootBevPinCount = 0;
+    let sameSpotMoveClearSec = 0.0;
+    function readObsBevLock(oB) {
+      if (!oB || typeof oB !== "object") return null;
+      if (oB.bev && typeof oB.bev === "object") return oB.bev;
+      if (oB.bev25cm && typeof oB.bev25cm === "object") return oB.bev25cm;
+      return null;
+    }
 
     // v187 (#1583 E217 c14 trunk `撬開`/`關閉` flank & c12/c15 detached semi-trailer contact-dock veto):
     function hasTrunkPryOrCloseOcrLock(obsTr) {
@@ -1101,8 +1112,11 @@
         closeContactStreakSec = 0.0;
         return null;
       }
+      const sameSpotCooldownNow = Number.isFinite(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) && globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ > 0;
       if (Number(obs && obs.qteCls) === 1 && !emptyAirNoCarNow) {
-        return "qte_door_prompt";
+        if (!sameSpotCooldownNow || parkedTargetPresent || vehFrac >= 0.14) {
+          return "qte_door_prompt";
+        }
       }
       if (indoorZeroRoadNoCar) {
         closeContactStreakSec = 0.0;
@@ -1139,7 +1153,7 @@
       // Pit Stop 7 (#457) + Epoch 11 Mid-Run Hotfix #1: honor `suppressFlankingDockSec` (e.g. 7.0s) across ALL semantic/bbox
       // close-contact triggers after >=2 failed steal_car attempts so false glass-door / black-doormat segmentation NEVER re-docks in 2 steps!
       const suppressCloseSec = Number(c.suppressFlankingDockSec) || 0;
-      const allowCloseContact = totalElapsed >= suppressCloseSec;
+      const allowCloseContact = totalElapsed >= suppressCloseSec && !sameSpotCooldownNow;
       const flankingDoorClose =
         allowCloseContact &&
         hasConfirmedVehTrack &&
@@ -1184,6 +1198,8 @@
       const o = resolveLiveConfig();
       const obs = ctx.obs || {};
       if (obs.s1 === "menu") {
+        onFootBevPinSec = 0.0;
+        globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
         resetV208WaterfrontEscapeState();
         return {
           ok: false,
@@ -1193,11 +1209,15 @@
         };
       }
       if (obs.s1 === "loading" || obs.s1 === "cutscene" || obs.s1 === "map") {
+        onFootBevPinSec = 0.0;
+        globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
         resetV208WaterfrontEscapeState();
       }
       // Pit Stop 38 (#628): Never lock onto passing sailboats/jet-skis while swimming in water!
       const S_wat = globalThis.__FSM_SURVIVAL_SF__;
       if (S_wat && typeof S_wat.isInWaterNow === "function" && S_wat.isInWaterNow(obs, ctx)) {
+        onFootBevPinSec = 0.0;
+        globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
         globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
         globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0;
         globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0;
@@ -1259,6 +1279,8 @@
           globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = 0;
           globalThis.__PARK_ROAD_EXIT_SWEEP_SEC__ = 0;
           globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = 0;
+          globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
+          onFootBevPinSec = 0.0;
           resetV208WaterfrontEscapeState();
           return {
             ok: true,
@@ -1296,6 +1318,22 @@
       }
       if (Number.isFinite(globalThis.__MARINA_PIER_RECENT_SEC__) && globalThis.__MARINA_PIER_RECENT_SEC__ > 0) {
         globalThis.__MARINA_PIER_RECENT_SEC__ = Math.max(0.0, globalThis.__MARINA_PIER_RECENT_SEC__ - dtProbe);
+      }
+      if (Number.isFinite(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) && globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ > 0) {
+        globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = Math.max(0.0, globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ - dtProbe);
+        const hasMmCd = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const hasFlCd = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        if (hasMmCd && hasFlCd && Number(obs.minimapDiff) >= 5.0 && Number(obs.flowMagMean) >= 0.015) {
+          sameSpotMoveClearSec += dtProbe;
+          if ((sameSpotMoveClearSec + 1e-6) >= 1.0) {
+            globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
+            sameSpotMoveClearSec = 0.0;
+          }
+        } else {
+          sameSpotMoveClearSec = Math.max(0.0, sameSpotMoveClearSec - dtProbe * 0.5);
+        }
+      } else {
+        sameSpotMoveClearSec = 0.0;
       }
       if (obs.s1 === "on_foot") {
         const lConf = mgPier ? (Number(mgPier.landConf) || 0.0) : 0.0;
@@ -1343,8 +1381,12 @@
           recentWaterExitNow && mgPier && lConf >= 0.30 && lWA <= 0.15 &&
           Math.max(lWL, lWR) >= 0.45 && lowHorizOrWallLad
         );
+        const hasWfLad = obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac));
+        const dryAsphaltWashedOutVetoLad = Boolean(
+          hasWfLad && wfLad < 0.02 && (Number(obs.roadFrac) || 0) >= 0.08
+        );
         const washedOutRecentLadderNow = Boolean(
-          recentWaterExitNow && lConf < 0.30 && vfLad < 0.04 && qteLad === 0 &&
+          recentWaterExitNow && lConf < 0.30 && !dryAsphaltWashedOutVetoLad && vfLad < 0.04 && qteLad === 0 &&
           (wfLad >= 0.10 || uCValLad < 0.45 || minULad < 0.35) &&
           (motLad < 1.2 || (hasFlowLad && flowLad < 0.025))
         );
@@ -3365,6 +3407,149 @@
         }
         return false;
       }
+      // v211 Fix 3 (#2027/#2028 E267 401.8s on-foot lock_acquire_target / lock_approach_flank wall/ramp/tree pin breakout):
+      // Catches BOTH (A) stationary zero-displacement obstruction pins (staked tree planter `c07`, warehouse barrels `c14`,
+      // empty-lot stalls `c03/c11/c13/c16`) AND (B) BEV close-range wall/escalator-ramp pins (`EV2`, `c04/c05/c06/c07/c09`)
+      // even when camera sweeps inflate `rawFrameDiff`/`motion` and open parking lots keep `roadFrac` high!
+      // Validated across all 11/11 pinned GOLD sells (`0/11` FP, max 2.03s < 2.20s) and E267 EV2 + 12/15 pinned chunks.
+      function checkOnFootBevWallPin(curO, pushedLy, pushedLx, corrNow, dtPin) {
+        if (!curO || !isOnFootOrFakeTealWallObs(curO)) {
+          onFootBevPinSec = 0.0;
+          return false;
+        }
+        if (Math.abs(pushedLy) < 0.30 && Math.abs(pushedLx) < 0.40) {
+          onFootBevPinSec = Math.max(0.0, onFootBevPinSec - dtPin * 0.5);
+          return false;
+        }
+        const seatedFrozenB = (Number(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__) || 0) >= 1.2;
+        if (seatedFrozenB || Number(curO.qteCls) === 1 || closeContactStreakSec >= 0.04) {
+          onFootBevPinSec = 0.0;
+          return false;
+        }
+        const bevB = readObsBevLock(curO);
+        const hasFlB = curO.flowMagMean !== undefined && curO.flowMagMean !== null && Number.isFinite(Number(curO.flowMagMean));
+        const hasMmB = curO.minimapDiff !== undefined && curO.minimapDiff !== null && Number.isFinite(Number(curO.minimapDiff));
+        // Require live motion/BEV telemetry so minimal synthetic unit tests without flow/bev/mm are 100% preserved!
+        if (!bevB && !hasFlB && !hasMmB) {
+          onFootBevPinSec = 0.0;
+          return false;
+        }
+        const vfB = (curO.vehFrac !== undefined && curO.vehFrac !== null && Number.isFinite(Number(curO.vehFrac)))
+          ? Number(curO.vehFrac) : 0.0;
+        const flB = hasFlB ? Number(curO.flowMagMean) : 99.0;
+        const mmB = hasMmB ? Number(curO.minimapDiff) : 99.0;
+        const wpB = Boolean(bevB && bevB.wallPinZeroMotion === true);
+        const l5B = Boolean(bevB && bevB.l5ContactLocked === true);
+        const hasBfcB = Boolean(bevB && bevB.bestFwdClearM !== undefined && bevB.bestFwdClearM !== null && Number.isFinite(Number(bevB.bestFwdClearM)));
+        const bfcBlkB = Boolean(hasBfcB && Number(bevB.bestFwdClearM) <= 1.25);
+        const fsB = (bevB && bevB.frontStaticMax !== undefined && bevB.frontStaticMax !== null && Number.isFinite(Number(bevB.frontStaticMax)))
+          ? Number(bevB.frontStaticMax) : 0.0;
+        const cabB = Boolean(bevB && bevB.cmdArcBlocked === true);
+        const uCB = Number.isFinite(Number(corrNow.hood[1])) ? Number(corrNow.hood[1]) : 0.85;
+        const d4B = Number.isFinite(Number(corrNow.rawD4)) ? Number(corrNow.rawD4) : 0.85;
+
+        const blockedA = Boolean(wpB || l5B || bfcBlkB || fsB >= 0.55 || cabB || uCB < 0.38 || d4B < 0.38);
+        const zeroProgA = Boolean((hasMmB && hasFlB && mmB < 1.8 && flB < 0.012) || (hasFlB && flB < 0.0048));
+        const pinA = Boolean(vfB < 0.12 && blockedA && zeroProgA);
+        const pinB = Boolean(
+          vfB < 0.10 && (
+            (fsB >= 0.55 && (bfcBlkB || l5B || uCB < 0.45 || d4B < 0.45) && (wpB || (hasFlB && flB < 0.014))) ||
+            (uCB < 0.35 && (wpB || bfcBlkB || l5B) && hasFlB && flB < 0.015)
+          )
+        );
+        if (pinA || pinB) {
+          onFootBevPinSec += dtPin;
+          if ((onFootBevPinSec + 1e-6) >= 2.20) {
+            onFootBevPinSec = 0.0;
+            track.locked = false;
+            track.dipStreak = 0;
+            phase = "acquire_target";
+            return true;
+          }
+        } else {
+          onFootBevPinSec = Math.max(0.0, onFootBevPinSec - dtPin * 0.5);
+        }
+        return false;
+      }
+
+      function* runOnFootBevPinBreakout(obsInit, corrInit) {
+        onFootBevPinCount++;
+        const bevI = readObsBevLock(obsInit);
+        let escSignB = onFootBevPinTurnSign;
+        if (onFootBevPinCount % 2 === 1) {
+          const hasL = Boolean(bevI && bevI.leftClearM !== undefined && bevI.leftClearM !== null && Number.isFinite(Number(bevI.leftClearM)));
+          const hasR = Boolean(bevI && bevI.rightClearM !== undefined && bevI.rightClearM !== null && Number.isFinite(Number(bevI.rightClearM)));
+          if (hasL && hasR && Math.abs(Number(bevI.rightClearM) - Number(bevI.leftClearM)) >= 0.50) {
+            escSignB = Number(bevI.rightClearM) >= Number(bevI.leftClearM) ? 1.0 : -1.0;
+          } else {
+            const leftOpen = corrInit.D[0] + corrInit.D[1] + corrInit.D[2] + 0.6 * (corrInit.R[0] + corrInit.R[1] + corrInit.R[2]);
+            const rightOpen = corrInit.D[6] + corrInit.D[7] + corrInit.D[8] + 0.6 * (corrInit.R[6] + corrInit.R[7] + corrInit.R[8]);
+            if (Math.abs(rightOpen - leftOpen) >= 0.25) {
+              escSignB = rightOpen >= leftOpen ? 1.0 : -1.0;
+            }
+          }
+        }
+        onFootBevPinTurnSign = -escSignB;
+        let btPin = 0.0;
+        let phase1Done = false;
+        while (btPin < 2.35 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
+          const curP = ctx.obs || {};
+          if (Number(curP.qteCls) === 1 && (Number(curP.vehFrac) || 0) >= 0.10) break;
+          const cP = readCorridor9(curP);
+          const bevP = readObsBevLock(curP);
+          const C_geoP = globalThis.__FSM_DRIVING_CORE__;
+          const geoP = (C_geoP && typeof C_geoP.readMinimapGeoShield === "function") ? C_geoP.readMinimapGeoShield(curP) : null;
+          const hasBfcP = Boolean(bevP && bevP.bestFwdClearM !== undefined && bevP.bestFwdClearM !== null && Number.isFinite(Number(bevP.bestFwdClearM)));
+          const fsP = (bevP && bevP.frontStaticMax !== undefined && bevP.frontStaticMax !== null && Number.isFinite(Number(bevP.frontStaticMax)))
+            ? Number(bevP.frontStaticMax) : 0.0;
+          if (!phase1Done && (btPin + 1e-6) >= 0.55) {
+            const clearAheadNow = Boolean(
+              (!hasBfcP || Number(bevP.bestFwdClearM) >= 3.0) &&
+              fsP < 0.40 &&
+              cP.hood[1] >= 0.55 &&
+              cP.rawD4 >= 0.55
+            );
+            if (clearAheadNow || (btPin + 1e-6) >= 0.95) {
+              phase1Done = true;
+            }
+          }
+          const nearWaterP = Boolean(
+            geoP && (geoP.cliffActive || geoP.waterAhead >= 0.25 || geoP.waterLeft >= 0.35 || geoP.waterRight >= 0.35)
+          );
+          let bLx, bLy, bRx;
+          let bBtns = [];
+          if (geoP && (geoP.cliffActive || geoP.waterAhead >= 0.30)) {
+            bLx = round4(geoP.cliffLx);
+            bLy = round4(Math.max(0.0, geoP.cliffLy));
+            bRx = round4(geoP.cliffRx);
+          } else if (!phase1Done) {
+            const effSignP = nearWaterP ? geoP.safeSign : escSignB;
+            bLx = round4(0.85 * effSignP);
+            bLy = nearWaterP ? 0.0 : 0.65;
+            bRx = round4(0.42 * effSignP);
+          } else {
+            let bestIdxP = 4;
+            let bestValP = -1.0;
+            for (let di = 0; di < 9; di++) {
+              const dV = cP.D[di];
+              const scP = dV >= 0.40 ? (dV + 0.8 * cP.R[di]) : (dV * 0.25);
+              if (scP > bestValP) { bestValP = scP; bestIdxP = di; }
+            }
+            const xP = CORRIDOR_X[bestIdxP];
+            bLx = round4(clamp(xP * 0.78, -0.80, 0.80));
+            bLy = -0.95;
+            bRx = round4(clamp(xP * 0.36, -0.42, 0.42));
+            if (!nearWaterP) bBtns = ["cross"];
+          }
+          yield {
+            lx: bLx, ly: bLy, rx: bRx, ry: 0, r2: 0, l2: 0,
+            buttons: bBtns, stage: "on_foot", tag: "pos:onfoot_bev_pin_escape",
+          };
+          const bdtP = stepDt(ctx.obs);
+          btPin += bdtP;
+          totalElapsed += bdtP;
+        }
+      }
       function* runSirenImmuneGarageWallPinUturn() {
         const curPatioPinsS = (Number(globalThis.__PATIO_WALL_PIN_COUNT__) || 0) + 1;
         globalThis.__PATIO_WALL_PIN_COUNT__ = curPatioPinsS;
@@ -3906,6 +4091,10 @@
           yield* runSirenImmuneGarageWallPinUturn();
           continue;
         }
+        if (checkOnFootBevWallPin(curObsAlc, walkLy, walkLx, corrAlcNow, dt)) {
+          yield* runOnFootBevPinBreakout(curObsAlc, corrAlcNow);
+          continue;
+        }
         // Pit Stop 6 Fix: Also accumulate balcony/railing frozen timer across `acquire_target` <-> `approach_flank`
         // flickers when pushing forward (`walkLy <= -0.35`) with frozen `upperHoodLCR` and small `vehFrac < 0.14`!
         const acqVehFrac = Number((ctx.obs && ctx.obs.vehFrac) || 0);
@@ -3992,7 +4181,17 @@
                     // (`roadAhead >= 0.15, waterAhead < 0.20, uC >= 0.45`) instead of spinning past it back into bleachers!
                     const mgRl = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
                     const hRl = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3 ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
-                    if (bt >= 0.80 && mgRl && (Number(mgRl.landConf) || 0) >= 0.35 && (Number(mgRl.roadAhead) || 0) >= 0.15 && (Number(mgRl.waterAhead) || 0) < 0.20 && Number(hRl[1]) >= 0.45) {
+                    const bevRl = readObsBevLock(ctx.obs);
+                    const hasBfcRl = Boolean(bevRl && bevRl.bestFwdClearM !== undefined && bevRl.bestFwdClearM !== null && Number.isFinite(Number(bevRl.bestFwdClearM)));
+                    const fsRl = (bevRl && bevRl.frontStaticMax !== undefined && bevRl.frontStaticMax !== null && Number.isFinite(Number(bevRl.frontStaticMax)))
+                      ? Number(bevRl.frontStaticMax) : 0.0;
+                    const bevStillBlockedRl = Boolean(
+                      (hasBfcRl && Number(bevRl.bestFwdClearM) <= 1.25) ||
+                      fsRl >= 0.55 ||
+                      (bevRl && bevRl.cmdArcBlocked === true)
+                    );
+                    const minUturnBt = bevStillBlockedRl ? 1.60 : 0.80;
+                    if (bt >= minUturnBt && mgRl && (Number(mgRl.landConf) || 0) >= 0.35 && (Number(mgRl.roadAhead) || 0) >= 0.15 && (Number(mgRl.waterAhead) || 0) < 0.20 && Number(hRl[1]) >= 0.45) {
                       break;
                     }
                   }
@@ -4233,6 +4432,12 @@
         // Break out of reflective glass lobby / zero-road wall pins even when 1★ siren flashes spoof minimapDiff & motion!
         if (checkSirenImmuneGlassWallPin(ctx.obs || obs, ctrl.ly, dt)) {
           yield* runSirenImmuneGarageWallPinUturn();
+          continue;
+        }
+        const curObsBevApp = ctx.obs || obs || {};
+        const corrBevApp = readCorridor9(curObsBevApp);
+        if (checkOnFootBevWallPin(curObsBevApp, ctrl.ly, ctrl.lx, corrBevApp, dt)) {
+          yield* runOnFootBevPinBreakout(curObsBevApp, corrBevApp);
           continue;
         }
 

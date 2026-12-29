@@ -520,6 +520,26 @@
       }
       return null;
     }
+    let deadStillWaitRingSec = 0;
+    let sawDoorPromptOcrInWait = false;
+    function hasDoorLockpickPromptOcr(obsD) {
+      if (!obsD || typeof obsD !== "object") return false;
+      const fields = [obsD.v3LiveOCRSample, obsD.ocrText, obsD.hudText];
+      for (let i = 0; i < fields.length; i++) {
+        const val = fields[i];
+        if (!val) continue;
+        const txt = Array.isArray(val) ? val.join(" ") : String(val);
+        if (
+          txt.indexOf("勾門鎖") >= 0 ||
+          txt.indexOf("破窗") >= 0 ||
+          txt.indexOf("複製鑰匙") >= 0 ||
+          txt.indexOf("鑰匙複製器") >= 0
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
     while (elapsed < effectiveWaitCap) {
       if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
       if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
@@ -529,6 +549,7 @@
       if (isLockpickRcDroneVanNow(ctx.obs)) return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, totalAccRy, elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
+      if (!isIgnitionContext && hasDoorLockpickPromptOcr(ctx.obs)) sawDoorPromptOcrInWait = true;
       // v210: Pass dtStep=0 pre-yield so a single 10Hz SUV roof s1="in_vehicle" blip is NEVER double-counted
       // before and after `yield` (still immediately returns if `engineRunning === true`!).
       if (checkUnlockedInVehicle(ctx.obs, 0)) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
@@ -548,6 +569,26 @@
       const veto0 = checkDoorCommercialOrOwnVeto(ctx.obs, dt0);
       if (veto0) return veto0;
       if (checkUnlockedInVehicle(ctx.obs, dt0)) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
+      // v211 Fix 2A (#2027/#2028 E267 EV2 phantom tour-bus / fence lockpick_wait_ring 4.0s -> 1.6s fast-abort):
+      // On live Swift telemetry (`rawFrameDiff` explicitly present!), if Jason stands completely motionless
+      // (`rfd < 2.2 && mot < 2.2`) for >= 1.60s with NO `(R)` ring and NO door prompt OCR, abort early as
+      // `timeout_no_ring` (`deadStillNoRing: true`). Preserves all 11/11 GOLD sells (all real door rings appeared
+      // in 0.00..1.17s or had rfd>=7.1) and all synthetic unit tests (where `rawFrameDiff` is undefined).
+      if (!isIgnitionContext && !r0.present && !sawDoorPromptOcrInWait && ctx.obs && ctx.obs.s1 !== "in_vehicle") {
+        const hasRfdW = ctx.obs.rawFrameDiff !== undefined && ctx.obs.rawFrameDiff !== null && Number.isFinite(Number(ctx.obs.rawFrameDiff));
+        if (hasRfdW) {
+          const rfdW = Number(ctx.obs.rawFrameDiff);
+          const motW = Number(ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion) || 0;
+          if (rfdW < 2.2 && motW < 2.2) {
+            deadStillWaitRingSec += dt0;
+            if ((deadStillWaitRingSec + 1e-6) >= 1.60) {
+              return { ok: false, reason: "timeout_no_ring", deadStillNoRing: true, sawTallBoxyDuringBoard: lpTallHintSec >= 0.60, elapsed };
+            }
+          } else if (rfdW >= 3.5 || motW >= 3.5) {
+            deadStillWaitRingSec = 0;
+          }
+        }
+      }
     }
 
     const allowBlindSweep = o.allowBlindIgnitionSweep !== undefined

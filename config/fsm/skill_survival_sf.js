@@ -632,6 +632,63 @@
     return wA < 0.08 && wL < 0.08 && wR < 0.08 && wF < 0.10;
   }
 
+  // v211 Fix 1 (#2028/#2029 E267 EV1 c10@2824 & c11@415 dry-asphalt 1★ blue-flash radar false swim_to_shore):
+  // Solid royal-blue 1★ police radar washes out Swift `minimapGeo` to `(wA=0, wL=0, wR=0, landConf=0)` (bypassing
+  // `isDryLandMinimapVeto` which requires `landConf >= 0.35`!), while dark awnings/walls fool VisionV31 into 1-4f
+  // `s1="in_water"` blips with `waterFrac === 0.0000` and ZERO swim OCR / CV.
+  // Preserves 100% of genuine water rescues (`GOLD #217` wf>=0.02 & mgWaterSum=2.15, `E266 c12` mgWaterSum=0.45 &
+  // `潛水` OCR, `E227` wf>=0.25 & `潛水` OCR, and synthetic tests omitting `waterFrac`).
+  function isDryPoliceBlueFlashWaterVeto(obs, ctx, opts) {
+    if (!obs || typeof obs !== "object") return false;
+    const oV = opts && typeof opts === "object" ? opts : {};
+    if (detectSwimOcrPrompt(obs)) return false;
+    const hasWf = obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac));
+    if (!hasWf || Number(obs.waterFrac) >= 0.02) return false;
+    const mg = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+    const mgWaterSum = mg
+      ? ((Number(mg.waterAhead) || 0) + (Number(mg.waterLeft) || 0) + (Number(mg.waterRight) || 0))
+      : 0.0;
+    const mgLandConf = mg ? (Number(mg.landConf) || 0) : 0.0;
+    if (mg && mgWaterSum >= 0.15) return false;
+    const diveSc = (oV.divePromptSc !== undefined && oV.divePromptSc !== null && Number.isFinite(Number(oV.divePromptSc)))
+      ? Number(oV.divePromptSc)
+      : (ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0);
+    if (diveSc >= 0.78) return false;
+    const washedOutRadarMinimap = Boolean(mg && mgLandConf < 0.05 && mgWaterSum < 0.05);
+    const sirenVal = (obs.audio && typeof obs.audio === "object" && obs.audio.siren !== undefined && obs.audio.siren !== null && Number.isFinite(Number(obs.audio.siren)))
+      ? Number(obs.audio.siren) : 0.0;
+    const policeWantedOrFlash = Boolean(
+      obs.isWanted === true ||
+      (Number(obs.wantedLevel) || 0) > 0 ||
+      hasActiveState(obs, "is_wanted") ||
+      sirenVal >= 0.20 ||
+      wantedFlashHoldSec > 0 ||
+      wantedBlueMinimapStreak >= 2 ||
+      (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0 ||
+      (Number(globalThis.__ONFOOT_WANTED_FLASH_SEC__) || 0) > 0 ||
+      oV.wantedRecent === true
+    );
+    if (washedOutRadarMinimap || policeWantedOrFlash) return true;
+    if (oV.fromDriving === true) {
+      let maxRDrv = Number(obs.roadFrac) || 0.0;
+      if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
+        let nonDefR = false;
+        for (let ri = 0; ri < 9; ri++) {
+          const rv = Number(obs.corridorRoad9[ri]);
+          if (Number.isFinite(rv) && Math.abs(rv - 0.50) > 1e-6) nonDefR = true;
+        }
+        if (nonDefR) {
+          for (let ri = 0; ri < 9; ri++) {
+            const rv = Number(obs.corridorRoad9[ri]);
+            if (Number.isFinite(rv) && rv > maxRDrv) maxRDrv = rv;
+          }
+        }
+      }
+      if (maxRDrv >= 0.03) return true;
+    }
+    return false;
+  }
+
   function isInWaterNow(obs, ctx, opts) {
     if (!obs || typeof obs !== "object") return false;
     const alreadyInSwim = Boolean(opts && opts.alreadyInSwim);
@@ -695,6 +752,10 @@
     // Pit Stop 52 (#694 Epoch 52 c06 sinking Ferrari with active GPS):
     // Genuine `潛水 R1` CV match (`>= 0.72` while NOT `s1 === "in_vehicle"`) ALWAYS overrides stale GPS on a submerged car!
     const divePromptSc = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
+    if (!alreadyInSwim && isDryPoliceBlueFlashWaterVeto(obs, ctx, { divePromptSc: divePromptSc })) {
+      rawInWaterHoldSec = 0;
+      return false;
+    }
     if (s1 !== "in_vehicle" && divePromptSc >= 0.72) {
       foliageFalseWaterCooldownSec = 0;
       rawInWaterHoldSec = 4.0;
@@ -3072,6 +3133,8 @@
     let swimHoodAnchor = null;
     let noDivePromptSec = 0;
     let everSawDivePrompt = false;
+    let everSawRealWaterEvidence = false;
+    let dryBlueFlashFalseWaterSec = 0;
     let sawInWaterState = false;
     const foliageNoDiveAbortSec = (c.foliageNoDiveAbortSec !== undefined && Number.isFinite(Number(c.foliageNoDiveAbortSec)))
       ? Math.max(1.0, Number(c.foliageNoDiveAbortSec))
@@ -3107,9 +3170,38 @@
       } else if (recentSwimOcrInLoopSec > 0) {
         recentSwimOcrInLoopSec = Math.max(0, recentSwimOcrInLoopSec - dt);
       }
-      const waterFracInLoop = (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)))
-        ? Number(obs.waterFrac)
+      const hasWaterFracInLoop = obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac));
+      const waterFracInLoop = hasWaterFracInLoop ? Number(obs.waterFrac) : 0.0;
+      const mgLoopPre = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+      const mgWaterSumLoop = mgLoopPre
+        ? ((Number(mgLoopPre.waterAhead) || 0) + (Number(mgLoopPre.waterLeft) || 0) + (Number(mgLoopPre.waterRight) || 0))
         : 0.0;
+      if (
+        diveNowSc >= SWIM_DIVE_R1_PROMPT_SIG.matchThreshold ||
+        swimOcrInLoop ||
+        waterFracInLoop >= 0.02 ||
+        mgWaterSumLoop >= 0.15
+      ) {
+        everSawRealWaterEvidence = true;
+      }
+      // v211 Fix 1 (#2028 E267 EV1): Fast-abort inside `swim_to_shore_sf` after >=1.8s of dry-asphalt 1★ blue-flash
+      // radar false water (`wf<0.02`, `mgWaterSum<0.15`, no swim OCR/CV) WITHOUT arming post-swim inland/ladder timers!
+      if (!everSawRealWaterEvidence && isDryPoliceBlueFlashWaterVeto(obs, ctx, { divePromptSc: diveNowSc })) {
+        dryBlueFlashFalseWaterSec += dt;
+        if ((dryBlueFlashFalseWaterSec + 1e-6) >= 1.8) {
+          globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
+          return {
+            ok: true,
+            reason: "dry_blue_flash_false_water_aborted",
+            reachedLand: true,
+            falseWaterAborted: true,
+            climbsAttempted: climbsAttempted,
+            elapsed: elapsed,
+          };
+        }
+      } else {
+        dryBlueFlashFalseWaterSec = 0;
+      }
       if (diveNowSc >= SWIM_DIVE_R1_PROMPT_SIG.matchThreshold || swimOcrInLoop || waterFracInLoop >= 0.22) {
         everSawDivePrompt = true;
         noDivePromptSec = 0;
@@ -3286,7 +3378,7 @@
             globalThis.__SWIM_REV180_PHASEA_SEC__ = 0;
             globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
           }
-          if (!confirmedInVehExitSw) {
+          if (!confirmedInVehExitSw && !(dryBlueFlashFalseWaterSec > 0 && !everSawRealWaterEvidence)) {
             globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
             // v141-pit166 + v208 (#1950 E254/E256 罪惡市河 canal-pier plunge cure):
             // Arm an 8.0s post-swim inland escape retreat + 35s waterfront drop-off guard,
@@ -4061,7 +4153,7 @@
     }
 
     const stillWaterEnd = isInWaterNow(ctx.obs, ctx);
-    if (!stillWaterEnd && ctx.obs && ctx.obs.s1 !== "in_vehicle") {
+    if (!stillWaterEnd && ctx.obs && ctx.obs.s1 !== "in_vehicle" && !(dryBlueFlashFalseWaterSec > 0 && !everSawRealWaterEvidence)) {
       globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
       globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 8.0;
       globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 35.0;
@@ -4103,6 +4195,7 @@
     SWIM_DIVE_R1_PROMPT_SIG: SWIM_DIVE_R1_PROMPT_SIG,
     detectSwimOcrPrompt: detectSwimOcrPrompt,
     isDryLandMinimapVeto: isDryLandMinimapVeto,
+    isDryPoliceBlueFlashWaterVeto: isDryPoliceBlueFlashWaterVeto,
     isInWaterNow: isInWaterNow,
     detectSurvivalInterrupt: detectSurvivalInterrupt,
     pickDeepestEscapeBin: pickDeepestEscapeBin,

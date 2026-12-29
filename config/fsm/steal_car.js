@@ -681,6 +681,42 @@
     // Skipped when preferBreakWindow === true (goes directly to □ 破窗 -> hotwire).
     const skipLockpickForBreakWindow = Boolean(o.preferBreakWindow && toggles.breakWindowFallback);
     let maxMotionAfterHoldTri = 0;
+    // v211 Fix 2B (#2027/#2028 E267 EV2 un-enterable bus/fence dead-still steal fast-abort):
+    // Track explicit live `rawFrameDiff`, `motion`, and genuine door prompt OCR (`勾門鎖`/`破窗`/`複製鑰匙`)
+    // across `steal_hold_tri` + `steal_hold_tri_settle`. Only activates when `rawFrameDiff` is explicitly emitted!
+    let hasTriRfd = false;
+    let maxTriRfd = 0;
+    let maxTriMot = 0;
+    let sawDoorActionOcr = false;
+    function checkDoorActionOcrNow(obsD) {
+      if (!obsD || typeof obsD !== "object") return false;
+      const fields = [obsD.v3LiveOCRSample, obsD.ocrText, obsD.hudText];
+      for (let i = 0; i < fields.length; i++) {
+        const val = fields[i];
+        if (!val) continue;
+        const txt = Array.isArray(val) ? val.join(" ") : String(val);
+        if (
+          txt.indexOf("勾門鎖") >= 0 ||
+          txt.indexOf("破窗") >= 0 ||
+          txt.indexOf("複製鑰匙") >= 0 ||
+          txt.indexOf("鑰匙複製器") >= 0
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+    function sampleTriMotion(obsT) {
+      if (!obsT || typeof obsT !== "object") return;
+      if (checkDoorActionOcrNow(obsT)) sawDoorActionOcr = true;
+      if (obsT.rawFrameDiff !== undefined && obsT.rawFrameDiff !== null && Number.isFinite(Number(obsT.rawFrameDiff))) {
+        hasTriRfd = true;
+        const rT = Number(obsT.rawFrameDiff);
+        if (rT > maxTriRfd) maxTriRfd = rT;
+      }
+      const mT = Number(obsT.motionEma !== undefined && obsT.motionEma !== null ? obsT.motionEma : obsT.motion) || 0;
+      if (mT > maxTriMot) maxTriMot = mT;
+    }
     if (!skipLockpickForBreakWindow && !checkSeatedNow(ctx.obs)) {
       let t = 0;
       while (!checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
@@ -693,9 +729,11 @@
         if (t >= liveTriHoldSec) break;
         const mh = Number(ctx.obs.motion) || 0;
         if (mh > maxDoorApproachMotion) maxDoorApproachMotion = mh;
+        sampleTriMotion(ctx.obs);
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        sampleTriMotion(ctx.obs);
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vHt1 = updateBoardCommercialGuard(ctx.obs, dt);
@@ -708,9 +746,11 @@
         const m = Number(ctx.obs.motion) || 0;
         if (m > maxMotionAfterHoldTri) maxMotionAfterHoldTri = m;
         if (m > maxDoorApproachMotion) maxDoorApproachMotion = m;
+        sampleTriMotion(ctx.obs);
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_settle" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        sampleTriMotion(ctx.obs);
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vHt2 = updateBoardCommercialGuard(ctx.obs, dt);
@@ -1030,6 +1070,51 @@
         hotwire: null,
       };
     }
+    // v211 Fix 2B (#2027/#2028 E267 EV2 un-enterable airport tour bus / fence dead-still steal fast-abort):
+    // If `steal_hold_tri` + `settle` + `lockpick_wait_ring` produced ZERO interaction animation (`maxTriRfd < 2.8 &&
+    // maxTriMot < 2.5`) and `timeout_no_ring` (with no `勾門鎖`/`破窗`/`複製鑰匙` OCR):
+    //   1) Skip redundant 1.9s `steal_hold_tri_retry`, AND
+    //   2) If ultra-dead-still (`maxTriRfd < 1.5 && maxTriMot < 1.5`) with NO live `parkedCarTarget` (`!hasParkedPreBreak`),
+    //      abort immediately BEFORE wasting 10+s in `steal_cancel_lockpick` -> `steal_break_window` -> blind hotwire!
+    const deadStillTriNoRing = Boolean(
+      !skipLockpickForBreakWindow &&
+      lockpickRes &&
+      lockpickRes.reason === "timeout_no_ring" &&
+      hasTriRfd &&
+      maxTriRfd < 2.8 &&
+      maxTriMot < 2.5 &&
+      !sawDoorActionOcr &&
+      !sawKeyClonePrompt &&
+      (lockpickRes.deadStillNoRing === true || maxTriRfd < 1.5)
+    );
+    const egoCarSeatedHintPreBreak = Boolean(
+      ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object" && ctx.obs.traffic.egoCarVisible === true
+    );
+    if (
+      deadStillTriNoRing &&
+      !checkSeatedNow(ctx.obs) &&
+      !egoCarSeatedHintPreBreak &&
+      !hasParkedPreBreak &&
+      maxTriRfd < 1.5 &&
+      maxTriMot < 1.5 &&
+      matchTopdownHotwireSig(ctx) < 0.58 &&
+      ctx.obs &&
+      ctx.obs.s1 !== "in_vehicle"
+    ) {
+      return {
+        ok: false,
+        reason: "steal_dead_still_no_interaction",
+        deadStillNoInteraction: true,
+        airStealVetoed: true,
+        lockpick: lockpickRes,
+        canceledLockpickUI: false,
+        brokeWindow: false,
+        breakWindowBypassed: false,
+        breakWindowHotwireSkippedEmptyAir: true,
+        hotwired: false,
+        hotwire: null,
+      };
+    }
     // v171 (#1389/#1392): Before falling into `□ steal_break_window` on `timeout_no_ring` in live play,
     // retry `△` (`steal_hold_tri_retry` 1.35s + 0.55s settle) ONCE so slightly offset approaches or late-appearing
     // `複製鑰匙` / `(R)` lockpick prompts cleanly open via `△` instead of immediately smashing glass with `□`!
@@ -1037,6 +1122,7 @@
     if (
       !checkSeatedNow(ctx.obs) &&
       !sawKeyClonePrompt &&
+      !deadStillTriNoRing &&
       !skipLockpickForBreakWindow &&
       hasLiveCorridor &&
       closeDoorProximityConfirmed &&
@@ -1138,27 +1224,95 @@
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         brokeWindow = true;
         let sawInVehicleDuringBreak = false;
+        // v211 Fix 2C (#2027/#2028 E267 c03_ep06 / c04_ep08 / c15_ep20 dead-still break-window fast-abort):
+        // Genuine `□` window-smash + climb-in ALWAYS animates with `rfd >= 12.7 && mot >= 17.1` across all 4/4 GOLD
+        // break-window sells (`SELL #1/#3/#8/#11`). If explicit live `rawFrameDiff` & `motion` remain `< 3.0` through
+        // `1.4s` hold + `1.1s` settle with no vehicle entry / no in-cab ring, abort settle early & skip blind hotwire!
+        let hasBwRfd = false;
+        let maxBwRfd = 0;
+        let maxBwMot = 0;
+        let deadStillBreakWindow = false;
+        function sampleBwMotion(obsBw) {
+          if (!obsBw || typeof obsBw !== "object") return;
+          if (obsBw.rawFrameDiff !== undefined && obsBw.rawFrameDiff !== null && Number.isFinite(Number(obsBw.rawFrameDiff))) {
+            hasBwRfd = true;
+            const rB = Number(obsBw.rawFrameDiff);
+            if (rB > maxBwRfd) maxBwRfd = rB;
+          }
+          const mB = Number(obsBw.motionEma !== undefined && obsBw.motionEma !== null ? obsBw.motionEma : obsBw.motion) || 0;
+          if (mB > maxBwMot) maxBwMot = mB;
+        }
         let t = 0;
         while (t < o.breakWindowHoldSec && !checkSeatedNow(ctx.obs)) {
           if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
+          sampleBwMotion(ctx.obs);
           yield { buttons: ["square"], stage: "qte_mash_square", tag: "steal_break_window" };
           const dt = stepDt(ctx.obs);
           t += dt;
+          sampleBwMotion(ctx.obs);
           if (updateSeatedDebounce(ctx.obs, dt)) sawInVehicleDuringBreak = true;
         }
         if (checkSeatedNow(ctx.obs)) sawInVehicleDuringBreak = true;
         t = 0;
         while (t < o.breakWindowSettleSec && !checkSeatedNow(ctx.obs)) {
           if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
+          sampleBwMotion(ctx.obs);
           if (t >= 0.8 && matchTopdownHotwireSig(ctx) >= 0.60) {
+            break;
+          }
+          const ocrBwNow = (ctx.obs && Array.isArray(ctx.obs.v3LiveOCRSample)) ? ctx.obs.v3LiveOCRSample : [];
+          const hasRingOcrBwNow = ocrBwNow.some((s) => String(s || "").indexOf("®") >= 0);
+          if (
+            t >= 1.10 &&
+            hasBwRfd &&
+            !sawInVehicleDuringBreak &&
+            maxBwRfd < 3.0 &&
+            maxBwMot < 3.0 &&
+            !hasRingOcrBwNow &&
+            matchTopdownHotwireSig(ctx) < 0.58
+          ) {
+            deadStillBreakWindow = true;
             break;
           }
           yield { buttons: [], stage: "qte_mash_square", tag: "steal_break_window_settle" };
           const dt = stepDt(ctx.obs);
           t += dt;
+          sampleBwMotion(ctx.obs);
           if (updateSeatedDebounce(ctx.obs, dt)) sawInVehicleDuringBreak = true;
         }
         if (checkSeatedNow(ctx.obs)) sawInVehicleDuringBreak = true;
+        if (
+          deadStillBreakWindow &&
+          !checkSeatedNow(ctx.obs) &&
+          !sawInVehicleDuringBreak &&
+          !(ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object" && ctx.obs.traffic.egoCarVisible === true) &&
+          matchTopdownHotwireSig(ctx) < 0.58
+        ) {
+          const accRyDeadBw = (lockpickRes && !lockpickRes.relevelDone && Number.isFinite(Number(lockpickRes.totalAccRy)))
+            ? Number(lockpickRes.totalAccRy)
+            : 0;
+          if (accRyDeadBw > 0.14 && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat") {
+            const undoSecDeadBw = Math.min(1.20, Math.max(0.20, (accRyDeadBw * 0.90) / 0.48));
+            let rlDeadBw = 0;
+            while (rlDeadBw < undoSecDeadBw && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat") {
+              yield { lx: 0, ly: 0, rx: 0, ry: -0.48, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+              rlDeadBw += stepDt(ctx.obs);
+            }
+          }
+          return {
+            ok: false,
+            reason: "steal_dead_still_no_interaction",
+            deadStillNoInteraction: true,
+            airStealVetoed: true,
+            lockpick: lockpickRes,
+            canceledLockpickUI: canceledLockpickUI,
+            brokeWindow: true,
+            breakWindowBypassed: false,
+            breakWindowHotwireSkippedEmptyAir: true,
+            hotwired: false,
+            hotwire: null,
+          };
+        }
         // Trial #4 + Round 2 + Round 3 + v145-pit172 (#1181 E172 c01 f=584 un-ignited `$9,590` `亞班尼 騎兵 XL`!):
         // Broken-into locked cars NEVER start with a running engine on tick 0 — Swift's noisy `obs.engineRunning`
         // heuristic can falsely read `true` from camera-settle speed/siren audio (`f=584: spd=0.507, flw=0.015..0.022`).

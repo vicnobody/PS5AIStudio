@@ -28932,6 +28932,281 @@ test("Pit Stop 258 (v210 #2003 — 2/2 2x Faster qte_lockpick & Immediate Peak-O
   assert.ok(holdAngleDeg !== null && holdAngleDeg < maxSweepDegBeforeHold - 5, `snapped hold angle (${holdAngleDeg && holdAngleDeg.toFixed(1)}) must step back ~10 deg behind overshoot (${maxSweepDegBeforeHold.toFixed(1)})!`);
 });
 
+test("Pit Stop 259 (v211 #2028/#2029 — 1/3 Dry-Ground 1★ Blue-Flash Radar False swim_to_shore Veto on E267 EV1 c10@2824 & c11@415): (a) opt_a_toggle_shield under 1★ solid royal-blue radar washout (wf=0, mg=(0,0,0,lc=0), s1=in_water, wantedLevel=undefined) emits 0 swim_to_shore* ticks, (b) swim_to_shore_sf fast-aborts dry blue-flash at ~1.8s without arming post-swim timers & c11 dry asphalt (wf=0, rf=0.142) emits 0 seawall_ladder_climb_up ticks, (c) GOLD #217 / E266 c12 / E227 genuine water rescues stay 100% preserved!", () => {
+  // (a) Exact E267 EV1 c10@2824 dry-asphalt Maibatsu Mule under awning with 1★ solid royal-blue minimap washout:
+  const hOpt = createHost({ matcher: () => 0.0 });
+  const SOpt = hOpt.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  hOpt.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let falseSwimOpt = 0;
+  for (let i = 0; i < 40; i++) {
+    const obsEv1 = makeObs({
+      dt: 0.10,
+      s1: (i >= 10 && i <= 25) ? "in_water" : "on_foot",
+      engineRunning: false,
+      waterFrac: 0.0,
+      roadFrac: 0.04,
+      vehFrac: 0.011,
+      minimapGpsConf: 0.0,
+      minimapDiff: 0.76,
+      flowMagMean: 0.004,
+      motion: 0.6,
+      rawFrameDiff: 0.4,
+      corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.0 },
+      v3LiveOCRSample: [],
+      audio: { siren: 0.53 },
+    });
+    delete obsEv1.wantedLevel; // live Swift NEVER emits obs.wantedLevel!
+    const step = hOpt.tick(obsEv1);
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((step.action.r2 || 0) > 0.05 && (step.action.l2 || 0) > 0.05), "0% r2+l2!");
+    if (String(step.action.tag || "").includes("swim_to_shore")) falseSwimOpt++;
+  }
+  assert.equal(falseSwimOpt, 0, `E267 EV1 1★ blue-flash radar washout MUST emit 0 swim_to_shore* ticks, got ${falseSwimOpt}`);
+  assert.equal(SOpt.isDryPoliceBlueFlashWaterVeto(makeObs({
+    s1: "in_water", waterFrac: 0.0, roadFrac: 0.04,
+    minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0 },
+    v3LiveOCRSample: [],
+  }), hOpt.sandbox.__ctx), true);
+
+  // (b1) Direct swim_to_shore_sf entry under dry blue-flash fast-aborts at ~1.8s WITHOUT arming post-swim timers!
+  const hSw = createHost({ matcher: () => 0.0 });
+  hSw.start("swim_to_shore_sf", { maxDurationSec: 12.0 });
+  let swRes = null, swTicks = 0;
+  for (let i = 0; i < 60; i++) {
+    const r = hSw.tick(makeObs({
+      dt: 0.10, s1: "in_water", waterFrac: 0.0, roadFrac: 0.08, vehFrac: 0.01,
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0 },
+      v3LiveOCRSample: [], audio: { siren: 0.45 },
+    }));
+    if (r.done) { swRes = r.result; break; }
+    swTicks++;
+  }
+  assert.ok(swRes && swRes.reason === "dry_blue_flash_false_water_aborted" && swRes.falseWaterAborted === true, `expected dry_blue_flash_false_water_aborted, got ${JSON.stringify(swRes)}`);
+  assert.ok(swTicks <= 22, `must abort within ~1.8s (<=22 ticks), got ${swTicks}`);
+  assert.equal(Number(hSw.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) || 0, 0, "must NOT arm __POST_SWIM_INLAND_SPRINT_SEC__ on false water!");
+  assert.equal(Number(hSw.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) || 0, 0, "must NOT arm __FSM_RECENT_WATER_EXIT_REMAIN_SEC__ on false water!");
+
+  // (b2) Exact E267 c11@415 dry asphalt (wf=0, rf=0.142, mg=(0,0,0,lc=0)) even with stale recentWaterExit emits 0 seawall_ladder_climb_up!
+  const hLad = createHost({ matcher: () => 0.0 });
+  hLad.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 10.0;
+  hLad.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let falseLadder = 0;
+  for (let i = 0; i < 25; i++) {
+    const r = hLad.tick(makeObs({
+      dt: 0.10, s1: "on_foot", waterFrac: 0.0, roadFrac: 0.142, vehFrac: 0.009, qteCls: 0,
+      motion: 0.5, flowMagMean: 0.008, upperHoodLCR: [0.30, 0.30, 0.35],
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up") falseLadder++;
+  }
+  assert.equal(falseLadder, 0, `dry asphalt c11@415 (wf=0, rf=0.142) MUST emit 0 seawall_ladder_climb_up ticks, got ${falseLadder}`);
+
+  // (c) Genuine water rescues MUST stay 100% preserved!
+  const hReal = createHost({ matcher: () => 0.0 });
+  const SReal = hReal.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  // GOLD #217 Little Cuba canal (wf=0.0428, mg=(0.57,0.58,1.0,lc=0.64), ocr=[]):
+  assert.equal(SReal.isDryPoliceBlueFlashWaterVeto(makeObs({
+    s1: "in_water", waterFrac: 0.0428, roadFrac: 0.30,
+    minimapGeo: { landConf: 0.64, waterAhead: 0.57, waterLeft: 0.58, waterRight: 1.0, roadAhead: 0.0 },
+  }), hReal.sandbox.__ctx), false, "GOLD #217 canal MUST NOT be vetoed!");
+  // E266 c12 marina rescue (wf=0.0, mg=(0.36,0,0.09,lc=0.40), ocr=['潛水 RJ']):
+  const obsE266 = makeObs({
+    s1: "on_foot", waterFrac: 0.0, roadFrac: 0.141, minimapGpsConf: 0.0,
+    minimapGeo: { landConf: 0.40, waterAhead: 0.36, waterLeft: 0.0, waterRight: 0.09, roadAhead: 0.0 },
+    v3LiveOCRSample: ["潛水 RJ"],
+  });
+  assert.equal(SReal.isDryPoliceBlueFlashWaterVeto(obsE266, hReal.sandbox.__ctx), false, "E266 c12 marina rescue MUST NOT be vetoed!");
+  assert.equal(SReal.isInWaterNow(obsE266, hReal.sandbox.__ctx), true, "E266 c12 marina rescue MUST trigger isInWaterNow!");
+  // E227 rocky seawall swim (wf=0.26, mg=(1,1,1,lc=0.95), ocr=['潛水 RJ']):
+  assert.equal(SReal.isInWaterNow(makeObs({
+    s1: "on_foot", waterFrac: 0.26, roadFrac: 0.24, minimapGpsConf: 0.0,
+    minimapGeo: { landConf: 0.95, waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0 },
+    v3LiveOCRSample: ["潛水 RJ"],
+  }), hReal.sandbox.__ctx), true, "E227 bay swim MUST trigger isInWaterNow!");
+});
+
+test("Pit Stop 259 (v211 #2027/#2028 — 2/3 Phantom / Dead-Still Lockpick & Break-Window Fast-Abort + Same-Spot Cooldown on E267 EV2 / c03 / c04): (a) EV2 dead-still tour bus (rfd=0.1, mot=0.2, pk=false) aborts in <=4.2s skipping tri_retry & break_window, (b) c03 bus with dead-still break_window (rfd=0.9, mot=0.7) aborts settle at ~1.1s skipping blind hotwire, (c) genuine GOLD SELL #11 break_window (rfd=15.4/12.7) STILL succeeds cleanly, (d) same-spot cooldown suppresses immediate re-dock and clears on walk-away/in_vehicle!", () => {
+  // (a) Exact E267 EV2 dead-still airport tour bus:
+  const hEv2 = createHost({ matcher: () => 0.0 });
+  hEv2.start("steal_car", { skipWake: true, breakWindowOnlyOnRing: false });
+  let ev2Ticks = 0, ev2Res = null, sawRetryA = 0, sawBwA = 0;
+  for (let i = 0; i < 150; i++) {
+    const r = hEv2.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, vehFrac: 0.17, roadFrac: 0.35, qteCls: 1,
+      rawFrameDiff: 0.1, motion: 0.2, motionEma: 0.2, flowMagMean: 0.005, minimapGpsConf: 0.0,
+      corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      corridorRoad9: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) { ev2Res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    ev2Ticks++;
+    if (r.action.tag === "steal_hold_tri_retry") sawRetryA++;
+    if (r.action.tag === "steal_break_window") sawBwA++;
+  }
+  assert.ok(ev2Res && ev2Res.ok === false && ev2Res.reason === "steal_dead_still_no_interaction" && ev2Res.deadStillNoInteraction === true, `expected dead-still fast abort, got ${JSON.stringify(ev2Res)}`);
+  assert.equal(sawRetryA, 0, "dead-still bus MUST skip steal_hold_tri_retry!");
+  assert.equal(sawBwA, 0, "ultra-dead-still zero-parked bus MUST skip steal_break_window!");
+  assert.ok(ev2Ticks <= 42, `EV2 dead-still steal must abort in <=4.2s (<=42 ticks vs 191 ticks in v210!), got ${ev2Ticks}`);
+
+  // (b) E267 c03_ep06: mild tri rfd=2.5 (skips tri_retry, enters break_window), then dead-still bw rfd=0.9, mot=0.7 -> aborts settle at ~1.1s & skips blind hotwire!
+  const hC03 = createHost({ matcher: () => 0.0 });
+  hC03.start("steal_car", { skipWake: true, breakWindowOnlyOnRing: false });
+  let c03Res = null, bwSettleTicks = 0, postBwSweepTicks = 0, sawBwB = false, sawRetryB = 0;
+  for (let i = 0; i < 160; i++) {
+    const inBw = sawBwB;
+    const r = hC03.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, vehFrac: 0.15, roadFrac: 0.35, qteCls: 0,
+      rawFrameDiff: inBw ? 0.9 : 2.1, motion: inBw ? 0.7 : 1.7, motionEma: inBw ? 0.7 : 1.7, flowMagMean: 0.006, minimapGpsConf: 0.0,
+      corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      corridorRoad9: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) { c03Res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "steal_hold_tri_retry") sawRetryB++;
+    if (r.action.tag === "steal_break_window") sawBwB = true;
+    if (r.action.tag === "steal_break_window_settle") bwSettleTicks++;
+    if (sawBwB && r.action.tag === "lockpick_sweep") postBwSweepTicks++;
+  }
+  assert.ok(c03Res && c03Res.deadStillNoInteraction === true && c03Res.brokeWindow === true, `expected dead-still break-window fast abort, got ${JSON.stringify(c03Res)}`);
+  assert.equal(sawRetryB, 0, "dead-still tri (rfd=2.1, mot=1.7) MUST skip steal_hold_tri_retry!");
+  assert.ok(bwSettleTicks <= 14, `dead-still break_window_settle must cut short at ~1.1s (<=14 ticks vs 34 ticks!), got ${bwSettleTicks}`);
+  assert.equal(postBwSweepTicks, 0, "dead-still break_window MUST skip blind post-break lockpick_sweep!");
+
+  // (c) Genuine GOLD SELL #11 break_window (tri rfd=15.4, bw rfd=12.7, seats at settle t=2.0s) MUST STILL succeed!
+  const hReal = createHost({ matcher: () => 0.0 });
+  hReal.start("steal_car", { skipWake: true, breakWindowOnlyOnRing: false });
+  let realBwSettle = 0, realRes = null;
+  for (let i = 0; i < 200; i++) {
+    const seatedNow = realBwSettle >= 20;
+    const r = hReal.tick(makeObs({
+      dt: 0.10, s1: seatedNow ? "in_vehicle" : "on_foot", engineRunning: seatedNow, vehFrac: 0.35, roadFrac: 0.40, qteCls: 1,
+      rawFrameDiff: 14.0, motion: 22.0, motionEma: 22.0, flowMagMean: 0.014, minimapGpsConf: 0.0,
+      corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.3, 0.4, 0.5, 0.5, 0.5],
+      corridorRoad9: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3],
+      traffic: { egoCarVisible: seatedNow, egoCarCoverage: seatedNow ? 0.6 : 0.0, parkedCarTarget: { present: true, area: 0.10 } },
+    }));
+    if (r.done) { realRes = r.result; break; }
+    if (r.action.tag === "steal_break_window_settle") realBwSettle++;
+  }
+  assert.ok(realRes && realRes.ok === true && realRes.reason === "car_stolen" && realRes.brokeWindow === true, `genuine SELL #11 steal MUST succeed cleanly, got ${JSON.stringify(realRes)}`);
+
+  // (d) Same-spot cooldown suppresses immediate re-dock on stale low-vehFrac phantom and clears cleanly on walk-away / loading!
+  const hCd = createHost({ matcher: () => 0.0 });
+  hCd.sandbox.globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 6.0;
+  hCd.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let dockedEarly = false;
+  for (let i = 0; i < 15; i++) {
+    const r = hCd.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.11, qteCls: 1, motion: 1.0, flowMagMean: 0.005, minimapDiff: 0.5,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4],
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done && r.result && r.result.ok) { dockedEarly = true; break; }
+  }
+  assert.equal(dockedEarly, false, "same-spot cooldown MUST block immediate re-dock onto phantom low-vf spot!");
+  // Walk away cleanly (mm>=5.0 && flow>=0.015 for >=1.0s) -> cooldown clears to 0!
+  for (let i = 0; i < 12; i++) {
+    const r = hCd.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.0, qteCls: 0, motion: 4.0, flowMagMean: 0.020, minimapDiff: 6.5,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4],
+    }));
+    if (r.done) break;
+  }
+  assert.equal(Number(hCd.sandbox.globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) || 0, 0, "walking away cleanly MUST clear __SAME_SPOT_STEAL_COOLDOWN_SEC__!");
+});
+
+test("Pit Stop 259 (v211 #2027/#2028 — 3/3 On-Foot BEV + Zero-Progress Wall/Ramp/Tree Pin Breakout in lock_acquire_target & lock_approach_flank): (a) EV2 airport escalator ramp pin (Path B: fs=0.85, bfc=0.50, wp=true, mm=7.0) fires pos:onfoot_bev_pin_escape at ~2.2s turning toward open BEV flank (0 K6, 0 r2+l2), (b) c07 staked tree / c14 barrel pin (Path A: uC=0.62 open depth, fl=0.003, mm=0.8, wp=true) fires pos:onfoot_bev_pin_escape at ~2.2s, (c) GOLD SELL #11 healthy parked-car approach emits 0 false escapes & docks cleanly, (d) waterfront cliff & loading/menu resets work cleanly!", () => {
+  // (a) Exact E267 EV2 escalator ramp pin f=1363..1472 (Path B — high mm=7.0, high mot=7.8, uC=0.40, BEV fs=0.85, bfc=0.50, rightClearM=4.5 > leftClearM=1.0):
+  const hEsc = createHost({ matcher: () => 0.0 });
+  hEsc.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let escTickA = -1, escTicksA = 0, turnedRightA = 0;
+  for (let i = 0; i < 65; i++) {
+    const r = hEsc.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.01, roadFrac: 0.25, qteCls: 0,
+      motion: 7.8, rawFrameDiff: 6.5, flowMagMean: 0.011, minimapDiff: 7.0,
+      upperHoodLCR: [0.35, 0.40, 0.50],
+      corridorDepth9: [0.35, 0.38, 0.40, 0.40, 0.42, 0.48, 0.55, 0.65, 0.70],
+      corridorRoad9: [0.10, 0.15, 0.20, 0.25, 0.25, 0.30, 0.40, 0.45, 0.50],
+      bev25cm: { wallPinZeroMotion: true, bestFwdClearM: 0.50, frontStaticMax: 0.85, cmdArcBlocked: true, leftClearM: 1.0, rightClearM: 4.5 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:onfoot_bev_pin_escape") {
+      if (escTickA < 0) escTickA = i;
+      escTicksA++;
+      if (r.action.rx > 0.10 && r.action.lx > 0.10) turnedRightA++;
+    }
+  }
+  assert.ok(escTickA >= 20 && escTickA <= 28, `EV2 ramp pin must trigger pos:onfoot_bev_pin_escape at ~2.2s (ticks 20..28), got ${escTickA}`);
+  assert.ok(escTicksA >= 10 && turnedRightA >= 5, `must turn toward open right flank (rightClearM=4.5 > leftClearM=1.0), got esc=${escTicksA}, right=${turnedRightA}`);
+
+  // (b) Exact E267 c07 staked tree planter / c14 barrel pin (Path A — open-looking uC=0.62, d4=0.72, rf=0.49, fl=0.003, mm=0.8, wp=true):
+  const hTree = createHost({ matcher: () => 0.0 });
+  hTree.start("lock_and_approach_target", { timeoutSec: 10.0 });
+  let treeEscTick = -1;
+  for (let i = 0; i < 45; i++) {
+    const r = hTree.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.0, roadFrac: 0.49, qteCls: 0,
+      motion: 5.2, rawFrameDiff: 4.0, flowMagMean: 0.003, minimapDiff: 0.8,
+      upperHoodLCR: [0.65, 0.62, 0.65],
+      corridorDepth9: [0.70, 0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.70],
+      corridorRoad9: [0.40, 0.45, 0.50, 0.50, 0.50, 0.50, 0.50, 0.45, 0.40],
+      bev25cm: { wallPinZeroMotion: true, bestFwdClearM: 1.00, frontStaticMax: 0.25, cmdArcBlocked: true, leftClearM: 4.0, rightClearM: 1.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:onfoot_bev_pin_escape") { treeEscTick = i; break; }
+  }
+  assert.ok(treeEscTick >= 20 && treeEscTick <= 28, `c07 tree / c14 barrel zero-progress pin MUST fire pos:onfoot_bev_pin_escape at ~2.2s, got ${treeEscTick}`);
+
+  // (c) GOLD SELL #11 healthy approach to a real parked car (vf=0.16, fl=0.014, mm=9.6, wp=true, bfc=0.50, fs=0.0) -> 0 false escapes & docks cleanly!
+  const hGold = createHost({ matcher: () => 0.0 });
+  hGold.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let goldEsc = 0, goldRes = null;
+  for (let i = 0; i < 35; i++) {
+    const nearDoor = i >= 22;
+    const r = hGold.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: nearDoor ? 0.24 : 0.16, roadFrac: 0.45, qteCls: nearDoor ? 1 : 0,
+      motion: 6.5, rawFrameDiff: 6.0, flowMagMean: 0.014, minimapDiff: 9.6,
+      upperHoodLCR: [0.65, 0.65, 0.65],
+      corridorDepth9: [0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70],
+      corridorRoad9: [0.40, 0.45, 0.50, 0.50, 0.50, 0.50, 0.50, 0.45, 0.40],
+      bev25cm: { wallPinZeroMotion: true, bestFwdClearM: 0.50, frontStaticMax: 0.0, cmdArcBlocked: true },
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0.0, cy: 0.6, area: nearDoor ? 0.12 : 0.06, dist: nearDoor ? 0.2 : 0.4, isMovingFast: false } },
+    }));
+    if (r.done) { goldRes = r.result; break; }
+    if (r.action.tag === "pos:onfoot_bev_pin_escape") goldEsc++;
+  }
+  assert.equal(goldEsc, 0, `GOLD SELL #11 healthy approach MUST emit 0 pos:onfoot_bev_pin_escape ticks, got ${goldEsc}`);
+  assert.ok(goldRes && goldRes.ok === true && goldRes.reason === "target_docked", `GOLD SELL #11 must dock cleanly, got ${JSON.stringify(goldRes)}`);
+
+  // (d) Non-zombie menu/loading reset in opt_a_toggle_shield (bevWallPinFastSec zeroed cleanly) + waterfront cliff safety during breakout!
+  const hRst = createHost({ matcher: () => 0.0 });
+  hRst.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let revBeforeMenu = 0, revImmediatelyAfterMenu = 0;
+  for (let i = 0; i < 12; i++) {
+    const isMenu = i === 4; // 4 ticks = 0.40s (<0.55s) pinned, then 1 tick menu, then 2 ticks (0.20s) pinned -> must NOT carry over 0.40s across menu!
+    const r = hRst.tick(makeObs({
+      dt: 0.10, s1: isMenu ? "menu" : "in_vehicle", engineRunning: !isMenu,
+      minimapDiff: 0.2, flowMagMean: 0.002, motion: 0.2, rawFrameDiff: 0.2,
+      bev25cm: { wallPinZeroMotion: true, l5ContactLocked: true, frontStaticMax: 0.85, bestFwdClearM: 0.50, cmdArcBlocked: true, cmdArcClearM: 0.50 },
+    }));
+    if (r.done) break;
+    if (i < 4 && r.action.tag === "pos:ego_stuck_rev") revBeforeMenu++;
+    if (i > 4 && i <= 7 && r.action.tag === "pos:ego_stuck_rev") revImmediatelyAfterMenu++;
+  }
+  assert.equal(revBeforeMenu, 0, "0.40s pin before menu must not fire yet");
+  assert.equal(revImmediatelyAfterMenu, 0, "menu tick MUST zero bevWallPinFastSec so 0.40s does not leak across menu!");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

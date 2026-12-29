@@ -1085,6 +1085,7 @@
         courtyardBayPullInLeftSec = 0;
         closeBayOffsetPhase1LeftSec = 0;
         closeBayOffsetPhase2LeftSec = 0;
+        bevWallPinFastSec = 0;
       }
       if (obs.s1 === "loading" || obs.s1 === "cutscene") {
         globalThis.__FSM_HUD_DIST_STATE__ = null;
@@ -1099,6 +1100,7 @@
         courtyardBayPullInLeftSec = 0;
         closeBayOffsetPhase1LeftSec = 0;
         closeBayOffsetPhase2LeftSec = 0;
+        bevWallPinFastSec = 0;
         unifiedSlew.initialized = false;
         unifiedSlew.lx = 0.0;
         unifiedSlew.holdSign = 0;
@@ -1568,6 +1570,14 @@
           Boolean(obs.engineRunning)
         );
         const dryLandVetoNow = Boolean(typeof S.isDryLandMinimapVeto === "function" && S.isDryLandMinimapVeto(obs));
+        const dryPoliceBlueFlashVetoNow = Boolean(
+          typeof S.isDryPoliceBlueFlashWaterVeto === "function" &&
+          S.isDryPoliceBlueFlashWaterVeto(obs, ctx, {
+            divePromptSc: divePromptScNow,
+            fromDriving: Boolean(causalVehicleLatched || everInVehicle),
+            wantedRecent: Boolean(wantedActiveThisTick || sinceWantedSec <= 20.0),
+          })
+        );
         // v152-pit179 (#1221/#1222 E179 c06 f=1105..2260 & c08 f=320..406):
         // Explicit `潛水`/`浮上水面`/`上浮`/`游泳` OCR with no live driving GPS (`minimapGpsConf < 0.25`)
         // ALWAYS triggers 0s-debounce `swim_to_shore_sf` handoff EVEN when nighttime dark water / moored boat
@@ -1579,13 +1589,14 @@
         );
         const immediateSwimNoCar = Boolean(
           swimOcrNoGpsNow || (
+            !dryPoliceBlueFlashVetoNow &&
             (!dryLandVetoNow || divePromptScNow >= 0.78) && (
               (divePromptScNow >= 0.66 && obs.s1 !== "in_vehicle" && (Number(obs.minimapGpsConf) || 0) < 0.35) ||
               (obs.s1 === "in_water" && !hasSeatedVehProofWater)
             )
           )
         );
-        const rawInWater = immediateSwimNoCar || (typeof S.isInWaterNow === "function" && S.isInWaterNow(obs, ctx));
+        const rawInWater = immediateSwimNoCar || (!dryPoliceBlueFlashVetoNow && typeof S.isInWaterNow === "function" && S.isInWaterNow(obs, ctx));
         if (rawInWater) {
           waterInterruptSec += dt;
         } else {

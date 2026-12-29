@@ -2490,6 +2490,10 @@
     if (S && typeof S.isDryLandMinimapVeto === "function" && S.isDryLandMinimapVeto(obs) && diveSc < 0.78) {
       return false;
     }
+    // v211 Fix 1 (#2028 E267 EV1): Dry-asphalt 1★ blue-flash radar washout veto (`wf<0.02, mg=(0,0,0,lc=0)`).
+    if (S && typeof S.isDryPoliceBlueFlashWaterVeto === "function" && S.isDryPoliceBlueFlashWaterVeto(obs, ctx, { divePromptSc: diveSc })) {
+      return false;
+    }
     if (diveSc >= 0.66) {
       return true;
     }
@@ -5135,6 +5139,10 @@
             const lConfStV = mgStV ? (Number(mgStV.landConf) || 0) : 0;
             const S_stV = globalThis.__FSM_SURVIVAL_SF__;
             const swimOcrStV = Boolean(S_stV && typeof S_stV.detectSwimOcrPrompt === "function" && S_stV.detectSwimOcrPrompt(obsStV));
+            const hasWfStV = obsStV.waterFrac !== undefined && obsStV.waterFrac !== null && Number.isFinite(Number(obsStV.waterFrac));
+            const dryAsphaltWashedOutStV = Boolean(
+              hasWfStV && Number(obsStV.waterFrac) < 0.02 && (Number(obsStV.roadFrac) || 0) >= 0.08
+            );
             const ladderVetoStealNow = Boolean(
               !useAssumeAtDoor &&
               !swimOcrStV &&
@@ -5143,7 +5151,7 @@
               (Number(obsStV.vehFrac) || 0) < 0.04 &&
               (Number(obsStV.qteCls) || 0) === 0 && (
                 (mgStV && lConfStV >= 0.30 && (Number(mgStV.waterAhead) || 0) <= 0.15 && Math.max(Number(mgStV.waterLeft) || 0, Number(mgStV.waterRight) || 0) >= 0.45 && (Number(hoodStV[1]) < 0.45 || minUStV < 0.35 || motStV < 1.2 || (hasFlowStV && flowStV < 0.025))) ||
-                (lConfStV < 0.30 && ((Number(obsStV.waterFrac) || 0) >= 0.10 || Number(hoodStV[1]) < 0.45 || minUStV < 0.35) && (motStV < 1.2 || (hasFlowStV && flowStV < 0.025)))
+                (lConfStV < 0.30 && !dryAsphaltWashedOutStV && ((Number(obsStV.waterFrac) || 0) >= 0.10 || Number(hoodStV[1]) < 0.45 || minUStV < 0.35) && (motStV < 1.2 || (hasFlowStV && flowStV < 0.025)))
               )
             );
             if (ladderVetoStealNow) {
@@ -5353,6 +5361,7 @@
                   globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0;
                   globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0;
                   globalThis.__MARINA_PIER_RECENT_SEC__ = 0;
+                  globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
                 }
                 break;
               }
@@ -5444,7 +5453,9 @@
                     onFootNoVehicleSec += j1dt;
                   }
                 }
+                const deadStillStealFail = Boolean(stealRes && stealRes.deadStillNoInteraction === true);
                 const stage53EmptyAirAfterFail = Boolean(
+                  deadStillStealFail ||
                   (stealRes && stealRes.airStealVetoed) || (
                     ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object" &&
                     ctx.obs.s1 !== "in_vehicle" &&
@@ -5467,6 +5478,9 @@
                 if (consecutiveStealFails >= 2 || zeroVehTileAfterFail) {
                   suppressFlankingNext = true;
                   failedWalkawayCount++;
+                  // v211 Fix 2D (#2027/#2028): Arm bounded same-spot steal cooldown so Jason walks away to a NEW car
+                  // instead of re-docking on the exact same un-enterable tour bus / fence-blocked vehicle!
+                  globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = deadStillStealFail ? 6.0 : 5.0;
                   const walkSign = (consecutiveStealFails % 2 === 0) ? 1.0 : -1.0;
                   let bo = 0;
                   while (bo < 1.8 && ctx.obs.s1 === "on_foot") {
