@@ -30501,6 +30501,59 @@ test("Pit Stop 267 (FSM v218 #2096/#2097 — Gentle Controlled Reverse + Rear-Im
   assert.ok(!pWater.action.buttons.includes("r3"), "s1=in_water MUST cancel R3 peek immediately (non-zombie)!");
   const pResume = hPeekReset.tick(makeObs({ dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, motion: 4.0, upperHoodLCR: [0.80, 0.80, 0.80] }));
   assert.ok(!pResume.action.buttons.includes("r3") && pResume.action.tag !== "pos:rear_look_r3_peek", "resumed driving MUST NOT leak stale R3 peek!");
+
+  // (c5) Red-Team P1 Regression Guard (#2103): `enableDrivingMicroParallax: true` (ALWAYS ON in `active_spatial_explore`!)
+  //      MUST NEVER hijack `pos:rear_look_r3_peek`, `pos:rear_look_r3_settle`, or `pos:rev_rear_impact_cut`!
+  const hPeekPar = createHost({ matcher: () => 0.0 });
+  hPeekPar.sandbox.__FSM_OVERRIDES__ = JSON.parse(JSON.stringify(liveOv));
+  hPeekPar.start("opt_a_toggle_shield", {
+    durationSec: 8.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    enableDrivingMicroParallax: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let r3ActualTicks = 0, r3SettleParTicks = 0, parallaxHijackTicks = 0, revCutParTicks = 0, revParStartedAt = -1;
+  for (let i = 0; i < 20; i++) {
+    const inRevPar = revParStartedAt >= 0;
+    const revParAge = inRevPar ? (i - revParStartedAt) : 0;
+    const r = hPeekPar.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.02, motion: 0.2, minimapDiff: 0.1, flowMagMean: 0.002,
+      upperHoodLCR: [0.35, 0.12, 0.40],
+      corridorDepth9: [0.35, 0.35, 0.35, 0.25, 0.12, 0.25, 0.40, 0.40, 0.40],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.7, 0.7, 0.7, 0.6, 0.5, 0.4],
+      bev: (i >= 2 && i <= 4)
+        ? { bestFwdClearM: 5.5, cmdArcClearM: 5.5, frontStaticMax: 0.10, leftClearM: 6.0, rightClearM: 1.0 }
+        : { bestFwdClearM: 0.8, cmdArcClearM: 0.8, frontStaticMax: 0.60, bestArcSteer: 0.0 },
+      audio: {
+        active: true,
+        crashImpact: (inRevPar && revParAge === 4) ? 0.52 : 0.0,
+        crashImpactPeak1s: (inRevPar && revParAge >= 4) ? 0.52 : 0.0,
+        scrape: 0.0,
+        scrapePeak1s: 0.0,
+      },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:rear_look_r3_peek") {
+      r3ActualTicks++;
+      assert.deepEqual(Array.from(r.action.buttons), ["r3"]);
+    } else if (r.action.tag === "pos:rear_look_r3_settle") {
+      r3SettleParTicks++;
+    } else if (r.action.tag === "pos:driving_parallax_scan") {
+      parallaxHijackTicks++;
+    } else if (r.action.tag === "pos:ego_stuck_rev") {
+      if (revParStartedAt < 0) revParStartedAt = i;
+    } else if (r.action.tag === "pos:rev_rear_impact_cut") {
+      revCutParTicks++;
+      assert.equal(r.action.l2, 0);
+      break;
+    }
+  }
+  assert.ok(r3ActualTicks >= 4, `enableDrivingMicroParallax:true MUST NOT hijack pos:rear_look_r3_peek (got r3=${r3ActualTicks}, parallax=${parallaxHijackTicks})`);
+  assert.ok(r3SettleParTicks >= 1, `enableDrivingMicroParallax:true MUST NOT hijack pos:rear_look_r3_settle (got settle=${r3SettleParTicks})`);
+  assert.equal(parallaxHijackTicks, 0, `expected 0 pos:driving_parallax_scan hijack ticks during R3 peek/settle/rear-cut, got ${parallaxHijackTicks}`);
+  assert.equal(revCutParTicks, 1, `expected pos:rev_rear_impact_cut to fire cleanly without parallax hijack, got ${revCutParTicks}`);
 });
 
 let passed = 0;

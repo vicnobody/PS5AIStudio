@@ -7543,7 +7543,7 @@
           recentHotwireGraceSec = 10.0;
           continue;
         }
-      } else if (!(act.r2 >= 0.25 || act.l2 >= 0.22) && act.tag !== "pos:rear_look_r3_peek" && act.tag !== "pos:rear_look_r3_settle") {
+      } else if (!(act.r2 >= 0.25 || act.l2 >= 0.22) && activeTag !== "pos:rear_look_r3_peek" && activeTag !== "pos:rear_look_r3_settle") {
         blindHotwireDeadSec = 0;
       }
 
@@ -8931,7 +8931,12 @@
         Number(act.r2) < 0.05 &&
         Number(act.l2) < 0.05 &&
         bevWallPinFastSec <= 0 &&
-        bevPreImpactSec <= 0
+        bevPreImpactSec <= 0 &&
+        !rearPeekActive &&
+        !rearPeekFinishedThisTick &&
+        activeTag !== "pos:rear_look_r3_peek" &&
+        activeTag !== "pos:rear_look_r3_settle" &&
+        activeTag !== "pos:rev_rear_impact_cut"
       );
       if (!drivingSlowOrStoppedNow) {
         drivingParallaxLeftSec = 0;
@@ -8996,6 +9001,8 @@
           curTagSlew.indexOf("highspeed_steer") >= 0 ||
           curTagSlew.indexOf("quay_water_cliff_brake_rev") >= 0 ||
           curTagSlew.indexOf("anti_carjack_rev") >= 0 ||
+          curTagSlew.indexOf("rear_look_r3_") >= 0 ||
+          curTagSlew.indexOf("rev_rear_impact_cut") >= 0 ||
           (curTagSlew.indexOf("upper_hood_brake") >= 0 && Math.abs(uR - uL) >= 0.45) ||
           (curTagSlew.indexOf("crash_cut_brake") >= 0 && Math.abs(uR - uL) >= 0.35) ||
           (forceCorridorSF && curTagSlew.indexOf("corridor_sf_drive") >= 0 && !prevWasCorridorSlew)
