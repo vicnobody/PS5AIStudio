@@ -404,9 +404,10 @@
       state.parallaxHazardDwellSec = Math.max(0.0, state.parallaxHazardDwellSec - dt * 3.0);
       if (state.parallaxHazardDwellSec <= 0.0) state.emaParallaxFrontMinM = 32.0;
     }
+    const parNeedSecS0 = pMinM < 3.0 ? 0.08 : 0.12;
     const parallaxConfirmed = Boolean(
       rawParallaxHazard &&
-      ((state.parallaxHazardDwellSec + 1e-6) >= 0.12 || (pCells >= 18 && pMinM < 5.5))
+      (state.parallaxHazardDwellSec + 1e-6) >= parNeedSecS0
     );
     const effCmdClearM = parallaxConfirmed ? Math.min(cmdClearM, state.emaParallaxFrontMinM) : cmdClearM;
 
@@ -704,8 +705,11 @@
     const dynCells = hasDyn ? Number(bev.dynCells) : 0;
     const hasFar = bev.farCells !== undefined && bev.farCells !== null && Number.isFinite(Number(bev.farCells));
     const farCells = hasFar ? Number(bev.farCells) : 0;
+    const hasWaterC = bev.waterCells !== undefined && bev.waterCells !== null && Number.isFinite(Number(bev.waterCells));
+    const waterCells = hasWaterC ? Number(bev.waterCells) : 0;
 
-    // Parallax hazard integration: fast high-density confirmation (`pCells >= 18 && pMinM < 6.5m`) or `>= 0.12s` dwell
+    // Parallax hazard integration: require genuine temporal persistence (`>=0.08s` for `<3.0m`, `>=0.10s` for `3..12m`)
+    // NEVER bypass dwell via whole-grid `parallaxCells >= 18` (city streets routinely have 30..150 sidewalk parallax cells)!
     const pCells = (bev.parallaxCells !== undefined && bev.parallaxCells !== null && Number.isFinite(Number(bev.parallaxCells)))
       ? Number(bev.parallaxCells) : 0;
     const hasPMin = bev.parallaxFrontMinM !== undefined && bev.parallaxFrontMinM !== null && Number.isFinite(Number(bev.parallaxFrontMinM));
@@ -720,12 +724,24 @@
       state.parallaxDwellSec = Math.max(0.0, state.parallaxDwellSec - dt * 3.0);
       if (state.parallaxDwellSec <= 0.0) state.emaParFrontMinM = 32.0;
     }
+    const parNeedSec = pMinM < 3.0 ? 0.08 : 0.10;
     const sustainedPar = Boolean(
-      rawPar && ((state.parallaxDwellSec + 1e-6) >= 0.12 || (pCells >= 18 && pMinM < 6.5))
+      rawPar && (state.parallaxDwellSec + 1e-6) >= parNeedSec
     );
 
-    // Zero-grid glitch guard: ignore empty-frame `cC<=0.01 && bfc<=0.01 && fs<0.20`
-    const isZeroGridGlitch = Boolean(rawCmdClearM <= 0.01 && bestFwdClearM <= 0.01 && fsMax < 0.20 && !sustainedPar);
+    // Zero-grid glitch guard: STRICTLY empty grid (`staticCells<4 && dynCells<2 && waterCells<2 && fs<0.20 && !l5 && !wp`)
+    // NEVER disable CBF when pressed 0.00m against a real 365..926-cell wall/vehicle whose frontStaticMax cone reads 0!
+    const isZeroGridGlitch = Boolean(
+      rawCmdClearM <= 0.01 &&
+      bestFwdClearM <= 0.01 &&
+      staticCells < 4 &&
+      dynCells < 2 &&
+      waterCells < 2 &&
+      fsMax < 0.20 &&
+      !sustainedPar &&
+      bev.l5ContactLocked !== true &&
+      bev.wallPinZeroMotion !== true
+    );
     const hasAnyOccFields = hasSt || hasDyn || hasFar || hasFs;
     const hasRealObstacle = Boolean(
       !hasAnyOccFields ||
@@ -9510,10 +9526,15 @@
         const tagPreCbf = String(activeTag || "");
         const rawBevPreCbf = readObsBev(obs);
         const payNSprayBayExemptCbf = Boolean(
-          obs.route && typeof obs.route === "object" &&
-          obs.route.destInMinimap === true &&
-          Number.isFinite(Number(obs.route.destDistNorm)) &&
-          Number(obs.route.destDistNorm) <= 0.45
+          sinceCloseBaySec <= 25.0 ||
+          (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.025) ||
+          (
+            obs.route && typeof obs.route === "object" &&
+            obs.route.destInMinimap === true &&
+            !personalCarSpoofingDestNow &&
+            Number.isFinite(Number(obs.route.destDistNorm)) &&
+            Number(obs.route.destDistNorm) <= 0.45
+          )
         );
         const isSafeArcEscCbf = Boolean(
           tagPreCbf.indexOf("bev_arc_escape_steer") >= 0 &&

@@ -31031,6 +31031,7 @@ test("Pit Stop 270 (FSM v221 #2144 — True BEV-First Hard Safety Envelope CBF +
     },
     {
       name: "t=66.67 pos:highspeed_steer + parallax (cC=11.5, pMin=5.62, bfc=24, bS=0.0)",
+      ticks: 3, // >=0.10s temporal persistence required (no 1-frame whole-grid pCells bypass!)
       obs: {
         egoSpeed: 0.44, motion: 17.2, minimapDiff: 11.2, flowMagMean: 0.0136,
         mlAct: { lx: -0.85, r2: 0.96, l2: 0.0, buttons: [] },
@@ -31095,12 +31096,16 @@ test("Pit Stop 270 (FSM v221 #2144 — True BEV-First Hard Safety Envelope CBF +
   for (const sg of smokingGuns) {
     const hSg = createHost({ matcher: () => 0.0 });
     hSg.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
-    const r = hSg.tick(makeObs(Object.assign({
-      dt: 0.05, s1: "in_vehicle", engineRunning: true, actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.80, 0.80, 0.80],
-    }, sg.obs)));
-    assert.equal(r.flags.lastMaskedInputs.length, 0, `${sg.name}: 0 K6 masks`);
-    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), `${sg.name}: strict 0% r2+l2`);
-    for (const k of ["lx", "ly", "rx", "ry", "r2", "l2"]) assert.ok(Number.isFinite(Number(r.action[k] || 0)), `${sg.name}: 0 NaN`);
+    const nTicks = sg.ticks || 1;
+    let r = null;
+    for (let k = 0; k < nTicks; k++) {
+      r = hSg.tick(makeObs(Object.assign({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.80, 0.80, 0.80],
+      }, sg.obs)));
+      assert.equal(r.flags.lastMaskedInputs.length, 0, `${sg.name}: 0 K6 masks`);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), `${sg.name}: strict 0% r2+l2`);
+      for (const f of ["lx", "ly", "rx", "ry", "r2", "l2"]) assert.ok(Number.isFinite(Number(r.action[f] || 0)), `${sg.name}: 0 NaN`);
+    }
     sg.check(r.action);
   }
 
@@ -31185,11 +31190,54 @@ test("Pit Stop 270 (FSM v221 #2144 — True BEV-First Hard Safety Envelope CBF +
   assert.equal(cbfOpen.l2, 0.0);
 
   const cbfZeroGlitch = H.computeFinalBevSafetyCBF({
-    bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, frontStaticMax: 0.0, staticCells: 18 },
+    bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, frontStaticMax: 0.0, staticCells: 0, dynCells: 0, waterCells: 0 },
     state: {}, dt: 0.05, egoSpeed: 0.45, actLx: 0.0, actR2: 0.85, actL2: 0.0,
   });
-  assert.equal(cbfZeroGlitch.applied, false, "zero-grid glitch (cC=0, bfc=0, fs=0) MUST be a CBF no-op!");
+  assert.equal(cbfZeroGlitch.applied, false, "true empty zero-grid glitch (cC=0, bfc=0, st=0, dyn=0, fs=0) MUST be a CBF no-op!");
   assert.equal(cbfZeroGlitch.r2, 0.85);
+
+  // Red-Team P1 #1 (#2146): Pressed 0.00m against a real 400..926-cell wall/car with fs=0 MUST NOT be dismissed as zero-grid glitch -> Band A r2===0!
+  const cbfZeroClearWall = H.computeFinalBevSafetyCBF({
+    bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, frontStaticMax: 0.0, staticCells: 400, dynCells: 0, waterCells: 0 },
+    state: {}, dt: 0.05, egoSpeed: 0.18, actLx: -0.35, actR2: 0.59, actL2: 0.0,
+  });
+  assert.equal(cbfZeroClearWall.applied, true, "0.00m against 400-cell wall MUST activate Band A CBF!");
+  assert.equal(cbfZeroClearWall.r2, 0.0, "0.00m against 400-cell wall MUST enforce r2===0!");
+  assert.equal(cbfZeroClearWall.r2Cap, 0.0);
+
+  // Red-Team P1 #2 (#2146): Personal-car GPS spoof (`personalCarVisible:true, destInMinimap:true, destDistNorm:0.30, gps=0.45, no HUD`) MUST NOT exempt CBF!
+  const hSpoofCbf = createHost({ matcher: () => 0.0 });
+  hSpoofCbf.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  for (let i = 0; i < 6; i++) {
+    const r = hSpoofCbf.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, motion: 8.0, minimapDiff: 8.0, flowMagMean: 0.020,
+      minimapGpsConf: 0.45, actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.80, 0.80, 0.80],
+      route: { active: true, destInMinimap: true, destDistNorm: 0.30, destBearing: 0.0, personalCarVisible: true, personalCarDistNorm: 0.30, personalCarBearing: 0.02 },
+      v3LiveOCRSample: [],
+      mlAct: { lx: 0.0, r2: 0.95, l2: 0.0, buttons: [] },
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, cmdArcBlocked: true, cmdArcClearM: 1.0, bestFwdClearM: 2.0, frontStaticMax: 0.60, staticCells: 400 },
+    }));
+    assert.equal(r.action.r2, 0.0, `personal-car spoof tick ${i} MUST NOT disable CBF (r2===0 into 1.0m wall), got r2=${r.action.r2}`);
+  }
+
+  // Red-Team P1 #3 (#2146): Single-frame city-street parallax speckle (`pCells=60` whole-grid, `pMinM=1.4m` for 1 tick) MUST emit 0 CBF brake & 0 Stage-0 brake!
+  const hCitySpeckle = createHost({ matcher: () => 0.0 });
+  hCitySpeckle.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  for (let i = 0; i < 8; i++) {
+    const isSpeckle = (i === 3);
+    const r = hCitySpeckle.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.40, motion: 8.0, minimapDiff: 8.0, flowMagMean: 0.022,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: 0.0, r2: 0.70, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32, dwaHorizonM: 28,
+        cmdArcBlocked: false, cmdArcClearM: 28.0, bestFwdClearM: 28.0, bestArcSteer: 0.0,
+        staticCells: 180, parallaxCells: 60, parallaxFrontMinM: isSpeckle ? 1.4 : 99.0,
+      },
+    }));
+    assert.equal(r.action.l2, 0.0, `1-frame city-street speckle (pCells=60, pMinM=1.4m) tick ${i} MUST emit l2===0, got l2=${r.action.l2}`);
+    assert.equal(r.action.r2, 0.70, `1-frame city-street speckle tick ${i} MUST NOT cut r2, got r2=${r.action.r2}`);
+  }
 
   const hBayCbf = createHost({ matcher: () => 0.0 });
   hBayCbf.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
