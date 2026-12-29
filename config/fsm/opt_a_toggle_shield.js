@@ -366,7 +366,8 @@
       : [8.25, 9.25, 12.25, 13.50, 12.25, 9.25, 8.25];
     const DWA_ARC_STEER7 = [-1.0, -0.654, -0.327, 0.0, 0.327, 0.654, 1.0];
 
-    const rawCmdClearM = clamp(Number(bev.cmdArcClearM), 0.0, bevRangeM);
+    const hasCmdClearS0 = bev.cmdArcClearM !== undefined && bev.cmdArcClearM !== null && Number.isFinite(Number(bev.cmdArcClearM));
+    const rawCmdClearM = hasCmdClearS0 ? clamp(Number(bev.cmdArcClearM), 0.0, bevRangeM) : bevRangeM;
     const cmdArcIdx = (
       bev.cmdArcIdx !== undefined &&
       bev.cmdArcIdx !== null &&
@@ -1008,6 +1009,7 @@
     let physicalZeroDispPinSec = 0;
     let bevWallPinFastSec = 0;
     let bevPreImpactSec = 0;
+    let bevParallaxCloseDwellSec = 0;
     let bevPreImpactHoldSec = 0;
     let audioCrashWallPinSec = 0;
     let bevStaticBlockedPinSec = 0;
@@ -1575,6 +1577,7 @@
         closeBayOffsetPhase2LeftSec = 0;
         bevWallPinFastSec = 0;
         bevPreImpactSec = 0;
+        bevParallaxCloseDwellSec = 0;
         bevPreImpactHoldSec = 0;
         audioCrashWallPinSec = 0;
         bevStaticBlockedPinSec = 0;
@@ -1604,6 +1607,7 @@
         closeBayOffsetPhase2LeftSec = 0;
         bevWallPinFastSec = 0;
         bevPreImpactSec = 0;
+        bevParallaxCloseDwellSec = 0;
         bevPreImpactHoldSec = 0;
         audioCrashWallPinSec = 0;
         bevStaticBlockedPinSec = 0;
@@ -6210,11 +6214,26 @@
           bevWpNow.parallaxFrontMinM !== null &&
           Number.isFinite(Number(bevWpNow.parallaxFrontMinM))
         ) ? Number(bevWpNow.parallaxFrontMinM) : 99.0;
-        const bevParallaxClose18 = Boolean(
+        const bevParCloseRaw = Boolean(
+          inDrivingContext &&
+          obs.s1 === "in_vehicle" &&
+          !liveDestInH &&
+          !(obs.route && obs.route.destInMinimap === true) &&
+          sinceCloseBaySec > 25.0 &&
           bevParCellsPre >= 12 &&
           bevParFrontMinPre > 0.10 &&
-          bevParFrontMinPre <= 1.80 &&
-          ((Number(bevSmoothState.parallaxHazardDwellSec) || 0.0) + 1e-6) >= 0.12 &&
+          bevParFrontMinPre <= 1.80
+        );
+        if (bevParCloseRaw) {
+          bevParallaxCloseDwellSec += dt;
+        } else if (!inDrivingContext || obs.s1 !== "in_vehicle" || liveDestInH || (obs.route && obs.route.destInMinimap === true) || sinceCloseBaySec <= 25.0) {
+          bevParallaxCloseDwellSec = 0;
+        } else {
+          bevParallaxCloseDwellSec = Math.max(0, bevParallaxCloseDwellSec - dt * 3.0);
+        }
+        const bevParallaxClose18 = Boolean(
+          bevParCloseRaw &&
+          (bevParallaxCloseDwellSec + 1e-6) >= 0.12 &&
           (bevFsMaxNow >= 0.20 || bevBestFwdClearM <= 3.0 || uC < 0.70 || (egoInfo.hasEgoField && egoInfo.egoSpeed < 0.14))
         );
         const bevPreImpactBase = Boolean(
@@ -6705,6 +6724,7 @@
         physicalZeroDispPinSec = 0;
         bevWallPinFastSec = 0;
         bevPreImpactSec = 0;
+        bevParallaxCloseDwellSec = 0;
         bevPreImpactHoldSec = 0;
         audioCrashWallPinSec = 0;
         bevStaticBlockedPinSec = 0;
@@ -9043,6 +9063,14 @@
         act.rx = 0;
         act.ry = 0;
         act.ly = 0;
+        // v219b (#2117 P1 #2): ALWAYS count down `fwdBrakeCooldownSec` and decay `fwdBrakePulseSec` in driving
+        // (even on `neural_passthrough` when `activeTag === null`) so cooldown NEVER freezes at 1.20s!
+        if (fwdBrakeCooldownSec > 0) {
+          fwdBrakeCooldownSec = Math.max(0, fwdBrakeCooldownSec - dt);
+        }
+        if (!activeTag && Number(act.l2) <= 0.05) {
+          fwdBrakePulseSec = Math.max(0, fwdBrakePulseSec - dt * 2.0);
+        }
         if (activeTag) {
           // Pit Stop 107 (#926) + Pit Stop 114 (#961 v110-pit114): Keep steering dynamics state continuous across
           // `corridor_sf_drive`, `final_garage_homing`, `proactive_depth_avoid`, and `gps_uturn_turn` — reset ONLY on reverses/other modes!
@@ -9084,9 +9112,6 @@
             activeTag.indexOf("cutscene_wake_pulse") >= 0 ||
             activeTag.indexOf("crash_cut_brake") >= 0
           );
-          if (fwdBrakeCooldownSec > 0) {
-            fwdBrakeCooldownSec = Math.max(0, fwdBrakeCooldownSec - dt);
-          }
           if (!isIntentionalReverseTag && Number(act.l2) > 0.05) {
             if (fwdBrakeCooldownSec > 0) {
               act.l2 = 0.0;
@@ -9234,10 +9259,19 @@
         !emergencyShieldActive &&
         egoUnstuckLeftSec <= 0 &&
         unstuckLeftSec <= 0 &&
+        unstuckPulloutLeftSec <= 0 &&
+        guardrailEscapeLeftSec <= 0 &&
+        gpsUturnLeftSec <= 0 &&
+        gpsUturnRevLeftSec <= 0 &&
+        courtyardBayRealignLeftSec <= 0 &&
+        courtyardBayPullInLeftSec <= 0 &&
+        closeBayOffsetPhase1LeftSec <= 0 &&
+        closeBayOffsetPhase2LeftSec <= 0 &&
         bevWallPinFastSec <= 0 &&
         bevPreImpactSec <= 0 &&
         !rearPeekActive &&
         !rearPeekFinishedThisTick &&
+        (!activeTag || activeTag.indexOf("corridor_sf_drive") >= 0 || activeTag.indexOf("cruise_floor") >= 0) &&
         activeTag !== "pos:rear_look_r3_peek" &&
         activeTag !== "pos:rear_look_r3_settle" &&
         activeTag !== "pos:rev_rear_impact_cut"

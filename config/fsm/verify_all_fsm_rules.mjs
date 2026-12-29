@@ -30782,6 +30782,107 @@ test("Pit Stop 268 (FSM v219 #2114 — Wide-Range 32m×±12m Early-Horizon Smoot
   }
   assert.ok(sawCreepPar >= 4, `creeping (<0.10) toward unclear <6m obstacle MUST run ±5° micro-parallax, got ${sawCreepPar}`);
   assert.equal(fastParViolations, 0, "highSpeedVeto MUST immediately abort micro-parallax once egoSpeed>=0.10!");
+
+  // (e1) Red-Team P1 #1 (#2117): Dedicated Stage-1 `bevParallaxCloseDwellSec` works at low speed (`egoSpeed=0.10`)
+  //      AND escalates solidly through `0.30s` `pos:bev_pre_impact_cutoff` -> Stage 2 `pos:ego_stuck_rev` at cruise (`0.35`) with 0 ping-pong!
+  const hParLow = createHost({ matcher: () => 0.0 });
+  hParLow.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let lowParCuts = 0, lowParRevs = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hParLow.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.10, motion: 1.5, minimapDiff: 0.8, flowMagMean: 0.004,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.80, 0.80, 0.80],
+      mlAct: { lx: 0.0, r2: 0.55, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32.0, dwaHorizonM: 28.0,
+        cmdArcClearM: 12.0, cmdArcBlocked: false, bestFwdClearM: 12.0, frontStaticMax: 0.0,
+        parallaxCells: 24, parallaxFrontMinM: 1.1,
+      },
+    }));
+    if (r.action.tag === "pos:bev_pre_impact_cutoff") lowParCuts++;
+    if (r.action.tag === "pos:ego_stuck_rev") { lowParRevs++; break; }
+  }
+  assert.ok(lowParCuts >= 2 && lowParRevs >= 1, `low-speed egoSpeed=0.10 close parallax fence MUST fire cutoff & escalate to rev, got cuts=${lowParCuts} revs=${lowParRevs}`);
+
+  const hParCruise = createHost({ matcher: () => 0.0 });
+  hParCruise.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let sawFirstCut = false, pingPongFullGas = 0, cruiseEscRev = 0;
+  for (let i = 0; i < 22; i++) {
+    const r = hParCruise.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.35, motion: 6.0, minimapDiff: 6.0, flowMagMean: 0.020,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.80, 0.65, 0.80],
+      mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32.0, dwaHorizonM: 28.0,
+        cmdArcClearM: 12.0, cmdArcBlocked: false, bestFwdClearM: 12.0, frontStaticMax: 0.0,
+        parallaxCells: 24, parallaxFrontMinM: 1.1,
+      },
+    }));
+    if (r.action.tag === "pos:bev_pre_impact_cutoff") sawFirstCut = true;
+    else if (r.action.tag === "pos:ego_stuck_rev") { cruiseEscRev++; break; }
+    else if (sawFirstCut && r.action.r2 >= 0.40) pingPongFullGas++;
+  }
+  assert.equal(pingPongFullGas, 0, `cruise close parallax MUST NOT ping-pong back to full gas after cutoff, got ${pingPongFullGas}`);
+  assert.ok(cruiseEscRev >= 1, "cruise close parallax MUST escalate solidly into Stage 2 ego_stuck_rev!");
+
+  // (e2) Red-Team P1 #2 (#2117): `fwdBrakeCooldownSec` MUST count down during open-road `neural_passthrough` (`activeTag===null`)
+  //      so a second chain-link fence 2s later still fires `pos:bev_parallax_pre_brake`!
+  const hCool = createHost({ matcher: () => 0.0 });
+  hCool.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true });
+  let p1Brk = 0, p3Brk = 0;
+  for (let i = 0; i < 85; i++) {
+    const inFence1 = i < 20;      // 1.0s fence #1 -> exhausts 0.65s pulse cap -> arms 1.20s fwdBrakeCooldownSec!
+    const inOpenRoad = i >= 20 && i < 65; // 2.25s open highway `neural_passthrough` (`activeTag===null`)!
+    const inFence2 = i >= 65;     // 1.0s fence #2 -> MUST fire `pos:bev_parallax_pre_brake` again!
+    const r = hCool.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.40, motion: 7.0, minimapDiff: 8.0, flowMagMean: 0.022,
+      actConf: 0.95, oodConf: 0.95, upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32.0, dwaHorizonM: 28.0,
+        cmdArcIdx: 3, cmdArcClearM: 28.0, cmdArcBlocked: false, bestFwdClearM: 28.0, bestArcSteer: 0.0,
+        parallaxCells: inOpenRoad ? 0 : 18,
+        parallaxFrontMinM: inOpenRoad ? 99.0 : 4.8,
+      },
+    }));
+    if (inFence1 && r.action.tag === "pos:bev_parallax_pre_brake") p1Brk++;
+    if (inFence2 && r.action.tag === "pos:bev_parallax_pre_brake") p3Brk++;
+  }
+  assert.ok(p1Brk >= 10, `fence #1 should fire ~0.65s pre-brake, got ${p1Brk}`);
+  assert.ok(p3Brk >= 5, `after 2.25s open-road neural_passthrough cooldown MUST expire & fire fence #2 pre-brake, got ${p3Brk}`);
+
+  // (e3) Red-Team P1 #3 + P2 Nit (#2117): `enableDrivingMicroParallax:true` MUST emit 0 hijacks during `pos:ego_unstuck_pullout`,
+  //      and `computeStage0HorizonAvoidance` with undefined `cmdArcClearM` MUST return finite (0 NaN)!
+  const hPullNoHijack = createHost({ matcher: () => 0.0 });
+  hPullNoHijack.start("opt_a_toggle_shield", {
+    durationSec: 10.0, causalVehicleLatch: true, engineRunning: true, vehicleConfirmedDriven: true,
+    enableDrivingMicroParallax: true, egoUnstuckSec: 0.5,
+  });
+  let sawPullTicks = 0, pullParHijack = 0, enteredRevThenPull = false;
+  for (let i = 0; i < 45; i++) {
+    const r = hPullNoHijack.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.04, motion: 0.4, minimapDiff: 0.1, flowMagMean: 0.002,
+      actConf: 0.95, oodConf: 0.95,
+      upperHoodLCR: enteredRevThenPull ? [0.65, 0.55, 0.65] : [0.35, 0.35, 0.65],
+      mlAct: { lx: 0.0, r2: 0.55, l2: 0.0, buttons: [] },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32.0, dwaHorizonM: 28.0,
+        cmdArcClearM: 4.5, cmdArcBlocked: true, bestFwdClearM: 8.0, frontStaticMax: 0.25,
+      },
+    }));
+    if (r.action.tag === "pos:ego_stuck_rev") enteredRevThenPull = true;
+    else if (r.action.tag === "pos:ego_unstuck_pullout") sawPullTicks++;
+    else if (enteredRevThenPull && r.action.tag === "pos:driving_parallax_scan") pullParHijack++;
+  }
+  assert.ok(sawPullTicks >= 4, `expected ego_unstuck_pullout to execute cleanly, got ${sawPullTicks}`);
+  assert.equal(pullParHijack, 0, `enableDrivingMicroParallax:true MUST emit 0 hijacks during ego_unstuck_pullout, got ${pullParHijack}`);
+
+  const nanCheckOut = H.computeStage0HorizonAvoidance({
+    bev: { bev3dVoxelActive: true, bevSubVersion: "3.5-parallax-32m", bevRangeM: 32.0, dwaHorizonM: 28.0, cmdArcClearM: undefined },
+    egoSpeed: 0.35, actR2: 0.50, actLx: 0.0, fallbackLx: 0.0, dt: 0.05, state: {},
+  });
+  assert.ok(Number.isFinite(nanCheckOut.r2) && Number.isFinite(nanCheckOut.l2) && Number.isFinite(nanCheckOut.lx) && Number.isFinite(nanCheckOut.effCmdClearM), "undefined cmdArcClearM MUST produce 0 NaN!");
 });
 
 let passed = 0;
