@@ -30041,6 +30041,57 @@ test("Pit Stop 263 (v214b Round 2 E273 #2066 — `pos:spatial_conflict_detour_tu
   assert.equal(polRealInv.birdseyeSign, -1.0);
 });
 
+test("Pit Stop 264 (v215 Round 6 #2077 — Street-Cruise `drivingSliceSec` Parameterization in `active_spatial_explore`): (a) `resolveDrivingSliceSec` defaults to `25.0s` (`driving`) & `15.0s` (`mixed`) and clamps custom `cfg.drivingSliceSec` cleanly to `[6, 45]s`, (b) live `mode: \"driving\"` cruises `~25s` before `spot_sync` with `0` high-speed parallax ticks (`highSpeedVeto`), `0` K6, `0` r2+l2, `0` NaN, (c) custom `cfg.drivingSliceSec: 8.0` and `mode: \"mixed\"` default `15.0s` honor exact slice durations!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const SP = h.sandbox.globalThis.__FSM_ACTIVE_SPATIAL_EXPLORE__;
+  assert.equal(SP.resolveDrivingSliceSec("driving", undefined), 25.0);
+  assert.equal(SP.resolveDrivingSliceSec("mixed", undefined), 15.0);
+  assert.equal(SP.resolveDrivingSliceSec("driving", 32.0), 32.0);
+  assert.equal(SP.resolveDrivingSliceSec("driving", 2.0), 6.0);
+  assert.equal(SP.resolveDrivingSliceSec("mixed", 90.0), 45.0);
+
+  // (b) Live `mode: "driving"` default 25s street-cruise slice (vs old hardcoded 10s!) + 0 high-speed parallax ticks!
+  h.start("active_spatial_explore", { mode: "driving", roundIndex: 6, maxSpots: 1, maxDurationSec: 40.0 });
+  let drvTicks25 = 0, highSpeedPar25 = 0, sawSync25 = 0;
+  for (let i = 0; i < 320; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.30,
+      motion: 6.0, minimapDiff: 7.0, flowMagMean: 0.035,
+      corridorDepth9: [0.85, 0.85, 0.90, 0.92, 0.92, 0.92, 0.90, 0.85, 0.85],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      bev: { bestFwdClearM: 12.0, cmdArcBlocked: false, cmdArcClearM: 12.0, frontStaticMax: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    const tg = String(r.action.tag || "");
+    if (r.action.stage === "driving") drvTicks25++;
+    if (tg.includes("parallax")) highSpeedPar25++;
+    if (tg.startsWith("pos:spatial_spot_sync")) sawSync25++;
+  }
+  assert.ok(drvTicks25 >= 230 && drvTicks25 <= 270, `mode:driving default slice MUST run ~25s (230..270 ticks @ 10Hz), got ${drvTicks25}`);
+  assert.equal(highSpeedPar25, 0, "high-speed street cruise (egoSpeed=0.30) MUST emit 0 parallax ticks!");
+  assert.ok(sawSync25 >= 10, `must finish with spot_sync after 25s cruise, got ${sawSync25}`);
+
+  // (c) Custom `cfg.drivingSliceSec: 8.0` honors exact 8s slice duration!
+  const hCust = createHost({ matcher: () => 0.0 });
+  hCust.start("active_spatial_explore", { mode: "driving", roundIndex: 6, maxSpots: 1, maxDurationSec: 30.0, drivingSliceSec: 8.0 });
+  let drvTicks8 = 0;
+  for (let i = 0; i < 150; i++) {
+    const r = hCust.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.28,
+      motion: 5.5, minimapDiff: 6.5, flowMagMean: 0.032,
+      corridorDepth9: [0.85, 0.85, 0.90, 0.92, 0.92, 0.92, 0.90, 0.85, 0.85],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      bev: { bestFwdClearM: 12.0, cmdArcBlocked: false, cmdArcClearM: 12.0, frontStaticMax: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.stage === "driving") drvTicks8++;
+  }
+  assert.ok(drvTicks8 >= 72 && drvTicks8 <= 92, `custom drivingSliceSec=8.0 MUST run ~8s (72..92 ticks @ 10Hz), got ${drvTicks8}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

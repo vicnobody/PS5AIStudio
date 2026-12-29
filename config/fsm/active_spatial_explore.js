@@ -731,6 +731,11 @@
       ",memConsistencyPct=" + (Number.isFinite(Number(st.memConsistencyPct)) ? Number(st.memConsistencyPct).toFixed(1) : "100.0");
   }
 
+  function resolveDrivingSliceSec(mode, cfgVal) {
+    const defSec = (mode === "driving") ? 25.0 : 15.0;
+    return clamp(readFinite(cfgVal, defSec), 6.0, 45.0);
+  }
+
   /**
    * Independent Active-Perception & Spatial-Memory Exploration Skill (`active_spatial_explore`).
    * Modes: `"on_foot"` | `"driving"` | `"mixed"`.
@@ -745,6 +750,7 @@
     const walkSpeedMps = clamp(readFinite(c.walkSpeedMps, 2.8), 1.0, 5.0);
     const yawRateScaleRad = clamp(readFinite(c.yawRateScaleRad, 2.2), 0.8, 4.5);
     const spotMoveMaxSec = clamp(readFinite(c.spotMoveMaxSec, 7.5), 2.0, 15.0);
+    const drivingSliceSec = resolveDrivingSliceSec(mode, c.drivingSliceSec);
 
     const grid = createSpatialMemoryGrid();
     let elapsed = 0.0;
@@ -1286,7 +1292,7 @@
       }
       if (typeof ctx.call === "function") {
         const drvRes = yield* ctx.call("opt_a_toggle_shield", {
-          durationSec: Math.min(10.0, Math.max(2.0, maxDurationSec - elapsed)),
+          durationSec: Math.min(drivingSliceSec, Math.max(2.0, maxDurationSec - elapsed)),
           causalVehicleLatch: true,
           exitOnStateChange: true,
           enableDrivingMicroParallax: true,
@@ -1392,6 +1398,7 @@
     verifyPitchPolarity: verifyPitchPolarity,
     readPitchInfo: readPitchInfo,
     formatSpatialTag: formatSpatialTag,
+    resolveDrivingSliceSec: resolveDrivingSliceSec,
   };
 
   if (typeof registerSkill === "function") {
