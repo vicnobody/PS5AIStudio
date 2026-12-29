@@ -3018,6 +3018,29 @@
               tag = "pos:" + cbfEvOut.tag;
             }
           }
+          // FSM v225f (#2304 P1 #3): Hard-zero `r2` on `loading`/`cutscene`/`menu`/`map` (kills E290 c08 50f
+          // `loading` `evade_police_swerve` leak!) AND mirror `opt_a_toggle_shield` `cC <= 2.30 -> r2 = 0` hard clamp!
+          if (s1 === "loading" || s1 === "cutscene" || s1 === "menu" || s1 === "map") {
+            r2 = 0.0;
+            l2 = 0.0;
+          } else if (!evadeMpcRevExempt && bevEv && bevEv.cmdArcBlocked === true) {
+            const stEv = Number(bevEv.staticCells) || 0;
+            const dyEv = Number(bevEv.dynCells) || 0;
+            const faEv = Number(bevEv.farCells) || 0;
+            const fsEv = Number(bevEv.frontStaticMax) || 0;
+            const cCEv = Number.isFinite(Number(bevEv.cmdArcClearM)) ? Number(bevEv.cmdArcClearM) : 99.0;
+            const bfcEv = Number.isFinite(Number(bevEv.bestFwdClearM)) ? Number(bevEv.bestFwdClearM) : 99.0;
+            const zeroEv = Boolean(cCEv <= 0.01 && bfcEv <= 0.01 && stEv < 4 && dyEv < 2 && faEv < 4 && fsEv < 0.20 && bevEv.l5ContactLocked !== true && bevEv.wallPinZeroMotion !== true);
+            if (!zeroEv) {
+              if (cCEv <= 2.30) {
+                evadeCbfR2Cap = 0.0;
+                r2 = 0.0;
+              } else if (cCEv < 5.5 && r2 >= 0.45) {
+                evadeCbfR2Cap = Math.min(evadeCbfR2Cap, 0.35);
+                r2 = Math.min(r2, evadeCbfR2Cap);
+              }
+            }
+          }
         }
 
         // Hard 0.65s forward-brake pulse limiter + 1.20s cooldown in evade_police_drive (never shift into reverse gear!)

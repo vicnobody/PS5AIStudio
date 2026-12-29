@@ -32431,6 +32431,87 @@ test("FSM v225e (#2297 Pit-Stop #289 — E289 Phantom Track Yield Freeze, Overpa
   }
 });
 
+test("FSM v225f (#2304 Pit-Stop #290 — E290 Seated On-Foot MPC Keepalive, Boarded Non-Red Neighbor Bleed Shield & Relay/Cruise CBF Closure): (a) confirmed seated brown sedan flickering s1=on_foot (cov=0.78, sp=0.14) keeps unified_lattice_mpc active with 0 neural drops & 0 wrecked/ambient exits, (b) silver SUV confirmed non-red >=0.8s (redF=0.015) ignores 0.6s neighbor Red SUV bleed (redF=0.31, ownRed=true) while fresh Red SUV still bails in 0.5s, (c) relay_hud_wake & cruise_floor near destDistNorm=0.22 clamp r2=0 at cC<=2.30!", () => {
+  // (a) Seated sedan flickering `s1 === "on_foot"` after confirmed `in_vehicle` keeps MPC alive!
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, exitOnStateChange: true, exitOnFootFrames: 150 });
+    let mpcOnFoot = 0, neuralDrop = 0, exited = false;
+    for (let i = 0; i < 60; i++) {
+      const flick = i >= 10;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: flick ? "on_foot" : "in_vehicle", engineRunning: true, egoSpeed: 0.14, flowMagMean: 0.020, motion: 3.0, minimapDiff: 3.5,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.78, egoVehicle: { egoRedFrac: 0.01, egoOwnRedSuvRisk: false, egoTallBoxy: false, egoHeightFrac: 0.40, egoTopY: 0.54 } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5, fwdArcClearM: [6, 7, 7.5, 7.5, 7.5, 7, 6], revArcClearM: [4, 4, 4], bestRevClearM: 4 },
+        mlAct: { lx: -0.8, r2: 0.0, l2: 0.20, buttons: [] },
+      }));
+      if (r.done) { exited = true; break; }
+      if (flick) {
+        if (String(r.action.tag || "").startsWith("pos:mpc_")) mpcOnFoot++;
+        if (r.action.tag === "neural_passthrough") neuralDrop++;
+      }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.equal(exited, false, "seated sedan flickering s1=on_foot MUST NOT exit opt_a_toggle_shield!");
+    assert.ok(mpcOnFoot >= 45, `MPC must stay active during seated on_foot flicker, got ${mpcOnFoot}`);
+    assert.equal(neuralDrop, 0, `must NEVER drop to neural_passthrough during seated on_foot flicker, got ${neuralDrop}`);
+  }
+
+  // (b) Silver SUV confirmed non-red >=1.0s ignores 0.6s neighbor Red SUV bleed (redF=0.31), while fresh Red SUV still bails!
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true });
+    let silverBailed = false;
+    for (let i = 0; i < 40; i++) {
+      const bleed = i >= 22 && i < 34; // 0.60s bleed at redF=0.31 after 1.1s non-red!
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.05, motion: 1.5,
+        traffic: {
+          egoCarVisible: true, egoCarCoverage: 0.66,
+          egoVehicle: { egoRedFrac: bleed ? 0.31 : 0.015, egoOwnRedSuvRisk: bleed, egoHeightFrac: 0.44, egoTopY: 0.48, egoTallBoxy: false, egoYellowHeavy: false },
+        },
+      }));
+      if (r.done && r.result && r.result.reason === "own_car_or_nonsedan_bailout") { silverBailed = true; break; }
+    }
+    assert.equal(silverBailed, false, "silver SUV confirmed non-red >=1.0s MUST ignore 0.6s neighbor redF=0.31 bleed!");
+
+    const hRed = createHost();
+    hRed.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true });
+    let realRedBailed = false;
+    for (let i = 0; i < 15; i++) {
+      const r = hRed.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.05, motion: 1.5,
+        traffic: {
+          egoCarVisible: true, egoCarCoverage: 0.62,
+          egoVehicle: { egoRedFrac: 0.41, egoOwnRedSuvRisk: true, egoHeightFrac: 0.42, egoTopY: 0.48, egoTallBoxy: false, egoYellowHeavy: false },
+        },
+      }));
+      if (r.done && r.result && r.result.reason === "own_car_or_nonsedan_bailout" && r.result.ownCarProtected) { realRedBailed = true; break; }
+    }
+    assert.equal(realRedBailed, true, "freshly boarded genuine Red SUV MUST still bail out in 0.5s (Iron Law #2)!");
+  }
+
+  // (c) `clampRelayForwardActionByBev` & `opt_a_toggle_shield` near destDistNorm=0.22 clamp r2=0 when cmdArcBlocked && cC<=2.30!
+  {
+    const h = createHost();
+    const H = h.sandbox.__FSM_OPT_A_HELPERS__;
+    const clamped = H.clampRelayForwardActionByBev({
+      s1: "in_vehicle", egoSpeed: 0.05,
+      bev: { bev3dVoxelActive: true, cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, staticCells: 570, dynCells: 110, frontStaticMax: 0.0 },
+    }, { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.25, l2: 0, buttons: [], stage: "driving", tag: "pos:relay_hud_wake" });
+    assert.equal(clamped.r2, 0, `relay_hud_wake at cC=0.0m MUST clamp r2=0, got ${clamped.r2}`);
+
+    h.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, exitOnStateChange: false });
+    const r = h.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.05, motion: 1.0,
+      route: { destInMinimap: true, destDistNorm: 0.22, destBearing: 1.0 },
+      bev: { bev3dVoxelActive: true, cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, staticCells: 1600, dynCells: 200, frontStaticMax: 0.95 },
+      mlAct: { lx: 0.0, r2: 0.45, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(r.action.r2, 0, `cruise_floor/neural near destDistNorm=0.22 at cC=0.0m MUST clamp r2=0, got ${r.action.r2} (${r.action.tag})`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

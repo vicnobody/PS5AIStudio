@@ -1617,6 +1617,10 @@
     let prevStuckRevCountHc = 0;
     let sustainedOnFootSec = 0;
     let confirmedLowSedanSec = Number(globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__) || 0;
+    // FSM v225f (#2304 P0 #2 — E290 c02/c03 silver 卡林奧蘭德 SUV 0.5s neighbor Red SUV bleed cure):
+    // Track sustained confirmed non-red seated time (`redF < 0.06 && !ownRed && cov >= 0.35`) across waypoint pauses;
+    // cleared on `sustainedOnFootSec >= 2.0`, bailout, or boarding a new car so genuine Red SUVs STILL bail in 0.5s!
+    let boardedNonRedVehicleSec = Number(globalThis.__BOARDED_NON_RED_CAR_SEC__) || 0;
     // v138-pit163 (#1129 E163 c07 f=3633): Protect Map-Card-confirmed stolen sellable sedans (`出售價值` + `註冊費`,
     // zero `已登記`) from nighttime red taillight/brake-light false `egoOwnRedSuvRisk` bailouts!
     // Strictly cleared on ANY vehicle exit (`sustainedOnFootSec >= 2.0`, bailout, or overturned escape) so unconfirmed
@@ -1842,22 +1846,28 @@
       const eVal = hasE ? Number(curObs.egoSpeed) : 99;
       const hasF = curObs.flowMagMean !== undefined && curObs.flowMagMean !== null && Number.isFinite(Number(curObs.flowMagMean));
       const fVal = hasF ? Number(curObs.flowMagMean) : 99;
+      const seatedHighCovCar = Boolean(
+        (everSawLiveS1InVehAmbient || vehicleConfirmedDriven || hasMovedSinceEntry) &&
+        curObs.traffic && curObs.traffic.egoCarVisible === true &&
+        Number(curObs.traffic.egoCarCoverage) >= 0.65
+      );
       if (curObs.s1 === "in_vehicle") {
         everSawLiveS1InVehAmbient = true;
         onFootAmbientRpmStallSec = 0;
         onFootBevCutStallSec = 0;
       } else if (
-        curObs.s1 === "on_foot" && (
+        curObs.s1 === "on_foot" &&
+        !seatedHighCovCar && (
           (hasF && fVal < 0.004 && (!hasE || eVal < 0.035)) ||
           (hasE && eVal < 0.015 && (!hasF || fVal < 0.008))
         )
       ) {
-        if (!everSawLiveS1InVehAmbient) onFootAmbientRpmStallSec += curDt;
-        if (zeroPedalCutFlag) onFootBevCutStallSec += curDt;
+        if (!everSawLiveS1InVehAmbient && !vehicleConfirmedDriven && !hasMovedSinceEntry) onFootAmbientRpmStallSec += curDt;
+        if (zeroPedalCutFlag && !vehicleConfirmedDriven && !hasMovedSinceEntry) onFootBevCutStallSec += curDt;
       } else if (hasE && eVal >= 0.06 && (!hasF || fVal >= 0.012)) {
         onFootAmbientRpmStallSec = 0;
         onFootBevCutStallSec = 0;
-      } else if (curObs.s1 !== "on_foot" || (hasF && fVal >= 0.010)) {
+      } else if (curObs.s1 !== "on_foot" || seatedHighCovCar || (hasF && fVal >= 0.010)) {
         onFootAmbientRpmStallSec = Math.max(0, onFootAmbientRpmStallSec - curDt * 0.5);
         onFootBevCutStallSec = Math.max(0, onFootBevCutStallSec - curDt * 0.5);
       }
@@ -2919,11 +2929,27 @@
       const egoVisWreckPre = Boolean(obs.traffic && obs.traffic.egoCarVisible === true);
       const k3OffWreckPre = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
       const drivingCtxWreckPre = Boolean(obs.s1 === "in_vehicle" || causalVehicleLatched || everInVehicle);
-      const blockWreckTriBeforeFirstRev = Boolean(
+      const hasEgoWreckPre = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
+      const hasFlowWreckPre = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+      const egoCovWreckPre = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage))) ? Number(obs.traffic.egoCarCoverage) : 0.0;
+      // FSM v225f (#2304 P0 #1 — E290 c06 t=9.88s seated brown sedan moving sp=0.09..0.23, cov=0.78, fl=0.0064):
+      // NEVER fire `pos:wrecked_car_tri_exit` while visibly seated inside a moving/rolling vehicle!
+      const seatedVisibleMovingCarWreckGuard = Boolean(
         drivingCtxWreckPre &&
         egoVisWreckPre &&
-        !k3OffWreckPre &&
-        stuckReversesInSlice === 0
+        egoCovWreckPre >= 0.45 &&
+        !k3OffWreckPre && (
+          (hasEgoWreckPre && Number(obs.egoSpeed) >= 0.05) ||
+          (hasFlowWreckPre && Number(obs.flowMagMean) >= 0.004)
+        )
+      );
+      const blockWreckTriBeforeFirstRev = Boolean(
+        seatedVisibleMovingCarWreckGuard || (
+          drivingCtxWreckPre &&
+          egoVisWreckPre &&
+          !k3OffWreckPre &&
+          stuckReversesInSlice === 0
+        )
       );
       if (
         !allDrivingOff &&
@@ -6333,11 +6359,21 @@
         flippedRollPhase2LeftSec > 0 ||
         flippedRollPostCheckSec > 0
       );
-      // FSM v225c (#2276 P1): Hard-gate MPC on confirmed `obs.s1 === "in_vehicle"` (NEVER run MPC / emit
-      // `pos:mpc_emergency_brake` while `obs.s1 === "on_foot"` during `exitOnFootFrames`!).
+      // FSM v225c (#2276 P1) + FSM v225f (#2304 P0 #1 — E290 c05/c06 seated brown sedan `s1==="on_foot"` flicker cure):
+      // Keep `unified_lattice_mpc` active across transient `s1 === "on_foot"` flickers ONCE seated driving is confirmed
+      // (`everSawLiveS1InVehAmbient || vehicleConfirmedDriven || hasMovedSinceEntry`) AND live seated proof holds
+      // (`egoCarVisible && cov >= 0.50` OR `egoSpeed >= 0.08 && egoCarVisible !== false`), while STILL blocking MPC on
+      // unconfirmed pre-board / standing `on_foot` (`Gate 14` & `Gate 21` 100% preserved!).
+      const seatedOnFootMpcFlickerOk = Boolean(
+        obs.s1 === "on_foot" &&
+        (everSawLiveS1InVehAmbient || vehicleConfirmedDriven || hasMovedSinceEntry) && (
+          (obs.traffic && obs.traffic.egoCarVisible === true && Number(obs.traffic.egoCarCoverage) >= 0.50) ||
+          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.08 && (!obs.traffic || obs.traffic.egoCarVisible !== false))
+        )
+      );
       const canEvalMpcNow = Boolean(
         inDrivingContext &&
-        obs.s1 === "in_vehicle" &&
+        (obs.s1 === "in_vehicle" || seatedOnFootMpcFlickerOk) &&
         !allDrivingOff &&
         !k3EngineOff &&
         !isRealMenuNow &&
@@ -6417,6 +6453,7 @@
           }
           const obsForMpc = Object.assign({}, obs, {
             dt: dt,
+            s1: seatedOnFootMpcFlickerOk ? "in_vehicle" : obs.s1,
             targetSteer: mpcTargetSteer,
             egoSpeed: egoInfo.hasEgoField ? egoInfo.egoSpeed : (Number(obs.egoSpeed) || 0.0),
             extRevWinSec: egoRevWindowCumSec,
@@ -7756,8 +7793,10 @@
         sustainedOnFootSec += dt;
         if (sustainedOnFootSec >= 2.0) {
           confirmedLowSedanSec = 0;
+          boardedNonRedVehicleSec = 0;
           confirmedStolenSedanInSeat = false;
           globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+          globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
           globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
         }
         if (sustainedOnFootSec >= 2.0 && pcDriveNow && pcDriveNow.visible && pcDriveNow.distNorm < 0.35) {
@@ -7768,6 +7807,18 @@
         personalCarVanishedOnBoard = false;
       } else if (obs.s1 === "in_vehicle") {
         sustainedOnFootSec = 0;
+        const evNonRedNow = (obs.traffic && obs.traffic.egoVehicle && typeof obs.traffic.egoVehicle === "object") ? obs.traffic.egoVehicle : null;
+        const hasRedFracNonRed = Boolean(evNonRedNow && evNonRedNow.egoRedFrac !== undefined && evNonRedNow.egoRedFrac !== null && Number.isFinite(Number(evNonRedNow.egoRedFrac)));
+        const covNonRedNow = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage))) ? Number(obs.traffic.egoCarCoverage) : 0.0;
+        if (
+          obs.traffic && obs.traffic.egoCarVisible === true &&
+          covNonRedNow >= 0.35 &&
+          hasRedFracNonRed && Number(evNonRedNow.egoRedFrac) < 0.06 &&
+          evNonRedNow.egoOwnRedSuvRisk !== true
+        ) {
+          boardedNonRedVehicleSec = Math.min(60.0, boardedNonRedVehicleSec + dt);
+          globalThis.__BOARDED_NON_RED_CAR_SEC__ = boardedNonRedVehicleSec;
+        }
         if (egoClsNow && egoClsNow.isConfirmedNonRedSedan) {
           confirmedLowSedanSec = Math.min(60.0, confirmedLowSedanSec + dt);
           globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = confirmedLowSedanSec;
@@ -7843,8 +7894,31 @@
         whiteBoxWallDriveSec = Math.max(0, whiteBoxWallDriveSec - dt * 0.25);
       }
       const whiteBoxTruckBailoutNow = whiteBoxWallDriveSec >= 2.0;
+      const evBleedChk = (obs.traffic && obs.traffic.egoVehicle && typeof obs.traffic.egoVehicle === "object") ? obs.traffic.egoVehicle : null;
+      const curRedFracBail = (evBleedChk && evBleedChk.egoRedFrac !== undefined && evBleedChk.egoRedFrac !== null && Number.isFinite(Number(evBleedChk.egoRedFrac)))
+        ? Number(evBleedChk.egoRedFrac)
+        : 1.0;
+      const visualOnlyOwnRedTrigger = Boolean(
+        !whiteBoxTruckBailoutNow &&
+        !personalCarVanishedOnBoard &&
+        egoClsNow &&
+        egoClsNow.ownRedSuv &&
+        !egoClsNow.heavyWorkPrompt &&
+        !egoClsNow.unsellableCommercial
+      );
+      // FSM v225f (#2304 P0 #2 — E290 c02/c03 silver 卡林奧蘭德 SUV neighbor Red SUV bleed cure):
+      // Once seated inside a confirmed non-red vehicle (`boardedNonRedVehicleSec >= 0.8s` at `redF < 0.06`),
+      // a passing/parked neighbor Red SUV bleeding `redF = 0.29..0.32` for 0.5s MUST NOT eject us!
+      // Require BOTH `egoRedFrac >= 0.38` AND `>= 1.50s` continuous visual confirmation on boarded non-red cars
+      // (while freshly boarded Red SUVs with `boardedNonRedVehicleSec < 0.8s` STILL bail instantly in `0.50s`!).
+      const nonRedNeighborBleedSuppressed = Boolean(
+        visualOnlyOwnRedTrigger &&
+        boardedNonRedVehicleSec >= 0.8 &&
+        curRedFracBail < 0.38
+      );
       const ownOrNonSedanNow = Boolean(
-        !allDrivingOff && (
+        !allDrivingOff &&
+        !nonRedNeighborBleedSuppressed && (
           whiteBoxTruckBailoutNow || (
             obs.s1 === "in_vehicle" && (
               (personalCarVanishedOnBoard && !immuneToNightTaillightRedSuv) ||
@@ -7856,14 +7930,17 @@
           )
         )
       );
+      const ownOrNonSedanNeedSec = (visualOnlyOwnRedTrigger && boardedNonRedVehicleSec >= 0.8) ? 1.50 : 0.50;
       if (ownOrNonSedanNow) {
         // Pit Stop 94 (#883) + v144-pit170: Instant bailout on explicit forklift/bulldozer OCR OR sustained white box-truck rear-wall!
         ownOrNonSedanEgoSec += ((egoClsNow && egoClsNow.heavyWorkPrompt) || whiteBoxTruckBailoutNow) ? Math.max(dt, 0.50) : dt;
-        if ((ownOrNonSedanEgoSec + 1e-6) >= 0.50) {
+        if ((ownOrNonSedanEgoSec + 1e-6) >= ownOrNonSedanNeedSec) {
           ownOrNonSedanEgoSec = 0;
           whiteBoxWallDriveSec = 0;
           confirmedLowSedanSec = 0;
+          boardedNonRedVehicleSec = 0;
           globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+          globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
           personalCarNearOnFootSec = 0;
           globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 0;
           const isOwnProtect = Boolean(!whiteBoxTruckBailoutNow && (personalCarVanishedOnBoard || (egoClsNow && egoClsNow.ownRedSuv)));
@@ -9980,6 +10057,34 @@
           Number.isFinite(Number(rawBevPreCbf.cmdArcClearM)) &&
           Number(rawBevPreCbf.cmdArcClearM) >= 1.25
         );
+        // FSM v225f (#2304 P1 #3 — E290 c08 `cruise_floor`/`corridor_sf_drive` & c01 sky-stare `in_water` DRV blk225 cure):
+        // NEVER blanket-exempt `pos:cruise_floor`, `pos:corridor_sf_drive`, or `neural_passthrough` from BEV CBF via
+        // `payNSprayBayExemptCbf` (actual bay homing tags `courtyard_bay`, `close_bay`, `final_garage_homing` are explicitly
+        // listed below!), and NEVER exempt dry-land sky-stare `s1 === "in_water"` (`waterFrac < 0.02 && landConf >= 0.35`)!
+        const dryLandWaterCbfVeto = Boolean(
+          obs.s1 === "in_water" &&
+          obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)) &&
+          Number(obs.waterFrac) < 0.02 &&
+          obs.minimapGeo && typeof obs.minimapGeo === "object" &&
+          Number(obs.minimapGeo.landConf) >= 0.35 &&
+          ((Number(obs.minimapGeo.waterAhead) || 0) + (Number(obs.minimapGeo.waterLeft) || 0) + (Number(obs.minimapGeo.waterRight) || 0)) < 0.08
+        );
+        const destBearCbf = (
+          obs.route && typeof obs.route === "object" &&
+          obs.route.destBearing !== undefined && obs.route.destBearing !== null &&
+          Number.isFinite(Number(obs.route.destBearing))
+        ) ? Math.abs(Number(obs.route.destBearing)) : 0.0;
+        const alignedIntoPayNSprayBayCbf = Boolean(
+          payNSprayBayExemptCbf &&
+          destBearCbf <= 0.45 &&
+          (!rawBevPreCbf || !Number.isFinite(Number(rawBevPreCbf.cmdArcClearM)) || Number(rawBevPreCbf.cmdArcClearM) >= 0.75)
+        );
+        const isActualBayHomingTagCbf = Boolean(
+          alignedIntoPayNSprayBayCbf ||
+          tagPreCbf.indexOf("courtyard_bay") >= 0 ||
+          tagPreCbf.indexOf("close_bay") >= 0 ||
+          tagPreCbf.indexOf("final_garage_homing") >= 0
+        );
         const isExemptTagCbf = Boolean(
           k3EngineOff ||
           isActiveRollRockNow ||
@@ -9987,14 +10092,11 @@
           obs.s1 === "map" ||
           obs.s1 === "loading" ||
           obs.s1 === "cutscene" ||
-          obs.s1 === "in_water" ||
-          payNSprayBayExemptCbf ||
+          (obs.s1 === "in_water" && !dryLandWaterCbfVeto) ||
+          isActualBayHomingTagCbf ||
           isSafeArcEscCbf ||
           tagPreCbf.indexOf("ego_stuck_rev") >= 0 ||
           tagPreCbf.indexOf("anti_carjack_rev") >= 0 ||
-          tagPreCbf.indexOf("courtyard_bay") >= 0 ||
-          tagPreCbf.indexOf("close_bay") >= 0 ||
-          tagPreCbf.indexOf("final_garage_homing") >= 0 ||
           tagPreCbf.indexOf("bumper_unstuck") >= 0 ||
           tagPreCbf.indexOf("upper_hood_reverse") >= 0 ||
           tagPreCbf.indexOf("upper_hood_brake") >= 0 ||
@@ -10033,7 +10135,7 @@
           canBrakeFwd: canBrakeFwdCbf,
           fwdBrakeCooldownSec: fwdBrakeCooldownSec,
           isExempt: isExemptTagCbf,
-          hardResetState: Boolean(payNSprayBayExemptCbf || obs.s1 === "in_water" || obs.s1 === "loading" || obs.s1 === "cutscene" || obs.s1 === "menu" || obs.s1 === "map"),
+          hardResetState: Boolean(isActualBayHomingTagCbf || (obs.s1 === "in_water" && !dryLandWaterCbfVeto) || obs.s1 === "loading" || obs.s1 === "cutscene" || obs.s1 === "menu" || obs.s1 === "map"),
         });
         cbfHardR2Cap = cbfOut.r2Cap;
         bevCbfStallRevArmed = Boolean(cbfOut.escalateRev);
@@ -10310,6 +10412,7 @@
         if (!allDrivingOff) {
           act.r2 = 0;
           act.l2 = 0;
+          act.ry = 0;
           if (act.stage === "sell_car_menu") {
             act.lx = 0;
             act.ly = 0;
@@ -10618,6 +10721,52 @@
     };
   }
 
+  /**
+   * FSM v225f (#2304 P1 #3): Single-source-of-truth BEV CBF clamp for standalone forward micro-skills
+   * (`pos:relay_hud_wake`, `pos:post_steal_seat_settle`, etc.) so `DRV blk225` is strictly `0` everywhere!
+   */
+  function clampRelayForwardActionByBev(obs, rawAct) {
+    const out = Object.assign({ lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving" }, rawAct || {});
+    const bev = (obs && typeof obs === "object")
+      ? ((obs.bev && typeof obs.bev === "object") ? obs.bev : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null))
+      : null;
+    if (!bev || bev.bev3dVoxelActive !== true) return out;
+    const cbf = computeFinalBevSafetyCBF({
+      bev: bev,
+      state: {},
+      dt: 0.04,
+      hasEgoField: Boolean(obs && Number.isFinite(Number(obs.egoSpeed))),
+      egoSpeed: obs && Number.isFinite(Number(obs.egoSpeed)) ? Number(obs.egoSpeed) : 0.0,
+      actLx: Number(out.lx) || 0.0,
+      actR2: Number(out.r2) || 0.0,
+      actL2: Number(out.l2) || 0.0,
+      canBrakeFwd: false,
+      fwdBrakeCooldownSec: 0.0,
+      isExempt: false,
+      hardResetState: false,
+    });
+    if (cbf.applied) {
+      out.r2 = cbf.r2;
+      out.l2 = cbf.l2;
+    }
+    if (bev.cmdArcBlocked === true) {
+      const stC = Number(bev.staticCells) || 0;
+      const dyC = Number(bev.dynCells) || 0;
+      const faC = Number(bev.farCells) || 0;
+      const fsC = Number(bev.frontStaticMax) || 0;
+      const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+      const bfc = Number.isFinite(Number(bev.bestFwdClearM)) ? Number(bev.bestFwdClearM) : 99.0;
+      const zeroGrid = Boolean(cC <= 0.01 && bfc <= 0.01 && stC < 4 && dyC < 2 && faC < 4 && fsC < 0.20 && bev.l5ContactLocked !== true && bev.wallPinZeroMotion !== true);
+      if (!zeroGrid) {
+        if (cC <= 2.30) out.r2 = 0.0;
+        else if (cC < 5.5 && Number(out.r2) >= 0.45) out.r2 = 0.35;
+      }
+    }
+    if (Number(out.l2) > 0.01) out.r2 = 0.0;
+    if (Number(out.r2) > 0.01) out.l2 = 0.0;
+    return out;
+  }
+
   globalThis.PHONE_BACK_CIRCLE_SIG = PHONE_BACK_CIRCLE_SIG;
   globalThis.matchPhoneBackCircle = matchPhoneBackCircle;
   globalThis.__FSM_OPT_A_HELPERS__ = {
@@ -10627,6 +10776,7 @@
     canEmitR3RearPeek: canEmitR3RearPeek,
     computeStage0HorizonAvoidance: computeStage0HorizonAvoidance,
     computeFinalBevSafetyCBF: computeFinalBevSafetyCBF,
+    clampRelayForwardActionByBev: clampRelayForwardActionByBev,
   };
   if (typeof registerSkill === "function") {
     registerSkill("opt_a_toggle_shield", opt_a_toggle_shield);

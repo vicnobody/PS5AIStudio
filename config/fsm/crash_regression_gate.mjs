@@ -1965,7 +1965,268 @@ function runFixture21AmbientRpmOnFootExit() {
 }
 
 // ============================================================================
-// Execute All 21 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E289 Gates
+// Gate 22 (FSM v225f): Real E290 c05/c06 Seated Brown Sedan `s1==="on_foot"`
+// Flicker Keeps `unified_lattice_mpc` Active (0 `wrecked_car_tri_exit`, 0 False Abandon!)
+// ============================================================================
+function runFixture22SeatedOnFootMpcKeepalive() {
+  const rows = loadFixtureRows("22_e290_c05_c06_seated_onfoot_mpc_keepalive.jsonl.gz");
+  const { sandbox, skills, ctx } = createSandbox();
+  const gen = skills.get("opt_a_toggle_shield")(ctx, {
+    durationSec: 25.0,
+    forceCorridorSF: false,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: false,
+    exitOnStateChange: true,
+    exitOnFootFrames: 150,
+  });
+  const stats = {
+    frames: 0,
+    onFootSeatedMpcTicks: 0,
+    onFootSeatedNeuralDropTicks: 0,
+    wreckedTriExitTicks: 0,
+    exitedReason: "",
+    blk225: 0,
+    blk55: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  let lastT = null, prevSrc = null;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const t = Number(r.tSec);
+    const dt = (prevSrc === r.src && lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+    lastT = t;
+    prevSrc = r.src;
+    // Replay the seated window (`c05 t>=85.1s` + `c06 t<=10.5s` while Jason is visibly seated `cov>=0.70` in the brown sedan!)
+    if (r.src === "c05" && t < 85.1) continue;
+    if (r.src === "c06" && t > 10.5) break;
+    const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+    const s1Now = r.s1State || "in_vehicle";
+    const obs = Object.assign({}, r, {
+      dt,
+      s1: s1Now,
+      engineRunning: true,
+      motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+      bev,
+      wallPinZeroMotion: Boolean((bev && bev.wallPinZeroMotion) || r.wallPinZeroMotion),
+    });
+    ctx.obs = obs;
+    const st = gen.next();
+    if (st.done) {
+      stats.exitedReason = String((st.value && st.value.reason) || "");
+      break;
+    }
+    const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+    const tg = String(act.tag || "");
+    const r2 = Number(act.r2 || 0);
+    stats.frames++;
+    if (s1Now === "on_foot" && r.src === "c06") {
+      if (tg.indexOf("pos:mpc_") === 0 || tg.indexOf("bev_cbf_") >= 0 || tg.indexOf("ego_stuck_rev") >= 0 || tg.indexOf("ego_unstuck_pullout") >= 0) {
+        stats.onFootSeatedMpcTicks++;
+      } else if (tg === "neural_passthrough") {
+        stats.onFootSeatedNeuralDropTicks++;
+      }
+    }
+    if (tg.indexOf("wrecked_car_tri_exit") >= 0) stats.wreckedTriExitTicks++;
+    if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+      const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+      if (cC < 2.25 && r2 > 0.01) stats.blk225++;
+      if (cC < 5.5 && r2 >= 0.45) stats.blk55++;
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Gate 23 (FSM v225f): Real E290 c02/c03 Silver `卡林 奧蘭德` SUV 0.5s Neighbor
+// Red SUV Bleed (`redF=0.29..0.32`) -> ZERO False `own_car_or_nonsedan_bailout`!
+// ============================================================================
+function runFixture23SilverSuvNeighborRedBleed() {
+  const rows = loadFixtureRows("23_e290_c02_c03_silver_suv_neighbor_red_bleed.jsonl.gz");
+  const c03Rows = rows.filter((r) => r.src === "c03" && Number(r.tSec) >= 8.9 && Number(r.tSec) <= 13.0);
+  const stats = {
+    frames: 0,
+    silverBailedOut: false,
+    silverBailReason: "",
+    redPeakSeen: 0,
+    genuineRedSuvBailed: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 23A: Replay real E290 c03 `t=8.9..13.0s` (2.1s silver SUV `redF=0.01..0.027` followed by 0.5s neighbor bleed `redF=0.29..0.326`)
+  const { sandbox, skills, ctx } = createSandbox();
+  const gen = skills.get("opt_a_toggle_shield")(ctx, {
+    durationSec: 15.0,
+    forceCorridorSF: false,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: false,
+    exitOnStateChange: true,
+    exitOnFootFrames: 150,
+  });
+  let lastT = null;
+  for (let i = 0; i < c03Rows.length; i++) {
+    const r = c03Rows[i];
+    const t = Number(r.tSec);
+    const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+    lastT = t;
+    const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+    const rf = Number((r.traffic && r.traffic.egoVehicle && r.traffic.egoVehicle.egoRedFrac) || 0);
+    if (rf > stats.redPeakSeen) stats.redPeakSeen = Number(rf.toFixed(3));
+    const obs = Object.assign({}, r, {
+      dt,
+      s1: r.s1State || "in_vehicle",
+      engineRunning: true,
+      motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+      bev,
+    });
+    ctx.obs = obs;
+    const st = gen.next();
+    if (st.done) {
+      stats.silverBailReason = String((st.value && st.value.reason) || "");
+      if (stats.silverBailReason === "own_car_or_nonsedan_bailout") stats.silverBailedOut = true;
+      break;
+    }
+    checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+    stats.frames++;
+  }
+
+  // Part 23B: Control check — freshly boarded genuine Red SUV (0s non-red history, `redF=0.41, ownRed=true`) STILL bails in <=0.7s!
+  const { sandbox: sbR, skills: skR, ctx: ctxR } = createSandbox();
+  const genR = skR.get("opt_a_toggle_shield")(ctxR, { durationSec: 5.0, causalVehicleLatch: true });
+  for (let i = 0; i < 12; i++) {
+    const obsR = {
+      dt: 0.06, s1: "in_vehicle", engineRunning: true, motion: 2.0, egoSpeed: 0.05,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.62, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.41, egoHeightFrac: 0.42, egoTallBoxy: false, egoYellowHeavy: false } },
+      mlAct: { lx: 0, r2: 0.4, l2: 0, buttons: [] },
+    };
+    ctxR.obs = obsR;
+    const stR = genR.next();
+    if (stR.done) {
+      if (stR.value && stR.value.reason === "own_car_or_nonsedan_bailout" && stR.value.ownCarProtected) {
+        stats.genuineRedSuvBailed = true;
+      }
+      break;
+    }
+    checkActionInvariants(sbR, ctxR, obsR, stR.value, stats);
+  }
+  return stats;
+}
+
+// ============================================================================
+// Gate 24 (FSM v225f): Real E290 c08 `cruise_floor`/`corridor_sf_drive`/`relay_hud_wake`
+// `DRV blk225 == 0` + Real E290 c01 Dry-Land Sky-Stare `s1==="in_water"` Zero CBF Leak!
+// ============================================================================
+function runFixture24RelayCruiseCbfAndSkyWater() {
+  const rows = loadFixtureRows("24_e290_c08_c01_relay_cruise_cbf_sky_water.jsonl.gz");
+  const bayRows = rows.filter((r) => r.src === "c08_bay_cbf");
+  const relayRows = rows.filter((r) => r.src === "c08_relay");
+  const skyRows = rows.filter((r) => r.src === "c01_sky_water");
+  const stats = {
+    bayFrames: 0,
+    bayBlk225NonHoming: 0,
+    bayBlk55: 0,
+    relayChecked: 0,
+    relayBlk225: 0,
+    skyWaterChecked: 0,
+    skyWaterBlk225: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 24A: Replay c08 t=16.5..18.8s (dest=True/0.22 outside bay -> cruise_floor/corridor_sf_drive/neural MUST get CBF-clamped!)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 10.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      confirmedStolenSedan: true,
+      exitOnStateChange: false,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null;
+    for (let i = 0; i < bayRows.length; i++) {
+      const r = bayRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      stats.bayFrames++;
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        const isHoming = tg.indexOf("final_garage_homing") >= 0 || tg.indexOf("courtyard_bay") >= 0 || tg.indexOf("close_bay") >= 0;
+        if (!isHoming && cC < 2.25 && r2 > 0.01) stats.bayBlk225NonHoming++;
+        if (cC < 5.5 && r2 >= 0.45) stats.bayBlk55++;
+      }
+    }
+  }
+
+  // Part 24B: Verify `clampRelayForwardActionByBev` on real c08 t=25.5..27.0s `relay_hud_wake` (`cC=0.00, st=570`) -> 0 blk225!
+  {
+    const { sandbox, ctx } = createSandbox();
+    const H = sandbox.__FSM_OPT_A_HELPERS__;
+    for (let i = 0; i < relayRows.length; i++) {
+      const r = relayRows[i];
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      if (!bev || bev.cmdArcBlocked !== true || Number(bev.cmdArcClearM) >= 2.25) continue;
+      const obs = Object.assign({}, r, { s1: "in_vehicle", bev });
+      const clamped = H.clampRelayForwardActionByBev(obs, { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.25, l2: 0, buttons: [], stage: "driving", tag: "pos:relay_hud_wake" });
+      checkActionInvariants(sandbox, ctx, obs, clamped, stats);
+      stats.relayChecked++;
+      if (Number(clamped.r2) > 0.01) stats.relayBlk225++;
+    }
+  }
+
+  // Part 24C: Verify real E290 c01 t=55.5..63.0s dry-land sky-stare `s1==="in_water"` (`wf=0, landConf=0.84`) NEVER bypasses CBF!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 10.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      exitOnStateChange: false,
+      disableSurvivalReflex: true,
+      exitOnFootFrames: 150,
+    });
+    for (let i = 0; i < skyRows.length; i++) {
+      const r = skyRows[i];
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt: 0.05, s1: r.s1State || "in_water", engineRunning: true, motion: 1.0, bev });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (obs.s1 === "in_water") {
+        stats.skyWaterChecked++;
+        if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev) && Number(bev.cmdArcClearM) < 2.25 && Number(act.r2) > 0.01) {
+          stats.skyWaterBlk225++;
+        }
+      }
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Execute All 24 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E290 Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -2345,6 +2606,54 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 22: FSM v225f Real E290 c05/c06 Seated Brown Sedan `s1==="on_foot"` Flicker MPC Keepalive & Zero Abandon
+{
+  const m = runFixture22SeatedOnFootMpcKeepalive();
+  evaluateGate("22", "E290 c05/c06 seated on_foot MPC keepalive + 0 abandon", m, [
+    ["frames >= 350", m.frames >= 350, `got ${m.frames}`],
+    ["onFootSeatedMpcTicks >= 150", m.onFootSeatedMpcTicks >= 150, `got ${m.onFootSeatedMpcTicks}`],
+    ["onFootSeatedNeuralDropTicks == 0", m.onFootSeatedNeuralDropTicks === 0, `got ${m.onFootSeatedNeuralDropTicks}`],
+    ["wreckedTriExitTicks == 0", m.wreckedTriExitTicks === 0, `got ${m.wreckedTriExitTicks}`],
+    ["exitedReason == ''", m.exitedReason === "", `got ${m.exitedReason}`],
+    ["blk<2.25&r2>0.01 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["blk<5.5&r2>=0.45 == 0", m.blk55 === 0, `got ${m.blk55}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 23: FSM v225f Real E290 c02/c03 Silver SUV 0.5s Neighbor Red Bleed -> Zero False Bailout (+ Genuine Red Still Bails!)
+{
+  const m = runFixture23SilverSuvNeighborRedBleed();
+  evaluateGate("23", "E290 c02/c03 silver SUV 0 false red bail + real red OK", m, [
+    ["frames >= 120", m.frames >= 120, `got ${m.frames}`],
+    ["redPeakSeen >= 0.29", m.redPeakSeen >= 0.29, `got ${m.redPeakSeen}`],
+    ["silverBailedOut == false", m.silverBailedOut === false, `got ${m.silverBailedOut} (${m.silverBailReason})`],
+    ["genuineRedSuvBailed == true", m.genuineRedSuvBailed === true, `got ${m.genuineRedSuvBailed}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 24: FSM v225f Real E290 c08 `cruise_floor`/`corridor_sf_drive`/`relay_hud_wake` & c01 Sky-Water `DRV blk225 == 0`
+{
+  const m = runFixture24RelayCruiseCbfAndSkyWater();
+  evaluateGate("24", "E290 c08/c01 relay+cruise CBF 0 blk225 + sky water", m, [
+    ["bayFrames >= 40", m.bayFrames >= 40, `got ${m.bayFrames}`],
+    ["bayBlk225NonHoming == 0", m.bayBlk225NonHoming === 0, `got ${m.bayBlk225NonHoming}`],
+    ["bayBlk55 == 0", m.bayBlk55 === 0, `got ${m.bayBlk55}`],
+    ["relayChecked >= 15", m.relayChecked >= 15, `got ${m.relayChecked}`],
+    ["relayBlk225 == 0", m.relayBlk225 === 0, `got ${m.relayBlk225}`],
+    ["skyWaterChecked >= 20", m.skyWaterChecked >= 20, `got ${m.skyWaterChecked}`],
+    ["skyWaterBlk225 == 0", m.skyWaterBlk225 === 0, `got ${m.skyWaterBlk225}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -2392,6 +2701,12 @@ for (const r of results) {
     detail = `f=${m.frames} 1stRev=${m.firstRevEscapeSec}s revEsc=${m.revEscapeTicks}(15s=${m.max15sRevSec}s,maxL2=${m.maxRevL2},r3=${m.r3PeekTicks}) maxBrkFreeze=${m.maxBrakeFreezeSec}s blk225=${m.blk225} blk55=${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "21") {
     detail = `c08=${m.c08ExitSec}s(${m.c08Reason}) c09=${m.c09ExitSec}s(${m.c09Reason}) pauseOpt=${m.c08PauseOptionsTicks}(${m.c08PauseAbortReason}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "22") {
+    detail = `f=${m.frames} seatedMpc=${m.onFootSeatedMpcTicks} neuralDrop=${m.onFootSeatedNeuralDropTicks} wreckTri=${m.wreckedTriExitTicks} exit=${m.exitedReason || "none"} blk=${m.blk225}/${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "23") {
+    detail = `f=${m.frames} redPeak=${m.redPeakSeen} silverBail=${m.silverBailedOut} realRedBail=${m.genuineRedSuvBailed} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "24") {
+    detail = `bay[f=${m.bayFrames},blk225=${m.bayBlk225NonHoming},blk55=${m.bayBlk55}] relay=${m.relayBlk225}/${m.relayChecked} skyW=${m.skyWaterBlk225}/${m.skyWaterChecked} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

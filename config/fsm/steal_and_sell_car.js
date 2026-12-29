@@ -2765,6 +2765,7 @@
         postLoadingGraceLeftSec = 3.0;
         postLoadingInVehStreakSec = 0;
         globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+        globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
         return;
       }
       if (postLoadingGraceLeftSec > 0) {
@@ -2928,6 +2929,7 @@
       globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
       globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+      globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
       globalThis.__FSM_HUD_DIST_STATE__ = null;
     }
     // v194 (E225 c11/c14/c15): Shared mission-level Mid-Drive Lockpick Hard-Veto & Police-Bailout Hard-Veto helpers!
@@ -6533,7 +6535,8 @@
                 break;
               }
               cycleYielded = true;
-              yield {
+              const optHRelay = globalThis.__FSM_OPT_A_HELPERS__;
+              const rawWakeAct = {
                 lx: 0,
                 ly: 0,
                 rx: 0,
@@ -6544,6 +6547,10 @@
                 stage: "driving",
                 tag: "pos:relay_hud_wake",
               };
+              const safeWakeAct = (optHRelay && typeof optHRelay.clampRelayForwardActionByBev === "function")
+                ? optHRelay.clampRelayForwardActionByBev(ctx.obs, rawWakeAct)
+                : rawWakeAct;
+              yield safeWakeAct;
               wakeT += stepDt(ctx.obs);
             }
           }

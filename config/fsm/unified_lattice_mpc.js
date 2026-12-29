@@ -935,12 +935,15 @@
         outTag = outR2 > 0 ? "pos:mpc_lattice_cruise" : "pos:mpc_coast";
       } else {
         const vErr = vTarget - vMps;
-        if (vErr > 0.15) {
+        if (vErr > 0.15 && clearR2Cap > 0.01) {
           const rawR2 = clamp(0.18 + 0.085 * vErr + 0.018 * vTarget, 0.12, clearR2Cap);
           outR2 = clamp(st.prevR2 + clamp(rawR2 - st.prevR2, -3.0 * dt, 3.0 * dt), 0.0, clearR2Cap);
           outTag = indoorGarage
             ? "pos:mpc_garage_crawl"
             : (Math.abs(bestFwd.kNorm) >= 0.35 ? "pos:mpc_lattice_turn" : "pos:mpc_lattice_cruise");
+        } else if (liveBevCmdBlocked225) {
+          outR2 = 0.0;
+          outTag = "pos:mpc_clearance_hold";
         } else if (vErr < -0.50 && vMps > 0.55) {
           outL2 = clamp(0.28 + 0.22 * Math.abs(vErr), 0.28, 0.90);
           outTag = "pos:mpc_speed_brake";
