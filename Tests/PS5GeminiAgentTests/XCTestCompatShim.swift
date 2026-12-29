@@ -371,6 +371,18 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev25cm_v35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() }
     }
+    @Test func lint_fixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap() throws {
+        try runSkipping { try RealFrameOfflineLintTests().testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap() }
+    }
+    @Test func lint_fixture2OpenStreetCleanDrivingClearCorridorAndHighSpeedVeto() throws {
+        try runSkipping { try RealFrameOfflineLintTests().testFixture2OpenStreetCleanDrivingClearCorridorAndHighSpeedVeto() }
+    }
+    @Test func lint_fixture3FenceWallApproachRealMetalPlaneParallaxDetection() throws {
+        try runSkipping { try RealFrameOfflineLintTests().testFixture3FenceWallApproachRealMetalPlaneParallaxDetection() }
+    }
+    @Test func lint_fixture4UIHygieneZeroSegmentedPickers() throws {
+        try runSkipping { try RealFrameOfflineLintTests().testFixture4UIHygieneZeroSegmentedPickers() }
+    }
     @Test func audio_stage565DetectorsAndZeroSilenceFP() throws {
         try runSkipping { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }
     }
@@ -441,6 +453,10 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion", { try V3MetalBEVOccupancyTests().testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion() }),
         ("V3MetalBEVOccupancyTests.testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo", { try V3MetalBEVOccupancyTests().testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() }),
         ("V3MetalBEVOccupancyTests.testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard", { try V3MetalBEVOccupancyTests().testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() }),
+        ("RealFrameOfflineLintTests.testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap", { try RealFrameOfflineLintTests().testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap() }),
+        ("RealFrameOfflineLintTests.testFixture2OpenStreetCleanDrivingClearCorridorAndHighSpeedVeto", { try RealFrameOfflineLintTests().testFixture2OpenStreetCleanDrivingClearCorridorAndHighSpeedVeto() }),
+        ("RealFrameOfflineLintTests.testFixture3FenceWallApproachRealMetalPlaneParallaxDetection", { try RealFrameOfflineLintTests().testFixture3FenceWallApproachRealMetalPlaneParallaxDetection() }),
+        ("RealFrameOfflineLintTests.testFixture4UIHygieneZeroSegmentedPickers", { try RealFrameOfflineLintTests().testFixture4UIHygieneZeroSegmentedPickers() }),
         ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
         ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
     ]
@@ -472,6 +488,63 @@ public func ps5_run_all_tests() -> Int32 {
         }
     }
     print("=== SUMMARY: \(passed) passed, \(failed) failed, \(skipped) skipped (total \(cases.count)) ===")
+    fflush(stdout)
+    return failed == 0 ? 0 : 1
+}
+
+/// Fast targeted offline safety lint runner (`./scripts/offline_safety_lint.sh`):
+/// Executes RealFrameOfflineLintTests (real PS5 720p VisionV31 + Metal BEV V3.5b + UI hygiene) +
+/// BEV V3.5b Metal regression/benchmark tests + Audio V3.4 tests in ~8-12s total.
+@_cdecl("ps5_run_offline_lint_tests")
+public func ps5_run_offline_lint_tests() -> Int32 {
+    let cases: [(String, () throws -> Void)] = [
+        ("RealFrameOfflineLintTests.testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap", { try RealFrameOfflineLintTests().testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap() }),
+        ("RealFrameOfflineLintTests.testFixture2OpenStreetCleanDrivingClearCorridorAndHighSpeedVeto", { try RealFrameOfflineLintTests().testFixture2OpenStreetCleanDrivingClearCorridorAndHighSpeedVeto() }),
+        ("RealFrameOfflineLintTests.testFixture3FenceWallApproachRealMetalPlaneParallaxDetection", { try RealFrameOfflineLintTests().testFixture3FenceWallApproachRealMetalPlaneParallaxDetection() }),
+        ("RealFrameOfflineLintTests.testFixture4UIHygieneZeroSegmentedPickers", { try RealFrameOfflineLintTests().testFixture4UIHygieneZeroSegmentedPickers() }),
+        ("V3MetalBEVOccupancyTests.testZeroMotionWallPinDriftLock", { try V3MetalBEVOccupancyTests().testZeroMotionWallPinDriftLock() }),
+        ("V3MetalBEVOccupancyTests.testV32Local3DVoxelOverheadPassThroughAndClosedShutterBins1To4", { try V3MetalBEVOccupancyTests().testV32Local3DVoxelOverheadPassThroughAndClosedShutterBins1To4() }),
+        ("V3MetalBEVOccupancyTests.testV32CurvedArcTTC7PhysicsScenariosAndCorroboratedAeb", { try V3MetalBEVOccupancyTests().testV32CurvedArcTTC7PhysicsScenariosAndCorroboratedAeb() }),
+        ("V3MetalBEVOccupancyTests.testV32L5ContactMemoryZeroFalseTriggerAndVisionDWAIsolation", { try V3MetalBEVOccupancyTests().testV32L5ContactMemoryZeroFalseTriggerAndVisionDWAIsolation() }),
+        ("V3MetalBEVOccupancyTests.testV33DualResSeamWarpContinuityAndFarZoneMinus1Floor", { try V3MetalBEVOccupancyTests().testV33DualResSeamWarpContinuityAndFarZoneMinus1Floor() }),
+        ("V3MetalBEVOccupancyTests.testV33SpeckleFilter3x3AndCorroboratedAeb5p5mIsolation", { try V3MetalBEVOccupancyTests().testV33SpeckleFilter3x3AndCorroboratedAeb5p5mIsolation() }),
+        ("V3MetalBEVOccupancyTests.testV332CmdArcBlockedEmptyCurvedBoundaryVsRealObstacle", { try V3MetalBEVOccupancyTests().testV332CmdArcBlockedEmptyCurvedBoundaryVsRealObstacle() }),
+        ("V3MetalBEVOccupancyTests.testMetalBEVSpeedBenchmarkUnder0p5ms", { try V3MetalBEVOccupancyTests().testMetalBEVSpeedBenchmarkUnder0p5ms() }),
+        ("V3MetalBEVOccupancyTests.testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark", { try V3MetalBEVOccupancyTests().testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() }),
+        ("V3MetalBEVOccupancyTests.testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion", { try V3MetalBEVOccupancyTests().testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion() }),
+        ("V3MetalBEVOccupancyTests.testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo", { try V3MetalBEVOccupancyTests().testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() }),
+        ("V3MetalBEVOccupancyTests.testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard", { try V3MetalBEVOccupancyTests().testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() }),
+        ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
+        ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
+    ]
+    DirectTestRecorder.shared.failures.removeAll()
+    var passed = 0
+    var skipped = 0
+    var failed = 0
+    for (name, fn) in cases {
+        let before = DirectTestRecorder.shared.failures.count
+        DirectTestRecorder.shared.currentTest = name
+        let t0 = Date().timeIntervalSinceReferenceDate
+        do {
+            try fn()
+            let ms = Int(((Date().timeIntervalSinceReferenceDate - t0) * 1000).rounded())
+            if DirectTestRecorder.shared.failures.count == before {
+                print("✅ PASS [\(ms)ms] \(name)")
+                passed += 1
+            } else {
+                print("❌ FAIL [\(ms)ms] \(name)")
+                failed += 1
+            }
+        } catch let skip as XCTSkip {
+            print("⏭️ SKIP \(name): \(skip.description)")
+            skipped += 1
+        } catch {
+            DirectTestRecorder.shared.record("Uncaught error: \(error)")
+            print("❌ FAIL \(name): \(error)")
+            failed += 1
+        }
+    }
+    print("=== OFFLINE LINT SUMMARY: \(passed) passed, \(failed) failed, \(skipped) skipped (total \(cases.count)) ===")
     fflush(stdout)
     return failed == 0 ? 0 : 1
 }
