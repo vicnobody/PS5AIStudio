@@ -3173,7 +3173,9 @@
             track.locked = false;
             track.dipStreak = 0;
             phase = "acquire_target";
-            const mzBudget = Math.min(25.0, Math.max(4.0, o.timeoutSec - totalElapsed));
+            // FSM v224 (#2169 E286 c07): Give `mouse_maze_escape` an INDEPENDENT 24.0s budget so it is NEVER
+            // starved to 2.8-4.0s by `o.timeoutSec - totalElapsed` when lock_and_approach has already run 12-18s!
+            const mzBudget = 24.0;
             const mzRes = yield* ctx.call("mouse_maze_escape", { maxDurationSec: mzBudget });
             if (mzRes && Number.isFinite(Number(mzRes.elapsed))) {
               totalElapsed += Number(mzRes.elapsed);

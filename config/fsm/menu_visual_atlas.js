@@ -963,6 +963,19 @@
     // =========================================================================
     let vis = identifyScreenFast();
     for (let openTry = 0; openTry < 2 && vis.screen === "gameplay" && elapsed < maxTotalSec - 2.0; openTry++) {
+      // FSM v224 (#2169 E286 c08): Defense-in-depth — NEVER press `options` (`pos:menu_atlas_open_pause`) while
+      // `s1 === "on_foot"` unless explicitly authorized (`allowOnFoot` or verified cross-modal seated vehicle proof)!
+      const s1PreOpen = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+      if (c.requireSeatedOrExplicit === true && !c.allowOnFoot && s1PreOpen === "on_foot" && !c.allowSeatedCrossModal) {
+        return {
+          ok: false,
+          reason: "aborted_on_foot_no_pause",
+          noVehicleOnFoot: true,
+          stepsUsed: stepsUsed,
+          trace: trace,
+          elapsed: elapsed,
+        };
+      }
       trace.push("open_options_from_gameplay");
       yield* tapBtn(["options"], "open_pause");
       let w = 0;

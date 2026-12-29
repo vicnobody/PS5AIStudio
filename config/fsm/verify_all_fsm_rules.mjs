@@ -31610,7 +31610,7 @@ test("Pit Stop 272 (FSM v223 #2157 — Mouse-in-a-Maze On-Foot Escape `mouse_maz
     bev: { pitchDeg: -45.0, bestFwdClearM: 0.5, frontStaticMax: 0.80, leftClearM: 0.5, rightClearM: 0.5 },
   }));
   assert.equal(rNad.action.stage, "qte_lockpick");
-  assert.equal(rNad.action.ry, -0.42, "floor-nadir (-45°) must pitch UP with ry=-0.42");
+  assert.equal(rNad.action.ry, -0.55, "floor-nadir (-45°) must pitch UP with ry=-0.55");
   assert.equal(rNad.flags.lastMaskedInputs.length, 0);
 
   // Single boxed-in low-obstacle vault (`bfc<1.5 && left<1.5 && right<1.5` for >=2.0s)
@@ -31702,6 +31702,136 @@ test("Pit Stop 272 (FSM v223 #2157 — Mouse-in-a-Maze On-Foot Escape `mouse_maz
     }
   }
   assert.equal(sawMazeInLock, true, "lock_and_approach_target with sky-stare alcove BEV must escalate to mouse_maze_escape!");
+});
+
+test("Pit Stop 273 (FSM v224 #2169 E286 Pit Stop #286 — Independent 24s Mouse-Maze Budget + `-64°` Floor-Nadir Cure + `#2164` P2 Combat/Wanted/Omitted-Water Hardening + `qte_lockpick` Nadir Slam Abort + Zero `on_foot` Pause/Photo Opens + `seated_vehicle_probe_fwd` BEV CBF): (a) `lock_and_approach_target` near end of `timeoutSec` STILL grants `mouse_maze_escape` >=12s independent budget & sustains `ry=-0.55` up to 1.4s until `pitchDeg>=-16°`, (b) `mouse_maze_escape` immediately interrupts on `in_combat`, `wantedLevel>0`, and `s1='in_water'` with omitted `waterFrac` & `pitchDeg<=5°`, (c) `qte_lockpick` aborts `lockpick_hold_peak` (`false_ring_nadir_pitch_slam`) & unwinds pitch when `pitchDeg<-35° && qteCls===0`, (d) `steal_and_sell_car` / `set_paynspray_waypoint` emit 0 `pos:menu_atlas_open_pause` / `options` on foot (`cov=0, egoVis=false, pitch=-44°`) even with stale `__FSM_VEHICLE_EVER_MOVED__=true`, (e) `pos:seated_vehicle_probe_fwd` routes through `computeFinalBevSafetyCBF` (0 `blk55`/`blk225` leaks, 0 K6, 0 r2+l2, 0 NaN)!", () => {
+  // (a1) Floor-nadir (-64°) sustains `ry=-0.55` cleanly for >=1.2s (not cut off at 0.50s!) and stops early once `pitchDeg>=-16°`!
+  const hNad = createHost({ matcher: () => 0.0 });
+  hNad.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+  let nadStreak = 0;
+  for (let i = 0; i < 24; i++) {
+    const r = hNad.tick(makeObs({
+      dt: 0.05, s1: "on_foot", motion: 1.0, mlAct: {},
+      bev: { pitchDeg: -64.0, bestFwdClearM: 0.25, leftClearM: 0.25, rightClearM: 0.25, frontStaticMax: 0.95 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:mouse_maze_pitch_level" && r.action.ry === -0.55) nadStreak++;
+  }
+  assert.ok(nadStreak >= 20, `floor-nadir -64° must sustain ry=-0.55 for >=1.0s (>=20 ticks), got ${nadStreak}`);
+  // Once camera recovers to -14° (>= -16°), immediately leaves pitch_level and resumes maze navigation!
+  const rRecov = hNad.tick(makeObs({
+    dt: 0.05, s1: "on_foot", motion: 1.0, mlAct: {},
+    bev: { pitchDeg: -14.0, bestFwdClearM: 0.5, leftClearM: 0.5, rightClearM: 0.5, frontStaticMax: 0.85 },
+  }));
+  assert.notEqual(rRecov.action.tag, "pos:mouse_maze_pitch_level", "must stop pitch leveling once pitchDeg >= -16°");
+
+  // (a2) Independent 24s budget in `lock_and_approach_target` even when `timeoutSec` has almost expired!
+  const hBud = createHost({ matcher: () => 0.0 });
+  hBud.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let mazeSecInLock = 0;
+  for (let i = 0; i < 220; i++) {
+    const r = hBud.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.5, egoSpeed: 0.0, flowMagMean: 0.004, roadFrac: 0.0, waterFrac: 0.0, vehFrac: 0.0, mlAct: {},
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      bev: { pitchDeg: -58.0, bestFwdClearM: 0.25, leftClearM: 0.25, rightClearM: 0.25, frontStaticMax: 0.95, wallPinZeroMotion: true },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (String(r.action.tag || "").startsWith("pos:mouse_maze_")) mazeSecInLock += 0.10;
+  }
+  assert.ok(mazeSecInLock >= 14.0, `mouse_maze_escape MUST get independent 24s budget (not starved by timeoutSec=4s), got ${mazeSecInLock.toFixed(1)}s`);
+
+  // (b) `#2164` P2 hardening: immediate non-zombie abort on `in_combat`, `wantedLevel>0`, and `in_water` with omitted `waterFrac`!
+  {
+    const hC = createHost({ matcher: () => 0.0 });
+    hC.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+    const rc = hC.tick(makeObs({ dt: 0.05, s1: "in_combat", mlAct: {} }));
+    assert.equal(rc.done, true);
+    assert.equal(rc.result.reason, "interrupt:in_combat");
+
+    const hW = createHost({ matcher: () => 0.0 });
+    hW.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+    const rw = hW.tick(makeObs({ dt: 0.05, s1: "on_foot", wantedLevel: 1, isWanted: true, mlAct: {} }));
+    assert.equal(rw.done, true);
+    assert.equal(rw.result.reason, "interrupt:is_wanted");
+
+    const hOmitW = createHost({ matcher: () => 0.0 });
+    hOmitW.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+    const obsOmit = makeObs({ dt: 0.05, s1: "in_water", mlAct: {}, bev: { pitchDeg: 0.0 } });
+    delete obsOmit.waterFrac;
+    const row = hOmitW.tick(obsOmit);
+    assert.equal(row.done, true);
+    assert.equal(row.result.reason, "interrupt_in_water");
+  }
+
+  // (c) `qte_lockpick` aborts `lockpick_hold_peak` on `-40°` nadir pitch slam (`qteCls=0, s1='on_foot'`) and unwinds pitch!
+  {
+    let lpTickC = 0;
+    const hLp = createHost({
+      matcher: (_roi, sig) => {
+        const sid = sig && typeof sig === "object" ? sig.id : String(sig || "");
+        if (sid === "lockpick_r_ring_v1") return 0.72;
+        if (sid === "lockpick_hot_red_v1") return lpTickC >= 4 ? 0.72 : 0.0;
+        return 0.0;
+      },
+    });
+    hLp.start("qte_lockpick", { timeoutSec: 10.0, waitRingSec: 2.0, redHoldScore: 0.55 });
+    let lpRes = null, relevelTicks = 0;
+    for (let i = 0; i < 120; i++) {
+      lpTickC = i;
+      const r = hLp.tick(makeObs({
+        dt: 0.05, s1: "on_foot", motion: 5.0, qteCls: i < 2 ? 1 : 0, mlAct: {},
+        bev: { pitchDeg: i < 2 ? -10.0 : -44.0 },
+      }));
+      if (r.done) { lpRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:lockpick_relevel_horizon") relevelTicks++;
+    }
+    assert.ok(lpRes && lpRes.reason === "false_ring_nadir_pitch_slam", `expected false_ring_nadir_pitch_slam, got ${JSON.stringify(lpRes)}`);
+    assert.ok(relevelTicks >= 5, `expected pitch unwind ticks after nadir slam, got ${relevelTicks}`);
+  }
+
+  // (d) E286 c08: stale `__FSM_VEHICLE_EVER_MOVED__=true` + `s1='on_foot', egoVis=false, cov=0, pitch=-44°` -> ZERO Pause/Photo opens!
+  {
+    const hP = createHost({ matcher: () => 0.0 });
+    hP.sandbox.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hP.start("set_paynspray_waypoint", { allowSeatedCrossModal: true, useMenuVisualAtlas: true });
+    const rp = hP.tick(makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, minimapDiff: 6.0, vehFrac: 0.16, mlAct: {},
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+      bev: { pitchDeg: -44.0 },
+    }));
+    assert.equal(rp.done, true);
+    assert.equal(rp.result.reason, "skipped_on_foot_not_in_vehicle");
+  }
+
+  // (e) E286 c01: `pos:seated_vehicle_probe_fwd` facing `cC=0.0m, fs=0.957` blocked BEV wall -> 0 r2 leaks via `computeFinalBevSafetyCBF`!
+  {
+    const hPr = createHost({ matcher: () => 0.0 });
+    hPr.sandbox.registerSkill("qte_lockpick", function* () { return { ok: true, reason: "unlocked", heldPeakOnce: true }; });
+    hPr.sandbox.registerSkill("k3_hotwire", function* () { return { ok: true, reason: "hotwired" }; });
+    hPr.start("steal_car", { skipWake: true, holdTriSec: 0.10, holdSettleSec: 0.05, waitSeatedSec: 0.10, breakWindowFallback: false });
+    let sawCbfProbeCut = 0, probeLeak = 0;
+    for (let i = 0; i < 80; i++) {
+      const r = hPr.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 0.2, minimapDiff: 0.2, flowMagMean: 0.002, rawFrameDiff: 0.2,
+        vehFrac: 0.40, upperHoodLCR: [0.80, 0.80, 0.80], mlAct: {},
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.56 },
+        bev: { bev3dVoxelActive: true, cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 6.25, bestArcSteer: 0.327, frontStaticMax: 0.957, staticCells: 600, pitchDeg: -20.0 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+      if (r.action.stage === "driving") {
+        if (r.action.r2 > 0.01) probeLeak++;
+        if (String(r.action.tag || "").indexOf("bev_cbf_") >= 0) sawCbfProbeCut++;
+      }
+    }
+    assert.equal(probeLeak, 0, `seated_vehicle_probe_fwd facing 0.0m BEV wall MUST emit 0 r2>0.01 leaks, got ${probeLeak}`);
+    assert.ok(sawCbfProbeCut >= 5, `expected >=5 bev_cbf_* ticks in seated_vehicle_probe_fwd, got ${sawCbfProbeCut}`);
+  }
 });
 
 let passed = 0;

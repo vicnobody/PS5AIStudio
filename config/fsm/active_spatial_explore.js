@@ -1315,7 +1315,7 @@
           pathStepIdx = 1;
           if (conflictsInSpot >= 3) {
             if (typeof ctx.call === "function" && globalThis.__FSM_MOUSE_MAZE__) {
-              const mzRem = Math.min(18.0, Math.max(4.0, maxDurationSec - elapsed));
+              const mzRem = 22.0;
               const mzResSp = yield* ctx.call("mouse_maze_escape", { maxDurationSec: mzRem });
               if (mzResSp && Number.isFinite(Number(mzResSp.elapsed))) {
                 elapsed += Number(mzResSp.elapsed);

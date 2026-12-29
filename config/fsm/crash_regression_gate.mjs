@@ -5,13 +5,14 @@
  * Replays compact, version-controlled real-PS5 telemetry fixtures (`config/fsm/fixtures/real_crash_blacklist/*.jsonl.gz`)
  * against the live `config/fsm/` bundle + `fsm_node_overrides.json` + `static_guards.js` in < 5 seconds completely offline.
  *
- * Zero external dependencies. Exits 0 ONLY when ALL 7 real-crash / anti-paralysis / maze-trap gates pass with:
+ * Zero external dependencies. Exits 0 ONLY when ALL 10 real-crash / anti-paralysis / maze-trap / pause-guard gates pass with:
  *   - 0.0000% r2+l2 overlap
  *   - 0 K6 mask violations (enforced via REAL `config/fsm/static_guards.js` `checkStaticGuards`)
  *   - 0 NaN outputs
- *   - 0 CBF high-throttle / critical-wall bypass leaks
+ *   - 0 CBF high-throttle / critical-wall bypass leaks (including `steal_getaway` & `seated_vehicle_probe_fwd`)
  *   - >= 0.30 open-road cruise throttle (zero false paralysis)
- *   - Real E285 c05..c06 graffiti wall-corner & sky-stare trap handled by `mouse_maze_escape`
+ *   - Real E285 c05..c06 & E286 c07 wall-corner/nadir traps handled by `mouse_maze_escape` (independent 24s budget)
+ *   - Real E286 c08 phantom lockpick nadir abort + 0 accidental `on_foot` Pause/Photo Mode opens
  *
  * Usage:
  *   node config/fsm/crash_regression_gate.mjs
@@ -432,8 +433,246 @@ function runFixture07AlleyWallCornerTrap() {
   return stats;
 }
 
+function runFixture08LoadingDockNadirMazeStarve() {
+  const allRows = loadFixtureRows("08_e286_c07_loading_dock_nadir_maze_starve.jsonl.gz");
+  // Start at t>=37.5s (right after commercial trailer skip, entering KEEP CLEAR loading-dock `-64°` nadir trap!)
+  // with timeoutSec=10.0 (only ~0.4s left when pin #2 fires -> ONLY an independent 24s budget avoids 4s starvation!)
+  const rows = allRows.filter((r) => Number(r.tSec) >= 37.5);
+  const { sandbox, skills, ctx } = createSandbox();
+  const fn = skills.get("lock_and_approach_target");
+  const gen = fn(ctx, { timeoutSec: 10.0 });
+
+  const stats = {
+    rowsTotal: rows.length,
+    mazeFrames: 0,
+    mazeElapsedSec: 0,
+    nadirCureTicks: 0,
+    maxNadirRyAbs: 0,
+    pivotTicks: 0,
+    flipHandTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  let lastT = null;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const t = Number(r.tSec !== undefined ? r.tSec : i * 0.07);
+    const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.07;
+    lastT = t;
+    const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null);
+    const obs = Object.assign({}, r, {
+      dt,
+      s1: r.s1State || r.s1 || "on_foot",
+      motion: r.motion !== undefined ? r.motion : (r.motionEma !== undefined ? r.motionEma : 0),
+      bev,
+      wallPinZeroMotion: Boolean((bev && bev.wallPinZeroMotion) || r.wallPinZeroMotion),
+    });
+    ctx.obs = obs;
+    const step = gen.next();
+    if (step.done) break;
+    const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
+    const tg = String(act.tag || "");
+    if (tg.startsWith("pos:mouse_maze_")) {
+      stats.mazeFrames++;
+      stats.mazeElapsedSec += dt;
+      if (tg === "pos:mouse_maze_pitch_level" && Number(act.ry || 0) < -0.1) {
+        stats.nadirCureTicks++;
+        stats.maxNadirRyAbs = Math.max(stats.maxNadirRyAbs, Math.abs(Number(act.ry || 0)));
+      } else if (tg === "pos:mouse_maze_pivot") {
+        stats.pivotTicks++;
+      } else if (tg === "pos:mouse_maze_flip_hand") {
+        stats.flipHandTicks++;
+      }
+    }
+  }
+  stats.mazeElapsedSec = Number(stats.mazeElapsedSec.toFixed(2));
+  return stats;
+}
+
+function runFixture09PhantomStealNadirPause() {
+  const rows = loadFixtureRows("09_e286_c08_phantom_steal_nadir_pause.jsonl.gz");
+  const stats = {
+    lockpickAbortReason: "",
+    lockpickRelevelTicks: 0,
+    pauseOpenTicks: 0,
+    optionsPressTicks: 0,
+    postStealFrames: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part A: Replay `qte_lockpick` across real `c08` lockpick rows (`t >= 7.0s`) with red-peak match -> MUST abort on nadir slam!
+  {
+    const lpRows = rows.filter((r) => Number(r.tSec) >= 7.0);
+    const { sandbox, skills, ctx } = createSandbox();
+    // Simulate false red-peak chroma on the van door that triggered `lockpick_hold_peak` in E286 c08
+    let lpCallTick = 0;
+    ctx.cv = {
+      match(_roi, sig) {
+        const sid = sig && typeof sig === "object" ? sig.id : String(sig || "");
+        if (sid === "lockpick_r_ring_v1") return 0.72;
+        // Return 0.0 for initial baselineRedScore, then 0.72 hot-red peak during sweep so lockpick_hold_peak engages!
+        if (sid === "lockpick_hot_red_v1") return lpCallTick >= 5 ? 0.72 : 0.0;
+        return 0.0;
+      },
+    };
+    const gen = skills.get("qte_lockpick")(ctx, { timeoutSec: 12.0, waitRingSec: 2.0, redHoldScore: 0.55 });
+    let lastT = null;
+    for (let i = 0; i < lpRows.length; i++) {
+      lpCallTick = i;
+      const r = lpRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.05;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null);
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || r.s1 || "on_foot",
+        motion: 5.0, // Keep motion below 14.0 spin guard to specifically prove NEW nadir pitch-slam abort!
+        bev,
+      });
+      ctx.obs = obs;
+      const step = gen.next();
+      if (step.done) {
+        stats.lockpickAbortReason = step.value && step.value.reason ? String(step.value.reason) : "done";
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
+      if (String(act.tag || "") === "pos:lockpick_relevel_horizon") {
+        stats.lockpickRelevelTicks++;
+      }
+    }
+  }
+
+  // Part B: Replay `steal_and_sell_car` across real `c08` post-steal rows (`t >= 26.5s`, even with stale `__FSM_VEHICLE_EVER_MOVED__=true`!)
+  // -> MUST emit ZERO `pos:menu_atlas_open_pause` and ZERO `options` presses while `s1 === "on_foot"`!
+  {
+    const postRows = rows.filter((r) => Number(r.tSec) >= 26.5 && (r.s1State || r.s1) === "on_foot");
+    const { sandbox, skills, ctx } = createSandbox();
+    sandbox.__FSM_VEHICLE_EVER_MOVED__ = true; // Adversarial stale flag from earlier car!
+    skills.set("steal_car", function* () {
+      return { ok: true, reason: "seated_by_drive_probe", seatedByDriveProbe: true, hotwired: true };
+    });
+    const gen = skills.get("steal_and_sell_car")(ctx, {
+      continuous: false,
+      assumeAtDoor: true,
+      autoMarkPayNSpray: true,
+      useMenuVisualAtlas: true,
+      disableSurvivalReflex: true,
+      postStealGetawaySec: 1.0,
+      maxDriveSlices: 1,
+      driveSliceSec: 1.0,
+    });
+    let lastT = null;
+    for (let i = 0; i < postRows.length; i++) {
+      const r = postRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.05;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null);
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: "on_foot",
+        engineRunning: false,
+        motion: r.motion !== undefined ? r.motion : (r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const step = gen.next();
+      if (step.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
+      stats.postStealFrames++;
+      if (String(act.tag || "") === "pos:menu_atlas_open_pause") stats.pauseOpenTicks++;
+      if (Array.isArray(act.buttons) && act.buttons.includes("options")) stats.optionsPressTicks++;
+    }
+  }
+  return stats;
+}
+
+function runFixture10SeatedProbeCbf() {
+  const rows = loadFixtureRows("10_e286_c01_seated_probe_cbf.jsonl.gz");
+  const probeRows = rows.filter((r) => r.fsmTag === "pos:seated_vehicle_probe_fwd" || Number(r.tSec) >= 74.6);
+  const { sandbox, skills, ctx } = createSandbox();
+  // Trigger `steal_car`'s post-wait `pos:seated_vehicle_probe_fwd` directly by letting lockpick hold peak + k3 hotwire return!
+  skills.set("qte_lockpick", function* () {
+    return { ok: true, reason: "unlocked", heldPeakOnce: true };
+  });
+  skills.set("k3_hotwire", function* () {
+    return { ok: true, reason: "hotwired" };
+  });
+  const gen = skills.get("steal_car")(ctx, {
+    skipWake: true,
+    holdTriSec: 0.10,
+    holdSettleSec: 0.05,
+    waitSeatedSec: 0.15,
+    breakWindowFallback: false,
+  });
+
+  const stats = { frames: 0, blk55: 0, blk225: 0, cbfCuts: 0, r2l2: 0, k6: 0, nan: 0 };
+  let rowIdx = 0;
+  let lastT = null;
+  let inProbePhase = false;
+  for (let i = 0; i < 300; i++) {
+    let obs;
+    if (!inProbePhase) {
+      obs = {
+        dt: 0.05,
+        s1: "on_foot",
+        engineRunning: false,
+        motion: 0.2,
+        minimapDiff: 0.2,
+        flowMagMean: 0.002,
+        rawFrameDiff: 0.2,
+        vehFrac: 0.45,
+        upperHoodLCR: [0.80, 0.80, 0.80],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+      };
+    } else {
+      if (rowIdx >= probeRows.length) break;
+      const r = probeRows[rowIdx++];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.025;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null);
+      obs = Object.assign({}, r, {
+        dt,
+        s1: "on_foot",
+        engineRunning: false,
+        motion: 0.2, // Keep stationary so probe stays active across every real c01 BEV row!
+        minimapDiff: 0.2,
+        flowMagMean: 0.002,
+        rawFrameDiff: 0.2,
+        bev,
+        wallPinZeroMotion: Boolean((bev && bev.wallPinZeroMotion) || r.wallPinZeroMotion),
+      });
+    }
+    ctx.obs = obs;
+    const step = gen.next();
+    if (step.done) break;
+    const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
+    const tg = String(act.tag || "");
+    if (!inProbePhase && (tg === "pos:lockpick_relevel_horizon" || tg === "pos:seated_vehicle_probe_fwd" || tg.indexOf("bev_cbf_") >= 0)) {
+      inProbePhase = true;
+    }
+    if (inProbePhase && (tg === "pos:seated_vehicle_probe_fwd" || tg.indexOf("bev_cbf_") >= 0)) {
+      stats.frames++;
+      if (tg.indexOf("bev_cbf_") >= 0) stats.cbfCuts++;
+      const bev = obs.bev;
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        const r2 = Number(act.r2 || 0);
+        if (cC < 5.5 && r2 >= 0.45) stats.blk55++;
+        if (cC < 2.25 && r2 > 0.01) stats.blk225++;
+      }
+    }
+  }
+  return stats;
+}
+
 // ============================================================================
-// Execute All 7 Permanent Real-PS5 Crash & Trap Regression Gates
+// Execute All 10 Permanent Real-PS5 Crash & Trap Regression Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -572,6 +811,49 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 08: E286 c07 Loading Dock `-64°` Nadir & Mouse-Maze Independent Budget
+{
+  const m = runFixture08LoadingDockNadirMazeStarve();
+  evaluateGate("08", "E286 c07 loading dock nadir + indep 24s maze", m, [
+    ["mazeFrames >= 100", m.mazeFrames >= 100, `got ${m.mazeFrames}`],
+    ["mazeElapsedSec >= 12.0", m.mazeElapsedSec >= 12.0, `got ${m.mazeElapsedSec}s`],
+    ["nadirCureTicks >= 20", m.nadirCureTicks >= 20, `got ${m.nadirCureTicks}`],
+    ["maxNadirRyAbs >= 0.54", m.maxNadirRyAbs >= 0.54, `got ${m.maxNadirRyAbs.toFixed(2)}`],
+    ["pivotTicks >= 50", m.pivotTicks >= 50, `got ${m.pivotTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 09: E286 c08 Phantom Lockpick Nadir Slam + Zero On-Foot Pause/Photo Mode Opens
+{
+  const m = runFixture09PhantomStealNadirPause();
+  evaluateGate("09", "E286 c08 nadir lockpick abort + 0 on_foot pause", m, [
+    ["lockpickAbort == false_ring_nadir_pitch_slam", m.lockpickAbortReason === "false_ring_nadir_pitch_slam", `got ${m.lockpickAbortReason}`],
+    ["lockpickRelevelTicks >= 5", m.lockpickRelevelTicks >= 5, `got ${m.lockpickRelevelTicks}`],
+    ["pauseOpenTicks == 0", m.pauseOpenTicks === 0, `got ${m.pauseOpenTicks}`],
+    ["optionsPressTicks == 0", m.optionsPressTicks === 0, `got ${m.optionsPressTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 10: E286 c01 `pos:seated_vehicle_probe_fwd` Unified BEV CBF Gate
+{
+  const m = runFixture10SeatedProbeCbf();
+  evaluateGate("10", "E286 c01 seated_vehicle_probe_fwd CBF (0 leaks)", m, [
+    ["probeFrames >= 10", m.frames >= 10, `got ${m.frames}`],
+    ["cbfCuts >= 1", m.cbfCuts >= 1, `got ${m.cbfCuts}`],
+    ["blk<5.5&r2>=0.45 == 0", m.blk55 === 0, `got ${m.blk55}`],
+    ["blk<2.25&r2>0.01 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -591,6 +873,12 @@ for (const r of results) {
     detail = `spotSync=${m.spotSync} memSpots=${m.memSpots} bailouts=${m.deadCarBailouts} tri=${m.dismountTri} walk=${m.walkawayTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "07") {
     detail = `trig=${m.trapTriggerSec}s(${m.trapReason}) f=${m.mazeFrames} pitch=${m.pitchCureTicks} piv=${m.pivotTicks} fol=${m.followTicks} de=${m.deadEndsMarked} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "08") {
+    detail = `mazeF=${m.mazeFrames} mazeSec=${m.mazeElapsedSec}s nadir=${m.nadirCureTicks}(ry=${m.maxNadirRyAbs.toFixed(2)}) piv=${m.pivotTicks} flip=${m.flipHandTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "09") {
+    detail = `lpAbort=${m.lockpickAbortReason} relevel=${m.lockpickRelevelTicks} pauseOpen=${m.pauseOpenTicks} opt=${m.optionsPressTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "10") {
+    detail = `f=${m.frames} cbfCuts=${m.cbfCuts} blk55=${m.blk55} blk225=${m.blk225} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

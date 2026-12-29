@@ -1257,18 +1257,27 @@
     };
     const isSeatedCrossModalWp = function (curO) {
       if (c.allowSeatedCrossModal !== true || !curO || isDoorPromptOnFootWp(curO)) return false;
+      if (curO.s1 === "in_combat" || curO.isWanted === true || Number(curO.wantedLevel) > 0) return false;
       const wpEgoVis = Boolean(curO.traffic && curO.traffic.egoCarVisible === true);
       const wpCov = (curO.traffic && Number.isFinite(Number(curO.traffic.egoCarCoverage)))
         ? Number(curO.traffic.egoCarCoverage) : 0;
-      const wpMm = (curO.minimapDiff !== undefined && curO.minimapDiff !== null && Number.isFinite(Number(curO.minimapDiff)))
-        ? Number(curO.minimapDiff) : 0;
+      const wpBev = (curO.bev && typeof curO.bev === "object")
+        ? curO.bev
+        : ((curO.bev25cm && typeof curO.bev25cm === "object") ? curO.bev25cm : null);
+      const wpPitchNadir = Boolean(
+        curO.s1 === "on_foot" &&
+        wpBev && Number.isFinite(Number(wpBev.pitchDeg)) && Number(wpBev.pitchDeg) < -32.0 &&
+        wpCov < 0.35
+      );
+      if (wpPitchNadir) return false;
       if (wpEgoVis && wpCov >= 0.35 && (curO.vehFrac === undefined || Number(curO.vehFrac) >= 0.08)) return true;
-      // v186 (#1575 E216 c12 Giant White Coach Bus): after causal r2 drive confirmation (`__FSM_VEHICLE_EVER_MOVED__`),
-      // allow `s1 === "on_foot"` giant buses/trucks (`cov >= 0.20` even on 1f `egoCarVisible` flicker, or `mm >= 2.5`) to open Map Card for instant "沒有興趣" reject!
+      // v186 (#1575 E216 c12 Giant White Coach Bus) + FSM v224 (#2169 E286 c08):
+      // Require genuine visual car proof (`cov >= 0.20` or `egoCarVisible` when cov omitted) — NEVER bypass on raw `minimapDiff >= 2.5`
+      // while `s1 === "on_foot"` with `egoCarVisible === false && cov === 0` (prevents opening Photo Mode while getting beaten on foot)!
       const hasWpCov = Boolean(curO.traffic && curO.traffic.egoCarCoverage !== undefined && curO.traffic.egoCarCoverage !== null && Number.isFinite(Number(curO.traffic.egoCarCoverage)));
       return Boolean(
         globalThis.__FSM_VEHICLE_EVER_MOVED__ === true &&
-        ((hasWpCov ? wpCov >= 0.20 : wpEgoVis) || wpMm >= 2.5)
+        (hasWpCov ? wpCov >= 0.20 : wpEgoVis)
       );
     };
     const seatedCrossModalOk = isSeatedCrossModalWp(ctx.obs);
@@ -1389,6 +1398,11 @@
       }
 
       const branchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.branchIndex) || 0)));
+      // FSM v224 (#2169 E286 c08): Final live on-foot guard right before opening Pause Menu via navigate_menu_atlas!
+      const liveSeatedCrossOk = isSeatedCrossModalWp(ctx.obs);
+      if (!c.allowOnFoot && !liveSeatedCrossOk && ctx.obs && ctx.obs.s1 === "on_foot") {
+        return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
+      }
       const cardScanOut = { confirmedSellable: false, abortOwnCar: false, abortUnsellable: false, noVehicleOnFoot: false };
       const atlasRes = yield* safeCall(ctx, "navigate_menu_atlas", {
         target: c.target || "給點顏色噴漆店",
@@ -1397,6 +1411,9 @@
         exitAfter: false,
         maxTotalSec: maxAtlasSec,
         cardScanOut: cardScanOut,
+        requireSeatedOrExplicit: true,
+        allowSeatedCrossModal: liveSeatedCrossOk,
+        allowOnFoot: Boolean(c.allowOnFoot),
       });
       if (!atlasRes || !atlasRes.ok) {
         // v160-pit187 (#1284 E187 c04 f=960..1580 Vehicle Map Card capture before closing Map!):
@@ -4523,12 +4540,46 @@
                     return Boolean(C_pr && typeof C_pr.isOnFootDoorPromptVisible === "function" && C_pr.isOnFootDoorPromptVisible(curO));
                   };
                   let abortedProbeDoorPrompt = isDoorPromptProbeNow(ctx.obs);
+                  const probeCbfStateM = {};
                   while (!probeMoved && !abortedProbeDoorPrompt && pt < 1.2 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
                     const pHood = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                       ? ctx.obs.upperHoodLCR
                       : [0.85, 0.85, 0.85];
                     const fwdLx = Number(pHood[1]) < 0.35 ? (Number(pHood[2]) >= Number(pHood[0]) ? 0.35 : -0.35) : 0;
-                    yield { lx: fwdLx, ly: 0, rx: 0, ry: 0, r2: 0.55, l2: 0, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_fwd" };
+                    // FSM v224 (#2169 E286 c01): Route `pos:seated_vehicle_probe_fwd` through unified `__FSM_OPT_A_HELPERS__.computeFinalBevSafetyCBF`!
+                    let mOutLx = fwdLx;
+                    let mOutR2 = 0.55;
+                    let mOutL2 = 0;
+                    let mOutTag = "pos:seated_vehicle_probe_fwd";
+                    const optHelpersMp = globalThis.__FSM_OPT_A_HELPERS__;
+                    const bevMp = (ctx.obs.bev && typeof ctx.obs.bev === "object")
+                      ? ctx.obs.bev
+                      : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+                    if (bevMp && optHelpersMp && typeof optHelpersMp.computeFinalBevSafetyCBF === "function") {
+                      const mDtPre = Math.min(Math.max(stepDt(ctx.obs), 0.005), 0.10);
+                      const mHasEgo = ctx.obs.egoSpeed !== undefined && ctx.obs.egoSpeed !== null && Number.isFinite(Number(ctx.obs.egoSpeed));
+                      const mEgoSpd = mHasEgo ? Math.max(0.0, Number(ctx.obs.egoSpeed)) : 0.0;
+                      const cbfMp = optHelpersMp.computeFinalBevSafetyCBF({
+                        bev: bevMp,
+                        state: probeCbfStateM,
+                        dt: mDtPre,
+                        hasEgoField: mHasEgo,
+                        egoSpeed: mEgoSpd,
+                        actLx: mOutLx,
+                        actR2: mOutR2,
+                        actL2: 0.0,
+                        canBrakeFwd: false,
+                        fwdBrakeCooldownSec: 0.0,
+                        isExempt: false,
+                      });
+                      if (cbfMp && cbfMp.applied) {
+                        mOutLx = cbfMp.lx;
+                        mOutR2 = cbfMp.r2;
+                        mOutL2 = cbfMp.l2;
+                        if (cbfMp.tag) mOutTag = cbfMp.tag;
+                      }
+                    }
+                    yield { lx: mOutLx, ly: 0, rx: 0, ry: 0, r2: mOutR2, l2: mOutL2, buttons: [], stage: "driving", tag: mOutTag };
                     const pdt = stepDt(ctx.obs);
                     pt += pdt;
                     if (isDoorPromptProbeNow(ctx.obs)) {
@@ -6245,14 +6296,31 @@
             } else if (!gSeated || (gHasMm && gMm < 4.0)) {
               getawayHighMmSec = 0;
             }
-            // v186 (#1575 E216 c12 Giant White Coach Bus): during r2-only `pos:steal_getaway`, sustained
-            // `minimapDiff >= 4.0` + `motion >= 3.0 || rfd >= 1.5` for >= 0.65s causally proves driving!
-            if (gHasMm && gMm >= 4.0 && (gMot >= 3.0 || gRfd >= 1.5)) {
+            // v186 (#1575 E216 c12 Giant White Coach Bus) + FSM v224 (#2169 E286 c08):
+            // Require visual vehicle proof (`s1 === "in_vehicle" || egoCarVisible || cov >= 0.20`) AND non-nadir pitch
+            // so on-foot fistfight camera motion (`cov=0, egoVis=false, pitch=-44°`) NEVER latches `__FSM_VEHICLE_EVER_MOVED__`!
+            const gBevRoll = (gObs.bev && typeof gObs.bev === "object")
+              ? gObs.bev
+              : ((gObs.bev25cm && typeof gObs.bev25cm === "object") ? gObs.bev25cm : null);
+            const gCovRoll = (gObs.traffic && Number.isFinite(Number(gObs.traffic.egoCarCoverage)))
+              ? Number(gObs.traffic.egoCarCoverage) : 0;
+            const gNadirOnFootRoll = Boolean(
+              gObs.s1 === "on_foot" &&
+              gBevRoll && Number.isFinite(Number(gBevRoll.pitchDeg)) && Number(gBevRoll.pitchDeg) < -32.0 &&
+              gCovRoll < 0.35
+            );
+            const gBusVisualProof = Boolean(
+              !gNadirOnFootRoll && (
+                gObs.s1 === "in_vehicle" ||
+                (gObs.traffic && (gObs.traffic.egoCarVisible === true || gCovRoll >= 0.20))
+              )
+            );
+            if (gBusVisualProof && gHasMm && gMm >= 4.0 && (gMot >= 3.0 || gRfd >= 1.5)) {
               getawayBusRollSec += gdt;
               if ((getawayBusRollSec + 1e-6) >= 0.65) {
                 globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
               }
-            } else if (gHasMm && gMm < 2.0) {
+            } else if (!gBusVisualProof || (gHasMm && gMm < 2.0)) {
               getawayBusRollSec = 0;
             }
           }
@@ -6308,16 +6376,25 @@
         const confirmedDrivingVehPreMap = Boolean(
           globalThis.__FSM_VEHICLE_EVER_MOVED__ === true
         );
-        // v186 (#1575 E216 c12 Giant White Coach Tour Bus): also allow `stolenCrossModalPreMap` when
-        // `stoleThisCycle && !doorPromptPreMap && confirmedDrivingVehPreMap && ((hasPreMapCov ? preMapCov >= 0.20 : preMapEgoVis) || preMapMm >= 2.5)`
-        // so `s1="on_foot"` giant buses/box-trucks (`cov=0.239..0.328, vf=0.029..0.036, mmd=3.24`) ALWAYS run Map-Card audit for instant "沒有興趣" reject!
+        // v186 (#1575 E216 c12 Giant White Coach Tour Bus) + FSM v224 (#2169 E286 c08):
+        // Allow `stolenCrossModalPreMap` ONLY with real visual vehicle proof (`cov >= 0.20` or `egoCarVisible`),
+        // NEVER on raw `preMapMm >= 2.5` or floor-nadir `pitchDeg < -32°` while `s1 === "on_foot"`!
+        const preMapBev = (ctx.obs && ctx.obs.bev && typeof ctx.obs.bev === "object")
+          ? ctx.obs.bev
+          : ((ctx.obs && ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+        const preMapNadirOnFoot = Boolean(
+          ctx.obs && ctx.obs.s1 === "on_foot" &&
+          preMapBev && Number.isFinite(Number(preMapBev.pitchDeg)) && Number(preMapBev.pitchDeg) < -32.0 &&
+          preMapCov < 0.35
+        );
         const stolenCrossModalPreMap = Boolean(
           stoleThisCycle &&
           ctx.obs &&
           !doorPromptPreMap &&
-          ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" && (
+          !preMapNadirOnFoot &&
+          ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" && ctx.obs.s1 !== "in_combat" && (
             (preMapEgoVis && preMapCov >= 0.35 && (!hasPreMapVf || preMapVf >= 0.08)) ||
-            (confirmedDrivingVehPreMap && ((hasPreMapCov ? preMapCov >= 0.20 : preMapEgoVis) || preMapMm >= 2.5))
+            (confirmedDrivingVehPreMap && (hasPreMapCov ? preMapCov >= 0.20 : preMapEgoVis))
           )
         );
         const uncorroboratedInVehBlip = Boolean(

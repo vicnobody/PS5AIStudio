@@ -438,12 +438,24 @@
       return false;
     }
 
-    // v151-pit178 (#1216/#1217 E178 c01 90° top-down pitch conservation law):
+    function readLockpickBevPitch(obsP) {
+      if (!obsP || typeof obsP !== "object") return null;
+      const b = (obsP.bev && typeof obsP.bev === "object")
+        ? obsP.bev
+        : ((obsP.bev25cm && typeof obsP.bev25cm === "object") ? obsP.bev25cm : null);
+      if (!b || b.pitchDeg === undefined || b.pitchDeg === null) return null;
+      const p = Number(b.pitchDeg);
+      return Number.isFinite(p) ? p : null;
+    }
+
+    // v151-pit178 (#1216/#1217 E178 c01 90° top-down pitch conservation law) + FSM v224 (#2169 E286 c08 `-62°` nadir slam cure):
     // Shared proportional horizon unwind invoked on EVERY non-seated, non-combat `qte_lockpick` exit
-    // (`false_ring_camera_spun`, `lockpick_timeout`, commercial/own-SUV veto, 8-sector timeout) so a
-    // `+2.4 ry·s` spin NEVER leaks across retries! Cap raised `3.00s -> 4.50s` (`-2.16 ry·s` at `ry=-0.48`).
+    // (`false_ring_camera_spun`, `false_ring_nadir_pitch_slam`, `lockpick_timeout`, commercial/own-SUV veto, 8-sector timeout)
+    // so a `+2.4 ry·s` spin NEVER leaks across retries! Also sustains `ry=-0.55` up to `1.40s` when live BEV `pitchDeg < -24°`!
     function* unwindLockpickPitchIfNeeded(minAccRy) {
       const thRy = minAccRy !== undefined ? Number(minAccRy) : 0.14;
+      const initPitchUnw = readLockpickBevPitch(ctx.obs);
+      const nadirUnwNeeded = Boolean(initPitchUnw !== null && initPitchUnw < -24.0);
       if (
         !ctx.obs ||
         ctx.obs.s1 === "in_vehicle" ||
@@ -451,7 +463,7 @@
         ctx.obs.s1 === "map" ||
         ctx.obs.s1 === "in_combat" ||
         isKnockdownStandUpNow(ctx.obs) ||
-        totalAccRy <= thRy
+        (!nadirUnwNeeded && totalAccRy <= thRy)
       ) {
         return false;
       }
@@ -460,11 +472,16 @@
       if (isIgnitionContext && readRingState(getLiveLockpickParams(o)).tdScore >= 0.44) {
         return false;
       }
-      const undoRy = -0.48;
-      const undoSec = Math.min(4.50, Math.max(0.20, (totalAccRy * 0.92) / Math.abs(undoRy)));
+      const undoRy = nadirUnwNeeded ? -0.55 : -0.48;
+      const accUndoSec = totalAccRy > thRy ? ((totalAccRy * 0.92) / Math.abs(undoRy)) : 0;
+      const undoSec = Math.min(4.50, Math.max(nadirUnwNeeded ? 1.40 : 0.20, accUndoSec));
       let rl = 0;
       while (rl < undoSec) {
         if (ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_vehicle" || ctx.obs.s1 === "in_combat" || isKnockdownStandUpNow(ctx.obs))) break;
+        if (nadirUnwNeeded && rl >= 0.20) {
+          const curP = readLockpickBevPitch(ctx.obs);
+          if (curP !== null && curP >= -16.0) break;
+        }
         yield { rx: 0, ry: undoRy, stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
         const rdt = stepDt(ctx.obs);
         rl += rdt;
@@ -632,6 +649,7 @@
     if (isIgnitionContext && !standingOnFootNoCarRed && baselineRedScore >= 0.85) {
       const sectorHoldSec = 0.90; // v210 (#2003): faster 8-sector red-car sweep (1.35 -> 0.90s/sector)
       let secSpinSec = 0;
+      let secNadirSec = 0;
       for (let secIdx = 0; secIdx < 8 && elapsed < o.timeoutSec; secIdx++) {
         const secAngle = (secIdx * Math.PI) / 4;
         const secRx = Math.cos(secAngle);
@@ -668,6 +686,17 @@
             }
           } else {
             secSpinSec = 0;
+          }
+          // FSM v224 (#2169 E286 c08): Abort `lockpick_hold_peak` immediately if free camera slams to floor nadir (`<-35°`) on foot!
+          const secPitch = readLockpickBevPitch(ctx.obs);
+          if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Number(ctx.obs.qteCls || 0) === 0 && secPitch !== null && secPitch < -35.0) {
+            secNadirSec += hdt;
+            if ((secNadirSec + 1e-6) >= (secRy > 0.25 ? 0.25 : 0.45)) {
+              const relevelSecNad = yield* unwindLockpickPitchIfNeeded(0.05);
+              return { ok: false, reason: "false_ring_nadir_pitch_slam", heldPeakOnce: false, totalAccRy: totalAccRy, relevelDone: relevelSecNad, elapsed };
+            }
+          } else {
+            secNadirSec = 0;
           }
           if (checkUnlockedInVehicle(ctx.obs, hdt)) {
             return { ok: true, reason: "unlocked", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45 };
@@ -737,6 +766,7 @@
       let snapBackCount = 0;
       let accRx = 0;
       let accRy = 0;
+      let sweepNadirSec = 0;
       const spinAbortSec = Number(o.falseRingAbortSec);
       while (elapsed < o.timeoutSec) {
         if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
@@ -819,6 +849,7 @@
           const holdRy = Math.sin(holdAngle);
           let hold = 0;
           let holdSpinSec = 0;
+          let holdNadirSec = 0;
           let ringGoneSec = 0;
           let coolOffSec = 0;
           let redClearedSec = 0;
@@ -864,6 +895,18 @@
               }
             } else {
               holdSpinSec = 0;
+            }
+            // FSM v224 (#2169 E286 c08): Real GTA VI door lockpick locks camera horizontally; if free 3D camera slams
+            // `< -35°` nadir while `s1 !== "in_vehicle" && qteCls === 0`, immediately abort `lockpick_hold_peak` & unwind pitch!
+            const holdPitch = readLockpickBevPitch(ctx.obs);
+            if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Number(ctx.obs.qteCls || 0) === 0 && holdPitch !== null && holdPitch < -35.0) {
+              holdNadirSec += hdt;
+              if ((holdNadirSec + 1e-6) >= (holdRy > 0.25 ? 0.25 : 0.45)) {
+                const relevelHoldNad = yield* unwindLockpickPitchIfNeeded(0.05);
+                return { ok: false, reason: "false_ring_nadir_pitch_slam", heldPeakOnce: false, accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelHoldNad, elapsed };
+              }
+            } else {
+              holdNadirSec = 0;
             }
             // 5) 確認解鎖了嗎？
             if (checkUnlockedInVehicle(ctx.obs, hdt)) {
@@ -939,6 +982,17 @@
           }
         } else {
           camSpinSec = 0;
+        }
+        // FSM v224 (#2169 E286 c08): Also abort `lockpick_sweep` when camera slams `< -35°` nadir without entering lockpick UI!
+        const swPitch = readLockpickBevPitch(ctx.obs);
+        if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Number(ctx.obs.qteCls || 0) === 0 && swPitch !== null && swPitch < -35.0) {
+          sweepNadirSec += sdt;
+          if ((sweepNadirSec + 1e-6) >= 0.45) {
+            const relevelSwNad = yield* unwindLockpickPitchIfNeeded(0.05);
+            return { ok: false, reason: "false_ring_nadir_pitch_slam", heldPeakOnce: false, accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelSwNad, elapsed };
+          }
+        } else {
+          sweepNadirSec = 0;
         }
 
         const hasRedDeltaFine = Boolean(

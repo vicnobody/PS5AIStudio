@@ -434,7 +434,12 @@
     // Allow fake sky-stare `in_water` frames (blue sky misclassified as water, `wf<0.12 && pitch>5°`)
     // while strictly resetting non-zombie on REAL water or any vehicle/menu/map/loading/cutscene!
     const fakeSkyInWater = Boolean(s1 === "in_water" && wfPre < 0.12 && wAheadPre < 0.35 && pitchPre > 5.0);
-    if (s1 !== "on_foot" && !fakeSkyInWater) {
+    const wantedPre = Boolean(
+      o.isWanted === true ||
+      Number(o.wantedLevel) > 0 ||
+      (Array.isArray(o.s1ActiveStates) && o.s1ActiveStates.indexOf("is_wanted") >= 0)
+    );
+    if (wantedPre || (s1 !== "on_foot" && !fakeSkyInWater)) {
       resetTrapTracker(tr);
       return { trigger: false, reason: "" };
     }
@@ -514,6 +519,7 @@
     let elapsed = 0.0;
     let openCorridorSec = 0.0;
     let pitchCureSec = 0.0;
+    let pitchCureDir = 0; // +1 = sky down (ry=+0.42), -1 = floor nadir up (ry=-0.55)
     let pitchCureCooldownSec = 0.0;
     let pitchCures = 0;
     let pivotLockSec = 0.0;
@@ -528,12 +534,17 @@
       const dt = stepDt(obs);
       const s1 = String(obs.s1 || obs.s1State || "unknown");
 
-      // Step D: Strict non-zombie reset & immediate exit on vehicle/menu/map/loading/cutscene/real water
-      if (s1 === "in_vehicle" || s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene") {
+      // Step D: Strict non-zombie reset & immediate exit on vehicle/menu/map/loading/cutscene/combat/wanted/real water
+      const wantedNow = Boolean(
+        obs.isWanted === true ||
+        Number(obs.wantedLevel) > 0 ||
+        (Array.isArray(obs.s1ActiveStates) && obs.s1ActiveStates.indexOf("is_wanted") >= 0)
+      );
+      if (s1 === "in_vehicle" || s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || s1 === "in_combat" || wantedNow) {
         return {
           ok: true,
           escaped: false,
-          reason: "interrupt:" + s1,
+          reason: wantedNow && s1 !== "in_combat" ? "interrupt:is_wanted" : ("interrupt:" + s1),
           netDispM: Number(grid.netDispM.toFixed(2)),
           elapsed: Number(elapsed.toFixed(2)),
           handednessFlips: grid.handednessFlips,
@@ -541,11 +552,16 @@
           pitchCures: pitchCures,
         };
       }
-      const wfNow = clamp(readFinite(obs.waterFrac, 0.0), 0.0, 1.0);
+      const bev = readObsBev(obs);
+      const pitchDeg = bev ? readFinite(bev.pitchDeg, 0.0) : 0.0;
+      const hasWfNow = obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac));
+      const wfNow = hasWfNow ? clamp(Number(obs.waterFrac), 0.0, 1.0) : 0.0;
       const mgNow = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
       const wAheadNow = mgNow ? clamp(readFinite(mgNow.waterAhead, 0.0), 0.0, 1.0) : 0.0;
+      // #2164 P2 hardening: omitted waterFrac with s1==="in_water" & pitchDeg<=5° is treated as real water,
+      // while fake sky-stare blue-sky `in_water` (wf<0.12 && wAhead<0.35 && pitchDeg>5°) stays alive for pitch cure!
       const realWaterNow = Boolean(
-        (s1 === "in_water" && (wfNow >= 0.12 || wAheadNow >= 0.35)) ||
+        (s1 === "in_water" && (wfNow >= 0.12 || wAheadNow >= 0.35 || (!hasWfNow && pitchDeg <= 5.0))) ||
         wfNow >= 0.35
       );
       if (realWaterNow) {
@@ -561,8 +577,6 @@
         };
       }
 
-      const bev = readObsBev(obs);
-      const pitchDeg = bev ? readFinite(bev.pitchDeg, 0.0) : 0.0;
       const bfc = bev ? readFinite(bev.bestFwdClearM, 0.0) : 5.0;
       const fsMax = bev ? clamp(readFinite(bev.frontStaticMax, 0.0), 0.0, 1.0) : 0.0;
       const leftM = bev ? readFinite(bev.leftClearM, 0.0) : 2.0;
@@ -574,18 +588,31 @@
         pitchCureCooldownSec = Math.max(0.0, pitchCureCooldownSec - dt);
       }
 
-      // Step A: Sky-Stare (`pitchDeg > +5°`) or Floor-Nadir (`pitchDeg < -24°`) Horizon Cure!
-      // K6-clean `stage: "qte_lockpick"` (`lx=0, ly=0, r2=0, l2=0, buttons=[]`, pure `ry`)!
+      // Step A (FSM v224 #2169 E286 c07 `-64°` floor-nadir cure!):
+      // Floor-Nadir (`pitchDeg < -24°`) sustains `ry = -0.55` up to `1.40s` until `pitchDeg >= -16°` (`0.90s` cooldown);
+      // Sky-Stare (`pitchDeg > +5°`) sustains `ry = +0.42` up to `0.85s` until `pitchDeg <= +2°` (`1.20s` cooldown).
+      // Strictly K6-clean `stage: "qte_lockpick"` (`lx=0, ly=0, r2=0, l2=0, buttons=[]`, pure `ry`)!
       const needSkyDown = pitchDeg > 5.0;
       const needFloorUp = pitchDeg < -24.0;
-      const stillLeveling = pitchCureSec > 0 && ((pitchDeg > 2.0 && pitchCureSec < 0.50) || (pitchDeg < -12.0 && pitchCureSec < 0.50));
-      if ((needSkyDown || needFloorUp || stillLeveling) && pitchCureCooldownSec <= 0 && pitchCureSec < 0.50) {
-        if (pitchCureSec <= 0) pitchCures++;
-        const ryCmd = (needSkyDown || pitchDeg > 2.0) ? 0.42 : -0.42;
+      const maxCureDur = (pitchCureDir < 0 || needFloorUp) ? 1.40 : 0.85;
+      const stillLeveling = Boolean(
+        pitchCureSec > 0 &&
+        pitchCureSec < maxCureDur && (
+          (pitchCureDir > 0 && pitchDeg > 2.0) ||
+          (pitchCureDir < 0 && pitchDeg < -16.0)
+        )
+      );
+      if ((needSkyDown || needFloorUp || stillLeveling) && pitchCureCooldownSec <= 0 && pitchCureSec < maxCureDur) {
+        if (pitchCureSec <= 0) {
+          pitchCures++;
+          pitchCureDir = needFloorUp ? -1 : 1;
+        }
+        const ryCmd = pitchCureDir < 0 ? -0.55 : 0.42;
         pitchCureSec += dt;
-        if (pitchCureSec >= 0.50) {
+        if (pitchCureSec >= maxCureDur) {
+          pitchCureCooldownSec = pitchCureDir < 0 ? 0.90 : 1.20;
           pitchCureSec = 0.0;
-          pitchCureCooldownSec = 1.8;
+          pitchCureDir = 0;
         }
         yield {
           lx: 0,
@@ -601,8 +628,9 @@
         elapsed += dt;
         continue;
       } else if (pitchCureSec > 0) {
+        pitchCureCooldownSec = pitchCureDir < 0 ? 0.90 : 1.20;
         pitchCureSec = 0.0;
-        pitchCureCooldownSec = 1.5;
+        pitchCureDir = 0;
       }
 
       // Optional single low-obstacle vault (`stage: "qte_mash_square"`, 0 K6 masks!) if boxed on all 3 sides >= 2.0s

@@ -978,7 +978,9 @@
     let breakWindowHotwireSkippedEmptyAir = false;
     const noRingReason = Boolean(
       lockpickRes &&
-      (lockpickRes.reason === "timeout_no_ring" || lockpickRes.reason === "false_ring_camera_spun")
+      (lockpickRes.reason === "timeout_no_ring" ||
+        lockpickRes.reason === "false_ring_camera_spun" ||
+        lockpickRes.reason === "false_ring_nadir_pitch_slam")
     );
     const curHood = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
       ? ctx.obs.upperHoodLCR
@@ -1008,7 +1010,9 @@
         ((!o.breakWindowOnlyOnRing || closeDoorProximityConfirmed) && noRingReason))
     );
     const needsCancelCircle = Boolean(
-      lockpickTimedOut && lockpickRes.reason !== "false_ring_camera_spun"
+      lockpickTimedOut &&
+      lockpickRes.reason !== "false_ring_camera_spun" &&
+      lockpickRes.reason !== "false_ring_nadir_pitch_slam"
     );
     // v146-pit173 (#1187 E173 c02) + v150-pit177 (#1209/#1210 E177 c01 dark glass stale `qteCls=1` cure):
     // After `lockpickTimedOut` (no `(R)` ring ever appeared!), veto empty-air `steal_break_window` when
@@ -1591,27 +1595,74 @@
         const hasCarBeforeProbe = Boolean(
           !preProbeIndoorZeroCar && (preProbeEgoVis || preProbeVf >= 0.10 || preProbeMaxR9 >= 0.25 || preProbeRoute)
         );
-        if (!seated && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+        // FSM v224 (#2169 E286 c08): Never run `seated_vehicle_probe_fwd` when clearly on foot with camera slammed
+        // to floor nadir (`pitchDeg < -35°`) and zero visible car (`!preProbeEgoVis && cov < 0.20`)!
+        const preProbeBev = (preProbeObs.bev && typeof preProbeObs.bev === "object")
+          ? preProbeObs.bev
+          : ((preProbeObs.bev25cm && typeof preProbeObs.bev25cm === "object") ? preProbeObs.bev25cm : null);
+        const preProbeCov = (preProbeObs.traffic && Number.isFinite(Number(preProbeObs.traffic.egoCarCoverage)))
+          ? Number(preProbeObs.traffic.egoCarCoverage) : 0;
+        const preProbeNadirNoCar = Boolean(
+          preProbeObs.s1 === "on_foot" &&
+          preProbeBev && Number.isFinite(Number(preProbeBev.pitchDeg)) && Number(preProbeBev.pitchDeg) < -35.0 &&
+          !preProbeEgoVis && preProbeCov < 0.20
+        );
+        if (!seated && !preProbeNadirNoCar && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
           let probeT = 0;
           let probeMoveSec = 0;
           let probeBurstCount = 0;
           let probePrevWasBurst = false;
+          const probeCbfState = {};
           while (probeT < 1.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
             const pObs = ctx.obs || {};
             const pHood = Array.isArray(pObs.upperHoodLCR) && pObs.upperHoodLCR.length >= 3
               ? pObs.upperHoodLCR
               : [0.85, 0.85, 0.85];
             const pLx = Number(pHood[1]) < 0.35 ? (Number(pHood[2]) >= Number(pHood[0]) ? 0.35 : -0.35) : 0;
+            // FSM v224 (#2169 E286 c01): Route `pos:seated_vehicle_probe_fwd` through unified `__FSM_OPT_A_HELPERS__.computeFinalBevSafetyCBF`
+            // so blocked BEV walls (`cC < 5.5m` / `< 2.25m`) NEVER receive un-gated `r2 = 0.55`!
+            let pOutLx = pLx;
+            let pOutR2 = 0.55;
+            let pOutL2 = 0;
+            let pOutTag = "pos:seated_vehicle_probe_fwd";
+            const optHelpersPr = globalThis.__FSM_OPT_A_HELPERS__;
+            const bevPr = (pObs.bev && typeof pObs.bev === "object")
+              ? pObs.bev
+              : ((pObs.bev25cm && typeof pObs.bev25cm === "object") ? pObs.bev25cm : null);
+            if (bevPr && optHelpersPr && typeof optHelpersPr.computeFinalBevSafetyCBF === "function") {
+              const pDtPre = Math.min(Math.max(stepDt(pObs), 0.005), 0.10);
+              const pHasEgo = pObs.egoSpeed !== undefined && pObs.egoSpeed !== null && Number.isFinite(Number(pObs.egoSpeed));
+              const pEgoSpd = pHasEgo ? Math.max(0.0, Number(pObs.egoSpeed)) : 0.0;
+              const cbfPr = optHelpersPr.computeFinalBevSafetyCBF({
+                bev: bevPr,
+                state: probeCbfState,
+                dt: pDtPre,
+                hasEgoField: pHasEgo,
+                egoSpeed: pEgoSpd,
+                actLx: pOutLx,
+                actR2: pOutR2,
+                actL2: 0.0,
+                canBrakeFwd: false,
+                fwdBrakeCooldownSec: 0.0,
+                isExempt: false,
+              });
+              if (cbfPr && cbfPr.applied) {
+                pOutLx = cbfPr.lx;
+                pOutR2 = cbfPr.r2;
+                pOutL2 = cbfPr.l2;
+                if (cbfPr.tag) pOutTag = cbfPr.tag;
+              }
+            }
             yield {
-              lx: pLx,
+              lx: pOutLx,
               ly: 0,
               rx: 0,
               ry: 0,
-              r2: 0.55,
-              l2: 0,
+              r2: pOutR2,
+              l2: pOutL2,
               buttons: [],
               stage: "driving",
-              tag: "pos:seated_vehicle_probe_fwd",
+              tag: pOutTag,
             };
             const pdt = stepDt(ctx.obs);
             probeT += pdt;
