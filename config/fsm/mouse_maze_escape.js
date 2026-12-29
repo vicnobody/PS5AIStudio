@@ -737,12 +737,26 @@
     }
     const bevPre = readObsBev(o);
     const pitchPre = bevPre ? readFinite(bevPre.pitchDeg, 0.0) : 0.0;
-    const wfPre = readFinite(o.waterFrac, 0.0);
+    const hasWfPre = o.waterFrac !== undefined && o.waterFrac !== null && Number.isFinite(Number(o.waterFrac));
+    const wfPre = hasWfPre ? readFinite(o.waterFrac, 0.0) : 0.0;
     const mgPre = (o.minimapGeo && typeof o.minimapGeo === "object") ? o.minimapGeo : null;
     const wAheadPre = mgPre ? clamp(readFinite(mgPre.waterAhead, 0.0), 0.0, 1.0) : 0.0;
+    const wLeftPre = mgPre ? clamp(readFinite(mgPre.waterLeft, 0.0), 0.0, 1.0) : 0.0;
+    const wRightPre = mgPre ? clamp(readFinite(mgPre.waterRight, 0.0), 0.0, 1.0) : 0.0;
+    const landConfPre = mgPre ? clamp(readFinite(mgPre.landConf, 0.0), 0.0, 1.0) : 0.0;
     // Allow fake sky-stare `in_water` frames (blue sky misclassified as water, `wf<0.12 && pitch>5°`)
+    // AND FSM v225l (#2375 P0 #2 — E296 c05 dry warehouse wall-pin sky-stare `wf<0.02 && landConf>=0.35 && wA/wL/wR<0.08`)
     // while strictly resetting non-zombie on REAL water or any vehicle/menu/map/loading/cutscene!
-    const fakeSkyInWater = Boolean(s1 === "in_water" && wfPre < 0.12 && wAheadPre < 0.35 && pitchPre > 5.0);
+    const dryLandFalseWaterPre = Boolean(
+      s1 === "in_water" &&
+      hasWfPre && wfPre < 0.02 &&
+      landConfPre >= 0.35 &&
+      wAheadPre < 0.08 && wLeftPre < 0.08 && wRightPre < 0.08
+    );
+    const fakeSkyInWater = Boolean(
+      dryLandFalseWaterPre ||
+      (s1 === "in_water" && wfPre < 0.12 && wAheadPre < 0.35 && pitchPre > 5.0)
+    );
     const wantedPre = Boolean(
       o.isWanted === true ||
       Number(o.wantedLevel) > 0 ||
@@ -859,12 +873,15 @@
     // to a continuous single-direction `180°` yaw turn (`tag: "pos:mouse_maze_pivot"`), suppressing `pitch_level <->
     // pivot` oscillation until a deep `>= 4.5m` open corridor appears ahead, then walk briskly out!
     let alcoveBlockedSec = 0.0;
+    let singleWallStallSec = 0.0;
+    let singleWallSawPitchExt = false;
     let alcoveRefX = 0.0;
     let alcoveRefY = 0.0;
     let alcovePitchBounces = 0;
     let alcoveTurnActive = false;
     let alcoveTurnDir = -grid.handedness;
     let alcoveTurnElapsedSec = 0.0;
+    let alcovePitchLevelSec = 0.0;
     let alcoveOpenConfirmSec = 0.0;
     let alcoveWalkoutSec = 0.0;
     let alcoveCooldownSec = 0.0;
@@ -899,11 +916,24 @@
       const wfNow = hasWfNow ? clamp(Number(obs.waterFrac), 0.0, 1.0) : 0.0;
       const mgNow = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
       const wAheadNow = mgNow ? clamp(readFinite(mgNow.waterAhead, 0.0), 0.0, 1.0) : 0.0;
+      const wLeftNow = mgNow ? clamp(readFinite(mgNow.waterLeft, 0.0), 0.0, 1.0) : 0.0;
+      const wRightNow = mgNow ? clamp(readFinite(mgNow.waterRight, 0.0), 0.0, 1.0) : 0.0;
+      const landConfNow = mgNow ? clamp(readFinite(mgNow.landConf, 0.0), 0.0, 1.0) : 0.0;
+      // FSM v225l (#2375 P0 #2 — E296 c05 dry-land sky-stare `in_water` veto):
+      // Dry concrete city blocks (`waterFrac < 0.02 && landConf >= 0.35 && wA/wL/wR < 0.08`) are NEVER real water!
+      const dryLandFalseWaterNow = Boolean(
+        s1 === "in_water" &&
+        hasWfNow && wfNow < 0.02 &&
+        landConfNow >= 0.35 &&
+        wAheadNow < 0.08 && wLeftNow < 0.08 && wRightNow < 0.08
+      );
       // #2164 P2 hardening: omitted waterFrac with s1==="in_water" & pitchDeg<=5° is treated as real water,
-      // while fake sky-stare blue-sky `in_water` (wf<0.12 && wAhead<0.35 && pitchDeg>5°) stays alive for pitch cure!
+      // while fake sky-stare blue-sky `in_water` (wf<0.12 && wAhead<0.35 && pitchDeg>5°) & dry-land veto stay alive!
       const realWaterNow = Boolean(
-        (s1 === "in_water" && (wfNow >= 0.12 || wAheadNow >= 0.35 || (!hasWfNow && pitchDeg <= 5.0))) ||
-        wfNow >= 0.35
+        !dryLandFalseWaterNow && (
+          (s1 === "in_water" && (wfNow >= 0.12 || wAheadNow >= 0.35 || (!hasWfNow && pitchDeg <= 5.0))) ||
+          wfNow >= 0.35
+        )
       );
       if (realWaterNow) {
         return {
@@ -938,8 +968,10 @@
       const blockedSidesCount = (centerAlcoveM < 2.5 ? 1 : 0) + (leftM < 2.5 ? 1 : 0) + (rightM < 2.5 ? 1 : 0);
       const dispSinceAlcoveAnchor = Math.hypot((Number(grid.x) || 0) - alcoveRefX, (Number(grid.y) || 0) - alcoveRefY);
       if (dispSinceAlcoveAnchor >= 2.0) {
-        // Genuine walking displacement along a corridor or lot perimeter -> reset alcove anchor cleanly!
+        // Genuine walking displacement along a corridor or lot perimeter -> reset alcove & single-wall anchor cleanly!
         alcoveBlockedSec = 0.0;
+        singleWallStallSec = 0.0;
+        singleWallSawPitchExt = false;
         alcovePitchBounces = 0;
         alcoveRefX = Number(grid.x) || 0;
         alcoveRefY = Number(grid.y) || 0;
@@ -953,32 +985,53 @@
         } else if (bfc >= 4.5 && centerAlcoveM >= 4.5 && blockedSidesCount === 0) {
           alcoveBlockedSec = Math.max(0.0, alcoveBlockedSec - dt * 1.5);
         }
+        // FSM v225l (#2375 P0 #2 — E296 c05 single-wall warehouse pin + sky-stare breakout):
+        // Track sustained single-wall (`blockedSidesCount >= 1 || bfc < 3.0 || wp`) stall within `< 2.0m` anchor!
+        if (blockedSidesCount >= 1 || bfc < 3.0 || wp) {
+          singleWallStallSec += dt;
+          if (pitchDeg > 8.0 || pitchDeg < -24.0) singleWallSawPitchExt = true;
+        } else if (bfc >= 4.5 && centerAlcoveM >= 4.5 && blockedSidesCount === 0 && pitchDeg >= -16.0 && pitchDeg <= 5.0) {
+          singleWallStallSec = Math.max(0.0, singleWallStallSec - dt * 1.5);
+        }
       }
 
-      // Trigger committed single-direction 180° alcove breakout turn after >= 4.0s squeezed/bouncing
-      // with < 2.0m true 2D displacement (or >= 2 pitch-level bounces within < 2.0m)!
+      // Trigger committed single-direction 150°..180° breakout turn after:
+      //  (a) >= 4.0s squeezed/bouncing in 2+ side alcove (or >= 2 pitch-level bounces within < 2.0m), OR
+      //  (b) FSM v225l: >= 5.0s single-wall stall (`blockedSidesCount >= 1 || bfc < 3.0 || wp`) with `< 2.0m`
+      //      anchor displacement AND sky/nadir pitch (`pitchDeg > 8° || pitchDeg < -24°` or `singleWallSawPitchExt`)!
+      const singleWallSkyBreakoutReady = Boolean(
+        (singleWallStallSec + 1e-6) >= 5.0 &&
+        dispSinceAlcoveAnchor < 2.0 &&
+        (singleWallSawPitchExt || pitchDeg > 8.0 || pitchDeg < -22.0)
+      );
       if (
         !alcoveTurnActive &&
         alcoveWalkoutSec <= 0 &&
-        alcoveCooldownSec <= 0 &&
-        (alcoveBlockedSec >= 4.0 || (alcovePitchBounces >= 2 && dispSinceAlcoveAnchor < 2.0 && alcoveBlockedSec >= 2.0))
+        alcoveCooldownSec <= 0 && (
+          alcoveBlockedSec >= 4.0 ||
+          (alcovePitchBounces >= 2 && dispSinceAlcoveAnchor < 2.0 && alcoveBlockedSec >= 2.0) ||
+          singleWallSkyBreakoutReady
+        )
       ) {
         alcoveTurnActive = true;
         alcoveBreakouts++;
         alcoveTurnElapsedSec = 0.0;
+        alcovePitchLevelSec = 0.0;
         alcoveOpenConfirmSec = 0.0;
         alcoveBlockedSec = 0.0;
+        singleWallStallSec = 0.0;
+        singleWallSawPitchExt = false;
         alcovePitchBounces = 0;
         alcoveRefX = Number(grid.x) || 0;
         alcoveRefY = Number(grid.y) || 0;
         pitchCureSec = 0.0;
         pitchCureDir = 0;
-        // Pick ONE locked turn direction biased toward brighter/wider exit (never oscillating!)
+        // Pick ONE locked away-from-wall turn direction biased toward brighter/wider exit (never oscillating!)
         const rampBrightBias = computeGarageRampLightBias(obs);
-        if (Math.abs(rampBrightBias) >= 0.06) {
-          alcoveTurnDir = rampBrightBias >= 0 ? 1 : -1;
-        } else if (Math.abs(rightM - leftM) >= 1.2) {
+        if (Math.abs(rightM - leftM) >= 0.8) {
           alcoveTurnDir = rightM > leftM ? 1 : -1;
+        } else if (Math.abs(rampBrightBias) >= 0.06) {
+          alcoveTurnDir = rampBrightBias >= 0 ? 1 : -1;
         } else {
           alcoveTurnDir = -grid.handedness;
         }
@@ -986,6 +1039,25 @@
       }
 
       if (alcoveTurnActive) {
+        // FSM v225l: If staring up at sky (`pitchDeg > 8°`) at breakout entry, force pitch-down to `0°` FIRST (<= 0.85s)
+        // via K6-clean `qte_lockpick` so BEV sees the true corridor before executing the committed 150°..180° yaw turn!
+        if (alcoveTurnElapsedSec <= 1e-6 && pitchDeg > 8.0 && alcovePitchLevelSec < 0.85) {
+          if (alcovePitchLevelSec <= 1e-6) pitchCures++;
+          alcovePitchLevelSec += dt;
+          yield {
+            lx: 0,
+            ly: 0,
+            rx: 0,
+            ry: 0.42,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "qte_lockpick",
+            tag: "pos:mouse_maze_pitch_level",
+          };
+          elapsed += dt;
+          continue;
+        }
         alcoveTurnElapsedSec += dt;
         const deepExitAhead = Boolean(
           centerAlcoveM >= 4.5 &&

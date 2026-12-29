@@ -3762,7 +3762,291 @@ function runFixture35EvadePoliceOpenLotAndRev15s() {
 }
 
 // ============================================================================
-// Execute All 35 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E295 Gates
+// Gate 36 (FSM v225l): Real E296 c01 Macan SUV `△ 複製鑰匙` — `pos:steal_key_clone_tri`
+// Opens `(R)` Ring (`qteCls=1`), Calls `qte_lockpick` (`isKeyCloneAttempt:true`),
+// Sweeps & Unlocks (`car_stolen`), ZERO `□` Smash! (Both Entry L588 & Retry L1219!)
+// ============================================================================
+function runFixture36KeyCloneOpenRingSolve() {
+  const rows = loadFixtureRows("36_e296_c01_keyclone_open_ring_solve.jsonl.gz");
+  const stats = {
+    rows: rows.length,
+    entryTriTicks: 0,
+    entrySweepTicks: 0,
+    entrySquarePresses: 0,
+    entryStolenOk: false,
+    retryTriTicks: 0,
+    retrySweepTicks: 0,
+    retrySquarePresses: 0,
+    retryStolenOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 36A: Entry key-clone branch (`L588`) starting directly on real `c01` rows where `複製鑰匙` OCR is live
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    let sweepSeen = 0;
+    let unlocked = false;
+    ctx.cv = {
+      match: (_roi, sig) => {
+        if (!sig) return 0.0;
+        if (sig.id === "lockpick_r_ring_v1") return unlocked ? 0.0 : 0.52; // daylight SUV window score in [0.45..0.64]
+        if (sig.id === "lockpick_hot_red_v1") return (!unlocked && sweepSeen >= 8) ? 0.72 : 0.0;
+        return 0.0;
+      },
+    };
+    const kcStartIdx = Math.max(0, rows.findIndex((r) => Array.isArray(r.v3LiveOCRSample) && r.v3LiveOCRSample.some((t) => String(t).indexOf("複製鑰匙") >= 0)));
+    const gen = skills.get("steal_car")(ctx, { skipWake: true, assumeAtDoor: true });
+    let holdPeakCount = 0;
+    let res = null;
+    for (let i = 0; i < 260; i++) {
+      const r = rows[Math.min(rows.length - 1, kcStartIdx + i)];
+      if (holdPeakCount >= 6) unlocked = true;
+      const obs = Object.assign({}, r, {
+        dt: 0.08,
+        s1: unlocked ? "in_vehicle" : "on_foot",
+        engineRunning: unlocked,
+        vehFrac: Number(r.vehFrac || 0.30),
+        qteCls: unlocked ? 0 : (stats.entryTriTicks >= 20 ? 1 : Number(r.qteCls || 0)),
+        v3LiveOCRSample: unlocked ? [] : (r.v3LiveOCRSample || ["△ 複製鑰匙", "□ 破窗"]),
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) { res = st.value; break; }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const btns = Array.isArray(act.buttons) ? act.buttons : [];
+      if (btns.indexOf("square") >= 0) stats.entrySquarePresses++;
+      if (tg === "pos:steal_key_clone_tri" && btns.indexOf("triangle") >= 0) stats.entryTriTicks++;
+      if (tg === "lockpick_sweep" || tg === "lockpick_fine") { stats.entrySweepTicks++; sweepSeen++; }
+      if (tg === "lockpick_hold_peak") { stats.entrySweepTicks++; holdPeakCount++; }
+    }
+    stats.entryStolenOk = Boolean(res && res.ok === true && res.reason === "car_stolen" && res.keyCloneDetected === true && res.brokeWindow === false);
+  }
+
+  // Part 36B: Post-timeout key-clone retry branch (`L1219`), reproducing exact `E296 c01 t=20.9..29.5s`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    let inRetryPhase = false;
+    let sweepSeen = 0;
+    let holdPeakCount = 0;
+    let unlocked = false;
+    ctx.cv = {
+      match: (_roi, sig) => {
+        if (!sig) return 0.0;
+        if (!inRetryPhase) return 0.0; // Initial lockpick_wait_ring sees NO ring -> times out into L1219!
+        if (sig.id === "lockpick_r_ring_v1") return unlocked ? 0.0 : 0.50;
+        if (sig.id === "lockpick_hot_red_v1") return (!unlocked && sweepSeen >= 8) ? 0.72 : 0.0;
+        return 0.0;
+      },
+    };
+    const gen = skills.get("steal_car")(ctx, { skipWake: true, assumeAtDoor: true, holdTriSec: 0.4, holdSettleSec: 0.2, lockpickWaitSec: 0.5 });
+    let res = null;
+    for (let i = 0; i < 320; i++) {
+      const r = rows[Math.min(rows.length - 1, i)];
+      if (holdPeakCount >= 6) unlocked = true;
+      const obs = Object.assign({}, r, {
+        dt: 0.08,
+        s1: unlocked ? "in_vehicle" : "on_foot",
+        engineRunning: unlocked,
+        vehFrac: Number(r.vehFrac || 0.30),
+        qteCls: unlocked ? 0 : (inRetryPhase && stats.retryTriTicks >= 20 ? 1 : 0),
+        v3LiveOCRSample: unlocked ? [] : (i >= 4 ? ["△ 複製鑰匙", "□ 破窗"] : (r.v3LiveOCRSample || [])),
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) { res = st.value; break; }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const btns = Array.isArray(act.buttons) ? act.buttons : [];
+      if (btns.indexOf("square") >= 0) stats.retrySquarePresses++;
+      if (tg === "pos:steal_key_clone_tri" && btns.indexOf("triangle") >= 0) {
+        stats.retryTriTicks++;
+        inRetryPhase = true;
+      }
+      if (inRetryPhase && (tg === "lockpick_sweep" || tg === "lockpick_fine")) { stats.retrySweepTicks++; sweepSeen++; }
+      if (inRetryPhase && tg === "lockpick_hold_peak") { stats.retrySweepTicks++; holdPeakCount++; }
+    }
+    stats.retryStolenOk = Boolean(res && res.ok === true && res.reason === "car_stolen" && res.keyCloneDetected === true && res.brokeWindow === false);
+  }
+  return stats;
+}
+
+// ============================================================================
+// Gate 37 (FSM v225l): Real E296 c05 Warehouse Single-Wall Pin + Dry-Land
+// Sky-Stare `in_water` Veto + Real E296 c08 Carless Railroad-Track Street Bias
+// ============================================================================
+function runFixture37WarehouseWallpinSkyInWaterAndTracks() {
+  const rows = loadFixtureRows("37_e296_c05_warehouse_wallpin_sky_inwater.jsonl.gz");
+  const c05Rows = rows.filter((r) => r.src === "c05_wall");
+  const c08Rows = rows.filter((r) => r.src === "c08_tracks");
+  const stats = {
+    c05Frames: 0,
+    dryInWaterInterrupts: 0,
+    c05PitchTicks: 0,
+    survFalseWaterHits: 0,
+    swimDryAbortSec: null,
+    singleWallPitchTicks: 0,
+    singleWallPivotLeftTicks: 0,
+    singleWallWalkoutTicks: 0,
+    trackRightBiasTicks: 0,
+    realWaterInterruptOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 37A: Real E296 `c05` warehouse rows (including all dry-land `s1="in_water"` frames!)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("mouse_maze_escape")(ctx, { maxDurationSec: 30.0, exitDispM: 25.0 });
+    let lastT = null;
+    for (let i = 0; i < c05Rows.length; i++) {
+      const r = c05Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.08;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State || "on_foot", bev });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "interrupt_in_water") stats.dryInWaterInterrupts++;
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c05Frames++;
+      if (String(act.tag || "") === "pos:mouse_maze_pitch_level") stats.c05PitchTicks++;
+    }
+
+    // Also verify survival `isInWaterNow` returns false on ALL dry-land `c05` `s1="in_water"` rows
+    // AND `swim_to_shore_sf` fast-aborts within `<= 1.2s` if ever entered!
+    const dryWaterRows = c05Rows.filter((r) => r.s1State === "in_water");
+    const S = sandbox.__FSM_SURVIVAL_SF__;
+    for (let i = 0; i < dryWaterRows.length; i++) {
+      const r = dryWaterRows[i];
+      const obsW = Object.assign({}, r, { dt: 0.05, s1: "in_water", bev: r.bev25cm || null });
+      ctx.stepCount = i + 1;
+      if (S && typeof S.isInWaterNow === "function" && S.isInWaterNow(obsW, ctx)) {
+        stats.survFalseWaterHits++;
+      }
+    }
+    const genSw = skills.get("swim_to_shore_sf")(ctx, { maxDurationSec: 8.0 });
+    let swT = 0;
+    for (let i = 0; i < 60 && dryWaterRows.length > 0; i++) {
+      const r = dryWaterRows[i % dryWaterRows.length];
+      const obsSw = Object.assign({}, r, { dt: 0.05, s1: "in_water", bev: r.bev25cm || null });
+      ctx.obs = obsSw;
+      const st = genSw.next();
+      if (st.done) {
+        if (st.value && st.value.falseWaterAborted === true) stats.swimDryAbortSec = Number(swT.toFixed(2));
+        break;
+      }
+      checkActionInvariants(sandbox, ctx, obsSw, st.value, stats);
+      swT += 0.05;
+    }
+  }
+
+  // Part 37B: Single-wall (`blockedSidesCount === 1`, right wall `R=1.0m, L=5.0m, bfc=2.6m`) + `<2.0m` displacement +
+  // upward sky-pitch (`pitchDeg=+14°`) for `>= 5.0s` -> pitch-down FIRST, then committed away-from-wall LEFT turn + walkout!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("mouse_maze_escape")(ctx, { maxDurationSec: 20.0, exitDispM: 20.0 });
+    let curPitch = 14.0;
+    let turnedTicks = 0;
+    for (let i = 0; i < 240; i++) {
+      const openNow = turnedTicks >= 34;
+      const obs = {
+        dt: 0.05, s1: "on_foot", egoSpeed: 0.0, flowMagMean: 0.001, waterFrac: 0.0, roadFrac: 0.15,
+        minimapGeo: { landConf: 0.92, roadAhead: 0.5, waterAhead: 0, waterLeft: 0, waterRight: 0, landBearing: 0 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: !openNow, cmdArcClearM: openNow ? 8.0 : 2.6, bestFwdClearM: openNow ? 8.0 : 2.6,
+          leftClearM: 5.5, rightClearM: openNow ? 5.5 : 1.0,
+          fwdArcClearM: openNow ? [6, 7, 8, 8, 8, 7, 6] : [5.5, 4.5, 3.5, 2.6, 2.6, 1.5, 1.0],
+          frontStaticMax: openNow ? 0.10 : 0.40, pitchDeg: curPitch, wallPinZeroMotion: !openNow,
+        },
+      };
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      if (tg === "pos:mouse_maze_pitch_level" && Number(act.ry || 0) > 0.2) {
+        stats.singleWallPitchTicks++;
+        curPitch = Math.max(0.0, curPitch - 2.0);
+      } else if (i < 110 && curPitch < 14.0) {
+        curPitch = Math.min(14.0, curPitch + 0.4); // persistent upward sky-stare before breakout
+      }
+      if (i >= 100 && tg === "pos:mouse_maze_pivot" && Number(act.rx || 0) < -0.2) {
+        stats.singleWallPivotLeftTicks++;
+        turnedTicks++;
+      }
+      if (tg === "pos:mouse_maze_alcove_walkout") stats.singleWallWalkoutTicks++;
+    }
+  }
+
+  // Part 37C: Real E296 `c08` carless railroad tracks (`cars=[]`, bare center, paved street on right) -> biases right after 15s!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    sandbox.__FSM_NO_CAR_TRACK_SEC__ = 0.0;
+    let gen = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 25.0, acquireMaxSec: 25.0 });
+    let simT = 0;
+    for (let i = 0; i < 420 && c08Rows.length > 0; i++) {
+      const r = c08Rows[i % c08Rows.length];
+      const hoodWalk = (i % 2 === 0) ? [0.70, 0.85, 0.72] : [0.88, 0.72, 0.90];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "on_foot", egoSpeed: 0.16, motion: 8.5, minimapDiff: 8.5, flowMagMean: 0.04, rawFrameDiff: 12.0,
+        vehFrac: 0.0, upperHoodLCR: hoodWalk,
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.10, 0.85, 0.95, 0.95],
+        traffic: { cars: [], parkedCarTarget: { present: false }, egoCarVisible: false },
+        minimapGeo: { landConf: 0.95, roadAhead: 0.05, roadLeft: 0.0, roadRight: 0.85, waterAhead: 0, waterLeft: 0, waterRight: 0, landBearing: 0.15 },
+        bev: { bev3dVoxelActive: true, cmdArcBlocked: false, cmdArcClearM: 10.0, bestFwdClearM: 10.0, leftClearM: 6.0, rightClearM: 6.0, frontStaticMax: 0.05, pitchDeg: 0.0 },
+      });
+      ctx.obs = obs;
+      let st = gen.next();
+      if (st.done) {
+        gen = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 25.0, acquireMaxSec: 25.0 });
+        st = gen.next();
+        if (st.done) break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      simT += 0.05;
+      if (simT >= 15.2 && String(act.tag || "") === "pos:lock_acquire_target" && Number(act.lx || 0) >= 0.45 && Number(act.rx || 0) >= 0.20) {
+        stats.trackRightBiasTicks++;
+      }
+    }
+  }
+
+  // Part 37D: Safety negative check — REAL water (`wf=0.45, wA=0.80, landConf=0.10`) MUST STILL interrupt!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("mouse_maze_escape")(ctx, { maxDurationSec: 5.0 });
+    const realW = {
+      dt: 0.05, s1: "in_water", waterFrac: 0.45,
+      minimapGeo: { landConf: 0.10, waterAhead: 0.80, waterLeft: 0.70, waterRight: 0.70, roadAhead: 0 },
+      bev: { bev3dVoxelActive: true, pitchDeg: 0.0, bestFwdClearM: 8.0 },
+    };
+    ctx.obs = realW;
+    const st = gen.next();
+    const S = sandbox.__FSM_SURVIVAL_SF__;
+    let survTrue = false;
+    for (let k = 1; k <= 34; k++) {
+      ctx.stepCount = k;
+      if (S && typeof S.isInWaterNow === "function" && S.isInWaterNow(realW, ctx)) {
+        survTrue = true;
+        break;
+      }
+    }
+    stats.realWaterInterruptOk = Boolean(st.done && st.value && st.value.reason === "interrupt_in_water" && survTrue);
+  }
+  return stats;
+}
+
+// ============================================================================
+// Execute All 37 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E296 Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -4394,6 +4678,44 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 36: FSM v225l Real E296 c01 Macan `△ 複製鑰匙` Open `(R)` Ring Solve (Entry L588 & Retry L1219)
+{
+  const m = runFixture36KeyCloneOpenRingSolve();
+  evaluateGate("36", "E296 c01 key-clone (R) ring solve", m, [
+    ["rows >= 300", m.rows >= 300, `got ${m.rows}`],
+    ["entryTriTicks >= 20", m.entryTriTicks >= 20, `got ${m.entryTriTicks}`],
+    ["entrySweepTicks >= 5", m.entrySweepTicks >= 5, `got ${m.entrySweepTicks}`],
+    ["entrySquarePresses == 0", m.entrySquarePresses === 0, `got ${m.entrySquarePresses}`],
+    ["entryStolenOk == true", m.entryStolenOk === true, `got ${m.entryStolenOk}`],
+    ["retryTriTicks >= 15", m.retryTriTicks >= 15, `got ${m.retryTriTicks}`],
+    ["retrySweepTicks >= 5", m.retrySweepTicks >= 5, `got ${m.retrySweepTicks}`],
+    ["retrySquarePresses == 0", m.retrySquarePresses === 0, `got ${m.retrySquarePresses}`],
+    ["retryStolenOk == true", m.retryStolenOk === true, `got ${m.retryStolenOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 37: FSM v225l Real E296 c05 Warehouse Single-Wall Pin + Dry Sky-Stare `in_water` + c08 Railroad Street Bias
+{
+  const m = runFixture37WarehouseWallpinSkyInWaterAndTracks();
+  evaluateGate("37", "E296 c05 wallpin+sky water + c08 tracks", m, [
+    ["c05Frames >= 200", m.c05Frames >= 200, `got ${m.c05Frames}`],
+    ["dryInWaterInterrupts == 0", m.dryInWaterInterrupts === 0, `got ${m.dryInWaterInterrupts}`],
+    ["survFalseWaterHits == 0", m.survFalseWaterHits === 0, `got ${m.survFalseWaterHits}`],
+    ["swimDryAbortSec <= 1.2", m.swimDryAbortSec !== null && m.swimDryAbortSec <= 1.2, `got ${m.swimDryAbortSec}s`],
+    ["singleWallPitchTicks >= 1", m.singleWallPitchTicks >= 1, `got ${m.singleWallPitchTicks}`],
+    ["singleWallPivotLeftTicks >= 15", m.singleWallPivotLeftTicks >= 15, `got ${m.singleWallPivotLeftTicks}`],
+    ["singleWallWalkoutTicks >= 10", m.singleWallWalkoutTicks >= 10, `got ${m.singleWallWalkoutTicks}`],
+    ["trackRightBiasTicks >= 15", m.trackRightBiasTicks >= 15, `got ${m.trackRightBiasTicks}`],
+    ["realWaterInterruptOk == true", m.realWaterInterruptOk === true, `got ${m.realWaterInterruptOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -4469,6 +4791,10 @@ for (const r of results) {
     detail = `pole[f=${m.poleFrames},1stRev=${m.firstRevSec}s,rev=${m.revTicks},r3=${m.r3PeekTicks},eb=${m.ebFreezeTicks},15s=${m.max15sRevSec}s] uturn[t=${m.uturnTicks},maxR2=${m.uturnMaxR2}] safe[fastBrk=${m.movingWallBraked},blkRev=${m.blockedRearRevTicks}] blk=${m.blk225}/${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "35") {
     detail = `open[f=${m.openFrames},drv=${m.openDriveTicks},brk=${m.openBrakeTicks},yld=${m.openYieldTicks}] rev15s[evRec=${m.evadeRevRecordedSec}s,comb=${m.combinedMax15sRevSec}s,maxL2=${m.maxRevL2}] crossYld=${m.realCrossYieldOk} blk=${m.blk225}/${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "36") {
+    detail = `entry[tri=${m.entryTriTicks},swp=${m.entrySweepTicks},sq=${m.entrySquarePresses},ok=${m.entryStolenOk}] retry[tri=${m.retryTriTicks},swp=${m.retrySweepTicks},sq=${m.retrySquarePresses},ok=${m.retryStolenOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "37") {
+    detail = `c05[f=${m.c05Frames},dryInt=${m.dryInWaterInterrupts},survW=${m.survFalseWaterHits},swAbort=${m.swimDryAbortSec}s] 1wall[p=${m.singleWallPitchTicks},pivL=${m.singleWallPivotLeftTicks},wlk=${m.singleWallWalkoutTicks}] trkR=${m.trackRightBiasTicks} realW=${m.realWaterInterruptOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

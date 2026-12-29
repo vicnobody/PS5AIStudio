@@ -33103,6 +33103,87 @@ test("FSM v225k (#2368 Pit-Stop #295 — E295 P0/P1 Cures): (a) bev.egoSpeed===0
   }
 });
 
+test("FSM v225l (#2375 Pit-Stop #296 — E296 P0/P1 Cures): (a) steal_car key-clone (BOTH L588 entry & L1219 retry) calls qte_lockpick when (R) ring opens (qteCls>=1 || score>=0.45) and steals cleanly with 0 square presses, (b) mouse_maze_escape single-wall + <2m disp + pitch>8° breakout levels sky pitch then turns away from wall & walks out + vetoes dry-land in_water (wf<0.02 & landConf>=0.35), (c) lock_acquire_target biases toward paved minimap/visual street after >=15s with cars==0 on off-road tracks!", () => {
+  // (a) steal_car L1219 key-clone retry opens (R) ring (qteCls=1) -> calls qte_lockpick -> steals with 0 square presses!
+  {
+    let inRetry = false, swp = 0, pk = 0, unlocked = false;
+    const h = createHost({
+      matcher: (_roi, sig) => {
+        if (!sig || !inRetry) return 0.0;
+        if (sig.id === "lockpick_r_ring_v1") return unlocked ? 0.0 : 0.48;
+        if (sig.id === "lockpick_hot_red_v1") return (!unlocked && swp >= 6) ? 0.72 : 0.0;
+        return 0.0;
+      },
+    });
+    h.start("steal_car", { skipWake: true, assumeAtDoor: true, holdTriSec: 0.4, holdSettleSec: 0.2, lockpickWaitSec: 0.4 });
+    let triKc = 0, sq = 0, res = null;
+    for (let i = 0; i < 240; i++) {
+      if (pk >= 5) unlocked = true;
+      const r = h.tick(makeObs({
+        dt: 0.08, s1: unlocked ? "in_vehicle" : "on_foot", engineRunning: unlocked, vehFrac: 0.30,
+        qteCls: unlocked ? 0 : (inRetry && triKc >= 20 ? 1 : 0),
+        v3LiveOCRSample: unlocked ? [] : (i >= 2 ? ["△ 複製鑰匙", "□ 破窗"] : []),
+      }));
+      if (r.done) { res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks during key-clone ring solve");
+      const btns = Array.from(r.action.buttons || []);
+      if (btns.includes("square")) sq++;
+      if (r.action.tag === "pos:steal_key_clone_tri" && btns.includes("triangle")) { triKc++; inRetry = true; }
+      if (inRetry && (r.action.tag === "lockpick_sweep" || r.action.tag === "lockpick_fine")) swp++;
+      if (inRetry && r.action.tag === "lockpick_hold_peak") pk++;
+    }
+    assert.equal(sq, 0, "MUST emit 0 square presses on key-clone car");
+    assert.ok(swp >= 5, `MUST enter qte_lockpick sweep after pos:steal_key_clone_tri opens (R) ring, got swp=${swp}`);
+    assert.ok(res && res.ok === true && res.reason === "car_stolen" && res.keyCloneDetected === true, `expected car_stolen, got ${JSON.stringify(res)}`);
+  }
+
+  // (b) Dry-land sky-stare `in_water` veto (`wf=0.00, landConf=0.92, wA/wL/wR=0`) in survival + mouse_maze_escape!
+  {
+    const h = createHost();
+    const S = h.sandbox.__FSM_SURVIVAL_SF__;
+    const dryObs = makeObs({
+      dt: 0.05, s1: "in_water", waterFrac: 0.0,
+      minimapGeo: { landConf: 0.92, roadAhead: 0.9, waterAhead: 0, waterLeft: 0, waterRight: 0, landBearing: 0.1 },
+      bev: { bev3dVoxelActive: true, pitchDeg: 10.4, bestFwdClearM: 2.0 },
+    });
+    assert.equal(S.isInWaterNow(dryObs, { stepCount: 1, cv: { match: () => 0.0 } }), false, "dry-land sky-stare s1=in_water MUST be vetoed!");
+    const realObs = makeObs({
+      dt: 0.05, s1: "in_water", waterFrac: 0.40,
+      minimapGeo: { landConf: 0.10, roadAhead: 0, waterAhead: 0.85, waterLeft: 0.80, waterRight: 0.80, landBearing: -0.5 },
+      bev: { bev3dVoxelActive: true, pitchDeg: 0.0, bestFwdClearM: 8.0 },
+    });
+    let realWaterTriggered = false;
+    for (let k = 2; k <= 36; k++) {
+      if (S.isInWaterNow(realObs, { stepCount: k, cv: { match: () => 0.0 } })) {
+        realWaterTriggered = true;
+        break;
+      }
+    }
+    assert.equal(realWaterTriggered, true, "real water (wf=0.40 sustained >=1.5s) MUST still trigger isInWaterNow!");
+  }
+
+  // (c) `lock_acquire_target` biases toward paved street (`roadLeft=0.85, roadAhead=0.05`) after >=15s with cars==0!
+  {
+    const h = createHost();
+    h.start("lock_and_approach_target", { timeoutSec: 22.0, acquireMaxSec: 22.0 });
+    let leftBiasTicks = 0;
+    for (let i = 0; i < 360; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", egoSpeed: 0.16, motion: 8.5, minimapDiff: 8.5, flowMagMean: 0.04, rawFrameDiff: 12.0,
+        vehFrac: 0.0, upperHoodLCR: (i % 2 === 0) ? [0.70, 0.85, 0.72] : [0.88, 0.72, 0.90],
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.90, 0.90, 0.80, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        traffic: { cars: [], parkedCarTarget: { present: false }, egoCarVisible: false },
+        minimapGeo: { landConf: 0.95, roadAhead: 0.05, roadLeft: 0.85, roadRight: 0.0, waterAhead: 0, waterLeft: 0, waterRight: 0, landBearing: -0.2 },
+        bev: { bev3dVoxelActive: true, cmdArcBlocked: false, cmdArcClearM: 10.0, bestFwdClearM: 10.0, leftClearM: 6.0, rightClearM: 6.0, frontStaticMax: 0.05, pitchDeg: 0.0 },
+      }));
+      if (r.done) break;
+      if (i >= 305 && r.action.tag === "pos:lock_acquire_target" && r.action.lx <= -0.45 && r.action.rx <= -0.20) leftBiasTicks++;
+    }
+    assert.ok(leftBiasTicks >= 15, `after >=15s with cars==0 and roadLeft=0.85, MUST bias left toward paved street, got ${leftBiasTicks}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

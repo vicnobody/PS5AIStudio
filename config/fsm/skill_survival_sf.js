@@ -751,8 +751,15 @@
     }
     // Pit Stop 52 (#694 Epoch 52 c06 sinking Ferrari with active GPS):
     // Genuine `潛水 R1` CV match (`>= 0.72` while NOT `s1 === "in_vehicle"`) ALWAYS overrides stale GPS on a submerged car!
+    // FSM v225l (#2375 P0 #2 — E296 c05 dry-land sky-stare `in_water` veto):
+    // When explicit SemSeg proves ZERO water pixels (`waterFrac < 0.02`) AND `minimapGeo` proves dry city land
+    // (`landConf >= 0.35 && wA/wL/wR < 0.08`) with no explicit swim OCR, veto dry-land sky-stare `in_water`!
     const divePromptSc = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
     if (!alreadyInSwim && isDryPoliceBlueFlashWaterVeto(obs, ctx, { divePromptSc: divePromptSc })) {
+      rawInWaterHoldSec = 0;
+      return false;
+    }
+    if (!alreadyInSwim && hasWaterFracPre && waterFracValPre < 0.02 && isDryLandMinimapVeto(obs) && divePromptSc < 0.85) {
       rawInWaterHoldSec = 0;
       return false;
     }
@@ -3564,6 +3571,7 @@
     let everSawDivePrompt = false;
     let everSawRealWaterEvidence = false;
     let dryBlueFlashFalseWaterSec = 0;
+    let dryLandSkyStareWaterSec = 0;
     let sawInWaterState = false;
     const foliageNoDiveAbortSec = (c.foliageNoDiveAbortSec !== undefined && Number.isFinite(Number(c.foliageNoDiveAbortSec)))
       ? Math.max(1.0, Number(c.foliageNoDiveAbortSec))
@@ -3634,6 +3642,26 @@
         }
       } else {
         dryBlueFlashFalseWaterSec = 0;
+      }
+      // FSM v225l (#2375 P0 #2 — E296 c05 dry-land sky-stare `in_water` fast-abort inside `swim_to_shore_sf`):
+      // ONLY while `s1 === "in_water"` (NOT `s1 === "on_foot"`, preserving normal `reached_shore` & active `rev180`!),
+      // when SemSeg proves `waterFrac < 0.02` AND `minimapGeo` proves dry land (`landConf >= 0.35 && wA/wL/wR < 0.08`)
+      // with zero swim OCR / real water evidence for `>= 1.0s`, abort immediately back to on-foot navigation!
+      if (s1 === "in_water" && rev180LeftSec <= 0 && !everSawRealWaterEvidence && !swimOcrInLoop && hasWaterFracInLoop && waterFracInLoop < 0.02 && isDryLandMinimapVeto(obs) && diveNowSc < 0.85) {
+        dryLandSkyStareWaterSec += dt;
+        if ((dryLandSkyStareWaterSec + 1e-6) >= 1.0) {
+          globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
+          return {
+            ok: true,
+            reason: "dry_land_sky_stare_water_veto",
+            reachedLand: true,
+            falseWaterAborted: true,
+            climbsAttempted: climbsAttempted,
+            elapsed: elapsed,
+          };
+        }
+      } else {
+        dryLandSkyStareWaterSec = 0;
       }
       if (diveNowSc >= SWIM_DIVE_R1_PROMPT_SIG.matchThreshold || swimOcrInLoop || waterFracInLoop >= 0.22) {
         everSawDivePrompt = true;

@@ -917,6 +917,12 @@
     let seawallParallelStrokeClock = 0.0;
     let seawallParallelSign = -1.0;
     let fastTrafficOnlySec = 0.0;
+    // FSM v225l (#2375 P1 #3): Persist across `lock_and_approach_target` retries while continuously on foot
+    // (strict non-zombie reset whenever leaving `on_foot` or detecting any car!).
+    if (!Number.isFinite(Number(globalThis.__FSM_NO_CAR_TRACK_SEC__)) || (ctx.obs && ctx.obs.s1 !== "on_foot")) {
+      globalThis.__FSM_NO_CAR_TRACK_SEC__ = 0.0;
+    }
+    let noCarRoadBiasSec = Number(globalThis.__FSM_NO_CAR_TRACK_SEC__) || 0.0;
     let glassWallStallSec = 0.0;
     let trailerSkipLeftSec = 0.0;
     let trailerSkipSign = 1.0;
@@ -4201,6 +4207,39 @@
         } else {
           fastTrafficOnlySec = 0.0;
         }
+        // FSM v225l (#2375 P1 #3 — E296 c07..c09 100s carless freight railroad track march cure!):
+        // When `lock_acquire_target` sees `cars == 0` for `>= 15.0s` while off-street (`minimapGeo.roadAhead < 0.15`
+        // OR bare center track `centerVisRoad < 0.15` alongside a paved side street `max(left,right) >= 0.35`),
+        // bias walking steering smoothly toward the nearest paved street (`roadLeft`/`roadRight` or `corridorRoad9`)!
+        const acqCarsArr = (obs.traffic && Array.isArray(obs.traffic.cars)) ? obs.traffic.cars : null;
+        const zeroCarsOnTracks = Boolean(
+          (acqCarsArr !== null && acqCarsArr.length === 0) ||
+          (acqCarsArr === null && acqVehCheck >= 0 && acqVehCheck < 0.01)
+        );
+        const mgAcqTrack = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+        const roadAheadTrack = (mgAcqTrack && Number.isFinite(Number(mgAcqTrack.roadAhead))) ? Number(mgAcqTrack.roadAhead) : 1.0;
+        const roadLeftTrack = (mgAcqTrack && Number.isFinite(Number(mgAcqTrack.roadLeft))) ? Number(mgAcqTrack.roadLeft) : null;
+        const roadRightTrack = (mgAcqTrack && Number.isFinite(Number(mgAcqTrack.roadRight))) ? Number(mgAcqTrack.roadRight) : null;
+        const leftVisRoadTrk = (corridor.R[0] + corridor.R[1] + corridor.R[2]) / 3.0;
+        const centerVisRoadTrk = (corridor.R[3] + corridor.R[4] + corridor.R[5]) / 3.0;
+        const rightVisRoadTrk = (corridor.R[6] + corridor.R[7] + corridor.R[8]) / 3.0;
+        const sidePavedStreetNearby = Boolean(
+          (roadLeftTrack !== null && roadLeftTrack >= 0.15) ||
+          (roadRightTrack !== null && roadRightTrack >= 0.15) ||
+          Math.max(leftVisRoadTrk, rightVisRoadTrk) >= 0.35
+        );
+        const offPavedStreetTrack = Boolean(
+          roadAheadTrack < 0.15 ||
+          (centerVisRoadTrk < 0.15 && Math.max(leftVisRoadTrk, rightVisRoadTrk) >= 0.35)
+        );
+        if (zeroCarsOnTracks && offPavedStreetTrack && sidePavedStreetNearby) {
+          noCarRoadBiasSec += dtProbe;
+        } else if (!zeroCarsOnTracks) {
+          noCarRoadBiasSec = 0.0;
+        } else {
+          noCarRoadBiasSec = Math.max(0.0, noCarRoadBiasSec - dtProbe * 0.5);
+        }
+        globalThis.__FSM_NO_CAR_TRACK_SEC__ = noCarRoadBiasSec;
         if (ownCarCloseNow) {
           // Pit Stop 90 (#867): Repel directly AWAY from our own registered Red SUV (`personalCarBearing`)!
           const repelSignPc = pcAcq.bearing >= 0 ? -1.0 : 1.0;
@@ -4209,6 +4248,25 @@
           outRx = round4(repelSignPc * 0.35);
           outButtons = [];
           outTag = "pos:repel_own_personal_car";
+        } else if (noCarRoadBiasSec >= 15.0 && guide.centerClear) {
+          let streetBiasSign = 0.0;
+          if (roadLeftTrack !== null && roadRightTrack !== null && Math.abs(roadRightTrack - roadLeftTrack) >= 0.10) {
+            streetBiasSign = roadRightTrack > roadLeftTrack ? 1.0 : -1.0;
+          } else if (roadLeftTrack !== null && roadLeftTrack >= 0.15) {
+            streetBiasSign = -1.0;
+          } else if (roadRightTrack !== null && roadRightTrack >= 0.15) {
+            streetBiasSign = 1.0;
+          } else if (Math.abs(rightVisRoadTrk - leftVisRoadTrk) >= 0.20) {
+            streetBiasSign = rightVisRoadTrk > leftVisRoadTrk ? 1.0 : -1.0;
+          } else if (mgAcqTrack && Number.isFinite(Number(mgAcqTrack.landBearing)) && Math.abs(Number(mgAcqTrack.landBearing)) >= 0.12) {
+            streetBiasSign = Number(mgAcqTrack.landBearing) >= 0 ? 1.0 : -1.0;
+          }
+          if (streetBiasSign !== 0.0) {
+            walkLx = round4(clamp(streetBiasSign * 0.62, -0.75, 0.75));
+            walkLy = -0.85;
+            outRx = round4(clamp(streetBiasSign * 0.30, -0.40, 0.40));
+            outButtons = [];
+          }
         } else if (fastTrafficOnlySec >= o.highwayExitAfterSec && guide.centerClear) {
           const leftCurbR = corridor.R[0] + corridor.R[1];
           const rightCurbR = corridor.R[7] + corridor.R[8];

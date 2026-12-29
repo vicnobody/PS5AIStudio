@@ -288,6 +288,7 @@
       ? Boolean(o.exitOnInVehicle)
       : !startedInVehicle;
     const isIgnitionContext = Boolean(!exitOnInVehicle || o.isIgnitionAttempt);
+    const isKeyCloneContext = Boolean(o.isKeyCloneAttempt);
     // v194 (E225 c11[3023..3116] & c14): Never enter in-cab ignition sweep once the vehicle has physically
     // moved (`__FSM_VEHICLE_EVER_MOVED__ === true`), unless explicit `qteCls === 2` proves a real (R) QTE!
     if (
@@ -365,15 +366,23 @@
 
     function readRingState(lp) {
       const doorScore = matchSigSafe(ctx, LOCKPICK_RING_SIG);
-      const tdScore = isIgnitionContext
+      const tdScore = (isIgnitionContext || isKeyCloneContext)
         ? Math.max(
             matchSigSafe(ctx, HOTWIRE_TOPDOWN_R_RING_SIG),
             matchSigSafe(ctx, HOTWIRE_FRONTHOOD_R_RING_SIG),
             matchSigSafe(ctx, HOTWIRE_HIGHROOF_R_RING_SIG)
           )
         : 0.0;
-      const present = doorScore >= lp.weakScore || (isIgnitionContext && tdScore >= topdownWeakTh);
-      return { doorScore: doorScore, tdScore: tdScore, present: present };
+      // FSM v225l (#2375 P0 #1 — E296 c01 Macan `△ 複製鑰匙` open `(R)` ring cure!):
+      // After `pos:steal_key_clone_tri` opens the exterior `(R)` ring on screen, daylight glare on the SUV window
+      // can drop `doorScore` into `0.45..0.64` while `obs.qteCls === 1` confirms the open ring -> honor both!
+      const qteClsNow = (ctx.obs && ctx.obs.qteCls !== undefined && ctx.obs.qteCls !== null) ? (Number(ctx.obs.qteCls) || 0) : 0;
+      const present = Boolean(
+        doorScore >= lp.weakScore ||
+        (isIgnitionContext && tdScore >= topdownWeakTh) ||
+        (isKeyCloneContext && (doorScore >= 0.45 || tdScore >= 0.55 || qteClsNow >= 1))
+      );
+      return { doorScore: doorScore, tdScore: tdScore, qteClsNow: qteClsNow, present: present };
     }
 
     const hasLiveIgnTelemetry = Boolean(
@@ -573,7 +582,8 @@
       const r0 = readRingState(lp);
       if (r0.present) {
         confirmStreak++;
-        if (confirmStreak >= needConfirm) {
+        const effConfirmNeed = (isKeyCloneContext && (r0.qteClsNow >= 1 || r0.doorScore >= 0.45)) ? 1 : needConfirm;
+        if (confirmStreak >= effConfirmNeed) {
           sawRing = true;
           break;
         }

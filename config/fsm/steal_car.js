@@ -565,17 +565,116 @@
       };
     }
 
-    // v170-keyclone-rring (#1369/#1372/#1373): Dedicated Key Cloning (`複製鑰匙` / `鑰匙複製器`) priority branch!
+    // v170-keyclone-rring (#1369/#1372/#1373) + FSM v225l (#2375 P0 #1 — E296 c01 Macan `△ 複製鑰匙` cure!):
     // Whenever `複製鑰匙` / `鑰匙複製器` is detected, ALWAYS use `△` (`triangle`) ONLY and HARD-VETO `□` (`steal_break_window`)!
+    // Right after `pos:steal_key_clone_tri` opens the `(R)` lockpick ring (`LOCKPICK_RING_SIG >= 0.45 || tdScore >= 0.55 || qteCls >= 1`),
+    // ALWAYS invoke `qte_lockpick` (`isKeyCloneAttempt: true`) to sweep & solve the open `(R)` ring instead of returning `ok: false`!
     function isKeyClonePromptNow(obsK) {
       const C_kc = globalThis.__FSM_DRIVING_CORE__;
       return Boolean(C_kc && typeof C_kc.detectKeyClonePromptOcr === "function" && C_kc.detectKeyClonePromptOcr(obsK));
+    }
+    function hasKeyCloneRingNow(cObj) {
+      const ob = cObj && cObj.obs ? cObj.obs : null;
+      const lpSig = globalThis.LOCKPICK_RING_SIG || null;
+      const lpSc = (lpSig && Array.isArray(lpSig.roi) && cObj && cObj.cv && typeof cObj.cv.match === "function")
+        ? (Number(cObj.cv.match(lpSig.roi, lpSig)) || 0.0) : 0.0;
+      const tdSc = matchTopdownHotwireSig(cObj);
+      const qteClsV = ob ? (Number(ob.qteCls) || 0) : 0;
+      return {
+        open: Boolean(lpSc >= 0.45 || tdSc >= 0.55 || qteClsV >= 1),
+        isTopdown: tdSc >= 0.55,
+        lpSc: lpSc,
+        tdSc: tdSc,
+        qteClsV: qteClsV,
+      };
+    }
+    function* trySolveKeyCloneRingAndSeat() {
+      if (checkSeatedNow(ctx.obs) || !toggles.doorLockpickQTE) return null;
+      const kcRing = hasKeyCloneRingNow(ctx);
+      if (!kcRing.open) return null;
+      const kcLpRes = yield* ctx.call("qte_lockpick", Object.assign(
+        {
+          isKeyCloneAttempt: true,
+          isIgnitionAttempt: kcRing.isTopdown,
+          waitRingTimeoutSec: 0.8,
+          timeoutSec: o.breakWindowIgnitionTimeoutSec,
+        },
+        o.lockpick || {}
+      ));
+      if (kcLpRes && (kcLpRes.inCombat || kcLpRes.knockdownDetected || kcLpRes.reason === "aborted_in_combat" || kcLpRes.reason === "aborted_knockdown_standup")) {
+        const kdKc = Boolean(kcLpRes.knockdownDetected);
+        return {
+          ok: false,
+          reason: kdKc ? "aborted_knockdown_standup" : "aborted_in_combat",
+          knockdownDetected: kdKc,
+          inCombat: true,
+          keyCloneDetected: true,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+          lockpick: kcLpRes,
+        };
+      }
+      if (kcLpRes && (kcLpRes.wantedOnFoot || kcLpRes.reason === "aborted_wanted_on_foot")) {
+        return {
+          ok: false,
+          reason: "aborted_wanted_on_foot",
+          wantedOnFoot: true,
+          keyCloneDetected: true,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+          lockpick: kcLpRes,
+        };
+      }
+      if (kcLpRes && (kcLpRes.unsellableCommercialVetoed || kcLpRes.ownRedSuvVetoed)) {
+        return {
+          ok: false,
+          reason: kcLpRes.reason || "unsellable_commercial_lockpick_veto",
+          unsellableCommercialVetoed: Boolean(kcLpRes.unsellableCommercialVetoed),
+          ownRedSuvVetoed: Boolean(kcLpRes.ownRedSuvVetoed),
+          keyCloneDetected: true,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+          lockpick: kcLpRes,
+        };
+      }
+      if (kcLpRes && kcLpRes.ok) {
+        let settleKc = 0;
+        while (settleKc < 2.2 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu") {
+          yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
+          const dtKc = stepDt(ctx.obs);
+          settleKc += dtKc;
+          if (updateSeatedDebounce(ctx.obs, dtKc)) break;
+        }
+        return {
+          ok: true,
+          reason: "car_stolen",
+          keyCloneDetected: true,
+          hotwired: kcRing.isTopdown,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+          breakWindowBypassed: false,
+          lockpick: kcLpRes,
+        };
+      }
+      return {
+        ok: checkSeatedNow(ctx.obs),
+        reason: checkSeatedNow(ctx.obs) ? "car_stolen" : "key_clone_triangle_only_no_smash",
+        keyCloneDetected: true,
+        hotwired: false,
+        canceledLockpickUI: false,
+        brokeWindow: false,
+        breakWindowBypassed: false,
+        lockpick: kcLpRes,
+      };
     }
     let sawKeyClonePrompt = isKeyClonePromptNow(ctx.obs);
     if (!globalShadow && sawKeyClonePrompt && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
       for (let kcTry = 0; kcTry < 2 && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat"; kcTry++) {
         let kcHold = 0;
-        const kcHoldCap = kcTry === 0 ? 2.4 : 1.6;
+        const kcHoldCap = kcTry === 0 ? 2.4 : 1.8;
         while (kcHold < kcHoldCap && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
           yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" };
           const dtK = stepDt(ctx.obs);
@@ -586,7 +685,7 @@
         }
         let kcSettle = 0;
         while (kcSettle < 1.6 && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
-          if (matchTopdownHotwireSig(ctx) >= 0.60) break;
+          if (hasKeyCloneRingNow(ctx).open) break;
           yield { buttons: [], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_settle" };
           const dtK2 = stepDt(ctx.obs);
           kcSettle += dtK2;
@@ -594,7 +693,7 @@
           if (vKc2) return vKc2;
           updateSeatedDebounce(ctx.obs, dtK2);
         }
-        if (checkSeatedNow(ctx.obs) || matchTopdownHotwireSig(ctx) >= 0.60) break;
+        if (checkSeatedNow(ctx.obs) || hasKeyCloneRingNow(ctx).open) break;
         if (!isKeyClonePromptNow(ctx.obs)) break;
       }
       if (checkSeatedNow(ctx.obs)) {
@@ -607,31 +706,9 @@
           brokeWindow: false,
         };
       }
-      // If `複製鑰匙` opened an in-cab `(R)` ignition ring, solve it cleanly without ever pressing `□`!
-      if (toggles.doorLockpickQTE && matchTopdownHotwireSig(ctx) >= 0.60) {
-        const kcIgnRes = yield* ctx.call("qte_lockpick", Object.assign(
-          { isIgnitionAttempt: true, waitRingTimeoutSec: 0.6, timeoutSec: o.breakWindowIgnitionTimeoutSec },
-          o.lockpick || {}
-        ));
-        if (kcIgnRes && kcIgnRes.ok) {
-          let settleKc = 0;
-          while (settleKc < 2.2 && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
-            yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
-            const dtKc = stepDt(ctx.obs);
-            settleKc += dtKc;
-            if (updateSeatedDebounce(ctx.obs, dtKc)) break;
-          }
-          return {
-            ok: true,
-            reason: "car_stolen",
-            keyCloneDetected: true,
-            hotwired: true,
-            canceledLockpickUI: false,
-            brokeWindow: false,
-            lockpick: kcIgnRes,
-          };
-        }
-      }
+      // FSM v225l (#2375 P0 #1): If `複製鑰匙` opened an exterior OR in-cab `(R)` ring, solve it immediately via `qte_lockpick`!
+      const kcSolvedEntry = yield* trySolveKeyCloneRingAndSeat();
+      if (kcSolvedEntry) return kcSolvedEntry;
       return {
         ok: false,
         reason: "key_clone_triangle_only_no_smash",
@@ -757,11 +834,16 @@
       let t = 0;
       while (!checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
         const liveStealOv = getLiveStealParams();
-        const liveTriHoldSec = (liveStealOv && liveStealOv.triHoldSec !== undefined && Number.isFinite(Number(liveStealOv.triHoldSec)))
+        const baseTriHoldSec = (liveStealOv && liveStealOv.triHoldSec !== undefined && Number.isFinite(Number(liveStealOv.triHoldSec)))
           ? Math.max(0.05, Number(liveStealOv.triHoldSec))
           : ((liveStealOv && liveStealOv.holdTriSec !== undefined && Number.isFinite(Number(liveStealOv.holdTriSec)))
             ? Math.max(0.05, Number(liveStealOv.holdTriSec))
             : o.holdTriSec);
+        // FSM v225l (#2375 P0 #1): If `複製鑰匙` appears during standard `steal_hold_tri` (default 1.35s, too short
+        // to pop the `(R)` ring on Try 1!), extend the △ hold to 2.2s (when caller didn't set a tiny custom holdTriSec)!
+        const liveTriHoldSec = (sawKeyClonePrompt && c.holdTriSec === undefined && baseTriHoldSec < 2.2)
+          ? 2.2
+          : baseTriHoldSec;
         if (t >= liveTriHoldSec) break;
         const mh = Number(ctx.obs.motion) || 0;
         if (mh > maxDoorApproachMotion) maxDoorApproachMotion = mh;
@@ -857,7 +939,7 @@
     if (!skipLockpickForBreakWindow && !checkSeatedNow(ctx.obs)) {
       if (toggles.doorLockpickQTE) {
         const lockpickCfg = Object.assign(
-          { waitRingTimeoutSec: o.lockpickWaitSec },
+          { waitRingTimeoutSec: o.lockpickWaitSec, isKeyCloneAttempt: sawKeyClonePrompt },
           o.lockpick || {}
         );
         lockpickRes = yield* ctx.call("qte_lockpick", lockpickCfg);
@@ -1213,12 +1295,14 @@
         }
       }
     }
-    // v170-keyclone-rring (#1369/#1372/#1373): Hard `□` break-window veto whenever `複製鑰匙` / `鑰匙複製器`
-    // was seen at any point during wake/hold/lockpick! Retry `△` (`pos:steal_key_clone_tri`) instead of smashing glass!
+    // v170-keyclone-rring (#1369/#1372/#1373) + FSM v225l (#2375 P0 #1 — E296 c01 Macan `(R)` ring solve!):
+    // Hard `□` break-window veto whenever `複製鑰匙` / `鑰匙複製器` was seen at any point during wake/hold/lockpick!
+    // Retry `△` (`pos:steal_key_clone_tri`, 2.2s) -> break settle as soon as `(R)` ring opens -> ALWAYS call `qte_lockpick`!
     if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
     if (!checkSeatedNow(ctx.obs) && sawKeyClonePrompt && (skipLockpickForBreakWindow || lockpickTimedOut)) {
       let kcRetryHold = 0;
-      while (kcRetryHold < 2.0 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+      const kcRetryHoldCap = 2.2;
+      while (kcRetryHold < kcRetryHoldCap && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" };
         const dtKr = stepDt(ctx.obs);
         kcRetryHold += dtKr;
@@ -1226,11 +1310,14 @@
       }
       let kcRetrySettle = 0;
       while (kcRetrySettle < 1.5 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+        if (hasKeyCloneRingNow(ctx).open) break;
         yield { buttons: [], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_settle" };
         const dtKs = stepDt(ctx.obs);
         kcRetrySettle += dtKs;
         updateSeatedDebounce(ctx.obs, dtKs);
       }
+      const kcSolvedRetry = yield* trySolveKeyCloneRingAndSeat();
+      if (kcSolvedRetry) return kcSolvedRetry;
       return {
         ok: checkSeatedNow(ctx.obs),
         reason: checkSeatedNow(ctx.obs) ? "car_stolen" : "key_clone_triangle_only_no_smash",
