@@ -695,6 +695,9 @@
     const c = cfg && typeof cfg === "object" ? cfg : {};
 
     if (ctx.obs && ctx.obs.s1 === "menu") {
+      globalThis.__SWIM_REENTRY_STREAK__ = 0;
+      globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+      globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
       resetV208WaterfrontEscapeState();
       return { ok: false, reason: "aborted_in_menu", finalVehBox: null };
     }
@@ -715,6 +718,9 @@
       globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
       globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
       globalThis.__MARINA_YACHT_VETO_SEC__ = 0;
+      globalThis.__SWIM_REENTRY_STREAK__ = 0;
+      globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+      globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
       resetV208WaterfrontEscapeState();
       return { ok: true, reason: "already_in_vehicle", finalVehBox: null };
     }
@@ -893,13 +899,22 @@
     let postSwimSprintClock = 0.0;
     let postSwimNightTurnSign = 0.0;
     let postSwimInlandSign = 0.0;
+    let postSwimWallPinSec = 0.0;
+    let postSwimRev180LeftSec = 0.0;
+    let postSwimRev180PhaseASec = 0.0;
+    let postSwimRev180Sign = -1.0;
+    let postSwimRev180StrokeClock = 0.0;
+    let swimReentryDryStreetClearSec = 0.0;
     let nightWaterEdgeSign = 0.0;
     let seawallLadderStallSec = 0.0;
     let seawallLadderClimbLeftSec = 0.0;
     let seawallRev180LeftSec = 0.0;
+    let seawallRev180PhaseASec = 0.0;
+    let seawallRev180StrokeClock = 0.0;
     let seawallRev180Sign = -1.0;
     let seawallParallelLeftSec = 0.0;
     let seawallParallelTurnSec = 0.0;
+    let seawallParallelStrokeClock = 0.0;
     let seawallParallelSign = -1.0;
     let fastTrafficOnlySec = 0.0;
     let glassWallStallSec = 0.0;
@@ -1192,6 +1207,7 @@
     while (
       totalElapsed < resolveLiveConfig().timeoutSec ||
       (Number(globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0) ||
+      (postSwimRev180LeftSec > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0) ||
       (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0) ||
       (Number(globalThis.__PARK_ROAD_EXIT_LEFT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0)
     ) {
@@ -1199,7 +1215,12 @@
       const obs = ctx.obs || {};
       if (obs.s1 === "menu") {
         onFootBevPinSec = 0.0;
+        postSwimWallPinSec = 0.0;
+        postSwimRev180LeftSec = 0.0;
         globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
+        globalThis.__SWIM_REENTRY_STREAK__ = 0;
+        globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+        globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
         resetV208WaterfrontEscapeState();
         return {
           ok: false,
@@ -1210,7 +1231,12 @@
       }
       if (obs.s1 === "loading" || obs.s1 === "cutscene" || obs.s1 === "map") {
         onFootBevPinSec = 0.0;
+        postSwimWallPinSec = 0.0;
+        postSwimRev180LeftSec = 0.0;
         globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
+        globalThis.__SWIM_REENTRY_STREAK__ = 0;
+        globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+        globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
         resetV208WaterfrontEscapeState();
       }
       // Pit Stop 38 (#628): Never lock onto passing sailboats/jet-skis while swimming in water!
@@ -1280,7 +1306,12 @@
           globalThis.__PARK_ROAD_EXIT_SWEEP_SEC__ = 0;
           globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = 0;
           globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
+          globalThis.__SWIM_REENTRY_STREAK__ = 0;
+          globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+          globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
           onFootBevPinSec = 0.0;
+          postSwimWallPinSec = 0.0;
+          postSwimRev180LeftSec = 0.0;
           resetV208WaterfrontEscapeState();
           return {
             ok: true,
@@ -1318,6 +1349,31 @@
       }
       if (Number.isFinite(globalThis.__MARINA_PIER_RECENT_SEC__) && globalThis.__MARINA_PIER_RECENT_SEC__ > 0) {
         globalThis.__MARINA_PIER_RECENT_SEC__ = Math.max(0.0, globalThis.__MARINA_PIER_RECENT_SEC__ - dtProbe);
+      }
+      // v212 Fix 1 (#2036/#2037): Logical dt decay for repeated-swim re-entry window (`30s`) + dry-street recovery clear!
+      if (Number.isFinite(globalThis.__SWIM_REENTRY_WINDOW_SEC__) && globalThis.__SWIM_REENTRY_WINDOW_SEC__ > 0) {
+        globalThis.__SWIM_REENTRY_WINDOW_SEC__ = Math.max(0.0, globalThis.__SWIM_REENTRY_WINDOW_SEC__ - dtProbe);
+        if (globalThis.__SWIM_REENTRY_WINDOW_SEC__ <= 0) {
+          globalThis.__SWIM_REENTRY_STREAK__ = 0;
+          swimReentryDryStreetClearSec = 0.0;
+        } else if (obs.s1 === "on_foot") {
+          const bevRe = readObsBevLock(obs);
+          const fsRe = (bevRe && bevRe.frontStaticMax !== undefined && bevRe.frontStaticMax !== null && Number.isFinite(Number(bevRe.frontStaticMax)))
+            ? Number(bevRe.frontStaticMax) : 0.0;
+          const hasFlRe = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+          const flRe = hasFlRe ? Number(obs.flowMagMean) : 0.02;
+          const wSumRe = mgPier ? ((Number(mgPier.waterAhead) || 0) + (Number(mgPier.waterLeft) || 0) + (Number(mgPier.waterRight) || 0)) : 0.0;
+          if (corridor.maxRoad9 >= 0.45 && (Number(obs.roadFrac) || 0) >= 0.25 && fsRe < 0.35 && flRe >= 0.014 && wSumRe < 0.10) {
+            swimReentryDryStreetClearSec += dtProbe;
+            if ((swimReentryDryStreetClearSec + 1e-6) >= 2.0) {
+              globalThis.__SWIM_REENTRY_STREAK__ = 0;
+              globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+              swimReentryDryStreetClearSec = 0.0;
+            }
+          } else {
+            swimReentryDryStreetClearSec = Math.max(0.0, swimReentryDryStreetClearSec - dtProbe * 0.5);
+          }
+        }
       }
       if (Number.isFinite(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) && globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ > 0) {
         globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = Math.max(0.0, globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ - dtProbe);
@@ -1357,19 +1413,45 @@
           c.recentlyExitedWater ||
           (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0)
         );
-        // v139-pit164 (#1135 E164 c03/c04 1,787f false `seawall_ladder_climb_up` pushing into barge/seawall V-corner):
-        // Reset ladder-up fail counter on dry road; require genuine close wall or stalled climbing (`uC < 0.50 || minU < 0.40 || mot < 1.5`)
-        // so bobbing in open water (`u=[0.82, 0.84, 0.78], mot=6.45, flw=0.010`) NEVER triggers false ladder climbs;
-        // and after >=2 failed angled climbs without reaching asphalt, pivot 180° back out into open water (`pos:swim_to_shore_reverse_180`)!
+        // v139-pit164 (#1135) + v212 Fix 2 (#2033/#2034 E268 EV1 sheer concrete abutment under overhead viaduct!):
+        // Overhead viaduct paints `lRoad=0.10..0.43` and wet gray concrete paints `roadFrac=0.27` + side bins `R[6..8]=0.16..0.22`
+        // while center `R[4]=0.00`, `wL>=0.51, wR>=0.48`, and `bev.frontStaticMax=0.96, bfc=0..0.25`!
+        // Gate BEV wall-block on CENTER corridor road (`R[4]<0.15 && centerRoadAvg<0.15`), and while flanked by canal
+        // water on BOTH sides (`wL>=0.40 && wR>=0.40`), never let viaduct `lRoad<0.70` or wet concrete wipe fails!
         const lRoad = mgPier ? (Number(mgPier.roadAhead) || 0.0) : 0.0;
-        const stillSurroundedBySeawallWater = Boolean(
-          mgPier && lConf >= 0.50 && lRoad < 0.10 &&
-          ((lWL >= 0.40 && lWR >= 0.40) || (lWA + lWL + lWR) >= 0.65)
+        const bevLad = readObsBevLock(obs);
+        const fsLad = (bevLad && bevLad.frontStaticMax !== undefined && bevLad.frontStaticMax !== null && Number.isFinite(Number(bevLad.frontStaticMax)))
+          ? Number(bevLad.frontStaticMax) : 0.0;
+        const hasBfcLad = Boolean(bevLad && bevLad.bestFwdClearM !== undefined && bevLad.bestFwdClearM !== null && Number.isFinite(Number(bevLad.bestFwdClearM)));
+        const bfcLad = hasBfcLad ? Number(bevLad.bestFwdClearM) : 99.0;
+        const centerRoadAvgLad = corridor.hasR
+          ? (((Number(corridor.R[3]) || 0) + (Number(corridor.R[4]) || 0) + (Number(corridor.R[5]) || 0)) / 3.0)
+          : 0.0;
+        const centerR4Lad = corridor.hasR ? (Number(corridor.R[4]) || 0) : 0.0;
+        const bevWallBlockingLad = Boolean(
+          (fsLad >= 0.65 || (hasBfcLad && bfcLad <= 1.0 && fsLad >= 0.45)) &&
+          (!corridor.hasR || (centerR4Lad < 0.15 && centerRoadAvgLad < 0.15))
         );
-        if (!stillSurroundedBySeawallWater && (corridor.maxRoad9 >= 0.12 || (Number(obs.roadFrac) || 0) >= 0.08 || (mgPier && lConf >= 0.50 && lRoad >= 0.15))) {
+        const stillSurroundedBySeawallWater = Boolean(
+          mgPier && lConf >= 0.50 && (
+            (lWL >= 0.40 && lWR >= 0.40 && (lRoad < 0.70 || bevWallBlockingLad)) ||
+            ((lRoad < 0.25 || bevWallBlockingLad) && (lWA + lWL + lWR) >= 0.65)
+          )
+        );
+        const genuineRoadClearOfWallLad = Boolean(
+          !stillSurroundedBySeawallWater &&
+          !bevWallBlockingLad && (
+            corridor.maxRoad9 >= 0.12 ||
+            ((Number(obs.roadFrac) || 0) >= 0.08 && (!corridor.hasR || corridor.maxRoad9 >= 0.08)) ||
+            (mgPier && lConf >= 0.50 && lRoad >= 0.25)
+          )
+        );
+        if (genuineRoadClearOfWallLad) {
           globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+          globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
         }
         const ladderUpFailsNow = Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0;
+        const parallelSweepsDoneNow = Number(globalThis.__SEAWALL_PARALLEL_SWEEPS__) || 0;
         const lowHorizOrWallLad = Boolean(
           (uCValLad < 0.45 || minULad < 0.35 || motLad < 1.2) ||
           (hasFlowLad && flowLad < 0.025 && (uCValLad < 0.50 || minULad < 0.40 || motLad < 1.5))
@@ -1405,13 +1487,20 @@
         if (seawallParallelLeftSec > 0) {
           seawallParallelLeftSec = Math.max(0.0, seawallParallelLeftSec - dtProbe);
           seawallParallelTurnSec = Math.max(0.0, seawallParallelTurnSec - dtProbe);
+          seawallParallelStrokeClock += dtProbe;
           if (seawallParallelLeftSec <= 0) {
-            // Completed 5.0s parallel sweep past rubber tire / blank seawall -> allow probing a NEW ladder ahead!
-            globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+            const nextParSweeps = (Number(globalThis.__SEAWALL_PARALLEL_SWEEPS__) || 0) + 1;
+            globalThis.__SEAWALL_PARALLEL_SWEEPS__ = nextParSweeps;
+            // After 1st 7.5s lateral sweep past abutment, allow probing a real ladder at the new spot;
+            // after 2nd failed lateral sweep (both sides cleared!), keep fail latched to escalate to 180° open-channel escape!
+            if (nextParSweeps < 2) {
+              globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+            }
           }
           track.locked = false;
           phase = "acquire_target";
           const turningPar = seawallParallelTurnSec > 0;
+          const parStrokeTap = !turningPar && ((seawallParallelStrokeClock % 0.36) < 0.16);
           yield {
             lx: turningPar ? clamp(seawallParallelSign * 0.75, -0.85, 0.85) : 0.0,
             ly: turningPar ? -0.55 : -0.90,
@@ -1419,7 +1508,7 @@
             ry: 0,
             r2: 0,
             l2: 0,
-            buttons: [],
+            buttons: parStrokeTap ? ["cross"] : [],
             stage: "on_foot",
             tag: "pos:swim_to_shore_wall_follow",
           };
@@ -1429,6 +1518,52 @@
         }
         if (seawallRev180LeftSec > 0) {
           seawallRev180LeftSec = Math.max(0.0, seawallRev180LeftSec - dtProbe);
+          seawallRev180PhaseASec = Math.max(0.0, seawallRev180PhaseASec - dtProbe);
+          seawallRev180StrokeClock += dtProbe;
+          track.locked = false;
+          phase = "acquire_target";
+          const inSeawallRevA = seawallRev180PhaseASec > 0;
+          const swRevTap = !inSeawallRevA && ((seawallRev180StrokeClock % 0.36) < 0.16);
+          yield {
+            lx: clamp(seawallRev180Sign * (inSeawallRevA ? 0.35 : 0.18), -0.85, 0.85),
+            ly: inSeawallRevA ? 1.0 : -1.0,
+            rx: inSeawallRevA ? clamp(seawallRev180Sign * 0.42, -0.42, 0.42) : 0.0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: swRevTap ? ["cross"] : [],
+            stage: "on_foot",
+            tag: "pos:swim_to_shore_reverse_180",
+          };
+          const rdt180 = stepDt(ctx.obs);
+          totalElapsed += rdt180;
+          continue;
+        }
+        // v184 + v212 Fix 2B (#2033/#2034 E268 EV1 sheer concrete abutment & hanging ladder 2–3m aside):
+        // - Fail 1 (`fails === 1 && sweeps < 2`): pivot 90° parallel along seawall for `7.5s` (`1.8s` turn + `5.7s`
+        //   rhythmic `cross` parallel glide, alternating left/right) to reach the real vertical chain/ladder!
+        // - Fail >= 2 (or both lateral sweeps exhausted): escalate straight to 2-phase `6.0s` `pos:swim_to_shore_reverse_180`
+        //   (persisted to `__SWIM_REV180_*` so `swim_to_shore_sf` finishes the open-channel escape seamlessly)!
+        const blockedByHeadOnRev180 = Boolean(
+          headOnLadderNow && seawallLadderClimbLeftSec <= 0 &&
+          (ladderUpFailsNow >= 2 || (ladderUpFailsNow >= 1 && parallelSweepsDoneNow >= 2))
+        );
+        if (blockedByHeadOnRev180) {
+          globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+          globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
+          seawallLadderStallSec = 0.0;
+          seawallLadderClimbLeftSec = 0.0;
+          const hRevPh = Number(globalThis.__SWIM_REV180_PHASE__) || 0;
+          globalThis.__SWIM_REV180_PHASE__ = (hRevPh + 1) % 2;
+          seawallRev180Sign = (Math.abs(lWL - lWR) >= 0.15)
+            ? (lWL > lWR ? -1.0 : 1.0)
+            : (hRevPh % 2 === 0 ? -1.0 : 1.0);
+          seawallRev180PhaseASec = 3.0;
+          seawallRev180LeftSec = 6.0;
+          seawallRev180StrokeClock = 0.0;
+          globalThis.__SWIM_REV180_TURN_SIGN__ = seawallRev180Sign;
+          globalThis.__SWIM_REV180_PHASEA_SEC__ = 3.0;
+          globalThis.__SWIM_REV180_LEFT_SEC__ = 10.0;
           track.locked = false;
           phase = "acquire_target";
           yield {
@@ -1442,14 +1577,10 @@
             stage: "on_foot",
             tag: "pos:swim_to_shore_reverse_180",
           };
-          const rdt180 = stepDt(ctx.obs);
-          totalElapsed += rdt180;
+          const rdt180h = stepDt(ctx.obs);
+          totalElapsed += rdt180h;
           continue;
         }
-        // v184-tire-fakeladder-and-waterfront-cure (E214 c18/c19 27.3s hanging rubber boat-fender tire fake-ladder trap!):
-        // After 1 failed 4.0s head-on `seawall_ladder_climb_up` burst with zero road progress (`fails >= 1`), NEVER
-        // loop endlessly pushing face-first into a rubber tire fender — pivot 90° parallel along the seawall
-        // (`pos:swim_to_shore_wall_follow`: 2.0s turn + 3.0s straight parallel glide, alternating side) to find the real ladder!
         const blockedByHeadOnTireFail = Boolean(headOnLadderNow && ladderUpFailsNow >= 1 && seawallLadderClimbLeftSec <= 0);
         if (blockedByHeadOnTireFail) {
           seawallLadderStallSec = 0.0;
@@ -1459,8 +1590,9 @@
           seawallParallelSign = (parPhase % 2 === 0)
             ? (lWL >= lWR ? -1.0 : 1.0)
             : (lWL >= lWR ? 1.0 : -1.0);
-          seawallParallelTurnSec = 2.0;
-          seawallParallelLeftSec = 5.0;
+          seawallParallelTurnSec = 1.8;
+          seawallParallelLeftSec = 7.5;
+          seawallParallelStrokeClock = 0.0;
           track.locked = false;
           phase = "acquire_target";
           yield {
@@ -1481,12 +1613,15 @@
         const blockedByRepeatedLadderFails = Boolean(!headOnLadderNow && ladderUpFailsNow >= 2 && (angledGeoLadderNow || washedOutRecentLadderNow));
         if (blockedByRepeatedLadderFails) {
           globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+          globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
           seawallLadderStallSec = 0.0;
           seawallLadderClimbLeftSec = 0.0;
           seawallRev180Sign = (lConf >= 0.30 && Math.abs(lWL - lWR) >= 0.25)
             ? (lWL > lWR ? -1.0 : 1.0)
             : (uLLad >= uRLad ? -1.0 : 1.0);
+          seawallRev180PhaseASec = 3.6;
           seawallRev180LeftSec = 3.6;
+          seawallRev180StrokeClock = 0.0;
           track.locked = false;
           phase = "acquire_target";
           yield {
@@ -1524,7 +1659,7 @@
         }
         if (seawallLadderClimbLeftSec > 0) {
           seawallLadderClimbLeftSec = Math.max(0.0, seawallLadderClimbLeftSec - dtProbe);
-          if (seawallLadderClimbLeftSec <= 0 && (stillSurroundedBySeawallWater || (corridor.maxRoad9 < 0.08 && (Number(obs.roadFrac) || 0) < 0.05))) {
+          if (seawallLadderClimbLeftSec <= 0 && (stillSurroundedBySeawallWater || bevWallBlockingLad || (corridor.maxRoad9 < 0.08 && (Number(obs.roadFrac) || 0) < 0.05))) {
             globalThis.__SEAWALL_LADDER_UP_FAILS__ = (Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0) + 1;
           }
           track.locked = false;
@@ -1551,6 +1686,43 @@
       } else {
         seawallLadderStallSec = 0.0;
         seawallLadderClimbLeftSec = 0.0;
+      }
+
+      // v212 Fix 1A (#2036/#2037 E269 c08..c17 90° tire-corner `post_swim_inland_sprint` bounce cure):
+      // Active 2-phase 180° open-channel escape (`3.0s` back-out pivot -> `4.5s` open-channel stroke).
+      // Flat sunlit green canal water (`E269 c16 f=260..320`) spoofs `r9max=0.83, rf=0.38, fs=0.00`, so NEVER abort
+      // `postSwimRev180LeftSec` early on road/BEV alone — only abort on an actual car door (`qteCls===1 && vehFrac>=0.12`)!
+      if (obs.s1 === "on_foot" && postSwimRev180LeftSec > 0) {
+        const realCarDoorPsR = Boolean(
+          Number(obs.qteCls) === 1 && (Number(obs.vehFrac) || 0) >= 0.12
+        );
+        if (realCarDoorPsR) {
+          postSwimRev180LeftSec = 0.0;
+          postSwimRev180PhaseASec = 0.0;
+        } else {
+          postSwimRev180LeftSec = Math.max(0.0, postSwimRev180LeftSec - dtProbe);
+          postSwimRev180PhaseASec = Math.max(0.0, postSwimRev180PhaseASec - dtProbe);
+          postSwimRev180StrokeClock += dtProbe;
+          track.locked = false;
+          phase = "acquire_target";
+          const inPsRevA = postSwimRev180PhaseASec > 0;
+          const psRevStroke = !inPsRevA && ((postSwimRev180StrokeClock % 0.36) < 0.16);
+          yield {
+            lx: round4(postSwimRev180Sign * (inPsRevA ? 0.45 : 0.18)),
+            ly: inPsRevA ? 1.0 : -1.0,
+            rx: inPsRevA ? round4(postSwimRev180Sign * 0.42) : 0.0,
+            ry: 0, r2: 0, l2: 0,
+            buttons: psRevStroke ? ["cross"] : [],
+            stage: "on_foot",
+            tag: "pos:swim_to_shore_reverse_180",
+          };
+          const psRevDt = stepDt(ctx.obs);
+          totalElapsed += psRevDt;
+          continue;
+        }
+      } else if (obs.s1 !== "on_foot") {
+        postSwimWallPinSec = 0.0;
+        postSwimRev180LeftSec = 0.0;
       }
 
       // v141-pit166 (#1145 E166 c06) + v208 (#1950 E254 c09..c18 & E256 c05..c06 罪惡市河 Canal-Pier Retreat Cure!):
@@ -1695,6 +1867,78 @@
               totalElapsed += psDtCam;
               continue;
             }
+          }
+
+          // v212 Fix 1A (#2036 E269 c08/c10/c16): When `post_swim_inland_sprint` slams head-first into a vertical
+          // concrete seawall / boat-slip tire corner (`bev.frontStaticMax>=0.65` or `bfc<=1.0` or `uC<0.35&&d4<0.35`)
+          // with low progress (`mm<4.0` or `flow<0.011`) and zero center road (`R[4]<0.25`) for `>= 1.40s`,
+          // CANCEL forward inland sprint immediately and launch 2-phase `pos:swim_to_shore_reverse_180`!
+          const psBev = readObsBevLock(obs);
+          const psFs = (psBev && psBev.frontStaticMax !== undefined && psBev.frontStaticMax !== null && Number.isFinite(Number(psBev.frontStaticMax)))
+            ? Number(psBev.frontStaticMax) : 0.0;
+          const psHasBfc = Boolean(psBev && psBev.bestFwdClearM !== undefined && psBev.bestFwdClearM !== null && Number.isFinite(Number(psBev.bestFwdClearM)));
+          const psBfc = psHasBfc ? Number(psBev.bestFwdClearM) : 99.0;
+          const psHasMm = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+          const psMm = psHasMm ? Number(obs.minimapDiff) : 99.0;
+          const psUC = Number.isFinite(Number(corridor.hood[1])) ? Number(corridor.hood[1]) : 0.85;
+          const psD4 = Number.isFinite(Number(corridor.rawD4)) ? Number(corridor.rawD4) : 0.85;
+          const psWallAhead = Boolean(
+            psFs >= 0.65 ||
+            (psHasBfc && psBfc <= 1.0 && psFs >= 0.45) ||
+            (psUC < 0.35 && psD4 < 0.35)
+          );
+          const psLowProgress = Boolean(
+            (psHasMm && psMm < 4.0) ||
+            (psHasFlow && psFlowVal < 0.011)
+          );
+          const psNoCenterRoad = !corridor.hasR || (Number(corridor.R[4]) || 0) < 0.25;
+          if (psWallAhead && psLowProgress && psNoCenterRoad && !psNeedTurnCameraFirst) {
+            postSwimWallPinSec += dtProbe;
+            if ((postSwimWallPinSec + 1e-6) >= 1.40) {
+              postSwimWallPinSec = 0.0;
+              globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0.0;
+              globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = 0.0;
+              globalThis.__POST_SWIM_CLIFF_CONFLICT_SEC__ = 0.0;
+              globalThis.__POST_SWIM_CAM_TURN_LEFT_SEC__ = 0.0;
+              postSwimInlandElapsed = 0.0;
+              const curReStrPs = (Number(globalThis.__SWIM_REENTRY_WINDOW_SEC__) || 0) > 0
+                ? (Number(globalThis.__SWIM_REENTRY_STREAK__) || 0) : 0;
+              globalThis.__SWIM_REENTRY_STREAK__ = Math.max(2, curReStrPs + 1);
+              globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 30.0;
+              if (psMgConf >= 0.30 && !psSirenAll3 && Math.abs(psWL - psWR) >= 0.25) {
+                postSwimRev180Sign = psWL > psWR ? -1.0 : 1.0;
+              } else if (psBev && psBev.leftClearM !== undefined && psBev.rightClearM !== undefined &&
+                         Number.isFinite(Number(psBev.leftClearM)) && Number.isFinite(Number(psBev.rightClearM)) &&
+                         Math.abs(Number(psBev.rightClearM) - Number(psBev.leftClearM)) >= 0.50) {
+                postSwimRev180Sign = Number(psBev.rightClearM) >= Number(psBev.leftClearM) ? 1.0 : -1.0;
+              } else {
+                const pRevPh = Number(globalThis.__SWIM_REV180_PHASE__) || 0;
+                postSwimRev180Sign = (pRevPh % 2 === 0) ? -1.0 : 1.0;
+                globalThis.__SWIM_REV180_PHASE__ = (pRevPh + 1) % 2;
+              }
+              postSwimRev180PhaseASec = 3.0;
+              postSwimRev180LeftSec = 7.5;
+              postSwimRev180StrokeClock = 0.0;
+              globalThis.__SWIM_REV180_TURN_SIGN__ = postSwimRev180Sign;
+              globalThis.__SWIM_REV180_PHASEA_SEC__ = 3.5;
+              globalThis.__SWIM_REV180_LEFT_SEC__ = 11.5;
+              track.locked = false;
+              phase = "acquire_target";
+              yield {
+                lx: round4(postSwimRev180Sign * 0.45),
+                ly: 1.0,
+                rx: round4(postSwimRev180Sign * 0.42),
+                ry: 0, r2: 0, l2: 0,
+                buttons: [],
+                stage: "on_foot",
+                tag: "pos:swim_to_shore_reverse_180",
+              };
+              const psRevDt0 = stepDt(ctx.obs);
+              totalElapsed += psRevDt0;
+              continue;
+            }
+          } else {
+            postSwimWallPinSec = Math.max(0.0, postSwimWallPinSec - dtProbe * 0.5);
           }
 
           if (psNeedTurnCameraFirst) {
@@ -3475,8 +3719,41 @@
       function* runOnFootBevPinBreakout(obsInit, corrInit) {
         onFootBevPinCount++;
         const bevI = readObsBevLock(obsInit);
+        const fsInitB = (bevI && bevI.frontStaticMax !== undefined && bevI.frontStaticMax !== null && Number.isFinite(Number(bevI.frontStaticMax)))
+          ? Number(bevI.frontStaticMax) : 0.0;
+        const mgInitB = (obsInit && obsInit.minimapGeo && typeof obsInit.minimapGeo === "object") ? obsInit.minimapGeo : null;
+        const lbInitB = (mgInitB && Number.isFinite(Number(mgInitB.landBearing))) ? Number(mgInitB.landBearing) : 0.0;
+        const lcInitB = mgInitB ? (Number(mgInitB.landConf) || 0.0) : 0.0;
+        const wAInitB = mgInitB ? (Number(mgInitB.waterAhead) || 0.0) : 0.0;
+        const wLInitB = mgInitB ? (Number(mgInitB.waterLeft) || 0.0) : 0.0;
+        const wRInitB = mgInitB ? (Number(mgInitB.waterRight) || 0.0) : 0.0;
+        const wfInitB = (obsInit && obsInit.waterFrac !== undefined && obsInit.waterFrac !== null && Number.isFinite(Number(obsInit.waterFrac)))
+          ? Number(obsInit.waterFrac) : 0.0;
+        const sirenAll3InitB = Boolean(wAInitB >= 0.85 && wLInitB >= 0.85 && wRInitB >= 0.85 && wfInitB < 0.08);
+        // v212 Fix 3C (#2036 E269 c08 f=1024..1137 西溪道 wharf edge):
+        // When near a waterfront/wharf, ALWAYS honor `minimapGeo.landBearing` (dry land side) over BEV open-water
+        // clearance so Jason NEVER turns right into an open boat slip!
+        const nearWaterfrontInitB = Boolean(
+          !sirenAll3InitB && (
+            (lcInitB >= 0.30 && (wAInitB >= 0.15 || wLInitB >= 0.25 || wRInitB >= 0.25)) ||
+            (lcInitB >= 0.50 && Math.abs(lbInitB) >= 0.65) ||
+            (Number(globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__) || 0) > 0 ||
+            (Number(globalThis.__MARINA_PIER_RECENT_SEC__) || 0) > 0 ||
+            (Number(globalThis.__SWIM_REENTRY_WINDOW_SEC__) || 0) > 0
+          )
+        );
+        const postSwimCornerPinB = Boolean(
+          (Number(globalThis.__SWIM_REENTRY_WINDOW_SEC__) || 0) > 0 &&
+          (Number(globalThis.__SWIM_REENTRY_STREAK__) || 0) >= 1 &&
+          fsInitB >= 0.65 &&
+          (!corrInit.hasR || corrInit.maxRoad9 < 0.10)
+        );
         let escSignB = onFootBevPinTurnSign;
-        if (onFootBevPinCount % 2 === 1) {
+        if (nearWaterfrontInitB && lcInitB >= 0.30 && Math.abs(lbInitB) >= 0.45) {
+          escSignB = lbInitB >= 0 ? 1.0 : -1.0;
+        } else if (nearWaterfrontInitB && lcInitB >= 0.30 && Math.abs(wLInitB - wRInitB) >= 0.20) {
+          escSignB = wLInitB > wRInitB ? 1.0 : -1.0;
+        } else if (onFootBevPinCount % 2 === 1) {
           const hasL = Boolean(bevI && bevI.leftClearM !== undefined && bevI.leftClearM !== null && Number.isFinite(Number(bevI.leftClearM)));
           const hasR = Boolean(bevI && bevI.rightClearM !== undefined && bevI.rightClearM !== null && Number.isFinite(Number(bevI.rightClearM)));
           if (hasL && hasR && Math.abs(Number(bevI.rightClearM) - Number(bevI.leftClearM)) >= 0.50) {
@@ -3490,42 +3767,54 @@
           }
         }
         onFootBevPinTurnSign = -escSignB;
+        const maxPinDurB = postSwimCornerPinB ? 3.60 : 2.35;
+        const phase1MaxB = postSwimCornerPinB ? 2.20 : 0.95;
         let btPin = 0.0;
         let phase1Done = false;
-        while (btPin < 2.35 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
+        while (btPin < maxPinDurB && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
           const curP = ctx.obs || {};
           if (Number(curP.qteCls) === 1 && (Number(curP.vehFrac) || 0) >= 0.10) break;
           const cP = readCorridor9(curP);
           const bevP = readObsBevLock(curP);
           const C_geoP = globalThis.__FSM_DRIVING_CORE__;
-          const geoP = (C_geoP && typeof C_geoP.readMinimapGeoShield === "function") ? C_geoP.readMinimapGeoShield(curP) : null;
+          const geoPRaw = (C_geoP && typeof C_geoP.readMinimapGeoShield === "function") ? C_geoP.readMinimapGeoShield(curP) : null;
+          const sirenAll3P = Boolean(
+            geoPRaw && geoPRaw.waterAhead >= 0.85 && geoPRaw.waterLeft >= 0.85 && geoPRaw.waterRight >= 0.85 &&
+            (Number(curP.waterFrac) || 0) < 0.08
+          );
+          const geoP = sirenAll3P ? null : geoPRaw;
           const hasBfcP = Boolean(bevP && bevP.bestFwdClearM !== undefined && bevP.bestFwdClearM !== null && Number.isFinite(Number(bevP.bestFwdClearM)));
           const fsP = (bevP && bevP.frontStaticMax !== undefined && bevP.frontStaticMax !== null && Number.isFinite(Number(bevP.frontStaticMax)))
             ? Number(bevP.frontStaticMax) : 0.0;
-          if (!phase1Done && (btPin + 1e-6) >= 0.55) {
+          if (!phase1Done && (btPin + 1e-6) >= (postSwimCornerPinB ? 1.60 : 0.55)) {
             const clearAheadNow = Boolean(
               (!hasBfcP || Number(bevP.bestFwdClearM) >= 3.0) &&
               fsP < 0.40 &&
               cP.hood[1] >= 0.55 &&
               cP.rawD4 >= 0.55
             );
-            if (clearAheadNow || (btPin + 1e-6) >= 0.95) {
+            if (clearAheadNow || (btPin + 1e-6) >= phase1MaxB) {
               phase1Done = true;
             }
           }
           const nearWaterP = Boolean(
-            geoP && (geoP.cliffActive || geoP.waterAhead >= 0.25 || geoP.waterLeft >= 0.35 || geoP.waterRight >= 0.35)
+            geoP && (
+              geoP.cliffActive ||
+              geoP.waterAhead >= 0.15 || geoP.waterLeft >= 0.25 || geoP.waterRight >= 0.25 ||
+              (geoP.landConf >= 0.50 && Math.abs(geoP.landBearing) >= 0.65)
+            )
           );
           let bLx, bLy, bRx;
           let bBtns = [];
-          if (geoP && (geoP.cliffActive || geoP.waterAhead >= 0.30)) {
+          if (geoP && (geoP.cliffActive || geoP.waterAhead >= 0.25)) {
             bLx = round4(geoP.cliffLx);
             bLy = round4(Math.max(0.0, geoP.cliffLy));
             bRx = round4(geoP.cliffRx);
           } else if (!phase1Done) {
-            const effSignP = nearWaterP ? geoP.safeSign : escSignB;
-            bLx = round4(0.85 * effSignP);
-            bLy = nearWaterP ? 0.0 : 0.65;
+            const effSignP = (geoP && (geoP.waterAhead >= 0.15 || geoP.waterLeft >= 0.25 || geoP.waterRight >= 0.25 || Math.abs(geoP.landBearing) >= 0.65))
+              ? geoP.safeSign : escSignB;
+            bLx = round4((postSwimCornerPinB ? 0.55 : 0.85) * effSignP);
+            bLy = postSwimCornerPinB ? 0.85 : (nearWaterP ? 0.0 : 0.65);
             bRx = round4(0.42 * effSignP);
           } else {
             let bestIdxP = 4;
@@ -3535,7 +3824,10 @@
               const scP = dV >= 0.40 ? (dV + 0.8 * cP.R[di]) : (dV * 0.25);
               if (scP > bestValP) { bestValP = scP; bestIdxP = di; }
             }
-            const xP = CORRIDOR_X[bestIdxP];
+            let xP = CORRIDOR_X[bestIdxP];
+            if (nearWaterP && geoP && Math.abs(geoP.landBearing) >= 0.45) {
+              xP = clamp(0.35 * xP + 0.65 * geoP.safeSign, -0.85, 0.85);
+            }
             bLx = round4(clamp(xP * 0.78, -0.80, 0.80));
             bLy = -0.95;
             bRx = round4(clamp(xP * 0.36, -0.42, 0.42));

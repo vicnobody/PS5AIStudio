@@ -29207,6 +29207,322 @@ test("Pit Stop 259 (v211 #2027/#2028 — 3/3 On-Foot BEV + Zero-Progress Wall/Ra
   assert.equal(revImmediatelyAfterMenu, 0, "menu tick MUST zero bevWallPinFastSec so 0.40s does not leak across menu!");
 });
 
+test("Pit Stop 260 (v212 #2036/#2037 — 1/4 Concrete Tire-Corner `post_swim_inland_sprint` Cancel, Repeated Swim Re-Entry `rev180`, Mid-Channel Non-Abort & Tire Steal Veto on E269 c08..c17): (a) `post_swim_inland_sprint` facing BEV seawall (fs=0.95, bfc=0.25, R[4]=0, fl=0.004) cancels in ~1.4s into 2-phase `pos:swim_to_shore_reverse_180` (0 K6, 0 r2+l2), (b) repeated `swim_to_shore_sf` re-entry >=2x/30s bans forward inland sprint & immediately launches 11.5s `rev180` AND never aborts early on sunlit green canal water (`s1=on_foot, fs=0, r9max=0.83`), (c) GOLD #221 dry viaduct (`fs=0, mm=7.7, fl=0.016`) runs full inland sprint intact, (d) in-water rubber-tire `steal_car` veto & non-zombie `menu`/`in_vehicle` resets!", () => {
+  // (a) post_swim_inland_sprint slamming 90° tire corner (E269 c08@2571 / EV1): cancels at ~1.4s -> pos:swim_to_shore_reverse_180!
+  const hPs = createHost({ matcher: () => 0.0 });
+  hPs.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 8.0;
+  hPs.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let psTicks = 0, revBackTicks = 0, revSwimTicks = 0;
+  for (let i = 0; i < 95; i++) {
+    const r = hPs.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.22, vehFrac: 0.0, qteCls: 0,
+      motion: 1.2, minimapDiff: 2.1, flowMagMean: 0.004,
+      upperHoodLCR: [0.35, 0.28, 0.32],
+      corridorDepth9: [0.35, 0.35, 0.35, 0.30, 0.28, 0.30, 0.35, 0.35, 0.35],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.92, waterAhead: 0, waterLeft: 0, waterRight: 0, landBearing: 0.02, roadAhead: 0.0 },
+      bev: { bestFwdClearM: 0.25, frontStaticMax: 0.95, leftClearM: 0.25, rightClearM: 0.25, wallPinZeroMotion: true },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:post_swim_inland_sprint") psTicks++;
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") {
+      if (r.action.ly >= 0.9) revBackTicks++;
+      if (r.action.ly <= -0.9) revSwimTicks++;
+    }
+  }
+  assert.ok(psTicks >= 12 && psTicks <= 17, `post_swim_inland_sprint against BEV seawall must cancel at ~1.4s (12..17 ticks), got ${psTicks}`);
+  assert.ok(revBackTicks >= 25 && revSwimTicks >= 30, `must execute full 2-phase 180° back-out + open-channel swim, got back=${revBackTicks} swim=${revSwimTicks}`);
+
+  // (b) Repeated swim_to_shore_sf re-entry >=2x/30s immediately launches 11.5s rev180 & NEVER aborts mid-channel on sunlit green water (E269 c16 f=260..320)!
+  const hRe = createHost({ matcher: () => 0.0 });
+  hRe.sandbox.globalThis.__SWIM_REENTRY_STREAK__ = 2;
+  hRe.sandbox.globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 25.0;
+  hRe.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 8.0;
+  hRe.start("swim_to_shore_sf", { maxDurationSec: 15.0 });
+  let reRevTicks = 0, earlyExit = false;
+  for (let i = 0; i < 80; i++) {
+    // At tick >= 20, simulate exact E269 c16 f=260..320 sunlit green canal water spoofing on_foot + r9max=0.83 + fs=0!
+    const sunlitWater = i >= 20;
+    const r = hRe.tick(makeObs({
+      dt: 0.10, s1: sunlitWater ? "on_foot" : "in_water", waterFrac: 0.0, roadFrac: sunlitWater ? 0.38 : 0.0,
+      corridorRoad9: sunlitWater ? [0.2, 0.4, 0.83, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1] : [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.90, waterAhead: 0, waterLeft: 0, waterRight: 0, landBearing: 0.0, roadAhead: sunlitWater ? 1.0 : 0.0 },
+      bev: { bestFwdClearM: sunlitWater ? 5.5 : 0.5, frontStaticMax: sunlitWater ? 0.0 : 0.96 },
+    }));
+    if (r.done) { earlyExit = true; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") reRevTicks++;
+  }
+  assert.equal(earlyExit, false, "active rev180 MUST NOT abort early on sunlit green canal water s1=on_foot flicker!");
+  assert.ok(reRevTicks >= 75, `repeated swim re-entry >=2x/30s must run sustained rev180, got ${reRevTicks}`);
+  assert.equal(Number(hRe.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) || 0, 0, "repeated swim re-entry MUST ban forward inland sprint!");
+
+  // (c) GOLD #221 genuine dry viaduct exit (`fs=0.0, mm=7.7, fl=0.016, R[4]=0.85`): runs clean inland sprint with 0 rev180!
+  const hG221 = createHost({ matcher: () => 0.0 });
+  hG221.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 8.0;
+  hG221.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let g221Ps = 0, g221Rev = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hG221.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.38, vehFrac: 0.0, qteCls: 0,
+      motion: 6.7, minimapDiff: 7.7, flowMagMean: 0.016,
+      upperHoodLCR: [0.70, 0.69, 0.72],
+      corridorDepth9: [0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.72],
+      corridorRoad9: [0.4, 0.6, 0.8, 0.85, 0.85, 0.8, 0.7, 0.5, 0.3],
+      minimapGeo: { landConf: 0.92, waterAhead: 0, waterLeft: 0, waterRight: 0, landBearing: -0.18, roadAhead: 1.0 },
+      bev: { bestFwdClearM: 4.5, frontStaticMax: 0.0 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:post_swim_inland_sprint") g221Ps++;
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") g221Rev++;
+  }
+  assert.ok(g221Ps >= 24 && g221Rev === 0, `GOLD #221 viaduct inland sprint must stay intact, got ps=${g221Ps} rev=${g221Rev}`);
+
+  // (d) In-water rubber-tire phantom steal_car veto (`vf=0.15, qte=0, R9=0` while `__SWIM_REENTRY_STREAK__>=1`) + menu reset!
+  const hTire = createHost({
+    extraScripts: [`registerSkill("steal_car", function* () { yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:mock_tire_steal" }; return { ok: false }; });`],
+  });
+  hTire.sandbox.globalThis.__SWIM_REENTRY_STREAK__ = 1;
+  hTire.sandbox.globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 25.0;
+  hTire.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false, lockApproach: { timeoutSec: 1.0 } });
+  let mockStealTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hTire.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.15, roadFrac: 0.08, qteCls: 0, motion: 2.2, minimapDiff: 2.7, flowMagMean: 0.002,
+      upperHoodLCR: [0.40, 0.25, 0.38],
+      corridorDepth9: [0.4, 0.4, 0.4, 0.3, 0.25, 0.3, 0.4, 0.4, 0.4],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.90, waterAhead: 0, waterLeft: 0, waterRight: 0, landBearing: -0.4, roadAhead: 0.2 },
+      bev: { bestFwdClearM: 0.5, frontStaticMax: 0.95 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:mock_tire_steal") mockStealTicks++;
+  }
+  assert.equal(mockStealTicks, 0, "in-water rubber tire (vf=0.15, R9=0, qte=0) after swim MUST NOT call steal_car!");
+  // Menu tick cleanly resets __SWIM_REENTRY_STREAK__ & __SWIM_REENTRY_WINDOW_SEC__ (non-zombie!)
+  hTire.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  hTire.tick(makeObs({ dt: 0.10, s1: "menu" }));
+  assert.equal(Number(hTire.sandbox.globalThis.__SWIM_REENTRY_STREAK__) || 0, 0);
+  assert.equal(Number(hTire.sandbox.globalThis.__SWIM_REENTRY_WINDOW_SEC__) || 0, 0);
+});
+
+test("Pit Stop 260 (v212 #2033/#2034 — 2/4 Sheer Concrete Abutment `seawall_ladder_climb_up` Cap, 7.5s Rhythmic-Cross Lateral Sweep & `rev180` Escalation on E268 EV1): (a) overhead viaduct `lRoad=0.433` + wet wall `roadFrac=0.27` + side bins `R[6..8]=0.16..0.22` with `R[4]=0` & `bev.fs=0.96` NEVER resets `__SEAWALL_LADDER_UP_FAILS__`, capping climb at <=4.0s, running 7.5s rhythmic-cross `pos:swim_to_shore_wall_follow`, and escalating after 2 failed sweeps to `pos:swim_to_shore_reverse_180`, (b) GOLD #221 real metal ladder climb resets cleanly on top-out (`wL/wR->0, fs->0, R[4]=0.95`)!", () => {
+  // (a) Exact E268 EV1 sheer concrete abutment under overhead viaduct (`lRoad=0.433, rf=0.27, side R[6..8]=0.16, R[4]=0, fs=0.957, wL=0.54, wR=0.50`)!
+  const hAb = createHost({ matcher: () => 0.0 });
+  hAb.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
+  hAb.start("lock_and_approach_target", { timeoutSec: 28.0, recentlyExitedWater: true });
+  let maxConsecLad = 0, curLad = 0, wfTicks = 0, wfCross = 0, revTicks = 0;
+  for (let i = 0; i < 270; i++) {
+    const r = hAb.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.27, vehFrac: 0.0, qteCls: 0,
+      motion: 3.2, motionEma: 3.2, flowMagMean: 0.005, minimapDiff: 2.0,
+      upperHoodLCR: [0.40, 0.35, 0.42],
+      corridorDepth9: [0.45, 0.42, 0.40, 0.38, 0.35, 0.38, 0.40, 0.42, 0.45],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0.13, 0.14, 0.16],
+      minimapGeo: { landConf: 0.96, waterAhead: 0.0, waterLeft: 0.54, waterRight: 0.50, landBearing: 0.08, roadAhead: 0.433 },
+      bev: { bestFwdClearM: 0.25, frontStaticMax: 0.957, wallPinZeroMotion: true },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up") { curLad++; maxConsecLad = Math.max(maxConsecLad, curLad); } else curLad = 0;
+    if (r.action.tag === "pos:swim_to_shore_wall_follow") { wfTicks++; if ((r.action.buttons || []).includes("cross")) wfCross++; }
+    if (r.action.tag === "pos:swim_to_shore_reverse_180") revTicks++;
+  }
+  assert.ok(maxConsecLad <= 42, `E268 EV1 abutment ladder climb MUST cap at <=4.0s (~40 ticks), got ${maxConsecLad}`);
+  assert.ok(wfTicks >= 130 && wfCross >= 35, `must run 2x 7.5s rhythmic-cross parallel seawall sweeps, got wf=${wfTicks} cross=${wfCross}`);
+  assert.ok(revTicks >= 20, `after 2 failed lateral sweeps, must escalate to pos:swim_to_shore_reverse_180, got rev=${revTicks}`);
+
+  // (b) GOLD #221 real metal ladder top-out (`wL/wR->0, fs->0, R[4]=0.95`) cleanly resets fail & sweep counters!
+  hAb.sandbox.globalThis.__SEAWALL_LADDER_UP_FAILS__ = 1;
+  hAb.sandbox.globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 1;
+  hAb.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  hAb.tick(makeObs({
+    dt: 0.10, s1: "on_foot", roadFrac: 0.38, vehFrac: 0.0, qteCls: 0, motion: 8.5,
+    corridorRoad9: [0.3, 0.5, 0.8, 0.9, 0.95, 0.9, 0.8, 0.5, 0.3],
+    minimapGeo: { landConf: 0.92, waterAhead: 0, waterLeft: 0, waterRight: 0, landBearing: -0.2, roadAhead: 1.0 },
+    bev: { bestFwdClearM: 4.5, frontStaticMax: 0.0 },
+  }));
+  assert.equal(Number(hAb.sandbox.globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0, 0);
+  assert.equal(Number(hAb.sandbox.globalThis.__SEAWALL_PARALLEL_SWEEPS__) || 0, 0);
+});
+
+test("Pit Stop 260 (v212 #2036 — 3/4 `西溪道` Wharf-Edge Walk-Off Prevention on E269 c08): (a) `indoor_exit_corridor_walk` refuses forward sprint when `waterAhead>=0.25` (0 forward steps into water), (b) `evade_police_sprint` latches cliff at `waterAhead=0.28`, bridges `2.0s` `landConf=0` dropout with sprint suppressed + inland bias, and clamps `evade_alcove_wall_escape` to `ly===0` near water (keeping dry alley `ly===0.65` & 1★ blue flash intact!), (c) `runOnFootBevPinBreakout` honors high-conf `landBearing=-0.81` on concrete wharf apron (`wA=wL=wR=0`) to turn LEFT inland instead of RIGHT into boat slip!", () => {
+  // (a) indoor_exit_corridor_walk on wharf edge (`roadFrac=0, vehFrac=0, wA=0.35, lB=-0.90`) -> NEVER sprints forward off wharf!
+  const hIn = createHost({ matcher: () => 0.0 });
+  hIn.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false });
+  let indoorFwdOffWharf = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hIn.tick(makeObs({
+      dt: 0.10, s1: "on_foot", roadFrac: 0.0, vehFrac: 0.0, waterFrac: 0.0, motion: 2.0,
+      upperHoodLCR: [0.45, 0.50, 0.55],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.85, waterAhead: 0.35, waterLeft: 0.0, waterRight: 0.60, landBearing: -0.90, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if ((r.action.tag === "pos:indoor_exit_corridor_walk" || r.action.tag === "pos:indoor_exit_door_sweep") && r.action.ly < -0.10) {
+      indoorFwdOffWharf++;
+    }
+  }
+  assert.equal(indoorFwdOffWharf, 0, "indoor_exit_corridor_walk MUST NEVER walk forward off a waterfront wharf!");
+
+  // (b) evade_police_sprint: cliff latch at wA=0.28 + 2.0s landConf=0 bridge + alcove ly=0 near water!
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.start("evade_police_sf", { maxDurationSec: 8.0 });
+  // Tick 0: wA=0.28 -> cliff latched (`ly >= 0`, `buttons = []`)!
+  const rEv0 = hEv.tick(makeObs({
+    dt: 0.10, s1: "on_foot", isWanted: true, wantedLevel: 1, motion: 2.0, flowMagMean: 0.02,
+    corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+    corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    minimapGeo: { landConf: 0.80, waterAhead: 0.28, waterLeft: 0.0, waterRight: 0.50, landBearing: -0.85, roadAhead: 0.0 },
+  }));
+  assert.ok(rEv0.action.ly >= 0.0 && (rEv0.action.buttons || []).length === 0, `wA=0.28 must latch water cliff (ly>=0, no cross), got ly=${rEv0.action.ly}`);
+  // Tick 1: landConf=0 dropout right after seeing water edge -> bridges with sprint suppressed & left inland steer (`lx < 0`)!
+  const rEvDrop = hEv.tick(makeObs({
+    dt: 0.10, s1: "on_foot", isWanted: true, wantedLevel: 1, motion: 2.0, flowMagMean: 0.02,
+    corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+    corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.0 },
+  }));
+  assert.ok((rEvDrop.action.buttons || []).length === 0 && rEvDrop.action.lx < -0.15, `landConf=0 bridge near water must suppress cross & bias inland LEFT, got lx=${rEvDrop.action.lx}`);
+
+  // Alcove escape near side water (`wR=0.50, wA=0.05`): Phase 1 MUST clamp `ly === 0.0` (NO blind backward `ly=+0.65`)!
+  const hAlcW = createHost({ matcher: () => 0.0 });
+  hAlcW.start("evade_police_sf", { maxDurationSec: 8.0 });
+  let sawAlcNearWater = false, alcBackNearWater = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hAlcW.tick(makeObs({
+      dt: 0.10, s1: "on_foot", isWanted: true, wantedLevel: 1, motion: 1.0, flowMagMean: 0.005,
+      upperHoodLCR: [0.40, 0.35, 0.40],
+      corridorDepth9: [0.4, 0.4, 0.4, 0.35, 0.35, 0.35, 0.4, 0.4, 0.4],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.85, waterAhead: 0.05, waterLeft: 0.0, waterRight: 0.50, landBearing: -0.85, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:evade_alcove_wall_escape") {
+      sawAlcNearWater = true;
+      if (r.action.ly > 0.05) alcBackNearWater++;
+    }
+  }
+  assert.equal(sawAlcNearWater, true, "pinned near waterfront must still enter evade_alcove_wall_escape");
+  assert.equal(alcBackNearWater, 0, "evade_alcove_wall_escape near water MUST clamp ly===0 (never blind backward +0.65)!");
+
+  // (c) E269 c08 f=1024 concrete wharf apron (`wA=wL=wR=0`, `lc=0.90`, `landBearing=-0.81`): onfoot_bev_pin_escape turns LEFT inland (`rx < 0, lx < 0`)!
+  const hPin = createHost({ matcher: () => 0.0 });
+  hPin.start("lock_and_approach_target", { timeoutSec: 10.0 });
+  let leftEscTicks = 0, rightEscTicks = 0;
+  for (let i = 0; i < 45; i++) {
+    const r = hPin.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.0, roadFrac: 0.25, qteCls: 0,
+      motion: 5.5, rawFrameDiff: 4.5, minimapDiff: 1.4, flowMagMean: 0.003,
+      upperHoodLCR: [0.45, 0.42, 0.50],
+      corridorDepth9: [0.45, 0.45, 0.45, 0.42, 0.42, 0.42, 0.45, 0.48, 0.50],
+      corridorRoad9: [0.10, 0.15, 0.20, 0.20, 0.20, 0.20, 0.20, 0.15, 0.10],
+      minimapGeo: { landConf: 0.90, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: -0.81, roadAhead: 0.89 },
+      bev: { bestFwdClearM: 0.50, frontStaticMax: 0.957, leftClearM: 0.25, rightClearM: 0.50, wallPinZeroMotion: true },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:onfoot_bev_pin_escape") {
+      if (r.action.rx < -0.10 && r.action.lx < -0.10) leftEscTicks++;
+      if (r.action.rx > 0.10) rightEscTicks++;
+    }
+  }
+  assert.ok(leftEscTicks >= 5 && rightEscTicks === 0, `c08 wharf apron (landBearing=-0.81) MUST pivot LEFT inland, got left=${leftEscTicks} right=${rightEscTicks}`);
+});
+
+test("Pit Stop 260 (v212 #2039 — 4/4 E270 c04/c05 Pay 'n' Spray `服務 / 重新噴漆` Sub-Menu Escape, Stolen-Car Red-Paint Immunity & Own-Car `離開 ◎` Hold-Circle Exit + Bailout): (a) `detectPayNSprayShopOcr` flags `respraySubMenu=true` and `sell_car_menu` exits `服務 / 重新噴漆` via `circle` (`pos:sell_menu_exit_respray_sub`, 0 `cross` in sub-menu!) then sells cleanly, (b) persisted `__SHOP_STOLEN_CAR_VERIFIED__` after Row-2 registration offer prevents false `ownRedSuv` abort across re-entry while explicit `此載具已經登記` STILL hard-aborts, (c) genuine own registered vehicle holds `circle` >=1.0s (`離開 ◎`) until exited, then bails out via `triangle` + walkaway (0 infinite shop loop!)", () => {
+  const hOcr = createHost({ matcher: () => 0.0 });
+  const C = hOcr.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  const resprayOcr = ["服務 /", "重新噴漆", "紅已", "〇 已套用", "評級", "322", "購買", "411四", "返回◎"];
+  const rSub = C.detectPayNSprayShopOcr({ v3LiveOCRSample: resprayOcr });
+  assert.equal(rSub.respraySubMenu, true, "exact E270 c04 `服務 / 重新噴漆` OCR must set respraySubMenu=true!");
+  assert.equal(rSub.strongShopMenu, true);
+  assert.equal(rSub.sellVisible, false);
+
+  // (a) Entering `sell_car_menu` inside `服務 / 重新噴漆`: MUST press `circle` (`pos:sell_menu_exit_respray_sub`) with ZERO `cross` in sub-menu, then navigate to `出售` & sell!
+  const hSub = createHost({ matcher: () => 0.0 });
+  hSub.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuTimeoutSec: 12.0 });
+  let inSub = true, subCross = 0, subCircle = 0, soldModal = false, subRes = null;
+  const mainSellOcr = ["給點顏色噴漆店 - 巴爾塞羅", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售", "+$770 $700", "出售載具賺錢", "可出售", "離開"];
+  const confirmModalOcr = ["要以$770 出售嗎？", "此操作無法復原。", "是", "否◎"];
+  const payoutOcr = ["給點顏色噴漆店 已交付您 $770"];
+  let paid = false;
+  for (let i = 0; i < 90; i++) {
+    const ocrNow = paid ? payoutOcr : (inSub ? resprayOcr : (soldModal ? confirmModalOcr : mainSellOcr));
+    const r = hSub.tick(makeObs({ dt: 0.10, s1: paid ? "on_foot" : "menu", v3LiveOCRSample: ocrNow }));
+    if (r.done) { subRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from(r.action.buttons || []);
+    if (inSub && btns.includes("cross")) subCross++;
+    if (r.action.tag === "pos:sell_menu_exit_respray_sub" && btns.includes("circle")) {
+      subCircle++;
+      if (subCircle >= 2) inSub = false;
+    } else if (!inSub && btns.includes("cross")) {
+      if (!soldModal) soldModal = true;
+      else paid = true;
+    }
+  }
+  assert.equal(subCross, 0, "MUST NEVER press cross inside `服務 / 重新噴漆` sub-menu!");
+  assert.ok(subCircle >= 2, `must exit respray sub-menu via circle, got ${subCircle}`);
+  assert.ok(subRes && subRes.sold === true && subRes.reason === "car_sold", `after exiting respray sub-menu, must sell stolen car cleanly, got ${JSON.stringify(subRes)}`);
+
+  // (b) Persisted `__SHOP_STOLEN_CAR_VERIFIED__` after Row-2 reg offer protects stolen car painted red on re-entry,
+  //     while explicit `此載具已經登記` STILL hard-aborts (Iron Law #2)!
+  const hPersist = createHost({ matcher: () => 0.0 });
+  hPersist.sandbox.globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = true;
+  hPersist.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuTimeoutSec: 6.0 });
+  const rP1 = hPersist.tick(makeObs({
+    dt: 0.10, s1: "menu",
+    traffic: { egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.57 } },
+    v3LiveOCRSample: ["給點顏色噴漆店 - 巴爾塞羅", "服務", "修理", "重新噴漆", "登記", "出售", "變更載具的顏色以降低辨識度。", "離開"],
+  }));
+  assert.notEqual(rP1.action.tag, "pos:sell_menu_protect_own_car", "verified stolen car painted red must NOT false-trigger own-car abort!");
+  const rP2 = hPersist.tick(makeObs({
+    dt: 0.10, s1: "menu",
+    traffic: { egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.57 } },
+    v3LiveOCRSample: ["給點顏色噴漆店 - 巴爾塞羅", "服務", "修理", "重新噴漆", "登記", "此載具已經登記", "離開"],
+  }));
+  assert.equal(rP2.action.tag, "pos:sell_menu_protect_own_car", "explicit `此載具已經登記` MUST ALWAYS hard-abort (Iron Law #2)!");
+
+  // (c) Genuine own registered vehicle in `steal_and_sell_car` (`continuous: true`):
+  //     Holds `circle` >=1.0s (`離開 ◎`) to exit shop, then fires `pos:own_car_or_nonsedan_bailout` (`triangle`) & walks away!
+  const hOwnExit = createHost({ matcher: () => 0.0 });
+  hOwnExit.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, maxCycles: 2 });
+  let circleHoldStreak = 0, maxCircleHold = 0, shopExited = false, sawBailTri = false, walkTicks = 0;
+  const ownShopOcr = ["給點顏色噴漆店 - 巴爾塞羅", "服務", "修理", "重新噴漆", "登記", "此載具已經登記", "離開"];
+  for (let i = 0; i < 85; i++) {
+    const s1Now = !shopExited ? "menu" : (sawBailTri ? "on_foot" : "in_vehicle");
+    const r = hOwnExit.tick(makeObs({
+      dt: 0.10, s1: s1Now, engineRunning: s1Now === "in_vehicle",
+      roadFrac: 0.35, vehFrac: s1Now === "in_vehicle" ? 0.40 : 0.02,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.3, 0.4, 0.5, 0.5, 0.5, 0.5, 0.5, 0.4, 0.3],
+      traffic: { egoCarVisible: s1Now === "in_vehicle", egoVehicle: { egoOwnRedSuvRisk: true } },
+      v3LiveOCRSample: !shopExited ? ownShopOcr : [],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from(r.action.buttons || []);
+    if (r.action.tag === "pos:sell_menu_protect_own_car" && btns.includes("circle")) {
+      circleHoldStreak++;
+      maxCircleHold = Math.max(maxCircleHold, circleHoldStreak);
+      if (circleHoldStreak >= 10) shopExited = true; // GTA VI `離開 ◎` requires ~1.0s hold!
+    } else {
+      circleHoldStreak = 0;
+    }
+    if (r.action.tag === "pos:own_car_or_nonsedan_bailout" && btns.includes("triangle")) sawBailTri = true;
+    if (r.action.tag === "pos:own_car_or_nonsedan_walkaway") walkTicks++;
+  }
+  assert.ok(maxCircleHold >= 10, `main Pay 'n' Spray shop exit must HOLD circle >=1.0s (10 ticks) for 離開 ◎, got ${maxCircleHold}`);
+  assert.equal(sawBailTri, true, "after exiting Pay 'n' Spray with own registered vehicle, MUST bail out via triangle!");
+  assert.ok(walkTicks >= 20, `after bailing out of own registered vehicle, MUST walk away cleanly, got ${walkTicks}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

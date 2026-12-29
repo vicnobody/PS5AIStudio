@@ -159,6 +159,7 @@
     // Row 0 = `修理` (highlighted on entry), Row 1 = `重新噴漆`, Row 2 = `登記`, Row 3 = `出售` -> default `downSteps = 3`!
     const downSteps = c.sellMenuDownSteps !== undefined ? Math.max(0, Number(c.sellMenuDownSteps)) : 3;
     const pulseSec = 0.20;
+    const dpadPulseSec = 0.14;
     const settleSec = 0.55;
     const confirmSettleSec = 0.85;
 
@@ -194,10 +195,13 @@
         if (res && res.strongShopMenu) sawStrongShopMenu = true;
         if (res && res.payoutToast) sawPayoutToast = true;
         if (res && res.sellConfirmModal) sawConfirmModal = true;
-        if (res && res.canRegisterStolenCar) sawStolenCarRegisterOffer = true;
+        if (res && res.canRegisterStolenCar) {
+          sawStolenCarRegisterOffer = true;
+          globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = true;
+        }
         return res;
       }
-      return { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, ownCarProtected: false, noSellOptionInShop: false, canRegisterStolenCar: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
+      return { shopOpen: false, strongShopMenu: false, respraySubMenu: false, pauseOrSettingsUi: false, rejected: false, ownCarProtected: false, noSellOptionInShop: false, canRegisterStolenCar: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
     }
     function isStrongShopSell(obs) {
       const r = readShopOcrSell(obs);
@@ -283,6 +287,7 @@
       );
       if (
         sawStolenCarRegisterOffer ||
+        globalThis.__SHOP_STOLEN_CAR_VERIFIED__ === true ||
         (confirmedStolenByMapCard && ocrS && (ocrS.sellVisible || ocrS.sellConfirmModal))
       ) {
         return false;
@@ -294,18 +299,49 @@
       return false;
     }
 
-    function* cancelOwnCarSellMenu() {
-      let escOwn = 0;
-      while (escOwn < 3.5 && isSellMenuOpenNow()) {
+    // v212 Fix 4 (#2039 E270 c04/c05): If cursor ever enters `服務 / 重新噴漆` paint-picker sub-menu,
+    // immediately press `circle` (`返回◎`) to back out to the main shop menu — NEVER press `cross`!
+    function* exitRespraySubMenu() {
+      let escSub = 0;
+      while (escSub < 3.5 && elapsed < timeoutSec && readShopOcrSell(ctx.obs).respraySubMenu) {
         let t = 0;
-        while (t < pulseSec && escOwn < 3.5) {
+        while (t < pulseSec && escSub < 3.5 && elapsed < timeoutSec && readShopOcrSell(ctx.obs).respraySubMenu) {
+          yield { buttons: ["circle"], stage: "sell_car_menu", tag: "pos:sell_menu_exit_respray_sub" };
+          const dt = stepDtSell(ctx.obs);
+          t += dt;
+          escSub += dt;
+          elapsed += dt;
+        }
+        t = 0;
+        while (t < settleSec && escSub < 3.5 && elapsed < timeoutSec && readShopOcrSell(ctx.obs).respraySubMenu) {
+          yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
+          const dt = stepDtSell(ctx.obs);
+          t += dt;
+          escSub += dt;
+          elapsed += dt;
+        }
+      }
+    }
+
+    function* cancelOwnCarSellMenu() {
+      // v212 Fix 4D (#2039 E270 c05): Main Pay 'n' Spray shop `離開 ◎` is a HOLD-circle ring (`~1.15s`),
+      // whereas `服務 / 重新噴漆` `返回 ◎` is a crisp `0.20s` tap! Exit sub-menu with tap, then HOLD circle
+      // cleanly until `!isSellMenuOpenNow()` (breaking immediately on first closed frame!).
+      globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
+      let escOwn = 0;
+      while (escOwn < 3.8 && isSellMenuOpenNow()) {
+        const inSubOwn = Boolean(readShopOcrSell(ctx.obs).respraySubMenu);
+        const holdDurOwn = inSubOwn ? pulseSec : 1.15;
+        const settleDurOwn = inSubOwn ? settleSec : 0.65;
+        let t = 0;
+        while (t < holdDurOwn && escOwn < 3.8 && isSellMenuOpenNow()) {
           yield { buttons: ["circle"], stage: "sell_car_menu", tag: "pos:sell_menu_protect_own_car" };
           const dt = stepDtSell(ctx.obs);
           t += dt;
           escOwn += dt;
         }
         t = 0;
-        while (t < settleSec && escOwn < 3.5 && isSellMenuOpenNow()) {
+        while (t < settleDurOwn && escOwn < 3.8 && isSellMenuOpenNow()) {
           yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
           const dt = stepDtSell(ctx.obs);
           t += dt;
@@ -363,6 +399,9 @@
     if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
       return yield* cancelOwnCarSellMenu();
     }
+    if (readShopOcrSell(ctx.obs).respraySubMenu) {
+      yield* exitRespraySubMenu();
+    }
     if (readShopOcrSell(ctx.obs).rejected) {
       return {
         ok: false,
@@ -404,12 +443,17 @@
       if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
         return yield* cancelOwnCarSellMenu();
       }
+      if (preStepOcr && preStepOcr.respraySubMenu) {
+        yield* exitRespraySubMenu();
+        continue;
+      }
       if (preStepOcr.rejected) {
         return { ok: false, reason: "paynspray_vehicle_rejected", vehicleRejected: true, sold: false, confirms: 0, elapsed: elapsed };
       }
       let t = 0;
       let landedOnSellMidStep = false;
-      while (t < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+      let landedDuringPulse = false;
+      while (t < dpadPulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         if (isPauseOrMapUiVisible(ctx)) {
           const escPauseRes = yield* exitAccidentalPauseMenu();
           if (!escPauseRes || !escPauseRes.revealedShop) {
@@ -421,14 +465,32 @@
           return yield* cancelOwnCarSellMenu();
         }
         const midPulseOcr = readShopOcrSell(ctx.obs);
+        if (midPulseOcr && midPulseOcr.respraySubMenu) {
+          yield* exitRespraySubMenu();
+          break;
+        }
         if (midPulseOcr && (midPulseOcr.sellConfirmModal || (midPulseOcr.sellRowDesc && !midPulseOcr.nonSellRowDesc))) {
           landedOnSellMidStep = true;
+          landedDuringPulse = true;
           break;
         }
         yield { buttons: ["dpad_down"], stage: "sell_car_menu", tag: navTag };
         const dt = stepDtSell(ctx.obs);
         t += dt;
         elapsed += dt;
+      }
+      if (landedDuringPulse) {
+        // v212 Fix 4B (#2039 E270 c04): Wait 0.45s neutral after breaking out mid-dpad_down pulse so lagged OCR
+        // from Row 3 NEVER triggers a `cross` press after a trailing D-pad step wraps onto Row 0/1 (`重新噴漆`)!
+        let tsLag = 0;
+        while (tsLag < 0.45 && elapsed < timeoutSec && isSellMenuOpenNow()) {
+          const lagOcr = readShopOcrSell(ctx.obs);
+          if (lagOcr && (lagOcr.sellConfirmModal || lagOcr.payoutToast)) break;
+          yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
+          const dt = stepDtSell(ctx.obs);
+          tsLag += dt;
+          elapsed += dt;
+        }
       }
       if (landedOnSellMidStep) break;
       // v128-pit150 (#1076 E149 c04 Row-3 OCR-lag wrap cure) + v188 (#1601 Event-Driven Fast Sell Menu):
@@ -473,6 +535,10 @@
       if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
         return yield* cancelOwnCarSellMenu();
       }
+      if (preConfirmOcr && preConfirmOcr.respraySubMenu) {
+        yield* exitRespraySubMenu();
+        continue;
+      }
       if (preConfirmOcr.rejected) {
         return { ok: false, reason: "paynspray_vehicle_rejected", vehicleRejected: true, sold: false, confirms: confirms, elapsed: elapsed };
       }
@@ -486,8 +552,13 @@
           const preExtraRowKey = getSellRowKey(ctx.obs, preConfirmOcr);
           let td = 0;
           let extraLanded = false;
-          while (td < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+          while (td < dpadPulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
             const exPulseOcr = readShopOcrSell(ctx.obs);
+            if (exPulseOcr && exPulseOcr.respraySubMenu) {
+              yield* exitRespraySubMenu();
+              extraLanded = true;
+              break;
+            }
             if (exPulseOcr && (exPulseOcr.sellConfirmModal || (exPulseOcr.sellRowDesc && !exPulseOcr.nonSellRowDesc))) {
               extraLanded = true;
               break;
@@ -497,7 +568,18 @@
             td += dt;
             elapsed += dt;
           }
-          if (extraLanded) continue;
+          if (extraLanded) {
+            let tdLag = 0;
+            while (tdLag < 0.45 && elapsed < timeoutSec && isSellMenuOpenNow()) {
+              const exLagOcr = readShopOcrSell(ctx.obs);
+              if (exLagOcr && (exLagOcr.sellConfirmModal || exLagOcr.payoutToast)) break;
+              yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
+              const dt = stepDtSell(ctx.obs);
+              tdLag += dt;
+              elapsed += dt;
+            }
+            continue;
+          }
           td = 0;
           const extraSettleTarget = Math.max(settleSec, 0.80);
           while (td < extraSettleTarget && elapsed < timeoutSec && isSellMenuOpenNow()) {
@@ -532,7 +614,7 @@
           sawPayoutToast = true;
           break;
         }
-        if (tickOcr && !tickOcr.sellConfirmModal && tickOcr.nonSellRowDesc && !tickOcr.sellRowDesc) {
+        if (tickOcr && (tickOcr.respraySubMenu || (!tickOcr.sellConfirmModal && tickOcr.nonSellRowDesc && !tickOcr.sellRowDesc))) {
           break;
         }
         if (isPauseOrMapUiVisible(ctx)) {
@@ -2812,9 +2894,11 @@
     globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
     globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
+    globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
     function clearStolenSedanConfirmation() {
       summary.stolenSedanConfirmed = false;
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+      globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
       globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
       globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
@@ -3524,6 +3608,9 @@
           suppressFlankingNext = false;
           relevelHorizonTotalSec = 0;
           onFootNoVehicleSec = 0;
+          globalThis.__SWIM_REENTRY_STREAK__ = 0;
+          globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+          globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
           if (!globalShadow && !ctx.obs.engineRunning && !isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && isTopdownHotwireActive(ctx)) {
             cycleYielded = true;
             const fhRes = yield* safeCall(ctx, "qte_lockpick", Object.assign(
@@ -3588,6 +3675,51 @@
             const hasRfVf = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac)) &&
               obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
             return Boolean((obs.s1 === "on_foot" || isDryLandFakeWaterOnFoot(obs)) && hasRfVf && Number(obs.roadFrac) < 0.02 && Number(obs.vehFrac) < 0.02);
+          }
+
+          // v212 Fix 2A (#2033/#2034 E268 EV1): Shared sheer concrete abutment / overhead viaduct seawall detector!
+          function inspectSeawallWaterBlock(obsW) {
+            const mgW = (obsW && obsW.minimapGeo && typeof obsW.minimapGeo === "object") ? obsW.minimapGeo : null;
+            const bevW = (obsW && obsW.bev && typeof obsW.bev === "object")
+              ? obsW.bev
+              : ((obsW && obsW.bev25cm && typeof obsW.bev25cm === "object") ? obsW.bev25cm : null);
+            const fsW = (bevW && bevW.frontStaticMax !== undefined && bevW.frontStaticMax !== null && Number.isFinite(Number(bevW.frontStaticMax)))
+              ? Number(bevW.frontStaticMax) : 0.0;
+            const hasBfcW = Boolean(bevW && bevW.bestFwdClearM !== undefined && bevW.bestFwdClearM !== null && Number.isFinite(Number(bevW.bestFwdClearM)));
+            const bfcW = hasBfcW ? Number(bevW.bestFwdClearM) : 99.0;
+            const r9W = Array.isArray(obsW && obsW.corridorRoad9) && obsW.corridorRoad9.length >= 9 ? obsW.corridorRoad9 : null;
+            let maxR9W = 0.0;
+            if (r9W) {
+              for (let ri = 0; ri < 9; ri++) {
+                const rv = Number(r9W[ri]) || 0;
+                if (rv > maxR9W) maxR9W = rv;
+              }
+            }
+            const centerR4W = r9W ? (Number(r9W[4]) || 0) : 0.0;
+            const centerAvgW = r9W ? (((Number(r9W[3]) || 0) + (Number(r9W[4]) || 0) + (Number(r9W[5]) || 0)) / 3.0) : 0.0;
+            const bevWallW = Boolean(
+              (fsW >= 0.65 || (hasBfcW && bfcW <= 1.0 && fsW >= 0.45)) &&
+              (!r9W || (centerR4W < 0.15 && centerAvgW < 0.15))
+            );
+            const lConfW = mgW ? (Number(mgW.landConf) || 0) : 0;
+            const lRoadW = mgW ? (Number(mgW.roadAhead) || 0) : 0;
+            const lWAW = mgW ? (Number(mgW.waterAhead) || 0) : 0;
+            const lWLW = mgW ? (Number(mgW.waterLeft) || 0) : 0;
+            const lWRW = mgW ? (Number(mgW.waterRight) || 0) : 0;
+            const stillWaterW = Boolean(
+              mgW && lConfW >= 0.50 && (
+                (lWLW >= 0.40 && lWRW >= 0.40 && (lRoadW < 0.70 || bevWallW)) ||
+                ((lRoadW < 0.25 || bevWallW) && (lWAW + lWLW + lWRW) >= 0.65)
+              )
+            );
+            const genuineRoadClearW = Boolean(
+              !stillWaterW && !bevWallW && (
+                maxR9W >= 0.12 ||
+                ((Number(obsW && obsW.roadFrac) || 0) >= 0.08 && (!r9W || maxR9W >= 0.08)) ||
+                (mgW && lConfW >= 0.50 && lRoadW >= 0.25)
+              )
+            );
+            return { stillWaterW: stillWaterW, bevWallW: bevWallW, genuineRoadClearW: genuineRoadClearW, maxR9W: maxR9W };
           }
 
           function isInVehicleOrGpsActive(obs) {
@@ -3731,16 +3863,30 @@
             //   2) Navigate along deepest open `corridorDepth9` bin + doorway wall-turn sweep until outdoors (`roadFrac >= 0.05`)!
             const obsInPre = ctx.obs || {};
             const mgInPre = (obsInPre.minimapGeo && typeof obsInPre.minimapGeo === "object") ? obsInPre.minimapGeo : null;
-            const onWaterfrontSeawallPre = Boolean(
-              obsInPre.s1 === "on_foot" && mgInPre &&
-              (Number(mgInPre.waterLeft) || 0) >= 0.40 && (Number(mgInPre.waterRight) || 0) >= 0.40
-            );
             const hoodInPre = Array.isArray(obsInPre.upperHoodLCR) && obsInPre.upperHoodLCR.length >= 3
               ? obsInPre.upperHoodLCR : [0.85, 0.85, 0.85];
             const hasStoreBackPromptPre = Boolean(
               obsInPre.s1 === "indoors" ||
               (Number(obsInPre.bottomRightPromptBrightFrac) || 0) >= 0.03 ||
               (typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, obsInPre))
+            );
+            // v212 Fix 3A (#2036 E269 c08 西溪道 boatyard wharf-edge walk-off):
+            // NEVER enter `indoor_exit_corridor_walk` on an outdoor waterfront/wharf (`wA>=0.25 || wSum>=0.55`) or
+            // while waterfront/post-swim retreat is active (excluding 1★ blue all-3 police siren flash)!
+            const wAPreIn = mgInPre ? (Number(mgInPre.waterAhead) || 0) : 0;
+            const wLPreIn = mgInPre ? (Number(mgInPre.waterLeft) || 0) : 0;
+            const wRPreIn = mgInPre ? (Number(mgInPre.waterRight) || 0) : 0;
+            const lcPreIn = mgInPre ? (Number(mgInPre.landConf) || 0) : 0;
+            const sirenAll3PreIn = Boolean(wAPreIn >= 0.85 && wLPreIn >= 0.85 && wRPreIn >= 0.85 && (Number(obsInPre.waterFrac) || 0) < 0.08);
+            const onWaterfrontSeawallPre = Boolean(
+              obsInPre.s1 === "on_foot" && !hasStoreBackPromptPre && (
+                (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0) > 0 ||
+                (Number(globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) || 0) > 0 ||
+                (mgInPre && !sirenAll3PreIn && (
+                  (wLPreIn >= 0.40 && wRPreIn >= 0.40) ||
+                  (lcPreIn >= 0.30 && (wAPreIn >= 0.25 || (wAPreIn + wLPreIn + wRPreIn) >= 0.55))
+                ))
+              )
             );
             if (obsInPre.s1 === "indoors" || !isIndoorZeroCarContext(obsInPre)) {
               indoorNonIndoorsSweeps = 0;
@@ -3831,14 +3977,31 @@
                 let iy = -0.95;
                 let irx = 0.0;
                 let itag = "pos:indoor_exit_corridor_walk";
-                if (inTurnLeftSec > 0 || Number(hoodIn[1]) < 0.34) {
-                  const openInDir = (inStallCount >= 1)
-                    ? doorSweepSign
-                    : (Math.abs(Number(hoodIn[2]) - Number(hoodIn[0])) >= 0.06
-                      ? (Number(hoodIn[2]) >= Number(hoodIn[0]) ? 1.0 : -1.0)
-                      : doorSweepSign);
+                // v212 Fix 3A (#2036 E269 c08): Per-tick wharf/water-cliff shield inside `indoor_exit_corridor_walk`!
+                const C_inGeo = globalThis.__FSM_DRIVING_CORE__;
+                const geoInRaw = (C_inGeo && typeof C_inGeo.readMinimapGeoShield === "function") ? C_inGeo.readMinimapGeoShield(curIn) : null;
+                const sirenAll3InNow = Boolean(
+                  geoInRaw && geoInRaw.waterAhead >= 0.80 && geoInRaw.waterLeft >= 0.80 && geoInRaw.waterRight >= 0.80 &&
+                  (Number(curIn.waterFrac) || 0) < 0.08
+                );
+                const effGeoIn = sirenAll3InNow ? null : geoInRaw;
+                const waterCliffInNow = Boolean(effGeoIn && (effGeoIn.cliffActive || effGeoIn.waterAhead >= 0.25));
+                const nearWaterEdgeInNow = Boolean(effGeoIn && (effGeoIn.waterAhead >= 0.15 || effGeoIn.waterLeft >= 0.35 || effGeoIn.waterRight >= 0.35));
+                if (waterCliffInNow) {
+                  ix = effGeoIn.cliffLx;
+                  iy = Math.max(0.0, effGeoIn.cliffLy);
+                  irx = effGeoIn.cliffRx;
+                  itag = "pos:indoor_exit_door_sweep";
+                } else if (inTurnLeftSec > 0 || Number(hoodIn[1]) < 0.34) {
+                  const openInDir = nearWaterEdgeInNow
+                    ? effGeoIn.safeSign
+                    : ((inStallCount >= 1)
+                      ? doorSweepSign
+                      : (Math.abs(Number(hoodIn[2]) - Number(hoodIn[0])) >= 0.06
+                        ? (Number(hoodIn[2]) >= Number(hoodIn[0]) ? 1.0 : -1.0)
+                        : doorSweepSign));
                   ix = 0.80 * openInDir;
-                  iy = (Number(hoodIn[1]) < 0.28 || inStallCount >= 1) ? 0.35 : -0.35;
+                  iy = nearWaterEdgeInNow ? 0.0 : ((Number(hoodIn[1]) < 0.28 || inStallCount >= 1) ? 0.35 : -0.35);
                   irx = 0.42 * openInDir;
                   itag = "pos:indoor_exit_door_sweep";
                 } else if (d9In) {
@@ -3852,6 +4015,9 @@
                   }
                   const CORR_IN = [-0.88, -0.66, -0.44, -0.22, 0.0, 0.22, 0.44, 0.66, 0.88];
                   ix = Math.max(-0.85, Math.min(0.85, CORR_IN[bestInIdx] * 0.88));
+                  if (nearWaterEdgeInNow) {
+                    ix = Math.max(-0.85, Math.min(0.85, 0.45 * ix + 0.55 * effGeoIn.safeSign));
+                  }
                   irx = Math.max(-0.42, Math.min(0.42, ix * 0.48));
                 }
                 cycleYielded = true;
@@ -3862,7 +4028,7 @@
                   ry: 0,
                   r2: 0,
                   l2: 0,
-                  buttons: (itag === "pos:indoor_exit_corridor_walk" && Number(hoodIn[1]) >= 0.48) ? ["cross"] : [],
+                  buttons: (itag === "pos:indoor_exit_corridor_walk" && !nearWaterEdgeInNow && Number(hoodIn[1]) >= 0.48) ? ["cross"] : [],
                   stage: "on_foot",
                   tag: itag,
                 };
@@ -4060,11 +4226,12 @@
                 const hasFlowCs = obsCs.flowMagMean !== undefined && obsCs.flowMagMean !== null && Number.isFinite(Number(obsCs.flowMagMean));
                 const flowCs = hasFlowCs ? Number(obsCs.flowMagMean) : 99;
                 const minUCs = Math.min(Number(hoodC[0]) || 0.85, Number(hoodC[1]) || 0.85, Number(hoodC[2]) || 0.85);
-                const lRoadCs = mgCs ? (Number(mgCs.roadAhead) || 0) : 0;
-                const stillInWaterCs = Boolean(mgCs && lConfCs >= 0.50 && lRoadCs < 0.10 && ((lWLCs >= 0.40 && lWRCs >= 0.40) || (lWACs + lWLCs + lWRCs) >= 0.65));
-                const maxR9Cs = r9c ? Math.max.apply(null, r9c.map(function (v) { return Number(v) || 0; })) : 0;
-                if (!stillInWaterCs && (maxR9Cs >= 0.12 || (Number(obsCs.roadFrac) || 0) >= 0.08 || (mgCs && lConfCs >= 0.50 && lRoadCs >= 0.15))) {
+                const swBlkCs = inspectSeawallWaterBlock(obsCs);
+                const stillInWaterCs = swBlkCs.stillWaterW;
+                const maxR9Cs = swBlkCs.maxR9W;
+                if (swBlkCs.genuineRoadClearW) {
                   globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                  globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
                   csLadderClimbSec = 0;
                 }
                 const onLadderCsRaw = Boolean(
@@ -4092,19 +4259,32 @@
                     tag: "pos:swim_to_shore_seawall_ladder_climb_up",
                   };
                 } else if (onLadderCsRaw) {
-                  // Already failed 1 full 4.0s ladder climb burst against seawall/tire -> pivot 90° parallel along seawall!
+                  // Already failed 1 full 4.0s ladder climb burst against seawall/tire -> pivot 90° parallel or rev180 if >=2!
+                  const csSweepsDone = Number(globalThis.__SEAWALL_PARALLEL_SWEEPS__) || 0;
                   const csParSign = lWLCs >= lWRCs ? -1.0 : 1.0;
-                  yield {
-                    lx: Number((csParSign * 0.75).toFixed(3)),
-                    ly: -0.55,
-                    rx: Number((csParSign * 0.42).toFixed(3)),
-                    ry: 0,
-                    r2: 0,
-                    l2: 0,
-                    buttons: [],
-                    stage: "on_foot",
-                    tag: "pos:swim_to_shore_wall_follow",
-                  };
+                  if (csLadderFails >= 2 || csSweepsDone >= 2) {
+                    yield {
+                      lx: Number((csParSign * 0.35).toFixed(3)),
+                      ly: 1.0,
+                      rx: Number((csParSign * 0.42).toFixed(3)),
+                      ry: 0, r2: 0, l2: 0, buttons: [],
+                      stage: "on_foot",
+                      tag: "pos:swim_to_shore_reverse_180",
+                    };
+                  } else {
+                    const csParTap = (cs % 0.36) < 0.16;
+                    yield {
+                      lx: Number((csParSign * 0.75).toFixed(3)),
+                      ly: -0.55,
+                      rx: Number((csParSign * 0.42).toFixed(3)),
+                      ry: 0,
+                      r2: 0,
+                      l2: 0,
+                      buttons: csParTap ? ["cross"] : [],
+                      stage: "on_foot",
+                      tag: "pos:swim_to_shore_wall_follow",
+                    };
+                  }
                 } else if (geoCs && geoCs.waterAhead >= 0.30) {
                   // v184 (E214 c17 f=1754): NEVER sprint forward off a waterfront park seawall during courtyard_exit_sprint!
                   yield {
@@ -4135,7 +4315,7 @@
                 cs += csDt;
                 if (onLadderCs) {
                   csLadderClimbSec += csDt;
-                  if (csLadderClimbSec >= 4.0 && (stillInWaterCs || (maxR9Cs < 0.08 && (Number(obsCs.roadFrac) || 0) < 0.05))) {
+                  if (csLadderClimbSec >= 4.0 && (stillInWaterCs || swBlkCs.bevWallW || (maxR9Cs < 0.08 && (Number(obsCs.roadFrac) || 0) < 0.05))) {
                     globalThis.__SEAWALL_LADDER_UP_FAILS__ = (Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0) + 1;
                   }
                 } else if (!onLadderCsRaw) {
@@ -4451,6 +4631,9 @@
                     globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0;
                     globalThis.__MARINA_PIER_RECENT_SEC__ = 0;
                     globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+                    globalThis.__SWIM_REENTRY_STREAK__ = 0;
+                    globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+                    globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
                     break;
                   }
                   // Still zero motion -> dismiss any accidental smartphone/overlay with 1 safe circle tap,
@@ -4467,6 +4650,7 @@
                   }
                   if (vetoTriOnWaterfront1) {
                     const fTri1 = Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0;
+                    const swTri1 = Number(globalThis.__SEAWALL_PARALLEL_SWEEPS__) || 0;
                     if (fTri1 === 0) {
                       let lt1 = 0;
                       while (lt1 < 4.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
@@ -4475,27 +4659,44 @@
                         lt1 += stepDt(ctx.obs);
                       }
                       if (lt1 >= 3.8) {
-                        const mgEnd1 = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
-                        const stillW1 = Boolean(mgEnd1 && (Number(mgEnd1.landConf) || 0) >= 0.50 && (Number(mgEnd1.roadAhead) || 0) < 0.10 && (((Number(mgEnd1.waterLeft) || 0) >= 0.40 && (Number(mgEnd1.waterRight) || 0) >= 0.40) || ((Number(mgEnd1.waterAhead) || 0) + (Number(mgEnd1.waterLeft) || 0) + (Number(mgEnd1.waterRight) || 0)) >= 0.65));
-                        if (stillW1 || (Number(ctx.obs && ctx.obs.roadFrac) || 0) < 0.05) {
+                        const blk1 = inspectSeawallWaterBlock(ctx.obs);
+                        if (blk1.stillWaterW || blk1.bevWallW || (Number(ctx.obs && ctx.obs.roadFrac) || 0) < 0.05) {
                           globalThis.__SEAWALL_LADDER_UP_FAILS__ = fTri1 + 1;
                         }
                       }
+                    } else if (fTri1 >= 2 || swTri1 >= 2) {
+                      const pSign1R = (Number(mgTri1.waterLeft) || 0) >= (Number(mgTri1.waterRight) || 0) ? -1.0 : 1.0;
+                      globalThis.__SWIM_REV180_TURN_SIGN__ = pSign1R;
+                      globalThis.__SWIM_REV180_PHASEA_SEC__ = 3.0;
+                      globalThis.__SWIM_REV180_LEFT_SEC__ = 10.0;
+                      let rt1 = 0;
+                      while (rt1 < 6.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                        if (S_tri1 && typeof S_tri1.detectSwimOcrPrompt === "function" && S_tri1.detectSwimOcrPrompt(ctx.obs)) break;
+                        const inA1 = rt1 < 3.0;
+                        yield { lx: pSign1R * (inA1 ? 0.35 : 0.18), ly: inA1 ? 1.0 : -1.0, rx: inA1 ? pSign1R * 0.42 : 0, ry: 0, r2: 0, l2: 0, buttons: (!inA1 && (rt1 % 0.36) < 0.16) ? ["cross"] : [], stage: "on_foot", tag: "pos:swim_to_shore_reverse_180" };
+                        rt1 += stepDt(ctx.obs);
+                      }
+                      globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                      globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
                     } else {
-                      // v184 (E214 c18/c19): Failed 1 full 4.0s ladder climb -> pivot 90° parallel along seawall past rubber tire!
+                      // v184 + v212 Fix 2B: Failed 1 full 4.0s ladder climb -> pivot 90° parallel 7.5s with rhythmic cross stroke!
                       const pPh1 = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
                       globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = (pPh1 + 1) % 2;
                       const pSign1 = (pPh1 % 2 === 0)
                         ? ((Number(mgTri1.waterLeft) || 0) >= (Number(mgTri1.waterRight) || 0) ? -1.0 : 1.0)
                         : ((Number(mgTri1.waterLeft) || 0) >= (Number(mgTri1.waterRight) || 0) ? 1.0 : -1.0);
                       let pt1 = 0;
-                      while (pt1 < 5.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                      while (pt1 < 7.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
                         if (S_tri1 && typeof S_tri1.detectSwimOcrPrompt === "function" && S_tri1.detectSwimOcrPrompt(ctx.obs)) break;
-                        const turn1 = pt1 < 2.0;
-                        yield { lx: turn1 ? pSign1 * 0.75 : 0, ly: turn1 ? -0.55 : -0.90, rx: turn1 ? pSign1 * 0.42 : 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_wall_follow" };
+                        const turn1 = pt1 < 1.8;
+                        yield { lx: turn1 ? pSign1 * 0.75 : 0, ly: turn1 ? -0.55 : -0.90, rx: turn1 ? pSign1 * 0.42 : 0, ry: 0, r2: 0, l2: 0, buttons: (!turn1 && (pt1 % 0.36) < 0.16) ? ["cross"] : [], stage: "on_foot", tag: "pos:swim_to_shore_wall_follow" };
                         pt1 += stepDt(ctx.obs);
                       }
-                      if (pt1 >= 4.8) globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                      if (pt1 >= 7.2) {
+                        const nextSw1 = swTri1 + 1;
+                        globalThis.__SEAWALL_PARALLEL_SWEEPS__ = nextSw1;
+                        if (nextSw1 < 2) globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                      }
                     }
                     continue;
                   }
@@ -4648,6 +4849,7 @@
                         // Still swimming (`潛水 R1` onscreen!) — let swim_to_shore_sf handle immediately!
                       } else if (vetoTriOnWaterfront2 && (Number(mgTri2.waterAhead) || 0) <= 0.05 && (Number(mgTri2.landConf) || 0) >= 0.80 && Math.abs(Number(mgTri2.landBearing) || 0) <= 0.35) {
                         const fTri2 = Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0;
+                        const swTri2 = Number(globalThis.__SEAWALL_PARALLEL_SWEEPS__) || 0;
                         if (fTri2 === 0) {
                           let lt2 = 0;
                           while (lt2 < 4.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
@@ -4656,12 +4858,25 @@
                             lt2 += stepDt(ctx.obs);
                           }
                           if (lt2 >= 3.8) {
-                            const mgEnd2 = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
-                            const stillW2 = Boolean(mgEnd2 && (Number(mgEnd2.landConf) || 0) >= 0.50 && (Number(mgEnd2.roadAhead) || 0) < 0.10 && (((Number(mgEnd2.waterLeft) || 0) >= 0.40 && (Number(mgEnd2.waterRight) || 0) >= 0.40) || ((Number(mgEnd2.waterAhead) || 0) + (Number(mgEnd2.waterLeft) || 0) + (Number(mgEnd2.waterRight) || 0)) >= 0.65));
-                            if (stillW2 || (Number(ctx.obs && ctx.obs.roadFrac) || 0) < 0.05) {
+                            const blk2 = inspectSeawallWaterBlock(ctx.obs);
+                            if (blk2.stillWaterW || blk2.bevWallW || (Number(ctx.obs && ctx.obs.roadFrac) || 0) < 0.05) {
                               globalThis.__SEAWALL_LADDER_UP_FAILS__ = fTri2 + 1;
                             }
                           }
+                        } else if (fTri2 >= 2 || swTri2 >= 2) {
+                          const pSign2R = (Number(mgTri2.waterLeft) || 0) >= (Number(mgTri2.waterRight) || 0) ? -1.0 : 1.0;
+                          globalThis.__SWIM_REV180_TURN_SIGN__ = pSign2R;
+                          globalThis.__SWIM_REV180_PHASEA_SEC__ = 3.0;
+                          globalThis.__SWIM_REV180_LEFT_SEC__ = 10.0;
+                          let rt2 = 0;
+                          while (rt2 < 6.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                            if (S_v && typeof S_v.detectSwimOcrPrompt === "function" && S_v.detectSwimOcrPrompt(ctx.obs)) break;
+                            const inA2 = rt2 < 3.0;
+                            yield { lx: pSign2R * (inA2 ? 0.35 : 0.18), ly: inA2 ? 1.0 : -1.0, rx: inA2 ? pSign2R * 0.42 : 0, ry: 0, r2: 0, l2: 0, buttons: (!inA2 && (rt2 % 0.36) < 0.16) ? ["cross"] : [], stage: "on_foot", tag: "pos:swim_to_shore_reverse_180" };
+                            rt2 += stepDt(ctx.obs);
+                          }
+                          globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                          globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
                         } else {
                           const pPh2 = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
                           globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = (pPh2 + 1) % 2;
@@ -4669,13 +4884,17 @@
                             ? ((Number(mgTri2.waterLeft) || 0) >= (Number(mgTri2.waterRight) || 0) ? -1.0 : 1.0)
                             : ((Number(mgTri2.waterLeft) || 0) >= (Number(mgTri2.waterRight) || 0) ? 1.0 : -1.0);
                           let pt2 = 0;
-                          while (pt2 < 5.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                          while (pt2 < 7.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
                             if (S_v && typeof S_v.detectSwimOcrPrompt === "function" && S_v.detectSwimOcrPrompt(ctx.obs)) break;
-                            const turn2 = pt2 < 2.0;
-                            yield { lx: turn2 ? pSign2 * 0.75 : 0, ly: turn2 ? -0.55 : -0.90, rx: turn2 ? pSign2 * 0.42 : 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_wall_follow" };
+                            const turn2 = pt2 < 1.8;
+                            yield { lx: turn2 ? pSign2 * 0.75 : 0, ly: turn2 ? -0.55 : -0.90, rx: turn2 ? pSign2 * 0.42 : 0, ry: 0, r2: 0, l2: 0, buttons: (!turn2 && (pt2 % 0.36) < 0.16) ? ["cross"] : [], stage: "on_foot", tag: "pos:swim_to_shore_wall_follow" };
                             pt2 += stepDt(ctx.obs);
                           }
-                          if (pt2 >= 4.8) globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                          if (pt2 >= 7.2) {
+                            const nextSw2 = swTri2 + 1;
+                            globalThis.__SEAWALL_PARALLEL_SWEEPS__ = nextSw2;
+                            if (nextSw2 < 2) globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                          }
                         }
                       } else {
                         if (!didTriDismountV && !vetoTriOnWaterfront2 && Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
@@ -5156,6 +5375,7 @@
             );
             if (ladderVetoStealNow) {
               const fStV = Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0;
+              const swStV = Number(globalThis.__SEAWALL_PARALLEL_SWEEPS__) || 0;
               if (fStV === 0) {
                 let lvT = 0;
                 while (lvT < 3.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
@@ -5172,12 +5392,35 @@
                   }
                 }
                 if (lvT >= 3.3) {
-                  const mgEndV = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
-                  const stillWV = Boolean(mgEndV && (Number(mgEndV.landConf) || 0) >= 0.50 && (Number(mgEndV.roadAhead) || 0) < 0.10 && (((Number(mgEndV.waterLeft) || 0) >= 0.40 && (Number(mgEndV.waterRight) || 0) >= 0.40) || ((Number(mgEndV.waterAhead) || 0) + (Number(mgEndV.waterLeft) || 0) + (Number(mgEndV.waterRight) || 0)) >= 0.65));
-                  if (stillWV || (Number(ctx.obs && ctx.obs.roadFrac) || 0) < 0.05) {
+                  const blkV = inspectSeawallWaterBlock(ctx.obs);
+                  if (blkV.stillWaterW || blkV.bevWallW || (Number(ctx.obs && ctx.obs.roadFrac) || 0) < 0.05) {
                     globalThis.__SEAWALL_LADDER_UP_FAILS__ = fStV + 1;
                   }
                 }
+              } else if (fStV >= 2 || swStV >= 2) {
+                const wLVR = mgStV ? (Number(mgStV.waterLeft) || 0) : 0;
+                const wRVR = mgStV ? (Number(mgStV.waterRight) || 0) : 0;
+                const pSignVR = wLVR >= wRVR ? -1.0 : 1.0;
+                globalThis.__SWIM_REV180_TURN_SIGN__ = pSignVR;
+                globalThis.__SWIM_REV180_PHASEA_SEC__ = 3.0;
+                globalThis.__SWIM_REV180_LEFT_SEC__ = 10.0;
+                let rtV = 0;
+                while (rtV < 6.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  if (S_stV && typeof S_stV.detectSwimOcrPrompt === "function" && S_stV.detectSwimOcrPrompt(ctx.obs)) break;
+                  cycleYielded = true;
+                  const inAV = rtV < 3.0;
+                  yield {
+                    lx: pSignVR * (inAV ? 0.35 : 0.18), ly: inAV ? 1.0 : -1.0, rx: inAV ? pSignVR * 0.42 : 0, ry: 0, r2: 0, l2: 0,
+                    buttons: (!inAV && (rtV % 0.36) < 0.16) ? ["cross"] : [], stage: "on_foot", tag: "pos:swim_to_shore_reverse_180",
+                  };
+                  const lvdtR = stepDt(ctx.obs);
+                  rtV += lvdtR;
+                  if (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0) {
+                    globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = Math.max(0, globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ - lvdtR);
+                  }
+                }
+                globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
               } else {
                 const pPhV = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
                 globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = (pPhV + 1) % 2;
@@ -5185,13 +5428,13 @@
                 const wRV = mgStV ? (Number(mgStV.waterRight) || 0) : 0;
                 const pSignV = (pPhV % 2 === 0) ? (wLV >= wRV ? -1.0 : 1.0) : (wLV >= wRV ? 1.0 : -1.0);
                 let ptV = 0;
-                while (ptV < 5.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                while (ptV < 7.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
                   if (S_stV && typeof S_stV.detectSwimOcrPrompt === "function" && S_stV.detectSwimOcrPrompt(ctx.obs)) break;
                   cycleYielded = true;
-                  const turnV = ptV < 2.0;
+                  const turnV = ptV < 1.8;
                   yield {
                     lx: turnV ? pSignV * 0.75 : 0, ly: turnV ? -0.55 : -0.90, rx: turnV ? pSignV * 0.42 : 0, ry: 0, r2: 0, l2: 0,
-                    buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_wall_follow",
+                    buttons: (!turnV && (ptV % 0.36) < 0.16) ? ["cross"] : [], stage: "on_foot", tag: "pos:swim_to_shore_wall_follow",
                   };
                   const lvdt2 = stepDt(ctx.obs);
                   ptV += lvdt2;
@@ -5199,19 +5442,34 @@
                     globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = Math.max(0, globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ - lvdt2);
                   }
                 }
-                if (ptV >= 4.8) globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                if (ptV >= 7.2) {
+                  const nextSwV = swStV + 1;
+                  globalThis.__SEAWALL_PARALLEL_SWEEPS__ = nextSwV;
+                  if (nextSwV < 2) globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+                }
               }
               continue;
             }
-            // v208 (#1950 E256 c13/c14 yacht L35P phantom steal_car veto + post-swim inland retreat protection):
+            // v208 (#1950 E256 c13/c14) + v212 Fix 1C (#2036 E269 c16 f=1887..2665 in-water rubber-tire phantom steal_car veto!):
             // Never call `steal_car` (when `!explicitDoorPromptNow && !useAssumeAtDoor`) while on a marina pier facing
-            // open basin water (`wA >= 0.35 || (wA >= 0.20 && max(wL,wR) >= 0.40)`) or during active post-swim retreat!
+            // open basin water, during active post-swim retreat, OR within 30s of swimming (`__SWIM_REENTRY_STREAK__>=1`)
+            // on low-`vehFrac < 0.14` non-door-prompt rubber fenders!
             const mgYachtVetoSt = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
             const yvWA = mgYachtVetoSt ? (Number(mgYachtVetoSt.waterAhead) || 0) : 0;
             const yvWL = mgYachtVetoSt ? (Number(mgYachtVetoSt.waterLeft) || 0) : 0;
             const yvWR = mgYachtVetoSt ? (Number(mgYachtVetoSt.waterRight) || 0) : 0;
             const yvConf = mgYachtVetoSt ? (Number(mgYachtVetoSt.landConf) || 0) : 0;
             const yvSirenAll3 = Boolean(yvWA >= 0.85 && yvWL >= 0.85 && yvWR >= 0.85 && (Number(ctx.obs && ctx.obs.waterFrac) || 0) < 0.08);
+            const r9StV = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9 ? ctx.obs.corridorRoad9 : null;
+            let maxR9StV = 0.0;
+            if (r9StV) { for (let si = 0; si < 9; si++) { const sv = Number(r9StV[si]) || 0; if (sv > maxR9StV) maxR9StV = sv; } }
+            const swimReentryTireVeto = Boolean(
+              (Number(globalThis.__SWIM_REENTRY_WINDOW_SEC__) || 0) > 0 &&
+              (Number(globalThis.__SWIM_REENTRY_STREAK__) || 0) >= 1 &&
+              Number(ctx.obs && ctx.obs.qteCls) !== 1 &&
+              (Number(ctx.obs && ctx.obs.vehFrac) || 0) < 0.22 &&
+              (!r9StV || maxR9StV < 0.15)
+            );
             const marinaYachtFacingStealVeto = Boolean(
               !globalShadow &&
               !useAssumeAtDoor &&
@@ -5219,6 +5477,7 @@
               ctx.obs &&
               ctx.obs.s1 === "on_foot" && (
                 postSwimInlandGuardVeto ||
+                swimReentryTireVeto ||
                 (yvConf >= 0.30 && !yvSirenAll3 && (yvWA >= 0.35 || (yvWA >= 0.20 && Math.max(yvWL, yvWR) >= 0.40)))
               )
             );
@@ -5362,6 +5621,9 @@
                   globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0;
                   globalThis.__MARINA_PIER_RECENT_SEC__ = 0;
                   globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
+                  globalThis.__SWIM_REENTRY_STREAK__ = 0;
+                  globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+                  globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
                 }
                 break;
               }
@@ -7418,6 +7680,70 @@
             clearStolenSedanConfirmation();
             payNSprayBranchIndex = (payNSprayBranchIndex + 1) % 6;
             summary.payNSprayBranchIndex = payNSprayBranchIndex;
+          } else if (sellRes && (sellRes.ownCarProtected === true || sellRes.reason === "aborted_own_registered_vehicle_protected")) {
+            // v212 Fix 4D (#2039 E270 c05 554s shop-menu infinite loop & K2 freeze cure!):
+            // When `sell_car_menu` aborts to protect an own registered vehicle, ensure we hold `circle` (`離開 ◎`)
+            // until fully exited outside Pay 'n' Spray, then bail out of the personal vehicle (`triangle` + walkaway)
+            // instead of looping back into `sell_car_menu` forever!
+            causalVehicleLatched = false;
+            globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+            summary.payNSprayMarked = false;
+            summary.payNSpraySkippedAlreadyActive = false;
+            summary.alreadyInVehicle = false;
+            summary.stolen = false;
+            clearStolenSedanConfirmation();
+            if (continuous) {
+              let ownExitSec = 0;
+              const stillInOwnShop = () => {
+                const oOwn = ctx.obs || {};
+                const rOwn = readShopS4(oOwn);
+                return Boolean(
+                  rOwn.strongShopMenu || rOwn.respraySubMenu ||
+                  (oOwn.s1 === "menu" && !isFalseMenuLiveDriveMission(oOwn, rOwn))
+                );
+              };
+              while (ownExitSec < 4.5 && stillInOwnShop()) {
+                const holdDurE = readShopS4(ctx.obs).respraySubMenu ? 0.20 : 1.15;
+                let ht = 0;
+                while (ht < holdDurE && ownExitSec < 4.5 && stillInOwnShop()) {
+                  cycleYielded = true;
+                  yield { buttons: ["circle"], stage: "sell_car_menu", tag: "pos:sell_menu_protect_own_car" };
+                  const hdt = stepDt(ctx.obs);
+                  ht += hdt;
+                  ownExitSec += hdt;
+                }
+                let st = 0;
+                while (st < 0.65 && ownExitSec < 4.5 && stillInOwnShop()) {
+                  cycleYielded = true;
+                  yield { buttons: [], stage: "sell_car_menu", tag: "pos:sell_menu_wait" };
+                  const sdt = stepDt(ctx.obs);
+                  st += sdt;
+                  ownExitSec += sdt;
+                }
+              }
+              if (ctx.obs && !stillInOwnShop() && (ctx.obs.s1 === "in_vehicle" || (ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true))) {
+                let btOwn = 0;
+                while (btOwn < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
+                  btOwn += stepDt(ctx.obs);
+                }
+                let bwOwn = 0;
+                while (bwOwn < 1.0 && ctx.obs && ctx.obs.s1 !== "on_foot" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:own_car_or_nonsedan_wait" };
+                  bwOwn += stepDt(ctx.obs);
+                }
+                let wkOwn = 0;
+                const wkSign = (summary.cycles % 2 === 0) ? 1.0 : -1.0;
+                while (wkOwn < 4.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  cycleYielded = true;
+                  yield computeRoadGuidedWalkawayAction(ctx.obs, wkSign);
+                  wkOwn += stepDt(ctx.obs);
+                }
+              }
+              continue;
+            }
           }
           if (summary.sold || (sellRes && sellRes.bypassed) || !continuous) {
             const safeSellReason = summary.sold

@@ -1141,6 +1141,8 @@
     let rawOnFootStreakSec = 0;
     let sinkingWaterSec = 0;
     let sprintCliffLatched = false;
+    let sprintWaterEdgeMemSec = 0;
+    let sprintWaterEdgeSafeSign = -1.0;
     let sirenBlueFlashSuppressSec = 0;
     let sprintZeroFlowSec = 0;
     let sprintAlcoveEscLeftSec = 0;
@@ -2779,6 +2781,7 @@
         sprintAlcoveEscLeftSec = 0;
         sprintAlcovePivotSec = 0;
         sprintAlcoveMoveSec = 0;
+        sprintWaterEdgeMemSec = 0;
         yield {
           lx: lx,
           ly: 0,
@@ -2848,11 +2851,26 @@
           )
         );
         const effGeoSprint = sirenBlueMinimapFlashNow ? null : geoSprint;
+        // v212 Fix 3B (#2036 E269 c08 西溪道 boatyard wharf-edge walk-off):
+        // Arm `sprintCliffLatched` earlier at `waterAhead >= 0.25` (unlatch `< 0.12`), bridge transient `landConf=0`
+        // minimap dropouts with a 2.0s `sprintWaterEdgeMemSec` guard (cleared on 1★ blue siren flash!), and NEVER
+        // blind-back (`ly=+0.65`) during `evade_alcove_wall_escape` while near a waterfront edge!
         if (effGeoSprint) {
-          if (effGeoSprint.waterAhead >= 0.45) sprintCliffLatched = true;
-          else if (effGeoSprint.waterAhead < 0.25) sprintCliffLatched = false;
+          if (effGeoSprint.waterAhead >= 0.25) sprintCliffLatched = true;
+          else if (effGeoSprint.waterAhead < 0.12) sprintCliffLatched = false;
+          if (effGeoSprint.waterAhead >= 0.20 || effGeoSprint.waterLeft >= 0.35 || effGeoSprint.waterRight >= 0.35) {
+            sprintWaterEdgeMemSec = 2.0;
+            sprintWaterEdgeSafeSign = effGeoSprint.safeSign;
+          } else if (sprintWaterEdgeMemSec > 0) {
+            sprintWaterEdgeMemSec = Math.max(0, sprintWaterEdgeMemSec - dt);
+          }
         } else {
           sprintCliffLatched = false;
+          if (sirenBlueMinimapFlashNow) {
+            sprintWaterEdgeMemSec = 0;
+          } else if (sprintWaterEdgeMemSec > 0) {
+            sprintWaterEdgeMemSec = Math.max(0, sprintWaterEdgeMemSec - dt);
+          }
         }
         // v192-evade-alcove-and-open-corridor-uturn-cure (#1644/#1645 E223 c09 83.4s 3-wall concrete back-alley alcove pin!):
         // Track zero-flow wall-pin (`flowMagMean < 0.015` sustained `>= 2.0s` while NOT on a real water cliff).
@@ -2862,6 +2880,10 @@
         const hasFlowSpr = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
         const flowSpr = hasFlowSpr ? Number(obs.flowMagMean) : 99.0;
         const realWaterCliffNow = Boolean(effGeoSprint && (effGeoSprint.cliffActive || sprintCliffLatched));
+        const nearWaterEdgeSprintNow = Boolean(
+          (effGeoSprint && (effGeoSprint.waterAhead >= 0.20 || effGeoSprint.waterLeft >= 0.35 || effGeoSprint.waterRight >= 0.35)) ||
+          sprintWaterEdgeMemSec > 0
+        );
         if (realWaterCliffNow || isKnockedDownEvNow) {
           sprintZeroFlowSec = 0;
           sprintAlcoveEscLeftSec = 0;
@@ -2878,7 +2900,9 @@
               sprintAlcoveMoveSec = 0;
               const lAvgEv = ((Number(D[0]) || 0) + (Number(D[1]) || 0) + (Number(D[2]) || 0)) / 3.0;
               const rAvgEv = ((Number(D[6]) || 0) + (Number(D[7]) || 0) + (Number(D[8]) || 0)) / 3.0;
-              if (Math.abs(rAvgEv - lAvgEv) >= 0.08) {
+              if (nearWaterEdgeSprintNow) {
+                sprintAlcoveTurnSign = effGeoSprint ? effGeoSprint.safeSign : sprintWaterEdgeSafeSign;
+              } else if (Math.abs(rAvgEv - lAvgEv) >= 0.08) {
                 sprintAlcoveTurnSign = rAvgEv >= lAvgEv ? 1 : -1;
               } else {
                 sprintAlcoveTurnSign = -sprintAlcoveTurnSign;
@@ -2913,16 +2937,21 @@
             }
           }
           if (sprintAlcovePhase === "pivot") {
-            lx = clamp(sprintAlcoveTurnSign * 0.85, -0.85, 0.85);
-            ly = 0.65;
-            rx = clamp(sprintAlcoveTurnSign * 0.44, -0.44, 0.44);
+            const pivotSignAlc = nearWaterEdgeSprintNow
+              ? (effGeoSprint ? effGeoSprint.safeSign : sprintWaterEdgeSafeSign)
+              : sprintAlcoveTurnSign;
+            lx = clamp(pivotSignAlc * 0.85, -0.85, 0.85);
+            // v212 Fix 3B: Never step blindly backward (`ly=+0.65`) near a waterfront wharf edge!
+            ly = nearWaterEdgeSprintNow ? 0.0 : 0.65;
+            rx = clamp(pivotSignAlc * 0.44, -0.44, 0.44);
             suppressCliffSprintBtn = true;
             sprintAlcovePivotSec += dt;
             sprintAlcoveEscLeftSec = Math.max(0, sprintAlcoveEscLeftSec - dt * 0.5);
           } else {
             lx = clamp(target.xStar * 1.05, -0.85, 0.85);
-            ly = -1.0;
+            ly = nearWaterEdgeSprintNow ? -0.70 : -1.0;
             rx = Math.abs(target.xStar) > 0.18 ? clamp(target.xStar * 0.38, -0.42, 0.42) : 0.0;
+            if (nearWaterEdgeSprintNow) suppressCliffSprintBtn = true;
             sprintAlcoveEscLeftSec = Math.max(0, sprintAlcoveEscLeftSec - dt);
             if (hasFlowSpr && flowSpr >= 0.025) {
               sprintAlcoveMoveSec += dt;
@@ -2933,6 +2962,12 @@
               sprintAlcoveMoveSec = 0;
             }
           }
+        } else if (!effGeoSprint && sprintWaterEdgeMemSec > 0) {
+          // v212 Fix 3B: Bridge brief `landConf=0` minimap dropouts on wharves/piers — hold sprint button off and bias inland!
+          suppressCliffSprintBtn = true;
+          lx = clamp(0.55 * target.xStar + 0.45 * sprintWaterEdgeSafeSign, -0.85, 0.85);
+          ly = -0.65;
+          rx = clamp(sprintWaterEdgeSafeSign * 0.32, -0.42, 0.42);
         } else if (uC < 0.24 || D[4] < 0.24) {
           const turnSign = Math.abs(target.xStar) >= 0.20
             ? (target.xStar >= 0 ? 1 : -1)
@@ -3120,6 +3155,40 @@
     let rev180LeftSec = Number(globalThis.__SWIM_REV180_LEFT_SEC__) || 0;
     let rev180PhaseASec = Number(globalThis.__SWIM_REV180_PHASEA_SEC__) || 0;
     let rev180TurnSign = Number(globalThis.__SWIM_REV180_TURN_SIGN__) || -1.0;
+    // v212 Fix 1B (#2036/#2037 E269 c08..c17 90° tire-corner bounce loop):
+    // Read live-Swift `obs.bev` (falling back to `obs.bev25cm`) and immediately arm sustained 2-phase 180°
+    // open-channel swim-out (`11.5s`) when re-entering water `>= 2x` within `30s` without dry-street recovery!
+    function readObsBevSurv(oB) {
+      if (!oB || typeof oB !== "object") return null;
+      if (oB.bev && typeof oB.bev === "object") return oB.bev;
+      if (oB.bev25cm && typeof oB.bev25cm === "object") return oB.bev25cm;
+      return null;
+    }
+    const reentryStreakInitSw = (Number(globalThis.__SWIM_REENTRY_WINDOW_SEC__) || 0) > 0
+      ? (Number(globalThis.__SWIM_REENTRY_STREAK__) || 0)
+      : 0;
+    if (reentryStreakInitSw >= 2 && rev180LeftSec <= 0) {
+      globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0.0;
+      const mgInitRe = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+      const initConfRe = mgInitRe ? (Number(mgInitRe.landConf) || 0) : 0;
+      const initWLRe = mgInitRe ? (Number(mgInitRe.waterLeft) || 0) : 0;
+      const initWRRe = mgInitRe ? (Number(mgInitRe.waterRight) || 0) : 0;
+      const initLBRe = (mgInitRe && Number.isFinite(Number(mgInitRe.landBearing))) ? Number(mgInitRe.landBearing) : 0;
+      if (initConfRe >= 0.30 && Math.abs(initWLRe - initWRRe) >= 0.25) {
+        rev180TurnSign = initWLRe > initWRRe ? -1.0 : 1.0;
+      } else if (initConfRe >= 0.30 && Math.abs(initLBRe) >= 0.25) {
+        rev180TurnSign = initLBRe >= 0 ? -1.0 : 1.0;
+      } else {
+        const rePhaseSw = Number(globalThis.__SWIM_REV180_PHASE__) || 0;
+        rev180TurnSign = (rePhaseSw % 2 === 0) ? -1.0 : 1.0;
+        globalThis.__SWIM_REV180_PHASE__ = (rePhaseSw + 1) % 2;
+      }
+      rev180PhaseASec = 3.5;
+      rev180LeftSec = 11.5;
+      globalThis.__SWIM_REV180_TURN_SIGN__ = rev180TurnSign;
+      globalThis.__SWIM_REV180_PHASEA_SEC__ = rev180PhaseASec;
+      globalThis.__SWIM_REV180_LEFT_SEC__ = rev180LeftSec;
+    }
     let rearLandTurnSign = 0;
     // v174-e204-gwagon-bridge-cure (#1455 E204 c16..c19 318s under-bridge minimap roadAhead=1.0 trap!):
     // Persist across `swim_to_shore_sf` re-entries so overhead wooden/concrete bridge decks painting
@@ -3149,6 +3218,10 @@
       if (s1 === "in_water") sawInWaterState = true;
 
       if (s1 === "menu" || s1 === "map") {
+        globalThis.__SWIM_REENTRY_STREAK__ = 0;
+        globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+        globalThis.__SWIM_REV180_LEFT_SEC__ = 0;
+        globalThis.__SWIM_REV180_PHASEA_SEC__ = 0;
         return {
           ok: true,
           reason: "state_changed:" + s1,
@@ -3334,9 +3407,22 @@
         const confirmedInVehExitSw = Boolean(
           rawInVehExitAllowed && (gpsExitSw || !hasTrafficSw || (swimInVehExitHoldSec + 1e-6) >= 0.45)
         );
+        // v212 Fix 1B (#2036 E269 c16 f=153..348): Inside a recessed concrete boat-slip, wet gray walls spoof
+        // `roadFrac=0.22` & `mg=(0,0,0,lc=0.90)` while `corridorRoad9=0` & `bev.frontStaticMax=0.87..0.96`!
+        // Never treat a BEV vertical seawall corner with zero corridor road as genuine dry land, and NEVER abort
+        // an active 180° open-channel escape (`rev180LeftSec > 0`) without real open-street corroboration!
+        const bevExitPre = readObsBevSurv(obs);
+        const fsExitPre = (bevExitPre && bevExitPre.frontStaticMax !== undefined && bevExitPre.frontStaticMax !== null && Number.isFinite(Number(bevExitPre.frontStaticMax)))
+          ? Number(bevExitPre.frontStaticMax) : 0.0;
+        const hasBfcExitPre = Boolean(bevExitPre && bevExitPre.bestFwdClearM !== undefined && bevExitPre.bestFwdClearM !== null && Number.isFinite(Number(bevExitPre.bestFwdClearM)));
+        const bfcExitPre = hasBfcExitPre ? Number(bevExitPre.bestFwdClearM) : 99.0;
+        const bevWallAheadExitPre = Boolean(
+          fsExitPre >= 0.65 || (hasBfcExitPre && bfcExitPre <= 1.0 && fsExitPre >= 0.45)
+        );
+        const bevSeawallCornerNotDry = Boolean(bevWallAheadExitPre && exitMaxRoad9Pre < 0.25);
         const genuinelyOnDryLand = Boolean(
           confirmedInVehExitSw ||
-          (!minimapSaysWaterPre && !riverStillAheadUnderPierExit && (
+          (!minimapSaysWaterPre && !riverStillAheadUnderPierExit && !bevSeawallCornerNotDry && (
             exitRoadFracPre >= 0.05 ||
             exitMaxRoad9Pre >= 0.10 ||
             (mgExitPre && Number(mgExitPre.landConf) >= 0.50 && exitWaterSumPre < 0.35) ||
@@ -3349,14 +3435,15 @@
           (Number(mgExitPre.landConf) || 0) >= 0.85 &&
           (Number(mgExitPre.waterAhead) || 0) <= 0.05
         );
-        // v139-pit164 (#1135) + v174 (#1455) + v193 (c13@1773 dark-water `s1="in_vehicle"` spoof!):
-        // Never let dark-water `s1="in_vehicle"` spoofs (with `!confirmedInVehExitSw`), water-edge `s1="on_foot"` flickers
-        // during 180° back-out, or overhead bridge deck `roadAhead>=0.80` abort `swim_to_shore_sf` mid-swim!
+        // v139-pit164 (#1135) + v174 (#1455) + v193 (c13@1773) + v212 (E269 c16 f=200..360):
+        // Flat sunlit green canal water spoofs `s1="on_foot"`, `fs=0`, `r9max=0.83`, `rf=0.38`, `mg=(0,0,0,lc=0.91)`
+        // right in the middle of `rev180`! NEVER abort an active `rev180LeftSec > 0` open-channel swim-out early on
+        // `s1 !== "in_vehicle"` — let the timed 180° escape finish cleanly (still exits immediately on confirmedInVeh/menu/map)!
         const nonSwimOnFootExit = Boolean(
           s1 !== "in_vehicle" &&
           recentSwimOcrInLoopSec <= 0 &&
           outOfWaterSec >= p.shoreExitConfirmSec &&
-          !(rev180LeftSec > 0 && !genuinelyOnDryLand) &&
+          !(rev180LeftSec > 0) &&
           !(underBridgeBreakoutLeftSec > 0 && mgBridgeTrapExit)
         );
         if (confirmedInVehExitSw || nonSwimOnFootExit) {
@@ -3377,13 +3464,34 @@
             globalThis.__SWIM_REV180_LEFT_SEC__ = 0;
             globalThis.__SWIM_REV180_PHASEA_SEC__ = 0;
             globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
+            globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
+          }
+          const fullDryStreetExitSw = Boolean(
+            confirmedInVehExitSw || (
+              genuinelyOnDryLand &&
+              !bevWallAheadExitPre &&
+              exitMaxRoad9Pre >= 0.45 &&
+              exitRoadFracPre >= 0.25 &&
+              (!mgExitPre || exitWaterSumPre < 0.10)
+            )
+          );
+          if (fullDryStreetExitSw) {
+            globalThis.__SWIM_REENTRY_STREAK__ = 0;
+            globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+          } else if (!(dryBlueFlashFalseWaterSec > 0 && !everSawRealWaterEvidence)) {
+            const prevReStr = (Number(globalThis.__SWIM_REENTRY_WINDOW_SEC__) || 0) > 0
+              ? (Number(globalThis.__SWIM_REENTRY_STREAK__) || 0) : 0;
+            globalThis.__SWIM_REENTRY_STREAK__ = prevReStr + 1;
+            globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 30.0;
           }
           if (!confirmedInVehExitSw && !(dryBlueFlashFalseWaterSec > 0 && !everSawRealWaterEvidence)) {
             globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
-            // v141-pit166 + v208 (#1950 E254/E256 罪惡市河 canal-pier plunge cure):
-            // Arm an 8.0s post-swim inland escape retreat + 35s waterfront drop-off guard,
-            // and reset pier-trap breakout timers cleanly for the fresh dry-land exit!
-            globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 8.0;
+            const banPostSwimInland = Boolean(
+              (Number(globalThis.__SWIM_REENTRY_STREAK__) || 0) >= 2 || bevSeawallCornerNotDry
+            );
+            // v141-pit166 + v208 + v212: Arm 8.0s post-swim inland sprint on genuine pier/ladder exits,
+            // but BAN forward inland sprint when bouncing repeatedly in water (>=2x/30s) or facing a BEV seawall corner!
+            globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = banPostSwimInland ? 0.0 : 8.0;
             globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 35.0;
             globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = 0.0;
             globalThis.__POST_SWIM_CLIFF_CONFLICT_SEC__ = 0.0;
@@ -4154,8 +4262,23 @@
 
     const stillWaterEnd = isInWaterNow(ctx.obs, ctx);
     if (!stillWaterEnd && ctx.obs && ctx.obs.s1 !== "in_vehicle" && !(dryBlueFlashFalseWaterSec > 0 && !everSawRealWaterEvidence)) {
+      const endObsSw = ctx.obs || {};
+      const endBevSw = readObsBevSurv(endObsSw);
+      const endFsSw = (endBevSw && endBevSw.frontStaticMax !== undefined && endBevSw.frontStaticMax !== null && Number.isFinite(Number(endBevSw.frontStaticMax)))
+        ? Number(endBevSw.frontStaticMax) : 0.0;
+      const endHasBfcSw = Boolean(endBevSw && endBevSw.bestFwdClearM !== undefined && endBevSw.bestFwdClearM !== null && Number.isFinite(Number(endBevSw.bestFwdClearM)));
+      const endBfcSw = endHasBfcSw ? Number(endBevSw.bestFwdClearM) : 99.0;
+      const endR9Sw = extractRoad9(endObsSw).R;
+      let endMaxR9Sw = 0.0;
+      for (let eri = 0; eri < 9; eri++) { if (endR9Sw[eri] > endMaxR9Sw) endMaxR9Sw = endR9Sw[eri]; }
+      const endBevCornerSw = Boolean((endFsSw >= 0.65 || (endHasBfcSw && endBfcSw <= 1.0 && endFsSw >= 0.45)) && endMaxR9Sw < 0.25);
+      const prevEndReStr = (Number(globalThis.__SWIM_REENTRY_WINDOW_SEC__) || 0) > 0
+        ? (Number(globalThis.__SWIM_REENTRY_STREAK__) || 0) : 0;
+      globalThis.__SWIM_REENTRY_STREAK__ = prevEndReStr + 1;
+      globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 30.0;
+      const banEndInland = Boolean((Number(globalThis.__SWIM_REENTRY_STREAK__) || 0) >= 2 || endBevCornerSw);
       globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
-      globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 8.0;
+      globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = banEndInland ? 0.0 : 8.0;
       globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 35.0;
       globalThis.__POST_SWIM_INLAND_HOLD_TOTAL_SEC__ = 0.0;
       globalThis.__POST_SWIM_CLIFF_CONFLICT_SEC__ = 0.0;
@@ -4167,6 +4290,9 @@
       globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = 0.0;
       globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.0;
       globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0.0;
+    } else if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+      globalThis.__SWIM_REENTRY_STREAK__ = 0;
+      globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
     }
     return {
       ok: !stillWaterEnd,

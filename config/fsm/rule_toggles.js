@@ -2954,7 +2954,7 @@
    * while strictly ignoring Pause/Map/Save text (`儲存遊戲`/`載入遊戲`/`移除目的地`/`繼續遊戲`)!
    */
   function detectPayNSprayShopOcr(obs) {
-    const empty = { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, noSellOptionInShop: false, canRegisterStolenCar: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
+    const empty = { shopOpen: false, strongShopMenu: false, respraySubMenu: false, pauseOrSettingsUi: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, noSellOptionInShop: false, canRegisterStolenCar: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, sellConfirmModal: false, payoutToast: false, text: "" };
     if (!obs || typeof obs !== "object") return empty;
     const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
     const parts = [];
@@ -3113,8 +3113,24 @@
       compact.indexOf("你的載具") >= 0 ||
       low.indexOf("personal vehicle") >= 0
     );
+    // v212 Fix 4 (#2039 E270 c04/c05): Detect `服務 / 重新噴漆` paint-picker sub-menu (`返回◎`, `已套用`, `購買`,
+    // `調整`, `可用`) so `sell_car_menu` NEVER presses `cross` (spending $90 painting a stolen car red -> false ownRedSuv!)
+    // and immediately backs out via `circle` (`返回◎`) to the main shop menu!
+    const respraySubMenu = !policeBlocked && !sellConfirmModal && !sellVisible && Boolean(
+      compact.indexOf("重新噴漆") >= 0 &&
+      compact.indexOf("修理") < 0 &&
+      (
+        compact.indexOf("服務/") >= 0 ||
+        compact.indexOf("返回") >= 0 ||
+        compact.indexOf("已套用") >= 0 ||
+        compact.indexOf("購買") >= 0 ||
+        compact.indexOf("調整") >= 0 ||
+        compact.indexOf("可用") >= 0
+      )
+    );
     const strongShopMenu = !policeBlocked && !rejected && Boolean(
       sellConfirmModal ||
+      respraySubMenu ||
       (compact.indexOf("服務") >= 0 &&
         (compact.indexOf("修理") >= 0 ||
           compact.indexOf("重新噴漆") >= 0 ||
@@ -3156,6 +3172,7 @@
     return {
       shopOpen: shopOpen,
       strongShopMenu: strongShopMenu,
+      respraySubMenu: respraySubMenu,
       pauseOrSettingsUi: false,
       rejected: rejected,
       explicitRejection: explicitRejection,
