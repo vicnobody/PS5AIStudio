@@ -453,6 +453,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion", { try V3MetalBEVOccupancyTests().testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion() }),
         ("V3MetalBEVOccupancyTests.testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo", { try V3MetalBEVOccupancyTests().testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() }),
         ("V3MetalBEVOccupancyTests.testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard", { try V3MetalBEVOccupancyTests().testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() }),
+        ("V3MetalBEVOccupancyTests.testV36Persistent360SpinRetentionRearMemoryAndVisualGyro", { try V3MetalBEVOccupancyTests().testV36Persistent360SpinRetentionRearMemoryAndVisualGyro() }),
         ("RealFrameOfflineLintTests.testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap", { try RealFrameOfflineLintTests().testFixture1OpenLotStationaryZeroParallaxFloodAndOverheadCap() }),
         ("RealFrameOfflineLintTests.testFixture2OpenStreetCleanDrivingClearCorridorAndHighSpeedVeto", { try RealFrameOfflineLintTests().testFixture2OpenStreetCleanDrivingClearCorridorAndHighSpeedVeto() }),
         ("RealFrameOfflineLintTests.testFixture3FenceWallApproachRealMetalPlaneParallaxDetection", { try RealFrameOfflineLintTests().testFixture3FenceWallApproachRealMetalPlaneParallaxDetection() }),
@@ -514,6 +515,7 @@ public func ps5_run_offline_lint_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion", { try V3MetalBEVOccupancyTests().testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion() }),
         ("V3MetalBEVOccupancyTests.testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo", { try V3MetalBEVOccupancyTests().testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() }),
         ("V3MetalBEVOccupancyTests.testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard", { try V3MetalBEVOccupancyTests().testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() }),
+        ("V3MetalBEVOccupancyTests.testV36Persistent360SpinRetentionRearMemoryAndVisualGyro", { try V3MetalBEVOccupancyTests().testV36Persistent360SpinRetentionRearMemoryAndVisualGyro() }),
         ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
         ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
     ]

@@ -424,7 +424,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                     && (typeof b.bestRevDir === "number")
                     && (typeof b.bevGpuMs === "number")
                     && (b.bevVersion === 3)
-                    && (b.bevSubVersion === "3.5-parallax-32m")
+                    && (b.bevSubVersion === "3.6-persistent-360")
                     && (b.bevRangeM === 32)
                     && (b.bevHalfWidthM === 12)
                     && (typeof b.parallaxCells === "number")
@@ -928,7 +928,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             )
         }
         XCTAssertTrue(snapBridge.bev3dVoxelActive, "BEV V3.5 must report bev3dVoxelActive=true")
-        XCTAssertEqual(snapBridge.bevSubVersion, "3.5-parallax-32m")
+        XCTAssertEqual(snapBridge.bevSubVersion, "3.6-persistent-360")
         XCTAssertGreaterThan(snapBridge.overheadCells, 10, "Overhead bridge deck (`bins 6..7 >= 2.10m`) MUST populate overheadCells > 10 (got \(snapBridge.overheadCells))")
         XCTAssertEqual(snapBridge.frontStaticMax, 0.0, accuracy: 0.05, "Overhead bridge deck (`>= 2.10m`) must NEVER trigger front static red wall!")
         XCTAssertGreaterThanOrEqual(snapBridge.bestFwdClearM, 5.25, "Open road beneath overhead bridge deck MUST keep full 5.5m DWA clearance!")
@@ -1073,10 +1073,11 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 r2Norm: 0.85, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
             )
         }
-        XCTAssertEqual(snapFast.bevSubVersion, "3.5-parallax-32m")
-        XCTAssertGreaterThanOrEqual(snapFast.dwaHorizonM, 24.0, "High-speed V3.5 DWA horizon must adapt up to ~24.8m (got \(snapFast.dwaHorizonM))")
+        XCTAssertEqual(snapFast.bevSubVersion, "3.6-persistent-360")
+        XCTAssertGreaterThanOrEqual(snapFast.dwaHorizonM, 24.0, "High-speed V3.6 DWA horizon must adapt up to ~24.8m (got \(snapFast.dwaHorizonM))")
         XCTAssertGreaterThanOrEqual(snapFast.bestFwdClearM, 24.0, "Open 32m highway must report bestFwdClearM >= 24.0m (got \(snapFast.bestFwdClearM))")
         XCTAssertEqual(snapFast.farCells, 0, "Open highway far zone must have 0 false farCells")
+        XCTAssertEqual(sensor.currentGridFrame.compactCells112x64.count, 112 * 64)
         XCTAssertEqual(sensor.currentGridFrame.compactCells96x64.count, 96 * 64)
         XCTAssertEqual(sensor.currentGridFrame.compactCells64x48.count, 64 * 48)
         XCTAssertEqual(sensor.currentGridFrame.compactCells48x48.count, 48 * 48)
@@ -1499,9 +1500,10 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             )
         }
         let liveFrame = sensor.currentGridFrame
-        XCTAssertEqual(liveFrame.voxelZMask96x64.count, V3MetalBEVOccupancySensor.gridCells)
+        XCTAssertEqual(liveFrame.voxelZMask112x64.count, V3MetalBEVOccupancySensor.gridCells)
+        XCTAssertEqual(liveFrame.voxelZMask96x64.count, 96 * 64)
         XCTAssertEqual(liveFrame.voxelZMask64x48.count, 64 * 48)
-        let wallMaskCount = liveFrame.voxelZMask96x64.filter { ($0 & 0x3E) != 0 }.count
+        let wallMaskCount = liveFrame.voxelZMask112x64.filter { ($0 & 0x3E) != 0 }.count
         XCTAssertGreaterThan(wallMaskCount, 20, "Live Metal sensor MUST populate additive Z-slice bitmask for 3D walls (got \(wallMaskCount))")
 
         // 2. Construct rich showcase 96x64x8 wide-range 32m frame (road, low curbs, varied-height crimson walls,
@@ -1571,18 +1573,19 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             bevVersion: 3, minTtcSec: 2.4, tracks: [showcaseTrack], pitchDeg: 0.8,
             minimapPriorActive: true, minimapRoadCells: 520, minimapBldgCells: 180,
             predDwaBlockedArcs: 1, modelDepthVersion: "dav2",
-            bevSubVersion: "3.5-parallax-32m", bev3dVoxelActive: true,
+            bevSubVersion: "3.6-persistent-360", bev3dVoxelActive: true,
             overheadCells: 180, l5ContactLocked: true, l5ContactCells: 6,
             cmdArcIdx: 4, cmdArcClearM: 5.2, cmdArcBlocked: true,
             corroboratedAebFlag: false, dwaHorizonM: 25.0, farCells: 96, lowCurbCells: 110,
             bestArcSteer: -0.33, tallRoofGuardActive: false,
-            bevRangeM: 32.0, bevHalfWidthM: 12.0, parallaxCells: 44, parallaxFrontMinM: 5.0
+            bevRangeM: 32.0, bevHalfWidthM: 12.0, parallaxCells: 44, parallaxFrontMinM: 5.0,
+            bevRearRangeM: 12.0, rearStaticCells: 24
         )
         let showcaseFrame = V3BEV25cmGridFrame(
             snapshot: showcaseSnap,
-            compactCells96x64: cells,
-            voxelZMask96x64: zMask,
-            parallaxMask96x64: parMask,
+            compactCells112x64: cells,
+            voxelZMask112x64: zMask,
+            parallaxMask112x64: parMask,
             timestampSec: 123.45
         )
 
@@ -1710,10 +1713,11 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() throws {
-        // 1. Exact 64x96x8 Wide-Range Seam Continuity (`0.00000000m` round-trip error across ALL 96 rows & ALL 64 cols!)
+        // 1. Exact 64x112x8 Wide-Range Seam Continuity (`0.00000000m` round-trip error across ALL 112 rows & ALL 64 cols!)
         XCTAssertEqual(V3MetalBEVOccupancySensor.gridW, 64)
-        XCTAssertEqual(V3MetalBEVOccupancySensor.gridH, 96)
-        XCTAssertEqual(V3MetalBEVOccupancySensor.voxelCount, 49_152)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.gridH, 112)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.gridHRear, 16)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.voxelCount, 57_344)
         for r in 0..<V3MetalBEVOccupancySensor.gridH {
             let fwd = V3MetalBEVOccupancySensor.rowToFwdM(r)
             XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(fwd), Double(r), accuracy: 1e-9)
@@ -1742,8 +1746,9 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 r2Norm: 0.90, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
             )
         }
-        XCTAssertEqual(snap32Open.bevSubVersion, "3.5-parallax-32m")
+        XCTAssertEqual(snap32Open.bevSubVersion, "3.6-persistent-360")
         XCTAssertEqual(snap32Open.bevRangeM, 32.0, accuracy: 1e-6)
+        XCTAssertEqual(snap32Open.bevRearRangeM, 12.0, accuracy: 1e-6)
         XCTAssertEqual(snap32Open.bevHalfWidthM, 12.0, accuracy: 1e-6)
         XCTAssertGreaterThanOrEqual(snap32Open.dwaHorizonM, 27.5, "At v=26.4m/s, DWA horizon must reach 28.0m (got \(snap32Open.dwaHorizonM))")
         XCTAssertGreaterThanOrEqual(snap32Open.bestFwdClearM, 27.5, "Open 32m highway must report >=27.5m clear (got \(snap32Open.bestFwdClearM))")
@@ -2099,5 +2104,181 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertGreaterThan(snap24m.farCells, 2, "Real grounded +24m concrete barrier MUST still surface cleanly (got farCells=\(snap24m.farCells))")
         XCTAssertLessThan(snap24m.fwdArcClearM[3], 26.0, "32m center DWA arc MUST detect real +24m barrier early (got \(snap24m.fwdArcClearM[3]))")
         XCTAssertFalse(snap24m.corroboratedAebFlag, "Far +24m barrier must NEVER trigger near-field AEB!")
+    }
+
+    func testV36Persistent360SpinRetentionRearMemoryAndVisualGyro() throws {
+        // 1. Exact 5-piece `64x112x8` (`[-12..+32m] × [±12m]`) seam continuity at BOTH `+8.0m` AND `-4.0m`!
+        XCTAssertEqual(V3MetalBEVOccupancySensor.gridH, 112)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.gridHRear, 16)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdMinM, -12.0, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(8.25), 47.0, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(8.0), 47.6666666667, accuracy: 1e-6)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(7.875), 48.0, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(-3.875), 95.0, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(-4.0), 95.3333333333, accuracy: 1e-6)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(-4.25), 96.0, accuracy: 1e-9)
+        for r in 0..<V3MetalBEVOccupancySensor.gridH {
+            let fwd = V3MetalBEVOccupancySensor.rowToFwdM(r)
+            XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(fwd), Double(r), accuracy: 1e-9)
+        }
+
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // 2. Physically-Consistent Standing 360° Courtyard Spin (`egoSpeed = 0`, 4 real walls at N/E/S/W `R = 6.5m`):
+        //    Raycasts true 3D pinhole `(depth, sem)` from the actual heading `H` at each step so walls slide smoothly
+        //    out of the 68° HFOV rather than vanishing in-place! Verifies:
+        //      - At 180°: 0° North wall sits persistently BEHIND ego in `[-12..-4m]` (`rearStaticCells > 0`)!
+        //      - At 360°: ALL 4 walls (Front/Right/Rear/Left) remain simultaneously locked with `>= 85%` 0° retention & ZERO blur!
+        let (_, _, hmEmpty, whEmpty) = try makeOpenRoadFrame(dataType: .float16)
+
+        func makeCourtyardFrame(headingRad: Double) throws -> (MLMultiArray, MLMultiArray) {
+            let (dep, sem, _, _) = try makeOpenRoadFrame(dataType: .float16)
+            let dPtr = dep.dataPointer.assumingMemoryBound(to: Float16.self)
+            let sPtr = sem.dataPointer.assumingMemoryBound(to: Float16.self)
+            let semH = V3MetalBEVOccupancySensor.semH
+            let semW = V3MetalBEVOccupancySensor.semW
+            let fx = Double(V3MetalBEVOccupancySensor.fxPx)
+            let fy = Double(V3MetalBEVOccupancySensor.fyPx)
+            let cx = Double(V3MetalBEVOccupancySensor.cxPx)
+            let vHor = Double(semH) * 0.41
+            let camH = Double(V3MetalBEVOccupancySensor.camHeightM)
+            let camBack = Double(V3MetalBEVOccupancySensor.camBehindEgoM)
+            let cosH = cos(headingRad)
+            let sinH = sin(headingRad)
+            // Camera sits at `(-camBack * sinH, -camBack * cosH)` in world coords looking along `(sinH, cosH)`
+            let camWX = -camBack * sinH
+            let camWY = -camBack * cosH
+            let wallR = 6.5
+            let wallH = 2.0
+
+            for u in 0..<semW {
+                let rxC = (Double(u) - cx) / fx
+                // World horizontal ray direction for forward=1, right=rxC
+                let dxW = rxC * cosH + sinH
+                let dyW = -rxC * sinH + cosH
+                // Intersect ray with the 4 finite wall segments `(N: y=+6.5, S: y=-6.5, E: x=+6.5, W: x=-6.5)` (`|coord| <= 3.0m`)
+                var bestZ = 999.0
+                func testWallY(_ wy: Double) {
+                    guard abs(dyW) > 1e-5 else { return }
+                    let z = (wy - camWY) / dyW
+                    if z > 2.0 && z < bestZ {
+                        let wx = camWX + z * dxW
+                        if abs(wx) <= 3.0 { bestZ = z }
+                    }
+                }
+                func testWallX(_ wx: Double) {
+                    guard abs(dxW) > 1e-5 else { return }
+                    let z = (wx - camWX) / dxW
+                    if z > 2.0 && z < bestZ {
+                        let wy = camWY + z * dyW
+                        if abs(wy) <= 3.0 { bestZ = z }
+                    }
+                }
+                testWallY(wallR); testWallY(-wallR); testWallX(wallR); testWallX(-wallR)
+                guard bestZ < 30.0 else { continue }
+                let vBot = min(semH - 1, Int((vHor + fy * (camH / bestZ)).rounded()))
+                let vTop = max(0, Int((vHor + fy * ((camH - wallH) / bestZ)).rounded()))
+                let dVal = Float16(min(0.95, 5.4 / bestZ))
+                for v in vTop...vBot {
+                    let px = v * semW + u
+                    dPtr[px] = dVal
+                    for ch in 0..<8 {
+                        sPtr[ch * (semH * semW) + px] = Float16(ch == 4 ? 6.5 : -4.0)
+                    }
+                }
+            }
+            return (dep, sem)
+        }
+
+        // Phase A (`0°`, 6 frames = 0.6s): Lock solid 0° North wall at `fwd = +6.5m`
+        let (dep0, sem0) = try makeCourtyardFrame(headingRad: 0.0)
+        var snap0 = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snap0 = sensor.update(
+                depthArr: dep0, semArr: sem0, detHmArr: hmEmpty, detWhArr: whEmpty,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.10, nowTs: Double(i) * 0.10
+            )
+        }
+        XCTAssertEqual(snap0.bevSubVersion, "3.6-persistent-360")
+        XCTAssertEqual(snap0.bevRearRangeM, 12.0, accuracy: 1e-6)
+        let cells0 = sensor.currentGridFrame.compactCells112x64
+        var fwdWallIndices0: [Int] = []
+        for r in 0..<V3MetalBEVOccupancySensor.gridH {
+            let fwd = V3MetalBEVOccupancySensor.rowToFwdM(r)
+            guard fwd >= 3.0 && fwd <= 10.0 else { continue }
+            for c in 0..<V3MetalBEVOccupancySensor.gridW {
+                let idx = r * V3MetalBEVOccupancySensor.gridW + c
+                let enc = cells0[idx]
+                if (enc >= 50 && enc <= 99) || (enc >= 220 && enc <= 229) {
+                    fwdWallIndices0.append(idx)
+                }
+            }
+        }
+        XCTAssertGreaterThan(fwdWallIndices0.count, 8, "Phase A (0°) MUST build solid 0° wall (got \(fwdWallIndices0.count))")
+
+        // Phase B (`0° -> 180°`, 30 steps @ dt=0.10s -> `yawRate = pi / 3.0 = 1.0472 rad/s`)
+        let yawRate = Double.pi / 3.0
+        let fyCmd = yawRate / V3MetalBEVOccupancySensor.flowYawRadSScale
+        var snap180 = V3BEV25cmSnapshot.empty
+        for step in 1...30 {
+            let h = Double(step) * (Double.pi / 30.0)
+            let (depS, semS) = try makeCourtyardFrame(headingRad: h)
+            snap180 = sensor.update(
+                depthArr: depS, semArr: semS, detHmArr: hmEmpty, detWhArr: whEmpty,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: fyCmd, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.10, nowTs: 0.60 + Double(step) * 0.10
+            )
+        }
+        XCTAssertEqual(snap180.cumulativeYawDeg, 180.0, accuracy: 2.0, "Cumulative yaw after 180° spin must be ~180° (got \(snap180.cumulativeYawDeg))")
+        XCTAssertGreaterThan(snap180.rearStaticCells, 8, "0° North wall rotated 180° behind ego MUST persist in [-12..-2.25m] rear memory (got rearStaticCells=\(snap180.rearStaticCells))")
+
+        // Phase C (`180° -> 360°`, 30 steps) -> completes full 360° loop closure with ALL 4 walls simultaneously mapped!
+        var snap360 = snap180
+        for step in 31...60 {
+            let h = Double(step) * (Double.pi / 30.0)
+            let (depS, semS) = try makeCourtyardFrame(headingRad: h)
+            snap360 = sensor.update(
+                depthArr: depS, semArr: semS, detHmArr: hmEmpty, detWhArr: whEmpty,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: fyCmd, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.10, nowTs: 0.60 + Double(step) * 0.10
+            )
+        }
+        let cells360 = sensor.currentGridFrame.compactCells112x64
+        let kept0 = fwdWallIndices0.filter { idx in
+            let enc = cells360[idx]
+            return (enc >= 50 && enc <= 99) || (enc >= 220 && enc <= 229)
+        }.count
+        let ret0Pct = 100.0 * Double(kept0) / Double(max(1, fwdWallIndices0.count))
+
+        // Verify ALL 4 quadrants (Front `fwd>3.5`, Rear `fwd<-3.5`, Right `lat>3.5`, Left `lat<-3.5`) are simultaneously populated!
+        var qFront = 0, qRear = 0, qRight = 0, qLeft = 0
+        for r in 0..<V3MetalBEVOccupancySensor.gridH {
+            let fwd = V3MetalBEVOccupancySensor.rowToFwdM(r)
+            for c in 0..<V3MetalBEVOccupancySensor.gridW {
+                let lat = V3MetalBEVOccupancySensor.colToLatM(c)
+                let enc = cells360[r * V3MetalBEVOccupancySensor.gridW + c]
+                guard (enc >= 50 && enc <= 99) || (enc >= 220 && enc <= 229) else { continue }
+                if fwd >= 3.5 && abs(lat) <= 4.0 { qFront += 1 }
+                if fwd <= -3.5 && abs(lat) <= 4.0 { qRear += 1 }
+                if lat >= 3.5 && abs(fwd) <= 4.0 { qRight += 1 }
+                if lat <= -3.5 && abs(fwd) <= 4.0 { qLeft += 1 }
+            }
+        }
+        print(String(format: "[V3.6 360° Courtyard] yaw=%.1f° ret0=%.1f%% qFront=%d qRight=%d qRear=%d qLeft=%d rearSt180=%d rearSt360=%d gpu=%.2fms",
+                     snap360.cumulativeYawDeg, ret0Pct, qFront, qRight, qRear, qLeft, snap180.rearStaticCells, snap360.rearStaticCells, snap360.bevGpuMs))
+        XCTAssertEqual(snap360.cumulativeYawDeg, 360.0, accuracy: 2.5)
+        XCTAssertGreaterThanOrEqual(ret0Pct, 85.0, "0° wall retention across full 360° spin must be >= 85% (got \(ret0Pct)%)")
+        XCTAssertGreaterThan(qFront, 6, "360° map MUST retain Front (0°) wall")
+        XCTAssertGreaterThan(qRight, 6, "360° map MUST retain Right (90°) wall")
+        XCTAssertGreaterThan(qRear, 6, "360° map MUST retain Rear (180°) wall in [-12..-3.5m]")
+        XCTAssertGreaterThan(qLeft, 6, "360° map MUST retain Left (270°) wall")
+        XCTAssertLessThanOrEqual(snap360.bevGpuMs, 2.5, "BEV V3.6 warm GPU time must stay <= 2.5ms")
+
+        // 3. Verify Top-Down & Orbit 360° Metal 3D Voxel Renderer snapshots!
+        let (topPNG, orbPNG) = V3MetalBEVVoxel3DRenderer.shared.render360SnapshotPairPNGData(frame: sensor.currentGridFrame, width: 640, height: 480)
+        XCTAssertGreaterThan(topPNG?.count ?? 0, 5_000, "Top-Down 360° 3D Voxel PNG must render cleanly")
+        XCTAssertGreaterThan(orbPNG?.count ?? 0, 5_000, "Orbit 360° 3D Voxel PNG must render cleanly")
     }
 }

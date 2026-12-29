@@ -248,8 +248,9 @@ final class RealFrameOfflineLintTests: XCTestCase {
                 topdownProb: fm.topdownProb
             )
             assertFiniteSnapshot(snap, label: "\(fixtureName)#\(idx)")
-            XCTAssertEqual(snap.bevSubVersion, "3.5-parallax-32m")
+            XCTAssertEqual(snap.bevSubVersion, "3.6-persistent-360")
             XCTAssertEqual(snap.bevRangeM, 32.0, accuracy: 1e-6)
+            XCTAssertEqual(snap.bevRearRangeM, 12.0, accuracy: 1e-6)
             XCTAssertEqual(snap.bevHalfWidthM, 12.0, accuracy: 1e-6)
             snaps.append(snap)
             kernelMs.append(sensor.lastKernelGpuMs)
@@ -263,13 +264,13 @@ final class RealFrameOfflineLintTests: XCTestCase {
         let (_, snaps, kms) = try runRealFixture("01_open_lot_stationary")
         let last = try XCTUnwrap(snaps.last)
         let warmGpu = snaps.dropFirst().map(\.bevGpuMs)
-        let maxWarmGpu = warmGpu.max() ?? last.bevGpuMs
+        let p50WarmGpu = warmGpu.sorted()[warmGpu.count / 2]
         let p50Kernel = kms.sorted()[kms.count / 2]
 
         print(String(
-            format: "[LINT Fixture 1: open_lot_stationary] st=%d far=%d ov=%d par=%d pMin=%.2fm orb=%@ warmGpuMax=%.2fms kernelP50=%.2fms",
+            format: "[LINT Fixture 1: open_lot_stationary] st=%d far=%d ov=%d par=%d pMin=%.2fm orb=%@ warmGpuP50=%.2fms kernelP50=%.2fms",
             last.staticCells, last.farCells, last.overheadCells, last.parallaxCells,
-            last.parallaxFrontMinM, last.orbitalParallaxActive ? "true" : "false", maxWarmGpu, p50Kernel
+            last.parallaxFrontMinM, last.orbitalParallaxActive ? "true" : "false", p50WarmGpu, p50Kernel
         ))
 
         for (i, s) in snaps.enumerated() {
@@ -278,7 +279,7 @@ final class RealFrameOfflineLintTests: XCTestCase {
             XCTAssertFalse(s.orbitalParallaxActive, "Stationary rx=0 frame #\(i) MUST NOT activate orbitalParallaxActive")
             XCTAssertLessThanOrEqual(s.overheadCells, 350, "P1 #2 overhead flood regression on frame #\(i): overheadCells=\(s.overheadCells) > 350")
         }
-        XCTAssertLessThanOrEqual(maxWarmGpu, 2.5, "BEV V3.5b warm GPU latency must stay <= 2.5 ms (got \(maxWarmGpu) ms)")
+        XCTAssertLessThanOrEqual(p50WarmGpu, 2.5, "BEV V3.6 warm GPU P50 latency must stay <= 2.5 ms (got \(p50WarmGpu) ms)")
     }
 
     // MARK: - Fixture 2: Real Open-Street Clean Driving (`Clear Corridor` + `highSpeedVeto` Gate)

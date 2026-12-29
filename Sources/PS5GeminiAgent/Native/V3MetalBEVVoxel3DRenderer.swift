@@ -8,13 +8,13 @@ import SwiftUI
 import UniformTypeIdentifiers
 import simd
 
-// MARK: - Apple M4 Metal GPU 3D Occupancy Voxel Renderer (`64×96×8`, `32m × ±12m` Wide-Range + Parallax Highlight)
+// MARK: - Apple M4 Metal GPU 3D Occupancy Voxel Renderer (`64×112×8`, `[-12..+32m] × [±12m]` Persistent 360° + Parallax Highlight)
 
 /// True hardware Z-buffered Apple Metal 3D Occupancy Voxel Renderer driven directly by `V3BEV25cmGridFrame`
-/// (`compactCells96x64` + additive `voxelZMask96x64` + `parallaxMask96x64` + `snapshot` DWA arcs / tracks / L5 contact lock).
+/// (`compactCells112x64` + additive `voxelZMask112x64` + `parallaxMask112x64` + `snapshot` DWA arcs / tracks / L5 contact lock).
 /// Renders in `< 0.35 ms` GPU time with zero per-frame Metal buffer allocations, supporting both:
 /// - Zero-copy live `CAMetalLayer` presentation (`V3MetalBEVVoxel3DView`) with drag-to-orbit & reset
-/// - Deterministic offscreen `CGImage` / PNG export (`renderOffscreenCGImage` / `renderOffscreenPNGData`) for tests & snapshots
+/// - Deterministic offscreen `CGImage` / PNG export (`renderOffscreenCGImage` / `renderOffscreenPNGData`) for tests & 360° snapshots
 public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
     public static let shared = V3MetalBEVVoxel3DRenderer()
 
@@ -31,6 +31,24 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             distance: 21.5,
             target: SIMD3<Float>(0.0, 0.55, 8.2),
             fovYDeg: 46.0
+        )
+
+        /// High bird's-eye 360° verification view centered on ego covering full `[-12..+32m] × [±12m]` surround!
+        public static let topDown360 = CameraParams(
+            yawDeg: 0.0,
+            pitchDeg: 78.0,
+            distance: 34.0,
+            target: SIMD3<Float>(0.0, 0.4, 4.5),
+            fovYDeg: 48.0
+        )
+
+        /// Isometric 3/4 orbit view showing 3D height bins (`0..2.8m`) across all 4 quadrants around ego!
+        public static let orbit360 = CameraParams(
+            yawDeg: -36.0,
+            pitchDeg: 44.0,
+            distance: 27.5,
+            target: SIMD3<Float>(0.0, 0.7, 3.0),
+            fovYDeg: 48.0
         )
 
         public init(
@@ -73,9 +91,9 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
         var uv: SIMD2<Float>
     }
 
-    private static let maxOpaqueBoxes = 8192
+    private static let maxOpaqueBoxes = 10240
     private static let maxTranslucentBoxes = 4096
-    private static let maxLineVertices = 14336
+    private static let maxLineVertices = 16384
     private static let inflightSlots = 3
 
     private let lock = NSLock()
@@ -481,22 +499,29 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
         }
 
         let snap = frame.snapshot
-        let cells = frame.compactCells96x64
-        let zMasks = frame.voxelZMask96x64
-        let parMasks = frame.parallaxMask96x64
+        let cells = frame.compactCells112x64
+        let zMasks = frame.voxelZMask112x64
+        let parMasks = frame.parallaxMask112x64
         let hasZMask = (zMasks.count == V3MetalBEVOccupancySensor.gridCells)
         let hasParMask = (parMasks.count == V3MetalBEVOccupancySensor.gridCells)
         let pulse = 0.58 + 0.42 * sin(pulsePhase * 5.8)
 
-        // 1. Wide-Range Dark Base Floor Slab (`24m × 36m`: `[-12..+12m] × [-4..+32m]`)
+        // 1. Wide-Range 360° Dark Base Floor Slab (`24m × 44m`: `[-12..+12m] × [-12..+32m]`)
         pushOpaque(
-            cx: 0.0, cy: -0.028, cz: 14.0,
-            hx: 12.0, hy: 0.02, hz: 18.0,
+            cx: 0.0, cy: -0.028, cz: 10.0,
+            hx: 12.0, hy: 0.02, hz: 22.0,
             col: SIMD4<Float>(0.032, 0.046, 0.078, 1.0),
             edge: SIMD4<Float>(0.08, 0.14, 0.22, 0.35),
             bevel: 0.15
         )
-        // Subtle Mid-Far [8..16m] & Ultra-Far [16..32m] Ground Accent Tints
+        // Subtle Far-Rear [-12..-4m], Mid-Far [8..16m] & Ultra-Far [16..32m] Ground Accent Tints
+        pushOpaque(
+            cx: 0.0, cy: -0.020, cz: -8.0,
+            hx: 11.96, hy: 0.015, hz: 3.98,
+            col: SIMD4<Float>(0.040, 0.056, 0.098, 1.0),
+            edge: SIMD4<Float>(0.18, 0.30, 0.48, 0.38),
+            bevel: 0.20
+        )
         pushOpaque(
             cx: 0.0, cy: -0.020, cz: 12.0,
             hx: 11.96, hy: 0.015, hz: 3.98,
@@ -512,7 +537,7 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             bevel: 0.18
         )
 
-        // 2. Perspective Wide-Range Ground Grid + `±6m` & `8m` Dual-Res Seams + `16m / 24m / 32m` Range Lines
+        // 2. Perspective Wide-Range 360° Ground Grid + `±6m`, `-4m` & `+8m` Dual-Res Seams + `-12/-8/+16/+24/+32m` Range Lines
         let gridColNear = SIMD4<Float>(0.14, 0.26, 0.38, 0.40)
         let gridColFar = SIMD4<Float>(0.16, 0.32, 0.48, 0.34)
         for xi in stride(from: -12, through: 12, by: 2) {
@@ -521,7 +546,7 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             let isLatSeam = (xi == -6 || xi == 6)
             if isLatSeam {
                 // Highlighted ±6m lateral dual-res `25cm | 75cm` seam (subtle dashed cyan)
-                var zDash: Float = -4.0
+                var zDash: Float = -12.0
                 while zDash < 31.95 {
                     let zEnd = min(32.0, zDash + 0.85)
                     pushLine(SIMD3(fx, 0.026, zDash), SIMD3(fx, 0.026, zEnd), col: SIMD4<Float>(0.24, 0.78, 0.96, 0.56))
@@ -530,20 +555,23 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             } else {
                 let colN = isCenter ? SIMD4<Float>(0.22, 0.48, 0.64, 0.52) : gridColNear
                 let colF = isCenter ? SIMD4<Float>(0.26, 0.56, 0.74, 0.50) : gridColFar
+                pushLine(SIMD3(fx, 0.015, -12.0), SIMD3(fx, 0.015, -4.0), col: colF)
                 pushLine(SIMD3(fx, 0.015, -4.0), SIMD3(fx, 0.015, 8.0), col: colN)
                 pushLine(SIMD3(fx, 0.015, 8.0), SIMD3(fx, 0.015, 32.0), col: colF)
             }
         }
-        for zi in stride(from: -4, through: 32, by: 4) {
+        for zi in stride(from: -12, through: 32, by: 4) {
             let fz = Float(zi)
-            if zi == 8 {
-                // Highlighted 8m Dual-Res `25cm | 50cm` seam (dashed luminous cyan)
+            if zi == 8 || zi == -4 {
+                // Highlighted +8m & -4m Dual-Res `25cm | 50cm` seams (dashed luminous cyan)
                 var xDash: Float = -12.0
                 while xDash < 11.95 {
                     let xEnd = min(12.0, xDash + 0.70)
-                    pushLine(SIMD3(xDash, 0.032, fz), SIMD3(xEnd, 0.032, fz), col: SIMD4<Float>(0.28, 0.86, 1.00, 0.85))
+                    pushLine(SIMD3(xDash, 0.032, fz), SIMD3(xEnd, 0.032, fz), col: SIMD4<Float>(0.28, 0.86, 1.00, zi == 8 ? 0.85 : 0.72))
                     xDash += 1.15
                 }
+            } else if zi == -12 || zi == -8 {
+                pushLine(SIMD3(-12.0, 0.026, fz), SIMD3(12.0, 0.026, fz), col: SIMD4<Float>(0.34, 0.68, 0.94, zi == -12 ? 0.68 : 0.48))
             } else if zi == 16 || zi == 24 {
                 // Subtle 16m / 24m range markers
                 pushLine(SIMD3(-12.0, 0.026, fz), SIMD3(12.0, 0.026, fz), col: SIMD4<Float>(0.32, 0.72, 0.96, zi == 16 ? 0.62 : 0.48))
@@ -553,20 +581,21 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             } else if zi == 0 {
                 pushLine(SIMD3(-12.0, 0.020, fz), SIMD3(12.0, 0.020, fz), col: SIMD4<Float>(0.26, 0.54, 0.68, 0.48))
             } else {
-                pushLine(SIMD3(-12.0, 0.015, fz), SIMD3(12.0, 0.015, fz), col: zi > 8 ? gridColFar : gridColNear)
+                pushLine(SIMD3(-12.0, 0.015, fz), SIMD3(12.0, 0.015, fz), col: (zi > 8 || zi < -4) ? gridColFar : gridColNear)
             }
         }
 
-        // 3. Populate True 3D Voxels from `96×64` Wide-Range Grid + 8-Bit Z-Height Mask + Bright Cyan/Magenta Parallax Highlight!
+        // 3. Populate True 3D Voxels from `112×64` Wide-Range 360° Grid + 8-Bit Z-Height Mask + Bright Cyan/Magenta Parallax Highlight!
         let gridW = V3MetalBEVOccupancySensor.gridW
         let gridH = V3MetalBEVOccupancySensor.gridH
         let gridHFar = V3MetalBEVOccupancySensor.gridHFar
+        let gridHNearEnd = gridHFar + V3MetalBEVOccupancySensor.gridHNear
 
         if cells.count == V3MetalBEVOccupancySensor.gridCells {
             for r in 0..<gridH {
-                let isFar = (r < gridHFar)
+                let isFar = (r < gridHFar) || (r >= gridHNearEnd)
                 let fwdM = Float(V3MetalBEVOccupancySensor.rowToFwdM(r))
-                let hz: Float = isFar ? 0.228 : 0.114
+                let hz: Float = Float(V3MetalBEVOccupancySensor.rowHalfDepthM(r)) * 0.912
                 let rowBase = r * gridW
                 var roadRunStart: Int = -1
                 var roadRunSumV: Float = 0.0
@@ -878,7 +907,7 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                     cX = rRad * (1.0 - cos(ang))
                     cZ = -egoHalfL - rRad * sin(ang)
                 }
-                if cZ > -4.0 && abs(cX) <= 6.0 {
+                if cZ > -12.0 && abs(cX) <= 12.0 {
                     pushLine(SIMD3(pX, 0.06, pZ), SIMD3(cX, 0.06, cZ), col: revCol)
                 }
                 pX = cX; pZ = cZ
@@ -966,11 +995,11 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             }
         }
 
-        // 7. Kalman Dynamic Track 3D Bounding Wireframes + 1.2s Velocity Vectors (`32m × ±12m`)
+        // 7. Kalman Dynamic Track 3D Bounding Wireframes + 1.2s Velocity Vectors (`[-12..+32m] × ±12m`)
         for tr in snap.tracks {
             let tx = Float(tr.x)
             let tz = Float(tr.y)
-            guard tz >= -4.0 && tz <= 32.0 && abs(tx) <= 12.0 else { continue }
+            guard tz >= -12.0 && tz <= 32.0 && abs(tx) <= 12.0 else { continue }
             let isDanger = tr.ttcSec < 2.0
             let tCol = isDanger
                 ? SIMD4<Float>(1.00, 0.26, 0.28, 1.00)
@@ -1258,6 +1287,17 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
         CGImageDestinationAddImage(dest, cg, nil)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return out as Data
+    }
+
+    /// Render a matching pair of Top-Down 360° + 3/4 Orbit 3D Voxel verification PNGs for offline `360°` spin inspection.
+    public func render360SnapshotPairPNGData(
+        frame: V3BEV25cmGridFrame,
+        width: Int = 960,
+        height: Int = 720
+    ) -> (topDownPNG: Data?, orbitPNG: Data?) {
+        let top = renderOffscreenPNGData(frame: frame, width: width, height: height, camera: .topDown360, pulsePhase: 0.4)
+        let orb = renderOffscreenPNGData(frame: frame, width: width, height: height, camera: .orbit360, pulsePhase: 0.4)
+        return (top, orb)
     }
 
     public func makeDepthTexture(width: Int, height: Int) -> MTLTexture? {
