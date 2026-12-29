@@ -11,8 +11,8 @@ enum StudioPanelMode: Int, Hashable, CaseIterable {
 }
 
 enum V3BEVViewMode: Int, Hashable, CaseIterable {
-    case voxel3D = 0      // 3D 立體 (Metal 48×64×8 Voxel)
-    case radar2D = 1      // 2D 測距 (Top-Down Dual-Res 16m)
+    case voxel3D = 0      // 3D 立體 (Metal 64×96×8 Voxel 32m)
+    case radar2D = 1      // 2D 測距 (Top-Down Dual-Res 32m)
     case dual = 2         // 雙視圖 (3D + 2D)
 }
 
@@ -79,7 +79,7 @@ struct V3BEVOccupancyViewportCard: View {
         VStack(alignment: .leading, spacing: 5) {
             // Slim Header Row (`24px` height — matches Left Video header height identically in hero mode!)
             HStack(spacing: 5) {
-                Text(style == .compact ? "🧊 3D Voxel 16m" : "🧊 3D Occupancy Voxel (48×64×8 · 16m)")
+                Text(style == .compact ? "🧊 3D Voxel 32m" : "🧊 3D Occupancy Voxel (64×96×8 · 32m)")
                     .font(.system(size: isHero ? 10.8 : 10.2, weight: .bold))
                     .foregroundColor(.cyan)
                     .lineLimit(1)
@@ -90,7 +90,12 @@ struct V3BEVOccupancyViewportCard: View {
                 if bev.topDownActive {
                     badge(String(format: "俯瞰 %.0f°", bev.pitchDeg), fg: Color(red: 0.72, green: 0.78, blue: 1.0), bg: Color.indigo.opacity(0.32))
                 }
-                if bev.parallaxFusionActive {
+                if bev.parallaxCells > 0 {
+                    let pDist = bev.parallaxFrontMinM < 90.0 ? String(format: " %.1fm", bev.parallaxFrontMinM) : ""
+                    badge("⚡視差牆\(bev.parallaxCells)\(pDist)", fg: Color(red: 0.25, green: 0.95, blue: 1.0), bg: Color.purple.opacity(0.32))
+                } else if bev.orbitalParallaxActive {
+                    badge("🌀軌道視差", fg: .mint, bg: Color.mint.opacity(0.22))
+                } else if bev.parallaxFusionActive {
                     badge(String(format: "✨視差×%d +%.0f%%", bev.parallaxFramesFused, bev.voxelConfidenceGain * 100.0), fg: .mint, bg: Color.mint.opacity(0.22))
                 }
                 if bev.corroboratedAebFlag {
@@ -166,6 +171,9 @@ struct V3BEVOccupancyViewportCard: View {
                     Spacer(minLength: 2)
                     HStack(spacing: 5) {
                         Text("■牆\(bev.staticCells)").foregroundColor(Color(red: 0.96, green: 0.30, blue: 0.34))
+                        if bev.parallaxCells > 0 {
+                            Text("■視差\(bev.parallaxCells)").foregroundColor(Color(red: 0.32, green: 0.94, blue: 1.0))
+                        }
                         Text("■車\(bev.dynCells)").foregroundColor(.orange)
                         Text("■路\(bev.roadCells)").foregroundColor(.green)
                         if bev.lowCurbCells > 0 {

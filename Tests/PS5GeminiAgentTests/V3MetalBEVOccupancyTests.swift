@@ -424,7 +424,13 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                     && (typeof b.bestRevDir === "number")
                     && (typeof b.bevGpuMs === "number")
                     && (b.bevVersion === 3)
-                    && (b.bevSubVersion === "3.3-3dvoxel-16m")
+                    && (b.bevSubVersion === "3.5-parallax-32m")
+                    && (b.bevRangeM === 32)
+                    && (b.bevHalfWidthM === 12)
+                    && (typeof b.parallaxCells === "number")
+                    && (typeof b.parallaxFrontMinM === "number")
+                    && (typeof b.parallaxResidualPxP90 === "number")
+                    && (typeof b.orbitalParallaxActive === "boolean")
                     && (typeof b.dwaHorizonM === "number")
                     && (typeof b.farCells === "number")
                     && (typeof b.lowCurbCells === "number")
@@ -921,8 +927,8 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
             )
         }
-        XCTAssertTrue(snapBridge.bev3dVoxelActive, "BEV V3.3 must report bev3dVoxelActive=true")
-        XCTAssertEqual(snapBridge.bevSubVersion, "3.3-3dvoxel-16m")
+        XCTAssertTrue(snapBridge.bev3dVoxelActive, "BEV V3.5 must report bev3dVoxelActive=true")
+        XCTAssertEqual(snapBridge.bevSubVersion, "3.5-parallax-32m")
         XCTAssertGreaterThan(snapBridge.overheadCells, 10, "Overhead bridge deck (`bins 6..7 >= 2.10m`) MUST populate overheadCells > 10 (got \(snapBridge.overheadCells))")
         XCTAssertEqual(snapBridge.frontStaticMax, 0.0, accuracy: 0.05, "Overhead bridge deck (`>= 2.10m`) must NEVER trigger front static red wall!")
         XCTAssertGreaterThanOrEqual(snapBridge.bestFwdClearM, 5.25, "Open road beneath overhead bridge deck MUST keep full 5.5m DWA clearance!")
@@ -1044,21 +1050,21 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testV33DualResSeamWarpContinuityAndFarZoneMinus1Floor() throws {
-        // 1) Exact 3-piece continuous dual-resolution seam math (`0.00000000` round-trip error across all 64 rows!)
+        // 1) Exact 3-piece continuous dual-resolution forward seam math (`0.00000000` round-trip error across all 96 rows!)
         for r in 0..<V3MetalBEVOccupancySensor.gridH {
             let fwd = V3MetalBEVOccupancySensor.rowToFwdM(r)
             let rBack = V3MetalBEVOccupancySensor.fwdToRowF(fwd)
             XCTAssertEqual(rBack, Double(r), accuracy: 1e-9, "Row \(r) -> fwd \(fwd) -> row \(rBack) must round-trip with 0 error")
         }
-        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(8.25), 15.0, accuracy: 1e-9)
-        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(8.00), 15.0 + 0.25 / 0.375, accuracy: 1e-9)
-        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(7.875), 16.0, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(8.25), 47.0, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(8.00), 47.0 + 0.25 / 0.375, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(7.875), 48.0, accuracy: 1e-9)
 
         let sensor = V3MetalBEVOccupancySensor()
         XCTAssertTrue(sensor.isMetalActive)
         let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame()
 
-        // 2) High-speed (`egoSpeed=0.45 -> v=21.6 m/s`): speed-adaptive DWA extends to `13.5m` (`fwd=15.75m`) + free-carves far zone!
+        // 2) High-speed (`egoSpeed=0.45 -> v=21.6 m/s`): speed-adaptive DWA extends to `24.84m` (`<=28m`) + free-carves far zone!
         var snapFast = V3BEV25cmSnapshot.empty
         for i in 0..<8 {
             snapFast = sensor.update(
@@ -1067,10 +1073,11 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 r2Norm: 0.85, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
             )
         }
-        XCTAssertEqual(snapFast.bevSubVersion, "3.3-3dvoxel-16m")
-        XCTAssertGreaterThanOrEqual(snapFast.dwaHorizonM, 13.0, "High-speed DWA horizon must adapt up to 13.5m (got \(snapFast.dwaHorizonM))")
-        XCTAssertGreaterThanOrEqual(snapFast.bestFwdClearM, 13.0, "Open 16m highway must report bestFwdClearM >= 13.0m (got \(snapFast.bestFwdClearM))")
+        XCTAssertEqual(snapFast.bevSubVersion, "3.5-parallax-32m")
+        XCTAssertGreaterThanOrEqual(snapFast.dwaHorizonM, 24.0, "High-speed V3.5 DWA horizon must adapt up to ~24.8m (got \(snapFast.dwaHorizonM))")
+        XCTAssertGreaterThanOrEqual(snapFast.bestFwdClearM, 24.0, "Open 32m highway must report bestFwdClearM >= 24.0m (got \(snapFast.bestFwdClearM))")
         XCTAssertEqual(snapFast.farCells, 0, "Open highway far zone must have 0 false farCells")
+        XCTAssertEqual(sensor.currentGridFrame.compactCells96x64.count, 96 * 64)
         XCTAssertEqual(sensor.currentGridFrame.compactCells64x48.count, 64 * 48)
         XCTAssertEqual(sensor.currentGridFrame.compactCells48x48.count, 48 * 48)
 
@@ -1455,9 +1462,9 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         let mean = timesMs.reduce(0.0, +) / Double(timesMs.count)
         let kSorted = kernelMs.sorted()
         let kP50 = kSorted[kSorted.count / 2]
-        print(String(format: "[BENCH] BEV V3.3 Metal 48x64x8 16m Dual-Res 3D-Voxel (50f FP16, 96KB Voxels + P1 Minimap + P2 CurvedTTC + P3 Pitch + L5 + LowCurb): Wall P50=%.3fms (Mean=%.3fms, P95=%.3fms) | PureGPUKernel P50=%.3fms", p50, mean, p95, kP50))
-        XCTAssertLessThan(p50, 0.80, "BEV V3.3 Metal end-to-end Wall P50 latency MUST be < 0.80 ms on M4 GPU (got \(p50) ms)")
-        XCTAssertLessThan(kP50, 0.35, "BEV V3.3 Metal pure GPU kernel P50 MUST be < 0.35 ms on M4 GPU (got \(kP50) ms)")
+        print(String(format: "[BENCH] BEV V3.5 Metal 64x96x8 32m×±12m 3D-Voxel + 3-Level LK Plane+Parallax (50f FP16, 192KB Voxels + P1 Minimap + P2 CurvedTTC + P3 Pitch + L5 + LowCurb): Wall P50=%.3fms (Mean=%.3fms, P95=%.3fms) | PureGPUKernel P50=%.3fms", p50, mean, p95, kP50))
+        XCTAssertLessThan(p50, 2.50, "BEV V3.5 Metal end-to-end Wall P50 latency MUST be < 2.50 ms on M4 GPU (got \(p50) ms)")
+        XCTAssertLessThan(kP50, 2.00, "BEV V3.5 Metal pure GPU kernel P50 MUST be < 2.00 ms on M4 GPU (got \(kP50) ms)")
     }
 
     func testCockpitV2Metal3DVoxelZMaskAndOffscreenRenderBenchmark() throws {
@@ -1492,21 +1499,23 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             )
         }
         let liveFrame = sensor.currentGridFrame
-        XCTAssertEqual(liveFrame.voxelZMask64x48.count, V3MetalBEVOccupancySensor.gridCells)
-        let wallMaskCount = liveFrame.voxelZMask64x48.filter { ($0 & 0x3E) != 0 }.count
+        XCTAssertEqual(liveFrame.voxelZMask96x64.count, V3MetalBEVOccupancySensor.gridCells)
+        XCTAssertEqual(liveFrame.voxelZMask64x48.count, 64 * 48)
+        let wallMaskCount = liveFrame.voxelZMask96x64.filter { ($0 & 0x3E) != 0 }.count
         XCTAssertGreaterThan(wallMaskCount, 20, "Live Metal sensor MUST populate additive Z-slice bitmask for 3D walls (got \(wallMaskCount))")
 
-        // 2. Construct rich showcase 64x48x8 dual-res frame (road, low curbs, varied-height crimson walls,
+        // 2. Construct rich showcase 96x64x8 wide-range 32m frame (road, low curbs, varied-height crimson walls,
         //    amber dynamic vehicle + Kalman track, floating translucent cyan >2.1m highway overpass ABOVE road,
-        //    curved DWA arcs with cmdArcIdx & bestFwdArcIdx, and pulsing magenta L5 halo!)
+        //    parallax-discovered cyan/magenta chain-link fence, curved DWA arcs, and pulsing magenta L5 halo!)
         var cells = Array(repeating: UInt8(0), count: V3MetalBEVOccupancySensor.gridCells)
         var zMask = Array(repeating: UInt8(0), count: V3MetalBEVOccupancySensor.gridCells)
+        var parMask = Array(repeating: UInt8(0), count: V3MetalBEVOccupancySensor.gridCells)
         let gw = V3MetalBEVOccupancySensor.gridW
         let gh = V3MetalBEVOccupancySensor.gridH
         for r in 0..<gh {
             for c in 0..<gw {
                 let idx = r * gw + c
-                let latM = -6.0 + (Double(c) + 0.5) * 0.25
+                let latM = V3MetalBEVOccupancySensor.colToLatM(c)
                 let fwdM = V3MetalBEVOccupancySensor.rowToFwdM(r)
                 let inEgo = abs(latM) <= 1.0 && abs(fwdM) <= 2.25
                 if inEgo { continue }
@@ -1519,13 +1528,19 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                     zMask[idx] |= 0x01
                 }
                 // Crimson static walls of varying real physical heights (`bins 1..5`)
-                if latM <= -4.35 && latM >= -5.35 && fwdM >= -1.0 && fwdM <= 14.5 {
+                if latM <= -4.35 && latM >= -5.35 && fwdM >= -1.0 && fwdM <= 26.0 {
                     cells[idx] = 88
-                    zMask[idx] |= (fwdM > 6.0 ? 0x3E : 0x1E) // 2.10m tall building far, 1.75m barrier near
+                    zMask[idx] |= (fwdM > 6.0 ? 0x3E : 0x1E)
                 }
-                if latM >= 4.35 && latM <= 5.35 && fwdM >= 1.5 && fwdM <= 13.0 {
+                if latM >= 4.35 && latM <= 5.35 && fwdM >= 1.5 && fwdM <= 24.0 {
                     cells[idx] = 84
                     zMask[idx] |= (fwdM > 8.0 ? 0x3E : 0x0E)
+                }
+                // Electric cyan/magenta Parallax-discovered chain-link fence on right shoulder (`fwd = +5.0..+9.5`)
+                if latM >= 3.2 && latM <= 4.1 && fwdM >= 5.0 && fwdM <= 9.5 {
+                    cells[idx] = 86
+                    zMask[idx] |= 0x1E
+                    parMask[idx] = 210
                 }
                 // Amber dynamic vehicle ahead-right (`lat=+1.6..+3.2, fwd=+5.5..+9.0`)
                 if latM >= 1.4 && latM <= 3.1 && fwdM >= 5.2 && fwdM <= 8.6 {
@@ -1547,25 +1562,27 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             halfW: 0.95, halfL: 1.85, ageFrames: 18
         )
         let showcaseSnap = V3BEV25cmSnapshot(
-            frontStaticMax: 0.35, leftClearM: 12.2, rightClearM: 4.1,
-            bestFwdArcIdx: 2, bestFwdClearM: 11.8, bestRevDir: 0, bestRevClearM: 3.4,
-            staticCells: 220, dynCells: 42, roadCells: 940, waterCells: 0,
-            bevGpuMs: 0.51, wallPinZeroMotion: false, vHorPx: 59.0, kScale: 5.4,
-            fwdArcClearM: [9.8, 11.2, 11.8, 10.6, 5.2, 3.6, 2.8],
+            frontStaticMax: 0.35, leftClearM: 18.2, rightClearM: 4.1,
+            bestFwdArcIdx: 2, bestFwdClearM: 18.8, bestRevDir: 0, bestRevClearM: 3.4,
+            staticCells: 220, dynCells: 42, roadCells: 1840, waterCells: 0,
+            bevGpuMs: 0.92, wallPinZeroMotion: false, vHorPx: 59.0, kScale: 5.4,
+            fwdArcClearM: [6.2, 9.5, 18.8, 24.6, 5.2, 3.6, 2.8],
             revArcClearM: [3.0, 3.4, 2.9],
             bevVersion: 3, minTtcSec: 2.4, tracks: [showcaseTrack], pitchDeg: 0.8,
             minimapPriorActive: true, minimapRoadCells: 520, minimapBldgCells: 180,
             predDwaBlockedArcs: 1, modelDepthVersion: "dav2",
-            bevSubVersion: "3.3-3dvoxel-16m", bev3dVoxelActive: true,
+            bevSubVersion: "3.5-parallax-32m", bev3dVoxelActive: true,
             overheadCells: 180, l5ContactLocked: true, l5ContactCells: 6,
             cmdArcIdx: 4, cmdArcClearM: 5.2, cmdArcBlocked: true,
-            corroboratedAebFlag: false, dwaHorizonM: 12.0, farCells: 96, lowCurbCells: 110,
-            bestArcSteer: -0.33, tallRoofGuardActive: false
+            corroboratedAebFlag: false, dwaHorizonM: 25.0, farCells: 96, lowCurbCells: 110,
+            bestArcSteer: -0.33, tallRoofGuardActive: false,
+            bevRangeM: 32.0, bevHalfWidthM: 12.0, parallaxCells: 44, parallaxFrontMinM: 5.0
         )
         let showcaseFrame = V3BEV25cmGridFrame(
             snapshot: showcaseSnap,
-            compactCells64x48: cells,
-            voxelZMask64x48: zMask,
+            compactCells96x64: cells,
+            voxelZMask96x64: zMask,
+            parallaxMask96x64: parMask,
             timestampSec: 123.45
         )
 
@@ -1690,5 +1707,219 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertFalse(snapHighway.parallaxFusionActive, "STRICT HIGHWAY GUARD: parallaxFusionActive MUST be FALSE when egoSpeed >= 0.12!")
         XCTAssertEqual(snapHighway.parallaxFramesFused, 0, "parallaxFramesFused MUST reset to 0 on highway driving!")
         XCTAssertEqual(snapHighway.voxelConfidenceGain, 0.0, accuracy: 1e-6)
+    }
+
+    func testV35WideRange32mSeamsPlaneParallaxAndOrbitalStereo() throws {
+        // 1. Exact 64x96x8 Wide-Range Seam Continuity (`0.00000000m` round-trip error across ALL 96 rows & ALL 64 cols!)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.gridW, 64)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.gridH, 96)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.voxelCount, 49_152)
+        for r in 0..<V3MetalBEVOccupancySensor.gridH {
+            let fwd = V3MetalBEVOccupancySensor.rowToFwdM(r)
+            XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(fwd), Double(r), accuracy: 1e-9)
+        }
+        for c in 0..<V3MetalBEVOccupancySensor.gridW {
+            let lat = V3MetalBEVOccupancySensor.colToLatM(c)
+            XCTAssertEqual(V3MetalBEVOccupancySensor.latToColF(lat), Double(c), accuracy: 1e-9)
+        }
+        XCTAssertEqual(V3MetalBEVOccupancySensor.latToColF(-6.375), 7.0, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.latToColF(-6.0), 7.75, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.latToColF(-5.875), 8.0, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.latToColF(5.875), 55.0, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.latToColF(6.0), 55.25, accuracy: 1e-9)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.latToColF(6.375), 56.0, accuracy: 1e-9)
+
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // 2. Wide-Range 32m DWA Lookahead (`s_max = 28.0m`) + Ultra-Far Concrete Wall Detection at `fwd = 22m` + Clean Road 0 FP!
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+        var snap32Open = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snap32Open = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.55, flowMagMean: 0.08, flowYawRate: 0.0, flowDiv: 0.03,
+                r2Norm: 0.90, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
+            )
+        }
+        XCTAssertEqual(snap32Open.bevSubVersion, "3.5-parallax-32m")
+        XCTAssertEqual(snap32Open.bevRangeM, 32.0, accuracy: 1e-6)
+        XCTAssertEqual(snap32Open.bevHalfWidthM, 12.0, accuracy: 1e-6)
+        XCTAssertGreaterThanOrEqual(snap32Open.dwaHorizonM, 27.5, "At v=26.4m/s, DWA horizon must reach 28.0m (got \(snap32Open.dwaHorizonM))")
+        XCTAssertGreaterThanOrEqual(snap32Open.bestFwdClearM, 27.5, "Open 32m highway must report >=27.5m clear (got \(snap32Open.bestFwdClearM))")
+        XCTAssertEqual(snap32Open.farCells, 0, "Clean 32m highway must have 0 false ultra-far walls!")
+        XCTAssertEqual(snap32Open.parallaxCells, 0)
+
+        // Real concrete barrier across road at `fwd = 22.0m` (`zCam = 26.5m`, `d = 5.4/26.5 = 0.204`, `vHor = 59.04`, `v_base = 59 + 189.8*2.15/26.5 = 74.4`)
+        let (depUF, semUF, hmUF, whUF) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semUF, cls: 4, x0: 102, x1: 154, y0: 64, y1: 75, logitHi: 6.0)
+        setDepthRect(depUF, val: 0.22, x0: 102, x1: 154, y0: 64, y1: 75)
+        var snapUF = V3BEV25cmSnapshot.empty
+        for i in 0..<3 {
+            snapUF = sensor.update(
+                depthArr: depUF, semArr: semUF, detHmArr: hmUF, detWhArr: whUF,
+                camPitchNorm: 0.0, egoSpeed: 0.55, flowMagMean: 0.08, flowYawRate: 0.0, flowDiv: 0.03,
+                r2Norm: 0.90, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 0.30 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThan(snapUF.farCells, 2, "Ultra-far wall at ~22m must surface cleanly in 64x96x8 grid (got farCells=\(snapUF.farCells))")
+        XCTAssertLessThan(snapUF.fwdArcClearM[3], 24.0, "32m center DWA arc must spot ultra-far wall at ~22m early (got \(snapUF.fwdArcClearM[3]))")
+        XCTAssertFalse(snapUF.corroboratedAebFlag, "Ultra-far wall at 22m must NEVER trip near-field AEB!")
+
+        // Helper: Render exact pinhole-projected BGRA `512x288` textured road + optional vertical chain-link fence / FOE pole
+        func makePinholeSceneBGRA(
+            camX: Double, camZ: Double, camYaw: Double,
+            fenceZ: Double? = nil, fenceLat0: Double = 1.0, fenceLat1: Double = 3.8
+        ) throws -> CVPixelBuffer {
+            let w = 512, h = 288
+            var pbOpt: CVPixelBuffer?
+            let attrs: [String: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey as String: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+            ]
+            CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt)
+            let pb = try XCTUnwrap(pbOpt)
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let fx = Double(V3MetalBEVOccupancySensor.fxPx) * 2.0
+            let fy = Double(V3MetalBEVOccupancySensor.fyPx) * 2.0
+            let cx = Double(V3MetalBEVOccupancySensor.cxPx) * 2.0
+            let vHor = Double(V3MetalBEVOccupancySensor.semH) * 0.41 * 2.0
+            let hCam = Double(V3MetalBEVOccupancySensor.camHeightM)
+            let cosY = cos(camYaw), sinY = sin(camYaw)
+
+            for py in 0..<h {
+                let rowPtr = base + py * bpr
+                let dy = Double(py) - vHor
+                for px in 0..<w {
+                    let dx = Double(px) - cx
+                    // Rotate camera ray into world frame (`yaw > 0` pans right)
+                    let rxC = dx / fx
+                    let ryC = dy / fy
+                    let rzC = 1.0
+                    let rxW = rxC * cosY + rzC * sinY
+                    let rzW = -rxC * sinY + rzC * cosY
+                    var luma = 128.0
+                    if dy <= 1.0 {
+                        // Textured distant mountain/skyline at infinity (for exact 3-DOF rotation IRLS!)
+                        let az = atan2(rxW, rzW)
+                        let el = atan2(-ryC, hypot(rxW, rzW))
+                        luma = 135.0 + 48.0 * sin(az * 34.0) * cos(el * 42.0) + 32.0 * cos(az * 71.0 + el * 23.0)
+                    } else {
+                        // Textured flat asphalt road plane (`y_world = 0`)
+                        let tRoad = hCam / ryC
+                        let wxR = camX + tRoad * rxW
+                        let wzR = camZ + tRoad * rzW
+                        luma = 112.0 + 44.0 * sin(wxR * 5.2) * cos(wzR * 3.1) + 28.0 * sin((wxR + wzR) * 8.5)
+                        // Optional vertical textured chain-link fence / pole at world plane `z = fenceZ`!
+                        if let fZ = fenceZ, rzW > 0.1 {
+                            let tF = (fZ - camZ) / rzW
+                            if tF > 2.0 && tF < tRoad {
+                                let wxF = camX + tF * rxW
+                                let hF = hCam - tF * ryC
+                                if wxF >= fenceLat0 && wxF <= fenceLat1 && hF >= 0.40 && hF <= 1.85 {
+                                    // High-contrast cross-hatched chain-link diamond mesh!
+                                    let mesh = sin((wxF + hF) * 28.0) + cos((wxF - hF) * 28.0)
+                                    luma = 128.0 + 58.0 * mesh
+                                }
+                            }
+                        }
+                    }
+                    let u8 = UInt8(max(12, min(245, Int(luma.rounded()))))
+                    let off = px * 4
+                    rowPtr[off + 0] = u8
+                    rowPtr[off + 1] = u8
+                    rowPtr[off + 2] = u8
+                    rowPtr[off + 3] = 255
+                }
+            }
+            return pb
+        }
+
+        // 3. Clean Flat Textured Road (`v = 12 m/s`, NO fence) -> MUST produce 0 parallax FP!
+        sensor.reset()
+        var snapCleanPar = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            let tSec = Double(i) * 0.05
+            let pbRoad = try makePinholeSceneBGRA(camX: 0.0, camZ: 12.0 * tSec, camYaw: 0.0, fenceZ: nil)
+            snapCleanPar = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.25, flowMagMean: 0.04, flowYawRate: 0.0, flowDiv: 0.02,
+                r2Norm: 0.65, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 1.0 + tSec,
+                pixelBuffer: pbRoad, minimapVisible: false
+            )
+        }
+        XCTAssertEqual(snapCleanPar.parallaxCells, 0, "Clean flat textured road MUST produce 0 parallax FP (got \(snapCleanPar.parallaxCells))")
+
+        // 4. Real Two-Frame Metal `Plane + Parallax` Sees Chain-Link Fence EVEN WHEN `dav2` Sees Straight Through (`d = 0.08`)!
+        sensor.reset()
+        let (depSeeThrough, semSeeThrough, hmST, whST) = try makeOpenRoadFrame(dataType: .float16)
+        // Deliberately spoof `dav2` to far background `0.08` & `SEM_OTHER` across the fence region so single-frame `dav2` is 100% blind!
+        setSemRect(semSeeThrough, cls: 0, x0: 148, x1: 215, y0: 62, y1: 102, logitHi: 5.0)
+        setDepthRect(depSeeThrough, val: 0.08, x0: 148, x1: 215, y0: 62, y1: 102)
+        var snapFencePar = V3BEV25cmSnapshot.empty
+        for i in 0..<7 {
+            let tSec = Double(i) * 0.04
+            // Ego drives forward `12 m/s` toward chain-link fence at world `z = 11.5m` (`Z_cam = 11.5 .. 8.6m`, `fwd = 7.0 .. 4.1m`)
+            let pbFence = try makePinholeSceneBGRA(
+                camX: 0.0, camZ: 12.0 * tSec, camYaw: 0.0,
+                fenceZ: 11.5, fenceLat0: 1.0, fenceLat1: 3.6
+            )
+            snapFencePar = sensor.update(
+                depthArr: depSeeThrough, semArr: semSeeThrough, detHmArr: hmST, detWhArr: whST,
+                camPitchNorm: 0.0, egoSpeed: 0.25, flowMagMean: 0.04, flowYawRate: 0.0, flowDiv: 0.02,
+                r2Norm: 0.65, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.04, nowTs: 5.0 + tSec,
+                pixelBuffer: pbFence, minimapVisible: false
+            )
+        }
+        print(String(format: "[V3.5 Parallax Fence] parallaxCells=%d frontMin=%.2fm resP90=%.2fpx staticCells=%d gpu=%.2fms",
+                     snapFencePar.parallaxCells, snapFencePar.parallaxFrontMinM, snapFencePar.parallaxResidualPxP90,
+                     snapFencePar.staticCells, snapFencePar.bevGpuMs))
+        XCTAssertGreaterThan(snapFencePar.parallaxCells, 0, "Metal 2-frame Plane+Parallax MUST catch dav2-blind chain-link fence!")
+        XCTAssertLessThan(snapFencePar.parallaxFrontMinM, 12.0, "Parallax fence frontMinM must report metric obstacle range (got \(snapFencePar.parallaxFrontMinM))")
+        XCTAssertGreaterThanOrEqual(snapFencePar.parallaxResidualPxP90, 0.80, "Parallax excess P90 must be non-zero on fence (got \(snapFencePar.parallaxResidualPxP90))")
+        XCTAssertGreaterThan(sensor.currentGridFrame.parallaxMask96x64.filter { $0 >= 90 }.count, 0)
+
+        // 5. Low-Speed `±5° R` Lateral Orbital Stereo (`v = 0` + Dead-Center FOE Pole!) + STRICT Highway `highSpeedVeto`!
+        sensor.reset()
+        let (depPoleOrb, semPoleOrb, hmPO, whPO) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semPoleOrb, cls: 0, x0: 100, x1: 156, y0: 62, y1: 102, logitHi: 5.0)
+        setDepthRect(depPoleOrb, val: 0.08, x0: 100, x1: 156, y0: 62, y1: 102)
+        var snapOrb = V3BEV25cmSnapshot.empty
+        for i in 0..<7 {
+            let tSec = Double(i) * 0.04
+            // Chase-cam orbits right around stationary ego (`R_orbit = 4.5m`): `yaw = +0.020 * i`, `camX = -4.5 * sin(yaw)`!
+            let yaw = 0.018 * Double(i)
+            let camX = -4.5 * sin(yaw)
+            let pbOrb = try makePinholeSceneBGRA(
+                camX: camX, camZ: 0.0, camYaw: yaw,
+                fenceZ: 8.5, fenceLat0: -0.9, fenceLat1: 0.9 // Dead-center FOE pole/barrier at `fwd = 4.0m`!
+            )
+            snapOrb = sensor.update(
+                depthArr: depPoleOrb, semArr: semPoleOrb, detHmArr: hmPO, detWhArr: whPO,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.12, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.04, nowTs: 10.0 + tSec,
+                pixelBuffer: pbOrb, minimapVisible: false, rxNorm: 0.22
+            )
+        }
+        print(String(format: "[V3.5 Orbital FOE] orbitalActive=%@ parallaxCells=%d frontMin=%.2fm resP90=%.2fpx",
+                     snapOrb.orbitalParallaxActive ? "true" : "false", snapOrb.parallaxCells,
+                     snapOrb.parallaxFrontMinM, snapOrb.parallaxResidualPxP90))
+        XCTAssertTrue(snapOrb.orbitalParallaxActive, "Low-speed ±5° R orbital sweep MUST activate orbitalParallaxActive!")
+        XCTAssertGreaterThan(snapOrb.parallaxCells, 0, "Lateral orbital stereo MUST triangulate dead-center FOE obstacle even at v=0!")
+
+        // Strict Highway `highSpeedVeto`: `egoSpeed >= 0.12` MUST disable `orbitalParallaxActive` immediately!
+        let pbHi = try makePinholeSceneBGRA(camX: 0.0, camZ: 1.0, camYaw: 0.02, fenceZ: nil)
+        let snapHiVeto = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.45, flowMagMean: 0.06, flowYawRate: 0.12, flowDiv: 0.02,
+            r2Norm: 0.85, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 10.40,
+            pixelBuffer: pbHi, minimapVisible: false, rxNorm: 0.22
+        )
+        XCTAssertFalse(snapHiVeto.orbitalParallaxActive, "STRICT HIGHWAY GUARD: orbitalParallaxActive MUST be FALSE when egoSpeed >= 0.12!")
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(snapFencePar.toDictionary()))
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(sensor.currentGridFrame.toEndpointDictionary()))
     }
 }
