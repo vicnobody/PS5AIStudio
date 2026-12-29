@@ -2884,9 +2884,13 @@
         if (hasVehSeg && Number(obs.vehFrac) < 0.08 && Number(obs.lowerCenterVehFrac) < 0.08) {
           return false;
         }
-        // v177 (#1490 E207 c16): Live Swift omits `lowerCenterVehFrac`; check live Stage-5.3 `obs.traffic`!
+        // v177 (#1490 E207 c16) + v225h (#2325 E292 c01): Live Swift omits `lowerCenterVehFrac`; check live Stage-5.3 `obs.traffic`
+        // AND NEVER treat standing on foot next to our Own Red Personal SUV (`ownRedSuvRisk || redFrac>=0.12`) as seated GPS!
         const trGps = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
         const evGps = (trGps && trGps.egoVehicle && typeof trGps.egoVehicle === "object") ? trGps.egoVehicle : null;
+        if (evGps && (evGps.egoOwnRedSuvRisk === true || (Number(evGps.egoRedFrac) || 0) >= 0.12)) {
+          return false;
+        }
         if (
           trGps &&
           trGps.egoCarVisible === false &&
@@ -3145,6 +3149,10 @@
     // - `postStealWindowLeftSec`: 35s anti-carjack getaway boost window carried into `opt_a_toggle_shield` after stealing a car!
     let combatVetoLeftSec = 0;
     let postStealWindowLeftSec = 0;
+    // FSM v225h (#2325 P0 #2 — E292 c01 1-frame `s1=in_vehicle` flicker after `own_car_or_nonsedan_walkaway` cure):
+    // Require `>= 0.35s` continuous `s1 === "in_vehicle"` (and reject red-SUV flickers during walkaway cooldown)
+    // before jumping into Stage 3 `opt_a_toggle_shield`!
+    let postWalkawayInVehCooldownSec = 0;
 
     function isOnFootCombatAttack(obs) {
       if (!obs) return false;
@@ -3632,7 +3640,8 @@
             (Number(mgD.waterRight) || 0) < 0.08
           );
         };
-        if (isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop) {
+        const walkawayGuardTop = Boolean(postWalkawayInVehCooldownSec > 0 && !causalVehicleLatched);
+        if (isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop && !walkawayGuardTop) {
           summary.alreadyInVehicle = true;
           consecutiveApproachTimeouts = 0;
           consecutiveStealFails = 0;
@@ -3683,6 +3692,7 @@
           ctx.obs.s1 === "in_combat" ||
           ctx.obs.s1 === "indoors" ||
           indoorVehFlickerTop ||
+          walkawayGuardTop ||
           isDryLandFakeWaterOnFoot(ctx.obs)
         ) {
           const useAssumeAtDoor = o.assumeAtDoor && driveCycle === 0 && summary.cycles === 1;
@@ -3690,6 +3700,7 @@
             ctx.obs.s1 === "on_foot" ||
             ctx.obs.s1 === "in_combat" ||
             ctx.obs.s1 === "indoors" ||
+            walkawayGuardTop ||
             isDryLandFakeWaterOnFoot(ctx.obs);
           let onFootInVehStreakSec = 0;
           const initialScanSign = computePreferredScanSign(ctx.obs);
@@ -3764,8 +3775,18 @@
 
           function confirmedInVehicleDuringSearch(obs, dtStep) {
             if (!obs) return false;
-            // Cyan minimap pool / shop icon / standing-outside-door guard (v177/v179):
-            if (obs.s1 !== "menu" && hasCredibleVehicleGps(obs)) {
+            const dStepC = dtStep > 0 ? dtStep : safeDt(obs);
+            if (postWalkawayInVehCooldownSec > 0 && dtStep > 0) {
+              postWalkawayInVehCooldownSec = Math.max(0, postWalkawayInVehCooldownSec - dStepC);
+            }
+            const evSearch = (obs.traffic && obs.traffic.egoVehicle && typeof obs.traffic.egoVehicle === "object")
+              ? obs.traffic.egoVehicle
+              : null;
+            const redSuvFlickerSearch = Boolean(
+              evSearch && (evSearch.egoOwnRedSuvRisk === true || (Number(evSearch.egoRedFrac) || 0) >= 0.12)
+            );
+            // Cyan minimap pool / shop icon / standing-outside-door guard (v177/v179 + v225h post-walkaway guard):
+            if (postWalkawayInVehCooldownSec <= 0 && obs.s1 !== "menu" && hasCredibleVehicleGps(obs)) {
               causalVehicleLatched = true;
               return true;
             }
@@ -3782,31 +3803,38 @@
               onFootInVehStreakSec = 0;
               return false;
             }
-            // v179 (#1506 E209 c09/c14/c15/c17): When live Stage-5.3 `obs.traffic` is present and we already saw
-            // `on_foot` in this search (`!stoleThisCycle`), NEVER let ambient street `obs.engineRunning` fast-forward
-            // a 4-6f passing-car `s1="in_vehicle"` flicker! Require >=0.45s sustained WITH egoCarVisible || cov>=0.35 || gps>=0.25
-            // (preserving blurred Top-Level Pause Menu `on_foot`/`in_vehicle` flicker over a corroborated running car in Pit Stop 195!).
+            if (postWalkawayInVehCooldownSec > 0) {
+              if (redSuvFlickerSearch) {
+                onFootInVehStreakSec = 0;
+                return false;
+              }
+              if (dtStep > 0) onFootInVehStreakSec += dStepC;
+              return (onFootInVehStreakSec + 1e-6) >= 0.35;
+            }
+            // v179 (#1506 E209 c09/c14/c15/c17) + v225h (#2325 E292 c01 1-frame flicker cure):
+            // When live Stage-5.3 `obs.traffic` is present and we already saw `on_foot` in this search,
+            // NEVER let ambient street `obs.engineRunning` fast-forward a 1-frame `s1="in_vehicle"` flicker!
             const hasLiveTrS = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible !== undefined);
             if (hasLiveTrS && sawOnFootThisSearch && (Number(obs.minimapGpsConf) || 0) < 0.25) {
               const seatedCorroboratedS = Boolean(
                 obs.traffic.egoCarVisible === true ||
                 (Number(obs.traffic.egoCarCoverage) || 0) >= 0.35
               );
-              if (!seatedCorroboratedS) {
+              if (!seatedCorroboratedS || redSuvFlickerSearch) {
                 onFootInVehStreakSec = 0;
                 return false;
               }
               if (Boolean(obs.engineRunning) && isTopLevelPauseBarOcr(obs)) {
                 return true;
               }
-              onFootInVehStreakSec += (dtStep > 0 ? dtStep : safeDt(obs));
+              if (dtStep > 0) onFootInVehStreakSec += dStepC;
               return (onFootInVehStreakSec + 1e-6) >= 0.45;
             }
             // Immediate fast-forward for cold-boot unknown -> in_vehicle OR when engine is confirmed running (synthetic/non-traffic)
-            if (!sawOnFootThisSearch || Boolean(obs.engineRunning)) {
+            if (!sawOnFootThisSearch || (Boolean(obs.engineRunning) && !redSuvFlickerSearch)) {
               return true;
             }
-            onFootInVehStreakSec += (dtStep > 0 ? dtStep : safeDt(obs));
+            if (dtStep > 0) onFootInVehStreakSec += dStepC;
             return (onFootInVehStreakSec + 1e-6) >= 0.65;
           }
 
@@ -5639,14 +5667,33 @@
                   }
                 }
                 let vtWalk = 0;
+                let sawOnFootVtSec = 0;
+                let vtInVehStreakSec = 0;
                 const vtSign = (summary.searchAttempts % 2 === 0) ? 1.0 : -1.0;
-                while (vtWalk < 4.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                while (vtWalk < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+                  if (ctx.obs.s1 === "in_vehicle") {
+                    const C_vwk = globalThis.__FSM_DRIVING_CORE__;
+                    const clsVwk = (C_vwk && typeof C_vwk.inspectEgoVehicleClass === "function") ? C_vwk.inspectEgoVehicleClass(ctx.obs) : null;
+                    const evVwk = (ctx.obs.traffic && ctx.obs.traffic.egoVehicle) ? ctx.obs.traffic.egoVehicle : null;
+                    const isRedVwk = Boolean(evVwk && (evVwk.egoOwnRedSuvRisk === true || (Number(evVwk.egoRedFrac) || 0) >= 0.12));
+                    if (!isRedVwk && clsVwk && clsVwk.isConfirmedNonRedSedan && vtWalk >= 1.5 && sawOnFootVtSec >= 0.6 && ctx.obs.engineRunning === true) {
+                      if ((vtInVehStreakSec + 1e-6) >= 0.35) break;
+                    } else {
+                      vtInVehStreakSec = 0;
+                    }
+                  } else {
+                    vtInVehStreakSec = 0;
+                  }
                   cycleYielded = true;
                   yield computeRoadGuidedWalkawayAction(ctx.obs, vtSign);
                   const vtdt = stepDt(ctx.obs);
                   vtWalk += vtdt;
                   onFootNoVehicleSec += vtdt;
+                  if (ctx.obs && ctx.obs.s1 === "on_foot") sawOnFootVtSec += vtdt;
+                  else if (ctx.obs && ctx.obs.s1 === "in_vehicle") vtInVehStreakSec += vtdt;
                 }
+                postWalkawayInVehCooldownSec = 4.5;
+                onFootInVehStreakSec = 0;
                 causalVehicleLatched = false;
                 globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
                 summary.lastCarSpotReason = null;
@@ -6688,6 +6735,7 @@
             }
           }
           causalVehicleLatched = false;
+          postWalkawayInVehCooldownSec = 4.5;
           globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           summary.payNSprayMarked = false;
@@ -6767,6 +6815,7 @@
             if (ctx.obs && ctx.obs.s1 === "on_foot") sawOnFootMcSec += mdt;
           }
           causalVehicleLatched = false;
+          postWalkawayInVehCooldownSec = 4.5;
           globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           summary.payNSprayMarked = false;
@@ -7077,6 +7126,7 @@
               if (ctx.obs && ctx.obs.s1 === "on_foot") sawOnFootOcSec += odt;
             }
             bailedOutOwnOrNonSedanThisDriveCycle = sawRedOcBailout || ctx.obs.s1 !== "in_vehicle";
+            postWalkawayInVehCooldownSec = 4.5;
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             summary.payNSprayMarked = false;

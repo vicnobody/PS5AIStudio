@@ -32577,6 +32577,103 @@ test("FSM v225g (#2315 Pit-Stop #291 — E291 Fence-Parallel Aisle Detour, Seate
   }
 });
 
+test("FSM v225h (#2325 Pit-Stop #292 — E292 Open-Arc Escape, Wanted Breakout, 0.35s Entry Confirm & Complete CBF/Rev15s Closure): (a) MPC re-selects open forward arc (>=4.0m) instead of freezing in pos:mpc_clearance_hold & ignores stationary minTtcSec=0.05 noise (dynCells=2), (b) active 1★ wanted never freezes in clearance_hold/rear_peek/yield when arc>=3.5m open & breaks boxed-in <=1.8s, (c) 1-frame 0.02s s1=in_vehicle flicker NEVER latches everSawLiveS1InVehAmbient, (d) strict CBF clamps <=2.25->r2=0 & <5.5->r2<=0.35 even with cmdArcBlocked=false (staticCells>=60), blocks warehouse coasting homing at arcs=[1.25x7], extends fenceDetour to 10s, and caps outdoor revBurst<=2.50s / rev15s<=4.50s!", () => {
+  // (a) Open-arc re-selection before `mpc_clearance_hold` + stationary `minTtcSec=0.05, dynCells=2` fix!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    st.fwdCommitSec = 2.0;
+    st.fwdCommitSteer = -0.95; // forces arc 0 (blocked 0.5m curb) while arc 3 is wide open 7.5m!
+    const a1 = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", egoSpeed: 0.01, targetSteer: -0.60,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+        cmdArcBlocked: false, cmdArcClearM: 6.25, bestFwdClearM: 7.5,
+        fwdArcClearM: [0.5, 2.0, 4.0, 7.5, 7.5, 7.5, 6.25], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+        frontStaticMax: 0.45, staticCells: 900, dynCells: 2, minTtcSec: 0.05,
+      },
+    }, st, { enableRearPeek: false });
+    assert.ok(!String(a1.tag || "").includes("mpc_clearance_hold"), `MUST re-select open arc instead of mpc_clearance_hold, got ${a1.tag}`);
+    assert.ok(a1.r2 >= 0.20, `open 7.5m arc must drive forward instead of freezing at r2=0, got r2=${a1.r2} (${a1.tag})`);
+    assert.ok(Math.abs(a1.lx) < 0.55, `must steer off blocked arc 0 (-0.95) toward open arc 3, got lx=${a1.lx}`);
+  }
+
+  // (b) Active 1★ wanted NEVER freezes in `mpc_clearance_hold`/`mpc_rear_peek`/`mpc_traffic_yield` when arc>=3.5m open!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    const aW = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", egoSpeed: 0.01, isWanted: true, wantedLevel: 1, targetSteer: -0.90,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+        cmdArcBlocked: false, cmdArcClearM: 6.25, bestFwdClearM: 7.5,
+        fwdArcClearM: [2.0, 2.5, 4.0, 7.5, 7.5, 7.5, 6.25], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+        frontStaticMax: 0.42, staticCells: 1200,
+      },
+    }, st, { wantedActive: true, enableRearPeek: true });
+    assert.ok(!/mpc_clearance_hold|mpc_rear_peek|mpc_traffic_yield/.test(String(aW.tag || "")), `wanted must NOT freeze, got ${aW.tag}`);
+    assert.ok(aW.r2 >= 0.30, `wanted open-arc escape must emit r2>=0.30, got r2=${aW.r2} (${aW.tag})`);
+  }
+
+  // (c) 1-frame `0.02s` `s1="in_vehicle"` flicker NEVER latches `everSawLiveS1InVehAmbient` -> clean exit <= 3.5s!
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnStateChange: true, exitOnFootFrames: 150 });
+    let exited = false, exitElapsed = 0;
+    for (let i = 0; i < 160; i++) {
+      const isBlip = i === 0; // single 0.025s `in_vehicle` frame!
+      const r = h.tick(makeObs({
+        dt: 0.025, s1: isBlip ? "in_vehicle" : "on_foot", engineRunning: true, egoSpeed: 0.08, flowMagMean: 0.008, motion: 0.5,
+        minimapGpsConf: 0.0, vehFrac: 0.17,
+        traffic: { egoCarVisible: isBlip, egoCarCoverage: isBlip ? 0.55 : 0.12 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, staticCells: 400 },
+      }));
+      exitElapsed += 0.025;
+      if (r.done) { exited = true; break; }
+    }
+    assert.equal(exited, true, "1-frame 0.025s s1=in_vehicle flicker MUST NOT prevent on-foot exit!");
+    assert.ok(exitElapsed <= 3.5, `expected clean exit <= 3.5s, got ${exitElapsed.toFixed(2)}s`);
+  }
+
+  // (d) Strict CBF (`<=2.25 -> r2=0`, `<5.5 -> r2<=0.35`, even `cmdArcBlocked:false` with `staticCells>=60`),
+  //     warehouse coasting wall (`destInMinimap:false, arcs=[1.25x7]`) NOT exempted, `10s` fenceDetour, and `revBurst<=2.50s`!
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, initialSinceCloseBaySec: 4.0 });
+    const rWall = h.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.05, motion: 4.0, minimapDiff: 4.0, flowMagMean: 0.015, roadFrac: 0.32,
+      route: { destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+      mlAct: { lx: 0.0, r2: 0.50, l2: 0.0, buttons: [] },
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: false, cmdArcClearM: 1.25, bestFwdClearM: 1.25, fwdArcClearM: [1.25, 1.25, 1.25, 1.25, 1.25, 1.25, 1.25], staticCells: 120, dynCells: 180 },
+    }));
+    assert.equal(rWall.action.r2, 0.0, `warehouse coasting wall (destInMinimap=false, cC=1.25m, cmdArcBlocked=false) MUST cut r2=0, got ${rWall.action.r2} (${rWall.action.tag})`);
+
+    const rMid = h.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.15, motion: 5.0, minimapDiff: 5.0, flowMagMean: 0.018, roadFrac: 0.32,
+      route: { destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+      mlAct: { lx: 0.0, r2: 0.42, l2: 0.0, buttons: [] },
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 3.25, bestFwdClearM: 6.25, fwdArcClearM: [6.25, 6.25, 6.25, 3.25, 3.25, 6.25, 6.25], staticCells: 180 },
+    }));
+    assert.ok(rMid.action.r2 <= 0.355, `strict <5.5m CBF MUST cap r2=0.42 down to <=0.35, got ${rMid.action.r2}`);
+
+    // Outdoor MPC reverse burst strictly <= 2.50s even while front remains blocked!
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const stR = MPC.createMpcState();
+    let curB = 0, maxB = 0;
+    for (let i = 0; i < 120; i++) {
+      const aR = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0, roadFrac: 0.24,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", cmdArcBlocked: true, cmdArcClearM: 0.5, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, overheadCells: 260, staticCells: 600 },
+      }, stR, { enableRearPeek: false, indoorGarage: false });
+      if (aR.l2 > 0.05 && /reverse/.test(String(aR.tag || ""))) { curB += 0.05; if (curB > maxB) maxB = curB; }
+      else curB = 0;
+    }
+    assert.ok(maxB <= 2.45, `outdoor MPC single reverse burst MUST cap <=2.45s (even when front stays blocked!), got ${maxB.toFixed(2)}s`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

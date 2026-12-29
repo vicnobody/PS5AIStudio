@@ -1856,8 +1856,11 @@
       fenceDetourSt.cleanStreetSec = 0;
       fenceDetourSt.activeRevDurSec = 0;
     }
-    // FSM v225e (#2297 P0 #3 — E289 c08/c09 ambient idling car `aud_rpm=0.40` on_foot trap cure):
+    // FSM v225e..v225h (#2297 P0 #3 & #2325 P0 #2 — E289 c08/c09 & E292 c01 1-frame `s1=in_vehicle` flicker cure):
+    // Require `>= 0.35s` continuous `curObs.s1 === "in_vehicle"` (`liveS1InVehConfirmSec >= 0.35`) BEFORE latching
+    // `everSawLiveS1InVehAmbient = true`, so a 0.02s 1-frame flicker beside an SUV NEVER locks on-foot phantom driving!
     let everSawLiveS1InVehAmbient = false;
+    let liveS1InVehConfirmSec = 0;
     let onFootAmbientRpmStallSec = 0;
     let onFootBevCutStallSec = 0;
     let prevTickZeroPedalOrCbfCut = false;
@@ -1872,25 +1875,52 @@
         curObs.traffic && curObs.traffic.egoCarVisible === true &&
         Number(curObs.traffic.egoCarCoverage) >= 0.65
       );
-      if (curObs.s1 === "in_vehicle") {
-        everSawLiveS1InVehAmbient = true;
-        onFootAmbientRpmStallSec = 0;
-        onFootBevCutStallSec = 0;
-      } else if (
+      const unconfirmedNoEgoCarOnFoot = Boolean(
         curObs.s1 === "on_foot" &&
-        !seatedHighCovCar && (
-          (hasF && fVal < 0.004 && (!hasE || eVal < 0.035)) ||
-          (hasE && eVal < 0.015 && (!hasF || fVal < 0.008))
-        )
-      ) {
-        if (!everSawLiveS1InVehAmbient && !vehicleConfirmedDriven && !hasMovedSinceEntry) onFootAmbientRpmStallSec += curDt;
-        if (zeroPedalCutFlag && !vehicleConfirmedDriven && !hasMovedSinceEntry) onFootBevCutStallSec += curDt;
-      } else if (hasE && eVal >= 0.06 && (!hasF || fVal >= 0.012)) {
-        onFootAmbientRpmStallSec = 0;
-        onFootBevCutStallSec = 0;
-      } else if (curObs.s1 !== "on_foot" || seatedHighCovCar || (hasF && fVal >= 0.010)) {
-        onFootAmbientRpmStallSec = Math.max(0, onFootAmbientRpmStallSec - curDt * 0.5);
-        onFootBevCutStallSec = Math.max(0, onFootBevCutStallSec - curDt * 0.5);
+        !everSawLiveS1InVehAmbient &&
+        !vehicleConfirmedDriven &&
+        !hasMovedSinceEntry &&
+        ((hasF && fVal >= 0.004) || (hasE && eVal >= 0.02)) &&
+        curObs.traffic &&
+        curObs.traffic.egoCarVisible === false &&
+        (!Number.isFinite(Number(curObs.traffic.egoCarCoverage)) || Number(curObs.traffic.egoCarCoverage) < 0.25)
+      );
+      const unconfirmedRedBesideOnFoot = Boolean(
+        curObs.s1 === "on_foot" &&
+        !everSawLiveS1InVehAmbient &&
+        !vehicleConfirmedDriven &&
+        !hasMovedSinceEntry &&
+        curObs.traffic && curObs.traffic.egoVehicle &&
+        (curObs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(curObs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)
+      );
+      if (curObs.s1 === "in_vehicle") {
+        liveS1InVehConfirmSec += curDt;
+        if ((liveS1InVehConfirmSec + 1e-6) >= 0.35 || vehicleConfirmedDriven || hasMovedSinceEntry) {
+          everSawLiveS1InVehAmbient = true;
+          onFootAmbientRpmStallSec = 0;
+          onFootBevCutStallSec = 0;
+        }
+      } else {
+        liveS1InVehConfirmSec = 0;
+        if (unconfirmedNoEgoCarOnFoot || unconfirmedRedBesideOnFoot) {
+          onFootAmbientRpmStallSec += curDt;
+          if (zeroPedalCutFlag) onFootBevCutStallSec += curDt;
+        } else if (
+          curObs.s1 === "on_foot" &&
+          !seatedHighCovCar && (
+            (hasF && fVal < 0.004 && (!hasE || eVal < 0.035)) ||
+            (hasE && eVal < 0.015 && (!hasF || fVal < 0.008))
+          )
+        ) {
+          if (!everSawLiveS1InVehAmbient && !vehicleConfirmedDriven && !hasMovedSinceEntry) onFootAmbientRpmStallSec += curDt;
+          if (zeroPedalCutFlag && !vehicleConfirmedDriven && !hasMovedSinceEntry) onFootBevCutStallSec += curDt;
+        } else if (hasE && eVal >= 0.06 && (!hasF || fVal >= 0.012) && (curObs.s1 !== "on_foot" || everSawLiveS1InVehAmbient || vehicleConfirmedDriven || hasMovedSinceEntry)) {
+          onFootAmbientRpmStallSec = 0;
+          onFootBevCutStallSec = 0;
+        } else if (curObs.s1 !== "on_foot" || seatedHighCovCar || (hasF && fVal >= 0.010)) {
+          onFootAmbientRpmStallSec = Math.max(0, onFootAmbientRpmStallSec - curDt * 0.5);
+          onFootBevCutStallSec = Math.max(0, onFootBevCutStallSec - curDt * 0.5);
+        }
       }
     }
     function detectBevOpenFlankExitSign(bObj) {
@@ -2847,7 +2877,26 @@
           inVehStealthOpt &&
           (blueFlashBoxedSec + 1e-6) >= 2.0
         );
-        const boxInBreakSecOpt = nearBayFinish1StarOpt ? 7.5 : 2.0;
+        // FSM v225h (#2325 P0 #1 — E292 c09 wanted open-road breakout):
+        // Under active wanted (`wantedNowOpt`), when open forward road (`>= 3.5m`) exists ahead, cap `policeBoxedInSec`
+        // suppression to `<= 1.5s` (NEVER freeze for 7.5s while open street is right in front -> immediate escape!).
+        const rawBevWantedOpt = readObsBev(obs);
+        let openRoadAheadWantedOpt = false;
+        if (rawBevWantedOpt && rawBevWantedOpt.bev3dVoxelActive === true) {
+          if (Number.isFinite(Number(rawBevWantedOpt.bestFwdClearM)) && Number(rawBevWantedOpt.bestFwdClearM) >= 3.5) {
+            openRoadAheadWantedOpt = true;
+          } else if (Array.isArray(rawBevWantedOpt.fwdArcClearM)) {
+            for (let wi = 0; wi < rawBevWantedOpt.fwdArcClearM.length; wi++) {
+              if (Number.isFinite(Number(rawBevWantedOpt.fwdArcClearM[wi])) && Number(rawBevWantedOpt.fwdArcClearM[wi]) >= 3.5) {
+                openRoadAheadWantedOpt = true;
+                break;
+              }
+            }
+          }
+        }
+        const boxInBreakSecOpt = (wantedNowOpt && openRoadAheadWantedOpt)
+          ? 1.5
+          : (nearBayFinish1StarOpt ? 7.5 : 2.0);
         const stayOnPayNSprayStealthOpt = Boolean(
           !blueFlashBoxedBreakout &&
           inVehStealthOpt &&
@@ -3462,11 +3511,20 @@
       }
       // Pit Stop 29 (#580) + Pit Stop 73 (#801) + Pit Stop 78 (#818): Keep seated driving & unstuck alive whenever
       // `egoCarCrossModalLatch` is active OR while `wreckedFrozenSec >= 4.0` is arming `wrecked_car_tri_exit`/`touchpad_reset`!
-      // FSM v222 (#2150/#2151): Require >=0.50s continuous `s1 === "in_vehicle"` (or `engineRunning`) to latch
-      // `everSawS1InVehicle` so 5 scattered 17ms roof-reflection blips on foot (`E285 c01`) never spoof seated state!
-      if (obs.s1 === "in_vehicle" || Boolean(obs.engineRunning)) {
+      // FSM v222..v225h (#2150/#2325 P0 #2 — E285/E292 c01 1-frame `s1=in_vehicle` & ambient RPM cure):
+      // Require >=0.50s continuous `s1 === "in_vehicle"` (NEVER let ambient audio `engineRunning` latch
+      // `everSawS1InVehicle` on a 1-frame Red SUV flicker or while `s1 === "on_foot"` with no ego car!).
+      const engineConfirmsSeated = Boolean(
+        Boolean(obs.engineRunning) &&
+        !(obs.s1 === "on_foot" && obs.traffic && (
+          (obs.traffic.egoCarVisible === false && (!Number.isFinite(Number(obs.traffic.egoCarCoverage)) || Number(obs.traffic.egoCarCoverage) < 0.25)) ||
+          (obs.traffic.egoVehicle && (obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12))
+        )) &&
+        !(obs.s1 === "in_vehicle" && obs.traffic && obs.traffic.egoVehicle && (obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12))
+      );
+      if (obs.s1 === "in_vehicle" || engineConfirmsSeated) {
         sustainedS1InVehSec += dt;
-        if ((sustainedS1InVehSec + 1e-6) >= 0.50 || Boolean(obs.engineRunning)) {
+        if ((sustainedS1InVehSec + 1e-6) >= 0.50 || (engineConfirmsSeated && obs.s1 !== "in_vehicle")) {
           everSawS1InVehicle = true;
         }
       } else {
@@ -4043,13 +4101,24 @@
       // siren flashes on the minimap (`mmd=5..22`) + passing traffic spoof `vehicleConfirmedDriven = true` and
       // lock out `(R)` ignition for 50+ seconds!
       const flowAllowsConfirmedDrive = !hasFlowTopNow || flowTopNow >= 0.018;
-      // FSM v222b (#2158 Red-Team P1): NEVER falsely latch `vehicleConfirmedDriven = true` on a single 17–76ms
-      // `s1 === "in_vehicle"` roof-reflection blip while running `on_foot` — require sustained `>= 0.50s`
-      // `everSawS1InVehicle`, live `engineRunning`, or strong Pay 'n' Spray GPS (`>= 0.55`)!
+      // FSM v222b..v225h (#2158/#2325 P0 #2 — E292 c01 1-frame `s1=in_vehicle` flicker + ambient RPM cure):
+      // NEVER falsely latch `vehicleConfirmedDriven = true` on `s1 === "on_foot"` with `egoCarVisible === false && cov < 0.25`
+      // before `everSawLiveS1InVehAmbient` (>= 0.35s continuous `s1 === "in_vehicle"`) — ambient engine RPM MUST NOT lock on-foot!
+      const unconfirmedOnFootNoCarDriveVeto = Boolean(
+        obs.s1 === "on_foot" &&
+        !everSawLiveS1InVehAmbient &&
+        !everSawS1InVehicle &&
+        obs.traffic && (
+          (obs.traffic.egoCarVisible === false && (!Number.isFinite(Number(obs.traffic.egoCarCoverage)) || Number(obs.traffic.egoCarCoverage) < 0.25)) ||
+          (obs.traffic.egoVehicle && (obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12))
+        )
+      );
       const seatedAllowsConfirmedDrive = Boolean(
-        Boolean(obs.engineRunning) ||
-        everSawS1InVehicle ||
-        rawGpsConfNow >= 0.55
+        !unconfirmedOnFootNoCarDriveVeto && (
+          Boolean(obs.engineRunning) ||
+          everSawS1InVehicle ||
+          rawGpsConfNow >= 0.55
+        )
       );
       if (elapsed >= 0.8) {
         if (!sliceHoodAnchor) {
@@ -4650,6 +4719,7 @@
       // on sustained `minimapDiff >= 8.0` for `>= 1.0s` even if dark-night `flowMagMean < 0.018`!
       const seatedDarkVehOnFoot = Boolean(
         inDrivingContext &&
+        !unconfirmedOnFootNoCarDriveVeto &&
         (gpsActiveNow || (obs.traffic && obs.traffic.egoCarVisible === true) || (Number(obs.vehFrac) || 0) >= 0.10)
       );
       if (obs.s1 === "on_foot") {
@@ -5450,7 +5520,7 @@
             )
           );
           const rearTooClose2mCut = Boolean(egoRevBevLive && !egoRevIndoors && egoMinRevClearM < 2.0);
-          const revWindowCapCut = Boolean(egoRevBevLive && ((egoRevWindowCumSec + 1e-6) >= 4.35 || (!egoRevIndoors && ((egoUnstuckElapsedSec + 1e-6) >= 2.45 || (unifiedRevBurstSec + 1e-6) >= 2.45))));
+          const revWindowCapCut = Boolean(egoRevBevLive && ((egoRevWindowCumSec + 1e-6) >= 4.15 || (!egoRevIndoors && ((egoUnstuckElapsedSec + 1e-6) >= 2.30 || (unifiedRevBurstSec + 1e-6) >= 2.30))));
           if (egoHasRevC && Number(egoRevBev.bestRevClearM) <= 0.75 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08) && (!hasFlowRollTrack || flowRollTrack < 0.010)) {
             egoRevRearStallSec += dt;
           } else {
@@ -6272,11 +6342,23 @@
         (!r9Hom || sideRoadMaxHom < 0.20 || Math.abs(nearSteerHom) <= 0.22)
       );
 
+      // FSM v225h (#2325 P0 #3 Hole B — E292 c03 EXPRESS warehouse loading dock premature coasting homing cure):
+      // NEVER blindly coast into a solid dead-end wall (`!liveDestInH && bestFwdClearM < 2.0m`) at `0.10 mi`!
+      const rawBevHomGate = readObsBev(obs);
+      const closedWallCoastVeto = Boolean(
+        !liveDestInH &&
+        rawBevHomGate &&
+        rawBevHomGate.bev3dVoxelActive === true &&
+        Number.isFinite(Number(rawBevHomGate.bestFwdClearM)) &&
+        Number(rawBevHomGate.bestFwdClearM) < 2.0 &&
+        (activeHudDistMilesOpt === null || activeHudDistMilesOpt > 0.025)
+      );
       const inFinalGarageHoming = Boolean(
         !activeTag &&
         !ocrFarFromShopNow &&
         !personalCarSpoofingDestNow &&
         !deferHomingForBuildingWall &&
+        !closedWallCoastVeto &&
         inCourtyardVehicleNow &&
         !k3EngineOff &&
         !allDrivingOff &&
@@ -6440,9 +6522,9 @@
         MPC.detectIndoorGarageMode(obs, rawBevMpcNow, mpcGridNow, latticeMpcState, dt)
       );
       const payNSprayCloseMpcExempt = Boolean(
-        sinceCloseBaySec <= 25.0 ||
+        (liveDestInH && liveDestDistH <= 0.45) ||
         (activeHudDistMilesOpt !== null && activeHudDistMilesOpt <= 0.025) ||
-        (liveDestInH && liveDestDistH <= 0.45)
+        (sinceCloseBaySec <= 12.0 && (Number(obs.minimapGpsConf) || 0) < 0.50)
       );
 
       // Normal cruise / Unified Lattice MPC (v225) / 3-in-1 Corridor SF / Hybrid GF+SF 2.0 Sharp-GPS Handoff / stuck recovery
@@ -6521,6 +6603,7 @@
             indoorGarage: indoorGarageMpcNow,
             fenceDetourActive: fenceDetourActiveNow,
             fenceDetourSign: fenceDetourActiveNow ? (Number(fenceDetourSt.detourSign) || 1) : 0,
+            wantedActive: Boolean(wantedActiveThisTick || (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0),
             maxCruiseStepLx: 0.14,
             enableRearPeek: canEmitR3RearPeek(c),
           });
@@ -6530,7 +6613,34 @@
             act.r2 = clamp(Number(mpcRes.r2) || 0.0, 0.0, 1.0);
             act.l2 = clamp(Number(mpcRes.l2) || 0.0, 0.0, 1.0);
             act.buttons = Array.isArray(mpcRes.buttons) ? mpcRes.buttons.slice() : [];
-            const cleanMpcName = mpcRawTag.replace(/^(pos|neg):/, "");
+            let cleanMpcName = mpcRawTag.replace(/^(pos|neg):/, "");
+            // FSM v225h (#2325 P0 #1 — Wanted open-road hard override): NEVER freeze under active wanted in
+            // `mpc_clearance_hold` / `mpc_rear_peek` / `mpc_traffic_yield` when any forward arc >= 3.5m is open!
+            if (
+              wantedActiveThisTick &&
+              (cleanMpcName === "mpc_clearance_hold" || cleanMpcName === "mpc_rear_peek" || cleanMpcName === "mpc_traffic_yield") &&
+              rawBevMpcNow && Array.isArray(rawBevMpcNow.fwdArcClearM) && rawBevMpcNow.fwdArcClearM.length >= 7
+            ) {
+              const arcStW = [-1.0, -0.6667, -0.3333, 0.0, 0.3333, 0.6667, 1.0];
+              let wBestI = -1, wBestC = 0;
+              for (let wi = 0; wi < 7; wi++) {
+                const wc = Number(rawBevMpcNow.fwdArcClearM[wi]);
+                if (Number.isFinite(wc) && wc >= 3.5 && wc > wBestC) { wBestC = wc; wBestI = wi; }
+              }
+              if (wBestI >= 0) {
+                const wCmdC = Number.isFinite(Number(rawBevMpcNow.cmdArcClearM)) ? Number(rawBevMpcNow.cmdArcClearM) : 99.0;
+                act.lx = arcStW[wBestI];
+                act.l2 = 0.0;
+                act.buttons = [];
+                if (rawBevMpcNow.cmdArcBlocked === true && wCmdC <= 2.25) {
+                  act.r2 = 0.0;
+                  cleanMpcName = "mpc_open_arc_steer_align";
+                } else {
+                  act.r2 = (wBestC < 5.5 || (rawBevMpcNow.cmdArcBlocked === true && wCmdC < 5.5)) ? 0.35 : 0.50;
+                  cleanMpcName = "mpc_wanted_open_escape";
+                }
+              }
+            }
             activeTag = makeTag(cleanMpcName, toggles, true);
             corridorTookOver = true;
             latticeMpcActivePrevTick = true;
@@ -7418,7 +7528,7 @@
                   trigCmdC >= 4.0
                 )
               );
-              const trigRevBudgetExhausted = Boolean(preTrigBevLive && ((egoRevWindowCumSec + 1e-6) >= 4.35 || (!trigIndoors && (unifiedRevBurstSec + 1e-6) >= 2.45)));
+              const trigRevBudgetExhausted = Boolean(preTrigBevLive && ((egoRevWindowCumSec + 1e-6) >= 4.15 || (!trigIndoors && (unifiedRevBurstSec + 1e-6) >= 2.30)));
               if (trigOffAsphaltVeto || trigRevBudgetExhausted) {
                 const fwdExitSign = trigOpenSign !== 0 ? trigOpenSign : (lastRevSteerUsed >= 0 ? -1 : 1);
                 egoStuckTimer = 0;
@@ -7647,8 +7757,8 @@
               ? Number(bevWpNow.bestArcSteer) : 0.0;
             if (Math.abs(escArcSteer) >= 0.25 && (escArcSteer * (Number(act.lx) || 0.0)) <= 0.0) {
               act.lx = Number(clamp(escArcSteer * 0.78, -0.80, 0.80).toFixed(4));
-              // FSM v222 (#2150/#2151): Hold Band A hard r2 === 0.0 coast below 2.25m while steering cleanly onto open escape arc!
-              act.r2 = bevCmdClearMVal < 2.25 ? 0.0 : Number(Math.min(Number(act.r2), 0.24).toFixed(4));
+              // FSM v222..v225h (#2150/#2325): Hold Band A hard r2 === 0.0 coast at <= 2.25m while steering cleanly onto open escape arc!
+              act.r2 = bevCmdClearMVal <= 2.25 ? 0.0 : Number(Math.min(Number(act.r2), 0.24).toFixed(4));
               act.l2 = 0.0;
               activeTag = makeTag("bev_arc_escape_steer", toggles, true);
               emergencyShieldActive = true;
@@ -10120,10 +10230,11 @@
           Number.isFinite(Number(rawBevPreCbf.cmdArcClearM)) &&
           Number(rawBevPreCbf.cmdArcClearM) >= 1.25
         );
-        // FSM v225f (#2304 P1 #3 — E290 c08 `cruise_floor`/`corridor_sf_drive` & c01 sky-stare `in_water` DRV blk225 cure):
-        // NEVER blanket-exempt `pos:cruise_floor`, `pos:corridor_sf_drive`, or `neural_passthrough` from BEV CBF via
-        // `payNSprayBayExemptCbf` (actual bay homing tags `courtyard_bay`, `close_bay`, `final_garage_homing` are explicitly
-        // listed below!), and NEVER exempt dry-land sky-stare `s1 === "in_water"` (`waterFrac < 0.02 && landConf >= 0.35`)!
+        // FSM v225f..v225h (#2304/#2325 P0 #3 Hole B — E292 c03 warehouse dock `alignedIntoPayNSprayBayCbf` cure):
+        // NEVER blanket-exempt `pos:cruise_floor`, `pos:corridor_sf_drive`, or `neural_passthrough` when `destInMinimap`
+        // is FALSE (`sinceCloseBaySec <= 25s` coasting behind a warehouse wall with `arcs=[1.5×7]`!), and require open
+        // bay approach (`bestFwdClearM >= 4.0m && roadFrac >= 0.18` when coasting, OR live `destInMinimap === true` with
+        // `bestFwdClearM >= 2.0m && roadFrac >= 0.18` and non-walled arcs!).
         const dryLandWaterCbfVeto = Boolean(
           obs.s1 === "in_water" &&
           obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)) &&
@@ -10132,21 +10243,46 @@
           Number(obs.minimapGeo.landConf) >= 0.35 &&
           ((Number(obs.minimapGeo.waterAhead) || 0) + (Number(obs.minimapGeo.waterLeft) || 0) + (Number(obs.minimapGeo.waterRight) || 0)) < 0.08
         );
+        const liveDestRouteCbf = Boolean(
+          obs.route && typeof obs.route === "object" &&
+          obs.route.destInMinimap === true &&
+          !personalCarSpoofingDestNow &&
+          Number.isFinite(Number(obs.route.destDistNorm)) &&
+          Number(obs.route.destDistNorm) <= 0.45
+        );
+        const hasRoadFracCbf = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+        const roadFracOpenBayCbf = !hasRoadFracCbf || Number(obs.roadFrac) >= 0.18;
+        const bfcBayCbf = (rawBevPreCbf && Number.isFinite(Number(rawBevPreCbf.bestFwdClearM))) ? Number(rawBevPreCbf.bestFwdClearM) : 99.0;
+        const all7WalledCbf = Boolean(
+          rawBevPreCbf && Array.isArray(rawBevPreCbf.fwdArcClearM) && rawBevPreCbf.fwdArcClearM.length >= 7 &&
+          Math.max(...rawBevPreCbf.fwdArcClearM.map(v => Number.isFinite(Number(v)) ? Number(v) : 99.0)) <= 1.5
+        );
         const destBearCbf = (
           obs.route && typeof obs.route === "object" &&
           obs.route.destBearing !== undefined && obs.route.destBearing !== null &&
           Number.isFinite(Number(obs.route.destBearing))
         ) ? Math.abs(Number(obs.route.destBearing)) : 0.0;
         const alignedIntoPayNSprayBayCbf = Boolean(
-          payNSprayBayExemptCbf &&
+          liveDestRouteCbf &&
           destBearCbf <= 0.45 &&
+          roadFracOpenBayCbf &&
+          !all7WalledCbf &&
+          bfcBayCbf >= 2.0 &&
           (!rawBevPreCbf || !Number.isFinite(Number(rawBevPreCbf.cmdArcClearM)) || Number(rawBevPreCbf.cmdArcClearM) >= 0.75)
+        );
+        const cmdClearBayCbf = (rawBevPreCbf && Number.isFinite(Number(rawBevPreCbf.cmdArcClearM))) ? Number(rawBevPreCbf.cmdArcClearM) : 99.0;
+        const bayHomingCoastOpenOk = Boolean(
+          liveDestRouteCbf
+            ? (!all7WalledCbf && bfcBayCbf >= 2.0 && roadFracOpenBayCbf)
+            : (bfcBayCbf >= 4.0 && cmdClearBayCbf > 2.25 && roadFracOpenBayCbf)
         );
         const isActualBayHomingTagCbf = Boolean(
           alignedIntoPayNSprayBayCbf ||
-          tagPreCbf.indexOf("courtyard_bay") >= 0 ||
-          tagPreCbf.indexOf("close_bay") >= 0 ||
-          tagPreCbf.indexOf("final_garage_homing") >= 0
+          (bayHomingCoastOpenOk && (
+            tagPreCbf.indexOf("courtyard_bay") >= 0 ||
+            tagPreCbf.indexOf("close_bay") >= 0 ||
+            tagPreCbf.indexOf("final_garage_homing") >= 0
+          ))
         );
         const isExemptTagCbf = Boolean(
           k3EngineOff ||
@@ -10220,9 +10356,9 @@
             emergencyShieldActive = true;
           }
         }
-        // FSM v225d..v225g (#2290/#2315 P1 #2 `c06`/`c07`/`c08`/`c09` residual blk225/blk55 cure):
-        // NEVER allow `r2 > 0` at `cmdArcBlocked && cC <= 2.40` OR `r2 >= 0.45` at `cmdArcBlocked && cC < 5.5`
-        // (or when `fwdArcClearM[actArcIdx] < 5.5` on non-homing forward driving!).
+        // FSM v225d..v225h (#2290/#2315/#2325 P0 #3 Hole A — Unconditional `<= 2.25m` r2=0 & `< 5.5m` r2<=0.35 CBF clamp):
+        // NEVER gate `<= 2.25m` or `< 5.5m` clamp solely on `cmdArcBlocked === true` or `r2 >= 0.45`!
+        // Unconditionally enforce `min(cCPre, outArcClearM, centerArcClearM) <= 2.25 -> r2 = 0` AND `< 5.5 -> r2 <= 0.35`!
         if (!isExemptTagCbf && rawBevPreCbf) {
           const stCPre = Number(rawBevPreCbf.staticCells) || 0;
           const dyCPre = Number(rawBevPreCbf.dynCells) || 0;
@@ -10231,25 +10367,26 @@
           const cCPre = Number.isFinite(Number(rawBevPreCbf.cmdArcClearM)) ? Number(rawBevPreCbf.cmdArcClearM) : 99.0;
           const bfcPre = Number.isFinite(Number(rawBevPreCbf.bestFwdClearM)) ? Number(rawBevPreCbf.bestFwdClearM) : 99.0;
           const zeroGridPre = Boolean(cCPre <= 0.01 && bfcPre <= 0.01 && stCPre < 4 && dyCPre < 2 && faCPre < 4 && fsCPre < 0.20 && rawBevPreCbf.l5ContactLocked !== true && rawBevPreCbf.wallPinZeroMotion !== true);
-          if (!zeroGridPre && rawBevPreCbf.cmdArcBlocked === true) {
-            if (cCPre <= 2.40) {
+          const hasExplicitCmdArcBlk = rawBevPreCbf.cmdArcBlocked === true || rawBevPreCbf.cmdArcBlocked === false;
+          const bevCorroboratedHazard = Boolean(
+            rawBevPreCbf.cmdArcBlocked === true ||
+            (hasExplicitCmdArcBlk && (stCPre >= 60 || dyCPre >= 40 || fsCPre >= 0.30 || rawBevPreCbf.l5ContactLocked === true || rawBevPreCbf.wallPinZeroMotion === true))
+          );
+          if (!zeroGridPre && bevCorroboratedHazard) {
+            const hasFwd7Cbf = Array.isArray(rawBevPreCbf.fwdArcClearM) && rawBevPreCbf.fwdArcClearM.length >= 7;
+            const actLxIdxCbf = clamp(Math.round(((Number(act.lx) || 0.0) + 1.0) * 3.0), 0, 6);
+            const arcClrCbf = hasFwd7Cbf && Number.isFinite(Number(rawBevPreCbf.fwdArcClearM[actLxIdxCbf])) ? Number(rawBevPreCbf.fwdArcClearM[actLxIdxCbf]) : 99.0;
+            const ctrClrCbf = hasFwd7Cbf && Number.isFinite(Number(rawBevPreCbf.fwdArcClearM[3])) ? Number(rawBevPreCbf.fwdArcClearM[3]) : 99.0;
+            const minEffClrCbf = Math.min(cCPre, arcClrCbf, Math.abs(Number(act.lx) || 0.0) <= 0.22 ? ctrClrCbf : 99.0);
+            if (minEffClrCbf <= 2.25 || (rawBevPreCbf.cmdArcBlocked === true && cCPre <= 2.40)) {
               cbfHardR2Cap = 0.0;
               if (Number(act.r2) > 0.0) {
                 act.r2 = 0.0;
-                if (!activeTag || activeTag.indexOf("mpc_") >= 0 || activeTag.indexOf("ego_unstuck_pullout") >= 0 || activeTag.indexOf("gps_uturn_turn") >= 0) {
+                if (!activeTag || activeTag.indexOf("mpc_") >= 0 || activeTag.indexOf("ego_unstuck_pullout") >= 0 || activeTag.indexOf("gps_uturn_turn") >= 0 || activeTag.indexOf("corridor_sf_drive") >= 0 || activeTag.indexOf("cruise_floor") >= 0 || activeTag.indexOf("final_garage_homing") >= 0) {
                   activeTag = makeTag("bev_cbf_r2_cut", toggles, true);
                 }
               }
-            } else if (cCPre < 5.5 && Number(act.r2) >= 0.45) {
-              cbfHardR2Cap = Math.min(cbfHardR2Cap, 0.35);
-              act.r2 = Math.min(Number(act.r2), cbfHardR2Cap);
-            }
-          } else if (!zeroGridPre && Array.isArray(rawBevPreCbf.fwdArcClearM) && rawBevPreCbf.fwdArcClearM.length >= 7 && Number(act.r2) >= 0.45) {
-            const actLxIdxCbf = clamp(Math.round(((Number(act.lx) || 0.0) + 1.0) * 3.0), 0, 6);
-            const arcClrCbf = Number(rawBevPreCbf.fwdArcClearM[actLxIdxCbf]);
-            const ctrClrCbf = Number(rawBevPreCbf.fwdArcClearM[3]);
-            const minArcCbf = Math.min(Number.isFinite(arcClrCbf) ? arcClrCbf : 99.0, Math.abs(Number(act.lx) || 0.0) <= 0.22 && Number.isFinite(ctrClrCbf) ? ctrClrCbf : 99.0);
-            if (minArcCbf < 5.5) {
+            } else if ((minEffClrCbf < 5.5 || (rawBevPreCbf.cmdArcBlocked === true && cCPre < 5.5)) && Number(act.r2) > 0.35) {
               cbfHardR2Cap = Math.min(cbfHardR2Cap, 0.35);
               act.r2 = Math.min(Number(act.r2), cbfHardR2Cap);
             }
@@ -10450,7 +10587,7 @@
           if (Number(act.r2) > 0.05) {
             fenceDetourSt.detourLeftSec = Math.max(0, fenceDetourSt.detourLeftSec - dt);
           }
-          if (fenceDetourSt.detourLeftSec <= 0 || detourAgeSec >= 25.0) {
+          if (fenceDetourSt.detourLeftSec <= 0 || detourAgeSec >= 35.0) {
             fenceDetourSt.detourLeftSec = 0;
             fenceDetourSt.lastDetourEndClockSec = fenceDetourSt.clockSec;
           }
@@ -10473,7 +10610,7 @@
             chosenSign = navDet >= 0 ? -1 : 1;
           }
           fenceDetourSt.detourSign = chosenSign;
-          fenceDetourSt.detourLeftSec = 6.0;
+          fenceDetourSt.detourLeftSec = 10.0;
           fenceDetourSt.detourArmedClockSec = fenceDetourSt.clockSec;
           fenceDetourSt.revBursts.length = 0;
           fenceDetourSt.cleanStreetSec = 0;

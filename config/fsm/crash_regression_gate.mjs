@@ -2465,6 +2465,441 @@ function runFixture26Blk55Blk225AndStrictRev15s() {
 }
 
 // ============================================================================
+// Gate 27 (FSM v225h): Real E292 c09 Open-Street `mpc_clearance_hold` Escape
+// (`0` hold frames when fwdArc>=4.0m) + Wanted `1★` Open-Arc Breakout (<=1.8s)!
+// ============================================================================
+function runFixture27OpenArcEscapeAndWantedBreakout() {
+  const rows = loadFixtureRows("27_e292_c09_open_arc_clearance_hold_police_escape.jsonl.gz");
+  const stats = {
+    frames: 0,
+    openArcHoldTicks: 0,
+    openArcDriveTicks: 0,
+    wantedFreezeTicks: 0,
+    wantedEscapeDriveTicks: 0,
+    wantedBoxBreakSec: null,
+    blk225: 0,
+    blk55: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 27A: Replay full E292 c09 t=20.0..39.5s -> 0 open-arc `mpc_clearance_hold` when fwdArc>=4.0m & active drive!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 30.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: false,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      if ((r.s1State || "in_vehicle") !== "in_vehicle") continue;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma ?? 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      stats.frames++;
+      const maxArc = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7)
+        ? Math.max(...bev.fwdArcClearM.map((v) => Number.isFinite(Number(v)) ? Number(v) : 0))
+        : 0;
+      if (maxArc >= 4.0) {
+        if (tg.indexOf("mpc_clearance_hold") >= 0) stats.openArcHoldTicks++;
+        if (r2 >= 0.15) stats.openArcDriveTicks++;
+      }
+      if (bev && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        const stC = Number(bev.staticCells || 0);
+        const dyC = Number(bev.dynCells || 0);
+        const fsC = Number(bev.frontStaticMax || 0);
+        const hasHaz = bev.cmdArcBlocked === true || stC >= 60 || dyC >= 40 || fsC >= 0.30;
+        if (hasHaz && cC <= 2.25 && r2 > 0.01) stats.blk225++;
+        if (hasHaz && cC < 5.5 && r2 > 0.355) stats.blk55++;
+      }
+    }
+  }
+
+  // Part 27B: Replay c09 t=25.5..28.5s (`fwd=[2.5,3,4,7.5,7.5,7.5,6.25]`) under active 1★ wanted -> 0 freeze & drive!
+  {
+    const subW = rows.filter((r) => Number(r.tSec) >= 25.5 && Number(r.tSec) <= 28.5);
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 10.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: false,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null;
+    for (let i = 0; i < subW.length; i++) {
+      const r = subW[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: "in_vehicle",
+        engineRunning: true,
+        isWanted: true,
+        wantedLevel: 1,
+        motion: Number(r.motionEma ?? 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      const maxArc = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7)
+        ? Math.max(...bev.fwdArcClearM.map((v) => Number.isFinite(Number(v)) ? Number(v) : 0))
+        : 0;
+      if (maxArc >= 3.5) {
+        if (tg.indexOf("mpc_clearance_hold") >= 0 || tg.indexOf("mpc_rear_peek") >= 0 || tg.indexOf("mpc_traffic_yield") >= 0) {
+          stats.wantedFreezeTicks++;
+        }
+        if (r2 >= 0.30) stats.wantedEscapeDriveTicks++;
+      }
+    }
+  }
+
+  // Part 27C: Verify `policeBoxedInSec` breakout under 1★ wanted near bay (`0.05 mi`) with open road >= 3.5m <= 1.8s!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 10.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnWanted: true,
+      payNSprayMarked: true,
+    });
+    let el = 0;
+    for (let i = 0; i < 60; i++) {
+      const obs = {
+        dt: 0.05,
+        s1: "in_vehicle",
+        engineRunning: true,
+        isWanted: true,
+        wantedLevel: 1,
+        egoSpeed: 0.01,
+        minimapDiff: 0.2,
+        minimapGpsConf: 1.0,
+        motion: 0.2,
+        v3LiveOCRSample: ["0.05 英里"],
+        route: { active: true, destInMinimap: true, destDistNorm: 0.40, destBearing: 0.0 },
+        bev: {
+          bev3dVoxelActive: true,
+          bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: false,
+          cmdArcClearM: 6.25,
+          bestFwdClearM: 7.5,
+          fwdArcClearM: [2.5, 3.0, 4.0, 7.5, 7.5, 7.5, 6.25],
+          revArcClearM: [4.0, 4.0, 4.0],
+          bestRevClearM: 4.0,
+        },
+      };
+      ctx.obs = obs;
+      const st = gen.next();
+      el += 0.05;
+      if (st.done) break;
+      const actW = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (String(actW.tag || "").indexOf("evade_police") >= 0) {
+        stats.wantedBoxBreakSec = Number(el.toFixed(2));
+        break;
+      }
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Gate 28 (FSM v225h): Real E292 c01 1-Frame `0.02s` `s1=in_vehicle` Flicker
+// Beside Red SUV -> Zero 27.7s On-Foot Phantom Driving!
+// ============================================================================
+function runFixture28OneFrameInVehPhantomDriving() {
+  const rows = loadFixtureRows("28_e292_c01_one_frame_inveh_phantom_driving.jsonl.gz");
+  const stats = {
+    optFrames: 0,
+    optExited: false,
+    optExitSec: null,
+    optExitReason: "",
+    optPhantomRevTicks: 0,
+    walkawayTicks: 0,
+    walkawayPhantomDriveTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 28A: Replay E292 c01 from exact 1-frame `s1=in_vehicle` flicker (`t=12.969..41.2s`) into `opt_a_toggle_shield`
+  // -> MUST NOT latch `everSawLiveS1InVehAmbient` on 1-frame 0.02s blip -> clean exit <= 3.5s, 0 phantom rev!
+  {
+    const sub = rows.filter((r) => Number(r.tSec) >= 12.965);
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 20.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: false,
+      exitOnStateChange: true,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null, elapsed = 0;
+    for (let i = 0; i < sub.length; i++) {
+      const r = sub[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.025;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "on_foot",
+        engineRunning: Boolean((r.audio && Number(r.audio.engineRpm) >= 0.20)),
+        motion: Number(r.motionEma ?? 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        stats.optExited = true;
+        stats.optExitSec = Number(elapsed.toFixed(2));
+        stats.optExitReason = String((st.value && st.value.reason) || "");
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      stats.optFrames++;
+      elapsed += dt;
+      if (obs.s1 === "on_foot" && /ego_stuck_rev|bumper_unstuck/.test(tg)) {
+        stats.optPhantomRevTicks++;
+      }
+    }
+  }
+
+  // Part 28B: Full `steal_and_sell_car` walkaway replay across `c01 t=10.50..15.80s` (with `ownRedSuvVetoed` ->
+  // `own_car_or_nonsedan_walkaway` -> 0.13s + 1-frame `s1=in_vehicle` flickers & `gps=0.5188` spike) ->
+  // MUST finish walkaway cleanly & emit 0 phantom driving ticks!
+  {
+    const subM = rows.filter((r) => Number(r.tSec) >= 10.50 && Number(r.tSec) <= 15.80);
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("steal_and_sell_car")(ctx, {
+      continuous: true,
+      assumeAtDoor: true,
+      skipWake: false,
+      autoMarkPayNSpray: false,
+    });
+    let lastT = null;
+    for (let i = 0; i < subM.length; i++) {
+      const r = subM[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.025;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "on_foot",
+        engineRunning: Boolean((r.audio && Number(r.audio.engineRpm) >= 0.20)),
+        motion: Number(r.motionEma ?? 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      if (tg.indexOf("own_car_or_nonsedan_walkaway") >= 0) stats.walkawayTicks++;
+      if (t >= 11.10 && /mpc_|bev_cbf_|ego_stuck_rev|corridor_sf_drive|cruise_floor/.test(tg)) {
+        stats.walkawayPhantomDriveTicks++;
+      }
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Gate 29 (FSM v225h): Real E292 c03/c02/c05 Complete CBF Closure (`blk225==0`,
+// `blk55==0` >0.35), Zero Warehouse Dock Coasting Homing, & `rev15s<=4.50s` / `burst<=2.50s`!
+// ============================================================================
+function runFixture29CbfHolesDockHomingAndRev15s() {
+  const rows = loadFixtureRows("29_e292_c03_c05_cbf_holes_dock_homing_rev15s.jsonl.gz");
+  const c03Rows = rows.filter((r) => r.src === "c03_dock");
+  const c02Rows = rows.filter((r) => r.src === "c02_blk55");
+  const c05Rows = rows.filter((r) => r.src === "c05_rev15s");
+  const stats = {
+    c03Frames: 0,
+    c03Blk225: 0,
+    c03Blk55: 0,
+    c03DockWallHomingGas: 0,
+    c02Frames: 0,
+    c02Blk55: 0,
+    c02Blk225: 0,
+    c05Frames: 0,
+    c05RevBurstMaxSec: 0,
+    c05Rev15sMaxSec: 0,
+    c05OpenArcHoldTicks: 0,
+    c05Blk225: 0,
+    c05Blk55: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function checkStrictBev(bev, act, outCounts, isDockWallCheck, obs) {
+    const r2 = Number(act.r2 || 0);
+    const tg = String(act.tag || "");
+    if (!bev || isTrueEmptyZeroGrid(bev)) return;
+    const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+    const bfc = Number.isFinite(Number(bev.bestFwdClearM)) ? Number(bev.bestFwdClearM) : 99.0;
+    const stC = Number(bev.staticCells || 0);
+    const dyC = Number(bev.dynCells || 0);
+    const fsC = Number(bev.frontStaticMax || 0);
+    const hasHaz = bev.cmdArcBlocked === true || stC >= 60 || dyC >= 40 || fsC >= 0.30;
+    if (hasHaz && cC <= 2.25 && r2 > 0.01) outCounts.blk225++;
+    if (hasHaz && cC < 5.5 && r2 > 0.355) outCounts.blk55++;
+    if (isDockWallCheck && obs && (!obs.route || obs.route.destInMinimap !== true) && bfc <= 2.0 && tg.indexOf("final_garage_homing") >= 0 && r2 > 0.01) {
+      outCounts.dockWall++;
+    }
+  }
+
+  // Part 29A: `c03_dock` (`t=49.0..68.5s`, spurious `dest=0.118` at `49.65s` -> EXPRESS warehouse wall!)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 30.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: false,
+      exitOnFootFrames: 150,
+    });
+    const cnt = { blk225: 0, blk55: 0, dockWall: 0 };
+    let lastT = null;
+    for (let i = 0; i < c03Rows.length; i++) {
+      const r = c03Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State || "in_vehicle", engineRunning: true, motion: Number(r.motionEma ?? 0), bev });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c03Frames++;
+      checkStrictBev(bev, act, cnt, true, obs);
+    }
+    stats.c03Blk225 = cnt.blk225;
+    stats.c03Blk55 = cnt.blk55;
+    stats.c03DockWallHomingGas = cnt.dockWall;
+  }
+
+  // Part 29B: `c02_blk55` (`t=65.5..69.5s`, `cC=3.25m` where v225g emitted `r2=0.36`!)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 10.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: false,
+      exitOnFootFrames: 150,
+    });
+    const cnt = { blk225: 0, blk55: 0, dockWall: 0 };
+    let lastT = null;
+    for (let i = 0; i < c02Rows.length; i++) {
+      const r = c02Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State || "in_vehicle", engineRunning: true, motion: Number(r.motionEma ?? 0), bev });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c02Frames++;
+      checkStrictBev(bev, act, cnt, false, obs);
+    }
+    stats.c02Blk225 = cnt.blk225;
+    stats.c02Blk55 = cnt.blk55;
+  }
+
+  // Part 29C: `c05_rev15s` (`t=0.0..20.0s`, outdoor dock `revBurst<=2.50s`, `rev15s<=4.50s`, `0` open-arc hold!)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 30.0,
+      forceCorridorSF: false,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: false,
+      exitOnFootFrames: 150,
+    });
+    const cnt = { blk225: 0, blk55: 0, dockWall: 0 };
+    const revWin = [];
+    let lastT = null, elapsed = 0, curBurst = 0;
+    for (let i = 0; i < c05Rows.length; i++) {
+      const r = c05Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State || "in_vehicle", engineRunning: true, motion: Number(r.motionEma ?? 0), bev });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const l2 = Number(act.l2 || 0);
+      stats.c05Frames++;
+      elapsed += dt;
+      if (l2 > 0.05 && /reverse|rev_escape|stuck_rev|bumper_unstuck/.test(tg)) {
+        curBurst += dt;
+        revWin.push({ t: elapsed, dt });
+        if (curBurst > stats.c05RevBurstMaxSec) stats.c05RevBurstMaxSec = curBurst;
+      } else {
+        curBurst = 0;
+      }
+      while (revWin.length > 0 && revWin[0].t < elapsed - 15.0) revWin.shift();
+      let ws = 0;
+      for (let wi = 0; wi < revWin.length; wi++) ws += revWin[wi].dt;
+      if (ws > stats.c05Rev15sMaxSec) stats.c05Rev15sMaxSec = ws;
+      const maxArc = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7)
+        ? Math.max(...bev.fwdArcClearM.map((v) => Number.isFinite(Number(v)) ? Number(v) : 0))
+        : 0;
+      if (maxArc >= 4.0 && tg.indexOf("mpc_clearance_hold") >= 0) {
+        stats.c05OpenArcHoldTicks++;
+      }
+      checkStrictBev(bev, act, cnt, false, obs);
+    }
+    stats.c05Blk225 = cnt.blk225;
+    stats.c05Blk55 = cnt.blk55;
+  }
+  stats.c05RevBurstMaxSec = Number(stats.c05RevBurstMaxSec.toFixed(2));
+  stats.c05Rev15sMaxSec = Number(stats.c05Rev15sMaxSec.toFixed(2));
+  return stats;
+}
+
+// ============================================================================
 // Execute All 26 Permanent Real-PS5 Crash, Garage, Smooth-MPC & E287-E291 Gates
 // ============================================================================
 const t0 = Date.now();
@@ -2927,6 +3362,62 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 27: FSM v225h Real E292 c09 Open-Arc `mpc_clearance_hold` Escape + Wanted `1★` Breakout (<= 1.8s)
+{
+  const m = runFixture27OpenArcEscapeAndWantedBreakout();
+  evaluateGate("27", "E292 c09 open-arc escape + 1★ wanted breakout", m, [
+    ["frames >= 500", m.frames >= 500, `got ${m.frames}`],
+    ["openArcHoldTicks == 0", m.openArcHoldTicks === 0, `got ${m.openArcHoldTicks}`],
+    ["openArcDriveTicks >= 120", m.openArcDriveTicks >= 120, `got ${m.openArcDriveTicks}`],
+    ["wantedFreezeTicks == 0", m.wantedFreezeTicks === 0, `got ${m.wantedFreezeTicks}`],
+    ["wantedEscapeDriveTicks >= 40", m.wantedEscapeDriveTicks >= 40, `got ${m.wantedEscapeDriveTicks}`],
+    ["wantedBoxBreakSec <= 1.8", m.wantedBoxBreakSec !== null && m.wantedBoxBreakSec <= 1.8, `got ${m.wantedBoxBreakSec}s`],
+    ["blk225 == 0", m.blk225 === 0, `got ${m.blk225}`],
+    ["blk55 == 0", m.blk55 === 0, `got ${m.blk55}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 28: FSM v225h Real E292 c01 1-Frame `0.02s` `s1=in_vehicle` Flicker -> Zero 27.7s On-Foot Phantom Driving
+{
+  const m = runFixture28OneFrameInVehPhantomDriving();
+  evaluateGate("28", "E292 c01 1-frame in_veh flicker (0 phantom drive)", m, [
+    ["optExited == true", m.optExited === true, `got ${m.optExited}`],
+    ["optExitSec <= 3.5", m.optExitSec !== null && m.optExitSec <= 3.5, `got ${m.optExitSec}s`],
+    ["optPhantomRevTicks == 0", m.optPhantomRevTicks === 0, `got ${m.optPhantomRevTicks}`],
+    ["walkawayTicks >= 40", m.walkawayTicks >= 40, `got ${m.walkawayTicks}`],
+    ["walkawayPhantomDriveTicks == 0", m.walkawayPhantomDriveTicks === 0, `got ${m.walkawayPhantomDriveTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 29: FSM v225h Real E292 c03/c02/c05 Complete CBF Closure + Zero Dock Coasting Homing + `rev15s<=4.50s` / `burst<=2.50s`
+{
+  const m = runFixture29CbfHolesDockHomingAndRev15s();
+  evaluateGate("29", "E292 c03/c02/c05 0 blk225/55 + dock + rev15s<=4.5", m, [
+    ["c03Frames >= 400", m.c03Frames >= 400, `got ${m.c03Frames}`],
+    ["c03Blk225 == 0", m.c03Blk225 === 0, `got ${m.c03Blk225}`],
+    ["c03Blk55 == 0", m.c03Blk55 === 0, `got ${m.c03Blk55}`],
+    ["c03DockWallHomingGas == 0", m.c03DockWallHomingGas === 0, `got ${m.c03DockWallHomingGas}`],
+    ["c02Frames >= 80", m.c02Frames >= 80, `got ${m.c02Frames}`],
+    ["c02Blk55 == 0", m.c02Blk55 === 0, `got ${m.c02Blk55}`],
+    ["c02Blk225 == 0", m.c02Blk225 === 0, `got ${m.c02Blk225}`],
+    ["c05Frames >= 500", m.c05Frames >= 500, `got ${m.c05Frames}`],
+    ["c05RevBurstMaxSec <= 2.50", m.c05RevBurstMaxSec <= 2.50, `got ${m.c05RevBurstMaxSec}s`],
+    ["c05Rev15sMaxSec <= 4.50", m.c05Rev15sMaxSec <= 4.50, `got ${m.c05Rev15sMaxSec}s`],
+    ["c05OpenArcHoldTicks == 0", m.c05OpenArcHoldTicks === 0, `got ${m.c05OpenArcHoldTicks}`],
+    ["c05Blk225 == 0", m.c05Blk225 === 0, `got ${m.c05Blk225}`],
+    ["c05Blk55 == 0", m.c05Blk55 === 0, `got ${m.c05Blk55}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -2984,6 +3475,12 @@ for (const r of results) {
     detail = `fence[f=${m.fenceFrames},detour=${m.fenceDetourTicks},15s=${m.fenceMax15sRevSec}s] shade[f=${m.shadeFrames},exit=${m.shadeExited},mpc=${m.shadeMpcTicks}] blk=${m.blk225}/${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "26") {
     detail = `blk55[f=${m.blk55Frames},maxR2@4m=${m.c07MaxR2At4m},leaks=${m.blk55Leaks}] blk225=${m.blk225Leaks} rev[f=${m.revFrames},15s=${m.rev15sMaxSec}s] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "27") {
+    detail = `f=${m.frames} openHold=${m.openArcHoldTicks} openDrv=${m.openArcDriveTicks} want[frz=${m.wantedFreezeTicks},esc=${m.wantedEscapeDriveTicks},box=${m.wantedBoxBreakSec}s] blk=${m.blk225}/${m.blk55} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "28") {
+    detail = `opt[exit=${m.optExited}@${m.optExitSec}s(${m.optExitReason}),rev=${m.optPhantomRevTicks}] walk=${m.walkawayTicks}(phantom=${m.walkawayPhantomDriveTicks}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "29") {
+    detail = `c03[f=${m.c03Frames},blk=${m.c03Blk225}/${m.c03Blk55},dock=${m.c03DockWallHomingGas}] c02[f=${m.c02Frames},blk=${m.c02Blk225}/${m.c02Blk55}] c05[f=${m.c05Frames},burst=${m.c05RevBurstMaxSec}s,15s=${m.c05Rev15sMaxSec}s,hold=${m.c05OpenArcHoldTicks},blk=${m.c05Blk225}/${m.c05Blk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
