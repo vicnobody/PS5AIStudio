@@ -560,7 +560,7 @@ final class Spawn360ReplayHarness: XCTestCase {
             outPrefix: prefix,
             emitStride: strideVal
         )
-        XCTAssertEqual(summary["bevSubVersion"] as? String, "3.6b-persistent-360")
+        XCTAssertEqual(summary["bevSubVersion"] as? String, "3.7-persistent-64m")
         XCTAssertGreaterThan(summary["framesReplayed"] as? Int ?? 0, 20)
         XCTAssertLessThanOrEqual(summary["wallGpuMsP50"] as? Double ?? 99.0, 2.5)
     }

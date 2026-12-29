@@ -34,6 +34,7 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
     private var lastSemSegVivid: CGImage?
     private var lastBEV25cm: CGImage?
     private var lastBEVGridFrame: V3BEV25cmGridFrame?
+    private var bev3DDrainScheduled: Bool = false
     private var previewTimestamps: [Double] = []
 
     public init() {}
@@ -53,6 +54,15 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
         lock.withLock {
             bev3DSinks.removeAll { $0.sink == nil }
             return !bev3DSinks.isEmpty
+        }
+    }
+
+    /// True whenever ANY native Cockpit 3D Voxel or 2D BEV radar viewport is attached (`0 ms` passive throttle -> 30–60 FPS!).
+    public var hasLivePreviewSubscriber: Bool {
+        lock.withLock {
+            bev3DSinks.removeAll { $0.sink == nil }
+            bev25cmLayers.removeAll { $0.layer == nil }
+            return !bev3DSinks.isEmpty || !bev25cmLayers.isEmpty
         }
     }
 
@@ -77,16 +87,27 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
         }
     }
 
+    /// Zero-pileup coalescing delivery to all attached native 3D Occupancy Voxel sinks (`30–60 FPS` butter-smooth!).
     public func publishBEVGridFrame(_ frame: V3BEV25cmGridFrame) {
-        let targets: [V3BEVGridFrameSink] = lock.withLock {
+        let shouldSchedule: Bool = lock.withLock {
             lastBEVGridFrame = frame
             bev3DSinks.removeAll { $0.sink == nil }
-            return bev3DSinks.compactMap { $0.sink }
+            guard !bev3DSinks.isEmpty else { return false }
+            if bev3DDrainScheduled { return false }
+            bev3DDrainScheduled = true
+            return true
         }
-        guard !targets.isEmpty else { return }
-        DispatchQueue.main.async {
+        guard shouldSchedule else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let (latest, targets): (V3BEV25cmGridFrame?, [V3BEVGridFrameSink]) = self.lock.withLock {
+                self.bev3DDrainScheduled = false
+                self.bev3DSinks.removeAll { $0.sink == nil }
+                return (self.lastBEVGridFrame, self.bev3DSinks.compactMap { $0.sink })
+            }
+            guard let latest else { return }
             for s in targets {
-                s.didReceiveBEVGridFrame(frame)
+                s.didReceiveBEVGridFrame(latest)
             }
         }
     }
@@ -5756,20 +5777,23 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 topdownProb: visionCamPose3[2],
                 isOnFoot: (s1.state == .onFoot || s1.state == .inCombat)
             )
-            if previewRelay.hasBEVSubscriber || previewRelay.hasBEV3DSubscriber {
-                let shouldPub: Bool = lock.withLock {
-                    if nowTs - lastBEVRadarPublishTs >= 0.05 {
-                        lastBEVRadarPublishTs = nowTs
-                        return true
-                    }
-                    return false
+            let has3DSub = previewRelay.hasBEV3DSubscriber
+            let has2DSub = previewRelay.hasBEVSubscriber
+            if has3DSub || has2DSub {
+                let gridFrame = metalBEVSensor.currentGridFrame
+                if has3DSub {
+                    // BEV V3.7 P0: Deliver EVERY 3D Voxel frame immediately (0 ms throttle, coalesced latest-frame on main)!
+                    previewRelay.publishBEVGridFrame(gridFrame)
                 }
-                if shouldPub {
-                    let gridFrame = metalBEVSensor.currentGridFrame
-                    if previewRelay.hasBEV3DSubscriber {
-                        previewRelay.publishBEVGridFrame(gridFrame)
+                if has2DSub {
+                    let shouldPub2D: Bool = lock.withLock {
+                        if nowTs - lastBEVRadarPublishTs >= 0.05 {
+                            lastBEVRadarPublishTs = nowTs
+                            return true
+                        }
+                        return false
                     }
-                    if previewRelay.hasBEVSubscriber,
+                    if shouldPub2D,
                        let img = V3MetalBEVOccupancySensor.renderRadarCGImage(frame: gridFrame, pixelSize: 256) {
                         previewRelay.publishBEV(img)
                     }
@@ -6170,20 +6194,23 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 topdownProb: shadowCamPose3[2],
                 isOnFoot: (s1.state == .onFoot || s1.state == .inCombat)
             )
-            if previewRelay.hasBEVSubscriber || previewRelay.hasBEV3DSubscriber {
-                let shouldPub: Bool = lock.withLock {
-                    if nowTs - lastBEVRadarPublishTs >= 0.05 {
-                        lastBEVRadarPublishTs = nowTs
-                        return true
-                    }
-                    return false
+            let has3DSub = previewRelay.hasBEV3DSubscriber
+            let has2DSub = previewRelay.hasBEVSubscriber
+            if has3DSub || has2DSub {
+                let gridFrame = metalBEVSensor.currentGridFrame
+                if has3DSub {
+                    // BEV V3.7 P0: Deliver EVERY 3D Voxel frame immediately (0 ms throttle, coalesced latest-frame on main)!
+                    previewRelay.publishBEVGridFrame(gridFrame)
                 }
-                if shouldPub {
-                    let gridFrame = metalBEVSensor.currentGridFrame
-                    if previewRelay.hasBEV3DSubscriber {
-                        previewRelay.publishBEVGridFrame(gridFrame)
+                if has2DSub {
+                    let shouldPub2D: Bool = lock.withLock {
+                        if nowTs - lastBEVRadarPublishTs >= 0.05 {
+                            lastBEVRadarPublishTs = nowTs
+                            return true
+                        }
+                        return false
                     }
-                    if previewRelay.hasBEVSubscriber,
+                    if shouldPub2D,
                        let img = V3MetalBEVOccupancySensor.renderRadarCGImage(frame: gridFrame, pixelSize: 256) {
                         previewRelay.publishBEV(img)
                     }

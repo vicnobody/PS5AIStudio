@@ -432,6 +432,7 @@ public final class NativePS5StudioModel: ObservableObject {
         var lastDispatchedSeq: UInt64 = 0
         var passivePreviewOnly: Bool = false
         var recordingActive: Bool = false
+        var humanTakeoverActive: Bool = false
         var lastPassiveDispatchTs: TimeInterval = 0
         var lastWebV3AccessTs: TimeInterval = 0
         var projDir: String = ""
@@ -1730,6 +1731,22 @@ public final class NativePS5StudioModel: ObservableObject {
         }
     }
 
+    /// BEV V3.7 P0 Cockpit 3D Voxel throttle policy:
+    ///   - `0.0s` (full native 30–60 FPS!) whenever a native Cockpit 3D/2D BEV viewport is attached OR human controller takeover is active.
+    ///   - `0.10s` (`10 Hz`) when ONLY Web V3 tab was accessed within the last 4.0s.
+    ///   - `0.50s` (`2 Hz`) ONLY when completely unsubscribed & idle.
+    public nonisolated static func passivePreviewMinIntervalSec(
+        hasNativeBEVSubscriber: Bool,
+        isHumanTakingOver: Bool,
+        nowTs: TimeInterval,
+        lastWebV3AccessTs: TimeInterval
+    ) -> TimeInterval {
+        if hasNativeBEVSubscriber || isHumanTakingOver {
+            return 0.0
+        }
+        return (nowTs - lastWebV3AccessTs < 4.0) ? 0.10 : 0.50
+    }
+
     nonisolated private static func kickV3EventInference(
         gate: V3EventFrameGate,
         wm wmRef: WorldModelV3Pipeline,
@@ -1738,15 +1755,20 @@ public final class NativePS5StudioModel: ObservableObject {
         clipTelemetry clipTelemRef: LiveClipTelemetryCache,
         audioAnalyzer audioRef: V3AudioEventAnalyzer
     ) {
+        let hasNativeBEVSub = wmRef.previewRelay.hasLivePreviewSubscriber
         let shouldStart: Bool = gate.lock.withLock {
             guard gate.autoRunActive, !gate.inFlight, gate.latestPB != nil, gate.latestSeq != gate.lastDispatchedSeq else {
                 return false
             }
             if gate.passivePreviewOnly && !gate.recordingActive {
                 let now = Date().timeIntervalSinceReferenceDate
-                // Throttle idle V3 shadow inference when AI is OFF: 10 Hz if Web V3 tab is active, 2 Hz when idle!
-                let minInterval: TimeInterval = (now - gate.lastWebV3AccessTs < 4.0) ? 0.10 : 0.50
-                if (now - gate.lastPassiveDispatchTs) < minInterval {
+                let minInterval = Self.passivePreviewMinIntervalSec(
+                    hasNativeBEVSubscriber: hasNativeBEVSub,
+                    isHumanTakingOver: gate.humanTakeoverActive,
+                    nowTs: now,
+                    lastWebV3AccessTs: gate.lastWebV3AccessTs
+                )
+                if minInterval > 0.0 && (now - gate.lastPassiveDispatchTs) < minInterval {
                     return false
                 }
             }
@@ -1757,6 +1779,7 @@ public final class NativePS5StudioModel: ObservableObject {
         queueRef.async {
             while true {
                 let keepGoing = autoreleasepool { () -> Bool in
+                    let hasNativeBEVSubLoop = wmRef.previewRelay.hasLivePreviewSubscriber
                     let job: (pb: CVPixelBuffer, seq: UInt64, passive: Bool, projDir: String, explicitQTE: String, mapSearchRunning: Bool, payNSpraySellMenu: Bool, isKeyClonerDoorMenu: Bool, isLockedDoorPrompt: Bool, isHoodOrTrunkPrompt: Bool, isPassengerSeatPrompt: Bool)? = gate.lock.withLock {
                         guard gate.autoRunActive, let pb = gate.latestPB, gate.latestSeq != gate.lastDispatchedSeq else {
                             gate.inFlight = false
@@ -1764,8 +1787,13 @@ public final class NativePS5StudioModel: ObservableObject {
                         }
                         if gate.passivePreviewOnly && !gate.recordingActive {
                             let now = Date().timeIntervalSinceReferenceDate
-                            let minInterval: TimeInterval = (now - gate.lastWebV3AccessTs < 4.0) ? 0.10 : 0.50
-                            if (now - gate.lastPassiveDispatchTs) < minInterval {
+                            let minInterval = Self.passivePreviewMinIntervalSec(
+                                hasNativeBEVSubscriber: hasNativeBEVSubLoop,
+                                isHumanTakingOver: gate.humanTakeoverActive,
+                                nowTs: now,
+                                lastWebV3AccessTs: gate.lastWebV3AccessTs
+                            )
+                            if minInterval > 0.0 && (now - gate.lastPassiveDispatchTs) < minInterval {
                                 gate.inFlight = false
                                 return nil
                             }
@@ -2073,7 +2101,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 lx: lx, ly: ly, rx: rx, ry: ry,
                 r2: r2, l2: l2, buttons: buttons, nowTs: nowTs
             )
-            kickV3PassivePreview(pbNow: pbNow, projDir: projDir)
+            kickV3PassivePreview(pbNow: pbNow, projDir: projDir, humanTakeover: true)
         } else {
             if isHumanTakingOver && (nowTs - lastHumanActiveTime > 0.65) {
                 isHumanTakingOver = false
@@ -2096,7 +2124,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     lx: lx, ly: ly, rx: rx, ry: ry,
                     r2: r2, l2: l2, buttons: buttons, nowTs: nowTs
                 )
-                kickV3PassivePreview(pbNow: pbNow, projDir: projDir)
+                kickV3PassivePreview(pbNow: pbNow, projDir: projDir, humanTakeover: true)
             } else if isAIRunning || isConnected {
                 let inPauseToPlanHandshake = (
                     v3PausePlanPhase == .pausingGame
@@ -2472,6 +2500,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     v3FrameGate.autoRunActive = true
                     v3FrameGate.passivePreviewOnly = passivePreviewOnly
                     v3FrameGate.recordingActive = isRecordingEpisode || isV3RolloutRecording || liveClipRecorder.isRecording
+                    v3FrameGate.humanTakeoverActive = isHumanTakingOver
                     v3FrameGate.projDir = projDir
                     v3FrameGate.explicitQTE = qteSnap
                     v3FrameGate.mapSearchRunning = mapSearchNow
@@ -2876,10 +2905,11 @@ public final class NativePS5StudioModel: ObservableObject {
         )
     }
 
-    private func kickV3PassivePreview(pbNow: CVPixelBuffer?, projDir: String) {
+    private func kickV3PassivePreview(pbNow: CVPixelBuffer?, projDir: String, humanTakeover: Bool = false) {
         let needsReattach: Bool = v3FrameGate.lock.withLock {
             v3FrameGate.autoRunActive = true
             v3FrameGate.passivePreviewOnly = true
+            v3FrameGate.humanTakeoverActive = humanTakeover
             v3FrameGate.projDir = projDir
             if let pb = pbNow {
                 if v3FrameGate.latestPB == nil || (v3FrameGate.latestPB! !== pb) {

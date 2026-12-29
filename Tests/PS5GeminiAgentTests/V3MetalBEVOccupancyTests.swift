@@ -424,7 +424,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                     && (typeof b.bestRevDir === "number")
                     && (typeof b.bevGpuMs === "number")
                     && (b.bevVersion === 3)
-                    && (b.bevSubVersion === "3.6b-persistent-360")
+                    && (b.bevSubVersion === "3.7-persistent-64m")
                     && (b.bevRangeM === 32)
                     && (b.bevHalfWidthM === 12)
                     && (typeof b.parallaxCells === "number")
@@ -928,7 +928,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             )
         }
         XCTAssertTrue(snapBridge.bev3dVoxelActive, "BEV V3.5 must report bev3dVoxelActive=true")
-        XCTAssertEqual(snapBridge.bevSubVersion, "3.6b-persistent-360")
+        XCTAssertEqual(snapBridge.bevSubVersion, "3.7-persistent-64m")
         XCTAssertGreaterThan(snapBridge.overheadCells, 10, "Overhead bridge deck (`bins 6..7 >= 2.10m`) MUST populate overheadCells > 10 (got \(snapBridge.overheadCells))")
         XCTAssertEqual(snapBridge.frontStaticMax, 0.0, accuracy: 0.05, "Overhead bridge deck (`>= 2.10m`) must NEVER trigger front static red wall!")
         XCTAssertGreaterThanOrEqual(snapBridge.bestFwdClearM, 5.25, "Open road beneath overhead bridge deck MUST keep full 5.5m DWA clearance!")
@@ -1073,7 +1073,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 r2Norm: 0.85, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
             )
         }
-        XCTAssertEqual(snapFast.bevSubVersion, "3.6b-persistent-360")
+        XCTAssertEqual(snapFast.bevSubVersion, "3.7-persistent-64m")
         XCTAssertGreaterThanOrEqual(snapFast.dwaHorizonM, 24.0, "High-speed V3.6 DWA horizon must adapt up to ~24.8m (got \(snapFast.dwaHorizonM))")
         XCTAssertGreaterThanOrEqual(snapFast.bestFwdClearM, 24.0, "Open 32m highway must report bestFwdClearM >= 24.0m (got \(snapFast.bestFwdClearM))")
         XCTAssertEqual(snapFast.farCells, 0, "Open highway far zone must have 0 false farCells")
@@ -1573,7 +1573,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             bevVersion: 3, minTtcSec: 2.4, tracks: [showcaseTrack], pitchDeg: 0.8,
             minimapPriorActive: true, minimapRoadCells: 520, minimapBldgCells: 180,
             predDwaBlockedArcs: 1, modelDepthVersion: "dav2",
-            bevSubVersion: "3.6b-persistent-360", bev3dVoxelActive: true,
+            bevSubVersion: "3.7-persistent-64m", bev3dVoxelActive: true,
             overheadCells: 180, l5ContactLocked: true, l5ContactCells: 6,
             cmdArcIdx: 4, cmdArcClearM: 5.2, cmdArcBlocked: true,
             corroboratedAebFlag: false, dwaHorizonM: 25.0, farCells: 96, lowCurbCells: 110,
@@ -1746,7 +1746,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 r2Norm: 0.90, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: Double(i) * 0.033
             )
         }
-        XCTAssertEqual(snap32Open.bevSubVersion, "3.6b-persistent-360")
+        XCTAssertEqual(snap32Open.bevSubVersion, "3.7-persistent-64m")
         XCTAssertEqual(snap32Open.bevRangeM, 32.0, accuracy: 1e-6)
         XCTAssertEqual(snap32Open.bevRearRangeM, 12.0, accuracy: 1e-6)
         XCTAssertEqual(snap32Open.bevHalfWidthM, 12.0, accuracy: 1e-6)
@@ -2201,7 +2201,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
                 r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.10, nowTs: Double(i) * 0.10
             )
         }
-        XCTAssertEqual(snap0.bevSubVersion, "3.6b-persistent-360")
+        XCTAssertEqual(snap0.bevSubVersion, "3.7-persistent-64m")
         XCTAssertEqual(snap0.bevRearRangeM, 12.0, accuracy: 1e-6)
         let cells0 = sensor.currentGridFrame.compactCells112x64
         var fwdWallIndices0: [Int] = []
@@ -2346,7 +2346,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         print(String(format: "[V3.6b 50fps 67%%-Dup Gyro] cumYaw=%.2f° (err=%.2f%%) visYaw=%.3f rad/s",
                      lastSpinSnap.cumulativeYawDeg, spinErrPct, lastSpinSnap.visualYawRadS))
         XCTAssertLessThanOrEqual(spinErrPct, 4.0, "50 FPS 67%-duplicate spin MUST integrate within <= 4% of 360° (got \(lastSpinSnap.cumulativeYawDeg)°)")
-        XCTAssertEqual(lastSpinSnap.bevSubVersion, "3.6b-persistent-360")
+        XCTAssertEqual(lastSpinSnap.bevSubVersion, "3.7-persistent-64m")
 
         // 2) BUG #2: On-Foot Walking Translation Odometry (`ly=-0.65`) + Wall-Pin Stop (`flowMag < 0.0025`):
         sensor.reset()
@@ -2519,5 +2519,276 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         )
         let actPureNeural = pipeline.latestExecutedAction16
         XCTAssertEqual(Double(actPureNeural[0]), 0.9878, accuracy: 1e-3, "Standalone pure-neural mode must still commit its own execAct16")
+    }
+
+    /// BEV V3.7 comprehensive hardware-physics regression:
+    ///   1. `64m × 64m` (`±32m`, `WORLD_N=256`) persistent memory survives a `> 15m` walk excursion AND 120s outside-FOV wait (`tauOutside = 600s`)!
+    ///   2. Permanent zero-decay `walkedFlat` ground lock (`enc == 48`): stamps under ego, permanently vetoes false static/low-curb noise after 300s,
+    ///      while STILL allowing high-confidence moving dynamic cars (`doVal >= 0.50`) to override transiently then snap right back to `enc == 48`!
+    ///   3. Zero-frame-lag Visual Gyro (`cmdBuf0` pre-pass): Frame 1's `+4.5°` yaw rotation registers IMMEDIATELY on Frame 1 itself (`0` frames delay)!
+    ///   4. P0 Cockpit 3D Voxel `30-60 FPS` passive throttle policy (`minInterval == 0.0` when subscribed/humanTakeover vs `0.50` when idle)!
+    func testV37World64mPersistenceWalkedFlatZeroDecayZeroLagGyroAndCockpitFPS() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.worldGridN, 256)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.tauOutsideStaticSec, 600.0, accuracy: 1e-6)
+        XCTAssertEqual(V3MetalBEVOccupancySensor.tauOutsideRoadSec, 600.0, accuracy: 1e-6)
+
+        // Helper: find compact cell at `(latM, fwdM)` in 112x64 grid
+        func cellAt(_ frame: V3BEV25cmGridFrame, latM: Double, fwdM: Double) -> UInt8 {
+            let c: Int = {
+                if latM < -6.0 { return max(0, min(7, Int(((latM + 12.0) / 0.75).rounded(.down)))) }
+                if latM <= 6.0 { return 8 + max(0, min(47, Int(((latM + 6.0) / 0.25).rounded(.down)))) }
+                return 56 + max(0, min(7, Int(((latM - 6.0) / 0.75).rounded(.down))))
+            }()
+            let r: Int = {
+                if fwdM >= 8.0 { return max(0, min(47, Int(((32.0 - fwdM) / 0.50).rounded(.down)))) }
+                if fwdM >= -4.0 { return 48 + max(0, min(47, Int(((8.0 - fwdM) / 0.25).rounded(.down)))) }
+                return 96 + max(0, min(15, Int(((-4.0 - fwdM) / 0.50).rounded(.down))))
+            }()
+            return frame.compactCells112x64[r * V3MetalBEVOccupancySensor.gridW + c]
+        }
+
+        // ---- 1) Zero-Frame-Lag Visual Gyro (`0-frame lag` on the VERY FIRST rotated frame!) ----
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+        for y in 0..<60 {
+            for x in 0..<256 {
+                depOpen[[0, 0, y, x] as [NSNumber]] = NSNumber(value: Float(0.05))
+            }
+        }
+        func makeSkylinePB(yawRad: Double) throws -> CVPixelBuffer {
+            var pbOut: CVPixelBuffer?
+            let st = CVPixelBufferCreate(kCFAllocatorDefault, 256, 144, kCVPixelFormatType_32BGRA, nil, &pbOut)
+            guard st == kCVReturnSuccess, let pb = pbOut else { throw XCTSkip("CVPixelBufferCreate failed") }
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let fx = 154.4 // Exact GYRO_FX (`16:9 VFOV=50°`) matching `bev_visual_gyro_1d`!
+            let cx = 127.5
+            for y in 0..<144 {
+                let row = base.advanced(by: y * bpr)
+                for x in 0..<256 {
+                    let theta = atan((Double(x) - cx) / fx) + yawRad
+                    let val: Double
+                    if y < 60 {
+                        let skyPat = 128.0 + 55.0 * sin(theta * 14.0) + 38.0 * cos(theta * 29.0 + 0.5)
+                            + 24.0 * sin(theta * 47.0 + Double(y) * 0.08)
+                        val = max(15.0, min(240.0, skyPat))
+                    } else {
+                        val = 90.0
+                    }
+                    let u8 = UInt8(val)
+                    row[x * 4 + 0] = u8; row[x * 4 + 1] = u8; row[x * 4 + 2] = u8; row[x * 4 + 3] = 255
+                }
+            }
+            return pb
+        }
+        sensor.reset()
+        let pb0 = try makeSkylinePB(yawRad: 0.0)
+        let snapGyro0 = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.008, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.020, nowTs: 100.0,
+            pixelBuffer: pb0, minimapVisible: false, rxNorm: 0.0, isOnFoot: true
+        )
+        XCTAssertEqual(snapGyro0.bevSubVersion, "3.7-persistent-64m")
+        XCTAssertEqual(snapGyro0.cumulativeYawDeg, 0.0, accuracy: 0.05)
+
+        // Frame 1 immediately rotates +4.5° (`0.07854 rad`) -> MUST integrate ON FRAME 1 ITSELF (ZERO lag!)
+        let pb1 = try makeSkylinePB(yawRad: 4.5 * Double.pi / 180.0)
+        let snapGyro1 = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.008, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.020, nowTs: 100.020,
+            pixelBuffer: pb1, minimapVisible: false, rxNorm: 0.72, isOnFoot: true
+        )
+        print(String(format: "[V3.7 0-Lag Gyro] Frame1 cumYaw=%.2f° (target 4.50°) visYaw=%.3f rad/s gpu=%.2fms",
+                     snapGyro1.cumulativeYawDeg, snapGyro1.visualYawRadS, snapGyro1.bevGpuMs))
+        XCTAssertEqual(snapGyro1.cumulativeYawDeg, 4.5, accuracy: 0.75,
+                       "Zero-lag visual gyro MUST reflect +4.5° IMMEDIATELY on Frame 1 itself (0-frame lag; got \(snapGyro1.cumulativeYawDeg)°)")
+        XCTAssertGreaterThan(snapGyro1.visualYawRadS, 0.5, "Crisp tauRate=0.05s must respond immediately on Frame 1")
+
+        // ---- 2) `64m × 64m` World Persistence Across `> 15m` Excursion + 120s Outside-FOV Survival ----
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
+        // Build a solid wide wall ahead-left at `fwd ≈ +6.0m` (`zCam ≈ 10.5m` -> `d ≈ 0.52`, `u ≈ 42..118`, `v ≈ 56..102`)
+        setSemRect(semWall, cls: 4, x0: 42, x1: 118, y0: 56, y1: 102, logitHi: 7.5)
+        setDepthRect(depWall, val: 0.52, x0: 42, x1: 118, y0: 56, y1: 102)
+        var tCur = 200.0
+        for _ in 0..<8 {
+            _ = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.008, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                lyNorm: 0.0, isOnFoot: true
+            )
+            tCur += 0.05
+        }
+        let preWalkStatic = sensor.currentGridFrame.snapshot.staticCells
+        XCTAssertGreaterThan(preWalkStatic, 6, "Initial wall must lock into 64m world static cells (got \(preWalkStatic))")
+
+        // Turn 180° AWAY from the wall first (so wall is behind ego at `fwd = -6m`, outside camera FOV!)
+        for _ in 0..<25 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.008, flowYawRate: 1.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.10053, nowTs: tCur,
+                lyNorm: 0.0, isOnFoot: true
+            )
+            tCur += 0.10053
+        }
+        // Walk straight forward `14.0m` AWAY from the wall (wall moves to `-20m` behind ego — completely outside old `±12m` `WORLD_N=96`!).
+        // At `ly = -0.65`, `v = 1.5925 m/s` -> 88 steps × 0.10s = `14.01m` forward!
+        for _ in 0..<88 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.010, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.10, nowTs: tCur,
+                lyNorm: -0.65, isOnFoot: true
+            )
+            tCur += 0.10
+        }
+        // Wait `120s` stationary (480 steps × 0.25s) — outside-FOV memory (`tauOutsideStatic = 600s`) MUST survive!
+        for _ in 0..<480 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.25, nowTs: tCur,
+                lyNorm: 0.0, isOnFoot: true
+            )
+            tCur += 0.25
+        }
+        // ---- 3) Permanent Zero-Decay `walkedFlat` Ground Lock (`enc == 48`) ----
+        // Ego just walked `14.0m` straight forward -> cells directly behind ego `(lat=0, fwd=-1..-8m)` MUST stay locked `enc == 48` even after 120s!
+        let frameAfter120s = sensor.currentGridFrame
+        var walkedCellsCount = 0
+        for fwdCheck in stride(from: -1.0, through: -8.0, by: -0.5) {
+            if cellAt(frameAfter120s, latM: 0.0, fwdM: fwdCheck) == 48 {
+                walkedCellsCount += 1
+            }
+        }
+        XCTAssertGreaterThanOrEqual(walkedCellsCount, 10,
+                                    "Walked strip behind ego MUST stay permanently locked as enc==48 after 120s (got \(walkedCellsCount)/15)")
+
+        // Walk `10.5m` BACKWARD (`ly = +0.65`, still facing AWAY so wall NEVER re-enters camera FOV!):
+        // Wall slides seamlessly from `-20m` (outside old `±12m`!) back into `-9.5m` REAR MEMORY!
+        // `v_back = -0.65 * 1.65 = -1.0725 m/s` -> 98 steps × 0.10s = `-10.51m` backward!
+        for _ in 0..<98 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.010, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.10, nowTs: tCur,
+                lyNorm: 0.65, isOnFoot: true
+            )
+            tCur += 0.10
+        }
+        let afterExcursionAnd120sSnap = sensor.currentGridFrame.snapshot
+        print(String(format: "[V3.7 64m Excursion+120s] rearStatic=%d static=%d walkedStrip=%d/15 gpu=%.2fms",
+                     afterExcursionAnd120sSnap.rearStaticCells, afterExcursionAnd120sSnap.staticCells, walkedCellsCount, afterExcursionAnd120sSnap.bevGpuMs))
+        XCTAssertGreaterThan(afterExcursionAnd120sSnap.rearStaticCells, 4,
+                             "Wall 20m away after 14m walk excursion + 120s wait MUST re-enter rear memory cleanly in 64m world (got \(afterExcursionAnd120sSnap.rearStaticCells))")
+
+        // Ego is now at `y_world=-3.5m` facing `-Y`, so the walked strip `y_world=-3.5..-14m` lies DIRECTLY AHEAD at `fwd=+0..+10.5m`!
+        // Inject bogus false static wall monocular noise DEAD AHEAD (`lat=0, fwd=+4..+6m`, right on top of the walked-flat strip!)
+        let (depNoise, semNoise, hmNoise, whNoise) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semNoise, cls: 4, x0: 112, x1: 144, y0: 56, y1: 108, logitHi: 8.0)
+        setDepthRect(depNoise, val: 0.62, x0: 112, x1: 144, y0: 56, y1: 108)
+        for _ in 0..<8 {
+            _ = sensor.update(
+                depthArr: depNoise, semArr: semNoise, detHmArr: hmNoise, detWhArr: whNoise,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.008, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                lyNorm: 0.0, isOnFoot: true
+            )
+            tCur += 0.05
+        }
+        let frameVeto = sensor.currentGridFrame
+        let centerVetoEnc = cellAt(frameVeto, latM: 0.0, fwdM: 4.5)
+        XCTAssertEqual(centerVetoEnc, 48,
+                       "walkedFlat MUST permanently veto false static wall noise on walked cell `(0, +4.5m)` (got enc=\(centerVetoEnc))")
+
+        // High-confidence moving dynamic car (`ci == 0` CenterNet + `SEM_VEHICLE`, `doVal >= 0.50`) passing over `(0, +4.5m)` MUST override transiently!
+        let (depDynCar, semDynCar, hmDynCar, whDynCar) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semDynCar, cls: 3, x0: 108, x1: 148, y0: 68, y1: 112, logitHi: 8.0)
+        setDepthRect(depDynCar, val: 0.60, x0: 108, x1: 148, y0: 68, y1: 112)
+        let hmDynPtr = hmDynCar.dataPointer.assumingMemoryBound(to: Float16.self)
+        let whDynPtr = whDynCar.dataPointer.assumingMemoryBound(to: Float16.self)
+        // CenterNet car dead center (`gx=32, gy=24`)
+        hmDynPtr[0 * (36 * 64) + 24 * 64 + 32] = Float16(4.5)
+        whDynPtr[0 * (36 * 64) + 24 * 64 + 32] = Float16(0.22)
+        whDynPtr[1 * (36 * 64) + 24 * 64 + 32] = Float16(0.24)
+        for _ in 0..<8 {
+            _ = sensor.update(
+                depthArr: depDynCar, semArr: semDynCar, detHmArr: hmDynCar, detWhArr: whDynCar,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.015, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.25, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                lyNorm: 0.0, isOnFoot: false
+            )
+            tCur += 0.05
+        }
+        let frameDynPass = sensor.currentGridFrame
+        let dynFoundOnWalked = (stride(from: 2.5, through: 6.5, by: 0.25).contains { f in
+            let e = cellAt(frameDynPass, latM: 0.0, fwdM: f)
+            return e >= 100 && e <= 149
+        })
+        XCTAssertTrue(dynFoundOnWalked, "High-confidence moving dynamic car MUST transiently override walkedFlat strip!")
+
+        // Once the car drives away (`depOpen` for 1.5s), the walked-flat cell snaps RIGHT BACK to `enc == 48`!
+        for _ in 0..<30 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                lyNorm: 0.0, isOnFoot: true
+            )
+            tCur += 0.05
+        }
+        let frameRestored = sensor.currentGridFrame
+        XCTAssertEqual(cellAt(frameRestored, latM: 0.0, fwdM: 4.5), 48,
+                       "After transient moving car leaves, walkedFlat cell MUST snap right back to enc==48!")
+
+        // ---- 4) P0 Cockpit 3D Voxel `30-60 FPS` Passive Throttle Policy (`#2238`) ----
+        XCTAssertEqual(
+            NativePS5StudioModel.passivePreviewMinIntervalSec(
+                hasNativeBEVSubscriber: true, isHumanTakingOver: false, nowTs: 100.0, lastWebV3AccessTs: 0.0
+            ),
+            0.0, accuracy: 1e-9,
+            "Native Cockpit 3D/2D BEV subscriber MUST get 0.0s minInterval (full 30-60 FPS)!"
+        )
+        XCTAssertEqual(
+            NativePS5StudioModel.passivePreviewMinIntervalSec(
+                hasNativeBEVSubscriber: false, isHumanTakingOver: true, nowTs: 100.0, lastWebV3AccessTs: 0.0
+            ),
+            0.0, accuracy: 1e-9,
+            "Active human DualSense takeover MUST get 0.0s minInterval (full 30-60 FPS)!"
+        )
+        XCTAssertEqual(
+            NativePS5StudioModel.passivePreviewMinIntervalSec(
+                hasNativeBEVSubscriber: false, isHumanTakingOver: false, nowTs: 100.0, lastWebV3AccessTs: 98.0
+            ),
+            0.10, accuracy: 1e-9,
+            "Web V3 tab only (<4s) must keep 0.10s (10 Hz)"
+        )
+        XCTAssertEqual(
+            NativePS5StudioModel.passivePreviewMinIntervalSec(
+                hasNativeBEVSubscriber: false, isHumanTakingOver: false, nowTs: 100.0, lastWebV3AccessTs: 0.0
+            ),
+            0.50, accuracy: 1e-9,
+            "Completely unsubscribed idle must keep 0.50s (2 Hz)"
+        )
+        // Verify `V3PreviewLayerRelay.hasLivePreviewSubscriber` reflects attach/detach cleanly
+        final class DummySink: V3BEVGridFrameSink {
+            var count = 0
+            func didReceiveBEVGridFrame(_ frame: V3BEV25cmGridFrame) { count += 1 }
+        }
+        let relay = V3PreviewLayerRelay()
+        XCTAssertFalse(relay.hasLivePreviewSubscriber)
+        let sink = DummySink()
+        relay.attachBEV3DSink(sink)
+        XCTAssertTrue(relay.hasBEV3DSubscriber)
+        XCTAssertTrue(relay.hasLivePreviewSubscriber)
+        relay.detachBEV3DSink(sink)
+        XCTAssertFalse(relay.hasLivePreviewSubscriber)
     }
 }

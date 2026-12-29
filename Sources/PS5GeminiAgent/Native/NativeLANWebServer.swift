@@ -854,7 +854,21 @@ public final class NativeLANWebServer: @unchecked Sendable {
 
         if method == "GET" && (path == "/api/v3/bev25cm" || path == "/api/v3/bev25cm.png") {
             self.model?.touchWebV3PreviewLease()
-            let wantPNG = (path == "/api/v3/bev25cm.png") || rawPath.lowercased().contains("format=png")
+            let lowerRaw = rawPath.lowercased()
+            let wantPNG = (path == "/api/v3/bev25cm.png") || lowerRaw.contains("format=png")
+            let wantSlim = lowerRaw.contains("slim=1")
+            if wantSlim && !wantPNG, let wm = self.model?.worldModelV3 {
+                // BEV V3.7 Fast-Path (>= 25-30 Hz live sync capture): zero @MainActor hop, single-shot slim payload + status fields!
+                let frame = wm.latestBEVGridFrame
+                let out = wm.latestOutput
+                var obj = frame.toEndpointDictionary(slim: true)
+                obj["s1State"] = out.s1.state.rawValue
+                obj["egoSpeed"] = out.egoSpeed.isFinite ? out.egoSpeed : 0.0
+                obj["flowYawRate"] = out.flowYawRate.isFinite ? max(-1.0, min(1.0, out.flowYawRate)) : 0.0
+                let data = (try? JSONSerialization.data(withJSONObject: obj, options: [])) ?? Data("{\"ok\":false}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                return
+            }
             Task { @MainActor [weak self] in
                 guard let self, let model = self.model else {
                     self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
@@ -868,7 +882,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                         self.sendResponse(connection, status: "500 Internal Server Error", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
                     }
                 } else {
-                    let obj = frame.toEndpointDictionary()
+                    let obj = frame.toEndpointDictionary(slim: false)
                     let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)
                     self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
                 }

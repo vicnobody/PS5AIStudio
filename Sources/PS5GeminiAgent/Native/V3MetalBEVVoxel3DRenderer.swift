@@ -631,7 +631,8 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                     let pm: UInt8 = hasParMask ? parMasks[idx] : 0
                     let isParallaxHit = (pm >= 90) && (v < 245)
                     let isPaintStripe = (v == 49) && !isParallaxHit
-                    let isPureRoad = (v >= 1 && v <= 48) && !isParallaxHit
+                    let isWalkedFlat = (v == 48) && !isParallaxHit
+                    let isPureRoad = (v >= 1 && v <= 47) && !isParallaxHit
                     if !isPureRoad {
                         flushRoadRun(endExclusive: c)
                     }
@@ -645,6 +646,15 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                         if roadRunStart < 0 { roadRunStart = c }
                         roadRunSumV += Float(v)
                         roadRunCount += 1
+                    } else if isWalkedFlat {
+                        // BEV V3.7 Permanent Zero-Decay Walked-Flat Ground Lock (`enc == 48`, crisp locked flat pavement!)
+                        pushOpaque(
+                            cx: latM, cy: 0.020, cz: fwdM,
+                            hx: hx * 1.03, hy: 0.018, hz: hz * 1.03,
+                            col: SIMD4<Float>(0.10, 0.56, 0.48, 1.0),
+                            edge: SIMD4<Float>(0.24, 0.86, 0.72, 0.62),
+                            bevel: 0.22
+                        )
                     } else if isPaintStripe {
                         // BEV V3.6b Painted Parking-Stall / Lane Ground Marking (`enc == 49`, drivable road!)
                         pushOpaque(
