@@ -125,8 +125,11 @@
     return grid112.data[r * w + c];
   }
 
+  // Exact BEV V3.6/V3.7 Metal encoding (`V3MetalBEVOccupancySensor.swift:4749-4768`):
+  // 50..99=static_3d, 100..149=dyn_3d, 150..199=water, 200..219=mm_bldg, 220..229=low_curb,
+  // 230..244=overhead_3d (PASS-THROUGH garage ceiling!), 245..255=l5_contact.
   function isSolidGrid112Code(c) {
-    return (c >= 80 && c <= 140) || (c >= 141 && c <= 200) || c >= 220;
+    return (c >= 50 && c <= 229) || c >= 245;
   }
 
   function raycastGrid112ArcClearM(grid112, angleRad, maxDistM) {
@@ -231,14 +234,19 @@
     if (!obs || typeof obs !== "object") return 0.0;
     const b9 = Array.isArray(obs.corridorBright9) && obs.corridorBright9.length >= 9 ? obs.corridorBright9 : null;
     const r9 = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+    const d9 = Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9 ? obs.corridorDepth9 : null;
     let lSum = 0.0, rSum = 0.0;
     if (b9) {
       lSum += (readFinite(b9[0], 0) + readFinite(b9[1], 0) + readFinite(b9[2], 0)) / 3.0;
       rSum += (readFinite(b9[6], 0) + readFinite(b9[7], 0) + readFinite(b9[8], 0)) / 3.0;
     }
     if (r9) {
-      lSum += 0.65 * (readFinite(r9[0], 0) + readFinite(r9[1], 0) + readFinite(r9[2], 0)) / 3.0;
-      rSum += 0.65 * (readFinite(r9[6], 0) + readFinite(r9[7], 0) + readFinite(r9[8], 0)) / 3.0;
+      lSum += 0.70 * (readFinite(r9[0], 0) + readFinite(r9[1], 0) + readFinite(r9[2], 0)) / 3.0;
+      rSum += 0.70 * (readFinite(r9[6], 0) + readFinite(r9[7], 0) + readFinite(r9[8], 0)) / 3.0;
+    }
+    if (d9) {
+      lSum += 0.55 * (readFinite(d9[0], 0) + readFinite(d9[1], 0) + readFinite(d9[2], 0)) / 3.0;
+      rSum += 0.55 * (readFinite(d9[6], 0) + readFinite(d9[7], 0) + readFinite(d9[8], 0)) / 3.0;
     }
     const diff = rSum - lSum;
     return Math.abs(diff) >= 0.08 ? clamp(diff * 1.4, -1.0, 1.0) : 0.0;
@@ -1117,6 +1125,8 @@
     recordPinEvent: recordPinEvent,
     updateTrapTracker: updateTrapTracker,
     extractBevGrid112: extractBevGrid112,
+    isSolidGrid112Code: isSolidGrid112Code,
+    raycastGrid112ArcClearM: raycastGrid112ArcClearM,
     sampleWalkedFlatArcFrac: sampleWalkedFlatArcFrac,
     detectOnFootIndoorGarage: detectOnFootIndoorGarage,
     computeGarageRampLightBias: computeGarageRampLightBias,

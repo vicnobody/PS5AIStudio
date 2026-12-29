@@ -348,14 +348,24 @@
 
   function computeRampExitBias(obs) {
     const o = obs && typeof obs === "object" ? obs : {};
-    const arr = (Array.isArray(o.corridorBright9) && o.corridorBright9.length >= 9)
-      ? o.corridorBright9
-      : ((Array.isArray(o.corridorRoad9) && o.corridorRoad9.length >= 9) ? o.corridorRoad9 : null);
-    if (!arr) return 0.0;
-    const lSum = readFinite(arr[0], 0) + readFinite(arr[1], 0) + readFinite(arr[2], 0);
-    const rSum = readFinite(arr[6], 0) + readFinite(arr[7], 0) + readFinite(arr[8], 0);
-    const diff = (rSum - lSum) / 3.0;
-    return Math.abs(diff) >= 0.10 ? clamp(diff * 2.2, -1.0, 1.0) : 0.0;
+    const b9 = Array.isArray(o.corridorBright9) && o.corridorBright9.length >= 9 ? o.corridorBright9 : null;
+    const r9 = Array.isArray(o.corridorRoad9) && o.corridorRoad9.length >= 9 ? o.corridorRoad9 : null;
+    const d9 = Array.isArray(o.corridorDepth9) && o.corridorDepth9.length >= 9 ? o.corridorDepth9 : null;
+    let lSum = 0.0, rSum = 0.0;
+    if (b9) {
+      lSum += (readFinite(b9[0], 0) + readFinite(b9[1], 0) + readFinite(b9[2], 0)) / 3.0;
+      rSum += (readFinite(b9[6], 0) + readFinite(b9[7], 0) + readFinite(b9[8], 0)) / 3.0;
+    }
+    if (r9) {
+      lSum += 0.85 * (readFinite(r9[0], 0) + readFinite(r9[1], 0) + readFinite(r9[2], 0)) / 3.0;
+      rSum += 0.85 * (readFinite(r9[6], 0) + readFinite(r9[7], 0) + readFinite(r9[8], 0)) / 3.0;
+    }
+    if (d9) {
+      lSum += 0.65 * (readFinite(d9[0], 0) + readFinite(d9[1], 0) + readFinite(d9[2], 0)) / 3.0;
+      rSum += 0.65 * (readFinite(d9[6], 0) + readFinite(d9[7], 0) + readFinite(d9[8], 0)) / 3.0;
+    }
+    const diff = rSum - lSum;
+    return Math.abs(diff) >= 0.08 ? clamp(diff * 2.0, -1.0, 1.0) : 0.0;
   }
 
   function sampleWalkedFlatArcFrac(grid, angleRad, maxDistM) {
@@ -390,8 +400,10 @@
     const bev = (o.bev && typeof o.bev === "object") ? o.bev : ((o.bev25cm && typeof o.bev25cm === "object") ? o.bev25cm : {});
     const grid = extractGrid(bev);
     const tracks = Array.isArray(bev.tracks) ? bev.tracks : (Array.isArray(o.tracks) ? o.tracks : []);
+    const hasBevMps = bev.egoSpeed !== undefined && bev.egoSpeed !== null && Number.isFinite(Number(bev.egoSpeed)) && Number(bev.egoSpeed) > 0.05;
     const vMps = (o.speedMps !== undefined && o.speedMps !== null && Number.isFinite(Number(o.speedMps)))
-      ? Number(o.speedMps) : (Math.max(0.0, readFinite(o.egoSpeed, 0.0)) * 28.0);
+      ? Number(o.speedMps)
+      : (hasBevMps ? Number(bev.egoSpeed) : (Math.max(0.0, readFinite(o.egoSpeed, 0.0)) * 28.0));
     const vAbs = Math.abs(vMps);
     const route = o.route && typeof o.route === "object" ? o.route : null;
     const targetSteer = clamp(
@@ -399,7 +411,15 @@
         : (o.minimapNavSteer !== undefined ? readFinite(o.minimapNavSteer, 0) : (route ? readFinite(route.destBearing, 0) : 0)),
       -1.0, 1.0
     );
-    const turnAheadDeg = Math.abs(readFinite(o.minimapTurnAhead, route ? readFinite(route.turnAheadDeg, 0.0) : 0.0));
+    // V3MinimalFSMHost.swift sends `minimapTurnAhead` normalized in [0, 1] (NOT degrees);
+    // prefer explicit `route.turnAheadDeg` when > 1.0, otherwise scale normalized [0, 1] -> [0, 90°].
+    const rawRouteTurnDeg = route && route.turnAheadDeg !== undefined && route.turnAheadDeg !== null && Number.isFinite(Number(route.turnAheadDeg))
+      ? Math.abs(Number(route.turnAheadDeg)) : 0.0;
+    const rawMmTurn = o.minimapTurnAhead !== undefined && o.minimapTurnAhead !== null && Number.isFinite(Number(o.minimapTurnAhead))
+      ? Math.abs(Number(o.minimapTurnAhead)) : 0.0;
+    const turnAheadDeg = rawRouteTurnDeg > 1.0
+      ? rawRouteTurnDeg
+      : (rawMmTurn > 1.0 ? rawMmTurn : (rawMmTurn * 90.0));
 
     // Proactive intersection cross-traffic yield BEFORE entering the crossing lane
     let dynCrossYield = false;

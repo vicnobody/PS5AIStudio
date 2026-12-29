@@ -31967,6 +31967,102 @@ test("FSM v225: Unified Lattice MPC live driving, indoor garage escape, V3.7 wal
     }
     assert.ok(sawVault >= 1, `expected >=1 clean waist-height fence vault tick, got ${sawVault}`);
   }
+
+  // (d) FSM v225b (#2267/#2269) Red-Team P0/P1 regression proofs:
+  //   (d1) P0 #2: exact Swift Metal encoding in mouse_maze_escape (enc=235 overhead passable; enc=55/210/248 solid!)
+  {
+    const h = createHost();
+    const MZ = h.sandbox.__FSM_MOUSE_MAZE__;
+    assert.equal(MZ.isSolidGrid112Code(235), false, "overhead ceiling enc=235 MUST be passable!");
+    assert.equal(MZ.isSolidGrid112Code(244), false, "overhead ceiling enc=244 MUST be passable!");
+    assert.equal(MZ.isSolidGrid112Code(55), true, "static_3d wall enc=55 MUST be solid!");
+    assert.equal(MZ.isSolidGrid112Code(210), true, "mm_bldg enc=210 MUST be solid!");
+    assert.equal(MZ.isSolidGrid112Code(248), true, "l5_contact enc=248 MUST be solid!");
+    const ceilB64 = makeBev112B64((fill) => {
+      fill(-5.0, 5.0, 0.5, 14.0, 235); // concrete ceiling overhead across whole aisle!
+      fill(-5.0, 5.0, 14.5, 16.0, 55); // real static_3d wall at 14.5m!
+    });
+    const gCeil = MZ.extractBevGrid112({ grid112x64Base64: ceilB64 });
+    const clrCeil = MZ.raycastGrid112ArcClearM(gCeil, 0.0, 18.0);
+    assert.ok(clrCeil >= 12.0 && clrCeil <= 15.0, `raycast under enc=235 ceiling MUST see through to enc=55 wall at 14.5m, got ${clrCeil}`);
+  }
+
+  //   (d2) P0 #3: normalized [0,1] minimapTurnAhead scales *90° to engage vTurn corner slowdown!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const openB64 = makeBev112B64((fill) => {
+      fill(-11.5, -6.5, -8.0, 30.0, 55);
+      fill(6.5, 11.5, -8.0, 30.0, 55);
+    });
+    const stS = MPC.createMpcState();
+    const actStraight = MPC.planLatticeMPC(
+      { dt: 0.05, s1: "in_vehicle", egoSpeed: 0.35, minimapTurnAhead: 0.0, bev: { grid112x64Base64: openB64, egoSpeed: 9.8 } },
+      stS, { indoorGarage: false }
+    );
+    const stT = MPC.createMpcState();
+    const actTurn = MPC.planLatticeMPC(
+      { dt: 0.05, s1: "in_vehicle", egoSpeed: 0.35, minimapTurnAhead: 0.90, bev: { grid112x64Base64: openB64, egoSpeed: 9.8 } },
+      stT, { indoorGarage: false }
+    );
+    assert.ok(actTurn.debug.vTargetMps < actStraight.debug.vTargetMps - 2.0,
+      `normalized minimapTurnAhead=0.90 (81°) MUST lower vTargetMps vs 0.0 (got turn=${actTurn.debug.vTargetMps}, straight=${actStraight.debug.vTargetMps})`);
+  }
+
+  //   (d3) P0 #1 (V3.7 fwdArcClearM fallback) + P1 #4a (no-GPS road-center curving steer)
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 8.0, forceCorridorSF: false });
+    let mpcNoGridTicks = 0, lastLxNoGps = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.18, motion: 4.0, minimapDiff: 4.5,
+        flowMagMean: 0.025, rawFrameDiff: 4.5, roadFrac: 0.28, roadCenterX: 0.80,
+        minimapGpsConf: 0.0, minimapNavSteer: 0.0, minimapNearSteer: 0.0,
+        corridorRoad9: [0.05, 0.08, 0.12, 0.20, 0.32, 0.55, 0.82, 0.90, 0.85],
+        corridorDepth9: [0.35, 0.40, 0.45, 0.55, 0.65, 0.80, 0.90, 0.92, 0.88],
+        minimapGeo: { roadAhead: 0.80, landConf: 0.95, waterAhead: 0, waterLeft: 0, waterRight: 0 },
+        upperHoodLCR: [0.85, 0.85, 0.85], mlAct: { lx: 0, r2: 0.50, l2: 0, buttons: [] },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 5.0, overheadCells: 0, staticCells: 40, leftClearM: 8.0, rightClearM: 12.0, bestFwdClearM: 22.0, cmdArcClearM: 22.0, fwdArcClearM: [12, 16, 20, 22, 22, 22, 18], frontStaticMax: 0.05 },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+      if (String(r.action.tag || "").indexOf("mpc_") >= 0) mpcNoGridTicks++;
+      lastLxNoGps = r.action.lx;
+    }
+    assert.ok(mpcNoGridTicks >= 15, `V3.7 fwdArcClearM summary fallback MUST activate MPC, got ${mpcNoGridTicks}`);
+    assert.ok(lastLxNoGps >= 0.12, `no-GPS curving street MUST steer RIGHT from corridorRoad9/roadCenterX (not dead 0.0), got lx=${lastLxNoGps}`);
+  }
+
+  //   (d4) P1 #4b: Fender/curb audio-burnout pin while forward MPC is active MUST trigger pos:ego_stuck_rev in <= 0.60s!
+  {
+    const h = createHost();
+    const openB64 = makeBev112B64((fill) => {
+      fill(-11.5, -6.5, -8.0, 30.0, 55);
+      fill(6.5, 11.5, -8.0, 30.0, 55);
+    });
+    h.start("opt_a_toggle_shield", { durationSec: 8.0, forceCorridorSF: false });
+    let sawStuckRevUnderMpc = false, revTriggerSec = null;
+    for (let i = 0; i < 25; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.01, motion: 0.3, minimapDiff: 0.15,
+        flowMagMean: 0.002, rawFrameDiff: 0.25, roadFrac: 0.25,
+        minimapGpsConf: 0.85, minimapNavSteer: 0.0, minimapNearSteer: 0.0,
+        minimapGeo: { roadAhead: 0.80, landConf: 0.95, waterAhead: 0, waterLeft: 0, waterRight: 0 },
+        audio: { tireScreech: 0.45, engineRpm: 0.78, crashImpact: 0.62, crashImpactPeak1s: 0.62, rmsDb: -18.0 },
+        upperHoodLCR: [0.80, 0.80, 0.80], mlAct: { lx: 0, r2: 0.60, l2: 0, buttons: [] },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid112x64Base64: openB64, egoSpeed: 0.2, overheadCells: 0, staticCells: 40, leftClearM: 6.0, rightClearM: 6.0, bestFwdClearM: 22.0, cmdArcClearM: 22.0, frontStaticMax: 0.05 },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+      if (String(r.action.tag || "").indexOf("ego_stuck_rev") >= 0) {
+        sawStuckRevUnderMpc = true;
+        if (revTriggerSec === null) revTriggerSec = Number(((i + 1) * 0.05).toFixed(2));
+      }
+    }
+    assert.equal(sawStuckRevUnderMpc, true, "forward MPC fender/curb audio-burnout pin MUST NOT silence pos:ego_stuck_rev watchdog!");
+    assert.ok(revTriggerSec !== null && revTriggerSec <= 0.60, `expected audio-burnout unstuck in <=0.60s under MPC, got ${revTriggerSec}s`);
+  }
 });
 
 let passed = 0;

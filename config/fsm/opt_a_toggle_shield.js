@@ -6183,71 +6183,100 @@
         (liveDestInH && liveDestDistH <= 0.45)
       );
 
-      // Unified Lattice MPC (v225): runs BEFORE legacy corridor/stuck fallback whenever BEV 112x64/96x64 grid
-      // OR indoor multi-story concrete garage is active, while keeping BEV CBF + Rule F mutex + unified slew afterward!
-      const mpcLiveEligible = Boolean(
-        !activeTag &&
-        canEvalMpcNow &&
-        !payNSprayCloseMpcExempt &&
-        !liveCfg.corridorTakeoverDisabled &&
-        MPC &&
-        typeof MPC.planLatticeMPC === "function" &&
-        latticeMpcState &&
-        (mpcGridNow !== null || indoorGarageMpcNow)
-      );
-      if (mpcLiveEligible) {
-        let mpcTargetSteer = 0.0;
-        const gpsConfMpc = Number(obs.minimapGpsConf) || 0.0;
-        if (gpsConfMpc >= 0.45) {
-          const nearMpc = (obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer)))
-            ? Number(obs.minimapNearSteer) : 0.0;
-          const navMpc = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
-            ? Number(obs.minimapNavSteer) : 0.0;
-          mpcTargetSteer = clamp(Math.abs(nearMpc) >= 0.08 ? nearMpc : navMpc, -1.0, 1.0);
-        } else if (obs.route && obs.route.destInMinimap === true && Number.isFinite(Number(obs.route.destBearing))) {
-          mpcTargetSteer = clamp(Number(obs.route.destBearing), -1.0, 1.0);
-        }
-        if (!latticeMpcActivePrevTick && unifiedSlew.initialized && Number.isFinite(Number(unifiedSlew.lx))) {
-          latticeMpcState.prevLx = clamp(Number(unifiedSlew.lx), -1.0, 1.0);
-        }
-        const obsForMpc = Object.assign({}, obs, {
-          dt: dt,
-          targetSteer: mpcTargetSteer,
-          egoSpeed: egoInfo.hasEgoField ? egoInfo.egoSpeed : (Number(obs.egoSpeed) || 0.0),
-        });
-        const mpcRes = MPC.planLatticeMPC(obsForMpc, latticeMpcState, {
-          indoorGarage: indoorGarageMpcNow,
-          maxCruiseStepLx: 0.14,
-          enableRearPeek: canEmitR3RearPeek(c),
-        });
-        const mpcRawTag = String(mpcRes && mpcRes.tag ? mpcRes.tag : "pos:mpc_lattice_cruise");
-        if (mpcRawTag.indexOf("pos:mpc_reset:") !== 0) {
-          act.lx = clamp(Number(mpcRes.lx) || 0.0, -1.0, 1.0);
-          act.r2 = clamp(Number(mpcRes.r2) || 0.0, 0.0, 1.0);
-          act.l2 = clamp(Number(mpcRes.l2) || 0.0, 0.0, 1.0);
-          act.buttons = Array.isArray(mpcRes.buttons) ? mpcRes.buttons.slice() : [];
-          const cleanMpcName = mpcRawTag.replace(/^(pos|neg):/, "");
-          activeTag = makeTag(cleanMpcName, toggles, true);
-          latticeMpcActivePrevTick = true;
-          if (
-            cleanMpcName === "mpc_emergency_brake" ||
-            cleanMpcName === "mpc_traffic_yield" ||
-            cleanMpcName === "mpc_gentle_reverse" ||
-            cleanMpcName === "mpc_garage_rev_escape"
-          ) {
-            emergencyShieldActive = true;
+      // Normal cruise / Unified Lattice MPC (v225) / 3-in-1 Corridor SF / Hybrid GF+SF 2.0 Sharp-GPS Handoff / stuck recovery
+      if (!activeTag) {
+        let oodIntervened = false;
+        let corridorTookOver = false;
+        let mpcActiveRevOrPeek = false;
+        const mpcSummaryFallbackNow = Boolean(
+          rawBevMpcNow &&
+          rawBevMpcNow.bev3dVoxelActive === true &&
+          Array.isArray(rawBevMpcNow.fwdArcClearM) &&
+          rawBevMpcNow.fwdArcClearM.length >= 7 && (
+            indoorGarageMpcNow ||
+            c.enableLatticeMpcSummaryFallback === true ||
+            String(rawBevMpcNow.bevSubVersion || "").indexOf("3.7") === 0
+          )
+        );
+        const mpcLiveEligible = Boolean(
+          canEvalMpcNow &&
+          !payNSprayCloseMpcExempt &&
+          !liveCfg.corridorTakeoverDisabled &&
+          MPC &&
+          typeof MPC.planLatticeMPC === "function" &&
+          latticeMpcState &&
+          (mpcGridNow !== null || indoorGarageMpcNow || mpcSummaryFallbackNow)
+        );
+        if (mpcLiveEligible) {
+          let mpcTargetSteer = 0.0;
+          const gpsConfMpc = Number(obs.minimapGpsConf) || 0.0;
+          if (gpsConfMpc >= 0.45) {
+            const nearMpc = (obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer)))
+              ? Number(obs.minimapNearSteer) : 0.0;
+            const navMpc = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+              ? Number(obs.minimapNavSteer) : 0.0;
+            mpcTargetSteer = clamp(Math.abs(nearMpc) >= 0.08 ? nearMpc : navMpc, -1.0, 1.0);
+          } else if (obs.route && obs.route.destInMinimap === true && Number.isFinite(Number(obs.route.destBearing))) {
+            mpcTargetSteer = clamp(Number(obs.route.destBearing), -1.0, 1.0);
+          } else if (!indoorGarageMpcNow) {
+            // P1 #4a (#2267): Seed curving outdoor streets without GPS from corridor road/center sensors
+            // (never defaulting blindly to 0.0 on city_cruise / lost-GPS curves!).
+            if (C && typeof C.hasActiveCorridorSensors === "function" && C.hasActiveCorridorSensors(obs)) {
+              const cSeedMpc = C.computeCorridorSteerAndThrottle(
+                obs, uL, uC, uR, liveCfg.corridorParams, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
+              );
+              mpcTargetSteer = clamp(Number(cSeedMpc && cSeedMpc.lx) || 0.0, -0.75, 0.75);
+            } else if (
+              obs.roadCenterX !== undefined && obs.roadCenterX !== null &&
+              Number.isFinite(Number(obs.roadCenterX)) && (Number(obs.roadFrac) || 0.0) >= 0.08
+            ) {
+              mpcTargetSteer = clamp((Number(obs.roadCenterX) - 0.5) * 1.4, -0.65, 0.65);
+            }
+          }
+          if (!latticeMpcActivePrevTick && unifiedSlew.initialized && Number.isFinite(Number(unifiedSlew.lx))) {
+            latticeMpcState.prevLx = clamp(Number(unifiedSlew.lx), -1.0, 1.0);
+          }
+          const obsForMpc = Object.assign({}, obs, {
+            dt: dt,
+            targetSteer: mpcTargetSteer,
+            egoSpeed: egoInfo.hasEgoField ? egoInfo.egoSpeed : (Number(obs.egoSpeed) || 0.0),
+          });
+          const mpcRes = MPC.planLatticeMPC(obsForMpc, latticeMpcState, {
+            indoorGarage: indoorGarageMpcNow,
+            maxCruiseStepLx: 0.14,
+            enableRearPeek: canEmitR3RearPeek(c),
+          });
+          const mpcRawTag = String(mpcRes && mpcRes.tag ? mpcRes.tag : "pos:mpc_lattice_cruise");
+          if (mpcRawTag.indexOf("pos:mpc_reset:") !== 0) {
+            act.lx = clamp(Number(mpcRes.lx) || 0.0, -1.0, 1.0);
+            act.r2 = clamp(Number(mpcRes.r2) || 0.0, 0.0, 1.0);
+            act.l2 = clamp(Number(mpcRes.l2) || 0.0, 0.0, 1.0);
+            act.buttons = Array.isArray(mpcRes.buttons) ? mpcRes.buttons.slice() : [];
+            const cleanMpcName = mpcRawTag.replace(/^(pos|neg):/, "");
+            activeTag = makeTag(cleanMpcName, toggles, true);
+            corridorTookOver = true;
+            latticeMpcActivePrevTick = true;
+            mpcActiveRevOrPeek = Boolean(
+              cleanMpcName === "mpc_gentle_reverse" ||
+              cleanMpcName === "mpc_garage_rev_escape" ||
+              cleanMpcName === "mpc_rear_peek" ||
+              cleanMpcName === "mpc_rev_stop" ||
+              cleanMpcName === "mpc_rev_brake"
+            );
+            if (
+              cleanMpcName === "mpc_emergency_brake" ||
+              cleanMpcName === "mpc_traffic_yield" ||
+              cleanMpcName === "mpc_gentle_reverse" ||
+              cleanMpcName === "mpc_garage_rev_escape"
+            ) {
+              emergencyShieldActive = true;
+            }
+          } else {
+            latticeMpcActivePrevTick = false;
           }
         } else {
           latticeMpcActivePrevTick = false;
         }
-      } else {
-        latticeMpcActivePrevTick = false;
-      }
-
-      // Normal cruise / 3-in-1 Corridor SF / Hybrid GF+SF 2.0 Sharp-GPS Handoff / stuck recovery
-      if (!activeTag) {
-        let oodIntervened = false;
-        let corridorTookOver = false;
         const hasCorridorInputs = C.hasActiveCorridorSensors(obs);
         const fullCorridorNow = Boolean(
           forceCorridorSF ||
@@ -7071,7 +7100,10 @@
           continue;
         }
 
-        if (fastCrashTriggered || bevFastRevCombined || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
+        // P1 #4b (#2267): Forward MPC driving STILL feeds Rule G0 / fast-crash / audio-burnout / zero-disp pin
+        // watchdogs so a curb/planter/fender pin is caught in 0.35s..1.45s even when BEV clearDist >= 3.8m!
+        // Only active MPC reverse/rear-peek (`mpcActiveRevOrPeek`) suppresses legacy stuck-reverse override.
+        if (!mpcActiveRevOrPeek && (fastCrashTriggered || bevFastRevCombined || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow)))) {
           if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered && !bevFastRevCombined && !audioBurnoutTriggered && !physicalZeroDispPinTriggered && !grassHedgeWheelspinTriggered) egoStuckTimer += dt;
           if (fastCrashTriggered || bevFastRevCombined || audioBurnoutTriggered || physicalZeroDispPinTriggered || grassHedgeWheelspinTriggered || egoStuckTimer >= egoStuckSec) {
             if (egoStuckRecoveryOn) {
@@ -7276,7 +7308,7 @@
         }
 
         // Rule G: bumperUnstuck (V3.0 fallback ONLY when V3.3 egoStuckRecovery is not active — prevents false reverse at motion 1.2..3.0!)
-        const useLegacyBumperFallback = !(egoInfo.isV33Active && egoStuckRecoveryOn);
+        const useLegacyBumperFallback = !(egoInfo.isV33Active && egoStuckRecoveryOn) && !mpcActiveRevOrPeek;
         const pinnedThrottle =
           useLegacyBumperFallback &&
           !egoStuckCond &&

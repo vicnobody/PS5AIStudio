@@ -2707,6 +2707,21 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         let centerVetoEnc = cellAt(frameVeto, latM: 0.0, fwdM: 4.5)
         XCTAssertEqual(centerVetoEnc, 48,
                        "walkedFlat MUST permanently veto false static wall noise on walked cell `(0, +4.5m)` (got enc=\(centerVetoEnc))")
+        // BEV V3.7.1 (#2267/#2269): Verify cached `grid112x64Base64` bridge for live JS FSM (`includeGridBase64: true`)
+        // while keeping default `/api/v3/status` dictionary slim (`includeGridBase64: false`)!
+        let vetoSnap = frameVeto.snapshot
+        let slimDict = vetoSnap.toDictionary()
+        XCTAssertNil(slimDict["grid112x64Base64"], "Default toDictionary() MUST omit grid112x64Base64 so /api/v3/status stays slim")
+        let fsmDict = vetoSnap.toDictionary(includeGridBase64: true)
+        let bridgedB64 = fsmDict["grid112x64Base64"] as? String
+        XCTAssertNotNil(bridgedB64, "toDictionary(includeGridBase64: true) MUST export cached grid112x64Base64 to V3MinimalFSMHost")
+        XCTAssertEqual(bridgedB64, frameVeto.base64Grid112x64(), "Cached snapshot base64 MUST match grid frame bit-for-bit")
+        if let b64 = bridgedB64, let raw = Data(base64Encoded: b64) {
+            XCTAssertEqual(raw.count, V3MetalBEVOccupancySensor.gridCells, "Decoded grid112x64Base64 MUST have 7,168 bytes")
+            XCTAssertEqual([UInt8](raw), frameVeto.compactCells112x64, "Decoded grid112x64Base64 bytes MUST match compactCells112x64")
+        } else {
+            XCTFail("grid112x64Base64 failed Base64 decode")
+        }
 
         // High-confidence moving dynamic car (`ci == 0` CenterNet + `SEM_VEHICLE`, `doVal >= 0.50`) passing over `(0, +4.5m)` MUST override transiently!
         let (depDynCar, semDynCar, hmDynCar, whDynCar) = try makeOpenRoadFrame(dataType: .float16)

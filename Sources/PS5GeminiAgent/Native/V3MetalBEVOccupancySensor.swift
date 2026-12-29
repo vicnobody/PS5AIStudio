@@ -138,6 +138,9 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
     public let cumulativeYawDeg: Double
     public let visualYawRadS: Double
     public let egoSpeedMps: Double
+    // BEV V3.7.1 (#2267/#2269): Cached `112x64` compact grid base64 computed ONCE per BEV update (~25Hz),
+    // exported to live JS FSM (`V3MinimalFSMHost`) via `toDictionary(includeGridBase64: true)` with zero 60Hz re-encoding!
+    public let grid112x64Base64: String?
 
     public init(
         frontStaticMax: Double = 0.0,
@@ -196,7 +199,8 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
         rearStaticCells: Int = 0,
         cumulativeYawDeg: Double = 0.0,
         visualYawRadS: Double = 0.0,
-        egoSpeedMps: Double = 0.0
+        egoSpeedMps: Double = 0.0,
+        grid112x64Base64: String? = nil
     ) {
         self.frontStaticMax = frontStaticMax.isFinite ? max(0.0, min(1.0, frontStaticMax)) : 0.0
         self.leftClearM = leftClearM.isFinite ? max(0.0, min(32.0, leftClearM)) : 0.0
@@ -257,6 +261,7 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
         self.cumulativeYawDeg = cumulativeYawDeg.isFinite ? cumulativeYawDeg : 0.0
         self.visualYawRadS = visualYawRadS.isFinite ? max(-4.0, min(4.0, visualYawRadS)) : 0.0
         self.egoSpeedMps = egoSpeedMps.isFinite ? max(0.0, min(40.0, abs(egoSpeedMps))) : 0.0
+        self.grid112x64Base64 = (grid112x64Base64?.isEmpty == false) ? grid112x64Base64 : nil
     }
 
     public static let empty = V3BEV25cmSnapshot()
@@ -269,8 +274,8 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
         v.isFinite ? (v * 100.0).rounded() / 100.0 : 0.0
     }
 
-    public func toDictionary() -> [String: Any] {
-        [
+    public func toDictionary(includeGridBase64: Bool = false) -> [String: Any] {
+        var out: [String: Any] = [
             "bevVersion": bevVersion,
             "bevSubVersion": bevSubVersion,
             "bevRangeM": Self.r2(bevRangeM),
@@ -330,6 +335,10 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
             "predDwaBlockedArcs": predDwaBlockedArcs,
             "modelDepthVersion": modelDepthVersion
         ]
+        if includeGridBase64, let b64 = grid112x64Base64, !b64.isEmpty {
+            out["grid112x64Base64"] = b64
+        }
+        return out
     }
 }
 
@@ -473,7 +482,10 @@ public struct V3BEV25cmGridFrame: Sendable {
     }
 
     public func base64Grid112x64() -> String {
-        Data(compactCells112x64).base64EncodedString()
+        if let cached = snapshot.grid112x64Base64, !cached.isEmpty {
+            return cached
+        }
+        return Data(compactCells112x64).base64EncodedString()
     }
 
     public func toEndpointDictionary(slim: Bool = false) -> [String: Any] {
@@ -6873,6 +6885,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 let cleanTopdownProb = topdownProb.isFinite ? max(0.0, min(1.0, topdownProb)) : 0.0
                 let topDownActiveNow = (resolvedPitchDeg <= -25.0) || (cleanTopdownProb >= 0.55)
 
+                let cBase = compactGridBuf.contents().assumingMemoryBound(to: UInt8.self)
+                let compactCopy = Array(UnsafeBufferPointer(start: cBase, count: Self.gridCells))
+                let grid112B64Cached = Data(compactCopy).base64EncodedString()
                 let snap = V3BEV25cmSnapshot(
                     frontStaticMax: frontStaticMax,
                     leftClearM: leftClearM,
@@ -6930,11 +6945,10 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     rearStaticCells: rearStaticCells,
                     cumulativeYawDeg: egoHeadingRad * 180.0 / Double.pi,
                     visualYawRadS: visualYawNow,
-                    egoSpeedMps: egoSpeedMagMps
+                    egoSpeedMps: egoSpeedMagMps,
+                    grid112x64Base64: grid112B64Cached
                 )
 
-                let cBase = compactGridBuf.contents().assumingMemoryBound(to: UInt8.self)
-                let compactCopy = Array(UnsafeBufferPointer(start: cBase, count: Self.gridCells))
                 let zBase = voxelZMaskBuf.contents().assumingMemoryBound(to: UInt8.self)
                 let zMaskCopy = Array(UnsafeBufferPointer(start: zBase, count: Self.gridCells))
                 let pBase = parallaxMaskBuf.contents().assumingMemoryBound(to: UInt8.self)

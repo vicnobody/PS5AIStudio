@@ -748,28 +748,28 @@ function runFixture11IndoorGarageEscape() {
   });
 
   let aisleLxSum = 0.0, aisleLxN = 0;
+  // 100% REAL `V3MinimalFSMHost.swift` schema (NO synthetic `isIndoors`/`s1ActiveStates`/`skyFrac`/`corridorBright9`/`speedMps`!):
+  // Uses ONLY real Swift host fields: `roadFrac`, `corridorRoad9`, `corridorDepth9`, `minimapGeo.roadAhead`, `egoSpeed`, `bev.egoSpeed`, `bev.grid112x64Base64`!
   for (let i = 0; i < 85; i++) {
     const inDeadEnd = i < 35;
     const obs = {
       dt: 0.05,
       s1: "in_vehicle",
-      isIndoors: true,
-      s1ActiveStates: ["in_vehicle", "is_indoors"],
       engineRunning: true,
       egoSpeed: inDeadEnd ? 0.01 : 0.12,
-      speedMps: inDeadEnd ? 0.2 : 3.2,
       motion: inDeadEnd ? 0.4 : 3.5,
       minimapDiff: inDeadEnd ? 0.3 : 3.2,
       flowMagMean: inDeadEnd ? 0.002 : 0.025,
       rawFrameDiff: inDeadEnd ? 0.4 : 4.0,
       roadFrac: 0.04,
-      skyFrac: 0.02,
       waterFrac: 0.0,
       upperHoodLCR: inDeadEnd ? [0.22, 0.18, 0.22] : [0.75, 0.72, 0.80],
-      corridorBright9: inDeadEnd
-        ? [0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10]
-        : [0.12, 0.12, 0.14, 0.18, 0.20, 0.28, 0.65, 0.78, 0.85],
-      corridorRoad9: [0.05, 0.05, 0.05, 0.06, 0.06, 0.08, 0.12, 0.16, 0.20],
+      corridorRoad9: inDeadEnd
+        ? [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02]
+        : [0.02, 0.02, 0.03, 0.04, 0.05, 0.08, 0.22, 0.34, 0.42],
+      corridorDepth9: inDeadEnd
+        ? [0.18, 0.16, 0.15, 0.14, 0.14, 0.14, 0.15, 0.16, 0.18]
+        : [0.25, 0.28, 0.32, 0.35, 0.38, 0.55, 0.78, 0.88, 0.92],
       minimapGeo: { roadAhead: 0.0, landConf: 0.9, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
       traffic: { egoCarVisible: true, egoCarCoverage: 0.38 },
       mlAct: { lx: 0.0, r2: 0.65, l2: 0.0, buttons: [] },
@@ -779,6 +779,7 @@ function runFixture11IndoorGarageEscape() {
         bev3dVoxelActive: true,
         bevSubVersion: "3.7-persistent-64m",
         grid112x64Base64: inDeadEnd ? deadEndBayB64 : pillarAisleB64,
+        egoSpeed: inDeadEnd ? 0.2 : 3.2,
         overheadCells: 280,
         staticCells: 340,
         dynCells: 0,
@@ -820,19 +821,18 @@ function runFixture11IndoorGarageEscape() {
   }
   stats.vehAisleMeanLx = aisleLxN > 0 ? Number((aisleLxSum / aisleLxN).toFixed(3)) : 0.0;
 
-  // --- Part 11B: On-Foot Multi-Story Parking Garage Trap Trigger + WalkedFlat==48 Walk-Out ---
+  // --- Part 11B: On-Foot Multi-Story Parking Garage Trap Trigger + WalkedFlat==48 Walk-Out (100% live Swift schema!) ---
   const MZ = sandbox.__FSM_MOUSE_MAZE__;
+  // Verify exact Swift Metal encoding contract: overhead ceiling (235) is pass-through, static wall (55) is solid!
+  stats.ceilingEncPassable = Boolean(MZ.isSolidGrid112Code(235) === false && MZ.isSolidGrid112Code(55) === true);
   const tr = MZ.createTrapTracker();
   for (let i = 0; i < 120; i++) {
     const obsTr = {
       dt: 0.05,
       s1: "on_foot",
-      isIndoors: true,
-      s1ActiveStates: ["on_foot", "is_indoors"],
       egoSpeed: 0.02,
       flowMagMean: 0.006,
       roadFrac: 0.03,
-      skyFrac: 0.01,
       waterFrac: 0.0,
       minimapGeo: { roadAhead: 0.0, landConf: 0.9, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
       bev: {
@@ -854,10 +854,10 @@ function runFixture11IndoorGarageEscape() {
   }
 
   const onFootGarageB64 = buildSyntheticBev112Base64((_, fillRect) => {
-    fillRect(-7.5, -6.0, 0.0, 18.0, 120); // left garage wall
-    fillRect(6.0, 7.5, 0.0, 18.0, 120);   // right garage wall
+    fillRect(-7.5, -6.0, 0.0, 18.0, 55);  // left static_3d concrete garage wall (real Metal enc=55!)
+    fillRect(6.0, 7.5, 0.0, 18.0, 55);    // right static_3d concrete garage wall (real Metal enc=55!)
     fillRect(-5.6, -0.5, 1.0, 14.0, 48);  // left side already walked (`walkedFlat == 48`)!
-    // Right corridor (+0.5..+5.6m) is fresh unwalked floor (32) toward bright ramp!
+    fillRect(0.5, 5.5, 1.0, 14.0, 235);   // right corridor under pass-through overhead ceiling (`enc == 235`)!
   });
   sandbox.resetStaticGuards();
   const genFoot = skills.get("mouse_maze_escape")(ctx, { maxDurationSec: 20.0, exitDispM: 10.0, openHoldSec: 1.0 });
@@ -868,19 +868,16 @@ function runFixture11IndoorGarageEscape() {
     const obsF = {
       dt: 0.05,
       s1: "on_foot",
-      isIndoors: stillInside,
-      s1ActiveStates: stillInside ? ["on_foot", "is_indoors"] : ["on_foot"],
       egoSpeed: 0.18,
       flowMagMean: 0.030,
       roadFrac: stillInside ? 0.03 : 0.35,
-      skyFrac: stillInside ? 0.01 : 0.30,
       waterFrac: 0.0,
-      corridorBright9: stillInside
-        ? [0.10, 0.12, 0.14, 0.18, 0.22, 0.35, 0.70, 0.82, 0.90]
-        : [0.75, 0.78, 0.80, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
       corridorRoad9: stillInside
         ? [0.02, 0.02, 0.03, 0.05, 0.08, 0.15, 0.35, 0.45, 0.50]
         : [0.40, 0.45, 0.50, 0.60, 0.65, 0.60, 0.50, 0.45, 0.40],
+      corridorDepth9: stillInside
+        ? [0.22, 0.24, 0.26, 0.30, 0.35, 0.55, 0.80, 0.88, 0.92]
+        : [0.85, 0.88, 0.90, 0.92, 0.92, 0.92, 0.90, 0.88, 0.85],
       minimapGeo: { roadAhead: stillInside ? 0.0 : 0.85, landConf: 0.95, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
       bev: {
         bev3dVoxelActive: true,
@@ -891,7 +888,6 @@ function runFixture11IndoorGarageEscape() {
         leftClearM: stillInside ? 5.5 : 12.0,
         rightClearM: stillInside ? 5.5 : 12.0,
         bestFwdClearM: stillInside ? 11.0 : 18.0,
-        fwdArcClearM: stillInside ? [10.0, 10.5, 11.0, 11.0, 11.0, 10.5, 10.0] : [14, 16, 18, 18, 18, 16, 14],
         cmdArcClearM: stillInside ? 11.0 : 18.0,
         cmdArcBlocked: false,
         frontStaticMax: 0.10,
@@ -1269,6 +1265,7 @@ function evaluateGate(id, name, metrics, checks) {
     ["vehMaxRevL2 <= 0.44", m.vehMaxRevL2 <= 0.44, `got ${m.vehMaxRevL2.toFixed(2)}`],
     ["vehBlk225 == 0", m.vehBlk225 === 0, `got ${m.vehBlk225}`],
     ["vehAisleSteerRight > 0.05 (avoids walkedFlat=48)", m.vehAisleMeanLx > 0.05, `got ${m.vehAisleMeanLx}`],
+    ["ceilingEnc235Passable && staticEnc55Solid", m.ceilingEncPassable === true, `got ${m.ceilingEncPassable}`],
     ["onFootTrig == indoor_parking_garage_escape", m.onFootTrigReason === "indoor_parking_garage_escape", `got ${m.onFootTrigReason}@${m.onFootTrigSec}s`],
     ["onFootGarageExitTicks >= 40", m.onFootGarageExitTicks >= 40, `got ${m.onFootGarageExitTicks}`],
     ["onFootSteerRight > 0.05 (avoids walkedFlat=48)", m.onFootMeanSteerRight > 0.05, `got ${m.onFootMeanSteerRight}`],

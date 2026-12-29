@@ -6215,7 +6215,15 @@
                 typeof MPC_G.detectIndoorGarageMode === "function" &&
                 MPC_G.detectIndoorGarageMode(ctx.obs, bevG, mpcGridG, getawayMpcState, gdtPre)
               );
-              if (mpcGridG !== null || indoorGarageG) {
+              const mpcSummaryFallbackG = Boolean(
+                bevG.bev3dVoxelActive === true &&
+                Array.isArray(bevG.fwdArcClearM) &&
+                bevG.fwdArcClearM.length >= 7 && (
+                  indoorGarageG ||
+                  String(bevG.bevSubVersion || "").indexOf("3.7") === 0
+                )
+              );
+              if (mpcGridG !== null || indoorGarageG || mpcSummaryFallbackG) {
                 const mpcActG = MPC_G.planLatticeMPC(
                   Object.assign({}, ctx.obs, { dt: gdtPre, egoSpeed: egoGHas ? egoGSpd : 0.0 }),
                   getawayMpcState,

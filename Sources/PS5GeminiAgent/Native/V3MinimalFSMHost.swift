@@ -928,7 +928,7 @@ public final class V3MinimalFSMHost {
             "traffic": obs.traffic.toDictionary(),
             "route": obs.route.toDictionary(),
             "minimapGeo": obs.minimapGeo.toDictionary(),
-            "bev": obs.bev25cm.toDictionary(),
+            "bev": obs.bev25cm.toDictionary(includeGridBase64: true),
             "arrowDetected": obs.vehicleFrameDepth.arrowDetected,
             "arrowHeadingDeg": safeFinite(obs.vehicleFrameDepth.arrowHeadingDeg),
             "arrowConfidence": max(0.0, min(1.0, safeFinite(obs.vehicleFrameDepth.arrowConfidence))),
