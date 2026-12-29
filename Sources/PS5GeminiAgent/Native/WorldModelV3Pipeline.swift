@@ -3755,7 +3755,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     // High-rate ring (up to 48 frames / ~0.8s @ 60 FPS) -> resampled at ~66.7ms intervals into 8-slot WorldModel window
     private var ring: [RingEntry] = []
+    // BEV V3.6b.1: Dedicated uncontended lock for causal executed DualSense packet (`~0 µs` on 60 Hz packet thread; NEVER nested with `lock`!)
+    private let execActLock = NSLock()
     private var lastExecAct16 = [Float](repeating: 0.0, count: 16)
+    private var lastExternalExecActionTs: TimeInterval = -999.0
     private var pendingZPreds: [PendingLatentPred] = []
     private var lastPredictTs: TimeInterval = 0
     private var lastOutput: V3PipelineOutput = .empty
@@ -4721,9 +4724,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     public func resetSession(preserveIntentStage: Bool = false) {
         planner.reset(preserveStage: preserveIntentStage)
+        execActLock.withLock {
+            lastExecAct16 = [Float](repeating: 0.0, count: 16)
+            lastExternalExecActionTs = -999.0
+        }
         lock.withLock {
             ring.removeAll(keepingCapacity: true)
-            lastExecAct16 = [Float](repeating: 0.0, count: 16)
             pendingZPreds.removeAll(keepingCapacity: true)
             prevZJepaFlat = nil
             prevVisTs = 0.0
@@ -4792,7 +4798,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     public var lastBrokenRule: String { "" }
 
-    /// Feeds the actual DualSense packet executed by MinimalFSM back into `lastExecAct16` so V3.3 `a_hist` stays strictly causal.
+    /// Feeds the actual DualSense packet dispatched to the PS5 (`MinimalFSM`, `/api/control`, physical DualSense, manual UI, or neutral idle)
+    /// back into `lastExecAct16` via a dedicated uncontended lock (`~0 µs` on the 60 Hz packet thread) so V3.3 `a_hist` & BEV V3.6b odometry stay strictly causal.
     public func recordExecutedAction(
         lx: Int16,
         ly: Int16,
@@ -4800,11 +4807,37 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         ry: Int16,
         r2: UInt8,
         l2: UInt8,
-        buttons: UInt32
+        buttons: UInt32,
+        nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate
     ) {
         let act16 = Self.packAct16(lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2, buttons: buttons)
-        lock.withLock {
+        execActLock.withLock {
             lastExecAct16 = act16
+            lastExternalExecActionTs = nowTs
+        }
+    }
+
+    /// Thread-safe snapshot of the most recent causally executed 16-dim DualSense packet `[lx, ly, rx, ry, r2, l2, ...]`.
+    public var latestExecutedAction16: [Float] {
+        execActLock.withLock { lastExecAct16 }
+    }
+
+    /// BEV V3.6b.1: Commits pure-neural `execAct16` into `lastExecAct16` ONLY when the neural policy actually owns PS5 execution —
+    /// NEVER during `humanTakeover` (passive preview / `/api/control` / DualSense takeover), NEVER during 100% SF takeover,
+    /// and NEVER overriding a fresh 60 Hz hardware packet recorded via `recordExecutedAction(...)` within the last `0.25s`.
+    public func commitStepExecutedActionIfOwned(
+        execAct16: [Float],
+        nowTs: TimeInterval,
+        humanTakeover: Bool,
+        fullSFTakeover: Bool
+    ) {
+        guard !humanTakeover && !fullSFTakeover else { return }
+        execActLock.withLock {
+            let extAge = nowTs - lastExternalExecActionTs
+            let hasFreshExternalExec = (extAge >= -0.05 && extAge <= 0.25)
+            if !hasFreshExternalExec {
+                lastExecAct16 = execAct16
+            }
         }
     }
 
@@ -5487,12 +5520,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let depthArrNow = visOut.featureValue(for: "depth")?.multiArrayValue
         let semArrNow = visOut.featureValue(for: "sem_logits")?.multiArrayValue
         let camGeom = V3CameraPoseGuard.analyzeGeometry(depthArr: depthArrNow, semArr: semArrNow)
+        let snapExecAct3b = execActLock.withLock { lastExecAct16 }
         let (v3Snap, _, camSpinRateNow, s2TargetClsNow): (V3TelemetrySnapshot, Double, Double, Int?) = lock.withLock {
             let dtReal = lastPredictTs > 0 ? max(0.004, min(0.50, nowTs - lastPredictTs)) : 0.016
-            let prevLx = Double(lastExecAct16[0])
-            let prevLy = Double(lastExecAct16[1])
-            let prevRx = Double(lastExecAct16[2])
-            let prevR2 = Double(lastExecAct16[4])
+            let prevLx = Double(snapExecAct3b[0])
+            let prevLy = Double(snapExecAct3b[1])
+            let prevRx = Double(snapExecAct3b[2])
+            let prevR2 = Double(snapExecAct3b[4])
 
             let wd = latentWatchdog.update(
                 zFlat: zVec,
@@ -5671,8 +5705,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
                 return metalBEVSensor.currentGridFrame.snapshot
             }
-            let (prevLxN, prevLyN, prevRxN, prevRyN, prevR2N, prevL2N, depthVerNow, activeTagNow): (Double, Double, Double, Double, Double, Double, String, String) = lock.withLock {
-                (Double(lastExecAct16[0]), Double(lastExecAct16[1]), Double(lastExecAct16[2]), Double(lastExecAct16[3]), Double(lastExecAct16[4]), Double(lastExecAct16[5]), loadedModelDepthVersionTag, liveVitalityActiveTag)
+            let snapExecActBEV = execActLock.withLock { lastExecAct16 }
+            let prevLxN = Double(snapExecActBEV[0])
+            let prevLyN = Double(snapExecActBEV[1])
+            let prevRxN = Double(snapExecActBEV[2])
+            let prevRyN = Double(snapExecActBEV[3])
+            let prevR2N = Double(snapExecActBEV[4])
+            let prevL2N = Double(snapExecActBEV[5])
+            let (depthVerNow, activeTagNow): (String, String) = lock.withLock {
+                (loadedModelDepthVersionTag, liveVitalityActiveTag)
             }
             let gpsTarget = abs(s1.minimapNavSteer) > 0.05
                 ? s1.minimapNavSteer
@@ -5751,19 +5792,18 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             bev25cm: bev25cmSnap
         )
 
-        // Commit pure perception state + default causal action `a[t]` (overwritten by MinimalFSM live execution) + rolling FPS meter
+        // Commit pure perception state + default causal action `a[t]` (ONLY when pure neural owns PS5 execution!) + rolling FPS meter
         let execAct16 = Self.packAct16(
             lx: output.lx, ly: output.ly, rx: output.rx, ry: output.ry,
             r2: output.r2, l2: output.l2, buttons: output.buttons
         )
-        let vitInputFromStep: V3VitalityTelemetryInput = lock.withLock {
+        let (vitInputFromStep, fullSFNowForExecAct): (V3VitalityTelemetryInput, Bool) = lock.withLock {
             lastMinimapVisibleFlag = ruleHints.minimapVisible
             if s1.state != .inVehicle {
                 vehicleEngineConfirmedRunning = false
             } else if s1.motionEma >= 2.8 || s0.egoSpeed >= 0.35 {
                 vehicleEngineConfirmedRunning = true
             }
-            lastExecAct16 = execAct16
             lastPredictTs = nowTs
             lastProcessedFrameKey = frameKey
             hasProcessedFrameKey = true
@@ -5820,8 +5860,14 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             if let firstKeep = inferTimestamps.firstIndex(where: { $0 >= cutoff }), firstKeep > 0 {
                 inferTimestamps.removeFirst(firstKeep)
             }
-            return vitInput
+            return (vitInput, minimalFSMFullSFTakeoverActiveFlag)
         }
+        commitStepExecutedActionIfOwned(
+            execAct16: execAct16,
+            nowTs: nowTs,
+            humanTakeover: humanTakeover,
+            fullSFTakeover: fullSFNowForExecAct
+        )
         _ = liveVitalityTracker.tick(nowSec: nowTs, input: vitInputFromStep)
 
         // 7. Record into V3RolloutRecorder if recording is active (async drop-if-busy, 0ms stall!)
@@ -5852,10 +5898,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         // Update causal action history immediately with human's true control
         let humanAct16 = Self.packAct16(lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2, buttons: buttons)
         let frameKey = frameId ?? UInt64(bitPattern: Int64(ObjectIdentifier(pixelBuffer).hashValue))
-        let prev = lock.withLock { () -> V3PipelineOutput in
+        execActLock.withLock {
             lastExecAct16 = humanAct16
-            return lastOutput
+            lastExternalExecActionTs = nowTs
         }
+        let prev = lock.withLock { lastOutput }
 
         // Run shadow perception on every NEW H.264 frame (keeps 0.5s ring & S1 fresh!)
         let shadow: V3PipelineOutput
@@ -5894,8 +5941,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             modelVersion: shadow.modelVersion.isEmpty ? modelVersionTag : shadow.modelVersion
         )
 
-        lock.withLock {
+        execActLock.withLock {
             lastExecAct16 = humanAct16
+            lastExternalExecActionTs = nowTs
+        }
+        lock.withLock {
             lastOutput = out
         }
 
@@ -6001,10 +6051,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             return [max(-1.0, min(1.0, raw[0])), max(0.0, min(1.0, raw[1])), Self.sigmoid(raw[2])]
         }()
         let shadowDepthArr = visOut.featureValue(for: "depth")?.multiArrayValue
+        let prevRxShadow = execActLock.withLock { Double(lastExecAct16[2]) }
         lock.withLock {
             let dtReal = lastPredictTs > 0 ? max(0.004, min(0.50, nowTs - lastPredictTs)) : 0.016
-            let prevRx = Double(lastExecAct16[2])
-            objectMemoryPool.stepYawAndExpire(rxNorm: prevRx, dtSec: dtReal, nowTs: nowTs)
+            objectMemoryPool.stepYawAndExpire(rxNorm: prevRxShadow, dtSec: dtReal, nowTs: nowTs)
             objectMemoryPool.ingestIfDue(
                 detections: s1.detections.filter { !$0.isEgo },
                 depthArr: shadowDepthArr,
@@ -6062,10 +6112,16 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
                 return metalBEVSensor.currentGridFrame.snapshot
             }
-            let (dtShadow, depthVerNow, shLx, shLy, shRx, shRy, shR2, shL2): (Double, String, Double, Double, Double, Double, Double, Double) = lock.withLock {
+            let snapExecActSh = execActLock.withLock { lastExecAct16 }
+            let shLx = Double(snapExecActSh[0])
+            let shLy = Double(snapExecActSh[1])
+            let shRx = Double(snapExecActSh[2])
+            let shRy = Double(snapExecActSh[3])
+            let shR2 = Double(snapExecActSh[4])
+            let shL2 = Double(snapExecActSh[5])
+            let (dtShadow, depthVerNow): (Double, String) = lock.withLock {
                 (lastPredictTs > 0 ? max(0.004, min(0.25, nowTs - lastPredictTs)) : 0.033,
-                 loadedModelDepthVersionTag,
-                 Double(lastExecAct16[0]), Double(lastExecAct16[1]), Double(lastExecAct16[2]), Double(lastExecAct16[3]), Double(lastExecAct16[4]), Double(lastExecAct16[5]))
+                 loadedModelDepthVersionTag)
             }
             let shCamGeom = V3CameraPoseGuard.analyzeGeometry(depthArr: shadowDepthArr, semArr: visOut.featureValue(for: "sem_logits")?.multiArrayValue)
             let shPitchEstDeg: Double = {
@@ -10413,9 +10469,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         audioSnapshot: V3AudioSnapshot = .empty,
         minimapNav: V3MinimapNavSnapshot = .empty
     ) -> ([String: MLFeatureValue]?, Int) {
-        lock.withLock {
+        let snapExecActRing = execActLock.withLock { lastExecAct16 }
+        return lock.withLock {
             // Keep up to 48 high-rate entries (~0.8s at 60 FPS) so 0.5s resampling always has exact targets!
-            ring.append(RingEntry(ts: nowTs, z: zVec, prevAct16: lastExecAct16))
+            ring.append(RingEntry(ts: nowTs, z: zVec, prevAct16: snapExecActRing))
             if ring.count > 48 {
                 ring.removeFirst(ring.count - 48)
             }

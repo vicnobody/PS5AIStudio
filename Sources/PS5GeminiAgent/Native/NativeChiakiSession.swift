@@ -2016,6 +2016,13 @@ public final class NativePS5StudioModel: ObservableObject {
                     appliedKeys: currentKeys
                 )
             )
+            // BEV V3.6b.1: Single source of truth — unconditionally feed every 60 Hz dispatched PS5 packet
+            // (MinimalFSM, `/api/control`, P0 DualSense, manual UI, VLM override, pure neural, or neutral idle/hold)
+            // into `worldModelV3.lastExecAct16` via dedicated uncontended `execActLock` (`~0 µs`).
+            worldModelV3.recordExecutedAction(
+                lx: lx, ly: ly, rx: rx, ry: ry,
+                r2: r2, l2: l2, buttons: buttons, nowTs: nowTs
+            )
             dispatchControllerPacket(buttons: buttons, l2: l2, r2: r2, lx: lx, ly: ly, rx: rx, ry: ry, currentKeys: &currentKeys, nowTs: nowTs)
             return
         }
@@ -2062,6 +2069,10 @@ public final class NativePS5StudioModel: ObservableObject {
 
             decoder.setAIExtractionEnabled(true)
             latestV3Out = worldModelV3.latestOutput
+            worldModelV3.recordExecutedAction(
+                lx: lx, ly: ly, rx: rx, ry: ry,
+                r2: r2, l2: l2, buttons: buttons, nowTs: nowTs
+            )
             kickV3PassivePreview(pbNow: pbNow, projDir: projDir)
         } else {
             if isHumanTakingOver && (nowTs - lastHumanActiveTime > 0.65) {
@@ -2081,6 +2092,10 @@ public final class NativePS5StudioModel: ObservableObject {
                 v3VLMOverrideButtonMask = 0
                 decoder.setAIExtractionEnabled(true)
                 latestV3Out = worldModelV3.latestOutput
+                worldModelV3.recordExecutedAction(
+                    lx: lx, ly: ly, rx: rx, ry: ry,
+                    r2: r2, l2: l2, buttons: buttons, nowTs: nowTs
+                )
                 kickV3PassivePreview(pbNow: pbNow, projDir: projDir)
             } else if isAIRunning || isConnected {
                 let inPauseToPlanHandshake = (
@@ -2337,7 +2352,7 @@ public final class NativePS5StudioModel: ObservableObject {
                             }
                             worldModelV3.recordExecutedAction(
                                 lx: lx, ly: ly, rx: rx, ry: ry,
-                                r2: r2, l2: l2, buttons: buttons
+                                r2: r2, l2: l2, buttons: buttons, nowTs: nowTs
                             )
                         } else if allowLegacyRuleBasedOutput && cachedOut.valid {
                             lx = cachedOut.lx; ly = cachedOut.ly; rx = cachedOut.rx; ry = cachedOut.ry
@@ -2725,6 +2740,13 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
 
+        // BEV V3.6b.1: Single source of truth — unconditionally feed every 60 Hz dispatched PS5 packet
+        // (MinimalFSM, `/api/control`, P0 DualSense, manual UI, VLM override, pure neural, or neutral idle/hold)
+        // into `worldModelV3.lastExecAct16` via dedicated uncontended `execActLock` (`~0 µs`).
+        worldModelV3.recordExecutedAction(
+            lx: lx, ly: ly, rx: rx, ry: ry,
+            r2: r2, l2: l2, buttons: buttons, nowTs: nowTs
+        )
         dispatchControllerPacket(buttons: buttons, l2: l2, r2: r2, lx: lx, ly: ly, rx: rx, ry: ry, currentKeys: &currentKeys, nowTs: nowTs)
     }
 

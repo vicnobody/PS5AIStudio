@@ -2418,4 +2418,106 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertGreaterThan(carSnap.staticCells, 4, "On-foot parked car MUST lock into persistent staticCells (got \(carSnap.staticCells))")
         XCTAssertEqual(carSnap.dynCells, 0, "On-foot parked car MUST NOT smear yellow dynCells (got \(carSnap.dynCells))")
     }
+
+    /// BEV V3.6b.1 regression: proves un-executed neural `mlAct` (`lx=+0.988, ly=+0.041`) can NEVER clobber
+    /// `lastExecAct16` during `humanTakeover` (`/api/control`, physical DualSense, passive preview), 100% SF takeover,
+    /// or fresh 60 Hz hardware action recording — and that BEV on-foot `egoSpeedMps` strictly tracks true `appliedAction`
+    /// (`~1.59 m/s` forward @ `ly=-0.65`, `0.00 m/s` during neutral hold!).
+    func testV36b1CausalExecutedActionIsolationAndOnFootBEVSpeed() throws {
+        let pipeline = WorldModelV3Pipeline()
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+
+        // Exact phantom `mlAct` observed in live `sandbox_walk_probe_v36b_live/telemetry.jsonl`:
+        // `lx=+0.9878, ly=+0.0411, r2=0` (previously produced phantom 1.432 m/s sideways strafe!).
+        let phantomMlAct = WorldModelV3Pipeline.packAct16(
+            lx: Int16(clamping: Int((0.9878 * 32767.0).rounded())),
+            ly: Int16(clamping: Int((0.0411 * 32767.0).rounded())),
+            rx: 0, ry: 0, r2: 0, l2: 0, buttons: 0
+        )
+
+        // 1) `/api/control` walk_fwd (`ly = -0.65, lx = 0`): `humanTakeover == true` MUST reject phantom `mlAct`!
+        let t0: TimeInterval = 1000.0
+        let walkLyInt = Int16(clamping: Int((-0.65 * 32767.0).rounded()))
+        pipeline.recordExecutedAction(lx: 0, ly: walkLyInt, rx: 0, ry: 0, r2: 0, l2: 0, buttons: 0, nowTs: t0)
+        pipeline.commitStepExecutedActionIfOwned(
+            execAct16: phantomMlAct,
+            nowTs: t0 + 0.016,
+            humanTakeover: true,
+            fullSFTakeover: false
+        )
+        let actAfterPassive = pipeline.latestExecutedAction16
+        XCTAssertEqual(Double(actAfterPassive[0]), 0.0, accuracy: 1e-4, "humanTakeover step MUST NOT clobber lx with phantom mlAct (+0.988)")
+        XCTAssertEqual(Double(actAfterPassive[1]), -0.65, accuracy: 1e-3, "humanTakeover step MUST preserve true applied ly=-0.65")
+
+        // 2) 100% SF takeover (`fullSFTakeover == true`) AND fresh 60 Hz packet (`extAge <= 0.25s`) MUST ALSO reject phantom `mlAct`!
+        pipeline.commitStepExecutedActionIfOwned(
+            execAct16: phantomMlAct,
+            nowTs: t0 + 0.032,
+            humanTakeover: false,
+            fullSFTakeover: true
+        )
+        pipeline.commitStepExecutedActionIfOwned(
+            execAct16: phantomMlAct,
+            nowTs: t0 + 0.048,
+            humanTakeover: false,
+            fullSFTakeover: false
+        )
+        let actAfterSF = pipeline.latestExecutedAction16
+        XCTAssertEqual(Double(actAfterSF[0]), 0.0, accuracy: 1e-4, "100% SF / fresh 60Hz exec MUST NOT be clobbered by mlAct")
+        XCTAssertEqual(Double(actAfterSF[1]), -0.65, accuracy: 1e-3)
+
+        // Feed the preserved causal action into real Metal BEV V3.6b sensor -> must report ~1.59 m/s forward (NOT 1.43 m/s strafe!)
+        let walkSnap = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.29, flowMagMean: 0.0085, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: Double(actAfterSF[4]), l2Norm: Double(actAfterSF[5]),
+            gpsTarget: 0.0, dtSec: 0.020, nowTs: t0 + 0.050,
+            lxNorm: Double(actAfterSF[0]), lyNorm: Double(actAfterSF[1]),
+            rxNorm: Double(actAfterSF[2]), ryNorm: Double(actAfterSF[3]),
+            isOnFoot: true
+        )
+        XCTAssertEqual(walkSnap.egoSpeedMps, 0.65 * 2.45, accuracy: 0.03,
+                       "BEV on-foot speed must track true ly=-0.65 (~1.5925 m/s), NOT phantom mlAct strafe (1.43 m/s); got \(walkSnap.egoSpeedMps)")
+        XCTAssertFalse(walkSnap.wallPinZeroMotion)
+
+        // 3) Neutral hold (`contact_hold` / `post_hold`, `appliedAction = 0`) while phantom `mlAct` still predicts `lx=+0.988`:
+        //    `lastExecAct16` MUST stay zero and BEV `egoSpeedMps` MUST drop cleanly to `0.00 m/s`!
+        let t1 = t0 + 5.0
+        pipeline.recordExecutedAction(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: 0, nowTs: t1)
+        pipeline.commitStepExecutedActionIfOwned(
+            execAct16: phantomMlAct,
+            nowTs: t1 + 0.016,
+            humanTakeover: true,
+            fullSFTakeover: false
+        )
+        let actHold = pipeline.latestExecutedAction16
+        XCTAssertEqual(Double(actHold[0]), 0.0, accuracy: 1e-6, "Hold must keep lx=0.0 despite phantom mlAct")
+        XCTAssertEqual(Double(actHold[1]), 0.0, accuracy: 1e-6, "Hold must keep ly=0.0 despite phantom mlAct")
+
+        let holdSnap = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.16, flowMagMean: 0.0067, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: Double(actHold[4]), l2Norm: Double(actHold[5]),
+            gpsTarget: 0.0, dtSec: 0.020, nowTs: t1 + 0.020,
+            lxNorm: Double(actHold[0]), lyNorm: Double(actHold[1]),
+            rxNorm: Double(actHold[2]), ryNorm: Double(actHold[3]),
+            isOnFoot: true
+        )
+        XCTAssertEqual(holdSnap.egoSpeedMps, 0.0, accuracy: 1e-6,
+                       "Neutral hold MUST report 0.00 m/s BEV speed (got \(holdSnap.egoSpeedMps))")
+        XCTAssertTrue(holdSnap.wallPinZeroMotion)
+
+        // 4) Standalone pure-neural ownership (no fresh external action, `!humanTakeover && !fullSFTakeover`) DOES commit `execAct16`:
+        pipeline.resetSession()
+        pipeline.commitStepExecutedActionIfOwned(
+            execAct16: phantomMlAct,
+            nowTs: t1 + 2.0,
+            humanTakeover: false,
+            fullSFTakeover: false
+        )
+        let actPureNeural = pipeline.latestExecutedAction16
+        XCTAssertEqual(Double(actPureNeural[0]), 0.9878, accuracy: 1e-3, "Standalone pure-neural mode must still commit its own execAct16")
+    }
 }
