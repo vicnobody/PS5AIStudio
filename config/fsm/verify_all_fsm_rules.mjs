@@ -79,6 +79,7 @@ const SKILL_FILES = [
   "qte_mash_square.js",
   "qte_prompt_guard.js",
   "qte_switch_seat.js",
+  "mouse_maze_escape.js",
   "skill_lock_and_approach.js",
   "skill_survival_sf.js",
   "steal_car.js",
@@ -31428,6 +31429,279 @@ test("Pit Stop 271 (FSM v222 #2150/#2151 — Zero Remaining CBF Leaks in `steal_
   }
   assert.ok(runRes && runRes.reason === "false_in_vehicle_on_foot", `running unconfirmed on_foot MUST exit at 2.0s, got ${JSON.stringify(runRes)}`);
   assert.ok(runTick >= 18 && runTick <= 22, `expected 2.0s exit, got tick=${runTick}`);
+});
+
+test("Pit Stop 272 (FSM v223 #2157 — Mouse-in-a-Maze On-Foot Escape `mouse_maze_escape`): (a) 2D raycast 3-sided U-shaped dead-end alley marks dead-end, pivots out, and escapes (`escaped===true, netDispM>=10`, 0 revisits), (b) enclosed 12m×12m parking lot with 1 narrow 3.5m East exit gate hugs perimeter and escapes through gate, (c) closed 6m×6m inner-loop flips handedness (`Right-Hand -> Left-Hand`, `handednessFlips>=1`), (d) sky-stare (+16°) & floor-nadir (-45°) Step A horizon cure (`stage:'qte_lockpick'`, `ry=+0.42/-0.42`, 0 K6) + single boxed-in vault (`stage:'qte_mash_square'`, 0 K6), (e) strict non-zombie resets on in_vehicle/menu/map/loading/real in_water, (f) `updateTrapTracker` trigger matrix & `lock_and_approach_target` BEV integration (0 K6, 0 r2+l2, 0 NaN)!", () => {
+  // Genuine 2D wall-segment raycast simulator (zero shortcuts: real ray-segment distance + circle-segment body collision!)
+  function raySegDist(ox, oy, dx, dy, x1, y1, x2, y2) {
+    const sx = x2 - x1, sy = y2 - y1;
+    const denom = dx * sy - dy * sx;
+    if (Math.abs(denom) < 1e-9) return 32.0;
+    const qx = x1 - ox, qy = y1 - oy;
+    const t = (qx * sy - qy * sx) / denom;
+    const u = (qx * dy - qy * dx) / denom;
+    if (t >= 0.0 && u >= -1e-6 && u <= 1.0 + 1e-6) return Math.min(32.0, t);
+    return 32.0;
+  }
+  function pointSegDist(px, py, x1, y1, x2, y2) {
+    const vx = x2 - x1, vy = y2 - y1;
+    const len2 = vx * vx + vy * vy;
+    const t = len2 > 1e-9 ? Math.max(0, Math.min(1, ((px - x1) * vx + (py - y1) * vy) / len2)) : 0;
+    return Math.hypot(px - (x1 + t * vx), py - (y1 + t * vy));
+  }
+  function castRay(ox, oy, angRad, walls) {
+    const dx = Math.sin(angRad), dy = Math.cos(angRad);
+    let best = 24.0;
+    for (const [x1, y1, x2, y2] of walls) {
+      const d = raySegDist(ox, oy, dx, dy, x1, y1, x2, y2);
+      if (d < best) best = d;
+    }
+    return best;
+  }
+  function run2DMazeSim({ walls, startX, startY, startHeading = 0, maxDurationSec = 25.0, isOpenStreetFn = null }) {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("mouse_maze_escape", { maxDurationSec, exitDispM: 10.0, openHoldSec: 1.0 });
+    let px = startX, py = startY, heading = startHeading;
+    let lastBlocked = false;
+    const dt = 0.05;
+    const arcDegs = [-48, -32, -16, 0, 16, 32, 48];
+    const traj = [];
+    let res = null;
+    let sawFlipTag = false;
+    for (let stepIdx = 0; stepIdx < Math.ceil(maxDurationSec / dt) + 20; stepIdx++) {
+      const arcs = arcDegs.map((deg) => castRay(px, py, heading + (deg * Math.PI) / 180, walls));
+      const leftClearM = castRay(px, py, heading - (75 * Math.PI) / 180, walls);
+      const rightClearM = castRay(px, py, heading + (75 * Math.PI) / 180, walls);
+      const bestFwdClearM = Math.max(...arcs);
+      const centerClearM = arcs[3];
+      const frontStaticMax = centerClearM < 1.2 ? 0.85 : (centerClearM < 2.2 ? 0.55 : 0.10);
+      const onStreet = isOpenStreetFn ? isOpenStreetFn(px, py) : false;
+      const r = h.tick(makeObs({
+        dt,
+        s1: "on_foot",
+        motion: lastBlocked ? 0.1 : 3.0,
+        egoSpeed: lastBlocked ? 0.0 : 0.15,
+        flowMagMean: lastBlocked ? 0.002 : 0.02,
+        roadFrac: onStreet ? 0.45 : 0.02,
+        waterFrac: 0.0,
+        mlAct: {},
+        bev: {
+          bev3dVoxelActive: true,
+          fwdArcClearM: arcs,
+          leftClearM,
+          rightClearM,
+          bestFwdClearM,
+          cmdArcClearM: centerClearM,
+          cmdArcBlocked: centerClearM < 2.0,
+          frontStaticMax,
+          pitchDeg: 0.0,
+          wallPinZeroMotion: lastBlocked,
+        },
+      }));
+      if (r.done) { res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0, `2D maze sim K6 mask violation: ${JSON.stringify(r.flags.lastMaskedInputs)}`);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "0% r2+l2");
+      for (const k of ["lx", "ly", "rx", "ry", "r2", "l2"]) assert.ok(Number.isFinite(Number(r.action[k] || 0)), "0 NaN");
+      if (r.action.tag === "pos:mouse_maze_flip_hand") sawFlipTag = true;
+
+      // Integrate 2D player motion with genuine 0.45m body-wall collision (honest zero-speed feedback if blocked!)
+      const rx = Number(r.action.rx) || 0;
+      const ly = Number(r.action.ly) || 0;
+      heading += rx * 2.1 * dt;
+      lastBlocked = false;
+      if (ly < -0.2) {
+        const speed = (Array.isArray(r.action.buttons) && r.action.buttons.includes("cross")) ? 3.2 : 2.2;
+        const nx = px + Math.sin(heading) * speed * Math.abs(ly) * dt;
+        const ny = py + Math.cos(heading) * speed * Math.abs(ly) * dt;
+        let hit = false;
+        for (const [x1, y1, x2, y2] of walls) {
+          if (pointSegDist(nx, ny, x1, y1, x2, y2) < 0.45) { hit = true; break; }
+        }
+        if (!hit) { px = nx; py = ny; } else { lastBlocked = true; }
+      }
+      traj.push({ x: px, y: py, h: heading, tag: r.action.tag });
+    }
+    return { res, px, py, traj, sawFlipTag };
+  }
+
+  // (a) Closed 3-sided U-shaped dead-end alley (`x ∈ [-2, +2], y ∈ [0, +8]`, open mouth at `y = 0` onto open street `y < -1`)
+  const uWalls = [
+    [-2, 0, -2, 8], // West alley wall
+    [2, 0, 2, 8],   // East alley wall
+    [-2, 8, 2, 8],  // North dead-end wall
+  ];
+  const simU = run2DMazeSim({
+    walls: uWalls,
+    startX: 0.0,
+    startY: 6.5,
+    startHeading: 0.0, // facing straight into the North dead-end wall!
+    maxDurationSec: 25.0,
+    isOpenStreetFn: (_x, y) => y < -1.0,
+  });
+  assert.ok(simU.res && simU.res.escaped === true && simU.res.reason === "escaped_maze",
+    `U-maze MUST escape cleanly, got ${JSON.stringify(simU.res)} final=(${simU.px.toFixed(2)},${simU.py.toFixed(2)})`);
+  assert.ok(simU.res.netDispM >= 10.0, `U-maze netDispM must be >=10m, got ${simU.res.netDispM}`);
+  assert.ok(simU.res.deadEndsMarked >= 1, `U-maze must mark dead-end cell, got ${simU.res.deadEndsMarked}`);
+  assert.ok(simU.py < -1.0, `U-maze must exit south of alley mouth y=0, got py=${simU.py.toFixed(2)}`);
+  // Verify ZERO revisits back into the deep dead-end (`y > 5.0`) after leaving (`y < 2.0`)!
+  let leftAlley = false, revisitedDeadEnd = false;
+  for (const pt of simU.traj) {
+    if (pt.y < 2.0) leftAlley = true;
+    if (leftAlley && pt.y > 5.0) revisitedDeadEnd = true;
+  }
+  assert.equal(revisitedDeadEnd, false, "mouse_maze_escape must NEVER re-enter a dead-end alley once escaped!");
+
+  // (b) Enclosed 12m × 12m parking lot (`x ∈ [-6, +6], y ∈ [-6, +6]`) with ONE narrow 3.5m exit gate on East wall (`y ∈ [-1.75, +1.75]`)
+  const lotWalls = [
+    [-6, -6, 6, -6],     // South wall
+    [-6, 6, 6, 6],       // North wall
+    [-6, -6, -6, 6],     // West wall
+    [6, -6, 6, -1.75],   // East wall lower
+    [6, 1.75, 6, 6],     // East wall upper (3.5m exit gate in [-1.75, +1.75]!)
+  ];
+  const simLot = run2DMazeSim({
+    walls: lotWalls,
+    startX: 0.0,
+    startY: 0.0,
+    startHeading: 0.0, // facing North, away from the East exit gate!
+    maxDurationSec: 30.0,
+    isOpenStreetFn: (x, _y) => x > 7.0,
+  });
+  assert.ok(simLot.res && simLot.res.escaped === true && simLot.res.reason === "escaped_maze",
+    `12m×12m parking lot with 1 narrow East exit MUST escape, got ${JSON.stringify(simLot.res)} final=(${simLot.px.toFixed(2)},${simLot.py.toFixed(2)})`);
+  assert.ok(simLot.px > 6.5, `must exit cleanly through East gate x=+6, got px=${simLot.px.toFixed(2)}`);
+
+  // (c) Closed 6m × 6m inner-loop courtyard (no exit) -> stagnantVisitedSec >= 10s flips handedness (`Right-Hand -> Left-Hand`)!
+  const closedBox = [
+    [-3, -3, 3, -3],
+    [-3, 3, 3, 3],
+    [-3, -3, -3, 3],
+    [3, -3, 3, 3],
+  ];
+  const simLoop = run2DMazeSim({
+    walls: closedBox,
+    startX: 0.0,
+    startY: 0.0,
+    startHeading: 0.0,
+    maxDurationSec: 25.0,
+  });
+  assert.ok(simLoop.res && simLoop.res.handednessFlips >= 1,
+    `closed inner-loop must flip handedness after >=10s stagnant, got ${JSON.stringify(simLoop.res)}`);
+  assert.equal(simLoop.sawFlipTag, true, "expected pos:mouse_maze_flip_hand tag on handedness flip");
+
+  // (d) Step A Sky-Stare (+16°) & Floor-Nadir (-45°) Horizon Cure (`stage: "qte_lockpick"`, 0 K6) + Single Boxed-In Vault (`qte_mash_square`, 0 K6)
+  const hPitch = createHost({ matcher: () => 0.0 });
+  hPitch.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+  const rSky = hPitch.tick(makeObs({
+    dt: 0.05, s1: "on_foot", motion: 1.0,
+    bev: { pitchDeg: 16.0, bestFwdClearM: 0.5, frontStaticMax: 0.80, leftClearM: 0.5, rightClearM: 0.5 },
+  }));
+  assert.equal(rSky.action.stage, "qte_lockpick");
+  assert.equal(rSky.action.tag, "pos:mouse_maze_pitch_level");
+  assert.equal(rSky.action.ry, 0.42, "sky-stare (+16°) must pitch DOWN with ry=+0.42");
+  assert.equal(rSky.action.lx, 0);
+  assert.equal(rSky.action.ly, 0);
+  assert.equal(rSky.flags.lastMaskedInputs.length, 0);
+
+  const hNadir = createHost({ matcher: () => 0.0 });
+  hNadir.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+  const rNad = hNadir.tick(makeObs({
+    dt: 0.05, s1: "on_foot", motion: 1.0,
+    bev: { pitchDeg: -45.0, bestFwdClearM: 0.5, frontStaticMax: 0.80, leftClearM: 0.5, rightClearM: 0.5 },
+  }));
+  assert.equal(rNad.action.stage, "qte_lockpick");
+  assert.equal(rNad.action.ry, -0.42, "floor-nadir (-45°) must pitch UP with ry=-0.42");
+  assert.equal(rNad.flags.lastMaskedInputs.length, 0);
+
+  // Single boxed-in low-obstacle vault (`bfc<1.5 && left<1.5 && right<1.5` for >=2.0s)
+  const hVault = createHost({ matcher: () => 0.0 });
+  hVault.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+  let vaultTicks = 0;
+  for (let i = 0; i < 65; i++) {
+    const rv = hVault.tick(makeObs({
+      dt: 0.05, s1: "on_foot", motion: 1.0,
+      bev: { pitchDeg: 0.0, bestFwdClearM: 0.8, leftClearM: 0.8, rightClearM: 0.8, fwdArcClearM: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8], frontStaticMax: 0.85 },
+    }));
+    assert.equal(rv.flags.lastMaskedInputs.length, 0);
+    if (rv.action.tag === "pos:mouse_maze_vault") {
+      assert.equal(rv.action.stage, "qte_mash_square");
+      assert.deepEqual(Array.from(rv.action.buttons), ["square"]);
+      assert.equal(rv.action.lx, 0);
+      assert.equal(rv.action.ly, 0);
+      vaultTicks++;
+    }
+  }
+  assert.ok(vaultTicks >= 2 && vaultTicks <= 8, `single vault must trigger once cleanly (~0.22s), got ${vaultTicks} ticks`);
+
+  // (e) Strict non-zombie resets on in_vehicle / menu / map / loading / real in_water (AND fake sky-stare in_water stays alive!)
+  for (const st of ["in_vehicle", "menu", "map", "loading"]) {
+    const hInt = createHost({ matcher: () => 0.0 });
+    hInt.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+    const ri = hInt.tick(makeObs({ dt: 0.05, s1: st }));
+    assert.equal(ri.done, true, `must exit immediately on ${st}`);
+    assert.equal(ri.result.reason, `interrupt:${st}`);
+    assert.equal(ri.result.escaped, false);
+  }
+  const hRealW = createHost({ matcher: () => 0.0 });
+  hRealW.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+  const rRealW = hRealW.tick(makeObs({ dt: 0.05, s1: "in_water", waterFrac: 0.45 }));
+  assert.equal(rRealW.done, true);
+  assert.equal(rRealW.result.reason, "interrupt_in_water");
+
+  const hFakeSkyW = createHost({ matcher: () => 0.0 });
+  hFakeSkyW.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+  const rFakeW = hFakeSkyW.tick(makeObs({
+    dt: 0.05, s1: "in_water", waterFrac: 0.0,
+    bev: { pitchDeg: 14.0, bestFwdClearM: 0.5, frontStaticMax: 0.70 },
+  }));
+  assert.equal(rFakeW.done, false, "fake sky-stare in_water (wf=0, pitch=+14°) must NOT abort sky-stare pitch cure!");
+  assert.equal(rFakeW.action.tag, "pos:mouse_maze_pitch_level");
+
+  // (f) `updateTrapTracker` trigger matrix + end-to-end `lock_and_approach_target` BEV integration
+  const hTr = createHost({ matcher: () => 0.0 });
+  const MM = hTr.sandbox.globalThis.__FSM_MOUSE_MAZE__;
+  // (f1) Repeated pin (>=2 in 15s)
+  const tr1 = MM.createTrapTracker();
+  MM.recordPinEvent(tr1);
+  MM.recordPinEvent(tr1);
+  const resPin = MM.updateTrapTracker(tr1, { s1: "on_foot", bev: { bestFwdClearM: 1.0, frontStaticMax: 0.7 } }, 0.05, { ly: -0.9 });
+  assert.equal(resPin.trigger, true);
+  assert.equal(resPin.reason, "repeated_pin_bounce");
+  // Non-zombie reset on in_vehicle clears all pins!
+  const resRst = MM.updateTrapTracker(tr1, { s1: "in_vehicle" }, 0.05, {});
+  assert.equal(resRst.trigger, false);
+  assert.equal(tr1.pinTimes.length, 0);
+
+  // (f2) Zero false positives on open street walking for 20s
+  const trOpen = MM.createTrapTracker();
+  for (let i = 0; i < 200; i++) {
+    const rOpen = MM.updateTrapTracker(trOpen, {
+      s1: "on_foot", roadFrac: 0.55, waterFrac: 0.0, egoSpeed: 0.16, flowMagMean: 0.025,
+      bev: { pitchDeg: 0.0, bestFwdClearM: 12.0, frontStaticMax: 0.05, wallPinZeroMotion: false },
+    }, 0.10, { ly: -0.95, rx: 0.0 });
+    assert.equal(rOpen.trigger, false, `open street walking must NEVER trigger maze trap (step ${i})`);
+  }
+
+  // (f3) Integration: `lock_and_approach_target` with sky-stare BEV alcove trap automatically invokes `mouse_maze_escape`!
+  const hIntLock = createHost({ matcher: () => 0.0 });
+  hIntLock.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let sawMazeInLock = false;
+  for (let i = 0; i < 65; i++) {
+    const rl = hIntLock.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 1.0, egoSpeed: 0.01, flowMagMean: 0.008, roadFrac: 0.0, waterFrac: 0.0, vehFrac: 0.0,
+      upperHoodLCR: [0.60, 0.60, 0.60],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      bev: { pitchDeg: 14.0, bestFwdClearM: 0.8, leftClearM: 0.8, rightClearM: 0.8, frontStaticMax: 0.72, wallPinZeroMotion: true },
+    }));
+    if (rl.done) break;
+    assert.equal(rl.flags.lastMaskedInputs.length, 0);
+    if (String(rl.action.tag || "").startsWith("pos:mouse_maze_")) {
+      sawMazeInLock = true;
+      break;
+    }
+  }
+  assert.equal(sawMazeInLock, true, "lock_and_approach_target with sky-stare alcove BEV must escalate to mouse_maze_escape!");
 });
 
 let passed = 0;

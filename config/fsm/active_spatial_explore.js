@@ -1313,7 +1313,17 @@
           const detourPrefYaw = wrapAngleRad(grid.egoYaw + openTurnSign * 1.15);
           plan = pickExplorationWaypointAndPath(grid, ctx.obs || {}, detourPrefYaw);
           pathStepIdx = 1;
-          if (conflictsInSpot >= 3) break;
+          if (conflictsInSpot >= 3) {
+            if (typeof ctx.call === "function" && globalThis.__FSM_MOUSE_MAZE__) {
+              const mzRem = Math.min(18.0, Math.max(4.0, maxDurationSec - elapsed));
+              const mzResSp = yield* ctx.call("mouse_maze_escape", { maxDurationSec: mzRem });
+              if (mzResSp && Number.isFinite(Number(mzResSp.elapsed))) {
+                elapsed += Number(mzResSp.elapsed);
+              }
+              grid.recenterOnEgo();
+            }
+            break;
+          }
 
           // v214b (#2066): Execute a crisp `pos:spatial_conflict_detour_turn` (`ly=0, rx=±0.42`, K6-clean `stage:"on_foot"`,
           // capped `1.35s` until aligned `<= 25°` to new A* detour heading OR open BEV `bfc >= 2.5m && fs < 0.45`)

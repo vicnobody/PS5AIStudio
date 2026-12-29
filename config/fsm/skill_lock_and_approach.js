@@ -926,6 +926,10 @@
     let onFootBevPinTurnSign = 1.0;
     let onFootBevPinCount = 0;
     let sameSpotMoveClearSec = 0.0;
+    const __MM_LOCK = globalThis.__FSM_MOUSE_MAZE__ || null;
+    const mazeTracker = (__MM_LOCK && typeof __MM_LOCK.createTrapTracker === "function")
+      ? __MM_LOCK.createTrapTracker()
+      : null;
     function readObsBevLock(oB) {
       if (!oB || typeof oB !== "object") return null;
       if (oB.bev && typeof oB.bev === "object") return oB.bev;
@@ -3131,6 +3135,9 @@
               ? (CORRIDOR_X[bestOpenIdx] >= 0 ? 1.0 : -1.0)
               : (corridor.hood[2] >= corridor.hood[0] ? 1.0 : -1.0);
             let hpt = 0.0;
+            if (mazeTracker && __MM_LOCK && typeof __MM_LOCK.recordPinEvent === "function") {
+              __MM_LOCK.recordPinEvent(mazeTracker);
+            }
             while (hpt < 2.0 && totalElapsed < o.timeoutSec) {
               yield {
                 lx: round4(clamp(hugPivotSign * 0.82, -0.85, 0.85)),
@@ -3151,6 +3158,34 @@
           }
         } else if (flowHug >= 0.025 || !nearWallHug) {
           wallHugEscapeSec = 0.0;
+        }
+      }
+
+      // FSM v223 (#2157 Vic 17:30 CST — "Mouse-in-a-Maze" On-Foot Escape `mouse_maze_escape`):
+      // Escalates repeated pin bounces (`>=2` in `15s`), sky-stare/nadir wall-corner traps (`>=1.8s`), or
+      // low-displacement corner traps (`<3.5m` in `12s`) into Right-Hand Wall-Follower + Tremaux Breadcrumb Grid!
+      // Gated on live BEV telemetry (`readObsBevLock(obs) !== null`) & non-docking so legacy non-BEV tests stay bit-exact.
+      if (mazeTracker && __MM_LOCK && typeof __MM_LOCK.updateTrapTracker === "function") {
+        const bevMaze = readObsBevLock(obs);
+        if (bevMaze && phase !== "dock_at_door" && Number(obs.qteCls) !== 1 && closeContactStreakSec < 0.04) {
+          const mzCheck = __MM_LOCK.updateTrapTracker(mazeTracker, obs, dtProbe, { ly: -0.5, rx: 0.0 });
+          if (mzCheck && mzCheck.trigger && typeof ctx.call === "function") {
+            track.locked = false;
+            track.dipStreak = 0;
+            phase = "acquire_target";
+            const mzBudget = Math.min(25.0, Math.max(4.0, o.timeoutSec - totalElapsed));
+            const mzRes = yield* ctx.call("mouse_maze_escape", { maxDurationSec: mzBudget });
+            if (mzRes && Number.isFinite(Number(mzRes.elapsed))) {
+              totalElapsed += Number(mzRes.elapsed);
+            }
+            if (typeof __MM_LOCK.resetTrapTracker === "function") {
+              __MM_LOCK.resetTrapTracker(mazeTracker);
+            }
+            mazeTracker.cooldownSec = 4.0;
+            continue;
+          }
+        } else if (!isOnFootOrFakeTealWallObs(obs) && typeof __MM_LOCK.resetTrapTracker === "function") {
+          __MM_LOCK.resetTrapTracker(mazeTracker);
         }
       }
 
@@ -3718,6 +3753,9 @@
 
       function* runOnFootBevPinBreakout(obsInit, corrInit) {
         onFootBevPinCount++;
+        if (mazeTracker && __MM_LOCK && typeof __MM_LOCK.recordPinEvent === "function") {
+          __MM_LOCK.recordPinEvent(mazeTracker);
+        }
         const bevI = readObsBevLock(obsInit);
         const fsInitB = (bevI && bevI.frontStaticMax !== undefined && bevI.frontStaticMax !== null && Number.isFinite(Number(bevI.frontStaticMax)))
           ? Number(bevI.frontStaticMax) : 0.0;
@@ -3845,6 +3883,9 @@
       function* runSirenImmuneGarageWallPinUturn() {
         const curPatioPinsS = (Number(globalThis.__PATIO_WALL_PIN_COUNT__) || 0) + 1;
         globalThis.__PATIO_WALL_PIN_COUNT__ = curPatioPinsS;
+        if (mazeTracker && __MM_LOCK && typeof __MM_LOCK.recordPinEvent === "function") {
+          __MM_LOCK.recordPinEvent(mazeTracker);
+        }
         const committedHandGw = Number(globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__) || 0;
         const gSignS = (curPatioPinsS >= 2 && committedHandGw !== 0)
           ? (committedHandGw >= 0 ? 1.0 : -1.0)

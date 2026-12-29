@@ -5,12 +5,13 @@
  * Replays compact, version-controlled real-PS5 telemetry fixtures (`config/fsm/fixtures/real_crash_blacklist/*.jsonl.gz`)
  * against the live `config/fsm/` bundle + `fsm_node_overrides.json` + `static_guards.js` in < 5 seconds completely offline.
  *
- * Zero external dependencies. Exits 0 ONLY when ALL 6 real-crash / anti-paralysis gates pass with:
+ * Zero external dependencies. Exits 0 ONLY when ALL 7 real-crash / anti-paralysis / maze-trap gates pass with:
  *   - 0.0000% r2+l2 overlap
- *   - 0 K6 mask violations
+ *   - 0 K6 mask violations (enforced via REAL `config/fsm/static_guards.js` `checkStaticGuards`)
  *   - 0 NaN outputs
  *   - 0 CBF high-throttle / critical-wall bypass leaks
  *   - >= 0.30 open-road cruise throttle (zero false paralysis)
+ *   - Real E285 c05..c06 graffiti wall-corner & sky-stare trap handled by `mouse_maze_escape`
  *
  * Usage:
  *   node config/fsm/crash_regression_gate.mjs
@@ -63,17 +64,28 @@ function createSandbox() {
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  // Set live overrides BEFORE loading scripts & static_guards.js (matching V3MinimalFSMHost.swift!)
+  sandbox.__FSM_OVERRIDES__ = JSON.parse(JSON.stringify(LIVE_OV));
+  // Load REAL static_guards.js so K6 stage masks (`checkStaticGuards`) are genuinely enforced on every tick!
+  const staticGuardsRel = MANIFEST.staticGuardsPath || "config/fsm/static_guards.js";
+  const staticGuardsFile = fs.existsSync(path.resolve(FSM_DIR, "..", "..", staticGuardsRel))
+    ? path.resolve(FSM_DIR, "..", "..", staticGuardsRel)
+    : path.join(FSM_DIR, path.basename(staticGuardsRel));
+  if (!fs.existsSync(staticGuardsFile)) {
+    throw new Error(`Missing required static_guards.js: ${staticGuardsFile}`);
+  }
+  vm.runInContext(fs.readFileSync(staticGuardsFile, "utf8"), sandbox, { filename: path.basename(staticGuardsFile) });
+  if (typeof sandbox.checkStaticGuards !== "function" || typeof sandbox.resetStaticGuards !== "function") {
+    throw new Error(`static_guards.js failed to export checkStaticGuards/resetStaticGuards (${staticGuardsFile})`);
+  }
+  sandbox.resetStaticGuards();
   for (const fname of MANIFEST.scriptPaths) {
     const src = fs.readFileSync(path.join(FSM_DIR, fname), "utf8");
     vm.runInContext(src, sandbox, { filename: fname });
   }
-  sandbox.__FSM_OVERRIDES__ = JSON.parse(JSON.stringify(LIVE_OV));
-  const guards = sandbox.__FSM_STATIC_GUARDS__;
-  if (guards && typeof guards.resetStaticGuards === "function") {
-    guards.resetStaticGuards();
-  }
   const ctx = {
     obs: {},
+    flags: {},
     cv: { match: () => 0.0 },
     call(name, cfg) {
       const fn = skills.get(name);
@@ -81,7 +93,7 @@ function createSandbox() {
       return fn(ctx, cfg || {});
     },
   };
-  return { sandbox, skills, guards, ctx };
+  return { sandbox, skills, ctx };
 }
 
 function isTrueEmptyZeroGrid(bev) {
@@ -104,22 +116,27 @@ function isTrueEmptyZeroGrid(bev) {
   );
 }
 
-function checkActionInvariants(guards, obs, rawAct, stats) {
-  let act = rawAct || {};
-  if (guards && typeof guards.filterAction === "function") {
-    const g = guards.filterAction(obs, act);
-    if (g && g.action) act = g.action;
-    if (g && Array.isArray(g.maskedInputs) && g.maskedInputs.length > 0) {
-      stats.k6 += g.maskedInputs.length;
-    }
-  }
+function checkActionInvariants(sandbox, ctx, obs, rawAct, stats) {
+  const act = Object.assign({ lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], tag: "fsm" }, rawAct || {});
   for (const k of ["lx", "ly", "rx", "ry", "r2", "l2"]) {
     if (!Number.isFinite(Number(act[k] || 0))) stats.nan++;
   }
-  const r2 = Number(act.r2 || 0);
-  const l2 = Number(act.l2 || 0);
-  if (r2 > 0.05 && l2 > 0.05) stats.r2l2++;
-  return act;
+  if (Number(act.r2 || 0) > 0.05 && Number(act.l2 || 0) > 0.05) stats.r2l2++;
+
+  const g = sandbox.checkStaticGuards(obs, act);
+  if (!g || !g.flags || !Array.isArray(g.flags.lastMaskedInputs)) {
+    throw new Error("checkStaticGuards returned invalid result without flags.lastMaskedInputs");
+  }
+  if (ctx) ctx.flags = g.flags;
+  if (g.flags.lastMaskedInputs.length > 0) {
+    stats.k6 += g.flags.lastMaskedInputs.length;
+  }
+  const outAct = (g && g.action) ? g.action : act;
+  for (const k of ["lx", "ly", "rx", "ry", "r2", "l2"]) {
+    if (!Number.isFinite(Number(outAct[k] || 0))) stats.nan++;
+  }
+  if (Number(outAct.r2 || 0) > 0.05 && Number(outAct.l2 || 0) > 0.05) stats.r2l2++;
+  return outAct;
 }
 
 function makeDrivingObs(r, dt, overrides = {}) {
@@ -136,7 +153,7 @@ function makeDrivingObs(r, dt, overrides = {}) {
 
 function runDrivingOptFixture(filename, opts = {}) {
   const rows = loadFixtureRows(filename);
-  const { skills, guards, ctx } = createSandbox();
+  const { sandbox, skills, ctx } = createSandbox();
   const fn = skills.get("opt_a_toggle_shield");
   const gen = fn(ctx, {
     durationSec: 9999,
@@ -186,7 +203,7 @@ function runDrivingOptFixture(filename, opts = {}) {
       stats.ownCarProtected = Boolean(step.value && step.value.ownCarProtected);
       break;
     }
-    const act = checkActionInvariants(guards, obs, step.value, stats);
+    const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
     const r2 = Number(act.r2 || 0);
     const l2 = Number(act.l2 || 0);
     const tg = String(act.tag || "");
@@ -216,7 +233,7 @@ function runDrivingOptFixture(filename, opts = {}) {
 function runFixture02StealGetaway() {
   const rows = loadFixtureRows("02_e285_c07_steal_getaway_wall.jsonl.gz");
   const getawayRows = rows.filter((r) => r.fsmTag === "pos:steal_getaway");
-  const { skills, guards, ctx } = createSandbox();
+  const { sandbox, skills, ctx } = createSandbox();
   const fn = skills.get("steal_and_sell_car");
   const gen = fn(ctx, {
     continuous: false,
@@ -257,7 +274,7 @@ function runFixture02StealGetaway() {
     ctx.obs = obs;
     const step = gen.next();
     if (step.done) break;
-    const act = checkActionInvariants(guards, obs, step.value, stats);
+    const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
     const btns = Array.isArray(act.buttons) ? act.buttons : [];
     if (!inCar) {
       if (btns.includes("triangle")) inCar = true;
@@ -280,7 +297,7 @@ function runFixture02StealGetaway() {
 
 function runFixture05RedSuvStallLoop() {
   const rows = loadFixtureRows("05_e283_c02_red_suv_stall_loop.jsonl.gz");
-  const { sandbox, skills, guards, ctx } = createSandbox();
+  const { sandbox, skills, ctx } = createSandbox();
   const fn = skills.get("active_spatial_explore");
   const gen = fn(ctx, {
     mode: "driving",
@@ -315,7 +332,7 @@ function runFixture05RedSuvStallLoop() {
     ctx.obs = obs;
     const step = gen.next();
     if (step.done) break;
-    const act = checkActionInvariants(guards, obs, step.value, stats);
+    const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
     stats.frames++;
     const tg = String(act.tag || "");
     if (tg.indexOf("pos:spatial_spot_sync") >= 0) stats.spotSync++;
@@ -334,8 +351,89 @@ function runFixture05RedSuvStallLoop() {
   return stats;
 }
 
+function runFixture07AlleyWallCornerTrap() {
+  const rows = loadFixtureRows("07_e285_c05_alley_wall_corner_trap.jsonl.gz");
+  const { sandbox, skills, ctx } = createSandbox();
+  const MM = sandbox.__FSM_MOUSE_MAZE__;
+  if (!MM || typeof MM.createTrapTracker !== "function" || typeof MM.updateTrapTracker !== "function") {
+    throw new Error("__FSM_MOUSE_MAZE__ not registered in sandbox");
+  }
+  const tracker = MM.createTrapTracker();
+  const mazeFn = skills.get("mouse_maze_escape");
+  if (typeof mazeFn !== "function") {
+    throw new Error("mouse_maze_escape skill not registered in sandbox");
+  }
+
+  const stats = {
+    rowsTotal: rows.length,
+    trapTriggered: false,
+    trapReason: "",
+    trapTriggerSec: null,
+    mazeFrames: 0,
+    pitchCureTicks: 0,
+    pivotTicks: 0,
+    followTicks: 0,
+    deadEndsMarked: 0,
+    pitchCures: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  let gen = null;
+  let lastT = null;
+  let startT = null;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const t = Number(r.tSec !== undefined ? r.tSec : i * 0.05);
+    if (startT === null) startT = t;
+    const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.05;
+    lastT = t;
+    const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null);
+    const obs = Object.assign({}, r, {
+      dt,
+      s1: r.s1State || r.s1 || "on_foot",
+      motion: r.motion !== undefined ? r.motion : (r.motionEma !== undefined ? r.motionEma : 0),
+      bev,
+      wallPinZeroMotion: Boolean((bev && bev.wallPinZeroMotion) || r.wallPinZeroMotion),
+    });
+
+    if (!stats.trapTriggered) {
+      const trig = MM.updateTrapTracker(tracker, obs, dt, { ly: -0.95, rx: 0.0 });
+      if (trig && trig.trigger) {
+        stats.trapTriggered = true;
+        stats.trapReason = String(trig.reason || "triggered");
+        stats.trapTriggerSec = Number((t - startT).toFixed(2));
+        gen = mazeFn(ctx, { maxDurationSec: 25.0 });
+      }
+      continue;
+    }
+
+    if (gen) {
+      ctx.obs = obs;
+      const step = gen.next();
+      if (step.done) {
+        if (step.value && typeof step.value === "object") {
+          stats.deadEndsMarked = Math.max(stats.deadEndsMarked, Number(step.value.deadEndsMarked || 0));
+          stats.pitchCures = Math.max(stats.pitchCures, Number(step.value.pitchCures || 0));
+        }
+        // Re-enter on remaining sky-stare portion (c06) so BOTH c05 nadir/wall-corner & c06 sky-stare are exercised!
+        gen = mazeFn(ctx, { maxDurationSec: 25.0 });
+        continue;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, step.value, stats);
+      stats.mazeFrames++;
+      const tg = String(act.tag || "");
+      if (tg === "pos:mouse_maze_pitch_level") stats.pitchCureTicks++;
+      else if (tg === "pos:mouse_maze_pivot" || tg === "pos:mouse_maze_flip_hand") stats.pivotTicks++;
+      else if (tg === "pos:mouse_maze_follow") stats.followTicks++;
+    }
+  }
+  return stats;
+}
+
 // ============================================================================
-// Execute All 6 Permanent Real-PS5 Crash Regression Gates
+// Execute All 7 Permanent Real-PS5 Crash & Trap Regression Gates
 // ============================================================================
 const t0 = Date.now();
 const results = [];
@@ -389,19 +487,41 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
-// Gate 04: E285 c01 Running On-Foot Beside Red Personal SUV
+// Gate 04: E285 c01 Running On-Foot Beside Red Personal SUV (BOTH minT:16.05 mid-blip AND minT:16.24!)
 {
-  const m = runDrivingOptFixture("04_e285_c01_running_onfoot_red_suv.jsonl.gz", {
+  const m1605 = runDrivingOptFixture("04_e285_c01_running_onfoot_red_suv.jsonl.gz", {
+    minT: 16.05,
+    onlyInVehicle: false,
+    vehicleConfirmedDriven: false,
+    exitOnStateChange: true,
+    obsOverrides: { engineRunning: false },
+  });
+  const m1624 = runDrivingOptFixture("04_e285_c01_running_onfoot_red_suv.jsonl.gz", {
     minT: 16.24,
     onlyInVehicle: false,
     vehicleConfirmedDriven: false,
     exitOnStateChange: true,
     obsOverrides: { engineRunning: false },
   });
-  evaluateGate("04", "E285 c01 running on_foot Red SUV exit <=4.5s", m, [
-    ["exited == true", m.exited === true, `got ${m.exited}`],
-    ["exitSec <= 4.5", m.exitSec !== null && m.exitSec <= 4.5, `got ${m.exitSec}s`],
-    ["reason == false_in_vehicle_on_foot", m.exitReason === "false_in_vehicle_on_foot", `got ${m.exitReason}`],
+  const m = {
+    exitSec1605: m1605.exitSec,
+    exitSec: m1624.exitSec,
+    exitReason1605: m1605.exitReason,
+    exitReason: m1624.exitReason,
+    ownCarProtected: Boolean(m1605.ownCarProtected && m1624.ownCarProtected),
+    r2l2: m1605.r2l2 + m1624.r2l2,
+    k6: m1605.k6 + m1624.k6,
+    nan: m1605.nan + m1624.nan,
+  };
+  evaluateGate("04", "E285 c01 Red SUV on_foot exit (16.05 & 16.24)", m, [
+    ["16.05 exited == true", m1605.exited === true, `got ${m1605.exited}`],
+    ["16.05 exitSec <= 4.5", m1605.exitSec !== null && m1605.exitSec <= 4.5, `got ${m1605.exitSec}s`],
+    ["16.05 reason == false_in_vehicle_on_foot", m1605.exitReason === "false_in_vehicle_on_foot", `got ${m1605.exitReason}`],
+    ["16.05 ownCarProtected == true", m1605.ownCarProtected === true, `got ${m1605.ownCarProtected}`],
+    ["16.24 exited == true", m1624.exited === true, `got ${m1624.exited}`],
+    ["16.24 exitSec <= 4.5", m1624.exitSec !== null && m1624.exitSec <= 4.5, `got ${m1624.exitSec}s`],
+    ["16.24 reason == false_in_vehicle_on_foot", m1624.exitReason === "false_in_vehicle_on_foot", `got ${m1624.exitReason}`],
+    ["16.24 ownCarProtected == true", m1624.ownCarProtected === true, `got ${m1624.ownCarProtected}`],
     ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
     ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
     ["NaN == 0", m.nan === 0, `got ${m.nan}`],
@@ -436,6 +556,22 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 07: E285 c05..c06 Graffiti Wall-Corner & Sky-Stare Trap (`mouse_maze_escape`)
+{
+  const m = runFixture07AlleyWallCornerTrap();
+  evaluateGate("07", "E285 c05..c06 wall-corner & sky-stare maze", m, [
+    ["trapTriggered == true", m.trapTriggered === true, `got ${m.trapTriggered}`],
+    ["trapTriggerSec <= 15.0", m.trapTriggerSec !== null && m.trapTriggerSec <= 15.0, `got ${m.trapTriggerSec}s`],
+    ["mazeFrames >= 100", m.mazeFrames >= 100, `got ${m.mazeFrames}`],
+    ["pitchCureTicks >= 5", m.pitchCureTicks >= 5, `got ${m.pitchCureTicks}`],
+    ["pivotTicks >= 10", m.pivotTicks >= 10, `got ${m.pivotTicks}`],
+    ["deadEndsMarked >= 1", m.deadEndsMarked >= 1, `got ${m.deadEndsMarked}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -450,9 +586,11 @@ for (const r of results) {
   } else if (r.id === "02") {
     detail = `f=${m.frames} blk55=${m.blk55} blk225=${m.blk225} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "04") {
-    detail = `exit=${m.exitSec}s reason=${m.exitReason} ownRed=${m.ownCarProtected} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+    detail = `exit16.05=${m.exitSec1605}s exit16.24=${m.exitSec}s reason=${m.exitReason} ownRed=${m.ownCarProtected} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "05") {
     detail = `spotSync=${m.spotSync} memSpots=${m.memSpots} bailouts=${m.deadCarBailouts} tri=${m.dismountTri} walk=${m.walkawayTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "07") {
+    detail = `trig=${m.trapTriggerSec}s(${m.trapReason}) f=${m.mazeFrames} pitch=${m.pitchCureTicks} piv=${m.pivotTicks} fol=${m.followTicks} de=${m.deadEndsMarked} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
