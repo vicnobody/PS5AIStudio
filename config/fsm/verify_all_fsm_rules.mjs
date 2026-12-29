@@ -32954,6 +32954,155 @@ test("FSM v225j (#2359 Pit-Stop #294 — E294 Boulevard fenceDetour Breakout & O
   }
 });
 
+test("FSM v225k (#2368 Pit-Stop #295 — E295 P0/P1 Cures): (a) bev.egoSpeed===0 with wallPinZeroMotion/bev3dVoxelActive trusts 0.00 m/s & arc-matched revArcClearM=[1.75,4,4] reverses out of light pole (while moving wall STILL brakes & all-blocked rear STILL blocks rev), (b) dynCrossYield skips receding track (lat=+4.28,vLat=+2.05) & wanted cop (cls=1) while real inward cross-car yields, (c) camera-orbit flow<0.022 curvature speed-brake escapes cleanly under wantedActive while genuine high-speed/close-wall still brakes, (d) evade_police_sf shares __FSM_REV_WIN_STATE__ with opt_a_toggle_shield (<=4.50s/15s), (e) gps_uturn_turn caps r2<=0.34 under live BEV!", () => {
+  // (a) Stationary bev.egoSpeed===0 + swaying-palm o.egoSpeed=0.21 trusts 0.00 m/s and reverses along clear 4.0m arc!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    let sawRev = false, ebTicks = 0;
+    for (let i = 0; i < 30; i++) {
+      const a = MPC.planLatticeMPC(makeObs({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.21, roadFrac: 0.35, flowMagMean: 0.002,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0,
+          fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], revArcClearM: [1.75, 4.0, 4.0], bestRevClearM: 4.0,
+          egoSpeed: 0.0, wallPinZeroMotion: true, frontStaticMax: 0.65,
+        },
+      }), st, { enableRearPeek: false });
+      assert.equal(a.r2 > 0.05 && a.l2 > 0.05, false, "0% r2+l2");
+      if (a.tag === "pos:mpc_emergency_brake") ebTicks++;
+      if (a.tag === "pos:mpc_gentle_reverse" && a.l2 > 0.05) {
+        sawRev = true;
+        assert.ok(a.l2 <= 0.425, `reverse L2 capped <=0.42, got ${a.l2}`);
+        assert.ok(a.lx >= -0.20, `MUST NOT swing into 1.75m blocked left rear arc, got lx=${a.lx}`);
+      }
+    }
+    assert.equal(ebTicks, 0, `stationary bev.egoSpeed===0 MUST NOT hallucinate mpc_emergency_brake, got ${ebTicks}`);
+    assert.equal(sawRev, true, "stationary pole pin with revArcClearM=[1.75,4,4] MUST reverse out cleanly!");
+
+    // Moving bev.egoSpeed=8.0 into 0.5m wall MUST STILL emergency brake!
+    const aFast = MPC.planLatticeMPC(makeObs({
+      dt: 0.05, s1: "in_vehicle", egoSpeed: 0.18, roadFrac: 0.35,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+        cmdArcBlocked: true, cmdArcClearM: 0.5, bestFwdClearM: 0.5,
+        fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+        egoSpeed: 8.0, wallPinZeroMotion: false, frontStaticMax: 0.85,
+      },
+    }), MPC.createMpcState(), { enableRearPeek: false });
+    assert.equal(aFast.tag, "pos:mpc_emergency_brake", `moving wall MUST emergency brake, got ${aFast.tag}`);
+    assert.ok(aFast.l2 >= 0.48 && aFast.r2 === 0, `moving wall brake l2>=0.48, got ${JSON.stringify(aFast)}`);
+  }
+
+  // (b) Receding track (`lat=+4.28, vLat=+2.05`) & wanted running cop (`cls=1`) NEVER freeze open-lot drive;
+  //     genuine inward crossing car (`cls=0, lat=+5.0, vLat=-4.0`) STILL triggers `pos:mpc_traffic_yield`!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const aRecede = MPC.planLatticeMPC(makeObs({
+      dt: 0.04, s1: "in_vehicle", egoSpeed: 0.18, flowMagMean: 0.015,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+        cmdArcBlocked: false, cmdArcClearM: 10.5, bestFwdClearM: 10.5,
+        fwdArcClearM: [6.25, 9.5, 6.5, 10.5, 10.5, 9.5, 6.0], egoSpeed: 6.0,
+        tracks: [{ id: 430, cls: 1, x: 4.28, y: 7.25, vx: 2.05, vy: -2.30, ttcSec: 99 }],
+      },
+    }), MPC.createMpcState(), { enableRearPeek: false, wantedActive: true });
+    assert.notEqual(aRecede.tag, "pos:mpc_traffic_yield", `receding track x=+4.28,vx=+2.05 MUST NOT trigger mpc_traffic_yield!`);
+    assert.equal(aRecede.l2, 0.0, `open lot with receding cop MUST NOT brake, got l2=${aRecede.l2}`);
+
+    const aCross = MPC.planLatticeMPC(makeObs({
+      dt: 0.04, s1: "in_vehicle", speedMps: 8.0, flowMagMean: 0.05,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+        cmdArcBlocked: false, cmdArcClearM: 12.0, bestFwdClearM: 12.0,
+        fwdArcClearM: [12, 12, 12, 12, 12, 12, 12],
+        tracks: [{ id: 901, cls: 0, x: 5.0, y: 10.0, vx: -4.0, vy: 0.0, ttcSec: 1.5 }],
+      },
+    }), MPC.createMpcState(), { enableRearPeek: false, wantedActive: true });
+    assert.equal(aCross.tag, "pos:mpc_traffic_yield", `genuine inward cross-car MUST yield, got ${aCross.tag}`);
+    assert.ok(aCross.l2 >= 0.50 && aCross.r2 === 0, `inward cross-car MUST brake, got ${JSON.stringify(aCross)}`);
+  }
+
+  // (c) Camera-orbit slow `flowMagMean=0.013` with inflated `bev.egoSpeed=12.1` on 9.5m open arc accelerates under wantedActive!
+  //     Genuine high-speed `flowMagMean=0.06` on tight turn STILL brakes cleanly!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const aOrb = MPC.planLatticeMPC(makeObs({
+      dt: 0.02, s1: "in_vehicle", egoSpeed: 0.25, flowMagMean: 0.013,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+        cmdArcBlocked: false, cmdArcClearM: 9.5, bestFwdClearM: 9.5,
+        fwdArcClearM: [2.5, 2.25, 2.25, 2.5, 2.0, 9.5, 6.25], egoSpeed: 12.13, frontStaticMax: 0.65,
+      },
+    }), MPC.createMpcState(), { vCruiseMps: 18.0, enableRearPeek: false, wantedActive: true });
+    assert.equal(aOrb.l2, 0.0, `camera-orbit slow open-lot escape MUST NOT slam mpc_speed_brake, got l2=${aOrb.l2} tag=${aOrb.tag}`);
+    assert.ok(aOrb.r2 >= 0.30, `wanted open-lot escape MUST drive out r2>=0.30, got r2=${aOrb.r2}`);
+
+    const aRealFast = MPC.planLatticeMPC(makeObs({
+      dt: 0.02, s1: "in_vehicle", egoSpeed: 0.25, flowMagMean: 0.065,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+        cmdArcBlocked: false, cmdArcClearM: 9.5, bestFwdClearM: 9.5,
+        fwdArcClearM: [2.5, 2.25, 2.25, 2.5, 2.0, 9.5, 6.25], egoSpeed: 12.13, frontStaticMax: 0.65,
+      },
+    }), MPC.createMpcState(), { vCruiseMps: 18.0, enableRearPeek: false, wantedActive: true });
+    assert.equal(aRealFast.tag, "pos:mpc_speed_brake", `genuine fast flow=0.065 sharp turn MUST still speed-brake, got ${aRealFast.tag}`);
+    assert.ok(aRealFast.l2 >= 0.45 && aRealFast.r2 === 0, `genuine fast sharp turn MUST brake, got ${JSON.stringify(aRealFast)}`);
+  }
+
+  // (d) Cross-skill shared `__FSM_REV_WIN_STATE__`: 3.2s of `evade_police_rev` leaves only ~1.0s for `opt_a_toggle_shield`!
+  {
+    const h = createHost();
+    h.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+    let evRevSec = 0;
+    for (let i = 0; i < 80; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 1,
+        egoSpeed: 0.0, motion: 0.1, minimapDiff: 0.1, flowMagMean: 0.001, roadFrac: 0.35,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: true, cmdArcClearM: 0.5, bestFwdClearM: 0.5,
+          fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+          egoSpeed: 0.0, wallPinZeroMotion: true, frontStaticMax: 0.85,
+        },
+      }));
+      if (r.action.tag === "pos:evade_police_rev" && r.action.l2 > 0.05) evRevSec += 0.05;
+    }
+    const winSt = h.sandbox.__FSM_REV_WIN_STATE__;
+    const recorded = (winSt && Array.isArray(winSt.events)) ? winSt.events.reduce((a, e) => a + e.dt, 0) : 0;
+    assert.ok(evRevSec >= 1.5 && recorded >= evRevSec - 0.15, `evade_police_rev (${evRevSec.toFixed(2)}s) MUST be recorded in __FSM_REV_WIN_STATE__ (got ${recorded.toFixed(2)}s)`);
+  }
+
+  // (e) `gps_uturn_turn` caps throttle to `<= 0.34` when live BEV is present (`0` blk55)!
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
+    let utTicks = 0, maxUtR2 = 0;
+    for (let i = 0; i < 65; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.11, motion: 3.0, minimapDiff: 4.0,
+        minimapGpsConf: 0.90, minimapNavSteer: -0.90, gpsUturnNeeded: true, upperHoodLCR: [0.75, 0.75, 0.75],
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: false, cmdArcClearM: 6.25, bestFwdClearM: 7.5,
+          fwdArcClearM: [6.25, 5.0, 4.75, 7.5, 7.5, 7.5, 6.25], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+          egoSpeed: 5.2,
+        },
+      }));
+      if (r.action.tag === "pos:gps_uturn_turn") {
+        utTicks++;
+        if (r.action.r2 > maxUtR2) maxUtR2 = r.action.r2;
+      }
+    }
+    assert.ok(utTicks >= 5, `must emit gps_uturn_turn ticks, got ${utTicks}`);
+    assert.ok(maxUtR2 <= 0.345, `live-BEV gps_uturn_turn MUST cap r2<=0.34, got ${maxUtR2}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

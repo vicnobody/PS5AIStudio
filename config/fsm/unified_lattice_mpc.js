@@ -504,11 +504,22 @@
     const bev = (o.bev && typeof o.bev === "object") ? o.bev : ((o.bev25cm && typeof o.bev25cm === "object") ? o.bev25cm : {});
     const grid = extractGrid(bev);
     const rawTracks = Array.isArray(bev.tracks) ? bev.tracks : (Array.isArray(o.tracks) ? o.tracks : []);
-    const hasBevMps = bev.egoSpeed !== undefined && bev.egoSpeed !== null && Number.isFinite(Number(bev.egoSpeed)) && Number(bev.egoSpeed) > 0.05;
+    // FSM v225k (#2368 P0 #1 — E295 c08 58s stationary mpc_emergency_brake freeze cure):
+    // When live BEV explicitly reports `bev.egoSpeed === 0` (`wallPinZeroMotion === true || bev3dVoxelActive === true`),
+    // trust `Number(bev.egoSpeed)` (`0.00 m/s`!) instead of falling back to swaying-palm optical flow `o.egoSpeed * 28.0`!
+    const bevEgoFinite = bev.egoSpeed !== undefined && bev.egoSpeed !== null && Number.isFinite(Number(bev.egoSpeed));
+    const hasBevMps = Boolean(
+      bevEgoFinite && (
+        Number(bev.egoSpeed) > 0.05 ||
+        bev.wallPinZeroMotion === true ||
+        bev.bev3dVoxelActive === true
+      )
+    );
     const vMps = (o.speedMps !== undefined && o.speedMps !== null && Number.isFinite(Number(o.speedMps)))
       ? Number(o.speedMps)
       : (hasBevMps ? Number(bev.egoSpeed) : (Math.max(0.0, readFinite(o.egoSpeed, 0.0)) * 28.0));
     const vAbs = Math.abs(vMps);
+    const wantedActiveMpc = Boolean(cfg.wantedActive === true || o.isWanted === true || Number(o.wantedLevel) > 0);
     const tracks = filterPhantomStaticTracks(rawTracks, o, st, dt, vAbs);
     const route = o.route && typeof o.route === "object" ? o.route : null;
     const targetSteer = clamp(
@@ -545,6 +556,13 @@
         const vFwd = readFinite(tr.vFwd !== undefined ? tr.vFwd : tr.vy, 0);
         const trTtcY = readFinite(tr.ttcSec, 99.0);
         if (vAbs < 0.56 && trTtcY >= 15.0 && bevClearOpenForYield) continue;
+        // FSM v225k (#2368 P0 #2 — E295 c03 receding-track geometry & wanted cop-yield cure):
+        // 1) A track already outside our lane (`|lat| >= 2.4m`) AND moving strictly AWAY laterally (`lat * vLat > 0`)
+        //    will NEVER cross our path — skip it instead of slamming `l2=0.92` on an empty lot!
+        // 2) Under active police evasion (`wantedActiveMpc`) on wide-open `>=5m` BEV road, NEVER stop dead for a
+        //    pedestrian/cop (`cls===1`) or non-closing lateral track (`ttc>=15 && |lat|>=1.8`)!
+        if (Math.abs(lat) >= 2.4 && lat * vLat > 0) continue;
+        if (wantedActiveMpc && bevClearOpenForYield && (Number(tr.cls) === 1 || (trTtcY >= 15.0 && Math.abs(lat) >= 1.8))) continue;
         if (fwd > 1.5 && fwd < 18.0 && Math.abs(vLat) >= 2.0) {
           if ((lat * vLat < 0 && Math.abs(lat) <= 15.0) || Math.abs(lat) <= 4.6) {
             const tCross = Math.abs(lat) <= 4.6 ? 0.0 : (Math.abs(lat) - 3.5) / Math.abs(vLat);
@@ -572,7 +590,6 @@
     // Pre-scan live 7-arc `fwdArcClearM` so we NEVER freeze in `mpc_clearance_hold` / stationary yield / rear peek
     // when an open forward arc (`>= 4.0m`, or `>= 3.5m` under active wanted!) exists right ahead!
     const ARC_STEER7_MPC = [-1.0, -0.6667, -0.3333, 0.0, 0.3333, 0.6667, 1.0];
-    const wantedActiveMpc = Boolean(cfg.wantedActive === true || o.isWanted === true || Number(o.wantedLevel) > 0);
     const openArcMinM = wantedActiveMpc ? 3.5 : 4.0;
     const hasFwdArc7Pre = Boolean(bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7);
     let bestOpenArcIdx = -1;
@@ -714,13 +731,15 @@
       }
     }
 
-    // Aggregate effective rear clearance across grid rollout, summary `bestRevClearM`, `revArcClearM`, AND live R3 peek!
-    let summaryRevMinM = readFinite(bev.bestRevClearM, 99.0);
-    if (Array.isArray(bev.revArcClearM) && bev.revArcClearM.length >= 3) {
-      for (let ri = 0; ri < bev.revArcClearM.length; ri++) {
-        const rv = Number(bev.revArcClearM[ri]);
-        if (Number.isFinite(rv) && rv < summaryRevMinM) summaryRevMinM = rv;
-      }
+    // Aggregate effective rear clearance across grid rollout, arc-matched `revArcClearM[bestRevArcIdx]`, AND live R3 peek!
+    // FSM v225k (#2368 P0 #1 — E295 c08): Do NOT take `min` over an UNUSED opposite-side rear arc (e.g. `[1.75, 4, 4]`
+    // where straight-back & right are 4.0m wide open while only far-left has a palm tree); match the chosen reverse arc!
+    const hasRevArc3Mpc = Boolean(Array.isArray(bev.revArcClearM) && bev.revArcClearM.length >= 3);
+    const bestRevArcIdx = bestRev.kappa < -0.06 ? 0 : (bestRev.kappa > 0.06 ? 2 : 1);
+    let summaryRevSelM = readFinite(bev.bestRevClearM, 99.0);
+    if (hasRevArc3Mpc) {
+      const selArcV = Number(bev.revArcClearM[bestRevArcIdx]);
+      if (Number.isFinite(selArcV)) summaryRevSelM = Math.min(summaryRevSelM, selArcV);
     }
     if (st.rearPeekMeasuredClearM !== null && Number.isFinite(Number(st.rearPeekMeasuredClearM))) {
       st.rearPeekMeasuredAgeSec = (Number(st.rearPeekMeasuredAgeSec) || 0) + dt;
@@ -733,7 +752,7 @@
     } else {
       st.rearPeekMeasuredAgeSec = 0;
     }
-    let effRevClearM = Math.min(bestRev.clearDist, summaryRevMinM);
+    let effRevClearM = Math.min(bestRev.clearDist, summaryRevSelM);
     if (st.rearPeekMeasuredClearM !== null && Number.isFinite(Number(st.rearPeekMeasuredClearM))) {
       effRevClearM = Math.min(effRevClearM, Number(st.rearPeekMeasuredClearM));
     }
@@ -763,7 +782,7 @@
     const narrowDeadEndJTurn = Boolean(grid && openFlankSign === 0 && !offAsphaltRevVeto && !hasRoadFracMpc && bestGoalAlignedClear < 6.5 && Math.abs(targetSteer) >= 0.65 && effRevClearM >= 3.0);
     const maxSingleRevBurstSec = indoorGarage ? 4.2 : (narrowDeadEndJTurn ? 4.2 : 2.30);
     const minRevClearStopM = indoorGarage ? 1.85 : 2.0;
-    const revRearClearOk = Boolean(effRevClearM >= minRevClearStopM || (!st.rearPeekDone && cfg.enableRearPeek !== false && isR3AllowedInDriving() && summaryRevMinM >= minRevClearStopM));
+    const revRearClearOk = Boolean(effRevClearM >= minRevClearStopM || (!st.rearPeekDone && cfg.enableRearPeek !== false && isR3AllowedInDriving() && summaryRevSelM >= minRevClearStopM));
 
     if (st.fwdCommitSec > 0) {
       st.fwdCommitSec = Math.max(0.0, st.fwdCommitSec - dt);
@@ -805,7 +824,7 @@
       readFinite(bev.frontStaticMax, 0.0) < 0.50 &&
       !bestFwd.hitDyn &&
       vAbs < 1.15 &&
-      (!hasEgoSpdFieldMpc || Number(o.egoSpeed) < 0.04)
+      (!hasEgoSpdFieldMpc || Number(o.egoSpeed) < 0.04 || (bev.wallPinZeroMotion === true && vAbs < 0.05))
     );
     const staleL5SkipRev = Boolean(staleStationaryL5OpenLot && st.reverseModeSec <= 0);
     const revBurstWithinCap = Boolean((st.reverseModeSec + 1e-6) < maxSingleRevBurstSec && (indoorGarage || st.revBurstCooldownSec <= 0));
@@ -867,8 +886,14 @@
             ? (Number(cfg.fenceDetourSign) >= 0 ? 1 : -1)
             : (Number(st.lastOpenFlankSign) || 0));
         // Phase A 3-Point Swing: when an open flank exit is known, steer OPPOSITE to the open side (`-effOpenSign * 0.95`)
-        // so the vehicle nose swings decisively TOWARD the open lot exit!
-        const desiredRevLx = effOpenSign !== 0 ? (-effOpenSign * 0.95) : clamp(bestRev.kNorm, -1, 1);
+        // so the vehicle nose swings decisively TOWARD the open lot exit — ONLY if that rear side arc is also clear (`>= minRevClearStopM`)!
+        let desiredRevLx = clamp(bestRev.kNorm, -1, 1);
+        if (effOpenSign !== 0) {
+          const swingRevLx = -effOpenSign * 0.95;
+          const swingArcIdx = swingRevLx < -0.20 ? 0 : (swingRevLx > 0.20 ? 2 : 1);
+          const swingArcClearOk = !hasRevArc3Mpc || !Number.isFinite(Number(bev.revArcClearM[swingArcIdx])) || Number(bev.revArcClearM[swingArcIdx]) >= minRevClearStopM;
+          if (swingArcClearOk) desiredRevLx = swingRevLx;
+        }
         outLx = clamp(st.prevLx + clamp(desiredRevLx - st.prevLx, -5.5 * dt, 5.5 * dt), -1.0, 1.0);
         if (effRevClearM < minRevClearStopM) {
           // Hard rear-clearance stop (`c08 t=15.84s` cure): IMMEDIATELY cut L2 = 0 and arm Phase B forward pullout!
@@ -1097,8 +1122,32 @@
           outR2 = 0.0;
           outTag = reselectedOpenArcNow ? "pos:mpc_open_arc_steer_align" : "pos:mpc_clearance_hold";
         } else if (vErr < -0.50 && vMps > 0.55) {
-          outL2 = clamp(0.28 + 0.22 * Math.abs(vErr), 0.28, 0.90);
-          outTag = "pos:mpc_speed_brake";
+          // FSM v225k (#2368 P0 #2 — E295 c03 camera-orbit speed-brake cure):
+          // Do NOT slam `l2=0.90` for curvature comfort (`vCurv`) when the path ahead is wide open (`clearDist >= 6.0m`,
+          // `vDist >= 6.5`, no TTC threat, `!liveBevCmdBlocked225`) AND optical flow confirms the car is NOT actually
+          // speeding (`flowMagMean < 0.022`, i.e., camera-orbit yaw inflating `bev.egoSpeed`!).
+          const openCurvFlowOrbitFalseSpeed = Boolean(
+            bestFwd.clearDist >= 6.0 &&
+            vDist >= 5.5 &&
+            vTtc >= vCruise &&
+            !liveBevCmdBlocked225 &&
+            hasFlowFieldMpc &&
+            flowMagMpc < 0.022
+          );
+          if (openCurvFlowOrbitFalseSpeed) {
+            if (wantedActiveMpc && clearR2Cap > 0.05) {
+              outL2 = 0.0;
+              outR2 = clamp(Math.min(0.45, clearR2Cap), Math.min(0.30, clearR2Cap), clearR2Cap);
+              outTag = "pos:mpc_wanted_open_escape";
+            } else {
+              outL2 = 0.0;
+              outR2 = 0.0;
+              outTag = indoorGarage ? "pos:mpc_garage_crawl" : "pos:mpc_coast";
+            }
+          } else {
+            outL2 = clamp(0.28 + 0.22 * Math.abs(vErr), 0.28, 0.90);
+            outTag = "pos:mpc_speed_brake";
+          }
         } else if (canOpenArcDriveEscape && vMps <= 0.80 && clearR2Cap > 0.05) {
           outLx = ARC_STEER7_MPC[bestOpenArcIdx];
           const escCap2 = Math.min(clearR2Cap, (bestOpenArcClear < 5.5 || liveBevCmdBlocked55) ? 0.35 : (wantedActiveMpc ? 0.52 : 0.40));

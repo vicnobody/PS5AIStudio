@@ -4447,6 +4447,18 @@
               act.lx = uhSign * 0.72;
             } else if (frontWallReverse) {
               const uhBev = readObsBev(obs);
+              // FSM v225k (#2368): Respect the unified 15.0s live-BEV reverse budget (`<= 4.15s/15s`) in
+              // `upper_hood_reverse` too so combined `ego_stuck_rev + mpc_gentle_reverse + upper_hood_reverse`
+              // NEVER exceeds `4.5s/15s`!
+              const uhRevBudgetExhausted = Boolean(uhBev && uhBev.bev3dVoxelActive === true && (egoRevWindowCumSec + 1e-6) >= 4.15);
+              if (uhRevBudgetExhausted) {
+                act.r2 = 0.0;
+                act.l2 = 0.0;
+                act.lx = uL < uR ? 0.65 : -0.65;
+                upperHoodRevElapsedSec = 0;
+                upperHoodRevRearStallSec = 0;
+                activeTag = makeTag("upper_hood_pullout", toggles, true);
+              } else {
               // v218 (#2097): If R3 rear-view peek is allowed & off cooldown (outside Pay 'n' Spray bay),
               // peek behind with R3 FIRST before initiating blind upper_hood_reverse!
               const uhCanR3 = Boolean(
@@ -4512,6 +4524,7 @@
                 act.lx = (uC < 0.16) ? 0.0 : (uL < uR ? -0.65 : 0.65);
                 upperHoodRevElapsedSec += dt;
                 activeTag = makeTag(base, toggles, true);
+              }
               }
               }
             } else {
@@ -6065,7 +6078,10 @@
             activeTag = makeTag("gps_uturn_rev", toggles, true);
             emergencyShieldActive = true;
           } else {
-            act.r2 = (egoInfo.egoSpeed > 0.38 && C.canBrakeForward(obs)) ? 0.0 : 0.38;
+            // FSM v225k (#2368 P1 #3 — E295 c08 5f gps_uturn_turn blk55 @ r2=0.380 cure):
+            // Cap full-lock U-turn throttle at `0.34 <= 0.35` whenever live BEV is present so 60Hz arc-flicker never leaks `blk55`!
+            const uturnBaseR2Cont = readObsBev(obs) ? 0.34 : 0.38;
+            act.r2 = (egoInfo.egoSpeed > 0.38 && C.canBrakeForward(obs)) ? 0.0 : uturnBaseR2Cont;
             act.l2 = (egoInfo.egoSpeed > 0.42 && C.canBrakeForward(obs)) ? 0.35 : 0.0;
             const rawUturnLx = clamp(gpsUturnDir * 0.95, -0.95, 0.95);
             act.lx = (steerDynState && typeof C.applySteeringDynamics === "function")
@@ -6095,7 +6111,8 @@
               }
               gpsUturnStreakSec = 0;
               gpsUturnLeftSec = Math.max(0, 2.2 - dt);
-              act.r2 = (egoInfo.egoSpeed > 0.38) ? 0.0 : 0.38;
+              const uturnBaseR2Init = readObsBev(obs) ? 0.34 : 0.38;
+              act.r2 = (egoInfo.egoSpeed > 0.38) ? 0.0 : uturnBaseR2Init;
               act.l2 = (egoInfo.egoSpeed > 0.42) ? 0.35 : 0.0;
               const rawUturnInitLx = clamp(gpsUturnDir * 0.95, -0.95, 0.95);
               act.lx = (steerDynState && typeof C.applySteeringDynamics === "function")
@@ -7225,7 +7242,7 @@
               bevBestFwdClearM >= 5.5 &&
               (!Array.isArray(bevWpNow && bevWpNow.fwdArcClearM) || bevWpNow.fwdArcClearM.length < 7 || Number(bevWpNow.fwdArcClearM[3]) >= 5.5) &&
               bevFsMaxNow < 0.50 &&
-              (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.04)
+              (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.04 || (bevWpNow && bevWpNow.wallPinZeroMotion === true && Number(bevWpNow.egoSpeed) <= 0.05))
             )
           )
         );

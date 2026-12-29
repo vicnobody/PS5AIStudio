@@ -1118,6 +1118,34 @@
     let evadeFwdBrakePulseSec = 0;
     let evadeFwdBrakeCooldownSec = 0;
     let reverseLeftSec = 0;
+    // FSM v225k (#2368 P0 #2 — E295 c03): Share 15.0s cumulative reverse sliding-window budget
+    // (`globalThis.__FSM_REV_WIN_STATE__`) across `evade_police_sf` and `opt_a_toggle_shield` so combined
+    // `evade_police_rev + mpc_gentle_reverse + ego_stuck_rev` stays strictly `<= 4.50s` in any 15s window!
+    if (!globalThis.__FSM_REV_WIN_STATE__ || typeof globalThis.__FSM_REV_WIN_STATE__ !== "object") {
+      globalThis.__FSM_REV_WIN_STATE__ = { clockSec: 0, events: [] };
+    }
+    const evadeRevWinGlobal = globalThis.__FSM_REV_WIN_STATE__;
+    if (!Array.isArray(evadeRevWinGlobal.events)) evadeRevWinGlobal.events = [];
+    if (!Number.isFinite(Number(evadeRevWinGlobal.clockSec))) evadeRevWinGlobal.clockSec = 0;
+    function getEvadeRevWinCumSec() {
+      const cutoff = evadeRevWinGlobal.clockSec - 15.0;
+      while (evadeRevWinGlobal.events.length > 0 && evadeRevWinGlobal.events[0].t < cutoff) {
+        evadeRevWinGlobal.events.shift();
+      }
+      let s = 0;
+      for (let i = 0; i < evadeRevWinGlobal.events.length; i++) s += evadeRevWinGlobal.events[i].dt;
+      return s;
+    }
+    function advanceEvadeRevWindow(dtStep, addRevDt) {
+      evadeRevWinGlobal.clockSec += dtStep;
+      if (addRevDt > 0) {
+        evadeRevWinGlobal.events.push({ t: evadeRevWinGlobal.clockSec, dt: addRevDt });
+      }
+      return getEvadeRevWinCumSec();
+    }
+    function evadeRevBudgetExhausted(bevObj) {
+      return Boolean(bevObj && bevObj.bev3dVoxelActive === true && (getEvadeRevWinCumSec() + 1e-6) >= 4.15);
+    }
     let reverseL2Mag = 0.95;
     let reverseCooldownSec = 0;
     let reverseSteer = -0.80;
@@ -1826,6 +1854,7 @@
         if (evadeRearPeekLeftSec > 0) {
           evadeRearPeekLeftSec = Math.max(0, evadeRearPeekLeftSec - dt);
           if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
+          advanceEvadeRevWindow(dt, 0);
           yield {
             lx: 0,
             ly: 0,
@@ -1842,54 +1871,63 @@
         }
         if (reverseLeftSec > 0) {
           const bevActiveRevPre = readObsBevEv(obs);
-          if (bevActiveRevPre && bevActiveRevPre.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
-            evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
-            if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
+          if (evadeRevBudgetExhausted(bevActiveRevPre)) {
+            reverseLeftSec = 0;
+            reverseL2Mag = 0.95;
+            evadeRearPeekDone = false;
+            reverseCooldownSec = Math.max(reverseCooldownSec, 2.5);
+          } else {
+            if (bevActiveRevPre && bevActiveRevPre.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
+              evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
+              if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
+              advanceEvadeRevWindow(dt, 0);
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: ["r3"],
+                stage: "driving",
+                tag: "pos:evade_rear_peek_r3",
+              };
+              elapsed += dt;
+              continue;
+            }
+            reverseLeftSec -= dt;
+            const evRevFrozenSpin = Boolean(hasMmEvPre && mmEvPre < 0.8 && motion < 1.5);
+            if ((hasFlowEvPre && flowEvPre < 0.018) || evRevFrozenSpin) {
+              hcEv.moveResetSec = 0;
+              hcEv.zeroFlowSec += dt;
+            }
+            const outEvRevL2 = computeSafeEvadeRevL2(obs, reverseL2Mag);
+            if (reverseLeftSec <= 0) {
+              reverseLeftSec = 0;
+              reverseL2Mag = 0.95;
+              evadeRearPeekDone = false;
+              reverseCooldownSec = p.pinnedCooldownSec;
+              if ((hasFlowEvPre && flowEvPre < 0.022) || evRevFrozenSpin) hcEv.failedUnstucks++;
+            }
+            evadePrevWasBrake = true;
+            if (evadeSteerDynState && C && typeof C.resetSteeringDynamics === "function") {
+              C.resetSteeringDynamics(evadeSteerDynState);
+            }
+            advanceEvadeRevWindow(dt, outEvRevL2 > 0.05 ? dt : 0);
             yield {
-              lx: 0,
+              lx: reverseSteer,
               ly: 0,
               rx: 0,
               ry: 0,
               r2: 0,
-              l2: 0,
-              buttons: ["r3"],
+              l2: outEvRevL2,
+              buttons: [],
               stage: "driving",
-              tag: "pos:evade_rear_peek_r3",
+              tag: "pos:evade_police_rev",
             };
             elapsed += dt;
             continue;
           }
-          reverseLeftSec -= dt;
-          const evRevFrozenSpin = Boolean(hasMmEvPre && mmEvPre < 0.8 && motion < 1.5);
-          if ((hasFlowEvPre && flowEvPre < 0.018) || evRevFrozenSpin) {
-            hcEv.moveResetSec = 0;
-            hcEv.zeroFlowSec += dt;
-          }
-          const outEvRevL2 = computeSafeEvadeRevL2(obs, reverseL2Mag);
-          if (reverseLeftSec <= 0) {
-            reverseLeftSec = 0;
-            reverseL2Mag = 0.95;
-            evadeRearPeekDone = false;
-            reverseCooldownSec = p.pinnedCooldownSec;
-            if ((hasFlowEvPre && flowEvPre < 0.022) || evRevFrozenSpin) hcEv.failedUnstucks++;
-          }
-          evadePrevWasBrake = true;
-          if (evadeSteerDynState && C && typeof C.resetSteeringDynamics === "function") {
-            C.resetSteeringDynamics(evadeSteerDynState);
-          }
-          yield {
-            lx: reverseSteer,
-            ly: 0,
-            rx: 0,
-            ry: 0,
-            r2: 0,
-            l2: outEvRevL2,
-            buttons: [],
-            stage: "driving",
-            tag: "pos:evade_police_rev",
-          };
-          elapsed += dt;
-          continue;
         }
 
         const target = pickDeepestEscapeBin(D, R, p.minBinClearance, true, obs, vfdEv);
@@ -2364,26 +2402,31 @@
               hcEv.zeroFlowSec = Math.min(hcEv.zeroFlowSec, 4.0);
               evadePrevWasBrake = true;
               const bevRevMm = readObsBevEv(obs);
-              if (bevRevMm && bevRevMm.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
-                evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
-                if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
-                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+              if (!evadeRevBudgetExhausted(bevRevMm)) {
+                if (bevRevMm && bevRevMm.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
+                  evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
+                  if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
+                  advanceEvadeRevWindow(dt, 0);
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+                  elapsed += dt;
+                  continue;
+                }
+                advanceEvadeRevWindow(dt, reverseL2Mag > 0.05 ? dt : 0);
+                yield {
+                  lx: reverseSteer,
+                  ly: 0,
+                  rx: 0,
+                  ry: 0,
+                  r2: 0,
+                  l2: reverseL2Mag,
+                  buttons: [],
+                  stage: "driving",
+                  tag: "pos:evade_police_rev",
+                };
                 elapsed += dt;
                 continue;
               }
-              yield {
-                lx: reverseSteer,
-                ly: 0,
-                rx: 0,
-                ry: 0,
-                r2: 0,
-                l2: reverseL2Mag,
-                buttons: [],
-                stage: "driving",
-                tag: "pos:evade_police_rev",
-              };
-              elapsed += dt;
-              continue;
+              reverseLeftSec = 0;
             }
             evadeMmWedgedSec = 0;
             evadeMmTotalStallSec = 0;
@@ -2472,26 +2515,31 @@
               reverseLeftSec = Math.max(0, 1.8 - dt);
               evadePrevWasBrake = true;
               const bevRevMm2 = readObsBevEv(obs);
-              if (bevRevMm2 && bevRevMm2.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
-                evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
-                if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
-                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+              if (!evadeRevBudgetExhausted(bevRevMm2)) {
+                if (bevRevMm2 && bevRevMm2.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
+                  evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
+                  if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
+                  advanceEvadeRevWindow(dt, 0);
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+                  elapsed += dt;
+                  continue;
+                }
+                advanceEvadeRevWindow(dt, reverseL2Mag > 0.05 ? dt : 0);
+                yield {
+                  lx: reverseSteer,
+                  ly: 0,
+                  rx: 0,
+                  ry: 0,
+                  r2: 0,
+                  l2: reverseL2Mag,
+                  buttons: [],
+                  stage: "driving",
+                  tag: "pos:evade_police_rev",
+                };
                 elapsed += dt;
                 continue;
               }
-              yield {
-                lx: reverseSteer,
-                ly: 0,
-                rx: 0,
-                ry: 0,
-                r2: 0,
-                l2: reverseL2Mag,
-                buttons: [],
-                stage: "driving",
-                tag: "pos:evade_police_rev",
-              };
-              elapsed += dt;
-              continue;
+              reverseLeftSec = 0;
             }
           }
         } else {
@@ -2554,26 +2602,31 @@
                 hcEv.zeroFlowSec = Math.min(hcEv.zeroFlowSec, 4.0);
                 evadePrevWasBrake = true;
                 const bevRevFl = readObsBevEv(obs);
-                if (bevRevFl && bevRevFl.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
-                  evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
-                  if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
-                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+                if (!evadeRevBudgetExhausted(bevRevFl)) {
+                  if (bevRevFl && bevRevFl.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
+                    evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
+                    if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
+                    advanceEvadeRevWindow(dt, 0);
+                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+                    elapsed += dt;
+                    continue;
+                  }
+                  advanceEvadeRevWindow(dt, reverseL2Mag > 0.05 ? dt : 0);
+                  yield {
+                    lx: reverseSteer,
+                    ly: 0,
+                    rx: 0,
+                    ry: 0,
+                    r2: 0,
+                    l2: reverseL2Mag,
+                    buttons: [],
+                    stage: "driving",
+                    tag: "pos:evade_police_rev",
+                  };
                   elapsed += dt;
                   continue;
                 }
-                yield {
-                  lx: reverseSteer,
-                  ly: 0,
-                  rx: 0,
-                  ry: 0,
-                  r2: 0,
-                  l2: reverseL2Mag,
-                  buttons: [],
-                  stage: "driving",
-                  tag: "pos:evade_police_rev",
-                };
-                elapsed += dt;
-                continue;
+                reverseLeftSec = 0;
               }
               evBlueRev.count = 0;
               let abtEv = 0;
@@ -2698,26 +2751,31 @@
               evadeMmWedgedSec = 0;
               evadePrevWasBrake = true;
               const bevRevHc = readObsBevEv(obs);
-              if (bevRevHc && bevRevHc.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
-                evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
-                if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
-                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+              if (!evadeRevBudgetExhausted(bevRevHc)) {
+                if (bevRevHc && bevRevHc.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
+                  evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
+                  if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
+                  advanceEvadeRevWindow(dt, 0);
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+                  elapsed += dt;
+                  continue;
+                }
+                advanceEvadeRevWindow(dt, reverseL2Mag > 0.05 ? dt : 0);
+                yield {
+                  lx: reverseSteer,
+                  ly: 0,
+                  rx: 0,
+                  ry: 0,
+                  r2: 0,
+                  l2: reverseL2Mag,
+                  buttons: [],
+                  stage: "driving",
+                  tag: "pos:evade_police_rev",
+                };
                 elapsed += dt;
                 continue;
               }
-              yield {
-                lx: reverseSteer,
-                ly: 0,
-                rx: 0,
-                ry: 0,
-                r2: 0,
-                l2: reverseL2Mag,
-                buttons: [],
-                stage: "driving",
-                tag: "pos:evade_police_rev",
-              };
-              elapsed += dt;
-              continue;
+              reverseLeftSec = 0;
             }
             hcEv.zeroFlowSec = 0;
             hcEv.failedUnstucks = 0;
@@ -2823,26 +2881,31 @@
             if (reverseLeftSec <= 0) reverseCooldownSec = p.pinnedCooldownSec;
             evadePrevWasBrake = true;
             const bevRevPin = readObsBevEv(obs);
-            if (bevRevPin && bevRevPin.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
-              evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
-              if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
-              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+            if (!evadeRevBudgetExhausted(bevRevPin)) {
+              if (bevRevPin && bevRevPin.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
+                evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
+                if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
+                advanceEvadeRevWindow(dt, 0);
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+                elapsed += dt;
+                continue;
+              }
+              advanceEvadeRevWindow(dt, reverseL2Mag > 0.05 ? dt : 0);
+              yield {
+                lx: reverseSteer,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0,
+                l2: reverseL2Mag,
+                buttons: [],
+                stage: "driving",
+                tag: "pos:evade_police_rev",
+              };
               elapsed += dt;
               continue;
             }
-            yield {
-              lx: reverseSteer,
-              ly: 0,
-              rx: 0,
-              ry: 0,
-              r2: 0,
-              l2: reverseL2Mag,
-              buttons: [],
-              stage: "driving",
-              tag: "pos:evade_police_rev",
-            };
-            elapsed += dt;
-            continue;
+            reverseLeftSec = 0;
           }
         } else {
           pinnedSec = 0;
@@ -2944,10 +3007,11 @@
             String(bevEvPreMpc.bevSubVersion || "").indexOf("3.7") === 0
           );
           if (evMpcGrid !== null || evMpcV37Summary) {
+            const evRevWinNow = getEvadeRevWinCumSec();
             const evMpcOut = MPC_EV.planLatticeMPC(
-              Object.assign({}, obs, { dt: dt, targetSteer: clamp(lx, -1.0, 1.0) }),
+              Object.assign({}, obs, { dt: dt, targetSteer: clamp(lx, -1.0, 1.0), extRevWinSec: evRevWinNow }),
               evadeMpcState,
-              { vCruiseMps: 18.0, maxCruiseStepLx: 0.16, maxRevL2: 0.42, enableRearPeek: canEmitEvadeR3RearPeek() }
+              { vCruiseMps: 18.0, maxCruiseStepLx: 0.16, maxRevL2: 0.42, enableRearPeek: canEmitEvadeR3RearPeek(), wantedActive: true }
             );
             const evMpcTag = String(evMpcOut && evMpcOut.tag ? evMpcOut.tag : "");
             if (evMpcTag && evMpcTag.indexOf("pos:mpc_reset:") !== 0) {
@@ -3069,6 +3133,7 @@
         }
 
         evadePrevWasBrake = (l2 > 0.05);
+        advanceEvadeRevWindow(dt, (tag === "pos:evade_police_rev" && l2 > 0.05) ? dt : 0);
         sprintZeroFlowSec = 0;
         sprintAlcoveEscLeftSec = 0;
         sprintAlcovePivotSec = 0;
