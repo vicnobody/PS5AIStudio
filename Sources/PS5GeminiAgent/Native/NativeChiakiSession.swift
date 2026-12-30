@@ -379,6 +379,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 route: out.s1.route,
                 minimapGeo: out.s1.minimapGeo,
                 bev25cm: out.bev25cm,
+                dynamicTruth: out.dynamicTruth,
                 audio: cur.audio,
                 v3LiveOCRSample: cur.v3LiveOCRSample,
                 modelVersion: out.modelVersion,
@@ -444,6 +445,7 @@ public final class NativePS5StudioModel: ObservableObject {
         var isHoodOrTrunkPrompt: Bool = false
         var isPassengerSeatPrompt: Bool = false
         var isOnFootNpcPrompt: Bool = false
+        var isWaterSwimPrompt: Bool = false
     }
     private let v3FrameGate = V3EventFrameGate()
 
@@ -1781,7 +1783,7 @@ public final class NativePS5StudioModel: ObservableObject {
             while true {
                 let keepGoing = autoreleasepool { () -> Bool in
                     let hasNativeBEVSubLoop = wmRef.previewRelay.hasLivePreviewSubscriber
-                    let job: (pb: CVPixelBuffer, seq: UInt64, passive: Bool, projDir: String, explicitQTE: String, mapSearchRunning: Bool, payNSpraySellMenu: Bool, isKeyClonerDoorMenu: Bool, isLockedDoorPrompt: Bool, isHoodOrTrunkPrompt: Bool, isPassengerSeatPrompt: Bool, isOnFootNpcPrompt: Bool)? = gate.lock.withLock {
+                    let job: (pb: CVPixelBuffer, seq: UInt64, passive: Bool, projDir: String, explicitQTE: String, mapSearchRunning: Bool, payNSpraySellMenu: Bool, isKeyClonerDoorMenu: Bool, isLockedDoorPrompt: Bool, isHoodOrTrunkPrompt: Bool, isPassengerSeatPrompt: Bool, isOnFootNpcPrompt: Bool, isWaterSwimPrompt: Bool)? = gate.lock.withLock {
                         guard gate.autoRunActive, let pb = gate.latestPB, gate.latestSeq != gate.lastDispatchedSeq else {
                             gate.inFlight = false
                             return nil
@@ -1807,7 +1809,7 @@ public final class NativePS5StudioModel: ObservableObject {
                             gate.mapSearchRunning, gate.payNSpraySellMenu,
                             gate.isKeyClonerDoorMenu, gate.isLockedDoorPrompt,
                             gate.isHoodOrTrunkPrompt, gate.isPassengerSeatPrompt,
-                            gate.isOnFootNpcPrompt
+                            gate.isOnFootNpcPrompt, gate.isWaterSwimPrompt
                         )
                     }
                     guard let job else { return false }
@@ -1843,7 +1845,8 @@ public final class NativePS5StudioModel: ObservableObject {
                         isLockedDoorPrompt: job.isLockedDoorPrompt,
                         isHoodOrTrunkPrompt: job.isHoodOrTrunkPrompt,
                         isPassengerSeatPrompt: job.isPassengerSeatPrompt,
-                        isOnFootNpcPrompt: job.isOnFootNpcPrompt
+                        isOnFootNpcPrompt: job.isOnFootNpcPrompt,
+                        isWaterSwimPrompt: job.isWaterSwimPrompt
                     )
 
                     let stepT0 = CFAbsoluteTimeGetCurrent()
@@ -2324,6 +2327,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         route: cachedOut.s1.route,
                         minimapGeo: cachedOut.s1.minimapGeo,
                         bev25cm: cachedOut.bev25cm,
+                        dynamicTruth: cachedOut.dynamicTruth,
                         vehicleFrameDepth: cachedOut.s1.vehicleFrameDepth,
                         audio: audioEventAnalyzer.currentSnapshot(nowTs: nowTs),
                         gpuFeatures: (isAIRunning && continuousEventROIEnabled) ? gpuFeatureRegistry.evaluateAll(frame: pbNow, matcher: minimalFSM.matcher, nowTs: nowTs) : [:],
@@ -2464,6 +2468,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 let isHoodOrTrunkNow = V3OCRPromptClassifier.isHoodOrTrunkPrompt(ocrLinesNow)
                 let isPassengerSeatNow = V3OCRPromptClassifier.isPassengerSeatPrompt(ocrLinesNow)
                 let isOnFootNpcPromptNow = V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(ocrLinesNow)
+                let isWaterSwimPromptNow = V3OCRPromptClassifier.isWaterSwimPrompt(ocrLinesNow)
                 let qteSnap: String = {
                     if v3LiveOCRQTEType == "key_cloner" && isKeyClonerMenuNow { return "" }
                     return (v3LiveOCRQTEType != "none") ? v3LiveOCRQTEType : ""
@@ -2530,6 +2535,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     v3FrameGate.isHoodOrTrunkPrompt = isHoodOrTrunkNow
                     v3FrameGate.isPassengerSeatPrompt = isPassengerSeatNow
                     v3FrameGate.isOnFootNpcPrompt = isOnFootNpcPromptNow
+                    v3FrameGate.isWaterSwimPrompt = isWaterSwimPromptNow
                     if let pb = pbNow {
                         if v3FrameGate.latestPB == nil || (v3FrameGate.latestPB! !== pb) {
                             let missed = (v3FrameGate.latestPB != nil)
@@ -2649,7 +2655,8 @@ public final class NativePS5StudioModel: ObservableObject {
                                 actionSource: "sf:\(activeTag)"
                             ),
                             modelVersion: out.modelVersion,
-                            bev25cm: out.bev25cm
+                            bev25cm: out.bev25cm,
+                            dynamicTruth: out.dynamicTruth
                         )
                     } else {
                         v3Output = out
@@ -2913,6 +2920,7 @@ public final class NativePS5StudioModel: ObservableObject {
             route: out.s1.route,
             minimapGeo: out.s1.minimapGeo,
             bev25cm: out.bev25cm,
+            dynamicTruth: out.dynamicTruth,
             audio: audioEventAnalyzer.currentSnapshot(),
             v3LiveOCRSample: Array(v3LiveOCRLines.prefix(20)),
             modelVersion: !out.modelVersion.isEmpty ? out.modelVersion : worldModelV3.modelVersionTag,

@@ -551,6 +551,8 @@ public struct V3RuleHints: Equatable, Codable, Sendable {
     public let isPassengerSeatPrompt: Bool
     /// BEV V3.8j (#2647): GTA VI on-foot NPC interaction focus prompt (`平息 / 警告 / 遊客 / 問候 / 挑釁 / 威脅 / 對峙 / 搶劫`) — impossible while seated inside a car!
     public let isOnFootNpcPrompt: Bool
+    /// BEV V3.8k (#2769): Water swimming / diving OCR prompt (`潛水` / `潜水`) — corroborates dark-pier immersion.
+    public let isWaterSwimPrompt: Bool
 
     public init(
         redGlowRatio: Double = 0.0,
@@ -566,7 +568,8 @@ public struct V3RuleHints: Equatable, Codable, Sendable {
         isLockedDoorPrompt: Bool = false,
         isHoodOrTrunkPrompt: Bool = false,
         isPassengerSeatPrompt: Bool = false,
-        isOnFootNpcPrompt: Bool = false
+        isOnFootNpcPrompt: Bool = false,
+        isWaterSwimPrompt: Bool = false
     ) {
         self.redGlowRatio = redGlowRatio
         self.activeQTEType = activeQTEType
@@ -582,6 +585,7 @@ public struct V3RuleHints: Equatable, Codable, Sendable {
         self.isHoodOrTrunkPrompt = isHoodOrTrunkPrompt
         self.isPassengerSeatPrompt = isPassengerSeatPrompt
         self.isOnFootNpcPrompt = isOnFootNpcPrompt
+        self.isWaterSwimPrompt = isWaterSwimPrompt
     }
 
     public static let empty = V3RuleHints()
@@ -1412,6 +1416,9 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
     public let lowerCenterVehFrac: Double
     /// Fraction of non-minimap SemSeg pixels classified as class 6 (`Water`) in [0, 1].
     public let waterFrac: Double
+    /// BEV V3.8k (#2769): Class 1 (`Sky`) fraction & standing-protagonist detector flags carried into Tier-2 `V3DynamicTruth`.
+    public let skyFrac: Double
+    public let protagonistStandingVisible: Bool
     /// Fraction of bright near-white pixels (R>210, G>210, B>210) in bottom-right contextual HUD prompt zone (x:84..99%, y:90..99%).
     public let bottomRightPromptBrightFrac: Double
     /// Vision nav_aux head outputs: [nav_steer, has_gps, road_cx, stuck_prob].
@@ -1462,6 +1469,8 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         vehFrac: Double,
         lowerCenterVehFrac: Double,
         waterFrac: Double,
+        skyFrac: Double = 0.0,
+        protagonistStandingVisible: Bool = false,
         bottomRightPromptBrightFrac: Double,
         navSteerAux: Double,
         hasGpsAux: Bool,
@@ -1509,6 +1518,8 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         self.vehFrac = vehFrac
         self.lowerCenterVehFrac = lowerCenterVehFrac
         self.waterFrac = waterFrac
+        self.skyFrac = skyFrac.isFinite ? max(0.0, min(1.0, skyFrac)) : 0.0
+        self.protagonistStandingVisible = protagonistStandingVisible
         self.bottomRightPromptBrightFrac = bottomRightPromptBrightFrac
         self.navSteerAux = navSteerAux
         self.hasGpsAux = hasGpsAux
@@ -2548,6 +2559,8 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public let ruleAudit: V3RuleAuditSnapshot
     public let modelVersion: String
     public let bev25cm: V3BEV25cmSnapshot
+    /// BEV V3.8k (`GPU > ML`): Canonical Tier-2 GPU Dynamic Physical Truth overriding raw ML hallucinations.
+    public let dynamicTruth: V3DynamicTruth
 
     /// Convenience forwarding accessors for V3.3/V4.0 exogenous physics & action-chunking telemetry (`s0`).
     public var egoSpeed: Double { s0.egoSpeed }
@@ -2589,7 +2602,8 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         v3: V3TelemetrySnapshot = .empty,
         ruleAudit: V3RuleAuditSnapshot = .mlOnly,
         modelVersion: String = "",
-        bev25cm: V3BEV25cmSnapshot = .empty
+        bev25cm: V3BEV25cmSnapshot = .empty,
+        dynamicTruth: V3DynamicTruth = .empty
     ) {
         self.valid = valid
         self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
@@ -2611,6 +2625,7 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         self.ruleAudit = ruleAudit
         self.modelVersion = modelVersion
         self.bev25cm = bev25cm
+        self.dynamicTruth = dynamicTruth
     }
 
     public static let empty = V3PipelineOutput(
@@ -3919,7 +3934,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     // BEV V3.6b.1: Dedicated uncontended lock for causal executed DualSense packet (`~0 µs` on 60 Hz packet thread; NEVER nested with `lock`!)
     private let execActLock = NSLock()
     private var lastExecAct16 = [Float](repeating: 0.0, count: 16)
+    private var lastExecButtonsMask: UInt32 = 0
     private var lastExternalExecActionTs: TimeInterval = -999.0
+    /// BEV V3.8k (`GPU > ML`): Canonical Tier-2 GPU Dynamic Physical Truth stateful refiner.
+    private let dynamicTruthRefiner = V3DynamicTruthRefiner()
     private var pendingZPreds: [PendingLatentPred] = []
     private var lastPredictTs: TimeInterval = 0
     private var lastOutput: V3PipelineOutput = .empty
@@ -4889,8 +4907,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         planner.reset(preserveStage: preserveIntentStage)
         execActLock.withLock {
             lastExecAct16 = [Float](repeating: 0.0, count: 16)
+            lastExecButtonsMask = 0
             lastExternalExecActionTs = -999.0
         }
+        dynamicTruthRefiner.reset()
         lock.withLock {
             ring.removeAll(keepingCapacity: true)
             pendingZPreds.removeAll(keepingCapacity: true)
@@ -4978,6 +4998,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let act16 = Self.packAct16(lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2, buttons: buttons)
         execActLock.withLock {
             lastExecAct16 = act16
+            lastExecButtonsMask = buttons
             lastExternalExecActionTs = nowTs
         }
     }
@@ -5138,7 +5159,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let gpsDetected = s1.hasGpsAux || s1.minimapGpsConf >= 0.35
         let isWanted = s1.isWanted || s1.activeStates.contains("is_wanted")
         let isLowHP = s1.isLowHP || s1.activeStates.contains("is_low_hp")
-        let isInWater = s1.state == .inWater || s1.activeStates.contains("is_in_water")
+        let isInWater = out.dynamicTruth.physInWater
         let isBusted = isBustedOCR
             || s1.state == .busted
             || s1.activeStates.contains("is_busted")
@@ -5400,6 +5421,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "route": out.s1.route.toDictionary(),
             "minimapGeo": out.s1.minimapGeo.toDictionary(),
             "bev25cm": out.bev25cm.toDictionary(),
+            "dynamicTruth": out.dynamicTruth.toDictionary(),
             "vehicleFrameDepth": out.s1.vehicleFrameDepth.toDictionary(),
             "arrowDetected": out.s1.vehicleFrameDepth.arrowDetected,
             "arrowHeadingDeg": (out.s1.vehicleFrameDepth.arrowHeadingDeg * 10.0).rounded() / 10.0,
@@ -5869,17 +5891,18 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
 
         // 5b. BEV V3.2 Apple M4 Metal GPU 25cm 48x48x8 Local 3D Occupancy Voxels + Curved-Arc TTC + L5 Contact (STRICTLY SHADOW / ADVISORY ONLY!)
+        let (snapExecActBEVForDT, prevButtonsMaskBEV) = execActLock.withLock { (lastExecAct16, lastExecButtonsMask) }
+        let prevEngineConfirmedForBEV = dynamicTruthRefiner.currentTruth.physEngineActive
         let bev25cmSnap: V3BEV25cmSnapshot = {
             if s1.state == .menu || s1.state == .map || s1.state == .loading || s1.state == .cutscene {
                 return metalBEVSensor.currentGridFrame.snapshot
             }
-            let snapExecActBEV = execActLock.withLock { lastExecAct16 }
-            let prevLxN = Double(snapExecActBEV[0])
-            let prevLyN = Double(snapExecActBEV[1])
-            let prevRxN = Double(snapExecActBEV[2])
-            let prevRyN = Double(snapExecActBEV[3])
-            let prevR2N = Double(snapExecActBEV[4])
-            let prevL2N = Double(snapExecActBEV[5])
+            let prevLxN = Double(snapExecActBEVForDT[0])
+            let prevLyN = Double(snapExecActBEVForDT[1])
+            let prevRxN = Double(snapExecActBEVForDT[2])
+            let prevRyN = Double(snapExecActBEVForDT[3])
+            let prevR2N = Double(snapExecActBEVForDT[4])
+            let prevL2N = Double(snapExecActBEVForDT[5])
             let (depthVerNow, activeTagNow): (String, String) = lock.withLock {
                 (loadedModelDepthVersionTag, liveVitalityActiveTag)
             }
@@ -5887,7 +5910,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 ? s1.minimapNavSteer
                 : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
             let minimapVisNow = ruleHints.minimapVisible || minimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35
-            let isWantedNow = s1.activeStates.contains("wanted") || s1.activeStates.contains("police")
+            let isWantedNow = s1.isWanted || s1.activeStates.contains("is_wanted")
             let hasWaterGeoNow = ((max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)) >= 0.25 && s1.minimapGeo.landConf < 0.80) || s1.waterFrac >= 0.08)
             let latestFlashOverlay = flashOccSidecar.latestOverlay
             let snap = metalBEVSensor.update(
@@ -5927,6 +5950,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 flashOccOverlay: latestFlashOverlay,
                 minimapDiff: minimapVisNow ? minimapDiffNow : nil,
                 engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
+                engineRunning: (s1.state == .inVehicle) ? prevEngineConfirmedForBEV : nil,
                 inVehicle: (s1.state == .inVehicle),
                 lockedTarget: currentEffectiveLockedTarget(s1: s1, nowTs: nowTs),
                 fsmPlannedPath: currentEffectiveFSMPlannedPath(nowTs: nowTs)
@@ -5967,6 +5991,48 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             return snap
         }()
 
+        // 5c. BEV V3.8k (`ML → 提供狀態 → GPU 修飾 → CPU 決定`): Compute canonical Tier-2 GPU `V3DynamicTruth`!
+        let minimapVisForDT = ruleHints.minimapVisible || minimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35
+        let nearVehAreaForDT = s1.nearestVehicle.map { $0.w * $0.h } ?? 0.0
+        let dynTruthNow = dynamicTruthRefiner.update(V3DynamicTruthRefiner.Input(
+            dtSec: v3Snap.dtSec,
+            s1State: s1.state,
+            probsOnFoot: s1.stateProbs13.count > 4 ? s1.stateProbs13[4] : 0.0,
+            minimapVisible: minimapVisForDT,
+            minimapDiff: minimapDiffNow,
+            motionEma: s1.motionEma,
+            mlEgoSpeed: s0.egoSpeed,
+            flowMagMean: s0.flowMagMean,
+            flowYawRate: s0.flowYawRate,
+            flowDiv: s0.flowDiv,
+            r2Norm: Double(snapExecActBEVForDT[4]),
+            l2Norm: Double(snapExecActBEVForDT[5]),
+            lxNorm: Double(snapExecActBEVForDT[0]),
+            lyNorm: Double(snapExecActBEVForDT[1]),
+            rxNorm: Double(snapExecActBEVForDT[2]),
+            r3Pressed: (prevButtonsMaskBEV & UInt32(CB_BTN_R3)) != 0,
+            protagonistStandingVisible: s1.protagonistStandingVisible,
+            isOnFootNpcPrompt: ruleHints.isOnFootNpcPrompt,
+            isWaterSwimOcr: ruleHints.isWaterSwimPrompt,
+            lowerCenterVehFrac: s1.lowerCenterVehFrac,
+            nearestVehArea: nearVehAreaForDT,
+            waterFrac: s1.waterFrac,
+            skyFrac: s1.skyFrac,
+            depthClearanceCenter: s1.depthClearanceCenter,
+            corridorDepthCenter: s1.corridorDepth9.count > 4 ? s1.corridorDepth9[4] : s1.depthClearanceCenter,
+            rawCamPitchEstDeg: Double(v3Snap.camPitchEst),
+            bevPitchDeg: bev25cmSnap.pitchDeg,
+            bevVHorPx: bev25cmSnap.vHorPx,
+            bevEgoSpeedMps: bev25cmSnap.egoSpeedMps,
+            bevEgoMaskActiveCells: bev25cmSnap.egoMaskActiveCells,
+            bevL5ContactLocked: bev25cmSnap.l5ContactLocked,
+            bevBestArcSteer: bev25cmSnap.bestArcSteer,
+            bevBestFwdClearM: bev25cmSnap.bestFwdClearM,
+            bevBestRevDir: bev25cmSnap.bestRevDir,
+            audioActive: audioSnapshot.active,
+            audioEngineRpm: audioSnapshot.engineRpm
+        ))
+
         // 6. Pure V3.3 CoreML Neural Policy Output + Pure 60 Hz Perception (0 legacy S0 rules; SF/GF runs in MinimalFSM)
         let totalAneMs = (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0
         let output = buildPureNeuralOutput(
@@ -5978,7 +6044,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             humanTakeover: humanTakeover,
             totalAneMs: totalAneMs,
             ruleHints: ruleHints,
-            bev25cm: bev25cmSnap
+            bev25cm: bev25cmSnap,
+            dynamicTruth: dynTruthNow
         )
 
         // Commit pure perception state + default causal action `a[t]` (ONLY when pure neural owns PS5 execution!) + rolling FPS meter
@@ -5988,11 +6055,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         )
         let (vitInputFromStep, fullSFNowForExecAct): (V3VitalityTelemetryInput, Bool) = lock.withLock {
             lastMinimapVisibleFlag = ruleHints.minimapVisible
-            if s1.state != .inVehicle {
-                vehicleEngineConfirmedRunning = false
-            } else if s1.motionEma >= 2.8 || s0.egoSpeed >= 0.35 {
-                vehicleEngineConfirmedRunning = true
-            }
+            // BEV V3.8k (`GPU > ML`): Engine confirmation strictly follows Tier-2 GPU `physEngineActive`
+            // (NEVER latched by raw `motionEma` on Map fades/R3 peeks or phantom ML `s0.egoSpeed`!).
+            vehicleEngineConfirmedRunning = dynTruthNow.physEngineActive
             lastPredictTs = nowTs
             lastProcessedFrameKey = frameKey
             hasProcessedFrameKey = true
@@ -6005,7 +6070,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 motionEma: s1.motionEma,
                 zDelta: v3Snap.zDelta,
                 waterFrac: s1.waterFrac,
-                isInVehicle: (s1.state == .inVehicle),
+                isInVehicle: dynTruthNow.physSeatedInCar,
                 engineConfirmedRunning: vehicleEngineConfirmedRunning,
                 activeNodeId: s2.activeNode.id,
                 fsmOverride: output.fsmOverride,
@@ -6036,7 +6101,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 activeCallStack: vitStack,
                 isWanted: s1.isWanted || s1.activeStates.contains("is_wanted"),
                 isLowHP: s1.isLowHP || s1.activeStates.contains("is_low_hp"),
-                isInWater: s1.state == .inWater || s1.activeStates.contains("is_in_water"),
+                isInWater: dynTruthNow.physInWater,
                 isBusted: vitBusted,
                 isWasted: false,
                 isTriLeak: false,
@@ -6327,7 +6392,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 ? s1.minimapNavSteer
                 : (s1.route.destInMinimap ? s1.route.destBearing : 0.0)
             let shadowMinimapVis = shadowMinimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35
-            let shadowWanted = s1.activeStates.contains("wanted") || s1.activeStates.contains("police")
+            let shadowWanted = s1.isWanted || s1.activeStates.contains("is_wanted")
             let shadowWaterGeo = ((max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)) >= 0.25 && s1.minimapGeo.landConf < 0.80) || s1.waterFrac >= 0.08)
             let latestShadowFlashOverlay = flashOccSidecar.latestOverlay
             let snap = metalBEVSensor.update(
@@ -6406,8 +6471,50 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
             return snap
         }()
+        let (shExecDT, shButtonsDT) = execActLock.withLock { (lastExecAct16, lastExecButtonsMask) }
+        let dtShadowForDT = lock.withLock { lastPredictTs > 0 ? max(0.004, min(0.25, nowTs - lastPredictTs)) : 0.033 }
+        let shadowMinimapVisForDT = shadowMinimapNav.arrowDetected || s1.hasGpsAux || s1.minimapGpsConf >= 0.35
+        let shadowDynTruth = dynamicTruthRefiner.update(V3DynamicTruthRefiner.Input(
+            dtSec: dtShadowForDT,
+            s1State: s1.state,
+            probsOnFoot: s1.stateProbs13.count > 4 ? s1.stateProbs13[4] : 0.0,
+            minimapVisible: shadowMinimapVisForDT,
+            minimapDiff: minimapDiffShadow,
+            motionEma: s1.motionEma,
+            mlEgoSpeed: s0.egoSpeed,
+            flowMagMean: s0.flowMagMean,
+            flowYawRate: s0.flowYawRate,
+            flowDiv: s0.flowDiv,
+            r2Norm: Double(shExecDT[4]),
+            l2Norm: Double(shExecDT[5]),
+            lxNorm: Double(shExecDT[0]),
+            lyNorm: Double(shExecDT[1]),
+            rxNorm: Double(shExecDT[2]),
+            r3Pressed: (shButtonsDT & UInt32(CB_BTN_R3)) != 0,
+            protagonistStandingVisible: s1.protagonistStandingVisible,
+            isOnFootNpcPrompt: false,
+            isWaterSwimOcr: false,
+            lowerCenterVehFrac: s1.lowerCenterVehFrac,
+            nearestVehArea: s1.nearestVehicle.map { $0.w * $0.h } ?? 0.0,
+            waterFrac: s1.waterFrac,
+            skyFrac: s1.skyFrac,
+            depthClearanceCenter: s1.depthClearanceCenter,
+            corridorDepthCenter: s1.corridorDepth9.count > 4 ? s1.corridorDepth9[4] : s1.depthClearanceCenter,
+            rawCamPitchEstDeg: shadowBEVSnap.camPitchEst,
+            bevPitchDeg: shadowBEVSnap.pitchDeg,
+            bevVHorPx: shadowBEVSnap.vHorPx,
+            bevEgoSpeedMps: shadowBEVSnap.egoSpeedMps,
+            bevEgoMaskActiveCells: shadowBEVSnap.egoMaskActiveCells,
+            bevL5ContactLocked: shadowBEVSnap.l5ContactLocked,
+            bevBestArcSteer: shadowBEVSnap.bestArcSteer,
+            bevBestFwdClearM: shadowBEVSnap.bestFwdClearM,
+            bevBestRevDir: shadowBEVSnap.bestRevDir,
+            audioActive: audioSnapshot.active,
+            audioEngineRpm: audioSnapshot.engineRpm
+        ))
         let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         lock.withLock {
+            vehicleEngineConfirmedRunning = shadowDynTruth.physEngineActive
             lastPredictTs = nowTs
             lastProcessedFrameKey = frameKey
             hasProcessedFrameKey = true
@@ -6426,7 +6533,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             needsVLMMenuAssist: false, humanTakeover: true, totalAneMs: totalMs,
             rewardProxy: 0.0, explanationZh: "shadow", timestampSec: nowTs,
             modelVersion: modelVersionTag,
-            bev25cm: shadowBEVSnap
+            bev25cm: shadowBEVSnap,
+            dynamicTruth: shadowDynTruth
         )
     }
 
@@ -6796,10 +6904,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             sectorRoadFrac: sectorRoadFrac
         )
 
-        var activeStates: [String] = []
-        for i in 0..<13 where emaProbs[i] >= 0.48 {
-            activeStates.append(V3S1Perception.gameStateNames13[i])
-        }
+        let skyZenithNotWaterNow = (prevBevPitchDeg >= 10.0) || (clearC <= 0.15) || (semStats.skyFrac >= 0.55 && semStats.waterFrac < 0.05)
+        let activeStates: [String] = V3DynamicTruth.sanitizeActiveStates(
+            emaProbs: emaProbs,
+            judgedState: judgedState,
+            hardOnFootNow: hardOnFootNow,
+            skyZenithNotWaterNow: skyZenithNotWaterNow
+        )
 
         // 2. QTE 4-class softmax: ["none", "door_prompt", "lockpick_hotwire", "menu_confirm"]
         let qteLogits = Self.readFloat16Array1D(visOut.featureValue(for: "qte_logits")?.multiArrayValue, count: 4)
@@ -6890,6 +7001,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             vehFrac: semStats.vehFrac,
             lowerCenterVehFrac: semStats.lowerCenterVehFrac,
             waterFrac: semStats.waterFrac,
+            skyFrac: semStats.skyFrac,
+            protagonistStandingVisible: protagonistStandingVisible,
             bottomRightPromptBrightFrac: bottomRightPromptBrightFrac,
             navSteerAux: navSteerAux,
             hasGpsAux: hasGpsAux,
@@ -7247,7 +7360,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             || (ruleHints.minimapVisible && (probs[3] >= 0.52) && (probs[3] >= probs[4]) && (lowerCenterVehFrac >= 0.08 || nearestVehArea >= 0.04))
         )
         if verifiedInVehicle { return .inVehicle }
-        if hardOnFootVeto { return .onFoot }
+        if ruleHints.isOnFootNpcPrompt && !verifiedHighSpeedDriving { return .onFoot }
 
         // Verified In-Water Guard (Fixes SegFormer 0-water class while blocking dry-wall/street & sky-zenith FPs!):
         // BEV V3.8j (#2652): Looking UP (`cameraPitchDeg >= +10°`), zero-depth blue sky (`depthClearanceCenter <= 0.15`),
@@ -11458,7 +11571,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         humanTakeover: Bool,
         totalAneMs: Double,
         ruleHints: V3RuleHints,
-        bev25cm: V3BEV25cmSnapshot = .empty
+        bev25cm: V3BEV25cmSnapshot = .empty,
+        dynamicTruth: V3DynamicTruth = .empty
     ) -> V3PipelineOutput {
         let neuralBtnMasks: [UInt32] = [
             UInt32(CB_BTN_CROSS),
@@ -11532,7 +11646,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             v3: v3,
             ruleAudit: .mlOnly,
             modelVersion: verTag,
-            bev25cm: bev25cm
+            bev25cm: bev25cm,
+            dynamicTruth: dynamicTruth
         )
     }
 

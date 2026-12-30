@@ -70,6 +70,8 @@ public struct MinimalObs {
     public let route: V3RouteSnapshot
     public let minimapGeo: V3MinimapGeoSnapshot
     public let bev25cm: V3BEV25cmSnapshot
+    /// BEV V3.8k (`GPU > ML`): Authoritative Tier-2 GPU Dynamic Physical Truth (`nil` in legacy tests -> preserves legacy FSM mode).
+    public let dynamicTruth: V3DynamicTruth?
     public let vehicleFrameDepth: V3VehicleFrameDepthSnapshot
     public let audio: V3AudioSnapshot
     public let gpuFeatures: [String: Double]
@@ -139,6 +141,7 @@ public struct MinimalObs {
         route: V3RouteSnapshot = .empty,
         minimapGeo: V3MinimapGeoSnapshot = .empty,
         bev25cm: V3BEV25cmSnapshot = .empty,
+        dynamicTruth: V3DynamicTruth? = nil,
         vehicleFrameDepth: V3VehicleFrameDepthSnapshot = .empty,
         audio: V3AudioSnapshot = .empty,
         gpuFeatures: [String: Double] = [:],
@@ -233,6 +236,7 @@ public struct MinimalObs {
         self.route = route
         self.minimapGeo = minimapGeo
         self.bev25cm = bev25cm
+        self.dynamicTruth = dynamicTruth
         self.vehicleFrameDepth = vehicleFrameDepth
         self.audio = audio
         var cleanGpuFeats: [String: Double] = [:]
@@ -1002,6 +1006,9 @@ public final class V3MinimalFSMHost {
         ]
         if obs.vehFrac.isFinite && obs.vehFrac >= 0.0 {
             obsDict["vehFrac"] = max(0.0, min(1.0, obs.vehFrac))
+        }
+        if let dynTruth = obs.dynamicTruth {
+            obsDict["dynamicTruth"] = dynTruth.toDictionary()
         }
         if obs.lowerCenterVehFrac.isFinite && obs.lowerCenterVehFrac >= 0.0 {
             obsDict["lowerCenterVehFrac"] = max(0.0, min(1.0, obs.lowerCenterVehFrac))

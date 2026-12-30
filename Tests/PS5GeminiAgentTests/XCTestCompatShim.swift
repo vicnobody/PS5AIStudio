@@ -452,6 +452,21 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev38j_falseInVehicleOnFootVetoL2HysteresisTargetCarClearAndSkyZenithWaterGuard() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testV38jFalseInVehicleOnFootVetoL2HysteresisTargetCarClearAndSkyZenithWaterGuard() }
     }
+    @Test func bev38k_dynamicTruthDeadEngineFadeAndR3RearPeekImmunity() throws {
+        try runSkipping { try V3DynamicTruthTests().testV38kDeadEngineFadeAndR3RearPeekImmunity() }
+    }
+    @Test func bev38k_dynamicTruthScrapeThroughVsHardWallPinStuckPushing() throws {
+        try runSkipping { try V3DynamicTruthTests().testV38kScrapeThroughPermittedVsHardWallPinStuckPushing() }
+    }
+    @Test func bev38k_dynamicTruthDryConcreteSkyZenithWaterAndActiveStatesSanitization() throws {
+        try runSkipping { try V3DynamicTruthTests().testV38kDryConcreteSkyZenithWaterImmunityAndActiveStatesSanitization() }
+    }
+    @Test func bev38k_dynamicTruthOverpassFalseNadirImmunity() throws {
+        try runSkipping { try V3DynamicTruthTests().testV38kOverpassFalseNadirImmunity() }
+    }
+    @Test func bev38k_dynamicTruthOnFootL2AimImmunityAndMinimalFSMBridgeParity() throws {
+        try runSkipping { try V3DynamicTruthTests().testV38kOnFootL2AimImmunityAndMinimalFSMDynamicTruthBridgeParity() }
+    }
     @Test func bev38a_exact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() throws {
         try runSkipping { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }
     }
@@ -570,6 +585,11 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV38hBoardedCarGhostWipeRoadTruthCarveAndSteepPitchSidewaysEgoMask", { try V3MetalBEVOccupancyTests().testV38hBoardedCarGhostWipeRoadTruthCarveAndSteepPitchSidewaysEgoMask() }),
         ("V3MetalBEVOccupancyTests.testV38iCloseRoofWallPushedCameraPreservesOpenForwardCorridorAndNeverExplodesStatic", { try V3MetalBEVOccupancyTests().testV38iCloseRoofWallPushedCameraPreservesOpenForwardCorridorAndNeverExplodesStatic() }),
         ("V3MetalBEVOccupancyTests.testV38jFalseInVehicleOnFootVetoL2HysteresisTargetCarClearAndSkyZenithWaterGuard", { try V3MetalBEVOccupancyTests().testV38jFalseInVehicleOnFootVetoL2HysteresisTargetCarClearAndSkyZenithWaterGuard() }),
+        ("V3DynamicTruthTests.testV38kDeadEngineFadeAndR3RearPeekImmunity", { try V3DynamicTruthTests().testV38kDeadEngineFadeAndR3RearPeekImmunity() }),
+        ("V3DynamicTruthTests.testV38kScrapeThroughPermittedVsHardWallPinStuckPushing", { try V3DynamicTruthTests().testV38kScrapeThroughPermittedVsHardWallPinStuckPushing() }),
+        ("V3DynamicTruthTests.testV38kDryConcreteSkyZenithWaterImmunityAndActiveStatesSanitization", { try V3DynamicTruthTests().testV38kDryConcreteSkyZenithWaterImmunityAndActiveStatesSanitization() }),
+        ("V3DynamicTruthTests.testV38kOverpassFalseNadirImmunity", { try V3DynamicTruthTests().testV38kOverpassFalseNadirImmunity() }),
+        ("V3DynamicTruthTests.testV38kOnFootL2AimImmunityAndMinimalFSMDynamicTruthBridgeParity", { try V3DynamicTruthTests().testV38kOnFootL2AimImmunityAndMinimalFSMDynamicTruthBridgeParity() }),
         ("FlashOccM4SidecarTests.testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle", { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }),
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),
@@ -662,6 +682,11 @@ public func ps5_run_offline_lint_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV38hBoardedCarGhostWipeRoadTruthCarveAndSteepPitchSidewaysEgoMask", { try V3MetalBEVOccupancyTests().testV38hBoardedCarGhostWipeRoadTruthCarveAndSteepPitchSidewaysEgoMask() }),
         ("V3MetalBEVOccupancyTests.testV38iCloseRoofWallPushedCameraPreservesOpenForwardCorridorAndNeverExplodesStatic", { try V3MetalBEVOccupancyTests().testV38iCloseRoofWallPushedCameraPreservesOpenForwardCorridorAndNeverExplodesStatic() }),
         ("V3MetalBEVOccupancyTests.testV38jFalseInVehicleOnFootVetoL2HysteresisTargetCarClearAndSkyZenithWaterGuard", { try V3MetalBEVOccupancyTests().testV38jFalseInVehicleOnFootVetoL2HysteresisTargetCarClearAndSkyZenithWaterGuard() }),
+        ("V3DynamicTruthTests.testV38kDeadEngineFadeAndR3RearPeekImmunity", { try V3DynamicTruthTests().testV38kDeadEngineFadeAndR3RearPeekImmunity() }),
+        ("V3DynamicTruthTests.testV38kScrapeThroughPermittedVsHardWallPinStuckPushing", { try V3DynamicTruthTests().testV38kScrapeThroughPermittedVsHardWallPinStuckPushing() }),
+        ("V3DynamicTruthTests.testV38kDryConcreteSkyZenithWaterImmunityAndActiveStatesSanitization", { try V3DynamicTruthTests().testV38kDryConcreteSkyZenithWaterImmunityAndActiveStatesSanitization() }),
+        ("V3DynamicTruthTests.testV38kOverpassFalseNadirImmunity", { try V3DynamicTruthTests().testV38kOverpassFalseNadirImmunity() }),
+        ("V3DynamicTruthTests.testV38kOnFootL2AimImmunityAndMinimalFSMDynamicTruthBridgeParity", { try V3DynamicTruthTests().testV38kOnFootL2AimImmunityAndMinimalFSMDynamicTruthBridgeParity() }),
         ("FlashOccM4SidecarTests.testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle", { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }),
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),

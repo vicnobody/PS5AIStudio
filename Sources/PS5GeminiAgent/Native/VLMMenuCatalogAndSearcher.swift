@@ -1112,6 +1112,20 @@ public enum V3OCRPromptClassifier {
         return lower.range(of: #"\b(defuse|antagonize|greet|threaten|rob|tourist)\b"#, options: .regularExpression) != nil
     }
 
+    /// BEV V3.8k (#2769): Water swimming / diving prompt OCR (`潛水` / `潜水`) excluding menus, door prompts & NPC prompts.
+    public static func isWaterSwimPrompt(_ ocrLines: [String]) -> Bool {
+        guard !ocrLines.isEmpty else { return false }
+        if isOnFootNpcInteractionPrompt(ocrLines)
+            || hasLockedDoorPrompt(ocrLines)
+            || isPassengerSeatPrompt(ocrLines)
+            || isPayNSpraySellMenu(ocrLines)
+            || isAccidentalMenuOverlay(ocrLines) {
+            return false
+        }
+        let joined = ocrLines.joined(separator: " ")
+        return joined.contains("潛水") || joined.contains("潜水")
+    }
+
     public static func isKeyClonerDoorMenu(ocrLines: [String]) -> Bool {
         let joined = ocrLines.joined(separator: " ")
         return joined.contains("複製鑰匙") && (joined.contains("破窗") || !joined.contains("訊號"))

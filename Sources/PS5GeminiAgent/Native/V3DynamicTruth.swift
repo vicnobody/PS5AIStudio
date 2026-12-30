@@ -1,0 +1,546 @@
+import Foundation
+
+/// BEV V3.8k (`ML → 提供狀態 → GPU 修飾 → CPU 決定`, `CPU > GPU > ML`):
+/// Canonical Tier-2 GPU/Multi-Frame Dynamic Physical Truth snapshot overriding raw per-frame ML hallucinations.
+/// Exact 14-key camelCase contract shared 1:1 with `FSM v231` (`obs.dynamicTruth`):
+///   `physMoving`, `physSpeedMps`, `physSignedSpeedMps`, `physStuckPushing`, `physStuckSec`,
+///   `physEngineActive`, `physDeadEngineSec`, `physSeatedInCar`, `physInWater`,
+///   `physCameraHorizonOk`, `physPitchDeg`, `physBestOpenSteer`, `physBestClearM`, `physBestRevDir`
+/// plus advisory `physForwardCrawlOk` & `refinedS1`.
+public struct V3DynamicTruth: Codable, Equatable, Sendable {
+    public let physMoving: Bool
+    public let physSpeedMps: Double
+    public let physSignedSpeedMps: Double
+    public let physStuckPushing: Bool
+    public let physStuckSec: Double
+    public let physEngineActive: Bool
+    public let physDeadEngineSec: Double
+    public let physSeatedInCar: Bool
+    public let physInWater: Bool
+    public let physCameraHorizonOk: Bool
+    public let physPitchDeg: Double
+    public let physBestOpenSteer: Double
+    public let physBestClearM: Double
+    public let physBestRevDir: Int
+    public let physForwardCrawlOk: Bool
+    public let refinedS1: String
+
+    public init(
+        physMoving: Bool = false,
+        physSpeedMps: Double = 0.0,
+        physSignedSpeedMps: Double = 0.0,
+        physStuckPushing: Bool = false,
+        physStuckSec: Double = 0.0,
+        physEngineActive: Bool = false,
+        physDeadEngineSec: Double = 0.0,
+        physSeatedInCar: Bool = false,
+        physInWater: Bool = false,
+        physCameraHorizonOk: Bool = true,
+        physPitchDeg: Double = 0.0,
+        physBestOpenSteer: Double = 0.0,
+        physBestClearM: Double = 7.5,
+        physBestRevDir: Int = 0,
+        physForwardCrawlOk: Bool = true,
+        refinedS1: String = "unknown"
+    ) {
+        self.physMoving = physMoving
+        self.physSpeedMps = physSpeedMps.isFinite ? max(0.0, min(32.0, physSpeedMps)) : 0.0
+        self.physSignedSpeedMps = physSignedSpeedMps.isFinite ? max(-16.0, min(32.0, physSignedSpeedMps)) : 0.0
+        self.physStuckPushing = physStuckPushing
+        self.physStuckSec = physStuckSec.isFinite ? max(0.0, physStuckSec) : 0.0
+        self.physEngineActive = physEngineActive
+        self.physDeadEngineSec = physDeadEngineSec.isFinite ? max(0.0, physDeadEngineSec) : 0.0
+        self.physSeatedInCar = physSeatedInCar
+        self.physInWater = physInWater
+        self.physCameraHorizonOk = physCameraHorizonOk
+        self.physPitchDeg = physPitchDeg.isFinite ? max(-70.0, min(25.0, physPitchDeg)) : 0.0
+        self.physBestOpenSteer = physBestOpenSteer.isFinite ? max(-1.0, min(1.0, physBestOpenSteer)) : 0.0
+        self.physBestClearM = physBestClearM.isFinite ? max(0.0, min(32.0, physBestClearM)) : 7.5
+        self.physBestRevDir = max(-1, min(1, physBestRevDir))
+        self.physForwardCrawlOk = physForwardCrawlOk
+        self.refinedS1 = refinedS1
+    }
+
+    public static let empty = V3DynamicTruth()
+
+    @inline(__always)
+    private static func r3(_ v: Double) -> Double {
+        guard v.isFinite else { return 0.0 }
+        return (v * 1000.0).rounded() / 1000.0
+    }
+
+    @inline(__always)
+    private static func r2(_ v: Double) -> Double {
+        guard v.isFinite else { return 0.0 }
+        return (v * 100.0).rounded() / 100.0
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "physMoving": physMoving,
+            "physSpeedMps": Self.r3(physSpeedMps),
+            "physSignedSpeedMps": Self.r3(physSignedSpeedMps),
+            "physStuckPushing": physStuckPushing,
+            "physStuckSec": Self.r2(physStuckSec),
+            "physEngineActive": physEngineActive,
+            "physDeadEngineSec": Self.r2(physDeadEngineSec),
+            "physSeatedInCar": physSeatedInCar,
+            "physInWater": physInWater,
+            "physCameraHorizonOk": physCameraHorizonOk,
+            "physPitchDeg": Self.r2(physPitchDeg),
+            "physBestOpenSteer": Self.r3(physBestOpenSteer),
+            "physBestClearM": Self.r2(physBestClearM),
+            "physBestRevDir": physBestRevDir,
+            "physForwardCrawlOk": physForwardCrawlOk,
+            "refinedS1": refinedS1,
+        ]
+    }
+
+    /// Tier-2 GPU/geometric sanitization of raw ML multi-label `s1.activeStates`:
+    /// strips unvetoed `"is_in_water"` on dry concrete/sky and `"is_in_vehicle"` when standing on foot!
+    public static func sanitizeActiveStates(
+        emaProbs: [Double],
+        judgedState: V3S1State,
+        hardOnFootNow: Bool,
+        skyZenithNotWaterNow: Bool
+    ) -> [String] {
+        var out: [String] = []
+        let n = min(emaProbs.count, V3S1Perception.gameStateNames13.count)
+        for i in 0..<n {
+            let p = emaProbs[i]
+            guard p.isFinite && p >= 0.48 else { continue }
+            if i == 5 && (judgedState != .inWater || skyZenithNotWaterNow) {
+                continue
+            }
+            if i == 3 && (hardOnFootNow || judgedState != .inVehicle) {
+                continue
+            }
+            out.append(V3S1Perception.gameStateNames13[i])
+        }
+        return out
+    }
+}
+
+/// Stateful Tier-2 GPU/Multi-Frame Dynamic Physical Truth Refiner (`GPU > ML`).
+/// Thread-safe via internal lock; zero allocations per tick; strict finite guarantees.
+public final class V3DynamicTruthRefiner: @unchecked Sendable {
+    public struct Input: Sendable {
+        public let dtSec: Double
+        public let s1State: V3S1State
+        public let probsOnFoot: Double
+        public let minimapVisible: Bool
+        public let minimapDiff: Double
+        public let motionEma: Double
+        public let mlEgoSpeed: Double
+        public let flowMagMean: Double
+        public let flowYawRate: Double
+        public let flowDiv: Double
+        public let r2Norm: Double
+        public let l2Norm: Double
+        public let lxNorm: Double
+        public let lyNorm: Double
+        public let rxNorm: Double
+        public let r3Pressed: Bool
+        public let protagonistStandingVisible: Bool
+        public let isOnFootNpcPrompt: Bool
+        public let isWaterSwimOcr: Bool
+        public let lowerCenterVehFrac: Double
+        public let nearestVehArea: Double
+        public let waterFrac: Double
+        public let skyFrac: Double
+        public let depthClearanceCenter: Double
+        public let corridorDepthCenter: Double
+        public let rawCamPitchEstDeg: Double
+        public let bevPitchDeg: Double
+        public let bevVHorPx: Double
+        public let bevEgoSpeedMps: Double
+        public let bevEgoMaskActiveCells: Int
+        public let bevL5ContactLocked: Bool
+        public let bevBestArcSteer: Double
+        public let bevBestFwdClearM: Double
+        public let bevBestRevDir: Int
+        public let audioActive: Bool
+        public let audioEngineRpm: Double
+
+        public init(
+            dtSec: Double = 0.033,
+            s1State: V3S1State = .unknown,
+            probsOnFoot: Double = 0.0,
+            minimapVisible: Bool = true,
+            minimapDiff: Double = 0.0,
+            motionEma: Double = 0.0,
+            mlEgoSpeed: Double = 0.0,
+            flowMagMean: Double = 0.0,
+            flowYawRate: Double = 0.0,
+            flowDiv: Double = 0.0,
+            r2Norm: Double = 0.0,
+            l2Norm: Double = 0.0,
+            lxNorm: Double = 0.0,
+            lyNorm: Double = 0.0,
+            rxNorm: Double = 0.0,
+            r3Pressed: Bool = false,
+            protagonistStandingVisible: Bool = false,
+            isOnFootNpcPrompt: Bool = false,
+            isWaterSwimOcr: Bool = false,
+            lowerCenterVehFrac: Double = 0.0,
+            nearestVehArea: Double = 0.0,
+            waterFrac: Double = 0.0,
+            skyFrac: Double = 0.0,
+            depthClearanceCenter: Double = 0.85,
+            corridorDepthCenter: Double = 0.85,
+            rawCamPitchEstDeg: Double = 0.0,
+            bevPitchDeg: Double = 0.0,
+            bevVHorPx: Double = 58.0,
+            bevEgoSpeedMps: Double = 0.0,
+            bevEgoMaskActiveCells: Int = 0,
+            bevL5ContactLocked: Bool = false,
+            bevBestArcSteer: Double = 0.0,
+            bevBestFwdClearM: Double = 7.5,
+            bevBestRevDir: Int = 0,
+            audioActive: Bool = false,
+            audioEngineRpm: Double = 0.0
+        ) {
+            self.dtSec = dtSec
+            self.s1State = s1State
+            self.probsOnFoot = probsOnFoot
+            self.minimapVisible = minimapVisible
+            self.minimapDiff = minimapDiff
+            self.motionEma = motionEma
+            self.mlEgoSpeed = mlEgoSpeed
+            self.flowMagMean = flowMagMean
+            self.flowYawRate = flowYawRate
+            self.flowDiv = flowDiv
+            self.r2Norm = r2Norm
+            self.l2Norm = l2Norm
+            self.lxNorm = lxNorm
+            self.lyNorm = lyNorm
+            self.rxNorm = rxNorm
+            self.r3Pressed = r3Pressed
+            self.protagonistStandingVisible = protagonistStandingVisible
+            self.isOnFootNpcPrompt = isOnFootNpcPrompt
+            self.isWaterSwimOcr = isWaterSwimOcr
+            self.lowerCenterVehFrac = lowerCenterVehFrac
+            self.nearestVehArea = nearestVehArea
+            self.waterFrac = waterFrac
+            self.skyFrac = skyFrac
+            self.depthClearanceCenter = depthClearanceCenter
+            self.corridorDepthCenter = corridorDepthCenter
+            self.rawCamPitchEstDeg = rawCamPitchEstDeg
+            self.bevPitchDeg = bevPitchDeg
+            self.bevVHorPx = bevVHorPx
+            self.bevEgoSpeedMps = bevEgoSpeedMps
+            self.bevEgoMaskActiveCells = bevEgoMaskActiveCells
+            self.bevL5ContactLocked = bevL5ContactLocked
+            self.bevBestArcSteer = bevBestArcSteer
+            self.bevBestFwdClearM = bevBestFwdClearM
+            self.bevBestRevDir = bevBestRevDir
+            self.audioActive = audioActive
+            self.audioEngineRpm = audioEngineRpm
+        }
+    }
+
+    private let lock = NSLock()
+    private var physEngineActive: Bool = false
+    private var engineMoveStreakSec: Double = 0.0
+    private var engineRpmStreakSec: Double = 0.0
+    private var physDeadEngineSec: Double = 0.0
+    private var physStuckSec: Double = 0.0
+    private var wasSeatedInGameplay: Bool = false
+    private var onFootFlickerSec: Double = 0.0
+    private var r3RearPeekHoldSec: Double = 0.0
+    private var menuExitGraceSec: Double = 0.0
+    private var l2OnlyHoldSec: Double = 0.0
+    private var prevSignedSpeedMps: Double = 0.0
+    private var latest: V3DynamicTruth = .empty
+
+    public init() {}
+
+    public var currentTruth: V3DynamicTruth {
+        lock.withLock { latest }
+    }
+
+    public func reset() {
+        lock.withLock {
+            physEngineActive = false
+            engineMoveStreakSec = 0.0
+            engineRpmStreakSec = 0.0
+            physDeadEngineSec = 0.0
+            physStuckSec = 0.0
+            wasSeatedInGameplay = false
+            onFootFlickerSec = 0.0
+            r3RearPeekHoldSec = 0.0
+            menuExitGraceSec = 0.0
+            l2OnlyHoldSec = 0.0
+            prevSignedSpeedMps = 0.0
+            latest = .empty
+        }
+    }
+
+    @discardableResult
+    public func update(_ inp: Input) -> V3DynamicTruth {
+        lock.withLock {
+            let dt = inp.dtSec.isFinite ? max(0.004, min(0.25, inp.dtSec)) : 0.033
+            let mm = inp.minimapDiff.isFinite ? max(0.0, inp.minimapDiff) : 0.0
+            let mot = inp.motionEma.isFinite ? max(0.0, inp.motionEma) : 0.0
+            let mlSpd = inp.mlEgoSpeed.isFinite ? max(0.0, inp.mlEgoSpeed) : 0.0
+            let flowMag = inp.flowMagMean.isFinite ? max(0.0, inp.flowMagMean) : 0.0
+            let flowYaw = inp.flowYawRate.isFinite ? max(-1.0, min(1.0, inp.flowYawRate)) : 0.0
+            let fDiv = inp.flowDiv.isFinite ? inp.flowDiv : 0.0
+            let r2 = inp.r2Norm.isFinite ? max(0.0, min(1.0, inp.r2Norm)) : 0.0
+            let l2 = inp.l2Norm.isFinite ? max(0.0, min(1.0, inp.l2Norm)) : 0.0
+            let lx = inp.lxNorm.isFinite ? max(-1.0, min(1.0, inp.lxNorm)) : 0.0
+            let ly = inp.lyNorm.isFinite ? max(-1.0, min(1.0, inp.lyNorm)) : 0.0
+            let rx = inp.rxNorm.isFinite ? max(-1.0, min(1.0, inp.rxNorm)) : 0.0
+            let waterF = inp.waterFrac.isFinite ? max(0.0, min(1.0, inp.waterFrac)) : 0.0
+            let skyF = inp.skyFrac.isFinite ? max(0.0, min(1.0, inp.skyFrac)) : 0.0
+            let clearC = inp.depthClearanceCenter.isFinite ? max(0.0, min(1.0, inp.depthClearanceCenter)) : 0.85
+            let cd4 = inp.corridorDepthCenter.isFinite ? max(0.0, min(1.0, inp.corridorDepthCenter)) : 0.85
+            let lcVeh = inp.lowerCenterVehFrac.isFinite ? max(0.0, min(1.0, inp.lowerCenterVehFrac)) : 0.0
+            let nearVehA = inp.nearestVehArea.isFinite ? max(0.0, min(1.0, inp.nearestVehArea)) : 0.0
+            let pFoot = inp.probsOnFoot.isFinite ? max(0.0, min(1.0, inp.probsOnFoot)) : 0.0
+            let bevPitch = inp.bevPitchDeg.isFinite ? max(-70.0, min(25.0, inp.bevPitchDeg)) : 0.0
+            let rawPitch = inp.rawCamPitchEstDeg.isFinite ? max(-70.0, min(25.0, inp.rawCamPitchEstDeg)) : 0.0
+            let bevVHor = inp.bevVHorPx.isFinite ? inp.bevVHorPx : 58.0
+            let bevSpd = inp.bevEgoSpeedMps.isFinite ? max(0.0, min(32.0, inp.bevEgoSpeedMps)) : 0.0
+            let bestSteer = inp.bevBestArcSteer.isFinite ? max(-1.0, min(1.0, inp.bevBestArcSteer)) : 0.0
+            let bestClear = inp.bevBestFwdClearM.isFinite ? max(0.0, min(32.0, inp.bevBestFwdClearM)) : 7.5
+            let bestRevDir = max(-1, min(1, inp.bevBestRevDir))
+            let rpm = inp.audioEngineRpm.isFinite ? max(0.0, inp.audioEngineRpm) : 0.0
+
+            // 1. Track R3 rear-peek & Map/Menu fade grace windows so transient screen fades NEVER latch movement or engine!
+            if inp.r3Pressed {
+                r3RearPeekHoldSec = 0.65
+            } else {
+                r3RearPeekHoldSec = max(0.0, r3RearPeekHoldSec - dt)
+            }
+            let r3RearPeekActive = (r3RearPeekHoldSec > 0.0)
+
+            let isMenuOrMap = (inp.s1State == .menu || inp.s1State == .map)
+            let isNonGameplay = isMenuOrMap || inp.s1State == .loading || inp.s1State == .cutscene || inp.s1State == .busted
+            if isMenuOrMap {
+                menuExitGraceSec = 0.45
+            } else {
+                menuExitGraceSec = max(0.0, menuExitGraceSec - dt)
+            }
+            let inMenuFadeGrace = (menuExitGraceSec > 0.0)
+
+            // 2. GPU-Refined Camera Pitch & Horizon Health (ignores single-frame `camPitchEst = -45°` false nadir under overpasses/walls!)
+            let validMetalHorizon = (bevVHor >= 18.0 && bevVHor <= 108.0)
+            let overpassOrWallOccluded = (cd4 < 0.15) || (clearC < 0.15)
+            let physPitchDeg: Double
+            if overpassOrWallOccluded || validMetalHorizon {
+                physPitchDeg = bevPitch
+            } else if cd4 >= 0.25 && rawPitch < -18.0 && bevPitch < -8.0 {
+                physPitchDeg = 0.65 * bevPitch + 0.35 * rawPitch
+            } else {
+                physPitchDeg = bevPitch
+            }
+            let physCameraHorizonOk = (physPitchDeg > -14.0 && physPitchDeg < 9.0 && skyF < 0.55)
+
+            // 3. Raw GPU Optical-Flow + Minimap Corroborated Motion Gate (computed before seated flicker & engine checks!)
+            // BEV V3.8k (#2776 P1 #1): Require genuine `flowMag >= 0.0072` (strictly above E324 tree shimmer 0.0059;
+            // NEVER let noisy `abs(fDiv)` alone bypass `flowMag < 0.0072`!).
+            let pureCamPan = (abs(rx) >= 0.25 && abs(fDiv) < 0.008 && (!inp.minimapVisible || mm < 0.45))
+            // BEV V3.8k (#2781 P1 #4): Dual-modality minimap+motion corroboration for uniform-asphalt freeways & dark night roads
+            // where optical flow under-reads (`flowMag p50=0.0039, mm=7.92, mot=7.10`), while staying 100% immune to E324 shimmer
+            // (`mm<=1.85`), E326 dead-engine (`mot p95=0.22`), R3/Map fades, and right-stick camera pan!
+            let minimapRoadScroll = inp.minimapVisible && mm >= 2.5 && mot >= 2.2 && flowMag >= 0.0022 && abs(rx) < 0.25
+            let hasFlow = (flowMag >= 0.0072) || minimapRoadScroll
+            let mmOrStrongFlow: Bool = inp.minimapVisible
+                ? (mm >= 0.45 || (flowMag >= 0.022 && abs(flowYaw) < 0.35))
+                : (flowMag >= 0.0085)
+            let flowCorrob = !isNonGameplay && !r3RearPeekActive && !inMenuFadeGrace && hasFlow && mmOrStrongFlow && !pureCamPan
+
+            // 4. Sky-Zenith & Water Preliminary Signals (BEV V3.8k #2776 P1 #2: NEVER veto swimming protagonist body via `protagonistStandingVisible`!)
+            let skyZenithNotWater = (physPitchDeg >= 10.0) || (clearC <= 0.15) || (skyF >= 0.55 && waterF < 0.05)
+            let strongWaterEntry = !isNonGameplay && !inp.isOnFootNpcPrompt && !skyZenithNotWater
+                && (inp.s1State == .inWater || inp.isWaterSwimOcr || waterF >= 0.65)
+
+            // 5. GPU-Refined Seated-in-Car Truth (`GPU > ML` with 0.45s anti-flicker hysteresis against raw ML `.onFoot` shade/convertible blips!)
+            // BEV V3.8k (#2776 P1 #3): 1..13-frame raw ML `.onFoot` flicker under tree shade or open-top convertible MUST NOT wipe
+            // `physSeatedInCar` or `physEngineActive`, whereas genuine standing exit (`hardOnFootVeto` or >= 0.45s stationary `.onFoot`) clears immediately!
+            let verifiedHighSpeedDriving = (r2 >= 0.25 && l2 < 0.10 && flowMag >= 0.035 && mm >= 3.2 && mot >= 5.5 && !r3RearPeekActive && !inMenuFadeGrace)
+            let hardOnFootVeto = (inp.protagonistStandingVisible || inp.isOnFootNpcPrompt) && !verifiedHighSpeedDriving
+            let seatedEvidence = (inp.bevEgoMaskActiveCells >= 60)
+                || (lcVeh >= 0.08)
+                || (nearVehA >= 0.04)
+                || physEngineActive
+                || (wasSeatedInGameplay && pFoot < 0.65)
+
+            let physSeatedInCar: Bool
+            if isNonGameplay {
+                physSeatedInCar = false
+                onFootFlickerSec = 0.0
+                if inp.s1State == .loading || inp.s1State == .cutscene || inp.s1State == .busted {
+                    wasSeatedInGameplay = false
+                }
+            } else if hardOnFootVeto || strongWaterEntry {
+                physSeatedInCar = false
+                onFootFlickerSec = 0.0
+                wasSeatedInGameplay = false
+            } else if inp.s1State == .inVehicle {
+                onFootFlickerSec = 0.0
+                physSeatedInCar = seatedEvidence
+                wasSeatedInGameplay = physSeatedInCar
+            } else if wasSeatedInGameplay && inp.s1State == .onFoot {
+                let movingStillInCar = flowCorrob
+                    && (r2 >= 0.20 || inp.bevEgoMaskActiveCells >= 100 || lcVeh >= 0.12)
+                    && pFoot < 0.85
+                if movingStillInCar {
+                    onFootFlickerSec = max(0.0, onFootFlickerSec - dt)
+                    physSeatedInCar = true
+                } else {
+                    onFootFlickerSec += dt
+                    if onFootFlickerSec < 0.45 {
+                        physSeatedInCar = true
+                    } else {
+                        physSeatedInCar = false
+                        wasSeatedInGameplay = false
+                    }
+                }
+            } else {
+                onFootFlickerSec = 0.0
+                physSeatedInCar = false
+                wasSeatedInGameplay = false
+            }
+
+            // 6. GPU-Refined In-Water Truth (`#2776 P1 #2`: gated on `!inp.isOnFootNpcPrompt`, NEVER blocked by swimming protagonist silhouette!)
+            let rawWaterSignal = (inp.s1State == .inWater)
+                || (!physSeatedInCar && waterF >= 0.35)
+                || (waterF >= 0.65)
+                || (!physSeatedInCar && inp.isWaterSwimOcr)
+            let physInWater = !isNonGameplay && !inp.isOnFootNpcPrompt && rawWaterSignal && !skyZenithNotWater
+
+            // 7. GPU-Refined Physical Motion & Velocity (HARD overrides phantom ML `s0.egoSpeed`!)
+            let l2Only = (l2 >= 0.15 && r2 < 0.05)
+            if l2Only && physSeatedInCar {
+                l2OnlyHoldSec += dt
+            } else {
+                l2OnlyHoldSec = 0.0
+            }
+
+            let physMoving: Bool
+            let physSpeedMps: Double
+            let physSignedSpeedMps: Double
+            if !flowCorrob {
+                physMoving = false
+                physSpeedMps = 0.0
+                physSignedSpeedMps = 0.0
+            } else if !physSeatedInCar {
+                let stickActive = (abs(ly) >= 0.14 || abs(lx) >= 0.14)
+                if stickActive || (inp.minimapVisible && mm >= 0.60 && flowMag >= 0.010) {
+                    let estFoot = bevSpd > 0.05 ? min(4.5, bevSpd) : min(2.65, hypot(ly * 2.45, lx * 1.45))
+                    let spd = max(0.35, estFoot)
+                    physMoving = true
+                    physSpeedMps = spd
+                    physSignedSpeedMps = (ly > 0.14) ? -spd : spd
+                } else {
+                    physMoving = false
+                    physSpeedMps = 0.0
+                    physSignedSpeedMps = 0.0
+                }
+            } else {
+                let flowMps = min(32.0, flowMag * 180.0)
+                let mmMps = minimapRoadScroll ? min(32.0, mm * 1.15) : 0.0
+                let mlMps = min(32.0, mlSpd * 48.0)
+                let blended = 0.65 * max(flowMps, mmMps) + 0.35 * mlMps
+                let rawMag = (flowMag < 0.015 && !minimapRoadScroll) ? min(3.5, blended) : blended
+                let speedMag = max(0.5, min(32.0, rawMag))
+                let isReversing = l2Only && (fDiv < -0.008 || prevSignedSpeedMps < -0.2 || (flowMag < 0.04 && l2OnlyHoldSec >= 0.35))
+                physMoving = true
+                physSpeedMps = isReversing ? min(14.0, speedMag * 0.55) : speedMag
+                physSignedSpeedMps = isReversing ? -physSpeedMps : physSpeedMps
+            }
+            prevSignedSpeedMps = physSignedSpeedMps
+
+            // 8. GPU-Refined Engine Active & Dead-Engine Truth (`#2776 P1 #1`):
+            //   - NEVER latched by Map fade, R3 rear-peek, tree-shimmer `fDiv` (`flowMag < 0.012`), ambient street traffic RPM (`bestClear >= 2.5m`), or raw ML `egoSpeed`/`motionEma`!
+            //   - Freezes `physEngineActive` AND `physDeadEngineSec` across intentional `.menu`/`.map` visits (cures E324 Map-reset loop!).
+            if isMenuOrMap {
+                engineMoveStreakSec = 0.0
+                engineRpmStreakSec = 0.0
+            } else if !physSeatedInCar {
+                physEngineActive = false
+                engineMoveStreakSec = 0.0
+                engineRpmStreakSec = 0.0
+                physDeadEngineSec = 0.0
+            } else if !inMenuFadeGrace && !r3RearPeekActive {
+                let strongMoveEvidence = (flowMag >= 0.012 && (!inp.minimapVisible || mm >= 1.2))
+                    || (inp.minimapVisible && mm >= 2.8 && mot >= 2.2 && flowMag >= 0.0022 && abs(rx) < 0.25)
+                if physMoving && strongMoveEvidence && physSpeedMps >= 1.5 && r2 >= 0.15 && l2 < 0.10 {
+                    engineMoveStreakSec += dt
+                } else {
+                    engineMoveStreakSec = max(0.0, engineMoveStreakSec - 2.0 * dt)
+                }
+                // Gate RPM-only engine latch strictly to close-obstacle revving (`bestClear < 2.5m` & `rpm >= 0.30` x 0.45s)
+                // so ambient passing traffic on open parked dead-engine lots (`bestClear >= 2.5m`) NEVER latches `physEngineActive`!
+                if inp.audioActive && rpm >= 0.30 && r2 >= 0.20 && bestClear < 2.5 {
+                    engineRpmStreakSec += dt
+                } else {
+                    engineRpmStreakSec = max(0.0, engineRpmStreakSec - 2.0 * dt)
+                }
+                if engineMoveStreakSec >= 0.35 || engineRpmStreakSec >= 0.45 {
+                    physEngineActive = true
+                }
+                // Accumulate `physDeadEngineSec` even when phantom `l5ContactLocked=true` on open lot (`bestClear >= 2.5m`)!
+                if !physEngineActive && r2 >= 0.20 && l2 < 0.10 && !physMoving && (bestClear >= 2.5 || !inp.bevL5ContactLocked) {
+                    physDeadEngineSec += dt
+                } else if physEngineActive || (physMoving && strongMoveEvidence) {
+                    physDeadEngineSec = 0.0
+                } else {
+                    physDeadEngineSec = max(0.0, physDeadEngineSec - 0.5 * dt)
+                }
+            }
+
+            // 7. GPU-Refined Stuck-Pushing Detector (Vic's 「可以擦撞，碰撞沒問題，但是不要卡住」!)
+            // Scrapes & glancing bumps keep `physMoving == true` -> `physStuckSec = 0.0` (ZERO timid freeze!).
+            // True physical pin (pushing forward yet zero displacement) sets `physStuckPushing = true` at 1.10s (or 0.55s w/ L5 contact)!
+            let pushingFwdCar = physSeatedInCar && physEngineActive && (r2 >= 0.20 && l2 < 0.10) && !inMenuFadeGrace && !r3RearPeekActive
+            let pushingFwdFoot = !physSeatedInCar && !isNonGameplay && !physInWater && (ly <= -0.45 && r2 < 0.15 && l2 < 0.15)
+            let pushingFwd = pushingFwdCar || pushingFwdFoot
+            if pushingFwd && !physMoving {
+                physStuckSec += dt
+            } else if physMoving {
+                physStuckSec = 0.0
+            } else {
+                physStuckSec = max(0.0, physStuckSec - 2.0 * dt)
+            }
+            let physStuckPushing = (physStuckSec >= 1.10)
+                || (physSeatedInCar && inp.bevL5ContactLocked && !physMoving && physStuckSec >= 0.55)
+
+            // 8. Soft Steering Preference & Forward-Crawl Permission (`GPU > ML`, advisory steering NEVER kills throttle!)
+            let physForwardCrawlOk = !isNonGameplay && !physStuckPushing && !physInWater && (bestClear >= 1.25 || !inp.bevL5ContactLocked)
+            let refinedS1: String
+            if isNonGameplay || inp.s1State == .inCombat || inp.s1State == .indoors || inp.s1State == .unknown {
+                refinedS1 = inp.s1State.rawValue
+            } else if physInWater {
+                refinedS1 = V3S1State.inWater.rawValue
+            } else if physSeatedInCar {
+                refinedS1 = V3S1State.inVehicle.rawValue
+            } else {
+                refinedS1 = V3S1State.onFoot.rawValue
+            }
+
+            let out = V3DynamicTruth(
+                physMoving: physMoving,
+                physSpeedMps: physSpeedMps,
+                physSignedSpeedMps: physSignedSpeedMps,
+                physStuckPushing: physStuckPushing,
+                physStuckSec: physStuckSec,
+                physEngineActive: physEngineActive,
+                physDeadEngineSec: physDeadEngineSec,
+                physSeatedInCar: physSeatedInCar,
+                physInWater: physInWater,
+                physCameraHorizonOk: physCameraHorizonOk,
+                physPitchDeg: physPitchDeg,
+                physBestOpenSteer: bestSteer,
+                physBestClearM: bestClear,
+                physBestRevDir: bestRevDir,
+                physForwardCrawlOk: physForwardCrawlOk,
+                refinedS1: refinedS1
+            )
+            latest = out
+            return out
+        }
+    }
+}

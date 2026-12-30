@@ -1,0 +1,430 @@
+#if canImport(XCTest)
+import XCTest
+#endif
+import Foundation
+import CoreML
+import CoreVideo
+@testable import PS5GeminiAgent
+
+/// BEV V3.8k (`ML → 提供狀態 → GPU 修飾 → CPU 決定`, `CPU > GPU > ML`):
+/// Comprehensive unit tests verifying ALL 5 accuracy guarantees of Tier-2 GPU `V3DynamicTruth`
+/// plus exact 14-key camelCase bridge parity into `V3MinimalFSMHost` (`obs.dynamicTruth`)
+/// and `V3MetalBEVOccupancySensor` `onFootHoldSec` L2-aim immunity!
+final class V3DynamicTruthTests: XCTestCase {
+
+    /// Guarantee #1: Dead-engine Map-fade / `R3` rear-peek / phantom ML `egoSpeed` immunity!
+    ///   - `motionEma=45, mlEgoSpeed=0.42, flowMagMean=0.002, r2=0.35` -> MUST yield
+    ///     `physMoving == false`, `physSpeedMps == 0.0`, `physEngineActive == false`, `physStuckPushing == false`, `physDeadEngineSec > 0`!
+    ///   - Visiting `.map` then returning to `.inVehicle` with fade spike (`mot=38, mm=12, flow=0.003`) MUST NOT latch `physEngineActive`!
+    ///   - Pressing `R3` rear-peek (`r3Pressed=true, mm=9.5, flow=0.03`) MUST NOT latch `physMoving` or `physEngineActive`!
+    ///   - Conversely, genuine driving displacement (`r2=0.35, flow=0.04, mm=2.5` x 0.40s) OR corroborated engine RPM (`rpm=0.25, r2=0.30` x 0.35s)
+    ///     MUST cleanly latch `physEngineActive == true` and preserve it across an intentional `.map` visit!
+    func testV38kDeadEngineFadeAndR3RearPeekImmunity() throws {
+        let refiner = V3DynamicTruthRefiner()
+
+        // (A) Dead-engine car with real E324/E326 noise: phantom ML egoSpeed=0.42, radial noise fDiv=+0.035 at low flowMag=0.0015,
+        //     ambient street traffic RPM=0.35 on open lot (bestClear=7.5m), phantom l5ContactLocked=true, and wild motionEma=45!
+        var truth = V3DynamicTruth.empty
+        for _ in 0..<45 {
+            truth = refiner.update(.init(
+                dtSec: 0.033,
+                s1State: .inVehicle,
+                minimapVisible: true,
+                minimapDiff: 0.85,
+                motionEma: 45.0,
+                mlEgoSpeed: 0.42,
+                flowMagMean: 0.0015,
+                flowDiv: 0.035,
+                r2Norm: 0.35,
+                l2Norm: 0.0,
+                lowerCenterVehFrac: 0.28,
+                bevEgoMaskActiveCells: 320,
+                bevL5ContactLocked: true,
+                bevBestFwdClearM: 7.5,
+                audioActive: true,
+                audioEngineRpm: 0.35
+            ))
+        }
+        XCTAssertFalse(truth.physMoving, "Low flowMag=0.0015 MUST override noisy fDiv=+0.035 & phantom ML egoSpeed=0.42!")
+        XCTAssertEqual(truth.physSpeedMps, 0.0, accuracy: 1e-6)
+        XCTAssertFalse(truth.physEngineActive, "Ambient traffic RPM=0.35 on open lot (bestClear=7.5m) + fDiv shimmer MUST NEVER latch physEngineActive on dead engine!")
+        XCTAssertFalse(truth.physStuckPushing, "Dead engine (physEngineActive=false) MUST NOT falsely report physStuckPushing")
+        XCTAssertGreaterThan(truth.physDeadEngineSec, 1.2, "Dead-engine timer MUST accumulate on open lot even when phantom l5ContactLocked=true!")
+
+        // (B) Map open -> Map close MUST FREEZE (not wipe!) physDeadEngineSec AND fade transient (`mot=38, mm=12, flow=0.025, r2=0.25`) MUST NOT latch engine!
+        let deadSecBeforeMap = truth.physDeadEngineSec
+        _ = refiner.update(.init(dtSec: 0.10, s1State: .map, motionEma: 0.1))
+        for _ in 0..<8 {
+            truth = refiner.update(.init(
+                dtSec: 0.033,
+                s1State: .inVehicle,
+                minimapVisible: true,
+                minimapDiff: 12.0,
+                motionEma: 38.0,
+                mlEgoSpeed: 0.40,
+                flowMagMean: 0.025,
+                r2Norm: 0.25,
+                lowerCenterVehFrac: 0.25
+            ))
+        }
+        XCTAssertFalse(truth.physEngineActive, "Map-close fade transient MUST NOT latch physEngineActive on a dead engine!")
+        XCTAssertFalse(truth.physMoving, "Map-close fade grace window MUST suppress fake motion spike!")
+        XCTAssertEqual(truth.physDeadEngineSec, deadSecBeforeMap, accuracy: 0.05,
+                       "Intentional Map visit MUST freeze physDeadEngineSec instead of wiping it to 0 (cures E324 Map-reset loop!)")
+
+        // (C) R3 rear-peek (`r3Pressed=true`, fake minimap/flow jump) MUST NOT latch physMoving or physEngineActive!
+        refiner.reset()
+        for _ in 0..<15 {
+            truth = refiner.update(.init(
+                dtSec: 0.033,
+                s1State: .inVehicle,
+                minimapVisible: true,
+                minimapDiff: 9.5,
+                motionEma: 28.0,
+                mlEgoSpeed: 0.35,
+                flowMagMean: 0.04,
+                r2Norm: 0.30,
+                r3Pressed: true,
+                lowerCenterVehFrac: 0.26
+            ))
+        }
+        XCTAssertFalse(truth.physMoving, "R3 rear-peek MUST suppress fake motion")
+        XCTAssertFalse(truth.physEngineActive, "R3 rear-peek MUST NEVER latch physEngineActive")
+
+        // (D) Genuine forward driving displacement (r2=0.35, flow=0.04, mm=2.5 x 0.45s) cleanly latches physEngineActive=true,
+        //     and intentional Map visit preserves physEngineActive=true on return!
+        refiner.reset()
+        for _ in 0..<15 {
+            truth = refiner.update(.init(
+                dtSec: 0.033,
+                s1State: .inVehicle,
+                minimapVisible: true,
+                minimapDiff: 2.5,
+                motionEma: 8.0,
+                mlEgoSpeed: 0.20,
+                flowMagMean: 0.040,
+                flowDiv: 0.018,
+                r2Norm: 0.35,
+                lowerCenterVehFrac: 0.26,
+                bevEgoMaskActiveCells: 300
+            ))
+        }
+        XCTAssertTrue(truth.physMoving)
+        XCTAssertGreaterThan(truth.physSpeedMps, 4.0)
+        XCTAssertTrue(truth.physEngineActive, "Sustained real forward driving displacement MUST latch physEngineActive=true")
+        XCTAssertEqual(truth.physDeadEngineSec, 0.0, accuracy: 1e-6)
+
+        // Open Map and return -> engine stays running!
+        _ = refiner.update(.init(dtSec: 0.10, s1State: .map))
+        truth = refiner.update(.init(dtSec: 0.033, s1State: .inVehicle, lowerCenterVehFrac: 0.26))
+        XCTAssertTrue(truth.physEngineActive, "Intentional GPS Map visit MUST preserve already-running engine state!")
+
+        // (E) BEV V3.8k (#2776 P1 #3): 3-frame raw ML `.onFoot` shade/convertible flicker MUST preserve physSeatedInCar && physEngineActive!
+        for _ in 0..<3 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.55,
+                minimapVisible: true, minimapDiff: 2.2, flowMagMean: 0.03,
+                r2Norm: 0.30, lowerCenterVehFrac: 0.22, bevEgoMaskActiveCells: 220
+            ))
+        }
+        XCTAssertTrue(truth.physSeatedInCar, "3-frame ML .onFoot shade/convertible flicker MUST NOT drop physSeatedInCar!")
+        XCTAssertTrue(truth.physEngineActive, "3-frame ML .onFoot flicker MUST NOT wipe physEngineActive!")
+
+        // Sustained stationary `.onFoot` (>= 0.50s without ego mask) OR immediate `protagonistStandingVisible` exit clears both!
+        for _ in 0..<18 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90,
+                minimapVisible: true, minimapDiff: 0.1, flowMagMean: 0.002,
+                r2Norm: 0.0, lowerCenterVehFrac: 0.0, bevEgoMaskActiveCells: 0
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Sustained >= 0.50s stationary .onFoot exit MUST clear physSeatedInCar!")
+        XCTAssertFalse(truth.physEngineActive, "Sustained >= 0.50s stationary .onFoot exit MUST clear physEngineActive!")
+
+        // (F) BEV V3.8k (#2781 P1 #4): Uniform-asphalt freeway / dark night road low-flow cruise
+        //     (`GOLD E317`: flowMag=0.0039, mm=7.92, mot=7.10, r2=0.35) MUST latch physEngineActive=true,
+        //     stay physMoving=true (speed >= 5 m/s), emit 0.0s physDeadEngineSec, and NEVER trip physStuckPushing!
+        refiner.reset()
+        for _ in 0..<60 {
+            truth = refiner.update(.init(
+                dtSec: 0.033,
+                s1State: .inVehicle,
+                minimapVisible: true,
+                minimapDiff: 7.92,
+                motionEma: 7.10,
+                mlEgoSpeed: 0.25,
+                flowMagMean: 0.0039,
+                flowDiv: 0.002,
+                r2Norm: 0.35,
+                l2Norm: 0.0,
+                rxNorm: 0.0,
+                lowerCenterVehFrac: 0.26,
+                bevEgoMaskActiveCells: 300
+            ))
+        }
+        XCTAssertTrue(truth.physMoving, "Freeway low-flow cruise (flow=0.0039, mm=7.92, mot=7.10) MUST stay physMoving=true via minimapRoadScroll!")
+        XCTAssertGreaterThanOrEqual(truth.physSpeedMps, 5.0, "Freeway minimapRoadScroll MUST report honest highway speed (>= 5 m/s, got \(truth.physSpeedMps))")
+        XCTAssertTrue(truth.physEngineActive, "Freeway low-flow cruise MUST latch physEngineActive=true cleanly!")
+        XCTAssertEqual(truth.physDeadEngineSec, 0.0, accuracy: 1e-6, "Freeway cruise MUST NEVER accumulate physDeadEngineSec!")
+        XCTAssertFalse(truth.physStuckPushing, "Freeway cruise MUST NEVER falsely trigger physStuckPushing!")
+    }
+
+    /// Guarantee #2 (Vic's 「可以擦撞，碰撞沒問題，但是不要卡住。」):
+    ///   - Glance-scraping a car/curb/garage frame (`flow=0.025, mm=2.5, bestClear=1.6m`) -> `physMoving == true, physStuckPushing == false, physForwardCrawlOk == true` (ZERO timid freeze!)
+    ///   - Hard concrete wall pin (`r2=0.35, flow=0.003, mm=0.1` x `1.2s` with running engine) -> `physStuckPushing == true` cleanly!
+    ///   - Resuming motion immediately clears `physStuckSec` and `physStuckPushing`!
+    func testV38kScrapeThroughPermittedVsHardWallPinStuckPushing() throws {
+        let refiner = V3DynamicTruthRefiner()
+
+        // First latch running engine via real forward roll
+        for _ in 0..<14 {
+            _ = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true, minimapDiff: 2.8,
+                motionEma: 8.5, mlEgoSpeed: 0.22, flowMagMean: 0.045, flowDiv: 0.020,
+                r2Norm: 0.40, lowerCenterVehFrac: 0.28, bevEgoMaskActiveCells: 300
+            ))
+        }
+
+        // (A) Side-scrape / tight Pay 'n' Spray bay doorway (`bestClear=1.6m`, `flow=0.025, mm=2.5`) -> MUST keep rolling (physStuckPushing=false)!
+        var truth = V3DynamicTruth.empty
+        for _ in 0..<40 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true, minimapDiff: 2.5,
+                motionEma: 6.0, mlEgoSpeed: 0.14, flowMagMean: 0.025, flowDiv: 0.012,
+                r2Norm: 0.36, lowerCenterVehFrac: 0.28, bevBestArcSteer: 0.15, bevBestFwdClearM: 1.60
+            ))
+        }
+        XCTAssertTrue(truth.physMoving, "Glancing scrape with live flow=0.025, mm=2.5 MUST stay physMoving=true")
+        XCTAssertFalse(truth.physStuckPushing, "Scrapes while moving MUST NEVER trigger physStuckPushing!")
+        XCTAssertEqual(truth.physStuckSec, 0.0, accuracy: 1e-6)
+        XCTAssertTrue(truth.physForwardCrawlOk, "Tight passable gap (1.6m, not stuck) MUST keep physForwardCrawlOk=true")
+
+        // (B) Hard wall pin (`r2=0.35, flow=0.003, mm=0.1` for 1.2s) -> MUST trigger physStuckPushing=true!
+        for _ in 0..<38 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true, minimapDiff: 0.10,
+                motionEma: 0.4, mlEgoSpeed: 0.25, flowMagMean: 0.003, flowDiv: 0.001,
+                r2Norm: 0.35, lowerCenterVehFrac: 0.28, bevBestFwdClearM: 0.8, bevBestRevDir: -1
+            ))
+        }
+        XCTAssertFalse(truth.physMoving)
+        XCTAssertGreaterThanOrEqual(truth.physStuckSec, 1.10)
+        XCTAssertTrue(truth.physStuckPushing, "1.2s zero-displacement wall pin while pushing MUST assert physStuckPushing=true!")
+        XCTAssertEqual(truth.physBestRevDir, -1)
+        XCTAssertFalse(truth.physForwardCrawlOk)
+
+        // (C) Crisp reverse frees the car -> `physSignedSpeedMps < 0` and `physStuckPushing` clears immediately!
+        for _ in 0..<15 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true, minimapDiff: 1.8,
+                motionEma: 5.0, mlEgoSpeed: 0.10, flowMagMean: 0.022, flowDiv: -0.015,
+                r2Norm: 0.0, l2Norm: 0.50, lowerCenterVehFrac: 0.28
+            ))
+        }
+        XCTAssertTrue(truth.physMoving)
+        XCTAssertLessThan(truth.physSignedSpeedMps, -0.5, "Verified reverse MUST produce negative physSignedSpeedMps")
+        XCTAssertFalse(truth.physStuckPushing)
+        XCTAssertEqual(truth.physStuckSec, 0.0, accuracy: 1e-6)
+    }
+
+    /// Guarantee #3: Dry-concrete / Sky-zenith water immunity + `s1.activeStates` sanitization!
+    func testV38kDryConcreteSkyZenithWaterImmunityAndActiveStatesSanitization() throws {
+        let refiner = V3DynamicTruthRefiner()
+
+        // (A) E321 dry-concrete multi-label `is_in_water` -> `sanitizeActiveStates` MUST strip `"is_in_water"`!
+        var probsDry = Array(repeating: 0.02, count: 13)
+        probsDry[4] = 0.85 // on_foot
+        probsDry[5] = 0.62 // spurious multi-label is_in_water on dry concrete!
+        probsDry[6] = 0.70 // is_wanted (must survive!)
+        let sanitizedDry = V3DynamicTruth.sanitizeActiveStates(
+            emaProbs: probsDry, judgedState: .onFoot, hardOnFootNow: false, skyZenithNotWaterNow: false
+        )
+        XCTAssertFalse(sanitizedDry.contains("is_in_water"), "Dry concrete s1=on_foot MUST strip spurious 'is_in_water' from s1.activeStates!")
+        XCTAssertTrue(sanitizedDry.contains("is_wanted"), "Real 'is_wanted' MUST remain in s1.activeStates!")
+
+        // (B) Standing protagonist next to parked car -> `sanitizeActiveStates` MUST strip spurious `"is_in_vehicle"`!
+        var probsPark = Array(repeating: 0.02, count: 13)
+        probsPark[3] = 0.64 // spurious is_in_vehicle
+        probsPark[4] = 0.55 // on_foot
+        let sanitizedPark = V3DynamicTruth.sanitizeActiveStates(
+            emaProbs: probsPark, judgedState: .onFoot, hardOnFootNow: true, skyZenithNotWaterNow: false
+        )
+        XCTAssertFalse(sanitizedPark.contains("is_in_vehicle"), "Standing on foot MUST strip spurious 'is_in_vehicle' from s1.activeStates!")
+
+        // (C) Sky-zenith (`pitch=+15°, skyFrac=0.75`) even with `s1State == .inWater` -> `physInWater == false`!
+        let skyTruth = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, waterFrac: 0.02, skyFrac: 0.75,
+            depthClearanceCenter: 0.55, bevPitchDeg: 15.0, bevVHorPx: 122.0
+        ))
+        XCTAssertFalse(skyTruth.physInWater, "Blue sky zenith (`pitch=+15°, skyFrac=0.75`) MUST yield physInWater=false!")
+        XCTAssertFalse(skyTruth.physCameraHorizonOk, "Sky zenith (`pitch=+15°, skyFrac=0.75`) MUST report physCameraHorizonOk=false!")
+        XCTAssertEqual(skyTruth.refinedS1, "on_foot")
+
+        // (D) Real ocean swimming (`pitch=-4°, skyFrac=0.22, waterFrac=0.50`), INCLUDING when YOLO/SemSeg detects the swimming protagonist's
+        //     own body (`protagonistStandingVisible=true`, `#2776 P1 #2`), MUST STILL yield `physInWater == true` AND keep `"is_in_water"` in `activeStates`!
+        let oceanTruth = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, protagonistStandingVisible: true, waterFrac: 0.50, skyFrac: 0.22,
+            depthClearanceCenter: 0.78, bevPitchDeg: -4.0, bevVHorPx: 58.0
+        ))
+        XCTAssertTrue(oceanTruth.physInWater, "Real ocean swimming MUST yield physInWater=true even when protagonistStandingVisible=true!")
+        XCTAssertEqual(oceanTruth.refinedS1, "in_water")
+        var probsSwim = Array(repeating: 0.02, count: 13)
+        probsSwim[5] = 0.85
+        let sanitizedSwim = V3DynamicTruth.sanitizeActiveStates(
+            emaProbs: probsSwim, judgedState: .inWater, hardOnFootNow: true, skyZenithNotWaterNow: false
+        )
+        XCTAssertTrue(sanitizedSwim.contains("is_in_water"), "Real ocean swimming MUST retain 'is_in_water' even when protagonist torso is visible!")
+        let s1SwimWithProtag = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: probsSwim, waterSustainedFrames: 12,
+            roadFrac: 0.0, vehFrac: 0.0, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.75, wasInVehicle: false, ruleHints: V3RuleHints(minimapVisible: true),
+            protagonistStandingVisible: true, cameraPitchDeg: -4.0, skyFrac: 0.22, waterFrac: 0.50
+        )
+        XCTAssertEqual(s1SwimWithProtag, .inWater, "classifyPrimaryS1State MUST classify swimming protagonist as .inWater, NOT .onFoot!")
+
+        // Dark-pier swim OCR (`潛水`) corroborates physInWater even when s1State flickers to on_foot!
+        XCTAssertTrue(V3OCRPromptClassifier.isWaterSwimPrompt(["R1", "潛水"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isWaterSwimPrompt(["警告", "遊客"]))
+        let darkPierTruth = refiner.update(.init(
+            dtSec: 0.033, s1State: .onFoot, isWaterSwimOcr: true, waterFrac: 0.02, skyFrac: 0.20,
+            depthClearanceCenter: 0.65, bevPitchDeg: -2.0, bevVHorPx: 56.0
+        ))
+        XCTAssertTrue(darkPierTruth.physInWater, "Dark-pier '潛水' OCR on foot MUST corroborate physInWater=true!")
+    }
+
+    /// Guarantee #4: Concrete overpass / close-wall false nadir immunity (`E321 c04` `cd4=0.0, camPitchEst=-45°, vHor=62`)!
+    func testV38kOverpassFalseNadirImmunity() throws {
+        let refiner = V3DynamicTruthRefiner()
+
+        let overpassTruth = refiner.update(.init(
+            dtSec: 0.033,
+            s1State: .onFoot,
+            skyFrac: 0.05,
+            depthClearanceCenter: 0.35,
+            corridorDepthCenter: 0.0,
+            rawCamPitchEstDeg: -45.0,
+            bevPitchDeg: 0.8,
+            bevVHorPx: 62.0
+        ))
+        XCTAssertEqual(overpassTruth.physPitchDeg, 0.8, accuracy: 0.05,
+                       "Under overpass (`cd4=0.0, vHor=62`), GPU physPitchDeg MUST ignore false camPitchEst=-45° nadir!")
+        XCTAssertTrue(overpassTruth.physCameraHorizonOk,
+                      "Level camera under overpass MUST report physCameraHorizonOk=true (0 false nadir sky-lock!)")
+    }
+
+    /// Guarantee #5: On-foot `L2` NPC-aim immunity (`V3DynamicTruth` + `V3MetalBEVOccupancySensor.onFootHoldSec` + JS `obs.dynamicTruth` 14-key parity)!
+    func testV38kOnFootL2AimImmunityAndMinimalFSMDynamicTruthBridgeParity() throws {
+        let refiner = V3DynamicTruthRefiner()
+
+        // (A) Standing protagonist + NPC OCR (`警告/遊客`) + L2=0.32 -> `physSeatedInCar == false`, `refinedS1 == "on_foot"`!
+        let vicTruth = refiner.update(.init(
+            dtSec: 0.033,
+            s1State: .inVehicle,
+            minimapVisible: true,
+            minimapDiff: 10.7,
+            motionEma: 51.5,
+            mlEgoSpeed: 0.20,
+            flowMagMean: 0.018,
+            r2Norm: 0.0,
+            l2Norm: 0.32,
+            protagonistStandingVisible: true,
+            isOnFootNpcPrompt: true,
+            lowerCenterVehFrac: 0.25,
+            nearestVehArea: 0.12
+        ))
+        XCTAssertFalse(vicTruth.physSeatedInCar, "Standing protagonist / NPC OCR + L2=0.32 MUST yield physSeatedInCar=false!")
+        XCTAssertEqual(vicTruth.refinedS1, "on_foot")
+        XCTAssertFalse(vicTruth.physEngineActive)
+
+        // (B) V3MetalBEVOccupancySensor `onFootHoldSec` MUST NOT be cleared by `l2Norm = 0.32` (on-foot NPC aim)!
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let dep = try MLMultiArray(shape: [1, 1, 144, 256], dataType: .float16)
+        let sem = try MLMultiArray(shape: [1, 8, 144, 256], dataType: .float16)
+        let hm = try MLMultiArray(shape: [1, 2, 36, 64], dataType: .float16)
+        let wh = try MLMultiArray(shape: [1, 2, 36, 64], dataType: .float16)
+        // Tick 1: clearly on foot -> arms `onFootHoldSec = 0.75`
+        let snap1 = sensor.update(
+            depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0,
+            isOnFoot: true, inVehicle: false
+        )
+        XCTAssertTrue(snap1.isOnFootMode)
+        // Tick 2: transient false S1 flicker (`isOnFoot=false`) while holding `L2=0.32` aiming at pedestrian -> MUST stay `isOnFootMode == true`!
+        let snap2 = sensor.update(
+            depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.32, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.033,
+            isOnFoot: false, inVehicle: true
+        )
+        XCTAssertTrue(snap2.isOnFootMode, "BEV V3.8k: On-foot L2=0.32 NPC aim MUST NOT clear onFootHoldSec!")
+        // Tick 3: deliberate forward driving throttle (`r2=0.30, l2=0.0`) -> exits `isOnFootMode` immediately!
+        let snap3 = sensor.update(
+            depthArr: dep, semArr: sem, detHmArr: hm, detWhArr: wh,
+            camPitchNorm: 0.0, egoSpeed: 0.1, flowMagMean: 0.02, flowYawRate: 0.0, flowDiv: 0.01,
+            r2Norm: 0.30, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.066,
+            isOnFoot: false, inVehicle: true
+        )
+        XCTAssertFalse(snap3.isOnFootMode, "Deliberate forward throttle (r2=0.30, l2=0) MUST exit onFootHoldSec immediately!")
+
+        // (C) Exact 14-key camelCase parity of `obs.dynamicTruth` inside `V3MinimalFSMHost` JS sandbox (+ nil omitted for legacy tests)!
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let guardsJS = try String(contentsOf: projectRoot.appendingPathComponent("config/fsm/static_guards.js"), encoding: .utf8)
+        let probeJS = """
+        registerSkill("probe_dynamic_truth", function*(ctx) {
+          while (true) {
+            const dt = ctx.obs.dynamicTruth;
+            if (!dt) {
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, tag: "legacy_no_dt" };
+            } else {
+              const required = [
+                "physMoving", "physSpeedMps", "physSignedSpeedMps", "physStuckPushing", "physStuckSec",
+                "physEngineActive", "physDeadEngineSec", "physSeatedInCar", "physInWater",
+                "physCameraHorizonOk", "physPitchDeg", "physBestOpenSteer", "physBestClearM", "physBestRevDir"
+              ];
+              const missing = required.filter(k => !(k in dt));
+              const ok = missing.length === 0 && dt.physStuckPushing === true && dt.physEngineActive === true && dt.physBestRevDir === -1 && dt.physSpeedMps === 0;
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: ok ? 0.5 : 0.0, tag: ok ? "dt_14keys_ok" : ("dt_missing:" + missing.join(",")) };
+            }
+          }
+        });
+        """
+        final class NullMatcher: MinimalCVMatcher {
+            func match(frame: CVPixelBuffer?, roi: [Double], sig: [String: Any]) -> Double { 0.0 }
+        }
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: NullMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_dynamic_truth").get()
+
+        // Legacy MinimalObs without dynamicTruth -> `obs.dynamicTruth` is undefined (`legacy_no_dt`)!
+        let legacyStep = host.step(obs: MinimalObs(
+            s1: "in_vehicle", motion: 1.0, zDelta: 0.0, dt: 0.05, engineRunning: true,
+            mlAct: MinimalAction(), rawFrame: nil
+        ))
+        XCTAssertEqual(legacyStep.action.tag, "legacy_no_dt", "Legacy MinimalObs (dynamicTruth: nil) MUST keep obs.dynamicTruth undefined!")
+
+        // Live MinimalObs with V3DynamicTruth -> all 14 locked camelCase keys present with exact types & values!
+        let liveDT = V3DynamicTruth(
+            physMoving: false, physSpeedMps: 0.0, physSignedSpeedMps: 0.0,
+            physStuckPushing: true, physStuckSec: 1.25,
+            physEngineActive: true, physDeadEngineSec: 0.0,
+            physSeatedInCar: true, physInWater: false,
+            physCameraHorizonOk: true, physPitchDeg: -1.5,
+            physBestOpenSteer: 0.35, physBestClearM: 4.5, physBestRevDir: -1,
+            physForwardCrawlOk: false, refinedS1: "in_vehicle"
+        )
+        let liveStep = host.step(obs: MinimalObs(
+            s1: "in_vehicle", motion: 1.0, zDelta: 0.0, dt: 0.05, engineRunning: true,
+            dynamicTruth: liveDT, mlAct: MinimalAction(), rawFrame: nil
+        ))
+        XCTAssertEqual(liveStep.action.tag, "dt_14keys_ok", "V3MinimalFSMHost MUST bridge all 14 exact camelCase obs.dynamicTruth keys cleanly!")
+        XCTAssertEqual(liveStep.action.l2, 0.5, accuracy: 1e-4)
+
+        // Strict JSONSerialization round-trip (zero NaN/Inf!)
+        let dict = liveDT.toDictionary()
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(dict))
+        let jsonData = try JSONSerialization.data(withJSONObject: dict)
+        XCTAssertGreaterThan(jsonData.count, 100)
+    }
+}

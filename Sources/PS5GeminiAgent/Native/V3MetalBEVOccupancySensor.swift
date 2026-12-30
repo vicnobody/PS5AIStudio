@@ -7007,13 +7007,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 let rxClamped = rxNorm.isFinite ? max(-1.0, min(1.0, rxNorm)) : 0.0
                 let ryClamped = ryNorm.isFinite ? max(-1.0, min(1.0, ryNorm)) : 0.0
 
-                // BEV V3.6b On-Foot Hysteresis (0.75s): absorbs brief S1 `on_foot -> in_vehicle/loading` flickers
-                // while walking past parked cars without ever delaying real driving (gas/brake exits immediately!)
+                // BEV V3.6b / V3.8k (#2769) On-Foot Hysteresis (0.75s): absorbs brief S1 `on_foot -> in_vehicle/loading` flickers
+                // while walking past parked cars. NEVER clear on `l2Norm` alone (on-foot L2 is Aim/Focus on NPC!);
+                // exit immediately ONLY on clean forward driving throttle (`r2Norm >= 0.25 && l2Norm < 0.15`)!
                 if isOnFoot {
                     onFootHoldSec = 0.75
-                } else if r2Norm >= 0.20 || l2Norm >= 0.20 {
+                } else if r2Norm >= 0.25 && l2Norm < 0.15 {
                     onFootHoldSec = 0.0
-                } else if onFootHoldSec > 0.0 && (abs(lyClamped) >= 0.20 || abs(lxClamped) >= 0.20 || abs(rxClamped) >= 0.20) && r2Norm < 0.05 && l2Norm < 0.05 {
+                } else if onFootHoldSec > 0.0 && (abs(lyClamped) >= 0.20 || abs(lxClamped) >= 0.20 || abs(rxClamped) >= 0.20 || l2Norm >= 0.15) && r2Norm < 0.05 {
                     onFootHoldSec = max(onFootHoldSec, 0.35)
                 } else {
                     onFootHoldSec = max(0.0, onFootHoldSec - dt)
