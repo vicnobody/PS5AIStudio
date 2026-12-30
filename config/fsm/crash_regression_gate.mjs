@@ -6017,6 +6017,213 @@ function runFixture44E302Rpm0DeadEngineAndWheelStop() {
   ]);
 }
 
+// ============================================================================
+// Fixture 45 (FSM v230g #2449 — Real E301 + E303 State-Transition & Car-Lifecycle
+// Regression Gate: Walk-Past s1 Flicker, Mid-Menu-Close False ownRed Bailout,
+// Unsellable Car Re-Board Loop, Loading-Respawn Flipped-Tri, & Pre-Board Red SUV Veto)
+// ============================================================================
+function runFixture45E301E303StateTransitionLifecycle() {
+  const rows = loadFixtureRows("45_e301_e303_state_transition_lifecycle.jsonl.gz");
+  const c05Flicker = rows.filter((r) => r.src === "e303_c05_onfoot_flicker");
+  const c03Flicker = rows.filter((r) => r.src === "e303_c03_onfoot_flicker");
+  const c08MenuRed = rows.filter((r) => r.src === "e301_c08_menu_ownred");
+  const c04MenuRed = rows.filter((r) => r.src === "e303_c04_menu_ownred");
+  const c04RejectWk = rows.filter((r) => r.src === "e301_c04_reject_walkaway");
+  const c04LoadTri = rows.filter((r) => r.src === "e303_c04_loading_tri");
+
+  const stats = {
+    flickerFalseInVehExits: 0,
+    flickerDrivingCmdTicks: 0,
+    midMenuOwnRedTriTicks: 0,
+    confirmedSellableOwnRedTriTicks: 0,
+    rejectWalkawayTicks: 0,
+    rejectCooldownBlocksDock: false,
+    loadingFlippedTriTicks: 0,
+    preBoardRedSuvVetoOk: false,
+    preBoardRedSuvTriTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 45A: Real E303 c05 & c03 walk-past-parked-car `0.07s..1.4s` `s1=in_vehicle` flickers ->
+  // `lock_and_approach_target` MUST NOT exit `already_in_vehicle` or emit driving r2/l2!
+  for (const seg of [c05Flicker, c03Flicker]) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 8.0 });
+    let lastT = null;
+    for (let i = 0; i < seg.length; i++) {
+      const r = seg[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State, engineRunning: true, bev: r.bev25cm });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "already_in_vehicle") stats.flickerFalseInVehExits++;
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (Number(act.r2 || 0) > 0.05 || Number(act.l2 || 0) > 0.05) stats.flickerDrivingCmdTicks++;
+    }
+  }
+
+  // Part 45B: Real E301 c08 & E303 c04 Pause-Menu-close red-backdrop frames ->
+  // `v230_driving_supervisor` MUST emit ZERO `own_red_suv_bailout_tri` while Pause Menu OCR is visible or settling!
+  // Plus confirmed-sellable-car (`__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true`) MUST NEVER bail!
+  for (const seg of [c08MenuRed, c04MenuRed]) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genD = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnStateChange: false,
+    });
+    let lastT = null;
+    for (let i = 0; i < seg.length; i++) {
+      const r = seg[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State, engineRunning: true, bev: r.bev25cm });
+      ctx.obs = obs;
+      const st = genD.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "own_car_or_nonsedan_bailout") stats.midMenuOwnRedTriTicks++;
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:own_red_suv_bailout_tri") stats.midMenuOwnRedTriTicks++;
+    }
+  }
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    sandbox.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+    const genS = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, confirmedStolenSedan: true, exitOnStateChange: true,
+    });
+    for (let i = 0; i < 60; i++) {
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapDiff: 3.0, flowMagMean: 0.02,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.50, egoHeightFrac: 0.45 } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      };
+      ctx.obs = obs;
+      const st = genS.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:own_red_suv_bailout_tri" || (Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0)) {
+        stats.confirmedSellableOwnRedTriTicks++;
+      }
+    }
+  }
+
+  // Part 45C: Real E301 c04 `卡林奧蘭德` unsellable Map-card abort -> MUST complete decisive walkaway
+  // (NOT early-break at 0.8s on non-red sedan flicker!) AND block immediate re-docking during `__POST_REJECT_WALK_CLEAR_SEC__`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const origCall = ctx.call;
+    let wpFired = false;
+    ctx.call = function* (name, cfg) {
+      if (name === "set_paynspray_waypoint" && !wpFired) {
+        wpFired = true;
+        return { ok: false, reason: "mapcard_unsellable_vehicle_abort", abortVehicle: true, unsellableVehicle: true, elapsed: 0.2 };
+      }
+      if (name === "lock_and_approach_target") {
+        // Record cooldown value handed into lock_and_approach_target after walkaway!
+        if ((Number(sandbox.__POST_REJECT_WALK_CLEAR_SEC__) || 0) > 0) {
+          stats.rejectCooldownBlocksDock = true;
+        }
+        return { ok: false, reason: "acquire_timeout" };
+      }
+      return yield* origCall(name, cfg);
+    };
+    const genM = skills.get("steal_and_sell_car")(ctx, {
+      maxCycles: 2, continuous: true, autoMarkPayNSpray: true, maxSearchAttempts: 1, maxDriveRetries: 1, postStealGetawaySec: 0,
+    });
+    for (let i = 0; i < 280; i++) {
+      const r = c04RejectWk[i % c04RejectWk.length];
+      const obs = Object.assign({}, r, {
+        dt: 0.05,
+        s1: i < 5 ? "in_vehicle" : (i >= 50 && i <= 65 ? "in_vehicle" : "on_foot"),
+        engineRunning: true,
+        bev: r.bev25cm,
+      });
+      ctx.obs = obs;
+      const st = genM.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:own_car_or_nonsedan_walkaway") stats.rejectWalkawayTicks++;
+    }
+  }
+
+  // Part 45D: Real E303 c04 `loading -> police respawn` frames -> ZERO accidental `pos:escape_flipped_car_tri`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const origCall = ctx.call;
+    let lckCalls = 0;
+    ctx.call = function* (name, cfg) {
+      if (name === "lock_and_approach_target") {
+        lckCalls++;
+        return { ok: false, reason: "acquire_timeout" };
+      }
+      return yield* origCall(name, cfg);
+    };
+    const genL = skills.get("steal_and_sell_car")(ctx, { maxCycles: 1, maxSearchAttempts: 2 });
+    for (let i = 0; i < c04LoadTri.length; i++) {
+      const r = c04LoadTri[i];
+      const obs = Object.assign({}, r, { dt: 0.08, s1: r.s1State, motion: 0.0, minimapDiff: 0.0, bev: r.bev25cm });
+      ctx.obs = obs;
+      const st = genL.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:escape_flipped_car_tri") stats.loadingFlippedTriTicks++;
+    }
+  }
+
+  // Part 45E: Pre-entry Own Red SUV veto in `steal_car` -> aborts `own_red_suv_steal_veto` with 0 `triangle` presses!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genRed = skills.get("steal_car")(ctx, { timeoutSec: 4.0 });
+    const obsRed = {
+      dt: 0.05, s1: "on_foot", roadFrac: 0.25, vehFrac: 0.35,
+      traffic: {
+        egoCarVisible: true, egoCarCoverage: 0.40,
+        egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.36, egoHeightFrac: 0.25 },
+        parkedCarTarget: { present: true, isOwnRedSuvRisk: true, isSedanCandidate: false, area: 0.25 },
+      },
+    };
+    ctx.obs = obsRed;
+    for (let i = 0; i < 10; i++) {
+      const st = genRed.next();
+      if (st.done) {
+        stats.preBoardRedSuvVetoOk = Boolean(st.value && st.value.reason === "own_red_suv_steal_veto" && st.value.ownRedSuvVetoed === true);
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obsRed, st.value, stats);
+      if (Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0) stats.preBoardRedSuvTriTicks++;
+    }
+  }
+  return stats;
+}
+
+// Gate 45: FSM v230g Real E301/E303 State-Transition & Car-Lifecycle Regression Gate
+{
+  const m = runFixture45E301E303StateTransitionLifecycle();
+  evaluateGate("45", "E301/E303 state-transition & lifecycle gate", m, [
+    ["flickerFalseInVehExits == 0", m.flickerFalseInVehExits === 0, `got ${m.flickerFalseInVehExits}`],
+    ["flickerDrivingCmdTicks == 0", m.flickerDrivingCmdTicks === 0, `got ${m.flickerDrivingCmdTicks}`],
+    ["midMenuOwnRedTriTicks == 0", m.midMenuOwnRedTriTicks === 0, `got ${m.midMenuOwnRedTriTicks}`],
+    ["confirmedSellableOwnRedTriTicks == 0", m.confirmedSellableOwnRedTriTicks === 0, `got ${m.confirmedSellableOwnRedTriTicks}`],
+    ["rejectWalkawayTicks >= 150", m.rejectWalkawayTicks >= 150, `got ${m.rejectWalkawayTicks}`],
+    ["rejectCooldownBlocksDock == true", m.rejectCooldownBlocksDock === true, `got ${m.rejectCooldownBlocksDock}`],
+    ["loadingFlippedTriTicks == 0", m.loadingFlippedTriTicks === 0, `got ${m.loadingFlippedTriTicks}`],
+    ["preBoardRedSuvVetoOk == true", m.preBoardRedSuvVetoOk === true, `got ${m.preBoardRedSuvVetoOk}`],
+    ["preBoardRedSuvTriTicks == 0", m.preBoardRedSuvTriTicks === 0, `got ${m.preBoardRedSuvTriTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -6110,6 +6317,8 @@ for (const r of results) {
     detail = `c02[f=${m.c02Frames},1stRev=${m.c02FirstRevSec}s,rev=${m.c02RevTicks},r3=${m.c02R3Ticks},L2=${m.c02MaxRevL2},15s=${m.c02Rev15sMaxSec}s,blk=${m.c02Blk225}/${m.c02Blk55}] rearBlk=${m.rearTrackStillBlocksRev} c07[blk=${m.c07Blk225}/${m.c07Blk55},spr=${m.c07SprintTicks},bounce=${m.c07DriveAfterFirstSprint}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "44") {
     detail = `c03[lp=${m.c03LockpickCalled}@${m.c03TriggerSec}s(${m.c03ReturnReason})] c07[f=${m.c07Frames},1stRev=${m.c07FirstRevSec}s,rev=${m.c07RevTicks},L2=${m.c07MaxRevL2},15s=${m.c07Rev15sMaxSec}s,fpDead=${m.c07FalseDeadEngineExit},blk=${m.c07Blk225}/${m.c07Blk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "45") {
+    detail = `flk[inV=${m.flickerFalseInVehExits},drv=${m.flickerDrivingCmdTicks}] menuRed=${m.midMenuOwnRedTriTicks} sellRed=${m.confirmedSellableOwnRedTriTicks} rejWk=${m.rejectWalkawayTicks}(cd=${m.rejectCooldownBlocksDock}) loadTri=${m.loadingFlippedTriTicks} preRed=${m.preBoardRedSuvVetoOk}(tri=${m.preBoardRedSuvTriTicks}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

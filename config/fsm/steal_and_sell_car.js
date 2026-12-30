@@ -2929,6 +2929,7 @@
     globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
     globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
+    globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
     globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
     globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
@@ -2937,6 +2938,7 @@
       globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
       globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
       globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
+      globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
       globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     }
     function clearStolenSedanConfirmation() {
@@ -3183,6 +3185,33 @@
       return false;
     }
 
+    // FSM v230g (#2449 — E303 c04 t=9.15s respawn-loading accidental `pos:escape_flipped_car_tri` cure!):
+    // Never fire blind `pos:escape_flipped_car_tri` (`triangle`!) during loading/cutscene/menu/map, during post-loading
+    // police/hospital respawn grace (`postLoadingGraceLeftSec > 0`, where Jason's Red SUV sits right beside him!),
+    // or when Jason's own Red SUV is visibly adjacent on foot (pressing `triangle` on foot BOARDS the Red SUV!).
+    function isOwnRedSuvNearbyOnFootMission(obsR) {
+      if (!obsR || typeof obsR !== "object") return false;
+      const trR = (obsR.traffic && typeof obsR.traffic === "object") ? obsR.traffic : null;
+      if (!trR) return false;
+      if (trR.egoVehicle && (trR.egoVehicle.egoOwnRedSuvRisk === true || (Number(trR.egoVehicle.egoRedFrac) || 0) >= 0.22)) return true;
+      if (trR.parkedCarTarget && trR.parkedCarTarget.present === true && trR.parkedCarTarget.isOwnRedSuvRisk === true) return true;
+      if (Array.isArray(trR.cars)) {
+        for (let ri = 0; ri < trR.cars.length; ri++) {
+          const cr = trR.cars[ri];
+          if (cr && cr.isOwnRedSuvRisk === true && (Number(cr.area) || 0) >= 0.05 && (Number.isFinite(Number(cr.dist)) ? Number(cr.dist) : 1.0) <= 0.45) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    function canFireFlippedCarTriMission(obsF) {
+      if (!obsF || typeof obsF !== "object") return false;
+      if (obsF.s1 === "loading" || obsF.s1 === "cutscene" || obsF.s1 === "menu" || obsF.s1 === "map") return false;
+      if (postLoadingGraceLeftSec > 0) return false;
+      if (isOwnRedSuvNearbyOnFootMission(obsF)) return false;
+      return true;
+    }
     function isPostLoadingRespawnInVehFlicker(obsPl) {
       if (!obsPl || obsPl.s1 !== "in_vehicle") return false;
       if (postLoadingGraceLeftSec <= 0) return false;
@@ -3817,22 +3846,26 @@
               onFootInVehStreakSec = 0;
               return false;
             }
+            const hasLiveTrS = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible !== undefined);
             if (postWalkawayInVehCooldownSec > 0) {
               if (redSuvFlickerSearch) {
                 onFootInVehStreakSec = 0;
                 return false;
               }
+              if (hasLiveTrS && !(obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.45)) {
+                onFootInVehStreakSec = 0;
+                return false;
+              }
               if (dtStep > 0) onFootInVehStreakSec += dStepC;
-              return (onFootInVehStreakSec + 1e-6) >= 0.35;
+              return (onFootInVehStreakSec + 1e-6) >= 1.60;
             }
-            // v179 (#1506 E209 c09/c14/c15/c17) + v225h (#2325 E292 c01 1-frame flicker cure):
-            // When live Stage-5.3 `obs.traffic` is present and we already saw `on_foot` in this search,
-            // NEVER let ambient street `obs.engineRunning` fast-forward a 1-frame `s1="in_vehicle"` flicker!
-            const hasLiveTrS = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible !== undefined);
-            if (hasLiveTrS && sawOnFootThisSearch && (Number(obs.minimapGpsConf) || 0) < 0.25) {
+            // v179 (#1506) + v225h (#2325) + FSM v230g (#2449 — E303 c03/c05 0.3..1.5s walk-past-car flicker cure!):
+            // When live Stage-5.3 `obs.traffic` is present and we already saw `on_foot` in this search, require
+            // sustained `>= 1.60s` continuous `s1="in_vehicle"` corroborated by `egoCarVisible && cov >= 0.45`!
+            if (hasLiveTrS && sawOnFootThisSearch && (Number(obs.minimapGpsConf) || 0) < 0.35) {
               const seatedCorroboratedS = Boolean(
-                obs.traffic.egoCarVisible === true ||
-                (Number(obs.traffic.egoCarCoverage) || 0) >= 0.35
+                obs.traffic.egoCarVisible === true &&
+                (Number(obs.traffic.egoCarCoverage) || 0) >= 0.45
               );
               if (!seatedCorroboratedS || redSuvFlickerSearch) {
                 onFootInVehStreakSec = 0;
@@ -3842,7 +3875,7 @@
                 return true;
               }
               if (dtStep > 0) onFootInVehStreakSec += dStepC;
-              return (onFootInVehStreakSec + 1e-6) >= 0.45;
+              return (onFootInVehStreakSec + 1e-6) >= 1.60;
             }
             // Immediate fast-forward for cold-boot unknown -> in_vehicle OR when engine is confirmed running (synthetic/non-traffic)
             if (!sawOnFootThisSearch || (Boolean(obs.engineRunning) && !redSuvFlickerSearch)) {
@@ -4498,11 +4531,11 @@
                 } else if (csRfd >= 0.12 && (!hasFlowCs || flowCs >= 0.015)) {
                   csWallPinSec = Math.max(0, csWallPinSec - csDt * 1.5);
                 }
-                if (csHasMm && csMm >= 1.2) {
+                if ((csHasMm && csMm >= 1.2) || !canFireFlippedCarTriMission(ctx.obs)) {
                   scooterFrozenMmSec = 0;
                 } else if (!onLadderCs && !vetoTriOnWaterfrontCs && csHasMm && csMm < 0.35 && csUC >= 0.45) {
                   scooterFrozenMmSec += csDt;
-                  if (!scooterTriFiredInCs && (scooterFrozenMmSec + 1e-6) >= 5.0) {
+                  if (!scooterTriFiredInCs && (scooterFrozenMmSec + 1e-6) >= 5.0 && canFireFlippedCarTriMission(ctx.obs)) {
                     scooterTriFiredInCs = true;
                     scooterFrozenMmSec = 0;
                     let sft = 0;
@@ -4812,15 +4845,17 @@
                   }
                   yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "sell_car_menu", tag: "pos:dismiss_phone_overlay" };
                   yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:dismiss_phone_wait" };
-                  let ft = 0;
-                  while (ft < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
-                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
-                    ft += stepDt(ctx.obs);
-                  }
-                  let fw = 0;
-                  while (fw < 1.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
-                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:escape_flipped_car_wait" };
-                    fw += stepDt(ctx.obs);
+                  if (canFireFlippedCarTriMission(ctx.obs)) {
+                    let ft = 0;
+                    while (ft < 0.35 && ctx.obs && canFireFlippedCarTriMission(ctx.obs)) {
+                      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
+                      ft += stepDt(ctx.obs);
+                    }
+                    let fw = 0;
+                    while (fw < 1.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:escape_flipped_car_wait" };
+                      fw += stepDt(ctx.obs);
+                    }
                   }
                   continue;
                 }
@@ -4894,6 +4929,7 @@
                     const mmZeroMountedScooter = Boolean(
                       !inWaterV &&
                       !vetoTriOnWaterfront2 &&
+                      canFireFlippedCarTriMission(obsV) &&
                       hasMmV &&
                       uCV >= 0.45 &&
                       (mmV < 0.6 || (railingUturnCount >= 2 && mmV < 0.8))
@@ -5010,7 +5046,7 @@
                           }
                         }
                       } else {
-                        if (!didTriDismountV && !vetoTriOnWaterfront2 && Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
+                        if (!didTriDismountV && !vetoTriOnWaterfront2 && canFireFlippedCarTriMission(ctx.obs) && Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
                           let ft2 = 0;
                           while (ft2 < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
                             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
@@ -5070,7 +5106,15 @@
                     }
                   }
                 }
-                const dockedOnFootAtDoor = Boolean(lockRes && lockRes.ok && lockRes.reason !== "already_in_vehicle" && ctx.obs.s1 === "on_foot");
+                if (lockRes && lockRes.reason !== "already_in_vehicle") {
+                  sawOnFootThisSearch = true;
+                }
+                const dockedOnFootAtDoor = Boolean(
+                  lockRes && lockRes.ok && lockRes.reason !== "already_in_vehicle" && (
+                    ctx.obs.s1 === "on_foot" ||
+                    lockRes.reason === "target_docked"
+                  )
+                );
                 if (!dockedOnFootAtDoor && confirmedInVehicleDuringSearch(ctx.obs, 0)) {
                   summary.alreadyInVehicle = true;
                   break;
@@ -6279,6 +6323,17 @@
               clearDeadEngineAndEverMovedMissionGlobals();
               break;
             }
+            // FSM v230g (#2449 — E303 c03 t=16.12s on_foot `cov=0.12` false `pos:steal_getaway` r2=0.27 cure!):
+            // Never press R2 in `steal_getaway` while clearly on foot with no seated chase-cam car!
+            if (
+              gt >= 0.15 &&
+              ctx.obs.s1 === "on_foot" &&
+              ctx.obs.traffic && typeof ctx.obs.traffic === "object" &&
+              ctx.obs.traffic.egoCarVisible !== undefined &&
+              !(ctx.obs.traffic.egoCarVisible === true && (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35)
+            ) {
+              break;
+            }
             const hood = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
               ? ctx.obs.upperHoodLCR
               : [0.85, 0.85, 0.85];
@@ -6912,14 +6967,32 @@
             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
             mcTri += stepDt(ctx.obs);
           }
+          // Wait briefly for door-exit animation (`s1 === "in_vehicle" && cov >= 0.35`) BEFORE counting walkaway time!
+          let mcExitWait = 0;
+          while (
+            mcExitWait < 1.6 &&
+            ctx.obs &&
+            !isMenuOrMapMc(ctx.obs) &&
+            ctx.obs.s1 === "in_vehicle" &&
+            (!ctx.obs.traffic || ctx.obs.traffic.egoCarVisible !== false || (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35)
+          ) {
+            cycleYielded = true;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+            mcExitWait += stepDt(ctx.obs);
+          }
           let mcWalk = 0;
           let sawOnFootMcSec = 0;
-          const mcWalkSec = (wpRes && (wpRes.unsellableVehicle || wpRes.unsellableCommercial)) ? 9.5 : 7.5;
+          const isUnsellableMapReject = Boolean(wpRes && (wpRes.unsellableVehicle || wpRes.unsellableCommercial));
+          const mcWalkSec = isUnsellableMapReject ? 9.5 : 7.5;
           while (mcWalk < mcWalkSec && ctx.obs && !isMenuOrMapMc(ctx.obs) && ctx.obs.s1 !== "in_water") {
             if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
               sawRedMcBailout = true;
             }
-            const allowMcEarlyBreak = sawRedMcBailout ? (sawOnFootMcSec >= 0.6 && mcWalk >= 1.5) : (mcWalk >= 0.8);
+            // FSM v230g (#2449 — E301 c04 `卡林奧蘭德` 3x re-board cure!):
+            // NEVER early-break `mcWalk` on `isConfirmedNonRedSedan` when bailing from an unsellable sedan
+            // (`卡林奧蘭德` IS a non-red sedan — early-breaking at 0.8s aborted walkaway right next to its door!).
+            // For own Red SUV bailouts, require `sawOnFootMcSec >= 2.5 && mcWalk >= 3.5` before early-break!
+            const allowMcEarlyBreak = isUnsellableMapReject ? false : (sawOnFootMcSec >= 2.5 && mcWalk >= 3.5);
             if (allowMcEarlyBreak && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
               const C_mwk = globalThis.__FSM_DRIVING_CORE__;
               const clsMwk = (C_mwk && typeof C_mwk.inspectEgoVehicleClass === "function") ? C_mwk.inspectEgoVehicleClass(ctx.obs) : null;
@@ -6929,19 +7002,26 @@
               }
             }
             cycleYielded = true;
-            yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
+            if (sawOnFootMcSec < 1.35) {
+              // Decisive 150°-180° turn-away from rejected car before road-guided sprint!
+              yield { lx: 0.65, ly: -0.85, rx: 0.42, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+            } else {
+              yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
+            }
             const mdt = stepDt(ctx.obs);
             mcWalk += mdt;
             if (ctx.obs && ctx.obs.s1 === "on_foot") sawOnFootMcSec += mdt;
           }
           causalVehicleLatched = false;
-          postWalkawayInVehCooldownSec = 4.5;
+          postWalkawayInVehCooldownSec = 10.0;
+          globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 3.0;
           globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           summary.payNSprayMarked = false;
           summary.alreadyInVehicle = false;
           summary.stolen = false;
           clearStolenSedanConfirmation();
+          globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 3.0;
           continue;
         }
         if (wpRes && wpRes.stolenSedanConfirmed) {
@@ -7210,14 +7290,19 @@
                 (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12
               )
             );
-            let ocTri = 0;
-            while (ocTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
-              if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
-                sawRedOcBailout = true;
+            // FSM v230g (#2449 — ZERO double-triangle bailout!):
+            // If `v230_driving_supervisor` already emitted 4 ticks of K6 `triangle` (`alreadyPressedBailoutTri === true`),
+            // skip duplicate `ocTri` so we NEVER tap `triangle` twice and re-enter the car!
+            if (driveRes.alreadyPressedBailoutTri !== true) {
+              let ocTri = 0;
+              while (ocTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
+                  sawRedOcBailout = true;
+                }
+                cycleYielded = true;
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
+                ocTri += stepDt(ctx.obs);
               }
-              cycleYielded = true;
-              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
-              ocTri += stepDt(ctx.obs);
             }
             let ocWait = 0;
             while (ocWait < 0.45 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
@@ -7230,16 +7315,15 @@
             }
             let ocWalk = 0;
             let sawOnFootOcSec = 0;
-            const ocWalkSec = (driveRes && driveRes.unsellableCommercial === true) ? 9.5 : 7.5;
+            const isUnsellableCommOc = Boolean(driveRes && driveRes.unsellableCommercial === true);
+            const ocWalkSec = isUnsellableCommOc ? 9.5 : 7.5;
             while (ocWalk < ocWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
               if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
                 sawRedOcBailout = true;
               }
-              // Pit Stop 96 (#890) + v160-pit187 (#1284 E187 c04 f=807->809 & f=2224->2225!):
-              // When bailing out of a red vehicle (`sawRedOcBailout`), REQUIRE `sawOnFootOcSec >= 0.6` (Jason genuinely
-              // exited onto foot!) BEFORE allowing early-break into a brand-new non-red sedan — prevents camera-pan
-              // `redF < 0.12` mid-door-exit from aborting walkaway at 1.2s (while preserving E96 c06 non-red fast-break!).
-              const allowOcEarlyBreak = sawRedOcBailout ? (sawOnFootOcSec >= 0.6 && ocWalk >= 1.5) : (ocWalk >= 0.8);
+              const allowOcEarlyBreak = isUnsellableCommOc
+                ? false
+                : (sawRedOcBailout ? (sawOnFootOcSec >= 2.5 && ocWalk >= 3.5) : (ocWalk >= 0.8));
               if (allowOcEarlyBreak && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
                 const C_wk = globalThis.__FSM_DRIVING_CORE__;
                 const clsWk = (C_wk && typeof C_wk.inspectEgoVehicleClass === "function") ? C_wk.inspectEgoVehicleClass(ctx.obs) : null;
@@ -7255,13 +7339,14 @@
               if (ctx.obs && ctx.obs.s1 === "on_foot") sawOnFootOcSec += odt;
             }
             bailedOutOwnOrNonSedanThisDriveCycle = sawRedOcBailout || ctx.obs.s1 !== "in_vehicle";
-            postWalkawayInVehCooldownSec = 4.5;
+            postWalkawayInVehCooldownSec = 10.0;
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             summary.payNSprayMarked = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
             clearStolenSedanConfirmation();
+            globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 3.0;
             recentPayNSprayArrivalSec = 999;
             break;
           }

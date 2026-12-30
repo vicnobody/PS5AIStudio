@@ -320,6 +320,7 @@
       postStealGuardLeftSec > 0 ? Math.min(4.5, postStealGuardLeftSec) : 0.0
     );
     let postMapUrgentSec = initUrgentCfg > 0 ? Math.min(4.5, initUrgentCfg) : 0.0;
+    let postMapMenuOwnRedSettleSec = readFinite(c.postMapCloseDriveawaySec, 0.0) > 0 ? 2.0 : 0.0;
     let gpsUturnStreakSec = 0.0;
 
     // Telemetry/return summary counters (100% schema-compatible with steal_and_sell_car.js)
@@ -505,6 +506,8 @@
         hasMovedSinceEntry = false;
         movedSinceEntrySec = 0.0;
         deadEngineStallSec = 0.0;
+        postMapMenuOwnRedSettleSec = 2.0;
+        ownRedBailStreakSec = 0.0;
         globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
         clearDeadEngineGlobals();
         resetMotionStates();
@@ -515,6 +518,8 @@
       if (s1 === "map") {
         prevWasMapOrMenu = true;
         phonePostMapCooldownSec = 3.0;
+        postMapMenuOwnRedSettleSec = 2.0;
+        ownRedBailStreakSec = 0.0;
         mapStateSec += dt;
         resetMotionStates();
         if (exitOnStateChange && (mapStateSec + 1e-6) >= 1.0) {
@@ -525,8 +530,10 @@
         continue;
       } else {
         if (prevWasMapOrMenu) {
-          // Post-map exit 4.0s anti-pullout getaway window (Gate 30 E293 c06!)
+          // Post-map exit 4.0s anti-pullout getaway window (Gate 30 E293 c06!) + 2.0s red-fade own-car settle (v230g)
           postMapUrgentSec = Math.max(postMapUrgentSec, 4.0);
+          postMapMenuOwnRedSettleSec = Math.max(postMapMenuOwnRedSettleSec, 2.0);
+          ownRedBailStreakSec = 0.0;
           prevWasMapOrMenu = false;
         }
         mapStateSec = 0.0;
@@ -534,6 +541,8 @@
       if (isRealMenuNow) {
         prevWasMapOrMenu = true;
         phonePostMapCooldownSec = 3.0;
+        postMapMenuOwnRedSettleSec = 2.0;
+        ownRedBailStreakSec = 0.0;
         menuStateSec += dt;
         resetMotionStates();
         if (exitOnStateChange && (menuStateSec + 1e-6) >= 0.20) {
@@ -853,48 +862,77 @@
       // =====================================================================
       // DUTY 2: Iron Law #1/#2/#3 Red SUV / Commercial / Bike & Wrecked Bailouts
       // =====================================================================
+      // FSM v230g (#2449 — E303 c04 t=31..33s & E301 c08 t=30..31s mid-menu-close false own_red_suv_bailout_tri cure!):
+      // Never accumulate visual-only `ownRedBailStreakSec` while Pause/Map OCR (`地圖`/`遊戲`/`商店`/`攝影工坊`) is
+      // still fading off screen OR within `2.0s` after exiting menu/map/loading OR when chase-cam egoCarVis is weak!
+      // Also check live `globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ === true` so confirmed sellable cars NEVER bail!
+      const ocrMenuOwnRed = readOcrCombined(obs);
+      const pauseOrMapOcrStillVisible = Boolean(
+        ocrMenuOwnRed && (
+          (ocrMenuOwnRed.indexOf("地圖") >= 0 && (ocrMenuOwnRed.indexOf("遊戲") >= 0 || ocrMenuOwnRed.indexOf("商店") >= 0 || ocrMenuOwnRed.indexOf("攝影工坊") >= 0 || ocrMenuOwnRed.indexOf("設定") >= 0)) ||
+          (ocrMenuOwnRed.indexOf("給點顏色噴漆店") >= 0 && (ocrMenuOwnRed.indexOf("能提供載具維修") >= 0 || ocrMenuOwnRed.indexOf("重新置") >= 0))
+        )
+      );
+      if (s1 === "menu" || s1 === "map" || s1 === "loading" || pauseOrMapOcrStillVisible) {
+        postMapMenuOwnRedSettleSec = 2.0;
+        ownRedBailStreakSec = 0.0;
+      } else if (postMapMenuOwnRedSettleSec > 0) {
+        postMapMenuOwnRedSettleSec = Math.max(0.0, postMapMenuOwnRedSettleSec - dt);
+      }
       const egoCls = (C && typeof C.inspectEgoVehicleClass === "function") ? C.inspectEgoVehicleClass(obs) : null;
       const evObj = (obs.traffic && obs.traffic.egoVehicle && typeof obs.traffic.egoVehicle === "object")
         ? obs.traffic.egoVehicle
         : (obs.egoVehicle && typeof obs.egoVehicle === "object" ? obs.egoVehicle : null);
       const hasCurRedFrac = Boolean(evObj && evObj.egoRedFrac !== undefined && evObj.egoRedFrac !== null && Number.isFinite(Number(evObj.egoRedFrac)));
       const curRedFrac = hasCurRedFrac ? Number(evObj.egoRedFrac) : 0.0;
-      if (s1 === "in_vehicle" && egoCarVis && egoCarCov >= 0.35 && hasCurRedFrac && curRedFrac < 0.06 && evObj.egoOwnRedSuvRisk !== true) {
+      if (s1 === "in_vehicle" && !pauseOrMapOcrStillVisible && egoCarVis && egoCarCov >= 0.35 && hasCurRedFrac && curRedFrac < 0.06 && evObj.egoOwnRedSuvRisk !== true) {
         boardedNonRedVehicleSec = Math.min(60.0, boardedNonRedVehicleSec + dt);
         globalThis.__BOARDED_NON_RED_CAR_SEC__ = boardedNonRedVehicleSec;
       }
       const visualOnlyOwnRed = Boolean(egoCls && egoCls.ownRedSuv && !egoCls.heavyWorkPrompt && !egoCls.unsellableCommercial);
+      const liveConfirmedSellableCar = Boolean(confirmedStolenSedanInSeat || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ === true);
+      const hasEgoVisFieldRed = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible !== undefined);
+      const credibleRedEgoVis = !hasEgoVisFieldRed || (egoCarVis && egoCarCov >= 0.35);
       const nonRedBleedSuppressed = Boolean(
-        visualOnlyOwnRed &&
-        (confirmedStolenSedanInSeat || (boardedNonRedVehicleSec >= 0.80 && curRedFrac < 0.38))
+        visualOnlyOwnRed && (
+          liveConfirmedSellableCar ||
+          postMapMenuOwnRedSettleSec > 0 ||
+          pauseOrMapOcrStillVisible ||
+          !credibleRedEgoVis ||
+          (boardedNonRedVehicleSec >= 0.80 && curRedFrac < 0.38)
+        )
       );
       if (s1 === "in_vehicle" && visualOnlyOwnRed && !nonRedBleedSuppressed) {
         ownRedBailStreakSec += dt;
         const needOwnRedSec = boardedNonRedVehicleSec >= 0.80 ? 1.50 : 0.45;
         if ((ownRedBailStreakSec + 1e-6) >= needOwnRedSec) {
-          for (let b = 0; b < 4 && elapsed < durationSec; b++) {
+          let bailTriSent = 0;
+          for (let b = 0; b < 4; b++) {
             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_red_suv_bailout_tri" };
+            bailTriSent++;
             elapsed += stepDt(ctx.obs);
           }
           clearAllVehicleAndDeadEngineLatches();
           resetMotionStates();
-          return buildReturn("own_car_or_nonsedan_bailout", { ownCarProtected: true, s1: "on_foot" });
+          return buildReturn("own_car_or_nonsedan_bailout", { ownCarProtected: true, alreadyPressedBailoutTri: bailTriSent >= 4, s1: "on_foot" });
         }
       } else {
         ownRedBailStreakSec = 0.0;
       }
 
       const unsellableCommercialNow = Boolean(egoCls && (egoCls.unsellableCommercial || egoCls.policeVehicle));
-      if (s1 === "in_vehicle" && unsellableCommercialNow) {
+      if (s1 === "in_vehicle" && !pauseOrMapOcrStillVisible && unsellableCommercialNow) {
         commercialBailStreakSec += dt;
         if ((commercialBailStreakSec + 1e-6) >= 0.45) {
-          for (let b = 0; b < 4 && elapsed < durationSec; b++) {
+          let bailTriSent = 0;
+          for (let b = 0; b < 4; b++) {
             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:unsellable_commercial_bailout_tri" };
+            bailTriSent++;
             elapsed += stepDt(ctx.obs);
           }
           clearAllVehicleAndDeadEngineLatches();
           resetMotionStates();
-          return buildReturn("own_car_or_nonsedan_bailout", { unsellableCommercial: true, s1: "on_foot" });
+          return buildReturn("own_car_or_nonsedan_bailout", { unsellableCommercial: true, alreadyPressedBailoutTri: bailTriSent >= 4, s1: "on_foot" });
         }
       } else {
         commercialBailStreakSec = 0.0;

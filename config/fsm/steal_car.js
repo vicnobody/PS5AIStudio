@@ -333,6 +333,7 @@
     globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
     globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
+    globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
     globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
     // Pit Stop 120 (#978 v113-pit120) + v151-pit178 (#1216 E178 c06):
@@ -434,7 +435,32 @@
       );
       if (extremeBoxB) boardExtremeBoxSec += dtB;
       else boardExtremeBoxSec = Math.max(0, boardExtremeBoxSec - dtB * 0.5);
-      const isOwnB = Boolean(clsB && clsB.ownRedSuv);
+      // FSM v230g (#2449 — Pre-entry Own Red SUV filter in `steal_car.js`!):
+      // Reject Jason's own Red SUV BEFORE pressing `triangle` when parkedCarTarget / egoVehicle / cars[]
+      // indicates Own Red SUV with no competing non-red sedan!
+      let ownRedCarPreBoardB = false;
+      if (trB && obsB.s1 !== "in_vehicle") {
+        if (trB.parkedCarTarget && trB.parkedCarTarget.present === true && trB.parkedCarTarget.isOwnRedSuvRisk === true) {
+          ownRedCarPreBoardB = true;
+        } else if (evB && evB.egoOwnRedSuvRisk === true && (Number(evB.egoRedFrac) || 0) >= 0.22 && covB >= 0.20) {
+          ownRedCarPreBoardB = true;
+        } else if (Array.isArray(trB.cars) && trB.cars.length > 0) {
+          let hasNonRedSedanB = false;
+          let hasCloseOwnRedB = false;
+          for (let ciR = 0; ciR < trB.cars.length; ciR++) {
+            const cr = trB.cars[ciR];
+            if (!cr) continue;
+            if (cr.isSedanCandidate === true && cr.isOwnRedSuvRisk !== true && cr.isOversizedCommercial !== true && (Number(cr.area) || 0) >= 0.03) {
+              hasNonRedSedanB = true;
+            }
+            if (cr.isOwnRedSuvRisk === true && (Number(cr.area) || 0) >= 0.06 && (Number.isFinite(Number(cr.dist)) ? Number(cr.dist) : 1.0) <= 0.40) {
+              hasCloseOwnRedB = true;
+            }
+          }
+          if (hasCloseOwnRedB && !hasNonRedSedanB) ownRedCarPreBoardB = true;
+        }
+      }
+      const isOwnB = Boolean((clsB && clsB.ownRedSuv) || ownRedCarPreBoardB);
       // FSM v225c (#2276 P1 — E287 c06..c07 18-wheeler semi-truck cab pre-board reject!):
       // Detect close towering semi-truck cabs (`isOversizedCommercial && !isSedanCandidate && area>=0.14 && h>=0.55 && topY<=0.08 && dist<=0.40`,
       // with no competing sedan box) BEFORE boarding & wasting 105s in a loading bay!
@@ -567,6 +593,15 @@
         canceledLockpickUI: false,
         brokeWindow: false,
       };
+    }
+
+    // FSM v230g (#2449): Immediate pre-entry Red SUV veto BEFORE pressing `triangle` even once on foot!
+    if (!globalShadow && ctx.obs && ctx.obs.s1 === "on_foot") {
+      const preOwnVeto = updateBoardCommercialGuard(ctx.obs, 0.40);
+      if (preOwnVeto && preOwnVeto.ownRedSuvVetoed) {
+        return preOwnVeto;
+      }
+      boardOwnOrHeavySec = 0;
     }
 
     // v170-keyclone-rring (#1369/#1372/#1373) + FSM v225l (#2375 P0 #1 — E296 c01 Macan `△ 複製鑰匙` cure!):

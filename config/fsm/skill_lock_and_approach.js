@@ -280,6 +280,18 @@
       if (vetoed) sawGlassReflectionVeto = true;
       return vetoed;
     };
+    // FSM v230g (#2449): Check egoVehicle Red SUV risk in parseStage53ParkedCar too so on-foot close-up
+    // next to Jason's own Red SUV NEVER docks via `semantic_veh_frac` / `qte_door_prompt`!
+    if (tr && tr.egoVehicle && typeof tr.egoVehicle === "object") {
+      const evOwnLk = tr.egoVehicle;
+      const covLk = Number(tr.egoCarCoverage) || 0;
+      if (
+        (evOwnLk.egoOwnRedSuvRisk === true || (Number(evOwnLk.egoRedFrac) || 0) >= 0.22) &&
+        covLk >= 0.20
+      ) {
+        rejectedNonSedanOrOwn = true;
+      }
+    }
     if (pt.present === true && !isMovingFast) {
       // Pit Stop 90 (#865/#868 Direct User Iron Laws #1 & #2):
       // ONLY steal regular sellable SEDANS! Hard-skip oversized commercial trucks/buses, yellow heavy equipment,
@@ -712,7 +724,14 @@
       (Number(initObsEntry.traffic.egoCarCoverage) || 0) < 0.35 &&
       (Number(initObsEntry.minimapGpsConf) || 0) < 0.25
     );
-    if (ctx.obs && ctx.obs.s1 === "in_vehicle" && Boolean(ctx.obs.engineRunning) && !entryTrafficNoEgo) {
+    const rejectWalkClearEntry = Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) || 0;
+    if (
+      ctx.obs &&
+      ctx.obs.s1 === "in_vehicle" &&
+      Boolean(ctx.obs.engineRunning) &&
+      !entryTrafficNoEgo &&
+      !(rejectWalkClearEntry > 0 && (Number(ctx.obs.minimapGpsConf) || 0) < 0.35)
+    ) {
       // v142-pit167 (#1153 audit nit 1) + v143-pit168 + v176 + v208: clear post-swim, seated-frozen, marina-yacht, & pier-escape timers on vehicle entry!
       globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
       globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
@@ -1294,13 +1313,29 @@
           (!hasLiveTrafficLock && (obs.vehFrac === undefined || obs.vehFrac === null || Number(obs.vehFrac) >= 0.14))
         )
       );
+      if (Number.isFinite(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) && globalThis.__POST_REJECT_WALK_CLEAR_SEC__ > 0) {
+        globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = Math.max(0.0, globalThis.__POST_REJECT_WALK_CLEAR_SEC__ - dtProbe);
+      }
+      // FSM v230g (#2449 — E303 c03/c05 0.07s..1.5s walking-past-parked-car `s1="in_vehicle"` flicker cure!):
+      // After observing `on_foot` in this search (with live `obs.traffic` and no active Pay 'n' Spray GPS),
+      // require sustained `>= 1.60s` continuous `s1 === "in_vehicle"` corroborated by `egoCarVisible && cov >= 0.45`
+      // (NEVER abort on-foot search into driving on a 0.07s..1.5s walk-past-car flicker!).
+      const strongSeatedCorrobLock = Boolean(
+        !trafficNoEgoCarLock && (
+          (obs.traffic && obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.45) ||
+          (Number(obs.minimapGpsConf) || 0) >= 0.35 ||
+          (!hasLiveTrafficLock && (obs.vehFrac === undefined || obs.vehFrac === null || Number(obs.vehFrac) >= 0.14))
+        )
+      );
       if (obs.s1 === "in_vehicle" && Boolean(obs.engineRunning) && !trafficNoEgoCarLock) {
         inVehConfirmSec += dtProbe;
-        const needDebounceInLock = Boolean(hasLiveTrafficLock && sawOnFootInLock && (Number(obs.minimapGpsConf) || 0) < 0.25);
+        const rejectCooldownActiveLock = (Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) || 0) > 0;
+        const needDebounceInLock = Boolean((hasLiveTrafficLock && sawOnFootInLock && (Number(obs.minimapGpsConf) || 0) < 0.35) || rejectCooldownActiveLock);
         const confirmedSeatedLock = needDebounceInLock
-          ? ((inVehConfirmSec + 1e-6) >= 0.45 && hasVehCorroborationNow)
+          ? ((inVehConfirmSec + 1e-6) >= 1.60 && strongSeatedCorrobLock)
           : (hasVehCorroborationNow || (inVehConfirmSec + 1e-6) >= 0.45);
         if (confirmedSeatedLock) {
+          globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
           // v142-pit167 (#1153 audit nit 1) + v143-pit168 + v176 + v185: clear post-swim, seated-frozen, marina-yacht, & promenade timers on vehicle entry!
           globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
           globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
@@ -3982,11 +4017,12 @@
       }
 
       // Immediate arrival check across both acquire & approach phases
-      // v154-pit181 (#1234 E181 c07 f=1995..2125 giant `喬氏 MB2-10` garbage truck re-board cure!):
+      // v154-pit181 (#1234) + FSM v230g (#2449 — E301 c04 rejected `卡林奧蘭德` re-board cure!):
       // NEVER dock via `qte_door_prompt` / `close_vehicle_contact` when `parseStage53ParkedCar(obs)` confirms a
-      // disallowed vehicle (towering commercial truck, yellow heavy equip, or Own Red SUV) with NO valid sedan!
+      // disallowed vehicle OR while `__POST_REJECT_WALK_CLEAR_SEC__ > 0` (must walk physically clear of rejected car first!).
       const s53DockGuard = parseStage53ParkedCar(obs);
-      if (phase !== "dock_at_door" && !s53DockGuard.rejectedNonSedanOrOwn) {
+      const postRejectDockBlocked = (Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) || 0) > 0;
+      if (phase !== "dock_at_door" && !s53DockGuard.rejectedNonSedanOrOwn && !postRejectDockBlocked) {
         const trig = evaluateDockCondition(obs, corridor, o, dtProbe);
         if (trig) {
           const snapDet = parseNearestVeh(obs, 0.22);

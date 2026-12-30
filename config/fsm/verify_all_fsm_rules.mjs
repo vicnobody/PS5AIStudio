@@ -34290,6 +34290,260 @@ test("626. FSM v230f (#2441): E302 c03 silent-RPM dead-engine triggers even with
   }
 });
 
+// ============================================================================
+// FSM State-Transition & Car-Lifecycle Test Suite (#2449 — Vic's P0 Request)
+// ============================================================================
+test("627. State-Transition Matrix (a): on_foot walking past parked cars with 0.3s..1.4s s1=in_vehicle flicker NEVER triggers driving (r2/l2/mpc_gentle_reverse) or premature triangle, while sustained >=1.7s seated chase-cam transitions cleanly", () => {
+  // (a1) lock_and_approach_target ignores 1.2s walk-past-car s1="in_vehicle" flicker
+  {
+    const h = createHost();
+    h.start("lock_and_approach_target", { timeoutSec: 6.0 });
+    let exitedEarly = false;
+    let drvCmds = 0;
+    let triCmds = 0;
+    for (let i = 0; i < 60; i++) {
+      // 10 ticks on_foot -> 24 ticks (1.20s) s1="in_vehicle" walk-past flicker -> back to on_foot
+      const inFlicker = i >= 10 && i < 34;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: inFlicker ? "in_vehicle" : "on_foot", engineRunning: true, minimapGpsConf: 0.0, vehFrac: inFlicker ? 0.30 : 0.12,
+        traffic: { egoCarVisible: inFlicker, egoCarCoverage: inFlicker ? 0.32 : 0.05 },
+      }));
+      if (r.done) {
+        if (r.result && r.result.reason === "already_in_vehicle") exitedEarly = true;
+        break;
+      }
+      if (r.action && (Number(r.action.r2 || 0) > 0.05 || Number(r.action.l2 || 0) > 0.05)) drvCmds++;
+      if (r.action && Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) triCmds++;
+    }
+    assert.equal(exitedEarly, false, "1.2s walk-past-car flicker MUST NOT exit already_in_vehicle");
+    assert.equal(drvCmds, 0, "on-foot flicker MUST NOT emit r2/l2");
+    assert.equal(triCmds, 0, "on-foot flicker MUST NOT emit premature triangle");
+  }
+
+  // (a2) Sustained >=1.75s seated chase-cam (egoCarVisible=true, cov=0.65) DOES transition cleanly to already_in_vehicle
+  {
+    const h2 = createHost();
+    h2.start("lock_and_approach_target", { timeoutSec: 6.0 });
+    let reason = "";
+    for (let i = 0; i < 55; i++) {
+      const r = h2.tick(makeObs({
+        dt: 0.05, s1: i < 5 ? "on_foot" : "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, vehFrac: 0.45,
+        traffic: { egoCarVisible: i >= 5, egoCarCoverage: i >= 5 ? 0.65 : 0.05 },
+      }));
+      if (r.done) { reason = String((r.result && r.result.reason) || ""); break; }
+    }
+    assert.equal(reason, "already_in_vehicle", `sustained >=1.75s seated chase-cam MUST transition cleanly, got ${reason}`);
+  }
+});
+
+test("628. State-Transition Matrix (b): Confirmed sellable car & Pause/Map menu-close transients NEVER fire own_red_suv_bailout_tri or triangle (while genuine seated Red SUV with clear gameplay STILL bails)", () => {
+  // (b1) Mid-menu-close Pause OCR (`地圖 遊戲 商店`) + egoOwnRedSuvRisk=true -> 0 bailout ticks during menu + 2.0s settle!
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnStateChange: false });
+    let redTri = 0;
+    for (let i = 0; i < 50; i++) {
+      // First 20 ticks (1.0s): Pause Menu OCR still on screen; next 30 ticks (1.5s): still within 2.0s settle window!
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        v3LiveOCRSample: i < 20 ? ["VI", "地圖", "遊戲", "◎ 商店"] : [],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.48, egoHeightFrac: 0.44 } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      }));
+      if (r.done) break;
+      if (r.action && (r.action.tag === "pos:own_red_suv_bailout_tri" || (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")))) redTri++;
+    }
+    assert.equal(redTri, 0, `mid-menu-close + 1.5s settle MUST emit 0 own_red_suv_bailout_tri, got ${redTri}`);
+  }
+
+  // (b1b) Real s1="menu" -> "in_vehicle" AND s1="map" -> "in_vehicle" transitions (cleared OCR + fading red backdrop) MUST emit 0 bailout triangles!
+  for (const prevModal of ["menu", "map"]) {
+    const hM = createHost();
+    hM.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnStateChange: false });
+    let redTriM = 0;
+    for (let i = 0; i < 36; i++) {
+      const r = hM.tick(makeObs({
+        dt: 0.05, s1: i < 6 ? prevModal : "in_vehicle", engineRunning: true,
+        v3LiveOCRSample: [],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.48, egoHeightFrac: 0.44 } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      }));
+      if (r.done) break;
+      if (r.action && (r.action.tag === "pos:own_red_suv_bailout_tri" || (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")))) redTriM++;
+    }
+    assert.equal(redTriM, 0, `s1="${prevModal}" -> "in_vehicle" fade-out (1.5s) MUST emit 0 own_red_suv_bailout_tri, got ${redTriM}`);
+  }
+
+  // (b1c) Cross-slice postMapCloseDriveawaySec > 0 entry protects against Pause/Map exit fade-out!
+  {
+    const hP = createHost();
+    hP.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnStateChange: false, postMapCloseDriveawaySec: 3.0 });
+    let redTriP = 0;
+    for (let i = 0; i < 24; i++) {
+      const r = hP.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, v3LiveOCRSample: [],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.48, egoHeightFrac: 0.44 } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      }));
+      if (r.done) break;
+      if (r.action && (r.action.tag === "pos:own_red_suv_bailout_tri" || (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")))) redTriP++;
+    }
+    assert.equal(redTriP, 0, `cross-slice postMapCloseDriveawaySec > 0 fade-out MUST emit 0 own_red_suv_bailout_tri, got ${redTriP}`);
+  }
+
+  // (b2) Confirmed sellable car (`__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true`) NEVER fires triangle even on sustained red chroma!
+  {
+    const hS = createHost();
+    hS.sandbox.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+    hS.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let sellTri = 0;
+    for (let i = 0; i < 65; i++) {
+      const r = hS.tick(makeObs({
+        dt: 0.05, s1: i % 10 === 0 ? "on_foot" : "in_vehicle", engineRunning: true, minimapDiff: 3.0, flowMagMean: 0.02,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.52, egoHeightFrac: 0.46 } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      }));
+      if (r.done) break;
+      if (r.action && Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) sellTri++;
+    }
+    assert.equal(sellTri, 0, `confirmed sellable car MUST NEVER fire triangle on red bleed / s1 flicker, got ${sellTri}`);
+  }
+
+  // (b3) Genuine seated Red SUV on clean gameplay (including near-slice-end durationSec=0.50!) STILL emits all 4 triangle ticks & sets alreadyPressedBailoutTri: true!
+  for (const dur of [4.0, 0.50]) {
+    const hR = createHost();
+    hR.start("opt_a_toggle_shield", { durationSec: dur, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnStateChange: true });
+    let bailRes = null;
+    let bailTriCount = 0;
+    for (let i = 0; i < 40; i++) {
+      const r = hR.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.62, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.48, egoHeightFrac: 0.44 } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      }));
+      if (r.done) { bailRes = r.result; break; }
+      if (r.action && r.action.tag === "pos:own_red_suv_bailout_tri" && Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) bailTriCount++;
+    }
+    assert.equal(bailRes && bailRes.reason, "own_car_or_nonsedan_bailout", `genuine Red SUV (dur=${dur}) MUST still bail, got ${JSON.stringify(bailRes)}`);
+    assert.equal(bailTriCount, 4, `genuine Red SUV (dur=${dur}) MUST emit all 4 triangle ticks before returning alreadyPressedBailoutTri=true, got ${bailTriCount}`);
+    assert.equal(bailRes.alreadyPressedBailoutTri, true, `v230 bailout (dur=${dur}) MUST set alreadyPressedBailoutTri=true`);
+  }
+});
+
+test("629. State-Transition Matrix (c): Unsellable car bailout executes decisive walkaway & blocks re-docking within cooldown, eliminates double-triangle, and pre-entry vetoes own Red SUV with 0 triangle presses", () => {
+  // (c1) __POST_REJECT_WALK_CLEAR_SEC__ prevents lock_and_approach_target from immediately docking on qteCls=1
+  {
+    const hL = createHost();
+    hL.sandbox.__POST_REJECT_WALK_CLEAR_SEC__ = 2.5;
+    hL.start("lock_and_approach_target", { timeoutSec: 2.0 });
+    let dockedDuringCooldown = false;
+    for (let i = 0; i < 30; i++) {
+      const r = hL.tick(makeObs({
+        dt: 0.05, s1: "on_foot", qteCls: 1, vehFrac: 0.35, upperHoodLCR: [0.4, 0.20, 0.4],
+      }));
+      if (r.done && r.result && r.result.reason === "target_docked") { dockedDuringCooldown = true; break; }
+    }
+    assert.equal(dockedDuringCooldown, false, "lock_and_approach_target MUST NOT re-dock while __POST_REJECT_WALK_CLEAR_SEC__ > 0");
+  }
+
+  // (c2) steal_and_sell_car skips duplicate triangle when opt_a_toggle_shield returns alreadyPressedBailoutTri: true
+  {
+    const hD = createHost();
+    let bailCalled = false;
+    hD.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      if (!bailCalled) {
+        bailCalled = true;
+        return { ok: true, reason: "own_car_or_nonsedan_bailout", ownCarProtected: true, alreadyPressedBailoutTri: true, s1: "on_foot" };
+      }
+      return { ok: true, reason: "slice_complete" };
+    });
+    hD.sandbox.registerSkill("set_paynspray_waypoint", function* () { return { ok: true, branchIndex: 0 }; });
+    hD.sandbox.registerSkill("lock_and_approach_target", function* () { return { ok: false, reason: "acquire_timeout" }; });
+    hD.start("steal_and_sell_car", { maxCycles: 1, maxSearchAttempts: 1, maxDriveRetries: 1, postStealGetawaySec: 0 });
+    let dupTri = 0;
+    let wkTicks = 0;
+    for (let i = 0; i < 200; i++) {
+      const r = hD.tick(makeObs({ dt: 0.05, s1: i < 2 ? "in_vehicle" : "on_foot", engineRunning: true }));
+      if (r.done) break;
+      if (r.action && r.action.tag === "pos:own_car_or_nonsedan_bailout" && Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) dupTri++;
+      if (r.action && r.action.tag === "pos:own_car_or_nonsedan_walkaway") wkTicks++;
+    }
+    assert.equal(dupTri, 0, `steal_and_sell_car MUST NOT emit duplicate triangle when alreadyPressedBailoutTri=true, got ${dupTri}`);
+    assert.ok(wkTicks >= 100, `own_car_or_nonsedan_bailout MUST execute full decisive walkaway, got ${wkTicks} ticks`);
+  }
+
+  // (c3) steal_car pre-entry vetoes Jason's own Red SUV on foot with ZERO triangle presses
+  {
+    const hR = createHost();
+    hR.start("steal_car", { timeoutSec: 4.0 });
+    let triCount = 0;
+    let res = null;
+    for (let i = 0; i < 10; i++) {
+      const r = hR.tick(makeObs({
+        dt: 0.05, s1: "on_foot", roadFrac: 0.25, vehFrac: 0.35,
+        traffic: {
+          egoCarVisible: true, egoCarCoverage: 0.38,
+          egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.35, egoHeightFrac: 0.24 },
+        },
+      }));
+      if (r.done) { res = r.result; break; }
+      if (r.action && Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) triCount++;
+    }
+    assert.equal(res && res.reason, "own_red_suv_steal_veto", `steal_car MUST pre-board veto Red SUV, got ${JSON.stringify(res)}`);
+    assert.equal(triCount, 0, `pre-board Red SUV veto MUST press 0 triangles, got ${triCount}`);
+  }
+});
+
+test("630. State-Transition Matrix (d): Whitelisted triangle invariant — loading/respawn & nearby Red SUV NEVER fire pos:escape_flipped_car_tri, and every seated v230 triangle tag is strictly whitelisted", () => {
+  // (d1) loading -> on_foot respawn beside Red SUV NEVER fires pos:escape_flipped_car_tri
+  {
+    const h = createHost();
+    h.sandbox.registerSkill("lock_and_approach_target", function* () { return { ok: false, reason: "acquire_timeout" }; });
+    h.start("steal_and_sell_car", { maxCycles: 1, maxSearchAttempts: 2 });
+    let badFlippedTri = 0;
+    for (let i = 0; i < 120; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: i < 20 ? "loading" : "on_foot", motion: 0.0, minimapDiff: 0.0, upperHoodLCR: [0.85, 0.85, 0.85],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.10, parkedCarTarget: { present: true, isOwnRedSuvRisk: true, area: 0.20 } },
+      }));
+      if (r.done) break;
+      if (r.action && r.action.tag === "pos:escape_flipped_car_tri") badFlippedTri++;
+    }
+    assert.equal(badFlippedTri, 0, `loading/respawn next to Red SUV MUST emit 0 pos:escape_flipped_car_tri, got ${badFlippedTri}`);
+  }
+
+  // (d2) Whitelist check: all triangle tags emitted by v230_driving_supervisor belong to strict confirmed-bailout whitelist
+  {
+    const WHITELIST = new Set([
+      "pos:own_red_suv_bailout_tri",
+      "pos:unsellable_commercial_bailout_tri",
+      "pos:bicycle_dismount_tri",
+      "pos:wrecked_car_tri_exit",
+      "pos:dead_engine_bailout_tri",
+      "pos:wedged_car_bailout_tri",
+    ]);
+    const hW = createHost();
+    hW.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let sawTri = 0;
+    for (let i = 0; i < 170; i++) {
+      const r = hW.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, flowMagMean: 0.001, minimapDiff: 0.20, motion: 0.1,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 0.0, cmdArcClearM: 0.0, cmdArcBlocked: true,
+          bestRevClearM: 0.5, leftClearM: 0.0, rightClearM: 0.0, frontStaticMax: 0.95, staticCells: 1850, dynCells: 0,
+          fwdArcClearM: [0, 0, 0, 0, 0, 0, 0],
+        },
+      }));
+      if (r.done) break;
+      if (r.action && Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) {
+        sawTri++;
+        assert.ok(WHITELIST.has(r.action.tag), `unexpected un-whitelisted seated triangle tag: ${r.action.tag}`);
+      }
+    }
+    assert.ok(sawTri >= 4, `expected >= 4 whitelisted bailout triangle ticks, got ${sawTri}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
