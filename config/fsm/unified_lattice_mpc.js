@@ -428,6 +428,9 @@
    */
   function detectIndoorGarageMode(obs, bevIn, grid, st, dtIn) {
     const o = obs && typeof obs === "object" ? obs : {};
+    if (o.s1 === "in_vehicle" && globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.kind === "car") {
+      globalThis.__FSM_BEV_TARGET__ = null;
+    }
     const bev = bevIn && typeof bevIn === "object" ? bevIn : ((o.bev && typeof o.bev === "object") ? o.bev : (o.bev25cm || {}));
     const dt = clamp(readFinite(dtIn, readFinite(o.dt, 0.05)), 0.005, 0.25);
     const ov = readFinite(bev.overheadCells, 0);
@@ -501,6 +504,9 @@
 
   function computeRampExitBias(obs) {
     const o = obs && typeof obs === "object" ? obs : {};
+    if (o.s1 === "in_vehicle" && globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.kind === "car") {
+      globalThis.__FSM_BEV_TARGET__ = null;
+    }
     const b9 = Array.isArray(o.corridorBright9) && o.corridorBright9.length >= 9 ? o.corridorBright9 : null;
     const r9 = Array.isArray(o.corridorRoad9) && o.corridorRoad9.length >= 9 ? o.corridorRoad9 : null;
     const d9 = Array.isArray(o.corridorDepth9) && o.corridorDepth9.length >= 9 ? o.corridorDepth9 : null;
@@ -541,6 +547,9 @@
 
   function planLatticeMPC(obs, stateIn, cfgIn) {
     const o = obs && typeof obs === "object" ? obs : {};
+    if (o.s1 === "in_vehicle" && globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.kind === "car") {
+      globalThis.__FSM_BEV_TARGET__ = null;
+    }
     const st = stateIn && typeof stateIn === "object" ? stateIn : createMpcState();
     const cfg = cfgIn && typeof cfgIn === "object" ? cfgIn : {};
     const s1 = String(o.s1 || o.s1State || "in_vehicle");
@@ -701,6 +710,30 @@
     if (st.openTurnCommitSec > 0) {
       st.openTurnCommitSec = Math.max(0.0, st.openTurnCommitSec - dt);
       if (st.openTurnCommitSec <= 0) st.openTurnCommitIdx = -1;
+    }
+    // FSM v230p (#2649/#2651 D2B GPS Disobedience Cure — E316 c02 t=71s):
+    // When strong live GPS (`gpsConf >= 0.45 && |targetSteer| >= 0.50`) points onto a wide-open arc (`>= 5.5m`),
+    // IMMEDIATELY cancel any stale opposite-sign openTurnCommit / fwdCommit / turnCommit so MPC obeys GPS cleanly!
+    const gpsConfPreCommit = readFinite(o.minimapGpsConf, 0.0);
+    const gpsArcIdxPreCommit = clamp(Math.round((clamp(targetSteer, -1.0, 1.0) + 1.0) * 3.0), 0, 6);
+    const gpsArcClearPreCommit = hasFwdArc7Pre
+      ? readFinite(bev.fwdArcClearM[gpsArcIdxPreCommit], 0.0)
+      : readFinite(bev.bestFwdClearM, 0.0);
+    const strongOpenGpsTurnNow = Boolean(
+      gpsConfPreCommit >= 0.45 &&
+      Math.abs(targetSteer) >= 0.50 &&
+      gpsArcClearPreCommit >= 5.5 &&
+      bev.cmdArcBlocked !== true
+    );
+    if (strongOpenGpsTurnNow) {
+      if (st.openTurnCommitSec > 0 && st.openTurnCommitIdx >= 0 && st.openTurnCommitIdx <= 6 && (ARC_STEER7_MPC[st.openTurnCommitIdx] * targetSteer) < -0.05) {
+        st.openTurnCommitSec = 0.0;
+        st.openTurnCommitIdx = -1;
+      }
+      if (st.fwdCommitSec > 0 && (Number(st.fwdCommitSteer || 0) * targetSteer) < -0.05) {
+        st.fwdCommitSec = 0.0;
+        st.fwdCommitSteer = 0.0;
+      }
     }
     let bestOpenArcIdx = -1;
     let bestOpenArcClear = 0.0;
@@ -1808,9 +1841,9 @@
               outL2 = 0.0;
               outR2 = clamp(Math.min(0.45, clearR2Cap), Math.min(0.30, clearR2Cap), clearR2Cap);
               outTag = wantedActiveMpc ? "pos:mpc_wanted_open_escape" : "pos:mpc_open_arc_escape";
-            } else if (flowMagMpc < 0.009 && clearR2Cap > 0.05) {
-              // FSM v230h (#2473 E305 c02): Physically creeping/dead-stopped (`flow < 0.009`) on wide-open >=6.0m arc —
-              // never stall in `pos:mpc_coast` (`r2=0`)! Apply gentle turn throttle to finish the lot turn cleanly.
+            } else if ((flowMagMpc < 0.009 || (gpsStrongOpenActive && flowMagMpc < 0.012)) && clearR2Cap > 0.05) {
+              // FSM v230h (#2473 E305 c02) + FSM v230p (#2649/#2651 E316 c02 D2B): Physically creeping/low-flow
+              // (`flow < 0.009`, or `< 0.012` on wide-open >=6.0m cyan GPS turn) — never stall in `pos:mpc_coast`!
               outL2 = 0.0;
               outR2 = Math.min(0.24, clearR2Cap);
               outTag = indoorGarage ? "pos:mpc_garage_crawl" : "pos:mpc_lattice_turn";

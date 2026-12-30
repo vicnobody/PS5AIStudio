@@ -8913,6 +8913,193 @@ function runFixture57E315CloseRoofAndOnFootUpgrades() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 58 (FSM v230p #2648/#2649/#2651 — Real E316 297-Row Regression Gate:
+// c08 24x False in_vehicle NPC OCR + Standing Person Veto + Stale bevTarget
+// Clear + own_red_suv 1:1 Alignment + P0 Sky-Zenith Pitch-Down + P1 D2B GPS
+// Left Turn + P1 D4A Empty-Air Triangle Guard)
+// ============================================================================
+function runFixture58E316FalseInVehAndSkyZenith() {
+  const rows = loadFixtureRows("58_e316_c08_false_inveh_and_sky_zenith_lock.jsonl.gz");
+  const c08Slice = rows.filter((r) => r.src === "e316_c08_false_inveh");
+  const c08NpcRows = rows.filter((r) => r.src === "e316_c08_npc_ocr");
+  const skyRows = rows.filter((r) => r.src === "e316_sky_zenith");
+  const d2bRows = rows.filter((r) => r.src === "e316_c02_d2b_gps");
+  const d4aRows = rows.filter((r) => r.src === "e316_c01_d4a_tri");
+  const stats = {
+    rowsReplayed: rows.length,
+    c08NpcAbortTicks: 99,
+    c08NpcL2Ticks: 0,
+    c08NpcStaleCarBeacons: 0,
+    c08MissionFalseDriveCalls: 0,
+    ownRedAlignmentOk: false,
+    skyZenithDownTicks: 0,
+    skyZenithWrongUpTicks: 0,
+    d2bLeftTurnOk: false,
+    d4aEmptyAirVetoOk: false,
+    d4aWakePinOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 58A: Real E316 c08 Vic screenshot NPC OCR rows (`["半总","警告","遊客","O"]`, `s1="in_vehicle"`, `mm=5.96..7.80`)
+  {
+    const sb = createSandbox();
+    sb.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 10.0, latM: 0.0, kind: "car", label: "Target Car" };
+    const gen = sb.skills.get("opt_a_toggle_shield")(sb.ctx, { durationSec: 8.0, causalVehicleLatch: true, exitOnStateChange: true });
+    let tks = 0;
+    for (let i = 0; i < c08NpcRows.length; i++) {
+      const r = c08NpcRows[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05,
+        s1: r.s1State || "in_vehicle",
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 2.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb.ctx.obs = obs;
+      const st = gen.next();
+      tks++;
+      if (st.done) {
+        if (st.value && st.value.reason === "false_in_vehicle_on_foot") stats.c08NpcAbortTicks = tks;
+        break;
+      }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (Number(act.l2 || 0) > 0.01) stats.c08NpcL2Ticks++;
+      if (act.bevTarget && act.bevTarget.kind === "car") stats.c08NpcStaleCarBeacons++;
+    }
+
+    // Real E316 c08 slice inside `steal_and_sell_car`: on-foot NPC OCR rows MUST NEVER launch `opt_a_toggle_shield`!
+    const sbM = createSandbox();
+    sbM.skills.set("opt_a_toggle_shield", function* () {
+      stats.c08MissionFalseDriveCalls++;
+      return { ok: true, reason: "false_in_vehicle_on_foot" };
+    });
+    sbM.sandbox.registerSkill("opt_a_toggle_shield", sbM.skills.get("opt_a_toggle_shield"));
+    const genM = sbM.skills.get("steal_and_sell_car")(sbM.ctx, { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false });
+    const npcSlice = c08Slice.filter((r) => Array.isArray(r.v3LiveOCRSample) && r.v3LiveOCRSample.some((s) => /警告|遊客|平息/.test(String(s))));
+    const feedRows = npcSlice.length >= 3 ? npcSlice : c08NpcRows;
+    for (let i = 0; i < Math.min(20, feedRows.length); i++) {
+      const r = feedRows[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05,
+        s1: r.s1State || "in_vehicle",
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 2.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sbM.ctx.obs = obs;
+      const st = genM.next();
+      if (st.done) break;
+      checkActionInvariants(sbM.sandbox, sbM.ctx, obs, st.value, stats);
+    }
+
+    // 1:1 `own_red_suv_steal_veto` alignment (`egoRedFrac=0.19, cov=0.45`) + 15s blacklist
+    const sbR = createSandbox();
+    const gLkR = sbR.skills.get("lock_and_approach_target")(sbR.ctx, { timeoutSec: 4.0, dockConfirmSec: 0.05, enableDepthDipLock: false });
+    let redDocked = false;
+    for (let i = 0; i < 20; i++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", motion: 1.0, vehFrac: 0.30, lowerCenterVehFrac: 0.45, qteCls: 1,
+        upperHoodLCR: [0.4, 0.3, 0.4], corridorDepth9: [0.4, 0.4, 0.4, 0.3, 0.3, 0.3, 0.4, 0.4, 0.4],
+        traffic: {
+          egoCarVisible: true, egoCarCoverage: 0.45,
+          egoVehicle: { egoRedFrac: 0.19, egoOwnRedSuvRisk: false },
+          parkedCarTarget: { present: true, cx: 0.0, dist: 0.02, area: 0.16, isParked: true, isSedanCandidate: true },
+          cars: [],
+        },
+      };
+      sbR.ctx.obs = obs;
+      const st = gLkR.next();
+      if (st.done) { if (st.value && st.value.reason === "target_docked") redDocked = true; break; }
+      checkActionInvariants(sbR.sandbox, sbR.ctx, obs, st.value, stats);
+    }
+    const sbStR = createSandbox();
+    sbStR.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 2.3, latM: 0.1, kind: "car", label: "Sellable Car" };
+    const gStR = sbStR.skills.get("steal_car")(sbStR.ctx, { skipWake: true });
+    sbStR.ctx.obs = { dt: 0.05, s1: "on_foot", vehFrac: 0.30, traffic: { egoCarVisible: true, egoCarCoverage: 0.45, egoVehicle: { egoRedFrac: 0.19, egoOwnRedSuvRisk: false } } };
+    const stStR = gStR.next();
+    const blR = sbStR.sandbox.globalThis.__FSM_BLACKLISTED_CARS__ || [];
+    stats.ownRedAlignmentOk = Boolean(!redDocked && stStR.done && stStR.value && stStR.value.reason === "own_red_suv_steal_veto" && blR.length >= 1 && blR[0].ttlSec >= 14.0);
+  }
+
+  // Part 58B: Real E316 Sky-Zenith Camera Lock rows (`pitch=15°/11.81°, cd4=0, uH=[0,0,0]`) -> pitches DOWN (`ry=+0.80`), 0 UP ticks!
+  {
+    const sbSky = createSandbox();
+    const gSky = sbSky.skills.get("lock_and_approach_target")(sbSky.ctx, { timeoutSec: 20.0, enableDepthDipLock: false });
+    const skyZenithOnly = skyRows.filter((r) => r.bev25cm && Number(r.bev25cm.pitchDeg) >= 5.0);
+    const skyLoop = skyZenithOnly.length >= 2 ? skyZenithOnly : skyRows;
+    for (let i = 0; i < 36; i++) {
+      const r = skyLoop[i % skyLoop.length];
+      const obs = Object.assign({}, r, {
+        dt: 0.08,
+        s1: "on_foot",
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 1.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : { pitchDeg: 15.0 },
+      });
+      sbSky.ctx.obs = obs;
+      const st = gSky.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbSky.sandbox, sbSky.ctx, obs, st.value, stats);
+      if (act.tag === "pos:relevel_sky_camera_down" && Number(act.ry) >= 0.70) stats.skyZenithDownTicks++;
+      if (act.tag === "pos:relevel_nadir_camera_up") stats.skyZenithWrongUpTicks++;
+    }
+  }
+
+  // Part 58C: Real E316 c02 D2B GPS Disobedience rows (`nav=-1, gps=1, fwd=[6.25,8,8,8,8,8,6.25]`) -> obeys LEFT turn with r2 >= 0.20!
+  {
+    const sbD2 = createSandbox();
+    const MPC = sbD2.sandbox.__FSM_LATTICE_MPC__;
+    const stD2 = MPC.createMpcState();
+    stD2.openTurnCommitSec = 1.0;
+    stD2.openTurnCommitIdx = 6;
+    stD2.fwdCommitSec = 1.5;
+    stD2.fwdCommitSteer = 0.95;
+    stD2.prevLx = 0.80;
+    let leftDriveTicks = 0;
+    for (let i = 10; i < Math.min(28, d2bRows.length); i++) {
+      const r = d2bRows[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "in_vehicle", targetSteer: Number(r.minimapNavSteer !== undefined ? r.minimapNavSteer : -1.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      const act = MPC.planLatticeMPC(obs, stD2, {});
+      checkActionInvariants(sbD2.sandbox, sbD2.ctx, obs, act, stats);
+      if (Number(act.lx) < -0.25 && Number(act.r2) >= 0.20 && Number(act.l2) === 0) leftDriveTicks++;
+    }
+    stats.d2bLeftTurnOk = leftDriveTicks >= 5;
+  }
+
+  // Part 58D: Real E316 c01 D4A rows (`steal_wake_cam_wait` pins close target <=2.35m; empty-air >3.2m vetoed with 0 triangle!)
+  {
+    const sbFar = createSandbox();
+    sbFar.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 5.5, latM: 0.0, kind: "car", label: "Sellable Car" };
+    const gFar = sbFar.skills.get("steal_car")(sbFar.ctx, { skipWake: false });
+    sbFar.ctx.obs = { dt: 0.05, s1: "on_foot", vehFrac: 0.06, qteCls: 0, traffic: { egoCarVisible: false, egoCarCoverage: 0.10, parkedCarTarget: { present: true, cx: 0.0, dist: 0.20, area: 0.04 } } };
+    const stFar = gFar.next();
+    stats.d4aEmptyAirVetoOk = Boolean(stFar.done && stFar.value && stFar.value.reason === "target_too_far_empty_air_veto");
+
+    const sbWk = createSandbox();
+    sbWk.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 3.86, latM: 0.1, kind: "car", label: "Sellable Car" };
+    const gWk = sbWk.skills.get("steal_car")(sbWk.ctx, { skipWake: false, wakeTapSec: 0.10, wakeWaitSec: 0.25, holdTriSec: 0.15 });
+    let wkPin = 0, wkFar = 0;
+    for (let i = 0; i < Math.min(18, d4aRows.length); i++) {
+      const r = d4aRows[i];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "on_foot", bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null });
+      sbWk.ctx.obs = obs;
+      const st = gWk.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbWk.sandbox, sbWk.ctx, obs, st.value, stats);
+      if (act.tag === "steal_wake_cam_wait" && act.bevTarget && act.bevTarget.kind === "car") {
+        if (Math.hypot(act.bevTarget.fwdM, act.bevTarget.latM) <= 2.35) wkPin++;
+        else wkFar++;
+      }
+    }
+    stats.d4aWakePinOk = Boolean(wkPin >= 2 && wkFar === 0);
+  }
+
+  return stats;
+}
+
 // Gate 50 (MILESTONE!): FSM v230h.3 Real E308 c07 `fs=0.957` Hold Dead-Zone + c10 Alley Hold + c05 Flipped-Tri + Iron Law #1 Fresh-Car Audit
 {
   const m = runFixture50E308DeadZoneFlippedTriFreshCar();
@@ -9118,6 +9305,27 @@ function runFixture57E315CloseRoofAndOnFootUpgrades() {
   ]);
 }
 
+// Gate 58: FSM v230p Real E316 c08 24x False in_vehicle NPC OCR + Stale bevTarget + own_red_suv 1:1 + P0 Sky-Zenith + P1 D2B GPS + P1 D4A Empty-Air Tri
+{
+  const m = runFixture58E316FalseInVehAndSkyZenith();
+  evaluateGate("58", "E316 false in_veh + sky-zenith + D2B/D4A v230p", m, [
+    ["rowsReplayed == 297", m.rowsReplayed === 297, `got ${m.rowsReplayed}`],
+    ["c08NpcAbortTicks <= 3", m.c08NpcAbortTicks <= 3, `got ${m.c08NpcAbortTicks}`],
+    ["c08NpcL2Ticks == 0", m.c08NpcL2Ticks === 0, `got ${m.c08NpcL2Ticks}`],
+    ["c08NpcStaleCarBeacons == 0", m.c08NpcStaleCarBeacons === 0, `got ${m.c08NpcStaleCarBeacons}`],
+    ["c08MissionFalseDriveCalls == 0", m.c08MissionFalseDriveCalls === 0, `got ${m.c08MissionFalseDriveCalls}`],
+    ["ownRedAlignmentOk == true", m.ownRedAlignmentOk === true, `got ${m.ownRedAlignmentOk}`],
+    ["skyZenithWrongUpTicks == 0", m.skyZenithWrongUpTicks === 0, `got ${m.skyZenithWrongUpTicks}`],
+    ["skyZenithDownTicks >= 5", m.skyZenithDownTicks >= 5, `got ${m.skyZenithDownTicks}`],
+    ["d2bLeftTurnOk == true", m.d2bLeftTurnOk === true, `got ${m.d2bLeftTurnOk}`],
+    ["d4aEmptyAirVetoOk == true", m.d4aEmptyAirVetoOk === true, `got ${m.d4aEmptyAirVetoOk}`],
+    ["d4aWakePinOk == true", m.d4aWakePinOk === true, `got ${m.d4aWakePinOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -9237,6 +9445,8 @@ for (const r of results) {
     detail = `L[piv=${m.leftPivotTicks},ly0=${m.leftZeroLyOk},bc=${m.leftBodyCamPivotOk},dk=${m.leftDockedOk}] R[piv=${m.rightPivotTicks},ly0=${m.rightZeroLyOk},bc=${m.rightBodyCamPivotOk},dk=${m.rightDockedOk}] preDk[piv=${m.preDockPivotTicks},set=${m.preDockSettledOk}] negFP=${m.negFalsePivots} v230n[spin=${m.blindPostBoardSpinTicks},tri=${m.triPrimaryNoPrematureBreakOk},fr=${m.frontierNoEarlyJumpOk},sa=${m.steerAroundCurveOk},flee=${m.fleeStaggerNoFalseSqOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "57") {
     detail = `e315[${m.rowsReplayed}r,spBrk=${m.e315ParkedSpeedBrakeTicks},crp=${m.e315CloseRoofCreepTicks},neg=${m.e315RealWallNegLeaks}] pin=${m.fastWallPinRevSec}s gpsR2=${m.slowFlowGpsTurnR2} sdOk=${m.sideParkedNoYieldFreezeOk} foot[sq=${m.defaultDrySquareJumps},pil=${m.pillarSidestepTicks},no4m=${m.noEarly4mDockOk},pre=${m.frontierPreemptTick1Ok},rem=${m.rememberedCarRecallOk},stPin=${m.stealBeaconPinnedOk},detBl=${m.closingInDetourAndBlacklistOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "58") {
+    detail = `e316[${m.rowsReplayed}r] c08[ab=${m.c08NpcAbortTicks}t,l2=${m.c08NpcL2Ticks},carBt=${m.c08NpcStaleCarBeacons},mDrv=${m.c08MissionFalseDriveCalls}] red=${m.ownRedAlignmentOk} sky[dn=${m.skyZenithDownTicks},up=${m.skyZenithWrongUpTicks}] d2b=${m.d2bLeftTurnOk} d4a[veto=${m.d4aEmptyAirVetoOk},pin=${m.d4aWakePinOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

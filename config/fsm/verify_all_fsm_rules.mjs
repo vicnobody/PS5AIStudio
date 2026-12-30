@@ -36885,6 +36885,250 @@ test("FSM v230o (Gate #57 — E315 c07..c08 Close-Roof Freeze + Phantom Speed + 
   }
 });
 
+test("FSM v230p (Gate #58 — E316 c08 24x False in_vehicle On-Foot NPC/Person Veto, Stale bevTarget Clear, own_red_suv 1:1 Alignment, P0 Sky-Zenith Pitch-Down, P1 D2B GPS Turn & P1 D4A Empty-Air Triangle Guard)", () => {
+  // (a1) Vic's 23:40 E316 c08 exact OCR (`["半总","警告","遊客","O"]`, `mm=6.2`, `s1="in_vehicle"`) ->
+  // `opt_a_toggle_shield` MUST zero L2/R2 and return `false_in_vehicle_on_foot` in <= 3 ticks (0 L2 aim ticks!)
+  {
+    const hNpc = createHost();
+    hNpc.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 10.0, latM: 0.0, kind: "car", label: "Target Car" };
+    hNpc.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, exitOnStateChange: true });
+    let ticks = 0, l2Ticks = 0, r2Ticks = 0, staleCarTargetTicks = 0, resNpc = null;
+    for (let i = 0; i < 10; i++) {
+      const r = hNpc.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, minimapGpsConf: 0.0,
+        flowMagMean: 0.0187, minimapDiff: 6.19, motion: 2.0, roadFrac: 0.35, vehFrac: 0.15,
+        v3LiveOCRSample: ["半总", "警告", "遊客", "O"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.28 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8i", bestFwdClearM: 7.5, cmdArcClearM: 7.5, bestRevClearM: 4.0, fwdArcClearM: [2, 3, 4, 7.5, 7.5, 7.5, 6] },
+      }));
+      ticks++;
+      if (r.done) { resNpc = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (Number(r.action.l2 || 0) > 0.01) l2Ticks++;
+      if (Number(r.action.r2 || 0) > 0.01) r2Ticks++;
+      if (r.action.bevTarget && r.action.bevTarget.kind === "car") staleCarTargetTicks++;
+    }
+    assert.ok(ticks <= 3, `on-foot NPC OCR MUST abort opt_a_toggle_shield in <= 3 ticks, got ${ticks}`);
+    assert.equal(l2Ticks, 0, `on-foot NPC OCR MUST emit 0 L2 pedestrian-aim ticks, got ${l2Ticks}`);
+    assert.equal(r2Ticks, 0, `on-foot NPC OCR MUST emit 0 R2 punch ticks, got ${r2Ticks}`);
+    assert.equal(staleCarTargetTicks, 0, "driving entry MUST clear stale on-foot Target Car beacon");
+    assert.equal(resNpc && resNpc.reason, "false_in_vehicle_on_foot");
+  }
+
+  // (a2) Standing foreground protagonist det (`人 96`, `h=0.69, cx=0.45, y2=0.99`, low flow/mm, no GPS) ->
+  // `opt_a_toggle_shield` aborts in <= 3 ticks with 0 L2/R2, AND `steal_and_sell_car` never enters driving!
+  {
+    const hPer = createHost();
+    hPer.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: false, exitOnStateChange: true });
+    let perTicks = 0, perL2 = 0, perRes = null;
+    for (let i = 0; i < 10; i++) {
+      const r = hPer.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, minimapGpsConf: 0.0,
+        flowMagMean: 0.004, minimapDiff: 0.35, motion: 0.8, roadFrac: 0.35, vehFrac: 0.18,
+        detections: [{ cls: "person", conf: 0.96, x1: 0.35, y1: 0.30, x2: 0.55, y2: 0.99 }],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8i", bestFwdClearM: 1.5, cmdArcClearM: 1.5, cmdArcBlocked: true, bestRevClearM: 4.0 },
+      }));
+      perTicks++;
+      if (r.done) { perRes = r.result; break; }
+      if (Number(r.action.l2 || 0) > 0.01) perL2++;
+    }
+    assert.ok(perTicks <= 3 && perL2 === 0 && perRes && perRes.reason === "false_in_vehicle_on_foot", `standing protagonist MUST abort <=3 ticks with 0 L2, got ticks=${perTicks} l2=${perL2} res=${JSON.stringify(perRes)}`);
+
+    // Red-Team #2658 P1 #1: PS5AIStudio CenterNet schema (`cls: 0` = CAR, `classIndex: 1` / `cls: 1` = PERSON)!
+    const V230 = hPer.sandbox.__FSM_V230_DRIVING_SUPERVISOR__;
+    assert.equal(V230.isOnFootFalseInVehicleVeto({
+      s1: "in_vehicle", flowMagMean: 0.002, minimapDiff: 0.1,
+      detections: [{ cls: 0, cx: 0.50, cy: 0.72, w: 0.35, h: 0.42, conf: 0.88 }],
+    }), false, "CenterNet cls:0 (CAR) MUST NEVER trigger standing-protagonist on-foot veto!");
+    assert.equal(V230.isOnFootFalseInVehicleVeto({
+      s1: "in_vehicle", flowMagMean: 0.002, minimapDiff: 0.1,
+      detections: [{ classIndex: 1, cx: 0.45, cy: 0.645, w: 0.20, h: 0.69, conf: 0.96 }],
+    }), true, "CenterNet classIndex:1 (PERSON) standing foreground MUST trigger on-foot veto!");
+  }
+
+  // (a3) `steal_and_sell_car` with on-foot NPC OCR + false `s1="in_vehicle"` NEVER calls `opt_a_toggle_shield`!
+  // AND after an on-foot cycle, a brief 0.20s false `s1="in_vehicle"` blip NEVER jumps into `opt_a_toggle_shield`!
+  {
+    const hMis = createHost();
+    let driveCalls = 0;
+    hMis.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      driveCalls++;
+      return { ok: true, reason: "false_in_vehicle_on_foot" };
+    });
+    hMis.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false });
+    for (let i = 0; i < 20; i++) {
+      const r = hMis.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, minimapGpsConf: 0.0,
+        flowMagMean: 0.015, minimapDiff: 5.5, motion: 1.5, roadFrac: 0.40, vehFrac: 0.14,
+        v3LiveOCRSample: ["半总", "警告", "遊客", "O"],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.20, parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) break;
+    }
+    assert.equal(driveCalls, 0, `steal_and_sell_car MUST NOT call opt_a_toggle_shield when on-foot NPC OCR is visible, got ${driveCalls}`);
+  }
+
+  // (b) Stale on-foot `"car"` beacon cleared immediately on driving entry even before GPS lock!
+  {
+    const hClr = createHost();
+    hClr.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 10.0, latM: 0.0, kind: "car", label: "Target Car" };
+    hClr.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+    const r0 = hClr.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, flowMagMean: 0.02, minimapDiff: 3.0, egoSpeed: 0.15,
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8i", bestFwdClearM: 12.0, cmdArcClearM: 12.0, fwdArcClearM: [10, 12, 12, 12, 12, 12, 10] },
+    }));
+    assert.ok(!r0.action.bevTarget || r0.action.bevTarget.kind !== "car", `driving tick MUST NOT emit stale on-foot car bevTarget, got ${JSON.stringify(r0.action.bevTarget)}`);
+    assert.ok(!hClr.sandbox.globalThis.__FSM_BEV_TARGET__ || hClr.sandbox.globalThis.__FSM_BEV_TARGET__.kind !== "car", "global __FSM_BEV_TARGET__ MUST NOT stay kind=car while driving");
+
+    // Red-Team #2658 P1 #2: When `estimatePayNSprayTargetBeacon` returns `null` after a stale `"car"` beacon,
+    // tick 0 MUST emit explicit `act.bevTarget === null` (not `undefined`!) so Swift's 1.5s TTL clears in 0ms!
+    const hClrNull = createHost();
+    hClrNull.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 10.0, latM: 0.0, kind: "car", label: "Target Car" };
+    hClrNull.sandbox.globalThis.__FSM_BEV_TARGET_PUB__ = { estimatePayNSprayTargetBeacon: () => null };
+    hClrNull.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+    const rNull = hClrNull.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, flowMagMean: 0.02, minimapDiff: 3.0, egoSpeed: 0.15,
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8i", bestFwdClearM: 12.0, cmdArcClearM: 12.0, fwdArcClearM: [10, 12, 12, 12, 12, 12, 10] },
+    }));
+    assert.equal(Object.prototype.hasOwnProperty.call(rNull.action, "bevTarget"), true, "tick 0 MUST explicitly include bevTarget key when clearing stale car beacon");
+    assert.equal(rNull.action.bevTarget, null, `tick 0 with drvBeacon===null MUST emit explicit bevTarget: null, got ${JSON.stringify(rNull.action.bevTarget)}`);
+  }
+
+  // (c) `lock_and_approach_target` <-> `steal_car` 1:1 `own_red_suv_steal_veto` alignment (`egoRedFrac=0.19, cov=0.45`) + 15s blacklist!
+  {
+    const hRedLk = createHost();
+    hRedLk.start("lock_and_approach_target", { timeoutSec: 4.0, dockConfirmSec: 0.05, enableDepthDipLock: false });
+    let dockedOnRed = false;
+    for (let i = 0; i < 30; i++) {
+      const r = hRedLk.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.0, vehFrac: 0.30, lowerCenterVehFrac: 0.45, qteCls: 1,
+        upperHoodLCR: [0.40, 0.30, 0.40],
+        corridorDepth9: [0.4, 0.4, 0.4, 0.3, 0.3, 0.3, 0.4, 0.4, 0.4],
+        traffic: {
+          egoCarVisible: true, egoCarCoverage: 0.45,
+          egoVehicle: { egoRedFrac: 0.19, egoOwnRedSuvRisk: false, egoTallBoxy: false, egoYellowHeavy: false },
+          parkedCarTarget: { present: true, cx: 0.0, dist: 0.02, area: 0.16, isParked: true, isSedanCandidate: true, isOwnRedSuvRisk: false },
+          cars: [],
+        },
+      }));
+      if (r.done) { if (r.result && r.result.reason === "target_docked") dockedOnRed = true; break; }
+    }
+    assert.equal(dockedOnRed, false, "lock_and_approach_target MUST NOT dock on egoRedFrac=0.19 car that steal_car vetoes!");
+
+    // steal_car returning own_red_suv_steal_veto MUST blacklist the car position for 15s!
+    const hRedSt = createHost();
+    hRedSt.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 2.3, latM: 0.1, kind: "car", label: "Sellable Car" };
+    hRedSt.start("steal_car", { skipWake: true });
+    const rSt = hRedSt.tick(makeObs({
+      dt: 0.05, s1: "on_foot", vehFrac: 0.30,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45, egoVehicle: { egoRedFrac: 0.19, egoOwnRedSuvRisk: false } },
+    }));
+    assert.equal(rSt.done, true);
+    assert.equal(rSt.result && rSt.result.reason, "own_red_suv_steal_veto");
+    const blAfter = hRedSt.sandbox.globalThis.__FSM_BLACKLISTED_CARS__ || [];
+    assert.ok(blAfter.length >= 1 && blAfter[0].ttlSec >= 14.0, `own_red_suv_steal_veto MUST blacklist car for 15s, got ${JSON.stringify(blAfter)}`);
+  }
+
+  // (d) P0 Sky-Zenith Camera Lock Cure (`pitchDeg=+15.0°, cd4=0, uH=[0,0,0]` -> `pos:relevel_sky_camera_down` `ry=+0.80`, 0 UP ticks!)
+  // + genuine nadir floor stare (`pitchDeg=-25.0°`) STILL uses `pos:relevel_nadir_camera_up` (`ry=-0.80`)!
+  {
+    const hSky = createHost({ matcher: () => 0.0 });
+    hSky.start("lock_and_approach_target", { timeoutSec: 8.0, enableDepthDipLock: false });
+    let skyDownTicks = 0, skyWrongUpTicks = 0;
+    for (let i = 0; i < 40; i++) {
+      const r = hSky.tick(makeObs({
+        dt: 0.08, s1: "on_foot", motion: 1.5, vehFrac: 0.01, roadFrac: 0.05,
+        upperHoodLCR: [0.0, 0.0, 0.0],
+        corridorDepth9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        bev: { bev3dVoxelActive: true, pitchDeg: 15.0, bestFwdClearM: 7.5 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:relevel_sky_camera_down" && r.action.ry >= 0.70) skyDownTicks++;
+      if (r.action.tag === "pos:relevel_nadir_camera_up") skyWrongUpTicks++;
+    }
+    assert.equal(skyWrongUpTicks, 0, `sky zenith pitchDeg=+15 MUST emit 0 relevel_nadir_camera_up ticks, got ${skyWrongUpTicks}`);
+    assert.ok(skyDownTicks >= 5, `sky zenith pitchDeg=+15 MUST emit pos:relevel_sky_camera_down (ry=+0.80), got ${skyDownTicks}`);
+
+    // Genuine nadir floor stare (`pitchDeg=-25.0°`) STILL pitches UP (`ry=-0.80`)!
+    const hNad = createHost({ matcher: () => 0.0 });
+    hNad.start("lock_and_approach_target", { timeoutSec: 8.0, enableDepthDipLock: false });
+    let nadUpTicks = 0;
+    for (let i = 0; i < 40; i++) {
+      const r = hNad.tick(makeObs({
+        dt: 0.08, s1: "on_foot", motion: 1.5, vehFrac: 0.01, roadFrac: 0.05,
+        upperHoodLCR: [0.30, 0.30, 0.30],
+        corridorDepth9: [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        bev: { bev3dVoxelActive: true, pitchDeg: -25.0, bestFwdClearM: 2.0 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:relevel_nadir_camera_up" && r.action.ry <= -0.70) nadUpTicks++;
+    }
+    assert.ok(nadUpTicks >= 5, `genuine nadir floor stare (pitchDeg=-25) MUST still pitch UP, got ${nadUpTicks}`);
+  }
+
+  // (e) P1 D2B Open Left Cyan GPS Turn (`nav=-1, gps=1, fwd=[6.25,8,8,8,8,8,6.25], flow=0.010, bevSpd=7.0`) ->
+  // cancels stale right commit (`openTurnCommitIdx=6, fwdCommitSteer=+0.95`) and steers LEFT (`lx < -0.25`) with `r2 >= 0.20`!
+  {
+    const hD2b = createHost();
+    const MPC = hD2b.sandbox.__FSM_LATTICE_MPC__;
+    const stD2b = MPC.createMpcState();
+    stD2b.openTurnCommitSec = 1.0;
+    stD2b.openTurnCommitIdx = 6; // stale RIGHT commit!
+    stD2b.fwdCommitSec = 1.5;
+    stD2b.fwdCommitSteer = 0.95;
+    stD2b.prevLx = 0.80;
+    let lastD2b = null;
+    for (let i = 0; i < 8; i++) {
+      lastD2b = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", targetSteer: -1.0, minimapNavSteer: -1.0, minimapGpsConf: 1.0,
+        egoSpeed: 0.146, flowMagMean: 0.010, minimapDiff: 10.5, roadFrac: 0.20,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8i", egoSpeed: 7.04,
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 8.0, bestArcSteer: -0.654,
+          fwdArcClearM: [6.25, 8.0, 8.0, 8.0, 8.0, 8.0, 6.25], leftClearM: 8.0, rightClearM: 8.0, bestRevClearM: 4.0,
+        },
+      }, stD2b, {});
+    }
+    assert.ok(lastD2b.lx < -0.25, `wide-open left cyan GPS MUST cancel stale right commit & steer LEFT, got lx=${lastD2b.lx}`);
+    assert.ok(lastD2b.r2 >= 0.20 && lastD2b.l2 === 0, `open left GPS turn @flow=0.010 MUST NOT stall in pos:mpc_coast, got tag=${lastD2b.tag} r2=${lastD2b.r2} l2=${lastD2b.l2}`);
+  }
+
+  // (f) P1 D4A Empty-Air Triangle Guard (> 3.2m without prompt & low vf/cov -> `target_too_far_empty_air_veto`, 0 triangle!)
+  // + `steal_wake_cam_wait` pins close-car bevTarget (`<= 2.2m`) when physically touching car (`vf=0.43, cov=0.69`)!
+  {
+    const hFar = createHost();
+    hFar.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 5.5, latM: 0.0, kind: "car", label: "Sellable Car" };
+    hFar.start("steal_car", { skipWake: false });
+    const rFar = hFar.tick(makeObs({
+      dt: 0.05, s1: "on_foot", vehFrac: 0.06, qteCls: 0,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.10, parkedCarTarget: { present: true, cx: 0.0, dist: 0.20, area: 0.04 } },
+    }));
+    assert.equal(rFar.done, true);
+    assert.equal(rFar.result && rFar.result.reason, "target_too_far_empty_air_veto");
+
+    const hWk = createHost();
+    hWk.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 3.86, latM: 0.1, kind: "car", label: "Sellable Car" };
+    hWk.start("steal_car", { skipWake: false, wakeTapSec: 0.10, wakeWaitSec: 0.20, holdTriSec: 0.15 });
+    let wakeWaitPinned = 0, wakeFarFlicker = 0;
+    for (let i = 0; i < 12; i++) {
+      const r = hWk.tick(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0.43, qteCls: 0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.69, parkedCarTarget: { present: true, cx: -0.82, dist: 0.59, area: 0.038 } },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "steal_wake_cam_wait" && r.action.bevTarget && r.action.bevTarget.kind === "car") {
+        const dBt = Math.hypot(r.action.bevTarget.fwdM, r.action.bevTarget.latM);
+        if (dBt <= 2.35) wakeWaitPinned++;
+        else wakeFarFlicker++;
+      }
+    }
+    assert.ok(wakeWaitPinned >= 2 && wakeFarFlicker === 0, `steal_wake_cam_wait touching car MUST keep bevTarget pinned <=2.35m, got pin=${wakeWaitPinned} far=${wakeFarFlicker}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

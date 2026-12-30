@@ -525,6 +525,41 @@
       if (isOwnB || isHeavyB) boardOwnOrHeavySec += dtB;
       else boardOwnOrHeavySec = Math.max(0, boardOwnOrHeavySec - dtB * 0.5);
       if ((boardOwnOrHeavySec + 1e-6) >= 0.35) {
+        // FSM v230p (#2648 #3): Blacklist vetoed own-Red-SUV / commercial vehicle for 15s & prune spatial memory
+        // so `lock_and_approach_target` NEVER ping-pongs back onto the exact same vetoed car!
+        const curTgtVeto = (
+          globalThis.__FSM_BEV_TARGET__ &&
+          typeof globalThis.__FSM_BEV_TARGET__ === "object" &&
+          globalThis.__FSM_BEV_TARGET__.active === true &&
+          globalThis.__FSM_BEV_TARGET__.kind === "car"
+        ) ? globalThis.__FSM_BEV_TARGET__ : null;
+        const blFwdV = (curTgtVeto && Number.isFinite(Number(curTgtVeto.fwdM))) ? Number(curTgtVeto.fwdM) : 2.2;
+        const blLatV = (curTgtVeto && Number.isFinite(Number(curTgtVeto.latM))) ? Number(curTgtVeto.latM) : 0.0;
+        if (!Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__)) globalThis.__FSM_BLACKLISTED_CARS__ = [];
+        const blArrV = globalThis.__FSM_BLACKLISTED_CARS__;
+        let updatedBlV = false;
+        for (let bi = 0; bi < blArrV.length; bi++) {
+          if (blArrV[bi] && Math.hypot(blArrV[bi].fwdM - blFwdV, blArrV[bi].latM - blLatV) <= 3.5) {
+            blArrV[bi].fwdM = blFwdV;
+            blArrV[bi].latM = blLatV;
+            blArrV[bi].ttlSec = 15.0;
+            updatedBlV = true;
+            break;
+          }
+        }
+        if (!updatedBlV) {
+          blArrV.push({ fwdM: blFwdV, latM: blLatV, ttlSec: 15.0 });
+          if (blArrV.length > 8) blArrV.shift();
+        }
+        if (Array.isArray(globalThis.__FSM_REMEMBERED_CARS__)) {
+          const remArrV = globalThis.__FSM_REMEMBERED_CARS__;
+          for (let ri = remArrV.length - 1; ri >= 0; ri--) {
+            if (remArrV[ri] && Math.hypot(remArrV[ri].fwdM - blFwdV, remArrV[ri].latM - blLatV) <= 4.5) {
+              remArrV.splice(ri, 1);
+            }
+          }
+        }
+        globalThis.__FSM_BEV_TARGET__ = null;
         return {
           ok: false,
           reason: isOwnB ? "own_red_suv_steal_veto" : "unsellable_commercial_steal_veto",
@@ -642,14 +677,57 @@
       boardOwnOrHeavySec = 0;
     }
 
-    // FSM v230o (#2630): Pin active `"car"` bevTarget beacon stably across `steal_hold_tri` / `lockpick_wait_ring` /
-    // `steal_hold_tri_retry` / `pos:steal_key_clone_tri` so `bevTarget` NEVER flickers to a background car mid-steal!
-    const pinnedStealBevTarget = (
+    // FSM v230o (#2630) + FSM v230p (#2649/#2651 D4A): Pin active `"car"` bevTarget beacon stably across
+    // `steal_wake_cam` / `steal_wake_cam_wait` / `steal_hold_tri` / `lockpick_wait_ring` / `steal_hold_tri_retry` /
+    // `pos:steal_key_clone_tri` so `bevTarget` NEVER flickers to a 12m background car mid-steal!
+    // Also clamp beacon <= 2.2m when physically touching the car (`vf >= 0.25 && cov >= 0.45`), and veto genuine
+    // empty-air `△` when target is > 3.2m away with no door prompt and `vf < 0.12 && cov < 0.25`!
+    let pinnedStealBevTarget = (
       globalThis.__FSM_BEV_TARGET__ &&
       typeof globalThis.__FSM_BEV_TARGET__ === "object" &&
       globalThis.__FSM_BEV_TARGET__.active === true &&
       globalThis.__FSM_BEV_TARGET__.kind === "car"
     ) ? Object.assign({}, globalThis.__FSM_BEV_TARGET__) : null;
+    if (ctx.obs && ctx.obs.s1 === "on_foot" && !globalShadow) {
+      const trPin = (ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic : null;
+      const vfPin = (ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac))) ? Number(ctx.obs.vehFrac) : -1.0;
+      const covPin = (trPin && Number.isFinite(Number(trPin.egoCarCoverage))) ? Number(trPin.egoCarCoverage) : 0.0;
+      const hasPromptPin = Boolean(
+        Number(ctx.obs.qteCls) === 1 ||
+        isKeyClonePromptNow(ctx.obs) ||
+        hasBreakWindowPromptOcr(ctx.obs) ||
+        hasHookLockPromptOcr(ctx.obs)
+      );
+      if (pinnedStealBevTarget) {
+        const pDist = Math.hypot(Number(pinnedStealBevTarget.fwdM) || 0, Number(pinnedStealBevTarget.latM) || 0);
+        if (vfPin >= 0.25 && covPin >= 0.45 && pDist > 2.5) {
+          const scPin = 2.2 / Math.max(2.5, pDist);
+          pinnedStealBevTarget.fwdM = Number(((Number(pinnedStealBevTarget.fwdM) || 2.0) * scPin).toFixed(2));
+          pinnedStealBevTarget.latM = Number(((Number(pinnedStealBevTarget.latM) || 0.0) * scPin).toFixed(2));
+        } else if (!c.assumeAtDoor && !hasPromptPin && vfPin >= 0 && vfPin < 0.12 && covPin < 0.25 && pDist > 3.2) {
+          return {
+            ok: false,
+            reason: "target_too_far_empty_air_veto",
+            airStealVetoed: true,
+            hotwired: false,
+            canceledLockpickUI: false,
+            brokeWindow: false,
+          };
+        }
+      } else if (!c.assumeAtDoor && !hasPromptPin && vfPin >= 0 && vfPin < 0.12 && covPin < 0.25 && trPin && trPin.parkedCarTarget && trPin.parkedCarTarget.present === true) {
+        const pkDistM = 2.0 + Math.max(0, Math.min(1, Number(trPin.parkedCarTarget.dist) || 0)) * 20.0;
+        if (pkDistM > 3.2) {
+          return {
+            ok: false,
+            reason: "target_too_far_empty_air_veto",
+            airStealVetoed: true,
+            hotwired: false,
+            canceledLockpickUI: false,
+            brokeWindow: false,
+          };
+        }
+      }
+    }
     function withPinnedStealTarget(actObj) {
       if (pinnedStealBevTarget && (!ctx.obs || ctx.obs.s1 !== "in_vehicle")) {
         globalThis.__FSM_BEV_TARGET__ = pinnedStealBevTarget;
@@ -1063,7 +1141,7 @@
     if (!o.skipWake && !promptAlreadyAwake && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
       let t = 0;
       while (t < o.wakeTapSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
-        yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" };
+        yield withPinnedStealTarget({ buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" });
         const dt = stepDt(ctx.obs);
         t += dt;
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
@@ -1078,7 +1156,7 @@
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         const mw = Number(ctx.obs.motion) || 0;
         if (mw > maxDoorApproachMotion) maxDoorApproachMotion = mw;
-        yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_wake_cam_wait" };
+        yield withPinnedStealTarget({ buttons: [], stage: "door_prompt_triangle", tag: "steal_wake_cam_wait" });
         const dt = stepDt(ctx.obs);
         t += dt;
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);

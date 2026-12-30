@@ -133,13 +133,102 @@
     if (Array.isArray(obs.v3LiveOCRSample)) parts.push(obs.v3LiveOCRSample.join(" "));
     else if (obs.v3LiveOCRSample) parts.push(String(obs.v3LiveOCRSample));
     if (obs.ocrText) parts.push(String(obs.ocrText));
+    if (obs.hudText) parts.push(String(obs.hudText));
     return parts.join(" ");
   }
 
-  function hasOnFootPromptOcr(obs) {
+  // FSM v230p (#2648/#2649 — Vic's 23:40 E316 c08 screenshot cure):
+  // GTA VI on-foot NPC interaction OCR (`平息 ✕ / 警告 □ / 遊客 L2`, incl. OCR-garbled `半总` paired w/ `警告`/`遊客`)
+  // is physically IMPOSSIBLE while seated inside any vehicle (even while strafing on foot with `mm=6..8`)!
+  function detectOnFootNpcInteractionOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (obs.s1 === "menu" || obs.s1 === "map") return false;
     const txt = readOcrCombined(obs);
     if (!txt) return false;
-    return (/勾門鎖|偷竊載具|偷車|打破車窗|破窗|按住.*進入|長按.*偷|複製鑰匙/).test(txt);
+    const compact = txt.replace(/\s+/g, "");
+    if (/儲存遊戲|載入遊戲|移除目的地|設定目的地/.test(compact)) return false;
+    return (/平息|警告|遊客|問候|挑釁|威脅|對峙|搶劫/).test(compact);
+  }
+
+  // FSM v230p (#2648): Detect standing foreground protagonist (`人 96`, `conf>=0.50, h>=0.35, |cx-0.5|<=0.25, y2>=0.72`
+  // or Swift `protagonistStandingVisible` / `gpuFeatures.protagonistStanding`)!
+  function detectStandingProtagonistDet(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (obs.protagonistStandingVisible === true) return true;
+    const gf = (obs.gpuFeatures && typeof obs.gpuFeatures === "object") ? obs.gpuFeatures : null;
+    if (gf && (readFinite(gf.protagonistStanding, 0.0) >= 0.5 || readFinite(gf.centerPersonFrac, 0.0) >= 0.22)) {
+      return true;
+    }
+    const detLists = [obs.detections, obs.yoloDetections, obs.objects, obs.personBoxes];
+    for (let li = 0; li < detLists.length; li++) {
+      const arr = detLists[li];
+      if (!Array.isArray(arr) || arr.length === 0) continue;
+      for (let i = 0; i < arr.length; i++) {
+        const d = arr[i];
+        if (!d || typeof d !== "object") continue;
+        const labelStr = String(d.label !== undefined ? d.label : (d.className !== undefined ? d.className : (d.name !== undefined ? d.name : ""))).toLowerCase();
+        const clsIdx = d.classIndex !== undefined ? Number(d.classIndex) : (typeof d.cls === "number" ? d.cls : NaN);
+        const clsStr = typeof d.cls === "string" ? d.cls.toLowerCase() : labelStr;
+        // PS5AIStudio CenterNet schema (`WorldModelV3Pipeline.swift:482,7166`): `classIndex === 0` is CAR, `classIndex === 1` is PERSON!
+        const isPerson = Boolean(
+          clsStr === "person" || clsStr === "人" || clsStr === "pedestrian" ||
+          (clsStr === "" && clsIdx === 1) ||
+          li === 3
+        );
+        if (!isPerson) continue;
+        const confVal = d.conf !== undefined ? Number(d.conf) : (d.score !== undefined ? Number(d.score) : (d.confidence !== undefined ? Number(d.confidence) : 1.0));
+        if (Number.isFinite(confVal) && confVal < 0.50) continue;
+        let cx = NaN, h = NaN, y2 = NaN;
+        if (Array.isArray(d.box) && d.box.length >= 4) {
+          cx = Number(d.box[0]);
+          const cy = Number(d.box[1]);
+          h = Number(d.box[3]);
+          y2 = cy + h * 0.5;
+        } else if (d.x1 !== undefined && d.y1 !== undefined && d.x2 !== undefined && d.y2 !== undefined) {
+          cx = 0.5 * (Number(d.x1) + Number(d.x2));
+          h = Number(d.y2) - Number(d.y1);
+          y2 = Number(d.y2);
+        } else if (d.cx !== undefined && d.cy !== undefined && d.h !== undefined) {
+          cx = Number(d.cx);
+          h = Number(d.h);
+          y2 = Number(d.cy) + h * 0.5;
+        } else if (d.x !== undefined && d.y !== undefined && d.h !== undefined) {
+          const w = Number(d.w || 0);
+          cx = Number(d.x) + w * 0.5;
+          h = Number(d.h);
+          y2 = Number(d.y) + h;
+        }
+        if (Number.isFinite(cx) && Number.isFinite(h) && Number.isFinite(y2)) {
+          if (h >= 0.35 && Math.abs(cx - 0.5) <= 0.25 && y2 >= 0.72) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isOnFootFalseInVehicleVeto(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (obs.s1 === "menu" || obs.s1 === "map") return false;
+    const gpsConfV = readFinite(obs.minimapGpsConf, 0.0);
+    const hasRealGpsV = Boolean(gpsConfV >= 0.35 || (obs.minimapGpsConf === undefined && obs.gpsDetected === true));
+    if (hasRealGpsV) return false;
+    // Unconditional on-foot NPC interaction OCR veto (catches real E316 c08 `mm=5.96..7.80` while L2-strafing!)
+    if (detectOnFootNpcInteractionOcr(obs)) return true;
+    const hasFlowV = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+    const flowV = hasFlowV ? Number(obs.flowMagMean) : 0.0;
+    const hasMmV = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+    const mmV = hasMmV ? Number(obs.minimapDiff) : 0.0;
+    if (detectStandingProtagonistDet(obs)) {
+      if ((!hasFlowV || flowV < 0.015) && (!hasMmV || mmV < 1.0)) return true;
+    }
+    return false;
+  }
+
+  function hasOnFootPromptOcr(obs) {
+    if (detectOnFootNpcInteractionOcr(obs)) return true;
+    const txt = readOcrCombined(obs);
+    if (!txt) return false;
+    return (/勾門鎖|勾車鎖|偷竊載具|偷車|打破車窗|破窗|按住.*進入|長按.*偷|複製鑰匙/).test(txt);
   }
 
   function isRealWaterForDriving(obs, bev) {
@@ -386,8 +475,17 @@
     let closeRoofCreepCooldownSec = 0.0;
     let closeRoofCreepSteer = 0.0;
     let closeRoofCreepAttempts = 0;
+    let onFootNpcVetoTicks = 0;
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
+    // FSM v230p (#2648 #2 + #2658 Red-Team P1 #2): Immediately clear any stale on-foot `"car"` beacon upon entering
+    // driving AND remember `needEmitClearCarTarget` so tick 0 emits explicit `bevTarget: null` if `drvBeacon === null`!
+    let needEmitClearCarTarget = Boolean(globalThis.__FSM_CLEAR_CAR_TARGET_PENDING__ === true);
+    globalThis.__FSM_CLEAR_CAR_TARGET_PENDING__ = false;
+    if (globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.kind === "car") {
+      globalThis.__FSM_BEV_TARGET__ = null;
+      needEmitClearCarTarget = true;
+    }
 
     function getSummaryFenceDetourState() {
       let fd = globalThis.__FSM_FENCE_DETOUR_STATE__;
@@ -458,6 +556,9 @@
     function clearAllVehicleAndDeadEngineLatches() {
       causalVehicleLatched = false;
       vehicleConfirmedDriven = false;
+      if (globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.kind !== "car") {
+        globalThis.__FSM_BEV_TARGET__ = null;
+      }
       hasMovedSinceEntry = false;
       movedSinceEntrySec = 0.0;
       deadEngineStallSec = 0.0;
@@ -716,6 +817,30 @@
       // DUTY 3: Seated Entry Debounce (0.35s), Shade Lock & Ambient-RPM Exit
       // =====================================================================
       const ovCellsNow = bev ? readFinite(bev.overheadCells, 0) : 0;
+      // FSM v230p (#2648 #1 — Vic's 23:40 E316 c08 screenshot cure: 24x false `on_foot -> 5. 開車赴噴漆店` L2 aim loops!):
+      // When GTA VI on-foot NPC interaction OCR (`平息`/`警告`/`遊客`/...) or a standing foreground protagonist
+      // (`人 96`) appears without real GPS, IMMEDIATELY zero `l2 = 0, r2 = 0` and return `false_in_vehicle_on_foot`
+      // in `<= 3 ticks (0.05s)` instead of holding `L2 = 32%` for 119 ticks!
+      if (isOnFootFalseInVehicleVeto(obs)) {
+        onFootNpcVetoTicks++;
+        globalThis.__FSM_BEV_TARGET__ = null;
+        if (onFootNpcVetoTicks >= 2) {
+          clearAllVehicleAndDeadEngineLatches();
+          resetMotionStates();
+          return buildReturn("false_in_vehicle_on_foot", { s1: "on_foot", onFootNpcVetoed: true });
+        }
+        yield {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [],
+          stage: "on_foot",
+          tag: "pos:v230_onfoot_npc_veto",
+          bevTarget: null,
+        };
+        elapsed += stepDt(ctx.obs);
+        continue;
+      } else {
+        onFootNpcVetoTicks = 0;
+      }
+
       const egoClsPre = (C && typeof C.inspectEgoVehicleClass === "function") ? C.inspectEgoVehicleClass(obs) : null;
       const ownRedRiskPre = Boolean(
         (obs.egoVehicle && obs.egoVehicle.egoOwnRedSuvRisk === true) ||
@@ -2294,13 +2419,21 @@
       prevFwdR2 = act.r2;
       prevRevL2 = isMpcRevOrPeek ? act.l2 : 0.0;
 
-      // FSM v230i (#2521 + #2524) + FSM v230l (#2580):
-      // 1) Publish active Pay 'n' Spray / road-horizon `bevTarget` beacon & compact `bevPath` curve for 3D BEV!
+      // FSM v230i (#2521 + #2524) + FSM v230l (#2580) + FSM v230p (#2648 #2):
+      // 1) Publish active Pay 'n' Spray / road-horizon `bevTarget` beacon & compact `bevPath` curve for 3D BEV,
+      //    and ALWAYS clear any stale on-foot `"car"` beacon so cockpit NEVER shows `Target Car` while driving!
       const pubDrv = globalThis.__FSM_BEV_TARGET_PUB__ || globalThis.__FSM_BEV_TOPO__;
       const drvBeacon = (pubDrv && typeof pubDrv.estimatePayNSprayTargetBeacon === "function")
         ? pubDrv.estimatePayNSprayTargetBeacon(obs, navSteerForBeacon, null)
         : null;
-      if (drvBeacon) act.bevTarget = drvBeacon;
+      if (drvBeacon) {
+        act.bevTarget = drvBeacon;
+        needEmitClearCarTarget = false;
+      } else if (needEmitClearCarTarget || (globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.kind === "car")) {
+        globalThis.__FSM_BEV_TARGET__ = null;
+        act.bevTarget = null;
+        needEmitClearCarTarget = false;
+      }
       if (pubDrv && typeof pubDrv.sampleBicycleArcPath === "function") {
         const mpcWasRev = Boolean(act.bevPath && act.bevPath.length >= 2 && Number(act.bevPath[act.bevPath.length - 1][0]) < -0.1);
         const needResamplePath = Boolean(
@@ -2442,5 +2575,8 @@
     isLegacyExplicitlyForced: isLegacyExplicitlyForced,
     isLiveBevV230: isLiveBevV230,
     runV230DrivingSupervisor: runV230DrivingSupervisor,
+    detectOnFootNpcInteractionOcr: detectOnFootNpcInteractionOcr,
+    detectStandingProtagonistDet: detectStandingProtagonistDet,
+    isOnFootFalseInVehicleVeto: isOnFootFalseInVehicleVeto,
   };
 })();

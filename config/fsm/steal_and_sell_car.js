@@ -74,11 +74,44 @@
     return false;
   }
 
+  // FSM v230p (#2648 #1 — Vic's 23:40 E316 screenshot cure):
+  // Hard-veto false `in_vehicle` when GTA VI on-foot NPC OCR (`平息`/`警告`/`遊客`/...) or standing foreground
+  // protagonist (`人 96`, `h>=0.35, |cx-0.5|<=0.25, y2>=0.72`) is present without real driving GPS!
+  function isOnFootFalseInVehicleVetoMission(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const V230_m = globalThis.__FSM_V230_DRIVING_SUPERVISOR__;
+    if (V230_m && typeof V230_m.isOnFootFalseInVehicleVeto === "function") {
+      return Boolean(V230_m.isOnFootFalseInVehicleVeto(obs));
+    }
+    if (obs.s1 === "menu" || obs.s1 === "map") return false;
+    if (hasRealGps(obs, 0.35)) return false;
+    const hasFlowM = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+    const flowM = hasFlowM ? Number(obs.flowMagMean) : 0.0;
+    const hasMmM = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+    const mmM = hasMmM ? Number(obs.minimapDiff) : 0.0;
+    const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    for (let i = 0; i < flds.length; i++) {
+      const v = flds[i];
+      if (!v) continue;
+      const compact = (Array.isArray(v) ? v.join(" ") : String(v)).replace(/\s+/g, "");
+      if (/儲存遊戲|載入遊戲|移除目的地|設定目的地/.test(compact)) continue;
+      if (/平息|警告|遊客|問候|挑釁|威脅|對峙|搶劫/.test(compact)) {
+        return true;
+      }
+    }
+    if (obs.protagonistStandingVisible === true && (!hasFlowM || flowM < 0.015) && (!hasMmM || mmM < 1.0)) {
+      return true;
+    }
+    return false;
+  }
+
   function isAlreadyInVehicle(obs) {
     if (!obs) return false;
     // v193 (E224 c10..c14 dark-water `s1="in_vehicle"` spoof while `潛水 R1` is on screen!):
     // Explicit swim HUD OCR (`潛水`/`上浮`/`浮上`/`游泳`) WITHOUT active driving GPS hard-vetoes `in_vehicle`!
     if (hasSwimOcrInMission(obs) && !hasRealGps(obs, 0.35)) return false;
+    // FSM v230p (#2648 #1): Explicit on-foot NPC OCR or standing protagonist without GPS hard-vetoes `in_vehicle`!
+    if (isOnFootFalseInVehicleVetoMission(obs) && !hasRealGps(obs, 0.35)) return false;
     return Boolean(obs.s1 === "in_vehicle" || isFalseMenuLiveDriveMission(obs));
   }
 
@@ -3172,6 +3205,9 @@
     // Require `>= 0.35s` continuous `s1 === "in_vehicle"` (and reject red-SUV flickers during walkaway cooldown)
     // before jumping into Stage 3 `opt_a_toggle_shield`!
     let postWalkawayInVehCooldownSec = 0;
+    // FSM v230p (#2648 #1): Track when the previous cycle ran on foot without returning `car_stolen`,
+    // so a 1-tick false `s1 === "in_vehicle"` glitch at top-of-cycle NEVER jumps straight into Stage 3 driving!
+    let lastCycleWasOnFoot = false;
 
     function isOnFootCombatAttack(obs) {
       if (!obs) return false;
@@ -3840,7 +3876,30 @@
           );
         };
         const walkawayGuardTop = Boolean(postWalkawayInVehCooldownSec > 0 && !causalVehicleLatched);
-        if (isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop && !walkawayGuardTop) {
+        // FSM v230p (#2648 #1): When the previous cycle was on foot (did NOT return `car_stolen` from `steal_car`),
+        // require >= 0.45s consecutive un-vetoed `isAlreadyInVehicle(ctx.obs)` before jumping straight to Stage 3 driving!
+        let topDebounceFailedToOnFoot = false;
+        if (lastCycleWasOnFoot && !causalVehicleLatched && !globalShadow && isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop && !walkawayGuardTop) {
+          let debSec = 0.0;
+          while (debSec + 1e-6 < 0.45) {
+            if (!isAlreadyInVehicle(ctx.obs) || isUncorroboratedIndoorInVehFlicker(ctx.obs)) {
+              topDebounceFailedToOnFoot = true;
+              break;
+            }
+            cycleYielded = true;
+            yield {
+              lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [],
+              stage: "on_foot",
+              tag: "pos:onfoot_inveh_debounce",
+            };
+            debSec += stepDt(ctx.obs);
+          }
+          if (!topDebounceFailedToOnFoot && (!isAlreadyInVehicle(ctx.obs) || isUncorroboratedIndoorInVehFlicker(ctx.obs))) {
+            topDebounceFailedToOnFoot = true;
+          }
+        }
+        if (isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop && !walkawayGuardTop && !topDebounceFailedToOnFoot) {
+          lastCycleWasOnFoot = false;
           summary.alreadyInVehicle = true;
           consecutiveApproachTimeouts = 0;
           consecutiveStealFails = 0;
@@ -3892,8 +3951,11 @@
           ctx.obs.s1 === "indoors" ||
           indoorVehFlickerTop ||
           walkawayGuardTop ||
+          topDebounceFailedToOnFoot ||
+          isOnFootFalseInVehicleVetoMission(ctx.obs) ||
           isDryLandFakeWaterOnFoot(ctx.obs)
         ) {
+          lastCycleWasOnFoot = true;
           const useAssumeAtDoor = o.assumeAtDoor && driveCycle === 0 && summary.cycles === 1;
           let sawOnFootThisSearch =
             ctx.obs.s1 === "on_foot" ||
@@ -5941,9 +6003,11 @@
                   else if (ctx.obs && ctx.obs.s1 === "in_vehicle") vtInVehStreakSec += vtdt;
                 }
                 postWalkawayInVehCooldownSec = stealRes.ownRedSuvVetoed ? 8.0 : 4.5;
+                lastCycleWasOnFoot = true;
                 onFootInVehStreakSec = 0;
                 causalVehicleLatched = false;
                 clearDeadEngineAndEverMovedMissionGlobals();
+                globalThis.__FSM_BEV_TARGET__ = null;
                 globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = stealRes.ownRedSuvVetoed ? 3.5 : 2.0;
                 globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
                 summary.lastCarSpotReason = null;
@@ -5951,6 +6015,7 @@
                 continue;
               }
               if ((stealRes && stealRes.ok) || ctx.obs.s1 === "menu") {
+                lastCycleWasOnFoot = false;
                 summary.stolen = true;
                 stoleThisCycle = true;
                 stoleAfterOnFootSec = onFootNoVehicleSec;
@@ -7678,8 +7743,12 @@
             }
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
+            lastCycleWasOnFoot = true;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            if (driveRes.reason === "false_in_vehicle_on_foot" || driveRes.reason === "false_in_vehicle_on_foot_ambient_rpm") {
+              postWalkawayInVehCooldownSec = Math.max(postWalkawayInVehCooldownSec, 2.5);
+            }
             clearStolenSedanConfirmation();
             if (
               driveRes.reason === "state_changed:in_combat" ||

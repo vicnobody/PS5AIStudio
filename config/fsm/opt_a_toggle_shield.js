@@ -36,6 +36,12 @@
 
   function* opt_a_toggle_shield(ctx, cfg) {
     const c = cfg && typeof cfg === "object" ? cfg : {};
+    // FSM v230p (#2648 #2 + #2658 Red-Team P1 #2): Clear any stale on-foot `"car"` beacon immediately
+    // upon entering driving AND arm pending explicit `bevTarget: null` emission for V3MinimalFSMHost 0ms TTL clear!
+    if (globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.kind === "car") {
+      globalThis.__FSM_BEV_TARGET__ = null;
+      globalThis.__FSM_CLEAR_CAR_TARGET_PENDING__ = true;
+    }
     const sup = getSupervisor();
     const obs0 = (ctx && ctx.obs && typeof ctx.obs === "object") ? ctx.obs : {};
     const legacyForced = Boolean(sup && typeof sup.isLegacyExplicitlyForced === "function" && sup.isLegacyExplicitlyForced(c));

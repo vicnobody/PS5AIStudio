@@ -280,16 +280,37 @@
       if (vetoed) sawGlassReflectionVeto = true;
       return vetoed;
     };
-    // FSM v230g (#2449): Check egoVehicle Red SUV risk in parseStage53ParkedCar too so on-foot close-up
-    // next to Jason's own Red SUV NEVER docks via `semantic_veh_frac` / `qte_door_prompt`!
+    // FSM v230g (#2449) + FSM v230p (#2648 #3 — exact 1:1 parity with `steal_car.js` `own_red_suv_steal_veto`!):
+    // Align threshold to `egoRedFrac >= 0.18 && cov >= 0.20` (was `0.22`!) AND check close `cars[]` own-Red-SUV
+    // when no competing non-red sedan exists, so `lock_and_approach_target` NEVER docks on a car `steal_car` vetoes in 0 ticks!
+    let egoOwnRedBlockedNow = false;
     if (tr && tr.egoVehicle && typeof tr.egoVehicle === "object") {
       const evOwnLk = tr.egoVehicle;
       const covLk = Number(tr.egoCarCoverage) || 0;
       if (
-        (evOwnLk.egoOwnRedSuvRisk === true || (Number(evOwnLk.egoRedFrac) || 0) >= 0.22) &&
+        (evOwnLk.egoOwnRedSuvRisk === true || (Number(evOwnLk.egoRedFrac) || 0) >= 0.18) &&
         covLk >= 0.20
       ) {
         rejectedNonSedanOrOwn = true;
+        egoOwnRedBlockedNow = true;
+      }
+    }
+    if (!egoOwnRedBlockedNow && tr && Array.isArray(tr.cars) && tr.cars.length > 0) {
+      let hasNonRedSedanLk = false;
+      let hasCloseOwnRedLk = false;
+      for (let ciR = 0; ciR < tr.cars.length; ciR++) {
+        const cr = tr.cars[ciR];
+        if (!cr) continue;
+        if (cr.isSedanCandidate === true && cr.isOwnRedSuvRisk !== true && cr.isOversizedCommercial !== true && (Number(cr.area) || 0) >= 0.03) {
+          hasNonRedSedanLk = true;
+        }
+        if (cr.isOwnRedSuvRisk === true && (Number(cr.area) || 0) >= 0.06 && (Number.isFinite(Number(cr.dist)) ? Number(cr.dist) : 1.0) <= 0.40) {
+          hasCloseOwnRedLk = true;
+        }
+      }
+      if (hasCloseOwnRedLk && !hasNonRedSedanLk) {
+        rejectedNonSedanOrOwn = true;
+        egoOwnRedBlockedNow = true;
       }
     }
     const allCandidates = [];
@@ -298,7 +319,7 @@
       // Pit Stop 90 (#865/#868 Direct User Iron Laws #1 & #2):
       // ONLY steal regular sellable SEDANS! Hard-skip oversized commercial trucks/buses, yellow heavy equipment,
       // and the user's own registered Red SUV!
-      if (isDisallowedSedanTarget(pt)) {
+      if (isDisallowedSedanTarget(pt) || egoOwnRedBlockedNow) {
         rejectedNonSedanOrOwn = true;
       } else if (!isTinyGlassReflection(pt.area, pt.cx)) {
         const rawCx = Number.isFinite(Number(pt.cx)) ? clamp(Number(pt.cx), -1.0, 1.0) : 0.0;
@@ -958,6 +979,8 @@
     let wallHugEscapeSec = 0.0;
     let nadirFloorStareSec = 0.0;
     let nadirCameraCooldownSec = 0.0;
+    let nadirUpFailedSkyCount = 0;
+    let skyZenithStareSec = 0.0;
     let marinaPierSec = 0.0;
     let sirenFlashPierSuppressSec = 0.0;
     let prevPierZeroConf = false;
@@ -1676,6 +1699,23 @@
         return null;
       }
       const sameSpotCooldownNow = Number.isFinite(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) && globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ > 0;
+      // FSM v230p (#2648 #3 — exact 1:1 parity with `steal_car.js` `own_red_suv_steal_veto`!):
+      // Never return `target_docked` when `egoVehicle` / `cars[]` / `inspectEgoVehicleClass` triggers
+      // `own_red_suv_steal_veto` (`egoOwnRedSuvRisk || (egoRedFrac >= 0.18 && cov >= 0.20)`), eliminating
+      // 0-tick `lock_and_approach_target -> steal_car (own_red_suv_steal_veto)` ping-pong!
+      const evDockOwn = (obs && obs.traffic && obs.traffic.egoVehicle && typeof obs.traffic.egoVehicle === "object")
+        ? obs.traffic.egoVehicle : null;
+      const C_dockOwn = globalThis.__FSM_DRIVING_CORE__;
+      const clsDockOwn = (C_dockOwn && typeof C_dockOwn.inspectEgoVehicleClass === "function") ? C_dockOwn.inspectEgoVehicleClass(obs) : null;
+      const ownRedDockVetoNow = Boolean(
+        (clsDockOwn && clsDockOwn.ownRedSuv) ||
+        (evDockOwn && (evDockOwn.egoOwnRedSuvRisk === true || ((Number(evDockOwn.egoRedFrac) || 0) >= 0.18 && egoCovDock >= 0.20))) ||
+        (obs && obs.traffic && obs.traffic.parkedCarTarget && obs.traffic.parkedCarTarget.present === true && obs.traffic.parkedCarTarget.isOwnRedSuvRisk === true)
+      );
+      if (ownRedDockVetoNow) {
+        closeContactStreakSec = 0.0;
+        return null;
+      }
       if (Number(obs && obs.qteCls) === 1 && !emptyAirNoCarNow) {
         if (!sameSpotCooldownNow || parkedTargetPresent || vehFrac >= 0.14) {
           return "qte_door_prompt";
@@ -3638,16 +3678,15 @@
         continue;
       }
 
-      // Pit Stop 94 (#883 E94 c07..c09 / e94_end_frame.png Top-Down Nadir Floor-Stare Camera Recovery!):
-      // While `s1 === "on_foot"` (not in water/menu/dock), whenever ALL 9 forward depth sectors read uniformly
-      // close/ground (`Math.max(...D) < 0.42`, excluding nose-pinned 3m wall `uC < 0.25 && motion < 0.35`)
-      // OR live overhead top-down floor stare (`vehFrac < 0.01 && maxRoad9 < 0.15` with Jason's head spike
-      // `uL >= 0.58 && uR >= 0.58 && uC <= 0.28` or flat floor depth spread `maxD9 - minD9 < 0.18`) persists
-      // for `>= 1.5s`, immediately pitch camera UP (`ry = -0.80` for `1.2s`, K6-clean `stage: "qte_lockpick"`,
-      // `pos:relevel_nadir_camera_up`, with `4.0s` cooldown) to restore street horizon on Frame #1!
+      // Pit Stop 94 (#883) + FSM v230p (#2649/#2651 E316 P0 Sky-Zenith Camera Lock Cure — 198s saved!):
+      // `DepthAnythingV2` returns `cd4=0.00, uHood=[0,0,0]` on pure blue sky, which previously fooled
+      // `pos:relevel_nadir_camera_up` into pitching UP (`ry=-0.80`) even at `bev.pitchDeg >= +5.0°`, pinning the
+      // camera straight into the sky zenith! Check `bev.pitchDeg >= +5.0°` (OR a prior UP burst failing to restore
+      // depth when `cd4<=0.15 && max(uHood)<=0.15`) -> pitch DOWN (`ry=+0.80`, `pos:relevel_sky_camera_down`)!
       if (nadirCameraCooldownSec > 0.0) {
         nadirCameraCooldownSec = Math.max(0.0, nadirCameraCooldownSec - dtProbe);
         nadirFloorStareSec = 0.0;
+        skyZenithStareSec = 0.0;
       } else if (
         isOnFootOrFakeTealWallObs(obs) &&
         phase !== "dock_at_door" &&
@@ -3663,57 +3702,119 @@
             if (dv < minD9Nadir) minD9Nadir = dv;
           }
         }
-        const motNadir = (obs.motion !== undefined && obs.motion !== null && Number.isFinite(Number(obs.motion)))
-          ? Number(obs.motion) : 1.0;
-        const nosePinnedSolidWall = Boolean(corridor.hood[1] < 0.25 && motNadir < 0.35);
-        const nadirCloseFloor = Boolean(maxD9Nadir < 0.42 && !nosePinnedSolidWall);
-        const vehNadir = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac)))
-          ? Number(obs.vehFrac) : 1.0;
-        let maxR9Nadir = 1.0;
-        if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9) {
-          maxR9Nadir = 0.0;
-          for (let ri = 0; ri < 9; ri++) {
-            const rv = Number(obs.corridorRoad9[ri]) || 0.0;
-            if (rv > maxR9Nadir) maxR9Nadir = rv;
-          }
-        }
-        const overheadHeadNadir = Boolean(
-          !track.locked &&
-          vehNadir < 0.01 &&
-          maxR9Nadir < 0.15 &&
-          corridor.hood[0] >= 0.58 &&
-          corridor.hood[2] >= 0.58 &&
-          corridor.hood[1] <= 0.28
+        const maxHoodNadir = Math.max(
+          Number(corridor.hood[0]) || 0.0,
+          Number(corridor.hood[1]) || 0.0,
+          Number(corridor.hood[2]) || 0.0
         );
-        if (nadirCloseFloor || overheadHeadNadir) {
-          nadirFloorStareSec += dtProbe;
-          if ((nadirFloorStareSec + 1e-6) >= 1.5) {
-            nadirFloorStareSec = 0.0;
-            nadirCameraCooldownSec = 4.0;
-            let nrt = 0.0;
-            while (nrt < 1.2 - 1e-6 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
+        if (maxD9Nadir >= 0.42 && maxHoodNadir >= 0.42) {
+          nadirUpFailedSkyCount = 0;
+        }
+        const bevPitchObjN = readObsBevLock(obs);
+        const bevPitchDegN = (bevPitchObjN && bevPitchObjN.pitchDeg !== undefined && bevPitchObjN.pitchDeg !== null && Number.isFinite(Number(bevPitchObjN.pitchDeg)))
+          ? Number(bevPitchObjN.pitchDeg)
+          : NaN;
+        const skyPitchUpNow = Boolean(
+          (Number.isFinite(bevPitchDegN) && bevPitchDegN >= 5.0 && (maxD9Nadir < 0.42 || bevPitchDegN >= 10.0)) ||
+          (nadirUpFailedSkyCount >= 1 && corridor.rawD4 <= 0.15 && maxHoodNadir <= 0.15)
+        );
+        if (skyPitchUpNow) {
+          nadirFloorStareSec = 0.0;
+          skyZenithStareSec += dtProbe;
+          const needSkySec = (Number.isFinite(bevPitchDegN) && bevPitchDegN >= 5.0 && maxD9Nadir < 0.42) ? 0.55 : 0.90;
+          if ((skyZenithStareSec + 1e-6) >= needSkySec) {
+            skyZenithStareSec = 0.0;
+            nadirCameraCooldownSec = 2.5;
+            nadirUpFailedSkyCount = 0;
+            let srt = 0.0;
+            while (srt < 1.2 - 1e-6 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
               yield {
                 lx: 0,
                 ly: 0,
                 rx: 0,
-                ry: -0.80,
+                ry: 0.80,
                 r2: 0,
                 l2: 0,
                 buttons: [],
                 stage: "qte_lockpick",
-                tag: "pos:relevel_nadir_camera_up",
+                tag: "pos:relevel_sky_camera_down",
               };
-              const ndt = stepDt(ctx.obs);
-              nrt += ndt;
-              totalElapsed += ndt;
+              const sdt = stepDt(ctx.obs);
+              srt += sdt;
+              totalElapsed += sdt;
+              const cSkyAfter = readCorridor9(ctx.obs);
+              const bSkyAfter = readObsBevLock(ctx.obs);
+              const pSkyAfter = (bSkyAfter && bSkyAfter.pitchDeg !== undefined && Number.isFinite(Number(bSkyAfter.pitchDeg))) ? Number(bSkyAfter.pitchDeg) : NaN;
+              const maxHSky = Math.max(cSkyAfter.hood[0], cSkyAfter.hood[1], cSkyAfter.hood[2]);
+              if (srt >= 0.35 - 1e-6 && cSkyAfter.rawD4 >= 0.45 && maxHSky >= 0.45 && (!Number.isFinite(pSkyAfter) || pSkyAfter < 3.0)) {
+                break;
+              }
             }
             continue;
           }
         } else {
-          nadirFloorStareSec = 0.0;
+          skyZenithStareSec = 0.0;
+          const motNadir = (obs.motion !== undefined && obs.motion !== null && Number.isFinite(Number(obs.motion)))
+            ? Number(obs.motion) : 1.0;
+          const nosePinnedSolidWall = Boolean(corridor.hood[1] < 0.25 && motNadir < 0.35);
+          const nadirCloseFloor = Boolean(maxD9Nadir < 0.42 && !nosePinnedSolidWall);
+          const vehNadir = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac)))
+            ? Number(obs.vehFrac) : 1.0;
+          let maxR9Nadir = 1.0;
+          if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9) {
+            maxR9Nadir = 0.0;
+            for (let ri = 0; ri < 9; ri++) {
+              const rv = Number(obs.corridorRoad9[ri]) || 0.0;
+              if (rv > maxR9Nadir) maxR9Nadir = rv;
+            }
+          }
+          const overheadHeadNadir = Boolean(
+            !track.locked &&
+            vehNadir < 0.01 &&
+            maxR9Nadir < 0.15 &&
+            corridor.hood[0] >= 0.58 &&
+            corridor.hood[2] >= 0.58 &&
+            corridor.hood[1] <= 0.28
+          );
+          if (nadirCloseFloor || overheadHeadNadir) {
+            nadirFloorStareSec += dtProbe;
+            if ((nadirFloorStareSec + 1e-6) >= 1.5) {
+              nadirFloorStareSec = 0.0;
+              nadirCameraCooldownSec = 4.0;
+              let nrt = 0.0;
+              while (nrt < 1.2 - 1e-6 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
+                yield {
+                  lx: 0,
+                  ly: 0,
+                  rx: 0,
+                  ry: -0.80,
+                  r2: 0,
+                  l2: 0,
+                  buttons: [],
+                  stage: "qte_lockpick",
+                  tag: "pos:relevel_nadir_camera_up",
+                };
+                const ndt = stepDt(ctx.obs);
+                nrt += ndt;
+                totalElapsed += ndt;
+              }
+              const cAfterUp = readCorridor9(ctx.obs);
+              const maxHAfterUp = Math.max(cAfterUp.hood[0], cAfterUp.hood[1], cAfterUp.hood[2]);
+              if (cAfterUp.rawD4 <= 0.15 && maxHAfterUp <= 0.15) {
+                nadirUpFailedSkyCount++;
+                nadirCameraCooldownSec = 1.0;
+              } else {
+                nadirUpFailedSkyCount = 0;
+              }
+              continue;
+            }
+          } else {
+            nadirFloorStareSec = 0.0;
+          }
         }
       } else {
         nadirFloorStareSec = 0.0;
+        skyZenithStareSec = 0.0;
       }
 
       // Pit Stop 76 (#811 Epoch 76 c01 54s beige-building wall-hug escape):
