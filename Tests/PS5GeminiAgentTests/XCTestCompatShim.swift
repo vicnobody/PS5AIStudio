@@ -395,6 +395,18 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev38c_pauseMenuRedSuvMaskAndOnFootToInVehicleHysteresis() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testV38cPauseMenuRedSuvMaskAndOnFootToInVehicleHysteresis() }
     }
+    @Test func bev38d_drivenFlatPhysicalMotionStampsTrackCarvesGhostsAndRefusesStall() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV38dDrivenFlatPhysicalMotionStampsTrackCarvesGhostsAndRefusesStall() }
+    }
+    @Test func bev38d_physicalContactBumperStampSnagImpactPersistenceAndDeadEngineGuard() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV38dPhysicalContactBumperStampSnagImpactPersistenceAndDeadEngineGuard() }
+    }
+    @Test func bev38d_softGreeneryDownWeightEliminatesBushWallsWhilePreservingWallsAndTrunks() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV38dSoftGreeneryDownWeightEliminatesBushWallsWhilePreservingWallsAndTrunks() }
+    }
+    @Test func bev38d_pickupBedSelfOcclusionAndLowCurbFrontStaticMaxHygiene() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV38dPickupBedSelfOcclusionAndLowCurbFrontStaticMaxHygiene() }
+    }
     @Test func bev38a_exact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() throws {
         try runSkipping { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }
     }
@@ -494,6 +506,10 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV38cClearRoadStaticGhostCarvingPreservesPolesParkedCarsAnd360Memory", { try V3MetalBEVOccupancyTests().testV38cClearRoadStaticGhostCarvingPreservesPolesParkedCarsAnd360Memory() }),
         ("V3MetalBEVOccupancyTests.testV38cPayNSprayUturnSignHysteresisAndDestBearingFallback", { try V3MetalBEVOccupancyTests().testV38cPayNSprayUturnSignHysteresisAndDestBearingFallback() }),
         ("V3MetalBEVOccupancyTests.testV38cPauseMenuRedSuvMaskAndOnFootToInVehicleHysteresis", { try V3MetalBEVOccupancyTests().testV38cPauseMenuRedSuvMaskAndOnFootToInVehicleHysteresis() }),
+        ("V3MetalBEVOccupancyTests.testV38dDrivenFlatPhysicalMotionStampsTrackCarvesGhostsAndRefusesStall", { try V3MetalBEVOccupancyTests().testV38dDrivenFlatPhysicalMotionStampsTrackCarvesGhostsAndRefusesStall() }),
+        ("V3MetalBEVOccupancyTests.testV38dPhysicalContactBumperStampSnagImpactPersistenceAndDeadEngineGuard", { try V3MetalBEVOccupancyTests().testV38dPhysicalContactBumperStampSnagImpactPersistenceAndDeadEngineGuard() }),
+        ("V3MetalBEVOccupancyTests.testV38dSoftGreeneryDownWeightEliminatesBushWallsWhilePreservingWallsAndTrunks", { try V3MetalBEVOccupancyTests().testV38dSoftGreeneryDownWeightEliminatesBushWallsWhilePreservingWallsAndTrunks() }),
+        ("V3MetalBEVOccupancyTests.testV38dPickupBedSelfOcclusionAndLowCurbFrontStaticMaxHygiene", { try V3MetalBEVOccupancyTests().testV38dPickupBedSelfOcclusionAndLowCurbFrontStaticMaxHygiene() }),
         ("FlashOccM4SidecarTests.testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle", { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }),
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),
@@ -567,6 +583,10 @@ public func ps5_run_offline_lint_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV38cClearRoadStaticGhostCarvingPreservesPolesParkedCarsAnd360Memory", { try V3MetalBEVOccupancyTests().testV38cClearRoadStaticGhostCarvingPreservesPolesParkedCarsAnd360Memory() }),
         ("V3MetalBEVOccupancyTests.testV38cPayNSprayUturnSignHysteresisAndDestBearingFallback", { try V3MetalBEVOccupancyTests().testV38cPayNSprayUturnSignHysteresisAndDestBearingFallback() }),
         ("V3MetalBEVOccupancyTests.testV38cPauseMenuRedSuvMaskAndOnFootToInVehicleHysteresis", { try V3MetalBEVOccupancyTests().testV38cPauseMenuRedSuvMaskAndOnFootToInVehicleHysteresis() }),
+        ("V3MetalBEVOccupancyTests.testV38dDrivenFlatPhysicalMotionStampsTrackCarvesGhostsAndRefusesStall", { try V3MetalBEVOccupancyTests().testV38dDrivenFlatPhysicalMotionStampsTrackCarvesGhostsAndRefusesStall() }),
+        ("V3MetalBEVOccupancyTests.testV38dPhysicalContactBumperStampSnagImpactPersistenceAndDeadEngineGuard", { try V3MetalBEVOccupancyTests().testV38dPhysicalContactBumperStampSnagImpactPersistenceAndDeadEngineGuard() }),
+        ("V3MetalBEVOccupancyTests.testV38dSoftGreeneryDownWeightEliminatesBushWallsWhilePreservingWallsAndTrunks", { try V3MetalBEVOccupancyTests().testV38dSoftGreeneryDownWeightEliminatesBushWallsWhilePreservingWallsAndTrunks() }),
+        ("V3MetalBEVOccupancyTests.testV38dPickupBedSelfOcclusionAndLowCurbFrontStaticMaxHygiene", { try V3MetalBEVOccupancyTests().testV38dPickupBedSelfOcclusionAndLowCurbFrontStaticMaxHygiene() }),
         ("FlashOccM4SidecarTests.testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle", { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }),
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),

@@ -5793,7 +5793,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 topdownProb: visionCamPose3[2],
                 isOnFoot: (s1.state == .onFoot || s1.state == .inCombat),
                 flashOccOverlay: latestFlashOverlay,
-                minimapDiff: minimapVisNow ? minimapDiffNow : nil
+                minimapDiff: minimapVisNow ? minimapDiffNow : nil,
+                engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
+                inVehicle: (s1.state == .inVehicle)
             )
             // BEV V3.8a: Non-blocking ~10 Hz Pure-ANE submission fed with BEV V3.7.2's exact visual-gyro yaw & speed (0% GPU!)
             let bevPoseNow = metalBEVSensor.currentEgoWorldPose
@@ -6228,7 +6230,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 topdownProb: shadowCamPose3[2],
                 isOnFoot: (s1.state == .onFoot || s1.state == .inCombat),
                 flashOccOverlay: latestShadowFlashOverlay,
-                minimapDiff: shadowMinimapVis ? minimapDiffShadow : nil
+                minimapDiff: shadowMinimapVis ? minimapDiffShadow : nil,
+                engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
+                inVehicle: (s1.state == .inVehicle)
             )
             // BEV V3.8a: Non-blocking ~10 Hz Pure-ANE sidecar tick during shadow perception as well!
             let shadowBevPose = metalBEVSensor.currentEgoWorldPose

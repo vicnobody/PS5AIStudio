@@ -3154,4 +3154,361 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             2, "Safety-critical overlays (`.menu`/`.map`/`.busted`/`.loading`) MUST remain ultra-fast at 2 frames"
         )
     }
+
+    // MARK: - BEV V3.8d: Physical-Truth Grounding (`drivenFlat` + Bumper Contact Stamp) & Soft Greenery
+
+    /// BEV V3.8d #1: Physical-Truth Green Ground (`drivenFlat` = `enc 48`):
+    ///   - Actively rolling forward with `minimapDiff >= 0.80` stamps the full ego car track (`[-2.0..+1.8m] × ±0.95m`)
+    ///     permanently as `enc == 48` and carves stale static ghosts along the physically traversed ribbon.
+    ///   - NEVER stamps `enc == 48` when stalled (`minimapDiff < 0.80`), during collision (`crashImpact >= 0.45`), or when `!inVehicle`!
+    func testV38dDrivenFlatPhysicalMotionStampsTrackCarvesGhostsAndRefusesStall() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        func cellAt(_ frame: V3BEV25cmGridFrame, latM: Double, fwdM: Double) -> UInt8 {
+            let r = max(0, min(V3MetalBEVOccupancySensor.gridH - 1, Int(floor(V3MetalBEVOccupancySensor.fwdToRowF(fwdM)))))
+            let c: Int = {
+                if latM < -6.0 { return max(0, min(7, Int(floor((latM + 12.0) / 0.75)))) }
+                if latM >= 6.0 { return max(56, min(63, 56 + Int(floor((latM - 6.0) / 0.75)))) }
+                return max(8, min(55, 8 + Int(floor((latM + 6.0) / 0.25))))
+            }()
+            return frame.compactCells112x64[r * V3MetalBEVOccupancySensor.gridW + c]
+        }
+
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+
+        // (A) Stalled car (`minimapDiff = 0.20 < 0.80`) MUST NEVER stamp `drivenFlat` (`enc == 48`)!
+        sensor.reset()
+        for i in 0..<8 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.12, flowMagMean: 0.012, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.30, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 1.0 + Double(i) * 0.05,
+                isOnFoot: false, minimapDiff: 0.20, engineRpm: 0.40, inVehicle: true
+            )
+        }
+        let stalledEnc48 = sensor.currentGridFrame.compactCells112x64.filter { $0 == 48 }.count
+        XCTAssertEqual(stalledEnc48, 0, "Stalled vehicle (`minimapDiff=0.20 < 0.80`) MUST stamp 0 enc=48 drivenFlat cells (got \(stalledEnc48))")
+
+        // (B) High impact (`crashImpact=0.72`) or non-vehicle state (`inVehicle=false`, e.g. water) MUST NEVER stamp `drivenFlat`!
+        sensor.reset()
+        for i in 0..<5 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.12, flowMagMean: 0.03, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.35, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 5.0 + Double(i) * 0.05,
+                crashImpact: 0.72, isOnFoot: false, minimapDiff: 1.50, engineRpm: 0.45, inVehicle: true
+            )
+        }
+        XCTAssertEqual(sensor.currentGridFrame.compactCells112x64.filter { $0 == 48 }.count, 0,
+                       "Colliding vehicle (`crashImpact=0.72`) MUST stamp 0 enc=48 drivenFlat cells!")
+
+        sensor.reset()
+        for i in 0..<5 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.12, flowMagMean: 0.03, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.35, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 8.0 + Double(i) * 0.05,
+                isOnFoot: false, minimapDiff: 1.50, engineRpm: 0.45, inVehicle: false
+            )
+        }
+        XCTAssertEqual(sensor.currentGridFrame.compactCells112x64.filter { $0 == 48 }.count, 0,
+                       "Non-vehicle state (`inVehicle=false`, e.g. water/busted) MUST stamp 0 enc=48 drivenFlat cells!")
+
+        // (C) Build a static ghost directly ahead at `fwd ~ 3.5m`, then physically roll through it (`minimapDiff=1.80`, `egoSpeed=0.125 -> 6.0 m/s`)!
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semWall, cls: 4, x0: 96, x1: 160, y0: 66, y1: 86, logitHi: 7.0)
+        setDepthRect(depWall, val: 0.68, x0: 96, x1: 160, y0: 66, y1: 86)
+        for i in 0..<6 {
+            _ = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 12.0 + Double(i) * 0.033,
+                isOnFoot: false, minimapDiff: 0.05, engineRpm: 0.35, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThanOrEqual(sensor.currentGridFrame.snapshot.frontStaticMax, 0.70, "Initial static wall ghost must lock before driving through")
+
+        // Physically drive 5.4m straight forward (`0.125 * 48 = 6.0 m/s`, 18 frames * 0.05s = 5.4m) with `minimapDiff=1.80`!
+        var tCur = 12.30
+        for _ in 0..<18 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.125, flowMagMean: 0.035, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.45, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                isOnFoot: false, minimapDiff: 1.80, engineRpm: 0.55, inVehicle: true
+            )
+            tCur += 0.05
+        }
+        let drivenFrame = sensor.currentGridFrame
+        // Check full vehicle track footprint (`fwd ∈ [-1.75..+1.50m] × lat ∈ {-0.75, 0.0, +0.75}`) AND trailing ribbon behind car!
+        var footprint48 = 0
+        for fwdCheck in stride(from: -1.75, through: 1.50, by: 0.50) {
+            for latCheck in [-0.75, 0.0, 0.75] {
+                if cellAt(drivenFrame, latM: latCheck, fwdM: fwdCheck) == 48 {
+                    footprint48 += 1
+                }
+            }
+        }
+        XCTAssertGreaterThanOrEqual(footprint48, 18,
+                                    "Physically rolling car (`minimapDiff=1.80`) MUST stamp full track [-2.0..+1.8m]×±0.95m as enc=48 (got \(footprint48)/21)")
+        var trail48 = 0
+        for fwdCheck in stride(from: -2.0, through: -4.5, by: -0.5) {
+            if cellAt(drivenFrame, latM: 0.0, fwdM: fwdCheck) == 48 {
+                trail48 += 1
+            }
+        }
+        XCTAssertGreaterThanOrEqual(trail48, 5, "Traversed road ribbon behind rolling vehicle MUST stay permanently enc=48 (got \(trail48)/6)")
+        XCTAssertEqual(drivenFrame.snapshot.rearStaticCells, 0,
+                       "Rolling vehicle physically traversing stale static ghost MUST carve it completely from rear static memory (got \(drivenFrame.snapshot.rearStaticCells))")
+    }
+
+    /// BEV V3.8d #2: Physical-Truth Solid Contact Bumper Stamp (`enc >= 248`, `tau = 45s`) + Dead-Engine Protection:
+    ///   - Dead engine (`rpm <= 0.04` or `engineRunning == false`) holding R2 NEVER stamps phantom bumper walls!
+    ///   - Sustained physical forward snag (`r2 >= 0.22, mmd < 0.25, flow < 0.012` for `>= 1.20s`) stamps `enc >= 248` bumper barrier.
+    ///   - Real physical crash impact (`ci >= 0.65` + speed drop) stamps immediately, overrides prior `drivenFlat`, and persists `>= 12s`!
+    func testV38dPhysicalContactBumperStampSnagImpactPersistenceAndDeadEngineGuard() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        XCTAssertGreaterThanOrEqual(V3MetalBEVOccupancySensor.tauContactSec, 30.0,
+                                    "BEV V3.8d tauContactSec MUST be >= 30s for backup+bypass persistence")
+
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+
+        // (A) Dead-engine guard (`engineRpm = 0.02`, holding R2=0.45 for 2.0s with mmd=0.05) -> ZERO false bumper wall!
+        sensor.reset()
+        var snapDead = V3BEV25cmSnapshot.empty
+        for i in 0..<40 {
+            snapDead = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.45, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 1.0 + Double(i) * 0.05,
+                isOnFoot: false, minimapDiff: 0.05, engineRpm: 0.02, inVehicle: true
+            )
+        }
+        XCTAssertFalse(snapDead.l5ContactLocked, "Dead-engine car (`engineRpm=0.02`) holding R2 MUST NEVER stamp bumper contact!")
+        XCTAssertEqual(snapDead.l5ContactCells, 0)
+
+        // Explicit `engineRunning: false` even with high crashImpact -> ZERO false bumper wall!
+        let snapEngOff = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.50, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 3.10,
+            crashImpact: 0.85, isOnFoot: false, minimapDiff: 0.02, engineRpm: 0.0, engineRunning: false, inVehicle: true
+        )
+        XCTAssertFalse(snapEngOff.l5ContactLocked, "Explicit `engineRunning=false` MUST NEVER stamp bumper contact!")
+
+        // (B) Physical forward snag (`r2=0.25, mmd=0.10, flow=0.009` — note `r2 < 0.30` & `flow > 0.0055` so ONLY V3.8d snag fires!)
+        sensor.reset()
+        var snapSnag = V3BEV25cmSnapshot.empty
+        for i in 0..<28 { // 28 * 0.05s = 1.40s >= 1.20s
+            snapSnag = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.05, flowMagMean: 0.009, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.25, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 10.0 + Double(i) * 0.05,
+                lxNorm: 0.40, isOnFoot: false, minimapDiff: 0.10, engineRpm: 0.45, inVehicle: true
+            )
+        }
+        XCTAssertTrue(snapSnag.l5ContactLocked, "Sustained physical forward snag (`r2=0.25, mmd=0.10, flow=0.009` >= 1.2s) MUST lock contact barrier!")
+        XCTAssertGreaterThanOrEqual(snapSnag.l5ContactCells, 16, "Bumper contact cluster MUST stamp >= 16 cells (got \(snapSnag.l5ContactCells))")
+        let highConfSnagCells = sensor.currentGridFrame.compactCells112x64.filter { $0 >= 248 }.count
+        XCTAssertGreaterThanOrEqual(highConfSnagCells, 16, "Contact barrier cells MUST encode >= 248 (got \(highConfSnagCells))")
+        XCTAssertGreaterThanOrEqual(snapSnag.bestFwdClearM, 5.25, "Vision DWA isolation MUST remain intact (no pre-impact inflation)")
+
+        // (C) Real physical crash impact (`ci=0.72` + speed drop) overrides prior `drivenFlat` AND persists `>= 12s`!
+        sensor.reset()
+        var tCur = 20.0
+        // Roll forward first so `drivenFlat` (`enc=48`) is stamped, then reverse slightly so `enc=48` sits ahead at `+2.5m`
+        for _ in 0..<14 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.14, flowMagMean: 0.035, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.45, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                isOnFoot: false, minimapDiff: 2.0, engineRpm: 0.55, inVehicle: true
+            )
+            tCur += 0.05
+        }
+        // Sudden physical wall impact: `v` drops from `6.7 m/s` -> `0.0 m/s` (`dvDrop = -6.7 <= -1.0`) + `crashImpact = 0.72`!
+        let snapImpact = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.40, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+            crashImpact: 0.72, isOnFoot: false, minimapDiff: 0.08, engineRpm: 0.45, inVehicle: true
+        )
+        tCur += 0.05
+        XCTAssertTrue(snapImpact.l5ContactLocked, "Real physical impact (`ci=0.72, dvDrop=-6.7`) MUST stamp contact barrier immediately!")
+        XCTAssertGreaterThanOrEqual(sensor.currentGridFrame.compactCells112x64.filter { $0 >= 248 }.count, 16)
+
+        // Reverse 2.4m + turn ~45° over 40 frames (2.0s) -> world-anchored physical contact barrier MUST survive with ZERO bilinear blur!
+        var snapAfterBackup = snapImpact
+        for _ in 0..<40 {
+            snapAfterBackup = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.06, flowMagMean: 0.015, flowYawRate: 0.32, flowDiv: -0.04,
+                r2Norm: 0.0, l2Norm: 0.45, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                lxNorm: -0.60, isOnFoot: false, minimapDiff: 1.20, engineRpm: 0.40, inVehicle: true
+            )
+            tCur += 0.05
+        }
+        XCTAssertTrue(snapAfterBackup.l5ContactLocked, "World-anchored physical contact barrier MUST stay locked across 2.4m reverse + 45° turn!")
+        XCTAssertGreaterThanOrEqual(sensor.currentGridFrame.compactCells112x64.filter { $0 >= 248 }.count, 12,
+                                    "After 40 frames of backup+turn, world-anchored contact cells MUST remain crisp >= 248 (zero bilinear blur)!")
+
+        // Wait 12.0s stationary (120 frames * 0.10s) -> with framerate-independent `35s` TTL, barrier MUST remain solidly locked (`enc >= 252`)!
+        var snapAfter12s = snapImpact
+        for _ in 0..<120 {
+            snapAfter12s = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.10, nowTs: tCur,
+                isOnFoot: false, minimapDiff: 0.02, engineRpm: 0.30, inVehicle: true
+            )
+            tCur += 0.10
+        }
+        XCTAssertTrue(snapAfter12s.l5ContactLocked, "Physical bumper barrier MUST persist >= 12s (`35s` TTL) for backup+bypass maneuvers!")
+        XCTAssertGreaterThanOrEqual(sensor.currentGridFrame.compactCells112x64.filter { $0 >= 248 }.count, 12,
+                                    "After 12s wait, bumper barrier cells MUST remain >= 248!")
+
+        // (D) Red-Team #2512 P1 #2: Framerate-independent 60 Hz (`dt = 0.0167s`, 720 frames = 12.0s) persistence!
+        sensor.reset()
+        tCur = 50.0
+        for _ in 0..<8 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.14, flowMagMean: 0.035, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.45, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.0167, nowTs: tCur,
+                isOnFoot: false, minimapDiff: 2.0, engineRpm: 0.55, inVehicle: true
+            )
+            tCur += 0.0167
+        }
+        let snapImpact60 = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.40, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.0167, nowTs: tCur,
+            crashImpact: 0.72, isOnFoot: false, minimapDiff: 0.08, engineRpm: 0.45, inVehicle: true
+        )
+        tCur += 0.0167
+        XCTAssertTrue(snapImpact60.l5ContactLocked, "60 Hz impact MUST lock barrier immediately")
+        var snap60After12s = snapImpact60
+        for _ in 0..<720 {
+            snap60After12s = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.0167, nowTs: tCur,
+                isOnFoot: false, minimapDiff: 0.02, engineRpm: 0.30, inVehicle: true
+            )
+            tCur += 0.0167
+        }
+        XCTAssertTrue(snap60After12s.l5ContactLocked, "At 60 Hz (`720` frames = 12.0s), framerate-independent TTL MUST keep barrier locked!")
+        XCTAssertGreaterThanOrEqual(sensor.currentGridFrame.compactCells112x64.filter { $0 >= 248 }.count, 16,
+                                    "At 60 Hz after 12.0s, barrier cells MUST stay >= 248 (no framerate-dependent decay collapse)!")
+
+        // (E) Red-Team #2512 P1 #1: Physically driving cleanly THROUGH the previously stamped barrier (`+2.25..2.90m`)
+        //     MUST auto-clear ALL contact cells back to green `enc == 48` (`0` stale `curContact` halo!)
+        var snapDrivenThru = snap60After12s
+        for _ in 0..<20 { // `0.125 * 48 = 6.0 m/s`, 20 * 0.05s = 6.0m straight through `+2.25..2.90m`!
+            snapDrivenThru = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.125, flowMagMean: 0.035, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.45, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                isOnFoot: false, minimapDiff: 1.80, engineRpm: 0.55, inVehicle: true
+            )
+            tCur += 0.05
+        }
+        // Center cells behind ego (`[-1.75..-4.5m] × [-0.75..+0.75m]`) where the barrier used to sit MUST now be `enc == 48`, NOT `>= 245`!
+        let remainingContactCells = sensor.currentGridFrame.compactCells112x64.filter { $0 >= 245 }.count
+        XCTAssertEqual(remainingContactCells, 0,
+                       "Driving cleanly through previously stamped barrier MUST auto-clear ALL contact cells back to enc=48 (leftover=\(remainingContactCells))")
+        XCTAssertEqual(snapDrivenThru.l5ContactCells, 0, "l5ContactCells MUST drop to 0 after driving cleanly through previously stamped barrier!")
+        // Verify exact center ribbon where the barrier stood (`fwd ∈ [-3.0..-4.0m], lat = 0.0`) is strictly green `enc == 48`!
+        let rMid = max(0, min(V3MetalBEVOccupancySensor.gridH - 1, Int(floor(V3MetalBEVOccupancySensor.fwdToRowF(-3.4)))))
+        let cMid = 8 + Int(floor((0.0 + 6.0) / 0.25))
+        XCTAssertEqual(sensor.currentGridFrame.compactCells112x64[rMid * V3MetalBEVOccupancySensor.gridW + cMid], 48,
+                       "Center of previously stamped barrier MUST auto-clear cleanly to enc == 48 with zero stale curContact halo!")
+    }
+
+    /// BEV V3.8d #3: Soft Greenery / Foliage Down-Weight:
+    ///   - Low bushes, hedges, and roadside foliage (`SEM_VEG` below horizon) NEVER form hard brick walls (`staticCells == 0`, `frontStaticMax == 0`),
+    ///   - Solid walls (`SEM_WALL`) in the exact same geometry remain rock-solid (`frontStaticMax >= 0.70`, `cmdArcBlocked == true`)!
+    func testV38dSoftGreeneryDownWeightEliminatesBushWallsWhilePreservingWallsAndTrunks() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // (A) Low roadside hedge / bush directly ahead (`SEM_VEG` below horizon `y = 76..118`, `d = 0.65`, `prob ~ 0.96`)
+        let (depBush, semBush, hmBush, whBush) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semBush, cls: 5, x0: 84, x1: 172, y0: 76, y1: 118, logitHi: 5.5)
+        setDepthRect(depBush, val: 0.65, x0: 84, x1: 172, y0: 76, y1: 118)
+        var snapBush = V3BEV25cmSnapshot.empty
+        for i in 0..<10 {
+            snapBush = sensor.update(
+                depthArr: depBush, semArr: semBush, detHmArr: hmBush, detWhArr: whBush,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertEqual(snapBush.staticCells, 0,
+                       "Low roadside bush/hedge (`SEM_VEG` below horizon) MUST NOT create brick-wall staticCells (got \(snapBush.staticCells))")
+        XCTAssertEqual(snapBush.frontStaticMax, 0.0, accuracy: 0.05,
+                       "Soft bush/hedge MUST keep frontStaticMax near 0 (got \(snapBush.frontStaticMax))")
+        XCTAssertGreaterThanOrEqual(snapBush.bestFwdClearM, 5.5, "Soft greenery MUST NOT block open forward clearance!")
+
+        // (B) Positive control: Solid `SEM_WALL` in the exact same rectangle MUST remain rock-solid!
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semWall, cls: 4, x0: 84, x1: 172, y0: 76, y1: 118, logitHi: 5.5)
+        setDepthRect(depWall, val: 0.65, x0: 84, x1: 172, y0: 76, y1: 118)
+        var snapWall = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapWall = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapWall.frontStaticMax, 0.70,
+                                    "Solid SEM_WALL MUST remain rock-solid (`frontStaticMax >= 0.70`, got \(snapWall.frontStaticMax))")
+        XCTAssertTrue(snapWall.cmdArcBlocked, "Solid SEM_WALL directly ahead MUST block cmdArcBlocked!")
+    }
+
+    /// BEV V3.8d #4: Pickup Bed / Hood Self-Occlusion (`Bobcat XL`) & Low-Curb `frontStaticMax` Hygiene:
+    ///   - Dark pickup bed-liner / hood overhang (`SEM_OTHER` at `y=79..86, d=0.84, fwd<=2.75m`) and `bin 0` low curbs
+    ///     MUST NOT spike `frontStaticMax` to `0.95` while the forward driving corridor is open!
+    ///   - Real `SEM_WALL` at `fwd ~ 3.2m` MUST still lock `frontStaticMax >= 0.70`.
+    func testV38dPickupBedSelfOcclusionAndLowCurbFrontStaticMaxHygiene() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // (A) `Bobcat XL` pickup bed / hood lip (`SEM_OTHER` at `x=88..168, y=79..86, d=0.84`) + open road ahead
+        let (depBed, semBed, hmBed, whBed) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semBed, cls: 0, x0: 88, x1: 168, y0: 79, y1: 86, logitHi: 6.0)
+        setDepthRect(depBed, val: 0.84, x0: 88, x1: 168, y0: 79, y1: 86)
+        var snapBed = V3BEV25cmSnapshot.empty
+        for i in 0..<8 {
+            snapBed = sensor.update(
+                depthArr: depBed, semArr: semBed, detHmArr: hmBed, detWhArr: whBed,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertLessThan(snapBed.frontStaticMax, 0.15,
+                          "Bobcat XL pickup-bed / hood self-occlusion (`SEM_OTHER` at `fwd<=2.75m`) MUST NOT spike frontStaticMax (got \(snapBed.frontStaticMax))")
+        XCTAssertGreaterThanOrEqual(snapBed.bestFwdClearM, 5.5, "Open avenue ahead of pickup MUST stay clear (got \(snapBed.bestFwdClearM)m)")
+
+        // (B) Positive control: real `SEM_WALL` at `fwd ~ 3.2m` (`y=66..86, d=0.70`) MUST still lock `frontStaticMax >= 0.70`!
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semWall, cls: 4, x0: 88, x1: 168, y0: 66, y1: 86, logitHi: 6.5)
+        setDepthRect(depWall, val: 0.70, x0: 88, x1: 168, y0: 66, y1: 86)
+        var snapWall = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapWall = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapWall.frontStaticMax, 0.70,
+                                    "Real front wall at ~3.2m MUST still lock frontStaticMax >= 0.70 (got \(snapWall.frontStaticMax))")
+    }
 }
