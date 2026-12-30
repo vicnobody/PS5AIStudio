@@ -549,6 +549,8 @@ public struct V3RuleHints: Equatable, Codable, Sendable {
     public let isHoodOrTrunkPrompt: Bool
     /// Passenger-seat `"換座位"` prompt: tap `dpad_right` to slide into driver's seat.
     public let isPassengerSeatPrompt: Bool
+    /// BEV V3.8j (#2647): GTA VI on-foot NPC interaction focus prompt (`平息 / 警告 / 遊客 / 問候 / 挑釁 / 威脅 / 對峙 / 搶劫`) — impossible while seated inside a car!
+    public let isOnFootNpcPrompt: Bool
 
     public init(
         redGlowRatio: Double = 0.0,
@@ -563,7 +565,8 @@ public struct V3RuleHints: Equatable, Codable, Sendable {
         isKeyClonerDoorMenu: Bool = false,
         isLockedDoorPrompt: Bool = false,
         isHoodOrTrunkPrompt: Bool = false,
-        isPassengerSeatPrompt: Bool = false
+        isPassengerSeatPrompt: Bool = false,
+        isOnFootNpcPrompt: Bool = false
     ) {
         self.redGlowRatio = redGlowRatio
         self.activeQTEType = activeQTEType
@@ -578,6 +581,7 @@ public struct V3RuleHints: Equatable, Codable, Sendable {
         self.isLockedDoorPrompt = isLockedDoorPrompt
         self.isHoodOrTrunkPrompt = isHoodOrTrunkPrompt
         self.isPassengerSeatPrompt = isPassengerSeatPrompt
+        self.isOnFootNpcPrompt = isOnFootNpcPrompt
     }
 
     public static let empty = V3RuleHints()
@@ -3784,9 +3788,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
     }
 
-    /// Pure deterministic BEV V3.8e target beacon resolver:
-    ///   1. Explicit active FSM `bevTarget` (within 1.5s TTL) always wins.
-    ///   2. In-vehicle fallback: Pay 'n' Spray `destInMinimap` (`paynspray`) -> active GPS (`waypoint`).
+    /// Pure deterministic BEV V3.8e / V3.8j target beacon resolver:
+    ///   1. Explicit active FSM `bevTarget` (within 1.5s TTL) always wins, EXCEPT stale on-foot `"car"` targets are suppressed while `.inVehicle` (`#2647`).
+    ///   2. In-vehicle fallback: Pay 'n' Spray `destInMinimap` (`paynspray`) -> active GPS (`waypoint`) -> `.empty` (NEVER fall through to `"car"`!).
     ///   3. On-foot / general fallback: visible `nearestVehicle` (`car`).
     public static func resolveFallbackLockedTarget(
         fsmTarget: V3BEVLockedTarget?,
@@ -3797,7 +3801,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         nearestVehicle: V3DetBox?
     ) -> V3BEVLockedTarget {
         if let t = fsmTarget, t.active {
-            return t
+            if !(s1State == .inVehicle && t.kind == "car") {
+                return t
+            }
         }
         if s1State == .inVehicle {
             if route.destInMinimap && route.destBearing.isFinite {
@@ -3823,6 +3829,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     label: "GPS 路線"
                 )
             }
+            // BEV V3.8j (#2647): Never fall through to on-foot `nearestVehicle` (`"car"`) while driving!
+            return .empty
         }
         if let nv = nearestVehicle, nv.confidence >= 0.35, nv.cx.isFinite, nv.w.isFinite {
             let estRange = max(3.0, min(22.0, 2.2 / max(0.08, nv.w)))
@@ -6649,9 +6657,25 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let rawStateLogits = Self.readFloat16Array1D(visOut.featureValue(for: "game_state_logits")?.multiArrayValue, count: 13)
         let rawProbs = rawStateLogits.map { Self.sigmoid($0) }
 
-        let excludeEgoProtagonist = !egoVehCenteredBottom
-            && semStats.lowerCenterVehFrac < 0.12
-            && (rawProbs[4] >= 0.35 || rawProbs[4] >= rawProbs[3])
+        let (prevR2ForS1, prevL2ForS1): (Double, Double) = execActLock.withLock {
+            (Double(lastExecAct16[4]), Double(lastExecAct16[5]))
+        }
+        let prevBevPitchDeg = Double(metalBEVSensor.currentGridFrame.snapshot.pitchDeg)
+        let prevFlowMagForS1: Double = lock.withLock { lastOutput.flowMagMean }
+        // BEV V3.8j (#2647): Detect foreground standing protagonist (`人` box OR SemSeg torso+legs in ego ROI)
+        // independent of `lowerCenterVehFrac` so standing next to a parked car ALWAYS vetoes false `.inVehicle`!
+        let protagonistStandingVisible = Self.isStandingProtagonistVisible(
+            detections: rawDetections,
+            egoPersonFrac: semStats.egoPersonFrac,
+            lowerEgoPersonFrac: semStats.lowerEgoPersonFrac
+        )
+        let verifiedHighSpeedForEgo = (prevR2ForS1 >= 0.25 && prevL2ForS1 < 0.10 && prevFlowMagForS1 >= 0.035 && minimapDiff >= 3.2 && motionEma >= 5.5)
+        let hardOnFootNow = (protagonistStandingVisible || ruleHints.isOnFootNpcPrompt) && !verifiedHighSpeedForEgo
+
+        let excludeEgoProtagonist = hardOnFootNow
+            || (!egoVehCenteredBottom
+                && semStats.lowerCenterVehFrac < 0.12
+                && (rawProbs[4] >= 0.35 || rawProbs[4] >= rawProbs[3]))
         let egoProtagonistBox: V3DetBox? = excludeEgoProtagonist
             ? rawDetections.first { Self.isThirdPersonProtagonistBox($0) }
             : nil
@@ -6670,9 +6694,6 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             semArr: semArr,
             excludeEgoProtagonist: excludeEgoProtagonist
         )
-        let (prevR2ForS1, prevL2ForS1): (Double, Double) = execActLock.withLock {
-            (Double(lastExecAct16[4]), Double(lastExecAct16[5]))
-        }
         let (emaProbs, judgedState): ([Double], V3S1State) = lock.withLock {
             if !hasStateEma {
                 stateProbsEma = rawProbs
@@ -6698,7 +6719,16 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 nearestVehArea: nearestVehArea,
                 depthClearanceCenter: clearC,
                 wasInVehicle: (currentS1State == .inVehicle),
-                ruleHints: ruleHints
+                ruleHints: ruleHints,
+                protagonistStandingVisible: protagonistStandingVisible,
+                minimapDiff: minimapDiff,
+                motionEma: motionEma,
+                flowMagMean: prevFlowMagForS1,
+                r2Norm: prevR2ForS1,
+                l2Norm: prevL2ForS1,
+                cameraPitchDeg: prevBevPitchDeg,
+                skyFrac: semStats.skyFrac,
+                waterFrac: semStats.waterFrac
             )
             if candidate == currentS1State {
                 candidateS1State = nil
@@ -6710,7 +6740,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     candidateS1State = candidate
                     candidateS1Streak = 1
                 }
-                // Fast 2-frame switch for safety-critical states; 12-frame debounce for `on_foot -> in_vehicle` when no pedal pressed!
+                // Fast 2-frame switch for safety-critical states; 18-frame (~300ms) debounce for `on_foot -> in_vehicle` unless clean R2 throttle!
                 let reqFrames = Self.requiredS1HysteresisFrames(
                     from: currentS1State,
                     to: candidate,
@@ -6721,6 +6751,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     currentS1State = candidate
                     candidateS1State = nil
                     candidateS1Streak = 0
+                    if currentS1State == .inVehicle && fsmBevTarget.active && fsmBevTarget.kind == "car" {
+                        fsmBevTarget = .empty
+                        fsmBevTargetTs = -999.0
+                    }
                 }
             }
             return (stateProbsEma, currentS1State)
@@ -7126,7 +7160,37 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         )
     }
 
-    private static func classifyPrimaryS1State(
+    /// BEV V3.8j (#2647): High-confidence standing 3rd-person protagonist bounding box in center foreground
+    /// (e.g. `人 96`, `cx∈[0.35..0.55], y∈[0.30..0.99]`) — physically impossible while seated inside a car cabin!
+    public static func isStandingProtagonistBox(_ box: V3DetBox) -> Bool {
+        let isPerson = (box.classIndex == 1 || box.label.lowercased() == "person")
+        guard isPerson,
+              box.confidence.isFinite, box.cx.isFinite, box.cy.isFinite, box.h.isFinite else {
+            return false
+        }
+        let y2 = box.cy + 0.5 * box.h
+        return box.confidence >= 0.50
+            && box.h >= 0.35
+            && abs(box.cx - 0.50) <= 0.25
+            && y2 >= 0.72
+    }
+
+    /// BEV V3.8j (#2647): Combined standing-protagonist detector fusing CenterNet/YOLO `person` box
+    /// and SemSeg `Person` (class 7) torso + lower-ego hips/legs coverage (`x∈[30%..70%], y∈[32%..96%]` & `y∈[58%..96%]`).
+    public static func isStandingProtagonistVisible(
+        detections: [V3DetBox],
+        egoPersonFrac: Double = 0.0,
+        lowerEgoPersonFrac: Double = 0.0
+    ) -> Bool {
+        if detections.contains(where: { Self.isStandingProtagonistBox($0) }) {
+            return true
+        }
+        let ep = egoPersonFrac.isFinite ? egoPersonFrac : 0.0
+        let lep = lowerEgoPersonFrac.isFinite ? lowerEgoPersonFrac : 0.0
+        return ep >= 0.16 && lep >= 0.12
+    }
+
+    public static func classifyPrimaryS1State(
         probs: [Double],
         waterSustainedFrames: Int,
         roadFrac: Double,
@@ -7135,7 +7199,16 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         nearestVehArea: Double,
         depthClearanceCenter: Double,
         wasInVehicle: Bool = false,
-        ruleHints: V3RuleHints
+        ruleHints: V3RuleHints,
+        protagonistStandingVisible: Bool = false,
+        minimapDiff: Double = 0.0,
+        motionEma: Double = 0.0,
+        flowMagMean: Double = 0.0,
+        r2Norm: Double = 0.0,
+        l2Norm: Double = 0.0,
+        cameraPitchDeg: Double = 0.0,
+        skyFrac: Double = 0.0,
+        waterFrac: Double = 0.0
     ) -> V3S1State {
         guard probs.count >= 13 else { return .unknown }
         // Priority hierarchy: non-interactive / critical overlays first
@@ -7153,18 +7226,38 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         if overwhelmingMenu || (probs[0] >= 0.52 && !liveGameplayMinimapGuard) || (ruleHints.cvIsPausedMenu && !ruleHints.minimapVisible) { return .menu }
         if probs[10] >= 0.55 { return .inCombat }
 
+        // BEV V3.8j (#2647/#2652): Hard On-Foot Protagonist-Standing & NPC-Interaction OCR Veto against false `.inVehicle`!
+        // Real high-speed forward driving requires active throttle (`r2 >= 0.25, l2 < 0.10`) + genuine road optical flow (`flowMagMean >= 0.035`)
+        // + sustained minimap/motion velocity (`mm >= 3.2, motionEma >= 5.5`): 100% immune to on-foot L2-zoom / camera-pan spikes (`mot=51.5, mm=14.4, flow=0.018, r2=0`)!
+        let mmD = minimapDiff.isFinite ? minimapDiff : 0.0
+        let motE = motionEma.isFinite ? motionEma : 0.0
+        let flowM = flowMagMean.isFinite ? flowMagMean : 0.0
+        let r2N = r2Norm.isFinite ? r2Norm : 0.0
+        let l2N = l2Norm.isFinite ? l2Norm : 0.0
+        let verifiedHighSpeedDriving = (r2N >= 0.25 && l2N < 0.10 && flowM >= 0.035 && mmD >= 3.2 && motE >= 5.5)
+        let hardOnFootVeto = (protagonistStandingVisible || ruleHints.isOnFootNpcPrompt) && !verifiedHighSpeedDriving
+
         // Verified In-Vehicle Guard (Base S1 + Hysteresis + Stage-1 Modular RuleEngine Perception Overrides!)
         // Require `minimapVisible` (or strong neural `in_vehicle >= 0.65`) so Photo Mode / sub-menus with a car in the background NEVER hijack as driving!
         let strongLowerEgoCar = ruleHints.minimapVisible && (lowerCenterVehFrac >= 0.22 && roadFrac >= 0.25 && probs[3] >= 0.42 && probs[3] >= probs[4])
         let stayInVehicleHysteresis = ruleHints.minimapVisible && wasInVehicle && (probs[3] >= 0.28 || lowerCenterVehFrac >= 0.08) && probs[4] < 0.65
-        let verifiedInVehicle = strongLowerEgoCar
+        let verifiedInVehicle = !hardOnFootVeto && (
+            strongLowerEgoCar
             || stayInVehicleHysteresis
             || (ruleHints.minimapVisible && (probs[3] >= 0.52) && (probs[3] >= probs[4]) && (lowerCenterVehFrac >= 0.08 || nearestVehArea >= 0.04))
+        )
         if verifiedInVehicle { return .inVehicle }
+        if hardOnFootVeto { return .onFoot }
 
-        // Verified In-Water Guard (Fixes SegFormer 0-water class while blocking dry-wall/street FPs!):
-        // Require sustained high `is_in_water` EMA (>= 0.72 for >= 5 frames) + no road (< 6%) + no vehicle (< 8%) + open water depth (> 28%)!
-        if probs[5] >= 0.72
+        // Verified In-Water Guard (Fixes SegFormer 0-water class while blocking dry-wall/street & sky-zenith FPs!):
+        // BEV V3.8j (#2652): Looking UP (`cameraPitchDeg >= +10°`), zero-depth blue sky (`depthClearanceCenter <= 0.15`),
+        // or sky-dominated frame (`skyFrac >= 0.55 && waterFrac < 0.05`) is NEVER ocean water!
+        let camPitch = cameraPitchDeg.isFinite ? cameraPitchDeg : 0.0
+        let skyF = skyFrac.isFinite ? skyFrac : 0.0
+        let waterF = waterFrac.isFinite ? waterFrac : 0.0
+        let skyZenithNotWater = (camPitch >= 10.0) || (depthClearanceCenter <= 0.15) || (skyF >= 0.55 && waterF < 0.05)
+        if !skyZenithNotWater
+            && probs[5] >= 0.72
             && waterSustainedFrames >= 5
             && roadFrac < 0.06
             && vehFrac < 0.08
@@ -7177,10 +7270,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return .onFoot
     }
 
-    /// BEV V3.8c: State-switch debounce hysteresis (`frames` @ 60Hz):
+    /// BEV V3.8c / V3.8j (#2647): State-switch debounce hysteresis (`frames` @ 60Hz):
     /// - Fast 2-frame switch for safety-critical overlays (`loading`/`cutscene`/`busted`/`menu`/`map`)
-    /// - 12-frame (`~200ms`) debounce for `on_foot -> in_vehicle` unless `r2/l2 >= 0.15` is actively pressed
-    ///   (eliminates 50ms walk-past-parked-car flickers while keeping instant 3-frame entry under throttle/brake)
+    /// - On foot, `L2` is Aim/Focus on NPC (NEVER car brake/reverse!): NEVER fast-track `on_foot -> in_vehicle` on `L2`!
+    ///   Require clean forward throttle (`r2 >= 0.25 && l2 < 0.15`) for 3-frame boarding confirmation, or sustained `18` frames (`~300ms`).
     /// - Standard 3-frame switch for all other transitions.
     public static func requiredS1HysteresisFrames(
         from current: V3S1State,
@@ -7193,9 +7286,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
         let r2 = r2Norm.isFinite ? r2Norm : 0.0
         let l2 = l2Norm.isFinite ? l2Norm : 0.0
-        let pedalActive = (r2 >= 0.15 || l2 >= 0.15)
-        if current == .onFoot && candidate == .inVehicle && !pedalActive {
-            return 12
+        if current == .onFoot && candidate == .inVehicle {
+            let cleanThrottleActive = (r2 >= 0.25 && l2 < 0.15)
+            return cleanThrottleActive ? 3 : 18
         }
         return 3
     }
@@ -10483,21 +10576,28 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return max(0.0, min(1.0, pow(clamped, Self.actConfTempScale)))
     }
 
-    private struct SemSegStats {
-        let roadCx: Double
-        let hasRoad: Bool
-        let roadFrac: Double
-        let vehFrac: Double
-        let lowerCenterVehFrac: Double
-        let waterFrac: Double
+    public struct SemSegStats {
+        public let roadCx: Double
+        public let hasRoad: Bool
+        public let roadFrac: Double
+        public let vehFrac: Double
+        public let lowerCenterVehFrac: Double
+        public let waterFrac: Double
+        /// BEV V3.8j (#2652): Class 1 (`Sky`) fraction across valid non-minimap frame (catches sky-zenith false `in_water`).
+        public let skyFrac: Double
+        /// BEV V3.8j (#2647): Class 7 (`Person`) fraction in center 3rd-person protagonist ROI (`x∈[30%..70%], y∈[32%..96%]`).
+        public let egoPersonFrac: Double
+        /// BEV V3.8j (#2647): Class 7 (`Person`) fraction in lower-ego trunk/legs ROI (`x∈[32%..68%], y∈[58%..96%]`).
+        public let lowerEgoPersonFrac: Double
     }
 
     /// Single-pass 4x-strided SemSeg analysis (0% GPU, ~0.04ms CPU):
     /// computes `roadCx`, `hasRoad`, `roadFrac` (class 2), `vehFrac` (class 3), `lowerCenterVehFrac` (y=50..95%, x=25..80%),
-    /// and `waterFrac` (class 6), masking out bottom-left minimap (`x < 24%, y > 68%`).
-    private static func computeSemSegStats(_ semArr: MLMultiArray?) -> SemSegStats {
+    /// `waterFrac` (class 6), `skyFrac` (class 1), and standing protagonist `egoPersonFrac` / `lowerEgoPersonFrac` (class 7),
+    /// masking out bottom-left minimap (`x < 24%, y > 68%`).
+    public static func computeSemSegStats(_ semArr: MLMultiArray?) -> SemSegStats {
         guard let arr = semArr, arr.strides.count >= 4 else {
-            return SemSegStats(roadCx: 0.0, hasRoad: false, roadFrac: 0.0, vehFrac: 0.0, lowerCenterVehFrac: 0.0, waterFrac: 0.0)
+            return SemSegStats(roadCx: 0.0, hasRoad: false, roadFrac: 0.0, vehFrac: 0.0, lowerCenterVehFrac: 0.0, waterFrac: 0.0, skyFrac: 0.0, egoPersonFrac: 0.0, lowerEgoPersonFrac: 0.0)
         }
         let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
         let sC = arr.strides[1].intValue
@@ -10511,6 +10611,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let lcY1 = Int(Double(Self.semH) * 0.95)
         let lcX0 = Int(Double(Self.semW) * 0.25)
         let lcX1 = Int(Double(Self.semW) * 0.80)
+        // Standing protagonist ROIs (class 7 = Person): full torso+legs & lower hips/legs where seated car trunk sits
+        let epY0 = Int(Double(Self.semH) * 0.32)
+        let epY1 = Int(Double(Self.semH) * 0.96)
+        let epX0 = Int(Double(Self.semW) * 0.30)
+        let epX1 = Int(Double(Self.semW) * 0.70)
+        let lepY0 = Int(Double(Self.semH) * 0.58)
+        let lepY1 = Int(Double(Self.semH) * 0.96)
+        let lepX0 = Int(Double(Self.semW) * 0.32)
+        let lepX1 = Int(Double(Self.semW) * 0.68)
         let miniY = Int(Double(Self.semH) * 0.68)
         let miniX = Int(Double(Self.semW) * 0.24)
 
@@ -10520,6 +10629,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         var vehTotalCount = 0
         var lcVehCount = 0
         var lcTotalCount = 0
+        var skyCount = 0
+        var egoPersonCount = 0
+        var egoPersonTotal = 0
+        var lowerEgoPersonCount = 0
+        var lowerEgoPersonTotal = 0
         var waterCount = 0
         var validCount = 0
 
@@ -10528,6 +10642,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let rowBase = y * sH
             let inRoadBand = (y >= roadY0 && y < roadY1)
             let inLcY = (y >= lcY0 && y < lcY1)
+            let inEpY = (y >= epY0 && y < epY1)
+            let inLepY = (y >= lepY0 && y < lepY1)
             var x = 0
             while x < Self.semW {
                 if !(x < miniX && y >= miniY) {
@@ -10543,8 +10659,14 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                     validCount += 1
                     let inLc = inLcY && (x >= lcX0 && x < lcX1)
+                    let inEp = inEpY && (x >= epX0 && x < epX1)
+                    let inLep = inLepY && (x >= lepX0 && x < lepX1)
                     if inLc { lcTotalCount += 1 }
-                    if bestC == 2 {
+                    if inEp { egoPersonTotal += 1 }
+                    if inLep { lowerEgoPersonTotal += 1 }
+                    if bestC == 1 {
+                        skyCount += 1
+                    } else if bestC == 2 {
                         roadTotalCount += 1
                         if inRoadBand {
                             xSum += Double(x)
@@ -10555,6 +10677,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                         if inLc { lcVehCount += 1 }
                     } else if bestC == 6 {
                         waterCount += 1
+                    } else if bestC == 7 {
+                        if inEp { egoPersonCount += 1 }
+                        if inLep { lowerEgoPersonCount += 1 }
                     }
                 }
                 x += 4
@@ -10567,12 +10692,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let vehFrac = Double(vehTotalCount) / denom
         let lowerCenterVehFrac = lcTotalCount > 0 ? Double(lcVehCount) / Double(lcTotalCount) : 0.0
         let waterFrac = Double(waterCount) / denom
+        let skyFrac = Double(skyCount) / denom
+        let egoPersonFrac = egoPersonTotal > 0 ? Double(egoPersonCount) / Double(egoPersonTotal) : 0.0
+        let lowerEgoPersonFrac = lowerEgoPersonTotal > 0 ? Double(lowerEgoPersonCount) / Double(lowerEgoPersonTotal) : 0.0
         guard roadBandCount >= 6 else {
-            return SemSegStats(roadCx: 0.0, hasRoad: false, roadFrac: roadFrac, vehFrac: vehFrac, lowerCenterVehFrac: lowerCenterVehFrac, waterFrac: waterFrac)
+            return SemSegStats(roadCx: 0.0, hasRoad: false, roadFrac: roadFrac, vehFrac: vehFrac, lowerCenterVehFrac: lowerCenterVehFrac, waterFrac: waterFrac, skyFrac: skyFrac, egoPersonFrac: egoPersonFrac, lowerEgoPersonFrac: lowerEgoPersonFrac)
         }
         let meanX = xSum / Double(roadBandCount)
         let normCx = max(-1.0, min(1.0, (meanX / Double(Self.semW - 1)) * 2.0 - 1.0))
-        return SemSegStats(roadCx: normCx, hasRoad: true, roadFrac: roadFrac, vehFrac: vehFrac, lowerCenterVehFrac: lowerCenterVehFrac, waterFrac: waterFrac)
+        return SemSegStats(roadCx: normCx, hasRoad: true, roadFrac: roadFrac, vehFrac: vehFrac, lowerCenterVehFrac: lowerCenterVehFrac, waterFrac: waterFrac, skyFrac: skyFrac, egoPersonFrac: egoPersonFrac, lowerEgoPersonFrac: lowerEgoPersonFrac)
     }
 
     private static func parseDetections(hmArr: MLMultiArray?, whArr: MLMultiArray?) -> ([V3DetBox], V3DetBox?) {

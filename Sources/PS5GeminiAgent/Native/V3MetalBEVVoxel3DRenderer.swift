@@ -1162,8 +1162,9 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
         }
 
         // 5b. BEV V3.8e Glowing 3D Locked Target Beacon Pillar + Pulsing Ground Rings + Guidance Line (`car`=Gold, `waypoint`=Cyan, `paynspray`=Magenta)
+        // BEV V3.8j (#2647): Suppress stale on-foot `"car"` beacon whenever driving (`!snap.isOnFootMode`).
         let locked = snap.lockedTarget
-        if locked.active {
+        if locked.active && !(!snap.isOnFootMode && locked.kind == "car") {
             let tx = max(-11.8, min(11.8, Float(locked.latM)))
             let tz = max(-11.8, min(31.8, Float(locked.fwdM)))
             let bRGB: SIMD3<Float>

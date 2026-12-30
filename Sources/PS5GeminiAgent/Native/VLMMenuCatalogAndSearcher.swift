@@ -1093,6 +1093,25 @@ public enum V3OCRPromptClassifier {
         return joined.contains("換座位") || joined.contains("switch seat") || joined.contains("change seat")
     }
 
+    /// BEV V3.8j (#2647): GTA VI on-foot NPC interaction prompts (bottom-right L2 focus menu:
+    /// `平息 ✕ / 警告 □ / 遊客 L2` etc.) — physically impossible while seated inside a vehicle!
+    public static func isOnFootNpcInteractionPrompt(_ ocrLines: [String]) -> Bool {
+        guard !ocrLines.isEmpty else { return false }
+        if hasLockedDoorPrompt(ocrLines)
+            || isPassengerSeatPrompt(ocrLines)
+            || isPayNSpraySellMenu(ocrLines)
+            || isAccidentalMenuOverlay(ocrLines) {
+            return false
+        }
+        let joined = ocrLines.joined(separator: " ")
+        let zhKeywords = ["平息", "警告", "遊客", "問候", "挑釁", "威脅", "對峙", "搶劫"]
+        if zhKeywords.contains(where: { joined.contains($0) }) {
+            return true
+        }
+        let lower = joined.lowercased()
+        return lower.range(of: #"\b(defuse|antagonize|greet|threaten|rob|tourist)\b"#, options: .regularExpression) != nil
+    }
+
     public static func isKeyClonerDoorMenu(ocrLines: [String]) -> Bool {
         let joined = ocrLines.joined(separator: " ")
         return joined.contains("複製鑰匙") && (joined.contains("破窗") || !joined.contains("訊號"))

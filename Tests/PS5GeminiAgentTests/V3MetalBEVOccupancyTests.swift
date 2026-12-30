@@ -3141,18 +3141,18 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         )
         XCTAssertTrue(menuStateMask.menuMasked, "judgedState == .menu MUST always mask egoOwnRedSuvRisk!")
 
-        // (B) `on_foot -> in_vehicle` debounce hysteresis (`3 -> 12` frames unless `r2/l2 >= 0.15` pressed!)
+        // (B) `on_foot -> in_vehicle` debounce hysteresis (`BEV V3.8j #2647`: `18` frames unless clean forward `r2 >= 0.25 && l2 < 0.15`!)
         XCTAssertEqual(
             WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .inVehicle, r2Norm: 0.0, l2Norm: 0.0),
-            12, "Walking past parked car (`r2=0, l2=0`) MUST require 12 frames (~200ms) before flipping to in_vehicle"
+            18, "Walking past parked car (`r2=0, l2=0`) MUST require 18 frames (~300ms) before flipping to in_vehicle"
         )
         XCTAssertEqual(
             WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .inVehicle, r2Norm: 0.25, l2Norm: 0.0),
-            3, "Active throttle (`r2 >= 0.15`) MUST keep instant 3-frame entry into in_vehicle"
+            3, "Active clean forward throttle (`r2 >= 0.25, l2 < 0.15`) MUST keep instant 3-frame entry into in_vehicle"
         )
         XCTAssertEqual(
             WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .inVehicle, r2Norm: 0.0, l2Norm: 0.25),
-            3, "Active brake/reverse (`l2 >= 0.15`) MUST keep instant 3-frame entry into in_vehicle"
+            18, "On-foot L2 Aim/Focus on NPC (`l2 >= 0.15`) MUST NEVER fast-track into in_vehicle (must require 18 frames!)"
         )
         XCTAssertEqual(
             WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .inVehicle, to: .onFoot, r2Norm: 0.0, l2Norm: 0.0),
@@ -3726,10 +3726,26 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         let pnsRoute = V3RouteSnapshot(active: true, destInMinimap: true, destBearing: 0.35, destDistNorm: 0.50)
         let nearCar = V3DetBox(label: "car", classIndex: 0, cx: 0.62, cy: 0.55, w: 0.22, h: 0.20, confidence: 0.85, isEgo: false)
 
-        let resOverride = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+        let resOverrideFoot = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: parsedTarget, s1State: .onFoot, route: pnsRoute, hasGps: true, minimapNavSteer: 0.2, nearestVehicle: nearCar
+        )
+        XCTAssertEqual(resOverrideFoot, parsedTarget, "Active on-foot FSM `car` bevTarget MUST take top priority over fallback heuristics")
+
+        let customPnsTarget = V3BEVLockedTarget(active: true, fwdM: 18.0, latM: 2.5, kind: "paynspray", label: "Custom Spray")
+        let resOverrideVeh = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: customPnsTarget, s1State: .inVehicle, route: pnsRoute, hasGps: true, minimapNavSteer: 0.2, nearestVehicle: nearCar
+        )
+        XCTAssertEqual(resOverrideVeh, customPnsTarget, "Active in-vehicle non-car FSM bevTarget MUST take top priority over fallback heuristics")
+
+        let resSuppressedStaleCar = WorldModelV3Pipeline.resolveFallbackLockedTarget(
             fsmTarget: parsedTarget, s1State: .inVehicle, route: pnsRoute, hasGps: true, minimapNavSteer: 0.2, nearestVehicle: nearCar
         )
-        XCTAssertEqual(resOverride, parsedTarget, "Active FSM bevTarget MUST take top priority over fallback heuristics")
+        XCTAssertEqual(resSuppressedStaleCar.kind, "paynspray", "BEV V3.8j #2647: Stale on-foot `car` FSM target MUST be suppressed when driving (.inVehicle)!")
+
+        let resInVehNoGpsNoCarLeak = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: parsedTarget, s1State: .inVehicle, route: emptyRoute, hasGps: false, minimapNavSteer: 0.0, nearestVehicle: nearCar
+        )
+        XCTAssertFalse(resInVehNoGpsNoCarLeak.active, "BEV V3.8j #2647: Driving with no GPS MUST NOT leak stale FSM `car` or fallback `nearestVehicle` target!")
 
         let resPns = WorldModelV3Pipeline.resolveFallbackLockedTarget(
             fsmTarget: nil, s1State: .inVehicle, route: pnsRoute, hasGps: true, minimapNavSteer: 0.2, nearestVehicle: nearCar
@@ -5385,5 +5401,175 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertGreaterThan(snapBay.dynCells, 0, "Precondition: adjacent-bay parked van at lat=+2.50m must still be visible as dynCells > 0")
         XCTAssertGreaterThanOrEqual(snapBay.fwdArcClearM[3], 7.0,
                                     "BEV V3.8i #2634: Parked van in right bay (`lat=+2.50m`) MUST NOT choke straight driveway (got \(snapBay.fwdArcClearM))")
+    }
+
+    /// BEV V3.8j (#2647 + #2652): False `in_vehicle` On-Foot Hard Veto + L2 Aim Hysteresis + Stale `Target Car` Suppression + Sky-Zenith False `in_water` Guard!
+    ///   - (A) Vic's exact `23:40` screenshot (`人 96` standing foreground `x∈[0.35..0.55], y∈[0.30..0.99]`, burgundy parked car
+    ///         `lowerCenterVehFrac=0.25, nearestVehArea=0.12, probs[3]=0.58, l2=0.32`, real E316 OCR `["半总","警告","遊客","O"]`,
+    ///         even with on-foot camera-pan/minimap spikes `mot=51.5, mm=10.7, flow=0.018`!) MUST classify `.onFoot` (NEVER `.inVehicle`!),
+    ///         including when `wasInVehicle == true` (breaks sticky false-vehicle hysteresis!).
+    ///   - (B) SemSeg standing protagonist (`class 7 = Person` torso+legs in ego ROI) ALSO vetoes false `.inVehicle` independently of YOLO box!
+    ///   - (C) Real seated driving (no standing person, no NPC OCR, `probs[3]>=0.55, lowerCenterVehFrac>=0.22`) STILL enters & holds `.inVehicle`,
+    ///         and genuine high-speed forward driving (`r2=0.55, l2=0, flow=0.06, mm=5.0, mot=12.0`) overrides a stale 3s NPC OCR cache cleanly!
+    ///   - (D) `requiredS1HysteresisFrames`: `onFoot -> inVehicle` MUST NOT fast-track on `l2 = 0.32` (returns `18` frames), only on clean `r2 >= 0.25 && l2 < 0.15` (`3` frames).
+    ///   - (E) `V3MinimalFSMHost` explicit `bevTarget: null` / `{ active: false }` emits `.empty` immediately (0ms clear) + `resolveFallbackLockedTarget` suppresses stale `"car"` while driving.
+    ///   - (F) #2652 Sky-Zenith False `in_water` Guard: blue sky (`pitchDeg=+15.0°`, OR `depthClearanceCenter<=0.15`, OR `skyFrac>=0.55 && waterFrac<0.05`)
+    ///         with `probs[5]=0.85, waterSustainedFrames=20` MUST classify `.onFoot`, while real ocean swimming (`pitchDeg=-5.0°, skyFrac=0.25, depth=0.75`) STILL classifies `.inWater`!
+    func testV38jFalseInVehicleOnFootVetoL2HysteresisTargetCarClearAndSkyZenithWaterGuard() throws {
+        // (A) Exact Vic `23:40` / E316 c08 screenshot repro
+        let vicPersonBox = V3DetBox(label: "person", classIndex: 1, cx: 0.45, cy: 0.645, w: 0.20, h: 0.69, confidence: 0.96, isEgo: false)
+        XCTAssertTrue(WorldModelV3Pipeline.isStandingProtagonistBox(vicPersonBox),
+                      "Vic's `人 96` (`x∈[0.35..0.55], y∈[0.30..0.99]`) MUST be detected as standing protagonist!")
+        XCTAssertTrue(WorldModelV3Pipeline.isStandingProtagonistVisible(detections: [vicPersonBox]))
+
+        // Non-protagonist bystanders (distant small person in front of car hood or far left edge) MUST NOT trigger standing protagonist!
+        let distantPed = V3DetBox(label: "person", classIndex: 1, cx: 0.50, cy: 0.47, w: 0.08, h: 0.28, confidence: 0.88, isEgo: false)
+        let sidePed = V3DetBox(label: "person", classIndex: 1, cx: 0.16, cy: 0.65, w: 0.15, h: 0.48, confidence: 0.90, isEgo: false)
+        XCTAssertFalse(WorldModelV3Pipeline.isStandingProtagonistVisible(detections: [distantPed, sidePed]),
+                       "Distant pedestrian above hood or off-center side pedestrian MUST NOT false-trigger standing protagonist!")
+
+        // Real E316 c08 OCR (`["半总", "警告", "遊客", "O"]`) + all 8 Chinese NPC prompts MUST match `isOnFootNpcInteractionPrompt`,
+        // while vehicle door / passenger seat / Pay 'n' Spray sell / pause menus MUST NOT false-match!
+        XCTAssertTrue(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["半总", "警告", "遊客", "O"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["平息 ✕", "警告 □", "遊客 L2"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["問候"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["挑釁"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["對峙"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["威脅"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["搶劫"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["換座位", "觀看"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["複製鑰匙", "破窗"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["出售載具", "給點顏色"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(["警告", "覆寫遊戲存檔", "返回"]))
+
+        var vicProbs = Array(repeating: 0.02, count: 13)
+        vicProbs[3] = 0.58 // false high `is_in_vehicle` next to burgundy car
+        vicProbs[4] = 0.36 // suppressed `is_on_foot`
+        let vicHintsNpc = V3RuleHints(minimapVisible: true, isOnFootNpcPrompt: true)
+        let vicHintsNoOcr = V3RuleHints(minimapVisible: true, isOnFootNpcPrompt: false)
+
+        // (A1) Both standing protagonist AND NPC OCR with real E316 L2-zoom motion/minimap spikes (`mot=51.5, mm=10.7, flow=0.018, l2=0.32`) -> MUST be `.onFoot`!
+        let stateVicBoth = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: vicProbs, waterSustainedFrames: 0,
+            roadFrac: 0.30, vehFrac: 0.16, lowerCenterVehFrac: 0.25, nearestVehArea: 0.12,
+            depthClearanceCenter: 0.65, wasInVehicle: false, ruleHints: vicHintsNpc,
+            protagonistStandingVisible: true, minimapDiff: 10.7, motionEma: 51.5, flowMagMean: 0.018, r2Norm: 0.0, l2Norm: 0.32
+        )
+        XCTAssertEqual(stateVicBoth, .onFoot, "Vic's exact screenshot (`人 96` + burgundy car + `警告/遊客` + `L2=0.32`) MUST classify `.onFoot`!")
+
+        // (A2) Standing protagonist ALONE (before OCR finishes on frame 1!) even when `wasInVehicle == true` -> MUST break false stayInVehicleHysteresis!
+        let stateVicPersonOnly = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: vicProbs, waterSustainedFrames: 0,
+            roadFrac: 0.30, vehFrac: 0.16, lowerCenterVehFrac: 0.25, nearestVehArea: 0.12,
+            depthClearanceCenter: 0.65, wasInVehicle: true, ruleHints: vicHintsNoOcr,
+            protagonistStandingVisible: true, minimapDiff: 14.3, motionEma: 22.6, flowMagMean: 0.016, r2Norm: 0.0, l2Norm: 0.0
+        )
+        XCTAssertEqual(stateVicPersonOnly, .onFoot, "Standing protagonist ALONE must hard-veto `strongLowerEgoCar` & `stayInVehicleHysteresis` even with E316 mm=14.3/mot=22.6 spikes!")
+
+        // (A3) On-foot NPC OCR ALONE (even if YOLO missed person box on a close L2 zoom!) -> MUST classify `.onFoot`!
+        let stateVicOcrOnly = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: vicProbs, waterSustainedFrames: 0,
+            roadFrac: 0.30, vehFrac: 0.16, lowerCenterVehFrac: 0.25, nearestVehArea: 0.12,
+            depthClearanceCenter: 0.65, wasInVehicle: true, ruleHints: vicHintsNpc,
+            protagonistStandingVisible: false, minimapDiff: 8.5, motionEma: 44.0, flowMagMean: 0.012, r2Norm: 0.0, l2Norm: 0.32
+        )
+        XCTAssertEqual(stateVicOcrOnly, .onFoot, "On-foot NPC OCR (`警告/遊客`) ALONE must hard-veto `.inVehicle` while holding L2!")
+
+        // (B) SemSeg `Person` (class 7) torso + legs in ego ROI (`x∈[35%..55%], y∈[30%..99%]`) computes `egoPersonFrac >= 0.16 && lowerEgoPersonFrac >= 0.12`
+        let (_, semVic, _, _) = try makeOpenRoadFrame(dataType: .float16)
+        // Paint Vic's standing Jason silhouette (class 7) at `x∈[90..142] (35%..55%), y∈[44..142] (30%..99%)`
+        setSemRect(semVic, cls: 7, x0: 90, x1: 142, y0: 44, y1: 142, logitHi: 7.0)
+        let semStatsVic = WorldModelV3Pipeline.computeSemSegStats(semVic)
+        XCTAssertGreaterThanOrEqual(semStatsVic.egoPersonFrac, 0.16, "SemSeg egoPersonFrac MUST capture standing Jason silhouette (got \(semStatsVic.egoPersonFrac))")
+        XCTAssertGreaterThanOrEqual(semStatsVic.lowerEgoPersonFrac, 0.12, "SemSeg lowerEgoPersonFrac MUST capture standing Jason legs (got \(semStatsVic.lowerEgoPersonFrac))")
+        XCTAssertTrue(WorldModelV3Pipeline.isStandingProtagonistVisible(
+            detections: [], egoPersonFrac: semStatsVic.egoPersonFrac, lowerEgoPersonFrac: semStatsVic.lowerEgoPersonFrac
+        ), "SemSeg standing Jason silhouette MUST trigger `isStandingProtagonistVisible` even with empty YOLO detections!")
+
+        // (C) Positive control: Real seated driving (no standing person, no NPC OCR) STILL enters & holds `.inVehicle`!
+        var driveProbs = Array(repeating: 0.02, count: 13)
+        driveProbs[3] = 0.62
+        driveProbs[4] = 0.12
+        let stateRealDrive = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: driveProbs, waterSustainedFrames: 0,
+            roadFrac: 0.34, vehFrac: 0.24, lowerCenterVehFrac: 0.28, nearestVehArea: 0.18,
+            depthClearanceCenter: 0.72, wasInVehicle: false, ruleHints: vicHintsNoOcr,
+            protagonistStandingVisible: false, minimapDiff: 0.0, motionEma: 0.2, flowMagMean: 0.002, r2Norm: 0.0, l2Norm: 0.0
+        )
+        XCTAssertEqual(stateRealDrive, .inVehicle, "Real seated car (stationary or moving, no standing person/NPC OCR) MUST still enter `.inVehicle`!")
+
+        // Genuine high-speed forward driving (`r2=0.55, l2=0, flow=0.06, mm=5.0, mot=12.0`) overrides stale 3s NPC OCR cache cleanly!
+        let stateStaleOcrHighSpeed = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: driveProbs, waterSustainedFrames: 0,
+            roadFrac: 0.38, vehFrac: 0.26, lowerCenterVehFrac: 0.30, nearestVehArea: 0.20,
+            depthClearanceCenter: 0.80, wasInVehicle: true, ruleHints: vicHintsNpc,
+            protagonistStandingVisible: false, minimapDiff: 5.0, motionEma: 12.0, flowMagMean: 0.060, r2Norm: 0.55, l2Norm: 0.0
+        )
+        XCTAssertEqual(stateStaleOcrHighSpeed, .inVehicle, "High-speed forward driving MUST override a stale 3s NPC OCR cache!")
+
+        // (D) `requiredS1HysteresisFrames`: `L2 = 0.32` MUST NOT fast-track `onFoot -> inVehicle`!
+        XCTAssertEqual(WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .inVehicle, r2Norm: 0.0, l2Norm: 0.32), 18)
+        XCTAssertEqual(WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .inVehicle, r2Norm: 0.20, l2Norm: 0.0), 18)
+        XCTAssertEqual(WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .inVehicle, r2Norm: 0.25, l2Norm: 0.32), 18)
+        XCTAssertEqual(WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .inVehicle, r2Norm: 0.30, l2Norm: 0.0), 3)
+
+        // (E) `V3MinimalFSMHost` explicit `bevTarget: null` emits `.empty` immediately (0ms clear, ignores stale `__FSM_BEV_TARGET__`)!
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let guardsJS = try String(contentsOf: projectRoot.appendingPathComponent("config/fsm/static_guards.js"), encoding: .utf8)
+        let clearTargetJS = """
+        registerSkill("clear_bev_target_test", function*(ctx) {
+          globalThis.__FSM_BEV_TARGET__ = { fwdM: 10.0, latM: 1.0, kind: "car", label: "Target Car" };
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.25, l2: 0, tag: "drive_clear", bevTarget: null };
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [clearTargetJS], entrySkill: "clear_bev_target_test").get()
+        let clearRes = host.step(obs: MinimalObs(s1: "in_vehicle", motion: 2.0, zDelta: 0.0, dt: 0.05, engineRunning: true, mlAct: MinimalAction(), rawFrame: nil))
+        let clearedTarget = try XCTUnwrap(clearRes.action.bevTarget, "Explicit `bevTarget: null` MUST emit `.empty` rather than `nil` so 1.5s TTL clears immediately!")
+        XCTAssertFalse(clearedTarget.active, "Explicit `bevTarget: null` MUST yield inactive `.empty` target!")
+
+        // (F) #2652 Sky-Zenith False `in_water` Guard (`pitchDeg >= +10°`, `depth <= 0.15`, or `skyFrac >= 0.55 && waterFrac < 0.05`)
+        var skyWaterProbs = Array(repeating: 0.01, count: 13)
+        skyWaterProbs[5] = 0.85 // neural false `is_in_water` on pure blue sky!
+        skyWaterProbs[4] = 0.35
+
+        let stateSkyPitch = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: skyWaterProbs, waterSustainedFrames: 20,
+            roadFrac: 0.01, vehFrac: 0.02, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.55, wasInVehicle: false, ruleHints: vicHintsNoOcr,
+            cameraPitchDeg: 15.0, skyFrac: 0.40, waterFrac: 0.0
+        )
+        XCTAssertEqual(stateSkyPitch, .onFoot, "BEV V3.8j #2652: Blue sky at `pitchDeg=+15.0°` MUST classify `.onFoot`, NEVER `.inWater`!")
+
+        let stateSkyDepth = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: skyWaterProbs, waterSustainedFrames: 20,
+            roadFrac: 0.01, vehFrac: 0.02, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.12, wasInVehicle: false, ruleHints: vicHintsNoOcr,
+            cameraPitchDeg: 2.0, skyFrac: 0.30, waterFrac: 0.0
+        )
+        XCTAssertEqual(stateSkyDepth, .onFoot, "BEV V3.8j #2652: Zero-depth blue sky (`depthClearanceCenter=0.12 <= 0.15`) MUST NOT classify `.inWater`!")
+
+        // E316 sky-zenith rows [43..44]: `pitchDeg=+3.74°`, horizon at bottom (`skyFrac >= 0.55, waterFrac = 0.0`) -> MUST be `.onFoot`!
+        let (_, semSkyZenith, _, _) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semSkyZenith, cls: 1, x0: 0, x1: 255, y0: 0, y1: 120, logitHi: 7.0)
+        let skyStats = WorldModelV3Pipeline.computeSemSegStats(semSkyZenith)
+        XCTAssertGreaterThanOrEqual(skyStats.skyFrac, 0.70)
+        let stateSkyDom = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: skyWaterProbs, waterSustainedFrames: 20,
+            roadFrac: 0.01, vehFrac: 0.02, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.40, wasInVehicle: false, ruleHints: vicHintsNoOcr,
+            cameraPitchDeg: 3.74, skyFrac: skyStats.skyFrac, waterFrac: 0.0
+        )
+        XCTAssertEqual(stateSkyDom, .onFoot, "BEV V3.8j #2652: Sky-dominated zenith frame (`skyFrac>=0.55, waterFrac=0`) MUST classify `.onFoot`, NEVER `.inWater`!")
+
+        // Positive control: Real ocean swimming (`pitchDeg=-5.0°, skyFrac=0.25, depth=0.75`) STILL classifies `.inWater`!
+        let stateRealOcean = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: skyWaterProbs, waterSustainedFrames: 12,
+            roadFrac: 0.0, vehFrac: 0.0, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.75, wasInVehicle: false, ruleHints: vicHintsNoOcr,
+            cameraPitchDeg: -5.0, skyFrac: 0.25, waterFrac: 0.0
+        )
+        XCTAssertEqual(stateRealOcean, .inWater, "Real ocean swimming (`pitchDeg=-5.0°, skyFrac=0.25, depth=0.75`) MUST still classify `.inWater`!")
     }
 }

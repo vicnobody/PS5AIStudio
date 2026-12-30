@@ -1039,12 +1039,15 @@ public final class V3MinimalFSMHost {
         act.buttons = (a["buttons"] as? [String]) ?? []
         act.tag = (a["tag"] as? String) ?? "fsm"
 
-        // BEV V3.8e (#2521): Parse optional `bevTarget` from action dict (or `globalThis.__FSM_BEV_TARGET__` fallback)
-        let parseBevTarget: ([String: Any]?) -> V3BEVLockedTarget? = { raw in
-            guard let raw else { return nil }
+        // BEV V3.8e (#2521) / V3.8j (#2647): Parse optional `bevTarget` from action dict (or `globalThis.__FSM_BEV_TARGET__` fallback).
+        // Explicit `bevTarget: null` or `{ active: false }` emits `.empty` immediately so stale on-foot targets clear on tick 0!
+        let parseBevTarget: (Any?) -> V3BEVLockedTarget? = { rawAny in
+            guard let rawAny else { return nil }
+            if rawAny is NSNull { return .empty }
+            guard let raw = rawAny as? [String: Any] else { return nil }
             let activeFlag = (raw["active"] as? Bool) ?? true
-            guard activeFlag,
-                  let fwd = (raw["fwdM"] as? NSNumber)?.doubleValue,
+            if !activeFlag { return .empty }
+            guard let fwd = (raw["fwdM"] as? NSNumber)?.doubleValue,
                   let lat = (raw["latM"] as? NSNumber)?.doubleValue,
                   fwd.isFinite, lat.isFinite else {
                 return nil
@@ -1053,11 +1056,11 @@ public final class V3MinimalFSMHost {
             let label = (raw["label"] as? String) ?? ""
             return V3BEVLockedTarget(active: true, fwdM: fwd, latM: lat, kind: kind, label: label)
         }
-        if let parsedActionTarget = parseBevTarget(a["bevTarget"] as? [String: Any]) {
-            act.bevTarget = parsedActionTarget
+        if a.keys.contains("bevTarget") {
+            act.bevTarget = parseBevTarget(a["bevTarget"])
         } else if let globalTargetVal = ctx.objectForKeyedSubscript("__FSM_BEV_TARGET__"),
                   !globalTargetVal.isUndefined, !globalTargetVal.isNull {
-            act.bevTarget = parseBevTarget(globalTargetVal.toDictionary() as? [String: Any])
+            act.bevTarget = parseBevTarget(globalTargetVal.toDictionary())
         }
 
         // BEV V3.8g (#2575): Parse optional `bevPath` (`[[fwdM, latM], ...]`, max 16 pts) from action dict or `globalThis.__FSM_BEV_PATH__`

@@ -443,6 +443,7 @@ public final class NativePS5StudioModel: ObservableObject {
         var isLockedDoorPrompt: Bool = false
         var isHoodOrTrunkPrompt: Bool = false
         var isPassengerSeatPrompt: Bool = false
+        var isOnFootNpcPrompt: Bool = false
     }
     private let v3FrameGate = V3EventFrameGate()
 
@@ -1780,7 +1781,7 @@ public final class NativePS5StudioModel: ObservableObject {
             while true {
                 let keepGoing = autoreleasepool { () -> Bool in
                     let hasNativeBEVSubLoop = wmRef.previewRelay.hasLivePreviewSubscriber
-                    let job: (pb: CVPixelBuffer, seq: UInt64, passive: Bool, projDir: String, explicitQTE: String, mapSearchRunning: Bool, payNSpraySellMenu: Bool, isKeyClonerDoorMenu: Bool, isLockedDoorPrompt: Bool, isHoodOrTrunkPrompt: Bool, isPassengerSeatPrompt: Bool)? = gate.lock.withLock {
+                    let job: (pb: CVPixelBuffer, seq: UInt64, passive: Bool, projDir: String, explicitQTE: String, mapSearchRunning: Bool, payNSpraySellMenu: Bool, isKeyClonerDoorMenu: Bool, isLockedDoorPrompt: Bool, isHoodOrTrunkPrompt: Bool, isPassengerSeatPrompt: Bool, isOnFootNpcPrompt: Bool)? = gate.lock.withLock {
                         guard gate.autoRunActive, let pb = gate.latestPB, gate.latestSeq != gate.lastDispatchedSeq else {
                             gate.inFlight = false
                             return nil
@@ -1805,7 +1806,8 @@ public final class NativePS5StudioModel: ObservableObject {
                             pb, seq, gate.passivePreviewOnly, gate.projDir, gate.explicitQTE,
                             gate.mapSearchRunning, gate.payNSpraySellMenu,
                             gate.isKeyClonerDoorMenu, gate.isLockedDoorPrompt,
-                            gate.isHoodOrTrunkPrompt, gate.isPassengerSeatPrompt
+                            gate.isHoodOrTrunkPrompt, gate.isPassengerSeatPrompt,
+                            gate.isOnFootNpcPrompt
                         )
                     }
                     guard let job else { return false }
@@ -1840,7 +1842,8 @@ public final class NativePS5StudioModel: ObservableObject {
                         isKeyClonerDoorMenu: job.isKeyClonerDoorMenu,
                         isLockedDoorPrompt: job.isLockedDoorPrompt,
                         isHoodOrTrunkPrompt: job.isHoodOrTrunkPrompt,
-                        isPassengerSeatPrompt: job.isPassengerSeatPrompt
+                        isPassengerSeatPrompt: job.isPassengerSeatPrompt,
+                        isOnFootNpcPrompt: job.isOnFootNpcPrompt
                     )
 
                     let stepT0 = CFAbsoluteTimeGetCurrent()
@@ -2460,6 +2463,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 let isLockedDoorNow = V3OCRPromptClassifier.hasLockedDoorPrompt(ocrLinesNow)
                 let isHoodOrTrunkNow = V3OCRPromptClassifier.isHoodOrTrunkPrompt(ocrLinesNow)
                 let isPassengerSeatNow = V3OCRPromptClassifier.isPassengerSeatPrompt(ocrLinesNow)
+                let isOnFootNpcPromptNow = V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(ocrLinesNow)
                 let qteSnap: String = {
                     if v3LiveOCRQTEType == "key_cloner" && isKeyClonerMenuNow { return "" }
                     return (v3LiveOCRQTEType != "none") ? v3LiveOCRQTEType : ""
@@ -2525,6 +2529,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     v3FrameGate.isLockedDoorPrompt = isLockedDoorNow
                     v3FrameGate.isHoodOrTrunkPrompt = isHoodOrTrunkNow
                     v3FrameGate.isPassengerSeatPrompt = isPassengerSeatNow
+                    v3FrameGate.isOnFootNpcPrompt = isOnFootNpcPromptNow
                     if let pb = pbNow {
                         if v3FrameGate.latestPB == nil || (v3FrameGate.latestPB! !== pb) {
                             let missed = (v3FrameGate.latestPB != nil)
@@ -3322,8 +3327,9 @@ public final class NativePS5StudioModel: ObservableObject {
         }
         var reqs: [VNRecognizeTextRequest] = []
         if bottomRightOnly {
-            // Stage-5.6.6: Tight bottom-right prompt ROI (`換座位 ⇨` / `觀看 R3` / payout toast) for stationary in_vehicle!
-            reqs.append(makeReq(CGRect(x: 0.74, y: 0.005, width: 0.26, height: 0.18)))
+            // Stage-5.6.6 / BEV V3.8j (#2647): Bottom-right prompt ROI (`換座位 ⇨` / `觀看 R3` / payout toast /
+            // 3-row NPC focus menu `平息 ✕ / 警告 □ / 遊客 L2`) for stationary in_vehicle / false-in-vehicle veto!
+            reqs.append(makeReq(CGRect(x: 0.72, y: 0.005, width: 0.28, height: 0.26)))
         } else if includeStealDoorPrompt && !includeMapCard && !includeShopAndPayout {
             if includeCombatGrappleToast {
                 // BEV V3.8g (#2565/#2575): On-foot combat grapple ROI covering BOTH lower-center/right action prompt
@@ -3348,8 +3354,8 @@ public final class NativePS5StudioModel: ObservableObject {
             if includeShopAndPayout {
                 // Stage-5.6.4b: Bottom-left shop row description (`出售載具賺錢` / `可出售` / `更換車牌...`)
                 reqs.append(makeReq(CGRect(x: 0.00, y: 0.01, width: 0.38, height: 0.24)))
-                // Stage-5.6.4b / 5.6.6: Bottom-right Pay 'n' Spray payout toast & passenger-seat prompt (`已元交您 $2,230`, `換座位`, `觀看`)
-                reqs.append(makeReq(CGRect(x: 0.74, y: 0.005, width: 0.26, height: 0.18)))
+                // Stage-5.6.4b / 5.6.6 / BEV V3.8j (#2647): Bottom-right Pay 'n' Spray payout toast, passenger-seat & NPC focus menu (`平息/警告/遊客`)
+                reqs.append(makeReq(CGRect(x: 0.72, y: 0.005, width: 0.28, height: 0.26)))
             }
         }
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, options: [:])

@@ -88,7 +88,7 @@ struct V3BEVOccupancyViewportCard: View {
                 if bev.isOnFootMode {
                     badge("🚶步行", fg: Color(red: 0.45, green: 0.96, blue: 1.0), bg: Color.cyan.opacity(0.22))
                 }
-                if bev.lockedTarget.active {
+                if bev.lockedTarget.active && !(!bev.isOnFootMode && bev.lockedTarget.kind == "car") {
                     let tgt = bev.lockedTarget
                     let tgtDist = hypot(tgt.fwdM, tgt.latM)
                     let tgtIcon: String = (tgt.kind == "car") ? "🚗" : (tgt.kind == "paynspray" ? "🔧" : "📍")
@@ -349,7 +349,7 @@ struct V3BEVOccupancyViewportCard: View {
             Text(bev.isOnFootMode ? "▲ 鏡頭前方 · 步行跟隨\(faceSuffix)\(followTag)" : "▲ 鏡頭前方 · 車頭跟隨\(followTag)")
                 .font(.system(size: 8.2, weight: .bold, design: .monospaced))
                 .foregroundColor(isManualOrbit ? Color(red: 1.0, green: 0.84, blue: 0.42) : Color(red: 0.72, green: 0.98, blue: 1.0))
-            if bev.lockedTarget.active {
+            if bev.lockedTarget.active && !(!bev.isOnFootMode && bev.lockedTarget.kind == "car") {
                 let tgt = bev.lockedTarget
                 let dist = hypot(tgt.fwdM, tgt.latM)
                 let col: Color = (tgt.kind == "car") ? Color(red: 1.0, green: 0.84, blue: 0.16)
@@ -1979,7 +1979,7 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
-                if lockedTarget.active {
+                if lockedTarget.active && !(out.s1.state == .inVehicle && lockedTarget.kind == "car") {
                     let dist = hypot(lockedTarget.fwdM, lockedTarget.latM)
                     let tCol: Color = (lockedTarget.kind == "car") ? Color(red: 1.0, green: 0.84, blue: 0.16)
                         : (lockedTarget.kind == "paynspray" ? Color(red: 1.0, green: 0.36, blue: 0.90) : .cyan)
