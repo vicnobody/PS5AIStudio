@@ -1031,6 +1031,44 @@
     const initCorridor = readCorridor9(ctx.obs);
     let sweepDir = computeCorridorSearchGuidance(initCorridor, 1.0).panSign;
     let sweepPhaseSec = 0.0;
+    // FSM v230i (#2521 + #2524): Rolling-Horizon Frontier Waypoint + Active Peripheral Look-Around Sweeps!
+    let frontierGoal = null;
+    let frontierAgeSec = 0.0;
+    let frontierReplans = 0;
+    let frontierLookPhaseSec = 0.0;
+    let frontierLookDir = sweepDir >= 0 ? 1.0 : -1.0;
+    let frontierPrevRx = 0.0;
+    let frontierPivotActive = false;
+
+    function publishLockTargetBeacon(beaconOrNull) {
+      const pub = globalThis.__FSM_BEV_TARGET_PUB__ || globalThis.__FSM_BEV_TOPO__;
+      if (pub && typeof pub.publishBevTarget === "function") {
+        return pub.publishBevTarget(beaconOrNull);
+      }
+      globalThis.__FSM_BEV_TARGET__ = beaconOrNull && beaconOrNull.active ? beaconOrNull : null;
+      return globalThis.__FSM_BEV_TARGET__;
+    }
+
+    function publishLockedCarBeacon(curObs) {
+      const pub = globalThis.__FSM_BEV_TARGET_PUB__ || globalThis.__FSM_BEV_TOPO__;
+      if (pub && typeof pub.estimateCarTargetBeacon === "function") {
+        return pub.estimateCarTargetBeacon(curObs, track);
+      }
+      return null;
+    }
+
+    function extractBevGridForFrontier(bevObj) {
+      if (!bevObj || typeof bevObj !== "object") return null;
+      const mpc = globalThis.__FSM_LATTICE_MPC__;
+      if (mpc && typeof mpc.extractGrid === "function") {
+        const g = mpc.extractGrid(bevObj);
+        if (g) return g;
+      }
+      if (bevObj.grid && (bevObj.grid.length === 112 * 64 || bevObj.grid.length === 96 * 64)) {
+        return { data: bevObj.grid, w: 64, h: bevObj.grid.length / 64 };
+      }
+      return null;
+    }
 
     function lockOrUpdateTrack(det, dt, alphaOverride) {
       const alpha = !track.locked
@@ -4226,10 +4264,16 @@
         let outRx = smoothPanRx;
         let outButtons = [];
         let outTag = "pos:lock_acquire_target";
+        let outBevTarget = null;
+        const bevAcq = readObsBevLock(obs);
+        const bevGridAcq = extractBevGridForFrontier(bevAcq);
+        const hasLive3dBevAcq = Boolean(bevAcq && (bevAcq.bev3dVoxelActive === true || bevGridAcq !== null));
+        const pubFrontier = globalThis.__FSM_BEV_TARGET_PUB__ || globalThis.__FSM_BEV_TOPO__;
         if (acquireUnstickLeftSec > 0.0) {
           walkLx = round4(clamp(sweepDir * 0.75, -0.80, 0.80));
           walkLy = 0.55; // step back & pivot away from wall/pillar
           outRx = round4(clamp(sweepDir * 0.42, -0.44, 0.44));
+          frontierGoal = null;
         } else if (courtyardNoRoadSec >= 6.0 && guide.centerClear) {
           // Deepest-corridor straight breakout out of pedestrian mall / courtyard (zero radar oscillation!)
           let deepIdx = 4;
@@ -4244,9 +4288,91 @@
           outRx = round4(clamp(xDeep * 0.32, -0.35, 0.35));
           outButtons = ["cross"];
           outTag = "pos:courtyard_exit_sprint";
+          frontierGoal = null;
         } else if (guide.centerClear) {
-          walkLy = o.acquireWalkLy;
-          walkLx = round4(clamp(guide.xStar * 0.55, -0.45, 0.45));
+          // FSM v230i (#2521 + #2524): Rolling-Horizon Goal-Driven Frontier Exploration + Periodic Look-Around!
+          // Never wander aimlessly or stop at the waypoint — pick a concrete distant open frontier `(8-20m, walkedFlat==0)`,
+          // publish `bevTarget` (`kind: "waypoint"`), run smoothly toward it, and re-plan the NEXT frontier while running
+          // once within `<= 4.5m` or every `2.8s` (while sweeping `rx` periodically within K6 `[-0.45,+0.45]` to map 360°!).
+          if (pubFrontier && typeof pubFrontier.selectFrontierWaypoint === "function") {
+            const curFrontBlocked = Boolean(
+              frontierGoal && frontierGoal.active && bevAcq &&
+              Number.isFinite(Number(bevAcq.bestFwdClearM)) && Number(bevAcq.bestFwdClearM) < 2.5
+            );
+            const needReplan = Boolean(
+              !frontierGoal ||
+              !frontierGoal.active ||
+              frontierGoal.distM <= 4.5 ||
+              frontierAgeSec >= 2.8 ||
+              curFrontBlocked
+            );
+            if (needReplan) {
+              const nextWp = pubFrontier.selectFrontierWaypoint(bevGridAcq, obs, corridor, { prevGoal: frontierGoal });
+              if (nextWp && nextWp.active) {
+                frontierGoal = nextWp;
+                frontierAgeSec = 0.0;
+                frontierReplans++;
+              }
+            }
+          }
+          if (frontierGoal && frontierGoal.active) {
+            outBevTarget = publishLockTargetBeacon({
+              active: true,
+              fwdM: frontierGoal.fwdM,
+              latM: frontierGoal.latM,
+              kind: "waypoint",
+              label: frontierGoal.label || ("Frontier " + Math.round(frontierGoal.distM) + "m"),
+            });
+          }
+          if (hasLive3dBevAcq && frontierGoal && frontierGoal.active) {
+            const fBear = Math.atan2(frontierGoal.latM, frontierGoal.fwdM);
+            const bevFwdClrNow = (bevAcq && Number.isFinite(Number(bevAcq.bestFwdClearM)))
+              ? Number(bevAcq.bestFwdClearM)
+              : 9.0;
+            const enterPivotBackout = Boolean(
+              frontierGoal.fwdM < 1.5 ||
+              Math.abs(fBear) > 1.15 ||
+              bevFwdClrNow < 2.2
+            );
+            const exitPivotBackout = Boolean(
+              frontierGoal.fwdM >= 1.5 &&
+              Math.abs(fBear) <= 0.85 &&
+              bevFwdClrNow >= 2.2
+            );
+            if (enterPivotBackout) frontierPivotActive = true;
+            else if (exitPivotBackout) frontierPivotActive = false;
+            if (frontierPivotActive) {
+              const pivSign = Math.abs(frontierGoal.latM) >= 0.15
+                ? (frontierGoal.latM >= 0 ? 1.0 : -1.0)
+                : (fBear >= 0 ? 1.0 : -1.0);
+              walkLy = (frontierGoal.fwdM < 0 || bevFwdClrNow < 1.8) ? 0.35 : 0.0;
+              walkLx = round4(pivSign * 0.75);
+              outRx = round4(pivSign * 0.42);
+              frontierPrevRx = outRx;
+              prevRx = outRx;
+              outButtons = [];
+              outTag = "pos:lock_frontier_explore";
+            } else {
+              walkLy = -0.95;
+              walkLx = round4(clamp((fBear / 0.85) * 0.65, -0.70, 0.70));
+              // Active look-around while running: 1.4s align toward frontier -> 1.2s smooth L/R peripheral sweep (`|rx| <= 0.43`, 0 K6!)
+              if (frontierLookPhaseSec < 1.4) {
+                const alignRx = clamp(fBear * 0.55, -0.43, 0.43);
+                outRx = round4(clamp(0.55 * alignRx + 0.45 * frontierPrevRx, -0.43, 0.43));
+              } else {
+                const sweepTargetRx = frontierLookDir * 0.42;
+                outRx = round4(clamp(0.55 * sweepTargetRx + 0.45 * frontierPrevRx, -0.43, 0.43));
+              }
+              frontierPrevRx = outRx;
+              prevRx = outRx;
+              outButtons = ["cross"];
+              outTag = "pos:lock_frontier_explore";
+            }
+          } else {
+            frontierPivotActive = false;
+            walkLy = o.acquireWalkLy;
+            walkLx = round4(clamp(guide.xStar * 0.55, -0.45, 0.45));
+          }
         } else {
           // Facing wall/pillar in dark garage: NEVER freeze at lx=0, ly=0! Pivot smoothly toward open side!
           const uL = corridor.hood[0];
@@ -4256,6 +4382,10 @@
           walkLx = round4(clamp(openSign * 0.72, -0.78, 0.78));
           walkLy = uC < 0.22 ? 0.35 : -0.35;
           outRx = round4(clamp(openSign * 0.42, -0.44, 0.44));
+          frontierGoal = null;
+          frontierPivotActive = false;
+          outBevTarget = null;
+          publishLockTargetBeacon(null);
         }
 
         // Stage-5.3 Fast Pass-By Caution & Pit Stop 78 (#818 c01..c04 Highway Overpass Walk-Off Guard):
@@ -4314,6 +4444,10 @@
           outRx = round4(repelSignPc * 0.35);
           outButtons = [];
           outTag = "pos:repel_own_personal_car";
+          frontierGoal = null;
+          frontierPivotActive = false;
+          outBevTarget = null;
+          publishLockTargetBeacon(null);
         } else if (noCarRoadBiasSec >= 15.0 && guide.centerClear) {
           let streetBiasSign = 0.0;
           if (roadLeftTrack !== null && roadRightTrack !== null && Math.abs(roadRightTrack - roadLeftTrack) >= 0.10) {
@@ -4332,6 +4466,9 @@
             walkLy = -0.85;
             outRx = round4(clamp(streetBiasSign * 0.30, -0.40, 0.40));
             outButtons = [];
+            outTag = "pos:lock_acquire_target";
+            outBevTarget = null;
+            publishLockTargetBeacon(null);
           }
         } else if (fastTrafficOnlySec >= o.highwayExitAfterSec && guide.centerClear) {
           const leftCurbR = corridor.R[0] + corridor.R[1];
@@ -4342,9 +4479,12 @@
           outRx = round4(clamp(curbExitSign * 0.28, -0.42, 0.42));
           outButtons = [];
           outTag = "pos:highway_ramp_curb_exit";
+          outBevTarget = null;
+          publishLockTargetBeacon(null);
         } else if (s53Acq.onlyFastPassBy && walkLy < -0.25) {
           walkLy = -0.25;
           outButtons = [];
+          outTag = "pos:lock_acquire_target";
         }
 
         // Stage-5.2 + Pit Stop 70 (#791) + v184 (E214 c17 waterfront park seawall drop-in cure!):
@@ -4374,14 +4514,24 @@
           walkLy = round4(geoAcq.waterAhead >= 0.50 ? 0.50 : (geoAcq.waterAhead >= 0.30 || waterCliffBackoutLatched ? Math.max(0.0, geoAcq.cliffLy) : geoAcq.cliffLy));
           outRx = round4(geoAcq.cliffRx);
           outButtons = [];
+          if (outTag === "pos:lock_frontier_explore") outTag = "pos:lock_acquire_target";
+          frontierGoal = null;
+          frontierPivotActive = false;
+          outBevTarget = null;
+          publishLockTargetBeacon(null);
         } else if (!geoAcq && waterEdgeMemorySec > 0.0) {
           walkLx = round4(lastWaterEdgeSafeSign * 0.85);
           walkLy = 0.0;
           outRx = round4(lastWaterEdgeSafeSign * 0.42);
           outButtons = [];
+          if (outTag === "pos:lock_frontier_explore") outTag = "pos:lock_acquire_target";
+          frontierGoal = null;
+          frontierPivotActive = false;
+          outBevTarget = null;
+          publishLockTargetBeacon(null);
         }
 
-        yield {
+        const acqYieldAct = {
           lx: walkLx,
           ly: round4(walkLy),
           rx: outRx,
@@ -4392,10 +4542,31 @@
           stage: "on_foot",
           tag: outTag,
         };
+        if (outBevTarget) acqYieldAct.bevTarget = outBevTarget;
+        yield acqYieldAct;
         const dt = stepDt(ctx.obs);
         totalElapsed += dt;
         acquireSec += dt;
         sweepPhaseSec += dt;
+        // Rolling-horizon waypoint dead-reckoning + look-around cycle advance while running
+        if (frontierGoal && frontierGoal.active) {
+          frontierAgeSec += dt;
+          frontierLookPhaseSec += dt;
+          if (frontierLookPhaseSec >= 2.6) {
+            frontierLookPhaseSec = 0.0;
+            frontierLookDir = -frontierLookDir;
+          }
+          const runStepM = (walkLy <= -0.5) ? ((outButtons.indexOf("cross") >= 0 ? 4.2 : 2.6) * dt) : 0.0;
+          const dYawF = outRx * 1.35 * dt;
+          const cosY = Math.cos(-dYawF);
+          const sinY = Math.sin(-dYawF);
+          const shiftedFwd = frontierGoal.fwdM - runStepM;
+          const shiftedLat = frontierGoal.latM;
+          frontierGoal.fwdM = round4(shiftedFwd * cosY - shiftedLat * sinY);
+          frontierGoal.latM = round4(shiftedFwd * sinY + shiftedLat * cosY);
+          frontierGoal.distM = round4(Math.hypot(Math.max(0.0, frontierGoal.fwdM), frontierGoal.latM));
+          if (frontierGoal.fwdM <= 1.0) frontierGoal.distM = 0.0;
+        }
 
         const acqMotion = Number((ctx.obs && ctx.obs.motion) || 0);
         // v176-onfoot-canopy-marina-alcove-cure (#1479 E206 c12 60s 3-sided concrete alcove breakout):
@@ -4850,7 +5021,9 @@
           sidestepTicks += 1;
         }
 
-        yield {
+        frontierGoal = null;
+        const appCarBeacon = publishLockedCarBeacon(obs);
+        const appYieldAct = {
           lx: ctrl.lx,
           ly: ctrl.ly,
           rx: ctrl.rx,
@@ -4861,6 +5034,8 @@
           stage: "on_foot",
           tag: ctrl.sidestepping ? "pos:lock_sidestep_obstacle" : "pos:lock_approach_flank",
         };
+        if (appCarBeacon) appYieldAct.bevTarget = appCarBeacon;
+        yield appYieldAct;
 
         const dt = stepDt(ctx.obs);
         totalElapsed += dt;
@@ -5436,7 +5611,8 @@
           if (snapVeh) {
             lockOrUpdateTrack(snapVeh, safeDt(ctx.obs), 0.50);
           }
-          yield {
+          const dockCarBeacon = publishLockedCarBeacon(obs);
+          const dockYieldAct = {
             lx: 0,
             ly: 0,
             rx: 0,
@@ -5447,6 +5623,8 @@
             stage: "on_foot",
             tag: "pos:lock_dock_at_door",
           };
+          if (dockCarBeacon) dockYieldAct.bevTarget = dockCarBeacon;
+          yield dockYieldAct;
           const dt = stepDt(ctx.obs);
           settled += dt;
           dockSec += dt;

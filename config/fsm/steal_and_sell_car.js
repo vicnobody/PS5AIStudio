@@ -2875,6 +2875,7 @@
 
     function hasCredibleVehicleGps(obs) {
       if (!obs || obs.s1 === "map" || (obs.s1 === "menu" && !isFalseMenuLiveDriveMission(obs))) return false;
+      if (obs.s1 === "on_foot" && onFootSettleGpsCooldownSec > 0) return false;
       const gpsRaw = hasRealGps(obs, 0.35);
       if (!gpsRaw) return false;
       // Reject cyan water pool / shop icon / stale outside-door GPS when on foot with no ego vehicle!
@@ -2904,6 +2905,7 @@
       return true;
     }
 
+    let onFootSettleGpsCooldownSec = 0.0;
     let causalVehicleLatched = hasCredibleVehicleGps(ctx.obs);
     let sinceLastGpsTopSec = causalVehicleLatched ? 0.0 : 999.0;
     let waypointFailCooldownSec = 0;
@@ -3693,6 +3695,9 @@
         let stoleSawTallBoxy = false;
         let stoleSawRedHue = false;
         let bailedOutOwnOrNonSedanThisDriveCycle = false;
+        if (ctx.obs && ctx.obs.s1 === "in_vehicle" && onFootSettleGpsCooldownSec > 0) {
+          onFootSettleGpsCooldownSec = 0.0;
+        }
         if (hasCredibleVehicleGps(ctx.obs)) {
           causalVehicleLatched = true;
         }
@@ -3860,6 +3865,10 @@
             const dStepC = dtStep > 0 ? dtStep : safeDt(obs);
             if (postWalkawayInVehCooldownSec > 0 && dtStep > 0) {
               postWalkawayInVehCooldownSec = Math.max(0, postWalkawayInVehCooldownSec - dStepC);
+            }
+            if (onFootSettleGpsCooldownSec > 0 && dtStep > 0) {
+              if (obs.s1 === "in_vehicle") onFootSettleGpsCooldownSec = 0.0;
+              else onFootSettleGpsCooldownSec = Math.max(0, onFootSettleGpsCooldownSec - dStepC);
             }
             const evSearch = (obs.traffic && obs.traffic.egoVehicle && typeof obs.traffic.egoVehicle === "object")
               ? obs.traffic.egoVehicle
@@ -4640,6 +4649,9 @@
                 summary.targetApproach = lockRes;
                 if (lockRes && lockRes.stats && Number(lockRes.stats.elapsedSec) > 0) {
                   onFootNoVehicleSec += Number(lockRes.stats.elapsedSec);
+                  if (onFootSettleGpsCooldownSec > 0) {
+                    onFootSettleGpsCooldownSec = Math.max(0.0, onFootSettleGpsCooldownSec - Number(lockRes.stats.elapsedSec));
+                  }
                 }
                 if (lockRes && lockRes.suspectedInVehicle) {
                   summary.targetApproach = null;
@@ -7268,7 +7280,7 @@
             break;
           }
 
-          if (driveRes && (driveRes.reason === "vehicle_wedged_abandoned" || driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true || driveRes.reason === "dead_engine_bailout" || driveRes.deadEngineBailout === true)) {
+          if (driveRes && (driveRes.reason === "vehicle_wedged_abandoned" || driveRes.reason === "vehicle_flipped_abandoned" || driveRes.abandonedFlippedCar === true || driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true || driveRes.reason === "dead_engine_bailout" || driveRes.deadEngineBailout === true)) {
             // Pit Stop 119 (#974 v112-pit119) + v137-pit162 (#1125 E162 c03/c04 overturned dark car):
             // Upside-down / destroyed-engine / wedged car already exited cleanly via K6-clean △ ->
             // clear ALL vehicle latches; if currently wanted, break immediately so `evade_police_sf` sprints away on foot,
@@ -7514,9 +7526,16 @@
               driveRes.reason === "state_changed:in_combat" ||
               driveRes.reason === "survival_recovery:swim_to_shore" ||
               driveRes.reason === "false_in_vehicle_on_foot" ||
-              driveRes.reason === "false_in_vehicle_on_foot_ambient_rpm")
+              driveRes.reason === "false_in_vehicle_on_foot_ambient_rpm" ||
+              driveRes.reason === "on_foot_settle_timeout" ||
+              driveRes.reason === "stale_gps_standing_on_foot")
           ) {
-            // #435 Fix a + Pit Stop 120 (#978): ALWAYS clear vehicle latch & flags cleanly on exit to on_foot / in_combat!
+            // #435 Fix a + Pit Stop 120 (#978) + FSM v230i (Gate #52 E311 `v230_onfoot_settle_wait` 30s K5 deadlock cure):
+            // ALWAYS clear vehicle latch & flags cleanly on exit to on_foot / in_combat!
+            // On `on_foot_settle_timeout` / `stale_gps_standing_on_foot`, enforce 10s on-foot GPS re-entry cooldown!
+            if (driveRes.reason === "on_foot_settle_timeout" || driveRes.reason === "stale_gps_standing_on_foot") {
+              onFootSettleGpsCooldownSec = 10.0;
+            }
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             summary.alreadyInVehicle = false;

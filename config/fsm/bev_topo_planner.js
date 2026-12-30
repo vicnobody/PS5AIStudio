@@ -474,11 +474,363 @@
     return getDefaultTopoPlanner().plan(gridObj, opts);
   }
 
-  globalThis.__FSM_BEV_TOPO__ = {
+  // ============================================================================
+  // FSM v230i (#2521): Unified BEV Locked-Target Beacon Publisher &
+  // Rolling-Horizon Unvisited-Frontier Waypoint Selector (`walkedFlat == 0`)
+  // Exact Swift contract (`V3MinimalFSMHost.swift:982-1002`):
+  //   { active: true, fwdM, latM, kind: "car"|"waypoint"|"paynspray", label }
+  // ============================================================================
+  const VALID_BEACON_KINDS = { car: true, waypoint: true, paynspray: true };
+  const FRONTIER_RAYS_RAD = [-1.13, -0.90, -0.68, -0.45, -0.22, 0.0, 0.22, 0.45, 0.68, 0.90, 1.13];
+
+  function round2(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? Number(n.toFixed(2)) : 0.0;
+  }
+
+  function publishBevTarget(targetOrNull) {
+    if (!targetOrNull || typeof targetOrNull !== "object" || targetOrNull.active === false) {
+      globalThis.__FSM_BEV_TARGET__ = null;
+      return null;
+    }
+    const fwd = Number(targetOrNull.fwdM);
+    const lat = Number(targetOrNull.latM);
+    if (!Number.isFinite(fwd) || !Number.isFinite(lat)) {
+      globalThis.__FSM_BEV_TARGET__ = null;
+      return null;
+    }
+    const rawKind = String(targetOrNull.kind || "waypoint");
+    const kind = VALID_BEACON_KINDS[rawKind] ? rawKind : "waypoint";
+    const beacon = {
+      active: true,
+      fwdM: round2(clamp(fwd, -12.0, 32.0)),
+      latM: round2(clamp(lat, -16.0, 16.0)),
+      kind: kind,
+      label: String(targetOrNull.label || "").slice(0, 32),
+    };
+    globalThis.__FSM_BEV_TARGET__ = beacon;
+    return beacon;
+  }
+
+  function estimateCarTargetBeacon(obs, track) {
+    if (!track || !track.locked) return null;
+    const cx = clamp(readFinite(track.emaCx, 0.5), 0.04, 0.96);
+    const area = clamp(readFinite(track.emaArea, 0.04), 0.005, 0.70);
+    const tr = obs && obs.traffic && typeof obs.traffic === "object" ? obs.traffic : null;
+    const pk = tr && tr.parkedCarTarget && tr.parkedCarTarget.present === true ? tr.parkedCarTarget : null;
+    let distM;
+    if (pk && Number.isFinite(Number(pk.dist))) {
+      distM = clamp(2.0 + clamp(Number(pk.dist), 0.0, 1.0) * 20.0, 2.0, 24.0);
+    } else {
+      distM = clamp(2.6 / Math.sqrt(Math.max(area, 0.006)), 2.0, 24.0);
+    }
+    const bearingRad = clamp((cx - 0.5) * 2.0, -1.0, 1.0) * 0.66;
+    const fwdM = Math.max(1.2, distM * Math.cos(bearingRad));
+    const latM = distM * Math.sin(bearingRad);
+    const label = track.source === "stage53_parked_car" ? "Sellable Car" : "Target Car";
+    return publishBevTarget({ active: true, fwdM: fwdM, latM: latM, kind: "car", label: label });
+  }
+
+  function estimatePayNSprayTargetBeacon(obs, navSteer, topoRes) {
+    if (!obs || typeof obs !== "object") return null;
+    const rt = obs.route && typeof obs.route === "object" ? obs.route : null;
+    const gpsConf = readFinite(obs.minimapGpsConf, 0.0);
+    const gpsActive = Boolean(gpsConf >= 0.30 || obs.gpsDetected === true || (rt && rt.active === true));
+    const destInMm = Boolean(rt && rt.destInMinimap === true && Number.isFinite(Number(rt.destDistNorm)));
+    if (destInMm) {
+      const distM = clamp(2.5 + clamp(Number(rt.destDistNorm), 0.0, 1.0) * 26.0, 2.5, 30.0);
+      const bearRad = clamp(readFinite(rt.destBearing, navSteer || 0.0), -1.0, 1.0) * 1.15;
+      return publishBevTarget({
+        active: true,
+        fwdM: distM * Math.cos(bearRad),
+        latM: distM * Math.sin(bearRad),
+        kind: "paynspray",
+        label: "Pay 'n' Spray",
+      });
+    }
+    if (gpsActive) {
+      if (topoRes && topoRes.ok && Number.isFinite(Number(topoRes.carrotFwd)) && Number.isFinite(Number(topoRes.carrotLat))) {
+        const dTopo = Math.hypot(Number(topoRes.carrotFwd), Number(topoRes.carrotLat));
+        const scale = dTopo > 1.0 ? clamp(14.0 / dTopo, 1.0, 2.5) : 1.0;
+        return publishBevTarget({
+          active: true,
+          fwdM: Number(topoRes.carrotFwd) * scale,
+          latM: Number(topoRes.carrotLat) * scale,
+          kind: "paynspray",
+          label: "Pay 'n' Spray GPS",
+        });
+      }
+      const bearRad = clamp(readFinite(navSteer, 0.0), -1.0, 1.0) * 0.85;
+      return publishBevTarget({
+        active: true,
+        fwdM: 18.0 * Math.cos(bearRad),
+        latM: 18.0 * Math.sin(bearRad),
+        kind: "paynspray",
+        label: "Pay 'n' Spray GPS",
+      });
+    }
+    const steer = clamp(readFinite(navSteer, 0.0), -1.0, 1.0);
+    const bearRad = steer * 0.70;
+    return publishBevTarget({
+      active: true,
+      fwdM: 15.0 * Math.cos(bearRad),
+      latM: 15.0 * Math.sin(bearRad),
+      kind: "waypoint",
+      label: "Road Horizon",
+    });
+  }
+
+  function sampleRawBevCode(gridObj, latM, fwdM) {
+    if (!gridObj || !gridObj.data) return 0;
+    const h = gridObj.h | 0;
+    const w = gridObj.w | 0;
+    let r;
+    if (h === 112) {
+      if (fwdM > 32.0 || fwdM < -12.0) return 0;
+      r = fwdM >= 8.0
+        ? Math.min(47, Math.max(0, ((32.0 - fwdM) * 2.0) | 0))
+        : (fwdM >= -4.0
+          ? 48 + Math.min(47, Math.max(0, ((8.0 - fwdM) * 4.0) | 0))
+          : 96 + Math.min(15, Math.max(0, ((-4.0 - fwdM) * 2.0) | 0)));
+    } else if (h === 96) {
+      if (fwdM > 32.0 || fwdM < -4.0) return 0;
+      r = fwdM >= 8.0
+        ? Math.min(47, Math.max(0, ((32.0 - fwdM) * 2.0) | 0))
+        : 48 + Math.min(47, Math.max(0, ((8.0 - fwdM) * 4.0) | 0));
+    } else if (h === 64) {
+      if (fwdM > 16.0 || fwdM < -4.0) return 0;
+      r = fwdM >= 8.0
+        ? Math.min(15, Math.max(0, ((16.0 - fwdM) * 2.0) | 0))
+        : 16 + Math.min(47, Math.max(0, ((8.0 - fwdM) * 4.0) | 0));
+    } else {
+      if (fwdM > 8.0 || fwdM < -4.0) return 0;
+      r = Math.min(h - 1, Math.max(0, Math.floor(((8.0 - fwdM) / 12.0) * h)));
+    }
+    let c;
+    if (w === 64) {
+      if (latM < -12.0 || latM > 12.0) return 0;
+      c = latM < -6.0
+        ? Math.min(7, Math.max(0, ((latM + 12.0) * 1.3333333) | 0))
+        : (latM <= 6.0
+          ? 8 + Math.min(47, Math.max(0, ((latM + 6.0) * 4.0) | 0))
+          : 56 + Math.min(7, Math.max(0, ((latM - 6.0) * 1.3333333) | 0)));
+    } else {
+      if (latM < -6.0 || latM > 6.0) return 0;
+      c = Math.min(w - 1, Math.max(0, Math.floor(((latM + 6.0) / 12.0) * w)));
+    }
+    return gridObj.data[r * w + c];
+  }
+
+  /**
+   * Picks a concrete distant open frontier waypoint `(fwdM, latM)` (`8-20m` ahead on unvisited
+   * open road/corridor where `walkedFlat !== 48`) for Rolling-Horizon Goal-Driven Exploration.
+   */
+  function selectFrontierWaypoint(gridObj, obs, corridor, optsIn) {
+    const opts = optsIn && typeof optsIn === "object" ? optsIn : {};
+    const prevGoal = opts.prevGoal && opts.prevGoal.active ? opts.prevGoal : null;
+    const prevAng = prevGoal ? Math.atan2(readFinite(prevGoal.latM, 0.0), Math.max(0.5, readFinite(prevGoal.fwdM, 10.0))) : null;
+    const mg = obs && obs.minimapGeo && typeof obs.minimapGeo === "object" ? obs.minimapGeo : null;
+    const wAhead = mg ? readFinite(mg.waterAhead, 0.0) : 0.0;
+    const wLeft = mg ? readFinite(mg.waterLeft, 0.0) : 0.0;
+    const wRight = mg ? readFinite(mg.waterRight, 0.0) : 0.0;
+    const landConf = mg ? readFinite(mg.landConf, 0.0) : 0.0;
+    const isSirenAllBlue = Boolean(wAhead >= 0.85 && wLeft >= 0.85 && wRight >= 0.85 && readFinite(obs && obs.waterFrac, 0.0) < 0.08);
+    const hasWaterGeo = Boolean(mg && !isSirenAllBlue && landConf >= 0.30);
+
+    const r9 = (corridor && Array.isArray(corridor.R) && corridor.R.length === 9)
+      ? corridor.R
+      : (obs && Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9 ? obs.corridorRoad9 : null);
+    const d9 = (corridor && Array.isArray(corridor.D) && corridor.D.length === 9)
+      ? corridor.D
+      : (obs && Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9 ? obs.corridorDepth9 : null);
+
+    // Path A: Exact 2D BEV Grid (`112x64`/`96x64`) unvisited-road frontier raycast (`walkedFlat == 0`!)
+    if (gridObj && gridObj.data && gridObj.h >= 48 && gridObj.w >= 48) {
+      let best = null;
+      let bestScore = -1e9;
+      for (let ri = 0; ri < FRONTIER_RAYS_RAD.length; ri++) {
+        const ang = FRONTIER_RAYS_RAD[ri];
+        if (hasWaterGeo) {
+          if (Math.abs(ang) <= 0.45 && wAhead >= 0.25) continue;
+          if (ang < -0.35 && wLeft >= 0.45) continue;
+          if (ang > 0.35 && wRight >= 0.45) continue;
+        }
+        const sinA = Math.sin(ang);
+        const cosA = Math.cos(ang);
+        let clearM = 0.0;
+        let unwalkedHits = 0;
+        let walkedFlatHits = 0;
+        let unknownHits = 0;
+        let hitWater = false;
+        for (let d = 1.0; d <= 22.0; d += 0.5) {
+          const lat = sinA * d;
+          const fwd = cosA * d;
+          if (lat < -11.5 || lat > 11.5 || fwd > 30.5) break;
+          const code = sampleRawBevCode(gridObj, lat, fwd);
+          if (code >= 150 && code <= 199) { hitWater = true; break; }
+          if (isHardObstacleCode(code)) break;
+          // Lateral pedestrian safety ribbon (±0.55m perpendicular)
+          const latL = lat - cosA * 0.55, fwdL = fwd + sinA * 0.55;
+          const latR = lat + cosA * 0.55, fwdR = fwd - sinA * 0.55;
+          const cL = sampleRawBevCode(gridObj, latL, fwdL);
+          const cR = sampleRawBevCode(gridObj, latR, fwdR);
+          if (isHardObstacleCode(cL) || isHardObstacleCode(cR)) break;
+          clearM = d;
+          if (code === 48) {
+            walkedFlatHits++;
+          } else if ((code >= 1 && code <= 47) || code === 49) {
+            unwalkedHits++;
+          } else if (code === 0) {
+            unknownHits++;
+          }
+        }
+        if (hitWater && clearM < 8.0) continue;
+        if (clearM < 3.5) continue;
+
+        const targetDistM = clearM >= 9.5 ? clamp(clearM - 1.5, 8.0, 20.0) : clamp(clearM - 0.8, 3.0, clearM);
+        const tFwd = targetDistM * cosA;
+        const tLat = targetDistM * sinA;
+        const endCode = sampleRawBevCode(gridObj, tLat, tFwd);
+        const endIsWalked = (endCode === 48);
+        const binIdx = Math.max(0, Math.min(8, Math.round(4.0 + (ang / 0.65) * 4.0)));
+        const roadBonus = r9 ? (readFinite(r9[binIdx], 0.0) * 5.0) : 0.0;
+        const depthBonus = d9 ? (readFinite(d9[binIdx], 0.5) * 2.5) : 0.0;
+        const hystBonus = (prevAng !== null && Math.abs(ang - prevAng) <= 0.40) ? 2.5 : 0.0;
+        const distScore = targetDistM * 1.45;
+        const unvisitedScore = unwalkedHits * 1.6 + unknownHits * 0.45 - walkedFlatHits * 2.8 - (endIsWalked ? 12.0 : 0.0);
+        const centerMildBonus = (1.0 - Math.abs(ang) / 1.2) * 1.0;
+        const score = distScore + unvisitedScore + roadBonus + depthBonus + hystBonus + centerMildBonus;
+        if (score > bestScore) {
+          bestScore = score;
+          best = {
+            active: true,
+            fwdM: round2(tFwd),
+            latM: round2(tLat),
+            distM: round2(targetDistM),
+            bearingRad: Number(ang.toFixed(4)),
+            clearM: round2(clearM),
+            unwalkedHits: unwalkedHits,
+            walkedFlatHits: walkedFlatHits,
+            source: "bev_grid_frontier",
+            kind: "waypoint",
+            label: "Frontier " + Math.round(targetDistM) + "m",
+          };
+        }
+      }
+      if (best) return best;
+
+      // Fallback when all forward rays are blocked < 3.5m: topological wavefront exit!
+      const topoEsc = planBevTopology(gridObj, { isPedestrian: true, penalizeWalkedFlat: true, useCache: true });
+      if (topoEsc && topoEsc.ok) {
+        const angT = topoEsc.exitBearingRad;
+        const distT = clamp(Math.max(6.0, topoEsc.pathDistM * 1.8), 6.0, 14.0);
+        return {
+          active: true,
+          fwdM: round2(distT * Math.cos(angT)),
+          latM: round2(distT * Math.sin(angT)),
+          distM: round2(distT),
+          bearingRad: Number(angT.toFixed(4)),
+          clearM: round2(topoEsc.corridorClearM),
+          unwalkedHits: 1,
+          walkedFlatHits: 0,
+          source: "bev_topo_frontier",
+          kind: "waypoint",
+          label: "Topo Exit " + Math.round(distT) + "m",
+        };
+      }
+    }
+
+    // Path B: Summary BEV `fwdArcClearM[0..6]` + `corridorRoad9`/`corridorDepth9` fallback
+    const bev = obs && ((obs.bev && typeof obs.bev === "object") ? obs.bev : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null));
+    const arcs7 = bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7 ? bev.fwdArcClearM : null;
+    const ARC7_RAD = [-0.84, -0.56, -0.28, 0.0, 0.28, 0.56, 0.84];
+    if (arcs7) {
+      let bestI = -1;
+      let bestSc = -1e9;
+      let bestClr = 0;
+      for (let i = 0; i < 7; i++) {
+        const ang = ARC7_RAD[i];
+        if (hasWaterGeo) {
+          if (Math.abs(ang) <= 0.35 && wAhead >= 0.25) continue;
+          if (ang < -0.25 && wLeft >= 0.45) continue;
+          if (ang > 0.25 && wRight >= 0.45) continue;
+        }
+        const clr = clamp(readFinite(arcs7[i], 0.0), 0.0, 24.0);
+        if (clr < 3.0) continue;
+        const binIdx = Math.max(0, Math.min(8, Math.round(4.0 + (ang / 0.84) * 4.0)));
+        const rBon = r9 ? readFinite(r9[binIdx], 0.0) * 5.0 : 0.0;
+        const dBon = d9 ? readFinite(d9[binIdx], 0.5) * 3.0 : 0.0;
+        const hBon = (prevAng !== null && Math.abs(ang - prevAng) <= 0.35) ? 2.0 : 0.0;
+        const sc = clr * 1.5 + rBon + dBon + hBon;
+        if (sc > bestSc) { bestSc = sc; bestI = i; bestClr = clr; }
+      }
+      if (bestI >= 0) {
+        const ang = ARC7_RAD[bestI];
+        const distM = bestClr >= 9.0 ? clamp(bestClr - 1.0, 8.0, 20.0) : clamp(Math.max(8.0, bestClr * 1.4), 8.0, 16.0);
+        return {
+          active: true,
+          fwdM: round2(distM * Math.cos(ang)),
+          latM: round2(distM * Math.sin(ang)),
+          distM: round2(distM),
+          bearingRad: Number(ang.toFixed(4)),
+          clearM: round2(bestClr),
+          unwalkedHits: 1,
+          walkedFlatHits: 0,
+          source: "bev_arc_frontier",
+          kind: "waypoint",
+          label: "Frontier " + Math.round(distM) + "m",
+        };
+      }
+    }
+
+    // Path C: Pure corridorDepth9 + corridorRoad9 fallback (when BEV absent)
+    if (d9) {
+      let bestBin = 4;
+      let bestSc = -1e9;
+      for (let i = 0; i < 9; i++) {
+        const ang = ((i - 4) / 4.0) * 0.65;
+        if (hasWaterGeo) {
+          if (Math.abs(ang) <= 0.30 && wAhead >= 0.25) continue;
+          if (ang < -0.25 && wLeft >= 0.45) continue;
+          if (ang > 0.25 && wRight >= 0.45) continue;
+        }
+        const dv = readFinite(d9[i], 0.0);
+        const rv = r9 ? readFinite(r9[i], 0.0) : 0.0;
+        const sc = dv * 3.0 + rv * 4.0;
+        if (sc > bestSc) { bestSc = sc; bestBin = i; }
+      }
+      const ang = ((bestBin - 4) / 4.0) * 0.65;
+      const distM = clamp(8.0 + readFinite(d9[bestBin], 0.5) * 10.0, 8.0, 18.0);
+      return {
+        active: true,
+        fwdM: round2(distM * Math.cos(ang)),
+        latM: round2(distM * Math.sin(ang)),
+        distM: round2(distM),
+        bearingRad: Number(ang.toFixed(4)),
+        clearM: round2(distM),
+        unwalkedHits: 1,
+        walkedFlatHits: 0,
+        source: "corridor_frontier",
+        kind: "waypoint",
+        label: "Frontier " + Math.round(distM) + "m",
+      };
+    }
+
+    return null;
+  }
+
+  const targetPubExports = {
+    publishBevTarget,
+    estimateCarTargetBeacon,
+    estimatePayNSprayTargetBeacon,
+    selectFrontierWaypoint,
+  };
+  globalThis.__FSM_BEV_TARGET_PUB__ = targetPubExports;
+  globalThis.__FSM_BEV_TOPO__ = Object.assign({
     DEFAULT_RES_M,
     createTopoPlanner,
     getDefaultTopoPlanner,
     planBevTopology,
     isHardObstacleCode,
-  };
+  }, targetPubExports);
 })();

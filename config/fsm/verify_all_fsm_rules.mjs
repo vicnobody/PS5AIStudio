@@ -35329,6 +35329,274 @@ test("FSM v230h.4 (Gate #51 — E310 c04/c05 0.2s Flicker False Steal, c05 Key-C
   }
 });
 
+test("FSM v230i (1/2 — #2521/#2524 Rolling-Horizon Goal-Driven Frontier Exploration, Active Look-Around & BEV Target Beacon Publisher): (a) selects distant unvisited BEV frontier (8-20m, avoids walkedFlat=48) & publishes kind='waypoint', (b) re-plans NEXT frontier while running without stopping + sweeps R-stick within K6 [-0.45,+0.45] (0 K6 masks), (c) immediately switches priority to visible sellable car (kind='car'), (d) publishes kind='paynspray' while driving toward Pay 'n' Spray!", () => {
+  const h = createHost();
+  const pub = h.sandbox.__FSM_BEV_TARGET_PUB__;
+  assert.ok(pub && typeof pub.selectFrontierWaypoint === "function", "__FSM_BEV_TARGET_PUB__ must be exported");
+
+  // (a) BEV grid with walkedFlat=48 on left half and fresh unwalked road=20 on right half -> picks right frontier!
+  const g = new Uint8Array(112 * 64);
+  for (let r = 10; r < 96; r++) {
+    for (let c = 10; c < 31; c++) g[r * 64 + c] = 48;
+    for (let c = 33; c < 54; c++) g[r * 64 + c] = 20;
+  }
+  const wp = pub.selectFrontierWaypoint({ data: g, h: 112, w: 64 }, { s1: "on_foot" }, null, {});
+  assert.ok(wp && wp.active && wp.fwdM >= 6.0 && wp.latM > 0.5 && wp.walkedFlatHits === 0, `frontier MUST prefer unwalked right corridor, got ${JSON.stringify(wp)}`);
+
+  // (b) + (c) Run lock_and_approach_target: frontier explore + periodic R-stick look-around + rolling replan -> car lock switch!
+  h.start("lock_and_approach_target", { timeoutSec: 12.0, enableDepthDipLock: false });
+  let frontierTicks = 0, lookRightTicks = 0, lookLeftTicks = 0, carBeaconTicks = 0, sawReplanJump = false, prevFwd = null;
+  for (let i = 0; i < 140; i++) {
+    const showCar = i >= 110;
+    const r = h.tick(makeObs({
+      dt: 0.08, s1: "on_foot", engineRunning: false, motion: 3.2,
+      vehFrac: showCar ? 0.14 : 0.0, roadFrac: 0.55,
+      corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+      corridorRoad9: [0.2, 0.3, 0.5, 0.7, 0.8, 0.9, 0.9, 0.8, 0.7],
+      upperHoodLCR: [0.9, 0.9, 0.9],
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", grid: g, gridH: 112, gridW: 64, bestFwdClearM: 18.0, frontStaticMax: 0.0 },
+      traffic: showCar
+        ? { parkedCarTarget: { present: true, cx: 0.10, dist: 0.35, area: 0.06, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false } }
+        : { parkedCarTarget: { present: false } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks during frontier exploration & look-around");
+    const bt = r.action.bevTarget || h.sandbox.__FSM_BEV_TARGET__;
+    if (!showCar) {
+      if (r.action.tag === "pos:lock_frontier_explore") frontierTicks++;
+      assert.ok(bt && bt.active && bt.kind === "waypoint", `must publish waypoint beacon while exploring, got ${JSON.stringify(bt)}`);
+      if (prevFwd !== null && Math.abs(bt.fwdM - prevFwd) >= 2.0) sawReplanJump = true;
+      prevFwd = bt.fwdM;
+      if (r.action.rx >= 0.25) lookRightTicks++;
+      if (r.action.rx <= -0.25) lookLeftTicks++;
+    } else if (bt && bt.active && bt.kind === "car") {
+      carBeaconTicks++;
+    }
+  }
+  assert.ok(frontierTicks >= 80, `expected >=80 pos:lock_frontier_explore ticks, got ${frontierTicks}`);
+  assert.equal(sawReplanJump, true, "rolling-horizon exploration MUST advance/replan frontier while running");
+  assert.ok(lookRightTicks >= 5 && lookLeftTicks >= 5, `must actively sweep R-stick both L & R while running, got R=${lookRightTicks} L=${lookLeftTicks}`);
+  assert.ok(carBeaconTicks >= 5, `Priority 1 car lock MUST switch beacon to kind='car', got ${carBeaconTicks}`);
+
+  // (d) Driving toward Pay 'n' Spray publishes kind='paynspray' beacon!
+  const hDrv = createHost();
+  hDrv.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, payNSprayMarked: true });
+  let pnsTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hDrv.tick(makeObs({
+      dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+      minimapGpsConf: 0.95, gpsDetected: true, minimapNavSteer: 0.15, minimapDiff: 6.0, flowMagMean: 0.04, egoSpeed: 0.35,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.40, destBearing: 0.15 },
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", bestFwdClearM: 12.0, cmdArcClearM: 12.0, cmdArcBlocked: false, frontStaticMax: 0.0, staticCells: 60 },
+    }));
+    if (r.done) break;
+    const bt = r.action.bevTarget || hDrv.sandbox.__FSM_BEV_TARGET__;
+    if (bt && bt.active && bt.kind === "paynspray") pnsTicks++;
+  }
+  assert.ok(pnsTicks >= 15, `driving toward Pay 'n' Spray MUST publish kind='paynspray' beacon, got ${pnsTicks}`);
+
+  // (e) Red-Team #2537 P1 #1 + Hygiene #1 regression:
+  //     1) 3-sided dead-end alcove (`wall @ fwd=+2m`, `side walls @ lat=±2m`, open rear, `bestFwdClearM=1.5`,
+  //        `guide.centerClear=true`) MUST NOT sprint forward (`ly < 0` / `cross`) — MUST pivot / step back (`ly >= 0, cross=false`)!
+  //     2) Water cliff / own-car repel override MUST clear stale `bevTarget` beacon!
+  {
+    const gAlc = new Uint8Array(112 * 64);
+    // Ego is at row ~80 (`fwd=0`, row = 80 - fwd*4, col = 32 + lat*4 for 112x64 grid!)
+    // Solid front wall at fwd=+1.5..+2.5m (r=70..74), side walls at lat=±2.0m (c=22..24 & c=40..42), open rear corridor (r=82..108, c=26..38)!
+    for (let r = 60; r <= 74; r++) {
+      for (let c = 20; c <= 44; c++) gAlc[r * 64 + c] = 2;
+    }
+    for (let r = 60; r <= 90; r++) {
+      for (let c = 20; c <= 24; c++) gAlc[r * 64 + c] = 2;
+      for (let c = 40; c <= 44; c++) gAlc[r * 64 + c] = 2;
+    }
+    for (let r = 82; r <= 108; r++) {
+      for (let c = 26; c <= 38; c++) gAlc[r * 64 + c] = 20;
+    }
+    const hAlc = createHost();
+    hAlc.start("lock_and_approach_target", { timeoutSec: 4.0, enableDepthDipLock: false });
+    for (let i = 0; i < 8; i++) {
+      const r = hAlc.tick(makeObs({
+        dt: 0.08, s1: "on_foot", engineRunning: false, motion: 1.5,
+        vehFrac: 0.0, roadFrac: 0.30,
+        corridorDepth9: [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9], // depth sees through chainlink/glass -> guide.centerClear=true!
+        corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+        upperHoodLCR: [0.9, 0.9, 0.9],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", grid: gAlc, gridH: 112, gridW: 64, bestFwdClearM: 1.5, frontStaticMax: 0.90 },
+        traffic: { parkedCarTarget: { present: false } },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks during alcove pivot backout");
+      assert.ok(Number(r.action.ly) >= 0.0, `dead-end alcove MUST NOT walk/sprint forward (tick ${i}: ly=${r.action.ly}, tag=${r.action.tag})`);
+      assert.equal((r.action.buttons || []).includes("cross"), false, `dead-end alcove MUST NOT sprint (cross=false) on tick ${i}`);
+      assert.ok(Math.abs(Number(r.action.rx || 0)) >= 0.35, `dead-end alcove MUST actively pivot camera toward open exit, got rx=${r.action.rx}`);
+    }
+
+    // Water cliff override clears stale bevTarget beacon!
+    const hWtr = createHost();
+    hWtr.start("lock_and_approach_target", { timeoutSec: 4.0, enableDepthDipLock: false });
+    const rWtr = hWtr.tick(makeObs({
+      dt: 0.08, s1: "on_foot", engineRunning: false, motion: 2.0,
+      vehFrac: 0.0, roadFrac: 0.40,
+      corridorDepth9: [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      upperHoodLCR: [0.9, 0.9, 0.9],
+      minimapGeo: { landConf: 0.9, waterAhead: 0.65, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: -0.7 },
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", grid: g, gridH: 112, gridW: 64, bestFwdClearM: 18.0, frontStaticMax: 0.0 },
+      traffic: { parkedCarTarget: { present: false } },
+    }));
+    assert.equal(rWtr.flags.lastMaskedInputs.length, 0);
+    assert.ok(Number(rWtr.action.ly) >= 0.0, "water cliff must not walk forward");
+    assert.equal(rWtr.action.bevTarget || null, null, "water cliff override MUST clear action.bevTarget");
+    assert.equal(hWtr.sandbox.__FSM_BEV_TARGET__ || null, null, "water cliff override MUST clear globalThis.__FSM_BEV_TARGET__");
+  }
+});
+
+test("FSM v230i (2/2 — #2524/#2531 Flipped Car Immediate Exit, In-Vehicle Turn-Peek Sweeps & E311 `v230_onfoot_settle_wait` Deadlock Cure): (a) flipped roof-down car (`roadFrac<0.08, vehFrac>=0.25, rpm>=0.10, mmd<0.20, flw<0.012`) exits `<=5.5s` via `pos:flipped_car_bailout_tri` -> `vehicle_flipped_abandoned`, (b) turtled both-dirs-failed car exits cleanly while healthy driving & upright wheel-stop reverse NEVER false-bail, (c) slow sharp turn emits K6-clean `pos:v230_turn_peek_cam` while fast straight cruise emits `0`, (d) `E311` `v230_onfoot_settle_wait` emits `ry=-0.75` camera re-level at 2.0s & exits `on_foot_settle_timeout` <=5.5s!", () => {
+  // (a) Flipped roof-down car -> immediate bailout <= 5.5s + steal_and_sell_car walkaway!
+  {
+    const hF = createHost();
+    hF.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let resF = null, triF = 0, secF = 999;
+    for (let i = 0; i < 120; i++) {
+      const r = hF.tick(makeObs({
+        dt: 0.08, tSec: Number((i * 0.08).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.04, flowMagMean: 0.002, egoSpeed: 0.01, roadFrac: 0.03, vehFrac: 0.45,
+        audio: { engineRpm: 0.50 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, frontStaticMax: 0.0, staticCells: 80, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], bestRevClearM: 4.0 },
+      }));
+      if (r.done) { resF = r.result; secF = i * 0.08; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:flipped_car_bailout_tri" && (r.action.buttons || []).includes("triangle")) triF++;
+    }
+    assert.ok(resF && resF.reason === "vehicle_flipped_abandoned" && resF.abandonedFlippedCar === true, `flipped roof-down car MUST exit vehicle_flipped_abandoned, got ${JSON.stringify(resF)}`);
+    assert.ok(secF <= 5.5, `flipped car MUST bail <=5.5s, got ${secF.toFixed(2)}s`);
+    assert.ok(triF >= 4, `flipped car MUST emit >=4 triangle ticks, got ${triF}`);
+
+    // Verify steal_and_sell_car consumes vehicle_flipped_abandoned -> clean walkaway!
+    const hFlipM = createHost();
+    hFlipM.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:flipped_car_bailout_tri" };
+      return { ok: true, reason: "vehicle_flipped_abandoned", abandonedFlippedCar: true, overturnedEscaped: true, s1: "on_foot", elapsed: 0.2 };
+    });
+    hFlipM.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxSearchAttempts: 1, maxDriveSlices: 1, assumeInVehicle: true });
+    let flipWalkTicks = 0;
+    for (let i = 0; i < 85; i++) {
+      const r = hFlipM.tick(makeObs({
+        dt: 0.08, s1: i < 2 ? "in_vehicle" : "on_foot", engineRunning: i < 2, minimapGpsConf: 0.0,
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:abandon_stubborn_car_walk") flipWalkTicks++;
+    }
+    assert.ok(flipWalkTicks >= 20, `steal_and_sell_car MUST walk away after vehicle_flipped_abandoned, got ${flipWalkTicks}`);
+
+    // Turtled car with egoCarVisible=false & vehFrac=0.24 where both fwd+rev produce zero motion -> exits vehicle_flipped_abandoned!
+    const hTurt = createHost();
+    hTurt.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let resTurt = null;
+    for (let i = 0; i < 120; i++) {
+      const r = hTurt.tick(makeObs({
+        dt: 0.08, tSec: Number((i * 0.08).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.04, flowMagMean: 0.002, egoSpeed: 0.01, roadFrac: 0.16, vehFrac: 0.24,
+        audio: { engineRpm: 0.45 },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.02 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, frontStaticMax: 0.0, staticCells: 80, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+      }));
+      if (r.done) { resTurt = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.ok(resTurt && resTurt.reason === "vehicle_flipped_abandoned", `turtled both-dirs-failed car (egoCarVisible=false, vehFrac=0.24) MUST exit vehicle_flipped_abandoned, got ${JSON.stringify(resTurt)}`);
+  }
+
+  // (b) Negative controls: (1) normal healthy driving NEVER bails; (2) upright open-rear wheel-stop snag reverses cleanly instead of flipping!
+  {
+    const hOk = createHost();
+    hOk.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let resOk = null;
+    for (let i = 0; i < 100; i++) {
+      const r = hOk.tick(makeObs({
+        dt: 0.08, tSec: Number((i * 0.08).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 5.5, flowMagMean: 0.035, egoSpeed: 0.30, roadFrac: 0.45, vehFrac: 0.28,
+        audio: { engineRpm: 0.40 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", bestFwdClearM: 12.0, cmdArcClearM: 12.0, cmdArcBlocked: false, frontStaticMax: 0.0, staticCells: 80, fwdArcClearM: [12, 12, 12, 12, 12, 12, 12], bestRevClearM: 5.0 },
+      }));
+      if (r.done) { resOk = r.result; break; }
+    }
+    assert.equal(resOk && resOk.reason, "slice_complete", `healthy driving MUST NOT false-bail, got ${JSON.stringify(resOk)}`);
+
+    const hWs = createHost();
+    hWs.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let revTicksWs = 0, flippedWs = false;
+    for (let i = 0; i < 105; i++) {
+      const r = hWs.tick(makeObs({
+        dt: 0.08, tSec: Number((i * 0.08).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.05, flowMagMean: 0.004, egoSpeed: 0.02, roadFrac: 0.40, vehFrac: 0.18,
+        audio: { engineRpm: 0.30 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, frontStaticMax: 0.0, staticCells: 80, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+      }));
+      if (r.done) {
+        if (r.result && r.result.reason === "vehicle_flipped_abandoned") flippedWs = true;
+        break;
+      }
+      if (r.action.tag === "pos:mpc_gentle_reverse" && Number(r.action.l2 || 0) > 0.05) revTicksWs++;
+    }
+    assert.equal(flippedWs, false, "upright open-rear wheel-stop snag MUST NOT falsely trigger vehicle_flipped_abandoned on 1st reverse!");
+    assert.ok(revTicksWs >= 10, `upright wheel-stop snag MUST still reverse cleanly, got ${revTicksWs}`);
+  }
+
+  // (c) Low-speed sharp-turn camera peek (`pos:v230_turn_peek_cam`, 0 K6, 0 r2+l2) vs fast straight cruise (`0` peeks)
+  {
+    const hPk = createHost();
+    hPk.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, payNSprayMarked: true });
+    let slowPeek = 0, fastPeek = 0;
+    for (let i = 0; i < 120; i++) {
+      const fast = i >= 60;
+      const r = hPk.tick(makeObs({
+        dt: 0.06, tSec: Number((i * 0.06).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapGpsConf: 0.90, minimapNavSteer: fast ? 0.05 : 0.70, minimapDiff: fast ? 8.0 : 2.5,
+        flowMagMean: fast ? 0.05 : 0.015, egoSpeed: fast ? 0.55 : 0.12, roadFrac: 0.50,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", bestFwdClearM: 12.0, cmdArcClearM: 12.0, cmdArcBlocked: false, frontStaticMax: 0.0, staticCells: 80, fwdArcClearM: [10, 11, 12, 12, 12, 11, 10], bestRevClearM: 6.0 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks on turn-peek sweep");
+      assert.equal(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05, false);
+      if (r.action.tag === "pos:v230_turn_peek_cam") {
+        assert.ok(Math.abs(Number(r.action.rx || 0)) >= 0.35, "turn-peek must deflect R-stick");
+        if (fast) fastPeek++;
+        else slowPeek++;
+      }
+    }
+    assert.ok(slowPeek >= 3, `slow sharp turn MUST emit >=3 pos:v230_turn_peek_cam ticks, got ${slowPeek}`);
+    assert.equal(fastPeek, 0, `fast straight cruise MUST emit 0 turn-peek ticks, got ${fastPeek}`);
+  }
+
+  // (d) E311 `v230_onfoot_settle_wait` infinite deadlock cure: re-level at 2.0s + hard exit <= 5.5s!
+  {
+    const hE = createHost();
+    hE.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, payNSprayMarked: true });
+    let rlTicks = 0, resE = null, secE = 999;
+    for (let i = 0; i < 120; i++) {
+      const r = hE.tick(makeObs({
+        dt: 0.08, tSec: Number((i * 0.08).toFixed(3)), s1: "on_foot", engineRunning: false,
+        minimapGpsConf: 1.0, gpsDetected: true, minimapDiff: 0.01, flowMagMean: 0.001, egoSpeed: 0.0, vehFrac: 0.27,
+        route: { active: true, destInMinimap: false, destDistNorm: 0.9 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.36 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", bestFwdClearM: 7.5, frontStaticMax: 0.0, overheadCells: 4 },
+      }));
+      if (r.done) { resE = r.result; secE = i * 0.08; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.equal(Number(r.action.r2 || 0), 0, "0 r2 while unseated on_foot");
+      if (r.action.tag === "pos:v230_onfoot_relevel_cam" && Number(r.action.ry) <= -0.5) rlTicks++;
+    }
+    assert.ok(rlTicks >= 5, `E311 top-down settle MUST attempt >=5 ry=-0.75 relevel ticks, got ${rlTicks}`);
+    assert.ok(resE && resE.reason === "on_foot_settle_timeout", `E311 settle MUST hard-exit on_foot_settle_timeout, got ${JSON.stringify(resE)}`);
+    assert.ok(secE <= 5.5, `E311 settle MUST exit <=5.5s (NEVER 30s K5!), got ${secE.toFixed(2)}s`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

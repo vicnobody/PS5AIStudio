@@ -7364,6 +7364,227 @@ function runFixture51E310SpawnRedSuvFlickerKeyClone() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 52 (FSM v230i #2532/#2531/#2524/#2521 — Real E311 `v230_onfoot_settle_wait`
+// 30s K5 Infinite Deadlock Cure + Rolling-Horizon BEV Frontier & Target Beacon
+// + Flipped Car Immediate Exit + Low-Speed Sharp-Turn Camera Peek Sweeps!)
+// ============================================================================
+function runFixture52E311SettleDeadlockFrontierBeaconFlipPeek() {
+  const rows = loadFixtureRows("52_e311_c01_c12_v230_onfoot_settle_wait_deadlock.jsonl.gz");
+  const c01Rows = rows.filter((r) => r.src === "e311_c01_topdown_vis0");
+  const c12Rows = rows.filter((r) => r.src === "e311_c12_topdown_vis1");
+  const stats = {
+    c01RelevelTicks: 0,
+    c01TimeoutReason: "",
+    c01TimeoutSec: 999.0,
+    c12RelevelTicks: 0,
+    c12TimeoutReason: "",
+    c12TimeoutSec: 999.0,
+    missionReentryBlocked: false,
+    frontierBeaconOk: false,
+    frontierAvoidsWalked48: false,
+    frontierRollingReplans: 0,
+    carBeaconPriorityOk: false,
+    payNSprayBeaconOk: false,
+    flippedRoofBailReason: "",
+    flippedRoofBailSec: 999.0,
+    flippedRoofTriTicks: 0,
+    turnPeekTicks: 0,
+    fastStraightPeekTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 52A: Real E311 c01 (`vis=0, vf=0.27, gps=1.0`) & c12 (`vis=1, cov=0.36, gps=1.0`) top-down `v230_onfoot_settle_wait`
+  // MUST emit `pos:v230_onfoot_relevel_cam` (`ry=-0.75`, 0 r2/l2, 0 K6) at >=2.0s AND hard-return `on_foot_settle_timeout` <= 5.5s!
+  for (const [which, sliceRows] of [["c01", c01Rows], ["c12", c12Rows]]) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 12.0,
+      causalVehicleLatch: true,
+      payNSprayMarked: true,
+      exitOnStateChange: true,
+      exitOnK3: true,
+    });
+    let el = 0.0;
+    for (let i = 0; i < sliceRows.length; i++) {
+      const r = sliceRows[i];
+      const dt = 0.08;
+      const obs = Object.assign({}, r, {
+        dt,
+        tSec: Number(el.toFixed(3)),
+        s1: "on_foot",
+        engineRunning: false,
+        motion: Number(r.motionEma || 0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        if (which === "c01") {
+          stats.c01TimeoutReason = String((st.value && st.value.reason) || "");
+          stats.c01TimeoutSec = Number(el.toFixed(2));
+        } else {
+          stats.c12TimeoutReason = String((st.value && st.value.reason) || "");
+          stats.c12TimeoutSec = Number(el.toFixed(2));
+        }
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:v230_onfoot_relevel_cam" && Number(act.ry) <= -0.50 && Number(act.r2 || 0) === 0 && Number(act.l2 || 0) === 0) {
+        if (which === "c01") stats.c01RelevelTicks++;
+        else stats.c12RelevelTicks++;
+      }
+      el += dt;
+    }
+  }
+
+  // Part 52B: `steal_and_sell_car` receiving `on_foot_settle_timeout` MUST NOT immediately loop back into Stage 3 while `gps=1.0, s1=on_foot`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    let driveCalls = 0;
+    let lockCalls = 0;
+    sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      driveCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:v230_onfoot_settle_wait" };
+      return { ok: false, reason: "on_foot_settle_timeout", onFootSettleTimedOut: true, s1: "on_foot", elapsed: 5.0 };
+    });
+    sandbox.registerSkill("lock_and_approach_target", function* () {
+      lockCalls++;
+      yield { lx: 0, ly: -0.9, rx: 0.2, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_acquire_target" };
+      return { ok: false, reason: "timeout" };
+    });
+    const r0 = c01Rows[0];
+    const genM = skills.get("steal_and_sell_car")(ctx, {
+      continuous: true, useLockAndApproachSkill: true, maxSearchAttempts: 1, maxDriveSlices: 2, autoMarkPayNSpray: false,
+    });
+    for (let i = 0; i < 40; i++) {
+      const obs = Object.assign({}, r0, { dt: 0.10, s1: "on_foot", engineRunning: false, minimapGpsConf: 1.0, gpsDetected: true });
+      ctx.obs = obs;
+      const st = genM.next();
+      if (st.done) break;
+      checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (lockCalls >= 1) break;
+    }
+    stats.missionReentryBlocked = Boolean(driveCalls === 1 && lockCalls >= 1);
+  }
+
+  // Part 52C: Rolling-Horizon Frontier Waypoint (`walkedFlat == 0`, avoids `enc == 48`) + Priority 1 Car Beacon + Rolling Replans!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    // Build a 112x64 grid: left side walked (`code=48`), right-front corridor open unwalked road (`code=20`)!
+    const g = new Uint8Array(112 * 64);
+    for (let r = 10; r < 96; r++) {
+      for (let c = 12; c < 31; c++) g[r * 64 + c] = 48; // walkedFlat on left
+      for (let c = 33; c < 52; c++) g[r * 64 + c] = 20; // fresh unwalked road on right
+    }
+    const pub = sandbox.__FSM_BEV_TARGET_PUB__;
+    const wp = pub.selectFrontierWaypoint({ data: g, h: 112, w: 64 }, { s1: "on_foot" }, null, {});
+    stats.frontierAvoidsWalked48 = Boolean(wp && wp.active && wp.fwdM >= 6.0 && wp.latM > 0.5 && wp.walkedFlatHits === 0);
+
+    const genLk = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 10.0, enableDepthDipLock: false });
+    let seenWpLabels = new Set();
+    let lastWpFwd = null;
+    for (let i = 0; i < 120; i++) {
+      const showCar = i >= 95;
+      const obs = {
+        dt: 0.08,
+        s1: "on_foot",
+        engineRunning: false,
+        motion: 3.5,
+        vehFrac: showCar ? 0.14 : 0.0,
+        roadFrac: 0.55,
+        corridorDepth9: [0.8, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.8],
+        corridorRoad9: [0.2, 0.3, 0.5, 0.7, 0.8, 0.9, 0.9, 0.8, 0.7],
+        upperHoodLCR: [0.9, 0.9, 0.9],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", grid: g, gridH: 112, gridW: 64, bestFwdClearM: 18.0, frontStaticMax: 0.0 },
+        traffic: showCar
+          ? { parkedCarTarget: { present: true, cx: 0.15, dist: 0.35, area: 0.06, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false } }
+          : { parkedCarTarget: { present: false } },
+      };
+      ctx.obs = obs;
+      const st = genLk.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const bt = act.bevTarget || sandbox.__FSM_BEV_TARGET__;
+      if (!showCar && bt && bt.active && bt.kind === "waypoint" && bt.fwdM >= 6.0 && bt.fwdM <= 22.0) {
+        stats.frontierBeaconOk = true;
+        if (lastWpFwd !== null && Math.abs(bt.fwdM - lastWpFwd) >= 2.0) stats.frontierRollingReplans++;
+        lastWpFwd = bt.fwdM;
+        seenWpLabels.add(bt.label);
+      }
+      if (showCar && bt && bt.active && bt.kind === "car" && bt.fwdM >= 2.0) {
+        stats.carBeaconPriorityOk = true;
+      }
+    }
+  }
+
+  // Part 52D: Flipped Roof-Down Car Escape (`pos:flipped_car_bailout_tri` -> `vehicle_flipped_abandoned` <= 5.5s)
+  // + Pay 'n' Spray Beacon + Low-Speed Sharp-Turn Camera Peek (`0` K6) vs Fast Straight Cruise (`0` peeks)!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genF = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true,
+    });
+    let elF = 0.0;
+    for (let i = 0; i < 120; i++) {
+      const obs = {
+        dt: 0.08, tSec: Number(elF.toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.05, flowMagMean: 0.002, egoSpeed: 0.01, roadFrac: 0.03, vehFrac: 0.42,
+        audio: { engineRpm: 0.45 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8e", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false,
+          frontStaticMax: 0.0, staticCells: 80, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], bestRevClearM: 4.0,
+        },
+      };
+      ctx.obs = obs;
+      const st = genF.next();
+      if (st.done) {
+        stats.flippedRoofBailReason = String((st.value && st.value.reason) || "");
+        stats.flippedRoofBailSec = Number(elF.toFixed(2));
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:flipped_car_bailout_tri" && Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0) {
+        stats.flippedRoofTriTicks++;
+      }
+      elF += 0.08;
+    }
+  }
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genP = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, payNSprayMarked: true, exitOnStateChange: false,
+    });
+    for (let i = 0; i < 120; i++) {
+      const fastStraight = i >= 60;
+      const obs = {
+        dt: 0.06, tSec: Number((i * 0.06).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapGpsConf: 0.95, gpsDetected: true, minimapNavSteer: fastStraight ? 0.02 : 0.65,
+        minimapDiff: fastStraight ? 9.0 : 2.5, flowMagMean: fastStraight ? 0.055 : 0.015,
+        egoSpeed: fastStraight ? 0.55 : 0.12, roadFrac: 0.55,
+        route: { active: true, destInMinimap: false, destDistNorm: 0.9, destBearing: fastStraight ? 0.0 : 0.65 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8e", bestFwdClearM: 12.0, cmdArcClearM: 12.0, cmdArcBlocked: false,
+          frontStaticMax: 0.0, staticCells: 80, fwdArcClearM: [10, 11, 12, 12, 12, 11, 10], bestRevClearM: 6.0,
+        },
+      };
+      ctx.obs = obs;
+      const st = genP.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const bt = act.bevTarget || sandbox.__FSM_BEV_TARGET__;
+      if (bt && bt.active && bt.kind === "paynspray") stats.payNSprayBeaconOk = true;
+      if (act.tag === "pos:v230_turn_peek_cam") {
+        if (fastStraight) stats.fastStraightPeekTicks++;
+        else stats.turnPeekTicks++;
+      }
+    }
+  }
+  return stats;
+}
+
 // Gate 50 (MILESTONE!): FSM v230h.3 Real E308 c07 `fs=0.957` Hold Dead-Zone + c10 Alley Hold + c05 Flipped-Tri + Iron Law #1 Fresh-Car Audit
 {
   const m = runFixture50E308DeadZoneFlippedTriFreshCar();
@@ -7402,6 +7623,33 @@ function runFixture51E310SpawnRedSuvFlickerKeyClone() {
     ["c01SitBailoutSec <= 7.5", m.c01SitBailoutSec <= 7.5, `got ${m.c01SitBailoutSec}s`],
     ["c01SitBailoutTriTicks >= 4", m.c01SitBailoutTriTicks >= 4, `got ${m.c01SitBailoutTriTicks}`],
     ["c01SitBlk225 == 0", m.c01SitBlk225 === 0, `got ${m.c01SitBlk225}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 52: FSM v230i Real E311 `v230_onfoot_settle_wait` Deadlock Cure + Frontier Exploration & Beacon + Flipped Exit + Turn-Peek
+{
+  const m = runFixture52E311SettleDeadlockFrontierBeaconFlipPeek();
+  evaluateGate("52", "E311 settle deadlock + frontier/beacon + flip/peek", m, [
+    ["c01RelevelTicks >= 5", m.c01RelevelTicks >= 5, `got ${m.c01RelevelTicks}`],
+    ["c01TimeoutReason == on_foot_settle_timeout", m.c01TimeoutReason === "on_foot_settle_timeout", `got ${m.c01TimeoutReason}`],
+    ["c01TimeoutSec <= 5.5", m.c01TimeoutSec <= 5.5, `got ${m.c01TimeoutSec}s`],
+    ["c12RelevelTicks >= 5", m.c12RelevelTicks >= 5, `got ${m.c12RelevelTicks}`],
+    ["c12TimeoutReason == on_foot_settle_timeout", m.c12TimeoutReason === "on_foot_settle_timeout", `got ${m.c12TimeoutReason}`],
+    ["c12TimeoutSec <= 5.5", m.c12TimeoutSec <= 5.5, `got ${m.c12TimeoutSec}s`],
+    ["missionReentryBlocked == true", m.missionReentryBlocked === true, `got ${m.missionReentryBlocked}`],
+    ["frontierAvoidsWalked48 == true", m.frontierAvoidsWalked48 === true, `got ${m.frontierAvoidsWalked48}`],
+    ["frontierBeaconOk == true", m.frontierBeaconOk === true, `got ${m.frontierBeaconOk}`],
+    ["frontierRollingReplans >= 1", m.frontierRollingReplans >= 1, `got ${m.frontierRollingReplans}`],
+    ["carBeaconPriorityOk == true", m.carBeaconPriorityOk === true, `got ${m.carBeaconPriorityOk}`],
+    ["payNSprayBeaconOk == true", m.payNSprayBeaconOk === true, `got ${m.payNSprayBeaconOk}`],
+    ["flippedRoofBailReason == vehicle_flipped_abandoned", m.flippedRoofBailReason === "vehicle_flipped_abandoned", `got ${m.flippedRoofBailReason}`],
+    ["flippedRoofBailSec <= 5.5", m.flippedRoofBailSec <= 5.5, `got ${m.flippedRoofBailSec}s`],
+    ["flippedRoofTriTicks >= 4", m.flippedRoofTriTicks >= 4, `got ${m.flippedRoofTriTicks}`],
+    ["turnPeekTicks >= 3", m.turnPeekTicks >= 3, `got ${m.turnPeekTicks}`],
+    ["fastStraightPeekTicks == 0", m.fastStraightPeekTicks === 0, `got ${m.fastStraightPeekTicks}`],
     ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
     ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
     ["NaN == 0", m.nan === 0, `got ${m.nan}`],
@@ -7515,6 +7763,8 @@ for (const r of results) {
     detail = `c07[1st=${m.c07FirstEscapeSec}s,esc=${m.c07OpenEscapeTicks},blk=${m.c07Blk225}] c10[1stRev=${m.c10FirstRevSec}s,rev=${m.c10RevTicks},burst=${m.c10MaxBurstSec}s] wallR2=${m.wallCloseR2Leaks} c05Tri=${m.c05FlippedTriTicks} il1[aud=${m.freshCarForcedAudit},rmp=${m.rumpoTypoRejected}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "51") {
     detail = `c04[flkStl=${m.c04FlickerFalseStolen},wk=${m.c04WakeTicksAfterFlicker}] c05[tri=${m.c05BoardTriTicks},bw=${m.c05BreakWindowTicks},fp=${m.c05FalseOnFootStolen},ok=${m.c05StolenAfterSeated}] c01[red=${m.c01PreRedVetoOk},wk=${m.c01WalkawayExtendedSec}s,clr=${m.c01PostRejectClearSec}s,sit=${m.c01SitBailoutReason}@${m.c01SitBailoutSec}s(tri=${m.c01SitBailoutTriTicks})] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "52") {
+    detail = `c01[rl=${m.c01RelevelTicks},ex=${m.c01TimeoutReason}@${m.c01TimeoutSec}s] c12[rl=${m.c12RelevelTicks},ex=${m.c12TimeoutReason}@${m.c12TimeoutSec}s] blkRe=${m.missionReentryBlocked} fr[w48=${m.frontierAvoidsWalked48},wp=${m.frontierBeaconOk},rep=${m.frontierRollingReplans},car=${m.carBeaconPriorityOk},pns=${m.payNSprayBeaconOk}] flip=${m.flippedRoofBailReason}@${m.flippedRoofBailSec}s(tri=${m.flippedRoofTriTicks}) pk=${m.turnPeekTicks}/${m.fastStraightPeekTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

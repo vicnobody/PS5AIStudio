@@ -361,6 +361,19 @@
     let wheelStopRevLeftSec = 0.0;
     let wheelStopRevCooldownSec = 0.0;
     let wheelStopRevAttempts = 0;
+
+    // FSM v230i (#2531 E311 P0 + #2524 Flipped Car Exit + In-Vehicle Turn-Peek Camera Sweeps)
+    let onFootSettleWaitSec = 0.0;
+    let onFootSettleRelevelTried = false;
+    let flippedOrStrandedCarSec = 0.0;
+    let sawFwdCmdWhileZeroMotion = false;
+    let sawRevCmdWhileZeroMotion = false;
+    let revCmdWhileZeroMotionSec = 0.0;
+    let turnPeekCooldownSec = 2.0;
+    let turnPeekLeftSec = 0.0;
+    let turnPeekRx = 0.0;
+    let turnPeekAltSign = 1.0;
+    let branchHoldPeekSec = 0.0;
     let holdFreezeRevLeftSec = 0.0;
     let holdFreezeRevSteer = 0.0;
     let holdFreezeFwdLeftSec = 0.0;
@@ -709,6 +722,8 @@
       );
 
       if (s1 === "in_vehicle" || falseMenuLiveDriveNow) {
+        onFootSettleWaitSec = 0.0;
+        onFootSettleRelevelTried = false;
         liveS1InVehStreakSec += dt;
         if (liveS1InVehStreakSec >= 0.35) {
           everSawLiveS1InVeh = true;
@@ -803,7 +818,12 @@
             resetMotionStates();
             return buildReturn("false_in_vehicle_on_foot_ambient_rpm", { s1: "on_foot" });
           }
-          if ((staleGpsOnFootSec + 1e-6) >= (hasOnFootPromptOcr(obs) ? 0.50 : 2.0)) {
+          const topdownCarCandidateWait = Boolean(
+            gpsConf >= 0.85 &&
+            readFinite(obs.vehFrac, 0.0) >= 0.18 &&
+            !hasOnFootPromptOcr(obs)
+          );
+          if (!topdownCarCandidateWait && (staleGpsOnFootSec + 1e-6) >= (hasOnFootPromptOcr(obs) ? 0.50 : 2.0)) {
             clearAllVehicleAndDeadEngineLatches();
             resetMotionStates();
             return buildReturn("stale_gps_standing_on_foot", { s1: "on_foot" });
@@ -1330,12 +1350,138 @@
         deadEngineStallSec = Math.max(0.0, deadEngineStallSec - dt * deadDecayRate);
       }
 
-      // Stationary unseated `on_foot` frame guard (Gates 14 & 28): NEVER emit forward gas or reverse brake on foot!
+      // =====================================================================
+      // DUTY 4C (FSM v230i — Vic #2524 Flipped / Overturned Car Detection & Immediate Exit!)
+      // Strictly `s1 === "in_vehicle" && !wanted && !inCloseBay`: when engine is still revving
+      // (`rpm >= 0.10 || engineRunning === true`), throttle/reverse commands (`r2 >= 0.14 || l2 >= 0.14`)
+      // produce ZERO displacement (`mmDiff < 0.20 && flow < 0.012`) for `>= 4.5s` AND EITHER:
+      //   (a) roof-down inverted view (`roadFrac < 0.08 && vehFrac >= 0.25`), OR
+      //   (b) BOTH forward & reverse commands failed (`sawFwd && sawRev && revSec >= 0.80`,
+      //       excluding upright open-rear first wheel-stop & upright wall first reverse burst!),
+      // IMMEDIATELY exit via 4 K6-clean `triangle` ticks (`pos:flipped_car_bailout_tri`) -> `vehicle_flipped_abandoned`!
+      // =====================================================================
+      const hasRoadFracFlip = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+      const roadFracFlip = hasRoadFracFlip ? clamp(Number(obs.roadFrac), 0.0, 1.0) : 0.25;
+      const engineRevvingFlip = Boolean(
+        (hasAudioRpmDead && Number(audDeadNow.engineRpm) >= 0.10) ||
+        obs.engineRunning === true
+      );
+      const flipCmdActive = Boolean(prevFwdR2 >= 0.14 || prevRevL2 >= 0.14);
+      const flipZeroMotionNow = Boolean(
+        s1 === "in_vehicle" &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !inCloseBayNoLockpick &&
+        engineRevvingFlip &&
+        flipCmdActive &&
+        hasMm && mmDiff < 0.20 &&
+        (!hasFlow || flowMag < 0.012)
+      );
+      if (s1 !== "in_vehicle" || (hasMm && mmDiff >= 1.2) || (hasFlow && flowMag >= 0.020)) {
+        flippedOrStrandedCarSec = 0.0;
+        sawFwdCmdWhileZeroMotion = false;
+        sawRevCmdWhileZeroMotion = false;
+        revCmdWhileZeroMotionSec = 0.0;
+      } else if (flipZeroMotionNow) {
+        flippedOrStrandedCarSec += dt;
+        if (prevFwdR2 >= 0.14) sawFwdCmdWhileZeroMotion = true;
+        if (prevRevL2 >= 0.14) {
+          sawRevCmdWhileZeroMotion = true;
+          revCmdWhileZeroMotionSec += dt;
+        }
+        const roofDownViewNow = Boolean(
+          hasRoadFracFlip &&
+          roadFracFlip < 0.08 &&
+          readFinite(obs.vehFrac, 0.0) >= 0.25
+        );
+        const flippedGeomOrTiltSignal = Boolean(
+          roofDownViewNow ||
+          (obs.traffic && obs.traffic.egoCarVisible === false && readFinite(obs.vehFrac, 0.0) >= 0.20) ||
+          (bev && (
+            (Number.isFinite(Number(bev.rollDeg)) && Math.abs(Number(bev.rollDeg)) >= 35.0) ||
+            (Number.isFinite(Number(bev.pitchDeg)) && Number(bev.pitchDeg) <= -30.0)
+          ))
+        );
+        const uprightWheelStopExempt = Boolean(
+          bev && bevBfcDead >= 5.0 && bevRevDead >= 2.0 &&
+          hasRoadFracFlip && roadFracFlip >= 0.20 &&
+          wheelStopRevAttempts < 2
+        );
+        const uprightWallFirstRevExempt = Boolean(
+          bev && bevBfcDead <= 2.25 &&
+          revCmdWhileZeroMotionSec < 2.0 &&
+          (!hasRoadFracFlip || roadFracFlip >= 0.12)
+        );
+        const bothDirsFailedFlipped = Boolean(
+          flippedGeomOrTiltSignal &&
+          sawFwdCmdWhileZeroMotion &&
+          sawRevCmdWhileZeroMotion &&
+          (revCmdWhileZeroMotionSec + 1e-6) >= 0.80 &&
+          !uprightWheelStopExempt &&
+          !uprightWallFirstRevExempt
+        );
+        if ((flippedOrStrandedCarSec + 1e-6) >= 4.5 && (roofDownViewNow || bothDirsFailedFlipped)) {
+          for (let b = 0; b < 4 && elapsed < durationSec; b++) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:flipped_car_bailout_tri" };
+            elapsed += stepDt(ctx.obs);
+          }
+          clearAllVehicleAndDeadEngineLatches();
+          resetMotionStates();
+          globalThis.__FSM_BEV_TARGET__ = null;
+          return buildReturn("vehicle_flipped_abandoned", {
+            abandonedFlippedCar: true,
+            overturnedEscaped: true,
+            s1: "on_foot",
+          });
+        }
+      } else {
+        flippedOrStrandedCarSec = Math.max(0.0, flippedOrStrandedCarSec - dt * 1.2);
+      }
+
+      // Stationary unseated `on_foot` frame guard (Gates 14 & 28 + FSM v230i Gate #52 `E311` 30s K5 deadlock cure!):
+      // NEVER emit forward gas or reverse brake on foot, AND NEVER deadlock 30s in `pos:v230_onfoot_settle_wait`:
+      //   1) At `>= 2.0s` when GPS/route active (e.g. top-down sedan roof camera misread as `on_foot`): emit `0.60s`
+      //      K6-clean camera horizon level-up (`stage: "qte_lockpick", ry: -0.75, r2=0, l2=0`) to restore chase cam!
+      //   2) At `>= 5.0s` if STILL unseated `on_foot`: hard-return `on_foot_settle_timeout` cleanly!
       if (s1 === "on_foot" && !effectivelySeated) {
+        onFootSettleWaitSec += dt;
+        const canRelevelTopdown = Boolean(
+          !onFootSettleRelevelTried &&
+          (onFootSettleWaitSec + 1e-6) >= 2.0 &&
+          gpsConf >= 0.65 &&
+          !hasOnFootPromptOcr(obs) &&
+          !ownRedRiskPre
+        );
+        if (canRelevelTopdown) {
+          onFootSettleRelevelTried = true;
+          staleGpsOnFootSec = 0.0;
+          let rlT = 0.0;
+          while (rlT < 0.60 && elapsed < durationSec) {
+            const curRlObs = ctx.obs || obs;
+            if (curRlObs.s1 === "in_vehicle" || curRlObs.s1 === "menu" || curRlObs.s1 === "map") break;
+            yield { lx: 0, ly: 0, rx: 0, ry: -0.75, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:v230_onfoot_relevel_cam" };
+            const rldt = stepDt(ctx.obs);
+            rlT += rldt;
+            elapsed += rldt;
+            onFootSettleWaitSec += rldt;
+          }
+          continue;
+        }
+        if ((onFootSettleWaitSec + 1e-6) >= 5.0) {
+          clearAllVehicleAndDeadEngineLatches();
+          resetMotionStates();
+          globalThis.__FSM_BEV_TARGET__ = null;
+          return buildReturn("on_foot_settle_timeout", {
+            s1: "on_foot",
+            onFootSettleTimedOut: true,
+          });
+        }
         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:v230_onfoot_settle_wait" };
         elapsed += dt;
         continue;
       }
+      onFootSettleWaitSec = 0.0;
+      onFootSettleRelevelTried = false;
 
       // =====================================================================
       // DUTY 5: Verified Open-Bay Pay 'n' Spray Homing
@@ -1364,6 +1510,7 @@
       let act = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:mpc_lattice_cruise" };
       let isMpcRevOrPeek = false;
       let isActualBayHoming = false;
+      let navSteerForBeacon = readFinite(obs.minimapNavSteer, 0.0);
 
       if (openBayHomingNow) {
         isActualBayHoming = true;
@@ -1412,6 +1559,7 @@
         if (gpsUturnActive) {
           navSteer = navSteer >= 0 ? 1.0 : -1.0;
         }
+        navSteerForBeacon = navSteer;
 
         // Sync shared 15.0s reverse budget across all driving/survival skills (wall-clock `obs.tSec` synced!)
         const sharedRev = CBF && typeof CBF.pruneSharedRevWindow === "function"
@@ -1905,6 +2053,98 @@
       prevOutLx = act.lx;
       prevFwdR2 = act.r2;
       prevRevL2 = isMpcRevOrPeek ? act.l2 : 0.0;
+
+      // FSM v230i (#2521 + #2524):
+      // 1) Publish active Pay 'n' Spray / road-horizon `bevTarget` beacon for 3D BEV!
+      const pubDrv = globalThis.__FSM_BEV_TARGET_PUB__ || globalThis.__FSM_BEV_TOPO__;
+      const drvBeacon = (pubDrv && typeof pubDrv.estimatePayNSprayTargetBeacon === "function")
+        ? pubDrv.estimatePayNSprayTargetBeacon(obs, navSteerForBeacon, null)
+        : null;
+      if (drvBeacon) act.bevTarget = drvBeacon;
+
+      // 2) Low-Speed / Sharp-Turn / Overhanging-Branch Camera Peek Sweeps (`#2524`):
+      //    Strictly slow (`egoSpeed < 0.22` [~3.5 m/s]) or stopped hold — NEVER during fast straight cruise,
+      //    wanted chases, or AEB/CBF cuts! Uses K6-clean `stage: "qte_lockpick"` (`lx=ly=r2=l2=0`, `rx=±0.48`)
+      //    for `0.24s` (~25-30° gentle look-into-turn / branch peek) with `4.5s` cooldown (`0` K6 masks, `0% r2+l2`)!
+      if (turnPeekCooldownSec > 0 && turnPeekLeftSec <= 0) {
+        turnPeekCooldownSec = Math.max(0.0, turnPeekCooldownSec - dt);
+      }
+      const isEmergencyOrHazardTag = Boolean(
+        act.tag === "pos:mpc_emergency_brake" ||
+        act.tag === "pos:bev_cbf_r2_cut" ||
+        act.tag === "pos:bev_cbf_em_brake" ||
+        act.tag === "pos:bev_cbf_steer_avoid" ||
+        isMpcRevOrPeek ||
+        isActualBayHoming
+      );
+      if (act.tag === "pos:mpc_clearance_hold") {
+        branchHoldPeekSec += dt;
+      } else {
+        branchHoldPeekSec = 0.0;
+      }
+      const slowEnoughForPeek = egoInfo.hasEgoField
+        ? (egoInfo.egoSpeed < 0.18)
+        : (!hasFlow || flowMag < 0.022);
+      const sharpTurnPeekTrigger = Boolean(
+        Math.abs(navSteerForBeacon) >= 0.40 &&
+        act.r2 > 0.05 &&
+        act.l2 <= 0.01 &&
+        bevBfc >= 3.5 &&
+        wheelStopSnagSec < 0.5 &&
+        deadEngineStallSec < 0.5 &&
+        (!egoInfo.hasEgoField || egoInfo.egoSpeed >= 0.04) &&
+        slowEnoughForPeek
+      );
+      const branchHoldPeekTrigger = Boolean(
+        act.tag === "pos:mpc_clearance_hold" &&
+        (ovCellsNow >= 40 || bevBfc < 5.5) &&
+        branchHoldPeekSec >= 0.60 &&
+        branchHoldPeekSec <= 1.35 &&
+        slowEnoughForPeek
+      );
+      if (
+        turnPeekLeftSec <= 0 &&
+        turnPeekCooldownSec <= 0 &&
+        effectivelySeated &&
+        s1 === "in_vehicle" &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !isEmergencyOrHazardTag &&
+        bev && bev.bev3dVoxelActive === true &&
+        (sharpTurnPeekTrigger || branchHoldPeekTrigger)
+      ) {
+        turnPeekRx = sharpTurnPeekTrigger
+          ? (navSteerForBeacon >= 0 ? 0.48 : -0.48)
+          : (turnPeekAltSign * 0.48);
+        if (!sharpTurnPeekTrigger) turnPeekAltSign = -turnPeekAltSign;
+        turnPeekLeftSec = 0.24;
+        turnPeekCooldownSec = 4.5;
+      }
+      if (turnPeekLeftSec > 0) {
+        if (isEmergencyOrHazardTag || wantedNow || blueFlashLatched || !slowEnoughForPeek) {
+          turnPeekLeftSec = 0.0;
+        } else {
+          turnPeekLeftSec = Math.max(0.0, turnPeekLeftSec - dt);
+          prevOutLx = 0.0;
+          prevFwdR2 = 0.0;
+          prevRevL2 = 0.0;
+          const peekAct = {
+            lx: 0.0,
+            ly: 0.0,
+            rx: turnPeekRx,
+            ry: 0.0,
+            r2: 0.0,
+            l2: 0.0,
+            buttons: [],
+            stage: "qte_lockpick",
+            tag: "pos:v230_turn_peek_cam",
+          };
+          if (drvBeacon) peekAct.bevTarget = drvBeacon;
+          yield peekAct;
+          elapsed += dt;
+          continue;
+        }
+      }
 
       yield act;
       elapsed += dt;
