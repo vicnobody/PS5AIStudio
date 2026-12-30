@@ -6845,6 +6845,149 @@ function runFixture48E306RevCapRailHoldRoof() {
   ]);
 }
 
+function runFixture49E307DarkMenuAndHeadlightCoast() {
+  const rows = loadFixtureRows("49_e307_c05_dark_night_menu_fp_c09_headlight_coast.jsonl.gz");
+  const c05Rows = rows.filter((r) => r.slice === "e307_c05_dark_night_menu_fp");
+  const c09Rows = rows.filter((r) => r.slice === "e307_c09_headlight_coast");
+  const stats = {
+    r2l2: 0, k6: 0, nan: 0,
+    c05MenuDebounceTicks: 0,
+    c05ExitedMenu: false,
+    c05RevEscapeTicks: 0,
+    c05Blk225: 0,
+    pauseExitedMenu: false,
+    pauseDriveTicks: 0,
+    shopExitedMenu: false,
+    shopDriveTicks: 0,
+    cvPauseExitedMenu: false,
+    c09CoastTicks: 0,
+    c09DriveTicks: 0,
+    c09Blk225: 0,
+    movingCarBraked: false,
+  };
+
+  // Part 49A: Real E307 c05 dark-night parked `s1="menu"` (197s freeze) -> 0 `menu_debounce_wait`, immediate open-rear reverse!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen5 = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 18.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true,
+    });
+    for (let i = 0; i < c05Rows.length; i++) {
+      const r = c05Rows[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "menu", engineRunning: true,
+        gpsDetected: Boolean(r.route && r.route.active), bev: r.bev25cm,
+      });
+      ctx.obs = obs;
+      const st = gen5.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "state_changed:menu") stats.c05ExitedMenu = true;
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:menu_debounce_wait") stats.c05MenuDebounceTicks++;
+      if (Number(act.l2 || 0) > 0.05 && String(act.tag || "").indexOf("reverse") >= 0) stats.c05RevEscapeTicks++;
+      if (obs.bev && obs.bev.cmdArcBlocked === true && Number(obs.bev.cmdArcClearM) <= 2.25 && Number(act.r2 || 0) > 0.05) stats.c05Blk225++;
+    }
+  }
+
+  // Part 49B: Negative Safety Guards — genuine Pause Menu, Pay 'n' Spray Sell Shop, & `cvIsPausedMenu=true` MUST exit `state_changed:menu` with 0 drive!
+  {
+    const baseC05 = c05Rows[0] || {};
+    const negCases = [
+      { key: "pause", obs: Object.assign({}, baseC05, { s1: "menu", v3LiveOCRSample: ["地圖", "遊戲", "設定", "離開"], bev: baseC05.bev25cm }) },
+      { key: "shop", obs: Object.assign({}, baseC05, { s1: "menu", route: Object.assign({}, baseC05.route || {}, { destInMinimap: true }), v3LiveOCRSample: ["免費維修", "出售車輛 $1,265"], bev: baseC05.bev25cm }) },
+      { key: "cvPause", obs: Object.assign({}, baseC05, { s1: "menu", cvIsPausedMenu: true, v3LiveOCRSample: [], bev: baseC05.bev25cm }) },
+    ];
+    for (const nc of negCases) {
+      const { sandbox, skills, ctx } = createSandbox();
+      const genN = skills.get("opt_a_toggle_shield")(ctx, {
+        durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true,
+      });
+      for (let i = 0; i < 20; i++) {
+        const obs = Object.assign({}, nc.obs, { dt: 0.05, tSec: Number((i * 0.05).toFixed(3)) });
+        ctx.obs = obs;
+        const st = genN.next();
+        if (st.done) {
+          if (st.value && st.value.reason === "state_changed:menu") {
+            if (nc.key === "pause") stats.pauseExitedMenu = true;
+            if (nc.key === "shop") stats.shopExitedMenu = true;
+            if (nc.key === "cvPause") stats.cvPauseExitedMenu = true;
+          }
+          break;
+        }
+        const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+        if (Number(act.r2 || 0) > 0.05 || Number(act.l2 || 0) > 0.05) {
+          if (nc.key === "pause") stats.pauseDriveTicks++;
+          if (nc.key === "shop") stats.shopDriveTicks++;
+        }
+      }
+    }
+  }
+
+  // Part 49C: Real E307 c09 nighttime headlight `flw=0.011..0.023`, `mmd<0.45`, open `bfc=7.5m` -> 0 `mpc_coast`, drives immediately!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen9 = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 18.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true,
+    });
+    for (let i = 0; i < c09Rows.length; i++) {
+      const r = c09Rows[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        gpsDetected: Boolean(r.route && r.route.active), bev: r.bev25cm,
+      });
+      ctx.obs = obs;
+      const st = gen9.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:mpc_coast") stats.c09CoastTicks++;
+      if (Number(act.r2 || 0) >= 0.15) stats.c09DriveTicks++;
+      if (obs.bev && obs.bev.cmdArcBlocked === true && Number(obs.bev.cmdArcClearM) <= 2.25 && Number(act.r2 || 0) > 0.05) stats.c09Blk225++;
+    }
+  }
+
+  // Part 49D: Safety Negative Check — genuinely moving car at night (`mmd=12.0, flw=0.022, bev.egoSpeed=10.5, cmd=1.8m`) MUST still brake!
+  {
+    const { sandbox } = createSandbox();
+    const MPC = sandbox.__FSM_LATTICE_MPC__;
+    const stM = MPC.createMpcState();
+    const outM = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", minimapDiff: 12.0, flowMagMean: 0.022, egoSpeed: 0.22, motion: 14.0,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 10.5,
+        bestFwdClearM: 1.8, cmdArcClearM: 1.8, cmdArcBlocked: true, frontStaticMax: 0.85, staticCells: 800,
+        fwdArcClearM: [1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+      },
+    }, stM, { vCruiseMps: 20.0, enableRearPeek: false });
+    stats.movingCarBraked = Boolean(outM && Number(outM.r2 || 0) === 0 && Number(outM.l2 || 0) >= 0.50);
+  }
+  return stats;
+}
+
+// Gate 49: FSM v230h.2 Real E307 c05 Dark-Night `s1="menu"` Freeze + c09 Headlight `mpc_coast` Stall
+{
+  const m = runFixture49E307DarkMenuAndHeadlightCoast();
+  evaluateGate("49", "E307 c05 dark s1=menu FP + c09 headlight coast", m, [
+    ["c05MenuDebounceTicks == 0", m.c05MenuDebounceTicks === 0, `got ${m.c05MenuDebounceTicks}`],
+    ["c05ExitedMenu == false", m.c05ExitedMenu === false, `got ${m.c05ExitedMenu}`],
+    ["c05RevEscapeTicks >= 15", m.c05RevEscapeTicks >= 15, `got ${m.c05RevEscapeTicks}`],
+    ["c05Blk225 == 0", m.c05Blk225 === 0, `got ${m.c05Blk225}`],
+    ["pauseExitedMenu == true", m.pauseExitedMenu === true, `got ${m.pauseExitedMenu}`],
+    ["pauseDriveTicks == 0", m.pauseDriveTicks === 0, `got ${m.pauseDriveTicks}`],
+    ["shopExitedMenu == true", m.shopExitedMenu === true, `got ${m.shopExitedMenu}`],
+    ["shopDriveTicks == 0", m.shopDriveTicks === 0, `got ${m.shopDriveTicks}`],
+    ["cvPauseExitedMenu == true", m.cvPauseExitedMenu === true, `got ${m.cvPauseExitedMenu}`],
+    ["c09CoastTicks == 0", m.c09CoastTicks === 0, `got ${m.c09CoastTicks}`],
+    ["c09DriveTicks >= 120", m.c09DriveTicks >= 120, `got ${m.c09DriveTicks}`],
+    ["c09Blk225 == 0", m.c09Blk225 === 0, `got ${m.c09Blk225}`],
+    ["movingCarBraked == true", m.movingCarBraked === true, `got ${m.movingCarBraked}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -6946,6 +7089,8 @@ for (const r of results) {
     detail = `c01[1st=${m.c01FirstDriveSec}s,drv=${m.c01DriveEscapeTicks}] c02[cst=${m.c02CoastTicks},drv=${m.c02DriveTicks},flp=${m.c02TurnSignFlips}] c04[1stRev=${m.c04FirstRevSec}s,rev=${m.c04RevTicks},L2=${m.c04MaxRevL2},15s=${m.c04Rev15sMaxSec}s,blk=${m.c04Blk225}] yankR2[p=${m.c06PauseOnFootR2Ticks},c6=${m.c06YankLateR2Ticks},c7=${m.c07YankOnFootR2Ticks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "48") {
     detail = `c03[burst=${m.c03MaxBurstSec}s,15s=${m.c03Max15sRevSec}s,rev=${m.c03RevTicks},blk=${m.c03Blk225}] c06[1stRev=${m.c06FirstRevSec}s,rev=${m.c06RevTicks}(L=${m.c06RevLeftSteerTicks}),bail=${m.c06BailoutReason}] c02[stp=${m.c02RailSteps},pp=${m.c02RailPingPongs},ok=${m.c02MenuOk}] c04[r2=${m.c04OnFootR2Ticks},spr=${m.c04SprintTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "49") {
+    detail = `c05[deb=${m.c05MenuDebounceTicks},ex=${m.c05ExitedMenu},rev=${m.c05RevEscapeTicks},blk=${m.c05Blk225}] neg[p=${m.pauseExitedMenu}(${m.pauseDriveTicks}),sh=${m.shopExitedMenu}(${m.shopDriveTicks}),cv=${m.cvPauseExitedMenu}] c09[cst=${m.c09CoastTicks},drv=${m.c09DriveTicks},mvBrk=${m.movingCarBraked}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

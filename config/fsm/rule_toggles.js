@@ -3577,7 +3577,9 @@
   //     live `minimapDiff >= 0.35`, or vehicle semseg `vehFrac >= 0.12 || lowerCenterVehFrac >= 0.15`),
   //     so real Pause Menus, real Pay 'n' Spray menus, and minimal unit-test mocks (`Pit Stop 16`) return false!
   function isFalseMenuInLiveDriving(obs, shopOcr) {
-    if (!obs || typeof obs !== "object" || obs.s1 !== "menu") return false;
+    const s1Check = obs && typeof obs === "object" ? String(obs.s1 || obs.s1State || "") : "";
+    if (!obs || typeof obs !== "object" || s1Check !== "menu") return false;
+    if (obs.cvIsPausedMenu === true || obs.isPausedMenu === true) return false;
     const sOcr = (shopOcr && typeof shopOcr === "object")
       ? shopOcr
       : detectPayNSprayShopOcr(obs);
@@ -3614,10 +3616,16 @@
       compactOcr.indexOf("載入遊戲") >= 0 ||
       compactOcr.indexOf("繼續遊戲") >= 0 ||
       compactOcr.indexOf("移除目的地") >= 0 ||
+      compactOcr.indexOf("設定目的地") >= 0 ||
+      compactOcr.indexOf("重新置") >= 0 ||
+      compactOcr.indexOf("新增標記") >= 0 ||
       compactOcr.indexOf("離開") >= 0 ||
       compactOcr.indexOf("攝影工坊") >= 0 ||
       compactOcr.indexOf("商店") >= 0 ||
-      compactOcr.indexOf("協助") >= 0
+      compactOcr.indexOf("協助") >= 0 ||
+      compactOcr.indexOf("出售") >= 0 ||
+      compactOcr.indexOf("免費維修") >= 0 ||
+      compactOcr.indexOf("變更外觀") >= 0
     ) {
       return false;
     }
@@ -3628,13 +3636,14 @@
     }
     const egoVis = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible === true);
     const hasInCarClock = /上午|下午|\bam\b|\bpm\b/i.test(rawOcr);
+    const hasGpsDistHud = /英里|英尺/.test(rawOcr);
     const hasLiveMmDiff = obs.minimapDiff !== undefined && obs.minimapDiff !== null &&
       Number.isFinite(Number(obs.minimapDiff)) && Number(obs.minimapDiff) >= 0.35;
     const hasVehSeg = (
       (obs.vehFrac !== undefined && Number.isFinite(Number(obs.vehFrac)) && Number(obs.vehFrac) >= 0.12) ||
       (obs.lowerCenterVehFrac !== undefined && Number.isFinite(Number(obs.lowerCenterVehFrac)) && Number(obs.lowerCenterVehFrac) >= 0.15)
     );
-    return egoVis || hasInCarClock || hasLiveMmDiff || hasVehSeg;
+    return egoVis || hasInCarClock || hasGpsDistHud || hasLiveMmDiff || hasVehSeg;
   }
 
   // v133-pit158 (#1110 E157 c02..c07 8-min iFruit smartphone guard):

@@ -3919,7 +3919,7 @@
               summary.alreadyInVehicle = true;
               break;
             }
-            if (ctx.obs.s1 === "menu") break;
+            if (ctx.obs.s1 === "menu" && !isFalseMenuLiveDriveMission(ctx.obs)) break;
 
             // Live passenger-seat side-camera rescue (`換座位 ◀`) + Pit Stop 78 (#818 `重設 [TOUCHPAD]` wrecked-car escape):
             if (switchSeatFailCooldownSec > 0) {
@@ -5148,7 +5148,7 @@
                   summary.alreadyInVehicle = true;
                   break;
                 }
-                if (ctx.obs.s1 === "menu") break;
+                if (ctx.obs.s1 === "menu" && !isFalseMenuLiveDriveMission(ctx.obs)) break;
                 summary.approached = Boolean(lockRes && lockRes.ok);
               } else {
               // Stage 1a: scan_for_car
@@ -5202,7 +5202,7 @@
                 summary.alreadyInVehicle = true;
                 break;
               }
-              if (ctx.obs.s1 === "menu") break;
+              if (ctx.obs.s1 === "menu" && !isFalseMenuLiveDriveMission(ctx.obs)) break;
 
               // Stage 1b: move_to_car (corridor-guided asphalt walk + obstacle/bush pivot + vehicle box servo)
               const liveOvMove = getLiveMissionParams();
@@ -5301,7 +5301,7 @@
                 summary.alreadyInVehicle = true;
                 break;
               }
-              if (ctx.obs.s1 === "menu") break;
+              if (ctx.obs.s1 === "menu" && !isFalseMenuLiveDriveMission(ctx.obs)) break;
               summary.approached = true;
               }
             }
@@ -7449,7 +7449,7 @@
             break;
           }
 
-          if ((driveRes && (driveRes.reason === "state_changed:menu" || driveRes.shopOverlayDetected === true)) || ctx.obs.s1 === "menu") {
+          if ((driveRes && (driveRes.reason === "state_changed:menu" || driveRes.shopOverlayDetected === true)) || (ctx.obs.s1 === "menu" && !isFalseMenuLiveDriveMission(ctx.obs))) {
             // Pit Stop 88 (#856): Immediately break straight into Stage 4 `sell_car_menu` without running any GPS/K3/abandon logic!
             shopOverlayFromDrive = Boolean(driveRes && driveRes.shopOverlayDetected);
             break;
@@ -7847,7 +7847,7 @@
             failedIgnitionAttempts++;
           }
 
-          if (ctx.obs.s1 === "menu") break;
+          if (ctx.obs.s1 === "menu" && !isFalseMenuLiveDriveMission(ctx.obs)) break;
 
           const needsK3 = Boolean((ctx.flags && ctx.flags.k3NeedsHotwire) || (driveRes && driveRes.needsHotwire));
           if (needsK3 && (ctx.obs.s1 === "in_vehicle" || causalVehicleLatched)) {

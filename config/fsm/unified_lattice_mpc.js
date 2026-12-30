@@ -560,11 +560,12 @@
         bev.bev3dVoxelActive === true
       )
     );
-    // FSM v230h (#2473 P0 #1b & #2 — E305 c01/c02 30s phantom-speed `mpc_coast` & c04 palm-tree 4.6 m/s wedge cure!):
-    // Live Swift derives `bev.egoSpeed` from `o.egoSpeed * 48`, so swaying palm fronds / ambient lot noise
-    // (`bev.egoSpeed = 4.6..9.5 m/s`) while physically dead-stopped (`mmd < 0.55 && flow < 0.010`, OR front-wedged
-    // `cmdArcBlocked && cmd <= 2.25 && flow < 0.007`) freezes MPC in `pos:mpc_coast` and blocks `effectivelyStoppedForRev`!
-    // Never fires in Suite A/B (explicit `o.speedMps`) or genuinely moving cars (`mmd >= 1.5 || flow >= 0.012`).
+    // FSM v230h (#2473) + FSM v230h.2 (#2497 P0 #2 — E307 c09 nighttime headlight `flw=0.011..0.023` `mpc_coast` stall!):
+    // Live Swift derives `bev.egoSpeed` from `o.egoSpeed * 48`, so swaying palms OR passing nighttime headlights
+    // (`bev.egoSpeed = 5.0..6.2 m/s`, `flw = 0.011..0.023`) while physically dead-stopped (`mmd < 0.20` -> `flw < 0.028`,
+    // `mmd < 0.45` -> `flw < 0.018`, `mmd < 0.55` -> `flw < 0.010`, OR front-wedged `cmd <= 2.25 && flw < 0.007`)
+    // stalls MPC in `pos:mpc_coast` and blocks `effectivelyStoppedForRev`!
+    // Never fires in Suite A/B (explicit `o.speedMps`) or genuinely moving cars (`mmd >= 1.5`).
     const hasMmPreMpc = o.minimapDiff !== undefined && o.minimapDiff !== null && Number.isFinite(Number(o.minimapDiff));
     const mmPreMpc = hasMmPreMpc ? Number(o.minimapDiff) : 99.0;
     const hasFlowPreMpc = o.flowMagMean !== undefined && o.flowMagMean !== null && Number.isFinite(Number(o.flowMagMean));
@@ -573,6 +574,8 @@
     const phantomZeroSpeedMpc = Boolean(
       (o.speedMps === undefined || o.speedMps === null) &&
       hasFlowPreMpc && (
+        (hasMmPreMpc && mmPreMpc < 0.20 && flowPreMpc < 0.028) ||
+        (hasMmPreMpc && mmPreMpc < 0.45 && flowPreMpc < 0.018) ||
         (hasMmPreMpc && mmPreMpc < 0.55 && flowPreMpc < 0.010) ||
         (bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) <= 2.25 && flowPreMpc < 0.007 && (!hasMmPreMpc || mmPreMpc < 1.2 || (wantedActivePreMpc && readFinite(o.motion, 99.0) < 5.0)))
       )

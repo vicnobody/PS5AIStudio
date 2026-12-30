@@ -512,8 +512,17 @@
         ocrDuty1Pre.indexOf("地圖") >= 0 &&
         (ocrDuty1Pre.indexOf("遊戲") >= 0 || ocrDuty1Pre.indexOf("商店") >= 0 || ocrDuty1Pre.indexOf("攝影工坊") >= 0 || ocrDuty1Pre.indexOf("設定") >= 0)
       );
+      const shopOcrDuty1 = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
+      // FSM v230h.2 (#2497 P0 #1 — E307 c05..c07 197s dark-night `s1="menu"` `menu_debounce_wait` freeze cure!):
+      // Wire `C.isFalseMenuInLiveDriving(obs, shopOcrDuty1)` directly into v230 Duty 1 & Duty 3 so parked dark-night
+      // cars with live GPS (`gpsConf>=0.25`, `0.17 英里`, `egoCarVisible`, `!destInMinimap`, ZERO Pause/Map/Shop OCR)
+      // drive immediately instead of freezing in `pos:menu_debounce_wait` while keeping genuine Pause/Map/Sell menus 100% intact!
+      const falseMenuLiveDriveNow = Boolean(
+        C && typeof C.isFalseMenuInLiveDriving === "function" &&
+        C.isFalseMenuInLiveDriving(obs, shopOcrDuty1)
+      );
       const isRealMenuNow = Boolean(
-        (s1 === "menu" && !(egoCarVis && gpsConf >= 0.45 && egoInfo.egoSpeed >= 0.05)) ||
+        (s1 === "menu" && !falseMenuLiveDriveNow && !(egoCarVis && gpsConf >= 0.45 && egoInfo.egoSpeed >= 0.05)) ||
         (pauseBarOcrDuty1 && s1 !== "in_vehicle")
       );
 
@@ -577,7 +586,7 @@
 
       // Pay 'n' Spray Shop OCR overlay / vehicle rejection / branch cooldown badge handoffs (steal_and_sell_car.js contracts!)
       if (exitOnStateChange) {
-        const shopOcrRaw = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
+        const shopOcrRaw = shopOcrDuty1;
         const nearPayNSprayOcr = sinceDestInMinimapSec <= 25.0;
         if (shopOcrRaw && (shopOcrRaw.explicitRejection || (nearPayNSprayOcr && shopOcrRaw.rejected))) {
           resetMotionStates();
@@ -688,12 +697,13 @@
       );
       const effectivelySeated = Boolean(
         s1 === "in_vehicle" ||
+        falseMenuLiveDriveNow ||
         seatedMovingFlicker ||
         seatedVisibleConvertibleLock ||
         seatedShadeOcclusionLock
       );
 
-      if (s1 === "in_vehicle") {
+      if (s1 === "in_vehicle" || falseMenuLiveDriveNow) {
         liveS1InVehStreakSec += dt;
         if (liveS1InVehStreakSec >= 0.35) {
           everSawLiveS1InVeh = true;
@@ -892,7 +902,7 @@
           (ocrMenuOwnRed.indexOf("給點顏色噴漆店") >= 0 && (ocrMenuOwnRed.indexOf("能提供載具維修") >= 0 || ocrMenuOwnRed.indexOf("重新置") >= 0))
         )
       );
-      if (s1 === "menu" || s1 === "map" || s1 === "loading" || pauseOrMapOcrStillVisible) {
+      if (isRealMenuNow || s1 === "map" || s1 === "loading" || pauseOrMapOcrStillVisible) {
         postMapMenuOwnRedSettleSec = 2.0;
         ownRedBailStreakSec = 0.0;
       } else if (postMapMenuOwnRedSettleSec > 0) {

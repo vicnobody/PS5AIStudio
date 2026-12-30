@@ -34970,6 +34970,89 @@ test("FSM v230h.1 (#2484 E306 P0/P1 Cures): (a) shared 2.25s continuous-reverse 
   }
 });
 
+test("FSM v230h.2 (#2497 E307 P0 Cures): (a) dark-night parked s1='menu' w/ live GPS ('0.17 英里') bypasses menu_debounce_wait while preserving genuine Pause/Map/Sell Shop & cvIsPausedMenu, (b) nighttime headlight flw=0.012..0.023 at mmd<0.20/0.45 clears mpc_coast without weakening moving AEB", () => {
+  const h = createHost();
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+
+  // (a) `isFalseMenuInLiveDriving` positive on E307 c05 dark-night parked coupe + strict negatives on real UI
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu", minimapGpsConf: 1.0, minimapDiff: 0.01, egoSpeed: 0.012, vehFrac: 0.16,
+    route: { active: true, destInMinimap: false },
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.72 },
+    v3LiveOCRSample: ["b）", "0.17 英里"],
+  }), true, "E307 c05 parked dark-night coupe MUST be classified as false-menu live driving");
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu", minimapGpsConf: 1.0, route: { active: true, destInMinimap: false },
+    v3LiveOCRSample: ["0.17 英里"],
+  }), true, "E307 c05 live GPS + 英里 HUD without Pause/Shop OCR MUST be classified as false-menu live driving");
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu", minimapGpsConf: 1.0, cvIsPausedMenu: true,
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.72 },
+    v3LiveOCRSample: ["0.17 英里"],
+  }), false, "cvIsPausedMenu=true MUST NEVER be treated as false-menu");
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu", minimapGpsConf: 1.0, route: { active: true, destInMinimap: true },
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.72 },
+    v3LiveOCRSample: ["免費維修", "出售車輛 $1,265"],
+  }), false, "genuine Pay 'n' Spray Sell Shop MUST NEVER be treated as false-menu");
+  assert.equal(C.isFalseMenuInLiveDriving({
+    s1: "menu", minimapGpsConf: 1.0, route: { active: true, destInMinimap: false },
+    v3LiveOCRSample: ["重新置", "新增標記", "設定目的地"],
+  }), false, "Map UI OCR MUST NEVER be treated as false-menu");
+
+  // (b) `v230_driving_supervisor` drives/reverses out on c05 dark-night `s1="menu"` (0 menu_debounce_wait)
+  h.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+  let debTicks = 0, revTicks = 0, exitedMenu = false;
+  for (let i = 0; i < 80; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "menu", engineRunning: true,
+      minimapGpsConf: 1.0, minimapDiff: 0.01, flowMagMean: 0.001, egoSpeed: 0.012, vehFrac: 0.16,
+      route: { active: true, destInMinimap: false, turnAheadDeg: -154.4 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.72 },
+      v3LiveOCRSample: ["b）", "0.17 英里"],
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 0.5,
+        bestFwdClearM: 0.5, cmdArcClearM: 0.5, cmdArcBlocked: true, frontStaticMax: 0.92, staticCells: 1351,
+        fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.25, 0.25, 0.25], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+      },
+    }));
+    if (r.done) { if (r.result && r.result.reason === "state_changed:menu") exitedMenu = true; break; }
+    if (r.action.tag === "pos:menu_debounce_wait") debTicks++;
+    if (Number(r.action.l2 || 0) > 0.05 && String(r.action.tag || "").indexOf("reverse") >= 0) revTicks++;
+  }
+  assert.equal(debTicks, 0, `E307 c05 dark-night s1='menu' MUST emit 0 menu_debounce_wait ticks, got ${debTicks}`);
+  assert.equal(exitedMenu, false, "E307 c05 dark-night s1='menu' MUST NOT exit state_changed:menu");
+  assert.ok(revTicks >= 15, `E307 c05 parked car with 4m open rear MUST reverse out cleanly, got ${revTicks}`);
+
+  // (c) `unified_lattice_mpc` clears E307 c09 nighttime headlight `mpc_coast` (`mmd<0.20, flw<0.028` & `mmd<0.45, flw<0.018`)
+  const stC = MPC.createMpcState();
+  for (const [mmd, flw] of [[0.01, 0.0126], [0.14, 0.022], [0.34, 0.014]]) {
+    const out = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", minimapDiff: mmd, flowMagMean: flw, egoSpeed: 0.12, minimapNavSteer: 0.65,
+      route: { active: true, turnAheadDeg: 35.1 },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 5.5,
+        bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, frontStaticMax: 0.2, staticCells: 400,
+        fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+      },
+    }, stC, { vCruiseMps: 20.0, enableRearPeek: false });
+    assert.notEqual(out.tag, "pos:mpc_coast", `dead-stopped night headlights (mmd=${mmd}, flw=${flw}) MUST NOT stall in mpc_coast`);
+    assert.ok(Number(out.r2 || 0) >= 0.15, `dead-stopped night headlights (mmd=${mmd}, flw=${flw}) MUST accelerate, got r2=${out.r2}`);
+  }
+  // Safety negative: moving car (`mmd=10.0, flw=0.022, cmd=1.8m`) MUST still brake!
+  const outMv = MPC.planLatticeMPC({
+    dt: 0.05, s1: "in_vehicle", minimapDiff: 10.0, flowMagMean: 0.022, egoSpeed: 0.22, motion: 12.0,
+    bev: {
+      bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 10.0,
+      bestFwdClearM: 1.8, cmdArcClearM: 1.8, cmdArcBlocked: true, frontStaticMax: 0.9, staticCells: 900,
+      fwdArcClearM: [1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+    },
+  }, MPC.createMpcState(), { vCruiseMps: 20.0, enableRearPeek: false });
+  assert.equal(Number(outMv.r2 || 0), 0, "moving car approaching 1.8m wall MUST emit r2=0");
+  assert.ok(Number(outMv.l2 || 0) >= 0.50, `moving car approaching 1.8m wall MUST emit firm brake >=0.50, got ${outMv.l2}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
