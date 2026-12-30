@@ -1455,7 +1455,7 @@ class EpochScoreEngine:
         stack_joined = fsm_stack_joined + " " + active_intent
 
         # Context classifications
-        busted_ocr_tokens = ("wasted", "busted", "落網", "落网", "被捕", "被逮", "浪費", "死亡", "陣亡", "你死了")
+        busted_ocr_tokens = ("wasted", "busted", "落網", "落网", "被捕", "被逮", "浪費", "死亡", "陣亡", "你死了", "投降")
         busted_ocr_hit = any(tok in ocr_compact for tok in busted_ocr_tokens)
         busted_banner_hit = banner_event in ("busted_banner", "wasted_banner")
         is_busted_wasted = (
@@ -1466,16 +1466,23 @@ class EpochScoreEngine:
             or busted_banner_hit
             or any(tok in stop_reason for tok in ("busted", "wasted", "落網", "浪費"))
         )
+        water_frac_now = _safe_float(v3_status.get("waterFrac"), 0.0)
+        not_in_veh_or_overlay = (
+            s1_state not in ("in_vehicle", "menu", "map", "loading", "cutscene")
+            and ("is_in_vehicle" not in s1_active)
+        )
         is_water_swim_ocr = (
             any(tok in ocr_compact for tok in WATER_SWIM_OCR_TOKENS)
             and (not is_tutorial_tip_only)
-            and (s1_state not in ("in_vehicle", "menu", "map", "loading", "cutscene"))
-            and ("is_in_vehicle" not in s1_active)
+            and not_in_veh_or_overlay
         )
+        # #2700/#2702 E321 P0 #1: Never treat uncorroborated multi-label `"is_in_water" in s1_active`
+        # as water when `s1_state != "in_water"` unless corroborated by `waterFrac >= 0.20` (or swim OCR / `waterFrac >= 0.35` on foot).
         is_in_water = (
-            "is_in_water" in s1_active
-            or s1_state in ("in_water", "water")
-            or _safe_float(v3_status.get("waterFrac"), 0.0) >= 0.65
+            s1_state in ("in_water", "water")
+            or (not_in_veh_or_overlay and "is_in_water" in s1_active and water_frac_now >= 0.20)
+            or (not_in_veh_or_overlay and water_frac_now >= 0.35)
+            or water_frac_now >= 0.65
             or is_water_swim_ocr
         )
         is_tri_leak = bool(
@@ -3842,7 +3849,7 @@ def _is_dry_land_status(v3: Dict[str, Any]) -> Tuple[bool, str]:
     if s1 in ("menu", "map", "pause") or any(k in active for k in ("is_menu", "is_map", "is_pause")):
         return False, f"still_menu_{s1}"
     water_frac = _safe_float(v3.get("waterFrac"), 0.0)
-    if s1 in ("in_water", "water") or "is_in_water" in active or water_frac >= 0.35:
+    if s1 in ("in_water", "water") or ("is_in_water" in active and water_frac >= 0.20) or water_frac >= 0.35:
         return False, "still_in_water"
     ocr_lines = [str(x) for x in (v3.get("v3LiveOCRSample") or [])]
     ocr_joined = " ".join(ocr_lines).lower()
@@ -6340,6 +6347,92 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         render_epoch_chart_png(eng_wt.to_live_payload(), [eng_wt.to_history_entry()], wt_png)
         assert wt_png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
+    # ---- Regression 35 (#2702 / E321 P0 #1 + E317 c08 '投降' busted OCR) ----
+    # 35A: Dry-concrete E321 c01/c07 (`s1State="on_foot", s1ActiveStates=["is_in_water"], waterFrac=0.032, ocr=[]`)
+    #      MUST emit 0 water seconds, 0 W_LOAD2 reloads, AND pass _is_dry_land_status!
+    eng_dry_fp = EpochScoreEngine(epoch_id=321, duration_sec=720)
+    e321_dry_v3 = {
+        "ok": True, "connected": True, "aiRunning": True,
+        "s1State": "on_foot", "s1ActiveStates": ["is_on_foot", "is_in_water"],
+        "waterFrac": 0.032, "motionEma": 1.6, "minimapVisible": True, "v3LiveOCRSample": [],
+    }
+    e321_dry_fsm = {"ok": True, "active": True, "stepCount": 100, "activeCallStack": ["main_loop", "lock_and_approach_target"], "lastTag": "pos:lock_approach"}
+    for s_i in range(60):
+        eng_dry_fp.step(e321_dry_v3, {**e321_dry_fsm, "stepCount": 100 + s_i * 60}, dt_sec=1.0)
+    assert eng_dry_fp._water_cont_sec == 0.0, f"Dry concrete multi-label is_in_water leaked _water_cont_sec={eng_dry_fp._water_cont_sec}"
+    assert eng_dry_fp.dead_breakdown_sec["water"] == 0.0, f"Dry concrete leaked water dead_sec={eng_dry_fp.dead_breakdown_sec['water']}"
+    rep_dry_fp = _maybe_handle_water_trap_reload(
+        "http://127.0.0.1:8766", eng_dry_fp, e321_dry_v3, 200,
+        epoch_id=321, now_monotonic=60.0, remaining_epoch_sec=600.0,
+        http_fn=_mock_unused_http, sleep_fn=lambda _s: None, clock_fn=lambda: 60.0, frame_bytes_fn=None,
+    )
+    assert rep_dry_fp["triggered"] is False and rep_dry_fp["reason"] == "below_water_threshold" and not wt_http_unused
+    dry_ok_e321, dry_reason_e321 = _is_dry_land_status(e321_dry_v3)
+    assert dry_ok_e321 is True and dry_reason_e321 == "dry_on_foot", f"Dry concrete misclassified by _is_dry_land_status: {(dry_ok_e321, dry_reason_e321)}"
+
+    # 35B: Coastal bridge driving (`s1State="in_vehicle", waterFrac=0.40`) MUST NOT count as swimming!
+    eng_dry_fp.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle", "is_in_water"], "waterFrac": 0.40, "motionEma": 4.5},
+        {"ok": True, "active": True, "stepCount": 4000, "activeCallStack": ["main_loop", "opt_a_toggle_shield"], "lastTag": "pos:mpc_drive"},
+        dt_sec=1.0,
+    )
+    assert eng_dry_fp._water_cont_sec == 0.0 and eng_dry_fp.dead_breakdown_sec["water"] == 0.0
+
+    # 35C: Genuine ocean swimming via ALL paths (s1State="in_water", waterFrac=0.45, ocr=["潛水 R1"], corroborated active+waterFrac=0.22)
+    #      MUST still accumulate water & trigger 45s W_LOAD2 reload cleanly!
+    for path_name, tick_v3 in (
+        ("s1_in_water_night", {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_water", "s1ActiveStates": ["is_in_water"], "waterFrac": 0.0, "motionEma": 0.6}),
+        ("waterFrac_045", {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.45, "motionEma": 0.6, "v3LiveOCRSample": []}),
+        ("ocr_dive_r1", {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.0, "motionEma": 0.5, "v3LiveOCRSample": ["潛水 R1"]}),
+    ):
+        eng_swim = EpochScoreEngine(epoch_id=322, duration_sec=720)
+        for s_i in range(45):
+            eng_swim.step(tick_v3, {**wt_fsm_swim, "stepCount": 200 + s_i * 60}, dt_sec=1.0)
+        assert eng_swim._water_cont_sec == 45.0, f"{path_name}: expected 45s water, got {eng_swim._water_cont_sec}"
+        assert eng_swim.dead_breakdown_sec["water"] == 40.0, f"{path_name}: expected 40s water dead_sec (>5s), got {eng_swim.dead_breakdown_sec['water']}"
+        sw_clk = {"now": 100.0}
+        sw_q = (
+            [{"connected": True, "s1State": "in_water", "s1ActiveStates": ["is_in_water"], "waterFrac": 0.80}]
+            + [{"connected": True, "s1State": "loading", "s1ActiveStates": ["is_loading"], "waterFrac": 0.0}] * 15
+            + [{"connected": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.02, "minimapVisible": True}] * 4
+        )
+        sw_i = {"i": 0}
+        def _sw_http(url: str, method: str = "GET", body: Any = None, timeout: float = 2.0, _q=sw_q, _idx=sw_i) -> Tuple[int, Dict[str, Any]]:
+            if url.endswith("/api/v3/status"):
+                j = min(_idx["i"], len(_q) - 1)
+                _idx["i"] += 1
+                return 200, _q[j]
+            return 200, {"ok": True}
+        def _sw_sleep(sec: float, _clk=sw_clk) -> None:
+            _clk["now"] += float(sec)
+        rep_sw = _maybe_handle_water_trap_reload(
+            "http://127.0.0.1:8766", eng_swim, tick_v3, 200,
+            epoch_id=322, now_monotonic=sw_clk["now"], remaining_epoch_sec=500.0,
+            tap_sleep_sec=0.0, pause_settle_sec=0.0,
+            http_fn=_sw_http, sleep_fn=_sw_sleep, clock_fn=lambda _clk=sw_clk: _clk["now"],
+            frame_bytes_fn=lambda _u: jpeg_dry_street,
+        )
+        assert rep_sw["triggered"] is True and rep_sw["ok"] is True and eng_swim.water_reloads == 1, f"{path_name}: W_LOAD2 failed: {rep_sw}"
+
+    # Corroborated multi-label is_in_water + waterFrac=0.22 counts as water & rejects dry-land verification!
+    corr_water_v3 = {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot", "is_in_water"], "waterFrac": 0.22, "motionEma": 0.6, "minimapVisible": True}
+    eng_corr = EpochScoreEngine(epoch_id=322, duration_sec=720)
+    eng_corr.step(corr_water_v3, wt_fsm_swim, dt_sec=1.0)
+    assert eng_corr._water_cont_sec == 1.0
+    corr_dry_ok, corr_dry_reason = _is_dry_land_status(corr_water_v3)
+    assert corr_dry_ok is False and corr_dry_reason == "still_in_water"
+
+    # 35D: E317 c08 gunpoint arrest OCR `["投降"]` triggers busted detection & +1.5m incident cleanly!
+    eng_surrender = EpochScoreEngine(epoch_id=317, duration_sec=720)
+    pt_sur = eng_surrender.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.0, "motionEma": 0.2, "v3LiveOCRSample": ["投降"]},
+        {"ok": True, "active": True, "stepCount": 500, "activeCallStack": ["main_loop"], "lastTag": "pos:on_foot"},
+        dt_sec=1.0,
+    )
+    assert pt_sur["deadCause"] == "busted_wasted", f"Expected busted_wasted on '投降' OCR, got {pt_sur}"
+    assert eng_surrender.dead_breakdown_sec["busted_wasted"] >= 91.0
+    assert any(m.get("kind") == "incident_busted" and "src=ocr" in str(m.get("detail")) for m in eng_surrender.milestones)
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -6358,7 +6451,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (34/34 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (35/35 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
