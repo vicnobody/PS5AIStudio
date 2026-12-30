@@ -2926,15 +2926,24 @@
     globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
     globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
     globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+    globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
+    globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+    globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
     globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
+    function clearDeadEngineAndEverMovedMissionGlobals() {
+      globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+      globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
+      globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+      globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+    }
     function clearStolenSedanConfirmation() {
       summary.stolenSedanConfirmed = false;
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
       globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
       globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
       globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
-      globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+      clearDeadEngineAndEverMovedMissionGlobals();
       globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
       globalThis.__FSM_REV_WIN_STATE__ = null;
       globalThis.__FSM_FENCE_DETOUR_STATE__ = null;
@@ -3526,6 +3535,7 @@
             summary.lastSurvival = { skill: "swim_to_shore_sf", result: swimRes };
             if (ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "in_water") {
               causalVehicleLatched = false;
+              clearDeadEngineAndEverMovedMissionGlobals();
             }
             // Epoch 9 Mid-Run Hotfix #1: NEVER fall through to lock_and_approach_target while STILL swimming in water!
             if (S.isInWaterNow(ctx.obs, ctx)) {
@@ -3585,6 +3595,7 @@
               } else if (evRes && evRes.inVehicle === false) {
                 // v187 (#1583 E217 c09/c10): Clear stale vehicle latch when evade_police_sf confirms we are on foot!
                 causalVehicleLatched = false;
+                clearDeadEngineAndEverMovedMissionGlobals();
               }
             }
           }
@@ -3597,6 +3608,7 @@
           if (isOnFootCombatAttack(ctx.obs)) {
             combatVetoLeftSec = Math.max(combatVetoLeftSec, 8.0);
             causalVehicleLatched = false;
+            clearDeadEngineAndEverMovedMissionGlobals();
           }
           yield* runCombatEscapeSprint();
           if (combatVetoLeftSec > 0 || isOnFootCombatAttack(ctx.obs)) {
@@ -3862,6 +3874,7 @@
                   mt += stepDt(ctx.obs);
                 }
                 causalVehicleLatched = false;
+                clearDeadEngineAndEverMovedMissionGlobals();
               } else if (missionWreckedFrozenSec >= 14.0) {
                 missionWreckedFrozenSec = 0;
                 missionWreckedTriTried = false;
@@ -3872,6 +3885,7 @@
                   mtp += stepDt(ctx.obs);
                 }
                 causalVehicleLatched = false;
+                clearDeadEngineAndEverMovedMissionGlobals();
               }
             } else if ((hasMmMisW && mmMisW >= 1.2) || motMisW >= 1.0) {
               missionWreckedFrozenSec = 0;
@@ -5436,6 +5450,7 @@
             }
             if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
               causalVehicleLatched = false;
+              clearDeadEngineAndEverMovedMissionGlobals();
               cycleYielded = true;
               yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
               cycleMissedSteal = true;
@@ -5593,6 +5608,7 @@
               ) {
                 combatVetoLeftSec = 8.0;
                 causalVehicleLatched = false;
+                clearDeadEngineAndEverMovedMissionGlobals();
                 yield* runCombatEscapeSprint();
                 break;
               }
@@ -5607,6 +5623,7 @@
               ) {
                 cycleYielded = true;
                 causalVehicleLatched = false;
+                clearDeadEngineAndEverMovedMissionGlobals();
                 yield* safeCall(ctx, "evade_police_sf", Object.assign({ maxDurationSec: 16.0, causalVehicleLatch: false }, c.evadePolice || {}));
                 summary.survivalRecoveries++;
                 continue;
@@ -5635,6 +5652,7 @@
               if (stealRes && (stealRes.inCombat || stealRes.knockdownDetected || stealRes.reason === "aborted_in_combat" || stealRes.reason === "aborted_knockdown_standup")) {
                 combatVetoLeftSec = 8.0;
                 causalVehicleLatched = false;
+                clearDeadEngineAndEverMovedMissionGlobals();
                 yield* runCombatEscapeSprint();
                 break;
               }
@@ -5651,6 +5669,7 @@
               if (stealRes && (stealRes.wantedOnFoot || stealRes.reason === "aborted_wanted_on_foot")) {
                 cycleYielded = true;
                 causalVehicleLatched = false;
+                clearDeadEngineAndEverMovedMissionGlobals();
                 yield* safeCall(ctx, "evade_police_sf", Object.assign({ maxDurationSec: 16.0, causalVehicleLatch: false }, c.evadePolice || {}));
                 summary.survivalRecoveries++;
                 continue;
@@ -5695,6 +5714,7 @@
                 postWalkawayInVehCooldownSec = 4.5;
                 onFootInVehStreakSec = 0;
                 causalVehicleLatched = false;
+                clearDeadEngineAndEverMovedMissionGlobals();
                 globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
                 summary.lastCarSpotReason = null;
                 summary.lastNearDoorReason = null;
@@ -6181,6 +6201,7 @@
           : Number(o.postStealGetawaySec);
         if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
           causalVehicleLatched = false;
+          clearDeadEngineAndEverMovedMissionGlobals();
           stoleThisCycle = false;
           cycleYielded = true;
           yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
@@ -6253,6 +6274,7 @@
           ) {
             if (isSwimmingWithoutCar(ctx.obs, ctx)) {
               causalVehicleLatched = false;
+              clearDeadEngineAndEverMovedMissionGlobals();
               break;
             }
             const hood = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
@@ -6969,6 +6991,7 @@
           if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
+            clearDeadEngineAndEverMovedMissionGlobals();
             cycleYielded = true;
             yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
             break;
@@ -7088,10 +7111,12 @@
             summary.stolen = false;
             clearStolenSedanConfirmation();
             globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+            globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
+            globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
             break;
           }
 
-          if (driveRes && (driveRes.reason === "vehicle_wedged_abandoned" || driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true)) {
+          if (driveRes && (driveRes.reason === "vehicle_wedged_abandoned" || driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true || driveRes.reason === "dead_engine_bailout" || driveRes.deadEngineBailout === true)) {
             // Pit Stop 119 (#974 v112-pit119) + v137-pit162 (#1125 E162 c03/c04 overturned dark car):
             // Upside-down / destroyed-engine / wedged car already exited cleanly via K6-clean △ ->
             // clear ALL vehicle latches; if currently wanted, break immediately so `evade_police_sf` sprints away on foot,
@@ -7129,6 +7154,8 @@
             summary.alreadyInVehicle = false;
             summary.stolen = false;
             globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+            globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
+            globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
             break;
           }
 
@@ -7160,6 +7187,7 @@
             summary.bicycleBailouts = (summary.bicycleBailouts || 0) + 1;
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
+            clearStolenSedanConfirmation();
             globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
             globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
             summary.payNSprayMarked = false;

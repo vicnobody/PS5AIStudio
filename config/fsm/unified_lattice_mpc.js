@@ -824,7 +824,23 @@
     if (!Number.isFinite(Number(st.rearPeekMinClearM))) st.rearPeekMinClearM = 99.0;
     if (st.rearPeekMeasuredClearM === undefined) st.rearPeekMeasuredClearM = null;
 
-    st.revWinClockSec += dt;
+    let revClockAdvanceDt = dt;
+    let revTickDt = dt;
+    if (o.tSec !== undefined && o.tSec !== null && Number.isFinite(Number(o.tSec))) {
+      const tCurMpc = Number(o.tSec);
+      if (st.lastRevObsTSec !== undefined && st.lastRevObsTSec !== null && Number.isFinite(Number(st.lastRevObsTSec))) {
+        const tDeltaMpc = tCurMpc - Number(st.lastRevObsTSec);
+        if (tDeltaMpc < -0.5) {
+          st.revWinEvents = [];
+          st.revCumSec = 0.0;
+        } else if (tDeltaMpc >= 0.005 && tDeltaMpc <= 600.0) {
+          revClockAdvanceDt = tDeltaMpc;
+          revTickDt = tDeltaMpc <= 0.50 ? tDeltaMpc : dt;
+        }
+      }
+      st.lastRevObsTSec = tCurMpc;
+    }
+    st.revWinClockSec += revClockAdvanceDt;
     const revCutoffMpc = st.revWinClockSec - 15.0;
     while (st.revWinEvents.length > 0 && st.revWinEvents[0].t < revCutoffMpc) {
       st.revWinEvents.shift();
@@ -933,7 +949,12 @@
         st.startedRevOnAsphalt === true
       )
     );
-    const revBudgetAvailable = Boolean((effRevWinCumSec + 1e-6) < 4.15 && !offAsphaltRevVeto);
+    const cbfSharedMpc = globalThis.__FSM_BEV_CBF__;
+    const revSoftLimitMpc = (cbfSharedMpc && Number.isFinite(Number(cbfSharedMpc.SHARED_REV_15S_LIMIT_SEC)))
+      ? Number(cbfSharedMpc.SHARED_REV_15S_LIMIT_SEC)
+      : 3.80;
+    const effRevLimitMpc = indoorGarage ? 4.15 : revSoftLimitMpc;
+    const revBudgetAvailable = Boolean((effRevWinCumSec + 1e-6) < effRevLimitMpc && !offAsphaltRevVeto);
     const boxedDeadEndNow = Boolean(
       grid &&
       openFlankSign === 0 &&
@@ -1158,11 +1179,12 @@
             outL2 = (-vMps >= vRevCap) ? 0.0 : clamp(effMaxRevL2 * revScale, 0.22, effMaxRevL2);
             outTag = indoorGarage ? "pos:mpc_garage_rev_escape" : "pos:mpc_gentle_reverse";
             if (outL2 > 0.05) {
-              st.revWinEvents.push({ t: st.revWinClockSec, dt: dt });
-              st.revCumSec += dt;
+              const recDtMpc = clamp(Math.max(dt, revTickDt), 0.005, 0.25);
+              st.revWinEvents.push({ t: st.revWinClockSec, dt: recDtMpc });
+              st.revCumSec += recDtMpc;
             }
           }
-          if (!indoorGarage && ((st.reverseModeSec + 1e-6) >= maxSingleRevBurstSec || (Math.max(st.revCumSec, effRevWinCumSec + (outL2 > 0.05 ? dt : 0)) + 1e-6) >= 4.15)) {
+          if (!indoorGarage && ((st.reverseModeSec + 1e-6) >= maxSingleRevBurstSec || (Math.max(st.revCumSec, effRevWinCumSec + (outL2 > 0.05 ? Math.max(dt, revTickDt) : 0)) + 1e-6) >= revSoftLimitMpc)) {
             st.revBurstCooldownSec = 1.6;
             if (effOpenSign !== 0 || bestGoalAlignedClear >= 4.0 || bestOpenArcIdx >= 0) {
               st.fwdCommitSec = 2.5;

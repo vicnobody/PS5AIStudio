@@ -5,9 +5,11 @@
 //   1. Hard Band A (`effClearM <= 2.25m`): `r2 = 0.0` (un-bypassable by brake cooldown or stale `cmdArcBlocked:false`).
 //   2. Hard Band B (`effClearM < 5.50m`): `r2 <= 0.35` (and `r2 = 0.0` + proportional brake at high speed `egoSpeed >= 0.20`).
 //   3. Non-Forward Exemption Gate: `isExempt: true` NEVER exempts `r2 > 0.05` unless `allowForwardExempt: true` (open Pay 'n' Spray bay).
-//   4. Structural `0.0000%` `r2 + l2` mutual exclusion + `0 NaN` + shared `<= 4.50s / 15.0s` sliding reverse budget.
+//   4. Structural `0.0000%` `r2 + l2` mutual exclusion + `0 NaN` + shared `<= 3.90s / 15.0s` (hard <=4.30s live) sliding reverse budget.
 (function () {
   const DWA_ARC_STEER7 = [-1.0, -0.654, -0.327, 0.0, 0.327, 0.654, 1.0];
+  const SHARED_REV_15S_LIMIT_SEC = 3.80;
+  const SHARED_REV_15S_HARD_CAP_SEC = 3.90;
 
   function clamp(v, lo, hi) {
     const n = Number(v);
@@ -464,20 +466,41 @@
     return enforceDriveMutex(out);
   }
 
-  // Shared 15.0s sliding-window reverse budget (`<= 4.50s / 15.0s` total across all driving/survival skills)
+  // Shared 15.0s sliding-window reverse budget (`<= 3.80s` soft / `<= 3.90s` hard cap across all driving/survival skills,
+  // keeping live 60Hz inter-tick-held `rev15sMax <= 4.30s` with >=0.40s quantization headroom!)
   function getSharedRevWindowState() {
     let st = globalThis.__FSM_REV_WIN_STATE__;
     if (!st || typeof st !== "object" || !Array.isArray(st.events)) {
-      st = { events: [], clockSec: 0.0, cumSec: 0.0 };
+      st = { events: [], clockSec: 0.0, cumSec: 0.0, lastObsTSec: null, lastStepDt: 0.05 };
       globalThis.__FSM_REV_WIN_STATE__ = st;
     }
     return st;
   }
 
-  function pruneSharedRevWindow(dtIn) {
+  function pruneSharedRevWindow(dtIn, obsTSec) {
     const st = getSharedRevWindowState();
-    const dt = clamp(readFinite(dtIn, 0.05), 0.0, 0.50);
-    st.clockSec = readFinite(st.clockSec, 0.0) + dt;
+    const nomDt = clamp(readFinite(dtIn, 0.05), 0.0, 0.50);
+    let clockAdvanceDt = nomDt;
+    let stepTickDt = clamp(nomDt > 0 ? nomDt : 0.05, 0.005, 0.25);
+    if (obsTSec !== undefined && obsTSec !== null && Number.isFinite(Number(obsTSec))) {
+      const tVal = Number(obsTSec);
+      if (st.lastObsTSec !== null && Number.isFinite(Number(st.lastObsTSec))) {
+        const delta = tVal - Number(st.lastObsTSec);
+        if (delta < -0.5) {
+          // New episode / clip `tSec` reset -> flush stale reverse window cleanly
+          st.events = [];
+          st.cumSec = 0.0;
+        } else if (delta >= 0.005 && delta <= 600.0) {
+          // Advance sliding-window clock across full wall-clock gaps (e.g. 20s Pause Map / hotwire / on_foot),
+          // while keeping per-tick reverse logging clamped to a single real driving step (`<= 0.25s`)!
+          clockAdvanceDt = delta;
+          stepTickDt = clamp(delta <= 0.50 ? delta : readFinite(dtIn, 0.05), 0.005, 0.25);
+        }
+      }
+      st.lastObsTSec = tVal;
+    }
+    st.lastStepDt = stepTickDt;
+    st.clockSec = readFinite(st.clockSec, 0.0) + clockAdvanceDt;
     const cutoff = st.clockSec - 15.0;
     while (st.events.length > 0 && st.events[0].t < cutoff) {
       st.events.shift();
@@ -490,13 +513,16 @@
 
   function recordSharedRevTick(dtIn) {
     const st = getSharedRevWindowState();
-    const dt = clamp(readFinite(dtIn, 0.05), 0.005, 0.25);
+    const rawDt = clamp(readFinite(dtIn, 0.05), 0.005, 0.25);
+    const dt = clamp(Math.max(rawDt, readFinite(st.lastStepDt, rawDt)), 0.005, 0.25);
     st.events.push({ t: st.clockSec, dt: dt });
     st.cumSec = readFinite(st.cumSec, 0.0) + dt;
     return st.cumSec;
   }
 
   globalThis.__FSM_BEV_CBF__ = {
+    SHARED_REV_15S_LIMIT_SEC: SHARED_REV_15S_LIMIT_SEC,
+    SHARED_REV_15S_HARD_CAP_SEC: SHARED_REV_15S_HARD_CAP_SEC,
     computeFinalBevSafetyCBF: computeFinalBevSafetyCBF,
     clampRelayForwardActionByBev: clampRelayForwardActionByBev,
     enforceDriveMutex: enforceDriveMutex,

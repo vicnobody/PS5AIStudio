@@ -33536,6 +33536,306 @@ test("FSM v230 Red-Team Audit Fixes (#2398 P0 #1-#3 + P1 #4): (1) __FSM_SURVIVAL
   }
 });
 
+test("FSM v230b Pit-Stop Hotfix (#2404): (1) in-cab (R) hotwire ring CV probe & qteCls===2 trigger k3_needs_hotwire in v230_driving_supervisor, (2) optical-flow-immune deadEngineStallSec catches E298 mmDiff<0.25 with leaf-noise egoSpeed=0.09/motion=3.2 at 4.5s (!engineRunning) & 7.5s (ambient RPM), bails via K6 triangle + steal_and_sell_car walkaway after 2 tries, with ZERO false positives on driven/moving/bay/wanted cars, (3) obs.tSec-synced rev15s hard cap keeps 15s reverse strictly <= 4.10s", () => {
+  const liveBev = {
+    bev3dVoxelActive: true,
+    bevSubVersion: "3.8a-flashocc-ane",
+    cmdArcBlocked: false,
+    cmdArcClearM: 12.0,
+    bestFwdClearM: 14.0,
+    leftClearM: 8.0,
+    rightClearM: 8.0,
+    bestRevClearM: 6.0,
+    fwdArcClearM: [8, 10, 12, 14, 12, 10, 8],
+    revArcClearM: [6, 6, 6],
+    staticCells: 30,
+  };
+
+  // (1a) In-cab (R) ring visual probe -> invokes qte_lockpick (isIgnitionAttempt: true) -> returns k3_needs_hotwire on fail
+  {
+    const hRing = createHost({
+      matcher(_roi, sig) {
+        if (sig && sig.id === "__blind_matcher_probe_v230_v1") return 0.05;
+        if (sig && sig.id === "hotwire_topdown_r_ring_v1") return 0.88;
+        if (sig && sig.roi && sig.roi[0] === 0.45 && sig.roi[1] === 0.35) return 0.88;
+        return 0.05;
+      },
+    });
+    let ringLpCalled = false;
+    hRing.sandbox.registerSkill("qte_lockpick", function* (_c, opts) {
+      if (opts && opts.isIgnitionAttempt === true) ringLpCalled = true;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+      return { ok: false, reason: "timeout_no_ring", elapsed: 0.3 };
+    });
+    hRing.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true });
+    let doneRing = null;
+    for (let i = 0; i < 15; i++) {
+      const r = hRing.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, qteCls: 0,
+        egoSpeed: 0.08, minimapDiff: 0.04, flowMagMean: 0.002, motion: 2.5, bev: liveBev,
+      }));
+      if (r.done) { doneRing = r.result; break; }
+    }
+    assert.equal(ringLpCalled, true, "in-cab (R) visual probe MUST invoke qte_lockpick with isIgnitionAttempt:true");
+    assert.equal(doneRing && doneRing.supervisor, "v230");
+    assert.equal(doneRing && doneRing.reason, "k3_needs_hotwire");
+    assert.equal(doneRing && doneRing.needsHotwire, true);
+  }
+
+  // (1b) Direct qteCls === 2 (`>= 0.25s`) -> returns k3_needs_hotwire with qte2DirectHotwire & openHoodDeadEngine
+  {
+    const hQ2 = createHost();
+    hQ2.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true });
+    let doneQ2 = null;
+    for (let i = 0; i < 12; i++) {
+      const r = hQ2.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, qteCls: 2,
+        egoSpeed: 0.05, minimapDiff: 0.03, bev: liveBev,
+      }));
+      if (r.done) { doneQ2 = r.result; break; }
+    }
+    assert.equal(doneQ2 && doneQ2.supervisor, "v230");
+    assert.equal(doneQ2 && doneQ2.reason, "k3_needs_hotwire");
+    assert.equal(doneQ2 && doneQ2.qte2DirectHotwire, true);
+    assert.equal(doneQ2 && doneQ2.openHoodDeadEngine, true);
+  }
+
+  // (2a) Optical-flow-immune deadEngineStallSec: !engineRunning + mmDiff=0.04 + noisy egoSpeed=0.09/motion=3.2 -> fires <= 5.5s
+  {
+    const hDead = createHost();
+    let deadLpCalls = 0;
+    hDead.sandbox.registerSkill("qte_lockpick", function* (_c, opts) {
+      if (opts && opts.isIgnitionAttempt === true) deadLpCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+      return { ok: false, reason: "timeout_no_ring", elapsed: 0.2 };
+    });
+    hDead.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true });
+    let doneDead = null, tDead = 0;
+    for (let i = 0; i < 140; i++) {
+      const r = hDead.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, qteCls: 0,
+        egoSpeed: 0.09, minimapDiff: 0.04, flowMagMean: 0.002, motion: 3.2, bev: liveBev,
+      }));
+      if (r.done) { doneDead = r.result; break; }
+      tDead += 0.05;
+    }
+    assert.equal(deadLpCalls, 1, "deadEngineStallSec MUST invoke qte_lockpick on 1st trigger");
+    assert.ok(tDead >= 4.2 && tDead <= 5.5, `deadEngineStallSec (!engineRunning) must trigger ~4.5s, got ${tDead.toFixed(2)}s`);
+    assert.equal(doneDead && doneDead.reason, "k3_needs_hotwire");
+    assert.equal(doneDead && doneDead.zeroFlowDeadEngine, true);
+
+    // (2b) Ambient-RPM flicker (engineRunning: true, !vehicleConfirmedDriven, flow=0.002, mmDiff=0.04) -> triggers at ~7.5s,
+    // and on 3rd trigger (>=2 attempts) bails out via K6 triangle (`dead_engine_bailout`)!
+    hDead.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true });
+    let doneAmb = null, tAmb = 0;
+    for (let i = 0; i < 200; i++) {
+      const r = hDead.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, qteCls: 0,
+        egoSpeed: 0.08, minimapDiff: 0.04, flowMagMean: 0.002, motion: 2.8, bev: liveBev,
+      }));
+      if (r.done) { doneAmb = r.result; break; }
+      tAmb += 0.05;
+    }
+    assert.equal(deadLpCalls, 2, "2nd dead-engine attempt under ambient RPM must invoke qte_lockpick");
+    assert.ok(tAmb >= 7.0 && tAmb <= 8.5, `ambient-RPM unmoved deadEngineStallSec must trigger ~7.5s, got ${tAmb.toFixed(2)}s`);
+    assert.equal(doneAmb && doneAmb.reason, "k3_needs_hotwire");
+
+    // 3rd slice (`attempts >= 2`) -> MUST emit K6 triangle & return `dead_engine_bailout`!
+    hDead.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true });
+    let doneBail = null, bailTri = 0;
+    for (let i = 0; i < 160; i++) {
+      const r = hDead.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, qteCls: 0,
+        egoSpeed: 0.08, minimapDiff: 0.04, flowMagMean: 0.002, motion: 2.5, bev: liveBev,
+      }));
+      if (r.done) { doneBail = r.result; break; }
+      if (r.action && r.action.tag === "pos:dead_engine_bailout_tri" && r.action.stage === "door_prompt_triangle") bailTri++;
+    }
+    assert.ok(bailTri >= 4, `dead_engine_bailout must emit >=4 K6 door_prompt_triangle ticks, got ${bailTri}`);
+    assert.equal(doneBail && doneBail.reason, "dead_engine_bailout");
+    assert.equal(doneBail && doneBail.deadEngineBailout, true);
+    assert.equal(hDead.sandbox.__V230_DEAD_ENGINE_IGN_ATTEMPTS__, 0, "bailout must clear dead-engine attempt counter");
+  }
+
+  // (2c) ZERO false positives on driven pole-pinned car, moving car, Pay 'n' Spray close-bay, or wanted chase!
+  for (const [label, obsPatch, cfgPatch] of [
+    ["already-driven pole-pinned", { engineRunning: true, minimapDiff: 0.04, flowMagMean: 0.001, egoSpeed: 0.0 }, { vehicleConfirmedDriven: true }],
+    ["genuinely moving", { engineRunning: false, minimapDiff: 4.5, flowMagMean: 0.02, egoSpeed: 0.14 }, { vehicleConfirmedDriven: false }],
+    ["near Pay 'n' Spray bay", { engineRunning: false, minimapDiff: 0.04, route: { active: true, destInMinimap: true, destDistNorm: 0.35, destBearing: 0.0 } }, { vehicleConfirmedDriven: false }],
+    ["wanted police chase", { engineRunning: false, minimapDiff: 0.04, isWanted: true, wantedLevel: 1 }, { vehicleConfirmedDriven: false, enableSurvivalInterrupts: false }],
+  ]) {
+    const hFp = createHost();
+    hFp.start("opt_a_toggle_shield", Object.assign({ durationSec: 8.5, causalVehicleLatch: true, exitOnK3: true }, cfgPatch));
+    let doneFp = null;
+    for (let i = 0; i < 180; i++) {
+      const r = hFp.tick(makeObs(Object.assign({ dt: 0.05, s1: "in_vehicle", qteCls: 0, motion: 1.0, bev: liveBev }, obsPatch)));
+      if (r.done) { doneFp = r.result; break; }
+    }
+    assert.equal(doneFp && doneFp.reason, "slice_complete", `ZERO dead-engine false positive allowed for [${label}], got ${doneFp && doneFp.reason}`);
+  }
+
+  // (3) Shared 15.0s sliding reverse window (`obs.tSec`-synced, `<= 3.90s` hard cap -> `<= 4.30s` live!)
+  {
+    const hRev = createHost();
+    const CBF = hRev.sandbox.__FSM_BEV_CBF__;
+    assert.equal(CBF.SHARED_REV_15S_LIMIT_SEC, 3.80);
+    assert.equal(CBF.SHARED_REV_15S_HARD_CAP_SEC, 3.90);
+    const blockedBev = {
+      bev3dVoxelActive: true,
+      bevSubVersion: "3.8a-flashocc-ane",
+      cmdArcBlocked: true,
+      cmdArcClearM: 1.0,
+      bestFwdClearM: 1.2,
+      leftClearM: 1.0,
+      rightClearM: 1.0,
+      bestRevClearM: 5.5,
+      fwdArcClearM: [1.0, 1.0, 1.2, 1.0, 1.0, 1.0, 1.0],
+      revArcClearM: [5.5, 5.5, 5.5],
+      frontStaticMax: 0.75,
+      staticCells: 400,
+    };
+    hRev.start("opt_a_toggle_shield", {
+      durationSec: 20.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, enableRearLookR3Peek: false,
+    });
+    const revEvents = [];
+    let wallT = 0.0, max15sWall = 0.0;
+    for (let i = 0; i < 240; i++) {
+      // Simulate real-PS5 12.5Hz (`0.08s` tSec step) while nominal obs.dt=0.05s!
+      wallT += 0.08;
+      const r = hRev.tick(makeObs({
+        dt: 0.05, tSec: Number(wallT.toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        egoSpeed: 0.0, minimapDiff: 0.05, roadFrac: 0.30, bev: blockedBev,
+      }));
+      if (r.done) break;
+      if (r.action && r.action.l2 > 0.05 && /reverse|rev_escape|stuck_rev/.test(String(r.action.tag || ""))) {
+        revEvents.push({ t: wallT, dt: 0.08 });
+      }
+      while (revEvents.length > 0 && revEvents[0].t < wallT - 15.0) revEvents.shift();
+      let s = 0;
+      for (let j = 0; j < revEvents.length; j++) s += revEvents[j].dt;
+      if (s > max15sWall) max15sWall = s;
+    }
+    assert.ok(max15sWall >= 2.0 && max15sWall <= 4.10, `obs.tSec-synced rev15s hard cap MUST reverse cleanly AND stay <= 4.10s even under 0.08s/0.05s clock skew, got ${max15sWall.toFixed(2)}s`);
+  }
+
+  // (4) Red-Team #2407 P1 #1 & #2 regressions:
+  // (4a) Repro 1: steal_car MUST clear __V230_DEAD_ENGINE_IGN_ATTEMPTS__ / __V230_DEAD_ENGINE_TOTAL_SEC__ / __DEAD_STOPPED_LOCKPICK_STREAK__
+  // so Car #2 tries hotwire instead of immediately bailing via triangle on its 1st 4.5s stall!
+  {
+    const hSw = createHost();
+    hSw.sandbox.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 2;
+    hSw.sandbox.__V230_DEAD_ENGINE_TOTAL_SEC__ = 18.0;
+    hSw.sandbox.__DEAD_STOPPED_LOCKPICK_STREAK__ = 2;
+    hSw.sandbox.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hSw.start("steal_car", { skipWake: true, doorHoldSec: 0.1 });
+    hSw.tick(makeObs({ dt: 0.05, s1: "on_foot", egoSpeed: 0.0, motion: 0.2 }));
+    assert.equal(hSw.sandbox.__V230_DEAD_ENGINE_IGN_ATTEMPTS__, 0, "steal_car MUST clear __V230_DEAD_ENGINE_IGN_ATTEMPTS__");
+    assert.equal(hSw.sandbox.__V230_DEAD_ENGINE_TOTAL_SEC__, 0, "steal_car MUST clear __V230_DEAD_ENGINE_TOTAL_SEC__");
+    assert.equal(hSw.sandbox.__DEAD_STOPPED_LOCKPICK_STREAK__, 0, "steal_car MUST clear __DEAD_STOPPED_LOCKPICK_STREAK__");
+    assert.equal(hSw.sandbox.__FSM_VEHICLE_EVER_MOVED__, false, "steal_car MUST clear __FSM_VEHICLE_EVER_MOVED__");
+  }
+
+  // (4b) Repro 2: Car #1 drives 0.75s (latches __FSM_VEHICLE_EVER_MOVED__=true) -> `loading` (BUSTED/WASTED respawn) ->
+  // MUST clear __FSM_VEHICLE_EVER_MOVED__=false so Car #2 unignited ambient-RPM car STILL probes (R) ring & deadEngineStallSec!
+  {
+    let ringProbedOnCar2 = false;
+    const hLd = createHost({
+      matcher(_roi, sig) {
+        if (sig && sig.id === "__blind_matcher_probe_v230_v1") return 0.05;
+        if (sig && sig.id === "hotwire_topdown_r_ring_v1") {
+          ringProbedOnCar2 = true;
+          return 0.88;
+        }
+        return 0.05;
+      },
+    });
+    hLd.sandbox.registerSkill("qte_lockpick", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+      return { ok: false, reason: "timeout_no_ring", elapsed: 0.2 };
+    });
+    hLd.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true });
+    // Drive Car #1 for 0.80s -> sets __FSM_VEHICLE_EVER_MOVED__ = true
+    for (let i = 0; i < 16; i++) {
+      hLd.tick(makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.14, minimapDiff: 4.5, flowMagMean: 0.02, bev: liveBev }));
+    }
+    assert.equal(hLd.sandbox.__FSM_VEHICLE_EVER_MOVED__, true, "Car #1 driving 0.80s should latch __FSM_VEHICLE_EVER_MOVED__");
+    // Respawn via `loading` -> MUST clear __FSM_VEHICLE_EVER_MOVED__
+    hLd.tick(makeObs({ dt: 0.05, s1: "loading", bev: liveBev }));
+    assert.equal(hLd.sandbox.__FSM_VEHICLE_EVER_MOVED__, false, "loading transition MUST clear __FSM_VEHICLE_EVER_MOVED__");
+    // Now Car #2 unignited ambient-RPM car -> MUST still probe (R) ring & trigger k3_needs_hotwire!
+    ringProbedOnCar2 = false;
+    let doneCar2 = null;
+    for (let i = 0; i < 15; i++) {
+      const r = hLd.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, qteCls: 0,
+        egoSpeed: 0.06, minimapDiff: 0.04, flowMagMean: 0.002, motion: 1.5, bev: liveBev,
+      }));
+      if (r.done) { doneCar2 = r.result; break; }
+    }
+    assert.equal(ringProbedOnCar2, true, "Car #2 after loading respawn MUST probe in-cab (R) hotwire ring");
+    assert.equal(doneCar2 && doneCar2.reason, "k3_needs_hotwire");
+
+    // Also verify vehicle-exit return (`state_changed:in_combat`) clears __FSM_VEHICLE_EVER_MOVED__ & __V230_DEAD_ENGINE_*!
+    const hEx = createHost();
+    hEx.sandbox.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hEx.sandbox.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 2;
+    hEx.sandbox.__V230_DEAD_ENGINE_TOTAL_SEC__ = 15.0;
+    hEx.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let doneEx = null;
+    for (let i = 0; i < 20; i++) {
+      const r = hEx.tick(makeObs({ dt: 0.05, s1: "in_combat", egoSpeed: 0.0, minimapGpsConf: 0.0, bev: liveBev }));
+      if (r.done) { doneEx = r.result; break; }
+    }
+    assert.equal(doneEx && doneEx.reason, "state_changed:in_combat");
+    assert.equal(hEx.sandbox.__FSM_VEHICLE_EVER_MOVED__, false, "in_combat exit MUST clear __FSM_VEHICLE_EVER_MOVED__");
+    assert.equal(hEx.sandbox.__V230_DEAD_ENGINE_IGN_ATTEMPTS__, 0, "in_combat exit MUST clear __V230_DEAD_ENGINE_IGN_ATTEMPTS__");
+    assert.equal(hEx.sandbox.__V230_DEAD_ENGINE_TOTAL_SEC__, 0, "in_combat exit MUST clear __V230_DEAD_ENGINE_TOTAL_SEC__");
+  }
+
+  // (4c) Repro 3: 20.0s wall-clock `obs.tSec` pause gap MUST expire old 3.80s reverse events -> `cumSec === 0.00s`,
+  // AND episode `tSec` reset (`delta < -0.5`) flushes stale events, AND `evade_police_sf` syncs via CBF shared clock!
+  {
+    const hGap = createHost();
+    const CBF = hGap.sandbox.__FSM_BEV_CBF__;
+    hGap.sandbox.__FSM_REV_WIN_STATE__ = null;
+    let t = 0.0;
+    for (let i = 0; i < 76; i++) {
+      t += 0.05;
+      CBF.pruneSharedRevWindow(0.05, Number(t.toFixed(3)));
+      CBF.recordSharedRevTick(0.05);
+    }
+    const beforePause = CBF.getSharedRevWindowState().cumSec;
+    assert.ok(beforePause >= 3.75 && beforePause <= 3.85, `expected ~3.80s before pause, got ${beforePause.toFixed(2)}s`);
+    // 20.0s Pause Map / hotwire / on_foot gap -> MUST advance clockSec by 20s and expire ALL old events!
+    const afterSt = CBF.pruneSharedRevWindow(0.05, Number((t + 20.0).toFixed(3)));
+    assert.equal(afterSt.cumSec, 0.0, `after 20.0s obs.tSec pause gap, cumSec MUST be 0.0s (not stale 3.80s!), got ${afterSt.cumSec}`);
+    assert.ok(afterSt.lastStepDt <= 0.06, `pause gap MUST NOT inflate lastStepDt, got ${afterSt.lastStepDt}`);
+    // Record a new tick right after pause -> must record ~0.05s, NOT 20.0s!
+    const afterOne = CBF.recordSharedRevTick(0.05);
+    assert.ok(afterOne <= 0.06, `1st reverse tick after 20s pause MUST log ~0.05s, got ${afterOne}`);
+    // Backward clip `tSec` reset -> flushes stale events cleanly!
+    const afterReset = CBF.pruneSharedRevWindow(0.05, 1.0);
+    assert.equal(afterReset.cumSec, 0.0, `backward tSec reset MUST flush stale events, got ${afterReset.cumSec}`);
+
+    // Also verify `evade_police_sf` syncs `lastObsTSec` & expires stale events cleanly after a 20s pause gap!
+    hGap.sandbox.__FSM_REV_WIN_STATE__ = null;
+    CBF.pruneSharedRevWindow(0.05, 10.0);
+    for (let i = 0; i < 76; i++) {
+      CBF.pruneSharedRevWindow(0.05, Number((10.05 + i * 0.05).toFixed(3)));
+      CBF.recordSharedRevTick(0.05);
+    }
+    assert.ok(CBF.getSharedRevWindowState().cumSec >= 3.75, "setup pre-evade rev budget at ~3.80s");
+    hGap.start("evade_police_sf", { maxDurationSec: 2.0, causalVehicleLatch: true });
+    hGap.tick(makeObs({
+      dt: 0.05, tSec: 34.5, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 1,
+      egoSpeed: 0.08, minimapDiff: 3.0, bev: liveBev,
+    }));
+    const postEvSt = CBF.getSharedRevWindowState();
+    assert.equal(postEvSt.cumSec, 0.0, `evade_police_sf MUST prune stale 20s-old rev events via CBF obs.tSec, got ${postEvSt.cumSec}`);
+    assert.equal(postEvSt.lastObsTSec, 34.5, `evade_police_sf MUST keep shared lastObsTSec synced, got ${postEvSt.lastObsTSec}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

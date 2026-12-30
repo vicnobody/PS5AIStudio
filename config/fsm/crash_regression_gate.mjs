@@ -4891,6 +4891,281 @@ function runFixture38E297RonPumpTopoAndEvadeCbf() {
   ]);
 }
 
+// ============================================================================
+// Gate 39 (FSM v230b): Real E298 c02/c03 Unignited In-Cab (R) Hotwire &
+// Optical-Flow-Immune `mmDiff < 0.25` Stall Rescue + Bailout + c07 `rev15s <= 4.30s`
+// ============================================================================
+function runFixture39E298UnignitedHotwireAndRev15s() {
+  const rows = loadFixtureRows("39_e298_c02_c03_v230_unignited_hotwire_mm_stall.jsonl.gz");
+  const c02Rows = rows.filter((r) => r.src === "e298_c02_unignited");
+  const c03Rows = rows.filter((r) => r.src === "e298_c03_stall");
+  const c07Rows = rows.filter((r) => r.src === "e298_c07_rev15s");
+  const stats = {
+    c02TriggerSec: 999,
+    c02LockpickCalled: false,
+    c02ReturnReason: "",
+    c02Supervisor: "",
+    c03BailoutTriggered: false,
+    c03BailoutReason: "",
+    c03BailoutTriTicks: 0,
+    c03WalkawayTicks: 0,
+    c07Frames: 0,
+    c07Rev15sMaxSec: 0,
+    c07FalseDeadEngineExit: false,
+    c07Blk225: 0,
+    c07Blk55: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 39A: Real E298 c02 unignited black PMP 700 (`qteCls=0, mmDiff=0.01..0.15, egoSpeed=0.06..0.10, motion=1.5..3.8`)
+  // MUST trigger in-cab `qte_lockpick` (`isIgnitionAttempt: true`) & return `k3_needs_hotwire` within <= 6.0s!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    sandbox.registerSkill("qte_lockpick", function* (c2, o2) {
+      if (o2 && o2.isIgnitionAttempt === true) stats.c02LockpickCalled = true;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+      return { ok: false, reason: "timeout_no_ring", elapsed: 0.4 };
+    });
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 15.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: false,
+      exitOnK3: true,
+      exitOnStateChange: true,
+    });
+    let lastT = null, elapsedA = 0;
+    for (let i = 0; i < c02Rows.length; i++) {
+      const r = c02Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "in_vehicle",
+        engineRunning: false,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        stats.c02TriggerSec = Number(elapsedA.toFixed(2));
+        stats.c02ReturnReason = String((st.value && st.value.reason) || "");
+        stats.c02Supervisor = String((st.value && st.value.supervisor) || "");
+        break;
+      }
+      checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (String((st.value && st.value.tag) || "").indexOf("lockpick_") >= 0 && stats.c02TriggerSec === 999) {
+        stats.c02TriggerSec = Number(elapsedA.toFixed(2));
+      }
+      elapsedA += dt;
+    }
+  }
+
+  // Part 39B: Real E298 c03 continuous dead-engine stall (`mmDiff < 0.25`) across failed ignitions ->
+  // MUST emit K6-clean `triangle` (`pos:dead_engine_bailout_tri`), return `dead_engine_bailout`, and wire cleanly into `steal_and_sell_car.js` walkaway!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    sandbox.registerSkill("qte_lockpick", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+      return { ok: false, reason: "timeout_no_ring", elapsed: 0.2 };
+    });
+    let idxB = 0;
+    let lastTB = null;
+    for (let slice = 0; slice < 4 && !stats.c03BailoutTriggered; slice++) {
+      const gen = skills.get("opt_a_toggle_shield")(ctx, {
+        durationSec: 12.0,
+        causalVehicleLatch: true,
+        vehicleConfirmedDriven: false,
+        exitOnK3: true,
+        exitOnStateChange: true,
+      });
+      while (idxB < c03Rows.length) {
+        const r = c03Rows[idxB++];
+        const t = Number(r.tSec);
+        const dt = (lastTB !== null && t > lastTB && (t - lastTB) <= 0.25) ? (t - lastTB) : 0.05;
+        lastTB = t;
+        const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+        const obs = Object.assign({}, r, {
+          dt,
+          s1: r.s1State || "in_vehicle",
+          engineRunning: false,
+          motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+          bev,
+        });
+        ctx.obs = obs;
+        const st = gen.next();
+        if (st.done) {
+          if (st.value && (st.value.reason === "dead_engine_bailout" || st.value.deadEngineBailout === true)) {
+            stats.c03BailoutTriggered = true;
+            stats.c03BailoutReason = String(st.value.reason || "");
+          }
+          break;
+        }
+        const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+        if (String(act.tag || "") === "pos:dead_engine_bailout_tri" && Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0) {
+          stats.c03BailoutTriTicks++;
+        }
+      }
+    }
+    // Verify `steal_and_sell_car.js` consumes `dead_engine_bailout` -> `pos:abandon_stubborn_car_walk`!
+    const sbM = createSandbox();
+    sbM.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+      return { ok: true, reason: "dead_engine_bailout", deadEngineBailout: true, s1: "on_foot", elapsed: 0.2 };
+    });
+    const genM = sbM.skills.get("steal_and_sell_car")(sbM.ctx, {
+      continuous: false,
+      autoMarkPayNSpray: false,
+      maxDriveSlices: 2,
+      maxSearchAttempts: 1,
+    });
+    for (let k = 0; k < 140; k++) {
+      sbM.ctx.obs = {
+        dt: 0.05,
+        s1: k < 2 ? "in_vehicle" : "on_foot",
+        engineRunning: k < 2,
+        egoSpeed: 0.0,
+        minimapDiff: 0.04,
+        minimapGpsConf: k < 2 ? 0.90 : 0.0,
+        motion: 0.5,
+      };
+      const stM = genM.next();
+      if (stM.done) break;
+      const actM = checkActionInvariants(sbM.sandbox, sbM.ctx, sbM.ctx.obs, stM.value, stats);
+      if (String(actM.tag || "") === "pos:abandon_stubborn_car_walk") stats.c03WalkawayTicks++;
+    }
+  }
+
+  // Part 39C: Real E298 c07 `t=70..87.5s` (where v230 previously hit `rev15sMax = 4.53s`) ->
+  // (1) Raw `c07` replay (`vehicleConfirmedDriven: true && engineRunning: true`): 0 false dead-engine exit, 0 blk225/55;
+  // (2) Wall-clock `c07` `tSec` continuous-blocked reverse stress: MUST actively reverse AND keep `rev15sMax <= 4.30s`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 25.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: false,
+      exitOnK3: true,
+    });
+    let lastT = null;
+    for (let i = 0; i < c07Rows.length; i++) {
+      const r = c07Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        const rs = String((st.value && st.value.reason) || "");
+        if (rs === "dead_engine_bailout" || rs === "k3_needs_hotwire") stats.c07FalseDeadEngineExit = true;
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c07Frames++;
+      const r2 = Number(act.r2 || 0);
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC <= 2.25 && r2 > 0.01) stats.c07Blk225++;
+        if (cC < 5.5 && r2 > 0.355) stats.c07Blk55++;
+      }
+    }
+
+    // Active rev15s stress using real E298 c07 `tSec` timestamps (recreating blocked front stall across 17.5s)
+    const sbR = createSandbox();
+    const genR = sbR.skills.get("opt_a_toggle_shield")(sbR.ctx, {
+      durationSec: 25.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: false,
+      enableRearLookR3Peek: false,
+    });
+    const revWin = [];
+    let lastTR = null, simTR = 0;
+    for (let i = 0; i < c07Rows.length; i++) {
+      const r = c07Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastTR !== null && t > lastTR && (t - lastTR) <= 0.25) ? (t - lastTR) : 0.04;
+      lastTR = t;
+      const bevBlk = Object.assign({}, r.bev25cm || {}, {
+        bev3dVoxelActive: true,
+        bevSubVersion: "3.7-persistent-64m",
+        cmdArcBlocked: true,
+        cmdArcClearM: 1.0,
+        bestFwdClearM: 1.2,
+        leftClearM: 1.5,
+        rightClearM: 1.5,
+        bestRevClearM: 5.5,
+        fwdArcClearM: [1.0, 1.0, 1.2, 1.0, 1.0, 1.0, 1.0],
+        revArcClearM: [5.5, 5.5, 5.5],
+        frontStaticMax: 0.72,
+        staticCells: 400,
+        overheadCells: 40,
+      });
+      const obsR = Object.assign({}, r, {
+        dt,
+        tSec: t,
+        s1: "in_vehicle",
+        engineRunning: true,
+        egoSpeed: 0.0,
+        roadFrac: 0.30,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev: bevBlk,
+      });
+      sbR.ctx.obs = obsR;
+      const stR = genR.next();
+      if (stR.done) break;
+      const actR = checkActionInvariants(sbR.sandbox, sbR.ctx, obsR, stR.value, stats);
+      simTR += dt;
+      const tgR = String(actR.tag || "");
+      const l2R = Number(actR.l2 || 0);
+      if (l2R > 0.05 && /reverse|rev_escape|stuck_rev/.test(tgR)) {
+        revWin.push({ t: simTR, dt });
+      }
+      while (revWin.length > 0 && revWin[0].t < simTR - 15.0) revWin.shift();
+      let ws = 0;
+      for (let wi = 0; wi < revWin.length; wi++) ws += revWin[wi].dt;
+      if (ws > stats.c07Rev15sMaxSec) stats.c07Rev15sMaxSec = Number(ws.toFixed(2));
+    }
+  }
+  return stats;
+}
+
+// Gate 39: FSM v230b Real E298 c02/c03 Unignited Hotwire Stall Rescue + Bailout + c07 `rev15s <= 4.30s`
+{
+  const m = runFixture39E298UnignitedHotwireAndRev15s();
+  evaluateGate("39", "E298 c02/c03 unignited hotwire + c07 rev15s", m, [
+    ["c02LockpickCalled == true", m.c02LockpickCalled === true, `got ${m.c02LockpickCalled}`],
+    ["c02TriggerSec <= 6.0s", m.c02TriggerSec <= 6.0, `got ${m.c02TriggerSec}s`],
+    ["c02ReturnReason == k3_needs_hotwire", m.c02ReturnReason === "k3_needs_hotwire", `got ${m.c02ReturnReason}`],
+    ["c02Supervisor == v230", m.c02Supervisor === "v230", `got ${m.c02Supervisor}`],
+    ["c03BailoutTriggered == true", m.c03BailoutTriggered === true, `got ${m.c03BailoutTriggered}`],
+    ["c03BailoutReason == dead_engine_bailout", m.c03BailoutReason === "dead_engine_bailout", `got ${m.c03BailoutReason}`],
+    ["c03BailoutTriTicks >= 4", m.c03BailoutTriTicks >= 4, `got ${m.c03BailoutTriTicks}`],
+    ["c03WalkawayTicks >= 20", m.c03WalkawayTicks >= 20, `got ${m.c03WalkawayTicks}`],
+    ["c07Frames >= 250", m.c07Frames >= 250, `got ${m.c07Frames}`],
+    ["c07FalseDeadEngineExit == false", m.c07FalseDeadEngineExit === false, `got ${m.c07FalseDeadEngineExit}`],
+    ["c07Rev15sMaxSec in [2.0..4.30]", m.c07Rev15sMaxSec >= 2.0 && m.c07Rev15sMaxSec <= 4.30, `got ${m.c07Rev15sMaxSec}s`],
+    ["c07Blk225 == 0", m.c07Blk225 === 0, `got ${m.c07Blk225}`],
+    ["c07Blk55 == 0", m.c07Blk55 === 0, `got ${m.c07Blk55}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -4972,6 +5247,8 @@ for (const r of results) {
     detail = `c05[f=${m.c05Frames},dryInt=${m.dryInWaterInterrupts},survW=${m.survFalseWaterHits},swAbort=${m.swimDryAbortSec}s] 1wall[p=${m.singleWallPitchTicks},pivL=${m.singleWallPivotLeftTicks},wlk=${m.singleWallWalkoutTicks}] trkR=${m.trackRightBiasTicks} realW=${m.realWaterInterruptOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "38") {
     detail = `topo[ok=${m.topoOk},rev3=${m.topoReqRev3Pt},sw=${m.topoRevSwingSign},l2=${m.mpcRevL2}] ev[f=${m.evadeFrames},blk=${m.evadeBlk225}/${m.evadeBlk55}] v230[f=${m.pumpFrames},sup=${m.pumpSupervisor},leg=${m.pumpLegacyOverrideTicks},blk=${m.pumpBlk225}/${m.pumpBlk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "39") {
+    detail = `c02[lp=${m.c02LockpickCalled}@${m.c02TriggerSec}s(${m.c02ReturnReason}),sup=${m.c02Supervisor}] c03[bail=${m.c03BailoutTriggered}(${m.c03BailoutReason}),tri=${m.c03BailoutTriTicks},walk=${m.c03WalkawayTicks}] c07[f=${m.c07Frames},15s=${m.c07Rev15sMaxSec}s,fp=${m.c07FalseDeadEngineExit},blk=${m.c07Blk225}/${m.c07Blk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

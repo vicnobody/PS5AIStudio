@@ -330,6 +330,9 @@
     globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
     globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
     globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+    globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
+    globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+    globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
     // Pit Stop 120 (#978 v113-pit120) + v151-pit178 (#1216 E178 c06):
     // NEVER stand still in `steal_hold_tri` / `lockpick` / `steal_post_lockpick_board` while under melee attack (`in_combat` or `警告 本地人`)!

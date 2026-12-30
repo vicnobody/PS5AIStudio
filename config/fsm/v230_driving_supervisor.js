@@ -196,6 +196,62 @@
     }
   }
 
+  const BLIND_MATCHER_PROBE_V230_SIG = {
+    id: "__blind_matcher_probe_v230_v1",
+    roi: [0.0, 0.0, 0.02, 0.02],
+    brightCoreThreshold: 0.98,
+    brightCoreTarget: 1.0,
+    chromaTint: {
+      minLuma: 0.10,
+      minRG: 200.0,
+      minBG: 200.0,
+      hotRedMinLuma: 0.99,
+      hotRedMinR: 255.0,
+      hotRedMinRG: 200.0,
+      targetRatio: 1.0,
+    },
+    weights: { brightCore: 0.5, chromaTint: 0.5, radialContrast: 0.0, patchNCC: 0.0 },
+    gateBase: 0.0,
+  };
+
+  function detectInCabHotwireRingDuringDrive(ctx, obs) {
+    if (!ctx || !obs || obs.s1 === "menu" || obs.s1 === "map") return false;
+    if (obs.s1 === "in_vehicle" && Number(obs.qteCls) === 2) return true;
+    if (!ctx.cv || typeof ctx.cv.match !== "function") return false;
+    const checks = [
+      { sig: globalThis.HOTWIRE_TOPDOWN_R_RING_SIG, thresh: 0.64 },
+      { sig: globalThis.HOTWIRE_FRONTHOOD_R_RING_SIG, thresh: 0.64 },
+      { sig: globalThis.HOTWIRE_HIGHROOF_R_RING_SIG, thresh: 0.72 },
+    ];
+    let best = 0.0;
+    let passed = false;
+    for (let i = 0; i < checks.length; i++) {
+      const item = checks[i];
+      if (!item.sig) continue;
+      try {
+        const sc = Number(ctx.cv.match(item.sig.roi || item.sig.defaultRoi, item.sig));
+        if (Number.isFinite(sc)) {
+          if (sc > best) best = sc;
+          if (sc >= item.thresh) passed = true;
+        }
+      } catch (_e) {}
+    }
+    if (!passed) return false;
+    let probeSc = 0.0;
+    try {
+      const ps = Number(ctx.cv.match(BLIND_MATCHER_PROBE_V230_SIG.roi, BLIND_MATCHER_PROBE_V230_SIG));
+      if (Number.isFinite(ps)) probeSc = ps;
+    } catch (_e) {}
+    if (Math.abs(best - probeSc) <= 0.15) return false;
+    return true;
+  }
+
+  function clearDeadEngineGlobals() {
+    globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
+    globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+    globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+  }
+
   function* runV230DrivingSupervisor(ctx, cfg) {
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const C = core();
@@ -268,7 +324,7 @@
     // Telemetry/return summary counters (100% schema-compatible with steal_and_sell_car.js)
     let cleanDriveNoGpsSec = readFinite(c.initialCleanDriveNoGpsSec, 0.0);
     let sinceDestInMinimapSec = readFinite(c.initialSinceDestInMinimapSec, 999.0);
-    let lastDestDistNorm = c.initialLastDestDistNorm !== undefined ? Number(c.initialLastDestDistNorm) : null;
+    let lastDestDistNorm = c.initialLastDestDistNorm !== undefined && c.initialLastDestDistNorm !== null ? Number(c.initialLastDestDistNorm) : 1.0;
     let sinceCloseBaySec = readFinite(c.initialSinceCloseBaySec, 999.0);
     let closeBayOffsetAttempts = Math.floor(readFinite(c.initialCloseBayOffsetAttempts, 0));
     let sliceMovedPhysically = false;
@@ -280,6 +336,14 @@
     let sliceGpsSec = 0.0;
     let prevHoodCenter = null;
 
+    // FSM v230b: In-cab (R) hotwire visual probe + optical-flow-immune dead-engine stall detector (`E298 c02..c09` cure!)
+    let hasMovedSinceEntry = Boolean(c.vehicleConfirmedDriven || globalThis.__FSM_VEHICLE_EVER_MOVED__ === true);
+    let movedSinceEntrySec = 0.0;
+    let qte2HoldSec = 0.0;
+    let hotwireRingConfirmStreak = 0;
+    let hotwireRingProbeCooldownSec = 0.0;
+    let deadEngineStallSec = 0.0;
+
     // Single-core MPC + CBF state (ZERO competing legacy states!)
     const mpcState = MPC && typeof MPC.createMpcState === "function" ? MPC.createMpcState() : {};
     const cbfState = { parallaxDwellSec: 0.0, emaParFrontMinM: 32.0, stallRevSec: 0.0 };
@@ -290,6 +354,7 @@
     let audioBurnoutSec = 0.0;
     let audioBurnoutRevLeftSec = 0.0;
     let prevFwdR2 = 0.0;
+    let prevRevL2 = 0.0;
 
     function getSummaryFenceDetourState() {
       let fd = globalThis.__FSM_FENCE_DETOUR_STATE__;
@@ -340,6 +405,20 @@
       fwdBrakeCooldownSec = 0.0;
     }
 
+    function clearAllVehicleAndDeadEngineLatches() {
+      causalVehicleLatched = false;
+      vehicleConfirmedDriven = false;
+      hasMovedSinceEntry = false;
+      movedSinceEntrySec = 0.0;
+      deadEngineStallSec = 0.0;
+      boardedNonRedVehicleSec = 0.0;
+      confirmedStolenSedanInSeat = false;
+      globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
+      globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+      globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+      clearDeadEngineGlobals();
+    }
+
     while (elapsed < durationSec) {
       const obs = (ctx && ctx.obs && typeof ctx.obs === "object") ? ctx.obs : {};
       const dt = stepDt(obs);
@@ -380,7 +459,10 @@
       if (postMapUrgentSec > 0) postMapUrgentSec = Math.max(0.0, postMapUrgentSec - dt);
       if (fwdBrakeCooldownSec > 0) fwdBrakeCooldownSec = Math.max(0.0, fwdBrakeCooldownSec - dt);
 
-      // Hood drift / physical movement telemetry
+      if (hotwireRingProbeCooldownSec > 0) hotwireRingProbeCooldownSec = Math.max(0.0, hotwireRingProbeCooldownSec - dt);
+
+      // Hood drift / physical movement telemetry (optical-flow-noise immune when `hasMm` is present:
+      // swaying palm leaves / passing traffic produce `egoSpeed=0.07..0.11` with `mmDiff=0.01..0.20` & `flowMag<0.008`!)
       if (Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 2 && Number.isFinite(Number(obs.upperHoodLCR[1]))) {
         const hc = Number(obs.upperHoodLCR[1]);
         if (prevHoodCenter !== null) {
@@ -389,7 +471,12 @@
         }
         prevHoodCenter = hc;
       }
-      if ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.07) || (hasMm && mmDiff >= 2.2) || (hasFlow && flowMag >= 0.012)) {
+      const genuinelyMovingNow = Boolean(
+        hasMm
+          ? (mmDiff >= 2.0 && ((!egoInfo.hasEgoField || egoInfo.egoSpeed >= 0.06) || (hasFlow && flowMag >= 0.008) || mmDiff >= 4.5))
+          : ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.07) || (hasFlow && flowMag >= 0.012))
+      );
+      if (genuinelyMovingNow || (hasMm && mmDiff >= 2.2) || (hasFlow && flowMag >= 0.012)) {
         sliceMovedPhysically = true;
         sliceSustainedDriveSec += dt;
       } else {
@@ -405,6 +492,12 @@
       // DUTY 1: Modal / UI / Loading / Cutscene / Map Debounce / iFruit Phone
       // =====================================================================
       if (s1 === "loading" || s1 === "cutscene") {
+        vehicleConfirmedDriven = false;
+        hasMovedSinceEntry = false;
+        movedSinceEntrySec = 0.0;
+        deadEngineStallSec = 0.0;
+        globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+        clearDeadEngineGlobals();
         resetMotionStates();
         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:loading_transition_wait" };
         elapsed += dt;
@@ -547,9 +640,21 @@
           causalVehicleLatched = true;
           everInVehicle = true;
           onFootAmbientRpmStallSec = 0.0;
-          if ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.08) || (hasFlow && flowMag >= 0.012)) {
+          if (genuinelyMovingNow) {
             vehicleConfirmedDriven = true;
           }
+        }
+        if (hasMm && mmDiff >= 2.0 && (!hasFlow || flowMag >= 0.012 || mmDiff >= 4.5)) {
+          movedSinceEntrySec += dt;
+          if ((movedSinceEntrySec + 1e-6) >= 0.65) {
+            hasMovedSinceEntry = true;
+            vehicleConfirmedDriven = true;
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+            deadEngineStallSec = 0.0;
+            clearDeadEngineGlobals();
+          }
+        } else if (hasMm && mmDiff < 1.2) {
+          movedSinceEntrySec = 0.0;
         }
         sustainedOnFootSec = 0.0;
         nonVehicleFrames = 0;
@@ -571,6 +676,11 @@
           if (sustainedOnFootSec >= 2.0 && !seatedMovingFlicker && !seatedShadeOcclusionLock) {
             boardedNonRedVehicleSec = 0.0;
             confirmedStolenSedanInSeat = false;
+            hasMovedSinceEntry = false;
+            movedSinceEntrySec = 0.0;
+            deadEngineStallSec = 0.0;
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+            clearDeadEngineGlobals();
             globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
             globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
           }
@@ -615,27 +725,22 @@
 
           if ((onFootOwnRedSuvSec + 1e-6) >= 1.5 || (onFootStationaryNoCarSec + 1e-6) >= 2.0) {
             const isOwnRedExit = (onFootOwnRedSuvSec + 1e-6) >= 1.5;
-            causalVehicleLatched = false;
-            vehicleConfirmedDriven = false;
+            clearAllVehicleAndDeadEngineLatches();
             resetMotionStates();
             return buildReturn("false_in_vehicle_on_foot", { s1: "on_foot", ownCarProtected: isOwnRedExit });
           }
           if ((onFootAmbientRpmStallSec + 1e-6) >= 2.95) {
-            causalVehicleLatched = false;
-            vehicleConfirmedDriven = false;
-            globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+            clearAllVehicleAndDeadEngineLatches();
             resetMotionStates();
             return buildReturn("false_in_vehicle_on_foot_ambient_rpm", { s1: "on_foot" });
           }
           if ((staleGpsOnFootSec + 1e-6) >= (hasOnFootPromptOcr(obs) ? 0.50 : 2.0)) {
-            causalVehicleLatched = false;
-            vehicleConfirmedDriven = false;
+            clearAllVehicleAndDeadEngineLatches();
             resetMotionStates();
             return buildReturn("stale_gps_standing_on_foot", { s1: "on_foot" });
           }
           if (exitOnStateChange && nonVehicleFrames >= exitOnFootFrames) {
-            causalVehicleLatched = false;
-            vehicleConfirmedDriven = false;
+            clearAllVehicleAndDeadEngineLatches();
             resetMotionStates();
             return buildReturn("state_changed:on_foot", { s1: "on_foot" });
           }
@@ -651,8 +756,7 @@
         if (inCombatOrHostileNow && !stillMarkedInVehC && !gpsActiveNow && !egoCarVis) {
           yankedInCombatSec += dt;
           if ((yankedInCombatSec + 1e-6) >= 0.45) {
-            causalVehicleLatched = false;
-            vehicleConfirmedDriven = false;
+            clearAllVehicleAndDeadEngineLatches();
             resetMotionStates();
             return buildReturn("state_changed:in_combat", {
               s1: "in_combat",
@@ -687,8 +791,7 @@
         if (abruptNpcDragoutNow) {
           npcDragoutSec += dt;
           if ((npcDragoutSec + 1e-6) >= 1.35) {
-            causalVehicleLatched = false;
-            vehicleConfirmedDriven = false;
+            clearAllVehicleAndDeadEngineLatches();
             resetMotionStates();
             return buildReturn("state_changed:in_combat", {
               s1: "in_combat",
@@ -747,10 +850,7 @@
             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_red_suv_bailout_tri" };
             elapsed += stepDt(ctx.obs);
           }
-          causalVehicleLatched = false;
-          vehicleConfirmedDriven = false;
-          boardedNonRedVehicleSec = 0.0;
-          globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
+          clearAllVehicleAndDeadEngineLatches();
           resetMotionStates();
           return buildReturn("own_car_or_nonsedan_bailout", { ownCarProtected: true, s1: "on_foot" });
         }
@@ -766,8 +866,7 @@
             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:unsellable_commercial_bailout_tri" };
             elapsed += stepDt(ctx.obs);
           }
-          causalVehicleLatched = false;
-          vehicleConfirmedDriven = false;
+          clearAllVehicleAndDeadEngineLatches();
           resetMotionStates();
           return buildReturn("own_car_or_nonsedan_bailout", { unsellableCommercial: true, s1: "on_foot" });
         }
@@ -783,8 +882,7 @@
             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:bicycle_dismount_tri" };
             elapsed += stepDt(ctx.obs);
           }
-          causalVehicleLatched = false;
-          vehicleConfirmedDriven = false;
+          clearAllVehicleAndDeadEngineLatches();
           resetMotionStates();
           return buildReturn("bicycle_dismount_bailout", { unsellableBicycle: true, s1: "on_foot" });
         }
@@ -819,8 +917,7 @@
             wt += wdt;
             elapsed += wdt;
           }
-          causalVehicleLatched = false;
-          vehicleConfirmedDriven = false;
+          clearAllVehicleAndDeadEngineLatches();
           resetMotionStates();
           return buildReturn("wrecked_car_touchpad_reset", { wreckedEscaped: true });
         }
@@ -837,8 +934,7 @@
         resetMotionStates();
         const swRes = yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swimToShore || {}));
         elapsed += (swRes && Number(swRes.elapsed)) ? Number(swRes.elapsed) : dt;
-        causalVehicleLatched = false;
-        vehicleConfirmedDriven = false;
+        clearAllVehicleAndDeadEngineLatches();
         return buildReturn("survival_recovery:swim_to_shore", { s1: (ctx.obs && ctx.obs.s1) || "on_foot" });
       }
 
@@ -897,8 +993,7 @@
           }, c.evadePolice || {}));
           elapsed += (evRes && Number(evRes.elapsed)) ? Number(evRes.elapsed) : dt;
           if (evRes && (evRes.reason === "anti_theft_trap_escaped" || evRes.antiTheftEscaped === true || evRes.reason === "vehicle_wedged_abandoned" || evRes.abandonedWedgedCar === true || evRes.reason === "overturned_car_escaped")) {
-            causalVehicleLatched = false;
-            vehicleConfirmedDriven = false;
+            clearAllVehicleAndDeadEngineLatches();
             return buildReturn(evRes.reason || "vehicle_wedged_abandoned", {
               s1: (ctx.obs && ctx.obs.s1) || "on_foot",
               antiTheftEscaped: Boolean(evRes.antiTheftEscaped),
@@ -920,6 +1015,185 @@
         sawK3 = true;
         resetMotionStates();
         return buildReturn("needs_hotwire", { needsHotwire: true });
+      }
+
+      // =====================================================================
+      // DUTY 4B (FSM v230b): Unignited In-Cab (R) Hotwire Probe +
+      // Optical-Flow-Immune `deadEngineStallSec` Detector (`E298 c02..c09` cure!)
+      // =====================================================================
+      const inCloseBayNoLockpick = Boolean(
+        sinceCloseBaySec <= 25.0 ||
+        (liveDestInMinimap && liveDestDistNorm <= 0.65)
+      );
+      const movingInVehHw = Boolean(
+        hasMm
+          ? (mmDiff >= 2.0)
+          : (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.10)
+      );
+      const everMovedLatch = Boolean(
+        vehicleConfirmedDriven ||
+        hasMovedSinceEntry ||
+        globalThis.__FSM_VEHICLE_EVER_MOVED__ === true
+      );
+
+      // (1) Direct `qteCls === 2` in-cab ignition ring trigger (`>= 0.25s`)
+      const isQte2DeadEngineNow = Boolean(
+        s1 === "in_vehicle" &&
+        Number(obs.qteCls) === 2 &&
+        !movingInVehHw &&
+        (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08 || (hasMm && mmDiff < 0.25))
+      );
+      if (isQte2DeadEngineNow) {
+        qte2HoldSec += dt;
+        if ((qte2HoldSec + 1e-6) >= 0.25 && exitOnK3) {
+          sawK3 = true;
+          qte2HoldSec = 0.0;
+          resetMotionStates();
+          return buildReturn("k3_needs_hotwire", {
+            needsHotwire: true,
+            qte2DirectHotwire: true,
+            openHoodDeadEngine: true,
+            zeroFlowDeadEngine: true,
+          });
+        }
+      } else {
+        qte2HoldSec = 0.0;
+      }
+
+      // Helper for K6-clean dead-engine bailout (after >=2 failed ignitions or >=18.0s total zero-displacement stall)
+      function* runDeadEngineBailout() {
+        for (let b = 0; b < 4 && elapsed < durationSec; b++) {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+          elapsed += stepDt(ctx.obs);
+        }
+        clearAllVehicleAndDeadEngineLatches();
+        resetMotionStates();
+        return buildReturn("dead_engine_bailout", { deadEngineBailout: true, s1: "on_foot" });
+      }
+
+      // (2) In-Cab (R) Hotwire Ring Visual Probe (only before vehicle has physically moved!)
+      if (
+        s1 === "in_vehicle" &&
+        !everMovedLatch &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !movingInVehHw &&
+        !inCloseBayNoLockpick &&
+        !(isQte2DeadEngineNow && exitOnK3) &&
+        hotwireRingProbeCooldownSec <= 0 &&
+        typeof globalThis.HOTWIRE_HIGHROOF_R_RING_SIG === "object"
+      ) {
+        if (detectInCabHotwireRingDuringDrive(ctx, obs)) {
+          hotwireRingConfirmStreak++;
+          if (hotwireRingConfirmStreak >= 2 || Number(obs.qteCls) === 2) {
+            hotwireRingConfirmStreak = 0;
+            const priorAttempts = Math.max(
+              Number(globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__) || 0,
+              Number(globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__) || 0
+            );
+            const totalDeadSec = Number(globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__) || 0.0;
+            if ((priorAttempts >= 2 || totalDeadSec >= 18.0) && hasMm && mmDiff < 0.25) {
+              return yield* runDeadEngineBailout();
+            }
+            globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = priorAttempts + 1;
+            globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = priorAttempts + 1;
+            deadEngineStallSec = 0.0;
+            resetMotionStates();
+            const hwRes = yield* ctx.call("qte_lockpick", {
+              isIgnitionAttempt: true,
+              exitOnInVehicle: false,
+              allowBlindIgnitionSweep: true,
+              falseRingMotionThresh: 20.0,
+              falseRingAbortSec: 0.40,
+              waitRingTimeoutSec: 0.45,
+              timeoutSec: 12.0,
+            });
+            causalVehicleLatched = true;
+            hotwireRingProbeCooldownSec = (hwRes && hwRes.ok) ? 3.5 : 2.0;
+            elapsed += (hwRes && Number(hwRes.elapsed)) ? Number(hwRes.elapsed) : dt;
+            if (!(hwRes && hwRes.ok) && exitOnK3) {
+              sawK3 = true;
+              return buildReturn("k3_needs_hotwire", {
+                needsHotwire: true,
+                hotwireRingFailed: true,
+                openHoodDeadEngine: false,
+                zeroFlowDeadEngine: true,
+              });
+            }
+            continue;
+          }
+        } else {
+          hotwireRingConfirmStreak = 0;
+          hotwireRingProbeCooldownSec = 0.60;
+        }
+      }
+
+      // (3) Optical-Flow-Immune `deadEngineStallSec` Detector (`E298 c02..c09`: `qteCls=0, mmDiff=0.01..0.20 < 0.25`
+      // while swaying leaves / passing traffic produce fake `egoSpeed=0.06..0.11` & `motionEma=1.3..3.6`!):
+      // Strictly NEVER triggers on already-driven `engineRunning: true` pole-pinned cars (Gates 20/25/34/38)!
+      const engineExplicitOff = Boolean(obs.engineRunning === false || obs.engineRunning === undefined || obs.engineRunning === null);
+      const activePedalCmd = Boolean(prevFwdR2 >= 0.15 || prevRevL2 >= 0.20);
+      const ambientRpmUnmovedEligible = Boolean(
+        obs.engineRunning === true &&
+        !everMovedLatch &&
+        (!hasFlow || flowMag < 0.008) &&
+        activePedalCmd
+      );
+      const deadEngineEligible = Boolean(
+        s1 === "in_vehicle" &&
+        hasMm &&
+        mmDiff < 0.25 &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !inCloseBayNoLockpick && (
+          (engineExplicitOff && (activePedalCmd || !everMovedLatch) && (!everMovedLatch || obs.engineRunning === false)) ||
+          ambientRpmUnmovedEligible
+        )
+      );
+      if (hasMm && mmDiff >= 1.5) {
+        deadEngineStallSec = 0.0;
+      } else if (deadEngineEligible) {
+        deadEngineStallSec += dt;
+        const nextTotalDeadSec = (Number(globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__) || 0.0) + dt;
+        globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = nextTotalDeadSec;
+        const deadThreshSec = engineExplicitOff ? 4.5 : 7.5;
+        if ((deadEngineStallSec + 1e-6) >= deadThreshSec) {
+          const attemptsNow = Math.max(
+            Number(globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__) || 0,
+            Number(globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__) || 0
+          );
+          if (attemptsNow >= 2 || (nextTotalDeadSec + 1e-6) >= 18.0) {
+            return yield* runDeadEngineBailout();
+          }
+          globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = attemptsNow + 1;
+          globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = attemptsNow + 1;
+          deadEngineStallSec = 0.0;
+          resetMotionStates();
+          const hwDead = yield* ctx.call("qte_lockpick", {
+            isIgnitionAttempt: true,
+            exitOnInVehicle: false,
+            allowBlindIgnitionSweep: true,
+            falseRingMotionThresh: 20.0,
+            falseRingAbortSec: 0.40,
+            waitRingTimeoutSec: 0.45,
+            timeoutSec: 12.0,
+          });
+          causalVehicleLatched = true;
+          hotwireRingProbeCooldownSec = (hwDead && hwDead.ok) ? 3.5 : 2.0;
+          elapsed += (hwDead && Number(hwDead.elapsed)) ? Number(hwDead.elapsed) : dt;
+          if (!(hwDead && hwDead.ok) && exitOnK3) {
+            sawK3 = true;
+            return buildReturn("k3_needs_hotwire", {
+              needsHotwire: true,
+              hotwireRingFailed: true,
+              openHoodDeadEngine: false,
+              zeroFlowDeadEngine: true,
+            });
+          }
+          continue;
+        }
+      } else {
+        deadEngineStallSec = Math.max(0.0, deadEngineStallSec - dt * 1.5);
       }
 
       // Stationary unseated `on_foot` frame guard (Gates 14 & 28): NEVER emit forward gas or reverse brake on foot!
@@ -1005,10 +1279,16 @@
           navSteer = navSteer >= 0 ? 1.0 : -1.0;
         }
 
-        // Sync shared 15.0s reverse budget across all driving/survival skills
+        // Sync shared 15.0s reverse budget across all driving/survival skills (wall-clock `obs.tSec` synced!)
         const sharedRev = CBF && typeof CBF.pruneSharedRevWindow === "function"
-          ? CBF.pruneSharedRevWindow(dt)
+          ? CBF.pruneSharedRevWindow(dt, obs.tSec)
           : { cumSec: 0.0 };
+        const revSoftLimit = (CBF && Number.isFinite(Number(CBF.SHARED_REV_15S_LIMIT_SEC)))
+          ? Number(CBF.SHARED_REV_15S_LIMIT_SEC)
+          : 3.80;
+        const revHardCap = (CBF && Number.isFinite(Number(CBF.SHARED_REV_15S_HARD_CAP_SEC)))
+          ? Number(CBF.SHARED_REV_15S_HARD_CAP_SEC)
+          : 3.90;
 
         // Lightweight summary-only fence-parallel steer hint ONLY when no 2D grid is present (Gates 25 & 33);
         // when live 2D `grid112` is present, `bev_topo_planner.js` handles 100% of fence & garage routing natively!
@@ -1101,7 +1381,7 @@
         );
         if (audPinNow) {
           audioBurnoutSec += dt;
-          if ((audioBurnoutSec + 1e-6) >= 0.45 && audioBurnoutRevLeftSec <= 0 && readFinite(sharedRev.cumSec, 0.0) < 4.15) {
+          if ((audioBurnoutSec + 1e-6) >= 0.45 && audioBurnoutRevLeftSec <= 0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit) {
             audioBurnoutRevLeftSec = 1.2;
             audioBurnoutSec = 0.0;
           }
@@ -1111,7 +1391,7 @@
         if (audioBurnoutRevLeftSec > 0) {
           audioBurnoutRevLeftSec = Math.max(0.0, audioBurnoutRevLeftSec - dt);
           const revClrAud = bev ? readFinite(bev.bestRevClearM, 4.0) : 4.0;
-          if (revClrAud >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < 4.15) {
+          if (revClrAud >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit) {
             act.lx = (bev && readFinite(bev.rightClearM, 0) >= readFinite(bev.leftClearM, 0)) ? -0.65 : 0.65;
             act.r2 = 0.0;
             act.l2 = 0.36;
@@ -1138,7 +1418,19 @@
           act.r2 = Math.min(act.r2, 0.34);
           if (act.r2 > 0.01) act.tag = "pos:gps_uturn_turn";
         }
-        const isRevActNow = Boolean(isMpcRevOrPeek && act.l2 > 0.05);
+        let isRevActNow = Boolean(isMpcRevOrPeek && act.l2 > 0.05);
+        // FSM v230b Hard 15.0s Sliding-Window Reverse Budget Cap (`<= 3.90s` outdoor / `<= 4.10s` indoor garage)
+        // Guarantees live 60Hz inter-tick-held `rev15sMax <= 4.30s` (`E298 c07 t=85.41s` `4.53s` cure!)
+        const effHardRevCap = (act.tag === "pos:mpc_garage_rev_escape") ? 4.10 : revHardCap;
+        const revStepDtEst = Math.max(dt, readFinite(sharedRev.lastStepDt, dt));
+        if (isRevActNow && (readFinite(sharedRev.cumSec, 0.0) + revStepDtEst) > (effHardRevCap + 1e-6)) {
+          act.l2 = 0.0;
+          act.r2 = 0.0;
+          act.buttons = [];
+          act.tag = "pos:mpc_clearance_hold";
+          isMpcRevOrPeek = false;
+          isRevActNow = false;
+        }
         if (isRevActNow) {
           if (CBF && typeof CBF.recordSharedRevTick === "function") CBF.recordSharedRevTick(dt);
           if (!prevWasRevTick) stuckReversesInSlice++;
@@ -1226,6 +1518,7 @@
       }
       prevOutLx = act.lx;
       prevFwdR2 = act.r2;
+      prevRevL2 = isMpcRevOrPeek ? act.l2 : 0.0;
 
       yield act;
       elapsed += dt;

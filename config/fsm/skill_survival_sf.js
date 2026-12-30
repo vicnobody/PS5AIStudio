@@ -1125,25 +1125,51 @@
     let evadeFwdBrakePulseSec = 0;
     let evadeFwdBrakeCooldownSec = 0;
     let reverseLeftSec = 0;
-    // FSM v225k (#2368 P0 #2 — E295 c03): Share 15.0s cumulative reverse sliding-window budget
-    // (`globalThis.__FSM_REV_WIN_STATE__`) across `evade_police_sf` and `opt_a_toggle_shield` so combined
-    // `evade_police_rev + mpc_gentle_reverse + ego_stuck_rev` stays strictly `<= 4.50s` in any 15s window!
+    // FSM v225k (#2368 P0 #2 — E295 c03) + FSM v230b (#2407 P1 #2): Share `obs.tSec`-synced 15.0s cumulative
+    // reverse sliding-window budget via `bev_safety_cbf.js` (`globalThis.__FSM_REV_WIN_STATE__`) across
+    // `evade_police_sf` and `v230_driving_supervisor` so combined reverse stays strictly `<= 3.90s` (`<= 4.30s` live)
+    // AND pause/map/on-foot wall-clock gaps cleanly expire old reverse bursts!
     if (!globalThis.__FSM_REV_WIN_STATE__ || typeof globalThis.__FSM_REV_WIN_STATE__ !== "object") {
-      globalThis.__FSM_REV_WIN_STATE__ = { clockSec: 0, events: [] };
+      globalThis.__FSM_REV_WIN_STATE__ = { clockSec: 0, events: [], cumSec: 0, lastObsTSec: null, lastStepDt: 0.05 };
     }
     const evadeRevWinGlobal = globalThis.__FSM_REV_WIN_STATE__;
     if (!Array.isArray(evadeRevWinGlobal.events)) evadeRevWinGlobal.events = [];
     if (!Number.isFinite(Number(evadeRevWinGlobal.clockSec))) evadeRevWinGlobal.clockSec = 0;
     function getEvadeRevWinCumSec() {
-      const cutoff = evadeRevWinGlobal.clockSec - 15.0;
-      while (evadeRevWinGlobal.events.length > 0 && evadeRevWinGlobal.events[0].t < cutoff) {
-        evadeRevWinGlobal.events.shift();
+      const cbfEv = globalThis.__FSM_BEV_CBF__;
+      const st = (cbfEv && typeof cbfEv.getSharedRevWindowState === "function")
+        ? cbfEv.getSharedRevWindowState()
+        : evadeRevWinGlobal;
+      const curTSec = (ctx && ctx.obs && ctx.obs.tSec !== undefined && ctx.obs.tSec !== null && Number.isFinite(Number(ctx.obs.tSec)))
+        ? Number(ctx.obs.tSec)
+        : null;
+      if (cbfEv && typeof cbfEv.pruneSharedRevWindow === "function" && curTSec !== null && st.lastObsTSec !== null && Number.isFinite(Number(st.lastObsTSec))) {
+        const gap = curTSec - Number(st.lastObsTSec);
+        if (gap > 0.50 || gap < -0.50) {
+          cbfEv.pruneSharedRevWindow(0.0, curTSec);
+        }
+      }
+      const cutoff = (Number(st.clockSec) || 0) - 15.0;
+      while (st.events.length > 0 && st.events[0].t < cutoff) {
+        st.events.shift();
       }
       let s = 0;
-      for (let i = 0; i < evadeRevWinGlobal.events.length; i++) s += evadeRevWinGlobal.events[i].dt;
+      for (let i = 0; i < st.events.length; i++) s += Number(st.events[i].dt) || 0;
+      st.cumSec = s;
       return s;
     }
     function advanceEvadeRevWindow(dtStep, addRevDt) {
+      const cbfEv = globalThis.__FSM_BEV_CBF__;
+      const curTSec = (ctx && ctx.obs && ctx.obs.tSec !== undefined && ctx.obs.tSec !== null && Number.isFinite(Number(ctx.obs.tSec)))
+        ? Number(ctx.obs.tSec)
+        : undefined;
+      if (cbfEv && typeof cbfEv.pruneSharedRevWindow === "function") {
+        const st = cbfEv.pruneSharedRevWindow(dtStep, curTSec);
+        if (addRevDt > 0 && typeof cbfEv.recordSharedRevTick === "function") {
+          return cbfEv.recordSharedRevTick(addRevDt);
+        }
+        return Number(st.cumSec) || 0;
+      }
       evadeRevWinGlobal.clockSec += dtStep;
       if (addRevDt > 0) {
         evadeRevWinGlobal.events.push({ t: evadeRevWinGlobal.clockSec, dt: addRevDt });
@@ -1151,7 +1177,11 @@
       return getEvadeRevWinCumSec();
     }
     function evadeRevBudgetExhausted(bevObj) {
-      return Boolean(bevObj && bevObj.bev3dVoxelActive === true && (getEvadeRevWinCumSec() + 1e-6) >= 4.15);
+      const cbfEvLim = globalThis.__FSM_BEV_CBF__;
+      const limEv = (cbfEvLim && Number.isFinite(Number(cbfEvLim.SHARED_REV_15S_LIMIT_SEC)))
+        ? Number(cbfEvLim.SHARED_REV_15S_LIMIT_SEC)
+        : 3.80;
+      return Boolean(bevObj && bevObj.bev3dVoxelActive === true && (getEvadeRevWinCumSec() + 1e-6) >= limEv);
     }
     let reverseL2Mag = 0.95;
     let reverseCooldownSec = 0;
