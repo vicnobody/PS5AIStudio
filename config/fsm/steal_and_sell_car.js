@@ -4464,16 +4464,55 @@
                   isIndoorZeroCarContext(obsInEnd) &&
                   (indoorNonIndoorsSweeps >= 2 || outdoorRoadOnMinimap)
                 ) {
-                  const canopyRy = Number((0.65 * indoorCanopyPitchSign).toFixed(2));
+                  let canopyRy = Number((0.65 * indoorCanopyPitchSign).toFixed(2));
                   indoorCanopyPitchSign = -indoorCanopyPitchSign;
+                  // FSM v230t (#2703 E321 c04 Sky-Zenith Overpass Cure): NEVER pitch UP (`canopyRy < 0`) when
+                  // `cd4 < 0.15` (close wall/overpass/sky), `bev.pitchDeg >= -5.0°`, or post-sky-down `3.0s` cooldown
+                  // is active — flip to downward pitch (`+0.65`) toward horizon/road instead!
+                  const bevCanopy = (obsInEnd.bev && typeof obsInEnd.bev === "object")
+                    ? obsInEnd.bev
+                    : ((obsInEnd.bev25cm && typeof obsInEnd.bev25cm === "object") ? obsInEnd.bev25cm : null);
+                  const pDegCanopy = (bevCanopy && bevCanopy.pitchDeg !== undefined && bevCanopy.pitchDeg !== null && Number.isFinite(Number(bevCanopy.pitchDeg)))
+                    ? Number(bevCanopy.pitchDeg)
+                    : NaN;
+                  const hasCd4Canopy = Boolean(Array.isArray(obsInEnd.corridorDepth9) && obsInEnd.corridorDepth9.length >= 9 && Number.isFinite(Number(obsInEnd.corridorDepth9[4])));
+                  const cd4Canopy = hasCd4Canopy ? Number(obsInEnd.corridorDepth9[4]) : 1.0;
+                  const suppressCanopyUp = Boolean(
+                    (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0 ||
+                    (hasCd4Canopy && cd4Canopy < 0.15) ||
+                    (Number.isFinite(pDegCanopy) && pDegCanopy >= -5.0)
+                  );
+                  if (canopyRy < 0 && suppressCanopyUp) {
+                    canopyRy = Math.abs(canopyRy);
+                  }
                   let cpr = 0;
                   while (cpr < 0.80 && ctx.obs && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
+                    let stepCanopyRy = canopyRy;
+                    if (stepCanopyRy < 0) {
+                      const oLiveC = ctx.obs || {};
+                      const bLiveC = (oLiveC.bev && typeof oLiveC.bev === "object")
+                        ? oLiveC.bev
+                        : ((oLiveC.bev25cm && typeof oLiveC.bev25cm === "object") ? oLiveC.bev25cm : null);
+                      const pLiveC = (bLiveC && bLiveC.pitchDeg !== undefined && bLiveC.pitchDeg !== null && Number.isFinite(Number(bLiveC.pitchDeg)))
+                        ? Number(bLiveC.pitchDeg) : NaN;
+                      const hCdC = Boolean(Array.isArray(oLiveC.corridorDepth9) && oLiveC.corridorDepth9.length >= 9 && Number.isFinite(Number(oLiveC.corridorDepth9[4])));
+                      if (
+                        (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0 ||
+                        (hCdC && Number(oLiveC.corridorDepth9[4]) < 0.15) ||
+                        (Number.isFinite(pLiveC) && pLiveC >= -5.0)
+                      ) {
+                        stepCanopyRy = Math.abs(stepCanopyRy);
+                      }
+                    }
                     yield {
-                      lx: 0, ly: 0, rx: 0, ry: canopyRy, r2: 0, l2: 0,
+                      lx: 0, ly: 0, rx: 0, ry: stepCanopyRy, r2: 0, l2: 0,
                       buttons: [], stage: "qte_lockpick", tag: "pos:indoor_canopy_relevel_pitch",
                     };
                     const cpdt = stepDt(ctx.obs);
+                    if ((Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0) {
+                      globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) - cpdt);
+                    }
                     cpr += cpdt;
                     onFootNoVehicleSec += cpdt;
                   }
@@ -5626,13 +5665,32 @@
                 }
               } else {
                 if (relevelHorizonTotalSec >= 1.0) {
-                  const pitchRy = Number((0.38 * relevelAltPitchSign).toFixed(2));
+                  let pitchRy = Number((0.38 * relevelAltPitchSign).toFixed(2));
                   relevelAltPitchSign = -relevelAltPitchSign;
+                  const oAltP = ctx.obs || {};
+                  const bAltP = (oAltP.bev && typeof oAltP.bev === "object")
+                    ? oAltP.bev
+                    : ((oAltP.bev25cm && typeof oAltP.bev25cm === "object") ? oAltP.bev25cm : null);
+                  const pAltP = (bAltP && bAltP.pitchDeg !== undefined && bAltP.pitchDeg !== null && Number.isFinite(Number(bAltP.pitchDeg)))
+                    ? Number(bAltP.pitchDeg) : NaN;
+                  const hasCdAlt = Boolean(Array.isArray(oAltP.corridorDepth9) && oAltP.corridorDepth9.length >= 9 && Number.isFinite(Number(oAltP.corridorDepth9[4])));
+                  if (
+                    pitchRy < 0 && (
+                      (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0 ||
+                      (hasCdAlt && Number(oAltP.corridorDepth9[4]) < 0.15) ||
+                      (Number.isFinite(pAltP) && pAltP >= -5.0)
+                    )
+                  ) {
+                    pitchRy = Math.abs(pitchRy);
+                  }
                   let pr = 0;
                   while (pr < 0.45 && ctx.obs && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
                     yield { lx: 0, ly: 0, rx: 0, ry: pitchRy, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:relevel_alt_pitch" };
                     const prdt = stepDt(ctx.obs);
+                    if ((Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0) {
+                      globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) - prdt);
+                    }
                     pr += prdt;
                     onFootNoVehicleSec += prdt;
                   }
@@ -6158,10 +6216,25 @@
               consecutiveStealFails++;
               const realWorldOnFoot = hasOnFootCorridorObs(ctx.obs) || (Number(o.scanSec) >= 1.5);
               if (realWorldOnFoot && ctx.obs.s1 === "on_foot" && !globalShadow) {
-                // Pit Stop 34 (#603 Fix A): Replace 0.85s ry=-0.85 ceiling over-pitch with tiny bounded nudge
-                // (ry=-0.30, <=0.20s, <3 deg, impossible to slam into ceiling!) + GTA native auto-horizon jog!
+                // Pit Stop 34 (#603 Fix A) + FSM v230t (#2703 E321 c04 Sky-Zenith Overpass Cure):
+                // Skip upward `ry=-0.30` nudge whenever `cd4 < 0.15` (underpass/wall/sky), `bev.pitchDeg >= -5.0°`,
+                // or shared `3.0s` post-sky-down cooldown is active!
                 let rl = 0;
                 while (rl < 0.20 && ctx.obs.s1 === "on_foot") {
+                  const oRl = ctx.obs || {};
+                  const bRl = (oRl.bev && typeof oRl.bev === "object")
+                    ? oRl.bev
+                    : ((oRl.bev25cm && typeof oRl.bev25cm === "object") ? oRl.bev25cm : null);
+                  const pRl = (bRl && bRl.pitchDeg !== undefined && bRl.pitchDeg !== null && Number.isFinite(Number(bRl.pitchDeg)))
+                    ? Number(bRl.pitchDeg) : NaN;
+                  const hCdRl = Boolean(Array.isArray(oRl.corridorDepth9) && oRl.corridorDepth9.length >= 9 && Number.isFinite(Number(oRl.corridorDepth9[4])));
+                  if (
+                    (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0 ||
+                    (hCdRl && Number(oRl.corridorDepth9[4]) < 0.15) ||
+                    (Number.isFinite(pRl) && pRl >= -5.0)
+                  ) {
+                    break;
+                  }
                   cycleYielded = true;
                   yield { lx: 0, ly: 0, rx: 0, ry: -0.30, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
                   const rdt = stepDt(ctx.obs);

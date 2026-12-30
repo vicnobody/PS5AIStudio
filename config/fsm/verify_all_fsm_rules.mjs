@@ -37744,6 +37744,258 @@ test("FSM v230s (#2693): (1) E320 c08 banana-leaf occlusion (`egoCarVis=false, c
   }
 });
 
+test("FSM v230t (#2703 E321 c04 Sky-Zenith Overpass Pitch-UP Suppression + 3.0s Cooldown & c06 Pause Menu dpad_left/14x dpad_down Loop Cure): (1) overpass cd4<0.15, level pitchDeg>=-5°, and 3.0s post-sky-down cooldown suppress ALL pitch-UP across lock_and_approach, mouse_maze_escape, and steal_and_sell_car while preserving genuine open-floor nadir recovery, (2) post-options Pause fade ocr=['⑥'] with noisy closeDrawerSc=0.80 -> ['甜 地圖','攝影工坊'] / ['VI','M地圖','遊戲'] emits 0 dpad_left, 0 dpad_down, 0 dpad_up, and presses cross, (3) Stage-2 Pause re-entry catches pause_menu with 0 dpad_down & Save-submenu backs out with circle!", () => {
+  // (1a) skill_lock_and_approach: overpass cd4<0.15 and level pitchDeg>=-5.0 suppress pos:relevel_nadir_camera_up!
+  {
+    const hOv = createHost({ matcher: () => 0.0 });
+    hOv.start("lock_and_approach_target", { timeoutSec: 8.0, enableDepthDipLock: false });
+    let ovUpTicks = 0;
+    for (let i = 0; i < 30; i++) {
+      const r = hOv.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 1.0, vehFrac: 0.0,
+        upperHoodLCR: [0.31, 0.0, 0.0],
+        corridorDepth9: [0.31, 0.25, 0.20, 0.10, 0.00, 0.10, 0.20, 0.25, 0.31],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        bev: { pitchDeg: -35.0, camPitchEst: -45.0 },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) break;
+      if (r.action.tag === "pos:relevel_nadir_camera_up") ovUpTicks++;
+    }
+    assert.equal(ovUpTicks, 0, `overpass cd4=0.00 must emit 0 pos:relevel_nadir_camera_up, got ${ovUpTicks}`);
+
+    // Exact E321 c04 row 0: cd4=0.26 (>=0.15) but bev.pitchDeg=-3.91 (>=-5.0) MUST emit 0 pitch-UP!
+    const hLvl = createHost({ matcher: () => 0.0 });
+    hLvl.start("lock_and_approach_target", { timeoutSec: 8.0, enableDepthDipLock: false });
+    let lvlUpTicks = 0;
+    for (let i = 0; i < 30; i++) {
+      const r = hLvl.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 1.0, vehFrac: 0.0,
+        upperHoodLCR: [0.31, 0.22, 0.13],
+        corridorDepth9: [0.36, 0.32, 0.30, 0.28, 0.26, 0.28, 0.30, 0.32, 0.36],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        bev: { pitchDeg: -3.91, camPitchEst: -19.47 },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) break;
+      if (r.action.tag === "pos:relevel_nadir_camera_up") lvlUpTicks++;
+    }
+    assert.equal(lvlUpTicks, 0, `level pitchDeg=-3.91 must emit 0 pos:relevel_nadir_camera_up, got ${lvlUpTicks}`);
+
+    // Mid-burst stop: genuine floor-nadir starts pos:relevel_nadir_camera_up, then breaks immediately once pitchDeg >= -5.0!
+    const hStop = createHost({ matcher: () => 0.0 });
+    hStop.start("lock_and_approach_target", { timeoutSec: 8.0, enableDepthDipLock: false });
+    let burstTicks = 0;
+    for (let i = 0; i < 35; i++) {
+      const leveledNow = burstTicks >= 3;
+      const r = hStop.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 1.0, vehFrac: 0.0,
+        upperHoodLCR: [0.36, 0.38, 0.36],
+        corridorDepth9: [0.36, 0.37, 0.38, 0.39, 0.40, 0.39, 0.38, 0.37, 0.36],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        bev: { pitchDeg: leveledNow ? -4.5 : -35.0 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:relevel_nadir_camera_up") burstTicks++;
+    }
+    assert.ok(burstTicks >= 3 && burstTicks <= 5, `mid-burst horizon stop must cut pitch-UP right at -4.5°, got ${burstTicks} ticks`);
+
+    // Sky-Zenith fires pos:relevel_sky_camera_down -> arms 3.0s cooldown blocking pitch-UP -> expires -> genuine nadir recovers!
+    const hSky = createHost({ matcher: () => 0.0 });
+    hSky.start("lock_and_approach_target", { timeoutSec: 18.0, enableDepthDipLock: false });
+    let skyDownTicks = 0;
+    let cdBlockedUp = 0;
+    let afterCdUp = 0;
+    let skyDoneTick = -1;
+    for (let i = 0; i < 120; i++) {
+      const inSky = skyDownTicks < 6;
+      if (!inSky && skyDoneTick < 0) skyDoneTick = i;
+      const secAfterSky = skyDoneTick >= 0 ? (i - skyDoneTick) * 0.10 : 0;
+      const r = hSky.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 1.0, vehFrac: 0.0,
+        upperHoodLCR: inSky ? [0.0, 0.0, 0.0] : [0.36, 0.38, 0.36],
+        corridorDepth9: inSky ? [0, 0, 0, 0, 0, 0, 0, 0, 0] : [0.36, 0.37, 0.38, 0.39, 0.40, 0.39, 0.38, 0.37, 0.36],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        bev: { pitchDeg: inSky ? 14.66 : -35.0 },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) break;
+      if (r.action.tag === "pos:relevel_sky_camera_down" && r.action.ry >= 0.70) skyDownTicks++;
+      if (r.action.tag === "pos:relevel_nadir_camera_up") {
+        if (secAfterSky < 2.9) cdBlockedUp++;
+        else afterCdUp++;
+      }
+    }
+    assert.ok(skyDownTicks >= 6, `sky zenith must fire pos:relevel_sky_camera_down, got ${skyDownTicks}`);
+    assert.equal(cdBlockedUp, 0, `3.0s post-sky-down cooldown must block pos:relevel_nadir_camera_up, got ${cdBlockedUp}`);
+    assert.ok(afterCdUp >= 6, `genuine open-floor nadir must still recover after cooldown expires, got ${afterCdUp}`);
+  }
+
+  // (1b) mouse_maze_escape: suppresses ry<0 when cd4<0.15 or cooldown>0, preserves sky-down & open-floor nadir!
+  {
+    const hMm = createHost({ matcher: () => 0.0 });
+    hMm.start("mouse_maze_escape", { maxDurationSec: 4.0, exitDispM: 20.0 });
+    let wrongUpMm = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = hMm.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 0.2,
+        corridorDepth9: [0.2, 0.2, 0.1, 0.05, 0.00, 0.05, 0.1, 0.2, 0.2],
+        bev: { pitchDeg: -45.0, bestFwdClearM: 1.0, fwdArcClearM: [1, 1, 1, 1, 1, 1, 1], frontStaticMax: 0.8 },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) break;
+      if (r.action.tag === "pos:mouse_maze_pitch_level" && Number(r.action.ry) < 0) wrongUpMm++;
+    }
+    assert.equal(wrongUpMm, 0, `mouse_maze_escape must emit 0 pitch-UP when cd4=0.00<0.15, got ${wrongUpMm}`);
+
+    // Sky-down arms 3.0s cooldown & blocks subsequent pitch-UP even with cd4=0.45!
+    const hMmSky = createHost({ matcher: () => 0.0 });
+    hMmSky.start("mouse_maze_escape", { maxDurationSec: 5.0, exitDispM: 20.0 });
+    let mmSkyDown = 0, mmCdUp = 0;
+    for (let i = 0; i < 25; i++) {
+      const inSky = i < 5;
+      const r = hMmSky.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 0.2,
+        corridorDepth9: inSky ? [0, 0, 0, 0, 0, 0, 0, 0, 0] : [0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45],
+        bev: { pitchDeg: inSky ? 14.0 : -45.0, bestFwdClearM: 1.5, fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5], frontStaticMax: 0.5 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:mouse_maze_pitch_level" && Number(r.action.ry) > 0.3) mmSkyDown++;
+      if (!inSky && r.action.tag === "pos:mouse_maze_pitch_level" && Number(r.action.ry) < 0) mmCdUp++;
+    }
+    assert.ok(mmSkyDown >= 3, `mouse_maze_escape must pitch DOWN on sky +14°, got ${mmSkyDown}`);
+    assert.equal(mmCdUp, 0, `3.0s post-sky-down cooldown must block mouse_maze pitch-UP, got ${mmCdUp}`);
+
+    // Negative control: genuine open-floor nadir (cd4=0.45, pitchDeg=-45°, cooldown=0) STILL fires ry=-0.55!
+    const hMmNeg = createHost({ matcher: () => 0.0 });
+    hMmNeg.start("mouse_maze_escape", { maxDurationSec: 3.0, exitDispM: 20.0 });
+    let mmValidUp = 0;
+    for (let i = 0; i < 15; i++) {
+      const r = hMmNeg.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 0.2,
+        corridorDepth9: [0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45],
+        bev: { pitchDeg: -45.0, bestFwdClearM: 2.0, fwdArcClearM: [2, 2, 2, 2, 2, 2, 2], frontStaticMax: 0.4 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:mouse_maze_pitch_level" && Number(r.action.ry) <= -0.50) mmValidUp++;
+    }
+    assert.ok(mmValidUp >= 3, `genuine open-floor nadir (cd4=0.45) must still pitch UP in mouse_maze_escape, got ${mmValidUp}`);
+  }
+
+  // (1c) steal_and_sell_car: pos:relevel_alt_pitch flips negative ry to +0.38 under cd4<0.15 / pitchDeg>=-5°!
+  {
+    const hAlt = createHost({ matcher: () => 0.0 });
+    hAlt.start("steal_and_sell_car", {
+      continuous: true, useLockAndApproachSkill: false, scanSec: 0.1, approachSec: 0.1, moveToCarMaxSec: 0.1,
+    });
+    let altNegTicks = 0, altPosTicks = 0;
+    for (let i = 0; i < 130; i++) {
+      const r = hAlt.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 0.5, vehFrac: 0.01, lowerCenterVehFrac: 0.0, roadFrac: 0.25, qteCls: 0,
+        upperHoodLCR: [0.60, 0.62, 0.60],
+        corridorDepth9: [0.60, 0.62, 0.62, 0.62, 0.05, 0.62, 0.62, 0.60, 0.60],
+        corridorRoad9: [0.20, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.20, 0.20],
+        bev: { pitchDeg: -2.0 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:relevel_alt_pitch") {
+        if (r.action.ry < 0) altNegTicks++;
+        if (r.action.ry > 0) altPosTicks++;
+      }
+      if (r.action.tag === "pos:relevel_cap_breakaway") break;
+    }
+    assert.equal(altNegTicks, 0, `relevel_alt_pitch must emit 0 negative ry under cd4=0.05/pitch=-2°, got ${altNegTicks}`);
+    assert.ok(altPosTicks >= 4, `relevel_alt_pitch must flip to downward ry=+0.38, got ${altPosTicks}`);
+  }
+
+  // (2a) menu_visual_atlas: Exact E321 c06 post-options fade ocr=['⑥'] with false closeDrawerSc=0.80 -> Pause OCR -> cross!
+  {
+    const atlasSrc = readFsmFile("menu_visual_atlas.js");
+    const hC06 = createHost({
+      matcher: (_roi, sig) => (sig && String(sig.id || "").indexOf("prompt_close_menu_circle") === 0 ? 0.80 : 0.0),
+      extraScripts: [atlasSrc],
+    });
+    hC06.start("navigate_menu_atlas", { target: "map_sub_paynspray", useWallClock: false, maxTotalSec: 12.0 });
+    let optTicks = 0, dpadLeftTicks = 0, dpadDownTicks = 0, dpadUpTicks = 0, enterMapCross = 0;
+    let menuStep = 0;
+    for (let k = 0; k < 120; k++) {
+      const inMenu = optTicks >= 1 && enterMapCross === 0;
+      const inMap = enterMapCross >= 1;
+      if (inMenu) menuStep++;
+      const ocrNow = inMap
+        ? ["重新置中", "設定目的地", "離開"]
+        : (!inMenu ? [] : (menuStep <= 5 ? ["⑥"] : (menuStep <= 8 ? ["甜 地圖", "攝影工坊 O選擇X", "返回 ◎"] : ["VI", "M地圖", "遊戲", "◎ 商店", "② 協助", "回 攝影工坊"])));
+      const r = hC06.tick(makeObs({
+        dt: 0.05,
+        s1: inMap ? "map" : (inMenu ? "menu" : "in_vehicle"),
+        motion: 0.0, minimapDiff: inMenu && menuStep <= 3 ? 14.7 : 0.05, egoSpeed: 0.0,
+        traffic: { egoCarVisible: !inMenu && !inMap, egoCarCoverage: !inMenu && !inMap ? 0.72 : 0.0 },
+        v3LiveOCRSample: ocrNow,
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) break;
+      const btns = Array.isArray(r.action.buttons) ? r.action.buttons : [];
+      if (r.action.tag === "pos:menu_atlas_open_pause" && btns.includes("options")) optTicks++;
+      if (!inMap && btns.includes("dpad_left")) dpadLeftTicks++;
+      if (!inMap && btns.includes("dpad_down")) dpadDownTicks++;
+      if (!inMap && btns.includes("dpad_up")) dpadUpTicks++;
+      if (r.action.tag === "pos:menu_atlas_enter_map" && btns.includes("cross")) enterMapCross++;
+      if (inMap && k >= 65) break;
+    }
+    assert.ok(optTicks >= 1, `must press options to open Pause Menu, got ${optTicks}`);
+    assert.equal(dpadLeftTicks, 0, `post-options Pause fade with false closeDrawerSc=0.80 must emit 0 dpad_left, got ${dpadLeftTicks}`);
+    assert.equal(dpadDownTicks, 0, `must emit 0 dpad_down on Pause Menu, got ${dpadDownTicks}`);
+    assert.equal(dpadUpTicks, 0, `must emit 0 dpad_up when Pause OCR settles, got ${dpadUpTicks}`);
+    assert.ok(enterMapCross >= 1, `must press cross to enter Map from Pause Menu, got ${enterMapCross}`);
+  }
+
+  // (2b) menu_visual_atlas Stage-2 Pause re-entry defense-in-depth + Save-submenu OCR safety!
+  {
+    const atlasSrc = readFsmFile("menu_visual_atlas.js");
+    // Enter directly in s1="menu" with false closeDrawerSc=0.80 on tick 0 (bypassing Stage 1), then Pause OCR arrives!
+    const hS2 = createHost({
+      matcher: (_roi, sig) => (sig && String(sig.id || "").indexOf("prompt_close_menu_circle") === 0 ? 0.80 : 0.0),
+      extraScripts: [atlasSrc],
+    });
+    hS2.start("navigate_menu_atlas", { target: "map_sub_paynspray", useWallClock: false, maxTotalSec: 10.0 });
+    let s2DownOnPause = 0, s2Cross = 0;
+    for (let k = 0; k < 90; k++) {
+      const inMap = s2Cross >= 1;
+      const ocrNow = inMap
+        ? ["重新置中", "設定目的地", "離開"]
+        : (k <= 2 ? ["⑥"] : ["VI", "加地圖", "圖遊戲", "◎商店", "③", "協助"]);
+      const r = hS2.tick(makeObs({
+        dt: 0.05, s1: inMap ? "map" : "menu", motion: 0.0, minimapDiff: 0.0, egoSpeed: 0.0,
+        v3LiveOCRSample: ocrNow,
+      }));
+      if (r.done) break;
+      const btns = Array.isArray(r.action.buttons) ? r.action.buttons : [];
+      if (!inMap && r.action.tag === "pos:menu_atlas_rail_nav" && btns.includes("dpad_down")) s2DownOnPause++;
+      if (r.action.tag === "pos:menu_atlas_enter_map" && btns.includes("cross")) s2Cross++;
+      if (inMap && k >= 45) break;
+    }
+    assert.equal(s2DownOnPause, 0, `Stage-2 defense-in-depth must emit 0 dpad_down on Pause Menu, got ${s2DownOnPause}`);
+    assert.ok(s2Cross >= 1, `Stage-2 defense-in-depth must press cross to enter Map, got ${s2Cross}`);
+
+    // Save-submenu Iron Law #1: `儲存遊戲`/`載入遊戲` OCR triggers circle safety backout and 0 cross!
+    const hSaveBack = createHost({ matcher: () => 0.0, extraScripts: [atlasSrc] });
+    hSaveBack.start("navigate_menu_atlas", { target: "map_sub_paynspray", useWallClock: false, maxTotalSec: 5.0 });
+    let saveBackCircles = 0, saveCrosses = 0;
+    for (let k = 0; k < 30; k++) {
+      const r = hSaveBack.tick(makeObs({
+        dt: 0.05, s1: "menu", motion: 0.0, minimapDiff: 0.0, egoSpeed: 0.0,
+        v3LiveOCRSample: ["遊戲", "儲存遊戲", "載入遊戲"],
+      }));
+      if (r.done) break;
+      const btns = Array.isArray(r.action.buttons) ? r.action.buttons : [];
+      if (r.action.tag === "pos:menu_atlas_safety_back" && btns.includes("circle")) saveBackCircles++;
+      if (btns.includes("cross")) saveCrosses++;
+    }
+    assert.ok(saveBackCircles >= 1, `儲存遊戲/載入遊戲 OCR must press circle safety backout, got ${saveBackCircles}`);
+    assert.equal(saveCrosses, 0, `儲存遊戲/載入遊戲 OCR must emit 0 cross, got ${saveCrosses}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

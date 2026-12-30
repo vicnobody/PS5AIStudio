@@ -1102,23 +1102,47 @@
         grid.markCurrentDeadEnd();
       }
 
+      // FSM v230t (#2703 E321 c04 Sky-Zenith Overpass Cure):
+      // Decrement shared `3.0s` post-sky-down cooldown cleanly by `dt`, and suppress negative `ry` (pitch UP)
+      // whenever cooldown > 0 OR `corridorDepth9[4] < 0.15` (close wall/overpass/sky) OR `pitchDeg >= -5.0°`!
+      if ((Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0) {
+        globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) - dt);
+      }
+      const hasCd4Mm = Boolean(
+        Array.isArray(obs.corridorDepth9) &&
+        obs.corridorDepth9.length >= 9 &&
+        Number.isFinite(Number(obs.corridorDepth9[4]))
+      );
+      const cd4Mm = hasCd4Mm ? Number(obs.corridorDepth9[4]) : 1.0;
+      const suppressPitchUpMm = Boolean(
+        (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0 ||
+        (hasCd4Mm && cd4Mm < 0.15) ||
+        (Number.isFinite(pitchDeg) && pitchDeg >= -5.0)
+      );
+
       if (alcoveTurnActive) {
         // FSM v225l + FSM v230d (#2426 Fix 2B — E300 c06/c07 `-45°..-59°` floor-nadir cinderblock alcove cure!):
-        // At breakout entry, level BOTH sky-stare (`pitchDeg > +8°`, `ry=+0.42`) AND floor-nadir (`pitchDeg < -24°`,
-        // `ry=-0.55`) up to `1.10s` via K6-clean `qte_lockpick` BEFORE executing the committed 150°..180° yaw turn
-        // so BEV sees the true exit corridor instead of spinning blind into the floor!
+        // At breakout entry, level BOTH sky-stare (`pitchDeg > +8°`, `ry=+0.42`) AND genuine open-floor nadir
+        // (`!suppressPitchUpMm && pitchDeg < -24°`, `ry=-0.55`) up to `1.10s` via K6-clean `qte_lockpick` BEFORE
+        // executing the committed 150°..180° yaw turn so BEV sees the true exit corridor without fighting sky-down!
+        const needAlcoveSkyDown = pitchDeg > 8.0 && alcovePitchLevelSec < 0.85;
+        const needAlcoveFloorUp = !suppressPitchUpMm && pitchDeg < -24.0 && alcovePitchLevelSec < 1.10;
         const needAlcovePitchLevel = Boolean(
           alcoveTurnElapsedSec <= 1e-6 &&
-          ((pitchDeg > 8.0 && alcovePitchLevelSec < 0.85) || (pitchDeg < -24.0 && alcovePitchLevelSec < 1.10))
+          (needAlcoveSkyDown || needAlcoveFloorUp)
         );
         if (needAlcovePitchLevel) {
           if (alcovePitchLevelSec <= 1e-6) pitchCures++;
           alcovePitchLevelSec += dt;
+          const alcoveRyCmd = needAlcoveFloorUp ? -0.55 : 0.42;
+          if (alcoveRyCmd > 0) {
+            globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
+          }
           yield {
             lx: 0,
             ly: 0,
             rx: 0,
-            ry: pitchDeg < -24.0 ? -0.55 : 0.42,
+            ry: alcoveRyCmd,
             r2: 0,
             l2: 0,
             buttons: [],
@@ -1224,18 +1248,19 @@
         }
       }
 
-      // Step A (FSM v224 #2169 E286 c07 `-64°` floor-nadir cure!):
-      // Floor-Nadir (`pitchDeg < -24°`) sustains `ry = -0.55` up to `1.40s` until `pitchDeg >= -16°` (`0.90s` cooldown);
-      // Sky-Stare (`pitchDeg > +5°`) sustains `ry = +0.42` up to `0.85s` until `pitchDeg <= +2°` (`1.20s` cooldown).
+      // Step A (FSM v224 #2169 E286 c07 + FSM v230t #2703 E321 c04 Sky-Zenith Overpass Cure):
+      // Genuine open-floor Nadir (`!suppressPitchUpMm && pitchDeg < -24°`) sustains `ry = -0.55` up to `1.40s`
+      // until `pitchDeg >= -16°` (`0.90s` cooldown); Sky-Stare (`pitchDeg > +5°`) sustains `ry = +0.42` up to
+      // `0.85s` until `pitchDeg <= +2°` (`1.20s` cooldown) and arms the shared `3.0s` no-pitch-UP cooldown!
       // Strictly K6-clean `stage: "qte_lockpick"` (`lx=0, ly=0, r2=0, l2=0, buttons=[]`, pure `ry`)!
       const needSkyDown = pitchDeg > 5.0;
-      const needFloorUp = pitchDeg < -24.0;
+      const needFloorUp = !suppressPitchUpMm && pitchDeg < -24.0;
       const maxCureDur = (pitchCureDir < 0 || needFloorUp) ? 1.40 : 0.85;
       const stillLeveling = Boolean(
         pitchCureSec > 0 &&
         pitchCureSec < maxCureDur && (
           (pitchCureDir > 0 && pitchDeg > 2.0) ||
-          (pitchCureDir < 0 && pitchDeg < -16.0)
+          (pitchCureDir < 0 && !suppressPitchUpMm && pitchDeg < -16.0)
         )
       );
       if ((needSkyDown || needFloorUp || stillLeveling) && pitchCureCooldownSec <= 0 && pitchCureSec < maxCureDur) {
@@ -1245,6 +1270,9 @@
           pitchCureDir = needFloorUp ? -1 : 1;
         }
         const ryCmd = pitchCureDir < 0 ? -0.55 : 0.42;
+        if (ryCmd > 0) {
+          globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
+        }
         pitchCureSec += dt;
         if (pitchCureSec >= maxCureDur) {
           pitchCureCooldownSec = pitchCureDir < 0 ? 0.90 : 1.20;

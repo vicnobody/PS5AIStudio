@@ -3678,11 +3678,17 @@
         continue;
       }
 
-      // Pit Stop 94 (#883) + FSM v230p (#2649/#2651 E316 P0 Sky-Zenith Camera Lock Cure — 198s saved!):
-      // `DepthAnythingV2` returns `cd4=0.00, uHood=[0,0,0]` on pure blue sky, which previously fooled
-      // `pos:relevel_nadir_camera_up` into pitching UP (`ry=-0.80`) even at `bev.pitchDeg >= +5.0°`, pinning the
-      // camera straight into the sky zenith! Check `bev.pitchDeg >= +5.0°` (OR a prior UP burst failing to restore
-      // depth when `cd4<=0.15 && max(uHood)<=0.15`) -> pitch DOWN (`ry=+0.80`, `pos:relevel_sky_camera_down`)!
+      // Pit Stop 94 (#883) + FSM v230p (#2649/#2651 E316) + FSM v230t (#2703 E321 c04 95s Sky-Zenith Overpass Cure!):
+      // `DepthAnythingV2` returns `cd4=0.00, uHood=[0,0,0]` on blue sky & concrete highway overpasses while BEV
+      // `camPitchEst` can emit false `-45°` nadir even when `bev.pitchDeg` is level (`-3.9° .. -1.2° .. +15°`)!
+      // 1) Whenever `pos:relevel_sky_camera_down` fires (`ry=+0.80`), arm shared deterministic `3.0s` cooldown
+      //    `globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__` blocking ALL pitch-UP tags across skills.
+      // 2) Suppress `pos:relevel_nadir_camera_up` (`ry=-0.80`) whenever cooldown > 0 OR `cd4 < 0.15` (close wall/
+      //    overpass/sky occluding depth!) OR `bev.pitchDeg >= -5.0°` (already level/up!), AND abort mid-burst the
+      //    instant live `bev.pitchDeg >= -5.0°` or `cd4 < 0.15` so genuine floor-nadir never overshoots into sky!
+      if ((Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0) > 0) {
+        globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) - dtProbe);
+      }
       if (nadirCameraCooldownSec > 0.0) {
         nadirCameraCooldownSec = Math.max(0.0, nadirCameraCooldownSec - dtProbe);
         nadirFloorStareSec = 0.0;
@@ -3726,8 +3732,10 @@
             skyZenithStareSec = 0.0;
             nadirCameraCooldownSec = 2.5;
             nadirUpFailedSkyCount = 0;
+            globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
             let srt = 0.0;
             while (srt < 1.2 - 1e-6 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
+              globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
               yield {
                 lx: 0,
                 ly: 0,
@@ -3754,6 +3762,10 @@
           }
         } else {
           skyZenithStareSec = 0.0;
+          const skyDownNoUpActive = (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0;
+          const closeWallOrSkyCd4Nadir = Number.isFinite(corridor.rawD4) && corridor.rawD4 < 0.15;
+          const pitchAlreadyLevelOrUpNadir = Number.isFinite(bevPitchDegN) && bevPitchDegN >= -5.0;
+          const suppressNadirPitchUp = skyDownNoUpActive || closeWallOrSkyCd4Nadir || pitchAlreadyLevelOrUpNadir;
           const motNadir = (obs.motion !== undefined && obs.motion !== null && Number.isFinite(Number(obs.motion)))
             ? Number(obs.motion) : 1.0;
           const nosePinnedSolidWall = Boolean(corridor.hood[1] < 0.25 && motNadir < 0.35);
@@ -3776,13 +3788,25 @@
             corridor.hood[2] >= 0.58 &&
             corridor.hood[1] <= 0.28
           );
-          if (nadirCloseFloor || overheadHeadNadir) {
+          if (!suppressNadirPitchUp && (nadirCloseFloor || overheadHeadNadir)) {
             nadirFloorStareSec += dtProbe;
             if ((nadirFloorStareSec + 1e-6) >= 1.5) {
               nadirFloorStareSec = 0.0;
               nadirCameraCooldownSec = 4.0;
               let nrt = 0.0;
               while (nrt < 1.2 - 1e-6 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
+                const cLiveUp = readCorridor9(ctx.obs);
+                const bLiveUp = readObsBevLock(ctx.obs);
+                const pLiveUp = (bLiveUp && bLiveUp.pitchDeg !== undefined && bLiveUp.pitchDeg !== null && Number.isFinite(Number(bLiveUp.pitchDeg)))
+                  ? Number(bLiveUp.pitchDeg)
+                  : NaN;
+                if (
+                  (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0 ||
+                  (Array.isArray(ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9 && Number.isFinite(cLiveUp.rawD4) && cLiveUp.rawD4 < 0.15) ||
+                  (Number.isFinite(pLiveUp) && pLiveUp >= -5.0)
+                ) {
+                  break;
+                }
                 yield {
                   lx: 0,
                   ly: 0,

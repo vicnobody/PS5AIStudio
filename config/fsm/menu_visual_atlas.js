@@ -554,12 +554,19 @@
       !hasMapHudOrCardOcr &&
       !hasPauseSubGameOcr &&
       (s1 === "menu" || s1 === "unknown" || isDeadStillBlurredPauseS1) &&
-      ocrMenuCompact.indexOf("遊戲") >= 0 &&
       (
-        ocrMenuCompact.indexOf("地圖") >= 0 ||
-        ocrMenuCompact.indexOf("商店") >= 0 ||
-        ocrMenuCompact.indexOf("設定") >= 0 ||
-        ocrMenuCompact.indexOf("攝影工坊") >= 0
+        (ocrMenuCompact.indexOf("遊戲") >= 0 && (
+          ocrMenuCompact.indexOf("地圖") >= 0 ||
+          ocrMenuCompact.indexOf("商店") >= 0 ||
+          ocrMenuCompact.indexOf("設定") >= 0 ||
+          ocrMenuCompact.indexOf("協助") >= 0 ||
+          ocrMenuCompact.indexOf("攝影工坊") >= 0
+        )) ||
+        (ocrMenuCompact.indexOf("地圖") >= 0 && (
+          ocrMenuCompact.indexOf("攝影工坊") >= 0 ||
+          ocrMenuCompact.indexOf("商店") >= 0 ||
+          ocrMenuCompact.indexOf("協助") >= 0
+        ))
       )
     );
     const isPauseVisual = hasViLogo || hasPauseGameForbidden || hasPauseTopOcr;
@@ -976,6 +983,16 @@
     }
 
     function* guardAgainstForbiddenSave() {
+      const cmpGuard = getCompactOcrNow(ctx.obs);
+      const hasSaveSubOcr = Boolean(
+        cmpGuard && (cmpGuard.indexOf("儲存遊戲") >= 0 || cmpGuard.indexOf("載入遊戲") >= 0)
+      );
+      if (hasSaveSubOcr) {
+        trace.push("safety_backout_save_submenu_ocr");
+        yield* tapBtn(["circle"], "safety_back");
+        yield* waitNeutral(stepGapSec, "safety_settle");
+        return true;
+      }
       const saveSc = matchSingleEntryPrompt(ctx, "pause_sub_save_forbidden");
       if (saveSc >= 0.80) {
         const loadSc = matchSingleEntryPrompt(ctx, "pause_sub_load_game");
@@ -991,6 +1008,7 @@
     }
 
     // Helper: Closed-loop multi-slot seek on Pause Menu (6 wrapping rows)
+    let openedPauseViaOptions = false;
     function* seekPauseTab(pauseEntry, maxSteps, allowOcrRow0FastLock) {
       const isPauseMap = pauseEntry && pauseEntry.id === "pause_map";
       const cap = isPauseMap ? Math.min(maxSteps || 5, 5) : (maxSteps || 7);
@@ -1012,24 +1030,48 @@
           trace.push("pause_map_row0_fast_lock(sc=" + scan.activeScore.toFixed(2) + ")");
           return { ok: true, scan: scan };
         }
-        // FSM v230s (#2693 P0 #2c — E320 c01 t=26..32s `ocr=['VI','加地圖','遊戲','◎商店']` 15x dpad_up cure!):
-        // When top-level Pause Menu OCR confirms `地圖` (including prefix noise `加地圖`/`M地圖`/`N地圖`) + `遊戲`
-        // (without `儲存遊戲`/`載入遊戲`) and vImage highlight detector returned `-1` over translucent bright glare,
-        // lock Row 0 (`地圖`) on `step === 0` & press `cross` instead of wrapping 15x with `dpad_up`!
-        // Strictly inactive whenever `highlightedSlot >= 1` (real off-row cursor STILL steps cleanly back to Row 0!).
+        // FSM v230s (#2693 P0 #2c) + FSM v230t (#2703 E321 c06 `ocr=['⑥'] -> ['甜 地圖','攝影工坊'] -> ['VI','M地圖','遊戲']` cure!):
+        // On freshly opened Pause Menu (`step === 0`, `highlightedSlot < 0`, no d-pad moved off Row 0 yet!):
+        // 1) If Pause OCR hasn't populated yet (`s1 === "menu"` right after `options`, e.g. `['⑥']`), wait up to `0.36s`
+        //    neutral for Pause OCR (`地圖` + `遊戲`/`商店`/`設定`/`協助`/`攝影工坊`) or cursor highlight to settle BEFORE
+        //    sending any d-pad step!
+        // 2) Once top-level Pause Menu OCR confirms `地圖` (including prefix noise `加地圖`/`M地圖`/`甜地圖`) +
+        //    `遊戲`/`商店`/`設定`/`協助`/`攝影工坊` (strictly excluding `儲存遊戲`/`載入遊戲`), lock Row 0 (`地圖`)
+        //    immediately & press `cross` instead of wrapping 15x with `dpad_up` or leaking into Stage 2 `dpad_down`!
         if (isPauseMap && allowOcrRow0FastLock !== false && step === 0 && scan.highlightedSlot < 0) {
-          const cmpP = getCompactOcrNow(ctx.obs);
-          const pauseTopOcrRow0 = Boolean(
-            cmpP &&
-            cmpP.indexOf("地圖") >= 0 &&
-            cmpP.indexOf("遊戲") >= 0 &&
-            cmpP.indexOf("儲存遊戲") < 0 &&
-            cmpP.indexOf("載入遊戲") < 0 &&
-            (cmpP.indexOf("商店") >= 0 || cmpP.indexOf("設定") >= 0 || cmpP.indexOf("協助") >= 0 || cmpP.indexOf("攝影工坊") >= 0)
-          );
-          if (pauseTopOcrRow0) {
+          const isPauseTopOcrRow0Now = function (obsP) {
+            const cmpP = getCompactOcrNow(obsP);
+            if (!cmpP) return false;
+            if (cmpP.indexOf("儲存遊戲") >= 0 || cmpP.indexOf("載入遊戲") >= 0) return false;
+            if (cmpP.indexOf("重新置") >= 0 || cmpP.indexOf("設定目的地") >= 0 || cmpP.indexOf("關閉選單") >= 0) return false;
+            return Boolean(
+              cmpP.indexOf("地圖") >= 0 && (
+                cmpP.indexOf("遊戲") >= 0 ||
+                cmpP.indexOf("商店") >= 0 ||
+                cmpP.indexOf("設定") >= 0 ||
+                cmpP.indexOf("協助") >= 0 ||
+                cmpP.indexOf("攝影工坊") >= 0
+              )
+            );
+          };
+          if (!isPauseTopOcrRow0Now(ctx.obs) && !scan.found && String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "") === "menu") {
+            let wOcrP = 0;
+            while (wOcrP < 0.36 && elapsed < maxTotalSec - 1.5) {
+              if (isPauseTopOcrRow0Now(ctx.obs)) break;
+              const hiCheck = detectCursorHighlight(ctx, "pause_tab");
+              if (hiCheck && hiCheck.valid) break;
+              yield* waitNeutral(0.08, "pause_ocr_settle");
+              wOcrP += 0.08;
+            }
+          }
+          const scanAfterOcr = scanMenuAtlasSlots(ctx, pauseEntry);
+          if (scanAfterOcr.isHighlighted || (scanAfterOcr.highlightedSlot === 0 && scanAfterOcr.activeScore >= 0.42)) {
+            trace.push("pause_map_row0_after_ocr_settle");
+            return { ok: true, scan: scanAfterOcr };
+          }
+          if (scanAfterOcr.highlightedSlot < 0 && isPauseTopOcrRow0Now(ctx.obs)) {
             trace.push("pause_map_ocr_row0_fast_lock");
-            return { ok: true, scan: scan };
+            return { ok: true, scan: scanAfterOcr };
           }
         }
         if (lockedY > 0 && scan.highlightedY > 0 && Math.abs(scan.highlightedY - lockedY) <= 0.030) {
@@ -1140,6 +1182,7 @@
         };
       }
       if (liveSeatedStillValid) pressedOptionsFromSeated = true;
+      openedPauseViaOptions = true;
       trace.push("open_options_from_gameplay");
       yield* tapBtn(["options"], "open_pause");
       let w = 0;
@@ -1230,12 +1273,25 @@
 
     // Target is on Full-Screen Map (`map_category` or `map_subitem`):
     // If currently on Pause Menu, order-independently seek `pause_map` (`地圖`) and press `cross`!
-    // Pit Stop 6 Fix: Closed-loop verify that Pause Menu ACTUALLY transitioned to Map (retry up to 3x);
-    // NEVER blindly run Stage 2 (`rail_nav`) / Stage 3 (`sub_nav`) while still on the Pause Menu!
+    // Pit Stop 6 Fix + FSM v230t (#2703 E321 c06 `options -> s1="menu", ocr=['⑥'] -> false map_expanded_list -> 14x dpad_down` cure!):
+    // In GTA VI, pressing `options` from gameplay ALWAYS opens the Pause Menu first (NEVER Full-Screen Map directly!).
+    // If we just opened Pause via `options` and neither `s1 === "map"` nor Map HUD OCR is present, FORCE Stage 1
+    // Pause->Map entry even if noisy background CV (`closeDrawerSc`) falsely classified `s1="menu"` as `map_expanded_list`!
     const s1BeforeMapEnter = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+    const cmpBeforeMapEnter = getCompactOcrNow(ctx.obs);
+    const hasMapHudBeforeEnter = Boolean(
+      cmpBeforeMapEnter && (
+        cmpBeforeMapEnter.indexOf("重新置") >= 0 ||
+        cmpBeforeMapEnter.indexOf("設定目的地") >= 0 ||
+        cmpBeforeMapEnter.indexOf("給點顏色噴漆店") >= 0 ||
+        cmpBeforeMapEnter.indexOf("新增標記") >= 0 ||
+        cmpBeforeMapEnter.indexOf("關閉選單") >= 0
+      )
+    );
     const onPauseOrUnsettledMenu =
       vis.screen === "pause_menu" ||
       vis.screen === "pause_game_submenu" ||
+      (openedPauseViaOptions && s1BeforeMapEnter !== "map" && !hasMapHudBeforeEnter) ||
       (s1BeforeMapEnter === "menu" && vis.screen !== "map_collapsed_rail" && vis.screen !== "map_expanded_list");
     if (onPauseOrUnsettledMenu) {
       const mapTab = byId["pause_map"];
@@ -1411,6 +1467,7 @@
       const minSeenSlotAct = {};
       const maxSeenSlotUns = {};
 
+      let pauseReentryInStage2 = 0;
       for (let rStep = 0; rStep < 14 && elapsed < maxTotalSec - 2.0; rStep++) {
         if (isSmartphoneOpenAtlas()) {
           yield* dismissSmartphoneAtlas();
@@ -1422,6 +1479,52 @@
           return {
             ok: false,
             reason: "aborted_outside_map_in_gameplay",
+            targetId: targetEntry.id,
+            titleZh: targetEntry.titleZh,
+            stepsUsed: stepsUsed,
+            trace: trace,
+            elapsed: elapsed,
+          };
+        }
+        // FSM v230t (#2703 E321 c06 Defense-in-Depth): NEVER press 14x `dpad_down` (`pos:menu_atlas_rail_nav`)
+        // while Pause Menu is actually on screen! Immediately re-enter Map via Row-0 `地圖` + `cross`, or exit cleanly!
+        if (visRail.screen === "pause_menu" || visRail.screen === "pause_game_submenu") {
+          yield* guardAgainstForbiddenSave();
+          if (pauseReentryInStage2 < 2) {
+            pauseReentryInStage2++;
+            trace.push("stage2_detected_pause_menu_reenter_map:" + pauseReentryInStage2);
+            const mapTabS2 = byId["pause_map"];
+            const pMapS2 = yield* seekPauseTab(mapTabS2, 5, pauseReentryInStage2 === 1);
+            if (pMapS2 && pMapS2.ok) {
+              yield* tapBtn(["cross"], "enter_map", { minTicks: 6, pressSec: 0.14 });
+              yield* waitNeutral(Math.min(mapOpenSettleSec, 0.90), "map_fade_settle", {
+                minWaitSec: 0.45,
+                stableSec: 0.18,
+                pollEverySec: 0.06,
+                isTransitioned: function () {
+                  const s1F2 = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+                  if (s1F2 === "loading" || s1F2 === "menu") return false;
+                  const vf2 = identifyScreenFast();
+                  return vf2.screen === "map_collapsed_rail" || vf2.screen === "map_expanded_list";
+                },
+              });
+              const visAfterRe2 = identifyScreenFast();
+              if (visAfterRe2.screen !== "pause_menu" && visAfterRe2.screen !== "pause_game_submenu") {
+                rStep = -1;
+                continue;
+              }
+            }
+          }
+          trace.push("abort_rail_nav_stuck_on_pause_menu");
+          for (let bp = 0; bp < 2 && elapsed < maxTotalSec; bp++) {
+            const curVp = identifyScreenFast();
+            if (curVp.screen === "gameplay" && String((ctx.obs && ctx.obs.s1) || "") !== "menu") break;
+            yield* tapBtn(["circle"], "abort_exit_pause");
+            yield* waitNeutral(0.55, "abort_exit_settle");
+          }
+          return {
+            ok: false,
+            reason: "aborted_stuck_on_pause_menu_in_stage2",
             targetId: targetEntry.id,
             titleZh: targetEntry.titleZh,
             stepsUsed: stepsUsed,

@@ -10287,6 +10287,223 @@ function runFixture61E320BananaBailoutAndGpsBlind() {
   ]);
 }
 
+// =========================================================================
+// Gate 62: FSM v230t (#2703) — Verbatim E321 c04 Overpass Sky-Zenith Lock
+//          & E321 c06 Pause Menu `dpad_left -> 14x dpad_down` Loop Cure
+// =========================================================================
+function runFixture62E321OverpassSkyZenithAndPauseLoop() {
+  const rows = loadFixtureRows("62_e321_c04_overpass_sky_zenith_and_c06_pause_down_loop.jsonl.gz");
+  const c04LevelRows = rows.filter((r) => r._segment === "c04_nadir_level_up");
+  const c04OverpassRows = rows.filter((r) => r._segment === "c04_overpass_cd4_zero");
+  const c04LockpickRows = rows.filter((r) => r._segment === "c04_lockpick_cd4_zero");
+  const d7bSkyRows = rows.filter((r) => r._segment === "d7b_sky_zenith");
+  const c06PauseRows = rows.filter((r) => r._segment === "c06_pause_down_loop");
+  const c06TuGameRows = rows.filter((r) => r._segment === "c06_pause_tugame_ocr");
+
+  const stats = {
+    rowsReplayed: rows.length,
+    c04LockWrongUpTicks: 0,
+    c04MazeWrongUpTicks: 0,
+    d7bSkyDownTicks: 0,
+    d7bWrongUpTicks: 0,
+    cooldownArmedSec: 0,
+    cooldownBlockedUpTicks: 0,
+    openFloorNegUpTicks: 0,
+    c06PauseOptTicks: 0,
+    c06PauseBackToRailTicks: 0,
+    c06PauseRailNavDownTicks: 0,
+    c06PauseDpadUpTicks: 0,
+    c06EnterMapCrossTicks: 0,
+    tugameScreenPauseOk: false,
+    stage2PauseDownTicks: 0,
+    stage2ReenterCrossTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 62A: Verbatim E321 c04 overpass & level-horizon rows through lock_and_approach_target + mouse_maze_escape!
+  {
+    const combinedC04 = c04LevelRows.concat(c04OverpassRows).concat(c04LockpickRows);
+    const sbL = createSandbox();
+    const gL = sbL.skills.get("lock_and_approach_target")(sbL.ctx, { timeoutSec: 30.0, enableDepthDipLock: false });
+    for (let i = 0; i < combinedC04.length; i++) {
+      const r = combinedC04[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.06,
+        s1: "on_foot",
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 1.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sbL.ctx.obs = obs;
+      const st = gL.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbL.sandbox, sbL.ctx, obs, st.value, stats);
+      const cd4 = Array.isArray(r.corridorDepth9) && r.corridorDepth9.length >= 9 ? Number(r.corridorDepth9[4]) : 1.0;
+      const pDeg = (r.bev25cm && Number.isFinite(Number(r.bev25cm.pitchDeg))) ? Number(r.bev25cm.pitchDeg) : NaN;
+      if ((cd4 < 0.15 || (Number.isFinite(pDeg) && pDeg >= -5.0)) && Number(act.ry || 0) < -0.10) {
+        stats.c04LockWrongUpTicks++;
+      }
+    }
+
+    const sbM = createSandbox();
+    const gM = sbM.skills.get("mouse_maze_escape")(sbM.ctx, { maxDurationSec: 20.0, exitDispM: 30.0 });
+    for (let i = 0; i < c04OverpassRows.length; i++) {
+      const r = c04OverpassRows[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.06,
+        s1: "on_foot",
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0.2),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sbM.ctx.obs = obs;
+      const st = gM.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbM.sandbox, sbM.ctx, obs, st.value, stats);
+      const cd4 = Array.isArray(r.corridorDepth9) && r.corridorDepth9.length >= 9 ? Number(r.corridorDepth9[4]) : 1.0;
+      const pDeg = (r.bev25cm && Number.isFinite(Number(r.bev25cm.pitchDeg))) ? Number(r.bev25cm.pitchDeg) : NaN;
+      if ((cd4 < 0.15 || (Number.isFinite(pDeg) && pDeg >= -5.0)) && Number(act.ry || 0) < -0.10) {
+        stats.c04MazeWrongUpTicks++;
+      }
+    }
+  }
+
+  // Part 62B: Verbatim E321 D7B sky-zenith rows -> pos:relevel_sky_camera_down + 3.0s pitch-UP cooldown + open-floor neg control!
+  {
+    const sbS = createSandbox();
+    const gS = sbS.skills.get("lock_and_approach_target")(sbS.ctx, { timeoutSec: 25.0, enableDepthDipLock: false });
+    for (let i = 0; i < 36; i++) {
+      const r = d7bSkyRows[i % d7bSkyRows.length];
+      const obs = Object.assign({}, r, {
+        dt: 0.08,
+        s1: "on_foot",
+        motion: 0.8,
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : { pitchDeg: 14.0 },
+      });
+      sbS.ctx.obs = obs;
+      const st = gS.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbS.sandbox, sbS.ctx, obs, st.value, stats);
+      if (act.tag === "pos:relevel_sky_camera_down" && Number(act.ry) >= 0.70) stats.d7bSkyDownTicks++;
+      if (Number(act.ry || 0) < -0.10) stats.d7bWrongUpTicks++;
+      const curCd = Number(sbS.sandbox.globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0;
+      if (curCd > stats.cooldownArmedSec) stats.cooldownArmedSec = Number(curCd.toFixed(2));
+    }
+    // Feed genuine floor-nadir immediately after sky-down -> MUST be blocked during 3.0s cooldown, then recover once expired!
+    const sbM2 = createSandbox();
+    sbM2.sandbox.globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = 3.0;
+    const gM2 = sbM2.skills.get("mouse_maze_escape")(sbM2.ctx, { maxDurationSec: 8.0, exitDispM: 30.0 });
+    for (let i = 0; i < 55; i++) {
+      const obs = {
+        dt: 0.10, s1: "on_foot", motion: 0.2,
+        corridorDepth9: [0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45],
+        bev: { pitchDeg: -45.0, bestFwdClearM: 2.0, fwdArcClearM: [2, 2, 2, 2, 2, 2, 2], frontStaticMax: 0.4 },
+      };
+      sbM2.ctx.obs = obs;
+      const st = gM2.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbM2.sandbox, sbM2.ctx, obs, st.value, stats);
+      if (act.tag === "pos:mouse_maze_pitch_level" && Number(act.ry) <= -0.50) {
+        if (i < 29) stats.cooldownBlockedUpTicks++;
+        else stats.openFloorNegUpTicks++;
+      }
+    }
+  }
+
+  // Part 62C: Verbatim E321 c06 Pause Menu `options -> s1="menu", ocr=['⑥'] -> ['甜 地圖','攝影工坊'] -> ['VI','M地圖','遊戲']`
+  //           under adversarial false `closeDrawerSc = 0.80`!
+  {
+    const sbP = createSandbox();
+    sbP.ctx.cv = { match: (_roi, sig) => (sig && String(sig.id || "").indexOf("prompt_close_menu_circle") === 0 ? 0.80 : 0.0) };
+    const gP = sbP.skills.get("navigate_menu_atlas")(sbP.ctx, {
+      target: "map_sub_paynspray", useWallClock: false, maxTotalSec: 12.0,
+    });
+    const rVeh = c06PauseRows.find((r) => r.s1State === "in_vehicle") || c06PauseRows[0];
+    const rMenuSeq = c06PauseRows.filter((r) => r.s1State === "menu");
+    let menuCursor = 0;
+    for (let k = 0; k < 110; k++) {
+      const inMenu = stats.c06PauseOptTicks >= 1 && stats.c06EnterMapCrossTicks === 0;
+      const inMap = stats.c06EnterMapCrossTicks >= 1;
+      const srcRow = inMenu ? rMenuSeq[Math.min(menuCursor++, rMenuSeq.length - 1)] : rVeh;
+      const obs = Object.assign({}, srcRow, {
+        dt: 0.05,
+        s1: inMap ? "map" : (inMenu ? "menu" : "in_vehicle"),
+        motion: 0.0,
+        minimapDiff: inMap ? 0.0 : Number(srcRow.minimapDiff || 0),
+        egoSpeed: 0.0,
+        v3LiveOCRSample: inMap ? ["重新置中", "設定目的地", "離開"] : (srcRow.v3LiveOCRSample || []),
+      });
+      sbP.ctx.obs = obs;
+      const st = gP.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbP.sandbox, sbP.ctx, obs, st.value, stats);
+      const btns = Array.isArray(act.buttons) ? act.buttons : [];
+      if (act.tag === "pos:menu_atlas_open_pause" && btns.includes("options")) stats.c06PauseOptTicks++;
+      if (!inMap && act.tag === "pos:menu_atlas_back_to_rail" && btns.includes("dpad_left")) stats.c06PauseBackToRailTicks++;
+      if (!inMap && act.tag === "pos:menu_atlas_rail_nav" && btns.includes("dpad_down")) stats.c06PauseRailNavDownTicks++;
+      if (!inMap && act.tag === "pos:menu_atlas_pause_nav" && btns.includes("dpad_up")) stats.c06PauseDpadUpTicks++;
+      if (act.tag === "pos:menu_atlas_enter_map" && btns.includes("cross")) stats.c06EnterMapCrossTicks++;
+      if (inMap && k >= 70) break;
+    }
+
+    // Also verify `圖遊戲` verbatim row + Stage-2 defense-in-depth Pause re-entry!
+    const sbT = createSandbox();
+    const rTu = c06TuGameRows[0] || { s1State: "menu", v3LiveOCRSample: ["VI", "加地圖", "圖遊戲", "◎商店", "③", "協助"] };
+    sbT.ctx.cv = { match: (_roi, sig) => (sig && String(sig.id || "").indexOf("prompt_close_menu_circle") === 0 ? 0.80 : 0.0) };
+    sbT.ctx.obs = Object.assign({}, rTu, { dt: 0.05, s1: "menu", motion: 0.0, minimapDiff: 0.0, egoSpeed: 0.0 });
+    const visTu = sbT.sandbox.identifyVisibleMenuState(sbT.ctx, { screenOnly: true });
+    stats.tugameScreenPauseOk = visTu && visTu.screen === "pause_menu";
+
+    const gT = sbT.skills.get("navigate_menu_atlas")(sbT.ctx, {
+      target: "map_sub_paynspray", useWallClock: false, maxTotalSec: 10.0,
+    });
+    for (let k = 0; k < 85; k++) {
+      const inMap = stats.stage2ReenterCrossTicks >= 1;
+      const obs = Object.assign({}, rTu, {
+        dt: 0.05,
+        s1: inMap ? "map" : "menu",
+        motion: 0.0, minimapDiff: 0.0, egoSpeed: 0.0,
+        v3LiveOCRSample: inMap ? ["重新置中", "設定目的地", "離開"] : (k <= 2 ? ["⑥"] : (rTu.v3LiveOCRSample || [])),
+      });
+      sbT.ctx.obs = obs;
+      const st = gT.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbT.sandbox, sbT.ctx, obs, st.value, stats);
+      const btns = Array.isArray(act.buttons) ? act.buttons : [];
+      if (!inMap && act.tag === "pos:menu_atlas_rail_nav" && btns.includes("dpad_down")) stats.stage2PauseDownTicks++;
+      if (act.tag === "pos:menu_atlas_enter_map" && btns.includes("cross")) stats.stage2ReenterCrossTicks++;
+      if (inMap && k >= 45) break;
+    }
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture62E321OverpassSkyZenithAndPauseLoop();
+  evaluateGate("62", "E321 c04 sky-zenith overpass + c06 pause loop v230t", m, [
+    ["rowsReplayed >= 350", m.rowsReplayed >= 350, `got ${m.rowsReplayed}`],
+    ["c04LockWrongUpTicks == 0", m.c04LockWrongUpTicks === 0, `got ${m.c04LockWrongUpTicks}`],
+    ["c04MazeWrongUpTicks == 0", m.c04MazeWrongUpTicks === 0, `got ${m.c04MazeWrongUpTicks}`],
+    ["d7bSkyDownTicks >= 8", m.d7bSkyDownTicks >= 8, `got ${m.d7bSkyDownTicks}`],
+    ["d7bWrongUpTicks == 0", m.d7bWrongUpTicks === 0, `got ${m.d7bWrongUpTicks}`],
+    ["cooldownArmedSec >= 2.8", m.cooldownArmedSec >= 2.8, `got ${m.cooldownArmedSec}`],
+    ["cooldownBlockedUpTicks == 0", m.cooldownBlockedUpTicks === 0, `got ${m.cooldownBlockedUpTicks}`],
+    ["openFloorNegUpTicks >= 3", m.openFloorNegUpTicks >= 3, `got ${m.openFloorNegUpTicks}`],
+    ["c06PauseOptTicks >= 1", m.c06PauseOptTicks >= 1, `got ${m.c06PauseOptTicks}`],
+    ["c06PauseBackToRailTicks == 0", m.c06PauseBackToRailTicks === 0, `got ${m.c06PauseBackToRailTicks}`],
+    ["c06PauseRailNavDownTicks == 0", m.c06PauseRailNavDownTicks === 0, `got ${m.c06PauseRailNavDownTicks}`],
+    ["c06PauseDpadUpTicks == 0", m.c06PauseDpadUpTicks === 0, `got ${m.c06PauseDpadUpTicks}`],
+    ["c06EnterMapCrossTicks >= 1", m.c06EnterMapCrossTicks >= 1, `got ${m.c06EnterMapCrossTicks}`],
+    ["tugameScreenPauseOk == true", m.tugameScreenPauseOk === true, `got ${m.tugameScreenPauseOk}`],
+    ["stage2PauseDownTicks == 0", m.stage2PauseDownTicks === 0, `got ${m.stage2PauseDownTicks}`],
+    ["stage2ReenterCrossTicks >= 1", m.stage2ReenterCrossTicks >= 1, `got ${m.stage2ReenterCrossTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -10414,6 +10631,8 @@ for (const r of results) {
     detail = `e319[${m.rowsReplayed}r] c06[hld=${m.c06FreezeWindowHoldTicks},drv=${m.c06FreezeWindowDriveTicks}/97,off6=${m.c06SteerOffBlockedArcTicks},sup=${m.c06SupervisorHoldTicks}/${m.c06SupervisorDriveTicks},r204=${m.c06Row204BandBR2},blk=${m.c06Blk225}/${m.c06Blk55},neg=${m.c06NegControlsBlockedOk}] r1438L5Safe=${m.c04Row1438L5SafeZeroR2} c04[i1=${m.c04Inc1HoldTicks}(${m.c04Inc1Reason}),i2=${m.c04Inc2HoldTicks}(${m.c04Inc2Reason}),mHld=${m.c04MissionHoldTicks},circ=${m.c04MissionCircleMashTicks},doorNeg=${m.doorLockpickNegOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "61") {
     detail = `e320[${m.rowsReplayed}r] c08[occ=${m.c08OccBailTriTicks}/${m.c08OccAnyTriTicks},conf=${m.c08ConfBailTriTicks},real=${m.c08RealCommercialBailOk},ocr=${m.c08ExplicitOcrBailOk}] c03P[opt=${m.c03AtlasOptsTicks},x=${m.c03AtlasCrossTicks},up=${m.c03AtlasDpadUpTicks},dis=${m.c03DismissCircleTicks}] c01[up=${m.c01AddMapDpadUpTicks},x=${m.c01AddMapCrossTicks}] ph[sk=${m.c03PhantomSkippedCount},opt=${m.c03PhantomOptsTicks},rat=${m.c03PhantomSliceGpsRatio},hiOk=${m.genuineHighGpsSkipsOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "62") {
+    detail = `e321[${m.rowsReplayed}r] c04[lkUp=${m.c04LockWrongUpTicks},mzUp=${m.c04MazeWrongUpTicks}] d7b[dn=${m.d7bSkyDownTicks},up=${m.d7bWrongUpTicks},cd=${m.cooldownArmedSec}s,blk=${m.cooldownBlockedUpTicks},negOk=${m.openFloorNegUpTicks}] c06P[opt=${m.c06PauseOptTicks},L=${m.c06PauseBackToRailTicks},D=${m.c06PauseRailNavDownTicks},U=${m.c06PauseDpadUpTicks},X=${m.c06EnterMapCrossTicks}] s2[tu=${m.tugameScreenPauseOk},D=${m.stage2PauseDownTicks},X=${m.stage2ReenterCrossTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
