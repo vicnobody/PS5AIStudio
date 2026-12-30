@@ -3801,13 +3801,19 @@
         if (maxD9Nadir >= 0.42 && maxHoodNadir >= 0.42) {
           nadirUpFailedSkyCount = 0;
         }
+        const dtLockCam = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+        const gpuHorizonOkLock = Boolean(dtLockCam && dtLockCam.physCameraHorizonOk === true);
         const bevPitchObjN = readObsBevLock(obs);
-        const bevPitchDegN = (bevPitchObjN && bevPitchObjN.pitchDeg !== undefined && bevPitchObjN.pitchDeg !== null && Number.isFinite(Number(bevPitchObjN.pitchDeg)))
-          ? Number(bevPitchObjN.pitchDeg)
-          : NaN;
+        const bevPitchDegN = (dtLockCam && Number.isFinite(Number(dtLockCam.physPitchDeg)))
+          ? Number(dtLockCam.physPitchDeg)
+          : ((bevPitchObjN && bevPitchObjN.pitchDeg !== undefined && bevPitchObjN.pitchDeg !== null && Number.isFinite(Number(bevPitchObjN.pitchDeg)))
+              ? Number(bevPitchObjN.pitchDeg)
+              : NaN);
         const skyPitchUpNow = Boolean(
-          (Number.isFinite(bevPitchDegN) && bevPitchDegN >= 5.0 && (maxD9Nadir < 0.42 || bevPitchDegN >= 10.0)) ||
-          (nadirUpFailedSkyCount >= 1 && corridor.rawD4 <= 0.15 && maxHoodNadir <= 0.15)
+          !gpuHorizonOkLock && (
+            (Number.isFinite(bevPitchDegN) && bevPitchDegN >= 5.0 && (maxD9Nadir < 0.42 || bevPitchDegN >= 10.0)) ||
+            (nadirUpFailedSkyCount >= 1 && corridor.rawD4 <= 0.15 && maxHoodNadir <= 0.15)
+          )
         );
         if (skyPitchUpNow) {
           nadirFloorStareSec = 0.0;
@@ -3850,7 +3856,7 @@
           const skyDownNoUpActive = (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0;
           const closeWallOrSkyCd4Nadir = Number.isFinite(corridor.rawD4) && corridor.rawD4 < 0.15;
           const pitchAlreadyLevelOrUpNadir = Number.isFinite(bevPitchDegN) && bevPitchDegN >= -5.0;
-          const suppressNadirPitchUp = skyDownNoUpActive || closeWallOrSkyCd4Nadir || pitchAlreadyLevelOrUpNadir;
+          const suppressNadirPitchUp = gpuHorizonOkLock || skyDownNoUpActive || closeWallOrSkyCd4Nadir || pitchAlreadyLevelOrUpNadir;
           const motNadir = (obs.motion !== undefined && obs.motion !== null && Number.isFinite(Number(obs.motion)))
             ? Number(obs.motion) : 1.0;
           const nosePinnedSolidWall = Boolean(corridor.hood[1] < 0.25 && motNadir < 0.35);

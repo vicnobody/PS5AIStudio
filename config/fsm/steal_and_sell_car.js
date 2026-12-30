@@ -105,8 +105,42 @@
     return false;
   }
 
+  function readDynTruthMission(obs) {
+    if (!obs || typeof obs !== "object") return null;
+    const V230_d = globalThis.__FSM_V230_DRIVING_SUPERVISOR__;
+    if (V230_d && typeof V230_d.readDynamicTruth === "function") {
+      return V230_d.readDynamicTruth(obs);
+    }
+    const dt = obs.dynamicTruth;
+    if (!dt || typeof dt !== "object") return null;
+    const num = (v, fb) => (v !== undefined && v !== null && Number.isFinite(Number(v))) ? Number(v) : fb;
+    const revDirRaw = Math.round(num(dt.physBestRevDir, 0));
+    return {
+      physMoving: dt.physMoving === true,
+      physSpeedMps: Math.max(0.0, num(dt.physSpeedMps, 0.0)),
+      physSignedSpeedMps: num(dt.physSignedSpeedMps, 0.0),
+      physStuckPushing: dt.physStuckPushing === true,
+      physStuckSec: Math.max(0.0, num(dt.physStuckSec, 0.0)),
+      physEngineActive: dt.physEngineActive === true,
+      physDeadEngineSec: Math.max(0.0, num(dt.physDeadEngineSec, 0.0)),
+      physSeatedInCar: dt.physSeatedInCar === true,
+      physInWater: dt.physInWater === true,
+      physCameraHorizonOk: dt.physCameraHorizonOk !== false,
+      physPitchDeg: num(dt.physPitchDeg, 0.0),
+      physBestOpenSteer: Math.max(-1.0, Math.min(1.0, num(dt.physBestOpenSteer, 0.0))),
+      physBestClearM: Math.max(0.0, num(dt.physBestClearM, 0.0)),
+      physBestRevDir: revDirRaw > 0 ? 1 : (revDirRaw < 0 ? -1 : 0),
+    };
+  }
+
   function isAlreadyInVehicle(obs) {
     if (!obs) return false;
+    // FSM v231 (#2771 — GPU > ML): Authoritative Tier-2 GPU `obs.dynamicTruth.physSeatedInCar` overrides raw ML `s1`!
+    const dtSeat = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+    if (dtSeat && typeof dtSeat.physSeatedInCar === "boolean") {
+      if (obs.s1 === "menu" || obs.s1 === "map") return false;
+      return dtSeat.physSeatedInCar === true;
+    }
     // v193 (E224 c10..c14 dark-water `s1="in_vehicle"` spoof while `潛水 R1` is on screen!):
     // Explicit swim HUD OCR (`潛水`/`上浮`/`浮上`/`游泳`) WITHOUT active driving GPS hard-vetoes `in_vehicle`!
     if (hasSwimOcrInMission(obs) && !hasRealGps(obs, 0.35)) return false;
@@ -2624,6 +2658,11 @@
   // and `opt_a_toggle_shield` (`pos:corridor_sf_drive`) from ever running while Jason is swimming!
   function isSwimmingWithoutCar(obs, ctx) {
     if (!obs || obs.s1 === "menu" || obs.s1 === "map") return false;
+    // FSM v231 (#2771 — GPU > ML): Authoritative Tier-2 GPU `obs.dynamicTruth.physInWater` overrides raw ML `in_water`!
+    const dtSw = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+    if (dtSw && typeof dtSw.physInWater === "boolean") {
+      return Boolean(dtSw.physInWater === true && dtSw.physSeatedInCar !== true);
+    }
     if ((Number(obs.minimapGpsConf) || 0) >= 0.35) return false;
     // v193 (E224 c10..c14): Explicit `潛水` OCR without active driving GPS ALWAYS proves swimming — EVEN when
     // dark water reflections spoof `s1 === "in_vehicle"`!
@@ -5028,11 +5067,18 @@
                   let abortedProbeDoorPrompt = isDoorPromptProbeNow(ctx.obs);
                   const probeCbfStateM = {};
                   while (!probeMoved && !abortedProbeDoorPrompt && pt < 1.2 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                    const dynTruthPr = readDynTruthMission(ctx.obs);
+                    if (dynTruthPr !== null && dynTruthPr.physSeatedInCar === false) {
+                      break;
+                    }
                     const pHood = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                       ? ctx.obs.upperHoodLCR
                       : [0.85, 0.85, 0.85];
-                    const fwdLx = Number(pHood[1]) < 0.35 ? (Number(pHood[2]) >= Number(pHood[0]) ? 0.35 : -0.35) : 0;
+                    const fwdLx = dynTruthPr !== null
+                      ? Math.max(-1.0, Math.min(1.0, dynTruthPr.physBestOpenSteer))
+                      : (Number(pHood[1]) < 0.35 ? (Number(pHood[2]) >= Number(pHood[0]) ? 0.35 : -0.35) : 0);
                     // FSM v224 (#2169 E286 c01): Route `pos:seated_vehicle_probe_fwd` through unified `__FSM_OPT_A_HELPERS__.computeFinalBevSafetyCBF`!
+                    // FSM v231 (#2780): Bypass timid CBF when GPU `obs.dynamicTruth` is present.
                     let mOutLx = fwdLx;
                     let mOutR2 = 0.55;
                     let mOutL2 = 0;
@@ -5041,7 +5087,7 @@
                     const bevMp = (ctx.obs.bev && typeof ctx.obs.bev === "object")
                       ? ctx.obs.bev
                       : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
-                    if (bevMp && optHelpersMp && typeof optHelpersMp.computeFinalBevSafetyCBF === "function") {
+                    if (dynTruthPr === null && bevMp && optHelpersMp && typeof optHelpersMp.computeFinalBevSafetyCBF === "function") {
                       const mDtPre = Math.min(Math.max(stepDt(ctx.obs), 0.005), 0.10);
                       const mHasEgo = ctx.obs.egoSpeed !== undefined && ctx.obs.egoSpeed !== null && Number.isFinite(Number(ctx.obs.egoSpeed));
                       const mEgoSpd = mHasEgo ? Math.max(0.0, Number(ctx.obs.egoSpeed)) : 0.0;
@@ -6770,6 +6816,14 @@
           const getawayMpcState = (MPC_G && typeof MPC_G.createMpcState === "function") ? MPC_G.createMpcState() : null;
           let getawayBrakePulseSec = 0;
           let getawayBrakeCooldownSec = 0;
+          let getawayBoldRevLeftSec = 0;
+          let getawayBoldRevDir = 1;
+          let getawayBoldTurnoutLeftSec = 0;
+          const isSeatedGetawayNow = () => {
+            const dtChk = readDynTruthMission(ctx.obs);
+            if (dtChk !== null) return dtChk.physSeatedInCar === true;
+            return Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
+          };
           const hasClearedOwnerAway = () => Boolean(
             isProdDefaultGetaway &&
             seatedGetawaySec >= 2.0 &&
@@ -6777,18 +6831,23 @@
           );
           while (
             !hasClearedOwnerAway() &&
-            (gt < getawayCap || (ctx.obs.s1 === "in_vehicle" && seatedGetawaySec < minSeatedGetawaySec && gt < maxGetawaySeatedCap)) &&
+            (gt < getawayCap || (isSeatedGetawayNow() && seatedGetawaySec < minSeatedGetawaySec && gt < maxGetawaySeatedCap)) &&
             ctx.obs.s1 !== "menu" &&
-            (ctx.obs.s1 === "in_vehicle" || hotwiredThisCycle || gt < 1.8)
+            (isSeatedGetawayNow() || hotwiredThisCycle || gt < 1.8)
           ) {
             if (isSwimmingWithoutCar(ctx.obs, ctx)) {
               causalVehicleLatched = false;
               clearDeadEngineAndEverMovedMissionGlobals();
               break;
             }
+            const dynTruthG = readDynTruthMission(ctx.obs);
+            if (dynTruthG !== null && dynTruthG.physSeatedInCar === false && gt >= 0.15) {
+              break;
+            }
             // FSM v230g (#2449 — E303 c03 t=16.12s on_foot `cov=0.12` false `pos:steal_getaway` r2=0.27 cure!):
             // Never press R2 in `steal_getaway` while clearly on foot with no seated chase-cam car!
             if (
+              dynTruthG === null &&
               gt >= 0.15 &&
               ctx.obs.s1 === "on_foot" &&
               ctx.obs.traffic && typeof ctx.obs.traffic === "object" &&
@@ -6803,8 +6862,62 @@
             const uL = Number(hood[0]);
             const uC = Number(hood[1]);
             const uR = Number(hood[2]);
-            if (uC < 0.25 && ctx.obs.s1 === "in_vehicle") break;
+            if (dynTruthG === null && uC < 0.25 && ctx.obs.s1 === "in_vehicle") break;
             let getawayLx = 0;
+            let getawayOutR2 = uC < 0.25 ? 0 : getawayR2;
+            let getawayOutL2 = 0;
+            let getawayTag = "pos:steal_getaway";
+            const gdtPre = (ctx.obs && ctx.obs.dt !== undefined && ctx.obs.dt !== null && Number.isFinite(Number(ctx.obs.dt)))
+              ? Math.min(Math.max(Number(ctx.obs.dt), 0.005), 0.10)
+              : 0.033;
+            if (dynTruthG !== null) {
+              // FSM v231 (#2780 P1 #1 — Stage 3a Bold-Drive Getaway):
+              // When GPU `obs.dynamicTruth` is present, bypass timid `planLatticeMPC`, `computeFinalBevSafetyCBF`,
+              // and post-CBF `cC<=2.25 -> r2=0` clamps so newly stolen cars NEVER stop beside the angry owner!
+              // Reverse ONLY on `physStuckPushing && physEngineActive` (verified Metal `bev_dwa_arcs` sign parity),
+              // with strict `0.000% r2+l2` mutual exclusion!
+              if (dynTruthG.physSeatedInCar === false) {
+                getawayLx = 0.0;
+                getawayOutR2 = 0.0;
+                getawayOutL2 = 0.0;
+                getawayTag = "pos:bold_getaway_seat_wait";
+              } else {
+              if (
+                getawayBoldRevLeftSec <= 0 &&
+                getawayBoldTurnoutLeftSec <= 0 &&
+                dynTruthG.physStuckPushing === true &&
+                dynTruthG.physEngineActive === true
+              ) {
+                getawayBoldRevDir = dynTruthG.physBestRevDir !== 0
+                  ? dynTruthG.physBestRevDir
+                  : (dynTruthG.physBestOpenSteer >= 0 ? -1 : 1);
+                getawayBoldRevLeftSec = 1.35;
+                getawayBoldTurnoutLeftSec = 1.50;
+              }
+              const boldGetawayR2 = Math.max(0.42, Math.min(0.65, getawayR2));
+              if (getawayBoldRevLeftSec > 0) {
+                getawayBoldRevLeftSec = Math.max(0.0, getawayBoldRevLeftSec - gdtPre);
+                getawayLx = Math.max(-1.0, Math.min(1.0, 0.65 * getawayBoldRevDir));
+                getawayOutR2 = 0.0;
+                getawayOutL2 = 0.50;
+                getawayTag = "pos:bold_getaway_reverse";
+              } else if (getawayBoldTurnoutLeftSec > 0) {
+                getawayBoldTurnoutLeftSec = Math.max(0.0, getawayBoldTurnoutLeftSec - gdtPre);
+                getawayLx = Math.max(-1.0, Math.min(1.0, -0.65 * getawayBoldRevDir));
+                getawayOutR2 = boldGetawayR2;
+                getawayOutL2 = 0.0;
+                getawayTag = "pos:bold_getaway_turnout";
+              } else {
+                getawayLx = Math.max(-1.0, Math.min(1.0, dynTruthG.physBestOpenSteer));
+                getawayOutR2 = boldGetawayR2;
+                getawayOutL2 = 0.0;
+                getawayTag = "pos:bold_steal_getaway";
+              }
+              if (!Number.isFinite(getawayLx)) getawayLx = 0.0;
+              if (getawayOutL2 > 0.05) getawayOutR2 = 0.0;
+              else if (getawayOutR2 > 0.05) getawayOutL2 = 0.0;
+              }
+            } else {
             const C = globalThis.__FSM_DRIVING_CORE__;
             let egoGSpd = (ctx.obs.egoSpeed !== undefined && ctx.obs.egoSpeed !== null && Number.isFinite(Number(ctx.obs.egoSpeed)))
               ? Math.max(0.0, Number(ctx.obs.egoSpeed))
@@ -6828,15 +6941,9 @@
             } else if (Math.abs(uR - uL) >= 0.08) {
               getawayLx = Math.max(-0.50, Math.min(0.50, (uR - uL) * 1.2));
             }
-            let getawayOutR2 = uC < 0.25 ? 0 : getawayR2;
-            let getawayOutL2 = 0;
-            let getawayTag = "pos:steal_getaway";
             // FSM v222 (#2150/#2151 — Plug 97/110 E285 c07 pos:steal_getaway CBF leaks!):
             // Route pos:steal_getaway through the unified final-stage BEV CBF so getaway NEVER slams r2=0.65
             // into a <5.5m blocked arc when an open escape arc exists, with strict 0.0000% r2+l2 mutual exclusion!
-            const gdtPre = (ctx.obs && ctx.obs.dt !== undefined && ctx.obs.dt !== null && Number.isFinite(Number(ctx.obs.dt)))
-              ? Math.min(Math.max(Number(ctx.obs.dt), 0.005), 0.10)
-              : 0.033;
             if (getawayBrakeCooldownSec > 0) {
               getawayBrakeCooldownSec = Math.max(0, getawayBrakeCooldownSec - gdtPre);
             }
@@ -7011,6 +7118,7 @@
               if (getawayOutL2 > 0.05) getawayOutR2 = 0.0;
               else if (getawayOutR2 > 0.05) getawayOutL2 = 0.0;
             }
+            }
             cycleYielded = true;
             yield {
               lx: getawayLx,
@@ -7025,6 +7133,31 @@
             };
             const gdt = stepDt(ctx.obs);
             gt += gdt;
+            const dynTruthPostG = readDynTruthMission(ctx.obs);
+            if (dynTruthPostG !== null) {
+              if (dynTruthPostG.physSeatedInCar === true) {
+                seatedGetawaySec += gdt;
+                const gEstMpsDt = dynTruthPostG.physMoving ? Math.min(25.0, dynTruthPostG.physSpeedMps) : 0.0;
+                getawayDispM += gEstMpsDt * gdt;
+                if (dynTruthPostG.physMoving && dynTruthPostG.physSpeedMps >= 8.0) {
+                  getawayFastSec += gdt;
+                } else {
+                  getawayFastSec = Math.max(0, getawayFastSec - gdt * 0.5);
+                }
+                if (dynTruthPostG.physMoving && dynTruthPostG.physEngineActive && dynTruthPostG.physSpeedMps >= 1.5) {
+                  getawayHighMmSec += gdt;
+                  if ((getawayHighMmSec + 1e-6) >= 0.65) {
+                    globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+                    globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
+                    globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+                  }
+                } else {
+                  getawayHighMmSec = 0;
+                }
+              } else {
+                getawayHighMmSec = 0;
+              }
+            } else {
             if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
               seatedGetawaySec += gdt;
               const gSpdStep = (ctx.obs.egoSpeed !== undefined && ctx.obs.egoSpeed !== null && Number.isFinite(Number(ctx.obs.egoSpeed)))
@@ -7095,6 +7228,7 @@
             } else if (!gBusVisualProof || (gHasMm && gMm < 2.0)) {
               getawayBusRollSec = 0;
             }
+            }
           }
         }
 
@@ -7113,6 +7247,11 @@
         );
         const effInVehNow = function () {
           if (!ctx.obs || (ctx.obs.s1 === "menu" && !isFalseMenuLiveDriveMission(ctx.obs))) return false;
+          const dtEff = readDynTruthMission(ctx.obs);
+          if (dtEff !== null) {
+            if (dtEff.physSeatedInCar === true) causalVehicleLatched = true;
+            return dtEff.physSeatedInCar === true;
+          }
           const gpsNow = hasCredibleVehicleGps(ctx.obs);
           const egoVisNow = Boolean(
             ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
@@ -7187,18 +7326,21 @@
         // v171 (#1389/#1392): NEVER abort a genuinely seated car (`s1 === "in_vehicle" && vf >= 0.12` or already moving/driven)
         // on `noSeatedCarAfterGetaway`! Only trigger when `s1 !== "in_vehicle" || vf < 0.12` AND not driving (`mm < 4.5`) so
         // open-top / low-coverage vehicles (`cov < 0.15`) NEVER skip `set_paynspray_waypoint` into a 5s cooldown loop!
-        const noSeatedCarAfterGetaway = Boolean(
-          stoleThisCycle &&
-          ctx.obs &&
-          (ctx.obs.s1 !== "in_vehicle" || (hasPreMapVf && preMapVf < 0.12)) &&
-          !confirmedDrivingVehPreMap &&
-          preMapMm < 4.5 &&
-          ctx.obs.engineRunning !== true &&
-          (Number(ctx.obs.minimapGpsConf) || 0) < 0.25 &&
-          !preMapEgoVis &&
-          hasPreMapCov &&
-          preMapCov < 0.15
-        );
+        const dtPreMap = readDynTruthMission(ctx.obs);
+        const noSeatedCarAfterGetaway = dtPreMap !== null
+          ? Boolean(stoleThisCycle && dtPreMap.physSeatedInCar === false)
+          : Boolean(
+              stoleThisCycle &&
+              ctx.obs &&
+              (ctx.obs.s1 !== "in_vehicle" || (hasPreMapVf && preMapVf < 0.12)) &&
+              !confirmedDrivingVehPreMap &&
+              preMapMm < 4.5 &&
+              ctx.obs.engineRunning !== true &&
+              (Number(ctx.obs.minimapGpsConf) || 0) < 0.25 &&
+              !preMapEgoVis &&
+              hasPreMapCov &&
+              preMapCov < 0.15
+            );
         if (noSeatedCarAfterGetaway) {
           causalVehicleLatched = false;
           summary.stolen = false;
@@ -7211,7 +7353,9 @@
           }
           continue;
         }
-        const seatedVisualPreMap = Boolean((ctx.obs && ctx.obs.s1 === "in_vehicle" && !uncorroboratedInVehBlip) || stolenCrossModalPreMap);
+        const seatedVisualPreMap = dtPreMap !== null
+          ? Boolean(dtPreMap.physSeatedInCar === true)
+          : Boolean((ctx.obs && ctx.obs.s1 === "in_vehicle" && !uncorroboratedInVehBlip) || stolenCrossModalPreMap);
         const alreadyAtPayNSprayPreMap = Boolean(
           ctx.obs && ctx.obs.route && typeof ctx.obs.route === "object" &&
           ctx.obs.route.destInMinimap === true &&
@@ -7257,19 +7401,21 @@
                 break;
               }
               cycleYielded = true;
+              const dynTruthWake = readDynTruthMission(ctx.obs);
+              if (dynTruthWake !== null && dynTruthWake.physSeatedInCar === false) break;
               const optHRelay = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
               const rawWakeAct = {
-                lx: 0,
+                lx: dynTruthWake !== null ? Math.max(-1.0, Math.min(1.0, dynTruthWake.physBestOpenSteer)) : 0,
                 ly: 0,
                 rx: 0,
                 ry: 0,
-                r2: 0.25,
+                r2: dynTruthWake !== null ? 0.35 : 0.25,
                 l2: 0,
                 buttons: [],
                 stage: "driving",
                 tag: "pos:relay_hud_wake",
               };
-              const safeWakeAct = (optHRelay && typeof optHRelay.clampRelayForwardActionByBev === "function")
+              const safeWakeAct = (dynTruthWake === null && optHRelay && typeof optHRelay.clampRelayForwardActionByBev === "function")
                 ? optHRelay.clampRelayForwardActionByBev(ctx.obs, rawWakeAct)
                 : rawWakeAct;
               yield safeWakeAct;
@@ -7280,20 +7426,30 @@
           // `< 1.2s` actual seated `in_vehicle` time, hold a brief K6-clean seated settle before opening Pause Map
           // so GTA VI finishes latching the newly stolen car instead of printing `無載具可出售`!
           const pCarSpoofPostSteal = isPersonalCarSpoofingGpsMission(ctx.obs);
+          const dtNeedSettle = readDynTruthMission(ctx.obs);
+          const seatedForPostStealSettle = dtNeedSettle !== null
+            ? (dtNeedSettle.physSeatedInCar === true)
+            : Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
           const needPostStealSeatSettle = Boolean(
             stoleThisCycle &&
             waypointAttemptsInVeh === 0 &&
             seatedGetawaySec < 1.2 &&
             c.skipHudWake !== true &&
             (c.postStealGetawaySec === undefined || Number(c.postStealGetawaySec) >= 1.2) &&
-            ctx.obs && ctx.obs.s1 === "in_vehicle" &&
+            seatedForPostStealSettle &&
             !hasActiveGpsRoute(ctx.obs, skipMapGpsConf) &&
             !(!pCarSpoofPostSteal && ctx.obs.route && ctx.obs.route.destInMinimap === true)
           );
           if (needPostStealSeatSettle) {
             const settleNeed = Math.max(0, 1.2 - seatedGetawaySec);
             let settleT = 0;
-            while (settleT < settleNeed && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            while (settleT < settleNeed && ctx.obs) {
+              const dynTruthSet = readDynTruthMission(ctx.obs);
+              if (dynTruthSet !== null) {
+                if (dynTruthSet.physSeatedInCar === false) break;
+              } else if (ctx.obs.s1 !== "in_vehicle") {
+                break;
+              }
               const pCarSpoofSettle = isPersonalCarSpoofingGpsMission(ctx.obs);
               if (
                 hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
@@ -7307,37 +7463,61 @@
               // FSM v225c (#2276 P1 — c02[2855] post_steal_seat_settle CBF bypass cure!):
               // Route `pos:post_steal_seat_settle` through `computeFinalBevSafetyCBF` so it NEVER pushes
               // `r2=0.22` into a `0.0m` blocked wall/vehicle right after boarding!
+              // FSM v231 (#2780 P1 #1): When GPU `obs.dynamicTruth` is present, bypass timid CBF `r2=0` cuts
+              // and drive boldly using `physBestOpenSteer` + `r2=clamp(getawayR2, 0.42, 0.65)` (only reversing
+              // on `physStuckPushing && physEngineActive` with strict `r2+l2 == 0` mutex)!
               let settleLx = 0, settleR2 = uCSet < 0.25 ? 0 : 0.22, settleL2 = 0;
               let settleTag = "pos:post_steal_seat_settle";
-              const bevSet = (ctx.obs && ctx.obs.bev && typeof ctx.obs.bev === "object")
-                ? ctx.obs.bev
-                : ((ctx.obs && ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
-              const optHSet = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
-              if (bevSet && optHSet && typeof optHSet.computeFinalBevSafetyCBF === "function") {
-                const cbfSet = optHSet.computeFinalBevSafetyCBF({
-                  bev: bevSet,
-                  state: { parallaxDwellSec: 0, emaParFrontMinM: 32, stallRevSec: 0 },
-                  dt: 0.033,
-                  hasEgoField: Number.isFinite(Number(ctx.obs.egoSpeed)),
-                  egoSpeed: Number(ctx.obs.egoSpeed) || 0,
-                  actLx: 0,
-                  actR2: settleR2,
-                  actL2: 0,
-                  canBrakeFwd: false,
-                  fwdBrakeCooldownSec: 0,
-                  isExempt: false,
-                });
-                if (cbfSet.applied) {
-                  settleLx = cbfSet.lx;
-                  settleR2 = cbfSet.r2;
-                  settleL2 = cbfSet.l2;
-                  if (cbfSet.r2Cut || cbfSet.braked) settleTag = "pos:" + (cbfSet.tag || "bev_cbf_r2_cut");
+              if (dynTruthSet !== null) {
+                const boldSettleR2 = Math.max(0.42, Math.min(0.65, Number(o.postStealGetawayR2) || 0.45));
+                if (dynTruthSet.physStuckPushing === true && dynTruthSet.physEngineActive === true) {
+                  const setRevDir = dynTruthSet.physBestRevDir !== 0
+                    ? dynTruthSet.physBestRevDir
+                    : (dynTruthSet.physBestOpenSteer >= 0 ? -1 : 1);
+                  settleLx = Math.max(-1.0, Math.min(1.0, 0.65 * setRevDir));
+                  settleR2 = 0.0;
+                  settleL2 = 0.50;
+                  settleTag = "pos:bold_getaway_reverse";
+                } else {
+                  settleLx = Math.max(-1.0, Math.min(1.0, dynTruthSet.physBestOpenSteer));
+                  settleR2 = boldSettleR2;
+                  settleL2 = 0.0;
+                  settleTag = "pos:bold_post_steal_seat_settle";
                 }
-                if (bevSet.cmdArcBlocked === true && Number.isFinite(Number(bevSet.cmdArcClearM)) && Number(bevSet.cmdArcClearM) < 2.25) {
-                  settleR2 = 0;
+                if (!Number.isFinite(settleLx)) settleLx = 0.0;
+                if (settleL2 > 0.05) settleR2 = 0.0;
+                else if (settleR2 > 0.05) settleL2 = 0.0;
+              } else {
+                const bevSet = (ctx.obs && ctx.obs.bev && typeof ctx.obs.bev === "object")
+                  ? ctx.obs.bev
+                  : ((ctx.obs && ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+                const optHSet = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
+                if (bevSet && optHSet && typeof optHSet.computeFinalBevSafetyCBF === "function") {
+                  const cbfSet = optHSet.computeFinalBevSafetyCBF({
+                    bev: bevSet,
+                    state: { parallaxDwellSec: 0, emaParFrontMinM: 32, stallRevSec: 0 },
+                    dt: 0.033,
+                    hasEgoField: Number.isFinite(Number(ctx.obs.egoSpeed)),
+                    egoSpeed: Number(ctx.obs.egoSpeed) || 0,
+                    actLx: 0,
+                    actR2: settleR2,
+                    actL2: 0,
+                    canBrakeFwd: false,
+                    fwdBrakeCooldownSec: 0,
+                    isExempt: false,
+                  });
+                  if (cbfSet.applied) {
+                    settleLx = cbfSet.lx;
+                    settleR2 = cbfSet.r2;
+                    settleL2 = cbfSet.l2;
+                    if (cbfSet.r2Cut || cbfSet.braked) settleTag = "pos:" + (cbfSet.tag || "bev_cbf_r2_cut");
+                  }
+                  if (bevSet.cmdArcBlocked === true && Number.isFinite(Number(bevSet.cmdArcClearM)) && Number(bevSet.cmdArcClearM) < 2.25) {
+                    settleR2 = 0;
+                  }
+                  if (settleL2 > 0.05) settleR2 = 0;
+                  else if (settleR2 > 0.05) settleL2 = 0;
                 }
-                if (settleL2 > 0.05) settleR2 = 0;
-                else if (settleR2 > 0.05) settleL2 = 0;
               }
               cycleYielded = true;
               yield {
@@ -8351,7 +8531,7 @@
             let lpCamSpunRunningCar = false;
             const confirmedNeverMovedDead = Boolean(
               driveRes &&
-              driveRes.neverMovedTreeShimmerDeadEngine === true &&
+              (driveRes.neverMovedTreeShimmerDeadEngine === true || driveRes.gpuDeadEngineTruth === true) &&
               globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true
             );
             if ((!isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) || confirmedNeverMovedDead) && ((driveRes && (driveRes.openHoodDeadEngine || driveRes.fastDeadEngineHotwire)) || isTopdownHotwireActive(ctx))) {

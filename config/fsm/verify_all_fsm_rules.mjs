@@ -38835,6 +38835,200 @@ test("FSM v230y (#2756 E326 c02 Dead-Engine Rev-Starve / R3 Rear-Peek mm Spike /
   }
 });
 
+test("FSM v231 (#2771 ML -> GPU V3DynamicTruth -> CPU Bold-Drive): (1) side-scrape/tight-bay/traffic emit r2>=0.32 (0 timid freezes) & open straight emits 0.55..0.68, (2) physStuckPushing triggers 1.35s crisp reverse (l2=0.50, r2=0) -> 1.50s turnout (r2=0.38), (3) physDeadEngineSec>=4.5 triggers k3_needs_hotwire even with raw ML engineRunning:true, (4) GPU physSeatedInCar / physInWater / physCameraHorizonOk override ML hallucinations with 0% r2+l2 & 0 K6 masks!", () => {
+  const mkDt = (over) => Object.assign({
+    physMoving: true, physSpeedMps: 6.5, physSignedSpeedMps: 6.5,
+    physStuckPushing: false, physStuckSec: 0.0,
+    physEngineActive: true, physDeadEngineSec: 0.0,
+    physSeatedInCar: true, physInWater: false,
+    physCameraHorizonOk: true, physPitchDeg: 0.0,
+    physBestOpenSteer: 0.0, physBestClearM: 8.0, physBestRevDir: 1,
+  }, over || {});
+
+  // (1) Bold-Drive cruise bands: wide open straight (0.55..0.68), normal cruise (0.36..0.52), tight scrape/cmdArcBlocked (0.32..0.38), ZERO r2=0 holds!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    const rStraight = h.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90, minimapNavSteer: 0.0,
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8k", cmdArcBlocked: true, cmdArcClearM: 1.5, l5ContactLocked: true },
+      dynamicTruth: mkDt({ physBestClearM: 10.0, physBestOpenSteer: 0.0 }),
+    }));
+    assert.equal(rStraight.flags.lastMaskedInputs.length, 0);
+    assert.equal(rStraight.action.tag, "pos:bold_drive_cruise");
+    assert.ok(rStraight.action.r2 >= 0.55 && rStraight.action.r2 <= 0.68, `open straight must emit 0.55..0.68, got ${rStraight.action.r2}`);
+    assert.equal(rStraight.action.l2, 0);
+
+    const rTight = h.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90, minimapNavSteer: 0.40,
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8k", cmdArcBlocked: true, cmdArcClearM: 1.0, l5ContactLocked: true, dynCells: 240 },
+      dynamicTruth: mkDt({ physBestClearM: 2.0, physBestOpenSteer: 0.25 }),
+    }));
+    assert.equal(rTight.flags.lastMaskedInputs.length, 0);
+    assert.ok(rTight.action.r2 >= 0.32 && rTight.action.r2 <= 0.38, `tight scrapeable gap must emit 0.32..0.38 (NEVER 0!), got ${rTight.action.r2}`);
+    assert.equal(rTight.action.l2, 0);
+  }
+
+  // (2) Instant crisp unstuck: physStuckPushing -> 1.35s reverse (l2=0.50, r2=0, lx=-0.65) -> 1.50s turnout (r2=0.38, l2=0, lx=+0.65)!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let revTicks = 0, toTicks = 0;
+    for (let i = 0; i < 65; i++) {
+      const stuck = i >= 2 && i < 30;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90,
+        dynamicTruth: mkDt({ physMoving: !stuck && i >= 30, physSpeedMps: stuck ? 0 : 4.5, physStuckPushing: stuck, physStuckSec: stuck ? 1.2 : 0, physBestRevDir: -1, physBestClearM: stuck ? 0.6 : 9.0 }),
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "0% r2+l2 mutex");
+      if (r.action.tag === "pos:bold_stuck_reverse") {
+        revTicks++;
+        assert.equal(r.action.r2, 0);
+        assert.equal(r.action.l2, 0.50);
+        assert.ok(r.action.lx <= -0.60, `physBestRevDir=-1 (clear rear LEFT) must steer -0.65 in reverse (rear LEFT, nose RIGHT), got ${r.action.lx}`);
+      } else if (r.action.tag === "pos:bold_stuck_turnout") {
+        toTicks++;
+        assert.equal(r.action.l2, 0);
+        assert.equal(r.action.r2, 0.38);
+        assert.ok(r.action.lx >= 0.60, `physBestRevDir=-1 must steer +0.65 in forward turnout (along RIGHT nose heading), got ${r.action.lx}`);
+      }
+    }
+    assert.ok(revTicks >= 25 && revTicks <= 28, `1.35s reverse expected 25..28 ticks @20Hz, got ${revTicks}`);
+    assert.ok(toTicks >= 15, `turnout expected >=15 ticks, got ${toTicks}`);
+  }
+
+  // (3) GPU physDeadEngineSec >= 4.5 overrides raw ML engineRunning:true!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let res = null;
+    for (let i = 0; i < 10; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 30.0, egoSpeed: 0.45,
+        dynamicTruth: mkDt({ physMoving: false, physSpeedMps: 0.0, physEngineActive: false, physDeadEngineSec: 4.6 }),
+      }));
+      if (r.done) { res = r.result; break; }
+    }
+    assert.equal(res && res.reason, "k3_needs_hotwire");
+    assert.equal(res && res.gpuDeadEngineTruth, true);
+  }
+
+  // (4) GPU physSeatedInCar:false & physInWater:false override raw ML s1="in_vehicle" & s1="in_water"!
+  {
+    const hFoot = createHost({ matcher: () => 0.0 });
+    hFoot.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, exitOnStateChange: true });
+    let footRes = null;
+    for (let i = 0; i < 6; i++) {
+      const r = hFoot.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        dynamicTruth: mkDt({ physSeatedInCar: false, physEngineActive: false, physMoving: false }),
+      }));
+      if (r.done) { footRes = r.result; break; }
+      assert.equal(r.action.r2, 0);
+      assert.equal(r.action.l2, 0);
+    }
+    assert.equal(footRes && footRes.reason, "false_in_vehicle_on_foot");
+    assert.equal(footRes && footRes.gpuDynamicTruthVetoed, true);
+
+    const S = hFoot.sandbox.__FSM_SURVIVAL_SF__;
+    assert.equal(S.isInWaterNow(makeObs({ s1: "in_water", s1ActiveStates: ["is_in_water"], waterFrac: 0.40, dynamicTruth: mkDt({ physInWater: false }) }), hFoot.ctx), false, "GPU physInWater:false must veto raw ML in_water");
+    assert.equal(S.isInWaterNow(makeObs({ s1: "on_foot", waterFrac: 0.0, dynamicTruth: mkDt({ physInWater: true, physSeatedInCar: false }) }), hFoot.ctx), true, "GPU physInWater:true must confirm water");
+  }
+
+  // (5) #2780 Red-Team R2 regressions: (a) Stage 3a getaway bold drive (0 L2, r2>=0.42), (b) 154m gpuDeadEngineTruth lpCalls>=1,
+  //     (c) Slice 2 post-ignition >=2.5s forward rollout grace before re-triggering k3_needs_hotwire!
+  {
+    const hS2 = createHost({ matcher: () => 0.0 });
+    hS2.sandbox.globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 1;
+    hS2.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let pushTicks = 0, s2Reason = "";
+    for (let i = 0; i < 65; i++) {
+      const r = hS2.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90,
+        dynamicTruth: mkDt({ physMoving: false, physSpeedMps: 0.0, physEngineActive: false, physDeadEngineSec: 4.6 }),
+      }));
+      if (r.done) { s2Reason = r.result && r.result.reason; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(r.action.r2 >= 0.32, `Slice 2 rollout grace must press r2>=0.32, got ${r.action.r2}`);
+      pushTicks++;
+    }
+    assert.ok(pushTicks >= 48, `Slice 2 must push r2 for >=2.5s (~50 ticks @20Hz) before Attempt #2, got ${pushTicks}`);
+    assert.equal(s2Reason, "k3_needs_hotwire");
+
+    // 154m (< 0.50 mi) dead-engine car in steal_and_sell_car MUST call qte_lockpick (never vetoed by isMidDriveLockpickVetoedMission)!
+    const h154 = createHost({
+      matcher: () => 0.0,
+      extraScripts: [`
+        globalThis.__TEST_154M_LP_CALLS__ = 0;
+        globalThis.__TEST_154M_LP_BLIND__ = false;
+        registerSkill("set_paynspray_waypoint", function* () {
+          return { ok: true, reason: "paynspray_waypoint_set", stolenSedanConfirmed: true, elapsed: 0.2 };
+        });
+        registerSkill("qte_lockpick", function* (ctx, cfg) {
+          globalThis.__TEST_154M_LP_CALLS__++;
+          if (cfg && cfg.allowBlindIgnitionSweep === true) globalThis.__TEST_154M_LP_BLIND__ = true;
+          yield { lx: 0, ly: 0, rx: 0.5, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "lockpick_sweep" };
+          return { ok: true, reason: "ignition_started", elapsed: 0.4 };
+        });
+        registerSkill("k3_hotwire", function* () {
+          return { ok: false, hotwired: false, elapsed: 0.2 };
+        });
+      `],
+    });
+    h154.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: true, skipHudWake: true, driveSliceSec: 5.0, maxDriveSlices: 2 });
+    for (let i = 0; i < 30 && !h154.sandbox.__TEST_154M_LP_CALLS__; i++) {
+      const r = h154.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, qteCls: 0, minimapGpsConf: 0.90, gpsDetected: true,
+        v3LiveOCRSample: ["154 公尺"],
+        route: { destInMinimap: true, destDistNorm: 0.55, destBearing: 0.0, personalCarVisible: false },
+        dynamicTruth: mkDt({ physMoving: false, physSpeedMps: 0.0, physEngineActive: false, physDeadEngineSec: 4.8 }),
+      }));
+      if (r.done) break;
+    }
+    assert.ok(h154.sandbox.__TEST_154M_LP_CALLS__ >= 1, `154m gpuDeadEngineTruth car must trigger qte_lockpick, got ${h154.sandbox.__TEST_154M_LP_CALLS__}`);
+    assert.equal(h154.sandbox.__TEST_154M_LP_BLIND__, true, "154m gpuDeadEngineTruth car must enable allowBlindIgnitionSweep");
+
+    // Stage 3a bold getaway under cmdArcBlocked=true + l5ContactLocked=true -> 0 L2 ticks & r2>=0.42!
+    const h3a = createHost({
+      matcher: () => 0.0,
+      extraScripts: [`
+        globalThis.__TEST_3A_MAP_DONE__ = false;
+        registerSkill("lock_and_approach_target", function* () { return { ok: true, docked: true, approached: true, elapsed: 0.2 }; });
+        registerSkill("steal_car", function* () {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_enter_car" };
+          return { ok: true, stolen: true, inVehicle: true, elapsed: 0.2 };
+        });
+        registerSkill("set_paynspray_waypoint", function* () {
+          globalThis.__TEST_3A_MAP_DONE__ = true;
+          return { ok: true, reason: "paynspray_waypoint_set", stolenSedanConfirmed: true, elapsed: 0.2 };
+        });
+        registerSkill("opt_a_toggle_shield", function* () { return { ok: true, reason: "slice_complete", elapsed: 0.2 }; });
+      `],
+    });
+    h3a.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxDriveSlices: 1 });
+    let s3aFwd = 0, s3aL2 = 0, s3aZero = 0;
+    for (let i = 0; i < 60 && !h3a.sandbox.__TEST_3A_MAP_DONE__; i++) {
+      const r = h3a.tick(makeObs({
+        dt: 0.05, s1: i === 0 ? "on_foot" : "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, gpsDetected: false,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8k", cmdArcBlocked: true, cmdArcClearM: 1.0, l5ContactLocked: true, staticCells: 200 },
+        dynamicTruth: mkDt({ physSeatedInCar: i > 0, physMoving: i > 0, physSpeedMps: i > 0 ? 4.5 : 0.0, physEngineActive: true, physStuckPushing: false, physBestOpenSteer: 0.12 }),
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.stage === "driving") {
+        if (r.action.l2 > 0.05) s3aL2++;
+        if (r.action.r2 < 0.42) s3aZero++;
+        else s3aFwd++;
+      }
+    }
+    assert.equal(s3aL2, 0, `Stage 3a bold getaway must have 0 L2 ticks, got ${s3aL2}`);
+    assert.equal(s3aZero, 0, `Stage 3a bold getaway must have 0 r2<0.42 ticks, got ${s3aZero}`);
+    assert.ok(s3aFwd >= 35, `Stage 3a bold getaway must drive boldly forward, got ${s3aFwd}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

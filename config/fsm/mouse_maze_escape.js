@@ -1108,6 +1108,11 @@
       if ((Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0) {
         globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) - dt);
       }
+      const dtMazeCam = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+      const gpuHorizonOkMaze = Boolean(dtMazeCam && dtMazeCam.physCameraHorizonOk === true);
+      const effPitchMaze = (dtMazeCam && Number.isFinite(Number(dtMazeCam.physPitchDeg)))
+        ? Number(dtMazeCam.physPitchDeg)
+        : pitchDeg;
       const hasCd4Mm = Boolean(
         Array.isArray(obs.corridorDepth9) &&
         obs.corridorDepth9.length >= 9 &&
@@ -1115,9 +1120,10 @@
       );
       const cd4Mm = hasCd4Mm ? Number(obs.corridorDepth9[4]) : 1.0;
       const suppressPitchUpMm = Boolean(
+        gpuHorizonOkMaze ||
         (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0 ||
         (hasCd4Mm && cd4Mm < 0.15) ||
-        (Number.isFinite(pitchDeg) && pitchDeg >= -5.0)
+        (Number.isFinite(effPitchMaze) && effPitchMaze >= -5.0)
       );
 
       if (alcoveTurnActive) {
@@ -1125,8 +1131,8 @@
         // At breakout entry, level BOTH sky-stare (`pitchDeg > +8°`, `ry=+0.42`) AND genuine open-floor nadir
         // (`!suppressPitchUpMm && pitchDeg < -24°`, `ry=-0.55`) up to `1.10s` via K6-clean `qte_lockpick` BEFORE
         // executing the committed 150°..180° yaw turn so BEV sees the true exit corridor without fighting sky-down!
-        const needAlcoveSkyDown = pitchDeg > 8.0 && alcovePitchLevelSec < 0.85;
-        const needAlcoveFloorUp = !suppressPitchUpMm && pitchDeg < -24.0 && alcovePitchLevelSec < 1.10;
+        const needAlcoveSkyDown = !gpuHorizonOkMaze && effPitchMaze > 8.0 && alcovePitchLevelSec < 0.85;
+        const needAlcoveFloorUp = !suppressPitchUpMm && effPitchMaze < -24.0 && alcovePitchLevelSec < 1.10;
         const needAlcovePitchLevel = Boolean(
           alcoveTurnElapsedSec <= 1e-6 &&
           (needAlcoveSkyDown || needAlcoveFloorUp)
@@ -1253,14 +1259,15 @@
       // until `pitchDeg >= -16°` (`0.90s` cooldown); Sky-Stare (`pitchDeg > +5°`) sustains `ry = +0.42` up to
       // `0.85s` until `pitchDeg <= +2°` (`1.20s` cooldown) and arms the shared `3.0s` no-pitch-UP cooldown!
       // Strictly K6-clean `stage: "qte_lockpick"` (`lx=0, ly=0, r2=0, l2=0, buttons=[]`, pure `ry`)!
-      const needSkyDown = pitchDeg > 5.0;
-      const needFloorUp = !suppressPitchUpMm && pitchDeg < -24.0;
+      const needSkyDown = !gpuHorizonOkMaze && effPitchMaze > 5.0;
+      const needFloorUp = !suppressPitchUpMm && effPitchMaze < -24.0;
       const maxCureDur = (pitchCureDir < 0 || needFloorUp) ? 1.40 : 0.85;
       const stillLeveling = Boolean(
+        !gpuHorizonOkMaze &&
         pitchCureSec > 0 &&
         pitchCureSec < maxCureDur && (
-          (pitchCureDir > 0 && pitchDeg > 2.0) ||
-          (pitchCureDir < 0 && !suppressPitchUpMm && pitchDeg < -16.0)
+          (pitchCureDir > 0 && effPitchMaze > 2.0) ||
+          (pitchCureDir < 0 && !suppressPitchUpMm && effPitchMaze < -16.0)
         )
       );
       if ((needSkyDown || needFloorUp || stillLeveling) && pitchCureCooldownSec <= 0 && pitchCureSec < maxCureDur) {

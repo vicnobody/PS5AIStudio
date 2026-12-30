@@ -50,6 +50,32 @@
     return null;
   }
 
+  // FSM v231 (#2771 — ML → GPU V3DynamicTruth → CPU Bold-Drive):
+  // Canonical 14-field GPU-refined dynamic physical truth contract shared 1:1 with BEV V3.8k (`obs.dynamicTruth`).
+  // Returns null when absent so all 67 legacy pre-V3.8k fixtures keep exact historical regression behavior!
+  function readDynamicTruth(o) {
+    const dt = (o && o.dynamicTruth && typeof o.dynamicTruth === "object") ? o.dynamicTruth : null;
+    if (!dt) return null;
+    if (typeof dt.physMoving !== "boolean" && typeof dt.physSeatedInCar !== "boolean") return null;
+    const rawRevDir = Number(dt.physBestRevDir);
+    return {
+      physMoving: dt.physMoving === true,
+      physSpeedMps: Number.isFinite(Number(dt.physSpeedMps)) ? Math.max(0.0, Number(dt.physSpeedMps)) : 0.0,
+      physSignedSpeedMps: Number.isFinite(Number(dt.physSignedSpeedMps)) ? Number(dt.physSignedSpeedMps) : 0.0,
+      physStuckPushing: dt.physStuckPushing === true,
+      physStuckSec: Number.isFinite(Number(dt.physStuckSec)) ? Math.max(0.0, Number(dt.physStuckSec)) : 0.0,
+      physEngineActive: dt.physEngineActive === true,
+      physDeadEngineSec: Number.isFinite(Number(dt.physDeadEngineSec)) ? Math.max(0.0, Number(dt.physDeadEngineSec)) : 0.0,
+      physSeatedInCar: dt.physSeatedInCar === true,
+      physInWater: dt.physInWater === true,
+      physCameraHorizonOk: dt.physCameraHorizonOk !== false,
+      physPitchDeg: Number.isFinite(Number(dt.physPitchDeg)) ? Number(dt.physPitchDeg) : 0.0,
+      physBestOpenSteer: Number.isFinite(Number(dt.physBestOpenSteer)) ? clamp(Number(dt.physBestOpenSteer), -1.0, 1.0) : 0.0,
+      physBestClearM: Number.isFinite(Number(dt.physBestClearM)) ? Math.max(0.0, Number(dt.physBestClearM)) : 9.0,
+      physBestRevDir: (Number.isFinite(rawRevDir) && rawRevDir < -0.25) ? -1 : ((Number.isFinite(rawRevDir) && rawRevDir > 0.25) ? 1 : 0),
+    };
+  }
+
   function core() {
     return globalThis.__FSM_DRIVING_CORE__ || null;
   }
@@ -98,7 +124,7 @@
   function isLiveBevV230(obs, cfg) {
     const c = cfg && typeof cfg === "object" ? cfg : {};
     if (isLegacyExplicitlyForced(c)) return false;
-    if (c.forceV230 === true) {
+    if (c.forceV230 === true || readDynamicTruth(obs) !== null) {
       globalThis.__FSM_SEEN_LIVE_BEV_V230__ = true;
       return true;
     }
@@ -248,6 +274,11 @@
   }
 
   function isRealWaterForDriving(obs, bev) {
+    const dtW = readDynamicTruth(obs);
+    if (dtW !== null) {
+      if (!obs || obs.s1 === "menu" || obs.s1 === "map") return false;
+      return dtW.physInWater === true;
+    }
     if (!obs || obs.s1 !== "in_water") return false;
     const hasWf = obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac));
     const wf = hasWf ? clamp(Number(obs.waterFrac), 0.0, 1.0) : 0.0;
@@ -507,6 +538,13 @@
     let onFootNpcVetoTicks = 0;
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
+    // FSM v231 (#2771): GPU-authoritative Bold-Drive unstuck state (`physStuckPushing` -> 1.35s reverse -> 1.50s turn-out)
+    let boldRevLeftSec = 0.0;
+    let boldRevDir = 1;
+    let boldTurnoutLeftSec = 0.0;
+    let boldRevCooldownSec = 0.0;
+    let boldRevAltSign = 1;
+    let sliceGpuDeadPushSec = 0.0;
     // FSM v230p (#2648 #2 + #2658 Red-Team P1 #2): Immediately clear any stale on-foot `"car"` beacon upon entering
     // driving AND remember `needEmitClearCarTarget` so tick 0 emits explicit `bevTarget: null` if `drvBeacon === null`!
     let needEmitClearCarTarget = Boolean(globalThis.__FSM_CLEAR_CAR_TARGET_PENDING__ === true);
@@ -586,6 +624,10 @@
       garageRollInCommitUsedSec = 0.0;
       gpsUturnPinSec = 0.0;
       postRearPeekSettleSec = 0.0;
+      boldRevLeftSec = 0.0;
+      boldTurnoutLeftSec = 0.0;
+      boldRevCooldownSec = 0.0;
+      sliceGpuDeadPushSec = 0.0;
     }
 
     function clearAllVehicleAndDeadEngineLatches(preserveDeadEngineCounters) {
@@ -598,6 +640,7 @@
       movedSinceEntrySec = 0.0;
       deadEngineStallSec = 0.0;
       fastDeadEngineZeroFlowSec = 0.0;
+      sliceGpuDeadPushSec = 0.0;
       bayHomingLockedSec = 0.0;
       lastBayDestAgeSec = 999.0;
       garageRollInCommitUsedSec = 0.0;
@@ -617,6 +660,7 @@
       const obs = (ctx && ctx.obs && typeof ctx.obs === "object") ? ctx.obs : {};
       const dt = stepDt(obs);
       const bev = readObsBev(obs);
+      const dynTruth = readDynamicTruth(obs);
       const s1 = String(obs.s1 || obs.s1State || "in_vehicle");
       const motion = readFinite(obs.motion, readFinite(obs.motionEma, 0.0));
       const hasMm = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
@@ -691,13 +735,15 @@
         }
         prevHoodCenter = hc;
       }
-      const genuinelyMovingNow = Boolean(
-        !phantomZeroSpeedSup && (
-          hasMm
-            ? (mmDiff >= 2.0 && ((!egoInfo.hasEgoField || effEgoSpeedSup >= 0.06) || (hasFlow && flowMag >= 0.008) || mmDiff >= 4.5))
-            : ((egoInfo.hasEgoField && effEgoSpeedSup >= 0.07) || (hasFlow && flowMag >= 0.012))
-        )
-      );
+      const genuinelyMovingNow = dynTruth !== null
+        ? Boolean(dynTruth.physMoving && dynTruth.physSpeedMps >= 1.0)
+        : Boolean(
+            !phantomZeroSpeedSup && (
+              hasMm
+                ? (mmDiff >= 2.0 && ((!egoInfo.hasEgoField || effEgoSpeedSup >= 0.06) || (hasFlow && flowMag >= 0.008) || mmDiff >= 4.5))
+                : ((egoInfo.hasEgoField && effEgoSpeedSup >= 0.07) || (hasFlow && flowMag >= 0.012))
+            )
+          );
       const postMapFadeNoiseMm = Boolean(postMapMenuOwnRedSettleSec > 0 && hasFlow && flowMag < 0.008);
       // FSM v230y (#2756 P0 #1a — E326 c02 R3 rear-peek + overhead-cam rotation `mm=5.0..10.7` false-movement guard!):
       // Suppress camera-flip/rotation minimap spikes when physically stationary (`flow < 0.006 && egoSpeed < 0.02`,
@@ -713,7 +759,11 @@
         hasFlow && flowMag < 0.006 && (!egoInfo.hasEgoField || effEgoSpeedSup < 0.02)
       );
       const suppressCamFlipMoveNow = Boolean(postMapFadeNoiseMm || postRearPeekNoiseMm || stationaryZeroFlowCamJitterMm);
-      if ((!suppressCamFlipMoveNow && genuinelyMovingNow) || (!suppressCamFlipMoveNow && hasMm && mmDiff >= 2.2) || (!postRearPeekNoiseMm && hasFlow && flowMag >= 0.012)) {
+      if (
+        dynTruth !== null
+          ? dynTruth.physMoving
+          : ((!suppressCamFlipMoveNow && genuinelyMovingNow) || (!suppressCamFlipMoveNow && hasMm && mmDiff >= 2.2) || (!postRearPeekNoiseMm && hasFlow && flowMag >= 0.012))
+      ) {
         sliceMovedPhysically = true;
         sliceSustainedDriveSec += dt;
       } else {
@@ -882,13 +932,25 @@
       // When GTA VI on-foot NPC interaction OCR (`平息`/`警告`/`遊客`/...) or a standing foreground protagonist
       // (`人 96`) appears without real GPS, IMMEDIATELY zero `l2 = 0, r2 = 0` and return `false_in_vehicle_on_foot`
       // in `<= 3 ticks (0.05s)` instead of holding `L2 = 32%` for 119 ticks!
-      if (isOnFootFalseInVehicleVeto(obs)) {
+      const gpuNotSeatedVetoNow = Boolean(
+        dynTruth !== null &&
+        dynTruth.physSeatedInCar === false &&
+        s1 !== "menu" &&
+        s1 !== "map" &&
+        s1 !== "loading" &&
+        s1 !== "cutscene"
+      );
+      if (gpuNotSeatedVetoNow || isOnFootFalseInVehicleVeto(obs)) {
         onFootNpcVetoTicks++;
         globalThis.__FSM_BEV_TARGET__ = null;
         if (onFootNpcVetoTicks >= 2) {
           clearAllVehicleAndDeadEngineLatches();
           resetMotionStates();
-          return buildReturn("false_in_vehicle_on_foot", { s1: "on_foot", onFootNpcVetoed: true });
+          return buildReturn("false_in_vehicle_on_foot", {
+            s1: "on_foot",
+            onFootNpcVetoed: true,
+            gpuDynamicTruthVetoed: gpuNotSeatedVetoNow,
+          });
         }
         yield {
           lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [],
@@ -938,7 +1000,15 @@
         ovCellsNow >= 120 &&
         !hasOnFootPromptOcr(obs)
       );
-      const effectivelySeated = Boolean(
+      const gpuSeatedAuth = Boolean(
+        dynTruth !== null &&
+        dynTruth.physSeatedInCar === true &&
+        s1 !== "menu" &&
+        s1 !== "map" &&
+        s1 !== "loading" &&
+        s1 !== "cutscene"
+      );
+      const effectivelySeated = gpuSeatedAuth || Boolean(
         s1 === "in_vehicle" ||
         falseMenuLiveDriveNow ||
         seatedMovingFlicker ||
@@ -946,22 +1016,31 @@
         seatedShadeOcclusionLock
       );
 
-      let bevPitchOnFoot = (bev && Number.isFinite(Number(bev.pitchDeg))) ? Number(bev.pitchDeg) : 0.0;
+      let bevPitchOnFoot = dynTruth !== null
+        ? dynTruth.physPitchDeg
+        : ((bev && Number.isFinite(Number(bev.pitchDeg))) ? Number(bev.pitchDeg) : 0.0);
       let transientOverheadOrSeatedOnFoot = false;
-      if (s1 === "in_vehicle" || falseMenuLiveDriveNow) {
+      if (gpuSeatedAuth || s1 === "in_vehicle" || falseMenuLiveDriveNow) {
         onFootSettleWaitSec = 0.0;
         onFootSettleRelevelTried = false;
         liveS1InVehStreakSec += dt;
-        if (liveS1InVehStreakSec >= 0.35) {
+        if (liveS1InVehStreakSec >= 0.35 || gpuSeatedAuth) {
           everSawLiveS1InVeh = true;
           causalVehicleLatched = true;
           everInVehicle = true;
           onFootAmbientRpmStallSec = 0.0;
-          if (genuinelyMovingNow && postMapMenuOwnRedSettleSec <= 0 && postRearPeekSettleSec <= 0 && (!hasFlow || flowMag >= 0.008)) {
+          if (
+            dynTruth !== null
+              ? (dynTruth.physMoving && dynTruth.physSpeedMps >= 1.5 && dynTruth.physEngineActive)
+              : (genuinelyMovingNow && postMapMenuOwnRedSettleSec <= 0 && postRearPeekSettleSec <= 0 && (!hasFlow || flowMag >= 0.008))
+          ) {
             vehicleConfirmedDriven = true;
           }
         }
-        if (!suppressCamFlipMoveNow && hasMm && mmDiff >= 2.0 && (!hasFlow || flowMag >= 0.012 || (mmDiff >= 4.5 && flowMag >= 0.006))) {
+        const confirmMoveTickNow = dynTruth !== null
+          ? Boolean(dynTruth.physMoving && dynTruth.physSpeedMps >= 1.2 && dynTruth.physEngineActive)
+          : Boolean(!suppressCamFlipMoveNow && hasMm && mmDiff >= 2.0 && (!hasFlow || flowMag >= 0.012 || (mmDiff >= 4.5 && flowMag >= 0.006)));
+        if (confirmMoveTickNow) {
           movedSinceEntrySec += dt;
           if ((movedSinceEntrySec + 1e-6) >= 0.65) {
             hasMovedSinceEntry = true;
@@ -971,7 +1050,7 @@
             fastDeadEngineZeroFlowSec = 0.0;
             clearDeadEngineGlobals();
           }
-        } else if (hasMm && mmDiff < 1.2) {
+        } else if (dynTruth !== null ? !dynTruth.physMoving : (hasMm && mmDiff < 1.2)) {
           movedSinceEntrySec = 0.0;
         }
         sustainedOnFootSec = 0.0;
@@ -1329,7 +1408,11 @@
       if (s1 === "in_vehicle" && effectivelySeated) {
         globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 18.0;
       }
-      if (enableSurvivalInterrupts && S && typeof S.detectFloodedSubmergedCarNow === "function") {
+      if (
+        enableSurvivalInterrupts &&
+        !(dynTruth !== null && dynTruth.physInWater === false && !(/潛水|已遭淹沒|溺水/).test(readOcrCombined(obs))) &&
+        S && typeof S.detectFloodedSubmergedCarNow === "function"
+      ) {
         const floodResSup = S.detectFloodedSubmergedCarNow(obs, ctx, dt);
         if (floodResSup && floodResSup.triggered) {
           survivalInterrupts++;
@@ -1559,6 +1642,61 @@
         }
       }
 
+      // FSM v231 (#2771 + #2780 P1 #3 — Tier-2 GPU V3DynamicTruth Dead-Engine Authority, GPU > ML):
+      // Trust `dynTruth.physEngineActive` & `dynTruth.physDeadEngineSec >= 4.5` even when raw ML `obs.engineRunning === true`!
+      // Bounded <= 2 ignition attempts -> 3rd triggers 4x K6 triangle `dead_engine_bailout`.
+      // Post-ignition rollout grace (#2780 P1 #3): once >= 1 ignition attempt has run in this car, ALWAYS press
+      // forward `r2 >= 0.20` for >= 2.5s in the new slice (`sliceGpuDeadPushSec >= 2.5`) before re-triggering,
+      // so a freshly started car has time to roll >= 0.35s and latch `physEngineActive = true` instead of
+      // re-triggering on tick 0 while Swift's `physDeadEngineSec` decays slowly (`-0.5*dt`)!
+      if (dynTruth !== null) {
+        if (dynTruth.physMoving === true || dynTruth.physEngineActive === true) {
+          sliceGpuDeadPushSec = 0.0;
+        } else if (dynTruth.physSeatedInCar === true && prevFwdR2 >= 0.20) {
+          sliceGpuDeadPushSec += dt;
+        }
+      }
+      const gpuDeadAttPrior = Math.max(
+        Number(globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__) || 0,
+        Number(globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__) || 0
+      );
+      const gpuDeadSlicePushReady = Boolean(
+        gpuDeadAttPrior === 0 || (sliceGpuDeadPushSec + 1e-6) >= 2.5
+      );
+      const gpuDeadCloseBayVeto = Boolean(
+        inCloseBayNoLockpick && (everMovedLatch || (liveDestInMinimap && liveDestDistNorm <= 0.25))
+      );
+      if (
+        dynTruth !== null &&
+        dynTruth.physSeatedInCar === true &&
+        dynTruth.physEngineActive === false &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !gpuDeadCloseBayVeto &&
+        (dynTruth.physDeadEngineSec + 1e-6) >= 4.5 &&
+        gpuDeadSlicePushReady &&
+        exitOnK3
+      ) {
+        globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+        fastDeadEngineZeroFlowSec = 0.0;
+        deadEngineStallSec = 0.0;
+        sliceGpuDeadPushSec = 0.0;
+        if (gpuDeadAttPrior >= 2) {
+          return yield* runDeadEngineBailout();
+        }
+        globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = gpuDeadAttPrior + 1;
+        sawK3 = true;
+        resetMotionStates();
+        return buildReturn("k3_needs_hotwire", {
+          needsHotwire: true,
+          engineNotRunningNeedHotwire: true,
+          fastDeadEngineHotwire: true,
+          gpuDeadEngineTruth: true,
+          openHoodDeadEngine: false,
+          zeroFlowDeadEngine: true,
+        });
+      }
+
       // (3) Optical-Flow-Immune `deadEngineStallSec` Detector (`E298 c02..c09` + `FSM v230f` `E302 c03` `0.10 mi`
       // silent-RPM `audio.engineRpm <= 0.03` cure + `FSM v230h.4` `E310 c01` 48s immobile `r2=0.16..0.19` open-road sit cure!):
       // Strictly NEVER triggers on already-driven running-engine pole-pinned cars (`bfc < 5.0` / `fs >= 0.20`, Gates 20/25/34/38)
@@ -1589,6 +1727,7 @@
         (hasMm && mmDiff < 0.50 && hasFlow && flowMag < 0.0035 && motion < 0.50 && (!hasAudioRpmDead || Number(audDeadNow.engineRpm) < 0.08))
       );
       const fastDeadEngineZeroFlowNow = Boolean(
+        dynTruth === null &&
         s1 === "in_vehicle" &&
         !wantedNow &&
         !blueFlashLatched &&
@@ -1650,6 +1789,7 @@
         hasFlow && flowMag < 0.0072
       );
       const neverMovedTreeShimmerDeadNow = Boolean(
+        dynTruth === null &&
         s1 === "in_vehicle" &&
         !everMovedLatch &&
         !wantedNow &&
@@ -1704,6 +1844,7 @@
         (bevRevDead < 2.0 || wheelStopRevAttempts >= 2)
       );
       const deadEngineEligible = Boolean(
+        dynTruth === null &&
         s1 === "in_vehicle" &&
         hasMm &&
         mmDiff < (openRoadImmobileSitEligible ? 0.55 : (silentRpmDeadEngineNow ? 0.50 : 0.25)) &&
@@ -2048,7 +2189,180 @@
       let isActualBayHoming = false;
       let navSteerForBeacon = readFinite(obs.minimapNavSteer, 0.0);
 
-      if (openBayHomingNow || garageRollInCommitNow) {
+      if (dynTruth !== null) {
+        // =====================================================================
+        // FSM v231 (#2771 — ML → GPU V3DynamicTruth → CPU Bold-Drive Controller)
+        // Vic's directive: 「可以擦撞，碰撞沒問題，但是不要卡住。」
+        //   - ZERO timid `r2=0` holds (`mpc_clearance_hold`, `mpc_traffic_yield`, `mpc_coast`, `bev_cbf_r2_cut`)!
+        //   - Decisive `v209b`-class forward throttle (`r2 = 0.55..0.68` straight, `0.36..0.52` cruise, `0.32..0.38` turn/lot/bay)!
+        //   - Instant `1.35s` crisp reverse (`l2=0.50, r2=0`) -> `1.50s` turn-out (`r2=0.38`) ONLY on `dynTruth.physStuckPushing === true`!
+        // =====================================================================
+        if (boldRevCooldownSec > 0 && boldRevLeftSec <= 0 && boldTurnoutLeftSec <= 0) {
+          boldRevCooldownSec = Math.max(0.0, boldRevCooldownSec - dt);
+        }
+        if (dynTruth.physMoving && dynTruth.physSpeedMps >= 1.5 && boldRevLeftSec <= 0 && boldTurnoutLeftSec <= 0) {
+          boldRevCooldownSec = 0.0;
+        }
+        // Resolve clean GPS target steer (or visual road-center steer when no GPS lock yet)
+        let navSteerBold = 0.0;
+        const hasNavBold = obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer));
+        const hasNearBold = obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer));
+        if (gpsConf >= 0.30 && (hasNavBold || hasNearBold)) {
+          navSteerBold = clamp(hasNavBold ? Number(obs.minimapNavSteer) : Number(obs.minimapNearSteer), -1.0, 1.0);
+        } else if (liveDestInMinimap && rt && Number.isFinite(Number(rt.destBearing))) {
+          navSteerBold = clamp(Number(rt.destBearing), -1.0, 1.0);
+        } else if (globalThis.__FSM_GPS_TURN_HUD__ && typeof globalThis.__FSM_GPS_TURN_HUD__.readGpsTurnHudHint === "function") {
+          const hudHintB = globalThis.__FSM_GPS_TURN_HUD__.readGpsTurnHudHint(ctx, obs);
+          if (hudHintB && hudHintB.active) navSteerBold = clamp(hudHintB.steer, -1.0, 1.0);
+        }
+        if (navSteerBold === 0.0 && !gpsActiveNow) {
+          if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
+            let wSumB = 0.0, xSumB = 0.0;
+            for (let ri = 0; ri < 9; ri++) {
+              const rvB = Math.max(0.0, readFinite(obs.corridorRoad9[ri], 0.0));
+              if (rvB > 0.05) { wSumB += rvB; xSumB += rvB * ((ri - 4) / 4.0); }
+            }
+            if (wSumB >= 0.25) navSteerBold = clamp((xSumB / wSumB) * 1.15, -0.85, 0.85);
+          } else if (obs.roadCenterX !== undefined && obs.roadCenterX !== null && Number.isFinite(Number(obs.roadCenterX))) {
+            navSteerBold = clamp((Number(obs.roadCenterX) - 0.5) * 2.2, -0.85, 0.85);
+          }
+        }
+        // Keep freeway overpass wrong-way U-turn damping at highway speeds (>= 10 m/s)
+        const laneObjB = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
+        const laneConfB = laneObjB
+          ? ((laneObjB.laneConf !== undefined && laneObjB.laneConf !== null) ? readFinite(laneObjB.laneConf, 0.0) : readFinite(laneObjB.conf, 0.0))
+          : 0.0;
+        const freewayFastBold = Boolean(
+          !liveDestInMinimap &&
+          !wantedNow &&
+          !surrenderGunpointNow &&
+          laneConfB >= 0.60 &&
+          dynTruth.physSpeedMps >= 10.0 &&
+          dynTruth.physBestClearM >= 12.0 &&
+          (obs.gpsUturnNeeded === true || Math.abs(navSteerBold) >= 0.90)
+        );
+        if (freewayFastBold) {
+          const laneKeepB = (laneObjB && laneObjB.rightLaneX !== undefined && laneObjB.rightLaneX !== null && Number.isFinite(Number(laneObjB.rightLaneX)))
+            ? clamp(Number(laneObjB.rightLaneX) * 0.18, -0.14, 0.14)
+            : clamp(-readFinite(laneObjB && laneObjB.offset, 0.0) * 0.18, -0.14, 0.14);
+          navSteerBold = clamp(laneKeepB + clamp(navSteerBold * 0.18, -0.18, 0.18), -0.26, 0.26);
+        }
+        navSteerForBeacon = navSteerBold;
+
+        // Verified waterfront quay cliff guard (only real non-bay water drop-off triggers inland reverse!)
+        const mgBold = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+        const verifiedQuayCliffBold = Boolean(
+          !liveDestInMinimap &&
+          mgBold &&
+          readFinite(mgBold.landConf, 0.0) >= 0.75 &&
+          readFinite(mgBold.waterAhead, 0.0) >= 0.65 &&
+          readFinite(mgBold.roadAhead, 1.0) <= 0.12 &&
+          readFinite(obs.waterFrac, 0.0) >= 0.08
+        );
+
+        // Arm 1.35s crisp reverse -> 1.50s forward turn-out ONLY when GPU proves physically stuck pushing!
+        // Kinematic sign parity with Metal `bev_dwa_arcs` (`V3MetalBEVOccupancySensor.swift:5970`):
+        //   `physBestRevDir == +1` -> clear rear arc curves RIGHT (`xc > 0`): reverse `lx = +0.65` swings REAR RIGHT
+        //   (into clear arc) & NOSE LEFT -> forward turn-out `lx = -0.65` drives cleanly out along the LEFT nose heading!
+        //   When `physBestRevDir == 0`, pick opposite of `physBestOpenSteer` so reverse swings NOSE into the open flank!
+        if (
+          boldRevLeftSec <= 0 &&
+          boldTurnoutLeftSec <= 0 &&
+          boldRevCooldownSec <= 0 &&
+          dynTruth.physStuckPushing === true &&
+          dynTruth.physEngineActive === true
+        ) {
+          if (dynTruth.physBestRevDir !== 0) {
+            boldRevDir = dynTruth.physBestRevDir;
+          } else if (Math.abs(dynTruth.physBestOpenSteer) >= 0.15) {
+            boldRevDir = dynTruth.physBestOpenSteer >= 0 ? -1 : 1;
+          } else {
+            boldRevDir = boldRevAltSign;
+            boldRevAltSign = -boldRevAltSign;
+          }
+          boldRevLeftSec = 1.35;
+          boldTurnoutLeftSec = 1.50;
+          boldRevCooldownSec = 1.20;
+          stuckReversesInSlice++;
+        }
+
+        if (verifiedQuayCliffBold) {
+          // Swing rear toward the dry side (`waterRight >= waterLeft` -> dry on LEFT -> reverse `lx = -0.65`)
+          const dryRearDir = (readFinite(mgBold.waterRight, 0.0) >= readFinite(mgBold.waterLeft, 0.0)) ? -1 : 1;
+          act.lx = clamp(0.65 * dryRearDir, -1.0, 1.0);
+          act.r2 = 0.0;
+          act.l2 = 0.50;
+          act.buttons = [];
+          act.tag = "pos:bold_quay_cliff_rev";
+          isMpcRevOrPeek = true;
+        } else if (boldRevLeftSec > 0) {
+          boldRevLeftSec = Math.max(0.0, boldRevLeftSec - dt);
+          act.lx = clamp(0.65 * boldRevDir, -1.0, 1.0);
+          act.r2 = 0.0;
+          act.l2 = 0.50;
+          act.buttons = [];
+          act.tag = "pos:bold_stuck_reverse";
+          isMpcRevOrPeek = true;
+        } else if (boldTurnoutLeftSec > 0) {
+          boldTurnoutLeftSec = Math.max(0.0, boldTurnoutLeftSec - dt);
+          if (boldTurnoutLeftSec <= 0.60 && dynTruth.physMoving && dynTruth.physSpeedMps >= 4.0 && dynTruth.physBestClearM >= 6.0) {
+            boldTurnoutLeftSec = 0.0;
+          }
+          act.lx = clamp(-0.65 * boldRevDir, -1.0, 1.0);
+          act.r2 = 0.38;
+          act.l2 = 0.0;
+          act.buttons = [];
+          act.tag = "pos:bold_stuck_turnout";
+        } else if (liveDestInMinimap && liveDestDistNorm <= 0.45 && wantedLvl < 2) {
+          // Dead-straight Pay 'n' Spray bay roll-in (NEVER freeze at garage doorway lintel/forklift!)
+          isActualBayHoming = true;
+          act.lx = clamp(liveDestBearingBay * 1.15, -0.70, 0.70);
+          act.r2 = liveDestDistNorm <= 0.20 ? 0.34 : 0.38;
+          act.l2 = 0.0;
+          act.buttons = [];
+          act.tag = "pos:final_garage_homing";
+        } else {
+          // Decisive `v209b`-class forward cruise: GPS + GPU `physBestOpenSteer` blend, ZERO standstill freezes!
+          const sharpGpsTurnBold = Boolean(
+            (gpsActiveNow || liveDestInMinimap) &&
+            !freewayFastBold &&
+            (obs.gpsUturnNeeded === true || Math.abs(navSteerBold) >= 0.55)
+          );
+          let targetLxBold;
+          if (sharpGpsTurnBold) {
+            targetLxBold = clamp(0.75 * navSteerBold + 0.25 * dynTruth.physBestOpenSteer, -1.0, 1.0);
+          } else if (gpsActiveNow || liveDestInMinimap) {
+            targetLxBold = clamp(0.60 * navSteerBold + 0.40 * dynTruth.physBestOpenSteer, -1.0, 1.0);
+          } else {
+            targetLxBold = clamp(0.45 * navSteerBold + 0.55 * dynTruth.physBestOpenSteer, -1.0, 1.0);
+          }
+          const maxBoldStep = 5.5 * clamp(dt, 0.005, 0.050);
+          act.lx = clamp(prevOutLx + clamp(targetLxBold - prevOutLx, -maxBoldStep, maxBoldStep), -1.0, 1.0);
+          const offStreetLotBold = Boolean(
+            mgBold &&
+            readFinite(mgBold.landConf, 0.0) >= 0.30 &&
+            readFinite(mgBold.roadAhead, 1.0) < 0.35
+          );
+          const clrBold = dynTruth.physBestClearM;
+          const absLxBold = Math.abs(act.lx);
+          if (clrBold >= 6.0 && absLxBold < 0.25 && !offStreetLotBold) {
+            act.r2 = Number(clamp(0.55 + Math.min(0.13, (clrBold - 6.0) * 0.015), 0.55, 0.68).toFixed(4));
+            if (wantedNow || blueFlashLatched || surrenderGunpointNow) {
+              act.r2 = Math.max(act.r2, 0.62);
+            }
+          } else if (clrBold >= 3.5 && absLxBold < 0.45 && !offStreetLotBold) {
+            act.r2 = Number(clamp(0.38 + (clrBold - 3.5) * 0.055, 0.36, 0.52).toFixed(4));
+          } else {
+            act.r2 = Number(clamp(0.32 + Math.min(0.06, clrBold * 0.012), 0.32, 0.38).toFixed(4));
+          }
+          act.l2 = 0.0;
+          act.buttons = [];
+          act.tag = absLxBold >= 0.35 ? "pos:bold_drive_turn" : "pos:bold_drive_cruise";
+        }
+        prevRevActive = isMpcRevOrPeek;
+        prevWasRevTick = isMpcRevOrPeek;
+        interventions++;
+      } else if (openBayHomingNow || garageRollInCommitNow) {
         isActualBayHoming = true;
         const activeBayBearing = liveDestInMinimap ? liveDestBearingBay : lastBayDestBearing;
         const destSteer = garageRollInCommitNow
@@ -2832,7 +3146,7 @@
         act.r2 > 0.01 && act.r2 <= 0.30 && act.l2 <= 0.01
       );
       let cbfHardR2Cap = 1.0;
-      if (CBF && typeof CBF.computeFinalBevSafetyCBF === "function" && bev) {
+      if (!dynTruth && CBF && typeof CBF.computeFinalBevSafetyCBF === "function" && bev) {
         const canBrakeFwdCbf = Boolean(
           !phantomZeroSpeedSup &&
           (!hasMm || mmDiff >= 3.0) &&
@@ -3107,6 +3421,7 @@
   globalThis.__FSM_V230_DRIVING_SUPERVISOR__ = {
     isLegacyExplicitlyForced: isLegacyExplicitlyForced,
     isLiveBevV230: isLiveBevV230,
+    readDynamicTruth: readDynamicTruth,
     runV230DrivingSupervisor: runV230DrivingSupervisor,
     detectOnFootNpcInteractionOcr: detectOnFootNpcInteractionOcr,
     detectStandingProtagonistDet: detectStandingProtagonistDet,

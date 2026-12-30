@@ -731,6 +731,13 @@
 
   function isInWaterNow(obs, ctx, opts) {
     if (!obs || typeof obs !== "object") return false;
+    // FSM v231 (#2771 — GPU > ML): Authoritative Tier-2 GPU `obs.dynamicTruth.physInWater` overrides raw ML `is_in_water`!
+    const dtW = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+    if (dtW && typeof dtW.physInWater === "boolean") {
+      const s1W = String(obs.s1 || obs.s1State || "");
+      if (s1W === "menu" || s1W === "map" || s1W === "loading" || s1W === "cutscene") return false;
+      return dtW.physInWater === true;
+    }
     const alreadyInSwim = Boolean(opts && opts.alreadyInSwim);
     const stepNumW = ctx ? Number(ctx.stepCount) : NaN;
     const isNewStepW = !Number.isFinite(stepNumW) || stepNumW !== foliageCooldownLastStep;
@@ -3720,12 +3727,15 @@
         if (evadeSkyRelevelCdSec > 0) {
           evadeSkyRelevelCdSec = Math.max(0.0, evadeSkyRelevelCdSec - dt);
         }
+        const dtEvSky = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
         const bevEvSky = (obs.bev && typeof obs.bev === "object")
           ? obs.bev
           : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
-        const pitchEvSky = (bevEvSky && bevEvSky.pitchDeg !== undefined && bevEvSky.pitchDeg !== null && Number.isFinite(Number(bevEvSky.pitchDeg)))
-          ? Number(bevEvSky.pitchDeg)
-          : NaN;
+        const pitchEvSky = (dtEvSky && Number.isFinite(Number(dtEvSky.physPitchDeg)))
+          ? Number(dtEvSky.physPitchDeg)
+          : ((bevEvSky && bevEvSky.pitchDeg !== undefined && bevEvSky.pitchDeg !== null && Number.isFinite(Number(bevEvSky.pitchDeg)))
+              ? Number(bevEvSky.pitchDeg)
+              : NaN);
         const cd4EvSky = (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9 && Number.isFinite(Number(obs.corridorDepth9[4])))
           ? Number(obs.corridorDepth9[4])
           : 1.0;
@@ -3733,6 +3743,7 @@
           obs.s1 === "on_foot" &&
           !isKnockedDownEvNow &&
           !realWaterCliffNow &&
+          !(dtEvSky && dtEvSky.physCameraHorizonOk === true) &&
           Number.isFinite(pitchEvSky) &&
           pitchEvSky >= 10.0 &&
           cd4EvSky <= 0.20
