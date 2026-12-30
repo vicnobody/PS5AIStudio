@@ -224,6 +224,22 @@
     return false;
   }
 
+  // FSM v230q (#2673 P0 #3 — E317 EV1 `投降` police gunpoint escape):
+  // Detect `投降` gunpoint prompt while strictly excluding Pause/Map/Save/Shop menus.
+  function detectSurrenderGunpointOcrV230(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const s1 = String(obs.s1 || obs.s1State || "");
+    if (s1 === "menu" || s1 === "map") return false;
+    const txt = readOcrCombined(obs);
+    if (!txt) return false;
+    const compact = txt.replace(/\s+/g, "");
+    if (/儲存遊戲|載入遊戲|移除目的地|設定目的地|繼續遊戲|攝影工坊|離開遊戲|重新噴漆|出售價值/.test(compact)) {
+      return false;
+    }
+    if (compact.indexOf("投降") >= 0) return true;
+    return /\bsurrender\b/i.test(txt);
+  }
+
   function hasOnFootPromptOcr(obs) {
     if (detectOnFootNpcInteractionOcr(obs)) return true;
     const txt = readOcrCombined(obs);
@@ -338,6 +354,7 @@
   function clearDeadEngineGlobals() {
     globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+    globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 0;
     globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
     globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
     globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
@@ -429,13 +446,19 @@
     let sliceGpsSec = 0.0;
     let prevHoodCenter = null;
 
-    // FSM v230b: In-cab (R) hotwire visual probe + optical-flow-immune dead-engine stall detector (`E298 c02..c09` cure!)
+    // FSM v230b + v230q: In-cab (R) hotwire visual probe + dead-engine stall detectors + final 2m garage roll-in commit!
     let hasMovedSinceEntry = Boolean(c.vehicleConfirmedDriven || globalThis.__FSM_VEHICLE_EVER_MOVED__ === true);
     let movedSinceEntrySec = 0.0;
     let qte2HoldSec = 0.0;
     let hotwireRingConfirmStreak = 0;
     let hotwireRingProbeCooldownSec = 0.0;
     let deadEngineStallSec = 0.0;
+    let fastDeadEngineZeroFlowSec = 0.0;
+    let bayHomingLockedSec = 0.0;
+    let lastBayDestAgeSec = 999.0;
+    let lastBayDestBearing = 0.0;
+    let lastBayDestDistNorm = 99.0;
+    let garageRollInCommitUsedSec = 0.0;
 
     // Single-core MPC + CBF state (ZERO competing legacy states!)
     const mpcState = MPC && typeof MPC.createMpcState === "function" ? MPC.createMpcState() : {};
@@ -551,6 +574,10 @@
       closeRoofCreepCooldownSec = 0.0;
       closeRoofCreepSteer = 0.0;
       closeRoofCreepAttempts = 0;
+      fastDeadEngineZeroFlowSec = 0.0;
+      bayHomingLockedSec = 0.0;
+      lastBayDestAgeSec = 999.0;
+      garageRollInCommitUsedSec = 0.0;
     }
 
     function clearAllVehicleAndDeadEngineLatches() {
@@ -562,6 +589,10 @@
       hasMovedSinceEntry = false;
       movedSinceEntrySec = 0.0;
       deadEngineStallSec = 0.0;
+      fastDeadEngineZeroFlowSec = 0.0;
+      bayHomingLockedSec = 0.0;
+      lastBayDestAgeSec = 999.0;
+      garageRollInCommitUsedSec = 0.0;
       boardedNonRedVehicleSec = 0.0;
       confirmedStolenSedanInSeat = false;
       globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
@@ -905,6 +936,7 @@
             vehicleConfirmedDriven = true;
             globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
             deadEngineStallSec = 0.0;
+            fastDeadEngineZeroFlowSec = 0.0;
             clearDeadEngineGlobals();
           }
         } else if (hasMm && mmDiff < 1.2) {
@@ -1220,10 +1252,15 @@
         return buildReturn("survival_recovery:swim_to_shore", { s1: (ctx.obs && ctx.obs.s1) || "on_foot" });
       }
 
+      const surrenderGunpointNow = Boolean(
+        detectSurrenderGunpointOcrV230(obs) ||
+        (S && typeof S.detectSurrenderGunpointOcr === "function" && S.detectSurrenderGunpointOcr(obs))
+      );
       const wantedNow = Boolean(
         obs.isWanted === true ||
         Number(obs.wantedLevel) > 0 ||
         (Array.isArray(obs.s1ActiveStates) && obs.s1ActiveStates.indexOf("is_wanted") >= 0) ||
+        surrenderGunpointNow ||
         (S && typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx))
       );
       const wantedLvl = Math.max(wantedNow ? 1 : 0, Math.floor(readFinite(obs.wantedLevel, 0)));
@@ -1257,13 +1294,14 @@
         }
         const boxInBreakSec = (wantedNow && openRoadWanted) ? 1.5 : 2.0;
         const stayStealthOnRoute = Boolean(
+          !surrenderGunpointNow &&
           blueFlashBoxedSec < 2.0 &&
           effectivelySeated &&
           hasPayNSprayRoute &&
           wantedLvl <= 2 &&
           (policeBoxedInSec + 1e-6) < boxInBreakSec
         );
-        if (destHomingEvadeSuppressSec <= 0 && (wantedNow || blueFlashBoxedSec >= 2.0) && !stayStealthOnRoute) {
+        if ((surrenderGunpointNow || destHomingEvadeSuppressSec <= 0) && (wantedNow || blueFlashBoxedSec >= 2.0) && !stayStealthOnRoute) {
           blueFlashBoxedSec = 0.0;
           policeBoxedInSec = 0.0;
           survivalInterrupts++;
@@ -1431,6 +1469,53 @@
       const bevBfcDead = bev ? readFinite(bev.bestFwdClearM, 0.0) : 0.0;
       const bevFsDead = bev ? readFinite(bev.frontStaticMax, 1.0) : 1.0;
       const bevRevDead = bev ? readFinite(bev.bestRevClearM, 99.0) : 99.0;
+      // FSM v230q (#2673 P0 #2 — E318 c02..c04 100s dead-engine K2 stall cure!):
+      // When commanding forward throttle (`r2 >= 0.20`) on a wide-open forward corridor (`bfc >= 4.0m`, `fs < 0.25`,
+      // `!cmdArcBlocked`) with ZERO real displacement (`mmDiff < 0.05 && flowMag < 0.004 && motion < 0.30`) for `>= 4.0s`
+      // and engine NOT genuinely confirmed running/revving (`obs.engineRunning !== true || !everMovedLatch || rpm < 0.45`),
+      // immediately invoke `k3_needs_hotwire` (`engineNotRunningNeedHotwire: true`, bounded <= 2 attempts/car -> `dead_engine_bailout`)
+      // instead of wasting 100s waiting for 2x `K2_ZERO_MOTION_STOP`! Strictly disjoint from E302 c07 wheel-stop (`flw=0.0066, mot=0.73`).
+      const fastDeadEngineZeroFlowNow = Boolean(
+        s1 === "in_vehicle" &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !inCloseBayNoLockpick &&
+        prevFwdR2 >= 0.20 &&
+        bev &&
+        bevBfcDead >= 4.0 &&
+        bevFsDead < 0.25 &&
+        bev.cmdArcBlocked !== true &&
+        hasMm && mmDiff < 0.05 &&
+        hasFlow && flowMag < 0.004 &&
+        motion < 0.30 &&
+        (obs.engineRunning !== true || !everMovedLatch || (hasAudioRpmDead && Number(audDeadNow.engineRpm) < 0.45))
+      );
+      if ((hasMm && mmDiff >= 1.2) || (hasFlow && flowMag >= 0.012)) {
+        fastDeadEngineZeroFlowSec = 0.0;
+      } else if (fastDeadEngineZeroFlowNow) {
+        fastDeadEngineZeroFlowSec += dt;
+        if ((fastDeadEngineZeroFlowSec + 1e-6) >= 4.0 && exitOnK3) {
+          const fastAttempts = Number(globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__) || 0;
+          fastDeadEngineZeroFlowSec = 0.0;
+          deadEngineStallSec = 0.0;
+          if (fastAttempts >= 2) {
+            return yield* runDeadEngineBailout();
+          }
+          globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = fastAttempts + 1;
+          sawK3 = true;
+          resetMotionStates();
+          return buildReturn("k3_needs_hotwire", {
+            needsHotwire: true,
+            engineNotRunningNeedHotwire: true,
+            fastDeadEngineHotwire: true,
+            openHoodDeadEngine: false,
+            zeroFlowDeadEngine: true,
+          });
+        }
+      } else {
+        fastDeadEngineZeroFlowSec = Math.max(0.0, fastDeadEngineZeroFlowSec - dt * 1.5);
+      }
+
       const openRoadImmobileSitEligible = Boolean(
         s1 === "in_vehicle" &&
         !wantedNow &&
@@ -1608,6 +1693,31 @@
       //      K6-clean camera horizon level-up (`stage: "qte_lockpick", ry: -0.75, r2=0, l2=0`) to restore chase cam!
       //   2) At `>= 5.0s` if STILL unseated `on_foot`: hard-return `on_foot_settle_timeout` cleanly!
       if (s1 === "on_foot" && !effectivelySeated) {
+        // FSM v230q (#2673 P0 #3 — E317 EV1 `投降` police gunpoint on-foot arrest cure!):
+        // NEVER freeze stationary in `pos:v230_onfoot_settle_wait` while `投降` gunpoint prompt is visible on foot!
+        // Break immediately into K6-clean `on_foot` escape sprint along the clearest corridor!
+        if (surrenderGunpointNow) {
+          onFootSettleWaitSec = 0.0;
+          let escLxS = 0.0;
+          if (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9) {
+            let bestDS = -1.0;
+            let bestIdxS = 4;
+            for (let si = 0; si < 9; si++) {
+              const dvS = readFinite(obs.corridorDepth9[si], 0.0);
+              if (dvS > bestDS) { bestDS = dvS; bestIdxS = si; }
+            }
+            escLxS = clamp((bestIdxS - 4) * 0.22, -0.75, 0.75);
+          } else if (bev && Number.isFinite(Number(bev.bestArcSteer))) {
+            escLxS = clamp(Number(bev.bestArcSteer) * 0.75, -0.75, 0.75);
+          }
+          yield {
+            lx: escLxS, ly: -1.0, rx: clamp(escLxS * 0.35, -0.35, 0.35), ry: 0,
+            r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot",
+            tag: "pos:surrender_escape_sprint",
+          };
+          elapsed += dt;
+          continue;
+        }
         onFootSettleWaitSec += dt;
         const canRelevelTopdown = Boolean(
           !onFootSettleRelevelTried &&
@@ -1648,7 +1758,7 @@
       onFootSettleRelevelTried = false;
 
       // =====================================================================
-      // DUTY 5: Verified Open-Bay Pay 'n' Spray Homing
+      // DUTY 5: Verified Open-Bay Pay 'n' Spray Homing + FSM v230q Final 2m Roll-In Commitment
       // =====================================================================
       const hasRoadFrac = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
       const roadFrac = hasRoadFrac ? clamp(Number(obs.roadFrac), 0.0, 1.0) : 0.25;
@@ -1658,6 +1768,34 @@
         bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7 &&
         bev.fwdArcClearM.every((v) => Number.isFinite(Number(v)) && Number(v) <= 2.25)
       );
+      const cd9Bay = Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9 ? obs.corridorDepth9 : null;
+      const uh3Bay = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : null;
+      const hasCd9Bay = Boolean(cd9Bay && Number.isFinite(Number(cd9Bay[4])));
+      const hasUh3Bay = Boolean(uh3Bay && Number.isFinite(Number(uh3Bay[1])));
+      const cd4Bay = hasCd9Bay ? Number(cd9Bay[4]) : 0.0;
+      const cd35MaxBay = hasCd9Bay
+        ? Math.max(readFinite(cd9Bay[3], 0.0), cd4Bay, readFinite(cd9Bay[5], 0.0))
+        : 0.0;
+      const uhMidBay = hasUh3Bay ? Number(uh3Bay[1]) : 0.0;
+      const recentCrashOrScrapeBay = Boolean(
+        obs.audio && typeof obs.audio === "object" && (
+          readFinite(obs.audio.crashImpactPeak1s, 0.0) >= 0.45 ||
+          readFinite(obs.audio.scrapePeak1s, 0.0) >= 0.45
+        )
+      );
+      // STRICT solid-wall safety gate: NEVER commit forward roll-in if center depth is blocked (`cd4 < 0.45`,
+      // far stricter than `< 0.30` solid wall floor!) or `uhMid < 0.45` or crash/scrape occurred!
+      const bayCenterOpenDepthNow = Boolean(
+        hasCd9Bay &&
+        cd4Bay >= 0.45 &&
+        cd35MaxBay >= 0.50 &&
+        (!hasUh3Bay || uhMidBay >= 0.45) &&
+        roadFrac >= 0.15 &&
+        !recentCrashOrScrapeBay
+      );
+      const liveDestBearingBay = (liveDestInMinimap && rt && Number.isFinite(Number(rt.destBearing)))
+        ? Number(rt.destBearing)
+        : 0.0;
       const openBayHomingNow = Boolean(
         liveDestInMinimap &&
         liveDestDistNorm <= 0.45 &&
@@ -1667,6 +1805,60 @@
         (roadFrac >= 0.18 || liveDestDistNorm <= 0.22) &&
         !(bev && bev.cmdArcBlocked === true && bevCmdClr <= 2.25 && liveDestDistNorm > 0.25)
       );
+      if (liveDestInMinimap && liveDestDistNorm <= 0.35) {
+        lastBayDestAgeSec = 0.0;
+        lastBayDestBearing = liveDestBearingBay;
+        lastBayDestDistNorm = liveDestDistNorm;
+      } else {
+        lastBayDestAgeSec += dt;
+      }
+      if (sinceDestInMinimapSec > 4.0 || (liveDestInMinimap && liveDestDistNorm > 0.48) || wantedLvl >= 2) {
+        bayHomingLockedSec = 0.0;
+        garageRollInCommitUsedSec = 0.0;
+      } else if (
+        openBayHomingNow &&
+        liveDestDistNorm <= 0.35 &&
+        Math.abs(liveDestBearingBay) <= 0.45 &&
+        (!hasCd9Bay || cd4Bay >= 0.45) &&
+        (!hasUh3Bay || uhMidBay >= 0.45)
+      ) {
+        bayHomingLockedSec = Math.min(10.0, bayHomingLockedSec + dt);
+      }
+      // FSM v230q (#2673 P0 #1 — E318 c06..c07 `0.5m` nose-in Pay 'n' Spray near-sell cure!):
+      // Once already verified inside `pos:final_garage_homing` (`bayHomingLockedSec >= 0.50s`) aligned with an
+      // OPEN bay (`bayCenterOpenDepthNow`, NEVER overriding real solid center wall `cd4 < 0.30`!):
+      //   (a) Stay committed through brief doorway-lintel/forklift BEV dips (`bfc < 2.0` / `all7Walled` / `cmdArcBlocked`)
+      //       for up to `3.0s` of gentle steady roll-in (`r2 = 0.28`, ZERO `r3` rear peek, ZERO `mpc_clearance_hold` / yield!),
+      //   (b) Bridge 1-frame `destInMinimap=false` flickers (`<= 0.65s`) ONLY while `bevBfc >= 2.5m` (preserving Gate #29 100%!).
+      const garageRollInThresholdNow = Boolean(
+        !openBayHomingNow &&
+        (bayHomingLockedSec + 1e-6) >= 0.50 &&
+        liveDestInMinimap &&
+        liveDestDistNorm <= 0.32 &&
+        Math.abs(liveDestBearingBay) <= 0.42 &&
+        wantedLvl < 2 &&
+        bayCenterOpenDepthNow &&
+        (garageRollInCommitUsedSec + 1e-6) < 3.0
+      );
+      const garageRollInFlickerBridgeNow = Boolean(
+        !openBayHomingNow &&
+        !liveDestInMinimap &&
+        (bayHomingLockedSec + 1e-6) >= 0.50 &&
+        lastBayDestAgeSec <= 0.65 &&
+        lastBayDestDistNorm <= 0.32 &&
+        Math.abs(lastBayDestBearing) <= 0.42 &&
+        bevBfc >= 2.5 &&
+        wantedLvl < 2 &&
+        bayCenterOpenDepthNow &&
+        (garageRollInCommitUsedSec + 1e-6) < 3.0
+      );
+      const garageRollInCommitNow = Boolean(garageRollInThresholdNow || garageRollInFlickerBridgeNow);
+      if (garageRollInCommitNow) {
+        garageRollInCommitUsedSec += dt;
+      } else if (openBayHomingNow && bevBfc >= 4.5 && liveDestInMinimap && liveDestDistNorm <= 0.35 && bayCenterOpenDepthNow) {
+        // Recover roll-in budget cleanly when back on a wide-open aligned bay approach (`bfc >= 4.5m`)!
+        garageRollInCommitUsedSec = Math.max(0.0, garageRollInCommitUsedSec - dt * 1.5);
+      }
 
       // =====================================================================
       // DUTY 6: Single-Core Driving Loop (Topo -> Lattice MPC -> Single CBF -> Slew -> Mutex)
@@ -1676,12 +1868,18 @@
       let isActualBayHoming = false;
       let navSteerForBeacon = readFinite(obs.minimapNavSteer, 0.0);
 
-      if (openBayHomingNow) {
+      if (openBayHomingNow || garageRollInCommitNow) {
         isActualBayHoming = true;
-        const destSteer = clamp(readFinite(rt && rt.destBearing, 0.0) * 1.15, -0.75, 0.75);
+        const activeBayBearing = liveDestInMinimap ? liveDestBearingBay : lastBayDestBearing;
+        const destSteer = garageRollInCommitNow
+          ? clamp(activeBayBearing * 1.15, -0.55, 0.55)
+          : clamp(activeBayBearing * 1.15, -0.75, 0.75);
         act.lx = destSteer;
-        act.r2 = liveDestDistNorm <= 0.18 ? 0.22 : 0.30;
+        act.r2 = garageRollInCommitNow
+          ? (garageRollInFlickerBridgeNow ? 0.26 : 0.28)
+          : (liveDestDistNorm <= 0.18 ? 0.25 : 0.30);
         act.l2 = 0.0;
+        act.buttons = [];
         act.tag = "pos:final_garage_homing";
         interventions++;
       } else if (MPC && typeof MPC.planLatticeMPC === "function") {
@@ -1713,14 +1911,46 @@
           }
         }
 
+        // FSM v230q (#2673 P1 #4 + #2676 Red-Team P1 #1 — E317 c07 Elevated Freeway Overpass Anti-Wrong-Way U-Turn Damping):
+        // Reads LIVE Swift `V3LaneSnapshot` keys (`lane.laneConf`, `lane.rightLaneX` [+ = right], `bev.egoSpeed`/`egoSpeedMps`)
+        // with fallback to legacy `lane.conf`/`lane.offset`/`obs.speedMps`.
+        const laneObjSup = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
+        const laneConfSup = laneObjSup
+          ? ((laneObjSup.laneConf !== undefined && laneObjSup.laneConf !== null) ? readFinite(laneObjSup.laneConf, 0.0) : readFinite(laneObjSup.conf, 0.0))
+          : 0.0;
+        const centerArcClrSup = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 4)
+          ? readFinite(bev.fwdArcClearM[3], 0.0)
+          : 0.0;
+        const bevSpdFwSup = bev ? readFinite(bev.egoSpeed, readFinite(bev.egoSpeedMps, 0.0)) : 0.0;
+        const freewayFastSup = Boolean(
+          (!phantomZeroSpeedSup && bevSpdFwSup >= 10.0) ||
+          (egoInfo.hasEgoField && effEgoSpeedSup >= 0.22) ||
+          (obs.speedMps !== undefined && obs.speedMps !== null && Number.isFinite(Number(obs.speedMps)) && Number(obs.speedMps) >= 10.0)
+        );
+        const freewayOverpassUturnDampSup = Boolean(
+          !liveDestInMinimap &&
+          !wantedNow &&
+          !surrenderGunpointNow &&
+          !(bev && bev.cmdArcBlocked === true) &&
+          centerArcClrSup >= 12.0 &&
+          laneConfSup >= 0.60 &&
+          freewayFastSup &&
+          (obs.gpsUturnNeeded === true || Math.abs(navSteer) >= 0.90)
+        );
+
         // GPS U-turn sustain tracker (Gate 34B & FSM v225k: runs cleanly inside MPC with r2 <= 0.34 & 0 blk55!)
-        if (obs.gpsUturnNeeded === true && gpsConf >= 0.45) {
+        if (!freewayOverpassUturnDampSup && obs.gpsUturnNeeded === true && gpsConf >= 0.45) {
           gpsUturnStreakSec += dt;
         } else {
           gpsUturnStreakSec = 0.0;
         }
-        const gpsUturnActive = Boolean(obs.gpsUturnNeeded === true && gpsConf >= 0.45 && (gpsUturnStreakSec + 1e-6) >= 2.0);
-        if (gpsUturnActive) {
+        const gpsUturnActive = Boolean(!freewayOverpassUturnDampSup && obs.gpsUturnNeeded === true && gpsConf >= 0.45 && (gpsUturnStreakSec + 1e-6) >= 2.0);
+        if (freewayOverpassUturnDampSup) {
+          const laneKeepSup = (laneObjSup && laneObjSup.rightLaneX !== undefined && laneObjSup.rightLaneX !== null && Number.isFinite(Number(laneObjSup.rightLaneX)))
+            ? clamp(Number(laneObjSup.rightLaneX) * 0.18, -0.14, 0.14)
+            : clamp(-readFinite(laneObjSup && laneObjSup.offset, 0.0) * 0.18, -0.14, 0.14);
+          navSteer = clamp(laneKeepSup + clamp(navSteer * 0.18, -0.18, 0.18), -0.26, 0.26);
+        } else if (gpsUturnActive) {
           navSteer = navSteer >= 0 ? 1.0 : -1.0;
         }
         navSteerForBeacon = navSteer;
@@ -1806,15 +2036,21 @@
           postStealGuardLeftSec > 0 &&
           (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.14)
         );
+        const suppressNearBayPeek = Boolean(
+          (liveDestInMinimap && liveDestDistNorm <= 0.35) ||
+          (sinceCloseBaySec <= 3.0 && lastDestDistNorm !== null && lastDestDistNorm <= 0.35) ||
+          (bayHomingLockedSec >= 0.50 && lastBayDestAgeSec <= 3.0)
+        );
         const mpcRes = MPC.planLatticeMPC(obsForMpc, mpcState, {
           vCruiseMps: 20.0,
           fenceDetourActive: summaryFenceDetourActive,
           fenceDetourSign: summaryFenceDetourActive ? Number(fdSt.detourSign || 1) : 0,
-          wantedActive: Boolean(wantedNow || blueFlashLatched),
-          urgentGetaway: Boolean(postMapUrgentSec > 0 || npcYellUrgent || postStealUrgent),
+          wantedActive: Boolean(wantedNow || blueFlashLatched || surrenderGunpointNow),
+          surrenderEscape: surrenderGunpointNow,
+          urgentGetaway: Boolean(postMapUrgentSec > 0 || npcYellUrgent || postStealUrgent || surrenderGunpointNow),
           maxCruiseStepLx: 0.14,
           maxRevL2: 0.42,
-          enableRearPeek: canEmitR3RearPeek(c),
+          enableRearPeek: canEmitR3RearPeek(c) && !suppressNearBayPeek && !surrenderGunpointNow,
         });
 
         const mpcTag = String(mpcRes && mpcRes.tag ? mpcRes.tag : "pos:mpc_lattice_cruise");
@@ -1890,6 +2126,7 @@
         const wheelStopSnagNow = Boolean(
           effectivelySeated &&
           engineRevvingForWheelStop &&
+          !fastDeadEngineZeroFlowNow &&
           !wantedNow &&
           !blueFlashLatched &&
           !inCloseBayNoLockpick &&
@@ -2577,6 +2814,7 @@
     runV230DrivingSupervisor: runV230DrivingSupervisor,
     detectOnFootNpcInteractionOcr: detectOnFootNpcInteractionOcr,
     detectStandingProtagonistDet: detectStandingProtagonistDet,
+    detectSurrenderGunpointOcrV230: detectSurrenderGunpointOcrV230,
     isOnFootFalseInVehicleVeto: isOnFootFalseInVehicleVeto,
   };
 })();

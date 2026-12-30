@@ -37129,6 +37129,252 @@ test("FSM v230p (Gate #58 — E316 c08 24x False in_vehicle On-Foot NPC/Person V
   }
 });
 
+test("FSM v230q (#2673): (1) final 2m Pay 'n' Spray garage roll-in commits <=3.0s across doorway BEV/dest flickers while strictly refusing solid wall cd4<0.30, (2) fast 4.0s dead-engine zero-flow hotwire recovery with bounded 2-attempt cap & wheel-stop immunity, (3) 投降 police gunpoint escape (in-vehicle + on-foot + Pause/Save negative control) & low-flow 2.5s dynCrossYield cap, (4) elevated freeway overpass anti-wrong-way U-turn damping vs surface-street negative control", () => {
+  // (1) Final 2m Pay 'n' Spray garage roll-in commitment + solid center wall (cd4 < 0.30) negative control + 3.0s cap
+  {
+    const hBay = createHost();
+    hBay.sandbox.__FSM_OVERRIDES__ = { stageMasks: { driving: { allowButtons: ["r3"] } } };
+    hBay.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    const openObs = makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 2.0, roadFrac: 0.25,
+      route: { destInMinimap: true, destDistNorm: 0.22, destBearing: 0.12 },
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.68, 0.7, 0.7, 0.7, 0.7],
+      upperHoodLCR: [0.65, 0.68, 0.70],
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 6.5, cmdArcClearM: 6.5, cmdArcBlocked: false, fwdArcClearM: [6, 6.5, 6.5, 6.5, 6.5, 6.5, 6], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, frontStaticMax: 0.0 },
+    });
+    for (let i = 0; i < 8; i++) hBay.tick(openObs);
+    // Doorway lintel/forklift BEV collapse (`bfc=0.5, all7Walled`) with open bay center depth `cd4=0.68`: MUST stay in `pos:final_garage_homing` with r2=0.28, 0 r3 peek!
+    const doorwayDip = Object.assign({}, openObs, {
+      bev: Object.assign({}, openObs.bev, { bestFwdClearM: 0.5, cmdArcClearM: 0.5, cmdArcBlocked: true, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5] }),
+    });
+    const rDip = hBay.tick(doorwayDip);
+    assert.equal(rDip.action.tag, "pos:final_garage_homing");
+    assert.ok(rDip.action.r2 >= 0.25 && rDip.action.r2 <= 0.32 && rDip.action.l2 === 0, `doorway roll-in must emit gentle r2=0.25..0.32, got ${JSON.stringify(rDip.action)}`);
+    assert.equal(rDip.action.buttons.includes("r3"), false, "doorway roll-in MUST NOT emit r3 rear peek");
+    // 1-frame `destInMinimap: false` flicker with `bfc=6.0m`: MUST bridge cleanly in `pos:final_garage_homing`!
+    const flickerObs = Object.assign({}, openObs, { route: { destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 } });
+    const rFlk = hBay.tick(flickerObs);
+    assert.equal(rFlk.action.tag, "pos:final_garage_homing");
+    assert.ok(rFlk.action.r2 >= 0.25 && rFlk.action.l2 === 0);
+    // Negative control: solid center wall `cd4=0.24 < 0.30` MUST immediately drop out of `pos:final_garage_homing` (`r2=0`)!
+    const solidWall = Object.assign({}, doorwayDip, {
+      corridorDepth9: [0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24],
+      upperHoodLCR: [0.24, 0.22, 0.24],
+      bev: Object.assign({}, doorwayDip.bev, { frontStaticMax: 0.90 }),
+    });
+    const rWall = hBay.tick(solidWall);
+    assert.notEqual(rWall.action.tag, "pos:final_garage_homing", "solid center wall cd4<0.30 MUST NOT remain in final_garage_homing");
+    assert.equal(rWall.action.r2, 0.0, "solid center wall cd4<0.30 MUST obey CBF r2=0");
+  }
+
+  // (2) Fast 4.0s dead-engine zero-flow -> k3_needs_hotwire + bounded 2-attempt cap -> dead_engine_bailout + wheel-stop immunity
+  {
+    const hDead = createHost();
+    const deadBev = { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [6.2, 7.5, 7.5, 7.5, 7.5, 7.5, 6.2], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, frontStaticMax: 0.0 };
+    const reasons = [];
+    for (let att = 0; att < 3; att++) {
+      hDead.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true });
+      let el = 0, revTicks = 0;
+      for (let i = 0; i < 60; i++) {
+        const r = hDead.tick(makeObs({
+          dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.04,
+          minimapDiff: 0.01, flowMagMean: 0.002, egoSpeed: 0.09, minimapGpsConf: 1.0,
+          audio: { engineRpm: 0.18 }, bev: deadBev,
+        }));
+        if (r.done) {
+          reasons.push({ reason: r.result.reason, fastHw: r.result.fastDeadEngineHotwire, el: Number(el.toFixed(2)), revTicks });
+          break;
+        }
+        if (r.action.tag === "pos:mpc_gentle_reverse") revTicks++;
+        el += 0.10;
+      }
+    }
+    assert.equal(reasons.length, 3);
+    assert.equal(reasons[0].reason, "k3_needs_hotwire");
+    assert.equal(reasons[0].fastHw, true);
+    assert.ok(reasons[0].el >= 3.9 && reasons[0].el <= 4.5, `fast dead-engine hotwire must trigger ~4.1s, got ${reasons[0].el}s`);
+    assert.equal(reasons[0].revTicks, 0, "dead-engine sit MUST NOT waste wheel-stop reverses before 4.0s hotwire");
+    assert.equal(reasons[1].reason, "k3_needs_hotwire");
+    assert.equal(reasons[2].reason, "dead_engine_bailout", "3rd consecutive failed fast hotwire must bail cleanly via dead_engine_bailout");
+
+    // Negative control: real revving wheel-stop snag (`flw=0.0065, mm=0.08, mot=0.75, rpm=0.28`) STILL reverses at 3.0s without false hotwire!
+    const hWs = createHost();
+    hWs.start("opt_a_toggle_shield", { durationSec: 7.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true });
+    let wsRev = 0, wsDone = null;
+    for (let i = 0; i < 65; i++) {
+      const r = hWs.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.75,
+        minimapDiff: 0.08, flowMagMean: 0.0065, egoSpeed: 0.05, minimapGpsConf: 1.0,
+        audio: { engineRpm: 0.28 }, bev: deadBev,
+      }));
+      if (r.done) { wsDone = r.result; break; }
+      if (r.action.tag === "pos:mpc_gentle_reverse") wsRev++;
+    }
+    assert.ok(wsRev >= 10, `real wheel-stop snag MUST still trigger mpc_gentle_reverse, got ${wsRev}`);
+    assert.ok(!wsDone || wsDone.reason !== "k3_needs_hotwire", `real wheel-stop snag MUST NOT trigger false k3_needs_hotwire, got ${wsDone && wsDone.reason}`);
+  }
+
+  // (3) `投降` police gunpoint escape (in-vehicle + on-foot + Pause/Save menu negative control) + low-flow 2.5s dynCrossYield cap
+  {
+    const hSurr = createHost();
+    const S = hSurr.sandbox.__FSM_SURVIVAL_SF__;
+    const MPC = hSurr.sandbox.__FSM_LATTICE_MPC__;
+    assert.equal(S.detectSurrenderGunpointOcr({ s1: "in_vehicle", v3LiveOCRSample: ["投降"] }), true);
+    assert.equal(S.isWantedNow({ s1: "on_foot", wantedLevel: 0, v3LiveOCRSample: ["投降"] }, hSurr.ctx), true);
+    // Negative controls: Pause/Save/Map menus with `投降` MUST NOT trigger escape!
+    assert.equal(S.detectSurrenderGunpointOcr({ s1: "in_vehicle", v3LiveOCRSample: ["儲存遊戲", "投降"] }), false);
+    assert.equal(S.detectSurrenderGunpointOcr({ s1: "menu", v3LiveOCRSample: ["投降"] }), false);
+    assert.equal(S.detectSurrenderGunpointOcr({ s1: "map", v3LiveOCRSample: ["投降"] }), false);
+
+    // On-foot `投降` with `enableSurvivalInterrupts: false` MUST break `v230_onfoot_settle_wait` into sprint!
+    hSurr.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: false, enableSurvivalInterrupts: false, exitOnStateChange: false });
+    const rFoot = hSurr.tick(makeObs({
+      dt: 0.05, s1: "on_foot", wantedLevel: 0, v3LiveOCRSample: ["投降"],
+      corridorDepth9: [0.4, 0.5, 0.6, 0.7, 0.9, 0.7, 0.6, 0.5, 0.4],
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 7.5, cmdArcClearM: 7.5 },
+    }));
+    assert.equal(rFoot.action.tag, "pos:surrender_escape_sprint");
+    assert.equal(rFoot.action.stage, "on_foot");
+    assert.equal(rFoot.action.ly, -1.0);
+    assert.ok(rFoot.action.buttons.includes("cross"));
+    assert.equal(rFoot.flags.lastMaskedInputs.length, 0);
+
+    // In-vehicle `投降` MUST bypass `dynCrossYield` (`l2=0`) and floor open-arc escape (`r2>=0.45`)!
+    const outSurrVeh = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", v3LiveOCRSample: ["投降"], flowMagMean: 0.008, minimapDiff: 2.0, egoSpeed: 0.12,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8j", egoSpeed: 5.0, bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false,
+        fwdArcClearM: [6.2, 7.5, 7.5, 7.5, 7.5, 7.5, 6.2],
+        tracks: [{ cls: 0, id: 1, ttcSec: 1.2, vx: -3.5, vy: 0.0, x: 3.0, y: 6.0 }],
+      },
+    }, MPC.createMpcState(), {});
+    assert.equal(outSurrVeh.l2, 0.0);
+    assert.ok(outSurrVeh.r2 >= 0.45, `in-vehicle 投降 must floor open-arc escape r2>=0.45, got ${outSurrVeh.r2}`);
+
+    // Red-Team #2676 P1 #2: Near Pay 'n' Spray (`90 公尺`, `destInMinimap: true`, `wantedLevel: 0`, `siren: 0.08`) + `投降`
+    // MUST stay inside ONE `evade_police_sf` call (`evadeCalls === 1, handoffs === 0`, ZERO 0.5s ping-pong!)
+    const hPp = createHost({
+      extraScripts: [
+        `(function(){ const _orig = __skills.evade_police_sf; globalThis.__PP_EV__ = 0; globalThis.__PP_HO__ = 0; registerSkill("evade_police_sf", function*(c2, o2){ globalThis.__PP_EV__++; const res = yield* _orig(c2, o2); if (res && res.reason === "paynspray_dest_homing_handoff") globalThis.__PP_HO__++; return res; }); })();`,
+      ],
+    });
+    hPp.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    for (let k = 0; k < 40; k++) {
+      const r = hPp.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.0, minimapDiff: 4.0, flowMagMean: 0.015,
+        egoSpeed: 0.14, minimapGpsConf: 0.90, wantedLevel: 0,
+        v3LiveOCRSample: ["投降", "90 公尺"],
+        audio: { siren: 0.08, engineRpm: 0.65 },
+        route: { destInMinimap: true, destDistNorm: 0.35, destBearing: 0.10, destOnCooldown: false },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 9.0, cmdArcClearM: 9.0, cmdArcBlocked: false, fwdArcClearM: [7, 8, 9, 9, 9, 8, 7], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, egoSpeed: 6.0 },
+      }));
+      if (r.done) break;
+    }
+    assert.equal(hPp.sandbox.__PP_EV__, 1, `near-bay 投降 MUST NOT ping-pong evade_police_sf, got evadeCalls=${hPp.sandbox.__PP_EV__}`);
+    assert.equal(hPp.sandbox.__PP_HO__, 0, `near-bay 投降 MUST emit 0 paynspray_dest_homing_handoffs, got ${hPp.sandbox.__PP_HO__}`);
+
+    // Red-Team #2676 P1 #3: On-foot `投降` pullout right beside open door (`engineRunning: true, egoCarVisible: true, cov: 0.50`)
+    // MUST immediately drop into `pos:evade_police_sprint` with ZERO on-foot `r2 > 0` or `l2 > 0` driving ticks!
+    const hPull = createHost();
+    hPull.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+    for (let k = 0; k < 10; k++) {
+      hPull.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, wantedLevel: 0, v3LiveOCRSample: ["投降"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.50 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 7.5, cmdArcClearM: 7.5, egoSpeed: 4.0 },
+      }));
+    }
+    let pullFootDrive = 0, pullFootSprint = 0;
+    for (let k = 0; k < 10; k++) {
+      const r = hPull.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: true, wantedLevel: 0, v3LiveOCRSample: ["投降"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.50 },
+        corridorDepth9: [0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6, 0.5],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 7.5, cmdArcClearM: 7.5, egoSpeed: 0.0 },
+      }));
+      if (r.done) break;
+      if (r.action.r2 > 0.01 || r.action.l2 > 0.01) pullFootDrive++;
+      if (r.action.tag === "pos:evade_police_sprint") pullFootSprint++;
+    }
+    assert.equal(pullFootDrive, 0, `on-foot 投降 pullout beside door (engineRunning=true, cov=0.50) MUST emit 0 r2/l2 ticks, got ${pullFootDrive}`);
+    assert.ok(pullFootSprint >= 8, `on-foot 投降 pullout MUST immediately sprint, got ${pullFootSprint}`);
+
+    // Low-flow 2.5s `dynCrossYield` cap when noisy `bev.egoSpeed=8.5m/s` + `flow=0.0065` on open `>=6.0m` road
+    const stY = MPC.createMpcState();
+    let yCnt = 0, releasedAt = -1;
+    for (let k = 0; k < 70; k++) {
+      const o = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", flowMagMean: 0.0065, minimapDiff: 2.0, egoSpeed: 0.14,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j", egoSpeed: 8.5, bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false,
+          fwdArcClearM: [6.2, 7.5, 7.5, 7.5, 7.5, 7.5, 6.2],
+          tracks: [{ cls: 0, id: 200 + k, ttcSec: 1.2, vx: -3.5, vy: 0.0, x: 4.0 - (k % 5) * 0.25, y: 6.5 }],
+        },
+      }, stY, {});
+      if (o.tag === "pos:mpc_traffic_yield") yCnt++;
+      else if (yCnt > 0 && releasedAt < 0) releasedAt = k * 0.05;
+    }
+    assert.ok(releasedAt >= 2.40 && releasedAt <= 2.65, `low-flow dynCrossYield cap must release at ~2.5s, got ${releasedAt}s (yCnt=${yCnt})`);
+  }
+
+  // (4) Elevated freeway overpass anti-wrong-way U-turn damping (LIVE Swift `laneConf` & `rightLaneX` + `bev.egoSpeed`!)
+  // vs surface-street & destInMinimap negative controls
+  {
+    const hFw = createHost();
+    const MPC = hFw.sandbox.__FSM_LATTICE_MPC__;
+    const stFw = MPC.createMpcState();
+    let maxFwLx = 0, lastFwLx = 0;
+    for (let k = 0; k < 20; k++) {
+      const o = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.28, minimapGpsConf: 1.0, minimapNavSteer: -1.0, gpsUturnNeeded: true,
+        lane: { laneConf: 0.85, rightLaneX: 0.45 }, route: { destInMinimap: false },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", cmdArcBlocked: false, cmdArcClearM: 16.0, bestFwdClearM: 16.0, fwdArcClearM: [10, 12, 14, 16, 14, 12, 10], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, egoSpeed: 14.0 },
+      }, stFw, {});
+      if (Math.abs(o.lx) > maxFwLx) maxFwLx = Math.abs(o.lx);
+      lastFwLx = o.lx;
+    }
+    assert.ok(maxFwLx <= 0.35, `wide-open freeway overpass (live Swift laneConf/rightLaneX) MUST damp hard -1.0 U-turn to |lx|<=0.35, got ${maxFwLx}`);
+    // Verify positive rightLaneX sign (+0.45 biases RIGHT toward off-ramp, NOT inverted left!):
+    const stFwR = MPC.createMpcState();
+    let lastFwRLx = 0;
+    for (let k = 0; k < 15; k++) {
+      const oR = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.28, minimapGpsConf: 1.0, minimapNavSteer: 1.0, gpsUturnNeeded: true,
+        lane: { laneConf: 0.85, rightLaneX: 0.45 }, route: { destInMinimap: false },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", cmdArcBlocked: false, cmdArcClearM: 16.0, bestFwdClearM: 16.0, fwdArcClearM: [10, 12, 14, 16, 14, 12, 10], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, egoSpeed: 14.0 },
+      }, stFwR, {});
+      lastFwRLx = oR.lx;
+    }
+    assert.ok(lastFwRLx > lastFwLx && lastFwRLx <= 0.35, `positive rightLaneX (+0.45) + right nav (+1.0) must keep damped right bias, got left=${lastFwLx} right=${lastFwRLx}`);
+
+    // Negative control 1: surface street (`arc[3]=7.5m, laneConf=0.20, egoSpeed=0.11`) MUST still allow sharp U-turn!
+    const stSf = MPC.createMpcState();
+    let maxSfLx = 0;
+    for (let k = 0; k < 20; k++) {
+      const o = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.11, minimapGpsConf: 1.0, minimapNavSteer: -1.0, gpsUturnNeeded: true,
+        lane: { laneConf: 0.20, rightLaneX: 0.0 }, route: { destInMinimap: false },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, egoSpeed: 4.5 },
+      }, stSf, {});
+      if (Math.abs(o.lx) > maxSfLx) maxSfLx = Math.abs(o.lx);
+    }
+    assert.ok(maxSfLx >= 0.75, `surface-street U-turn negative control MUST remain allowed (|lx|>=0.75), got ${maxSfLx}`);
+
+    // Negative control 2: approaching Pay 'n' Spray (`destInMinimap: true`) MUST NOT damp!
+    const stDst = MPC.createMpcState();
+    let maxDstLx = 0;
+    for (let k = 0; k < 20; k++) {
+      const o = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.28, minimapGpsConf: 1.0, minimapNavSteer: -1.0, gpsUturnNeeded: true,
+        lane: { laneConf: 0.85, rightLaneX: 0.45 }, route: { destInMinimap: true, destDistNorm: 0.60 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", cmdArcBlocked: false, cmdArcClearM: 16.0, bestFwdClearM: 16.0, fwdArcClearM: [10, 12, 14, 16, 14, 12, 10], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, egoSpeed: 14.0 },
+      }, stDst, {});
+      if (Math.abs(o.lx) > maxDstLx) maxDstLx = Math.abs(o.lx);
+    }
+    assert.ok(maxDstLx >= 0.75, `destInMinimap:true Pay 'n' Spray turn MUST NOT be damped, got ${maxDstLx}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

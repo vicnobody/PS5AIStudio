@@ -9100,6 +9100,378 @@ function runFixture58E316FalseInVehAndSkyZenith() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 59: FSM v230q (`E318 c06..c07` Final 2m Garage Roll-In + `E318 c02` Fast 4s Dead-Engine Hotwire +
+//             `E317 EV1` `投降` Gunpoint Escape & Low-Flow 2.5s Yield Cap + P1 Freeway Overpass U-Turn Damping)
+// ============================================================================
+function runFixture59E318GarageNearSellDeadEngineAndSurrender() {
+  const rows = loadFixtureRows("59_e318_garage_nearsell_dead_engine_and_surrender.jsonl.gz");
+  const garageRows = rows.filter((r) => r.seg === "c06_c07_garage_nearsell");
+  const deadEngRows = rows.filter((r) => r.seg === "c02_dead_engine_stall");
+  const surrRows = rows.filter((r) => r.seg === "e317_ev1_surrender");
+  const fwYieldRows = rows.filter((r) => r.seg === "e317_ev1_freeway_yield");
+  const stats = {
+    rowsReplayed: rows.length,
+    doorHomingTicks: 0,
+    doorRearPeekTicks: 0,
+    doorYieldTicks: 0,
+    doorHoldTicks: 0,
+    solidWallHomingLeaks: 0,
+    commitCapReleasedOk: false,
+    c02FastHwReason: "",
+    c02FastHwSec: 999,
+    c02FastHwRevTicks: 0,
+    c02BailoutCapOk: false,
+    surrEvadeCalls: 0,
+    surrSprintTicks: 0,
+    surrOnFootDriveTicks: 0,
+    surrSettleWaitTicks: 0,
+    surrYieldL2Ticks: 0,
+    surrNearBayPingPongOk: false,
+    surrInVehEscapeOk: false,
+    surrMenuNegOk: false,
+    lowFlowYieldCappedOk: false,
+    freewayMaxAbsLx: 0,
+    freewayMpcSwiftMaxAbsLx: 0,
+    freewayUturnTagTicks: 0,
+    surfaceUturnAllowedOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 59A: Real E318 c06..c07 18m -> 0.5m nose-in Pay 'n' Spray doorway roll-in + solid center-wall safety + 3.0s cap
+  {
+    const sb = createSandbox();
+    sb.sandbox.__FSM_OVERRIDES__ = { stageMasks: { driving: { allowButtons: ["r3"] } } };
+    const gen = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 40.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false, exitOnK3: true,
+    });
+    let lastT = null;
+    for (let i = 0; i < garageRows.length; i++) {
+      const r = garageRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.5) ? Math.min(t - lastT, 0.25) : 0.17;
+      lastT = t;
+      const obs = Object.assign({}, r, {
+        dt, s1: r.s1State || "in_vehicle", engineRunning: true, motion: Number(r.motionEma || 0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb.ctx.obs = obs;
+      sb.ctx.stepCount = i;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      // Real doorway roll-in slice: c67[168..181] -> garageRows[99..112] (14 frames)
+      if (i >= 99 && i <= 112) {
+        if (act.tag === "pos:final_garage_homing" && Number(act.r2) >= 0.25 && Number(act.l2) === 0) stats.doorHomingTicks++;
+        if (act.tag === "pos:mpc_rear_peek" || (Array.isArray(act.buttons) && act.buttons.includes("r3"))) stats.doorRearPeekTicks++;
+        if (act.tag === "pos:mpc_traffic_yield") stats.doorYieldTicks++;
+        if (act.tag === "pos:mpc_clearance_hold") stats.doorHoldTicks++;
+      }
+      const cd4 = Array.isArray(r.corridorDepth9) ? Number(r.corridorDepth9[4]) : 1.0;
+      if (cd4 < 0.30 && act.tag === "pos:final_garage_homing" && Number(act.r2) > 0.01) {
+        stats.solidWallHomingLeaks++;
+      }
+    }
+
+    // Solid center-wall negative control (cd4=0.22 < 0.30 after homing lock) + 3.0s bounded roll-in cap
+    const sbWall = createSandbox();
+    const gW = sbWall.skills.get("opt_a_toggle_shield")(sbWall.ctx, {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    const baseOpen = {
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 2.0, roadFrac: 0.28,
+      route: { destInMinimap: true, destDistNorm: 0.24, destBearing: 0.08 },
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.70, 0.7, 0.7, 0.7, 0.7],
+      upperHoodLCR: [0.7, 0.70, 0.7],
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 6.5, cmdArcClearM: 6.5, cmdArcBlocked: false, fwdArcClearM: [6, 6.5, 6.5, 6.5, 6.5, 6.5, 6], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, frontStaticMax: 0.0 },
+    };
+    for (let k = 0; k < 8; k++) { sbWall.ctx.obs = baseOpen; const s = gW.next(); if (!s.done) checkActionInvariants(sbWall.sandbox, sbWall.ctx, baseOpen, s.value, stats); }
+    // Now hit real solid wall (cd4=0.22, uhMid=0.20, bfc=0.5) -> MUST NOT stay in final_garage_homing!
+    const wallObs = Object.assign({}, baseOpen, {
+      corridorDepth9: [0.22, 0.22, 0.22, 0.22, 0.22, 0.22, 0.22, 0.22, 0.22],
+      upperHoodLCR: [0.22, 0.20, 0.22],
+      bev: Object.assign({}, baseOpen.bev, { bestFwdClearM: 0.5, cmdArcClearM: 0.5, cmdArcBlocked: true, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], frontStaticMax: 0.88 }),
+    });
+    for (let k = 0; k < 6; k++) {
+      sbWall.ctx.obs = wallObs;
+      const s = gW.next();
+      if (s.done) break;
+      const a = checkActionInvariants(sbWall.sandbox, sbWall.ctx, wallObs, s.value, stats);
+      if (a.tag === "pos:final_garage_homing" && Number(a.r2) > 0.01) stats.solidWallHomingLeaks++;
+    }
+    // Now verify 3.0s bounded roll-in cap releases cleanly after 3.0s of bfc=0.5 even when cd4=0.68
+    const sbCap = createSandbox();
+    const gC = sbCap.skills.get("opt_a_toggle_shield")(sbCap.ctx, {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let k = 0; k < 8; k++) { sbCap.ctx.obs = baseOpen; gC.next(); }
+    const doorwayObs = Object.assign({}, baseOpen, {
+      bev: Object.assign({}, baseOpen.bev, { bestFwdClearM: 0.5, cmdArcClearM: 0.5, cmdArcBlocked: true, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5] }),
+    });
+    let commitTicks = 0, releasedAfterCap = false;
+    for (let k = 0; k < 42; k++) {
+      sbCap.ctx.obs = doorwayObs;
+      const s = gC.next();
+      if (s.done) break;
+      const a = checkActionInvariants(sbCap.sandbox, sbCap.ctx, doorwayObs, s.value, stats);
+      if (a.tag === "pos:final_garage_homing" && Number(a.r2) >= 0.25) commitTicks++;
+      else if (k >= 31) releasedAfterCap = true;
+    }
+    stats.commitCapReleasedOk = Boolean(commitTicks >= 28 && commitTicks <= 32 && releasedAfterCap);
+  }
+
+  // Part 59B: Real E318 c02 dead-engine stall (even with stale engineRunning:true & vehicleConfirmedDriven:true!) + bounded 2-attempt cap
+  {
+    const sb = createSandbox();
+    const gen = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 20.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true, exitOnStateChange: true,
+    });
+    let lastT = null, el = 0;
+    for (let i = 0; i < deadEngRows.length; i++) {
+      const r = deadEngRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.5) ? Math.min(t - lastT, 0.25) : 0.25;
+      lastT = t;
+      const obs = Object.assign({}, r, {
+        dt, s1: "in_vehicle", engineRunning: true, motion: Number(r.motionEma || 0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb.ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        stats.c02FastHwReason = String((st.value && st.value.reason) || "");
+        stats.c02FastHwSec = Number(el.toFixed(2));
+        break;
+      }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:mpc_gentle_reverse") stats.c02FastHwRevTicks++;
+      el += dt;
+    }
+
+    // Bounded attempt cap (2 fast hotwire triggers -> 3rd triggers dead_engine_bailout via 4x K6 triangle!)
+    const sbCap = createSandbox();
+    const cleanDeadRow = deadEngRows[12];
+    const reasonsCap = [];
+    let bailTriCap = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const gA = sbCap.skills.get("opt_a_toggle_shield")(sbCap.ctx, {
+        durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true, exitOnStateChange: true,
+      });
+      for (let k = 0; k < 40; k++) {
+        const obs = Object.assign({}, cleanDeadRow, {
+          dt: 0.20, s1: "in_vehicle", engineRunning: false, motion: 0.04,
+          minimapDiff: 0.01, flowMagMean: 0.002, bev: Object.assign({}, cleanDeadRow.bev25cm),
+        });
+        sbCap.ctx.obs = obs;
+        const st = gA.next();
+        if (st.done) { reasonsCap.push(String((st.value && st.value.reason) || "")); break; }
+        const act = checkActionInvariants(sbCap.sandbox, sbCap.ctx, obs, st.value, stats);
+        if (act.tag === "pos:dead_engine_bailout_tri" && Array.isArray(act.buttons) && act.buttons.includes("triangle")) bailTriCap++;
+      }
+    }
+    stats.c02BailoutCapOk = Boolean(
+      reasonsCap.length === 3 &&
+      reasonsCap[0] === "k3_needs_hotwire" &&
+      reasonsCap[1] === "k3_needs_hotwire" &&
+      reasonsCap[2] === "dead_engine_bailout" &&
+      bailTriCap >= 4
+    );
+  }
+
+  // Part 59C: Real E317 EV1 `投降` police gunpoint escape (with `engineRunning: true` & seated prime so Red-Team P1 #3
+  // `egoCarCrossModalEv` pullout is strictly tested!) + near-bay `90m` no-ping-pong (Red-Team P1 #2) + Pause/Save neg + low-flow 2.5s yield cap
+  {
+    const sb = createSandbox();
+    const origEv = sb.skills.get("evade_police_sf");
+    const wrappedEv = function* (c2, o2) {
+      stats.surrEvadeCalls++;
+      return yield* origEv(c2, o2);
+    };
+    sb.sandbox.registerSkill("evade_police_sf", wrappedEv);
+    sb.skills.set("evade_police_sf", wrappedEv);
+    const gen = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    // Prime >= 0.85s seated in_vehicle with engineRunning: true BEFORE E317 EV1 `投降` pullout (`f=1146..1153` cov=0.32..0.50!)
+    for (let p = 0; p < 10; p++) {
+      const r0 = surrRows[6];
+      const obsP = Object.assign({}, r0, {
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 2.0,
+        bev: Object.assign({}, r0.bev25cm, { egoSpeed: 4.0, bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false }),
+      });
+      sb.ctx.obs = obsP;
+      sb.ctx.stepCount = p;
+      const st = gen.next();
+      if (st.done) break;
+      checkActionInvariants(sb.sandbox, sb.ctx, obsP, st.value, stats);
+    }
+    for (let i = 6; i < surrRows.length; i++) {
+      const r = surrRows[i];
+      const s1Cur = r.s1State || "on_foot";
+      const obs = Object.assign({}, r, {
+        dt: 0.033, s1: s1Cur, engineRunning: true, motion: Number(r.motionEma || 0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb.ctx.obs = obs;
+      sb.ctx.stepCount = 20 + i;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:evade_police_sprint" || act.tag === "pos:surrender_escape_sprint") stats.surrSprintTicks++;
+      if (s1Cur === "on_foot" && (Number(act.r2) > 0.01 || Number(act.l2) > 0.01)) stats.surrOnFootDriveTicks++;
+      if (act.tag === "pos:v230_onfoot_settle_wait") stats.surrSettleWaitTicks++;
+      if (act.tag === "pos:mpc_traffic_yield" && Number(act.l2) > 0.01) stats.surrYieldL2Ticks++;
+    }
+
+    // Red-Team #2676 P1 #2: Near Pay 'n' Spray (`90 公尺`, `destInMinimap: true`, `wantedLevel: 0`, `siren: 0.08`) + `投降`
+    // MUST stay inside ONE `evade_police_sf` call (`evadeCalls === 1, handoffs === 0`) — ZERO 0.5s ping-pong!
+    const sbPp = createSandbox();
+    let ppEvCalls = 0, ppHandoffs = 0;
+    const origEvPp = sbPp.skills.get("evade_police_sf");
+    const wrapEvPp = function* (c2, o2) {
+      ppEvCalls++;
+      const res = yield* origEvPp(c2, o2);
+      if (res && res.reason === "paynspray_dest_homing_handoff") ppHandoffs++;
+      return res;
+    };
+    sbPp.sandbox.registerSkill("evade_police_sf", wrapEvPp);
+    sbPp.skills.set("evade_police_sf", wrapEvPp);
+    const gPp = sbPp.skills.get("opt_a_toggle_shield")(sbPp.ctx, {
+      durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let k = 0; k < 40; k++) {
+      const obsPp = {
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.0, minimapDiff: 4.0, flowMagMean: 0.015,
+        egoSpeed: 0.14, minimapGpsConf: 0.90, wantedLevel: 0,
+        v3LiveOCRSample: ["投降", "90 公尺"],
+        audio: { siren: 0.08, engineRpm: 0.65 },
+        route: { destInMinimap: true, destDistNorm: 0.35, destBearing: 0.10, destOnCooldown: false },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 9.0, cmdArcClearM: 9.0, cmdArcBlocked: false, fwdArcClearM: [7, 8, 9, 9, 9, 8, 7], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, egoSpeed: 6.0 },
+      };
+      sbPp.ctx.obs = obsPp;
+      sbPp.ctx.stepCount = k;
+      const st = gPp.next();
+      if (st.done) break;
+      checkActionInvariants(sbPp.sandbox, sbPp.ctx, obsPp, st.value, stats);
+    }
+    stats.surrNearBayPingPongOk = Boolean(ppEvCalls === 1 && ppHandoffs === 0);
+
+    // In-vehicle `投降` MPC escape + Pause/Save menu negative control
+    const sbM = createSandbox();
+    const MPC = sbM.sandbox.__FSM_LATTICE_MPC__;
+    const S = sbM.sandbox.__FSM_SURVIVAL_SF__;
+    const surrVehRow = surrRows[6];
+    const outVeh = MPC.planLatticeMPC(Object.assign({}, surrVehRow, {
+      dt: 0.05, s1: "in_vehicle", flowMagMean: 0.008, minimapDiff: 2.0, egoSpeed: 0.10,
+      v3LiveOCRSample: ["投降"],
+      bev: Object.assign({}, surrVehRow.bev25cm, {
+        egoSpeed: 4.5, bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false,
+        fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25],
+        tracks: [{ cls: 0, id: 77, ttcSec: 1.2, vx: -3.5, vy: 0.0, x: 3.0, y: 6.0 }],
+      }),
+    }), MPC.createMpcState(), {});
+    checkActionInvariants(sbM.sandbox, sbM.ctx, { s1: "in_vehicle" }, outVeh, stats);
+    stats.surrInVehEscapeOk = Boolean(Number(outVeh.l2) === 0 && Number(outVeh.r2) >= 0.45 && outVeh.tag === "pos:mpc_wanted_open_escape");
+
+    const pauseMenuSurr = { s1: "in_vehicle", v3LiveOCRSample: ["儲存遊戲", "投降"] };
+    const mapMenuSurr = { s1: "menu", v3LiveOCRSample: ["投降"] };
+    stats.surrMenuNegOk = Boolean(
+      S.detectSurrenderGunpointOcr(pauseMenuSurr) === false &&
+      S.isWantedNow(pauseMenuSurr, sbM.ctx) === false &&
+      S.detectSurrenderGunpointOcr(mapMenuSurr) === false &&
+      S.isWantedNow(mapMenuSurr, sbM.ctx) === false
+    );
+
+    // Real E317 EV1 freeway yield slice with noisy bev.egoSpeed=8.5m/s + flow=0.0065 + open >=6.0m road -> capped at 2.5s!
+    const stY = MPC.createMpcState();
+    let yTicks = 0, releasedSec = -1;
+    const baseFwY = fwYieldRows[0] || surrRows[0];
+    for (let k = 0; k < 75; k++) {
+      const obsY = Object.assign({}, baseFwY, {
+        dt: 0.05, s1: "in_vehicle", flowMagMean: 0.0065, minimapDiff: 2.0, egoSpeed: 0.14,
+        bev: Object.assign({}, baseFwY.bev25cm, {
+          egoSpeed: 8.5, bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false,
+          fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25],
+          tracks: [{ cls: 0, id: 100 + k, ttcSec: 1.2, vx: -3.5, vy: 0.0, x: 4.0 - (k % 5) * 0.25, y: 6.5 }],
+        }),
+      });
+      const oY = MPC.planLatticeMPC(obsY, stY, {});
+      checkActionInvariants(sbM.sandbox, sbM.ctx, obsY, oY, stats);
+      if (oY.tag === "pos:mpc_traffic_yield") yTicks++;
+      else if (yTicks > 0 && releasedSec < 0) releasedSec = Number((k * 0.05).toFixed(2));
+    }
+    stats.lowFlowYieldCappedOk = Boolean(yTicks >= 45 && yTicks <= 52 && releasedSec >= 2.40 && releasedSec <= 2.65);
+  }
+
+  // Part 59D: P1 #4 Elevated Freeway Overpass Anti-Wrong-Way U-Turn Damping (real Swift `laneConf`/`rightLaneX` + `bev.egoSpeed`!)
+  // vs Surface-Street Negative Control
+  {
+    const sbF = createSandbox();
+    const MPCf = sbF.sandbox.__FSM_LATTICE_MPC__;
+    const stMpcFw = MPCf.createMpcState();
+    for (let k = 0; k < 25; k++) {
+      const oM = MPCf.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.28, minimapGpsConf: 1.0, minimapNavSteer: -1.0, gpsUturnNeeded: true,
+        lane: { laneConf: 0.85, rightLaneX: 0.45 }, route: { destInMinimap: false },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j", cmdArcBlocked: false, cmdArcClearM: 16.0, bestFwdClearM: 16.0,
+          fwdArcClearM: [10, 12, 14, 16, 14, 12, 10], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, egoSpeed: 14.0,
+        },
+      }, stMpcFw, {});
+      if (Math.abs(Number(oM.lx || 0)) > stats.freewayMpcSwiftMaxAbsLx) stats.freewayMpcSwiftMaxAbsLx = Number(Math.abs(Number(oM.lx || 0)).toFixed(3));
+    }
+
+    const gF = sbF.skills.get("opt_a_toggle_shield")(sbF.ctx, {
+      durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let k = 0; k < 55; k++) {
+      const obsF = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.28, motion: 5.0, minimapDiff: 8.0, flowMagMean: 0.025,
+        minimapGpsConf: 1.0, minimapNavSteer: -1.0, gpsUturnNeeded: true,
+        lane: { laneConf: 0.85, rightLaneX: 0.45 }, route: { destInMinimap: false },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j", cmdArcBlocked: false, cmdArcClearM: 16.0, bestFwdClearM: 16.0,
+          fwdArcClearM: [10, 12, 14, 16, 14, 12, 10], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, egoSpeed: 14.0,
+        },
+      };
+      sbF.ctx.obs = obsF;
+      const st = gF.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbF.sandbox, sbF.ctx, obsF, st.value, stats);
+      if (Math.abs(Number(act.lx || 0)) > stats.freewayMaxAbsLx) stats.freewayMaxAbsLx = Number(Math.abs(Number(act.lx || 0)).toFixed(3));
+      if (act.tag === "pos:gps_uturn_turn") stats.freewayUturnTagTicks++;
+    }
+
+    const sbS = createSandbox();
+    const gS = sbS.skills.get("opt_a_toggle_shield")(sbS.ctx, {
+      durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    let maxSurfAbsLx = 0, surfUturnTicks = 0;
+    for (let k = 0; k < 55; k++) {
+      const obsS = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.11, motion: 3.0, minimapDiff: 4.0, flowMagMean: 0.015,
+        minimapGpsConf: 1.0, minimapNavSteer: -1.0, gpsUturnNeeded: true,
+        lane: { laneConf: 0.20, rightLaneX: 0.0 }, route: { destInMinimap: false },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j", cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+          fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25], revArcClearM: [4, 4, 4], bestRevClearM: 4.0, egoSpeed: 4.5,
+        },
+      };
+      sbS.ctx.obs = obsS;
+      const st = gS.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbS.sandbox, sbS.ctx, obsS, st.value, stats);
+      if (Math.abs(Number(act.lx || 0)) > maxSurfAbsLx) maxSurfAbsLx = Math.abs(Number(act.lx || 0));
+      if (act.tag === "pos:gps_uturn_turn") surfUturnTicks++;
+    }
+    stats.surfaceUturnAllowedOk = Boolean(maxSurfAbsLx >= 0.75 && surfUturnTicks >= 5);
+  }
+
+  return stats;
+}
+
 // Gate 50 (MILESTONE!): FSM v230h.3 Real E308 c07 `fs=0.957` Hold Dead-Zone + c10 Alley Hold + c05 Flipped-Tri + Iron Law #1 Fresh-Car Audit
 {
   const m = runFixture50E308DeadZoneFlippedTriFreshCar();
@@ -9326,6 +9698,40 @@ function runFixture58E316FalseInVehAndSkyZenith() {
   ]);
 }
 
+// Gate 59: FSM v230q Real E318 c06..c07 Final 2m Garage Roll-In + c02 Fast 4s Dead-Engine Hotwire + E317 EV1 Surrender Escape & Low-Flow Yield Cap + P1 Freeway U-Turn Damping
+{
+  const m = runFixture59E318GarageNearSellDeadEngineAndSurrender();
+  evaluateGate("59", "E318 2m garage roll-in + 4s hotwire + E317 surr v230q", m, [
+    ["rowsReplayed == 284", m.rowsReplayed === 284, `got ${m.rowsReplayed}`],
+    ["doorHomingTicks >= 14", m.doorHomingTicks >= 14, `got ${m.doorHomingTicks}`],
+    ["doorRearPeekTicks == 0", m.doorRearPeekTicks === 0, `got ${m.doorRearPeekTicks}`],
+    ["doorYieldTicks == 0", m.doorYieldTicks === 0, `got ${m.doorYieldTicks}`],
+    ["doorHoldTicks == 0", m.doorHoldTicks === 0, `got ${m.doorHoldTicks}`],
+    ["solidWallHomingLeaks == 0", m.solidWallHomingLeaks === 0, `got ${m.solidWallHomingLeaks}`],
+    ["commitCapReleasedOk == true", m.commitCapReleasedOk === true, `got ${m.commitCapReleasedOk}`],
+    ["c02FastHwReason == k3_needs_hotwire", m.c02FastHwReason === "k3_needs_hotwire", `got ${m.c02FastHwReason}`],
+    ["c02FastHwSec <= 6.5", m.c02FastHwSec <= 6.5, `got ${m.c02FastHwSec}s`],
+    ["c02FastHwRevTicks == 0", m.c02FastHwRevTicks === 0, `got ${m.c02FastHwRevTicks}`],
+    ["c02BailoutCapOk == true", m.c02BailoutCapOk === true, `got ${m.c02BailoutCapOk}`],
+    ["surrEvadeCalls >= 1", m.surrEvadeCalls >= 1, `got ${m.surrEvadeCalls}`],
+    ["surrSprintTicks >= 50", m.surrSprintTicks >= 50, `got ${m.surrSprintTicks}`],
+    ["surrOnFootDriveTicks == 0", m.surrOnFootDriveTicks === 0, `got ${m.surrOnFootDriveTicks}`],
+    ["surrSettleWaitTicks == 0", m.surrSettleWaitTicks === 0, `got ${m.surrSettleWaitTicks}`],
+    ["surrYieldL2Ticks == 0", m.surrYieldL2Ticks === 0, `got ${m.surrYieldL2Ticks}`],
+    ["surrNearBayPingPongOk == true", m.surrNearBayPingPongOk === true, `got ${m.surrNearBayPingPongOk}`],
+    ["surrInVehEscapeOk == true", m.surrInVehEscapeOk === true, `got ${m.surrInVehEscapeOk}`],
+    ["surrMenuNegOk == true", m.surrMenuNegOk === true, `got ${m.surrMenuNegOk}`],
+    ["lowFlowYieldCappedOk == true", m.lowFlowYieldCappedOk === true, `got ${m.lowFlowYieldCappedOk}`],
+    ["freewayMaxAbsLx <= 0.35", m.freewayMaxAbsLx <= 0.35, `got ${m.freewayMaxAbsLx}`],
+    ["freewayMpcSwiftMaxAbsLx <= 0.35", m.freewayMpcSwiftMaxAbsLx <= 0.35, `got ${m.freewayMpcSwiftMaxAbsLx}`],
+    ["freewayUturnTagTicks == 0", m.freewayUturnTagTicks === 0, `got ${m.freewayUturnTagTicks}`],
+    ["surfaceUturnAllowedOk == true", m.surfaceUturnAllowedOk === true, `got ${m.surfaceUturnAllowedOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -9447,6 +9853,8 @@ for (const r of results) {
     detail = `e315[${m.rowsReplayed}r,spBrk=${m.e315ParkedSpeedBrakeTicks},crp=${m.e315CloseRoofCreepTicks},neg=${m.e315RealWallNegLeaks}] pin=${m.fastWallPinRevSec}s gpsR2=${m.slowFlowGpsTurnR2} sdOk=${m.sideParkedNoYieldFreezeOk} foot[sq=${m.defaultDrySquareJumps},pil=${m.pillarSidestepTicks},no4m=${m.noEarly4mDockOk},pre=${m.frontierPreemptTick1Ok},rem=${m.rememberedCarRecallOk},stPin=${m.stealBeaconPinnedOk},detBl=${m.closingInDetourAndBlacklistOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "58") {
     detail = `e316[${m.rowsReplayed}r] c08[ab=${m.c08NpcAbortTicks}t,l2=${m.c08NpcL2Ticks},carBt=${m.c08NpcStaleCarBeacons},mDrv=${m.c08MissionFalseDriveCalls}] red=${m.ownRedAlignmentOk} sky[dn=${m.skyZenithDownTicks},up=${m.skyZenithWrongUpTicks}] d2b=${m.d2bLeftTurnOk} d4a[veto=${m.d4aEmptyAirVetoOk},pin=${m.d4aWakePinOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "59") {
+    detail = `e318[${m.rowsReplayed}r] bay[hom=${m.doorHomingTicks}/14,r3=${m.doorRearPeekTicks},yld=${m.doorYieldTicks},hld=${m.doorHoldTicks},wall=${m.solidWallHomingLeaks},cap=${m.commitCapReleasedOk}] c02[${m.c02FastHwReason}@${m.c02FastHwSec}s,rev=${m.c02FastHwRevTicks},cap=${m.c02BailoutCapOk}] surr[ev=${m.surrEvadeCalls},spr=${m.surrSprintTicks},ftDrv=${m.surrOnFootDriveTicks},wt=${m.surrSettleWaitTicks},pp=${m.surrNearBayPingPongOk},veh=${m.surrInVehEscapeOk},neg=${m.surrMenuNegOk},lfY=${m.lowFlowYieldCappedOk}] fw[sup=${m.freewayMaxAbsLx},mpc=${m.freewayMpcSwiftMaxAbsLx},ut=${m.freewayUturnTagTicks},surf=${m.surfaceUturnAllowedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

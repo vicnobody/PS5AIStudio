@@ -2974,6 +2974,7 @@
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
       globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
       globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+      globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 0;
       globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
       globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
       globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
@@ -3785,7 +3786,10 @@
               Boolean(summary.payNSprayMarked) ||
               sinceLastGpsTopSec <= 12.0
             );
-            const keepDirectPayNSprayTop = Boolean(inVehTopStealth && hasPayNSprayRouteTop && wantedLvlTop <= 2);
+            const surrenderTopEv = Boolean(
+              S && typeof S.detectSurrenderGunpointOcr === "function" && S.detectSurrenderGunpointOcr(ctx.obs)
+            );
+            const keepDirectPayNSprayTop = Boolean(!surrenderTopEv && inVehTopStealth && hasPayNSprayRouteTop && wantedLvlTop <= 2);
             if (!keepDirectPayNSprayTop) {
               cycleYielded = true;
               summary.survivalRecoveries++;
@@ -8095,7 +8099,10 @@
 
           if (ctx.obs.s1 === "menu" && !isFalseMenuLiveDriveMission(ctx.obs)) break;
 
-          const needsK3 = Boolean((ctx.flags && ctx.flags.k3NeedsHotwire) || (driveRes && driveRes.needsHotwire));
+          const needsK3 = Boolean(
+            (ctx.flags && ctx.flags.k3NeedsHotwire) ||
+            (driveRes && (driveRes.needsHotwire || driveRes.reason === "engine_not_running_need_hotwire"))
+          );
           if (needsK3 && (ctx.obs.s1 === "in_vehicle" || causalVehicleLatched)) {
             cycleYielded = true;
             // If triggered by open-hood dead engine or visible (R) hotwire ring, solve (R) ignition first, then k3_hotwire ○ fallback!

@@ -438,6 +438,41 @@
     return sc;
   }
 
+  // FSM v230q (#2673 P0 #3 — E317 EV1 `投降` police gunpoint arrest cure):
+  // GTA VI shows `投降` (Surrender) at police gunpoint even when `obs.wantedLevel === 0` and `audio.siren === 0.08`!
+  // Strictly exclude Pause/Map/Save/Shop menus so menu text can NEVER false-trigger escape!
+  function detectSurrenderGunpointOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const s1 = String(obs.s1 || obs.s1State || "");
+    if (s1 === "menu" || s1 === "map") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    if (
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("移除目的地") >= 0 ||
+      compact.indexOf("設定目的地") >= 0 ||
+      compact.indexOf("繼續遊戲") >= 0 ||
+      compact.indexOf("攝影工坊") >= 0 ||
+      compact.indexOf("離開遊戲") >= 0 ||
+      compact.indexOf("重新噴漆") >= 0 ||
+      compact.indexOf("出售價值") >= 0
+    ) {
+      return false;
+    }
+    if (compact.indexOf("投降") >= 0) return true;
+    const low = raw.toLowerCase();
+    return /\bsurrender\b/.test(low);
+  }
+
   function isWantedNow(obs, ctx) {
     if (!obs || typeof obs !== "object") return false;
     const stepNum = ctx ? Number(ctx.stepCount) : NaN;
@@ -446,7 +481,12 @@
       if (Number.isFinite(stepNum)) wantedFlashLastStep = stepNum;
       wantedFlashHoldSec = Math.max(0, wantedFlashHoldSec - safeDt(obs));
     }
-    if (obs.isWanted === true || Number(obs.wantedLevel) > 0 || hasActiveState(obs, "is_wanted")) {
+    if (
+      obs.isWanted === true ||
+      Number(obs.wantedLevel) > 0 ||
+      hasActiveState(obs, "is_wanted") ||
+      detectSurrenderGunpointOcr(obs)
+    ) {
       wantedCvConfirmStreak = 3;
       wantedFlashHoldSec = 3.5;
       return true;
@@ -1451,7 +1491,14 @@
       } else {
         evadeRawInVehStreakSec = 0;
       }
+      // FSM v230q (#2676 Red-Team P1 #3 — E317 EV1 f=1146..1153 `投降` pullout beside open door with engineRunning=true & cov=0.50):
+      // Compute `surrenderPromptEv` BEFORE `egoCarCrossModalEv` and veto `egoCarCrossModalEv` whenever on-foot `投降` is active
+      // (strictly false on non-surrender scenes like E72 c03 -> preserves E72 c03 100% while guaranteeing 0 on-foot r2/l2 ticks!).
+      const surrenderPromptEv = Boolean(
+        s1 === "on_foot" && detectSurrenderGunpointOcr(obs)
+      );
       const egoCarCrossModalEv = Boolean(
+        !surrenderPromptEv &&
         obs.traffic && typeof obs.traffic === "object" &&
         obs.traffic.egoCarVisible === true &&
         (Number(obs.traffic.egoCarCoverage) || 0) >= ((obs.engineRunning === true || bevEgoSpdEvPre >= 0.5) ? 0.25 : 0.38) &&
@@ -1508,23 +1555,7 @@
         egoCovEvPre < 0.15
       );
       const gpsActiveByConf = (hasGpsConfEv && (gpsConfEv > 0.0 || hasTrafficObjEv)) ? (gpsConfEv >= 0.35) : Boolean(obs.gpsDetected);
-      const gpsActive = Boolean(gpsActiveByConf && !(!everInVehicle && explicitOnFootNoCarEv) && !confirmedYankoutNoCarEv);
-      // v162-pit189 (#1299 E189 c04 f=509..586 & c07 f=580..747 pulled out on foot with `投降` SURRENDER prompt!):
-      // Previously held `inVehicleNow=true` for 2.0-2.5s (pressing R2 instead of sprinting -> Busted!).
-      // Drop immediately to `pos:evade_police_sprint` after 0.25s on `投降` (excluding menus) OR 1.0s when
-      // `!egoCarVisible && cov < 0.10` with `!gpsActive` (preserves E72 c03 smoking-SUV via `egoCarCrossModalEv`!).
-      let surrenderPromptEv = false;
-      if (s1 === "on_foot" && !egoCarCrossModalEv && !gpsActive) {
-        const ocrEvArr = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample : [];
-        const ocrEvCmp = (ocrEvArr.join(" ") + " " + String(obs.ocrText || "") + " " + String(obs.hudText || "")).replace(/\s+/g, "");
-        const inMenuOcrEv = Boolean(
-          ocrEvCmp.indexOf("儲存遊戲") >= 0 || ocrEvCmp.indexOf("載入遊戲") >= 0 ||
-          ocrEvCmp.indexOf("繼續遊戲") >= 0 || ocrEvCmp.indexOf("攝影工坊") >= 0
-        );
-        if (!inMenuOcrEv && ocrEvCmp.indexOf("投降") >= 0) {
-          surrenderPromptEv = true;
-        }
-      }
+      const gpsActive = Boolean(gpsActiveByConf && !(!everInVehicle && explicitOnFootNoCarEv) && !confirmedYankoutNoCarEv && !surrenderPromptEv);
       const hasVfEv = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
       const vfEv = hasVfEv ? Number(obs.vehFrac) : 1.0;
       const noEgoCarEv = Boolean(!obs.traffic || typeof obs.traffic !== "object" || obs.traffic.egoCarVisible !== true);
@@ -1547,15 +1578,15 @@
         (Number(obs.traffic.egoCarCoverage) || 0) < 0.15
       );
       const onFootEjectNeedSec = surrenderPromptEv
-        ? 0.25
+        ? 0.0
         : ((!evadeConfirmedSeatedDrive && explicitOnFootNoCarEv && !gpsActive)
           ? 0.15
           : (onFootZeroCarEv ? 0.50 : (egoCarMissingEv ? 1.0 : 2.0)));
-      const confirmedEjectedOnFoot = (rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec;
-      // FSM v230e (#2435 P1) + FSM v230h (#2473 P1 #3) + FSM v230h.1 (#2484 P1 #4 E306 c04):
-      // Once confirmed ejected on foot (`confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv`), immediately
+      const confirmedEjectedOnFoot = surrenderPromptEv || ((rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec);
+      // FSM v230e (#2435 P1) + FSM v230h (#2473 P1 #3) + FSM v230h.1 (#2484 P1 #4 E306 c04) + FSM v230q (`投降` instant sprint):
+      // Once confirmed ejected on foot (`surrenderPromptEv || confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv`), immediately
       // clear `everInVehicle = false` & `evadeConfirmedSeatedDrive = false`!
-      if (confirmedEjectedOnFoot && (confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv || (!evadeConfirmedSeatedDrive && explicitOnFootNoCarEv))) {
+      if (confirmedEjectedOnFoot && (surrenderPromptEv || confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv || (!evadeConfirmedSeatedDrive && explicitOnFootNoCarEv))) {
         everInVehicle = false;
         evadeConfirmedSeatedDrive = false;
       }
@@ -1713,7 +1744,11 @@
           : (hudStateEv && Number.isFinite(Number(hudStateEv.miles)) && Number(hudStateEv.staleSec) <= 35.0
             ? Number(hudStateEv.miles)
             : null);
+        // FSM v230q (#2676 Red-Team P1 #2): NEVER return `paynspray_dest_homing_handoff` while `投降` gunpoint
+        // prompt is active (prevents infinite 0.5s `opt_a_toggle_shield <-> evade_police_sf` ping-pong near Pay 'n' Spray!).
+        const surrenderActiveEvHandoff = detectSurrenderGunpointOcr(obs);
         const nearBayHud1StarEv = Boolean(
+          !surrenderActiveEvHandoff &&
           activeHudMilesEv !== null &&
           activeHudMilesEv <= 0.08 &&
           (Number(obs.minimapGpsConf) || 0) >= 0.35 &&
@@ -1723,14 +1758,16 @@
           sirenEvPre < 0.55
         );
         const nearOpenPayNSprayEv = Boolean(
-          (
-            routeEvPre &&
-            routeEvPre.destInMinimap === true &&
-            routeEvPre.destOnCooldown !== true &&
-            wantedLvEvPre <= 1 &&
-            !policeBlockedToastEv &&
-            sirenEvPre < 0.55
-          ) || nearBayHud1StarEv
+          !surrenderActiveEvHandoff && (
+            (
+              routeEvPre &&
+              routeEvPre.destInMinimap === true &&
+              routeEvPre.destOnCooldown !== true &&
+              wantedLvEvPre <= 1 &&
+              !policeBlockedToastEv &&
+              sirenEvPre < 0.55
+            ) || nearBayHud1StarEv
+          )
         );
         if (nearOpenPayNSprayEv && (s1 === "in_vehicle" || inVehicleNow)) {
           destInMinimapHoldSec += dt;
@@ -5037,6 +5074,7 @@
     WANTED_BLUE_MINIMAP_SIG: WANTED_BLUE_MINIMAP_SIG,
     SWIM_DIVE_R1_PROMPT_SIG: SWIM_DIVE_R1_PROMPT_SIG,
     detectSwimOcrPrompt: detectSwimOcrPrompt,
+    detectSurrenderGunpointOcr: detectSurrenderGunpointOcr,
     isDryLandMinimapVeto: isDryLandMinimapVeto,
     isDryPoliceBlueFlashWaterVeto: isDryPoliceBlueFlashWaterVeto,
     isInWaterNow: isInWaterNow,

@@ -545,6 +545,27 @@
     return Array.isArray(btns) && btns.indexOf("r3") >= 0;
   }
 
+  // FSM v230q (#2673 P0 #3 — E317 EV1 `投降` police gunpoint escape):
+  // Detect live `投降` gunpoint prompt while strictly excluding Pause/Map/Save/Shop menus.
+  function detectSurrenderOcrMpc(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const s1 = String(obs.s1 || obs.s1State || "");
+    if (s1 === "menu" || s1 === "map") return false;
+    const parts = [];
+    if (Array.isArray(obs.v3LiveOCRSample)) parts.push(obs.v3LiveOCRSample.join(" "));
+    else if (obs.v3LiveOCRSample) parts.push(String(obs.v3LiveOCRSample));
+    if (obs.ocrText) parts.push(String(obs.ocrText));
+    if (obs.hudText) parts.push(String(obs.hudText));
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    if (/儲存遊戲|載入遊戲|移除目的地|設定目的地|繼續遊戲|攝影工坊|離開遊戲|重新噴漆|出售價值/.test(compact)) {
+      return false;
+    }
+    if (compact.indexOf("投降") >= 0) return true;
+    return /\bsurrender\b/i.test(raw);
+  }
+
   function planLatticeMPC(obs, stateIn, cfgIn) {
     const o = obs && typeof obs === "object" ? obs : {};
     if (o.s1 === "in_vehicle" && globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.kind === "car") {
@@ -620,8 +641,9 @@
     );
     const vMps = phantomZeroSpeedMpc ? 0.0 : (slowFlowCrawlCapMpc ? Math.min(rawVMps, 2.2) : rawVMps);
     const vAbs = Math.abs(vMps);
-    const wantedActiveMpc = Boolean(cfg.wantedActive === true || o.isWanted === true || Number(o.wantedLevel) > 0);
-    const urgentIntentMpc = Boolean(wantedActiveMpc || cfg.urgentGetaway === true);
+    const surrenderEscapeMpc = Boolean(cfg.surrenderEscape === true || detectSurrenderOcrMpc(o));
+    const wantedActiveMpc = Boolean(cfg.wantedActive === true || o.isWanted === true || Number(o.wantedLevel) > 0 || surrenderEscapeMpc);
+    const urgentIntentMpc = Boolean(wantedActiveMpc || cfg.urgentGetaway === true || surrenderEscapeMpc);
     const tracks = filterPhantomStaticTracks(rawTracks, o, st, dt, vAbs);
     const route = o.route && typeof o.route === "object" ? o.route : null;
     const targetSteer = clamp(
@@ -690,14 +712,26 @@
         }
       }
     }
-    if (dynCrossYield && vAbs < 0.56 && bevCmdClearYield >= 5.0) {
+    // FSM v230q (#2673 P0 #3 — E317 EV1 `投降` police gunpoint escape + low-flow `2.5s` `dynCrossYield` cap):
+    // 1) Under active `投降` gunpoint escape (`surrenderEscapeMpc`), NEVER yield/brake for cross-traffic (`dynCrossYield = false`).
+    // 2) Include `flow < 0.009` on open `>= 6.0m` roads alongside `vAbs < 0.56` in the `2.5s` `dynCrossYield` cap so
+    //    noisy `bev.egoSpeed` (`2.4..13.6 m/s`) while crawling/stopped cannot hold `pos:mpc_traffic_yield l2=0.92` forever!
+    const lowFlowForYieldCap = Boolean(hasFlowPreMpc && flowPreMpc < 0.009 && bevCmdClearYield >= 6.0);
+    const stillOrLowFlowYield = Boolean(
+      (vAbs < 0.56 && bevCmdClearYield >= 5.0) ||
+      lowFlowForYieldCap
+    );
+    if (surrenderEscapeMpc) {
+      dynCrossYield = false;
+      st.yieldHoldSec = 0;
+    } else if (dynCrossYield && stillOrLowFlowYield) {
       st.yieldHoldSec += dt;
       if ((st.yieldHoldSec + 1e-6) >= 2.5) {
         dynCrossYield = false;
         st.yieldHoldSec = 0;
         st.yieldBypassSec = 3.0;
       }
-    } else if (!dynCrossYield || vAbs >= 0.80) {
+    } else if (!dynCrossYield || (vAbs >= 0.80 && !lowFlowForYieldCap)) {
       st.yieldHoldSec = 0;
     }
 
@@ -838,6 +872,41 @@
         topoRes.requiresReverse3Pt
       )
     );
+    // FSM v230q (#2673 P1 #4 + #2676 Red-Team P1 #1 — E317 c07 Elevated Freeway Overpass Anti-Wrong-Way U-Turn Damping):
+    // Reads LIVE Swift `V3LaneSnapshot` keys (`lane.laneConf`, `lane.rightLaneX` [+ = right], `bev.egoSpeed`/`egoSpeedMps`)
+    // with fallback to legacy `lane.conf`/`lane.offset`/`obs.speedMps`. Strictly inactive on surface streets, lots, & Pay 'n' Spray approach.
+    const laneObjMpc = (o.lane && typeof o.lane === "object") ? o.lane : null;
+    const laneConfMpc = laneObjMpc
+      ? ((laneObjMpc.laneConf !== undefined && laneObjMpc.laneConf !== null) ? readFinite(laneObjMpc.laneConf, 0.0) : readFinite(laneObjMpc.conf, 0.0))
+      : 0.0;
+    const centerArcClrMpc = hasFwdArc7Pre ? readFinite(bev.fwdArcClearM[3], 0.0) : 0.0;
+    const bevSpdFwMpc = bev ? readFinite(bev.egoSpeed, readFinite(bev.egoSpeedMps, 0.0)) : 0.0;
+    const freewayFastMpc = Boolean(
+      (!phantomZeroSpeedMpc && bevSpdFwMpc >= 10.0) ||
+      (o.egoSpeed !== undefined && o.egoSpeed !== null && Number.isFinite(Number(o.egoSpeed)) && Number(o.egoSpeed) >= 0.22) ||
+      (o.speedMps !== undefined && o.speedMps !== null && Number.isFinite(Number(o.speedMps)) && Number(o.speedMps) >= 10.0)
+    );
+    const destInMinimapMpc = Boolean(route && route.destInMinimap === true);
+    const freewayOverpassUturnDampMpc = Boolean(
+      !indoorGarage &&
+      !destInMinimapMpc &&
+      !wantedActiveMpc &&
+      !surrenderEscapeMpc &&
+      bev.cmdArcBlocked !== true &&
+      centerArcClrMpc >= 12.0 &&
+      laneConfMpc >= 0.60 &&
+      freewayFastMpc &&
+      (o.gpsUturnNeeded === true || Math.abs(targetSteer) >= 0.90)
+    );
+    if (freewayOverpassUturnDampMpc) {
+      const laneKeepMpc = (laneObjMpc && laneObjMpc.rightLaneX !== undefined && laneObjMpc.rightLaneX !== null && Number.isFinite(Number(laneObjMpc.rightLaneX)))
+        ? clamp(Number(laneObjMpc.rightLaneX) * 0.18, -0.14, 0.14)
+        : clamp(-readFinite(laneObjMpc && laneObjMpc.offset, 0.0) * 0.18, -0.14, 0.14);
+      const exitHintMpc = clamp(targetSteer * 0.18, -0.18, 0.18);
+      effTargetSteer = clamp(laneKeepMpc + exitHintMpc, -0.26, 0.26);
+      st.turnCommitSign = 0;
+      st.turnCommitTTLSec = 0;
+    }
     // FSM v230h (#2473 P0 #1b — E305 c02 180° lot-turnaround sign commitment):
     // When GPS exit lies ~180° behind (`|targetSteer| >= 0.92`, outside active 2D topo planner & fence detour),
     // `minimapNavSteer` jitters `-0.95 <-> +1.0` across the rear seam, flipping reverse/forward cycles left <-> right.
@@ -865,7 +934,7 @@
     } else {
       st.turnCommitAlignedSec = 0;
     }
-    const allowSeamTurnCommit = Boolean(!indoorGarage && !(topoRes && topoRes.ok) && cfg.fenceDetourActive !== true);
+    const allowSeamTurnCommit = Boolean(!indoorGarage && !freewayOverpassUturnDampMpc && !(topoRes && topoRes.ok) && cfg.fenceDetourActive !== true);
     if (allowSeamTurnCommit && Math.abs(targetSteer) >= 0.92) {
       if (st.turnCommitSign === 0 || st.turnCommitTTLSec <= 0) {
         st.turnCommitSign = targetSteer >= 0 ? 1 : -1;
@@ -1334,7 +1403,7 @@
         outTag = "pos:mpc_rev_brake";
       } else {
       // FSM v225c/v225d: Restore R3 rear-peek before reversing on 112x64 BEV AND sample rear clearance during 0.15..0.45s!
-      const needPeek = Boolean(cfg.enableRearPeek !== false && !st.rearPeekDone && isR3AllowedInDriving());
+      const needPeek = Boolean(cfg.enableRearPeek !== false && !surrenderEscapeMpc && !st.rearPeekDone && isR3AllowedInDriving());
       if (needPeek && st.rearPeekSec < 0.45) {
         const pkFwdNow = readFinite(bev.bestFwdClearM, 99.0);
         const pkCmdNow = readFinite(bev.cmdArcClearM, 99.0);
@@ -1682,6 +1751,7 @@
       );
       const imminentLeadCarBrake = Boolean(
         !indoorGarage &&
+        !surrenderEscapeMpc &&
         movingFastForLeadMpc &&
         (!urgentIntentMpc || leadDistMpc <= 0.50) &&
         (imminentInLaneLead || imminentShoulderFenderLead)
@@ -1874,6 +1944,22 @@
             : (Math.abs(bestFwd.kNorm) >= 0.35 ? "pos:mpc_lattice_turn" : "pos:mpc_lattice_cruise");
         } else {
           outTag = indoorGarage ? "pos:mpc_garage_crawl" : "pos:mpc_coast";
+        }
+      }
+      // FSM v230q (#2673 P0 #3 — `投降` police gunpoint open-arc escape floor inside MPC):
+      // When under police gunpoint (`surrenderEscapeMpc`) with an open forward arc (NEVER overriding `< 2.25m` solid wall!),
+      // immediately release brake (`l2 = 0`) and floor open-arc escape throttle (`r2 >= 0.48`, capped by `clearR2Cap`)!
+      if (surrenderEscapeMpc && !liveBevCmdBlocked225 && clearR2Cap > 0.05) {
+        const hasOpenEscapeSurr = Boolean(bestOpenArcIdx >= 0 || bestFwd.clearDist >= 3.5);
+        if (hasOpenEscapeSurr) {
+          if (bestOpenArcIdx >= 0 && (bestFwd.clearDist < 4.0 || liveBevCmdBlocked55)) {
+            outLx = ARC_STEER7_MPC[bestOpenArcIdx];
+          }
+          outL2 = 0.0;
+          const surrFloor = Math.min(0.48, clearR2Cap);
+          outR2 = Math.max(outR2, surrFloor);
+          outBtns = [];
+          outTag = "pos:mpc_wanted_open_escape";
         }
       }
       st.prevKappaNorm = targetFwdKNorm;
