@@ -1113,7 +1113,7 @@
     // Fast-path if already inside on top-down (R) hotwire screen!
     if (!checkSeatedNow(ctx.obs) && toggles.doorLockpickQTE && matchTopdownHotwireSig(ctx) >= 0.60) {
       const tdRes = yield* ctx.call("qte_lockpick", Object.assign(
-        { isIgnitionAttempt: true, waitRingTimeoutSec: 0.6, timeoutSec: o.breakWindowIgnitionTimeoutSec },
+        { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.6, timeoutSec: o.breakWindowIgnitionTimeoutSec },
         o.lockpick || {}
       ));
       if (tdRes && tdRes.ok) {
@@ -1936,7 +1936,7 @@
           const ignCfg = Object.assign(
             {
               isIgnitionAttempt: true,
-              exitOnInVehicle: (alreadySeatedPostBreak || stationaryPostBreak) ? false : undefined,
+              exitOnInVehicle: false,
               allowBlindIgnitionSweep: false,
               falseRingAbortSec: 0.25,
               waitRingTimeoutSec: o.breakWindowIgnitionRingSec,

@@ -3926,8 +3926,11 @@
           }
         } else if (!globalShadow && !isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && isTopdownHotwireActive(ctx)) {
           cycleYielded = true;
+          // FSM v230r (#2684 P0 #2 — E319 c04 post-Map `s1` fade cure): Always pass `exitOnInVehicle: false` on
+          // in-cab `(R)` ignition so `s1: on_foot -> in_vehicle` never aborts `lockpick_hold_peak` into `circle` mash,
+          // and skip redundant `k3_hotwire` whenever `qte_lockpick` already confirmed `ignition_started`/`ignition_ring_cleared`!
           const hwRingRes = yield* safeCall(ctx, "qte_lockpick", Object.assign(
-            { isIgnitionAttempt: true, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
+            { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
             (c.steal && c.steal.lockpick) || {}
           ));
           summary.steal = { ok: Boolean(hwRingRes && hwRingRes.ok), reason: "topdown_hotwire_direct", lockpick: hwRingRes, hotwired: true };
@@ -3937,7 +3940,12 @@
             yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
             swoopWait += stepDt(ctx.obs);
           }
-          if (isAlreadyInVehicle(ctx.obs) && !ctx.obs.engineRunning && getToggles(c).hotwireK3) {
+          const hwRingSolvedIgn = Boolean(
+            hwRingRes &&
+            hwRingRes.ok &&
+            (hwRingRes.reason === "ignition_started" || hwRingRes.reason === "ignition_ring_cleared")
+          );
+          if (!hwRingSolvedIgn && isAlreadyInVehicle(ctx.obs) && !ctx.obs.engineRunning && getToggles(c).hotwireK3) {
             yield* safeCall(ctx, "k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
           }
           if (isAlreadyInVehicle(ctx.obs) || (hwRingRes && hwRingRes.ok)) {
@@ -8108,7 +8116,7 @@
             // If triggered by open-hood dead engine or visible (R) hotwire ring, solve (R) ignition first, then k3_hotwire ○ fallback!
             let solvedByRing = false;
             let lpCamSpunRunningCar = false;
-            if (!isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && ((driveRes && driveRes.openHoodDeadEngine) || isTopdownHotwireActive(ctx))) {
+            if (!isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && ((driveRes && (driveRes.openHoodDeadEngine || driveRes.fastDeadEngineHotwire)) || isTopdownHotwireActive(ctx))) {
               // v181-no-false-lockpick-in-running-car (#1532 E211 c15): Enable 20.0 chase-cam spin guard (`0.45s`) so
               // an unexpected `qte_lockpick` inside an already-running car aborts in 0.45s instead of spinning for 12s!
               const lpIgn = yield* safeCall(ctx, "qte_lockpick", Object.assign(

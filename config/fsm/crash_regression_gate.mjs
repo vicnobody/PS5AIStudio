@@ -9472,6 +9472,277 @@ function runFixture59E318GarageNearSellDeadEngineAndSurrender() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 60 (FSM v230r #2684 — Real E319 c06 Open-Road Peripheral `cmdArcBlocked`
+//             `pos:mpc_clearance_hold` Freeze + E319 c04 Post-Map `s1` Fade `(R)`
+//             Ignition Ring Abort Into Useless `k3_hotwire` `circle` Mash):
+//   Verbatim 308 real PS5 Epoch #319 rows:
+//     - Part 60A (`c06_open_road`, 170 rows `t=36.69..40.05s`, freeze window `107..203` 97 rows):
+//       With realistic side/nose-grazed `112x64` BEV grid (`bestFwd.clearDist === 0`) while 7-arc DWA
+//       is `7.5m` wide open (`cmdArcIdx=6, cmdArcClearM=5.5..6.0, cmdArcBlocked=true, fs=0, l5=false/0, cd4=0.76..0.80`),
+//       MPC & `v230_driving_supervisor` MUST emit `0` `pos:mpc_clearance_hold` ticks, immediately steer off
+//       blocked arc #6 (`lx <= 0.70`), and accelerate cleanly (`r2 in [0.25, 0.35], l2 = 0, blk225 = 0, blk55 = 0`)!
+//       All 6 negative controls (solid wall `cd4=0.28`, Suite A/B no `cd9`, `fs=0.45`, `l5ContactCells=2`,
+//       `minTtc=1.5`, Band A `cmdClear=2.0`) MUST strictly emit `r2 === 0`!
+//     - Part 60B (`c04_post_ign_hold`, 36 rows `1435..1470`):
+//       Row `1438` (`t=39.85s`, `bfc=7.5, cmd=5.25(BLK), fs=0, cd4=0.76`) emits `0` hold ticks & drives (`r2 in [0.25, 0.35]`).
+//     - Part 60C (`c04_rring_abort_1` 46 rows + `c04_rring_abort_2` 56 rows):
+//       BOTH post-Map `s1: on_foot -> in_vehicle` fades hold `(R)` peak continuously (`>= 20` ticks -> `ignition_started`)
+//       with `0` premature `checkUnlockedInVehicle` aborts & `0` `k3_hotwire` `circle` mash ticks; normal on-foot
+//       door lockpick (`isIgnitionAttempt: false`) still unlocks cleanly (`reason === "unlocked"`)!
+// ============================================================================
+function runFixture60E319OpenRoadHoldAndPostMapRRingAbort() {
+  const rows = loadFixtureRows("60_e319_c06_open_road_cmdarcblocked_and_c04_rring_abort.jsonl.gz");
+  const c06Rows = rows.filter((r) => r._part === "c06_open_road");
+  const c04Inc1Rows = rows.filter((r) => r._part === "c04_rring_abort_1");
+  const c04Inc2Rows = rows.filter((r) => r._part === "c04_rring_abort_2");
+  const c04HoldRows = rows.filter((r) => r._part === "c04_post_ign_hold");
+
+  const stats = {
+    rowsReplayed: rows.length,
+    c06FreezeWindowHoldTicks: 0,
+    c06FreezeWindowDriveTicks: 0,
+    c06SteerOffBlockedArcTicks: 0,
+    c06SupervisorHoldTicks: 0,
+    c06SupervisorDriveTicks: 0,
+    c06Blk225: 0,
+    c06Blk55: 0,
+    c06NegControlsBlockedOk: false,
+    c04Row1438L5SafeZeroR2: false,
+    c06Row204BandBR2: 0,
+    c04Inc1HoldTicks: 0,
+    c04Inc1Reason: "",
+    c04Inc2HoldTicks: 0,
+    c04Inc2Reason: "",
+    c04MissionHoldTicks: 0,
+    c04MissionCircleMashTicks: 0,
+    doorLockpickNegOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function makeGrazedGrid112() {
+    const buf = Buffer.alloc(112 * 64, 10);
+    for (let lat = -1.6; lat <= 1.6; lat += 0.25) {
+      for (let fwd = 2.6; fwd <= 3.1; fwd += 0.25) {
+        const r = 48 + Math.min(47, Math.max(0, ((8 - fwd) * 4) | 0));
+        const c = 8 + Math.min(47, Math.max(0, ((lat + 6) * 4) | 0));
+        buf[r * 64 + c] = 200;
+      }
+    }
+    return buf.toString("base64");
+  }
+  const grazedB64 = makeGrazedGrid112();
+
+  // Part 60A: Real E319 c06 `t=38.15..40.05s` (`_srcIdx 107..203`, 97 rows) through BOTH MPC+CBF and full `opt_a_toggle_shield`
+  {
+    const freezeRows = c06Rows.filter((r) => r._srcIdx >= 107 && r._srcIdx <= 203);
+    const sb = createSandbox();
+    const MPC = sb.sandbox.__FSM_LATTICE_MPC__;
+    const CBF = sb.sandbox.__FSM_BEV_CBF__;
+    const stM = MPC.createMpcState();
+    const stCbf = {};
+    for (let i = 0; i < freezeRows.length; i++) {
+      const r = freezeRows[i];
+      const b = Object.assign({}, r.bev25cm || {}, { grid112x64Base64: grazedB64 });
+      const obs = Object.assign({}, r, { dt: 0.033, s1: r.s1State || "in_vehicle", engineRunning: true, bev: b });
+      const act = MPC.planLatticeMPC(obs, stM, {
+        dt: 0.033,
+        targetSteer: Number(r.minimapNavSteer) || 0,
+        gpsConf: Number(r.minimapGpsConf || 0),
+        turnAheadDeg: Number(r.minimapTurnAhead || 0),
+        indoorGarage: false,
+        wanted: false,
+      });
+      const cbf = CBF.computeFinalBevSafetyCBF({
+        bev: b, state: stCbf, dt: 0.033, hasEgoField: true, egoSpeed: Number(r.egoSpeed || 0),
+        actLx: act.lx, actR2: act.r2, actL2: act.l2, canBrakeFwd: true, fwdBrakeCooldownSec: 0, isExempt: false,
+      });
+      const effAct = Object.assign({}, act, { lx: cbf.lx, r2: cbf.r2, l2: cbf.l2 });
+      checkActionInvariants(sb.sandbox, sb.ctx, obs, effAct, stats);
+      if (effAct.tag === "pos:mpc_clearance_hold") stats.c06FreezeWindowHoldTicks++;
+      if (effAct.r2 >= 0.25 && effAct.r2 <= 0.355 && effAct.l2 === 0) stats.c06FreezeWindowDriveTicks++;
+      if (effAct.lx <= 0.70) stats.c06SteerOffBlockedArcTicks++;
+      if (b.cmdArcBlocked && Number(b.cmdArcClearM) <= 2.25 && effAct.r2 > 0.05) stats.c06Blk225++;
+      if (b.cmdArcBlocked && Number(b.cmdArcClearM) < 5.5 && effAct.r2 > 0.355) stats.c06Blk55++;
+    }
+
+    // Full driving supervisor (`opt_a_toggle_shield` -> `v230_driving_supervisor` -> `MPC` -> `CBF`)
+    const sbSup = createSandbox();
+    const genSup = sbSup.skills.get("opt_a_toggle_shield")(sbSup.ctx, {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let i = 0; i < freezeRows.length; i++) {
+      const r = freezeRows[i];
+      const b = Object.assign({}, r.bev25cm || {}, { grid112x64Base64: grazedB64 });
+      const obs = Object.assign({}, r, {
+        dt: 0.033, s1: r.s1State || "in_vehicle", engineRunning: true, motion: Number(r.motionEma || 0.5), bev: b,
+      });
+      sbSup.ctx.obs = obs;
+      sbSup.ctx.stepCount = i;
+      const st = genSup.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbSup.sandbox, sbSup.ctx, obs, st.value, stats);
+      if (act.tag === "pos:mpc_clearance_hold") stats.c06SupervisorHoldTicks++;
+      if (Number(act.r2) >= 0.25 && Number(act.r2) <= 0.355 && Number(act.l2) === 0) stats.c06SupervisorDriveTicks++;
+      if (b.cmdArcBlocked && Number(b.cmdArcClearM) <= 2.25 && Number(act.r2) > 0.05) stats.c06Blk225++;
+      if (b.cmdArcBlocked && Number(b.cmdArcClearM) < 5.5 && Number(act.r2) > 0.355) stats.c06Blk55++;
+    }
+
+    // All 6 negative controls on real c06 row 136 (`t=38.75s`) MUST emit r2 === 0!
+    const rNegBase = c06Rows.find((r) => r._srcIdx === 136) || freezeRows[20];
+    const negPatches = [
+      { corridorDepth9: [0.25, 0.25, 0.25, 0.25, 0.28, 0.25, 0.25, 0.25, 0.25] },
+      { corridorDepth9: undefined, upperHoodLCR: undefined },
+      { bev: { frontStaticMax: 0.45 } },
+      { bev: { l5ContactCells: 2 } },
+      { bev: { minTtcSec: 1.5 } },
+      { bev: { cmdArcClearM: 2.0 } },
+    ];
+    let negAllZero = true;
+    for (const p of negPatches) {
+      const obsN = Object.assign({}, rNegBase, p, {
+        dt: 0.033, s1: "in_vehicle",
+        bev: Object.assign({}, rNegBase.bev25cm || {}, { grid112x64Base64: grazedB64 }, p.bev || {}),
+      });
+      const outN = MPC.planLatticeMPC(obsN, MPC.createMpcState(), { dt: 0.033, targetSteer: 0.94, gpsConf: 1.0 });
+      checkActionInvariants(sb.sandbox, sb.ctx, obsN, outN, stats);
+      if (Number(outN.r2) > 0.001) negAllZero = false;
+    }
+    stats.c06NegControlsBlockedOk = negAllZero;
+  }
+
+  // Part 60B: (1) Real E319 c04 row `1438` (`topDownActive: true, l5ContactLocked: true, l5ContactCells: 43, pitchDeg: -65`)
+  //           MUST strictly refuse `peripheralCmdBlockedOpenRoadNow` (`r2 === 0`, ZERO L5 bypass during camera swoop-out!),
+  //           (2) Real E319 c06 row `204` (`cmdArcClearM: 4.0, cmdArcBlocked: true, bfc: 7.5, l5: false/0, cd4: 0.79`)
+  //           MUST escape cleanly within CBF Band B cap (`r2 in [0.25, 0.295], lx <= 0.70, 0 blk55`)!
+  {
+    const sb = createSandbox();
+    const MPC = sb.sandbox.__FSM_LATTICE_MPC__;
+    const r1438 = c04HoldRows.find((r) => r._srcIdx === 1438) || c04HoldRows[3];
+    const b1438 = Object.assign({}, r1438.bev25cm || {}, { grid112x64Base64: grazedB64 });
+    const obs1438 = Object.assign({}, r1438, { dt: 0.033, s1: "in_vehicle", engineRunning: true, bev: b1438 });
+    const out1438 = MPC.planLatticeMPC(obs1438, MPC.createMpcState(), { dt: 0.033, targetSteer: Number(r1438.minimapNavSteer) || 0, gpsConf: Number(r1438.minimapGpsConf || 0) });
+    checkActionInvariants(sb.sandbox, sb.ctx, obs1438, out1438, stats);
+    stats.c04Row1438L5SafeZeroR2 = Boolean(Number(out1438.r2 || 0) === 0);
+
+    const r204 = c06Rows.find((r) => r._srcIdx === 204) || c06Rows[c06Rows.length - 1];
+    const b204 = Object.assign({}, r204.bev25cm || {}, { grid112x64Base64: grazedB64 });
+    const obs204 = Object.assign({}, r204, { dt: 0.033, s1: "in_vehicle", engineRunning: true, bev: b204 });
+    const out204 = MPC.planLatticeMPC(obs204, MPC.createMpcState(), { dt: 0.033, targetSteer: Number(r204.minimapNavSteer) || 0.94, gpsConf: Number(r204.minimapGpsConf || 1.0) });
+    checkActionInvariants(sb.sandbox, sb.ctx, obs204, out204, stats);
+    stats.c06Row204BandBR2 = Number(out204.r2 || 0);
+    if (Number(out204.r2 || 0) > 0.355) stats.c06Blk55++;
+  }
+
+  // Part 60C: Real E319 c04 Incidents 1 & 2 (post-Map `s1: on_foot -> in_vehicle` fade on live `(R)` ignition ring)
+  function runC04Incident(sliceRows, startSrcIdx) {
+    const sb = createSandbox();
+    let stepK = 0, holdT = 0;
+    sb.ctx.cv.match = (_roi, sig) => {
+      if (sig === sb.sandbox.HOTWIRE_TOPDOWN_R_RING_SIG) return 0.85;
+      if (sig === sb.sandbox.HOTWIRE_TIGHT_RED_SIG) return stepK >= 8 ? 0.74 : 0.08;
+      return 0.0;
+    };
+    const startIdx = Math.max(0, sliceRows.findIndex((r) => r._srcIdx >= startSrcIdx));
+    // Deliberately omit exitOnInVehicle (exact pre-fix call!) to prove qte_lockpick default itself is fixed!
+    const gen = sb.skills.get("qte_lockpick")(sb.ctx, { isIgnitionAttempt: true, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 });
+    let reason = "";
+    for (let k = 0; k < 100; k++) {
+      stepK = k;
+      const row = sliceRows[Math.min(startIdx + k, sliceRows.length - 1)];
+      const obs = Object.assign({}, row, {
+        dt: 0.033,
+        s1: row.s1State || (k < 6 ? "on_foot" : "in_vehicle"),
+        engineRunning: holdT >= 22,
+        motion: Number(row.motionEma || 0.8),
+      });
+      sb.ctx.obs = obs;
+      sb.ctx.stepCount = k;
+      const st = gen.next();
+      if (st.done) { reason = String((st.value && st.value.reason) || ""); break; }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "lockpick_hold_peak") holdT++;
+    }
+    return { holdT, reason };
+  }
+  const inc1 = runC04Incident(c04Inc1Rows, 25);
+  stats.c04Inc1HoldTicks = inc1.holdT;
+  stats.c04Inc1Reason = inc1.reason;
+
+  const inc2 = runC04Incident(c04Inc2Rows, 937);
+  stats.c04Inc2HoldTicks = inc2.holdT;
+  stats.c04Inc2Reason = inc2.reason;
+
+  // Full mission `steal_and_sell_car` on real E319 c04 Incident 2 rows -> 0 `k3_hotwire` circle mash ticks!
+  {
+    const sbM = createSandbox();
+    let mStep = 0, ringVis = true;
+    sbM.ctx.cv.match = (_roi, sig) => {
+      if (!ringVis) return 0.0;
+      if (sig === sbM.sandbox.HOTWIRE_TOPDOWN_R_RING_SIG) return 0.85;
+      if (sig === sbM.sandbox.HOTWIRE_TIGHT_RED_SIG) return mStep >= 10 ? 0.74 : 0.08;
+      return 0.0;
+    };
+    const startIdx2 = Math.max(0, c04Inc2Rows.findIndex((r) => r._srcIdx >= 937));
+    const genM = sbM.skills.get("steal_and_sell_car")(sbM.ctx, {
+      maxCycles: 1,
+      drive: { durationSec: 0.5 },
+      toggles: { doorLockpickQTE: true, hotwireK3: true, sellCarMenu: false },
+    });
+    for (let k = 0; k < 85; k++) {
+      mStep = k;
+      if (stats.c04MissionHoldTicks >= 18) ringVis = false;
+      const row = c04Inc2Rows[Math.min(startIdx2 + k, c04Inc2Rows.length - 1)];
+      const obs = Object.assign({}, row, {
+        dt: 0.033,
+        s1: k < 6 ? "on_foot" : "in_vehicle",
+        engineRunning: false,
+        gpsDetected: true,
+        minimapGpsConf: 0.90,
+        motion: Number(row.motionEma || 0.6),
+        corridorDepth9: [0.75, 0.75, 0.75, 0.75, 0.78, 0.75, 0.75, 0.75, 0.75],
+      });
+      sbM.ctx.obs = obs;
+      sbM.ctx.stepCount = k;
+      const st = genM.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbM.sandbox, sbM.ctx, obs, st.value, stats);
+      if (act.tag === "lockpick_hold_peak") stats.c04MissionHoldTicks++;
+      if (act.tag === "pos:steal_k3_hotwire" || (Array.isArray(act.buttons) && act.buttons.includes("circle"))) {
+        stats.c04MissionCircleMashTicks++;
+      }
+      if (!ringVis && k >= 45) break;
+    }
+  }
+
+  // Negative control: normal on-foot door lockpick (`isIgnitionAttempt: false`) still exits `"unlocked"` on `s1=in_vehicle`!
+  {
+    const sbD = createSandbox();
+    let dStep = 0, dHold = 0, dRes = null;
+    sbD.ctx.cv.match = (_roi, sig) => {
+      if (sig === sbD.sandbox.LOCKPICK_RING_SIG) return 0.80;
+      if (sig === sbD.sandbox.LOCKPICK_HOT_RED_SIG) return dStep >= 5 ? 0.72 : 0.10;
+      return 0.0;
+    };
+    const gD = sbD.skills.get("qte_lockpick")(sbD.ctx, { isIgnitionAttempt: false, timeoutSec: 12.0 });
+    for (let k = 0; k < 50; k++) {
+      dStep = k;
+      const obsD = { dt: 0.05, s1: dHold >= 3 ? "in_vehicle" : "on_foot", engineRunning: false, motion: 1.0 };
+      sbD.ctx.obs = obsD;
+      sbD.ctx.stepCount = k;
+      const st = gD.next();
+      if (st.done) { dRes = st.value; break; }
+      const act = checkActionInvariants(sbD.sandbox, sbD.ctx, obsD, st.value, stats);
+      if (act.tag === "lockpick_hold_peak") dHold++;
+    }
+    stats.doorLockpickNegOk = Boolean(dRes && dRes.ok === true && dRes.reason === "unlocked");
+  }
+
+  return stats;
+}
+
 // Gate 50 (MILESTONE!): FSM v230h.3 Real E308 c07 `fs=0.957` Hold Dead-Zone + c10 Alley Hold + c05 Flipped-Tri + Iron Law #1 Fresh-Car Audit
 {
   const m = runFixture50E308DeadZoneFlippedTriFreshCar();
@@ -9732,6 +10003,34 @@ function runFixture59E318GarageNearSellDeadEngineAndSurrender() {
   ]);
 }
 
+// Gate 60: FSM v230r Real E319 c06 Open-Road Peripheral `cmdArcBlocked` `pos:mpc_clearance_hold` Freeze + c04 Post-Map `s1` Fade `(R)` Ignition Abort
+{
+  const m = runFixture60E319OpenRoadHoldAndPostMapRRingAbort();
+  evaluateGate("60", "E319 c06 open-road hold + c04 (R) ring abort v230r", m, [
+    ["rowsReplayed == 308", m.rowsReplayed === 308, `got ${m.rowsReplayed}`],
+    ["c06FreezeWindowHoldTicks == 0", m.c06FreezeWindowHoldTicks === 0, `got ${m.c06FreezeWindowHoldTicks}`],
+    ["c06FreezeWindowDriveTicks >= 90", m.c06FreezeWindowDriveTicks >= 90, `got ${m.c06FreezeWindowDriveTicks}`],
+    ["c06SteerOffBlockedArcTicks >= 90", m.c06SteerOffBlockedArcTicks >= 90, `got ${m.c06SteerOffBlockedArcTicks}`],
+    ["c06SupervisorHoldTicks == 0", m.c06SupervisorHoldTicks === 0, `got ${m.c06SupervisorHoldTicks}`],
+    ["c06SupervisorDriveTicks >= 80", m.c06SupervisorDriveTicks >= 80, `got ${m.c06SupervisorDriveTicks}`],
+    ["c06Blk225 == 0", m.c06Blk225 === 0, `got ${m.c06Blk225}`],
+    ["c06Blk55 == 0", m.c06Blk55 === 0, `got ${m.c06Blk55}`],
+    ["c06NegControlsBlockedOk == true", m.c06NegControlsBlockedOk === true, `got ${m.c06NegControlsBlockedOk}`],
+    ["c04Row1438L5SafeZeroR2 == true", m.c04Row1438L5SafeZeroR2 === true, `got ${m.c04Row1438L5SafeZeroR2}`],
+    ["c06Row204BandBR2 in [0.25, 0.295]", m.c06Row204BandBR2 >= 0.25 && m.c06Row204BandBR2 <= 0.295, `got ${m.c06Row204BandBR2}`],
+    ["c04Inc1HoldTicks >= 20", m.c04Inc1HoldTicks >= 20, `got ${m.c04Inc1HoldTicks}`],
+    ["c04Inc1Reason == ignition_started", m.c04Inc1Reason === "ignition_started", `got ${m.c04Inc1Reason}`],
+    ["c04Inc2HoldTicks >= 20", m.c04Inc2HoldTicks >= 20, `got ${m.c04Inc2HoldTicks}`],
+    ["c04Inc2Reason == ignition_started", m.c04Inc2Reason === "ignition_started", `got ${m.c04Inc2Reason}`],
+    ["c04MissionHoldTicks >= 16", m.c04MissionHoldTicks >= 16, `got ${m.c04MissionHoldTicks}`],
+    ["c04MissionCircleMashTicks == 0", m.c04MissionCircleMashTicks === 0, `got ${m.c04MissionCircleMashTicks}`],
+    ["doorLockpickNegOk == true", m.doorLockpickNegOk === true, `got ${m.doorLockpickNegOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -9855,6 +10154,8 @@ for (const r of results) {
     detail = `e316[${m.rowsReplayed}r] c08[ab=${m.c08NpcAbortTicks}t,l2=${m.c08NpcL2Ticks},carBt=${m.c08NpcStaleCarBeacons},mDrv=${m.c08MissionFalseDriveCalls}] red=${m.ownRedAlignmentOk} sky[dn=${m.skyZenithDownTicks},up=${m.skyZenithWrongUpTicks}] d2b=${m.d2bLeftTurnOk} d4a[veto=${m.d4aEmptyAirVetoOk},pin=${m.d4aWakePinOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "59") {
     detail = `e318[${m.rowsReplayed}r] bay[hom=${m.doorHomingTicks}/14,r3=${m.doorRearPeekTicks},yld=${m.doorYieldTicks},hld=${m.doorHoldTicks},wall=${m.solidWallHomingLeaks},cap=${m.commitCapReleasedOk}] c02[${m.c02FastHwReason}@${m.c02FastHwSec}s,rev=${m.c02FastHwRevTicks},cap=${m.c02BailoutCapOk}] surr[ev=${m.surrEvadeCalls},spr=${m.surrSprintTicks},ftDrv=${m.surrOnFootDriveTicks},wt=${m.surrSettleWaitTicks},pp=${m.surrNearBayPingPongOk},veh=${m.surrInVehEscapeOk},neg=${m.surrMenuNegOk},lfY=${m.lowFlowYieldCappedOk}] fw[sup=${m.freewayMaxAbsLx},mpc=${m.freewayMpcSwiftMaxAbsLx},ut=${m.freewayUturnTagTicks},surf=${m.surfaceUturnAllowedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "60") {
+    detail = `e319[${m.rowsReplayed}r] c06[hld=${m.c06FreezeWindowHoldTicks},drv=${m.c06FreezeWindowDriveTicks}/97,off6=${m.c06SteerOffBlockedArcTicks},sup=${m.c06SupervisorHoldTicks}/${m.c06SupervisorDriveTicks},r204=${m.c06Row204BandBR2},blk=${m.c06Blk225}/${m.c06Blk55},neg=${m.c06NegControlsBlockedOk}] r1438L5Safe=${m.c04Row1438L5SafeZeroR2} c04[i1=${m.c04Inc1HoldTicks}(${m.c04Inc1Reason}),i2=${m.c04Inc2HoldTicks}(${m.c04Inc2Reason}),mHld=${m.c04MissionHoldTicks},circ=${m.c04MissionCircleMashTicks},doorNeg=${m.doorLockpickNegOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

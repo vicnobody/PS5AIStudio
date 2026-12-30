@@ -37375,6 +37375,215 @@ test("FSM v230q (#2673): (1) final 2m Pay 'n' Spray garage roll-in commits <=3.0
   }
 });
 
+test("FSM v230r (#2684): (1) open-road peripheral cmdArcBlocked=true + 2D grid side-graze escapes pos:mpc_clearance_hold immediately onto open arc (r2 in [0.25,0.35], lx<=0.70, 0 blk55/225) while all 7 solid-wall/TTC/L5/Suite-AB negative controls stay blocked (r2=0), (2) post-Map s1: on_foot->in_vehicle fade NEVER aborts qte_lockpick(isIgnitionAttempt:true) or leaks into useless circle mash (0 k3_hotwire calls) while normal door lockpick & Gate #56 zero blind spin remain 100% intact", () => {
+  // Helper: real BEV V3.6 112x64 grid encoder with side/nose dynamic graze making evalPoseOnGrid bestFwd.clearDist === 0
+  function makeGrazedGrid112() {
+    const buf = Buffer.alloc(112 * 64, 10);
+    for (let lat = -1.6; lat <= 1.6; lat += 0.25) {
+      for (let fwd = 2.6; fwd <= 3.1; fwd += 0.25) {
+        const r = 48 + Math.min(47, Math.max(0, ((8 - fwd) * 4) | 0));
+        const c = 8 + Math.min(47, Math.max(0, ((lat + 6) * 4) | 0));
+        buf[r * 64 + c] = 200;
+      }
+    }
+    return buf.toString("base64");
+  }
+  const grazedB64 = makeGrazedGrid112();
+
+  // (1a) Positive: E319 c06 peripheral cmdArcBlocked=true (cmdIdx=6, cmdArcClearM=5.5, bestFwdClearM=7.5, fwdArcClearM=[6.25,7.5,7.5,7.5,7.5,7.25,5.5], fs=0, l5=false/0, wallPinZeroMotion=true, cd4=0.78, uh=0.78)
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const CBF = h.sandbox.__FSM_BEV_CBF__;
+    const st = MPC.createMpcState();
+    const cbfSt = {};
+    let holdTicks = 0, revTicks = 0, driveTicks = 0, offArc6Ticks = 0;
+    for (let k = 0; k < 20; k++) {
+      const obs = {
+        dt: 0.033, s1: "in_vehicle", egoSpeed: 0.01, flowMagMean: 0.0058, minimapGpsConf: 1.0, minimapNavSteer: 0.92,
+        corridorDepth9: [0.79, 0.78, 0.77, 0.76, 0.78, 0.80, 0.81, 0.53, 0.57],
+        upperHoodLCR: [0.77, 0.78, 0.65],
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j", egoSpeed: 0.0,
+          cmdArcIdx: 6, cmdArcClearM: 5.5, cmdArcBlocked: true, bestFwdClearM: 7.5, bestArcSteer: 0.327,
+          fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.25, 5.5], revArcClearM: [4.0, 4.0, 4.0], bestRevClearM: 4.0,
+          frontStaticMax: 0.0, l5ContactLocked: false, l5ContactCells: 0, wallPinZeroMotion: true,
+          minTtcSec: 99, staticCells: 61, dynCells: 300, grid112x64Base64: grazedB64,
+        },
+      };
+      const out = MPC.planLatticeMPC(obs, st, { dt: 0.033, targetSteer: 0.92, gpsConf: 1.0, indoorGarage: false, wanted: false });
+      assert.ok(!(out.r2 > 0.05 && out.l2 > 0.05), "strict 0 r2+l2 mutex");
+      if (out.tag === "pos:mpc_clearance_hold") holdTicks++;
+      if (out.tag === "pos:mpc_gentle_reverse") revTicks++;
+      if (out.r2 >= 0.25 && out.r2 <= 0.35 && out.l2 === 0) driveTicks++;
+      if (out.lx <= 0.70) offArc6Ticks++;
+      // Verify CBF Band B also allows this open-arc escape throttle unclipped
+      const cbf = CBF.computeFinalBevSafetyCBF({
+        bev: obs.bev, state: cbfSt, dt: 0.033, hasEgoField: true, egoSpeed: 0.01,
+        actLx: out.lx, actR2: out.r2, actL2: out.l2, canBrakeFwd: true, fwdBrakeCooldownSec: 0, isExempt: false,
+      });
+      assert.ok(cbf.r2 >= 0.25 && cbf.r2 <= 0.35 && cbf.l2 === 0, `CBF must pass open-arc escape r2 cleanly, got r2=${cbf.r2} l2=${cbf.l2}`);
+    }
+    assert.equal(holdTicks, 0, `E319 c06 peripheral cmdArcBlocked must emit 0 pos:mpc_clearance_hold ticks, got ${holdTicks}`);
+    assert.equal(revTicks, 0, `E319 c06 open road must emit 0 unnecessary reverse ticks, got ${revTicks}`);
+    assert.equal(driveTicks, 20, `E319 c06 must drive smoothly on all 20 ticks (r2 in [0.25,0.35]), got ${driveTicks}`);
+    assert.equal(offArc6Ticks, 20, `E319 c06 must steer off blocked arc #6 onto open interior arc (lx<=0.70), got ${offArc6Ticks}`);
+
+    // (1b) cmdArcClearM = 4.0m (Band B < 5.5m) strictly honors <= 0.29 CBF Band B cap (0 blk55!)
+    const out4 = MPC.planLatticeMPC({
+      dt: 0.033, s1: "in_vehicle", egoSpeed: 0.01, flowMagMean: 0.005, minimapGpsConf: 1.0, minimapNavSteer: 0.90,
+      corridorDepth9: [0.78, 0.78, 0.77, 0.77, 0.78, 0.79, 0.80, 0.55, 0.55],
+      upperHoodLCR: [0.77, 0.78, 0.65],
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8j", egoSpeed: 0.0,
+        cmdArcIdx: 6, cmdArcClearM: 4.0, cmdArcBlocked: true, bestFwdClearM: 7.5, bestArcSteer: 0.654,
+        fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 4.0], revArcClearM: [4.0, 4.0, 4.0], bestRevClearM: 4.0,
+        frontStaticMax: 0.0, l5ContactLocked: false, l5ContactCells: 0, wallPinZeroMotion: true,
+        minTtcSec: 99, staticCells: 60, dynCells: 280, grid112x64Base64: grazedB64,
+      },
+    }, MPC.createMpcState(), { dt: 0.033, targetSteer: 0.90, gpsConf: 1.0 });
+    assert.ok(out4.r2 >= 0.25 && out4.r2 <= 0.295 && out4.l2 === 0, `cmdArcClearM=4.0m must respect Band B cap [0.25,0.295], got r2=${out4.r2}`);
+    assert.ok(out4.lx <= 0.70, `cmdArcClearM=4.0m must steer off blocked arc #6, got lx=${out4.lx}`);
+
+    // (1c) All 7 Negative Controls: solid wall, Suite A/B (no cd9), high fs, L5 cells/lock, close TTC, Band A cmdClear<=2.25, indoorGarage -> MUST emit r2 === 0!
+    const baseNeg = {
+      dt: 0.033, s1: "in_vehicle", egoSpeed: 0.01, flowMagMean: 0.005, minimapGpsConf: 1.0, minimapNavSteer: 0.90,
+      corridorDepth9: [0.78, 0.78, 0.77, 0.77, 0.78, 0.79, 0.80, 0.55, 0.55],
+      upperHoodLCR: [0.77, 0.78, 0.65],
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8j", egoSpeed: 0.0,
+        cmdArcIdx: 6, cmdArcClearM: 5.5, cmdArcBlocked: true, bestFwdClearM: 7.5, bestArcSteer: 0.327,
+        fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.25, 5.5], revArcClearM: [4.0, 4.0, 4.0], bestRevClearM: 4.0,
+        frontStaticMax: 0.0, l5ContactLocked: false, l5ContactCells: 0, wallPinZeroMotion: true,
+        minTtcSec: 99, staticCells: 60, dynCells: 280, grid112x64Base64: grazedB64,
+      },
+    };
+    const negCases = [
+      ["solid_wall_cd4=0.28", { corridorDepth9: [0.25, 0.25, 0.25, 0.25, 0.28, 0.25, 0.25, 0.25, 0.25] }, {}],
+      ["suite_ab_no_cd9", { corridorDepth9: undefined, upperHoodLCR: undefined }, {}],
+      ["high_fs=0.45", { bev: { frontStaticMax: 0.45 } }, {}],
+      ["l5_cells=2", { bev: { l5ContactCells: 2 } }, {}],
+      ["l5_locked=true", { bev: { l5ContactLocked: true } }, {}],
+      ["close_ttc=1.5", { bev: { minTtcSec: 1.5 } }, {}],
+      ["bandA_cmd=2.0", { bev: { cmdArcClearM: 2.0 } }, {}],
+      ["indoor_garage", {}, { indoorGarage: true }],
+    ];
+    for (const [label, obsPatch, cfgPatch] of negCases) {
+      const oN = Object.assign({}, baseNeg, obsPatch, { bev: Object.assign({}, baseNeg.bev, obsPatch.bev || {}) });
+      const rN = MPC.planLatticeMPC(oN, MPC.createMpcState(), Object.assign({ dt: 0.033, targetSteer: 0.90, gpsConf: 1.0 }, cfgPatch));
+      assert.equal(rN.r2, 0, `Negative control ${label} MUST refuse open-road bypass (r2===0), got r2=${rN.r2} tag=${rN.tag}`);
+    }
+  }
+
+  // (2a) Positive: E319 c04 post-Map s1: on_foot -> in_vehicle fade on qte_lockpick({ isIgnitionAttempt: true }) WITHOUT exitOnInVehicle:false
+  {
+    let tickIdx = 0;
+    const hIgn = createHost({
+      matcher: (_roi, sig) => {
+        if (sig === hIgn.sandbox.HOTWIRE_TOPDOWN_R_RING_SIG) return 0.85;
+        if (sig === hIgn.sandbox.HOTWIRE_TIGHT_RED_SIG) return tickIdx >= 8 ? 0.75 : 0.08;
+        return 0.0;
+      },
+    });
+    hIgn.start("qte_lockpick", { isIgnitionAttempt: true, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 });
+    let holdTicks = 0, doneRes = null;
+    for (let k = 0; k < 90; k++) {
+      tickIdx = k;
+      const r = hIgn.tick(makeObs({
+        dt: 0.033,
+        s1: k < 5 ? "on_foot" : "in_vehicle",
+        engineRunning: holdTicks >= 22,
+        motion: 0.6,
+        flowMagMean: 0.001,
+        minimapDiff: 0.5,
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) { doneRes = r.result; break; }
+      if (r.action.tag === "lockpick_hold_peak") holdTicks++;
+    }
+    assert.ok(doneRes && doneRes.ok === true, `post-Map ignition must succeed, got ${JSON.stringify(doneRes)}`);
+    assert.equal(doneRes.reason, "ignition_started", `must complete via ignition_started (NOT premature unlocked), got ${doneRes.reason}`);
+    assert.ok(holdTicks >= 20, `must hold (R) peak continuously until engine starts (>=20 ticks), got ${holdTicks}`);
+  }
+
+  // (2b) Positive: steal_and_sell_car topdown_hotwire_direct path skips redundant k3_hotwire circle mash once qte_lockpick confirms ignition!
+  {
+    let ringVisible = true, mHoldTicks = 0, k3Calls = 0, circleTicks = 0, mStep = 0;
+    const hM = createHost({
+      matcher: (_roi, sig) => {
+        if (!ringVisible) return 0.0;
+        if (sig === hM.sandbox.HOTWIRE_TOPDOWN_R_RING_SIG) return 0.85;
+        if (sig === hM.sandbox.HOTWIRE_TIGHT_RED_SIG) return mStep >= 10 ? 0.74 : 0.08;
+        return 0.0;
+      },
+      extraScripts: [
+        `(function(){ const _origK3 = __skills.k3_hotwire; globalThis.__V230R_K3_CALLS__ = 0; registerSkill("k3_hotwire", function*(c2, o2){ globalThis.__V230R_K3_CALLS__++; return yield* _origK3(c2, o2); }); })();`,
+      ],
+    });
+    hM.start("steal_and_sell_car", {
+      maxCycles: 1,
+      drive: { durationSec: 0.5 },
+      toggles: { doorLockpickQTE: true, hotwireK3: true, sellCarMenu: false },
+    });
+    for (let k = 0; k < 95; k++) {
+      mStep = k;
+      if (mHoldTicks >= 16) ringVisible = false; // Ring clears after ~0.53s hold while engineRunning lags false!
+      const r = hM.tick(makeObs({
+        dt: 0.033,
+        s1: k < 8 ? "on_foot" : "in_vehicle",
+        engineRunning: false,
+        gpsDetected: true,
+        minimapGpsConf: 0.90,
+        motion: 0.5,
+        flowMagMean: 0.001,
+        minimapDiff: 0.2,
+        corridorDepth9: [0.75, 0.75, 0.75, 0.75, 0.78, 0.75, 0.75, 0.75, 0.75],
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) break;
+      if (r.action.tag === "lockpick_hold_peak") mHoldTicks++;
+      if (r.action.tag === "pos:steal_k3_hotwire" || (Array.isArray(r.action.buttons) && r.action.buttons.includes("circle"))) circleTicks++;
+      if (mHoldTicks >= 16 && !ringVisible && k >= 45) break;
+    }
+    k3Calls = hM.sandbox.__V230R_K3_CALLS__;
+    assert.ok(mHoldTicks >= 16, `steal_and_sell_car topdown_hotwire_direct must hold (R) peak to completion, got ${mHoldTicks}`);
+    assert.equal(k3Calls, 0, `steal_and_sell_car MUST NOT jump into k3_hotwire circle mash after (R) ignition solved, got k3Calls=${k3Calls}`);
+    assert.equal(circleTicks, 0, `must emit 0 circle mash ticks after (R) ignition solved, got ${circleTicks}`);
+  }
+
+  // (2c) Negative controls: normal door lockpick (isIgnitionAttempt: false) still unlocks on s1=in_vehicle,
+  //      and post-boarding without (R) ring still obeys Gate #56 zero blind spin!
+  {
+    let dTick = 0, dHold = 0, dRes = null;
+    const hDoor = createHost({
+      matcher: (_roi, sig) => {
+        if (sig === hDoor.sandbox.LOCKPICK_RING_SIG) return 0.80;
+        if (sig === hDoor.sandbox.LOCKPICK_HOT_RED_SIG) return dTick >= 5 ? 0.72 : 0.10;
+        return 0.0;
+      },
+    });
+    hDoor.start("qte_lockpick", { isIgnitionAttempt: false, timeoutSec: 12.0 });
+    for (let k = 0; k < 50; k++) {
+      dTick = k;
+      const r = hDoor.tick(makeObs({ dt: 0.05, s1: dHold >= 3 ? "in_vehicle" : "on_foot", engineRunning: false, motion: 1.0 }));
+      if (r.done) { dRes = r.result; break; }
+      if (r.action.tag === "lockpick_hold_peak") dHold++;
+    }
+    assert.ok(dRes && dRes.ok && dRes.reason === "unlocked", `normal door lockpick must still unlock on s1=in_vehicle, got ${JSON.stringify(dRes)}`);
+
+    const hNoRing = createHost({ matcher: () => 0.0 });
+    hNoRing.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.45, timeoutSec: 6.0 });
+    let blindSpinTicks = 0, nrRes = null;
+    for (let k = 0; k < 30; k++) {
+      const r = hNoRing.tick(makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: false, motion: 0.2 }));
+      if (r.done) { nrRes = r.result; break; }
+      if (Math.hypot(r.action.rx || 0, r.action.ry || 0) > 0.05) blindSpinTicks++;
+    }
+    assert.equal(blindSpinTicks, 0, `Gate #56 invariant: no-ring ignition MUST emit 0 blind spin ticks, got ${blindSpinTicks}`);
+    assert.ok(nrRes && nrRes.ok === false && nrRes.reason === "timeout_no_ring", `no-ring ignition must exit timeout_no_ring, got ${JSON.stringify(nrRes)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

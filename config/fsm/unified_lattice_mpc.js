@@ -1337,11 +1337,64 @@
       vAbs < 0.35 &&
       (!hasFlowPreMpc || flowPreMpc < 0.008)
     );
+    // FSM v230r (#2684 P0 #1 — E319 c06 t=37.85..40.05s open-road peripheral `cmdArcBlocked=true` `pos:mpc_clearance_hold` cure):
+    // When Swift's 7-arc DWA confirms wide-open forward asphalt (`bestFwdClearM >= 5.5m`, `fwdArcClearM[3] >= 5.5m`,
+    // `cmdArcClearM >= 4.0m`, `bestOpenArcClear >= 5.5m`, `frontStaticMax < 0.25`, `l5ContactLocked !== true`,
+    // `l5ContactCells === 0`, `wallPinZeroMotion !== true`, `minTtcSec > 2.5`, `!bestFwd.hitDyn`) AND live camera depth
+    // confirms wide-open center ahead (`cd4 >= 0.55` & `(!uh3 || uhMid >= 0.55)` — strictly false in Suite A/B & solid walls!),
+    // NEVER let a peripheral `cmdArcBlocked: true` (`cmdIdx = 0/6`, e.g. `lx = +1.00`) + side-car 2D grid graze freeze MPC in
+    // `pos:mpc_clearance_hold` (`r2=0, l2=0`) or force unnecessary reverse! Steer cleanly onto `periphOpenArcIdx` and drive!
+    const cd9Mpc = Array.isArray(o.corridorDepth9) && o.corridorDepth9.length >= 9 ? o.corridorDepth9 : null;
+    const uh3Mpc = Array.isArray(o.upperHoodLCR) && o.upperHoodLCR.length >= 3 ? o.upperHoodLCR : null;
+    const cd4Mpc = cd9Mpc ? readFinite(cd9Mpc[4], 0.0) : -1.0;
+    const uhMidMpc = uh3Mpc ? readFinite(uh3Mpc[1], 0.0) : -1.0;
+    const liveVisionCenterOpenMpc = Boolean(
+      cd9Mpc !== null &&
+      cd4Mpc >= 0.55 &&
+      (uh3Mpc === null || uhMidMpc >= 0.55)
+    );
+    let periphOpenArcIdx = bestOpenArcIdx;
+    let periphOpenArcClear = bestOpenArcClear;
+    if (
+      hasFwdArc7Pre &&
+      bev && bev.cmdArcBlocked === true &&
+      bev.cmdArcIdx !== undefined && bev.cmdArcIdx !== null &&
+      Number.isFinite(Number(bev.cmdArcIdx)) &&
+      periphOpenArcIdx === Math.round(Number(bev.cmdArcIdx))
+    ) {
+      let altIdx = -1, altClr = 0.0, altScore = -1e9;
+      const blkIdx = Math.round(Number(bev.cmdArcIdx));
+      for (let oi = 0; oi < 7; oi++) {
+        if (oi === blkIdx) continue;
+        const oc = readFinite(bev.fwdArcClearM[oi], 0.0);
+        if (oc >= 5.5) {
+          const oScore = oc - 0.85 * Math.abs(ARC_STEER7_MPC[oi] - targetSteer) - 0.15 * Math.abs(ARC_STEER7_MPC[oi]);
+          if (oScore > altScore) { altScore = oScore; altIdx = oi; altClr = oc; }
+        }
+      }
+      if (altIdx >= 0) { periphOpenArcIdx = altIdx; periphOpenArcClear = altClr; }
+    }
+    const peripheralCmdBlockedOpenRoadNow = Boolean(
+      !indoorGarage &&
+      bev &&
+      readFinite(bev.bestFwdClearM, 0.0) >= 5.5 &&
+      readFinite(bev.cmdArcClearM, 0.0) >= 4.0 &&
+      hasFwdArc7Pre &&
+      readFinite(bev.fwdArcClearM[3], 0.0) >= 5.5 &&
+      periphOpenArcIdx >= 0 &&
+      periphOpenArcClear >= 5.5 &&
+      readFinite(bev.frontStaticMax, 0.0) < 0.25 &&
+      bev.l5ContactLocked !== true &&
+      readFinite(bev.l5ContactCells, 0) === 0 &&
+      minTtcSec > 2.5 &&
+      !bestFwd.hitDyn &&
+      liveVisionCenterOpenMpc
+    );
     const extRevBurstSecMpc = Number.isFinite(Number(o.extRevBurstSec)) ? Math.max(0.0, Number(o.extRevBurstSec)) : 0.0;
     const extRevCooldownSecMpc = Number.isFinite(Number(o.extRevCooldownSec)) ? Math.max(0.0, Number(o.extRevCooldownSec)) : 0.0;
     const effRevBurstSecMpc = Math.max(st.reverseModeSec, extRevBurstSecMpc);
     const effRevCooldownSecMpc = Math.max(st.revBurstCooldownSec, extRevCooldownSecMpc);
-    const staleL5SkipRev = Boolean((staleStationaryL5OpenLot || staleStationaryGridHoldOpenLot) && st.reverseModeSec <= 0);
+    const staleL5SkipRev = Boolean((staleStationaryL5OpenLot || staleStationaryGridHoldOpenLot || peripheralCmdBlockedOpenRoadNow) && st.reverseModeSec <= 0);
     const revBurstWithinCap = Boolean(
       (effRevBurstSecMpc + 1e-6) < maxSingleRevBurstSec &&
       ((!hasSharedCapCaller && indoorGarage) || effRevCooldownSecMpc <= 1e-6)
@@ -1646,7 +1699,8 @@
 
       const needOpenArcReselect = Boolean(
         canEscapeArcNow && (
-          steerAroundCurveOk || (
+          steerAroundCurveOk ||
+          (peripheralCmdBlockedOpenRoadNow && (bev.cmdArcBlocked === true || bestFwd.clearDist < 2.60)) || (
             (!grid || (bestFwd.clearDist < 2.60 && vAbs < 0.6)) && (
               liveBevCmdBlocked225 ||
               (!indoorGarage && st.fwdCommitSec > 0 && outArcClearMpc < openArcMinM) ||
@@ -1658,14 +1712,16 @@
         )
       );
       if (needOpenArcReselect) {
-        outLx = ARC_STEER7_MPC[bestOpenArcIdx];
+        const chosenOpenIdx = peripheralCmdBlockedOpenRoadNow ? periphOpenArcIdx : bestOpenArcIdx;
+        const chosenOpenClr = peripheralCmdBlockedOpenRoadNow ? periphOpenArcClear : bestOpenArcClear;
+        outLx = ARC_STEER7_MPC[chosenOpenIdx];
         if (st.fwdCommitSec > 0) st.fwdCommitSteer = outLx;
-        if (!indoorGarage && !grid && bestOpenArcClear >= 3.5 && st.openTurnCommitSec <= 0.0) {
+        if (!indoorGarage && !grid && chosenOpenClr >= 3.5 && st.openTurnCommitSec <= 0.0) {
           st.openTurnCommitSec = 1.20;
-          st.openTurnCommitIdx = bestOpenArcIdx;
+          st.openTurnCommitIdx = chosenOpenIdx;
         }
-        outArcIdxMpc = bestOpenArcIdx;
-        outArcClearMpc = bestOpenArcClear;
+        outArcIdxMpc = chosenOpenIdx;
+        outArcClearMpc = chosenOpenClr;
         proactiveArcClearMpc = Math.min(outArcClearMpc, Math.abs(outLx) <= 0.22 ? centerArcClearMpc : 99.0);
         reselectedOpenArcNow = true;
         // If Swift's previous-tick `cmdArcClearM` is STILL <= 2.25m on this 16ms frame, steer immediately onto the
@@ -1812,6 +1868,22 @@
         outTag = wantedActiveMpc
           ? "pos:mpc_wanted_open_escape"
           : (cfg.fenceDetourActive === true ? "pos:mpc_fence_parallel_detour" : "pos:mpc_steer_around_curve");
+      } else if (bestFwd.clearDist < 2.60 && peripheralCmdBlockedOpenRoadNow && !liveBevCmdBlocked225) {
+        // FSM v230r (#2684 P0 #1 — E319 c06 open-road peripheral `cmdArcBlocked=true` cure):
+        // Wide-open >=5.5m DWA forward road + open live vision depth (`cd4 >= 0.55`): immediately steer off the
+        // peripheral blocked arc onto `periphOpenArcIdx` and accelerate cleanly within Band B `<= 0.35` cap!
+        outLx = ARC_STEER7_MPC[periphOpenArcIdx];
+        outL2 = 0.0;
+        const periphBandCap = liveBevCmdClearNow <= 5.5
+          ? Number(clamp(0.22 + 0.04 * (liveBevCmdClearNow - 2.25), 0.22, 0.35).toFixed(4))
+          : 0.35;
+        const periphR2Cap = Math.min(periphBandCap, 0.35);
+        outR2 = vMps < 4.5
+          ? clamp(Math.max(0.26, periphR2Cap * 0.92), Math.min(0.25, periphR2Cap), periphR2Cap)
+          : 0.0;
+        outTag = outR2 > 0
+          ? (wantedActiveMpc ? "pos:mpc_wanted_open_escape" : "pos:mpc_open_arc_escape")
+          : "pos:mpc_coast";
       } else if (bestFwd.clearDist < 2.60 && !liveBevOpenRoadNow) {
         if (canOpenArcDriveEscape && (vMps <= 1.2 || urgentIntentMpc)) {
           outLx = ARC_STEER7_MPC[bestOpenArcIdx];

@@ -284,9 +284,12 @@
 
     const startedInVehicle = Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
     let sawEngineFalse = Boolean(ctx.obs && !ctx.obs.engineRunning);
+    // FSM v230r (#2684 P0 #2 — E319 c04 post-Map `s1: on_foot -> in_vehicle` fade abort cure):
+    // Explicit `isIgnitionAttempt: true` NEVER defaults `exitOnInVehicle` to `true`, even if `s1` briefly
+    // flickered `"on_foot"` on tick 0 during Map-close fade!
     const exitOnInVehicle = o.exitOnInVehicle !== undefined
       ? Boolean(o.exitOnInVehicle)
-      : !startedInVehicle;
+      : (!startedInVehicle && o.isIgnitionAttempt !== true);
     const isIgnitionContext = Boolean(!exitOnInVehicle || o.isIgnitionAttempt);
     const isKeyCloneContext = Boolean(o.isKeyCloneAttempt);
     // v194 (E225 c11[3023..3116] & c14): Never enter in-cab ignition sweep once the vehicle has physically
@@ -342,21 +345,11 @@
       : Math.min(0.14, Math.max(0.10, Number(o.timeoutSec || 12.0) * 0.25));
 
     function checkUnlockedInVehicle(obs, dtStep) {
-      if (!exitOnInVehicle) return false;
+      // FSM v230r (#2684 P0 #2): In-cab ignition context NEVER exits via `s1 === "in_vehicle"` — it completes
+      // ONLY via `ignition_started` (`sawEngineFalse && engineRunning && hold >= liveMinIgnHold`) or `ignition_ring_cleared`!
+      if (!exitOnInVehicle || isIgnitionContext) return false;
       if (obs && obs.s1 === "in_vehicle") {
         if (Boolean(obs.engineRunning)) return true;
-        // Round 3: during an explicit in-cab ignition attempt, do NOT abort before holding a peak while an in-cab (R) hotwire ring is actively visible!
-        if (isIgnitionContext && !heldPeakOnce) {
-          const tdNow = Math.max(
-            matchSigSafe(ctx, HOTWIRE_TOPDOWN_R_RING_SIG),
-            matchSigSafe(ctx, HOTWIRE_FRONTHOOD_R_RING_SIG),
-            matchSigSafe(ctx, HOTWIRE_HIGHROOF_R_RING_SIG)
-          );
-          if (tdNow >= topdownWeakTh) {
-            inVehExitSec = 0;
-            return false;
-          }
-        }
         inVehExitSec += dtStep;
         return (inVehExitSec + 1e-6) >= inVehDebounceSec;
       }
