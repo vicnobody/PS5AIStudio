@@ -1115,6 +1115,17 @@
       return null;
     }
 
+    function publishLockApproachPath(targetBeacon, steerLx, gridObj, numPts) {
+      const pub = globalThis.__FSM_BEV_TARGET_PUB__ || globalThis.__FSM_BEV_TOPO__;
+      if (!pub || typeof pub.sampleSmoothApproachPath !== "function") return null;
+      if (!targetBeacon || !targetBeacon.active) {
+        if (typeof pub.publishBevPath === "function") pub.publishBevPath(null);
+        return null;
+      }
+      const pts = pub.sampleSmoothApproachPath(targetBeacon.fwdM, targetBeacon.latM, steerLx, gridObj, numPts);
+      return typeof pub.publishBevPath === "function" ? pub.publishBevPath(pts) : pts;
+    }
+
     function extractBevGridForFrontier(bevObj) {
       if (!bevObj || typeof bevObj !== "object") return null;
       const mpc = globalThis.__FSM_LATTICE_MPC__;
@@ -4729,6 +4740,8 @@
           tag: outTag,
         };
         if (outBevTarget) acqYieldAct.bevTarget = outBevTarget;
+        const acqBevPath = publishLockApproachPath(outBevTarget, walkLx, bevGridAcq, 10);
+        if (acqBevPath) acqYieldAct.bevPath = acqBevPath;
         yield acqYieldAct;
         const dt = stepDt(ctx.obs);
         totalElapsed += dt;
@@ -5266,6 +5279,10 @@
           tag: ctrl.sidestepping ? "pos:lock_sidestep_obstacle" : "pos:lock_approach_flank",
         };
         if (appCarBeacon) appYieldAct.bevTarget = appCarBeacon;
+        const bevAppObj = obs && ((obs.bev && typeof obs.bev === "object") ? obs.bev : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null));
+        const bevGridApp = appCarBeacon ? extractBevGridForFrontier(bevAppObj) : null;
+        const appBevPath = publishLockApproachPath(appCarBeacon, ctrl.lx, bevGridApp, 10);
+        if (appBevPath) appYieldAct.bevPath = appBevPath;
         yield appYieldAct;
 
         const dt = stepDt(ctx.obs);
@@ -5858,6 +5875,8 @@
             tag: "pos:lock_dock_at_door",
           };
           if (dockCarBeacon) dockYieldAct.bevTarget = dockCarBeacon;
+          const dockBevPath = publishLockApproachPath(dockCarBeacon, 0.0, null, 4);
+          if (dockBevPath) dockYieldAct.bevPath = dockBevPath;
           yield dockYieldAct;
           const dt = stepDt(ctx.obs);
           settled += dt;

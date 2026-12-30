@@ -400,12 +400,15 @@
       }
 
       // 4) Pure-Pursuit Lookahead Carrot Trace (`5.5m` vehicle / `3.5m` pedestrian) + path clearance audit
+      //    + FSM v230l (#2580): compact <=16-pt A* visualization polyline (`pathPts`) traced strictly after carrot lock!
       let cur = egoIdx;
       let distTraced = 0.0;
       let minClearTenth = distObs[egoIdx];
       const lookM = isPed ? 3.5 : 5.5;
       let cR = EGO_R;
       let cC = EGO_C;
+      const pathPts = [[0.0, 0.0]];
+      let lastRecDist = 0.0;
       for (let s = 0; s < 24 && distTraced < lookM; s++) {
         const r = (cur / W) | 0;
         const c = cur - r * W;
@@ -431,6 +434,10 @@
         cR = nr;
         cC = nc2;
         if (distObs[cur] < minClearTenth) minClearTenth = distObs[cur];
+        if ((distTraced - lastRecDist) >= 1.40 && pathPts.length < 15) {
+          pathPts.push([Math.round(cellFwd[cR] * 100) * 0.01, Math.round(cellLat[cC] * 100) * 0.01]);
+          lastRecDist = distTraced;
+        }
       }
 
       const carrotLat = cellLat[cC];
@@ -443,6 +450,47 @@
       const targetSteer = clamp(exitBearingRad / 0.85, -1.0, 1.0);
       const corridorClearM = Number(((minClearTenth / 10.0) * resM).toFixed(2));
 
+      // Continue gradient trace purely for `pathPts` visualization out to 22m (`<= 16` pts; ZERO effect on carrot/control!)
+      let visCur = cur;
+      let visDist = distTraced;
+      let visR = cR;
+      let visC = cC;
+      const maxVisM = isPed ? 16.0 : 22.0;
+      for (let vs = 0; vs < 32 && visDist < maxVisM && pathPts.length < 15; vs++) {
+        const vr = (visCur / W) | 0;
+        const vc = visCur - vr * W;
+        let vBestN = -1;
+        let vBestV = cost[visCur];
+        for (let k = 0; k < 8; k++) {
+          const nc = vc + dC[k];
+          if (nc < minC || nc > maxC) continue;
+          const ni = visCur + dIdx[k];
+          const nr = (ni / W) | 0;
+          if (nr < minR || nr > maxR) continue;
+          if (cost[ni] < vBestV) {
+            vBestV = cost[ni];
+            vBestN = ni;
+          }
+        }
+        if (vBestN < 0) break;
+        const nr = (vBestN / W) | 0;
+        const nc2 = vBestN - nr * W;
+        visDist += (nr !== vr && nc2 !== vc ? 1.4142 : 1.0) * resM;
+        visCur = vBestN;
+        visR = nr;
+        visC = nc2;
+        if ((visDist - lastRecDist) >= 1.50) {
+          pathPts.push([Math.round(cellFwd[visR] * 100) * 0.01, Math.round(cellLat[visC] * 100) * 0.01]);
+          lastRecDist = visDist;
+        }
+      }
+      const endFwdV = Math.round(cellFwd[visR] * 100) * 0.01;
+      const endLatV = Math.round(cellLat[visC] * 100) * 0.01;
+      const lastPtV = pathPts[pathPts.length - 1];
+      if (pathPts.length < 16 && (Math.abs(endFwdV - lastPtV[0]) >= 0.35 || Math.abs(endLatV - lastPtV[1]) >= 0.35)) {
+        pathPts.push([endFwdV, endLatV]);
+      }
+
       const res = {
         ok: true,
         targetSteer: Number(targetSteer.toFixed(4)),
@@ -453,6 +501,7 @@
         requiresReverse3Pt: requiresReverse3Pt,
         revSwingSign: revSwingSign,
         corridorClearM: corridorClearM,
+        pathPts: pathPts.length >= 2 ? pathPts : [[0.0, 0.0], [Number(carrotFwd.toFixed(2)), Number(carrotLat.toFixed(2))]],
         expanded: expanded,
         obsCells: obsCells,
         roadCells: roadCells,
@@ -485,7 +534,7 @@
 
   function round2(v) {
     const n = Number(v);
-    return Number.isFinite(n) ? Number(n.toFixed(2)) : 0.0;
+    return Number.isFinite(n) ? (Math.round(n * 100) * 0.01) : 0.0;
   }
 
   function publishBevTarget(targetOrNull) {
@@ -835,11 +884,106 @@
     return null;
   }
 
+  // ============================================================================
+  // FSM v230l (#2580): Zero-Cost Compact `bevPath` Planned Trajectory Helpers
+  // Exact Swift contract (`V3MinimalFSMHost.swift:1013-1050`):
+  //   `act.bevPath` / `globalThis.__FSM_BEV_PATH__` = `[[fwdM, latM], ...]` (2..16 finite pts)
+  //   Sign convention: `+fwdM` = ahead, `-fwdM` = reverse, `+latM` = RIGHT, `-latM` = LEFT.
+  // ============================================================================
+  function sanitizeBevPath(rawPts) {
+    if (!Array.isArray(rawPts) || rawPts.length < 2) return null;
+    const out = [];
+    const lim = rawPts.length < 16 ? rawPts.length : 16;
+    for (let i = 0; i < lim; i++) {
+      const p = rawPts[i];
+      if (!Array.isArray(p) || p.length < 2) continue;
+      const f = Number(p[0]);
+      const l = Number(p[1]);
+      if (!Number.isFinite(f) || !Number.isFinite(l)) continue;
+      out.push([round2(clamp(f, -12.0, 32.0)), round2(clamp(l, -16.0, 16.0))]);
+    }
+    return out.length >= 2 ? out : null;
+  }
+
+  function publishBevPath(rawPtsOrNull) {
+    const clean = sanitizeBevPath(rawPtsOrNull);
+    globalThis.__FSM_BEV_PATH__ = clean;
+    return clean;
+  }
+
+  function sampleBicycleArcPath(kappaIn, isReverse, distMIn, numPtsIn) {
+    const kappa = clamp(readFinite(kappaIn, 0.0), -0.35, 0.35);
+    const rev = Boolean(isReverse);
+    const distM = clamp(readFinite(distMIn, rev ? 5.0 : 12.0), 1.5, 24.0);
+    const nPts = Math.max(4, Math.min(16, (readFinite(numPtsIn, 10) | 0)));
+    const steps = nPts - 1;
+    const ds = distM / steps;
+    const dir = rev ? -1.0 : 1.0;
+    const pts = [[0.0, 0.0]];
+    let lat = 0.0;
+    let fwd = 0.0;
+    let theta = 0.0;
+    for (let k = 1; k <= steps; k++) {
+      const dTh = dir * kappa * ds;
+      const midTh = theta + 0.5 * dTh;
+      lat += dir * Math.sin(midTh) * ds;
+      fwd += dir * Math.cos(midTh) * ds;
+      theta += dTh;
+      pts.push([round2(clamp(fwd, -12.0, 32.0)), round2(clamp(lat, -16.0, 16.0))]);
+    }
+    return pts;
+  }
+
+  function sampleSmoothApproachPath(targetFwdM, targetLatM, steerLxIn, gridObj, numPtsIn) {
+    const fwd2Raw = Number(targetFwdM);
+    const lat2Raw = Number(targetLatM);
+    if (!Number.isFinite(fwd2Raw) || !Number.isFinite(lat2Raw)) return null;
+    const fwd2 = clamp(fwd2Raw, -6.0, 24.0);
+    const lat2 = clamp(lat2Raw, -14.0, 14.0);
+    const dist = Math.hypot(fwd2, lat2);
+    if (dist < 0.40) {
+      return [[0.0, 0.0], [round2(Math.max(0.5, fwd2)), round2(lat2)]];
+    }
+    const nPts = Math.max(4, Math.min(16, (readFinite(numPtsIn, 10) | 0)));
+    const steerLx = clamp(readFinite(steerLxIn, 0.0), -1.0, 1.0);
+    // Smooth quadratic Bezier control point bowed gently along active obstacle-avoidance lateral steer
+    const bendLat = Math.abs(steerLx) >= 0.08 ? (steerLx * clamp(dist * 0.22, 0.35, 2.20)) : 0.0;
+    const ctrlFwd = 0.5 * fwd2;
+    const ctrlLat = clamp(0.5 * lat2 + bendLat, -14.0, 14.0);
+    const hasGrid = Boolean(gridObj && gridObj.data && gridObj.h >= 48 && gridObj.w >= 48);
+    const prefSign = steerLx >= 0.0 ? 1.0 : -1.0;
+    const pts = [[0.0, 0.0]];
+    const denom = nPts - 1;
+    for (let i = 1; i < denom; i++) {
+      const t = i / denom;
+      const omt = 1.0 - t;
+      const f = 2.0 * omt * t * ctrlFwd + t * t * fwd2;
+      let l = 2.0 * omt * t * ctrlLat + t * t * lat2;
+      if (hasGrid && isHardObstacleCode(sampleRawBevCode(gridObj, l, f))) {
+        const offsets = [0.75 * prefSign, -0.75 * prefSign, 1.50 * prefSign, -1.50 * prefSign];
+        for (let oi = 0; oi < 4; oi++) {
+          const candL = clamp(l + offsets[oi], -14.0, 14.0);
+          if (!isHardObstacleCode(sampleRawBevCode(gridObj, candL, f))) {
+            l = candL;
+            break;
+          }
+        }
+      }
+      pts.push([round2(clamp(f, -12.0, 32.0)), round2(clamp(l, -16.0, 16.0))]);
+    }
+    pts.push([round2(fwd2), round2(lat2)]);
+    return pts;
+  }
+
   const targetPubExports = {
     publishBevTarget,
     estimateCarTargetBeacon,
     estimatePayNSprayTargetBeacon,
     selectFrontierWaypoint,
+    sanitizeBevPath,
+    publishBevPath,
+    sampleBicycleArcPath,
+    sampleSmoothApproachPath,
   };
   globalThis.__FSM_BEV_TARGET_PUB__ = targetPubExports;
   globalThis.__FSM_BEV_TOPO__ = Object.assign({

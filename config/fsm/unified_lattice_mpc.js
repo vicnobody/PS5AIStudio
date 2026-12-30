@@ -1727,7 +1727,37 @@
     outL2 = round4(clamp(outL2, 0.0, 1.0));
     st.prevLx = outLx; st.prevR2 = outR2; st.prevL2 = outL2;
 
-    return {
+    // FSM v230l (#2580): Zero-cost compact planned trajectory `bevPath` (`[[fwdM, latM], ...]`, 2..16 finite pts)
+    // Pure visualization telemetry — ZERO effect on lx/ly/rx/ry/r2/l2/buttons/tag!
+    let bevPath = null;
+    const pathPub = globalThis.__FSM_BEV_TARGET_PUB__ || globalThis.__FSM_BEV_TOPO__;
+    if (pathPub && typeof pathPub.sampleBicycleArcPath === "function") {
+      if (wantReverse) {
+        const revPathDistM = clamp(Math.min(effRevClearM, 10.0), 2.0, 10.0);
+        const revPathKappa = clamp(outLx, -1.0, 1.0) * MAX_KAPPA;
+        bevPath = pathPub.sampleBicycleArcPath(revPathKappa, true, revPathDistM, 8);
+      } else if (
+        topoStrongActive &&
+        cfg.fenceDetourActive !== true &&
+        topoRes && topoRes.ok &&
+        Array.isArray(topoRes.pathPts) && topoRes.pathPts.length >= 2
+      ) {
+        bevPath = topoRes.pathPts;
+      } else {
+        const useSteerKappa = Boolean(
+          cfg.fenceDetourActive === true ||
+          outTag === "pos:mpc_open_arc_escape" ||
+          outTag === "pos:mpc_wanted_open_escape"
+        );
+        const fwdPathKappa = useSteerKappa ? (clamp(outLx, -1.0, 1.0) * MAX_KAPPA) : bestFwd.kappa;
+        const fwdPathDistM = (outTag === "pos:mpc_emergency_brake" || outTag === "pos:mpc_clearance_hold")
+          ? clamp(Math.max(2.0, bestFwd.clearDist), 2.0, 8.0)
+          : clamp(Math.min(bestFwd.clearDist, 24.0), 2.5, 24.0);
+        bevPath = pathPub.sampleBicycleArcPath(fwdPathKappa, false, fwdPathDistM, 10);
+      }
+    }
+
+    const outActMpc = {
       lx: outLx, ly: 0, rx: 0, ry: 0, r2: outR2, l2: outL2, buttons: outBtns, stage: "driving", tag: outTag,
       debug: {
         mode: dynCrossYield ? "yield" : (wantReverse ? "reverse" : "forward"),
@@ -1742,6 +1772,8 @@
         vTargetMps: Number(vTarget.toFixed(2)), hasGrid: Boolean(grid), gridH: grid ? grid.h : 0,
       },
     };
+    if (bevPath) outActMpc.bevPath = bevPath;
+    return outActMpc;
   }
 
   function* unified_lattice_mpc_drive(ctx, cfg) {

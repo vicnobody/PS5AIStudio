@@ -1659,6 +1659,9 @@
         act.l2 = clamp(readFinite(mpcRes && mpcRes.l2, 0.0), 0.0, 1.0);
         act.buttons = Array.isArray(mpcRes && mpcRes.buttons) ? mpcRes.buttons.slice() : [];
         act.tag = mpcTag;
+        if (Array.isArray(mpcRes && mpcRes.bevPath) && mpcRes.bevPath.length >= 2) {
+          act.bevPath = mpcRes.bevPath;
+        }
 
         // Never emit `mpc_emergency_brake` (`l2>0`) on an unseated `s1==="on_foot"` frame (Gate 14!),
         // while preserving genuine seated open-top convertible braking (`pos:seated_flicker_brake`, keeping `act.l2`!)
@@ -2070,13 +2073,55 @@
       prevFwdR2 = act.r2;
       prevRevL2 = isMpcRevOrPeek ? act.l2 : 0.0;
 
-      // FSM v230i (#2521 + #2524):
-      // 1) Publish active Pay 'n' Spray / road-horizon `bevTarget` beacon for 3D BEV!
+      // FSM v230i (#2521 + #2524) + FSM v230l (#2580):
+      // 1) Publish active Pay 'n' Spray / road-horizon `bevTarget` beacon & compact `bevPath` curve for 3D BEV!
       const pubDrv = globalThis.__FSM_BEV_TARGET_PUB__ || globalThis.__FSM_BEV_TOPO__;
       const drvBeacon = (pubDrv && typeof pubDrv.estimatePayNSprayTargetBeacon === "function")
         ? pubDrv.estimatePayNSprayTargetBeacon(obs, navSteerForBeacon, null)
         : null;
       if (drvBeacon) act.bevTarget = drvBeacon;
+      if (pubDrv && typeof pubDrv.sampleBicycleArcPath === "function") {
+        const mpcWasRev = Boolean(act.bevPath && act.bevPath.length >= 2 && Number(act.bevPath[act.bevPath.length - 1][0]) < -0.1);
+        const needResamplePath = Boolean(
+          !Array.isArray(act.bevPath) ||
+          act.bevPath.length < 2 ||
+          (isMpcRevOrPeek && !mpcWasRev) ||
+          (!isMpcRevOrPeek && mpcWasRev) ||
+          act.tag === "pos:bev_cbf_steer_avoid" ||
+          act.tag === "pos:bev_cbf_em_brake" ||
+          act.tag === "pos:bev_cbf_r2_cut" ||
+          isActualBayHoming
+        );
+        let finalPath = act.bevPath;
+        if (needResamplePath) {
+          const pathKappa = clamp(act.lx, -1.0, 1.0) * 0.28;
+          if (isMpcRevOrPeek) {
+            finalPath = pubDrv.sampleBicycleArcPath(pathKappa, true, clamp(Math.min(revClrBoxNow, 10.0), 2.0, 10.0), 8);
+          } else {
+            const targetDistCap = (drvBeacon && drvBeacon.kind === "paynspray")
+              ? clamp(Math.hypot(Number(drvBeacon.fwdM) || 0, Number(drvBeacon.latM) || 0), 2.5, 24.0)
+              : 24.0;
+            const fwdCap = (act.tag === "pos:bev_cbf_em_brake" || act.tag === "pos:bev_cbf_r2_cut")
+              ? clamp(Math.max(2.0, Math.min(bevCmdClr, bevBfc)), 2.0, 6.0)
+              : clamp(Math.min(bevBfc, targetDistCap), 2.5, 24.0);
+            finalPath = pubDrv.sampleBicycleArcPath(pathKappa, false, fwdCap, 10);
+          }
+        } else if (!isMpcRevOrPeek && drvBeacon && drvBeacon.kind === "paynspray") {
+          const tDistP = Math.hypot(Number(drvBeacon.fwdM) || 0, Number(drvBeacon.latM) || 0);
+          if (Number.isFinite(tDistP) && tDistP >= 2.5 && tDistP < 23.5) {
+            const trimmed = [];
+            for (let pi = 0; pi < finalPath.length; pi++) {
+              const pt = finalPath[pi];
+              if (pi < 2 || Math.hypot(Number(pt[0]) || 0, Number(pt[1]) || 0) <= tDistP + 0.75) {
+                trimmed.push(pt);
+              }
+            }
+            if (trimmed.length >= 2) finalPath = trimmed;
+          }
+        }
+        const pubPath = typeof pubDrv.publishBevPath === "function" ? pubDrv.publishBevPath(finalPath) : finalPath;
+        if (pubPath) act.bevPath = pubPath;
+      }
 
       // 2) Low-Speed / Sharp-Turn / Overhanging-Branch Camera Peek Sweeps (`#2524`):
       //    Strictly slow (`egoSpeed < 0.22` [~3.5 m/s]) or stopped hold — NEVER during fast straight cruise,
@@ -2156,6 +2201,7 @@
             tag: "pos:v230_turn_peek_cam",
           };
           if (drvBeacon) peekAct.bevTarget = drvBeacon;
+          if (act.bevPath) peekAct.bevPath = act.bevPath;
           yield peekAct;
           elapsed += dt;
           continue;

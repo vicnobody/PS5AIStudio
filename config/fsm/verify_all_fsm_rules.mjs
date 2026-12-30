@@ -35908,6 +35908,162 @@ test("FSM v230k (Gate #54 — Vic #2563 人物「連按 □ 掙脫」 Grapple Ma
   }
 });
 
+test("FSM v230l (#2580 — `bevPath` Planned Trajectory Emitter): emits compact 2..16 finite [fwdM, latM] waypoints across (a) driving curved forward MPC arc, (b) driving reverse arc, (c) driving 112x64 A* topo detour polyline, (d) driving fence-parallel detour, (e) on-foot sticky car obstacle-aware approach curve, (f) on-foot frontier explore, and (g) <0.03ms/tick budget with 0 NaN, 0 K6, 0 r2+l2!", () => {
+  function assertValidBevPath(bp, label) {
+    assert.ok(Array.isArray(bp) && bp.length >= 2 && bp.length <= 16, `${label}: bevPath must be Array(2..16), got ${JSON.stringify(bp)}`);
+    assert.equal(bp[0][0], 0, `${label}: bevPath must start at ego fwdM=0, got ${bp[0][0]}`);
+    assert.equal(bp[0][1], 0, `${label}: bevPath must start at ego latM=0, got ${bp[0][1]}`);
+    for (let i = 0; i < bp.length; i++) {
+      assert.ok(Array.isArray(bp[i]) && bp[i].length === 2, `${label}: pt[${i}] must be [fwdM, latM]`);
+      const [f, l] = bp[i];
+      assert.ok(Number.isFinite(f) && f >= -12.0 && f <= 32.0, `${label}: pt[${i}].fwdM out of bounds: ${f}`);
+      assert.ok(Number.isFinite(l) && l >= -16.0 && l <= 16.0, `${label}: pt[${i}].latM out of bounds: ${l}`);
+    }
+  }
+
+  // (a) Driving forward right-turn curved arc via `opt_a_toggle_shield` (live BEV V3.8f)
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", {
+      durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, payNSprayMarked: true, exitOnStateChange: false,
+    });
+    let sawFwdCurve = false;
+    for (let i = 0; i < 15; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        minimapGpsConf: 0.95, gpsDetected: true, minimapNavSteer: 0.55,
+        minimapDiff: 6.0, flowMagMean: 0.04, egoSpeed: 0.25, roadFrac: 0.55,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8f", bestFwdClearM: 14.0, cmdArcClearM: 14.0, cmdArcBlocked: false,
+          frontStaticMax: 0.0, staticCells: 40, fwdArcClearM: [10, 11, 13, 14, 14, 14, 12], bestRevClearM: 5.0,
+        },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.tag !== "pos:v230_turn_peek_cam") {
+        assertValidBevPath(r.action.bevPath, "drv_fwd_curve");
+        const last = r.action.bevPath[r.action.bevPath.length - 1];
+        if (last[0] >= 5.0 && last[1] > 0.35) sawFwdCurve = true;
+      }
+    }
+    assert.equal(sawFwdCurve, true, "driving right-turn curve must emit forward+right curving bevPath");
+  }
+
+  // (b) Driving reverse arc (`fwdM < 0` behind ego) + (c) 112x64 A* topo obstacle detour polyline + (d) fence-parallel detour
+  {
+    const hM = createHost();
+    const MPC = hM.sandbox.__FSM_LATTICE_MPC__;
+
+    // (b) Reverse arc when front wall blocks forward and rear is open
+    const stRev = MPC.createMpcState();
+    let revPath = null;
+    for (let i = 0; i < 30; i++) {
+      const a = MPC.planLatticeMPC({
+        dt: 0.08, s1: "in_vehicle", targetSteer: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, minimapDiff: 0.05, roadFrac: 0.45,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8f", cmdArcBlocked: true, cmdArcClearM: 0.9, bestFwdClearM: 0.9,
+          frontStaticMax: 0.95, staticCells: 140, fwdArcClearM: [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+          bestRevClearM: 5.0, revArcClearM: [5.0, 5.0, 5.0], leftClearM: 1.0, rightClearM: 1.0,
+        },
+      }, stRev, { enableRearPeek: false });
+      assertValidBevPath(a.bevPath, "drv_rev_tick");
+      if (a.debug && a.debug.mode === "reverse") {
+        revPath = a.bevPath;
+        break;
+      }
+    }
+    assert.ok(revPath !== null, "must enter reverse mode when front-blocked and rear-open");
+    assert.ok(revPath[revPath.length - 1][0] <= -1.5, `reverse bevPath must extend behind ego (fwdM <= -1.5), got ${JSON.stringify(revPath)}`);
+
+    // (c) 112x64 A* topo polyline routing around solid center barricade through right doorway!
+    const gDet = new Uint8Array(112 * 64);
+    for (let r = 10; r < 100; r++) for (let c = 10; c < 54; c++) gDet[r * 64 + c] = 20; // open road
+    // Solid barricade across center & left at fwd=3.5..6.0m (rows 56..66), open exit on right cols 46..53!
+    for (let r = 56; r <= 66; r++) for (let c = 10; c <= 44; c++) gDet[r * 64 + c] = 200;
+    const stTopo = MPC.createMpcState();
+    const aTopo = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", targetSteer: 0.0, egoSpeed: 0.15, flowMagMean: 0.02, minimapDiff: 4.0, roadFrac: 0.50,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8f", grid: gDet, gridH: 112, gridW: 64,
+        bestFwdClearM: 3.0, cmdArcClearM: 2.8, cmdArcBlocked: false, frontStaticMax: 0.70, staticCells: 220,
+        bestRevClearM: 5.0,
+      },
+    }, stTopo, {});
+    assertValidBevPath(aTopo.bevPath, "drv_topo_astar");
+    const maxLatTopo = Math.max(...aTopo.bevPath.map((p) => p[1]));
+    assert.ok(maxLatTopo >= 1.5, `A* topo bevPath must curve laterally around barricade (maxLat >= 1.5m), got ${maxLatTopo}m (${JSON.stringify(aTopo.bevPath)})`);
+
+    // (d) Fence-parallel detour (`fenceDetourActive: true, fenceDetourSign: +1`)
+    const stFd = MPC.createMpcState();
+    const aFd = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", targetSteer: 0.75, egoSpeed: 0.12, flowMagMean: 0.02, minimapDiff: 3.5, roadFrac: 0.35,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8f", bestFwdClearM: 9.0, cmdArcClearM: 9.0, cmdArcBlocked: false,
+        frontStaticMax: 0.0, staticCells: 40, fwdArcClearM: [6, 7, 8, 9, 9, 9, 8], bestRevClearM: 4.5,
+      },
+    }, stFd, { fenceDetourActive: true, fenceDetourSign: 1 });
+    assertValidBevPath(aFd.bevPath, "drv_fence_detour");
+    assert.ok(aFd.bevPath[aFd.bevPath.length - 1][1] > 0.5, `fence-parallel detour bevPath must curve right (+latM), got ${JSON.stringify(aFd.bevPath)}`);
+  }
+
+  // (e) On-foot `lock_and_approach_target`: frontier explore + sticky car obstacle-aware approach curve
+  {
+    const hF = createHost();
+    const gFoot = new Uint8Array(112 * 64);
+    for (let r = 10; r < 96; r++) for (let c = 10; c < 54; c++) gFoot[r * 64 + c] = 20;
+    // Place a small pillar directly on straight line to car at fwd=5m, lat=2.5m so obstacle-aware curve nudges cleanly!
+    for (let r = 58; r <= 62; r++) for (let c = 40; c <= 44; c++) gFoot[r * 64 + c] = 200;
+    hF.start("lock_and_approach_target", { timeoutSec: 12.0, enableDepthDipLock: false });
+    let sawFrontierPath = false;
+    let sawStickyCarPath = false;
+    for (let i = 0; i < 40; i++) {
+      const showCar = i >= 15;
+      const r = hF.tick(makeObs({
+        dt: 0.08, s1: "on_foot", engineRunning: false, motion: 3.0, egoSpeed: 0.12,
+        vehFrac: showCar ? 0.08 : 0.0, roadFrac: 0.55,
+        corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+        upperHoodLCR: [0.88, 0.88, 0.88],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8f", grid: gFoot, gridH: 112, gridW: 64, bestFwdClearM: 16.0, frontStaticMax: 0.0 },
+        traffic: showCar
+          ? {
+              parkedCarTarget: { present: true, cx: 0.72, dist: 0.45, area: 0.04, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+              cars: [{ cx: 0.72, dist: 0.45, area: 0.04, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }],
+            }
+          : { parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (!showCar && r.action.tag === "pos:lock_frontier_explore") {
+        assertValidBevPath(r.action.bevPath, "foot_frontier");
+        sawFrontierPath = true;
+      }
+      if (showCar && (r.action.tag === "pos:lock_approach_flank" || r.action.tag === "pos:lock_sidestep_obstacle")) {
+        assertValidBevPath(r.action.bevPath, "foot_sticky_car");
+        const endPt = r.action.bevPath[r.action.bevPath.length - 1];
+        assert.ok(endPt[0] >= 2.0 && endPt[1] > 0.5, `sticky car bevPath must terminate toward right-front car, got ${JSON.stringify(endPt)}`);
+        sawStickyCarPath = true;
+      }
+    }
+    assert.equal(sawFrontierPath, true, "on-foot frontier exploration must emit valid bevPath");
+    assert.equal(sawStickyCarPath, true, "on-foot sticky car approach must emit valid obstacle-aware bevPath");
+  }
+
+  // (f) Zero-cost performance sanity check: < 0.03 ms/tick mean across 500 path emissions!
+  {
+    const hPerf = createHost();
+    const pub = hPerf.sandbox.__FSM_BEV_TARGET_PUB__;
+    const gPerf = { data: new Uint8Array(112 * 64), h: 112, w: 64 };
+    const t0 = performance.now();
+    for (let i = 0; i < 500; i++) {
+      pub.sampleBicycleArcPath(0.14, false, 16.0, 10);
+      pub.sampleSmoothApproachPath(11.0, 3.2, 0.45, gPerf, 10);
+    }
+    const avgMs = (performance.now() - t0) / 1000.0; // per single path emission (1000 calls total)
+    assert.ok(avgMs < 0.03, `bevPath emission must be < 0.03 ms/tick, got ${avgMs.toFixed(4)} ms`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
