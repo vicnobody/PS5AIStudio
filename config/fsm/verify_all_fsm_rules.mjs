@@ -34544,6 +34544,110 @@ test("630. State-Transition Matrix (d): Whitelisted triangle invariant — loadi
   }
 });
 
+test("631. FSM v230g.1 (E304 c03/c05/c06): (a) on-foot water evade emits 0 evade_police_drive & 0 sinking_car_bailout_tri, (b) seawall ladder lock vetoes patio/marina backward pulls & dismiss_onfoot_back_circle, (c) `潛水 R1` OCR with waterFrac=0 bridges 1Hz gaps under dark piers", () => {
+  // (a1) On-foot in canal (`s1="on_foot"`, `egoCarVisible=false`, `gpsDetected=true`, `minimapGpsConf=0.2325`) -> 0 drive, 0 sinking triangle!
+  {
+    const h = createHost();
+    h.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: false });
+    let drv = 0, sinkTri = 0, spr = 0;
+    for (let i = 0; i < 40; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", isWanted: true, wantedLevel: 1,
+        gpsDetected: true, minimapGpsConf: 0.2325, vehFrac: 0.0, waterFrac: 0.04,
+        v3LiveOCRSample: i >= 28 ? ["潛水 R1"] : [],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:evade_police_drive" || Number(r.action.r2 || 0) > 0.05) drv++;
+      if (r.action.tag === "pos:sinking_car_bailout_tri" || (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle"))) sinkTri++;
+      if (r.action.tag === "pos:evade_police_sprint") spr++;
+    }
+    assert.equal(drv, 0, `on-foot canal evade MUST emit 0 evade_police_drive, got ${drv}`);
+    assert.equal(sinkTri, 0, `on-foot canal evade MUST emit 0 sinking_car_bailout_tri, got ${sinkTri}`);
+    assert.ok(spr >= 10, `on-foot canal evade MUST sprint cleanly, got ${spr}`);
+  }
+  // (a2) Genuine sinking car (`s1="in_vehicle"`) STILL fires sinking_car_bailout_tri!
+  {
+    const hS = createHost();
+    hS.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+    let sawRealSinkTri = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = hS.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1,
+        waterFrac: 0.35, v3LiveOCRSample: ["潛水 R1"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:sinking_car_bailout_tri") sawRealSinkTri++;
+    }
+    assert.ok(sawRealSinkTri >= 2, `genuine seated sinking car MUST still fire sinking_car_bailout_tri, got ${sawRealSinkTri}`);
+  }
+
+  // (b) Seawall ladder climb lock vetoes patio_enclosure_road_exit & marina_pier_escape (`ly=+0.50` pull-off)
+  {
+    const hL = createHost();
+    hL.sandbox.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 4.5;
+    hL.sandbox.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
+    hL.sandbox.__PATIO_ROAD_EXIT_LEFT_SEC__ = 6.0;
+    hL.start("lock_and_approach_target", { timeoutSec: 6.0, recentlyExitedWater: true });
+    let upTicks = 0, badPull = 0;
+    for (let i = 0; i < 60; i++) {
+      const r = hL.tick(makeObs({
+        dt: 0.05, s1: "on_foot", waterFrac: 0.0, roadFrac: 0.04, vehFrac: 0.0,
+        minimapGeo: { waterAhead: 0.85, waterLeft: 0.12, waterRight: 0.0, roadAhead: 0.05, landBearing: 0.95, landConf: 0.85 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up" && Number(r.action.ly) <= -0.90) upTicks++;
+      if (r.action.tag === "pos:patio_enclosure_road_exit" || r.action.tag === "pos:marina_pier_escape" || Number(r.action.ly || 0) > 0.10) badPull++;
+    }
+    assert.ok(upTicks >= 40, `seawall ladder lock MUST hold pure vertical climb, got ${upTicks}`);
+    assert.equal(badPull, 0, `seawall ladder lock MUST veto patio/marina backward pull-offs, got ${badPull}`);
+  }
+
+  // (c) `潛水 R1` OCR with `waterFrac == 0` under dark pier bridges 1Hz OCR dropout gaps (and clears on confirmed dry city land!)
+  {
+    const hW = createHost();
+    const S = hW.sandbox.__FSM_SURVIVAL_SF__;
+    let trueGap = 0;
+    for (let i = 0; i < 30; i++) {
+      const obs = makeObs({
+        dt: 0.05, s1: "on_foot", waterFrac: 0.0,
+        v3LiveOCRSample: i === 0 ? ["潛水 R1"] : [],
+        minimapGeo: { waterAhead: 0.45, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.50, landBearing: -0.95, landConf: 0.88 },
+      });
+      if (S.isInWaterNow(obs, { stepCount: i + 1 })) trueGap++;
+    }
+    assert.equal(trueGap, 30, `潛水 R1 OCR with waterFrac=0 under pier MUST stay inWater across 1.5s 1Hz gap, got ${trueGap}/30`);
+    // Dry city block clears immediately (no false sticky water!)
+    const dryObs = makeObs({
+      dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: [], roadFrac: 0.50,
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.90, landBearing: 0.0, landConf: 0.95 },
+    });
+    assert.equal(S.isInWaterNow(dryObs, { stepCount: 100 }), false, "confirmed dry city block MUST NOT stay stuck in water");
+
+    // (d) Ladder handoff interaction (#2463): stale `__RECENT_SWIM_OCR_SEC__` MUST NOT hijack an active seawall ladder lock
+    //     when live `潛水` OCR is gone, while LIVE `潛水 R1` OCR (slip back into canal!) MUST still trigger `isInWaterNow=true` & clear the lock!
+    hW.sandbox.__RECENT_SWIM_OCR_SEC__ = 2.0;
+    hW.sandbox.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 5.0;
+    const ladderObs = makeObs({
+      dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: [],
+      minimapGeo: { waterAhead: 0.85, waterLeft: 0.12, waterRight: 0.0, roadAhead: 0.05, landBearing: 0.95, landConf: 0.85 },
+    });
+    assert.equal(S.isInWaterNow(ladderObs, { stepCount: 101 }), false, "stale __RECENT_SWIM_OCR_SEC__ MUST NOT hijack active seawall ladder lock!");
+    const slipBackObs = makeObs({
+      dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: ["潛水 R1"],
+      minimapGeo: { waterAhead: 0.85, waterLeft: 0.12, waterRight: 0.0, roadAhead: 0.05, landBearing: 0.95, landConf: 0.85 },
+    });
+    assert.equal(S.isInWaterNow(slipBackObs, { stepCount: 102 }), true, "live `潛水 R1` OCR on slip-back MUST immediately return isInWaterNow=true!");
+    assert.equal(Number(hW.sandbox.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__), 0, "live `潛水 R1` slip-back MUST clear ladder climb lock!");
+
+    // Loading/respawn clears stale `__RECENT_SWIM_OCR_SEC__`!
+    hW.sandbox.__RECENT_SWIM_OCR_SEC__ = 2.5;
+    assert.equal(S.isInWaterNow(makeObs({ dt: 0.05, s1: "loading" }), { stepCount: 103 }), false);
+    assert.equal(Number(hW.sandbox.__RECENT_SWIM_OCR_SEC__), 0, "loading/respawn MUST clear stale __RECENT_SWIM_OCR_SEC__!");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

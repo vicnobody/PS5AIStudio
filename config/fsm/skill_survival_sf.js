@@ -706,6 +706,10 @@
     if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || pauseOrMapOcrNow) {
       waterFracHoldSec = 0;
       rawInWaterHoldSec = 0;
+      if (s1 === "loading" || s1 === "cutscene") {
+        globalThis.__RECENT_SWIM_OCR_SEC__ = 0.0;
+        globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0.0;
+      }
       return false;
     }
     // Pit Stop 104 (#913 E104 c06-c07) + v152-pit179 (#1221/#1222 E179 c06/c08 nighttime river `s1="in_vehicle"`):
@@ -722,6 +726,8 @@
       rawInWaterHoldSec = 4.0;
       waterFracHoldSec = 2.0;
       globalThis.__RECENT_SWIM_OCR_SEC__ = 3.0;
+      // Live `潛水` OCR proves Jason slipped back into water -> immediately release any active seawall ladder lock!
+      globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0.0;
       return true;
     }
     if (Number.isFinite(globalThis.__RECENT_SWIM_OCR_SEC__) && globalThis.__RECENT_SWIM_OCR_SEC__ > 0) {
@@ -731,6 +737,18 @@
         globalThis.__RECENT_SWIM_OCR_SEC__ = 0;
       } else if (isNewStepW) {
         globalThis.__RECENT_SWIM_OCR_SEC__ = Math.max(0, globalThis.__RECENT_SWIM_OCR_SEC__ - safeDt(obs));
+      }
+      // FSM v230g.1 (#2455/#2463 E304 c05/c06 dark-pier `潛水 R1` continuity when `waterFrac == 0`):
+      // Bridge 1Hz OCR dropout frames while NOT in a vehicle, NOT climbing a seawall ladder (live `潛水` OCR above
+      // still fires immediately if Jason drops back into the canal!), and NOT on confirmed dry city land!
+      if (
+        globalThis.__RECENT_SWIM_OCR_SEC__ > 0 &&
+        s1 !== "in_vehicle" &&
+        !(Number(globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__) > 0) &&
+        !isDryLandMinimapVeto(obs) &&
+        !(obs.waterFrac === undefined && !obs.minimapGeo && Number(obs.roadFrac) >= 0.35)
+      ) {
+        return true;
       }
     }
     const hasWaterFracPre = Boolean(obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)));
@@ -1298,7 +1316,20 @@
       const inWaterInterruptEv = isInWaterNow(obs, ctx) || (sinkingWaterSec >= 1.5);
       if (inWaterInterruptEv) {
         let bailedSinkingCar = false;
-        const seatedInSinkingVeh = (s1 === "in_vehicle" || (everInVehicle && nonVehicleSec < 2.5 && rawOnFootStreakSec < 2.0));
+        // FSM v230g.1 (#2455 E304 c03 t=72.0s): NEVER emit `sinking_car_bailout_tri` (`triangle`) when ALREADY
+        // `s1 === "on_foot"` AND explicit Stage-5.3 traffic proves `!egoCarVisible && cov < 0.20 && vehFrac < 0.08`!
+        const hasVfSinkEv = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+        const explicitOnFootNoCarSink = Boolean(
+          s1 === "on_foot" &&
+          obs.traffic && typeof obs.traffic === "object" &&
+          obs.traffic.egoCarVisible !== true &&
+          (Number(obs.traffic.egoCarCoverage) || 0) < 0.20 &&
+          (!hasVfSinkEv || Number(obs.vehFrac) < 0.08)
+        );
+        const seatedInSinkingVeh = !explicitOnFootNoCarSink && (
+          s1 === "in_vehicle" ||
+          (everInVehicle && nonVehicleSec < 2.5 && rawOnFootStreakSec < 2.0)
+        );
         if (seatedInSinkingVeh) {
           bailedSinkingCar = true;
           let bt = 0;
@@ -1411,7 +1442,23 @@
       } else if (s1 === "in_vehicle" || egoCarCrossModalEv) {
         rawOnFootStreakSec = 0;
       }
-      const gpsActive = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
+      // FSM v230g.1 (#2455 E304 c03 t=71.8..72.0s):
+      // 1) When explicit `minimapGpsConf` is non-zero ambient noise (`0 < conf < 0.35`, e.g., `0.2325` canal/siren blue),
+      //    NEVER let `obs.gpsDetected` spoof `gpsActive`!
+      // 2) When `s1 === "on_foot"` AND explicit Stage-5.3 traffic proves `!egoCarVisible && cov < 0.20 && vehFrac < 0.08`,
+      //    NEVER transition into `evade_police_drive` (`inVehFrame = false`, `gpsActive = false` when `!everInVehicle`)!
+      const hasGpsConfEv = obs.minimapGpsConf !== undefined && obs.minimapGpsConf !== null && Number.isFinite(Number(obs.minimapGpsConf));
+      const gpsConfEv = hasGpsConfEv ? Number(obs.minimapGpsConf) : 0.0;
+      const hasVfEvPre = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+      const explicitOnFootNoCarEv = Boolean(
+        s1 === "on_foot" &&
+        obs.traffic && typeof obs.traffic === "object" &&
+        obs.traffic.egoCarVisible !== true &&
+        (Number(obs.traffic.egoCarCoverage) || 0) < 0.20 &&
+        (!hasVfEvPre || Number(obs.vehFrac) < 0.08)
+      );
+      const gpsActiveByConf = (hasGpsConfEv && gpsConfEv > 0.0) ? (gpsConfEv >= 0.35) : Boolean(obs.gpsDetected);
+      const gpsActive = Boolean(gpsActiveByConf && !(!everInVehicle && explicitOnFootNoCarEv));
       // v162-pit189 (#1299 E189 c04 f=509..586 & c07 f=580..747 pulled out on foot with `投降` SURRENDER prompt!):
       // Previously held `inVehicleNow=true` for 2.0-2.5s (pressing R2 instead of sprinting -> Busted!).
       // Drop immediately to `pos:evade_police_sprint` after 0.25s on `投降` (excluding menus) OR 1.0s when
@@ -1458,7 +1505,7 @@
       if (confirmedEjectedOnFoot && (onFootZeroCarEv || egoCarMissingEv)) {
         everInVehicle = false;
       }
-      const inVehFrame = (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && s1 !== "menu" && gpsActive);
+      const inVehFrame = (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && !explicitOnFootNoCarEv && s1 !== "menu" && gpsActive);
       if (inVehFrame) {
         everInVehicle = true;
         evadeEverWasInVehicle = true;
@@ -3522,8 +3569,9 @@
     let ladderClimbHoldLeftSec = 0;
     let ladderClimbElapsedSec = 0;
     let swimInVehExitHoldSec = 0;
-    let recentSwimOcrInLoopSec = 0;
+    let recentSwimOcrInLoopSec = Math.max(0, Number(globalThis.__RECENT_SWIM_OCR_SEC__) || 0);
     let climbsAttempted = 0;
+    let lastClimbSquareElapsed = -99.0;
     let committedWallDir = 0;
     let committedWallFollowLeftSec = 0;
     let committedTurnLeftSec = 0;
@@ -3925,6 +3973,18 @@
             globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = 0.0;
             globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.0;
             globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0.0;
+            // FSM v230g.1 (#2455 E304 c05 t=60.5..65s seawall ladder grab & drop cure!):
+            // If we just tapped `square` (`swim_to_shore_climb_square`) within the last 4.0s against a seawall
+            // (not already on a wide dry street), lock pure vertical climb (`__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 5.0`)
+            // and wipe stale dry-patio timers so `patio_enclosure_road_exit`/`marina_pier_escape` (`ly=+0.50`) NEVER
+            // pull Jason back down off the vertical ladder into the canal!
+            if (climbsAttempted > 0 && (elapsed - lastClimbSquareElapsed) <= 4.0 && !fullDryStreetExitSw && !swimOcrInLoop) {
+              globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 5.0;
+              globalThis.__RECENT_SWIM_OCR_SEC__ = 0.0;
+              globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = 0.0;
+              globalThis.__PATIO_LOW_FLOW_SEC__ = 0.0;
+              globalThis.__PATIO_WALL_PIN_COUNT__ = 0;
+            }
           }
           return {
             ok: true,
@@ -4349,6 +4409,10 @@
           ladderClimbElapsedSec = 0;
         }
         if (climbUseSquare) {
+          lastClimbSquareElapsed = elapsed;
+          globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = 0.0;
+          globalThis.__PATIO_LOW_FLOW_SEC__ = 0.0;
+          globalThis.__PATIO_WALL_PIN_COUNT__ = 0;
           yield {
             lx: 0,
             ly: 0,
@@ -4410,6 +4474,10 @@
           ladderClimbElapsedSec = 0;
         }
         if (climbUseSquare) {
+          lastClimbSquareElapsed = elapsed;
+          globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = 0.0;
+          globalThis.__PATIO_LOW_FLOW_SEC__ = 0.0;
+          globalThis.__PATIO_WALL_PIN_COUNT__ = 0;
           yield {
             lx: 0,
             ly: 0,
@@ -4712,6 +4780,13 @@
       globalThis.__MARINA_PIER_CAM_TURN_CD_SEC__ = 0.0;
       globalThis.__MARINA_PIER_VAULT_LEFT_SEC__ = 0.0;
       globalThis.__MARINA_PIER_DETOUR_LEFT_SEC__ = 0.0;
+      if (climbsAttempted > 0 && (elapsed - lastClimbSquareElapsed) <= 4.0 && !detectSwimOcrPrompt(endObsSw)) {
+        globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 5.0;
+        globalThis.__RECENT_SWIM_OCR_SEC__ = 0.0;
+        globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = 0.0;
+        globalThis.__PATIO_LOW_FLOW_SEC__ = 0.0;
+        globalThis.__PATIO_WALL_PIN_COUNT__ = 0;
+      }
     } else if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
       globalThis.__SWIM_REENTRY_STREAK__ = 0;
       globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;

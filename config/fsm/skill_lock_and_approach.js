@@ -1525,6 +1525,7 @@
         if (swimOcrLadNow) {
           seawallLadderStallSec = 0.0;
           seawallLadderClimbLeftSec = 0.0;
+          globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0.0;
           return {
             ok: false,
             reason: "interrupt_in_water",
@@ -1687,6 +1688,28 @@
           totalElapsed += rdt180b;
           continue;
         }
+        // FSM v230g.1 (#2455 E304 c05 t=60.5..65s seawall ladder grab & drop cure!):
+        // Immediately after `swim_to_shore_climb_square` grabs a vertical seawall ladder, hold pure vertical climb
+        // (`lx=0, ly=-0.95, buttons=[]`) BEFORE `marina_pier_escape` or `patio_enclosure_road_exit` (`ly=+0.50`) can
+        // pull Jason back down off the ladder into the canal! Clears immediately if dry open boulevard or car door reached.
+        let postSquareLadderLock = Number(globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__) || 0.0;
+        if (postSquareLadderLock > 0) {
+          const dryBoulevardClearLad = Boolean(
+            (qteLad === 1 && vfLad >= 0.12) ||
+            (genuineRoadClearOfWallLad && (Number(obs.roadFrac) || 0) >= 0.30 && lWA < 0.05 && lWL < 0.10 && lWR < 0.10)
+          );
+          if (dryBoulevardClearLad) {
+            postSquareLadderLock = 0.0;
+            globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0.0;
+          } else {
+            postSquareLadderLock = Math.max(0.0, postSquareLadderLock - dtProbe);
+            globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = postSquareLadderLock;
+            seawallLadderClimbLeftSec = Math.max(seawallLadderClimbLeftSec, Math.min(4.5, postSquareLadderLock + dtProbe));
+            globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = 0.0;
+            globalThis.__PATIO_LOW_FLOW_SEC__ = 0.0;
+            globalThis.__PATIO_WALL_PIN_COUNT__ = 0;
+          }
+        }
         const onSeawallLadderNow = headOnLadderNow || angledGeoLadderNow || washedOutRecentLadderNow;
         if (onSeawallLadderNow) {
           if (motLad < 1.2 || recentWaterExitNow) {
@@ -1703,10 +1726,13 @@
           }
         } else {
           seawallLadderStallSec = 0.0;
-          if (!recentWaterExitNow) seawallLadderClimbLeftSec = 0.0;
+          if (!recentWaterExitNow && postSquareLadderLock <= 0) seawallLadderClimbLeftSec = 0.0;
         }
         if (seawallLadderClimbLeftSec > 0) {
           seawallLadderClimbLeftSec = Math.max(0.0, seawallLadderClimbLeftSec - dtProbe);
+          // Protect topping-out frames against `dismiss_onfoot_back_circle` & stale `patio_enclosure_road_exit`!
+          globalThis.__SWIM_LADDER_POST_GRACE_SEC__ = 2.5;
+          globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = 0.0;
           if (seawallLadderClimbLeftSec <= 0 && (stillSurroundedBySeawallWater || bevWallBlockingLad || (corridor.maxRoad9 < 0.08 && (Number(obs.roadFrac) || 0) < 0.05))) {
             globalThis.__SEAWALL_LADDER_UP_FAILS__ = (Number(globalThis.__SEAWALL_LADDER_UP_FAILS__) || 0) + 1;
           }
@@ -2082,7 +2108,7 @@
       // and sprint strictly inland toward `landBearing` (`pos:marina_pier_escape`, automatically guarded by
       // `static_guards.js` water-cliff shield!) until `roadAhead >= 0.20`!
       let sirenFlashPierVetoNow = false;
-      if (obs.s1 === "on_foot" && mgPier) {
+      if (obs.s1 === "on_foot" && mgPier && !(Number(globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__) > 0)) {
         const pConf = Number(mgPier.landConf) || 0.0;
         const pRoad = Number(mgPier.roadAhead) || 0.0;
         const pWA = Number(mgPier.waterAhead) || 0.0;
@@ -3524,7 +3550,11 @@
       // keeps `minimapGeo.roadAhead = 1.00`, causing short 2s wall-pin turns to immediately re-lock on passing cars
       // through glass/railings! Escalate to a sustained 10.0s K6-clean water-cliff-guarded `pos:patio_enclosure_road_exit`
       // that ignores `vehFrac < 0.16` cars behind glass and follows open depth corridors out to real street asphalt!
-      if (isOnFootOrFakeTealWallObs(obs) && !sirenFlashPierVetoNow && !marinaPierActive && !(Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0) && !(Number(globalThis.__PARK_ROAD_EXIT_LEFT_SEC__) > 0)) {
+      const seawallLadderOrCanalWaterVetoPt = Boolean(
+        (Number(globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__) || 0) > 0 ||
+        (mgPier && (Number(mgPier.landConf) || 0) >= 0.35 && (Number(mgPier.waterAhead) || 0) >= 0.45)
+      );
+      if (isOnFootOrFakeTealWallObs(obs) && !sirenFlashPierVetoNow && !marinaPierActive && !seawallLadderOrCanalWaterVetoPt && !(Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) > 0) && !(Number(globalThis.__PARK_ROAD_EXIT_LEFT_SEC__) > 0)) {
         const ptRf = (obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac))) ? Number(obs.roadFrac) : 1.0;
         const ptVf = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac))) ? Number(obs.vehFrac) : 0.0;
         const ptHasFl = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));

@@ -6224,6 +6224,182 @@ function runFixture45E301E303StateTransitionLifecycle() {
   ]);
 }
 
+// Gate 46: FSM v230g.1 Real E304 c03 On-Foot Water Bail + c05 Seawall Ladder Lock + c05/c06 Dark-Pier `潛水 R1` Continuity
+function runFixture46E304OnFootWaterLadderDive() {
+  const rows = loadFixtureRows("46_e304_c03_onfoot_water_bail_c05_ladder_drop.jsonl.gz");
+  const c03Bail = rows.filter((r) => r.slice === "e304_c03_onfoot_water_bail");
+  const c05Lad = rows.filter((r) => r.slice === "e304_c05_ladder_grab_drop");
+  const c05Dive = rows.filter((r) => r.slice === "e304_c05_dive_ocr_wf0");
+  const c06Pier = rows.filter((r) => r.slice === "e304_c06_pier_shadow_wf0");
+  const stats = {
+    c03EvadeDriveTicks: 0,
+    c03SinkingTriTicks: 0,
+    c03SprintTicks: 0,
+    c05LadderClimbUpTicks: 0,
+    c05PatioOrMarinaTicks: 0,
+    c05BackPullTicksDuringLock: 0,
+    c06DismissCircleTicks: 0,
+    c05DiveWaterTrueTicks: 0,
+    c05DiveSwimActiveTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 46A: Real E304 c03 t=71.18..72.50s (s1="on_foot", egoCarVisible=false, gpsConf=0.2325, route.active=true -> gpsDetected=true!)
+  // MUST emit 0 `evade_police_drive` ticks AND 0 `sinking_car_bailout_tri` (`triangle`) ticks!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genEv = skills.get("evade_police_sf")(ctx, { maxDurationSec: 8.0, causalVehicleLatch: false });
+    for (let i = 0; i < c03Bail.length; i++) {
+      const r = c03Bail[i];
+      // Force water interrupt on final 15 rows to prove sinking_car_bailout_tri NEVER fires on foot!
+      const obs = Object.assign({}, r, {
+        dt: 0.05,
+        s1: r.s1State || "on_foot",
+        gpsDetected: Boolean(r.route && r.route.active),
+        isWanted: true,
+        wantedLevel: 1,
+        v3LiveOCRSample: i >= c03Bail.length - 15 ? ["潛水 R1"] : (r.v3LiveOCRSample || []),
+        bev: r.bev25cm,
+      });
+      ctx.obs = obs;
+      const st = genEv.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:evade_police_drive" || act.tag === "pos:evade_police_drive_b" || Number(act.r2 || 0) > 0.05) {
+        stats.c03EvadeDriveTicks++;
+      }
+      if (act.tag === "pos:sinking_car_bailout_tri" || (Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0)) {
+        stats.c03SinkingTriTicks++;
+      }
+      if (act.tag === "pos:evade_police_sprint") stats.c03SprintTicks++;
+    }
+  }
+  // Also test with stale `causalVehicleLatch: true` on the same real c03 on-foot canal rows when water interrupt triggers!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genEv2 = skills.get("evade_police_sf")(ctx, { maxDurationSec: 4.0, causalVehicleLatch: true });
+    for (let i = 0; i < 20; i++) {
+      const r = c03Bail[Math.min(i, c03Bail.length - 1)];
+      const obs = Object.assign({}, r, {
+        dt: 0.05,
+        s1: "on_foot",
+        gpsDetected: true,
+        isWanted: true,
+        wantedLevel: 1,
+        v3LiveOCRSample: i >= 5 ? ["潛水 R1"] : [],
+        bev: r.bev25cm,
+      });
+      ctx.obs = obs;
+      const st = genEv2.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:sinking_car_bailout_tri" || (Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0)) {
+        stats.c03SinkingTriTicks++;
+      }
+    }
+  }
+
+  // Part 46B: Real E304 c05 t=60.3..66.5s seawall ladder grab -> lock_and_approach_target MUST hold vertical climb
+  // (`pos:swim_to_shore_seawall_ladder_climb_up`, `ly <= -0.90`) with 0 `patio_enclosure_road_exit`, 0 `marina_pier_escape`, 0 backward pulls!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    sandbox.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 5.0;
+    sandbox.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
+    sandbox.__PATIO_ROAD_EXIT_LEFT_SEC__ = 6.0; // Simulate stale patio timer from pre-swim
+    const genLk = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 8.0, recentlyExitedWater: true });
+    for (let i = 0; i < Math.min(90, c05Lad.length); i++) {
+      const r = c05Lad[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05,
+        s1: r.s1State || "on_foot",
+        motion: Number(r.motionEma || 0),
+        bev: r.bev25cm,
+      });
+      ctx.obs = obs;
+      const st = genLk.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:swim_to_shore_seawall_ladder_climb_up") stats.c05LadderClimbUpTicks++;
+      if (act.tag === "pos:patio_enclosure_road_exit" || act.tag === "pos:marina_pier_escape") stats.c05PatioOrMarinaTicks++;
+      if (i < 80 && Number(act.ly || 0) > 0.10) stats.c05BackPullTicksDuringLock++;
+    }
+  }
+
+  // Part 46B2: Real E304 c06 under-pier rows (`waterAhead >= 0.38`) & post-ladder grace -> `steal_and_sell_car` emits 0 `dismiss_onfoot_back_circle`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    sandbox.matchPhoneBackCircle = () => true; // Simulate CV reflection false-positive on dark water/pier
+    sandbox.__SWIM_LADDER_POST_GRACE_SEC__ = 2.0;
+    const origCall = ctx.call;
+    ctx.call = function* (name, cfg) {
+      if (name === "lock_and_approach_target") return { ok: false, reason: "acquire_timeout" };
+      return yield* origCall(name, cfg);
+    };
+    const genM = skills.get("steal_and_sell_car")(ctx, { maxCycles: 1, maxSearchAttempts: 1, disableSurvivalReflex: true });
+    for (let i = 0; i < c06Pier.length; i++) {
+      const r = c06Pier[i];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "on_foot", bev: r.bev25cm });
+      ctx.obs = obs;
+      const st = genM.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:dismiss_onfoot_back_circle") stats.c06DismissCircleTicks++;
+    }
+  }
+
+  // Part 46C: Real E304 c05 `潛水 R1` OCR with `waterFrac == 0` + 1Hz OCR dropout gaps -> stays in water & `swim_to_shore_sf` stays active!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const S = sandbox.__FSM_SURVIVAL_SF__;
+    for (let i = 0; i < c05Dive.length; i++) {
+      const r = c05Dive[i];
+      // Simulate real 1Hz OCR cadence: OCR visible on first 5 rows and every 25th row (1.25s), empty in between, with `waterFrac === 0`!
+      const ocrSample = (i < 5 || i % 25 === 0) ? ["潛水 R1"] : [];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: ocrSample, bev: r.bev25cm,
+      });
+      ctx.stepCount = i + 1;
+      if (S.isInWaterNow(obs, ctx)) stats.c05DiveWaterTrueTicks++;
+    }
+    const genSw = skills.get("swim_to_shore_sf")(ctx, { maxDurationSec: 5.0 });
+    for (let i = 0; i < c05Dive.length; i++) {
+      const r = c05Dive[i];
+      const ocrSample = (i < 5 || i % 25 === 0) ? ["潛水 R1"] : [];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: ocrSample, bev: r.bev25cm,
+      });
+      ctx.obs = obs;
+      ctx.stepCount = 1000 + i;
+      const st = genSw.next();
+      if (st.done) break;
+      checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c05DiveSwimActiveTicks++;
+    }
+  }
+  return stats;
+}
+
+// Gate 46: FSM v230g.1 Real E304 c03/c05/c06 Water-Bail, Seawall-Ladder & Dark-Pier Dive Gate
+{
+  const m = runFixture46E304OnFootWaterLadderDive();
+  evaluateGate("46", "E304 c03 water bail + c05 ladder + c06 dive", m, [
+    ["c03EvadeDriveTicks == 0", m.c03EvadeDriveTicks === 0, `got ${m.c03EvadeDriveTicks}`],
+    ["c03SinkingTriTicks == 0", m.c03SinkingTriTicks === 0, `got ${m.c03SinkingTriTicks}`],
+    ["c03SprintTicks >= 10", m.c03SprintTicks >= 10, `got ${m.c03SprintTicks}`],
+    ["c05LadderClimbUpTicks >= 40", m.c05LadderClimbUpTicks >= 40, `got ${m.c05LadderClimbUpTicks}`],
+    ["c05PatioOrMarinaTicks == 0", m.c05PatioOrMarinaTicks === 0, `got ${m.c05PatioOrMarinaTicks}`],
+    ["c05BackPullTicksDuringLock == 0", m.c05BackPullTicksDuringLock === 0, `got ${m.c05BackPullTicksDuringLock}`],
+    ["c06DismissCircleTicks == 0", m.c06DismissCircleTicks === 0, `got ${m.c06DismissCircleTicks}`],
+    ["c05DiveWaterTrueTicks >= 70", m.c05DiveWaterTrueTicks >= 70, `got ${m.c05DiveWaterTrueTicks}`],
+    ["c05DiveSwimActiveTicks >= 60", m.c05DiveSwimActiveTicks >= 60, `got ${m.c05DiveSwimActiveTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -6319,6 +6495,8 @@ for (const r of results) {
     detail = `c03[lp=${m.c03LockpickCalled}@${m.c03TriggerSec}s(${m.c03ReturnReason})] c07[f=${m.c07Frames},1stRev=${m.c07FirstRevSec}s,rev=${m.c07RevTicks},L2=${m.c07MaxRevL2},15s=${m.c07Rev15sMaxSec}s,fpDead=${m.c07FalseDeadEngineExit},blk=${m.c07Blk225}/${m.c07Blk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "45") {
     detail = `flk[inV=${m.flickerFalseInVehExits},drv=${m.flickerDrivingCmdTicks}] menuRed=${m.midMenuOwnRedTriTicks} sellRed=${m.confirmedSellableOwnRedTriTicks} rejWk=${m.rejectWalkawayTicks}(cd=${m.rejectCooldownBlocksDock}) loadTri=${m.loadingFlippedTriTicks} preRed=${m.preBoardRedSuvVetoOk}(tri=${m.preBoardRedSuvTriTicks}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "46") {
+    detail = `c03[drv=${m.c03EvadeDriveTicks},sinkTri=${m.c03SinkingTriTicks},spr=${m.c03SprintTicks}] c05Lad[up=${m.c05LadderClimbUpTicks},patMar=${m.c05PatioOrMarinaTicks},bk=${m.c05BackPullTicksDuringLock}] c06Circ=${m.c06DismissCircleTicks} diveWf0[inW=${m.c05DiveWaterTrueTicks},sw=${m.c05DiveSwimActiveTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

@@ -2930,6 +2930,8 @@
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
     globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
     globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
+    globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0.0;
+    globalThis.__SWIM_LADDER_POST_GRACE_SEC__ = 0.0;
     globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
     globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
@@ -3420,11 +3422,29 @@
 
         // Epoch 39 Mid-Run Hotfix #1 (live_t2m.jpg & live_t5m.jpg): Auto-dismiss accidental on-foot `返回 ○`
         // (`望尻` collectible scanner / smartphone overlay) using K6-clean `dismiss_phone` circle tap!
-        // v208 (#1950 E254 c10/c12/c16/c18): Never freeze on a canal pier rim during active post-swim inland retreat
-        // or waterfront promenade breakout for a CV heuristic reflection (real smartphone OCR is already dismissed above)!
+        // v208 (#1950 E254) + FSM v230g.1 (#2455 E304 c05/c06): Never fire `circle` (`dismiss_onfoot_back_circle`)
+        // while climbing a seawall ladder, topping out (`__SWIM_LADDER_POST_GRACE_SEC__`), under dark-pier `潛水 R1`
+        // continuity (`__RECENT_SWIM_OCR_SEC__`), or facing open canal water (`waterAhead >= 0.30`)!
+        if (ctx.obs && (ctx.obs.s1 === "in_vehicle" || ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "loading")) {
+          globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0.0;
+          globalThis.__SWIM_LADDER_POST_GRACE_SEC__ = 0.0;
+          if (ctx.obs.s1 === "loading" || ctx.obs.s1 === "in_vehicle") {
+            globalThis.__RECENT_SWIM_OCR_SEC__ = 0.0;
+          }
+        } else if (Number(globalThis.__SWIM_LADDER_POST_GRACE_SEC__) > 0) {
+          globalThis.__SWIM_LADDER_POST_GRACE_SEC__ = Math.max(0.0, Number(globalThis.__SWIM_LADDER_POST_GRACE_SEC__) - stepDt(ctx.obs));
+        }
+        const mgBackCirc = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+        const facingWaterBackCirc = Boolean(
+          mgBackCirc && (Number(mgBackCirc.landConf) || 0) >= 0.35 && (Number(mgBackCirc.waterAhead) || 0) >= 0.30
+        );
         const postSwimOrPromActiveNow = Boolean(
           (Number(globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) || 0) > 0 ||
-          (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0) > 0
+          (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0) > 0 ||
+          (Number(globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__) || 0) > 0 ||
+          (Number(globalThis.__SWIM_LADDER_POST_GRACE_SEC__) || 0) > 0 ||
+          (Number(globalThis.__RECENT_SWIM_OCR_SEC__) || 0) > 0 ||
+          facingWaterBackCirc
         );
         if (!globalShadow && !postSwimOrPromActiveNow && ctx.obs && ctx.obs.s1 === "on_foot" && typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, ctx.obs)) {
           let dtP = 0;
@@ -3585,9 +3605,19 @@
               sinceLastGpsTopSec = 0.0;
             }
             const wantedLvlTop = Number(ctx.obs.wantedLevel) || 0;
+            const explicitOnFootNoCarTopEv = Boolean(
+              ctx.obs.s1 === "on_foot" &&
+              ctx.obs.traffic && typeof ctx.obs.traffic === "object" &&
+              ctx.obs.traffic.egoCarVisible !== true &&
+              (Number(ctx.obs.traffic.egoCarCoverage) || 0) < 0.20 &&
+              (ctx.obs.vehFrac === undefined || ctx.obs.vehFrac === null || Number(ctx.obs.vehFrac) < 0.08) &&
+              !hasCredibleVehicleGps(ctx.obs)
+            );
             const inVehTopStealth = Boolean(
-              causalVehicleLatched ||
-              (ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs))
+              !explicitOnFootNoCarTopEv && (
+                causalVehicleLatched ||
+                (ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs))
+              )
             );
             const hasPayNSprayRouteTop = Boolean(
               (Number(ctx.obs.minimapGpsConf) || 0) >= 0.35 ||
