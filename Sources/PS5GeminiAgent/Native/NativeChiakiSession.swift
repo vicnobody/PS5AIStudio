@@ -2183,33 +2183,28 @@ public final class NativePS5StudioModel: ObservableObject {
                     }
                     let activeStackForOCR = minimalFSM.activeCallStack
                     let nearDestOCRWindow = (v3LastDestInMinimapAtTs > 0) && ((nowTs - v3LastDestInMinimapAtTs) <= 45.0)
-                    let isShopOrMapSkillNow = activeStackForOCR.contains("sell_car_menu") || activeStackForOCR.contains("set_paynspray_waypoint")
-                    // Only run door-prompt OCR when ACTUALLY inside `steal_car` or `qte_lockpick` (NOT while walking in `lock_and_approach_target`!).
-                    let isStealOrLockpickForOCR = activeStackForOCR.contains("steal_car")
-                        || activeStackForOCR.contains("qte_lockpick")
-                    let isMenuForOCR = (cachedOut.s1.state == .menu)
-                    let isMapForOCR = (cachedOut.s1.state == .map)
-                    // Stage-5.6.6: When stationary in_vehicle (incl. passenger seat `換座位 ⇨` / `觀看 R3`, immune to 1★ minimapDiff spikes via flowMagMean!),
-                    // run GPU/ANE bottom-right-only ROI OCR so `v115` detects `換座位` immediately with 0% open-cruise overhead!
-                    let inVehicleContextForOCR = (cachedOut.s1.state == .inVehicle)
-                        || activeStackForOCR.contains("opt_a_toggle_shield")
-                        || activeStackForOCR.contains("evade_police")
-                    let isStationaryVehicleForOCR = inVehicleContextForOCR
-                        && (cachedOut.flowMagMean < 0.025 || (cachedOut.egoSpeed < 0.12 && cachedOut.s1.motionEma < 1.2))
-                    let fullEventOCRTrigger = nearDestOCRWindow || isMenuForOCR || isMapForOCR || isShopOrMapSkillNow
-                    let shouldRunEventOCR = isAIRunning && eventROIOcrEnabled && !v3ContinuousOCREnabled && (fullEventOCRTrigger || isStationaryVehicleForOCR || isStealOrLockpickForOCR)
-                    // Fast 0.45s OCR cadence ONLY while Map/Menu/Sell-Shop is open (~15s/epoch; matches 0.68s atlas step cadence with ~0% epoch GPU cost!).
-                    let ocrMinIntervalSec: Double = (isMapForOCR || isMenuForOCR || isShopOrMapSkillNow) ? 0.45 : (isStealOrLockpickForOCR ? 0.85 : 1.25)
-                    if shouldRunEventOCR && !v3EventOCRInFlight && (nowTs - v3EventOCRLastStartTs) >= ocrMinIntervalSec, let pbForOCR = pbNow {
+                    let ocrDecision = Self.evaluateEventGatedROIOCRTrigger(
+                        isAIRunning: isAIRunning,
+                        eventROIOcrEnabled: eventROIOcrEnabled,
+                        continuousOCREnabled: v3ContinuousOCREnabled,
+                        s1State: cachedOut.s1.state,
+                        activeCallStack: activeStackForOCR,
+                        nearDestOCRWindow: nearDestOCRWindow,
+                        flowMagMean: cachedOut.flowMagMean,
+                        egoSpeed: cachedOut.egoSpeed,
+                        motionEma: cachedOut.s1.motionEma
+                    )
+                    if ocrDecision.shouldRun && !v3EventOCRInFlight && (nowTs - v3EventOCRLastStartTs) >= ocrDecision.minIntervalSec, let pbForOCR = pbNow {
                         v3EventOCRInFlight = true
                         v3EventOCRLastStartTs = nowTs
-                        // Stage-5.6.1 / 5.6.4b / 5.6.6 / #1373:
-                        // - When `steal_car` / `qte_lockpick` / `lock_and_approach_target` is active, include center door-prompt & smartphone ROI
-                        //   (`△ 複製鑰匙` / `鑰匙複製器` / `□ 破窗` / `勾門鎖`) on GPU/ANE (`usesCPUOnly = false`, ~2Hz)!
-                        let scanMapCardNow = isMapForOCR || activeStackForOCR.contains("set_paynspray_waypoint") || activeStackForOCR.contains("navigate_menu_atlas")
-                        let scanShopPayoutNow = fullEventOCRTrigger || isStationaryVehicleForOCR
-                        let scanBottomRightOnlyNow = (!fullEventOCRTrigger) && (!isStealOrLockpickForOCR) && isStationaryVehicleForOCR
-                        let scanStealDoorNow = isStealOrLockpickForOCR
+                        // Stage-5.6.1 / 5.6.4b / 5.6.6 / #1373 / BEV V3.8g (#2565/#2575):
+                        // - When `steal_car` / `qte_lockpick` / `inCombat` is active, include center door-prompt & combat grapple ROI
+                        //   (`△ 複製鑰匙` / `鑰匙複製器` / `□ 破窗` / `勾門鎖` / `連按 □ 掙脫`) on GPU/ANE (`usesCPUOnly = false`)!
+                        let scanMapCardNow = ocrDecision.includeMapCard
+                        let scanShopPayoutNow = ocrDecision.includeShopAndPayout
+                        let scanBottomRightOnlyNow = ocrDecision.bottomRightOnly
+                        let scanStealDoorNow = ocrDecision.includeStealDoorPrompt
+                        let scanCombatGrappleNow = ocrDecision.includeCombatGrappleToast
                         Task { @MainActor [weak self] in
                             let t0 = CFAbsoluteTimeGetCurrent()
                             let lines = await Task.detached(priority: .utility) {
@@ -2218,7 +2213,8 @@ public final class NativePS5StudioModel: ObservableObject {
                                     includeMapCard: scanMapCardNow,
                                     includeShopAndPayout: scanShopPayoutNow,
                                     bottomRightOnly: scanBottomRightOnlyNow,
-                                    includeStealDoorPrompt: scanStealDoorNow
+                                    includeStealDoorPrompt: scanStealDoorNow,
+                                    includeCombatGrappleToast: scanCombatGrappleNow
                                 )
                             }.value
                             let ocrMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
@@ -2230,11 +2226,13 @@ public final class NativePS5StudioModel: ObservableObject {
                                 self.v3EventOCRCacheExpiresAtTs = doneTs + 3.0
                                 if !self.v3ContinuousOCREnabled {
                                     self.v3LiveOCRLines = lines
+                                    self.v3LiveOCRQTEType = Self.classifyV3OCRQTEType(from: lines)
                                 }
                             } else if doneTs >= self.v3EventOCRCacheExpiresAtTs {
                                 self.v3EventOCRCachedLines = []
                                 if !self.v3ContinuousOCREnabled {
                                     self.v3LiveOCRLines = []
+                                    self.v3LiveOCRQTEType = "none"
                                 }
                             }
                             self.computeProfiler.record(lane: "GPU", task: "V3 EventROI OCR", durationMs: max(0.5, ocrMs))
@@ -2242,10 +2240,21 @@ public final class NativePS5StudioModel: ObservableObject {
                     } else if !v3ContinuousOCREnabled && !v3EventOCRCachedLines.isEmpty && nowTs > v3EventOCRCacheExpiresAtTs {
                         v3EventOCRCachedLines = []
                         v3LiveOCRLines = []
+                        v3LiveOCRQTEType = "none"
                     }
                     let ocrSampleForObs: [String] = v3ContinuousOCREnabled
                         ? Array(v3LiveOCRLines.prefix(20))
                         : (nowTs <= v3EventOCRCacheExpiresAtTs ? Array(v3EventOCRCachedLines.prefix(20)) : [])
+                    let activeQTETypeForObs: String = {
+                        let raw = v3ContinuousOCREnabled
+                            ? v3LiveOCRQTEType
+                            : (nowTs <= v3EventOCRCacheExpiresAtTs ? v3LiveOCRQTEType : "none")
+                        if raw.isEmpty || raw == "none" { return "" }
+                        if raw == "key_cloner" && V3OCRPromptClassifier.isKeyClonerDoorMenu(ocrLines: ocrSampleForObs) {
+                            return ""
+                        }
+                        return raw
+                    }()
                     let obs = MinimalObs(
                         s1: cachedOut.s1.state.rawValue,
                         motion: cachedOut.s1.motionEma,
@@ -2282,6 +2291,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         modelVersion: resolvedModelVersion,
                         caps: worldModelV3.capabilities,
                         qteCls: qteClsInt,
+                        activeQTEType: activeQTETypeForObs,
                         corridorDepth9: cachedOut.s1.corridorDepth9,
                         lowerWingDepthLR: cachedOut.s1.lowerWingDepthLR,
                         corridorRoad9: cachedOut.s1.corridorRoad9,
@@ -2324,6 +2334,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     if let fsmRes = minimalFSM.step(obs: obs) {
                         fsmStepResultThisTick = fsmRes
                         worldModelV3.setFSMBevTarget(fsmRes.action.bevTarget, nowTs: nowTs)
+                        worldModelV3.setFSMBevPath(fsmRes.action.bevPath, nowTs: nowTs)
                         let stackStr = fsmRes.callStack.isEmpty
                             ? minimalFSM.currentEntrySkill
                             : fsmRes.callStack.joined(separator: " ➔ ")
@@ -3147,11 +3158,92 @@ public final class NativePS5StudioModel: ObservableObject {
 
     // MARK: - V3 On-Demand One-Shot Pure-CPU Vision OCR (Continuous Polling Default OFF, 0% Idle CPU)
 
+    /// BEV V3.8g (`#2565/#2575`): Pure deterministic decision for event-gated GPU/ANE ROI OCR.
+    /// Triggers immediately on `s1State == .inCombat` on foot (`includeStealDoorPrompt: true, includeCombatGrappleToast: true`)
+    /// so `"連按 □ 掙脫"` hits frame 1 while keeping 0% open-cruise overhead!
+    public struct EventGatedROIOCRDecision: Equatable, Sendable {
+        public let shouldRun: Bool
+        public let minIntervalSec: Double
+        public let includeMapCard: Bool
+        public let includeShopAndPayout: Bool
+        public let bottomRightOnly: Bool
+        public let includeStealDoorPrompt: Bool
+        public let includeCombatGrappleToast: Bool
+    }
+
+    public nonisolated static func evaluateEventGatedROIOCRTrigger(
+        isAIRunning: Bool,
+        eventROIOcrEnabled: Bool,
+        continuousOCREnabled: Bool,
+        s1State: V3S1State,
+        activeCallStack: [String],
+        nearDestOCRWindow: Bool,
+        flowMagMean: Double,
+        egoSpeed: Double,
+        motionEma: Double
+    ) -> EventGatedROIOCRDecision {
+        let isShopOrMapSkillNow = activeCallStack.contains("sell_car_menu") || activeCallStack.contains("set_paynspray_waypoint")
+        let isStealOrLockpickForOCR = activeCallStack.contains("steal_car") || activeCallStack.contains("qte_lockpick")
+        let isOnFootCombatForOCR = (s1State == .inCombat) || activeCallStack.contains("qte_mash_square")
+        let isMenuForOCR = (s1State == .menu)
+        let isMapForOCR = (s1State == .map)
+        let inVehicleContextForOCR = (s1State == .inVehicle)
+            || activeCallStack.contains("opt_a_toggle_shield")
+            || activeCallStack.contains("evade_police")
+        let isStationaryVehicleForOCR = inVehicleContextForOCR
+            && (flowMagMean < 0.025 || (egoSpeed < 0.12 && motionEma < 1.2))
+        let fullEventOCRTrigger = nearDestOCRWindow || isMenuForOCR || isMapForOCR || isShopOrMapSkillNow
+        let shouldRun = isAIRunning
+            && eventROIOcrEnabled
+            && !continuousOCREnabled
+            && (fullEventOCRTrigger || isStationaryVehicleForOCR || isStealOrLockpickForOCR || isOnFootCombatForOCR)
+        let minIntervalSec: Double = (isMapForOCR || isMenuForOCR || isShopOrMapSkillNow)
+            ? 0.45
+            : (isOnFootCombatForOCR ? 0.55 : (isStealOrLockpickForOCR ? 0.85 : 1.25))
+        let includeMapCard = isMapForOCR
+            || activeCallStack.contains("set_paynspray_waypoint")
+            || activeCallStack.contains("navigate_menu_atlas")
+        let includeShopAndPayout = fullEventOCRTrigger || isStationaryVehicleForOCR
+        let bottomRightOnly = (!fullEventOCRTrigger) && (!isStealOrLockpickForOCR) && (!isOnFootCombatForOCR) && isStationaryVehicleForOCR
+        let includeStealDoorPrompt = isStealOrLockpickForOCR || isOnFootCombatForOCR
+        return EventGatedROIOCRDecision(
+            shouldRun: shouldRun,
+            minIntervalSec: minIntervalSec,
+            includeMapCard: includeMapCard,
+            includeShopAndPayout: includeShopAndPayout,
+            bottomRightOnly: bottomRightOnly,
+            includeStealDoorPrompt: includeStealDoorPrompt,
+            includeCombatGrappleToast: isOnFootCombatForOCR
+        )
+    }
+
     public nonisolated static func classifyV3OCRQTEType(from lines: [String]) -> String {
-        let allLower = lines.joined(separator: " ").lowercased()
+        let joined = lines.joined(separator: " ")
+        let allLower = joined.lowercased()
         guard !allLower.isEmpty else { return "none" }
-        let mashKeywords = ["mash", "tap", "struggle", "resist", "break free", "shove", "pull out", "連按", "方塊", "掙脫", "拉扯"]
-        if mashKeywords.contains(where: { allLower.contains($0) }) { return "mash_square" }
+        // BEV V3.8g (#2565/#2571/#2575): Explicit grapple / mash-square prompts match even alongside police HUD (`擺脫警方`),
+        // while generic mash verbs (`連按`/`反覆按`/`快速按`/`mash`/`tap`) require a Square cue AND zero conflicting non-square/action words!
+        let explicitGrappleKeywords = [
+            "掙脫", "掙開", "掙扎", "拉扯",
+            "struggle", "resist", "break free", "shove off", "mash square"
+        ]
+        if explicitGrappleKeywords.contains(where: { allLower.contains($0) }) { return "mash_square" }
+
+        let genericMashKeywords = ["連按", "反覆按", "快速按", "mash", "tap"]
+        let squareCueKeywords = ["□", "口", "方塊", "正方形", "square"]
+        let nonSquareConflictKeywords = [
+            "✕", "×", "○", "◎", "△", "l1", "r1", "l2", "r2", "l3", "r3",
+            "奔跑", "衝刺", "跑步", "游泳", "潛水", "啟動", "引擎", "點火", "接電",
+            "換座位", "起身", "破窗", "擊破窗戶", "撬開", "複製鑰匙", "出售載具", "儲存遊戲",
+            "警方", "警察", "通緝", "追捕", "追擊",
+            "sprint", "swim", "engine", "stand up", "break window"
+        ]
+        let hasGenericMash = genericMashKeywords.contains(where: { allLower.contains($0) })
+        let hasSquareCue = squareCueKeywords.contains(where: { allLower.contains($0) })
+        let hasConflict = nonSquareConflictKeywords.contains(where: { allLower.contains($0) })
+            || allLower.range(of: #"\b[xo]\b"#, options: .regularExpression) != nil
+        if hasGenericMash && hasSquareCue && !hasConflict { return "mash_square" }
+
         let clonerKeywords = [
             "cloner", "clone key", "signal", "frequency", "align", "jammer",
             "複製", "複製鑰匙", "遙控器", "訊號", "匹配", "對齊", "頻率"
@@ -3209,7 +3301,8 @@ public final class NativePS5StudioModel: ObservableObject {
         includeMapCard: Bool = false,
         includeShopAndPayout: Bool = true,
         bottomRightOnly: Bool = false,
-        includeStealDoorPrompt: Bool = false
+        includeStealDoorPrompt: Bool = false,
+        includeCombatGrappleToast: Bool = false
     ) -> [String] {
         guard let pb = pixelBuffer else { return [] }
         let makeReq: (CGRect) -> VNRecognizeTextRequest = { roi in
@@ -3228,11 +3321,20 @@ public final class NativePS5StudioModel: ObservableObject {
             // Stage-5.6.6: Tight bottom-right prompt ROI (`換座位 ⇨` / `觀看 R3` / payout toast) for stationary in_vehicle!
             reqs.append(makeReq(CGRect(x: 0.74, y: 0.005, width: 0.26, height: 0.18)))
         } else if includeStealDoorPrompt && !includeMapCard && !includeShopAndPayout {
-            // #1373: Dedicated lightweight GPU/ANE steal/lockpick door-prompt & smartphone ROI (`△ 複製鑰匙` / `鑰匙複製器` / `□ 破窗` / `勾門鎖`)
-            reqs.append(makeReq(CGRect(x: 0.26, y: 0.12, width: 0.72, height: 0.76)))
+            if includeCombatGrappleToast {
+                // BEV V3.8g (#2565/#2575): On-foot combat grapple ROI covering BOTH lower-center/right action prompt
+                // AND top-left GTA help toast (`連按 □ 掙脫`!) on GPU/ANE.
+                reqs.append(makeReq(CGRect(x: 0.20, y: 0.04, width: 0.78, height: 0.84)))
+                reqs.append(makeReq(CGRect(x: 0.00, y: 0.55, width: 0.44, height: 0.45)))
+            } else {
+                // #1373: Dedicated lightweight GPU/ANE steal/lockpick door-prompt & smartphone ROI (`△ 複製鑰匙` / `鑰匙複製器` / `□ 破窗` / `勾門鎖`)
+                reqs.append(makeReq(CGRect(x: 0.26, y: 0.12, width: 0.72, height: 0.76)))
+            }
         } else {
             if includeStealDoorPrompt {
-                reqs.append(makeReq(CGRect(x: 0.26, y: 0.12, width: 0.72, height: 0.76)))
+                reqs.append(makeReq(includeCombatGrappleToast
+                                    ? CGRect(x: 0.20, y: 0.04, width: 0.78, height: 0.84)
+                                    : CGRect(x: 0.26, y: 0.12, width: 0.72, height: 0.76)))
             }
             if includeMapCard {
                 // Put right-center Pay 'n' Spray popup card FIRST so 出售價值 & 註冊費 always appear at front of v3LiveOCRSample!

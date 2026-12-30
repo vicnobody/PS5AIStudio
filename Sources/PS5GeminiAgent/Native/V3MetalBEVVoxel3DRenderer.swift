@@ -1146,10 +1146,126 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                            col: SIMD4<Float>(bEdge.x, bEdge.y, bEdge.z, 0.95))
             pushGroundRing(cx: tx, cz: tz, y: 0.07, radius: 1.38 + 0.30 * pulse, segs: 24,
                            col: SIMD4<Float>(bRGB.x, bRGB.y, bRGB.z, 0.62))
-            // Luminous elevated guidance beam from Ego to Target
-            let gLineCol = SIMD4<Float>(bEdge.x, bEdge.y, bEdge.z, 0.92)
-            pushLine(SIMD3(0.0, 0.38, egoHalfL), SIMD3(tx, 0.38, tz), col: gLineCol)
-            pushLine(SIMD3(0.0, 0.16, egoHalfL), SIMD3(tx, 0.16, tz), col: SIMD4<Float>(bRGB.x, bRGB.y, bRGB.z, 0.55))
+            // Elevated dashed straight sightline from Ego to Target (`y=0.42m`), visually distinct from floor Planned Path Ribbon!
+            let gLineCol = SIMD4<Float>(bEdge.x, bEdge.y, bEdge.z, 0.84)
+            let sDx = tx
+            let sDz = tz - egoHalfL
+            let sLen = hypot(sDx, sDz)
+            if sLen > 0.25 {
+                let dashOn: Float = 0.65
+                let dashStep: Float = 1.15
+                var ds: Float = 0.0
+                while ds < sLen {
+                    let t0 = ds / sLen
+                    let t1 = min(1.0, (ds + dashOn) / sLen)
+                    pushLine(
+                        SIMD3(sDx * t0, 0.42, egoHalfL + sDz * t0),
+                        SIMD3(sDx * t1, 0.42, egoHalfL + sDz * t1),
+                        col: gLineCol
+                    )
+                    ds += dashStep
+                }
+            }
+        }
+
+        // 5c. BEV V3.8g (#2575) Projected Planned Path / Nav Route Floor Ribbon + Chevron Ticks (Glowing Emerald/Cyan, Distinct from Target Sightline!)
+        let pPath = snap.plannedPath
+        if pPath.active {
+            let isExplicitFsm = (pPath.source == "fsm")
+            let ribFill = isExplicitFsm
+                ? SIMD4<Float>(0.08, 0.98, 0.64, 0.34 + 0.10 * pulse)
+                : SIMD4<Float>(0.10, 0.94, 0.82, 0.28 + 0.09 * pulse)
+            let ribEdge = isExplicitFsm
+                ? SIMD4<Float>(0.42, 1.00, 0.78, 0.96)
+                : SIMD4<Float>(0.36, 0.98, 0.92, 0.92)
+            let ribCore = SIMD4<Float>(0.84, 1.00, 0.95, 0.98)
+            let chevCol = SIMD4<Float>(0.78, 1.00, 0.92, 0.96)
+            let ribHalfW: Float = snap.isOnFootMode ? 0.20 : 0.28
+            let chevHalfW: Float = snap.isOnFootMode ? 0.28 : 0.38
+            let chevBack: Float = snap.isOnFootMode ? 0.32 : 0.44
+            let chevStepM: Float = snap.isOnFootMode ? 1.15 : 1.45
+            let yRib: Float = 0.098
+            let yCore: Float = 0.118
+
+            var pts3: [SIMD2<Float>] = []
+            pts3.reserveCapacity(pPath.points.count)
+            for pt in pPath.points where pt.count >= 2 {
+                let f = max(-11.8, min(31.8, Float(pt[0])))
+                let l = max(-11.8, min(11.8, Float(pt[1])))
+                pts3.append(SIMD2<Float>(l, f))
+            }
+            var arcAccum: Float = 0.0
+            var nextChevAt: Float = 0.85
+            if pts3.count >= 2 {
+                for si in 0..<(pts3.count - 1) {
+                    let a = pts3[si]
+                    let b = pts3[si + 1]
+                    let segDx = b.x - a.x
+                    let segDz = b.y - a.y
+                    let segLen = hypot(segDx, segDz)
+                    if segLen < 0.04 { continue }
+                    let tx = segDx / segLen
+                    let tz = segDz / segLen
+                    let nx = -tz
+                    let nz = tx
+
+                    // Twin glowing outer ribbon rails + luminous centerline
+                    pushLine(SIMD3(a.x - nx * ribHalfW, yRib, a.y - nz * ribHalfW),
+                             SIMD3(b.x - nx * ribHalfW, yRib, b.y - nz * ribHalfW), col: ribEdge)
+                    pushLine(SIMD3(a.x + nx * ribHalfW, yRib, a.y + nz * ribHalfW),
+                             SIMD3(b.x + nx * ribHalfW, yRib, b.y + nz * ribHalfW), col: ribEdge)
+                    pushLine(SIMD3(a.x, yCore, a.y), SIMD3(b.x, yCore, b.y), col: ribCore)
+
+                    // Subdivided glowing translucent floor ribbon tiles along segment
+                    let nSub = max(1, Int(ceil(segLen / 0.42)))
+                    for k in 0..<nSub {
+                        let tm = (Float(k) + 0.5) / Float(nSub)
+                        let cx = a.x + segDx * tm
+                        let cz = a.y + segDz * tm
+                        pushTranslucent(
+                            cx: cx, cy: 0.072, cz: cz,
+                            hx: ribHalfW * 0.92, hy: 0.014, hz: ribHalfW * 0.92,
+                            col: ribFill, edge: ribEdge, bevel: 0.35
+                        )
+                    }
+
+                    // Forward-pointing chevron ticks (`^`) evenly spaced along arc length
+                    while nextChevAt <= (arcAccum + segLen - 0.15) {
+                        let dLocal = max(0.0, nextChevAt - arcAccum)
+                        let tipX = a.x + tx * dLocal
+                        let tipZ = a.y + tz * dLocal
+                        let baseX = tipX - tx * chevBack
+                        let baseZ = tipZ - tz * chevBack
+                        pushLine(SIMD3(baseX - nx * chevHalfW, yCore + 0.012, baseZ - nz * chevHalfW),
+                                 SIMD3(tipX, yCore + 0.012, tipZ), col: chevCol)
+                        pushLine(SIMD3(baseX + nx * chevHalfW, yCore + 0.012, baseZ + nz * chevHalfW),
+                                 SIMD3(tipX, yCore + 0.012, tipZ), col: chevCol)
+                        nextChevAt += chevStepM
+                    }
+                    arcAccum += segLen
+                }
+                // Bold terminal chevron arrow + destination ring at final planned waypoint
+                let pPrev = pts3[pts3.count - 2]
+                let pEnd = pts3[pts3.count - 1]
+                let eDx = pEnd.x - pPrev.x
+                let eDz = pEnd.y - pPrev.y
+                let eLen = hypot(eDx, eDz)
+                if eLen > 0.04 {
+                    let tx = eDx / eLen
+                    let tz = eDz / eLen
+                    let nx = -tz
+                    let nz = tx
+                    let headBack = chevBack * 1.25
+                    let headW = chevHalfW * 1.30
+                    let bx = pEnd.x - tx * headBack
+                    let bz = pEnd.y - tz * headBack
+                    pushLine(SIMD3(bx - nx * headW, yCore + 0.02, bz - nz * headW),
+                             SIMD3(pEnd.x, yCore + 0.02, pEnd.y), col: ribCore)
+                    pushLine(SIMD3(bx + nx * headW, yCore + 0.02, bz + nz * headW),
+                             SIMD3(pEnd.x, yCore + 0.02, pEnd.y), col: ribCore)
+                    pushGroundRing(cx: pEnd.x, cz: pEnd.y, y: yCore, radius: snap.isOnFootMode ? 0.34 : 0.46, segs: 12, col: ribEdge)
+                }
+            }
         }
 
         // 6. Pulsing Magenta L5 Front-Bumper Collision Halo when `l5ContactLocked == true`

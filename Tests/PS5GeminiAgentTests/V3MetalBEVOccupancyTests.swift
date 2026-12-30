@@ -11,6 +11,14 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         func match(frame: CVPixelBuffer?, roi: [Double], sig: [String: Any]) -> Double { 0.0 }
     }
 
+    /// Legacy synthetic tests that only feed 2..6 frames of walls/bridges/curbs opt into fast confirmation explicitly
+    /// while production & BEV V3.8g tests run with the true `staticConfirmFrames = 10` (`#2584`) default!
+    private func makeLegacyFastConfirmSensor(confirmFrames: Int = 3) -> V3MetalBEVOccupancySensor {
+        let s = V3MetalBEVOccupancySensor()
+        s.staticConfirmFrames = confirmFrames
+        return s
+    }
+
     private let semH = 144
     private let semW = 256
     private let detH = 36
@@ -218,7 +226,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testCatchAPalmCanopyAboveHorizonAndVegRejection() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         let (dep, sem, hm, wh) = try makeOpenRoadFrame()
@@ -348,7 +356,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testDWAForward7AndReverse3ArcSelection() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         let (dep, sem, hm, wh) = try makeOpenRoadFrame()
@@ -826,7 +834,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testP3DynamicPitchCompensationAndLogOddsBayesianCarving() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // 1) Dynamic pitch compensation responds smoothly via 6-sum closed-form OLS road depth slope d(v)=a*v+b (`vHor` shifted to 68 -> pitchDeg > +2.0°)
@@ -910,7 +918,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testV32Local3DVoxelOverheadPassThroughAndClosedShutterBins1To4() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // 1) Overhead highway bridge deck (`h ~ 2.25..2.55m -> bins 6..7 >= 2.10m`) at `z_obs ~ 8.5m (fwd=4.0m)`, open road beneath!
@@ -1060,7 +1068,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(8.00), 47.0 + 0.25 / 0.375, accuracy: 1e-9)
         XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(7.875), 48.0, accuracy: 1e-9)
 
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 2)
         XCTAssertTrue(sensor.isMetalActive)
         let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame()
 
@@ -1102,7 +1110,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testV33SpeckleFilter3x3AndCorroboratedAeb5p5mIsolation() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // 1) `#1904` Catch #3: Single isolated 1-cell `dyn` speckle at exact voxel `(b=3, fwd=2.875m, lat=+0.125m)`
@@ -1160,7 +1168,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testV33TallRoofGuard0p54AndLowCurb3x3SubBin() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // 1) `#1904` Catch #4: Tall SUV / box-truck roof extending to `y=70 < 78 (0.54*H)` + `+3px` upward roof-rim bleed (`y=67..69`, `belowHor=true`, `d=0.58`)
@@ -1365,7 +1373,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         // `#1934` / `#1937`: Verify Metal directly exposes `cmdArcIdx` & `cmdArcBlocked` so empty curved arcs hitting
         // the `±6.0m` lateral boundary report `cmdArcBlocked == false` (preventing false `bev16mSmoothAssist` slowdowns!),
         // while a genuine obstacle on that same curved arc reports `cmdArcBlocked == true`!
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
         let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame()
 
@@ -1639,7 +1647,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testV34WidePitchTopDownStabilityAndLowSpeedMicroParallaxFusion() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // 1. Wide Pitch `[-70°, +25°]` & Steep Top-Down Projection Stability (ZERO blowup / ZERO NaN!)
@@ -1736,7 +1744,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertEqual(V3MetalBEVOccupancySensor.latToColF(6.0), 55.25, accuracy: 1e-9)
         XCTAssertEqual(V3MetalBEVOccupancySensor.latToColF(6.375), 56.0, accuracy: 1e-9)
 
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 2)
         XCTAssertTrue(sensor.isMetalActive)
 
         // 2. Wide-Range 32m DWA Lookahead (`s_max = 28.0m`) + Ultra-Far Concrete Wall Detection at `fwd = 22m` + Clean Road 0 FP!
@@ -1951,7 +1959,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testV35bParallaxBumperCorridorStationaryVetoAndUltraFarHorizonGuard() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 2)
         XCTAssertTrue(sensor.isMetalActive)
 
         func makeSceneBGRA(
@@ -2125,7 +2133,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             XCTAssertEqual(V3MetalBEVOccupancySensor.fwdToRowF(fwd), Double(r), accuracy: 1e-9)
         }
 
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // 2. Physically-Consistent Standing 360° Courtyard Spin (`egoSpeed = 0`, 4 real walls at N/E/S/W `R = 6.5m`):
@@ -2286,7 +2294,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     }
 
     func testV36b50fpsDuplicateFrameVisualGyroOnFootOdometryAndAvatarMask() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
         let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
 
@@ -2531,7 +2539,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     ///   3. Zero-frame-lag Visual Gyro (`cmdBuf0` pre-pass): Frame 1's `+4.5°` yaw rotation registers IMMEDIATELY on Frame 1 itself (`0` frames delay)!
     ///   4. P0 Cockpit 3D Voxel `30-60 FPS` passive throttle policy (`minInterval == 0.0` when subscribed/humanTakeover vs `0.50` when idle)!
     func testV37World64mPersistenceWalkedFlatZeroDecayZeroLagGyroAndCockpitFPS() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
         XCTAssertEqual(V3MetalBEVOccupancySensor.worldGridN, 256)
         XCTAssertEqual(V3MetalBEVOccupancySensor.tauOutsideStaticSec, 600.0, accuracy: 1e-6)
@@ -2920,7 +2928,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     /// BEV V3.8c #2 (P0/P1): Clear open-asphalt static ghost carving clears stale ghosts rapidly (`<= 2.5s`)
     /// WITHOUT hurting active thin poles/walls, parked cars (`dInst`), `walkedFlat=48`, or `360°` outside-FOV retention!
     func testV38cClearRoadStaticGhostCarvingPreservesPolesParkedCarsAnd360Memory() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // (A) Build a strong wall directly ahead (`frontStaticMax >= 0.70`), then show clear open asphalt (`rInst >= 0.75, dInst < 0.10`)
@@ -3163,7 +3171,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     ///     permanently as `enc == 48` and carves stale static ghosts along the physically traversed ribbon.
     ///   - NEVER stamps `enc == 48` when stalled (`minimapDiff < 0.80`), during collision (`crashImpact >= 0.45`), or when `!inVehicle`!
     func testV38dDrivenFlatPhysicalMotionStampsTrackCarvesGhostsAndRefusesStall() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         func cellAt(_ frame: V3BEV25cmGridFrame, latM: Double, fwdM: Double) -> UInt8 {
@@ -3216,11 +3224,12 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertEqual(sensor.currentGridFrame.compactCells112x64.filter { $0 == 48 }.count, 0,
                        "Non-vehicle state (`inVehicle=false`, e.g. water/busted) MUST stamp 0 enc=48 drivenFlat cells!")
 
-        // (C) Build a static ghost directly ahead at `fwd ~ 3.5m`, then physically roll through it (`minimapDiff=1.80`, `egoSpeed=0.125 -> 6.0 m/s`)!
+        // (C) Build a static ghost directly ahead inside the vehicle's physical ±0.95m track (`x=106..150 -> lat ≈ ±0.92m`, `fwd ~ 3.0m`),
+        //     then physically roll through it (`minimapDiff=1.80`, `egoSpeed=0.125 -> 6.0 m/s`)!
         sensor.reset()
         let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
-        setSemRect(semWall, cls: 4, x0: 96, x1: 160, y0: 66, y1: 86, logitHi: 7.0)
-        setDepthRect(depWall, val: 0.68, x0: 96, x1: 160, y0: 66, y1: 86)
+        setSemRect(semWall, cls: 4, x0: 106, x1: 150, y0: 66, y1: 86, logitHi: 7.0)
+        setDepthRect(depWall, val: 0.68, x0: 106, x1: 150, y0: 66, y1: 86)
         for i in 0..<6 {
             _ = sensor.update(
                 depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
@@ -3433,7 +3442,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     ///   - Low bushes, hedges, and roadside foliage (`SEM_VEG` below horizon) NEVER form hard brick walls (`staticCells == 0`, `frontStaticMax == 0`),
     ///   - Solid walls (`SEM_WALL`) in the exact same geometry remain rock-solid (`frontStaticMax >= 0.70`, `cmdArcBlocked == true`)!
     func testV38dSoftGreeneryDownWeightEliminatesBushWallsWhilePreservingWallsAndTrunks() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // (A) Low roadside hedge / bush directly ahead (`SEM_VEG` below horizon `y = 76..118`, `d = 0.65`, `prob ~ 0.96`)
@@ -3477,7 +3486,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     ///     MUST NOT spike `frontStaticMax` to `0.95` while the forward driving corridor is open!
     ///   - Real `SEM_WALL` at `fwd ~ 3.2m` MUST still lock `frontStaticMax >= 0.70`.
     func testV38dPickupBedSelfOcclusionAndLowCurbFrontStaticMaxHygiene() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // (A) `Bobcat XL` pickup bed / hood lip (`SEM_OTHER` at `x=88..168, y=79..86, d=0.84`) + open road ahead
@@ -3527,7 +3536,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertLessThan(V3MetalBEVOccupancySensor.egoHalfWOnFootM, 0.60)
         XCTAssertLessThan(V3MetalBEVOccupancySensor.egoHalfLOnFootM, 0.80)
 
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
         let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
         setSemRect(semWall, cls: 4, x0: 92, x1: 164, y0: 66, y1: 100, logitHi: 6.5)
@@ -3611,7 +3620,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     ///   - Real `SEM_WALL` (`prob >= 0.90`) over 3 frames remains solid (`frontStaticMax >= 0.65`),
     ///   - Physical bumper contact (`V3.8d`) stays 100% solid (`l5ContactLocked == true`).
     func testV38eRelaxedObstacleSensitivityRejectsClutterWhilePreservingWallsAndContact() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // (A) 1-frame noisy indoor/sidewalk `SEM_OTHER` low-confidence clutter patch (`logitHi = 0.55` -> weak prob) on foot
@@ -3791,7 +3800,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     ///   - (C) When Depth clearly sees far open space (`zDav2 > zCam + 3.5m`) behind a previously saturated static voxel, BEV MUST aggressively
     ///         carve it away (`frontStaticMax < 0.25` in <= 3 frames) even on non-road `SEM_OTHER`, while `V3.8d` physical-contact bumper stamps stay 100% solid!
     func testV38eDepthAgreementCarvingMinimumSizeAndOverhangingBranchRejection() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // (A) Tiny 2x1 isolated foreground speckle (`< 4` supporting pixels in 3x3) -> MUST be rejected cleanly!
@@ -3853,8 +3862,10 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         let (depDeep, semDeep, hmDeep, whDeep) = try makeOpenRoadFrame(dataType: .float16)
         setSemRect(semDeep, cls: 0, x0: 84, x1: 172, y0: 64, y1: 92, logitHi: 5.5) // SEM_OTHER (non-road!)
         setDepthRect(depDeep, val: 0.18, x0: 84, x1: 172, y0: 64, y1: 92)         // Deep open Depth (`zDav2 >> zCam + 3.5m`)!
+        // BEV V3.8g P0 #2: Gradual `-0.75/frame` depth-agreement carving prevents 1-frame depth jitter from blinking
+        // solid walls out while still clearing genuine open-space ghosts cleanly within 6 frames (~0.20s)!
         var snapDeep = snapWall
-        for i in 1...3 {
+        for i in 1...6 {
             snapDeep = sensor.update(
                 depthArr: depDeep, semArr: semDeep, detHmArr: hmDeep, detWhArr: whDeep,
                 camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
@@ -3862,7 +3873,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
             )
         }
         XCTAssertLessThan(snapDeep.frontStaticMax, 0.25,
-                          "Depth-Agreement free-space carving MUST clear stale front wall below 0.25 within 3 frames when Depth sees deep open space (got \(snapDeep.frontStaticMax))")
+                          "Depth-Agreement free-space carving MUST clear stale front wall below 0.25 within 6 frames (~0.20s) when Depth sees deep open space (got \(snapDeep.frontStaticMax))")
 
         // Positive control: `V3.8d` physical-contact bumper stamp MUST stay 100% immune to deep-Depth carving!
         sensor.reset()
@@ -3905,7 +3916,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
     ///   - P1 #2: On-foot near solid wall at `fwd ~ 1.6m` (`0.65m <= fwd <= 2.50m`) MUST report `frontStaticMax >= 0.65`
     ///     (NOT 0.0 from vehicle-only `fwd >= 2.55m` window!).
     func testV38eOnFootKScaleConvergenceAndNearFrontStaticMax() throws {
-        let sensor = V3MetalBEVOccupancySensor()
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
         XCTAssertTrue(sensor.isMetalActive)
 
         // Build physically exact on-foot open road frame (`camHeightOnFootM = 1.55m`, `vHor = 0.435 * 144`, `k_true = 3.72`)
@@ -4275,5 +4286,531 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertTrue(snapFoot.isOnFootMode)
         XCTAssertEqual(snapFoot.egoMaskActiveCells, 0,
                        "Switching to on_foot MUST immediately reset pixel-level egoMaskEMA to 0 (got \(snapFoot.egoMaskActiveCells))")
+    }
+
+    // MARK: - BEV V3.8g Unit Tests (`#2575`: 3D Planned Path Ribbon + `inCombat` OCR Trigger & `activeQTEType` MinimalObs Pass-Through)
+
+    /// BEV V3.8g #1 (Vic 3D BEV Projected Planned Path / Nav Route Ribbon):
+    ///   - (A) Explicit JS FSM `bevPath` (`[[fwdM, latM], ...]`) parsed via `V3MinimalFSMHost` clamps to max 16 finite waypoints,
+    ///         drops NaN/Inf pairs, overrides auto-synthesis (`source == "fsm"`), and exports cleanly to `/api/v3/bev25cm?slim=1`;
+    ///   - (B) When `bevPath` is absent, `V3MetalBEVOccupancySensor.synthesizePlannedPath` auto-synthesizes a smooth curved
+    ///         floor trajectory (`source == "synth"`) from live chosen DWA arc blended toward `lockedTarget` / `gpsTarget`
+    ///         (distinct from a straight line!), and returns empty when forward clearance is walled off (`< 0.75m`);
+    ///   - (C) `V3MetalBEVVoxel3DRenderer` renders the glowing emerald/cyan ribbon + chevron ticks cleanly offscreen (`> 0` extra
+    ///         translucent tiles & line vertices vs empty path) with zero NaN!
+    func testV38gPlannedPathRibbonSynthesisAndExplicitFsmOverrideAndRender() throws {
+        // (A) V3MinimalFSMHost parses explicit JS `bevPath` (clamping >16 points & filtering NaN) + `globalThis.__FSM_BEV_PATH__` fallback
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let guardsJS = try String(
+            contentsOf: projectRoot.appendingPathComponent("config/fsm/static_guards.js"),
+            encoding: .utf8
+        )
+        let pathJS = """
+        registerSkill("emit_bev_path_test", function*(ctx) {
+          var pts = [];
+          for (var i = 0; i < 20; i++) {
+            pts.push([1.0 + i * 1.1, Math.sin(i * 0.25) * 2.5]);
+          }
+          pts.splice(2, 0, [NaN, 1.0]);
+          while (true) {
+            yield {
+              lx: 0, ly: 0.6, rx: 0, ry: 0, r2: 0, l2: 0,
+              tag: "detour_path",
+              bevPath: pts
+            };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [pathJS], entrySkill: "emit_bev_path_test").get()
+        let stepRes = host.step(obs: MinimalObs(
+            s1: "on_foot", motion: 2.0, zDelta: 0.0, dt: 0.05, engineRunning: false,
+            mlAct: MinimalAction(), rawFrame: nil
+        ))
+        let parsedPath = try XCTUnwrap(stepRes.action.bevPath, "V3MinimalFSMHost MUST parse explicit JS `bevPath`")
+        XCTAssertTrue(parsedPath.active)
+        XCTAssertEqual(parsedPath.source, "fsm")
+        XCTAssertEqual(parsedPath.points.count, V3BEVPlannedPath.maxWaypoints,
+                       "Explicit `bevPath` MUST clamp to max 16 finite waypoints (got \(parsedPath.points.count))")
+        XCTAssertTrue(parsedPath.points.allSatisfy { $0.count == 2 && $0[0].isFinite && $0[1].isFinite })
+
+        // (B) Auto-synthesis from DWA arc blended toward lockedTarget / GPS steer (curves smoothly rather than rigid straight line!)
+        let targetRight = V3BEVLockedTarget(active: true, fwdM: 12.0, latM: 4.5, kind: "car", label: "Target Car")
+        let synthToTarget = V3MetalBEVOccupancySensor.synthesizePlannedPath(
+            isOnFoot: false,
+            cmdArcIdx: 3, bestFwdArcIdx: 3,
+            fwdArcClearM: [10.0, 12.0, 14.0, 16.0, 14.0, 12.0, 10.0],
+            cmdArcBlocked: false, dwaHorizonM: 16.0,
+            lockedTarget: targetRight, gpsTarget: 0.0
+        )
+        XCTAssertTrue(synthToTarget.active)
+        XCTAssertEqual(synthToTarget.source, "synth")
+        XCTAssertEqual(synthToTarget.points.count, 12)
+        // Starts at front bumper (`fwd=2.25, lat=0`) and smoothly bends right toward `(12.0, +4.5)`
+        XCTAssertEqual(synthToTarget.points.first?[0] ?? 0, 2.25, accuracy: 0.05)
+        XCTAssertEqual(synthToTarget.points.first?[1] ?? 9, 0.0, accuracy: 0.05)
+        XCTAssertGreaterThan(synthToTarget.points.last?[1] ?? 0, 2.5, "Target-blended path MUST curve toward right target")
+        // Verify curved Bezier deviation from straight chord at midpoint (`lat_mid < 0.5 * lat_end` because initial tangent is straight +Z!)
+        let midLat = synthToTarget.points[5][1]
+        let endLat = synthToTarget.points.last?[1] ?? 0.0
+        XCTAssertLessThan(midLat, endLat * 0.45,
+                          "Curved floor trajectory MUST stay tangent to ego heading near bumper, visually distinct from straight beacon sightline")
+
+        // Auto-synthesis with GPS steer only (no lockedTarget) bends smoothly left (`lat < 0`)
+        let synthGpsLeft = V3MetalBEVOccupancySensor.synthesizePlannedPath(
+            isOnFoot: false,
+            cmdArcIdx: 3, bestFwdArcIdx: 3,
+            fwdArcClearM: [8.0, 10.0, 12.0, 12.0, 12.0, 10.0, 8.0],
+            cmdArcBlocked: false, dwaHorizonM: 12.0,
+            lockedTarget: .empty, gpsTarget: -0.80
+        )
+        XCTAssertTrue(synthGpsLeft.active)
+        XCTAssertEqual(synthGpsLeft.source, "synth")
+        XCTAssertLessThan(synthGpsLeft.points.last?[1] ?? 0.0, -0.5, "Negative GPS steer MUST bend synthesized path left")
+
+        // Blocked wall (`clear < 0.75m`) returns empty path cleanly (never pierces walls!)
+        let synthBlocked = V3MetalBEVOccupancySensor.synthesizePlannedPath(
+            isOnFoot: true,
+            cmdArcIdx: 3, bestFwdArcIdx: 3,
+            fwdArcClearM: [0.3, 0.4, 0.4, 0.3, 0.4, 0.4, 0.3],
+            cmdArcBlocked: true, dwaHorizonM: 7.5,
+            lockedTarget: targetRight, gpsTarget: 0.0
+        )
+        XCTAssertFalse(synthBlocked.active)
+        XCTAssertEqual(synthBlocked.source, "none")
+
+        // (C) Live sensor update -> `/api/v3/bev25cm?slim=1` export (both explicit `"fsm"` and auto `"synth"`) + Metal 3D offscreen render
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+
+        let snapSynth = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.25, flowMagMean: 0.03, flowYawRate: 0.0, flowDiv: 0.01,
+            r2Norm: 0.6, l2Norm: 0.0, gpsTarget: 0.45, dtSec: 0.033, nowTs: 1.0,
+            isOnFoot: false, inVehicle: true, lockedTarget: targetRight, fsmPlannedPath: nil
+        )
+        XCTAssertTrue(snapSynth.plannedPath.active)
+        XCTAssertEqual(snapSynth.plannedPath.source, "synth")
+        let slimSynth = sensor.currentGridFrame.toEndpointDictionary(slim: true)
+        let ppSynthDict = try XCTUnwrap(slimSynth["plannedPath"] as? [String: Any])
+        XCTAssertEqual(ppSynthDict["active"] as? Bool, true)
+        XCTAssertEqual(ppSynthDict["source"] as? String, "synth")
+        XCTAssertGreaterThanOrEqual((ppSynthDict["points"] as? [[Double]])?.count ?? 0, 2)
+
+        let snapFsm = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.15, flowMagMean: 0.02, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.05,
+            isOnFoot: true, inVehicle: false, lockedTarget: targetRight, fsmPlannedPath: parsedPath
+        )
+        XCTAssertEqual(snapFsm.plannedPath, parsedPath, "Explicit active FSM bevPath MUST take priority over synthesis")
+        let slimFsm = sensor.currentGridFrame.toEndpointDictionary(slim: true)
+        let ppFsmDict = try XCTUnwrap(slimFsm["plannedPath"] as? [String: Any])
+        XCTAssertEqual(ppFsmDict["source"] as? String, "fsm")
+        XCTAssertEqual((ppFsmDict["points"] as? [[Double]])?.count, 16)
+
+        // Metal 3D offscreen render: verify ribbon + chevrons render cleanly AND emit extra translucent tiles & lines!
+        let renderer = V3MetalBEVVoxel3DRenderer()
+        XCTAssertTrue(renderer.isMetalActive)
+        let frameNoPath = V3BEV25cmGridFrame(
+            snapshot: V3BEV25cmSnapshot(isOnFootMode: true, lockedTarget: targetRight, plannedPath: .empty),
+            compactCells112x64: sensor.currentGridFrame.compactCells112x64,
+            voxelZMask112x64: sensor.currentGridFrame.voxelZMask112x64,
+            parallaxMask112x64: sensor.currentGridFrame.parallaxMask112x64,
+            timestampSec: 1.05
+        )
+        let imgNoPath = renderer.renderOffscreenCGImage(frame: frameNoPath, width: 480, height: 300, pulsePhase: 0.25)
+        XCTAssertNotNil(imgNoPath)
+        let baseLines = renderer.lastLineVertexCount
+        let baseTrans = renderer.lastTranslucentBoxCount
+
+        let imgWithPath = renderer.renderOffscreenCGImage(frame: sensor.currentGridFrame, width: 480, height: 300, pulsePhase: 0.25)
+        XCTAssertNotNil(imgWithPath, "Metal 3D renderer MUST render emerald/cyan planned path ribbon + chevrons cleanly")
+        XCTAssertGreaterThan(renderer.lastLineVertexCount, baseLines + 40,
+                             "Planned path ribbon MUST emit twin rails + centerline + forward chevrons")
+        XCTAssertGreaterThan(renderer.lastTranslucentBoxCount, baseTrans + 10,
+                             "Planned path ribbon MUST emit glowing translucent floor tiles")
+    }
+
+    /// BEV V3.8g #2 (`#2565/#2575`: Swift `inCombat` OCR Trigger + `classifyV3OCRQTEType` Negative Hygiene + `activeQTEType` MinimalObs Pass-Through):
+    ///   - `evaluateEventGatedROIOCRTrigger` activates immediately on `s1State == .inCombat` (`includeStealDoorPrompt == true`,
+    ///     `includeCombatGrappleToast == true`, fast `0.55s` cadence) while remaining `false` during normal open `.inVehicle` cruise;
+    ///   - `classifyV3OCRQTEType` detects `"連按 □ 掙脫"` AND police co-occurrence `["擺脫警方", "連按 □ 掙脫"]` as `"mash_square"`,
+    ///     while NEVER false-triggering `"mash_square"` on `"擺脫警方"`, `"連按 ✕ 衝刺"`, `"連按 ○ 啟動引擎"`, `"□ 破窗"`, or `"起身"`;
+    ///   - `MinimalObs.activeQTEType` passes straight through `V3MinimalFSMHost` into JS `ctx.obs.activeQTEType`!
+    func testV38gInCombatOcrTriggerAndActiveQTETypeMinimalObsPassthrough() throws {
+        // (A) Event-Gated ROI OCR trigger rules
+        let combatDec = NativePS5StudioModel.evaluateEventGatedROIOCRTrigger(
+            isAIRunning: true, eventROIOcrEnabled: true, continuousOCREnabled: false,
+            s1State: .inCombat, activeCallStack: ["main_loop", "steal_and_sell_car"],
+            nearDestOCRWindow: false, flowMagMean: 0.05, egoSpeed: 0.10, motionEma: 1.5
+        )
+        XCTAssertTrue(combatDec.shouldRun, "s1 == .inCombat MUST trigger lightweight event-gated ROI OCR immediately!")
+        XCTAssertTrue(combatDec.includeStealDoorPrompt, "inCombat OCR MUST set includeStealDoorPrompt=true")
+        XCTAssertTrue(combatDec.includeCombatGrappleToast, "inCombat OCR MUST set includeCombatGrappleToast=true")
+        XCTAssertFalse(combatDec.bottomRightOnly)
+        XCTAssertLessThanOrEqual(combatDec.minIntervalSec, 0.60)
+
+        let cruiseDec = NativePS5StudioModel.evaluateEventGatedROIOCRTrigger(
+            isAIRunning: true, eventROIOcrEnabled: true, continuousOCREnabled: false,
+            s1State: .inVehicle, activeCallStack: ["main_loop", "steal_and_sell_car"],
+            nearDestOCRWindow: false, flowMagMean: 0.08, egoSpeed: 0.45, motionEma: 4.0
+        )
+        XCTAssertFalse(cruiseDec.shouldRun, "Normal open-road driving MUST keep event-gated ROI OCR strictly OFF (0% idle cost!)")
+
+        let footWalkDec = NativePS5StudioModel.evaluateEventGatedROIOCRTrigger(
+            isAIRunning: true, eventROIOcrEnabled: true, continuousOCREnabled: false,
+            s1State: .onFoot, activeCallStack: ["main_loop", "steal_and_sell_car", "lock_and_approach_target"],
+            nearDestOCRWindow: false, flowMagMean: 0.04, egoSpeed: 0.08, motionEma: 1.8
+        )
+        XCTAssertFalse(footWalkDec.shouldRun, "Normal on_foot walking in lock_and_approach_target MUST keep OCR OFF until inCombat or steal_car!")
+
+        // (B) classifyV3OCRQTEType grapple positives & Red-Team negative hygiene
+        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["連按 □ 掙脫"]), "mash_square")
+        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["擺脫警方", "連按 □ 掙脫"]), "mash_square")
+        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["連按 □"]), "mash_square")
+        XCTAssertFalse(NativePS5StudioModel.classifyV3OCRQTEType(from: ["擺脫警方"]) == "mash_square")
+        XCTAssertFalse(NativePS5StudioModel.classifyV3OCRQTEType(from: ["連按 ✕ 衝刺"]) == "mash_square")
+        XCTAssertFalse(NativePS5StudioModel.classifyV3OCRQTEType(from: ["連按 ○ 啟動引擎"]) == "mash_square")
+        XCTAssertFalse(NativePS5StudioModel.classifyV3OCRQTEType(from: ["反覆按 X 奔跑"]) == "mash_square")
+        XCTAssertFalse(NativePS5StudioModel.classifyV3OCRQTEType(from: ["□ 破窗"]) == "mash_square")
+        XCTAssertFalse(NativePS5StudioModel.classifyV3OCRQTEType(from: ["按 ○ 起身"]) == "mash_square")
+        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["△ 複製鑰匙"]), "key_cloner")
+
+        // (C) MinimalObs.activeQTEType -> JS ctx.obs.activeQTEType end-to-end pass-through
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let guardsJS = try String(
+            contentsOf: projectRoot.appendingPathComponent("config/fsm/static_guards.js"),
+            encoding: .utf8
+        )
+        let echoQteJS = """
+        registerSkill("echo_active_qte_test", function*(ctx) {
+          while (true) {
+            var q = String((ctx.obs && ctx.obs.activeQTEType) || "");
+            yield {
+              lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+              buttons: (q === "mash_square") ? ["square"] : [],
+              tag: "qte:" + q
+            };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [echoQteJS], entrySkill: "echo_active_qte_test").get()
+
+        let resMash = host.step(obs: MinimalObs(
+            s1: "in_combat", motion: 0.2, zDelta: 0.0, dt: 0.05, engineRunning: false,
+            qteCls: 0, activeQTEType: "mash_square", mlAct: MinimalAction(), rawFrame: nil
+        ))
+        XCTAssertEqual(resMash.action.tag, "qte:mash_square",
+                       "V3MinimalFSMHost MUST expose obs.activeQTEType == \"mash_square\" to JS FSM!")
+        XCTAssertTrue(resMash.action.buttons.contains("square"))
+
+        let resNone = host.step(obs: MinimalObs(
+            s1: "on_foot", motion: 1.2, zDelta: 0.0, dt: 0.05, engineRunning: false,
+            qteCls: 0, activeQTEType: "none", mlAct: MinimalAction(), rawFrame: nil
+        ))
+        XCTAssertEqual(resNone.action.tag, "qte:",
+                       "MinimalObs MUST normalize activeQTEType=\"none\" cleanly to empty string \"\"")
+
+        // (D) K7 __nativeMatch per-tick budget anti-hang safeguard (#2590, belt-and-suspenders for E313 zero-yield JS loop!)
+        let normalMatchJS = """
+        registerSkill("normal_match_test", function*(ctx) {
+          while (true) {
+            for (var i = 0; i < 16; i++) { ctx.cv.match([0, 0, 1, 1], {}); }
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], tag: "ok_16" };
+          }
+        });
+        """
+        try host.hotReload(taskScripts: [normalMatchJS], entrySkill: "normal_match_test").get()
+        let resOkMatch = host.step(obs: MinimalObs(
+            s1: "on_foot", motion: 0.5, zDelta: 0.0, dt: 0.05, engineRunning: false,
+            mlAct: MinimalAction(), rawFrame: nil
+        ))
+        XCTAssertFalse(resOkMatch.emergencyStop, "Normal <=64 __nativeMatch calls per tick MUST NOT trip K7 budget guard")
+        XCTAssertEqual(resOkMatch.action.tag, "ok_16")
+
+        let infiniteLoopJS = """
+        registerSkill("zero_yield_hang_test", function*(ctx) {
+          while (true) {
+            ctx.cv.match([0, 0, 1, 1], {});
+          }
+        });
+        """
+        try host.hotReload(taskScripts: [infiniteLoopJS], entrySkill: "zero_yield_hang_test").get()
+        let tHang0 = CFAbsoluteTimeGetCurrent()
+        let resHang = host.step(obs: MinimalObs(
+            s1: "on_foot", motion: 0.0, zDelta: 0.0, dt: 0.05, engineRunning: false,
+            mlAct: MinimalAction(tag: "ml_fallback"), rawFrame: nil
+        ))
+        let hangElapsedSec = CFAbsoluteTimeGetCurrent() - tHang0
+        XCTAssertLessThan(hangElapsedSec, 0.25, "K7 __nativeMatch budget MUST abort zero-yield loop immediately instead of wedging @MainActor!")
+        XCTAssertTrue(resHang.emergencyStop, "Exceeding >64 __nativeMatch calls in 1 tick MUST trip emergencyStop")
+        XCTAssertEqual(resHang.stopReason, "K7_NATIVE_MATCH_BUDGET_EXCEEDED")
+        XCTAssertTrue(resHang.taskDone)
+        XCTAssertEqual(resHang.guardFlags["k7NativeMatchBudgetExceeded"] as? Bool, true)
+        XCTAssertEqual(resHang.action.tag, "ml_fallback")
+        XCTAssertEqual(host.statusDictionary()["lastError"] as? String, "K7_NATIVE_MATCH_BUDGET_EXCEEDED")
+    }
+
+    /// BEV V3.8g P0 #1 (`#2578` — "角色卡住了，結果 BEV 還在移動"):
+    ///   - On foot (`isOnFoot=true, minimapVisible=true, minimapDiff < 0.45`): running in place against a wall/fence with
+    ///     arm/leg/foliage flow (`flowMagMean = 0.012`) MUST lock `egoSpeedMps == 0.0, wallPinZeroMotion == true` and accumulate
+    ///     STRICTLY `0.000m` world scroll!
+    ///   - On foot genuinely walking (`minimapVisible=true, minimapDiff = 1.4, flowMagMean = 0.012`) MUST report normal walking speed (`> 1.3m/s`);
+    ///   - On foot with minimap hidden (`minimapDiff == nil`): low sway `flowMag = 0.005` stays locked `0.0 m/s`, while real walk `0.010` moves!
+    ///   - In vehicle (`isOnFoot=false`): sustained wall-pinned wheelspin (`r2Norm = 1.0, egoSpeed = 0.25, flowMag = 0.018, minimapDiff = 0.12`
+    ///     for `>= 0.25s`) MUST lock `egoSpeedMps == 0.0, wallPinZeroMotion == true`!
+    func testV38gOnFootAndVehicleWallPinMinimapZeroStopsBEVScroll() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+
+        // (A) On-foot stuck against wall (`minimapVisible=true, minimapDiff=0.12 < 0.45`, running-in-place `flowMag=0.012, ly=-1.0`)
+        sensor.reset()
+        let p0 = sensor.currentEgoWorldPose
+        var snapFootStuck = V3BEV25cmSnapshot.empty
+        for i in 0..<15 {
+            snapFootStuck = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.20, flowMagMean: 0.012, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                minimapVisible: true, lyNorm: -1.0, isOnFoot: true, minimapDiff: 0.12, inVehicle: false
+            )
+            XCTAssertEqual(snapFootStuck.egoSpeedMps, 0.0, accuracy: 1e-6,
+                           "On-foot wall-pin (`minimapDiff=0.12 < 0.45`) MUST lock egoSpeedMps=0 even with flowMag=0.012!")
+            XCTAssertTrue(snapFootStuck.wallPinZeroMotion)
+        }
+        let pAfterStuck = sensor.currentEgoWorldPose
+        XCTAssertEqual(hypot(pAfterStuck.x - p0.x, pAfterStuck.y - p0.y), 0.0, accuracy: 1e-6,
+                       "On-foot wall-pin MUST produce STRICTLY 0.000m world BEV scroll!")
+
+        // (B) On-foot genuine walking (`minimapVisible=true, minimapDiff=1.40 >= 0.45, flowMag=0.012, ly=-0.65`)
+        let snapFootWalk = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.012, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0,
+            minimapVisible: true, lyNorm: -0.65, isOnFoot: true, minimapDiff: 1.40, inVehicle: false
+        )
+        XCTAssertGreaterThan(snapFootWalk.egoSpeedMps, 1.35, "Genuine on-foot walking with minimapDiff=1.40 MUST advance BEV normally")
+        XCTAssertFalse(snapFootWalk.wallPinZeroMotion)
+
+        // (C) On-foot interior/no-minimap (`minimapVisible=false, minimapDiff=nil`): sway `flowMag=0.005` locked vs real walk `0.010` moves
+        let snapInteriorSway = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.005, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.1,
+            minimapVisible: false, lyNorm: -0.80, isOnFoot: true, minimapDiff: nil, inVehicle: false
+        )
+        XCTAssertEqual(snapInteriorSway.egoSpeedMps, 0.0, accuracy: 1e-6,
+                       "Without minimap, low-flow sway (0.005 < 0.0075) MUST NOT scroll BEV!")
+
+        // (D) In-vehicle wall-pinned wheelspin (`r2=1.0, speedNorm=0.25, flowMag=0.018, minimapDiff=0.12 < 0.35` for >= 0.25s)
+        sensor.reset()
+        var snapVehSpin = V3BEV25cmSnapshot.empty
+        for i in 0..<12 {
+            snapVehSpin = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.25, flowMagMean: 0.018, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 1.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 5.0 + Double(i) * 0.05,
+                minimapVisible: true, isOnFoot: false, minimapDiff: 0.12, inVehicle: true
+            )
+        }
+        XCTAssertEqual(snapVehSpin.egoSpeedMps, 0.0, accuracy: 1e-6,
+                       "Sustained vehicle wall-pin wheelspin (mm=0.12 < 0.35 for >=0.25s) MUST lock egoSpeedMps=0 even with R2=1.0 & flowMag=0.018!")
+        XCTAssertTrue(snapVehSpin.wallPinZeroMotion)
+
+        // Launch cleanly once minimap shows real forward motion (`minimapDiff=2.5`)
+        let snapVehLaunch = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.25, flowMagMean: 0.025, flowYawRate: 0.0, flowDiv: 0.01,
+            r2Norm: 0.80, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 5.8,
+            minimapVisible: true, isOnFoot: false, minimapDiff: 2.50, inVehicle: true
+        )
+        XCTAssertGreaterThan(snapVehLaunch.egoSpeedMps, 8.0, "Real driving launch (mm=2.50) MUST immediately unlock vehicle BEV motion")
+        XCTAssertFalse(snapVehLaunch.wallPinZeroMotion)
+    }
+
+    /// BEV V3.8g P0 #2 (`#2578/#2584` — "一堆出現又消失的牆壁跟橋", Dynamic `staticConfirmFrames=10` & `minStaticClusterCells=3`):
+    ///   - (A) Production default (`staticConfirmFrames == 10`, `minStaticClusterCells == 3`): 8 consecutive frames of a brand-new
+    ///         wall + bridge produce `0` wall & `0` bridge (ZERO transient pop-in!);
+    ///   - (B) 10-12 consecutive real frames confirm BOTH wall & bridge SOLID (`staticCells > 8, frontStaticMax >= 0.74, overheadCells > 10`);
+    ///   - (C) 1 noisy clear/dropout frame (`depOpen + semOpen`) NEVER blinks confirmed wall OR bridge out (Schmitt hold `0.42` / `0.45` + gradual carving);
+    ///   - (D) Sustained genuine open space clears the stale wall ghost cleanly (`frontStaticMax < 0.25`);
+    ///   - (E) Live dynamic runtime config (`applyConfig` + clamping `[2..20]` / `[1..6]`): switching to `staticConfirmFrames = 3`
+    ///         confirms a wall cleanly at Frame 3-4 (`0` at Frame 1-2!);
+    ///   - (F) Inviolable Physical-Truth Memory (`#2584` item 4): even at default `staticConfirmFrames = 10`, `L5` physical bumper bump
+    ///         stamps `l5ContactLocked == true` (`enc >= 248`) in 1 SINGLE FRAME (bypassing 10-frame visual delay!), AND `drivenFlat = 48` stays permanently flat;
+    ///   - (G) Low-confidence `SEM_OTHER < 0.60` & isolated 1-cell overhead speck (`< minStaticClusterCells`) stay strictly `0` even over 14 frames!
+    func testV38gStrictMultiFrameWallAndBridgeHysteresisZeroSingleFrameFlicker() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        XCTAssertEqual(sensor.staticConfirmFrames, 10, "Production default staticConfirmFrames MUST be 10 (#2584)")
+        XCTAssertEqual(sensor.minStaticClusterCells, 3, "Production default minStaticClusterCells MUST be 3 (#2584)")
+
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+        let (depWallBridge, semWallBridge, hmWB, whWB) = try makeOpenRoadFrame(dataType: .float16)
+        // Solid front wall (`fwd ~ 3.5m`, `d=0.70`) + overhead bridge deck (`y=47..58, d=0.635`)
+        setSemRect(semWallBridge, cls: 4, x0: 84, x1: 172, y0: 68, y1: 86, logitHi: 6.5)
+        setDepthRect(depWallBridge, val: 0.70, x0: 84, x1: 172, y0: 68, y1: 86)
+        setSemRect(semWallBridge, cls: 4, x0: 60, x1: 196, y0: 47, y1: 58, logitHi: 6.5)
+        setDepthRect(depWallBridge, val: 0.635, x0: 60, x1: 196, y0: 47, y1: 58)
+
+        // (A) Default N=10: 8 consecutive frames -> STRICTLY 0 wall & 0 overhead bridge pop-in!
+        sensor.reset()
+        var snap8 = V3BEV25cmSnapshot.empty
+        for i in 0..<8 {
+            snap8 = sensor.update(
+                depthArr: depWallBridge, semArr: semWallBridge, detHmArr: hmWB, detWhArr: whWB,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertEqual(snap8.staticConfirmFrames, 10)
+        XCTAssertEqual(snap8.minStaticClusterCells, 3)
+        XCTAssertEqual(snap8.staticCells, 0, "At default N=10, 8 frames MUST produce 0 staticCells (got \(snap8.staticCells))")
+        XCTAssertEqual(snap8.frontStaticMax, 0.0, accuracy: 1e-6, "At default N=10, 8 frames MUST produce frontStaticMax == 0.0")
+        XCTAssertEqual(snap8.overheadCells, 0, "At default N=10, 8 frames MUST produce 0 overheadCells (got \(snap8.overheadCells))")
+
+        // (B) 4 more consecutive frames (12 total) -> BOTH real wall & bridge lock SOLID!
+        var snapLocked = snap8
+        for i in 8..<12 {
+            snapLocked = sensor.update(
+                depthArr: depWallBridge, semArr: semWallBridge, detHmArr: hmWB, detWhArr: whWB,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThan(snapLocked.staticCells, 8, "At default N=10, 12 real wall frames MUST confirm solid staticCells > 8 (got \(snapLocked.staticCells))")
+        XCTAssertGreaterThanOrEqual(snapLocked.frontStaticMax, 0.74, "At default N=10, 12 real wall frames MUST lock frontStaticMax >= 0.74 (got \(snapLocked.frontStaticMax))")
+        XCTAssertGreaterThan(snapLocked.overheadCells, 10, "At default N=10, 12 real bridge frames MUST confirm solid overheadCells > 10 (got \(snapLocked.overheadCells))")
+
+        // (C) 1 noisy depth/seg dropout frame (`depOpen` + `semOpen`) MUST NOT blink confirmed wall OR bridge out!
+        let snapJitter = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.50
+        )
+        XCTAssertGreaterThan(snapJitter.staticCells, 8,
+                             "Schmitt hysteresis + gradual carving MUST keep confirmed wall ON across 1 jitter frame (got \(snapJitter.staticCells))")
+        XCTAssertGreaterThanOrEqual(snapJitter.frontStaticMax, 0.42,
+                                    "Confirmed wall MUST NOT blink out on 1 noisy road/depth dropout frame (got \(snapJitter.frontStaticMax))")
+        XCTAssertGreaterThan(snapJitter.overheadCells, 10,
+                             "Confirmed overhead bridge MUST NOT blink out on 1 noisy sky/depth dropout frame (got \(snapJitter.overheadCells))")
+
+        // (D) Sustained genuine open space (7 consecutive frames) cleanly clears the stale wall ghost!
+        var snapCleared = snapJitter
+        for i in 1...7 {
+            snapCleared = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.55 + Double(i) * 0.033
+            )
+        }
+        XCTAssertLessThan(snapCleared.frontStaticMax, 0.25,
+                          "Sustained genuine open road MUST clear stale wall cleanly (got \(snapCleared.frontStaticMax))")
+
+        // (E) Dynamic runtime config (`applyConfig` clamping + live N=3 responsiveness!)
+        let clampedHi = sensor.applyConfig(staticConfirmFrames: 99, minStaticClusterCells: 99)
+        XCTAssertEqual(clampedHi["staticConfirmFrames"] as? Int, 20)
+        XCTAssertEqual(clampedHi["minStaticClusterCells"] as? Int, 6)
+        let clampedLo = sensor.applyConfig(staticConfirmFrames: 0, minStaticClusterCells: 0)
+        XCTAssertEqual(clampedLo["staticConfirmFrames"] as? Int, 2)
+        XCTAssertEqual(clampedLo["minStaticClusterCells"] as? Int, 1)
+
+        _ = sensor.applyConfig(staticConfirmFrames: 3, minStaticClusterCells: 3)
+        sensor.reset()
+        var snapDyn2 = V3BEV25cmSnapshot.empty
+        for i in 0..<2 {
+            snapDyn2 = sensor.update(
+                depthArr: depWallBridge, semArr: semWallBridge, detHmArr: hmWB, detWhArr: whWB,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 3.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertEqual(snapDyn2.staticCells, 0, "With dynamic N=3, frame 2 MUST still be 0")
+        let snapDyn4 = (2..<4).reduce(snapDyn2) { _, i in
+            sensor.update(
+                depthArr: depWallBridge, semArr: semWallBridge, detHmArr: hmWB, detWhArr: whWB,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 3.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThan(snapDyn4.staticCells, 8, "With dynamic N=3, frame 4 MUST confirm solid wall cleanly (got \(snapDyn4.staticCells))")
+        XCTAssertEqual(snapDyn4.staticConfirmFrames, 3)
+
+        // (F) Inviolable Physical-Truth Memory at default N=10: L5 physical bump stamps INSTANTLY in 1 frame (bypasses 10-frame delay!)
+        //     and drivenFlat=48 stays permanently flat!
+        _ = sensor.applyConfig(staticConfirmFrames: 10, minStaticClusterCells: 3)
+        sensor.reset()
+        var tPhys = 4.0
+        for _ in 0..<6 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.14, flowMagMean: 0.035, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.45, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tPhys,
+                isOnFoot: false, minimapDiff: 1.8, engineRpm: 0.55, inVehicle: true
+            )
+            tPhys += 0.05
+        }
+        let drivenFlatCnt = sensor.currentGridFrame.compactCells112x64.filter { $0 == 48 }.count
+        XCTAssertGreaterThanOrEqual(drivenFlatCnt, 20, "drivenFlat=48 MUST stamp permanently on physically traversed ground")
+        let snapBump1 = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.40, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tPhys,
+            crashImpact: 0.72, isOnFoot: false, minimapDiff: 0.06, engineRpm: 0.45, inVehicle: true
+        )
+        XCTAssertTrue(snapBump1.l5ContactLocked, "L5 physical bumper impact MUST stamp INSTANTLY in 1 frame even at staticConfirmFrames=10!")
+        XCTAssertGreaterThanOrEqual(sensor.currentGridFrame.compactCells112x64.filter { $0 >= 248 }.count, 16)
+
+        // (G) Low-confidence `SEM_OTHER` (`prob ~ 0.52 < 0.60`) & isolated 1-cell overhead speck stay strictly 0 over 14 frames!
+        sensor.reset()
+        let (depNoise, semNoise, hmN, whN) = try makeOpenRoadFrame(dataType: .float16)
+        let sC = semNoise.strides[1].intValue
+        let sH = semNoise.strides[2].intValue
+        let sW = semNoise.strides[3].intValue
+        let sPtr = semNoise.dataPointer.bindMemory(to: Float16.self, capacity: semNoise.count)
+        for y in 70...86 {
+            for x in 96...160 {
+                for c in 0..<8 {
+                    let lv: Float = (c == 0) ? 1.0 : ((c == 5) ? 0.9 : -4.0)
+                    sPtr[c * sC + y * sH + x * sW] = Float16(lv)
+                }
+            }
+        }
+        setDepthRect(depNoise, val: 0.72, x0: 96, x1: 160, y0: 70, y1: 86)
+        var snapLowOther = V3BEV25cmSnapshot.empty
+        for i in 0..<14 {
+            snapLowOther = sensor.update(
+                depthArr: depNoise, semArr: semNoise, detHmArr: hmN, detWhArr: whN,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 5.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertEqual(snapLowOther.frontStaticMax, 0.0, accuracy: 1e-6,
+                       "Low-confidence SEM_OTHER (<0.60) MUST NOT spawn phantom walls (got \(snapLowOther.frontStaticMax))")
+
+        sensor.reset()
+        let (depSpeck, semSpeck, hmSp, whSp) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semSpeck, cls: 4, x0: 127, x1: 129, y0: 52, y1: 55, logitHi: 6.5)
+        setDepthRect(depSpeck, val: 0.635, x0: 127, x1: 129, y0: 52, y1: 55)
+        var snapOhSpeck = V3BEV25cmSnapshot.empty
+        for i in 0..<14 {
+            snapOhSpeck = sensor.update(
+                depthArr: depSpeck, semArr: semSpeck, detHmArr: hmSp, detWhArr: whSp,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 6.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertEqual(snapOhSpeck.overheadCells, 0,
+                       "Isolated single-cell overhead bridge speck (`< minStaticClusterCells=3`) MUST stay overheadCells == 0 (got \(snapOhSpeck.overheadCells))")
     }
 }

@@ -3719,6 +3719,19 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     public var latestBEVGridFrame: V3BEV25cmGridFrame {
         metalBEVSensor.currentGridFrame
     }
+
+    /// BEV V3.8g (`#2584`): Live runtime-tunable BEV static confirmation & minimum cluster volume config.
+    public func bevConfigDictionary() -> [String: Any] {
+        metalBEVSensor.configDictionary()
+    }
+
+    @discardableResult
+    public func updateBEVConfig(staticConfirmFrames: Int? = nil, minStaticClusterCells: Int? = nil) -> [String: Any] {
+        metalBEVSensor.applyConfig(
+            staticConfirmFrames: staticConfirmFrames,
+            minStaticClusterCells: minStaticClusterCells
+        )
+    }
     /// Stage-5.6.2: Timestamp of last real 4-arc Mint-Cyan ring / GPS terminus arrival lock (bounds post-arrival unringed `[spray]` tracking to 45s!).
     private var lastRingedDestAtTs: TimeInterval = 0
     /// 25 Hz minimap scan cache (<36ms freshness matches 30fps GTA VI stream while cutting 60Hz redundant minimap scans in half!).
@@ -3731,6 +3744,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     /// BEV V3.8e (#2521): Latest FSM-emitted locked target beacon (1.5s TTL) for Native 3D BEV + Web `/bev3d`.
     private var fsmBevTarget: V3BEVLockedTarget = .empty
     private var fsmBevTargetTs: TimeInterval = -999.0
+    /// BEV V3.8g (#2575): Latest FSM-emitted planned path ribbon (1.5s TTL) for Native 3D BEV + Web `/bev3d`.
+    private var fsmBevPath: V3BEVPlannedPath = .empty
+    private var fsmBevPathTs: TimeInterval = -999.0
 
     /// Records the latest FSM-emitted locked 3D BEV target beacon (`{ fwdM, latM, kind, label }`).
     public func setFSMBevTarget(_ target: V3BEVLockedTarget?, nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate) {
@@ -3744,6 +3760,27 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 fsmBevTarget = .empty
                 fsmBevTargetTs = -999.0
             }
+        }
+    }
+
+    /// Records the latest FSM-emitted ego-frame planned path (`[[fwdM, latM], ...]`, max 16 pts).
+    public func setFSMBevPath(_ path: V3BEVPlannedPath?, nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate) {
+        lock.withLock {
+            if let p = path, p.active {
+                fsmBevPath = p
+                fsmBevPathTs = nowTs
+            } else if path == nil {
+                // Hold brief 1.5s TTL across non-publishing sub-ticks; explicit empty clears immediately.
+            } else {
+                fsmBevPath = .empty
+                fsmBevPathTs = -999.0
+            }
+        }
+    }
+
+    private func currentEffectiveFSMPlannedPath(nowTs: TimeInterval) -> V3BEVPlannedPath? {
+        lock.withLock {
+            (fsmBevPath.active && nowTs >= fsmBevPathTs && (nowTs - fsmBevPathTs) <= 1.5) ? fsmBevPath : nil
         }
     }
 
@@ -5883,7 +5920,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 minimapDiff: minimapVisNow ? minimapDiffNow : nil,
                 engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
                 inVehicle: (s1.state == .inVehicle),
-                lockedTarget: currentEffectiveLockedTarget(s1: s1, nowTs: nowTs)
+                lockedTarget: currentEffectiveLockedTarget(s1: s1, nowTs: nowTs),
+                fsmPlannedPath: currentEffectiveFSMPlannedPath(nowTs: nowTs)
             )
             // BEV V3.8a/V3.8e: Non-blocking ~10 Hz Pure-ANE submission fed with BEV V3.8e's exact visual-gyro yaw, speed & on-foot mode (0% GPU!)
             let bevPoseNow = metalBEVSensor.currentEgoWorldPose
@@ -6322,7 +6360,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 minimapDiff: shadowMinimapVis ? minimapDiffShadow : nil,
                 engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
                 inVehicle: (s1.state == .inVehicle),
-                lockedTarget: currentEffectiveLockedTarget(s1: s1, nowTs: nowTs)
+                lockedTarget: currentEffectiveLockedTarget(s1: s1, nowTs: nowTs),
+                fsmPlannedPath: currentEffectiveFSMPlannedPath(nowTs: nowTs)
             )
             // BEV V3.8a/V3.8e: Non-blocking ~10 Hz Pure-ANE sidecar tick during shadow perception as well!
             let shadowBevPose = metalBEVSensor.currentEgoWorldPose

@@ -39,6 +39,8 @@ public struct MinimalObs {
     public let modelVersion: String
     public let caps: V3EngineCapabilities
     public let qteCls: Int
+    /// BEV V3.8g (#2565/#2575): Active OCR/CV QTE type (`""`, `"mash_square"`, `"lockpick_r"`, `"lockpick_l"`, `"key_cloner"`).
+    public let activeQTEType: String
     public let corridorDepth9: [Double]
     public let lowerWingDepthLR: [Double]
     public let corridorRoad9: [Double]
@@ -107,6 +109,7 @@ public struct MinimalObs {
         modelVersion: String = "",
         caps: V3EngineCapabilities = .empty,
         qteCls: Int = 0,
+        activeQTEType: String = "",
         corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
         lowerWingDepthLR: [Double] = [0.85, 0.85],
         corridorRoad9: [Double] = Array(repeating: 0.5, count: 9),
@@ -199,6 +202,8 @@ public struct MinimalObs {
         self.modelVersion = modelVersion
         self.caps = caps
         self.qteCls = qteCls
+        let cleanQte = activeQTEType.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.activeQTEType = (cleanQte == "none") ? "" : cleanQte
         self.corridorDepth9 = safeDepth9
         self.lowerWingDepthLR = safeLowerWingLR
         self.corridorRoad9 = safeRoad9
@@ -249,6 +254,8 @@ public struct MinimalAction {
     public var tag: String = "neural_passthrough"
     /// BEV V3.8e (#2521): Optional locked 3D BEV target beacon emitted by FSM (`{ fwdM, latM, kind, label }`).
     public var bevTarget: V3BEVLockedTarget? = nil
+    /// BEV V3.8g (#2575): Optional ego-frame planned path emitted by FSM (`[[fwdM, latM], ...]`, max 16 pts).
+    public var bevPath: V3BEVPlannedPath? = nil
 
     public init(
         lx: Double = 0,
@@ -259,7 +266,8 @@ public struct MinimalAction {
         l2: Double = 0,
         buttons: [String] = [],
         tag: String = "neural_passthrough",
-        bevTarget: V3BEVLockedTarget? = nil
+        bevTarget: V3BEVLockedTarget? = nil,
+        bevPath: V3BEVPlannedPath? = nil
     ) {
         self.lx = lx
         self.ly = ly
@@ -270,6 +278,7 @@ public struct MinimalAction {
         self.buttons = buttons
         self.tag = tag
         self.bevTarget = bevTarget
+        self.bevPath = bevPath
     }
 }
 
@@ -304,6 +313,14 @@ public protocol MinimalCVMatcher: AnyObject {
 }
 
 public final class V3MinimalFSMHost {
+    /// BEV V3.8g (#2590): Belt-and-suspenders per-tick `__nativeMatch` budget to prevent any zero-yield JS loop from wedging `@MainActor`.
+    public static let maxNativeMatchCallsPerTick: Int = 64
+
+    private final class TickMatchBudget {
+        var calls: Int = 0
+        var exceeded: Bool = false
+    }
+
     private let lock = NSLock()
     private let matcher: MinimalCVMatcher
     private let staticGuardsSource: String
@@ -311,6 +328,7 @@ public final class V3MinimalFSMHost {
     // 雙緩衝：目前執行中的 JS 環境 + 上一版可回滾原始碼
     private var vm: JSVirtualMachine?
     private var ctx: JSContext?
+    private var activeTickBudget: TickMatchBudget?
     private var currentTaskSource: String?
     private var previousTaskSource: String?
     private var activeFrame: CVPixelBuffer?
@@ -732,8 +750,20 @@ public final class V3MinimalFSMHost {
         var evalErr: String?
         newCtx.exceptionHandler = { _, ex in evalErr = ex?.toString() ?? "JS exception" }
 
+        let tickBudget = TickMatchBudget()
         let nativeMatch: @convention(block) (JSValue, JSValue) -> Double = { [weak self] roiVal, sigVal in
             guard let self else { return 0.0 }
+            tickBudget.calls += 1
+            if tickBudget.calls > Self.maxNativeMatchCallsPerTick {
+                if !tickBudget.exceeded {
+                    tickBudget.exceeded = true
+                    print("[V3MinimalFSMHost] WARNING K7_NATIVE_MATCH_BUDGET_EXCEEDED: >\(Self.maxNativeMatchCallsPerTick) __nativeMatch calls in a single tick — aborting tick to protect @MainActor")
+                }
+                if let curCtx = JSContext.current() {
+                    curCtx.exception = JSValue(newErrorFromMessage: "K7_NATIVE_MATCH_BUDGET_EXCEEDED", in: curCtx)
+                }
+                return 0.0
+            }
             let roi = (roiVal.toArray() as? [NSNumber])?.map { $0.doubleValue } ?? [0, 0, 1, 1]
             let sig = (sigVal.toDictionary() as? [String: Any]) ?? [:]
             return self.matcher.match(frame: self.activeFrame, roi: roi, sig: sig)
@@ -778,6 +808,7 @@ public final class V3MinimalFSMHost {
         currentTaskSource = combinedTask
         vm = newVM
         ctx = newCtx
+        activeTickBudget = tickBudget
         _registeredSkills = skills
         _activeCallStack = initialStack
         _callCounts = initialCounts
@@ -854,6 +885,8 @@ public final class V3MinimalFSMHost {
             _activeCallStack = []
             return MinimalStepResult(action: obs.mlAct, emergencyStop: false, stopReason: nil, guardFlags: [:], taskDone: true, callStack: [])
         }
+        activeTickBudget?.calls = 0
+        activeTickBudget?.exceeded = false
         activeFrame = obs.rawFrame
         defer { activeFrame = nil }
 
@@ -906,6 +939,7 @@ public final class V3MinimalFSMHost {
             "modelVersion": obs.modelVersion,
             "caps": obs.caps.toDictionary(),
             "qteCls": obs.qteCls,
+            "activeQTEType": obs.activeQTEType,
             "corridorDepth9": safeCorridorDepth9,
             "lowerWingDepthLR": safeLowerWingLR,
             "corridorRoad9": safeCorridorRoad9,
@@ -964,7 +998,25 @@ public final class V3MinimalFSMHost {
         if obs.lowerCenterVehFrac.isFinite && obs.lowerCenterVehFrac >= 0.0 {
             obsDict["lowerCenterVehFrac"] = max(0.0, min(1.0, obs.lowerCenterVehFrac))
         }
-        guard let res = ctx.objectForKeyedSubscript("__tick")?.call(withArguments: [obsDict])?.toDictionary() as? [String: Any] else {
+        let tickRetVal = ctx.objectForKeyedSubscript("__tick")?.call(withArguments: [obsDict])
+        if let budget = activeTickBudget, budget.exceeded {
+            ctx.exception = nil
+            _ = ctx.objectForKeyedSubscript("__stopRun")?.call(withArguments: [])
+            _activeCallStack = []
+            lastError = "K7_NATIVE_MATCH_BUDGET_EXCEEDED"
+            return MinimalStepResult(
+                action: obs.mlAct,
+                emergencyStop: true,
+                stopReason: "K7_NATIVE_MATCH_BUDGET_EXCEEDED",
+                guardFlags: [
+                    "k7NativeMatchBudgetExceeded": true,
+                    "nativeMatchCalls": budget.calls
+                ],
+                taskDone: true,
+                callStack: []
+            )
+        }
+        guard let res = tickRetVal?.toDictionary() as? [String: Any] else {
             _activeCallStack = []
             return MinimalStepResult(action: obs.mlAct, emergencyStop: true, stopReason: "JS_TICK_FAILED", guardFlags: [:], taskDone: true, callStack: [])
         }
@@ -998,6 +1050,45 @@ public final class V3MinimalFSMHost {
         } else if let globalTargetVal = ctx.objectForKeyedSubscript("__FSM_BEV_TARGET__"),
                   !globalTargetVal.isUndefined, !globalTargetVal.isNull {
             act.bevTarget = parseBevTarget(globalTargetVal.toDictionary() as? [String: Any])
+        }
+
+        // BEV V3.8g (#2575): Parse optional `bevPath` (`[[fwdM, latM], ...]`, max 16 pts) from action dict or `globalThis.__FSM_BEV_PATH__`
+        let parseBevPath: (Any?) -> V3BEVPlannedPath? = { rawAny in
+            guard let rawAny else { return nil }
+            var rawArray: [Any]? = rawAny as? [Any]
+            var src = "fsm"
+            if rawArray == nil, let dict = rawAny as? [String: Any] {
+                if let activeFlag = dict["active"] as? Bool, !activeFlag {
+                    return .empty
+                }
+                rawArray = dict["points"] as? [Any]
+                if let s = dict["source"] as? String, !s.isEmpty { src = s }
+            }
+            guard let arr = rawArray else { return nil }
+            if arr.isEmpty { return .empty }
+            var pts: [[Double]] = []
+            pts.reserveCapacity(min(V3BEVPlannedPath.maxWaypoints, arr.count))
+            for item in arr {
+                if let pair = item as? [Any], pair.count >= 2,
+                   let f = (pair[0] as? NSNumber)?.doubleValue,
+                   let l = (pair[1] as? NSNumber)?.doubleValue,
+                   f.isFinite, l.isFinite {
+                    pts.append([f, l])
+                } else if let ptDict = item as? [String: Any],
+                          let f = (ptDict["fwdM"] as? NSNumber)?.doubleValue,
+                          let l = (ptDict["latM"] as? NSNumber)?.doubleValue,
+                          f.isFinite, l.isFinite {
+                    pts.append([f, l])
+                }
+                if pts.count >= V3BEVPlannedPath.maxWaypoints { break }
+            }
+            return V3BEVPlannedPath(source: src, points: pts)
+        }
+        if let parsedActionPath = parseBevPath(a["bevPath"]) {
+            act.bevPath = parsedActionPath
+        } else if let globalPathVal = ctx.objectForKeyedSubscript("__FSM_BEV_PATH__"),
+                  !globalPathVal.isUndefined, !globalPathVal.isNull {
+            act.bevPath = parseBevPath(globalPathVal.toObject())
         }
 
         let stop = (res["stop"] as? Bool) ?? false

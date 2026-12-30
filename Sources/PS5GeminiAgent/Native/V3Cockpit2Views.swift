@@ -373,6 +373,7 @@ struct V3BEVOccupancyViewportCard: View {
         HStack(spacing: 5.5) {
             Text("▲L角色朝向").foregroundColor(Color(red: 1.0, green: 0.86, blue: 0.18))
             Text("▽R鏡頭視錐").foregroundColor(Color(red: 0.24, green: 0.86, blue: 1.0))
+            Text("≋規劃路徑").foregroundColor(Color(red: 0.12, green: 0.98, blue: 0.72))
             Text("■牆").foregroundColor(Color(red: 0.96, green: 0.30, blue: 0.34))
             Text("■車").foregroundColor(.orange)
             Text("■走/駛").foregroundColor(Color(red: 0.24, green: 0.86, blue: 0.72))

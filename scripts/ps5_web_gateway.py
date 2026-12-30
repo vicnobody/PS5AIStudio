@@ -1919,6 +1919,32 @@ async def api_v3_minimap_nav() -> Response:
     return await _cached_upstream_get("v3_minimap_nav", "/api/v3/minimap_nav", 0.060, "application/json", timeout=1.5, empty_204=False)
 
 
+@app.get("/api/v3/bev/config")
+async def api_v3_bev_config_get() -> Response:
+    assert _client is not None
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/v3/bev/config", timeout=2.0)
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.post("/api/v3/bev/config")
+async def api_v3_bev_config_post(request: Request) -> Response:
+    body = await request.body()
+    assert _client is not None
+    try:
+        r = await _client.post(
+            f"{UPSTREAM}/api/v3/bev/config",
+            content=body,
+            headers={"Content-Type": "application/json"},
+            timeout=2.0,
+        )
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
 @app.get("/api/v3/bev25cm")
 async def api_v3_bev25cm(slim: int = 0) -> Response:
     if slim:
@@ -11982,6 +12008,7 @@ body.compact .lg-en{display:none;}
     <span class="lg-item"><span class="lg-sw hollow"></span>自車/步行 <span class="lg-en">Ego</span></span>
     <span class="lg-item"><span class="lg-sw" style="background:#facc15;border-color:#fef08a;"></span>▲ L 角色朝向箭頭 <span class="lg-en">L-Stick Face</span></span>
     <span class="lg-item"><span class="lg-sw" style="background:rgba(56,189,248,.52);border-color:#38bdf8;"></span>▽ R 鏡頭視角視錐 <span class="lg-en">R-Cam FOV</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:linear-gradient(90deg,#10f5a0 0%,#22e6d8 100%);border-color:#a7f3d0;"></span>≋ 規劃路徑 <span class="lg-en">Planned Path</span></span>
     <span class="lg-item"><span class="lg-sw" style="background:linear-gradient(135deg,#facc15 0%,#22d3ee 50%,#e879f9 100%);border-color:#fef08a;"></span>鎖定目標 <span class="lg-en">Target Beacon</span></span>
     <span class="lg-item"><span class="lg-sw" style="background:#080e1a;border-color:#64748b;"></span>未觀測 <span class="lg-en">Unseen</span></span>
   </div>
@@ -12042,6 +12069,7 @@ body.compact .lg-en{display:none;}
   let latestSnap = null;
   let latestS1State = '';
   let latestTarget = null;
+  let latestPlannedPath = null;
   let latestBodyYawRad = 0.0;
   let pulsePhase = 0.0;
   let lastPulseMeshTs = 0;
@@ -12598,11 +12626,99 @@ body.compact .lg-en{display:none;}
         // Concentric pulsing ground target rings
         pushCircleXY(tx, ty, 0.72 + 0.42 * pulse, 0.10, 24, br, bg, bb, 0.95);
         pushCircleXY(tx, ty, 1.45 + 0.58 * (1.0 - pulse), 0.09, 24, br, bg, bb, 0.55);
-        // Base crosshair + elevated guidance vector from Ego -> Target
+        // Base crosshair + elevated dashed sightline from Ego -> Target (visually distinct from floor Planned Path Ribbon!)
         pushLine(tx - 0.95, ty, 0.11, tx + 0.95, ty, 0.11, br, bg, bb, 0.85);
         pushLine(tx, ty - 0.95, 0.11, tx, ty + 0.95, 0.11, br, bg, bb, 0.85);
-        pushLine(0.0, egoHalfL * 0.90, 0.42, tx, ty, 0.42, br, bg, bb, 0.90);
-        pushLine(0.0, egoHalfL * 0.90, 0.14, tx, ty, 0.14, br, bg, bb, 0.45);
+        const sOriginY = egoHalfL * 0.90;
+        const sDx = tx, sDy = ty - sOriginY;
+        const sLen = Math.hypot(sDx, sDy);
+        if (sLen > 0.25) {
+          const dashOn = 0.65, dashStep = 1.15;
+          for (let ds = 0; ds < sLen; ds += dashStep) {
+            const t0 = ds / sLen;
+            const t1 = Math.min(1.0, (ds + dashOn) / sLen);
+            pushLine(sDx * t0, sOriginY + sDy * t0, 0.42, sDx * t1, sOriginY + sDy * t1, 0.42, br, bg, bb, 0.84);
+          }
+        }
+      }
+    }
+
+    // 7) BEV V3.8g (#2575) Projected Planned Path / Nav Route Floor Ribbon + Chevron Ticks (Emerald/Cyan, Distinct from Target Sightline!)
+    const pp = latestPlannedPath;
+    if (pp && Array.isArray(pp.points) && pp.points.length >= 2) {
+      const isFsmPath = (String(pp.source || '').toLowerCase() === 'fsm');
+      const pulseP = 0.5 + 0.5 * Math.sin(pulsePhase * Math.PI * 2.0);
+      const fr = isFsmPath ? 0.08 : 0.10;
+      const fg = isFsmPath ? 0.98 : 0.94;
+      const fb = isFsmPath ? 0.64 : 0.82;
+      const fa = (isFsmPath ? 0.34 : 0.28) + 0.10 * pulseP;
+      const rr = isFsmPath ? 0.42 : 0.36;
+      const rg = 1.00;
+      const rb = isFsmPath ? 0.78 : 0.92;
+      const ribHalfW = isOnFoot ? 0.20 : 0.30;
+      const chevHalfW = isOnFoot ? 0.28 : 0.40;
+      const chevBack = isOnFoot ? 0.32 : 0.46;
+      const chevStepM = isOnFoot ? 1.15 : 1.45;
+      const zRib = 0.095, zCore = 0.125;
+
+      const pts = [];
+      for (let i = 0; i < Math.min(16, pp.points.length); i++) {
+        const pair = pp.points[i];
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const f = Number(pair[0]), l = Number(pair[1]);
+        if (!Number.isFinite(f) || !Number.isFinite(l)) continue;
+        pts.push([Math.max(-11.8, Math.min(11.8, l)), Math.max(-11.8, Math.min(31.8, f))]);
+      }
+      let arcAcc = 0.0;
+      let nextChevAt = 0.85;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const [ax, ay] = pts[i];
+        const [bx, by] = pts[i + 1];
+        const dx = bx - ax, dy = by - ay;
+        const segLen = Math.hypot(dx, dy);
+        if (segLen < 0.04) continue;
+        const tx = dx / segLen, ty = dy / segLen;
+        const nx = -ty, ny = tx;
+
+        // Continuous glowing translucent floor ribbon quad strip (`transBuf`)
+        transCount = pushQuad(
+          transBuf, transCount, MAX_TRANS_VERTS,
+          ax - nx * ribHalfW, ay - ny * ribHalfW, zRib,
+          ax + nx * ribHalfW, ay + ny * ribHalfW, zRib,
+          bx + nx * ribHalfW, by + ny * ribHalfW, zRib,
+          bx - nx * ribHalfW, by - ny * ribHalfW, zRib,
+          fr, fg, fb, fa
+        );
+        // Twin bright outer rails + crisp luminous centerline (`lineBuf`)
+        pushLine(ax - nx * ribHalfW, ay - ny * ribHalfW, zRib + 0.015, bx - nx * ribHalfW, by - ny * ribHalfW, zRib + 0.015, rr, rg, rb, 0.94);
+        pushLine(ax + nx * ribHalfW, ay + ny * ribHalfW, zRib + 0.015, bx + nx * ribHalfW, by + ny * ribHalfW, zRib + 0.015, rr, rg, rb, 0.94);
+        pushLine(ax, ay, zCore, bx, by, zCore, 0.84, 1.00, 0.95, 0.98);
+
+        // Forward-pointing chevron ticks (`^`) along the ribbon
+        while (nextChevAt <= arcAcc + segLen - 0.15) {
+          const dLoc = Math.max(0.0, nextChevAt - arcAcc);
+          const tipX = ax + tx * dLoc, tipY = ay + ty * dLoc;
+          const baseX = tipX - tx * chevBack, baseY = tipY - ty * chevBack;
+          pushLine(baseX - nx * chevHalfW, baseY - ny * chevHalfW, zCore + 0.015, tipX, tipY, zCore + 0.015, 0.78, 1.00, 0.92, 0.96);
+          pushLine(baseX + nx * chevHalfW, baseY + ny * chevHalfW, zCore + 0.015, tipX, tipY, zCore + 0.015, 0.78, 1.00, 0.92, 0.96);
+          nextChevAt += chevStepM;
+        }
+        arcAcc += segLen;
+      }
+      if (pts.length >= 2) {
+        const [px0, py0] = pts[pts.length - 2];
+        const [px1, py1] = pts[pts.length - 1];
+        const edx = px1 - px0, edy = py1 - py0;
+        const eLen = Math.hypot(edx, edy);
+        if (eLen > 0.04) {
+          const tx = edx / eLen, ty = edy / eLen;
+          const nx = -ty, ny = tx;
+          const hb = chevBack * 1.25, hw = chevHalfW * 1.30;
+          const bx = px1 - tx * hb, by = py1 - ty * hb;
+          pushLine(bx - nx * hw, by - ny * hw, zCore + 0.02, px1, py1, zCore + 0.02, 0.86, 1.00, 0.96, 1.0);
+          pushLine(bx + nx * hw, by + ny * hw, zCore + 0.02, px1, py1, zCore + 0.02, 0.86, 1.00, 0.96, 1.0);
+          pushCircleXY(px1, py1, isOnFoot ? 0.34 : 0.46, zCore + 0.01, 14, rr, rg, rb, 0.90);
+        }
       }
     }
 
@@ -12722,7 +12838,7 @@ body.compact .lg-en{display:none;}
 
     const nowMs = performance.now();
     pulsePhase = (nowMs * 0.00085) % 1.0;
-    if (!paused && latestTarget && latestTarget.active && (nowMs - lastPulseMeshTs) > 85) {
+    if (!paused && ((latestTarget && latestTarget.active) || (latestPlannedPath && latestPlannedPath.points && latestPlannedPath.points.length >= 2)) && (nowMs - lastPulseMeshTs) > 85) {
       meshDirty = true;
       lastPulseMeshTs = nowMs;
     }
@@ -12948,6 +13064,16 @@ body.compact .lg-en{display:none;}
         ? d.lockedTarget
         : ((latestSnap && latestSnap.lockedTarget && typeof latestSnap.lockedTarget === 'object') ? latestSnap.lockedTarget : null);
       latestTarget = (rawLt && rawLt.active) ? rawLt : null;
+      const rawPp = (d.plannedPath !== undefined && d.plannedPath !== null)
+        ? d.plannedPath
+        : ((latestSnap && latestSnap.plannedPath !== undefined && latestSnap.plannedPath !== null) ? latestSnap.plannedPath : null);
+      if (Array.isArray(rawPp) && rawPp.length >= 2) {
+        latestPlannedPath = { active: true, source: 'fsm', points: rawPp };
+      } else if (rawPp && typeof rawPp === 'object' && Array.isArray(rawPp.points) && rawPp.points.length >= 2 && rawPp.active !== false) {
+        latestPlannedPath = rawPp;
+      } else {
+        latestPlannedPath = null;
+      }
       meshDirty = true;
 
       const now = performance.now();

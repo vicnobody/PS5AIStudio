@@ -852,6 +852,34 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return
         }
 
+        if (method == "GET" || method == "POST") && path == "/api/v3/bev/config" {
+            guard let wm = self.model?.worldModelV3 else {
+                self.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false}".utf8))
+                return
+            }
+            var cfg: [String: Any]
+            if method == "POST" {
+                let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+                let rawConfirm: Int? = {
+                    if let v = json["staticConfirmFrames"] as? Int { return v }
+                    if let n = json["staticConfirmFrames"] as? NSNumber { return n.intValue }
+                    return nil
+                }()
+                let rawCluster: Int? = {
+                    if let v = json["minStaticClusterCells"] as? Int { return v }
+                    if let n = json["minStaticClusterCells"] as? NSNumber { return n.intValue }
+                    return nil
+                }()
+                cfg = wm.updateBEVConfig(staticConfirmFrames: rawConfirm, minStaticClusterCells: rawCluster)
+            } else {
+                cfg = wm.bevConfigDictionary()
+            }
+            cfg["ok"] = true
+            let data = (try? JSONSerialization.data(withJSONObject: cfg, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)
+            self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            return
+        }
+
         if method == "GET" && (path == "/api/v3/bev25cm" || path == "/api/v3/bev25cm.png") {
             self.model?.touchWebV3PreviewLease()
             let lowerRaw = rawPath.lowercased()
