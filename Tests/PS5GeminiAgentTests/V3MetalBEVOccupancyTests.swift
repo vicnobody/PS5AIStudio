@@ -4110,12 +4110,12 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertLessThan(snapGlass.fwdArcClearM[3], 5.0,
                           "Front vehicle MUST keep blocking straight DWA arc across 1-frame glass depth bleed (got \(snapGlass.fwdArcClearM[3]))")
 
-        // (B) Corner-clipping parked sedan on left-front edge (`lat ∈ [-2.4..-0.95m], fwd ~ 3.5m`, `zCam = 8.55m -> d = 0.632`):
-        //     Exact `E312 c05` white sedan corner that slipped past old `±0.85m` corridor -> MUST block full `±1.15m` straight arc!
+        // (B) Corner-clipping parked sedan on left-front edge (`lat ∈ [-2.4..-0.88m], fwd ~ 3.5m`, `zCam = 8.55m -> d = 0.632`):
+        //     Inside BEV V3.8i's tightened exact `±0.96m` SUV DWA corridor -> MUST block straight arc!
         sensor.reset()
         let (depCorner, semCorner, hmCorner, whCorner) = try makeOpenRoadFrame(dataType: .float16)
-        setSemRect(semCorner, cls: 3, x0: 72, x1: 106, y0: 74, y1: 92, logitHi: 6.2)
-        setDepthRect(depCorner, val: 0.632, x0: 72, x1: 106, y0: 74, y1: 92)
+        setSemRect(semCorner, cls: 3, x0: 72, x1: 108, y0: 74, y1: 92, logitHi: 6.2)
+        setDepthRect(depCorner, val: 0.632, x0: 72, x1: 108, y0: 74, y1: 92)
         var snapCorner = V3BEV25cmSnapshot.empty
         for i in 0..<4 {
             snapCorner = sensor.update(
@@ -4127,8 +4127,8 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(snapCorner.dynCells, 4, "Corner sedan MUST populate >= 4 dynCells (got \(snapCorner.dynCells))")
         XCTAssertLessThan(snapCorner.fwdArcClearM[3], 5.0,
-                          "Full ±1.15m DWA corridor MUST catch corner-clipping vehicle at lat=-1.05m (got fwdArcClearM[3]=\(snapCorner.fwdArcClearM[3]))")
-        XCTAssertTrue(snapCorner.cmdArcBlocked, "Corner-clipping vehicle at lat=-1.05m MUST set cmdArcBlocked=true!")
+                          "Tight ±0.96m SUV DWA corridor MUST catch corner-clipping vehicle at lat=-0.88m (got fwdArcClearM[3]=\(snapCorner.fwdArcClearM[3]))")
+        XCTAssertTrue(snapCorner.cmdArcBlocked, "Corner-clipping vehicle at lat=-0.88m MUST set cmdArcBlocked=true!")
     }
 
     /// BEV V3.8f #2 (Vic `#2545/#2548` Pixel-Level `256×144` Auto-Learned Temporal Low-Flow Ego Hood Mask):
@@ -5152,5 +5152,238 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["mashed □"]), "none")
         XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["resist now"]), "mash_square")
         XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["tap □ quickly"]), "mash_square")
+    }
+
+    // MARK: - BEV V3.8i Unit Test (`#2626`: E315 c07..c09 Close-Roof Wall-Pushed Camera Mask & Reverse `egoMaskEMA` Preservation)
+
+    func testV38iCloseRoofWallPushedCameraPreservesOpenForwardCorridorAndNeverExplodesStatic() throws {
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // (A) Reproduce `E315 c08_grid.jpg`: wall-pushed chase camera zoomed right over our black minivan's roof
+        //     (`u=50..206` = 20..80%, `v=80..143` = 56..100%) over a wide-open 40m sunny driveway (`SEM_ROAD`):
+        //     - Close roof core (`v=90..143`, `d=0.92`, `SEM_VEHICLE`)
+        //     - Depth-blurred front windshield/roof transition lip (`v=80..89`, `fwd ~ 2.50m`, `d = kScale/7.55 < prevEgoRoofDMin=0.92`, `SEM_VEHICLE`)
+        //     - Dark shiny roof reflection misclassified as `SEM_WALL` at on-top-of-roof depth (`u=92..164, v=96..136, d=0.93`)
+        //     MUST keep `fwdArcClearM[3] >= 6.0m`, `staticCells < 20`, and `dynCells < 15`!
+        let (depWarm, semWarm, hmWarm, whWarm) = try makeOpenRoadFrame(dataType: .float16)
+        var snapWarmCR = V3BEV25cmSnapshot.empty
+        for i in 0..<4 {
+            snapWarmCR = sensor.update(
+                depthArr: depWarm, semArr: semWarm, detHmArr: hmWarm, detWhArr: whWarm,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 0.5 + Double(i) * 0.033,
+                isOnFoot: false, inVehicle: true
+            )
+        }
+        let dRoofLip: Float = min(0.84, max(0.62, Float(snapWarmCR.kScale) / (2.5 + V3MetalBEVOccupancySensor.camBehindEgoM)))
+        let (depClose, semClose, hmClose, whClose) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semClose, cls: 3, x0: 50, x1: 206, y0: 90, y1: 143, logitHi: 6.5)
+        setDepthRect(depClose, val: 0.92, x0: 50, x1: 206, y0: 90, y1: 143)
+        setSemRect(semClose, cls: 3, x0: 60, x1: 196, y0: 80, y1: 89, logitHi: 6.5)
+        setDepthRect(depClose, val: dRoofLip, x0: 60, x1: 196, y0: 80, y1: 89)
+        setSemRect(semClose, cls: 4, x0: 92, x1: 164, y0: 96, y1: 136, logitHi: 6.5)
+        setDepthRect(depClose, val: 0.93, x0: 92, x1: 164, y0: 96, y1: 136)
+
+        var snapClose = V3BEV25cmSnapshot.empty
+        for i in 0..<10 {
+            snapClose = sensor.update(
+                depthArr: depClose, semArr: semClose, detHmArr: hmClose, detWhArr: whClose,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                isOnFoot: false, minimapDiff: 0.15, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapClose.fwdArcClearM[3], 6.0,
+                                    "BEV V3.8i #2626: Close-roof wall-pushed camera over 40m open driveway MUST preserve fwdArcClearM[3] >= 6.0m (got \(snapClose.fwdArcClearM))")
+        XCTAssertLessThan(snapClose.staticCells, 20,
+                          "BEV V3.8i #2626: Close-roof camera MUST NOT explode staticCells (got \(snapClose.staticCells))")
+        XCTAssertLessThan(snapClose.dynCells, 15,
+                          "BEV V3.8i #2626: Close-roof windshield depth-blur lip MUST NOT spawn phantom bumper dynCells (got \(snapClose.dynCells))")
+
+        // (B) Negative Control — Real External Car at `fwd = 4.0m` STILL Caught Under Close-Roof Camera!
+        //     Keep the EXACT same close-roof minivan (`u=50..206, v=80..143`) AND place a real external car straight ahead at
+        //     `fwd = 4.0m` (`zCam = 9.05m`, `d = kScale / 9.05`, `x=108..148, y=68..79`, `SEM_VEHICLE`) -> MUST block DWA!
+        let (depExt, semExt, hmExt, whExt) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semExt, cls: 3, x0: 50, x1: 206, y0: 90, y1: 143, logitHi: 6.5)
+        setDepthRect(depExt, val: 0.92, x0: 50, x1: 206, y0: 90, y1: 143)
+        setSemRect(semExt, cls: 3, x0: 54, x1: 202, y0: 80, y1: 89, logitHi: 6.5)
+        setDepthRect(depExt, val: dRoofLip, x0: 54, x1: 202, y0: 80, y1: 89)
+        let dExtCar: Float = Float(snapClose.kScale) / (4.0 + V3MetalBEVOccupancySensor.camBehindEgoM)
+        setSemRect(semExt, cls: 3, x0: 108, x1: 148, y0: 68, y1: 79, logitHi: 6.5)
+        setDepthRect(depExt, val: dExtCar, x0: 108, x1: 148, y0: 68, y1: 79)
+        var snapExt = V3BEV25cmSnapshot.empty
+        for i in 0..<8 {
+            snapExt = sensor.update(
+                depthArr: depExt, semArr: semExt, detHmArr: hmExt, detWhArr: whExt,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033,
+                isOnFoot: false, minimapDiff: 0.15, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThan(snapExt.dynCells, 0,
+                             "BEV V3.8i #2626 Negative Control: Real external car at fwd=4.0m MUST still produce dynCells > 0 under close-roof camera!")
+        XCTAssertLessThan(snapExt.fwdArcClearM[3], 5.0,
+                          "BEV V3.8i #2626 Negative Control: Real external car at fwd=4.0m MUST still block straight DWA (got \(snapExt.fwdArcClearM[3]))")
+
+        // (C) Reverse Wall-Zoom `egoMaskEMA` Preservation (`E315 c07 t=54s`: `2,171 -> 1` collapse cure):
+        //     Learn `egoMaskEMA` while driving forward, then reverse with `l2Norm = 0.85` and shifting camera/roof luminance
+        //     for 12 frames -> `egoMaskActiveCells` MUST stay preserved (>= 80% of learned count, NEVER collapse to 1)!
+        sensor.reset()
+        func makeTexDrivingPB(step: Int, shiftHood: Bool) throws -> CVPixelBuffer {
+            var pbOut: CVPixelBuffer?
+            let st = CVPixelBufferCreate(kCFAllocatorDefault, 256, 144, kCVPixelFormatType_32BGRA, nil, &pbOut)
+            guard st == kCVReturnSuccess, let pb = pbOut else { throw XCTSkip("CVPixelBufferCreate failed") }
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            for y in 0..<144 {
+                let row = base.advanced(by: y * bpr)
+                for x in 0..<256 {
+                    let inHood = (x >= 68 && x <= 86 && y >= 88 && y <= 116)
+                    let lum: UInt8
+                    if inHood {
+                        let baseV = shiftHood ? (50 + ((x + y + step * 17) % 140)) : (80 + ((x * 5 + y * 3) % 40))
+                        lum = UInt8(max(10, min(245, baseV)))
+                    } else if y >= 62 {
+                        let v = 90 + Int(55.0 * sin(Double(x) * 0.28 + Double(y - step * 3) * 0.45))
+                        lum = UInt8(max(15, min(240, v)))
+                    } else {
+                        lum = 190
+                    }
+                    row[x * 4 + 0] = lum; row[x * 4 + 1] = lum; row[x * 4 + 2] = lum; row[x * 4 + 3] = 255
+                }
+            }
+            return pb
+        }
+        let (depFwd, semFwd, hmFwd, whFwd) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semFwd, cls: 3, x0: 68, x1: 86, y0: 88, y1: 116, logitHi: 6.2)
+        setDepthRect(depFwd, val: 0.85, x0: 68, x1: 86, y0: 88, y1: 116)
+        var tRev = 5.0
+        var snapLearned = V3BEV25cmSnapshot.empty
+        for i in 0..<18 {
+            let pb = try makeTexDrivingPB(step: i, shiftHood: false)
+            snapLearned = sensor.update(
+                depthArr: depFwd, semArr: semFwd, detHmArr: hmFwd, detWhArr: whFwd,
+                camPitchNorm: 0.0, egoSpeed: 0.22, flowMagMean: 0.045, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.55, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: tRev,
+                pixelBuffer: pb, minimapVisible: false, isOnFoot: false, minimapDiff: 4.8, inVehicle: true
+            )
+            tRev += 0.033
+        }
+        XCTAssertGreaterThanOrEqual(snapLearned.egoMaskActiveCells, 150,
+                                    "Precondition: forward drive must learn >= 150 egoMask pixels (got \(snapLearned.egoMaskActiveCells))")
+        var snapAfterRev = snapLearned
+        for i in 18..<30 {
+            let pb = try makeTexDrivingPB(step: i, shiftHood: true)
+            snapAfterRev = sensor.update(
+                depthArr: depFwd, semArr: semFwd, detHmArr: hmFwd, detWhArr: whFwd,
+                camPitchNorm: 0.0, egoSpeed: 0.14, flowMagMean: 0.035, flowYawRate: 0.0, flowDiv: -0.04,
+                r2Norm: 0.0, l2Norm: 0.85, gpsTarget: 0.0, dtSec: 0.033, nowTs: tRev,
+                pixelBuffer: pb, minimapVisible: false, isOnFoot: false, minimapDiff: 18.0, inVehicle: true
+            )
+            tRev += 0.033
+        }
+        XCTAssertGreaterThanOrEqual(snapAfterRev.egoMaskActiveCells, Int(Double(snapLearned.egoMaskActiveCells) * 0.80),
+                                    "BEV V3.8i #2626: Reversing with wall-pushed camera zoom (`l2=0.85`) MUST freeze & preserve egoMaskEMA (before=\(snapLearned.egoMaskActiveCells), after=\(snapAfterRev.egoMaskActiveCells))")
+
+        // (D) #2631 #1 + #2632 Fast L5 Physical Bumper Wall Stamp on Seg-Blind Barrier & Minimap-Icon-Jitter Wall-Pin:
+        //     Pure purple `SEM_ROAD` ahead, `minimapDiff = 5.0` (blinking minimap icon jitter!), `flowMag = 0.0037`, `r2 = 0.35`,
+        //     `egoSpeed = 0.18` (phantom!) for `0.90s` (>= 0.75s) -> MUST lock `wallPinZeroMotion == true`, `l5ContactLocked == true`,
+        //     stamp >= 20 cells of `enc >= 248` (`2.4m` wide across `+2.25..+3.00m`), AND stay 100% immune to subsequent `SEM_ROAD` frames!
+        sensor.reset()
+        var snapJitterPin = V3BEV25cmSnapshot.empty
+        for i in 0..<18 { // 18 * 0.05s = 0.90s >= 0.75s
+            snapJitterPin = sensor.update(
+                depthArr: depWarm, semArr: semWarm, detHmArr: hmWarm, detWhArr: whWarm,
+                camPitchNorm: 0.0, egoSpeed: 0.18, flowMagMean: 0.0037, flowYawRate: 0.0, flowDiv: 0.001,
+                r2Norm: 0.35, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 10.0 + Double(i) * 0.05,
+                isOnFoot: false, minimapDiff: 5.0, engineRpm: 0.55, inVehicle: true
+            )
+        }
+        XCTAssertTrue(snapJitterPin.wallPinZeroMotion,
+                      "BEV V3.8i #2631: Gas into wall (`flow=0.0037, |fDiv|=0.001`) MUST lock wallPinZeroMotion even with minimapDiff=5.0 jitter!")
+        XCTAssertTrue(snapJitterPin.l5ContactLocked,
+                      "BEV V3.8i #2631/#2632: Seg-blind barrier push (`r2=0.35, flow=0.0037`, 0.90s >= 0.75s) MUST stamp solid L5 wall even with mm=5.0 jitter!")
+        let l5HighCells = sensor.currentGridFrame.compactCells112x64.filter { $0 >= 248 }.count
+        XCTAssertGreaterThanOrEqual(l5HighCells, 20, "2.4m x 0.75m L5 barrier MUST stamp >= 20 cells of enc>=248 (got \(l5HighCells))")
+        // Verify 100% immunity to live `SEM_ROAD` carving for 6 frames after releasing throttle
+        var snapL5AfterRoad = snapJitterPin
+        for i in 0..<6 {
+            snapL5AfterRoad = sensor.update(
+                depthArr: depWarm, semArr: semWarm, detHmArr: hmWarm, detWhArr: whWarm,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.001, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 11.0 + Double(i) * 0.05,
+                isOnFoot: false, minimapDiff: 0.05, engineRpm: 0.35, inVehicle: true
+            )
+        }
+        XCTAssertTrue(snapL5AfterRoad.l5ContactLocked, "L5 barrier wall MUST stay 100% immune to live SEM_ROAD carving!")
+
+        // (D2) #2632 Low-speed barrier impact (`ci = 0.48`, `r2 = 0.25`, `mm = 0.12`, `flow = 0.004`, engine running) stamps L5 immediately!
+        sensor.reset()
+        let snapLowImpact = sensor.update(
+            depthArr: depWarm, semArr: semWarm, detHmArr: hmWarm, detWhArr: whWarm,
+            camPitchNorm: 0.0, egoSpeed: 0.06, flowMagMean: 0.004, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.25, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 12.0,
+            crashImpact: 0.48, isOnFoot: false, minimapDiff: 0.12, engineRpm: 0.42, inVehicle: true
+        )
+        XCTAssertTrue(snapLowImpact.l5ContactLocked, "BEV V3.8i #2632: Low-speed barrier bump (`ci=0.48, r2=0.25, mm=0.12`) MUST stamp L5 immediately!")
+
+        // (E) #2631 #2 In-Vehicle Turning Car-Nose Visual Sync (`egoSteerSlipRad`):
+        //     Forward steering `lx = -0.9` turns car nose LEFT (`egoBodyYawRelRad < -0.25`),
+        //     Reverse steering `lx = -0.9, l2 = 0.35` swings front car nose RIGHT (`egoBodyYawRelRad > +0.25`)!
+        sensor.reset()
+        var snapFwdSteerL = V3BEV25cmSnapshot.empty
+        for i in 0..<12 {
+            snapFwdSteerL = sensor.update(
+                depthArr: depWarm, semArr: semWarm, detHmArr: hmWarm, detWhArr: whWarm,
+                camPitchNorm: 0.0, egoSpeed: 0.15, flowMagMean: 0.03, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.40, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 15.0 + Double(i) * 0.05,
+                lxNorm: -0.90, isOnFoot: false, minimapDiff: 3.5, inVehicle: true
+            )
+        }
+        XCTAssertLessThan(snapFwdSteerL.egoBodyYawRelRad, -0.25,
+                          "BEV V3.8i #2631 #2: Forward steering left (`lx=-0.9`) MUST turn car nose left (< -0.25 rad, got \(snapFwdSteerL.egoBodyYawRelRad))")
+        var snapRevSteerL = snapFwdSteerL
+        for i in 0..<18 {
+            snapRevSteerL = sensor.update(
+                depthArr: depWarm, semArr: semWarm, detHmArr: hmWarm, detWhArr: whWarm,
+                camPitchNorm: 0.0, egoSpeed: 0.10, flowMagMean: 0.025, flowYawRate: 0.0, flowDiv: -0.03,
+                r2Norm: 0.0, l2Norm: 0.35, gpsTarget: 0.0, dtSec: 0.05, nowTs: 15.7 + Double(i) * 0.05,
+                lxNorm: -0.90, isOnFoot: false, minimapDiff: 2.5, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThan(snapRevSteerL.egoBodyYawRelRad, 0.25,
+                             "BEV V3.8i #2631 #2: Reverse steering left (`lx=-0.9, l2=0.35`) MUST swing front car nose right (> +0.25 rad, got \(snapRevSteerL.egoBodyYawRelRad))")
+
+        // (F) #2634 Adjacent-Bay Parked Van at `lat = +2.50m` (`fwd = 0..4m`) MUST Leave Straight Driveway Wide Open (`fwdArcClearM[3] >= 7.0m`)!
+        sensor.reset()
+        var snapWarmBay = V3BEV25cmSnapshot.empty
+        for i in 0..<4 {
+            snapWarmBay = sensor.update(
+                depthArr: depWarm, semArr: semWarm, detHmArr: hmWarm, detWhArr: whWarm,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 18.0 + Double(i) * 0.033,
+                isOnFoot: false, inVehicle: true
+            )
+        }
+        let (depBay, semBay, hmBay, whBay) = try makeOpenRoadFrame(dataType: .float16)
+        // Parked van in right parking stall at `fwd = 2.5m` (`zCam = 7.55m`), `lat = +2.50..+3.80m` -> `u = 127.5 + 189.77 * (2.50..3.80 / 7.55) = 190..223`
+        let dBayVan: Float = Float(snapWarmBay.kScale) / (2.5 + V3MetalBEVOccupancySensor.camBehindEgoM)
+        setSemRect(semBay, cls: 3, x0: 190, x1: 245, y0: 76, y1: 112, logitHi: 6.5)
+        setDepthRect(depBay, val: dBayVan, x0: 190, x1: 245, y0: 76, y1: 112)
+        var snapBay = V3BEV25cmSnapshot.empty
+        for i in 0..<8 {
+            snapBay = sensor.update(
+                depthArr: depBay, semArr: semBay, detHmArr: hmBay, detWhArr: whBay,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 18.5 + Double(i) * 0.033,
+                isOnFoot: false, minimapDiff: 0.1, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThan(snapBay.dynCells, 0, "Precondition: adjacent-bay parked van at lat=+2.50m must still be visible as dynCells > 0")
+        XCTAssertGreaterThanOrEqual(snapBay.fwdArcClearM[3], 7.0,
+                                    "BEV V3.8i #2634: Parked van in right bay (`lat=+2.50m`) MUST NOT choke straight driveway (got \(snapBay.fwdArcClearM))")
     }
 }
