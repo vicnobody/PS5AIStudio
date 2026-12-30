@@ -359,6 +359,7 @@
         const cCx = Math.abs(Number(car.cx) || 0);
         const cDist = Number.isFinite(Number(car.dist)) ? Number(car.dist) : 1.0;
         const cH = Number(car.h !== undefined ? car.h : car.heightFrac) || 0;
+        const cW = Number(car.w) || 0;
         const hasCTopY = car.topY !== undefined && car.topY !== null && Number.isFinite(Number(car.topY));
         const cTopY = hasCTopY ? Number(car.topY) : 1.0;
         const hasCAr = car.aspectRatio !== undefined && car.aspectRatio !== null && Number.isFinite(Number(car.aspectRatio));
@@ -369,7 +370,9 @@
           cArea >= 0.08 &&
           cCx <= 0.85 && (
             (cH >= 0.38 && cTopY <= 0.18 && cCx <= 0.80) ||
-            (cDist <= 0.42 && cH >= 0.50 && cTopY <= 0.24 && (!hasCAr || cAr <= 2.1))
+            (cDist <= 0.42 && cH >= 0.50 && cTopY <= 0.24 && (!hasCAr || cAr <= 2.1)) ||
+            (cDist <= 0.45 && cArea >= 0.16 && cH >= 0.54 && cW >= 0.49) ||
+            (cDist <= 0.45 && cArea >= 0.09 && cH >= 0.68 && cTopY <= 0.24 && (!hasCAr || cAr <= 1.2))
           )
         );
         if (
@@ -1056,15 +1059,61 @@
       return Boolean(txt.indexOf("撬開") >= 0 || txt.indexOf("打開") >= 0 || (!isMenuClose && txt.indexOf("關閉") >= 0));
     }
 
+    function hasCommercialTruckLiveryOcrLock(obsO) {
+      if (!obsO || obsO.s1 !== "on_foot") return false;
+      const rawO = obsO.v3LiveOCRSample || obsO.ocrText || obsO.hudText;
+      if (!rawO) return false;
+      const txt = Array.isArray(rawO) ? rawO.join(" ") : String(rawO);
+      if (!txt) return false;
+      if (
+        txt.indexOf("設定目的地") >= 0 ||
+        txt.indexOf("給點顏色噴漆店") >= 0 ||
+        txt.indexOf("儲存遊戲") >= 0 ||
+        txt.indexOf("出售價值") >= 0 ||
+        txt.indexOf("地圖") >= 0
+      ) {
+        return false;
+      }
+      const trO = (obsO.traffic && typeof obsO.traffic === "object") ? obsO.traffic : null;
+      let hasCloseRegularSedanO = false;
+      let hasOversizedCarO = false;
+      if (trO && Array.isArray(trO.cars)) {
+        for (let ci = 0; ci < trO.cars.length; ci++) {
+          const co = trO.cars[ci];
+          if (!co) continue;
+          const aO = Number(co.area) || 0;
+          const dO = Number.isFinite(Number(co.dist)) ? Number(co.dist) : 1.0;
+          if (co.isSedanCandidate === true && co.isOversizedCommercial !== true && aO >= 0.035 && dO <= 0.45) {
+            hasCloseRegularSedanO = true;
+          }
+          if (co.isOversizedCommercial === true && co.isSedanCandidate !== true && aO >= 0.04 && dO <= 0.55) {
+            hasOversizedCarO = true;
+          }
+        }
+      }
+      if (hasCloseRegularSedanO) return false;
+      if (/\b(REMOVALS|PHANTOM|PACKER|HAULER|MULE|BENSON|POUNDER|GOPOSTAL|POST\s*OP|POSTOP)\b/i.test(txt)) {
+        return true;
+      }
+      const hasTrafficArrO = Boolean(trO && Array.isArray(trO.cars));
+      if ((hasOversizedCarO || !hasTrafficArrO) && (/\b(LOGISTICS|FREIGHT|HAULAGE|HAULING|TRUCKING)\b/i.test(txt) || /\b\d{3}[-\s]\d{3}[-\s]\d{4}\b/.test(txt))) {
+        return true;
+      }
+      return false;
+    }
+
     function inspectCloseOversizedTrailerTrap(obsOv) {
       if (!obsOv) return { trapped: false, awaySign: 1.0 };
       const trOv = (obsOv.traffic && typeof obsOv.traffic === "object") ? obsOv.traffic : null;
-      if (!trOv || !Array.isArray(trOv.cars) || trOv.cars.length === 0) return { trapped: false, awaySign: 1.0 };
-      const pkOv = trOv.parkedCarTarget;
+      const pkOv = trOv ? trOv.parkedCarTarget : null;
       if (pkOv && pkOv.present === true && pkOv.isOversizedCommercial !== true && (Number(pkOv.area) || 0) >= 0.025) {
         return { trapped: false, awaySign: 1.0 };
       }
       const qteIsZero = Number(obsOv.qteCls) === 0;
+      const liveryTruckOcrNow = hasCommercialTruckLiveryOcrLock(obsOv);
+      if (!trOv || !Array.isArray(trOv.cars) || trOv.cars.length === 0) {
+        return liveryTruckOcrNow ? { trapped: true, awaySign: 1.0 } : { trapped: false, awaySign: 1.0 };
+      }
       let dominantTrailer = null;
       let dominantArea = 0;
       for (let i = 0; i < trOv.cars.length; i++) {
@@ -1077,26 +1126,37 @@
         }
         const hasOvH = car.h !== undefined || car.heightFrac !== undefined;
         const ovH = hasOvH ? (Number(car.h !== undefined ? car.h : car.heightFrac) || 0) : 0;
+        const ovW = Number(car.w) || 0;
         const hasOvTopY = car.topY !== undefined && car.topY !== null && Number.isFinite(Number(car.topY));
         const ovTopY = hasOvTopY ? Number(car.topY) : 1.0;
         const hasOvAr = car.aspectRatio !== undefined && car.aspectRatio !== null && Number.isFinite(Number(car.aspectRatio));
         const ovAr = hasOvAr ? Number(car.aspectRatio) : 1.0;
         // Distinguish true towering 40-ft shipping container trailers (`h>=0.50, topY<=0.24, AR<=2.1`) AND close-up
-        // 18-wheeler semi-truck cabs (`h>=0.58, topY<=0.08, area>=0.16`, E287 c06/c07 — even if qteCls==1 or wide!)
+        // 18-wheeler semi-truck cabs (`h>=0.58, topY<=0.08, area>=0.16`, E287; or `h>=0.52, w>=0.38, area>=0.11`,
+        // or `h>=0.62, w>=0.30, area>=0.09, AR<=1.6`, E325 c04 PHANTOM — even if qteCls==1!)
         // from close wide street sedans mis-tagged isOversizedCommercial (`h=0.39..0.47, topY=0.28..0.29, AR=2.6..4.6`, E184 c06)!
-        const isToweringSemiCab = Boolean(hasOvH && hasOvTopY && ovH >= 0.58 && ovTopY <= 0.08 && cArea >= 0.16 && cDist <= 0.45);
+        const isToweringSemiCab = Boolean(
+          hasOvH && cDist <= 0.45 && (
+            (hasOvTopY && ovH >= 0.58 && ovTopY <= 0.08 && cArea >= 0.16) ||
+            (ovH >= 0.54 && ovW >= 0.49 && cArea >= 0.16) ||
+            (hasOvTopY && ovH >= 0.68 && ovTopY <= 0.24 && cArea >= 0.09 && (!hasOvAr || ovAr <= 1.2))
+          )
+        );
         const isTallTrailerGeom = (hasOvH && hasOvTopY)
           ? Boolean(isToweringSemiCab || (qteIsZero && ovH >= 0.50 && ovTopY <= 0.24 && (!hasOvAr || ovAr <= 2.1)))
           : qteIsZero;
-        if (car.isOversizedCommercial === true && car.isSedanCandidate !== true && cArea >= 0.08 && cDist <= 0.45 && isTallTrailerGeom && cArea > dominantArea) {
+        if (car.isOversizedCommercial === true && car.isSedanCandidate !== true && cArea >= 0.08 && cDist <= 0.45 && (isTallTrailerGeom || liveryTruckOcrNow) && cArea > dominantArea) {
           dominantArea = cArea;
           dominantTrailer = car;
         }
       }
-      if (!dominantTrailer) return { trapped: false, awaySign: 1.0 };
+      if (!dominantTrailer) {
+        return liveryTruckOcrNow ? { trapped: true, awaySign: 1.0 } : { trapped: false, awaySign: 1.0 };
+      }
       const tCx = Number(dominantTrailer.cx) || 0.0;
       return { trapped: true, awaySign: tCx >= 0 ? -1.0 : 1.0 };
     }
+    let stuckDoorLockpickPinSec = 0.0;
     let inVehConfirmSec = 0.0;
     let waterCliffBackoutLatched = false;
     let approachHoodAnchor = null;
@@ -4021,6 +4081,101 @@
         }
         continue;
       }
+      // FSM v230x (#2745 P0 #2a — E325 c04 `29.7s` frozen on semi-truck cab step with active `(R)` door-lockpick ring `qteCls=1`!):
+      // When `s1==="on_foot" && qteCls===1 && mm < 0.35 && (wallPinZeroMotion || flow < 0.004)` persists `>= 2.0s`
+      // without real movement, immediately blacklist the vehicle for 15s, tap K6-clean `circle` (0.15s, dismiss_phone)
+      // to cancel any stuck lockpick UI, and pull back `ly=+1.00` (`pos:door_lockpick_dismount`, 0.85s) to dismount cleanly in <=2.5s!
+      if (obs.s1 === "on_foot") {
+        const bevLpPin = (obs.bev && typeof obs.bev === "object")
+          ? obs.bev
+          : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
+        const hasMmLpPin = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const mmLpPin = hasMmLpPin ? Number(obs.minimapDiff) : 99.0;
+        const hasFlowLpPin = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const flowLpPin = hasFlowLpPin ? Number(obs.flowMagMean) : 99.0;
+        const wallPinLpNow = Boolean(bevLpPin && bevLpPin.wallPinZeroMotion === true);
+        const stuckDoorLpNow = Boolean(
+          Number(obs.qteCls) === 1 &&
+          hasMmLpPin && mmLpPin < 0.35 &&
+          (wallPinLpNow || (hasFlowLpPin && flowLpPin < 0.004)) &&
+          (!hasFlowLpPin || flowLpPin < 0.005)
+        );
+        if ((hasMmLpPin && mmLpPin >= 1.2) || (hasFlowLpPin && flowLpPin >= 0.012) || Number(obs.qteCls) !== 1) {
+          stuckDoorLockpickPinSec = 0.0;
+        } else if (stuckDoorLpNow) {
+          stuckDoorLockpickPinSec += dtProbe;
+          if ((stuckDoorLockpickPinSec + 1e-6) >= 2.0) {
+            stuckDoorLockpickPinSec = 0.0;
+            // Blacklist current vehicle position for 15s so we don't climb right back onto the exact same semi-truck!
+            const curTgtLp = (
+              globalThis.__FSM_BEV_TARGET__ &&
+              typeof globalThis.__FSM_BEV_TARGET__ === "object" &&
+              globalThis.__FSM_BEV_TARGET__.active === true &&
+              globalThis.__FSM_BEV_TARGET__.kind === "car"
+            ) ? globalThis.__FSM_BEV_TARGET__ : null;
+            const blFwdLp = (curTgtLp && Number.isFinite(Number(curTgtLp.fwdM))) ? Number(curTgtLp.fwdM) : 2.0;
+            const blLatLp = (curTgtLp && Number.isFinite(Number(curTgtLp.latM))) ? Number(curTgtLp.latM) : 0.0;
+            if (!Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__)) globalThis.__FSM_BLACKLISTED_CARS__ = [];
+            const blArrLp = globalThis.__FSM_BLACKLISTED_CARS__;
+            let updBlLp = false;
+            for (let bi = 0; bi < blArrLp.length; bi++) {
+              if (blArrLp[bi] && Math.hypot(blArrLp[bi].fwdM - blFwdLp, blArrLp[bi].latM - blLatLp) <= 3.5) {
+                blArrLp[bi].fwdM = blFwdLp;
+                blArrLp[bi].latM = blLatLp;
+                blArrLp[bi].ttlSec = 15.0;
+                updBlLp = true;
+                break;
+              }
+            }
+            if (!updBlLp) {
+              blArrLp.push({ fwdM: blFwdLp, latM: blLatLp, ttlSec: 15.0 });
+              if (blArrLp.length > 8) blArrLp.shift();
+            }
+            if (Array.isArray(globalThis.__FSM_REMEMBERED_CARS__)) {
+              const remLp = globalThis.__FSM_REMEMBERED_CARS__;
+              for (let ri = remLp.length - 1; ri >= 0; ri--) {
+                if (remLp[ri] && Math.hypot(remLp[ri].fwdM - blFwdLp, remLp[ri].latM - blLatLp) <= 4.5) {
+                  remLp.splice(ri, 1);
+                }
+              }
+            }
+            globalThis.__FSM_BEV_TARGET__ = null;
+            track.locked = false;
+            track.dipStreak = 0;
+            closeContactStreakSec = 0.0;
+            phase = "acquire_target";
+            let cT = 0.0;
+            while (cT < 0.15 && ctx.obs && ctx.obs.s1 === "on_foot" && !ctx.obs.isWanted && !(Number(ctx.obs.wantedLevel) > 0)) {
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:door_lockpick_dismount_cancel" };
+              const cdt = stepDt(ctx.obs);
+              cT += cdt;
+              totalElapsed += cdt;
+            }
+            const disSign = (obs.traffic && Array.isArray(obs.traffic.cars) && obs.traffic.cars[0] && Number(obs.traffic.cars[0].cx) >= 0) ? -1.0 : 1.0;
+            let dT = 0.0;
+            while (dT < 0.85 && ctx.obs && ctx.obs.s1 === "on_foot" && !ctx.obs.isWanted && !(Number(ctx.obs.wantedLevel) > 0)) {
+              yield {
+                lx: round4(disSign * 0.35),
+                ly: 1.0,
+                rx: round4(disSign * 0.40),
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "on_foot",
+                tag: "pos:door_lockpick_dismount",
+              };
+              const ddt = stepDt(ctx.obs);
+              dT += ddt;
+              totalElapsed += ddt;
+            }
+            continue;
+          }
+        }
+      } else {
+        stuckDoorLockpickPinSec = 0.0;
+      }
+
       if (obs.s1 === "on_foot") {
         const trTrap = inspectCloseOversizedTrailerTrap(obs);
         if (trTrap.trapped && trailerSkipLeftSec <= 0.0) {
@@ -4030,7 +4185,7 @@
         if (trailerSkipLeftSec > 0.0) {
           const trNowOv = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
           const foundRealSedanOv = Boolean(
-            Number(obs.qteCls) === 1 ||
+            (!trTrap.trapped && Number(obs.qteCls) === 1) ||
             (trNowOv && Array.isArray(trNowOv.cars) && trNowOv.cars.some((cS) => cS && cS.isSedanCandidate === true && cS.isOversizedCommercial !== true && (Number(cS.area) || 0) >= 0.025))
           );
           if (foundRealSedanOv) {

@@ -11237,6 +11237,255 @@ function runFixture65E324DeadEngineTreeShimmerAndMapLoop() {
   ]);
 }
 
+// ============================================================================
+// Fixture 66 (FSM v230x #2745 — Real E325 c02 Seated Dead-Engine Minivan
+// `s1=on_foot, egoCarCoverage=0.56` Blind `(R)` Ignition Sweep + E325 c04
+// Giant `PHANTOM` Semi-Truck Cab Pre-Triangle Reject & `29.7s` Step-Pin Dismount)
+// ============================================================================
+function runFixture66E325SeatedDeadEngineAndPhantomSemiPin() {
+  const rows = loadFixtureRows("66_e325_c02_seated_dead_engine_and_c04_phantom_semi_lockpick.jsonl.gz");
+  const c02Rows = rows.filter((r) => r._segment === "c02_seated_dead_engine");
+  const c04BboxRows = rows.filter((r) => r._segment === "c04_phantom_semi_bbox");
+  const c04LiveryRows = rows.filter((r) => r._segment === "c04_phantom_semi_livery");
+  const c04PinRows = rows.filter((r) => r._segment === "c04_door_lockpick_step_pin");
+  const stats = {
+    rowsReplayed: rows.length,
+    c02SweepTicks: 0,
+    c02PrematureNotSeated: false,
+    c02IgnSolvedStolenOk: false,
+    c02IgnSolvedProbeRevTicks: 0,
+    c02NonSeatedNegSweepTicks: 0,
+    c04BboxVetoReason: "",
+    c04BboxTriTicks: 0,
+    c04LiveryVetoReason: "",
+    c04LiveryTriTicks: 0,
+    c04LockSkipTicks: 0,
+    c04PinDismountSec: 999.0,
+    c04PinDismountTicks: 0,
+    c04PinCancelCircleTicks: 0,
+    c04PinBlacklistedOk: false,
+    regularSedanNegVetoed: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 66A: Real E325 c02 — after `preferBreakWindow` break-window settle on seated rear-quarter minivan
+  // (`s1="on_foot", egoCarVisible=true, egoCarCoverage=0.56, flw=0.001, mm=0.21`), `steal_car` MUST enter
+  // `lockpick_sweep` (blind `(R)` ignition sweep) instead of aborting in 0.28s into `steal_not_seated`!
+  {
+    const sb = createSandbox();
+    const g = sb.skills.get("steal_car")(sb.ctx, {
+      skipWake: true,
+      preferBreakWindow: true,
+      breakWindowHoldSec: 0.15,
+      breakWindowSettleSec: 0.20,
+      breakWindowIgnitionRingSec: 0.35,
+      breakWindowIgnitionTimeoutSec: 6.0,
+    });
+    for (let i = 0; i < 160; i++) {
+      // Rows 0..5: break window settle; rows 65+: real E325 c02 lockpick_wait_ring frame (ego=true/0.56, flw=0.001, mm=1.20->0.26)!
+      const srcRow = i < 6 ? c02Rows[i] : c02Rows[65 + ((i - 6) % 60)];
+      const obs = Object.assign({}, srcRow, {
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0,
+        motion: Number(srcRow.motionEma || 0),
+        bev: srcRow.bev25cm ? Object.assign({}, srcRow.bev25cm) : null,
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "steal_not_seated" && stats.c02SweepTicks < 15) {
+          stats.c02PrematureNotSeated = true;
+        }
+        break;
+      }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "lockpick_sweep" && (Math.abs(act.rx) > 0.1 || Math.abs(act.ry) > 0.1)) {
+        stats.c02SweepTicks++;
+        if (stats.c02SweepTicks >= 25) break;
+      }
+    }
+
+    // Negative control: empty air (`egoCarVisible: false, egoCarCoverage: 0, vehFrac: 0.05`) after break-window -> 0 blind sweep!
+    const sbNeg = createSandbox();
+    const gNeg = sbNeg.skills.get("steal_car")(sbNeg.ctx, {
+      skipWake: true, preferBreakWindow: true, breakWindowHoldSec: 0.15, breakWindowSettleSec: 0.20,
+      breakWindowIgnitionRingSec: 0.35, breakWindowIgnitionTimeoutSec: 4.0,
+    });
+    for (let i = 0; i < 80; i++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0, motion: 0.4, vehFrac: 0.04,
+        minimapDiff: 0.05, flowMagMean: 0.001,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] },
+      };
+      sbNeg.ctx.obs = obs;
+      const st = gNeg.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbNeg.sandbox, sbNeg.ctx, obs, st.value, stats);
+      if (act.tag === "lockpick_sweep") stats.c02NonSeatedNegSweepTicks++;
+    }
+
+    // Red-Team #2748 P1 #1: On verbatim E325 c02 (`s1="on_foot", egoCarVisible=true, egoCarCoverage=0.56`),
+    // when `qte_lockpick` solves `(R)` ignition (`{ ok: true, reason: "ignition_started" }`), `steal_car` MUST
+    // immediately return `{ ok: true, reason: "car_stolen", hotwired: true }` with 0 `steal_not_seated` and 0 `seated_vehicle_probe_rev`!
+    const sbSol = createSandbox();
+    const origCallSol = sbSol.ctx.call;
+    sbSol.ctx.call = function* (name, cfg) {
+      if (name === "qte_lockpick") {
+        yield { rx: 0.7, ry: 0.7, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
+        return { ok: true, reason: "ignition_started", heldPeakOnce: true, elapsed: 1.2 };
+      }
+      return yield* origCallSol(name, cfg);
+    };
+    const gSol = sbSol.skills.get("steal_car")(sbSol.ctx, {
+      skipWake: true, preferBreakWindow: true, breakWindowHoldSec: 0.15, breakWindowSettleSec: 0.20,
+      breakWindowIgnitionRingSec: 0.35, breakWindowIgnitionTimeoutSec: 6.0,
+    });
+    let solRes = null;
+    for (let i = 0; i < 120; i++) {
+      const srcRow = i < 6 ? c02Rows[i] : c02Rows[65 + ((i - 6) % 60)];
+      const obs = Object.assign({}, srcRow, {
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0,
+        motion: Number(srcRow.motionEma || 0),
+        bev: srcRow.bev25cm ? Object.assign({}, srcRow.bev25cm) : null,
+      });
+      sbSol.ctx.obs = obs;
+      const st = gSol.next();
+      if (st.done) { solRes = st.value; break; }
+      const act = checkActionInvariants(sbSol.sandbox, sbSol.ctx, obs, st.value, stats);
+      if (act.tag === "pos:seated_vehicle_probe_rev") stats.c02IgnSolvedProbeRevTicks++;
+    }
+    stats.c02IgnSolvedStolenOk = Boolean(
+      solRes && solRes.ok === true && solRes.reason === "car_stolen" && solRes.hotwired === true
+    );
+  }
+
+  // Part 66B: Real E325 c04 — giant white `PHANTOM` semi cab (`h=0.569, w=0.383`, AND `HARDY REMOVALS / 786-555-0115 / PHANTOM`
+  // livery OCR) rejected PRE-`triangle` (`0` triangle presses!) in `steal_car` AND skipped in `lock_and_approach_target`!
+  {
+    // (1) Tall cab bbox (`row 136` in c04: w=0.516, h=0.556, area=0.2207, ov=true — disjoint from close Macan SUV!)
+    const sbB = createSandbox();
+    const bboxRow = c04BboxRows[102]; // srcRowIdx 136
+    const gB = sbB.skills.get("steal_car")(sbB.ctx, { skipWake: true, holdTriSec: 0.4 });
+    for (let i = 0; i < 15; i++) {
+      const obs = Object.assign({}, bboxRow, { dt: 0.05, s1: "on_foot", motion: Number(bboxRow.motionEma || 0), bev: Object.assign({}, bboxRow.bev25cm) });
+      sbB.ctx.obs = obs;
+      const st = gB.next();
+      if (st.done) { stats.c04BboxVetoReason = String((st.value && st.value.reason) || ""); break; }
+      const act = checkActionInvariants(sbB.sandbox, sbB.ctx, obs, st.value, stats);
+      if (Array.isArray(act.buttons) && act.buttons.includes("triangle")) stats.c04BboxTriTicks++;
+    }
+
+    // (2) Truck livery OCR (`row 327`: `HARDY REMOVALS / 786-559 0115 / PHANTOM`, h=0.722)
+    const sbL = createSandbox();
+    const liveryRow = c04LiveryRows[98]; // srcRowIdx 327
+    const gL = sbL.skills.get("steal_car")(sbL.ctx, { skipWake: true, holdTriSec: 0.4 });
+    for (let i = 0; i < 15; i++) {
+      const obs = Object.assign({}, liveryRow, { dt: 0.05, s1: "on_foot", motion: Number(liveryRow.motionEma || 0), bev: Object.assign({}, liveryRow.bev25cm) });
+      sbL.ctx.obs = obs;
+      const st = gL.next();
+      if (st.done) { stats.c04LiveryVetoReason = String((st.value && st.value.reason) || ""); break; }
+      const act = checkActionInvariants(sbL.sandbox, sbL.ctx, obs, st.value, stats);
+      if (Array.isArray(act.buttons) && act.buttons.includes("triangle")) stats.c04LiveryTriTicks++;
+    }
+
+    // (3) `lock_and_approach_target` skips giant `PHANTOM` semi (`pos:commercial_trailer_skip`) even when `qteCls === 1`!
+    const sbLk = createSandbox();
+    const gLk = sbLk.skills.get("lock_and_approach_target")(sbLk.ctx, { timeoutSec: 5.0 });
+    for (let i = 0; i < 30; i++) {
+      const r = c04LiveryRows[(90 + i) % c04LiveryRows.length];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "on_foot", motion: Number(r.motionEma || 0), bev: Object.assign({}, r.bev25cm) });
+      sbLk.ctx.obs = obs;
+      const st = gLk.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbLk.sandbox, sbLk.ctx, obs, st.value, stats);
+      if (act.tag === "pos:commercial_trailer_skip") stats.c04LockSkipTicks++;
+    }
+  }
+
+  // Part 66C: Real E325 c04 — frozen on cab step with active `(R)` door-lockpick ring (`qteCls=1, mm=0.00..0.31,
+  // wallPinZeroMotion=true`, rows 473..640): MUST dismount via `circle` + `ly=+1.00` in <= 2.5s and blacklist the truck!
+  {
+    const sbP = createSandbox();
+    const gP = sbP.skills.get("lock_and_approach_target")(sbP.ctx, { timeoutSec: 8.0 });
+    let elP = 0.0;
+    for (let i = 0; i < c04PinRows.length; i++) {
+      const r = c04PinRows[i];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "on_foot", motion: Number(r.motionEma || 0), bev: Object.assign({}, r.bev25cm) });
+      sbP.ctx.obs = obs;
+      const st = gP.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbP.sandbox, sbP.ctx, obs, st.value, stats);
+      if (act.tag === "pos:door_lockpick_dismount_cancel" && Array.isArray(act.buttons) && act.buttons.includes("circle")) {
+        stats.c04PinCancelCircleTicks++;
+      }
+      if (act.tag === "pos:door_lockpick_dismount" && Number(act.ly) >= 0.95) {
+        if (stats.c04PinDismountSec > 900) stats.c04PinDismountSec = Number(elP.toFixed(2));
+        stats.c04PinDismountTicks++;
+      }
+      elP += 0.05;
+      if (stats.c04PinDismountTicks >= 12) break;
+    }
+    stats.c04PinBlacklistedOk = Boolean(
+      Array.isArray(sbP.sandbox.__FSM_BLACKLISTED_CARS__) &&
+      sbP.sandbox.__FSM_BLACKLISTED_CARS__.length >= 1 &&
+      sbP.sandbox.__FSM_BLACKLISTED_CARS__[0].ttlSec >= 10.0
+    );
+  }
+
+  // Part 66D: Negative control — close sellable regular sedan/SUV (`h=0.44, w=0.40, isSedanCandidate=true, isOversizedCommercial=false`,
+  // even near a `"FREIGHT"` warehouse sign!) MUST NOT be falsely vetoed!
+  {
+    const sbSed = createSandbox();
+    const gSed = sbSed.skills.get("steal_car")(sbSed.ctx, { skipWake: true, holdTriSec: 0.25, holdSettleSec: 0.10 });
+    for (let i = 0; i < 12; i++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 1, motion: 1.5, vehFrac: 0.25,
+        v3LiveOCRSample: ["FREIGHT DEPOT", "786-555-0199"],
+        traffic: {
+          egoCarVisible: false, egoCarCoverage: 0.1,
+          parkedCarTarget: { present: true, isSedanCandidate: true, isOversizedCommercial: false, area: 0.14, cx: 0.0, dist: 0.20 },
+          cars: [{ area: 0.14, w: 0.40, h: 0.44, aspectRatio: 1.6, topY: 0.42, cx: 0.0, dist: 0.20, isSedanCandidate: true, isOversizedCommercial: false, isParked: true }],
+        },
+      };
+      sbSed.ctx.obs = obs;
+      const st = gSed.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "unsellable_commercial_steal_veto") stats.regularSedanNegVetoed = true;
+        break;
+      }
+      checkActionInvariants(sbSed.sandbox, sbSed.ctx, obs, st.value, stats);
+    }
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture66E325SeatedDeadEngineAndPhantomSemiPin();
+  evaluateGate("66", "E325 c02 seated (R) + c04 PHANTOM semi/pin v230x", m, [
+    ["rowsReplayed >= 600", m.rowsReplayed >= 600, `got ${m.rowsReplayed}`],
+    ["c02SweepTicks >= 20", m.c02SweepTicks >= 20, `got ${m.c02SweepTicks}`],
+    ["c02PrematureNotSeated == false", m.c02PrematureNotSeated === false, `got ${m.c02PrematureNotSeated}`],
+    ["c02IgnSolvedStolenOk == true", m.c02IgnSolvedStolenOk === true, `got ${m.c02IgnSolvedStolenOk}`],
+    ["c02IgnSolvedProbeRevTicks == 0", m.c02IgnSolvedProbeRevTicks === 0, `got ${m.c02IgnSolvedProbeRevTicks}`],
+    ["c02NonSeatedNegSweepTicks == 0", m.c02NonSeatedNegSweepTicks === 0, `got ${m.c02NonSeatedNegSweepTicks}`],
+    ["c04BboxVetoReason == unsellable_commercial_steal_veto", m.c04BboxVetoReason === "unsellable_commercial_steal_veto", `got ${m.c04BboxVetoReason}`],
+    ["c04BboxTriTicks == 0", m.c04BboxTriTicks === 0, `got ${m.c04BboxTriTicks}`],
+    ["c04LiveryVetoReason == unsellable_commercial_steal_veto", m.c04LiveryVetoReason === "unsellable_commercial_steal_veto", `got ${m.c04LiveryVetoReason}`],
+    ["c04LiveryTriTicks == 0", m.c04LiveryTriTicks === 0, `got ${m.c04LiveryTriTicks}`],
+    ["c04LockSkipTicks >= 10", m.c04LockSkipTicks >= 10, `got ${m.c04LockSkipTicks}`],
+    ["c04PinDismountSec <= 2.6", m.c04PinDismountSec <= 2.6, `got ${m.c04PinDismountSec}s`],
+    ["c04PinDismountTicks >= 10", m.c04PinDismountTicks >= 10, `got ${m.c04PinDismountTicks}`],
+    ["c04PinCancelCircleTicks >= 2", m.c04PinCancelCircleTicks >= 2, `got ${m.c04PinCancelCircleTicks}`],
+    ["c04PinBlacklistedOk == true", m.c04PinBlacklistedOk === true, `got ${m.c04PinBlacklistedOk}`],
+    ["regularSedanNegVetoed == false", m.regularSedanNegVetoed === false, `got ${m.regularSedanNegVetoed}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -11372,6 +11621,8 @@ for (const r of results) {
     detail = `e323[${m.rowsReplayed}r] c04[utL5=${m.c04UturnOnL5Ticks},1stRev=${m.c04FirstRevSec}s,rev=${m.c04RevTicks},L2=${m.c04MaxRevL2}] c02[swp=${m.c02SweepTicks}@${m.c02FirstSweepSec}s,prem=${m.c02PrematureWaitExit},spinAb=${m.c02SpinAbortOk}@${m.c02SpinAbortSec}s] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "65") {
     detail = `e324[${m.rowsReplayed}r] c03[${m.c03K3Reason}@${m.c03K3Sec}s,drv@${m.c03DriveK3Sec}s,engT@${m.c03LiveEngTrueK3Sec}s(rev=${m.c03LiveEngTrueRevTicks}),nm=${m.c03NeverMovedFlag},rev=${m.c03DriveFakeRevTicks},fade=${m.c03FadeFalseMoved}] mapAcc=${m.mapPersistAccSec}s cap=${m.capBailoutOk}(tri=${m.capBailTriTicks}) mis[map=${m.missionMapCalls},lp=${m.missionLpCalls},bl=${m.missionLpAllowBlind},swp=${m.missionSweepTicks}] il1=${m.car2IronLaw1MapOk}/${m.failedMapNoLockoutOk} neg=${m.everMovedNegFalseK3} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "66") {
+    detail = `e325[${m.rowsReplayed}r] c02[swp=${m.c02SweepTicks},prem=${m.c02PrematureNotSeated},sol=${m.c02IgnSolvedStolenOk}(prRev=${m.c02IgnSolvedProbeRevTicks}),neg=${m.c02NonSeatedNegSweepTicks}] c04[bb=${m.c04BboxVetoReason}(tri=${m.c04BboxTriTicks}),liv=${m.c04LiveryVetoReason}(tri=${m.c04LiveryTriTicks}),sk=${m.c04LockSkipTicks},dis=${m.c04PinDismountTicks}@${m.c04PinDismountSec}s(c=${m.c04PinCancelCircleTicks},bl=${m.c04PinBlacklistedOk}),sedNeg=${m.regularSedanNegVetoed}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

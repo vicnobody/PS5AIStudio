@@ -38496,6 +38496,166 @@ test("FSM v230w (#2734 E324 c03..c07 3.2-Min Dead-Engine Tree-Shimmer & 5x Redun
   }
 });
 
+test("FSM v230x (#2745 E325 c02 Seated Dead-Engine Minivan Blind (R) Sweep + c04 Giant PHANTOM Semi Pre-Triangle Reject & Step-Pin Dismount): (1) brokeWindow + seated rear-quarter (egoCarVisible && cov>=0.40, dead stationary) enables blind (R) ignition sweep (0 blind spin when non-seated/moving!), (2) giant PHANTOM semi cab (h>=0.52, w>=0.38 or HARDY REMOVALS / PHANTOM livery) is vetoed pre-triangle in steal_car & skipped in lock_and_approach_target while preserving close regular sedans/SUVs, (3) stuck door-lockpick step pin (qteCls===1, mm<0.35, wallPinZeroMotion >= 2s) dismounts via circle + ly=+1.00 in <=2.5s and blacklists the truck!", () => {
+  // (1) Seated dead-engine post-break-window enables blind (R) ignition sweep (and 0 spin when non-seated!)
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("steal_car", {
+      skipWake: true, preferBreakWindow: true, breakWindowHoldSec: 0.15, breakWindowSettleSec: 0.20,
+      breakWindowIgnitionRingSec: 0.35, breakWindowIgnitionTimeoutSec: 6.0,
+    });
+    let sweepTicks = 0;
+    for (let i = 0; i < 120; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0,
+        motion: 0.3, minimapDiff: 0.15, flowMagMean: 0.001, vehFrac: 0.35,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.56, parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "lockpick_sweep" && (Math.abs(r.action.rx) > 0.1 || Math.abs(r.action.ry) > 0.1)) {
+        sweepTicks++;
+        if (sweepTicks >= 20) break;
+      }
+    }
+    assert.ok(sweepTicks >= 20, `seated rear-quarter post-break-window must sweep (R) ignition ring, got ${sweepTicks}`);
+
+    // Red-Team #2748 P1 #1: When qte_lockpick solves `(R)` ignition on seated rear-quarter (`s1="on_foot", egoVis=true, cov=0.56`),
+    // steal_car MUST immediately return `{ ok: true, reason: "car_stolen", hotwired: true }` with 0 `seated_vehicle_probe_rev`!
+    const hSol = createHost({ matcher: () => 0.0 });
+    hSol.sandbox.registerSkill("qte_lockpick", function* () {
+      yield { rx: 0.7, ry: 0.7, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
+      return { ok: true, reason: "ignition_started", heldPeakOnce: true, elapsed: 1.0 };
+    });
+    hSol.start("steal_car", {
+      skipWake: true, preferBreakWindow: true, breakWindowHoldSec: 0.15, breakWindowSettleSec: 0.20,
+      breakWindowIgnitionRingSec: 0.35, breakWindowIgnitionTimeoutSec: 6.0,
+    });
+    let solRes = null, solProbeRev = 0;
+    for (let i = 0; i < 60; i++) {
+      const r = hSol.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0,
+        motion: 0.3, minimapDiff: 0.15, flowMagMean: 0.001, vehFrac: 0.35,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.56, parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) { solRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:seated_vehicle_probe_rev") solProbeRev++;
+    }
+    assert.equal(solRes && solRes.ok, true, `solved (R) ignition on seated s1=on_foot cov=0.56 must return ok:true, got ${JSON.stringify(solRes)}`);
+    assert.equal(solRes && solRes.reason, "car_stolen");
+    assert.equal(solRes && solRes.hotwired, true);
+    assert.equal(solProbeRev, 0, `solved (R) ignition must emit 0 seated_vehicle_probe_rev ticks, got ${solProbeRev}`);
+
+    // Negative control: moving/running car (`flow=0.025, mm=4.0`) -> 0 blind sweep
+    const hMv = createHost({ matcher: () => 0.0 });
+    hMv.start("steal_car", {
+      skipWake: true, preferBreakWindow: true, breakWindowHoldSec: 0.15, breakWindowSettleSec: 0.20,
+      breakWindowIgnitionRingSec: 0.35, breakWindowIgnitionTimeoutSec: 3.0,
+    });
+    let mvSweep = 0;
+    for (let i = 0; i < 80; i++) {
+      const r = hMv.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0,
+        motion: 5.0, minimapDiff: 4.0, flowMagMean: 0.025, vehFrac: 0.35,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.56, parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "lockpick_sweep") mvSweep++;
+    }
+    assert.equal(mvSweep, 0, `moving vehicle must emit 0 blind ignition sweeps, got ${mvSweep}`);
+  }
+
+  // (2) Giant PHANTOM semi-truck cab bbox + HARDY REMOVALS livery vetoed pre-triangle (0 triangle!), while regular sedan allowed
+  {
+    const hSemi = createHost({ matcher: () => 0.0 });
+    hSemi.start("steal_car", { skipWake: true, holdTriSec: 0.30 });
+    let triTicks = 0, semiRes = null;
+    for (let i = 0; i < 10; i++) {
+      const r = hSemi.tick(makeObs({
+        dt: 0.05, s1: "on_foot", qteCls: 1, motion: 0.8,
+        v3LiveOCRSample: ["PARKING"],
+        traffic: {
+          egoCarVisible: false, egoCarCoverage: 0.10, parkedCarTarget: { present: false },
+          cars: [{ area: 0.221, w: 0.516, h: 0.556, aspectRatio: 1.65, topY: 0.44, cx: 0.48, dist: 0.03, isOversizedCommercial: true, isSedanCandidate: false, isParked: true }],
+        },
+      }));
+      if (r.done) { semiRes = r.result; break; }
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) triTicks++;
+    }
+    assert.equal(semiRes && semiRes.reason, "unsellable_commercial_steal_veto");
+    assert.equal(triTicks, 0, `giant PHANTOM semi cab bbox must be vetoed BEFORE any triangle press, got ${triTicks}`);
+
+    // Close sellable SUV (`w=0.47, h=0.65, topY=0.33, area=0.11`, like E296 c01 Macan!) + regular sedan near FREIGHT sign MUST NOT be vetoed!
+    const hSuv = createHost({ matcher: () => 0.0 });
+    hSuv.start("steal_car", { skipWake: true, holdTriSec: 0.25, holdSettleSec: 0.10 });
+    let suvVeto = false, suvTri = 0;
+    for (let i = 0; i < 10; i++) {
+      const r = hSuv.tick(makeObs({
+        dt: 0.05, s1: "on_foot", qteCls: 1, motion: 1.2, vehFrac: 0.26,
+        traffic: {
+          egoCarVisible: false, egoCarCoverage: 0.12, parkedCarTarget: { present: false },
+          cars: [{ area: 0.11, w: 0.47, h: 0.65, aspectRatio: 1.28, topY: 0.33, cx: 0.48, dist: 0.03, isOversizedCommercial: true, isSedanCandidate: false, isParked: true }],
+        },
+      }));
+      if (r.done) { if (r.result && r.result.reason === "unsellable_commercial_steal_veto") suvVeto = true; break; }
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) suvTri++;
+    }
+    assert.equal(suvVeto, false, "close sellable Macan SUV (w=0.47, h=0.65, topY=0.33, area=0.11) must NOT be falsely vetoed");
+    assert.ok(suvTri >= 2, `close sellable Macan SUV must proceed to triangle boarding, got ${suvTri}`);
+
+    // Regular sellable SUV/sedan near a "FREIGHT" building sign MUST NOT be falsely vetoed!
+    const hSed = createHost({ matcher: () => 0.0 });
+    hSed.start("steal_car", { skipWake: true, holdTriSec: 0.25, holdSettleSec: 0.10 });
+    let sedVeto = false, sedTri = 0;
+    for (let i = 0; i < 10; i++) {
+      const r = hSed.tick(makeObs({
+        dt: 0.05, s1: "on_foot", qteCls: 1, motion: 1.2, vehFrac: 0.26,
+        v3LiveOCRSample: ["FREIGHT WAREHOUSE", "786-555-0100"],
+        traffic: {
+          egoCarVisible: false, egoCarCoverage: 0.12,
+          parkedCarTarget: { present: true, isSedanCandidate: true, isOversizedCommercial: false, area: 0.12, cx: 0.0, dist: 0.22 },
+          cars: [{ area: 0.12, w: 0.38, h: 0.44, aspectRatio: 1.65, topY: 0.44, cx: 0.0, dist: 0.22, isOversizedCommercial: false, isSedanCandidate: true, isParked: true }],
+        },
+      }));
+      if (r.done) { if (r.result && r.result.reason === "unsellable_commercial_steal_veto") sedVeto = true; break; }
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) sedTri++;
+    }
+    assert.equal(sedVeto, false, "regular sellable sedan/SUV near FREIGHT warehouse sign must NOT be falsely vetoed");
+    assert.ok(sedTri >= 2, `regular sellable sedan must proceed to triangle boarding, got ${sedTri}`);
+  }
+
+  // (3) Stuck abandoned door-lockpick step pin (qteCls===1, mm<0.35, wallPinZeroMotion >= 2.0s) dismounts in <=2.5s & blacklists!
+  {
+    const hPin = createHost({ matcher: () => 0.0 });
+    hPin.start("lock_and_approach_target", { timeoutSec: 8.0 });
+    let cancelCircle = 0, dismountTicks = 0, firstDismountSec = null;
+    for (let i = 0; i < 80; i++) {
+      const r = hPin.tick(makeObs({
+        dt: 0.05, s1: "on_foot", qteCls: 1, qteProb: 0.63, vehFrac: 0.07, roadFrac: 0.03,
+        upperHoodLCR: [0.41, 0.34, 0.22],
+        corridorDepth9: [0.54, 0.48, 0.39, 0.36, 0.28, 0.36, 0.31, 0.26, 0.12],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        minimapDiff: 0.04, flowMagMean: 0.002, motion: 0.25,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", wallPinZeroMotion: true, bestFwdClearM: 1.75, frontStaticMax: 0.957 },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.06, parkedCarTarget: { present: false }, cars: [{ area: 0.05, w: 0.18, h: 0.48, cx: -0.40, dist: 0.09, isOversizedCommercial: true, isSedanCandidate: false }] },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:door_lockpick_dismount_cancel" && r.action.buttons.includes("circle")) cancelCircle++;
+      if (r.action.tag === "pos:door_lockpick_dismount" && r.action.ly >= 0.95) {
+        if (firstDismountSec === null) firstDismountSec = Number((i * 0.05).toFixed(2));
+        dismountTicks++;
+      }
+      if (dismountTicks >= 12) break;
+    }
+    assert.ok(firstDismountSec !== null && firstDismountSec <= 2.6, `stuck door-lockpick pin must dismount in <=2.6s, got ${firstDismountSec}s`);
+    assert.ok(cancelCircle >= 2, `must emit K6-clean circle cancel tap before dismount, got ${cancelCircle}`);
+    assert.ok(dismountTicks >= 12, `must emit sustained ly=+1.00 dismount pullback, got ${dismountTicks}`);
+    assert.ok(Array.isArray(hPin.sandbox.__FSM_BLACKLISTED_CARS__) && hPin.sandbox.__FSM_BLACKLISTED_CARS__.length >= 1, "must blacklist stuck vehicle for 15s");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

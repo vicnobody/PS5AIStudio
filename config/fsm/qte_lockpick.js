@@ -454,6 +454,21 @@
       return Number.isFinite(p) ? p : null;
     }
 
+    // FSM v230x (#2745 P0 #1 — E325 c02 seated top-down minivan `(R)` ignition camera pitches naturally at `-39.85°`!):
+    // Distinguish a locked top-down seated `(R)` ignition camera (`isIgnitionContext && egoCarVisible && cov >= 0.40 &&
+    // motion < 6.0`) from an on-foot free-camera floor nadir slam (`Gate #09 E286 c08`, `!egoCarVisible` / `motion >= 6.0`)!
+    function isSeatedTopdownIgnitionCam(obsS) {
+      if (!isIgnitionContext || !obsS || typeof obsS !== "object") return false;
+      const trS = (obsS.traffic && typeof obsS.traffic === "object") ? obsS.traffic : null;
+      const motS = Number(obsS.motionEma !== undefined && obsS.motionEma !== null ? obsS.motionEma : obsS.motion) || 0;
+      return Boolean(
+        trS &&
+        trS.egoCarVisible === true &&
+        (Number(trS.egoCarCoverage) || 0) >= 0.40 &&
+        motS < 6.0
+      );
+    }
+
     // v151-pit178 (#1216/#1217 E178 c01 90° top-down pitch conservation law) + FSM v224 (#2169 E286 c08 `-62°` nadir slam cure):
     // Shared proportional horizon unwind invoked on EVERY non-seated, non-combat `qte_lockpick` exit
     // (`false_ring_camera_spun`, `false_ring_nadir_pitch_slam`, `lockpick_timeout`, commercial/own-SUV veto, 8-sector timeout)
@@ -710,7 +725,7 @@
           }
           // FSM v224 (#2169 E286 c08): Abort `lockpick_hold_peak` immediately if free camera slams to floor nadir (`<-35°`) on foot!
           const secPitch = readLockpickBevPitch(ctx.obs);
-          if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Number(ctx.obs.qteCls || 0) === 0 && secPitch !== null && secPitch < -35.0) {
+          if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Number(ctx.obs.qteCls || 0) === 0 && !isSeatedTopdownIgnitionCam(ctx.obs) && secPitch !== null && secPitch < -35.0) {
             secNadirSec += hdt;
             if ((secNadirSec + 1e-6) >= (secRy > 0.25 ? 0.25 : 0.45)) {
               const relevelSecNad = yield* unwindLockpickPitchIfNeeded(0.05);
@@ -927,7 +942,7 @@
             // FSM v224 (#2169 E286 c08): Real GTA VI door lockpick locks camera horizontally; if free 3D camera slams
             // `< -35°` nadir while `s1 !== "in_vehicle" && qteCls === 0`, immediately abort `lockpick_hold_peak` & unwind pitch!
             const holdPitch = readLockpickBevPitch(ctx.obs);
-            if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Number(ctx.obs.qteCls || 0) === 0 && holdPitch !== null && holdPitch < -35.0) {
+            if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Number(ctx.obs.qteCls || 0) === 0 && !isSeatedTopdownIgnitionCam(ctx.obs) && holdPitch !== null && holdPitch < -35.0) {
               holdNadirSec += hdt;
               if ((holdNadirSec + 1e-6) >= (holdRy > 0.25 ? 0.25 : 0.45)) {
                 const relevelHoldNad = yield* unwindLockpickPitchIfNeeded(0.05);
@@ -1013,7 +1028,7 @@
         }
         // FSM v224 (#2169 E286 c08): Also abort `lockpick_sweep` when camera slams `< -35°` nadir without entering lockpick UI!
         const swPitch = readLockpickBevPitch(ctx.obs);
-        if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Number(ctx.obs.qteCls || 0) === 0 && swPitch !== null && swPitch < -35.0) {
+        if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Number(ctx.obs.qteCls || 0) === 0 && !isSeatedTopdownIgnitionCam(ctx.obs) && swPitch !== null && swPitch < -35.0) {
           sweepNadirSec += sdt;
           if ((sweepNadirSec + 1e-6) >= 0.45) {
             const relevelSwNad = yield* unwindLockpickPitchIfNeeded(0.05);

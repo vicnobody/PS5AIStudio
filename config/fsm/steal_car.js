@@ -440,6 +440,49 @@
     let boardExtremeBoxSec = 0;
     let boardOwnOrHeavySec = 0;
     let boardTallHintSec = 0;
+    function hasCommercialTruckLiveryOcrSteal(obsO) {
+      if (!obsO || typeof obsO !== "object") return false;
+      const rawO = obsO.v3LiveOCRSample || obsO.ocrText || obsO.hudText;
+      if (!rawO) return false;
+      const txt = Array.isArray(rawO) ? rawO.join(" ") : String(rawO);
+      if (!txt) return false;
+      if (
+        txt.indexOf("設定目的地") >= 0 ||
+        txt.indexOf("給點顏色噴漆店") >= 0 ||
+        txt.indexOf("儲存遊戲") >= 0 ||
+        txt.indexOf("出售價值") >= 0 ||
+        txt.indexOf("地圖") >= 0
+      ) {
+        return false;
+      }
+      const trO = (obsO.traffic && typeof obsO.traffic === "object") ? obsO.traffic : null;
+      let hasCloseRegularSedanO = false;
+      let hasOversizedCarO = false;
+      if (trO && Array.isArray(trO.cars)) {
+        for (let ci = 0; ci < trO.cars.length; ci++) {
+          const co = trO.cars[ci];
+          if (!co) continue;
+          const aO = Number(co.area) || 0;
+          const dO = Number.isFinite(Number(co.dist)) ? Number(co.dist) : 1.0;
+          if (co.isSedanCandidate === true && co.isOversizedCommercial !== true && aO >= 0.035 && dO <= 0.45) {
+            hasCloseRegularSedanO = true;
+          }
+          if (co.isOversizedCommercial === true && co.isSedanCandidate !== true && aO >= 0.04 && dO <= 0.55) {
+            hasOversizedCarO = true;
+          }
+        }
+      }
+      if (hasCloseRegularSedanO) return false;
+      if (/\b(REMOVALS|PHANTOM|PACKER|HAULER|MULE|BENSON|POUNDER|GOPOSTAL|POST\s*OP|POSTOP)\b/i.test(txt)) {
+        return true;
+      }
+      const hasTrafficArrO = Boolean(trO && Array.isArray(trO.cars));
+      if ((hasOversizedCarO || !hasTrafficArrO) && (/\b(LOGISTICS|FREIGHT|HAULAGE|HAULING|TRUCKING)\b/i.test(txt) || /\b\d{3}[-\s]\d{3}[-\s]\d{4}\b/.test(txt))) {
+        return true;
+      }
+      return false;
+    }
+
     function updateBoardCommercialGuard(obsB, dtB) {
       if (globalShadow || !obsB) return null;
       const trB = (obsB.traffic && typeof obsB.traffic === "object") ? obsB.traffic : null;
@@ -504,15 +547,19 @@
             const cb = trB.cars[ciB];
             if (!cb) continue;
             const cH = Number(cb.h !== undefined ? cb.h : cb.heightFrac) || 0;
+            const cW = Number(cb.w) || 0;
             const cTopY = (cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY))) ? Number(cb.topY) : 1.0;
+            const cAr = (cb.aspectRatio !== undefined && cb.aspectRatio !== null && Number.isFinite(Number(cb.aspectRatio))) ? Number(cb.aspectRatio) : 1.0;
             const cDist = Number.isFinite(Number(cb.dist)) ? Number(cb.dist) : 1.0;
+            const cAreaB = Number(cb.area) || 0;
             if (
               cb.isOversizedCommercial === true &&
               cb.isSedanCandidate !== true &&
-              (Number(cb.area) || 0) >= 0.14 &&
-              cH >= 0.55 &&
-              cTopY <= 0.08 &&
-              cDist <= 0.40
+              cDist <= 0.45 && (
+                (cAreaB >= 0.14 && cH >= 0.55 && cTopY <= 0.08) ||
+                (cAreaB >= 0.16 && cH >= 0.54 && cW >= 0.49) ||
+                (cAreaB >= 0.09 && cH >= 0.68 && cTopY <= 0.24 && cAr <= 1.2)
+              )
             ) {
               semiCabPreBoardB = true;
               break;
@@ -522,6 +569,7 @@
       }
       const isHeavyB = Boolean(
         semiCabPreBoardB ||
+        hasCommercialTruckLiveryOcrSteal(obsB) ||
         (clsB && (clsB.heavyWorkPrompt || clsB.trailerDetachPrompt)) ||
         (evB && (evB.egoYellowHeavy === true || evB.egoOversizedCommercial === true || (Number(evB.egoYellowFrac) || 0) >= 0.18))
       );
@@ -671,10 +719,11 @@
       };
     }
 
-    // FSM v230g (#2449): Immediate pre-entry Red SUV veto BEFORE pressing `triangle` even once on foot!
+    // FSM v230g (#2449) + FSM v230x (#2745 P0 #2b — E325 c04 PHANTOM semi pre-triangle reject!):
+    // Immediate pre-entry own-Red-SUV & oversized commercial semi-cab/livery veto BEFORE pressing `triangle` once on foot!
     if (!globalShadow && ctx.obs && ctx.obs.s1 === "on_foot") {
       const preOwnVeto = updateBoardCommercialGuard(ctx.obs, 0.40);
-      if (preOwnVeto && preOwnVeto.ownRedSuvVetoed) {
+      if (preOwnVeto && (preOwnVeto.ownRedSuvVetoed || preOwnVeto.unsellableCommercialVetoed)) {
         return preOwnVeto;
       }
       boardOwnOrHeavySec = 0;
@@ -1493,6 +1542,8 @@
     let breakWindowBypassed = false;
     let canceledLockpickUI = false;
     let breakWindowHotwireRes = null;
+    let breakWindowIgnitionRes = null;
+    let breakWindowIgnitionSeatedProof = false;
     let breakWindowHotwireSkippedEmptyAir = false;
     const noRingReason = Boolean(
       lockpickRes &&
@@ -1884,7 +1935,7 @@
         // heuristic can falsely read `true` from camera-settle speed/siren audio (`f=584: spd=0.507, flw=0.015..0.022`).
         // Whenever `flowMagMean` is reported and `< 0.024` (car not rolling!) OR `®` ring OCR appears on screen,
         // ALWAYS run `qte_lockpick(isIgnitionAttempt: true)` -> `k3_hotwire` fallback BEFORE opening the Pause Map!
-        let breakWindowIgnitionRes = null;
+        breakWindowIgnitionRes = null;
         const alreadySeatedPostBreak = checkSeatedNow(ctx.obs);
         const inCabRingVisibleNow = matchTopdownHotwireSig(ctx) >= 0.58;
         const hasFlowPostBreak = Boolean(
@@ -1929,9 +1980,32 @@
             }
           }
         }
+        const hasMmPostBreak = Boolean(
+          ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff))
+        );
+        const mmPostBreak = hasMmPostBreak ? Number(ctx.obs.minimapDiff) : 99.0;
+        const motPostBreak = Number(
+          ctx.obs && (ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion)
+        ) || 0;
+        // FSM v230x (#2745 P0 #1 — E325 c02 seated dead-engine minivan `s1=on_foot, egoCarCoverage=0.56` cure!):
+        // When broken-into (`brokeWindow===true`) with confirmed seated rear-quarter chase cam (`egoCarVisible===true &&
+        // egoCarCoverage>=0.40`) and dead-stationary vehicle (`flow<0.010, mm<1.5, mot<3.0`), enable `allowBlindIgnitionSweep:true`
+        // guarded by `falseRingMotionThresh:20.0, falseRingAbortSec:0.25` so `qte_lockpick` solves the white `(R)` ignition
+        // ring cleanly instead of aborting in 0.28s into `steal_not_seated` -> `20s mouse_maze_pivot`!
+        // Strictly preserves Gate #56 (`spin=0` on normal non-break-window boarding & moving cars)!
+        const seatedRearQuarterBlindIgn = Boolean(
+          brokeWindow &&
+          hasTrafficPostBreak &&
+          ctx.obs.traffic.egoCarVisible === true &&
+          (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.40 &&
+          (!hasFlowPostBreak || flowPostBreak < 0.010) &&
+          (!hasMmPostBreak || mmPostBreak < 2.2) &&
+          motPostBreak < 4.5 &&
+          (!ctx.obs.engineRunning || ctx.obs.s1 !== "in_vehicle")
+        );
         if (
           !emptyAirPostBreak &&
-          !skipLockpickForBreakWindow &&
+          (!skipLockpickForBreakWindow || seatedRearQuarterBlindIgn) &&
           (!alreadySeatedPostBreak || !ctx.obs.engineRunning || inCabRingVisibleNow || stationaryPostBreak) &&
           toggles.doorLockpickQTE &&
           o.breakWindowIgnitionRingSec > 0
@@ -1940,7 +2014,8 @@
             {
               isIgnitionAttempt: true,
               exitOnInVehicle: false,
-              allowBlindIgnitionSweep: false,
+              allowBlindIgnitionSweep: seatedRearQuarterBlindIgn,
+              falseRingMotionThresh: seatedRearQuarterBlindIgn ? 20.0 : 6.5,
               falseRingAbortSec: 0.25,
               waitRingTimeoutSec: o.breakWindowIgnitionRingSec,
               timeoutSec: o.breakWindowIgnitionTimeoutSec,
@@ -1963,8 +2038,9 @@
           }
           if (breakWindowIgnitionRes && breakWindowIgnitionRes.ok) {
             sawInVehicleDuringBreak = true;
-            if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            if (ctx.obs && (ctx.obs.s1 === "in_vehicle" || (ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.40))) {
               inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
+              breakWindowIgnitionSeatedProof = true;
             }
           } else if (updateSeatedDebounce(ctx.obs, stepDt(ctx.obs))) {
             sawInVehicleDuringBreak = true;
@@ -2019,7 +2095,8 @@
     // (`r2=0.55`, stage="driving", 0 K6 masks) to roll out from under the canopy and latch driving!
     const priorHotwired = Boolean(
       (postLockpickHotwireRes && postLockpickHotwireRes.hotwired) ||
-      (breakWindowHotwireRes && breakWindowHotwireRes.hotwired)
+      (breakWindowHotwireRes && breakWindowHotwireRes.hotwired) ||
+      (breakWindowIgnitionRes && breakWindowIgnitionRes.ok)
     );
     const priorHotwireRes = breakWindowHotwireRes || postLockpickHotwireRes;
 
@@ -2035,13 +2112,14 @@
       return Boolean(
         lockpickConfirmedPeak ||
         priorHotwired ||
+        breakWindowIgnitionSeatedProof ||
         (brokeWindow && !breakWindowHotwireSkippedEmptyAir) ||
         hasRouteGpsNow ||
         hasEgoCarCenteredNow
       );
     }
 
-    let seated = checkSeatedNow(ctx.obs);
+    let seated = checkSeatedNow(ctx.obs) || breakWindowIgnitionSeatedProof;
     let seatedByDriveProbe = false;
     if (!seated) {
       let waitSec = 0;
