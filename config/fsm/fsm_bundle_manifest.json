@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "bundleVersion": "2026.12.30-sprint-v225h-open-arc-escape-wanted-breakout-035s-entry-cbf-complete",
+  "bundleVersion": "2026.12.30-sprint-v230-single-core-bev-topo-cbf-supervisor",
   "description": "100% SF End-to-End Sell Car + Survival SFs (evade_police_sf, swim_to_shore_sf) dependency-ordered hot-load bundle for 0.2s pit-stop deployment via POST /api/v3/fsm/load.",
   "loadEndpoint": "/api/v3/fsm/load",
   "overridesEndpoint": "/api/v3/fsm/overrides",
@@ -10,6 +10,8 @@
   "overridesPath": "config/fsm/fsm_node_overrides.json",
   "scriptPaths": [
     "rule_toggles.js",
+    "bev_topo_planner.js",
+    "bev_safety_cbf.js",
     "qte_lockpick.js",
     "qte_mash_square.js",
     "qte_prompt_guard.js",
@@ -20,6 +22,8 @@
     "skill_survival_sf.js",
     "steal_car.js",
     "unified_lattice_mpc.js",
+    "v230_driving_supervisor.js",
+    "opt_a_legacy_fallback.js",
     "opt_a_toggle_shield.js",
     "steal_and_sell_car.js",
     "active_spatial_explore.js"
@@ -51,6 +55,8 @@
     "dryRun": false,
     "scriptPaths": [
       "rule_toggles.js",
+      "bev_topo_planner.js",
+      "bev_safety_cbf.js",
       "qte_lockpick.js",
       "qte_mash_square.js",
       "qte_prompt_guard.js",
@@ -61,6 +67,8 @@
       "skill_survival_sf.js",
       "steal_car.js",
       "unified_lattice_mpc.js",
+      "v230_driving_supervisor.js",
+      "opt_a_legacy_fallback.js",
       "opt_a_toggle_shield.js",
       "steal_and_sell_car.js",
       "active_spatial_explore.js"

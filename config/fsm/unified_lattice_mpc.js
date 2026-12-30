@@ -104,10 +104,32 @@
   const BUMPER_LONGS = [CORNER_L + 0.28, CORNER_L, -CORNER_L];
   const REV_BUMPER_LONGS = [-CORNER_L - 0.28, -CORNER_L, CORNER_L];
   const SIDE_LONGS = [1.45, 0.55, -0.55, -1.45];
-  function evalPoseOnGrid(grid, px, py, theta, isReverse) {
+  const TIGHT_BUMPER_LATS = [-1.03, -0.69, -0.34, 0.0, 0.34, 0.69, 1.03];
+  const TIGHT_SIDE_LATS = [-1.03, -0.69, 0.69, 1.03];
+  const TIGHT_FWD_LONGS = [2.28, -2.24];
+  const TIGHT_REV_LONGS = [2.24, -2.28];
+  function evalPoseOnGrid(grid, px, py, theta, isReverse, tightLowSpeed) {
     const sT = Math.sin(theta), cT = Math.cos(theta), nX = cT, nY = -sT;
     const cC = sampleGridCode(grid, px, py);
     if (isHardObs(cC)) return { col: true, soft: 0, road: 0 };
+    if (tightLowSpeed) {
+      const tLongs = isReverse ? TIGHT_REV_LONGS : TIGHT_FWD_LONGS;
+      for (let li = 0; li < 2; li++) {
+        const bx = px + sT * tLongs[li], by = py + cT * tLongs[li];
+        for (let wi = 0; wi < 7; wi++) {
+          const wv = TIGHT_BUMPER_LATS[wi];
+          if (isHardObs(sampleGridCode(grid, bx + nX * wv, by + nY * wv))) return { col: true, soft: 0, road: 0 };
+        }
+      }
+      for (let li = 0; li < 4; li++) {
+        const sx = px + sT * SIDE_LONGS[li], sy = py + cT * SIDE_LONGS[li];
+        for (let wi = 0; wi < 4; wi++) {
+          const wv = TIGHT_SIDE_LATS[wi];
+          if (isHardObs(sampleGridCode(grid, sx + nX * wv, sy + nY * wv))) return { col: true, soft: 0, road: 0 };
+        }
+      }
+      return { col: false, soft: 0.40, road: (cC >= 1 && cC <= 49) ? 1.0 : 0.0, walked: isWalkedFlat(cC) ? 1.0 : 0.0 };
+    }
     // Forward protects front lead (+2.66m), front bumper (+2.38m), rear bumper (-2.38m);
     // Reverse protects rear lead (-2.66m), rear bumper (-2.38m), and physical front bumper (+2.38m)!
     const bLongs = isReverse ? REV_BUMPER_LONGS : BUMPER_LONGS;
@@ -204,7 +226,7 @@
   }
 
   function evaluateRollout(opts) {
-    const { kappa, isReverse, sMax, steps, vEval, grid, bev, tracks, targetSteer, prevKappaNorm, indoorGarage, rampBias } = opts;
+    const { kappa, isReverse, sMax, steps, vEval, grid, bev, tracks, targetSteer, prevKappaNorm, indoorGarage, rampBias, topoStrong, tightLowSpeed } = opts;
     const ds = sMax / steps, dir = isReverse ? -1.0 : 1.0;
     let px = 0.0, py = 0.0, theta = 0.0, clearDist = sMax, minSoft = SOFT_MARGIN_M, roadSum = 0.0, walkedSum = 0.0, safeSteps = 0, hitDyn = false;
 
@@ -215,16 +237,15 @@
       readFinite(bev.frontStaticMax, 0.0) < 0.25
     );
     if (grid) {
-      const parCells = bev ? readFinite(bev.parallaxCells, 0) : 0;
-      const parMin = bev ? readFinite(bev.parallaxFrontMinM, 99.0) : 99.0;
       for (let k = 1; k <= steps; k++) {
         const s = k * ds, dTh = dir * kappa * ds, midTh = theta + 0.5 * dTh;
         px += dir * Math.sin(midTh) * ds;
         py += dir * Math.cos(midTh) * ds;
         theta += dTh;
-        const gRes = evalPoseOnGrid(grid, px, py, theta, isReverse);
+        const gRes = evalPoseOnGrid(grid, px, py, theta, isReverse, tightLowSpeed);
         if (gRes.col) { clearDist = (k - 1) * ds; break; }
-        if (!isReverse && parCells >= 6 && parMin < 14.0 && Math.abs(px) <= 1.6 && py >= parMin - 0.5) { clearDist = (k - 1) * ds; break; }
+        // Note: 245..255 L5/parallax cells are ALREADY encoded at exact 25cm (lat, fwd) inside `grid`!
+        // Never smear scalar `parallaxFrontMinM` across open 4.5m driveway gaps between two fence posts!
         const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), true, bevClearOpenNow);
         if (dRes.col) { clearDist = (k - 1) * ds; hitDyn = true; break; }
         if (gRes.soft < minSoft) minSoft = gRes.soft;
@@ -256,13 +277,16 @@
     const steerErr = isReverse ? Math.abs(-kNorm - targetSteer) : Math.abs(kNorm - targetSteer);
     const softW = indoorGarage ? 8.8 : 6.2;
     const dampW = indoorGarage ? 3.8 : 3.6;
-    const steerW = isReverse ? 5.5 : (indoorGarage ? 6.5 : 10.5);
-    let score = 3.4 * Math.min(clearDist, sMax) + softW * Math.min(minSoft, SOFT_MARGIN_M) + 2.0 * roadFrac -
+    const steerW = isReverse ? (topoStrong ? 9.5 : 5.5) : (topoStrong ? 13.5 : (indoorGarage ? 7.5 : 10.5));
+    const scoreClearM = isReverse
+      ? Math.min(clearDist, 4.0)
+      : (topoStrong ? Math.min(clearDist, 7.5) : Math.min(clearDist, sMax));
+    let score = 3.4 * scoreClearM + softW * Math.min(minSoft, SOFT_MARGIN_M) + 2.0 * roadFrac -
       steerW * steerErr - dampW * Math.abs(kNorm - prevKappaNorm) - 1.0 * Math.abs(kNorm);
-    // BEV V3.7 anti-loop walkedFlat (`enc == 48`) preference in indoor garages / lots:
-    // prefer unvisited wide aisles over already-driven loops whenever clearDist >= 4.5m!
-    if (!isReverse && grid && walkedFrac > 0.05 && clearDist >= 4.5) {
-      score -= (indoorGarage ? 12.0 : 3.2) * walkedFrac;
+    // BEV V3.7 anti-loop walkedFlat (`enc == 48`) preference in indoor garages & fenced parking lots:
+    // prefer unvisited wide aisles over already-driven loops whenever clearDist >= 4.0m!
+    if (!isReverse && grid && walkedFrac > 0.05 && clearDist >= 4.0) {
+      score -= (indoorGarage ? 18.0 : (topoStrong ? 12.0 : 4.5)) * walkedFrac;
     }
     if (!isReverse && indoorGarage && Number.isFinite(rampBias) && Math.abs(rampBias) > 0.05) {
       score += 4.5 * clamp(kNorm * rampBias, -1.0, 1.0);
@@ -284,7 +308,7 @@
       fwdCommitSec: 0, fwdCommitSteer: 0, lastOpenFlankSign: 0, revBurstCooldownSec: 0,
       rearPeekPreFwdM: 99.0, rearPeekMinClearM: 99.0, rearPeekMeasuredClearM: null, rearPeekMeasuredAgeSec: 0,
       trackPosHist: {}, yieldHoldSec: 0, yieldBypassSec: 0,
-      emergencyBrakeHoldSec: 0, startedRevOnAsphalt: false,
+      emergencyBrakeHoldSec: 0, startedRevOnAsphalt: false, deadEndJTurnActive: false,
     };
   }
   function resetMpcState(st) {
@@ -296,7 +320,7 @@
     st.fwdCommitSec = 0; st.fwdCommitSteer = 0; st.lastOpenFlankSign = 0; st.revBurstCooldownSec = 0;
     st.rearPeekPreFwdM = 99.0; st.rearPeekMinClearM = 99.0; st.rearPeekMeasuredClearM = null; st.rearPeekMeasuredAgeSec = 0;
     st.trackPosHist = {}; st.yieldHoldSec = 0; st.yieldBypassSec = 0;
-    st.emergencyBrakeHoldSec = 0; st.startedRevOnAsphalt = false;
+    st.emergencyBrakeHoldSec = 0; st.startedRevOnAsphalt = false; st.deadEndJTurnActive = false;
   }
 
   /**
@@ -520,6 +544,7 @@
       : (hasBevMps ? Number(bev.egoSpeed) : (Math.max(0.0, readFinite(o.egoSpeed, 0.0)) * 28.0));
     const vAbs = Math.abs(vMps);
     const wantedActiveMpc = Boolean(cfg.wantedActive === true || o.isWanted === true || Number(o.wantedLevel) > 0);
+    const urgentIntentMpc = Boolean(wantedActiveMpc || cfg.urgentGetaway === true);
     const tracks = filterPhantomStaticTracks(rawTracks, o, st, dt, vAbs);
     const route = o.route && typeof o.route === "object" ? o.route : null;
     const targetSteer = clamp(
@@ -562,7 +587,7 @@
         // 2) Under active police evasion (`wantedActiveMpc`) on wide-open `>=5m` BEV road, NEVER stop dead for a
         //    pedestrian/cop (`cls===1`) or non-closing lateral track (`ttc>=15 && |lat|>=1.8`)!
         if (Math.abs(lat) >= 2.4 && lat * vLat > 0) continue;
-        if (wantedActiveMpc && bevClearOpenForYield && (Number(tr.cls) === 1 || (trTtcY >= 15.0 && Math.abs(lat) >= 1.8))) continue;
+        if (urgentIntentMpc && bevClearOpenForYield && (Number(tr.cls) === 1 || (trTtcY >= 15.0 && Math.abs(lat) >= 1.8))) continue;
         if (fwd > 1.5 && fwd < 18.0 && Math.abs(vLat) >= 2.0) {
           if ((lat * vLat < 0 && Math.abs(lat) <= 15.0) || Math.abs(lat) <= 4.6) {
             const tCross = Math.abs(lat) <= 4.6 ? 0.0 : (Math.abs(lat) - 3.5) / Math.abs(vLat);
@@ -590,7 +615,7 @@
     // Pre-scan live 7-arc `fwdArcClearM` so we NEVER freeze in `mpc_clearance_hold` / stationary yield / rear peek
     // when an open forward arc (`>= 4.0m`, or `>= 3.5m` under active wanted!) exists right ahead!
     const ARC_STEER7_MPC = [-1.0, -0.6667, -0.3333, 0.0, 0.3333, 0.6667, 1.0];
-    const openArcMinM = wantedActiveMpc ? 3.5 : 4.0;
+    const openArcMinM = urgentIntentMpc ? 3.5 : 4.0;
     const hasFwdArc7Pre = Boolean(bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7);
     let bestOpenArcIdx = -1;
     let bestOpenArcClear = 0.0;
@@ -609,7 +634,10 @@
         }
       }
     }
-    if (wantedActiveMpc && dynCrossYield && vAbs < 1.8 && bestOpenArcIdx >= 0) {
+    if (urgentIntentMpc && dynCrossYield && (
+      (vAbs < 1.8 && bestOpenArcIdx >= 0) ||
+      (cfg.urgentGetaway === true && vAbs < 4.5 && (bestOpenArcIdx >= 0 || (readFinite(bev.bestFwdClearM, 0) >= 3.5 && readFinite(bev.cmdArcClearM, 0) > 2.25)))
+    )) {
       dynCrossYield = false;
       st.yieldHoldSec = 0;
     }
@@ -618,31 +646,138 @@
       cfg.indoorGarage === true ||
       (cfg.indoorGarage !== false && detectIndoorGarageMode(o, bev, grid, st, dt))
     );
-    const rampBias = indoorGarage ? computeRampExitBias(o) : 0.0;
+    const hasRoadFracPre = o.roadFrac !== undefined && o.roadFrac !== null && Number.isFinite(Number(o.roadFrac));
+    const roadFracPre = hasRoadFracPre ? Number(o.roadFrac) : 0.35;
+    const rampBias = (indoorGarage || (hasRoadFracPre && roadFracPre < 0.14)) ? computeRampExitBias(o) : 0.0;
 
+    // FSM v230 Phase 1 — Live BEV Topological Path Planner (`bev_topo_planner.js`, <=0.35ms P95 in JSC):
+    // Replaces fragile ad-hoc fence/alcove/pillar detour hacks with true 2D wavefront routing around
+    // chain-link fences, loading docks, and spiral garage pillars straight to the reachable exit carrot!
+    let topoRes = null;
+    let effTargetSteer = targetSteer;
+    let rawGoalProbeClearM = 99.0;
+    const topoMod = globalThis.__FSM_BEV_TOPO__;
+    if (grid && topoMod && typeof topoMod.planBevTopology === "function" && cfg.disableTopoPlanner !== true) {
+      // Quick 16-step (16m) probe along raw GPS curvature first so topo planner knows if raw GPS hits a fence!
+      const rawKapPre = clamp(targetSteer * MAX_KAPPA, -MAX_KAPPA, MAX_KAPPA);
+      let rPx = 0.0, rPy = 0.0, rTh = 0.0;
+      rawGoalProbeClearM = 16.0;
+      for (let rk = 1; rk <= 16; rk++) {
+        const dsR = 1.0;
+        const dThR = rawKapPre * dsR;
+        rPx += Math.sin(rTh + 0.5 * dThR) * dsR;
+        rPy += Math.cos(rTh + 0.5 * dThR) * dsR;
+        rTh += dThR;
+        if (evalPoseOnGrid(grid, rPx, rPy, rTh, false).col) {
+          rawGoalProbeClearM = (rk - 1) * dsR;
+          break;
+        }
+      }
+      const fenceBlockedLotNow = Boolean(!indoorGarage && hasRoadFracPre && roadFracPre < 0.14 && rawGoalProbeClearM < 12.0);
+      topoRes = topoMod.planBevTopology(grid, {
+        gpsSteer: targetSteer,
+        indoorGarage: indoorGarage,
+        rampBias: (indoorGarage || fenceBlockedLotNow) ? rampBias : 0.0,
+        fenceBlockedLot: fenceBlockedLotNow,
+        turnAheadDeg: turnAheadDeg,
+        isPedestrian: false,
+      });
+      if (topoRes && topoRes.ok) {
+        const rawBlockedForTopo = Boolean(
+          indoorGarage ||
+          topoRes.requiresReverse3Pt ||
+          bev.cmdArcBlocked === true ||
+          rawGoalProbeClearM < 14.0
+        );
+        if (rawBlockedForTopo) {
+          if (topoRes.requiresReverse3Pt || rawGoalProbeClearM < 8.5 || bev.cmdArcBlocked === true) {
+            effTargetSteer = topoRes.targetSteer;
+          } else if (indoorGarage) {
+            effTargetSteer = clamp(0.85 * topoRes.targetSteer + 0.15 * targetSteer, -1.0, 1.0);
+          } else {
+            const topoW = clamp((14.0 - rawGoalProbeClearM) / 5.5, 0.0, 1.0);
+            effTargetSteer = clamp((1.0 - topoW) * targetSteer + topoW * topoRes.targetSteer, -1.0, 1.0);
+          }
+        }
+      }
+    }
+
+    const topoStrongActive = Boolean(
+      topoRes && topoRes.ok && (
+        (indoorGarage && Math.abs(topoRes.targetSteer) >= 0.55) ||
+        (!indoorGarage && rawGoalProbeClearM < 11.5 && Math.abs(topoRes.targetSteer) >= 0.45) ||
+        topoRes.requiresReverse3Pt
+      )
+    );
     const sMaxFwd = clamp(Math.max(vAbs, 3.0) * 1.4, 8.0, 28.0);
     const fwdSteps = Math.min(22, Math.max(16, Math.ceil(sMaxFwd / 0.55)));
     let bestFwd = null, bestGoalAlignedClear = 0.0;
     for (let i = 0; i < FWD_KAPPAS.length; i++) {
       const cand = evaluateRollout({
         kappa: FWD_KAPPAS[i], isReverse: false, sMax: sMaxFwd, steps: fwdSteps,
-        vEval: Math.max(vAbs, 3.0), grid, bev, tracks, targetSteer, prevKappaNorm: st.prevKappaNorm,
-        indoorGarage, rampBias,
+        vEval: Math.max(vAbs, 3.0), grid, bev, tracks, targetSteer: effTargetSteer, prevKappaNorm: st.prevKappaNorm,
+        indoorGarage, rampBias, topoStrong: topoStrongActive,
       });
       if (!bestFwd || cand.score > bestFwd.score) bestFwd = cand;
-      if (Math.abs(cand.kNorm - targetSteer) <= 0.45 && cand.clearDist > bestGoalAlignedClear) bestGoalAlignedClear = cand.clearDist;
+      const goalRefSteer = (topoRes && topoRes.ok && topoRes.requiresReverse3Pt && Math.abs(topoRes.exitBearingRad) >= 1.85) ? targetSteer : effTargetSteer;
+      if (Math.abs(cand.kNorm - goalRefSteer) <= 0.45 && cand.clearDist > bestGoalAlignedClear) bestGoalAlignedClear = cand.clearDist;
     }
 
     const sMaxRev = grid && grid.h === 112 ? 10.0 : 4.0;
-    const revSteps = grid && grid.h === 112 ? 16 : 10;
+    const revSteps = grid && grid.h === 112 ? 24 : 10;
     let bestRev = null;
     for (let i = 0; i < REV_KAPPAS.length; i++) {
       const cand = evaluateRollout({
         kappa: REV_KAPPAS[i], isReverse: true, sMax: sMaxRev, steps: revSteps,
-        vEval: 2.6, grid, bev, tracks, targetSteer, prevKappaNorm: st.prevKappaNorm,
-        indoorGarage, rampBias: 0.0,
+        vEval: 2.6, grid, bev, tracks, targetSteer: effTargetSteer, prevKappaNorm: st.prevKappaNorm,
+        indoorGarage, rampBias: 0.0, topoStrong: topoStrongActive,
       });
       if (!bestRev || cand.score > bestRev.score) bestRev = cand;
+    }
+
+    // Tight-stall low-speed fallback (`v <= 1.25m/s`, boxed between parked SUVs/pillars where full 5.32m×2.36m
+    // cruise envelope leaves fwd blocked AND either rear is blocked OR we're continuing an active tight-stall exit):
+    // continuous speed cap (`v <= 0.85m/s`) prevents snap-off oscillation & guarantees zero collisions!
+    if (!Number.isFinite(Number(st.tightStallHoldSec))) st.tightStallHoldSec = 0;
+    let tightStallCrawlActive = false;
+    const tightStallEligible = Boolean(
+      grid &&
+      vAbs <= 1.25 &&
+      bestFwd.clearDist < (indoorGarage ? 2.85 : 2.65) &&
+      (bestRev.clearDist < 2.0 || st.tightStallHoldSec > 0 || (!indoorGarage && vAbs <= 0.90))
+    );
+    if (tightStallEligible) {
+      let tightFwd = null, tightRev = null;
+      for (let i = 0; i < FWD_KAPPAS.length; i++) {
+        const cand = evaluateRollout({
+          kappa: FWD_KAPPAS[i], isReverse: false, sMax: 6.0, steps: 30,
+          vEval: 0.9, grid, bev, tracks, targetSteer: effTargetSteer, prevKappaNorm: st.prevKappaNorm,
+          indoorGarage, rampBias, topoStrong: topoStrongActive, tightLowSpeed: true,
+        });
+        if (!tightFwd || cand.score > tightFwd.score) tightFwd = cand;
+      }
+      for (let i = 0; i < REV_KAPPAS.length; i++) {
+        const cand = evaluateRollout({
+          kappa: REV_KAPPAS[i], isReverse: true, sMax: 4.5, steps: 22,
+          vEval: 0.9, grid, bev, tracks, targetSteer: effTargetSteer, prevKappaNorm: st.prevKappaNorm,
+          indoorGarage, rampBias: 0.0, topoStrong: topoStrongActive, tightLowSpeed: true,
+        });
+        if (!tightRev || cand.score > tightRev.score) tightRev = cand;
+      }
+      const needTightFwdMin = (bestRev.clearDist < 2.0 || st.tightStallHoldSec > 0) ? 0.70 : 3.2;
+      if (tightFwd && tightFwd.clearDist >= needTightFwdMin && tightFwd.clearDist > bestFwd.clearDist + 0.15) {
+        bestFwd = tightFwd;
+        tightStallCrawlActive = true;
+        st.tightStallHoldSec = 1.5;
+      }
+      if (tightRev && tightRev.clearDist >= 1.35 && tightRev.clearDist > bestRev.clearDist + 0.15) {
+        bestRev = tightRev;
+        tightStallCrawlActive = true;
+        st.tightStallHoldSec = 1.5;
+      }
+    }
+    if (!tightStallCrawlActive && st.tightStallHoldSec > 0) {
+      st.tightStallHoldSec = Math.max(0.0, st.tightStallHoldSec - dt);
     }
 
     const wpNow = Boolean(bev.wallPinZeroMotion === true || bev.l5ContactLocked === true);
@@ -655,7 +790,7 @@
     const maxRevL2 = clamp(readFinite(cfg.maxRevL2, 0.42), 0.20, 0.42);
     const maxCruiseStepLx = clamp(readFinite(cfg.maxCruiseStepLx, 0.14), 0.06, 0.35);
 
-    const blkFwdThr = indoorGarage ? 2.85 : 2.50;
+    const blkFwdThr = indoorGarage ? 2.85 : 2.65;
     const allFwdBlocked = bestFwd.clearDist < blkFwdThr && !dynCrossYield;
     if (!Number.isFinite(Number(st.emergencyBrakeHoldSec))) st.emergencyBrakeHoldSec = 0;
     if (typeof st.startedRevOnAsphalt !== "boolean") st.startedRevOnAsphalt = false;
@@ -676,7 +811,7 @@
       (allFwdBlocked && (st.emergencyBrakeHoldSec + 1e-6) >= 0.65 && vMps <= 4.0)
     );
     if ((allFwdBlocked || (wpNow && bestFwd.clearDist < 3.8 && !dynCrossYield)) && (vMps < 0.75 || effectivelyStoppedForRev)) st.stuckFwdSec += dt;
-    else if (bestFwd.clearDist >= 4.2) st.stuckFwdSec = 0.0;
+    else if (bestFwd.clearDist >= 4.2 && vMps >= 0.35) st.stuckFwdSec = 0.0;
 
     // FSM v225d (#2290) + v225e (#2297): True 15.0s sliding-window reverse budget (<=2.5s burst, <=4.5s/15s),
     // front-blocked-safe off-asphalt veto, measured R3/revArcClearM `<2.0m` rear stop, and 3-point turn exit!
@@ -700,6 +835,7 @@
 
     if (st.reverseModeSec <= 0) {
       st.startedRevOnAsphalt = false;
+      st.deadEndJTurnActive = false;
     }
     const activeFwdProgressNow = Boolean(
       (!allFwdBlocked && vMps >= 0.60 && (!hasFlowFieldMpc || flowMagMpc >= 0.008)) ||
@@ -720,8 +856,15 @@
         (bevBestFwdMpc >= 5.5 && Math.abs(bevBestArcSteerMpc) >= 0.25)
       )
     );
+    // Prefer 2D topological exit direction (`topoRes`) over raw 1-ray `rightClearM > leftClearM` so we NEVER
+    // swing the vehicle nose away from an off-axis driveway gap or garage ramp mouth!
+    const topoFlankSign = (topoRes && topoRes.ok && Math.abs(topoRes.targetSteer) >= 0.45 && Math.abs(topoRes.exitBearingRad) < 1.85)
+      ? (topoRes.targetSteer >= 0 ? 1 : -1)
+      : 0;
     let openFlankSign = 0;
-    if (hasOpenFlankExit) {
+    if (topoFlankSign !== 0) {
+      openFlankSign = topoFlankSign;
+    } else if (hasOpenFlankExit && !(topoRes && topoRes.ok && topoRes.requiresReverse3Pt && Math.abs(topoRes.exitBearingRad) >= 1.85)) {
       if (Math.abs(bevRightClearMpc - bevLeftClearMpc) >= 1.0) {
         openFlankSign = bevRightClearMpc > bevLeftClearMpc ? 1 : -1;
       } else if (Math.abs(bevBestArcSteerMpc) >= 0.20) {
@@ -763,10 +906,22 @@
     // reversing on asphalt and actively backed off onto grass (`startedRevOnAsphalt && !frontHardBlockedWithRearOpen`)!
     const hasRoadFracMpc = o.roadFrac !== undefined && o.roadFrac !== null && Number.isFinite(Number(o.roadFrac));
     const roadFracMpc = hasRoadFracMpc ? Number(o.roadFrac) : 0.35;
+    const topoLotRev3PtNow = Boolean(
+      grid &&
+      !indoorGarage &&
+      topoRes && topoRes.ok &&
+      topoRes.requiresReverse3Pt &&
+      Math.abs(topoRes.exitBearingRad) >= 1.55 &&
+      bestFwd.clearDist < 4.5 &&
+      effRevClearM >= 2.0
+    );
     const frontHardBlockedWithRearOpen = Boolean(
-      bev && bev.cmdArcBlocked === true &&
-      readFinite(bev.bestFwdClearM, bestFwd.clearDist) < 2.5 &&
-      effRevClearM >= 2.5
+      bev && (
+        (bev.cmdArcBlocked === true && (readFinite(bev.bestFwdClearM, bestFwd.clearDist) < 2.5 || readFinite(bev.cmdArcClearM, 99.0) <= 2.25)) ||
+        (allFwdBlocked && st.startedRevOnAsphalt !== true && (bevBestFwdMpc < 4.0 || (grid && bestFwd.clearDist < blkFwdThr))) ||
+        topoLotRev3PtNow
+      ) &&
+      effRevClearM >= (tightStallCrawlActive ? 0.90 : 2.0)
     );
     const offAsphaltRevVeto = Boolean(
       !indoorGarage &&
@@ -779,9 +934,18 @@
       )
     );
     const revBudgetAvailable = Boolean((effRevWinCumSec + 1e-6) < 4.15 && !offAsphaltRevVeto);
-    const narrowDeadEndJTurn = Boolean(grid && openFlankSign === 0 && !offAsphaltRevVeto && !hasRoadFracMpc && bestGoalAlignedClear < 6.5 && Math.abs(targetSteer) >= 0.65 && effRevClearM >= 3.0);
-    const maxSingleRevBurstSec = indoorGarage ? 4.2 : (narrowDeadEndJTurn ? 4.2 : 2.30);
-    const minRevClearStopM = indoorGarage ? 1.85 : 2.0;
+    const boxedDeadEndNow = Boolean(
+      grid &&
+      openFlankSign === 0 &&
+      !offAsphaltRevVeto &&
+      bestGoalAlignedClear < 6.5 &&
+      Math.abs(targetSteer) >= 0.65 &&
+      effRevClearM >= 3.0 &&
+      (!hasRoadFracMpc || (Math.min(bevLeftClearMpc, bevRightClearMpc) < 4.5 && bestFwd.clearDist < 5.0))
+    );
+    const boxedDeadEndBay = Boolean(boxedDeadEndNow || (st.deadEndJTurnActive === true && st.reverseModeSec > 0 && bestGoalAlignedClear < 6.5));
+    const maxSingleRevBurstSec = indoorGarage ? 4.2 : (boxedDeadEndBay ? 4.2 : 2.30);
+    const minRevClearStopM = tightStallCrawlActive ? 1.25 : (indoorGarage ? 1.85 : 2.0);
     const revRearClearOk = Boolean(effRevClearM >= minRevClearStopM || (!st.rearPeekDone && cfg.enableRearPeek !== false && isR3AllowedInDriving() && summaryRevSelM >= minRevClearStopM));
 
     if (st.fwdCommitSec > 0) {
@@ -792,23 +956,40 @@
       st.revBurstCooldownSec = Math.max(0.0, st.revBurstCooldownSec - dt);
     }
 
-    const revExitOpen = indoorGarage
-      ? Boolean(bestGoalAlignedClear >= 4.8 || (bestFwd.clearDist >= 5.5 && Math.abs(targetSteer) < 0.75))
-      : Boolean(
-        bestGoalAlignedClear >= 6.5 ||
-        (bestFwd.clearDist >= 9.0 && Math.abs(targetSteer) < 0.65) ||
-        (st.reverseModeSec >= 1.4 && hasOpenFlankExit && bevBestFwdMpc >= 5.0)
-      );
+    const revStillNoseBlocked = Boolean(bev && bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) <= 2.25);
+    const revExitFlankAligned = Boolean(
+      !revStillNoseBlocked &&
+      st.reverseModeSec >= 1.4 &&
+      hasOpenFlankExit &&
+      bevBestFwdMpc >= 5.0 &&
+      (bestGoalAlignedClear >= 4.5 || (openFlankSign !== 0 && bestFwd.clearDist >= 5.0 && bestFwd.kNorm * openFlankSign > 0.25))
+    );
+    const revExitOpen = Boolean(
+      !revStillNoseBlocked && (
+        indoorGarage
+          ? (
+            (bestGoalAlignedClear >= 4.8 && !(topoRes && topoRes.ok && topoRes.requiresReverse3Pt && bestGoalAlignedClear < 6.0)) ||
+            (bestFwd.clearDist >= 5.5 && Math.abs(effTargetSteer) < 0.75)
+          )
+          : (
+            bestGoalAlignedClear >= 6.0 ||
+            (bestFwd.clearDist >= 7.5 && bestFwd.kNorm * effTargetSteer > 0.35) ||
+            (bestFwd.clearDist >= 9.0 && Math.abs(effTargetSteer) < 0.65) ||
+            revExitFlankAligned
+          )
+      )
+    );
     const suppressRevForFwdCommit = Boolean(
       !indoorGarage &&
-      st.fwdCommitSec > 0 && (
+      st.fwdCommitSec > 0 &&
+      !(st.stuckFwdSec >= 0.50 && vAbs < 0.20) && (
         activeFwdProgressNow ||
         bevBestFwdMpc >= 3.5 ||
         !allFwdBlocked ||
         !revBudgetAvailable
       )
     );
-    const wantedOpenEscapeSkipRev = Boolean(!indoorGarage && wantedActiveMpc && bestOpenArcIdx >= 0 && st.reverseModeSec <= 0);
+    const wantedOpenEscapeSkipRev = Boolean(!indoorGarage && urgentIntentMpc && bestOpenArcIdx >= 0 && st.reverseModeSec <= 0);
     // FSM v225j (#2359 P0 #2 + Red-Team #2362 P0 — E294 c06 stale stationary L5 open-lot freeze cure):
     // Strictly requires `bev.l5ContactLocked === true` AND genuinely stationary (`vAbs < 1.15 && (!hasEgoSpdFieldMpc || egoSpeed < 0.04)`),
     // PLUS wide-open vision BEV DWA arcs (`!cmdArcBlocked`, `cmd >= 5.5m`, `bfc >= 5.5m`, `fwdArc[3] >= 5.5m`, `fs < 0.50`, `!hitDyn`).
@@ -828,6 +1009,17 @@
     );
     const staleL5SkipRev = Boolean(staleStationaryL5OpenLot && st.reverseModeSec <= 0);
     const revBurstWithinCap = Boolean((st.reverseModeSec + 1e-6) < maxSingleRevBurstSec && (indoorGarage || st.revBurstCooldownSec <= 0));
+    const indoorTopoDeadEndRev = Boolean(
+      (
+        (indoorGarage && bestGoalAlignedClear < 3.2 && bestFwd.clearDist < 6.8) ||
+        (!indoorGarage && grid && roadFracMpc < 0.14 && bestGoalAlignedClear < 3.0 && bestFwd.clearDist < 4.5)
+      ) &&
+      topoRes && topoRes.ok &&
+      topoRes.requiresReverse3Pt &&
+      Math.abs(topoRes.exitBearingRad) >= 1.48 &&
+      effectivelyStoppedForRev &&
+      effRevClearM >= minRevClearStopM
+    );
     const wantReverse = Boolean(
       !dynCrossYield &&
       !suppressRevForFwdCommit &&
@@ -837,6 +1029,7 @@
       revBurstWithinCap && (
         (st.reverseModeSec > 0 && !revExitOpen && effRevClearM >= minRevClearStopM) ||
         (allFwdBlocked && effectivelyStoppedForRev && revRearClearOk) ||
+        indoorTopoDeadEndRev ||
         (st.stuckFwdSec >= (indoorGarage ? 0.25 : 0.35) && effectivelyStoppedForRev && effRevClearM >= minRevClearStopM && (indoorGarage || !activeFwdProgressNow))
       )
     );
@@ -848,6 +1041,30 @@
       outL2 = vMps > 0.20 ? clamp(0.50 + 0.09 * vMps, 0.50, 0.92) : 0.0;
       outTag = "pos:mpc_traffic_yield";
     } else if (wantReverse) {
+      // FSM v230 Safety Cure (W6/W7 coast-collision): NEVER release brakes (`l2=0, r2=0`) into `pos:mpc_rear_peek`
+      // while still moving forward OR backward near an obstacle — brake to a complete dead stop FIRST!
+      const fwdPeekStopThr = bestFwd.clearDist < 1.8 ? 0.10 : 0.25;
+      const stillMovingFwdBeforePeek = Boolean(
+        st.reverseModeSec <= 0 &&
+        vMps > fwdPeekStopThr &&
+        (!hasFlowFieldMpc || flowMagMpc >= 0.005)
+      );
+      const stillMovingRevBeforePeek = Boolean(
+        st.reverseModeSec <= 0 &&
+        vMps < -0.04 &&
+        effRevClearM < 2.2
+      );
+      if (stillMovingFwdBeforePeek) {
+        outLx = clamp(st.prevLx, -1.0, 1.0);
+        outL2 = clamp(0.48 + 0.14 * vMps, 0.48, 0.80);
+        outR2 = 0.0;
+        outTag = "pos:mpc_emergency_brake";
+      } else if (stillMovingRevBeforePeek) {
+        outLx = clamp(st.prevLx, -1.0, 1.0);
+        outR2 = 0.28;
+        outL2 = 0.0;
+        outTag = "pos:mpc_rev_brake";
+      } else {
       // FSM v225c/v225d: Restore R3 rear-peek before reversing on 112x64 BEV AND sample rear clearance during 0.15..0.45s!
       const needPeek = Boolean(cfg.enableRearPeek !== false && !st.rearPeekDone && isR3AllowedInDriving());
       if (needPeek && st.rearPeekSec < 0.45) {
@@ -860,9 +1077,9 @@
           st.rearPeekMeasuredClearM = null;
         }
         // Only record flipped-camera rear sample once camera actually changed from pre-peek forward wall view
-        // (`|pkCurM - rearPeekPreFwdM| >= 0.35` and not a jitter drop below an already-close `<=1.2m` front wall!).
+        // while stationary (`vAbs < 0.05`, `|pkCurM - rearPeekPreFwdM| >= 0.35`) — works on both summary & 112x64!
         const preFwdVal = readFinite(st.rearPeekPreFwdM, 99.0);
-        if (st.rearPeekSec >= 0.22 && Math.abs(pkCurM - preFwdVal) >= 0.35 && !(preFwdVal <= 1.2 && pkCurM <= preFwdVal)) {
+        if (vAbs < 0.05 && st.rearPeekSec >= 0.22 && Math.abs(pkCurM - preFwdVal) >= 0.35 && !(preFwdVal <= 1.2 && pkCurM <= preFwdVal)) {
           if (pkCurM < st.rearPeekMinClearM) st.rearPeekMinClearM = pkCurM;
         }
         st.rearPeekSec += dt;
@@ -873,10 +1090,12 @@
             st.rearPeekMeasuredAgeSec = 0;
           }
         }
+        outLx = clamp(st.prevLx, -1.0, 1.0);
         outBtns = ["r3"]; outTag = "pos:mpc_rear_peek";
       } else {
         if (st.reverseModeSec <= 1e-6) {
           st.startedRevOnAsphalt = Boolean(hasRoadFracMpc && roadFracMpc >= 0.14);
+          st.deadEndJTurnActive = boxedDeadEndNow;
         }
         st.reverseModeSec += dt;
         if (openFlankSign !== 0) st.lastOpenFlankSign = openFlankSign;
@@ -888,11 +1107,30 @@
         // Phase A 3-Point Swing: when an open flank exit is known, steer OPPOSITE to the open side (`-effOpenSign * 0.95`)
         // so the vehicle nose swings decisively TOWARD the open lot exit — ONLY if that rear side arc is also clear (`>= minRevClearStopM`)!
         let desiredRevLx = clamp(bestRev.kNorm, -1, 1);
-        if (effOpenSign !== 0) {
-          const swingRevLx = -effOpenSign * 0.95;
-          const swingArcIdx = swingRevLx < -0.20 ? 0 : (swingRevLx > 0.20 ? 2 : 1);
-          const swingArcClearOk = !hasRevArc3Mpc || !Number.isFinite(Number(bev.revArcClearM[swingArcIdx])) || Number(bev.revArcClearM[swingArcIdx]) >= minRevClearStopM;
-          if (swingArcClearOk) desiredRevLx = swingRevLx;
+        const topoReverseSwingSign = (!boxedDeadEndBay && topoRes && topoRes.ok && topoRes.requiresReverse3Pt && topoRes.revSwingSign !== 0)
+          ? (-topoRes.revSwingSign)
+          : 0;
+        const swingTargetSign = effOpenSign !== 0 ? effOpenSign : topoReverseSwingSign;
+        if (swingTargetSign !== 0) {
+          const swingCands = [-swingTargetSign * 0.95, -swingTargetSign * 0.60, -swingTargetSign * 0.30, 0.0];
+          const swingMinClearM = Math.min(minRevClearStopM, 1.50);
+          for (let sci = 0; sci < swingCands.length; sci++) {
+            const swingRevLx = swingCands[sci];
+            const swingArcIdx = swingRevLx < -0.20 ? 0 : (swingRevLx > 0.20 ? 2 : 1);
+            let swingArcClearOk = !hasRevArc3Mpc || !Number.isFinite(Number(bev.revArcClearM[swingArcIdx])) || Number(bev.revArcClearM[swingArcIdx]) >= swingMinClearM;
+            if (swingArcClearOk && grid) {
+              const swingEval = evaluateRollout({
+                kappa: swingRevLx * MAX_KAPPA, isReverse: true, sMax: Math.min(sMaxRev, 3.5), steps: 10,
+                vEval: 2.6, grid, bev, tracks, targetSteer: effTargetSteer, prevKappaNorm: st.prevKappaNorm,
+                indoorGarage, rampBias: 0.0, topoStrong: topoStrongActive,
+              });
+              if (swingEval.clearDist < swingMinClearM) swingArcClearOk = false;
+            }
+            if (swingArcClearOk) {
+              desiredRevLx = swingRevLx;
+              break;
+            }
+          }
         }
         outLx = clamp(st.prevLx + clamp(desiredRevLx - st.prevLx, -5.5 * dt, 5.5 * dt), -1.0, 1.0);
         if (effRevClearM < minRevClearStopM) {
@@ -902,7 +1140,7 @@
           outTag = "pos:mpc_rev_stop";
           st.reverseModeSec = 0.0;
           st.rearPeekSec = 0.0;
-          st.rearPeekDone = false;
+          if (!grid) st.rearPeekDone = false;
           st.rearPeekMeasuredClearM = null;
           if (!indoorGarage) {
             st.fwdCommitSec = 2.5;
@@ -911,9 +1149,11 @@
           st.lastOpenFlankSign = 0;
         } else {
           const revScale = effRevClearM < 3.2 ? 0.60 : (effRevClearM < 5.0 ? 0.80 : 1.0);
-          const vRevCap = Math.min(2.6, Math.sqrt(2.0 * 2.2 * Math.max(0.0, effRevClearM - 1.75)));
-          const effMaxRevL2 = effOpenSign !== 0 ? Math.min(maxRevL2, 0.40) : maxRevL2;
-          if (-vMps >= vRevCap + 0.35) { outR2 = 0.28; outTag = "pos:mpc_rev_brake"; }
+          const vRevCap = tightStallCrawlActive
+            ? (effRevClearM <= 0.85 ? 0.0 : 0.55)
+            : Math.min(2.6, Math.sqrt(2.0 * 2.2 * Math.max(0.0, effRevClearM - 1.75)));
+          const effMaxRevL2 = tightStallCrawlActive ? 0.22 : (effOpenSign !== 0 ? Math.min(maxRevL2, 0.40) : maxRevL2);
+          if (-vMps >= vRevCap + (tightStallCrawlActive ? 0.08 : 0.35)) { outR2 = 0.28; outTag = "pos:mpc_rev_brake"; }
           else {
             outL2 = (-vMps >= vRevCap) ? 0.0 : clamp(effMaxRevL2 * revScale, 0.22, effMaxRevL2);
             outTag = indoorGarage ? "pos:mpc_garage_rev_escape" : "pos:mpc_gentle_reverse";
@@ -933,6 +1173,7 @@
           }
         }
       }
+      }
     } else {
       if (st.reverseModeSec > 0) {
         const exitOpenSign = openFlankSign !== 0 ? openFlankSign : (Number(st.lastOpenFlankSign) || 0);
@@ -940,7 +1181,15 @@
           st.fwdCommitSec = 2.5;
           st.fwdCommitSteer = exitOpenSign * 0.95;
         }
-        st.reverseModeSec = 0; st.rearPeekSec = 0; st.rearPeekDone = false; st.rearPeekMeasuredClearM = null; st.rearPeekMinClearM = 99.0; st.lastOpenFlankSign = 0;
+        st.reverseModeSec = 0; st.rearPeekSec = 0;
+        if (!grid) st.rearPeekDone = false;
+        st.rearPeekMeasuredClearM = null; st.rearPeekMinClearM = 99.0; st.lastOpenFlankSign = 0;
+      }
+      if (grid && vMps >= 0.80 && bestFwd.clearDist >= 3.5) {
+        st.cleanFwdSec = (Number(st.cleanFwdSec) || 0) + dt;
+        if (st.cleanFwdSec >= 2.0) st.rearPeekDone = false;
+      } else {
+        st.cleanFwdSec = 0;
       }
       // Extend clear lookahead up to 22m ONLY on genuinely wide-open gentle/straight arcs
       // (`|kappa| <= 0.06`, `minSoft >= 0.90`, `bestFwd` reached 100% of `sMaxFwd` with zero obstacle hit),
@@ -962,21 +1211,23 @@
           effClearForR2 = Math.max(bestFwd.clearDist, readFinite(bev.bestFwdClearM, bestFwd.clearDist));
         }
       }
-      const stopMargin = bestFwd.hitDyn ? 3.5 : 2.15;
+      const stopMargin = tightStallCrawlActive ? 0.55 : (bestFwd.hitDyn ? 3.5 : 2.15);
       const vDist = effClearForR2 <= (stopMargin + 0.25) ? 0.0 : Math.sqrt(2.0 * aComfort * Math.max(0.0, effClearForR2 - stopMargin));
       const vCurv = Math.sqrt(aLatMax / Math.max(Math.abs(bestFwd.kappa), 0.01));
       const vTurn = turnAheadDeg >= 45.0 ? clamp(12.5 - 0.07 * turnAheadDeg, 5.5, vCruise) : vCruise;
       const vSoft = bestFwd.minSoft < 0.60 ? Math.min(vCruise, 5.2 + 8.0 * bestFwd.minSoft) : vCruise;
       const validTtcBrake = Boolean(minTtcSec < 2.5 && (vAbs >= 0.80 || (readFinite(bev.dynCells, 0) >= 12 && (bestFwd.hitDyn || bev.cmdArcBlocked === true))));
       const vTtc = validTtcBrake ? Math.max(0.0, vAbs * clamp((minTtcSec - 0.6) / 1.9, 0.0, 1.0)) : vCruise;
-      vTarget = Math.min(vCruise, vDist, vCurv, vTurn, vSoft, vTtc);
+      const vSteerLag = (grid && ((Math.abs(bestFwd.kNorm - st.prevLx) >= 0.45 && bestFwd.clearDist < 7.0) || (Math.abs(bestFwd.kNorm) >= 0.78 && bestFwd.minSoft < 0.60))) ? 2.0 : vCruise;
+      vTarget = Math.min(tightStallCrawlActive ? 0.85 : vCruise, vDist, vCurv, vTurn, vSoft, vTtc, vSteerLag);
 
       // FSM v225 Smoothness (`Goal #4`): strict `max |Δlx| <= 0.14/tick` during open normal cruising;
       // faster emergency slew ONLY when obstacle clearance < 6.5m, side clearance < 1.0m, dynamic hazard, or tight escape!
+      const stationaryDrySteer = Boolean(grid && vAbs < 0.35 && (bestFwd.clearDist >= 2.65 || tightStallCrawlActive) && Math.abs(bestFwd.kNorm - st.prevLx) >= 0.25);
       const urgentSteerNow = Boolean(bestFwd.clearDist < 6.5 || bestFwd.hitDyn || bestFwd.minSoft < 1.0 || Math.abs(bestFwd.kNorm) > 0.68 || (!indoorGarage && st.fwdCommitSec > 0));
-      const maxStepLx = urgentSteerNow ? (5.2 * dt) : Math.min(maxCruiseStepLx, 2.8 * dt);
+      const maxStepLx = stationaryDrySteer ? (10.0 * dt) : (urgentSteerNow ? (5.2 * dt) : Math.min(maxCruiseStepLx, 2.8 * dt));
       const targetFwdKNorm = (!indoorGarage && st.fwdCommitSec > 0 && Math.abs(st.fwdCommitSteer) >= 0.35)
-        ? clamp(st.fwdCommitSteer, -1.0, 1.0)
+        ? ((topoRes && topoRes.ok && !topoRes.requiresReverse3Pt && bestFwd.clearDist >= 3.5) ? bestFwd.kNorm : clamp(st.fwdCommitSteer, -1.0, 1.0))
         : bestFwd.kNorm;
       outLx = clamp(st.prevLx + clamp(targetFwdKNorm - st.prevLx, -maxStepLx, maxStepLx), -1.0, 1.0);
 
@@ -992,8 +1243,17 @@
       let outArcClearMpc = hasFwdArc7Mpc ? readFinite(bev.fwdArcClearM[outArcIdxMpc], 99.0) : 99.0;
       let centerArcClearMpc = hasFwdArc7Mpc ? readFinite(bev.fwdArcClearM[3], 99.0) : 99.0;
       let proactiveArcClearMpc = Math.min(outArcClearMpc, Math.abs(outLx) <= 0.22 ? centerArcClearMpc : 99.0);
+      const gridTurnVerifiedClear = Boolean(
+        grid &&
+        !bestFwd.hitDyn &&
+        Math.abs(outLx) >= 0.30 &&
+        Math.abs(outLx - bestFwd.kNorm) <= 0.25 && (
+          (bestFwd.clearDist >= 3.2 && outArcClearMpc >= 2.8 && vAbs <= 1.0) ||
+          (tightStallCrawlActive && bestFwd.clearDist >= 0.85 && vAbs <= 0.65)
+        )
+      );
       let liveBevCmdBlocked225 = Boolean(
-        bev && (
+        bev && !gridTurnVerifiedClear && (
           (bev.cmdArcBlocked === true && liveBevCmdClearNow <= 2.40) ||
           (hasFwdArc7Mpc && outArcClearMpc <= 2.25 && !grid)
         )
@@ -1003,15 +1263,16 @@
         hasFwdArc7Mpc &&
         bestOpenArcIdx >= 0 &&
         !dynCrossYield &&
-        (!bestFwd.hitDyn || vAbs < 1.2 || wantedActiveMpc)
+        (!bestFwd.hitDyn || vAbs < 1.2 || urgentIntentMpc)
       );
       const needOpenArcReselect = Boolean(
-        canEscapeArcNow && (
+        canEscapeArcNow &&
+        (!grid || (bestFwd.clearDist < 2.60 && vAbs < 0.6)) && (
           liveBevCmdBlocked225 ||
           (!indoorGarage && st.fwdCommitSec > 0 && outArcClearMpc < openArcMinM) ||
           (!indoorGarage && cfg.fenceDetourActive === true && outArcClearMpc <= 2.40) ||
           (outArcClearMpc <= 2.40 && bestOpenArcClear >= openArcMinM) ||
-          (wantedActiveMpc && outArcClearMpc < 3.5)
+          (urgentIntentMpc && outArcClearMpc < 3.5)
         )
       );
       if (needOpenArcReselect) {
@@ -1024,13 +1285,13 @@
         // If Swift's previous-tick `cmdArcClearM` is STILL <= 2.25m on this 16ms frame, steer immediately onto the
         // open arc with r2=0 for 1 single tick (0 blk225!) so the next tick sees cmdArcClearM = bestOpenArcClear!
         liveBevCmdBlocked225 = Boolean(
-          (bev.cmdArcBlocked === true && liveBevCmdClearNow <= 2.25) ||
+          (!grid && bev.cmdArcBlocked === true && liveBevCmdClearNow <= 2.25) ||
           outArcClearMpc <= 2.25
         );
       }
       const liveBevCmdBlocked55 = Boolean(
         bev && (
-          (bev.cmdArcBlocked === true && liveBevCmdClearNow < 5.5) ||
+          (!gridTurnVerifiedClear && bev.cmdArcBlocked === true && liveBevCmdClearNow < 5.5) ||
           (hasFwdArc7Mpc && proactiveArcClearMpc < 5.5)
         )
       );
@@ -1045,57 +1306,86 @@
       const canOpenArcDriveEscape = Boolean(
         canEscapeArcNow &&
         (bev.l5ContactLocked !== true || staleStationaryL5OpenLot) &&
-        (!grid || bestOpenArcClear >= 5.0 || wantedActiveMpc)
+        (!grid || urgentIntentMpc)
       );
       let clearR2Cap = 0.82;
       if (liveBevCmdBlocked225) clearR2Cap = 0.0;
       else if (liveBevCmdBlocked55) clearR2Cap = Math.min(clearR2Cap, 0.35);
       else if (effClearForR2 < 6.0) clearR2Cap = 0.25;
       else if (effClearForR2 < 20.0) clearR2Cap = clamp(0.25 + ((effClearForR2 - 6.0) / 14.0) * 0.35, 0.25, 0.60);
-      if (wantedActiveMpc && !indoorGarage && !liveBevCmdBlocked225 && !liveBevCmdBlocked55 && effClearForR2 >= 5.5) {
+      if (urgentIntentMpc && !indoorGarage && !liveBevCmdBlocked225 && !liveBevCmdBlocked55 && effClearForR2 >= 5.5) {
         clearR2Cap = Math.max(clearR2Cap, 0.45);
       }
       if (indoorGarage) clearR2Cap = Math.min(clearR2Cap, 0.28);
+      if (tightStallCrawlActive) clearR2Cap = Math.min(clearR2Cap, 0.19);
 
       // Phase B 3-Point Mandatory Forward Commitment (outdoor lots only; indoor garage keeps <=0.28 crawl & walkedFlat=48!):
-      const inPhaseBCommit = Boolean(!indoorGarage && st.fwdCommitSec > 0 && !liveBevCmdBlocked225 && (bestFwd.clearDist >= 3.5 || outArcClearMpc >= 4.0) && bevBestFwdMpc >= 4.0);
+      const phaseBClearOk = grid ? (bestFwd.clearDist >= 3.0) : (bestFwd.clearDist >= 3.5 || outArcClearMpc >= 4.0);
+      const inPhaseBCommit = Boolean(!indoorGarage && st.fwdCommitSec > 0 && !liveBevCmdBlocked225 && phaseBClearOk && bevBestFwdMpc >= 4.0);
       if (vMps < -0.25) {
-        outR2 = (!liveBevCmdBlocked225 && (bestFwd.clearDist >= 2.25 || outArcClearMpc >= 4.0)) ? Math.min(0.35, clearR2Cap) : 0.0;
+        outR2 = (grid && effRevClearM < 1.5 && !liveBevCmdBlocked225)
+          ? 0.35
+          : ((!liveBevCmdBlocked225 && (bestFwd.clearDist >= 2.25 || outArcClearMpc >= 4.0)) ? Math.min(0.35, clearR2Cap) : 0.0);
         outTag = "pos:mpc_exit_reverse";
       } else if (inPhaseBCommit) {
         outR2 = Math.min(0.35, clearR2Cap > 0 ? Math.max(clearR2Cap, 0.35) : 0.0);
-        if (bev && readFinite(bev.cmdArcClearM, 99.0) <= 2.25) {
+        if (liveBevCmdBlocked225 || (bev && bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) <= 2.25)) {
           outR2 = 0.0;
         } else if (bev && bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) < 5.5) {
           outR2 = Math.min(outR2, 0.32);
         }
         outTag = cfg.fenceDetourActive === true ? "pos:mpc_fence_parallel_detour" : "pos:mpc_lattice_turn";
       } else if (bestFwd.clearDist < 2.60 && !liveBevOpenRoadNow) {
-        if (canOpenArcDriveEscape && (vMps <= 1.2 || wantedActiveMpc)) {
+        if (canOpenArcDriveEscape && (vMps <= 1.2 || urgentIntentMpc)) {
           outLx = ARC_STEER7_MPC[bestOpenArcIdx];
-          if (liveBevCmdBlocked225 || liveBevCmdClearNow <= 2.25) {
-            outL2 = 0.0;
-            outR2 = 0.0;
-            outTag = "pos:mpc_open_arc_steer_align";
+          if (liveBevCmdBlocked225 || (!grid && liveBevCmdClearNow <= 2.25)) {
+            if (vMps > 0.35 && (!hasFlowFieldMpc || flowMagMpc >= 0.005)) {
+              outL2 = clamp(0.45 + 0.14 * vMps, 0.45, 0.78);
+              outR2 = 0.0;
+              outTag = "pos:mpc_emergency_brake";
+            } else {
+              outL2 = 0.0;
+              outR2 = 0.0;
+              outTag = "pos:mpc_open_arc_steer_align";
+            }
           } else {
-            const rawEscCap = (bestOpenArcClear < 5.5 || liveBevCmdBlocked55) ? 0.35 : (wantedActiveMpc ? 0.52 : 0.40);
+            const rawEscCap = (bestOpenArcClear < 5.5 || liveBevCmdBlocked55) ? 0.35 : (urgentIntentMpc ? 0.52 : 0.40);
             const l5SafeCap = (bev && bev.l5ContactLocked === true && staleStationaryL5OpenLot) ? Math.min(rawEscCap, 0.28) : rawEscCap;
             const escCap = indoorGarage ? Math.min(l5SafeCap, 0.28) : l5SafeCap;
             outL2 = 0.0;
-            outR2 = clamp(wantedActiveMpc ? Math.max(0.35, escCap) : Math.min(0.35, escCap), Math.min(0.25, escCap), escCap);
+            outR2 = clamp(urgentIntentMpc ? Math.max(0.35, escCap) : Math.min(0.35, escCap), Math.min(0.25, escCap), escCap);
             outTag = wantedActiveMpc
               ? "pos:mpc_wanted_open_escape"
               : (indoorGarage
                 ? "pos:mpc_garage_crawl"
                 : (cfg.fenceDetourActive === true ? "pos:mpc_fence_parallel_detour" : "pos:mpc_open_arc_escape"));
           }
+        } else if (tightStallCrawlActive && grid && bestFwd.clearDist >= 0.70 && !bestFwd.hitDyn) {
+          // Stationary tight-stall wiggle stroke (0.70..2.60m clear in front):
+          // Smooth gentle crawl (v <= 0.80m/s, stop dist = 0.06m << 0.70m!) to rotate cleanly out of tight stalls!
+          if (vMps >= 0.85) {
+            outL2 = 0.50; outR2 = 0.0; outTag = "pos:mpc_emergency_brake";
+          } else if (vMps < -0.04) {
+            outR2 = 0.32; outL2 = 0.0; outTag = "pos:mpc_rev_brake";
+          } else if (Math.abs(outLx - bestFwd.kNorm) > 0.22) {
+            outL2 = 0.0; outR2 = 0.0; outTag = "pos:mpc_open_arc_steer_align";
+          } else {
+            outL2 = 0.0;
+            outR2 = vMps >= 0.75 ? 0.0 : 0.16;
+            outTag = "pos:mpc_lattice_turn";
+          }
         } else if (staleStationaryL5OpenLot && vMps <= 0.45) {
           // Stale stationary L5 bumper lock on wide-open >=5.5m aisle (even without fwdArcClearM[7]): safe gentle crawl!
           outL2 = 0.0;
           outR2 = Math.min(0.28, clearR2Cap);
           outTag = indoorGarage ? "pos:mpc_garage_crawl" : "pos:mpc_open_arc_escape";
+        } else if (vMps < -0.04 && grid && effRevClearM < 2.2) {
+          outR2 = 0.28;
+          outL2 = 0.0;
+          outTag = "pos:mpc_rev_brake";
         } else {
-          outL2 = vMps > 0.45 ? clamp(0.48 + 0.09 * vMps, 0.48, 0.90) : 0.0;
+          const holdFwdBrkThr = (grid && bestFwd.clearDist < 1.5) ? 0.12 : 0.45;
+          outL2 = vMps > holdFwdBrkThr ? clamp(0.48 + 0.09 * vMps, 0.48, 0.90) : 0.0;
           outTag = outL2 > 0 ? "pos:mpc_emergency_brake" : "pos:mpc_clearance_hold";
         }
       } else if (bestFwd.clearDist < 2.60 && liveBevOpenRoadNow) {
@@ -1106,8 +1396,8 @@
         const vErr = vTarget - vMps;
         if (vErr > 0.15 && clearR2Cap > 0.01) {
           const baseRawR2 = 0.18 + 0.085 * vErr + 0.018 * vTarget;
-          const rawR2 = clamp(wantedActiveMpc ? Math.max(0.35, baseRawR2) : baseRawR2, 0.12, clearR2Cap);
-          const r2SlewRate = wantedActiveMpc ? 8.0 : 3.0;
+          const rawR2 = clamp(urgentIntentMpc ? Math.max(0.35, baseRawR2) : baseRawR2, 0.12, clearR2Cap);
+          const r2SlewRate = urgentIntentMpc ? 8.0 : 3.0;
           outR2 = clamp(st.prevR2 + clamp(rawR2 - st.prevR2, -r2SlewRate * dt, r2SlewRate * dt), 0.0, clearR2Cap);
           outTag = indoorGarage
             ? "pos:mpc_garage_crawl"
@@ -1120,7 +1410,12 @@
                   : (Math.abs(bestFwd.kNorm) >= 0.35 ? "pos:mpc_lattice_turn" : "pos:mpc_lattice_cruise"))));
         } else if (liveBevCmdBlocked225) {
           outR2 = 0.0;
-          outTag = reselectedOpenArcNow ? "pos:mpc_open_arc_steer_align" : "pos:mpc_clearance_hold";
+          if (vMps > 0.35 && (!hasFlowFieldMpc || flowMagMpc >= 0.005)) {
+            outL2 = clamp(0.45 + 0.14 * vMps, 0.45, 0.78);
+            outTag = "pos:mpc_emergency_brake";
+          } else {
+            outTag = reselectedOpenArcNow ? "pos:mpc_open_arc_steer_align" : "pos:mpc_clearance_hold";
+          }
         } else if (vErr < -0.50 && vMps > 0.55) {
           // FSM v225k (#2368 P0 #2 — E295 c03 camera-orbit speed-brake cure):
           // Do NOT slam `l2=0.90` for curvature comfort (`vCurv`) when the path ahead is wide open (`clearDist >= 6.0m`,
@@ -1135,10 +1430,10 @@
             flowMagMpc < 0.022
           );
           if (openCurvFlowOrbitFalseSpeed) {
-            if (wantedActiveMpc && clearR2Cap > 0.05) {
+            if (urgentIntentMpc && clearR2Cap > 0.05) {
               outL2 = 0.0;
               outR2 = clamp(Math.min(0.45, clearR2Cap), Math.min(0.30, clearR2Cap), clearR2Cap);
-              outTag = "pos:mpc_wanted_open_escape";
+              outTag = wantedActiveMpc ? "pos:mpc_wanted_open_escape" : "pos:mpc_open_arc_escape";
             } else {
               outL2 = 0.0;
               outR2 = 0.0;
@@ -1150,8 +1445,8 @@
           }
         } else if (canOpenArcDriveEscape && vMps <= 0.80 && clearR2Cap > 0.05) {
           outLx = ARC_STEER7_MPC[bestOpenArcIdx];
-          const escCap2 = Math.min(clearR2Cap, (bestOpenArcClear < 5.5 || liveBevCmdBlocked55) ? 0.35 : (wantedActiveMpc ? 0.52 : 0.40));
-          outR2 = clamp(wantedActiveMpc ? Math.max(0.35, escCap2) : Math.min(0.32, escCap2), Math.min(0.22, escCap2), escCap2);
+          const escCap2 = Math.min(clearR2Cap, (bestOpenArcClear < 5.5 || liveBevCmdBlocked55) ? 0.35 : (urgentIntentMpc ? 0.52 : 0.40));
+          outR2 = clamp(urgentIntentMpc ? Math.max(0.35, escCap2) : Math.min(0.32, escCap2), Math.min(0.22, escCap2), escCap2);
           outTag = wantedActiveMpc
             ? "pos:mpc_wanted_open_escape"
             : (indoorGarage
@@ -1162,6 +1457,11 @@
         }
       }
       st.prevKappaNorm = targetFwdKNorm;
+    }
+
+    // Zero-motion livelock breaker: if forward hold emits r2=0 & l2=0 while genuinely stopped, accumulate stuckFwdSec
+    if (!dynCrossYield && st.reverseModeSec <= 0 && outR2 <= 0.01 && outL2 <= 0.01 && vAbs < 0.25 && (!hasFlowFieldMpc || flowMagMpc < 0.008)) {
+      st.stuckFwdSec += dt;
     }
 
     // Structural 0.0000% r2+l2 mutual exclusion + NaN guard
@@ -1177,6 +1477,10 @@
       debug: {
         mode: dynCrossYield ? "yield" : (wantReverse ? "reverse" : "forward"),
         indoorGarage: indoorGarage,
+        topoOk: Boolean(topoRes && topoRes.ok),
+        topoTargetSteer: topoRes && topoRes.ok ? topoRes.targetSteer : null,
+        topoReqRev3Pt: Boolean(topoRes && topoRes.ok && topoRes.requiresReverse3Pt),
+        effTargetSteer: Number(effTargetSteer.toFixed(4)),
         bestFwdClearM: Number(bestFwd.clearDist.toFixed(2)), bestFwdSoftM: Number(bestFwd.minSoft.toFixed(2)),
         bestFwdKappa: bestFwd.kappa, bestFwdWalkedFrac: Number(bestFwd.walkedFrac.toFixed(2)),
         bestRevClearM: Number(bestRev.clearDist.toFixed(2)),

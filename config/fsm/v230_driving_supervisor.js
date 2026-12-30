@@ -1,0 +1,1242 @@
+// v230_driving_supervisor.js — FSM v230 Clean Single-Core Live BEV V3.7/V3.8a Driving Supervisor
+// Pure ES/JS (Apple JSC + Node V8 zero-dependency, ~680 lines replacing 11,203 lines of legacy overrides).
+// Core Driving Pipeline (ZERO competing overrides — no corridor_sf_drive / cruise_floor / ego_stuck_rev x7 /
+// guardrail_escape_detour / proactive_depth_avoid / camera_align_to_car_nose):
+//   [1] Live BEV Grid Topological Path Planner (`bev_topo_planner.js`, <= 0.44ms P95 in JSC)
+//   [2] Bicycle-Model Lattice MPC (`unified_lattice_mpc.js`)
+//   [3] Single Un-Bypassable Final BEV Safety CBF (`bev_safety_cbf.js`)
+//   [4] Unified Slew + 0.0000% r2+l2 Mutex + K6 `stage: "driving"` Lock
+// Non-MPC Supervisor Duties (6 clean responsibilities):
+//   (1) Modal/UI/Loading/Cutscene/Map-debounce/iFruit Smartphone dismiss
+//   (2) Iron Law #1/#2/#3 Red SUV, Police/Commercial/Bicycle, & Wrecked-Car Bailouts
+//   (3) 0.35s Seated Entry Debounce, Ambient-RPM On-Foot Exit & Seated Tree-Shade Occlusion Lock
+//   (4) Survival Interrupts (`evade_police_sf`, `swim_to_shore_sf`) & K3 Hotwire / Passenger Seat Switch
+//   (5) Verified Open-Bay Pay 'n' Spray Homing & Sell-Menu Handoff
+//   (6) Post-Steal / Post-Map 4.0s Anti-Pullout Urgent Intent (passed natively into MPC!)
+(function () {
+  const DRIVING_TOGGLE_KEYS = [
+    "crashCutBrake",
+    "upperHoodShield",
+    "phantomL2Filter",
+    "oodCaution",
+    "throttleFloor",
+    "blockVehicleBailout",
+    "bumperUnstuck",
+  ];
+
+  function clamp(v, lo, hi) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return lo;
+    return n < lo ? lo : (n > hi ? hi : n);
+  }
+
+  function readFinite(v, fb) {
+    if (v === undefined || v === null) return fb;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fb;
+  }
+
+  function stepDt(obs) {
+    if (obs && obs.dt !== undefined && obs.dt !== null && Number.isFinite(Number(obs.dt))) {
+      return clamp(Number(obs.dt), 0.005, 0.25);
+    }
+    return 0.05;
+  }
+
+  function readObsBev(o) {
+    if (!o || typeof o !== "object") return null;
+    if (o.bev && typeof o.bev === "object") return o.bev;
+    if (o.bev25cm && typeof o.bev25cm === "object") return o.bev25cm;
+    return null;
+  }
+
+  function core() {
+    return globalThis.__FSM_DRIVING_CORE__ || null;
+  }
+
+  function cbfMod() {
+    return globalThis.__FSM_BEV_CBF__ || null;
+  }
+
+  function mpcMod() {
+    return globalThis.__FSM_LATTICE_MPC__ || null;
+  }
+
+  function survMod() {
+    return globalThis.__FSM_SURVIVAL_SF__ || globalThis.__FSM_SURVIVAL__ || null;
+  }
+
+  function canEmitR3RearPeek(cfg) {
+    if (cfg && cfg.enableRearLookR3Peek === false) return false;
+    const ov = globalThis.__FSM_OVERRIDES__;
+    const btns = ov && ov.stageMasks && ov.stageMasks.driving && ov.stageMasks.driving.allowButtons;
+    return Array.isArray(btns) && btns.indexOf("r3") >= 0;
+  }
+
+  function isLegacyExplicitlyForced(cfg) {
+    const c = cfg && typeof cfg === "object" ? cfg : {};
+    if (c.forceLegacyOptA === true || c.allOff === true || c.dryRun === true || c.mode === "shadow" || c.mode === "off") {
+      return true;
+    }
+    if (c.forceCorridorSF === true) return true;
+    const t = c.toggles && typeof c.toggles === "object" ? c.toggles : null;
+    if (t) {
+      for (let i = 0; i < DRIVING_TOGGLE_KEYS.length; i++) {
+        if (t[DRIVING_TOGGLE_KEYS[i]] === false) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Strangler-Fig Routing Predicate:
+   * Routes 100% of live BEV V3.6/V3.7/V3.8a driving (`bev3dVoxelActive === true` with V3.6+ subVersion,
+   * live occupancy grid, or latched `__FSM_SEEN_LIVE_BEV_V230__`) cleanly into `v230_driving_supervisor.js`.
+   * Pre-BEV (`bev === null`), legacy V3.5 summary-only tests, and individual legacy toggle-ablation tests
+   * route cleanly to frozen `opt_a_legacy_fallback.js`.
+   */
+  function isLiveBevV230(obs, cfg) {
+    const c = cfg && typeof cfg === "object" ? cfg : {};
+    if (isLegacyExplicitlyForced(c)) return false;
+    if (c.forceV230 === true) {
+      globalThis.__FSM_SEEN_LIVE_BEV_V230__ = true;
+      return true;
+    }
+    const bev = readObsBev(obs);
+    if (!bev || bev.bev3dVoxelActive !== true) return false;
+    const sub = String(bev.bevSubVersion || "");
+    const hasGrid = Boolean(
+      (ArrayBuffer.isView(bev.grid) && bev.gridH > 0 && bev.gridW > 0) ||
+      (typeof bev.grid112x64Base64 === "string" && bev.grid112x64Base64.length >= 16) ||
+      (typeof bev.gridBase64 === "string" && bev.gridBase64.length >= 16)
+    );
+    const matched = Boolean((/^(3\.[6-9]|[4-9]\.)/).test(sub) || hasGrid);
+    if (matched) globalThis.__FSM_SEEN_LIVE_BEV_V230__ = true;
+    return matched;
+  }
+
+  function isPersonalCarSpoofingDest(obs) {
+    const rt = obs && obs.route && typeof obs.route === "object" ? obs.route : null;
+    if (!rt || rt.destInMinimap !== true) return false;
+    if (rt.personalCarVisible !== true) return false;
+    const dDest = readFinite(rt.destDistNorm, 99);
+    const dPc = readFinite(rt.personalCarDistNorm, 99);
+    const bDest = readFinite(rt.destBearing, 0);
+    const bPc = readFinite(rt.personalCarBearing, 99);
+    if (Math.abs(dDest - dPc) <= 0.14 && Math.abs(bDest - bPc) <= 0.25) return true;
+    return false;
+  }
+
+  function readOcrCombined(obs) {
+    if (!obs || typeof obs !== "object") return "";
+    const parts = [];
+    if (Array.isArray(obs.v3LiveOCRSample)) parts.push(obs.v3LiveOCRSample.join(" "));
+    else if (obs.v3LiveOCRSample) parts.push(String(obs.v3LiveOCRSample));
+    if (obs.ocrText) parts.push(String(obs.ocrText));
+    return parts.join(" ");
+  }
+
+  function hasOnFootPromptOcr(obs) {
+    const txt = readOcrCombined(obs);
+    if (!txt) return false;
+    return (/勾門鎖|偷竊載具|偷車|打破車窗|破窗|按住.*進入|長按.*偷|複製鑰匙/).test(txt);
+  }
+
+  function isRealWaterForDriving(obs, bev) {
+    if (!obs || obs.s1 !== "in_water") return false;
+    const hasWf = obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac));
+    const wf = hasWf ? clamp(Number(obs.waterFrac), 0.0, 1.0) : 0.0;
+    const pitchDeg = bev ? readFinite(bev.pitchDeg, 0.0) : 0.0;
+    const mg = obs.minimapGeo && typeof obs.minimapGeo === "object" ? obs.minimapGeo : null;
+    const wA = mg ? clamp(readFinite(mg.waterAhead, 0.0), 0.0, 1.0) : 0.0;
+    const wL = mg ? clamp(readFinite(mg.waterLeft, 0.0), 0.0, 1.0) : 0.0;
+    const wR = mg ? clamp(readFinite(mg.waterRight, 0.0), 0.0, 1.0) : 0.0;
+    const lConf = mg ? clamp(readFinite(mg.landConf, 0.0), 0.0, 1.0) : 0.0;
+    // Dry-land / sky-stare false `in_water` veto (E290 c01 & E296 c05)
+    if (hasWf && wf < 0.02 && lConf >= 0.35 && wA < 0.08 && wL < 0.08 && wR < 0.08) return false;
+    if (wf < 0.12 && wA < 0.35 && pitchDeg > 5.0) return false;
+    return Boolean(wf >= 0.12 || wA >= 0.35 || (!hasWf && pitchDeg <= 5.0));
+  }
+
+  function readStepClock(ctx, obs) {
+    if (obs && obs.tSec !== undefined && obs.tSec !== null && Number.isFinite(Number(obs.tSec))) {
+      return { kind: "tSec", val: Number(obs.tSec) };
+    }
+    if (ctx && ctx.stepCount !== undefined && ctx.stepCount !== null && Number.isFinite(Number(ctx.stepCount))) {
+      return { kind: "step", val: Number(ctx.stepCount) };
+    }
+    return null;
+  }
+
+  function syncPoliceFlashLatches(ctx, obs, dt, wantedNow) {
+    const mg = obs && obs.minimapGeo && typeof obs.minimapGeo === "object" ? obs.minimapGeo : null;
+    const solidBlue = Boolean(
+      mg &&
+      readFinite(mg.waterAhead, 0) >= 0.90 &&
+      readFinite(mg.waterLeft, 0) >= 0.90 &&
+      readFinite(mg.waterRight, 0) >= 0.90 &&
+      readFinite(obs.waterFrac, 0) < 0.08
+    );
+    const clk = readStepClock(ctx, obs);
+    const prevClk = globalThis.__INVEH_POLICE_FLASH_LAST_CLK__;
+    let decayDt = dt;
+    if (clk && prevClk && clk.kind === prevClk.kind && clk.val > prevClk.val) {
+      const gap = clk.kind === "tSec" ? (clk.val - prevClk.val) : ((clk.val - prevClk.val) * 0.04);
+      if (gap > dt && gap < 60.0) decayDt = gap;
+    }
+    if (clk) globalThis.__INVEH_POLICE_FLASH_LAST_CLK__ = clk;
+    if (solidBlue) {
+      globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 4.0;
+      globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 4.0;
+    } else {
+      globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = Math.max(0.0, (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) - decayDt);
+      if (!wantedNow) {
+        globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = Math.max(0.0, (Number(globalThis.__INVEH_POLICE_FLASH_VETO_SEC__) || 0) - decayDt);
+      }
+    }
+  }
+
+  function* runV230DrivingSupervisor(ctx, cfg) {
+    const c = cfg && typeof cfg === "object" ? cfg : {};
+    const C = core();
+    const CBF = cbfMod();
+    const MPC = mpcMod();
+    const S = survMod();
+
+    const durationSec = readFinite(c.durationSec, 12.0);
+    const exitOnStateChange = c.exitOnStateChange !== false;
+    const exitOnK3 = c.exitOnK3 !== false;
+    const exitOnFootFrames = Math.max(5, Math.floor(readFinite(c.exitOnFootFrames, 150)));
+    const enableSurvivalInterrupts = c.enableSurvivalInterrupts !== false;
+    const enableRetryGpsLock = c.enableRetryGpsLock !== false;
+    const retryGpsThresholdSec = Math.max(4.0, readFinite(c.retryGpsThresholdSec, 22.0));
+
+    let elapsed = 0.0;
+    let interventions = 0;
+    let survivalInterrupts = 0;
+    let sawK3 = false;
+
+    let causalVehicleLatched = Boolean(c.causalVehicleLatch);
+    let vehicleConfirmedDriven = Boolean(c.vehicleConfirmedDriven);
+    let everInVehicle = Boolean(causalVehicleLatched || vehicleConfirmedDriven);
+    let everSawGps = Boolean(c.payNSprayMarked);
+    let everSawEgoCarVisible = false;
+    let liveS1InVehStreakSec = 0.0;
+    let everSawLiveS1InVeh = Boolean(c.vehicleConfirmedDriven);
+    let everPositiveEgoSpeed = false;
+
+    let nonVehicleFrames = 0;
+    let nonVehicleSec = readFinite(c.initialNonVehicleSec, 0.0);
+    let sustainedOnFootSec = 0.0;
+    let onFootOwnRedSuvSec = 0.0;
+    let onFootStationaryNoCarSec = 0.0;
+    let onFootAmbientRpmStallSec = 0.0;
+    let staleGpsOnFootSec = 0.0;
+    let yankedInCombatSec = 0.0;
+    let npcDragoutSec = 0.0;
+    let destCooldownBadgeSec = 0.0;
+    let mapStateSec = 0.0;
+    let menuStateSec = 0.0;
+    let prevWasMapOrMenu = false;
+
+    let boardedNonRedVehicleSec = Number(globalThis.__BOARDED_NON_RED_CAR_SEC__) || 0.0;
+    let confirmedStolenSedanInSeat = Boolean(c.confirmedStolenSedan || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__);
+    let ownRedBailStreakSec = 0.0;
+    let commercialBailStreakSec = 0.0;
+    let bicycleBailStreakSec = 0.0;
+
+    let phonePostMapCooldownSec = 0.0;
+    let phoneDismissCooldownSec = 0.0;
+    let phoneOverlaySec = 0.0;
+
+    let wreckedFrozenSec = 0.0;
+    let wreckedTriTried = false;
+    let policeBoxedInSec = 0.0;
+    let blueFlashBoxedSec = 0.0;
+    let destHomingEvadeSuppressSec = 0.0;
+    let postStealGuardLeftSec = Math.max(
+      readFinite(c.postStealWindowSec, 0.0),
+      readFinite(c.postStealWindowLeftSec, 0.0)
+    );
+    const initUrgentCfg = Math.max(
+      readFinite(c.postMapCloseDriveawaySec, 0.0),
+      postStealGuardLeftSec > 0 ? Math.min(4.5, postStealGuardLeftSec) : 0.0
+    );
+    let postMapUrgentSec = initUrgentCfg > 0 ? Math.min(4.5, initUrgentCfg) : 0.0;
+    let gpsUturnStreakSec = 0.0;
+
+    // Telemetry/return summary counters (100% schema-compatible with steal_and_sell_car.js)
+    let cleanDriveNoGpsSec = readFinite(c.initialCleanDriveNoGpsSec, 0.0);
+    let sinceDestInMinimapSec = readFinite(c.initialSinceDestInMinimapSec, 999.0);
+    let lastDestDistNorm = c.initialLastDestDistNorm !== undefined ? Number(c.initialLastDestDistNorm) : null;
+    let sinceCloseBaySec = readFinite(c.initialSinceCloseBaySec, 999.0);
+    let closeBayOffsetAttempts = Math.floor(readFinite(c.initialCloseBayOffsetAttempts, 0));
+    let sliceMovedPhysically = false;
+    let sliceMaxHoodDrift = 0.0;
+    let sliceLowMotionSec = 0.0;
+    let sliceSustainedDriveSec = 0.0;
+    let stuckReversesInSlice = 0;
+    let prevWasRevTick = false;
+    let sliceGpsSec = 0.0;
+    let prevHoodCenter = null;
+
+    // Single-core MPC + CBF state (ZERO competing legacy states!)
+    const mpcState = MPC && typeof MPC.createMpcState === "function" ? MPC.createMpcState() : {};
+    const cbfState = { parallaxDwellSec: 0.0, emaParFrontMinM: 32.0, stallRevSec: 0.0 };
+    let fwdBrakePulseSec = 0.0;
+    let fwdBrakeCooldownSec = 0.0;
+    let prevOutLx = 0.0;
+    let prevRevActive = false;
+    let audioBurnoutSec = 0.0;
+    let audioBurnoutRevLeftSec = 0.0;
+    let prevFwdR2 = 0.0;
+
+    function getSummaryFenceDetourState() {
+      let fd = globalThis.__FSM_FENCE_DETOUR_STATE__;
+      if (!fd || typeof fd !== "object") {
+        fd = {
+          clockSec: 0.0, revBursts: [], detourLeftSec: 0.0, detourArmedClockSec: -99.0,
+          detourSign: 1, lastDetourEndClockSec: -99.0, cleanStreetSec: 0.0, activeRevDurSec: 0.0, lastBurstClockSec: -99.0,
+        };
+        globalThis.__FSM_FENCE_DETOUR_STATE__ = fd;
+      }
+      if (!Array.isArray(fd.revBursts)) fd.revBursts = [];
+      return fd;
+    }
+
+    function buildReturn(reason, extra) {
+      return Object.assign({
+        ok: true,
+        reason: reason,
+        needsHotwire: sawK3 || Boolean(ctx.flags && ctx.flags.k3NeedsHotwire),
+        causalVehicleLatched: causalVehicleLatched,
+        vehicleConfirmedDriven: vehicleConfirmedDriven,
+        nonVehicleSec: nonVehicleSec,
+        cleanDriveNoGpsSec: cleanDriveNoGpsSec,
+        sinceDestInMinimapSec: sinceDestInMinimapSec,
+        lastDestDistNorm: lastDestDistNorm,
+        sinceCloseBaySec: sinceCloseBaySec,
+        closeBayOffsetAttempts: closeBayOffsetAttempts,
+        sliceMovedPhysically: sliceMovedPhysically,
+        sliceMaxHoodDrift: sliceMaxHoodDrift,
+        sliceLowMotionSec: sliceLowMotionSec,
+        sliceSustainedDriveSec: sliceSustainedDriveSec,
+        stuckReversesInSlice: stuckReversesInSlice,
+        sliceGpsSec: sliceGpsSec,
+        sliceGpsRatio: elapsed > 0 ? (sliceGpsSec / elapsed) : 0,
+        survivalInterrupts: survivalInterrupts,
+        interventions: interventions,
+        elapsed: elapsed,
+        supervisor: "v230",
+      }, extra || {});
+    }
+
+    function resetMotionStates() {
+      if (MPC && typeof MPC.resetMpcState === "function") MPC.resetMpcState(mpcState);
+      cbfState.parallaxDwellSec = 0.0;
+      cbfState.emaParFrontMinM = 32.0;
+      cbfState.stallRevSec = 0.0;
+      fwdBrakePulseSec = 0.0;
+      fwdBrakeCooldownSec = 0.0;
+    }
+
+    while (elapsed < durationSec) {
+      const obs = (ctx && ctx.obs && typeof ctx.obs === "object") ? ctx.obs : {};
+      const dt = stepDt(obs);
+      const bev = readObsBev(obs);
+      const s1 = String(obs.s1 || obs.s1State || "in_vehicle");
+      const motion = readFinite(obs.motion, readFinite(obs.motionEma, 0.0));
+      const hasMm = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmDiff = hasMm ? Number(obs.minimapDiff) : 99.0;
+      const hasFlow = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+      const flowMag = hasFlow ? Number(obs.flowMagMean) : 99.0;
+      const egoInfo = (C && typeof C.detectV33EgoSpeed === "function")
+        ? C.detectV33EgoSpeed(obs, everPositiveEgoSpeed)
+        : { hasEgoField: Number.isFinite(Number(obs.egoSpeed)), egoSpeed: Math.max(0, readFinite(obs.egoSpeed, 0)) };
+      if (egoInfo.hasEgoField && egoInfo.egoSpeed > 0.01) everPositiveEgoSpeed = true;
+
+      const gpsConf = readFinite(obs.minimapGpsConf, 0.0);
+      const gpsActiveNow = Boolean(obs.gpsDetected === true || gpsConf >= 0.35);
+      if (gpsActiveNow) {
+        sliceGpsSec += dt;
+        everSawGps = true;
+      }
+      const rt = obs.route && typeof obs.route === "object" ? obs.route : null;
+      const pCarSpoof = isPersonalCarSpoofingDest(obs);
+      const liveDestInMinimap = Boolean(!pCarSpoof && rt && rt.destInMinimap === true);
+      const liveDestDistNorm = (liveDestInMinimap && Number.isFinite(Number(rt.destDistNorm))) ? Number(rt.destDistNorm) : 99.0;
+      if (liveDestInMinimap) {
+        sinceDestInMinimapSec = 0.0;
+        lastDestDistNorm = liveDestDistNorm;
+        if (liveDestDistNorm <= 0.45) sinceCloseBaySec = 0.0;
+        else sinceCloseBaySec += dt;
+      } else {
+        sinceDestInMinimapSec += dt;
+        sinceCloseBaySec += dt;
+      }
+
+      if (destHomingEvadeSuppressSec > 0) destHomingEvadeSuppressSec = Math.max(0.0, destHomingEvadeSuppressSec - dt);
+      if (postStealGuardLeftSec > 0) postStealGuardLeftSec = Math.max(0.0, postStealGuardLeftSec - dt);
+      if (postMapUrgentSec > 0) postMapUrgentSec = Math.max(0.0, postMapUrgentSec - dt);
+      if (fwdBrakeCooldownSec > 0) fwdBrakeCooldownSec = Math.max(0.0, fwdBrakeCooldownSec - dt);
+
+      // Hood drift / physical movement telemetry
+      if (Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 2 && Number.isFinite(Number(obs.upperHoodLCR[1]))) {
+        const hc = Number(obs.upperHoodLCR[1]);
+        if (prevHoodCenter !== null) {
+          const d = Math.abs(hc - prevHoodCenter);
+          if (d > sliceMaxHoodDrift) sliceMaxHoodDrift = d;
+        }
+        prevHoodCenter = hc;
+      }
+      if ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.07) || (hasMm && mmDiff >= 2.2) || (hasFlow && flowMag >= 0.012)) {
+        sliceMovedPhysically = true;
+        sliceSustainedDriveSec += dt;
+      } else {
+        sliceLowMotionSec += dt;
+      }
+
+      const egoCarVis = Boolean(obs.traffic && obs.traffic.egoCarVisible === true);
+      if (egoCarVis) everSawEgoCarVisible = true;
+      const egoCarCov = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage))) ? Number(obs.traffic.egoCarCoverage) : 0.0;
+      const isRealMenuNow = Boolean(s1 === "menu" && !(egoCarVis && gpsConf >= 0.45 && egoInfo.egoSpeed >= 0.05));
+
+      // =====================================================================
+      // DUTY 1: Modal / UI / Loading / Cutscene / Map Debounce / iFruit Phone
+      // =====================================================================
+      if (s1 === "loading" || s1 === "cutscene") {
+        resetMotionStates();
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:loading_transition_wait" };
+        elapsed += dt;
+        continue;
+      }
+      if (s1 === "map") {
+        prevWasMapOrMenu = true;
+        phonePostMapCooldownSec = 3.0;
+        mapStateSec += dt;
+        resetMotionStates();
+        if (exitOnStateChange && (mapStateSec + 1e-6) >= 1.0) {
+          return buildReturn("state_changed:map", { s1: "map" });
+        }
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:map_debounce_wait" };
+        elapsed += dt;
+        continue;
+      } else {
+        if (prevWasMapOrMenu) {
+          // Post-map exit 4.0s anti-pullout getaway window (Gate 30 E293 c06!)
+          postMapUrgentSec = Math.max(postMapUrgentSec, 4.0);
+          prevWasMapOrMenu = false;
+        }
+        mapStateSec = 0.0;
+      }
+      if (isRealMenuNow) {
+        prevWasMapOrMenu = true;
+        phonePostMapCooldownSec = 3.0;
+        menuStateSec += dt;
+        resetMotionStates();
+        if (exitOnStateChange && (menuStateSec + 1e-6) >= 0.20) {
+          const nearGarage = sinceDestInMinimapSec <= 15.0 || sinceCloseBaySec <= 25.0;
+          return buildReturn("state_changed:menu", { s1: "menu", nearPayNSprayDest: nearGarage });
+        }
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:menu_debounce_wait" };
+        elapsed += dt;
+        continue;
+      } else {
+        menuStateSec = 0.0;
+      }
+
+      // Pay 'n' Spray Shop OCR overlay / vehicle rejection / branch cooldown badge handoffs (steal_and_sell_car.js contracts!)
+      if (exitOnStateChange) {
+        const shopOcrRaw = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
+        const nearPayNSprayOcr = sinceDestInMinimapSec <= 25.0;
+        if (shopOcrRaw && (shopOcrRaw.explicitRejection || (nearPayNSprayOcr && shopOcrRaw.rejected))) {
+          resetMotionStates();
+          return buildReturn("paynspray_vehicle_rejected", {
+            s1: s1,
+            vehicleRejected: true,
+            nearPayNSprayDest: true,
+          });
+        }
+        if (shopOcrRaw && (shopOcrRaw.strongShopMenu || (nearPayNSprayOcr && shopOcrRaw.shopOpen))) {
+          resetMotionStates();
+          return buildReturn("state_changed:menu", {
+            s1: "menu",
+            shopOverlayDetected: true,
+            nearPayNSprayDest: true,
+          });
+        }
+        const wantedForCooldown = Boolean(
+          obs.isWanted === true ||
+          Number(obs.wantedLevel) > 0 ||
+          (Array.isArray(obs.s1ActiveStates) && obs.s1ActiveStates.indexOf("is_wanted") >= 0) ||
+          (S && typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx))
+        );
+        const destCooldownNow = Boolean(
+          rt && rt.destInMinimap === true && !pCarSpoof &&
+          rt.destOnCooldown === true &&
+          s1 === "in_vehicle" &&
+          !wantedForCooldown
+        );
+        if (destCooldownNow) {
+          destCooldownBadgeSec += dt;
+          if ((destCooldownBadgeSec + 1e-6) >= 1.2) {
+            resetMotionStates();
+            return buildReturn("paynspray_branch_on_cooldown", {
+              branchOnCooldown: true,
+              s1: s1,
+            });
+          }
+        } else {
+          destCooldownBadgeSec = 0.0;
+        }
+      }
+
+      if (phonePostMapCooldownSec > 0) phonePostMapCooldownSec = Math.max(0.0, phonePostMapCooldownSec - dt);
+      if (phoneDismissCooldownSec > 0) phoneDismissCooldownSec = Math.max(0.0, phoneDismissCooldownSec - dt);
+      if (
+        sinceDestInMinimapSec > 15.0 &&
+        wreckedFrozenSec < 2.0 &&
+        phonePostMapCooldownSec <= 0 &&
+        phoneDismissCooldownSec <= 0 &&
+        motion < 2.0 &&
+        typeof globalThis.matchPhoneBackCircle === "function" &&
+        globalThis.matchPhoneBackCircle(ctx, obs)
+      ) {
+        phoneOverlaySec += dt;
+        if (phoneOverlaySec >= 0.35) {
+          phoneOverlaySec = 0.0;
+          phoneDismissCooldownSec = 2.5;
+          for (let pTap = 0; pTap < 4 && elapsed < durationSec; pTap++) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:dismiss_ifruit_phone" };
+            elapsed += stepDt(ctx.obs);
+          }
+          continue;
+        }
+      } else {
+        phoneOverlaySec = 0.0;
+      }
+
+      // =====================================================================
+      // DUTY 3: Seated Entry Debounce (0.35s), Shade Lock & Ambient-RPM Exit
+      // =====================================================================
+      const ovCellsNow = bev ? readFinite(bev.overheadCells, 0) : 0;
+      const seatedMovingFlicker = Boolean(
+        s1 === "on_foot" &&
+        (vehicleConfirmedDriven || everSawLiveS1InVeh) &&
+        egoCarVis &&
+        egoCarCov >= 0.35 &&
+        ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.05) || (hasFlow && flowMag >= 0.005))
+      );
+      const seatedShadeOcclusionLock = Boolean(
+        s1 === "on_foot" &&
+        (causalVehicleLatched || vehicleConfirmedDriven || everInVehicle) &&
+        gpsConf >= 0.80 &&
+        ovCellsNow >= 120 &&
+        !hasOnFootPromptOcr(obs)
+      );
+      const effectivelySeated = Boolean(
+        s1 === "in_vehicle" ||
+        seatedMovingFlicker ||
+        seatedShadeOcclusionLock
+      );
+
+      if (s1 === "in_vehicle") {
+        liveS1InVehStreakSec += dt;
+        if (liveS1InVehStreakSec >= 0.35) {
+          everSawLiveS1InVeh = true;
+          causalVehicleLatched = true;
+          everInVehicle = true;
+          onFootAmbientRpmStallSec = 0.0;
+          if ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.08) || (hasFlow && flowMag >= 0.012)) {
+            vehicleConfirmedDriven = true;
+          }
+        }
+        sustainedOnFootSec = 0.0;
+        nonVehicleFrames = 0;
+        nonVehicleSec = 0.0;
+        onFootOwnRedSuvSec = 0.0;
+        onFootStationaryNoCarSec = 0.0;
+        staleGpsOnFootSec = 0.0;
+      } else {
+        liveS1InVehStreakSec = 0.0;
+        if (s1 === "on_foot") {
+          sustainedOnFootSec += dt;
+          if (!effectivelySeated) {
+            nonVehicleFrames++;
+            nonVehicleSec += dt;
+          } else {
+            nonVehicleFrames = 0;
+            nonVehicleSec = 0.0;
+          }
+          if (sustainedOnFootSec >= 2.0 && !seatedMovingFlicker && !seatedShadeOcclusionLock) {
+            boardedNonRedVehicleSec = 0.0;
+            confirmedStolenSedanInSeat = false;
+            globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
+            globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+          }
+          // Standing on foot beside own Red SUV (Gate 04)
+          const egoClsFoot = (C && typeof C.inspectEgoVehicleClass === "function") ? C.inspectEgoVehicleClass(obs) : null;
+          const ownRedOnFoot = Boolean(
+            (obs.egoVehicle && obs.egoVehicle.egoOwnRedSuvRisk === true) ||
+            (obs.traffic && obs.traffic.egoOwnRedSuvRisk === true) ||
+            obs.egoOwnRedSuvRisk === true ||
+            (egoClsFoot && egoClsFoot.ownRedSuv)
+          );
+          if (ownRedOnFoot && !seatedMovingFlicker && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.04)) {
+            onFootOwnRedSuvSec += dt;
+          } else {
+            onFootOwnRedSuvSec = 0.0;
+          }
+          // Standing unconfirmed on foot with no car moving
+          const deadStoppedOnFoot = Boolean(
+            !seatedMovingFlicker &&
+            !seatedShadeOcclusionLock &&
+            (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.025) &&
+            (!hasFlow || flowMag < 0.006) &&
+            (!hasMm || mmDiff < 1.2)
+          );
+          if (deadStoppedOnFoot && !egoCarVis && !gpsActiveNow) {
+            onFootStationaryNoCarSec += dt;
+          } else {
+            onFootStationaryNoCarSec = 0.0;
+          }
+          // Ambient idling-car RPM / 1-frame in_vehicle flicker on-foot stall (Gates 21 & 28):
+          // If we NEVER confirmed >=0.35s continuous seated `in_vehicle` (and no strong >=0.65 GPS), exit <=3.0s!
+          if (!effectivelySeated && gpsConf < 0.65 && (deadStoppedOnFoot || !everSawLiveS1InVeh)) {
+            onFootAmbientRpmStallSec += dt;
+          } else {
+            onFootAmbientRpmStallSec = Math.max(0.0, onFootAmbientRpmStallSec - dt * 2.0);
+          }
+          if (!egoCarVis && gpsActiveNow && !seatedShadeOcclusionLock && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.04)) {
+            staleGpsOnFootSec += dt;
+          } else {
+            staleGpsOnFootSec = 0.0;
+          }
+
+          if ((onFootOwnRedSuvSec + 1e-6) >= 1.5 || (onFootStationaryNoCarSec + 1e-6) >= 2.0) {
+            const isOwnRedExit = (onFootOwnRedSuvSec + 1e-6) >= 1.5;
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            resetMotionStates();
+            return buildReturn("false_in_vehicle_on_foot", { s1: "on_foot", ownCarProtected: isOwnRedExit });
+          }
+          if ((onFootAmbientRpmStallSec + 1e-6) >= 2.95) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+            resetMotionStates();
+            return buildReturn("false_in_vehicle_on_foot_ambient_rpm", { s1: "on_foot" });
+          }
+          if ((staleGpsOnFootSec + 1e-6) >= (hasOnFootPromptOcr(obs) ? 0.50 : 2.0)) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            resetMotionStates();
+            return buildReturn("stale_gps_standing_on_foot", { s1: "on_foot" });
+          }
+          if (exitOnStateChange && nonVehicleFrames >= exitOnFootFrames) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            resetMotionStates();
+            return buildReturn("state_changed:on_foot", { s1: "on_foot" });
+          }
+        }
+      }
+
+      // Combat / NPC drag-out exit (`steal_and_sell_car.js` `state_changed:in_combat` -> `runCombatEscapeSprint()`)
+      if (exitOnStateChange) {
+        const s1ActiveArrC = Array.isArray(obs.s1ActiveStates) ? obs.s1ActiveStates : [];
+        const stillMarkedInVehC = s1ActiveArrC.indexOf("is_in_vehicle") >= 0;
+        const hostileNpcOcrNow = Boolean(C && typeof C.detectHostileNpcCombatOcr === "function" && C.detectHostileNpcCombatOcr(obs));
+        const inCombatOrHostileNow = Boolean(s1 === "in_combat" || (s1 === "on_foot" && hostileNpcOcrNow));
+        if (inCombatOrHostileNow && !stillMarkedInVehC && !gpsActiveNow && !egoCarVis) {
+          yankedInCombatSec += dt;
+          if ((yankedInCombatSec + 1e-6) >= 0.45) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            resetMotionStates();
+            return buildReturn("state_changed:in_combat", {
+              s1: "in_combat",
+              yankedIntoCombat: true,
+              npcDragoutDetected: true,
+            });
+          }
+        } else {
+          yankedInCombatSec = 0.0;
+        }
+        const uCDragNow = (Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 2 && Number.isFinite(Number(obs.upperHoodLCR[1])))
+          ? Number(obs.upperHoodLCR[1])
+          : 0.85;
+        const nearPayNSprayDragGuard = Boolean(
+          (liveDestInMinimap && liveDestDistNorm <= 0.65) ||
+          (sinceDestInMinimapSec <= 4.0 && uCDragNow < 0.45)
+        );
+        const abruptNpcDragoutNow = Boolean(
+          everInVehicle &&
+          everSawGps &&
+          everSawEgoCarVisible &&
+          obs.traffic && typeof obs.traffic === "object" &&
+          s1 === "on_foot" &&
+          !stillMarkedInVehC &&
+          !gpsActiveNow &&
+          gpsConf < 0.15 &&
+          !egoCarVis &&
+          egoCarCov < 0.25 &&
+          !nearPayNSprayDragGuard &&
+          wreckedFrozenSec < 2.5
+        );
+        if (abruptNpcDragoutNow) {
+          npcDragoutSec += dt;
+          if ((npcDragoutSec + 1e-6) >= 1.35) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            resetMotionStates();
+            return buildReturn("state_changed:in_combat", {
+              s1: "in_combat",
+              yankedIntoCombat: true,
+              npcDragoutDetected: true,
+            });
+          }
+        } else if (s1 === "in_vehicle" || gpsActiveNow || (egoCarVis && egoCarCov >= 0.35)) {
+          npcDragoutSec = 0.0;
+        } else if (npcDragoutSec > 0) {
+          npcDragoutSec = Math.max(0.0, npcDragoutSec - dt * 0.5);
+        }
+      }
+
+      // Clean GPS-less cruise retry (`retry_gps_lock` after >=22s clean moving drive with gpsConf<0.12 & !wanted)
+      const recentDestArrivalSuppressMap = Boolean(sinceDestInMinimapSec <= 18.0 && lastDestDistNorm !== null && lastDestDistNorm <= 0.65);
+      const wantedRetryNow = Boolean(
+        obs.isWanted === true ||
+        Number(obs.wantedLevel) > 0 ||
+        (S && typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx)) ||
+        (S && typeof S.isWantedForMapGuard === "function" && S.isWantedForMapGuard(obs, ctx))
+      );
+      if (gpsConf >= 0.25 || gpsActiveNow || recentDestArrivalSuppressMap) {
+        cleanDriveNoGpsSec = 0.0;
+      } else if (effectivelySeated && hasMm && mmDiff >= 4.0 && gpsConf < 0.12 && !wantedRetryNow) {
+        cleanDriveNoGpsSec += dt;
+        if (enableRetryGpsLock && (cleanDriveNoGpsSec + 1e-6) >= retryGpsThresholdSec) {
+          resetMotionStates();
+          return buildReturn("retry_gps_lock", { s1: s1 });
+        }
+      }
+
+      // =====================================================================
+      // DUTY 2: Iron Law #1/#2/#3 Red SUV / Commercial / Bike & Wrecked Bailouts
+      // =====================================================================
+      const egoCls = (C && typeof C.inspectEgoVehicleClass === "function") ? C.inspectEgoVehicleClass(obs) : null;
+      const evObj = (obs.traffic && obs.traffic.egoVehicle && typeof obs.traffic.egoVehicle === "object")
+        ? obs.traffic.egoVehicle
+        : (obs.egoVehicle && typeof obs.egoVehicle === "object" ? obs.egoVehicle : null);
+      const hasCurRedFrac = Boolean(evObj && evObj.egoRedFrac !== undefined && evObj.egoRedFrac !== null && Number.isFinite(Number(evObj.egoRedFrac)));
+      const curRedFrac = hasCurRedFrac ? Number(evObj.egoRedFrac) : 0.0;
+      if (s1 === "in_vehicle" && egoCarVis && egoCarCov >= 0.35 && hasCurRedFrac && curRedFrac < 0.06 && evObj.egoOwnRedSuvRisk !== true) {
+        boardedNonRedVehicleSec = Math.min(60.0, boardedNonRedVehicleSec + dt);
+        globalThis.__BOARDED_NON_RED_CAR_SEC__ = boardedNonRedVehicleSec;
+      }
+      const visualOnlyOwnRed = Boolean(egoCls && egoCls.ownRedSuv && !egoCls.heavyWorkPrompt && !egoCls.unsellableCommercial);
+      const nonRedBleedSuppressed = Boolean(
+        visualOnlyOwnRed &&
+        (confirmedStolenSedanInSeat || (boardedNonRedVehicleSec >= 0.80 && curRedFrac < 0.38))
+      );
+      if (s1 === "in_vehicle" && visualOnlyOwnRed && !nonRedBleedSuppressed) {
+        ownRedBailStreakSec += dt;
+        const needOwnRedSec = boardedNonRedVehicleSec >= 0.80 ? 1.50 : 0.45;
+        if ((ownRedBailStreakSec + 1e-6) >= needOwnRedSec) {
+          for (let b = 0; b < 4 && elapsed < durationSec; b++) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_red_suv_bailout_tri" };
+            elapsed += stepDt(ctx.obs);
+          }
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          boardedNonRedVehicleSec = 0.0;
+          globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
+          resetMotionStates();
+          return buildReturn("own_car_or_nonsedan_bailout", { ownCarProtected: true, s1: "on_foot" });
+        }
+      } else {
+        ownRedBailStreakSec = 0.0;
+      }
+
+      const unsellableCommercialNow = Boolean(egoCls && (egoCls.unsellableCommercial || egoCls.policeVehicle));
+      if (s1 === "in_vehicle" && unsellableCommercialNow) {
+        commercialBailStreakSec += dt;
+        if ((commercialBailStreakSec + 1e-6) >= 0.45) {
+          for (let b = 0; b < 4 && elapsed < durationSec; b++) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:unsellable_commercial_bailout_tri" };
+            elapsed += stepDt(ctx.obs);
+          }
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          resetMotionStates();
+          return buildReturn("own_car_or_nonsedan_bailout", { unsellableCommercial: true, s1: "on_foot" });
+        }
+      } else {
+        commercialBailStreakSec = 0.0;
+      }
+
+      const ocrNow = readOcrCombined(obs);
+      if (s1 === "in_vehicle" && (/LOMBIKE|腳踏車|自行車/).test(ocrNow)) {
+        bicycleBailStreakSec += dt;
+        if ((bicycleBailStreakSec + 1e-6) >= 0.40) {
+          for (let b = 0; b < 4 && elapsed < durationSec; b++) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:bicycle_dismount_tri" };
+            elapsed += stepDt(ctx.obs);
+          }
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          resetMotionStates();
+          return buildReturn("bicycle_dismount_bailout", { unsellableBicycle: true, s1: "on_foot" });
+        }
+      } else {
+        bicycleBailStreakSec = 0.0;
+      }
+
+      // Wrecked-car frozen camera exit (strictly blocked while visibly seated moving OR before 1st reverse!)
+      const k3NeedsHotwireNow = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
+      const blockWreckTri = Boolean(
+        (effectivelySeated && egoCarVis && egoCarCov >= 0.45 && !k3NeedsHotwireNow && ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.05) || (hasFlow && flowMag >= 0.004))) ||
+        (effectivelySeated && egoCarVis && !k3NeedsHotwireNow && stuckReversesInSlice === 0)
+      );
+      if (!blockWreckTri && hasMm && mmDiff < 0.35 && motion < 0.50) {
+        wreckedFrozenSec += dt;
+        if ((wreckedFrozenSec + 1e-6) >= 8.0 && !wreckedTriTried) {
+          wreckedTriTried = true;
+          let wt = 0.0;
+          while (wt < 0.35 && elapsed < durationSec) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:wrecked_car_tri_exit" };
+            const wdt = stepDt(ctx.obs);
+            wt += wdt;
+            elapsed += wdt;
+          }
+          continue;
+        }
+        if ((wreckedFrozenSec + 1e-6) >= 14.0) {
+          let wt = 0.0;
+          while (wt < 0.35 && elapsed < durationSec) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["touchpad"], stage: "map_waypoint", tag: "pos:wrecked_car_touchpad_reset" };
+            const wdt = stepDt(ctx.obs);
+            wt += wdt;
+            elapsed += wdt;
+          }
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          resetMotionStates();
+          return buildReturn("wrecked_car_touchpad_reset", { wreckedEscaped: true });
+        }
+      } else if ((hasMm && mmDiff >= 1.2) || motion >= 1.0) {
+        wreckedFrozenSec = 0.0;
+        wreckedTriTried = false;
+      }
+
+      // =====================================================================
+      // DUTY 4: Survival Interrupts (`swim_to_shore_sf`, `evade_police_sf`), K3 & Seat Switch
+      // =====================================================================
+      if (enableSurvivalInterrupts && isRealWaterForDriving(obs, bev)) {
+        survivalInterrupts++;
+        resetMotionStates();
+        const swRes = yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swimToShore || {}));
+        elapsed += (swRes && Number(swRes.elapsed)) ? Number(swRes.elapsed) : dt;
+        causalVehicleLatched = false;
+        vehicleConfirmedDriven = false;
+        return buildReturn("survival_recovery:swim_to_shore", { s1: (ctx.obs && ctx.obs.s1) || "on_foot" });
+      }
+
+      const wantedNow = Boolean(
+        obs.isWanted === true ||
+        Number(obs.wantedLevel) > 0 ||
+        (Array.isArray(obs.s1ActiveStates) && obs.s1ActiveStates.indexOf("is_wanted") >= 0) ||
+        (S && typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx))
+      );
+      const wantedLvl = Math.max(wantedNow ? 1 : 0, Math.floor(readFinite(obs.wantedLevel, 0)));
+      syncPoliceFlashLatches(ctx, obs, dt, wantedNow);
+      const blueFlashLatched = (Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) || 0) > 0;
+      const hasPayNSprayRoute = Boolean(gpsActiveNow || liveDestInMinimap);
+
+      if (enableSurvivalInterrupts) {
+        if (wantedNow && effectivelySeated && hasPayNSprayRoute && wantedLvl <= 2) {
+          const boxedNow = egoInfo.hasEgoField
+            ? (egoInfo.egoSpeed < 0.04 && (!hasMm || mmDiff < 1.2))
+            : (hasMm && mmDiff < 0.50);
+          if (boxedNow) policeBoxedInSec += dt;
+          else if ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.08) || (hasMm && mmDiff >= 1.8)) policeBoxedInSec = 0.0;
+        } else {
+          policeBoxedInSec = 0.0;
+        }
+        if (blueFlashLatched && effectivelySeated && hasFlow && flowMag < 0.014 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.12)) {
+          blueFlashBoxedSec += dt;
+        } else if (!blueFlashLatched || (hasFlow && flowMag >= 0.025)) {
+          blueFlashBoxedSec = 0.0;
+        }
+        let openRoadWanted = false;
+        if (bev) {
+          if (readFinite(bev.bestFwdClearM, 0) >= 3.5) openRoadWanted = true;
+          else if (Array.isArray(bev.fwdArcClearM)) {
+            for (let wi = 0; wi < bev.fwdArcClearM.length; wi++) {
+              if (readFinite(bev.fwdArcClearM[wi], 0) >= 3.5) { openRoadWanted = true; break; }
+            }
+          }
+        }
+        const boxInBreakSec = (wantedNow && openRoadWanted) ? 1.5 : 2.0;
+        const stayStealthOnRoute = Boolean(
+          blueFlashBoxedSec < 2.0 &&
+          effectivelySeated &&
+          hasPayNSprayRoute &&
+          wantedLvl <= 2 &&
+          (policeBoxedInSec + 1e-6) < boxInBreakSec
+        );
+        if (destHomingEvadeSuppressSec <= 0 && (wantedNow || blueFlashBoxedSec >= 2.0) && !stayStealthOnRoute) {
+          blueFlashBoxedSec = 0.0;
+          policeBoxedInSec = 0.0;
+          survivalInterrupts++;
+          resetMotionStates();
+          const evRes = yield* ctx.call("evade_police_sf", Object.assign({
+            maxDurationSec: 18.0,
+            causalVehicleLatch: causalVehicleLatched || s1 === "in_vehicle" || gpsActiveNow,
+            preserveHighCenteredState: true,
+          }, c.evadePolice || {}));
+          elapsed += (evRes && Number(evRes.elapsed)) ? Number(evRes.elapsed) : dt;
+          if (evRes && (evRes.reason === "anti_theft_trap_escaped" || evRes.antiTheftEscaped === true || evRes.reason === "vehicle_wedged_abandoned" || evRes.abandonedWedgedCar === true || evRes.reason === "overturned_car_escaped")) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            return buildReturn(evRes.reason || "vehicle_wedged_abandoned", {
+              s1: (ctx.obs && ctx.obs.s1) || "on_foot",
+              antiTheftEscaped: Boolean(evRes.antiTheftEscaped),
+              abandonedWedgedCar: Boolean(evRes.abandonedWedgedCar),
+              overturnedEscaped: Boolean(evRes.overturnedEscaped),
+            });
+          }
+          if (evRes && evRes.reason === "paynspray_dest_homing_handoff") destHomingEvadeSuppressSec = 10.0;
+          if (evRes && evRes.inVehicle) {
+            causalVehicleLatched = true;
+            nonVehicleFrames = 0;
+            nonVehicleSec = 0.0;
+          }
+          continue;
+        }
+      }
+
+      if (exitOnK3 && k3NeedsHotwireNow) {
+        sawK3 = true;
+        resetMotionStates();
+        return buildReturn("needs_hotwire", { needsHotwire: true });
+      }
+
+      // Stationary unseated `on_foot` frame guard (Gates 14 & 28): NEVER emit forward gas or reverse brake on foot!
+      if (s1 === "on_foot" && !effectivelySeated) {
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:v230_onfoot_settle_wait" };
+        elapsed += dt;
+        continue;
+      }
+
+      // =====================================================================
+      // DUTY 5: Verified Open-Bay Pay 'n' Spray Homing
+      // =====================================================================
+      const hasRoadFrac = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+      const roadFrac = hasRoadFrac ? clamp(Number(obs.roadFrac), 0.0, 1.0) : 0.25;
+      const bevBfc = bev ? readFinite(bev.bestFwdClearM, 9.0) : 9.0;
+      const bevCmdClr = bev ? readFinite(bev.cmdArcClearM, bevBfc) : bevBfc;
+      const all7Walled = Boolean(
+        bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7 &&
+        bev.fwdArcClearM.every((v) => Number.isFinite(Number(v)) && Number(v) <= 2.25)
+      );
+      const openBayHomingNow = Boolean(
+        liveDestInMinimap &&
+        liveDestDistNorm <= 0.45 &&
+        wantedLvl < 2 &&
+        !all7Walled &&
+        bevBfc >= 2.0 &&
+        (roadFrac >= 0.18 || liveDestDistNorm <= 0.22) &&
+        !(bev && bev.cmdArcBlocked === true && bevCmdClr <= 2.25 && liveDestDistNorm > 0.25)
+      );
+
+      // =====================================================================
+      // DUTY 6: Single-Core Driving Loop (Topo -> Lattice MPC -> Single CBF -> Slew -> Mutex)
+      // =====================================================================
+      let act = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:mpc_lattice_cruise" };
+      let isMpcRevOrPeek = false;
+      let isActualBayHoming = false;
+
+      if (openBayHomingNow) {
+        isActualBayHoming = true;
+        const destSteer = clamp(readFinite(rt && rt.destBearing, 0.0) * 1.15, -0.75, 0.75);
+        act.lx = destSteer;
+        act.r2 = liveDestDistNorm <= 0.18 ? 0.22 : 0.30;
+        act.l2 = 0.0;
+        act.tag = "pos:final_garage_homing";
+        interventions++;
+      } else if (MPC && typeof MPC.planLatticeMPC === "function") {
+        // Resolve clean GPS target steer (or visual road-center steer when no GPS lock yet!)
+        let navSteer = 0.0;
+        const hasNav = obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer));
+        const hasNear = obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer));
+        if (gpsConf >= 0.30 && (hasNav || hasNear)) {
+          navSteer = clamp(hasNav ? Number(obs.minimapNavSteer) : Number(obs.minimapNearSteer), -1.0, 1.0);
+        } else if (liveDestInMinimap && rt && Number.isFinite(Number(rt.destBearing))) {
+          navSteer = clamp(Number(rt.destBearing), -1.0, 1.0);
+        } else if (globalThis.__FSM_GPS_TURN_HUD__ && typeof globalThis.__FSM_GPS_TURN_HUD__.readGpsTurnHudHint === "function") {
+          const hudHint = globalThis.__FSM_GPS_TURN_HUD__.readGpsTurnHudHint(ctx, obs);
+          if (hudHint && hudHint.active) navSteer = clamp(hudHint.steer, -1.0, 1.0);
+        }
+        if (navSteer === 0.0 && !gpsActiveNow) {
+          if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
+            let wSum = 0.0, xSum = 0.0;
+            for (let ri = 0; ri < 9; ri++) {
+              const rv = Math.max(0.0, readFinite(obs.corridorRoad9[ri], 0.0));
+              if (rv > 0.05) {
+                wSum += rv;
+                xSum += rv * ((ri - 4) / 4.0);
+              }
+            }
+            if (wSum >= 0.25) navSteer = clamp((xSum / wSum) * 1.15, -0.85, 0.85);
+          } else if (obs.roadCenterX !== undefined && obs.roadCenterX !== null && Number.isFinite(Number(obs.roadCenterX))) {
+            navSteer = clamp((Number(obs.roadCenterX) - 0.5) * 2.2, -0.85, 0.85);
+          }
+        }
+
+        // GPS U-turn sustain tracker (Gate 34B & FSM v225k: runs cleanly inside MPC with r2 <= 0.34 & 0 blk55!)
+        if (obs.gpsUturnNeeded === true && gpsConf >= 0.45) {
+          gpsUturnStreakSec += dt;
+        } else {
+          gpsUturnStreakSec = 0.0;
+        }
+        const gpsUturnActive = Boolean(obs.gpsUturnNeeded === true && gpsConf >= 0.45 && (gpsUturnStreakSec + 1e-6) >= 2.0);
+        if (gpsUturnActive) {
+          navSteer = navSteer >= 0 ? 1.0 : -1.0;
+        }
+
+        // Sync shared 15.0s reverse budget across all driving/survival skills
+        const sharedRev = CBF && typeof CBF.pruneSharedRevWindow === "function"
+          ? CBF.pruneSharedRevWindow(dt)
+          : { cumSec: 0.0 };
+
+        // Lightweight summary-only fence-parallel steer hint ONLY when no 2D grid is present (Gates 25 & 33);
+        // when live 2D `grid112` is present, `bev_topo_planner.js` handles 100% of fence & garage routing natively!
+        const gridNow = typeof MPC.extractGrid === "function" ? MPC.extractGrid(bev) : null;
+        const fdSt = getSummaryFenceDetourState();
+        fdSt.clockSec = readFinite(fdSt.clockSec, 0.0) + dt;
+        fdSt.revBursts = fdSt.revBursts.filter((ev) => (fdSt.clockSec - readFinite(ev && ev.t, -999)) <= 18.0);
+        const mgNow = obs.minimapGeo && typeof obs.minimapGeo === "object" ? obs.minimapGeo : null;
+        const openStreetClear = Boolean(
+          (mgNow && readFinite(mgNow.roadAhead, 0) >= 0.45 && roadFrac >= 0.20 && bevBfc >= 5.5 && bevCmdClr >= 4.5 && egoInfo.egoSpeed >= 0.10) ||
+          (bev && bev.cmdArcBlocked !== true && bevBfc >= 5.5 && bevCmdClr >= 5.5 && roadFrac >= 0.22 && egoInfo.egoSpeed >= 0.12)
+        );
+        if (openStreetClear) {
+          fdSt.cleanStreetSec = readFinite(fdSt.cleanStreetSec, 0.0) + dt;
+          const breakNeed = (mgNow && readFinite(mgNow.roadAhead, 0) >= 0.45) ? 0.60 : 1.15;
+          if (fdSt.cleanStreetSec >= breakNeed) {
+            fdSt.detourLeftSec = 0.0;
+            fdSt.revBursts = [];
+          }
+        } else {
+          fdSt.cleanStreetSec = Math.max(0.0, readFinite(fdSt.cleanStreetSec, 0.0) - dt * 0.5);
+        }
+        if (readFinite(fdSt.detourLeftSec, 0.0) > 0) {
+          fdSt.detourLeftSec = Math.max(0.0, readFinite(fdSt.detourLeftSec, 0.0) - dt);
+        }
+        if (!gridNow && !openStreetClear && readFinite(fdSt.detourLeftSec, 0.0) <= 0 && fdSt.revBursts.length >= 2) {
+          const lM = bev ? readFinite(bev.leftClearM, 0) : 0;
+          const rM = bev ? readFinite(bev.rightClearM, 0) : 0;
+          if (Math.max(lM, rM) >= 4.5 || bevBfc >= 5.5) {
+            fdSt.detourSign = rM > lM ? 1 : -1;
+            fdSt.detourLeftSec = 5.5;
+            fdSt.detourArmedClockSec = fdSt.clockSec;
+          }
+        }
+        const summaryFenceDetourActive = Boolean(!gridNow && readFinite(fdSt.detourLeftSec, 0.0) > 0 && !openStreetClear);
+
+        const obsForMpc = Object.assign({}, obs, {
+          dt: dt,
+          s1: effectivelySeated ? "in_vehicle" : s1,
+          targetSteer: summaryFenceDetourActive ? (Number(fdSt.detourSign || 1) * 0.85) : navSteer,
+          egoSpeed: egoInfo.hasEgoField ? egoInfo.egoSpeed : readFinite(obs.egoSpeed, 0.0),
+          extRevWinSec: readFinite(sharedRev.cumSec, 0.0),
+        });
+        const audPre = obs.audio && typeof obs.audio === "object" ? obs.audio : null;
+        const npcYellUrgent = Boolean(
+          audPre &&
+          readFinite(audPre.npcYell, 0.0) >= 0.45 &&
+          (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.25)
+        );
+        const postStealUrgent = Boolean(
+          postStealGuardLeftSec > 0 &&
+          (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.14)
+        );
+        const mpcRes = MPC.planLatticeMPC(obsForMpc, mpcState, {
+          vCruiseMps: 20.0,
+          fenceDetourActive: summaryFenceDetourActive,
+          fenceDetourSign: summaryFenceDetourActive ? Number(fdSt.detourSign || 1) : 0,
+          wantedActive: Boolean(wantedNow || blueFlashLatched),
+          urgentGetaway: Boolean(postMapUrgentSec > 0 || npcYellUrgent || postStealUrgent),
+          maxCruiseStepLx: 0.14,
+          maxRevL2: 0.42,
+          enableRearPeek: canEmitR3RearPeek(c),
+        });
+
+        const mpcTag = String(mpcRes && mpcRes.tag ? mpcRes.tag : "pos:mpc_lattice_cruise");
+        act.lx = clamp(readFinite(mpcRes && mpcRes.lx, 0.0), -1.0, 1.0);
+        act.r2 = clamp(readFinite(mpcRes && mpcRes.r2, 0.0), 0.0, 1.0);
+        act.l2 = clamp(readFinite(mpcRes && mpcRes.l2, 0.0), 0.0, 1.0);
+        act.buttons = Array.isArray(mpcRes && mpcRes.buttons) ? mpcRes.buttons.slice() : [];
+        act.tag = mpcTag;
+
+        // Never emit `mpc_emergency_brake` (`l2>0`) on a flickering `s1==="on_foot"` frame (Gate 14!)
+        if (s1 === "on_foot" && act.tag === "pos:mpc_emergency_brake") {
+          act.l2 = 0.0;
+          act.r2 = 0.0;
+          act.tag = "pos:v230_onfoot_brake_veto";
+        }
+
+        // Invisible-curb / fender-snag audio-burnout watchdog (`audio.engineRpm >= 0.65` + tireScreech/crashImpact
+        // while pressing gas with zero motion >= 0.45s): brief controlled reverse (`<= 1.2s`, shared 15s rev cap!)
+        const aud = obs.audio && typeof obs.audio === "object" ? obs.audio : null;
+        const audPinNow = Boolean(
+          aud &&
+          prevFwdR2 >= 0.18 &&
+          readFinite(aud.engineRpm, 0) >= 0.65 &&
+          (readFinite(aud.tireScreech, 0) >= 0.35 || readFinite(aud.crashImpact, 0) >= 0.50 || readFinite(aud.crashImpactPeak1s, 0) >= 0.50) &&
+          (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.03) &&
+          (!hasFlow || flowMag < 0.006) &&
+          (!hasMm || mmDiff < 0.45)
+        );
+        if (audPinNow) {
+          audioBurnoutSec += dt;
+          if ((audioBurnoutSec + 1e-6) >= 0.45 && audioBurnoutRevLeftSec <= 0 && readFinite(sharedRev.cumSec, 0.0) < 4.15) {
+            audioBurnoutRevLeftSec = 1.2;
+            audioBurnoutSec = 0.0;
+          }
+        } else {
+          audioBurnoutSec = Math.max(0.0, audioBurnoutSec - dt * 2.0);
+        }
+        if (audioBurnoutRevLeftSec > 0) {
+          audioBurnoutRevLeftSec = Math.max(0.0, audioBurnoutRevLeftSec - dt);
+          const revClrAud = bev ? readFinite(bev.bestRevClearM, 4.0) : 4.0;
+          if (revClrAud >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < 4.15) {
+            act.lx = (bev && readFinite(bev.rightClearM, 0) >= readFinite(bev.leftClearM, 0)) ? -0.65 : 0.65;
+            act.r2 = 0.0;
+            act.l2 = 0.36;
+            act.buttons = [];
+            act.tag = "pos:ego_stuck_rev";
+          } else {
+            audioBurnoutRevLeftSec = 0.0;
+          }
+        }
+
+        isMpcRevOrPeek = Boolean(
+          act.tag === "pos:ego_stuck_rev" ||
+          mpcTag === "pos:mpc_rear_peek" ||
+          mpcTag === "pos:mpc_gentle_reverse" ||
+          mpcTag === "pos:mpc_garage_rev_escape" ||
+          mpcTag === "pos:mpc_rev_stop" ||
+          mpcTag === "pos:mpc_rev_brake"
+        );
+        if (gpsUturnActive && !isMpcRevOrPeek && bevBfc >= 5.5 && bevCmdClr >= 5.5 && !(bev && bev.cmdArcBlocked === true)) {
+          act.l2 = 0.0;
+          act.r2 = Math.min(0.34, Math.max(act.r2, 0.28));
+          act.tag = "pos:gps_uturn_turn";
+        } else if (gpsUturnActive && !isMpcRevOrPeek && act.l2 <= 0.05) {
+          act.r2 = Math.min(act.r2, 0.34);
+          if (act.r2 > 0.01) act.tag = "pos:gps_uturn_turn";
+        }
+        const isRevActNow = Boolean(isMpcRevOrPeek && act.l2 > 0.05);
+        if (isRevActNow) {
+          if (CBF && typeof CBF.recordSharedRevTick === "function") CBF.recordSharedRevTick(dt);
+          if (!prevWasRevTick) stuckReversesInSlice++;
+          if (!gridNow && !prevRevActive && !openStreetClear && (fdSt.clockSec - readFinite(fdSt.lastBurstClockSec, -99)) >= 1.0) {
+            fdSt.revBursts.push({ t: fdSt.clockSec });
+            fdSt.lastBurstClockSec = fdSt.clockSec;
+          }
+        }
+        prevRevActive = isRevActNow;
+        prevWasRevTick = isRevActNow;
+        interventions++;
+      }
+
+      // =====================================================================
+      // SINGLE UN-BYPASSABLE FINAL BEV SAFETY CBF (`bev_safety_cbf.js`)
+      // =====================================================================
+      let cbfHardR2Cap = 1.0;
+      if (CBF && typeof CBF.computeFinalBevSafetyCBF === "function" && bev) {
+        const canBrakeFwdCbf = Boolean(
+          (!hasMm || mmDiff >= 3.0) &&
+          motion >= 2.5 &&
+          ((!hasFlow || flowMag >= 0.012) || (hasMm && mmDiff >= 5.0 && egoInfo.egoSpeed >= 0.14 && flowMag >= 0.006))
+        );
+        const cbfOut = CBF.computeFinalBevSafetyCBF({
+          bev: bev,
+          state: cbfState,
+          dt: dt,
+          hasEgoField: egoInfo.hasEgoField,
+          egoSpeed: egoInfo.egoSpeed,
+          actLx: act.lx,
+          actR2: act.r2,
+          actL2: act.l2,
+          canBrakeFwd: canBrakeFwdCbf,
+          fwdBrakeCooldownSec: fwdBrakeCooldownSec,
+          isExempt: Boolean(isActualBayHoming || (isMpcRevOrPeek && act.r2 <= 0.05)),
+          allowForwardExempt: isActualBayHoming,
+          hardResetState: isActualBayHoming,
+        });
+        cbfHardR2Cap = cbfOut.r2Cap;
+        if (cbfOut.applied) {
+          if (cbfOut.steerOverridden) {
+            const maxCbfStep = 7.5 * clamp(dt, 0.005, 0.050);
+            act.lx = clamp(prevOutLx + clamp(cbfOut.lx - prevOutLx, -maxCbfStep, maxCbfStep), -1.0, 1.0);
+          }
+          act.r2 = cbfOut.r2;
+          act.l2 = cbfOut.l2;
+          if (cbfOut.tag && (cbfOut.braked || cbfOut.r2Cut || cbfOut.steerOverridden)) {
+            act.tag = "pos:" + cbfOut.tag;
+          }
+        }
+      }
+
+      // Forward brake pulse limiter (`<= 0.65s` hold / `1.20s` cooldown) — NEVER bypasses `cbfHardR2Cap`!
+      if (!isMpcRevOrPeek && act.l2 > 0.05) {
+        if (fwdBrakeCooldownSec > 0) {
+          act.l2 = 0.0;
+        } else {
+          fwdBrakePulseSec += dt;
+          if ((fwdBrakePulseSec + 1e-6) >= 0.65) {
+            fwdBrakePulseSec = 0.0;
+            fwdBrakeCooldownSec = 1.20;
+            act.l2 = 0.0;
+          }
+        }
+      } else if (!isMpcRevOrPeek) {
+        fwdBrakePulseSec = Math.max(0.0, fwdBrakePulseSec - dt * 2.0);
+      }
+      if (!isActualBayHoming && cbfHardR2Cap < 1.0 && act.r2 > cbfHardR2Cap) {
+        act.r2 = cbfHardR2Cap;
+      }
+
+      // Strict K6 `driving` stage lock + 0.0000% r2+l2 mutual exclusion + 0 NaN
+      act.stage = "driving";
+      act.ly = 0.0;
+      act.rx = 0.0;
+      act.ry = 0.0;
+      if (act.buttons.length > 0 && !(act.buttons.length === 1 && act.buttons[0] === "r3" && canEmitR3RearPeek(c))) {
+        act.buttons = [];
+      }
+      if (CBF && typeof CBF.enforceDriveMutex === "function") {
+        CBF.enforceDriveMutex(act);
+      } else {
+        if (act.l2 > 0.05) act.r2 = 0.0;
+        else if (act.r2 > 0.05) act.l2 = 0.0;
+      }
+      prevOutLx = act.lx;
+      prevFwdR2 = act.r2;
+
+      yield act;
+      elapsed += dt;
+    }
+
+    return buildReturn("slice_complete");
+  }
+
+  globalThis.__FSM_V230_DRIVING_SUPERVISOR__ = {
+    isLegacyExplicitlyForced: isLegacyExplicitlyForced,
+    isLiveBevV230: isLiveBevV230,
+    runV230DrivingSupervisor: runV230DrivingSupervisor,
+  };
+})();

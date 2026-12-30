@@ -75,6 +75,8 @@ function __tick(obs) {
 
 const SKILL_FILES = [
   "rule_toggles.js",
+  "bev_topo_planner.js",
+  "bev_safety_cbf.js",
   "qte_lockpick.js",
   "qte_mash_square.js",
   "qte_prompt_guard.js",
@@ -85,6 +87,8 @@ const SKILL_FILES = [
   "steal_car.js",
   "opt_a_driving_shield.js",
   "unified_lattice_mpc.js",
+  "v230_driving_supervisor.js",
+  "opt_a_legacy_fallback.js",
   "opt_a_toggle_shield.js",
   "steal_and_sell_car.js",
   "active_spatial_explore.js",
@@ -33181,6 +33185,354 @@ test("FSM v225l (#2375 Pit-Stop #296 — E296 P0/P1 Cures): (a) steal_car key-cl
       if (i >= 305 && r.action.tag === "pos:lock_acquire_target" && r.action.lx <= -0.45 && r.action.rx <= -0.20) leftBiasTicks++;
     }
     assert.ok(leftBiasTicks >= 15, `after >=15s with cars==0 and roadLeft=0.85, MUST bias left toward paved street, got ${leftBiasTicks}`);
+  }
+});
+
+test("FSM v230 (#2384/#2385 Clean Single-Core Architecture + <0.5ms BEV Topological Planner + Unified BEV Safety CBF + Strangler-Fig Router): (a) bev_topo_planner.js routes around chain-link fence to off-axis driveway gap, treats enc==49 white stripes as 0-penalty drivable, penalizes walkedFlat==48 anti-loop, detects 3-sided dead-end alcove requiresReverse3Pt=true, and keeps wide-open highway straight (requiresReverse3Pt=false), (b) bev_safety_cbf.js enforces all 4 laws unconditionally (<=2.25->r2=0, <5.5->r2<=0.35 even with cmdArcBlocked:false, non-forward exemption gate rejects r2>0.05 unless allowForwardExempt:true, 0% r2+l2, shared 15s rev window), (c) opt_a_toggle_shield Strangler router dispatches live BEV V3.7/V3.8a to v230_driving_supervisor (supervisor='v230', ZERO legacy corridor_sf_drive/cruise_floor/camera_align overrides!) while routing pre-BEV tests cleanly to opt_a_legacy_fallback!", () => {
+  const h = createHost();
+  const TOPO = h.sandbox.__FSM_BEV_TOPO__;
+  const CBF = h.sandbox.__FSM_BEV_CBF__;
+  const SUP = h.sandbox.__FSM_V230_DRIVING_SUPERVISOR__;
+  assert.ok(TOPO && typeof TOPO.planBevTopology === "function", "__FSM_BEV_TOPO__ must be exported");
+  assert.ok(CBF && typeof CBF.computeFinalBevSafetyCBF === "function", "__FSM_BEV_CBF__ must be exported");
+  assert.ok(SUP && typeof SUP.runV230DrivingSupervisor === "function", "__FSM_V230_DRIVING_SUPERVISOR__ must be exported");
+
+  function makeGrid112(fillCode) {
+    return { data: new Uint8Array(112 * 64).fill(fillCode), h: 112, w: 64 };
+  }
+  function paintMetric(g, lat, fwd, code) {
+    if (fwd > 32 || fwd < -12 || lat < -12 || lat > 12) return;
+    const r = fwd >= 8 ? Math.min(47, Math.max(0, ((32 - fwd) * 2) | 0))
+      : (fwd >= -4 ? 48 + Math.min(47, Math.max(0, ((8 - fwd) * 4) | 0))
+      : 96 + Math.min(15, Math.max(0, ((-4 - fwd) * 2) | 0)));
+    const c = lat < -6 ? Math.min(7, Math.max(0, ((lat + 12) * 1.3333333) | 0))
+      : (lat <= 6 ? 8 + Math.min(47, Math.max(0, ((lat + 6) * 4) | 0))
+      : 56 + Math.min(7, Math.max(0, ((lat - 6) * 1.3333333) | 0)));
+    g.data[r * 64 + c] = code;
+  }
+
+  // (a1) Wide-open highway stays straight ahead (distance-equalized boundary potential!)
+  const gOpen = makeGrid112(25);
+  for (let r = 0; r < 104; r++) { gOpen.data[r * 64 + 0] = 120; gOpen.data[r * 64 + 63] = 120; }
+  const rOpen = TOPO.planBevTopology(gOpen, { gpsSteer: 0.0, useCache: false });
+  assert.equal(rOpen.ok, true);
+  assert.equal(rOpen.requiresReverse3Pt, false, "open 32m highway MUST NOT request 3-point reverse");
+  assert.ok(rOpen.carrotFwd > 3.0 && Math.abs(rOpen.exitBearingRad) < 0.35, `open highway carrot must point forward, got (${rOpen.carrotLat},${rOpen.carrotFwd})`);
+
+  // (a2) Chain-link fence ahead + right driveway gap + enc==49 white parking stripes (drivable!)
+  const gFence = makeGrid112(1);
+  for (let lat = -12; lat <= 12; lat += 0.25) {
+    if (lat >= 5.5 && lat <= 9.5) continue;
+    paintMetric(gFence, lat, 4.0, 250);
+    paintMetric(gFence, lat, 4.25, 250);
+  }
+  for (let lat = -5; lat <= 5; lat += 0.25) paintMetric(gFence, lat, 2.0, 49);
+  const rFence = TOPO.planBevTopology(gFence, { gpsSteer: 0.0, useCache: false });
+  assert.equal(rFence.ok, true);
+  assert.ok(rFence.targetSteer >= 0.50 && rFence.carrotLat > 2.5, `fence + right gap + enc=49 stripes MUST route right, got steer=${rFence.targetSteer}, lat=${rFence.carrotLat}`);
+
+  // (a3) 3-sided dead-end alcove -> requiresReverse3Pt=true
+  const gAlcove = makeGrid112(1);
+  for (let lat = -2.75; lat <= 2.75; lat += 0.25) paintMetric(gAlcove, lat, 3.0, 200);
+  for (let fwd = -2.0; fwd <= 31.5; fwd += 0.25) { paintMetric(gAlcove, -2.5, fwd, 200); paintMetric(gAlcove, 2.5, fwd, 200); }
+  const rAlcove = TOPO.planBevTopology(gAlcove, { gpsSteer: 0.0, useCache: false });
+  assert.equal(rAlcove.ok, true);
+  assert.equal(rAlcove.requiresReverse3Pt, true, "3-sided dead-end alcove MUST set requiresReverse3Pt=true");
+
+  // (a4) Indoor garage walkedFlat==48 anti-loop steers cleanly into unwalked right corridor
+  const gGar = makeGrid112(200);
+  for (let fwd = -3; fwd <= 6; fwd += 0.25) for (let lat = -7; lat <= 7; lat += 0.25) paintMetric(gGar, lat, fwd, 1);
+  for (let fwd = 4; fwd <= 31.5; fwd += 0.25) {
+    for (let lat = -8; lat <= -3.5; lat += 0.25) paintMetric(gGar, lat, fwd, 48);
+    for (let lat = 3.5; lat <= 8; lat += 0.25) paintMetric(gGar, lat, fwd, 1);
+  }
+  const rGar = TOPO.planBevTopology(gGar, { gpsSteer: 0.0, indoorGarage: true, isPedestrian: true, penalizeWalkedFlat: true, useCache: false });
+  assert.equal(rGar.ok, true);
+  assert.ok(rGar.targetSteer >= 0.45, `walkedFlat=48 on left MUST steer right into clean aisle, got ${rGar.targetSteer}`);
+
+  // (b) Unified bev_safety_cbf.js — all 4 laws unconditionally!
+  const cbfStaleBlk = CBF.computeFinalBevSafetyCBF({
+    bev: { bev3dVoxelActive: true, cmdArcBlocked: false, cmdArcClearM: 1.8, bestFwdClearM: 6.0, staticCells: 180, fwdArcClearM: [6, 6, 4, 1.8, 4, 6, 6] },
+    state: {}, dt: 0.05, egoSpeed: 0.12, actLx: 0.0, actR2: 0.65, actL2: 0.0, isExempt: false,
+  });
+  assert.equal(cbfStaleBlk.r2, 0.0, "corroborated <=2.25m wall MUST cut r2=0 even when cmdArcBlocked:false!");
+
+  const cbfBandB = CBF.computeFinalBevSafetyCBF({
+    bev: { bev3dVoxelActive: true, cmdArcBlocked: false, cmdArcClearM: 4.2, bestFwdClearM: 6.0, staticCells: 180, fwdArcClearM: [6, 6, 4.2, 4.2, 4.2, 6, 6] },
+    state: {}, dt: 0.05, egoSpeed: 0.08, actLx: 0.0, actR2: 0.72, actL2: 0.0, isExempt: false,
+  });
+  assert.ok(cbfBandB.r2 <= 0.35, `corroborated <5.5m wall MUST cap r2<=0.35 even with cmdArcBlocked:false, got ${cbfBandB.r2}`);
+
+  // Law 3: Non-Forward Exemption Gate rejects isExempt:true when actR2 > 0.05 unless allowForwardExempt:true!
+  const cbfRejectExempt = CBF.computeFinalBevSafetyCBF({
+    bev: { bev3dVoxelActive: true, cmdArcBlocked: true, cmdArcClearM: 1.0, bestFwdClearM: 1.0, staticCells: 300 },
+    state: {}, dt: 0.05, egoSpeed: 0.10, actLx: 0.0, actR2: 0.55, actL2: 0.0, isExempt: true,
+  });
+  assert.equal(cbfRejectExempt.r2, 0.0, "non-forward exemption gate MUST NEVER allow isExempt:true to leak r2>0.05 into 1.0m wall!");
+
+  const cbfAllowBay = CBF.computeFinalBevSafetyCBF({
+    bev: { bev3dVoxelActive: true, cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 2.5, staticCells: 300 },
+    state: {}, dt: 0.05, egoSpeed: 0.08, actLx: 0.0, actR2: 0.25, actL2: 0.0, isExempt: true, allowForwardExempt: true,
+  });
+  assert.equal(cbfAllowBay.applied, false, "verified open-bay Pay 'n' Spray homing with allowForwardExempt:true passes cleanly!");
+
+  // (c) Strangler-Fig router routes live BEV V3.8a -> v230_driving_supervisor (ZERO legacy tags!), pre-BEV -> legacy!
+  const hV230 = createHost();
+  hV230.start("opt_a_toggle_shield", { durationSec: 0.35, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let resV230 = null;
+  let legacyTagCount = 0;
+  for (let i = 0; i < 12; i++) {
+    const r = hV230.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.18, motion: 5.0, minimapDiff: 5.0, flowMagMean: 0.025,
+      minimapGpsConf: 0.90, minimapNavSteer: 0.15, roadFrac: 0.35,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8a-flashocc-ane",
+        cmdArcBlocked: false, cmdArcClearM: 14.0, bestFwdClearM: 16.0,
+        fwdArcClearM: [10, 12, 14, 16, 14, 12, 10], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+      },
+    }));
+    if (r.done) { resV230 = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (/corridor_sf_drive|cruise_floor|guardrail_escape_detour|camera_align/.test(String(r.action.tag || ""))) legacyTagCount++;
+  }
+  assert.equal(legacyTagCount, 0, "live BEV V3.8a MUST emit 0 legacy override tags!");
+  assert.equal(resV230 && resV230.supervisor, "v230", `live BEV V3.8a MUST execute v230_driving_supervisor, got ${JSON.stringify(resV230)}`);
+
+  const hLeg = createHost();
+  hLeg.start("opt_a_toggle_shield", { durationSec: 0.25, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let resLeg = null;
+  for (let i = 0; i < 10; i++) {
+    const r = hLeg.tick(makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.15, motion: 4.0, upperHoodLCR: [0.85, 0.85, 0.85] }));
+    if (r.done) { resLeg = r.result; break; }
+  }
+  assert.ok(resLeg && resLeg.supervisor !== "v230", "pre-BEV null-bev call MUST route cleanly to frozen opt_a_legacy_fallback!");
+});
+
+test("FSM v230 Red-Team Audit Fixes (#2398 P0 #1-#3 + P1 #4): (1) __FSM_SURVIVAL_SF__.isWantedNow fires evade_police_sf from v230_driving_supervisor, (2) all 6 steal_and_sell_car.js return contracts match verbatim (own_car_or_nonsedan_bailout, unsellableCommercial, bicycle_dismount_bailout, survival_recovery:swim_to_shore, state_changed:in_combat, state_changed:menu/shopOverlayDetected/paynspray_vehicle_rejected/paynspray_branch_on_cooldown), (3) Tick-0 {s1:'map',bev:null} promotes to v230_driving_supervisor on Tick 1 live BEV V3.8a & latches __FSM_SEEN_LIVE_BEV_V230__, (4) postStealWindowSec + audio.npcYell + initialNonVehicleSec/initialCleanDriveNoGpsSec carry-over!", () => {
+  const liveBev = {
+    bev3dVoxelActive: true, bevSubVersion: "3.8a-flashocc-ane",
+    cmdArcBlocked: false, cmdArcClearM: 14.0, bestFwdClearM: 16.0,
+    fwdArcClearM: [10, 12, 14, 16, 14, 12, 10], revArcClearM: [4, 4, 4], bestRevClearM: 4.0,
+  };
+
+  // (1) P0 #1: __FSM_SURVIVAL_SF__.isWantedNow wired (even when obs.isWanted===false & wantedLevel===0!)
+  {
+    const hW = createHost({ matcher: () => 0.0 });
+    hW.sandbox.__FSM_SURVIVAL_SF__.isWantedNow = () => true;
+    let evadeCalled = false;
+    hW.sandbox.registerSkill("evade_police_sf", function* (ctx, cfg) {
+      evadeCalled = true;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:evade_police_drive" };
+      return { ok: true, reason: "wanted_cleared", inVehicle: true, elapsed: 0.05 };
+    });
+    hW.start("opt_a_toggle_shield", { durationSec: 0.25, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    for (let i = 0; i < 6; i++) {
+      const r = hW.tick(makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: true, isWanted: false, wantedLevel: 0, minimapGpsConf: 0.0, bev: liveBev }));
+      if (r.done) break;
+    }
+    assert.equal(evadeCalled, true, "v230_driving_supervisor MUST read __FSM_SURVIVAL_SF__.isWantedNow and invoke evade_police_sf!");
+  }
+
+  // (2a) Own Red SUV -> reason: "own_car_or_nonsedan_bailout", ownCarProtected: true
+  {
+    const hR = createHost();
+    hR.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true });
+    let doneR = null;
+    for (let i = 0; i < 30; i++) {
+      const r = hR.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        egoVehicle: { egoRedFrac: 0.55, egoOwnRedSuvRisk: true },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoRedFrac: 0.55, egoOwnRedSuvRisk: true } },
+        bev: liveBev,
+      }));
+      if (r.done) { doneR = r.result; break; }
+    }
+    assert.equal(doneR && doneR.supervisor, "v230");
+    assert.equal(doneR && doneR.reason, "own_car_or_nonsedan_bailout");
+    assert.equal(doneR && doneR.ownCarProtected, true);
+  }
+
+  // (2b) Unsellable Commercial -> reason: "own_car_or_nonsedan_bailout", unsellableCommercial: true
+  {
+    const hC = createHost();
+    hC.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true });
+    let doneC = null;
+    for (let i = 0; i < 30; i++) {
+      const r = hC.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        v3LiveOCRSample: ["州際 '97 班森"],
+        bev: liveBev,
+      }));
+      if (r.done) { doneC = r.result; break; }
+    }
+    assert.equal(doneC && doneC.supervisor, "v230");
+    assert.equal(doneC && doneC.reason, "own_car_or_nonsedan_bailout");
+    assert.equal(doneC && doneC.unsellableCommercial, true);
+  }
+
+  // (2c) Bicycle -> reason: "bicycle_dismount_bailout", unsellableBicycle: true
+  {
+    const hB = createHost();
+    hB.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true });
+    let doneB = null;
+    for (let i = 0; i < 30; i++) {
+      const r = hB.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        v3LiveOCRSample: ["LOMBIKE"],
+        bev: liveBev,
+      }));
+      if (r.done) { doneB = r.result; break; }
+    }
+    assert.equal(doneB && doneB.supervisor, "v230");
+    assert.equal(doneB && doneB.reason, "bicycle_dismount_bailout");
+    assert.equal(doneB && doneB.unsellableBicycle, true);
+  }
+
+  // (2d) Real Water -> reason: "survival_recovery:swim_to_shore"
+  {
+    const hSw = createHost();
+    hSw.sandbox.registerSkill("swim_to_shore_sf", function* () {
+      yield { lx: 0, ly: -0.9, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "in_water", tag: "pos:swim_to_shore" };
+      return { ok: true, reason: "reached_shore", elapsed: 0.05 };
+    });
+    hSw.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true });
+    let doneSw = null;
+    for (let i = 0; i < 10; i++) {
+      const r = hSw.tick(makeObs({
+        dt: 0.05, s1: "in_water", waterFrac: 0.45,
+        minimapGeo: { waterAhead: 0.80, landConf: 0.20 },
+        bev: liveBev,
+      }));
+      if (r.done) { doneSw = r.result; break; }
+    }
+    assert.equal(doneSw && doneSw.supervisor, "v230");
+    assert.equal(doneSw && doneSw.reason, "survival_recovery:swim_to_shore");
+  }
+
+  // (2e) s1 === "in_combat" -> reason: "state_changed:in_combat", yankedIntoCombat: true
+  {
+    const hCb = createHost();
+    hCb.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let doneCb = null;
+    for (let i = 0; i < 25; i++) {
+      const r = hCb.tick(makeObs({
+        dt: 0.05, s1: "in_combat", minimapGpsConf: 0.0,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        bev: liveBev,
+      }));
+      if (r.done) { doneCb = r.result; break; }
+    }
+    assert.equal(doneCb && doneCb.supervisor, "v230");
+    assert.equal(doneCb && doneCb.reason, "state_changed:in_combat");
+    assert.equal(doneCb && doneCb.yankedIntoCombat, true);
+  }
+
+  // (2f) Pay 'n' Spray Shop OCR, Rejection, Cooldown Badge, and Real Menu near garage
+  {
+    // strongShopMenu -> state_changed:menu + shopOverlayDetected: true
+    const hSh = createHost();
+    hSh.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true });
+    const rSh = hSh.tick(makeObs({ dt: 0.05, s1: "in_vehicle", v3LiveOCRSample: ["服務", "修理", "出售載具"], bev: liveBev }));
+    assert.equal(rSh.done, true);
+    assert.equal(rSh.result.supervisor, "v230");
+    assert.equal(rSh.result.reason, "state_changed:menu");
+    assert.equal(rSh.result.shopOverlayDetected, true);
+
+    // explicitRejection -> paynspray_vehicle_rejected
+    const hRj = createHost();
+    hRj.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true });
+    const rRj = hRj.tick(makeObs({ dt: 0.05, s1: "in_vehicle", v3LiveOCRSample: ["無法替此載具提供服務"], bev: liveBev }));
+    assert.equal(rRj.done, true);
+    assert.equal(rRj.result.supervisor, "v230");
+    assert.equal(rRj.result.reason, "paynspray_vehicle_rejected");
+
+    // destOnCooldown >= 1.2s -> paynspray_branch_on_cooldown
+    const hCd = createHost();
+    hCd.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true });
+    let doneCd = null;
+    for (let i = 0; i < 40; i++) {
+      const r = hCd.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, isWanted: false, wantedLevel: 0,
+        route: { active: true, destInMinimap: true, destOnCooldown: true, destDistNorm: 0.60 },
+        bev: liveBev,
+      }));
+      if (r.done) { doneCd = r.result; break; }
+    }
+    assert.equal(doneCd && doneCd.supervisor, "v230");
+    assert.equal(doneCd && doneCd.reason, "paynspray_branch_on_cooldown");
+
+    // Real menu near garage -> MUST return "state_changed:menu" (NOT "paynspray_arrived"!)
+    const hMn = createHost();
+    hMn.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, initialSinceDestInMinimapSec: 2.0 });
+    let doneMn = null;
+    for (let i = 0; i < 10; i++) {
+      const r = hMn.tick(makeObs({ dt: 0.05, s1: "menu", bev: liveBev }));
+      if (r.done) { doneMn = r.result; break; }
+    }
+    assert.equal(doneMn && doneMn.supervisor, "v230");
+    assert.equal(doneMn && doneMn.reason, "state_changed:menu");
+  }
+
+  // (3) P0 #3: Tick-0 {s1:"map", bev:null} -> Tick-1..N live BEV V3.8a promotes seamlessly to v230 & latches!
+  {
+    const hPr = createHost();
+    hPr.start("opt_a_toggle_shield", { durationSec: 0.35, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let donePr = null;
+    for (let i = 0; i < 15; i++) {
+      const obs = i === 0
+        ? makeObs({ dt: 0.05, s1: "map", bev: null })
+        : makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.12, minimapDiff: 4.0, flowMagMean: 0.02, minimapGpsConf: 0.90, roadFrac: 0.35, bev: liveBev });
+      const r = hPr.tick(obs);
+      if (r.done) { donePr = r.result; break; }
+    }
+    assert.equal(donePr && donePr.supervisor, "v230", `Tick-0 map/bev:null MUST promote into v230 on Tick 1 live BEV V3.8a, got ${JSON.stringify(donePr)}`);
+    assert.equal(hPr.sandbox.__FSM_SEEN_LIVE_BEV_V230__, true, "must latch __FSM_SEEN_LIVE_BEV_V230__");
+    // Second slice starting with {s1:"in_vehicle", bev:null} (brief null BEV drop) stays on v230 via latch!
+    hPr.start("opt_a_toggle_shield", { durationSec: 0.15, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let donePr2 = null;
+    for (let i = 0; i < 8; i++) {
+      const r = hPr.tick(makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.12, bev: null }));
+      if (r.done) { donePr2 = r.result; break; }
+    }
+    assert.equal(donePr2 && donePr2.supervisor, "v230", "latched __FSM_SEEN_LIVE_BEV_V230__ MUST keep subsequent slices on v230!");
+  }
+
+  // (4) P1 #4: postStealWindowSec + audio.npcYell + initialNonVehicleSec / initialCleanDriveNoGpsSec carry-over!
+  {
+    const hP1 = createHost();
+    hP1.start("opt_a_toggle_shield", {
+      durationSec: 0.30,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      postStealWindowSec: 8.0,
+      initialNonVehicleSec: 2.5,
+      initialCleanDriveNoGpsSec: 21.85,
+    });
+    let maxR2Yell = 0.0;
+    let doneP1 = null;
+    for (let i = 0; i < 12; i++) {
+      const r = hP1.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.06, minimapDiff: 5.5, flowMagMean: 0.02,
+        minimapGpsConf: 0.0, roadFrac: 0.35,
+        audio: { npcYell: 0.80 },
+        bev: liveBev,
+      }));
+      if (r.done) { doneP1 = r.result; break; }
+      if (r.action.r2 > maxR2Yell) maxR2Yell = r.action.r2;
+    }
+    assert.ok(maxR2Yell >= 0.35, `postStealWindowSec + audio.npcYell must drive brisk getaway (>=0.35 on clear 14m road), got ${maxR2Yell}`);
+    assert.equal(doneP1 && doneP1.supervisor, "v230");
+    assert.equal(doneP1 && doneP1.reason, "retry_gps_lock", `initialCleanDriveNoGpsSec=21.85 must carry over and hit 22s retry_gps_lock, got ${JSON.stringify(doneP1)}`);
+    // Verify CBF still cuts r2=0 on <=2.25m wall even with postStealWindowSec + npcYell!
+    const hCbfYell = createHost();
+    hCbfYell.start("opt_a_toggle_shield", { durationSec: 0.15, causalVehicleLatch: true, vehicleConfirmedDriven: true, postStealWindowSec: 8.0 });
+    const rWall = hCbfYell.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.05,
+      audio: { npcYell: 0.90 },
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8a-flashocc-ane", cmdArcBlocked: true, cmdArcClearM: 1.5, bestFwdClearM: 1.5, staticCells: 300, fwdArcClearM: [1.5,1.5,1.5,1.5,1.5,1.5,1.5], revArcClearM: [0.5,0.5,0.5], bestRevClearM: 0.5 },
+    }));
+    assert.equal(rWall.action.r2, 0.0, "postStealWindowSec + npcYell MUST STILL obey bev_safety_cbf r2=0 on 1.5m wall!");
   }
 });
 

@@ -515,11 +515,30 @@
     const landBearing = mg && Number.isFinite(Number(mg.landBearing)) ? clamp(Number(mg.landBearing), -1.0, 1.0) : 0.0;
     const landConf = mg ? clamp(readFinite(mg.landConf, 0.0), 0.0, 1.0) : 0.0;
 
+    // FSM v230 Phase 1 — Live 360° BEV Topological Path Planner (`bev_topo_planner.js`) for on-foot escape:
+    // Routes cleanly out of 3-sided alcoves, fenced parking lots, and indoor garages without blind wall-bouncing!
+    let topoPed = null;
+    const topoModPed = globalThis.__FSM_BEV_TOPO__;
+    if (grid112 && topoModPed && typeof topoModPed.planBevTopology === "function" && opts.disableTopoPlanner !== true) {
+      topoPed = topoModPed.planBevTopology(grid112, {
+        gpsSteer: clamp(readFinite(opts.gpsSteer, 0.0), -1.0, 1.0),
+        isPedestrian: true,
+        indoorGarage: indoorGarage,
+        fenceBlockedLot: Boolean(opts.fenceBlockedLot === true),
+        rampBias: rampBias,
+        penalizeWalkedFlat: true,
+      });
+    }
+
     // If actively pinned against the hugged wall (`wpNow && handClearM < 1.15m`), immediately pivot away from it!
     if (wpNow && handClearM < 1.15) {
       let pinPivot = -hand;
       if (waterLeft >= 0.35 && waterRight < 0.20) pinPivot = 1;
       else if (waterRight >= 0.35 && waterLeft < 0.20) pinPivot = -1;
+      else if (topoPed && topoPed.ok && Math.abs(topoPed.exitBearingRad) >= 0.55) {
+        const tDir = topoPed.exitBearingRad >= 0 ? 1 : -1;
+        if (!((tDir < 0 && waterLeft >= 0.35) || (tDir > 0 && waterRight >= 0.35))) pinPivot = tDir;
+      }
       return {
         mode: "pivot",
         arcIdx: -1,
@@ -575,6 +594,14 @@
 
       if (indoorGarage && Math.abs(rampBias) >= 0.08) {
         score += 18.0 * (steer * rampBias);
+      }
+
+      if (topoPed && topoPed.ok) {
+        const absTopoBear = Math.abs(topoPed.exitBearingRad);
+        const topoWeight = absTopoBear >= 1.55
+          ? 28.0
+          : ((indoorGarage || arcs[3] < 4.0 || (absTopoBear < 0.70 && clr >= 6.0)) ? 32.0 : 22.0);
+        score += topoWeight * Math.cos(relRad - topoPed.exitBearingRad);
       }
 
       // True 2-phase Right-Hand Wall-Follower:
@@ -656,7 +683,13 @@
       let pivotDir = -hand; // Right-Hand Wall-Follower turns LEFT (-1) at a corner!
       if (waterLeft >= 0.35 && waterRight < 0.20) pivotDir = 1;
       else if (waterRight >= 0.35 && waterLeft < 0.20) pivotDir = -1;
-      else if (!wallAcquired && Math.abs(rightM - leftM) >= 1.5 && Math.max(leftM, rightM) >= 2.5) {
+      else if (topoPed && topoPed.ok && Math.abs(topoPed.exitBearingRad) >= 0.55) {
+        // Turn shortest direction straight toward the 360° topological exit!
+        const tDir = topoPed.exitBearingRad >= 0 ? 1 : -1;
+        if (!((tDir < 0 && waterLeft >= 0.35) || (tDir > 0 && waterRight >= 0.35))) {
+          pivotDir = tDir;
+        }
+      } else if (!wallAcquired && Math.abs(rightM - leftM) >= 1.5 && Math.max(leftM, rightM) >= 2.5) {
         // Before acquiring a wall, turn toward the wider flank if unblocked
         const flankDir = rightM > leftM ? 1 : -1;
         const flankProbe = grid ? grid.probeCellAtAngle(flankDir * 70.0 * DEG2RAD, 2.0) : { state: CELL_UNVISITED };
@@ -672,6 +705,31 @@
         cellState: bestCellState,
         openArcCount: openArcCount,
         pivotDir: pivotDir,
+        waterDanger: Boolean(waterAhead >= 0.25 || waterLeft >= 0.40 || waterRight >= 0.40),
+      };
+    }
+
+    // If 360° topological exit is squarely behind us (>=125°) while forward is a tight pocket (<4.2m),
+    // pivot cleanly toward the rear exit instead of stepping deeper into a dead-end bay!
+    if (
+      topoPed &&
+      topoPed.ok &&
+      topoPed.requiresReverse3Pt &&
+      Math.abs(topoPed.exitBearingRad) >= 2.15 &&
+      bestClear < 4.2 &&
+      arcs[3] < 3.5
+    ) {
+      let rearDir = topoPed.exitBearingRad >= 0 ? 1 : -1;
+      if (waterLeft >= 0.35 && waterRight < 0.20) rearDir = 1;
+      else if (waterRight >= 0.35 && waterLeft < 0.20) rearDir = -1;
+      return {
+        mode: "pivot",
+        arcIdx: -1,
+        steer: rearDir,
+        clearM: bestClear,
+        cellState: bestCellState,
+        openArcCount: openArcCount,
+        pivotDir: rearDir,
         waterDanger: Boolean(waterAhead >= 0.25 || waterLeft >= 0.40 || waterRight >= 0.40),
       };
     }
@@ -1247,11 +1305,17 @@
         vaultCooldownSec = Math.max(0.0, vaultCooldownSec - dt);
       }
 
-      // Choose next arc via Right-Hand Wall-Follower + Tremaux Breadcrumb Grid + BEV V3.7 walkedFlat + Garage Ramp bias
+      // Choose next arc via Right-Hand Wall-Follower + Tremaux Breadcrumb Grid + BEV V3.7 walkedFlat + Garage Ramp bias + BEV Topo
+      const pedGpsSteer = obs.targetSteer !== undefined
+        ? readFinite(obs.targetSteer, 0.0)
+        : (obs.route && obs.route.destBearing !== undefined ? readFinite(obs.route.destBearing, 0.0) : 0.0);
+      const pedFenceLot = Boolean(!indoorGarageActive && rf < 0.14);
       const decision = chooseMazeArc(bev, grid, mgNow, {
         grid112: grid112Now,
         indoorGarage: indoorGarageActive,
-        rampBias: indoorGarageActive ? computeGarageRampLightBias(obs) : 0.0,
+        fenceBlockedLot: pedFenceLot,
+        rampBias: (indoorGarageActive || pedFenceLot) ? computeGarageRampLightBias(obs) : 0.0,
+        gpsSteer: clamp(pedGpsSteer, -1.0, 1.0),
       });
 
       // Clean escape exit check (Step D) — never exit prematurely while still under dense indoor garage ceiling

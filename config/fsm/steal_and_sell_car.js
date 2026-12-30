@@ -4594,7 +4594,7 @@
                     let mOutR2 = 0.55;
                     let mOutL2 = 0;
                     let mOutTag = "pos:seated_vehicle_probe_fwd";
-                    const optHelpersMp = globalThis.__FSM_OPT_A_HELPERS__;
+                    const optHelpersMp = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
                     const bevMp = (ctx.obs.bev && typeof ctx.obs.bev === "object")
                       ? ctx.obs.bev
                       : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
@@ -6298,7 +6298,7 @@
             if (getawayBrakeCooldownSec > 0) {
               getawayBrakeCooldownSec = Math.max(0, getawayBrakeCooldownSec - gdtPre);
             }
-            const optHelpersG = globalThis.__FSM_OPT_A_HELPERS__;
+            const optHelpersG = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
             const bevG = (ctx.obs && ctx.obs.bev && typeof ctx.obs.bev === "object")
               ? ctx.obs.bev
               : ((ctx.obs && ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
@@ -6682,7 +6682,7 @@
                 break;
               }
               cycleYielded = true;
-              const optHRelay = globalThis.__FSM_OPT_A_HELPERS__;
+              const optHRelay = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
               const rawWakeAct = {
                 lx: 0,
                 ly: 0,
@@ -6737,7 +6737,7 @@
               const bevSet = (ctx.obs && ctx.obs.bev && typeof ctx.obs.bev === "object")
                 ? ctx.obs.bev
                 : ((ctx.obs && ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
-              const optHSet = globalThis.__FSM_OPT_A_HELPERS__;
+              const optHSet = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
               if (bevSet && optHSet && typeof optHSet.computeFinalBevSafetyCBF === "function") {
                 const cbfSet = optHSet.computeFinalBevSafetyCBF({
                   bev: bevSet,

@@ -1745,7 +1745,7 @@
           let surgeContL2 = 0;
           let surgeContTag = "pos:evade_police_surge_fwd";
           const bevSurgeCont = readObsBevEv(obs);
-          const optHSurgeCont = globalThis.__FSM_OPT_A_HELPERS__;
+          const optHSurgeCont = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
           if (bevSurgeCont && optHSurgeCont && typeof optHSurgeCont.computeFinalBevSafetyCBF === "function") {
             const hasEgoSurgeC = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
             const egoSurgeC = hasEgoSurgeC ? Number(obs.egoSpeed) : 0;
@@ -2479,7 +2479,7 @@
               let surgeOutL2 = 0;
               let surgeTag = "pos:evade_police_surge_fwd";
               const bevSurgeEv = readObsBevEv(obs);
-              const optHSurge = globalThis.__FSM_OPT_A_HELPERS__;
+              const optHSurge = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
               if (bevSurgeEv && optHSurge && typeof optHSurge.computeFinalBevSafetyCBF === "function") {
                 const cbfS = optHSurge.computeFinalBevSafetyCBF({
                   bev: bevSurgeEv, state: evadeCbfState, dt: dt,
@@ -3000,7 +3000,7 @@
         let evadeMpcButtons = [];
         let evadeMpcRevExempt = false;
         if (
-          s1 === "in_vehicle" &&
+          inVehicleNow &&
           bevEvPreMpc &&
           MPC_EV &&
           typeof MPC_EV.planLatticeMPC === "function" &&
@@ -3011,7 +3011,7 @@
             bevEvPreMpc.bev3dVoxelActive === true &&
             Array.isArray(bevEvPreMpc.fwdArcClearM) &&
             bevEvPreMpc.fwdArcClearM.length >= 7 &&
-            String(bevEvPreMpc.bevSubVersion || "").indexOf("3.7") === 0
+            (/^(3\.[6-9]|[4-9]\.)/).test(String(bevEvPreMpc.bevSubVersion || ""))
           );
           if (evMpcGrid !== null || evMpcV37Summary) {
             const evRevWinNow = getEvadeRevWinCumSec();
@@ -3041,7 +3041,7 @@
 
         // FSM v221 (#2144) + FSM v225c (#2276): Final-Stage BEV-First Hard Safety Envelope (CBF) inside `evade_police_drive`!
         let evadeCbfR2Cap = 1.0;
-        const optHelpersEv = globalThis.__FSM_OPT_A_HELPERS__;
+        const optHelpersEv = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
         if (optHelpersEv && typeof optHelpersEv.computeFinalBevSafetyCBF === "function") {
           const bevEv = bevEvPreMpc;
           const hasEgoEvCbf = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));

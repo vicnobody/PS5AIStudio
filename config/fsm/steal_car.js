@@ -1748,7 +1748,7 @@
             let pOutR2 = 0.55;
             let pOutL2 = 0;
             let pOutTag = "pos:seated_vehicle_probe_fwd";
-            const optHelpersPr = globalThis.__FSM_OPT_A_HELPERS__;
+            const optHelpersPr = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
             const bevPr = (pObs.bev && typeof pObs.bev === "object")
               ? pObs.bev
               : ((pObs.bev25cm && typeof pObs.bev25cm === "object") ? pObs.bev25cm : null);

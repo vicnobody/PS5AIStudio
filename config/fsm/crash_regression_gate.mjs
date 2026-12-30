@@ -4716,6 +4716,181 @@ function evaluateGate(id, name, metrics, checks) {
   ]);
 }
 
+// Gate 38 (FSM v230): Real E297 c06/c07 RON Gas-Station Pump-Island Topo Escape + `evade_police_sf` Unified CBF + `v230_driving_supervisor` Proof
+function runFixture38E297RonPumpTopoAndEvadeCbf() {
+  const rows = loadFixtureRows("38_e297_c06_c07_ron_pump_topo_cbf.jsonl.gz");
+  const pumpRows = rows.filter((r) => r.src === "e297_c07_ron_pump");
+  const evadeRows = rows.filter((r) => r.src === "e297_c07_evade_cbf");
+  const stats = {
+    topoOk: false,
+    topoReqRev3Pt: false,
+    topoRevSwingSign: 0,
+    mpcRevL2: 0,
+    evadeFrames: 0,
+    evadeBlk225: 0,
+    evadeBlk55: 0,
+    pumpFrames: 0,
+    pumpSupervisor: "",
+    pumpLegacyOverrideTicks: 0,
+    pumpBlk225: 0,
+    pumpBlk55: 0,
+    pumpMaxRevL2: 0,
+    pumpMax15sRevSec: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 38A: Exact E297 c06/c07 RON gas-station island topology (tanker ahead +2.5m, yellow pumps right +2.0m,
+  // painted white parking stripes enc=49 across apron, 10+m open apron behind, 4.5m open exit lane to the left!)
+  {
+    const { sandbox } = createSandbox();
+    const TOPO = sandbox.__FSM_BEV_TOPO__;
+    const MPC = sandbox.__FSM_LATTICE_MPC__;
+    const g = { data: new Uint8Array(112 * 64).fill(15), h: 112, w: 64 };
+    const fill = (x0, x1, y0, y1, code) => {
+      for (let fy = y0; fy <= y1; fy += 0.25) {
+        for (let lx = x0; lx <= x1; lx += 0.25) {
+          if (fy > 32 || fy < -12 || lx < -12 || lx > 12) continue;
+          const r = fy >= 8 ? Math.min(47, Math.max(0, ((32 - fy) * 2) | 0))
+            : (fy >= -4 ? 48 + Math.min(47, Math.max(0, ((8 - fy) * 4) | 0))
+            : 96 + Math.min(15, Math.max(0, ((-4 - fy) * 2) | 0)));
+          const c = lx < -6 ? Math.min(7, Math.max(0, ((lx + 12) * 1.3333333) | 0))
+            : (lx <= 6 ? 8 + Math.min(47, Math.max(0, ((lx + 6) * 4) | 0))
+            : 56 + Math.min(7, Math.max(0, ((lx - 6) * 1.3333333) | 0)));
+          g.data[r * 64 + c] = code;
+        }
+      }
+    };
+    fill(-6.5, 4.5, 2.4, 16.0, 80);   // Orange RON tanker + awning blocking front
+    fill(2.0, 11.5, -2.5, 16.0, 80);  // Yellow RON fuel pump island on right
+    fill(-4.0, -2.2, 0.5, 14.0, 80);  // Left curb pillar leaving open 10m rear apron & left exit lane behind-left
+    fill(-5.0, 1.5, -6.0, -1.5, 49);  // BEV V3.8a painted white parking stripes (enc=49 -> 0-penalty drivable!)
+    const tr = TOPO.planBevTopology(g, { gpsSteer: 0.0, indoorGarage: false, useCache: false });
+    stats.topoOk = Boolean(tr && tr.ok);
+    stats.topoReqRev3Pt = Boolean(tr && tr.requiresReverse3Pt);
+    stats.topoRevSwingSign = tr ? Number(tr.revSwingSign || 0) : 0;
+    const mSt = MPC.createMpcState();
+    for (let k = 0; k < 20; k++) {
+      const a = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0, roadFrac: 0.25,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8a-flashocc-ane",
+          grid: g.data, gridH: 112, gridW: 64,
+          cmdArcBlocked: true, cmdArcClearM: 1.0, bestFwdClearM: 1.2,
+          leftClearM: 1.5, rightClearM: 1.5, bestRevClearM: 8.5, revArcClearM: [8.0, 8.5, 6.0],
+          frontStaticMax: 0.72, staticCells: 650,
+        },
+      }, mSt, { enableRearPeek: false });
+      if (a.l2 > stats.mpcRevL2) stats.mpcRevL2 = Number(a.l2.toFixed(3));
+      if (a.r2 > 0.05 && a.l2 > 0.05) stats.r2l2++;
+    }
+  }
+
+  // Part 38B: Real E297 c07 f=1560..1675 `evade_police_sf` unified `bev_safety_cbf.js` enforcement (`0` blk225 & `0` blk55!)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("evade_police_sf")(ctx, { maxDurationSec: 20.0, causalVehicleLatch: true });
+    let lastT = null;
+    for (let i = 0; i < evadeRows.length; i++) {
+      const r = evadeRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.025;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt, s1: r.s1State || "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 1,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0), bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.evadeFrames++;
+      const r2 = Number(act.r2 || 0);
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC <= 2.25 && r2 > 0.01) stats.evadeBlk225++;
+        if (cC < 5.5 && r2 > 0.355) stats.evadeBlk55++;
+      }
+    }
+  }
+
+  // Part 38C: Real E297 c07 f=100..240 RON pump lot replayed through `opt_a_toggle_shield` -> executes `v230_driving_supervisor.js`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 2.2, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false, exitOnFootFrames: 200,
+    });
+    let lastT = null, simT = 0;
+    const revWin = [];
+    for (let i = 0; i < pumpRows.length; i++) {
+      const r = pumpRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt, s1: r.s1State || "in_vehicle", engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0), bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        stats.pumpSupervisor = String((st.value && st.value.supervisor) || "");
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.pumpFrames++;
+      simT += dt;
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      const l2 = Number(act.l2 || 0);
+      if (/corridor_sf_drive|cruise_floor|guardrail_escape_detour|camera_align|proactive_depth_avoid/.test(tg)) {
+        stats.pumpLegacyOverrideTicks++;
+      }
+      if (l2 > 0.05 && /reverse|rev_escape|stuck_rev/.test(tg)) {
+        if (l2 > stats.pumpMaxRevL2) stats.pumpMaxRevL2 = Number(l2.toFixed(3));
+        revWin.push({ t: simT, dt });
+      }
+      while (revWin.length > 0 && revWin[0].t < simT - 15.0) revWin.shift();
+      let ws = 0;
+      for (let wi = 0; wi < revWin.length; wi++) ws += revWin[wi].dt;
+      if (ws > stats.pumpMax15sRevSec) stats.pumpMax15sRevSec = Number(ws.toFixed(2));
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC <= 2.25 && r2 > 0.01) stats.pumpBlk225++;
+        if (cC < 5.5 && r2 > 0.355) stats.pumpBlk55++;
+      }
+    }
+  }
+  return stats;
+}
+
+// Gate 38: FSM v230 Real E297 c06/c07 RON Pump Topo Escape + `evade_police_sf` Unified CBF + `v230_driving_supervisor`
+{
+  const m = runFixture38E297RonPumpTopoAndEvadeCbf();
+  evaluateGate("38", "E297 c06/c07 RON pump topo + evade CBF + v230", m, [
+    ["topoOk == true", m.topoOk === true, `got ${m.topoOk}`],
+    ["topoReqRev3Pt == true", m.topoReqRev3Pt === true, `got ${m.topoReqRev3Pt}`],
+    ["topoRevSwingSign == +1 (swing left)", m.topoRevSwingSign === 1, `got ${m.topoRevSwingSign}`],
+    ["mpcRevL2 in [0.20..0.44]", m.mpcRevL2 >= 0.20 && m.mpcRevL2 <= 0.44, `got ${m.mpcRevL2}`],
+    ["evadeFrames >= 80", m.evadeFrames >= 80, `got ${m.evadeFrames}`],
+    ["evadeBlk225 == 0", m.evadeBlk225 === 0, `got ${m.evadeBlk225}`],
+    ["evadeBlk55 == 0", m.evadeBlk55 === 0, `got ${m.evadeBlk55}`],
+    ["pumpFrames >= 80", m.pumpFrames >= 80, `got ${m.pumpFrames}`],
+    ["pumpSupervisor == v230", m.pumpSupervisor === "v230", `got ${m.pumpSupervisor}`],
+    ["pumpLegacyOverrideTicks == 0", m.pumpLegacyOverrideTicks === 0, `got ${m.pumpLegacyOverrideTicks}`],
+    ["pumpBlk225 == 0", m.pumpBlk225 === 0, `got ${m.pumpBlk225}`],
+    ["pumpBlk55 == 0", m.pumpBlk55 === 0, `got ${m.pumpBlk55}`],
+    ["pumpMaxRevL2 <= 0.44", m.pumpMaxRevL2 <= 0.44, `got ${m.pumpMaxRevL2}`],
+    ["pumpMax15sRevSec <= 4.55", m.pumpMax15sRevSec <= 4.55, `got ${m.pumpMax15sRevSec}s`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -4795,6 +4970,8 @@ for (const r of results) {
     detail = `entry[tri=${m.entryTriTicks},swp=${m.entrySweepTicks},sq=${m.entrySquarePresses},ok=${m.entryStolenOk}] retry[tri=${m.retryTriTicks},swp=${m.retrySweepTicks},sq=${m.retrySquarePresses},ok=${m.retryStolenOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "37") {
     detail = `c05[f=${m.c05Frames},dryInt=${m.dryInWaterInterrupts},survW=${m.survFalseWaterHits},swAbort=${m.swimDryAbortSec}s] 1wall[p=${m.singleWallPitchTicks},pivL=${m.singleWallPivotLeftTicks},wlk=${m.singleWallWalkoutTicks}] trkR=${m.trackRightBiasTicks} realW=${m.realWaterInterruptOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "38") {
+    detail = `topo[ok=${m.topoOk},rev3=${m.topoReqRev3Pt},sw=${m.topoRevSwingSign},l2=${m.mpcRevL2}] ev[f=${m.evadeFrames},blk=${m.evadeBlk225}/${m.evadeBlk55}] v230[f=${m.pumpFrames},sup=${m.pumpSupervisor},leg=${m.pumpLegacyOverrideTicks},blk=${m.pumpBlk225}/${m.pumpBlk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
