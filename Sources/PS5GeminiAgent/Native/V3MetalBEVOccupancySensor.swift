@@ -73,6 +73,52 @@ public struct V3BEV25cmTrack: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - BEV V3.8e Locked Target Beacon (`car` | `waypoint` | `paynspray`)
+
+public struct V3BEVLockedTarget: Codable, Equatable, Sendable {
+    public let active: Bool
+    public let fwdM: Double
+    public let latM: Double
+    public let kind: String   // "car" | "waypoint" | "paynspray"
+    public let label: String
+
+    public init(
+        active: Bool = false,
+        fwdM: Double = 0.0,
+        latM: Double = 0.0,
+        kind: String = "",
+        label: String = ""
+    ) {
+        let validCoords = fwdM.isFinite && latM.isFinite
+        self.active = active && validCoords
+        self.fwdM = validCoords ? max(-12.0, min(32.0, fwdM)) : 0.0
+        self.latM = validCoords ? max(-12.0, min(12.0, latM)) : 0.0
+        let cleanKind = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanKind == "car" || cleanKind == "waypoint" || cleanKind == "paynspray" {
+            self.kind = cleanKind
+        } else {
+            self.kind = self.active ? "waypoint" : ""
+        }
+        self.label = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static let empty = V3BEVLockedTarget()
+
+    private static func r2(_ v: Double) -> Double {
+        v.isFinite ? (v * 100.0).rounded() / 100.0 : 0.0
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "active": active,
+            "fwdM": Self.r2(fwdM),
+            "latM": Self.r2(latM),
+            "kind": kind,
+            "label": label
+        ]
+    }
+}
+
 // MARK: - Shadow / Advisory Snapshot (`bev25cm` in `/api/v3/status`, `telemetry.jsonl`, `ctx.obs.bev`)
 
 public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
@@ -147,6 +193,9 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
     public let flashOccStripeCells: Int
     public let flashOccCarCells: Int
     public let flashOccPoleCells: Int
+    // BEV V3.8e (#2521): Explicit On-Foot vs In-Vehicle mode + Locked Target Beacon (`car` / `waypoint` / `paynspray`)
+    public let isOnFootMode: Bool
+    public let lockedTarget: V3BEVLockedTarget
 
     public init(
         frontStaticMax: Double = 0.0,
@@ -211,7 +260,9 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
         flashOccAneMs: Double = 0.0,
         flashOccStripeCells: Int = 0,
         flashOccCarCells: Int = 0,
-        flashOccPoleCells: Int = 0
+        flashOccPoleCells: Int = 0,
+        isOnFootMode: Bool = false,
+        lockedTarget: V3BEVLockedTarget = .empty
     ) {
         self.frontStaticMax = frontStaticMax.isFinite ? max(0.0, min(1.0, frontStaticMax)) : 0.0
         self.leftClearM = leftClearM.isFinite ? max(0.0, min(32.0, leftClearM)) : 0.0
@@ -278,6 +329,8 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
         self.flashOccStripeCells = max(0, flashOccStripeCells)
         self.flashOccCarCells = max(0, flashOccCarCells)
         self.flashOccPoleCells = max(0, flashOccPoleCells)
+        self.isOnFootMode = isOnFootMode
+        self.lockedTarget = lockedTarget
     }
 
     public static let empty = V3BEV25cmSnapshot()
@@ -355,7 +408,9 @@ public struct V3BEV25cmSnapshot: Codable, Equatable, Sendable {
             "flashOccStripeCells": flashOccStripeCells,
             "flashOccCarCells": flashOccCarCells,
             "flashOccPoleCells": flashOccPoleCells,
-            "bevSidecarVersion": flashOccActive ? FlashOccM4Sidecar.sidecarVersionTag : "none"
+            "bevSidecarVersion": flashOccActive ? FlashOccM4Sidecar.sidecarVersionTag : "none",
+            "isOnFoot": isOnFootMode,
+            "lockedTarget": lockedTarget.toDictionary()
         ]
         if includeGridBase64, let b64 = grid112x64Base64, !b64.isEmpty {
             out["grid112x64Base64"] = b64
@@ -538,6 +593,8 @@ public struct V3BEV25cmGridFrame: Sendable {
             "encoding": "u8_v37: 0=empty,1..47=road,48=walked_flat,49=paint_stripe,50..99=static_3d,100..149=dyn_3d,150..199=water,200..219=mm_bldg,220..229=low_curb,230..244=overhead_3d,245..255=l5_contact",
             "timestampSec": timestampSec,
             "bev25cm": snapshot.toDictionary(),
+            "isOnFoot": snapshot.isOnFootMode,
+            "lockedTarget": snapshot.lockedTarget.toDictionary(),
             "grid112x64Base64": base64Grid112x64(),
             "parallaxMaskBase64": Data(parallaxMask112x64).base64EncodedString()
         ]
@@ -654,8 +711,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     public static let fxPx: Float = Float((256.0 * 0.5) / tan(68.0 * Double.pi / 360.0)) // 189.7678
     public static let fyPx: Float = fxPx
     public static let cxPx: Float = 127.5
-    public static let camHeightM: Float = 2.15
-    public static let camBehindEgoM: Float = 4.50
+    public static let camHeightM: Float = 2.25          // BEV V3.8e: In-Vehicle chase-cam height (`2.25m` vs `1.55m` on foot)
+    public static let camBehindEgoM: Float = 5.05       // BEV V3.8e: In-Vehicle chase-cam pull-back (`5.05m` vs `2.38m` on foot)
+    public static let camHeightOnFootM: Float = 1.55    // BEV V3.8e: On-Foot over-shoulder height
+    public static let camBehindOnFootM: Float = 2.38    // BEV V3.8e: On-Foot close over-shoulder pull-back
+    public static let egoHalfWOnFootM: Float = 0.45     // BEV V3.8e: Pedestrian shoulder half-width
+    public static let egoHalfLOnFootM: Float = 0.50     // BEV V3.8e: Pedestrian body half-length
     public static let tauStaticSec: Double = 6.0          // Inside-FOV static decay (with active ray-carving!)
     public static let tauOutsideStaticSec: Double = 600.0 // BEV V3.7 Near-infinite outside-FOV 64m memory!
     public static let tauDynamicSec: Double = 0.45        // Moving traffic/pedestrians fast decay everywhere
@@ -938,6 +999,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     private var emaVisualYawRadS: Double = 0.0
     private var gyroMissedFrames: Int = 0
     private var onFootHoldSec: Double = 0.0
+    private var lastIsOnFootMode: Bool? = nil
     private let gmagBuf: MTLBuffer?            // 256*144 * Float
     private let flowL2Buf: MTLBuffer?          // 64*36 * SIMD2<Float>
     private let flowL1Buf: MTLBuffer?          // 128*72 * SIMD2<Float>
@@ -1052,6 +1114,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     constant float LAT_HALF_M = 12.0f;
     constant float EGO_HALF_W_M = 1.0f;
     constant float EGO_HALF_L_M = 2.25f;
+    constant float EGO_HALF_W_ONFOOT_M = 0.45f;
+    constant float EGO_HALF_L_ONFOOT_M = 0.50f;
 
     constant uint SEM_H = 144u;
     constant uint SEM_W = 256u;
@@ -1064,20 +1128,22 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     constant float FY_PX = 189.76782f;
     constant float CX_PX = 127.5f;
     constant float CY_PX = 72.0f;
-    constant float CAM_HEIGHT_M = 2.15f;
-    constant float CAM_BEHIND_EGO_M = 4.50f;
+    constant float CAM_HEIGHT_M = 2.25f;        // BEV V3.8e: In-Vehicle chase-cam height (`2.25m` vs `1.55m` on foot)
+    constant float CAM_BEHIND_EGO_M = 5.05f;    // BEV V3.8e: In-Vehicle chase-cam pull-back (`5.05m` vs `2.38m` on foot)
+    constant float CAM_HEIGHT_ONFOOT_M = 1.55f;
+    constant float CAM_BEHIND_ONFOOT_M = 2.38f;
     constant float BELOW_HOR_MIN_RAD = 0.034906585f; // 2.0 deg
     constant float DET_LOGIT_THRESH = -0.6190392f;   // sigmoid = 0.35
 
-    // P3 + BEV V3.5 64x96x8 Wide-Range 32m×±12m 3D Voxel Log-Odds Bayesian constants
+    // P3 + BEV V3.8e 64x112x8 Wide-Range 32m×±12m 3D Voxel Log-Odds Bayesian constants
     constant float LO_BIAS = -1.10f;
     constant float LO_MIN = -3.50f;
     constant float LO_MIN_FAR = -1.00f;          // #1904/#2115: far [8..32m] & outer [±6..±12m] negative floor (zero seam debt!)
     constant float LO_MAX = 4.20f;
     constant float LO_MAX_DYN = 2.40f;
-    constant float LO_VOX_STATIC_HIT = 1.95f;
-    constant float LO_VOX_STATIC_HIT_FAR = 1.50f;
-    constant float LO_VOX_STATIC_HIT_OUTER = 1.45f;
+    constant float LO_VOX_STATIC_HIT = 1.65f;    // BEV V3.8e: relaxed single-frame clutter sensitivity (2-frame solid lock!)
+    constant float LO_VOX_STATIC_HIT_FAR = 1.40f;
+    constant float LO_VOX_STATIC_HIT_OUTER = 1.35f;
     constant float LO_VOX_STATIC_HIT_ULTRAFAR = 1.25f; // #2115: ultra-far [+16..+32m] conservative 2-frame lock
     constant float LO_LOW_CURB_HIT = 1.80f;
     constant float LO_VOX_DYN_HIT = 1.95f;
@@ -1319,10 +1385,13 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         return log(c / (1.0f - c));
     }
 
-    inline bool isStaticExclBase(float u, float v) {
+    inline bool isStaticExclBase(float u, float v, uint isOnFoot = 0u) {
         bool minimap = (u < 65.28f) && (v >= 92.16f);
-        bool egoA = (u >= 87.04f) && (u <= 168.96f) && (v >= 87.12f);
-        bool egoB = (u >= 76.80f) && (u <= 179.20f) && (v >= 104.40f);
+        // BEV V3.8e: Wider ego-vehicle chase self-mask in vehicle (`u ∈ [82..174], v >= 86.5`) vs compact on-foot (`avatarBox`)!
+        bool egoA = (isOnFoot == 0u)
+            ? ((u >= 82.0f) && (u <= 174.0f) && (v >= 86.5f))
+            : ((u >= 87.04f) && (u <= 168.96f) && (v >= 87.12f));
+        bool egoB = (u >= 74.0f) && (u <= 182.0f) && (v >= 103.5f);
         return minimap || egoA || egoB;
     }
 
@@ -1332,7 +1401,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     }
 
     inline bool isAnalyticExcl(float u, float v, const device BEVState& st, uint isOnFoot = 0u) {
-        if (isStaticExclBase(u, v)) return true;
+        if (isStaticExclBase(u, v, isOnFoot)) return true;
         if (isOnFoot != 0u && isOnFootAvatarBox(u, v)) return true;
         if (st.hasEgoBox != 0u) {
             if (u >= st.egoU0 && u <= st.egoU1 && v >= st.egoV0) return true;
@@ -1340,24 +1409,40 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         return false;
     }
 
-    // Wide-range pitch-aware ground raycast `(u, v) -> (fwdM, latM, zIpm)`:
-    //   - Normal driving (`pitchRad >= -0.349066f`, i.e. `pitchDeg >= -20°`): 100.0% BIT-IDENTICAL flat-horizon pinhole math!
-    //   - Steep top-down bird's-eye (`pitchDeg in [-70°, -20°)`): exact 3D spherical-boom orbital camera rotation (ZERO tan() blowup!).
-    inline bool projectPixelToGround(float fu, float fv, const device BEVState& st, thread float& outFwd, thread float& outLat, thread float& outZ) {
+    inline float effCamHeightM(uint isOnFoot) {
+        return (isOnFoot != 0u) ? CAM_HEIGHT_ONFOOT_M : CAM_HEIGHT_M;
+    }
+
+    inline float effCamBehindM(uint isOnFoot) {
+        return (isOnFoot != 0u) ? CAM_BEHIND_ONFOOT_M : CAM_BEHIND_EGO_M;
+    }
+
+    inline float effEgoHalfWM(uint isOnFoot) {
+        return (isOnFoot != 0u) ? EGO_HALF_W_ONFOOT_M : EGO_HALF_W_M;
+    }
+
+    inline float effEgoHalfLM(uint isOnFoot) {
+        return (isOnFoot != 0u) ? EGO_HALF_L_ONFOOT_M : EGO_HALF_L_M;
+    }
+
+    // Wide-range pitch-aware ground raycast `(u, v) -> (fwdM, latM, zIpm)` with BEV V3.8e On-Foot vs In-Vehicle camera pull-back separation:
+    inline bool projectPixelToGround(float fu, float fv, const device BEVState& st, thread float& outFwd, thread float& outLat, thread float& outZ, uint isOnFoot = 0u) {
+        float camH = effCamHeightM(isOnFoot);
+        float camBack = effCamBehindM(isOnFoot);
         if (st.pitchRad >= -0.34906585f) {
             float thetaY = atan((fv - st.vHor) / FY_PX);
             if (thetaY <= BELOW_HOR_MIN_RAD) return false;
-            float zIpm = CAM_HEIGHT_M / tan(thetaY);
+            float zIpm = camH / tan(thetaY);
             outZ = zIpm;
-            outFwd = zIpm - CAM_BEHIND_EGO_M;
+            outFwd = zIpm - camBack;
             outLat = ((fu - CX_PX) / FX_PX) * zIpm;
             return true;
         }
         float alpha = clamp(-st.pitchRad, 0.34906585f, 1.22173048f); // 20..70 deg downward
         float ca = cos(alpha);
         float sa = sin(alpha);
-        float hCam = CAM_HEIGHT_M + 3.85f * sa;
-        float dBoom = CAM_BEHIND_EGO_M * ca;
+        float hCam = camH + 3.85f * sa;
+        float dBoom = camBack * ca;
         float rx = (fu - CX_PX) / FX_PX;
         float ry = (fv - (float(SEM_H) * 0.41f)) / FY_PX;
         float rayDown = ry * ca + sa;
@@ -1370,21 +1455,23 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         return true;
     }
 
-    // Wide-range inverse 3D voxel back-projection `(latM, fwdM, hM) -> (uProj, vProj, zCamEff)`
-    inline bool projectVoxelToPixel(float latM, float fwdM, float hM, const device BEVState& st, thread float& uProj, thread float& vProj, thread float& zCamEff) {
+    // Wide-range inverse 3D voxel back-projection `(latM, fwdM, hM) -> (uProj, vProj, zCamEff)` with BEV V3.8e On-Foot vs In-Vehicle camera separation
+    inline bool projectVoxelToPixel(float latM, float fwdM, float hM, const device BEVState& st, thread float& uProj, thread float& vProj, thread float& zCamEff, uint isOnFoot = 0u) {
+        float camH = effCamHeightM(isOnFoot);
+        float camBack = effCamBehindM(isOnFoot);
         if (st.pitchRad >= -0.34906585f) {
-            float zCam = fwdM + CAM_BEHIND_EGO_M;
-            if (zCam < 2.0f) return false;
+            float zCam = fwdM + camBack;
+            if (zCam < (isOnFoot != 0u ? 1.15f : 2.0f)) return false;
             uProj = CX_PX + FX_PX * (latM / zCam);
-            vProj = st.vHor + FY_PX * ((CAM_HEIGHT_M - hM) / zCam);
+            vProj = st.vHor + FY_PX * ((camH - hM) / zCam);
             zCamEff = zCam;
             return true;
         }
         float alpha = clamp(-st.pitchRad, 0.34906585f, 1.22173048f);
         float ca = cos(alpha);
         float sa = sin(alpha);
-        float hCam = CAM_HEIGHT_M + 3.85f * sa;
-        float dBoom = CAM_BEHIND_EGO_M * ca;
+        float hCam = camH + 3.85f * sa;
+        float dBoom = camBack * ca;
         float dzFwd = fwdM + dBoom;
         float dyDown = hCam - hM;
         float cz = dzFwd * ca + dyDown * sa;
@@ -1429,8 +1516,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         return clamp(int(GRID_H_FAR + GRID_H_NEAR) + int((FWD_REAR_SPLIT_M - fwd) / CELL_FAR_M), int(GRID_H_FAR + GRID_H_NEAR), int(GRID_H) - 1);
     }
 
-    inline bool isInCameraFOV(float latM, float fwdM) {
-        return (fwdM > 0.25f) && (fabs(latM) <= (0.72f * (fwdM + CAM_BEHIND_EGO_M) + 0.35f));
+    inline bool isInCameraFOV(float latM, float fwdM, uint isOnFoot = 0u) {
+        float camBack = effCamBehindM(isOnFoot);
+        return (fwdM > 0.25f) && (fabs(latM) <= (0.72f * (fwdM + camBack) + 0.35f));
     }
 
     // Exact 5-piece continuous dual-resolution lateral coordinate transforms (`0.00000000` seam error across ±6.0m!)
@@ -1672,7 +1760,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         // Phase 1: Parallel scan of upper distant skyline (`u = 16..238 step 4` [56], `v = 8..52 step 2` [23] = 1288 candidates)
         const float invW = 1.0f / float(SEM_W);
         const float invH = 1.0f / float(SEM_H);
-        const float rBoom = (u.isOnFoot != 0u) ? 2.38f : CAM_BEHIND_EGO_M;
+        const float rBoom = effCamBehindM(u.isOnFoot);
         const float kSafe = max(st->kScale, 3.5f);
         const uint cols = 56u;
         const uint rows = 23u;
@@ -2153,6 +2241,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         uint rdRows = uint(max(1, (int(SEM_H - 6u) - vRdMin) / 2 + 1));
         uint totalRd = rdRows * rotCols;
 
+        const float camHPar = effCamHeightM(u.isOnFoot);
+        const float zGMinPar = (u.isOnFoot != 0u) ? 2.8f : 4.5f;
         uint rCnt = 0u;
         for (uint k = lid; k < totalRd; k += 256u) {
             uint rr = k / rotCols;
@@ -2162,11 +2252,11 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             if (uPx >= SEM_W - 4u || vPx >= SEM_H - 4u) continue;
             float fu = float(uPx);
             float fv = float(vPx);
-            if (isParallaxExcluded(fu, fv, st)) continue;
+            if (isParallaxExcluded(fu, fv, st, u.isOnFoot)) continue;
             float dvH = fv - st.vHor;
             if (dvH <= 2.5f) continue;
-            float zG = (CAM_HEIGHT_M * FY_PX) / dvH;
-            if (zG < 4.5f || zG > 16.5f) continue;
+            float zG = (camHPar * FY_PX) / dvH;
+            if (zG < zGMinPar || zG > 16.5f) continue;
             uint idx = vPx * SEM_W + uPx;
             float4 fl = flowL0[idx];
             if (fl.z > 0.085f || fl.w < 25.0f || gmagBuf[idx] < (4.5f / 255.0f)) continue;
@@ -2203,8 +2293,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 if (isParallaxExcluded(fu, fv, st, u.isOnFoot)) continue;
                 float dvH = fv - st.vHor;
                 if (dvH <= 2.5f) continue;
-                float zG = (CAM_HEIGHT_M * FY_PX) / dvH;
-                if (zG < 4.5f || zG > (tgUseFb == 0u ? 16.5f : 14.0f)) continue;
+                float zG = (camHPar * FY_PX) / dvH;
+                if (zG < zGMinPar || zG > (tgUseFb == 0u ? 16.5f : 14.0f)) continue;
                 uint idx = vPx * SEM_W + uPx;
                 float4 fl = flowL0[idx];
                 if (fl.z > 0.085f || fl.w < 25.0f || gmagBuf[idx] < (4.5f / 255.0f)) continue;
@@ -2287,7 +2377,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             uint orbActive = 0u;
             if (u.orbitalAllowed != 0u && (fabs(u.rxNormIn) >= 0.10f || fabs(wy) >= 0.012f)) {
                 if (fabs(wy) >= 0.012f && fabs(tx) < 0.08f) {
-                    tx = clamp(-CAM_BEHIND_EGO_M * wy, -1.5f, 1.5f);
+                    tx = clamp(-effCamBehindM(u.isOnFoot) * wy, -1.5f, 1.5f);
                 }
                 if (fabs(tx) >= 0.08f || fabs(wy) >= 0.012f) {
                     orbActive = 1u;
@@ -2360,7 +2450,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
 
         float dvH = fv - st.vHor;
         if (dvH <= 2.5f) return; // #2120 Guardrail: strictly below horizon -> 0 viaduct-ceiling/overpass/sky FP!
-        float zGround = (CAM_HEIGHT_M * FY_PX) / dvH;
+        float camHPar = effCamHeightM(u.isOnFoot);
+        float zGround = (camHPar * FY_PX) / dvH;
 
         // Epipolar vector `e = (-FX*Tx + (u-CX)*Tz, -FY*Ty + (v-vHor)*Tz)`
         float ex = -FX_PX * parSt.tx + (fu - CX_PX) * parSt.tz;
@@ -2387,9 +2478,11 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         if (duExc < 0.90f || duExc < (0.28f * uGround)) return;
 
         float zPar = emag / max(uPar, 0.35f);
-        float hPar = CAM_HEIGHT_M - zPar * (dvH / FY_PX);
-        if (zPar < 4.2f || zPar > 18.5f) return;
-        if (hPar < 0.35f || hPar > 1.75f) return; // #2120: strictly <= 1.75m below 2.15m horizon!
+        float hPar = camHPar - zPar * (dvH / FY_PX);
+        float zParMin = (u.isOnFoot != 0u) ? 2.6f : 4.2f;
+        float hParMax = (u.isOnFoot != 0u) ? 1.35f : 1.75f;
+        if (zPar < zParMin || zPar > 18.5f) return;
+        if (hPar < 0.35f || hPar > hParMax) return; // #2120 / V3.8e: strictly below horizon (1.35m on foot vs 1.75m in vehicle)!
         if (zPar > (0.72f * zGround)) return;
 
         // Extra caution on very high-confidence road pixels (rejects lane-paint/shadow shimmer!)
@@ -2417,6 +2510,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         device atomic_uint* parVoxCnt [[buffer(3)]],
         device atomic_uint* parVoxDynCnt [[buffer(4)]],
         device atomic_uint* parVoxConfU [[buffer(5)]],
+        constant BEVUniforms& u [[buffer(6)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
         if (gid.x >= SEM_W || gid.y >= SEM_H) return;
@@ -2442,11 +2536,11 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
         cleanDepth[px] = zP;
 
-        // Splat into `64x96x4` (`bins 1..4`) voxel hit counters strictly inside `[0.40..16.0m)` & outside ego hood!
-        float fwdP = zP - CAM_BEHIND_EGO_M;
+        // Splat into `64x96x4` (`bins 1..4`) voxel hit counters strictly inside `[0.40..16.0m)` & outside ego body!
+        float fwdP = zP - effCamBehindM(u.isOnFoot);
         float latP = ((float(gid.x) - CX_PX) / FX_PX) * zP;
         if (fwdP < 0.40f || fwdP >= 16.0f || latP < -LAT_HALF_M || latP >= LAT_HALF_M) return;
-        if (fwdP < 2.65f && fabs(latP) < 1.35f) return;
+        if (fwdP < (effEgoHalfLM(u.isOnFoot) + 0.40f) && fabs(latP) < (effEgoHalfWM(u.isOnFoot) + 0.35f)) return;
 
         int r = fwdToRowIdx(fwdP);
         int c = latToColIdx(latP);
@@ -2731,7 +2825,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
 
         float xNew = colToLatM(gid.x);
         float yNew = rowToFwdM(gid.y);
-        bool inFov = isInCameraFOV(xNew, yNew);
+        bool inFov = isInCameraFOV(xNew, yNew, u.isOnFoot);
         float decS = inFov ? u.decStatic : u.decStaticOut;
         float decR = inFov ? u.decRoad : u.decRoadOut;
         float decP = inFov ? u.decParallax : u.decParallaxOut;
@@ -2818,7 +2912,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         float latM = dxW * cH - dyW * sH;
         float fwdM = dxW * sH + dyW * cH;
 
-        bool inFov = isInCameraFOV(latM, fwdM) && (fwdM < 12.5f);
+        bool inFov = isInCameraFOV(latM, fwdM, u.isOnFoot) && (fwdM < 12.5f);
         float rStamp = u.walkedFlatStampRadiusM;
         bool inStampDisc = (rStamp > 0.05f && (latM * latM + fwdM * fwdM) <= (rStamp * rStamp));
         // BEV V3.8d Physical-Truth Grounding:
@@ -3142,7 +3236,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             uint px = gid.y * SEM_W + gid.x;
             float fu = float(gid.x);
             float fv = float(gid.y);
-            bool onFootBodyOrHoodPix = (u.isOnFoot != 0u) && (isStaticExclBase(fu, fv) || isOnFootAvatarBox(fu, fv));
+            bool onFootBodyOrHoodPix = (u.isOnFoot != 0u) && (isStaticExclBase(fu, fv, u.isOnFoot) || isOnFootAvatarBox(fu, fv));
             bool earlyExcl = (u.isOnFoot != 0u) ? (fu < 65.28f && fv >= 92.16f) : isAnalyticExcl(fu, fv, st, 0u);
             if (earlyExcl) {
                 outSemCls[px] = 0u;
@@ -3200,20 +3294,21 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         float fwdG = 0.0f;
                         float latG = 0.0f;
                         float zIpm = 99.0f;
-                        bool belowHor = projectPixelToGround(fu, fv, st, fwdG, latG, zIpm);
+                        bool belowHor = projectPixelToGround(fu, fv, st, fwdG, latG, zIpm, u.isOnFoot);
 
                         uchar lowCurbBit = 0u;
                         if (belowHor && roadProb < 0.15f && prob >= 0.60f && (bestCls == SEM_WALL || bestCls == SEM_OTHER)) {
                             float dLC = readScalar(depBuf, gid.y * u.depStrideH + gid.x * u.depStrideW, u.depIsFP16);
                             if (dLC >= 0.28f) {
                                 float dGroundLC = clamp(st.kScale / max(zIpm, 1.5f), 0.0f, 1.0f);
-                                float excMin = (bestCls == SEM_WALL) ? 0.14f : 0.20f;
+                                float excMin = (bestCls == SEM_WALL) ? 0.125f : 0.20f;
                                 if ((dLC - dGroundLC) >= excMin) {
                                     lowCurbBit = 64u;
                                 }
                             }
                         }
-                        outSemCls[px] = uchar(bestCls | (roadProb >= 0.25f ? 32u : 0u) | lowCurbBit | (roadProb >= 0.35f ? 128u : 0u));
+                        uchar fgCandBit = (roadProb < 0.25f && (bestCls == SEM_WALL || bestCls == SEM_OTHER || bestCls == SEM_VEG || bestCls == SEM_VEHICLE)) ? 16u : 0u;
+                        outSemCls[px] = uchar(bestCls | fgCandBit | (roadProb >= 0.25f ? 32u : 0u) | lowCurbBit | (roadProb >= 0.35f ? 128u : 0u));
 
                         if (bestCls == SEM_VEHICLE && gid.x >= 77u && gid.x <= 179u && gid.y >= 46u && gid.y < 87u) {
                             float dVeh = readScalar(depBuf, gid.y * u.depStrideH + gid.x * u.depStrideW, u.depIsFP16);
@@ -3226,7 +3321,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                             atomic_fetch_add_explicit(&tgRoadRow[tid.y], 1u, memory_order_relaxed);
                             if (belowHor) {
                                 float d = readScalar(depBuf, gid.y * u.depStrideH + gid.x * u.depStrideW, u.depIsFP16);
-                                if (zIpm >= 5.0f && zIpm <= 18.0f && d > 0.08f) {
+                                float zKMin = (u.isOnFoot != 0u) ? 3.0f : 5.0f;
+                                if (zIpm >= zKMin && zIpm <= 18.0f && d > 0.08f) {
                                     float kObs = zIpm * d;
                                     if (kObs >= 2.0f && kObs <= 18.0f) {
                                         uint bin = min(63u, uint(((kObs - 2.0f) / 16.0f) * 64.0f));
@@ -3242,14 +3338,15 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                     atomic_fetch_add_explicit(&tgPitch[4], uint(vn * d * 1024.0f + 0.5f), memory_order_relaxed);
                                     atomic_fetch_add_explicit(&tgPitch[5], uint(d * d * 1024.0f + 0.5f), memory_order_relaxed);
                                 }
-                                if (zIpm >= 2.5f && zIpm <= (CAM_BEHIND_EGO_M + FWD_MAX_M + 1.0f)) {
+                                float maxZRoad = effCamBehindM(u.isOnFoot) + FWD_MAX_M;
+                                if (zIpm >= 2.5f && zIpm <= (maxZRoad + 1.0f)) {
                                     if (fwdG >= FWD_MIN_M && fwdG < FWD_MAX_M && latG >= -LAT_HALF_M && latG < LAT_HALF_M) {
                                         int r = fwdToRowIdx(fwdG);
                                         int c = latToColIdx(latG);
                                         atomicMaxScaled(instRoad, r, c, prob);
                                     }
-                                } else if (prob >= 0.65f && zIpm > (CAM_BEHIND_EGO_M + FWD_MAX_M) && zIpm <= 48.0f) {
-                                    float lat32 = ((fu - CX_PX) / FX_PX) * (CAM_BEHIND_EGO_M + FWD_MAX_M);
+                                } else if (prob >= 0.65f && zIpm > maxZRoad && zIpm <= 48.0f) {
+                                    float lat32 = ((fu - CX_PX) / FX_PX) * maxZRoad;
                                     if (lat32 >= -LAT_HALF_M && lat32 < LAT_HALF_M) {
                                         int c32 = latToColIdx(lat32);
                                         atomic_fetch_add_explicit(&histBuf[HIST_FAR_ROAD_OFF + uint(c32)], 1u, memory_order_relaxed);
@@ -3258,7 +3355,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                             }
                         } else if (bestCls == SEM_WATER && belowHor) {
                             float watProbThr = (u.suppressMinimapWater == 0u) ? 0.78f : 0.92f;
-                            if (prob >= watProbThr && zIpm >= 2.5f && zIpm <= (CAM_BEHIND_EGO_M + FWD_MAX_M)) {
+                            float maxZWat = effCamBehindM(u.isOnFoot) + FWD_MAX_M;
+                            if (prob >= watProbThr && zIpm >= 2.5f && zIpm <= maxZWat) {
                                 if (fwdG >= FWD_MIN_M && fwdG < FWD_MAX_M && latG >= -LAT_HALF_M && latG < LAT_HALF_M) {
                                     int r = fwdToRowIdx(fwdG);
                                     int c = latToColIdx(latG);
@@ -3341,11 +3439,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             float fwd = 0.0f;
             float lat = 0.0f;
             float zC = 99.0f;
-            if (!projectPixelToGround(fu, float(vBase), st, fwd, lat, zC)) return;
+            float camBack = effCamBehindM(u.isOnFoot);
+            if (!projectPixelToGround(fu, float(vBase), st, fwd, lat, zC, u.isOnFoot)) return;
 
             float staticAnchorVal = baseProb;
             if (baseCls == SEM_VEG) {
-                if (zC > (CAM_BEHIND_EGO_M + FWD_MAX_M)) return;
+                if (zC > (camBack + FWD_MAX_M)) return;
                 // BEV V3.8d Soft Greenery Down-Weight: low hedges/bushes/grass strips below horizon produce ZERO hard wall anchor;
                 // only a tall solid grounded tree trunk extending continuously above the horizon (`baseProb >= 0.90`) writes a softened anchor.
                 int vTrunkCheck = max(0, min(int(SEM_H) - 1, int(st.vHor) - 2));
@@ -3353,6 +3452,18 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     && ((semCls[uint(vTrunkCheck) * SEM_W + tid] & 0x07u) == SEM_VEG)
                     && (baseProb >= 0.90f);
                 if (!tallTrunkAboveHor) return;
+                // BEV V3.8e Overhanging Branch Guard: reject foliage hovering above much deeper open road!
+                float dBaseVeg = readScalar(depBuf, uint(vBase) * u.depStrideH + tid * u.depStrideW, u.depIsFP16);
+                float zBaseVeg = st.kScale / max(dBaseVeg, 0.056f);
+                int vBelow = min(int(SEM_H) - 1, vBase + 5);
+                if (vBelow > vBase && !isAnalyticExcl(fu, float(vBelow), st, u.isOnFoot)) {
+                    uint clsBelow = uint(semCls[uint(vBelow) * SEM_W + tid] & 0x07u);
+                    if (clsBelow == SEM_ROAD) {
+                        float dBelow = readScalar(depBuf, uint(vBelow) * u.depStrideH + tid * u.depStrideW, u.depIsFP16);
+                        float zBelow = st.kScale / max(dBelow, 0.056f);
+                        if (zBelow > (zBaseVeg + 2.2f)) return;
+                    }
+                }
                 staticAnchorVal = baseProb * 0.65f;
             } else {
                 float dBase = readScalar(depBuf, uint(vBase) * u.depStrideH + tid * u.depStrideW, u.depIsFP16);
@@ -3361,7 +3472,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     float zDep = st.kScale / dBase;
                     if (zDep < zC && (dBase - dGround) > 0.12f) {
                         zC = 0.65f * zC + 0.35f * max(zDep, zC * 0.72f);
-                        fwd = zC - CAM_BEHIND_EGO_M;
+                        fwd = zC - camBack;
                         lat = ((fu - CX_PX) / FX_PX) * zC;
                     }
                 }
@@ -3438,10 +3549,10 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             float zBot = 99.0f;
             float dummyFwdR = 0.0f;
             float dummyZR = 99.0f;
-            if (!projectPixelToGround(float(uL), float(vBot), st, fwdBot, latL, zBot)) return;
-            if (!projectPixelToGround(float(uR), float(vBot), st, dummyFwdR, latR, dummyZR)) return;
+            if (!projectPixelToGround(float(uL), float(vBot), st, fwdBot, latL, zBot, u.isOnFoot)) return;
+            if (!projectPixelToGround(float(uR), float(vBot), st, dummyFwdR, latR, dummyZR, u.isOnFoot)) return;
             // Red-Team #1801 #4 + V3.3 16m horizon: wider Kalman seeding cutoff (`FWD_MAX_M + 4.0m`)!
-            if (zBot < 2.2f || zBot > (CAM_BEHIND_EGO_M + FWD_MAX_M + 4.0f)) return;
+            if (zBot < (u.isOnFoot != 0u ? 1.3f : 2.2f) || zBot > (effCamBehindM(u.isOnFoot) + FWD_MAX_M + 4.0f)) return;
             float maxW = (b.ci == 1u) ? 0.9f : 3.0f;
             if (fabs(latR - latL) > maxW) {
                 float midLat = 0.5f * (latL + latR);
@@ -3534,6 +3645,66 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         return (gx >= (16.0f / 255.0f)) && (gx >= 1.6f * gy);
     }
 
+    // BEV V3.8e (#2524a): Cardinal-first early-exit Minimum Screen-Space Patch Support (`>= 4` foreground pixels in 3x3 at matching depth)
+    // Uses precomputed bit-4 (`16u`) from `bev_sem_project_all` so solid walls/cars return `true` in 4 single-byte L1 reads!
+    inline bool hasForegroundPatchSupport(
+        const device uchar* semCls,
+        const device void* depBuf,
+        constant BEVUniforms& u,
+        int ui,
+        int vi,
+        float dVox
+    ) {
+        const int dx[9] = {  0, -1,  1,  0,  0, -1,  1, -1,  1 };
+        const int dy[9] = {  0,  0,  0, -1,  1, -1, -1,  1,  1 };
+        uint fgCnt = 0u;
+        float dMinMatch = max(0.10f, dVox - 0.14f);
+        for (uint k = 0u; k < 9u; ++k) {
+            int xx = ui + dx[k];
+            int yy = vi + dy[k];
+            if (xx < 0 || xx >= int(SEM_W) || yy < 0 || yy >= int(SEM_H)) continue;
+            if ((semCls[uint(yy) * SEM_W + uint(xx)] & 16u) != 0u) {
+                float dNb = readScalar(depBuf, uint(yy) * u.depStrideH + uint(xx) * u.depStrideW, u.depIsFP16);
+                if (dNb >= dMinMatch) {
+                    fgCnt += 1u;
+                    if (fgCnt >= 4u) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // BEV V3.8e (#2524a): Overhanging Tree Branch Guard — rejects foliage / upper-frame branches floating above much deeper open road!
+    inline bool isOverhangingBranchAboveRoad(
+        const device uchar* semCls,
+        const device void* depBuf,
+        const device BEVState& st,
+        constant BEVUniforms& u,
+        int ui,
+        int vi,
+        float dVox,
+        uint cls
+    ) {
+        if (cls != SEM_VEG && !(cls == SEM_OTHER && vi < (int(st.vHor) + 22))) return false;
+        float zHere = st.kScale / max(dVox, 0.056f);
+        const int offs[3] = { 5, 10, 16 };
+        for (int k = 0; k < 3; ++k) {
+            int vc = vi + offs[k];
+            if (vc >= int(SEM_H)) break;
+            if (isAnalyticExcl(float(ui), float(vc), st, u.isOnFoot)) continue;
+            uchar sb = semCls[uint(vc) * SEM_W + uint(ui)];
+            uint cBelow = uint(sb & 0x07u);
+            if (cBelow == SEM_ROAD || ((sb & 128u) != 0u)) {
+                float dBelow = readScalar(depBuf, uint(vc) * u.depStrideH + uint(ui) * u.depStrideW, u.depIsFP16);
+                float zBelow = st.kScale / max(dBelow, 0.056f);
+                if (zBelow > (zHere + 2.2f)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // Pass 4b (BEV V3.7.2 — Unified L2-Hot `curLumaL0`, ZERO 1280x720 IOSurface reads, Fast Dyn-Only Path for `<11.5m`!):
     kernel void bev_voxel3d_gather(
         texture2d<float, access::read> curLumaL0 [[texture(0)]],
@@ -3573,7 +3744,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         bool isNearCenter = (!isFar && !isFarRear && !isOuterLat);
         float loMinCell = (isFar || isFarRear || isOuterLat) ? LO_MIN_FAR : LO_MIN;
 
-        bool insideEgo = (fabs(latM) <= (EGO_HALF_W_M - 0.15f)) && (fabs(fwdM) <= (EGO_HALF_L_M - 0.25f));
+        float egoHW = effEgoHalfWM(u.isOnFoot);
+        float egoHL = effEgoHalfLM(u.isOnFoot);
+        bool insideEgo = (fabs(latM) <= max(0.15f, egoHW - 0.12f)) && (fabs(fwdM) <= max(0.20f, egoHL - 0.22f));
         if (insideEgo) {
             if (b >= 1u && b < DYN_COLL_END) {
                 curVoxDynL[vIdx] = half(LO_MIN);
@@ -3600,7 +3773,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             float uProj = 0.0f;
             float vProj = 0.0f;
             float zCam = 0.0f;
-            if (projectVoxelToPixel(latM, fwdM, hM, st, uProj, vProj, zCam)) {
+            if (projectVoxelToPixel(latM, fwdM, hM, st, uProj, vProj, zCam, u.isOnFoot)) {
                 if (uProj >= 1.0f && uProj < float(SEM_W - 1u) && vProj >= 1.0f && vProj < float(SEM_H - 1u)) {
                     int ui = clamp(int(round(uProj)), 0, int(SEM_W - 1u));
                     int vi = clamp(int(round(vProj)), 0, int(SEM_H - 1u));
@@ -3639,7 +3812,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                     float probVox = float(semProb[px]) * (1.0f / 255.0f);
                                     if (probVox >= 0.55f) {
                                         float fwdTmp = 0.0f, latTmp = 0.0f, zIpm = 99.0f;
-                                        bool belowHor = projectPixelToGround(float(ui), float(vi), st, fwdTmp, latTmp, zIpm);
+                                        bool belowHor = projectPixelToGround(float(ui), float(vi), st, fwdTmp, latTmp, zIpm, u.isOnFoot);
                                         float dGround = belowHor ? clamp(st.kScale / max(zIpm, 1.5f), 0.0f, 1.0f) : 0.0f;
                                         float excVox = dEff - dGround;
                                         if (belowHor && excVox >= 0.16f) {
@@ -3669,7 +3842,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     }
                 }
             }
-            if (u.hasPrevLuma != 0u && fwdM >= 0.40f && (fwdM >= 2.65f || fabs(latM) >= 1.35f)) {
+            if (u.hasPrevLuma != 0u && fwdM >= 0.40f && (fwdM >= (egoHL + 0.40f) || fabs(latM) >= (egoHW + 0.35f))) {
                 uint v4Idx = (b - 1u) * strideZ + idx2d;
                 uint pCnt = parVoxCnt[v4Idx];
                 if (pCnt >= 1u) {
@@ -3707,11 +3880,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
 
         // 1) Exact 3D Back-Projection Gather (`h = (b + 0.5) * 0.35m`, pitch-aware down to -70° top-down!)
         bool stHitThisFrame = false;
+        bool carvedByDeepDepth = false;
         float hM = (float(b) + 0.5f) * DZ_M;
         float uProj = 0.0f;
         float vProj = 0.0f;
         float zCam = 0.0f;
-        if (projectVoxelToPixel(latM, fwdM, hM, st, uProj, vProj, zCam)) {
+        if (projectVoxelToPixel(latM, fwdM, hM, st, uProj, vProj, zCam, u.isOnFoot)) {
             if (uProj >= 1.0f && uProj < float(SEM_W - 1u) && vProj >= 1.0f && vProj < float(SEM_H - 1u)) {
                 int ui = clamp(int(round(uProj)), 0, int(SEM_W - 1u));
                 int vi = clamp(int(round(vProj)), 0, int(SEM_H - 1u));
@@ -3733,16 +3907,25 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     float fwdTmp = 0.0f;
                     float latTmp = 0.0f;
                     float zIpm = 99.0f;
-                    bool belowHor = projectPixelToGround(float(ui), float(vi), st, fwdTmp, latTmp, zIpm);
+                    bool belowHor = projectPixelToGround(float(ui), float(vi), st, fwdTmp, latTmp, zIpm, u.isOnFoot);
                     float dGround = belowHor ? clamp(st.kScale / max(zIpm, 1.5f), 0.0f, 1.0f) : 0.0f;
                     float dEff = (zPar < 90.0f) ? max(dVox, clamp(st.kScale / max(zPar, 1.5f), 0.0f, 0.99f)) : dVox;
                     float excVox = dEff - dGround;
 
-                    // (a) 3D Free-Space Ray-Carving + `#1878` Wall Free-Carve Law + Ground-Contact Trunk/Shutter Protection
+                    // (a) 3D Free-Space Ray-Carving + BEV V3.8e Depth-Agreement Carving (`zDav2 > zCam + 3.5m`!)
                     bool freeVox = (sdf > (tolZ + 0.40f)) || (cls == SEM_SKY);
                     bool protectGroundCol = (isDynBin && sGround >= 0.28f);
                     bool freeStVox = freeVox && !protectGroundCol && !((cls == SEM_WALL) && belowHor && (zIpm <= (zCam + 1.5f)));
-                    if (freeStVox) { sL -= LO_VOX_FREE_STATIC; }
+                    bool deepDepthOpen = (zDav2 > (zCam + 3.5f))
+                                      && (zPar > (zCam + 2.5f))
+                                      && !parPrevVerified
+                                      && (cls != SEM_WALL || (belowHor && zIpm > (zCam + 3.5f)));
+                    if (deepDepthOpen) {
+                        sL -= 2.15f;
+                        carvedByDeepDepth = true;
+                    } else if (freeStVox) {
+                        sL -= LO_VOX_FREE_STATIC;
+                    }
                     if (freeVox && isDynBin) { dL -= LO_VOX_FREE_DYN; }
 
                     // (b) 3D Surface Hits (with `#2115` Ultra-Far `+16..+32m` & Outer-Lateral `±6..±12m` anti-FP guardrails!)
@@ -3751,6 +3934,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     if (hitBand && b >= 1u) {
                         bool stHit = false;
                         bool isVegHit = false;
+                        bool isOtherHit = false;
                         if (isUltraFar) {
                             bool excOkUF = (belowHor && dGround > 0.02f)
                                 ? ((excVox >= 0.16f) || (excVox >= 0.075f && dEff >= 1.45f * dGround))
@@ -3784,11 +3968,11 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                 }
                             }
                         } else {
-                            if (cls == SEM_WALL && probVox >= 0.50f && excVox >= 0.12f) {
+                            if (cls == SEM_WALL && probVox >= 0.56f && excVox >= 0.15f) {
                                 if (b < DYN_COLL_END) {
                                     stHit = belowHor;
                                 } else if (b == 5u) {
-                                    stHit = belowHor ? (dEff >= 0.24f) : (dEff >= 0.26f && probVox >= 0.58f);
+                                    stHit = belowHor ? (dEff >= 0.24f) : (dEff >= 0.26f && probVox >= 0.60f);
                                 } else {
                                     stHit = (dEff >= 0.22f);
                                 }
@@ -3804,10 +3988,11 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                     stHit = (dEff >= 0.30f);
                                     isVegHit = stHit;
                                 }
-                            } else if (cls == SEM_OTHER && b < DYN_COLL_END && belowHor && !roadProbGe035) {
-                                if (excVox >= 0.21f) {
+                            } else if (cls == SEM_OTHER && b < DYN_COLL_END && belowHor && !roadProbGe035 && probVox >= 0.45f) {
+                                if (excVox >= 0.24f) {
                                     stHit = true;
-                                } else if (excVox >= 0.14f) {
+                                    isOtherHit = true;
+                                } else if (excVox >= 0.17f) {
                                     bool vertEdge = false;
                                     if (u.hasRGBTex != 0u) {
                                         vertEdge = sampleLumaL0VertEdge(curLumaL0, ui, vi);
@@ -3820,8 +4005,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                         float gyD = fabs(dDn - dUp);
                                         vertEdge = (gxD >= 0.04f) && (gxD >= 1.6f * gyD);
                                     }
-                                    if (vertEdge) { stHit = true; }
+                                    if (vertEdge) { stHit = true; isOtherHit = true; }
                                 }
+                            }
+                        }
+                        if (stHit && b < OVERHEAD_START) {
+                            if (!hasForegroundPatchSupport(semCls, depBuf, u, ui, vi, dVox)
+                                || ((cls == SEM_VEG || cls == SEM_OTHER) && isOverhangingBranchAboveRoad(semCls, depBuf, st, u, ui, vi, dVox, cls))) {
+                                stHit = false;
                             }
                         }
                         if (stHit) {
@@ -3833,6 +4024,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                             if (isVegHit) {
                                 float vegGain = baseGain * 0.40f;
                                 sL = (b < DYN_COLL_END) ? min(sL + vegGain, max(sL, 1.65f)) : (sL + vegGain);
+                            } else if (isOtherHit) {
+                                sL += baseGain * 0.72f + pBoost * 0.50f;
                             } else {
                                 sL += baseGain + pBoost;
                             }
@@ -3906,10 +4099,10 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 dL -= 1.60f * rInst;
             }
         }
-        if (b < WALL_COLL_END) {
+        if (b < WALL_COLL_END && !carvedByDeepDepth) {
             if (rInst >= 0.75f && dInst < 0.10f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
                 sL -= 2.40f * rInst;
-            } else if (rInst >= 0.65f && sGround < 0.15f && !parPrevVerified) {
+            } else if (rInst >= 0.65f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
                 sL -= 1.40f * rInst;
             }
         }
@@ -3987,12 +4180,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         float latM = dxW * cH - dyW * sH;
         float fwdM = dxW * sH + dyW * cH;
 
-        bool insideEgo = (fabs(latM) <= (EGO_HALF_W_M - 0.15f)) && (fabs(fwdM) <= (EGO_HALF_L_M - 0.25f));
+        float egoHW = effEgoHalfWM(u.isOnFoot);
+        float egoHL = effEgoHalfLM(u.isOnFoot);
+        bool insideEgo = (fabs(latM) <= max(0.15f, egoHW - 0.12f)) && (fabs(fwdM) <= max(0.20f, egoHL - 0.22f));
         if (insideEgo) return; // Never overwrite persistent world map inside ego while turning in place!
 
         // Minimap near-center lookup (strictly `[-4..+8m) x [-6..+6m]`)
         bool inMinimapZone = (fwdM >= FWD_REAR_SPLIT_M && fwdM < FWD_SPLIT_M && fabs(latM) < LAT_SPLIT_M);
-        if (!isInCameraFOV(latM, fwdM) && !inMinimapZone) return;
+        if (!isInCameraFOV(latM, fwdM, u.isOnFoot) && !inMinimapZone) return;
 
         float mmRoad = 0.0f;
         float mmBldg = 0.0f;
@@ -4046,11 +4241,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
 
         // 1) Exact 3D Back-Projection Gather (only for world voxels inside live camera image!)
         bool stHitThisFrame = false;
+        bool carvedByDeepDepth = false;
         float hM = (float(b) + 0.5f) * DZ_M;
         float uProj = 0.0f;
         float vProj = 0.0f;
         float zCam = 0.0f;
-        if (projectVoxelToPixel(latM, fwdM, hM, st, uProj, vProj, zCam)) {
+        if (projectVoxelToPixel(latM, fwdM, hM, st, uProj, vProj, zCam, u.isOnFoot)) {
             if (uProj >= 1.0f && uProj < float(SEM_W - 1u) && vProj >= 1.0f && vProj < float(SEM_H - 1u)) {
                 int ui = clamp(int(round(uProj)), 0, int(SEM_W - 1u));
                 int vi = clamp(int(round(vProj)), 0, int(SEM_H - 1u));
@@ -4091,7 +4287,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         float fwdTmp = 0.0f;
                         float latTmp = 0.0f;
                         float zIpm = 99.0f;
-                        bool belowHor = projectPixelToGround(float(ui), float(vi), st, fwdTmp, latTmp, zIpm);
+                        bool belowHor = projectPixelToGround(float(ui), float(vi), st, fwdTmp, latTmp, zIpm, u.isOnFoot);
                         float dGround = belowHor ? clamp(st.kScale / max(zIpm, 1.5f), 0.0f, 1.0f) : 0.0f;
                         float dEff = (zPar < 90.0f) ? max(dVox, clamp(st.kScale / max(zPar, 1.5f), 0.0f, 0.99f)) : dVox;
                         float excVox = dEff - dGround;
@@ -4099,7 +4295,18 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         bool freeVox = (sdf > (tolZ + 0.40f)) || (cls == SEM_SKY);
                         bool protectGroundCol = (b >= 1u && b < DYN_COLL_END && sGround >= 0.28f);
                         bool freeStVox = freeVox && !protectGroundCol && !((cls == SEM_WALL) && belowHor && (zIpm <= (zCam + 1.5f)));
-                        if (freeStVox) { sL -= LO_VOX_FREE_STATIC; }
+                        // BEV V3.8e (#2524b) Depth-Agreement Free-Space Carving (`zDav2 > zCam + 3.5m` -> aggressive carve;
+                        // V3.8d physical-contact bumper stamps live in `curWorldWalked >= 128` -> 100% immune!)
+                        bool deepDepthOpen = (zDav2 > (zCam + 3.5f))
+                                          && (zPar > (zCam + 2.5f))
+                                          && !parPrevVerified
+                                          && (cls != SEM_WALL || (belowHor && zIpm > (zCam + 3.5f)));
+                        if (deepDepthOpen) {
+                            sL -= 2.15f;
+                            carvedByDeepDepth = true;
+                        } else if (freeStVox) {
+                            sL -= LO_VOX_FREE_STATIC;
+                        }
 
                         bool hitBand = (fabs(sdf) <= tolZ) && (cls != SEM_SKY) && (dEff > 0.14f);
                         if (hitBand && b == 0u && !isFar && !isOuterLat && ((rawSem & 64u) != 0u)) {
@@ -4121,13 +4328,17 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         } else if (hitBand && b >= 1u) {
                             bool stHit = false;
                             bool isVegHit = false;
-                            float wallExcMin = onFootNearApron ? 0.22f : 0.12f;
-                            if (cls == SEM_WALL && probVox >= 0.50f && excVox >= wallExcMin) {
+                            bool isOtherHit = false;
+                            // BEV V3.8e Relaxed Static Obstacle Sensitivity: suppress indoor clutter & peripheral noise red flood
+                            // while preserving real walls, parked cars, dynamic traffic, drivenFlat=48, and V3.8d contact barriers!
+                            bool onFootClutterZone = (u.isOnFoot != 0u) && (fwdM <= 5.5f);
+                            float wallExcMin = onFootNearApron ? 0.24f : (onFootClutterZone ? 0.18f : 0.15f);
+                            if (cls == SEM_WALL && probVox >= 0.56f && excVox >= wallExcMin) {
                                 if (b < DYN_COLL_END) {
                                     stHit = belowHor;
                                 } else if (b == 5u) {
                                     stHit = (isFar || isOuterLat)
-                                        ? (belowHor ? (dEff >= 0.24f) : (dEff >= 0.26f && probVox >= 0.58f))
+                                        ? (belowHor ? (dEff >= 0.24f) : (dEff >= 0.26f && probVox >= 0.60f))
                                         : (dEff >= 0.24f);
                                 } else {
                                     stHit = (isFar || isOuterLat) ? (dEff >= 0.22f) : true;
@@ -4144,11 +4355,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                     stHit = (isFar || isOuterLat) ? (dEff >= 0.30f) : true;
                                     isVegHit = stHit;
                                 }
-                            } else if (cls == SEM_OTHER && b < DYN_COLL_END && belowHor && !roadProbGe035) {
-                                float otherExcHi = onFootNearApron ? 0.30f : 0.21f;
-                                float otherExcEdge = onFootNearApron ? 0.24f : 0.14f;
+                            } else if (cls == SEM_OTHER && b < DYN_COLL_END && belowHor && !roadProbGe035 && probVox >= 0.45f) {
+                                float otherExcHi = (onFootNearApron || onFootClutterZone) ? 0.32f : 0.24f;
+                                float otherExcEdge = (onFootNearApron || onFootClutterZone) ? 0.25f : 0.17f;
                                 if (excVox >= otherExcHi) {
                                     stHit = true;
+                                    isOtherHit = true;
                                 } else if (excVox >= otherExcEdge) {
                                     bool vertEdge = false;
                                     if (u.hasRGBTex != 0u) {
@@ -4162,7 +4374,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                         float gyD = fabs(dDn - dUp);
                                         vertEdge = (gxD >= 0.04f) && (gxD >= 1.6f * gyD);
                                     }
-                                    if (vertEdge) { stHit = true; }
+                                    if (vertEdge) { stHit = true; isOtherHit = true; }
                                 }
                             } else if ((u.isOnFoot != 0u || u.isStationary != 0u) && cls == SEM_VEHICLE && b < DYN_COLL_END && belowHor) {
                                 float r2 = latM * latM + fwdM * fwdM;
@@ -4186,6 +4398,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                     if (vehCluster >= (u.isOnFoot != 0u ? 9u : 12u)) { stHit = true; }
                                 }
                             }
+                            if (stHit && b < OVERHEAD_START) {
+                                if (!hasForegroundPatchSupport(semCls, depBuf, u, ui, vi, dVox)
+                                    || ((cls == SEM_VEG || cls == SEM_OTHER) && isOverhangingBranchAboveRoad(semCls, depBuf, st, u, ui, vi, dVox, cls))) {
+                                    stHit = false;
+                                }
+                            }
                             if (stHit) {
                                 stHitThisFrame = true;
                                 float pBoost = (u.parallaxActive != 0u && sL > 0.15f) ? u.parallaxBoost : 0.0f;
@@ -4194,6 +4412,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                 if (isVegHit) {
                                     float vegGain = baseGain * 0.40f;
                                     sL = (b < DYN_COLL_END) ? min(sL + vegGain, max(sL, 1.65f)) : (sL + vegGain);
+                                } else if (isOtherHit) {
+                                    sL += baseGain * 0.72f + pBoost * 0.50f;
                                 } else {
                                     sL += baseGain + pBoost;
                                 }
@@ -4205,7 +4425,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
 
         // 2) True 2-Frame Visual Parallax Splat into World Persistent Volume (`bins 1..4`, `0.40 <= fwdM < 16.0m`)
-        if (isParBin && !walkedCol && u.hasPrevLuma != 0u && fwdM >= 0.40f && fwdM < 16.0f && (fwdM >= 2.65f || fabs(latM) >= 1.35f)) {
+        if (isParBin && !walkedCol && u.hasPrevLuma != 0u && fwdM >= 0.40f && fwdM < 16.0f && (fwdM >= (egoHL + 0.40f) || fabs(latM) >= (egoHW + 0.35f))) {
             uint v4Idx = (b - 1u) * egoStrideZ + eIdx2d;
             uint pCnt = parVoxCnt[v4Idx];
             if (pCnt >= 1u) {
@@ -4233,15 +4453,17 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             }
         }
         if (b < WALL_COLL_END) {
-            if (rInst >= 0.75f && dInst < 0.10f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
-                // BEV V3.8c: Aggressive clear-road carving on high-confidence open asphalt (`<= 0.15s` clear from LO_MAX!)
-                // Preserves thin poles (`stHitThisFrame || sGround >= 0.15 || parPrevVerified`), parked cars (`dInst >= 0.10`),
-                // `walkedFlat=48`, and behind-ego 360° memory (`fwdM < 0.25` already early-returned).
-                sL -= 2.40f * rInst;
-            } else if (rInst >= 0.65f && sGround < 0.15f && !parPrevVerified) {
-                sL -= 1.40f * rInst;
-            } else if (onFootNearApron && rInst >= 0.35f && !parPrevVerified) {
-                sL -= 2.20f * rInst;
+            if (!carvedByDeepDepth) {
+                if (rInst >= 0.75f && dInst < 0.10f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
+                    // BEV V3.8c: Aggressive clear-road carving on high-confidence open asphalt (`<= 0.15s` clear from LO_MAX!)
+                    // Preserves thin poles (`stHitThisFrame || sGround >= 0.15 || parPrevVerified`), parked cars (`dInst >= 0.10`),
+                    // `walkedFlat=48`, and behind-ego 360° memory (`fwdM < 0.25` already early-returned).
+                    sL -= 2.40f * rInst;
+                } else if (rInst >= 0.65f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
+                    sL -= 1.40f * rInst;
+                } else if (onFootNearApron && rInst >= 0.35f && !stHitThisFrame && !parPrevVerified) {
+                    sL -= 2.20f * rInst;
+                }
             }
             if (inMinimapZone) {
                 if (b == 2u && u.mmBldgInjectScale >= 0.15f && mmBldg >= 0.55f && rInst < 0.35f && curRoadVal < 0.55f && sL < LO_MM_BLDG_CAP) {
@@ -4435,8 +4657,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         float vSlope = clamp(vSlopeRaw, vMinBand, vMaxBand);
                         float slopeW = (u.isOnFoot != 0u) ? 0.45f : 0.70f;
                         vTarget = clamp(slopeW * vSlope + (1.0f - slopeW) * vSemFused, vMinBand, vMaxBand);
-                        float kEst = (aNorm / float(SEM_H)) * CAM_HEIGHT_M * FY_PX;
-                        if (kEst >= 3.5f && kEst <= 16.0f) { kFromSlope = kEst; }
+                        float kEst = (aNorm / float(SEM_H)) * effCamHeightM(u.isOnFoot) * FY_PX;
+                        float kMin = (u.isOnFoot != 0u) ? 2.2f : 3.5f;
+                        if (kEst >= kMin && kEst <= 16.0f) { kFromSlope = kEst; }
                     }
                 }
             }
@@ -4494,7 +4717,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         accK += histBuf[HIST_KSCALE_OFF + b];
                         if (accK >= halfK) {
                             float kObs = 2.0f + ((float(b) + 0.5f) / 64.0f) * 16.0f;
-                            if (kObs >= 3.5f && kObs <= 16.0f) {
+                            float kMinH = (u.isOnFoot != 0u) ? 2.2f : 3.5f;
+                            if (kObs >= kMinH && kObs <= 16.0f) {
                                 st->kScale = 0.85f * st->kScale + 0.15f * kObs;
                             }
                             break;
@@ -4593,7 +4817,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         bool isCoarse = (isFar || isFarRear || isOuterLat);
         float halfW = isOuterLat ? (CELL_OUTER_M * 0.5f) : (CELL_M * 0.5f);
         float halfD = (isFar || isFarRear) ? (CELL_FAR_M * 0.5f) : (CELL_M * 0.5f);
-        bool insideEgo = (fabs(latM) <= (EGO_HALF_W_M - 0.15f)) && (fabs(fwdM) <= (EGO_HALF_L_M - 0.25f));
+        float egoHW = effEgoHalfWM(u.isOnFoot);
+        float egoHL = effEgoHalfLM(u.isOnFoot);
+        bool insideEgo = (fabs(latM) <= max(0.15f, egoHW - 0.12f)) && (fabs(fwdM) <= max(0.20f, egoHL - 0.22f));
 
         // 0-frame-lag minimap validation (`#1834/#1848` zero-race `u.prevMmRoadThr`!), strictly near-center (`rows 48..95, cols 8..55`)!
         uint flashCells = atomic_load_explicit(&statsOut[9], memory_order_relaxed);
@@ -4680,6 +4906,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         float loParColl = LO_MIN;
         float loOverhead = LO_MIN;
         uchar zMask = 0u;
+        uchar staticCollZMask = 0u;
         if (!insideEgo) {
             float s0 = inWorld ? (useEgoFar ? max(float(wMaxS03.x), float(curVoxStaticL[idx])) : float(wMaxS03.x)) : float(curVoxStaticL[idx]);
             float s1 = inWorld ? (useEgoFar ? max(float(wMaxS03.y), float(curVoxStaticL[1u * strideZ + idx])) : float(wMaxS03.y)) : float(curVoxStaticL[1u * strideZ + idx]);
@@ -4693,11 +4920,11 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             loUpperSt = max(max(max(s1, s2), max(s3, s4)), s5);
             loOverhead = max(s6, s7);
             if (s0 > -0.25f && sigmoidf(s0 + LO_BIAS) >= 0.35f) zMask |= 1u;
-            if (s1 > -0.25f && sigmoidf(s1 + LO_BIAS) >= 0.35f) zMask |= 2u;
-            if (s2 > -0.25f && sigmoidf(s2 + LO_BIAS) >= 0.35f) zMask |= 4u;
-            if (s3 > -0.25f && sigmoidf(s3 + LO_BIAS) >= 0.35f) zMask |= 8u;
-            if (s4 > -0.25f && sigmoidf(s4 + LO_BIAS) >= 0.35f) zMask |= 16u;
-            if (s5 > -0.25f && sigmoidf(s5 + LO_BIAS) >= 0.35f) zMask |= 32u;
+            if (s1 > -0.25f && sigmoidf(s1 + LO_BIAS) >= 0.35f) { zMask |= 2u;  staticCollZMask |= 2u;  }
+            if (s2 > -0.25f && sigmoidf(s2 + LO_BIAS) >= 0.35f) { zMask |= 4u;  staticCollZMask |= 4u;  }
+            if (s3 > -0.25f && sigmoidf(s3 + LO_BIAS) >= 0.35f) { zMask |= 8u;  staticCollZMask |= 8u;  }
+            if (s4 > -0.25f && sigmoidf(s4 + LO_BIAS) >= 0.35f) { zMask |= 16u; staticCollZMask |= 16u; }
+            if (s5 > -0.25f && sigmoidf(s5 + LO_BIAS) >= 0.35f) { zMask |= 32u; staticCollZMask |= 32u; }
             if (s6 > -0.25f && sigmoidf(s6 + LO_BIAS) >= 0.45f) zMask |= 64u;
             if (s7 > -0.25f && sigmoidf(s7 + LO_BIAS) >= 0.45f) zMask |= 128u;
 
@@ -4779,6 +5006,54 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             ctVal = 1.0f;
         }
 
+        // BEV V3.8e (#2524c): Fast 3x3 Isolated-Voxel Speckle Filter on 25cm world cells (`!useEgoFar`, cardinal-first + early-exit at 2 neighbors!):
+        // Suppress isolated single 25cm static speckles (`< 2` solid 8-neighbors in 3x3)
+        // UNLESS verified tall pole (`>= 4` occupied static collision z-bins in bins 1..5) OR `V3.8d` physical contact stamp (`ctVal >= 0.45f`)!
+        if (!useEgoFar && (upperStOcc >= 0.45f || lowCurbOcc >= 0.45f) && ctVal < 0.45f && !isWalkedFlat && !insideEgo) {
+            uint stZCnt = popcount(uint(staticCollZMask));
+            if (stZCnt < 4u) {
+                // Cardinal neighbors first so real walls/cars hit `solidNb == 2` in 2 coalesced half4 loads instead of 8!
+                const int dR[8] = {  0,  0, -1,  1, -1, -1,  1,  1 };
+                const int dC[8] = { -1,  1,  0,  0, -1,  1, -1,  1 };
+                uint solidNb = 0u;
+                for (uint k = 0u; k < 8u && solidNb < 2u; ++k) {
+                    int nr = int(gid.y) + dR[k];
+                    int nc = int(gid.x) + dC[k];
+                    if (nr < 0 || nr >= int(GRID_H) || nc < 0 || nc >= int(GRID_W)) continue;
+                    float nFwd = rowToFwdM(uint(nr));
+                    float nLat = colToLatM(uint(nc));
+                    if (fabs(nLat) <= max(0.15f, egoHW - 0.12f) && fabs(nFwd) <= max(0.20f, egoHL - 0.22f)) continue;
+                    int nWi = toWIdx(nLat, nFwd);
+                    if (nWi >= 0) {
+                        uchar nWw = curWorldWalked[uint(nWi)];
+                        if (nWw >= 128u) {
+                            solidNb += 1u;
+                            continue;
+                        }
+                        if (nWw != 1u) {
+                            half4 ns03 = curWorldVoxStatic[uint(nWi) * 2u];
+                            half4 ns47 = curWorldVoxStatic[uint(nWi) * 2u + 1u];
+                            float nLo = max(max(max(float(ns03.x), float(ns03.y)), max(float(ns03.z), float(ns03.w))),
+                                            max(float(ns47.x), float(ns47.y)));
+                            if (nLo > 0.90f) {
+                                // `sigmoid(0.90 + LO_BIAS=-1.10) = sigmoid(-0.20) = 0.4502` — zero-exp fast threshold!
+                                solidNb += 1u;
+                            }
+                        }
+                    }
+                }
+                if (solidNb < 2u) {
+                    loLowCurb = LO_MIN;
+                    loUpperSt = LO_MIN;
+                    loStColl = LO_MIN;
+                    lowCurbOcc = 0.0f;
+                    upperStOcc = 0.0f;
+                    so = 0.0f;
+                    zMask &= 0xC0u;
+                }
+            }
+        }
+
         curRoad[idx] = rf;
         curStaticL[idx] = loStColl;
         curWaterL[idx] = wL;
@@ -4789,7 +5064,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         uint s0_sum  = simd_sum(so >= 0.45f ? 1u : 0u);
         uint s14_sum = simd_sum((so >= 0.45f && so >= 0.78f) ? 1u : 0u);
         uint s15_sum = simd_sum(so >= 0.45f ? uint(clamp(so, 0.0f, 1.0f) * 100.0f) : 0u);
-        uint s20_sum = simd_sum((so >= 0.45f && fwdM < -EGO_HALF_L_M) ? 1u : 0u);
+        uint s20_sum = simd_sum((so >= 0.45f && fwdM < -egoHL) ? 1u : 0u);
         uint s1_sum  = simd_sum(doVal >= 0.45f ? 1u : 0u);
         uint s2_sum  = simd_sum(rf >= 0.45f ? 1u : 0u);
         uint s3_sum  = simd_sum(wo >= 0.45f ? 1u : 0u);
@@ -4800,12 +5075,15 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         uint s12_sum = simd_sum(lowCurbOcc >= 0.45f ? 1u : 0u);
         uint s13_sum = simd_sum((isFar && max(so, max(doVal, wo)) >= 0.45f) ? 1u : 0u);
         uint s16_sum = simd_sum(parOcc >= 0.45f ? 1u : 0u);
-        // BEV V3.8d: Align `frontStaticMax` cleanly with vehicle forward driving track (`[2.55..6.2m] × ±0.90m`, `upperStOcc` bins 1..5,
-        // excluding bin-0 low curbs & `2.25..2.55m` pickup-hood/bed overhang so open avenues never spike `fs=0.96` while `fwd=6.25m`!).
-        uint s4_max  = simd_max((fwdM >= 2.55f && fwdM <= 6.2f && fabs(latM) <= 0.90f && loUpperSt > 0.05f)
+        // BEV V3.8d/V3.8e: Align `frontStaticMax` cleanly with mode-aware forward track
+        // (On-Foot `[0.65..4.50m] × ±0.65m` [exact 5-col shoulder corridor ±0.625m] vs In-Vehicle `[2.55..6.20m] × ±0.90m`, `upperStOcc` bins 1..5).
+        float fsMinFwd = (u.isOnFoot != 0u) ? 0.65f : 2.55f;
+        float fsMaxFwd = (u.isOnFoot != 0u) ? 4.50f : 6.20f;
+        float fsLat = (u.isOnFoot != 0u) ? 0.65f : 0.90f;
+        uint s4_max  = simd_max((fwdM >= fsMinFwd && fwdM <= fsMaxFwd && fabs(latM) <= fsLat && loUpperSt > 0.05f)
                                 ? uint(clamp(upperStOcc, 0.0f, 1.0f) * 10000.0f) : 0u);
-        uint s17_min = simd_min((parOcc >= 0.45f && fwdM >= EGO_HALF_L_M && fabs(latM) <= 1.25f)
-                                ? uint(clamp(max(0.0f, fwdM - EGO_HALF_L_M), 0.0f, 99.0f) * 100.0f) : 9900u);
+        uint s17_min = simd_min((parOcc >= 0.45f && fwdM >= egoHL && fabs(latM) <= (egoHW + 0.25f))
+                                ? uint(clamp(max(0.0f, fwdM - egoHL), 0.0f, 99.0f) * 100.0f) : 9900u);
         if (simd_is_first()) {
             if (s0_sum > 0u)  atomic_fetch_add_explicit(&statsOut[0],  s0_sum,  memory_order_relaxed);
             if (s1_sum > 0u)  atomic_fetch_add_explicit(&statsOut[1],  s1_sum,  memory_order_relaxed);
@@ -4836,9 +5114,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             enc = uchar(150u + min(49u, uint(wo * 49.0f)));
         } else if (doVal >= 0.25f && doVal >= so && !onFootStaticBeatsWeakDyn) {
             enc = uchar(100u + min(49u, uint(doVal * 49.0f)));
-        } else if (upperStOcc >= 0.35f) {
+        } else if (upperStOcc >= 0.48f) {
             enc = uchar(50u + min(49u, uint(upperStOcc * 49.0f)));
-        } else if (lowCurbOcc >= 0.35f) {
+        } else if (lowCurbOcc >= 0.48f) {
             enc = uchar(220u + min(9u, uint(lowCurbOcc * 9.0f)));
         } else if (isWalkedFlat) {
             enc = 48u;
@@ -4849,9 +5127,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         } else if (rf >= 0.20f) {
             bool isPaintLine = false;
             if (u.hasRGBTex != 0u && rf >= 0.45f && rInst >= 0.40f && !insideEgo && fwdM >= 0.50f && fwdM <= 14.0f && fabs(latM) <= 10.0f && u.prevVHorPx >= float(SEM_H) * 0.24f) {
-                float zCamP = fwdM + CAM_BEHIND_EGO_M;
+                float zCamP = fwdM + effCamBehindM(u.isOnFoot);
                 float uP = CX_PX + FX_PX * (latM / zCamP);
-                float vP = u.prevVHorPx + FY_PX * (CAM_HEIGHT_M / zCamP);
+                float vP = u.prevVHorPx + FY_PX * (effCamHeightM(u.isOnFoot) / zCamP);
                 if (uP >= 4.0f && uP < float(SEM_W - 4u) && vP >= 4.0f && vP < float(SEM_H - 4u) && !isAnalyticExcl(uP, vP, *st, u.isOnFoot)) {
                     int ui = clamp(int(round(uP)), 0, int(SEM_W - 1u));
                     int vi = clamp(int(round(vP)), 0, int(SEM_H - 1u));
@@ -4935,7 +5213,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         uint tid [[thread_position_in_grid]]
     ) {
         if (tid >= 10u) return;
-        const float latOff[5] = { -0.85f, -0.45f, 0.0f, 0.45f, 0.85f };
+        const float latOffBase[5] = { -0.85f, -0.45f, 0.0f, 0.45f, 0.85f };
+        const float latScale = (u.isOnFoot != 0u) ? 0.48f : 1.0f;
+        const float egoHalfL = effEgoHalfLM(u.isOnFoot);
         uint nTracks = min(u.predTrackCount, MAX_TRACKS);
 
         if (tid < 7u) {
@@ -4955,20 +5235,20 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 if (s > sMax + 1e-4f) break;
                 float xc, yc, nx, ny;
                 if (fabs(kappa) < 1e-5f) {
-                    xc = 0.0f; yc = EGO_HALF_L_M + s; nx = 1.0f; ny = 0.0f;
+                    xc = 0.0f; yc = egoHalfL + s; nx = 1.0f; ny = 0.0f;
                 } else {
                     float ang = s * kappa;
                     if (fabs(ang) > 1.65f) break; // <= ~95 deg max steering sweep (never loops backward into ego!)
                     float rRad = 1.0f / kappa;
                     xc = rRad * (1.0f - cos(ang));
-                    yc = EGO_HALF_L_M + rRad * sin(ang);
+                    yc = egoHalfL + rRad * sin(ang);
                     nx = cos(ang); ny = -sin(ang);
                 }
                 if (yc >= FWD_MAX_M || yc < FWD_MIN_M || fabs(xc) >= LAT_HALF_M) break;
                 bool hit = false;
                 for (int k = 0; k < 5; ++k) {
-                    float px = xc + latOff[k] * nx;
-                    float py = yc + latOff[k] * ny;
+                    float px = xc + (latOffBase[k] * latScale) * nx;
+                    float py = yc + (latOffBase[k] * latScale) * ny;
                     if (py >= FWD_MIN_M && py < FWD_MAX_M && px >= -LAT_HALF_M && px < LAT_HALF_M) {
                         int ri = fwdToRowIdx(py);
                         int ci = latToColIdx(px);
@@ -5021,19 +5301,19 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 float s = float(st) * stepDs;
                 float xc, yc, nx, ny;
                 if (fabs(kappa) < 1e-5f) {
-                    xc = 0.0f; yc = -EGO_HALF_L_M - s; nx = 1.0f; ny = 0.0f;
+                    xc = 0.0f; yc = -egoHalfL - s; nx = 1.0f; ny = 0.0f;
                 } else {
                     float rRad = 1.0f / kappa;
                     float ang = s * kappa;
                     xc = rRad * (1.0f - cos(ang));
-                    yc = -EGO_HALF_L_M - rRad * sin(ang);
+                    yc = -egoHalfL - rRad * sin(ang);
                     nx = cos(ang); ny = sin(ang);
                 }
                 if (yc < FWD_MIN_M || yc >= FWD_MAX_M || fabs(xc) >= LAT_HALF_M) break;
                 bool hit = false;
                 for (int k = 0; k < 5; ++k) {
-                    float px = xc + latOff[k] * nx;
-                    float py = yc + latOff[k] * ny;
+                    float px = xc + (latOffBase[k] * latScale) * nx;
+                    float py = yc + (latOffBase[k] * latScale) * ny;
                     if (py >= FWD_MIN_M && py < FWD_MAX_M && px >= -LAT_HALF_M && px < LAT_HALF_M) {
                         int ri = fwdToRowIdx(py);
                         int ci = latToColIdx(px);
@@ -5398,6 +5678,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         emaVisualYawRadS = 0.0
         gyroMissedFrames = 0
         onFootHoldSec = 0.0
+        lastIsOnFootMode = nil
         for i in 0..<Self.lumaRingLen {
             lumaRingTs[i] = 0.0
             lumaRingVMps[i] = 0.0
@@ -5979,7 +6260,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         minimapDiff: Double? = nil,
         engineRpm: Double? = nil,
         engineRunning: Bool? = nil,
-        inVehicle: Bool? = nil
+        inVehicle: Bool? = nil,
+        lockedTarget: V3BEVLockedTarget = .empty
     ) -> V3BEV25cmSnapshot {
         guard isMetalActive,
               let depthArr, let semArr,
@@ -6202,6 +6484,15 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
 
                 // Read previous-frame state & seed same-frame GPU heading (`Pass 0g` updates `frameHeadingRad/CosH/SinH` in-place before Pass 1!)
                 let stPtr = stateBuf.contents().assumingMemoryBound(to: BEVState.self)
+                // BEV V3.8e: Zero-frame-lag `kScale` rescaling across `on_foot <-> in_vehicle` camera height transitions (`1.55m <-> 2.25m`)!
+                if let prevFoot = lastIsOnFootMode, prevFoot != effOnFoot {
+                    let ratio = effOnFoot
+                        ? (Self.camHeightOnFootM / Self.camHeightM)
+                        : (Self.camHeightM / Self.camHeightOnFootM)
+                    let kMin: Float = effOnFoot ? 2.2 : 3.5
+                    stPtr.pointee.kScale = max(kMin, min(16.0, stPtr.pointee.kScale * ratio))
+                }
+                lastIsOnFootMode = effOnFoot
                 stPtr.pointee.frameHeadingRad = Float(egoHeadingRad)
                 stPtr.pointee.frameCosH = cosH
                 stPtr.pointee.frameSinH = sinH
@@ -6713,6 +7004,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     enc.setBuffer(parVoxCntBuf, offset: 0, index: 3)
                     enc.setBuffer(parVoxDynCntBuf, offset: 0, index: 4)
                     enc.setBuffer(parVoxConfUBuf, offset: 0, index: 5)
+                    enc.setBytes(&uniforms, length: MemoryLayout<BEVUniforms>.stride, index: 6)
                     enc.dispatchThreads(MTLSize(width: Self.semW, height: Self.semH, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
                     enc.memoryBarrier(scope: .buffers)
@@ -7108,7 +7400,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     flashOccAneMs: foStats.aneMs,
                     flashOccStripeCells: foStats.stripeCells,
                     flashOccCarCells: foStats.carCells,
-                    flashOccPoleCells: foStats.poleCells
+                    flashOccPoleCells: foStats.poleCells,
+                    isOnFootMode: effOnFoot,
+                    lockedTarget: lockedTarget
                 )
 
                 latestFrame = V3BEV25cmGridFrame(

@@ -3728,6 +3728,93 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var lastMinimapNavAllowUnringed: Bool = false
     /// BEV V3.8c: Last committed ±180° rear-GPS U-turn sign (`-1.0`, `+1.0`, or `0.0` when unset) for ±15° Schmitt hysteresis.
     private var lastMinimapUturnSign: Double = 0.0
+    /// BEV V3.8e (#2521): Latest FSM-emitted locked target beacon (1.5s TTL) for Native 3D BEV + Web `/bev3d`.
+    private var fsmBevTarget: V3BEVLockedTarget = .empty
+    private var fsmBevTargetTs: TimeInterval = -999.0
+
+    /// Records the latest FSM-emitted locked 3D BEV target beacon (`{ fwdM, latM, kind, label }`).
+    public func setFSMBevTarget(_ target: V3BEVLockedTarget?, nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate) {
+        lock.withLock {
+            if let t = target, t.active {
+                fsmBevTarget = t
+                fsmBevTargetTs = nowTs
+            } else if target == nil {
+                // Allow brief 1.5s hold across non-publishing sub-ticks; explicit inactive clears immediately.
+            } else {
+                fsmBevTarget = .empty
+                fsmBevTargetTs = -999.0
+            }
+        }
+    }
+
+    /// Pure deterministic BEV V3.8e target beacon resolver:
+    ///   1. Explicit active FSM `bevTarget` (within 1.5s TTL) always wins.
+    ///   2. In-vehicle fallback: Pay 'n' Spray `destInMinimap` (`paynspray`) -> active GPS (`waypoint`).
+    ///   3. On-foot / general fallback: visible `nearestVehicle` (`car`).
+    public static func resolveFallbackLockedTarget(
+        fsmTarget: V3BEVLockedTarget?,
+        s1State: V3S1State,
+        route: V3RouteSnapshot,
+        hasGps: Bool,
+        minimapNavSteer: Double,
+        nearestVehicle: V3DetBox?
+    ) -> V3BEVLockedTarget {
+        if let t = fsmTarget, t.active {
+            return t
+        }
+        if s1State == .inVehicle {
+            if route.destInMinimap && route.destBearing.isFinite {
+                let distN = route.destDistNorm.isFinite ? max(0.08, min(1.0, route.destDistNorm)) : 0.45
+                let rangeM = max(4.0, min(26.0, distN * 24.0))
+                let ang = max(-1.35, min(1.35, route.destBearing))
+                return V3BEVLockedTarget(
+                    active: true,
+                    fwdM: cos(ang) * rangeM,
+                    latM: sin(ang) * rangeM,
+                    kind: "paynspray",
+                    label: "Pay 'n' Spray"
+                )
+            }
+            if hasGps && minimapNavSteer.isFinite {
+                let ang = max(-1.15, min(1.15, minimapNavSteer * 1.15))
+                let rangeM = 14.0
+                return V3BEVLockedTarget(
+                    active: true,
+                    fwdM: cos(ang) * rangeM,
+                    latM: sin(ang) * rangeM,
+                    kind: "waypoint",
+                    label: "GPS 路線"
+                )
+            }
+        }
+        if let nv = nearestVehicle, nv.confidence >= 0.35, nv.cx.isFinite, nv.w.isFinite {
+            let estRange = max(3.0, min(22.0, 2.2 / max(0.08, nv.w)))
+            let latM = max(-10.0, min(10.0, (nv.cx - 0.5) * 2.0 * estRange * 0.65))
+            let fwdM = max(2.2, min(24.0, estRange))
+            return V3BEVLockedTarget(
+                active: true,
+                fwdM: fwdM,
+                latM: latM,
+                kind: "car",
+                label: "目標車輛"
+            )
+        }
+        return .empty
+    }
+
+    private func currentEffectiveLockedTarget(s1: V3S1Perception, nowTs: TimeInterval) -> V3BEVLockedTarget {
+        let freshFsm: V3BEVLockedTarget? = lock.withLock {
+            (fsmBevTarget.active && nowTs >= fsmBevTargetTs && (nowTs - fsmBevTargetTs) <= 1.5) ? fsmBevTarget : nil
+        }
+        return Self.resolveFallbackLockedTarget(
+            fsmTarget: freshFsm,
+            s1State: s1.state,
+            route: s1.route,
+            hasGps: s1.hasGpsAux || s1.minimapGpsConf >= 0.35,
+            minimapNavSteer: s1.minimapNavSteer,
+            nearestVehicle: s1.nearestVehicle
+        )
+    }
 
     // Preallocated reusable CoreML Float16 input buffers (eliminates ~1.5 MB/frame heap allocation!)
     private var cachedImgArray: MLMultiArray? = nil
@@ -5795,9 +5882,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 flashOccOverlay: latestFlashOverlay,
                 minimapDiff: minimapVisNow ? minimapDiffNow : nil,
                 engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
-                inVehicle: (s1.state == .inVehicle)
+                inVehicle: (s1.state == .inVehicle),
+                lockedTarget: currentEffectiveLockedTarget(s1: s1, nowTs: nowTs)
             )
-            // BEV V3.8a: Non-blocking ~10 Hz Pure-ANE submission fed with BEV V3.7.2's exact visual-gyro yaw & speed (0% GPU!)
+            // BEV V3.8a/V3.8e: Non-blocking ~10 Hz Pure-ANE submission fed with BEV V3.8e's exact visual-gyro yaw, speed & on-foot mode (0% GPU!)
             let bevPoseNow = metalBEVSensor.currentEgoWorldPose
             flashOccSidecar.submitIfDue(
                 rgbArray512x288: imgArray,
@@ -5805,7 +5893,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 egoSpeedMps: snap.egoSpeedMps,
                 egoWorldX: bevPoseNow.x,
                 egoWorldY: bevPoseNow.y,
-                nowTs: nowTs
+                nowTs: nowTs,
+                isOnFoot: snap.isOnFootMode
             )
             let has3DSub = previewRelay.hasBEV3DSubscriber
             let has2DSub = previewRelay.hasBEVSubscriber
@@ -6232,9 +6321,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 flashOccOverlay: latestShadowFlashOverlay,
                 minimapDiff: shadowMinimapVis ? minimapDiffShadow : nil,
                 engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
-                inVehicle: (s1.state == .inVehicle)
+                inVehicle: (s1.state == .inVehicle),
+                lockedTarget: currentEffectiveLockedTarget(s1: s1, nowTs: nowTs)
             )
-            // BEV V3.8a: Non-blocking ~10 Hz Pure-ANE sidecar tick during shadow perception as well!
+            // BEV V3.8a/V3.8e: Non-blocking ~10 Hz Pure-ANE sidecar tick during shadow perception as well!
             let shadowBevPose = metalBEVSensor.currentEgoWorldPose
             flashOccSidecar.submitIfDue(
                 rgbArray512x288: imgArray,
@@ -6242,7 +6332,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 egoSpeedMps: snap.egoSpeedMps,
                 egoWorldX: shadowBevPose.x,
                 egoWorldY: shadowBevPose.y,
-                nowTs: nowTs
+                nowTs: nowTs,
+                isOnFoot: snap.isOnFootMode
             )
             let has3DSub = previewRelay.hasBEV3DSubscriber
             let has2DSub = previewRelay.hasBEVSubscriber

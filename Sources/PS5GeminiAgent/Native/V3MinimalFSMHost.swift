@@ -247,6 +247,8 @@ public struct MinimalAction {
     public var r2: Double = 0, l2: Double = 0
     public var buttons: [String] = []
     public var tag: String = "neural_passthrough"
+    /// BEV V3.8e (#2521): Optional locked 3D BEV target beacon emitted by FSM (`{ fwdM, latM, kind, label }`).
+    public var bevTarget: V3BEVLockedTarget? = nil
 
     public init(
         lx: Double = 0,
@@ -256,7 +258,8 @@ public struct MinimalAction {
         r2: Double = 0,
         l2: Double = 0,
         buttons: [String] = [],
-        tag: String = "neural_passthrough"
+        tag: String = "neural_passthrough",
+        bevTarget: V3BEVLockedTarget? = nil
     ) {
         self.lx = lx
         self.ly = ly
@@ -266,6 +269,7 @@ public struct MinimalAction {
         self.l2 = l2
         self.buttons = buttons
         self.tag = tag
+        self.bevTarget = bevTarget
     }
 }
 
@@ -974,6 +978,27 @@ public final class V3MinimalFSMHost {
         act.l2 = (a["l2"] as? Double) ?? 0
         act.buttons = (a["buttons"] as? [String]) ?? []
         act.tag = (a["tag"] as? String) ?? "fsm"
+
+        // BEV V3.8e (#2521): Parse optional `bevTarget` from action dict (or `globalThis.__FSM_BEV_TARGET__` fallback)
+        let parseBevTarget: ([String: Any]?) -> V3BEVLockedTarget? = { raw in
+            guard let raw else { return nil }
+            let activeFlag = (raw["active"] as? Bool) ?? true
+            guard activeFlag,
+                  let fwd = (raw["fwdM"] as? NSNumber)?.doubleValue,
+                  let lat = (raw["latM"] as? NSNumber)?.doubleValue,
+                  fwd.isFinite, lat.isFinite else {
+                return nil
+            }
+            let kind = (raw["kind"] as? String) ?? "waypoint"
+            let label = (raw["label"] as? String) ?? ""
+            return V3BEVLockedTarget(active: true, fwdM: fwd, latM: lat, kind: kind, label: label)
+        }
+        if let parsedActionTarget = parseBevTarget(a["bevTarget"] as? [String: Any]) {
+            act.bevTarget = parsedActionTarget
+        } else if let globalTargetVal = ctx.objectForKeyedSubscript("__FSM_BEV_TARGET__"),
+                  !globalTargetVal.isUndefined, !globalTargetVal.isNull {
+            act.bevTarget = parseBevTarget(globalTargetVal.toDictionary() as? [String: Any])
+        }
 
         let stop = (res["stop"] as? Bool) ?? false
         let stopReason = res["stopReason"] as? String

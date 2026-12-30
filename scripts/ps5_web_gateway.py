@@ -11869,6 +11869,31 @@ body.compact .lg-en{display:none;}
 .hud-tr{
   position:absolute;right:10px;top:10px;display:flex;flex-direction:column;align-items:flex-end;gap:4px;pointer-events:none;
 }
+.hud-tc{
+  position:absolute;left:50%;top:10px;transform:translateX(-50%);display:flex;align-items:center;gap:6px;pointer-events:none;z-index:4;
+}
+.hud-heading{
+  background:rgba(6,22,36,.88);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+  border:1px solid rgba(56,189,248,.68);border-radius:999px;padding:3px 11px;
+  font-size:11px;font-weight:900;color:#7dd3fc;letter-spacing:.3px;white-space:nowrap;
+  box-shadow:0 0 12px rgba(56,189,248,.22);
+}
+.hud-heading.foot{
+  border-color:rgba(52,211,153,.72);color:#6ee7b7;box-shadow:0 0 12px rgba(52,211,153,.24);
+}
+.hud-target{
+  background:rgba(20,14,6,.90);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+  border:1px solid rgba(250,204,21,.82);border-radius:999px;padding:3px 11px;
+  font-size:11px;font-weight:900;color:#fde047;letter-spacing:.2px;white-space:nowrap;
+  box-shadow:0 0 12px rgba(250,204,21,.28);
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;
+}
+.hud-target.kind-waypoint{
+  background:rgba(6,22,36,.90);border-color:rgba(34,211,238,.85);color:#67e8f9;box-shadow:0 0 12px rgba(34,211,238,.28);
+}
+.hud-target.kind-paynspray{
+  background:rgba(36,8,34,.90);border-color:rgba(232,121,249,.88);color:#f5d0fe;box-shadow:0 0 12px rgba(232,121,249,.32);
+}
 .hud-chip{
   background:rgba(7,13,25,.84);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
   border:1px solid rgba(45,70,112,.75);border-radius:7px;padding:3px 8px;
@@ -11925,6 +11950,10 @@ body.compact .lg-en{display:none;}
   <div class="stage" id="stage">
     <canvas id="bevCanvas"></canvas>
     <div class="hint-overlay" id="hintBox">左鍵拖曳旋轉 • 滾輪縮放 • 右鍵 / Shift+拖曳平移</div>
+    <div class="hud-tc">
+      <span class="hud-heading" id="hudHeading">🚗 ▲ 鏡頭前方 · 車頭視角朝上</span>
+      <span class="hud-target" id="hudTarget" style="display:none;">🎯 --</span>
+    </div>
     <div class="hud-tr">
       <span class="hud-chip" id="hudVer">BEV -- | Sidecar --</span>
       <span class="hud-chip" id="hudCounts">Static -- | Road -- | Dyn -- | Ov --</span>
@@ -11950,7 +11979,8 @@ body.compact .lg-en{display:none;}
     <span class="lg-item"><span class="lg-sw" style="background:#e879f9;"></span>鐵網/接觸鎖定 <span class="lg-en">Fence/L5</span></span>
     <span class="lg-item"><span class="lg-sw" style="background:rgba(56,189,248,.65);"></span>高架頂層 <span class="lg-en">Overhead</span></span>
     <span class="lg-item"><span class="lg-sw" style="background:#2563eb;"></span>水域 <span class="lg-en">Water</span></span>
-    <span class="lg-item"><span class="lg-sw hollow"></span>自車 <span class="lg-en">Ego 2×4.5m</span></span>
+    <span class="lg-item"><span class="lg-sw hollow"></span>自車/步行 <span class="lg-en">Ego</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:linear-gradient(135deg,#facc15 0%,#22d3ee 50%,#e879f9 100%);border-color:#fef08a;"></span>鎖定目標 <span class="lg-en">Target Beacon</span></span>
     <span class="lg-item"><span class="lg-sw" style="background:#080e1a;border-color:#64748b;"></span>未觀測 <span class="lg-en">Unseen</span></span>
   </div>
 </div>
@@ -12005,6 +12035,10 @@ body.compact .lg-en{display:none;}
   let latestGridH = BEV_H, latestGridW = BEV_W;
   let latestDzM = DZ_M;
   let latestSnap = null;
+  let latestS1State = '';
+  let latestTarget = null;
+  let pulsePhase = 0.0;
+  let lastPulseMeshTs = 0;
   let meshDirty = true;
   let pollInFlight = false;
   let lastFetchOkTs = 0;
@@ -12304,6 +12338,25 @@ body.compact .lg-en{display:none;}
     pushLine(x1,y1,z0, x1,y1,z1, r,g,b,a); pushLine(x0,y1,z0, x0,y1,z1, r,g,b,a);
   }
 
+  function pushCircleXY(cx, cy, rad, z, segs, r, g, b, a) {
+    for (let i = 0; i < segs; i++) {
+      const a0 = (i / segs) * Math.PI * 2.0;
+      const a1 = ((i + 1) / segs) * Math.PI * 2.0;
+      pushLine(
+        cx + Math.cos(a0) * rad, cy + Math.sin(a0) * rad, z,
+        cx + Math.cos(a1) * rad, cy + Math.sin(a1) * rad, z,
+        r, g, b, a
+      );
+    }
+  }
+
+  function targetKindPalette(kind) {
+    const k = String(kind || '').toLowerCase();
+    if (k === 'car' || k === 'vehicle') return [1.0, 0.80, 0.14];
+    if (k === 'paynspray' || k === 'garage' || k === 'sell') return [0.95, 0.36, 0.90];
+    return [0.16, 0.90, 0.99];
+  }
+
   function rebuildMesh() {
     opaqueCount = 0;
     transCount = 0;
@@ -12355,18 +12408,78 @@ body.compact .lg-en{display:none;}
       }
     }
 
-    // 4) Ego Vehicle 3D Chassis (`2.0m x 4.5m x 1.45m` centered at `(0,0)`) + Forward Arrow
-    transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.133, 0.773, 0.369, 0.34, false);
-    transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.220, 0.920, 0.480, 0.30, false);
-    pushWireBox(-1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.28, 0.98, 0.52, 0.95);
-    pushWireBox(-0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.45, 1.0, 0.65, 0.85);
-    // Forward heading arrow on hood & ahead of nose
-    pushLine(0, 1.0, 0.95, 0, 3.6, 0.22, 0.22, 0.98, 0.58, 1.0);
-    pushLine(0, 3.6, 0.22, -0.55, 2.85, 0.22, 0.22, 0.98, 0.58, 1.0);
-    pushLine(0, 3.6, 0.22, 0.55, 2.85, 0.22, 0.22, 0.98, 0.58, 1.0);
+    // 4) Ego Representation (On-Foot Pedestrian Capsule vs In-Vehicle Chassis) + Forward Camera FOV Cone (+Y = Camera Up!)
+    const s = latestSnap;
+    const isOnFoot = Boolean((s && s.isOnFoot) || latestS1State === 'on_foot' || latestS1State === 'in_combat');
+    const egoHalfL = isOnFoot ? 0.50 : 2.25;
+
+    // 4a) Forward Camera FOV Cone (+-34 deg horizontal half-FOV) & luminous +Y heading cue
+    const fovOriginY = isOnFoot ? -1.45 : -2.65;
+    const fovRange = 13.5;
+    const fovHalfTan = Math.tan(34.0 * Math.PI / 180.0); // ~0.6745
+    const fovEndY = fovOriginY + fovRange;
+    const fovHalfX = fovRange * fovHalfTan;
+    // Translucent ground FOV wedge (two triangles forming light fan ahead)
+    transCount = pushTri(
+      transBuf, transCount, MAX_TRANS_VERTS,
+      0.0, fovOriginY, 0.04,
+      -fovHalfX, fovEndY, 0.04,
+      0.0, fovEndY, 0.04,
+      0.16, 0.78, 0.96, 0.075
+    );
+    transCount = pushTri(
+      transBuf, transCount, MAX_TRANS_VERTS,
+      0.0, fovOriginY, 0.04,
+      0.0, fovEndY, 0.04,
+      fovHalfX, fovEndY, 0.04,
+      0.16, 0.78, 0.96, 0.075
+    );
+    // Crisp glowing FOV edge rays & range arcs at 7.5m and 13.5m
+    pushLine(0.0, fovOriginY, 0.09, -fovHalfX, fovEndY, 0.09, 0.25, 0.86, 1.0, 0.58);
+    pushLine(0.0, fovOriginY, 0.09,  fovHalfX, fovEndY, 0.09, 0.25, 0.86, 1.0, 0.58);
+    for (const arcR of [7.5, fovRange]) {
+      const segs = 12;
+      for (let k = 0; k < segs; k++) {
+        const th0 = -0.5934 + (k / segs) * 1.1868;
+        const th1 = -0.5934 + ((k + 1) / segs) * 1.1868;
+        pushLine(
+          Math.sin(th0) * arcR, fovOriginY + Math.cos(th0) * arcR, 0.08,
+          Math.sin(th1) * arcR, fovOriginY + Math.cos(th1) * arcR, 0.08,
+          0.24, 0.82, 0.98, arcR < 10 ? 0.34 : 0.24
+        );
+      }
+    }
+
+    if (isOnFoot) {
+      // Pedestrian torso + head capsule + emerald ground halo ring
+      transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -0.30, -0.24, 0.16, 0.30, 0.24, 1.32, 0.18, 0.88, 0.58, 0.44, false);
+      transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -0.17, -0.17, 1.36, 0.17, 0.17, 1.72, 0.62, 1.0, 0.82, 0.52, false);
+      pushWireBox(-0.30, -0.24, 0.16, 0.30, 0.24, 1.32, 0.32, 0.98, 0.66, 0.95);
+      pushWireBox(-0.17, -0.17, 1.36, 0.17, 0.17, 1.72, 0.72, 1.0, 0.86, 0.95);
+      pushCircleXY(0.0, 0.0, 0.58, 0.08, 20, 0.26, 0.96, 0.64, 0.92);
+      // Forward look arrow ahead of pedestrian (+Y)
+      pushLine(0.0, 0.45, 0.22, 0.0, 2.75, 0.22, 0.30, 0.98, 0.70, 1.0);
+      pushLine(0.0, 2.75, 0.22, -0.45, 2.10, 0.22, 0.30, 0.98, 0.70, 1.0);
+      pushLine(0.0, 2.75, 0.22,  0.45, 2.10, 0.22, 0.30, 0.98, 0.70, 1.0);
+      // Ground heading chevron
+      pushLine(-0.55, 3.05, 0.10, 0.0, 3.70, 0.10, 0.38, 0.94, 1.0, 0.88);
+      pushLine( 0.55, 3.05, 0.10, 0.0, 3.70, 0.10, 0.38, 0.94, 1.0, 0.88);
+    } else {
+      // Ego Vehicle 3D Chassis (`2.0m x 4.5m x 1.45m` centered at `(0,0)`) + Forward Arrow
+      transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.133, 0.773, 0.369, 0.34, false);
+      transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.220, 0.920, 0.480, 0.30, false);
+      pushWireBox(-1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.28, 0.98, 0.52, 0.95);
+      pushWireBox(-0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.45, 1.0, 0.65, 0.85);
+      // Forward heading arrow on hood & ahead of nose (+Y)
+      pushLine(0.0, 1.0, 0.95, 0.0, 4.0, 0.24, 0.24, 0.98, 0.62, 1.0);
+      pushLine(0.0, 4.0, 0.24, -0.62, 3.15, 0.24, 0.24, 0.98, 0.62, 1.0);
+      pushLine(0.0, 4.0, 0.24,  0.62, 3.15, 0.24, 0.24, 0.98, 0.62, 1.0);
+      // Secondary glowing ground chevron ahead of hood
+      pushLine(-0.72, 4.35, 0.11, 0.0, 5.15, 0.11, 0.35, 0.94, 1.0, 0.88);
+      pushLine( 0.72, 4.35, 0.11, 0.0, 5.15, 0.11, 0.35, 0.94, 1.0, 0.88);
+    }
 
     // 5) Live 7 Forward + 3 Reverse DWA Clearance Arcs & Dynamic Tracks
-    const s = latestSnap;
     if (s && showArcs) {
       const fwdArcs = Array.isArray(s.fwdArcClearM) ? s.fwdArcClearM : [];
       const bestIdx = Number.isFinite(Number(s.bestFwdArcIdx)) ? Number(s.bestFwdArcIdx) : 3;
@@ -12381,7 +12494,7 @@ body.compact .lg-en{display:none;}
         const cb = isBest ? 0.98 : (blocked ? 0.34 : 0.55);
         const ca = isBest ? 0.98 : 0.62;
         const segs = 14;
-        let px = 0.0, py = 2.25, th = 0.0;
+        let px = 0.0, py = egoHalfL, th = 0.0;
         const ds = cl / segs;
         for (let k = 0; k < segs; k++) {
           const nTh = th + kappa * ds;
@@ -12396,7 +12509,7 @@ body.compact .lg-en{display:none;}
         const cl = Math.max(0.15, Math.min(6.0, Number(revArcs[i]) || 0));
         const kappa = REV_CURVS[i];
         const segs = 8;
-        let px = 0.0, py = -2.25, th = 0.0;
+        let px = 0.0, py = -egoHalfL, th = 0.0;
         const ds = cl / segs;
         for (let k = 0; k < segs; k++) {
           const nTh = th - kappa * ds;
@@ -12421,6 +12534,52 @@ body.compact .lg-en{display:none;}
         if (Math.hypot(vx, vy) > 0.3) {
           pushLine(lx, ly, 1.60, lx + vx * 0.8, ly + vy * 0.8, 1.60, 1.0, 0.88, 0.25, 0.98);
         }
+      }
+    }
+
+    // 6) Glowing 3D Locked Target Beacon (Gold=car, Cyan=waypoint, Magenta=paynspray)
+    const lt = latestTarget;
+    if (lt && lt.active) {
+      const rawFwd = Number(lt.fwdM);
+      const rawLat = Number(lt.latM);
+      if (Number.isFinite(rawFwd) && Number.isFinite(rawLat)) {
+        const ty = Math.max(-11.5, Math.min(31.5, rawFwd));
+        const tx = Math.max(-11.5, Math.min(11.5, rawLat));
+        const [br, bg, bb] = targetKindPalette(lt.kind);
+        const pulse = 0.5 + 0.5 * Math.sin(pulsePhase * Math.PI * 2.0);
+        // Translucent glowing 4.2m outer beam pillar
+        transCount = pushBox(
+          transBuf, transCount, MAX_TRANS_VERTS,
+          tx - 0.42, ty - 0.42, 0.06,
+          tx + 0.42, ty + 0.42, 4.20,
+          br, bg, bb, 0.32 + 0.14 * pulse, false
+        );
+        // Crisp bright inner core spire
+        opaqueCount = pushBox(
+          opaqueBuf, opaqueCount, MAX_OPAQUE_VERTS,
+          tx - 0.14, ty - 0.14, 0.06,
+          tx + 0.14, ty + 0.14, 4.35,
+          Math.min(1.0, br * 1.15 + 0.15), Math.min(1.0, bg * 1.15 + 0.15), Math.min(1.0, bb * 1.15 + 0.15), 1.0, false
+        );
+        // Floating animated top crown cube
+        const crownZ0 = 4.55 + 0.28 * pulse;
+        opaqueCount = pushBox(
+          opaqueBuf, opaqueCount, MAX_OPAQUE_VERTS,
+          tx - 0.42, ty - 0.42, crownZ0,
+          tx + 0.42, ty + 0.42, crownZ0 + 0.46,
+          br, bg, bb, 1.0, false
+        );
+        // Wireframe edges around pillar + crown
+        pushWireBox(tx - 0.44, ty - 0.44, 0.06, tx + 0.44, ty + 0.44, 4.20, br, bg, bb, 0.88);
+        pushWireBox(tx - 0.46, ty - 0.46, crownZ0, tx + 0.46, ty + 0.46, crownZ0 + 0.46, 1.0, 1.0, 1.0, 0.92);
+        // Concentric pulsing ground target rings
+        pushCircleXY(tx, ty, 0.72 + 0.42 * pulse, 0.10, 24, br, bg, bb, 0.95);
+        pushCircleXY(tx, ty, 1.45 + 0.58 * (1.0 - pulse), 0.09, 24, br, bg, bb, 0.55);
+        // Base crosshair + elevated guidance vector from Ego -> Target
+        pushLine(tx - 0.95, ty, 0.11, tx + 0.95, ty, 0.11, br, bg, bb, 0.85);
+        pushLine(tx, ty - 0.95, 0.11, tx, ty + 0.95, 0.11, br, bg, bb, 0.85);
+        pushLine(0.0, egoHalfL * 0.90, 0.42, tx, ty, 0.42, br, bg, bb, 0.90);
+        pushLine(0.0, egoHalfL * 0.90, 0.14, tx, ty, 0.14, br, bg, bb, 0.45);
       }
     }
 
@@ -12537,6 +12696,13 @@ body.compact .lg-en{display:none;}
     cam.tx += (camTarget.tx - cam.tx) * k;
     cam.ty += (camTarget.ty - cam.ty) * k;
     cam.tz += (camTarget.tz - cam.tz) * k;
+
+    const nowMs = performance.now();
+    pulsePhase = (nowMs * 0.00085) % 1.0;
+    if (!paused && latestTarget && latestTarget.active && (nowMs - lastPulseMeshTs) > 85) {
+      meshDirty = true;
+      lastPulseMeshTs = nowMs;
+    }
 
     if (meshDirty) rebuildMesh();
     const mvp = buildMVP(canvas.width / Math.max(1, canvas.height));
@@ -12706,6 +12872,11 @@ body.compact .lg-en{display:none;}
       latestZMask = decodeB64(d.voxelZMask112x64Base64 || d.zMaskBase64 || d.voxelZMaskBase64);
       latestDzM = Number(d.dzM) > 0.05 ? Number(d.dzM) : DZ_M;
       latestSnap = d.bev25cm || {};
+      latestS1State = String(d.s1State || '');
+      const rawLt = (d.lockedTarget && typeof d.lockedTarget === 'object')
+        ? d.lockedTarget
+        : ((latestSnap && latestSnap.lockedTarget && typeof latestSnap.lockedTarget === 'object') ? latestSnap.lockedTarget : null);
+      latestTarget = (rawLt && rawLt.active) ? rawLt : null;
       meshDirty = true;
 
       const now = performance.now();
@@ -12717,6 +12888,28 @@ body.compact .lg-en{display:none;}
       lastFetchOkTs = now;
 
       const s = latestSnap;
+      const isFootMode = Boolean((s && s.isOnFoot) || latestS1State === 'on_foot' || latestS1State === 'in_combat');
+      const headingEl = document.getElementById('hudHeading');
+      if (headingEl) {
+        headingEl.className = 'hud-heading' + (isFootMode ? ' foot' : '');
+        headingEl.textContent = isFootMode
+          ? '🚶 ▲ 鏡頭前方 · 步行視角朝上'
+          : '🚗 ▲ 鏡頭前方 · 車頭視角朝上';
+      }
+      const targetEl = document.getElementById('hudTarget');
+      if (targetEl) {
+        if (latestTarget && latestTarget.active) {
+          const knd = String(latestTarget.kind || 'waypoint').toLowerCase();
+          const icon = knd === 'car' ? '🚗' : (knd === 'paynspray' ? '🔧' : '📍');
+          const lbl = String(latestTarget.label || (knd === 'car' ? '目標車輛' : (knd === 'paynspray' ? "Pay 'n' Spray" : 'GPS 路線')));
+          const distM = Math.hypot(Number(latestTarget.fwdM) || 0, Number(latestTarget.latM) || 0);
+          targetEl.style.display = 'inline-block';
+          targetEl.className = 'hud-target' + (knd === 'waypoint' ? ' kind-waypoint' : (knd === 'paynspray' ? ' kind-paynspray' : ''));
+          targetEl.textContent = `${icon} ${lbl} · ${distM.toFixed(1)}m`;
+        } else {
+          targetEl.style.display = 'none';
+        }
+      }
       const hasValidGridCells = Boolean(gRaw && gRaw.length === BEV_H * BEV_W && (Number(s.staticCells || 0) + Number(s.roadCells || 0) > 0));
       const active = Boolean(s.bev3dVoxelActive || hasValidGridCells);
       const gpuMs = Number(s.bevGpuMs);

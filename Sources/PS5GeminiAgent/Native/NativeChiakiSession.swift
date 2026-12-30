@@ -2323,6 +2323,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     fsmDryRunThisTick = dryRunNow
                     if let fsmRes = minimalFSM.step(obs: obs) {
                         fsmStepResultThisTick = fsmRes
+                        worldModelV3.setFSMBevTarget(fsmRes.action.bevTarget, nowTs: nowTs)
                         let stackStr = fsmRes.callStack.isEmpty
                             ? minimalFSM.currentEntrySkill
                             : fsmRes.callStack.joined(separator: " ➔ ")
@@ -2631,7 +2632,8 @@ public final class NativePS5StudioModel: ObservableObject {
                                 shadowRules: [],
                                 actionSource: "sf:\(activeTag)"
                             ),
-                            modelVersion: out.modelVersion
+                            modelVersion: out.modelVersion,
+                            bev25cm: out.bev25cm
                         )
                     } else {
                         v3Output = out

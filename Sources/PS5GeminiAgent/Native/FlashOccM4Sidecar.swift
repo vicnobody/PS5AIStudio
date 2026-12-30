@@ -114,8 +114,10 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
     public static let foZ: Int = 8
     public static let foK: Int = 10
 
-    // Exact `#2344` / `#2345` `handoff_4m_ego` physical geometry & thresholds
-    public static let camBehindEgoM: Float = V3MetalBEVOccupancySensor.camBehindEgoM // 4.50 m
+    // Exact `#2344` / `#2345` `handoff_4m_ego` physical geometry & BEV V3.8e On-Foot vs In-Vehicle pull-back offsets
+    public static let camBehindEgoM: Float = 4.50
+    public static let camBehindOnFootM: Float = V3MetalBEVOccupancySensor.camBehindOnFootM // 2.38 m
+    public static let camBehindVehicleM: Float = V3MetalBEVOccupancySensor.camBehindEgoM   // 5.05 m
     public static let minObsFwdM: Float = 4.0
     public static let maxObsFwdM: Float = 22.0
     public static let minStripeFwdM: Float = 0.0
@@ -208,13 +210,13 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         return out
     }()
 
-    // Exact `BEV V3.7` <- `FlashOcc` `+4.50 m` remap LUT (`eval_bev_v38_hybrid_fusion.py:86-103`)
-    private static let remapTable: [RemapEntry] = {
+    // Exact `BEV V3.7/V3.8e` <- `FlashOcc` metric remap LUT builder (parameterized by camera-to-ego Z pull-back!)
+    private static func makeRemapTable(camBehindM: Float) -> [RemapEntry] {
         var table: [RemapEntry] = []
         table.reserveCapacity(foCells)
         for r37 in 0..<V3MetalBEVOccupancySensor.gridH {
             let fwd37 = Float(V3MetalBEVOccupancySensor.rowToFwdM(r37))
-            let zCam = fwd37 + camBehindEgoM
+            let zCam = fwd37 + camBehindM
             let rowValid = (zCam <= 32.0 && zCam >= -12.0)
             let foR = rowValid ? (fwdMToFlashOccRowFloat(zCam) - 0.5) : -10.0
             for c37 in 0..<V3MetalBEVOccupancySensor.gridW {
@@ -262,7 +264,11 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
             }
         }
         return table
-    }()
+    }
+
+    private static let remapTable: [RemapEntry] = makeRemapTable(camBehindM: camBehindEgoM)
+    private static let remapTableOnFoot: [RemapEntry] = makeRemapTable(camBehindM: camBehindOnFootM)
+    private static let remapTableVehicle: [RemapEntry] = makeRemapTable(camBehindM: camBehindVehicleM)
 
     @inline(__always)
     public static func fwdMToFlashOccRowFloat(_ fwdM: Float) -> Float {
@@ -477,7 +483,8 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         egoSpeedMps: Double,
         egoWorldX: Double,
         egoWorldY: Double,
-        nowTs: Double
+        nowTs: Double,
+        isOnFoot: Bool? = nil
     ) -> Bool {
         let dispatchJob: (MLModel, UInt64)? = stateLock.withLock {
             guard let m = model, !inFlightFlag else { return nil }
@@ -508,7 +515,8 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
                 egoWorldX: egoWorldX,
                 egoWorldY: egoWorldY,
                 nowTs: nowTs,
-                generation: gen
+                generation: gen,
+                isOnFoot: isOnFoot
             )
             guard let overlay else { return }
             self.stateLock.withLock {
@@ -528,7 +536,8 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         egoWorldX: Double = 0.0,
         egoWorldY: Double = 0.0,
         nowTs: Double = 0.0,
-        forceColdStart: Bool = false
+        forceColdStart: Bool = false,
+        isOnFoot: Bool? = nil
     ) -> FlashOccOverlayFrame? {
         let activeJob: (MLModel, UInt64)? = stateLock.withLock {
             guard let m = model else { return nil }
@@ -550,7 +559,8 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
                 egoWorldX: egoWorldX,
                 egoWorldY: egoWorldY,
                 nowTs: nowTs,
-                generation: g
+                generation: g,
+                isOnFoot: isOnFoot
             )
             if let overlay {
                 stateLock.withLock {
@@ -655,7 +665,8 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         egoWorldX: Double,
         egoWorldY: Double,
         nowTs: Double,
-        generation gen: UInt64
+        generation gen: UInt64,
+        isOnFoot: Bool? = nil
     ) -> FlashOccOverlayFrame? {
         guard let bevPrevArr = bevMemPrevArr, let validArr = validMaskArr else { return nil }
 
@@ -723,7 +734,7 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         prevSpeedMps = cleanSpeed
         prevTs = nowTs
 
-        // Exact `#2344` post-processing: strict 3D argmax + 1-cell stripe ridge thinning + `+4.50 m` remap + `4.0 m` handoff!
+        // Exact `#2344` + BEV V3.8e On-Foot/Vehicle pull-back remap + `4.0 m` handoff!
         return decodeOccLogitsIntoOverlay(
             occLogitsArr: occArr,
             seenMaskFo: seenMask,
@@ -731,7 +742,8 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
             egoWorldX: cleanX,
             egoWorldY: cleanY,
             egoHeadingRad: cleanYawDeg * Double.pi / 180.0,
-            aneMs: aneMs
+            aneMs: aneMs,
+            isOnFoot: isOnFoot
         )
     }
 
@@ -1028,7 +1040,8 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         egoWorldX: Double,
         egoWorldY: Double,
         egoHeadingRad: Double,
-        aneMs: Double
+        aneMs: Double,
+        isOnFoot: Bool? = nil
     ) -> FlashOccOverlayFrame? {
         guard occLogitsArr.shape.count >= 5,
               occLogitsArr.shape[1].intValue == Self.foZ,
@@ -1317,12 +1330,13 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
             egoWorldY: egoWorldY,
             egoHeadingRad: egoHeadingRad,
             aneMs: aneMs,
-            allOutputsFinite: allFinite
+            allOutputsFinite: allFinite,
+            isOnFoot: isOnFoot
         )
     }
 
-    /// Pure deterministic helper converting FlashOcc-grid probability/count maps -> exact `+4.50 m`
-    /// metric-remapped `BEV V3.7` `112x64` `handoff_4m_ego` overlay (used both live and in unit tests!).
+    /// Pure deterministic helper converting FlashOcc-grid probability/count maps -> exact camera-to-ego
+    /// metric-remapped `BEV V3.7/V3.8e` `112x64` `handoff_4m_ego` overlay (used both live and in unit tests!).
     public static func buildRemappedOverlay(
         pCarFo: [Float],
         carCntFo: [Float],
@@ -1338,7 +1352,8 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         egoWorldY: Double,
         egoHeadingRad: Double,
         aneMs: Double,
-        allOutputsFinite: Bool
+        allOutputsFinite: Bool,
+        isOnFoot: Bool? = nil
     ) -> FlashOccOverlayFrame {
         var dense = [UInt8](repeating: 0, count: foCells)
         var denseZ = [UInt8](repeating: 0, count: foCells)
@@ -1359,7 +1374,11 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
             return acc
         }
 
-        remapTable.withUnsafeBufferPointer { rmBuf in
+        let activeRemapTable: [RemapEntry] = {
+            guard let onFoot = isOnFoot else { return remapTable }
+            return onFoot ? remapTableOnFoot : remapTableVehicle
+        }()
+        activeRemapTable.withUnsafeBufferPointer { rmBuf in
             seenMaskFo.withUnsafeBufferPointer { seenBuf in
                 pCarFo.withUnsafeBufferPointer { pCarBuf in
                     carCntFo.withUnsafeBufferPointer { cCntBuf in

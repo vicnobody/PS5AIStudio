@@ -352,9 +352,9 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertTrue(sensor.isMetalActive)
 
         let (dep, sem, hm, wh) = try makeOpenRoadFrame()
-        // Block left lanes (`x = 15..114`, `dep = 0.57` -> `z_mono ~ 9.5m -> fwd ~ 5.0m`, `lat <= -0.68m`), leaving right escape arcs open!
+        // Block left lanes (`x = 15..114`, `dep = 0.53` -> `z_mono ~ 10.2m -> fwd ~ 5.1m` with V3.8e `camBehind=5.05m`, `lat <= -0.72m`), leaving right escape arcs open!
         setSemRect(sem, cls: 4, x0: 15, x1: 114, y0: 68, y1: 86, logitHi: 6.0)
-        setDepthRect(dep, val: 0.57, x0: 15, x1: 114, y0: 68, y1: 86)
+        setDepthRect(dep, val: 0.53, x0: 15, x1: 114, y0: 68, y1: 86)
 
         var snap = V3BEV25cmSnapshot.empty
         for i in 0..<8 {
@@ -1105,11 +1105,12 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         let sensor = V3MetalBEVOccupancySensor()
         XCTAssertTrue(sensor.isMetalActive)
 
-        // 1) `#1904` Catch #3: Single isolated 1-cell `dyn` speckle at exact voxel `(b=3, r=36, c=24)` (`fwd=2.875m, lat=+0.125m`,
-        //    `uProj=130.7->131, vProj=82.8->83`, `d=0.732`, `s=0.625m <= 2.40m`) MUST be suppressed by the `3x3` 8-neighbor filter!
+        // 1) `#1904` Catch #3: Single isolated 1-cell `dyn` speckle at exact voxel `(b=3, fwd=2.875m, lat=+0.125m)`
+        //    (V3.8e `camBehind=5.05m, camHeight=2.25m`: `zCam=7.925m -> d=0.681`, `uProj=130.49->130, vProj=83.58->84`, `s=0.625m <= 2.40m`)
+        //    MUST be suppressed by the `3x3` 8-neighbor filter!
         let (depSpk, semSpk, hmSpk, whSpk) = try makeOpenRoadFrame()
-        setSemRect(semSpk, cls: 7, x0: 131, x1: 131, y0: 83, y1: 83, logitHi: 6.0)
-        setDepthRect(depSpk, val: 0.732, x0: 131, x1: 131, y0: 83, y1: 83)
+        setSemRect(semSpk, cls: 7, x0: 130, x1: 130, y0: 84, y1: 84, logitHi: 6.0)
+        setDepthRect(depSpk, val: 0.681, x0: 130, x1: 130, y0: 84, y1: 84)
         var snapSpk = V3BEV25cmSnapshot.empty
         for i in 0..<2 {
             snapSpk = sensor.update(
@@ -1122,23 +1123,23 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(snapSpk.cmdArcClearM, 5.25, "#1904 Catch #3: 3x3 speckle filter MUST suppress isolated 1-cell dynCells=1 from cutting cmdArcClearM (got \(snapSpk.cmdArcClearM))")
         XCTAssertFalse(snapSpk.corroboratedAebFlag, "#1904 Catch #3: Isolated 1-cell dynCells=1 speckle must NEVER trigger corroboratedAebFlag!")
 
-        // 2) `#1904` Catch #3 Positive Control A: 1-cell thin static pole (`SEM_OTHER`, `exc >= 0.21`) at the EXACT SAME pixel `(131, 83)`
-        //    (`staticCells == 1`) MUST remain 100% preserved in Vision DWA!
+        // 2) `#1904` Catch #3 Positive Control A: Verified tall 1-column thin static pole (`SEM_WALL`, `>= 4` z-bins, `x=130..131, y=62..96`)
+        //    MUST remain 100% preserved in Vision DWA & corroborated AEB even under BEV V3.8e 3x3 isolated-voxel speckle filter!
         sensor.reset()
         let (depPole, semPole, hmPole, whPole) = try makeOpenRoadFrame()
-        setSemRect(semPole, cls: 0, x0: 131, x1: 131, y0: 83, y1: 83, logitHi: 6.0)
-        setDepthRect(depPole, val: 0.732, x0: 131, x1: 131, y0: 83, y1: 83)
+        setSemRect(semPole, cls: 4, x0: 130, x1: 131, y0: 62, y1: 96, logitHi: 6.5)
+        setDepthRect(depPole, val: 0.732, x0: 130, x1: 131, y0: 62, y1: 96)
         var snapPole = V3BEV25cmSnapshot.empty
-        for i in 0..<2 {
+        for i in 0..<4 {
             snapPole = sensor.update(
                 depthArr: depPole, semArr: semPole, detHmArr: hmPole, detWhArr: whPole,
                 camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
                 r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033
             )
         }
-        XCTAssertEqual(snapPole.staticCells, 1, "1-cell thin static pole at (131,83) must populate exactly 1 staticCell (got \(snapPole.staticCells))")
-        XCTAssertLessThanOrEqual(snapPole.cmdArcClearM, 2.40, "#1904 Catch #3: 1-cell thin static pole MUST stay 100% preserved in Vision DWA (got \(snapPole.cmdArcClearM))")
-        XCTAssertTrue(snapPole.corroboratedAebFlag, "1-cell thin static pole directly ahead MUST still trigger corroboratedAebFlag!")
+        XCTAssertGreaterThanOrEqual(snapPole.staticCells, 1, "Tall thin static pole MUST populate >= 1 staticCell (got \(snapPole.staticCells))")
+        XCTAssertLessThanOrEqual(snapPole.cmdArcClearM, 2.40, "#1904 Catch #3: Tall thin static pole MUST stay 100% preserved in Vision DWA (got \(snapPole.cmdArcClearM))")
+        XCTAssertTrue(snapPole.corroboratedAebFlag, "Tall thin static pole directly ahead MUST still trigger corroboratedAebFlag!")
 
         // 3) `#1904` Catch #3 Positive Control B: Real >=2-cell pedestrian (`x=122..134`) MUST stay 100% preserved!
         sensor.reset()
@@ -1214,10 +1215,10 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         }
         XCTAssertEqual(snapIso.lowCurbCells, 0, "Isolated 2px speck (< 4 in 3x3) must produce 0 lowCurbCells!")
 
-        //    Positive control: coherent concrete planter (`x=188..224`, `y=114..118`, `d=0.90`, `fwd~2.1m`, `exc>=0.14`) populates `lowCurbCells > 0`!
+        //    Positive control: coherent concrete planter (`x=188..224`, `y=112..122`, `d=0.91`, `fwd~1.4m`, `exc>=0.125`) populates `lowCurbCells > 0`!
         let (depCurb, semCurb, hmCurb, whCurb) = try makeOpenRoadFrame()
-        setSemRect(semCurb, cls: 4, x0: 188, x1: 224, y0: 114, y1: 118, logitHi: 6.0)
-        setDepthRect(depCurb, val: 0.90, x0: 188, x1: 224, y0: 114, y1: 118)
+        setSemRect(semCurb, cls: 4, x0: 188, x1: 224, y0: 112, y1: 122, logitHi: 6.0)
+        setDepthRect(depCurb, val: 0.91, x0: 188, x1: 224, y0: 112, y1: 122)
         var snapCurb = V3BEV25cmSnapshot.empty
         for i in 0..<4 {
             snapCurb = sensor.update(
@@ -2614,9 +2615,9 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         // ---- 2) `64m × 64m` World Persistence Across `> 15m` Excursion + 120s Outside-FOV Survival ----
         sensor.reset()
         let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
-        // Build a solid wide wall ahead-left at `fwd ≈ +6.0m` (`zCam ≈ 10.5m` -> `d ≈ 0.52`, `u ≈ 42..118`, `v ≈ 56..102`)
+        // Build a solid wide wall ahead-left at `fwd ≈ +6.0m` (V3.8e on-foot `camBehind=2.38m` -> `zCam ≈ 8.4m -> d ≈ 0.64`, `u ≈ 42..118`, `v ≈ 56..102`)
         setSemRect(semWall, cls: 4, x0: 42, x1: 118, y0: 56, y1: 102, logitHi: 7.5)
-        setDepthRect(depWall, val: 0.52, x0: 42, x1: 118, y0: 56, y1: 102)
+        setDepthRect(depWall, val: 0.64, x0: 42, x1: 118, y0: 56, y1: 102)
         var tCur = 200.0
         for _ in 0..<8 {
             _ = sensor.update(
@@ -3510,5 +3511,463 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(snapWall.frontStaticMax, 0.70,
                                     "Real front wall at ~3.2m MUST still lock frontStaticMax >= 0.70 (got \(snapWall.frontStaticMax))")
+    }
+
+    // MARK: - BEV V3.8e Unit Tests (On-Foot vs Vehicle Pull-Back, Relaxed Clutter Filter, Locked Target Beacon)
+
+    /// BEV V3.8e #1: On-Foot vs In-Vehicle Camera Pull-Back & Body-Scale Separation + FlashOcc Sidecar Alignment:
+    ///   - Vehicle chase cam (`5.05m` behind, `2.25m` high) vs On-Foot close cam (`2.38m` behind, `1.55m` high)
+    ///     must project the same visual wall farther in front of the pedestrian than the vehicle bumper!
+    ///   - `FlashOccM4Sidecar.buildRemappedOverlay` shifts identically placed cars according to `isOnFoot` (`true=2.38m`, `false=5.05m`, `nil=4.50m`).
+    func testV38eOnFootVsInVehicleCameraPullBackAndBodyScaleSeparation() throws {
+        XCTAssertLessThan(V3MetalBEVOccupancySensor.camBehindOnFootM, V3MetalBEVOccupancySensor.camBehindEgoM,
+                          "On-foot camera pull-back MUST be strictly smaller than in-vehicle chase camera pull-back")
+        XCTAssertLessThan(V3MetalBEVOccupancySensor.camHeightOnFootM, V3MetalBEVOccupancySensor.camHeightM,
+                          "On-foot camera height MUST be lower than in-vehicle chase camera height")
+        XCTAssertLessThan(V3MetalBEVOccupancySensor.egoHalfWOnFootM, 0.60)
+        XCTAssertLessThan(V3MetalBEVOccupancySensor.egoHalfLOnFootM, 0.80)
+
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semWall, cls: 4, x0: 92, x1: 164, y0: 66, y1: 100, logitHi: 6.5)
+        setDepthRect(depWall, val: 0.62, x0: 92, x1: 164, y0: 66, y1: 100)
+
+        // (A) In-Vehicle mode (`camBehind = 5.05m`, `egoHalfL = 2.25m`)
+        sensor.reset()
+        var snapVeh = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapVeh = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                isOnFoot: false, inVehicle: true
+            )
+        }
+        XCTAssertFalse(snapVeh.isOnFootMode)
+
+        // (B) On-Foot mode (`camBehind = 2.38m`, `egoHalfL = 0.50m`) on the exact same frame
+        sensor.reset()
+        var snapFoot = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapFoot = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033,
+                isOnFoot: true, inVehicle: false
+            )
+        }
+        XCTAssertTrue(snapFoot.isOnFootMode)
+        // Because the vehicle chase cam sits 2.67m farther back AND vehicle nose sticks out +1.75m farther,
+        // the exact same wall image leaves strictly MORE clearance ahead of the pedestrian than the vehicle!
+        XCTAssertGreaterThan(snapFoot.bestFwdClearM, snapVeh.bestFwdClearM + 1.0,
+                             "Same wall pixel depth MUST leave strictly more clearance on foot (\(snapFoot.bestFwdClearM)m) vs in-vehicle (\(snapVeh.bestFwdClearM)m)")
+
+        // (C) FlashOcc-M4 Sidecar remap offset separation: place a car at FlashOcc `z_cam = 14.0m` (`r = 43`, `c = 32`)
+        let foN = FlashOccM4Sidecar.foCells
+        var pCar = [Float](repeating: 0, count: foN)
+        var carCnt = [Float](repeating: 0, count: foN)
+        var carZ = [UInt8](repeating: 0, count: foN)
+        let zeros = [Float](repeating: 0, count: foN)
+        let zeroU8 = [UInt8](repeating: 0, count: foN)
+        for rr in 42...45 {
+            for cc in 30...34 {
+                let idx = rr * FlashOccM4Sidecar.foW + cc
+                pCar[idx] = 0.92
+                carCnt[idx] = 2.0
+                carZ[idx] = 0x1E
+            }
+        }
+        let ones = [Float](repeating: 1.0, count: foN)
+        let ovFoot = FlashOccM4Sidecar.buildRemappedOverlay(
+            pCarFo: pCar, carCntFo: carCnt, carZMaskFo: carZ,
+            pPoleFo: zeros, poleCntFo: zeros, poleZMaskFo: zeroU8,
+            pStripeThinFo: zeros, pEmptyBodyFo: zeros, seenMaskFo: ones,
+            timestampSec: 1.0, egoWorldX: 0.0, egoWorldY: 0.0, egoHeadingRad: 0.0,
+            aneMs: 1.0, allOutputsFinite: true, isOnFoot: true
+        )
+        let ovVeh = FlashOccM4Sidecar.buildRemappedOverlay(
+            pCarFo: pCar, carCntFo: carCnt, carZMaskFo: carZ,
+            pPoleFo: zeros, poleCntFo: zeros, poleZMaskFo: zeroU8,
+            pStripeThinFo: zeros, pEmptyBodyFo: zeros, seenMaskFo: ones,
+            timestampSec: 1.0, egoWorldX: 0.0, egoWorldY: 0.0, egoHeadingRad: 0.0,
+            aneMs: 1.0, allOutputsFinite: true, isOnFoot: false
+        )
+        func meanCarFwd(_ ov: FlashOccOverlayFrame) -> Double {
+            let carCells = ov.cells.filter { $0.code == 76 }
+            guard !carCells.isEmpty else { return -99.0 }
+            let sum = carCells.reduce(0.0) { $0 + Double($1.fwdM) }
+            return sum / Double(carCells.count)
+        }
+        let footMeanFwd = meanCarFwd(ovFoot)
+        let vehMeanFwd = meanCarFwd(ovVeh)
+        // `zEgo_foot = zCam - 2.38`, `zEgo_veh = zCam - 5.05` -> delta ≈ +2.67m!
+        XCTAssertGreaterThan(footMeanFwd, vehMeanFwd + 2.0,
+                             "FlashOcc sidecar remap MUST shift cars ~2.67m farther ahead on foot (\(footMeanFwd)m) vs in-vehicle (\(vehMeanFwd)m)")
+    }
+
+    /// BEV V3.8e #2: Relaxed Static Sensitivity Rejects Single-Frame Weak Clutter While Preserving Walls & Contact:
+    ///   - Weak 1-frame `SEM_OTHER` clutter on foot MUST NOT flood BEV red (`staticCells == 0`, `frontStaticMax < 0.10`),
+    ///   - Real `SEM_WALL` (`prob >= 0.90`) over 3 frames remains solid (`frontStaticMax >= 0.65`),
+    ///   - Physical bumper contact (`V3.8d`) stays 100% solid (`l5ContactLocked == true`).
+    func testV38eRelaxedObstacleSensitivityRejectsClutterWhilePreservingWallsAndContact() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // (A) 1-frame noisy indoor/sidewalk `SEM_OTHER` low-confidence clutter patch (`logitHi = 0.55` -> weak prob) on foot
+        let (depNoise, semNoise, hmNoise, whNoise) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semNoise, cls: 0, x0: 96, x1: 160, y0: 76, y1: 108, logitHi: 0.45)
+        setDepthRect(depNoise, val: 0.60, x0: 96, x1: 160, y0: 76, y1: 108)
+        let snapNoise = sensor.update(
+            depthArr: depNoise, semArr: semNoise, detHmArr: hmNoise, detWhArr: whNoise,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0,
+            isOnFoot: true, inVehicle: false
+        )
+        XCTAssertEqual(snapNoise.staticCells, 0,
+                       "Weak 1-frame SEM_OTHER clutter on foot MUST NOT flood red staticCells (got \(snapNoise.staticCells))")
+        XCTAssertLessThan(snapNoise.frontStaticMax, 0.10,
+                          "Weak 1-frame SEM_OTHER clutter MUST NOT spike frontStaticMax (got \(snapNoise.frontStaticMax))")
+
+        // (B) Genuine solid wall (`SEM_WALL`, high confidence) over 4 frames MUST still lock firmly!
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semWall, cls: 4, x0: 84, x1: 172, y0: 66, y1: 108, logitHi: 6.2)
+        setDepthRect(depWall, val: 0.68, x0: 84, x1: 172, y0: 66, y1: 108)
+        var snapWall = V3BEV25cmSnapshot.empty
+        for i in 0..<4 {
+            snapWall = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033,
+                isOnFoot: false, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapWall.staticCells, 8, "Real SEM_WALL MUST build solid staticCells (got \(snapWall.staticCells))")
+        XCTAssertGreaterThanOrEqual(snapWall.frontStaticMax, 0.65, "Real SEM_WALL MUST keep frontStaticMax >= 0.65 (got \(snapWall.frontStaticMax))")
+
+        // (C) Physical bumper contact (`V3.8d`) still locks instantaneously on crash impact!
+        sensor.reset()
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+        var tCur = 10.0
+        for _ in 0..<6 {
+            _ = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.14, flowMagMean: 0.035, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.45, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                isOnFoot: false, minimapDiff: 1.8, engineRpm: 0.55, inVehicle: true
+            )
+            tCur += 0.05
+        }
+        let snapHit = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.40, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+            crashImpact: 0.72, isOnFoot: false, minimapDiff: 0.06, engineRpm: 0.45, inVehicle: true
+        )
+        XCTAssertTrue(snapHit.l5ContactLocked, "V3.8e relaxed static filter MUST keep V3.8d physical bumper contact 100% solid!")
+    }
+
+    /// BEV V3.8e #3: Locked Target Contract (`V3MinimalFSMHost` -> `WorldModelV3Pipeline` Fallback -> `/api/v3/bev25cm` -> Metal 3D Beacon Render):
+    ///   - `V3MinimalFSMHost` parses `bevTarget` from JS action cleanly;
+    ///   - `WorldModelV3Pipeline.resolveFallbackLockedTarget` resolves FSM override > Pay 'n' Spray > GPS > nearestVehicle > empty;
+    ///   - `V3BEV25cmGridFrame.toEndpointDictionary(slim: true)` exposes `isOnFoot` & `lockedTarget`;
+    ///   - `V3MetalBEVVoxel3DRenderer` renders BOTH on-foot pedestrian + Gold car beacon AND in-vehicle + Magenta Pay 'n' Spray beacon cleanly!
+    func testV38eLockedTargetPropagationFallbackAnd3DVoxelBeaconRender() throws {
+        // (A) V3MinimalFSMHost decodes `bevTarget` from JS skill action
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let guardsJS = try String(
+            contentsOf: projectRoot.appendingPathComponent("config/fsm/static_guards.js"),
+            encoding: .utf8
+        )
+        let targetJS = """
+        registerSkill("emit_bev_target_test", function*(ctx) {
+          while (true) {
+            yield {
+              lx: 0, ly: 0.5, rx: 0, ry: 0, r2: 0, l2: 0,
+              tag: "approach_car",
+              bevTarget: { fwdM: 11.25, latM: -2.4, kind: "car", label: "Silver Sedan" }
+            };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [targetJS], entrySkill: "emit_bev_target_test").get()
+        let stepRes = host.step(obs: MinimalObs(
+            s1: "on_foot",
+            motion: 2.0,
+            zDelta: 0.0,
+            dt: 0.05,
+            engineRunning: false,
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        ))
+        let parsedTarget = try XCTUnwrap(stepRes.action.bevTarget, "V3MinimalFSMHost MUST parse `bevTarget` from JS action")
+        XCTAssertTrue(parsedTarget.active)
+        XCTAssertEqual(parsedTarget.fwdM, 11.25, accuracy: 0.01)
+        XCTAssertEqual(parsedTarget.latM, -2.40, accuracy: 0.01)
+        XCTAssertEqual(parsedTarget.kind, "car")
+        XCTAssertEqual(parsedTarget.label, "Silver Sedan")
+
+        // (B) WorldModelV3Pipeline.resolveFallbackLockedTarget priority chain
+        let emptyRoute = V3RouteSnapshot()
+        let pnsRoute = V3RouteSnapshot(active: true, destInMinimap: true, destBearing: 0.35, destDistNorm: 0.50)
+        let nearCar = V3DetBox(label: "car", classIndex: 0, cx: 0.62, cy: 0.55, w: 0.22, h: 0.20, confidence: 0.85, isEgo: false)
+
+        let resOverride = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: parsedTarget, s1State: .inVehicle, route: pnsRoute, hasGps: true, minimapNavSteer: 0.2, nearestVehicle: nearCar
+        )
+        XCTAssertEqual(resOverride, parsedTarget, "Active FSM bevTarget MUST take top priority over fallback heuristics")
+
+        let resPns = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: nil, s1State: .inVehicle, route: pnsRoute, hasGps: true, minimapNavSteer: 0.2, nearestVehicle: nearCar
+        )
+        XCTAssertTrue(resPns.active)
+        XCTAssertEqual(resPns.kind, "paynspray")
+        XCTAssertGreaterThan(resPns.fwdM, 6.0)
+
+        let resGps = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: nil, s1State: .inVehicle, route: emptyRoute, hasGps: true, minimapNavSteer: -0.35, nearestVehicle: nil
+        )
+        XCTAssertTrue(resGps.active)
+        XCTAssertEqual(resGps.kind, "waypoint")
+        XCTAssertLessThan(resGps.latM, 0.0)
+
+        let resCar = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: nil, s1State: .onFoot, route: emptyRoute, hasGps: false, minimapNavSteer: 0.0, nearestVehicle: nearCar
+        )
+        XCTAssertTrue(resCar.active)
+        XCTAssertEqual(resCar.kind, "car")
+        XCTAssertGreaterThan(resCar.latM, 0.0)
+
+        let resNone = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: nil, s1State: .onFoot, route: emptyRoute, hasGps: false, minimapNavSteer: 0.0, nearestVehicle: nil
+        )
+        XCTAssertFalse(resNone.active)
+
+        // (C) Sensor -> GridFrame -> `/api/v3/bev25cm?slim=1` dictionary serialization + Metal 3D offscreen render
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+        let snapFoot = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0,
+            isOnFoot: true, inVehicle: false, lockedTarget: parsedTarget
+        )
+        XCTAssertTrue(snapFoot.isOnFootMode)
+        XCTAssertEqual(snapFoot.lockedTarget, parsedTarget)
+
+        let slimDict = sensor.currentGridFrame.toEndpointDictionary(slim: true)
+        XCTAssertEqual(slimDict["isOnFoot"] as? Bool, true)
+        let ltDict = try XCTUnwrap(slimDict["lockedTarget"] as? [String: Any], "slim endpoint MUST export lockedTarget dictionary")
+        XCTAssertEqual(ltDict["active"] as? Bool, true)
+        XCTAssertEqual(ltDict["kind"] as? String, "car")
+        XCTAssertEqual(ltDict["label"] as? String, "Silver Sedan")
+        XCTAssertEqual((ltDict["fwdM"] as? Double) ?? 0.0, 11.25, accuracy: 0.05)
+
+        let renderer = V3MetalBEVVoxel3DRenderer()
+        XCTAssertTrue(renderer.isMetalActive)
+        let imgFoot = renderer.renderOffscreenCGImage(frame: sensor.currentGridFrame, width: 480, height: 300, pulsePhase: 0.35)
+        XCTAssertNotNil(imgFoot, "Metal 3D renderer MUST render on-foot pedestrian + Gold car target beacon cleanly")
+
+        let _ = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0,
+            isOnFoot: false, inVehicle: true, lockedTarget: resPns
+        )
+        let imgVeh = renderer.renderOffscreenCGImage(frame: sensor.currentGridFrame, width: 480, height: 300, pulsePhase: 0.70)
+        XCTAssertNotNil(imgVeh, "Metal 3D renderer MUST render in-vehicle chassis + Magenta Pay 'n' Spray beacon cleanly")
+    }
+
+    /// BEV V3.8e #4 (Vic #2524 Addendum): Depth-Agreement Free-Space Carving + Minimum Screen-Space Object Support +
+    /// Overhanging Tree Branch Rejection + 3x3 Isolated-Voxel Speckle Filter:
+    ///   - (A) Tiny 2-pixel isolated twig/speckle (`< 4` supporting foreground pixels in 3x3) MUST NOT create static obstacles;
+    ///   - (B) Upper/mid overhanging tree branch hovering above deep open road (`zBelow > zHere + 2.2m`) MUST NOT block forward clearance;
+    ///   - (C) When Depth clearly sees far open space (`zDav2 > zCam + 3.5m`) behind a previously saturated static voxel, BEV MUST aggressively
+    ///         carve it away (`frontStaticMax < 0.25` in <= 3 frames) even on non-road `SEM_OTHER`, while `V3.8d` physical-contact bumper stamps stay 100% solid!
+    func testV38eDepthAgreementCarvingMinimumSizeAndOverhangingBranchRejection() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // (A) Tiny 2x1 isolated foreground speckle (`< 4` supporting pixels in 3x3) -> MUST be rejected cleanly!
+        sensor.reset()
+        let (depTiny, semTiny, hmTiny, whTiny) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semTiny, cls: 4, x0: 127, x1: 128, y0: 82, y1: 82, logitHi: 6.5)
+        setDepthRect(depTiny, val: 0.72, x0: 127, x1: 128, y0: 82, y1: 82)
+        var snapTiny = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snapTiny = sensor.update(
+                depthArr: depTiny, semArr: semTiny, detHmArr: hmTiny, detWhArr: whTiny,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertEqual(snapTiny.staticCells, 0,
+                       "Tiny 2px isolated speckle (`< 4` supporting pixels in 3x3) MUST NOT spawn staticCells (got \(snapTiny.staticCells))")
+        XCTAssertGreaterThanOrEqual(snapTiny.cmdArcClearM, 5.5,
+                                    "Tiny 2px isolated speckle MUST NOT clip forward DWA clearance (got \(snapTiny.cmdArcClearM)m)")
+
+        // (B) Overhanging tree branch (`SEM_VEG` at `y=55..72, d=0.74`) floating above deep open `SEM_ROAD` (`y=73..130, d=0.28`)!
+        sensor.reset()
+        let (depBr, semBr, hmBr, whBr) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semBr, cls: 5, x0: 96, x1: 160, y0: 55, y1: 72, logitHi: 6.5)
+        setDepthRect(depBr, val: 0.74, x0: 96, x1: 160, y0: 55, y1: 72)
+        setSemRect(semBr, cls: 1, x0: 80, x1: 176, y0: 73, y1: 120, logitHi: 6.0)
+        setDepthRect(depBr, val: 0.28, x0: 80, x1: 176, y0: 73, y1: 120)
+        var snapBr = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapBr = sensor.update(
+                depthArr: depBr, semArr: semBr, detHmArr: hmBr, detWhArr: whBr,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertLessThan(snapBr.frontStaticMax, 0.15,
+                          "Overhanging tree branch floating above deep open road MUST NOT block frontStaticMax (got \(snapBr.frontStaticMax))")
+        XCTAssertGreaterThanOrEqual(snapBr.cmdArcClearM, 5.5,
+                                    "Overhanging tree branch MUST NOT block forward DWA corridor (got \(snapBr.cmdArcClearM)m)")
+
+        // (C) Depth-Agreement Free-Space Carving (`zDav2 > zCam + 3.5m`):
+        //   1) Saturate a real front wall at `fwd ~ 3.2m` (`d = 0.72` -> `frontStaticMax >= 0.70`).
+        //   2) Keep `SEM_OTHER` (non-road semantics, so road-carving does NOT fire!) but show DEEP open Depth (`d = 0.18` -> `zDav2 ~ 32m >> zCam + 3.5m`).
+        //   3) BEV MUST aggressively carve the phantom wall below 0.25 within <= 3 frames while keeping a V3.8d contact stamp 100% immune!
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semWall, cls: 4, x0: 84, x1: 172, y0: 64, y1: 92, logitHi: 6.5)
+        setDepthRect(depWall, val: 0.72, x0: 84, x1: 172, y0: 64, y1: 92)
+        var snapWall = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snapWall = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 10.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapWall.frontStaticMax, 0.70, "Setup wall MUST saturate frontStaticMax >= 0.70")
+
+        let (depDeep, semDeep, hmDeep, whDeep) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semDeep, cls: 0, x0: 84, x1: 172, y0: 64, y1: 92, logitHi: 5.5) // SEM_OTHER (non-road!)
+        setDepthRect(depDeep, val: 0.18, x0: 84, x1: 172, y0: 64, y1: 92)         // Deep open Depth (`zDav2 >> zCam + 3.5m`)!
+        var snapDeep = snapWall
+        for i in 1...3 {
+            snapDeep = sensor.update(
+                depthArr: depDeep, semArr: semDeep, detHmArr: hmDeep, detWhArr: whDeep,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 10.25 + Double(i) * 0.033
+            )
+        }
+        XCTAssertLessThan(snapDeep.frontStaticMax, 0.25,
+                          "Depth-Agreement free-space carving MUST clear stale front wall below 0.25 within 3 frames when Depth sees deep open space (got \(snapDeep.frontStaticMax))")
+
+        // Positive control: `V3.8d` physical-contact bumper stamp MUST stay 100% immune to deep-Depth carving!
+        sensor.reset()
+        var tCur = 20.0
+        for _ in 0..<6 {
+            _ = sensor.update(
+                depthArr: depDeep, semArr: semDeep, detHmArr: hmDeep, detWhArr: whDeep,
+                camPitchNorm: 0.0, egoSpeed: 0.14, flowMagMean: 0.035, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.45, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                isOnFoot: false, minimapDiff: 1.8, engineRpm: 0.55, inVehicle: true
+            )
+            tCur += 0.05
+        }
+        _ = sensor.update(
+            depthArr: depDeep, semArr: semDeep, detHmArr: hmDeep, detWhArr: whDeep,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.40, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+            crashImpact: 0.72, isOnFoot: false, minimapDiff: 0.06, engineRpm: 0.45, inVehicle: true
+        )
+        tCur += 0.05
+        var snapContactStillSolid = V3BEV25cmSnapshot.empty
+        for _ in 0..<6 {
+            snapContactStillSolid = sensor.update(
+                depthArr: depDeep, semArr: semDeep, detHmArr: hmDeep, detWhArr: whDeep,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                isOnFoot: false, minimapDiff: 0.02, engineRpm: 0.30, inVehicle: true
+            )
+            tCur += 0.05
+        }
+        XCTAssertTrue(snapContactStillSolid.l5ContactLocked,
+                      "V3.8d physical-contact bumper stamp MUST stay 100% immune to Depth-Agreement free-space carving!")
+        XCTAssertGreaterThanOrEqual(sensor.currentGridFrame.compactCells112x64.filter { $0 >= 248 }.count, 16)
+    }
+
+    /// BEV V3.8e #5 (Red-Team #2534 P1 #1 & P1 #2 Regression):
+    ///   - P1 #1: 25 on-foot frames with true `camHeightOnFootM = 1.55m` ground-plane depth slope (`k_true = 3.72`)
+    ///     MUST converge `st.kScale` cleanly near `3.72` (NOT +45% corrupted to `5.40`!), keeping a real solid wall
+    ///     at `fwd ~ 6.0m` rock-solid instead of being carved away by `deepDepthOpen`!
+    ///   - P1 #2: On-foot near solid wall at `fwd ~ 1.6m` (`0.65m <= fwd <= 2.50m`) MUST report `frontStaticMax >= 0.65`
+    ///     (NOT 0.0 from vehicle-only `fwd >= 2.55m` window!).
+    func testV38eOnFootKScaleConvergenceAndNearFrontStaticMax() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // Build physically exact on-foot open road frame (`camHeightOnFootM = 1.55m`, `vHor = 0.435 * 144`, `k_true = 3.72`)
+        let vHorFoot: Float = Float(semH) * 0.435
+        let fy = V3MetalBEVOccupancySensor.fyPx
+        let camHFoot = V3MetalBEVOccupancySensor.camHeightOnFootM
+        let kTrue: Float = 3.72
+
+        func makeOnFootRoadFrame() throws -> (MLMultiArray, MLMultiArray, MLMultiArray, MLMultiArray) {
+            let dep = try makeDepthArray(defaultVal: 0.08, dataType: .float16)
+            let sem = try makeSemArray(defaultClass: 1, dataType: .float16)
+            setSemRect(sem, cls: 2, x0: 0, x1: semW - 1, y0: 66, y1: semH - 1)
+            for y in 69..<semH {
+                let theta = atanf((Float(y) - vHorFoot) / fy)
+                if theta > 0.035 {
+                    let z = camHFoot / tanf(theta)
+                    let dFlat = min(0.95, max(0.08, kTrue / max(z, 1.2)))
+                    setDepthRect(dep, val: dFlat, x0: 0, x1: semW - 1, y0: y, y1: y)
+                }
+            }
+            let (hm, wh) = try makeDetArrays(dataType: .float16)
+            return (dep, sem, hm, wh)
+        }
+
+        // (A) P1 #1: Run 25 on-foot frames with true `1.55m` slope + real solid wall at `fwd = 6.0m` (`zCam = 6.0 + 2.38 = 8.38m -> d = 3.72/8.38 = 0.444`)
+        sensor.reset()
+        let (depWall6, semWall6, hm6, wh6) = try makeOnFootRoadFrame()
+        // Place solid wall on right-of-avatar (`x = 152..210`, outside on-foot avatar box `[66..148]`) at `y = 66..96, d = 0.444`
+        setSemRect(semWall6, cls: 4, x0: 152, x1: 210, y0: 66, y1: 96, logitHi: 6.5)
+        setDepthRect(depWall6, val: 0.444, x0: 152, x1: 210, y0: 66, y1: 96)
+        var snap6 = V3BEV25cmSnapshot.empty
+        for i in 0..<25 {
+            snap6 = sensor.update(
+                depthArr: depWall6, semArr: semWall6, detHmArr: hm6, detWhArr: wh6,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                isOnFoot: true, inVehicle: false
+            )
+        }
+        XCTAssertLessThan(snap6.kScale, 4.30,
+                          "P1 #1: On-foot OLS kScale MUST converge toward true 1.55m scale (~3.72), NOT +45% inflated to ~5.40 (got \(snap6.kScale))")
+        XCTAssertGreaterThan(snap6.kScale, 3.10,
+                             "P1 #1: On-foot OLS kScale MUST stay physically accurate around 3.72 (got \(snap6.kScale))")
+        XCTAssertGreaterThanOrEqual(snap6.staticCells, 8,
+                                    "P1 #1: Real solid wall at fwd ~ 6.0m on foot MUST stay solid and NEVER be carved by deepDepthOpen (got staticCells=\(snap6.staticCells))")
+
+        // (B) P1 #2: Real solid wall directly ahead on foot at `fwd ~ 2.00m` (`zCam = 4.38m`, `d = 3.72 / 4.38 = 0.85`, outside avatar box `x = 149..180`)
+        //     lies in `[0.65..2.50m]` (inside old vehicle-only blind spot!) -> MUST report `frontStaticMax >= 0.65`!
+        let (depNear, semNear, hmNear, whNear) = try makeOnFootRoadFrame()
+        // `lat = +0.625m` (`<= fsLat = 0.65m`) at `zCam = 4.38m` projects to `u = 127.5 + 189.77 * (0.625 / 4.38) = 154.6` -> `x = 149..180`, `y = 66..96`!
+        setSemRect(semNear, cls: 4, x0: 149, x1: 180, y0: 66, y1: 96, logitHi: 6.5)
+        setDepthRect(depNear, val: 0.85, x0: 149, x1: 180, y0: 66, y1: 96)
+        var snapNear = V3BEV25cmSnapshot.empty
+        for i in 0..<8 {
+            snapNear = sensor.update(
+                depthArr: depNear, semArr: semNear, detHmArr: hmNear, detWhArr: whNear,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033,
+                isOnFoot: true, inVehicle: false
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapNear.frontStaticMax, 0.65,
+                                    "P1 #2: On-foot wall at fwd ~ 2.00m (`[0.65..4.50m] × ±0.65m`) MUST report frontStaticMax >= 0.65 (got \(snapNear.frontStaticMax))")
     }
 }

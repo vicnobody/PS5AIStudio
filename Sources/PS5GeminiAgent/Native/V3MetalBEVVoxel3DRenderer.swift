@@ -799,7 +799,7 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
 
         // 4. Seven Glowing Curved Forward DWA Arcs on Ground Plane (Wide-Range up to 28m!)
         let fwdCurv: [Float] = [-0.26, -0.17, -0.085, 0.0, 0.085, 0.17, 0.26]
-        let egoHalfL: Float = 2.25
+        let egoHalfL: Float = snap.isOnFootMode ? V3MetalBEVOccupancySensor.egoHalfLOnFootM : 2.25
         let horizonM: Float = max(7.5, min(28.0, Float(snap.dwaHorizonM)))
 
         func evalFwdArc(kappa: Float, s: Float) -> (x: Float, z: Float, nx: Float, nz: Float) {
@@ -936,26 +936,10 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             }
         }
 
-        // 5. Ego Vehicle 3D Wireframe Box (`2.0m × 4.5m × 1.42m`) + Subtle Translucent Body Shell
+        // 5. Ego Icon (On-Foot Glowing Pedestrian Capsule vs In-Vehicle Futuristic Car Box) + Heading-Up Camera FOV Cone & Arrow!
         let egoCol = snap.l5ContactLocked
             ? SIMD4<Float>(1.00, 0.42, 0.92, 1.00)
-            : (snap.corroboratedAebFlag ? SIMD4<Float>(1.00, 0.40, 0.38, 1.00) : SIMD4<Float>(0.36, 0.92, 1.00, 0.98))
-
-        // Translucent futuristic chassis core
-        pushTranslucent(
-            cx: 0.0, cy: 0.48, cz: 0.0,
-            hx: 0.96, hy: 0.34, hz: 2.20,
-            col: SIMD4<Float>(0.10, 0.32, 0.46, 0.28),
-            edge: egoCol,
-            bevel: 1.0
-        )
-        pushTranslucent(
-            cx: 0.0, cy: 1.06, cz: -0.22,
-            hx: 0.78, hy: 0.26, hz: 1.08,
-            col: SIMD4<Float>(0.16, 0.48, 0.68, 0.22),
-            edge: egoCol,
-            bevel: 1.0
-        )
+            : (snap.corroboratedAebFlag ? SIMD4<Float>(1.00, 0.40, 0.38, 1.00) : SIMD4<Float>(0.36, 0.94, 1.00, 0.98))
 
         func pushWireBox(cx: Float, cy: Float, cz: Float, hx: Float, hy: Float, hz: Float, col: SIMD4<Float>) {
             let x0 = cx - hx, x1 = cx + hx
@@ -978,15 +962,146 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             pushLine(SIMD3(x0, y0, z1), SIMD3(x0, y1, z1), col: col)
         }
 
-        // Lower body + upper cabin wireframe
-        pushWireBox(cx: 0.0, cy: 0.50, cz: 0.0, hx: 1.00, hy: 0.36, hz: 2.25, col: egoCol)
-        pushWireBox(cx: 0.0, cy: 1.12, cz: -0.22, hx: 0.80, hy: 0.28, hz: 1.10, col: SIMD4<Float>(0.72, 0.96, 1.00, 0.90))
-        // Forward headlight bar + heading chevron
-        pushLine(SIMD3(-0.88, 0.55, 2.26), SIMD3(0.88, 0.55, 2.26), col: SIMD4<Float>(1.0, 1.0, 0.92, 1.0))
-        pushLine(SIMD3(-0.52, 0.14, 1.45), SIMD3(0.0, 0.14, 2.08), col: SIMD4<Float>(1.0, 1.0, 1.0, 0.95))
-        pushLine(SIMD3(0.52, 0.14, 1.45), SIMD3(0.0, 0.14, 2.08), col: SIMD4<Float>(1.0, 1.0, 1.0, 0.95))
-        // Rear taillight bar
-        pushLine(SIMD3(-0.85, 0.56, -2.26), SIMD3(0.85, 0.56, -2.26), col: SIMD4<Float>(1.0, 0.24, 0.24, 0.95))
+        func pushGroundRing(cx: Float, cz: Float, y: Float, radius: Float, segs: Int, col: SIMD4<Float>) {
+            for sIdx in 0..<segs {
+                let a0 = (Float(sIdx) / Float(segs)) * Float.pi * 2.0
+                let a1 = (Float(sIdx + 1) / Float(segs)) * Float.pi * 2.0
+                pushLine(
+                    SIMD3(cx + sin(a0) * radius, y, cz + cos(a0) * radius),
+                    SIMD3(cx + sin(a1) * radius, y, cz + cos(a1) * radius),
+                    col: col
+                )
+            }
+        }
+
+        if snap.isOnFootMode {
+            // Glowing Pedestrian Capsule (torso + head + crisp ground halo)
+            pushTranslucent(
+                cx: 0.0, cy: 0.68, cz: 0.0,
+                hx: 0.28, hy: 0.44, hz: 0.22,
+                col: SIMD4<Float>(0.12, 0.72, 0.88, 0.52),
+                edge: egoCol,
+                bevel: 1.0
+            )
+            pushOpaque(
+                cx: 0.0, cy: 1.38, cz: 0.0,
+                hx: 0.17, hy: 0.17, hz: 0.17,
+                col: SIMD4<Float>(0.45, 0.96, 1.00, 1.0),
+                edge: SIMD4<Float>(1.0, 1.0, 1.0, 0.95),
+                bevel: 1.0
+            )
+            pushWireBox(cx: 0.0, cy: 0.68, cz: 0.0, hx: 0.30, hy: 0.46, hz: 0.24, col: egoCol)
+            pushGroundRing(cx: 0.0, cz: 0.0, y: 0.06, radius: 0.52, segs: 16, col: egoCol)
+        } else {
+            // Translucent futuristic car chassis core + cabin wireframe (`2.0m × 4.5m × 1.42m`)
+            pushTranslucent(
+                cx: 0.0, cy: 0.48, cz: 0.0,
+                hx: 0.96, hy: 0.34, hz: 2.20,
+                col: SIMD4<Float>(0.10, 0.32, 0.46, 0.30),
+                edge: egoCol,
+                bevel: 1.0
+            )
+            pushTranslucent(
+                cx: 0.0, cy: 1.06, cz: -0.22,
+                hx: 0.78, hy: 0.26, hz: 1.08,
+                col: SIMD4<Float>(0.16, 0.48, 0.68, 0.24),
+                edge: egoCol,
+                bevel: 1.0
+            )
+            pushWireBox(cx: 0.0, cy: 0.50, cz: 0.0, hx: 1.00, hy: 0.36, hz: 2.25, col: egoCol)
+            pushWireBox(cx: 0.0, cy: 1.12, cz: -0.22, hx: 0.80, hy: 0.28, hz: 1.10, col: SIMD4<Float>(0.72, 0.96, 1.00, 0.90))
+            // Forward headlight bar + hood chevron + rear taillight bar
+            pushLine(SIMD3(-0.88, 0.55, 2.26), SIMD3(0.88, 0.55, 2.26), col: SIMD4<Float>(1.0, 1.0, 0.92, 1.0))
+            pushLine(SIMD3(-0.52, 0.14, 1.45), SIMD3(0.0, 0.14, 2.08), col: SIMD4<Float>(1.0, 1.0, 1.0, 0.95))
+            pushLine(SIMD3(0.52, 0.14, 1.45), SIMD3(0.0, 0.14, 2.08), col: SIMD4<Float>(1.0, 1.0, 1.0, 0.95))
+            pushLine(SIMD3(-0.85, 0.56, -2.26), SIMD3(0.85, 0.56, -2.26), col: SIMD4<Float>(1.0, 0.24, 0.24, 0.95))
+        }
+
+        // Heading-Up Forward Camera FOV Cone (`±34°`) + Bright Forward Up-Arrow (`▲ 鏡頭前方`)
+        let fovOriginZ: Float = egoHalfL + 0.05
+        let fovReachM: Float = snap.isOnFootMode ? 5.2 : 6.4
+        let fovHalfAng: Float = 34.0 * Float.pi / 180.0
+        let fovEndX = sin(fovHalfAng) * fovReachM
+        let fovEndZ = fovOriginZ + cos(fovHalfAng) * fovReachM
+        let fovRayCol = SIMD4<Float>(0.32, 0.96, 1.00, 0.62)
+        let fovArcCol = SIMD4<Float>(0.24, 0.88, 1.00, 0.42)
+        pushLine(SIMD3(0.0, 0.12, fovOriginZ), SIMD3(-fovEndX, 0.12, fovEndZ), col: fovRayCol)
+        pushLine(SIMD3(0.0, 0.12, fovOriginZ), SIMD3(fovEndX, 0.12, fovEndZ), col: fovRayCol)
+        let fovSegs = 12
+        for fi in 0..<fovSegs {
+            let a0 = -fovHalfAng + (2.0 * fovHalfAng) * (Float(fi) / Float(fovSegs))
+            let a1 = -fovHalfAng + (2.0 * fovHalfAng) * (Float(fi + 1) / Float(fovSegs))
+            pushLine(
+                SIMD3(sin(a0) * fovReachM, 0.12, fovOriginZ + cos(a0) * fovReachM),
+                SIMD3(sin(a1) * fovReachM, 0.12, fovOriginZ + cos(a1) * fovReachM),
+                col: fovArcCol
+            )
+        }
+        // Bold Luminous Heading-Up Arrow pointing straight UP (`+Z`) ahead of ego
+        let arrBaseZ = egoHalfL + 0.35
+        let arrTipZ = egoHalfL + (snap.isOnFootMode ? 1.85 : 2.35)
+        let arrCol = SIMD4<Float>(0.82, 1.00, 0.96, 1.00)
+        pushLine(SIMD3(0.0, 0.22, arrBaseZ), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
+        pushLine(SIMD3(-0.04, 0.22, arrBaseZ), SIMD3(-0.04, 0.22, arrTipZ - 0.15), col: arrCol)
+        pushLine(SIMD3(0.04, 0.22, arrBaseZ), SIMD3(0.04, 0.22, arrTipZ - 0.15), col: arrCol)
+        pushLine(SIMD3(-0.46, 0.22, arrTipZ - 0.56), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
+        pushLine(SIMD3(0.46, 0.22, arrTipZ - 0.56), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
+        pushLine(SIMD3(-0.34, 0.22, arrTipZ - 0.82), SIMD3(0.0, 0.22, arrTipZ - 0.34), col: SIMD4<Float>(0.30, 0.96, 1.00, 0.92))
+        pushLine(SIMD3(0.34, 0.22, arrTipZ - 0.82), SIMD3(0.0, 0.22, arrTipZ - 0.34), col: SIMD4<Float>(0.30, 0.96, 1.00, 0.92))
+
+        // 5b. BEV V3.8e Glowing 3D Locked Target Beacon Pillar + Pulsing Ground Rings + Guidance Line (`car`=Gold, `waypoint`=Cyan, `paynspray`=Magenta)
+        let locked = snap.lockedTarget
+        if locked.active {
+            let tx = max(-11.8, min(11.8, Float(locked.latM)))
+            let tz = max(-11.8, min(31.8, Float(locked.fwdM)))
+            let bRGB: SIMD3<Float>
+            let bEdge: SIMD3<Float>
+            switch locked.kind {
+            case "car":
+                bRGB = SIMD3<Float>(1.00, 0.82, 0.14)  // Gold
+                bEdge = SIMD3<Float>(1.00, 0.96, 0.58)
+            case "paynspray":
+                bRGB = SIMD3<Float>(1.00, 0.22, 0.86)  // Magenta
+                bEdge = SIMD3<Float>(1.00, 0.68, 0.98)
+            default:
+                bRGB = SIMD3<Float>(0.14, 0.92, 1.00)  // Cyan
+                bEdge = SIMD3<Float>(0.72, 0.98, 1.00)
+            }
+            let beaconH: Float = 4.20
+            // Tall glowing translucent outer pillar + crisp opaque inner spire + floating top crown
+            pushTranslucent(
+                cx: tx, cy: beaconH * 0.5, cz: tz,
+                hx: 0.24, hy: beaconH * 0.5, hz: 0.24,
+                col: SIMD4<Float>(bRGB.x, bRGB.y, bRGB.z, 0.34 + 0.16 * pulse),
+                edge: SIMD4<Float>(bEdge.x, bEdge.y, bEdge.z, 0.98),
+                bevel: 1.0
+            )
+            pushOpaque(
+                cx: tx, cy: beaconH * 0.5, cz: tz,
+                hx: 0.085, hy: beaconH * 0.5, hz: 0.085,
+                col: SIMD4<Float>(bEdge.x, bEdge.y, bEdge.z, 1.0),
+                edge: SIMD4<Float>(1.0, 1.0, 1.0, 0.95),
+                bevel: 1.0
+            )
+            pushOpaque(
+                cx: tx, cy: beaconH + 0.28 + 0.16 * pulse, cz: tz,
+                hx: 0.32, hy: 0.22, hz: 0.32,
+                col: SIMD4<Float>(bRGB.x, bRGB.y, bRGB.z, 1.0),
+                edge: SIMD4<Float>(1.0, 1.0, 1.0, 1.0),
+                bevel: 1.0
+            )
+            pushWireBox(cx: tx, cy: beaconH * 0.5, cz: tz, hx: 0.27, hy: beaconH * 0.5, hz: 0.27,
+                        col: SIMD4<Float>(bEdge.x, bEdge.y, bEdge.z, 0.92))
+            // 2 concentric pulsing ground rings around target
+            pushGroundRing(cx: tx, cz: tz, y: 0.09, radius: 0.82 + 0.22 * pulse, segs: 20,
+                           col: SIMD4<Float>(bEdge.x, bEdge.y, bEdge.z, 0.95))
+            pushGroundRing(cx: tx, cz: tz, y: 0.07, radius: 1.38 + 0.30 * pulse, segs: 24,
+                           col: SIMD4<Float>(bRGB.x, bRGB.y, bRGB.z, 0.62))
+            // Luminous elevated guidance beam from Ego to Target
+            let gLineCol = SIMD4<Float>(bEdge.x, bEdge.y, bEdge.z, 0.92)
+            pushLine(SIMD3(0.0, 0.38, egoHalfL), SIMD3(tx, 0.38, tz), col: gLineCol)
+            pushLine(SIMD3(0.0, 0.16, egoHalfL), SIMD3(tx, 0.16, tz), col: SIMD4<Float>(bRGB.x, bRGB.y, bRGB.z, 0.55))
+        }
 
         // 6. Pulsing Magenta L5 Front-Bumper Collision Halo when `l5ContactLocked == true`
         if snap.l5ContactLocked {
