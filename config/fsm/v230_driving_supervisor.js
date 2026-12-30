@@ -492,6 +492,8 @@
     let branchHoldPeekSec = 0.0;
     let holdFreezeRevLeftSec = 0.0;
     let holdFreezeRevSteer = 0.0;
+    let holdFreezeRevRanSec = 0.0;
+    let holdFreezeRevCounted = false;
     let holdFreezeFwdLeftSec = 0.0;
     let holdFreezeFwdSteer = 0.0;
     let closeRoofCreepLeftSec = 0.0;
@@ -1167,6 +1169,7 @@
             elapsed += stepDt(ctx.obs);
           }
           clearAllVehicleAndDeadEngineLatches();
+          globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
           resetMotionStates();
           return buildReturn("own_car_or_nonsedan_bailout", { ownCarProtected: true, alreadyPressedBailoutTri: bailTriSent >= 4, s1: "on_foot" });
         }
@@ -1204,6 +1207,7 @@
             elapsed += stepDt(ctx.obs);
           }
           clearAllVehicleAndDeadEngineLatches();
+          globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
           resetMotionStates();
           return buildReturn("own_car_or_nonsedan_bailout", { unsellableCommercial: true, alreadyPressedBailoutTri: bailTriSent >= 4, s1: "on_foot" });
         }
@@ -1264,8 +1268,36 @@
       }
 
       // =====================================================================
-      // DUTY 4: Survival Interrupts (`swim_to_shore_sf`, `evade_police_sf`), K3 & Seat Switch
+      // DUTY 4: Survival Interrupts (`pos:flooded_car_bailout_tri`, `swim_to_shore_sf`, `evade_police_sf`), K3 & Seat Switch
       // =====================================================================
+      if (s1 === "in_vehicle" && effectivelySeated) {
+        globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 18.0;
+      }
+      if (enableSurvivalInterrupts && S && typeof S.detectFloodedSubmergedCarNow === "function") {
+        const floodResSup = S.detectFloodedSubmergedCarNow(obs, ctx, dt);
+        if (floodResSup && floodResSup.triggered) {
+          survivalInterrupts++;
+          for (let fb = 0; fb < 4 && elapsed < durationSec; fb++) {
+            const fObs = ctx.obs || {};
+            if (fObs.s1 === "menu" || fObs.s1 === "map") break;
+            yield {
+              lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+              buttons: ["triangle"],
+              stage: "door_prompt_triangle",
+              tag: "pos:flooded_car_bailout_tri",
+            };
+            elapsed += stepDt(ctx.obs);
+          }
+          if (typeof S.markFloodedCarBailoutDone === "function") S.markFloodedCarBailoutDone();
+          clearAllVehicleAndDeadEngineLatches();
+          resetMotionStates();
+          if (typeof S.isInWaterNow === "function" && S.isInWaterNow(ctx.obs, ctx)) {
+            const swResFl = yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swimToShore || {}));
+            elapsed += (swResFl && Number(swResFl.elapsed)) ? Number(swResFl.elapsed) : dt;
+          }
+          return buildReturn("survival_recovery:flooded_car_bailout", { floodedCarBailed: true, s1: (ctx.obs && ctx.obs.s1) || "on_foot" });
+        }
+      }
       if (enableSurvivalInterrupts && isRealWaterForDriving(obs, bev)) {
         survivalInterrupts++;
         resetMotionStates();
@@ -2288,8 +2320,11 @@
           closeRoofCreepCooldownSec = Math.max(0.0, closeRoofCreepCooldownSec - dt);
         }
         const deadStoppedHoldMotion = Boolean(
-          (!hasFlow || flowMag < 0.009) &&
-          (!hasMm || mmDiff < 0.85 || (hasFlow && flowMag < 0.0075 && (!egoInfo.hasEgoField || effEgoSpeedSup < 0.05)))
+          (!hasFlow || flowMag < 0.009) && (
+            !hasMm ||
+            mmDiff < 0.85 ||
+            (hasFlow && flowMag < 0.008 && (!egoInfo.hasEgoField || effEgoSpeedSup < 0.05))
+          )
         );
         const openFwdHoldClearNow = Boolean(
           bev &&
@@ -2384,6 +2419,8 @@
           globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
           globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
           holdFreezeRevLeftSec = 0.0;
+          holdFreezeRevRanSec = 0.0;
+          holdFreezeRevCounted = false;
           holdFreezeFwdLeftSec = 0.0;
           closeRoofCreepLeftSec = 0.0;
           closeRoofCreepAttempts = 0;
@@ -2414,9 +2451,14 @@
           if (revClrHoldNow >= 1.8 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
             act.lx = holdFreezeRevSteer;
             act.r2 = 0.0;
-            act.l2 = 0.28;
+            act.l2 = (bev && (bev.l5ContactLocked === true || bev.cmdArcBlocked === true || bevBfc < 1.5)) ? 0.30 : 0.28;
             act.buttons = [];
             act.tag = "pos:mpc_gentle_reverse";
+            holdFreezeRevRanSec += dt;
+            if (!holdFreezeRevCounted && holdFreezeRevRanSec >= 0.50) {
+              holdFreezeRevCounted = true;
+              globalThis.__V230_HOLD_REV_ATTEMPTS__ = (Number(globalThis.__V230_HOLD_REV_ATTEMPTS__) || 0) + 1;
+            }
           } else {
             holdFreezeRevLeftSec = 0.0;
           }
@@ -2430,6 +2472,18 @@
             closeRoofCreepCooldownSec <= 0 &&
             closeRoofCreepAttempts < 2
           );
+          const fastObstacleHoldTriggerNow = Boolean(
+            bev &&
+            !isActualBayHoming &&
+            revClrHoldNow >= 2.0 &&
+            (bev.l5ContactLocked === true || bev.cmdArcBlocked === true || bevBfc < 1.5)
+          );
+          const holdRevNeedSec = fastObstacleHoldTriggerNow ? 2.00 : 2.20;
+          // FSM v230u (#2716 P0 #1 — E322 c06 `11.5s` l5ContactLocked/cmdArcBlocked hedge freeze cure!):
+          // Preserve Gate #48 (`bevBfc <= 2.50` -> cap at 2 attempts so `holdRevExhaustedBox` bails cleanly!),
+          // while preventing permanent deadlock when `bevBfc > 2.50` (`l5ContactLocked || cmdArcBlocked`, up to 5 attempts!)
+          // and never counting `< 0.50s` cap-cut micro-chops as exhausted attempts!
+          const maxHoldRevAtt = (fastObstacleHoldTriggerNow && bevBfc > 2.50) ? 5 : 2;
           if ((nextHoldFreezeSec + 1e-6) >= 2.20 && openFwdHoldClearNow) {
             const arcSteer7H = [-1.0, -0.6667, -0.3333, 0.0, 0.3333, 0.6667, 1.0];
             let bestFwdSteerH = Number.isFinite(Number(bev.bestArcSteer)) ? clamp(Number(bev.bestArcSteer), -1.0, 1.0) : 0.0;
@@ -2468,10 +2522,14 @@
             act.l2 = 0.0;
             act.buttons = [];
             act.tag = "pos:close_roof_fwd_creep";
-          } else if (!canCloseRoofCreepNow && (nextHoldFreezeSec + 1e-6) >= 2.20 && holdAttNow < 2 && revClrHoldNow >= 1.8 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
+          } else if (!canCloseRoofCreepNow && !isActualBayHoming && (nextHoldFreezeSec + 1e-6) >= holdRevNeedSec && holdAttNow < maxHoldRevAtt && revClrHoldNow >= 1.8 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
             let bestRevIdxH = 1;
             let bestRevValH = -1.0;
+            let revAllTiedH = false;
             if (Array.isArray(bev.revArcClearM) && bev.revArcClearM.length >= 3) {
+              const r0H = Number(bev.revArcClearM[0]);
+              const r2H = Number(bev.revArcClearM[2]);
+              revAllTiedH = Number.isFinite(r0H) && Number.isFinite(r2H) && Math.abs(r0H - r2H) < 0.25;
               for (let rhi = 0; rhi < 3; rhi++) {
                 const rvH = Number(bev.revArcClearM[rhi]);
                 if (Number.isFinite(rvH) && rvH > bestRevValH + 0.05) {
@@ -2480,13 +2538,24 @@
                 }
               }
             }
-            holdFreezeRevSteer = bestRevIdxH === 0 ? -0.45 : (bestRevIdxH === 2 ? 0.45 : 0.0);
-            holdFreezeRevLeftSec = Math.max(0.0, 1.60 - dt);
-            globalThis.__V230_HOLD_REV_ATTEMPTS__ = holdAttNow + 1;
+            if (fastObstacleHoldTriggerNow && revAllTiedH && bev.cmdArcBlocked === true && bev.cmdArcIdx !== undefined && bev.cmdArcIdx !== null && Number.isFinite(Number(bev.cmdArcIdx))) {
+              const blkIdxH = Math.round(Number(bev.cmdArcIdx));
+              holdFreezeRevSteer = blkIdxH <= 2 ? -0.55 : (blkIdxH >= 4 ? 0.55 : (readFinite(bev.rightClearM, 0) >= readFinite(bev.leftClearM, 0) ? -0.50 : 0.50));
+            } else {
+              holdFreezeRevSteer = bestRevIdxH === 0 ? -0.45 : (bestRevIdxH === 2 ? 0.45 : 0.0);
+            }
+            const revDurH = fastObstacleHoldTriggerNow ? 1.80 : 1.60;
+            holdFreezeRevLeftSec = Math.max(0.0, revDurH - dt);
+            holdFreezeRevRanSec = dt;
+            holdFreezeRevCounted = false;
+            if (holdFreezeRevRanSec >= 0.50) {
+              holdFreezeRevCounted = true;
+              globalThis.__V230_HOLD_REV_ATTEMPTS__ = holdAttNow + 1;
+            }
             globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
             act.lx = holdFreezeRevSteer;
             act.r2 = 0.0;
-            act.l2 = 0.28;
+            act.l2 = fastObstacleHoldTriggerNow ? 0.30 : 0.28;
             act.buttons = [];
             act.tag = "pos:mpc_gentle_reverse";
           }
@@ -2668,6 +2737,7 @@
             elapsed += stepDt(ctx.obs);
           }
           clearAllVehicleAndDeadEngineLatches();
+          globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
           resetMotionStates();
           return buildReturn("vehicle_wedged_abandoned", { abandonedWedgedCar: true, s1: "on_foot" });
         }

@@ -793,6 +793,32 @@
     }
     const hasWaterFracPre = Boolean(obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)));
     const waterFracValPre = hasWaterFracPre ? Number(obs.waterFrac) : 0.0;
+    // FSM v230u (#2716 P0 #2 — E322 c03..c04 Submerged Car Under Bridge `waterCells = 217..972` Cure!):
+    // When a highway overpass/bridge sits directly above a murky river, `minimapGeo` reads the bridge asphalt
+    // (`roadAhead=0.93, landConf=0.94, waterAhead=0`) and murky water keeps `waterFrac=0.03..0.18 < 0.22`,
+    // while BEV 3D water voxels (`bev.waterCells`) explode to `217..972` (0/61 dry-land fixtures ever reach 150!).
+    // Immediately after `pos:flooded_car_bailout_tri` (`__RECENT_FLOODED_SWIM_HANDOFF_SEC__ > 0` with `waterCells >= 200`),
+    // OR on overwhelming `waterCells >= 400 && waterFrac >= 0.03` while not in a vehicle, hand off cleanly to `swim_to_shore_sf`!
+    const bevObjW = (obs.bev && typeof obs.bev === "object")
+      ? obs.bev
+      : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
+    const bevWaterCellsW = (bevObjW && bevObjW.waterCells !== undefined && bevObjW.waterCells !== null && Number.isFinite(Number(bevObjW.waterCells)))
+      ? Number(bevObjW.waterCells)
+      : 0;
+    const pendingFloodedCarBailW = Boolean(
+      (Number(globalThis.__FSM_RECENT_IN_VEHICLE_SEC__) || 0.0) > 0.0 &&
+      (Number(globalThis.__FSM_FLOODED_BAILOUT_COOLDOWN_SEC__) || 0.0) <= 0.0
+    );
+    if (
+      s1 !== "in_vehicle" && (
+        (bevWaterCellsW >= 200 && (Number(globalThis.__RECENT_FLOODED_SWIM_HANDOFF_SEC__) || 0.0) > 0.0) ||
+        (!pendingFloodedCarBailW && bevWaterCellsW >= 400 && waterFracValPre >= 0.03)
+      )
+    ) {
+      foliageFalseWaterCooldownSec = 0;
+      rawInWaterHoldSec = 4.0;
+      return true;
+    }
     if (s1 !== "in_vehicle" && hasWaterFracPre && waterFracValPre >= 0.22) {
       const isNewWfStep = !Number.isFinite(stepNumW) || stepNumW !== waterFracLastStep;
       if (isNewWfStep) {
@@ -5057,6 +5083,131 @@
     };
   }
 
+  // FSM v230u (#2716 P0 #2 — E322 c03..c04 Submerged/Flooded Car `pos:flooded_car_bailout_tri` Escape!):
+  // Detects (A) explicit flooded-engine OCR (`引擎已淹毀` / `淹毀` / `engine.*flood`, strictly excluding Pause/Map/Save),
+  // OR (B) BEV 3D `waterCells >= 200` sustained >= 0.60s within `18s` of `in_vehicle` (even after `s1` drops to `on_foot`
+  // inside the sunken cabin under an overpass bridge where `minimapGeo` reads bridge road & murky `waterFrac=0.03..0.18`!).
+  // Strictly immune to dry land (`waterCells < 200`), fast bridge driving (`s1="in_vehicle"` + moving), menus, and on-foot
+  // riverbank scenes where Jason was never recently `in_vehicle` (preserving Gate #46 `c03` `sinkingTriTicks == 0` 100%!).
+  let floodedLastStep = -1;
+  function detectFloodedCarOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const s1 = String(obs.s1 || obs.s1State || "");
+    if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene") return false;
+    const C_fl = core();
+    if (C_fl && typeof C_fl.detectPauseOrMapMenuOcr === "function" && C_fl.detectPauseOrMapMenuOcr(obs)) return false;
+    const parts = [];
+    if (Array.isArray(obs.v3LiveOCRSample)) parts.push(obs.v3LiveOCRSample.join(" "));
+    else if (obs.v3LiveOCRSample) parts.push(String(obs.v3LiveOCRSample));
+    if (obs.ocrText) parts.push(String(obs.ocrText));
+    if (obs.hudText) parts.push(String(obs.hudText));
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    if (/儲存遊戲|載入遊戲|移除目的地|設定目的地|繼續遊戲|攝影工坊|離開遊戲|重新噴漆|出售價值/.test(compact)) {
+      return false;
+    }
+    return /引擎已淹毀|淹毀|engine.*flood|vehicle.*flood/i.test(compact) || /engine\s+flooded|vehicle\s+flooded/i.test(raw);
+  }
+
+  function detectFloodedSubmergedCarNow(obs, ctx, dtIn) {
+    if (!obs || typeof obs !== "object") return { triggered: false, reason: "no_obs", waterCells: 0, ocrMatched: false };
+    const dtF = (dtIn !== undefined && dtIn !== null && Number.isFinite(Number(dtIn)) && Number(dtIn) > 0 && Number(dtIn) <= 0.5)
+      ? Number(dtIn)
+      : safeDt(obs);
+    const stepNumF = ctx && ctx.stepCount !== undefined && Number.isFinite(Number(ctx.stepCount)) ? Number(ctx.stepCount) : NaN;
+    const isNewStepF = !Number.isFinite(stepNumF) || stepNumF !== floodedLastStep;
+    if (isNewStepF && Number.isFinite(stepNumF)) floodedLastStep = stepNumF;
+
+    const s1 = String(obs.s1 || obs.s1State || "");
+    if (isNewStepF) {
+      if ((Number(globalThis.__FSM_FLOODED_BAILOUT_COOLDOWN_SEC__) || 0.0) > 0.0) {
+        globalThis.__FSM_FLOODED_BAILOUT_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_FLOODED_BAILOUT_COOLDOWN_SEC__) - dtF);
+      }
+      if ((Number(globalThis.__RECENT_FLOODED_SWIM_HANDOFF_SEC__) || 0.0) > 0.0) {
+        globalThis.__RECENT_FLOODED_SWIM_HANDOFF_SEC__ = Math.max(0.0, Number(globalThis.__RECENT_FLOODED_SWIM_HANDOFF_SEC__) - dtF);
+      }
+      if (s1 === "in_vehicle") {
+        globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 18.0;
+      } else if ((Number(globalThis.__FSM_RECENT_IN_VEHICLE_SEC__) || 0.0) > 0.0) {
+        globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_IN_VEHICLE_SEC__) - dtF);
+      }
+    }
+
+    const C_f2 = core();
+    const pauseOrMapF = Boolean(C_f2 && typeof C_f2.detectPauseOrMapMenuOcr === "function" && C_f2.detectPauseOrMapMenuOcr(obs));
+    if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || pauseOrMapF) {
+      if (s1 === "loading" || s1 === "cutscene") {
+        globalThis.__FSM_FLOODED_WATER_CELLS_SEC__ = 0.0;
+      }
+      return { triggered: false, reason: "menu_or_transition", waterCells: 0, ocrMatched: false };
+    }
+    if ((Number(globalThis.__FSM_FLOODED_BAILOUT_COOLDOWN_SEC__) || 0.0) > 0.0) {
+      return { triggered: false, reason: "cooldown_active", waterCells: 0, ocrMatched: false };
+    }
+
+    const recentInVeh = (Number(globalThis.__FSM_RECENT_IN_VEHICLE_SEC__) || 0.0) > 0.0;
+    const inOrRecentVeh = s1 === "in_vehicle" || recentInVeh;
+    const bevF = (obs.bev && typeof obs.bev === "object")
+      ? obs.bev
+      : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
+    const wCellsF = (bevF && bevF.waterCells !== undefined && bevF.waterCells !== null && Number.isFinite(Number(bevF.waterCells)))
+      ? Number(bevF.waterCells)
+      : 0;
+    const ocrFlooded = detectFloodedCarOcr(obs);
+    if (ocrFlooded && inOrRecentVeh) {
+      return { triggered: true, reason: "flooded_car_ocr", waterCells: wCellsF, ocrMatched: true };
+    }
+
+    const wFracF = (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)))
+      ? Number(obs.waterFrac) : 0.0;
+    const hasFlowF = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+    const flowF = hasFlowF ? Number(obs.flowMagMean) : 0.0;
+    const hasEgoSpdF = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
+    const egoSpdF = hasEgoSpdF ? Number(obs.egoSpeed) : 0.0;
+    const bevEgoSpdF = (bevF && bevF.egoSpeed !== undefined && bevF.egoSpeed !== null && Number.isFinite(Number(bevF.egoSpeed)))
+      ? Number(bevF.egoSpeed) : 0.0;
+    const egoCovF = (obs.traffic && obs.traffic.egoCarCoverage !== undefined && Number.isFinite(Number(obs.traffic.egoCarCoverage)))
+      ? Number(obs.traffic.egoCarCoverage) : 0.0;
+    const hasVfF = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+    const vfF = hasVfF ? Number(obs.vehFrac) : 0.0;
+
+    // Bridge-driving immunity when `s1 === "in_vehicle"`: fast rolling car on dry bridge (`egoSpeed >= 0.8` or `flow >= 0.018`
+    // with low `waterFrac < 0.15`) NEVER triggers flooded bailout!
+    const inVehFloodedCellsNow = Boolean(
+      s1 === "in_vehicle" &&
+      wCellsF >= 200 &&
+      (wFracF >= 0.15 || ((!hasFlowF || flowF < 0.018) && (!hasEgoSpdF || egoSpdF < 0.80) && bevEgoSpdF < 2.5))
+    );
+    // Submerged-cabin `s1: in_vehicle -> on_foot` flicker (`E322 c03..c04`: `wCells=217..972`, `egoCov=0`, `vehFrac<0.12`,
+    // within `18s` of `in_vehicle`!).
+    const postVehSubmergedCellsNow = Boolean(
+      s1 !== "in_vehicle" &&
+      recentInVeh &&
+      wCellsF >= 200 &&
+      egoCovF < 0.25 &&
+      (!hasVfF || vfF < 0.12)
+    );
+    if (inVehFloodedCellsNow || postVehSubmergedCellsNow) {
+      if (isNewStepF) {
+        globalThis.__FSM_FLOODED_WATER_CELLS_SEC__ = (Number(globalThis.__FSM_FLOODED_WATER_CELLS_SEC__) || 0.0) + dtF;
+      }
+      if (((Number(globalThis.__FSM_FLOODED_WATER_CELLS_SEC__) || 0.0) + 1e-6) >= 0.60) {
+        return { triggered: true, reason: "flooded_car_water_cells", waterCells: wCellsF, ocrMatched: false };
+      }
+    } else if (wCellsF < 120) {
+      globalThis.__FSM_FLOODED_WATER_CELLS_SEC__ = 0.0;
+    }
+    return { triggered: false, reason: "not_flooded", waterCells: wCellsF, ocrMatched: false };
+  }
+
+  function markFloodedCarBailoutDone() {
+    globalThis.__FSM_FLOODED_BAILOUT_COOLDOWN_SEC__ = 12.0;
+    globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
+    globalThis.__FSM_FLOODED_WATER_CELLS_SEC__ = 0.0;
+    globalThis.__RECENT_FLOODED_SWIM_HANDOFF_SEC__ = 8.0;
+  }
+
   globalThis.POLICE_WANTED_STAR_TOPRIGHT_SIG = POLICE_WANTED_STAR_TOPRIGHT_SIG;
   globalThis.POLICE_WANTED_RED_BADGE_SIG = POLICE_WANTED_RED_BADGE_SIG;
   globalThis.WANTED_BLUE_MINIMAP_SIG = WANTED_BLUE_MINIMAP_SIG;
@@ -5075,6 +5226,9 @@
     SWIM_DIVE_R1_PROMPT_SIG: SWIM_DIVE_R1_PROMPT_SIG,
     detectSwimOcrPrompt: detectSwimOcrPrompt,
     detectSurrenderGunpointOcr: detectSurrenderGunpointOcr,
+    detectFloodedCarOcr: detectFloodedCarOcr,
+    detectFloodedSubmergedCarNow: detectFloodedSubmergedCarNow,
+    markFloodedCarBailoutDone: markFloodedCarBailoutDone,
     isDryLandMinimapVeto: isDryLandMinimapVeto,
     isDryPoliceBlueFlashWaterVeto: isDryPoliceBlueFlashWaterVeto,
     isInWaterNow: isInWaterNow,

@@ -332,6 +332,7 @@
       emergencyBrakeHoldSec: 0, startedRevOnAsphalt: false, deadEndJTurnActive: false,
       turnCommitSign: 0, turnCommitTTLSec: 0, turnCommitAlignedSec: 0,
       openTurnCommitSec: 0, openTurnCommitIdx: -1,
+      clearanceHoldSec: 0, clearanceHoldRevLeftSec: 0, clearanceHoldRevSteer: 0,
     };
   }
   function resetMpcState(st) {
@@ -343,6 +344,7 @@
     st.fwdCommitSec = 0; st.fwdCommitSteer = 0; st.lastOpenFlankSign = 0; st.revBurstCooldownSec = 0;
     st.rearPeekPreFwdM = 99.0; st.rearPeekMinClearM = 99.0; st.rearPeekMeasuredClearM = null; st.rearPeekMeasuredAgeSec = 0;
     st.trackPosHist = {}; st.yieldHoldSec = 0; st.yieldBypassSec = 0;
+    st.clearanceHoldSec = 0; st.clearanceHoldRevLeftSec = 0; st.clearanceHoldRevSteer = 0;
     st.emergencyBrakeHoldSec = 0; st.startedRevOnAsphalt = false; st.deadEndJTurnActive = false;
     st.turnCommitSign = 0; st.turnCommitTTLSec = 0; st.turnCommitAlignedSec = 0;
     st.openTurnCommitSec = 0; st.openTurnCommitIdx = -1;
@@ -2035,6 +2037,143 @@
         }
       }
       st.prevKappaNorm = targetFwdKNorm;
+    }
+
+    // FSM v230u (#2716 P0 #1 — E322 c06 `11.5s` hedge/sign `pos:mpc_clearance_hold` & c08 `15s` bush freeze cure!):
+    // Whenever stationary `pos:mpc_clearance_hold` (`r2=0, l2=0, vAbs < 0.35, flow < 0.008`) persists `>= 2.0s`
+    // while blocked (`l5ContactLocked || cmdArcBlocked || bestFwdClearM < 1.5`) and REAR is clear (`>= 2.0m`),
+    // NOT yielding to crossing traffic, NOT in `finalGarageHoming`, NOT a Gate #57 close-roof camera candidate,
+    // and within shared `3.90s/15s` reverse budget & burst cap: immediately execute a clean `1.8s` counter-steered
+    // `pos:mpc_gentle_reverse` (`l2=0.30`, `r2=0`)!
+    // NOTE: When nose-in against a hedge (`l5ContactLocked`), front bumper cells at `y=+2.0..+2.5m` can make
+    // full-OBB `bestRev.clearDist == 0` even when backing straight AWAY from the hedge into 4m open space!
+    // Check rear bumper (`[-CORNER_L-0.28, -CORNER_L]`) + rear quarters (`[-0.55, -1.45]`) on `grid` + `bestRevClearM`!
+    function evalRearOnlyGridClearM(gR, kapR, sMaxR) {
+      if (!gR) return 99.0;
+      const dsR = 0.35;
+      const nR = Math.max(1, Math.floor(sMaxR / dsR));
+      let pxR = 0.0, pyR = 0.0, thR = 0.0;
+      for (let kr = 1; kr <= nR; kr++) {
+        const dThR = -kapR * dsR;
+        const midThR = thR + 0.5 * dThR;
+        pxR -= Math.sin(midThR) * dsR;
+        pyR -= Math.cos(midThR) * dsR;
+        thR += dThR;
+        const sTR = Math.sin(thR), cTR = Math.cos(thR), nXR = cTR, nYR = -sTR;
+        for (let bi = 0; bi < 2; bi++) {
+          const bLong = bi === 0 ? (-CORNER_L - 0.28) : (-CORNER_L);
+          const bxR = pxR + sTR * bLong, byR = pyR + cTR * bLong;
+          for (let wi = 0; wi < BUMPER_LATS.length; wi++) {
+            const wv = BUMPER_LATS[wi];
+            if (isHardObs(sampleGridCode(gR, bxR + nXR * wv, byR + nYR * wv))) return (kr - 1) * dsR;
+          }
+        }
+        for (let si = 2; si < SIDE_LONGS.length; si++) {
+          const sxR = pxR + sTR * SIDE_LONGS[si], syR = pyR + cTR * SIDE_LONGS[si];
+          for (let wi = 0; wi < SIDE_LATS.length; wi++) {
+            const wv = SIDE_LATS[wi];
+            if (isHardObs(sampleGridCode(gR, sxR + nXR * wv, syR + nYR * wv))) return (kr - 1) * dsR;
+          }
+        }
+      }
+      return nR * dsR;
+    }
+    const holdObstacleBlockedMpc = Boolean(
+      bev && (
+        bev.l5ContactLocked === true ||
+        bev.cmdArcBlocked === true ||
+        readFinite(bev.bestFwdClearM, 99.0) < 1.5
+      )
+    );
+    const closeRoofCamSkipRevMpc = Boolean(
+      closeRoofCamCollapsePreMpc &&
+      cd9Mpc !== null && cd4Mpc >= 0.72 &&
+      uh3Mpc !== null && uhMidMpc >= 0.72
+    );
+    let summaryRearHoldMpc = Math.min(summaryRevSelM, readFinite(bev && bev.bestRevClearM, 99.0));
+    if (st.rearPeekMeasuredClearM !== null && Number.isFinite(Number(st.rearPeekMeasuredClearM))) {
+      summaryRearHoldMpc = Math.min(summaryRearHoldMpc, Number(st.rearPeekMeasuredClearM));
+    }
+    const holdRevBudgetOkMpc = Boolean((effRevWinCumSec + 1e-6) < effRevLimitMpc && revBurstWithinCap);
+    const holdRevEligibleNowMpc = Boolean(
+      !dynCrossYield &&
+      !bestFwd.hitDyn &&
+      minTtcSec > 2.5 &&
+      cfg.finalGarageHoming !== true &&
+      !closeRoofCamSkipRevMpc &&
+      summaryRearHoldMpc >= 2.0 &&
+      holdRevBudgetOkMpc
+    );
+    if ((Number(st.clearanceHoldRevLeftSec) || 0.0) > 0.0) {
+      st.clearanceHoldRevLeftSec = Math.max(0.0, Number(st.clearanceHoldRevLeftSec) - dt);
+      const curHoldSteerMpc = clamp(Number(st.clearanceHoldRevSteer) || 0.0, -1.0, 1.0);
+      const curRearGridClrMpc = grid ? evalRearOnlyGridClearM(grid, curHoldSteerMpc * MAX_KAPPA, 2.5) : effRevClearM;
+      if (holdRevEligibleNowMpc && curRearGridClrMpc >= 1.8) {
+        outLx = curHoldSteerMpc;
+        outR2 = 0.0;
+        outL2 = clamp(Math.min(0.30, maxRevL2), 0.22, maxRevL2);
+        outBtns = [];
+        outTag = "pos:mpc_gentle_reverse";
+        const recDtHoldMpc = clamp(Math.max(dt, revTickDt), 0.005, 0.25);
+        st.revWinEvents.push({ t: st.revWinClockSec, dt: recDtHoldMpc });
+        st.revCumSec += recDtHoldMpc;
+      } else {
+        st.clearanceHoldRevLeftSec = 0.0;
+      }
+    } else if (
+      outTag === "pos:mpc_clearance_hold" &&
+      outR2 <= 0.01 &&
+      outL2 <= 0.01 &&
+      vAbs < 0.35 &&
+      (!hasFlowFieldMpc || flowMagMpc < 0.008) &&
+      holdObstacleBlockedMpc &&
+      !dynCrossYield &&
+      !bestFwd.hitDyn &&
+      minTtcSec > 2.5 &&
+      cfg.finalGarageHoming !== true &&
+      !closeRoofCamSkipRevMpc
+    ) {
+      st.clearanceHoldSec = (Number(st.clearanceHoldSec) || 0.0) + dt;
+      if ((st.clearanceHoldSec + 1e-6) >= 2.00 && holdRevEligibleNowMpc) {
+        let holdRevLx = 0.0;
+        if (bev && bev.cmdArcBlocked === true && bev.cmdArcIdx !== undefined && bev.cmdArcIdx !== null && Number.isFinite(Number(bev.cmdArcIdx))) {
+          const blkI = Math.round(Number(bev.cmdArcIdx));
+          holdRevLx = blkI <= 2 ? -0.55 : (blkI >= 4 ? 0.55 : 0.0);
+        }
+        if (Math.abs(holdRevLx) < 0.05) {
+          const r0 = hasRevArc3Mpc ? readFinite(bev.revArcClearM[0], 0.0) : 0.0;
+          const r2 = hasRevArc3Mpc ? readFinite(bev.revArcClearM[2], 0.0) : 0.0;
+          if (Math.abs(r0 - r2) >= 0.25) holdRevLx = r0 > r2 ? -0.50 : 0.50;
+          else holdRevLx = readFinite(bev && bev.rightClearM, 0.0) >= readFinite(bev && bev.leftClearM, 0.0) ? -0.50 : 0.50;
+        }
+        let revArcSafeMpc = true;
+        if (grid) {
+          const rClrCand = evalRearOnlyGridClearM(grid, holdRevLx * MAX_KAPPA, 2.5);
+          if (rClrCand < 1.8) {
+            const rClrZero = evalRearOnlyGridClearM(grid, 0.0, 2.5);
+            if (rClrZero >= 1.8) holdRevLx = 0.0;
+            else revArcSafeMpc = false;
+          }
+        } else if (effRevClearM < 2.0) {
+          revArcSafeMpc = false;
+        }
+        if (revArcSafeMpc) {
+          st.clearanceHoldRevSteer = holdRevLx;
+          st.clearanceHoldRevLeftSec = Math.max(0.0, 1.80 - dt);
+          st.clearanceHoldSec = 0.0;
+          outLx = holdRevLx;
+          outR2 = 0.0;
+          outL2 = clamp(Math.min(0.30, maxRevL2), 0.22, maxRevL2);
+          outBtns = [];
+          outTag = "pos:mpc_gentle_reverse";
+          const recDtHoldMpc2 = clamp(Math.max(dt, revTickDt), 0.005, 0.25);
+          st.revWinEvents.push({ t: st.revWinClockSec, dt: recDtHoldMpc2 });
+          st.revCumSec += recDtHoldMpc2;
+        }
+      }
+    } else if (outTag !== "pos:mpc_clearance_hold" && outTag !== "pos:mpc_rear_peek") {
+      if (outR2 > 0.15 || vAbs >= 0.45) st.clearanceHoldSec = 0.0;
+      else st.clearanceHoldSec = Math.max(0.0, (Number(st.clearanceHoldSec) || 0.0) - dt * 1.5);
     }
 
     // Zero-motion livelock breaker: if forward hold emits r2=0 & l2=0 while genuinely stopped, accumulate stuckFwdSec

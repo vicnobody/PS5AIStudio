@@ -3349,6 +3349,26 @@
           // Fall through directly into `pos:combat_escape_sprint` so `st.currentTag` always rotates (0 K5!) and Jason flees!
         }
         const obsSpr = ctx.obs || obsC;
+        const S_flSpr = globalThis.__FSM_SURVIVAL_SF__;
+        if (S_flSpr && typeof S_flSpr.detectFloodedSubmergedCarNow === "function") {
+          const flSpr = S_flSpr.detectFloodedSubmergedCarNow(obsSpr, ctx, safeDt(obsSpr));
+          if (flSpr && flSpr.triggered) {
+            for (let fbS = 0; fbS < 4 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map"; fbS++) {
+              cycleYielded = true;
+              yield {
+                lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                buttons: ["triangle"],
+                stage: "door_prompt_triangle",
+                tag: "pos:flooded_car_bailout_tri",
+              };
+              stepDt(ctx.obs);
+            }
+            if (typeof S_flSpr.markFloodedCarBailoutDone === "function") S_flSpr.markFloodedCarBailoutDone();
+            causalVehicleLatched = false;
+            clearDeadEngineAndEverMovedMissionGlobals();
+            break;
+          }
+        }
         const isKnockedDownSpr = Boolean(
           C_kdRun && typeof C_kdRun.detectKnockdownStandUpOcr === "function" && C_kdRun.detectKnockdownStandUpOcr(obsSpr)
         );
@@ -3755,9 +3775,33 @@
           return true;
         };
 
-        // High-priority Survival Reflex Interrupts (swim_to_shore_sf -> evade_police_sf) before any mission stage
+        // High-priority Survival Reflex Interrupts (flooded_car_bailout_tri -> swim_to_shore_sf -> evade_police_sf) before any mission stage
         const S = globalThis.__FSM_SURVIVAL_SF__;
         if (!globalShadow && c.disableSurvivalReflex !== true && S && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+          if (typeof S.detectFloodedSubmergedCarNow === "function") {
+            const floodResMission = S.detectFloodedSubmergedCarNow(ctx.obs, ctx, safeDt(ctx.obs));
+            if (floodResMission && floodResMission.triggered) {
+              cycleYielded = true;
+              summary.survivalRecoveries++;
+              for (let fbM = 0; fbM < 4 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map"; fbM++) {
+                yield {
+                  lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                  buttons: ["triangle"],
+                  stage: "door_prompt_triangle",
+                  tag: "pos:flooded_car_bailout_tri",
+                };
+                stepDt(ctx.obs);
+              }
+              if (typeof S.markFloodedCarBailoutDone === "function") S.markFloodedCarBailoutDone();
+              causalVehicleLatched = false;
+              clearDeadEngineAndEverMovedMissionGlobals();
+              if (typeof S.isInWaterNow === "function" && S.isInWaterNow(ctx.obs, ctx)) {
+                const swimResFl = yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swim || {}));
+                summary.lastSurvival = { skill: "swim_to_shore_sf", result: swimResFl };
+              }
+              continue;
+            }
+          }
           if (typeof S.isInWaterNow === "function" && S.isInWaterNow(ctx.obs, ctx)) {
             cycleYielded = true;
             summary.survivalRecoveries++;

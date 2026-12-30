@@ -10504,6 +10504,196 @@ function runFixture62E321OverpassSkyZenithAndPauseLoop() {
   ]);
 }
 
+// =========================================================================
+// Gate 63: FSM v230u (#2716) — Verbatim E322 c06 `11.5s` `mpc_clearance_hold`
+//          Fast 2.0s Reverse Escape & E322 c03..c04 Submerged Car Flooded Bailout
+// =========================================================================
+function runFixture63E322ClearanceHoldAndFloodedCar() {
+  const rows = loadFixtureRows("63_e322_c06_clearance_hold_and_c03_flooded_car_drown.jsonl.gz");
+  const c06Onset = rows.filter((r) => r._segment === "c06_hold_onset");
+  const c06Repeat = rows.filter((r) => r._segment === "c06_hold_repeat");
+  const c03Plunge = rows.filter((r) => r._segment === "c03_plunge_in_veh");
+  const c03Sub = rows.filter((r) => r._segment === "c03_submerged_water_cells");
+  const c04Peak = rows.filter((r) => r._segment === "c04_peak_972_water_cells");
+
+  const stats = {
+    rowsReplayed: rows.length,
+    c06FirstRevSec: 999,
+    c06MaxHoldStreakSec: 0,
+    c06RevTicks: 0,
+    c06MaxRevL2: 0,
+    c06RepeatAfter2AttRevTicks: 0,
+    c03WaterCellsBailTriTicks: 0,
+    c03WaterCellsBailSec: 999,
+    c03PostBailInWaterOk: false,
+    c03OcrInVehBailTriTicks: 0,
+    dryAndBridgeNegTriTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Synthetic 112x64 grid matching the exact live c06 front-bumper hedge + open 4m rear lot
+  // (since 112x64 voxel arrays aren't serialized in .actions.jsonl, this reproduces the exact live mpc_clearance_hold!)
+  const hedgeGridBytes = new Uint8Array(112 * 64);
+  hedgeGridBytes.fill(1);
+  for (let rr = 64; rr <= 72; rr++) {
+    for (let cc = 16; cc <= 48; cc++) hedgeGridBytes[rr * 64 + cc] = 250;
+  }
+  const hedgeGridB64 = Buffer.from(hedgeGridBytes).toString("base64");
+
+  // Part 63A: Verbatim E322 c06 `c06_hold_onset` (`t=34.4..37.9s`) -> reverses out in <= 2.5s!
+  {
+    const sb6 = createSandbox();
+    const g6 = sb6.skills.get("opt_a_toggle_shield")(sb6.ctx, {
+      durationSec: 20.0, causalVehicleLatch: true, exitOnStateChange: false,
+    });
+    let lastT = null, holdStreakSec = 0, elapsedHoldWindow = 0;
+    for (let i = 0; i < c06Onset.length; i++) {
+      const r = c06Onset[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.025;
+      lastT = t;
+      elapsedHoldWindow += dt;
+      const bev = Object.assign({}, r.bev25cm || {}, { gridW: 64, gridH: 112, grid112x64Base64: hedgeGridB64 });
+      const obs = Object.assign({}, r, { dt, s1: "in_vehicle", bev });
+      sb6.ctx.obs = obs;
+      const st = g6.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb6.sandbox, sb6.ctx, obs, st.value, stats);
+      if (act.tag === "pos:mpc_clearance_hold") {
+        holdStreakSec += dt;
+        if (holdStreakSec > stats.c06MaxHoldStreakSec) stats.c06MaxHoldStreakSec = Number(holdStreakSec.toFixed(2));
+      } else {
+        holdStreakSec = 0;
+      }
+      if (act.tag === "pos:mpc_gentle_reverse" && Number(act.l2) >= 0.22 && Number(act.r2) === 0) {
+        if (stats.c06FirstRevSec > 900) stats.c06FirstRevSec = Number(elapsedHoldWindow.toFixed(2));
+        stats.c06RevTicks++;
+        if (Number(act.l2) > stats.c06MaxRevL2) stats.c06MaxRevL2 = Number(Number(act.l2).toFixed(3));
+      }
+    }
+
+    // Repeat c06 hold starting with `__V230_HOLD_REV_ATTEMPTS__ = 2` (previously permanent deadlock on bfc=7.5!)
+    const sb6R = createSandbox();
+    sb6R.sandbox.globalThis.__V230_HOLD_REV_ATTEMPTS__ = 2;
+    const g6R = sb6R.skills.get("opt_a_toggle_shield")(sb6R.ctx, {
+      durationSec: 15.0, causalVehicleLatch: true, exitOnStateChange: false,
+    });
+    let lastTR = null;
+    for (let i = 0; i < c06Repeat.length + 50; i++) {
+      const r = c06Repeat[i % c06Repeat.length];
+      const t = Number(r.tSec) + Math.floor(i / c06Repeat.length) * 2.0;
+      const dt = (lastTR !== null && t > lastTR && (t - lastTR) <= 0.25) ? (t - lastTR) : 0.04;
+      lastTR = t;
+      const bev = Object.assign({}, r.bev25cm || {}, { gridW: 64, gridH: 112, grid112x64Base64: hedgeGridB64 });
+      const obs = Object.assign({}, r, { dt, tSec: t, s1: "in_vehicle", bev });
+      sb6R.ctx.obs = obs;
+      const st = g6R.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb6R.sandbox, sb6R.ctx, obs, st.value, stats);
+      if (act.tag === "pos:mpc_gentle_reverse" && Number(act.l2) >= 0.22 && Number(act.r2) === 0) {
+        stats.c06RepeatAfter2AttRevTicks++;
+      }
+    }
+  }
+
+  // Part 63B: Verbatim E322 c03..c04 submerged car plunge (`s1: in_vehicle -> on_foot`, `waterCells = 217..528..972`
+  //           under bridge `roadAhead=0.93`) -> `4x K6 pos:flooded_car_bailout_tri` + `isInWaterNow === true`!
+  {
+    const sbF = createSandbox();
+    const S = sbF.sandbox.__FSM_SURVIVAL_SF__;
+    // Feed verbatim `c03_plunge_in_veh` so `__FSM_RECENT_IN_VEHICLE_SEC__` is naturally armed by real s1="in_vehicle" rows!
+    for (let i = 0; i < c03Plunge.length; i++) {
+      const r = c03Plunge[i];
+      const obs = Object.assign({}, r, { dt: 0.04, s1: r.s1State || "in_vehicle", bev: r.bev25cm });
+      S.detectFloodedSubmergedCarNow(obs, { stepCount: i + 1 }, 0.04);
+    }
+    // Now replay verbatim `c03_submerged_water_cells` (`s1="on_foot"`, `waterCells=180..528`) + `c04_peak_972_water_cells` through `lock_and_approach_target`!
+    const gLk = sbF.skills.get("lock_and_approach_target")(sbF.ctx, { timeoutSec: 15.0 });
+    const subStream = c03Sub.concat(c04Peak);
+    let secAfter200 = 0, saw200 = false;
+    for (let i = 0; i < subStream.length; i++) {
+      const r = subStream[i];
+      const dt = 0.06;
+      const wc = Number((r.bev25cm && r.bev25cm.waterCells) || 0);
+      if (wc >= 200) saw200 = true;
+      if (saw200) secAfter200 += dt;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State || "on_foot", bev: r.bev25cm });
+      sbF.ctx.obs = obs;
+      sbF.ctx.stepCount = 100 + i;
+      const st = gLk.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbF.sandbox, sbF.ctx, obs, st.value, stats);
+      if (act.tag === "pos:flooded_car_bailout_tri" && Array.isArray(act.buttons) && act.buttons.includes("triangle")) {
+        if (stats.c03WaterCellsBailSec > 900) stats.c03WaterCellsBailSec = Number(secAfter200.toFixed(2));
+        stats.c03WaterCellsBailTriTicks++;
+      }
+    }
+    // Verify post-bailout `isInWaterNow` returns true on exact verbatim `c04_peak_972` row (despite bridge `roadAhead=0.93`!)
+    const peakRow = c04Peak[Math.min(15, c04Peak.length - 1)] || c04Peak[0];
+    const peakObs = Object.assign({}, peakRow, { dt: 0.06, s1: "on_foot", bev: peakRow.bev25cm });
+    stats.c03PostBailInWaterOk = Boolean(S.isInWaterNow(peakObs, { stepCount: 999 }));
+
+    // Explicit `引擎已淹毀` OCR in verbatim `c03_plunge_in_veh` -> immediate 4x K6 triangle!
+    const sbOcr = createSandbox();
+    const gOcr = sbOcr.skills.get("opt_a_toggle_shield")(sbOcr.ctx, { durationSec: 8.0, causalVehicleLatch: true });
+    for (let i = 0; i < 16; i++) {
+      const r = c03Plunge[i % c03Plunge.length];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "in_vehicle", bev: r.bev25cm,
+        v3LiveOCRSample: ["引擎已淹毀"],
+      });
+      sbOcr.ctx.obs = obs;
+      const st = gOcr.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbOcr.sandbox, sbOcr.ctx, obs, st.value, stats);
+      if (act.tag === "pos:flooded_car_bailout_tri" && Array.isArray(act.buttons) && act.buttons.includes("triangle")) {
+        stats.c03OcrInVehBailTriTicks++;
+      }
+    }
+
+    // Dry-land & fast bridge driving negative controls -> 0 flooded bailout ticks!
+    const sbNeg = createSandbox();
+    const gNeg = sbNeg.skills.get("opt_a_toggle_shield")(sbNeg.ctx, { durationSec: 4.0, causalVehicleLatch: true });
+    for (let i = 0; i < 30; i++) {
+      const obs = {
+        dt: 0.05, tSec: i * 0.05, s1: "in_vehicle", engineRunning: true,
+        waterFrac: 0.03, egoSpeed: 1.6, flowMagMean: 0.025, minimapDiff: 4.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", waterCells: i < 15 ? 0 : 320, bestFwdClearM: 7.5, cmdArcClearM: 7.5, fwdArcClearM: [6, 7.5, 7.5, 7.5, 7.5, 7.5, 6], egoSpeed: 8.0, staticCells: 50, minTtcSec: 99 },
+      };
+      sbNeg.ctx.obs = obs;
+      const st = gNeg.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbNeg.sandbox, sbNeg.ctx, obs, st.value, stats);
+      if (act.tag === "pos:flooded_car_bailout_tri") stats.dryAndBridgeNegTriTicks++;
+    }
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture63E322ClearanceHoldAndFloodedCar();
+  evaluateGate("63", "E322 c06 2s clearance_hold + c03 flooded car v230u", m, [
+    ["rowsReplayed >= 400", m.rowsReplayed >= 400, `got ${m.rowsReplayed}`],
+    ["c06FirstRevSec <= 2.5", m.c06FirstRevSec <= 2.5, `got ${m.c06FirstRevSec}s`],
+    ["c06MaxHoldStreakSec <= 2.5", m.c06MaxHoldStreakSec <= 2.5, `got ${m.c06MaxHoldStreakSec}s`],
+    ["c06RevTicks >= 15", m.c06RevTicks >= 15, `got ${m.c06RevTicks}`],
+    ["c06MaxRevL2 <= 0.34", m.c06MaxRevL2 > 0 && m.c06MaxRevL2 <= 0.34, `got ${m.c06MaxRevL2}`],
+    ["c06RepeatAfter2AttRevTicks >= 10", m.c06RepeatAfter2AttRevTicks >= 10, `got ${m.c06RepeatAfter2AttRevTicks}`],
+    ["c03WaterCellsBailTriTicks == 4", m.c03WaterCellsBailTriTicks === 4, `got ${m.c03WaterCellsBailTriTicks}`],
+    ["c03WaterCellsBailSec <= 1.2", m.c03WaterCellsBailSec <= 1.2, `got ${m.c03WaterCellsBailSec}s`],
+    ["c03PostBailInWaterOk == true", m.c03PostBailInWaterOk === true, `got ${m.c03PostBailInWaterOk}`],
+    ["c03OcrInVehBailTriTicks == 4", m.c03OcrInVehBailTriTicks === 4, `got ${m.c03OcrInVehBailTriTicks}`],
+    ["dryAndBridgeNegTriTicks == 0", m.dryAndBridgeNegTriTicks === 0, `got ${m.dryAndBridgeNegTriTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -10633,6 +10823,8 @@ for (const r of results) {
     detail = `e320[${m.rowsReplayed}r] c08[occ=${m.c08OccBailTriTicks}/${m.c08OccAnyTriTicks},conf=${m.c08ConfBailTriTicks},real=${m.c08RealCommercialBailOk},ocr=${m.c08ExplicitOcrBailOk}] c03P[opt=${m.c03AtlasOptsTicks},x=${m.c03AtlasCrossTicks},up=${m.c03AtlasDpadUpTicks},dis=${m.c03DismissCircleTicks}] c01[up=${m.c01AddMapDpadUpTicks},x=${m.c01AddMapCrossTicks}] ph[sk=${m.c03PhantomSkippedCount},opt=${m.c03PhantomOptsTicks},rat=${m.c03PhantomSliceGpsRatio},hiOk=${m.genuineHighGpsSkipsOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "62") {
     detail = `e321[${m.rowsReplayed}r] c04[lkUp=${m.c04LockWrongUpTicks},mzUp=${m.c04MazeWrongUpTicks}] d7b[dn=${m.d7bSkyDownTicks},up=${m.d7bWrongUpTicks},cd=${m.cooldownArmedSec}s,blk=${m.cooldownBlockedUpTicks},negOk=${m.openFloorNegUpTicks}] c06P[opt=${m.c06PauseOptTicks},L=${m.c06PauseBackToRailTicks},D=${m.c06PauseRailNavDownTicks},U=${m.c06PauseDpadUpTicks},X=${m.c06EnterMapCrossTicks}] s2[tu=${m.tugameScreenPauseOk},D=${m.stage2PauseDownTicks},X=${m.stage2ReenterCrossTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "63") {
+    detail = `e322[${m.rowsReplayed}r] c06[1stRev=${m.c06FirstRevSec}s,maxH=${m.c06MaxHoldStreakSec}s,rev=${m.c06RevTicks},maxL2=${m.c06MaxRevL2},rep2=${m.c06RepeatAfter2AttRevTicks}] c03[wTri=${m.c03WaterCellsBailTriTicks}@${m.c03WaterCellsBailSec}s,sw=${m.c03PostBailInWaterOk},ocrTri=${m.c03OcrInVehBailTriTicks},neg=${m.dryAndBridgeNegTriTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

@@ -1894,8 +1894,34 @@
         globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
         resetV208WaterfrontEscapeState();
       }
-      // Pit Stop 38 (#628): Never lock onto passing sailboats/jet-skis while swimming in water!
+      const dtProbe = safeDt(obs);
+      // FSM v230u (#2716 P0 #2 — E322 c03..c04 Submerged Car `引擎已淹毀` / `waterCells >= 200` Bailout!):
+      // Check BEFORE `isInWaterNow` so a car sinking under a bridge (`waterCells = 217..972`, `s1 = on_foot`)
+      // ALWAYS emits `4× K6 triangle` (`pos:flooded_car_bailout_tri`) to exit the cabin BEFORE handing off to `swim_to_shore_sf`!
       const S_wat = globalThis.__FSM_SURVIVAL_SF__;
+      if (S_wat && typeof S_wat.detectFloodedSubmergedCarNow === "function") {
+        const flResLk = S_wat.detectFloodedSubmergedCarNow(obs, ctx, dtProbe);
+        if (flResLk && flResLk.triggered) {
+          for (let fbL = 0; fbL < 4 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map"; fbL++) {
+            yield {
+              lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+              buttons: ["triangle"],
+              stage: "door_prompt_triangle",
+              tag: "pos:flooded_car_bailout_tri",
+            };
+            totalElapsed += stepDt(ctx.obs);
+          }
+          if (typeof S_wat.markFloodedCarBailoutDone === "function") S_wat.markFloodedCarBailoutDone();
+          return {
+            ok: false,
+            reason: "flooded_car_bailout_interrupt",
+            floodedCarBailed: true,
+            finalVehBox: track.lastBox,
+            stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+          };
+        }
+      }
+      // Pit Stop 38 (#628): Never lock onto passing sailboats/jet-skis while swimming in water!
       if (S_wat && typeof S_wat.isInWaterNow === "function" && S_wat.isInWaterNow(obs, ctx)) {
         onFootBevPinSec = 0.0;
         globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
@@ -1913,7 +1939,6 @@
           stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
         };
       }
-      const dtProbe = safeDt(obs);
       // v138-pit163 (#1129) + v179-flicker-debounce-and-garage-wall-cure (#1506 E209 c09/c14/c15/c17):
       // Reject passing-car night-bridge 4-6f `s1 === "in_vehicle"` flickers when live Stage-5.3 `obs.traffic`
       // reports `egoCarVisible === false && egoCarCoverage < 0.35 && gps < 0.25` (NEVER let passing-car `vehFrac >= 0.14`

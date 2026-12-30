@@ -37996,6 +37996,197 @@ test("FSM v230t (#2703 E321 c04 Sky-Zenith Overpass Pitch-UP Suppression + 3.0s 
   }
 });
 
+test("FSM v230u (#2716 E322 c06 2.0s mpc_clearance_hold -> mpc_gentle_reverse Escape & c03..c04 Submerged/Flooded Car pos:flooded_car_bailout_tri Cure): (1) stationary l5ContactLocked/cmdArcBlocked/bfc<1.5 clearance_hold reverses in <=2.5s (both unified_lattice_mpc & v230_driving_supervisor, no 2-attempt deadlock on bfc>2.5m, respecting finalGarageHoming, rear-blocked, dyn threat, close-roof creep, & 3.90s/15s cap), (2) 引擎已淹毀 OCR and BEV waterCells>=200 within 18s of in_vehicle emit 4x K6 triangle (pos:flooded_car_bailout_tri) & hand off to swim_to_shore_sf despite overhead bridge minimapGeo, with 0 dry-land / fast-bridge / menu / on-foot riverbank false bailouts!", () => {
+  // Helper: build 112x64 grid112 with a solid hedge right across front bumper (y=+2.5..+3.5m) & wide-open 4m rear!
+  function makeFrontHedgeGrid112() {
+    const data = new Uint8Array(112 * 64);
+    for (let r = 0; r < 112; r++) {
+      for (let c = 0; c < 64; c++) data[r * 64 + c] = 1; // walkable/road
+    }
+    // Front wall row range: in 112x64 grid, row r corresponds to fwdM = 32.0 - r * 0.25 -> y=+2.5..+3.75m is r=113? No, check row mapping!
+    // Actually in unified_lattice_mpc.js: 112 rows cover [-12m..+32m] or [0..28m]? Let's encode front obstacle across rows matching fwd=+2.5..+3.75m!
+    // Row mapping in unified_lattice_mpc.js: r = fwd >= 12 ? ... else fwd >= -4 ? (12 - fwd)*4 + 32 : ... -> fwd=+2.75m is r=32 + 37 = 69!
+    for (let r = 64; r <= 72; r++) {
+      for (let c = 16; c <= 48; c++) data[r * 64 + c] = 250; // hard L5 obstacle right in front of nose!
+    }
+    return { w: 64, h: 112, b64: Buffer.from(data).toString("base64") };
+  }
+
+  // (1a) unified_lattice_mpc: stationary l5ContactLocked + cmdArcBlocked clearance_hold escapes to mpc_gentle_reverse in <= 2.5s!
+  {
+    const hMpc = createHost({ matcher: () => 0.0 });
+    const MPC = hMpc.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    const hedgeGrid = makeFrontHedgeGrid112();
+    let holdTicks = 0, firstRevSec = null, revTicks = 0, revSteerNeg = 0;
+    for (let i = 0; i < 65; i++) {
+      const obs = makeObs({
+        dt: 0.05, tSec: i * 0.05, s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.1, flowMagMean: 0.005, egoSpeed: 0.0, targetSteer: -1.0,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          gridW: 64, gridH: 112, grid112x64Base64: hedgeGrid.b64,
+          l5ContactLocked: true, l5ContactCells: 31,
+          cmdArcBlocked: true, cmdArcIdx: 0, cmdArcClearM: 5.25,
+          bestFwdClearM: 7.5, fwdArcClearM: [5.25, 5.75, 6.25, 7.5, 7.5, 7.5, 6.25],
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+          frontStaticMax: 0.0, minTtcSec: 99, egoSpeed: 0.0, staticCells: 676, dynCells: 15,
+        },
+      });
+      const act = MPC.planLatticeMPC(obs, st, {});
+      assert.equal(act.r2 > 0 && act.l2 > 0, false, "strict r2+l2 == 0");
+      if (act.tag === "pos:mpc_clearance_hold") holdTicks++;
+      if (act.tag === "pos:mpc_gentle_reverse" && act.l2 >= 0.22 && act.r2 === 0) {
+        if (firstRevSec === null) firstRevSec = Number((i * 0.05).toFixed(2));
+        revTicks++;
+        if (act.lx < -0.2) revSteerNeg++;
+      }
+    }
+    assert.ok(firstRevSec !== null && firstRevSec <= 2.50, `MPC must reverse out of clearance_hold in <=2.5s, got ${firstRevSec}s (holdTicks=${holdTicks})`);
+    assert.ok(revTicks >= 10, `must sustain gentle reverse burst, got ${revTicks}`);
+    assert.ok(revSteerNeg >= 5, `must counter-steer away from left blocked cmdArcIdx=0, got ${revSteerNeg}`);
+
+    // Negative controls: finalGarageHoming=true & rear-blocked (bestRevClearM=0.8) MUST NOT reverse!
+    const stHom = MPC.createMpcState();
+    let homRev = 0;
+    for (let i = 0; i < 55; i++) {
+      const obs = makeObs({
+        dt: 0.05, tSec: i * 0.05, s1: "in_vehicle", flowMagMean: 0.004, egoSpeed: 0.0,
+        bev: {
+          bev3dVoxelActive: true, gridW: 64, gridH: 112, grid112x64Base64: hedgeGrid.b64,
+          l5ContactLocked: true, cmdArcBlocked: true, cmdArcIdx: 0,
+          bestFwdClearM: 7.5, bestRevClearM: 4.0, revArcClearM: [4, 4, 4], minTtcSec: 99, egoSpeed: 0,
+        },
+      });
+      const act = MPC.planLatticeMPC(obs, stHom, { finalGarageHoming: true });
+      if (act.tag === "pos:mpc_gentle_reverse") homRev++;
+    }
+    assert.equal(homRev, 0, `finalGarageHoming=true must emit 0 clearance_hold reverse ticks, got ${homRev}`);
+
+    const stRearBlk = MPC.createMpcState();
+    let rearBlkRev = 0;
+    for (let i = 0; i < 55; i++) {
+      const obs = makeObs({
+        dt: 0.05, tSec: i * 0.05, s1: "in_vehicle", flowMagMean: 0.004, egoSpeed: 0.0,
+        bev: {
+          bev3dVoxelActive: true, gridW: 64, gridH: 112, grid112x64Base64: hedgeGrid.b64,
+          l5ContactLocked: true, cmdArcBlocked: true, cmdArcIdx: 0,
+          bestFwdClearM: 7.5, bestRevClearM: 0.8, revArcClearM: [0.8, 0.8, 0.8], minTtcSec: 99, egoSpeed: 0,
+        },
+      });
+      const act = MPC.planLatticeMPC(obs, stRearBlk, {});
+      if (act.tag === "pos:mpc_gentle_reverse") rearBlkRev++;
+    }
+    assert.equal(rearBlkRev, 0, `rear-blocked bestRevClearM=0.8 must emit 0 reverse ticks, got ${rearBlkRev}`);
+  }
+
+  // (1b) v230_driving_supervisor: escapes l5+cmdBlk clearance_hold in <=2.3s even when __V230_HOLD_REV_ATTEMPTS__ == 2!
+  {
+    const hSup = createHost({ matcher: () => 0.0 });
+    const hedgeGrid = makeFrontHedgeGrid112();
+    hSup.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, exitOnStateChange: false });
+    let firstRevSec = null, revTicks = 0;
+    for (let i = 0; i < 70; i++) {
+      if (i === 0) hSup.sandbox.globalThis.__V230_HOLD_REV_ATTEMPTS__ = 2; // Previously permanent deadlock!
+      const r = hSup.tick(makeObs({
+        dt: 0.05, tSec: 40.0 + i * 0.05, s1: "in_vehicle", engineRunning: true,
+        minimapDiff: i < 5 ? 1.5 : 0.12, flowMagMean: 0.0056, egoSpeed: 0.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.86 },
+        bev: {
+          bev3dVoxelActive: true, gridW: 64, gridH: 112, grid112x64Base64: hedgeGrid.b64,
+          l5ContactLocked: true, l5ContactCells: 31,
+          cmdArcBlocked: true, cmdArcIdx: 0, cmdArcClearM: 5.25,
+          bestFwdClearM: 7.5, fwdArcClearM: [5.25, 5.75, 6.25, 7.5, 7.5, 7.5, 6.25],
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+          frontStaticMax: 0.0, minTtcSec: 99, egoSpeed: 0.0, staticCells: 676, dynCells: 15,
+        },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) break;
+      assert.equal(r.action.r2 > 0 && r.action.l2 > 0, false);
+      if (r.action.tag === "pos:mpc_gentle_reverse" && r.action.l2 >= 0.28 && r.action.r2 === 0) {
+        if (firstRevSec === null) firstRevSec = Number((i * 0.05).toFixed(2));
+        revTicks++;
+      }
+    }
+    assert.ok(firstRevSec !== null && firstRevSec <= 2.30, `supervisor must reverse out even after 2 prior attempts when bfc>2.5m, got ${firstRevSec}s`);
+    assert.ok(revTicks >= 12, `expected sustained reverse burst, got ${revTicks}`);
+  }
+
+  // (2) Submerged/Flooded Car `pos:flooded_car_bailout_tri` — OCR + waterCells>=200 + strict negative controls!
+  {
+    // (2a) Explicit `引擎已淹毀` OCR while s1="in_vehicle" -> immediate 4x K6 triangle!
+    const hOcrVeh = createHost({ matcher: () => 0.0 });
+    hOcrVeh.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true });
+    let ocrVehTri = 0, ocrVehRes = null;
+    for (let i = 0; i < 20; i++) {
+      const r = hOcrVeh.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", waterFrac: 0.05, flowMagMean: 0.008, minimapDiff: 2.0,
+        v3LiveOCRSample: ["引擎已淹毀"],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", waterCells: 120, bestFwdClearM: 7.5, egoSpeed: 0.0 },
+      }));
+      if (r.done) { ocrVehRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:flooded_car_bailout_tri" && r.action.buttons.includes("triangle") && r.action.r2 === 0 && r.action.l2 === 0) ocrVehTri++;
+    }
+    assert.equal(ocrVehTri, 4, `引擎已淹毀 OCR in_vehicle must emit exact 4x K6 triangle, got ${ocrVehTri}`);
+    assert.equal(ocrVehRes && ocrVehRes.reason, "survival_recovery:flooded_car_bailout");
+
+    // (2b) Submerged cabin `s1: in_vehicle -> on_foot` with `waterCells=528` under bridge (`roadAhead=0.93, waterFrac=0.08`) -> 4x K6 triangle + isInWaterNow=true!
+    const hSub = createHost({ matcher: () => 0.0 });
+    hSub.sandbox.globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 15.0;
+    hSub.start("lock_and_approach_target", { timeoutSec: 8.0 });
+    let subTri = 0, subRes = null;
+    const subObs = makeObs({
+      dt: 0.10, s1: "on_foot", waterFrac: 0.08, flowMagMean: 0.011, minimapDiff: 3.1, vehFrac: 0.01,
+      minimapGeo: { landConf: 0.94, roadAhead: 0.93, waterAhead: 0, waterLeft: 0, waterRight: 0 },
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+      bev: { waterCells: 528, bestFwdClearM: 7.5, egoSpeed: 0.0 },
+    });
+    for (let i = 0; i < 25; i++) {
+      const r = hSub.tick(subObs);
+      if (r.done) { subRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:flooded_car_bailout_tri" && r.action.buttons.includes("triangle")) subTri++;
+    }
+    assert.equal(subTri, 4, `submerged cabin s1=on_foot + waterCells=528 must emit 4x K6 triangle, got ${subTri}`);
+    assert.equal(subRes && subRes.reason, "flooded_car_bailout_interrupt");
+    assert.equal(
+      hSub.sandbox.__FSM_SURVIVAL_SF__.isInWaterNow(subObs, { stepCount: 99 }),
+      true,
+      "post-bailout isInWaterNow must return true under bridge when waterCells=528!"
+    );
+
+    // (2c) Negative controls: dry land, fast bridge driving, Pause menu, and never-in-vehicle riverbank -> ZERO bailouts!
+    const hNeg = createHost({ matcher: () => 0.0 });
+    const S = hNeg.sandbox.__FSM_SURVIVAL_SF__;
+    // Fast bridge driving: s1="in_vehicle", waterCells=350, waterFrac=0.04, egoSpeed=1.8, flow=0.025
+    for (let i = 0; i < 15; i++) {
+      const res = S.detectFloodedSubmergedCarNow(makeObs({
+        dt: 0.10, s1: "in_vehicle", waterFrac: 0.04, egoSpeed: 1.8, flowMagMean: 0.025,
+        bev: { waterCells: 350, egoSpeed: 8.5 },
+      }), { stepCount: i + 1 }, 0.10);
+      assert.equal(res.triggered, false, `fast bridge driving must NOT trigger flooded bailout (tick ${i})`);
+    }
+    // Pause menu with 淹毀 OCR -> must NOT trigger!
+    const resMenu = S.detectFloodedSubmergedCarNow(makeObs({
+      dt: 0.10, s1: "menu", v3LiveOCRSample: ["引擎已淹毀"], bev: { waterCells: 600 },
+    }), { stepCount: 50 }, 0.10);
+    assert.equal(resMenu.triggered, false, "menu screen must NOT trigger flooded bailout");
+
+    // Never recently in vehicle (e.g. on-foot riverbank Gate #46 c03) -> must NOT trigger!
+    const hRiver = createHost({ matcher: () => 0.0 });
+    const Sr = hRiver.sandbox.__FSM_SURVIVAL_SF__;
+    for (let i = 0; i < 15; i++) {
+      const res = Sr.detectFloodedSubmergedCarNow(makeObs({
+        dt: 0.10, s1: "on_foot", waterFrac: 0.13, bev: { waterCells: 248 },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+      }), { stepCount: i + 1 }, 0.10);
+      assert.equal(res.triggered, false, "on-foot riverbank with no recent in_vehicle must NOT trigger flooded bailout");
+    }
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
