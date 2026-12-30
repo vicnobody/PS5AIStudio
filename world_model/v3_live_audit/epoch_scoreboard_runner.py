@@ -87,6 +87,31 @@ CHECKLIST_STAGES = [
     ("sell", "Sell"),
 ]
 
+# #2577 Safe Water-Trap Auto-Reload Watchdog ("掉到水裡，記得逃脫，或是讀檔")
+# Lets FSM swim_to_shore_sf escape water naturally first for 45.0s; only if STILL trapped
+# at >= 45.0s pauses AI, triggers strictly read-only load_ai_slot(2) (NEVER saves, NEVER slot 1 or >= 7),
+# verifies genuine dry land via status/OCR/frame before resuming AI, and logs water_reload_slot2.
+WATER_TRAP_RELOAD_SEC = 45.0
+WATER_TRAP_RELOAD_SLOT = 2
+WATER_TRAP_RELOAD_MAX_PER_EPOCH = 2
+WATER_TRAP_RELOAD_COOLDOWN_SEC = 60.0
+WATER_TRAP_RELOAD_MIN_REMAINING_SEC = 45.0
+
+WATER_SWIM_OCR_TOKENS = ("潛水", "潜水")
+LOADING_SPLASH_OCR_TOKENS = (
+    "提示：",
+    "提示:",
+    "載入故事",
+    "载入故事",
+    "載入中",
+    "载入中",
+    "正在載入",
+    "正在载入",
+    "loading",
+    "story mode",
+    "cal hampton",
+)
+
 
 def _clamp(val: float, lo: float, hi: float) -> float:
     if not math.isfinite(val):
@@ -892,6 +917,7 @@ class EpochScoreEngine:
         self._last_step_count: int = -1
         self._last_fsm_loaded_at: float = 0.0
         self.midrun_patches: int = 0
+        self.water_reloads: int = 0
         self._last_busted_incident_t: float = -999.0
         self._last_busted_seen_t: float = -999.0
         self._last_neg_cash_ocr_t: float = -999.0
@@ -1220,6 +1246,31 @@ class EpochScoreEngine:
             increment_combo=False,
         )
 
+    def record_water_reload_slot2(
+        self,
+        slot: int = WATER_TRAP_RELOAD_SLOT,
+        water_sec: float = 0.0,
+        detail: str = "",
+    ) -> bool:
+        """#2577 Record a safe read-only Slot 2 reload after >=45s continuous water trap (deltaB=0, resets combo & water timer)."""
+        self._reset_combo("water_reload_slot2", self.elapsed_sec)
+        self._rearm_cycle_milestones(include_waypoint=True)
+        self._water_cont_sec = 0.0
+        tag_detail = detail or f"slot={int(slot)} waterSec={water_sec:.1f}s"
+        recorded = self._record_milestone(
+            "water_reload_slot2",
+            f"Water Reload (S{int(slot)})",
+            0.0,
+            self.elapsed_sec,
+            detail=tag_detail,
+            cooldown_sec=40.0,
+            is_incident=False,
+            increment_combo=False,
+        )
+        if recorded:
+            self.water_reloads += 1
+        return recorded
+
     def step(
         self,
         v3_status: Dict[str, Any],
@@ -1415,10 +1466,17 @@ class EpochScoreEngine:
             or busted_banner_hit
             or any(tok in stop_reason for tok in ("busted", "wasted", "落網", "浪費"))
         )
+        is_water_swim_ocr = (
+            any(tok in ocr_compact for tok in WATER_SWIM_OCR_TOKENS)
+            and (not is_tutorial_tip_only)
+            and (s1_state not in ("in_vehicle", "menu", "map", "loading", "cutscene"))
+            and ("is_in_vehicle" not in s1_active)
+        )
         is_in_water = (
             "is_in_water" in s1_active
             or s1_state in ("in_water", "water")
             or _safe_float(v3_status.get("waterFrac"), 0.0) >= 0.65
+            or is_water_swim_ocr
         )
         is_tri_leak = bool(
             guard_flags.get("triLeak")
@@ -2626,6 +2684,7 @@ class EpochScoreEngine:
                 "noDispSec": round(self._no_disp_total_sec, 1),
                 "minimapDiff": round(float(self._last_minimap_diff), 3) if self._last_minimap_diff is not None else None,
                 "midrunPatches": int(self.midrun_patches),
+                "waterReloads": int(self.water_reloads),
                 "envInterruptSec": round(self.env_interrupt_sec, 1),
                 "topFailureCause": self.top_failure_cause(),
             },
@@ -2675,6 +2734,7 @@ class EpochScoreEngine:
             "gpsLocks": int(self.milestone_counts.get("waypoint_set", 0)),
             "survivals": int(self.milestone_counts.get("survival_escape", 0)),
             "midrunPatches": int(self.midrun_patches),
+            "waterReloads": int(self.water_reloads),
             "clipsCount": len(self.clips),
             "clipPaths": [c.get("clipPath", "") for c in self.clips if c.get("clipPath")],
             "topFailureCause": self.top_failure_cause(),
@@ -2993,6 +3053,7 @@ def render_epoch_chart_png(
         "car_sold": ("SELL!", (250, 204, 21, 255)),
         "hotfix_patch": ("PATCH", (244, 114, 182, 255)),
         "env_reconnect": ("RECONN", (56, 189, 248, 255)),
+        "water_reload_slot2": ("W_LOAD2", (251, 146, 60, 255)),
         "incident_busted": ("BUSTED", (248, 113, 113, 255)),
         "incident_respawn": ("RESPAWN", (248, 113, 113, 255)),
         "incident_wall_pin": ("STALL", (248, 113, 113, 255)),
@@ -3012,10 +3073,11 @@ def render_epoch_chart_png(
         kind = str(m.get("kind") or "")
         tag_txt, col = m_styles.get(kind, ("EVT", AMBER))
         mx, my = _sx(mt), _sy(ms)
-        if kind == "hotfix_patch":
-            # Full-height dashed magenta vertical divider for mid-run SF hot-swap before/after comparison!
+        if kind in ("hotfix_patch", "water_reload_slot2"):
+            # Full-height dashed vertical divider for mid-run SF hot-swap or safe Slot-2 water-trap reload!
+            dash_col = (244, 114, 182, 210) if kind == "hotfix_patch" else (251, 146, 60, 210)
             for dy in range(py0 + 4, py1 - 4, 12):
-                draw.line((mx, dy, mx, min(py1 - 2, dy + 7)), fill=(244, 114, 182, 210), width=2)
+                draw.line((mx, dy, mx, min(py1 - 2, dy + 7)), fill=dash_col, width=2)
             draw.polygon([(mx, my - 7), (mx + 7, my), (mx, my + 7), (mx - 7, my)], fill=col, outline=(255, 255, 255, 255))
         else:
             draw.line((mx, my, mx, py0 + 18), fill=(col[0], col[1], col[2], 95), width=1)
@@ -3058,12 +3120,14 @@ def render_epoch_chart_png(
             else:
                 draw.rectangle((bx - bar_w // 2, m_zero, bx + max(1, bar_w // 2), m_zero + bh), fill=(239, 68, 68, 220))
 
-    # Overlay matching dashed vertical PATCH lines onto Panel 2 (dS/dt) for instant before/after momentum comparison!
+    # Overlay matching dashed vertical PATCH / W_LOAD2 lines onto Panel 2 (dS/dt) for instant before/after momentum comparison!
     for m in milestones:
-        if str(m.get("kind") or "") == "hotfix_patch":
+        mk = str(m.get("kind") or "")
+        if mk in ("hotfix_patch", "water_reload_slot2"):
             px_m = _sx(_safe_float(m.get("t")))
+            dash_col2 = (244, 114, 182, 200) if mk == "hotfix_patch" else (251, 146, 60, 200)
             for dy in range(m_py0 + 4, m_py1 - 4, 10):
-                draw.line((px_m, dy, px_m, min(m_py1 - 2, dy + 6)), fill=(244, 114, 182, 200), width=2)
+                draw.line((px_m, dy, px_m, min(m_py1 - 2, dy + 6)), fill=dash_col2, width=2)
 
     # ---- PANEL 3: Bottom Split — Left: Epoch Trend | Right: Honest Breakdown Table ----
     p3l = (28, 880, 960, H - 26)
@@ -3703,6 +3767,302 @@ def _load_ai_slot_with_verify(
     }
 
 
+def _fetch_frame_jpeg(base_url: str, timeout: float = 1.5) -> Optional[bytes]:
+    """Best-effort read-only GET /api/frame.jpg for dry-land frame verification (never raises)."""
+    req = urllib.request.Request(f"{base_url.rstrip('/')}/api/frame.jpg", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if int(resp.status) == 200:
+                data = resp.read()
+                return data if data else None
+    except Exception:
+        return None
+    return None
+
+
+def _inspect_frame_for_dry_land(jpeg_bytes: Optional[bytes]) -> Dict[str, Any]:
+    """Verify a JPEG frame is neither a black loading fade nor an ocean-water swim view."""
+    if not jpeg_bytes:
+        return {"checked": False, "ok": True, "reason": "no_frame_bytes"}
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(jpeg_bytes)) as im:
+            rgb = im.convert("RGB").resize((64, 36))
+            raw = rgb.tobytes()
+        pixels = [(raw[i], raw[i + 1], raw[i + 2]) for i in range(0, len(raw), 3)]
+        n_total = len(pixels)
+        if n_total == 0:
+            return {"checked": False, "ok": True, "reason": "empty_frame"}
+        lumas = [0.299 * r + 0.587 * g + 0.114 * b for (r, g, b) in pixels]
+        mean_luma = sum(lumas) / n_total
+        var_luma = sum((lv - mean_luma) ** 2 for lv in lumas) / n_total
+        std_luma = math.sqrt(max(0.0, var_luma))
+        if mean_luma < 12.0 and std_luma < 8.0:
+            return {
+                "checked": True,
+                "ok": False,
+                "reason": "frame_black_fade",
+                "meanLuma": round(mean_luma, 2),
+                "stdLuma": round(std_luma, 2),
+            }
+        # Lower 55% of frame (y >= 16 on 64x36): reject dominant tropical blue/teal ocean water
+        lower_px = pixels[16 * 64 :]
+        water_px = sum(1 for (r, g, b) in lower_px if b >= 60 and (b - r) >= 18 and (g - r) >= 6)
+        water_blue_frac = water_px / max(1, len(lower_px))
+        if water_blue_frac >= 0.55:
+            return {
+                "checked": True,
+                "ok": False,
+                "reason": "frame_ocean_water",
+                "meanLuma": round(mean_luma, 2),
+                "stdLuma": round(std_luma, 2),
+                "waterBlueFrac": round(water_blue_frac, 3),
+            }
+        return {
+            "checked": True,
+            "ok": True,
+            "reason": "frame_dry_ok",
+            "meanLuma": round(mean_luma, 2),
+            "stdLuma": round(std_luma, 2),
+            "waterBlueFrac": round(water_blue_frac, 3),
+        }
+    except Exception as exc:
+        return {"checked": False, "ok": True, "reason": f"frame_decode_skipped:{type(exc).__name__}"}
+
+
+def _is_dry_land_status(v3: Dict[str, Any]) -> Tuple[bool, str]:
+    """Strictly verify /api/v3/status represents live dry-land gameplay (NOT water, NOT loading splash, NOT pause/menu)."""
+    if not isinstance(v3, dict) or v3.get("connected") is False:
+        return False, "disconnected"
+    s1 = str(v3.get("s1State") or "unknown").lower()
+    active = [str(x).lower() for x in (v3.get("s1ActiveStates") or [])]
+    if s1 in ("loading", "cutscene") or any(k in active for k in ("is_loading", "is_cutscene")):
+        return False, f"still_{s1 or 'loading'}"
+    if s1 in ("menu", "map", "pause") or any(k in active for k in ("is_menu", "is_map", "is_pause")):
+        return False, f"still_menu_{s1}"
+    water_frac = _safe_float(v3.get("waterFrac"), 0.0)
+    if s1 in ("in_water", "water") or "is_in_water" in active or water_frac >= 0.35:
+        return False, "still_in_water"
+    ocr_lines = [str(x) for x in (v3.get("v3LiveOCRSample") or [])]
+    ocr_joined = " ".join(ocr_lines).lower()
+    ocr_compact = re.sub(r"\s+", "", ocr_joined)
+    if any(tok in ocr_compact for tok in WATER_SWIM_OCR_TOKENS):
+        return False, "ocr_swim_prompt"
+    if any(tok in ocr_joined or tok in ocr_compact for tok in LOADING_SPLASH_OCR_TOKENS):
+        return False, "ocr_loading_splash"
+    if v3.get("minimapVisible") is False:
+        return False, "minimap_hidden_loading"
+    if s1 not in ("on_foot", "in_vehicle"):
+        return False, f"non_gameplay_{s1}"
+    return True, f"dry_{s1}"
+
+
+def _verify_dry_land_after_slot_load(
+    base_url: str,
+    required_streak: int = 2,
+    max_wait_sec: float = 25.0,
+    poll_interval_sec: float = 1.0,
+    http_fn: Any = _http_json,
+    sleep_fn: Any = time.sleep,
+    clock_fn: Any = time.monotonic,
+    frame_bytes_fn: Any = None,
+) -> Dict[str, Any]:
+    """Poll status + OCR + optional JPEG frame until genuine dry-land gameplay persists for required_streak polls."""
+    t0 = clock_fn()
+    dry_streak = 0
+    last_reason = "not_checked"
+    last_s1 = "unknown"
+    last_water_frac = 0.0
+    last_frame_check: Dict[str, Any] = {"checked": False, "ok": True, "reason": "not_requested"}
+    while True:
+        elapsed = clock_fn() - t0
+        st, v3 = http_fn(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+        if st == 200 and isinstance(v3, dict):
+            last_s1 = str(v3.get("s1State") or "unknown").lower()
+            last_water_frac = _safe_float(v3.get("waterFrac"), 0.0)
+            status_ok, status_reason = _is_dry_land_status(v3)
+            if status_ok:
+                frame_ok = True
+                if frame_bytes_fn is not None:
+                    f_bytes = frame_bytes_fn(base_url)
+                    last_frame_check = _inspect_frame_for_dry_land(f_bytes)
+                    frame_ok = bool(last_frame_check.get("ok", True))
+                if frame_ok:
+                    dry_streak += 1
+                    last_reason = status_reason
+                    if dry_streak >= max(1, int(required_streak)):
+                        return {
+                            "ok": True,
+                            "dryLandVerified": True,
+                            "reason": last_reason,
+                            "s1State": last_s1,
+                            "waterFrac": round(last_water_frac, 3),
+                            "streak": dry_streak,
+                            "frameCheck": last_frame_check,
+                            "elapsedSec": round(elapsed, 2),
+                        }
+                else:
+                    dry_streak = 0
+                    last_reason = str(last_frame_check.get("reason") or "frame_rejected")
+            else:
+                dry_streak = 0
+                last_reason = status_reason
+        else:
+            dry_streak = 0
+            last_reason = f"status_http_{st}"
+        if elapsed >= max_wait_sec:
+            return {
+                "ok": False,
+                "dryLandVerified": False,
+                "reason": last_reason,
+                "s1State": last_s1,
+                "waterFrac": round(last_water_frac, 3),
+                "streak": dry_streak,
+                "frameCheck": last_frame_check,
+                "elapsedSec": round(elapsed, 2),
+            }
+        sleep_fn(poll_interval_sec)
+
+
+def _maybe_handle_water_trap_reload(
+    base_url: str,
+    engine: EpochScoreEngine,
+    v3_data: Dict[str, Any],
+    st_v3: int,
+    *,
+    epoch_id: int = 0,
+    now_monotonic: float = 0.0,
+    remaining_epoch_sec: float = 999.0,
+    reload_count: int = 0,
+    last_reload_monotonic: float = -999.0,
+    slot: int = WATER_TRAP_RELOAD_SLOT,
+    trigger_water_sec: float = WATER_TRAP_RELOAD_SEC,
+    max_reloads: int = WATER_TRAP_RELOAD_MAX_PER_EPOCH,
+    cooldown_sec: float = WATER_TRAP_RELOAD_COOLDOWN_SEC,
+    min_remaining_sec: float = WATER_TRAP_RELOAD_MIN_REMAINING_SEC,
+    load_min_wait_sec: float = 14.0,
+    load_max_wait_sec: float = 42.0,
+    dry_verify_max_wait_sec: float = 25.0,
+    poll_interval_sec: float = 1.0,
+    tap_sleep_sec: float = 0.85,
+    pause_settle_sec: float = 0.4,
+    retry_suspicious_sec: float = 20.0,
+    http_fn: Any = _http_json,
+    sleep_fn: Any = time.sleep,
+    clock_fn: Any = time.monotonic,
+    frame_bytes_fn: Any = _fetch_frame_jpeg,
+    stop_clip_fn: Any = None,
+    start_clip_fn: Any = None,
+    ensure_fsm_fn: Any = None,
+    stop_flag: Optional[Dict[str, bool]] = None,
+) -> Dict[str, Any]:
+    """#2577 Safe Water-Trap Auto-Reload Watchdog:
+    1) Lets FSM swim_to_shore_sf attempt natural water escape for up to trigger_water_sec (45.0s).
+    2) If STILL trapped in real water at >= 45.0s (within max_reloads=2 & cooldown_sec=60.0s):
+       - Stops current clip chunk cleanly,
+       - Pauses AI (stop_ai + /api/control/release),
+       - Triggers strictly read-only load_ai_slot(2) (NEVER saves, NEVER slot 1 or >= 7),
+       - Verifies genuinely back on dry land via status/OCR/frame before resuming AI,
+       - Logs explicit water_reload_slot2 event on scoreboard timeline & resumes AI cleanly."""
+    if not (2 <= int(slot) <= 6):
+        return {"triggered": False, "ok": False, "reason": f"forbidden_slot_{slot}", "reloadCount": reload_count, "lastReloadMonotonic": last_reload_monotonic}
+    if stop_flag and stop_flag.get("stop"):
+        return {"triggered": False, "ok": True, "reason": "stop_requested", "reloadCount": reload_count, "lastReloadMonotonic": last_reload_monotonic}
+    if st_v3 != 200 or not isinstance(v3_data, dict) or v3_data.get("connected") is not True:
+        return {"triggered": False, "ok": True, "reason": "not_connected", "reloadCount": reload_count, "lastReloadMonotonic": last_reload_monotonic}
+    water_sec_now = float(engine._water_cont_sec)
+    if water_sec_now < float(trigger_water_sec):
+        return {"triggered": False, "ok": True, "reason": "below_water_threshold", "waterSec": round(water_sec_now, 2), "reloadCount": reload_count, "lastReloadMonotonic": last_reload_monotonic}
+    if int(reload_count) >= int(max_reloads):
+        return {"triggered": False, "ok": True, "reason": "max_reloads_reached", "waterSec": round(water_sec_now, 2), "reloadCount": reload_count, "lastReloadMonotonic": last_reload_monotonic}
+    if (float(now_monotonic) - float(last_reload_monotonic)) < float(cooldown_sec):
+        return {"triggered": False, "ok": True, "reason": "cooldown_active", "waterSec": round(water_sec_now, 2), "reloadCount": reload_count, "lastReloadMonotonic": last_reload_monotonic}
+    if float(remaining_epoch_sec) < float(min_remaining_sec):
+        return {"triggered": False, "ok": True, "reason": "epoch_ending_soon", "waterSec": round(water_sec_now, 2), "reloadCount": reload_count, "lastReloadMonotonic": last_reload_monotonic}
+
+    t_reload_start = clock_fn()
+    if stop_clip_fn is not None:
+        try:
+            stop_clip_fn()
+        except Exception as exc:
+            print(f"[epoch {epoch_id:02d}] water_reload stop_clip error: {exc}", file=sys.stderr)
+
+    # 1) Pause AI + release all held controller buttons before read-only load_ai_slot(2)
+    st_stop, res_stop = http_fn(f"{base_url}/api/action", method="POST", body={"action": "stop_ai"}, timeout=5.0)
+    st_rel, res_rel = http_fn(f"{base_url}/api/control/release", method="POST", body={}, timeout=3.0)
+    if pause_settle_sec > 0.0:
+        sleep_fn(pause_settle_sec)
+
+    # 2) Trigger strictly read-only load_ai_slot(slot) (Slots 2..6 ONLY — NEVER saves!)
+    load_rep = _load_ai_slot_with_verify(
+        base_url,
+        int(slot),
+        epoch_id=epoch_id,
+        min_wait_sec=load_min_wait_sec,
+        max_wait_sec=load_max_wait_sec,
+        poll_interval_sec=poll_interval_sec,
+        tap_sleep_sec=tap_sleep_sec,
+        retry_suspicious_sec=retry_suspicious_sec,
+        http_fn=http_fn,
+        sleep_fn=sleep_fn,
+        clock_fn=clock_fn,
+    )
+
+    # 3) Verify genuinely back on dry land via status + OCR + frame (reject water & loading splash!)
+    dry_rep = _verify_dry_land_after_slot_load(
+        base_url,
+        required_streak=2,
+        max_wait_sec=dry_verify_max_wait_sec,
+        poll_interval_sec=poll_interval_sec,
+        http_fn=http_fn,
+        sleep_fn=sleep_fn,
+        clock_fn=clock_fn,
+        frame_bytes_fn=frame_bytes_fn,
+    )
+
+    t_reload_end = clock_fn()
+    reload_elapsed = max(0.0, float(t_reload_end) - float(t_reload_start))
+    engine.env_interrupt_sec += reload_elapsed
+    detail = (
+        f"slot={int(slot)} waterSec={water_sec_now:.1f}s "
+        f"dryLand={bool(dry_rep.get('dryLandVerified'))} reason={dry_rep.get('reason')} "
+        f"s1={dry_rep.get('s1State')} attempts={load_rep.get('attempts', 1)} elapsed={reload_elapsed:.1f}s"
+    )
+    engine.record_water_reload_slot2(slot=int(slot), water_sec=water_sec_now, detail=detail)
+
+    # 4) Re-ensure clean FSM config & resume AI (unless SIGINT/SIGTERM requested stop!)
+    resumed_ai = False
+    ensure_rep: Optional[Dict[str, Any]] = None
+    if not (stop_flag and stop_flag.get("stop")):
+        if ensure_fsm_fn is not None:
+            ensure_rep = ensure_fsm_fn()
+        st_start, res_start = http_fn(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=5.0)
+        resumed_ai = (st_start == 200 and bool(res_start.get("ok", True)))
+        if start_clip_fn is not None and (float(remaining_epoch_sec) - reload_elapsed) >= 10.0:
+            try:
+                start_clip_fn("water_reload_slot2")
+            except Exception as exc:
+                print(f"[epoch {epoch_id:02d}] water_reload start_clip error: {exc}", file=sys.stderr)
+
+    return {
+        "triggered": True,
+        "ok": bool(dry_rep.get("dryLandVerified", False)),
+        "slot": int(slot),
+        "waterSecBefore": round(water_sec_now, 2),
+        "reloadCount": int(reload_count) + 1,
+        "lastReloadMonotonic": float(t_reload_end),
+        "reloadElapsedSec": round(reload_elapsed, 2),
+        "stopAiStatus": st_stop,
+        "releaseStatus": st_rel,
+        "loadReport": load_rep,
+        "dryLandReport": dry_rep,
+        "ensureFsmReport": ensure_rep,
+        "resumedAi": resumed_ai,
+        "detail": detail,
+    }
+
+
 def _safe_exit_pause_menu_if_needed(base_url: str, max_taps: int = 3) -> Dict[str, Any]:
     """Overnight safeguard: safely exit accidental Pause/Map menu via circle tap before epoch start (NEVER touches Save!)."""
     taps = 0
@@ -3889,6 +4249,9 @@ def run_live_epoch(args: argparse.Namespace) -> int:
     k2_halted_cont_sec = 0.0
     last_k2_heal_monotonic = -999.0
     last_heal_seen_step = -1
+    water_reload_count = 0
+    last_water_reload_monotonic = -999.0
+    cadence_offset_sec = 0.0
 
     try:
         # Start AI inside rock-solid try/finally so AI & clip ALWAYS stop on exit!
@@ -4068,6 +4431,57 @@ def run_live_epoch(args: argparse.Namespace) -> int:
             )
             _atomic_write_json(LIVE_JSON_PATH, engine.to_live_payload())
 
+            # #2577 Safe Water-Trap Auto-Reload Watchdog ("掉到水裡，記得逃脫，或是讀檔"):
+            # Let FSM swim_to_shore_sf escape naturally for 45.0s; if STILL trapped at >=45.0s ->
+            # pause AI + control/release + strictly read-only load_ai_slot(2) + verify dry land + log water_reload_slot2 + resume AI!
+            water_rep = _maybe_handle_water_trap_reload(
+                base_url,
+                engine,
+                v3_data,
+                st_v3,
+                epoch_id=epoch_id,
+                now_monotonic=now,
+                remaining_epoch_sec=max(0.0, duration_sec - (time.monotonic() - t_start)),
+                reload_count=water_reload_count,
+                last_reload_monotonic=last_water_reload_monotonic,
+                slot=WATER_TRAP_RELOAD_SLOT,
+                trigger_water_sec=WATER_TRAP_RELOAD_SEC,
+                max_reloads=WATER_TRAP_RELOAD_MAX_PER_EPOCH,
+                cooldown_sec=WATER_TRAP_RELOAD_COOLDOWN_SEC,
+                min_remaining_sec=WATER_TRAP_RELOAD_MIN_REMAINING_SEC,
+                stop_clip_fn=_stop_clip_chunk,
+                start_clip_fn=_start_clip_chunk,
+                ensure_fsm_fn=lambda: _ensure_100pct_sf_and_main_loop(
+                    base_url,
+                    hotload_manifest=(not args.no_hotload),
+                    hybrid_gf=hybrid_gf,
+                    takeover_act_conf=cli_takeover_act_conf,
+                    takeover_ood_conf=takeover_ood_conf,
+                    v41_nav_cond8=v41_nav_cond8,
+                    entry_skill=entry_skill,
+                    entry_cfg=entry_cfg,
+                ),
+                stop_flag=stop_flag,
+            )
+            if water_rep.get("triggered"):
+                water_reload_count = int(water_rep["reloadCount"])
+                last_water_reload_monotonic = float(water_rep["lastReloadMonotonic"])
+                cadence_offset_sec += float(water_rep.get("reloadElapsedSec", 0.0))
+                last_tick = time.monotonic()
+                k2_halted_cont_sec = 0.0
+                last_heal_seen_step = -1
+                freeze_tracker.reset()
+                odometer.reset()
+                latest_minimap_diff = None
+                latest_hud_dist_km = None
+                latest_hud_dist_ts = -999.0
+                last_milestone_count = len(engine.milestones)
+                _atomic_write_json(LIVE_JSON_PATH, engine.to_live_payload())
+                print(
+                    f"[epoch {epoch_id:02d}] WATER-TRAP AUTO-RELOAD ({water_reload_count}/{WATER_TRAP_RELOAD_MAX_PER_EPOCH}): "
+                    f"{water_rep.get('detail')} | resumedAi={water_rep.get('resumedAi')}"
+                )
+
             # Rotate bounded 60Hz clip chunk on chunk expiry, major milestone, or failure incident
             if not args.no_clips:
                 chunk_age = time.monotonic() - clip_started_monotonic
@@ -4085,7 +4499,7 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                         _start_clip_chunk(rot_reason)
 
             # Sleep to maintain clean 1.0 Hz cadence
-            next_due = t_start + engine._tick_count * 1.0
+            next_due = t_start + cadence_offset_sec + engine._tick_count * 1.0
             sleep_s = next_due - time.monotonic()
             if sleep_s > 0.02:
                 time.sleep(min(sleep_s, 1.0))
@@ -5690,6 +6104,242 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     )
     assert eng_honest_crash._crash_events == 2, f"Radio-drowned L5 wall hit must count 2nd crash, got {eng_honest_crash._crash_events}"
 
+    # Audit #34 (#2577 Safe Water-Trap Auto-Reload Watchdog: 45s natural swim escape -> pause+release -> read-only load_ai_slot(2)
+    # -> dry-land OCR/status/frame verification -> water_reload_slot2 timeline marker -> max 2/epoch + 60s cooldown + forbidden slot guard!)
+    from PIL import Image as _PilImage
+
+    def _make_solid_jpeg(rgb: Tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        _PilImage.new("RGB", (64, 36), color=rgb).save(buf, format="JPEG")
+        return buf.getvalue()
+
+    jpeg_ocean = _make_solid_jpeg((18, 92, 148))
+    jpeg_black = _make_solid_jpeg((2, 2, 2))
+    jpeg_dry_street = _make_solid_jpeg((136, 128, 118))
+
+    eng_wt = EpochScoreEngine(epoch_id=313, duration_sec=720)
+    wt_v3_water = {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_water", "s1ActiveStates": ["is_in_water"], "waterFrac": 0.82, "motionEma": 0.7}
+    wt_fsm_swim = {"ok": True, "active": True, "stepCount": 100, "activeCallStack": ["main_loop", "swim_to_shore_sf"], "lastTag": "pos:swim_shore"}
+
+    # 34A: 44s real water -> MUST NOT reload yet (lets FSM swim_to_shore_sf escape naturally!); escaping at t=45s resets timer to 0!
+    for s_i in range(44):
+        eng_wt.step(wt_v3_water, {**wt_fsm_swim, "stepCount": 100 + s_i * 60}, dt_sec=1.0)
+    assert eng_wt._water_cont_sec == 44.0
+    wt_http_unused: List[str] = []
+    def _mock_unused_http(url: str, method: str = "GET", body: Any = None, timeout: float = 2.0) -> Tuple[int, Dict[str, Any]]:
+        wt_http_unused.append(url)
+        return 200, {"ok": True}
+    rep_44 = _maybe_handle_water_trap_reload(
+        "http://127.0.0.1:8766", eng_wt, wt_v3_water, 200,
+        epoch_id=313, now_monotonic=44.0, remaining_epoch_sec=650.0,
+        reload_count=0, last_reload_monotonic=-999.0,
+        http_fn=_mock_unused_http, sleep_fn=lambda _s: None, clock_fn=lambda: 44.0, frame_bytes_fn=None,
+    )
+    assert rep_44["triggered"] is False and rep_44["reason"] == "below_water_threshold" and not wt_http_unused
+    # Natural escape onto shore resets _water_cont_sec cleanly!
+    eng_wt.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.04, "motionEma": 1.1},
+        {"ok": True, "active": True, "stepCount": 3000, "activeCallStack": ["main_loop", "find_car"], "lastTag": "pos:on_shore"},
+        dt_sec=1.0,
+    )
+    assert eng_wt._water_cont_sec == 0.0
+
+    # 34B: Dark-pier '潛水' OCR counts as real water on foot (NOT in_vehicle), and forbidden slots (1, 7) are strictly rejected!
+    eng_wt.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "waterFrac": 0.0, "v3LiveOCRSample": ["潛水"]},
+        {"ok": True, "active": True, "stepCount": 3060, "activeCallStack": ["main_loop", "corridor_sf_drive"]},
+        dt_sec=1.0,
+    )
+    assert eng_wt._water_cont_sec == 0.0, "in_vehicle must never trigger swim OCR water timer"
+    for s_i in range(45):
+        # Mix open-water + dark-pier '潛水' OCR frames so both paths are verified!
+        v3_tick = (
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.0, "v3LiveOCRSample": ["R1", "潛水"], "motionEma": 0.4}
+            if s_i >= 40
+            else wt_v3_water
+        )
+        eng_wt.step(v3_tick, {**wt_fsm_swim, "stepCount": 3120 + s_i * 60}, dt_sec=1.0)
+    assert eng_wt._water_cont_sec == 45.0
+    for bad_slot in (0, 1, 7, 9):
+        rep_bad = _maybe_handle_water_trap_reload(
+            "http://127.0.0.1:8766", eng_wt, wt_v3_water, 200,
+            epoch_id=313, now_monotonic=120.0, remaining_epoch_sec=600.0,
+            slot=bad_slot, http_fn=_mock_unused_http, sleep_fn=lambda _s: None, clock_fn=lambda: 120.0, frame_bytes_fn=None,
+        )
+        assert rep_bad["triggered"] is False and rep_bad["reason"] == f"forbidden_slot_{bad_slot}" and not wt_http_unused
+
+    # 34C: Continuous 45s water trap -> stop_ai -> control/release -> load_ai_slot(2) -> rejects splash OCR, hidden minimap, ocean & black frames
+    # -> verifies 2 consecutive dry-land frames -> logs water_reload_slot2 -> ensure_fsm -> start_ai -> fresh clip!
+    wt_clock = {"now": 120.0}
+    wt_events: List[Tuple[str, Any]] = []
+    wt_status_q = (
+        # Pre-exit check (in_water is clean gameplay -> 0 circle taps)
+        [{"connected": True, "s1State": "in_water", "s1ActiveStates": ["is_in_water"], "waterFrac": 0.80}]
+        # _wait_for_ai_slot_load_complete: 15s loading + 2s on_foot settle
+        + [{"connected": True, "s1State": "loading", "s1ActiveStates": ["is_loading"], "waterFrac": 0.0}] * 15
+        + [{"connected": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.0}] * 2
+        # _verify_dry_land_after_slot_load:
+        + [
+            # 1) Cal Hampton loading splash tip OCR -> rejected!
+            {"connected": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.0, "minimapVisible": True, "v3LiveOCRSample": ["提示：使用 L2 煞車"]},
+            # 2) Minimap hidden during splash art -> rejected!
+            {"connected": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.0, "minimapVisible": False, "v3LiveOCRSample": []},
+            # 3) Status looks on_foot, but frame is solid ocean water -> rejected!
+            {"connected": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.05, "minimapVisible": True, "v3LiveOCRSample": []},
+            # 4) Status looks on_foot, but frame is solid black fade -> rejected!
+            {"connected": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.05, "minimapVisible": True, "v3LiveOCRSample": []},
+            # 5 & 6) Genuine Slot 2 sunny Brickell dry land x2 -> verified!
+            {"connected": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.02, "minimapVisible": True, "v3LiveOCRSample": []},
+            {"connected": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.02, "minimapVisible": True, "v3LiveOCRSample": []},
+        ]
+    )
+    wt_frame_q = [jpeg_ocean, jpeg_black, jpeg_dry_street, jpeg_dry_street]
+    wt_si = {"i": 0}
+    wt_fi = {"i": 0}
+    def _mock_wt_http(url: str, method: str = "GET", body: Any = None, timeout: float = 2.0) -> Tuple[int, Dict[str, Any]]:
+        ep = url.split("/api/")[-1]
+        wt_events.append((ep, body))
+        if ep == "v3/status":
+            j = min(wt_si["i"], len(wt_status_q) - 1)
+            wt_si["i"] += 1
+            return 200, wt_status_q[j]
+        return 200, {"ok": True}
+    def _mock_wt_frame(_base_url: str) -> bytes:
+        j = min(wt_fi["i"], len(wt_frame_q) - 1)
+        wt_fi["i"] += 1
+        return wt_frame_q[j]
+    def _mock_wt_sleep(sec: float) -> None:
+        wt_clock["now"] += float(sec)
+
+    rep_wt1 = _maybe_handle_water_trap_reload(
+        "http://127.0.0.1:8766", eng_wt, wt_v3_water, 200,
+        epoch_id=313, now_monotonic=wt_clock["now"], remaining_epoch_sec=550.0,
+        reload_count=0, last_reload_monotonic=-999.0,
+        tap_sleep_sec=0.0, pause_settle_sec=0.4,
+        http_fn=_mock_wt_http, sleep_fn=_mock_wt_sleep, clock_fn=lambda: wt_clock["now"],
+        frame_bytes_fn=_mock_wt_frame,
+        stop_clip_fn=lambda: wt_events.append(("clip_stop", None)),
+        start_clip_fn=lambda tag: wt_events.append(("clip_start", tag)),
+        ensure_fsm_fn=lambda: (wt_events.append(("ensure_fsm", None)) or {"ok": True}),
+    )
+    assert rep_wt1["triggered"] is True and rep_wt1["ok"] is True and rep_wt1["slot"] == 2
+    assert rep_wt1["reloadCount"] == 1 and rep_wt1["resumedAi"] is True
+    assert rep_wt1["dryLandReport"]["dryLandVerified"] is True and rep_wt1["dryLandReport"]["streak"] == 2
+    assert eng_wt._water_cont_sec == 0.0 and eng_wt.water_reloads == 1
+    wt_milestones = [m for m in eng_wt.milestones if m.get("kind") == "water_reload_slot2"]
+    assert len(wt_milestones) == 1 and wt_milestones[0]["deltaB"] == 0.0 and "dryLand=True" in wt_milestones[0]["detail"]
+    # Verify exact strict call ordering: clip_stop -> stop_ai -> control/release -> load_ai_slot(2) -> ensure_fsm -> start_ai -> clip_start!
+    idx_cstop = next(i for i, e in enumerate(wt_events) if e == ("clip_stop", None))
+    idx_stop_ai = next(i for i, e in enumerate(wt_events) if e == ("action", {"action": "stop_ai"}))
+    idx_rel = next(i for i, e in enumerate(wt_events) if e[0] == "control/release")
+    idx_load2 = next(i for i, e in enumerate(wt_events) if e == ("v3/fixture/load_ai_slot", {"slot": 2}))
+    idx_ens = next(i for i, e in enumerate(wt_events) if e == ("ensure_fsm", None))
+    idx_start_ai = next(i for i, e in enumerate(wt_events) if e == ("action", {"action": "start_ai"}))
+    idx_cstart = next(i for i, e in enumerate(wt_events) if e == ("clip_start", "water_reload_slot2"))
+    assert idx_cstop < idx_stop_ai < idx_rel < idx_load2 < idx_ens < idx_start_ai < idx_cstart, f"Bad watchdog sequence: {wt_events}"
+    # Verify chart renderer + strict JSON serialize cleanly with water_reload_slot2 marker!
+    wt_live_p = eng_wt.to_live_payload()
+    wt_hist_p = eng_wt.to_history_entry()
+    assert wt_live_p["current"]["waterReloads"] == 1 and wt_hist_p["waterReloads"] == 1
+    json.dumps(wt_live_p, allow_nan=False)
+    json.dumps(wt_hist_p, allow_nan=False)
+
+    # 34D: Cooldown (<60s blocked), 2nd reload allowed (>=60s), 3rd reload blocked (max 2/epoch), and epoch-ending-soon blocked!
+    for s_i in range(45):
+        eng_wt.step(wt_v3_water, {**wt_fsm_swim, "stepCount": 9000 + s_i * 60}, dt_sec=1.0)
+    assert eng_wt._water_cont_sec == 45.0
+    rep_cd = _maybe_handle_water_trap_reload(
+        "http://127.0.0.1:8766", eng_wt, wt_v3_water, 200,
+        epoch_id=313, now_monotonic=rep_wt1["lastReloadMonotonic"] + 45.0, remaining_epoch_sec=400.0,
+        reload_count=1, last_reload_monotonic=rep_wt1["lastReloadMonotonic"],
+        http_fn=_mock_unused_http, sleep_fn=lambda _s: None, clock_fn=lambda: rep_wt1["lastReloadMonotonic"] + 45.0, frame_bytes_fn=None,
+    )
+    assert rep_cd["triggered"] is False and rep_cd["reason"] == "cooldown_active" and not wt_http_unused
+
+    rep_end = _maybe_handle_water_trap_reload(
+        "http://127.0.0.1:8766", eng_wt, wt_v3_water, 200,
+        epoch_id=313, now_monotonic=rep_wt1["lastReloadMonotonic"] + 65.0, remaining_epoch_sec=20.0,
+        reload_count=1, last_reload_monotonic=rep_wt1["lastReloadMonotonic"],
+        http_fn=_mock_unused_http, sleep_fn=lambda _s: None, clock_fn=lambda: rep_wt1["lastReloadMonotonic"] + 65.0, frame_bytes_fn=None,
+    )
+    assert rep_end["triggered"] is False and rep_end["reason"] == "epoch_ending_soon" and not wt_http_unused
+
+    # Advance past 60s cooldown -> Reload #2 fires cleanly!
+    wt_clock2 = {"now": rep_wt1["lastReloadMonotonic"] + 65.0}
+    wt_q2 = (
+        [{"connected": True, "s1State": "in_water", "s1ActiveStates": ["is_in_water"], "waterFrac": 0.85}]
+        + [{"connected": True, "s1State": "loading", "s1ActiveStates": ["is_loading"], "waterFrac": 0.0}] * 15
+        + [{"connected": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "waterFrac": 0.02, "minimapVisible": True}] * 6
+    )
+    wt_i2 = {"i": 0}
+    def _mock_wt_http2(url: str, method: str = "GET", body: Any = None, timeout: float = 2.0) -> Tuple[int, Dict[str, Any]]:
+        if url.endswith("/api/v3/status"):
+            j = min(wt_i2["i"], len(wt_q2) - 1)
+            wt_i2["i"] += 1
+            return 200, wt_q2[j]
+        return 200, {"ok": True}
+    def _mock_wt_sleep2(sec: float) -> None:
+        wt_clock2["now"] += float(sec)
+    rep_wt2 = _maybe_handle_water_trap_reload(
+        "http://127.0.0.1:8766", eng_wt, wt_v3_water, 200,
+        epoch_id=313, now_monotonic=wt_clock2["now"], remaining_epoch_sec=350.0,
+        reload_count=1, last_reload_monotonic=rep_wt1["lastReloadMonotonic"],
+        tap_sleep_sec=0.0, pause_settle_sec=0.0,
+        http_fn=_mock_wt_http2, sleep_fn=_mock_wt_sleep2, clock_fn=lambda: wt_clock2["now"],
+        frame_bytes_fn=lambda _u: jpeg_dry_street,
+    )
+    assert rep_wt2["triggered"] is True and rep_wt2["ok"] is True and rep_wt2["reloadCount"] == 2 and eng_wt.water_reloads == 2
+
+    # 3rd water trap after >=60s cooldown MUST be blocked by max-2-per-epoch cap!
+    for s_i in range(45):
+        eng_wt.step(wt_v3_water, {**wt_fsm_swim, "stepCount": 14000 + s_i * 60}, dt_sec=1.0)
+    rep_cap = _maybe_handle_water_trap_reload(
+        "http://127.0.0.1:8766", eng_wt, wt_v3_water, 200,
+        epoch_id=313, now_monotonic=rep_wt2["lastReloadMonotonic"] + 90.0, remaining_epoch_sec=200.0,
+        reload_count=2, last_reload_monotonic=rep_wt2["lastReloadMonotonic"],
+        http_fn=_mock_unused_http, sleep_fn=lambda _s: None, clock_fn=lambda: rep_wt2["lastReloadMonotonic"] + 90.0, frame_bytes_fn=None,
+    )
+    assert rep_cap["triggered"] is False and rep_cap["reason"] == "max_reloads_reached" and not wt_http_unused
+
+    # 34E: Failed reload (stays in water) honestly logs dryLand=False while still consuming 1 reload & setting cooldown (no loop),
+    #      AND stop_flag["stop"]=True mid-reload MUST NOT resume start_ai!
+    eng_wt_fail = EpochScoreEngine(epoch_id=314, duration_sec=720)
+    for s_i in range(45):
+        eng_wt_fail.step(wt_v3_water, {**wt_fsm_swim, "stepCount": 100 + s_i * 60}, dt_sec=1.0)
+    wt_fail_clk = {"now": 200.0}
+    wt_fail_calls: List[Tuple[str, Any]] = []
+    wt_fail_stop = {"stop": False}
+    def _mock_fail_http(url: str, method: str = "GET", body: Any = None, timeout: float = 2.0) -> Tuple[int, Dict[str, Any]]:
+        ep = url.split("/api/")[-1]
+        wt_fail_calls.append((ep, body))
+        if ep == "v3/fixture/load_ai_slot":
+            # Simulate SIGINT arriving mid-reload!
+            wt_fail_stop["stop"] = True
+            return 200, {"ok": True}
+        if ep == "v3/status":
+            return 200, {"connected": True, "s1State": "in_water", "s1ActiveStates": ["is_in_water"], "waterFrac": 0.85}
+        return 200, {"ok": True}
+    def _mock_fail_sleep(sec: float) -> None:
+        wt_fail_clk["now"] += float(sec)
+    rep_fail = _maybe_handle_water_trap_reload(
+        "http://127.0.0.1:8766", eng_wt_fail, wt_v3_water, 200,
+        epoch_id=314, now_monotonic=wt_fail_clk["now"], remaining_epoch_sec=500.0,
+        reload_count=0, last_reload_monotonic=-999.0,
+        load_min_wait_sec=2.0, load_max_wait_sec=4.0, dry_verify_max_wait_sec=3.0,
+        tap_sleep_sec=0.0, pause_settle_sec=0.0, retry_suspicious_sec=1.0,
+        http_fn=_mock_fail_http, sleep_fn=_mock_fail_sleep, clock_fn=lambda: wt_fail_clk["now"],
+        frame_bytes_fn=None, stop_flag=wt_fail_stop,
+    )
+    assert rep_fail["triggered"] is True and rep_fail["ok"] is False and rep_fail["reloadCount"] == 1
+    assert rep_fail["dryLandReport"]["dryLandVerified"] is False and rep_fail["dryLandReport"]["reason"] == "still_in_water"
+    assert rep_fail["resumedAi"] is False and ("action", {"action": "start_ai"}) not in wt_fail_calls, "SIGINT mid-reload must NOT resume start_ai!"
+    assert eng_wt_fail.water_reloads == 1 and "dryLand=False" in eng_wt_fail.milestones[-1]["detail"]
+
+    with tempfile.TemporaryDirectory() as td_wt:
+        wt_png = Path(td_wt) / "selftest_water_reload.png"
+        render_epoch_chart_png(eng_wt.to_live_payload(), [eng_wt.to_history_entry()], wt_png)
+        assert wt_png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -5708,7 +6358,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (33/33 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (34/34 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
