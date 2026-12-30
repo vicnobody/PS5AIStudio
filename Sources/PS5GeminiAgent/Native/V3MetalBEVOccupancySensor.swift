@@ -2879,13 +2879,21 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             } else if (rOld != 0.0f) {
                 worldRoad[wIdx2d] = 0.0f;
             }
+            // BEV V3.8c: Inside-FOV sub-threshold ghost tail (`0 < s < 0.90`, already below `0.45` occupancy!)
+            // decays in `<= 2.5s` (`tau ≈ 0.86s`, `d^7`) while real obstacles (`s >= 0.90`) and `!inFov` 360° memory (`600s`) keep full retention!
+            float d1 = u.decStatic;
+            float d2 = d1 * d1;
+            float d4 = d2 * d2;
+            half decWeakH = inFov ? half(d4 * d2 * d1) : decSH;
             half4 s03 = worldStatic[wIdx2d * 2u];
             if (any(abs(s03) > half4(half(1e-3f)))) {
-                worldStatic[wIdx2d * 2u] = s03 * decSH;
+                half4 dec03 = select(half4(decSH), half4(decWeakH), (s03 > half4(half(0.0f))) && (s03 < half4(half(0.90f))));
+                worldStatic[wIdx2d * 2u] = s03 * dec03;
             }
             half4 s47 = worldStatic[wIdx2d * 2u + 1u];
             if (any(abs(s47) > half4(half(1e-3f)))) {
-                worldStatic[wIdx2d * 2u + 1u] = s47 * decSH;
+                half4 dec47 = select(half4(decSH), half4(decWeakH), (s47 > half4(half(0.0f))) && (s47 < half4(half(0.90f))));
+                worldStatic[wIdx2d * 2u + 1u] = s47 * dec47;
             }
             half4 pOld = worldParallax[wIdx2d];
             half4 pAbove = max(half4(half(0.0f)), pOld - loMin4);
@@ -3672,6 +3680,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         float rInst = float(instRoad[idx2d]) * 0.0001f;
 
         // 1) Exact 3D Back-Projection Gather (`h = (b + 0.5) * 0.35m`, pitch-aware down to -70° top-down!)
+        bool stHitThisFrame = false;
         float hM = (float(b) + 0.5f) * DZ_M;
         float uProj = 0.0f;
         float vProj = 0.0f;
@@ -3782,6 +3791,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                             }
                         }
                         if (stHit) {
+                            stHitThisFrame = true;
                             float pBoost = (u.parallaxActive != 0u && sL > 0.15f && !isUltraFar) ? u.parallaxBoost : 0.0f;
                             float baseGain = isUltraFar ? LO_VOX_STATIC_HIT_ULTRAFAR
                                 : (isOuterLat ? LO_VOX_STATIC_HIT_OUTER
@@ -3809,6 +3819,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                 }
                                 if (vehCluster >= 10u) {
                                     if (u.isOnFoot != 0u) {
+                                        stHitThisFrame = true;
                                         sL += isUltraFar ? LO_VOX_STATIC_HIT_ULTRAFAR : LO_VOX_STATIC_HIT_FAR;
                                     } else {
                                         dL += isUltraFar ? 1.35f : LO_VOX_DYN_HIT;
@@ -3856,8 +3867,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 dL -= 1.60f * rInst;
             }
         }
-        if (b < WALL_COLL_END && rInst >= 0.65f && sGround < 0.15f && !parPrevVerified) {
-            sL -= 1.40f * rInst;
+        if (b < WALL_COLL_END) {
+            if (rInst >= 0.75f && dInst < 0.10f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
+                sL -= 2.40f * rInst;
+            } else if (rInst >= 0.65f && sGround < 0.15f && !parPrevVerified) {
+                sL -= 1.40f * rInst;
+            }
         }
 
         sL = clamp(sL, loMinCell, LO_MAX);
@@ -3894,6 +3909,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         const device uint* parVoxDynCnt [[buffer(15)]],
         const device uint* parVoxConfU [[buffer(16)]],
         const device uchar* curWorldWalked [[buffer(17)]],
+        const device uint* instDyn [[buffer(18)]],
         uint3 gid [[thread_position_in_grid]]
     ) {
         // BEV V3.7.2: Coalesced `(Z_BINS=8, gatherW, gatherH)` dispatch (`b = gid.x` -> unit-stride 16-byte `half[8]` column access,
@@ -3977,6 +3993,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         uint egoStrideZ = GRID_H * GRID_W;
 
         float sGround = float(instStatic[eIdx2d]) * 0.0001f;
+        float dInst = float(instDyn[eIdx2d]) * 0.0001f;
         float rInst = float(instRoad[eIdx2d]) * 0.0001f;
         float prevRoadVal = curWorldRoad[wIdx2d];
         float curRoadVal = walkedCol ? 1.0f : clamp(max(prevRoadVal, max(rInst * 0.90f, mmRoad * 0.35f)), 0.0f, 1.0f);
@@ -3989,6 +4006,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         bool parPrevVerified = isParBin && (pL >= 0.90f);
 
         // 1) Exact 3D Back-Projection Gather (only for world voxels inside live camera image!)
+        bool stHitThisFrame = false;
         float hM = (float(b) + 0.5f) * DZ_M;
         float uProj = 0.0f;
         float vProj = 0.0f;
@@ -4050,6 +4068,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                 }
                             }
                             if (lcCnt >= 4u) {
+                                stHitThisFrame = true;
                                 float pBoost = (u.parallaxActive != 0u && sL > 0.15f) ? u.parallaxBoost : 0.0f;
                                 sL += LO_LOW_CURB_HIT + pBoost;
                             }
@@ -4115,6 +4134,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                 }
                             }
                             if (stHit) {
+                                stHitThisFrame = true;
                                 float pBoost = (u.parallaxActive != 0u && sL > 0.15f) ? u.parallaxBoost : 0.0f;
                                 float baseGain = isOuterLat ? LO_VOX_STATIC_HIT_OUTER
                                     : (isFar ? LO_VOX_STATIC_HIT_FAR : LO_VOX_STATIC_HIT);
@@ -4155,7 +4175,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             }
         }
         if (b < WALL_COLL_END) {
-            if (rInst >= 0.65f && sGround < 0.15f && !parPrevVerified) {
+            if (rInst >= 0.75f && dInst < 0.10f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
+                // BEV V3.8c: Aggressive clear-road carving on high-confidence open asphalt (`<= 0.15s` clear from LO_MAX!)
+                // Preserves thin poles (`stHitThisFrame || sGround >= 0.15 || parPrevVerified`), parked cars (`dInst >= 0.10`),
+                // `walkedFlat=48`, and behind-ego 360° memory (`fwdM < 0.25` already early-returned).
+                sL -= 2.40f * rInst;
+            } else if (rInst >= 0.65f && sGround < 0.15f && !parPrevVerified) {
                 sL -= 1.40f * rInst;
             } else if (onFootNearApron && rInst >= 0.35f && !parPrevVerified) {
                 sL -= 2.20f * rInst;
@@ -5884,7 +5909,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         camPitchEstDeg: Double = 0.0,
         topdownProb: Double = 0.0,
         isOnFoot: Bool = false,
-        flashOccOverlay: FlashOccOverlayFrame? = nil
+        flashOccOverlay: FlashOccOverlayFrame? = nil,
+        minimapDiff: Double? = nil
     ) -> V3BEV25cmSnapshot {
         guard isMetalActive,
               let depthArr, let semArr,
@@ -5964,7 +5990,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     }
                     revHoldSec = 0.0
                 } else {
-                    isStationary = (speedNorm < 0.03) || (flowMag < 0.0045)
+                    // BEV V3.8c: Gate driving `isStationary` with minimap motion diff (`minimapDiff`) when available
+                    // to eliminate phantom `4.8–19.4 m/s` parked speeds (ambient palm sway / shadows) and stop GPU ego-warp map smear!
+                    let mmStationary: Bool = {
+                        guard let mm = minimapDiff, mm.isFinite, mm >= 0.0 else { return false }
+                        return (mm < 0.45 && flowMag < 0.010 && r2Norm < 0.15)
+                            || (mm < 0.25 && flowMag < 0.008)
+                    }()
+                    isStationary = (speedNorm < 0.03) || (flowMag < 0.0045) || mmStationary
                     vLatMps = 0.0
                     if isStationary {
                         vMps = 0.0
@@ -5977,7 +6010,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     }
                 }
                 let egoSpeedMagMps = hypot(vMps, vLatMps)
-                let effSpeedNorm = effOnFoot ? (egoSpeedMagMps / 48.0) : speedNorm
+                let effSpeedNorm = (effOnFoot || isStationary) ? (egoSpeedMagMps / 48.0) : speedNorm
 
                 // BEV V3.4 Low-Speed / Stuck / Idle ±5° Active Micro-Parallax 3D Voxel Fusion Gate:
                 //   STRICTLY OFF during high-speed driving (`effSpeedNorm >= 0.12` or active cruising throttle+flow) -> ZERO highway blur!
@@ -6626,6 +6659,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 enc.setBuffer(parVoxDynCntBuf, offset: 0, index: 15)
                 enc.setBuffer(parVoxConfUBuf, offset: 0, index: 16)
                 enc.setBuffer(cWWalked, offset: 0, index: 17)
+                enc.setBuffer(instDynU, offset: 0, index: 18)
                 enc.dispatchThreads(MTLSize(width: Self.zBins, height: gatherW, depth: gatherH),
                                     threadsPerThreadgroup: MTLSize(width: 8, height: 4, depth: 4))
                 enc.memoryBarrier(scope: .buffers)

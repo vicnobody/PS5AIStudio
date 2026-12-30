@@ -3726,6 +3726,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var lastMinimapNavTs: TimeInterval = 0
     private var lastMinimapNavCameraUp: Bool = false
     private var lastMinimapNavAllowUnringed: Bool = false
+    /// BEV V3.8c: Last committed ±180° rear-GPS U-turn sign (`-1.0`, `+1.0`, or `0.0` when unset) for ±15° Schmitt hysteresis.
+    private var lastMinimapUturnSign: Double = 0.0
 
     // Preallocated reusable CoreML Float16 input buffers (eliminates ~1.5 MB/frame heap allocation!)
     private var cachedImgArray: MLMultiArray? = nil
@@ -4775,6 +4777,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             lastMinimapNavTs = 0
             lastMinimapNavCameraUp = false
             lastMinimapNavAllowUnringed = false
+            lastMinimapUturnSign = 0.0
             metalLaneSensor.resetCache()
             metalBEVSensor.reset()
             flashOccSidecar.reset()
@@ -5504,10 +5507,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         if let cached = cachedMinimap {
             minimapNav = cached
         } else {
+            let prevUturnSign: Double = lock.withLock { lastMinimapUturnSign }
             let fresh = Self.scanMinimapNavigation(
                 pixelBuffer,
                 allowPostArrivalUnringedPayNSpray: allowPostArrivalUnringed,
-                minimapGeoCameraUp: preGeoCameraUp
+                minimapGeoCameraUp: preGeoCameraUp,
+                prevUturnSign: prevUturnSign
             )
             minimapNav = fresh
             lock.withLock {
@@ -5515,12 +5520,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 lastMinimapNavTs = nowTs
                 lastMinimapNavCameraUp = preGeoCameraUp
                 lastMinimapNavAllowUnringed = allowPostArrivalUnringed
+                lastMinimapUturnSign = fresh.gpsUturnNeeded ? (fresh.correctedNavSteer < 0.0 ? -1.0 : 1.0) : 0.0
             }
         }
         if minimapNav.route.destInMinimap && !minimapNav.destFromPostArrivalUnringed {
             lock.withLock { lastRingedDestAtTs = nowTs }
         }
-        let minimapNavSteer = minimapNav.gpsRouteDetected ? minimapNav.correctedNavSteer : 0.0
+        let minimapNavSteer = Self.resolveMinimapNavSteer(minimapNav)
         let minimapGpsConf = minimapNav.gpsConf
 
         let s1 = parseS1Perception(
@@ -5786,7 +5792,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 camPitchEstDeg: Double(v3Snap.camPitchEst),
                 topdownProb: visionCamPose3[2],
                 isOnFoot: (s1.state == .onFoot || s1.state == .inCombat),
-                flashOccOverlay: latestFlashOverlay
+                flashOccOverlay: latestFlashOverlay,
+                minimapDiff: minimapVisNow ? minimapDiffNow : nil
             )
             // BEV V3.8a: Non-blocking ~10 Hz Pure-ANE submission fed with BEV V3.7.2's exact visual-gyro yaw & speed (0% GPU!)
             let bevPoseNow = metalBEVSensor.currentEgoWorldPose
@@ -6030,15 +6037,20 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
             return latestOutput.s1.state != .inVehicle
         }()
+        let prevShadowUturnSign: Double = lock.withLock { lastMinimapUturnSign }
         let shadowMinimapNav = Self.scanMinimapNavigation(
             pixelBuffer,
             allowPostArrivalUnringedPayNSpray: allowShadowUnringed,
-            minimapGeoCameraUp: preShadowGeoCameraUp
+            minimapGeoCameraUp: preShadowGeoCameraUp,
+            prevUturnSign: prevShadowUturnSign
         )
-        if shadowMinimapNav.route.destInMinimap && !shadowMinimapNav.destFromPostArrivalUnringed {
-            lock.withLock { lastRingedDestAtTs = nowTs }
+        lock.withLock {
+            if shadowMinimapNav.route.destInMinimap && !shadowMinimapNav.destFromPostArrivalUnringed {
+                lastRingedDestAtTs = nowTs
+            }
+            lastMinimapUturnSign = shadowMinimapNav.gpsUturnNeeded ? (shadowMinimapNav.correctedNavSteer < 0.0 ? -1.0 : 1.0) : 0.0
         }
-        let shadowMinimapSteer = shadowMinimapNav.gpsRouteDetected ? shadowMinimapNav.correctedNavSteer : 0.0
+        let shadowMinimapSteer = Self.resolveMinimapNavSteer(shadowMinimapNav)
         let shadowMinimapConf = shadowMinimapNav.gpsConf
         let s1 = parseS1Perception(
             visOut: visOut,
@@ -6215,7 +6227,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 camPitchEstDeg: shPitchEstDeg,
                 topdownProb: shadowCamPose3[2],
                 isOnFoot: (s1.state == .onFoot || s1.state == .inCombat),
-                flashOccOverlay: latestShadowFlashOverlay
+                flashOccOverlay: latestShadowFlashOverlay,
+                minimapDiff: shadowMinimapVis ? minimapDiffShadow : nil
             )
             // BEV V3.8a: Non-blocking ~10 Hz Pure-ANE sidecar tick during shadow perception as well!
             let shadowBevPose = metalBEVSensor.currentEgoWorldPose
@@ -6523,29 +6536,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             semArr: semArr,
             excludeEgoProtagonist: excludeEgoProtagonist
         )
-        let maskEgoCarForTraffic = !excludeEgoProtagonist || (minimapGpsConf >= 0.45)
-        let (trafficSnap, sectorRoadFrac): (V3TrafficSnapshot, [Double]) = lock.withLock {
-            let snap = trafficTracker.update(
-                depthArr: depthArr,
-                semArr: semArr,
-                poleProx9: poleProx9,
-                corridorDepth9: corridorDepth9,
-                corridorRoad9: corridorRoad9,
-                nowTs: nowTs,
-                maskEgoVehicle: maskEgoCarForTraffic,
-                pixelBuffer: pixelBuffer
-            )
-            return (snap, trafficTracker.lastSectorRoadFrac)
+        let (prevR2ForS1, prevL2ForS1): (Double, Double) = execActLock.withLock {
+            (Double(lastExecAct16[4]), Double(lastExecAct16[5]))
         }
-        let laneSnap: V3LaneSnapshot = metalLaneSensor.analyze(
-            pixelBuffer: pixelBuffer,
-            corridorRoad9: corridorRoad9,
-            roadCenterX: semStats.roadCx,
-            roadFrac: semStats.roadFrac,
-            maskEgoCar: !excludeEgoProtagonist,
-            sectorRoadFrac: sectorRoadFrac
-        )
-
         let (emaProbs, judgedState): ([Double], V3S1State) = lock.withLock {
             if !hasStateEma {
                 stateProbsEma = rawProbs
@@ -6583,8 +6576,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     candidateS1State = candidate
                     candidateS1Streak = 1
                 }
-                // Fast 2-frame switch for safety-critical states (loading/cutscene/menu/busted), 3-frame for driving/on-foot
-                let reqFrames = (candidate == .loading || candidate == .cutscene || candidate == .busted || candidate == .menu || candidate == .map) ? 2 : 3
+                // Fast 2-frame switch for safety-critical states; 12-frame debounce for `on_foot -> in_vehicle` when no pedal pressed!
+                let reqFrames = Self.requiredS1HysteresisFrames(
+                    from: currentS1State,
+                    to: candidate,
+                    r2Norm: prevR2ForS1,
+                    l2Norm: prevL2ForS1
+                )
                 if candidateS1Streak >= reqFrames || currentS1State == .unknown {
                     currentS1State = candidate
                     candidateS1State = nil
@@ -6593,6 +6591,42 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
             return (stateProbsEma, currentS1State)
         }
+
+        let maskEgoCarForTraffic = !excludeEgoProtagonist || (minimapGpsConf >= 0.45)
+        let egoVisMask = Self.resolveEgoVehicleVisibilityMask(
+            hasPixelBuffer: pixelBuffer != nil,
+            ruleMinimapVisible: ruleHints.minimapVisible,
+            cvIsPausedMenu: ruleHints.cvIsPausedMenu,
+            isMapSearchRunning: ruleHints.isMapSearchRunning,
+            judgedState: judgedState,
+            rawProbs: rawProbs,
+            arrowDetected: minimapNav.arrowDetected,
+            minimapGpsConf: minimapGpsConf,
+            roadFrac: semStats.roadFrac
+        )
+        let (trafficSnap, sectorRoadFrac): (V3TrafficSnapshot, [Double]) = lock.withLock {
+            let snap = trafficTracker.update(
+                depthArr: depthArr,
+                semArr: semArr,
+                poleProx9: poleProx9,
+                corridorDepth9: corridorDepth9,
+                corridorRoad9: corridorRoad9,
+                nowTs: nowTs,
+                maskEgoVehicle: maskEgoCarForTraffic,
+                pixelBuffer: pixelBuffer,
+                minimapVisible: egoVisMask.minimapVisible,
+                cvIsPausedMenu: egoVisMask.menuMasked
+            )
+            return (snap, trafficTracker.lastSectorRoadFrac)
+        }
+        let laneSnap: V3LaneSnapshot = metalLaneSensor.analyze(
+            pixelBuffer: pixelBuffer,
+            corridorRoad9: corridorRoad9,
+            roadCenterX: semStats.roadCx,
+            roadFrac: semStats.roadFrac,
+            maskEgoCar: !excludeEgoProtagonist,
+            sectorRoadFrac: sectorRoadFrac
+        )
 
         var activeStates: [String] = []
         for i in 0..<13 where emaProbs[i] >= 0.48 {
@@ -7007,6 +7041,88 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         if probs[4] >= 0.45 { return .onFoot }
         if probs[11] >= 0.55 { return .indoors }
         return .onFoot
+    }
+
+    /// BEV V3.8c: State-switch debounce hysteresis (`frames` @ 60Hz):
+    /// - Fast 2-frame switch for safety-critical overlays (`loading`/`cutscene`/`busted`/`menu`/`map`)
+    /// - 12-frame (`~200ms`) debounce for `on_foot -> in_vehicle` unless `r2/l2 >= 0.15` is actively pressed
+    ///   (eliminates 50ms walk-past-parked-car flickers while keeping instant 3-frame entry under throttle/brake)
+    /// - Standard 3-frame switch for all other transitions.
+    public static func requiredS1HysteresisFrames(
+        from current: V3S1State,
+        to candidate: V3S1State,
+        r2Norm: Double = 0.0,
+        l2Norm: Double = 0.0
+    ) -> Int {
+        if candidate == .loading || candidate == .cutscene || candidate == .busted || candidate == .menu || candidate == .map {
+            return 2
+        }
+        let r2 = r2Norm.isFinite ? r2Norm : 0.0
+        let l2 = l2Norm.isFinite ? l2Norm : 0.0
+        let pedalActive = (r2 >= 0.15 || l2 >= 0.15)
+        if current == .onFoot && candidate == .inVehicle && !pedalActive {
+            return 12
+        }
+        return 3
+    }
+
+    /// BEV V3.8c: ±15° Schmitt hysteresis around the ±180° rear-facing GPS seam (`|turnDeg| > 165°`)
+    /// so rear Pay 'n' Spray bearings jittering `-179° <-> +179°` never oscillate `-0.95 <-> +0.95`!
+    public static func resolveUturnSign(correctedTurnDeg: Double, prevSign: Double) -> Double {
+        let deg = correctedTurnDeg.isFinite ? correctedTurnDeg : 180.0
+        if prevSign.isFinite && abs(prevSign) >= 0.5 && abs(deg) > 165.0 {
+            return prevSign < 0.0 ? -1.0 : 1.0
+        }
+        return (deg < -1.0) ? -1.0 : 1.0
+    }
+
+    /// BEV V3.8c: Strict Pause/Map/Overlay mask for Stage-5.6.1 `egoOwnRedSuvRisk` (`#2486`).
+    /// Prevents stale `ruleHints.minimapVisible == true` on GTA VI's translucent crimson Pause Menu (`E304 c01`: 188 frames,
+    /// `arrowDetected=false, gpsConf=0, roadFrac=0.079`) from leaking `egoOwnRedSuvRisk = true`!
+    public static func resolveEgoVehicleVisibilityMask(
+        hasPixelBuffer: Bool,
+        ruleMinimapVisible: Bool,
+        cvIsPausedMenu: Bool,
+        isMapSearchRunning: Bool,
+        judgedState: V3S1State,
+        rawProbs: [Double],
+        arrowDetected: Bool,
+        minimapGpsConf: Double,
+        roadFrac: Double
+    ) -> (minimapVisible: Bool, menuMasked: Bool) {
+        let pMenu = rawProbs.count > 0 && rawProbs[0].isFinite ? rawProbs[0] : 0.0
+        let pMap = rawProbs.count > 1 && rawProbs[1].isFinite ? rawProbs[1] : 0.0
+        let gpsC = minimapGpsConf.isFinite ? minimapGpsConf : 0.0
+        let rdF = roadFrac.isFinite ? roadFrac : 0.0
+        let menuMasked = cvIsPausedMenu
+            || isMapSearchRunning
+            || judgedState == .menu
+            || judgedState == .map
+            || judgedState == .loading
+            || judgedState == .cutscene
+            || pMenu >= 0.52
+            || pMap >= 0.52
+        let minimapVisible: Bool
+        if hasPixelBuffer {
+            let livePixelMinimap = arrowDetected || gpsC >= 0.25
+            let clearRoadGameplay = ruleMinimapVisible && rdF >= 0.12 && pMenu < 0.40 && pMap < 0.40
+            minimapVisible = livePixelMinimap || clearRoadGameplay
+        } else {
+            minimapVisible = ruleMinimapVisible
+        }
+        return (minimapVisible, menuMasked)
+    }
+
+    /// BEV V3.8c: Export `route.destBearing` fallback into `s1.minimapNavSteer` when `destInMinimap && !gpsRouteDetected`
+    /// so final ~30m Pay 'n' Spray bay approaches never drop steering to `0.0` when the Mint-Cyan GPS tail shortens!
+    public static func resolveMinimapNavSteer(_ minimapNav: V3MinimapNavSnapshot) -> Double {
+        if minimapNav.gpsRouteDetected {
+            return minimapNav.correctedNavSteer
+        }
+        if minimapNav.route.destInMinimap && minimapNav.route.destBearing.isFinite {
+            return max(-1.0, min(1.0, minimapNav.route.destBearing))
+        }
+        return 0.0
     }
 
     /// Identifies a third-person on-foot protagonist detection centered in the lower-middle frame.
@@ -7987,7 +8103,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     public static func scanMinimapNavigation(
         _ pixelBuffer: CVPixelBuffer?,
         allowPostArrivalUnringedPayNSpray: Bool = false,
-        minimapGeoCameraUp: Bool = false
+        minimapGeoCameraUp: Bool = false,
+        prevUturnSign: Double = 0.0
     ) -> V3MinimapNavSnapshot {
         guard let pb = pixelBuffer else { return .empty }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
@@ -8923,7 +9040,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 if gpsUturnNeeded {
                     gpsHeadingDeg = rawGpsHeadingDeg
                     correctedTurnDeg = rawTurnDeg
-                    let uturnSign: Double = (correctedTurnDeg < -1.0) ? -1.0 : 1.0
+                    let uturnSign = Self.resolveUturnSign(correctedTurnDeg: correctedTurnDeg, prevSign: prevUturnSign)
                     correctedNavSteer = uturnSign * 0.95
                     minimapNearSteer = correctedNavSteer
                     minimapFarSteer = correctedNavSteer

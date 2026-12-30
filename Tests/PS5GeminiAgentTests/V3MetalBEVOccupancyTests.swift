@@ -2808,4 +2808,350 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         relay.detachBEV3DSink(sink)
         XCTAssertFalse(relay.hasLivePreviewSubscriber)
     }
+
+    // MARK: - BEV V3.8c Sensor Accuracy Regression Tests (`#2480`)
+
+    /// BEV V3.8c #1 (P0): Minimap-diff parked stationary gate stops phantom `4.8–19.4 m/s` parked speeds
+    /// (ambient palm sway / shadows) AND prevents GPU ego-motion warp from smearing the 64m persistent voxel map!
+    func testV38cMinimapDiffParkedStationaryGateStopsPhantomSpeedAndMapSmear() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+
+        // (A) Dead-stopped parked car with swaying palms (`egoSpeed=0.14` -> fake 6.72 m/s, `flow=0.0065`, `r2=0.0`, `minimapDiff=0.08`)
+        sensor.reset()
+        let poseStart = sensor.currentEgoWorldPose
+        var parkedSnap = V3BEV25cmSnapshot.empty
+        for i in 0..<10 {
+            parkedSnap = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.14, flowMagMean: 0.0065, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 10.0 + Double(i) * 0.033,
+                isOnFoot: false, minimapDiff: 0.08
+            )
+        }
+        let poseAfterParked = sensor.currentEgoWorldPose
+        XCTAssertEqual(parkedSnap.egoSpeedMps, 0.0, accuracy: 1e-6,
+                       "Parked car with minimapDiff=0.08 & flow=0.0065 MUST report 0.0 m/s (got \(parkedSnap.egoSpeedMps))")
+        XCTAssertEqual(hypot(poseAfterParked.x - poseStart.x, poseAfterParked.y - poseStart.y), 0.0, accuracy: 1e-5,
+                       "Parked stationary gate MUST freeze 64m world pose (zero phantom GPU map smear!)")
+
+        // (B) Wheel-stop perched car pressing gas (`r2=0.28`, `minimapDiff=0.08 < 0.25`, `flow=0.006 < 0.008`)
+        let perchedSnap = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.11, flowMagMean: 0.006, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.28, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 10.40,
+            isOnFoot: false, minimapDiff: 0.08
+        )
+        XCTAssertEqual(perchedSnap.egoSpeedMps, 0.0, accuracy: 1e-6,
+                       "Wheel-stop perched car (`mmd=0.08, flow=0.006, r2=0.28`) MUST report 0.0 m/s")
+
+        // (C) Genuinely driving car (`minimapDiff=2.5`, `flow=0.015`, `r2=0.45`) MUST NOT be zeroed!
+        let movingSnap = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.14, flowMagMean: 0.015, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.45, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 10.433,
+            isOnFoot: false, minimapDiff: 2.5
+        )
+        XCTAssertGreaterThan(movingSnap.egoSpeedMps, 5.0,
+                             "Genuinely driving car (`mmd=2.5, flow=0.015`) must preserve real velocity (got \(movingSnap.egoSpeedMps))")
+
+        // (D) Backwards compatibility (`minimapDiff: nil` omits minimap gate)
+        let nilMmSnap = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.14, flowMagMean: 0.0065, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 10.466,
+            isOnFoot: false, minimapDiff: nil
+        )
+        XCTAssertGreaterThan(nilMmSnap.egoSpeedMps, 5.0,
+                             "When minimapDiff is nil (e.g. hidden minimap), driving speed fallback must stay intact")
+
+        // (E) Red-Team #2486 P1 #2: Parked `mmStationary` with phantom `speedNorm=0.18 (>= 0.12)` MUST zero `effSpeedNorm`
+        // so `highSpeedVeto` stays FALSE and parked `±5° R` orbital micro-parallax stays enabled!
+        func makeOrbitalTexturedPB(yawRad: Double) throws -> CVPixelBuffer {
+            var pbOut: CVPixelBuffer?
+            guard CVPixelBufferCreate(kCFAllocatorDefault, 256, 144, kCVPixelFormatType_32BGRA, nil, &pbOut) == kCVReturnSuccess,
+                  let pb = pbOut else { throw XCTSkip("CVPixelBufferCreate failed") }
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let fx = 189.77
+            for y in 0..<144 {
+                let row = base.advanced(by: y * bpr)
+                for x in 0..<256 {
+                    let uShift = Double(x) - 127.5 + yawRad * fx
+                    let v = 128.0 + 55.0 * sin(uShift * 0.28) + 40.0 * cos(Double(y) * 0.31 + uShift * 0.11)
+                    let u8 = UInt8(max(12, min(244, Int(v))))
+                    row[x * 4 + 0] = u8; row[x * 4 + 1] = u8; row[x * 4 + 2] = u8; row[x * 4 + 3] = 255
+                }
+            }
+            return pb
+        }
+        sensor.reset()
+        var orbParkedSnap = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            let pbOrb = try makeOrbitalTexturedPB(yawRad: -0.04 + 0.016 * Double(i))
+            orbParkedSnap = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.18, flowMagMean: 0.0065, flowYawRate: 0.12, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.04, nowTs: 11.00 + Double(i) * 0.04,
+                pixelBuffer: pbOrb, rxNorm: 0.22, isOnFoot: false, minimapDiff: 0.08
+            )
+        }
+        XCTAssertEqual(orbParkedSnap.egoSpeedMps, 0.0, accuracy: 1e-6, "Parked phantom speedNorm=0.18 must zero egoSpeedMps")
+        XCTAssertTrue(orbParkedSnap.orbitalParallaxActive,
+                      "Parked mmStationary with phantom speedNorm=0.18 MUST NOT trigger highSpeedVeto (orbitalParallaxActive must stay true!)")
+        XCTAssertTrue(orbParkedSnap.parallaxFusionActive,
+                      "Parked mmStationary with phantom speedNorm=0.18 MUST keep parallaxFusionActive=true on ±5° R sweep!")
+
+        // Real driving speed (`minimapDiff=5.0, flow=0.06, r2=0.50`) MUST still trigger strict highway `highSpeedVeto`!
+        let pbHiSpd = try makeOrbitalTexturedPB(yawRad: 0.06)
+        let hiSpdSnap = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.18, flowMagMean: 0.06, flowYawRate: 0.12, flowDiv: 0.0,
+            r2Norm: 0.50, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.04, nowTs: 11.30,
+            pixelBuffer: pbHiSpd, rxNorm: 0.22, isOnFoot: false, minimapDiff: 5.0
+        )
+        XCTAssertFalse(hiSpdSnap.orbitalParallaxActive, "Truly driving car (`mmd=5.0, speed=0.18`) MUST still enforce highSpeedVeto!")
+    }
+
+    /// BEV V3.8c #2 (P0/P1): Clear open-asphalt static ghost carving clears stale ghosts rapidly (`<= 2.5s`)
+    /// WITHOUT hurting active thin poles/walls, parked cars (`dInst`), `walkedFlat=48`, or `360°` outside-FOV retention!
+    func testV38cClearRoadStaticGhostCarvingPreservesPolesParkedCarsAnd360Memory() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // (A) Build a strong wall directly ahead (`frontStaticMax >= 0.70`), then show clear open asphalt (`rInst >= 0.75, dInst < 0.10`)
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semWall, cls: 4, x0: 76, x1: 180, y0: 68, y1: 86, logitHi: 7.0)
+        setDepthRect(depWall, val: 0.72, x0: 76, x1: 180, y0: 68, y1: 86)
+
+        var snapWall = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapWall = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 20.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapWall.frontStaticMax, 0.70, "Active front wall MUST lock frontStaticMax >= 0.70")
+
+        // Switch to clear open asphalt: MUST carve back below 0.25 within <= 5 frames (`0.165s << 2.5s`)!
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+        var snapCarved = snapWall
+        for i in 1...5 {
+            snapCarved = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 20.25 + Double(i) * 0.033
+            )
+        }
+        XCTAssertLessThan(snapCarved.frontStaticMax, 0.25,
+                          "BEV V3.8c clear-road carving MUST clear stale front static ghost below 0.25 within 0.165s (got \(snapCarved.frontStaticMax))")
+
+        // (B) Real thin vertical pole directly ahead (`SEM_WALL` narrow column `u=124..132`) MUST remain detected while visible!
+        sensor.reset()
+        let (depPole, semPole, hmPole, whPole) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semPole, cls: 4, x0: 122, x1: 134, y0: 54, y1: 86, logitHi: 7.5)
+        setDepthRect(depPole, val: 0.70, x0: 122, x1: 134, y0: 54, y1: 86)
+        var snapPole = V3BEV25cmSnapshot.empty
+        for i in 0..<8 {
+            snapPole = sensor.update(
+                depthArr: depPole, semArr: semPole, detHmArr: hmPole, detWhArr: whPole,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 30.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapPole.frontStaticMax, 0.55,
+                                    "Thin pole with active SEM_WALL hits MUST NOT be carved away (got \(snapPole.frontStaticMax))")
+
+        // (C) Parked / dynamic car ahead (`SEM_VEHICLE` + CenterNet det box -> `dInst >= 0.35`) MUST remain detected!
+        sensor.reset()
+        let (depCar, semCar, hmCar, whCar) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semCar, cls: 3, x0: 100, x1: 156, y0: 66, y1: 86, logitHi: 7.0)
+        setDepthRect(depCar, val: 0.72, x0: 100, x1: 156, y0: 66, y1: 86)
+        // CenterNet box at center `(cx=0.5, cy=0.53, w=0.22, h=0.14)` on 64x36 heatmap
+        hmCar[[0, 0, 19, 32] as [NSNumber]] = NSNumber(value: Float(4.0))
+        whCar[[0, 0, 19, 32] as [NSNumber]] = NSNumber(value: Float(0.22))
+        whCar[[0, 1, 19, 32] as [NSNumber]] = NSNumber(value: Float(0.14))
+        var snapCar = V3BEV25cmSnapshot.empty
+        for i in 0..<5 {
+            snapCar = sensor.update(
+                depthArr: depCar, semArr: semCar, detHmArr: hmCar, detWhArr: whCar,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 40.0 + Double(i) * 0.033
+            )
+        }
+        XCTAssertGreaterThan(snapCar.dynCells, 0, "Car with CenterNet dInst MUST NOT be carved away by clear-road logic")
+        XCTAssertEqual(V3MetalBEVOccupancySensor.tauOutsideStaticSec, 600.0, accuracy: 1e-6,
+                       "Outside-FOV 360° persistent memory constant MUST remain 600.0s")
+    }
+
+    /// BEV V3.8c #3 (P1): ±15° Schmitt hysteresis on `uturnSign` around ±180° + `destBearing` fallback export into `s1.minimapNavSteer`.
+    func testV38cPayNSprayUturnSignHysteresisAndDestBearingFallback() throws {
+        // (A) ±15° Schmitt hysteresis on `uturnSign` around the ±180° rear seam (`|turnDeg| > 165°`)
+        let s0 = WorldModelV3Pipeline.resolveUturnSign(correctedTurnDeg: -178.0, prevSign: 0.0)
+        XCTAssertEqual(s0, -1.0, accuracy: 1e-9, "Initial -178° with no prior sign commits to -1.0")
+
+        // Jitter across ±180° inside the ±15° hysteresis band (`+179°, +172°, +166°`) MUST hold `-1.0`!
+        XCTAssertEqual(WorldModelV3Pipeline.resolveUturnSign(correctedTurnDeg: 179.0, prevSign: s0), -1.0, accuracy: 1e-9)
+        XCTAssertEqual(WorldModelV3Pipeline.resolveUturnSign(correctedTurnDeg: 172.0, prevSign: s0), -1.0, accuracy: 1e-9)
+        XCTAssertEqual(WorldModelV3Pipeline.resolveUturnSign(correctedTurnDeg: 166.0, prevSign: s0), -1.0, accuracy: 1e-9)
+
+        // Cleanly past the 15° hysteresis band (`+160°`) MUST switch cleanly to `+1.0`!
+        let sRight = WorldModelV3Pipeline.resolveUturnSign(correctedTurnDeg: 160.0, prevSign: s0)
+        XCTAssertEqual(sRight, 1.0, accuracy: 1e-9, "+160° (>15° past 180°) MUST switch cleanly to +1.0")
+
+        // Symmetric seam jitter back across ±180° (`-179°, -166°`) MUST hold `+1.0`, then `-158°` flips to `-1.0`!
+        XCTAssertEqual(WorldModelV3Pipeline.resolveUturnSign(correctedTurnDeg: -179.0, prevSign: sRight), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(WorldModelV3Pipeline.resolveUturnSign(correctedTurnDeg: -166.0, prevSign: sRight), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(WorldModelV3Pipeline.resolveUturnSign(correctedTurnDeg: -158.0, prevSign: sRight), -1.0, accuracy: 1e-9)
+
+        // (B) `destBearing` fallback export into `s1.minimapNavSteer` when `destInMinimap && !gpsRouteDetected`
+        let routeInView = V3RouteSnapshot(
+            active: true, destInMinimap: true, destBearing: -0.68, destDistNorm: 0.22
+        )
+        let navGpsActive = V3MinimapNavSnapshot(
+            arrowDetected: true, arrowHeadingDeg: 0.0, arrowConfidence: 0.95, arrowNormX: 0.125, arrowNormY: 0.919,
+            gpsRouteDetected: true, gpsRouteColor: "cyan", gpsConf: 0.90,
+            gpsHeadingDeg: -20.0, correctedTurnDeg: -20.0, correctedNavSteer: -0.36, depthAlignedBias: 0.0,
+            route: routeInView
+        )
+        XCTAssertEqual(WorldModelV3Pipeline.resolveMinimapNavSteer(navGpsActive), -0.36, accuracy: 1e-9,
+                       "When gpsRouteDetected is true, correctedNavSteer MUST take priority")
+
+        let navFinal30mDropout = V3MinimapNavSnapshot(
+            arrowDetected: true, arrowHeadingDeg: 0.0, arrowConfidence: 0.95, arrowNormX: 0.125, arrowNormY: 0.919,
+            gpsRouteDetected: false, gpsRouteColor: "none", gpsConf: 0.0,
+            gpsHeadingDeg: 0.0, correctedTurnDeg: 0.0, correctedNavSteer: 0.0, depthAlignedBias: 0.0,
+            route: routeInView
+        )
+        XCTAssertEqual(WorldModelV3Pipeline.resolveMinimapNavSteer(navFinal30mDropout), -0.68, accuracy: 1e-9,
+                       "When destInMinimap is true and gpsRouteDetected drops out near garage door, MUST export destBearing!")
+
+        let navNoDest = V3MinimapNavSnapshot(
+            arrowDetected: true, arrowHeadingDeg: 0.0, arrowConfidence: 0.95, arrowNormX: 0.125, arrowNormY: 0.919,
+            gpsRouteDetected: false, gpsRouteColor: "none", gpsConf: 0.0,
+            gpsHeadingDeg: 0.0, correctedTurnDeg: 0.0, correctedNavSteer: 0.0, depthAlignedBias: 0.0,
+            route: .empty
+        )
+        XCTAssertEqual(WorldModelV3Pipeline.resolveMinimapNavSteer(navNoDest), 0.0, accuracy: 1e-9,
+                       "When neither GPS nor destInMinimap is active, steer MUST stay 0.0")
+    }
+
+    /// BEV V3.8c #4 (P2): Mask `egoOwnRedSuvRisk` on Pause/Map menus (`!minimapVisible || cvIsPausedMenu`)
+    /// + raise `on_foot -> in_vehicle` debounce hysteresis `3 -> 12` frames unless `r2/l2` pressed!
+    func testV38cPauseMenuRedSuvMaskAndOnFootToInVehicleHysteresis() throws {
+        // (A) Synthesize crimson-red BGRA frame (`RGB=(140, 20, 24)`) + ego chase-cam vehicle mask in lower-center ROI
+        let (depRed, semRed, _, _) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semRed, cls: 3, x0: 84, x1: 172, y0: 76, y1: 136, logitHi: 7.5)
+        setDepthRect(depRed, val: 0.85, x0: 84, x1: 172, y0: 76, y1: 136)
+
+        var pbOut: CVPixelBuffer?
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, 128, 72, kCVPixelFormatType_32BGRA, nil, &pbOut)
+        guard status == kCVReturnSuccess, let pbCrimson = pbOut else {
+            throw XCTSkip("CVPixelBufferCreate failed")
+        }
+        CVPixelBufferLockBaseAddress(pbCrimson, [])
+        if let base = CVPixelBufferGetBaseAddress(pbCrimson) {
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(pbCrimson)
+            for y in 0..<72 {
+                let row = ptr.advanced(by: y * bpr)
+                for x in 0..<128 {
+                    row[x * 4 + 0] = 24  // B
+                    row[x * 4 + 1] = 20  // G
+                    row[x * 4 + 2] = 140 // R (crimson!)
+                    row[x * 4 + 3] = 255 // A
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pbCrimson, [])
+
+        var tracker = V3TrafficTracker()
+        let z9 = [Double](repeating: 0.0, count: 9)
+        let d9 = [Double](repeating: 0.85, count: 9)
+        let r9 = [Double](repeating: 0.50, count: 9)
+
+        let liveSnap = tracker.update(
+            depthArr: depRed, semArr: semRed, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9,
+            nowTs: 1.0, maskEgoVehicle: true, pixelBuffer: pbCrimson,
+            minimapVisible: true, cvIsPausedMenu: false
+        )
+        XCTAssertTrue(liveSnap.egoVehicle.egoOwnRedSuvRisk,
+                      "Live gameplay crimson ego car MUST still report egoOwnRedSuvRisk=true")
+
+        let pausedSnap = tracker.update(
+            depthArr: depRed, semArr: semRed, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9,
+            nowTs: 1.05, maskEgoVehicle: true, pixelBuffer: pbCrimson,
+            minimapVisible: true, cvIsPausedMenu: true
+        )
+        XCTAssertFalse(pausedSnap.egoVehicle.egoOwnRedSuvRisk,
+                       "Pause Menu (`cvIsPausedMenu=true`) MUST mask egoOwnRedSuvRisk=false")
+        XCTAssertEqual(pausedSnap.egoVehicle, .empty, "Pause Menu MUST emit empty egoVehicle snapshot")
+
+        let hiddenMmSnap = tracker.update(
+            depthArr: depRed, semArr: semRed, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9,
+            nowTs: 1.10, maskEgoVehicle: true, pixelBuffer: pbCrimson,
+            minimapVisible: false, cvIsPausedMenu: false
+        )
+        XCTAssertFalse(hiddenMmSnap.egoVehicle.egoOwnRedSuvRisk,
+                       "Hidden minimap / Map screen (`minimapVisible=false`) MUST mask egoOwnRedSuvRisk=false")
+
+        // (A2) Red-Team #2486 P1 #1: Live GTA VI E304 c01 translucent crimson Pause Menu (`ruleHints.minimapVisible=true`,
+        // `cvIsPausedMenu=false`, `s1=in_vehicle`, `arrowDetected=false`, `gpsConf=0`, `roadFrac=0.079`, `rawProbs[3]=0.60`)
+        // MUST resolve to `minimapVisible=false` and mask `egoOwnRedSuvRisk=false`!
+        let e304Probs: [Double] = [0.35, 0.05, 0.0, 0.60, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let e304Mask = WorldModelV3Pipeline.resolveEgoVehicleVisibilityMask(
+            hasPixelBuffer: true, ruleMinimapVisible: true, cvIsPausedMenu: false, isMapSearchRunning: false,
+            judgedState: .inVehicle, rawProbs: e304Probs, arrowDetected: false, minimapGpsConf: 0.0, roadFrac: 0.079
+        )
+        XCTAssertFalse(e304Mask.minimapVisible,
+                       "E304 Pause Menu (`arrowDetected=false, gpsConf=0, roadFrac=0.079`) MUST NOT let stale ruleHints.minimapVisible override pixel minimap!")
+        let e304PauseSnap = tracker.update(
+            depthArr: depRed, semArr: semRed, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9,
+            nowTs: 1.15, maskEgoVehicle: true, pixelBuffer: pbCrimson,
+            minimapVisible: e304Mask.minimapVisible, cvIsPausedMenu: e304Mask.menuMasked
+        )
+        XCTAssertFalse(e304PauseSnap.egoVehicle.egoOwnRedSuvRisk,
+                       "E304 translucent Pause Menu MUST emit egoOwnRedSuvRisk=false!")
+
+        let liveRedMask = WorldModelV3Pipeline.resolveEgoVehicleVisibilityMask(
+            hasPixelBuffer: true, ruleMinimapVisible: true, cvIsPausedMenu: false, isMapSearchRunning: false,
+            judgedState: .inVehicle, rawProbs: [0.02, 0.01, 0.0, 0.92, 0.05, 0, 0, 0, 0, 0, 0, 0, 0],
+            arrowDetected: true, minimapGpsConf: 0.0, roadFrac: 0.35
+        )
+        XCTAssertTrue(liveRedMask.minimapVisible && !liveRedMask.menuMasked,
+                      "Live gameplay crimson Red SUV (`arrowDetected=true, roadFrac=0.35`) MUST keep detection active!")
+
+        let menuStateMask = WorldModelV3Pipeline.resolveEgoVehicleVisibilityMask(
+            hasPixelBuffer: true, ruleMinimapVisible: true, cvIsPausedMenu: false, isMapSearchRunning: false,
+            judgedState: .menu, rawProbs: e304Probs, arrowDetected: true, minimapGpsConf: 0.0, roadFrac: 0.35
+        )
+        XCTAssertTrue(menuStateMask.menuMasked, "judgedState == .menu MUST always mask egoOwnRedSuvRisk!")
+
+        // (B) `on_foot -> in_vehicle` debounce hysteresis (`3 -> 12` frames unless `r2/l2 >= 0.15` pressed!)
+        XCTAssertEqual(
+            WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .inVehicle, r2Norm: 0.0, l2Norm: 0.0),
+            12, "Walking past parked car (`r2=0, l2=0`) MUST require 12 frames (~200ms) before flipping to in_vehicle"
+        )
+        XCTAssertEqual(
+            WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .inVehicle, r2Norm: 0.25, l2Norm: 0.0),
+            3, "Active throttle (`r2 >= 0.15`) MUST keep instant 3-frame entry into in_vehicle"
+        )
+        XCTAssertEqual(
+            WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .inVehicle, r2Norm: 0.0, l2Norm: 0.25),
+            3, "Active brake/reverse (`l2 >= 0.15`) MUST keep instant 3-frame entry into in_vehicle"
+        )
+        XCTAssertEqual(
+            WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .inVehicle, to: .onFoot, r2Norm: 0.0, l2Norm: 0.0),
+            3, "Vehicle exit (`in_vehicle -> on_foot`) MUST stay fast at 3 frames"
+        )
+        XCTAssertEqual(
+            WorldModelV3Pipeline.requiredS1HysteresisFrames(from: .onFoot, to: .menu, r2Norm: 0.0, l2Norm: 0.0),
+            2, "Safety-critical overlays (`.menu`/`.map`/`.busted`/`.loading`) MUST remain ultra-fast at 2 frames"
+        )
+    }
 }

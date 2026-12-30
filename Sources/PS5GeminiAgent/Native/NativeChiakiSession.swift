@@ -1812,7 +1812,11 @@ public final class NativePS5StudioModel: ObservableObject {
 
                     let nowTs = Date().timeIntervalSinceReferenceDate
                     let prevOut = wmRef.latestOutput
-                    let minimapVisible = prevOut.valid ? (prevOut.s1.hasGpsAux || prevOut.s1.state != .menu) : true
+                    let prevNonGameplay = prevOut.s1.state == .menu
+                        || prevOut.s1.state == .map
+                        || prevOut.s1.state == .loading
+                        || prevOut.s1.state == .cutscene
+                    let minimapVisible = prevOut.valid ? !prevNonGameplay : true
                     let gpsDetected = prevOut.valid && prevOut.s1.hasGpsAux
                     let navHint: Double? = gpsDetected ? prevOut.s1.navSteerAux : nil
                     let detectedQTE: String = {

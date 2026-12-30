@@ -911,7 +911,9 @@ public struct V3TrafficTracker: Sendable {
         corridorRoad9: [Double],
         nowTs: TimeInterval,
         maskEgoVehicle: Bool = true,
-        pixelBuffer: CVPixelBuffer? = nil
+        pixelBuffer: CVPixelBuffer? = nil,
+        minimapVisible: Bool = true,
+        cvIsPausedMenu: Bool = false
     ) -> V3TrafficSnapshot {
         let frame = Self.computeTrafficFrame(
             depthArr: depthArr,
@@ -965,7 +967,9 @@ public struct V3TrafficTracker: Sendable {
             semArr: semArr,
             dtRaw: dtRaw,
             maskEgoVehicle: maskEgoVehicle,
-            pixelBuffer: pixelBuffer
+            pixelBuffer: pixelBuffer,
+            minimapVisible: minimapVisible,
+            cvIsPausedMenu: cvIsPausedMenu
         )
 
         return V3TrafficSnapshot(
@@ -987,7 +991,9 @@ public struct V3TrafficTracker: Sendable {
         semArr: MLMultiArray?,
         dtRaw: TimeInterval,
         maskEgoVehicle: Bool,
-        pixelBuffer: CVPixelBuffer? = nil
+        pixelBuffer: CVPixelBuffer? = nil,
+        minimapVisible: Bool = true,
+        cvIsPausedMenu: Bool = false
     ) -> (
         cars: [V3CarBlobSnapshot],
         blindSpotLeft: Double,
@@ -1255,8 +1261,11 @@ public struct V3TrafficTracker: Sendable {
 
         let egoCarCoverage = egoBoxTotal > 0 ? max(0.0, min(1.0, Double(egoBoxVeh) / Double(egoBoxTotal))) : 0.0
         let egoCarVisible = egoCarCoverage >= 0.25
+        // BEV V3.8c: Mask egoVehicle / egoOwnRedSuvRisk when Pause/Map menu is visible or minimap is hidden
+        // so GTA VI's crimson-tinted Pause Menu overlay never triggers false Red-SUV bails upstream!
+        let allowEgoVehicleClass = minimapVisible && !cvIsPausedMenu
         let egoVehicleSnap: V3EgoVehicleSnapshot = {
-            guard egoCarVisible || egoTrapVehTotal >= 80 else { return .empty }
+            guard allowEgoVehicleClass, (egoCarVisible || egoTrapVehTotal >= 80) else { return .empty }
             let egoTopY = (egoMinY <= egoMaxY) ? (Double(egoMinY) * invGH) : 1.0
             let egoHeightFrac = (egoMinY <= egoMaxY) ? (Double(egoMaxY - egoMinY + 1) * invGH) : 0.0
             let egoRedFrac = egoTrapVehTotal > 0 ? (Double(egoTrapRedHits) / Double(egoTrapVehTotal)) : 0.0
