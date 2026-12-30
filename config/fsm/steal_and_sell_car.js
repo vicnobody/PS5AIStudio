@@ -3195,7 +3195,7 @@
       if (!obsR || typeof obsR !== "object") return false;
       const trR = (obsR.traffic && typeof obsR.traffic === "object") ? obsR.traffic : null;
       if (!trR) return false;
-      if (trR.egoVehicle && (trR.egoVehicle.egoOwnRedSuvRisk === true || (Number(trR.egoVehicle.egoRedFrac) || 0) >= 0.22)) return true;
+      if (trR.egoVehicle && (trR.egoVehicle.egoOwnRedSuvRisk === true || (Number(trR.egoVehicle.egoRedFrac) || 0) >= 0.18)) return true;
       if (trR.parkedCarTarget && trR.parkedCarTarget.present === true && trR.parkedCarTarget.isOwnRedSuvRisk === true) return true;
       if (Array.isArray(trR.cars)) {
         for (let ri = 0; ri < trR.cars.length; ri++) {
@@ -5773,8 +5773,11 @@
                 let vtWalk = 0;
                 let sawOnFootVtSec = 0;
                 let vtInVehStreakSec = 0;
+                let vtClearOfCarSec = 0;
                 const vtSign = (summary.searchAttempts % 2 === 0) ? 1.0 : -1.0;
-                while (vtWalk < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+                const vtMaxWalkSec = stealRes.ownRedSuvVetoed ? 7.5 : 4.5;
+                while (vtWalk < vtMaxWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+                  if (vtWalk >= 4.5 && (!stealRes.ownRedSuvVetoed || vtClearOfCarSec >= 0.8)) break;
                   if (ctx.obs.s1 === "in_vehicle") {
                     const C_vwk = globalThis.__FSM_DRIVING_CORE__;
                     const clsVwk = (C_vwk && typeof C_vwk.inspectEgoVehicleClass === "function") ? C_vwk.inspectEgoVehicleClass(ctx.obs) : null;
@@ -5793,13 +5796,18 @@
                   const vtdt = stepDt(ctx.obs);
                   vtWalk += vtdt;
                   onFootNoVehicleSec += vtdt;
+                  const trVt = (ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic : null;
+                  const stillCloseToCarVt = Boolean(trVt && trVt.egoCarVisible === true && (Number(trVt.egoCarCoverage) || 0) >= 0.30);
+                  if (!stillCloseToCarVt) vtClearOfCarSec += vtdt;
+                  else vtClearOfCarSec = 0;
                   if (ctx.obs && ctx.obs.s1 === "on_foot") sawOnFootVtSec += vtdt;
                   else if (ctx.obs && ctx.obs.s1 === "in_vehicle") vtInVehStreakSec += vtdt;
                 }
-                postWalkawayInVehCooldownSec = 4.5;
+                postWalkawayInVehCooldownSec = stealRes.ownRedSuvVetoed ? 8.0 : 4.5;
                 onFootInVehStreakSec = 0;
                 causalVehicleLatched = false;
                 clearDeadEngineAndEverMovedMissionGlobals();
+                globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = stealRes.ownRedSuvVetoed ? 3.5 : 2.0;
                 globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
                 summary.lastCarSpotReason = null;
                 summary.lastNearDoorReason = null;

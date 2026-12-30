@@ -360,6 +360,7 @@
     let wheelStopSnagSec = 0.0;
     let wheelStopRevLeftSec = 0.0;
     let wheelStopRevCooldownSec = 0.0;
+    let wheelStopRevAttempts = 0;
     let holdFreezeRevLeftSec = 0.0;
     let holdFreezeRevSteer = 0.0;
     let holdFreezeFwdLeftSec = 0.0;
@@ -718,7 +719,7 @@
             vehicleConfirmedDriven = true;
           }
         }
-        if (hasMm && mmDiff >= 2.0 && (!hasFlow || flowMag >= 0.012 || mmDiff >= 4.5)) {
+        if (hasMm && mmDiff >= 2.0 && (!hasFlow || flowMag >= 0.012 || (mmDiff >= 4.5 && flowMag >= 0.006))) {
           movedSinceEntrySec += dt;
           if ((movedSinceEntrySec + 1e-6) >= 0.65) {
             hasMovedSinceEntry = true;
@@ -1226,15 +1227,16 @@
       }
 
       // (3) Optical-Flow-Immune `deadEngineStallSec` Detector (`E298 c02..c09` + `FSM v230f` `E302 c03` `0.10 mi`
-      // silent-RPM `audio.engineRpm <= 0.03` cure!):
-      // Strictly NEVER triggers on already-driven running-engine pole-pinned cars (`rpm >= 0.10`, Gates 20/25/34/38),
-      // while NEVER allowing stale `everMovedLatch` or close-range GPS (`inCloseBayNoLockpick`) to suppress a genuinely
-      // dead-silent engine (`audio.engineRpm <= 0.03` while pressing throttle `r2 >= 0.15` with `mmDiff < 0.25`)!
+      // silent-RPM `audio.engineRpm <= 0.03` cure + `FSM v230h.4` `E310 c01` 48s immobile `r2=0.16..0.19` open-road sit cure!):
+      // Strictly NEVER triggers on already-driven running-engine pole-pinned cars (`bfc < 5.0` / `fs >= 0.20`, Gates 20/25/34/38)
+      // or open-rear wheel-stop snags (`bestRevClearM >= 2.0` before 2 wheel-stop reverses, Gate 44B!),
+      // while catching BOTH dead-silent engines (`r2 >= 0.14`) AND open-road (`bfc >= 5.0, fs < 0.20`) completely
+      // immobilized passenger-seat / own-SUV sits (`r2 >= 0.14`, `mmDiff < 0.30`, `flow < 0.006`, `rev < 2.0` or `>=2` rev tries) within `<= 7.0s`!
       const audDeadNow = obs.audio && typeof obs.audio === "object" ? obs.audio : null;
       const hasAudioRpmDead = Boolean(audDeadNow && audDeadNow.engineRpm !== undefined && audDeadNow.engineRpm !== null && Number.isFinite(Number(audDeadNow.engineRpm)));
       const audioEngineSilentOff = Boolean(hasAudioRpmDead && Number(audDeadNow.engineRpm) <= 0.06);
       const engineExplicitOff = Boolean(obs.engineRunning === false || obs.engineRunning === undefined || obs.engineRunning === null);
-      const activePedalCmd = Boolean(prevFwdR2 >= 0.15 || prevRevL2 >= 0.20);
+      const activePedalCmd = Boolean(prevFwdR2 >= 0.14 || prevRevL2 >= 0.20);
       const silentRpmDeadEngineNow = Boolean(audioEngineSilentOff && activePedalCmd && obs.engineRunning !== true);
       const ambientRpmUnmovedEligible = Boolean(
         obs.engineRunning === true &&
@@ -1242,13 +1244,30 @@
         (!hasFlow || flowMag < 0.008) &&
         activePedalCmd
       );
+      const bevBfcDead = bev ? readFinite(bev.bestFwdClearM, 0.0) : 0.0;
+      const bevFsDead = bev ? readFinite(bev.frontStaticMax, 1.0) : 1.0;
+      const bevRevDead = bev ? readFinite(bev.bestRevClearM, 99.0) : 99.0;
+      const openRoadImmobileSitEligible = Boolean(
+        s1 === "in_vehicle" &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !inCloseBayNoLockpick &&
+        prevFwdR2 >= 0.14 &&
+        bev &&
+        bevBfcDead >= 5.0 &&
+        bevFsDead < 0.20 &&
+        hasMm && mmDiff < 0.55 &&
+        (!hasFlow || flowMag < 0.006) &&
+        (bevRevDead < 2.0 || wheelStopRevAttempts >= 2)
+      );
       const deadEngineEligible = Boolean(
         s1 === "in_vehicle" &&
         hasMm &&
-        mmDiff < 0.25 &&
+        mmDiff < (openRoadImmobileSitEligible ? 0.55 : 0.25) &&
         !wantedNow &&
         !blueFlashLatched && (
-          silentRpmDeadEngineNow || (
+          silentRpmDeadEngineNow ||
+          openRoadImmobileSitEligible || (
             !inCloseBayNoLockpick && (
               (engineExplicitOff && (activePedalCmd || !everMovedLatch) && (!everMovedLatch || obs.engineRunning === false)) ||
               ambientRpmUnmovedEligible
@@ -1262,13 +1281,21 @@
         deadEngineStallSec += dt;
         const nextTotalDeadSec = (Number(globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__) || 0.0) + dt;
         globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = nextTotalDeadSec;
-        const deadThreshSec = (engineExplicitOff || silentRpmDeadEngineNow) ? 4.5 : 7.5;
+        const deadThreshSec = (engineExplicitOff || silentRpmDeadEngineNow)
+          ? 4.5
+          : (openRoadImmobileSitEligible ? 5.5 : 7.5);
         if ((deadEngineStallSec + 1e-6) >= deadThreshSec) {
           const attemptsNow = Math.max(
             Number(globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__) || 0,
             Number(globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__) || 0
           );
-          if (attemptsNow >= 2 || (nextTotalDeadSec + 1e-6) >= 18.0) {
+          const directImmobileBailout = Boolean(
+            openRoadImmobileSitEligible &&
+            obs.engineRunning === true &&
+            !audioEngineSilentOff &&
+            Number(obs.qteCls) !== 2
+          );
+          if (directImmobileBailout || attemptsNow >= 2 || (nextTotalDeadSec + 1e-6) >= 18.0) {
             return yield* runDeadEngineBailout();
           }
           globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = attemptsNow + 1;
@@ -1299,7 +1326,8 @@
           continue;
         }
       } else {
-        deadEngineStallSec = Math.max(0.0, deadEngineStallSec - dt * 1.5);
+        const deadDecayRate = (hasMm && mmDiff < 0.80 && (!hasFlow || flowMag < 0.006)) ? 0.35 : 1.5;
+        deadEngineStallSec = Math.max(0.0, deadEngineStallSec - dt * deadDecayRate);
       }
 
       // Stationary unseated `on_foot` frame guard (Gates 14 & 28): NEVER emit forward gas or reverse brake on foot!
@@ -1536,22 +1564,24 @@
           !inCloseBayNoLockpick &&
           audioBurnoutRevLeftSec <= 0 &&
           wheelStopRevLeftSec <= 0 &&
-          prevFwdR2 >= 0.22 &&
+          prevFwdR2 >= 0.14 &&
           bev &&
           bevBfc >= 5.0 &&
           readFinite(bev.bestRevClearM, 0.0) >= 2.0 &&
           hasMm && mmDiff < 0.25 &&
           (!hasFlow || flowMag < 0.012) &&
-          (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.12)
+          (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.12 || (hasFlow && flowMag < 0.006))
         );
         if ((hasMm && mmDiff >= 1.2) || (hasFlow && flowMag >= 0.020)) {
           wheelStopSnagSec = 0.0;
+          if (hasMm && mmDiff >= 1.5) wheelStopRevAttempts = 0;
         } else if (wheelStopSnagNow) {
           wheelStopSnagSec += dt;
           if ((wheelStopSnagSec + 1e-6) >= 3.0 && wheelStopRevCooldownSec <= 0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit) {
             wheelStopRevLeftSec = 1.80;
             wheelStopSnagSec = 0.0;
             wheelStopRevCooldownSec = 6.0;
+            wheelStopRevAttempts++;
           }
         } else {
           wheelStopSnagSec = Math.max(0.0, wheelStopSnagSec - dt * 1.5);

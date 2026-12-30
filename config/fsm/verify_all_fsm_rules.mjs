@@ -35155,6 +35155,180 @@ test("FSM v230h.3 (#2503 E308 Milestone Gate #50 Cures): (a) dead-stopped mpc_cl
   }
 });
 
+test("FSM v230h.4 (Gate #51 — E310 c04/c05 0.2s Flicker False Steal, c05 Key-Clone Still-On-Foot Retry, c01 Pre-Board Red SUV >=0.18 & 48s Immobile r2=0.16 Sit Cure): (a) stale `engineRunning:true` + 0.25s `in_vehicle` flicker never declares false `car_stolen`, (b) sustained `>=0.45s` `in_vehicle` with `cov>=0.45` seats cleanly, (c) key-clone still-on-foot retries `△` then `□ 破窗` cleanly without false `car_stolen`, (d) `egoRedFrac=0.19` vetoes pre-board & `r2=0.16` immobile open-road sit bails cleanly `<=7.5s`!", () => {
+  // (a) 0.25s `in_vehicle` flicker with stale `engineRunning:true` at on-foot entry MUST NOT return `car_stolen`
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("steal_car", { skipWake: false, assumeAtDoor: true, wakeTapSec: 0.25, wakeWaitSec: 0.9, holdTriSec: 0.3, holdSettleSec: 0.2, lockpickWaitSec: 0.3 });
+    let falseStolen = false;
+    for (let i = 0; i < 60; i++) {
+      const flk = i >= 8 && i < 13; // 0.25s flicker
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: flk ? "in_vehicle" : "on_foot", engineRunning: true,
+        minimapDiff: 1.9, flowMagMean: 0.003,
+        traffic: { egoCarVisible: true, egoCarCoverage: flk ? 0.46 : 0.32 },
+      }));
+      if (r.done) {
+        if (r.result && r.result.ok === true && r.result.reason === "car_stolen") falseStolen = true;
+        break;
+      }
+    }
+    assert.equal(falseStolen, false, "0.25s flicker with stale engineRunning:true MUST NOT declare car_stolen");
+  }
+
+  // (b) Sustained >= 0.45s `s1=in_vehicle` with `egoCarVisible && cov >= 0.45` DOES confirm seated cleanly
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("steal_car", { skipWake: false, assumeAtDoor: true, wakeTapSec: 0.25, wakeWaitSec: 1.2 });
+    let res = null;
+    for (let i = 0; i < 60; i++) {
+      const seated = i >= 6;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: seated ? "in_vehicle" : "on_foot", engineRunning: true,
+        minimapDiff: 2.0, flowMagMean: 0.005,
+        traffic: { egoCarVisible: true, egoCarCoverage: seated ? 0.72 : 0.35 },
+      }));
+      if (r.done) { res = r.result; break; }
+    }
+    assert.ok(res && res.ok === true && res.reason === "car_stolen", `sustained >=0.45s seated with cov=0.72 MUST seat cleanly, got ${JSON.stringify(res)}`);
+  }
+
+  // (c) `c05` key-clone `複製鑰匙 / ◎ 破窗` -> `qte_lockpick` exits still `on_foot` -> retries `△` then `□ 破窗` cleanly!
+  {
+    const h = createHost({ matcher: (_roi, sig) => (sig && sig.id === "lockpick_r_ring_v1" ? 0.55 : 0.0) });
+    h.sandbox.registerSkill("qte_lockpick", function* () {
+      yield { rx: 0.3, ry: -0.95, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
+      return { ok: false, reason: "false_ring_camera_spun", heldPeakOnce: true, elapsed: 1.8 };
+    });
+    h.start("steal_car", { skipWake: true, assumeAtDoor: true });
+    let triBoard = 0, bwSq = 0, res = null;
+    for (let i = 0; i < 200; i++) {
+      const seated = bwSq >= 10;
+      const r = h.tick(makeObs({
+        dt: 0.08, s1: seated ? "in_vehicle" : "on_foot", engineRunning: !seated,
+        qteCls: seated ? 0 : 1, vehFrac: 0.34,
+        traffic: { egoCarVisible: true, egoCarCoverage: seated ? 0.80 : 0.45 },
+        v3LiveOCRSample: seated ? [] : ["複製鑰匙", "◎ 破窗"],
+      }));
+      if (r.done) { res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:steal_key_clone_board_tri" && (r.action.buttons || []).includes("triangle")) triBoard++;
+      if (r.action.tag === "steal_break_window" && (r.action.buttons || []).includes("square")) bwSq++;
+    }
+    assert.ok(triBoard >= 5, `expected >=5 pos:steal_key_clone_board_tri ticks, got ${triBoard}`);
+    assert.ok(bwSq >= 10, `expected >=10 steal_break_window ticks after △ retry stayed on_foot, got ${bwSq}`);
+    assert.ok(res && res.ok === true && res.reason === "car_stolen" && res.brokeWindow === true, `expected seated after break-window fallback, got ${JSON.stringify(res)}`);
+  }
+
+  // (d) `c01` pre-board `egoRedFrac=0.19` vetoes Own Red SUV + immobile `r2=0.16` open-road sit bails `<=7.5s`!
+  {
+    const hRed = createHost();
+    hRed.start("steal_car", { skipWake: false, assumeAtDoor: true });
+    const r0 = hRed.tick(makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.50, egoVehicle: { egoRedFrac: 0.19, egoOwnRedSuvRisk: false, egoTallBoxy: false, egoYellowHeavy: false } },
+    }));
+    assert.ok(r0.done && r0.result && r0.result.reason === "own_red_suv_steal_veto", `egoRedFrac=0.19 on foot MUST pre-board veto, got ${JSON.stringify(r0)}`);
+
+    const hSit = createHost();
+    hSit.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true, exitOnK3: true });
+    let bailRes = null, bailSec = 999, triTicks = 0;
+    for (let i = 0; i < 160; i++) {
+      const r = hSit.tick(makeObs({
+        dt: 0.08, tSec: Number((i * 0.08).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.12, flowMagMean: 0.003, egoSpeed: 0.15,
+        audio: { engineRpm: 0.14 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 0.15,
+          bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, frontStaticMax: 0.0, staticCells: 120,
+          fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], bestRevClearM: 0.75, revArcClearM: [0.75, 0.75, 0.75],
+        },
+      }));
+      if (r.done) { bailRes = r.result; bailSec = i * 0.08; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:dead_engine_bailout_tri" && (r.action.buttons || []).includes("triangle")) triTicks++;
+    }
+    assert.ok(bailRes && bailRes.reason === "dead_engine_bailout", `c01 immobile open-road sit MUST bail cleanly, got ${JSON.stringify(bailRes)}`);
+    assert.ok(bailSec <= 7.5, `c01 immobile sit MUST bail <=7.5s, got ${bailSec.toFixed(2)}s`);
+    assert.ok(triTicks >= 4, `c01 immobile sit MUST emit >=4 dead_engine_bailout_tri ticks, got ${triTicks}`);
+  }
+
+  // (e) Red-Team P1 #1 (#2525): `trySolveKeyCloneRingAndSeat()` `□ 破窗` settle seeing live in-cab top-down `(R)` ignition ring
+  // MUST invoke `qte_lockpick({ isIgnitionAttempt: true })` and return `{ ok: true, reason: "car_stolen", hotwired: true, brokeWindow: true }`!
+  {
+    let qteCalls = 0;
+    let sawIgnCall = false;
+    let bwDone = false;
+    let ignDone = false;
+    const hIgn = createHost({
+      matcher: (_roi, sig) => {
+        if (!sig) return 0.0;
+        if (sig.id === "lockpick_r_ring_v1") return (!bwDone && qteCalls === 0) ? 0.55 : 0.0;
+        if (sig.id === "hotwire_topdown_r_ring_v1") return (bwDone && !ignDone) ? 0.80 : 0.0;
+        return 0.0;
+      },
+    });
+    hIgn.sandbox.registerSkill("qte_lockpick", function* (_c, cfgLp) {
+      qteCalls++;
+      if (cfgLp && cfgLp.isIgnitionAttempt) {
+        sawIgnCall = true;
+        ignDone = true;
+        yield { rx: 0.5, ry: 0.5, stage: "qte_lockpick", tag: "lockpick_sweep" };
+        return { ok: true, reason: "ignition_started", heldPeakOnce: true, elapsed: 1.0 };
+      }
+      yield { rx: 0.3, ry: -0.95, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
+      return { ok: false, reason: "false_ring_camera_spun", heldPeakOnce: true, elapsed: 1.5 };
+    });
+    hIgn.start("steal_car", { skipWake: true, assumeAtDoor: true });
+    let bwHoldTicks = 0, bwSettleTicks = 0, resIgn = null;
+    for (let i = 0; i < 240; i++) {
+      const inCabRing = bwHoldTicks >= 18 && bwSettleTicks >= 8;
+      if (inCabRing) bwDone = true;
+      const r = hIgn.tick(makeObs({
+        dt: 0.08,
+        s1: (inCabRing || ignDone) ? "in_vehicle" : "on_foot",
+        engineRunning: ignDone,
+        qteCls: inCabRing && !ignDone ? 2 : (bwHoldTicks === 0 ? 1 : 0),
+        vehFrac: 0.36,
+        minimapDiff: 0.1,
+        flowMagMean: 0.001,
+        traffic: { egoCarVisible: true, egoCarCoverage: (inCabRing || ignDone) ? 0.82 : 0.45 },
+        v3LiveOCRSample: (inCabRing || ignDone) ? [] : ["複製鑰匙", "◎ 破窗"],
+      }));
+      if (r.done) { resIgn = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "steal_break_window") bwHoldTicks++;
+      if (r.action.tag === "steal_break_window_settle") bwSettleTicks++;
+    }
+    assert.equal(sawIgnCall, true, "break-window settle with live in-cab (R) ring MUST invoke qte_lockpick(isIgnitionAttempt:true)");
+    assert.ok(resIgn && resIgn.ok === true && resIgn.reason === "car_stolen" && resIgn.hotwired === true && resIgn.brokeWindow === true, `expected hotwired break-window car_stolen, got ${JSON.stringify(resIgn)}`);
+  }
+
+  // (f) Red-Team P1 #2 (#2525): Mid-steal on-foot ambient `engineRunning: true` (entry `false` -> tick 5 `true` on foot
+  // -> tick 10 single `0.05s` `in_vehicle` flicker) MUST NOT short-circuit seated debounce into false `car_stolen`!
+  {
+    const hMidEng = createHost({ matcher: () => 0.0 });
+    hMidEng.start("steal_car", { skipWake: false, assumeAtDoor: true, wakeTapSec: 0.25, wakeWaitSec: 1.0, holdTriSec: 0.4, holdSettleSec: 0.2, lockpickWaitSec: 0.3 });
+    let falseEarlyStolen = false;
+    for (let i = 0; i < 65; i++) {
+      const flk = i === 10; // single 0.05s flicker after mid-steal ambient engineRunning:true at tick 5!
+      const r = hMidEng.tick(makeObs({
+        dt: 0.05,
+        s1: flk ? "in_vehicle" : "on_foot",
+        engineRunning: i >= 5,
+        minimapDiff: 1.2,
+        flowMagMean: 0.002,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+      }));
+      if (r.done) {
+        if (r.result && r.result.ok === true && r.result.reason === "car_stolen") falseEarlyStolen = true;
+        break;
+      }
+    }
+    assert.equal(falseEarlyStolen, false, "mid-steal on-foot ambient engineRunning:true + single 0.05s in_vehicle flicker MUST NOT declare car_stolen");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

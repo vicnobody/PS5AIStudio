@@ -338,6 +338,29 @@
     globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
     globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
+    // Time-based s1==="in_vehicle" debounce to reject brief <=0.25s false-positives next to cars on foot
+    // FSM v230h.4 (Gate #51 — E310 c04/c05/c01 0.02s..0.25s false `car_stolen` cure!):
+    // Never let stale `obs.engineRunning === true` (already true while `on_foot` at entry!) instantaneously
+    // bypass sustained seated confirmation (`>= 0.75s` continuous `s1 === "in_vehicle"`, OR `>= 0.45s` with
+    // `egoCarVisible && egoCarCoverage >= 0.45`, OR a genuine fresh `false -> true` `engineRunning` ignition!).
+    const hasLiveStealTelemetry = Boolean(
+      ctx.obs && (
+        ctx.obs.minimapDiff !== undefined ||
+        ctx.obs.flowMagMean !== undefined ||
+        ctx.obs.egoSpeed !== undefined ||
+        (ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ||
+        (ctx.obs.bev && typeof ctx.obs.bev === "object") ||
+        (ctx.obs.traffic && typeof ctx.obs.traffic === "object")
+      )
+    );
+    let staleEngineAtOnFootStart = Boolean(
+      ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.engineRunning === true
+    );
+    const effectiveSeatedConfirmSec = c.seatedConfirmSec !== undefined
+      ? Math.max(0, Number(c.seatedConfirmSec) || 0)
+      : Math.min(0.75, Math.max(0.18, Number(o.breakWindowSettleSec || 3.4) * 0.75));
+    let inVehStreakSec = (ctx.obs && ctx.obs.s1 === "in_vehicle") ? 99.0 : 0.0;
+
     // Pit Stop 120 (#978 v113-pit120) + v151-pit178 (#1216 E178 c06):
     // NEVER stand still in `steal_hold_tri` / `lockpick` / `steal_post_lockpick_board` while under melee attack (`in_combat` or `警告 本地人`)!
     function isStealKnockdownNow(obsK) {
@@ -404,12 +427,6 @@
       return { ok: false, reason: "empty_air_no_car_veto", airStealVetoed: true, bypassed: false, elapsed: 0 };
     }
 
-    // Time-based s1==="in_vehicle" debounce to reject 1-2 tick false-positives next to tall SUV roofs on foot
-    const effectiveSeatedConfirmSec = c.seatedConfirmSec !== undefined
-      ? Math.max(0, Number(c.seatedConfirmSec) || 0)
-      : Math.min(0.75, Math.max(0.18, Number(o.breakWindowSettleSec || 3.4) * 0.75));
-    let inVehStreakSec = (ctx.obs && ctx.obs.s1 === "in_vehicle") ? 99.0 : 0.0;
-
     // v144-pit170 (#1173 E170 c02 f=2574..2855 Iron Law #1 & #2 Pre-Board / Mid-Board Veto!):
     // Track towering commercial box-truck silhouette (`egoTallBoxy && topY<=0.36 && hF>=0.55 && cov>=0.45` >= 1.20s)
     // and Own Red SUV / yellow heavy equipment (`>= 0.35s`) across steal_wake_cam / steal_hold_tri / lockpick so we
@@ -444,7 +461,7 @@
       if (trB && obsB.s1 !== "in_vehicle") {
         if (trB.parkedCarTarget && trB.parkedCarTarget.present === true && trB.parkedCarTarget.isOwnRedSuvRisk === true) {
           ownRedCarPreBoardB = true;
-        } else if (evB && evB.egoOwnRedSuvRisk === true && (Number(evB.egoRedFrac) || 0) >= 0.22 && covB >= 0.20) {
+        } else if (evB && (evB.egoOwnRedSuvRisk === true || ((Number(evB.egoRedFrac) || 0) >= 0.18 && covB >= 0.20))) {
           ownRedCarPreBoardB = true;
         } else if (Array.isArray(trB.cars) && trB.cars.length > 0) {
           let hasNonRedSedanB = false;
@@ -534,13 +551,26 @@
       return null;
     }
 
+    function computeNeedSeatedConfirmSec(obs) {
+      if (c.seatedConfirmSec !== undefined) return effectiveSeatedConfirmSec;
+      const trS = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+      const visS = Boolean(trS && trS.egoCarVisible === true);
+      const covS = trS && Number.isFinite(Number(trS.egoCarCoverage)) ? Number(trS.egoCarCoverage) : 0.0;
+      if (visS && covS >= 0.45) return Math.min(effectiveSeatedConfirmSec, 0.45);
+      return effectiveSeatedConfirmSec;
+    }
+
     function updateSeatedDebounce(obs, dtStep) {
       if (!obs) {
         inVehStreakSec = 0.0;
         return false;
       }
+      if (obs.engineRunning === false) staleEngineAtOnFootStart = false;
+      else if (obs.s1 === "on_foot" && obs.engineRunning === true) staleEngineAtOnFootStart = true;
+      const genuineEngineNow = Boolean(obs.engineRunning === true && !staleEngineAtOnFootStart);
+      const needSec = computeNeedSeatedConfirmSec(obs);
       if (obs.s1 === "in_vehicle") {
-        if (Boolean(obs.engineRunning)) {
+        if (genuineEngineNow) {
           inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
           return true;
         }
@@ -548,14 +578,18 @@
       } else {
         inVehStreakSec = 0.0;
       }
-      if (obs.s1 === "in_vehicle" && (inVehStreakSec + 1e-6) >= effectiveSeatedConfirmSec) return true;
-      return Boolean(obs.engineRunning) && (Number(obs.motion) || 0) >= 0.5 && obs.s1 !== "on_foot" && obs.s1 !== "menu";
+      if (obs.s1 === "in_vehicle" && (inVehStreakSec + 1e-6) >= needSec) return true;
+      return genuineEngineNow && (Number(obs.motion) || 0) >= 0.5 && obs.s1 !== "on_foot" && obs.s1 !== "menu";
     }
 
     function checkSeatedNow(obs) {
       if (!obs) return false;
-      if (obs.s1 === "in_vehicle" && (Boolean(obs.engineRunning) || (inVehStreakSec + 1e-6) >= effectiveSeatedConfirmSec)) return true;
-      return Boolean(obs.engineRunning) && (Number(obs.motion) || 0) >= 0.5 && obs.s1 !== "on_foot" && obs.s1 !== "menu";
+      if (obs.engineRunning === false) staleEngineAtOnFootStart = false;
+      else if (obs.s1 === "on_foot" && obs.engineRunning === true) staleEngineAtOnFootStart = true;
+      const genuineEngineNow = Boolean(obs.engineRunning === true && !staleEngineAtOnFootStart);
+      const needSec = computeNeedSeatedConfirmSec(obs);
+      if (obs.s1 === "in_vehicle" && (genuineEngineNow || (inVehStreakSec + 1e-6) >= needSec)) return true;
+      return genuineEngineNow && (Number(obs.motion) || 0) >= 0.5 && obs.s1 !== "on_foot" && obs.s1 !== "menu";
     }
 
     // Global allOff / dryRun shadow mode: full passthrough without button injection
@@ -613,6 +647,23 @@
     function isKeyClonePromptNow(obsK) {
       const C_kc = globalThis.__FSM_DRIVING_CORE__;
       return Boolean(C_kc && typeof C_kc.detectKeyClonePromptOcr === "function" && C_kc.detectKeyClonePromptOcr(obsK));
+    }
+    function hasBreakWindowPromptOcr(obsB) {
+      if (!obsB || typeof obsB !== "object") return false;
+      if (obsB.s1 === "menu" || obsB.s1 === "map") return false;
+      const fields = [obsB.v3LiveOCRSample, obsB.ocrText, obsB.hudText];
+      for (let i = 0; i < fields.length; i++) {
+        const val = fields[i];
+        if (!val) continue;
+        const txt = Array.isArray(val) ? val.join(" ") : String(val);
+        if (txt.indexOf("破窗") >= 0) return true;
+      }
+      return false;
+    }
+    let sawBreakWindowPrompt = hasBreakWindowPromptOcr(ctx.obs);
+    function sampleKeyCloneOcrFlags(obsK) {
+      if (isKeyClonePromptNow(obsK)) sawKeyClonePrompt = true;
+      if (hasBreakWindowPromptOcr(obsK)) sawBreakWindowPrompt = true;
     }
     function hasKeyCloneRingNow(cObj) {
       const ob = cObj && cObj.obs ? cObj.obs : null;
@@ -687,18 +738,204 @@
           yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
           const dtKc = stepDt(ctx.obs);
           settleKc += dtKc;
+          sampleKeyCloneOcrFlags(ctx.obs);
           if (updateSeatedDebounce(ctx.obs, dtKc)) break;
         }
-        return {
-          ok: true,
-          reason: "car_stolen",
-          keyCloneDetected: true,
-          hotwired: kcRing.isTopdown,
-          canceledLockpickUI: false,
-          brokeWindow: false,
-          breakWindowBypassed: false,
-          lockpick: kcLpRes,
-        };
+        if (checkSeatedNow(ctx.obs) || !hasLiveStealTelemetry) {
+          return {
+            ok: true,
+            reason: "car_stolen",
+            keyCloneDetected: true,
+            hotwired: kcRing.isTopdown,
+            canceledLockpickUI: false,
+            brokeWindow: false,
+            breakWindowBypassed: false,
+            lockpick: kcLpRes,
+          };
+        }
+      }
+      // FSM v230h.4 (Gate #51 — E310 c05 silver Mercedes `複製鑰匙 / ◎ 破窗` still-on-foot cure!):
+      // After `qte_lockpick` actually engaged a key-clone `(R)` ring and exited while Jason is STILL `on_foot`
+      // right beside the sellable sedan (door unlocked or camera swung -> `false_ring_camera_spun`), NEVER bail
+      // into false `car_stolen` -> `walk_off_false_vehicle`! Retry clean `△` board first, and if still `on_foot`
+      // with explicit `破窗` prompt + `toggles.breakWindowFallback`, execute clean `□ 破窗` window-break fallback!
+      if (
+        !checkSeatedNow(ctx.obs) &&
+        ctx.obs &&
+        ctx.obs.s1 === "on_foot" &&
+        !isStealCombatNow(ctx.obs) &&
+        !isStealWantedOnFootNow(ctx.obs) &&
+        !hasCargoPryPromptOcr(ctx.obs)
+      ) {
+        sampleKeyCloneOcrFlags(ctx.obs);
+        const trKcAfter = (ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic : null;
+        const besideCarAfterKc = Boolean(
+          isKeyClonePromptNow(ctx.obs) ||
+          hasBreakWindowPromptOcr(ctx.obs) ||
+          Number(ctx.obs.qteCls) === 1 ||
+          (trKcAfter && trKcAfter.egoCarVisible === true && (Number(trKcAfter.egoCarCoverage) || 0) >= 0.30) ||
+          (Number(ctx.obs.vehFrac) || 0) >= 0.16
+        );
+        if (besideCarAfterKc) {
+          let triBoardKc = 0;
+          while (triBoardKc < 1.2 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+            if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
+            yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_board_tri" };
+            const dtKb1 = stepDt(ctx.obs);
+            triBoardKc += dtKb1;
+            sampleKeyCloneOcrFlags(ctx.obs);
+            const vKb1 = updateBoardCommercialGuard(ctx.obs, dtKb1);
+            if (vKb1) return vKb1;
+            updateSeatedDebounce(ctx.obs, dtKb1);
+          }
+          let setBoardKc = 0;
+          while (setBoardKc < 1.6 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+            if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
+            yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
+            const dtKb2 = stepDt(ctx.obs);
+            setBoardKc += dtKb2;
+            sampleKeyCloneOcrFlags(ctx.obs);
+            const vKb2 = updateBoardCommercialGuard(ctx.obs, dtKb2);
+            if (vKb2) return vKb2;
+            if (updateSeatedDebounce(ctx.obs, dtKb2)) break;
+          }
+          if (checkSeatedNow(ctx.obs)) {
+            return {
+              ok: true,
+              reason: "car_stolen",
+              keyCloneDetected: true,
+              hotwired: false,
+              canceledLockpickUI: false,
+              brokeWindow: false,
+              breakWindowBypassed: false,
+              lockpick: kcLpRes,
+            };
+          }
+          if (
+            sawBreakWindowPrompt &&
+            toggles.breakWindowFallback &&
+            ctx.obs &&
+            ctx.obs.s1 === "on_foot" &&
+            !isStealCombatNow(ctx.obs) &&
+            !isStealWantedOnFootNow(ctx.obs)
+          ) {
+            let bwKc = 0;
+            while (bwKc < o.breakWindowHoldSec && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+              if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
+              yield { buttons: ["square"], stage: "qte_mash_square", tag: "steal_break_window" };
+              const dtBw1 = stepDt(ctx.obs);
+              bwKc += dtBw1;
+              const vBw1 = updateBoardCommercialGuard(ctx.obs, dtBw1);
+              if (vBw1) return vBw1;
+              updateSeatedDebounce(ctx.obs, dtBw1);
+            }
+            let bwSetKc = 0;
+            let bwSawTopdownRing = false;
+            while (bwSetKc < Math.min(o.breakWindowSettleSec, 2.6) && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+              if (bwSetKc >= 0.8 && (matchTopdownHotwireSig(ctx) >= 0.60 || (ctx.obs.s1 === "in_vehicle" && Number(ctx.obs.qteCls) === 2 && !ctx.obs.engineRunning))) {
+                bwSawTopdownRing = true;
+                break;
+              }
+              yield { buttons: [], stage: "qte_mash_square", tag: "steal_break_window_settle" };
+              const dtBw2 = stepDt(ctx.obs);
+              bwSetKc += dtBw2;
+              const vBw2 = updateBoardCommercialGuard(ctx.obs, dtBw2);
+              if (vBw2) return vBw2;
+              if (updateSeatedDebounce(ctx.obs, dtBw2)) break;
+            }
+            // Red-Team P1 #1 (#2525): If smashing the window opened an in-cab top-down `(R)` ignition ring
+            // (`matchTopdownHotwireSig >= 0.60` or `qteCls === 2` while unignited), solve it via `qte_lockpick`
+            // instead of dropping the live ring and returning `steal_not_seated`!
+            const bwIgnRingNow = Boolean(
+              bwSawTopdownRing ||
+              matchTopdownHotwireSig(ctx) >= 0.60 ||
+              (ctx.obs && ctx.obs.s1 === "in_vehicle" && Number(ctx.obs.qteCls) === 2 && !ctx.obs.engineRunning)
+            );
+            let bwIgnRes = null;
+            if (bwIgnRingNow && toggles.doorLockpickQTE && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+              bwIgnRes = yield* ctx.call("qte_lockpick", Object.assign(
+                {
+                  isIgnitionAttempt: true,
+                  exitOnInVehicle: false,
+                  allowBlindIgnitionSweep: true,
+                  waitRingTimeoutSec: o.breakWindowIgnitionRingSec,
+                  timeoutSec: o.breakWindowIgnitionTimeoutSec,
+                },
+                o.lockpick || {}
+              ));
+              if ((bwIgnRes && (bwIgnRes.inCombat || bwIgnRes.knockdownDetected || bwIgnRes.reason === "aborted_in_combat" || bwIgnRes.reason === "aborted_knockdown_standup")) || isStealKnockdownNow(ctx.obs)) {
+                const kdBwI = Boolean((bwIgnRes && bwIgnRes.knockdownDetected) || isStealKnockdownNow(ctx.obs));
+                return {
+                  ok: false,
+                  reason: kdBwI ? "aborted_knockdown_standup" : "aborted_in_combat",
+                  knockdownDetected: kdBwI,
+                  inCombat: true,
+                  keyCloneDetected: true,
+                  hotwired: false,
+                  canceledLockpickUI: false,
+                  brokeWindow: true,
+                  lockpick: bwIgnRes,
+                };
+              }
+              if (bwIgnRes && (bwIgnRes.wantedOnFoot || bwIgnRes.reason === "aborted_wanted_on_foot")) {
+                return {
+                  ok: false,
+                  reason: "aborted_wanted_on_foot",
+                  wantedOnFoot: true,
+                  keyCloneDetected: true,
+                  hotwired: false,
+                  canceledLockpickUI: false,
+                  brokeWindow: true,
+                  lockpick: bwIgnRes,
+                };
+              }
+              if (bwIgnRes && (bwIgnRes.unsellableCommercialVetoed || bwIgnRes.ownRedSuvVetoed)) {
+                return {
+                  ok: false,
+                  reason: bwIgnRes.reason || "unsellable_commercial_lockpick_veto",
+                  unsellableCommercialVetoed: Boolean(bwIgnRes.unsellableCommercialVetoed),
+                  ownRedSuvVetoed: Boolean(bwIgnRes.ownRedSuvVetoed),
+                  keyCloneDetected: true,
+                  hotwired: false,
+                  canceledLockpickUI: false,
+                  brokeWindow: true,
+                  lockpick: bwIgnRes,
+                };
+              }
+              if (bwIgnRes && bwIgnRes.ok) {
+                let bwIgnSettle = 0;
+                while (bwIgnSettle < 1.8 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu") {
+                  yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
+                  const dtBwI = stepDt(ctx.obs);
+                  bwIgnSettle += dtBwI;
+                  if (updateSeatedDebounce(ctx.obs, dtBwI)) break;
+                }
+                if (checkSeatedNow(ctx.obs) || (ctx.obs && ctx.obs.s1 === "in_vehicle")) {
+                  return {
+                    ok: true,
+                    reason: "car_stolen",
+                    keyCloneDetected: true,
+                    hotwired: true,
+                    canceledLockpickUI: false,
+                    brokeWindow: true,
+                    breakWindowBypassed: false,
+                    lockpick: bwIgnRes,
+                  };
+                }
+              }
+            }
+            return {
+              ok: checkSeatedNow(ctx.obs),
+              reason: checkSeatedNow(ctx.obs) ? "car_stolen" : "steal_not_seated",
+              keyCloneDetected: true,
+              hotwired: Boolean(bwIgnRes && bwIgnRes.ok),
+              canceledLockpickUI: false,
+              brokeWindow: true,
+              breakWindowBypassed: false,
+              lockpick: bwIgnRes || kcLpRes,
+            };
+          }
+        }
       }
       return {
         ok: checkSeatedNow(ctx.obs),
@@ -720,6 +957,7 @@
           yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" };
           const dtK = stepDt(ctx.obs);
           kcHold += dtK;
+          sampleKeyCloneOcrFlags(ctx.obs);
           const vKc1 = updateBoardCommercialGuard(ctx.obs, dtK);
           if (vKc1) return vKc1;
           updateSeatedDebounce(ctx.obs, dtK);
@@ -730,6 +968,7 @@
           yield { buttons: [], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_settle" };
           const dtK2 = stepDt(ctx.obs);
           kcSettle += dtK2;
+          sampleKeyCloneOcrFlags(ctx.obs);
           const vKc2 = updateBoardCommercialGuard(ctx.obs, dtK2);
           if (vKc2) return vKc2;
           updateSeatedDebounce(ctx.obs, dtK2);
@@ -796,6 +1035,7 @@
         t += dt;
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+        if (hasBreakWindowPromptOcr(ctx.obs)) sawBreakWindowPrompt = true;
         const vWk1 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vWk1) return vWk1;
         updateSeatedDebounce(ctx.obs, dt);
@@ -810,6 +1050,7 @@
         t += dt;
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+        if (hasBreakWindowPromptOcr(ctx.obs)) sawBreakWindowPrompt = true;
         const vWk2 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vWk2) return vWk2;
         updateSeatedDebounce(ctx.obs, dt);
@@ -895,6 +1136,7 @@
         sampleTriMotion(ctx.obs);
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+        if (hasBreakWindowPromptOcr(ctx.obs)) sawBreakWindowPrompt = true;
         const vHt1 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vHt1) return vHt1;
         updateSeatedDebounce(ctx.obs, dt);
@@ -912,6 +1154,7 @@
         sampleTriMotion(ctx.obs);
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+        if (hasBreakWindowPromptOcr(ctx.obs)) sawBreakWindowPrompt = true;
         const vHt2 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vHt2) return vHt2;
         updateSeatedDebounce(ctx.obs, dt);
@@ -1087,9 +1330,11 @@
     if (lockpickConfirmedPeak && !ctx.obs.engineRunning && toggles.hotwireK3) {
       let bt = 0;
       const boardCap = Math.max(0, Number(o.postLockpickBoardSec) || 0);
-      while (bt < boardCap && !ctx.obs.engineRunning && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
+      while (bt < boardCap && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
         yield { buttons: [], stage: "qte_mash_circle", tag: "steal_post_lockpick_board" };
-        bt += safeDt(ctx.obs);
+        const bdt = stepDt(ctx.obs);
+        bt += bdt;
+        updateSeatedDebounce(ctx.obs, bdt);
       }
       if (isStealCombatNow(ctx.obs)) {
         return {
@@ -1340,6 +1585,7 @@
     // Hard `□` break-window veto whenever `複製鑰匙` / `鑰匙複製器` was seen at any point during wake/hold/lockpick!
     // Retry `△` (`pos:steal_key_clone_tri`, 2.2s) -> break settle as soon as `(R)` ring opens -> ALWAYS call `qte_lockpick`!
     if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+    if (hasBreakWindowPromptOcr(ctx.obs)) sawBreakWindowPrompt = true;
     if (!checkSeatedNow(ctx.obs) && sawKeyClonePrompt && (skipLockpickForBreakWindow || lockpickTimedOut)) {
       let kcRetryHold = 0;
       const kcRetryHoldCap = 2.2;
@@ -1347,6 +1593,7 @@
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" };
         const dtKr = stepDt(ctx.obs);
         kcRetryHold += dtKr;
+        sampleKeyCloneOcrFlags(ctx.obs);
         updateSeatedDebounce(ctx.obs, dtKr);
       }
       let kcRetrySettle = 0;
@@ -1355,6 +1602,7 @@
         yield { buttons: [], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_settle" };
         const dtKs = stepDt(ctx.obs);
         kcRetrySettle += dtKs;
+        sampleKeyCloneOcrFlags(ctx.obs);
         updateSeatedDebounce(ctx.obs, dtKs);
       }
       const kcSolvedRetry = yield* trySolveKeyCloneRingAndSeat();
