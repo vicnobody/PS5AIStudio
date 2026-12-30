@@ -8,6 +8,8 @@
 //   4. Structural `0.0000%` `r2 + l2` mutual exclusion + `0 NaN` + shared `<= 3.90s / 15.0s` (hard <=4.30s live) sliding reverse budget.
 (function () {
   const DWA_ARC_STEER7 = [-1.0, -0.654, -0.327, 0.0, 0.327, 0.654, 1.0];
+  const SHARED_REV_BURST_CAP_SEC = 2.25;
+  const SHARED_REV_BURST_COOLDOWN_SEC = 0.75;
   const SHARED_REV_15S_LIMIT_SEC = 3.80;
   const SHARED_REV_15S_HARD_CAP_SEC = 3.90;
 
@@ -466,14 +468,29 @@
     return enforceDriveMutex(out);
   }
 
-  // Shared 15.0s sliding-window reverse budget (`<= 3.80s` soft / `<= 3.90s` hard cap across all driving/survival skills,
-  // keeping live 60Hz inter-tick-held `rev15sMax <= 4.30s` with >=0.40s quantization headroom!)
+  // Shared 15.0s sliding-window reverse budget (`<= 3.80s` soft / `<= 3.90s` hard cap) +
+  // ONE shared continuous-reverse burst cap (`<= 2.25s` -> mandatory `>= 0.75s` non-reverse cooldown) across ALL
+  // driving & survival callers (`evade_police_sf`, `v230_driving_supervisor`, `unified_lattice_mpc`)!
   function getSharedRevWindowState() {
     let st = globalThis.__FSM_REV_WIN_STATE__;
     if (!st || typeof st !== "object" || !Array.isArray(st.events)) {
-      st = { events: [], clockSec: 0.0, cumSec: 0.0, lastObsTSec: null, lastStepDt: 0.05 };
+      st = {
+        events: [],
+        clockSec: 0.0,
+        cumSec: 0.0,
+        lastObsTSec: null,
+        lastWallMs: null,
+        lastStepDt: 0.05,
+        burstSec: 0.0,
+        burstCooldownSec: 0.0,
+        nonRevGapSec: 0.0,
+      };
       globalThis.__FSM_REV_WIN_STATE__ = st;
     }
+    if (!Number.isFinite(Number(st.burstSec))) st.burstSec = 0.0;
+    if (!Number.isFinite(Number(st.burstCooldownSec))) st.burstCooldownSec = 0.0;
+    if (!Number.isFinite(Number(st.nonRevGapSec))) st.nonRevGapSec = 0.0;
+    if (st.lastWallMs === undefined) st.lastWallMs = null;
     return st;
   }
 
@@ -487,17 +504,45 @@
       if (st.lastObsTSec !== null && Number.isFinite(Number(st.lastObsTSec))) {
         const delta = tVal - Number(st.lastObsTSec);
         if (delta < -0.5) {
-          // New episode / clip `tSec` reset -> flush stale reverse window cleanly
+          // New episode / clip `tSec` reset -> flush stale reverse window & burst cleanly
           st.events = [];
           st.cumSec = 0.0;
+          st.burstSec = 0.0;
+          st.burstCooldownSec = 0.0;
+          st.nonRevGapSec = 0.0;
+        } else if (Math.abs(delta) < 1e-6) {
+          // Duplicate prune on the exact same `obs.tSec` tick -> ZERO double-advance!
+          clockAdvanceDt = 0.0;
         } else if (delta >= 0.005 && delta <= 600.0) {
-          // Advance sliding-window clock across full wall-clock gaps (e.g. 20s Pause Map / hotwire / on_foot),
-          // while keeping per-tick reverse logging clamped to a single real driving step (`<= 0.25s`)!
           clockAdvanceDt = delta;
           stepTickDt = clamp(delta <= 0.50 ? delta : readFinite(dtIn, 0.05), 0.005, 0.25);
+          if (delta >= 0.75) {
+            st.burstSec = 0.0;
+            st.burstCooldownSec = Math.max(0.0, st.burstCooldownSec - delta);
+            st.nonRevGapSec = delta;
+          }
         }
       }
       st.lastObsTSec = tVal;
+      st.lastWallMs = null;
+    } else if (typeof Date !== "undefined" && typeof Date.now === "function") {
+      // Live PS5 JSC lacks `obs.tSec`: use real wall-clock delta when ticks run at live cadence (`>= 8ms`)
+      // so nominal 60Hz `obs.dt=0.0167` never under-counts a 39Hz live reverse burst (`E306 c03` 5.63s cure!),
+      // while fast offline unit tests (`< 8ms/tick`) stay 100% deterministic using `nomDt`!
+      const nowMs = Date.now();
+      if (st.lastWallMs !== null && Number.isFinite(Number(st.lastWallMs))) {
+        const wallDelta = (nowMs - Number(st.lastWallMs)) / 1000.0;
+        if (wallDelta >= 0.008 && wallDelta <= 600.0) {
+          if (wallDelta > clockAdvanceDt) clockAdvanceDt = wallDelta;
+          if (wallDelta <= 0.50 && wallDelta > stepTickDt) stepTickDt = clamp(wallDelta, 0.005, 0.25);
+          if (wallDelta >= 0.75) {
+            st.burstSec = 0.0;
+            st.burstCooldownSec = Math.max(0.0, st.burstCooldownSec - wallDelta);
+            st.nonRevGapSec = wallDelta;
+          }
+        }
+      }
+      st.lastWallMs = nowMs;
     }
     st.lastStepDt = stepTickDt;
     st.clockSec = readFinite(st.clockSec, 0.0) + clockAdvanceDt;
@@ -517,10 +562,92 @@
     const dt = clamp(Math.max(rawDt, readFinite(st.lastStepDt, rawDt)), 0.005, 0.25);
     st.events.push({ t: st.clockSec, dt: dt });
     st.cumSec = readFinite(st.cumSec, 0.0) + dt;
+    st.burstSec = readFinite(st.burstSec, 0.0) + dt;
+    st.nonRevGapSec = 0.0;
     return st.cumSec;
   }
 
+  function recordSharedNonRevTick(dtIn) {
+    const st = getSharedRevWindowState();
+    const rawDt = clamp(readFinite(dtIn, 0.05), 0.005, 0.25);
+    const dt = clamp(Math.max(rawDt, readFinite(st.lastStepDt, rawDt)), 0.005, 0.25);
+    st.nonRevGapSec = readFinite(st.nonRevGapSec, 0.0) + dt;
+    if ((st.nonRevGapSec + 1e-6) >= 0.35) {
+      st.burstSec = 0.0;
+    }
+    if (st.burstCooldownSec > 0) {
+      st.burstCooldownSec = Math.max(0.0, st.burstCooldownSec - dt);
+    }
+    return st;
+  }
+
+  function enforceSharedRevCap(dtIn, obsTSec, isRevNow, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const st = o.skipPrune === true ? getSharedRevWindowState() : pruneSharedRevWindow(dtIn, obsTSec);
+    const rawDt = clamp(readFinite(dtIn, 0.05), 0.005, 0.25);
+    const stepDt = clamp(Math.max(rawDt, readFinite(st.lastStepDt, rawDt)), 0.005, 0.25);
+    const burstCap = Number.isFinite(Number(o.burstCapSec)) ? Number(o.burstCapSec) : SHARED_REV_BURST_CAP_SEC;
+    const hard15sCap = Number.isFinite(Number(o.hard15sCapSec)) ? Number(o.hard15sCapSec) : SHARED_REV_15S_HARD_CAP_SEC;
+    if (!isRevNow) {
+      recordSharedNonRevTick(stepDt);
+      return {
+        allowed: true,
+        cut: false,
+        reason: null,
+        burstSec: st.burstSec,
+        burstCooldownSec: st.burstCooldownSec,
+        cumSec: st.cumSec,
+      };
+    }
+    if (st.burstCooldownSec > 1e-6) {
+      recordSharedNonRevTick(stepDt);
+      return {
+        allowed: false,
+        cut: true,
+        reason: "burst_cooldown",
+        burstSec: st.burstSec,
+        burstCooldownSec: st.burstCooldownSec,
+        cumSec: st.cumSec,
+      };
+    }
+    if ((readFinite(st.burstSec, 0.0) + stepDt) > (burstCap + 1e-6)) {
+      st.burstSec = 0.0;
+      st.burstCooldownSec = Math.max(readFinite(st.burstCooldownSec, 0.0), SHARED_REV_BURST_COOLDOWN_SEC);
+      st.nonRevGapSec = stepDt;
+      return {
+        allowed: false,
+        cut: true,
+        reason: "burst_cap",
+        burstSec: st.burstSec,
+        burstCooldownSec: st.burstCooldownSec,
+        cumSec: st.cumSec,
+      };
+    }
+    if ((readFinite(st.cumSec, 0.0) + stepDt) > (hard15sCap + 1e-6)) {
+      recordSharedNonRevTick(stepDt);
+      return {
+        allowed: false,
+        cut: true,
+        reason: "window_15s_cap",
+        burstSec: st.burstSec,
+        burstCooldownSec: st.burstCooldownSec,
+        cumSec: st.cumSec,
+      };
+    }
+    recordSharedRevTick(stepDt);
+    return {
+      allowed: true,
+      cut: false,
+      reason: null,
+      burstSec: st.burstSec,
+      burstCooldownSec: st.burstCooldownSec,
+      cumSec: st.cumSec,
+    };
+  }
+
   globalThis.__FSM_BEV_CBF__ = {
+    SHARED_REV_BURST_CAP_SEC: SHARED_REV_BURST_CAP_SEC,
+    SHARED_REV_BURST_COOLDOWN_SEC: SHARED_REV_BURST_COOLDOWN_SEC,
     SHARED_REV_15S_LIMIT_SEC: SHARED_REV_15S_LIMIT_SEC,
     SHARED_REV_15S_HARD_CAP_SEC: SHARED_REV_15S_HARD_CAP_SEC,
     computeFinalBevSafetyCBF: computeFinalBevSafetyCBF,
@@ -529,5 +656,7 @@
     getSharedRevWindowState: getSharedRevWindowState,
     pruneSharedRevWindow: pruneSharedRevWindow,
     recordSharedRevTick: recordSharedRevTick,
+    recordSharedNonRevTick: recordSharedNonRevTick,
+    enforceSharedRevCap: enforceSharedRevCap,
   };
 })();

@@ -6428,10 +6428,18 @@
                 )
               );
               if (mpcGridG !== null || indoorGarageG || mpcSummaryFallbackG) {
+                const cbfStateG = (optHelpersG && typeof optHelpersG.getSharedRevWindowState === "function")
+                  ? optHelpersG.getSharedRevWindowState()
+                  : null;
                 const mpcActG = MPC_G.planLatticeMPC(
-                  Object.assign({}, ctx.obs, { dt: gdtPre, egoSpeed: egoGHas ? egoGSpd : 0.0 }),
+                  Object.assign({}, ctx.obs, {
+                    dt: gdtPre,
+                    egoSpeed: egoGHas ? egoGSpd : 0.0,
+                    extRevBurstSec: cbfStateG ? (Number(cbfStateG.burstSec) || 0.0) : 0.0,
+                    extRevCooldownSec: cbfStateG ? (Number(cbfStateG.burstCooldownSec) || 0.0) : 0.0,
+                  }),
                   getawayMpcState,
-                  { indoorGarage: indoorGarageG, maxCruiseStepLx: 0.14, enableRearPeek: false }
+                  { indoorGarage: indoorGarageG, maxCruiseStepLx: 0.14, enableRearPeek: false, enforceSharedRevBurstCap: true }
                 );
                 const mTagG = String(mpcActG && mpcActG.tag ? mpcActG.tag : "pos:mpc_steal_getaway");
                 if (mTagG.indexOf("pos:mpc_reset:") !== 0) {
@@ -6550,6 +6558,20 @@
                   } else if ((minClrG < 5.5 || (bevG.cmdArcBlocked === true && cCG < 5.5)) && getawayOutR2 > 0.35) {
                     getawayOutR2 = 0.35;
                   }
+                }
+              }
+              if (optHelpersG && typeof optHelpersG.enforceSharedRevCap === "function") {
+                const gRevCap = optHelpersG.enforceSharedRevCap(
+                  gdtPre,
+                  ctx.obs ? ctx.obs.tSec : undefined,
+                  Boolean(getawayMpcRevExempt && getawayOutL2 > 0.05),
+                  { hard15sCapSec: 3.90 }
+                );
+                if (gRevCap && gRevCap.cut) {
+                  getawayOutL2 = 0.0;
+                  getawayOutR2 = 0.0;
+                  const gBfcCap = (bevG && Number.isFinite(Number(bevG.bestFwdClearM))) ? Number(bevG.bestFwdClearM) : 0.0;
+                  getawayTag = gBfcCap >= 4.0 ? "pos:mpc_rev_stop" : "pos:mpc_clearance_hold";
                 }
               }
               if (getawayOutL2 > 0.05) getawayOutR2 = 0.0;

@@ -34771,6 +34771,205 @@ test("632. FSM v230h (E305 c01/c02/c04/c06/c07): (a) stale decaying persistent-g
   }
 });
 
+test("FSM v230h.1 (#2484 E306 P0/P1 Cures): (a) shared 2.25s continuous-reverse burst cap + 0.75s cooldown + 3.90s/15s cap across evade_police_sf -> v230_driving_supervisor, (b) menu_visual_atlas dark-highlight Slot 5 lock with false railHi (0 ping-pong), (c) c06 40s mpc_clearance_hold open-rear escape & wedged bailout, (d) c04 car-roof on_foot 0 r2 leak", () => {
+  // (a) Shared continuous-reverse burst cap (`<= 2.25s` -> mandatory `>= 0.75s` non-reverse cooldown) + `<= 3.90s/15s` cap!
+  {
+    const hCap = createHost();
+    const CBF = hCap.sandbox.__FSM_BEV_CBF__;
+    assert.ok(CBF && typeof CBF.enforceSharedRevCap === "function", "bev_safety_cbf must export enforceSharedRevCap");
+    let burstRun = 0, maxBurst = 0, cooldownBlocks = 0, totalRev = 0;
+    for (let i = 0; i < 160; i++) {
+      const t = Number((i * 0.05).toFixed(3));
+      const g = CBF.enforceSharedRevCap(0.05, t, true);
+      if (g.allowed) {
+        burstRun += 0.05;
+        totalRev += 0.05;
+        if (burstRun > maxBurst) maxBurst = burstRun;
+      } else {
+        if (g.reason === "burst_cooldown") cooldownBlocks++;
+        burstRun = 0;
+      }
+    }
+    assert.ok(maxBurst <= 2.30, `shared continuous reverse burst MUST stay <= 2.30s, got ${maxBurst.toFixed(2)}s`);
+    assert.ok(cooldownBlocks >= 10, `mandatory >=0.75s burst cooldown MUST block >=10 ticks (0.5s+), got ${cooldownBlocks}`);
+    assert.ok(totalRev <= 3.95, `shared 15s reverse budget MUST stay <= 3.95s, got ${totalRev.toFixed(2)}s`);
+  }
+
+  // (b) `menu_visual_atlas` E306 c02 dark-highlight Slot 5 (`ACT=0.566, UNS=0.327`) with false `railHi` on Slot 1!
+  {
+    let curSlot = 0, expanded = false, steps = 0, pingPongs = 0, lastDir = "";
+    const matcher = (roi, sig) => {
+      if (!sig || !roi) return 0.0;
+      const id = String(sig.id || "");
+      const cy = Array.isArray(roi) ? 0.5 * (Number(roi[1]) + Number(roi[3])) : 0;
+      if (id === "rail_cursor_hi") {
+        const tCy = (curSlot === 5) ? 0.1834 : (0.1292 + curSlot * 0.0525);
+        return Math.abs(cy - tCy) <= 0.022 ? (curSlot === 5 ? 0.45 : 0.72) : 0.10;
+      }
+      if (id.indexOf("map_cat_vehicles") >= 0) {
+        const isUns = sig.polarity === "unselected" || id.indexOf("_combined") >= 0 || id.indexOf("_uns") >= 0;
+        if (Math.abs(cy - 0.3917) <= 0.020) return curSlot === 5 ? (isUns ? 0.327 : 0.566) : (isUns ? 0.82 : 0.31);
+        if (Math.abs(cy - 0.1834) <= 0.020) return isUns ? 0.722 : 0.315;
+        if (Math.abs(cy - 0.3375) <= 0.020) return isUns ? 0.710 : 0.351;
+        return isUns ? 0.66 : 0.30;
+      }
+      if (expanded && id.indexOf("map_sub_paynspray") >= 0 && Math.abs(cy - 0.2500) <= 0.025 && sig.polarity === "active") return 0.86;
+      return 0.0;
+    };
+    const hM = createHost({ matcher, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+    hM.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 12.0 });
+    let res = null, prevTag = "";
+    for (let i = 0; i < 140; i++) {
+      const r = hM.tick(makeObs({ dt: 0.10, s1: "map", v3LiveOCRSample: expanded ? ["載具", "給點顏色噴漆店"] : ["重新置", "新增標記", "離開"] }));
+      if (r.done) { res = r.result; break; }
+      if (r.action.tag === "pos:menu_atlas_rail_nav" && prevTag !== "pos:menu_atlas_rail_nav") {
+        const dir = Array.isArray(r.action.buttons) ? r.action.buttons[0] : "";
+        steps++;
+        if (lastDir && dir && dir !== lastDir) pingPongs++;
+        if (dir === "dpad_down") curSlot = Math.min(8, curSlot + 1);
+        else if (dir === "dpad_up") curSlot = Math.max(0, curSlot - 1);
+        lastDir = dir;
+      }
+      if (r.action.tag === "pos:menu_atlas_expand_cat") expanded = true;
+      prevTag = r.action.tag;
+    }
+    assert.ok(res && res.ok === true, `E306 c02 dark-highlight Slot 5 MUST lock 載具 and succeed, got ${JSON.stringify(res)}`);
+    assert.equal(pingPongs, 0, `dark-highlight Slot 5 MUST lock with 0 ping-pongs, got ${pingPongs}`);
+    assert.ok(steps <= 6, `expected <= 6 rail steps to Slot 5, got ${steps}`);
+  }
+
+  // (c) E306 c06 dead-stopped `mpc_clearance_hold` with open BEV `rev3=[2.5, 1.75, 1.75]` escapes left-rear in <= 3.0s!
+  {
+    const h6 = createHost();
+    const g = new Uint8Array(112 * 64).fill(15);
+    for (let c = 20; c <= 44; c++) g[74 * 64 + c] = 80;
+    for (let rIdx = 70; rIdx <= 95; rIdx++) { g[rIdx * 64 + 36] = 80; g[rIdx * 64 + 37] = 80; }
+    h6.start("opt_a_toggle_shield", { durationSec: 18.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let firstRevT = null, leftRevTicks = 0, bailReason = "";
+    for (let i = 0; i < 320; i++) {
+      const r = h6.tick(makeObs({
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.08, flowMagMean: 0.0065, egoSpeed: 0.0,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid: g, gridH: 112, gridW: 64,
+          bestFwdClearM: 1.25, cmdArcClearM: 1.25, cmdArcBlocked: true, frontStaticMax: 0.96, staticCells: 2200,
+          fwdArcClearM: [1.25, 1.5, 1.5, 1.5, 1.25, 1.5, 1.25], bestRevClearM: 2.5, revArcClearM: [2.5, 1.75, 1.75],
+        },
+      }));
+      if (r.done) { bailReason = String((r.result && r.result.reason) || ""); break; }
+      if (r.action.tag === "pos:mpc_gentle_reverse" && Number(r.action.l2 || 0) > 0.05) {
+        if (firstRevT === null) firstRevT = i * 0.05;
+        if (Number(r.action.lx || 0) < -0.20) leftRevTicks++;
+      }
+    }
+    assert.ok(firstRevT !== null && firstRevT <= 3.0, `c06 hold freeze with rev=2.5m MUST reverse <= 3.0s, got ${firstRevT}`);
+    assert.ok(leftRevTicks >= 15, `c06 hold escape MUST steer left-rear away from right fence post, got ${leftRevTicks}`);
+    assert.equal(bailReason, "vehicle_wedged_abandoned", `persistent wedged hold after 2 reverse attempts MUST bail cleanly, got ${bailReason}`);
+  }
+
+  // (d) E306 c04 on-foot car-roof vaulting (`s1="on_foot"`, `eVis` flickering `0.32`, `engineRunning=false`) -> 0 `r2 > 0.05`!
+  {
+    const h4 = createHost();
+    h4.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: false });
+    let onFootR2 = 0, sprints = 0;
+    for (let i = 0; i < 60; i++) {
+      const roofFlicker = (i >= 10 && i <= 14) || (i >= 24 && i <= 26);
+      const r = h4.tick(makeObs({
+        dt: 0.05, s1: (i === 12) ? "in_vehicle" : "on_foot", engineRunning: false, isWanted: true, wantedLevel: 1,
+        vehFrac: roofFlicker ? 0.36 : 0.30, minimapGpsConf: 0.22, gpsDetected: true,
+        traffic: { egoCarVisible: roofFlicker, egoCarCoverage: roofFlicker ? 0.32 : 0.11 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeedMps: 0.0, bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      }));
+      if (r.done) break;
+      if (i !== 12 && Number(r.action.r2 || 0) > 0.05) onFootR2++;
+      if (r.action.tag === "pos:evade_police_sprint") sprints++;
+    }
+    assert.equal(onFootR2, 0, `c04 on-foot car-roof vaulting MUST emit 0 r2 > 0.05 ticks, got ${onFootR2}`);
+    assert.ok(sprints >= 35, `c04 on-foot car-roof vaulting MUST sprint cleanly, got ${sprints}`);
+  }
+
+  // (e) Red-Team #2491 P1 #1: Static dark distractor at Slot 7 (`ACT=0.54, UNS=0.22` unchanged since rStep=0)
+  // MUST NOT hijack `darkHighlightActiveWinner` at rStep=4 (`Slot 4`) — cursor MUST step to Slot 5 and expand Slot 5!
+  {
+    let curSlot = 0, expanded = false, expandedAtSlot = -1, steps = 0, pingPongs = 0, lastDir = "";
+    const matcher = (roi, sig) => {
+      if (!sig || !roi) return 0.0;
+      const id = String(sig.id || "");
+      const cy = Array.isArray(roi) ? 0.5 * (Number(roi[1]) + Number(roi[3])) : 0;
+      if (id === "rail_cursor_hi") {
+        const tCy = 0.1292 + curSlot * 0.0525;
+        return Math.abs(cy - tCy) <= 0.022 ? 0.75 : 0.10;
+      }
+      if (id.indexOf("map_cat_vehicles") >= 0) {
+        const isUns = sig.polarity === "unselected" || id.indexOf("_combined") >= 0 || id.indexOf("_uns") >= 0;
+        // Real 載具 at Slot 5 (cy=0.3917)
+        if (Math.abs(cy - 0.3917) <= 0.020) return curSlot === 5 ? (isUns ? 0.327 : 0.566) : (isUns ? 0.82 : 0.31);
+        // Static dark distractor at Slot 7 (cy=0.4958) unchanged since rStep=0
+        if (Math.abs(cy - 0.4958) <= 0.020) return isUns ? 0.22 : 0.54;
+        return isUns ? 0.62 : 0.30;
+      }
+      if (expanded && expandedAtSlot === 5 && id.indexOf("map_sub_paynspray") >= 0 && Math.abs(cy - 0.2500) <= 0.025 && sig.polarity === "active") return 0.86;
+      return 0.0;
+    };
+    const hDist = createHost({ matcher, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+    hDist.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 12.0 });
+    let res = null, prevTag = "";
+    for (let i = 0; i < 140; i++) {
+      const r = hDist.tick(makeObs({ dt: 0.10, s1: "map", v3LiveOCRSample: (expanded && expandedAtSlot === 5) ? ["載具", "給點顏色噴漆店"] : ["重新置", "新增標記", "離開"] }));
+      if (r.done) { res = r.result; break; }
+      if (r.action.tag === "pos:menu_atlas_rail_nav" && prevTag !== "pos:menu_atlas_rail_nav") {
+        const dir = Array.isArray(r.action.buttons) ? r.action.buttons[0] : "";
+        steps++;
+        if (lastDir && dir && dir !== lastDir) pingPongs++;
+        if (dir === "dpad_down") curSlot = Math.min(8, curSlot + 1);
+        else if (dir === "dpad_up") curSlot = Math.max(0, curSlot - 1);
+        lastDir = dir;
+      }
+      if (r.action.tag === "pos:menu_atlas_expand_cat") {
+        if (!expanded) expandedAtSlot = curSlot;
+        expanded = true;
+      }
+      prevTag = r.action.tag;
+    }
+    assert.equal(expandedAtSlot, 5, `static dark distractor at Slot 7 MUST NOT expand at Slot 4; expected Slot 5, got ${expandedAtSlot}`);
+    assert.equal(pingPongs, 0, `expected 0 ping-pongs with Slot 7 distractor, got ${pingPongs}`);
+    assert.ok(res && res.ok === true, `expected menu ok with Slot 7 distractor, got ${JSON.stringify(res)}`);
+  }
+
+  // (f) Red-Team #2491 P1 #2: Cross-car `__V230_HOLD_*` reset — Car #1 exhausts hold-rev attempts (`2`, `4.0s`),
+  // `steal_car` boards fresh Car #2 -> MUST clear `__V230_HOLD_*` so Car #2 executes open-rear reverse instead of
+  // skipping reverse and immediately abandoning at 3.65s!
+  {
+    const hCar2 = createHost();
+    hCar2.sandbox.__V230_HOLD_REV_ATTEMPTS__ = 2;
+    hCar2.sandbox.__V230_HOLD_FREEZE_SEC__ = 4.0;
+    hCar2.start("steal_car", { requireSeatedConfirm: false });
+    hCar2.tick(makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: true }));
+    assert.equal(hCar2.sandbox.__V230_HOLD_REV_ATTEMPTS__, 0, "steal_car MUST clear __V230_HOLD_REV_ATTEMPTS__ on fresh car");
+    assert.equal(hCar2.sandbox.__V230_HOLD_FREEZE_SEC__, 0, "steal_car MUST clear __V230_HOLD_FREEZE_SEC__ on fresh car");
+    const g2 = new Uint8Array(112 * 64).fill(15);
+    for (let c = 20; c <= 44; c++) g2[74 * 64 + c] = 80;
+    for (let rIdx = 70; rIdx <= 95; rIdx++) { g2[rIdx * 64 + 36] = 80; g2[rIdx * 64 + 37] = 80; }
+    hCar2.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let car2RevTicks = 0, car2EarlyBail = false;
+    for (let i = 0; i < 110; i++) {
+      const r = hCar2.tick(makeObs({
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.08, flowMagMean: 0.0065, egoSpeed: 0.0,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid: g2, gridH: 112, gridW: 64,
+          bestFwdClearM: 1.25, cmdArcClearM: 1.25, cmdArcBlocked: true, frontStaticMax: 0.96, staticCells: 2200,
+          fwdArcClearM: [1.25, 1.5, 1.5, 1.5, 1.25, 1.5, 1.25], bestRevClearM: 2.5, revArcClearM: [2.5, 1.75, 1.75],
+        },
+      }));
+      if (r.done) { car2EarlyBail = true; break; }
+      if (r.action.tag === "pos:mpc_gentle_reverse" && Number(r.action.l2 || 0) > 0.05) car2RevTicks++;
+    }
+    assert.ok(car2RevTicks >= 15, `fresh Car #2 MUST execute open-rear reverse (>=15 ticks), got ${car2RevTicks}`);
+    assert.equal(car2EarlyBail, false, "fresh Car #2 MUST NOT early-bail at 3.65s from Car #1 stale hold globals");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -1262,6 +1262,8 @@
       let railOscCount = 0;
       const seenSlotActives = {};
       const seenSlotYs = {};
+      const minSeenSlotAct = {};
+      const maxSeenSlotUns = {};
 
       for (let rStep = 0; rStep < 14 && elapsed < maxTotalSec - 2.0; rStep++) {
         if (isSmartphoneOpenAtlas()) {
@@ -1294,21 +1296,72 @@
 
         // Arrival check 1: active dark-on-white rail icon signature locked at cursor!
         // Arrival check 2: cursor stepped onto the exact Y coordinate where unselected white-on-dark icon was spotted (>=0.65)!
-        // Arrival check 3 (v172-atlas-polarity-cure #1404/#1405 E201 c02/c03 + v175 #1466/#1468):
-        // On muted dark-gray rail highlights where RAIL_CURSOR_HI_SIG misses (`railHi.valid=false`) AND activeScore
-        // lands ~0.585 (< 0.80 threshold), the previously spotted unselected icon at `lockedRailSlot` (`UNS >= 0.65`)
-        // undergoes a sharp polarity flip (`UNS <= lockedPeakUns - 0.16 && ACT >= 0.48 && (ACT >= lockedBaseAct + 0.10 || ACT >= 0.55)`)!
+        // Arrival check 3 (v172-atlas-polarity-cure #1404/#1405 + FSM v230h.1 #2484 E306 c02/c05 dark-highlight Slot 5 cure!):
+        // On muted/dark rail highlights (`luma=0.190` at Slot 5 in E306 c02/c05), `RAIL_CURSOR_HI_SIG` can falsely
+        // match a bright unselected icon at another slot (`Slot 1`/`Slot 4`), while `lockedRailSlot` plunges in UNS
+        // (`>= -0.22`) and surges to the unmistakable `#1` highest ACT across all 9 rail slots (margin `>= +0.10`)!
+        let bestLiveActSlot = -1, bestLiveActSc = 0, secondLiveActSc = 0;
+        if (Array.isArray(cScan.slotScores)) {
+          for (let lsi = 0; lsi < cScan.slotScores.length; lsi++) {
+            const lAct = Number(cScan.slotScores[lsi] && cScan.slotScores[lsi].activeScore) || 0;
+            const lUns = Number(cScan.slotScores[lsi] && cScan.slotScores[lsi].unselectedScore) || 0;
+            if (!Number.isFinite(minSeenSlotAct[lsi]) || lAct < minSeenSlotAct[lsi]) minSeenSlotAct[lsi] = lAct;
+            if (!Number.isFinite(maxSeenSlotUns[lsi]) || lUns > maxSeenSlotUns[lsi]) maxSeenSlotUns[lsi] = lUns;
+            if (lAct > bestLiveActSc) {
+              secondLiveActSc = bestLiveActSc;
+              bestLiveActSc = lAct;
+              bestLiveActSlot = lsi;
+            } else if (lAct > secondLiveActSc) {
+              secondLiveActSc = lAct;
+            }
+          }
+        }
+        const liveBestActMargin = bestLiveActSc - secondLiveActSc;
         const convergedOnLockedY = lockedRailY > 0 && railHi.valid && Math.abs(railHi.y - lockedRailY) <= 0.032;
         const lockedSlotData = (lockedRailSlot >= 0 && Array.isArray(cScan.slotScores) && cScan.slotScores[lockedRailSlot])
           ? cScan.slotScores[lockedRailSlot]
           : null;
-        const polarityFlippedOnLockedSlot = Boolean(
+        const lockedSlotStrongDarkFlip = Boolean(
           lockedSlotData &&
           lockedPeakUns >= 0.65 &&
-          (!railHi.valid || (lockedRailY > 0 && Math.abs(railHi.y - lockedRailY) <= 0.036)) &&
-          lockedSlotData.unselectedScore <= lockedPeakUns - 0.16 &&
-          lockedSlotData.activeScore >= 0.48 &&
-          (lockedSlotData.activeScore >= lockedBaseAct + 0.10 || lockedSlotData.activeScore >= 0.55)
+          lockedSlotData.unselectedScore <= lockedPeakUns - 0.22 &&
+          lockedSlotData.activeScore >= 0.50 &&
+          lockedSlotData.activeScore >= lockedBaseAct + 0.14 &&
+          bestLiveActSlot === lockedRailSlot &&
+          liveBestActMargin >= 0.10
+        );
+        const polarityFlippedOnLockedSlot = Boolean(
+          lockedSlotData &&
+          lockedPeakUns >= 0.65 && (
+            (
+              (!railHi.valid || (lockedRailY > 0 && Math.abs(railHi.y - lockedRailY) <= 0.036)) &&
+              lockedSlotData.unselectedScore <= lockedPeakUns - 0.16 &&
+              lockedSlotData.activeScore >= 0.48 &&
+              (lockedSlotData.activeScore >= lockedBaseAct + 0.10 || lockedSlotData.activeScore >= 0.55)
+            ) ||
+            lockedSlotStrongDarkFlip
+          )
+        );
+        // Arrival check 5 (FSM v230h.1 #2484 + Red-Team #2491 P1 #1 — E306 c02/c05 dark-highlight Slot 5):
+        // Never override a known `lockedRailSlot` with a different slot, and when `lockedRailSlot < 0`, require a
+        // genuine polarity flip relative to `rStep=0..rStep` baselines (`minSeenSlotAct <= ACT - 0.10` and
+        // `maxSeenSlotUns >= UNS + 0.15`) so static dark distractors on other slots NEVER trigger wrong-slot expand!
+        const liveBestSlotData = (bestLiveActSlot >= 0 && Array.isArray(cScan.slotScores)) ? cScan.slotScores[bestLiveActSlot] : null;
+        const bestLiveSlotFlipped = Boolean(
+          liveBestSlotData &&
+          Number.isFinite(minSeenSlotAct[bestLiveActSlot]) &&
+          Number.isFinite(maxSeenSlotUns[bestLiveActSlot]) &&
+          minSeenSlotAct[bestLiveActSlot] <= bestLiveActSc - 0.10 &&
+          maxSeenSlotUns[bestLiveActSlot] >= liveBestSlotData.unselectedScore + 0.15
+        );
+        const darkHighlightActiveWinner = Boolean(
+          rStep >= 1 &&
+          liveBestSlotData &&
+          bestLiveActSc >= 0.52 &&
+          liveBestActMargin >= 0.14 &&
+          liveBestSlotData.unselectedScore <= 0.45 &&
+          (lockedRailSlot < 0 || lockedRailSlot === bestLiveActSlot) &&
+          (lockedRailSlot === bestLiveActSlot || bestLiveSlotFlipped)
         );
         // Arrival check 4 (FSM v230d #2426 Fix 1 — E300 c02 rain/dusk best-slot active-margin lock):
         // After visiting >= 5 distinct rail slots (or >= 6 steps with a reversal), if one slot clearly dominates
@@ -1341,19 +1394,22 @@
           lockedRailY = seenSlotYs[bestActSlot];
           lockedRailSlot = bestActSlot;
         }
-        if (cScan.isHighlighted || convergedOnLockedY || polarityFlippedOnLockedSlot || lockedByBestActiveMargin) {
+        if (cScan.isHighlighted || convergedOnLockedY || polarityFlippedOnLockedSlot || darkHighlightActiveWinner || lockedByBestActiveMargin) {
           railLocked = true;
-          const lockedTag = lockedByBestActiveMargin && !cScan.isHighlighted && !convergedOnLockedY && !polarityFlippedOnLockedSlot
+          const lockedTag = lockedByBestActiveMargin && !cScan.isHighlighted && !convergedOnLockedY && !polarityFlippedOnLockedSlot && !darkHighlightActiveWinner
             ? ("rail_locked_best_active_margin:" + catEntry.id + "@slot" + bestActSlot + "(act=" + bestActSc.toFixed(2) + ",mrg=" + (bestActSc - secondActSc).toFixed(2) + ")")
             : (polarityFlippedOnLockedSlot && !cScan.isHighlighted && !convergedOnLockedY
               ? ("rail_locked_polarity_flip:" + catEntry.id + "@slot" + lockedRailSlot + "(uns=" + lockedSlotData.unselectedScore.toFixed(2) + ",act=" + lockedSlotData.activeScore.toFixed(2) + ")")
-              : ("rail_locked:" + catEntry.id + "@slot" + (railHi.slot >= 0 ? railHi.slot : cScan.targetSlot)));
+              : (darkHighlightActiveWinner && !cScan.isHighlighted && !convergedOnLockedY
+                ? ("rail_locked_dark_active:" + catEntry.id + "@slot" + bestLiveActSlot + "(act=" + bestLiveActSc.toFixed(2) + ",mrg=" + liveBestActMargin.toFixed(2) + ",uns=" + liveBestSlotData.unselectedScore.toFixed(2) + ")")
+                : ("rail_locked:" + catEntry.id + "@slot" + (railHi.slot >= 0 ? railHi.slot : cScan.targetSlot))));
           trace.push(lockedTag);
           break;
         }
 
-        // v175 (#1466/#1468): gently lower unselected lookahead `0.70 -> 0.65` (above non-target 0.640..0.645,
-        // captures E205 Metal stride=2 Slot 5 0.651..0.665 while keeping strong margin once Swift Metal restores 0.903!).
+        // v175 (#1466/#1468) + FSM v230h.1 (#2484 E306 c02/c05 anti-ping-pong):
+        // Never overwrite an already-spotted strong `lockedRailSlot` (`lockedPeakUns >= 0.65`) with a weaker
+        // distractor slot (`cScan.unselectedScore < lockedPeakUns - 0.04`), nor while `lockedRailSlot` is flipping dark!
         if (cScan.unselectedScore >= 0.65 && cScan.unselectedSlot >= 0) {
           const candY = roiCenterY(catEntry.candidateSlotRois[cScan.unselectedSlot]);
           // Only trust unselected lookahead when it is NOT sitting on the currently highlighted white box!
@@ -1361,11 +1417,20 @@
             const slotDataAtUns = (Array.isArray(cScan.slotScores) && cScan.slotScores[cScan.unselectedSlot])
               ? cScan.slotScores[cScan.unselectedSlot]
               : null;
+            const lockedFlippingNow = Boolean(
+              lockedSlotData &&
+              lockedPeakUns >= 0.65 &&
+              lockedSlotData.unselectedScore <= lockedPeakUns - 0.20 &&
+              lockedSlotData.activeScore >= lockedBaseAct + 0.12
+            );
             if (cScan.unselectedSlot !== lockedRailSlot) {
-              lockedRailY = candY;
-              lockedRailSlot = cScan.unselectedSlot;
-              lockedPeakUns = cScan.unselectedScore;
-              lockedBaseAct = slotDataAtUns ? slotDataAtUns.activeScore : 0;
+              const allowSlotSwitch = lockedRailSlot < 0 || (!lockedFlippingNow && cScan.unselectedScore >= lockedPeakUns - 0.04);
+              if (allowSlotSwitch) {
+                lockedRailY = candY;
+                lockedRailSlot = cScan.unselectedSlot;
+                lockedPeakUns = cScan.unselectedScore;
+                lockedBaseAct = slotDataAtUns ? slotDataAtUns.activeScore : 0;
+              }
             } else {
               lockedRailY = candY;
               if (cScan.unselectedScore > lockedPeakUns) lockedPeakUns = cScan.unselectedScore;

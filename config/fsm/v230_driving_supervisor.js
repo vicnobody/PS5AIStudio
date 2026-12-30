@@ -250,6 +250,8 @@
     globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
     globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
+    globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
+    globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
     globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
   }
 
@@ -358,6 +360,8 @@
     let wheelStopSnagSec = 0.0;
     let wheelStopRevLeftSec = 0.0;
     let wheelStopRevCooldownSec = 0.0;
+    let holdFreezeRevLeftSec = 0.0;
+    let holdFreezeRevSteer = 0.0;
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
 
@@ -413,6 +417,8 @@
       wheelStopSnagSec = 0.0;
       wheelStopRevLeftSec = 0.0;
       wheelStopRevCooldownSec = 0.0;
+      holdFreezeRevLeftSec = 0.0;
+      holdFreezeRevSteer = 0.0;
     }
 
     function clearAllVehicleAndDeadEngineLatches() {
@@ -426,6 +432,8 @@
       globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+      globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
+      globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
       clearDeadEngineGlobals();
     }
 
@@ -1415,6 +1423,8 @@
           targetSteer: summaryFenceDetourActive ? (Number(fdSt.detourSign || 1) * 0.85) : navSteer,
           egoSpeed: egoInfo.hasEgoField ? egoInfo.egoSpeed : readFinite(obs.egoSpeed, 0.0),
           extRevWinSec: readFinite(sharedRev.cumSec, 0.0),
+          extRevBurstSec: readFinite(sharedRev.burstSec, 0.0),
+          extRevCooldownSec: readFinite(sharedRev.burstCooldownSec, 0.0),
         });
         const audPre = obs.audio && typeof obs.audio === "object" ? obs.audio : null;
         const npcYellUrgent = Boolean(
@@ -1535,7 +1545,7 @@
         if (wheelStopRevLeftSec > 0) {
           wheelStopRevLeftSec = Math.max(0.0, wheelStopRevLeftSec - dt);
           const revClrWs = bev ? readFinite(bev.bestRevClearM, 0.0) : 0.0;
-          if (revClrWs >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit) {
+          if (revClrWs >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
             act.lx = (bev && readFinite(bev.rightClearM, 0) >= readFinite(bev.leftClearM, 0)) ? -0.55 : 0.55;
             act.r2 = 0.0;
             act.l2 = 0.34;
@@ -1544,6 +1554,75 @@
           } else {
             wheelStopRevLeftSec = 0.0;
           }
+        }
+
+        // FSM v230h.1 (#2484 P0 #3 — E306 c06 t=35..75s 40s `mpc_clearance_hold` freeze with `rev=2.5m` open behind!):
+        // When MPC freezes dead-stopped in `pos:mpc_clearance_hold` (`r2=0, l2=0, bfc<=1.75m, mmd<0.85, flow<0.009`)
+        // because inflated 2.36m grid padding brushes a side mirror/fence post while Swift Metal BEV DWA confirms
+        // rear escape (`bestRevClearM >= 2.0m`), execute a clean 1.6s `pos:mpc_gentle_reverse` (`l2=0.28`) along the
+        // best open `revArcClearM` arc (governed by the shared `2.25s` burst / `0.75s` cooldown / `3.90s/15s` cap!).
+        const revClrHoldNow = bev ? readFinite(bev.bestRevClearM, 0.0) : 0.0;
+        const hasGridCountsHold = Boolean(bev && (bev.staticCells !== undefined || bev.dynCells !== undefined));
+        const notZeroGridHold = !hasGridCountsHold || readFinite(bev.staticCells, 0) >= 8 || readFinite(bev.dynCells, 0) >= 2;
+        const stuckHoldOpenRearNow = Boolean(
+          effectivelySeated &&
+          !wantedNow &&
+          !blueFlashLatched &&
+          !inCloseBayNoLockpick &&
+          audioBurnoutRevLeftSec <= 0 &&
+          wheelStopRevLeftSec <= 0 &&
+          act.tag === "pos:mpc_clearance_hold" &&
+          act.r2 <= 0.01 &&
+          act.l2 <= 0.01 &&
+          bev &&
+          notZeroGridHold &&
+          bevBfc <= 1.75 &&
+          (!hasFlow || flowMag < 0.009) &&
+          (!hasMm || mmDiff < 0.85)
+        );
+        if ((hasMm && mmDiff >= 1.8) || (hasFlow && flowMag >= 0.014) || bevBfc >= 3.0) {
+          globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
+          globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
+          holdFreezeRevLeftSec = 0.0;
+        } else if (holdFreezeRevLeftSec > 0) {
+          holdFreezeRevLeftSec = Math.max(0.0, holdFreezeRevLeftSec - dt);
+          if (revClrHoldNow >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
+            act.lx = holdFreezeRevSteer;
+            act.r2 = 0.0;
+            act.l2 = 0.28;
+            act.buttons = [];
+            act.tag = "pos:mpc_gentle_reverse";
+          } else {
+            holdFreezeRevLeftSec = 0.0;
+          }
+        } else if (stuckHoldOpenRearNow) {
+          const nextHoldFreezeSec = (Number(globalThis.__V230_HOLD_FREEZE_SEC__) || 0.0) + dt;
+          globalThis.__V230_HOLD_FREEZE_SEC__ = nextHoldFreezeSec;
+          const holdAttNow = Number(globalThis.__V230_HOLD_REV_ATTEMPTS__) || 0;
+          if ((nextHoldFreezeSec + 1e-6) >= 2.20 && holdAttNow < 2 && revClrHoldNow >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
+            let bestRevIdxH = 1;
+            let bestRevValH = -1.0;
+            if (Array.isArray(bev.revArcClearM) && bev.revArcClearM.length >= 3) {
+              for (let rhi = 0; rhi < 3; rhi++) {
+                const rvH = Number(bev.revArcClearM[rhi]);
+                if (Number.isFinite(rvH) && rvH > bestRevValH + 0.05) {
+                  bestRevValH = rvH;
+                  bestRevIdxH = rhi;
+                }
+              }
+            }
+            holdFreezeRevSteer = bestRevIdxH === 0 ? -0.45 : (bestRevIdxH === 2 ? 0.45 : 0.0);
+            holdFreezeRevLeftSec = Math.max(0.0, 1.60 - dt);
+            globalThis.__V230_HOLD_REV_ATTEMPTS__ = holdAttNow + 1;
+            globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
+            act.lx = holdFreezeRevSteer;
+            act.r2 = 0.0;
+            act.l2 = 0.28;
+            act.buttons = [];
+            act.tag = "pos:mpc_gentle_reverse";
+          }
+        } else {
+          globalThis.__V230_HOLD_FREEZE_SEC__ = Math.max(0.0, (Number(globalThis.__V230_HOLD_FREEZE_SEC__) || 0.0) - dt * 1.5);
         }
 
         isMpcRevOrPeek = Boolean(
@@ -1564,20 +1643,35 @@
           if (act.r2 > 0.01) act.tag = "pos:gps_uturn_turn";
         }
         let isRevActNow = Boolean(isMpcRevOrPeek && act.l2 > 0.05);
-        // FSM v230b Hard 15.0s Sliding-Window Reverse Budget Cap (`<= 3.90s` outdoor / `<= 4.10s` indoor garage)
-        // Guarantees live 60Hz inter-tick-held `rev15sMax <= 4.30s` (`E298 c07 t=85.41s` `4.53s` cure!)
-        const effHardRevCap = (act.tag === "pos:mpc_garage_rev_escape") ? 4.10 : revHardCap;
-        const revStepDtEst = Math.max(dt, readFinite(sharedRev.lastStepDt, dt));
-        if (isRevActNow && (readFinite(sharedRev.cumSec, 0.0) + revStepDtEst) > (effHardRevCap + 1e-6)) {
-          act.l2 = 0.0;
-          act.r2 = 0.0;
-          act.buttons = [];
-          act.tag = "pos:mpc_clearance_hold";
-          isMpcRevOrPeek = false;
-          isRevActNow = false;
+        // FSM v230h.1 (#2484 P0 #1 — E306 c03 5.63s/6.96s chained reverse cure!):
+        // ONE shared wall-clock burst cap (`<= 2.25s` -> mandatory `>= 0.75s` non-reverse cooldown) +
+        // ONE shared `<= 3.90s / 15.0s` hard budget across ALL driving & survival callers (zero `mpc_garage_rev_escape` loophole!).
+        if (CBF && typeof CBF.enforceSharedRevCap === "function") {
+          const revGate = CBF.enforceSharedRevCap(dt, obs.tSec, isRevActNow, { hard15sCapSec: revHardCap, skipPrune: true });
+          if (isRevActNow && !revGate.allowed) {
+            act.l2 = 0.0;
+            act.r2 = 0.0;
+            act.buttons = [];
+            act.tag = (bev && bevBfc >= 4.0) ? "pos:mpc_rev_stop" : "pos:mpc_clearance_hold";
+            wheelStopRevLeftSec = 0.0;
+            audioBurnoutRevLeftSec = 0.0;
+            holdFreezeRevLeftSec = 0.0;
+            isMpcRevOrPeek = false;
+            isRevActNow = false;
+          }
+        } else {
+          const revStepDtEst = Math.max(dt, readFinite(sharedRev.lastStepDt, dt));
+          if (isRevActNow && (readFinite(sharedRev.cumSec, 0.0) + revStepDtEst) > (revHardCap + 1e-6)) {
+            act.l2 = 0.0;
+            act.r2 = 0.0;
+            act.buttons = [];
+            act.tag = "pos:mpc_clearance_hold";
+            isMpcRevOrPeek = false;
+            isRevActNow = false;
+          }
+          if (isRevActNow && CBF && typeof CBF.recordSharedRevTick === "function") CBF.recordSharedRevTick(dt);
         }
         if (isRevActNow) {
-          if (CBF && typeof CBF.recordSharedRevTick === "function") CBF.recordSharedRevTick(dt);
           if (!prevWasRevTick) stuckReversesInSlice++;
           if (!gridNow && !prevRevActive && !openStreetClear && (fdSt.clockSec - readFinite(fdSt.lastBurstClockSec, -99)) >= 1.0) {
             fdSt.revBursts.push({ t: fdSt.clockSec });
@@ -1670,6 +1764,7 @@
       const revClrBoxNow = bev ? readFinite(bev.bestRevClearM, 99.0) : 99.0;
       const hasGridCountsBox = Boolean(bev && (bev.staticCells !== undefined || bev.dynCells !== undefined));
       const notZeroGridBox = !hasGridCountsBox || readFinite(bev.staticCells, 0) >= 8 || readFinite(bev.dynCells, 0) >= 2;
+      const holdRevExhaustedBox = Boolean((Number(globalThis.__V230_HOLD_REV_ATTEMPTS__) || 0) >= 2 && (Number(globalThis.__V230_HOLD_FREEZE_SEC__) || 0.0) >= 3.5);
       const allAroundBoxedHoldNow = Boolean(
         effectivelySeated &&
         !wantedNow &&
@@ -1680,17 +1775,17 @@
         act.l2 <= 0.01 &&
         bev &&
         notZeroGridBox &&
-        bevBfc <= 1.25 &&
-        revClrBoxNow < 1.25 &&
-        (!hasFlow || flowMag < 0.006) &&
+        bevBfc <= 1.75 &&
+        (revClrBoxNow < 1.25 || holdRevExhaustedBox) &&
+        (!hasFlow || flowMag < 0.009) &&
         (!hasMm || mmDiff < 0.85)
       );
-      if ((hasMm && mmDiff >= 1.8) || (hasFlow && flowMag >= 0.012) || bevBfc >= 2.5 || revClrBoxNow >= 2.0) {
+      if ((hasMm && mmDiff >= 1.8) || (hasFlow && flowMag >= 0.014) || bevBfc >= 2.5 || (revClrBoxNow >= 2.0 && !holdRevExhaustedBox)) {
         globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
       } else if (allAroundBoxedHoldNow) {
         const nextBoxedSec = (Number(globalThis.__V230_ALL_AROUND_BOXED_SEC__) || 0.0) + dt;
         globalThis.__V230_ALL_AROUND_BOXED_SEC__ = nextBoxedSec;
-        if ((nextBoxedSec + 1e-6) >= 6.5) {
+        if ((nextBoxedSec + 1e-6) >= (holdRevExhaustedBox ? 3.5 : 6.5)) {
           for (let b = 0; b < 4 && elapsed < durationSec; b++) {
             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:wedged_car_bailout_tri" };
             elapsed += stepDt(ctx.obs);

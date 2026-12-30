@@ -1055,7 +1055,20 @@
     const revSoftLimitMpc = (cbfSharedMpc && Number.isFinite(Number(cbfSharedMpc.SHARED_REV_15S_LIMIT_SEC)))
       ? Number(cbfSharedMpc.SHARED_REV_15S_LIMIT_SEC)
       : 3.80;
-    const effRevLimitMpc = indoorGarage ? 4.15 : revSoftLimitMpc;
+    const sharedBurstCapMpc = (cbfSharedMpc && Number.isFinite(Number(cbfSharedMpc.SHARED_REV_BURST_CAP_SEC)))
+      ? Number(cbfSharedMpc.SHARED_REV_BURST_CAP_SEC)
+      : 2.25;
+    const hasSharedCapCaller = Boolean(
+      o.extRevBurstSec !== undefined ||
+      o.extRevCooldownSec !== undefined ||
+      cfg.enforceSharedRevBurstCap === true
+    );
+    // FSM v230h.1 (#2484 P0 #1 — E306 c03 5.63s/6.96s chained reverse cure):
+    // When invoked from live driving/survival skills (passing shared-cap telemetry), enforce ONE unified
+    // `<= 2.25s` continuous burst cap & `<= 3.80s` 15s soft budget across ALL callers (eliminating the
+    // `4.15s/4.2s` indoorGarage overpass loophole). Standalone offline simulator calls without a supervisor
+    // preserve `4.2s` dead-end/garage 3-point bay flexibility (`W5`/`W6`/`W7`).
+    const effRevLimitMpc = (!hasSharedCapCaller && indoorGarage) ? 4.15 : revSoftLimitMpc;
     const revBudgetAvailable = Boolean((effRevWinCumSec + 1e-6) < effRevLimitMpc && !offAsphaltRevVeto);
     const boxedDeadEndNow = Boolean(
       grid &&
@@ -1067,7 +1080,9 @@
       (!hasRoadFracMpc || (Math.min(bevLeftClearMpc, bevRightClearMpc) < 4.5 && bestFwd.clearDist < 5.0))
     );
     const boxedDeadEndBay = Boolean(boxedDeadEndNow || (st.deadEndJTurnActive === true && st.reverseModeSec > 0 && bestGoalAlignedClear < 6.5));
-    const maxSingleRevBurstSec = indoorGarage ? 4.2 : (boxedDeadEndBay ? 4.2 : 2.30);
+    const maxSingleRevBurstSec = hasSharedCapCaller
+      ? sharedBurstCapMpc
+      : (indoorGarage ? 4.2 : (boxedDeadEndBay ? 4.2 : 2.30));
     const minRevClearStopM = tightStallCrawlActive ? 1.25 : (indoorGarage ? 1.85 : 2.0);
     const revRearClearOk = Boolean(effRevClearM >= minRevClearStopM || (!st.rearPeekDone && cfg.enableRearPeek !== false && isR3AllowedInDriving() && summaryRevSelM >= minRevClearStopM));
 
@@ -1151,8 +1166,15 @@
       vAbs < 0.35 &&
       (!hasFlowPreMpc || flowPreMpc < 0.008)
     );
+    const extRevBurstSecMpc = Number.isFinite(Number(o.extRevBurstSec)) ? Math.max(0.0, Number(o.extRevBurstSec)) : 0.0;
+    const extRevCooldownSecMpc = Number.isFinite(Number(o.extRevCooldownSec)) ? Math.max(0.0, Number(o.extRevCooldownSec)) : 0.0;
+    const effRevBurstSecMpc = Math.max(st.reverseModeSec, extRevBurstSecMpc);
+    const effRevCooldownSecMpc = Math.max(st.revBurstCooldownSec, extRevCooldownSecMpc);
     const staleL5SkipRev = Boolean((staleStationaryL5OpenLot || staleStationaryGridHoldOpenLot) && st.reverseModeSec <= 0);
-    const revBurstWithinCap = Boolean((st.reverseModeSec + 1e-6) < maxSingleRevBurstSec && (indoorGarage || st.revBurstCooldownSec <= 0));
+    const revBurstWithinCap = Boolean(
+      (effRevBurstSecMpc + 1e-6) < maxSingleRevBurstSec &&
+      ((!hasSharedCapCaller && indoorGarage) || effRevCooldownSecMpc <= 1e-6)
+    );
     const indoorTopoDeadEndRev = Boolean(
       (
         (indoorGarage && bestGoalAlignedClear < 3.2 && bestFwd.clearDist < 6.8) ||
@@ -1313,9 +1335,9 @@
               st.revCumSec += recDtMpc;
             }
           }
-          if (!indoorGarage && ((st.reverseModeSec + 1e-6) >= maxSingleRevBurstSec || (Math.max(st.revCumSec, effRevWinCumSec + (outL2 > 0.05 ? Math.max(dt, revTickDt) : 0)) + 1e-6) >= revSoftLimitMpc)) {
-            st.revBurstCooldownSec = 1.6;
-            if (effOpenSign !== 0 || bestGoalAlignedClear >= 4.0 || bestOpenArcIdx >= 0) {
+          if ((hasSharedCapCaller || !indoorGarage) && ((Math.max(st.reverseModeSec, effRevBurstSecMpc) + 1e-6) >= maxSingleRevBurstSec || (Math.max(st.revCumSec, effRevWinCumSec + (outL2 > 0.05 ? Math.max(dt, revTickDt) : 0)) + 1e-6) >= revSoftLimitMpc)) {
+            st.revBurstCooldownSec = Math.max(st.revBurstCooldownSec, indoorGarage ? 0.80 : 1.6);
+            if (!indoorGarage && (effOpenSign !== 0 || bestGoalAlignedClear >= 4.0 || bestOpenArcIdx >= 0)) {
               st.fwdCommitSec = 2.5;
               st.fwdCommitSteer = bestOpenArcIdx >= 0
                 ? ARC_STEER7_MPC[bestOpenArcIdx]

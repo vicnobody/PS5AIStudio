@@ -1186,6 +1186,9 @@
         if (addRevDt > 0 && typeof cbfEv.recordSharedRevTick === "function") {
           return cbfEv.recordSharedRevTick(addRevDt);
         }
+        if (addRevDt <= 0 && typeof cbfEv.recordSharedNonRevTick === "function") {
+          cbfEv.recordSharedNonRevTick(dtStep);
+        }
         return Number(st.cumSec) || 0;
       }
       evadeRevWinGlobal.clockSec += dtStep;
@@ -1195,12 +1198,37 @@
       return getEvadeRevWinCumSec();
     }
     function evadeRevBudgetExhausted(bevObj) {
+      if (!bevObj || bevObj.bev3dVoxelActive !== true) return false;
       const cbfEvLim = globalThis.__FSM_BEV_CBF__;
       const limEv = (cbfEvLim && Number.isFinite(Number(cbfEvLim.SHARED_REV_15S_LIMIT_SEC)))
         ? Number(cbfEvLim.SHARED_REV_15S_LIMIT_SEC)
         : 3.80;
-      return Boolean(bevObj && bevObj.bev3dVoxelActive === true && (getEvadeRevWinCumSec() + 1e-6) >= limEv);
+      const burstCapEv = (cbfEvLim && Number.isFinite(Number(cbfEvLim.SHARED_REV_BURST_CAP_SEC)))
+        ? Number(cbfEvLim.SHARED_REV_BURST_CAP_SEC)
+        : 2.25;
+      const stEv = (cbfEvLim && typeof cbfEvLim.getSharedRevWindowState === "function")
+        ? cbfEvLim.getSharedRevWindowState()
+        : evadeRevWinGlobal;
+      const cumNow = getEvadeRevWinCumSec();
+      return Boolean(
+        (cumNow + 1e-6) >= limEv ||
+        (Number(stEv && stEv.burstCooldownSec) || 0) > 1e-6 ||
+        ((Number(stEv && stEv.burstSec) || 0) + 1e-6) >= burstCapEv
+      );
     }
+    function gateEvadeSharedRev(dtStep, bevObj, wantRev) {
+      const cbfEv = globalThis.__FSM_BEV_CBF__;
+      const curTSec = (ctx && ctx.obs && ctx.obs.tSec !== undefined && ctx.obs.tSec !== null && Number.isFinite(Number(ctx.obs.tSec)))
+        ? Number(ctx.obs.tSec)
+        : undefined;
+      if (bevObj && bevObj.bev3dVoxelActive === true && cbfEv && typeof cbfEv.enforceSharedRevCap === "function") {
+        return cbfEv.enforceSharedRevCap(dtStep, curTSec, Boolean(wantRev));
+      }
+      advanceEvadeRevWindow(dtStep, wantRev ? dtStep : 0);
+      return { allowed: true, cut: false, reason: null };
+    }
+    let evadeConfirmedSeatedDrive = Boolean(c.causalVehicleLatch);
+    let evadeRawInVehStreakSec = 0;
     let reverseL2Mag = 0.95;
     let reverseCooldownSec = 0;
     let reverseSteer = -0.80;
@@ -1406,15 +1434,26 @@
         clearSec = 0;
       }
 
-      // Pit Stop 52 (#694) + Pit Stop 72 (#798 Epoch 72 c03 t=20..38s `egoCarVisible=True(0.76)` smoking SUV shootout!):
-      // Stage-5.3 Ego Vehicle Cross-Modal Latch inside evade_police_sf: when `obs.traffic.egoCarVisible === true &&
-      // egoCarCoverage >= 0.25` (chase-cam proves we are STILL seated in our smoking SUV!), NEVER drop to `evade_police_sprint`
-      // on gunfire/smoke `s1="on_foot"` flickers! Only eject to sprint when NOT in-vehicle AND `!egoCarCrossModalEv` for >= 2.0s!
+      // Pit Stop 52 (#694) + Pit Stop 72 (#798 Epoch 72 c03) + FSM v230h.1 (#2484 P1 #4 E306 c04 car-roof vault cure!):
+      // Require `evadeConfirmedSeatedDrive` AND `(obs.engineRunning === true || egoCarCoverage >= 0.38)` when
+      // `s1 === "on_foot"` so vaulting/standing on parked car roofs (`eCov=0.28..0.33, engineRunning=false`) NEVER
+      // latches `egoCarCrossModalEv` and NEVER emits `r2=0.22..0.52` while on foot!
+      const bevSpdEvPre = readObsBevEv(obs);
+      const bevEgoSpdEvPre = bevSpdEvPre ? (Number(bevSpdEvPre.egoSpeedMps) || 0) : 0;
+      if (s1 === "in_vehicle") {
+        evadeRawInVehStreakSec += dt;
+        if (evadeRawInVehStreakSec >= 0.80 || obs.engineRunning === true || bevEgoSpdEvPre >= 1.5) {
+          evadeConfirmedSeatedDrive = true;
+        }
+      } else {
+        evadeRawInVehStreakSec = 0;
+      }
       const egoCarCrossModalEv = Boolean(
         obs.traffic && typeof obs.traffic === "object" &&
         obs.traffic.egoCarVisible === true &&
-        (Number(obs.traffic.egoCarCoverage) || 0) >= 0.25 &&
+        (Number(obs.traffic.egoCarCoverage) || 0) >= ((obs.engineRunning === true || bevEgoSpdEvPre >= 0.5) ? 0.25 : 0.38) &&
         everInVehicle &&
+        evadeConfirmedSeatedDrive &&
         s1 !== "menu" && s1 !== "map" && s1 !== "in_water"
       );
       // v158-pit185 (#1266 E185 c04/c05 indoor hotel lobby `s1="in_vehicle"` flicker guard in evade_police_sf):
@@ -1504,13 +1543,18 @@
         obs.traffic.egoCarVisible !== true &&
         (Number(obs.traffic.egoCarCoverage) || 0) < 0.15
       );
-      const onFootEjectNeedSec = surrenderPromptEv ? 0.25 : (onFootZeroCarEv ? 0.50 : (egoCarMissingEv ? 1.0 : 2.0));
+      const onFootEjectNeedSec = surrenderPromptEv
+        ? 0.25
+        : ((!evadeConfirmedSeatedDrive && explicitOnFootNoCarEv && !gpsActive)
+          ? 0.15
+          : (onFootZeroCarEv ? 0.50 : (egoCarMissingEv ? 1.0 : 2.0)));
       const confirmedEjectedOnFoot = (rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec;
-      // FSM v230e (#2435 P1) + FSM v230h (#2473 P1 #3 E305 c06/c07 NPC yank-out cure!):
+      // FSM v230e (#2435 P1) + FSM v230h (#2473 P1 #3) + FSM v230h.1 (#2484 P1 #4 E306 c04):
       // Once confirmed ejected on foot (`confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv`), immediately
-      // clear `everInVehicle = false` so walking beside the car (`vehFrac=0.13..0.35`) NEVER bounces back into `r2 > 0`!
-      if (confirmedEjectedOnFoot && (confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv)) {
+      // clear `everInVehicle = false` & `evadeConfirmedSeatedDrive = false`!
+      if (confirmedEjectedOnFoot && (confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv || (!evadeConfirmedSeatedDrive && explicitOnFootNoCarEv))) {
         everInVehicle = false;
+        evadeConfirmedSeatedDrive = false;
       }
       const inVehFrame = (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && !explicitOnFootNoCarEv && s1 !== "menu" && gpsActive);
       if (inVehFrame) {
@@ -1523,7 +1567,11 @@
       if (evadeOverturnedTriCooldownSec > 0) {
         evadeOverturnedTriCooldownSec = Math.max(0, evadeOverturnedTriCooldownSec - dt);
       }
-      const inVehicleNow = !confirmedEjectedOnFoot && (inVehFrame || (everInVehicle && nonVehicleSec < 2.5));
+      // FSM v230h.1 (#2484 P1 #4 — E306 c04 car-roof vault cure):
+      // Do NOT hold `everInVehicle` for 2.5s across a brief 1-frame `s1 === "in_vehicle"` flicker when we were
+      // NEVER confirmed seated driving (`!evadeConfirmedSeatedDrive && !obs.engineRunning`) and `s1 === "on_foot"`!
+      const holdUnconfirmedFlickerEv = Boolean(evadeConfirmedSeatedDrive || obs.engineRunning === true || s1 !== "on_foot");
+      const inVehicleNow = !confirmedEjectedOnFoot && (inVehFrame || (everInVehicle && holdUnconfirmedFlickerEv && nonVehicleSec < 2.5));
       lastMode = inVehicleNow ? "vehicle" : "on_foot";
 
       const vfdEv = (inVehicleNow && C && typeof C.resolveVehicleFrameSensors === "function")
@@ -2008,7 +2056,26 @@
             if (evadeSteerDynState && C && typeof C.resetSteeringDynamics === "function") {
               C.resetSteeringDynamics(evadeSteerDynState);
             }
-            advanceEvadeRevWindow(dt, outEvRevL2 > 0.05 ? dt : 0);
+            const revGateActive = gateEvadeSharedRev(dt, bevActiveRevPre, outEvRevL2 > 0.05);
+            if (!revGateActive.allowed) {
+              reverseLeftSec = 0;
+              reverseL2Mag = 0.95;
+              evadeRearPeekDone = false;
+              reverseCooldownSec = Math.max(reverseCooldownSec, 0.85);
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "driving",
+                tag: "pos:evade_police_drive",
+              };
+              elapsed += dt;
+              continue;
+            }
             yield {
               lx: reverseSteer,
               ly: 0,
@@ -3167,8 +3234,18 @@
           );
           if (evMpcGrid !== null || evMpcV37Summary) {
             const evRevWinNow = getEvadeRevWinCumSec();
+            const cbfEvPre = globalThis.__FSM_BEV_CBF__;
+            const stEvPre = (cbfEvPre && typeof cbfEvPre.getSharedRevWindowState === "function")
+              ? cbfEvPre.getSharedRevWindowState()
+              : evadeRevWinGlobal;
             const evMpcOut = MPC_EV.planLatticeMPC(
-              Object.assign({}, obs, { dt: dt, targetSteer: clamp(lx, -1.0, 1.0), extRevWinSec: evRevWinNow }),
+              Object.assign({}, obs, {
+                dt: dt,
+                targetSteer: clamp(lx, -1.0, 1.0),
+                extRevWinSec: evRevWinNow,
+                extRevBurstSec: Number(stEvPre && stEvPre.burstSec) || 0.0,
+                extRevCooldownSec: Number(stEvPre && stEvPre.burstCooldownSec) || 0.0,
+              }),
               evadeMpcState,
               { vCruiseMps: 18.0, maxCruiseStepLx: 0.16, maxRevL2: 0.34, enableRearPeek: canEmitEvadeR3RearPeek(), wantedActive: true }
             );
@@ -3285,14 +3362,27 @@
         if (!evadeMpcRevExempt && evadeCbfR2Cap < 1.0 && r2 > evadeCbfR2Cap) {
           r2 = evadeCbfR2Cap;
         }
+        // FSM v230h.1 (#2484 P1 #4 — E306 c04 on-foot car-roof `r2` leak cure):
+        // Never emit `r2 > 0.05` on a confirmed `s1 === "on_foot"` frame with `!egoCarVisible && cov < 0.20 && !gpsActive`!
+        if (s1 === "on_foot" && !egoCarCrossModalEv && !gpsActive && hasTrafficObjEv && obs.traffic.egoCarVisible !== true && egoCovEvPre < 0.20) {
+          r2 = 0.0;
+          l2 = 0.0;
+        }
         if (l2 > 0.05) {
           r2 = 0.0;
         } else if (r2 > 0.05) {
           l2 = 0.0;
         }
 
+        const wantEvRevFinal = Boolean(tag === "pos:evade_police_rev" && l2 > 0.05);
+        const revGateFinal = gateEvadeSharedRev(dt, bevEvPreMpc, wantEvRevFinal);
+        if (wantEvRevFinal && !revGateFinal.allowed) {
+          l2 = 0.0;
+          r2 = 0.0;
+          tag = "pos:evade_police_drive";
+          reverseLeftSec = 0;
+        }
         evadePrevWasBrake = (l2 > 0.05);
-        advanceEvadeRevWindow(dt, (tag === "pos:evade_police_rev" && l2 > 0.05) ? dt : 0);
         sprintZeroFlowSec = 0;
         sprintAlcoveEscLeftSec = 0;
         sprintAlcovePivotSec = 0;

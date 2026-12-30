@@ -333,6 +333,8 @@
     globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
     globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
+    globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
+    globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
     globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
     globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
