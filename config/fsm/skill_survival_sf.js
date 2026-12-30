@@ -1451,7 +1451,11 @@
       );
       const onFootEjectNeedSec = surrenderPromptEv ? 0.25 : (onFootZeroCarEv ? 0.50 : (egoCarMissingEv ? 1.0 : 2.0));
       const confirmedEjectedOnFoot = (rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec;
-      if (confirmedEjectedOnFoot && onFootZeroCarEv) {
+      // FSM v230e (#2435 P1 — E301 c07 owner yank-out bounce-back cure!):
+      // Once confirmed ejected on foot (`onFootZeroCarEv || egoCarMissingEv`), clear `everInVehicle = false`
+      // so walking past the van door (`egoCarCoverage` flicker while `s1 === "on_foot"`) NEVER bounces back
+      // into `evade_police_drive` (`r2 > 0` on foot)! Genuine `s1 === "in_vehicle"` still re-latches immediately.
+      if (confirmedEjectedOnFoot && (onFootZeroCarEv || egoCarMissingEv)) {
         everInVehicle = false;
       }
       const inVehFrame = (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && s1 !== "menu" && gpsActive);
@@ -3136,7 +3140,7 @@
               if (cCEv <= 2.30) {
                 evadeCbfR2Cap = 0.0;
                 r2 = 0.0;
-              } else if (cCEv < 5.5 && r2 >= 0.45) {
+              } else if (cCEv < 5.5 && r2 > 0.35) {
                 evadeCbfR2Cap = Math.min(evadeCbfR2Cap, 0.35);
                 r2 = Math.min(r2, evadeCbfR2Cap);
               }

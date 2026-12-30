@@ -5689,6 +5689,193 @@ function runFixture42E300FenceWedgeAndAlcoveCure() {
   ]);
 }
 
+// ============================================================================
+// Fixture 43 (FSM v230e #2435 P0/P1 — Real E301 c02 376-ft Barcelo Pay 'n' Spray
+// SELL Blocker: Nose-Touching Hedge Front Track Zeroing Reverse Rollout When Rear
+// Is 4.0m Open + E301 c07 Owner Yank-Out Evade Bounce-Back & CBF Closure)
+// ============================================================================
+function runFixture43E301HedgeOpenRearAndEvadeYankout() {
+  const rows = loadFixtureRows("43_e301_c02_hedge_hold_open_rear_376ft_sell.jsonl.gz");
+  const c02Rows = rows.filter((r) => r.src === "e301_c02_hedge_hold");
+  const c07BlkRows = rows.filter((r) => r.src === "e301_c07_evade_blk");
+  const c07YankRows = rows.filter((r) => r.src === "e301_c07_evade_yankout");
+  const stats = {
+    c02Frames: 0,
+    c02FirstRevSec: 999.0,
+    c02RevTicks: 0,
+    c02R3Ticks: 0,
+    c02MaxRevL2: 0.0,
+    c02Rev15sMaxSec: 0.0,
+    c02Blk225: 0,
+    c02Blk55: 0,
+    rearTrackStillBlocksRev: false,
+    c07BlkFrames: 0,
+    c07Blk225: 0,
+    c07Blk55: 0,
+    c07SprintTicks: 0,
+    c07DriveAfterFirstSprint: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 43A: Real E301 c02 (`貝飛特 莎夫特 V12` locked 376 ft from Barcelo Pay 'n' Spray, hedge front track y=+2.6m,
+  // rear=4.0m wide open) -> MUST initiate R3 peek + reverse within <= 1.5s, cap L2 <= 0.44 & rev15s <= 4.30s, 0 blk leaks!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 25.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: true,
+    });
+    let lastT = null;
+    let elapsed = 0.0;
+    const revHist = [];
+    for (let i = 0; i < c02Rows.length; i++) {
+      const r = c02Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.06;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c02Frames++;
+      const tg = String(act.tag || "");
+      const l2 = Number(act.l2 || 0);
+      const r2 = Number(act.r2 || 0);
+      if (tg === "pos:mpc_rear_peek") stats.c02R3Ticks++;
+      const isRevNow = Boolean((tg === "pos:mpc_gentle_reverse" || tg === "pos:mpc_garage_rev_escape") && l2 > 0.05);
+      if (isRevNow) {
+        if (stats.c02FirstRevSec > 900) stats.c02FirstRevSec = elapsed;
+        stats.c02RevTicks++;
+        if (l2 > stats.c02MaxRevL2) stats.c02MaxRevL2 = l2;
+        revHist.push({ t: elapsed, dt });
+      }
+      while (revHist.length > 0 && (elapsed - revHist[0].t) > 15.0) revHist.shift();
+      let winSum = 0.0;
+      for (let wi = 0; wi < revHist.length; wi++) winSum += revHist[wi].dt;
+      if (winSum > stats.c02Rev15sMaxSec) stats.c02Rev15sMaxSec = winSum;
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC <= 2.25 && r2 > 0.01) stats.c02Blk225++;
+        if (cC < 5.5 && r2 > 0.355) stats.c02Blk55++;
+      }
+      elapsed += dt;
+    }
+    stats.c02FirstRevSec = Number(stats.c02FirstRevSec.toFixed(2));
+    stats.c02MaxRevL2 = Number(stats.c02MaxRevL2.toFixed(3));
+    stats.c02Rev15sMaxSec = Number(stats.c02Rev15sMaxSec.toFixed(2));
+  }
+
+  // Negative safety invariant: genuine REAR track (`x=0, y=-2.2m`) MUST still block reverse (`l2 === 0`)!
+  {
+    const { sandbox } = createSandbox();
+    const MPC = sandbox.__FSM_LATTICE_MPC__;
+    const stR = MPC.createMpcState();
+    const obsR = {
+      dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0, flowMagMean: 0.001, roadFrac: 0.15,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8b",
+        bestFwdClearM: 0.5, cmdArcClearM: 0.5, cmdArcBlocked: true, frontStaticMax: 0.95, wallPinZeroMotion: true,
+        bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0], fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+        tracks: [{ x: 0.0, y: -2.2, vx: 0.0, vy: 0.0, ttcSec: 0.5 }],
+      },
+    };
+    let revLeaks = 0;
+    for (let i = 0; i < 20; i++) {
+      const a = MPC.planLatticeMPC(obsR, stR, { enableRearPeek: false });
+      if ((a.tag === "pos:mpc_gentle_reverse" || a.tag === "pos:mpc_garage_rev_escape") && a.l2 > 0.05) revLeaks++;
+    }
+    stats.rearTrackStillBlocksRev = (revLeaks === 0);
+  }
+
+  // Part 43B: Real E301 c07 evade CBF (`t=39.2..41.1s`) -> 0 blk225 / 0 blk55!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genB = skills.get("evade_police_sf")(ctx, { maxDurationSec: 10.0 });
+    let lastT = null;
+    for (let i = 0; i < c07BlkRows.length; i++) {
+      const r = c07BlkRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.02;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: "in_vehicle", isWanted: true, wantedLevel: 1, bev });
+      ctx.obs = obs;
+      const stB = genB.next();
+      if (stB.done) break;
+      const actB = checkActionInvariants(sandbox, ctx, obs, stB.value, stats);
+      stats.c07BlkFrames++;
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC <= 2.25 && Number(actB.r2 || 0) > 0.01) stats.c07Blk225++;
+        if (cC < 5.5 && Number(actB.r2 || 0) > 0.355) stats.c07Blk55++;
+      }
+    }
+  }
+
+  // Part 43C: Real E301 c07 owner yank-out (`t=79.4..85.2s`) -> once confirmed on foot, ZERO bounce-backs to evade_police_drive!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genY = skills.get("evade_police_sf")(ctx, { maxDurationSec: 12.0 });
+    let lastT = null;
+    let sawSprint = false;
+    for (let i = 0; i < c07YankRows.length; i++) {
+      const r = c07YankRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: r.s1State, isWanted: true, wantedLevel: 1, bev });
+      ctx.obs = obs;
+      const stY = genY.next();
+      if (stY.done) break;
+      const actY = checkActionInvariants(sandbox, ctx, obs, stY.value, stats);
+      if (actY.tag === "pos:evade_police_sprint") {
+        sawSprint = true;
+        stats.c07SprintTicks++;
+      } else if (sawSprint && Number(actY.r2 || 0) > 0.05) {
+        stats.c07DriveAfterFirstSprint++;
+      }
+    }
+  }
+  return stats;
+}
+
+// Gate 43: FSM v230e Real E301 c02 Hedge-Hold Open-Rear 376-ft Sell Cure + c07 Evade Yankout & CBF Closure
+{
+  const m = runFixture43E301HedgeOpenRearAndEvadeYankout();
+  evaluateGate("43", "E301 c02 open-rear rev + c07 evade yankout", m, [
+    ["c02Frames >= 350", m.c02Frames >= 350, `got ${m.c02Frames}`],
+    ["c02FirstRevSec <= 1.50s", m.c02FirstRevSec <= 1.50, `got ${m.c02FirstRevSec}s`],
+    ["c02RevTicks >= 60", m.c02RevTicks >= 60, `got ${m.c02RevTicks}`],
+    ["c02R3Ticks >= 8", m.c02R3Ticks >= 8, `got ${m.c02R3Ticks}`],
+    ["c02MaxRevL2 <= 0.44", m.c02MaxRevL2 <= 0.44, `got ${m.c02MaxRevL2}`],
+    ["c02Rev15sMaxSec <= 4.30", m.c02Rev15sMaxSec <= 4.30, `got ${m.c02Rev15sMaxSec}s`],
+    ["c02Blk225 == 0", m.c02Blk225 === 0, `got ${m.c02Blk225}`],
+    ["c02Blk55 == 0", m.c02Blk55 === 0, `got ${m.c02Blk55}`],
+    ["rearTrackStillBlocksRev == true", m.rearTrackStillBlocksRev === true, `got ${m.rearTrackStillBlocksRev}`],
+    ["c07BlkFrames >= 80", m.c07BlkFrames >= 80, `got ${m.c07BlkFrames}`],
+    ["c07Blk225 == 0", m.c07Blk225 === 0, `got ${m.c07Blk225}`],
+    ["c07Blk55 == 0", m.c07Blk55 === 0, `got ${m.c07Blk55}`],
+    ["c07SprintTicks >= 80", m.c07SprintTicks >= 80, `got ${m.c07SprintTicks}`],
+    ["c07DriveAfterFirstSprint == 0", m.c07DriveAfterFirstSprint === 0, `got ${m.c07DriveAfterFirstSprint}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -5778,6 +5965,8 @@ for (const r of results) {
     detail = `fadePremature=${m.pausePrematureRailNav} pingPong=${m.railPingPongFlips} exp=${m.expandCatCount}(slot4=${m.expandAtSlot4},ok=${m.menuOk}) neg=${m.negReason}(exp=${m.negExpandCatCount}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "42") {
     detail = `c04[f=${m.c04Frames},bail=${m.c04BailoutReason}@${m.c04BailoutSec.toFixed(2)}s,tri=${m.c04BailoutTriTicks},blk=${m.c04Blk225}/${m.c04Blk55}] alcove[f=${m.alcoveFrames},brk=${m.alcoveBreakouts},nadir=${m.nadirPitchLevelTicks},exit=${m.c06WideExitMode}(${m.c06WideExitSteer.toFixed(2)})] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "43") {
+    detail = `c02[f=${m.c02Frames},1stRev=${m.c02FirstRevSec}s,rev=${m.c02RevTicks},r3=${m.c02R3Ticks},L2=${m.c02MaxRevL2},15s=${m.c02Rev15sMaxSec}s,blk=${m.c02Blk225}/${m.c02Blk55}] rearBlk=${m.rearTrackStillBlocksRev} c07[blk=${m.c07Blk225}/${m.c07Blk55},spr=${m.c07SprintTicks},bounce=${m.c07DriveAfterFirstSprint}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

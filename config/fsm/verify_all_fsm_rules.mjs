@@ -34146,6 +34146,87 @@ test("624. FSM v230d (#2426): E300 c02 rail ping-pong + dusk active-margin lock,
   }
 });
 
+test("625. FSM v230e (#2435): E301 c02 front-bumper hedge track no longer zeros reverse rollout when rear is open (while rear/approaching tracks still block), and E301 c07 evade yankout clears everInVehicle + clamps cC<5.5 r2<=0.35", () => {
+  // (1) unified_lattice_mpc: stationary front-bumper track (y=+2.6m) allows clean reverse into 4.0m open rear;
+  //     rear track (y=-2.2m) & backward-lunging front track (y=+2.6m, vy=-2.5) STILL block reverse!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const stF = MPC.createMpcState();
+    let revTicksFront = 0;
+    for (let i = 0; i < 15; i++) {
+      const a = MPC.planLatticeMPC(makeObs({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0, flowMagMean: 0.001, roadFrac: 0.10,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8b",
+          bestFwdClearM: 0.5, cmdArcClearM: 0.5, cmdArcBlocked: true, frontStaticMax: 0.95, wallPinZeroMotion: true,
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0], fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+          tracks: [{ x: -0.05, y: 2.60, vx: 0.0, vy: 0.02, ttcSec: 0.05 }],
+        },
+      }), stF, { enableRearPeek: false, maxRevL2: 0.42 });
+      if ((a.tag === "pos:mpc_gentle_reverse" || a.tag === "pos:mpc_garage_rev_escape") && a.l2 >= 0.25 && a.l2 <= 0.42) {
+        revTicksFront++;
+      }
+    }
+    assert.ok(revTicksFront >= 10, `front-bumper hedge track with 4.0m open rear MUST reverse immediately, got ${revTicksFront}`);
+
+    // Genuine rear track at y=-2.2m MUST still block reverse!
+    const stRear = MPC.createMpcState();
+    for (let i = 0; i < 15; i++) {
+      const a = MPC.planLatticeMPC(makeObs({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0, flowMagMean: 0.001, roadFrac: 0.10,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8b",
+          bestFwdClearM: 0.5, cmdArcClearM: 0.5, cmdArcBlocked: true, frontStaticMax: 0.95, wallPinZeroMotion: true,
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0], fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+          tracks: [{ x: 0.0, y: -2.2, vx: 0.0, vy: 0.0, ttcSec: 0.5 }],
+        },
+      }), stRear, { enableRearPeek: false });
+      assert.equal(a.l2, 0.0, `rear track at y=-2.2m MUST block reverse, got ${JSON.stringify(a)}`);
+    }
+
+    // Backward-lunging front track (vy=-2.5 m/s) MUST still block reverse!
+    const stLunge = MPC.createMpcState();
+    for (let i = 0; i < 15; i++) {
+      const a = MPC.planLatticeMPC(makeObs({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0, flowMagMean: 0.001, roadFrac: 0.10,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8b",
+          bestFwdClearM: 0.5, cmdArcClearM: 0.5, cmdArcBlocked: true, frontStaticMax: 0.95, wallPinZeroMotion: true,
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0], fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+          tracks: [{ x: 0.0, y: 2.2, vx: 0.0, vy: -2.5, ttcSec: 0.4 }],
+        },
+      }), stLunge, { enableRearPeek: false });
+      assert.equal(a.l2, 0.0, `backward-lunging front track (vy=-2.5) MUST still block reverse, got ${JSON.stringify(a)}`);
+    }
+  }
+
+  // (2) evade_police_sf: once confirmed ejected on foot (egoCarMissingEv >= 1.0s), walking past the van
+  //     (egoCarVisible=true, egoCarCoverage=0.35 while s1="on_foot") MUST stay on pos:evade_police_sprint (0 bounce-back r2)!
+  {
+    const hEv = createHost();
+    hEv.start("evade_police_sf", { maxDurationSec: 8.0 });
+    // 5 ticks seated in vehicle
+    for (let i = 0; i < 5; i++) {
+      hEv.tick(makeObs({ dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1, vehFrac: 0.40, traffic: { egoCarVisible: true, egoCarCoverage: 0.60 } }));
+    }
+    // 25 ticks (1.25s) yanked out on foot next to van (vehFrac=0.30, egoCarVisible=false, cov=0.02)
+    let enteredSprint = false;
+    for (let i = 0; i < 25; i++) {
+      const r = hEv.tick(makeObs({ dt: 0.05, s1: "on_foot", isWanted: true, wantedLevel: 1, vehFrac: 0.30, minimapGpsConf: 0.24, traffic: { egoCarVisible: false, egoCarCoverage: 0.02 } }));
+      if (r.action && r.action.tag === "pos:evade_police_sprint") enteredSprint = true;
+    }
+    assert.equal(enteredSprint, true, "confirmed egoCarMissingEv on_foot MUST enter evade_police_sprint");
+    // 15 ticks walking past the van door (egoCarVisible=true, cov=0.35 while still s1="on_foot") -> MUST NOT bounce back to driving!
+    let bounceR2 = 0;
+    for (let i = 0; i < 15; i++) {
+      const r = hEv.tick(makeObs({ dt: 0.05, s1: "on_foot", isWanted: true, wantedLevel: 1, vehFrac: 0.38, minimapGpsConf: 0.24, traffic: { egoCarVisible: true, egoCarCoverage: 0.35 } }));
+      if (r.action && Number(r.action.r2 || 0) > 0.05) bounceR2++;
+    }
+    assert.equal(bounceR2, 0, `walking past van after confirmed yankout MUST NOT bounce back to evade_police_drive, got ${bounceR2} ticks`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

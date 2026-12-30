@@ -163,7 +163,7 @@
     return { col: false, soft, road: (cC >= 1 && cC <= 49) ? 1.0 : 0.0, walked: isWalkedFlat(cC) ? 1.0 : 0.0 };
   }
 
-  function evalDynamicTracks(tracks, px, py, theta, tSec, gridPresent, bevClearOpen, bevWideOpenStaticGhost) {
+  function evalDynamicTracks(tracks, px, py, theta, tSec, gridPresent, bevClearOpen, bevWideOpenStaticGhost, isReverse) {
     if (!Array.isArray(tracks) || tracks.length === 0) return { col: false, soft: SOFT_MARGIN_M };
     const sT = Math.sin(theta), cT = Math.cos(theta);
     let minSoft = SOFT_MARGIN_M;
@@ -175,6 +175,13 @@
       if (!Number.isFinite(lat0) || !Number.isFinite(fwd0)) continue;
       const vLat = readFinite(tr.vLat !== undefined ? tr.vLat : tr.vx, 0.0);
       const vFwd = readFinite(tr.vFwd !== undefined ? tr.vFwd : tr.vy, 0.0);
+      // FSM v230e (#2435 P0 — E301 c02 376-ft Barcelo Pay 'n' Spray SELL blocker!):
+      // During reverse rollouts (`isReverse === true`, `py <= 0`), a stationary or receding track in front of our
+      // nose (`fwd0 > 1.5m && vFwd >= -0.8 m/s`, e.g. low hedge/curb touching our front bumper at `y=+2.6m`) is
+      // BEHIND our reverse direction of travel — backing up strictly increases separation! Never let a front-bumper
+      // track zero out `bestRev.clearDist = 0` when `bestRevClearM = 4.0m` is wide open behind us!
+      // Preserves 100% collision checks on all rear/side tracks (`fwd0 <= 1.5m`) and any front track lunging backward (`vFwd < -0.8`).
+      if (isReverse && fwd0 > 1.5 && vFwd >= -0.8) continue;
       const trSpeed = Math.hypot(vLat, vFwd);
       const trTtc = readFinite(tr.ttcSec, 99.0);
       // FSM v225c (#2275/#2276 c01[672] & c02[8] false mpc_emergency_brake cure!):
@@ -258,7 +265,7 @@
         if (gRes.col) { clearDist = (k - 1) * ds; break; }
         // Note: 245..255 L5/parallax cells are ALREADY encoded at exact 25cm (lat, fwd) inside `grid`!
         // Never smear scalar `parallaxFrontMinM` across open 4.5m driveway gaps between two fence posts!
-        const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), true, bevClearOpenNow, bevWideOpenStaticGhostNow);
+        const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), true, bevClearOpenNow, bevWideOpenStaticGhostNow, isReverse);
         if (dRes.col) { clearDist = (k - 1) * ds; hitDyn = true; break; }
         if (gRes.soft < minSoft) minSoft = gRes.soft;
         if (dRes.soft < minSoft) minSoft = dRes.soft;
@@ -276,7 +283,7 @@
           if (s > clearDist) break;
           const dTh = dir * kappa * ds, midTh = theta + 0.5 * dTh;
           px += dir * Math.sin(midTh) * ds; py += dir * Math.cos(midTh) * ds; theta += dTh;
-          const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), false, bevClearOpenNow, bevWideOpenStaticGhostNow);
+          const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), false, bevClearOpenNow, bevWideOpenStaticGhostNow, isReverse);
           if (dRes.col) { clearDist = (k - 1) * ds; hitDyn = true; minSoft = 0.0; break; }
           if (dRes.soft < minSoft) minSoft = dRes.soft;
         }
