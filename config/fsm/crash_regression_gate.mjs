@@ -5166,6 +5166,171 @@ function runFixture39E298UnignitedHotwireAndRev15s() {
   ]);
 }
 
+// ============================================================================
+// Gate 40 (FSM v230c): Real E299 c05 Open-Top Convertible `s1="on_foot"` Seated
+// Lock + Stationary `vx=0,vy=0` Track `ttc=0.05` Ghost Cure + c06 Menu Atlas Fix
+// ============================================================================
+function runFixture40E299ConvertibleAndMenuAtlas() {
+  const rows = loadFixtureRows("40_e299_c05_convertible_onfoot_veto_static_track_ttc.jsonl.gz");
+  const c05Rows = rows.filter((r) => r.src === "e299_c05_convertible");
+  const c06Rows = rows.filter((r) => r.src === "e299_c06_menu_expand");
+  const stats = {
+    c05Frames: 0,
+    c05Supervisor: "",
+    c05BrakeVetoTicks: 0,
+    c05SettleWaitTicks: 0,
+    c05FalseOnFootExit: false,
+    c05OpenGhostFreezeTicks: 0,
+    c05OpenDriveTicks: 0,
+    c05Blk225: 0,
+    c05Blk55: 0,
+    c06SubfolderBackTicks: 0,
+    c06MenuLockedOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 40A: Replay real E299 c05 (`t=0..36s`, silver `絕品 天啟` convertible `egoCarVisible=true, egoCarCoverage=0.57..0.77`,
+  // `s1="on_foot"` + stationary `vx=0,vy=0,x=1.06,y=2.71,ttcSec=0.05` track on `7.5m` open driveway!)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 40.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: true,
+      exitOnFootFrames: 150,
+    });
+    let lastT = null;
+    for (let i = 0; i < c05Rows.length; i++) {
+      const r = c05Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.05;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "on_foot",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        stats.c05Supervisor = String((st.value && st.value.supervisor) || "");
+        const rs = String((st.value && st.value.reason) || "");
+        if (rs.indexOf("on_foot") >= 0) stats.c05FalseOnFootExit = true;
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c05Frames++;
+      const tg = String(act.tag || "");
+      const r2 = Number(act.r2 || 0);
+      const l2 = Number(act.l2 || 0);
+      if (tg === "pos:v230_onfoot_brake_veto") stats.c05BrakeVetoTicks++;
+      if (tg === "pos:v230_onfoot_settle_wait") stats.c05SettleWaitTicks++;
+      if (bev && bev.cmdArcBlocked !== true && Number(bev.cmdArcClearM || 0) >= 5.5 && Number(bev.bestFwdClearM || 0) >= 6.5 && Number(bev.frontStaticMax || 0) < 0.25) {
+        const hasStaticGhost = Array.isArray(bev.tracks) && bev.tracks.some((tr) => tr && Math.abs(Number(tr.vx || 0)) < 0.15 && Math.abs(Number(tr.vy || 0)) < 0.15 && Number(tr.ttcSec || 99) <= 0.15);
+        if (hasStaticGhost) {
+          if (r2 >= 0.15 && l2 <= 0.01) stats.c05OpenDriveTicks++;
+          else if (tg === "pos:v230_onfoot_brake_veto" || tg === "pos:mpc_clearance_hold" || tg === "pos:mpc_emergency_brake" || tg === "pos:mpc_speed_brake") stats.c05OpenGhostFreezeTicks++;
+        }
+      }
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC <= 2.25 && r2 > 0.01) stats.c05Blk225++;
+        if (cC < 5.5 && r2 > 0.355) stats.c05Blk55++;
+      }
+    }
+    if (!stats.c05Supervisor) stats.c05Supervisor = "v230";
+  }
+
+  // Part 40B: Real E299 c06 `expand_cat` OCR (`傑森與露 -> 載具 / 改裝商店 / 給點顏色噴漆店 / 1/12`) with bright-daytime
+  // map-road false highlight at `map_subitem slot=3` -> MUST emit `0` `subfolder_back` (`dpad_left`) and lock Pay 'n' Spray cleanly!
+  {
+    let expandedDrawer = false;
+    let subRow = 0;
+    const { sandbox, skills, ctx } = createSandbox();
+    ctx.cv = {
+      match(roi, sig) {
+        if (!sig || !roi) return 0.0;
+        const id = String(sig.id || "");
+        const cy = Array.isArray(roi) ? 0.5 * (Number(roi[1]) + Number(roi[3])) : 0;
+        if (id === "atlas_rail_cursor_hi_v2") {
+          return Math.abs(cy - 0.3375) <= 0.025 ? 0.90 : 0.05;
+        }
+        if (id === "atlas_sub_cursor_hi_v1") {
+          // Bright daytime map road falsely lighting up slot 3 (`cy ~ 0.308`) BEFORE/AFTER expand,
+          // and after dpad_down inside `載具`, slot 1 (`cy ~ 0.192`) lights up!
+          if (!expandedDrawer || subRow === 0) return Math.abs(cy - 0.308) <= 0.025 ? 0.85 : 0.05;
+          return Math.abs(cy - 0.192) <= 0.025 ? 0.92 : 0.05;
+        }
+        if (id.indexOf("map_cat_vehicles") >= 0 && sig.polarity === "active") {
+          return Math.abs(cy - 0.3375) <= 0.025 ? 0.92 : 0.05;
+        }
+        if (expandedDrawer && id.indexOf("map_sub_paynspray") >= 0 && sig.polarity === "active") {
+          return (subRow >= 1 && Math.abs(cy - 0.192) <= 0.025) ? 0.92 : 0.05;
+        }
+        return 0.05;
+      },
+    };
+    const genM = skills.get("navigate_menu_atlas")(ctx, {
+      target: "map_sub_paynspray",
+      action: "focus_only",
+      openIfNeeded: false,
+      exitAfter: false,
+      useWallClock: false,
+      stepGapSec: 0.25,
+      maxTotalSec: 12.0,
+    });
+    const preOcr = (c06Rows.find((r) => Array.isArray(r.v3LiveOCRSample) && r.v3LiveOCRSample.join("").indexOf("傑森與露") >= 0) || c06Rows[0]).v3LiveOCRSample;
+    const lvl1Ocr = (c06Rows.find((r) => Array.isArray(r.v3LiveOCRSample) && r.v3LiveOCRSample.join("").indexOf("給點顏色噴漆店") >= 0) || { v3LiveOCRSample: ["載具", "改裝商店", "給點顏色噴漆店", "加油站", "1/12", "關閉選單"] }).v3LiveOCRSample;
+    let postExpandTicks = 0;
+    for (let i = 0; i < 120; i++) {
+      ctx.obs = {
+        dt: 0.05,
+        s1: "map",
+        v3LiveOCRSample: (expandedDrawer && postExpandTicks >= 3) ? lvl1Ocr : preOcr,
+      };
+      const stM = genM.next();
+      if (stM.done) {
+        stats.c06MenuLockedOk = Boolean(stM.value && stM.value.ok === true);
+        break;
+      }
+      const actM = checkActionInvariants(sandbox, ctx, ctx.obs, stM.value, stats);
+      const tgM = String(actM.tag || "");
+      const btnsM = Array.isArray(actM.buttons) ? actM.buttons : [];
+      if (tgM === "pos:menu_atlas_expand_cat" && btnsM.indexOf("dpad_right") >= 0) expandedDrawer = true;
+      if (expandedDrawer) postExpandTicks++;
+      if (tgM === "pos:menu_atlas_subfolder_back") stats.c06SubfolderBackTicks++;
+      if (tgM === "pos:menu_atlas_sub_nav" && btnsM.indexOf("dpad_down") >= 0) subRow++;
+    }
+  }
+  return stats;
+}
+
+// Gate 40: FSM v230c Real E299 c05 Convertible Seated Lock + Static Track TTC=0.05 Cure + c06 Menu Atlas Fix
+{
+  const m = runFixture40E299ConvertibleAndMenuAtlas();
+  evaluateGate("40", "E299 c05 convertible veto/ttc + c06 menu fix", m, [
+    ["c05Frames >= 450", m.c05Frames >= 450, `got ${m.c05Frames}`],
+    ["c05BrakeVetoTicks == 0", m.c05BrakeVetoTicks === 0, `got ${m.c05BrakeVetoTicks}`],
+    ["c05SettleWaitTicks == 0", m.c05SettleWaitTicks === 0, `got ${m.c05SettleWaitTicks}`],
+    ["c05FalseOnFootExit == false", m.c05FalseOnFootExit === false, `got ${m.c05FalseOnFootExit}`],
+    ["c05OpenGhostFreezeTicks == 0", m.c05OpenGhostFreezeTicks === 0, `got ${m.c05OpenGhostFreezeTicks}`],
+    ["c05OpenDriveTicks >= 120", m.c05OpenDriveTicks >= 120, `got ${m.c05OpenDriveTicks}`],
+    ["c05Blk225 == 0", m.c05Blk225 === 0, `got ${m.c05Blk225}`],
+    ["c05Blk55 == 0", m.c05Blk55 === 0, `got ${m.c05Blk55}`],
+    ["c06SubfolderBackTicks == 0", m.c06SubfolderBackTicks === 0, `got ${m.c06SubfolderBackTicks}`],
+    ["c06MenuLockedOk == true", m.c06MenuLockedOk === true, `got ${m.c06MenuLockedOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -5249,6 +5414,8 @@ for (const r of results) {
     detail = `topo[ok=${m.topoOk},rev3=${m.topoReqRev3Pt},sw=${m.topoRevSwingSign},l2=${m.mpcRevL2}] ev[f=${m.evadeFrames},blk=${m.evadeBlk225}/${m.evadeBlk55}] v230[f=${m.pumpFrames},sup=${m.pumpSupervisor},leg=${m.pumpLegacyOverrideTicks},blk=${m.pumpBlk225}/${m.pumpBlk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "39") {
     detail = `c02[lp=${m.c02LockpickCalled}@${m.c02TriggerSec}s(${m.c02ReturnReason}),sup=${m.c02Supervisor}] c03[bail=${m.c03BailoutTriggered}(${m.c03BailoutReason}),tri=${m.c03BailoutTriTicks},walk=${m.c03WalkawayTicks}] c07[f=${m.c07Frames},15s=${m.c07Rev15sMaxSec}s,fp=${m.c07FalseDeadEngineExit},blk=${m.c07Blk225}/${m.c07Blk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "40") {
+    detail = `c05[f=${m.c05Frames},veto=${m.c05BrakeVetoTicks},wait=${m.c05SettleWaitTicks},fpExit=${m.c05FalseOnFootExit},ghostFrz=${m.c05OpenGhostFreezeTicks},drv=${m.c05OpenDriveTicks},blk=${m.c05Blk225}/${m.c05Blk55}] c06[subBk=${m.c06SubfolderBackTicks},ok=${m.c06MenuLockedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

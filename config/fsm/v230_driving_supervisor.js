@@ -613,12 +613,34 @@
       // DUTY 3: Seated Entry Debounce (0.35s), Shade Lock & Ambient-RPM Exit
       // =====================================================================
       const ovCellsNow = bev ? readFinite(bev.overheadCells, 0) : 0;
+      const egoClsPre = (C && typeof C.inspectEgoVehicleClass === "function") ? C.inspectEgoVehicleClass(obs) : null;
+      const ownRedRiskPre = Boolean(
+        (obs.egoVehicle && obs.egoVehicle.egoOwnRedSuvRisk === true) ||
+        (obs.traffic && obs.traffic.egoOwnRedSuvRisk === true) ||
+        (obs.traffic && obs.traffic.egoVehicle && obs.traffic.egoVehicle.egoOwnRedSuvRisk === true) ||
+        obs.egoOwnRedSuvRisk === true ||
+        (egoClsPre && egoClsPre.ownRedSuv)
+      );
       const seatedMovingFlicker = Boolean(
         s1 === "on_foot" &&
+        !ownRedRiskPre &&
         (vehicleConfirmedDriven || everSawLiveS1InVeh) &&
         egoCarVis &&
         egoCarCov >= 0.35 &&
         ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.05) || (hasFlow && flowMag >= 0.005))
+      );
+      // FSM v230c (#2413 P0 #1 — E299 c02..c05 open-top `絕品 天啟` convertible seated lock!):
+      // Once seated/driven (`vehicleConfirmedDriven || everSawLiveS1InVeh`), an open-top convertible whose
+      // `traffic.egoCarVisible === true && egoCarCoverage >= 0.45` (without on-foot prompt or own-Red-SUV risk)
+      // IS SEATED even when slowed/stopped (`egoSpeed < 0.05`) — keeps Gates 04/14/21/28 (`!everSawLiveS1InVeh`
+      // or `egoCarCov < 0.35` or `ownRedRiskPre`) 100% intact while ending convertible paralysis & false walkaway!
+      const seatedVisibleConvertibleLock = Boolean(
+        s1 === "on_foot" &&
+        (vehicleConfirmedDriven || everSawLiveS1InVeh) &&
+        egoCarVis &&
+        egoCarCov >= 0.45 &&
+        !hasOnFootPromptOcr(obs) &&
+        !ownRedRiskPre
       );
       const seatedShadeOcclusionLock = Boolean(
         s1 === "on_foot" &&
@@ -630,6 +652,7 @@
       const effectivelySeated = Boolean(
         s1 === "in_vehicle" ||
         seatedMovingFlicker ||
+        seatedVisibleConvertibleLock ||
         seatedShadeOcclusionLock
       );
 
@@ -673,7 +696,7 @@
             nonVehicleFrames = 0;
             nonVehicleSec = 0.0;
           }
-          if (sustainedOnFootSec >= 2.0 && !seatedMovingFlicker && !seatedShadeOcclusionLock) {
+          if (sustainedOnFootSec >= 2.0 && !seatedMovingFlicker && !seatedVisibleConvertibleLock && !seatedShadeOcclusionLock) {
             boardedNonRedVehicleSec = 0.0;
             confirmedStolenSedanInSeat = false;
             hasMovedSinceEntry = false;
@@ -684,14 +707,8 @@
             globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
             globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
           }
-          // Standing on foot beside own Red SUV (Gate 04)
-          const egoClsFoot = (C && typeof C.inspectEgoVehicleClass === "function") ? C.inspectEgoVehicleClass(obs) : null;
-          const ownRedOnFoot = Boolean(
-            (obs.egoVehicle && obs.egoVehicle.egoOwnRedSuvRisk === true) ||
-            (obs.traffic && obs.traffic.egoOwnRedSuvRisk === true) ||
-            obs.egoOwnRedSuvRisk === true ||
-            (egoClsFoot && egoClsFoot.ownRedSuv)
-          );
+          // Standing on foot beside own Red SUV (Gate 04 + nested live Swift `obs.traffic.egoVehicle.egoOwnRedSuvRisk`)
+          const ownRedOnFoot = ownRedRiskPre;
           if (ownRedOnFoot && !seatedMovingFlicker && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.04)) {
             onFootOwnRedSuvSec += dt;
           } else {
@@ -1360,11 +1377,17 @@
         act.buttons = Array.isArray(mpcRes && mpcRes.buttons) ? mpcRes.buttons.slice() : [];
         act.tag = mpcTag;
 
-        // Never emit `mpc_emergency_brake` (`l2>0`) on a flickering `s1==="on_foot"` frame (Gate 14!)
+        // Never emit `mpc_emergency_brake` (`l2>0`) on an unseated `s1==="on_foot"` frame (Gate 14!),
+        // while preserving genuine seated open-top convertible braking (`pos:seated_flicker_brake`, keeping `act.l2`!)
+        // when `effectivelySeated === true` (`E299 c05` cure + Gate 14 `onFootMpcBrakeTicks === 0`)!
         if (s1 === "on_foot" && act.tag === "pos:mpc_emergency_brake") {
-          act.l2 = 0.0;
-          act.r2 = 0.0;
-          act.tag = "pos:v230_onfoot_brake_veto";
+          if (!effectivelySeated) {
+            act.l2 = 0.0;
+            act.r2 = 0.0;
+            act.tag = "pos:v230_onfoot_brake_veto";
+          } else {
+            act.tag = "pos:seated_flicker_brake";
+          }
         }
 
         // Invisible-curb / fender-snag audio-burnout watchdog (`audio.engineRpm >= 0.65` + tireScreech/crashImpact

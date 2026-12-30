@@ -163,7 +163,7 @@
     return { col: false, soft, road: (cC >= 1 && cC <= 49) ? 1.0 : 0.0, walked: isWalkedFlat(cC) ? 1.0 : 0.0 };
   }
 
-  function evalDynamicTracks(tracks, px, py, theta, tSec, gridPresent, bevClearOpen) {
+  function evalDynamicTracks(tracks, px, py, theta, tSec, gridPresent, bevClearOpen, bevWideOpenStaticGhost) {
     if (!Array.isArray(tracks) || tracks.length === 0) return { col: false, soft: SOFT_MARGIN_M };
     const sT = Math.sin(theta), cT = Math.cos(theta);
     let minSoft = SOFT_MARGIN_M;
@@ -181,6 +181,11 @@
       // Stationary roadside parked cars (`|lat|>1.85m, speed<0.6, ttc>=15`) are already encoded at 25cm in `grid112`;
       // never inflate them into 3.5m spheres that slam brakes on wide-open 7.5m streets!
       if (gridPresent && bevClearOpen && trSpeed < 0.6 && trTtc >= 15.0 && Math.abs(lat0) > 1.85) continue;
+      // FSM v230c (#2413 P0 #1 — E299 c05 stationary vx=0,vy=0 ghost side-track `ttcSec<=0.15` cure!):
+      // When BEV corridor is wide open (`cmdArcClearM >= 5.5m && bestFwdClearM >= 6.5m && !cmdArcBlocked && frontStaticMax < 0.25`),
+      // ignore stationary zero-velocity side/ego-fender ghost tracks (`|vx|<0.15 && |vy|<0.15`) even when they report
+      // bogus `ttcSec <= 0.15` (real moving cars `|v|>=0.15` & real blocked arcs keep 100% emergency braking!).
+      if (bevWideOpenStaticGhost && Math.abs(vLat) < 0.15 && Math.abs(vFwd) < 0.15 && (trTtc <= 0.15 || trTtc >= 15.0)) continue;
       const isPed = Number(tr.cls) === 1;
       const hasExplicitDim = (tr.radius !== undefined && tr.radius !== null) || (tr.halfW !== undefined && tr.halfW !== null);
       const trR = isPed
@@ -236,6 +241,13 @@
       readFinite(bev.cmdArcClearM, 0.0) >= 5.0 &&
       readFinite(bev.frontStaticMax, 0.0) < 0.25
     );
+    const bevWideOpenStaticGhostNow = Boolean(
+      bev &&
+      bev.cmdArcBlocked !== true &&
+      readFinite(bev.cmdArcClearM, 0.0) >= 5.5 &&
+      readFinite(bev.bestFwdClearM, 0.0) >= 6.5 &&
+      readFinite(bev.frontStaticMax, 0.0) < 0.25
+    );
     if (grid) {
       for (let k = 1; k <= steps; k++) {
         const s = k * ds, dTh = dir * kappa * ds, midTh = theta + 0.5 * dTh;
@@ -246,7 +258,7 @@
         if (gRes.col) { clearDist = (k - 1) * ds; break; }
         // Note: 245..255 L5/parallax cells are ALREADY encoded at exact 25cm (lat, fwd) inside `grid`!
         // Never smear scalar `parallaxFrontMinM` across open 4.5m driveway gaps between two fence posts!
-        const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), true, bevClearOpenNow);
+        const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), true, bevClearOpenNow, bevWideOpenStaticGhostNow);
         if (dRes.col) { clearDist = (k - 1) * ds; hitDyn = true; break; }
         if (gRes.soft < minSoft) minSoft = gRes.soft;
         if (dRes.soft < minSoft) minSoft = dRes.soft;
@@ -264,7 +276,7 @@
           if (s > clearDist) break;
           const dTh = dir * kappa * ds, midTh = theta + 0.5 * dTh;
           px += dir * Math.sin(midTh) * ds; py += dir * Math.cos(midTh) * ds; theta += dTh;
-          const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), false, bevClearOpenNow);
+          const dRes = evalDynamicTracks(tracks, px, py, theta, s / Math.max(vEval, 2.5), false, bevClearOpenNow, bevWideOpenStaticGhostNow);
           if (dRes.col) { clearDist = (k - 1) * ds; hitDyn = true; minSoft = 0.0; break; }
           if (dRes.soft < minSoft) minSoft = dRes.soft;
         }
@@ -781,7 +793,33 @@
     }
 
     const wpNow = Boolean(bev.wallPinZeroMotion === true || bev.l5ContactLocked === true);
-    const minTtcSec = readFinite(bev.minTtcSec, 99.0);
+    const rawMinTtcSec = readFinite(bev.minTtcSec, 99.0);
+    // FSM v230c (#2418 P1 #1 — E299 c05 scalar `bev.minTtcSec=0.05` speed-brake cure at >=0.80 m/s!):
+    // When BEV corridor is wide open (`!cmdArcBlocked && cmdArcClearM>=5.5 && bestFwdClearM>=6.5 && frontStaticMax<0.25`)
+    // and `tracks` is populated, exclude stationary zero-velocity ghost side-tracks (`|vx|<0.15 && |vy|<0.15 && (ttc<=0.15 || ttc>=15.0)`)
+    // from `minTtcSec` so accelerating past 0.80 m/s does NOT slam `pos:mpc_speed_brake` on a 7.5 m clear road!
+    // Preserves raw `minTtcSec` whenever `!bevWideOpenForTtc`, `tracks` is empty/missing, or any real moving track exists!
+    const bevWideOpenForTtc = Boolean(
+      bev &&
+      bev.cmdArcBlocked !== true &&
+      readFinite(bev.cmdArcClearM, 0.0) >= 5.5 &&
+      readFinite(bev.bestFwdClearM, 0.0) >= 6.5 &&
+      readFinite(bev.frontStaticMax, 0.0) < 0.25
+    );
+    let minTtcSec = rawMinTtcSec;
+    if (bevWideOpenForTtc && Array.isArray(tracks) && tracks.length > 0) {
+      let realMinTtc = 99.0;
+      for (let tti = 0; tti < tracks.length; tti++) {
+        const trT = tracks[tti];
+        if (!trT || typeof trT !== "object" || trT.phantomStaticFiltered) continue;
+        const tvx = readFinite(trT.vLat !== undefined ? trT.vLat : trT.vx, 0.0);
+        const tvy = readFinite(trT.vFwd !== undefined ? trT.vFwd : trT.vy, 0.0);
+        const ttcVal = readFinite(trT.ttcSec, 99.0);
+        if (Math.abs(tvx) < 0.15 && Math.abs(tvy) < 0.15 && (ttcVal <= 0.15 || ttcVal >= 15.0)) continue;
+        if (ttcVal < realMinTtc) realMinTtc = ttcVal;
+      }
+      minTtcSec = realMinTtc;
+    }
     const vCruise = indoorGarage
       ? Math.min(4.8, clamp(readFinite(cfg.vCruiseMps, 15.0), 3.0, 24.0))
       : clamp(readFinite(cfg.vCruiseMps, 15.0), 4.0, 24.0);

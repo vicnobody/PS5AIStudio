@@ -1406,20 +1406,79 @@
         };
       }
 
+      // FSM v230c (#2413 P1 #2 — E299 c02/c04/c06 4/4 `subfolder_back` GPS=0 cure!):
+      // On bright daytime Vice City maps, white roads behind the translucent sidebar falsely match `map_subitem`
+      // cursor highlight (`slot >= 2`) BEFORE `expand_cat` finishes rendering (while OCR still reads `離開`/`傑森與露`),
+      // AND even on the fresh Level-1 `載具` list (`1/12`, `改裝商店`, `給點顏色噴漆店`, `加油站`).
+      // NEVER early-exit `expand_settle` on bright map roads while OCR is still un-expanded (`離開` without `關閉選單`),
+      // and NEVER fire `subfolder_guard_dpad_left` (which kicks the cursor back onto the Left Category Rail -> `武裝國度`/`風格`/`食物與飲料`!)
+      // unless OCR confirms an accidental Level-2 branch card (or OCR is absent in synthetic unit tests)!
+      function isUnexpandedMapRailOcr(oMapCheck) {
+        const cmpM = getCompactOcrNow(oMapCheck);
+        if (!cmpM) return false;
+        const hasBaseMap = cmpM.indexOf("離開") >= 0 || cmpM.indexOf("傑森與露") >= 0;
+        const hasDrawerTok = (
+          cmpM.indexOf("關閉選單") >= 0 ||
+          cmpM.indexOf("載具") >= 0 ||
+          cmpM.indexOf("改裝商店") >= 0 ||
+          cmpM.indexOf("給點顏色噴漆店") >= 0 ||
+          cmpM.indexOf("加油站") >= 0 ||
+          cmpM.indexOf("武裝國度") >= 0 ||
+          cmpM.indexOf("食物與飲料") >= 0
+        );
+        return hasBaseMap && !hasDrawerTok;
+      }
+      function isLevel1VehicleDrawerOcr(oLvl1) {
+        const cmpL = getCompactOcrNow(oLvl1);
+        if (!cmpL) return false;
+        const hasBranchCard = Boolean(
+          /給點顏色噴漆店[-–—:：]/.test(cmpL) ||
+          /改裝商店[-–—:：]/.test(cmpL) ||
+          cmpL.indexOf("出售價值") >= 0 ||
+          cmpL.indexOf("註冊費") >= 0 ||
+          cmpL.indexOf("沒有興趣") >= 0 ||
+          cmpL.indexOf("有興趣") >= 0 ||
+          cmpL.indexOf("提供載具維修") >= 0
+        );
+        if (hasBranchCard) return false;
+        return Boolean(
+          cmpL.indexOf("1/12") >= 0 ||
+          cmpL.indexOf("載具") >= 0 ||
+          (cmpL.indexOf("改裝商店") >= 0 && (cmpL.indexOf("給點顏色噴漆店") >= 0 || cmpL.indexOf("加油站") >= 0))
+        );
+      }
+      function hasLevel2BranchCardOcr(oLvl2) {
+        const cmp2 = getCompactOcrNow(oLvl2);
+        if (!cmp2) return false;
+        return Boolean(
+          /給點顏色噴漆店[-–—:：]/.test(cmp2) ||
+          /改裝商店[-–—:：]/.test(cmp2) ||
+          cmp2.indexOf("出售價值") >= 0 ||
+          cmp2.indexOf("註冊費") >= 0 ||
+          cmp2.indexOf("沒有興趣") >= 0 ||
+          cmp2.indexOf("有興趣") >= 0 ||
+          cmp2.indexOf("提供載具維修") >= 0
+        );
+      }
+
       // Expand Category Sub-Item List (`dpad_right`)
       const preExpCatOcr = getCompactOcrNow(ctx.obs);
       trace.push("expand_cat:" + catEntry.id);
       yield* tapBtn(["dpad_right"], "expand_cat");
       yield* waitNeutral(stepGapSec, "expand_settle", {
-        minWaitSec: 0.18,
+        minWaitSec: 0.28,
         stableSec: 0.10,
         isTransitioned: function () {
+          const curExpOcr = getCompactOcrNow(ctx.obs);
+          if (curExpOcr && curExpOcr !== preExpCatOcr && (curExpOcr.indexOf("改裝商店") >= 0 || curExpOcr.indexOf("給點顏色噴漆店") >= 0 || curExpOcr.indexOf("關閉選單") >= 0)) {
+            return true;
+          }
+          if (isUnexpandedMapRailOcr(ctx.obs)) return false;
           const vsExp2 = identifyScreenFast();
           if (vsExp2.screen === "map_expanded_list") return true;
           const shExp2 = detectCursorHighlight(ctx, "map_subitem");
           if (shExp2 && shExp2.valid) return true;
-          const curExpOcr = getCompactOcrNow(ctx.obs);
-          return Boolean(curExpOcr && curExpOcr !== preExpCatOcr && (curExpOcr.indexOf("改裝商店") >= 0 || curExpOcr.indexOf("給點顏色噴漆店") >= 0));
+          return false;
         },
       });
 
@@ -1450,10 +1509,18 @@
         };
       }
 
-      // Sub-folder accidental double-entry guard: on fresh Level-1 list, Row 0 (`sub_slot_0`) should be highlighted!
-      // If cursor highlight jumped straight to Row >= 1 without pressing dpad_down, back out 1 level with dpad_left.
+      // Sub-folder accidental double-entry guard: ONLY back out with `dpad_left` if we are genuinely inside a Level-2
+      // branch card (or OCR is absent in synthetic tests), NEVER on Level-1 `載具` (`1/12`) or un-expanded daytime map!
       const initSubHi = detectCursorHighlight(ctx, "map_subitem");
-      if (initSubHi.valid && initSubHi.slot >= 2) {
+      const curSubGuardOcr = getCompactOcrNow(ctx.obs);
+      const allowSubfolderGuard = Boolean(
+        initSubHi.valid &&
+        initSubHi.slot >= 2 &&
+        !isLevel1VehicleDrawerOcr(ctx.obs) &&
+        !isUnexpandedMapRailOcr(ctx.obs) &&
+        (hasLevel2BranchCardOcr(ctx.obs) || !curSubGuardOcr)
+      );
+      if (allowSubfolderGuard) {
         trace.push("subfolder_guard_dpad_left");
         yield* tapBtn(["dpad_left"], "subfolder_back");
         yield* waitNeutral(stepGapSec, "subfolder_settle");

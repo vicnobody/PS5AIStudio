@@ -33836,6 +33836,154 @@ test("FSM v230b Pit-Stop Hotfix (#2404): (1) in-cab (R) hotwire ring CV probe & 
   }
 });
 
+test("FSM v230c Pit-Stop Hotfix (#2413): (1) Open-top convertible s1='on_foot' with egoCarVisible && egoCarCoverage>=0.45 stays effectivelySeated (0 v230_onfoot_settle_wait / 0 v230_onfoot_brake_veto) while unconfirmed/low-cov on_foot keeps Gate 14/21/28 safety, (2) MPC ignores stationary |vx|<0.15 && |vy|<0.15 ghost side-track ttcSec<=0.15 on wide-open >=5.5m/6.5m road while preserving full brake on moving cars & blocked arcs, (3) menu_visual_atlas blocks daytime bright-road subfolder_back false dpad_left on Level-1 載具 & un-expanded map while still backing out of genuine Level-2 branch cards", () => {
+  const openDriveBev = {
+    bev3dVoxelActive: true,
+    bevSubVersion: "3.8a-flashocc-ane",
+    cmdArcBlocked: false,
+    cmdArcClearM: 7.5,
+    bestFwdClearM: 7.5,
+    leftClearM: 6.5,
+    rightClearM: 6.5,
+    bestRevClearM: 4.0,
+    fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 3.25, 1.75, 2.0],
+    revArcClearM: [4.0, 4.0, 4.0],
+    frontStaticMax: 0.0,
+    staticCells: 18,
+    minTtcSec: 0.05,
+    egoSpeed: 0.725,
+    tracks: [{ cls: 0, id: 1359, ttcSec: 0.05, vx: 0.0, vy: 0.0, x: 1.06, y: 2.71 }],
+  };
+
+  // (1) Open-top convertible seated lock + ghost static track cure in v230_driving_supervisor
+  {
+    const hConv = createHost();
+    hConv.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let drvTicks = 0, vetoTicks = 0, waitTicks = 0, doneConv = null;
+    for (let i = 0; i < 70; i++) {
+      const r = hConv.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: true,
+        egoSpeed: i < 20 ? 0.02 : 0.15,
+        minimapDiff: i < 20 ? 0.25 : 2.5,
+        flowMagMean: i < 20 ? 0.002 : 0.008,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.62 },
+        bev: openDriveBev,
+      }));
+      if (r.done) { doneConv = r.result; break; }
+      if (r.action.tag === "pos:v230_onfoot_brake_veto") vetoTicks++;
+      if (r.action.tag === "pos:v230_onfoot_settle_wait") waitTicks++;
+      if (r.action.r2 >= 0.18 && r.action.l2 <= 0.01) drvTicks++;
+    }
+    assert.equal(vetoTicks, 0, `open-top convertible MUST NOT emit v230_onfoot_brake_veto, got ${vetoTicks}`);
+    assert.equal(waitTicks, 0, `open-top convertible MUST NOT emit v230_onfoot_settle_wait at egoSpeed=0.02, got ${waitTicks}`);
+    assert.ok(drvTicks >= 60, `open-top convertible on 7.5m driveway with static ghost track MUST drive smoothly, got ${drvTicks}`);
+    assert.equal(doneConv, null, "open-top convertible MUST NOT falsely exit on_foot");
+
+    // Genuine unconfirmed on_foot (`!vehicleConfirmedDriven && !everSawLiveS1InVeh`) STILL exits cleanly <= 3.0s!
+    const hFoot = createHost();
+    hFoot.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnStateChange: true });
+    let doneFoot = null;
+    for (let i = 0; i < 70; i++) {
+      const r = hFoot.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: true, egoSpeed: 0.0, minimapDiff: 0.05, flowMagMean: 0.001,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: openDriveBev,
+      }));
+      if (r.done) { doneFoot = r.result; break; }
+    }
+    assert.equal(doneFoot && doneFoot.reason, "false_in_vehicle_on_foot_ambient_rpm", "unconfirmed on_foot next to parked car MUST STILL exit cleanly");
+
+    // Red-Team #2418 P1 #2: Live Swift nested `obs.traffic.egoVehicle.egoOwnRedSuvRisk === true` MUST veto
+    // `seatedVisibleConvertibleLock` (0 forward gas on tick 0) and exit `false_in_vehicle_on_foot` with `ownCarProtected: true`!
+    const hRedNest = createHost();
+    hRedNest.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let doneRedNest = null;
+    for (let i = 0; i < 40; i++) {
+      const r = hRedNest.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: true, egoSpeed: 0.0, minimapDiff: 0.05, flowMagMean: 0.001,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.45 } },
+        bev: openDriveBev,
+      }));
+      if (r.done) { doneRedNest = r.result; break; }
+      assert.equal(r.action.r2, 0.0, `nested obs.traffic.egoVehicle.egoOwnRedSuvRisk MUST veto forward gas on tick ${i}, got ${JSON.stringify(r.action)}`);
+      assert.equal(r.action.tag, "pos:v230_onfoot_settle_wait");
+    }
+    assert.equal(doneRedNest && doneRedNest.reason, "false_in_vehicle_on_foot");
+    assert.equal(doneRedNest && doneRedNest.ownCarProtected, true);
+  }
+
+  // (2) MPC ghost static track vs REAL moving car & REAL blocked obstacle (incl. Red-Team #2418 P1 #1 @1.0 / @3.0 m/s!)
+  {
+    const hMpc = createHost();
+    const MPC = hMpc.sandbox.__FSM_LATTICE_MPC__;
+    // (2a) Stationary ghost vx=0,vy=0,ttc=0.05 on wide-open 7.5m road -> drives forward at 0.725, 1.0, AND 3.0 m/s (ZERO mpc_speed_brake!)
+    for (const testMps of [0.725, 1.0, 3.0]) {
+      const stOpen = MPC.createMpcState();
+      const bevSpd = Object.assign({}, openDriveBev, { egoSpeed: testMps });
+      const aOpen = MPC.planLatticeMPC({ dt: 0.05, s1: "in_vehicle", egoSpeed: testMps / 28.0, roadFrac: 0.35, bev: bevSpd }, stOpen, { enableRearPeek: false });
+      assert.ok(aOpen.r2 >= 0.12 && aOpen.l2 === 0.0 && aOpen.tag === "pos:mpc_lattice_cruise", `static ghost track @${testMps} m/s on wide-open 7.5m road must cruise (0 speed_brake!), got ${JSON.stringify(aOpen)}`);
+    }
+
+    // (2a-safety) Empty tracks with raw scalar minTtcSec=0.4 at 3.0 m/s STILL preserves scalar TTC speed brake!
+    {
+      const stScalar = MPC.createMpcState();
+      const bevScalar = Object.assign({}, openDriveBev, { egoSpeed: 3.0, minTtcSec: 0.4, tracks: [] });
+      const aScalar = MPC.planLatticeMPC({ dt: 0.05, s1: "in_vehicle", egoSpeed: 3.0 / 28.0, roadFrac: 0.35, bev: bevScalar }, stScalar, { enableRearPeek: false });
+      assert.equal(aScalar.r2, 0.0, `empty-tracks raw scalar minTtcSec=0.4 @3.0 m/s must preserve speed brake, got ${JSON.stringify(aScalar)}`);
+      assert.ok(aScalar.l2 >= 0.40, `empty-tracks raw scalar minTtcSec=0.4 @3.0 m/s must brake l2>=0.40, got ${JSON.stringify(aScalar)}`);
+    }
+
+    // (2b) Real oncoming moving car (vy=-4.5m/s) at same (x=1.06, y=2.71) -> MUST brake / yield (r2===0, l2>0)!
+    const stMov = MPC.createMpcState();
+    const movingBev = Object.assign({}, openDriveBev, {
+      egoSpeed: 3.0,
+      tracks: [{ cls: 0, id: 1360, ttcSec: 0.35, vx: 0.0, vy: -4.5, x: 1.06, y: 5.5 }],
+    });
+    const aMov = MPC.planLatticeMPC({ dt: 0.05, s1: "in_vehicle", egoSpeed: 0.12, roadFrac: 0.35, bev: movingBev }, stMov, { enableRearPeek: false });
+    assert.equal(aMov.r2, 0.0, `real moving oncoming car MUST cut r2=0, got ${JSON.stringify(aMov)}`);
+    assert.ok(aMov.l2 >= 0.40, `real moving oncoming car MUST brake l2>=0.40, got ${JSON.stringify(aMov)}`);
+
+    // (2c) Real blocked stationary car (cmdArcBlocked=true, cmdArcClearM=2.0, frontStaticMax=0.75) -> MUST brake (r2===0)!
+    const stBlk = MPC.createMpcState();
+    const blkBev = Object.assign({}, openDriveBev, {
+      cmdArcBlocked: true, cmdArcClearM: 2.0, bestFwdClearM: 2.0, frontStaticMax: 0.75,
+      fwdArcClearM: [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+      egoSpeed: 3.0,
+    });
+    const aBlk = MPC.planLatticeMPC({ dt: 0.05, s1: "in_vehicle", egoSpeed: 0.12, roadFrac: 0.35, bev: blkBev }, stBlk, { enableRearPeek: false });
+    assert.equal(aBlk.r2, 0.0, `real blocked stationary car MUST cut r2=0, got ${JSON.stringify(aBlk)}`);
+    assert.ok(aBlk.l2 >= 0.40, `real blocked stationary car MUST brake l2>=0.40, got ${JSON.stringify(aBlk)}`);
+  }
+
+  // (3) menu_visual_atlas: blocks false subfolder_back on Level-1 載具 OCR, still fires subfolder_back on Level-2 branch card OCR!
+  {
+    let lvl2SubfolderBack = 0;
+    const hLvl2 = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher(roi, sig) {
+        if (!sig || !roi) return 0.0;
+        const id = String(sig.id || "");
+        const cy = Array.isArray(roi) ? 0.5 * (Number(roi[1]) + Number(roi[3])) : 0;
+        if (id === "atlas_rail_cursor_hi_v2") return Math.abs(cy - 0.3375) <= 0.025 ? 0.90 : 0.05;
+        if (id.indexOf("map_cat_vehicles") >= 0 && sig.polarity === "active") return Math.abs(cy - 0.3375) <= 0.025 ? 0.92 : 0.05;
+        if (id === "atlas_sub_cursor_hi_v1") return Math.abs(cy - 0.308) <= 0.025 ? 0.90 : 0.05;
+        if (id.indexOf("map_sub_paynspray") >= 0 && sig.polarity === "active") return 0.92;
+        return 0.05;
+      },
+    });
+    hLvl2.start("navigate_menu_atlas", { target: "map_sub_paynspray", action: "focus_only", openIfNeeded: false, exitAfter: false, useWallClock: false, stepGapSec: 0.20, maxTotalSec: 8.0 });
+    for (let i = 0; i < 100; i++) {
+      const r = hLvl2.tick(makeObs({
+        dt: 0.05, s1: "map",
+        v3LiveOCRSample: ["給點顏色噴漆店 - 索爾頓", "出售價值 $2,500", "關閉選單"],
+      }));
+      if (r.done) break;
+      if (r.action && r.action.tag === "pos:menu_atlas_subfolder_back") lvl2SubfolderBack++;
+    }
+    assert.ok(lvl2SubfolderBack >= 1, `genuine Level-2 branch card OCR MUST still trigger subfolder_back dpad_left, got ${lvl2SubfolderBack}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
