@@ -3609,8 +3609,7 @@
               ctx.obs.s1 === "on_foot" &&
               ctx.obs.traffic && typeof ctx.obs.traffic === "object" &&
               ctx.obs.traffic.egoCarVisible !== true &&
-              (Number(ctx.obs.traffic.egoCarCoverage) || 0) < 0.20 &&
-              (ctx.obs.vehFrac === undefined || ctx.obs.vehFrac === null || Number(ctx.obs.vehFrac) < 0.08) &&
+              (Number(ctx.obs.traffic.egoCarCoverage) || 0) < 0.15 &&
               !hasCredibleVehicleGps(ctx.obs)
             );
             const inVehTopStealth = Boolean(
@@ -7785,6 +7784,21 @@
             ctx.obs.s1 !== "in_water" &&
             failedIgnitionAttempts < 3
           );
+          // FSM v230h (#2473 P0 #1b — E305 c02/c03 `0.16 mi` Blue `PMP 700` premature open-lot abandon cure!):
+          // When a GPS-locked healthy sedan is actively maneuvering in a wide-open lot (`bevBfc >= 5.0 && bevRev >= 2.0`,
+          // `sliceMovedPhysically === true`), require `>= 8` failed reverses or `>= 55s` zero-progress before ever
+          // triggering `abandon_stubborn_car_tri` (truly wedged/boxed/dead-engine cars still bail cleanly)!
+          const bevAbChk = (ctx.obs && (ctx.obs.bev || ctx.obs.bev25cm)) || null;
+          const openLotManeuveringHealthy = Boolean(
+            gpsLockedHealthyCar &&
+            bevAbChk &&
+            Number(bevAbChk.bestFwdClearM) >= 5.0 &&
+            Number(bevAbChk.bestRevClearM) >= 2.0 &&
+            driveRes &&
+            driveRes.sliceMovedPhysically === true
+          );
+          const needGpsFailRevs = openLotManeuveringHealthy ? 8 : 5;
+          const needGpsZeroProgSec = openLotManeuveringHealthy ? 55.0 : 28.0;
           if (driveRes && driveRes.reason === "vehicle_trapped_zero_motion") {
             consecutiveTrappedSlices = Math.max(consecutiveTrappedSlices, 2);
             gpsLockedZeroProgressSec += Math.max(sliceElapsedNow, 12.0);
@@ -7793,7 +7807,7 @@
             gpsLockedZeroProgressSec += sliceElapsedNow;
             if (!gpsLockedHealthyCar) {
               consecutiveTrappedSlices += (revCountSlice >= 3 && sustainedDriveSlice < 2.0 ? 2 : 1);
-            } else if (gpsLockedFailedRevTotal >= 5 || gpsLockedZeroProgressSec >= 28.0) {
+            } else if (gpsLockedFailedRevTotal >= needGpsFailRevs || gpsLockedZeroProgressSec >= needGpsZeroProgSec) {
               consecutiveTrappedSlices = 2;
             }
           } else if (driveRes && driveRes.reason === "slice_complete" && revCountSlice === 0 && (sliceLowRatio < 0.35 || sustainedDriveSlice >= 4.5)) {
@@ -7803,7 +7817,7 @@
           } else if (gpsLockedHealthyCar && revCountSlice > 0 && sustainedDriveSlice < 4.5) {
             gpsLockedFailedRevTotal += revCountSlice;
             gpsLockedZeroProgressSec += sliceElapsedNow;
-            if (gpsLockedFailedRevTotal >= 5 || gpsLockedZeroProgressSec >= 28.0) {
+            if (gpsLockedFailedRevTotal >= needGpsFailRevs || gpsLockedZeroProgressSec >= needGpsZeroProgSec) {
               consecutiveTrappedSlices = 2;
             }
           }
@@ -7898,7 +7912,8 @@
           );
           const currentlyRollingFreely = Boolean(
             (Number(obsAb.egoSpeed) >= 0.25 && Number(obsAb.motion) >= 2.0) ||
-            rollingNightOpenRoadAb
+            rollingNightOpenRoadAb ||
+            (openLotManeuveringHealthy && !damagedEngineAb && gpsLockedZeroProgressSec < 55.0 && consecutiveFrozenSlices < 3)
           );
           const policeActiveForAbandonVeto = isPoliceActiveForBailoutMission(ctx.obs, ctx);
           if (policeActiveForAbandonVeto && (consecutiveTrappedSlices >= 2 || consecutiveFrozenSlices >= 3 || boxedInFencedYard)) {

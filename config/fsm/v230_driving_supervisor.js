@@ -496,7 +496,18 @@
       const egoCarVis = Boolean(obs.traffic && obs.traffic.egoCarVisible === true);
       if (egoCarVis) everSawEgoCarVisible = true;
       const egoCarCov = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage))) ? Number(obs.traffic.egoCarCoverage) : 0.0;
-      const isRealMenuNow = Boolean(s1 === "menu" && !(egoCarVis && gpsConf >= 0.45 && egoInfo.egoSpeed >= 0.05));
+      // FSM v230h (#2473 P1 #3 — E305 c06[392..406]): Catch Pause Menu OCR (`地圖` + `遊戲`/`商店`/`攝影工坊`/`設定`)
+      // in Duty 1 even when VisionV31 misclassifies Pause screen as `s1 === "on_foot"` -> 0 `r2 > 0.05` on Pause!
+      const ocrDuty1Pre = readOcrCombined(obs);
+      const pauseBarOcrDuty1 = Boolean(
+        ocrDuty1Pre &&
+        ocrDuty1Pre.indexOf("地圖") >= 0 &&
+        (ocrDuty1Pre.indexOf("遊戲") >= 0 || ocrDuty1Pre.indexOf("商店") >= 0 || ocrDuty1Pre.indexOf("攝影工坊") >= 0 || ocrDuty1Pre.indexOf("設定") >= 0)
+      );
+      const isRealMenuNow = Boolean(
+        (s1 === "menu" && !(egoCarVis && gpsConf >= 0.45 && egoInfo.egoSpeed >= 0.05)) ||
+        (pauseBarOcrDuty1 && s1 !== "in_vehicle")
+      );
 
       // =====================================================================
       // DUTY 1: Modal / UI / Loading / Cutscene / Map Debounce / iFruit Phone

@@ -328,6 +328,7 @@
       rearPeekPreFwdM: 99.0, rearPeekMinClearM: 99.0, rearPeekMeasuredClearM: null, rearPeekMeasuredAgeSec: 0,
       trackPosHist: {}, yieldHoldSec: 0, yieldBypassSec: 0,
       emergencyBrakeHoldSec: 0, startedRevOnAsphalt: false, deadEndJTurnActive: false,
+      turnCommitSign: 0, turnCommitTTLSec: 0, turnCommitAlignedSec: 0,
     };
   }
   function resetMpcState(st) {
@@ -340,6 +341,7 @@
     st.rearPeekPreFwdM = 99.0; st.rearPeekMinClearM = 99.0; st.rearPeekMeasuredClearM = null; st.rearPeekMeasuredAgeSec = 0;
     st.trackPosHist = {}; st.yieldHoldSec = 0; st.yieldBypassSec = 0;
     st.emergencyBrakeHoldSec = 0; st.startedRevOnAsphalt = false; st.deadEndJTurnActive = false;
+    st.turnCommitSign = 0; st.turnCommitTTLSec = 0; st.turnCommitAlignedSec = 0;
   }
 
   /**
@@ -558,9 +560,27 @@
         bev.bev3dVoxelActive === true
       )
     );
-    const vMps = (o.speedMps !== undefined && o.speedMps !== null && Number.isFinite(Number(o.speedMps)))
+    // FSM v230h (#2473 P0 #1b & #2 — E305 c01/c02 30s phantom-speed `mpc_coast` & c04 palm-tree 4.6 m/s wedge cure!):
+    // Live Swift derives `bev.egoSpeed` from `o.egoSpeed * 48`, so swaying palm fronds / ambient lot noise
+    // (`bev.egoSpeed = 4.6..9.5 m/s`) while physically dead-stopped (`mmd < 0.55 && flow < 0.010`, OR front-wedged
+    // `cmdArcBlocked && cmd <= 2.25 && flow < 0.007`) freezes MPC in `pos:mpc_coast` and blocks `effectivelyStoppedForRev`!
+    // Never fires in Suite A/B (explicit `o.speedMps`) or genuinely moving cars (`mmd >= 1.5 || flow >= 0.012`).
+    const hasMmPreMpc = o.minimapDiff !== undefined && o.minimapDiff !== null && Number.isFinite(Number(o.minimapDiff));
+    const mmPreMpc = hasMmPreMpc ? Number(o.minimapDiff) : 99.0;
+    const hasFlowPreMpc = o.flowMagMean !== undefined && o.flowMagMean !== null && Number.isFinite(Number(o.flowMagMean));
+    const flowPreMpc = hasFlowPreMpc ? Number(o.flowMagMean) : 99.0;
+    const wantedActivePreMpc = Boolean(cfg.wantedActive === true || o.isWanted === true || Number(o.wantedLevel) > 0);
+    const phantomZeroSpeedMpc = Boolean(
+      (o.speedMps === undefined || o.speedMps === null) &&
+      hasFlowPreMpc && (
+        (hasMmPreMpc && mmPreMpc < 0.55 && flowPreMpc < 0.010) ||
+        (bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) <= 2.25 && flowPreMpc < 0.007 && (!hasMmPreMpc || mmPreMpc < 1.2 || (wantedActivePreMpc && readFinite(o.motion, 99.0) < 5.0)))
+      )
+    );
+    const rawVMps = (o.speedMps !== undefined && o.speedMps !== null && Number.isFinite(Number(o.speedMps)))
       ? Number(o.speedMps)
       : (hasBevMps ? Number(bev.egoSpeed) : (Math.max(0.0, readFinite(o.egoSpeed, 0.0)) * 28.0));
+    const vMps = phantomZeroSpeedMpc ? 0.0 : rawVMps;
     const vAbs = Math.abs(vMps);
     const wantedActiveMpc = Boolean(cfg.wantedActive === true || o.isWanted === true || Number(o.wantedLevel) > 0);
     const urgentIntentMpc = Boolean(wantedActiveMpc || cfg.urgentGetaway === true);
@@ -728,6 +748,43 @@
         topoRes.requiresReverse3Pt
       )
     );
+    // FSM v230h (#2473 P0 #1b — E305 c02 180° lot-turnaround sign commitment):
+    // When GPS exit lies ~180° behind (`|targetSteer| >= 0.92`, outside active 2D topo planner & fence detour),
+    // `minimapNavSteer` jitters `-0.95 <-> +1.0` across the rear seam, flipping reverse/forward cycles left <-> right.
+    // Commit to ONE consistent GPS turn sign (`st.turnCommitSign`, 10s TTL) across multi-point maneuvers until aligned!
+    if (!Number.isFinite(Number(st.turnCommitTTLSec))) st.turnCommitTTLSec = 0;
+    if (!Number.isFinite(Number(st.turnCommitSign))) st.turnCommitSign = 0;
+    if (!Number.isFinite(Number(st.turnCommitAlignedSec))) st.turnCommitAlignedSec = 0;
+    if (st.turnCommitTTLSec > 0) {
+      st.turnCommitTTLSec = Math.max(0.0, st.turnCommitTTLSec - dt);
+      if (st.turnCommitTTLSec <= 0) st.turnCommitSign = 0;
+    }
+    const alignedExitNow = Boolean(
+      Math.abs(targetSteer) < 0.45 &&
+      readFinite(bev.bestFwdClearM, 0.0) >= 6.5 &&
+      vAbs >= 1.5 &&
+      (!hasFlowPreMpc || flowPreMpc >= 0.012)
+    );
+    if (alignedExitNow) {
+      st.turnCommitAlignedSec += dt;
+      if (st.turnCommitAlignedSec >= 0.80) {
+        st.turnCommitSign = 0;
+        st.turnCommitTTLSec = 0;
+        st.turnCommitAlignedSec = 0;
+      }
+    } else {
+      st.turnCommitAlignedSec = 0;
+    }
+    const allowSeamTurnCommit = Boolean(!indoorGarage && !(topoRes && topoRes.ok) && cfg.fenceDetourActive !== true);
+    if (allowSeamTurnCommit && Math.abs(targetSteer) >= 0.92) {
+      if (st.turnCommitSign === 0 || st.turnCommitTTLSec <= 0) {
+        st.turnCommitSign = targetSteer >= 0 ? 1 : -1;
+      }
+      st.turnCommitTTLSec = 10.0;
+    }
+    if (allowSeamTurnCommit && st.turnCommitSign !== 0 && st.turnCommitTTLSec > 0 && Math.abs(targetSteer) >= 0.88) {
+      effTargetSteer = Math.abs(effTargetSteer) * st.turnCommitSign;
+    }
     const sMaxFwd = clamp(Math.max(vAbs, 3.0) * 1.4, 8.0, 28.0);
     const fwdSteps = Math.min(22, Math.max(16, Math.ceil(sMaxFwd / 0.55)));
     let bestFwd = null, bestGoalAlignedClear = 0.0;
@@ -1055,7 +1112,12 @@
         !revBudgetAvailable
       )
     );
-    const wantedOpenEscapeSkipRev = Boolean(!indoorGarage && urgentIntentMpc && bestOpenArcIdx >= 0 && st.reverseModeSec <= 0);
+    // FSM v230h (#2473 P0 #2 — E305 c04 palm-tree nose-wedge): Allow brief 0.85s open-arc steer-align under wanted,
+    // then DO NOT suppress reverse when stuck (`stuckFwdSec >= 0.85` & open rear >= 2.0m)!
+    const wantedOpenEscapeSkipRev = Boolean(
+      !indoorGarage && urgentIntentMpc && bestOpenArcIdx >= 0 && st.reverseModeSec <= 0 &&
+      !(st.stuckFwdSec >= 0.85 && effRevClearM >= minRevClearStopM)
+    );
     // FSM v225j (#2359 P0 #2 + Red-Team #2362 P0 — E294 c06 stale stationary L5 open-lot freeze cure):
     // Strictly requires `bev.l5ContactLocked === true` AND genuinely stationary (`vAbs < 1.15 && (!hasEgoSpdFieldMpc || egoSpeed < 0.04)`),
     // PLUS wide-open vision BEV DWA arcs (`!cmdArcBlocked`, `cmd >= 5.5m`, `bfc >= 5.5m`, `fwdArc[3] >= 5.5m`, `fs < 0.50`, `!hitDyn`).
@@ -1073,7 +1135,23 @@
       vAbs < 1.15 &&
       (!hasEgoSpdFieldMpc || Number(o.egoSpeed) < 0.04 || (bev.wallPinZeroMotion === true && vAbs < 0.05))
     );
-    const staleL5SkipRev = Boolean(staleStationaryL5OpenLot && st.reverseModeSec <= 0);
+    // FSM v230h (#2473 P0 #1a — E305 c01 t=14..47s 31s stale persistent-grid `mpc_clearance_hold` cure!):
+    // When dead-stopped (`stuckFwdSec >= 1.2s`, `vAbs < 0.35`, `flow < 0.008`) on wide-open DWA asphalt (`!cmdArcBlocked`,
+    // `cmd >= 5.5m`, `bfc >= 6.0m`, `fwdArc[3] >= 5.5m`, `frontStaticMax < 0.50`, `!hitDyn`) while persistent `grid112`
+    // decays slowly from 0.46 -> 0.25 over 24s (and rear is blocked `rev=0.25m`), crawl gently forward instead of freezing!
+    const staleStationaryGridHoldOpenLot = Boolean(
+      bev &&
+      (st.stuckFwdSec + 1e-6) >= 1.20 &&
+      bev.cmdArcBlocked !== true &&
+      readFinite(bev.cmdArcClearM, 0.0) >= 5.5 &&
+      readFinite(bev.bestFwdClearM, 0.0) >= 6.0 &&
+      (!hasFwdArc7Pre || readFinite(bev.fwdArcClearM[3], 0.0) >= 5.5) &&
+      readFinite(bev.frontStaticMax, 0.0) < 0.50 &&
+      !bestFwd.hitDyn &&
+      vAbs < 0.35 &&
+      (!hasFlowPreMpc || flowPreMpc < 0.008)
+    );
+    const staleL5SkipRev = Boolean((staleStationaryL5OpenLot || staleStationaryGridHoldOpenLot) && st.reverseModeSec <= 0);
     const revBurstWithinCap = Boolean((st.reverseModeSec + 1e-6) < maxSingleRevBurstSec && (indoorGarage || st.revBurstCooldownSec <= 0));
     const indoorTopoDeadEndRev = Boolean(
       (
@@ -1176,7 +1254,13 @@
         const topoReverseSwingSign = (!boxedDeadEndBay && topoRes && topoRes.ok && topoRes.requiresReverse3Pt && topoRes.revSwingSign !== 0)
           ? (-topoRes.revSwingSign)
           : 0;
-        const swingTargetSign = effOpenSign !== 0 ? effOpenSign : topoReverseSwingSign;
+        const swingTargetSign = effOpenSign !== 0
+          ? effOpenSign
+          : (topoReverseSwingSign !== 0 ? topoReverseSwingSign : (allowSeamTurnCommit && st.turnCommitTTLSec > 0 ? (Number(st.turnCommitSign) || 0) : 0));
+        if (swingTargetSign !== 0 && allowSeamTurnCommit && st.turnCommitSign === 0) {
+          st.turnCommitSign = swingTargetSign;
+          st.turnCommitTTLSec = 10.0;
+        }
         if (swingTargetSign !== 0) {
           const swingCands = [-swingTargetSign * 0.95, -swingTargetSign * 0.60, -swingTargetSign * 0.30, 0.0];
           const swingMinClearM = Math.min(minRevClearStopM, 1.50);
@@ -1441,10 +1525,10 @@
             outR2 = vMps >= 0.75 ? 0.0 : 0.16;
             outTag = "pos:mpc_lattice_turn";
           }
-        } else if (staleStationaryL5OpenLot && vMps <= 0.45) {
-          // Stale stationary L5 bumper lock on wide-open >=5.5m aisle (even without fwdArcClearM[7]): safe gentle crawl!
+        } else if ((staleStationaryL5OpenLot || staleStationaryGridHoldOpenLot) && vMps <= 0.45) {
+          // Stale stationary L5/persistent-grid hold on wide-open >=5.5m aisle: safe gentle crawl!
           outL2 = 0.0;
-          outR2 = Math.min(0.28, clearR2Cap);
+          outR2 = Math.min(staleStationaryGridHoldOpenLot ? 0.24 : 0.28, clearR2Cap);
           outTag = indoorGarage ? "pos:mpc_garage_crawl" : "pos:mpc_open_arc_escape";
         } else if (vMps < -0.04 && grid && effRevClearM < 2.2) {
           outR2 = 0.28;
@@ -1501,6 +1585,12 @@
               outL2 = 0.0;
               outR2 = clamp(Math.min(0.45, clearR2Cap), Math.min(0.30, clearR2Cap), clearR2Cap);
               outTag = wantedActiveMpc ? "pos:mpc_wanted_open_escape" : "pos:mpc_open_arc_escape";
+            } else if (flowMagMpc < 0.009 && clearR2Cap > 0.05) {
+              // FSM v230h (#2473 E305 c02): Physically creeping/dead-stopped (`flow < 0.009`) on wide-open >=6.0m arc —
+              // never stall in `pos:mpc_coast` (`r2=0`)! Apply gentle turn throttle to finish the lot turn cleanly.
+              outL2 = 0.0;
+              outR2 = Math.min(0.24, clearR2Cap);
+              outTag = indoorGarage ? "pos:mpc_garage_crawl" : "pos:mpc_lattice_turn";
             } else {
               outL2 = 0.0;
               outR2 = 0.0;
@@ -1519,6 +1609,13 @@
             : (indoorGarage
               ? "pos:mpc_garage_crawl"
               : (cfg.fenceDetourActive === true ? "pos:mpc_fence_parallel_detour" : "pos:mpc_open_arc_escape"));
+        } else if (!liveBevCmdBlocked225 && clearR2Cap > 0.05 && hasFlowFieldMpc && flowMagMpc < 0.009 && bestFwd.clearDist >= 5.0) {
+          // FSM v230h (#2473 E305 c02): Physically creeping/stopped (`flow < 0.009`) on wide-open >=5.0m asphalt —
+          // apply gentle throttle instead of stalling in `pos:mpc_coast` (`r2=0`)!
+          outR2 = Math.min(0.24, clearR2Cap);
+          outTag = indoorGarage
+            ? "pos:mpc_garage_crawl"
+            : (Math.abs(bestFwd.kNorm) >= 0.35 ? "pos:mpc_lattice_turn" : "pos:mpc_lattice_cruise");
         } else {
           outTag = indoorGarage ? "pos:mpc_garage_crawl" : "pos:mpc_coast";
         }

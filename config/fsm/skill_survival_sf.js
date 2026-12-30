@@ -1235,6 +1235,7 @@
     }
     let sprintClock = 0;
     let evadeDeadEngineSec = 0;
+    let evadeBevNoseWedgeSec = 0;
     let evadeHoodAnchor = null;
     let evadeIgnitionCooldownSec = 0;
     let evadeIgnitionsTried = 0;
@@ -1442,23 +1443,30 @@
       } else if (s1 === "in_vehicle" || egoCarCrossModalEv) {
         rawOnFootStreakSec = 0;
       }
-      // FSM v230g.1 (#2455 E304 c03 t=71.8..72.0s):
-      // 1) When explicit `minimapGpsConf` is non-zero ambient noise (`0 < conf < 0.35`, e.g., `0.2325` canal/siren blue),
-      //    NEVER let `obs.gpsDetected` spoof `gpsActive`!
-      // 2) When `s1 === "on_foot"` AND explicit Stage-5.3 traffic proves `!egoCarVisible && cov < 0.20 && vehFrac < 0.08`,
-      //    NEVER transition into `evade_police_drive` (`inVehFrame = false`, `gpsActive = false` when `!everInVehicle`)!
+      // FSM v230g.1 (#2455 E304 c03) + FSM v230h (#2473 P1 #3 E305 c06/c07 NPC yank-out cure!):
+      // 1) When explicit Stage-5.3 `obs.traffic` is present, require `minimapGpsConf >= 0.35` (even at `conf=0`!)
+      //    so stale `obs.gpsDetected` never pulls an on-foot player standing beside a car (`vehFrac=0.13..0.35`)
+      //    into `evade_police_drive` (`r2 > 0`)!
+      // 2) On confirmed NPC yank-out (`s1 === "on_foot" && !egoCarVisible && cov < 0.15`), drop out of vehicle mode
+      //    and clear `everInVehicle = false` in `0.20s` (or immediately when `!everInVehicle`) -> 0 `r2 > 0.05` on foot!
       const hasGpsConfEv = obs.minimapGpsConf !== undefined && obs.minimapGpsConf !== null && Number.isFinite(Number(obs.minimapGpsConf));
       const gpsConfEv = hasGpsConfEv ? Number(obs.minimapGpsConf) : 0.0;
-      const hasVfEvPre = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+      const hasTrafficObjEv = Boolean(obs.traffic && typeof obs.traffic === "object");
+      const egoCovEvPre = hasTrafficObjEv ? (Number(obs.traffic.egoCarCoverage) || 0) : 0.0;
       const explicitOnFootNoCarEv = Boolean(
         s1 === "on_foot" &&
-        obs.traffic && typeof obs.traffic === "object" &&
+        hasTrafficObjEv &&
         obs.traffic.egoCarVisible !== true &&
-        (Number(obs.traffic.egoCarCoverage) || 0) < 0.20 &&
-        (!hasVfEvPre || Number(obs.vehFrac) < 0.08)
+        egoCovEvPre < 0.25
       );
-      const gpsActiveByConf = (hasGpsConfEv && gpsConfEv > 0.0) ? (gpsConfEv >= 0.35) : Boolean(obs.gpsDetected);
-      const gpsActive = Boolean(gpsActiveByConf && !(!everInVehicle && explicitOnFootNoCarEv));
+      const confirmedYankoutNoCarEv = Boolean(
+        s1 === "on_foot" &&
+        hasTrafficObjEv &&
+        obs.traffic.egoCarVisible !== true &&
+        egoCovEvPre < 0.15
+      );
+      const gpsActiveByConf = (hasGpsConfEv && (gpsConfEv > 0.0 || hasTrafficObjEv)) ? (gpsConfEv >= 0.35) : Boolean(obs.gpsDetected);
+      const gpsActive = Boolean(gpsActiveByConf && !(!everInVehicle && explicitOnFootNoCarEv) && !confirmedYankoutNoCarEv);
       // v162-pit189 (#1299 E189 c04 f=509..586 & c07 f=580..747 pulled out on foot with `投降` SURRENDER prompt!):
       // Previously held `inVehicleNow=true` for 2.0-2.5s (pressing R2 instead of sprinting -> Busted!).
       // Drop immediately to `pos:evade_police_sprint` after 0.25s on `投降` (excluding menus) OR 1.0s when
@@ -1494,15 +1502,14 @@
         s1 === "on_foot" && !egoCarCrossModalEv && !gpsActive &&
         obs.traffic && typeof obs.traffic === "object" &&
         obs.traffic.egoCarVisible !== true &&
-        (Number(obs.traffic.egoCarCoverage) || 0) < 0.10
+        (Number(obs.traffic.egoCarCoverage) || 0) < 0.15
       );
       const onFootEjectNeedSec = surrenderPromptEv ? 0.25 : (onFootZeroCarEv ? 0.50 : (egoCarMissingEv ? 1.0 : 2.0));
       const confirmedEjectedOnFoot = (rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec;
-      // FSM v230e (#2435 P1 — E301 c07 owner yank-out bounce-back cure!):
-      // Once confirmed ejected on foot (`onFootZeroCarEv || egoCarMissingEv`), clear `everInVehicle = false`
-      // so walking past the van door (`egoCarCoverage` flicker while `s1 === "on_foot"`) NEVER bounces back
-      // into `evade_police_drive` (`r2 > 0` on foot)! Genuine `s1 === "in_vehicle"` still re-latches immediately.
-      if (confirmedEjectedOnFoot && (onFootZeroCarEv || egoCarMissingEv)) {
+      // FSM v230e (#2435 P1) + FSM v230h (#2473 P1 #3 E305 c06/c07 NPC yank-out cure!):
+      // Once confirmed ejected on foot (`confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv`), immediately
+      // clear `everInVehicle = false` so walking beside the car (`vehFrac=0.13..0.35`) NEVER bounces back into `r2 > 0`!
+      if (confirmedEjectedOnFoot && (confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv)) {
         everInVehicle = false;
       }
       const inVehFrame = (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && !explicitOnFootNoCarEv && s1 !== "menu" && gpsActive);
@@ -3078,6 +3085,70 @@
         // `fwdArcClearM` is present) BEFORE the un-bypassable final BEV CBF so police evasion NEVER blasts
         // `r2=0.92` into `<5.5m` blocked arcs or slams blind reverse `L2=0.95`!
         const bevEvPreMpc = readObsBevEv(obs);
+        // FSM v230h (#2473 P0 #2 — E305 c04 `絕緻 茜影` `$1,530` @ `0.19 mi` Palm-Tree Nose-Wedge -> BUSTED cure!):
+        // When live BEV confirms our nose is wedged (`bfc <= 2.25m`, `cmdArcBlocked && cmd <= 2.25m`, `wallPinZeroMotion`,
+        // or zero forward displacement `flow < 0.009` while pressing `r2` / stopped) AND rear is open (`revCl >= 2.0m`),
+        // immediately launch a clean `2.0s` `pos:evade_police_rev` (`l2 <= 0.34`, respecting `2.50s` / `3.90s/15s` caps!)
+        // within `1.0s` instead of ramming forward 15s into a palm tree until busted!
+        if (inVehicleNow && bevEvPreMpc) {
+          const bfcEvW = Number.isFinite(Number(bevEvPreMpc.bestFwdClearM)) ? Number(bevEvPreMpc.bestFwdClearM) : 99.0;
+          const cmdEvW = Number.isFinite(Number(bevEvPreMpc.cmdArcClearM)) ? Number(bevEvPreMpc.cmdArcClearM) : 99.0;
+          const revEvW = Number.isFinite(Number(bevEvPreMpc.bestRevClearM)) ? Number(bevEvPreMpc.bestRevClearM) : 0.0;
+          const noseBlockedEvW = Boolean(
+            bfcEvW <= 2.25 ||
+            (bevEvPreMpc.cmdArcBlocked === true && cmdEvW <= 2.25) ||
+            bevEvPreMpc.wallPinZeroMotion === true ||
+            (r2 >= 0.18 && hasFlowEv && flowEv < 0.008 && (!hasMmEv || mmEv < 1.2))
+          );
+          const physStalledEvW = Boolean(
+            (!hasFlowEv || flowEv < 0.009) &&
+            (!hasMmEv || mmEv < 1.5 || cmdEvW <= 1.25 || bfcEvW <= 1.25)
+          );
+          if (noseBlockedEvW && physStalledEvW && revEvW >= 2.0 && reverseCooldownSec <= 0) {
+            evadeBevNoseWedgeSec += dt;
+          } else if ((hasFlowEv && flowEv >= 0.014 && (!hasMmEv || mmEv >= 2.5)) || bfcEvW >= 5.5 && bevEvPreMpc.cmdArcBlocked !== true) {
+            evadeBevNoseWedgeSec = 0;
+          } else {
+            evadeBevNoseWedgeSec = Math.max(0, evadeBevNoseWedgeSec - dt * 0.5);
+          }
+          if ((evadeBevNoseWedgeSec + 1e-6) >= 1.0 && revEvW >= 2.0 && !evadeRevBudgetExhausted(bevEvPreMpc)) {
+            evadeBevNoseWedgeSec = 0;
+            reverseCount++;
+            const lClW = Number.isFinite(Number(bevEvPreMpc.leftClearM)) ? Number(bevEvPreMpc.leftClearM) : 0.0;
+            const rClW = Number.isFinite(Number(bevEvPreMpc.rightClearM)) ? Number(bevEvPreMpc.rightClearM) : 0.0;
+            reverseSteer = Math.abs(rClW - lClW) >= 0.75 ? (rClW > lClW ? -0.85 : 0.85) : ((reverseCount % 2 === 0) ? 0.85 : -0.85);
+            reverseL2Mag = computeSafeEvadeRevL2(obs, 0.34);
+            reverseLeftSec = Math.max(0, 2.0 - dt);
+            pinnedSec = 0;
+            evadeBurnoutPinSec = 0;
+            evadeZeroPedalPinSec = 0;
+            evadePrevWasBrake = true;
+            if (bevEvPreMpc.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
+              evadeRearPeekLeftSec = Math.max(0, 0.45 - dt);
+              if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
+              advanceEvadeRevWindow(dt, 0);
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+              elapsed += dt;
+              continue;
+            }
+            advanceEvadeRevWindow(dt, reverseL2Mag > 0.05 ? dt : 0);
+            yield {
+              lx: reverseSteer,
+              ly: 0,
+              rx: 0,
+              ry: 0,
+              r2: 0,
+              l2: reverseL2Mag,
+              buttons: [],
+              stage: "driving",
+              tag: "pos:evade_police_rev",
+            };
+            elapsed += dt;
+            continue;
+          }
+        } else {
+          evadeBevNoseWedgeSec = 0;
+        }
         let evadeMpcButtons = [];
         let evadeMpcRevExempt = false;
         if (
@@ -3099,7 +3170,7 @@
             const evMpcOut = MPC_EV.planLatticeMPC(
               Object.assign({}, obs, { dt: dt, targetSteer: clamp(lx, -1.0, 1.0), extRevWinSec: evRevWinNow }),
               evadeMpcState,
-              { vCruiseMps: 18.0, maxCruiseStepLx: 0.16, maxRevL2: 0.42, enableRearPeek: canEmitEvadeR3RearPeek(), wantedActive: true }
+              { vCruiseMps: 18.0, maxCruiseStepLx: 0.16, maxRevL2: 0.34, enableRearPeek: canEmitEvadeR3RearPeek(), wantedActive: true }
             );
             const evMpcTag = String(evMpcOut && evMpcOut.tag ? evMpcOut.tag : "");
             if (evMpcTag && evMpcTag.indexOf("pos:mpc_reset:") !== 0) {

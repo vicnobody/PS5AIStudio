@@ -6400,6 +6400,207 @@ function runFixture46E304OnFootWaterLadderDive() {
   ]);
 }
 
+// Gate 47: FSM v230h Real E305 c01/c02 Open-Lot Hold & Coast + c04 Palm Evade + c06/c07 Yank-Out Gate
+function runFixture47E305LotOscPalmEvadeYankout() {
+  const rows = loadFixtureRows("47_e305_c01_c02_lot_oscillation_c04_palm_evade.jsonl.gz");
+  const c01Hold = rows.filter((r) => r.slice === "e305_c01_hold_decay");
+  const c02Coast = rows.filter((r) => r.slice === "e305_c02_coast_stall");
+  const c02Osc = rows.filter((r) => r.slice === "e305_c02_180_osc");
+  const c04Palm = rows.filter((r) => r.slice === "e305_c04_palm_evade");
+  const c06Pause = rows.filter((r) => r.slice === "e305_c06_pause_onfoot");
+  const c06Yank = rows.filter((r) => r.slice === "e305_c06_yankout_evade");
+  const c07Yank = rows.filter((r) => r.slice === "e305_c07_yankout_evade");
+  const stats = {
+    c01DriveEscapeTicks: 0,
+    c01FirstDriveSec: null,
+    c02CoastTicks: 0,
+    c02DriveTicks: 0,
+    c02TurnSignFlips: 0,
+    c04FirstRevSec: null,
+    c04RevTicks: 0,
+    c04MaxRevL2: 0,
+    c04Rev15sMaxSec: 0,
+    c04Blk225: 0,
+    c06PauseOnFootR2Ticks: 0,
+    c06YankLateR2Ticks: 0,
+    c07YankOnFootR2Ticks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 47A: Real E305 c01 decaying persistent-grid hold (with synthetic decaying bumper cell in grid112 while DWA fwd=7.5, blk=false, rev=0.25)
+  {
+    const { sandbox } = createSandbox();
+    const MPC = sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    const g = new Uint8Array(112 * 64).fill(15);
+    // Full stale persistent occupancy bar across front bumper (lat=-2.5..+2.5m, fwd=2.25m -> r=71, c=22..42) + blocked rear (fwd=-3.0m)
+    for (let c = 22; c <= 42; c++) g[71 * 64 + c] = 80;
+    for (let c = 26; c <= 38; c++) g[92 * 64 + c] = 80;
+    let tSim = 0;
+    for (let i = 0; i < c01Hold.length; i++) {
+      const r = c01Hold[i];
+      if (!r.bev25cm || r.bev25cm.cmdArcBlocked === true) continue;
+      const bev = Object.assign({}, r.bev25cm, { grid: g, gridH: 112, gridW: 64 });
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "in_vehicle", bev });
+      const out = MPC.planLatticeMPC(obs, st, { vCruiseMps: 20.0, enableRearPeek: true });
+      if (out.r2 > 0.05 && out.l2 > 0.05) stats.r2l2++;
+      if (!Number.isFinite(out.lx) || !Number.isFinite(out.r2) || !Number.isFinite(out.l2)) stats.nan++;
+      if (out.r2 > 0.10) {
+        if (stats.c01FirstDriveSec === null) stats.c01FirstDriveSec = Number(tSim.toFixed(2));
+        stats.c01DriveEscapeTicks++;
+      }
+      tSim += 0.05;
+    }
+  }
+
+  // Part 47B: Real E305 c02 30s phantom-speed `mpc_coast` freeze (`bev.egoSpeed=4.787`, `mmd=0.03..0.55`, `flw=0.006`)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let i = 0; i < c02Coast.length; i++) {
+      const r = c02Coast[i];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "in_vehicle", engineRunning: true, bev: r.bev25cm });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:mpc_coast") stats.c02CoastTicks++;
+      if (Number(act.r2 || 0) >= 0.15) stats.c02DriveTicks++;
+    }
+  }
+
+  // Part 47B2: Real E305 c02 180° turnaround oscillation (`minimapNavSteer` flipping `-0.95 <-> +1.0`) -> consistent turn sign!
+  {
+    const { sandbox } = createSandbox();
+    const MPC = sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    let prevSign = 0;
+    for (let i = 0; i < c02Osc.length; i++) {
+      const r = c02Osc[i];
+      if (Math.abs(Number(r.minimapNavSteer) || 0) < 0.85) continue;
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "in_vehicle", bev: r.bev25cm });
+      const out = MPC.planLatticeMPC(obs, st, { vCruiseMps: 20.0, enableRearPeek: false });
+      if (out.r2 > 0.05 && out.l2 > 0.05) stats.r2l2++;
+      const curSign = st.turnCommitSign || 0;
+      if (curSign !== 0 && prevSign !== 0 && curSign !== prevSign) stats.c02TurnSignFlips++;
+      if (curSign !== 0) prevSign = curSign;
+    }
+  }
+
+  // Part 47C: Real E305 c04 palm-tree nose-wedge inside `evade_police_sf` -> fast clean reverse (`<= 2.5s`, `l2 <= 0.42`, `0 blk225`)!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genEv = skills.get("evade_police_sf")(ctx, { maxDurationSec: 12.0, causalVehicleLatch: true });
+    let simT = 0;
+    const revWin = [];
+    for (let i = 0; i < c04Palm.length; i++) {
+      const r = c04Palm[i];
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: r.s1State || "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 1,
+        motion: Number(r.motionEma || 0), bev,
+      });
+      ctx.obs = obs;
+      const st = genEv.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const r2 = Number(act.r2 || 0), l2 = Number(act.l2 || 0);
+      if (act.tag === "pos:evade_police_rev" && l2 > 0.05) {
+        if (stats.c04FirstRevSec === null) stats.c04FirstRevSec = Number(simT.toFixed(2));
+        stats.c04RevTicks++;
+        if (l2 > stats.c04MaxRevL2) stats.c04MaxRevL2 = Number(l2.toFixed(3));
+        revWin.push({ t: simT, dt: 0.05 });
+      }
+      while (revWin.length > 0 && (simT - revWin[0].t) > 15.0) revWin.shift();
+      const winSum = revWin.reduce((a, b) => a + b.dt, 0);
+      if (winSum > stats.c04Rev15sMaxSec) stats.c04Rev15sMaxSec = Number(winSum.toFixed(2));
+      if (bev && bev.cmdArcBlocked === true && Number.isFinite(Number(bev.cmdArcClearM)) && Number(bev.cmdArcClearM) <= 2.25 && r2 > 0.01) {
+        stats.c04Blk225++;
+      }
+      simT += 0.05;
+    }
+  }
+
+  // Part 47D: Real E305 c06 Pause-Menu `s1="on_foot"` + c06/c07 NPC yank-out -> ZERO illegal on-foot `r2 > 0.05`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genP = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let i = 0; i < c06Pause.length; i++) {
+      const r = c06Pause[i];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: r.s1State || "on_foot", bev: r.bev25cm });
+      ctx.obs = obs;
+      const st = genP.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if ((obs.s1 === "on_foot") && Number(act.r2 || 0) > 0.05) stats.c06PauseOnFootR2Ticks++;
+    }
+  }
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    // Real E305 c06 t=57.34..58.32s: Jason is already on foot beside the car (`causalVehicleLatch: false`, `vehFrac=0.13`, `egoCarVisible=false`)!
+    const genY6 = skills.get("evade_police_sf")(ctx, { maxDurationSec: 5.0, causalVehicleLatch: false });
+    for (let i = 0; i < c06Yank.length; i++) {
+      const r = c06Yank[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: r.s1State || "on_foot", isWanted: true, wantedLevel: 1,
+        gpsDetected: Boolean(r.route && r.route.active), bev: r.bev25cm,
+      });
+      ctx.obs = obs;
+      const st = genY6.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (obs.s1 === "on_foot" && Number(act.r2 || 0) > 0.05) stats.c06YankLateR2Ticks++;
+    }
+  }
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genY7 = skills.get("evade_police_sf")(ctx, { maxDurationSec: 5.0, causalVehicleLatch: false });
+    for (let i = 0; i < c07Yank.length; i++) {
+      const r = c07Yank[i];
+      if (r.s1State !== "on_foot") break;
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "on_foot", isWanted: true, wantedLevel: 1,
+        gpsDetected: true, bev: r.bev25cm,
+      });
+      ctx.obs = obs;
+      const st = genY7.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (Number(act.r2 || 0) > 0.05) stats.c07YankOnFootR2Ticks++;
+    }
+  }
+  return stats;
+}
+
+// Gate 47: FSM v230h Real E305 c01/c02 Open-Lot Hold & Coast + c04 Palm Evade + c06/c07 Yank-Out Gate
+{
+  const m = runFixture47E305LotOscPalmEvadeYankout();
+  evaluateGate("47", "E305 c01/c02 lot hold/coast + c04 palm + yank", m, [
+    ["c01FirstDriveSec <= 2.0", m.c01FirstDriveSec !== null && m.c01FirstDriveSec <= 2.0, `got ${m.c01FirstDriveSec}s`],
+    ["c01DriveEscapeTicks >= 40", m.c01DriveEscapeTicks >= 40, `got ${m.c01DriveEscapeTicks}`],
+    ["c02CoastTicks == 0", m.c02CoastTicks === 0, `got ${m.c02CoastTicks}`],
+    ["c02DriveTicks >= 100", m.c02DriveTicks >= 100, `got ${m.c02DriveTicks}`],
+    ["c02TurnSignFlips <= 1", m.c02TurnSignFlips <= 1, `got ${m.c02TurnSignFlips}`],
+    ["c04FirstRevSec <= 2.5", m.c04FirstRevSec !== null && m.c04FirstRevSec <= 2.5, `got ${m.c04FirstRevSec}s`],
+    ["c04RevTicks >= 15", m.c04RevTicks >= 15, `got ${m.c04RevTicks}`],
+    ["c04MaxRevL2 <= 0.42", m.c04MaxRevL2 <= 0.42, `got ${m.c04MaxRevL2}`],
+    ["c04Rev15sMaxSec <= 4.30", m.c04Rev15sMaxSec <= 4.30, `got ${m.c04Rev15sMaxSec}s`],
+    ["c04Blk225 == 0", m.c04Blk225 === 0, `got ${m.c04Blk225}`],
+    ["c06PauseOnFootR2Ticks == 0", m.c06PauseOnFootR2Ticks === 0, `got ${m.c06PauseOnFootR2Ticks}`],
+    ["c06YankLateR2Ticks == 0", m.c06YankLateR2Ticks === 0, `got ${m.c06YankLateR2Ticks}`],
+    ["c07YankOnFootR2Ticks == 0", m.c07YankOnFootR2Ticks === 0, `got ${m.c07YankOnFootR2Ticks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -6497,6 +6698,8 @@ for (const r of results) {
     detail = `flk[inV=${m.flickerFalseInVehExits},drv=${m.flickerDrivingCmdTicks}] menuRed=${m.midMenuOwnRedTriTicks} sellRed=${m.confirmedSellableOwnRedTriTicks} rejWk=${m.rejectWalkawayTicks}(cd=${m.rejectCooldownBlocksDock}) loadTri=${m.loadingFlippedTriTicks} preRed=${m.preBoardRedSuvVetoOk}(tri=${m.preBoardRedSuvTriTicks}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "46") {
     detail = `c03[drv=${m.c03EvadeDriveTicks},sinkTri=${m.c03SinkingTriTicks},spr=${m.c03SprintTicks}] c05Lad[up=${m.c05LadderClimbUpTicks},patMar=${m.c05PatioOrMarinaTicks},bk=${m.c05BackPullTicksDuringLock}] c06Circ=${m.c06DismissCircleTicks} diveWf0[inW=${m.c05DiveWaterTrueTicks},sw=${m.c05DiveSwimActiveTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "47") {
+    detail = `c01[1st=${m.c01FirstDriveSec}s,drv=${m.c01DriveEscapeTicks}] c02[cst=${m.c02CoastTicks},drv=${m.c02DriveTicks},flp=${m.c02TurnSignFlips}] c04[1stRev=${m.c04FirstRevSec}s,rev=${m.c04RevTicks},L2=${m.c04MaxRevL2},15s=${m.c04Rev15sMaxSec}s,blk=${m.c04Blk225}] yankR2[p=${m.c06PauseOnFootR2Ticks},c6=${m.c06YankLateR2Ticks},c7=${m.c07YankOnFootR2Ticks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

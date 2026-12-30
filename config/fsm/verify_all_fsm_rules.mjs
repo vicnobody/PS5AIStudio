@@ -34648,6 +34648,129 @@ test("631. FSM v230g.1 (E304 c03/c05/c06): (a) on-foot water evade emits 0 evade
   }
 });
 
+test("632. FSM v230h (E305 c01/c02/c04/c06/c07): (a) stale decaying persistent-grid hold breaks out in <=1.5s while real close wall stays blocked, (b) phantom-speed dead-stopped mpc_coast drives immediately & commits 180° turn sign, (c) palm-tree nose-wedge in evade_police_sf reverses <=1.5s with l2<=0.34, (d) Pause Menu on_foot & NPC yank-out emit 0 late r2", () => {
+  // (a1) Stale decaying grid112 bumper cell on wide-open DWA (cmd=7.5, blk=false, fs=0.32, rev=0.25) -> breaks out <=1.5s!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    const g = new Uint8Array(112 * 64).fill(15);
+    for (let c = 22; c <= 42; c++) g[71 * 64 + c] = 80; // full stale bumper bar blocking all grid fwd arcs
+    for (let c = 26; c <= 38; c++) g[92 * 64 + c] = 80; // blocked rear
+    let firstDrvTick = -1;
+    for (let i = 0; i < 40; i++) {
+      const out = MPC.planLatticeMPC(makeObs({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0, minimapDiff: 0.01, flowMagMean: 0.001,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid: g, gridH: 112, gridW: 64,
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5, bestRevClearM: 0.25,
+          frontStaticMax: 0.32, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 5.25, 3.25], egoSpeed: 0.0, wallPinZeroMotion: true,
+        },
+      }), st, { vCruiseMps: 20.0 });
+      if (out.r2 > 0.10 && firstDrvTick < 0) firstDrvTick = i;
+    }
+    assert.ok(firstDrvTick >= 0 && firstDrvTick <= 30, `stale persistent-grid hold MUST break out <=1.5s, got tick ${firstDrvTick}`);
+    // (a2) Negative control: genuine blocked wall (cmdArcBlocked=true, cmd=1.0, fs=0.85) MUST emit r2===0!
+    const stWall = MPC.createMpcState();
+    for (let i = 0; i < 35; i++) {
+      const outW = MPC.planLatticeMPC(makeObs({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.0, minimapDiff: 0.01, flowMagMean: 0.001,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid: g, gridH: 112, gridW: 64,
+          cmdArcBlocked: true, cmdArcClearM: 1.0, bestFwdClearM: 1.0, bestRevClearM: 0.25,
+          frontStaticMax: 0.85, fwdArcClearM: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], egoSpeed: 0.0,
+        },
+      }), stWall, { vCruiseMps: 20.0 });
+      assert.equal(outW.r2, 0, `genuine close wall MUST stay r2=0, got ${outW.r2}`);
+    }
+  }
+
+  // (b) Dead-stopped phantom-speed `bev.egoSpeed=4.787` (`mmd=0.04, flow=0.006`) MUST NOT freeze in `mpc_coast` & commits 180° turn sign!
+  {
+    const h = createHost();
+    const MPC = h.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    let coast = 0, drv = 0;
+    const signs = new Set();
+    for (let i = 0; i < 20; i++) {
+      const navFlip = i % 2 === 0 ? 0.95 : -0.95; // 180° rear seam jitter!
+      const out = MPC.planLatticeMPC(makeObs({
+        dt: 0.05, s1: "in_vehicle", egoSpeed: 0.099, minimapDiff: 0.04, flowMagMean: 0.006, minimapNavSteer: navFlip,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5, bestRevClearM: 4.0,
+          leftClearM: 5.25, rightClearM: 7.5, frontStaticMax: 0.0, egoSpeed: 4.787,
+          fwdArcClearM: [3.25, 4.0, 5.25, 7.5, 7.5, 7.5, 6.25],
+        },
+      }), st, { vCruiseMps: 20.0 });
+      if (out.tag === "pos:mpc_coast") coast++;
+      if (out.r2 >= 0.15) drv++;
+      if (st.turnCommitSign) signs.add(st.turnCommitSign);
+    }
+    assert.equal(coast, 0, `dead-stopped phantom-speed open lot MUST emit 0 mpc_coast, got ${coast}`);
+    assert.ok(drv >= 18, `dead-stopped open lot MUST drive immediately, got ${drv}`);
+    assert.equal(signs.size, 1, `180° rear-seam jitter MUST commit to 1 consistent turn sign, got ${Array.from(signs)}`);
+  }
+
+  // (c) Palm-tree nose-wedge inside `evade_police_sf` (`fwd=0..1.5, rev=4.0, bev.egoSpeed=4.6, flow=0.004`) reverses <=1.5s with l2<=0.34!
+  {
+    const h = createHost();
+    h.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+    let firstRevTick = -1, maxRevL2 = 0, blk225 = 0;
+    for (let i = 0; i < 60; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 1,
+        egoSpeed: 0.096, minimapDiff: 0.40, flowMagMean: 0.004, motion: 1.5,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m",
+          cmdArcBlocked: true, cmdArcClearM: 0.5, bestFwdClearM: 0.5, bestRevClearM: 4.0,
+          leftClearM: 0.25, rightClearM: 0.0, frontStaticMax: 0.957, egoSpeed: 4.608,
+          fwdArcClearM: [0.25, 0.25, 0.25, 0.25, 0.0, 0.0, 0.0], revArcClearM: [2.5, 4.0, 1.25],
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:evade_police_rev" && Number(r.action.l2) > 0.05) {
+        if (firstRevTick < 0) firstRevTick = i;
+        if (r.action.l2 > maxRevL2) maxRevL2 = r.action.l2;
+      }
+      if (Number(r.action.r2 || 0) > 0.01) blk225++;
+    }
+    assert.ok(firstRevTick >= 0 && firstRevTick <= 30, `palm-tree wedge MUST reverse <=1.5s, got tick ${firstRevTick}`);
+    assert.ok(maxRevL2 <= 0.35, `palm-tree evade_police_rev l2 MUST be <=0.34, got ${maxRevL2}`);
+    assert.equal(blk225, 0, `palm-tree wedge MUST emit 0 blk225 gas ticks, got ${blk225}`);
+  }
+
+  // (d) Pause Menu on_foot in v230_driving_supervisor & NPC yank-out in evade_police_sf emit 0 late r2!
+  {
+    const hP = createHost();
+    hP.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let pauseR2 = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = hP.tick(makeObs({
+        dt: 0.05, s1: "on_foot", v3LiveOCRSample: ["N地圖", "皿 遊戲", "◎ 商店", "4 設定"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.95 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      }));
+      if (r.done) break;
+      if (Number(r.action.r2 || 0) > 0.05) pauseR2++;
+    }
+    assert.equal(pauseR2, 0, `Pause Menu on_foot MUST emit 0 r2, got ${pauseR2}`);
+
+    const hY = createHost();
+    hY.start("evade_police_sf", { maxDurationSec: 3.0, causalVehicleLatch: true });
+    let lateYankR2 = 0;
+    for (let i = 0; i < 40; i++) {
+      const r = hY.tick(makeObs({
+        dt: 0.05, s1: "on_foot", isWanted: true, wantedLevel: 1, vehFrac: 0.14, minimapGpsConf: 0.35, gpsDetected: true,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.04 },
+      }));
+      if (r.done) break;
+      if (i >= 22 && Number(r.action.r2 || 0) > 0.05) lateYankR2++;
+    }
+    assert.equal(lateYankR2, 0, `NPC yank-out (!egoCarVisible, cov<0.15, vehFrac=0.14) MUST clear everInVehicle <=1.05s and emit 0 late r2, got ${lateYankR2}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
