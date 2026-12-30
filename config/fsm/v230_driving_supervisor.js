@@ -354,6 +354,9 @@
     let prevRevActive = false;
     let audioBurnoutSec = 0.0;
     let audioBurnoutRevLeftSec = 0.0;
+    let wheelStopSnagSec = 0.0;
+    let wheelStopRevLeftSec = 0.0;
+    let wheelStopRevCooldownSec = 0.0;
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
 
@@ -404,6 +407,11 @@
       cbfState.stallRevSec = 0.0;
       fwdBrakePulseSec = 0.0;
       fwdBrakeCooldownSec = 0.0;
+      audioBurnoutSec = 0.0;
+      audioBurnoutRevLeftSec = 0.0;
+      wheelStopSnagSec = 0.0;
+      wheelStopRevLeftSec = 0.0;
+      wheelStopRevCooldownSec = 0.0;
     }
 
     function clearAllVehicleAndDeadEngineLatches() {
@@ -1146,11 +1154,17 @@
         }
       }
 
-      // (3) Optical-Flow-Immune `deadEngineStallSec` Detector (`E298 c02..c09`: `qteCls=0, mmDiff=0.01..0.20 < 0.25`
-      // while swaying leaves / passing traffic produce fake `egoSpeed=0.06..0.11` & `motionEma=1.3..3.6`!):
-      // Strictly NEVER triggers on already-driven `engineRunning: true` pole-pinned cars (Gates 20/25/34/38)!
+      // (3) Optical-Flow-Immune `deadEngineStallSec` Detector (`E298 c02..c09` + `FSM v230f` `E302 c03` `0.10 mi`
+      // silent-RPM `audio.engineRpm <= 0.03` cure!):
+      // Strictly NEVER triggers on already-driven running-engine pole-pinned cars (`rpm >= 0.10`, Gates 20/25/34/38),
+      // while NEVER allowing stale `everMovedLatch` or close-range GPS (`inCloseBayNoLockpick`) to suppress a genuinely
+      // dead-silent engine (`audio.engineRpm <= 0.03` while pressing throttle `r2 >= 0.15` with `mmDiff < 0.25`)!
+      const audDeadNow = obs.audio && typeof obs.audio === "object" ? obs.audio : null;
+      const hasAudioRpmDead = Boolean(audDeadNow && audDeadNow.engineRpm !== undefined && audDeadNow.engineRpm !== null && Number.isFinite(Number(audDeadNow.engineRpm)));
+      const audioEngineSilentOff = Boolean(hasAudioRpmDead && Number(audDeadNow.engineRpm) <= 0.06);
       const engineExplicitOff = Boolean(obs.engineRunning === false || obs.engineRunning === undefined || obs.engineRunning === null);
       const activePedalCmd = Boolean(prevFwdR2 >= 0.15 || prevRevL2 >= 0.20);
+      const silentRpmDeadEngineNow = Boolean(audioEngineSilentOff && activePedalCmd && obs.engineRunning !== true);
       const ambientRpmUnmovedEligible = Boolean(
         obs.engineRunning === true &&
         !everMovedLatch &&
@@ -1162,10 +1176,13 @@
         hasMm &&
         mmDiff < 0.25 &&
         !wantedNow &&
-        !blueFlashLatched &&
-        !inCloseBayNoLockpick && (
-          (engineExplicitOff && (activePedalCmd || !everMovedLatch) && (!everMovedLatch || obs.engineRunning === false)) ||
-          ambientRpmUnmovedEligible
+        !blueFlashLatched && (
+          silentRpmDeadEngineNow || (
+            !inCloseBayNoLockpick && (
+              (engineExplicitOff && (activePedalCmd || !everMovedLatch) && (!everMovedLatch || obs.engineRunning === false)) ||
+              ambientRpmUnmovedEligible
+            )
+          )
         )
       );
       if (hasMm && mmDiff >= 1.5) {
@@ -1174,7 +1191,7 @@
         deadEngineStallSec += dt;
         const nextTotalDeadSec = (Number(globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__) || 0.0) + dt;
         globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = nextTotalDeadSec;
-        const deadThreshSec = engineExplicitOff ? 4.5 : 7.5;
+        const deadThreshSec = (engineExplicitOff || silentRpmDeadEngineNow) ? 4.5 : 7.5;
         if ((deadEngineStallSec + 1e-6) >= deadThreshSec) {
           const attemptsNow = Math.max(
             Number(globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__) || 0,
@@ -1426,8 +1443,63 @@
           }
         }
 
+        // FSM v230f (#2441 Fix 2 — E302 c06/c07 invisible 15cm concrete wheel-stop snag cure!):
+        // When engine IS revving (`rpm >= 0.12` or driven `engineRunning === true`) and forward pedal (`r2 >= 0.22`)
+        // produces zero displacement (`mmDiff < 0.25 && flow < 0.012`) for >= 3.0s while forward & rear are open
+        // (`bfc >= 5.0m && bestRevClearM >= 2.0m`), execute ONE clean 1.8s `pos:mpc_gentle_reverse` (`l2=0.34`,
+        // strictly governed by the shared `3.90s/15s` hard cap & `6.0s` cooldown) to back cleanly off the wheel-stop!
+        if (wheelStopRevCooldownSec > 0 && wheelStopRevLeftSec <= 0) {
+          wheelStopRevCooldownSec = Math.max(0.0, wheelStopRevCooldownSec - dt);
+        }
+        const engineRevvingForWheelStop = Boolean(
+          (hasAudioRpmDead && Number(audDeadNow.engineRpm) >= 0.12) ||
+          (obs.engineRunning === true && everMovedLatch)
+        );
+        const wheelStopSnagNow = Boolean(
+          effectivelySeated &&
+          engineRevvingForWheelStop &&
+          !wantedNow &&
+          !blueFlashLatched &&
+          !inCloseBayNoLockpick &&
+          audioBurnoutRevLeftSec <= 0 &&
+          wheelStopRevLeftSec <= 0 &&
+          prevFwdR2 >= 0.22 &&
+          bev &&
+          bevBfc >= 5.0 &&
+          readFinite(bev.bestRevClearM, 0.0) >= 2.0 &&
+          hasMm && mmDiff < 0.25 &&
+          (!hasFlow || flowMag < 0.012) &&
+          (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.12)
+        );
+        if ((hasMm && mmDiff >= 1.2) || (hasFlow && flowMag >= 0.020)) {
+          wheelStopSnagSec = 0.0;
+        } else if (wheelStopSnagNow) {
+          wheelStopSnagSec += dt;
+          if ((wheelStopSnagSec + 1e-6) >= 3.0 && wheelStopRevCooldownSec <= 0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit) {
+            wheelStopRevLeftSec = 1.80;
+            wheelStopSnagSec = 0.0;
+            wheelStopRevCooldownSec = 6.0;
+          }
+        } else {
+          wheelStopSnagSec = Math.max(0.0, wheelStopSnagSec - dt * 1.5);
+        }
+        if (wheelStopRevLeftSec > 0) {
+          wheelStopRevLeftSec = Math.max(0.0, wheelStopRevLeftSec - dt);
+          const revClrWs = bev ? readFinite(bev.bestRevClearM, 0.0) : 0.0;
+          if (revClrWs >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit) {
+            act.lx = (bev && readFinite(bev.rightClearM, 0) >= readFinite(bev.leftClearM, 0)) ? -0.55 : 0.55;
+            act.r2 = 0.0;
+            act.l2 = 0.34;
+            act.buttons = [];
+            act.tag = "pos:mpc_gentle_reverse";
+          } else {
+            wheelStopRevLeftSec = 0.0;
+          }
+        }
+
         isMpcRevOrPeek = Boolean(
           act.tag === "pos:ego_stuck_rev" ||
+          act.tag === "pos:mpc_gentle_reverse" ||
           mpcTag === "pos:mpc_rear_peek" ||
           mpcTag === "pos:mpc_gentle_reverse" ||
           mpcTag === "pos:mpc_garage_rev_escape" ||

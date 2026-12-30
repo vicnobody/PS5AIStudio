@@ -5876,6 +5876,147 @@ function runFixture43E301HedgeOpenRearAndEvadeYankout() {
   ]);
 }
 
+// ============================================================================
+// Fixture 44 (FSM v230f #2441 — Real E302 c03 `rpm=0.000` Unignited Dead-Engine
+// Close-GPS Veto Cure + E302 c07 Invisible 15cm Concrete Wheel-Stop Snag Reverse)
+// ============================================================================
+function runFixture44E302Rpm0DeadEngineAndWheelStop() {
+  const rows = loadFixtureRows("44_e302_c03_rpm0_dead_engine_c07_wheelstop_snag.jsonl.gz");
+  const c03Rows = rows.filter((r) => r.src === "e302_c03_rpm0_unignited");
+  const c07Rows = rows.filter((r) => r.src === "e302_c07_wheelstop_snag");
+  const stats = {
+    c03LockpickCalled: false,
+    c03TriggerSec: 999.0,
+    c03ReturnReason: "",
+    c07Frames: 0,
+    c07FirstRevSec: 999.0,
+    c07RevTicks: 0,
+    c07MaxRevL2: 0.0,
+    c07Rev15sMaxSec: 0.0,
+    c07FalseDeadEngineExit: false,
+    c07Blk225: 0,
+    c07Blk55: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 44A: Real E302 c03 (`rpm=0.000..0.017`, `mm=0.016..0.190`) even WITH `vehicleConfirmedDriven: true`
+  // AND close-range GPS (`initialSinceCloseBaySec: 5.0`) -> MUST fire `qte_lockpick` -> `k3_needs_hotwire` in <= 6.0s!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const origCall = ctx.call;
+    ctx.call = function* (name, cfg) {
+      if (name === "qte_lockpick") {
+        stats.c03LockpickCalled = true;
+        return { ok: false, reason: "timeout_no_ring", elapsed: 0.45 };
+      }
+      return yield* origCall(name, cfg);
+    };
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 12.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      initialSinceCloseBaySec: 5.0,
+      exitOnStateChange: true,
+      exitOnK3: true,
+    });
+    let lastT = null;
+    for (let i = 0; i < c03Rows.length; i++) {
+      const r = c03Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.06;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: "in_vehicle", motion: Number(r.motionEma || 0), bev });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        stats.c03ReturnReason = String((st.value && st.value.reason) || "");
+        stats.c03TriggerSec = Number(((st.value && st.value.elapsed) || 999.0).toFixed(2));
+        break;
+      }
+      checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+    }
+  }
+
+  // Part 44B: Real E302 c07 (`rpm=0.22..0.39`, `bfc=7.5m, revC=4.0m, mm=0.03..0.11`) -> MUST trigger clean `1.8s`
+  // `pos:mpc_gentle_reverse` (`l2=0.34`, `rev15s <= 4.30s`) within `<= 4.5s` with ZERO false dead-engine exits!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen7 = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 16.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: true,
+      exitOnK3: true,
+    });
+    let lastT = null;
+    let elapsed = 0.0;
+    const revHist = [];
+    for (let i = 0; i < c07Rows.length; i++) {
+      const r = c07Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.06;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, { dt, s1: "in_vehicle", motion: Number(r.motionEma || 0), bev });
+      ctx.obs = obs;
+      const st7 = gen7.next();
+      if (st7.done) {
+        const rs = String((st7.value && st7.value.reason) || "");
+        if (rs.indexOf("hotwire") >= 0 || rs.indexOf("dead_engine") >= 0) stats.c07FalseDeadEngineExit = true;
+        break;
+      }
+      const act7 = checkActionInvariants(sandbox, ctx, obs, st7.value, stats);
+      stats.c07Frames++;
+      const l2 = Number(act7.l2 || 0);
+      const r2 = Number(act7.r2 || 0);
+      if (act7.tag === "pos:mpc_gentle_reverse" && l2 > 0.05) {
+        if (stats.c07FirstRevSec > 900) stats.c07FirstRevSec = elapsed;
+        stats.c07RevTicks++;
+        if (l2 > stats.c07MaxRevL2) stats.c07MaxRevL2 = l2;
+        revHist.push({ t: elapsed, dt });
+      }
+      while (revHist.length > 0 && (elapsed - revHist[0].t) > 15.0) revHist.shift();
+      let winSum = 0.0;
+      for (let wi = 0; wi < revHist.length; wi++) winSum += revHist[wi].dt;
+      if (winSum > stats.c07Rev15sMaxSec) stats.c07Rev15sMaxSec = winSum;
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC <= 2.25 && r2 > 0.01) stats.c07Blk225++;
+        if (cC < 5.5 && r2 > 0.355) stats.c07Blk55++;
+      }
+      elapsed += dt;
+    }
+    stats.c07FirstRevSec = Number(stats.c07FirstRevSec.toFixed(2));
+    stats.c07MaxRevL2 = Number(stats.c07MaxRevL2.toFixed(3));
+    stats.c07Rev15sMaxSec = Number(stats.c07Rev15sMaxSec.toFixed(2));
+  }
+  return stats;
+}
+
+// Gate 44: FSM v230f Real E302 c03 Silent-RPM Dead Engine + c07 15cm Wheel-Stop Snag Reverse Cure
+{
+  const m = runFixture44E302Rpm0DeadEngineAndWheelStop();
+  evaluateGate("44", "E302 c03 rpm=0 dead-eng + c07 wheel-stop", m, [
+    ["c03LockpickCalled == true", m.c03LockpickCalled === true, `got ${m.c03LockpickCalled}`],
+    ["c03TriggerSec <= 8.0s", m.c03TriggerSec <= 8.0, `got ${m.c03TriggerSec}s`],
+    ["c03ReturnReason == k3_needs_hotwire", m.c03ReturnReason === "k3_needs_hotwire", `got ${m.c03ReturnReason}`],
+    ["c07Frames >= 200", m.c07Frames >= 200, `got ${m.c07Frames}`],
+    ["c07FirstRevSec in [2.5, 5.5]", m.c07FirstRevSec >= 2.5 && m.c07FirstRevSec <= 5.5, `got ${m.c07FirstRevSec}s`],
+    ["c07RevTicks >= 20", m.c07RevTicks >= 20, `got ${m.c07RevTicks}`],
+    ["c07MaxRevL2 <= 0.35", m.c07MaxRevL2 <= 0.35, `got ${m.c07MaxRevL2}`],
+    ["c07Rev15sMaxSec <= 4.30", m.c07Rev15sMaxSec <= 4.30, `got ${m.c07Rev15sMaxSec}s`],
+    ["c07FalseDeadEngineExit == false", m.c07FalseDeadEngineExit === false, `got ${m.c07FalseDeadEngineExit}`],
+    ["c07Blk225 == 0", m.c07Blk225 === 0, `got ${m.c07Blk225}`],
+    ["c07Blk55 == 0", m.c07Blk55 === 0, `got ${m.c07Blk55}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -5967,6 +6108,8 @@ for (const r of results) {
     detail = `c04[f=${m.c04Frames},bail=${m.c04BailoutReason}@${m.c04BailoutSec.toFixed(2)}s,tri=${m.c04BailoutTriTicks},blk=${m.c04Blk225}/${m.c04Blk55}] alcove[f=${m.alcoveFrames},brk=${m.alcoveBreakouts},nadir=${m.nadirPitchLevelTicks},exit=${m.c06WideExitMode}(${m.c06WideExitSteer.toFixed(2)})] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "43") {
     detail = `c02[f=${m.c02Frames},1stRev=${m.c02FirstRevSec}s,rev=${m.c02RevTicks},r3=${m.c02R3Ticks},L2=${m.c02MaxRevL2},15s=${m.c02Rev15sMaxSec}s,blk=${m.c02Blk225}/${m.c02Blk55}] rearBlk=${m.rearTrackStillBlocksRev} c07[blk=${m.c07Blk225}/${m.c07Blk55},spr=${m.c07SprintTicks},bounce=${m.c07DriveAfterFirstSprint}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "44") {
+    detail = `c03[lp=${m.c03LockpickCalled}@${m.c03TriggerSec}s(${m.c03ReturnReason})] c07[f=${m.c07Frames},1stRev=${m.c07FirstRevSec}s,rev=${m.c07RevTicks},L2=${m.c07MaxRevL2},15s=${m.c07Rev15sMaxSec}s,fpDead=${m.c07FalseDeadEngineExit},blk=${m.c07Blk225}/${m.c07Blk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

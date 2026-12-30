@@ -34227,6 +34227,69 @@ test("625. FSM v230e (#2435): E301 c02 front-bumper hedge track no longer zeros 
   }
 });
 
+test("626. FSM v230f (#2441): E302 c03 silent-RPM dead-engine triggers even with vehicleConfirmedDriven + close-bay GPS, and E302 c07 revving wheel-stop snag triggers 1.8s mpc_gentle_reverse (l2=0.34, 0 false triggers when rear blocked)", () => {
+  // (1) Silent RPM (audio.engineRpm=0.002 <= 0.06) under throttle + mmDiff<0.25 bypasses everMovedLatch & close-bay veto!
+  {
+    const h = createHost();
+    let lpCalled = false;
+    h.sandbox.registerSkill("qte_lockpick", function* () {
+      lpCalled = true;
+      return { ok: false, reason: "timeout_no_ring", elapsed: 0.45 };
+    });
+    h.start("opt_a_toggle_shield", {
+      durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, initialSinceCloseBaySec: 4.0, exitOnStateChange: true, exitOnK3: true,
+    });
+    let res = null;
+    for (let i = 0; i < 150; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: undefined, minimapDiff: 0.05, flowMagMean: 0.004, egoSpeed: 0.04,
+        audio: { engineRpm: 0.002, tireScreech: 0, crashImpact: 0 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, bestRevClearM: 4.0, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      }));
+      if (r.done) { res = r.result; break; }
+    }
+    assert.equal(lpCalled, true, "silent rpm=0.002 dead engine MUST call qte_lockpick despite close-bay GPS");
+    assert.equal(res && res.reason, "k3_needs_hotwire", `expected k3_needs_hotwire, got ${JSON.stringify(res)}`);
+  }
+
+  // (2) Revving wheel-stop snag (rpm=0.28, r2>=0.22, bfc=7.5m, revC=4.0m, mm=0.05, flow=0.005) triggers ~1.8s reverse at ~3.0s;
+  //     when rear is blocked (bestRevClearM=0.8m), MUST NOT reverse!
+  {
+    const hW = createHost();
+    hW.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let revTicks = 0, maxL2 = 0;
+    for (let i = 0; i < 130; i++) {
+      const r = hW.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", minimapDiff: 0.05, flowMagMean: 0.005, egoSpeed: 0.02,
+        audio: { engineRpm: 0.28, tireScreech: 0, crashImpact: 0 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, bestRevClearM: 4.0, leftClearM: 4.0, rightClearM: 6.0, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      }));
+      if (r.done) break;
+      if (r.action && r.action.tag === "pos:mpc_gentle_reverse" && r.action.l2 > 0.05) {
+        revTicks++;
+        if (r.action.l2 > maxL2) maxL2 = r.action.l2;
+      }
+    }
+    assert.ok(revTicks >= 25 && revTicks <= 42, `expected ~1.8s (36 ticks) wheel-stop reverse, got ${revTicks}`);
+    assert.ok(maxL2 <= 0.35, `wheel-stop reverse l2 must be <= 0.35, got ${maxL2}`);
+
+    // Rear blocked (`bestRevClearM=0.8m`) MUST NOT trigger wheel-stop reverse!
+    const hBlk = createHost();
+    hBlk.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let blkRev = 0;
+    for (let i = 0; i < 110; i++) {
+      const r = hBlk.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", minimapDiff: 0.05, flowMagMean: 0.005, egoSpeed: 0.02,
+        audio: { engineRpm: 0.28, tireScreech: 0, crashImpact: 0 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8b", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, bestRevClearM: 0.8, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+      }));
+      if (r.done) break;
+      if (r.action && r.action.l2 > 0.05) blkRev++;
+    }
+    assert.equal(blkRev, 0, `rear-blocked wheel-stop MUST NOT reverse, got ${blkRev}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
