@@ -238,7 +238,7 @@
   }
 
   function evaluateRollout(opts) {
-    const { kappa, isReverse, sMax, steps, vEval, grid, bev, tracks, targetSteer, prevKappaNorm, indoorGarage, rampBias, topoStrong, tightLowSpeed } = opts;
+    const { kappa, isReverse, sMax, steps, vEval, grid, bev, tracks, targetSteer, prevKappaNorm, indoorGarage, rampBias, topoStrong, tightLowSpeed, gpsStrongOpen } = opts;
     const ds = sMax / steps, dir = isReverse ? -1.0 : 1.0;
     let px = 0.0, py = 0.0, theta = 0.0, clearDist = sMax, minSoft = SOFT_MARGIN_M, roadSum = 0.0, walkedSum = 0.0, safeSteps = 0, hitDyn = false;
 
@@ -296,10 +296,12 @@
     const steerErr = isReverse ? Math.abs(-kNorm - targetSteer) : Math.abs(kNorm - targetSteer);
     const softW = indoorGarage ? 8.8 : 6.2;
     const dampW = indoorGarage ? 3.8 : 3.6;
-    const steerW = isReverse ? (topoStrong ? 9.5 : 5.5) : (topoStrong ? 13.5 : (indoorGarage ? 7.5 : 10.5));
+    const steerW = isReverse
+      ? (topoStrong ? 9.5 : 5.5)
+      : (topoStrong ? 13.5 : (indoorGarage ? 7.5 : (gpsStrongOpen ? 16.5 : 10.5)));
     const scoreClearM = isReverse
       ? Math.min(clearDist, 4.0)
-      : (topoStrong ? Math.min(clearDist, 7.5) : Math.min(clearDist, sMax));
+      : (topoStrong ? Math.min(clearDist, 7.5) : (gpsStrongOpen ? Math.min(clearDist, 8.5) : Math.min(clearDist, sMax)));
     let score = 3.4 * scoreClearM + softW * Math.min(minSoft, SOFT_MARGIN_M) + 2.0 * roadFrac -
       steerW * steerErr - dampW * Math.abs(kNorm - prevKappaNorm) - 1.0 * Math.abs(kNorm);
     // BEV V3.7 anti-loop walkedFlat (`enc == 48`) preference in indoor garages & fenced parking lots:
@@ -329,6 +331,7 @@
       trackPosHist: {}, yieldHoldSec: 0, yieldBypassSec: 0,
       emergencyBrakeHoldSec: 0, startedRevOnAsphalt: false, deadEndJTurnActive: false,
       turnCommitSign: 0, turnCommitTTLSec: 0, turnCommitAlignedSec: 0,
+      openTurnCommitSec: 0, openTurnCommitIdx: -1,
     };
   }
   function resetMpcState(st) {
@@ -342,6 +345,7 @@
     st.trackPosHist = {}; st.yieldHoldSec = 0; st.yieldBypassSec = 0;
     st.emergencyBrakeHoldSec = 0; st.startedRevOnAsphalt = false; st.deadEndJTurnActive = false;
     st.turnCommitSign = 0; st.turnCommitTTLSec = 0; st.turnCommitAlignedSec = 0;
+    st.openTurnCommitSec = 0; st.openTurnCommitIdx = -1;
   }
 
   /**
@@ -571,19 +575,41 @@
     const hasFlowPreMpc = o.flowMagMean !== undefined && o.flowMagMean !== null && Number.isFinite(Number(o.flowMagMean));
     const flowPreMpc = hasFlowPreMpc ? Number(o.flowMagMean) : 99.0;
     const wantedActivePreMpc = Boolean(cfg.wantedActive === true || o.isWanted === true || Number(o.wantedLevel) > 0);
+    const egoCovPreMpc = (o.traffic && Number.isFinite(Number(o.traffic.egoCarCoverage))) ? Number(o.traffic.egoCarCoverage) : 0.0;
+    const egoMaskPreMpc = (bev && bev.egoMaskActiveCells !== undefined && bev.egoMaskActiveCells !== null && Number.isFinite(Number(bev.egoMaskActiveCells)))
+      ? Number(bev.egoMaskActiveCells)
+      : 999;
+    const closeRoofCamCollapsePreMpc = Boolean(
+      egoCovPreMpc >= 0.72 &&
+      egoMaskPreMpc <= 40 &&
+      readFinite(bev.frontStaticMax, 0.0) < 0.25 &&
+      bev.l5ContactLocked !== true
+    );
     const phantomZeroSpeedMpc = Boolean(
       (o.speedMps === undefined || o.speedMps === null) &&
       hasFlowPreMpc && (
         (hasMmPreMpc && mmPreMpc < 0.20 && flowPreMpc < 0.028) ||
         (hasMmPreMpc && mmPreMpc < 0.45 && flowPreMpc < 0.018) ||
         (hasMmPreMpc && mmPreMpc < 0.55 && flowPreMpc < 0.010) ||
-        (bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) <= 2.25 && flowPreMpc < 0.007 && (!hasMmPreMpc || mmPreMpc < 1.2 || (wantedActivePreMpc && readFinite(o.motion, 99.0) < 5.0)))
+        (flowPreMpc < 0.006 && (!hasMmPreMpc || mmPreMpc < 0.65)) ||
+        (bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) <= 2.25 && flowPreMpc < 0.007 && (!hasMmPreMpc || mmPreMpc < 1.2 || (wantedActivePreMpc && readFinite(o.motion, 99.0) < 5.0))) ||
+        (closeRoofCamCollapsePreMpc && bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) <= 2.25 && flowPreMpc < 0.006)
       )
     );
     const rawVMps = (o.speedMps !== undefined && o.speedMps !== null && Number.isFinite(Number(o.speedMps)))
       ? Number(o.speedMps)
       : (hasBevMps ? Number(bev.egoSpeed) : (Math.max(0.0, readFinite(o.egoSpeed, 0.0)) * 28.0));
-    const vMps = phantomZeroSpeedMpc ? 0.0 : rawVMps;
+    // FSM v230o (#2632 — 22:53 live `pos:mpc_coast r2=0` paralysis on cyan GPS right turn):
+    // When real visual flow is slow (`flowMagMean < 0.012 && minimapDiff < 3.5`), cap effective `vMps` at `<= 2.2 m/s`
+    // so phantom optical-flow speed (`egoSpeed=0.141 -> 6.8 m/s`) NEVER cuts throttle to `pos:mpc_coast r2=0` on turns!
+    const slowFlowCrawlCapMpc = Boolean(
+      (o.speedMps === undefined || o.speedMps === null) &&
+      !phantomZeroSpeedMpc &&
+      hasFlowPreMpc &&
+      flowPreMpc < 0.012 &&
+      (!hasMmPreMpc || mmPreMpc < 3.5)
+    );
+    const vMps = phantomZeroSpeedMpc ? 0.0 : (slowFlowCrawlCapMpc ? Math.min(rawVMps, 2.2) : rawVMps);
     const vAbs = Math.abs(vMps);
     const wantedActiveMpc = Boolean(cfg.wantedActive === true || o.isWanted === true || Number(o.wantedLevel) > 0);
     const urgentIntentMpc = Boolean(wantedActiveMpc || cfg.urgentGetaway === true);
@@ -630,6 +656,19 @@
         //    pedestrian/cop (`cls===1`) or non-closing lateral track (`ttc>=15 && |lat|>=1.8`)!
         if (Math.abs(lat) >= 2.4 && lat * vLat > 0) continue;
         if (urgentIntentMpc && bevClearOpenForYield && (Number(tr.cls) === 1 || (trTtcY >= 15.0 && Math.abs(lat) >= 1.8))) continue;
+        // FSM v230o (#2634 #1 — 22:55 live zero `mpc_traffic_yield` freeze on side-parked cars):
+        // When dead stopped (`flow < 0.006 && egoSpeed < 0.05`), NEVER freeze in `mpc_traffic_yield` unless an
+        // actively moving car is genuinely crossing directly in front of our nose (`|lat|<=3.5, |vLat|>=3.0, ttc<4.0`
+        // or `leadCar |cx|<=0.35 && closingRate>=0.06`)!
+        const deadStillSideParkYieldGuard = Boolean(
+          hasFlowPreMpc && flowPreMpc < 0.006 && (vAbs < 1.4 || readFinite(o.egoSpeed, 0.0) < 0.05)
+        );
+        if (deadStillSideParkYieldGuard) {
+          const lcY = (o.traffic && o.traffic.leadCar && typeof o.traffic.leadCar === "object") ? o.traffic.leadCar : null;
+          const activeNoseLeadY = Boolean(lcY && lcY.present === true && Math.abs(readFinite(lcY.cx, 9.0)) <= 0.35 && readFinite(lcY.closingRate, 0.0) >= 0.06);
+          const activeNoseCrossY = Boolean(Math.abs(lat) <= 3.5 && fwd >= 1.5 && fwd <= 10.0 && Math.abs(vLat) >= 3.0 && trTtcY < 4.0);
+          if (!activeNoseLeadY && !activeNoseCrossY) continue;
+        }
         if (fwd > 1.5 && fwd < 18.0 && Math.abs(vLat) >= 2.0) {
           if ((lat * vLat < 0 && Math.abs(lat) <= 15.0) || Math.abs(lat) <= 4.6) {
             const tCross = Math.abs(lat) <= 4.6 ? 0.0 : (Math.abs(lat) - 3.5) / Math.abs(vLat);
@@ -653,16 +692,31 @@
       st.yieldHoldSec = 0;
     }
 
-    // FSM v225h (#2325 P0 #1 — E292 c09 open-arc escape & wanted breakout):
-    // Pre-scan live 7-arc `fwdArcClearM` so we NEVER freeze in `mpc_clearance_hold` / stationary yield / rear peek
-    // when an open forward arc (`>= 4.0m`, or `>= 3.5m` under active wanted!) exists right ahead!
+    // FSM v225h (#2325 P0 #1) + FSM v230o (#2634 #2 — 1.2s open-turn hysteresis & >=3.5m escape):
     const ARC_STEER7_MPC = [-1.0, -0.6667, -0.3333, 0.0, 0.3333, 0.6667, 1.0];
-    const openArcMinM = urgentIntentMpc ? 3.5 : 4.0;
+    const openArcMinM = urgentIntentMpc ? 3.5 : (grid ? 4.0 : 3.5);
     const hasFwdArc7Pre = Boolean(bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7);
+    if (!Number.isFinite(Number(st.openTurnCommitSec))) st.openTurnCommitSec = 0.0;
+    if (!Number.isFinite(Number(st.openTurnCommitIdx))) st.openTurnCommitIdx = -1;
+    if (st.openTurnCommitSec > 0) {
+      st.openTurnCommitSec = Math.max(0.0, st.openTurnCommitSec - dt);
+      if (st.openTurnCommitSec <= 0) st.openTurnCommitIdx = -1;
+    }
     let bestOpenArcIdx = -1;
     let bestOpenArcClear = 0.0;
     let bestOpenArcScore = -1e9;
     if (hasFwdArc7Pre) {
+      if (st.openTurnCommitSec > 0 && st.openTurnCommitIdx >= 0 && st.openTurnCommitIdx <= 6) {
+        const cCommit = readFinite(bev.fwdArcClearM[st.openTurnCommitIdx], 0.0);
+        if (cCommit >= 3.0) {
+          bestOpenArcIdx = st.openTurnCommitIdx;
+          bestOpenArcClear = cCommit;
+          bestOpenArcScore = cCommit + 2.0;
+        } else {
+          st.openTurnCommitSec = 0.0;
+          st.openTurnCommitIdx = -1;
+        }
+      }
       for (let oi = 0; oi < 7; oi++) {
         const oc = readFinite(bev.fwdArcClearM[oi], 0.0);
         if (oc >= openArcMinM) {
@@ -788,6 +842,18 @@
     if (allowSeamTurnCommit && st.turnCommitSign !== 0 && st.turnCommitTTLSec > 0 && Math.abs(targetSteer) >= 0.88) {
       effTargetSteer = Math.abs(effTargetSteer) * st.turnCommitSign;
     }
+    const gpsConfMpc = readFinite(o.minimapGpsConf, 0.0);
+    const gpsArcIdxMpc = clamp(Math.round((clamp(effTargetSteer, -1.0, 1.0) + 1.0) * 3.0), 0, 6);
+    const gpsArcClearMpc = (Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7)
+      ? readFinite(bev.fwdArcClearM[gpsArcIdxMpc], readFinite(bev.bestFwdClearM, 0.0))
+      : readFinite(bev.bestFwdClearM, 0.0);
+    const gpsStrongOpenActive = Boolean(
+      !indoorGarage &&
+      !topoStrongActive &&
+      gpsConfMpc >= 0.35 &&
+      Math.abs(effTargetSteer) >= 0.25 &&
+      gpsArcClearMpc >= 4.5
+    );
     const sMaxFwd = clamp(Math.max(vAbs, 3.0) * 1.4, 8.0, 28.0);
     const fwdSteps = Math.min(22, Math.max(16, Math.ceil(sMaxFwd / 0.55)));
     let bestFwd = null, bestGoalAlignedClear = 0.0;
@@ -795,7 +861,7 @@
       const cand = evaluateRollout({
         kappa: FWD_KAPPAS[i], isReverse: false, sMax: sMaxFwd, steps: fwdSteps,
         vEval: Math.max(vAbs, 3.0), grid, bev, tracks, targetSteer: effTargetSteer, prevKappaNorm: st.prevKappaNorm,
-        indoorGarage, rampBias, topoStrong: topoStrongActive,
+        indoorGarage, rampBias, topoStrong: topoStrongActive, gpsStrongOpen: gpsStrongOpenActive,
       });
       if (!bestFwd || cand.score > bestFwd.score) bestFwd = cand;
       const goalRefSteer = (topoRes && topoRes.ok && topoRes.requiresReverse3Pt && Math.abs(topoRes.exitBearingRad) >= 1.85) ? targetSteer : effTargetSteer;
@@ -1492,6 +1558,10 @@
       if (needOpenArcReselect) {
         outLx = ARC_STEER7_MPC[bestOpenArcIdx];
         if (st.fwdCommitSec > 0) st.fwdCommitSteer = outLx;
+        if (!indoorGarage && !grid && bestOpenArcClear >= 3.5 && st.openTurnCommitSec <= 0.0) {
+          st.openTurnCommitSec = 1.20;
+          st.openTurnCommitIdx = bestOpenArcIdx;
+        }
         outArcIdxMpc = bestOpenArcIdx;
         outArcClearMpc = bestOpenArcClear;
         proactiveArcClearMpc = Math.min(outArcClearMpc, Math.abs(outLx) <= 0.22 ? centerArcClearMpc : 99.0);
@@ -1552,7 +1622,10 @@
           break;
         }
       }
-      const movingFastForLeadMpc = Boolean(vMps >= 2.2 || (hasMmPreMpc && mmPreMpc >= 6.0));
+      const movingFastForLeadMpc = Boolean(
+        !phantomZeroSpeedMpc &&
+        (vMps >= 2.2 || (hasMmPreMpc && mmPreMpc >= 6.0))
+      );
       const leadAbsCxMpc = (leadMpc && leadMpc.present === true) ? Math.abs(readFinite(leadMpc.cx, 9.0)) : 9.0;
       const leadInLaneMpc = Boolean(leadMpc && leadMpc.present === true && leadAbsCxMpc <= 0.38);
       const leadWideShoulderMpc = Boolean(leadMpc && leadMpc.present === true && leadAbsCxMpc > 0.38 && leadAbsCxMpc <= 0.65);

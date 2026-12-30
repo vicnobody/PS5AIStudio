@@ -570,6 +570,14 @@
       }
       return false;
     }
+    // FSM v230o (#2630): Keep active `"car"` bevTarget pinned stably while waiting on door lockpick ring!
+    const pinnedLpBevTarget = (
+      !isIgnitionContext &&
+      globalThis.__FSM_BEV_TARGET__ &&
+      typeof globalThis.__FSM_BEV_TARGET__ === "object" &&
+      globalThis.__FSM_BEV_TARGET__.active === true &&
+      globalThis.__FSM_BEV_TARGET__.kind === "car"
+    ) ? Object.assign({}, globalThis.__FSM_BEV_TARGET__) : null;
     while (elapsed < effectiveWaitCap) {
       if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
       if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
@@ -594,7 +602,12 @@
       } else {
         confirmStreak = 0;
       }
-      yield { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+      const lpWaitAct = { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+      if (pinnedLpBevTarget && (!ctx.obs || ctx.obs.s1 !== "in_vehicle")) {
+        globalThis.__FSM_BEV_TARGET__ = pinnedLpBevTarget;
+        lpWaitAct.bevTarget = pinnedLpBevTarget;
+      }
+      yield lpWaitAct;
       const dt0 = stepDt(ctx.obs);
       elapsed += dt0;
       const veto0 = checkDoorCommercialOrOwnVeto(ctx.obs, dt0);
@@ -755,7 +768,12 @@
           } else {
             streak = 0;
           }
-          yield { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+          const lpWaitAct = { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+      if (pinnedLpBevTarget && (!ctx.obs || ctx.obs.s1 !== "in_vehicle")) {
+        globalThis.__FSM_BEV_TARGET__ = pinnedLpBevTarget;
+        lpWaitAct.bevTarget = pinnedLpBevTarget;
+      }
+      yield lpWaitAct;
           const wdt = stepDt(ctx.obs);
           waitSec += wdt;
           elapsed += wdt;

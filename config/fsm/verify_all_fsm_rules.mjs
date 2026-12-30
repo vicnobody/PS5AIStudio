@@ -5900,7 +5900,7 @@ test("Pit Stop 6 Fixes: (a) navigate_menu_atlas 60Hz minTicks holds cross >=6 ti
   assert.ok(skyRes && skyRes.reason === "false_in_vehicle_on_foot" && skyRes.skyPunchImpostor === true, `expected skyPunchImpostor abort, got ${JSON.stringify(skyRes)}`);
 
   // (c) Epoch 6 c01 balcony acquire<->approach flicker: nearestVeh flickers on/off every 1.0s while upperHoodLCR is frozen ->
-  //     MUST vault with square within ~6s instead of resetting frozenApproachSec on every flicker!
+  //     MUST vault with cross within ~6s instead of resetting frozenApproachSec on every flicker!
   const hostFlicker = createHost();
   hostFlicker.start("lock_and_approach_target", { timeoutSec: 14.0 });
   let sawFlickerVault = false;
@@ -28378,7 +28378,7 @@ test("Pit Stop 256 (v208 #1950/#1951 — 2/3 E256 Wooden Marina Pier 28k-Frame R
 
   // (b) E256 c15..c17 under-deck beam pin (wA=0, uC=0.00, flow=0.004) -> strip cross, vault square, then back-out detour!
   const hBeam = createHost({ matcher: () => 0.0 });
-  hBeam.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  hBeam.start("lock_and_approach_target", { timeoutSec: 12.0, enableDryLandSquareVault: true });
   let vaultTicks = 0;
   let detourBackTicks = 0;
   let detourStrafeTicks = 0;
@@ -31622,9 +31622,9 @@ test("Pit Stop 272 (FSM v223 #2157 — Mouse-in-a-Maze On-Foot Escape `mouse_maz
   assert.equal(rNad.action.ry, -0.55, "floor-nadir (-45°) must pitch UP with ry=-0.55");
   assert.equal(rNad.flags.lastMaskedInputs.length, 0);
 
-  // Single boxed-in low-obstacle vault (`bfc<1.5 && left<1.5 && right<1.5` for >=2.0s)
+  // Single boxed-in low-obstacle vault (`enableDryLandSquareVault: true` opt-in; default OFF in FSM v230o #2629 #1!)
   const hVault = createHost({ matcher: () => 0.0 });
-  hVault.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+  hVault.start("mouse_maze_escape", { maxDurationSec: 10.0, enableDryLandSquareVault: true });
   let vaultTicks = 0;
   for (let i = 0; i < 65; i++) {
     const rv = hVault.tick(makeObs({
@@ -31950,11 +31950,11 @@ test("FSM v225: Unified Lattice MPC live driving, indoor garage escape, V3.7 wal
     assert.equal(dec.mode, "follow");
     assert.ok(dec.steer > 0, `expected mouse_maze_escape to steer RIGHT away from walkedFlat==48 on left, got steer=${dec.steer}`);
 
-    // Waist-height thin fence (<1.2m solid wall with clear space 2..5.5m beyond) -> single clean square vault, 0 K6 masks!
+    // Waist-height thin fence (`enableDryLandSquareVault: true` opt-in; default OFF in FSM v230o #2629 #1!)
     const thinFenceB64 = makeBev112B64((fill) => {
       fill(-5.0, 5.0, 0.75, 1.15, 120); // thin waist-height fence at 0.75..1.15m, open flat (32) beyond 1.8..5.5m!
     });
-    h.start("mouse_maze_escape", { maxDurationSec: 6.0 });
+    h.start("mouse_maze_escape", { maxDurationSec: 6.0, enableDryLandSquareVault: true });
     let sawVault = 0;
     for (let i = 0; i < 55; i++) {
       const r = h.tick(makeObs({
@@ -36576,6 +36576,312 @@ test("FSM v230n (Gate #56 — Vic #2603 Pass-By / Side-Door Auto-Stop & Body-Piv
     const vNext = hCache.sandbox.identifyVisibleMenuState(ctxNext);
     assert.equal(vNext.screen, "gameplay", "advancing to next tick MUST invalidate per-tick menu cache");
     assert.ok(cvCalls > callsAfter5, "next tick MUST re-query cv.match");
+  }
+});
+
+test("FSM v230o (Gate #57 — E315 c07..c08 Close-Roof Freeze + Phantom Speed + Fast Wall-Pin + Slow-Flow GPS Turn + Zero Dry-Land Jump + Pillar Sidestep + <=3m Dock Gate + 3-Signal Closing-In + Remembered Cars + 0s Frontier Preempt & Steal Beacon Pin)", () => {
+  // (a) #2626 #1: Phantom parked egoSpeed (0.21, bevSpd=10.2, flow=0.004, mm=0.4) -> 0 pos:mpc_speed_brake!
+  {
+    const hPh = createHost();
+    const MPC = hPh.sandbox.__FSM_LATTICE_MPC__;
+    const aPh = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", targetSteer: -0.6, egoSpeed: 0.22, flowMagMean: 0.004, minimapDiff: 0.45, roadFrac: 0.20,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.94, leadCar: { present: true, cx: -0.45, dist: 0.40, width: 0.25, closingRate: 0.1 } },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 10.5, egoMaskActiveCells: 1,
+        cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, frontStaticMax: 0.0, staticCells: 640, dynCells: 260,
+        fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 0.5, l5ContactLocked: false,
+      },
+    }, MPC.createMpcState(), {});
+    assert.notEqual(aPh.tag, "pos:mpc_speed_brake", `dead-still phantom egoSpeed MUST NOT emit pos:mpc_speed_brake, got ${aPh.tag}`);
+    assert.equal(aPh.l2, 0, `dead-still phantom egoSpeed MUST keep l2=0, got ${aPh.l2}`);
+  }
+
+  // (b) #2626 #2: Close-roof camera freeze (`cd4=0.85, uH[1]=0.85, egoCov=0.94, egoMask=1, l5=false, fs=0`) ->
+  // breaks out at >=2.8s via `pos:close_roof_fwd_creep` (`r2 in [0.24, 0.30], l2=0`); real wall / L5 NEVER creeps!
+  {
+    const hCr = createHost();
+    hCr.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+    let creepTicks = 0, speedBrkTicks = 0;
+    for (let i = 0; i < 95; i++) {
+      const r = hCr.tick(makeObs({
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(2)), s1: "in_vehicle", engineRunning: true,
+        egoSpeed: 0.22, flowMagMean: 0.0035, minimapDiff: 0.25, motion: 1.0, roadFrac: 0.20,
+        corridorDepth9: [0.7, 0.72, 0.78, 0.84, 0.85, 0.84, 0.70, 0.65, 0.60],
+        upperHoodLCR: [0.74, 0.84, 0.14],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.94 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 10.2, egoMaskActiveCells: 1,
+          cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, frontStaticMax: 0.0, staticCells: 640, dynCells: 260,
+          fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 4.0, revArcClearM: [4, 4, 4], l5ContactLocked: false,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:mpc_speed_brake") speedBrkTicks++;
+      if (r.action.tag === "pos:close_roof_fwd_creep") {
+        assert.ok(r.action.r2 >= 0.24 && r.action.r2 <= 0.30, `close_roof_fwd_creep r2 must be in [0.24, 0.30], got ${r.action.r2}`);
+        assert.equal(r.action.l2, 0);
+        assert.ok(r.action.lx < -0.15, `asymmetric right van uH=[0.74,0.84,0.14] should steer slightly left, got lx=${r.action.lx}`);
+        creepTicks++;
+      }
+    }
+    assert.equal(speedBrkTicks, 0, `parked close-roof car MUST have 0 pos:mpc_speed_brake, got ${speedBrkTicks}`);
+    assert.ok(creepTicks >= 15, `close-roof open-driveway freeze MUST emit pos:close_roof_fwd_creep after 2.8s, got ${creepTicks}`);
+
+    // Negative controls: real wall (`cd4=0.30, uH[1]=0.30`) OR `l5ContactLocked=true` MUST NEVER forward-creep!
+    for (const negCfg of [
+      { cd4: 0.30, uhMid: 0.30, l5: false, fs: 0.0 },
+      { cd4: 0.85, uhMid: 0.85, l5: true, fs: 0.0 },
+      { cd4: 0.85, uhMid: 0.85, l5: false, fs: 0.65 },
+    ]) {
+      const hNeg = createHost();
+      hNeg.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+      let negCreep = 0;
+      for (let i = 0; i < 85; i++) {
+        const r = hNeg.tick(makeObs({
+          dt: 0.05, tSec: Number((i * 0.05).toFixed(2)), s1: "in_vehicle", engineRunning: true,
+          egoSpeed: 0.22, flowMagMean: 0.0035, minimapDiff: 0.25, motion: 1.0, roadFrac: 0.20,
+          corridorDepth9: [0.5, 0.5, 0.5, 0.5, negCfg.cd4, 0.5, 0.5, 0.5, 0.5],
+          upperHoodLCR: [0.5, negCfg.uhMid, 0.5],
+          traffic: { egoCarVisible: true, egoCarCoverage: 0.94 },
+          bev: {
+            bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 0.0, egoMaskActiveCells: 1,
+            cmdArcBlocked: true, cmdArcClearM: 0.0, bestFwdClearM: 0.0, frontStaticMax: negCfg.fs, staticCells: 640, dynCells: 260,
+            fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 0.8, revArcClearM: [0.8, 0.8, 0.8], l5ContactLocked: negCfg.l5,
+          },
+        }));
+        if (r.done) break;
+        if (r.action.tag === "pos:close_roof_fwd_creep" || Number(r.action.r2 || 0) > 0.05) negCreep++;
+      }
+      assert.equal(negCreep, 0, `real wall/L5 (${JSON.stringify(negCfg)}) MUST NEVER forward-creep, got ${negCreep}`);
+    }
+  }
+
+  // (c) #2631: Fast wall-pin throttle cut + reverse even when minimap icon jitters `mm=5.0` while `flow=0.0037`!
+  {
+    const hPin = createHost();
+    hPin.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, disableSurvivalReflex: true });
+    let firstRevSec = 999, revTicks = 0;
+    for (let i = 0; i < 60; i++) {
+      const tSec = Number((i * 0.05).toFixed(2));
+      const r = hPin.tick(makeObs({
+        dt: 0.05, tSec, s1: "in_vehicle", engineRunning: true,
+        egoSpeed: 0.02, flowMagMean: 0.0037, flowDiv: 0.002, minimapDiff: 5.0, motion: 1.5, roadFrac: 0.45,
+        audio: { active: true, engineRpm: 0.55 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 0.0,
+          cmdArcBlocked: false, cmdArcClearM: 8.0, bestFwdClearM: 8.0, frontStaticMax: 0.0, staticCells: 20, dynCells: 0,
+          fwdArcClearM: [8, 8, 8, 8, 8, 8, 8], leftClearM: 2.0, rightClearM: 5.0, bestRevClearM: 4.0, l5ContactLocked: false,
+        },
+      }));
+      if (r.done) break;
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:mpc_gentle_reverse" && r.action.l2 >= 0.28 && r.action.r2 === 0) {
+        if (firstRevSec > 900) firstRevSec = tSec;
+        revTicks++;
+      }
+    }
+    assert.ok(firstRevSec <= 1.15 && revTicks >= 10, `wall-pin with mm=5.0 jitter & flow=0.0037 MUST cut gas & reverse <=1.15s, got firstRev=${firstRevSec}s revTicks=${revTicks}`);
+  }
+
+  // (d) #2632: Slow-flow cyan GPS right turn (`egoSpd=0.141, flow=0.0089, mm=2.18, fwd7>=6.25m`) -> `r2 >= 0.20`, NOT `pos:mpc_coast r2=0`!
+  {
+    const hGps = createHost();
+    const MPC = hGps.sandbox.__FSM_LATTICE_MPC__;
+    const stGps = MPC.createMpcState();
+    let aGps = null;
+    for (let gi = 0; gi < 4; gi++) {
+      aGps = MPC.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", targetSteer: 1.0, minimapNavSteer: 1.0, minimapGpsConf: 0.85,
+        egoSpeed: 0.141, flowMagMean: 0.0089, minimapDiff: 2.18, roadFrac: 0.45,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", egoSpeed: 6.8,
+          cmdArcBlocked: false, cmdArcClearM: 6.25, bestFwdClearM: 8.0, frontStaticMax: 0.0,
+          fwdArcClearM: [6.25, 8.0, 8.0, 8.0, 8.0, 8.0, 6.25], leftClearM: 6.0, rightClearM: 6.0, bestRevClearM: 4.0,
+        },
+      }, stGps, {});
+    }
+    assert.notEqual(aGps.tag, "pos:mpc_coast", `slow-flow open cyan GPS right turn MUST NOT stall in pos:mpc_coast, got ${aGps.tag}`);
+    assert.ok(aGps.r2 >= 0.20, `slow-flow cyan GPS right turn MUST drive with r2 >= 0.20, got r2=${aGps.r2}`);
+    assert.equal(aGps.l2, 0);
+    assert.ok(aGps.lx > 0.15, `cyan GPS right turn must steer right, got lx=${aGps.lx}`);
+  }
+
+  // (e) #2629 #1: Default on-foot walking emits ZERO dry-land `square` jumps (marina pier & mouse_maze_escape)!
+  {
+    const hNoJump1 = createHost();
+    hNoJump1.start("mouse_maze_escape", { maxDurationSec: 8.0 });
+    let sqDefault = 0;
+    for (let i = 0; i < 65; i++) {
+      const r = hNoJump1.tick(makeObs({
+        dt: 0.05, s1: "on_foot", motion: 1.0,
+        bev: { pitchDeg: 0.0, bestFwdClearM: 0.8, leftClearM: 0.8, rightClearM: 0.8, fwdArcClearM: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8], frontStaticMax: 0.85 },
+      }));
+      if (r.done) break;
+      if ((r.action.buttons || []).includes("square")) sqDefault++;
+    }
+    assert.equal(sqDefault, 0, `default mouse_maze_escape MUST emit 0 dry-land square jumps, got ${sqDefault}`);
+  }
+
+  // (f) #2629 #2 & #3: Pillar snag (`mm=0.20 >= 0.70s`, car visible behind pole) triggers `pos:lock_pillar_sidestep`
+  // (`0` square!) AND `4.25m` car (`qteCls=0`) NEVER docks early into empty air!
+  {
+    const hPil = createHost();
+    hPil.start("lock_and_approach_target", { timeoutSec: 12.0, enableDepthDipLock: false, dockConfirmSec: 0.05 });
+    let pilSideTicks = 0, pilSqTicks = 0, earlyDock = false;
+    for (let i = 0; i < 55; i++) {
+      const r = hPil.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.2, minimapDiff: 0.20,
+        vehFrac: 0.20, lowerCenterVehFrac: 0.16, roadFrac: 0.55, qteCls: 0,
+        upperHoodLCR: [0.75, 0.22, 0.85],
+        corridorDepth9: [0.7, 0.7, 0.7, 0.6, 0.22, 0.6, 0.8, 0.85, 0.85],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+        bev: { bev3dVoxelActive: true, leftClearM: 1.5, rightClearM: 5.5, bestFwdClearM: 2.0 },
+        traffic: {
+          parkedCarTarget: { present: true, cx: 0.0, dist: 0.11, area: 0.11, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+          cars: [{ cx: 0.0, dist: 0.11, area: 0.11, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }],
+        },
+      }));
+      if (r.done) { if (r.result && r.result.reason === "target_docked") earlyDock = true; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if ((r.action.buttons || []).includes("square")) pilSqTicks++;
+      if (r.action.tag === "pos:lock_pillar_sidestep") {
+        assert.ok(Math.abs(r.action.lx) >= 0.85 && r.action.ly >= 0.15, `pillar sidestep must step back-sideways, got lx=${r.action.lx} ly=${r.action.ly}`);
+        pilSideTicks++;
+      }
+    }
+    assert.equal(earlyDock, false, "car 4.2m away without door prompt MUST NOT dock early into empty air!");
+    assert.ok(pilSideTicks >= 10, `pinned behind pole (mm=0.20 >= 0.70s) MUST emit pos:lock_pillar_sidestep, got ${pilSideTicks}`);
+    assert.equal(pilSqTicks, 0, `pillar sidestep MUST emit 0 square jumps, got ${pilSqTicks}`);
+  }
+
+  // (g) #2627 + #2629 #4 + #2630: Closing car snaps to dock; blocked fenced car detours at 3s & blacklists at 5.5s ->
+  // switches to Car B; detected sedan preempts 9s frontier on tick 1; rememberedCars[] recalls passed car; steal_car pins bevTarget!
+  {
+    // (g1) Frontier preemption on tick 1 (0.0s delay!)
+    const hPre = createHost();
+    const gPre = new Uint8Array(112 * 64);
+    for (let r = 10; r < 96; r++) for (let c = 10; c < 54; c++) gPre[r * 64 + c] = 20;
+    hPre.start("lock_and_approach_target", { timeoutSec: 12.0, enableDepthDipLock: false });
+    let sawFrontier = false, preemptTick = -1;
+    for (let i = 0; i < 20; i++) {
+      const carAppears = i >= 6;
+      const r = hPre.tick(makeObs({
+        dt: 0.08, s1: "on_foot", engineRunning: false, motion: 1.5, vehFrac: carAppears ? 0.10 : 0.0, roadFrac: 0.55,
+        corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+        upperHoodLCR: [0.88, 0.88, 0.88],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8h", grid: gPre, gridH: 112, gridW: 64, bestFwdClearM: 18.0, frontStaticMax: 0.0 },
+        traffic: carAppears
+          ? { parkedCarTarget: { present: true, cx: 0.12, dist: 0.18, area: 0.06, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }, cars: [{ cx: 0.12, dist: 0.18, area: 0.06, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }] }
+          : { parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) break;
+      if (i < 6 && r.action.tag === "pos:lock_frontier_explore") sawFrontier = true;
+      if (carAppears && r.action.bevTarget && r.action.bevTarget.kind === "car" && preemptTick < 0) preemptTick = i;
+    }
+    assert.equal(sawFrontier, true, "must enter lock_frontier_explore before car appears");
+    assert.equal(preemptTick, 6, `detected sellable car MUST preempt 9s frontier on exact tick 1 (tick 6), got ${preemptTick}`);
+
+    // (g2) Remembered car spatial recall + Red-Team #2641 P1 regressions (behind-car non-blacklisting + 180° turnback,
+    // expired remembered_car pruning, and zero glass-reflection leak in approach_flank) + steal_car bevTarget pin!
+    const hRem = createHost();
+    hRem.sandbox.globalThis.__FSM_BLACKLISTED_CARS__ = [{ fwdM: 6.0, latM: 0.0, ttlSec: 15.0 }];
+    hRem.sandbox.globalThis.__FSM_REMEMBERED_CARS__ = [{ fwdM: -6.0, latM: 0.0, distM: 6.0, area: 0.06, ttlSec: 55.0, label: "Remembered Car" }];
+    hRem.start("lock_and_approach_target", { timeoutSec: 8.0, enableDepthDipLock: false, dropoutHoldSec: 0.35 });
+    const rRem = hRem.tick(makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.0, vehFrac: 0.0, roadFrac: 0.55,
+      corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+      corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+      upperHoodLCR: [0.88, 0.88, 0.88],
+      traffic: { parkedCarTarget: { present: false }, cars: [] },
+    }));
+    assert.equal(rRem.done, false);
+    assert.ok(rRem.action.bevTarget && rRem.action.bevTarget.kind === "car", `acquire_target MUST recall behind car (-6,0) without false blacklisting from (+6,0), got ${JSON.stringify(rRem.action.bevTarget)}`);
+    assert.ok(Math.abs(rRem.action.lx) >= 0.50 && Math.abs(rRem.action.rx) >= 0.30 && rRem.action.ly >= -0.05, `behind car (-6,0) MUST pivot 180° in place (NOT run away!), got ${JSON.stringify(rRem.action)}`);
+    assert.ok((hRem.sandbox.globalThis.__FSM_REMEMBERED_CARS__ || []).length >= 1, "blacklisting (+6,0) ahead MUST NOT delete remembered car (-6,0) behind");
+    // Advance until remembered_car expires -> MUST prune from __FSM_REMEMBERED_CARS__ (zero zombie re-lock loop!)
+    for (let ri = 0; ri < 14; ri++) {
+      const rExp = hRem.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.0, vehFrac: 0.0, roadFrac: 0.55,
+        corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+        upperHoodLCR: [0.88, 0.88, 0.88],
+        traffic: { parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (rExp.done) break;
+    }
+    assert.equal((hRem.sandbox.globalThis.__FSM_REMEMBERED_CARS__ || []).length, 0, "expired remembered_car MUST be pruned cleanly (0 zombie re-lock!)");
+
+    // Zero glass-reflection leak into __FSM_REMEMBERED_CARS__ during approach_flank (#2641 P1 #3)
+    const hGl = createHost();
+    hGl.start("lock_and_approach_target", { timeoutSec: 8.0, enableDepthDipLock: false });
+    hGl.tick(makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5, vehFrac: 0.12, roadFrac: 0.55,
+      corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+      corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+      upperHoodLCR: [0.88, 0.88, 0.88],
+      traffic: { parkedCarTarget: { present: true, cx: 0.0, dist: 0.25, area: 0.06, isParked: true, isSedanCandidate: true }, cars: [] },
+    }));
+    hGl.sandbox.globalThis.__FSM_REMEMBERED_CARS__ = [];
+    hGl.tick(makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.0, vehFrac: 0.02, roadFrac: 0.02,
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      upperHoodLCR: [0.7, 0.7, 0.7],
+      traffic: { parkedCarTarget: { present: true, cx: 0.82, dist: 0.35, area: 0.045, isParked: true, isSedanCandidate: true }, cars: [{ cx: 0.82, dist: 0.35, area: 0.045, isParked: true, isSedanCandidate: true }] },
+    }));
+    assert.equal((hGl.sandbox.globalThis.__FSM_REMEMBERED_CARS__ || []).length, 0, "zero-road storefront glass reflection in approach_flank MUST NOT leak into __FSM_REMEMBERED_CARS__!");
+
+    // steal_car pins bevTarget stably across steal_hold_tri / lockpick_wait_ring
+    const hPinSt = createHost({ matcher: () => 0.10 });
+    hPinSt.sandbox.globalThis.__FSM_BEV_TARGET__ = { active: true, fwdM: 2.1, latM: -0.4, kind: "car", label: "Sellable Car" };
+    hPinSt.start("steal_car", { skipWake: true, holdTriSec: 0.25, holdSettleSec: 0.10, lockpickWaitSec: 0.25, prioritizeTriangleLockpick: true });
+    let pinnedTriTicks = 0, pinnedWaitTicks = 0, wrongTargets = 0;
+    for (let i = 0; i < 40; i++) {
+      const r = hPinSt.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.0, vehFrac: 0.22, qteCls: 1,
+        traffic: { parkedCarTarget: { present: true, cx: 0.70, dist: 0.30, area: 0.04, isParked: true, isSedanCandidate: true }, cars: [] },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "steal_hold_tri") pinnedTriTicks++;
+      if (r.action.tag === "lockpick_wait_ring") pinnedWaitTicks++;
+      if (r.action.bevTarget && Math.abs(r.action.bevTarget.fwdM - 2.1) > 0.01) wrongTargets++;
+    }
+    assert.ok(pinnedTriTicks >= 3 && pinnedWaitTicks >= 3, `expected steal_hold_tri & lockpick_wait_ring ticks, got ${pinnedTriTicks}/${pinnedWaitTicks}`);
+    assert.equal(wrongTargets, 0, `steal_car MUST keep bevTarget pinned at fwdM=2.1 with 0 flickers, got ${wrongTargets}`);
+
+    // (g3) Blocked car behind fence (zero closing progress >= 3.0s -> topo detour; >= 5.5s -> blacklist 15s & switch to Car B!)
+    const hBl = createHost();
+    hBl.start("lock_and_approach_target", { timeoutSec: 12.0, enableDepthDipLock: false });
+    let sawTopoDet = false, switchedToCarB = false;
+    for (let i = 0; i < 140; i++) {
+      const r = hBl.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.0, minimapDiff: 1.5,
+        vehFrac: 0.06, roadFrac: 0.35, qteCls: 0,
+        upperHoodLCR: [0.85, 0.75, 0.85],
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.75, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.4, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.4],
+        bev: { bev3dVoxelActive: true, leftClearM: 1.5, rightClearM: 6.0, bestFwdClearM: 3.0 },
+        traffic: {
+          parkedCarTarget: { present: true, cx: 0.0, dist: 0.30, area: 0.045, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+          cars: [
+            { cx: 0.0, dist: 0.30, area: 0.045, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+            { cx: 0.72, dist: 0.25, area: 0.055, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+          ],
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:lock_topo_detour") sawTopoDet = true;
+      if (r.action.bevTarget && r.action.bevTarget.kind === "car" && r.action.bevTarget.latM > 2.0) {
+        switchedToCarB = true;
+        break;
+      }
+    }
+    assert.equal(sawTopoDet, true, "blocked car behind fence with >=3.0s zero closing progress MUST trigger pos:lock_topo_detour");
+    assert.equal(switchedToCarB, true, "after >=5.5s zero closing progress MUST blacklist blocked Car A (15s) and switch to Car B!");
   }
 });
 

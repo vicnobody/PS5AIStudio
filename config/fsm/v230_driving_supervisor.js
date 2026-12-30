@@ -361,6 +361,10 @@
     let wheelStopRevLeftSec = 0.0;
     let wheelStopRevCooldownSec = 0.0;
     let wheelStopRevAttempts = 0;
+    let fastWallPinSec = 0.0;
+    let fastWallPinRevLeftSec = 0.0;
+    let fastWallPinRevSteer = 0.0;
+    let fastWallPinCooldownSec = 0.0;
 
     // FSM v230i (#2531 E311 P0 + #2524 Flipped Car Exit + In-Vehicle Turn-Peek Camera Sweeps)
     let onFootSettleWaitSec = 0.0;
@@ -378,6 +382,10 @@
     let holdFreezeRevSteer = 0.0;
     let holdFreezeFwdLeftSec = 0.0;
     let holdFreezeFwdSteer = 0.0;
+    let closeRoofCreepLeftSec = 0.0;
+    let closeRoofCreepCooldownSec = 0.0;
+    let closeRoofCreepSteer = 0.0;
+    let closeRoofCreepAttempts = 0;
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
 
@@ -433,10 +441,18 @@
       wheelStopSnagSec = 0.0;
       wheelStopRevLeftSec = 0.0;
       wheelStopRevCooldownSec = 0.0;
+      fastWallPinSec = 0.0;
+      fastWallPinRevLeftSec = 0.0;
+      fastWallPinRevSteer = 0.0;
+      fastWallPinCooldownSec = 0.0;
       holdFreezeRevLeftSec = 0.0;
       holdFreezeRevSteer = 0.0;
       holdFreezeFwdLeftSec = 0.0;
       holdFreezeFwdSteer = 0.0;
+      closeRoofCreepLeftSec = 0.0;
+      closeRoofCreepCooldownSec = 0.0;
+      closeRoofCreepSteer = 0.0;
+      closeRoofCreepAttempts = 0;
     }
 
     function clearAllVehicleAndDeadEngineLatches() {
@@ -469,6 +485,27 @@
         ? C.detectV33EgoSpeed(obs, everPositiveEgoSpeed)
         : { hasEgoField: Number.isFinite(Number(obs.egoSpeed)), egoSpeed: Math.max(0, readFinite(obs.egoSpeed, 0)) };
       if (egoInfo.hasEgoField && egoInfo.egoSpeed > 0.01) everPositiveEgoSpeed = true;
+      // FSM v230o (#2625/#2626 E315 c07..c08 Phantom Parked egoSpeed Guard):
+      // Reject phantom neural egoSpeed (0.17..0.27) when physically stationary (`flowMagMean < 0.006 && minimapDiff < 1.0`,
+      // or during close-roof camera egoMask collapse with `flow < 0.006 && cmdArcBlocked && cmd <= 2.25m`).
+      const egoCarCovEarly = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage))) ? Number(obs.traffic.egoCarCoverage) : 0.0;
+      const egoMaskNowSup = (bev && bev.egoMaskActiveCells !== undefined && bev.egoMaskActiveCells !== null && Number.isFinite(Number(bev.egoMaskActiveCells)))
+        ? Number(bev.egoMaskActiveCells)
+        : 999;
+      const closeRoofCamCollapseSup = Boolean(
+        bev &&
+        egoCarCovEarly >= 0.72 &&
+        egoMaskNowSup <= 40 &&
+        readFinite(bev.frontStaticMax, 0.0) < 0.25 &&
+        bev.l5ContactLocked !== true
+      );
+      const phantomZeroSpeedSup = Boolean(
+        hasFlow && flowMag < 0.006 && (
+          (!hasMm || mmDiff < 1.0) ||
+          (closeRoofCamCollapseSup && bev.cmdArcBlocked === true && readFinite(bev.cmdArcClearM, 99.0) <= 2.25)
+        )
+      );
+      const effEgoSpeedSup = phantomZeroSpeedSup ? 0.0 : egoInfo.egoSpeed;
 
       const gpsConf = readFinite(obs.minimapGpsConf, 0.0);
       const gpsActiveNow = Boolean(obs.gpsDetected === true || gpsConf >= 0.35);
@@ -508,9 +545,11 @@
         prevHoodCenter = hc;
       }
       const genuinelyMovingNow = Boolean(
-        hasMm
-          ? (mmDiff >= 2.0 && ((!egoInfo.hasEgoField || egoInfo.egoSpeed >= 0.06) || (hasFlow && flowMag >= 0.008) || mmDiff >= 4.5))
-          : ((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.07) || (hasFlow && flowMag >= 0.012))
+        !phantomZeroSpeedSup && (
+          hasMm
+            ? (mmDiff >= 2.0 && ((!egoInfo.hasEgoField || effEgoSpeedSup >= 0.06) || (hasFlow && flowMag >= 0.008) || mmDiff >= 4.5))
+            : ((egoInfo.hasEgoField && effEgoSpeedSup >= 0.07) || (hasFlow && flowMag >= 0.012))
+        )
       );
       if (genuinelyMovingNow || (hasMm && mmDiff >= 2.2) || (hasFlow && flowMag >= 0.012)) {
         sliceMovedPhysically = true;
@@ -1767,6 +1806,82 @@
           }
         }
 
+        // FSM v230o (#2631 — 22:52 live Fast Wall-Pin Throttle Cut + Reverse against Segmentation-blind barriers):
+        // Do NOT let minimap icon jitter (`mm=1.5..5.0` while `flowMagMean < 0.0055 && |flowDiv| < 0.006`) mask a
+        // real wall-pin! Whenever pushing forward (`prevFwdR2 >= 0.22`) while stalled (`(flow < 0.0055 && |flowDiv| < 0.006)
+        // || (mm < 0.55 && flow < 0.012)`) for `>= 0.90s` with engine running, IMMEDIATELY cut `r2 = 0` and reverse!
+        if (fastWallPinCooldownSec > 0) {
+          fastWallPinCooldownSec = Math.max(0.0, fastWallPinCooldownSec - dt);
+        }
+        const hasFlowDivPin = obs.flowDiv !== undefined && obs.flowDiv !== null && Number.isFinite(Number(obs.flowDiv));
+        const flowDivAbsPin = hasFlowDivPin ? Math.abs(Number(obs.flowDiv)) : 0.0;
+        const engineRunningForPin = Boolean(
+          (hasAudioRpmDead && Number(audDeadNow.engineRpm) >= 0.08) ||
+          obs.engineRunning === true ||
+          everMovedLatch
+        );
+        const stalledAgainstBarrierPin = Boolean(
+          hasFlow && flowMag < 0.0055 && (!hasFlowDivPin || flowDivAbsPin < 0.006) && (
+            (hasMm && mmDiff >= 0.55) ||
+            (bev && (bev.cmdArcBlocked === true || bevBfc < 5.0))
+          )
+        );
+        const fastWallPinNow = Boolean(
+          effectivelySeated &&
+          engineRunningForPin &&
+          !wantedNow &&
+          !blueFlashLatched &&
+          !inCloseBayNoLockpick &&
+          !isActualBayHoming &&
+          audioBurnoutRevLeftSec <= 0 &&
+          wheelStopRevLeftSec <= 0 &&
+          fastWallPinRevLeftSec <= 0 &&
+          holdFreezeFwdLeftSec <= 0 &&
+          closeRoofCreepLeftSec <= 0 &&
+          prevFwdR2 >= 0.22 &&
+          stalledAgainstBarrierPin
+        );
+        if (fastWallPinRevLeftSec > 0) {
+          fastWallPinRevLeftSec = Math.max(0.0, fastWallPinRevLeftSec - dt);
+          const revClrPin2 = bev ? readFinite(bev.bestRevClearM, 4.0) : 4.0;
+          if (revClrPin2 >= 1.8 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
+            act.lx = fastWallPinRevSteer;
+            act.r2 = 0.0;
+            act.l2 = 0.30;
+            act.buttons = [];
+            act.tag = "pos:mpc_gentle_reverse";
+          } else {
+            fastWallPinRevLeftSec = 0.0;
+          }
+        } else if ((hasMm && mmDiff >= 1.2 && (!hasFlow || flowMag >= 0.008)) || (hasFlow && flowMag >= 0.014)) {
+          fastWallPinSec = 0.0;
+        } else if (fastWallPinNow) {
+          fastWallPinSec += dt;
+          if ((fastWallPinSec + 1e-6) >= 1.05 && fastWallPinCooldownSec <= 0) {
+            fastWallPinSec = 0.0;
+            fastWallPinCooldownSec = 6.0;
+            wheelStopSnagSec = 0.0;
+            wheelStopRevCooldownSec = Math.max(wheelStopRevCooldownSec, 6.0);
+            const revClrPin = bev ? readFinite(bev.bestRevClearM, 4.0) : 4.0;
+            if (revClrPin >= 1.8 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
+              fastWallPinRevSteer = (bev && readFinite(bev.rightClearM, 0) >= readFinite(bev.leftClearM, 0)) ? -0.55 : 0.55;
+              fastWallPinRevLeftSec = Math.max(0.0, 1.65 - dt);
+              act.lx = fastWallPinRevSteer;
+              act.r2 = 0.0;
+              act.l2 = 0.30;
+              act.buttons = [];
+              act.tag = "pos:mpc_gentle_reverse";
+            } else if (bev && (bev.cmdArcBlocked === true || bevBfc < 5.0)) {
+              act.r2 = 0.0;
+              act.l2 = 0.0;
+              act.buttons = [];
+              act.tag = "pos:mpc_clearance_hold";
+            }
+          }
+        } else {
+          fastWallPinSec = Math.max(0.0, fastWallPinSec - dt * 2.0);
+        }
+
         // FSM v230h.1 (#2484 P0 #3) + FSM v230h.3 (#2503 P0 #1 — E308 c07 `fs=0.957` dead-zone & c10 tight-alley hold cure!):
         // Eliminate the dead-zone between `fs < 0.50` (MPC forward crawl) and `bfc <= 1.75m` (open-rear reverse)!
         // Whenever dead-stopped in `pos:mpc_clearance_hold` (`>= 2.20s`, `!hasDynThreatHold`, `flow < 0.009`, `mmd < 0.85`
@@ -1784,9 +1899,12 @@
           (mpcRes && mpcRes.debug && mpcRes.debug.hitDyn === true) ||
           (bev && Number.isFinite(Number(bev.minTtcSec)) && Number(bev.minTtcSec) > 0 && Number(bev.minTtcSec) < 2.5 && readFinite(bev.dynCells, 0) >= 12)
         );
+        if (closeRoofCreepCooldownSec > 0) {
+          closeRoofCreepCooldownSec = Math.max(0.0, closeRoofCreepCooldownSec - dt);
+        }
         const deadStoppedHoldMotion = Boolean(
           (!hasFlow || flowMag < 0.009) &&
-          (!hasMm || mmDiff < 0.85 || (hasFlow && flowMag < 0.0075 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.05)))
+          (!hasMm || mmDiff < 0.85 || (hasFlow && flowMag < 0.0075 && (!egoInfo.hasEgoField || effEgoSpeedSup < 0.05)))
         );
         const openFwdHoldClearNow = Boolean(
           bev &&
@@ -1794,6 +1912,67 @@
           bev.cmdArcBlocked !== true &&
           bevCmdClr >= 5.5 &&
           bevBfc >= 5.5
+        );
+        // FSM v230o (#2625/#2626 — E315 c07..c08 Close-Roof Camera `mpc_clearance_hold` Escape):
+        // When GTA VI pushes the chase cam forward over our roof (`egoCarCoverage >= 0.65 && egoMask <= 40`,
+        // or `egoCarCoverage >= 0.75` if mask omitted), BEV collapses `fwdArcClearM = [0..0]` even though
+        // `l5ContactLocked === false`, `frontStaticMax < 0.25`, and live camera depth straight ahead is wide open
+        // (`corridorDepth9[4] >= 0.72 && upperHoodLCR[1] >= 0.72`). After `>= 2.8s` dead-still in `mpc_clearance_hold`,
+        // emit gentle cautious forward creep (`r2=0.26, l2=0`, `~1.5s`) to pull the chase cam off the roof!
+        const cd9Hold = Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9 ? obs.corridorDepth9 : null;
+        const uh3Hold = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : null;
+        const cd4Hold = cd9Hold && Number.isFinite(Number(cd9Hold[4])) ? Number(cd9Hold[4]) : 0.0;
+        const uhLeftHold = uh3Hold && Number.isFinite(Number(uh3Hold[0])) ? Number(uh3Hold[0]) : 0.5;
+        const uhMidHold = uh3Hold && Number.isFinite(Number(uh3Hold[1])) ? Number(uh3Hold[1]) : 0.0;
+        const uhRightHold = uh3Hold && Number.isFinite(Number(uh3Hold[2])) ? Number(uh3Hold[2]) : 0.5;
+        const leadHold = (obs.traffic && obs.traffic.leadCar && typeof obs.traffic.leadCar === "object") ? obs.traffic.leadCar : null;
+        const closeCenterLeadHold = Boolean(
+          leadHold && leadHold.present === true &&
+          Math.abs(readFinite(leadHold.cx, 9.0)) <= 0.38 &&
+          readFinite(leadHold.dist, 1.0) <= 0.45
+        );
+        const closeParWallHold = Boolean(
+          bev && readFinite(bev.parallaxCells, 0) >= 6 &&
+          bev.parallaxFrontMinM !== undefined && bev.parallaxFrontMinM !== null &&
+          Number.isFinite(Number(bev.parallaxFrontMinM)) &&
+          Number(bev.parallaxFrontMinM) > 0.10 && Number(bev.parallaxFrontMinM) < 4.0
+        );
+        const recentCrashOrScrapeHold = Boolean(
+          obs.audio && typeof obs.audio === "object" && (
+            readFinite(obs.audio.crashImpactPeak1s, 0.0) >= 0.45 ||
+            readFinite(obs.audio.scrapePeak1s, 0.0) >= 0.45
+          )
+        );
+        const hasEgoMaskFieldHold = Boolean(bev && bev.egoMaskActiveCells !== undefined && bev.egoMaskActiveCells !== null && Number.isFinite(Number(bev.egoMaskActiveCells)));
+        const hasCloseRoofSignatureHold = hasEgoMaskFieldHold
+          ? Boolean(egoCarCov >= 0.65 && egoMaskNowSup <= 40)
+          : Boolean(egoCarCov >= 0.75);
+        const hasSideVanDynChokeHold = Boolean(
+          bev &&
+          bevBfc <= 2.25 &&
+          bevCmdClr <= 2.25 &&
+          readFinite(bev.dynCells, 0) >= 80 &&
+          readFinite(bev.staticCells, 0) < 80
+        );
+        const closeRoofEvidenceNow = Boolean(
+          bev &&
+          !hasDynThreatHold &&
+          bev.l5ContactLocked !== true &&
+          readFinite(bev.frontStaticMax, 0.0) < 0.25 &&
+          bevBfc <= 2.25 &&
+          bevCmdClr <= 2.25 &&
+          !closeParWallHold &&
+          !closeCenterLeadHold &&
+          !recentCrashOrScrapeHold && (
+            (hasCloseRoofSignatureHold && cd4Hold >= 0.72 && uhMidHold >= 0.72) ||
+            (hasSideVanDynChokeHold && cd4Hold >= 0.60 && uhMidHold >= 0.60)
+          )
+        );
+        const closeRoofHoldStillNow = Boolean(
+          hasFlow && flowMag < 0.006 && (
+            (!hasMm || mmDiff < 0.80) ||
+            (closeRoofEvidenceNow && (!hasMm || mmDiff < 6.0))
+          )
         );
         const stuckHoldDeadZoneNow = Boolean(
           effectivelySeated &&
@@ -1803,12 +1982,13 @@
           !hasDynThreatHold &&
           audioBurnoutRevLeftSec <= 0 &&
           wheelStopRevLeftSec <= 0 &&
+          fastWallPinRevLeftSec <= 0 &&
           (act.tag === "pos:mpc_clearance_hold" || act.tag === "pos:mpc_rear_peek") &&
           act.r2 <= 0.01 &&
           act.l2 <= 0.01 &&
           bev &&
           notZeroGridHold &&
-          deadStoppedHoldMotion
+          (deadStoppedHoldMotion || closeRoofHoldStillNow)
         );
         const holdPhysicallyMovedNow = Boolean(
           (hasMm && mmDiff >= 2.5 && (!hasFlow || flowMag >= 0.008)) ||
@@ -1820,6 +2000,19 @@
           globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
           holdFreezeRevLeftSec = 0.0;
           holdFreezeFwdLeftSec = 0.0;
+          closeRoofCreepLeftSec = 0.0;
+          closeRoofCreepAttempts = 0;
+        } else if (closeRoofCreepLeftSec > 0) {
+          closeRoofCreepLeftSec = Math.max(0.0, closeRoofCreepLeftSec - dt);
+          if (closeRoofEvidenceNow && !wantedNow && !blueFlashLatched) {
+            act.lx = closeRoofCreepSteer;
+            act.r2 = 0.28;
+            act.l2 = 0.0;
+            act.buttons = [];
+            act.tag = "pos:close_roof_fwd_creep";
+          } else {
+            closeRoofCreepLeftSec = 0.0;
+          }
         } else if (holdFreezeFwdLeftSec > 0) {
           holdFreezeFwdLeftSec = Math.max(0.0, holdFreezeFwdLeftSec - dt);
           if (openFwdHoldClearNow) {
@@ -1833,7 +2026,7 @@
           }
         } else if (holdFreezeRevLeftSec > 0) {
           holdFreezeRevLeftSec = Math.max(0.0, holdFreezeRevLeftSec - dt);
-          if (revClrHoldNow >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
+          if (revClrHoldNow >= 1.8 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
             act.lx = holdFreezeRevSteer;
             act.r2 = 0.0;
             act.l2 = 0.28;
@@ -1846,6 +2039,12 @@
           const nextHoldFreezeSec = (Number(globalThis.__V230_HOLD_FREEZE_SEC__) || 0.0) + dt;
           globalThis.__V230_HOLD_FREEZE_SEC__ = nextHoldFreezeSec;
           const holdAttNow = Number(globalThis.__V230_HOLD_REV_ATTEMPTS__) || 0;
+          const canCloseRoofCreepNow = Boolean(
+            closeRoofEvidenceNow &&
+            closeRoofHoldStillNow &&
+            closeRoofCreepCooldownSec <= 0 &&
+            closeRoofCreepAttempts < 2
+          );
           if ((nextHoldFreezeSec + 1e-6) >= 2.20 && openFwdHoldClearNow) {
             const arcSteer7H = [-1.0, -0.6667, -0.3333, 0.0, 0.3333, 0.6667, 1.0];
             let bestFwdSteerH = Number.isFinite(Number(bev.bestArcSteer)) ? clamp(Number(bev.bestArcSteer), -1.0, 1.0) : 0.0;
@@ -1870,7 +2069,21 @@
             act.l2 = 0.0;
             act.buttons = [];
             act.tag = "pos:mpc_open_arc_escape";
-          } else if ((nextHoldFreezeSec + 1e-6) >= 2.20 && holdAttNow < 2 && revClrHoldNow >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
+          } else if ((nextHoldFreezeSec + 1e-6) >= 1.00 && canCloseRoofCreepNow) {
+            const hoodBiasH = uhRightHold - uhLeftHold;
+            closeRoofCreepSteer = Math.abs(hoodBiasH) >= 0.20
+              ? clamp(hoodBiasH * 0.65, -0.45, 0.45)
+              : clamp(navSteer * 0.35, -0.35, 0.35);
+            closeRoofCreepLeftSec = Math.max(0.0, 1.50 - dt);
+            closeRoofCreepCooldownSec = 4.5;
+            closeRoofCreepAttempts++;
+            globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
+            act.lx = closeRoofCreepSteer;
+            act.r2 = 0.28;
+            act.l2 = 0.0;
+            act.buttons = [];
+            act.tag = "pos:close_roof_fwd_creep";
+          } else if (!canCloseRoofCreepNow && (nextHoldFreezeSec + 1e-6) >= 2.20 && holdAttNow < 2 && revClrHoldNow >= 1.8 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
             let bestRevIdxH = 1;
             let bestRevValH = -1.0;
             if (Array.isArray(bev.revArcClearM) && bev.revArcClearM.length >= 3) {
@@ -1957,26 +2170,34 @@
       // =====================================================================
       // SINGLE UN-BYPASSABLE FINAL BEV SAFETY CBF (`bev_safety_cbf.js`)
       // =====================================================================
+      const isCloseRoofCreepNow = Boolean(
+        act.tag === "pos:close_roof_fwd_creep" &&
+        bev &&
+        bev.l5ContactLocked !== true &&
+        readFinite(bev.frontStaticMax, 0.0) < 0.25 &&
+        act.r2 > 0.01 && act.r2 <= 0.30 && act.l2 <= 0.01
+      );
       let cbfHardR2Cap = 1.0;
       if (CBF && typeof CBF.computeFinalBevSafetyCBF === "function" && bev) {
         const canBrakeFwdCbf = Boolean(
+          !phantomZeroSpeedSup &&
           (!hasMm || mmDiff >= 3.0) &&
           motion >= 2.5 &&
-          ((!hasFlow || flowMag >= 0.012) || (hasMm && mmDiff >= 5.0 && egoInfo.egoSpeed >= 0.14 && flowMag >= 0.006))
+          ((!hasFlow || flowMag >= 0.012) || (hasMm && mmDiff >= 5.0 && effEgoSpeedSup >= 0.14 && flowMag >= 0.006))
         );
         const cbfOut = CBF.computeFinalBevSafetyCBF({
           bev: bev,
           state: cbfState,
           dt: dt,
           hasEgoField: egoInfo.hasEgoField,
-          egoSpeed: egoInfo.egoSpeed,
+          egoSpeed: effEgoSpeedSup,
           actLx: act.lx,
           actR2: act.r2,
           actL2: act.l2,
           canBrakeFwd: canBrakeFwdCbf,
           fwdBrakeCooldownSec: fwdBrakeCooldownSec,
-          isExempt: Boolean(isActualBayHoming || (isMpcRevOrPeek && act.r2 <= 0.05)),
-          allowForwardExempt: isActualBayHoming,
+          isExempt: Boolean(isActualBayHoming || isCloseRoofCreepNow || (isMpcRevOrPeek && act.r2 <= 0.05)),
+          allowForwardExempt: Boolean(isActualBayHoming || isCloseRoofCreepNow),
           hardResetState: isActualBayHoming,
         });
         cbfHardR2Cap = cbfOut.r2Cap;
@@ -2008,7 +2229,7 @@
       } else if (!isMpcRevOrPeek) {
         fwdBrakePulseSec = Math.max(0.0, fwdBrakePulseSec - dt * 2.0);
       }
-      if (!isActualBayHoming && cbfHardR2Cap < 1.0 && act.r2 > cbfHardR2Cap) {
+      if (!isActualBayHoming && !isCloseRoofCreepNow && cbfHardR2Cap < 1.0 && act.r2 > cbfHardR2Cap) {
         act.r2 = cbfHardR2Cap;
       }
 

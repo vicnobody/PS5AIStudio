@@ -642,6 +642,22 @@
       boardOwnOrHeavySec = 0;
     }
 
+    // FSM v230o (#2630): Pin active `"car"` bevTarget beacon stably across `steal_hold_tri` / `lockpick_wait_ring` /
+    // `steal_hold_tri_retry` / `pos:steal_key_clone_tri` so `bevTarget` NEVER flickers to a background car mid-steal!
+    const pinnedStealBevTarget = (
+      globalThis.__FSM_BEV_TARGET__ &&
+      typeof globalThis.__FSM_BEV_TARGET__ === "object" &&
+      globalThis.__FSM_BEV_TARGET__.active === true &&
+      globalThis.__FSM_BEV_TARGET__.kind === "car"
+    ) ? Object.assign({}, globalThis.__FSM_BEV_TARGET__) : null;
+    function withPinnedStealTarget(actObj) {
+      if (pinnedStealBevTarget && (!ctx.obs || ctx.obs.s1 !== "in_vehicle")) {
+        globalThis.__FSM_BEV_TARGET__ = pinnedStealBevTarget;
+        actObj.bevTarget = pinnedStealBevTarget;
+      }
+      return actObj;
+    }
+
     // v170-keyclone-rring (#1369/#1372/#1373) + FSM v225l (#2375 P0 #1 — E296 c01 Macan `△ 複製鑰匙` cure!):
     // Whenever `複製鑰匙` / `鑰匙複製器` is detected, ALWAYS use `△` (`triangle`) ONLY and HARD-VETO `□` (`steal_break_window`)!
     // Right after `pos:steal_key_clone_tri` opens the `(R)` lockpick ring (`LOCKPICK_RING_SIG >= 0.45 || tdScore >= 0.55 || qteCls >= 1`),
@@ -971,7 +987,7 @@
         let kcHold = 0;
         const kcHoldCap = kcTry === 0 ? 2.4 : 1.8;
         while (kcHold < kcHoldCap && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
-          yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" };
+          yield withPinnedStealTarget({ buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" });
           const dtK = stepDt(ctx.obs);
           kcHold += dtK;
           sampleKeyCloneOcrFlags(ctx.obs);
@@ -982,7 +998,7 @@
         let kcSettle = 0;
         while (kcSettle < 1.6 && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
           if (hasKeyCloneRingNow(ctx).open) break;
-          yield { buttons: [], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_settle" };
+          yield withPinnedStealTarget({ buttons: [], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_settle" });
           const dtK2 = stepDt(ctx.obs);
           kcSettle += dtK2;
           sampleKeyCloneOcrFlags(ctx.obs);
@@ -1147,7 +1163,7 @@
         const mh = Number(ctx.obs.motion) || 0;
         if (mh > maxDoorApproachMotion) maxDoorApproachMotion = mh;
         sampleTriMotion(ctx.obs);
-        yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
+        yield withPinnedStealTarget({ buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" });
         const dt = stepDt(ctx.obs);
         t += dt;
         sampleTriMotion(ctx.obs);
@@ -1165,7 +1181,7 @@
         if (m > maxMotionAfterHoldTri) maxMotionAfterHoldTri = m;
         if (m > maxDoorApproachMotion) maxDoorApproachMotion = m;
         sampleTriMotion(ctx.obs);
-        yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_settle" };
+        yield withPinnedStealTarget({ buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_settle" });
         const dt = stepDt(ctx.obs);
         t += dt;
         sampleTriMotion(ctx.obs);
@@ -1561,7 +1577,7 @@
       let rtTri = 0;
       const rtTriCap = Math.min(1.35, Math.max(0.05, Number(o.holdTriSec) || 1.35));
       while (rtTri < rtTriCap && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
-        yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri_retry" };
+        yield withPinnedStealTarget({ buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri_retry" });
         const dtr1 = stepDt(ctx.obs);
         rtTri += dtr1;
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
@@ -1574,7 +1590,7 @@
       const rtSetCap = Math.min(0.55, Math.max(0.05, Number(o.holdSettleSec) || 0.55));
       while (rtSet < rtSetCap && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
-        yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_retry_settle" };
+        yield withPinnedStealTarget({ buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_retry_settle" });
         const dtr2 = stepDt(ctx.obs);
         rtSet += dtr2;
         if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
@@ -1643,7 +1659,7 @@
       let kcRetryHold = 0;
       const kcRetryHoldCap = 2.2;
       while (kcRetryHold < kcRetryHoldCap && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
-        yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" };
+        yield withPinnedStealTarget({ buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" });
         const dtKr = stepDt(ctx.obs);
         kcRetryHold += dtKr;
         sampleKeyCloneOcrFlags(ctx.obs);
@@ -1652,7 +1668,7 @@
       let kcRetrySettle = 0;
       while (kcRetrySettle < 1.5 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
         if (hasKeyCloneRingNow(ctx).open) break;
-        yield { buttons: [], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_settle" };
+        yield withPinnedStealTarget({ buttons: [], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_settle" });
         const dtKs = stepDt(ctx.obs);
         kcRetrySettle += dtKs;
         sampleKeyCloneOcrFlags(ctx.obs);
@@ -2277,6 +2293,10 @@
       };
     }
 
+    // Clear on-foot spatial memory & car beacon cleanly upon boarding (`car_stolen`)!
+    globalThis.__FSM_BEV_TARGET__ = null;
+    globalThis.__FSM_REMEMBERED_CARS__ = [];
+    globalThis.__FSM_BLACKLISTED_CARS__ = [];
     const sawTallBoxyBoardOut = Boolean(boardTallHintSec >= 0.60 || (lockpickRes && lockpickRes.sawTallBoxyDuringBoard));
     // Phase 5: steal_k3_hotwire (if ctx.flags.k3NeedsHotwire && toggles.hotwireK3)
     const needsK3 = Boolean((ctx.flags && ctx.flags.k3NeedsHotwire) || o.forceHotwire);

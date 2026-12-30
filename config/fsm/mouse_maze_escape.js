@@ -922,6 +922,7 @@
     let pivotDirLock = -grid.handedness;
     let allBlockedSec = 0.0;
     let noseFenceBlockedSec = 0.0;
+    const allowDryLandSquareVault = Boolean(c.enableDryLandSquareVault === true);
     let vaultCount = 0;
     let vaultCooldownSec = 0.0;
     let vaultLeftSec = 0.0;
@@ -1269,8 +1270,8 @@
         pitchCureDir = 0;
       }
 
-      // Optional single low-obstacle vault (`stage: "qte_mash_square"`, 0 K6 masks!) if boxed on all 3 sides >= 2.0s
-      if (vaultLeftSec > 0) {
+      // Optional single low-obstacle vault (`stage: "qte_mash_square"`, 0 K6 masks!) — OFF by default in FSM v230o (#2629 #1)
+      if (allowDryLandSquareVault && vaultLeftSec > 0) {
         vaultLeftSec = Math.max(0.0, vaultLeftSec - dt);
         yield {
           lx: 0,
@@ -1387,6 +1388,7 @@
         noseFenceBlockedSec = Math.max(0.0, noseFenceBlockedSec - dt * 2.0);
       }
       const wantVaultNow = Boolean(
+        allowDryLandSquareVault &&
         !decision.waterDanger &&
         vaultCooldownSec <= 0 &&
         vaultCount < 2 && (
