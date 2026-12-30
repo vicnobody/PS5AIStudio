@@ -3212,6 +3212,16 @@
       if (obsF.s1 === "loading" || obsF.s1 === "cutscene" || obsF.s1 === "menu" || obsF.s1 === "map") return false;
       if (postLoadingGraceLeftSec > 0) return false;
       if (isOwnRedSuvNearbyOnFootMission(obsF)) return false;
+      // FSM v230h.3 (#2503 P1 #2 — E308 c05 t=52.4s `pos:escape_flipped_car_tri` on foot beside parked pickup cure!):
+      // When genuinely on foot (`s1 === "on_foot"`, `!causalVehicleLatched`, `!engineRunning`) right beside a close
+      // parked vehicle (`egoCarVisible === true && egoCarCoverage >= 0.25`), NEVER emit blind `pos:escape_flipped_car_tri`!
+      // Preserves genuine dark-car/upside-down/e-scooter traps (`egoCarVisible === false`).
+      if (obsF.s1 === "on_foot" && !causalVehicleLatched && obsF.engineRunning !== true) {
+        const trF = (obsF.traffic && typeof obsF.traffic === "object") ? obsF.traffic : null;
+        if (trF && trF.egoCarVisible === true && (Number(trF.egoCarCoverage) || 0) >= 0.25) {
+          return false;
+        }
+      }
       return true;
     }
     function isPostLoadingRespawnInVehFlicker(obsPl) {
@@ -6919,14 +6929,14 @@
               (ctx.obs.route && ctx.obs.route.destInMinimap === true && Number(ctx.obs.route.destDistNorm || 1.0) <= 0.65)
             )
           );
-          // v144-pit170 (#1173 E170 c02 f=2936) + v160-pit187 (#1284 E187 c01->c04): When a BRAND-NEW car was just stolen
-          // after walking on foot (`>=4.0s`) OR showed `egoTallBoxy`/`redHue` during boarding, NEVER let stale leftover
-          // `gps=1.00` skip the Pay 'n' Spray Map-Card audit! Force 1 clean Map-Card audit to enforce Iron Laws #1, #2, and #3!
+          // v144-pit170 (#1173) + v160-pit187 (#1284) + FSM v230h.3 (#2503 P1 #3 — E308 c09..c10 Iron Law #1 fresh-car audit!):
+          // Whenever a BRAND-NEW car was just stolen (`stoleThisCycle`) and has NOT yet passed Pay 'n' Spray Map-Card
+          // confirmation (`!summary.stolenSedanConfirmed && !__CONFIRMED_STOLEN_SEDAN_IN_SEAT__`), NEVER let a stale
+          // leftover GPS route from a previous abandoned car skip the Pay 'n' Spray sellability check!
           const needFreshCarMapCardAudit = Boolean(
             stoleThisCycle &&
             !summary.stolenSedanConfirmed &&
-            !globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ &&
-            (stoleSawTallBoxy || stoleSawRedHue || stoleAfterOnFootSec >= 4.0)
+            !globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__
           );
           if (alreadyHasRouteNow && !needFreshCarMapCardAudit) {
             summary.payNSprayMarked = true;

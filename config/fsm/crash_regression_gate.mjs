@@ -6988,6 +6988,191 @@ function runFixture49E307DarkMenuAndHeadlightCoast() {
   ]);
 }
 
+function runFixture50E308DeadZoneFlippedTriFreshCar() {
+  const rows = loadFixtureRows("50_e308_c07_fs0957_deadzone_c05_flipped_tri.jsonl.gz");
+  const c07Rows = rows.filter((r) => r.slice === "e308_c07_fs0957_open_deadzone");
+  const c10Rows = rows.filter((r) => r.slice === "e308_c10_alley_hold_open_rear");
+  const c05Rows = rows.filter((r) => r.slice === "e308_c05_onfoot_pickup_flipped_tri");
+  const stats = {
+    r2l2: 0, k6: 0, nan: 0,
+    c07FirstEscapeSec: null,
+    c07OpenEscapeTicks: 0,
+    c07Blk225: 0,
+    c10FirstRevSec: null,
+    c10RevTicks: 0,
+    c10MaxBurstSec: 0,
+    c10Blk225: 0,
+    wallCloseR2Leaks: 0,
+    c05FlippedTriTicks: 0,
+    freshCarForcedAudit: false,
+    rumpoTypoRejected: false,
+  };
+
+  // Part 50A: Real E308 c07 `fs=0.957` open-forward (`fwd=6.25, cmd=6.25, !blk, rev=4.0`) persistent-grid `mpc_clearance_hold` dead-zone -> escapes forward <= 2.5s!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const g07 = new Uint8Array(112 * 64).fill(15);
+    // Persistent pickup cab/toolbox wall cells at bumper so grid MPC returns `pos:mpc_clearance_hold` while DWA is 6.25m open!
+    for (let c = 24; c <= 40; c++) { g07[85 * 64 + c] = 80; g07[86 * 64 + c] = 80; }
+    for (let rIdx = 72; rIdx <= 96; rIdx++) { g07[rIdx * 64 + 26] = 80; g07[rIdx * 64 + 38] = 80; }
+    const gen7 = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let i = 0; i < c07Rows.length; i++) {
+      const r = c07Rows[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        gpsDetected: true, bev: Object.assign({}, r.bev25cm, { grid: g07, gridH: 112, gridW: 64 }),
+      });
+      ctx.obs = obs;
+      const st = gen7.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:mpc_open_arc_escape" && Number(act.r2 || 0) > 0.10) {
+        if (stats.c07FirstEscapeSec === null) stats.c07FirstEscapeSec = Number((i * 0.05).toFixed(2));
+        stats.c07OpenEscapeTicks++;
+      }
+      if (obs.bev && obs.bev.cmdArcBlocked === true && Number(obs.bev.cmdArcClearM) <= 2.25 && Number(act.r2 || 0) > 0.05) stats.c07Blk225++;
+    }
+  }
+
+  // Part 50B: Real E308 c10 `130 ft` tight alley `mpc_clearance_hold` (`bfc=1.25..2.0m`, `rev=2.0..3.0m`) -> reverses out <= 2.8s & honors <= 2.40s burst cap!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const g10 = new Uint8Array(112 * 64).fill(15);
+    for (let c = 20; c <= 44; c++) g10[74 * 64 + c] = 80;
+    for (let rIdx = 70; rIdx <= 96; rIdx++) { g10[rIdx * 64 + 27] = 80; g10[rIdx * 64 + 37] = 80; }
+    const gen10 = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    let burst10 = 0;
+    for (let i = 0; i < c10Rows.length; i++) {
+      const r = c10Rows[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        gpsDetected: true, bev: Object.assign({}, r.bev25cm, { grid: g10, gridH: 112, gridW: 64 }),
+      });
+      ctx.obs = obs;
+      const st = gen10.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (Number(act.l2 || 0) > 0.05 && String(act.tag || "").indexOf("reverse") >= 0) {
+        if (stats.c10FirstRevSec === null) stats.c10FirstRevSec = Number((i * 0.05).toFixed(2));
+        stats.c10RevTicks++;
+        burst10 += 0.05;
+        if (burst10 > stats.c10MaxBurstSec) stats.c10MaxBurstSec = Number(burst10.toFixed(2));
+      } else {
+        burst10 = 0;
+      }
+      if (obs.bev && obs.bev.cmdArcBlocked === true && Number(obs.bev.cmdArcClearM) <= 2.25 && Number(act.r2 || 0) > 0.05) stats.c10Blk225++;
+    }
+  }
+
+  // Part 50C: Negative Safety Check — genuine close wall (`cmd=1.5m, bfc=1.5m, blk=true, rev=0.5m`) MUST emit 0 forward `r2 > 0.05`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gW = new Uint8Array(112 * 64).fill(15);
+    for (let c = 18; c <= 46; c++) { gW[76 * 64 + c] = 80; gW[98 * 64 + c] = 80; }
+    const genW = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let i = 0; i < 80; i++) {
+      const obs = {
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.01, flowMagMean: 0.002, egoSpeed: 0.0,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid: gW, gridH: 112, gridW: 64,
+          bestFwdClearM: 1.5, cmdArcClearM: 1.5, cmdArcBlocked: true, frontStaticMax: 0.96, staticCells: 2200,
+          fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5], bestRevClearM: 0.5, revArcClearM: [0.5, 0.5, 0.5],
+        },
+      };
+      ctx.obs = obs;
+      const st = genW.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (Number(act.r2 || 0) > 0.05) stats.wallCloseR2Leaks++;
+    }
+  }
+
+  // Part 50D: Real E308 c05 on-foot beside parked pickup -> ZERO `pos:escape_flipped_car_tri`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    sandbox.registerSkill("lock_and_approach_target", function* () {
+      return { ok: false, reason: "suspected_seated_in_vehicle", suspectedInVehicle: true };
+    });
+    const gen5 = skills.get("steal_and_sell_car")(ctx, {
+      continuous: false, useLockAndApproachSkill: true, maxSearchAttempts: 1, autoMarkPayNSpray: false,
+    });
+    for (let i = 0; i < c05Rows.length; i++) {
+      const r = c05Rows[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "on_foot", engineRunning: false, bev: r.bev25cm,
+      });
+      ctx.obs = obs;
+      const st = gen5.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:escape_flipped_car_tri") stats.c05FlippedTriTicks++;
+    }
+  }
+
+  // Part 50E: Iron Law #1 fresh-car sellability re-check (`stoleThisCycle` with stale leftover `gps=1.0` forces `set_paynspray_waypoint`!) + `威皮 溜波` Rumpo OCR typo rejection!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const C = sandbox.__FSM_DRIVING_CORE__;
+    const clsRumpo = C.inspectEgoVehicleClass({ v3LiveOCRSample: ["威皮 溜波"] });
+    stats.rumpoTypoRejected = Boolean(clsRumpo && clsRumpo.unsellableCommercial === true);
+    let wpForced = false;
+    sandbox.registerSkill("lock_and_approach_target", function* () { return { ok: true, reason: "target_docked" }; });
+    sandbox.registerSkill("steal_car", function* () { return { ok: true, reason: "car_stolen", stolen: true }; });
+    sandbox.registerSkill("set_paynspray_waypoint", function* (_c, cfgW) {
+      if (cfgW && cfgW.force === true) wpForced = true;
+      return { ok: true, reason: "waypoint_marked" };
+    });
+    sandbox.registerSkill("opt_a_toggle_shield", function* () { return { ok: true, reason: "duration_complete" }; });
+    const genM = skills.get("steal_and_sell_car")(ctx, {
+      continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxDriveSlices: 1, postStealGetawaySec: 0,
+    });
+    for (let i = 0; i < 60; i++) {
+      const obs = {
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)),
+        s1: i < 2 ? "on_foot" : "in_vehicle",
+        engineRunning: i >= 2,
+        minimapGpsConf: 1.0, gpsDetected: true,
+        route: { active: true, destInMinimap: false, destDistNorm: 0.8 },
+        traffic: { egoCarVisible: i >= 2, egoCarCoverage: i >= 2 ? 0.72 : 0.0 },
+      };
+      ctx.obs = obs;
+      const st = genM.next();
+      if (st.done) break;
+      checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+    }
+    stats.freshCarForcedAudit = wpForced;
+  }
+  return stats;
+}
+
+// Gate 50 (MILESTONE!): FSM v230h.3 Real E308 c07 `fs=0.957` Hold Dead-Zone + c10 Alley Hold + c05 Flipped-Tri + Iron Law #1 Fresh-Car Audit
+{
+  const m = runFixture50E308DeadZoneFlippedTriFreshCar();
+  evaluateGate("50", "E308 c07 fs0.957 deadzone + c10 + c05 + IL1", m, [
+    ["c07FirstEscapeSec <= 2.5", m.c07FirstEscapeSec !== null && m.c07FirstEscapeSec <= 2.5, `got ${m.c07FirstEscapeSec}s`],
+    ["c07OpenEscapeTicks >= 15", m.c07OpenEscapeTicks >= 15, `got ${m.c07OpenEscapeTicks}`],
+    ["c07Blk225 == 0", m.c07Blk225 === 0, `got ${m.c07Blk225}`],
+    ["c10FirstRevSec <= 2.8", m.c10FirstRevSec !== null && m.c10FirstRevSec <= 2.8, `got ${m.c10FirstRevSec}s`],
+    ["c10RevTicks >= 15", m.c10RevTicks >= 15, `got ${m.c10RevTicks}`],
+    ["c10MaxBurstSec <= 2.40", m.c10MaxBurstSec <= 2.40, `got ${m.c10MaxBurstSec}s`],
+    ["c10Blk225 == 0", m.c10Blk225 === 0, `got ${m.c10Blk225}`],
+    ["wallCloseR2Leaks == 0", m.wallCloseR2Leaks === 0, `got ${m.wallCloseR2Leaks}`],
+    ["c05FlippedTriTicks == 0", m.c05FlippedTriTicks === 0, `got ${m.c05FlippedTriTicks}`],
+    ["freshCarForcedAudit == true", m.freshCarForcedAudit === true, `got ${m.freshCarForcedAudit}`],
+    ["rumpoTypoRejected == true", m.rumpoTypoRejected === true, `got ${m.rumpoTypoRejected}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -7091,6 +7276,8 @@ for (const r of results) {
     detail = `c03[burst=${m.c03MaxBurstSec}s,15s=${m.c03Max15sRevSec}s,rev=${m.c03RevTicks},blk=${m.c03Blk225}] c06[1stRev=${m.c06FirstRevSec}s,rev=${m.c06RevTicks}(L=${m.c06RevLeftSteerTicks}),bail=${m.c06BailoutReason}] c02[stp=${m.c02RailSteps},pp=${m.c02RailPingPongs},ok=${m.c02MenuOk}] c04[r2=${m.c04OnFootR2Ticks},spr=${m.c04SprintTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "49") {
     detail = `c05[deb=${m.c05MenuDebounceTicks},ex=${m.c05ExitedMenu},rev=${m.c05RevEscapeTicks},blk=${m.c05Blk225}] neg[p=${m.pauseExitedMenu}(${m.pauseDriveTicks}),sh=${m.shopExitedMenu}(${m.shopDriveTicks}),cv=${m.cvPauseExitedMenu}] c09[cst=${m.c09CoastTicks},drv=${m.c09DriveTicks},mvBrk=${m.movingCarBraked}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "50") {
+    detail = `c07[1st=${m.c07FirstEscapeSec}s,esc=${m.c07OpenEscapeTicks},blk=${m.c07Blk225}] c10[1stRev=${m.c10FirstRevSec}s,rev=${m.c10RevTicks},burst=${m.c10MaxBurstSec}s] wallR2=${m.wallCloseR2Leaks} c05Tri=${m.c05FlippedTriTicks} il1[aud=${m.freshCarForcedAudit},rmp=${m.rumpoTypoRejected}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

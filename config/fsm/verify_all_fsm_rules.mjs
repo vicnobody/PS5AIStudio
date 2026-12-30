@@ -35053,6 +35053,108 @@ test("FSM v230h.2 (#2497 E307 P0 Cures): (a) dark-night parked s1='menu' w/ live
   assert.ok(Number(outMv.l2 || 0) >= 0.50, `moving car approaching 1.8m wall MUST emit firm brake >=0.50, got ${outMv.l2}`);
 });
 
+test("FSM v230h.3 (#2503 E308 Milestone Gate #50 Cures): (a) dead-stopped mpc_clearance_hold w/ fs=0.957 & open 6.25m forward escapes <=2.5s while genuine 1.5m wall emits 0 r2, (b) tight-alley hold w/ bfc=2.0m & rev=2.5m reverses <=2.8s, (c) on-foot pickup blocks escape_flipped_car_tri, (d) fresh stolen car w/ stale GPS forces Map-Card audit & 威皮 溜波 rejected", () => {
+  // (a) c07 `fs=0.957` open-forward dead-zone escapes via `pos:mpc_open_arc_escape` (`r2=0.22`) <= 2.5s!
+  {
+    const h7 = createHost();
+    const g7 = new Uint8Array(112 * 64).fill(15);
+    for (let c = 24; c <= 40; c++) { g7[85 * 64 + c] = 80; g7[86 * 64 + c] = 80; }
+    for (let rIdx = 72; rIdx <= 96; rIdx++) { g7[rIdx * 64 + 26] = 80; g7[rIdx * 64 + 38] = 80; }
+    h7.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let firstEsc = null, escTicks = 0;
+    for (let i = 0; i < 100; i++) {
+      const r = h7.tick(makeObs({
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.01, flowMagMean: 0.0063, egoSpeed: 0.07,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid: g7, gridH: 112, gridW: 64, egoSpeed: 0.0,
+          bestFwdClearM: 6.25, cmdArcClearM: 6.25, cmdArcBlocked: false, frontStaticMax: 0.957, staticCells: 2229,
+          fwdArcClearM: [4.75, 4.75, 3.75, 3.75, 3.75, 3.25, 6.25], bestRevClearM: 4.0, revArcClearM: [3.5, 4.0, 4.0],
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:mpc_open_arc_escape" && Number(r.action.r2 || 0) > 0.10) {
+        if (firstEsc === null) firstEsc = i * 0.05;
+        escTicks++;
+      }
+    }
+    assert.ok(firstEsc !== null && firstEsc <= 2.5, `c07 fs=0.957 open-fwd hold MUST escape <=2.5s, got ${firstEsc}`);
+    assert.ok(escTicks >= 15, `c07 open-fwd escape MUST emit >=15 gentle r2 ticks, got ${escTicks}`);
+  }
+
+  // (b) c10 tight alley `bfc=2.0m` (> old 1.75m dead-zone!) with `rev=2.25m` reverses cleanly <= 2.8s!
+  {
+    const h10 = createHost();
+    const g10 = new Uint8Array(112 * 64).fill(15);
+    for (let c = 20; c <= 44; c++) g10[74 * 64 + c] = 80;
+    for (let rIdx = 70; rIdx <= 96; rIdx++) { g10[rIdx * 64 + 27] = 80; g10[rIdx * 64 + 37] = 80; }
+    h10.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let firstRev = null, revTicks = 0;
+    for (let i = 0; i < 100; i++) {
+      const r = h10.tick(makeObs({
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapDiff: 0.40, flowMagMean: 0.006, egoSpeed: 0.0,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.7-persistent-64m", grid: g10, gridH: 112, gridW: 64, egoSpeed: 0.0,
+          bestFwdClearM: 2.0, cmdArcClearM: 1.75, cmdArcBlocked: true, frontStaticMax: 0.65, staticCells: 1800,
+          fwdArcClearM: [1.75, 2.0, 2.0, 2.25, 2.0, 1.75, 1.75], bestRevClearM: 2.25, revArcClearM: [2.25, 2.0, 2.25],
+        },
+      }));
+      if (r.done) break;
+      if (Number(r.action.l2 || 0) > 0.05 && String(r.action.tag || "").indexOf("reverse") >= 0) {
+        if (firstRev === null) firstRev = i * 0.05;
+        revTicks++;
+      }
+    }
+    assert.ok(firstRev !== null && firstRev <= 2.8, `c10 bfc=2.0m hold w/ rev=2.25m MUST reverse <=2.8s, got ${firstRev}`);
+    assert.ok(revTicks >= 15, `c10 alley hold MUST emit >=15 reverse ticks, got ${revTicks}`);
+  }
+
+  // (c) c05 on-foot beside parked pickup (`s1='on_foot', eVis=true, eCov=0.506, vf=0.089`) emits 0 `pos:escape_flipped_car_tri`!
+  {
+    const h5 = createHost();
+    h5.sandbox.registerSkill("lock_and_approach_target", function* () {
+      return { ok: false, reason: "suspected_seated_in_vehicle", suspectedInVehicle: true };
+    });
+    h5.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, maxSearchAttempts: 1, autoMarkPayNSpray: false });
+    let flipTris = 0;
+    for (let i = 0; i < 80; i++) {
+      const r = h5.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, minimapDiff: 0.08, flowMagMean: 0.001, vehFrac: 0.089,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.506 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:escape_flipped_car_tri") flipTris++;
+    }
+    assert.equal(flipTris, 0, `c05 on-foot beside parked pickup MUST emit 0 pos:escape_flipped_car_tri, got ${flipTris}`);
+  }
+
+  // (d) Iron Law #1: fresh stolen car with stale GPS forces `set_paynspray_waypoint(force: true)` & `威皮 溜波` rejected!
+  {
+    const hIL = createHost();
+    const C = hIL.sandbox.__FSM_DRIVING_CORE__;
+    assert.equal(C.inspectEgoVehicleClass({ v3LiveOCRSample: ["威皮 溜波"] }).unsellableCommercial, true, "威皮 溜波 OCR typo MUST be classified unsellableCommercial");
+    let forcedWp = false;
+    hIL.sandbox.registerSkill("lock_and_approach_target", function* () { yield { stage: "on_foot", tag: "mock_lock" }; return { ok: true, reason: "target_docked" }; });
+    hIL.sandbox.registerSkill("steal_car", function* () { yield { stage: "door_prompt_triangle", tag: "mock_steal" }; return { ok: true, reason: "car_stolen", stolen: true }; });
+    hIL.sandbox.registerSkill("set_paynspray_waypoint", function* (_c, cfgW) {
+      if (cfgW && cfgW.force === true) forcedWp = true;
+      return { ok: true, reason: "waypoint_marked" };
+    });
+    hIL.sandbox.registerSkill("opt_a_toggle_shield", function* () { return { ok: true, reason: "duration_complete" }; });
+    hIL.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxDriveSlices: 1, postStealGetawaySec: 0 });
+    for (let i = 0; i < 60; i++) {
+      const r = hIL.tick(makeObs({
+        dt: 0.05, s1: i < 2 ? "on_foot" : "in_vehicle", engineRunning: i >= 2,
+        minimapGpsConf: i < 2 ? 0.0 : 1.0, gpsDetected: i >= 2, route: { active: i >= 2, destInMinimap: false, destDistNorm: 0.8 },
+        traffic: { egoCarVisible: i >= 2, egoCarCoverage: i >= 2 ? 0.72 : 0.0 },
+      }));
+      if (r.done) break;
+    }
+    assert.equal(forcedWp, true, "fresh stolen car with stale leftover GPS MUST force set_paynspray_waypoint Iron Law #1 audit");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

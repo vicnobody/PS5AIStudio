@@ -362,6 +362,8 @@
     let wheelStopRevCooldownSec = 0.0;
     let holdFreezeRevLeftSec = 0.0;
     let holdFreezeRevSteer = 0.0;
+    let holdFreezeFwdLeftSec = 0.0;
+    let holdFreezeFwdSteer = 0.0;
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
 
@@ -419,6 +421,8 @@
       wheelStopRevCooldownSec = 0.0;
       holdFreezeRevLeftSec = 0.0;
       holdFreezeRevSteer = 0.0;
+      holdFreezeFwdLeftSec = 0.0;
+      holdFreezeFwdSteer = 0.0;
     }
 
     function clearAllVehicleAndDeadEngineLatches() {
@@ -1566,34 +1570,70 @@
           }
         }
 
-        // FSM v230h.1 (#2484 P0 #3 — E306 c06 t=35..75s 40s `mpc_clearance_hold` freeze with `rev=2.5m` open behind!):
-        // When MPC freezes dead-stopped in `pos:mpc_clearance_hold` (`r2=0, l2=0, bfc<=1.75m, mmd<0.85, flow<0.009`)
-        // because inflated 2.36m grid padding brushes a side mirror/fence post while Swift Metal BEV DWA confirms
-        // rear escape (`bestRevClearM >= 2.0m`), execute a clean 1.6s `pos:mpc_gentle_reverse` (`l2=0.28`) along the
-        // best open `revArcClearM` arc (governed by the shared `2.25s` burst / `0.75s` cooldown / `3.90s/15s` cap!).
+        // FSM v230h.1 (#2484 P0 #3) + FSM v230h.3 (#2503 P0 #1 — E308 c07 `fs=0.957` dead-zone & c10 tight-alley hold cure!):
+        // Eliminate the dead-zone between `fs < 0.50` (MPC forward crawl) and `bfc <= 1.75m` (open-rear reverse)!
+        // Whenever dead-stopped in `pos:mpc_clearance_hold` (`>= 2.20s`, `!hasDynThreatHold`, `flow < 0.009`, `mmd < 0.85`
+        // or stationary `flow < 0.0075 && egoSpeed < 0.05`):
+        //   (a) If `!cmdArcBlocked && cmd >= 5.5m && bfc >= 5.5m` (even when pickup bed/cab causes `fs >= 0.50`!):
+        //       crawl gently forward (`r2=0.22`, `pos:mpc_open_arc_escape`, steered to clearest open arc >= 5.5m;
+        //       STILL strictly governed by un-bypassable `bev_safety_cbf.js` below!).
+        //   (b) Otherwise if `bestRevClearM >= 2.0m` (regardless of `bfc` being 0.5m, 1.5m, 2.0m, or 3.5m!):
+        //       execute `1.60s` `argmax(bev.revArcClearM)` `pos:mpc_gentle_reverse` (`l2=0.28`, respecting shared
+        //       `2.25s` burst / `0.75s` cooldown / `3.90s/15s` cap!).
         const revClrHoldNow = bev ? readFinite(bev.bestRevClearM, 0.0) : 0.0;
         const hasGridCountsHold = Boolean(bev && (bev.staticCells !== undefined || bev.dynCells !== undefined));
         const notZeroGridHold = !hasGridCountsHold || readFinite(bev.staticCells, 0) >= 8 || readFinite(bev.dynCells, 0) >= 2;
-        const stuckHoldOpenRearNow = Boolean(
+        const hasDynThreatHold = Boolean(
+          (mpcRes && mpcRes.debug && mpcRes.debug.hitDyn === true) ||
+          (bev && Number.isFinite(Number(bev.minTtcSec)) && Number(bev.minTtcSec) > 0 && Number(bev.minTtcSec) < 2.5 && readFinite(bev.dynCells, 0) >= 12)
+        );
+        const deadStoppedHoldMotion = Boolean(
+          (!hasFlow || flowMag < 0.009) &&
+          (!hasMm || mmDiff < 0.85 || (hasFlow && flowMag < 0.0075 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.05)))
+        );
+        const openFwdHoldClearNow = Boolean(
+          bev &&
+          !hasDynThreatHold &&
+          bev.cmdArcBlocked !== true &&
+          bevCmdClr >= 5.5 &&
+          bevBfc >= 5.5
+        );
+        const stuckHoldDeadZoneNow = Boolean(
           effectivelySeated &&
           !wantedNow &&
           !blueFlashLatched &&
           !inCloseBayNoLockpick &&
+          !hasDynThreatHold &&
           audioBurnoutRevLeftSec <= 0 &&
           wheelStopRevLeftSec <= 0 &&
-          act.tag === "pos:mpc_clearance_hold" &&
+          (act.tag === "pos:mpc_clearance_hold" || act.tag === "pos:mpc_rear_peek") &&
           act.r2 <= 0.01 &&
           act.l2 <= 0.01 &&
           bev &&
           notZeroGridHold &&
-          bevBfc <= 1.75 &&
-          (!hasFlow || flowMag < 0.009) &&
-          (!hasMm || mmDiff < 0.85)
+          deadStoppedHoldMotion
         );
-        if ((hasMm && mmDiff >= 1.8) || (hasFlow && flowMag >= 0.014) || bevBfc >= 3.0) {
+        const holdPhysicallyMovedNow = Boolean(
+          (hasMm && mmDiff >= 2.5 && (!hasFlow || flowMag >= 0.008)) ||
+          (hasFlow && flowMag >= 0.014) ||
+          (act.tag !== "pos:mpc_clearance_hold" && act.r2 > 0.15)
+        );
+        if (holdPhysicallyMovedNow) {
           globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
           globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
           holdFreezeRevLeftSec = 0.0;
+          holdFreezeFwdLeftSec = 0.0;
+        } else if (holdFreezeFwdLeftSec > 0) {
+          holdFreezeFwdLeftSec = Math.max(0.0, holdFreezeFwdLeftSec - dt);
+          if (openFwdHoldClearNow) {
+            act.lx = holdFreezeFwdSteer;
+            act.r2 = 0.22;
+            act.l2 = 0.0;
+            act.buttons = [];
+            act.tag = "pos:mpc_open_arc_escape";
+          } else {
+            holdFreezeFwdLeftSec = 0.0;
+          }
         } else if (holdFreezeRevLeftSec > 0) {
           holdFreezeRevLeftSec = Math.max(0.0, holdFreezeRevLeftSec - dt);
           if (revClrHoldNow >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
@@ -1605,11 +1645,35 @@
           } else {
             holdFreezeRevLeftSec = 0.0;
           }
-        } else if (stuckHoldOpenRearNow) {
+        } else if (stuckHoldDeadZoneNow) {
           const nextHoldFreezeSec = (Number(globalThis.__V230_HOLD_FREEZE_SEC__) || 0.0) + dt;
           globalThis.__V230_HOLD_FREEZE_SEC__ = nextHoldFreezeSec;
           const holdAttNow = Number(globalThis.__V230_HOLD_REV_ATTEMPTS__) || 0;
-          if ((nextHoldFreezeSec + 1e-6) >= 2.20 && holdAttNow < 2 && revClrHoldNow >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
+          if ((nextHoldFreezeSec + 1e-6) >= 2.20 && openFwdHoldClearNow) {
+            const arcSteer7H = [-1.0, -0.6667, -0.3333, 0.0, 0.3333, 0.6667, 1.0];
+            let bestFwdSteerH = Number.isFinite(Number(bev.bestArcSteer)) ? clamp(Number(bev.bestArcSteer), -1.0, 1.0) : 0.0;
+            if (Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7) {
+              let bestScoreH = -1e9;
+              for (let fhi = 0; fhi < 7; fhi++) {
+                const fClrH = Number(bev.fwdArcClearM[fhi]);
+                if (Number.isFinite(fClrH) && fClrH >= 5.5) {
+                  const scH = fClrH - 0.65 * Math.abs(arcSteer7H[fhi] - navSteer);
+                  if (scH > bestScoreH) {
+                    bestScoreH = scH;
+                    bestFwdSteerH = arcSteer7H[fhi];
+                  }
+                }
+              }
+            }
+            holdFreezeFwdSteer = bestFwdSteerH;
+            holdFreezeFwdLeftSec = Math.max(0.0, 1.40 - dt);
+            globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
+            act.lx = holdFreezeFwdSteer;
+            act.r2 = 0.22;
+            act.l2 = 0.0;
+            act.buttons = [];
+            act.tag = "pos:mpc_open_arc_escape";
+          } else if ((nextHoldFreezeSec + 1e-6) >= 2.20 && holdAttNow < 2 && revClrHoldNow >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
             let bestRevIdxH = 1;
             let bestRevValH = -1.0;
             if (Array.isArray(bev.revArcClearM) && bev.revArcClearM.length >= 3) {
@@ -1785,7 +1849,7 @@
         act.l2 <= 0.01 &&
         bev &&
         notZeroGridBox &&
-        bevBfc <= 1.75 &&
+        bevBfc <= (holdRevExhaustedBox ? 2.50 : 1.75) &&
         (revClrBoxNow < 1.25 || holdRevExhaustedBox) &&
         (!hasFlow || flowMag < 0.009) &&
         (!hasMm || mmDiff < 0.85)
