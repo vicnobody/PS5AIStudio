@@ -2970,6 +2970,9 @@
     globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
     globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+    globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 0;
+    globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+    globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
     globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
     globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
     globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0.0;
@@ -2977,11 +2980,27 @@
     globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
     globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
+    function didMapActuallyCheckUnmovedCar(wpRes) {
+      return Boolean(
+        wpRes &&
+        !wpRes.skipped &&
+        !wpRes.bypassed &&
+        wpRes.phoneDetected !== true &&
+        wpRes.reason !== "skipped_on_foot_not_in_vehicle" &&
+        wpRes.reason !== "skipped_in_water_not_in_vehicle" &&
+        wpRes.reason !== "aborted_on_foot_no_pause" &&
+        wpRes.reason !== "aborted_ifruit_smartphone_detected" &&
+        wpRes.reason !== "map_did_not_open_from_pause" &&
+        wpRes.reason !== "waypoint_shadow_bypass"
+      );
+    }
     function clearDeadEngineAndEverMovedMissionGlobals() {
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
       globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
       globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
       globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 0;
+      globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+      globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
       globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
       globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
       globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
@@ -4011,6 +4030,7 @@
             yield* safeCall(ctx, "k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
           }
           if (isAlreadyInVehicle(ctx.obs) || (hwRingRes && hwRingRes.ok)) {
+            clearDeadEngineAndEverMovedMissionGlobals();
             summary.stolen = true;
             stoleThisCycle = true;
             causalVehicleLatched = true;
@@ -4246,6 +4266,7 @@
                 if (swRes && swRes.ok === false) {
                   switchSeatFailCooldownSec = 20.0;
                 } else {
+                  clearDeadEngineAndEverMovedMissionGlobals();
                   summary.stolen = true;
                   stoleThisCycle = true;
                   causalVehicleLatched = true;
@@ -6147,6 +6168,7 @@
                 continue;
               }
               if ((stealRes && stealRes.ok) || ctx.obs.s1 === "menu") {
+                clearDeadEngineAndEverMovedMissionGlobals();
                 lastCycleWasOnFoot = false;
                 summary.stolen = true;
                 stoleThisCycle = true;
@@ -7008,6 +7030,8 @@
               getawayHighMmSec += gdt;
               if ((getawayHighMmSec + 1e-6) >= 0.65) {
                 globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+                globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
+                globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
               }
             } else if (!gSeated || (gHasMm && gMm < 4.0)) {
               getawayHighMmSec = 0;
@@ -7035,6 +7059,8 @@
               getawayBusRollSec += gdt;
               if ((getawayBusRollSec + 1e-6) >= 0.65) {
                 globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+                globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
+                globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
               }
             } else if (!gBusVisualProof || (gHasMm && gMm < 2.0)) {
               getawayBusRollSec = 0;
@@ -7162,7 +7188,12 @@
           Number.isFinite(Number(ctx.obs.route.destDistNorm)) &&
           Number(ctx.obs.route.destDistNorm) <= 0.65
         );
-        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !alreadyAtPayNSprayPreMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && seatedVisualPreMap && effInVehNow()) {
+        const suppressUnmovedPreMap = Boolean(
+          !stoleThisCycle &&
+          globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ === true &&
+          globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true
+        );
+        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !alreadyAtPayNSprayPreMap && !summary.payNSprayMarked && !suppressUnmovedPreMap && waypointFailCooldownSec <= 0 && seatedVisualPreMap && effInVehNow()) {
           // FSM v230s (#2693 P0 #2b — E320 c03..c05 phantom `route.active=true, minimapGpsConf=0.20..0.25` cure!):
           // Require genuine `minimapGpsConf >= 0.35` (`o.gpsAlreadyActiveConf`) before treating a route as already active!
           const skipMapGpsConf = c.gpsAlreadyActiveConf !== undefined ? o.gpsAlreadyActiveConf : 0.35;
@@ -7463,6 +7494,11 @@
           summary.stolenSedanConfirmed = true;
           globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
         }
+        if (didMapActuallyCheckUnmovedCar(wpRes) && globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true) {
+          // FSM v230w (#2734 P0 #1b + Red-Team #2737 P1 #1b):
+          // Only mark Map checked for this unmoved car when Pause/Map genuinely opened & ran!
+          globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = true;
+        }
         if (wpRes && wpRes.ok) {
           summary.payNSprayMarked = true;
           if (wpRes.branchIndex !== undefined && Number.isFinite(Number(wpRes.branchIndex))) {
@@ -7559,7 +7595,12 @@
               postMapCloseDriveawaySec: (slice === 1 && waypointAttemptsInVeh > 0) ? 4.0 : 0.0,
               suppressEarlyCameraAlignSec: (slice === 1 || postStealWindowLeftSec > 0 || sinceLastWaypointSec <= 3.5) ? 3.5 : 0,
               initialNonVehicleSec: causalVehicleLatched ? carryNonVehicleSec : 0,
-              enableRetryGpsLock: Boolean(wantAutoMark && !globalShadow && waypointAttemptsInVeh < 5),
+              enableRetryGpsLock: Boolean(
+                wantAutoMark &&
+                !globalShadow &&
+                waypointAttemptsInVeh < 5 &&
+                !(globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ === true && !vehicleConfirmedDriven && globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true)
+              ),
               initialCleanDriveNoGpsSec: carryCleanDriveNoGpsSec,
               initialSinceCloseBaySec: recentCloseBaySec,
               initialCloseBayOffsetAttempts: closeBayOffsetAttemptsCarry,
@@ -7953,6 +7994,8 @@
           }
           if (driveRes && driveRes.vehicleConfirmedDriven) {
             vehicleConfirmedDriven = true;
+            globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
+            globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
           }
           carryNonVehicleSec = (driveRes && Number.isFinite(Number(driveRes.nonVehicleSec)))
             ? Math.max(0, Number(driveRes.nonVehicleSec))
@@ -8033,10 +8076,22 @@
               (ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.22 && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water")
             )
           );
+          // FSM v230w (#2734 P0 #1b — E324 c03..c07 `5x` redundant Map re-open loop cure!):
+          // Once Pause/Map has ALREADY been checked in an unmoved parked car (`!everMovedForMapRelock`),
+          // NEVER re-open Pause/Map `2..5x` until the car actually ignites & moves!
+          const everMovedForMapRelock = Boolean(
+            vehicleConfirmedDriven ||
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ === true
+          );
+          const suppressUnmovedRepeatMap = Boolean(
+            !everMovedForMapRelock &&
+            (globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ === true || waypointAttemptsInVeh >= 1)
+          );
           if (
             wantAutoMark &&
             !globalShadow &&
             !wantedMidDrive &&
+            !suppressUnmovedRepeatMap &&
             recentPayNSprayArrivalSec >= 18.0 &&
             isSliceOrRetryGps &&
             (Number(driveRes.elapsed) >= 7.5 || isRetryGpsExit) &&
@@ -8135,6 +8190,9 @@
             if (reWp && reWp.stolenSedanConfirmed) {
               summary.stolenSedanConfirmed = true;
               globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+            }
+            if (didMapActuallyCheckUnmovedCar(reWp) && !everMovedForMapRelock && globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true) {
+              globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = true;
             }
             if (reWp && reWp.ok) {
               summary.payNSprayMarked = true;
@@ -8253,7 +8311,12 @@
             // If triggered by open-hood dead engine or visible (R) hotwire ring, solve (R) ignition first, then k3_hotwire ○ fallback!
             let solvedByRing = false;
             let lpCamSpunRunningCar = false;
-            if (!isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && ((driveRes && (driveRes.openHoodDeadEngine || driveRes.fastDeadEngineHotwire)) || isTopdownHotwireActive(ctx))) {
+            const confirmedNeverMovedDead = Boolean(
+              driveRes &&
+              driveRes.neverMovedTreeShimmerDeadEngine === true &&
+              globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true
+            );
+            if ((!isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) || confirmedNeverMovedDead) && ((driveRes && (driveRes.openHoodDeadEngine || driveRes.fastDeadEngineHotwire)) || isTopdownHotwireActive(ctx))) {
               // v181 + FSM v230v (#2725 P0 #2b — E323 c02 `$4,275 亞班尼 V-STR` missed white `(R)` ring cure!):
               // On confirmed dead-engine hotwire (`openHoodDeadEngine || fastDeadEngineHotwire`), allow `(R)` ignition
               // sweep (`allowBlindIgnitionSweep: true`) guarded by `falseRingMotionThresh: 20.0, falseRingAbortSec: 0.25`
@@ -8769,6 +8832,7 @@
       if (!isAlreadyInVehicle(ctx.obs) && !causalVehicleLatched) {
         summary.payNSprayMarked = false;
         globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+        clearDeadEngineAndEverMovedMissionGlobals();
       }
       if (!cycleYielded) {
         const idleStage = (ctx.obs.s1 === "in_vehicle" || causalVehicleLatched || isFalseMenuLiveDriveMission(ctx.obs)) ? "driving" : (ctx.obs.s1 === "menu" ? "sell_car_menu" : "on_foot");

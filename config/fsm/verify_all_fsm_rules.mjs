@@ -38334,6 +38334,168 @@ test("FSM v230v (#2725 E323 c04..c05 gps_uturn_turn l5ContactLocked Guardrail Pi
   }
 });
 
+test("FSM v230w (#2734 E324 c03..c07 3.2-Min Dead-Engine Tree-Shimmer & 5x Redundant Map Re-Open Cure): (1) !everMovedLatch + tree shimmer (flw=0.0054, mm=0.58, mot=1.35, rpm=0.28, l5=true/28) persists across Map opens (__V230_NEVER_MOVED_DEAD_SEC__) & fires k3_needs_hotwire at ~6s (bounded <=2 -> 4x K6 triangle dead_engine_bailout), (2) real driving clears everMovedLatch + __FSM_MAP_CHECKED_UNMOVED_CAR__ so driven cars never false-trigger, (3) steal_and_sell_car opens Map AT MOST ONCE while unmoved and runs blind (R) sweep even at 154m!", () => {
+  const makeShimmerObs = (extra) => makeObs(Object.assign({
+    dt: 0.05, s1: "in_vehicle", engineRunning: false, qteCls: 0,
+    minimapDiff: 0.58, flowMagMean: 0.0054, motion: 1.35,
+    minimapGpsConf: 0.0, gpsDetected: false,
+    audio: { engineRpm: 0.28 },
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+    bev: {
+      bev3dVoxelActive: true, bevSubVersion: "3.8j",
+      l5ContactLocked: true, l5ContactCells: 28,
+      cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+      fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5],
+      bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+      frontStaticMax: 0.0, minTtcSec: 99, egoSpeed: 0.08, staticCells: 180,
+    },
+  }, extra || {}));
+
+  // (1) Map persistence + 6s trigger + bounded 2 attempts -> 3rd dead_engine_bailout (4x K6 triangle)
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: true });
+    for (let i = 0; i < 70; i++) {
+      const r = h.tick(makeShimmerObs({ tSec: i * 0.05 }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.equal(r.action.r2 > 0 && r.action.l2 > 0, false);
+    }
+    // Pause/Map open MUST NOT reset __V230_NEVER_MOVED_DEAD_SEC__!
+    for (let i = 0; i < 25; i++) {
+      const r = h.tick(makeShimmerObs({ s1: "map", tSec: 3.5 + i * 0.05 }));
+      if (r.done) break;
+    }
+    assert.ok(Number(h.sandbox.__V230_NEVER_MOVED_DEAD_SEC__) >= 2.5, `Map open must preserve __V230_NEVER_MOVED_DEAD_SEC__, got ${h.sandbox.__V230_NEVER_MOVED_DEAD_SEC__}`);
+
+    const reasons = [];
+    let bailTri = 0;
+    for (let att = 0; att < 3; att++) {
+      h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+      for (let i = 0; i < 160; i++) {
+        const r = h.tick(makeShimmerObs({ tSec: i * 0.05 }));
+        if (r.done) {
+          reasons.push(String(r.result && r.result.reason));
+          if (att < 2) {
+            assert.equal(r.result.neverMovedTreeShimmerDeadEngine, true);
+            assert.equal(r.result.fastDeadEngineHotwire, true);
+          }
+          break;
+        }
+        assert.equal(r.flags.lastMaskedInputs.length, 0);
+        if (r.action.tag === "pos:dead_engine_bailout_tri" && r.action.buttons.includes("triangle")) bailTri++;
+      }
+    }
+    assert.deepEqual(reasons, ["k3_needs_hotwire", "k3_needs_hotwire", "dead_engine_bailout"]);
+    assert.ok(bailTri >= 4, `3rd attempt must emit >=4 K6 triangle bailout ticks, got ${bailTri}`);
+  }
+
+  // (2) Real driving latches everMovedLatch, clears __V230_NEVER_MOVED_DEAD_SEC__ & __FSM_MAP_CHECKED_UNMOVED_CAR__,
+  //     and prevents any subsequent false neverMovedTreeShimmerDeadEngine trigger!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.__V230_NEVER_MOVED_DEAD_SEC__ = 4.5;
+    h.sandbox.__FSM_MAP_CHECKED_UNMOVED_CAR__ = true;
+    h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let falseK3 = false;
+    for (let i = 0; i < 180; i++) {
+      const drivingNow = i < 25;
+      const r = h.tick(makeShimmerObs({
+        tSec: i * 0.05,
+        engineRunning: true,
+        minimapDiff: drivingNow ? 6.5 : 0.58,
+        flowMagMean: drivingNow ? 0.025 : 0.0054,
+        motion: drivingNow ? 9.0 : 1.35,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j",
+          l5ContactLocked: !drivingNow, l5ContactCells: drivingNow ? 0 : 28,
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+          fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5],
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+          frontStaticMax: 0.0, minTtcSec: 99, egoSpeed: drivingNow ? 4.5 : 0.08, staticCells: 80,
+        },
+      }));
+      if (r.done) {
+        if (r.result && (r.result.neverMovedTreeShimmerDeadEngine || r.result.reason === "k3_needs_hotwire")) falseK3 = true;
+        break;
+      }
+    }
+    assert.equal(h.sandbox.__FSM_VEHICLE_EVER_MOVED__, true, "real driving must latch __FSM_VEHICLE_EVER_MOVED__");
+    assert.equal(h.sandbox.__FSM_MAP_CHECKED_UNMOVED_CAR__, false, "real driving must clear __FSM_MAP_CHECKED_UNMOVED_CAR__");
+    assert.equal(h.sandbox.__V230_NEVER_MOVED_DEAD_SEC__, 0, "real driving must clear __V230_NEVER_MOVED_DEAD_SEC__");
+    assert.equal(falseK3, false, "already-driven car must NEVER false-trigger neverMovedTreeShimmerDeadEngine");
+  }
+
+  // (3) steal_and_sell_car with LIVE Swift `engineRunning: true`: opens Map AT MOST ONCE while unmoved (never 2..5x!),
+  //     emits 0 fake reverses, & sweeps (R) in <= 8.0s even at 154m (<0.50 mi)!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    let mapCalls = 0, sweepTicks = 0, waitRingTicks = 0, fakeRevTicks = 0, firstSweepSec = null;
+    h.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      mapCalls++;
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp_once" };
+      return { ok: true, reason: "paynspray_waypoint_set", stolenSedanConfirmed: true, elapsed: 0.4 };
+    });
+    h.sandbox.registerSkill("k3_hotwire", function* () {
+      yield { buttons: ["circle"], stage: "hotwire_mash", tag: "pos:mock_k3" };
+      return { ok: false, hotwired: false, elapsed: 0.2 };
+    });
+    h.start("steal_and_sell_car", {
+      continuous: false, autoMarkPayNSpray: true, skipHudWake: true, driveSliceSec: 8.5, maxDriveSlices: 4,
+    });
+    for (let i = 0; i < 420; i++) {
+      const r = h.tick(makeShimmerObs({
+        tSec: i * 0.05,
+        engineRunning: true,
+        v3LiveOCRSample: ["154 公尺", "給點顏色噴漆店"],
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:mpc_gentle_reverse") fakeRevTicks++;
+      if (r.action.tag === "lockpick_wait_ring") waitRingTicks++;
+      if (r.action.tag === "lockpick_sweep" && (Math.abs(r.action.rx) > 0.1 || Math.abs(r.action.ry) > 0.1)) {
+        if (firstSweepSec === null) firstSweepSec = Number((i * 0.05).toFixed(2));
+        sweepTicks++;
+      }
+      if (sweepTicks >= 15 && i >= 260) break;
+    }
+    assert.equal(mapCalls, 1, `unmoved car must open Pause/Map AT MOST ONCE, got ${mapCalls}`);
+    assert.equal(fakeRevTicks, 0, `live Swift engineRunning:true shimmer must emit 0 fake reverses, got ${fakeRevTicks}`);
+    assert.ok(firstSweepSec !== null && firstSweepSec <= 8.0, `live Swift engineRunning:true shimmer must sweep (R) in <=8.0s, got ${firstSweepSec}s`);
+    assert.ok(sweepTicks >= 15, `expected live blind (R) ignition sweep ticks even at 154m, got ${sweepTicks} (wait=${waitRingTicks})`);
+  }
+
+  // (4) Red-Team #2737 P1 #1: Fresh Car #2 stolen via steal_car resets all 3 v230w globals & STILL runs Iron Law #1
+  //     Map-Card audit, AND failed/aborted Map opens (iFruit phone / map_did_not_open) NEVER lock out Map!
+  {
+    const h2 = createHost({ matcher: () => 0.0 });
+    h2.sandbox.__FSM_MAP_CHECKED_UNMOVED_CAR__ = true;
+    h2.sandbox.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 2;
+    h2.sandbox.__V230_NEVER_MOVED_DEAD_SEC__ = 5.5;
+    h2.start("steal_car", { timeoutSec: 1.0 });
+    h2.tick(makeObs({ dt: 0.05, s1: "on_foot", motion: 0.5 }));
+    assert.equal(h2.sandbox.__FSM_MAP_CHECKED_UNMOVED_CAR__, false, "steal_car must reset __FSM_MAP_CHECKED_UNMOVED_CAR__");
+    assert.equal(h2.sandbox.__V230_FAST_DEAD_ENGINE_ATTEMPTS__, 0, "steal_car must reset __V230_FAST_DEAD_ENGINE_ATTEMPTS__");
+    assert.equal(h2.sandbox.__V230_NEVER_MOVED_DEAD_SEC__, 0, "steal_car must reset __V230_NEVER_MOVED_DEAD_SEC__");
+
+    const hF = createHost({ matcher: () => 0.0 });
+    hF.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp_phone" };
+      return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, elapsed: 0.2 };
+    });
+    hF.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      yield { r2: 0.3, l2: 0, lx: 0, buttons: [], stage: "driving", tag: "pos:mock_drv" };
+      return { ok: true, reason: "slice_complete", elapsed: 10.0, sliceGpsRatio: 0.0 };
+    });
+    hF.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: true, skipHudWake: true, maxDriveSlices: 1 });
+    for (let i = 0; i < 12; i++) {
+      const r = hF.tick(makeShimmerObs({ tSec: i * 0.05 }));
+      if (r.done) break;
+    }
+    assert.equal(hF.sandbox.__FSM_MAP_CHECKED_UNMOVED_CAR__, false, "aborted_ifruit_smartphone_detected must NOT set __FSM_MAP_CHECKED_UNMOVED_CAR__");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

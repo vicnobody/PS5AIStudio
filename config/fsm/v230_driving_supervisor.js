@@ -355,6 +355,8 @@
     globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
     globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 0;
+    globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+    globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
     globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
     globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
     globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
@@ -691,7 +693,8 @@
             : ((egoInfo.hasEgoField && effEgoSpeedSup >= 0.07) || (hasFlow && flowMag >= 0.012))
         )
       );
-      if (genuinelyMovingNow || (hasMm && mmDiff >= 2.2) || (hasFlow && flowMag >= 0.012)) {
+      const postMapFadeNoiseMm = Boolean(postMapMenuOwnRedSettleSec > 0 && hasFlow && flowMag < 0.008);
+      if ((!postMapFadeNoiseMm && genuinelyMovingNow) || (!postMapFadeNoiseMm && hasMm && mmDiff >= 2.2) || (hasFlow && flowMag >= 0.012)) {
         sliceMovedPhysically = true;
         sliceSustainedDriveSec += dt;
       } else {
@@ -933,7 +936,7 @@
           causalVehicleLatched = true;
           everInVehicle = true;
           onFootAmbientRpmStallSec = 0.0;
-          if (genuinelyMovingNow) {
+          if (genuinelyMovingNow && postMapMenuOwnRedSettleSec <= 0 && (!hasFlow || flowMag >= 0.008)) {
             vehicleConfirmedDriven = true;
           }
         }
@@ -1574,6 +1577,62 @@
         fastDeadEngineZeroFlowSec = Math.max(0.0, fastDeadEngineZeroFlowSec - dt * 1.5);
       }
 
+      // FSM v230w (#2734 P0 #1a — E324 c03..c07 `3.2`-min dead-engine tree-shimmer + visible `(R)` ring cure!):
+      // When a newly boarded car has NEVER physically moved (`!everMovedLatch`), commanding forward throttle
+      // (`prevFwdR2 >= 0.20`) on an open forward corridor (`bfc >= 3.0m, fs < 0.25, !cmdArcBlocked`) with
+      // parked wind/tree shimmer (`mmDiff < 1.2 && flowMag < 0.0068`, even with ambient traffic `rpm` or lot
+      // `l5ContactLocked`) accumulates in persistent `globalThis.__V230_NEVER_MOVED_DEAD_SEC__` (NEVER reset by
+      // Pause/Map opens!) and triggers `k3_needs_hotwire` (`fastDeadEngineHotwire: true`, enabling
+      // `allowBlindIgnitionSweep: true` to solve the visible white `(R)` ring!) at `>= 6.0s` — bounded `<= 2`
+      // attempts per unmoved car -> 3rd triggers `4x K6 triangle` `pos:dead_engine_bailout_tri`!
+      // Strictly inactive once `everMovedLatch === true` (preserving E302 c07 wheel-stop & all moving cars 100%!).
+      const neverMovedTreeShimmerDeadNow = Boolean(
+        s1 === "in_vehicle" &&
+        !everMovedLatch &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !inCloseBayNoLockpick &&
+        prevFwdR2 >= 0.20 &&
+        bev &&
+        bevBfcDead >= 3.0 &&
+        bevFsDead < 0.25 &&
+        bev.cmdArcBlocked !== true &&
+        hasMm && mmDiff < 1.2 &&
+        hasFlow && flowMag < 0.0068
+      );
+      if (everMovedLatch || (hasMm && mmDiff >= 3.0 && (!hasFlow || flowMag >= 0.012))) {
+        globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+        if (everMovedLatch) globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
+      } else if (neverMovedTreeShimmerDeadNow) {
+        const nextNeverMovedDeadSec = readFinite(globalThis.__V230_NEVER_MOVED_DEAD_SEC__, 0.0) + dt;
+        globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = nextNeverMovedDeadSec;
+        if ((nextNeverMovedDeadSec + 1e-6) >= 6.0 && exitOnK3) {
+          const fastAttemptsNm = Math.max(
+            Number(globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__) || 0,
+            Number(globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__) || 0
+          );
+          globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+          fastDeadEngineZeroFlowSec = 0.0;
+          deadEngineStallSec = 0.0;
+          if (fastAttemptsNm >= 2) {
+            return yield* runDeadEngineBailout();
+          }
+          globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = fastAttemptsNm + 1;
+          sawK3 = true;
+          resetMotionStates();
+          return buildReturn("k3_needs_hotwire", {
+            needsHotwire: true,
+            engineNotRunningNeedHotwire: true,
+            fastDeadEngineHotwire: true,
+            neverMovedTreeShimmerDeadEngine: true,
+            openHoodDeadEngine: false,
+            zeroFlowDeadEngine: true,
+          });
+        }
+      } else if (s1 === "in_vehicle" && !isRealMenuNow) {
+        globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = Math.max(0.0, readFinite(globalThis.__V230_NEVER_MOVED_DEAD_SEC__, 0.0) - dt * 0.5);
+      }
+
       const openRoadImmobileSitEligible = Boolean(
         s1 === "in_vehicle" &&
         !wantedNow &&
@@ -2007,7 +2066,8 @@
         } else {
           gpsUturnStreakSec = 0.0;
         }
-        const gpsUturnActive = Boolean(!freewayOverpassUturnDampSup && obs.gpsUturnNeeded === true && gpsConf >= 0.45 && (gpsUturnStreakSec + 1e-6) >= 2.0);
+        const gpsUturnWantedNow = Boolean(!freewayOverpassUturnDampSup && obs.gpsUturnNeeded === true && gpsConf >= 0.45);
+        const gpsUturnActive = Boolean(gpsUturnWantedNow && (gpsUturnStreakSec + 1e-6) >= 2.0);
         if (freewayOverpassUturnDampSup) {
           const laneKeepSup = (laneObjSup && laneObjSup.rightLaneX !== undefined && laneObjSup.rightLaneX !== null && Number.isFinite(Number(laneObjSup.rightLaneX)))
             ? clamp(Number(laneObjSup.rightLaneX) * 0.18, -0.14, 0.14)
@@ -2263,6 +2323,7 @@
           engineRunningForPin &&
           obs.engineRunning !== false &&
           !fastDeadEngineZeroFlowNow &&
+          !(neverMovedTreeShimmerDeadNow && !gpsUturnWantedNow) &&
           !silentRpmDeadEngineNow &&
           !(hasMm && mmDiff < 0.05 && motion < 0.30) &&
           (!hasAudioRpmDead || Number(audDeadNow.engineRpm) >= 0.12) &&
@@ -2309,6 +2370,7 @@
         const fastWallPinNow = Boolean(
           effectivelySeated &&
           engineRunningForPin &&
+          !neverMovedTreeShimmerDeadNow &&
           !wantedNow &&
           !blueFlashLatched &&
           !inCloseBayNoLockpick &&

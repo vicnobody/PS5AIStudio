@@ -10833,6 +10833,410 @@ function runFixture64E323GpsUturnL5PinAndDeadEngineRing() {
   ]);
 }
 
+// ============================================================================
+// Fixture 65 (FSM v230w #2734 — Real E324 c03..c07 3.2-Min Dead-Engine Tree-Shimmer
+// `flw=0.0048..0.0059, mm=0.24..0.96, rpm=0.02..0.46, l5=true` + 5x Redundant Map
+// Re-Open Loop Cure & `154 公尺` Near-Pay-n-Spray `(R)` Blind Ignition Sweep)
+// ============================================================================
+function runFixture65E324DeadEngineTreeShimmerAndMapLoop() {
+  const rows = loadFixtureRows("65_e324_c03_c04_dead_engine_tree_shimmer_and_map_loop.jsonl.gz");
+  const c03Rows = rows.filter((r) => r._segment === "c03_post_map_fade_and_shimmer");
+  const c04Rows = rows.filter((r) => r._segment === "c04_shimmer_and_map_reopen");
+  const c03DriveRows = c03Rows.filter((r) => r.s1State === "in_vehicle" && Number(r.bev25cm && r.bev25cm.bestFwdClearM) >= 3.0);
+  const c04MapRows = c04Rows.filter((r) => r.s1State === "map" || r.s1State === "menu");
+  const stats = {
+    rowsReplayed: rows.length,
+    c03K3Reason: "",
+    c03NeverMovedFlag: false,
+    c03K3Sec: 999.0,
+    c03DriveK3Sec: 999.0,
+    c03DriveFakeRevTicks: 0,
+    c03LiveEngTrueK3Sec: 999.0,
+    c03LiveEngTrueRevTicks: 0,
+    c03FadeFalseMoved: false,
+    mapPersistAccSec: 0.0,
+    capAttemptReasons: "",
+    capBailTriTicks: 0,
+    capBailoutOk: false,
+    missionMapCalls: 0,
+    missionLpCalls: 0,
+    missionLpAllowBlind: false,
+    missionSweepTicks: 0,
+    car2IronLaw1MapOk: false,
+    failedMapNoLockoutOk: false,
+    everMovedNegFalseK3: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 65A: Replay verbatim E324 c03 post-Map fade-in (`mm=24.31->3.83, flw=0.0013`) + tree-shimmer rows into opt_a_toggle_shield,
+  // AND replay clean open-corridor shimmer rows (`c03DriveRows`) verifying `<= 6.8s` trigger with ZERO fake reverse ticks!
+  {
+    const sb = createSandbox();
+    const gen = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 20.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: false,
+      postMapCloseDriveawaySec: 4.0,
+      exitOnK3: true,
+      exitOnStateChange: false,
+    });
+    let lastT = null, el = 0.0;
+    for (let i = 0; i < c03Rows.length; i++) {
+      const r = c03Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const obs = Object.assign({}, r, {
+        dt, s1: "in_vehicle", motion: Number(r.motionEma || 0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb.ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        stats.c03K3Reason = String((st.value && st.value.reason) || "");
+        stats.c03NeverMovedFlag = Boolean(st.value && st.value.neverMovedTreeShimmerDeadEngine === true && st.value.fastDeadEngineHotwire === true);
+        stats.c03K3Sec = Number(el.toFixed(2));
+        stats.c03FadeFalseMoved = Boolean(st.value && (st.value.vehicleConfirmedDriven === true || st.value.sliceMovedPhysically === true));
+        break;
+      }
+      checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      el += dt;
+    }
+
+    const sbD = createSandbox();
+    const genD = sbD.skills.get("opt_a_toggle_shield")(sbD.ctx, {
+      durationSec: 15.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: false,
+      exitOnK3: true,
+      exitOnStateChange: false,
+    });
+    let lastTd = null, eld = 0.0;
+    for (let i = 0; i < c03DriveRows.length; i++) {
+      const r = c03DriveRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastTd !== null && t > lastTd && (t - lastTd) <= 0.25) ? (t - lastTd) : 0.04;
+      lastTd = t;
+      const obs = Object.assign({}, r, {
+        dt, s1: "in_vehicle", motion: Number(r.motionEma || 0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sbD.ctx.obs = obs;
+      const st = genD.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "k3_needs_hotwire" && st.value.neverMovedTreeShimmerDeadEngine === true) {
+          stats.c03DriveK3Sec = Number(eld.toFixed(2));
+        }
+        break;
+      }
+      const act = checkActionInvariants(sbD.sandbox, sbD.ctx, obs, st.value, stats);
+      if (act.tag === "pos:mpc_gentle_reverse") stats.c03DriveFakeRevTicks++;
+      eld += dt;
+    }
+
+    // Red-Team #2737 P1 #2: Replay verbatim c03DriveRows WITH live Swift `engineRunning: true`
+    // (latched by WorldModelV3Pipeline.swift:5991 on post-Map fade `motionEma=5.04`!):
+    // MUST still fire `k3_needs_hotwire` in <= 6.8s with ZERO fake reverse ticks!
+    const sbEng = createSandbox();
+    const genEng = sbEng.skills.get("opt_a_toggle_shield")(sbEng.ctx, {
+      durationSec: 15.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: false,
+      exitOnK3: true,
+      exitOnStateChange: false,
+    });
+    let lastTe = null, ele = 0.0;
+    for (let i = 0; i < c03DriveRows.length; i++) {
+      const r = c03DriveRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastTe !== null && t > lastTe && (t - lastTe) <= 0.25) ? (t - lastTe) : 0.04;
+      lastTe = t;
+      const obs = Object.assign({}, r, {
+        dt, s1: "in_vehicle", engineRunning: true, motion: Number(r.motionEma || 0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sbEng.ctx.obs = obs;
+      const st = genEng.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "k3_needs_hotwire" && st.value.neverMovedTreeShimmerDeadEngine === true) {
+          stats.c03LiveEngTrueK3Sec = Number(ele.toFixed(2));
+        }
+        break;
+      }
+      const act = checkActionInvariants(sbEng.sandbox, sbEng.ctx, obs, st.value, stats);
+      if (act.tag === "pos:mpc_gentle_reverse") stats.c03LiveEngTrueRevTicks++;
+      ele += dt;
+    }
+  }
+
+  // Part 65B: Map-open persistence (`__V230_NEVER_MOVED_DEAD_SEC__` NOT reset by s1="map"!) + bounded 2 attempts -> 3rd dead_engine_bailout!
+  {
+    const sb = createSandbox();
+    // Pre-accumulate ~3.5s on real c03 rows, then replay real c04 s1="map" rows, verifying accumulator survives!
+    const gPre = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: true,
+    });
+    for (let i = 0; i < 72 && i < c03DriveRows.length; i++) {
+      const r = c03DriveRows[i];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "in_vehicle", motion: Number(r.motionEma || 0), bev: Object.assign({}, r.bev25cm) });
+      sb.ctx.obs = obs;
+      const st = gPre.next();
+      if (st.done) break;
+      checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+    }
+    // Feed real E324 c04 map frames -> must exit state_changed:map WITHOUT resetting __V230_NEVER_MOVED_DEAD_SEC__!
+    for (let j = 0; j < 25 && j < c04MapRows.length; j++) {
+      const r = c04MapRows[j];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "map", motion: Number(r.motionEma || 0), bev: Object.assign({}, r.bev25cm) });
+      sb.ctx.obs = obs;
+      const st = gPre.next();
+      if (st.done) break;
+      checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+    }
+    stats.mapPersistAccSec = Number((Number(sb.sandbox.__V230_NEVER_MOVED_DEAD_SEC__) || 0).toFixed(2));
+
+    // Now run 3 consecutive unmoved slices -> attempts 1 & 2 return k3_needs_hotwire, attempt 3 returns dead_engine_bailout (4x triangle)!
+    const reasons = [];
+    for (let att = 0; att < 3; att++) {
+      const gA = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+        durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false,
+      });
+      for (let k = 0; k < 200; k++) {
+        const r = c03DriveRows[k % c03DriveRows.length];
+        const obs = Object.assign({}, r, { dt: 0.05, s1: "in_vehicle", motion: Number(r.motionEma || 0), bev: Object.assign({}, r.bev25cm) });
+        sb.ctx.obs = obs;
+        const st = gA.next();
+        if (st.done) {
+          reasons.push(String((st.value && st.value.reason) || ""));
+          break;
+        }
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (act.tag === "pos:dead_engine_bailout_tri" && Array.isArray(act.buttons) && act.buttons.includes("triangle")) {
+          stats.capBailTriTicks++;
+        }
+      }
+    }
+    stats.capAttemptReasons = reasons.join(",");
+    stats.capBailoutOk = Boolean(
+      reasons.length === 3 &&
+      reasons[0] === "k3_needs_hotwire" &&
+      reasons[1] === "k3_needs_hotwire" &&
+      reasons[2] === "dead_engine_bailout" &&
+      stats.capBailTriTicks >= 4
+    );
+  }
+
+  // Part 65C: Full steal_and_sell_car with autoMarkPayNSpray:true + "154 公尺" OCR on verbatim c03 shimmer rows:
+  // (1) Map opens AT MOST ONCE (never 2..5x while unmoved!), (2) qte_lockpick sweeps (R) with allowBlindIgnitionSweep:true!
+  {
+    const sb = createSandbox();
+    const origCall = sb.ctx.call;
+    sb.ctx.call = function* (name, cfg) {
+      if (name === "set_paynspray_waypoint") {
+        stats.missionMapCalls++;
+        return { ok: true, reason: "paynspray_waypoint_set", stolenSedanConfirmed: true, elapsed: 0.5 };
+      }
+      if (name === "qte_lockpick") {
+        stats.missionLpCalls++;
+        if (cfg && cfg.allowBlindIgnitionSweep === true) stats.missionLpAllowBlind = true;
+      }
+      if (name === "k3_hotwire") {
+        return { ok: false, hotwired: false, elapsed: 0.2 };
+      }
+      return yield* origCall(name, cfg);
+    };
+    const gM = sb.skills.get("steal_and_sell_car")(sb.ctx, {
+      continuous: false,
+      autoMarkPayNSpray: true,
+      skipHudWake: true,
+      driveSliceSec: 8.5,
+      maxDriveSlices: 4,
+    });
+    for (let k = 0; k < 420; k++) {
+      const r = c03DriveRows[k % c03DriveRows.length];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, qteCls: 0,
+        minimapGpsConf: 0.0, gpsDetected: false,
+        v3LiveOCRSample: ["154 公尺", "給點顏色噴漆店"],
+        motion: Number(r.motionEma || 0),
+        bev: Object.assign({}, r.bev25cm),
+      });
+      sb.ctx.obs = obs;
+      const st = gM.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "lockpick_sweep" && (Math.abs(act.rx) > 0.1 || Math.abs(act.ry) > 0.1)) {
+        stats.missionSweepTicks++;
+      }
+      if (stats.missionSweepTicks >= 20 && stats.missionLpCalls >= 1 && k >= 260) break;
+    }
+  }
+
+  // Part 65D: Negative control — already-driven car (`vehicleConfirmedDriven: true`, `engineRunning: true`)
+  // MUST NOT false-trigger `neverMovedTreeShimmerDeadEngine` on the exact same c03 shimmer rows!
+  {
+    const sb = createSandbox();
+    const gN = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true, exitOnStateChange: false,
+    });
+    for (let k = 0; k < 180; k++) {
+      const r = c03DriveRows[k % c03DriveRows.length];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        motion: Number(r.motionEma || 0),
+        bev: Object.assign({}, r.bev25cm),
+      });
+      sb.ctx.obs = obs;
+      const st = gN.next();
+      if (st.done) {
+        if (st.value && (st.value.neverMovedTreeShimmerDeadEngine === true || st.value.reason === "k3_needs_hotwire")) {
+          stats.everMovedNegFalseK3 = true;
+        }
+        break;
+      }
+      checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+    }
+  }
+
+  // Part 65E (Red-Team #2737 P1 #1): Cross-car global hygiene + Iron Law #1 Map-Card audit on Car #2
+  // + failed/aborted Map opens (`aborted_ifruit_smartphone_detected` / `map_did_not_open_from_pause`) MUST NOT lock out Map!
+  {
+    // (1) Real steal_car on Car #2 after stale Car #1 globals MUST clear all 3 globals!
+    const sb2 = createSandbox();
+    sb2.sandbox.__FSM_MAP_CHECKED_UNMOVED_CAR__ = true;
+    sb2.sandbox.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 2;
+    sb2.sandbox.__V230_NEVER_MOVED_DEAD_SEC__ = 5.5;
+    const gSt = sb2.skills.get("steal_car")(sb2.ctx, { timeoutSec: 1.0 });
+    sb2.ctx.obs = { dt: 0.05, s1: "on_foot", motion: 0.5, minimapDiff: 0.0 };
+    gSt.next();
+    const stealResetOk = Boolean(
+      sb2.sandbox.__FSM_MAP_CHECKED_UNMOVED_CAR__ === false &&
+      sb2.sandbox.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ === 0 &&
+      sb2.sandbox.__V230_NEVER_MOVED_DEAD_SEC__ === 0
+    );
+
+    // (2) True 2-car continuous cycle (Red-Team #2737 P1 #1A exact repro!):
+    // Car #1 calls set_paynspray_waypoint unmoved (__FSM_MAP_CHECKED_UNMOVED_CAR__=true) + leaves dead-engine globals
+    // (__V230_FAST_DEAD_ENGINE_ATTEMPTS__=2, __V230_NEVER_MOVED_DEAD_SEC__=5.5), exits on foot -> steals Car #2 ->
+    // Car #2 MUST reset all 3 globals & STILL run its mandatory Iron Law #1 Map-Card audit!
+    const sbM2 = createSandbox();
+    let wpCallCount = 0;
+    let car2GlobalsCleanAtWp = false;
+    let phaseCar2 = false;
+    let car2Stole = false;
+    const origCall2 = sbM2.ctx.call;
+    sbM2.ctx.call = function* (name, cfg) {
+      if (name === "set_paynspray_waypoint") {
+        wpCallCount++;
+        if (wpCallCount === 2) {
+          car2GlobalsCleanAtWp = Boolean(
+            sbM2.sandbox.__FSM_MAP_CHECKED_UNMOVED_CAR__ === false &&
+            sbM2.sandbox.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ === 0 &&
+            sbM2.sandbox.__V230_NEVER_MOVED_DEAD_SEC__ === 0
+          );
+        }
+        yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_65e_wp" };
+        return { ok: true, reason: "paynspray_waypoint_set", stolenSedanConfirmed: true, elapsed: 0.3 };
+      }
+      if (name === "opt_a_toggle_shield") {
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.25, l2: 0, buttons: [], stage: "driving", tag: "pos:mock_65e_drv" };
+        if (!phaseCar2) {
+          // Simulate Car #1 leaving stale dead-engine globals and exiting on foot!
+          sbM2.sandbox.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 2;
+          sbM2.sandbox.__V230_NEVER_MOVED_DEAD_SEC__ = 5.5;
+          phaseCar2 = true;
+          return { ok: true, reason: "state_changed:on_foot", s1: "on_foot", elapsed: 2.0, sliceGpsRatio: 0.0 };
+        }
+        return { ok: true, reason: "slice_complete", elapsed: 1.0, sliceGpsRatio: 1.0 };
+      }
+      if (name === "lock_and_approach_target") {
+        yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:mock_65e_lock" };
+        return { ok: true, reason: "target_docked", elapsed: 0.2 };
+      }
+      if (name === "steal_car") {
+        const gInner = sbM2.skills.get("steal_car")(sbM2.ctx, { timeoutSec: 0.2 });
+        gInner.next();
+        car2Stole = true;
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:mock_65e_steal" };
+        return { ok: true, reason: "car_stolen", elapsed: 0.3 };
+      }
+      return yield* origCall2(name, cfg);
+    };
+    const gM2 = sbM2.skills.get("steal_and_sell_car")(sbM2.ctx, {
+      continuous: true, autoMarkPayNSpray: true, skipHudWake: true, postStealGetawaySec: 0, maxDriveSlices: 1, assumeAtDoor: true,
+    });
+    for (let k = 0; k < 80; k++) {
+      const s1Now = !phaseCar2 ? "in_vehicle" : (car2Stole ? "in_vehicle" : "on_foot");
+      sbM2.ctx.obs = Object.assign({}, c03DriveRows[k % c03DriveRows.length], {
+        dt: 0.05, s1: s1Now, minimapGpsConf: 0.0, gpsDetected: false,
+        motion: 0.5, bev: Object.assign({}, c03DriveRows[k % c03DriveRows.length].bev25cm),
+      });
+      const st = gM2.next();
+      if (st.done || wpCallCount >= 2) break;
+    }
+    stats.car2IronLaw1MapOk = Boolean(stealResetOk && wpCallCount === 2 && car2GlobalsCleanAtWp);
+
+    // (3) Failed/aborted Map opens (iFruit phone / map_did_not_open_from_pause) MUST NOT lock out Map!
+    const sbFail = createSandbox();
+    let failWpCalls = 0;
+    const origCallF = sbFail.ctx.call;
+    sbFail.ctx.call = function* (name, cfg) {
+      if (name === "set_paynspray_waypoint") {
+        failWpCalls++;
+        if (failWpCalls === 1) return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, elapsed: 0.2 };
+        return { ok: false, reason: "map_did_not_open_from_pause", elapsed: 0.2 };
+      }
+      if (name === "opt_a_toggle_shield") {
+        return { ok: true, reason: "slice_complete", elapsed: 10.0, sliceGpsRatio: 0.0 };
+      }
+      return yield* origCallF(name, cfg);
+    };
+    const gFail = sbFail.skills.get("steal_and_sell_car")(sbFail.ctx, {
+      continuous: false, autoMarkPayNSpray: true, skipHudWake: true, maxDriveSlices: 1,
+    });
+    for (let k = 0; k < 20; k++) {
+      sbFail.ctx.obs = Object.assign({}, c03DriveRows[k % c03DriveRows.length], {
+        dt: 0.05, s1: "in_vehicle", minimapGpsConf: 0.0, gpsDetected: false,
+        motion: 0.5, bev: Object.assign({}, c03DriveRows[k % c03DriveRows.length].bev25cm),
+      });
+      const st = gFail.next();
+      if (st.done) break;
+    }
+    stats.failedMapNoLockoutOk = Boolean(failWpCalls === 1 && sbFail.sandbox.__FSM_MAP_CHECKED_UNMOVED_CAR__ === false);
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture65E324DeadEngineTreeShimmerAndMapLoop();
+  evaluateGate("65", "E324 c03..c04 never-moved shimmer + 1x Map v230w", m, [
+    ["rowsReplayed >= 500", m.rowsReplayed >= 500, `got ${m.rowsReplayed}`],
+    ["c03K3Reason == k3_needs_hotwire", m.c03K3Reason === "k3_needs_hotwire", `got ${m.c03K3Reason}`],
+    ["c03NeverMovedFlag == true", m.c03NeverMovedFlag === true, `got ${m.c03NeverMovedFlag}`],
+    ["c03K3Sec <= 10.0", m.c03K3Sec <= 10.0, `got ${m.c03K3Sec}s`],
+    ["c03DriveK3Sec <= 6.8", m.c03DriveK3Sec <= 6.8, `got ${m.c03DriveK3Sec}s`],
+    ["c03DriveFakeRevTicks == 0", m.c03DriveFakeRevTicks === 0, `got ${m.c03DriveFakeRevTicks}`],
+    ["c03LiveEngTrueK3Sec <= 6.8", m.c03LiveEngTrueK3Sec <= 6.8, `got ${m.c03LiveEngTrueK3Sec}s`],
+    ["c03LiveEngTrueRevTicks == 0", m.c03LiveEngTrueRevTicks === 0, `got ${m.c03LiveEngTrueRevTicks}`],
+    ["c03FadeFalseMoved == false", m.c03FadeFalseMoved === false, `got ${m.c03FadeFalseMoved}`],
+    ["mapPersistAccSec >= 2.5", m.mapPersistAccSec >= 2.5, `got ${m.mapPersistAccSec}s`],
+    ["capBailoutOk == true", m.capBailoutOk === true, `got ${m.capBailoutOk} (${m.capAttemptReasons}, tri=${m.capBailTriTicks})`],
+    ["missionMapCalls == 1", m.missionMapCalls === 1, `got ${m.missionMapCalls}`],
+    ["missionLpCalls >= 1", m.missionLpCalls >= 1, `got ${m.missionLpCalls}`],
+    ["missionLpAllowBlind == true", m.missionLpAllowBlind === true, `got ${m.missionLpAllowBlind}`],
+    ["missionSweepTicks >= 15", m.missionSweepTicks >= 15, `got ${m.missionSweepTicks}`],
+    ["car2IronLaw1MapOk == true", m.car2IronLaw1MapOk === true, `got ${m.car2IronLaw1MapOk}`],
+    ["failedMapNoLockoutOk == true", m.failedMapNoLockoutOk === true, `got ${m.failedMapNoLockoutOk}`],
+    ["everMovedNegFalseK3 == false", m.everMovedNegFalseK3 === false, `got ${m.everMovedNegFalseK3}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -10966,6 +11370,8 @@ for (const r of results) {
     detail = `e322[${m.rowsReplayed}r] c06[1stRev=${m.c06FirstRevSec}s,maxH=${m.c06MaxHoldStreakSec}s,rev=${m.c06RevTicks},maxL2=${m.c06MaxRevL2},rep2=${m.c06RepeatAfter2AttRevTicks}] c03[wTri=${m.c03WaterCellsBailTriTicks}@${m.c03WaterCellsBailSec}s,sw=${m.c03PostBailInWaterOk},ocrTri=${m.c03OcrInVehBailTriTicks},neg=${m.dryAndBridgeNegTriTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "64") {
     detail = `e323[${m.rowsReplayed}r] c04[utL5=${m.c04UturnOnL5Ticks},1stRev=${m.c04FirstRevSec}s,rev=${m.c04RevTicks},L2=${m.c04MaxRevL2}] c02[swp=${m.c02SweepTicks}@${m.c02FirstSweepSec}s,prem=${m.c02PrematureWaitExit},spinAb=${m.c02SpinAbortOk}@${m.c02SpinAbortSec}s] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "65") {
+    detail = `e324[${m.rowsReplayed}r] c03[${m.c03K3Reason}@${m.c03K3Sec}s,drv@${m.c03DriveK3Sec}s,engT@${m.c03LiveEngTrueK3Sec}s(rev=${m.c03LiveEngTrueRevTicks}),nm=${m.c03NeverMovedFlag},rev=${m.c03DriveFakeRevTicks},fade=${m.c03FadeFalseMoved}] mapAcc=${m.mapPersistAccSec}s cap=${m.capBailoutOk}(tri=${m.capBailTriTicks}) mis[map=${m.missionMapCalls},lp=${m.missionLpCalls},bl=${m.missionLpAllowBlind},swp=${m.missionSweepTicks}] il1=${m.car2IronLaw1MapOk}/${m.failedMapNoLockoutOk} neg=${m.everMovedNegFalseK3} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
