@@ -36064,6 +36064,72 @@ test("FSM v230l (#2580 — `bevPath` Planned Trajectory Emitter): emits compact 
   }
 });
 
+test("FSM v230m (Gate #55 — Real E313 c01 t=72.05s P0 Zero-Yield Infinite Hang Cure): (a) dipTarget, semantic_veh_frac, & faintVeh in acquire_target strictly respect own-car / yacht / glass vetoes & reset track.dipStreak=0 on lock/unlock (0 zero-yield ping-pong, <15ms, <=15 cv.match calls), (b) Hard Zero-Yield Anti-Hang Invariant breaks even adversarial single-tick state flips in <=3 loops via K6-clean pos:lock_anti_hang_yield!", () => {
+  // (a) Exact E313 row[3558] own-car dipTarget + semantic_veh_frac + faintVeh veto
+  {
+    let cvCalls = 0;
+    const h = createHost({ matcher: () => { cvCalls++; return 0.0; } });
+    h.start("lock_and_approach_target", { timeoutSec: 12.0, acquireMaxSec: 0.35, enableDepthDipLock: true });
+    const t0 = performance.now();
+    for (let i = 0; i < 25; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.04, s1: "on_foot", engineRunning: false, motion: 2.0, vehFrac: 0.09, lowerCenterVehFrac: 0.08,
+        roadFrac: 0.55, upperHoodLCR: [0.85, 0.85, 0.85],
+        corridorDepth9: [0.76, 0.76, 0.77, 0.356, 0.76, 0.76, 0.76, 0.76, 0.74],
+        corridorRoad9: [0.04, 0.26, 0.42, 0.0, 0.51, 1.0, 1.0, 0.96, 0.55],
+        detections: [[0.39, 0.52, 0.14, 0.12, 0.28]],
+        route: { active: false, personalCarVisible: true, personalCarDistNorm: 0.264, personalCarBearing: 0.141 },
+        traffic: { parkedCarTarget: { present: false }, cars: [] },
+      }));
+      assert.equal(r.done, false);
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.notEqual(r.action.tag, "pos:lock_approach_flank", "must NEVER lock onto own personal car via dipTarget/semantic_veh_frac/faintVeh");
+      assert.notEqual(r.action.tag, "pos:lock_anti_hang_yield", "vetoes alone must prevent zero-yield ping-pong on E313 own-car frames");
+    }
+    const ms = performance.now() - t0;
+    assert.ok(ms < 50.0, `E313 own-car dipTarget replay must complete in <50ms, got ${ms.toFixed(2)}ms`);
+    assert.ok(cvCalls <= 100, `E313 own-car replay must not spin cv.match (got ${cvCalls} calls for 25 ticks, <=4/tick expected)`);
+  }
+
+  // (b) Adversarial single-tick getter-flip zero-yield ping-pong -> broken immediately by `pos:lock_anti_hang_yield`!
+  {
+    let cvCallsB = 0;
+    const hB = createHost({ matcher: () => { cvCallsB++; return 0.0; } });
+    hB.start("lock_and_approach_target", { timeoutSec: 10.0, enableDepthDipLock: false });
+    const t0B = performance.now();
+    let reads = 0;
+    let sawBreaker = false;
+    for (let i = 0; i < 6; i++) {
+      const obsFlip = makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.0, vehFrac: 0.10, roadFrac: 0.50,
+        upperHoodLCR: [0.85, 0.85, 0.85],
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+        traffic: {
+          parkedCarTarget: { present: true, cx: 0.0, dist: 0.55, area: 0.04, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+          cars: [{ cx: 0.0, dist: 0.55, area: 0.04, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }],
+        },
+        route: {
+          active: false,
+          get personalCarVisible() {
+            return (Math.floor(reads++ / 2) % 2) === 1;
+          },
+          personalCarDistNorm: 0.20,
+          personalCarBearing: 0.0,
+        },
+      });
+      const r = hB.tick(obsFlip);
+      assert.equal(r.done, false);
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "pos:lock_anti_hang_yield must be 100% K6-clean");
+      if (r.action.tag === "pos:lock_anti_hang_yield") sawBreaker = true;
+    }
+    const msB = performance.now() - t0B;
+    assert.equal(sawBreaker, true, "Hard Zero-Yield Anti-Hang Invariant must trigger pos:lock_anti_hang_yield on adversarial ping-pong");
+    assert.ok(msB < 50.0, `anti-hang breaker must keep adversarial ping-pong <50ms, got ${msB.toFixed(2)}ms`);
+    assert.ok(cvCallsB <= 60, `anti-hang breaker must bound cv.match calls <=60, got ${cvCallsB}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

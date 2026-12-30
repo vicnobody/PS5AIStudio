@@ -1159,6 +1159,7 @@
       track.stickyCarTtlSec = 0.0;
       track.stickyCarDropoutSec = 0.0;
       track.stickyCarFastGoneSec = 0.0;
+      track.dipStreak = 0;
     }
 
     function predictedStickyCx() {
@@ -1459,6 +1460,12 @@
       return null;
     }
 
+    // FSM v230m (Gate #55 — E313 c01 t=72.05s P0 zero-yield @MainActor hang cure):
+    // Hard Zero-Yield Anti-Hang Invariant: if 3 consecutive main-loop passes fail to yield / advance `totalElapsed`,
+    // force-clear lock state and emit one K6-clean `pos:lock_anti_hang_yield` tick so synchronous spin is impossible!
+    let lastLoopElapsed = -1.0;
+    let noYieldLoops = 0;
+
     while (
       totalElapsed < resolveLiveConfig().timeoutSec ||
       (Number(globalThis.__POST_SWIM_INLAND_SPRINT_SEC__) > 0 && totalElapsed < resolveLiveConfig().timeoutSec + 12.0) ||
@@ -1468,6 +1475,37 @@
     ) {
       const o = resolveLiveConfig();
       const obs = ctx.obs || {};
+      if (totalElapsed === lastLoopElapsed) {
+        noYieldLoops += 1;
+        if (noYieldLoops >= 3) {
+          track.locked = false;
+          clearStickyCar();
+          track.holdTicks = 0;
+          phase = "acquire_target";
+          noYieldLoops = 0;
+          publishLockTargetBeacon(null);
+          publishLockApproachPath(null);
+          yield {
+            lx: 0,
+            ly: -0.50,
+            rx: round4(clamp(sweepDir * 0.30, -o.maxCamRx, o.maxCamRx)),
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:lock_anti_hang_yield",
+          };
+          const ahDt = stepDt(ctx.obs);
+          totalElapsed += ahDt;
+          acquireSec += ahDt;
+          lastLoopElapsed = totalElapsed;
+          continue;
+        }
+      } else {
+        noYieldLoops = 0;
+        lastLoopElapsed = totalElapsed;
+      }
       if (obs.s1 === "menu") {
         onFootBevPinSec = 0.0;
         postSwimWallPinSec = 0.0;
@@ -4366,47 +4404,56 @@
 
         if (o.enableDepthDipLock && !s53Acq.onlyFastPassBy && !s53Acq.rejectedNonSedanOrOwn && !s53Acq.glassReflectionBlocked && !yachtVetoWaterAheadNow && !(glassReflectionVetoSec > 0.0 && corridor.hasR && corridor.maxRoad9 < 0.08 && (Number(obs.vehFrac) || 0) < 0.09)) {
           const dipTarget = findRoadEdgeDepthDip(obs, corridor, { dipMinDelta: o.dipMinDelta });
-          if (dipTarget) {
+          if (dipTarget && !targetMatchesOwnCarDir(dipTarget) && !isSuppressedWaterYacht(dipTarget) && !isSuppressedGlassTarget(dipTarget)) {
             track.dipStreak += 1;
             if (track.dipStreak >= o.dipConfirmTicks) {
+              track.dipStreak = 0;
               lockOrUpdateTrack(dipTarget, dtProbe, 1.0);
               phase = "approach_flank";
               continue;
             }
           } else if (
-            (obs.vehFrac !== undefined && Number(obs.vehFrac) >= o.acquireVehFracMin) ||
-            (obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= o.acquireVehFracMin * 0.72)
+            !dipTarget && (
+              (obs.vehFrac !== undefined && Number(obs.vehFrac) >= o.acquireVehFracMin) ||
+              (obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= o.acquireVehFracMin * 0.72)
+            )
           ) {
-            track.dipStreak += 1;
-            if (track.dipStreak >= o.dipConfirmTicks) {
-              // Estimate target azimuth from minimum depth bin / hood asymmetry
-              let minIdx = 4;
-              let minD = 2.0;
-              for (let bi = 1; bi <= 7; bi++) {
-                if (corridor.D[bi] < minD) {
-                  minD = corridor.D[bi];
-                  minIdx = bi;
-                }
+            // Estimate target azimuth FIRST so own-car / yacht / glass vetoes run BEFORE locking (E313 Gate #55)!
+            let minIdx = 4;
+            let minD = 2.0;
+            for (let bi = 1; bi <= 7; bi++) {
+              if (corridor.D[bi] < minD) {
+                minD = corridor.D[bi];
+                minIdx = bi;
               }
-              const asym = clamp((corridor.hood[0] - corridor.hood[2]) * 0.45, -0.28, 0.28);
-              const estCx = minD < 0.72
-                ? clamp(0.50 + 0.50 * CORRIDOR_X[minIdx], 0.14, 0.86)
-                : clamp(0.50 + asym, 0.22, 0.78);
-              const vf = Math.max(Number(obs.vehFrac) || 0, Number(obs.lowerCenterVehFrac) || 0);
-              const estW = clamp(Math.sqrt(vf * 1.15), 0.10, 0.42);
-              const estH = clamp(estW * 0.75, 0.08, 0.34);
-              lockOrUpdateTrack({
-                cx: estCx,
-                cy: 0.58,
-                w: estW,
-                h: estH,
-                area: estW * estH,
-                conf: clamp(0.42 + vf * 1.5, 0.42, 0.78),
-                box: [round4(estCx), 0.58, round4(estW), round4(estH), round4(clamp(0.42 + vf * 1.5, 0.42, 0.78))],
-                source: "semantic_veh_frac",
-              }, dtProbe, 1.0);
-              phase = "approach_flank";
-              continue;
+            }
+            const asym = clamp((corridor.hood[0] - corridor.hood[2]) * 0.45, -0.28, 0.28);
+            const estCx = minD < 0.72
+              ? clamp(0.50 + 0.50 * CORRIDOR_X[minIdx], 0.14, 0.86)
+              : clamp(0.50 + asym, 0.22, 0.78);
+            const vf = Math.max(Number(obs.vehFrac) || 0, Number(obs.lowerCenterVehFrac) || 0);
+            const estW = clamp(Math.sqrt(vf * 1.15), 0.10, 0.42);
+            const estH = clamp(estW * 0.75, 0.08, 0.34);
+            const semTarget = {
+              cx: estCx,
+              cy: 0.58,
+              w: estW,
+              h: estH,
+              area: estW * estH,
+              conf: clamp(0.42 + vf * 1.5, 0.42, 0.78),
+              box: [round4(estCx), 0.58, round4(estW), round4(estH), round4(clamp(0.42 + vf * 1.5, 0.42, 0.78))],
+              source: "semantic_veh_frac",
+            };
+            if (!targetMatchesOwnCarDir(semTarget) && !isSuppressedWaterYacht(semTarget) && !isSuppressedGlassTarget(semTarget)) {
+              track.dipStreak += 1;
+              if (track.dipStreak >= o.dipConfirmTicks) {
+                track.dipStreak = 0;
+                lockOrUpdateTrack(semTarget, dtProbe, 1.0);
+                phase = "approach_flank";
+                continue;
+              }
+            } else {
+              track.dipStreak = 0;
             }
           } else {
             track.dipStreak = 0;
@@ -4416,7 +4463,8 @@
         if (acquireSec >= o.acquireMaxSec && reacquires === 0 && totalElapsed >= o.acquireMaxSec && !s53Acq.onlyFastPassBy && !s53Acq.rejectedNonSedanOrOwn) {
           // Relax vehicle confidence slightly after full corridor sweep if a faint vehicle is visible
           const faintVeh = parseNearestVeh(obs, o.maintainConfMin);
-          if (faintVeh) {
+          if (faintVeh && !targetMatchesOwnCarDir(faintVeh) && !isSuppressedWaterYacht(faintVeh) && !isSuppressedGlassTarget(faintVeh)) {
+            track.dipStreak = 0;
             lockOrUpdateTrack(faintVeh, dtProbe, 1.0);
             phase = "approach_flank";
             continue;
@@ -5214,6 +5262,7 @@
           clearStickyCar();
           track.holdTicks = 0;
           publishLockTargetBeacon(null);
+          publishLockApproachPath(null);
           phase = "acquire_target";
           continue;
         }

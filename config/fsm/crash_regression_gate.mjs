@@ -165,6 +165,17 @@ function makeDrivingObs(r, dt, overrides = {}) {
 function runDrivingOptFixture(filename, opts = {}) {
   const rows = loadFixtureRows(filename);
   const { sandbox, skills, ctx } = createSandbox();
+  // FSM v230m (#2586 Red-Team isolation): pin sandbox takeover thresholds so live 100%-SF epochs writing
+  // `takeoverActConf: 1.01` to disk `fsm_node_overrides.json` NEVER perturb offline Gate 06!
+  const ovNodeParams = sandbox.__FSM_OVERRIDES__ && sandbox.__FSM_OVERRIDES__.nodeParams;
+  if (ovNodeParams && typeof ovNodeParams === "object") {
+    for (const nk of ["opt_a_toggle_shield", "opt_a_driving_shield"]) {
+      if (ovNodeParams[nk] && typeof ovNodeParams[nk] === "object") {
+        ovNodeParams[nk].takeoverActConf = 0.48;
+        ovNodeParams[nk].takeoverOodConf = 0.35;
+      }
+    }
+  }
   const fn = skills.get("opt_a_toggle_shield");
   const gen = fn(ctx, {
     durationSec: 9999,
@@ -8095,6 +8106,149 @@ function runFixture54GrappleMashSquareQte() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 55 (FSM v230m — Real E313 c01 t=72.05s P0 Zero-Yield Infinite Hang
+// Cure in `skill_lock_and_approach.js` + `dipTarget`/`semantic_veh_frac`/`faintVeh`
+// Own-Car Veto + Hard Zero-Yield Anti-Hang Circuit Breaker!)
+// ============================================================================
+function runFixture55E313ZeroYieldHangCure() {
+  const rows = loadFixtureRows("55_e313_c01_lock_approach_zero_yield_hang.jsonl.gz");
+  const stats = {
+    e313RowsCompleted: 0,
+    e313ElapsedMs: 9999.0,
+    e313CvMatchCalls: 0,
+    e313LockedOwnCarTicks: 0,
+    e313AntiHangTicks: 0,
+    synthCompleted: 0,
+    synthElapsedMs: 9999.0,
+    synthCvMatchCalls: 0,
+    synthLockedOwnCarTicks: 0,
+    breakerTriggered: false,
+    breakerElapsedMs: 9999.0,
+    breakerCvMatchCalls: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 55A: Exact real E313 c01 15-frame hang repro (`t=71.93..72.17s`, `row[3558]` dipTarget <-> own-car unlock)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    ctx.cv = {
+      match() {
+        stats.e313CvMatchCalls++;
+        return 0.0;
+      },
+    };
+    const gen = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 15.0, enableDepthDipLock: true });
+    const t0r = Date.now();
+    let lastT = null;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.018;
+      lastT = t;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: "on_foot",
+        engineRunning: false,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 2.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.e313RowsCompleted++;
+      if (act.tag === "pos:lock_approach_flank" || act.tag === "pos:lock_sidestep_obstacle") {
+        stats.e313LockedOwnCarTicks++;
+      }
+      if (act.tag === "pos:lock_anti_hang_yield") {
+        stats.e313AntiHangTicks++;
+      }
+    }
+    stats.e313ElapsedMs = Number((Date.now() - t0r).toFixed(2));
+  }
+
+  // Part 55B: Synthetic `semantic_veh_frac` + `faintVeh` own-car direction ping-pong stress test (30 ticks past acquireMaxSec)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    ctx.cv = {
+      match() {
+        stats.synthCvMatchCalls++;
+        return 0.0;
+      },
+    };
+    const genS = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 15.0, acquireMaxSec: 0.4, enableDepthDipLock: true });
+    const t0s = Date.now();
+    for (let i = 0; i < 30; i++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.5, vehFrac: 0.14, lowerCenterVehFrac: 0.10,
+        roadFrac: 0.55, upperHoodLCR: [0.85, 0.85, 0.85],
+        corridorDepth9: [0.80, 0.80, 0.80, 0.80, 0.36, 0.80, 0.80, 0.80, 0.80],
+        corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+        detections: [[0.50, 0.56, 0.14, 0.12, 0.28]],
+        route: { active: false, personalCarVisible: true, personalCarDistNorm: 0.26, personalCarBearing: 0.02 },
+        traffic: { parkedCarTarget: { present: false }, cars: [] },
+      };
+      ctx.obs = obs;
+      const st = genS.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.synthCompleted++;
+      if (act.tag === "pos:lock_approach_flank" || act.tag === "pos:lock_sidestep_obstacle") {
+        stats.synthLockedOwnCarTicks++;
+      }
+    }
+    stats.synthElapsedMs = Number((Date.now() - t0s).toFixed(2));
+  }
+
+  // Part 55C: Adversarial getter-flip zero-yield ping-pong MUST be broken immediately by `pos:lock_anti_hang_yield`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    ctx.cv = {
+      match() {
+        stats.breakerCvMatchCalls++;
+        return 0.0;
+      },
+    };
+    const genB = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 10.0, enableDepthDipLock: false });
+    const t0b = Date.now();
+    let routeReads = 0;
+    for (let i = 0; i < 6; i++) {
+      const advObs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.0, vehFrac: 0.10, roadFrac: 0.50,
+        upperHoodLCR: [0.85, 0.85, 0.85],
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+        traffic: {
+          parkedCarTarget: { present: true, cx: 0.0, dist: 0.55, area: 0.04, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+          cars: [{ cx: 0.0, dist: 0.55, area: 0.04, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }],
+        },
+        route: {
+          active: false,
+          get personalCarVisible() {
+            // `readPersonalCarMinimap` reads `personalCarVisible` twice per phase: false in acquire -> true in approach!
+            return (Math.floor(routeReads++ / 2) % 2) === 1;
+          },
+          personalCarDistNorm: 0.20,
+          personalCarBearing: 0.0,
+        },
+      };
+      ctx.obs = advObs;
+      const st = genB.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, advObs, st.value, stats);
+      if (act.tag === "pos:lock_anti_hang_yield") {
+        stats.breakerTriggered = true;
+      }
+    }
+    stats.breakerElapsedMs = Number((Date.now() - t0b).toFixed(2));
+  }
+
+  return stats;
+}
+
 // Gate 50 (MILESTONE!): FSM v230h.3 Real E308 c07 `fs=0.957` Hold Dead-Zone + c10 Alley Hold + c05 Flipped-Tri + Iron Law #1 Fresh-Car Audit
 {
   const m = runFixture50E308DeadZoneFlippedTriFreshCar();
@@ -8224,6 +8378,28 @@ function runFixture54GrappleMashSquareQte() {
   ]);
 }
 
+// Gate 55: FSM v230m Real E313 c01 t=72.05s P0 Zero-Yield Infinite Hang Cure + Own-Car Veto + Hard Anti-Hang Circuit Breaker
+{
+  const m = runFixture55E313ZeroYieldHangCure();
+  evaluateGate("55", "E313 c01 zero-yield hang cure + anti-hang", m, [
+    ["e313RowsCompleted == 15", m.e313RowsCompleted === 15, `got ${m.e313RowsCompleted}`],
+    ["e313ElapsedMs < 50", m.e313ElapsedMs < 50, `got ${m.e313ElapsedMs}ms`],
+    ["e313CvMatchCalls <= 60", m.e313CvMatchCalls <= 60, `got ${m.e313CvMatchCalls}`],
+    ["e313LockedOwnCarTicks == 0", m.e313LockedOwnCarTicks === 0, `got ${m.e313LockedOwnCarTicks}`],
+    ["e313AntiHangTicks == 0", m.e313AntiHangTicks === 0, `got ${m.e313AntiHangTicks}`],
+    ["synthCompleted == 30", m.synthCompleted === 30, `got ${m.synthCompleted}`],
+    ["synthElapsedMs < 50", m.synthElapsedMs < 50, `got ${m.synthElapsedMs}ms`],
+    ["synthCvMatchCalls <= 120", m.synthCvMatchCalls <= 120, `got ${m.synthCvMatchCalls}`],
+    ["synthLockedOwnCarTicks == 0", m.synthLockedOwnCarTicks === 0, `got ${m.synthLockedOwnCarTicks}`],
+    ["breakerTriggered == true", m.breakerTriggered === true, `got ${m.breakerTriggered}`],
+    ["breakerElapsedMs < 50", m.breakerElapsedMs < 50, `got ${m.breakerElapsedMs}ms`],
+    ["breakerCvMatchCalls <= 60", m.breakerCvMatchCalls <= 60, `got ${m.breakerCvMatchCalls}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -8337,6 +8513,8 @@ for (const r of results) {
     detail = `hop[A=${m.hopAMaxJumpM}m,B=${m.hopBMaxJumpM}m,miss=${m.approachMissingBeaconTicks},rx=${m.maxLockedAbsRx}] sticky[occ=${m.stickyHeldOcclusionTicks},ign=${m.stickyIgnoredOtherCarTicks},frDrop=${m.stickyFrontierDropouts},lxFlip=${m.stickyWrongSignLxTicks},blk=${m.stickyBeaconBlinks},exp=${m.stickyUnlockedAfterExpiry}] c05[brk=${m.c05LeadBrakeTicks}@${m.c05FirstBrakeTSec}s,maxR2=${m.c05MaxR2DuringLeadClosing},oppFP=${m.c08OppLaneFalseBrakeTicks}] lotDet[t=${m.lotGridDetourTicks},pos=${m.lotGridDetourSteerPos},can=${m.lotGridDetourCancelledOnStreet}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "54") {
     detail = `ocr[${m.ocrHz60}Hz,maxSq=${m.ocrMaxConsecSq},spr=${m.ocrExitedToSprint}] blind[@${m.blindBurstFiredAtSec}s,${m.blindBurstHz}Hz,spr=${m.blindResumedSprint}] stl/lpAb=${m.stealAbortedOnGrapple}/${m.lockpickAbortedOnGrapple} p35s[k5=${m.persistentOcrK5Stops}/${m.evadePersistentK5Stops},spr=${m.persistentOcrSprintTicks}/${m.evadePersistentSprintTicks}] lkInC[ab=${m.lockAbortedToCombatSec}s,msh=${m.lockToBlindMashSec}s@${m.lockBlindMashHz}Hz] copCo=${m.policeGrappleCooccurOk} cap=${m.k5TimeoutCapSec}s negFP=${m.negFalseTriggers} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "55") {
+    detail = `e313[${m.e313RowsCompleted}f,${m.e313ElapsedMs}ms,cv=${m.e313CvMatchCalls},ownLk=${m.e313LockedOwnCarTicks},ah=${m.e313AntiHangTicks}] synth[${m.synthCompleted}f,${m.synthElapsedMs}ms,cv=${m.synthCvMatchCalls},ownLk=${m.synthLockedOwnCarTicks}] brk[trig=${m.breakerTriggered},${m.breakerElapsedMs}ms,cv=${m.breakerCvMatchCalls}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
