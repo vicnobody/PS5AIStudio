@@ -37584,6 +37584,166 @@ test("FSM v230r (#2684): (1) open-road peripheral cmdArcBlocked=true + 2D grid s
   }
 });
 
+test("FSM v230s (#2693): (1) E320 c08 banana-leaf occlusion (`egoCarVis=false, cov=0.06..0.19, egoYellowHeavy=true`) & Map-confirmed sellable car suppress false visual-only `pos:unsellable_commercial_bailout_tri` while unoccluded commercial & explicit OCR still bail, (2a) E320 c03 Pause Menu `返回 ○` on `s1=on_foot` fade emits 0 `pos:dismiss_onfoot_back_circle`, (2b) phantom `route.active=true, minimapGpsConf=0.20..0.25, destInMinimap=false` NEVER skips `set_paynspray_waypoint` as `gps_already_active`, (2c) E320 c01 Pause `加地圖`/`M地圖` with `highlightedSlot=-1` locks Row 0 -> `cross` with 0 `dpad_up` while moving gameplay & Save submenu stay strictly guarded", () => {
+  // (1) P0 #1: Banana-leaf occluded camera & Map-confirmed sellable SUV vs real commercial negative controls
+  {
+    // (1a) Occluded camera (`egoCarVisible: false, cov: 0.12, egoYellowHeavy: true, egoYellowFrac: 0.26`) WITHOUT confirmed sellable -> 0 bailout!
+    const hOcc = createHost();
+    hOcc.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, confirmedStolenSedanInSeat: false, exitOnStateChange: false });
+    let occBail = 0, occTri = 0;
+    for (let k = 0; k < 20; k++) {
+      const r = hOcc.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 1.5, minimapGpsConf: 0.95,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.12, egoVehicle: { egoYellowHeavy: true, egoYellowFrac: 0.26, egoTallBoxy: false } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [6, 7.5, 7.5, 7.5, 7.5, 7.5, 6] },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) break;
+      if (r.action.tag === "pos:unsellable_commercial_bailout_tri") occBail++;
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) occTri++;
+    }
+    assert.equal(occBail, 0, `banana-leaf occluded camera (cov=0.12) must emit 0 unsellable_commercial_bailout_tri, got ${occBail}`);
+    assert.equal(occTri, 0, `banana-leaf occluded camera must emit 0 triangle presses, got ${occTri}`);
+
+    // (1b) Map-confirmed sellable SUV (`__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true`) even with unoccluded yellow glare (`cov=0.55`) -> 0 bailout!
+    const hConf = createHost();
+    hConf.sandbox.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+    hConf.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, confirmedStolenSedanInSeat: true, exitOnStateChange: false });
+    let confBail = 0;
+    for (let k = 0; k < 20; k++) {
+      const r = hConf.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 1.5, minimapGpsConf: 0.95,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoYellowHeavy: true, egoYellowFrac: 0.30, egoTallBoxy: false } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [6, 7.5, 7.5, 7.5, 7.5, 7.5, 6] },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:unsellable_commercial_bailout_tri") confBail++;
+    }
+    assert.equal(confBail, 0, `Map-confirmed sellable SUV must emit 0 visual-only unsellable_commercial_bailout_tri, got ${confBail}`);
+
+    // (1c) Negative control A: unoccluded unconfirmed yellow heavy machinery (`egoCarVisible: true, cov: 0.55, yH: true`) STILL bails out!
+    const hReal = createHost();
+    hReal.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, confirmedStolenSedanInSeat: false, exitOnStateChange: false });
+    let realBail = 0, realDone = null;
+    for (let k = 0; k < 20; k++) {
+      const r = hReal.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 1.0, minimapGpsConf: 0.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoYellowHeavy: true, egoYellowFrac: 0.32, egoTallBoxy: false } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [6, 7.5, 7.5, 7.5, 7.5, 7.5, 6] },
+      }));
+      if (r.done) { realDone = r.result; break; }
+      if (r.action.tag === "pos:unsellable_commercial_bailout_tri") realBail++;
+    }
+    assert.ok(realBail >= 4 && realDone && realDone.reason === "own_car_or_nonsedan_bailout", `unoccluded unconfirmed yellow heavy machinery must still bail, got bail=${realBail} done=${JSON.stringify(realDone)}`);
+
+    // (1d) Negative control B: explicit forklift OCR `移動貨叉` STILL bails even when occluded (`cov=0.10`)!
+    const hOcr = createHost();
+    hOcr.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, confirmedStolenSedanInSeat: false, exitOnStateChange: false });
+    let ocrBail = 0, ocrDone = null;
+    for (let k = 0; k < 20; k++) {
+      const r = hOcr.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 1.0, v3LiveOCRSample: ["移動貨叉"],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.10, egoVehicle: { egoYellowHeavy: true, egoYellowFrac: 0.25 } },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, fwdArcClearM: [6, 7.5, 7.5, 7.5, 7.5, 7.5, 6] },
+      }));
+      if (r.done) { ocrDone = r.result; break; }
+      if (r.action.tag === "pos:unsellable_commercial_bailout_tri") ocrBail++;
+    }
+    assert.ok(ocrBail >= 4 && ocrDone && ocrDone.reason === "own_car_or_nonsedan_bailout", `explicit 移動貨叉 OCR must always bail even if occluded, got bail=${ocrBail}`);
+  }
+
+  // (2a) P0 #2a: Pause Menu `返回 ○` on `s1="on_foot"` fade NEVER triggers `matchPhoneBackCircle` or `pos:dismiss_onfoot_back_circle`!
+  {
+    const hPbc = createHost({
+      matcher: (_roi, sig) => (sig === hPbc.sandbox.PHONE_BACK_CIRCLE_SIG ? 0.90 : 0.0),
+    });
+    const ctxPbc = { cv: { match: (_roi, sig) => (sig === hPbc.sandbox.PHONE_BACK_CIRCLE_SIG ? 0.90 : 0.0) } };
+    const pauseObsOnFoot = makeObs({
+      dt: 0.033, s1: "on_foot", motion: 0.1,
+      v3LiveOCRSample: ["VU", "M地圖", "遊戲", "◎ 商店", "② 協助", "回 攝影工坊"],
+    });
+    assert.equal(hPbc.sandbox.matchPhoneBackCircle(ctxPbc, pauseObsOnFoot), false, "matchPhoneBackCircle must return false when Pause Menu OCR is visible!");
+    // Genuine on-foot overlay (no Pause OCR) still returns true!
+    const phoneObsOnFoot = makeObs({ dt: 0.033, s1: "on_foot", motion: 0.1, v3LiveOCRSample: [] });
+    assert.equal(hPbc.sandbox.matchPhoneBackCircle(ctxPbc, phoneObsOnFoot), true, "genuine on-foot back-circle overlay (no Pause OCR) must still match!");
+
+    // Even if matchPhoneBackCircle were forced true, steal_and_sell_car MUST NOT fire `pos:dismiss_onfoot_back_circle` on Pause OCR!
+    hPbc.sandbox.matchPhoneBackCircle = () => true;
+    hPbc.start("steal_and_sell_car", { maxCycles: 1, continuous: false, toggles: { sellCarMenu: false } });
+    let dismissTicks = 0;
+    for (let k = 0; k < 15; k++) {
+      const r = hPbc.tick(pauseObsOnFoot);
+      if (r.done) break;
+      if (r.action.tag === "pos:dismiss_onfoot_back_circle") dismissTicks++;
+    }
+    assert.equal(dismissTicks, 0, `steal_and_sell_car MUST emit 0 pos:dismiss_onfoot_back_circle on Pause Menu OCR, got ${dismissTicks}`);
+  }
+
+  // (2b) P0 #2b: Phantom `route.active=true, destInMinimap=false, minimapGpsConf=0.22` MUST NOT skip `set_paynspray_waypoint`!
+  {
+    const phantomGpsObs = makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, gpsDetected: false, minimapGpsConf: 0.22,
+      route: { active: true, destInMinimap: false, destDistNorm: 1.0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+    });
+    const hWp1 = createHost({ matcher: () => 0.0 });
+    hWp1.start("set_paynspray_waypoint", { gpsAlreadyActiveConf: 0.40 });
+    const s1 = hWp1.tick(phantomGpsObs);
+    assert.equal(s1.done, false, "set_paynspray_waypoint(gpsAlreadyActiveConf:0.40) MUST NOT skip on phantom route.active + conf=0.22!");
+
+    const hWp2 = createHost({ matcher: () => 0.0 });
+    hWp2.start("set_paynspray_waypoint", {});
+    const s2 = hWp2.tick(phantomGpsObs);
+    assert.equal(s2.done, false, "set_paynspray_waypoint({}) MUST NOT skip on phantom route.active + destInMinimap=false + conf=0.22!");
+
+    // Genuine high-conf route (`minimapGpsConf: 0.72`) STILL skips cleanly as `gps_already_active`!
+    const hWpOk = createHost({ matcher: () => 0.0 });
+    hWpOk.start("set_paynspray_waypoint", { gpsAlreadyActiveConf: 0.40 });
+    const sOk = hWpOk.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, gpsDetected: false, minimapGpsConf: 0.72,
+      route: { active: true, destInMinimap: false, destDistNorm: 1.0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+    }));
+    assert.equal(sOk.done, true);
+    assert.equal(sOk.result.reason, "gps_already_active");
+  }
+
+  // (2c) P0 #2c: Pause Menu `加地圖` / `M地圖` with `highlightedSlot=-1` locks Row 0 -> `cross` with 0 `dpad_up`,
+  //      while moving gameplay & Save Game submenu stay strictly guarded!
+  {
+    const atlasSrc = readFsmFile("menu_visual_atlas.js");
+    const hAt = createHost({ matcher: () => 0.0, extraScripts: [atlasSrc] });
+    hAt.start("navigate_menu_atlas", { target: "map_sub_paynspray", useWallClock: false, maxTotalSec: 10.0 });
+    let dpadUpTicks = 0, enterMapTicks = 0;
+    for (let k = 0; k < 45; k++) {
+      const inMap = enterMapTicks >= 1;
+      const r = hAt.tick(makeObs({
+        dt: 0.05, s1: inMap ? "map" : "menu", motion: 0.0, minimapDiff: 0.0, egoSpeed: 0.0,
+        v3LiveOCRSample: inMap ? ["重新置中", "設定目的地", "離開"] : ["VI", "加地圖", "遊戲", "◎商店", "③ 協助", "設定"],
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) break;
+      if (r.action.tag === "pos:menu_atlas_pause_nav" && Array.isArray(r.action.buttons) && r.action.buttons.includes("dpad_up")) dpadUpTicks++;
+      if (r.action.tag === "pos:menu_atlas_enter_map" && Array.isArray(r.action.buttons) && r.action.buttons.includes("cross")) enterMapTicks++;
+      if (inMap && k >= 25) break;
+    }
+    assert.equal(dpadUpTicks, 0, `Pause Menu 加地圖 Row-0 fast-lock must emit 0 dpad_up ticks, got ${dpadUpTicks}`);
+    assert.ok(enterMapTicks >= 1, `Pause Menu 加地圖 must press cross to enter Map, got ${enterMapTicks}`);
+
+    // Negative control 1: Moving on-foot gameplay with stale Pause OCR MUST stay `"gameplay"` (Pit Stop 158!)
+    const hMov = createHost({ matcher: () => 0.0, extraScripts: [atlasSrc] });
+    const ctxMov = { cv: { match: () => 0.0 }, obs: makeObs({ s1: "on_foot", motion: 4.9, minimapDiff: 2.0, v3LiveOCRSample: ["VI", "加地圖", "遊戲", "◎商店"] }) };
+    const visMov = hMov.sandbox.identifyVisibleMenuState(ctxMov, { screenOnly: true });
+    assert.equal(visMov.screen, "gameplay", `moving on_foot with stale Pause OCR MUST remain gameplay, got ${visMov.screen}`);
+
+    // Negative control 2: Pause `儲存遊戲` submenu MUST NOT be treated as Row-0 `地圖`!
+    const hSave = createHost({ matcher: () => 0.0, extraScripts: [atlasSrc] });
+    const ctxSave = { cv: { match: () => 0.0 }, obs: makeObs({ s1: "menu", motion: 0.0, v3LiveOCRSample: ["遊戲", "儲存遊戲", "載入遊戲"] }) };
+    const visSave = hSave.sandbox.identifyVisibleMenuState(ctxSave, { screenOnly: true });
+    assert.equal(visSave.screen, "pause_menu", "pause submenu still stays pause_menu without triggering map");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

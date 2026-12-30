@@ -1045,6 +1045,14 @@
 
   function matchPhoneBackCircle(ctx, obs) {
     if (!ctx || !obs || obs.s1 === "menu" || obs.s1 === "map") return false;
+    // FSM v230s (#2693 P0 #2a — E320 c03 t=11.87..12.07s Pause Menu `返回 ○` misread cure):
+    // Never classify Pause/Map menu bottom-right `返回 ○` as an accidental on-foot phone/scanner overlay when
+    // Pause/Map OCR (`地圖`/`遊戲`/`商店`/`設定`/`攝影工坊`) is visible without iFruit smartphone OCR!
+    const C_pbc = globalThis.__FSM_DRIVING_CORE__;
+    const isPhoneOcrPbc = Boolean(C_pbc && typeof C_pbc.detectSmartphoneOcr === "function" && C_pbc.detectSmartphoneOcr(obs));
+    if (!isPhoneOcrPbc && C_pbc && typeof C_pbc.detectPauseOrMapMenuOcr === "function" && C_pbc.detectPauseOrMapMenuOcr(obs)) {
+      return false;
+    }
     if (!ctx.cv || typeof ctx.cv.match !== "function") return false;
     try {
       const sc = Number(ctx.cv.match(PHONE_BACK_CIRCLE_SIG.roi, PHONE_BACK_CIRCLE_SIG));

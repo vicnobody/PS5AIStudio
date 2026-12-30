@@ -9743,6 +9743,236 @@ function runFixture60E319OpenRoadHoldAndPostMapRRingAbort() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 61 (FSM v230s #2693 — Real E320 c08 Banana-Leaf Occlusion False
+//             `pos:unsellable_commercial_bailout_tri` on `$7,390` Sellable SUV
+//             + E320 c03 Pause-Open `s1="on_foot"` `dismiss_onfoot_back_circle`
+//             Abort & Phantom `route.active=true (gpsConf=0.20..0.25)` GPS-Blind
+//             Driving + E320 c01 Pause `加地圖` 15x `dpad_up` Cure):
+//   Verbatim 228 real PS5 Epoch #320 rows:
+//     - Part 61A (`c08_banana_bailout`, 81 rows `t=9.0..10.7s`):
+//       BOTH unconfirmed (`cov=0.06..0.19` occlusion guard) AND confirmed (`$7,390` sellable SUV)
+//       MUST emit `0` `pos:unsellable_commercial_bailout_tri` & `0` `triangle` ticks; unoccluded
+//       unconfirmed yellow heavy machinery (`cov=0.55`) & explicit `移動貨叉` OCR MUST still bail!
+//     - Part 61B (`c03_pause_abort`, 66 rows `t=10.5..12.7s`):
+//       `navigate_menu_atlas` waits cleanly across blurred `s1="on_foot"` fade until Pause OCR arrives
+//       (`0` `dpad_up`, enters Map cleanly via `cross`!), AND `steal_and_sell_car` emits `0`
+//       `pos:dismiss_onfoot_back_circle` ticks on Pause Menu OCR (`M地圖` / `加地圖`)!
+//     - Part 61C (`c03_phantom_gps`, 81 rows `t=34.8..37.5s`):
+//       `set_paynspray_waypoint` (`gpsAlreadyActiveConf: 0.40` & `{}`) NEVER skips on phantom
+//       `route.active=true, destInMinimap=false, minimapGpsConf=0.20..0.25` (opens Map cleanly!),
+//       `v230_driving_supervisor` reports `sliceGpsRatio === 0`, while genuine `gpsConf=0.78` still skips!
+// ============================================================================
+function runFixture61E320BananaBailoutAndGpsBlind() {
+  const rows = loadFixtureRows("61_e320_c08_false_unsellable_bailout_and_c03_gps_blind.jsonl.gz");
+  const c08Rows = rows.filter((r) => r._part === "c08_banana_bailout");
+  const c03PauseRows = rows.filter((r) => r._part === "c03_pause_abort");
+  const c03PhantomRows = rows.filter((r) => r._part === "c03_phantom_gps");
+
+  const stats = {
+    rowsReplayed: rows.length,
+    c08OccBailTriTicks: 0,
+    c08OccAnyTriTicks: 0,
+    c08ConfBailTriTicks: 0,
+    c08RealCommercialBailOk: false,
+    c08ExplicitOcrBailOk: false,
+    c03AtlasOptsTicks: 0,
+    c03AtlasCrossTicks: 0,
+    c03AtlasDpadUpTicks: 0,
+    c03DismissCircleTicks: 0,
+    c01AddMapDpadUpTicks: 0,
+    c01AddMapCrossTicks: 0,
+    c03PhantomSkippedCount: 0,
+    c03PhantomOptsTicks: 0,
+    c03PhantomSliceGpsRatio: 1.0,
+    genuineHighGpsSkipsOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 61A: E320 c08 banana-leaf occlusion (`confirmed=false` and `confirmed=true`) + 2 negative controls
+  {
+    for (const confirmed of [false, true]) {
+      const sb = createSandbox();
+      if (confirmed) sb.sandbox.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+      const gen = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+        durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true,
+        confirmedStolenSedanInSeat: confirmed, exitOnStateChange: false,
+      });
+      for (let i = 0; i < c08Rows.length; i++) {
+        const r = c08Rows[i];
+        const obs = Object.assign({}, r, {
+          dt: 0.033, s1: r.s1State || "in_vehicle", engineRunning: true,
+          motion: Number(r.motionEma || 1.0), bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+        });
+        sb.ctx.obs = obs;
+        sb.ctx.stepCount = i;
+        const st = gen.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (act.tag === "pos:unsellable_commercial_bailout_tri") {
+          if (confirmed) stats.c08ConfBailTriTicks++;
+          else stats.c08OccBailTriTicks++;
+        }
+        if (!confirmed && Array.isArray(act.buttons) && act.buttons.includes("triangle")) {
+          stats.c08OccAnyTriTicks++;
+        }
+      }
+    }
+
+    // Negative control 1: unoccluded unconfirmed yellow heavy commercial (`egoCarVisible=true, cov=0.55, yH=true`) MUST bail!
+    const rBase = c08Rows[24] || c08Rows[0];
+    const sbReal = createSandbox();
+    const gReal = sbReal.skills.get("opt_a_toggle_shield")(sbReal.ctx, {
+      durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, confirmedStolenSedanInSeat: false, exitOnStateChange: false,
+    });
+    let realBailT = 0, realReason = "";
+    for (let k = 0; k < 25; k++) {
+      const obsR = Object.assign({}, rBase, {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 1.0, minimapGpsConf: 0.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoYellowHeavy: true, egoYellowFrac: 0.32, egoTallBoxy: false } },
+        bev: Object.assign({}, rBase.bev25cm || {}, { bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false }),
+      });
+      sbReal.ctx.obs = obsR;
+      const st = gReal.next();
+      if (st.done) { realReason = String((st.value && st.value.reason) || ""); break; }
+      const act = checkActionInvariants(sbReal.sandbox, sbReal.ctx, obsR, st.value, stats);
+      if (act.tag === "pos:unsellable_commercial_bailout_tri") realBailT++;
+    }
+    stats.c08RealCommercialBailOk = Boolean(realBailT >= 4 && realReason === "own_car_or_nonsedan_bailout");
+
+    // Negative control 2: explicit forklift OCR `移動貨叉` even when occluded (`cov=0.10`) MUST bail!
+    const sbOcr = createSandbox();
+    const gOcr = sbOcr.skills.get("opt_a_toggle_shield")(sbOcr.ctx, {
+      durationSec: 6.0, causalVehicleLatch: true, confirmedStolenSedanInSeat: false, exitOnStateChange: false,
+    });
+    let ocrBailT = 0, ocrReason = "";
+    for (let k = 0; k < 25; k++) {
+      const obsO = Object.assign({}, rBase, {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 1.0, v3LiveOCRSample: ["移動貨叉"],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.10, egoVehicle: { egoYellowHeavy: true, egoYellowFrac: 0.25 } },
+        bev: Object.assign({}, rBase.bev25cm || {}, { bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false }),
+      });
+      sbOcr.ctx.obs = obsO;
+      const st = gOcr.next();
+      if (st.done) { ocrReason = String((st.value && st.value.reason) || ""); break; }
+      const act = checkActionInvariants(sbOcr.sandbox, sbOcr.ctx, obsO, st.value, stats);
+      if (act.tag === "pos:unsellable_commercial_bailout_tri") ocrBailT++;
+    }
+    stats.c08ExplicitOcrBailOk = Boolean(ocrBailT >= 4 && ocrReason === "own_car_or_nonsedan_bailout");
+  }
+
+  // Part 61B: E320 c03 Pause-open `s1="on_foot"` fade (`navigate_menu_atlas` + `steal_and_sell_car` zero `dismiss_onfoot_back_circle`) + `c01` `加地圖`
+  {
+    const sbA = createSandbox();
+    const genA = sbA.skills.get("navigate_menu_atlas")(sbA.ctx, {
+      target: "map_sub_paynspray", requireSeatedOrExplicit: true, useWallClock: false, maxTotalSec: 12.0,
+    });
+    for (let k = 0; k < 120; k++) {
+      const r = c03PauseRows[Math.min(k, c03PauseRows.length - 1)];
+      const inMapNow = stats.c03AtlasCrossTicks >= 1;
+      const obsA = Object.assign({}, r, {
+        dt: 0.033,
+        s1: inMapNow ? "map" : (r.s1State || "on_foot"),
+        motion: Number(r.motionEma || 0.1),
+        v3LiveOCRSample: inMapNow ? ["重新置中", "傑森與露", "設定目的地", "離開"] : r.v3LiveOCRSample,
+      });
+      sbA.ctx.obs = obsA;
+      sbA.ctx.stepCount = k;
+      const st = genA.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbA.sandbox, sbA.ctx, obsA, st.value, stats);
+      if (act.tag === "pos:menu_atlas_open_pause" && Array.isArray(act.buttons) && act.buttons.includes("options")) stats.c03AtlasOptsTicks++;
+      if (act.tag === "pos:menu_atlas_enter_map" && Array.isArray(act.buttons) && act.buttons.includes("cross")) stats.c03AtlasCrossTicks++;
+      if (act.tag === "pos:menu_atlas_pause_nav" && Array.isArray(act.buttons) && act.buttons.includes("dpad_up")) stats.c03AtlasDpadUpTicks++;
+      if (inMapNow && k >= 80) break;
+    }
+
+    // Replay real c03 Pause OCR frames (`_srcIdx 356..366`, `s1="on_foot"`, `ocr=["VU","M地圖","遊戲","◎ 商店",...]`) through `steal_and_sell_car`
+    const pauseOcrRows = c03PauseRows.filter((r) => r._srcIdx >= 356 && r._srcIdx <= 366);
+    const sbM = createSandbox();
+    sbM.sandbox.matchPhoneBackCircle = () => true;
+    const genM = sbM.skills.get("steal_and_sell_car")(sbM.ctx, { maxCycles: 1, continuous: false, toggles: { sellCarMenu: false } });
+    for (let k = 0; k < pauseOcrRows.length; k++) {
+      const r = pauseOcrRows[k];
+      const obsM = Object.assign({}, r, { dt: 0.033, s1: "on_foot", motion: Number(r.motionEma || 0.1) });
+      sbM.ctx.obs = obsM;
+      const st = genM.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbM.sandbox, sbM.ctx, obsM, st.value, stats);
+      if (act.tag === "pos:dismiss_onfoot_back_circle") stats.c03DismissCircleTicks++;
+    }
+
+    // E320 c01 Pause Menu `ocr=["VI","加地圖","遊戲","◎商店"]` -> 0 dpad_up, immediate cross!
+    const sbC01 = createSandbox();
+    const genC01 = sbC01.skills.get("navigate_menu_atlas")(sbC01.ctx, { target: "map_sub_paynspray", useWallClock: false, maxTotalSec: 10.0 });
+    for (let k = 0; k < 45; k++) {
+      const inMap = stats.c01AddMapCrossTicks >= 1;
+      const obsC = {
+        dt: 0.05, s1: inMap ? "map" : "menu", motion: 0.0, minimapDiff: 0.0, egoSpeed: 0.0,
+        v3LiveOCRSample: inMap ? ["重新置中", "設定目的地", "離開"] : ["VI", "加地圖", "遊戲", "◎商店", "③ 協助", "設定"],
+      };
+      sbC01.ctx.obs = obsC;
+      const st = genC01.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbC01.sandbox, sbC01.ctx, obsC, st.value, stats);
+      if (act.tag === "pos:menu_atlas_pause_nav" && Array.isArray(act.buttons) && act.buttons.includes("dpad_up")) stats.c01AddMapDpadUpTicks++;
+      if (act.tag === "pos:menu_atlas_enter_map" && Array.isArray(act.buttons) && act.buttons.includes("cross")) stats.c01AddMapCrossTicks++;
+      if (inMap && k >= 25) break;
+    }
+  }
+
+  // Part 61C: E320 c03 phantom `route.active=true, destInMinimap=false, minimapGpsConf=0.20..0.25` GPS-blind cure
+  {
+    const rPh = c03PhantomRows.find((r) => r.route && r.route.active === true && Number(r.minimapGpsConf || 0) >= 0.20) || c03PhantomRows[0];
+    for (const wpCfg of [{ gpsAlreadyActiveConf: 0.40 }, {}]) {
+      const sbW = createSandbox();
+      const genW = sbW.skills.get("set_paynspray_waypoint")(sbW.ctx, Object.assign({ useMenuVisualAtlas: true }, wpCfg));
+      for (let k = 0; k < 15; k++) {
+        const obsW = Object.assign({}, rPh, { dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 1.0, egoSpeed: 0.05 });
+        sbW.ctx.obs = obsW;
+        const st = genW.next();
+        if (st.done) {
+          if (st.value && st.value.reason === "gps_already_active") stats.c03PhantomSkippedCount++;
+          break;
+        }
+        const act = checkActionInvariants(sbW.sandbox, sbW.ctx, obsW, st.value, stats);
+        if (Array.isArray(act.buttons) && act.buttons.includes("options")) stats.c03PhantomOptsTicks++;
+      }
+    }
+
+    // Driving supervisor `sliceGpsRatio` across all 81 verbatim phantom GPS rows MUST be 0.0!
+    const sbDrv = createSandbox();
+    const genDrv = sbDrv.skills.get("opt_a_toggle_shield")(sbDrv.ctx, {
+      durationSec: 2.4, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let i = 0; i < c03PhantomRows.length; i++) {
+      const r = c03PhantomRows[i];
+      const obsD = Object.assign({}, r, {
+        dt: 0.033, s1: "in_vehicle", engineRunning: true, motion: Number(r.motionEma || 1.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sbDrv.ctx.obs = obsD;
+      const st = genDrv.next();
+      if (st.done) {
+        stats.c03PhantomSliceGpsRatio = Number((st.value && st.value.sliceGpsRatio) || 0);
+        break;
+      }
+      checkActionInvariants(sbDrv.sandbox, sbDrv.ctx, obsD, st.value, stats);
+    }
+
+    // Negative control: genuine high-conf GPS (`minimapGpsConf=0.78`) STILL skips cleanly via `gps_already_active`!
+    const sbHi = createSandbox();
+    const genHi = sbHi.skills.get("set_paynspray_waypoint")(sbHi.ctx, { gpsAlreadyActiveConf: 0.40 });
+    sbHi.ctx.obs = Object.assign({}, rPh, { dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.78 });
+    const stHi = genHi.next();
+    stats.genuineHighGpsSkipsOk = Boolean(stHi.done && stHi.value && stHi.value.reason === "gps_already_active");
+  }
+
+  return stats;
+}
+
 // Gate 50 (MILESTONE!): FSM v230h.3 Real E308 c07 `fs=0.957` Hold Dead-Zone + c10 Alley Hold + c05 Flipped-Tri + Iron Law #1 Fresh-Car Audit
 {
   const m = runFixture50E308DeadZoneFlippedTriFreshCar();
@@ -10031,6 +10261,32 @@ function runFixture60E319OpenRoadHoldAndPostMapRRingAbort() {
   ]);
 }
 
+// Gate 61: FSM v230s Real E320 c08 Banana-Leaf Occlusion False Bailout + c03 Pause `dismiss_onfoot_back_circle` Abort & Phantom `gpsConf=0.22` Blind Drive + c01 `加地圖`
+{
+  const m = runFixture61E320BananaBailoutAndGpsBlind();
+  evaluateGate("61", "E320 c08 banana bailout + c03 pause/GPS + c01 map v230s", m, [
+    ["rowsReplayed == 228", m.rowsReplayed === 228, `got ${m.rowsReplayed}`],
+    ["c08OccBailTriTicks == 0", m.c08OccBailTriTicks === 0, `got ${m.c08OccBailTriTicks}`],
+    ["c08OccAnyTriTicks == 0", m.c08OccAnyTriTicks === 0, `got ${m.c08OccAnyTriTicks}`],
+    ["c08ConfBailTriTicks == 0", m.c08ConfBailTriTicks === 0, `got ${m.c08ConfBailTriTicks}`],
+    ["c08RealCommercialBailOk == true", m.c08RealCommercialBailOk === true, `got ${m.c08RealCommercialBailOk}`],
+    ["c08ExplicitOcrBailOk == true", m.c08ExplicitOcrBailOk === true, `got ${m.c08ExplicitOcrBailOk}`],
+    ["c03AtlasOptsTicks >= 1", m.c03AtlasOptsTicks >= 1, `got ${m.c03AtlasOptsTicks}`],
+    ["c03AtlasCrossTicks >= 1", m.c03AtlasCrossTicks >= 1, `got ${m.c03AtlasCrossTicks}`],
+    ["c03AtlasDpadUpTicks == 0", m.c03AtlasDpadUpTicks === 0, `got ${m.c03AtlasDpadUpTicks}`],
+    ["c03DismissCircleTicks == 0", m.c03DismissCircleTicks === 0, `got ${m.c03DismissCircleTicks}`],
+    ["c01AddMapDpadUpTicks == 0", m.c01AddMapDpadUpTicks === 0, `got ${m.c01AddMapDpadUpTicks}`],
+    ["c01AddMapCrossTicks >= 1", m.c01AddMapCrossTicks >= 1, `got ${m.c01AddMapCrossTicks}`],
+    ["c03PhantomSkippedCount == 0", m.c03PhantomSkippedCount === 0, `got ${m.c03PhantomSkippedCount}`],
+    ["c03PhantomOptsTicks >= 2", m.c03PhantomOptsTicks >= 2, `got ${m.c03PhantomOptsTicks}`],
+    ["c03PhantomSliceGpsRatio == 0", m.c03PhantomSliceGpsRatio === 0, `got ${m.c03PhantomSliceGpsRatio}`],
+    ["genuineHighGpsSkipsOk == true", m.genuineHighGpsSkipsOk === true, `got ${m.genuineHighGpsSkipsOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -10156,6 +10412,8 @@ for (const r of results) {
     detail = `e318[${m.rowsReplayed}r] bay[hom=${m.doorHomingTicks}/14,r3=${m.doorRearPeekTicks},yld=${m.doorYieldTicks},hld=${m.doorHoldTicks},wall=${m.solidWallHomingLeaks},cap=${m.commitCapReleasedOk}] c02[${m.c02FastHwReason}@${m.c02FastHwSec}s,rev=${m.c02FastHwRevTicks},cap=${m.c02BailoutCapOk}] surr[ev=${m.surrEvadeCalls},spr=${m.surrSprintTicks},ftDrv=${m.surrOnFootDriveTicks},wt=${m.surrSettleWaitTicks},pp=${m.surrNearBayPingPongOk},veh=${m.surrInVehEscapeOk},neg=${m.surrMenuNegOk},lfY=${m.lowFlowYieldCappedOk}] fw[sup=${m.freewayMaxAbsLx},mpc=${m.freewayMpcSwiftMaxAbsLx},ut=${m.freewayUturnTagTicks},surf=${m.surfaceUturnAllowedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "60") {
     detail = `e319[${m.rowsReplayed}r] c06[hld=${m.c06FreezeWindowHoldTicks},drv=${m.c06FreezeWindowDriveTicks}/97,off6=${m.c06SteerOffBlockedArcTicks},sup=${m.c06SupervisorHoldTicks}/${m.c06SupervisorDriveTicks},r204=${m.c06Row204BandBR2},blk=${m.c06Blk225}/${m.c06Blk55},neg=${m.c06NegControlsBlockedOk}] r1438L5Safe=${m.c04Row1438L5SafeZeroR2} c04[i1=${m.c04Inc1HoldTicks}(${m.c04Inc1Reason}),i2=${m.c04Inc2HoldTicks}(${m.c04Inc2Reason}),mHld=${m.c04MissionHoldTicks},circ=${m.c04MissionCircleMashTicks},doorNeg=${m.doorLockpickNegOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "61") {
+    detail = `e320[${m.rowsReplayed}r] c08[occ=${m.c08OccBailTriTicks}/${m.c08OccAnyTriTicks},conf=${m.c08ConfBailTriTicks},real=${m.c08RealCommercialBailOk},ocr=${m.c08ExplicitOcrBailOk}] c03P[opt=${m.c03AtlasOptsTicks},x=${m.c03AtlasCrossTicks},up=${m.c03AtlasDpadUpTicks},dis=${m.c03DismissCircleTicks}] c01[up=${m.c01AddMapDpadUpTicks},x=${m.c01AddMapCrossTicks}] ph[sk=${m.c03PhantomSkippedCount},opt=${m.c03PhantomOptsTicks},rat=${m.c03PhantomSliceGpsRatio},hiOk=${m.genuineHighGpsSkipsOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

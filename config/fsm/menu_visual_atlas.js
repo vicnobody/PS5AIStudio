@@ -524,6 +524,28 @@
         ocrMenuCompact.indexOf("新增標記") >= 0
       )
     );
+    const is3dGameplayS1 = s1 === "in_vehicle" || s1 === "on_foot" || s1 === "in_water";
+    const obsMotAtlas = (ctx && ctx.obs && ctx.obs.motion !== undefined && Number.isFinite(Number(ctx.obs.motion)))
+      ? Number(ctx.obs.motion)
+      : 0;
+    const obsMmAtlas = (ctx && ctx.obs && ctx.obs.minimapDiff !== undefined && Number.isFinite(Number(ctx.obs.minimapDiff)))
+      ? Number(ctx.obs.minimapDiff)
+      : 0;
+    const obsEgoAtlas = (ctx && ctx.obs && ctx.obs.egoSpeed !== undefined && Number.isFinite(Number(ctx.obs.egoSpeed)))
+      ? Number(ctx.obs.egoSpeed)
+      : 0;
+    const isMovingOnFoot3d = (s1 === "on_foot" || s1 === "in_water" || s1 === "in_combat") && obsMotAtlas >= 2.0;
+    const isMovingInVeh3d = s1 === "in_vehicle" && (obsMmAtlas >= 1.5 || obsEgoAtlas >= 0.12);
+    // FSM v230s (#2693 P0 #2a — E320 c03 t=11.87s blurred Pause Menu `s1="on_foot", mot=0.1` cure!):
+    // Accept top-level Pause Menu OCR (`地圖`/`遊戲`/`商店`/`設定`/`攝影工坊`) when dead-still (`mot<1.5 && mm<1.5 && ego<0.08`)
+    // even if S1 misreads the translucent Pause background as `on_foot` (strictly blocked on moving gameplay `Pit Stop 158`!).
+    const isDeadStillBlurredPauseS1 = Boolean(
+      !isMovingOnFoot3d &&
+      !isMovingInVeh3d &&
+      obsMotAtlas < 1.5 &&
+      obsMmAtlas < 1.5 &&
+      obsEgoAtlas < 0.08
+    );
     const hasPauseSubGameOcr = Boolean(
       ocrMenuCompact && (ocrMenuCompact.indexOf("儲存遊戲") >= 0 || ocrMenuCompact.indexOf("載入遊戲") >= 0)
     );
@@ -531,7 +553,7 @@
       ocrMenuCompact &&
       !hasMapHudOrCardOcr &&
       !hasPauseSubGameOcr &&
-      (s1 === "menu" || s1 === "unknown") &&
+      (s1 === "menu" || s1 === "unknown" || isDeadStillBlurredPauseS1) &&
       ocrMenuCompact.indexOf("遊戲") >= 0 &&
       (
         ocrMenuCompact.indexOf("地圖") >= 0 ||
@@ -564,23 +586,11 @@
       (exitMapSc >= 0.58 && Boolean(railHi && railHi.valid))
     );
 
-    const is3dGameplayS1 = s1 === "in_vehicle" || s1 === "on_foot" || s1 === "in_water";
-    const obsMotAtlas = (ctx && ctx.obs && ctx.obs.motion !== undefined && Number.isFinite(Number(ctx.obs.motion)))
-      ? Number(ctx.obs.motion)
-      : 0;
-    const obsMmAtlas = (ctx && ctx.obs && ctx.obs.minimapDiff !== undefined && Number.isFinite(Number(ctx.obs.minimapDiff)))
-      ? Number(ctx.obs.minimapDiff)
-      : 0;
-    const obsEgoAtlas = (ctx && ctx.obs && ctx.obs.egoSpeed !== undefined && Number.isFinite(Number(ctx.obs.egoSpeed)))
-      ? Number(ctx.obs.egoSpeed)
-      : 0;
-    const isMovingOnFoot3d = (s1 === "on_foot" || s1 === "in_water" || s1 === "in_combat") && obsMotAtlas >= 2.0;
     // v136-pit161 (#1122 E161 c03 f=88 sunset false pause logo) + v186 (#1575 E216 c04/c10 stationary stolen trucks):
     // A rolling 3D vehicle (mmd>=1.5 or egoSpeed>=0.12) CANNOT already be in Pause Menu, AND any 3D gameplay state
     // (`in_vehicle` / `on_foot` / `in_water`) with ZERO Map HUD/Card OCR (`!hasMapHudOrCardOcr`) MUST NEVER be
     // classified as `map_expanded_list` or `map_collapsed_rail` even when stationary (`mmd < 1.5`) — ALWAYS press
     // `options` (`pos:menu_atlas_open_pause`) first instead of skipping to `dpad_left` (`menu_atlas_back_to_rail`)!
-    const isMovingInVeh3d = s1 === "in_vehicle" && (obsMmAtlas >= 1.5 || obsEgoAtlas >= 0.12);
     if (hasPauseGameForbidden) {
       screen = "pause_game_submenu";
       screenTitleZh = "暫停選單 → 遊戲 (含禁區儲存遊戲防護)";
@@ -591,10 +601,10 @@
       screen = "map_collapsed_rail";
       screenTitleZh = "全螢幕地圖 → 左側分類圖示列";
     } else {
-      if (screenOnly && s1 !== "menu" && !isMovingOnFoot3d && !isMovingInVeh3d && !hasViLogo && pausePromptSc < 0.66 && !is3dGameplayS1) {
+      if (screenOnly && s1 !== "menu" && !isMovingOnFoot3d && !isMovingInVeh3d && !hasViLogo && !hasPauseTopOcr && pausePromptSc < 0.66 && !is3dGameplayS1) {
         pauseHi = detectCursorHighlight(ctx, "pause_tab");
       }
-      if (s1 === "menu" || (!isMovingOnFoot3d && !isMovingInVeh3d && (hasViLogo || pausePromptSc >= 0.66 || (Boolean(pauseHi && pauseHi.valid) && !is3dGameplayS1)))) {
+      if (s1 === "menu" || (!isMovingOnFoot3d && !isMovingInVeh3d && (hasViLogo || hasPauseTopOcr || pausePromptSc >= 0.66 || (Boolean(pauseHi && pauseHi.valid) && !is3dGameplayS1)))) {
         screen = "pause_menu";
         screenTitleZh = "暫停主選單";
       }
@@ -981,7 +991,7 @@
     }
 
     // Helper: Closed-loop multi-slot seek on Pause Menu (6 wrapping rows)
-    function* seekPauseTab(pauseEntry, maxSteps) {
+    function* seekPauseTab(pauseEntry, maxSteps, allowOcrRow0FastLock) {
       const isPauseMap = pauseEntry && pauseEntry.id === "pause_map";
       const cap = isPauseMap ? Math.min(maxSteps || 5, 5) : (maxSteps || 7);
       let lockedY = -1;
@@ -1001,6 +1011,26 @@
         if (isPauseMap && scan.highlightedSlot === 0 && (scan.activeScore >= 0.42 || step >= 1)) {
           trace.push("pause_map_row0_fast_lock(sc=" + scan.activeScore.toFixed(2) + ")");
           return { ok: true, scan: scan };
+        }
+        // FSM v230s (#2693 P0 #2c — E320 c01 t=26..32s `ocr=['VI','加地圖','遊戲','◎商店']` 15x dpad_up cure!):
+        // When top-level Pause Menu OCR confirms `地圖` (including prefix noise `加地圖`/`M地圖`/`N地圖`) + `遊戲`
+        // (without `儲存遊戲`/`載入遊戲`) and vImage highlight detector returned `-1` over translucent bright glare,
+        // lock Row 0 (`地圖`) on `step === 0` & press `cross` instead of wrapping 15x with `dpad_up`!
+        // Strictly inactive whenever `highlightedSlot >= 1` (real off-row cursor STILL steps cleanly back to Row 0!).
+        if (isPauseMap && allowOcrRow0FastLock !== false && step === 0 && scan.highlightedSlot < 0) {
+          const cmpP = getCompactOcrNow(ctx.obs);
+          const pauseTopOcrRow0 = Boolean(
+            cmpP &&
+            cmpP.indexOf("地圖") >= 0 &&
+            cmpP.indexOf("遊戲") >= 0 &&
+            cmpP.indexOf("儲存遊戲") < 0 &&
+            cmpP.indexOf("載入遊戲") < 0 &&
+            (cmpP.indexOf("商店") >= 0 || cmpP.indexOf("設定") >= 0 || cmpP.indexOf("協助") >= 0 || cmpP.indexOf("攝影工坊") >= 0)
+          );
+          if (pauseTopOcrRow0) {
+            trace.push("pause_map_ocr_row0_fast_lock");
+            return { ok: true, scan: scan };
+          }
         }
         if (lockedY > 0 && scan.highlightedY > 0 && Math.abs(scan.highlightedY - lockedY) <= 0.030) {
           trace.push("pause_converged_y:" + pauseEntry.id);
@@ -1059,6 +1089,7 @@
     // STAGE 1: Open Menu / Navigate Pause Menu
     // =========================================================================
     let vis = identifyScreenFast();
+    let pressedOptionsFromSeated = false;
     for (let openTry = 0; openTry < 2 && vis.screen === "gameplay" && elapsed < maxTotalSec - 2.0; openTry++) {
       // FSM v224 (#2169 E286 c08) + FSM v225d (#2290 P1 E288 c01 t=65.26s stale allowSeatedCrossModal race cure!):
       // Re-verify LIVE `ctx.obs` on EVERY `openTry` — NEVER press `options` (`pos:menu_atlas_open_pause`) while
@@ -1081,6 +1112,23 @@
         s1PreOpen === "in_vehicle" ||
         (c.allowSeatedCrossModal === true && liveEgoVisOpen && !liveDeadStoppedStandingOnFoot)
       );
+      // FSM v230s (#2693 P0 #2a — E320 c03 t=10.53..11.87s post-`options` Pause fade blur cure!):
+      // Once `openTry === 0` ALREADY pressed `options` from verified seated `in_vehicle` and the screen just went
+      // dead-still blurred `s1 === "on_foot"` (`mot < 1.5 && mm < 1.5`), wait up to `0.90s` for Pause Menu OCR
+      // to settle instead of prematurely returning `aborted_on_foot_no_pause` or double-toggling `options`!
+      const motPreOpen = Number(ctx.obs && (ctx.obs.motionEma !== undefined ? ctx.obs.motionEma : ctx.obs.motion)) || 0;
+      const mmPreOpen = Number(ctx.obs && ctx.obs.minimapDiff) || 0;
+      if (pressedOptionsFromSeated && s1PreOpen === "on_foot" && !liveSeatedStillValid && motPreOpen < 1.5 && mmPreOpen < 1.5) {
+        let wFade = 0;
+        while (wFade < 0.90 && elapsed < maxTotalSec) {
+          vis = identifyScreenFast();
+          if (vis.screen !== "gameplay") break;
+          yield* waitNeutral(0.08, "wait_open");
+          wFade += 0.08;
+        }
+        vis = identifyScreenFast();
+        if (vis.screen !== "gameplay") break;
+      }
       if (c.requireSeatedOrExplicit === true && !c.allowOnFoot && s1PreOpen === "on_foot" && !liveSeatedStillValid) {
         return {
           ok: false,
@@ -1091,6 +1139,7 @@
           elapsed: elapsed,
         };
       }
+      if (liveSeatedStillValid) pressedOptionsFromSeated = true;
       trace.push("open_options_from_gameplay");
       yield* tapBtn(["options"], "open_pause");
       let w = 0;
@@ -1192,7 +1241,7 @@
       const mapTab = byId["pause_map"];
       let enteredMap = false;
       for (let enterTry = 0; enterTry < 3 && elapsed < maxTotalSec - 2.0; enterTry++) {
-        const pMap = yield* seekPauseTab(mapTab, 7);
+        const pMap = yield* seekPauseTab(mapTab, 7, enterTry === 0);
         if (!pMap.ok) {
           if (pMap.phoneDetected) {
             yield* dismissSmartphoneAtlas();

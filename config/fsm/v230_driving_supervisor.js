@@ -639,8 +639,12 @@
       );
       const effEgoSpeedSup = phantomZeroSpeedSup ? 0.0 : egoInfo.egoSpeed;
 
-      const gpsConf = readFinite(obs.minimapGpsConf, 0.0);
-      const gpsActiveNow = Boolean(obs.gpsDetected === true || gpsConf >= 0.35);
+      // FSM v230s (#2693 P0 #2b — E320 c03..c05 4.5-min GPS-blind `sliceGpsRatio=0.425` cure!):
+      // When live `minimapGpsConf` is present, strictly require `gpsConf >= 0.35` (NEVER trust low-conf `0.20..0.25`
+      // `obs.gpsDetected === true` noise or personal-car GPS spoof, matching `L213` & `steal_and_sell_car.js:hasRealGps`!).
+      const hasGpsConfField = obs.minimapGpsConf !== undefined && obs.minimapGpsConf !== null && Number.isFinite(Number(obs.minimapGpsConf));
+      const gpsConf = hasGpsConfField ? Number(obs.minimapGpsConf) : 0.0;
+      const gpsActiveNow = Boolean(!isPersonalCarSpoofingDest(obs) && (hasGpsConfField ? (gpsConf >= 0.35) : (obs.gpsDetected === true)));
       if (gpsActiveNow) {
         sliceGpsSec += dt;
         everSawGps = true;
@@ -1170,7 +1174,26 @@
         ownRedBailStreakSec = 0.0;
       }
 
-      const unsellableCommercialNow = Boolean(egoCls && (egoCls.unsellableCommercial || egoCls.policeVehicle));
+      // FSM v230s (#2693 P0 #1 — E320 c08 t=9.51..9.97s banana-leaf occlusion `egoYellowHeavy` false bailout on Map-confirmed $7,390 SUV!):
+      // Separate EXPLICIT OCR commercial/heavy/police prompts (`heavyWorkPrompt || trailerDetachPrompt || policeVehicle`)
+      // from VISUAL-ONLY commercial/yellow classification (`egoYellowHeavy` / `egoYellowFrac >= 0.18` / `pureGeoBoxTruck`):
+      //   - Explicit OCR prompts ALWAYS bail cleanly (preserving Iron Law #1 on forklifts/bulldozers/police/box trucks!).
+      //   - Visual-only commercial/yellow bailout strictly requires `!liveConfirmedSellableCar && postMapMenuOwnRedSettleSec <= 0 &&
+      //     !pauseOrMapOcrStillVisible && credibleRedEgoVis` (`egoCarVis && egoCarCov >= 0.35`), matching `L1150` `visualOnlyOwnRed`!
+      const explicitUnsellableOcrNow = Boolean(egoCls && (egoCls.heavyWorkPrompt || egoCls.trailerDetachPrompt || egoCls.policeVehicle));
+      const visualOnlyCommercialNow = Boolean(egoCls && egoCls.unsellableCommercial && !explicitUnsellableOcrNow);
+      const visualCommercialSuppressed = Boolean(
+        visualOnlyCommercialNow && (
+          liveConfirmedSellableCar ||
+          postMapMenuOwnRedSettleSec > 0 ||
+          pauseOrMapOcrStillVisible ||
+          !credibleRedEgoVis
+        )
+      );
+      const unsellableCommercialNow = Boolean(
+        explicitUnsellableOcrNow ||
+        (visualOnlyCommercialNow && !visualCommercialSuppressed)
+      );
       if (s1 === "in_vehicle" && !pauseOrMapOcrStillVisible && unsellableCommercialNow) {
         commercialBailStreakSec += dt;
         if ((commercialBailStreakSec + 1e-6) >= 0.45) {

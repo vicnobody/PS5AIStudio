@@ -1353,13 +1353,20 @@
     if (isInWaterForMapVeto(ctx.obs, ctx, { confirmedStolenSedan: Boolean(c.confirmedStolenSedan), force: Boolean(c.force) })) {
       return { ok: false, reason: "skipped_in_water_not_in_vehicle", skipped: true, elapsed: 0 };
     }
-    // Pit Stop 73 (#801 Epoch 73 c08 NPC pullout -> unintended Map re-open):
-    // If Mint-Cyan GPS (`minimapGpsConf >= 0.18` or `route.active === true`) is ALREADY present upon re-entering
-    // the car, skip re-opening the Pause/Map menu and drive straight to Pay 'n' Spray!
+    // Pit Stop 73 (#801 Epoch 73 c08 NPC pullout -> unintended Map re-open) + FSM v230s (#2693 P0 #2b — E320 c03..c05 4.5-min GPS-blind cure!):
+    // Require genuine `minimapGpsConf >= Math.max(0.35, effAlreadyConf)` for `route.active` (NEVER hardcoded `0.15`!)
+    // AND when live `obs.route` explicitly reports `destInMinimap === false`, require `>= 0.35` so low-conf `0.20..0.25`
+    // ambient minimap cyan noise NEVER skips `set_paynspray_waypoint` via `gps_already_active`!
     const effAlreadyConf = c.gpsAlreadyActiveConf !== undefined ? checkConf : 0.18;
     const pCarSpoofSkipMap = isPersonalCarSpoofingGpsMission(ctx.obs);
-    const routeActiveGps = Boolean(!pCarSpoofSkipMap && ctx.obs && ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15);
-    if (!c.force && !pCarSpoofSkipMap && (hasActiveGpsRoute(ctx.obs, effAlreadyConf) || routeActiveGps)) {
+    const hasExplicitNoDestRoute = Boolean(ctx.obs && ctx.obs.route && typeof ctx.obs.route === "object" && ctx.obs.route.destInMinimap === false);
+    const liveSkipConf = hasExplicitNoDestRoute ? Math.max(0.35, effAlreadyConf) : effAlreadyConf;
+    const routeActiveGps = Boolean(
+      !pCarSpoofSkipMap &&
+      ctx.obs && ctx.obs.route && ctx.obs.route.active === true &&
+      Number(ctx.obs.minimapGpsConf || 0) >= Math.max(0.35, effAlreadyConf)
+    );
+    if (!c.force && !pCarSpoofSkipMap && (hasActiveGpsRoute(ctx.obs, liveSkipConf) || routeActiveGps)) {
       return { ok: true, reason: "gps_already_active", skipped: true, verifiedGps: true, elapsed: 0 };
     }
 
@@ -3607,23 +3614,6 @@
           (Number(globalThis.__RECENT_SWIM_OCR_SEC__) || 0) > 0 ||
           facingWaterBackCirc
         );
-        if (!globalShadow && !postSwimOrPromActiveNow && ctx.obs && ctx.obs.s1 === "on_foot" && typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, ctx.obs)) {
-          let dtP = 0;
-          let pticks = 0;
-          while ((dtP < 0.16 || pticks < 3) && pticks < 9 && ctx.obs && ctx.obs.s1 === "on_foot") {
-            cycleYielded = true;
-            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:dismiss_onfoot_back_circle" };
-            dtP += stepDt(ctx.obs);
-            pticks++;
-          }
-          let wtP = 0;
-          while (wtP < 0.35 && ctx.obs && ctx.obs.s1 === "on_foot") {
-            cycleYielded = true;
-            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "dismiss_phone", tag: "pos:dismiss_onfoot_back_wait" };
-            wtP += stepDt(ctx.obs);
-          }
-        }
-
         const isTopLevelPauseBarOcr = function (oChk) {
           if (!oChk || typeof oChk !== "object") return false;
           const C_tpb = globalThis.__FSM_DRIVING_CORE__;
@@ -3642,6 +3632,34 @@
             (cmpT.indexOf("遊戲") >= 0 || cmpT.indexOf("設定") >= 0 || cmpT.indexOf("攝影工坊") >= 0 || cmpT.indexOf("商店") >= 0 || cmpT.indexOf("協助") >= 0)
           );
         };
+
+        // FSM v230s (#2693 P0 #2a — E320 c03 t=11.87..12.07s Pause-open `s1="on_foot"` `dismiss_onfoot_back_circle` cure!):
+        // Never fire `circle` (`pos:dismiss_onfoot_back_circle`) when Pause/Map menu OCR (`地圖`/`遊戲`/`商店`/`設定`/`攝影工坊`)
+        // is visible without smartphone OCR, OR during a brief post-steal `causalVehicleLatched` `s1="on_foot"` Pause-fade flicker!
+        const C_bc = globalThis.__FSM_DRIVING_CORE__;
+        const isPhoneOcrBackCirc = Boolean(C_bc && typeof C_bc.detectSmartphoneOcr === "function" && C_bc.detectSmartphoneOcr(ctx.obs));
+        const isPauseOrMapMenuBackCirc = Boolean(
+          !isPhoneOcrBackCirc && (
+            isTopLevelPauseBarOcr(ctx.obs) ||
+            (C_bc && typeof C_bc.detectPauseOrMapMenuOcr === "function" && C_bc.detectPauseOrMapMenuOcr(ctx.obs))
+          )
+        );
+        if (!globalShadow && !postSwimOrPromActiveNow && !isPauseOrMapMenuBackCirc && ctx.obs && ctx.obs.s1 === "on_foot" && typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, ctx.obs)) {
+          let dtP = 0;
+          let pticks = 0;
+          while ((dtP < 0.16 || pticks < 3) && pticks < 9 && ctx.obs && ctx.obs.s1 === "on_foot" && !isTopLevelPauseBarOcr(ctx.obs)) {
+            cycleYielded = true;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:dismiss_onfoot_back_circle" };
+            dtP += stepDt(ctx.obs);
+            pticks++;
+          }
+          let wtP = 0;
+          while (wtP < 0.35 && ctx.obs && ctx.obs.s1 === "on_foot" && !isTopLevelPauseBarOcr(ctx.obs)) {
+            cycleYielded = true;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "dismiss_phone", tag: "pos:dismiss_onfoot_back_wait" };
+            wtP += stepDt(ctx.obs);
+          }
+        }
 
         const isUncorroboratedIndoorInVehFlicker = function (obs) {
           // v158-pit185 (#1266 E185 c04/c05) + v179 (#1506 E209 c10/c14/c15/c17 night-bridge passing-car `s1="in_vehicle"` flicker!):
@@ -7028,7 +7046,9 @@
           Number(ctx.obs.route.destDistNorm) <= 0.65
         );
         if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !alreadyAtPayNSprayPreMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && seatedVisualPreMap && effInVehNow()) {
-          const skipMapGpsConf = c.gpsAlreadyActiveConf !== undefined ? o.gpsAlreadyActiveConf : 0.18;
+          // FSM v230s (#2693 P0 #2b — E320 c03..c05 phantom `route.active=true, minimapGpsConf=0.20..0.25` cure!):
+          // Require genuine `minimapGpsConf >= 0.35` (`o.gpsAlreadyActiveConf`) before treating a route as already active!
+          const skipMapGpsConf = c.gpsAlreadyActiveConf !== undefined ? o.gpsAlreadyActiveConf : 0.35;
           // v174-e204-gwagon-bridge-cure (#1455 E204 c01 446ft Relay-Sell idle-cinematic minimap fade cure!):
           // After a Pit Stop pause, GTA VI hides the HUD minimap in idle cinematic camera (`gps=0.00, mm<1.5`).
           // On initial seated `in_vehicle` startup (`!stoleThisCycle && waypointAttemptsInVeh===0`) with live `minimapDiff < 1.5`,
@@ -7053,7 +7073,7 @@
               const pCarSpoofWake = isPersonalCarSpoofingGpsMission(ctx.obs);
               if (
                 hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
-                (!pCarSpoofWake && ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15) ||
+                (!pCarSpoofWake && ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= Math.max(0.35, skipMapGpsConf)) ||
                 (!pCarSpoofWake && ctx.obs.route && ctx.obs.route.destInMinimap === true)
               ) {
                 break;
@@ -7162,7 +7182,7 @@
           const alreadyHasRouteNow = Boolean(
             !pCarSpoofAlready && (
               hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
-              (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15) ||
+              (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= Math.max(0.35, skipMapGpsConf)) ||
               (ctx.obs.route && ctx.obs.route.destInMinimap === true && Number(ctx.obs.route.destDistNorm || 1.0) <= 0.65)
             )
           );
