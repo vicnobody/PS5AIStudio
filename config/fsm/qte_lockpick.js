@@ -622,9 +622,10 @@
       }
     }
 
-    const allowBlindSweep = o.allowBlindIgnitionSweep !== undefined
-      ? Boolean(o.allowBlindIgnitionSweep)
-      : isIgnitionContext;
+    // FSM v230n (#2604 #1 — Vic: "上車不用刻意狂轉，現在已經可以拔掉這個"):
+    // Disable blind `(R)` ignition sweeps by default! ONLY spin `(R)` when an actual `(R)` ring is visibly detected
+    // (`matchTopdownHotwireSig >= 0.60` / `qteCls === 2` / `LOCKPICK_RING_SIG` / OCR `®`), unless explicitly opted in.
+    const allowBlindSweep = o.allowBlindIgnitionSweep === true;
     if (!sawRing) {
       if (isIgnitionContext && allowBlindSweep) {
         inVehFallbackSweep = true;
@@ -781,7 +782,9 @@
       let accRx = 0;
       let accRy = 0;
       let sweepNadirSec = 0;
-      const spinAbortSec = Number(o.falseRingAbortSec);
+      const spinAbortSec = isIgnitionContext
+        ? Math.min(Number(o.falseRingAbortSec) || 0.25, 0.25)
+        : Number(o.falseRingAbortSec);
       while (elapsed < o.timeoutSec) {
         if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
         if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };

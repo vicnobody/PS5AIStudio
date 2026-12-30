@@ -1154,12 +1154,21 @@
       };
     }
 
+    let passByTurnActive = false;
+    let passByTurnSec = 0.0;
+    let passByTurnCooldownSec = 0.0;
+    let passByStepInLeftSec = 0.0;
+    let frontierBlockedSec = 0.0;
+
     function clearStickyCar() {
       track.stickyCarActive = false;
       track.stickyCarTtlSec = 0.0;
       track.stickyCarDropoutSec = 0.0;
       track.stickyCarFastGoneSec = 0.0;
       track.dipStreak = 0;
+      passByTurnActive = false;
+      passByTurnSec = 0.0;
+      passByStepInLeftSec = 0.0;
     }
 
     function predictedStickyCx() {
@@ -1176,14 +1185,14 @@
         track.stickyCarActive = true;
         track.stickyCarFwdM = pos.fwdM;
         track.stickyCarLatM = pos.latM;
-        track.stickyCarTtlSec = 4.0;
+        track.stickyCarTtlSec = 4.5;
         track.stickyCarDropoutSec = 0.0;
         track.stickyCarFastGoneSec = 0.0;
         track.stickyCarLabel = label;
       } else {
         track.stickyCarFwdM = round4(track.stickyCarFwdM + 0.35 * (pos.fwdM - track.stickyCarFwdM));
         track.stickyCarLatM = round4(track.stickyCarLatM + 0.35 * (pos.latM - track.stickyCarLatM));
-        track.stickyCarTtlSec = 4.0;
+        track.stickyCarTtlSec = 4.5;
         track.stickyCarDropoutSec = 0.0;
         track.stickyCarFastGoneSec = 0.0;
         if (det.source === "stage53_parked_car") track.stickyCarLabel = "Sellable Car";
@@ -3838,7 +3847,25 @@
         let ptPins = Number(globalThis.__PATIO_WALL_PIN_COUNT__) || 0;
         let ptEscLeft = Number(globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) || 0.0;
 
-        if (ptQte === 1 && ptVf >= 0.12) {
+        // FSM v230n (Gate #56 — Vic #2603 pass-by car door pivot): if walking out of patio onto real asphalt
+        // (`ptRf >= 0.18 && ptVf >= 0.14`) right beside a valid close sellable parked sedan (NOT own-car/water/glass),
+        // exit `patio_enclosure_road_exit` immediately so Jason stops and pivots to face the car door instead of brushing past!
+        let ptCloseSellableCarNow = false;
+        if (ptEscLeft > 0.0 && ptRf >= 0.18 && ptVf >= 0.14 && !(Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) > 0) && !(Number(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) > 0)) {
+          const s53Pt = parseStage53ParkedCar(obs);
+          const C_pcPt = globalThis.__FSM_DRIVING_CORE__;
+          const pcPt = (C_pcPt && typeof C_pcPt.readPersonalCarMinimap === "function") ? C_pcPt.readPersonalCarMinimap(obs) : null;
+          if (s53Pt.target && !s53Pt.rejectedNonSedanOrOwn && !s53Pt.onlyFastPassBy && !s53Pt.glassReflectionBlocked) {
+            const ptTgtBear = clamp((Number(s53Pt.target.cx) - 0.50) * 2.0, -1.0, 1.0);
+            const ptMatchesOwn = Boolean(pcPt && pcPt.visible && pcPt.distNorm < 0.38 && Math.abs(ptTgtBear - pcPt.bearing) < 0.45);
+            const ptArea = Number(s53Pt.target.area) || 0.0;
+            const ptDistM = Number.isFinite(Number(s53Pt.target.dist)) ? (2.0 + clamp(Number(s53Pt.target.dist), 0.0, 1.0) * 20.0) : 99.0;
+            if (!ptMatchesOwn && (ptArea >= 0.06 || ptDistM <= 4.0)) {
+              ptCloseSellableCarNow = true;
+            }
+          }
+        }
+        if ((ptQte === 1 && ptVf >= 0.12) || ptCloseSellableCarNow) {
           ptLowFl = 0.0; ptPins = 0; ptEscLeft = 0.0; ptOpenSt = 0.0;
           globalThis.__ENCLOSURE_WALL_FOLLOW_HAND__ = 0;
           globalThis.__ENCLOSURE_WALL_FOLLOW_AGE_SEC__ = 0.0;
@@ -4535,20 +4562,23 @@
           outTag = "pos:courtyard_exit_sprint";
           frontierGoal = null;
         } else if (guide.centerClear) {
-          // FSM v230i (#2521 + #2524): Rolling-Horizon Goal-Driven Frontier Exploration + Periodic Look-Around!
-          // Never wander aimlessly or stop at the waypoint — pick a concrete distant open frontier `(8-20m, walkedFlat==0)`,
-          // publish `bevTarget` (`kind: "waypoint"`), run smoothly toward it, and re-plan the NEXT frontier while running
-          // once within `<= 4.5m` or every `2.8s` (while sweeping `rx` periodically within K6 `[-0.45,+0.45]` to map 360°!).
+          // FSM v230n (#2605 #1 — Commit to Locked Goal, Stop Target Jumping!):
+          // Once a frontier waypoint is selected, world-dead-reckon & HOLD that exact waypoint for `9.0s`
+          // until Jason reaches `<= 3.0m`, hits a real hard obstacle (`clearM < 1.8m` sustained `>= 0.25s`),
+          // or locks a confirmed sellable car — NEVER re-pick a new waypoint every `2.8s` mid-walk!
           if (pubFrontier && typeof pubFrontier.selectFrontierWaypoint === "function") {
-            const curFrontBlocked = Boolean(
+            const rawFrontHardBlocked = Boolean(
               frontierGoal && frontierGoal.active && bevAcq &&
-              Number.isFinite(Number(bevAcq.bestFwdClearM)) && Number(bevAcq.bestFwdClearM) < 2.5
+              Number.isFinite(Number(bevAcq.bestFwdClearM)) && Number(bevAcq.bestFwdClearM) < 1.8
             );
+            if (rawFrontHardBlocked) frontierBlockedSec += dtProbe;
+            else frontierBlockedSec = 0.0;
+            const curFrontBlocked = Boolean(rawFrontHardBlocked && (frontierBlockedSec + 1e-6) >= 0.25);
             const needReplan = Boolean(
               !frontierGoal ||
               !frontierGoal.active ||
-              frontierGoal.distM <= 4.5 ||
-              frontierAgeSec >= 2.8 ||
+              frontierGoal.distM <= 3.0 ||
+              frontierAgeSec >= 9.0 ||
               curFrontBlocked
             );
             if (needReplan) {
@@ -4556,6 +4586,7 @@
               if (nextWp && nextWp.active) {
                 frontierGoal = nextWp;
                 frontierAgeSec = 0.0;
+                frontierBlockedSec = 0.0;
                 frontierReplans++;
               }
             }
@@ -5203,7 +5234,7 @@
             (obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0.05);
           const stickyExpireSec = (c.dropoutHoldSec !== undefined)
             ? o.dropoutHoldSec
-            : (track.stickyCarActive ? 3.5 : o.dropoutHoldSec);
+            : (track.stickyCarActive ? 4.5 : o.dropoutHoldSec);
           const stickyLostNow = Boolean(
             track.stickyCarFastGoneSec >= 0.80 ||
             ((track.dropoutSec > stickyExpireSec || (track.stickyCarActive && track.stickyCarTtlSec <= 0.0)) && !vehFracHold)
@@ -5309,6 +5340,96 @@
           ctrl.ly = 0.0;
           ctrl.rx = round4(lastWaterEdgeSafeSign * 0.42);
         }
+
+        // FSM v230n (Gate #56 — Vic #2603 Pass-By / Side-Door Auto-Stop & Body-Pivot to Face Car Door!):
+        // When walking close beside a valid parked sellable car (`dist <= 4.0m` or `area >= 0.06` or `vehFrac >= 0.14`,
+        // off-center `|emaCx - 0.50| >= 0.16`, strictly EXCLUDING own Red SUV, commercial trucks, water cliffs,
+        // glass alcoves, and post-reject/same-spot cooldowns): STOP forward pass-by (`ly = 0.0`) and actively pivot
+        // BOTH body (`lx = ±0.72`) AND camera (`rx = ±0.44`, strictly K6 on_foot <= 0.45!) toward the door (`<= 1.4s`),
+        // exiting early the instant `|emaCx - 0.50| <= 0.12` or door prompt appears -> clean step-in (`ly = -0.55`)!
+        if (passByTurnCooldownSec > 0.0) {
+          passByTurnCooldownSec = Math.max(0.0, passByTurnCooldownSec - dtProbe);
+        }
+        if (passByStepInLeftSec > 0.0) {
+          passByStepInLeftSec = Math.max(0.0, passByStepInLeftSec - dtProbe);
+        }
+        const appWaterBlockedNow = Boolean(
+          (geoApp && (geoApp.cliffActive || geoApp.waterAhead >= 0.30)) ||
+          waterCliffBackoutLatched ||
+          waterEdgeMemorySec > 0.0 ||
+          marinaPierActive
+        );
+        const appGlassBlockedNow = Boolean(
+          (glassReflectionVetoSec > 0.0 && corridor.hasR && corridor.maxRoad9 < 0.08) ||
+          (corridor.hasR && corridor.maxRoad9 < 0.08 && (Number(obs.vehFrac) || 0) < 0.16)
+        );
+        const appCooldownBlockedNow = Boolean(
+          (Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) || 0) > 0 ||
+          (Number(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) || 0) > 0
+        );
+        const appValidSellableSource = Boolean(
+          track.locked &&
+          !s53App.rejectedNonSedanOrOwn &&
+          !s53App.onlyFastPassBy &&
+          !s53App.glassReflectionBlocked &&
+          (track.source === "stage53_parked_car" || track.source === "nearest_veh")
+        );
+        const appVfNow = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac))) ? Number(obs.vehFrac) : 0.0;
+        const appStickyCloseNow = Boolean(
+          track.stickyCarActive &&
+          track.dropoutSec < 0.25 &&
+          Number(track.stickyCarFwdM) <= 4.0 &&
+          Math.abs(Number(track.stickyCarLatM)) <= 3.5
+        );
+        const hasExplicitDist = Boolean(matchedSticky && Number.isFinite(Number(matchedSticky.dist)));
+        const appPkDistM = hasExplicitDist
+          ? (2.0 + clamp(Number(matchedSticky.dist), 0.0, 1.0) * 20.0)
+          : 99.0;
+        const appCloseBesideCar = Boolean(
+          appStickyCloseNow ||
+          (hasExplicitDist
+            ? (appPkDistM <= 4.5 || track.emaArea >= 0.085)
+            : (track.emaArea >= 0.075 || (track.emaArea >= 0.055 && appVfNow >= 0.16)))
+        );
+        const appCxErr = track.emaCx - 0.50;
+        const appAbsCxErr = Math.abs(appCxErr);
+        const appDoorPromptLive = Boolean(Number(obs.qteCls) === 1 || lastDoorSigScore >= o.doorPromptThresh);
+        const appPassBySafe = Boolean(
+          appValidSellableSource &&
+          !appWaterBlockedNow &&
+          !appGlassBlockedNow &&
+          !appCooldownBlockedNow &&
+          !snagActive &&
+          !appDoorPromptLive
+        );
+        let emitPassByTurnNow = false;
+        if (
+          appPassBySafe &&
+          appCloseBesideCar &&
+          passByTurnCooldownSec <= 0.0 &&
+          (passByTurnActive ? (appAbsCxErr > 0.12 && passByTurnSec < 1.40) : (appAbsCxErr >= 0.16))
+        ) {
+          passByTurnActive = true;
+          emitPassByTurnNow = true;
+          const pbSign = appCxErr >= 0.0 ? 1.0 : -1.0;
+          ctrl.lx = round4(pbSign * 0.72);
+          ctrl.ly = 0.0;
+          ctrl.rx = round4(clamp(pbSign * 0.44, -0.45, 0.45));
+          ctrl.sidestepping = false;
+        } else if (passByTurnActive) {
+          const hitTimeoutPb = passByTurnSec >= 1.40;
+          passByTurnActive = false;
+          passByTurnSec = 0.0;
+          if (hitTimeoutPb) {
+            passByTurnCooldownSec = 2.0;
+          } else if (appPassBySafe && appAbsCxErr <= 0.14) {
+            passByStepInLeftSec = 0.80;
+          }
+        }
+        if (!emitPassByTurnNow && passByStepInLeftSec > 0.0 && appPassBySafe && !ctrl.sidestepping && appAbsCxErr <= 0.14) {
+          ctrl.ly = round4(clamp(Math.min(ctrl.ly, -0.55), -0.60, -0.45));
+        }
+
         prevRx = ctrl.rx;
         if (ctrl.sidestepping) {
           sidestepTicks += 1;
@@ -5325,7 +5446,9 @@
           l2: 0,
           buttons: [],
           stage: "on_foot",
-          tag: ctrl.sidestepping ? "pos:lock_sidestep_obstacle" : "pos:lock_approach_flank",
+          tag: emitPassByTurnNow
+            ? "pos:lock_turn_face_door"
+            : (ctrl.sidestepping ? "pos:lock_sidestep_obstacle" : "pos:lock_approach_flank"),
         };
         if (appCarBeacon) appYieldAct.bevTarget = appCarBeacon;
         const bevAppObj = obs && ((obs.bev && typeof obs.bev === "object") ? obs.bev : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null));
@@ -5337,6 +5460,9 @@
         const dt = stepDt(ctx.obs);
         totalElapsed += dt;
         approachSec += dt;
+        if (emitPassByTurnNow) {
+          passByTurnSec += dt;
+        }
         predictStickyCarMotion(ctx.obs || obs, ctrl.ly, ctrl.rx, dt);
 
         // v143-pit168 (#1160/#1162 E168 c02..c07): Check universal frozen-body seated-under-canopy BEFORE
@@ -5904,6 +6030,70 @@
       // Phase 3: dock_at_door
       // ---------------------------------------------------------------------
       if (phase === "dock_at_door") {
+        // FSM v230n (Gate #56 — Vic #2603 Pre-Dock Face-Door Alignment):
+        // If Jason arrived sideways/off-center (`|emaCx - 0.50| > 0.14`) without a live `△` door prompt (`qteCls !== 1`),
+        // run up to `0.90s` of K6-clean `pos:lock_turn_face_door` (`ly = 0, lx = ±0.72, rx = ±0.44`) so his chest
+        // squares directly toward the door before braking & handing off to `steal_car`!
+        const initDockObs = ctx.obs || obs || {};
+        const initDockPromptLive = Boolean(Number(initDockObs.qteCls) === 1 || lastDoorSigScore >= o.doorPromptThresh);
+        const C_dockPre = globalThis.__FSM_DRIVING_CORE__;
+        const pcDockPre = (C_dockPre && typeof C_dockPre.readPersonalCarMinimap === "function") ? C_dockPre.readPersonalCarMinimap(initDockObs) : null;
+        const dockBearPre = clamp((Number(track.emaCx) - 0.50) * 2.0, -1.0, 1.0);
+        const dockOwnPre = Boolean(pcDockPre && pcDockPre.visible && pcDockPre.distNorm < 0.38 && Math.abs(dockBearPre - pcDockPre.bearing) < 0.45);
+        const geoDockPre = (C_dockPre && typeof C_dockPre.readMinimapGeoShield === "function") ? C_dockPre.readMinimapGeoShield(initDockObs) : null;
+        const dockWaterPre = Boolean((geoDockPre && (geoDockPre.cliffActive || geoDockPre.waterAhead >= 0.30)) || waterCliffBackoutLatched || waterEdgeMemorySec > 0.0);
+        if (
+          !initDockPromptLive &&
+          !dockOwnPre &&
+          !dockWaterPre &&
+          track.locked &&
+          Math.abs(track.emaCx - 0.50) > 0.14 &&
+          initDockObs.s1 === "on_foot"
+        ) {
+          let dockAlignSec = 0.0;
+          while (dockAlignSec < 0.90 && totalElapsed < o.timeoutSec + 0.5) {
+            const curDObs = ctx.obs || {};
+            if (curDObs.s1 !== "on_foot") break;
+            const s53DockA = parseStage53ParkedCar(curDObs);
+            if (s53DockA.rejectedNonSedanOrOwn) break;
+            const snapDockA = s53DockA.target || parseNearestVeh(curDObs, 0.20);
+            if (snapDockA) {
+              lockOrUpdateTrack(snapDockA, safeDt(curDObs), 0.55);
+            }
+            const curDoorSig = matchDoorPromptSig(ctx, o.doorPromptSig, o.doorPromptThresh);
+            if (curDoorSig > lastDoorSigScore) lastDoorSigScore = curDoorSig;
+            if (Number(curDObs.qteCls) === 1 || curDoorSig >= o.doorPromptThresh) break;
+            const dErr = track.emaCx - 0.50;
+            if (Math.abs(dErr) <= 0.12) break;
+            const geoDockA = (C_dockPre && typeof C_dockPre.readMinimapGeoShield === "function") ? C_dockPre.readMinimapGeoShield(curDObs) : null;
+            if (geoDockA && (geoDockA.cliffActive || geoDockA.waterAhead >= 0.30)) break;
+            const dSign = dErr >= 0.0 ? 1.0 : -1.0;
+            const dLx = round4(dSign * 0.72);
+            const dRx = round4(clamp(dSign * 0.44, -0.45, 0.45));
+            const dockAlignBeacon = publishLockedCarBeacon(curDObs);
+            const dockAlignAct = {
+              lx: dLx,
+              ly: 0.0,
+              rx: dRx,
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:lock_turn_face_door",
+            };
+            if (dockAlignBeacon) dockAlignAct.bevTarget = dockAlignBeacon;
+            const dockAlignPath = publishLockApproachPath(dockAlignBeacon, dLx, null, 6);
+            if (dockAlignPath) dockAlignAct.bevPath = dockAlignPath;
+            yield dockAlignAct;
+            const dDt = stepDt(ctx.obs);
+            dockAlignSec += dDt;
+            dockSec += dDt;
+            totalElapsed += dDt;
+            predictStickyCarMotion(ctx.obs || curDObs, 0.0, dRx, dDt);
+          }
+        }
+
         let settled = 0.0;
         // Always yield at least 1 clean zero-velocity brake tick facing the vehicle door
         do {
@@ -5911,7 +6101,7 @@
           if (snapVeh) {
             lockOrUpdateTrack(snapVeh, safeDt(ctx.obs), 0.50);
           }
-          const dockCarBeacon = publishLockedCarBeacon(obs);
+          const dockCarBeacon = publishLockedCarBeacon(ctx.obs || obs);
           const dockYieldAct = {
             lx: 0,
             ly: 0,

@@ -349,10 +349,107 @@
    * Pure-CPU (0% Vision OCR) live screen & active menu item recognizer for UI observability & closed-loop SFs.
    * Returns `{ screen, activeItem, activeScore, topMatches: [...] }`.
    */
+  // FSM v230n (#2609/#2610 — E314 K7 Pause Menu 4x speedup):
+  // Cache `identifyVisibleMenuState(ctx, opts)` per tick (`ctx`, `ctx.obs`, `ctx.cv`, `stepCount`/`__stepCount`,
+  // `s1`, `tSec`, `ocr`, motion/speed scalars) so repeated same-tick calls (e.g. `isPauseOrMapUiVisible` +
+  // `navigate_menu_atlas`) drop from 944 -> 236 `cv.match` calls/tick with ZERO behavior change!
+  let _visTickCache = null;
+
+  function readAtlasTickStep(ctx) {
+    if (ctx && ctx.stepCount !== undefined && ctx.stepCount !== null && Number.isFinite(Number(ctx.stepCount))) {
+      return Number(ctx.stepCount);
+    }
+    if (typeof __stepCount !== "undefined" && Number.isFinite(Number(__stepCount))) {
+      return Number(__stepCount);
+    }
+    if (globalThis.__stepCount !== undefined && Number.isFinite(Number(globalThis.__stepCount))) {
+      return Number(globalThis.__stepCount);
+    }
+    return -1;
+  }
+
+  function buildScreenOnlyProjection(fullRes) {
+    return {
+      screen: fullRes.screen,
+      screenTitleZh: fullRes.screenTitleZh,
+      activeItem: null,
+      activeTitleZh: null,
+      activeScore: 0.0,
+      activeSlot: -1,
+      highlightedSlot: -1,
+      categoryHeader: null,
+      hasSetWaypointPrompt: fullRes.hasSetWaypointPrompt,
+      hasRemoveWaypointPrompt: fullRes.hasRemoveWaypointPrompt,
+      forbiddenSaveVisible: fullRes.forbiddenSaveVisible,
+      hudCriminalPrompt: false,
+      topMatches: [],
+    };
+  }
+
   function identifyVisibleMenuState(ctx, opts) {
+    const screenOnly = Boolean(opts && opts.screenOnly);
+    const noCache = Boolean(opts && opts.noCache === true);
+    const canCache = Boolean(!noCache && ctx && typeof ctx === "object" && ctx.obs && typeof ctx.obs === "object");
+    let cacheKey = null;
+    if (canCache) {
+      const obsC = ctx.obs;
+      const ocrArrC = Array.isArray(obsC.v3LiveOCRSample) ? obsC.v3LiveOCRSample : null;
+      cacheKey = {
+        ctx: ctx,
+        obs: obsC,
+        cv: ctx.cv || null,
+        step: readAtlasTickStep(ctx),
+        s1: String(obsC.s1 || obsC.s1State || "unknown"),
+        tSec: (obsC.tSec !== undefined && obsC.tSec !== null) ? Number(obsC.tSec) : NaN,
+        ocr: ocrArrC && ocrArrC.length > 0 ? ocrArrC.join("|") : "",
+        mot: Number(obsC.motion || 0),
+        mm: Number(obsC.minimapDiff || 0),
+        ego: Number(obsC.egoSpeed || 0),
+      };
+      if (
+        _visTickCache &&
+        _visTickCache.ctx === cacheKey.ctx &&
+        _visTickCache.obs === cacheKey.obs &&
+        _visTickCache.cv === cacheKey.cv &&
+        _visTickCache.step === cacheKey.step &&
+        _visTickCache.s1 === cacheKey.s1 &&
+        Object.is(_visTickCache.tSec, cacheKey.tSec) &&
+        _visTickCache.ocr === cacheKey.ocr &&
+        Object.is(_visTickCache.mot, cacheKey.mot) &&
+        Object.is(_visTickCache.mm, cacheKey.mm) &&
+        Object.is(_visTickCache.ego, cacheKey.ego)
+      ) {
+        if (screenOnly) {
+          if (_visTickCache.screenOnlyResult) {
+            return Object.assign({}, _visTickCache.screenOnlyResult);
+          }
+          if (_visTickCache.fullResult) {
+            const proj = buildScreenOnlyProjection(_visTickCache.fullResult);
+            _visTickCache.screenOnlyResult = proj;
+            return Object.assign({}, proj);
+          }
+        } else if (_visTickCache.fullResult) {
+          const hitFull = Object.assign({}, _visTickCache.fullResult);
+          globalThis.__LAST_MENU_ATLAS_STATE__ = hitFull;
+          return hitFull;
+        }
+      } else {
+        _visTickCache = Object.assign({ fullResult: null, screenOnlyResult: null }, cacheKey);
+      }
+    }
     try {
-      return _identifyVisibleMenuStateInner(ctx, opts);
+      const res = _identifyVisibleMenuStateInner(ctx, opts);
+      if (canCache && _visTickCache && _visTickCache.obs === ctx.obs) {
+        if (screenOnly) {
+          _visTickCache.screenOnlyResult = Object.assign({}, res);
+        } else {
+          _visTickCache.fullResult = Object.assign({}, res);
+          _visTickCache.screenOnlyResult = buildScreenOnlyProjection(res);
+        }
+      }
+      return res;
     } catch (_err) {
+      if (canCache) _visTickCache = null;
       const fallback = {
         screen: "gameplay",
         screenTitleZh: "",
@@ -368,7 +465,7 @@
         hudCriminalPrompt: false,
         topMatches: [],
       };
-      if (!(opts && opts.screenOnly)) {
+      if (!screenOnly) {
         globalThis.__LAST_MENU_ATLAS_STATE__ = fallback;
       }
       return fallback;

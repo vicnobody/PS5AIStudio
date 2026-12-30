@@ -7900,16 +7900,16 @@ function runFixture54GrappleMashSquareQte() {
     stats.ocrExitedToSprint = sprintAfter >= 20;
   }
 
-  // Part 54B: Blind grapple-pinned safety net (`s1="in_combat", mmDiff=0.12, empty OCR`) -> fires ~0.8s, 6-12Hz burst, resumes sprint!
+  // Part 54B: Blind grapple-pinned safety net (FSM v230n #2605 #3: s1="in_combat", mm<0.25, flow<0.004, empty OCR) -> fires ~1.80s!
   {
     const { sandbox, skills, ctx } = createSandbox();
     const gen = skills.get("steal_and_sell_car")(ctx, { continuous: true, useLockAndApproachSkill: true });
     let edgesB = 0, prevSqB = false, mashSecB = 0, sprintAfterB = 0, sawMashB = false;
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 150; i++) {
       const tSec = i * 0.04;
       const obs = {
         dt: 0.04, tSec: Number(tSec.toFixed(3)), s1: "in_combat", engineRunning: false,
-        motion: 2.0, minimapDiff: tSec >= 2.80 ? 4.0 : 0.12, flowMagMean: tSec >= 2.80 ? 0.04 : 0.008, egoSpeed: tSec >= 2.80 ? 0.15 : 0.01,
+        motion: 2.0, minimapDiff: tSec >= 3.80 ? 4.0 : 0.10, flowMagMean: tSec >= 3.80 ? 0.04 : 0.002, egoSpeed: tSec >= 3.80 ? 0.15 : 0.005,
         upperHoodLCR: [0.85, 0.85, 0.85], corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.85, 0.85, 0.85, 0.8, 0.8],
         v3LiveOCRSample: [],
       };
@@ -8050,17 +8050,17 @@ function runFixture54GrappleMashSquareQte() {
     }
   }
 
-  // Part 54E (Red-Team #2566 P1 #2): `on_foot -> lock_and_approach_target -> s1="in_combat"` empty-OCR handoff + `qte_lockpick` OCR abort!
+  // Part 54E (Red-Team #2566 P1 #2 + FSM v230n #2605 #3): `on_foot -> lock_and_approach_target -> s1="in_combat"` empty-OCR handoff + `qte_lockpick` OCR abort!
   {
     const { sandbox, skills, ctx } = createSandbox();
     const genLk = skills.get("steal_and_sell_car")(ctx, { continuous: true, useLockAndApproachSkill: true });
     let lkEdges = 0, prevSqLk = false, lkMashSec = 0;
-    for (let i = 0; i < 90; i++) {
+    for (let i = 0; i < 120; i++) {
       const inC = i >= 10;
       const cSec = inC ? Number(((i - 10) * 0.05).toFixed(2)) : 0;
       const obs = {
         dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: inC ? "in_combat" : "on_foot", engineRunning: false,
-        motion: inC ? 2.0 : 4.5, minimapDiff: inC ? 0.10 : 3.5, flowMagMean: inC ? 0.008 : 0.04, egoSpeed: inC ? 0.01 : 0.16,
+        motion: inC ? 2.0 : 4.5, minimapDiff: inC ? 0.10 : 3.5, flowMagMean: inC ? 0.002 : 0.04, egoSpeed: inC ? 0.005 : 0.16,
         upperHoodLCR: [0.85, 0.85, 0.85], corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
         corridorRoad9: [0.7, 0.75, 0.8, 0.85, 0.85, 0.85, 0.8, 0.75, 0.7],
         v3LiveOCRSample: [],
@@ -8249,6 +8249,360 @@ function runFixture55E313ZeroYieldHangCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 56 (FSM v230n — Vic #2603 Pass-By / Side-Door Auto-Stop & Body-Pivot
+// to Face Car Door: Left/Right Close Sedan Pivot + Pre-Dock Alignment + Strict
+// Own Red SUV / Water Cliff / Glass Alcove Negative Controls!)
+// ============================================================================
+function runFixture56PassByFaceDoorPivot() {
+  const stats = {
+    leftPivotTicks: 0,
+    leftZeroLyOk: false,
+    leftBodyCamPivotOk: false,
+    leftDockedOk: false,
+    rightPivotTicks: 0,
+    rightZeroLyOk: false,
+    rightBodyCamPivotOk: false,
+    rightDockedOk: false,
+    preDockPivotTicks: 0,
+    preDockSettledOk: false,
+    negFalsePivots: 0,
+    blindPostBoardSpinTicks: 0,
+    triPrimaryNoPrematureBreakOk: false,
+    frontierNoEarlyJumpOk: false,
+    steerAroundCurveOk: false,
+    fleeStaggerNoFalseSqOk: false,
+    menuAtlasCache4xOk: false,
+    lateKeyCloneNoPreemptOk: false,
+    carBTriResetNoJogOk: false,
+    steerAroundLeadCapOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function runSide(initScreenCx, side) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 12.0, enableDepthDipLock: false, brakeSettleSec: 0.10 });
+    let screenCx = initScreenCx;
+    let sawStepIn = false;
+    const sign = initScreenCx < 0.50 ? -1 : 1;
+    for (let i = 0; i < 60; i++) {
+      const normCx = (screenCx - 0.50) * 2.0;
+      const centered = Math.abs(screenCx - 0.50) <= 0.12;
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.5,
+        vehFrac: centered ? 0.22 : 0.14, lowerCenterVehFrac: centered ? 0.18 : 0.10,
+        roadFrac: 0.55, upperHoodLCR: centered ? [0.65, 0.22, 0.65] : [0.80, 0.78, 0.80],
+        corridorDepth9: [0.80, 0.80, 0.80, 0.80, centered ? 0.22 : 0.75, 0.80, 0.80, 0.80, 0.80],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+        qteCls: (centered && sawStepIn) ? 1 : 0,
+        traffic: {
+          parkedCarTarget: { present: true, cx: normCx, dist: 0.04, area: 0.09, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+          cars: [{ cx: normCx, dist: 0.04, area: 0.09, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }],
+        },
+      };
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        if (st.value && st.value.ok === true && st.value.reason === "target_docked") {
+          if (side === "left") stats.leftDockedOk = true;
+          else stats.rightDockedOk = true;
+        }
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:lock_turn_face_door") {
+        if (side === "left") {
+          stats.leftPivotTicks++;
+          if (Math.abs(Number(act.ly || 0)) <= 0.01) stats.leftZeroLyOk = true;
+          if (Number(act.lx) <= -0.40 && Number(act.rx) <= -0.30) stats.leftBodyCamPivotOk = true;
+        } else {
+          stats.rightPivotTicks++;
+          if (Math.abs(Number(act.ly || 0)) <= 0.01) stats.rightZeroLyOk = true;
+          if (Number(act.lx) >= 0.40 && Number(act.rx) >= 0.30) stats.rightBodyCamPivotOk = true;
+        }
+        screenCx -= Number(act.rx || 0) * 0.16;
+      } else if ((side === "left" ? stats.leftPivotTicks : stats.rightPivotTicks) > 0 && act.tag === "pos:lock_approach_flank" && Number(act.ly) <= -0.40) {
+        sawStepIn = true;
+      }
+    }
+  }
+
+  runSide(0.22, "left");
+  runSide(0.78, "right");
+
+  // Part 56C: Pre-dock off-center alignment (`dock_at_door` reached with emaCx=0.26, qteCls=0)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genD = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 12.0, enableDepthDipLock: false, dockConfirmSec: 0.04, brakeSettleSec: 0.05 });
+    let dCx = 0.26;
+    for (let i = 0; i < 30; i++) {
+      const normCx = (dCx - 0.50) * 2.0;
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5,
+        vehFrac: 0.28, lowerCenterVehFrac: 0.38, roadFrac: 0.50,
+        upperHoodLCR: [0.35, 0.20, 0.70],
+        corridorDepth9: [0.6, 0.5, 0.4, 0.3, 0.20, 0.7, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.6, 0.6, 0.7, 0.7, 0.7, 0.7, 0.7, 0.6, 0.6],
+        qteCls: 0,
+        traffic: {
+          parkedCarTarget: { present: true, cx: normCx, dist: 0.02, area: 0.14, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+          cars: [{ cx: normCx, dist: 0.02, area: 0.14, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }],
+        },
+      };
+      ctx.obs = obs;
+      const st = genD.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:lock_turn_face_door") {
+        stats.preDockPivotTicks++;
+        dCx -= Number(act.rx || 0) * 0.20;
+      } else if (act.tag === "pos:lock_dock_at_door") {
+        stats.preDockSettledOk = true;
+      }
+    }
+  }
+
+  // Part 56D: Negative controls (own Red SUV, personalCar minimap, water cliff, glass alcove) MUST NEVER pivot!
+  const negList = [
+    {
+      vehFrac: 0.16, roadFrac: 0.55, corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+      traffic: { parkedCarTarget: { present: true, cx: -0.50, dist: 0.04, area: 0.10, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: true, isOversizedCommercial: false }, cars: [] },
+    },
+    {
+      vehFrac: 0.16, roadFrac: 0.55, corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+      route: { active: false, personalCarVisible: true, personalCarDistNorm: 0.22, personalCarBearing: -0.50 },
+      traffic: { parkedCarTarget: { present: true, cx: -0.50, dist: 0.04, area: 0.10, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }, cars: [] },
+    },
+    {
+      vehFrac: 0.16, roadFrac: 0.10,
+      minimapGeo: { landConf: 0.85, waterAhead: 0.48, waterLeft: 0.40, waterRight: 0.0, roadAhead: 0.05 },
+      corridorRoad9: [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      traffic: { parkedCarTarget: { present: true, cx: -0.56, dist: 0.04, area: 0.09, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }, cars: [] },
+    },
+    {
+      vehFrac: 0.08, roadFrac: 0.02, corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      traffic: { parkedCarTarget: { present: true, cx: 0.56, dist: 0.05, area: 0.07, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }, cars: [] },
+    },
+  ];
+  for (const nc of negList) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genN = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 8.0, enableDepthDipLock: false });
+    for (let i = 0; i < 15; i++) {
+      const obs = Object.assign({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.0,
+        upperHoodLCR: [0.80, 0.80, 0.80],
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+      }, nc);
+      ctx.obs = obs;
+      const st = genN.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (act.tag === "pos:lock_turn_face_door") stats.negFalsePivots++;
+    }
+  }
+
+  // Part 56E (Vic #2604 #1/#2 + #2605 #1/#2/#3): Zero blind post-board R-spin, △ primary (no premature □ smash),
+  // 9s frontier goal commit, proactive steer-around curve before stop, and flee-first stagger immunity!
+  {
+    // #2604 #1: zero blind R-spin
+    const sb1 = createSandbox();
+    const g1 = sb1.skills.get("qte_lockpick")(sb1.ctx, { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.4, timeoutSec: 8.0 });
+    for (let i = 0; i < 40; i++) {
+      const obs = { dt: 0.05, s1: "in_vehicle", engineRunning: false, motion: 1.0, qteCls: 0 };
+      sb1.ctx.obs = obs;
+      const st = g1.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb1.sandbox, sb1.ctx, obs, st.value, stats);
+      if (act.tag === "lockpick_sweep" || act.tag === "lockpick_hold_peak") stats.blindPostBoardSpinTicks++;
+    }
+
+    // #2604 #2: △ 勾門鎖 primary (0 premature □ window smash on 1st timeout_no_ring)
+    const sb2 = createSandbox();
+    const g2 = sb2.skills.get("steal_car")(sb2.ctx, {
+      skipWake: true, prioritizeTriangleLockpick: true, triNoRingAttempts: 0,
+      holdTriSec: 0.25, holdSettleSec: 0.10, lockpickWaitSec: 0.30,
+    });
+    let sawBw2 = false, triRes2 = null;
+    for (let i = 0; i < 120; i++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.0, vehFrac: 0.22, qteCls: 1,
+        corridorDepth9: [0.7, 0.7, 0.6, 0.5, 0.35, 0.5, 0.6, 0.7, 0.7],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+        v3LiveOCRSample: ["△ 勾門鎖", "□ 破窗"],
+      };
+      sb2.ctx.obs = obs;
+      const st = g2.next();
+      if (st.done) { triRes2 = st.value; break; }
+      const act = checkActionInvariants(sb2.sandbox, sb2.ctx, obs, st.value, stats);
+      if (act.tag === "steal_break_window") sawBw2 = true;
+    }
+    stats.triPrimaryNoPrematureBreakOk = Boolean(!sawBw2 && triRes2 && triRes2.reason === "triangle_lockpick_retry_needed");
+
+    // #2605 #1: Frontier waypoint stays locked > 4.0s (no 2.8s jump)
+    const sb3 = createSandbox();
+    const gGrid3 = new Uint8Array(112 * 64);
+    for (let r = 10; r < 96; r++) for (let c = 10; c < 54; c++) gGrid3[r * 64 + c] = 20;
+    const g3 = sb3.skills.get("lock_and_approach_target")(sb3.ctx, { timeoutSec: 12.0, enableDepthDipLock: false });
+    let prevF3 = null, jumps3 = 0;
+    for (let i = 0; i < 55; i++) {
+      const obs = {
+        dt: 0.08, s1: "on_foot", engineRunning: false, motion: 1.0, vehFrac: 0.0, roadFrac: 0.55,
+        corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+        upperHoodLCR: [0.88, 0.88, 0.88],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8g", grid: gGrid3, gridH: 112, gridW: 64, bestFwdClearM: 18.0, frontStaticMax: 0.0 },
+        traffic: { parkedCarTarget: { present: false }, cars: [] },
+      };
+      sb3.ctx.obs = obs;
+      const st = g3.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb3.sandbox, sb3.ctx, obs, st.value, stats);
+      const bt = act.bevTarget || sb3.sandbox.__FSM_BEV_TARGET__;
+      if (i * 0.08 <= 4.0 && bt && bt.active && bt.kind === "waypoint") {
+        if (prevF3 !== null && (bt.fwdM - prevF3) > 3.0) jumps3++;
+        prevF3 = bt.fwdM;
+      }
+    }
+    stats.frontierNoEarlyJumpOk = Boolean(prevF3 !== null && jumps3 === 0);
+
+    // #2605 #2: Steer around before stopping when center closes (3.2m) & curved arc is open (9.5m)
+    const sb4 = createSandbox();
+    const MPC4 = sb4.sandbox.__FSM_LATTICE_MPC__;
+    const a4 = MPC4.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", targetSteer: 0.0, egoSpeed: 0.15, flowMagMean: 0.03, minimapDiff: 5.0, roadFrac: 0.55,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8g", cmdArcBlocked: true, cmdArcClearM: 3.2, bestFwdClearM: 9.5,
+        frontStaticMax: 0.40, staticCells: 80,
+        fwdArcClearM: [2.0, 2.2, 2.5, 3.2, 7.5, 9.5, 8.5],
+        leftClearM: 2.0, rightClearM: 4.5, bestRevClearM: 5.0,
+      },
+    }, MPC4.createMpcState(), {});
+    const a4Over = MPC4.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", targetSteer: 0.0, egoSpeed: 0.35, flowMagMean: 0.05, minimapDiff: 9.0, roadFrac: 0.55,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8g", cmdArcBlocked: true, cmdArcClearM: 3.2, bestFwdClearM: 9.5,
+        frontStaticMax: 0.40, staticCells: 80,
+        fwdArcClearM: [2.0, 2.2, 2.5, 3.2, 7.5, 9.5, 8.5],
+        leftClearM: 2.0, rightClearM: 4.5, bestRevClearM: 5.0,
+      },
+    }, MPC4.createMpcState(), {});
+    stats.steerAroundCurveOk = Boolean(
+      a4.tag === "pos:mpc_steer_around_curve" && a4.lx >= 0.30 && a4.r2 >= 0.20 && a4.r2 <= 0.38 && a4.l2 === 0 &&
+      a4Over.tag === "pos:mpc_speed_brake" && a4Over.lx >= 0.30 && a4Over.r2 === 0 && a4Over.l2 > 0
+    );
+
+    // #2609/#2610: E314 K7 Pause Menu 4x per-tick cache (`944 -> <=260` cv.match calls/tick!)
+    const sb6 = createSandbox();
+    let cv6 = 0;
+    const ctx6 = {
+      obs: { dt: 0.05, tSec: 96.0, s1: "menu", motion: 0.0, minimapDiff: 0.0 },
+      cv: { match: (_r, sig) => { cv6++; return (sig && sig.id === "prompt_pause_vi_logo") ? 0.88 : 0.10; } },
+      stepCount: 115,
+    };
+    const m6a = sb6.sandbox.identifyVisibleMenuState(ctx6);
+    const c6a = cv6;
+    sb6.sandbox.identifyVisibleMenuState(ctx6);
+    sb6.sandbox.identifyVisibleMenuState(ctx6);
+    sb6.sandbox.identifyVisibleMenuState(ctx6);
+    const m6s = sb6.sandbox.identifyVisibleMenuState(ctx6, { screenOnly: true });
+    const c6b = cv6;
+    stats.menuAtlasCache4xOk = Boolean(m6a.screen === "pause_menu" && m6s.screen === "pause_menu" && c6a > 0 && c6a <= 260 && c6b === c6a);
+
+    // Red-Team #2613 P1 #1/#2/#3 regressions:
+    // (1) Late `△ 複製鑰匙` OCR + prioritizeTriangleLockpick runs `pos:steal_key_clone_tri` (0 break window!)
+    const sbKc = createSandbox();
+    const gKc = sbKc.skills.get("steal_car")(sbKc.ctx, {
+      skipWake: true, prioritizeTriangleLockpick: true, triNoRingAttempts: 0,
+      holdTriSec: 0.25, holdSettleSec: 0.10, lockpickWaitSec: 0.40,
+    });
+    let kcTriCnt = 0, kcBwCnt = 0, kcDoneRes = null;
+    for (let i = 0; i < 160; i++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5, vehFrac: 0.22,
+        v3LiveOCRSample: i >= 10 ? ["△ 複製鑰匙"] : [],
+      };
+      sbKc.ctx.obs = obs;
+      const st = gKc.next();
+      if (st.done) { kcDoneRes = st.value; break; }
+      const act = checkActionInvariants(sbKc.sandbox, sbKc.ctx, obs, st.value, stats);
+      if (act.tag === "pos:steal_key_clone_tri") kcTriCnt++;
+      if (act.tag === "steal_break_window") kcBwCnt++;
+    }
+    stats.lateKeyCloneNoPreemptOk = Boolean(kcTriCnt >= 5 && kcBwCnt === 0 && kcDoneRes && kcDoneRes.reason === "key_clone_triangle_only_no_smash");
+
+    // (2) `triRetryNeeded` does NOT jog past door & Car A walkaway resets Car B `triNoRingAttempts === 0`!
+    const sbCr = createSandbox();
+    const seenCr = [];
+    let callCr = 0;
+    sbCr.sandbox.registerSkill("steal_car", function* (_ctx, scfg) {
+      seenCr.push(Number(scfg && scfg.triNoRingAttempts));
+      callCr++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
+      if (callCr <= 2) return { ok: false, reason: "triangle_lockpick_retry_needed", triRetryNeeded: true, brokeWindow: false, elapsed: 0.2 };
+      if (callCr === 3) return { ok: false, reason: "own_red_suv_veto", ownRedSuvVetoed: true, brokeWindow: false, elapsed: 0.2 };
+      return { ok: true, reason: "car_stolen", brokeWindow: false, elapsed: 0.2 };
+    });
+    const gCr = sbCr.skills.get("steal_and_sell_car")(sbCr.ctx, {
+      continuous: false, assumeAtDoor: true, useLockAndApproachSkill: false,
+      maxSearchAttempts: 5, autoMarkPayNSpray: false,
+    });
+    let crJog = 0;
+    for (let i = 0; i < 320; i++) {
+      const obs = {
+        dt: 0.05, s1: callCr >= 4 ? "in_vehicle" : "on_foot", engineRunning: callCr >= 4,
+        motion: 2.0, vehFrac: 0.20, roadFrac: 0.55,
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+        v3LiveOCRSample: ["△ 勾門鎖", "□ 破窗"],
+      };
+      sbCr.ctx.obs = obs;
+      const st = gCr.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbCr.sandbox, sbCr.ctx, obs, st.value, stats);
+      if (callCr <= 2 && act.tag === "pos:relevel_horizon_jog") crJog++;
+      if (callCr >= 4) break;
+    }
+    stats.carBTriResetNoJogOk = Boolean(crJog === 0 && seenCr.length >= 4 && seenCr[0] === 0 && seenCr[1] === 1 && seenCr[2] === 2 && seenCr[3] === 0);
+
+    // (3) `dynLeadCautionCap` strictly caps `pos:mpc_steer_around_curve` at `r2 <= 0.18`!
+    const a4Lead = MPC4.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", targetSteer: 0.0, egoSpeed: 0.15, flowMagMean: 0.03, minimapDiff: 9.5, roadFrac: 0.55,
+      traffic: { leadCar: { present: true, cx: 0.10, dist: 0.68, width: 0.20, closingRate: 0.06 } },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8g", cmdArcBlocked: true, cmdArcClearM: 3.2, bestFwdClearM: 9.5,
+        frontStaticMax: 0.40, staticCells: 80, dynCells: 150,
+        fwdArcClearM: [2.0, 2.2, 2.5, 3.2, 7.5, 9.5, 8.5],
+        leftClearM: 2.0, rightClearM: 4.5, bestRevClearM: 5.0,
+      },
+    }, MPC4.createMpcState(), {});
+    stats.steerAroundLeadCapOk = Boolean(a4Lead.tag === "pos:mpc_steer_around_curve" && a4Lead.r2 <= 0.18 + 1e-6 && a4Lead.l2 === 0);
+
+    // #2605 #3: Flee-first punch stagger (1.5s, flow=0.012) -> keeps sprinting, 0 false □ mash, 0 melee!
+    const sb5 = createSandbox();
+    const g5 = sb5.skills.get("steal_and_sell_car")(sb5.ctx, { continuous: true, useLockAndApproachSkill: true });
+    let flT = 0, sqF = 0, mlF = 0;
+    for (let i = 0; i < 30; i++) {
+      const obs = {
+        dt: 0.05, s1: "in_combat", engineRunning: false, motion: 2.5, minimapDiff: 0.15, flowMagMean: 0.012, egoSpeed: 0.02,
+        bev: { bev3dVoxelActive: true, fwdArcClearM: [3, 4, 5, 6, 9, 12, 10] }, v3LiveOCRSample: [],
+      };
+      sb5.ctx.obs = obs;
+      const st = g5.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb5.sandbox, sb5.ctx, obs, st.value, stats);
+      const btns = Array.isArray(act.buttons) ? act.buttons : [];
+      if (act.tag === "pos:combat_escape_sprint" && act.ly === -1.0 && btns.indexOf("cross") >= 0) flT++;
+      if (btns.indexOf("square") >= 0) sqF++;
+      if (btns.indexOf("circle") >= 0 || btns.indexOf("triangle") >= 0 || Number(act.r2 || 0) > 0 || Number(act.l2 || 0) > 0) mlF++;
+    }
+    stats.fleeStaggerNoFalseSqOk = Boolean(flT >= 25 && sqF === 0 && mlF === 0);
+  }
+
+  return stats;
+}
+
 // Gate 50 (MILESTONE!): FSM v230h.3 Real E308 c07 `fs=0.957` Hold Dead-Zone + c10 Alley Hold + c05 Flipped-Tri + Iron Law #1 Fresh-Car Audit
 {
   const m = runFixture50E308DeadZoneFlippedTriFreshCar();
@@ -8312,7 +8666,7 @@ function runFixture55E313ZeroYieldHangCure() {
     ["flippedRoofBailReason == vehicle_flipped_abandoned", m.flippedRoofBailReason === "vehicle_flipped_abandoned", `got ${m.flippedRoofBailReason}`],
     ["flippedRoofBailSec <= 5.5", m.flippedRoofBailSec <= 5.5, `got ${m.flippedRoofBailSec}s`],
     ["flippedRoofTriTicks >= 4", m.flippedRoofTriTicks >= 4, `got ${m.flippedRoofTriTicks}`],
-    ["turnPeekTicks >= 3", m.turnPeekTicks >= 3, `got ${m.turnPeekTicks}`],
+    ["turnPeekTicks == 0", m.turnPeekTicks === 0, `got ${m.turnPeekTicks}`],
     ["fastStraightPeekTicks == 0", m.fastStraightPeekTicks === 0, `got ${m.fastStraightPeekTicks}`],
     ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
     ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
@@ -8355,7 +8709,7 @@ function runFixture55E313ZeroYieldHangCure() {
     ["ocrHz60 in [6.0, 12.0]", m.ocrHz60 >= 6.0 && m.ocrHz60 <= 12.0, `got ${m.ocrHz60}Hz`],
     ["ocrMaxConsecSq <= 6", m.ocrMaxConsecSq <= 6, `got ${m.ocrMaxConsecSq}`],
     ["ocrExitedToSprint == true", m.ocrExitedToSprint === true, `got ${m.ocrExitedToSprint}`],
-    ["blindBurstFiredAtSec in [0.75, 1.05]", m.blindBurstFiredAtSec >= 0.75 && m.blindBurstFiredAtSec <= 1.05, `got ${m.blindBurstFiredAtSec}s`],
+    ["blindBurstFiredAtSec in [1.75, 2.05]", m.blindBurstFiredAtSec >= 1.75 && m.blindBurstFiredAtSec <= 2.05, `got ${m.blindBurstFiredAtSec}s`],
     ["blindBurstHz in [6.0, 12.0]", m.blindBurstHz >= 6.0 && m.blindBurstHz <= 12.0, `got ${m.blindBurstHz}Hz`],
     ["blindResumedSprint == true", m.blindResumedSprint === true, `got ${m.blindResumedSprint}`],
     ["stealAbortedOnGrapple == true", m.stealAbortedOnGrapple === true, `got ${m.stealAbortedOnGrapple}`],
@@ -8368,7 +8722,7 @@ function runFixture55E313ZeroYieldHangCure() {
     ["evadePersistentSprintTicks >= 60", m.evadePersistentSprintTicks >= 60, `got ${m.evadePersistentSprintTicks}`],
     ["lockEnteredOnFoot == true", m.lockEnteredOnFoot === true, `got ${m.lockEnteredOnFoot}`],
     ["lockAbortedToCombatSec <= 0.15", m.lockAbortedToCombatSec <= 0.15, `got ${m.lockAbortedToCombatSec}s`],
-    ["lockToBlindMashSec <= 1.20", m.lockToBlindMashSec <= 1.20, `got ${m.lockToBlindMashSec}s`],
+    ["lockToBlindMashSec in [1.70, 2.15]", m.lockToBlindMashSec >= 1.70 && m.lockToBlindMashSec <= 2.15, `got ${m.lockToBlindMashSec}s`],
     ["lockBlindMashHz in [6.0, 12.0]", m.lockBlindMashHz >= 6.0 && m.lockBlindMashHz <= 12.0, `got ${m.lockBlindMashHz}Hz`],
     ["policeGrappleCooccurOk == true", m.policeGrappleCooccurOk === true, `got ${m.policeGrappleCooccurOk}`],
     ["negFalseTriggers == 0", m.negFalseTriggers === 0, `got ${m.negFalseTriggers}`],
@@ -8394,6 +8748,36 @@ function runFixture55E313ZeroYieldHangCure() {
     ["breakerTriggered == true", m.breakerTriggered === true, `got ${m.breakerTriggered}`],
     ["breakerElapsedMs < 50", m.breakerElapsedMs < 50, `got ${m.breakerElapsedMs}ms`],
     ["breakerCvMatchCalls <= 60", m.breakerCvMatchCalls <= 60, `got ${m.breakerCvMatchCalls}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 56: FSM v230n Vic #2603 Pass-By / Side-Door Auto-Stop & Body-Pivot to Face Car Door
+{
+  const m = runFixture56PassByFaceDoorPivot();
+  evaluateGate("56", "Vic #2603 pass-by face-door pivot (轉身貼近車門)", m, [
+    ["leftPivotTicks >= 2", m.leftPivotTicks >= 2, `got ${m.leftPivotTicks}`],
+    ["leftZeroLyOk == true", m.leftZeroLyOk === true, `got ${m.leftZeroLyOk}`],
+    ["leftBodyCamPivotOk == true", m.leftBodyCamPivotOk === true, `got ${m.leftBodyCamPivotOk}`],
+    ["leftDockedOk == true", m.leftDockedOk === true, `got ${m.leftDockedOk}`],
+    ["rightPivotTicks >= 2", m.rightPivotTicks >= 2, `got ${m.rightPivotTicks}`],
+    ["rightZeroLyOk == true", m.rightZeroLyOk === true, `got ${m.rightZeroLyOk}`],
+    ["rightBodyCamPivotOk == true", m.rightBodyCamPivotOk === true, `got ${m.rightBodyCamPivotOk}`],
+    ["rightDockedOk == true", m.rightDockedOk === true, `got ${m.rightDockedOk}`],
+    ["preDockPivotTicks >= 2", m.preDockPivotTicks >= 2, `got ${m.preDockPivotTicks}`],
+    ["preDockSettledOk == true", m.preDockSettledOk === true, `got ${m.preDockSettledOk}`],
+    ["negFalsePivots == 0", m.negFalsePivots === 0, `got ${m.negFalsePivots}`],
+    ["blindPostBoardSpinTicks == 0", m.blindPostBoardSpinTicks === 0, `got ${m.blindPostBoardSpinTicks}`],
+    ["triPrimaryNoPrematureBreakOk == true", m.triPrimaryNoPrematureBreakOk === true, `got ${m.triPrimaryNoPrematureBreakOk}`],
+    ["frontierNoEarlyJumpOk == true", m.frontierNoEarlyJumpOk === true, `got ${m.frontierNoEarlyJumpOk}`],
+    ["steerAroundCurveOk == true", m.steerAroundCurveOk === true, `got ${m.steerAroundCurveOk}`],
+    ["fleeStaggerNoFalseSqOk == true", m.fleeStaggerNoFalseSqOk === true, `got ${m.fleeStaggerNoFalseSqOk}`],
+    ["menuAtlasCache4xOk == true", m.menuAtlasCache4xOk === true, `got ${m.menuAtlasCache4xOk}`],
+    ["lateKeyCloneNoPreemptOk == true", m.lateKeyCloneNoPreemptOk === true, `got ${m.lateKeyCloneNoPreemptOk}`],
+    ["carBTriResetNoJogOk == true", m.carBTriResetNoJogOk === true, `got ${m.carBTriResetNoJogOk}`],
+    ["steerAroundLeadCapOk == true", m.steerAroundLeadCapOk === true, `got ${m.steerAroundLeadCapOk}`],
     ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
     ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
     ["NaN == 0", m.nan === 0, `got ${m.nan}`],
@@ -8515,6 +8899,8 @@ for (const r of results) {
     detail = `ocr[${m.ocrHz60}Hz,maxSq=${m.ocrMaxConsecSq},spr=${m.ocrExitedToSprint}] blind[@${m.blindBurstFiredAtSec}s,${m.blindBurstHz}Hz,spr=${m.blindResumedSprint}] stl/lpAb=${m.stealAbortedOnGrapple}/${m.lockpickAbortedOnGrapple} p35s[k5=${m.persistentOcrK5Stops}/${m.evadePersistentK5Stops},spr=${m.persistentOcrSprintTicks}/${m.evadePersistentSprintTicks}] lkInC[ab=${m.lockAbortedToCombatSec}s,msh=${m.lockToBlindMashSec}s@${m.lockBlindMashHz}Hz] copCo=${m.policeGrappleCooccurOk} cap=${m.k5TimeoutCapSec}s negFP=${m.negFalseTriggers} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "55") {
     detail = `e313[${m.e313RowsCompleted}f,${m.e313ElapsedMs}ms,cv=${m.e313CvMatchCalls},ownLk=${m.e313LockedOwnCarTicks},ah=${m.e313AntiHangTicks}] synth[${m.synthCompleted}f,${m.synthElapsedMs}ms,cv=${m.synthCvMatchCalls},ownLk=${m.synthLockedOwnCarTicks}] brk[trig=${m.breakerTriggered},${m.breakerElapsedMs}ms,cv=${m.breakerCvMatchCalls}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "56") {
+    detail = `L[piv=${m.leftPivotTicks},ly0=${m.leftZeroLyOk},bc=${m.leftBodyCamPivotOk},dk=${m.leftDockedOk}] R[piv=${m.rightPivotTicks},ly0=${m.rightZeroLyOk},bc=${m.rightBodyCamPivotOk},dk=${m.rightDockedOk}] preDk[piv=${m.preDockPivotTicks},set=${m.preDockSettledOk}] negFP=${m.negFalsePivots} v230n[spin=${m.blindPostBoardSpinTicks},tri=${m.triPrimaryNoPrematureBreakOk},fr=${m.frontierNoEarlyJumpOk},sa=${m.steerAroundCurveOk},flee=${m.fleeStaggerNoFalseSqOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

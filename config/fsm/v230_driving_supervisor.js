@@ -1220,9 +1220,9 @@
             const hwRes = yield* ctx.call("qte_lockpick", {
               isIgnitionAttempt: true,
               exitOnInVehicle: false,
-              allowBlindIgnitionSweep: true,
+              allowBlindIgnitionSweep: false,
               falseRingMotionThresh: 20.0,
-              falseRingAbortSec: 0.40,
+              falseRingAbortSec: 0.25,
               waitRingTimeoutSec: 0.45,
               timeoutSec: 12.0,
             });
@@ -1325,9 +1325,9 @@
           const hwDead = yield* ctx.call("qte_lockpick", {
             isIgnitionAttempt: true,
             exitOnInVehicle: false,
-            allowBlindIgnitionSweep: true,
+            allowBlindIgnitionSweep: false,
             falseRingMotionThresh: 20.0,
-            falseRingAbortSec: 0.40,
+            falseRingAbortSec: 0.25,
             waitRingTimeoutSec: 0.45,
             timeoutSec: 12.0,
           });
@@ -2123,13 +2123,13 @@
         if (pubPath) act.bevPath = pubPath;
       }
 
-      // 2) Low-Speed / Sharp-Turn / Overhanging-Branch Camera Peek Sweeps (`#2524`):
-      //    Strictly slow (`egoSpeed < 0.22` [~3.5 m/s]) or stopped hold — NEVER during fast straight cruise,
-      //    wanted chases, or AEB/CBF cuts! Uses K6-clean `stage: "qte_lockpick"` (`lx=ly=r2=l2=0`, `rx=±0.48`)
-      //    for `0.24s` (~25-30° gentle look-into-turn / branch peek) with `4.5s` cooldown (`0` K6 masks, `0% r2+l2`)!
+      // 2) FSM v230n (#2604 #1 — Vic: "上車不用刻意狂轉，現在已經可以拔掉這個"):
+      //    Disable deliberate chase-cam turn-peek sweeps by default (`enableTurnPeekCam: false`) so the camera
+      //    stays cleanly behind the car without inducing `P-38°` sideways camera drift after boarding!
       if (turnPeekCooldownSec > 0 && turnPeekLeftSec <= 0) {
         turnPeekCooldownSec = Math.max(0.0, turnPeekCooldownSec - dt);
       }
+      const allowTurnPeekCam = Boolean(c.enableTurnPeekCam === true);
       const isEmergencyOrHazardTag = Boolean(
         act.tag === "pos:mpc_emergency_brake" ||
         act.tag === "pos:bev_cbf_r2_cut" ||
@@ -2147,6 +2147,7 @@
         ? (egoInfo.egoSpeed < 0.18)
         : (!hasFlow || flowMag < 0.022);
       const sharpTurnPeekTrigger = Boolean(
+        allowTurnPeekCam &&
         Math.abs(navSteerForBeacon) >= 0.40 &&
         act.r2 > 0.05 &&
         act.l2 <= 0.01 &&
@@ -2157,6 +2158,7 @@
         slowEnoughForPeek
       );
       const branchHoldPeekTrigger = Boolean(
+        allowTurnPeekCam &&
         act.tag === "pos:mpc_clearance_hold" &&
         (ovCellsNow >= 40 || bevBfc < 5.5) &&
         branchHoldPeekSec >= 0.60 &&

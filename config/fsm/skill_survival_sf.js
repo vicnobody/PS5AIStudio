@@ -1832,9 +1832,9 @@
           const ignRes = yield* ctx.call("qte_lockpick", {
             isIgnitionAttempt: true,
             exitOnInVehicle: false,
-            allowBlindIgnitionSweep: true,
+            allowBlindIgnitionSweep: false,
             falseRingMotionThresh: 20.0,
-            falseRingAbortSec: 0.45,
+            falseRingAbortSec: 0.25,
             waitRingTimeoutSec: 0.3,
             timeoutSec: 15.0,
           });
@@ -3620,13 +3620,15 @@
         } else {
           const hasMmEvG = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
           const mmEvG = hasMmEvG ? Number(obs.minimapDiff) : 99.0;
+          const hasFlowEvG = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+          const flowEvG = hasFlowEvG ? Math.max(0.0, Number(obs.flowMagMean)) : 0.0;
           const hasEgoEvG = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
           const egoEvG = hasEgoEvG ? Math.max(0.0, Number(obs.egoSpeed)) : 0.0;
-          if (!isKnockedDownEvNow && !realWaterCliffNow && evadeGrappleCdSec <= 0 && evadeOcrGrappleCdSec <= 0 && obs.s1 === "in_combat" && hasMmEvG && mmEvG < 0.80 && (!hasEgoEvG || egoEvG < 0.05)) {
+          if (!isKnockedDownEvNow && !realWaterCliffNow && evadeGrappleCdSec <= 0 && evadeOcrGrappleCdSec <= 0 && obs.s1 === "in_combat" && hasMmEvG && mmEvG < 0.25 && (!hasFlowEvG || flowEvG < 0.004) && (!hasEgoEvG || egoEvG < 0.03)) {
             evadeGrapplePinSec += dt;
-            if ((evadeGrapplePinSec + 1e-6) >= 0.80) {
+            if ((evadeGrapplePinSec + 1e-6) >= 1.80) {
               evadeGrapplePinSec = 0.0;
-              evadeGrappleCdSec = 2.2;
+              evadeGrappleCdSec = 2.4;
               const gEvBlind = yield* ctx.call("qte_mash_square", {
                 grappleMode: true,
                 blindMode: true,

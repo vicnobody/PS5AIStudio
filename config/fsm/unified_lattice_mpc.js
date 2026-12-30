@@ -1441,14 +1441,52 @@
         !dynCrossYield &&
         (!bestFwd.hitDyn || vAbs < 1.2 || urgentIntentMpc)
       );
-      const needOpenArcReselect = Boolean(
+      // FSM v230n (#2605 #2 — Vic: "快撞到，不要直接停，可以轉彎"):
+      // When straight/current arc is closing (`<= 5.5m` or `cmdArcBlocked`), check open curved arcs FIRST!
+      // Whenever a curved open arc (`bestOpenArcIdx !== 3`) has `>= 4.5m` clearance, turn-side lateral room `>= 1.8m`,
+      // and front clearance `>= 1.6m` (2D OBB verified `>= 3.2m` when `grid` present!), proactively steer onto that
+      // curved arc at gentle safe throttle (`r2 = 0.20..0.38`, `l2 = 0`, honoring Band A <=2.25m = 0 r2!) instead of dead-stopping!
+      const steerAroundSignMpc = bestOpenArcIdx >= 0 ? (ARC_STEER7_MPC[bestOpenArcIdx] >= 0 ? 1 : -1) : 0;
+      const steerAroundSideClearM = steerAroundSignMpc > 0
+        ? readFinite(bev && bev.rightClearM, bestOpenArcClear)
+        : (steerAroundSignMpc < 0 ? readFinite(bev && bev.leftClearM, bestOpenArcClear) : 0.0);
+      const minFrontForSteerAround = Math.min(liveBevCmdClearNow, hasFwdArc7Mpc ? outArcClearMpc : 99.0);
+      const straightOrCmdClosingNow = Boolean(
+        (hasFwdArc7Mpc && outArcClearMpc <= 5.5) ||
+        (bev && bev.cmdArcBlocked === true && liveBevCmdClearNow <= 5.5)
+      );
+      let steerAroundGridClearOk = true;
+      const steerAroundCandidatePre = Boolean(
+        !indoorGarage &&
         canEscapeArcNow &&
-        (!grid || (bestFwd.clearDist < 2.60 && vAbs < 0.6)) && (
-          liveBevCmdBlocked225 ||
-          (!indoorGarage && st.fwdCommitSec > 0 && outArcClearMpc < openArcMinM) ||
-          (!indoorGarage && cfg.fenceDetourActive === true && outArcClearMpc <= 2.40) ||
-          (outArcClearMpc <= 2.40 && bestOpenArcClear >= openArcMinM) ||
-          (urgentIntentMpc && outArcClearMpc < 3.5)
+        straightOrCmdClosingNow &&
+        bestOpenArcIdx !== 3 &&
+        bestOpenArcClear >= 4.5 &&
+        steerAroundSideClearM >= 1.8 &&
+        minFrontForSteerAround >= 1.60 &&
+        (bev.l5ContactLocked !== true || staleStationaryL5OpenLot)
+      );
+      if (steerAroundCandidatePre && grid) {
+        const saRoll = evaluateRollout({
+          kappa: ARC_STEER7_MPC[bestOpenArcIdx] * MAX_KAPPA, isReverse: false, sMax: Math.min(sMaxFwd, 6.0), steps: 12,
+          vEval: Math.max(vAbs, 3.0), grid, bev, tracks, targetSteer: effTargetSteer, prevKappaNorm: st.prevKappaNorm,
+          indoorGarage: false, rampBias: 0.0, topoStrong: topoStrongActive,
+        });
+        steerAroundGridClearOk = Boolean(!saRoll.hitDyn && saRoll.clearDist >= 3.2);
+      }
+      const steerAroundCurveOk = Boolean(steerAroundCandidatePre && steerAroundGridClearOk);
+
+      const needOpenArcReselect = Boolean(
+        canEscapeArcNow && (
+          steerAroundCurveOk || (
+            (!grid || (bestFwd.clearDist < 2.60 && vAbs < 0.6)) && (
+              liveBevCmdBlocked225 ||
+              (!indoorGarage && st.fwdCommitSec > 0 && outArcClearMpc < openArcMinM) ||
+              (!indoorGarage && cfg.fenceDetourActive === true && outArcClearMpc <= 2.40) ||
+              (outArcClearMpc <= 2.40 && bestOpenArcClear >= openArcMinM) ||
+              (urgentIntentMpc && outArcClearMpc < 3.5)
+            )
+          )
         )
       );
       if (needOpenArcReselect) {
@@ -1577,6 +1615,27 @@
           outR2 = Math.min(outR2, 0.32);
         }
         outTag = cfg.fenceDetourActive === true ? "pos:mpc_fence_parallel_detour" : "pos:mpc_lattice_turn";
+      } else if (
+        steerAroundCurveOk &&
+        !imminentLeadCarBrake &&
+        !liveBevCmdBlocked225 &&
+        liveBevCmdClearNow > 2.25 && (
+          vMps <= Math.min(
+            Math.sqrt(2.0 * aComfort * Math.max(0.0, bestOpenArcClear - 2.15)),
+            Math.sqrt(aLatMax / Math.max(Math.abs(ARC_STEER7_MPC[bestOpenArcIdx] * MAX_KAPPA), 0.01))
+          ) + 0.50 ||
+          (hasFlowFieldMpc && flowMagMpc < 0.022)
+        )
+      ) {
+        outLx = ARC_STEER7_MPC[bestOpenArcIdx];
+        const saMaxR2 = liveBevCmdBlocked55 ? 0.35 : 0.38;
+        let saDesired = clamp(0.22 + (bestOpenArcClear - 4.5) * 0.025, 0.20, saMaxR2);
+        if (urgentIntentMpc) saDesired = Math.max(saDesired, Math.min(0.35, saMaxR2));
+        outR2 = clearR2Cap > 0.01 ? Math.min(saDesired, saMaxR2, clearR2Cap) : 0.0;
+        outL2 = 0.0;
+        outTag = wantedActiveMpc
+          ? "pos:mpc_wanted_open_escape"
+          : (cfg.fenceDetourActive === true ? "pos:mpc_fence_parallel_detour" : "pos:mpc_steer_around_curve");
       } else if (bestFwd.clearDist < 2.60 && !liveBevOpenRoadNow) {
         if (canOpenArcDriveEscape && (vMps <= 1.2 || urgentIntentMpc)) {
           outLx = ARC_STEER7_MPC[bestOpenArcIdx];

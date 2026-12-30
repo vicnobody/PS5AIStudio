@@ -2493,7 +2493,7 @@ test("#246 fix: white-roof sunlight in-vehicle (R) ignition (ringScore=0.0) fall
     },
   });
 
-  host.start("qte_lockpick", { timeoutSec: 10.0 });
+  host.start("qte_lockpick", { timeoutSec: 10.0, allowBlindIgnitionSweep: true });
   let finalStep = null;
   for (let i = 0; i < 400; i++) {
     const step = host.tick(makeObs({ s1: "in_vehicle", motion: 0.25, engineRunning: false }));
@@ -2530,7 +2530,7 @@ test("#246 fix: white-roof sunlight in-vehicle (R) ignition (ringScore=0.0) fall
   // Safety check: if there is NO ring and camera spins in 3D (motion=8.0, ringScore=0, redScore=0),
   // #107 falseRingMotionThresh MUST still abort within ~0.45s after 0.6s wait!
   const hostSpin = createHost({ matcher: () => 0.0 });
-  hostSpin.start("qte_lockpick", { timeoutSec: 10.0 });
+  hostSpin.start("qte_lockpick", { timeoutSec: 10.0, allowBlindIgnitionSweep: true });
   let spinFinal = null;
   for (let i = 0; i < 120; i++) {
     const step = hostSpin.tick(makeObs({ s1: "in_vehicle", motion: 8.0, engineRunning: false }));
@@ -35547,7 +35547,8 @@ test("FSM v230i (2/2 — #2524/#2531 Flipped Car Immediate Exit, In-Vehicle Turn
     assert.ok(revTicksWs >= 10, `upright wheel-stop snag MUST still reverse cleanly, got ${revTicksWs}`);
   }
 
-  // (c) Low-speed sharp-turn camera peek (`pos:v230_turn_peek_cam`, 0 K6, 0 r2+l2) vs fast straight cruise (`0` peeks)
+  // (c) FSM v230n (#2604 #1 — Vic: "上車不用刻意狂轉，現在已經可以拔掉這個"):
+  // Deliberate chase-cam turn-peek sweeps are disabled by default (`0` ticks on BOTH slow turns & fast cruise)!
   {
     const hPk = createHost();
     hPk.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, payNSprayMarked: true });
@@ -35561,15 +35562,14 @@ test("FSM v230i (2/2 — #2524/#2531 Flipped Car Immediate Exit, In-Vehicle Turn
         bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", bestFwdClearM: 12.0, cmdArcClearM: 12.0, cmdArcBlocked: false, frontStaticMax: 0.0, staticCells: 80, fwdArcClearM: [10, 11, 12, 12, 12, 11, 10], bestRevClearM: 6.0 },
       }));
       if (r.done) break;
-      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks on turn-peek sweep");
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks during driving");
       assert.equal(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05, false);
       if (r.action.tag === "pos:v230_turn_peek_cam") {
-        assert.ok(Math.abs(Number(r.action.rx || 0)) >= 0.35, "turn-peek must deflect R-stick");
         if (fast) fastPeek++;
         else slowPeek++;
       }
     }
-    assert.ok(slowPeek >= 3, `slow sharp turn MUST emit >=3 pos:v230_turn_peek_cam ticks, got ${slowPeek}`);
+    assert.equal(slowPeek, 0, `FSM v230n disabled deliberate turn-peek camera spin by default, got ${slowPeek}`);
     assert.equal(fastPeek, 0, `fast straight cruise MUST emit 0 turn-peek ticks, got ${fastPeek}`);
   }
 
@@ -35754,15 +35754,15 @@ test("FSM v230k (Gate #54 — Vic #2563 人物「連按 □ 掙脫」 Grapple Ma
     assert.ok(sprintAfterTicks >= 20, `must transition straight into combat_escape_sprint after grapple clears, got ${sprintAfterTicks}`);
   }
 
-  // (b) Blind grapple-pinned safety net (s1=in_combat, mmDiff=0.15, empty OCR) -> 1.6s □ mash burst after 0.80s!
+  // (b) Blind grapple-pinned safety net (FSM v230n #2605 #3: s1=in_combat, mmDiff<0.25, flow<0.004, empty OCR) -> 1.6s □ mash burst after 1.80s!
   {
     const hB = createHost();
     hB.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
     let blindRising = 0, prevSqB = false, blindMashSec = 0, blindSprintBefore = 0, blindSprintAfter = 0, sawBlindMash = false;
-    for (let i = 0; i < 90; i++) {
+    for (let i = 0; i < 120; i++) {
       const r = hB.tick(makeObs({
         dt: 0.05, s1: "in_combat", engineRunning: false,
-        minimapDiff: i >= 65 ? 4.0 : 0.12, flowMagMean: i >= 65 ? 0.04 : 0.008, egoSpeed: i >= 65 ? 0.16 : 0.01,
+        minimapDiff: i >= 85 ? 4.0 : 0.10, flowMagMean: i >= 85 ? 0.04 : 0.002, egoSpeed: i >= 85 ? 0.16 : 0.005,
         v3LiveOCRSample: [],
       }));
       if (r.done) break;
@@ -35779,7 +35779,7 @@ test("FSM v230k (Gate #54 — Vic #2563 人物「連按 □ 掙脫」 Grapple Ma
       prevSqB = hasSq;
     }
     const blindHz = blindMashSec > 0 ? (blindRising / blindMashSec) : 0;
-    assert.ok(blindSprintBefore >= 14 && blindSprintBefore <= 20, `blind grapple must wait ~0.8s before mash burst, got ${blindSprintBefore} ticks`);
+    assert.ok(blindSprintBefore >= 34 && blindSprintBefore <= 40, `blind grapple must wait ~1.8s before mash burst, got ${blindSprintBefore} ticks`);
     assert.ok(blindHz >= 6.0 && blindHz <= 12.0, `blind grapple burst cadence MUST be 6-12 Hz, got ${blindHz.toFixed(2)} Hz`);
     assert.ok(blindSprintAfter >= 10, `must resume combat_escape_sprint after 1.6s blind burst, got ${blindSprintAfter}`);
   }
@@ -35845,8 +35845,8 @@ test("FSM v230k (Gate #54 — Vic #2563 人物「連按 □ 掙脫」 Grapple Ma
     assert.ok(evSprintTicks >= 60, `25s evade_police_sf persistent OCR must sprint between bursts, got ${evSprintTicks}`);
   }
 
-  // (d) Red-Team #2566 P1 #2: on_foot -> lock_and_approach_target -> s1="in_combat" with EMPTY OCR []
-  // MUST abort lock_and_approach immediately -> runCombatEscapeSprint -> blind grapple mash within <= 1.2s!
+  // (d) Red-Team #2566 P1 #2 + FSM v230n #2605 #3: on_foot -> lock_and_approach_target -> s1="in_combat" with EMPTY OCR []
+  // MUST abort lock_and_approach immediately -> runCombatEscapeSprint -> blind grapple mash at ~1.8s (flow<0.004, mm<0.25)!
   {
     const hL = createHost();
     hL.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
@@ -35854,7 +35854,7 @@ test("FSM v230k (Gate #54 — Vic #2563 人物「連按 □ 掙脫」 Grapple Ma
     let firstCombatSprintSec = null;
     let firstBlindMashSec = null;
     let blindEdges = 0, prevSqL = false, blindSec = 0;
-    for (let i = 0; i < 90; i++) {
+    for (let i = 0; i < 120; i++) {
       const inCombat = i >= 10;
       const combatElapsed = inCombat ? ((i - 10) * 0.05) : 0;
       const r = hL.tick(makeObs({
@@ -35863,8 +35863,8 @@ test("FSM v230k (Gate #54 — Vic #2563 人物「連按 □ 掙脫」 Grapple Ma
         engineRunning: false,
         motion: inCombat ? 2.0 : 4.5,
         minimapDiff: inCombat ? 0.10 : 3.5,
-        flowMagMean: inCombat ? 0.008 : 0.04,
-        egoSpeed: inCombat ? 0.01 : 0.16,
+        flowMagMean: inCombat ? 0.002 : 0.04,
+        egoSpeed: inCombat ? 0.005 : 0.16,
         corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
         corridorRoad9: [0.7, 0.75, 0.8, 0.85, 0.85, 0.85, 0.8, 0.75, 0.7],
         v3LiveOCRSample: [],
@@ -35889,7 +35889,7 @@ test("FSM v230k (Gate #54 — Vic #2563 人物「連按 □ 掙脫」 Grapple Ma
     const lockBlindHz = blindSec > 0 ? (blindEdges / blindSec) : 0;
     assert.equal(sawLockOnFoot, true, "must enter lock_and_approach_target while on_foot");
     assert.ok(firstCombatSprintSec !== null && firstCombatSprintSec <= 0.15, `lock_and_approach_target MUST abort immediately on s1=in_combat (empty OCR), got ${firstCombatSprintSec}s`);
-    assert.ok(firstBlindMashSec !== null && firstBlindMashSec <= 1.20, `blind grapple mash MUST fire <=1.20s after s1=in_combat handoff, got ${firstBlindMashSec}s`);
+    assert.ok(firstBlindMashSec !== null && firstBlindMashSec >= 1.70 && firstBlindMashSec <= 2.15, `blind grapple mash MUST fire ~1.80s after s1=in_combat handoff, got ${firstBlindMashSec}s`);
     assert.ok(lockBlindHz >= 6.0 && lockBlindHz <= 12.0, `post-lock blind grapple burst cadence MUST be 6-12 Hz, got ${lockBlindHz.toFixed(2)} Hz`);
 
     // qte_lockpick MUST also abort immediately on grapple OCR even if s1 is still "on_foot"!
@@ -36127,6 +36127,455 @@ test("FSM v230m (Gate #55 — Real E313 c01 t=72.05s P0 Zero-Yield Infinite Hang
     assert.equal(sawBreaker, true, "Hard Zero-Yield Anti-Hang Invariant must trigger pos:lock_anti_hang_yield on adversarial ping-pong");
     assert.ok(msB < 50.0, `anti-hang breaker must keep adversarial ping-pong <50ms, got ${msB.toFixed(2)}ms`);
     assert.ok(cvCallsB <= 60, `anti-hang breaker must bound cv.match calls <=60, got ${cvCallsB}`);
+  }
+});
+
+test("FSM v230n (Gate #56 — Vic #2603 Pass-By / Side-Door Auto-Stop & Body-Pivot to Face Car Door): (a) left pass-by (cx=0.22, area=0.09, fwd=2.2m, lat=-1.6m) stops forward pass-by (ly=0), pivots BOTH body (lx<-0.4) & camera (rx<-0.3, |rx|<=0.45 K6-clean) via pos:lock_turn_face_door until centered, steps in & docks; (b) right pass-by (cx=0.78) pivots right (lx>0.4, rx>0.3) & docks; (c) pre-dock off-center alignment runs pos:lock_turn_face_door before settling; (d) negative controls (own Red SUV, personalCar minimap, commercial truck, water cliff, glass alcove) NEVER pivot!", () => {
+  // Helper: closed-loop pass-by simulation where camera/body turning smoothly rotates screen cx toward center!
+  function runPassByScenario(initScreenCx) {
+    const h = createHost();
+    h.start("lock_and_approach_target", { timeoutSec: 12.0, enableDepthDipLock: false, brakeSettleSec: 0.10 });
+    let screenCx = initScreenCx;
+    let pivotTicks = 0;
+    let sawZeroLy = false;
+    let sawBodyPivot = false;
+    let sawCamPivot = false;
+    let sawStepIn = false;
+    let dockedOk = false;
+    const expectSign = initScreenCx < 0.50 ? -1 : 1;
+    for (let i = 0; i < 60; i++) {
+      const normCx = (screenCx - 0.50) * 2.0; // Stage-5.3 [-1..+1]
+      const centered = Math.abs(screenCx - 0.50) <= 0.12;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.5,
+        vehFrac: centered ? 0.22 : 0.14, lowerCenterVehFrac: centered ? 0.18 : 0.10,
+        roadFrac: 0.55, upperHoodLCR: centered ? [0.65, 0.22, 0.65] : [0.80, 0.78, 0.80],
+        corridorDepth9: [0.80, 0.80, 0.80, 0.80, centered ? 0.22 : 0.75, 0.80, 0.80, 0.80, 0.80],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+        qteCls: (centered && sawStepIn) ? 1 : 0,
+        traffic: {
+          parkedCarTarget: {
+            present: true, cx: normCx, dist: 0.04, area: 0.09,
+            isParked: true, isMovingFast: false, isSedanCandidate: true,
+            isOwnRedSuvRisk: false, isOversizedCommercial: false,
+          },
+          cars: [{
+            cx: normCx, dist: 0.04, area: 0.09,
+            isParked: true, isMovingFast: false, isSedanCandidate: true,
+            isOwnRedSuvRisk: false, isOversizedCommercial: false,
+          }],
+        },
+      }));
+      if (r.done) {
+        dockedOk = Boolean(r.result && r.result.ok === true && r.result.reason === "target_docked");
+        break;
+      }
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks during pass-by pivot & dock");
+      const act = r.action;
+      if (act.tag === "pos:lock_turn_face_door") {
+        pivotTicks++;
+        if (Math.abs(Number(act.ly || 0)) <= 0.01) sawZeroLy = true;
+        if (expectSign < 0 ? Number(act.lx) <= -0.40 : Number(act.lx) >= 0.40) sawBodyPivot = true;
+        if (expectSign < 0 ? Number(act.rx) <= -0.30 : Number(act.rx) >= 0.30) sawCamPivot = true;
+        assert.ok(Math.abs(Number(act.rx || 0)) <= 0.45, `rx must obey K6 on_foot <=0.45, got ${act.rx}`);
+        // Camera/body turning brings car smoothly toward screen center (0.50)
+        screenCx -= Number(act.rx || 0) * 0.16;
+      } else if (pivotTicks > 0 && act.tag === "pos:lock_approach_flank" && Number(act.ly) <= -0.40) {
+        sawStepIn = true;
+      }
+    }
+    return { pivotTicks, sawZeroLy, sawBodyPivot, sawCamPivot, sawStepIn, dockedOk };
+  }
+
+  // (a) Left pass-by (cx=0.22)
+  const leftRes = runPassByScenario(0.22);
+  assert.ok(leftRes.pivotTicks >= 2, `left pass-by must emit pos:lock_turn_face_door, got ${leftRes.pivotTicks}`);
+  assert.equal(leftRes.sawZeroLy, true, "left pass-by must drop forward sprint (ly=0)");
+  assert.equal(leftRes.sawBodyPivot, true, "left pass-by must pivot body left (lx<=-0.40)");
+  assert.equal(leftRes.sawCamPivot, true, "left pass-by must pivot camera left (rx<=-0.30)");
+  assert.equal(leftRes.sawStepIn, true, "left pass-by must step in cleanly once centered");
+  assert.equal(leftRes.dockedOk, true, "left pass-by must dock cleanly after pivoting");
+
+  // (b) Right pass-by (cx=0.78)
+  const rightRes = runPassByScenario(0.78);
+  assert.ok(rightRes.pivotTicks >= 2, `right pass-by must emit pos:lock_turn_face_door, got ${rightRes.pivotTicks}`);
+  assert.equal(rightRes.sawZeroLy, true, "right pass-by must drop forward sprint (ly=0)");
+  assert.equal(rightRes.sawBodyPivot, true, "right pass-by must pivot body right (lx>=0.40)");
+  assert.equal(rightRes.sawCamPivot, true, "right pass-by must pivot camera right (rx>=0.30)");
+  assert.equal(rightRes.sawStepIn, true, "right pass-by must step in cleanly once centered");
+  assert.equal(rightRes.dockedOk, true, "right pass-by must dock cleanly after pivoting");
+
+  // (c) Pre-dock off-center alignment: enters dock_at_door directly via close_vehicle_contact at emaCx=0.26 (qteCls=0)
+  {
+    const hD = createHost();
+    hD.start("lock_and_approach_target", { timeoutSec: 12.0, enableDepthDipLock: false, dockConfirmSec: 0.04, brakeSettleSec: 0.05 });
+    let preDockPivotTicks = 0;
+    let sawDockBrake = false;
+    let dockScreenCx = 0.26;
+    for (let i = 0; i < 30; i++) {
+      const normCx = (dockScreenCx - 0.50) * 2.0;
+      const r = hD.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5,
+        vehFrac: 0.28, lowerCenterVehFrac: 0.38, roadFrac: 0.50,
+        upperHoodLCR: [0.35, 0.20, 0.70],
+        corridorDepth9: [0.6, 0.5, 0.4, 0.3, 0.20, 0.7, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.6, 0.6, 0.7, 0.7, 0.7, 0.7, 0.7, 0.6, 0.6],
+        qteCls: 0,
+        traffic: {
+          parkedCarTarget: { present: true, cx: normCx, dist: 0.02, area: 0.14, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+          cars: [{ cx: normCx, dist: 0.02, area: 0.14, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }],
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:lock_turn_face_door") {
+        preDockPivotTicks++;
+        assert.equal(Number(r.action.ly), 0, "pre-dock pivot must hold ly=0");
+        dockScreenCx -= Number(r.action.rx || 0) * 0.20;
+      } else if (r.action.tag === "pos:lock_dock_at_door") {
+        sawDockBrake = true;
+      }
+    }
+    assert.ok(preDockPivotTicks >= 2, `pre-dock off-center arrival must pivot before settling, got ${preDockPivotTicks}`);
+    assert.equal(sawDockBrake, true, "must cleanly settle into pos:lock_dock_at_door after pre-dock alignment");
+  }
+
+  // (d) Negative controls: own Red SUV, personalCar minimap, commercial truck, water cliff, & glass alcove MUST NEVER pivot!
+  const negScenarios = [
+    {
+      name: "own_red_suv_flag",
+      obs: {
+        vehFrac: 0.16, roadFrac: 0.55,
+        corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+        traffic: { parkedCarTarget: { present: true, cx: -0.50, dist: 0.04, area: 0.10, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: true, isOversizedCommercial: false }, cars: [] },
+      },
+    },
+    {
+      name: "own_personal_car_minimap",
+      obs: {
+        vehFrac: 0.16, roadFrac: 0.55,
+        corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+        route: { active: false, personalCarVisible: true, personalCarDistNorm: 0.22, personalCarBearing: -0.50 },
+        traffic: { parkedCarTarget: { present: true, cx: -0.50, dist: 0.04, area: 0.10, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }, cars: [] },
+      },
+    },
+    {
+      name: "water_cliff",
+      obs: {
+        vehFrac: 0.16, roadFrac: 0.10,
+        minimapGeo: { landConf: 0.85, waterAhead: 0.48, waterLeft: 0.40, waterRight: 0.0, roadAhead: 0.05 },
+        corridorRoad9: [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+        traffic: { parkedCarTarget: { present: true, cx: -0.56, dist: 0.04, area: 0.09, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }, cars: [] },
+      },
+    },
+    {
+      name: "glass_alcove_zero_road",
+      obs: {
+        vehFrac: 0.08, roadFrac: 0.02,
+        corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        traffic: { parkedCarTarget: { present: true, cx: 0.56, dist: 0.05, area: 0.07, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }, cars: [] },
+      },
+    },
+  ];
+  for (const ns of negScenarios) {
+    const hN = createHost();
+    hN.start("lock_and_approach_target", { timeoutSec: 8.0, enableDepthDipLock: false });
+    for (let i = 0; i < 15; i++) {
+      const r = hN.tick(makeObs(Object.assign({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.0,
+        upperHoodLCR: [0.80, 0.80, 0.80],
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+      }, ns.obs)));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.notEqual(r.action.tag, "pos:lock_turn_face_door", `negative control ${ns.name} MUST NOT pivot to face door`);
+    }
+  }
+
+  // (e) Vic #2604 #1: Zero blind post-boarding `(R)` camera spin (allowBlindIgnitionSweep defaults false!) + <=0.25s chase-cam spin abort
+  {
+    const hNoSpin = createHost({ matcher: () => 0.10 });
+    hNoSpin.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.4, timeoutSec: 8.0 });
+    let blindSweepTicks = 0, resNoSpin = null;
+    for (let i = 0; i < 60; i++) {
+      const r = hNoSpin.tick(makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: false, motion: 1.0, qteCls: 0 }));
+      if (r.done) { resNoSpin = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "lockpick_sweep" || r.action.tag === "lockpick_hold_peak") blindSweepTicks++;
+    }
+    assert.equal(blindSweepTicks, 0, `seated qte_lockpick with NO visible ring MUST emit 0 blind R-sweep ticks, got ${blindSweepTicks}`);
+    assert.equal(resNoSpin && resNoSpin.reason, "timeout_no_ring");
+
+    // False-ring chase-cam spin in ignition context aborts within <=0.30s (0.25s threshold)!
+    const hSpinIgn = createHost({ matcher: (_roi, sig) => (String(sig.id || "").indexOf("red") >= 0 ? 0.10 : 0.72) });
+    hSpinIgn.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, falseRingMotionThresh: 15.0, timeoutSec: 8.0 });
+    let ignSpinSec = 0, resSpinIgn = null;
+    for (let i = 0; i < 40; i++) {
+      const r = hSpinIgn.tick(makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: false, motion: 22.0, qteCls: 0 }));
+      if (r.done) { resSpinIgn = r.result; break; }
+      if (r.action.tag === "lockpick_sweep") ignSpinSec += 0.05;
+    }
+    assert.equal(resSpinIgn && resSpinIgn.reason, "false_ring_camera_spun");
+    assert.ok(ignSpinSec <= 0.35, `in-vehicle chase-cam spin MUST abort <=0.35s, got ${ignSpinSec.toFixed(2)}s`);
+  }
+
+  // (f) Vic #2604 #2: Prioritize △ 勾車鎖 — ZERO premature □ window smash on 1st timeout_no_ring (explicit 破窗-only OCR still allowed)
+  {
+    const hTri = createHost({ matcher: () => 0.15 });
+    hTri.start("steal_car", {
+      skipWake: true, prioritizeTriangleLockpick: true, triNoRingAttempts: 0,
+      holdTriSec: 0.25, holdSettleSec: 0.10, lockpickWaitSec: 0.30,
+    });
+    let triTicks1 = 0, sqBreakTicks1 = 0, resTri1 = null;
+    for (let i = 0; i < 120; i++) {
+      const r = hTri.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 2.0, vehFrac: 0.22, qteCls: 1,
+        corridorDepth9: [0.7, 0.7, 0.6, 0.5, 0.35, 0.5, 0.6, 0.7, 0.7],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+        v3LiveOCRSample: ["△ 勾門鎖", "□ 破窗"],
+      }));
+      if (r.done) { resTri1 = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "steal_hold_tri" || r.action.tag === "steal_hold_tri_retry") triTicks1++;
+      if (r.action.tag === "steal_break_window") sqBreakTicks1++;
+    }
+    assert.ok(triTicks1 >= 4, `must hold triangle to lockpick, got ${triTicks1}`);
+    assert.equal(sqBreakTicks1, 0, `1st timeout_no_ring MUST NOT prematurely smash window with □, got ${sqBreakTicks1}`);
+    assert.equal(resTri1 && resTri1.reason, "triangle_lockpick_retry_needed");
+
+    // Explicit `破窗`-only OCR (no `勾門鎖`/`複製鑰匙`) IS allowed to break window as last resort!
+    const hBwOnly = createHost({ matcher: () => 0.15 });
+    hBwOnly.start("steal_car", {
+      skipWake: true, prioritizeTriangleLockpick: true, triNoRingAttempts: 0,
+      holdTriSec: 0.20, holdSettleSec: 0.10, lockpickWaitSec: 0.25,
+      breakWindowHoldSec: 0.25, breakWindowSettleSec: 0.20, breakWindowIgnitionRingSec: 0,
+    });
+    let sawBwOnly = false;
+    for (let i = 0; i < 120; i++) {
+      const r = hBwOnly.tick(makeObs({
+        dt: 0.05, s1: sawBwOnly ? "in_vehicle" : "on_foot", engineRunning: sawBwOnly, motion: 2.0, vehFrac: 0.22,
+        v3LiveOCRSample: ["□ 破窗"],
+      }));
+      if (r.done) break;
+      if (r.action.tag === "steal_break_window") sawBwOnly = true;
+    }
+    assert.equal(sawBwOnly, true, "explicit 破窗-only OCR without 勾門鎖/複製鑰匙 must still allow break window");
+
+    // Red-Team #2613 P1 #1: Late `△ 複製鑰匙` OCR arriving during qte_lockpick + `prioritizeTriangleLockpick: true`
+    // MUST still run `pos:steal_key_clone_tri` (NEVER early-return `triangle_lockpick_retry_needed` or smash window!)
+    const hKcLate = createHost({ matcher: () => 0.10 });
+    hKcLate.start("steal_car", {
+      skipWake: true, prioritizeTriangleLockpick: true, triNoRingAttempts: 0,
+      holdTriSec: 0.25, holdSettleSec: 0.10, lockpickWaitSec: 0.40,
+    });
+    let kcTriLateTicks = 0, kcBwLateTicks = 0, kcLateRes = null;
+    for (let i = 0; i < 160; i++) {
+      const r = hKcLate.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5, vehFrac: 0.22,
+        v3LiveOCRSample: i >= 10 ? ["△ 複製鑰匙"] : [],
+      }));
+      if (r.done) { kcLateRes = r.result; break; }
+      if (r.action.tag === "pos:steal_key_clone_tri") kcTriLateTicks++;
+      if (r.action.tag === "steal_break_window") kcBwLateTicks++;
+    }
+    assert.ok(kcTriLateTicks >= 5, `late 複製鑰匙 OCR + prioritizeTriangleLockpick MUST run pos:steal_key_clone_tri, got ${kcTriLateTicks}`);
+    assert.equal(kcBwLateTicks, 0, `late 複製鑰匙 OCR MUST NEVER smash window, got ${kcBwLateTicks}`);
+    assert.equal(kcLateRes && kcLateRes.reason, "key_clone_triangle_only_no_smash", `expected key_clone_triangle_only_no_smash, got ${JSON.stringify(kcLateRes)}`);
+
+    // Red-Team #2613 P1 #2: `triRetryNeeded` MUST stay at door (0 `pos:relevel_horizon_jog`, 0 premature walkaway)
+    // AND walking away from Car A MUST reset `triNoRingAttempts === 0` for Car B!
+    const hCarReset = createHost({ matcher: () => 0.10 });
+    const seenTriAttempts = [];
+    let callIdxCar = 0;
+    hCarReset.sandbox.registerSkill("steal_car", function* (_ctx, scfg) {
+      seenTriAttempts.push(Number(scfg && scfg.triNoRingAttempts));
+      callIdxCar++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
+      if (callIdxCar <= 2) {
+        return { ok: false, reason: "triangle_lockpick_retry_needed", triRetryNeeded: true, brokeWindow: false, elapsed: 0.2 };
+      }
+      if (callIdxCar === 3) {
+        return { ok: false, reason: "own_red_suv_veto", ownRedSuvVetoed: true, brokeWindow: false, elapsed: 0.2 };
+      }
+      return { ok: true, reason: "car_stolen", brokeWindow: false, elapsed: 0.2 };
+    });
+    hCarReset.start("steal_and_sell_car", {
+      continuous: false, assumeAtDoor: true, useLockAndApproachSkill: false,
+      maxSearchAttempts: 5, autoMarkPayNSpray: false,
+    });
+    let relevelJogOnTriRetry = 0, walkawayTicksOnTriRetry = 0;
+    for (let i = 0; i < 320; i++) {
+      const r = hCarReset.tick(makeObs({
+        dt: 0.05, s1: callIdxCar >= 4 ? "in_vehicle" : "on_foot", engineRunning: callIdxCar >= 4,
+        motion: 2.0, vehFrac: 0.20, roadFrac: 0.55,
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+        v3LiveOCRSample: ["△ 勾門鎖", "□ 破窗"],
+      }));
+      if (r.done) break;
+      if (callIdxCar <= 2 && r.action.tag === "pos:relevel_horizon_jog") relevelJogOnTriRetry++;
+      if (callIdxCar <= 2 && r.action.tag === "pos:steal_fail_walkaway") walkawayTicksOnTriRetry++;
+      if (callIdxCar >= 4) break;
+    }
+    assert.equal(relevelJogOnTriRetry, 0, `triRetryNeeded MUST NOT jog past door with pos:relevel_horizon_jog, got ${relevelJogOnTriRetry}`);
+    assert.equal(walkawayTicksOnTriRetry, 0, `triRetryNeeded MUST NOT prematurely walk away from Car A, got ${walkawayTicksOnTriRetry}`);
+    assert.deepEqual(seenTriAttempts.slice(0, 4), [0, 1, 2, 0], `Car A attempts [0,1,2] -> veto walkaway MUST reset Car B triNoRingAttempts to 0, got ${JSON.stringify(seenTriAttempts)}`);
+  }
+
+  // (g) Vic #2605 #1: Frontier waypoint stays locked >= 4.0s (no 2.8s target jumping!)
+  {
+    const hFr = createHost();
+    const gFr = new Uint8Array(112 * 64);
+    for (let r = 10; r < 96; r++) for (let c = 10; c < 54; c++) gFr[r * 64 + c] = 20;
+    hFr.start("lock_and_approach_target", { timeoutSec: 12.0, enableDepthDipLock: false });
+    let prevFwd = null, bigJumpsBefore4s = 0;
+    for (let i = 0; i < 55; i++) {
+      const tSec = i * 0.08; // 0..4.32s (> old 2.8s replan!)
+      const r = hFr.tick(makeObs({
+        dt: 0.08, s1: "on_foot", engineRunning: false, motion: 1.0, vehFrac: 0.0, roadFrac: 0.55,
+        corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+        upperHoodLCR: [0.88, 0.88, 0.88],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8g", grid: gFr, gridH: 112, gridW: 64, bestFwdClearM: 18.0, frontStaticMax: 0.0 },
+        traffic: { parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) break;
+      const bt = r.action.bevTarget;
+      if (tSec <= 4.0 && bt && bt.active && bt.kind === "waypoint") {
+        if (prevFwd !== null && (bt.fwdM - prevFwd) > 3.0) bigJumpsBefore4s++;
+        prevFwd = bt.fwdM;
+      }
+    }
+    assert.equal(bigJumpsBefore4s, 0, `frontier waypoint MUST stay committed past 4.0s (no 2.8s target jumping!), got ${bigJumpsBefore4s} jumps`);
+  }
+
+  // (h) Vic #2605 #2: Steer around before stopping when center closes (`3.2m`) while curved right arc is wide open (`9.5m`)!
+  {
+    const hSa = createHost();
+    const MPC = hSa.sandbox.__FSM_LATTICE_MPC__;
+    // Urban maneuvering speed (`egoSpeed: 0.15` = `4.2 m/s` <= `vSafeCurve 5.57 m/s`): steers onto open curve with gentle throttle!
+    const stSa = MPC.createMpcState();
+    const aSa = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", targetSteer: 0.0, egoSpeed: 0.15, flowMagMean: 0.03, minimapDiff: 5.0, roadFrac: 0.55,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8g", cmdArcBlocked: true, cmdArcClearM: 3.2, bestFwdClearM: 9.5,
+        frontStaticMax: 0.40, staticCells: 80,
+        fwdArcClearM: [2.0, 2.2, 2.5, 3.2, 7.5, 9.5, 8.5],
+        leftClearM: 2.0, rightClearM: 4.5, bestRevClearM: 5.0,
+      },
+    }, stSa, {});
+    assert.equal(aSa.tag, "pos:mpc_steer_around_curve", `closing center with open curved arc at 4.2m/s MUST steer around instead of stopping, got ${aSa.tag}`);
+    assert.ok(aSa.lx >= 0.30, `steer-around MUST turn right onto open arc, got lx=${aSa.lx}`);
+    assert.ok(aSa.r2 >= 0.20 && aSa.r2 <= 0.38, `steer-around MUST maintain safe gentle throttle r2 in [0.20, 0.38], got r2=${aSa.r2}`);
+    assert.equal(aSa.l2, 0, `steer-around MUST keep l2=0 (0% r2+l2), got l2=${aSa.l2}`);
+
+    // Overspeed (`egoSpeed: 0.35` = `9.8 m/s` >> `vSafeCurve 5.57 m/s`): MUST steer right onto open curve WHILE trail-braking!
+    const stOver = MPC.createMpcState();
+    const aOver = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", targetSteer: 0.0, egoSpeed: 0.35, flowMagMean: 0.05, minimapDiff: 9.0, roadFrac: 0.55,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8g", cmdArcBlocked: true, cmdArcClearM: 3.2, bestFwdClearM: 9.5,
+        frontStaticMax: 0.40, staticCells: 80,
+        fwdArcClearM: [2.0, 2.2, 2.5, 3.2, 7.5, 9.5, 8.5],
+        leftClearM: 2.0, rightClearM: 4.5, bestRevClearM: 5.0,
+      },
+    }, stOver, {});
+    assert.equal(aOver.tag, "pos:mpc_speed_brake", `overspeed (9.8m/s) into 32deg curve MUST trail-brake first, got ${aOver.tag}`);
+    assert.ok(aOver.lx >= 0.30, `overspeed trail-brake MUST still steer onto open right arc, got lx=${aOver.lx}`);
+    assert.equal(aOver.r2, 0, `overspeed trail-brake MUST keep r2=0, got r2=${aOver.r2}`);
+    assert.ok(aOver.l2 > 0, `overspeed trail-brake MUST apply l2>0, got l2=${aOver.l2}`);
+
+    // True boxed trap (all arcs < 2.2m) MUST still stop safely!
+    const stBox = MPC.createMpcState();
+    const aBox = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", targetSteer: 0.0, egoSpeed: 0.30, flowMagMean: 0.03, minimapDiff: 5.0, roadFrac: 0.55,
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8g", cmdArcBlocked: true, cmdArcClearM: 1.4, bestFwdClearM: 1.6,
+        frontStaticMax: 0.90, staticCells: 180,
+        fwdArcClearM: [1.4, 1.5, 1.5, 1.4, 1.5, 1.6, 1.4],
+        leftClearM: 1.2, rightClearM: 1.2, bestRevClearM: 1.0,
+      },
+    }, stBox, {});
+    assert.equal(aBox.r2, 0, `true boxed trap (<2.2m all arcs) MUST keep r2=0, got ${aBox.r2}`);
+
+    // Red-Team #2613 P1 #3: `dynLeadCautionCap` (`clearR2Cap = 0.18`) MUST NEVER be overridden upward to 0.20!
+    const stLeadCap = MPC.createMpcState();
+    const aLeadCap = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", targetSteer: 0.0, egoSpeed: 0.15, flowMagMean: 0.03, minimapDiff: 9.5, roadFrac: 0.55,
+      traffic: { leadCar: { present: true, cx: 0.10, dist: 0.68, width: 0.20, closingRate: 0.06 } },
+      bev: {
+        bev3dVoxelActive: true, bevSubVersion: "3.8g", cmdArcBlocked: true, cmdArcClearM: 3.2, bestFwdClearM: 9.5,
+        frontStaticMax: 0.40, staticCells: 80, dynCells: 150,
+        fwdArcClearM: [2.0, 2.2, 2.5, 3.2, 7.5, 9.5, 8.5],
+        leftClearM: 2.0, rightClearM: 4.5, bestRevClearM: 5.0,
+      },
+    }, stLeadCap, {});
+    assert.equal(aLeadCap.tag, "pos:mpc_steer_around_curve", `lead caution steer-around expected pos:mpc_steer_around_curve, got ${aLeadCap.tag}`);
+    assert.ok(aLeadCap.r2 <= 0.18 + 1e-6, `dynLeadCautionCap MUST strictly cap steer-around r2 <= 0.18, got r2=${aLeadCap.r2}`);
+    assert.equal(aLeadCap.l2, 0, `dynLeadCautionCap steer-around MUST keep l2=0, got l2=${aLeadCap.l2}`);
+  }
+
+  // (i) Vic #2605 #3: Never fight — brief 1.2s punch stagger (`flow=0.012`) keeps fleeing (`pos:combat_escape_sprint`, `0` melee, `0` false `□` mash!)
+  {
+    const hFl = createHost();
+    hFl.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
+    let fleeTicks = 0, falseSqTicks = 0, meleeTicks = 0;
+    for (let i = 0; i < 30; i++) {
+      const r = hFl.tick(makeObs({
+        dt: 0.05, s1: "in_combat", engineRunning: false, motion: 2.5,
+        minimapDiff: 0.15, flowMagMean: 0.012, egoSpeed: 0.02,
+        bev: { bev3dVoxelActive: true, fwdArcClearM: [3, 4, 5, 6, 9, 12, 10] },
+        v3LiveOCRSample: [],
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const btns = Array.from(r.action.buttons || []);
+      if (r.action.tag === "pos:combat_escape_sprint" && r.action.ly === -1.0 && btns.includes("cross")) fleeTicks++;
+      if (btns.includes("square")) falseSqTicks++;
+      if (btns.includes("circle") || btns.includes("triangle") || Number(r.action.r2 || 0) > 0 || Number(r.action.l2 || 0) > 0) meleeTicks++;
+    }
+    assert.ok(fleeTicks >= 25, `in_combat punch stagger MUST keep fleeing continuously, got ${fleeTicks}`);
+    assert.equal(falseSqTicks, 0, `brief 1.5s punch stagger (flow=0.012) MUST NOT interrupt fleeing with blind □ mash, got ${falseSqTicks}`);
+    assert.equal(meleeTicks, 0, `fleeing MUST emit 0 melee inputs (circle/triangle/r2/l2), got ${meleeTicks}`);
+  }
+
+  // (j) E314 K7 4x speedup (#2609/#2610): `identifyVisibleMenuState(ctx)` caches per tick (`944 -> <=250` cv.match calls/tick!)
+  {
+    const hCache = createHost({ extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+    let cvCalls = 0;
+    const mockCv = {
+      match: (_roi, sig) => {
+        cvCalls++;
+        return (sig && sig.id === "prompt_pause_vi_logo") ? 0.88 : 0.10;
+      },
+    };
+    const obsPause = makeObs({ dt: 0.05, tSec: 96.0, s1: "menu", motion: 0.0, minimapDiff: 0.0 });
+    const ctxPause = { obs: obsPause, cv: mockCv, stepCount: 115 };
+    const v1 = hCache.sandbox.identifyVisibleMenuState(ctxPause);
+    const callsAfter1 = cvCalls;
+    const v2 = hCache.sandbox.identifyVisibleMenuState(ctxPause);
+    const v3 = hCache.sandbox.identifyVisibleMenuState(ctxPause);
+    const v4 = hCache.sandbox.identifyVisibleMenuState(ctxPause);
+    const v5Scr = hCache.sandbox.identifyVisibleMenuState(ctxPause, { screenOnly: true });
+    const callsAfter5 = cvCalls;
+    assert.equal(v1.screen, "pause_menu");
+    assert.equal(v2.screen, "pause_menu");
+    assert.equal(v4.screen, "pause_menu");
+    assert.equal(v5Scr.screen, "pause_menu");
+    assert.equal(v5Scr.activeItem, null, "screenOnly projection must preserve exact screenOnly shape");
+    assert.ok(callsAfter1 > 0 && callsAfter1 <= 260, `single Pause Menu scan should stay <=260 cv.match calls, got ${callsAfter1}`);
+    assert.equal(callsAfter5, callsAfter1, `4x full + 1x screenOnly calls on same tick MUST execute 0 extra cv.match calls (got ${callsAfter5} vs ${callsAfter1})`);
+
+    // Advancing to next tick (new obs & stepCount++) MUST cleanly invalidate cache!
+    const obsGame = makeObs({ dt: 0.05, tSec: 96.05, s1: "in_vehicle", motion: 5.0, minimapDiff: 4.0 });
+    const ctxNext = {
+      obs: obsGame,
+      cv: { match: () => { cvCalls++; return 0.05; } },
+      stepCount: 116,
+    };
+    const vNext = hCache.sandbox.identifyVisibleMenuState(ctxNext);
+    assert.equal(vNext.screen, "gameplay", "advancing to next tick MUST invalidate per-tick menu cache");
+    assert.ok(cvCalls > callsAfter5, "next tick MUST re-query cv.match");
   }
 });
 

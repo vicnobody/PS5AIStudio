@@ -3166,6 +3166,7 @@
     // - `postStealWindowLeftSec`: 35s anti-carjack getaway boost window carried into `opt_a_toggle_shield` after stealing a car!
     let combatVetoLeftSec = 0;
     let ocrGrappleCdSec = 0.0;
+    let consecutiveTriNoRingFails = 0;
     let postStealWindowLeftSec = 0;
     // FSM v225h (#2325 P0 #2 — E292 c01 1-frame `s1=in_vehicle` flicker after `own_car_or_nonsedan_walkaway` cure):
     // Require `>= 0.35s` continuous `s1 === "in_vehicle"` (and reject red-SUV flickers during walkaway cooldown)
@@ -3307,24 +3308,41 @@
         const isKnockedDownSpr = Boolean(
           C_kdRun && typeof C_kdRun.detectKnockdownStandUpOcr === "function" && C_kdRun.detectKnockdownStandUpOcr(obsSpr)
         );
-        // Slight steer away from blocked side using upperHoodLCR / corridorDepth9 (K6 on_foot clean!)
-        let leftD = 0.60;
-        let rightD = 0.60;
-        if (Array.isArray(obsSpr.corridorDepth9) && obsSpr.corridorDepth9.length === 9) {
-          leftD = ((Number(obsSpr.corridorDepth9[0]) || 0) + (Number(obsSpr.corridorDepth9[1]) || 0) + (Number(obsSpr.corridorDepth9[2]) || 0)) / 3.0;
-          rightD = ((Number(obsSpr.corridorDepth9[6]) || 0) + (Number(obsSpr.corridorDepth9[7]) || 0) + (Number(obsSpr.corridorDepth9[8]) || 0)) / 3.0;
-        } else if (Array.isArray(obsSpr.upperHoodLCR) && obsSpr.upperHoodLCR.length >= 3) {
-          leftD = Number(obsSpr.upperHoodLCR[0]) || 0.60;
-          rightD = Number(obsSpr.upperHoodLCR[2]) || 0.60;
-        }
+        // FSM v230n (#2605 #3 — Vic: "不要打架，儘量逃跑"):
+        // Pick the widest open escape corridor from live BEV `fwdArcClearM` (preferred) or `corridorDepth9`/`upperHoodLCR`
+        // and flee immediately (`ly = -1.0, buttons: ["cross"]`, ZERO melee inputs!).
         let escLx = 0.25;
         let escRx = 0.14;
-        if (leftD < rightD - 0.05) {
-          escLx = 0.35;
-          escRx = 0.20;
-        } else if (rightD < leftD - 0.05) {
-          escLx = -0.35;
-          escRx = -0.20;
+        const bevSpr = obsSpr && ((obsSpr.bev && typeof obsSpr.bev === "object") ? obsSpr.bev : ((obsSpr.bev25cm && typeof obsSpr.bev25cm === "object") ? obsSpr.bev25cm : null));
+        const arcsSpr = bevSpr && Array.isArray(bevSpr.fwdArcClearM) && bevSpr.fwdArcClearM.length >= 7 ? bevSpr.fwdArcClearM : null;
+        if (arcsSpr) {
+          const arcSteer7Spr = [-0.75, -0.52, -0.26, 0.0, 0.26, 0.52, 0.75];
+          let bestASpr = 3, bestClrSpr = -1.0;
+          for (let ai = 0; ai < 7; ai++) {
+            const cV = Number(arcsSpr[ai]);
+            if (Number.isFinite(cV) && cV > bestClrSpr) { bestClrSpr = cV; bestASpr = ai; }
+          }
+          if (bestClrSpr >= 2.0) {
+            escLx = arcSteer7Spr[bestASpr];
+            escRx = Math.max(-0.42, Math.min(0.42, escLx * 0.45));
+          }
+        } else {
+          let leftD = 0.60;
+          let rightD = 0.60;
+          if (Array.isArray(obsSpr.corridorDepth9) && obsSpr.corridorDepth9.length === 9) {
+            leftD = ((Number(obsSpr.corridorDepth9[0]) || 0) + (Number(obsSpr.corridorDepth9[1]) || 0) + (Number(obsSpr.corridorDepth9[2]) || 0)) / 3.0;
+            rightD = ((Number(obsSpr.corridorDepth9[6]) || 0) + (Number(obsSpr.corridorDepth9[7]) || 0) + (Number(obsSpr.corridorDepth9[8]) || 0)) / 3.0;
+          } else if (Array.isArray(obsSpr.upperHoodLCR) && obsSpr.upperHoodLCR.length >= 3) {
+            leftD = Number(obsSpr.upperHoodLCR[0]) || 0.60;
+            rightD = Number(obsSpr.upperHoodLCR[2]) || 0.60;
+          }
+          if (leftD < rightD - 0.05) {
+            escLx = 0.35;
+            escRx = 0.20;
+          } else if (rightD < leftD - 0.05) {
+            escLx = -0.35;
+            escRx = -0.20;
+          }
         }
         cycleYielded = true;
         // v190 (#1620/#1621 E221 c12@799..921 -> c13 BUSTED fix):
@@ -3350,6 +3368,8 @@
         if (ocrGrappleCdSec > 0) ocrGrappleCdSec = Math.max(0.0, ocrGrappleCdSec - dtC);
         if (blindGrappleCdSec > 0) blindGrappleCdSec = Math.max(0.0, blindGrappleCdSec - dtC);
 
+        // FSM v230n (#2605 #3): Keep `qte_mash_square` strictly instant for explicit `"掙脫"` / `activeQTEType === "mash_square"`,
+        // and raise blind zero-motion fallback to `1.80s` (`mmG < 0.25 && flowG < 0.004`) so brief punch staggers NEVER interrupt fleeing!
         const curObsG = ctx.obs || obsSpr;
         const postYieldSafeFootG = Boolean(curObsG && (curObsG.s1 === "in_combat" || curObsG.s1 === "on_foot"));
         const postYieldKnockedDownG = Boolean(
@@ -3357,14 +3377,16 @@
         );
         const hasMmG = curObsG.minimapDiff !== undefined && curObsG.minimapDiff !== null && Number.isFinite(Number(curObsG.minimapDiff));
         const mmG = hasMmG ? Number(curObsG.minimapDiff) : 99.0;
+        const hasFlowG = curObsG.flowMagMean !== undefined && curObsG.flowMagMean !== null && Number.isFinite(Number(curObsG.flowMagMean));
+        const flowG = hasFlowG ? Math.max(0.0, Number(curObsG.flowMagMean)) : 0.0;
         const hasEgoG = curObsG.egoSpeed !== undefined && curObsG.egoSpeed !== null && Number.isFinite(Number(curObsG.egoSpeed));
         const egoG = hasEgoG ? Math.max(0.0, Number(curObsG.egoSpeed)) : 0.0;
         const inCombatContextG = Boolean(postYieldSafeFootG && (curObsG.s1 === "in_combat" || (sawInCombatBurst && burstSec <= 5.0)));
-        if (!postYieldKnockedDownG && blindGrappleCdSec <= 0 && ocrGrappleCdSec <= 0 && inCombatContextG && hasMmG && mmG < 0.80 && (!hasEgoG || egoG < 0.05)) {
+        if (!postYieldKnockedDownG && blindGrappleCdSec <= 0 && ocrGrappleCdSec <= 0 && inCombatContextG && hasMmG && mmG < 0.25 && (!hasFlowG || flowG < 0.004) && (!hasEgoG || egoG < 0.03)) {
           grapplePinSec += dtC;
-          if ((grapplePinSec + 1e-6) >= 0.80) {
+          if ((grapplePinSec + 1e-6) >= 1.80) {
             grapplePinSec = 0.0;
-            blindGrappleCdSec = 2.2;
+            blindGrappleCdSec = 2.4;
             const gBlindRes = yield* safeCall(ctx, "qte_mash_square", {
               grappleMode: true,
               blindMode: true,
@@ -3376,7 +3398,7 @@
             burstSec += gbEl;
             combatVetoLeftSec = Math.max(combatVetoLeftSec, 3.0);
           }
-        } else if (hasMmG && mmG >= 1.5) {
+        } else if (hasMmG && mmG >= 0.80) {
           grapplePinSec = 0.0;
         } else {
           grapplePinSec = Math.max(0.0, grapplePinSec - dtC * 1.5);
@@ -3389,6 +3411,7 @@
       updatePostLoadingGrace(ctx.obs, 0);
       if (ctx.obs && ctx.obs.s1 === "in_vehicle" && !isPostLoadingRespawnInVehFlicker(ctx.obs)) {
         ocrGrappleCdSec = 0.0;
+        consecutiveTriNoRingFails = 0;
       }
       let cycleYielded = false;
       let cycleMissedSteal = false;
@@ -5832,8 +5855,8 @@
                 summary.lastCarSpotReason === "door_prompt";
               const stealCallCfg = Object.assign(
                 vehicleConfirmed
-                  ? { breakWindowOnlyOnRing: false }
-                  : { breakWindowOnlyOnRing: true, lockpickWaitSec: 1.8, emptyAirWaitSeatedSec: 1.0 },
+                  ? { breakWindowOnlyOnRing: false, prioritizeTriangleLockpick: true, triNoRingAttempts: consecutiveTriNoRingFails }
+                  : { breakWindowOnlyOnRing: true, prioritizeTriangleLockpick: true, triNoRingAttempts: consecutiveTriNoRingFails, lockpickWaitSec: 1.8, emptyAirWaitSeatedSec: 1.0 },
                 passToggleCfg,
                 c.steal || {},
                 { skipWake: Boolean(o.skipWake || doorPromptAwake) }
@@ -5841,8 +5864,11 @@
               cycleYielded = true;
               const stealRes = yield* safeCall(ctx, "steal_car", stealCallCfg);
               summary.steal = stealRes;
+              if (stealRes && stealRes.ok) consecutiveTriNoRingFails = 0;
+              else if (stealRes && stealRes.triRetryNeeded) consecutiveTriNoRingFails++;
               if (stealRes && stealRes.hotwired) summary.hotwireCount++;
               if (stealRes && (stealRes.inCombat || stealRes.knockdownDetected || stealRes.reason === "aborted_in_combat" || stealRes.reason === "aborted_knockdown_standup")) {
+                consecutiveTriNoRingFails = 0;
                 combatVetoLeftSec = 8.0;
                 causalVehicleLatched = false;
                 clearDeadEngineAndEverMovedMissionGlobals();
@@ -5850,6 +5876,7 @@
                 break;
               }
               if (stealRes && (stealRes.rcDroneVan || stealRes.reason === "aborted_rc_drone_van")) {
+                consecutiveTriNoRingFails = 0;
                 // v201 P2b (E236 c16/c17 TOPFUN RC Drone Van `支付入場費 -$250` blacklist): walk cleanly away!
                 let rcWalk = 0;
                 while (rcWalk < 3.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
@@ -5860,6 +5887,7 @@
                 continue;
               }
               if (stealRes && (stealRes.wantedOnFoot || stealRes.reason === "aborted_wanted_on_foot")) {
+                consecutiveTriNoRingFails = 0;
                 cycleYielded = true;
                 causalVehicleLatched = false;
                 clearDeadEngineAndEverMovedMissionGlobals();
@@ -5868,6 +5896,7 @@
                 continue;
               }
               if (stealRes && (stealRes.unsellableCommercialVetoed || stealRes.ownRedSuvVetoed)) {
+                consecutiveTriNoRingFails = 0;
                 // v144-pit170 (#1173 E170 c02 Iron Law #1/#2): Immediately reject box truck / forklift / Own Red SUV
                 // and walk briskly away to hunt a real sedan (water-cliff guarded, K6-clean)!
                 if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
@@ -6012,6 +6041,20 @@
                 }
                 continue;
               }
+              // FSM v230n (#2604 #2 + Red-Team #2613 P1 #2):
+              // On `triRetryNeeded`, stay at the door and cleanly retry `△` lockpick instead of incrementing
+              // `consecutiveStealFails++` (which jogs 1.0s past the door on try #1 or abandons the car on try #2)!
+              if (stealRes && stealRes.triRetryNeeded && ctx.obs && ctx.obs.s1 === "on_foot" && !globalShadow) {
+                if (!continuous && attempt >= maxAttempts) {
+                  return {
+                    ok: false,
+                    stage: "steal_car",
+                    reason: stealRes.reason || "triangle_lockpick_retry_needed",
+                    summary: summary,
+                  };
+                }
+                continue;
+              }
               // Pit Stop 7 (#457 Fix 1 + Fix 2) + Epoch 11 Mid-Run Hotfix #1:
               // 1) Re-level camera horizon (`ry: -0.50, rx: 0` for 0.95s inside K6-clean `qte_lockpick`) whenever steal_car fails on foot!
               // 2) After >= 2 consecutive failed steal_car attempts (`steal_not_seated`), first BACK OUT (`ly: +1.0, lx: ±0.65, rx: 0.45` for 1.8s)
@@ -6075,6 +6118,7 @@
                   )
                 );
                 if (consecutiveStealFails >= 2 || zeroVehTileAfterFail) {
+                  consecutiveTriNoRingFails = 0;
                   suppressFlankingNext = true;
                   failedWalkawayCount++;
                   // v211 Fix 2D (#2027/#2028): Arm bounded same-spot steal cooldown so Jason walks away to a NEW car
@@ -7992,7 +8036,7 @@
               // v181-no-false-lockpick-in-running-car (#1532 E211 c15): Enable 20.0 chase-cam spin guard (`0.45s`) so
               // an unexpected `qte_lockpick` inside an already-running car aborts in 0.45s instead of spinning for 12s!
               const lpIgn = yield* safeCall(ctx, "qte_lockpick", Object.assign(
-                { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, falseRingMotionThresh: 20.0, falseRingAbortSec: 0.45, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
+                { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: false, falseRingMotionThresh: 20.0, falseRingAbortSec: 0.25, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
                 (c.steal && c.steal.lockpick) || {}
               ));
               if (lpIgn && lpIgn.ok) {
@@ -8000,7 +8044,7 @@
                 summary.hotwireCount++;
               } else if (
                 lpIgn &&
-                lpIgn.reason === "false_ring_camera_spun" &&
+                (lpIgn.reason === "false_ring_camera_spun" || lpIgn.reason === "timeout_no_ring") &&
                 ctx.obs && (
                   (Number(ctx.obs.minimapDiff) || 0) >= 8.0 ||
                   ((Number(ctx.obs.motion) || 0) >= 15.0 && (vehicleConfirmedDriven || summary.payNSprayMarked || (Number(ctx.obs.minimapGpsConf) || 0) >= 0.35))

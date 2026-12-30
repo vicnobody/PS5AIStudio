@@ -662,10 +662,24 @@
       }
       return false;
     }
+    function hasHookLockPromptOcr(obsH) {
+      if (!obsH || typeof obsH !== "object") return false;
+      if (obsH.s1 === "menu" || obsH.s1 === "map") return false;
+      const fields = [obsH.v3LiveOCRSample, obsH.ocrText, obsH.hudText];
+      for (let i = 0; i < fields.length; i++) {
+        const val = fields[i];
+        if (!val) continue;
+        const txt = Array.isArray(val) ? val.join(" ") : String(val);
+        if (txt.indexOf("勾門鎖") >= 0 || txt.indexOf("勾車鎖") >= 0 || txt.indexOf("撬開") >= 0 || txt.indexOf("撬鎖") >= 0 || txt.indexOf("解鎖車門") >= 0) return true;
+      }
+      return false;
+    }
     let sawBreakWindowPrompt = hasBreakWindowPromptOcr(ctx.obs);
+    let sawHookLockPrompt = hasHookLockPromptOcr(ctx.obs);
     function sampleKeyCloneOcrFlags(obsK) {
       if (isKeyClonePromptNow(obsK)) sawKeyClonePrompt = true;
       if (hasBreakWindowPromptOcr(obsK)) sawBreakWindowPrompt = true;
+      if (hasHookLockPromptOcr(obsK)) sawHookLockPrompt = true;
     }
     function hasKeyCloneRingNow(cObj) {
       const ob = cObj && cObj.obs ? cObj.obs : null;
@@ -859,7 +873,8 @@
                 {
                   isIgnitionAttempt: true,
                   exitOnInVehicle: false,
-                  allowBlindIgnitionSweep: true,
+                  allowBlindIgnitionSweep: false,
+                  falseRingAbortSec: 0.25,
                   waitRingTimeoutSec: o.breakWindowIgnitionRingSec,
                   timeoutSec: o.breakWindowIgnitionTimeoutSec,
                 },
@@ -1588,6 +1603,42 @@
     // Retry `△` (`pos:steal_key_clone_tri`, 2.2s) -> break settle as soon as `(R)` ring opens -> ALWAYS call `qte_lockpick`!
     if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
     if (hasBreakWindowPromptOcr(ctx.obs)) sawBreakWindowPrompt = true;
+    if (hasHookLockPromptOcr(ctx.obs)) sawHookLockPrompt = true;
+    // FSM v230n (#2604 #2 — Vic: "我剛剛看你破車窗，不是三角形勾車鎖"):
+    // When `prioritizeTriangleLockpick === true` (all live `steal_and_sell_car` approaches!), NEVER fall into
+    // `□ steal_break_window` on the 1st/2nd `timeout_no_ring` unless OCR explicitly shows `破窗` WITHOUT
+    // `勾門鎖`/`複製鑰匙`! Keep `△` 勾車鎖 / 複製鑰匙 strictly primary!
+    const prioritizeTriNow = Boolean(o.prioritizeTriangleLockpick === true);
+    const triAttemptsPrior = Number.isFinite(Number(o.triNoRingAttempts)) ? Number(o.triNoRingAttempts) : 0;
+    const explicitBreakOnlyOcr = Boolean(sawBreakWindowPrompt && !sawKeyClonePrompt && !sawHookLockPrompt);
+    const hasLockpickDoorEvidence = Boolean(
+      sawHookLockPrompt ||
+      Number((ctx.obs && ctx.obs.qteCls) || 0) === 1 ||
+      hasParkedPreBreak
+    );
+    if (
+      !checkSeatedNow(ctx.obs) &&
+      !sawKeyClonePrompt &&
+      prioritizeTriNow &&
+      hasLockpickDoorEvidence &&
+      !skipLockpickForBreakWindow &&
+      lockpickRes &&
+      lockpickRes.reason === "timeout_no_ring" &&
+      !explicitBreakOnlyOcr &&
+      triAttemptsPrior < 2
+    ) {
+      return {
+        ok: false,
+        reason: "triangle_lockpick_retry_needed",
+        triRetryNeeded: true,
+        lockpick: lockpickRes,
+        canceledLockpickUI: false,
+        brokeWindow: false,
+        breakWindowBypassed: false,
+        breakWindowHotwireSkippedEmptyAir: true,
+        hotwired: Boolean(postLockpickHotwireRes && postLockpickHotwireRes.hotwired),
+      };
+    }
     if (!checkSeatedNow(ctx.obs) && sawKeyClonePrompt && (skipLockpickForBreakWindow || lockpickTimedOut)) {
       let kcRetryHold = 0;
       const kcRetryHoldCap = 2.2;
@@ -1792,7 +1843,8 @@
             {
               isIgnitionAttempt: true,
               exitOnInVehicle: (alreadySeatedPostBreak || stationaryPostBreak) ? false : undefined,
-              allowBlindIgnitionSweep: !alreadySeatedPostBreak || inCabRingVisibleNow || stationaryPostBreak,
+              allowBlindIgnitionSweep: false,
+              falseRingAbortSec: 0.25,
               waitRingTimeoutSec: o.breakWindowIgnitionRingSec,
               timeoutSec: o.breakWindowIgnitionTimeoutSec,
             },
