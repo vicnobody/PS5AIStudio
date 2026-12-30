@@ -422,6 +422,15 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev38e_onFootKScaleConvergenceAndNearFrontStaticMax() throws {
         try runSkipping { try V3MetalBEVOccupancyTests().testV38eOnFootKScaleConvergenceAndNearFrontStaticMax() }
     }
+    @Test func bev38e_onFootBodyHeadingArrowAndSerialization() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV38eOnFootBodyHeadingArrowAndSerialization() }
+    }
+    @Test func bev38f_frontCarBlocksDwaAndNeverMaskedAsHood() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV38fFrontCarBlocksDwaAndNeverMaskedAsHood() }
+    }
+    @Test func bev38f_autoLearnedLowFlowEgoHoodMaskRemovesHoodWithoutHidingLeadCar() throws {
+        try runSkipping { try V3MetalBEVOccupancyTests().testV38fAutoLearnedLowFlowEgoHoodMaskRemovesHoodWithoutHidingLeadCar() }
+    }
     @Test func bev38a_exact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() throws {
         try runSkipping { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }
     }
@@ -530,6 +539,9 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV38eLockedTargetPropagationFallbackAnd3DVoxelBeaconRender", { try V3MetalBEVOccupancyTests().testV38eLockedTargetPropagationFallbackAnd3DVoxelBeaconRender() }),
         ("V3MetalBEVOccupancyTests.testV38eDepthAgreementCarvingMinimumSizeAndOverhangingBranchRejection", { try V3MetalBEVOccupancyTests().testV38eDepthAgreementCarvingMinimumSizeAndOverhangingBranchRejection() }),
         ("V3MetalBEVOccupancyTests.testV38eOnFootKScaleConvergenceAndNearFrontStaticMax", { try V3MetalBEVOccupancyTests().testV38eOnFootKScaleConvergenceAndNearFrontStaticMax() }),
+        ("V3MetalBEVOccupancyTests.testV38eOnFootBodyHeadingArrowAndSerialization", { try V3MetalBEVOccupancyTests().testV38eOnFootBodyHeadingArrowAndSerialization() }),
+        ("V3MetalBEVOccupancyTests.testV38fFrontCarBlocksDwaAndNeverMaskedAsHood", { try V3MetalBEVOccupancyTests().testV38fFrontCarBlocksDwaAndNeverMaskedAsHood() }),
+        ("V3MetalBEVOccupancyTests.testV38fAutoLearnedLowFlowEgoHoodMaskRemovesHoodWithoutHidingLeadCar", { try V3MetalBEVOccupancyTests().testV38fAutoLearnedLowFlowEgoHoodMaskRemovesHoodWithoutHidingLeadCar() }),
         ("FlashOccM4SidecarTests.testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle", { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }),
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),
@@ -612,6 +624,9 @@ public func ps5_run_offline_lint_tests() -> Int32 {
         ("V3MetalBEVOccupancyTests.testV38eLockedTargetPropagationFallbackAnd3DVoxelBeaconRender", { try V3MetalBEVOccupancyTests().testV38eLockedTargetPropagationFallbackAnd3DVoxelBeaconRender() }),
         ("V3MetalBEVOccupancyTests.testV38eDepthAgreementCarvingMinimumSizeAndOverhangingBranchRejection", { try V3MetalBEVOccupancyTests().testV38eDepthAgreementCarvingMinimumSizeAndOverhangingBranchRejection() }),
         ("V3MetalBEVOccupancyTests.testV38eOnFootKScaleConvergenceAndNearFrontStaticMax", { try V3MetalBEVOccupancyTests().testV38eOnFootKScaleConvergenceAndNearFrontStaticMax() }),
+        ("V3MetalBEVOccupancyTests.testV38eOnFootBodyHeadingArrowAndSerialization", { try V3MetalBEVOccupancyTests().testV38eOnFootBodyHeadingArrowAndSerialization() }),
+        ("V3MetalBEVOccupancyTests.testV38fFrontCarBlocksDwaAndNeverMaskedAsHood", { try V3MetalBEVOccupancyTests().testV38fFrontCarBlocksDwaAndNeverMaskedAsHood() }),
+        ("V3MetalBEVOccupancyTests.testV38fAutoLearnedLowFlowEgoHoodMaskRemovesHoodWithoutHidingLeadCar", { try V3MetalBEVOccupancyTests().testV38fAutoLearnedLowFlowEgoHoodMaskRemovesHoodWithoutHidingLeadCar() }),
         ("FlashOccM4SidecarTests.testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle", { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }),
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),

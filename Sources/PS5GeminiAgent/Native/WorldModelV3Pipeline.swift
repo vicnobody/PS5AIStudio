@@ -11714,8 +11714,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             return
         }
 
-        let pw = Self.semW / 2 // 128
-        let ph = Self.semH / 2 // 72
+        // Full native 256x144 CPU fallback (#2544: matches Metal GPU 4x sharper preview resolution!)
+        let pw = Self.semW // 256
+        let ph = Self.semH // 144
         let count = pw * ph
 
         var depBytes = [UInt8](repeating: 0, count: count)
@@ -11733,9 +11734,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     let clamped = v < 0 ? 0 : (v > 1 ? 1 : v)
                     depBytes[outIdx] = UInt8(clamped * 255.0)
                     outIdx &+= 1
-                    x &+= 2
+                    x &+= 1
                 }
-                y &+= 2
+                y &+= 1
             }
         }
 
@@ -11764,9 +11765,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                     semClasses[outIdx] = UInt8(bestC)
                     outIdx &+= 1
-                    x &+= 2
+                    x &+= 1
                 }
-                y &+= 2
+                y &+= 1
             }
         }
 

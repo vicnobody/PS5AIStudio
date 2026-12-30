@@ -33,6 +33,7 @@ struct V3BEVOccupancyViewportCard: View {
 
     @AppStorage("ps5_studio_bev_view_mode") private var storedViewMode: Int = V3BEVViewMode.voxel3D.rawValue
     @State private var cameraResetToken: Int = 0
+    @State private var isManualOrbit: Bool = false
 
     private var viewModeBinding: Binding<V3BEVViewMode> {
         Binding<V3BEVViewMode>(
@@ -129,15 +130,17 @@ struct V3BEVOccupancyViewportCard: View {
 
                 if activeMode != .radar2D {
                     Button {
+                        isManualOrbit = false
                         cameraResetToken &+= 1
                     } label: {
-                        Text("⟲")
-                            .font(.system(size: 9.5, weight: .bold))
+                        Text(isManualOrbit ? "↺ 重置跟隨" : "↺ 重置視角")
+                            .font(.system(size: 8.6, weight: .bold))
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.cyan)
+                    .buttonStyle(.borderedProminent)
+                    .tint(isManualOrbit ? .orange : .cyan.opacity(0.75))
                     .controlSize(.mini)
-                    .help("重置 3D 攝影機至 35° 追尾等距視角（亦可在畫面中雙擊重置）")
+                    .help("重置 3D 攝影機並恢復即時高低+左右跟隨（亦可在畫面中雙擊重置）")
                 }
 
                 ZeroLeakSegmentedPicker(
@@ -265,7 +268,10 @@ struct V3BEVOccupancyViewportCard: View {
                 V3MetalBEVVoxel3DView(
                     previewRelay: previewRelay,
                     initialFrame: initialGridFrame,
-                    resetToken: cameraResetToken
+                    resetToken: cameraResetToken,
+                    onManualOrbitChanged: { manual in
+                        isManualOrbit = manual
+                    }
                 )
                 VStack {
                     headingUpTopPill
@@ -292,7 +298,10 @@ struct V3BEVOccupancyViewportCard: View {
                         V3MetalBEVVoxel3DView(
                             previewRelay: previewRelay,
                             initialFrame: initialGridFrame,
-                            resetToken: cameraResetToken
+                            resetToken: cameraResetToken,
+                            onManualOrbitChanged: { manual in
+                                isManualOrbit = manual
+                            }
                         )
                         VStack {
                             headingUpTopPill
@@ -329,10 +338,17 @@ struct V3BEVOccupancyViewportCard: View {
     }
 
     private var headingUpTopPill: some View {
-        HStack(spacing: 6) {
-            Text(bev.isOnFootMode ? "▲ 鏡頭前方 · 步行視角朝上" : "▲ 鏡頭前方 · 車頭視角朝上")
+        let bodyDeg = Int((bev.egoBodyYawRelRad * 180.0 / Double.pi).rounded())
+        let faceSuffix = (bev.isOnFootMode && abs(bodyDeg) >= 15)
+            ? " · L臉朝 \(bodyDeg >= 0 ? "+\(bodyDeg)" : "\(bodyDeg)")°"
+            : ""
+        let followTag = isManualOrbit
+            ? " · 手動視角"
+            : String(format: " · 跟隨P%+.0f°", max(-20.0, min(20.0, bev.pitchDeg)))
+        return HStack(spacing: 6) {
+            Text(bev.isOnFootMode ? "▲ 鏡頭前方 · 步行跟隨\(faceSuffix)\(followTag)" : "▲ 鏡頭前方 · 車頭跟隨\(followTag)")
                 .font(.system(size: 8.2, weight: .bold, design: .monospaced))
-                .foregroundColor(Color(red: 0.72, green: 0.98, blue: 1.0))
+                .foregroundColor(isManualOrbit ? Color(red: 1.0, green: 0.84, blue: 0.42) : Color(red: 0.72, green: 0.98, blue: 1.0))
             if bev.lockedTarget.active {
                 let tgt = bev.lockedTarget
                 let dist = hypot(tgt.fwdM, tgt.latM)
@@ -354,16 +370,17 @@ struct V3BEVOccupancyViewportCard: View {
     }
 
     private var voxel3DOverlayLegend: some View {
-        HStack(spacing: 6) {
-            Text("35° 3D-Voxel").foregroundColor(.cyan)
+        HStack(spacing: 5.5) {
+            Text("▲L角色朝向").foregroundColor(Color(red: 1.0, green: 0.86, blue: 0.18))
+            Text("▽R鏡頭視錐").foregroundColor(Color(red: 0.24, green: 0.86, blue: 1.0))
             Text("■牆").foregroundColor(Color(red: 0.96, green: 0.30, blue: 0.34))
             Text("■車").foregroundColor(.orange)
             Text("■走/駛").foregroundColor(Color(red: 0.24, green: 0.86, blue: 0.72))
             Text("■標線").foregroundColor(.white)
             Text("■緣").foregroundColor(Color(red: 0.16, green: 0.90, blue: 0.82))
-            Text("■橋>2.1m").foregroundColor(Color(red: 0.36, green: 0.90, blue: 1.0))
+            Text("■橋").foregroundColor(Color(red: 0.36, green: 0.90, blue: 1.0))
             if style == .heroEqual16x9 {
-                Text("• 拖曳旋轉 / 雙擊重置").foregroundColor(.white.opacity(0.62))
+                Text("• 拖曳旋轉 / 雙擊重置跟隨").foregroundColor(.white.opacity(0.62))
             }
         }
         .font(.system(size: 8.0, weight: .semibold, design: .monospaced))
@@ -1549,14 +1566,16 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
             let equalViewportH = min(maxTopViewportH, exact16x9H)
             let topCardH = equalViewportH + cardChromeH
             let botHalfH = max(320, innerH - topCardH - gap)
-            // Dense 2-row lower grid (ZERO black voids!):
-            //   Row 2 (~47%): Full 16:9 Depth (29%) | Full 16:9 Segmentation (29%) | DualSense Gamepad (42%)
-            //   Row 3 (~53%): Compact AI Intent & Mission (38%) | Full Engineering Mode xPU Monitor (62%)
-            let midRowH = max(152, floor((botHalfH - gap) * 0.47))
-            let botRowH = max(160, botHalfH - midRowH - gap)
-            let depthW = floor((innerW - gap * 2) * 0.29)
+            // Dense 2-row lower grid (ZERO black voids & ZERO 16:9 pillarbox waste on 256x144 Depth/Seg!):
+            //   Row 2 (~50%): Exact-16:9 fit Depth | Exact-16:9 fit Segmentation | DualSense Gamepad
+            //   Row 3 (~50%): Compact AI Intent & Mission (38%) | Full Engineering Mode xPU Monitor (62%)
+            let midRowH = max(164, floor((botHalfH - gap) * 0.50))
+            let botRowH = max(156, botHalfH - midRowH - gap)
+            let midPreviewH = max(92, midRowH - 44)
+            let ideal16x9CardW = floor(midPreviewH * (16.0 / 9.0)) + 14
+            let depthW = min(floor((innerW - gap * 2) * 0.31), max(210, ideal16x9CardW))
             let segW = depthW
-            let padW = max(240, innerW - depthW - segW - gap * 2)
+            let padW = max(260, innerW - depthW - segW - gap * 2)
             let intentW = floor((innerW - gap) * 0.38)
             let xpuW = max(320, innerW - intentW - gap)
 

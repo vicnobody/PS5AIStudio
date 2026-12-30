@@ -11936,7 +11936,7 @@ body.compact .lg-en{display:none;}
   <div class="ctrlbar">
     <button type="button" class="btn on" id="btnMode3d" onclick="setViewMode('3d')">🧊 3D 立體</button>
     <button type="button" class="btn" id="btnMode2d" onclick="setViewMode('2d')">🦅 2D 鳥瞰</button>
-    <button type="button" class="btn" onclick="resetCamera()">🎯 重置視角</button>
+    <button type="button" class="btn on" id="btnResetFollow" onclick="resetCamera()" title="重置手動視角並恢復即時高低+左右跟隨（亦可雙擊畫面重置）">↺ 重置跟隨</button>
     <button type="button" class="btn on" id="btnOverhead" onclick="toggleOverhead()">🏢 高架頂層: ON</button>
     <button type="button" class="btn on" id="btnArcs" onclick="toggleArcs()">↪ DWA 路徑弧: ON</button>
     <button type="button" class="btn" id="btnPause" onclick="togglePause()">⏸ 暫停</button>
@@ -11949,7 +11949,7 @@ body.compact .lg-en{display:none;}
 
   <div class="stage" id="stage">
     <canvas id="bevCanvas"></canvas>
-    <div class="hint-overlay" id="hintBox">左鍵拖曳旋轉 • 滾輪縮放 • 右鍵 / Shift+拖曳平移</div>
+    <div class="hint-overlay" id="hintBox">左鍵拖曳旋轉 • 滾輪縮放 • 右鍵 / Shift+拖曳平移 • 雙擊重置跟隨</div>
     <div class="hud-tc">
       <span class="hud-heading" id="hudHeading">🚗 ▲ 鏡頭前方 · 車頭視角朝上</span>
       <span class="hud-target" id="hudTarget" style="display:none;">🎯 --</span>
@@ -11980,6 +11980,8 @@ body.compact .lg-en{display:none;}
     <span class="lg-item"><span class="lg-sw" style="background:rgba(56,189,248,.65);"></span>高架頂層 <span class="lg-en">Overhead</span></span>
     <span class="lg-item"><span class="lg-sw" style="background:#2563eb;"></span>水域 <span class="lg-en">Water</span></span>
     <span class="lg-item"><span class="lg-sw hollow"></span>自車/步行 <span class="lg-en">Ego</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#facc15;border-color:#fef08a;"></span>▲ L 角色朝向箭頭 <span class="lg-en">L-Stick Face</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:rgba(56,189,248,.52);border-color:#38bdf8;"></span>▽ R 鏡頭視角視錐 <span class="lg-en">R-Cam FOV</span></span>
     <span class="lg-item"><span class="lg-sw" style="background:linear-gradient(135deg,#facc15 0%,#22d3ee 50%,#e879f9 100%);border-color:#fef08a;"></span>鎖定目標 <span class="lg-en">Target Beacon</span></span>
     <span class="lg-item"><span class="lg-sw" style="background:#080e1a;border-color:#64748b;"></span>未觀測 <span class="lg-en">Unseen</span></span>
   </div>
@@ -12018,11 +12020,14 @@ body.compact .lg-en{display:none;}
   const REV_CURVS = [-0.18, 0.0, 0.18];
 
   // Camera state (Z-up right-handed: +X right, +Y forward, +Z up)
-  const DEF_3D = { yaw: -0.40, pitch: 0.70, dist: 23.5, tx: 0.0, ty: 6.5, tz: 0.3 };
+  // BEV V3.8f: Heading-up 34° chase default matching Native Metal + live pitchDeg/yaw follow sync!
+  const DEF_3D = { yaw: 0.0, pitch: 0.5934, dist: 21.5, tx: 0.0, ty: 8.0, tz: 0.55 };
   const DEF_2D = { yaw: 0.0, pitch: 1.568, dist: 37.5, tx: 0.0, ty: 8.5, tz: 0.0 };
   const cam = Object.assign({}, DEF_3D);
   const camTarget = Object.assign({}, DEF_3D);
   let viewMode = '3d';
+  let followMode = true;
+  let followPitchEmaDeg = 0.0;
   let showOverhead = true;
   let showArcs = true;
   let paused = false;
@@ -12037,6 +12042,7 @@ body.compact .lg-en{display:none;}
   let latestSnap = null;
   let latestS1State = '';
   let latestTarget = null;
+  let latestBodyYawRad = 0.0;
   let pulsePhase = 0.0;
   let lastPulseMeshTs = 0;
   let meshDirty = true;
@@ -12451,19 +12457,36 @@ body.compact .lg-en{display:none;}
     }
 
     if (isOnFoot) {
-      // Pedestrian torso + head capsule + emerald ground halo ring
+      // Pedestrian torso + head capsule + emerald ground halo ring + Rotating Gold Character Face/Body Heading Arrow (#2543)!
+      const bYaw = Number.isFinite(latestBodyYawRad) ? latestBodyYawRad : 0.0;
+      const bxDir = Math.sin(bYaw), byDir = Math.cos(bYaw);
+      const rxDir = Math.cos(bYaw), ryDir = -Math.sin(bYaw);
       transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -0.30, -0.24, 0.16, 0.30, 0.24, 1.32, 0.18, 0.88, 0.58, 0.44, false);
       transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -0.17, -0.17, 1.36, 0.17, 0.17, 1.72, 0.62, 1.0, 0.82, 0.52, false);
+      // Glowing gold face/visor cube protruding along Jason's actual facing vector
+      const vx = bxDir * 0.17, vy = byDir * 0.17;
+      opaqueCount = pushBox(opaqueBuf, opaqueCount, MAX_OPAQUE_VERTS, vx - 0.10, vy - 0.10, 1.46, vx + 0.10, vy + 0.10, 1.62, 1.0, 0.88, 0.18, 1.0, false);
+      // Rotated shoulder bar
+      pushLine(-rxDir * 0.38, -ryDir * 0.38, 1.08, rxDir * 0.38, ryDir * 0.38, 1.08, 1.0, 0.96, 0.55, 0.96);
       pushWireBox(-0.30, -0.24, 0.16, 0.30, 0.24, 1.32, 0.32, 0.98, 0.66, 0.95);
       pushWireBox(-0.17, -0.17, 1.36, 0.17, 0.17, 1.72, 0.72, 1.0, 0.86, 0.95);
       pushCircleXY(0.0, 0.0, 0.58, 0.08, 20, 0.26, 0.96, 0.64, 0.92);
-      // Forward look arrow ahead of pedestrian (+Y)
-      pushLine(0.0, 0.45, 0.22, 0.0, 2.75, 0.22, 0.30, 0.98, 0.70, 1.0);
-      pushLine(0.0, 2.75, 0.22, -0.45, 2.10, 0.22, 0.30, 0.98, 0.70, 1.0);
-      pushLine(0.0, 2.75, 0.22,  0.45, 2.10, 0.22, 0.30, 0.98, 0.70, 1.0);
-      // Ground heading chevron
-      pushLine(-0.55, 3.05, 0.10, 0.0, 3.70, 0.10, 0.38, 0.94, 1.0, 0.88);
-      pushLine( 0.55, 3.05, 0.10, 0.0, 3.70, 0.10, 0.38, 0.94, 1.0, 0.88);
+      // Rotating luminous golden-yellow Character Face/Body Heading Arrow (distinct from fixed cyan UP Camera FOV Cone!)
+      const f0 = 0.44, f1 = 2.45;
+      const sx0 = bxDir * f0, sy0 = byDir * f0;
+      const tx1 = bxDir * f1, ty1 = byDir * f1;
+      pushLine(sx0, sy0, 0.24, tx1, ty1, 0.24, 1.0, 0.88, 0.18, 1.0);
+      pushLine(sx0 - rxDir * 0.045, sy0 - ryDir * 0.045, 0.24, tx1 - rxDir * 0.02, ty1 - ryDir * 0.02, 0.24, 1.0, 0.88, 0.18, 0.95);
+      pushLine(sx0 + rxDir * 0.045, sy0 + ryDir * 0.045, 0.24, tx1 + rxDir * 0.02, ty1 + ryDir * 0.02, 0.24, 1.0, 0.88, 0.18, 0.95);
+      pushLine(tx1, ty1, 0.24, bxDir * (f1 - 0.56) - rxDir * 0.42, byDir * (f1 - 0.56) - ryDir * 0.42, 0.24, 1.0, 0.88, 0.18, 1.0);
+      pushLine(tx1, ty1, 0.24, bxDir * (f1 - 0.56) + rxDir * 0.42, byDir * (f1 - 0.56) + ryDir * 0.42, 0.24, 1.0, 0.88, 0.18, 1.0);
+      // Ground facing chevron echoing character face vector
+      const cTipX = bxDir * (f1 + 0.50), cTipY = byDir * (f1 + 0.50);
+      pushLine(bxDir * (f1 + 0.05) - rxDir * 0.38, byDir * (f1 + 0.05) - ryDir * 0.38, 0.11, cTipX, cTipY, 0.11, 1.0, 0.95, 0.55, 0.92);
+      pushLine(bxDir * (f1 + 0.05) + rxDir * 0.38, byDir * (f1 + 0.05) + ryDir * 0.38, 0.11, cTipX, cTipY, 0.11, 1.0, 0.95, 0.55, 0.92);
+      // Fixed cyan camera-up tick at +Y FOV edge (`▲ 鏡頭前方`)
+      pushLine(-0.52, fovOriginY + 7.15, 0.10, 0.0, fovOriginY + 7.75, 0.10, 0.30, 0.92, 1.0, 0.80);
+      pushLine( 0.52, fovOriginY + 7.15, 0.10, 0.0, fovOriginY + 7.75, 0.10, 0.30, 0.92, 1.0, 0.80);
     } else {
       // Ego Vehicle 3D Chassis (`2.0m x 4.5m x 1.45m` centered at `(0,0)`) + Forward Arrow
       transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.133, 0.773, 0.369, 0.34, false);
@@ -12715,7 +12738,37 @@ body.compact .lg-en{display:none;}
   // Interactive Orbit / Pan / Zoom (Mouse + Touch)
   // ============================================================================
   let dragMode = null, lastX = 0, lastY = 0, pinchDist = 0;
+  function syncFollowButton() {
+    const rb = document.getElementById('btnResetFollow');
+    if (!rb) return;
+    if (followMode) {
+      rb.textContent = '↺ 重置跟隨';
+      rb.classList.add('on');
+      rb.style.borderColor = '';
+      rb.style.color = '';
+    } else {
+      rb.textContent = '↺ 重置跟隨 (手動)';
+      rb.classList.remove('on');
+      rb.style.borderColor = '#f59e0b';
+      rb.style.color = '#fde047';
+    }
+  }
+  function applyFollowPitchTarget() {
+    if (!followMode || viewMode !== '3d') return;
+    const baseDeg = 34.0;
+    const effDeg = Math.max(14.0, Math.min(62.0, baseDeg - followPitchEmaDeg));
+    camTarget.yaw = DEF_3D.yaw;
+    camTarget.pitch = effDeg * Math.PI / 180.0;
+    camTarget.dist = DEF_3D.dist;
+    camTarget.tx = DEF_3D.tx;
+    camTarget.ty = DEF_3D.ty;
+    camTarget.tz = DEF_3D.tz;
+  }
   canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('dblclick', e => {
+    e.preventDefault();
+    window.resetCamera();
+  });
   canvas.addEventListener('mousedown', e => {
     dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
     lastX = e.clientX; lastY = e.clientY;
@@ -12726,6 +12779,9 @@ body.compact .lg-en{display:none;}
     if (!dragMode) return;
     const dx = e.clientX - lastX, dy = e.clientY - lastY;
     lastX = e.clientX; lastY = e.clientY;
+    if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+      if (followMode) { followMode = false; syncFollowButton(); }
+    }
     if (dragMode === 'orbit') {
       camTarget.yaw -= dx * 0.0075;
       camTarget.pitch = Math.max(0.14, Math.min(1.568, camTarget.pitch + dy * 0.0075));
@@ -12740,6 +12796,7 @@ body.compact .lg-en{display:none;}
   });
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
+    if (followMode) { followMode = false; syncFollowButton(); }
     const factor = e.deltaY > 0 ? 1.09 : 0.91;
     camTarget.dist = Math.max(7.0, Math.min(72.0, camTarget.dist * factor));
   }, { passive: false });
@@ -12759,12 +12816,14 @@ body.compact .lg-en{display:none;}
   canvas.addEventListener('touchmove', e => {
     if (e.touches.length === 1 && dragMode === 'orbit') {
       e.preventDefault();
+      if (followMode) { followMode = false; syncFollowButton(); }
       const dx = e.touches[0].clientX - lastX, dy = e.touches[0].clientY - lastY;
       lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
       camTarget.yaw -= dx * 0.0085;
       camTarget.pitch = Math.max(0.14, Math.min(1.568, camTarget.pitch + dy * 0.0085));
     } else if (e.touches.length === 2 && dragMode === 'pinch') {
       e.preventDefault();
+      if (followMode) { followMode = false; syncFollowButton(); }
       const nd = Math.hypot(
         e.touches[0].clientX - e.touches[1].clientX,
         e.touches[0].clientY - e.touches[1].clientY
@@ -12783,11 +12842,19 @@ body.compact .lg-en{display:none;}
   }
   window.setViewMode = (mode) => {
     viewMode = mode === '2d' ? '2d' : '3d';
+    followMode = (viewMode === '3d');
     Object.assign(camTarget, viewMode === '2d' ? DEF_2D : DEF_3D);
+    if (followMode) applyFollowPitchTarget();
     syncModeButtons();
+    syncFollowButton();
   };
   window.resetCamera = () => {
-    Object.assign(camTarget, viewMode === '2d' ? DEF_2D : DEF_3D);
+    viewMode = '3d';
+    followMode = true;
+    Object.assign(camTarget, DEF_3D);
+    applyFollowPitchTarget();
+    syncModeButtons();
+    syncFollowButton();
   };
   window.toggleOverhead = () => {
     showOverhead = !showOverhead;
@@ -12873,6 +12940,10 @@ body.compact .lg-en{display:none;}
       latestDzM = Number(d.dzM) > 0.05 ? Number(d.dzM) : DZ_M;
       latestSnap = d.bev25cm || {};
       latestS1State = String(d.s1State || '');
+      const rawBodyYaw = Number.isFinite(Number(d.egoBodyYawRelRad))
+        ? Number(d.egoBodyYawRelRad)
+        : (Number.isFinite(Number(latestSnap && latestSnap.egoBodyYawRelRad)) ? Number(latestSnap.egoBodyYawRelRad) : 0.0);
+      latestBodyYawRad = Math.max(-Math.PI, Math.min(Math.PI, rawBodyYaw));
       const rawLt = (d.lockedTarget && typeof d.lockedTarget === 'object')
         ? d.lockedTarget
         : ((latestSnap && latestSnap.lockedTarget && typeof latestSnap.lockedTarget === 'object') ? latestSnap.lockedTarget : null);
@@ -12888,13 +12959,26 @@ body.compact .lg-en{display:none;}
       lastFetchOkTs = now;
 
       const s = latestSnap;
+      const rawPitchDeg = Number.isFinite(Number(s && s.pitchDeg)) ? Number(s.pitchDeg) : 0.0;
+      const clampedPitchDeg = Math.max(-20.0, Math.min(20.0, rawPitchDeg));
+      followPitchEmaDeg += (clampedPitchDeg - followPitchEmaDeg) * 0.18;
+      if (followMode && viewMode === '3d') {
+        applyFollowPitchTarget();
+      }
       const isFootMode = Boolean((s && s.isOnFoot) || latestS1State === 'on_foot' || latestS1State === 'in_combat');
       const headingEl = document.getElementById('hudHeading');
       if (headingEl) {
         headingEl.className = 'hud-heading' + (isFootMode ? ' foot' : '');
+        const bodyDeg = Math.round(latestBodyYawRad * 180.0 / Math.PI);
+        const faceTag = (isFootMode && Math.abs(bodyDeg) >= 15)
+          ? ` · L臉朝 ${bodyDeg >= 0 ? '+' : ''}${bodyDeg}°`
+          : '';
+        const pitchTag = followMode
+          ? ` · 跟隨P${followPitchEmaDeg >= 0 ? '+' : ''}${Math.round(followPitchEmaDeg)}°`
+          : ' · 手動視角';
         headingEl.textContent = isFootMode
-          ? '🚶 ▲ 鏡頭前方 · 步行視角朝上'
-          : '🚗 ▲ 鏡頭前方 · 車頭視角朝上';
+          ? `🚶 ▲ 鏡頭前方 · 步行跟隨${faceTag}${pitchTag}`
+          : `🚗 ▲ 鏡頭前方 · 車頭跟隨${pitchTag}`;
       }
       const targetEl = document.getElementById('hudTarget');
       if (targetEl) {

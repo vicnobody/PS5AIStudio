@@ -44,8 +44,8 @@ public final class V3MetalVisionPreprocessor: @unchecked Sendable {
     public static let minimapW: Int = 32
     public static let minimapH: Int = 18
     public static let minimapCount: Int = 32 * 18 // 576
-    public static let previewW: Int = 128
-    public static let previewH: Int = 72
+    public static let previewW: Int = 256
+    public static let previewH: Int = 144
 
     private struct PreprocessUniforms {
         var srcW: UInt32
@@ -306,7 +306,7 @@ public final class V3MetalVisionPreprocessor: @unchecked Sendable {
         atomic_fetch_add_explicit(&counters[3], rbShifted, memory_order_relaxed);
     }
 
-    // On-demand 128x72 Depth Turbo + SemSeg 8-class argmax RGBA preview renderer
+    // On-demand native 256x144 Depth Turbo + SemSeg 8-class argmax RGBA preview renderer (#2544: 4x sharper!)
     kernel void render_depth_semseg_preview(
         device const half* depthPtr [[buffer(0)]],
         device const half* semPtr [[buffer(1)]],
@@ -317,10 +317,10 @@ public final class V3MetalVisionPreprocessor: @unchecked Sendable {
         constant PreviewUniforms& u [[buffer(6)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        if (gid.x >= 128u || gid.y >= 72u) return;
-        uint sy = gid.y * 2u;
-        uint sx = gid.x * 2u;
-        uint outIdx = gid.y * 128u + gid.x;
+        if (gid.x >= u.semW || gid.y >= u.semH) return;
+        uint sy = gid.y;
+        uint sx = gid.x;
+        uint outIdx = gid.y * u.semW + gid.x;
 
         if (u.hasDep != 0u) {
             float d = float(depthPtr[sy * u.depStrideH + sx * u.depStrideW]);
@@ -640,7 +640,7 @@ public final class V3MetalVisionPreprocessor: @unchecked Sendable {
         }
     }
 
-    /// Renders 128x72 Depth Turbo & SemSeg 8-class RGBA CGImages on Metal GPU (`< 0.10 ms`) when UI/Web previews are requested.
+    /// Renders full native 256x144 Depth Turbo & SemSeg 8-class RGBA CGImages on Metal GPU (`< 0.15 ms`) when UI/Web previews are requested.
     public func renderDepthAndSemSegPreviews(
         depthArr: MLMultiArray?,
         semArr: MLMultiArray?,

@@ -3970,4 +3970,310 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(snapNear.frontStaticMax, 0.65,
                                     "P1 #2: On-foot wall at fwd ~ 2.00m (`[0.65..4.50m] × ±0.65m`) MUST report frontStaticMax >= 0.65 (got \(snapNear.frontStaticMax))")
     }
+
+    /// BEV V3.8e #6 (Vic #2543 Live Feedback): Rotating Character Face / Body Heading Arrow (`egoBodyYawRelRad`):
+    ///   - On-foot L-stick right (`lx=+1, ly=0`) rotates `egoBodyYawRelRad -> +pi/2`, left (`lx=-1`) -> `-pi/2`, back (`ly=+1`) -> `+-pi`;
+    ///   - Stopping retains facing angle in world space and counter-rotates cleanly when camera turns (`flowYawRate > 0`);
+    ///   - Switching to `in_vehicle` resets `egoBodyYawRelRad == 0.0`;
+    ///   - Exported in `toDictionary()` & `toEndpointDictionary(slim: true)` and rendered cleanly by `V3MetalBEVVoxel3DRenderer`!
+    func testV38eOnFootBodyHeadingArrowAndSerialization() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+
+        // (A) Walk RIGHT (`lx = +1.0, ly = 0.0`) on foot -> `egoBodyYawRelRad` converges to `+pi/2`!
+        var snapRight = V3BEV25cmSnapshot.empty
+        var tCur = 1.0
+        for _ in 0..<12 {
+            snapRight = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.01, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                lxNorm: 1.0, lyNorm: 0.0, isOnFoot: true, inVehicle: false
+            )
+            tCur += 0.05
+        }
+        XCTAssertEqual(snapRight.egoBodyYawRelRad, Double.pi * 0.5, accuracy: 0.12,
+                       "Walking right (`lx=+1, ly=0`) MUST rotate egoBodyYawRelRad to +pi/2 (got \(snapRight.egoBodyYawRelRad))")
+
+        // Verify JSON + slim endpoint export + Metal 3D offscreen render with rotated face visor & gold arrow!
+        let slim = sensor.currentGridFrame.toEndpointDictionary(slim: true)
+        let epYaw = try XCTUnwrap(slim["egoBodyYawRelRad"] as? Double)
+        XCTAssertEqual(epYaw, snapRight.egoBodyYawRelRad, accuracy: 0.01)
+        let renderer = V3MetalBEVVoxel3DRenderer()
+        XCTAssertNotNil(renderer.renderOffscreenCGImage(frame: sensor.currentGridFrame, width: 480, height: 300, pulsePhase: 0.25))
+
+        // (B) Stop walking (`lx=0, ly=0`): first stationary frame retains `+pi/2`, then turning camera right (`flowYawRate=+0.8`) counter-rotates facing angle!
+        let snapHold = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+            lxNorm: 0.0, lyNorm: 0.0, isOnFoot: true, inVehicle: false
+        )
+        tCur += 0.05
+        XCTAssertEqual(snapHold.egoBodyYawRelRad, snapRight.egoBodyYawRelRad, accuracy: 0.02,
+                       "Standing still on foot MUST retain last character facing direction")
+
+        var snapCamTurn = snapHold
+        for _ in 0..<8 {
+            snapCamTurn = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.01, flowYawRate: 0.8, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                lxNorm: 0.0, lyNorm: 0.0, rxNorm: 0.5, isOnFoot: true, inVehicle: false
+            )
+            tCur += 0.05
+        }
+        XCTAssertLessThan(snapCamTurn.egoBodyYawRelRad, snapHold.egoBodyYawRelRad - 0.15,
+                          "Turning camera right while pedestrian stands still MUST counter-rotate relative face angle left (was \(snapHold.egoBodyYawRelRad), now \(snapCamTurn.egoBodyYawRelRad))")
+
+        // (C) Walk toward camera (`lx=0, ly=+1.0`) -> `|egoBodyYawRelRad| -> pi`!
+        var snapBack = snapCamTurn
+        for _ in 0..<14 {
+            snapBack = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.01, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+                lxNorm: 0.0, lyNorm: 1.0, isOnFoot: true, inVehicle: false
+            )
+            tCur += 0.05
+        }
+        XCTAssertGreaterThan(abs(snapBack.egoBodyYawRelRad), 2.85,
+                             "Walking back toward camera (`lx=0, ly=+1`) MUST face character toward camera (|yaw| ~ pi, got \(snapBack.egoBodyYawRelRad))")
+
+        // (D) Entering a vehicle (`isOnFoot: false, r2Norm: 0.30`) MUST reset `egoBodyYawRelRad` immediately to `0.0`!
+        let snapVeh = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.05, flowMagMean: 0.01, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.30, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: tCur,
+            lxNorm: 0.5, lyNorm: 0.0, isOnFoot: false, inVehicle: true
+        )
+        XCTAssertFalse(snapVeh.isOnFootMode)
+        XCTAssertEqual(snapVeh.egoBodyYawRelRad, 0.0, accuracy: 1e-6,
+                       "In-vehicle mode MUST reset egoBodyYawRelRad cleanly to 0.0")
+    }
+
+    // MARK: - BEV V3.8f Unit Tests (Vic #2545 / #2548 Live Feedback: Front Car DWA Block + Pixel-Level 256x144 Ego Hood Mask)
+
+    /// BEV V3.8f #1 (`E312 c05` Invisible-to-DWA Front Car Cure):
+    ///   - A close front `SEM_VEHICLE` (`fwd ~ 3.2m`, even WITHOUT a CenterNet box!) MUST populate `dynCells >= 4`
+    ///     and drop straight `fwdArcClearM[3]` / `cmdArcClearM` well before impact (`< 4.5m`, `cmdArcBlocked == true`);
+    ///   - A bumper-clipping corner vehicle at `lat = -1.05m` (exact `E312 c05` parked white sedan geometry) MUST block
+    ///     the full `±1.15m` straight vehicle corridor (`fwdArcClearM[3] < 5.0m`, `cmdArcBlocked == true`);
+    ///   - Transient deeper DAV2 windshield bleed on `SEM_VEHICLE` MUST NEVER carve away `dyn` via `deepDepthOpen` or `freeVox`!
+    func testV38fFrontCarBlocksDwaAndNeverMaskedAsHood() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // (A) Direct front car at `fwd ~ 3.2m` (`zCam = 8.25m -> d = 0.655`), pure `SEM_VEHICLE` with ZERO CenterNet det boxes!
+        let (depCar, semCar, hmCar, whCar) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semCar, cls: 3, x0: 102, x1: 154, y0: 74, y1: 87, logitHi: 6.2)
+        setDepthRect(depCar, val: 0.655, x0: 102, x1: 154, y0: 74, y1: 87)
+        var snapFront = V3BEV25cmSnapshot.empty
+        for i in 0..<4 {
+            snapFront = sensor.update(
+                depthArr: depCar, semArr: semCar, detHmArr: hmCar, detWhArr: whCar,
+                camPitchNorm: 0.0, egoSpeed: 0.16, flowMagMean: 0.03, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.50, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                isOnFoot: false, minimapDiff: 5.0, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapFront.dynCells, 4,
+                                    "Front SEM_VEHICLE at ~3.2m MUST populate >= 4 dynCells (got \(snapFront.dynCells))")
+        XCTAssertLessThan(snapFront.fwdArcClearM[3], 4.5,
+                          "Front SEM_VEHICLE directly ahead MUST drop fwdArcClearM[3] < 4.5m (got \(snapFront.fwdArcClearM[3]))")
+        XCTAssertTrue(snapFront.cmdArcBlocked, "Front SEM_VEHICLE directly ahead MUST block cmdArcBlocked!")
+
+        // (A2) Transient DAV2 windshield deeper-depth bleed (`d = 0.32 -> zDav2 = 16.8m > zCam + 3.5m`) MUST NOT carve `SEM_VEHICLE`!
+        let (depGlass, semGlass, hmGlass, whGlass) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semGlass, cls: 3, x0: 102, x1: 154, y0: 74, y1: 87, logitHi: 6.2)
+        setDepthRect(depGlass, val: 0.32, x0: 102, x1: 154, y0: 74, y1: 87)
+        let snapGlass = sensor.update(
+            depthArr: depGlass, semArr: semGlass, detHmArr: hmGlass, detWhArr: whGlass,
+            camPitchNorm: 0.0, egoSpeed: 0.16, flowMagMean: 0.03, flowYawRate: 0.0, flowDiv: 0.01,
+            r2Norm: 0.50, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.20,
+            isOnFoot: false, minimapDiff: 5.0, inVehicle: true
+        )
+        XCTAssertGreaterThanOrEqual(snapGlass.dynCells, 2,
+                                    "SEM_VEHICLE MUST NEVER be carved away by deepDepthOpen/freeVox on glass depth bleed (got \(snapGlass.dynCells))")
+        XCTAssertLessThan(snapGlass.fwdArcClearM[3], 5.0,
+                          "Front vehicle MUST keep blocking straight DWA arc across 1-frame glass depth bleed (got \(snapGlass.fwdArcClearM[3]))")
+
+        // (B) Corner-clipping parked sedan on left-front edge (`lat ∈ [-2.4..-0.95m], fwd ~ 3.5m`, `zCam = 8.55m -> d = 0.632`):
+        //     Exact `E312 c05` white sedan corner that slipped past old `±0.85m` corridor -> MUST block full `±1.15m` straight arc!
+        sensor.reset()
+        let (depCorner, semCorner, hmCorner, whCorner) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semCorner, cls: 3, x0: 72, x1: 106, y0: 74, y1: 92, logitHi: 6.2)
+        setDepthRect(depCorner, val: 0.632, x0: 72, x1: 106, y0: 74, y1: 92)
+        var snapCorner = V3BEV25cmSnapshot.empty
+        for i in 0..<4 {
+            snapCorner = sensor.update(
+                depthArr: depCorner, semArr: semCorner, detHmArr: hmCorner, detWhArr: whCorner,
+                camPitchNorm: 0.0, egoSpeed: 0.16, flowMagMean: 0.03, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.50, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033,
+                isOnFoot: false, minimapDiff: 5.0, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapCorner.dynCells, 4, "Corner sedan MUST populate >= 4 dynCells (got \(snapCorner.dynCells))")
+        XCTAssertLessThan(snapCorner.fwdArcClearM[3], 5.0,
+                          "Full ±1.15m DWA corridor MUST catch corner-clipping vehicle at lat=-1.05m (got fwdArcClearM[3]=\(snapCorner.fwdArcClearM[3]))")
+        XCTAssertTrue(snapCorner.cmdArcBlocked, "Corner-clipping vehicle at lat=-1.05m MUST set cmdArcBlocked=true!")
+    }
+
+    /// BEV V3.8f #2 (Vic `#2545/#2548` Pixel-Level `256×144` Auto-Learned Temporal Low-Flow Ego Hood Mask):
+    ///   - While driving with rushing lower-frame road texture (`minimapDiff >= 1.2, flowMag >= 0.012`), a stationary
+    ///     wide car hood/fender overhang (`u ∈ [68..86], v ∈ [88..112]` — OUTSIDE hardcoded `egoA`, `SEM_OTHER`, `d=0.84`)
+    ///     automatically accumulates pixel-level `egoMaskEMA >= 0.65` (`egoMaskActiveCells >= 200` pixels!) and stops
+    ///     projecting phantom blocks;
+    ///   - A real lead car ahead (`fwd ~ 4.6m`, `zCam = 9.65m > 8.5m`, `u ∈ [108..148], v ∈ [74..85]`, `SEM_VEHICLE`)
+    ///     is NEVER masked by `egoMaskEMA` and keeps blocking DWA (`dynCells >= 4`, `fwdArcClearM[3] < 6.0m`);
+    ///   - Switching `in_vehicle -> on_foot` immediately clears `egoMaskEMA` (`egoMaskActiveCells == 0`)!
+    func testV38fAutoLearnedLowFlowEgoHoodMaskRemovesHoodWithoutHidingLeadCar() throws {
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+
+        // Synthetic 1280x720 BGRA driving frames:
+        //   - Scrolling rich multi-frequency road on lower flanks (`y >= 360`, +10px/frame @ 720p = +2px/frame @ 256x144!)
+        //   - Optional stationary wide hood/fender patch (`u ∈ [68..86], v ∈ [88..112]` -> `x ∈ [340..434], y ∈ [440..564]`)
+        //   - Optional stationary-in-screen close matching-speed lead car (`u ∈ [106..150], v ∈ [80..94]` -> `x ∈ [530..750], y ∈ [400..470]`)
+        //   - Optional smooth featureless dark asphalt patch over `[68..86, 88..112]` (zero-self-lock proof!)
+        func makeDrivingBGRAFrame(step: Int, withHood: Bool = true, withCloseLeadCar: Bool = false, smoothRoadInHoodPatch: Bool = false) throws -> CVPixelBuffer {
+            let w = 1280, h = 720
+            var pbOpt: CVPixelBuffer?
+            let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:]]
+            let st = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt)
+            XCTAssertEqual(st, kCVReturnSuccess)
+            let pb = try XCTUnwrap(pbOpt)
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let scrollY = step * 10
+            var sinX = [Float](repeating: 0, count: w)
+            for x in 0..<w {
+                sinX[x] = sinf(Float(x) * 0.055) * 42.0 + sinf(Float(x) * 0.13) * 28.0
+            }
+
+            for y in 0..<h {
+                let row = y * bpr
+                let yr = Float(y - scrollY)
+                let sy = sinf(yr * 0.041) * 48.0 + sinf(yr * 0.097) * 32.0
+                for x in 0..<w {
+                    let off = row + x * 4
+                    if y < 340 {
+                        base[off + 0] = 170; base[off + 1] = 155; base[off + 2] = 135; base[off + 3] = 255
+                        continue
+                    }
+                    let inHoodPatch = (x >= 340 && x <= 434 && y >= 440 && y <= 564)
+                    let inLeadCar = withCloseLeadCar && (x >= 530 && x <= 750 && y >= 380 && y <= 440)
+                    if inHoodPatch && withHood {
+                        let tex: UInt8 = (((x / 10) + (y / 10)) & 1) == 0 ? 78 : 112
+                        base[off + 0] = tex; base[off + 1] = tex; base[off + 2] = tex; base[off + 3] = 255
+                    } else if inHoodPatch && smoothRoadInHoodPatch {
+                        // Uniform featureless dark asphalt (`sadZero == 0`!) — tests zero self-locking when pixels turn into smooth `SEM_ROAD`!
+                        base[off + 0] = 92; base[off + 1] = 92; base[off + 2] = 92; base[off + 3] = 255
+                    } else if inLeadCar {
+                        let tex: UInt8 = (((x / 12) + (y / 12)) & 1) == 0 ? 185 : 220
+                        base[off + 0] = tex; base[off + 1] = tex; base[off + 2] = tex; base[off + 3] = 255
+                    } else {
+                        let val = 128.0 + sinX[x] + sy
+                        let lum = UInt8(max(20, min(235, Int(val))))
+                        base[off + 0] = lum; base[off + 1] = lum; base[off + 2] = lum; base[off + 3] = 255
+                    }
+                }
+            }
+            return pb
+        }
+
+        // (A) Drive 18 moving frames with realistic ego sedan inside `egoA` (`u ∈ [92..164], v ∈ [88..135], d=0.85`)
+        //     PLUS wide custom hood/fender overhang (`SEM_OTHER`, `u ∈ [68..86], v ∈ [88..112], d=0.84` -> `zDav2=6.4m <= 7.45m`):
+        let (depHood, semHood, hmHood, whHood) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semHood, cls: 3, x0: 92, x1: 164, y0: 88, y1: 135, logitHi: 6.2)
+        setDepthRect(depHood, val: 0.85, x0: 92, x1: 164, y0: 88, y1: 135)
+        setSemRect(semHood, cls: 0, x0: 68, x1: 86, y0: 88, y1: 112, logitHi: 6.2)
+        setDepthRect(depHood, val: 0.84, x0: 68, x1: 86, y0: 88, y1: 112)
+        var snapHoodLearned = V3BEV25cmSnapshot.empty
+        var tCur = 1.0
+        for i in 0..<18 {
+            let pb = try makeDrivingBGRAFrame(step: i, withHood: true, withCloseLeadCar: false)
+            snapHoodLearned = sensor.update(
+                depthArr: depHood, semArr: semHood, detHmArr: hmHood, detWhArr: whHood,
+                camPitchNorm: 0.0, egoSpeed: 0.22, flowMagMean: 0.045, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.55, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: tCur,
+                pixelBuffer: pb, minimapVisible: false, isOnFoot: false, minimapDiff: 4.8, inVehicle: true
+            )
+            tCur += 0.033
+        }
+        XCTAssertGreaterThanOrEqual(snapHoodLearned.egoMaskActiveCells, 200,
+                                    "Pixel-level 256x144 egoMaskEMA MUST learn >= 200 static hood pixels while driving (got \(snapHoodLearned.egoMaskActiveCells))")
+        XCTAssertLessThan(snapHoodLearned.frontStaticMax, 0.20,
+                          "Learned pixel-level egoMaskEMA MUST remove phantom hood overhang blocks (got frontStaticMax=\(snapHoodLearned.frontStaticMax))")
+
+        // (B) Red-Team P1 #2 + `isEgoRoof` Fix: Close matching-speed lead car at `fwd ~ 3.2m` (`zCam = 8.25m > 7.45m`, `d=0.655`,
+        //     `u ∈ [106..150], v ∈ [76..87]`, `0px` flow!) EVEN WITH real ego sedan (`d=0.85`) populating `egoRoofDMin`:
+        //     MUST NEVER be absorbed into `egoMaskEMA`, NEVER masked by `isEgoRoof`, NEVER falsely set `tallRoofGuardActive`,
+        //     and MUST keep blocking straight DWA (`fwdArcClearM[3] < 4.5m`)!
+        let (depLead, semLead, hmLead, whLead) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semLead, cls: 3, x0: 92, x1: 164, y0: 88, y1: 135, logitHi: 6.2)
+        setDepthRect(depLead, val: 0.85, x0: 92, x1: 164, y0: 88, y1: 135)
+        setSemRect(semLead, cls: 0, x0: 68, x1: 86, y0: 88, y1: 112, logitHi: 6.2)
+        setDepthRect(depLead, val: 0.84, x0: 68, x1: 86, y0: 88, y1: 112)
+        setSemRect(semLead, cls: 3, x0: 106, x1: 150, y0: 76, y1: 87, logitHi: 6.2)
+        setDepthRect(depLead, val: 0.655, x0: 106, x1: 150, y0: 76, y1: 87)
+        var snapLead = V3BEV25cmSnapshot.empty
+        for i in 18..<32 {
+            let pb = try makeDrivingBGRAFrame(step: i, withHood: true, withCloseLeadCar: true)
+            snapLead = sensor.update(
+                depthArr: depLead, semArr: semLead, detHmArr: hmLead, detWhArr: whLead,
+                camPitchNorm: 0.0, egoSpeed: 0.22, flowMagMean: 0.045, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.55, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: tCur,
+                pixelBuffer: pb, minimapVisible: false, isOnFoot: false, minimapDiff: 4.8, inVehicle: true
+            )
+            tCur += 0.033
+        }
+        XCTAssertFalse(snapLead.tallRoofGuardActive,
+                       "Close front lead car at fwd~3.2m (d=0.655) MUST NOT falsely trigger tallRoofGuardActive!")
+        XCTAssertGreaterThanOrEqual(snapLead.dynCells, 4,
+                                    "Close matching-speed lead car at fwd~3.2m (zCam=8.25m) MUST NEVER be absorbed by egoMaskEMA or isEgoRoof (got dynCells=\(snapLead.dynCells))")
+        XCTAssertLessThan(snapLead.fwdArcClearM[3], 4.5,
+                          "Close matching-speed lead car at fwd~3.2m MUST keep blocking straight DWA arc (got fwdArcClearM[3]=\(snapLead.fwdArcClearM[3]))")
+
+        // (C) Red-Team P1 #1 Zero-Self-Lock Proof: switch the learned hood patch to smooth featureless `SEM_ROAD` (`cls=2`, uniform luma `92`, `d=0.45`):
+        //     `bev_sem_project_all` MUST preserve raw `SEM_ROAD` in `semCls` so `egoMaskEMA` decays cleanly to `0` (ZERO self-lock)!
+        let (depRoad, semRoad, hmRoad, whRoad) = try makeOpenRoadFrame(dataType: .float16)
+        var snapDecay = snapLead
+        for i in 32..<42 {
+            let pb = try makeDrivingBGRAFrame(step: i, withHood: false, withCloseLeadCar: false, smoothRoadInHoodPatch: true)
+            snapDecay = sensor.update(
+                depthArr: depRoad, semArr: semRoad, detHmArr: hmRoad, detWhArr: whRoad,
+                camPitchNorm: 0.0, egoSpeed: 0.22, flowMagMean: 0.045, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.55, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: tCur,
+                pixelBuffer: pb, minimapVisible: false, isOnFoot: false, minimapDiff: 4.8, inVehicle: true
+            )
+            tCur += 0.033
+        }
+        XCTAssertEqual(snapDecay.egoMaskActiveCells, 0,
+                       "Red-Team P1 #1: Switching learned hood pixels to smooth open SEM_ROAD MUST decay egoMaskActiveCells back to 0 (zero self-lock! got \(snapDecay.egoMaskActiveCells))")
+
+        // (D) Re-learn briefly then switch `in_vehicle -> on_foot` -> MUST immediately clear `egoMaskEMA` to 0!
+        for i in 42..<56 {
+            let pb = try makeDrivingBGRAFrame(step: i, withHood: true, withCloseLeadCar: false)
+            _ = sensor.update(
+                depthArr: depHood, semArr: semHood, detHmArr: hmHood, detWhArr: whHood,
+                camPitchNorm: 0.0, egoSpeed: 0.22, flowMagMean: 0.045, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.55, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: tCur,
+                pixelBuffer: pb, minimapVisible: false, isOnFoot: false, minimapDiff: 4.8, inVehicle: true
+            )
+            tCur += 0.033
+        }
+        let snapFoot = sensor.update(
+            depthArr: depHood, semArr: semHood, detHmArr: hmHood, detWhArr: whHood,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: tCur,
+            isOnFoot: true, inVehicle: false
+        )
+        XCTAssertTrue(snapFoot.isOnFootMode)
+        XCTAssertEqual(snapFoot.egoMaskActiveCells, 0,
+                       "Switching to on_foot MUST immediately reset pixel-level egoMaskEMA to 0 (got \(snapFoot.egoMaskActiveCells))")
+    }
 }

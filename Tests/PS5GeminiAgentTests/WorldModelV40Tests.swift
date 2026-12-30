@@ -804,14 +804,16 @@ final class WorldModelV40Tests: XCTestCase {
         let cpuGrayMean = Double(grayScratch.reduce(0, +)) / 2304.0
         XCTAssertEqual(gpuGrayMean, cpuGrayMean, accuracy: 6.0)
 
-        // Verify Metal GPU on-demand Depth/SemSeg 128x72 preview renderer
+        // Verify Metal GPU on-demand full native 256x144 Depth/SemSeg preview renderer (#2544: 4x sharper!)
         let depArr = try MLMultiArray(shape: [1, 1, 144, 256], dataType: .float16)
         let semArr = try MLMultiArray(shape: [1, 8, 144, 256], dataType: .float16)
         let prevRes = pre.renderDepthAndSemSegPreviews(depthArr: depArr, semArr: semArr, colorSpace: CGColorSpaceCreateDeviceRGB())
         XCTAssertNotNil(prevRes?.depth)
         XCTAssertNotNil(prevRes?.semSeg)
-        XCTAssertEqual(prevRes?.depth?.width, 128)
-        XCTAssertEqual(prevRes?.depth?.height, 72)
+        XCTAssertEqual(prevRes?.depth?.width, 256)
+        XCTAssertEqual(prevRes?.depth?.height, 144)
+        XCTAssertEqual(prevRes?.semSeg?.width, 256)
+        XCTAssertEqual(prevRes?.semSeg?.height, 144)
 
         let speedup = cpuAvgMs / max(0.01, gpuAvgMs)
         print(String(format: "  [BENCH] VisionPreprocess 1280x720 -> 512x288 FP16+Gray+BR+Horizon+Minimap: CPU=%.3fms vs MetalGPU=%.3fms (%.2fx)", cpuAvgMs, gpuAvgMs, speedup))

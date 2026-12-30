@@ -975,7 +975,15 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
         }
 
         if snap.isOnFootMode {
-            // Glowing Pedestrian Capsule (torso + head + crisp ground halo)
+            // Glowing Pedestrian Capsule (torso + head + crisp ground halo) + Rotating Character Face / Body Heading Arrow (#2543)!
+            let bodyYaw = Float(snap.egoBodyYawRelRad)
+            let bxDir = sin(bodyYaw)
+            let bzDir = cos(bodyYaw)
+            let rxDir = cos(bodyYaw)
+            let rzDir = -sin(bodyYaw)
+            let faceGold = SIMD4<Float>(1.00, 0.88, 0.18, 1.00)
+            let faceGlow = SIMD4<Float>(1.00, 0.96, 0.58, 0.98)
+
             pushTranslucent(
                 cx: 0.0, cy: 0.68, cz: 0.0,
                 hx: 0.28, hy: 0.44, hz: 0.22,
@@ -990,8 +998,42 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                 edge: SIMD4<Float>(1.0, 1.0, 1.0, 0.95),
                 bevel: 1.0
             )
+            // Bright glowing gold Face/Visor indicator protruding along Jason's actual facing direction
+            pushOpaque(
+                cx: bxDir * 0.16, cy: 1.41, cz: bzDir * 0.16,
+                hx: 0.10, hy: 0.07, hz: 0.10,
+                col: faceGold,
+                edge: faceGlow,
+                bevel: 1.0
+            )
+            // Rotated shoulder bar showing body orientation cleanly
+            pushLine(
+                SIMD3(-rxDir * 0.38, 1.04, -rzDir * 0.38),
+                SIMD3(rxDir * 0.38, 1.04, rzDir * 0.38),
+                col: faceGlow
+            )
             pushWireBox(cx: 0.0, cy: 0.68, cz: 0.0, hx: 0.30, hy: 0.46, hz: 0.24, col: egoCol)
             pushGroundRing(cx: 0.0, cz: 0.0, y: 0.06, radius: 0.52, segs: 16, col: egoCol)
+
+            // Luminous Rotating Character Face / Body Facing Arrow (`bodyYaw` relative to fixed UP Camera FOV Cone!)
+            let fStart: Float = 0.42
+            let fTip: Float = 2.15
+            let pStart = SIMD3<Float>(bxDir * fStart, 0.26, bzDir * fStart)
+            let pTip = SIMD3<Float>(bxDir * fTip, 0.26, bzDir * fTip)
+            let wLeft = SIMD3<Float>(bxDir * (fTip - 0.52) - rxDir * 0.38, 0.26, bzDir * (fTip - 0.52) - rzDir * 0.38)
+            let wRight = SIMD3<Float>(bxDir * (fTip - 0.52) + rxDir * 0.38, 0.26, bzDir * (fTip - 0.52) + rzDir * 0.38)
+            let sideOff = SIMD3<Float>(rxDir * 0.045, 0.0, rzDir * 0.045)
+            pushLine(pStart, pTip, col: faceGold)
+            pushLine(pStart - sideOff, pTip - sideOff * 0.4, col: faceGold)
+            pushLine(pStart + sideOff, pTip + sideOff * 0.4, col: faceGold)
+            pushLine(wLeft, pTip, col: faceGold)
+            pushLine(wRight, pTip, col: faceGold)
+            // Secondary ground chevron echoing character facing vector
+            let cTip = SIMD3<Float>(bxDir * (fTip + 0.42), 0.11, bzDir * (fTip + 0.42))
+            let cL = SIMD3<Float>(bxDir * (fTip + 0.02) - rxDir * 0.34, 0.11, bzDir * (fTip + 0.02) - rzDir * 0.34)
+            let cR = SIMD3<Float>(bxDir * (fTip + 0.02) + rxDir * 0.34, 0.11, bzDir * (fTip + 0.02) + rzDir * 0.34)
+            pushLine(cL, cTip, col: faceGlow)
+            pushLine(cR, cTip, col: faceGlow)
         } else {
             // Translucent futuristic car chassis core + cabin wireframe (`2.0m × 4.5m × 1.42m`)
             pushTranslucent(
@@ -1017,7 +1059,7 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             pushLine(SIMD3(-0.85, 0.56, -2.26), SIMD3(0.85, 0.56, -2.26), col: SIMD4<Float>(1.0, 0.24, 0.24, 0.95))
         }
 
-        // Heading-Up Forward Camera FOV Cone (`±34°`) + Bright Forward Up-Arrow (`▲ 鏡頭前方`)
+        // Heading-Up Forward Camera FOV Cone (`±34°`, always pointing UP `+Z` = PS5 Camera Look!)
         let fovOriginZ: Float = egoHalfL + 0.05
         let fovReachM: Float = snap.isOnFootMode ? 5.2 : 6.4
         let fovHalfAng: Float = 34.0 * Float.pi / 180.0
@@ -1037,17 +1079,24 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
                 col: fovArcCol
             )
         }
-        // Bold Luminous Heading-Up Arrow pointing straight UP (`+Z`) ahead of ego
-        let arrBaseZ = egoHalfL + 0.35
-        let arrTipZ = egoHalfL + (snap.isOnFootMode ? 1.85 : 2.35)
-        let arrCol = SIMD4<Float>(0.82, 1.00, 0.96, 1.00)
-        pushLine(SIMD3(0.0, 0.22, arrBaseZ), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
-        pushLine(SIMD3(-0.04, 0.22, arrBaseZ), SIMD3(-0.04, 0.22, arrTipZ - 0.15), col: arrCol)
-        pushLine(SIMD3(0.04, 0.22, arrBaseZ), SIMD3(0.04, 0.22, arrTipZ - 0.15), col: arrCol)
-        pushLine(SIMD3(-0.46, 0.22, arrTipZ - 0.56), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
-        pushLine(SIMD3(0.46, 0.22, arrTipZ - 0.56), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
-        pushLine(SIMD3(-0.34, 0.22, arrTipZ - 0.82), SIMD3(0.0, 0.22, arrTipZ - 0.34), col: SIMD4<Float>(0.30, 0.96, 1.00, 0.92))
-        pushLine(SIMD3(0.34, 0.22, arrTipZ - 0.82), SIMD3(0.0, 0.22, arrTipZ - 0.34), col: SIMD4<Float>(0.30, 0.96, 1.00, 0.92))
+        if snap.isOnFootMode {
+            // Subtle fixed cyan camera-up centerline tick at FOV rim (`+Z`) so camera look vs rotating gold character arrow stay distinct!
+            let camRimZ = fovOriginZ + fovReachM
+            pushLine(SIMD3(-0.34, 0.14, camRimZ - 0.36), SIMD3(0.0, 0.14, camRimZ + 0.16), col: fovRayCol)
+            pushLine(SIMD3(0.34, 0.14, camRimZ - 0.36), SIMD3(0.0, 0.14, camRimZ + 0.16), col: fovRayCol)
+        } else {
+            // Bold Luminous Heading-Up Arrow pointing straight UP (`+Z`) ahead of ego car
+            let arrBaseZ = egoHalfL + 0.35
+            let arrTipZ = egoHalfL + 2.35
+            let arrCol = SIMD4<Float>(0.82, 1.00, 0.96, 1.00)
+            pushLine(SIMD3(0.0, 0.22, arrBaseZ), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
+            pushLine(SIMD3(-0.04, 0.22, arrBaseZ), SIMD3(-0.04, 0.22, arrTipZ - 0.15), col: arrCol)
+            pushLine(SIMD3(0.04, 0.22, arrBaseZ), SIMD3(0.04, 0.22, arrTipZ - 0.15), col: arrCol)
+            pushLine(SIMD3(-0.46, 0.22, arrTipZ - 0.56), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
+            pushLine(SIMD3(0.46, 0.22, arrTipZ - 0.56), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
+            pushLine(SIMD3(-0.34, 0.22, arrTipZ - 0.82), SIMD3(0.0, 0.22, arrTipZ - 0.34), col: SIMD4<Float>(0.30, 0.96, 1.00, 0.92))
+            pushLine(SIMD3(0.34, 0.22, arrTipZ - 0.82), SIMD3(0.0, 0.22, arrTipZ - 0.34), col: SIMD4<Float>(0.30, 0.96, 1.00, 0.92))
+        }
 
         // 5b. BEV V3.8e Glowing 3D Locked Target Beacon Pillar + Pulsing Ground Rings + Guidance Line (`car`=Gold, `waypoint`=Cyan, `paynspray`=Magenta)
         let locked = snap.lockedTarget
@@ -1458,6 +1507,7 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
     let previewRelay: V3PreviewLayerRelay
     let initialFrame: V3BEV25cmGridFrame
     var resetToken: Int = 0
+    var onManualOrbitChanged: ((Bool) -> Void)? = nil
 
     final class MetalVoxelNSView: NSView, V3BEVGridFrameSink {
         private let renderer = V3MetalBEVVoxel3DRenderer.shared
@@ -1468,11 +1518,14 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
 
         private var latestFrame: V3BEV25cmGridFrame = .empty
         private var camera: V3MetalBEVVoxel3DRenderer.CameraParams = .chaseDefault
+        private var isManualOrbit: Bool = false
+        private var emaFollowPitchDeg: Float = 0.0
         private var lastDragPoint: NSPoint?
         private var pulsePhase: Float = 0.0
         private var pulseTimer: Timer?
         weak var attachedRelay: V3PreviewLayerRelay?
         var lastResetToken: Int = 0
+        var onManualOrbitChanged: ((Bool) -> Void)?
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
@@ -1532,8 +1585,24 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
             renderNow()
         }
 
+        private func applyLiveFollowCamera(from snap: V3BEV25cmSnapshot, instant: Bool = false) {
+            let rawPitch = snap.pitchDeg.isFinite ? Float(max(-20.0, min(20.0, snap.pitchDeg))) : 0.0
+            if instant {
+                emaFollowPitchDeg = rawPitch
+            } else {
+                emaFollowPitchDeg += (rawPitch - emaFollowPitchDeg) * 0.18
+            }
+            var cam = V3MetalBEVVoxel3DRenderer.CameraParams.chaseDefault
+            cam.yawDeg = 0.0
+            cam.pitchDeg = max(14.0, min(62.0, cam.pitchDeg - emaFollowPitchDeg))
+            camera = cam
+        }
+
         func didReceiveBEVGridFrame(_ frame: V3BEV25cmGridFrame) {
             latestFrame = frame
+            if !isManualOrbit {
+                applyLiveFollowCamera(from: frame.snapshot, instant: false)
+            }
             if frame.snapshot.l5ContactLocked {
                 ensurePulseTimerRunning()
             } else {
@@ -1543,7 +1612,14 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
         }
 
         func resetCamera() {
-            camera = .chaseDefault
+            let wasManual = isManualOrbit
+            isManualOrbit = false
+            applyLiveFollowCamera(from: latestFrame.snapshot, instant: true)
+            if wasManual {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onManualOrbitChanged?(false)
+                }
+            }
             renderNow()
         }
 
@@ -1605,6 +1681,12 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
             if let prev = lastDragPoint {
                 let dx = Float(pt.x - prev.x)
                 let dy = Float(pt.y - prev.y)
+                if !isManualOrbit && (abs(dx) > 0.5 || abs(dy) > 0.5) {
+                    isManualOrbit = true
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onManualOrbitChanged?(true)
+                    }
+                }
                 camera.yawDeg = max(-80.0, min(80.0, camera.yawDeg - dx * 0.42))
                 camera.pitchDeg = max(16.0, min(78.0, camera.pitchDeg - dy * 0.35))
                 renderNow()
@@ -1619,6 +1701,12 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
         override func scrollWheel(with event: NSEvent) {
             let delta = Float(event.scrollingDeltaY)
             if abs(delta) > 0.01 {
+                if !isManualOrbit {
+                    isManualOrbit = true
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onManualOrbitChanged?(true)
+                    }
+                }
                 camera.distance = max(8.0, min(42.0, camera.distance - delta * 0.12))
                 renderNow()
             }
@@ -1629,12 +1717,14 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
         let view = MetalVoxelNSView()
         view.attachedRelay = previewRelay
         view.lastResetToken = resetToken
+        view.onManualOrbitChanged = onManualOrbitChanged
         view.setInitialFrameIfEmpty(initialFrame)
         previewRelay.attachBEV3DSink(view)
         return view
     }
 
     func updateNSView(_ nsView: MetalVoxelNSView, context: Context) {
+        nsView.onManualOrbitChanged = onManualOrbitChanged
         if nsView.attachedRelay !== previewRelay {
             nsView.attachedRelay?.detachBEV3DSink(nsView)
             nsView.attachedRelay = previewRelay
