@@ -27,7 +27,7 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
 UPSTREAM = os.environ.get("PS5_UPSTREAM", "http://127.0.0.1:8766")
 HOST = os.environ.get("PS5_GATEWAY_HOST", "0.0.0.0")
@@ -65,6 +65,21 @@ SCOREBOARD_CHARTS_DIR = Path(
         str(PROJECT_ROOT / "world_model" / "v3_live_audit" / "epoch_charts"),
     )
 )
+SHARP3D_DIR = Path(
+    os.environ.get(
+        "PS5_SHARP3D_DIR",
+        "/Users/hsucw/.gemini/antigravity/brain/6b0aeb08-4a36-4285-88e0-d3e0de5a8b07/bev_v3_exp/flashocc_m4_run1/sharp_3d_models",
+    )
+)
+SHARP3D_DIR.mkdir(parents=True, exist_ok=True)
+SHARP3D_ALLOWED_EXTS = {".ply", ".html", ".png", ".json"}
+SHARP3D_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+SHARP3D_MEDIA_TYPES = {
+    ".ply": "application/octet-stream",
+    ".html": "text/html; charset=utf-8",
+    ".png": "image/png",
+    ".json": "application/json; charset=utf-8",
+}
 SPRINT_DATASET_DIR = Path(
     os.environ.get(
         "PS5_SPRINT_DATASET_DIR",
@@ -1905,7 +1920,16 @@ async def api_v3_minimap_nav() -> Response:
 
 
 @app.get("/api/v3/bev25cm")
-async def api_v3_bev25cm() -> Response:
+async def api_v3_bev25cm(slim: int = 0) -> Response:
+    if slim:
+        return await _cached_upstream_get(
+            "v3_bev25cm_slim",
+            "/api/v3/bev25cm?slim=1",
+            0.065,
+            "application/json",
+            timeout=1.2,
+            empty_204=False,
+        )
     return await _cached_upstream_get("v3_bev25cm", "/api/v3/bev25cm", 0.060, "application/json", timeout=1.5, empty_204=False)
 
 
@@ -3107,7 +3131,7 @@ input{background:#0a111f;color:#fff;border:1px solid #334155;border-radius:8px;p
 
 .tabs{
   position:sticky;top:6px;z-index:40;
-  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;
+  display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;
   background:rgba(13,20,34,.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
   border:1px solid #24344f;border-radius:11px;padding:5px;margin-bottom:8px;
   box-shadow:0 6px 18px rgba(0,0,0,.38);
@@ -3470,11 +3494,14 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <button class="desk-only" id="bVis" onclick="toggleVideo()">👁 隱藏畫面</button>
     <button id="bConn" class="ok" onclick="act(lite.connected?'disconnect':'connect')">⚡ 連線</button>
     <button id="bAi" onclick="act(lite.aiRunning?'stop_ai':'start_ai')">▶ 開始 AI</button>
+    <a href="/bev3d" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#164e63);border:1px solid #22d3ee;color:#cffafe;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🧊 BEV 3D ↗</a>
+    <a href="/sharp3d" style="text-decoration:none;background:linear-gradient(135deg,#064e3b,#0f172a);border:1px solid #34d399;color:#d1fae5;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">✨ SHARP 3D ↗</a>
     <a href="/scoreboard" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#1e1b4b);border:1px solid #38bdf8;color:#e0f2fe;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🏆 30分計分板 ↗</a>
   </div>
 
   <nav class="tabs" aria-label="主導覽列">
     <button class="tab on" data-t="models" onclick="setTab('models')"><span class="tico">📊</span><span class="tlbl">模型輸出</span></button>
+    <button class="tab" data-t="bev3d" onclick="setTab('bev3d')"><span class="tico">🧊</span><span class="tlbl">BEV 3D</span></button>
     <button class="tab" data-t="tree" onclick="setTab('tree')"><span class="tico">🌳</span><span class="tlbl">決策與意圖</span></button>
     <button class="tab" data-t="xpu" onclick="setTab('xpu')"><span class="tico">⚡</span><span class="tlbl">xPU佔用</span></button>
     <button class="tab" data-t="pad" onclick="setTab('pad')"><span class="tico">🎮</span><span class="tlbl">手把</span></button>
@@ -4108,6 +4135,15 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
       </div>
     </div>
   </div>
+
+  <!-- TAB: LIVE BEV 3D VOXEL VIEWER -->
+  <div id="p-bev3d" class="panel" style="padding:8px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+      <span style="font-weight:800;font-size:13px;color:#cffafe;">🧊 即時 BEV 3D Voxel 佔用立體視圖（112×64×8 · 25cm + FlashOcc-M4 ANE）</span>
+      <a href="/bev3d" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#164e63);border:1px solid #22d3ee;color:#cffafe;border-radius:7px;padding:4px 10px;font-size:11.5px;font-weight:800;">⛶ 全螢幕開啟 /bev3d ↗</a>
+    </div>
+    <iframe id="bev3dTabFrame" title="Live BEV 3D Voxel Viewer" style="width:100%;height:min(72vh,640px);min-height:460px;border:1px solid #1e3a5f;border-radius:10px;background:#060b14;display:block;"></iframe>
+  </div>
 </div>
 
 <script>
@@ -4466,9 +4502,18 @@ function fmtPolar(x, y) {
 function setTab(t) {
   curTab = t;
   const wrapEl = document.querySelector('.wrap');
-  if (wrapEl) wrapEl.classList.toggle('wide-tree', t === 'tree');
+  if (wrapEl) wrapEl.classList.toggle('wide-tree', t === 'tree' || t === 'bev3d');
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.t === t));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'p-' + t));
+  const bevFrame = document.getElementById('bev3dTabFrame');
+  if (bevFrame) {
+    if (t === 'bev3d') {
+      if (!bevFrame.getAttribute('src')) bevFrame.setAttribute('src', '/bev3d?embed=1');
+      if (bevFrame.contentWindow) bevFrame.contentWindow.postMessage({ type: 'bev3d_vis', active: true }, window.location.origin);
+    } else if (bevFrame.contentWindow && bevFrame.getAttribute('src')) {
+      bevFrame.contentWindow.postMessage({ type: 'bev3d_vis', active: false }, window.location.origin);
+    }
+  }
   syncModelsPoll();
   fetchTabData();
   if (t === 'tree') {
@@ -9815,6 +9860,8 @@ a.chart-link:hover{text-decoration:underline;}
 <div class="wrap">
   <div class="topbar">
     <a class="back-btn" href="/">← 主控制台</a>
+    <a class="back-btn" href="/bev3d" style="background:linear-gradient(135deg,#0c4a6e,#164e63);border-color:#22d3ee;color:#cffafe;">🧊 BEV 3D ↗</a>
+    <a class="back-btn" href="/sharp3d" style="background:linear-gradient(135deg,#064e3b,#0f172a);border-color:#34d399;color:#d1fae5;">✨ SHARP 3D ↗</a>
     <span class="title">🏆 PS5 AI Studio · 30-Minute Epoch Live Scoreboard</span>
     <span class="pill mono" id="pUpstream">⚪ 連線讀取中...</span>
     <span class="pill mono" id="pEpochState">IDLE</span>
@@ -9913,6 +9960,20 @@ a.chart-link:hover{text-decoration:underline;}
       <div class="ev-log" id="eventLogBox">
         <div class="mono" style="color:#64748b;padding:8px;">Waiting for Epoch 1 live events...</div>
       </div>
+    </div>
+  </div>
+
+  <!-- Live BEV 3D Voxel Embedded Panel -->
+  <div class="card" id="sbBev3dCard">
+    <div class="card-hd">
+      <span class="card-title" style="color:#67e8f9;">🧊 Live BEV 3D Voxel 即時立體空間感測（112×64×8 · 25cm + FlashOcc-M4 ANE）</span>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="chart-open-btn" id="sbBev3dToggleBtn" onclick="toggleSbBev3d()">▾ 收合面板</button>
+        <a class="gallery-launch-btn" href="/bev3d" style="text-decoration:none;border-color:#22d3ee;color:#cffafe;">⛶ 全螢幕開啟 /bev3d ↗</a>
+      </div>
+    </div>
+    <div id="sbBev3dBody">
+      <iframe id="sbBev3dFrame" src="/bev3d?embed=1" title="Live BEV 3D Voxel Viewer" style="width:100%;height:460px;border:1px solid #1d3557;border-radius:10px;background:#060b14;display:block;"></iframe>
     </div>
   </div>
 
@@ -10555,6 +10616,19 @@ function renderHistory(hist, driveRootUrl){
   }).join('');
 }
 
+function toggleSbBev3d(){
+  const body = document.getElementById('sbBev3dBody');
+  const btn = document.getElementById('sbBev3dToggleBtn');
+  const frame = document.getElementById('sbBev3dFrame');
+  if (!body || !btn) return;
+  const hide = body.style.display !== 'none';
+  body.style.display = hide ? 'none' : 'block';
+  btn.textContent = hide ? '▸ 展開 BEV 3D' : '▾ 收合面板';
+  if (frame && frame.contentWindow) {
+    frame.contentWindow.postMessage({ type: 'bev3d_vis', active: !hide }, window.location.origin);
+  }
+}
+
 async function pollScoreboard(){
   try {
     const r = await fetch('/api/v3/scoreboard', {cache:'no-store'});
@@ -10656,6 +10730,1953 @@ setInterval(pollScoreboard, 1000);
 </body>
 </html>
 """
+
+
+def _sharp3d_list_files() -> List[Dict[str, Any]]:
+    SHARP3D_DIR.mkdir(parents=True, exist_ok=True)
+    root = SHARP3D_DIR.resolve()
+    items: List[Dict[str, Any]] = []
+    try:
+        for p in sorted(root.iterdir(), key=lambda x: x.name):
+            if not p.is_file():
+                continue
+            if not SHARP3D_NAME_RE.fullmatch(p.name):
+                continue
+            ext = p.suffix.lower()
+            if ext not in SHARP3D_ALLOWED_EXTS:
+                continue
+            try:
+                rp = p.resolve()
+                rp.relative_to(root)
+                st = rp.stat()
+            except (ValueError, OSError):
+                continue
+            items.append({
+                "name": p.name,
+                "ext": ext,
+                "sizeBytes": int(st.st_size),
+                "sizeMB": round(st.st_size / (1024 * 1024), 2),
+                "mtime": int(st.st_mtime),
+                "url": f"/sharp3d/files/{p.name}",
+            })
+    except OSError:
+        pass
+    return items
+
+
+def _render_sharp3d_waiting_html() -> str:
+    files = _sharp3d_list_files()
+    by_name = {f["name"]: f for f in files}
+    expected = [
+        ("slot6_sharp_3d_viewer.html", "互動式 WebGL 3D 場景檢視器"),
+        ("slot6_lot_3cars.ply", "Slot 6 停車場三車全解析度 3DGS 模型"),
+        ("slot6_lot_redsuv_stalls.ply", "Slot 6 紅車＋停車格全解析度 3DGS 模型"),
+    ]
+    rows_html = []
+    for fname, desc in expected:
+        info = by_name.get(fname)
+        if info:
+            badge = f'<span class="pill ok">✅ 已就緒 ({info["sizeMB"]} MB)</span>'
+            link = f'<a class="dl" href="/sharp3d/files/{fname}">下載 / 開啟</a>'
+        else:
+            badge = '<span class="pill wait">⏳ L4 產生中...</span>'
+            link = '<span class="muted">等待上傳</span>'
+        rows_html.append(
+            f'<div class="row"><div><div class="fn">{fname}</div><div class="desc">{desc}</div></div>'
+            f'<div class="right">{badge}{link}</div></div>'
+        )
+    extra_plys = [f for f in files if f["ext"] == ".ply" and f["name"] not in {e[0] for e in expected}]
+    for info in extra_plys:
+        rows_html.append(
+            f'<div class="row"><div><div class="fn">{info["name"]}</div><div class="desc">額外 3DGS 模型</div></div>'
+            f'<div class="right"><span class="pill ok">✅ {info["sizeMB"]} MB</span>'
+            f'<a class="dl" href="/sharp3d/files/{info["name"]}">下載</a></div></div>'
+        )
+    rows_str = "\n".join(rows_html)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return f"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="15">
+<title>Apple SHARP 3D 場景模型 — PS5 AI Studio</title>
+<style>
+  :root {{ --bg:#0b1020; --card:#11182c; --bdr:#243252; --txt:#e2e8f0; --dim:#94a3b8; --acc:#34d399; --sky:#38bdf8; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang TC",sans-serif;
+          background:radial-gradient(circle at 20% 0%,#13203d,#090d1a 70%); color:var(--txt); min-height:100vh;
+          display:flex; align-items:center; justify-content:center; padding:20px; }}
+  .card {{ width:100%; max-width:740px; background:var(--card); border:1px solid var(--bdr); border-radius:16px;
+           padding:24px; box-shadow:0 20px 60px rgba(0,0,0,.45); }}
+  .top {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:14px; }}
+  h1 {{ margin:0; font-size:20px; letter-spacing:.2px; }}
+  .spin {{ display:inline-block; width:10px; height:10px; border-radius:50%; background:var(--acc);
+           box-shadow:0 0 12px var(--acc); margin-right:8px; animation:pulse 1.5s infinite; }}
+  @keyframes pulse {{ 0%,100%{{opacity:1;transform:scale(1)}} 50%{{opacity:.4;transform:scale(.82)}} }}
+  .lead {{ color:var(--dim); font-size:14px; line-height:1.6; margin:0 0 18px; }}
+  .rows {{ display:flex; flex-direction:column; gap:10px; margin-bottom:20px; }}
+  .row {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;
+          background:#0d1426; border:1px solid #1e2a45; border-radius:12px; padding:12px 14px; }}
+  .fn {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; font-weight:700; color:#f8fafc; }}
+  .desc {{ font-size:12px; color:var(--dim); margin-top:2px; }}
+  .right {{ display:flex; align-items:center; gap:10px; }}
+  .pill {{ font-size:12px; font-weight:700; padding:4px 10px; border-radius:999px; }}
+  .pill.ok {{ background:#064e3b; color:#6ee7b7; border:1px solid #10b981; }}
+  .pill.wait {{ background:#1e293b; color:#fde68a; border:1px solid #ca8a04; }}
+  .dl {{ color:var(--sky); text-decoration:none; font-size:12px; font-weight:700; }}
+  .muted {{ color:#64748b; font-size:12px; }}
+  .btns {{ display:flex; gap:10px; flex-wrap:wrap; }}
+  .btn {{ text-decoration:none; padding:10px 14px; border-radius:10px; font-size:13px; font-weight:800;
+          display:inline-flex; align-items:center; gap:6px; }}
+  .btn.pri {{ background:linear-gradient(135deg,#059669,#0d9488); color:#ecfdf5; border:1px solid #34d399; }}
+  .btn.sec {{ background:#13203b; color:#bae6fd; border:1px solid #38bdf8; }}
+  .btn.ghost {{ background:#161e33; color:#cbd5e1; border:1px solid #334155; }}
+  .foot {{ margin-top:16px; font-size:12px; color:#64748b; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="top">
+    <h1><span class="spin"></span>Apple SHARP 3D 模型生成中（Slot 6 停車場）</h1>
+    <span class="pill wait" id="cd">15 秒後自動重新整理</span>
+  </div>
+  <p class="lead">
+    GCP 雲端 <b>1× L4 GPU</b> 目前正在執行 Apple SHARP + Mask2Former 蒸餾與 3D 模型匯出，
+    將自動產出 2 組全解析度 3D Gaussian Splatting（<code>.ply</code>）與互動式 WebGL 檢視器（<code>slot6_sharp_3d_viewer.html</code>）。
+    一旦檔案同步回本機，本頁將自動切換為可 360° 旋轉縮放的互動式 3D 場景！
+  </p>
+  <div class="rows">{rows_str}</div>
+  <div class="btns">
+    <a class="btn pri" href="/sharp3d/gs">✨ 開啟全解析度 3DGS (.ply) WebGL2 檢視器 ↗</a>
+    <a class="btn sec" href="/bev3d">🧊 即時 BEV 3D Voxel ↗</a>
+    <a class="btn sec" href="/scoreboard">🏆 30分 Epoch 計分板 ↗</a>
+    <a class="btn ghost" href="/">🎮 PS5 AI Studio 主控台</a>
+  </div>
+  <div class="foot">
+    <span>最後檢查：{now_str}</span>
+    <span>區網唯讀路由：<code>/sharp3d</code> • <code>/sharp3d/gs</code></span>
+  </div>
+</div>
+<script>
+let sec = 15;
+setInterval(() => {{
+  sec = Math.max(0, sec - 1);
+  const el = document.getElementById('cd');
+  if (el) el.textContent = sec + ' 秒後自動重新整理';
+}}, 1000);
+</script>
+</body>
+</html>"""
+
+
+SHARP3D_GS_HTML = r"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Apple SHARP 3DGS (.ply) WebGL2 檢視器 — PS5 AI Studio</title>
+<style>
+  :root { --bg:#080c16; --panel:rgba(13,19,34,.88); --bdr:#263554; --txt:#e2e8f0; --dim:#94a3b8; --acc:#34d399; --sky:#38bdf8; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:var(--bg); color:var(--txt);
+              font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang TC",sans-serif; touch-action:none; }
+  #glCanvas { position:fixed; inset:0; width:100%; height:100%; display:block; cursor:grab; }
+  #glCanvas:active { cursor:grabbing; }
+  .hud-top { position:fixed; top:10px; left:10px; right:10px; z-index:10; display:flex; align-items:center;
+             justify-content:space-between; gap:8px; flex-wrap:wrap; pointer-events:none; }
+  .bar { pointer-events:auto; display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+         background:var(--panel); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px);
+         border:1px solid var(--bdr); border-radius:12px; padding:6px 10px; }
+  .title { font-size:13px; font-weight:800; color:#f8fafc; white-space:nowrap; }
+  .btn, select { background:#131d35; color:#e2e8f0; border:1px solid #304469; border-radius:8px;
+                 padding:5px 9px; font-size:12px; font-weight:700; cursor:pointer; text-decoration:none; }
+  .btn:hover { border-color:var(--sky); }
+  .btn.active { background:#065f46; border-color:var(--acc); color:#ecfdf5; }
+  .btn.link { background:#10223d; border-color:#38bdf8; color:#bae6fd; }
+  .hud-bot { position:fixed; bottom:10px; left:10px; right:10px; z-index:10; display:flex; align-items:flex-end;
+             justify-content:space-between; gap:8px; flex-wrap:wrap; pointer-events:none; }
+  .ctrl { pointer-events:auto; display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+          background:var(--panel); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px);
+          border:1px solid var(--bdr); border-radius:12px; padding:7px 11px; font-size:12px; }
+  .ctrl label { display:inline-flex; align-items:center; gap:5px; color:var(--dim); font-weight:600; }
+  .ctrl input[type=range] { width:78px; accent-color:var(--acc); }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; color:#cbd5e1; }
+  .banner { position:fixed; inset:0; z-index:20; display:flex; align-items:center; justify-content:center;
+            padding:20px; background:rgba(8,12,22,.82); backdrop-filter:blur(6px); }
+  .banner.hide { display:none; }
+  .modal { width:100%; max-width:520px; background:#11182c; border:1px solid #2b3e63; border-radius:16px;
+           padding:22px; text-align:center; box-shadow:0 20px 60px rgba(0,0,0,.55); }
+  .modal h2 { margin:0 0 10px; font-size:18px; }
+  .modal p { margin:0 0 14px; font-size:13px; color:var(--dim); line-height:1.6; }
+  .prog-wrap { width:100%; height:8px; background:#1e293b; border-radius:999px; overflow:hidden; margin:12px 0; }
+  .prog { width:0%; height:100%; background:linear-gradient(90deg,#10b981,#38bdf8); transition:width .18s; }
+  .help { color:#94a3b8; font-size:11px; }
+</style>
+</head>
+<body>
+<canvas id="glCanvas"></canvas>
+
+<div class="hud-top">
+  <div class="bar">
+    <span class="title">✨ SHARP 3DGS (.ply)</span>
+    <button class="btn active" id="btnScene0" onclick="selectScene('slot6_lot_3cars.ply')">🅿️ 三車停車場</button>
+    <button class="btn" id="btnScene1" onclick="selectScene('slot6_lot_redsuv_stalls.ply')">🚙 紅車＋停車格</button>
+    <select id="selExtra" style="display:none;" onchange="if(this.value) selectScene(this.value)"></select>
+    <a class="btn link" id="btnDl" href="#" style="display:none;" download>⬇ PLY</a>
+  </div>
+  <div class="bar">
+    <a class="btn link" href="/bev3d">🧊 BEV 3D</a>
+    <a class="btn link" href="/sharp3d">🌐 輕量版 /sharp3d</a>
+    <a class="btn link" href="/scoreboard">🏆 計分板</a>
+    <a class="btn" href="/">🎮 主控台</a>
+  </div>
+</div>
+
+<div class="hud-bot">
+  <div class="ctrl">
+    <button class="btn" onclick="setPreset('orig')">🎥 原視角</button>
+    <button class="btn" onclick="setPreset('iso')">🧊 斜視</button>
+    <button class="btn" onclick="setPreset('top')">🦅 俯視</button>
+    <button class="btn" onclick="setPreset('side')">🧭 側面</button>
+    <label>尺寸 <input id="rngScale" type="range" min="0.4" max="2.0" step="0.05" value="1.0"><span id="lblScale">1.0×</span></label>
+    <label>品質
+      <select id="selCap" onchange="reloadCurrent()">
+        <option value="180000">流暢 180k</option>
+        <option value="400000" selected>高清 400k</option>
+        <option value="850000">極致 850k</option>
+      </select>
+    </label>
+    <button class="btn" id="btnGamma" onclick="toggleGamma()">色彩: 自動</button>
+  </div>
+  <div class="ctrl">
+    <span class="mono" id="hudStats">初始化 WebGL2...</span>
+    <span class="help">左鍵/單指旋轉 • 滾輪/雙指縮放 • 右鍵/雙指平移</span>
+  </div>
+</div>
+
+<div class="banner" id="overlay">
+  <div class="modal">
+    <h2 id="ovTitle">載入 Apple SHARP 3DGS 模型中...</h2>
+    <p id="ovDesc">正在檢查區網伺服器上的 <code>.ply</code> 檔案。</p>
+    <div class="prog-wrap"><div class="prog" id="ovProg"></div></div>
+    <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
+      <button class="btn active" onclick="pollAndLoad(true)">🔄 立即重試</button>
+      <a class="btn link" href="/sharp3d">查看 L4 產生狀態</a>
+      <a class="btn" href="/scoreboard">前往計分板</a>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('glCanvas');
+  const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: false });
+  const hudStats = document.getElementById('hudStats');
+  const overlay = document.getElementById('overlay');
+  const ovTitle = document.getElementById('ovTitle');
+  const ovDesc = document.getElementById('ovDesc');
+  const ovProg = document.getElementById('ovProg');
+  const rngScale = document.getElementById('rngScale');
+  const lblScale = document.getElementById('lblScale');
+  const selCap = document.getElementById('selCap');
+  const selExtra = document.getElementById('selExtra');
+  const btnDl = document.getElementById('btnDl');
+  const btnGamma = document.getElementById('btnGamma');
+
+  if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) {
+    selCap.value = '180000';
+  }
+
+  if (!gl) {
+    ovTitle.textContent = '瀏覽器不支援 WebGL2';
+    ovDesc.textContent = '請使用最新 Safari / Chrome / Edge 開啟，或改用輕量版 /sharp3d 檢視器。';
+    return;
+  }
+
+  const VS = `#version 300 es
+  precision highp float;
+  precision highp int;
+  layout(location=0) in vec2 a_quad;
+  layout(location=1) in uint a_idx;
+  uniform sampler2D u_texPosA;
+  uniform sampler2D u_texCol;
+  uniform sampler2D u_texCovA;
+  uniform sampler2D u_texCovB;
+  uniform mat4 u_view;
+  uniform mat4 u_proj;
+  uniform vec2 u_focal;
+  uniform vec2 u_viewport;
+  uniform float u_splatScale;
+  uniform float u_gammaPow;
+  out vec2 v_local;
+  out vec4 v_color;
+
+  void main() {
+    ivec2 tc = ivec2(int(a_idx & 2047u), int(a_idx >> 11u));
+    vec4 posA = texelFetch(u_texPosA, tc, 0);
+    vec4 t = u_view * vec4(posA.xyz, 1.0);
+    float z = -t.z;
+    if (z <= 0.12 || z > 220.0 || posA.a < 0.015) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      v_local = vec2(0.0);
+      v_color = vec4(0.0);
+      return;
+    }
+    vec4 clip = u_proj * t;
+    vec3 ndc = clip.xyz / clip.w;
+    if (abs(ndc.x) > 1.35 || abs(ndc.y) > 1.35) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      v_local = vec2(0.0);
+      v_color = vec4(0.0);
+      return;
+    }
+    vec4 covA = texelFetch(u_texCovA, tc, 0);
+    vec4 covB = texelFetch(u_texCovB, tc, 0);
+    mat3 Vrk = mat3(
+      covA.x, covA.y, covA.z,
+      covA.y, covA.w, covB.x,
+      covA.z, covB.x, covB.y
+    );
+    mat3 R = mat3(u_view);
+    mat3 covV = R * Vrk * transpose(R);
+    float limX = 1.3 * (0.5 * u_viewport.x / u_focal.x);
+    float limY = 1.3 * (0.5 * u_viewport.y / u_focal.y);
+    float tx = clamp(t.x / z, -limX, limX) * z;
+    float ty = clamp(t.y / z, -limY, limY) * z;
+    float invZ = 1.0 / z;
+    float invZ2 = invZ * invZ;
+    vec3 row0 = vec3(u_focal.x * invZ, 0.0, u_focal.x * tx * invZ2);
+    vec3 row1 = vec3(0.0, u_focal.y * invZ, u_focal.y * ty * invZ2);
+    vec3 c0 = covV * row0;
+    vec3 c1 = covV * row1;
+    float sc2 = u_splatScale * u_splatScale;
+    float a = dot(row0, c0) * sc2 + 0.30;
+    float b = dot(row0, c1) * sc2;
+    float c = dot(row1, c1) * sc2 + 0.30;
+
+    float mid = 0.5 * (a + c);
+    float det = a * c - b * b;
+    float disc = sqrt(max(0.05, mid * mid - det));
+    float lam1 = max(0.10, mid + disc);
+    float lam2 = max(0.10, mid - disc);
+    vec2 eig1 = vec2(b, lam1 - a);
+    float elen = length(eig1);
+    eig1 = (elen > 1e-6) ? (eig1 / elen) : vec2(1.0, 0.0);
+    vec2 eig2 = vec2(-eig1.y, eig1.x);
+
+    float maxR = min(u_viewport.x, u_viewport.y) * 0.18;
+    float r1 = min(sqrt(lam1) * 3.0, maxR);
+    float r2 = min(sqrt(lam2) * 3.0, maxR);
+    vec2 pxOff = a_quad.x * r1 * eig1 + a_quad.y * r2 * eig2;
+    vec2 ndcOff = pxOff * (2.0 / u_viewport);
+
+    gl_Position = vec4(ndc.xy + ndcOff, ndc.z, 1.0);
+    v_local = a_quad * 3.0;
+    vec3 rgb = texelFetch(u_texCol, tc, 0).rgb;
+    if (abs(u_gammaPow - 1.0) > 0.01) {
+      rgb = pow(clamp(rgb, 0.0, 1.0), vec3(u_gammaPow));
+    }
+    v_color = vec4(rgb, posA.a);
+  }`;
+
+  const FS = `#version 300 es
+  precision highp float;
+  in vec2 v_local;
+  in vec4 v_color;
+  out vec4 fragColor;
+  void main() {
+    float r2 = dot(v_local, v_local);
+    if (r2 > 9.0) discard;
+    float alpha = v_color.a * exp(-0.5 * r2);
+    if (alpha < 0.012) discard;
+    fragColor = vec4(v_color.rgb * alpha, alpha);
+  }`;
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(s) || 'shader compile error');
+    }
+    return s;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(prog) || 'program link error');
+  }
+  gl.useProgram(prog);
+
+  const uLoc = {
+    texPosA: gl.getUniformLocation(prog, 'u_texPosA'),
+    texCol: gl.getUniformLocation(prog, 'u_texCol'),
+    texCovA: gl.getUniformLocation(prog, 'u_texCovA'),
+    texCovB: gl.getUniformLocation(prog, 'u_texCovB'),
+    view: gl.getUniformLocation(prog, 'u_view'),
+    proj: gl.getUniformLocation(prog, 'u_proj'),
+    focal: gl.getUniformLocation(prog, 'u_focal'),
+    viewport: gl.getUniformLocation(prog, 'u_viewport'),
+    splatScale: gl.getUniformLocation(prog, 'u_splatScale'),
+    gammaPow: gl.getUniformLocation(prog, 'u_gammaPow'),
+  };
+
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  const idxBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, idxBuf);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribIPointer(1, 1, gl.UNSIGNED_INT, 0, 0);
+  gl.vertexAttribDivisor(1, 1);
+
+  function makeDataTex(unit) {
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+  const texPosA = makeDataTex(0);
+  const texCol = makeDataTex(1);
+  const texCovA = makeDataTex(2);
+  const texCovB = makeDataTex(3);
+  gl.uniform1i(uLoc.texPosA, 0);
+  gl.uniform1i(uLoc.texCol, 1);
+  gl.uniform1i(uLoc.texCovA, 2);
+  gl.uniform1i(uLoc.texCovB, 3);
+
+  // Scene & camera state (right-handed +Y up; camera orbits around target)
+  let splatCount = 0;
+  let posXYZ = null; // Float32Array (N * 3) for fast depth sort
+  let sortedIdx = null;
+  let depthKeys = null;
+  const counts = new Uint32Array(65536);
+  let lastSortDir = [99, 99, 99];
+  let currentFile = 'slot6_lot_3cars.ply';
+  let gammaMode = 0; // 0=auto (1.0), 1=sRGB lift (1/2.2), 2=linear darken (1.25)
+  let splatScale = 1.0;
+  let sceneCenter = [0, 0, -6.5];
+  let sceneRadius = 6.5;
+
+  const cam = { yaw: 0.0, pitch: 0.14, dist: 6.5, tx: 0.0, ty: 0.0, tz: -6.5, fovDeg: 52.0 };
+
+  rngScale.addEventListener('input', () => {
+    splatScale = parseFloat(rngScale.value) || 1.0;
+    lblScale.textContent = splatScale.toFixed(2) + '×';
+  });
+
+  window.toggleGamma = () => {
+    gammaMode = (gammaMode + 1) % 3;
+    btnGamma.textContent = gammaMode === 0 ? '色彩: 自動' : (gammaMode === 1 ? '色彩: sRGB提亮' : '色彩: 高對比');
+  };
+
+  window.setPreset = (mode) => {
+    const [cx, cy, cz] = sceneCenter;
+    const r = Math.max(2.5, sceneRadius);
+    cam.tx = cx; cam.ty = cy; cam.tz = cz;
+    if (mode === 'orig') { cam.yaw = 0.0; cam.pitch = 0.06; cam.dist = Math.max(2.0, Math.abs(cz)); }
+    else if (mode === 'iso') { cam.yaw = 0.55; cam.pitch = 0.42; cam.dist = r * 1.15; }
+    else if (mode === 'top') { cam.yaw = 0.0; cam.pitch = 1.38; cam.dist = r * 1.45; }
+    else if (mode === 'side') { cam.yaw = -1.25; cam.pitch = 0.22; cam.dist = r * 1.15; }
+    lastSortDir = [99, 99, 99];
+  };
+
+  function buildViewProj(w, h) {
+    const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+    const ex = cam.tx + cam.dist * cp * sy;
+    const ey = cam.ty + cam.dist * sp;
+    const ez = cam.tz + cam.dist * cp * cy;
+    let fx = cam.tx - ex, fy = cam.ty - ey, fz = cam.tz - ez;
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    fx /= fl; fy /= fl; fz /= fl;
+    let sx = -fz, sy2 = 0, sz = fx; // cross(f, up=(0,1,0))
+    const sl = Math.hypot(sx, sy2, sz) || 1;
+    sx /= sl; sz /= sl;
+    const ux = sy2 * fz - sz * fy, uy = sz * fx - sx * fz, uz = sx * fy - sy2 * fx;
+    const view = new Float32Array([
+      sx, ux, -fx, 0,
+      sy2, uy, -fy, 0,
+      sz, uz, -fz, 0,
+      -(sx * ex + sy2 * ey + sz * ez),
+      -(ux * ex + uy * ey + uz * ez),
+      (fx * ex + fy * ey + fz * ez),
+      1,
+    ]);
+    const fovRad = cam.fovDeg * Math.PI / 180;
+    const f = 1.0 / Math.tan(0.5 * fovRad);
+    const aspect = w / Math.max(1, h);
+    const near = 0.1, far = 250.0;
+    const nf = 1.0 / (near - far);
+    const proj = new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, (2 * far * near) * nf, 0,
+    ]);
+    const fyPx = 0.5 * h * f;
+    const fxPx = fyPx;
+    return { view, proj, fxPx, fyPx, fwd: [fx, fy, fz], right: [sx, sy2, sz], up: [ux, uy, uz] };
+  }
+
+  function sortSplats(view) {
+    if (!splatCount || !posXYZ) return;
+    const m2 = view[2], m6 = view[6], m10 = view[10]; // camera -Z axis components
+    const dot = m2 * lastSortDir[0] + m6 * lastSortDir[1] + m10 * lastSortDir[2];
+    if (dot > 0.99996) return;
+    lastSortDir = [m2, m6, m10];
+
+    let zMin = Infinity, zMax = -Infinity;
+    for (let i = 0, p = 0; i < splatCount; i++, p += 3) {
+      const z = m2 * posXYZ[p] + m6 * posXYZ[p + 1] + m10 * posXYZ[p + 2];
+      if (z < zMin) zMin = z;
+      if (z > zMax) zMax = z;
+    }
+    const span = Math.max(1e-4, zMax - zMin);
+    const invSpan = 65535.0 / span;
+    counts.fill(0);
+    for (let i = 0, p = 0; i < splatCount; i++, p += 3) {
+      const z = m2 * posXYZ[p] + m6 * posXYZ[p + 1] + m10 * posXYZ[p + 2];
+      // Smaller z in GL view space = FARTHER away (more negative); paint back-to-front -> ascending z!
+      const b = Math.min(65535, Math.max(0, ((z - zMin) * invSpan) | 0));
+      depthKeys[i] = b;
+      counts[b]++;
+    }
+    let acc = 0;
+    for (let b = 0; b < 65536; b++) {
+      const c = counts[b];
+      counts[b] = acc;
+      acc += c;
+    }
+    for (let i = 0; i < splatCount; i++) {
+      sortedIdx[counts[depthKeys[i]]++] = i;
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, idxBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, sortedIdx, gl.DYNAMIC_DRAW);
+  }
+
+  const PLY_SIZES = { char:1, int8:1, uchar:1, uint8:1, short:2, int16:2, ushort:2, uint16:2, int:4, int32:4, uint:4, uint32:4, float:4, float32:4, double:8, float64:8 };
+
+  function readProp(dv, off, typ) {
+    switch (typ) {
+      case 'float': case 'float32': return dv.getFloat32(off, true);
+      case 'double': case 'float64': return dv.getFloat64(off, true);
+      case 'uchar': case 'uint8': return dv.getUint8(off);
+      case 'char': case 'int8': return dv.getInt8(off);
+      case 'short': case 'int16': return dv.getInt16(off, true);
+      case 'ushort': case 'uint16': return dv.getUint16(off, true);
+      case 'int': case 'int32': return dv.getInt32(off, true);
+      case 'uint': case 'uint32': return dv.getUint32(off, true);
+      default: return 0;
+    }
+  }
+
+  function parse3DGSPLY(buf, maxSplats) {
+    const u8 = new Uint8Array(buf);
+    const maxHdr = Math.min(u8.length, 65536);
+    const hdrText = new TextDecoder('ascii').decode(u8.subarray(0, maxHdr));
+    const endIdx = hdrText.indexOf('end_header');
+    if (endIdx < 0) throw new Error('無效的 PLY 檔頭（找不到 end_header）');
+    let bodyOff = endIdx + 'end_header'.length;
+    if (u8[bodyOff] === 13) bodyOff++;
+    if (u8[bodyOff] === 10) bodyOff++;
+
+    const lines = hdrText.slice(0, endIdx).split(/\r?\n/);
+    const elements = [];
+    let curEl = null;
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line || line.startsWith('comment') || line.startsWith('ply')) continue;
+      const parts = line.split(/\s+/);
+      if (parts[0] === 'format' && parts[1] !== 'binary_little_endian') {
+        throw new Error('僅支援 binary_little_endian PLY 格式，收到：' + parts[1]);
+      } else if (parts[0] === 'element') {
+        curEl = { name: parts[1], count: parseInt(parts[2], 10) || 0, props: [], stride: 0 };
+        elements.push(curEl);
+      } else if (parts[0] === 'property' && curEl) {
+        if (parts[1] === 'list') throw new Error('不支援頂點 list 屬性');
+        const typ = parts[1], name = parts[2];
+        const sz = PLY_SIZES[typ] || 4;
+        curEl.props.push({ name, typ, off: curEl.stride, sz });
+        curEl.stride += sz;
+      }
+    }
+
+    let vOff = bodyOff;
+    let vEl = null;
+    for (const el of elements) {
+      if (el.name === 'vertex') { vEl = el; break; }
+      vOff += el.count * el.stride;
+    }
+    if (!vEl || vEl.count <= 0) throw new Error('PLY 中找不到 vertex 資料');
+
+    const pmap = {};
+    for (const p of vEl.props) pmap[p.name] = p;
+    const req = ['x', 'y', 'z'];
+    for (const r of req) if (!pmap[r]) throw new Error('PLY 缺少必要屬性：' + r);
+
+    const dv = new DataView(buf, vOff, Math.min(buf.byteLength - vOff, vEl.count * vEl.stride));
+    const totalV = Math.floor(dv.byteLength / vEl.stride);
+    const hasSH = !!(pmap.f_dc_0 && pmap.f_dc_1 && pmap.f_dc_2);
+    const hasRGB = !!(pmap.red && pmap.green && pmap.blue);
+    const hasOp = !!pmap.opacity;
+    const hasScale = !!(pmap.scale_0 && pmap.scale_1 && pmap.scale_2);
+    const hasRot = !!(pmap.rot_0 && pmap.rot_1 && pmap.rot_2 && pmap.rot_3);
+    const C0 = 0.28209479177387814;
+
+    // Pass 1: filter valid splats & collect importance scores for cap budget
+    const keepIdx = new Uint32Array(totalV);
+    const scores = new Float32Array(totalV);
+    let validN = 0;
+    const pX = pmap.x, pY = pmap.y, pZ = pmap.z;
+    const pOp = pmap.opacity, pS0 = pmap.scale_0, pS1 = pmap.scale_1, pS2 = pmap.scale_2;
+
+    for (let i = 0; i < totalV; i++) {
+      const base = i * vEl.stride;
+      const x = readProp(dv, base + pX.off, pX.typ);
+      const y = readProp(dv, base + pY.off, pY.typ);
+      const z = readProp(dv, base + pZ.off, pZ.typ);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+      if (Math.abs(x) > 150 || Math.abs(y) > 150 || Math.abs(z) > 180) continue;
+      let alpha = 0.9;
+      if (hasOp) {
+        const opRaw = readProp(dv, base + pOp.off, pOp.typ);
+        alpha = 1.0 / (1.0 + Math.exp(-Math.max(-12, Math.min(12, opRaw))));
+      }
+      if (alpha < 0.04) continue;
+      let maxS = 0.02, meanS = 0.02;
+      if (hasScale) {
+        const s0 = Math.exp(Math.max(-9, Math.min(3, readProp(dv, base + pS0.off, pS0.typ))));
+        const s1 = Math.exp(Math.max(-9, Math.min(3, readProp(dv, base + pS1.off, pS1.typ))));
+        const s2 = Math.exp(Math.max(-9, Math.min(3, readProp(dv, base + pS2.off, pS2.typ))));
+        maxS = Math.max(s0, s1, s2);
+        if (maxS > 2.5) continue;
+        meanS = Math.cbrt(s0 * s1 * s2);
+      }
+      keepIdx[validN] = i;
+      scores[validN] = alpha * Math.min(0.4, Math.max(0.004, meanS));
+      validN++;
+    }
+
+    // Select up to maxSplats via importance threshold or stride if needed
+    let selIndices;
+    if (validN <= maxSplats) {
+      selIndices = keepIdx.subarray(0, validN);
+    } else {
+      // Fast quantile histogram over importance scores so dense detailed geometry wins!
+      const bins = new Uint32Array(256);
+      let sMax = 1e-6;
+      for (let k = 0; k < validN; k++) if (scores[k] > sMax) sMax = scores[k];
+      const invM = 255.0 / sMax;
+      for (let k = 0; k < validN; k++) bins[Math.min(255, (scores[k] * invM) | 0)]++;
+      let acc = 0, cutBin = 0;
+      for (let b = 255; b >= 0; b--) {
+        acc += bins[b];
+        if (acc >= maxSplats) { cutBin = b; break; }
+      }
+      const thr = cutBin / invM;
+      selIndices = new Uint32Array(maxSplats);
+      let out = 0;
+      for (let k = 0; k < validN && out < maxSplats; k++) {
+        if (scores[k] > thr) selIndices[out++] = keepIdx[k];
+      }
+      const step = Math.max(1, Math.floor(validN / Math.max(1, maxSplats - out)));
+      for (let k = 0; k < validN && out < maxSplats; k += step) {
+        if (scores[k] <= thr) selIndices[out++] = keepIdx[k];
+      }
+      selIndices = selIndices.subarray(0, out);
+    }
+
+    const N = selIndices.length;
+    const texW = 2048;
+    const texH = Math.max(1, Math.ceil(N / texW));
+    const texElems = texW * texH * 4;
+    const dataPosA = new Float32Array(texElems);
+    const dataCol = new Float32Array(texElems);
+    const dataCovA = new Float32Array(texElems);
+    const dataCovB = new Float32Array(texElems);
+    const xyzOut = new Float32Array(N * 3);
+
+    const xs = [], ys = [], zs = [];
+    const sampleStep = Math.max(1, Math.floor(N / 4096));
+
+    for (let k = 0; k < N; k++) {
+      const base = selIndices[k] * vEl.stride;
+      // Exact SO(3) R_x(180 deg): OpenCV (+X right, +Y down, +Z fwd) -> WebGL (+X right, +Y up, -Z fwd)!
+      const px = readProp(dv, base + pX.off, pX.typ);
+      const py = -readProp(dv, base + pY.off, pY.typ);
+      const pz = -readProp(dv, base + pZ.off, pZ.typ);
+
+      let alpha = 0.9;
+      if (hasOp) {
+        const opRaw = readProp(dv, base + pOp.off, pOp.typ);
+        alpha = 1.0 / (1.0 + Math.exp(-Math.max(-12, Math.min(12, opRaw))));
+      }
+      let r = 0.7, g = 0.75, b = 0.8;
+      if (hasSH) {
+        r = Math.max(0, Math.min(1, 0.5 + C0 * readProp(dv, base + pmap.f_dc_0.off, pmap.f_dc_0.typ)));
+        g = Math.max(0, Math.min(1, 0.5 + C0 * readProp(dv, base + pmap.f_dc_1.off, pmap.f_dc_1.typ)));
+        b = Math.max(0, Math.min(1, 0.5 + C0 * readProp(dv, base + pmap.f_dc_2.off, pmap.f_dc_2.typ)));
+      } else if (hasRGB) {
+        const sc = pmap.red.typ.includes('float') ? 1.0 : (1.0 / 255.0);
+        r = Math.max(0, Math.min(1, readProp(dv, base + pmap.red.off, pmap.red.typ) * sc));
+        g = Math.max(0, Math.min(1, readProp(dv, base + pmap.green.off, pmap.green.typ) * sc));
+        b = Math.max(0, Math.min(1, readProp(dv, base + pmap.blue.off, pmap.blue.typ) * sc));
+      }
+
+      let sx = 0.02, sy = 0.02, sz = 0.02;
+      if (hasScale) {
+        sx = Math.exp(Math.max(-9, Math.min(2.5, readProp(dv, base + pS0.off, pS0.typ))));
+        sy = Math.exp(Math.max(-9, Math.min(2.5, readProp(dv, base + pS1.off, pS1.typ))));
+        sz = Math.exp(Math.max(-9, Math.min(2.5, readProp(dv, base + pS2.off, pS2.typ))));
+      }
+      let qw = 1, qx = 0, qy = 0, qz = 0;
+      if (hasRot) {
+        const rw = readProp(dv, base + pmap.rot_0.off, pmap.rot_0.typ);
+        const rx = readProp(dv, base + pmap.rot_1.off, pmap.rot_1.typ);
+        const ry = readProp(dv, base + pmap.rot_2.off, pmap.rot_2.typ);
+        const rz = readProp(dv, base + pmap.rot_3.off, pmap.rot_3.typ);
+        // Apply R_x(180 deg) quaternion q_x=(0,1,0,0): q_gl = q_x * q_ply = (-rx, rw, -rz, ry)
+        const tw = -rx, tx = rw, ty = -rz, tz = ry;
+        const ql = Math.hypot(tw, tx, ty, tz) || 1;
+        qw = tw / ql; qx = tx / ql; qy = ty / ql; qz = tz / ql;
+      }
+
+      // Rotation matrix R(q) * diag(sx, sy, sz) -> M, then Sigma = M * M^T
+      const r00 = (1 - 2 * (qy * qy + qz * qz)) * sx;
+      const r01 = (2 * (qx * qy - qw * qz)) * sy;
+      const r02 = (2 * (qx * qz + qw * qy)) * sz;
+      const r10 = (2 * (qx * qy + qw * qz)) * sx;
+      const r11 = (1 - 2 * (qx * qx + qz * qz)) * sy;
+      const r12 = (2 * (qy * qz - qw * qx)) * sz;
+      const r20 = (2 * (qx * qz - qw * qy)) * sx;
+      const r21 = (2 * (qy * qz + qw * qx)) * sy;
+      const r22 = (1 - 2 * (qx * qx + qy * qy)) * sz;
+
+      const s00 = r00 * r00 + r01 * r01 + r02 * r02;
+      const s01 = r00 * r10 + r01 * r11 + r02 * r12;
+      const s02 = r00 * r20 + r01 * r21 + r02 * r22;
+      const s11 = r10 * r10 + r11 * r11 + r12 * r12;
+      const s12 = r10 * r20 + r11 * r21 + r12 * r22;
+      const s22 = r20 * r20 + r21 * r21 + r22 * r22;
+
+      const o4 = k * 4, o3 = k * 3;
+      xyzOut[o3] = px; xyzOut[o3 + 1] = py; xyzOut[o3 + 2] = pz;
+      dataPosA[o4] = px; dataPosA[o4 + 1] = py; dataPosA[o4 + 2] = pz; dataPosA[o4 + 3] = alpha;
+      dataCol[o4] = r; dataCol[o4 + 1] = g; dataCol[o4 + 2] = b; dataCol[o4 + 3] = 1.0;
+      dataCovA[o4] = s00; dataCovA[o4 + 1] = s01; dataCovA[o4 + 2] = s02; dataCovA[o4 + 3] = s11;
+      dataCovB[o4] = s12; dataCovB[o4 + 1] = s22;
+
+      if (k % sampleStep === 0 && pz < -0.5 && pz > -35.0) {
+        xs.push(px); ys.push(py); zs.push(pz);
+      }
+    }
+
+    xs.sort((a, b) => a - b); ys.sort((a, b) => a - b); zs.sort((a, b) => a - b);
+    const med = (arr, def) => arr.length ? arr[arr.length >> 1] : def;
+    const cx = med(xs, 0), cy = med(ys, 0), cz = med(zs, -6.5);
+    const q75 = zs.length ? Math.abs(zs[Math.floor(zs.length * 0.25)] - zs[Math.floor(zs.length * 0.75)]) : 6.0;
+    return { N, totalV, texW, texH, dataPosA, dataCol, dataCovA, dataCovB, xyzOut, center: [cx, cy, cz], radius: Math.max(3.5, Math.min(18.0, q75 * 0.9)) };
+  }
+
+  function uploadScene(parsed) {
+    splatCount = parsed.N;
+    posXYZ = parsed.xyzOut;
+    sortedIdx = new Uint32Array(splatCount);
+    depthKeys = new Uint16Array(splatCount);
+    for (let i = 0; i < splatCount; i++) sortedIdx[i] = i;
+    lastSortDir = [99, 99, 99];
+
+    const uploadTex = (unit, tex, arr) => {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, parsed.texW, parsed.texH, 0, gl.RGBA, gl.FLOAT, arr);
+    };
+    uploadTex(0, texPosA, parsed.dataPosA);
+    uploadTex(1, texCol, parsed.dataCol);
+    uploadTex(2, texCovA, parsed.dataCovA);
+    uploadTex(3, texCovB, parsed.dataCovB);
+
+    sceneCenter = parsed.center;
+    sceneRadius = parsed.radius;
+    window.setPreset('orig');
+    overlay.classList.add('hide');
+    btnDl.href = '/sharp3d/files/' + encodeURIComponent(currentFile);
+    btnDl.style.display = 'inline-block';
+    hudStats.textContent = `${currentFile} | ${(parsed.N/1000).toFixed(0)}k / ${(parsed.totalV/1000).toFixed(0)}k splats`;
+  }
+
+  async function loadPlyFile(filename) {
+    currentFile = filename;
+    document.getElementById('btnScene0').classList.toggle('active', filename === 'slot6_lot_3cars.ply');
+    document.getElementById('btnScene1').classList.toggle('active', filename === 'slot6_lot_redsuv_stalls.ply');
+    overlay.classList.remove('hide');
+    ovTitle.textContent = '下載並解析 3DGS 模型中...';
+    ovDesc.innerHTML = '檔案：<code>' + filename + '</code>';
+    ovProg.style.width = '18%';
+    try {
+      const resp = await fetch('/sharp3d/files/' + encodeURIComponent(filename), { cache: 'no-store' });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const total = parseInt(resp.headers.get('content-length') || '0', 10);
+      let buf;
+      if (resp.body && total > 0) {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let got = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          got += value.byteLength;
+          ovProg.style.width = Math.min(82, Math.round(15 + 67 * (got / total))) + '%';
+          ovDesc.textContent = `下載 ${filename}：${(got / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`;
+        }
+        const merged = new Uint8Array(got);
+        let pos = 0;
+        for (const c of chunks) { merged.set(c, pos); pos += c.byteLength; }
+        buf = merged.buffer;
+      } else {
+        buf = await resp.arrayBuffer();
+      }
+      ovProg.style.width = '88%';
+      ovDesc.textContent = '建立 3D 高斯協方差矩陣與 GPU 紋理中...';
+      await new Promise(r => setTimeout(r, 20));
+      const maxSplats = parseInt(selCap.value, 10) || 400000;
+      const parsed = parse3DGSPLY(buf, maxSplats);
+      ovProg.style.width = '100%';
+      uploadScene(parsed);
+    } catch (err) {
+      ovTitle.textContent = '⏳ 等待 L4 產生 .ply 模型';
+      ovDesc.innerHTML = `目前尚未找到 <code>${filename}</code>（${err.message}）。L4 完成後將自動載入，本頁每 10 秒自動檢查一次。`;
+      ovProg.style.width = '0%';
+    }
+  }
+
+  let availablePlys = [];
+  let waitTimer = null;
+  window.pollAndLoad = async (force) => {
+    try {
+      const r = await fetch('/api/sharp3d/list', { cache: 'no-store' });
+      const data = await r.json();
+      const plys = (data.files || []).filter(f => f.ext === '.ply');
+      availablePlys = plys.map(f => f.name);
+      const extras = availablePlys.filter(n => n !== 'slot6_lot_3cars.ply' && n !== 'slot6_lot_redsuv_stalls.ply');
+      if (extras.length > 0) {
+        selExtra.style.display = 'inline-block';
+        selExtra.innerHTML = '<option value="">其他 PLY...</option>' + extras.map(n => `<option value="${n}">${n}</option>`).join('');
+      }
+      if (availablePlys.length > 0) {
+        if (waitTimer) { clearInterval(waitTimer); waitTimer = null; }
+        const target = availablePlys.includes(currentFile) ? currentFile : availablePlys[0];
+        if (force || splatCount === 0) await loadPlyFile(target);
+      } else {
+        ovTitle.textContent = '⏳ L4 正在產生 Slot 6 3DGS 模型 (.ply)';
+        ovDesc.innerHTML = '目前 <code>sharp_3d_models/</code> 尚無 <code>.ply</code> 檔案。雲端 L4 完成後將自動載入 3D 停車場，無須手動重整。';
+        ovProg.style.width = '10%';
+        if (!waitTimer) waitTimer = setInterval(() => window.pollAndLoad(false), 10000);
+      }
+    } catch (e) {
+      ovTitle.textContent = '無法連線至區網清單 API';
+      ovDesc.textContent = String(e);
+    }
+  };
+  window.selectScene = (name) => loadPlyFile(name);
+  window.reloadCurrent = () => { if (availablePlys.includes(currentFile)) loadPlyFile(currentFile); };
+
+  // Pointer + Touch Orbit / Pan / Zoom
+  const ptrs = new Map();
+  let lastPinchDist = 0, lastPinchMid = null;
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('pointerdown', e => {
+    canvas.setPointerCapture(e.pointerId);
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, btn: e.button });
+    if (ptrs.size === 2) {
+      const [a, b] = [...ptrs.values()];
+      lastPinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+      lastPinchMid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5];
+    }
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (!ptrs.has(e.pointerId)) return;
+    const prev = ptrs.get(e.pointerId);
+    const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, btn: prev.btn });
+
+    if (ptrs.size === 1) {
+      if (prev.btn === 2 || e.shiftKey) {
+        const vp = buildViewProj(canvas.width || 1, canvas.height || 1);
+        const k = cam.dist * 0.0016;
+        cam.tx -= (vp.right[0] * dx - vp.up[0] * dy) * k;
+        cam.ty -= (vp.right[1] * dx - vp.up[1] * dy) * k;
+        cam.tz -= (vp.right[2] * dx - vp.up[2] * dy) * k;
+      } else {
+        cam.yaw -= dx * 0.0065;
+        cam.pitch = Math.max(-1.48, Math.min(1.48, cam.pitch + dy * 0.0065));
+      }
+    } else if (ptrs.size === 2) {
+      const [a, b] = [...ptrs.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      const mid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5];
+      if (lastPinchDist > 4) {
+        cam.dist = Math.max(0.6, Math.min(60.0, cam.dist * (lastPinchDist / Math.max(4, d))));
+      }
+      if (lastPinchMid) {
+        const pdx = mid[0] - lastPinchMid[0], pdy = mid[1] - lastPinchMid[1];
+        const vp = buildViewProj(canvas.width || 1, canvas.height || 1);
+        const k = cam.dist * 0.0016;
+        cam.tx -= (vp.right[0] * pdx - vp.up[0] * pdy) * k;
+        cam.ty -= (vp.right[1] * pdx - vp.up[1] * pdy) * k;
+        cam.tz -= (vp.right[2] * pdx - vp.up[2] * pdy) * k;
+      }
+      lastPinchDist = d;
+      lastPinchMid = mid;
+    }
+  });
+  const endPtr = e => { ptrs.delete(e.pointerId); if (ptrs.size < 2) { lastPinchDist = 0; lastPinchMid = null; } };
+  canvas.addEventListener('pointerup', endPtr);
+  canvas.addEventListener('pointercancel', endPtr);
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    cam.dist = Math.max(0.6, Math.min(60.0, cam.dist * Math.exp(e.deltaY * 0.0012)));
+  }, { passive: false });
+
+  let frames = 0, lastFpsTs = performance.now();
+  function renderLoop(now) {
+    requestAnimationFrame(renderLoop);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(window.innerWidth * dpr));
+    const h = Math.max(1, Math.floor(window.innerHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+      gl.viewport(0, 0, w, h);
+    }
+    gl.clearColor(0.035, 0.047, 0.086, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (!splatCount) return;
+
+    const { view, proj, fxPx, fyPx } = buildViewProj(w, h);
+    sortSplats(view);
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(prog);
+    gl.bindVertexArray(vao);
+    gl.uniformMatrix4fv(uLoc.view, false, view);
+    gl.uniformMatrix4fv(uLoc.proj, false, proj);
+    gl.uniform2f(uLoc.focal, fxPx, fyPx);
+    gl.uniform2f(uLoc.viewport, w, h);
+    gl.uniform1f(uLoc.splatScale, splatScale);
+    gl.uniform1f(uLoc.gammaPow, gammaMode === 0 ? 1.0 : (gammaMode === 1 ? (1.0 / 2.2) : 1.25));
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, splatCount);
+
+    frames++;
+    if (now - lastFpsTs >= 1000) {
+      const fps = Math.round(frames * 1000 / (now - lastFpsTs));
+      hudStats.textContent = `${currentFile} | ${(splatCount/1000).toFixed(0)}k splats | ${fps} FPS`;
+      frames = 0; lastFpsTs = now;
+    }
+  }
+
+  window.pollAndLoad(true);
+  requestAnimationFrame(renderLoop);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/api/sharp3d/list")
+async def api_sharp3d_list() -> JSONResponse:
+    files = _sharp3d_list_files()
+    return JSONResponse(
+        {
+            "ok": True,
+            "viewerReady": any(f["name"] == "slot6_sharp_3d_viewer.html" for f in files),
+            "plyCount": sum(1 for f in files if f["ext"] == ".ply"),
+            "files": files,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/sharp3d", response_class=HTMLResponse)
+@app.get("/sharp3d/", response_class=HTMLResponse)
+async def sharp3d_viewer_page() -> HTMLResponse:
+    SHARP3D_DIR.mkdir(parents=True, exist_ok=True)
+    root = SHARP3D_DIR.resolve()
+    viewer_path = (root / "slot6_sharp_3d_viewer.html").resolve()
+    try:
+        viewer_path.relative_to(root)
+    except ValueError:
+        return HTMLResponse(_render_sharp3d_waiting_html(), headers={"Cache-Control": "no-store"})
+    if viewer_path.exists() and viewer_path.is_file():
+        return HTMLResponse(
+            viewer_path.read_text(encoding="utf-8", errors="replace"),
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+    return HTMLResponse(
+        _render_sharp3d_waiting_html(),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@app.get("/sharp3d/gs", response_class=HTMLResponse)
+async def sharp3d_gs_viewer_page() -> HTMLResponse:
+    return HTMLResponse(SHARP3D_GS_HTML, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
+
+
+@app.get("/sharp3d/files/{filename}")
+async def sharp3d_file(filename: str) -> Response:
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or not SHARP3D_NAME_RE.fullmatch(filename)
+    ):
+        return JSONResponse({"ok": False, "error": "Invalid filename"}, status_code=400)
+    ext = Path(filename).suffix.lower()
+    if ext not in SHARP3D_ALLOWED_EXTS:
+        return JSONResponse({"ok": False, "error": "Extension not allowed"}, status_code=400)
+    root = SHARP3D_DIR.resolve()
+    fpath = (root / filename).resolve()
+    try:
+        fpath.relative_to(root)
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "Path outside SHARP3D_DIR"}, status_code=400)
+    if not fpath.exists() or not fpath.is_file():
+        return JSONResponse({"ok": False, "error": "File not found"}, status_code=404)
+    media_type = SHARP3D_MEDIA_TYPES.get(ext, "application/octet-stream")
+    return FileResponse(path=str(fpath), media_type=media_type, headers={"Cache-Control": "no-store"})
+
+
+BEV3D_HTML = r"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>🧊 Live BEV 3D Voxel — PS5 AI Studio</title>
+<style>
+:root{
+  --bg:#060b14;--panel:#0c1424;--bd:#1e304d;--txt:#e2e8f0;--mut:#94a3b8;
+  --cyan:#22d3ee;--green:#22c55e;--amber:#f59e0b;--red:#f87171;--mag:#e879f9;
+}
+*{box-sizing:border-box;margin:0;padding:0;}
+html,body{width:100%;height:100%;background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;overflow:hidden;}
+.app{display:flex;flex-direction:column;width:100%;height:100%;}
+.topbar{
+  display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:7px 10px;
+  background:rgba(10,17,31,.96);border-bottom:1px solid var(--bd);flex-shrink:0;
+}
+body.embed .nav-full{display:none !important;}
+.brand{font-weight:900;font-size:13.5px;color:#cffafe;letter-spacing:.2px;white-space:nowrap;}
+.nav-link{
+  text-decoration:none;background:#101d34;border:1px solid #284166;color:#cbd5e1;
+  border-radius:7px;padding:4px 9px;font-size:11.5px;font-weight:800;white-space:nowrap;
+}
+.nav-link:hover{background:#182b4d;color:#fff;border-color:var(--cyan);}
+.pill{
+  display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;
+  font-size:11px;font-weight:800;border:1px solid #243859;background:#091224;color:#cbd5e1;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;white-space:nowrap;
+}
+.pill.live{border-color:rgba(34,197,94,.55);background:rgba(20,83,45,.32);color:#86efac;}
+.pill.idle{border-color:rgba(245,158,11,.5);background:rgba(120,53,15,.28);color:#fde68a;}
+.pill.err{border-color:rgba(248,113,113,.55);background:rgba(127,29,29,.35);color:#fecaca;}
+.spacer{flex:1;}
+.ctrlbar{
+  display:flex;align-items:center;flex-wrap:wrap;gap:5px;padding:6px 10px;
+  background:#091120;border-bottom:1px solid #16253f;flex-shrink:0;
+}
+.btn{
+  background:#122038;border:1px solid #294166;color:#e2e8f0;border-radius:7px;
+  padding:4px 9px;font-size:11.5px;font-weight:800;cursor:pointer;white-space:nowrap;
+  transition:background .12s,border-color .12s;
+}
+.btn:hover{background:#1a2f52;border-color:#38bdf8;}
+.btn.on{background:#0c4a6e;border-color:var(--cyan);color:#e0f2fe;}
+.stage{position:relative;flex:1;min-height:180px;overflow:hidden;background:radial-gradient(circle at 50% 42%,#0e192e 0%,#050912 78%);}
+#bevCanvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab;}
+#bevCanvas.dragging{cursor:grabbing;}
+.hud-bl{
+  position:absolute;left:10px;bottom:10px;display:flex;flex-wrap:wrap;gap:5px;pointer-events:none;
+}
+.hud-tr{
+  position:absolute;right:10px;top:10px;display:flex;flex-direction:column;align-items:flex-end;gap:4px;pointer-events:none;
+}
+.hud-chip{
+  background:rgba(7,13,25,.84);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+  border:1px solid rgba(45,70,112,.75);border-radius:7px;padding:3px 8px;
+  font-size:10.5px;font-weight:700;color:#cbd5e1;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;
+}
+.hint-overlay{
+  position:absolute;left:10px;top:10px;background:rgba(7,13,25,.76);border:1px solid rgba(38,60,96,.65);
+  border-radius:7px;padding:3px 8px;font-size:10.5px;color:#94a3b8;pointer-events:none;
+}
+.legend{
+  display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;padding:7px 12px;
+  background:#0a1222;border-top:1px solid var(--bd);flex-shrink:0;
+}
+.lg-title{font-size:10.5px;font-weight:900;color:#7dd3fc;letter-spacing:.4px;padding-right:6px;border-right:1px solid #223454;}
+.lg-item{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;color:#dce6f2;white-space:nowrap;}
+.lg-sw{width:13px;height:13px;border-radius:3px;flex-shrink:0;border:1px solid rgba(255,255,255,.28);}
+.lg-sw.hollow{background:#060b14;border:2px solid #22c55e;}
+.lg-en{color:#8fa6c2;font-size:10px;font-weight:700;}
+@media(max-width:680px){
+  .hint-overlay{display:none;}
+  .legend{gap:4px 8px;padding:5px 8px;}
+  .lg-item{font-size:10px;}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar nav-full">
+    <a class="nav-link" href="/">← 主控制台</a>
+    <a class="nav-link" href="/scoreboard" style="border-color:#38bdf8;color:#e0f2fe;">🏆 30分計分板</a>
+    <a class="nav-link" href="/sharp3d" style="border-color:#34d399;color:#d1fae5;">✨ SHARP 3D</a>
+    <span class="brand">🧊 Live BEV 3D Voxel（112×64×8 · 25cm + FlashOcc-M4）</span>
+    <div class="spacer"></div>
+    <span class="pill idle" id="topStatePill">⚪ 連線中...</span>
+    <span class="pill" id="topGpuPill">GPU -- ms</span>
+    <span class="pill" id="topAnePill">FlashOcc ANE --</span>
+  </div>
+
+  <div class="ctrlbar">
+    <button type="button" class="btn on" id="btnMode3d" onclick="setViewMode('3d')">🧊 3D 立體</button>
+    <button type="button" class="btn" id="btnMode2d" onclick="setViewMode('2d')">🦅 2D 鳥瞰</button>
+    <button type="button" class="btn" onclick="resetCamera()">🎯 重置視角</button>
+    <button type="button" class="btn on" id="btnOverhead" onclick="toggleOverhead()">🏢 高架頂層: ON</button>
+    <button type="button" class="btn on" id="btnArcs" onclick="toggleArcs()">↪ DWA 路徑弧: ON</button>
+    <button type="button" class="btn" id="btnPause" onclick="togglePause()">⏸ 暫停</button>
+    <div class="spacer"></div>
+    <span class="pill idle" id="embStatePill">⚪ 連線中</span>
+    <span class="pill" id="embGpuPill">GPU -- ms</span>
+    <span class="pill" id="embAnePill">ANE --</span>
+    <span class="pill" id="embFpsPill">-- Hz</span>
+  </div>
+
+  <div class="stage" id="stage">
+    <canvas id="bevCanvas"></canvas>
+    <div class="hint-overlay" id="hintBox">左鍵拖曳旋轉 • 滾輪縮放 • 右鍵 / Shift+拖曳平移</div>
+    <div class="hud-tr">
+      <span class="hud-chip" id="hudVer">BEV -- | Sidecar --</span>
+      <span class="hud-chip" id="hudCounts">Static -- | Road -- | Dyn -- | Ov --</span>
+      <span class="hud-chip" id="hudClear">Fwd --m | L --m | R --m | Rev --m</span>
+    </div>
+    <div class="hud-bl">
+      <span class="hud-chip" id="hudEngine">Renderer: init...</span>
+      <span class="hud-chip" id="hudFlashOcc">FlashOcc: cars -- | stripes -- | poles --</span>
+      <span class="hud-chip" id="hudMeta">Range: -12..+32m × ±12m (8×0.35m zMask)</span>
+    </div>
+  </div>
+
+  <!-- Color Legend Swatch Bar (Exact RGB match to 3D voxel shader, Traditional Chinese + English) -->
+  <div class="legend" aria-label="BEV 3D 色彩圖例">
+    <span class="lg-title">圖例 LEGEND</span>
+    <span class="lg-item"><span class="lg-sw" style="background:#29593e;"></span>可行駛路面 <span class="lg-en">Road</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#f8fafc;"></span>停車白線 <span class="lg-en">Stripe (49)</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#22d3ee;"></span>已走軌跡 <span class="lg-en">Walked (48)</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#f95738;"></span>靜態障礙/車輛 <span class="lg-en">Static/Car</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#f59e0b;"></span>動態目標 <span class="lg-en">Dynamic</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#14b8a6;"></span>低矮路緣 <span class="lg-en">Low Curb</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#8b5cf6;"></span>建物先驗 <span class="lg-en">Building</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#e879f9;"></span>鐵網/接觸鎖定 <span class="lg-en">Fence/L5</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:rgba(56,189,248,.65);"></span>高架頂層 <span class="lg-en">Overhead</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#2563eb;"></span>水域 <span class="lg-en">Water</span></span>
+    <span class="lg-item"><span class="lg-sw hollow"></span>自車 <span class="lg-en">Ego 2×4.5m</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#080e1a;border-color:#64748b;"></span>未觀測 <span class="lg-en">Unseen</span></span>
+  </div>
+</div>
+
+<script>
+(() => {
+  const params = new URLSearchParams(window.location.search);
+  const isEmbed = params.get('embed') === '1';
+  if (isEmbed) document.body.classList.add('embed');
+
+  // Hide duplicate pills in full mode (topbar already shows them)
+  if (!isEmbed) {
+    ['embStatePill', 'embGpuPill', 'embAnePill'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.style.display = 'none';
+    });
+  }
+
+  // Exact BEV V3.6/V3.7/V3.8a 112x64 dual-resolution cell geometry (matches V3MetalBEVOccupancySensor.swift!)
+  const BEV_H = 112, BEV_W = 64, Z_BINS = 8, DZ_M = 0.35;
+  const ROW_FWD = new Float32Array(BEV_H);
+  const ROW_DFWD = new Float32Array(BEV_H);
+  const COL_LAT = new Float32Array(BEV_W);
+  const COL_DLAT = new Float32Array(BEV_W);
+  for (let r = 0; r < 48; r++) { ROW_FWD[r] = 32.0 - (r + 0.5) * 0.50; ROW_DFWD[r] = 0.50; }
+  for (let r = 0; r < 48; r++) { ROW_FWD[48 + r] = 8.0 - (r + 0.5) * 0.25; ROW_DFWD[48 + r] = 0.25; }
+  for (let r = 0; r < 16; r++) { ROW_FWD[96 + r] = -4.0 - (r + 0.5) * 0.50; ROW_DFWD[96 + r] = 0.50; }
+  for (let c = 0; c < 8; c++)  { COL_LAT[c] = -12.0 + (c + 0.5) * 0.75; COL_DLAT[c] = 0.75; }
+  for (let c = 0; c < 48; c++) { COL_LAT[8 + c] = -6.0 + (c + 0.5) * 0.25; COL_DLAT[8 + c] = 0.25; }
+  for (let c = 0; c < 8; c++)  { COL_LAT[56 + c] = 6.0 + (c + 0.5) * 0.75; COL_DLAT[56 + c] = 0.75; }
+
+  const FWD_CURVS = [-0.26, -0.17, -0.085, 0.0, 0.085, 0.17, 0.26];
+  const REV_CURVS = [-0.18, 0.0, 0.18];
+
+  // Camera state (Z-up right-handed: +X right, +Y forward, +Z up)
+  const DEF_3D = { yaw: -0.40, pitch: 0.70, dist: 23.5, tx: 0.0, ty: 6.5, tz: 0.3 };
+  const DEF_2D = { yaw: 0.0, pitch: 1.568, dist: 37.5, tx: 0.0, ty: 8.5, tz: 0.0 };
+  const cam = Object.assign({}, DEF_3D);
+  const camTarget = Object.assign({}, DEF_3D);
+  let viewMode = '3d';
+  let showOverhead = true;
+  let showArcs = true;
+  let paused = false;
+  let hostVisible = true;
+
+  // Live BEV state
+  let latestGrid = new Uint8Array(BEV_H * BEV_W);
+  let latestParallax = null;
+  let latestZMask = null;
+  let latestGridH = BEV_H, latestGridW = BEV_W;
+  let latestDzM = DZ_M;
+  let latestSnap = null;
+  let meshDirty = true;
+  let pollInFlight = false;
+  let lastFetchOkTs = 0;
+  let pollRateEma = 0;
+  let lastPollTs = 0;
+
+  // Fast base64 decoder -> Uint8Array
+  function decodeB64(b64) {
+    if (typeof b64 !== 'string' || b64.length < 4) return null;
+    try {
+      const bin = atob(b64);
+      const n = bin.length;
+      const out = new Uint8Array(n);
+      for (let i = 0; i < n; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Exact u8_v37 + optional 8-bit zMask -> color & vertical span [z0, z1] (8 layers x 0.35m = 2.80m)
+  function classifyCell(code, par, zm, dz) {
+    if (code === 0) return null;
+    let r = 0.4, g = 0.4, b = 0.4, a = 1.0;
+    let z0 = 0.0, z1 = 0.06, is3d = false, isOverhead = false;
+
+    if (code <= 47) {
+      // Road free-space (1..47) -> #29593e shaded by intensity
+      const t = (code - 1) / 46.0;
+      r = 0.11 + 0.09 * t; g = 0.25 + 0.17 * t; b = 0.18 + 0.11 * t;
+      z0 = 0.0; z1 = 0.05;
+    } else if (code === 48) {
+      // Walked flat trail (48) -> cyan #22d3ee
+      r = 0.133; g = 0.827; b = 0.933;
+      z0 = 0.0; z1 = 0.09;
+    } else if (code === 49) {
+      // White painted parking stripe (49) -> crisp pure white #f8fafc
+      r = 0.973; g = 0.980; b = 0.988;
+      z0 = 0.0; z1 = 0.10;
+    } else if (code <= 99) {
+      // Static 3D obstacle / parked car / pole (50..99) -> vivid orange-red #f95738 (magenta accent on parallax)
+      const t = (code - 50) / 49.0;
+      const layers = Math.max(1, Math.min(6, 1 + Math.round(t * 5.0)));
+      if (par > 0) {
+        r = 0.910; g = 0.475; b = 0.976;
+      } else {
+        r = 0.92 + 0.07 * t; g = 0.28 + 0.14 * t; b = 0.19 + 0.07 * t;
+      }
+      z0 = 0.0; z1 = layers * dz; is3d = true;
+    } else if (code <= 149) {
+      // Dynamic vehicle / pedestrian (100..149) -> amber-gold #f59e0b
+      const t = (code - 100) / 49.0;
+      const layers = Math.max(2, Math.min(5, 2 + Math.round(t * 3.0)));
+      r = 0.961; g = 0.620 + 0.18 * t; b = 0.043;
+      z0 = 0.0; z1 = layers * dz; is3d = true;
+    } else if (code <= 199) {
+      // Water hazard (150..199) -> cobalt blue #2563eb
+      const t = (code - 150) / 49.0;
+      r = 0.12 + 0.06 * t; g = 0.34 + 0.14 * t; b = 0.88 + 0.10 * t;
+      z0 = -0.04; z1 = 0.05;
+    } else if (code <= 219) {
+      // Minimap building prior (200..219) -> violet #8b5cf6
+      const t = (code - 200) / 19.0;
+      const layers = 5 + Math.round(t * 2.0);
+      r = 0.545; g = 0.361; b = 0.965;
+      z0 = 0.0; z1 = layers * dz; is3d = true;
+    } else if (code <= 229) {
+      // Low curb / planter sub-bin (220..229) -> teal #14b8a6
+      r = 0.078; g = 0.722; b = 0.651;
+      z0 = 0.0; z1 = dz; is3d = true;
+    } else if (code <= 244) {
+      // Overhead pass-through ceiling (230..244) -> translucent sky blue #38bdf8 at layers 6..7
+      r = 0.220; g = 0.741; b = 0.973; a = 0.32;
+      z0 = 6 * dz; z1 = 8 * dz; is3d = true; isOverhead = true;
+    } else {
+      // L5 contact / parallax fence lock (245..255) -> vivid electric magenta #e879f9
+      const t = (code - 245) / 10.0;
+      const layers = 4 + Math.round(t * 2.0);
+      r = 0.910; g = 0.475; b = 0.976;
+      z0 = 0.0; z1 = layers * dz; is3d = true;
+    }
+
+    // If explicit 8-bit voxel zMask is present, honor exact bit-span [lowBit..highBit]
+    if (zm && zm > 0 && is3d) {
+      let lo = 7, hi = 0;
+      for (let bit = 0; bit < 8; bit++) {
+        if ((zm & (1 << bit)) !== 0) {
+          if (bit < lo) lo = bit;
+          if (bit > hi) hi = bit;
+        }
+      }
+      if (hi >= lo) {
+        z0 = lo * dz;
+        z1 = (hi + 1) * dz;
+      }
+    }
+    return { r, g, b, a, z0, z1, is3d, isOverhead };
+  }
+
+  // Matrix math (column-major 4x4)
+  function mat4Mul(a, b, out) {
+    for (let col = 0; col < 4; col++) {
+      const b0 = b[col * 4], b1 = b[col * 4 + 1], b2 = b[col * 4 + 2], b3 = b[col * 4 + 3];
+      out[col * 4]     = a[0] * b0 + a[4] * b1 + a[8]  * b2 + a[12] * b3;
+      out[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9]  * b2 + a[13] * b3;
+      out[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+      out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    return out;
+  }
+
+  function buildMVP(aspect) {
+    const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+    const ex = cam.tx + cam.dist * cp * sy;
+    const ey = cam.ty - cam.dist * cp * cy;
+    const ez = cam.tz + cam.dist * sp;
+
+    // Forward F = normalize(target - eye)
+    let fx = cam.tx - ex, fy = cam.ty - ey, fz = cam.tz - ez;
+    const fl = Math.hypot(fx, fy, fz) || 1.0;
+    fx /= fl; fy /= fl; fz /= fl;
+
+    // Gimbal-lock-free rotated Up U
+    const ux = -sy * sp, uy = cy * sp, uz = cp;
+    // Right R = normalize(cross(F, U))
+    let rx = fy * uz - fz * uy, ry = fz * ux - fx * uz, rz = fx * uy - fy * ux;
+    const rl = Math.hypot(rx, ry, rz) || 1.0;
+    rx /= rl; ry /= rl; rz /= rl;
+    // TrueUp TU = cross(R, F)
+    const tux = ry * fz - rz * fy, tuy = rz * fx - rx * fz, tuz = rx * fy - ry * fx;
+
+    const V = new Float32Array([
+      rx, tux, -fx, 0,
+      ry, tuy, -fy, 0,
+      rz, tuz, -fz, 0,
+      -(rx * ex + ry * ey + rz * ez),
+      -(tux * ex + tuy * ey + tuz * ez),
+      (fx * ex + fy * ey + fz * ez),
+      1,
+    ]);
+    const fovY = 46.0 * Math.PI / 180.0;
+    const f = 1.0 / Math.tan(fovY * 0.5);
+    const near = 0.25, far = 220.0;
+    const nf = 1.0 / (near - far);
+    const P = new Float32Array([
+      f / Math.max(0.2, aspect), 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, 2 * far * near * nf, 0,
+    ]);
+    return mat4Mul(P, V, new Float32Array(16));
+  }
+
+  // ============================================================================
+  // WebGL1/2 Zero-GC Voxel Mesh Renderer (with Automatic Canvas2D 3D Fallback)
+  // ============================================================================
+  const canvas = document.getElementById('bevCanvas');
+  const stage = document.getElementById('stage');
+  let gl = null;
+  let ctx2d = null;
+  let useWebGL = false;
+  try {
+    gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' })
+      || canvas.getContext('webgl', { antialias: true, alpha: false });
+  } catch (_) { gl = null; }
+  if (gl) {
+    useWebGL = true;
+    document.getElementById('hudEngine').textContent = 'Renderer: WebGL GPU 60fps';
+  } else {
+    ctx2d = canvas.getContext('2d');
+    document.getElementById('hudEngine').textContent = 'Renderer: Canvas2D 3D Fallback';
+  }
+
+  // Reusable flat vertex buffers: stride = 7 floats [x, y, z, r, g, b, a]
+  const STRIDE = 7;
+  const MAX_OPAQUE_VERTS = 240000;
+  const MAX_TRANS_VERTS = 220000;
+  const MAX_LINE_VERTS = 8192;
+  const opaqueBuf = new Float32Array(MAX_OPAQUE_VERTS * STRIDE);
+  const transBuf = new Float32Array(MAX_TRANS_VERTS * STRIDE);
+  const lineBuf = new Float32Array(MAX_LINE_VERTS * STRIDE);
+  let opaqueCount = 0, transCount = 0, lineCount = 0;
+
+  // WebGL program & buffers
+  let prog = null, aPosLoc = -1, aColLoc = -1, uMvpLoc = null;
+  let glOpaqueVbo = null, glTransVbo = null, glLineVbo = null;
+
+  if (useWebGL) {
+    const vsSrc = `
+      attribute vec3 aPos;
+      attribute vec4 aCol;
+      uniform mat4 uMvp;
+      varying vec4 vCol;
+      void main() {
+        gl_Position = uMvp * vec4(aPos, 1.0);
+        vCol = aCol;
+      }`;
+    const fsSrc = `
+      precision mediump float;
+      varying vec4 vCol;
+      void main() { gl_FragColor = vCol; }`;
+    const compile = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      return sh;
+    };
+    prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(prog);
+    aPosLoc = gl.getAttribLocation(prog, 'aPos');
+    aColLoc = gl.getAttribLocation(prog, 'aCol');
+    uMvpLoc = gl.getUniformLocation(prog, 'uMvp');
+
+    glOpaqueVbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, glOpaqueVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, opaqueBuf.byteLength, gl.DYNAMIC_DRAW);
+
+    glTransVbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, glTransVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, transBuf.byteLength, gl.DYNAMIC_DRAW);
+
+    glLineVbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, glLineVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, lineBuf.byteLength, gl.DYNAMIC_DRAW);
+  }
+
+  function pushTri(buf, cnt, maxC, x0,y0,z0, x1,y1,z1, x2,y2,z2, r,g,b,a) {
+    if (cnt + 3 > maxC) return cnt;
+    let o = cnt * STRIDE;
+    buf[o]=x0; buf[o+1]=y0; buf[o+2]=z0; buf[o+3]=r; buf[o+4]=g; buf[o+5]=b; buf[o+6]=a; o+=7;
+    buf[o]=x1; buf[o+1]=y1; buf[o+2]=z1; buf[o+3]=r; buf[o+4]=g; buf[o+5]=b; buf[o+6]=a; o+=7;
+    buf[o]=x2; buf[o+1]=y2; buf[o+2]=z2; buf[o+3]=r; buf[o+4]=g; buf[o+5]=b; buf[o+6]=a;
+    return cnt + 3;
+  }
+
+  function pushQuad(buf, cnt, maxC, x0,y0,z0, x1,y1,z1, x2,y2,z2, x3,y3,z3, r,g,b,a) {
+    cnt = pushTri(buf, cnt, maxC, x0,y0,z0, x1,y1,z1, x2,y2,z2, r,g,b,a);
+    return pushTri(buf, cnt, maxC, x0,y0,z0, x2,y2,z2, x3,y3,z3, r,g,b,a);
+  }
+
+  function pushBox(buf, cnt, maxC, x0, y0, z0, x1, y1, z1, r, g, b, a, topOnly) {
+    // Top face (+Z, 1.00 brightness)
+    cnt = pushQuad(buf, cnt, maxC, x0,y0,z1, x1,y0,z1, x1,y1,z1, x0,y1,z1, r, g, b, a);
+    if (topOnly) return cnt;
+    // South (-Y, 0.64), North (+Y, 0.80), West (-X, 0.58), East (+X, 0.76)
+    cnt = pushQuad(buf, cnt, maxC, x0,y0,z0, x1,y0,z0, x1,y0,z1, x0,y0,z1, r*0.64, g*0.64, b*0.64, a);
+    cnt = pushQuad(buf, cnt, maxC, x1,y1,z0, x0,y1,z0, x0,y1,z1, x1,y1,z1, r*0.80, g*0.80, b*0.80, a);
+    cnt = pushQuad(buf, cnt, maxC, x0,y1,z0, x0,y0,z0, x0,y0,z1, x0,y1,z1, r*0.58, g*0.58, b*0.58, a);
+    cnt = pushQuad(buf, cnt, maxC, x1,y0,z0, x1,y1,z0, x1,y1,z1, x1,y0,z1, r*0.76, g*0.76, b*0.76, a);
+    return cnt;
+  }
+
+  function pushLine(x0,y0,z0, x1,y1,z1, r,g,b,a) {
+    if (lineCount + 2 > MAX_LINE_VERTS) return;
+    let o = lineCount * STRIDE;
+    lineBuf[o]=x0; lineBuf[o+1]=y0; lineBuf[o+2]=z0; lineBuf[o+3]=r; lineBuf[o+4]=g; lineBuf[o+5]=b; lineBuf[o+6]=a; o+=7;
+    lineBuf[o]=x1; lineBuf[o+1]=y1; lineBuf[o+2]=z1; lineBuf[o+3]=r; lineBuf[o+4]=g; lineBuf[o+5]=b; lineBuf[o+6]=a;
+    lineCount += 2;
+  }
+
+  function pushWireBox(x0, y0, z0, x1, y1, z1, r, g, b, a) {
+    pushLine(x0,y0,z0, x1,y0,z0, r,g,b,a); pushLine(x1,y0,z0, x1,y1,z0, r,g,b,a);
+    pushLine(x1,y1,z0, x0,y1,z0, r,g,b,a); pushLine(x0,y1,z0, x0,y0,z0, r,g,b,a);
+    pushLine(x0,y0,z1, x1,y0,z1, r,g,b,a); pushLine(x1,y0,z1, x1,y1,z1, r,g,b,a);
+    pushLine(x1,y1,z1, x0,y1,z1, r,g,b,a); pushLine(x0,y1,z1, x0,y0,z1, r,g,b,a);
+    pushLine(x0,y0,z0, x0,y0,z1, r,g,b,a); pushLine(x1,y0,z0, x1,y0,z1, r,g,b,a);
+    pushLine(x1,y1,z0, x1,y1,z1, r,g,b,a); pushLine(x0,y1,z0, x0,y1,z1, r,g,b,a);
+  }
+
+  function rebuildMesh() {
+    opaqueCount = 0;
+    transCount = 0;
+    lineCount = 0;
+
+    // 1) Dark metric ground apron (`-12..+32m` x `+-12m`)
+    opaqueCount = pushQuad(opaqueBuf, opaqueCount, MAX_OPAQUE_VERTS, -12,-12,-0.02, 12,-12,-0.02, 12,32,-0.02, -12,32,-0.02, 0.032,0.052,0.095,1.0);
+
+    // 2) Metric grid lines & 25cm high-res seam outlines
+    for (let x = -12; x <= 12; x += 3) {
+      const seam = (x === -6 || x === 6 || x === 0);
+      pushLine(x, -12, 0.01, x, 32, 0.01, seam ? 0.16 : 0.09, seam ? 0.28 : 0.15, seam ? 0.44 : 0.24, seam ? 0.72 : 0.45);
+    }
+    for (let y = -12; y <= 32; y += 4) {
+      const seam = (y === -4 || y === 0 || y === 8);
+      pushLine(-12, y, 0.01, 12, y, 0.01, seam ? 0.18 : 0.09, seam ? 0.34 : 0.15, seam ? 0.50 : 0.24, seam ? 0.78 : 0.45);
+    }
+
+    // 3) All occupied cells from `grid112x64` (+ optional `parallaxMask` / `zMask`)
+    const g = latestGrid;
+    const parArr = latestParallax;
+    const zmArr = latestZMask;
+    const dz = latestDzM || DZ_M;
+    if (g && latestGridH === 112 && latestGridW === 64 && g.length >= 112 * 64) {
+      for (let r = 0; r < BEV_H; r++) {
+        const cy = ROW_FWD[r], hy = ROW_DFWD[r] * 0.5;
+        const rowOff = r * BEV_W;
+        for (let c = 0; c < BEV_W; c++) {
+          const idx = rowOff + c;
+          const code = g[idx];
+          if (code === 0) continue;
+          const par = (parArr && parArr.length === BEV_H * BEV_W) ? parArr[idx] : 0;
+          const zm = (zmArr && zmArr.length === BEV_H * BEV_W) ? zmArr[idx] : 0;
+          const info = classifyCell(code, par, zm, dz);
+          if (!info) continue;
+          if (info.isOverhead && !showOverhead) continue;
+
+          const cx = COL_LAT[c], hx = COL_DLAT[c] * 0.5;
+          const inset = info.is3d ? 0.92 : 0.98;
+          const x0 = cx - hx * inset, x1 = cx + hx * inset;
+          const y0 = cy - hy * inset, y1 = cy + hy * inset;
+
+          if (info.isOverhead) {
+            transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, x0, y0, info.z0, x1, y1, info.z1, info.r, info.g, info.b, info.a, false);
+          } else {
+            opaqueCount = pushBox(opaqueBuf, opaqueCount, MAX_OPAQUE_VERTS, x0, y0, info.z0, x1, y1, info.z1, info.r, info.g, info.b, 1.0, !info.is3d);
+          }
+        }
+      }
+    }
+
+    // 4) Ego Vehicle 3D Chassis (`2.0m x 4.5m x 1.45m` centered at `(0,0)`) + Forward Arrow
+    transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.133, 0.773, 0.369, 0.34, false);
+    transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.220, 0.920, 0.480, 0.30, false);
+    pushWireBox(-1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.28, 0.98, 0.52, 0.95);
+    pushWireBox(-0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.45, 1.0, 0.65, 0.85);
+    // Forward heading arrow on hood & ahead of nose
+    pushLine(0, 1.0, 0.95, 0, 3.6, 0.22, 0.22, 0.98, 0.58, 1.0);
+    pushLine(0, 3.6, 0.22, -0.55, 2.85, 0.22, 0.22, 0.98, 0.58, 1.0);
+    pushLine(0, 3.6, 0.22, 0.55, 2.85, 0.22, 0.22, 0.98, 0.58, 1.0);
+
+    // 5) Live 7 Forward + 3 Reverse DWA Clearance Arcs & Dynamic Tracks
+    const s = latestSnap;
+    if (s && showArcs) {
+      const fwdArcs = Array.isArray(s.fwdArcClearM) ? s.fwdArcClearM : [];
+      const bestIdx = Number.isFinite(Number(s.bestFwdArcIdx)) ? Number(s.bestFwdArcIdx) : 3;
+      const dwaH = Number(s.dwaHorizonM) || 7.5;
+      for (let i = 0; i < Math.min(7, fwdArcs.length); i++) {
+        const cl = Math.max(0.2, Math.min(20.0, Number(fwdArcs[i]) || 0));
+        const kappa = FWD_CURVS[i];
+        const isBest = (i === bestIdx);
+        const blocked = cl < Math.min(2.25, dwaH - 0.5);
+        const cr = isBest ? 0.13 : (blocked ? 0.97 : 0.28);
+        const cg = isBest ? 0.88 : (blocked ? 0.34 : 0.82);
+        const cb = isBest ? 0.98 : (blocked ? 0.34 : 0.55);
+        const ca = isBest ? 0.98 : 0.62;
+        const segs = 14;
+        let px = 0.0, py = 2.25, th = 0.0;
+        const ds = cl / segs;
+        for (let k = 0; k < segs; k++) {
+          const nTh = th + kappa * ds;
+          const nx = px + Math.sin(0.5 * (th + nTh)) * ds;
+          const ny = py + Math.cos(0.5 * (th + nTh)) * ds;
+          pushLine(px, py, 0.16, nx, ny, 0.16, cr, cg, cb, ca);
+          px = nx; py = ny; th = nTh;
+        }
+      }
+      const revArcs = Array.isArray(s.revArcClearM) ? s.revArcClearM : [];
+      for (let i = 0; i < Math.min(3, revArcs.length); i++) {
+        const cl = Math.max(0.15, Math.min(6.0, Number(revArcs[i]) || 0));
+        const kappa = REV_CURVS[i];
+        const segs = 8;
+        let px = 0.0, py = -2.25, th = 0.0;
+        const ds = cl / segs;
+        for (let k = 0; k < segs; k++) {
+          const nTh = th - kappa * ds;
+          const nx = px - Math.sin(0.5 * (th + nTh)) * ds;
+          const ny = py - Math.cos(0.5 * (th + nTh)) * ds;
+          pushLine(px, py, 0.15, nx, ny, 0.15, 0.96, 0.68, 0.18, 0.65);
+          px = nx; py = ny; th = nTh;
+        }
+      }
+    }
+
+    if (s && Array.isArray(s.tracks)) {
+      for (let ti = 0; ti < s.tracks.length; ti++) {
+        const tr = s.tracks[ti];
+        if (!tr || typeof tr !== 'object') continue;
+        const lx = Number(tr.lat ?? tr.x ?? 0);
+        const ly = Number(tr.fwd ?? tr.y ?? 0);
+        if (!Number.isFinite(lx) || !Number.isFinite(ly)) continue;
+        const hw = Number(tr.halfW) || 0.95, hl = Number(tr.halfL) || 2.1;
+        pushWireBox(lx - hw, ly - hl, 0.10, lx + hw, ly + hl, 1.55, 1.0, 0.78, 0.15, 0.95);
+        const vx = Number(tr.vLat ?? tr.vx ?? 0), vy = Number(tr.vFwd ?? tr.vy ?? 0);
+        if (Math.hypot(vx, vy) > 0.3) {
+          pushLine(lx, ly, 1.60, lx + vx * 0.8, ly + vy * 0.8, 1.60, 1.0, 0.88, 0.25, 0.98);
+        }
+      }
+    }
+
+    if (useWebGL) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, glOpaqueVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, opaqueBuf.subarray(0, opaqueCount * STRIDE));
+      gl.bindBuffer(gl.ARRAY_BUFFER, glTransVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, transBuf.subarray(0, transCount * STRIDE));
+      gl.bindBuffer(gl.ARRAY_BUFFER, glLineVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, lineBuf.subarray(0, lineCount * STRIDE));
+    }
+    meshDirty = false;
+  }
+
+  function resizeCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(100, Math.round(stage.clientWidth * dpr));
+    const h = Math.max(100, Math.round(stage.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      if (useWebGL) gl.viewport(0, 0, w, h);
+    }
+  }
+
+  function drawWebGL(mvp) {
+    gl.clearColor(0.024, 0.043, 0.078, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(prog);
+    gl.uniformMatrix4fv(uMvpLoc, false, mvp);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    const byteStride = STRIDE * 4;
+
+    const bindAndDraw = (vbo, mode, count) => {
+      if (count <= 0) return;
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.enableVertexAttribArray(aPosLoc);
+      gl.vertexAttribPointer(aPosLoc, 3, gl.FLOAT, false, byteStride, 0);
+      gl.enableVertexAttribArray(aColLoc);
+      gl.vertexAttribPointer(aColLoc, 4, gl.FLOAT, false, byteStride, 12);
+      gl.drawArrays(mode, 0, count);
+    };
+
+    // Pass 1: Opaque terrain + 3D voxels
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+    bindAndDraw(glOpaqueVbo, gl.TRIANGLES, opaqueCount);
+
+    // Pass 2: Translucent overhead ceilings + Ego vehicle + DWA arcs + metric grid
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    bindAndDraw(glLineVbo, gl.LINES, lineCount);
+    bindAndDraw(glTransVbo, gl.TRIANGLES, transCount);
+    gl.depthMask(true);
+  }
+
+  function drawCanvas2DFallback(mvp) {
+    if (!ctx2d) return;
+    const W = canvas.width, H = canvas.height;
+    ctx2d.fillStyle = '#060b14';
+    ctx2d.fillRect(0, 0, W, H);
+    const proj = (x, y, z) => {
+      const cx = mvp[0]*x + mvp[4]*y + mvp[8]*z + mvp[12];
+      const cy = mvp[1]*x + mvp[5]*y + mvp[9]*z + mvp[13];
+      const cw = mvp[3]*x + mvp[7]*y + mvp[11]*z + mvp[15];
+      if (cw <= 0.1) return null;
+      return [(cx / cw * 0.5 + 0.5) * W, (0.5 - cy / cw * 0.5) * H, cw];
+    };
+    const tris = [];
+    const collectBuf = (buf, cnt) => {
+      for (let i = 0; i < cnt; i += 3) {
+        const o0 = i * STRIDE, o1 = (i + 1) * STRIDE, o2 = (i + 2) * STRIDE;
+        const p0 = proj(buf[o0], buf[o0+1], buf[o0+2]);
+        const p1 = proj(buf[o1], buf[o1+1], buf[o1+2]);
+        const p2 = proj(buf[o2], buf[o2+1], buf[o2+2]);
+        if (!p0 || !p1 || !p2) continue;
+        const depth = (p0[2] + p1[2] + p2[2]) * 0.3333;
+        tris.push([depth, p0[0], p0[1], p1[0], p1[1], p2[0], p2[1],
+          Math.round(buf[o0+3]*255), Math.round(buf[o0+4]*255), Math.round(buf[o0+5]*255), buf[o0+6]]);
+      }
+    };
+    collectBuf(opaqueBuf, opaqueCount);
+    collectBuf(transBuf, transCount);
+    tris.sort((a, b) => b[0] - a[0]);
+    for (let i = 0; i < tris.length; i++) {
+      const t = tris[i];
+      ctx2d.fillStyle = `rgba(${t[7]},${t[8]},${t[9]},${t[10].toFixed(2)})`;
+      ctx2d.beginPath();
+      ctx2d.moveTo(t[1], t[2]); ctx2d.lineTo(t[3], t[4]); ctx2d.lineTo(t[5], t[6]);
+      ctx2d.closePath(); ctx2d.fill();
+    }
+  }
+
+  function renderFrame() {
+    resizeCanvas();
+    // Smooth camera easing
+    const k = 0.22;
+    cam.yaw += (camTarget.yaw - cam.yaw) * k;
+    cam.pitch += (camTarget.pitch - cam.pitch) * k;
+    cam.dist += (camTarget.dist - cam.dist) * k;
+    cam.tx += (camTarget.tx - cam.tx) * k;
+    cam.ty += (camTarget.ty - cam.ty) * k;
+    cam.tz += (camTarget.tz - cam.tz) * k;
+
+    if (meshDirty) rebuildMesh();
+    const mvp = buildMVP(canvas.width / Math.max(1, canvas.height));
+    if (useWebGL) drawWebGL(mvp);
+    else drawCanvas2DFallback(mvp);
+    requestAnimationFrame(renderFrame);
+  }
+
+  // ============================================================================
+  // Interactive Orbit / Pan / Zoom (Mouse + Touch)
+  // ============================================================================
+  let dragMode = null, lastX = 0, lastY = 0, pinchDist = 0;
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('mousedown', e => {
+    dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
+    lastX = e.clientX; lastY = e.clientY;
+    canvas.classList.add('dragging');
+  });
+  window.addEventListener('mouseup', () => { dragMode = null; canvas.classList.remove('dragging'); });
+  window.addEventListener('mousemove', e => {
+    if (!dragMode) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    if (dragMode === 'orbit') {
+      camTarget.yaw -= dx * 0.0075;
+      camTarget.pitch = Math.max(0.14, Math.min(1.568, camTarget.pitch + dy * 0.0075));
+      viewMode = camTarget.pitch > 1.48 ? '2d' : '3d';
+      syncModeButtons();
+    } else {
+      const sc = camTarget.dist * 0.0022;
+      const cy = Math.cos(camTarget.yaw), sy = Math.sin(camTarget.yaw);
+      camTarget.tx = Math.max(-18, Math.min(18, camTarget.tx - dx * sc * cy - dy * sc * sy));
+      camTarget.ty = Math.max(-16, Math.min(34, camTarget.ty - dx * sc * sy + dy * sc * cy));
+    }
+  });
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    const factor = e.deltaY > 0 ? 1.09 : 0.91;
+    camTarget.dist = Math.max(7.0, Math.min(72.0, camTarget.dist * factor));
+  }, { passive: false });
+
+  canvas.addEventListener('touchstart', e => {
+    if (e.touches.length === 1) {
+      dragMode = 'orbit';
+      lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+    } else if (e.touches.length === 2) {
+      dragMode = 'pinch';
+      pinchDist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchmove', e => {
+    if (e.touches.length === 1 && dragMode === 'orbit') {
+      e.preventDefault();
+      const dx = e.touches[0].clientX - lastX, dy = e.touches[0].clientY - lastY;
+      lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+      camTarget.yaw -= dx * 0.0085;
+      camTarget.pitch = Math.max(0.14, Math.min(1.568, camTarget.pitch + dy * 0.0085));
+    } else if (e.touches.length === 2 && dragMode === 'pinch') {
+      e.preventDefault();
+      const nd = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      if (pinchDist > 5 && nd > 5) {
+        camTarget.dist = Math.max(7.0, Math.min(72.0, camTarget.dist * (pinchDist / nd)));
+        pinchDist = nd;
+      }
+    }
+  }, { passive: false });
+  canvas.addEventListener('touchend', () => { dragMode = null; });
+
+  function syncModeButtons() {
+    document.getElementById('btnMode3d').classList.toggle('on', viewMode === '3d');
+    document.getElementById('btnMode2d').classList.toggle('on', viewMode === '2d');
+  }
+  window.setViewMode = (mode) => {
+    viewMode = mode === '2d' ? '2d' : '3d';
+    Object.assign(camTarget, viewMode === '2d' ? DEF_2D : DEF_3D);
+    syncModeButtons();
+  };
+  window.resetCamera = () => {
+    Object.assign(camTarget, viewMode === '2d' ? DEF_2D : DEF_3D);
+  };
+  window.toggleOverhead = () => {
+    showOverhead = !showOverhead;
+    const b = document.getElementById('btnOverhead');
+    b.textContent = showOverhead ? '🏢 高架頂層: ON' : '🏢 高架頂層: OFF';
+    b.classList.toggle('on', showOverhead);
+    meshDirty = true;
+  };
+  window.toggleArcs = () => {
+    showArcs = !showArcs;
+    const b = document.getElementById('btnArcs');
+    b.textContent = showArcs ? '↪ DWA 路徑弧: ON' : '↪ DWA 路徑弧: OFF';
+    b.classList.toggle('on', showArcs);
+    meshDirty = true;
+  };
+  window.togglePause = () => {
+    paused = !paused;
+    const b = document.getElementById('btnPause');
+    b.textContent = paused ? '▶ 繼續' : '⏸ 暫停';
+    b.classList.toggle('on', paused);
+    if (!paused) schedulePoll(10);
+  };
+
+  window.addEventListener('message', ev => {
+    if (ev.origin !== window.location.origin) return;
+    if (ev.data && ev.data.type === 'bev3d_vis') {
+      hostVisible = Boolean(ev.data.active);
+      if (hostVisible && !paused) schedulePoll(20);
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && hostVisible && !paused) schedulePoll(20);
+  });
+
+  // ============================================================================
+  // Live ~12 Hz Non-Blocking Poller (`/api/v3/bev25cm?slim=1`)
+  // ============================================================================
+  function setStatusPills(stateKind, stateTxt, gpuTxt, aneTxt, fpsTxt) {
+    for (const id of ['topStatePill', 'embStatePill']) {
+      const el = document.getElementById(id);
+      if (el) { el.className = 'pill ' + stateKind; el.textContent = stateTxt; }
+    }
+    for (const id of ['topGpuPill', 'embGpuPill']) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = gpuTxt;
+    }
+    for (const id of ['topAnePill', 'embAnePill']) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = aneTxt;
+    }
+    const fp = document.getElementById('embFpsPill');
+    if (fp && fpsTxt) fp.textContent = fpsTxt;
+  }
+
+  let pollTimer = null;
+  function schedulePoll(ms) {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(pollOnce, ms);
+  }
+
+  async function pollOnce() {
+    if (paused || !hostVisible || document.hidden || pollInFlight) {
+      schedulePoll(300);
+      return;
+    }
+    pollInFlight = true;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1400);
+    try {
+      const resp = await fetch('/api/v3/bev25cm?slim=1', { cache: 'no-store', signal: ctrl.signal });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const d = await resp.json();
+      if (!d || d.ok === false) throw new Error((d && d.error) ? String(d.error) : 'BEV offline');
+
+      const gRaw = decodeB64(d.grid112x64Base64);
+      if (gRaw && gRaw.length === BEV_H * BEV_W) {
+        latestGrid = gRaw;
+        latestGridH = BEV_H;
+        latestGridW = BEV_W;
+      }
+      latestParallax = decodeB64(d.parallaxMaskBase64);
+      latestZMask = decodeB64(d.voxelZMask112x64Base64 || d.zMaskBase64 || d.voxelZMaskBase64);
+      latestDzM = Number(d.dzM) > 0.05 ? Number(d.dzM) : DZ_M;
+      latestSnap = d.bev25cm || {};
+      meshDirty = true;
+
+      const now = performance.now();
+      if (lastPollTs > 0) {
+        const instHz = 1000.0 / Math.max(16, now - lastPollTs);
+        pollRateEma = pollRateEma > 0 ? (pollRateEma * 0.75 + instHz * 0.25) : instHz;
+      }
+      lastPollTs = now;
+      lastFetchOkTs = now;
+
+      const s = latestSnap;
+      const active = Boolean(s.bev3dVoxelActive);
+      const gpuMs = Number(s.bevGpuMs);
+      const foOn = Boolean(s.flashOccActive);
+      const aneMs = Number(s.flashOccAneMs);
+      const s1 = String(d.s1State || 'live');
+
+      setStatusPills(
+        active ? 'live' : 'idle',
+        active ? `🟢 ACTIVE · ${s1}` : `🟡 IDLE · ${s1}`,
+        `GPU ${Number.isFinite(gpuMs) ? gpuMs.toFixed(2) : '--'} ms`,
+        foOn ? `FlashOcc ANE ${Number.isFinite(aneMs) ? aneMs.toFixed(2) : '--'} ms` : 'FlashOcc ANE OFF',
+        `${pollRateEma.toFixed(1)} Hz`
+      );
+      document.getElementById('hudVer').textContent =
+        `BEV ${String(s.bevSubVersion || d.bevSubVersion || '3.7')} | Sidecar ${String(s.bevSidecarVersion || 'none')}`;
+      document.getElementById('hudCounts').textContent =
+        `Static ${Number(s.staticCells || 0)} | Road ${Number(s.roadCells || 0)} | Dyn ${Number(s.dynCells || 0)} | Ov ${Number(s.overheadCells || 0)}`;
+      document.getElementById('hudClear').textContent =
+        `Fwd ${Number(s.bestFwdClearM || 0).toFixed(1)}m | L ${Number(s.leftClearM || 0).toFixed(1)}m | R ${Number(s.rightClearM || 0).toFixed(1)}m | Rev ${Number(s.bestRevClearM || 0).toFixed(1)}m`;
+      document.getElementById('hudFlashOcc').textContent =
+        `FlashOcc: cars ${Number(s.flashOccCarCells || 0)} | stripes ${Number(s.flashOccStripeCells || 0)} | poles ${Number(s.flashOccPoleCells || 0)}`;
+
+      schedulePoll(85); // ~11.8 Hz smooth live streaming
+    } catch (err) {
+      const staleSec = lastFetchOkTs > 0 ? ((performance.now() - lastFetchOkTs) / 1000).toFixed(0) : null;
+      setStatusPills(
+        'err',
+        staleSec ? `🔴 離線 (${staleSec}s)` : '⚪ 等待 :8766 BEV...',
+        'GPU -- ms',
+        'FlashOcc ANE --',
+        '0.0 Hz'
+      );
+      schedulePoll(550); // Back off gently when :8766 is idle/offline
+    } finally {
+      clearTimeout(timer);
+      pollInFlight = false;
+    }
+  }
+
+  requestAnimationFrame(renderFrame);
+  schedulePoll(30);
+})();
+</script>
+</body>
+</html>"""
+
+
+@app.get("/bev3d", response_class=HTMLResponse)
+@app.get("/bev3d/", response_class=HTMLResponse)
+async def bev3d_viewer_page() -> HTMLResponse:
+    return HTMLResponse(BEV3D_HTML, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 
 @app.get("/scoreboard", response_class=HTMLResponse)
