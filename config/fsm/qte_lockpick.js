@@ -437,6 +437,10 @@
     function isLockpickCombatAbortNow(obsC) {
       if (!obsC || typeof obsC !== "object") return false;
       if (isKnockdownStandUpNow(obsC)) return true;
+      const G_lp = globalThis.__FSM_GRAPPLE_MASH__;
+      if (G_lp && typeof G_lp.detectGrappleMashSquareOcr === "function" && G_lp.detectGrappleMashSquareOcr(obsC)) {
+        return true;
+      }
       if (obsC.s1 === "in_combat") return true;
       if (obsC.s1 === "on_foot") {
         const C_cb = globalThis.__FSM_DRIVING_CORE__;

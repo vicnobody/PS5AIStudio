@@ -753,6 +753,17 @@
       resetV208WaterfrontEscapeState();
       return { ok: false, reason: "aborted_in_menu", finalVehBox: null };
     }
+    const G_entLk = globalThis.__FSM_GRAPPLE_MASH__;
+    const entGrappleOcr = Boolean(G_entLk && typeof G_entLk.detectGrappleMashSquareOcr === "function" && G_entLk.detectGrappleMashSquareOcr(ctx.obs));
+    if (ctx.obs && (ctx.obs.s1 === "in_combat" || entGrappleOcr)) {
+      return {
+        ok: false,
+        reason: entGrappleOcr ? "aborted_in_combat_grapple" : "aborted_in_combat",
+        inCombat: true,
+        grappleDetected: entGrappleOcr,
+        finalVehBox: null,
+      };
+    }
     const initObsEntry = ctx.obs || {};
     const C_ent = globalThis.__FSM_DRIVING_CORE__;
     const entryIsBicycle = Boolean(C_ent && typeof C_ent.detectBicycleOcr === "function" && C_ent.detectBicycleOcr(initObsEntry));
@@ -1458,6 +1469,18 @@
         return {
           ok: false,
           reason: "aborted_in_menu",
+          finalVehBox: track.lastBox,
+          stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+        };
+      }
+      const G_lk = globalThis.__FSM_GRAPPLE_MASH__;
+      const lkGrappleOcrNow = Boolean(G_lk && typeof G_lk.detectGrappleMashSquareOcr === "function" && G_lk.detectGrappleMashSquareOcr(obs));
+      if (obs.s1 === "in_combat" || lkGrappleOcrNow) {
+        return {
+          ok: false,
+          reason: lkGrappleOcrNow ? "aborted_in_combat_grapple" : "aborted_in_combat",
+          inCombat: true,
+          grappleDetected: lkGrappleOcrNow,
           finalVehBox: track.lastBox,
           stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
         };

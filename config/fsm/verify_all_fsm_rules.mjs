@@ -35683,6 +35683,231 @@ test("FSM v230j (Gate #53 — #2543 World-Anchored Sticky Car Lock, #2545 Front 
   }
 });
 
+test("FSM v230k (Gate #54 — Vic #2563 人物「連按 □ 掙脫」 Grapple Mash-Square QTE): (a) OCR grapple triggers immediate 6-12Hz K6-clean □ press/release pulsing (NEVER solid-hold!) and transitions cleanly into combat_escape_sprint, (b) blind grapple-pinned safety net in s1=in_combat (mmDiff<0.80 >=0.80s) fires 1.6s □ mash burst -> sprint, (c) K5-safe <=6.5s timeout cap & 35s persistent-OCR cooldown cycling (0 K5_STATE_OVER_30S in steal_and_sell_car & evade_police_sf), (d) on_foot lock_and_approach_target -> s1=in_combat empty-OCR immediate handoff -> blind grapple burst <=1.2s + qte_lockpick OCR abort, (e) strict negative controls (擺脫警方 / 連按✕衝刺 / 連按○啟動引擎 / 反覆按X奔跑 / 破窗 / 新增標記 / 儲存遊戲 / 起身 / in_vehicle) NEVER trigger!", () => {
+  const hDet = createHost();
+  const G = hDet.sandbox.__FSM_GRAPPLE_MASH__;
+  assert.ok(G && typeof G.detectGrappleMashSquareOcr === "function", "__FSM_GRAPPLE_MASH__ must be exported");
+
+  // Positive OCR detection (including 1★ police-chase grapple co-occurrence!)
+  for (const posSample of [["連按 □ 掙脫"], ["反覆按 □ 掙開"], ["連按 □"], ["拉扯"], ["Struggle to break free"], ["Resist"], ["擺脫警方", "連按 □ 掙脫"]]) {
+    assert.equal(G.detectGrappleMashSquareOcr({ s1: "in_combat", v3LiveOCRSample: posSample }), true, `must detect grapple OCR: ${posSample}`);
+    assert.equal(G.detectGrappleMashSquareOcr({ s1: "on_foot", v3LiveOCRSample: posSample }), true, `must detect on_foot grapple OCR: ${posSample}`);
+  }
+  assert.equal(G.detectGrappleMashSquareOcr({ s1: "in_combat", activeQTEType: "mash_square", v3LiveOCRSample: [] }), true, "must honor activeQTEType=mash_square");
+  assert.equal(G.detectGrappleMashSquareOcr({ s1: "in_combat", activeQTEType: "mash_square", v3LiveOCRSample: ["警方"] }), true, "must honor activeQTEType=mash_square even alongside police HUD OCR");
+
+  // Negative controls MUST return false (including Red-Team #2566/#2571 non-grapple/non-square prompts)!
+  const negCases = [
+    { s1: "in_combat", v3LiveOCRSample: ["擺脫警方"] },
+    { s1: "on_foot", v3LiveOCRSample: ["擺脫警察追捕"] },
+    { s1: "in_combat", v3LiveOCRSample: ["警方", "連按 □"] },
+    { s1: "on_foot", v3LiveOCRSample: ["連按 ✕ 衝刺"] },
+    { s1: "on_foot", v3LiveOCRSample: ["連按 ○ 啟動引擎"] },
+    { s1: "on_foot", v3LiveOCRSample: ["反覆按 X 奔跑"] },
+    { s1: "on_foot", v3LiveOCRSample: ["□ 破窗", "△ 複製鑰匙"] },
+    { s1: "on_foot", v3LiveOCRSample: ["◎ 破窗"] },
+    { s1: "in_vehicle", v3LiveOCRSample: ["擊破窗戶", "連按"] },
+    { s1: "map", v3LiveOCRSample: ["新增標記", "設定目的地", "連按"] },
+    { s1: "on_foot", v3LiveOCRSample: ["新增標記", "連按"] },
+    { s1: "menu", v3LiveOCRSample: ["儲存遊戲", "掙脫"] },
+    { s1: "in_combat", v3LiveOCRSample: ["X | 起身", "掙脫"] },
+    { s1: "on_foot", v3LiveOCRSample: ["□ 撬開", "△ 複製鑰匙"] },
+    { s1: "in_vehicle", v3LiveOCRSample: ["Resist the heat"] },
+  ];
+  for (const nc of negCases) {
+    assert.equal(G.detectGrappleMashSquareOcr(nc), false, `negative control MUST NOT trigger grapple mash: ${JSON.stringify(nc)}`);
+  }
+
+  // (a) 60Hz OCR grapple mash cadence (must be 6-12 Hz rising edges, NEVER solid-hold!) -> clean sprint exit!
+  {
+    const h = createHost();
+    h.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
+    let risingEdges = 0, prevSq = false, mashTicks = 0, mashSec = 0, sprintAfterTicks = 0, maxConsecSq = 0, curConsecSq = 0;
+    const dt60 = 1 / 60;
+    for (let i = 0; i < 240; i++) {
+      const tSec = i * dt60;
+      const grappled = tSec < 1.50;
+      const r = h.tick(makeObs({
+        dt: dt60, s1: grappled ? "in_combat" : "on_foot", engineRunning: false,
+        minimapDiff: grappled ? 0.15 : 4.2, flowMagMean: grappled ? 0.012 : 0.045, egoSpeed: grappled ? 0.01 : 0.18,
+        v3LiveOCRSample: grappled ? ["連按 □ 掙脫"] : [],
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks during grapple mash & combat sprint");
+      const btns = Array.from(r.action.buttons || []);
+      const hasSq = btns.includes("square");
+      if (r.action.tag === "pos:grapple_mash_square") {
+        assert.equal(r.action.stage, "qte_mash_square");
+        mashTicks++;
+        mashSec += dt60;
+        if (hasSq && !prevSq) risingEdges++;
+        if (hasSq) { curConsecSq++; if (curConsecSq > maxConsecSq) maxConsecSq = curConsecSq; }
+        else curConsecSq = 0;
+      } else if (tSec >= 1.55 && r.action.tag === "pos:combat_escape_sprint") {
+        sprintAfterTicks++;
+      }
+      prevSq = hasSq;
+    }
+    const hz = mashSec > 0 ? (risingEdges / mashSec) : 0;
+    assert.ok(hz >= 6.0 && hz <= 12.0, `60Hz grapple mash cadence MUST be 6-12 Hz, got ${hz.toFixed(2)} Hz (${risingEdges} pulses in ${mashSec.toFixed(2)}s)`);
+    assert.ok(maxConsecSq <= 6, `grapple mash MUST pulse (NEVER solid-hold!), maxConsecSq=${maxConsecSq}`);
+    assert.ok(sprintAfterTicks >= 20, `must transition straight into combat_escape_sprint after grapple clears, got ${sprintAfterTicks}`);
+  }
+
+  // (b) Blind grapple-pinned safety net (s1=in_combat, mmDiff=0.15, empty OCR) -> 1.6s □ mash burst after 0.80s!
+  {
+    const hB = createHost();
+    hB.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
+    let blindRising = 0, prevSqB = false, blindMashSec = 0, blindSprintBefore = 0, blindSprintAfter = 0, sawBlindMash = false;
+    for (let i = 0; i < 90; i++) {
+      const r = hB.tick(makeObs({
+        dt: 0.05, s1: "in_combat", engineRunning: false,
+        minimapDiff: i >= 65 ? 4.0 : 0.12, flowMagMean: i >= 65 ? 0.04 : 0.008, egoSpeed: i >= 65 ? 0.16 : 0.01,
+        v3LiveOCRSample: [],
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const hasSq = Array.from(r.action.buttons || []).includes("square");
+      if (r.action.tag === "pos:grapple_mash_square") {
+        sawBlindMash = true;
+        blindMashSec += 0.05;
+        if (hasSq && !prevSqB) blindRising++;
+      } else if (r.action.tag === "pos:combat_escape_sprint") {
+        if (!sawBlindMash) blindSprintBefore++;
+        else blindSprintAfter++;
+      }
+      prevSqB = hasSq;
+    }
+    const blindHz = blindMashSec > 0 ? (blindRising / blindMashSec) : 0;
+    assert.ok(blindSprintBefore >= 14 && blindSprintBefore <= 20, `blind grapple must wait ~0.8s before mash burst, got ${blindSprintBefore} ticks`);
+    assert.ok(blindHz >= 6.0 && blindHz <= 12.0, `blind grapple burst cadence MUST be 6-12 Hz, got ${blindHz.toFixed(2)} Hz`);
+    assert.ok(blindSprintAfter >= 10, `must resume combat_escape_sprint after 1.6s blind burst, got ${blindSprintAfter}`);
+  }
+
+  // (c) K5-safe hard timeout <= 6.5s AND 35s persistent-OCR cooldown cycling (Red-Team #2566 P1 #1)!
+  {
+    const hT = createHost();
+    hT.start("qte_mash_square", { grappleMode: true, timeoutSec: 12.0 });
+    let resT = null, secT = 0;
+    for (let i = 0; i < 450; i++) {
+      const r = hT.tick(makeObs({ dt: 0.02, s1: "in_combat", engineRunning: false, minimapDiff: 0.1, v3LiveOCRSample: ["連按 □ 掙脫"] }));
+      secT += 0.02;
+      if (r.done) { resT = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.ok(resT && resT.reason === "grapple_mash_timeout" && secT <= 6.6, `grapple mash MUST cap at <=6.5s K5-safe, got ${secT.toFixed(2)}s (${JSON.stringify(resT)})`);
+
+    // 35s persistent-OCR stress test on steal_and_sell_car: MUST NEVER trigger K5_STATE_OVER_30S and MUST sprint between bursts!
+    const hP = createHost();
+    hP.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
+    let pMashTicks = 0, pSprintTicks = 0, curMashSec = 0, maxMashSec = 0;
+    for (let i = 0; i < 700; i++) {
+      const r = hP.tick(makeObs({
+        dt: 0.05, s1: "in_combat", engineRunning: false, motion: 2.0,
+        minimapDiff: 0.12, flowMagMean: 0.01, egoSpeed: 0.01,
+        v3LiveOCRSample: ["連按 □ 掙脫"],
+      }));
+      assert.equal(r.done, false, "continuous mission must stay alive during 35s persistent-OCR stress test");
+      assert.equal(r.stop, false, `35s persistent OCR MUST NOT trigger K5 stop (tick=${i}, reason=${r.stopReason})`);
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks during 35s persistent OCR cycling");
+      if (r.action.tag === "pos:grapple_mash_square") {
+        pMashTicks++;
+        curMashSec += 0.05;
+        if (curMashSec > maxMashSec) maxMashSec = curMashSec;
+      } else {
+        curMashSec = 0;
+        if (r.action.tag === "pos:combat_escape_sprint") pSprintTicks++;
+      }
+    }
+    assert.ok(pMashTicks >= 100, `35s persistent OCR must still mash across bursts, got ${pMashTicks}`);
+    assert.ok(pSprintTicks >= 100, `35s persistent OCR must fall through to combat_escape_sprint between bursts, got ${pSprintTicks}`);
+    assert.ok(maxMashSec <= 6.6, `max consecutive grapple_mash_square dwell MUST be <=6.6s, got ${maxMashSec.toFixed(2)}s`);
+
+    // 25s persistent-OCR stress test on evade_police_sf: MUST NOT trigger K5 stop and MUST sprint between bursts!
+    const hEvP = createHost();
+    hEvP.start("evade_police_sf", { maxDurationSec: 30.0, causalVehicleLatch: false });
+    let evMashTicks = 0, evSprintTicks = 0;
+    for (let i = 0; i < 500; i++) {
+      const r = hEvP.tick(makeObs({
+        dt: 0.05, s1: "in_combat", isWanted: true, wantedLevel: 1, engineRunning: false, motion: 2.0,
+        minimapDiff: 0.12, flowMagMean: 0.01, egoSpeed: 0.01,
+        corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.85, 0.85, 0.85, 0.8, 0.8],
+        corridorRoad9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+        v3LiveOCRSample: ["連按 □ 掙脫"],
+      }));
+      if (r.done) break;
+      assert.equal(r.stop, false, `25s evade_police_sf persistent OCR MUST NOT trigger K5 stop (tick=${i}, reason=${r.stopReason})`);
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:grapple_mash_square") evMashTicks++;
+      else if (r.action.tag === "pos:evade_police_sprint") evSprintTicks++;
+    }
+    assert.ok(evMashTicks >= 60, `25s evade_police_sf persistent OCR must mash, got ${evMashTicks}`);
+    assert.ok(evSprintTicks >= 60, `25s evade_police_sf persistent OCR must sprint between bursts, got ${evSprintTicks}`);
+  }
+
+  // (d) Red-Team #2566 P1 #2: on_foot -> lock_and_approach_target -> s1="in_combat" with EMPTY OCR []
+  // MUST abort lock_and_approach immediately -> runCombatEscapeSprint -> blind grapple mash within <= 1.2s!
+  {
+    const hL = createHost();
+    hL.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
+    let sawLockOnFoot = false;
+    let firstCombatSprintSec = null;
+    let firstBlindMashSec = null;
+    let blindEdges = 0, prevSqL = false, blindSec = 0;
+    for (let i = 0; i < 90; i++) {
+      const inCombat = i >= 10;
+      const combatElapsed = inCombat ? ((i - 10) * 0.05) : 0;
+      const r = hL.tick(makeObs({
+        dt: 0.05,
+        s1: inCombat ? "in_combat" : "on_foot",
+        engineRunning: false,
+        motion: inCombat ? 2.0 : 4.5,
+        minimapDiff: inCombat ? 0.10 : 3.5,
+        flowMagMean: inCombat ? 0.008 : 0.04,
+        egoSpeed: inCombat ? 0.01 : 0.16,
+        corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+        corridorRoad9: [0.7, 0.75, 0.8, 0.85, 0.85, 0.85, 0.8, 0.75, 0.7],
+        v3LiveOCRSample: [],
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const tg = String(r.action.tag || "");
+      if (!inCombat && tg.startsWith("pos:lock_")) sawLockOnFoot = true;
+      if (inCombat) {
+        if (tg === "pos:combat_escape_sprint" && firstCombatSprintSec === null) {
+          firstCombatSprintSec = combatElapsed;
+        }
+        const hasSq = Array.from(r.action.buttons || []).includes("square");
+        if (tg === "pos:grapple_mash_square") {
+          if (firstBlindMashSec === null) firstBlindMashSec = combatElapsed;
+          blindSec += 0.05;
+          if (hasSq && !prevSqL) blindEdges++;
+        }
+        prevSqL = hasSq;
+      }
+    }
+    const lockBlindHz = blindSec > 0 ? (blindEdges / blindSec) : 0;
+    assert.equal(sawLockOnFoot, true, "must enter lock_and_approach_target while on_foot");
+    assert.ok(firstCombatSprintSec !== null && firstCombatSprintSec <= 0.15, `lock_and_approach_target MUST abort immediately on s1=in_combat (empty OCR), got ${firstCombatSprintSec}s`);
+    assert.ok(firstBlindMashSec !== null && firstBlindMashSec <= 1.20, `blind grapple mash MUST fire <=1.20s after s1=in_combat handoff, got ${firstBlindMashSec}s`);
+    assert.ok(lockBlindHz >= 6.0 && lockBlindHz <= 12.0, `post-lock blind grapple burst cadence MUST be 6-12 Hz, got ${lockBlindHz.toFixed(2)} Hz`);
+
+    // qte_lockpick MUST also abort immediately on grapple OCR even if s1 is still "on_foot"!
+    const hLp = createHost();
+    hLp.start("qte_lockpick", { timeoutSec: 12.0 });
+    let lpRes = null;
+    for (let i = 0; i < 15; i++) {
+      const r = hLp.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5,
+        v3LiveOCRSample: i >= 3 ? ["連按 □ 掙脫"] : ["撬開"],
+      }));
+      if (r.done) { lpRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.ok(lpRes && lpRes.reason === "aborted_in_combat" && lpRes.inCombat === true, `qte_lockpick MUST abort immediately on grapple OCR, got ${JSON.stringify(lpRes)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

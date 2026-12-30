@@ -1299,6 +1299,9 @@
     let sprintAlcovePivotSec = 0;
     let sprintAlcoveTurnSign = 1;
     let sprintAlcoveMoveSec = 0;
+    let evadeGrapplePinSec = 0.0;
+    let evadeGrappleCdSec = 0.0;
+    let evadeOcrGrappleCdSec = 0.0;
     let lastMode = "on_foot";
 
     while (elapsed < maxDurationSec) {
@@ -3587,6 +3590,60 @@
         } else {
           lx = clamp(target.xStar * 1.15, -0.85, 0.85);
           rx = Math.abs(target.xStar) > 0.22 ? clamp(target.xStar * 0.35, -0.42, 0.42) : 0.0;
+        }
+        if (evadeGrappleCdSec > 0) evadeGrappleCdSec = Math.max(0.0, evadeGrappleCdSec - dt);
+        if (evadeOcrGrappleCdSec > 0) evadeOcrGrappleCdSec = Math.max(0.0, evadeOcrGrappleCdSec - dt);
+        // FSM v230k (Gate #54 — Vic #2563 `人物「連按 □ 掙脫」` grapple escape during on-foot police evasion!):
+        // Explicit `evadeOcrGrappleCdSec` (`2.0s` after timeout / `0.8s` after clear) + fall-through to sprint
+        // prevents K5_STATE_OVER_30S on persistent OCR while letting Jason sprint away from cops between bursts!
+        const G_ev = globalThis.__FSM_GRAPPLE_MASH__;
+        const ocrGrappleEv = Boolean(
+          !isKnockedDownEvNow &&
+          !realWaterCliffNow &&
+          evadeOcrGrappleCdSec <= 0 &&
+          G_ev && typeof G_ev.detectGrappleMashSquareOcr === "function" &&
+          G_ev.detectGrappleMashSquareOcr(obs)
+        );
+        if (ocrGrappleEv) {
+          evadeGrapplePinSec = 0.0;
+          const gEvRes = yield* ctx.call("qte_mash_square", {
+            grappleMode: true,
+            timeoutSec: Math.min(5.5, Math.max(0.5, maxDurationSec - elapsed)),
+            clearHoldSec: 0.45,
+          });
+          elapsed += (gEvRes && Number(gEvRes.elapsed) > 0) ? Number(gEvRes.elapsed) : dt;
+          evadeOcrGrappleCdSec = (gEvRes && gEvRes.reason === "grapple_mash_cleared") ? 0.80 : 2.0;
+          if (!ctx.obs || ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_water" || ctx.obs.s1 === "in_vehicle") {
+            continue;
+          }
+          // Fall through directly into `pos:evade_police_sprint` to break K5 tag dwell and sprint away!
+        } else {
+          const hasMmEvG = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+          const mmEvG = hasMmEvG ? Number(obs.minimapDiff) : 99.0;
+          const hasEgoEvG = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
+          const egoEvG = hasEgoEvG ? Math.max(0.0, Number(obs.egoSpeed)) : 0.0;
+          if (!isKnockedDownEvNow && !realWaterCliffNow && evadeGrappleCdSec <= 0 && evadeOcrGrappleCdSec <= 0 && obs.s1 === "in_combat" && hasMmEvG && mmEvG < 0.80 && (!hasEgoEvG || egoEvG < 0.05)) {
+            evadeGrapplePinSec += dt;
+            if ((evadeGrapplePinSec + 1e-6) >= 0.80) {
+              evadeGrapplePinSec = 0.0;
+              evadeGrappleCdSec = 2.2;
+              const gEvBlind = yield* ctx.call("qte_mash_square", {
+                grappleMode: true,
+                blindMode: true,
+                blindBurstSec: 1.6,
+                timeoutSec: Math.min(5.5, Math.max(0.5, maxDurationSec - elapsed)),
+                clearHoldSec: 0.45,
+              });
+              elapsed += (gEvBlind && Number(gEvBlind.elapsed) > 0) ? Number(gEvBlind.elapsed) : dt;
+              if (!ctx.obs || ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_water" || ctx.obs.s1 === "in_vehicle") {
+                continue;
+              }
+            }
+          } else if (hasMmEvG && mmEvG >= 1.5) {
+            evadeGrapplePinSec = 0.0;
+          } else {
+            evadeGrapplePinSec = Math.max(0.0, evadeGrapplePinSec - dt * 1.5);
+          }
         }
         // v195 (E221 c12@770..922 regression + real cop-tackle protection):
         // If knocked down (`X | 起身`) while evading police on foot, pulse rising-edge `cross` (`0.18s on / 0.12s off`)

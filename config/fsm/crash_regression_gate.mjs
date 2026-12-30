@@ -134,7 +134,11 @@ function checkActionInvariants(sandbox, ctx, obs, rawAct, stats) {
   if (!g || !g.flags || !Array.isArray(g.flags.lastMaskedInputs)) {
     throw new Error("checkStaticGuards returned invalid result without flags.lastMaskedInputs");
   }
-  if (ctx) ctx.flags = g.flags;
+  if (ctx) {
+    ctx.flags = g.flags;
+    ctx.lastGuardStop = Boolean(g.stop);
+    ctx.lastGuardStopReason = g.reason ? String(g.reason) : null;
+  }
   if (g.flags.lastMaskedInputs.length > 0) {
     stats.k6 += g.flags.lastMaskedInputs.length;
   }
@@ -7819,6 +7823,278 @@ function runFixture53E312StickyCarLockDynLeadFenceDetour() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 54 (FSM v230k — Vic #2563 人物「連按 □ 掙脫」 Grapple Mash-Square QTE:
+// 6-12Hz K6-clean □ Pulsing, Blind In-Combat Pinned Safety Net, Steal/Evade
+// Interrupts & Strict Negative Controls!)
+// ============================================================================
+function runFixture54GrappleMashSquareQte() {
+  const stats = {
+    ocrHz60: 0.0,
+    ocrMaxConsecSq: 0,
+    ocrExitedToSprint: false,
+    blindBurstHz: 0.0,
+    blindBurstFiredAtSec: 999.0,
+    blindResumedSprint: false,
+    stealAbortedOnGrapple: false,
+    lockpickAbortedOnGrapple: false,
+    evadeOnFootGrapplePulses: 0,
+    k5TimeoutCapSec: 999.0,
+    persistentOcrK5Stops: 0,
+    persistentOcrSprintTicks: 0,
+    evadePersistentK5Stops: 0,
+    evadePersistentSprintTicks: 0,
+    lockEnteredOnFoot: false,
+    lockAbortedToCombatSec: 999.0,
+    lockToBlindMashSec: 999.0,
+    lockBlindMashHz: 0.0,
+    policeGrappleCooccurOk: false,
+    negFalseTriggers: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 54A: 60Hz OCR grapple (`連按 □ 掙脫`) -> 6-12 Hz pulsing, NEVER solid-hold, exits cleanly to combat_escape_sprint!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("steal_and_sell_car")(ctx, { continuous: true, useLockAndApproachSkill: true });
+    let edges = 0, prevSq = false, mashSec = 0, curConsec = 0, sprintAfter = 0;
+    const dt60 = 1 / 60;
+    for (let i = 0; i < 240; i++) {
+      const tSec = i * dt60;
+      const grappled = tSec < 1.50;
+      const obs = {
+        dt: dt60, tSec: Number(tSec.toFixed(4)), s1: grappled ? "in_combat" : "on_foot", engineRunning: false,
+        motion: grappled ? 2.5 : 5.0, minimapDiff: grappled ? 0.10 : 4.5, flowMagMean: grappled ? 0.01 : 0.045, egoSpeed: grappled ? 0.01 : 0.18,
+        upperHoodLCR: [0.85, 0.85, 0.85], corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.85, 0.85, 0.85, 0.8, 0.8],
+        v3LiveOCRSample: grappled ? ["連按 □ 掙脫"] : [],
+      };
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const hasSq = Array.isArray(act.buttons) && act.buttons.indexOf("square") >= 0;
+      if (act.tag === "pos:grapple_mash_square") {
+        mashSec += dt60;
+        if (hasSq && !prevSq) edges++;
+        if (hasSq) { curConsec++; if (curConsec > stats.ocrMaxConsecSq) stats.ocrMaxConsecSq = curConsec; }
+        else curConsec = 0;
+      } else if (tSec >= 1.55 && act.tag === "pos:combat_escape_sprint") {
+        sprintAfter++;
+      }
+      prevSq = hasSq;
+    }
+    stats.ocrHz60 = mashSec > 0 ? Number((edges / mashSec).toFixed(2)) : 0.0;
+    stats.ocrExitedToSprint = sprintAfter >= 20;
+  }
+
+  // Part 54B: Blind grapple-pinned safety net (`s1="in_combat", mmDiff=0.12, empty OCR`) -> fires ~0.8s, 6-12Hz burst, resumes sprint!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("steal_and_sell_car")(ctx, { continuous: true, useLockAndApproachSkill: true });
+    let edgesB = 0, prevSqB = false, mashSecB = 0, sprintAfterB = 0, sawMashB = false;
+    for (let i = 0; i < 120; i++) {
+      const tSec = i * 0.04;
+      const obs = {
+        dt: 0.04, tSec: Number(tSec.toFixed(3)), s1: "in_combat", engineRunning: false,
+        motion: 2.0, minimapDiff: tSec >= 2.80 ? 4.0 : 0.12, flowMagMean: tSec >= 2.80 ? 0.04 : 0.008, egoSpeed: tSec >= 2.80 ? 0.15 : 0.01,
+        upperHoodLCR: [0.85, 0.85, 0.85], corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.85, 0.85, 0.85, 0.8, 0.8],
+        v3LiveOCRSample: [],
+      };
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const hasSq = Array.isArray(act.buttons) && act.buttons.indexOf("square") >= 0;
+      if (act.tag === "pos:grapple_mash_square") {
+        if (!sawMashB) stats.blindBurstFiredAtSec = Number(tSec.toFixed(2));
+        sawMashB = true;
+        mashSecB += 0.04;
+        if (hasSq && !prevSqB) edgesB++;
+      } else if (sawMashB && act.tag === "pos:combat_escape_sprint") {
+        sprintAfterB++;
+      }
+      prevSqB = hasSq;
+    }
+    stats.blindBurstHz = mashSecB > 0 ? Number((edgesB / mashSecB).toFixed(2)) : 0.0;
+    stats.blindResumedSprint = sprintAfterB >= 10;
+  }
+
+  // Part 54C: Mid-steal grapple abort (`steal_car`) + on-foot `evade_police_sf` grapple mash + K5 timeout cap <= 6.5s!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genSt = skills.get("steal_car")(ctx, { skipWake: true });
+    for (let i = 0; i < 15; i++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5, vehFrac: 0.25,
+        v3LiveOCRSample: i >= 2 ? ["連按 □ 掙脫"] : ["△ 勾門鎖"],
+      };
+      ctx.obs = obs;
+      const st = genSt.next();
+      if (st.done) {
+        stats.stealAbortedOnGrapple = Boolean(st.value && st.value.inCombat === true);
+        break;
+      }
+      checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+    }
+
+    const sbEv = createSandbox();
+    const genEv = sbEv.skills.get("evade_police_sf")(sbEv.ctx, { maxDurationSec: 5.0, causalVehicleLatch: false });
+    let prevSqEv = false;
+    for (let i = 0; i < 60; i++) {
+      const tSec = i * 0.02;
+      const obs = {
+        dt: 0.02, tSec: Number(tSec.toFixed(3)), s1: "in_combat", isWanted: true, wantedLevel: 1, engineRunning: false,
+        motion: 2.0, minimapDiff: 0.12, flowMagMean: 0.01, egoSpeed: 0.01,
+        upperHoodLCR: [0.85, 0.85, 0.85], corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.85, 0.85, 0.85, 0.8, 0.8],
+        corridorRoad9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+        v3LiveOCRSample: tSec < 0.80 ? ["Struggle to break free"] : [],
+      };
+      sbEv.ctx.obs = obs;
+      const st = genEv.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbEv.sandbox, sbEv.ctx, obs, st.value, stats);
+      const hasSq = Array.isArray(act.buttons) && act.buttons.indexOf("square") >= 0;
+      if (act.tag === "pos:grapple_mash_square" && hasSq && !prevSqEv) stats.evadeOnFootGrapplePulses++;
+      prevSqEv = hasSq;
+    }
+
+    const sbCap = createSandbox();
+    const genCap = sbCap.skills.get("qte_mash_square")(sbCap.ctx, { grappleMode: true, timeoutSec: 20.0 });
+    let elCap = 0;
+    for (let i = 0; i < 400; i++) {
+      const obs = { dt: 0.02, s1: "in_combat", minimapDiff: 0.1, v3LiveOCRSample: ["連按 □ 掙脫"] };
+      sbCap.ctx.obs = obs;
+      const st = genCap.next();
+      if (st.done) {
+        stats.k5TimeoutCapSec = Number(elCap.toFixed(2));
+        break;
+      }
+      checkActionInvariants(sbCap.sandbox, sbCap.ctx, obs, st.value, stats);
+      elCap += 0.02;
+    }
+
+    // Positive police-chase grapple co-occurrence (`#2571`): 1★ cop HUD (`擺脫警方`/`警方`) alongside explicit grapple / activeQTEType MUST still detect!
+    const G = sbCap.sandbox.__FSM_GRAPPLE_MASH__;
+    stats.policeGrappleCooccurOk = Boolean(
+      G.detectGrappleMashSquareOcr({ s1: "in_combat", v3LiveOCRSample: ["擺脫警方", "連按 □ 掙脫"] }) === true &&
+      G.detectGrappleMashSquareOcr({ s1: "in_combat", activeQTEType: "mash_square", v3LiveOCRSample: ["警方"] }) === true
+    );
+    // Negative controls (incl. Red-Team #2566/#2571): `擺脫警方`, `警方+連按□`, `連按 ✕ 衝刺`, `連按 ○ 啟動引擎`, `反覆按 X 奔跑`, `破窗`, `新增標記`, `儲存遊戲`, `起身`, `in_vehicle` MUST NOT trigger!
+    const negs = [
+      { s1: "in_combat", v3LiveOCRSample: ["擺脫警方"] },
+      { s1: "on_foot", v3LiveOCRSample: ["擺脫警察追捕"] },
+      { s1: "in_combat", v3LiveOCRSample: ["警方", "連按 □"] },
+      { s1: "on_foot", v3LiveOCRSample: ["連按 ✕ 衝刺"] },
+      { s1: "on_foot", v3LiveOCRSample: ["連按 ○ 啟動引擎"] },
+      { s1: "on_foot", v3LiveOCRSample: ["反覆按 X 奔跑"] },
+      { s1: "on_foot", v3LiveOCRSample: ["□ 破窗"] },
+      { s1: "on_foot", v3LiveOCRSample: ["新增標記", "連按"] },
+      { s1: "map", v3LiveOCRSample: ["新增標記", "設定目的地"] },
+      { s1: "menu", v3LiveOCRSample: ["儲存遊戲", "掙脫"] },
+      { s1: "in_combat", v3LiveOCRSample: ["X | 起身", "掙脫"] },
+      { s1: "in_vehicle", v3LiveOCRSample: ["Resist", "連按"] },
+    ];
+    for (const nc of negs) {
+      if (G.detectGrappleMashSquareOcr(nc)) stats.negFalseTriggers++;
+    }
+  }
+
+  // Part 54D (Red-Team #2566 P1 #1): 35s persistent-OCR K5-free cycling in BOTH `steal_and_sell_car` & `evade_police_sf`!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genP = skills.get("steal_and_sell_car")(ctx, { continuous: true, useLockAndApproachSkill: true });
+    for (let i = 0; i < 700; i++) {
+      const obs = {
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_combat", engineRunning: false,
+        motion: 2.0, minimapDiff: 0.12, flowMagMean: 0.01, egoSpeed: 0.01,
+        upperHoodLCR: [0.85, 0.85, 0.85], corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.85, 0.85, 0.85, 0.8, 0.8],
+        v3LiveOCRSample: ["連按 □ 掙脫"],
+      };
+      ctx.obs = obs;
+      const st = genP.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (ctx.lastGuardStop) stats.persistentOcrK5Stops++;
+      if (act.tag === "pos:combat_escape_sprint") stats.persistentOcrSprintTicks++;
+    }
+
+    const sbEvP = createSandbox();
+    const genEvP = sbEvP.skills.get("evade_police_sf")(sbEvP.ctx, { maxDurationSec: 30.0, causalVehicleLatch: false });
+    for (let i = 0; i < 500; i++) {
+      const obs = {
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: "in_combat", isWanted: true, wantedLevel: 1, engineRunning: false,
+        motion: 2.0, minimapDiff: 0.12, flowMagMean: 0.01, egoSpeed: 0.01,
+        upperHoodLCR: [0.85, 0.85, 0.85], corridorDepth9: [0.8, 0.8, 0.85, 0.85, 0.85, 0.85, 0.85, 0.8, 0.8],
+        corridorRoad9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+        v3LiveOCRSample: ["連按 □ 掙脫"],
+      };
+      sbEvP.ctx.obs = obs;
+      const st = genEvP.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbEvP.sandbox, sbEvP.ctx, obs, st.value, stats);
+      if (sbEvP.ctx.lastGuardStop) stats.evadePersistentK5Stops++;
+      if (act.tag === "pos:evade_police_sprint") stats.evadePersistentSprintTicks++;
+    }
+  }
+
+  // Part 54E (Red-Team #2566 P1 #2): `on_foot -> lock_and_approach_target -> s1="in_combat"` empty-OCR handoff + `qte_lockpick` OCR abort!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genLk = skills.get("steal_and_sell_car")(ctx, { continuous: true, useLockAndApproachSkill: true });
+    let lkEdges = 0, prevSqLk = false, lkMashSec = 0;
+    for (let i = 0; i < 90; i++) {
+      const inC = i >= 10;
+      const cSec = inC ? Number(((i - 10) * 0.05).toFixed(2)) : 0;
+      const obs = {
+        dt: 0.05, tSec: Number((i * 0.05).toFixed(3)), s1: inC ? "in_combat" : "on_foot", engineRunning: false,
+        motion: inC ? 2.0 : 4.5, minimapDiff: inC ? 0.10 : 3.5, flowMagMean: inC ? 0.008 : 0.04, egoSpeed: inC ? 0.01 : 0.16,
+        upperHoodLCR: [0.85, 0.85, 0.85], corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+        corridorRoad9: [0.7, 0.75, 0.8, 0.85, 0.85, 0.85, 0.8, 0.75, 0.7],
+        v3LiveOCRSample: [],
+      };
+      ctx.obs = obs;
+      const st = genLk.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      if (!inC && tg.startsWith("pos:lock_")) stats.lockEnteredOnFoot = true;
+      if (inC) {
+        if (tg === "pos:combat_escape_sprint" && cSec < stats.lockAbortedToCombatSec) {
+          stats.lockAbortedToCombatSec = cSec;
+        }
+        const hasSq = Array.isArray(act.buttons) && act.buttons.indexOf("square") >= 0;
+        if (tg === "pos:grapple_mash_square") {
+          if (cSec < stats.lockToBlindMashSec) stats.lockToBlindMashSec = cSec;
+          lkMashSec += 0.05;
+          if (hasSq && !prevSqLk) lkEdges++;
+        }
+        prevSqLk = hasSq;
+      }
+    }
+    stats.lockBlindMashHz = lkMashSec > 0 ? Number((lkEdges / lkMashSec).toFixed(2)) : 0.0;
+
+    const sbLp = createSandbox();
+    const genLp = sbLp.skills.get("qte_lockpick")(sbLp.ctx, { timeoutSec: 12.0 });
+    for (let i = 0; i < 15; i++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5,
+        v3LiveOCRSample: i >= 3 ? ["連按 □ 掙脫"] : ["撬開"],
+      };
+      sbLp.ctx.obs = obs;
+      const st = genLp.next();
+      if (st.done) {
+        stats.lockpickAbortedOnGrapple = Boolean(st.value && st.value.reason === "aborted_in_combat" && st.value.inCombat === true);
+        break;
+      }
+      checkActionInvariants(sbLp.sandbox, sbLp.ctx, obs, st.value, stats);
+    }
+  }
+
+  return stats;
+}
+
 // Gate 50 (MILESTONE!): FSM v230h.3 Real E308 c07 `fs=0.957` Hold Dead-Zone + c10 Alley Hold + c05 Flipped-Tri + Iron Law #1 Fresh-Car Audit
 {
   const m = runFixture50E308DeadZoneFlippedTriFreshCar();
@@ -7912,6 +8188,36 @@ function runFixture53E312StickyCarLockDynLeadFenceDetour() {
     ["lotGridDetourTicks >= 10", m.lotGridDetourTicks >= 10, `got ${m.lotGridDetourTicks}`],
     ["lotGridDetourSteerPos >= 10", m.lotGridDetourSteerPos >= 10, `got ${m.lotGridDetourSteerPos}`],
     ["lotGridDetourCancelledOnStreet == true", m.lotGridDetourCancelledOnStreet === true, `got ${m.lotGridDetourCancelledOnStreet}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 54: FSM v230k Vic #2563 人物「連按 □ 掙脫」 Grapple Mash-Square QTE (6-12Hz Pulsing + Blind Pin Safety Net + 35s K5-Free Cycling + Lock/Lockpick Abort + Negative Controls)
+{
+  const m = runFixture54GrappleMashSquareQte();
+  evaluateGate("54", "Vic #2563 grapple mash-square QTE (連按□掙脫)", m, [
+    ["ocrHz60 in [6.0, 12.0]", m.ocrHz60 >= 6.0 && m.ocrHz60 <= 12.0, `got ${m.ocrHz60}Hz`],
+    ["ocrMaxConsecSq <= 6", m.ocrMaxConsecSq <= 6, `got ${m.ocrMaxConsecSq}`],
+    ["ocrExitedToSprint == true", m.ocrExitedToSprint === true, `got ${m.ocrExitedToSprint}`],
+    ["blindBurstFiredAtSec in [0.75, 1.05]", m.blindBurstFiredAtSec >= 0.75 && m.blindBurstFiredAtSec <= 1.05, `got ${m.blindBurstFiredAtSec}s`],
+    ["blindBurstHz in [6.0, 12.0]", m.blindBurstHz >= 6.0 && m.blindBurstHz <= 12.0, `got ${m.blindBurstHz}Hz`],
+    ["blindResumedSprint == true", m.blindResumedSprint === true, `got ${m.blindResumedSprint}`],
+    ["stealAbortedOnGrapple == true", m.stealAbortedOnGrapple === true, `got ${m.stealAbortedOnGrapple}`],
+    ["lockpickAbortedOnGrapple == true", m.lockpickAbortedOnGrapple === true, `got ${m.lockpickAbortedOnGrapple}`],
+    ["evadeOnFootGrapplePulses >= 5", m.evadeOnFootGrapplePulses >= 5, `got ${m.evadeOnFootGrapplePulses}`],
+    ["k5TimeoutCapSec <= 6.6", m.k5TimeoutCapSec <= 6.6, `got ${m.k5TimeoutCapSec}s`],
+    ["persistentOcrK5Stops == 0", m.persistentOcrK5Stops === 0, `got ${m.persistentOcrK5Stops}`],
+    ["persistentOcrSprintTicks >= 100", m.persistentOcrSprintTicks >= 100, `got ${m.persistentOcrSprintTicks}`],
+    ["evadePersistentK5Stops == 0", m.evadePersistentK5Stops === 0, `got ${m.evadePersistentK5Stops}`],
+    ["evadePersistentSprintTicks >= 60", m.evadePersistentSprintTicks >= 60, `got ${m.evadePersistentSprintTicks}`],
+    ["lockEnteredOnFoot == true", m.lockEnteredOnFoot === true, `got ${m.lockEnteredOnFoot}`],
+    ["lockAbortedToCombatSec <= 0.15", m.lockAbortedToCombatSec <= 0.15, `got ${m.lockAbortedToCombatSec}s`],
+    ["lockToBlindMashSec <= 1.20", m.lockToBlindMashSec <= 1.20, `got ${m.lockToBlindMashSec}s`],
+    ["lockBlindMashHz in [6.0, 12.0]", m.lockBlindMashHz >= 6.0 && m.lockBlindMashHz <= 12.0, `got ${m.lockBlindMashHz}Hz`],
+    ["policeGrappleCooccurOk == true", m.policeGrappleCooccurOk === true, `got ${m.policeGrappleCooccurOk}`],
+    ["negFalseTriggers == 0", m.negFalseTriggers === 0, `got ${m.negFalseTriggers}`],
     ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
     ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
     ["NaN == 0", m.nan === 0, `got ${m.nan}`],
@@ -8029,6 +8335,8 @@ for (const r of results) {
     detail = `c01[rl=${m.c01RelevelTicks},ex=${m.c01TimeoutReason}@${m.c01TimeoutSec}s] c12[rl=${m.c12RelevelTicks},ex=${m.c12TimeoutReason}@${m.c12TimeoutSec}s] blkRe=${m.missionReentryBlocked} fr[w48=${m.frontierAvoidsWalked48},wp=${m.frontierBeaconOk},rep=${m.frontierRollingReplans},car=${m.carBeaconPriorityOk},pns=${m.payNSprayBeaconOk}] flip=${m.flippedRoofBailReason}@${m.flippedRoofBailSec}s(tri=${m.flippedRoofTriTicks}) pk=${m.turnPeekTicks}/${m.fastStraightPeekTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "53") {
     detail = `hop[A=${m.hopAMaxJumpM}m,B=${m.hopBMaxJumpM}m,miss=${m.approachMissingBeaconTicks},rx=${m.maxLockedAbsRx}] sticky[occ=${m.stickyHeldOcclusionTicks},ign=${m.stickyIgnoredOtherCarTicks},frDrop=${m.stickyFrontierDropouts},lxFlip=${m.stickyWrongSignLxTicks},blk=${m.stickyBeaconBlinks},exp=${m.stickyUnlockedAfterExpiry}] c05[brk=${m.c05LeadBrakeTicks}@${m.c05FirstBrakeTSec}s,maxR2=${m.c05MaxR2DuringLeadClosing},oppFP=${m.c08OppLaneFalseBrakeTicks}] lotDet[t=${m.lotGridDetourTicks},pos=${m.lotGridDetourSteerPos},can=${m.lotGridDetourCancelledOnStreet}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "54") {
+    detail = `ocr[${m.ocrHz60}Hz,maxSq=${m.ocrMaxConsecSq},spr=${m.ocrExitedToSprint}] blind[@${m.blindBurstFiredAtSec}s,${m.blindBurstHz}Hz,spr=${m.blindResumedSprint}] stl/lpAb=${m.stealAbortedOnGrapple}/${m.lockpickAbortedOnGrapple} p35s[k5=${m.persistentOcrK5Stops}/${m.evadePersistentK5Stops},spr=${m.persistentOcrSprintTicks}/${m.evadePersistentSprintTicks}] lkInC[ab=${m.lockAbortedToCombatSec}s,msh=${m.lockToBlindMashSec}s@${m.lockBlindMashHz}Hz] copCo=${m.policeGrappleCooccurOk} cap=${m.k5TimeoutCapSec}s negFP=${m.negFalseTriggers} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

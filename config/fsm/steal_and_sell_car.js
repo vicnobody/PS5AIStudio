@@ -3165,6 +3165,7 @@
     // - `combatVetoLeftSec`: 8s veto on `steal_hold_tri`/`qte_lockpick` with `pos:combat_escape_sprint` when attacked on foot (`s1 === "in_combat"`).
     // - `postStealWindowLeftSec`: 35s anti-carjack getaway boost window carried into `opt_a_toggle_shield` after stealing a car!
     let combatVetoLeftSec = 0;
+    let ocrGrappleCdSec = 0.0;
     let postStealWindowLeftSec = 0;
     // FSM v225h (#2325 P0 #2 — E292 c01 1-frame `s1=in_vehicle` flicker after `own_car_or_nonsedan_walkaway` cure):
     // Require `>= 0.35s` continuous `s1 === "in_vehicle"` (and reject red-SUV flickers during walkaway cooldown)
@@ -3178,6 +3179,10 @@
       if (isAlreadyInVehicle(obs) || causalVehicleLatched) return false;
       const C_cb = globalThis.__FSM_DRIVING_CORE__;
       if (C_cb && typeof C_cb.detectKnockdownStandUpOcr === "function" && C_cb.detectKnockdownStandUpOcr(obs)) {
+        return true;
+      }
+      const G_cb = globalThis.__FSM_GRAPPLE_MASH__;
+      if (G_cb && typeof G_cb.detectGrappleMashSquareOcr === "function" && G_cb.detectGrappleMashSquareOcr(obs)) {
         return true;
       }
       if (obs.s1 === "in_combat") return true;
@@ -3237,6 +3242,9 @@
 
     function* runCombatEscapeSprint() {
       let burstSec = 0;
+      let grapplePinSec = 0.0;
+      let blindGrappleCdSec = 0.0;
+      let sawInCombatBurst = Boolean(ctx.obs && ctx.obs.s1 === "in_combat");
       updatePostLoadingGrace(ctx.obs, 0);
       while (
         combatVetoLeftSec > 0 &&
@@ -3248,18 +3256,66 @@
         ctx.obs.s1 !== "in_water"
       ) {
         const obsC = ctx.obs;
-        if (obsC.s1 === "in_combat" && burstSec < 6.0) {
-          combatVetoLeftSec = Math.max(combatVetoLeftSec, 8.0);
+        if (obsC.s1 === "in_combat") {
+          sawInCombatBurst = true;
+          if (burstSec < 6.0) combatVetoLeftSec = Math.max(combatVetoLeftSec, 8.0);
         }
+        const C_kdRun = globalThis.__FSM_DRIVING_CORE__;
+        const isKnockedDownNow = Boolean(
+          C_kdRun && typeof C_kdRun.detectKnockdownStandUpOcr === "function" && C_kdRun.detectKnockdownStandUpOcr(obsC)
+        );
+        // FSM v230k (Gate #54 — Vic #2563 `人物「連按 □ 掙脫」` grapple escape!):
+        // (1) Immediate OCR grapple mash (`掙脫`/`連按 □`/`拉扯`/`struggle`/`break free`) -> `qte_mash_square` (~9Hz pulses)
+        //     with explicit cooldown `ocrGrappleCdSec` (`2.0s` after timeout, `0.8s` after clear) + fall-through to sprint
+        //     so persistent/cached OCR NEVER triggers K5_STATE_OVER_30S and Jason actually sprints away between bursts!
+        // (2) Blind grapple-pinned safety net: while `in_combat` (or post-scuffle <=5s) with live `minimapDiff < 0.80`
+        //     and zero walking speed (`egoSpeed < 0.05`) for >= 0.80s -> crisp `1.6s` `qte_mash_square` burst -> sprint!
+        const G_run = globalThis.__FSM_GRAPPLE_MASH__;
+        const ocrGrappleNow = Boolean(
+          !isKnockedDownNow &&
+          ocrGrappleCdSec <= 0 &&
+          G_run && typeof G_run.detectGrappleMashSquareOcr === "function" &&
+          G_run.detectGrappleMashSquareOcr(obsC)
+        );
+        if (ocrGrappleNow) {
+          cycleYielded = true;
+          grapplePinSec = 0.0;
+          const gRes = yield* safeCall(ctx, "qte_mash_square", {
+            grappleMode: true,
+            timeoutSec: 6.0,
+            clearHoldSec: 0.45,
+          });
+          const gEl = (gRes && Number(gRes.elapsed) > 0) ? Number(gRes.elapsed) : 0.10;
+          burstSec += gEl;
+          combatVetoLeftSec = Math.max(combatVetoLeftSec, 3.0);
+          ocrGrappleCdSec = (gRes && gRes.reason === "grapple_mash_cleared") ? 0.80 : 2.0;
+          if (
+            !ctx.obs ||
+            ctx.obs.s1 === "menu" ||
+            ctx.obs.s1 === "map" ||
+            ctx.obs.s1 === "in_water" ||
+            (ctx.obs.s1 === "in_vehicle" && !isPostLoadingRespawnInVehFlicker(ctx.obs))
+          ) {
+            if (ctx.obs && ctx.obs.s1 === "in_vehicle" && !isPostLoadingRespawnInVehFlicker(ctx.obs)) {
+              ocrGrappleCdSec = 0.0;
+            }
+            break;
+          }
+          // Fall through directly into `pos:combat_escape_sprint` so `st.currentTag` always rotates (0 K5!) and Jason flees!
+        }
+        const obsSpr = ctx.obs || obsC;
+        const isKnockedDownSpr = Boolean(
+          C_kdRun && typeof C_kdRun.detectKnockdownStandUpOcr === "function" && C_kdRun.detectKnockdownStandUpOcr(obsSpr)
+        );
         // Slight steer away from blocked side using upperHoodLCR / corridorDepth9 (K6 on_foot clean!)
         let leftD = 0.60;
         let rightD = 0.60;
-        if (Array.isArray(obsC.corridorDepth9) && obsC.corridorDepth9.length === 9) {
-          leftD = ((Number(obsC.corridorDepth9[0]) || 0) + (Number(obsC.corridorDepth9[1]) || 0) + (Number(obsC.corridorDepth9[2]) || 0)) / 3.0;
-          rightD = ((Number(obsC.corridorDepth9[6]) || 0) + (Number(obsC.corridorDepth9[7]) || 0) + (Number(obsC.corridorDepth9[8]) || 0)) / 3.0;
-        } else if (Array.isArray(obsC.upperHoodLCR) && obsC.upperHoodLCR.length >= 3) {
-          leftD = Number(obsC.upperHoodLCR[0]) || 0.60;
-          rightD = Number(obsC.upperHoodLCR[2]) || 0.60;
+        if (Array.isArray(obsSpr.corridorDepth9) && obsSpr.corridorDepth9.length === 9) {
+          leftD = ((Number(obsSpr.corridorDepth9[0]) || 0) + (Number(obsSpr.corridorDepth9[1]) || 0) + (Number(obsSpr.corridorDepth9[2]) || 0)) / 3.0;
+          rightD = ((Number(obsSpr.corridorDepth9[6]) || 0) + (Number(obsSpr.corridorDepth9[7]) || 0) + (Number(obsSpr.corridorDepth9[8]) || 0)) / 3.0;
+        } else if (Array.isArray(obsSpr.upperHoodLCR) && obsSpr.upperHoodLCR.length >= 3) {
+          leftD = Number(obsSpr.upperHoodLCR[0]) || 0.60;
+          rightD = Number(obsSpr.upperHoodLCR[2]) || 0.60;
         }
         let escLx = 0.25;
         let escRx = 0.14;
@@ -3271,14 +3327,10 @@
           escRx = -0.20;
         }
         cycleYielded = true;
-        const C_kdRun = globalThis.__FSM_DRIVING_CORE__;
-        const isKnockedDownNow = Boolean(
-          C_kdRun && typeof C_kdRun.detectKnockdownStandUpOcr === "function" && C_kdRun.detectKnockdownStandUpOcr(obsC)
-        );
         // v190 (#1620/#1621 E221 c12@799..921 -> c13 BUSTED fix):
         // When knocked down (`X | 起身`), pulse rising-edge `cross` (0.18s on / 0.12s off) to stand up immediately
         // while holding full flee sprint direction (`pos:knockdown_standup_flee`, K6 on_foot clean, 0 masks)!
-        const escBtns = isKnockedDownNow
+        const escBtns = isKnockedDownSpr
           ? (((burstSec % 0.30) < 0.18) ? ["cross"] : [])
           : ["cross"];
         yield {
@@ -3290,17 +3342,54 @@
           l2: 0,
           buttons: escBtns,
           stage: "on_foot",
-          tag: isKnockedDownNow ? "pos:knockdown_standup_flee" : "pos:combat_escape_sprint",
+          tag: isKnockedDownSpr ? "pos:knockdown_standup_flee" : "pos:combat_escape_sprint",
         };
         const dtC = stepDt(ctx.obs);
         combatVetoLeftSec = Math.max(0, combatVetoLeftSec - dtC);
         burstSec += dtC;
+        if (ocrGrappleCdSec > 0) ocrGrappleCdSec = Math.max(0.0, ocrGrappleCdSec - dtC);
+        if (blindGrappleCdSec > 0) blindGrappleCdSec = Math.max(0.0, blindGrappleCdSec - dtC);
+
+        const curObsG = ctx.obs || obsSpr;
+        const postYieldSafeFootG = Boolean(curObsG && (curObsG.s1 === "in_combat" || curObsG.s1 === "on_foot"));
+        const postYieldKnockedDownG = Boolean(
+          C_kdRun && typeof C_kdRun.detectKnockdownStandUpOcr === "function" && C_kdRun.detectKnockdownStandUpOcr(curObsG)
+        );
+        const hasMmG = curObsG.minimapDiff !== undefined && curObsG.minimapDiff !== null && Number.isFinite(Number(curObsG.minimapDiff));
+        const mmG = hasMmG ? Number(curObsG.minimapDiff) : 99.0;
+        const hasEgoG = curObsG.egoSpeed !== undefined && curObsG.egoSpeed !== null && Number.isFinite(Number(curObsG.egoSpeed));
+        const egoG = hasEgoG ? Math.max(0.0, Number(curObsG.egoSpeed)) : 0.0;
+        const inCombatContextG = Boolean(postYieldSafeFootG && (curObsG.s1 === "in_combat" || (sawInCombatBurst && burstSec <= 5.0)));
+        if (!postYieldKnockedDownG && blindGrappleCdSec <= 0 && ocrGrappleCdSec <= 0 && inCombatContextG && hasMmG && mmG < 0.80 && (!hasEgoG || egoG < 0.05)) {
+          grapplePinSec += dtC;
+          if ((grapplePinSec + 1e-6) >= 0.80) {
+            grapplePinSec = 0.0;
+            blindGrappleCdSec = 2.2;
+            const gBlindRes = yield* safeCall(ctx, "qte_mash_square", {
+              grappleMode: true,
+              blindMode: true,
+              blindBurstSec: 1.6,
+              timeoutSec: 6.0,
+              clearHoldSec: 0.45,
+            });
+            const gbEl = (gBlindRes && Number(gBlindRes.elapsed) > 0) ? Number(gBlindRes.elapsed) : 0.10;
+            burstSec += gbEl;
+            combatVetoLeftSec = Math.max(combatVetoLeftSec, 3.0);
+          }
+        } else if (hasMmG && mmG >= 1.5) {
+          grapplePinSec = 0.0;
+        } else {
+          grapplePinSec = Math.max(0.0, grapplePinSec - dtC * 1.5);
+        }
       }
     }
 
     while (true) {
       summary.cycles++;
       updatePostLoadingGrace(ctx.obs, 0);
+      if (ctx.obs && ctx.obs.s1 === "in_vehicle" && !isPostLoadingRespawnInVehFlicker(ctx.obs)) {
+        ocrGrappleCdSec = 0.0;
+      }
       let cycleYielded = false;
       let cycleMissedSteal = false;
       let shopOverlayFromDrive = false;
@@ -4652,6 +4741,13 @@
                   if (onFootSettleGpsCooldownSec > 0) {
                     onFootSettleGpsCooldownSec = Math.max(0.0, onFootSettleGpsCooldownSec - Number(lockRes.stats.elapsedSec));
                   }
+                }
+                if (lockRes && (lockRes.grappleDetected || lockRes.inCombat || lockRes.reason === "aborted_in_combat" || lockRes.reason === "aborted_in_combat_grapple")) {
+                  combatVetoLeftSec = 8.0;
+                  causalVehicleLatched = false;
+                  clearDeadEngineAndEverMovedMissionGlobals();
+                  yield* runCombatEscapeSprint();
+                  break;
                 }
                 if (lockRes && lockRes.suspectedInVehicle) {
                   summary.targetApproach = null;

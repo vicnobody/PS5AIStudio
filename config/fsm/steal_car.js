@@ -371,6 +371,8 @@
     function isStealCombatNow(obsC) {
       if (!obsC || typeof obsC !== "object") return false;
       if (isStealKnockdownNow(obsC)) return true;
+      const G_sc = globalThis.__FSM_GRAPPLE_MASH__;
+      if (G_sc && typeof G_sc.detectGrappleMashSquareOcr === "function" && G_sc.detectGrappleMashSquareOcr(obsC)) return true;
       if (obsC.s1 === "in_combat") return true;
       if (obsC.s1 === "on_foot") {
         const C_sc = globalThis.__FSM_DRIVING_CORE__;
