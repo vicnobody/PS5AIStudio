@@ -860,16 +860,17 @@ public final class NativeLANWebServer: @unchecked Sendable {
             var cfg: [String: Any]
             if method == "POST" {
                 let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
-                let rawConfirm: Int? = {
-                    if let v = json["staticConfirmFrames"] as? Int { return v }
-                    if let n = json["staticConfirmFrames"] as? NSNumber { return n.intValue }
-                    return nil
-                }()
-                let rawCluster: Int? = {
-                    if let v = json["minStaticClusterCells"] as? Int { return v }
-                    if let n = json["minStaticClusterCells"] as? NSNumber { return n.intValue }
-                    return nil
-                }()
+                let parseNonBoolInt: (Any?) -> Int? = { raw in
+                    guard let raw else { return nil }
+                    if let n = raw as? NSNumber {
+                        if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+                        let d = n.doubleValue
+                        return d.isFinite ? Int(d.rounded()) : nil
+                    }
+                    return raw as? Int
+                }
+                let rawConfirm = parseNonBoolInt(json["staticConfirmFrames"])
+                let rawCluster = parseNonBoolInt(json["minStaticClusterCells"])
                 cfg = wm.updateBEVConfig(staticConfirmFrames: rawConfirm, minStaticClusterCells: rawCluster)
             } else {
                 cfg = wm.bevConfigDictionary()

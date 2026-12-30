@@ -3225,11 +3225,14 @@ public final class NativePS5StudioModel: ObservableObject {
         // while generic mash verbs (`連按`/`反覆按`/`快速按`/`mash`/`tap`) require a Square cue AND zero conflicting non-square/action words!
         let explicitGrappleKeywords = [
             "掙脫", "掙開", "掙扎", "拉扯",
-            "struggle", "resist", "break free", "shove off", "mash square"
+            "struggle", "break free", "shove off", "mash square"
         ]
-        if explicitGrappleKeywords.contains(where: { allLower.contains($0) }) { return "mash_square" }
+        if explicitGrappleKeywords.contains(where: { allLower.contains($0) })
+            || allLower.range(of: #"\bresist\b"#, options: .regularExpression) != nil {
+            return "mash_square"
+        }
 
-        let genericMashKeywords = ["連按", "反覆按", "快速按", "mash", "tap"]
+        let genericMashKeywords = ["連按", "反覆按", "快速按"]
         let squareCueKeywords = ["□", "口", "方塊", "正方形", "square"]
         let nonSquareConflictKeywords = [
             "✕", "×", "○", "◎", "△", "l1", "r1", "l2", "r2", "l3", "r3",
@@ -3239,6 +3242,7 @@ public final class NativePS5StudioModel: ObservableObject {
             "sprint", "swim", "engine", "stand up", "break window"
         ]
         let hasGenericMash = genericMashKeywords.contains(where: { allLower.contains($0) })
+            || allLower.range(of: #"\b(mash|tap)\b"#, options: .regularExpression) != nil
         let hasSquareCue = squareCueKeywords.contains(where: { allLower.contains($0) })
         let hasConflict = nonSquareConflictKeywords.contains(where: { allLower.contains($0) })
             || allLower.range(of: #"\b[xo]\b"#, options: .regularExpression) != nil

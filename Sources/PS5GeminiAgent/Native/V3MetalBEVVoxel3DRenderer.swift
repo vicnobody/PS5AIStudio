@@ -66,6 +66,17 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
         }
     }
 
+    /// BEV V3.8h (#2605): Unclamped real top-down follow-pitch mapping (`[-65°, +15°]` -> camera elevation `[18°, 86°]`).
+    /// Normal `-8°` chase cam -> `36°`; `P-38°` -> `66°`; `P-45°` -> `73°`; `P-58°+` -> `86°` true bird's-eye top-down!
+    public static func computeFollowCameraPitchDeg(
+        rawPitchDeg: Double,
+        baseChasePitchDeg: Float = 28.0
+    ) -> (clampedFollowPitchDeg: Float, cameraPitchDeg: Float) {
+        let clampedFollow = rawPitchDeg.isFinite ? Float(max(-65.0, min(15.0, rawPitchDeg))) : 0.0
+        let camPitch = max(18.0, min(86.0, baseChasePitchDeg - clampedFollow))
+        return (clampedFollow, camPitch)
+    }
+
     // Must match MSL structs verbatim
     private struct SceneUniforms {
         var viewProj: simd_float4x4
@@ -137,7 +148,7 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
 
     struct VoxelBoxInstance {
         float4 center;     // xyz = world center, w = bevelStrength
-        float4 halfExtent; // xyz = half extents, w = unused
+        float4 halfExtent; // xyz = half extents, w = yawRad (around +Y axis: +Z rotates toward +X!)
         float4 color;      // rgba
         float4 edgeTint;   // rgb = edge highlight, a = edgeMix
     };
@@ -178,13 +189,22 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
     ) {
         CubeVertex cv = verts[vid];
         VoxelBoxInstance inst = instances[iid];
-        float3 wp = inst.center.xyz + cv.pos * inst.halfExtent.xyz;
+        float3 localP = cv.pos * inst.halfExtent.xyz;
+        float3 localN = cv.normal;
+        float yaw = inst.halfExtent.w;
+        if (fabs(yaw) > 1e-4f) {
+            float cy = cos(yaw);
+            float sy = sin(yaw);
+            localP = float3(localP.x * cy + localP.z * sy, localP.y, -localP.x * sy + localP.z * cy);
+            localN = float3(localN.x * cy + localN.z * sy, localN.y, -localN.x * sy + localN.z * cy);
+        }
+        float3 wp = inst.center.xyz + localP;
         BoxVSOut out;
         out.clipPos = u.viewProj * float4(wp, 1.0f);
         out.color = inst.color;
         out.edgeTint = inst.edgeTint;
         out.worldPos = wp;
-        out.normal = cv.normal;
+        out.normal = localN;
         out.uv = cv.uv;
         out.bevelStrength = inst.center.w;
         return out;
@@ -429,7 +449,7 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
 
     private static func makeUniforms(camera: CameraParams, width: Int, height: Int, pulsePhase: Float) -> SceneUniforms {
         let yaw = camera.yawDeg * Float.pi / 180.0
-        let pitch = max(12.0, min(82.0, camera.pitchDeg)) * Float.pi / 180.0
+        let pitch = max(12.0, min(86.0, camera.pitchDeg)) * Float.pi / 180.0
         let dist = max(6.5, min(46.0, camera.distance))
         let horiz = dist * cos(pitch)
         let eye = SIMD3<Float>(
@@ -479,11 +499,11 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
         }
 
         @inline(__always)
-        func pushTranslucent(cx: Float, cy: Float, cz: Float, hx: Float, hy: Float, hz: Float, col: SIMD4<Float>, edge: SIMD4<Float>, bevel: Float = 1.0) {
+        func pushTranslucent(cx: Float, cy: Float, cz: Float, hx: Float, hy: Float, hz: Float, col: SIMD4<Float>, edge: SIMD4<Float>, bevel: Float = 1.0, yawRad: Float = 0.0) {
             guard trN < Self.maxTranslucentBoxes else { return }
             trPtr[trN] = VoxelBoxInstance(
                 center: SIMD4<Float>(cx, cy, cz, bevel),
-                halfExtent: SIMD4<Float>(hx, hy, hz, 0),
+                halfExtent: SIMD4<Float>(hx, hy, hz, yawRad),
                 color: col,
                 edgeTint: edge
             )
@@ -1035,28 +1055,60 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             pushLine(cL, cTip, col: faceGlow)
             pushLine(cR, cTip, col: faceGlow)
         } else {
-            // Translucent futuristic car chassis core + cabin wireframe (`2.0m × 4.5m × 1.42m`)
+            // BEV V3.8h Option A (#2608): Rotate Ego 3D car chassis/cabin/windshield/headlights by `egoBodyYawRelRad`
+            // so orbiting R 90° around a parked SUV shows the SUV sideways at 90° while the cyan FOV cone stays fixed UP!
+            let carYaw = Float(snap.egoBodyYawRelRad)
+            let cY = cos(carYaw)
+            let sY = sin(carYaw)
+            @inline(__always)
+            func rotCar(_ lx: Float, _ ly: Float, _ lz: Float) -> SIMD3<Float> {
+                SIMD3<Float>(lx * cY + lz * sY, ly, -lx * sY + lz * cY)
+            }
+            func pushRotWireBox(cxL: Float, cy: Float, czL: Float, hx: Float, hy: Float, hz: Float, col: SIMD4<Float>) {
+                let p000 = rotCar(cxL - hx, cy - hy, czL - hz)
+                let p100 = rotCar(cxL + hx, cy - hy, czL - hz)
+                let p101 = rotCar(cxL + hx, cy - hy, czL + hz)
+                let p001 = rotCar(cxL - hx, cy - hy, czL + hz)
+                let p010 = rotCar(cxL - hx, cy + hy, czL - hz)
+                let p110 = rotCar(cxL + hx, cy + hy, czL - hz)
+                let p111 = rotCar(cxL + hx, cy + hy, czL + hz)
+                let p011 = rotCar(cxL - hx, cy + hy, czL + hz)
+                pushLine(p000, p100, col: col); pushLine(p100, p101, col: col)
+                pushLine(p101, p001, col: col); pushLine(p001, p000, col: col)
+                pushLine(p010, p110, col: col); pushLine(p110, p111, col: col)
+                pushLine(p111, p011, col: col); pushLine(p011, p010, col: col)
+                pushLine(p000, p010, col: col); pushLine(p100, p110, col: col)
+                pushLine(p101, p111, col: col); pushLine(p001, p011, col: col)
+            }
+            // Translucent futuristic car chassis core + cabin wireframe (`2.0m × 4.5m × 1.42m`), rotated by `carYaw`
             pushTranslucent(
                 cx: 0.0, cy: 0.48, cz: 0.0,
                 hx: 0.96, hy: 0.34, hz: 2.20,
                 col: SIMD4<Float>(0.10, 0.32, 0.46, 0.30),
                 edge: egoCol,
-                bevel: 1.0
+                bevel: 1.0,
+                yawRad: carYaw
             )
+            let cabCtr = rotCar(0.0, 1.06, -0.22)
             pushTranslucent(
-                cx: 0.0, cy: 1.06, cz: -0.22,
+                cx: cabCtr.x, cy: cabCtr.y, cz: cabCtr.z,
                 hx: 0.78, hy: 0.26, hz: 1.08,
                 col: SIMD4<Float>(0.16, 0.48, 0.68, 0.24),
                 edge: egoCol,
-                bevel: 1.0
+                bevel: 1.0,
+                yawRad: carYaw
             )
-            pushWireBox(cx: 0.0, cy: 0.50, cz: 0.0, hx: 1.00, hy: 0.36, hz: 2.25, col: egoCol)
-            pushWireBox(cx: 0.0, cy: 1.12, cz: -0.22, hx: 0.80, hy: 0.28, hz: 1.10, col: SIMD4<Float>(0.72, 0.96, 1.00, 0.90))
-            // Forward headlight bar + hood chevron + rear taillight bar
-            pushLine(SIMD3(-0.88, 0.55, 2.26), SIMD3(0.88, 0.55, 2.26), col: SIMD4<Float>(1.0, 1.0, 0.92, 1.0))
-            pushLine(SIMD3(-0.52, 0.14, 1.45), SIMD3(0.0, 0.14, 2.08), col: SIMD4<Float>(1.0, 1.0, 1.0, 0.95))
-            pushLine(SIMD3(0.52, 0.14, 1.45), SIMD3(0.0, 0.14, 2.08), col: SIMD4<Float>(1.0, 1.0, 1.0, 0.95))
-            pushLine(SIMD3(-0.85, 0.56, -2.26), SIMD3(0.85, 0.56, -2.26), col: SIMD4<Float>(1.0, 0.24, 0.24, 0.95))
+            pushRotWireBox(cxL: 0.0, cy: 0.50, czL: 0.0, hx: 1.00, hy: 0.36, hz: 2.25, col: egoCol)
+            pushRotWireBox(cxL: 0.0, cy: 1.12, czL: -0.22, hx: 0.80, hy: 0.28, hz: 1.10, col: SIMD4<Float>(0.72, 0.96, 1.00, 0.90))
+            // Forward windshield + headlight bar + hood chevron + rear taillight bar (rotated with car!)
+            let wsCol = SIMD4<Float>(0.55, 0.92, 1.0, 0.92)
+            pushLine(rotCar(-0.78, 0.86, 1.08), rotCar(0.78, 0.86, 1.08), col: wsCol)
+            pushLine(rotCar(-0.78, 0.86, 1.08), rotCar(-0.74, 1.38, 0.66), col: wsCol)
+            pushLine(rotCar(0.78, 0.86, 1.08), rotCar(0.74, 1.38, 0.66), col: wsCol)
+            pushLine(rotCar(-0.88, 0.55, 2.26), rotCar(0.88, 0.55, 2.26), col: SIMD4<Float>(1.0, 1.0, 0.92, 1.0))
+            pushLine(rotCar(-0.52, 0.14, 1.45), rotCar(0.0, 0.14, 2.08), col: SIMD4<Float>(1.0, 1.0, 1.0, 0.95))
+            pushLine(rotCar(0.52, 0.14, 1.45), rotCar(0.0, 0.14, 2.08), col: SIMD4<Float>(1.0, 1.0, 1.0, 0.95))
+            pushLine(rotCar(-0.85, 0.56, -2.26), rotCar(0.85, 0.56, -2.26), col: SIMD4<Float>(1.0, 0.24, 0.24, 0.95))
         }
 
         // Heading-Up Forward Camera FOV Cone (`±34°`, always pointing UP `+Z` = PS5 Camera Look!)
@@ -1085,17 +1137,28 @@ public final class V3MetalBEVVoxel3DRenderer: @unchecked Sendable {
             pushLine(SIMD3(-0.34, 0.14, camRimZ - 0.36), SIMD3(0.0, 0.14, camRimZ + 0.16), col: fovRayCol)
             pushLine(SIMD3(0.34, 0.14, camRimZ - 0.36), SIMD3(0.0, 0.14, camRimZ + 0.16), col: fovRayCol)
         } else {
-            // Bold Luminous Heading-Up Arrow pointing straight UP (`+Z`) ahead of ego car
+            // BEV V3.8h Option A (#2608): Car heading arrow rotates with car nose (`egoBodyYawRelRad`) while cyan FOV cone stays fixed UP!
+            let carYawA = Float(snap.egoBodyYawRelRad)
+            let cA = cos(carYawA)
+            let sA = sin(carYawA)
+            @inline(__always)
+            func rotArr(_ lx: Float, _ ly: Float, _ lz: Float) -> SIMD3<Float> {
+                SIMD3<Float>(lx * cA + lz * sA, ly, -lx * sA + lz * cA)
+            }
             let arrBaseZ = egoHalfL + 0.35
             let arrTipZ = egoHalfL + 2.35
             let arrCol = SIMD4<Float>(0.82, 1.00, 0.96, 1.00)
-            pushLine(SIMD3(0.0, 0.22, arrBaseZ), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
-            pushLine(SIMD3(-0.04, 0.22, arrBaseZ), SIMD3(-0.04, 0.22, arrTipZ - 0.15), col: arrCol)
-            pushLine(SIMD3(0.04, 0.22, arrBaseZ), SIMD3(0.04, 0.22, arrTipZ - 0.15), col: arrCol)
-            pushLine(SIMD3(-0.46, 0.22, arrTipZ - 0.56), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
-            pushLine(SIMD3(0.46, 0.22, arrTipZ - 0.56), SIMD3(0.0, 0.22, arrTipZ), col: arrCol)
-            pushLine(SIMD3(-0.34, 0.22, arrTipZ - 0.82), SIMD3(0.0, 0.22, arrTipZ - 0.34), col: SIMD4<Float>(0.30, 0.96, 1.00, 0.92))
-            pushLine(SIMD3(0.34, 0.22, arrTipZ - 0.82), SIMD3(0.0, 0.22, arrTipZ - 0.34), col: SIMD4<Float>(0.30, 0.96, 1.00, 0.92))
+            pushLine(rotArr(0.0, 0.22, arrBaseZ), rotArr(0.0, 0.22, arrTipZ), col: arrCol)
+            pushLine(rotArr(-0.04, 0.22, arrBaseZ), rotArr(-0.04, 0.22, arrTipZ - 0.15), col: arrCol)
+            pushLine(rotArr(0.04, 0.22, arrBaseZ), rotArr(0.04, 0.22, arrTipZ - 0.15), col: arrCol)
+            pushLine(rotArr(-0.46, 0.22, arrTipZ - 0.56), rotArr(0.0, 0.22, arrTipZ), col: arrCol)
+            pushLine(rotArr(0.46, 0.22, arrTipZ - 0.56), rotArr(0.0, 0.22, arrTipZ), col: arrCol)
+            pushLine(rotArr(-0.34, 0.22, arrTipZ - 0.82), rotArr(0.0, 0.22, arrTipZ - 0.34), col: SIMD4<Float>(0.30, 0.96, 1.00, 0.92))
+            pushLine(rotArr(0.34, 0.22, arrTipZ - 0.82), rotArr(0.0, 0.22, arrTipZ - 0.34), col: SIMD4<Float>(0.30, 0.96, 1.00, 0.92))
+            // Fixed cyan camera-up rim tick (`+Z`) so camera look vs rotated car nose stay unmistakably distinct!
+            let camRimZ = fovOriginZ + fovReachM
+            pushLine(SIMD3(-0.38, 0.14, camRimZ - 0.40), SIMD3(0.0, 0.14, camRimZ + 0.18), col: fovRayCol)
+            pushLine(SIMD3(0.38, 0.14, camRimZ - 0.40), SIMD3(0.0, 0.14, camRimZ + 0.18), col: fovRayCol)
         }
 
         // 5b. BEV V3.8e Glowing 3D Locked Target Beacon Pillar + Pulsing Ground Rings + Guidance Line (`car`=Gold, `waypoint`=Cyan, `paynspray`=Magenta)
@@ -1702,15 +1765,20 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
         }
 
         private func applyLiveFollowCamera(from snap: V3BEV25cmSnapshot, instant: Bool = false) {
-            let rawPitch = snap.pitchDeg.isFinite ? Float(max(-20.0, min(20.0, snap.pitchDeg))) : 0.0
+            let (rawPitch, _) = V3MetalBEVVoxel3DRenderer.computeFollowCameraPitchDeg(rawPitchDeg: snap.pitchDeg)
             if instant {
                 emaFollowPitchDeg = rawPitch
             } else {
-                emaFollowPitchDeg += (rawPitch - emaFollowPitchDeg) * 0.18
+                emaFollowPitchDeg += (rawPitch - emaFollowPitchDeg) * 0.22
             }
             var cam = V3MetalBEVVoxel3DRenderer.CameraParams.chaseDefault
             cam.yawDeg = 0.0
-            cam.pitchDeg = max(14.0, min(62.0, cam.pitchDeg - emaFollowPitchDeg))
+            let (_, targetCamPitch) = V3MetalBEVVoxel3DRenderer.computeFollowCameraPitchDeg(rawPitchDeg: Double(emaFollowPitchDeg))
+            cam.pitchDeg = targetCamPitch
+            if targetCamPitch > 40.0 {
+                let tTop = min(1.0, (targetCamPitch - 40.0) / 46.0)
+                cam.distance = V3MetalBEVVoxel3DRenderer.CameraParams.chaseDefault.distance + tTop * 8.5
+            }
             camera = cam
         }
 
@@ -1804,7 +1872,7 @@ struct V3MetalBEVVoxel3DView: NSViewRepresentable {
                     }
                 }
                 camera.yawDeg = max(-80.0, min(80.0, camera.yawDeg - dx * 0.42))
-                camera.pitchDeg = max(16.0, min(78.0, camera.pitchDeg - dy * 0.35))
+                camera.pitchDeg = max(16.0, min(86.0, camera.pitchDeg - dy * 0.35))
                 renderNow()
             }
             lastDragPoint = pt

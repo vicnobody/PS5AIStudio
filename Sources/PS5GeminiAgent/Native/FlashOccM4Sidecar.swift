@@ -1535,7 +1535,10 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         egoWorldY: Double,
         egoHeadingRad: Double,
         maxAgeSec: Double = 0.45,
-        maxYawDeltaDeg: Double = 25.0
+        maxYawDeltaDeg: Double = 25.0,
+        suppressObstaclesOnConfirmedRoad: Bool = false,
+        topDownOrSteepPitch: Bool = false,
+        isOnFoot: Bool = false
     ) -> FlashOccOverlayApplyStats {
         guard overlay.allOutputsFinite,
               compact.count == V3MetalBEVOccupancySensor.gridCells,
@@ -1561,6 +1564,37 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
 
         let hasPar = (parallaxMask.count == V3MetalBEVOccupancySensor.gridCells)
         let stationaryFast = (abs(dYaw) < 0.004 && disp < 0.08)
+        // BEV V3.8h (#2606/#2607): Snapshot pre-FlashOcc Metal BEV grid (`7 KB`, ~0.0004ms) so FlashOcc obstacles
+        // (`enc=76/88`) NEVER overwrite confirmed live `SEM_ROAD` (`compact >= 26`) or hallucinate behind closer Metal pillars/walls!
+        let baseCompact: [UInt8] = suppressObstaclesOnConfirmedRoad ? compact : []
+        let camBackM: Double = isOnFoot ? Double(camBehindOnFootM) : Double(camBehindVehicleM)
+
+        @inline(__always)
+        func isOccludedBehindMetalObstacle(fwdM: Double, latM: Double) -> Bool {
+            guard suppressObstaclesOnConfirmedRoad, fwdM > 1.25, !baseCompact.isEmpty else { return false }
+            let zTotal = fwdM + camBackM
+            guard zTotal > 0.5 else { return false }
+            // BEV V3.8h (#2619 P1 #2): Zero-allocation 0.25m (1-cell) camera ray-march so even a single 25cm
+            // thin Metal pillar at any distance (`0.75m .. fwdM - 0.45m`) can NEVER be jumped over!
+            let fEnd = fwdM - 0.45
+            var fC = 0.75
+            while fC < fEnd {
+                let t = (fC + camBackM) / zTotal
+                let lC = t * latM
+                if abs(lC) <= V3MetalBEVOccupancySensor.latHalfM {
+                    let rC = Int(floor(V3MetalBEVOccupancySensor.fwdToRowF(fC) + 0.5))
+                    let cC = Int(floor(V3MetalBEVOccupancySensor.latToColF(lC) + 0.5))
+                    if rC >= 0 && rC < V3MetalBEVOccupancySensor.gridH && cC >= 0 && cC < V3MetalBEVOccupancySensor.gridW {
+                        let enc = baseCompact[rC * V3MetalBEVOccupancySensor.gridW + cC]
+                        if (enc >= 50 && enc <= 149) || enc >= 245 {
+                            return true
+                        }
+                    }
+                }
+                fC += 0.25
+            }
+            return false
+        }
 
         var appliedStripes = 0
         var appliedCars = 0
@@ -1573,6 +1607,7 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
                 if r >= V3MetalBEVOccupancySensor.gridH || c >= V3MetalBEVOccupancySensor.gridW { continue }
                 let cellFwd = V3MetalBEVOccupancySensor.rowToFwdM(r)
                 if cell.code >= 50 {
+                    if topDownOrSteepPitch { continue }
                     if cellFwd < Double(minObsFwdM) || cellFwd > Double(maxObsFwdM) { continue }
                 } else {
                     if cellFwd < Double(minStripeFwdM) || cellFwd > Double(maxStripeFwdM) { continue }
@@ -1580,6 +1615,13 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
                 let idx = r * V3MetalBEVOccupancySensor.gridW + c
                 if compact[idx] >= 48 { continue }
                 if hasPar && parallaxMask[idx] >= 90 { continue }
+                if cell.code >= 50 && suppressObstaclesOnConfirmedRoad {
+                    // Never stamp neural car/pole ghosts over confirmed live `SEM_ROAD` (`rf >= 0.55` -> `compact >= 26`)
+                    // or into occluded unknown shadow behind a closer pillar/wall!
+                    if baseCompact[idx] >= 26 { continue }
+                    let cellLat = V3MetalBEVOccupancySensor.colToLatM(c)
+                    if isOccludedBehindMetalObstacle(fwdM: cellFwd, latM: cellLat) { continue }
+                }
 
                 compact[idx] = cell.code
                 if cell.code >= 50 {
@@ -1608,6 +1650,7 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
                 if abs(latNow) > V3MetalBEVOccupancySensor.latHalfM { continue }
 
                 if cell.code >= 50 {
+                    if topDownOrSteepPitch { continue }
                     if fwdNow < Double(minObsFwdM) || fwdNow > Double(maxObsFwdM) { continue }
                 } else {
                     if fwdNow < Double(minStripeFwdM) || fwdNow > Double(maxStripeFwdM) { continue }
@@ -1628,6 +1671,11 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
                 let idx = r * V3MetalBEVOccupancySensor.gridW + c
                 if compact[idx] >= 48 { continue }
                 if hasPar && parallaxMask[idx] >= 90 { continue }
+                if cell.code >= 50 && suppressObstaclesOnConfirmedRoad {
+                    if baseCompact[idx] >= 26 { continue }
+                    let cellLat = V3MetalBEVOccupancySensor.colToLatM(c)
+                    if isOccludedBehindMetalObstacle(fwdM: cellFwd, latM: cellLat) { continue }
+                }
 
                 compact[idx] = cell.code
                 if cell.code >= 50 {

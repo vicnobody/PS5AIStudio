@@ -344,7 +344,7 @@ struct V3BEVOccupancyViewportCard: View {
             : ""
         let followTag = isManualOrbit
             ? " · 手動視角"
-            : String(format: " · 跟隨P%+.0f°", max(-20.0, min(20.0, bev.pitchDeg)))
+            : String(format: " · 跟隨P%+.0f°", max(-65.0, min(15.0, bev.pitchDeg)))
         return HStack(spacing: 6) {
             Text(bev.isOnFootMode ? "▲ 鏡頭前方 · 步行跟隨\(faceSuffix)\(followTag)" : "▲ 鏡頭前方 · 車頭跟隨\(followTag)")
                 .font(.system(size: 8.2, weight: .bold, design: .monospaced))

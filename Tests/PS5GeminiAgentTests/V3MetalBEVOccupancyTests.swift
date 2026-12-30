@@ -4520,22 +4520,25 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         XCTAssertEqual(resNone.action.tag, "qte:",
                        "MinimalObs MUST normalize activeQTEType=\"none\" cleanly to empty string \"\"")
 
-        // (D) K7 __nativeMatch per-tick budget anti-hang safeguard (#2590, belt-and-suspenders for E313 zero-yield JS loop!)
+        // (D) K7 __nativeMatch per-tick budget anti-hang safeguard (#2590/#2609):
+        //     Legitimate Pause Menu atlas scan (`960` calls <= `2048` default!) MUST PASS without tripping K7,
+        //     while a true zero-yield infinite loop MUST still abort immediately (`< 0.25s`, zero @MainActor hang)!
+        XCTAssertEqual(V3MinimalFSMHost.maxNativeMatchCallsPerTick, 2048)
         let normalMatchJS = """
         registerSkill("normal_match_test", function*(ctx) {
           while (true) {
-            for (var i = 0; i < 16; i++) { ctx.cv.match([0, 0, 1, 1], {}); }
-            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], tag: "ok_16" };
+            for (var i = 0; i < 960; i++) { ctx.cv.match([0, 0, 1, 1], {}); }
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], tag: "ok_960" };
           }
         });
         """
         try host.hotReload(taskScripts: [normalMatchJS], entrySkill: "normal_match_test").get()
         let resOkMatch = host.step(obs: MinimalObs(
-            s1: "on_foot", motion: 0.5, zDelta: 0.0, dt: 0.05, engineRunning: false,
+            s1: "menu", motion: 0.0, zDelta: 0.0, dt: 0.05, engineRunning: false,
             mlAct: MinimalAction(), rawFrame: nil
         ))
-        XCTAssertFalse(resOkMatch.emergencyStop, "Normal <=64 __nativeMatch calls per tick MUST NOT trip K7 budget guard")
-        XCTAssertEqual(resOkMatch.action.tag, "ok_16")
+        XCTAssertFalse(resOkMatch.emergencyStop, "Legitimate Pause Menu scan (960 <= 2048 __nativeMatch calls) MUST NOT trip K7 budget guard!")
+        XCTAssertEqual(resOkMatch.action.tag, "ok_960")
 
         let infiniteLoopJS = """
         registerSkill("zero_yield_hang_test", function*(ctx) {
@@ -4552,7 +4555,7 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         ))
         let hangElapsedSec = CFAbsoluteTimeGetCurrent() - tHang0
         XCTAssertLessThan(hangElapsedSec, 0.25, "K7 __nativeMatch budget MUST abort zero-yield loop immediately instead of wedging @MainActor!")
-        XCTAssertTrue(resHang.emergencyStop, "Exceeding >64 __nativeMatch calls in 1 tick MUST trip emergencyStop")
+        XCTAssertTrue(resHang.emergencyStop, "Exceeding >2048 __nativeMatch calls in 1 tick MUST trip emergencyStop")
         XCTAssertEqual(resHang.stopReason, "K7_NATIVE_MATCH_BUDGET_EXCEEDED")
         XCTAssertTrue(resHang.taskDone)
         XCTAssertEqual(resHang.guardFlags["k7NativeMatchBudgetExceeded"] as? Bool, true)
@@ -4812,5 +4815,342 @@ final class V3MetalBEVOccupancyTests: XCTestCase {
         }
         XCTAssertEqual(snapOhSpeck.overheadCells, 0,
                        "Isolated single-cell overhead bridge speck (`< minStaticClusterCells=3`) MUST stay overheadCells == 0 (got \(snapOhSpeck.overheadCells))")
+    }
+
+    // MARK: - BEV V3.8h Unit Test (`#2604/#2605/#2606/#2607/#2608/#2609`: Strict Semantic Gating, Boarded-Car Wipe, Thin Pillar Shell, Unclamped Pitch, Option A Car Yaw)
+
+    func testV38hBoardedCarGhostWipeRoadTruthCarveAndSteepPitchSidewaysEgoMask() throws {
+        let sensor = makeLegacyFastConfirmSensor(confirmFrames: 3)
+        XCTAssertTrue(sensor.isMetalActive)
+        let (depOpen, semOpen, hmOpen, whOpen) = try makeOpenRoadFrame(dataType: .float16)
+
+        // (A) Boarded-Car Ghost Wall Wipe (`on_foot -> in_vehicle`, `#2604` #1):
+        //     On foot, stamp a parked SUV right ahead (`fwd ~ 4.2m`, inside `±5m`) into `worldStatic` (`staticCells > 4`)
+        //     -> transition `on_foot -> in_vehicle` -> `±5m` ghost wall MUST wipe instantaneously to `0`!
+        sensor.reset()
+        let (depPark, semPark, hmPark, whPark) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semPark, cls: 3, x0: 144, x1: 184, y0: 76, y1: 102, logitHi: 7.0)
+        setDepthRect(depPark, val: 0.72, x0: 144, x1: 184, y0: 76, y1: 102)
+        let hmPPtr = hmPark.dataPointer.assumingMemoryBound(to: Float16.self)
+        let whPPtr = whPark.dataPointer.assumingMemoryBound(to: Float16.self)
+        hmPPtr[0 * (36 * 64) + 22 * 64 + 41] = Float16(3.5)
+        whPPtr[0 * (36 * 64) + 22 * 64 + 41] = Float16(0.16)
+        whPPtr[1 * (36 * 64) + 22 * 64 + 41] = Float16(0.18)
+        var snapFootCar = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapFootCar = sensor.update(
+                depthArr: depPark, semArr: semPark, detHmArr: hmPark, detWhArr: whPark,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.008, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.0 + Double(i) * 0.033,
+                lyNorm: -0.65, isOnFoot: true, inVehicle: false
+            )
+        }
+        XCTAssertTrue(snapFootCar.isOnFootMode)
+        XCTAssertGreaterThan(snapFootCar.staticCells, 4, "Precondition: parked car on foot must populate staticCells before boarding")
+
+        // Board the car (`isOnFoot: false, inVehicle: true, r2Norm: 0.25` to exit onFootHold immediately on frame 1)
+        let snapBoarded = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.25, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 1.25,
+            isOnFoot: false, inVehicle: true
+        )
+        XCTAssertFalse(snapBoarded.isOnFootMode)
+        XCTAssertEqual(snapBoarded.staticCells, 0,
+                       "BEV V3.8h #1: Transitioning on_foot -> in_vehicle MUST wipe boarded car's ±5m ghost wall immediately to 0 (got \(snapBoarded.staticCells))")
+        XCTAssertEqual(snapBoarded.frontStaticMax, 0.0, accuracy: 1e-6)
+
+        // (B) Live `SEM_ROAD + Depth` Ground-Truth Carve Beats Stale Ghosts Even While Stationary (`#2604` #2 / `#2606`):
+        //     Build solid wall (`staticCells > 10`), then feed stationary pure `SEM_ROAD` + flat Depth -> carves cleanly to `0` in <= 5 frames,
+        //     while L5 physical contact (`enc >= 248`) remains 100% inviolable!
+        sensor.reset()
+        let (depWall, semWall, hmWall, whWall) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semWall, cls: 4, x0: 84, x1: 172, y0: 66, y1: 88, logitHi: 6.5)
+        setDepthRect(depWall, val: 0.68, x0: 84, x1: 172, y0: 66, y1: 88)
+        var snapBuilt = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapBuilt = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmWall, detWhArr: whWall,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.0 + Double(i) * 0.033,
+                isOnFoot: false, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThan(snapBuilt.staticCells, 8)
+        // Stamp an L5 physical bumper impact too so we prove L5 stays 100% immune to SEM_ROAD carving!
+        let snapWithL5 = sensor.update(
+            depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+            camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.002, flowYawRate: 0.0, flowDiv: 0.0,
+            r2Norm: 0.40, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 2.25,
+            crashImpact: 0.72, isOnFoot: false, minimapDiff: 0.05, engineRpm: 0.45, inVehicle: true
+        )
+        XCTAssertTrue(snapWithL5.l5ContactLocked)
+        var snapCarved = snapWithL5
+        for i in 1...5 {
+            snapCarved = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 2.25 + Double(i) * 0.033,
+                isOnFoot: false, inVehicle: true
+            )
+        }
+        XCTAssertEqual(snapCarved.staticCells, 0,
+                       "BEV V3.8h #2: Stationary pure SEM_ROAD + flat Depth MUST carve stale wall ghosts cleanly to 0 in <= 5 frames (got \(snapCarved.staticCells))")
+        XCTAssertTrue(snapCarved.l5ContactLocked, "L5 physical bumper contact (enc >= 248) MUST stay 100% immune to SEM_ROAD carving!")
+
+        // (C) Sideways Ego SUV (`u=28..72%` at `P-38°`) + Top `SEM_VEG` Grass Island + `SEM_OTHER` Clutter + FlashOcc Veto (`#2604` #3 / `#2606`):
+        //     Reproduce Vic's exact screenshot (`P-38°`, pure purple `SEM_ROAD`, sideways white SUV at `u=28..72%, v=56..86%` with ZERO CenterNet box,
+        //     plus top green `SEM_VEG` grass strip `v=0..22`, plus a synthetic FlashOcc car/pole overlay!) -> STRICTLY `0` giant red walls!
+        sensor.reset()
+        let (depVic, semVic, hmVic, whVic) = try makeOpenRoadFrame(dataType: .float16)
+        setSemRect(semVic, cls: 2, x0: 0, x1: 255, y0: 0, y1: 143, logitHi: 5.5)
+        for y in 0..<144 {
+            for x in 0..<256 {
+                depVic[[0, 0, y, x] as [NSNumber]] = NSNumber(value: Float(0.28 + 0.003 * Double(y)))
+            }
+        }
+        // Sideways ego white SUV (`u=72..184` = `28..72%`, `v=80..124` = `56..86%`, close depth `0.85`)
+        setSemRect(semVic, cls: 3, x0: 72, x1: 184, y0: 80, y1: 124, logitHi: 6.5)
+        setDepthRect(depVic, val: 0.85, x0: 72, x1: 184, y0: 80, y1: 124)
+        // Top-of-frame green grass curb island (`SEM_VEG`, `u=100..186, v=4..22`, `d=0.42`)
+        setSemRect(semVic, cls: 5, x0: 100, x1: 186, y0: 4, y1: 22, logitHi: 6.5)
+        setDepthRect(depVic, val: 0.42, x0: 100, x1: 186, y0: 4, y1: 22)
+        // Synthetic FlashOcc neural car/pole overlay right on top of the empty parking lot at `fwd=6..12m`!
+        let rFoCar = Int(floor(V3MetalBEVOccupancySensor.fwdToRowF(8.0) + 0.5))
+        let cFoCar = Int(floor(V3MetalBEVOccupancySensor.latToColF(0.0) + 0.5))
+        let fakeFoCell = FlashOccOverlayCell(row37: UInt8(rFoCar), col37: UInt8(cFoCar), fwdM: 8.0, latM: 0.0, code: FlashOccM4Sidecar.codeParkedCar, zMask: 0x0E)
+        let fakeFoOverlay = FlashOccOverlayFrame(
+            cells: [fakeFoCell],
+            dense112x64: [UInt8](repeating: 0, count: V3MetalBEVOccupancySensor.gridCells),
+            denseZMask112x64: [UInt8](repeating: 0, count: V3MetalBEVOccupancySensor.gridCells),
+            timestampSec: 5.5, egoWorldX: 0.0, egoWorldY: 0.0, egoHeadingRad: 0.0,
+            aneMs: 3.8, stripeCount: 0, carCount: 1, poleCount: 0, allOutputsFinite: true
+        )
+        var snapVic = V3BEV25cmSnapshot.empty
+        for i in 0..<14 {
+            snapVic = sensor.update(
+                depthArr: depVic, semArr: semVic, detHmArr: hmVic, detWhArr: whVic,
+                camPitchNorm: 0.70, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 5.2 + Double(i) * 0.033,
+                camPitchEstDeg: -38.0, topdownProb: 0.85, isOnFoot: false,
+                flashOccOverlay: fakeFoOverlay, inVehicle: true
+            )
+        }
+        XCTAssertLessThan(snapVic.pitchDeg, -25.0, "Vic P-38° scene must converge to steep pitchDeg < -25° (got \(snapVic.pitchDeg))")
+        XCTAssertEqual(snapVic.staticCells, 0,
+                       "BEV V3.8h #3: Sideways ego SUV (u=28..72%) + top SEM_VEG grass island + FlashOcc over empty P-38° lot MUST yield 0 staticCells (got \(snapVic.staticCells))")
+        XCTAssertEqual(snapVic.overheadCells, 0,
+                       "BEV V3.8h #3: Top SEM_VEG grass island at P-38° MUST yield 0 overheadCells (got \(snapVic.overheadCells))")
+        XCTAssertEqual(snapVic.flashOccCarCells, 0,
+                       "BEV V3.8h #3: FlashOcc MUST NOT stamp fake car walls onto empty SEM_ROAD / steep top-down P-38° lot!")
+
+        // (C2) #2619 P1 #1 Negative Control — Physical Envelope Bound on `isDynamicEgoSemBox`:
+        //      With Ego SUV filling `HIST_EGO_SEM_CORE_CNT >= 24` in the center, a real disconnected external vehicle
+        //      in the adjacent lane (`x=46..78`, `|lat| ~ 3.4m > maxEgoLat=2.15m`, `fwd ~ 4.6m > maxEgoFwd=2.95m`)
+        //      MUST NEVER be erased by `isDynamicEgoSemBox`!
+        sensor.reset()
+        let (depAdj, semAdj, hmAdj, whAdj) = try makeOpenRoadFrame(dataType: .float16)
+        // Center ego SUV body filling ego-core (`u=92..164, v=88..135, d=0.85`)
+        setSemRect(semAdj, cls: 3, x0: 92, x1: 164, y0: 88, y1: 135, logitHi: 6.5)
+        setDepthRect(depAdj, val: 0.85, x0: 92, x1: 164, y0: 88, y1: 135)
+        // Real external adjacent-lane car inside `x∈[46..78]` (`fwd ~ 4.6m, lat ~ -3.4m`, `d=0.58`)
+        setSemRect(semAdj, cls: 3, x0: 46, x1: 78, y0: 76, y1: 102, logitHi: 6.5)
+        setDepthRect(depAdj, val: 0.58, x0: 46, x1: 78, y0: 76, y1: 102)
+        var snapAdj = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapAdj = sensor.update(
+                depthArr: depAdj, semArr: semAdj, detHmArr: hmAdj, detWhArr: whAdj,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 7.0 + Double(i) * 0.033,
+                isOnFoot: false, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThan(snapAdj.dynCells, 0,
+                             "BEV V3.8h #2619 P1 #1: External adjacent-lane vehicle outside physical ego envelope MUST NEVER be erased by isDynamicEgoSemBox (got \(snapAdj.dynCells))")
+
+        // (D) Thin Front-Surface Shell Only (`#2607` — "柱子後面是黑色，不是牆壁，不要腦補"):
+        //     Warm up calibrated `kScale` on open road, then place a thin `SEM_WALL` pillar at exact `fwd = 6.0m`
+        //     (`zObs = 11.05m`, `d = kScale / 11.05`, spanning `x=118..138, y=64..92`) -> front surface around `fwd=6.0m`
+        //     locks SOLID, while EVERY cell behind the pillar (`fwd = 7.0..12.0m`, `|lat| <= 0.75m`) MUST stay BLACK / UNKNOWN (`0`)
+        //     — AND FlashOcc behind the pillar MUST be blocked!
+        sensor.reset()
+        var snapWarm = V3BEV25cmSnapshot.empty
+        for i in 0..<6 {
+            snapWarm = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 9.5 + Double(i) * 0.033,
+                isOnFoot: false, inVehicle: true
+            )
+        }
+        let (depPil, semPil, hmPil, whPil) = try makeOpenRoadFrame(dataType: .float16)
+        let dPillar: Float = Float(snapWarm.kScale) / (6.0 + V3MetalBEVOccupancySensor.camBehindEgoM)
+        setSemRect(semPil, cls: 4, x0: 118, x1: 138, y0: 64, y1: 92, logitHi: 6.5)
+        setDepthRect(depPil, val: dPillar, x0: 118, x1: 138, y0: 64, y1: 92)
+        // Also prepare a FlashOcc neural obstacle attempting to complete behind the pillar at `fwd = 9.0m, lat = 0.0m`!
+        let rBehind = Int(floor(V3MetalBEVOccupancySensor.fwdToRowF(9.0) + 0.5))
+        let cCenter = Int(floor(V3MetalBEVOccupancySensor.latToColF(0.0) + 0.5))
+        let behindFoCell = FlashOccOverlayCell(row37: UInt8(rBehind), col37: UInt8(cCenter), fwdM: 9.0, latM: 0.0, code: FlashOccM4Sidecar.codeThinPole, zMask: 0x0E)
+        let behindFoOverlay = FlashOccOverlayFrame(
+            cells: [behindFoCell],
+            dense112x64: [UInt8](repeating: 0, count: V3MetalBEVOccupancySensor.gridCells),
+            denseZMask112x64: [UInt8](repeating: 0, count: V3MetalBEVOccupancySensor.gridCells),
+            timestampSec: 10.2, egoWorldX: 0.0, egoWorldY: 0.0, egoHeadingRad: 0.0,
+            aneMs: 3.5, stripeCount: 0, carCount: 0, poleCount: 1, allOutputsFinite: true
+        )
+        var snapPillar = V3BEV25cmSnapshot.empty
+        for i in 0..<8 {
+            snapPillar = sensor.update(
+                depthArr: depPil, semArr: semPil, detHmArr: hmPil, detWhArr: whPil,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.033, nowTs: 10.0 + Double(i) * 0.033,
+                isOnFoot: false, flashOccOverlay: behindFoOverlay, inVehicle: true
+            )
+        }
+        let gridPillar = sensor.currentGridFrame.compactCells112x64
+        var frontHitCells = 0
+        var behindHallucinatedCells = 0
+        for r in 0..<V3MetalBEVOccupancySensor.gridH {
+            let fM = V3MetalBEVOccupancySensor.rowToFwdM(r)
+            for c in 0..<V3MetalBEVOccupancySensor.gridW {
+                let lM = V3MetalBEVOccupancySensor.colToLatM(c)
+                if abs(lM) > 0.75 { continue }
+                let enc = gridPillar[r * V3MetalBEVOccupancySensor.gridW + c]
+                if fM >= 4.75 && fM <= 6.75 && enc >= 50 && enc <= 99 {
+                    frontHitCells += 1
+                } else if fM >= 7.25 && fM <= 12.0 && enc >= 50 && enc <= 99 {
+                    behindHallucinatedCells += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(frontHitCells, 0, "Thin pillar front surface around fwd=6.0m MUST lock solid (got \(frontHitCells))")
+        XCTAssertEqual(behindHallucinatedCells, 0,
+                       "BEV V3.8h #2607: Occluded shadow behind pillar (`fwd=7.25..12.0m`) MUST stay BLACK/UNKNOWN (0), NEVER hallucinated walls (got \(behindHallucinatedCells))")
+        XCTAssertEqual(snapPillar.flashOccPoleCells, 0,
+                       "BEV V3.8h #2607: FlashOcc MUST NOT hallucinate poles into occluded shadow behind closer Metal pillar!")
+
+        // (D2) #2619 P1 #2 Zero-Gap 0.25m Ray-March Thin-Pillar Occlusion Test:
+        //      A single 0.25m thin Metal pillar at `fwd = 4.75m, lat = 0.0m` (which sat inside the old 2.55m coarse-ray gap
+        //      between 3.48m and 6.03m!) MUST strictly block a FlashOcc obstacle at `fwd = 12.0m, lat = 0.0m`,
+        //      while an unoccluded FlashOcc obstacle in an open unknown column (`fwd = 10.0m, lat = +3.5m`) STILL applies!
+        var compactRay = [UInt8](repeating: 0, count: V3MetalBEVOccupancySensor.gridCells)
+        var zMaskRay = [UInt8](repeating: 0, count: V3MetalBEVOccupancySensor.gridCells)
+        let parRay = [UInt8](repeating: 0, count: V3MetalBEVOccupancySensor.gridCells)
+        let rThinPil = Int(floor(V3MetalBEVOccupancySensor.fwdToRowF(4.75) + 0.5))
+        let cThinPil = Int(floor(V3MetalBEVOccupancySensor.latToColF(0.0) + 0.5))
+        compactRay[rThinPil * V3MetalBEVOccupancySensor.gridW + cThinPil] = 82
+        let rFarShadow = Int(floor(V3MetalBEVOccupancySensor.fwdToRowF(12.0) + 0.5))
+        let rOpenAdj = Int(floor(V3MetalBEVOccupancySensor.fwdToRowF(10.0) + 0.5))
+        let cOpenAdj = Int(floor(V3MetalBEVOccupancySensor.latToColF(3.5) + 0.5))
+        let rayOverlay = FlashOccOverlayFrame(
+            cells: [
+                FlashOccOverlayCell(row37: UInt8(rFarShadow), col37: UInt8(cThinPil), fwdM: 12.0, latM: 0.0, code: FlashOccM4Sidecar.codeThinPole, zMask: 0x0E),
+                FlashOccOverlayCell(row37: UInt8(rOpenAdj), col37: UInt8(cOpenAdj), fwdM: 10.0, latM: 3.5, code: FlashOccM4Sidecar.codeThinPole, zMask: 0x0E)
+            ],
+            dense112x64: [UInt8](repeating: 0, count: V3MetalBEVOccupancySensor.gridCells),
+            denseZMask112x64: [UInt8](repeating: 0, count: V3MetalBEVOccupancySensor.gridCells),
+            timestampSec: 11.0, egoWorldX: 0.0, egoWorldY: 0.0, egoHeadingRad: 0.0,
+            aneMs: 3.5, stripeCount: 0, carCount: 0, poleCount: 2, allOutputsFinite: true
+        )
+        let rayStats = FlashOccM4Sidecar.applyOverlay(
+            rayOverlay,
+            toCompactGrid: &compactRay,
+            zMask: &zMaskRay,
+            parallaxMask: parRay,
+            nowTs: 11.05,
+            egoWorldX: 0.0, egoWorldY: 0.0, egoHeadingRad: 0.0,
+            suppressObstaclesOnConfirmedRoad: true,
+            topDownOrSteepPitch: false,
+            isOnFoot: false
+        )
+        XCTAssertEqual(compactRay[rFarShadow * V3MetalBEVOccupancySensor.gridW + cThinPil], 0,
+                       "BEV V3.8h #2619 P1 #2: 0.25m ray-march MUST block FlashOcc at fwd=12.0m behind single thin 25cm pillar at fwd=4.75m!")
+        XCTAssertEqual(compactRay[rOpenAdj * V3MetalBEVOccupancySensor.gridW + cOpenAdj], FlashOccM4Sidecar.codeThinPole,
+                       "BEV V3.8h #2619 P1 #2: Unoccluded FlashOcc obstacle in open unknown column MUST still apply!")
+        XCTAssertEqual(rayStats.poleCells, 1, "Exactly 1 unoccluded pole should apply (0 behind thin pillar, got \(rayStats.poleCells))")
+
+        // (E) Unclamped Downward Follow-Pitch (`#2605`): `-45° -> >= 70°`, `-38° -> 66°`, `-65° -> 86°`, `-8° -> 36°`
+        let f45 = V3MetalBEVVoxel3DRenderer.computeFollowCameraPitchDeg(rawPitchDeg: -45.0)
+        XCTAssertEqual(f45.clampedFollowPitchDeg, -45.0, accuracy: 1e-4)
+        XCTAssertGreaterThanOrEqual(f45.cameraPitchDeg, 70.0, "P-45° MUST tilt 3D follow camera elevation >= 70° (got \(f45.cameraPitchDeg)°)")
+        XCTAssertEqual(V3MetalBEVVoxel3DRenderer.computeFollowCameraPitchDeg(rawPitchDeg: -38.0).cameraPitchDeg, 66.0, accuracy: 1e-4)
+        XCTAssertEqual(V3MetalBEVVoxel3DRenderer.computeFollowCameraPitchDeg(rawPitchDeg: -65.0).cameraPitchDeg, 86.0, accuracy: 1e-4)
+        XCTAssertEqual(V3MetalBEVVoxel3DRenderer.computeFollowCameraPitchDeg(rawPitchDeg: -8.0).cameraPitchDeg, 36.0, accuracy: 1e-4)
+
+        // (E2) #2620 Live R-stick Vertical Pitch Follow (`ry > 0` = R DOWN ->俯瞰 `-65°`, `ry < 0` = R UP -> `+15°`):
+        sensor.reset()
+        var snapRDown = V3BEV25cmSnapshot.empty
+        for i in 0..<18 { // 0.60s @ ry = +0.8 -> <= -30° (3D tilt >= 58°)
+            snapRDown = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.0333, nowTs: 14.0 + Double(i) * 0.0333,
+                ryNorm: 0.8, isOnFoot: false, inVehicle: true
+            )
+        }
+        XCTAssertLessThanOrEqual(snapRDown.pitchDeg, -30.0,
+                                 "BEV V3.8h #2620: R-stick DOWN (ry=+0.8 for 0.6s) MUST drive pitchDeg <= -30° (got \(snapRDown.pitchDeg)°)")
+        let tiltRDown = V3MetalBEVVoxel3DRenderer.computeFollowCameraPitchDeg(rawPitchDeg: snapRDown.pitchDeg).cameraPitchDeg
+        XCTAssertGreaterThanOrEqual(tiltRDown, 58.0, "BEV V3.8h #2620: R-stick DOWN MUST drive 3D follow tilt >= 58° (got \(tiltRDown)°)")
+        // Release while parked -> holds user's R angle smoothly without instant snap-back
+        var snapRHold = snapRDown
+        for i in 0..<9 {
+            snapRHold = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.0333, nowTs: 14.7 + Double(i) * 0.0333,
+                ryNorm: 0.0, isOnFoot: false, inVehicle: true
+            )
+        }
+        XCTAssertLessThanOrEqual(snapRHold.pitchDeg, -28.0, "BEV V3.8h #2620: Releasing R while parked MUST hold user's vertical angle smoothly (got \(snapRHold.pitchDeg)°)")
+        // Push R UP (`ry = -0.8` for 0.7s) -> raises pitch cleanly back up!
+        var snapRUp = snapRHold
+        for i in 0..<21 {
+            snapRUp = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.0333, nowTs: 15.1 + Double(i) * 0.0333,
+                ryNorm: -0.8, isOnFoot: false, inVehicle: true
+            )
+        }
+        XCTAssertGreaterThanOrEqual(snapRUp.pitchDeg, 0.0,
+                                    "BEV V3.8h #2620: R-stick UP (ry=-0.8 for 0.7s) MUST raise pitchDeg back >= 0° (got \(snapRUp.pitchDeg)°)")
+
+        // (F) Option A In-Vehicle Rotating Ego Car Chassis (`#2608`):
+        //     Orbiting R while parked rotates `egoBodyYawRelRad`, renders cleanly in Metal 3D, and relaxes toward 0 on straight driving!
+        sensor.reset()
+        var snapOrbitVeh = V3BEV25cmSnapshot.empty
+        for i in 0..<12 {
+            snapOrbitVeh = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.0, flowMagMean: 0.01, flowYawRate: 0.70, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 20.0 + Double(i) * 0.05,
+                rxNorm: 0.55, isOnFoot: false, inVehicle: true
+            )
+        }
+        XCTAssertLessThan(snapOrbitVeh.egoBodyYawRelRad, -0.35,
+                          "Option A: Orbiting R right around parked vehicle MUST counter-rotate car chassis left (got \(snapOrbitVeh.egoBodyYawRelRad) rad)")
+        if V3MetalBEVVoxel3DRenderer.shared.isMetalActive {
+            let rotImg = V3MetalBEVVoxel3DRenderer.shared.renderOffscreenCGImage(frame: sensor.currentGridFrame, width: 320, height: 180)
+            XCTAssertNotNil(rotImg, "Option A rotated 3D Ego car chassis MUST render cleanly via Metal")
+        }
+        let absYawBeforeDrive = abs(snapOrbitVeh.egoBodyYawRelRad)
+        var snapStraightDrive = snapOrbitVeh
+        for i in 0..<24 {
+            snapStraightDrive = sensor.update(
+                depthArr: depOpen, semArr: semOpen, detHmArr: hmOpen, detWhArr: whOpen,
+                camPitchNorm: 0.0, egoSpeed: 0.16, flowMagMean: 0.03, flowYawRate: 0.0, flowDiv: 0.01,
+                r2Norm: 0.50, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 21.0 + Double(i) * 0.05,
+                rxNorm: 0.0, isOnFoot: false, minimapDiff: 3.5, inVehicle: true
+            )
+        }
+        XCTAssertLessThan(abs(snapStraightDrive.egoBodyYawRelRad), absYawBeforeDrive * 0.25,
+                          "Option A: Driving straight (`v > 0.8 m/s, rx = 0`) MUST relax car chassis yaw smoothly back toward 0")
+
+        // (G) Red-Team `#2600` Regex Word-Boundary Hygiene Nit on `classifyV3OCRQTEType`
+        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["water resistant tape □"]), "none")
+        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["mashed □"]), "none")
+        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["resist now"]), "mash_square")
+        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["tap □ quickly"]), "mash_square")
     }
 }

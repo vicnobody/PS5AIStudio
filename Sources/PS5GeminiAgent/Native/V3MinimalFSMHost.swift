@@ -313,8 +313,10 @@ public protocol MinimalCVMatcher: AnyObject {
 }
 
 public final class V3MinimalFSMHost {
-    /// BEV V3.8g (#2590): Belt-and-suspenders per-tick `__nativeMatch` budget to prevent any zero-yield JS loop from wedging `@MainActor`.
-    public static let maxNativeMatchCallsPerTick: Int = 64
+    /// BEV V3.8g/V3.8h (#2590/#2609): Belt-and-suspenders per-tick `__nativeMatch` budget to prevent any zero-yield JS loop from wedging `@MainActor`.
+    /// Raised `64 -> 2048` in V3.8h because `menu_visual_atlas.js` legitimately executes up to `944` `cv.match` calls on Pause Menu open ticks!
+    public static let maxNativeMatchCallsPerTick: Int = 2048
+    public let nativeMatchBudgetPerTick: Int
 
     private final class TickMatchBudget {
         var calls: Int = 0
@@ -601,9 +603,14 @@ public final class V3MinimalFSMHost {
     }
     """
 
-    public init(staticGuardsSource: String, matcher: MinimalCVMatcher) {
+    public init(
+        staticGuardsSource: String,
+        matcher: MinimalCVMatcher,
+        maxNativeMatchCallsPerTick: Int = V3MinimalFSMHost.maxNativeMatchCallsPerTick
+    ) {
         self.staticGuardsSource = staticGuardsSource
         self.matcher = matcher
+        self.nativeMatchBudgetPerTick = max(16, maxNativeMatchCallsPerTick)
     }
 
     public var registeredSkills: [String] {
@@ -751,13 +758,14 @@ public final class V3MinimalFSMHost {
         newCtx.exceptionHandler = { _, ex in evalErr = ex?.toString() ?? "JS exception" }
 
         let tickBudget = TickMatchBudget()
+        let maxCalls = self.nativeMatchBudgetPerTick
         let nativeMatch: @convention(block) (JSValue, JSValue) -> Double = { [weak self] roiVal, sigVal in
             guard let self else { return 0.0 }
             tickBudget.calls += 1
-            if tickBudget.calls > Self.maxNativeMatchCallsPerTick {
+            if tickBudget.calls > maxCalls {
                 if !tickBudget.exceeded {
                     tickBudget.exceeded = true
-                    print("[V3MinimalFSMHost] WARNING K7_NATIVE_MATCH_BUDGET_EXCEEDED: >\(Self.maxNativeMatchCallsPerTick) __nativeMatch calls in a single tick — aborting tick to protect @MainActor")
+                    print("[V3MinimalFSMHost] WARNING K7_NATIVE_MATCH_BUDGET_EXCEEDED: >\(maxCalls) __nativeMatch calls in a single tick — aborting tick to protect @MainActor")
                 }
                 if let curCtx = JSContext.current() {
                     curCtx.exception = JSValue(newErrorFromMessage: "K7_NATIVE_MATCH_BUDGET_EXCEEDED", in: curCtx)

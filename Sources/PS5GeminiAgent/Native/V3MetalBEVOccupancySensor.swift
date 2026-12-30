@@ -1133,6 +1133,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     }
     private var lastIsOnFootMode: Bool? = nil
     private var egoBodyYawRelRad: Double = 0.0
+    private var rStickFollowPitchDeg: Double = 0.0
+    private var rStickFollowPitchActive: Bool = false
+    private var rStickFollowPitchHoldSec: Double = 0.0
     private var egoMaskNeedsClear: Bool = true
     private var egoMaskHasLearnedAny: Bool = false
     private var lastInVehicleForMask: Bool? = nil
@@ -1332,6 +1335,11 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     constant uint HIST_EGO_DEP_OFF = 756u;
     constant uint HIST_EGO_ROOF_VMIN_OFF = 788u;
     constant uint HIST_PAR_EXC_OFF = 792u;
+    // BEV V3.8h (#2604 #3): Dynamic close-depth center-overlapping SEM_VEHICLE ego bounding box inside existing 864-uint histBuf
+    constant uint HIST_EGO_SEM_U0_OFF = 856u;
+    constant uint HIST_EGO_SEM_U1_OFF = 857u;
+    constant uint HIST_EGO_SEM_V0_OFF = 858u;
+    constant uint HIST_EGO_SEM_CORE_CNT_OFF = 859u;
     constant uint HIST_TOTAL_LEN = 864u;
 
     constexpr sampler kLinearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -1567,6 +1575,46 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             if (u >= st.egoU0 && u <= st.egoU1 && v >= st.egoV0) return true;
         }
         return false;
+    }
+
+    // BEV V3.8h (#2604 #3): Strict close-depth threshold for dynamic ego-vehicle silhouette masking (normal + steep P-38° sideways SUV!)
+    inline float egoSemCloseMinD(const device BEVState& st, constant BEVUniforms& u) {
+        if (st.pitchRad < -0.34906585f) {
+            float alpha = clamp(-st.pitchRad, 0.34906585f, 1.22173048f);
+            float hCam = CAM_HEIGHT_M + 3.85f * sin(alpha);
+            float zEgoMax = hCam / max(0.35f, sin(alpha)) + 1.85f;
+            return max(0.42f, min(0.75f, st.kScale / max(zEgoMax, 2.0f)));
+        }
+        return max(u.prevEgoRoofDMin, st.kScale / 7.55f);
+    }
+
+    inline bool isDynamicEgoSemBox(
+        float latM,
+        float fwdM,
+        int ui,
+        int vi,
+        uint cls,
+        float dVox,
+        const device uint* histBuf,
+        const device BEVState& st,
+        constant BEVUniforms& u
+    ) {
+        if (u.isOnFoot != 0u || cls != SEM_VEHICLE) return false;
+        // BEV V3.8h (#2619 P1 #1): Strict physical rotated-SUV envelope around (0,0) (4.5m x 2.0m half-diag=2.46m)
+        // so disconnected adjacent-lane or front external vehicles are NEVER masked even if inside screen x∈[44..212]!
+        float maxEgoFwd = (st.pitchRad < -0.34906585f) ? 3.10f : 2.95f;
+        float maxEgoLat = (st.pitchRad < -0.34906585f) ? 3.00f : 2.15f;
+        if (fwdM > maxEgoFwd || fwdM < -3.10f || fabs(latM) > maxEgoLat) return false;
+        if (histBuf[HIST_EGO_SEM_CORE_CNT_OFF] < 24u) return false;
+        uint u0 = histBuf[HIST_EGO_SEM_U0_OFF];
+        uint u1 = histBuf[HIST_EGO_SEM_U1_OFF];
+        uint v0 = histBuf[HIST_EGO_SEM_V0_OFF];
+        if (u1 <= u0 || v0 >= SEM_H) return false;
+        if (dVox < egoSemCloseMinD(st, u)) return false;
+        int padU0 = max(40, int(u0) - 4);
+        int padU1 = min(int(SEM_W) - 41, int(u1) + 4);
+        int padV0 = (st.pitchRad < -0.34906585f) ? max(60, int(v0) - 3) : max(84, int(v0) - 1);
+        return (ui >= padU0 && ui <= padU1 && vi >= padV0);
     }
 
     inline float effCamHeightM(uint isOnFoot) {
@@ -2598,7 +2646,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         uchar rawSem = semCls[px];
         uint cls = uint(rawSem & 0x07u);
         float prob = float(semProb[px]) * (1.0f / 255.0f);
-        if (cls == SEM_SKY && prob >= 0.50f) return;
+        // BEV V3.8h (#2606): Strictly reject SKY, ROAD, VEG, and WATER from visual parallax triangulation
+        // so empty asphalt lots, grass islands, and sky/water NEVER splat fake red wall blobs!
+        if (cls == SEM_SKY || cls == SEM_ROAD || cls == SEM_VEG || cls == SEM_WATER) return;
 
         // Subtract exact 3-DOF camera rotation
         float invF = 1.0f / FX_PX;
@@ -2637,6 +2687,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
 
         if (duExc < 0.90f || duExc < (0.28f * uGround)) return;
+        if (cls == SEM_OTHER && duExc < 1.15f) return;
 
         float zPar = emag / max(uPar, 0.35f);
         float hPar = camHPar - zPar * (dvH / FY_PX);
@@ -2952,7 +3003,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 minimapPrior[idx2d] = float4(0.0f);
             }
             if (idx2d < HIST_TOTAL_LEN) {
-                histBuf[idx2d] = (idx2d == HIST_EGO_ROOF_VMIN_OFF) ? SEM_H : 0u;
+                histBuf[idx2d] = (idx2d == HIST_EGO_ROOF_VMIN_OFF || idx2d == HIST_EGO_SEM_V0_OFF) ? SEM_H
+                               : ((idx2d == HIST_EGO_SEM_U0_OFF) ? SEM_W : 0u);
             }
             if (idx2d < 24u) {
                 statsOut[idx2d] = (idx2d == 17u) ? 9900u : 0u;
@@ -2986,6 +3038,19 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
 
         float xNew = colToLatM(gid.x);
         float yNew = rowToFwdM(gid.y);
+        // BEV V3.8h (#2604 #1): Boarded-car ghost wall wipe (`v38gPad0 & 1u`) clears static + parallax around ego (`|lat|<=6.5m, fwd in [-5.5..+8.0m]`) on `on_foot -> in_vehicle`!
+        bool inBoardedWipeEgo = ((u.v38gPad0 & 1u) != 0u) && (fabs(xNew) <= 6.5f) && (yNew >= -5.5f) && (yNew <= 8.0f);
+        if (inBoardedWipeEgo) {
+            if (warpEgoStatic) { curVoxStaticL[vIdx] = half(LO_MIN); }
+            if (warpEgoPar) { curVoxParallaxL[vIdx] = half(LO_MIN); }
+            if (warpEgoDyn) { curVoxDynL[vIdx] = half(LO_MIN); }
+            if (gid.z == 0u) {
+                curWaterL[idx2d] = prevWaterL[idx2d] * u.decStatic;
+                curRoad[idx2d] = prevRoad[idx2d] * u.decRoad;
+                curContact[idx2d] = prevContact[idx2d] * u.decContact;
+            }
+            return;
+        }
         bool inFov = isInCameraFOV(xNew, yNew, u.isOnFoot);
         float decS = inFov ? u.decStatic : u.decStaticOut;
         float decR = inFov ? u.decRoad : u.decRoadOut;
@@ -3083,12 +3148,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         bool inDrivenBox = drivenFlatBoxOn && (fwdM >= -2.0f) && (fwdM <= 1.80f) && (fabs(latM) <= 0.95f);
         bool inBumperClear = (u.l5StampActive != 0u) && (fwdM >= 2.25f) && (fwdM <= 2.90f) && (fabs(latM - u.l5StampLatOff) <= 1.05f);
         bool inStampFlat = !inBumperClear && (inStampDisc || inDrivenBox);
+        // BEV V3.8h (#2604 #1): Instant boarded-car ghost wipe (`|lat|<=6.5m, fwd in [-5.5..+8.0m]`) on `on_foot -> in_vehicle` (preserves walkedFlat=1 & L5 contact>=128!)
+        bool inBoardedWipe = ((u.v38gPad0 & 1u) != 0u) && (fabs(latM) <= 6.5f) && (fwdM >= -5.5f) && (fwdM <= 8.0f);
         uint ry = uint(u.worldOriginIy + ly) & 255u;
         // BEV V3.7.2: 16-band amortized outside-FOV decay keyed on invariant toroidal `ry & 15u` -> ZERO 3.66 MiB P95 spikes!
         bool decayOutsideNow = ((ry & 15u) == (u.v37Pad1 & 15u));
 
         // Zero-copy toroidal fast-skip: skips ~90% of 65,536 columns on EVERY frame with 0 periodic P95 spike!
-        if (!justRolledIn && !inFov && !inStampFlat && !inBumperClear && !decayOutsideNow) {
+        if (!justRolledIn && !inFov && !inStampFlat && !inBumperClear && !inBoardedWipe && !decayOutsideNow) {
             return;
         }
 
@@ -3143,6 +3210,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 if (fabs(float(oldS47.z)) > 1e-3f || fabs(float(oldS47.w)) > 1e-3f) {
                     worldStatic[wIdx2d * 2u + 1u] = half4(half(LO_MIN), half(LO_MIN), oldS47.z * decSH, oldS47.w * decSH);
                 }
+            }
+        } else if (inBoardedWipe) {
+            worldStatic[wIdx2d * 2u] = loMin4;
+            worldStatic[wIdx2d * 2u + 1u] = loMin4;
+            worldParallax[wIdx2d] = loMin4;
+            float rOld = worldRoad[wIdx2d];
+            if (rOld > 1e-4f) {
+                worldRoad[wIdx2d] = rOld * decR;
             }
         } else {
             float rOld = worldRoad[wIdx2d];
@@ -3334,19 +3409,21 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         // AND secondary ego-hood CenterNet sub-peaks (`cy>=0.625, vBot>=0.72`) inside chase-cam ego corridor `cx in [0.34, 0.66]`
         // while strictly preserving real centered lead cars (`area < 0.042, cy < 0.625`)!
         float vBotBox = cy + 0.5f * bh;
-        bool isEgoMain = (cy >= 0.55f && (bw * bh) >= 0.042f && vBotBox >= 0.67f);
+        bool isEgoMain = (cy >= 0.55f && (bw * bh) >= 0.042f && vBotBox >= 0.67f)
+                      || (st->pitchRad < -0.34906585f && cy >= 0.50f && bw >= 0.28f && bh >= 0.16f && vBotBox >= 0.65f);
         bool isEgoHoodSubPeak = (cy >= 0.625f && vBotBox >= 0.72f);
         // BEV V3.6b: When on foot, exclude Jason's own 3rd-person CenterNet `ci == 1u` person box so ego never triggers 0.38m self-hit!
         if (u.isOnFoot != 0u && ci == 1u && cx >= 0.24f && cx <= 0.64f && cy >= 0.30f && vBotBox >= 0.62f) {
             return;
         }
-        if (u.isOnFoot == 0u && ci == 0u && cx >= 0.34f && cx <= 0.66f && (isEgoMain || isEgoHoodSubPeak)) {
+        if (u.isOnFoot == 0u && ci == 0u && cx >= 0.30f && cx <= 0.70f && (isEgoMain || isEgoHoodSubPeak)) {
             if (isEgoMain) {
                 uint prev = atomic_exchange_explicit(&boxCounter[1], 1u, memory_order_relaxed);
                 if (prev == 0u) {
-                    st->egoU0 = max(float(SEM_W) * 0.30f, (cx - 0.52f * bw) * float(SEM_W));
-                    st->egoU1 = min(float(SEM_W) * 0.70f, (cx + 0.52f * bw) * float(SEM_W));
-                    st->egoV0 = max(float(SEM_H) * 0.54f, (cy - 0.52f * bh) * float(SEM_H));
+                    // BEV V3.8h (#2604 #3): Wide dynamic ego-vehicle box (`[18%..82%] x [44%..100%]`) covers sideways SUV at P-38°!
+                    st->egoU0 = max(float(SEM_W) * 0.18f, (cx - 0.56f * bw) * float(SEM_W));
+                    st->egoU1 = min(float(SEM_W) * 0.82f, (cx + 0.56f * bw) * float(SEM_W));
+                    st->egoV0 = max(float(SEM_H) * 0.44f, (cy - 0.54f * bh) * float(SEM_H));
                     st->hasEgoBox = 1u;
                 }
             }
@@ -3380,6 +3457,10 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         threadgroup atomic_uint tgColBase[16];
         threadgroup atomic_uint tgPitch[6];
         threadgroup atomic_uint tgRoofVMin;
+        threadgroup atomic_uint tgEgoSemU0;
+        threadgroup atomic_uint tgEgoSemU1;
+        threadgroup atomic_uint tgEgoSemV0;
+        threadgroup atomic_uint tgEgoSemCoreCnt;
         uint lid = tid.y * 16u + tid.x;
         if (lid < 16u) {
             atomic_store_explicit(&tgRoadRow[lid], 0u, memory_order_relaxed);
@@ -3391,8 +3472,17 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
         if (lid == 0u) {
             atomic_store_explicit(&tgRoofVMin, SEM_H, memory_order_relaxed);
+            atomic_store_explicit(&tgEgoSemU0, SEM_W, memory_order_relaxed);
+            atomic_store_explicit(&tgEgoSemU1, 0u, memory_order_relaxed);
+            atomic_store_explicit(&tgEgoSemV0, SEM_H, memory_order_relaxed);
+            atomic_store_explicit(&tgEgoSemCoreCnt, 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool steepPitchSem = (st.pitchRad < -0.34906585f);
+        const float egoCloseDThr = egoSemCloseMinD(st, u);
+        const uint egoSemVMinBand = steepPitchSem ? 64u : 84u;
+        const uint egoCoreVMinBand = steepPitchSem ? 72u : 88u;
 
         if (gid.x < SEM_W && gid.y < SEM_H) {
             uint px = gid.y * SEM_W + gid.x;
@@ -3422,6 +3512,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                             }
                             if (inTallBand && dEgo >= max(u.prevEgoRoofDMin, st.kScale / 7.55f)) {
                                 atomic_fetch_min_explicit(&tgRoofVMin, gid.y, memory_order_relaxed);
+                            }
+                            if (gid.x >= 44u && gid.x <= 212u && gid.y >= egoSemVMinBand && dEgo >= egoCloseDThr) {
+                                atomic_fetch_min_explicit(&tgEgoSemU0, gid.x, memory_order_relaxed);
+                                atomic_fetch_max_explicit(&tgEgoSemU1, gid.x, memory_order_relaxed);
+                                atomic_fetch_min_explicit(&tgEgoSemV0, gid.y, memory_order_relaxed);
+                                if (gid.x >= 96u && gid.x <= 160u && gid.y >= egoCoreVMinBand) {
+                                    atomic_fetch_add_explicit(&tgEgoSemCoreCnt, 1u, memory_order_relaxed);
+                                }
                             }
                         }
                     }
@@ -3478,10 +3576,18 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         uchar fgCandBit = (roadProb < 0.25f && (bestCls == SEM_WALL || bestCls == SEM_OTHER || bestCls == SEM_VEG || bestCls == SEM_VEHICLE)) ? 16u : 0u;
                         outSemCls[px] = uchar(bestCls | fgCandBit | (roadProb >= 0.25f ? 32u : 0u) | lowCurbBit | (roadProb >= 0.35f ? 128u : 0u));
 
-                        if (bestCls == SEM_VEHICLE && gid.x >= 77u && gid.x <= 179u && gid.y >= 46u && gid.y < 87u) {
+                        if (bestCls == SEM_VEHICLE && u.isOnFoot == 0u) {
                             float dVeh = readScalar(depBuf, gid.y * u.depStrideH + gid.x * u.depStrideW, u.depIsFP16);
-                            if (dVeh >= max(u.prevEgoRoofDMin, st.kScale / 7.55f)) {
+                            if (gid.x >= 77u && gid.x <= 179u && gid.y >= 46u && gid.y < 87u && dVeh >= max(u.prevEgoRoofDMin, st.kScale / 7.55f)) {
                                 atomic_fetch_min_explicit(&tgRoofVMin, gid.y, memory_order_relaxed);
+                            }
+                            if (gid.x >= 44u && gid.x <= 212u && gid.y >= egoSemVMinBand && dVeh >= egoCloseDThr) {
+                                atomic_fetch_min_explicit(&tgEgoSemU0, gid.x, memory_order_relaxed);
+                                atomic_fetch_max_explicit(&tgEgoSemU1, gid.x, memory_order_relaxed);
+                                atomic_fetch_min_explicit(&tgEgoSemV0, gid.y, memory_order_relaxed);
+                                if (gid.x >= 96u && gid.x <= 160u && gid.y >= egoCoreVMinBand) {
+                                    atomic_fetch_add_explicit(&tgEgoSemCoreCnt, 1u, memory_order_relaxed);
+                                }
                             }
                         }
 
@@ -3571,6 +3677,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             if (rv < SEM_H) {
                 atomic_fetch_min_explicit(&histBuf[HIST_EGO_ROOF_VMIN_OFF], rv, memory_order_relaxed);
             }
+            uint eu0 = atomic_load_explicit(&tgEgoSemU0, memory_order_relaxed);
+            uint eu1 = atomic_load_explicit(&tgEgoSemU1, memory_order_relaxed);
+            uint ev0 = atomic_load_explicit(&tgEgoSemV0, memory_order_relaxed);
+            uint ecnt = atomic_load_explicit(&tgEgoSemCoreCnt, memory_order_relaxed);
+            if (eu0 < SEM_W) { atomic_fetch_min_explicit(&histBuf[HIST_EGO_SEM_U0_OFF], eu0, memory_order_relaxed); }
+            if (eu1 > 0u) { atomic_fetch_max_explicit(&histBuf[HIST_EGO_SEM_U1_OFF], eu1, memory_order_relaxed); }
+            if (ev0 < SEM_H) { atomic_fetch_min_explicit(&histBuf[HIST_EGO_SEM_V0_OFF], ev0, memory_order_relaxed); }
+            if (ecnt > 0u) { atomic_fetch_add_explicit(&histBuf[HIST_EGO_SEM_CORE_CNT_OFF], ecnt, memory_order_relaxed); }
         }
     }
 
@@ -3794,11 +3908,15 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             float staticAnchorVal = baseProb;
             if (baseCls == SEM_VEG) {
                 if (zC > (camBack + FWD_MAX_M)) return;
-                // BEV V3.8d Soft Greenery Down-Weight: low hedges/bushes/grass strips below horizon produce ZERO hard wall anchor;
-                // only a tall solid grounded tree trunk extending continuously above the horizon (`baseProb >= 0.90`) writes a softened anchor.
-                int vTrunkCheck = max(0, min(int(SEM_H) - 1, int(st.vHor) - 2));
+                // BEV V3.8d + V3.8h (#2604 #3): Low hedges/bushes/grass strips yield ZERO hard wall anchor;
+                // at steep top-down pitch (`st.pitchRad < -0.349` or `st.vHor < 6.0`), horizon is off-screen so NEVER clamp `vTrunkCheck` to row 0!
+                bool horizonVisible = (st.pitchRad >= -0.34906585f) && (st.vHor >= 6.0f);
+                if (!horizonVisible) return;
+                int vTrunkCheck = clamp(int(st.vHor) - 2, 0, int(SEM_H) - 1);
+                int vTrunkMid = clamp((vBase + vTrunkCheck) / 2, 0, int(SEM_H) - 1);
                 bool tallTrunkAboveHor = (vBase >= int(st.vHor) + 12)
                     && ((semCls[uint(vTrunkCheck) * SEM_W + tid] & 0x07u) == SEM_VEG)
+                    && ((semCls[uint(vTrunkMid) * SEM_W + tid] & 0x07u) == SEM_VEG)
                     && (baseProb >= 0.90f);
                 if (!tallTrunkAboveHor) return;
                 // BEV V3.8e Overhanging Branch Guard: reject foliage hovering above much deeper open road!
@@ -4149,7 +4267,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                           && (vi <= min(77, int(u.prevEgoRoofVMin) + 2))
                                           && (dVox >= max(0.30f, u.prevEgoRoofDMin - 0.14f))
                                           && (fwdM <= 6.5f);
-                        if (!isEgoRoof && !isTallRoofRim) {
+                        bool isDynamicEgoSem = isDynamicEgoSemBox(latM, fwdM, ui, vi, cls, dVox, histBuf, st, u);
+                        if (!isEgoRoof && !isTallRoofRim && !isDynamicEgoSem) {
                             float zDav2 = st.kScale / max(dVox, 0.056f);
                             float zPar = (u.hasPrevLuma != 0u) ? parCleanDepth[px] : 99.0f;
                             float zObs = min(zDav2, zPar);
@@ -4239,6 +4358,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         bool stHitThisFrame = false;
         bool dynHitThisFrame = false;
         bool carvedByDeepDepth = false;
+        bool inOccludedShadow = false;
         float hM = (float(b) + 0.5f) * DZ_M;
         float uProj = 0.0f;
         float vProj = 0.0f;
@@ -4270,33 +4390,54 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     float dEff = (zPar < 90.0f) ? max(dVox, clamp(st.kScale / max(zPar, 1.5f), 0.0f, 0.99f)) : dVox;
                     float excVox = dEff - dGround;
 
-                    // (a) 3D Free-Space Ray-Carving + BEV V3.8e Depth-Agreement Carving (`zDav2 > zCam + 3.5m`!)
+                    // (a) 3D Free-Space Ray-Carving + BEV V3.8h Live SEM_ROAD + Depth Ground-Truth Carve (beats stale ghosts even while stationary!)
                     bool freeVox = (sdf > (tolZ + 0.40f)) || (cls == SEM_SKY);
                     bool protectGroundCol = (isDynBin && sGround >= 0.28f);
                     bool freeStVox = freeVox && !protectGroundCol && !((cls == SEM_WALL) && belowHor && (zIpm <= (zCam + 1.5f)));
+                    bool liveRoadTruthOpen = (cls == SEM_ROAD)
+                                          && !protectGroundCol
+                                          && (fabs(u.dpsiRad) <= 0.04f)
+                                          && (probVox >= 0.70f)
+                                          && (zPar > (zCam + 2.0f))
+                                          && ((belowHor && (dVox - dGround) <= 0.12f) || (zDav2 > (zCam + 0.45f)));
+                    bool allowCarvePar = (!parPrevVerified || u.hasPrevLuma == 0u || cls == SEM_ROAD);
                     bool deepDepthOpen = (zDav2 > (zCam + 3.5f))
                                       && (zPar > (zCam + 2.5f))
-                                      && !parPrevVerified
+                                      && allowCarvePar
                                       && (cls != SEM_VEHICLE)
                                       && (cls != SEM_WALL || (belowHor && zIpm > (zCam + 3.5f)));
-                    if (deepDepthOpen) {
+                    if (liveRoadTruthOpen) {
+                        sL -= 1.25f;
+                        if (isDynBin) { pL -= 1.65f; }
+                        carvedByDeepDepth = true;
+                    } else if (deepDepthOpen) {
                         sL -= 0.75f;
+                        if (isDynBin && (u.hasPrevLuma == 0u || zPar > 90.0f)) { pL -= 1.50f; }
                         carvedByDeepDepth = true;
                     } else if (freeStVox) {
                         sL -= LO_VOX_FREE_STATIC;
-                    }
-                    if ((freeVox || deepDepthOpen) && isDynBin && zPar > 90.0f) {
+                        if (isDynBin && zPar > 90.0f) { pL -= 1.50f; }
+                    } else if (freeVox && isDynBin && zPar > 90.0f) {
                         pL -= 1.50f;
                     }
                     if (freeVox && isDynBin && cls != SEM_VEHICLE) { dL -= LO_VOX_FREE_DYN; }
 
-                    // (b) 3D Surface Hits (with `#2115` Ultra-Far `+16..+32m` & Outer-Lateral `±6..±12m` anti-FP guardrails!)
+                    // (b) 3D Surface Hits — BEV V3.8h (#2606/#2607): Strict Semantic Gating + Thin Front-Surface Shell!
+                    //   - Asymmetric `hitBandStatic`: front tol `max(0.45, 0.095*zCam)`, tight back tol (`0.32..0.50m` near / `0.65..1.15m` far) + motion anti-tunneling pad.
+                    //   - Occluded shadow (`sdf < -tolBack` behind a pillar/wall): STRICT NO-OP (stays BLACK/UNKNOWN `0`, zero hallucination!).
+                    //   - Static walls (`牆`): strictly `SEM_WALL` (plus tall above-horizon `SEM_VEG` trunk only); ZERO `SEM_OTHER` clutter walls!
                     float minDVox = isUltraFar ? 0.12f : 0.14f;
-                    bool hitBand = (fabs(sdf) <= tolZ) && (cls != SEM_SKY) && (dEff > minDVox);
-                    if (hitBand && b >= 1u) {
+                    float tolFront = max(0.45f, 0.095f * zCam);
+                    float motionShellPad = clamp(fabs(u.dsM) * 1.15f, 0.0f, 0.90f);
+                    float tolBack = (isFar ? clamp(0.060f * zCam, 0.65f, 1.15f) : clamp(0.052f * zCam, 0.50f, 0.65f)) + motionShellPad;
+                    if (sdf < -tolBack && cls != SEM_SKY) {
+                        inOccludedShadow = true;
+                    }
+                    bool hitBandStatic = (sdf >= -tolBack) && (sdf <= tolFront) && (cls != SEM_SKY) && (dEff > minDVox);
+                    bool hitBandDyn = (sdf >= -max(0.45f, 0.06f * zCam)) && (sdf <= tolFront) && (cls != SEM_SKY) && (dEff > minDVox);
+                    if (hitBandStatic && b >= 1u) {
                         bool stHit = false;
                         bool isVegHit = false;
-                        bool isOtherHit = false;
                         if (isUltraFar) {
                             bool excOkUF = (belowHor && dGround > 0.02f)
                                 ? ((excVox >= 0.16f) || (excVox >= 0.075f && dEff >= 1.45f * dGround))
@@ -4339,41 +4480,22 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                     stHit = (probVox >= 0.65f && dEff >= 0.28f);
                                 }
                             } else if (cls == SEM_VEG && probVox >= 0.88f && excVox >= 0.32f && dEff >= 0.35f) {
-                                // BEV V3.8d Soft Greenery Down-Weight: low bushes/hedges below horizon yield 0 hard walls;
-                                // only tall solid grounded tree trunks reaching continuously above horizon hit softly!
-                                if (b < DYN_COLL_END) {
-                                    int vTrunkCheck = max(0, min(int(SEM_H) - 1, int(st.vHor) - 2));
-                                    bool tallVegTrunk = ((semCls[uint(vTrunkCheck) * SEM_W + uint(ui)] & 0x07u) == SEM_VEG);
+                                // BEV V3.8d + V3.8h (#2604/#2606): Require visible horizon (`pitchRad >= -20° && vHor >= 6px`) so steep P-38°
+                                // grass islands NEVER clamp `vTrunkCheck` to row 0, and ZERO `SEM_VEG` overhead bridges!
+                                bool horizonVisible = (st.pitchRad >= -0.34906585f) && (st.vHor >= 6.0f);
+                                if (horizonVisible && b < DYN_COLL_END) {
+                                    int vTrunkCheck = clamp(int(st.vHor) - 2, 0, int(SEM_H) - 1);
+                                    int vTrunkMid = clamp((vi + vTrunkCheck) / 2, 0, int(SEM_H) - 1);
+                                    bool tallVegTrunk = ((semCls[uint(vTrunkCheck) * SEM_W + uint(ui)] & 0x07u) == SEM_VEG)
+                                                     && ((semCls[uint(vTrunkMid) * SEM_W + uint(ui)] & 0x07u) == SEM_VEG);
                                     stHit = belowHor && tallVegTrunk;
                                     isVegHit = stHit;
-                                } else if (b >= OVERHEAD_START) {
-                                    stHit = (dEff >= 0.30f);
-                                    isVegHit = stHit;
-                                }
-                            } else if (cls == SEM_OTHER && b < DYN_COLL_END && belowHor && !roadProbGe035 && probVox >= 0.60f) {
-                                if (excVox >= 0.24f) {
-                                    stHit = true;
-                                    isOtherHit = true;
-                                } else if (excVox >= 0.17f) {
-                                    bool vertEdge = false;
-                                    if (u.hasRGBTex != 0u) {
-                                        vertEdge = sampleLumaL0VertEdge(curLumaL0, ui, vi);
-                                    } else if (ui >= 1 && ui < int(SEM_W - 1u) && vi >= 1 && vi < int(SEM_H - 1u)) {
-                                        float dLft = readScalar(depBuf, uint(vi) * u.depStrideH + uint(ui - 1) * u.depStrideW, u.depIsFP16);
-                                        float dRgt = readScalar(depBuf, uint(vi) * u.depStrideH + uint(ui + 1) * u.depStrideW, u.depIsFP16);
-                                        float dUp  = readScalar(depBuf, uint(vi - 1) * u.depStrideH + uint(ui) * u.depStrideW, u.depIsFP16);
-                                        float dDn  = readScalar(depBuf, uint(vi + 1) * u.depStrideH + uint(ui) * u.depStrideW, u.depIsFP16);
-                                        float gxD = fabs(dRgt - dLft);
-                                        float gyD = fabs(dDn - dUp);
-                                        vertEdge = (gxD >= 0.04f) && (gxD >= 1.6f * gyD);
-                                    }
-                                    if (vertEdge) { stHit = true; isOtherHit = true; }
                                 }
                             }
                         }
                         if (stHit && b < OVERHEAD_START) {
                             if (!hasForegroundPatchSupport(semCls, depBuf, u, ui, vi, dVox)
-                                || ((cls == SEM_VEG || cls == SEM_OTHER) && isOverhangingBranchAboveRoad(semCls, depBuf, st, u, ui, vi, dVox, cls))) {
+                                || (cls == SEM_VEG && isOverhangingBranchAboveRoad(semCls, depBuf, st, u, ui, vi, dVox, cls))) {
                                 stHit = false;
                             }
                         }
@@ -4387,16 +4509,15 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                             if (isVegHit) {
                                 float vegGain = baseGain * 0.55f;
                                 sL = (b < DYN_COLL_END) ? min(sL + vegGain, max(sL, 2.35f)) : (sL + vegGain);
-                            } else if (isOtherHit) {
-                                sL += baseGain * 0.75f + pBoost * 0.50f;
                             } else {
                                 sL += baseGain + pBoost;
                             }
                         }
-
+                    }
+                    if (hitBandDyn && b >= 1u) {
                         // (c) 3D Dynamic Vehicle / Person Fallback (`bins 1..4`, 5x5 anti-speckle cluster!)
                         float dynMinD = isUltraFar ? 0.14f : 0.18f;
-                        if (isDynBin && belowHor && probVox >= 0.55f) {
+                        if (isDynBin && belowHor && probVox >= 0.55f && !isDynamicEgoSemBox(latM, fwdM, ui, vi, cls, dVox, histBuf, st, u)) {
                             if (cls == SEM_PERSON && !isUltraFar && excVox >= 0.16f) {
                                 dynHitThisFrame = true;
                                 dL += LO_VOX_DYN_HIT;
@@ -4454,7 +4575,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
 
         // 3) Ground-contact static anchor (`< 16m`!) + CenterNet `instDyn` (`bins 1..4`)
         if (isDynBin) {
-            if (!stHitThisFrame && sGround >= 0.28f && fwdM < 16.0f) {
+            if (!stHitThisFrame && !inOccludedShadow && sGround >= 0.28f && fwdM < 16.0f) {
                 sL = max(sL, -0.15f) + 0.78f * u.staticHitGainScale * sGround;
             }
             if (dInst >= 0.35f) {
@@ -4466,8 +4587,10 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
             }
         }
         if (b < WALL_COLL_END && !carvedByDeepDepth) {
-            if (rInst >= 0.75f && dInst < 0.10f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
-                sL -= 0.75f * rInst;
+            bool roadTruthBeatsStalePar = (u.hasPrevLuma == 0u) || !parPrevVerified;
+            if (rInst >= 0.70f && dInst < 0.10f && sGround < 0.15f && !stHitThisFrame) {
+                sL -= ((fabs(u.dpsiRad) > 0.04f) ? 0.65f : 0.85f) * rInst;
+                if (isDynBin && roadTruthBeatsStalePar) { pL -= 1.35f * rInst; }
             } else if (rInst >= 0.65f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
                 sL -= 0.55f * rInst;
             }
@@ -4609,6 +4732,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         // 1) Exact 3D Back-Projection Gather (only for world voxels inside live camera image!)
         bool stHitThisFrame = false;
         bool carvedByDeepDepth = false;
+        bool inOccludedShadow = false;
+        bool confirmedOpenRoadPix = false;
         float hM = (float(b) + 0.5f) * DZ_M;
         float uProj = 0.0f;
         float vProj = 0.0f;
@@ -4648,7 +4773,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                      && (ui >= 80 && ui <= 176 && vi >= 78)
                                      && (fwdM <= 2.75f)
                                      && (dVox >= hoodMinD);
-                    if (!isEgoRoof && !isTallRoofRim && !isEgoHoodBed) {
+                    bool isDynamicEgoSem = isDynamicEgoSemBox(latM, fwdM, ui, vi, cls, dVox, histBuf, st, u);
+                    if (!isEgoRoof && !isTallRoofRim && !isEgoHoodBed && !isDynamicEgoSem) {
                         float zDav2 = st.kScale / max(dVox, 0.056f);
                         float zPar = (u.hasPrevLuma != 0u) ? parCleanDepth[px] : 99.0f;
                         float zObs = min(zDav2, zPar);
@@ -4665,24 +4791,49 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         bool freeVox = (sdf > (tolZ + 0.40f)) || (cls == SEM_SKY);
                         bool protectGroundCol = (b >= 1u && b < DYN_COLL_END && sGround >= 0.28f);
                         bool freeStVox = freeVox && !protectGroundCol && !((cls == SEM_WALL) && belowHor && (zIpm <= (zCam + 1.5f)));
-                        // BEV V3.8e (#2524b) Depth-Agreement Free-Space Carving (`zDav2 > zCam + 3.5m` -> aggressive carve;
-                        // V3.8d physical-contact bumper stamps live in `curWorldWalked >= 128` -> 100% immune!)
+                        // BEV V3.8h (#2604 #2): Live 256x144 SEM_ROAD (>=0.70) + flat/open Depth ALWAYS carves stale static & parallax ghosts
+                        // (even while stationary or previously parallax-verified!), preserving L5 contact (`curWorldWalked >= 128`), walkedFlat=48, & grounded narrow trunks!
+                        bool liveRoadTruthOpen = (cls == SEM_ROAD)
+                                              && !protectGroundCol
+                                              && (fabs(u.dpsiRad) <= 0.04f)
+                                              && (probVox >= 0.70f)
+                                              && (zPar > (zCam + 2.0f))
+                                              && ((belowHor && (dVox - dGround) <= 0.12f) || (zDav2 > (zCam + 0.45f)));
+                        bool allowCarvePar = (!parPrevVerified || u.hasPrevLuma == 0u || cls == SEM_ROAD);
                         bool deepDepthOpen = (zDav2 > (zCam + 3.5f))
                                           && (zPar > (zCam + 2.5f))
-                                          && !parPrevVerified
+                                          && allowCarvePar
                                           && (cls != SEM_VEHICLE)
                                           && (cls != SEM_WALL || (belowHor && zIpm > (zCam + 3.5f)));
-                        if (deepDepthOpen) {
+                        if (liveRoadTruthOpen) {
+                            confirmedOpenRoadPix = true;
+                            sL -= 1.25f;
+                            if (isParBin) { pL -= 1.65f; }
+                            carvedByDeepDepth = true;
+                        } else if (deepDepthOpen) {
                             sL -= 0.75f;
+                            if (isParBin && (u.hasPrevLuma == 0u || zPar > 90.0f)) { pL -= 1.50f; }
                             carvedByDeepDepth = true;
                         } else if (freeStVox) {
                             sL -= LO_VOX_FREE_STATIC;
-                        }
-                        if ((freeVox || deepDepthOpen) && isParBin && zPar > 90.0f) {
+                            if (isParBin && zPar > 90.0f) { pL -= 1.50f; }
+                        } else if (freeVox && isParBin && zPar > 90.0f) {
                             pL -= 1.50f;
                         }
 
-                        bool hitBand = (fabs(sdf) <= tolZ) && (cls != SEM_SKY) && (dEff > 0.14f);
+                        // BEV V3.8h (#2606/#2607): Asymmetric Thin Front-Surface Shell + Strict Semantic Gating!
+                        //   - Front tol `max(0.45, 0.095*zCam)`, tight back tol for vertical walls (`0.32..0.50m` near / `0.65..1.15m` far) + motion anti-tunneling pad.
+                        //   - Occluded shadow behind a pillar/wall (`sdf < -tolBackWall`): STRICT NO-OP (stays BLACK/UNKNOWN `0`, NEVER hallucinated!).
+                        //   - Static walls (`牆`): strictly `SEM_WALL` (plus visible-horizon tall `SEM_VEG` trunk & on-foot parked car);
+                        //     ZERO `SEM_OTHER` clutter walls & ZERO in-vehicle `SEM_VEHICLE` permanent red walls!
+                        float tolFront = max(0.45f, 0.095f * zCam);
+                        float motionShellPad = clamp(fabs(u.dsM) * 1.15f, 0.0f, 0.90f);
+                        float tolBackWall = (isFar ? clamp(0.060f * zCam, 0.65f, 1.15f) : clamp(0.052f * zCam, 0.50f, 0.65f)) + motionShellPad;
+                        float tolBack = (b == 0u) ? tolFront : tolBackWall;
+                        if (sdf < -tolBackWall && cls != SEM_SKY) {
+                            inOccludedShadow = true;
+                        }
+                        bool hitBand = (sdf >= -tolBack) && (sdf <= tolFront) && (cls != SEM_SKY) && (dEff > 0.14f);
                         if (hitBand && b == 0u && !isFar && !isOuterLat && ((rawSem & 64u) != 0u)) {
                             uint lcCnt = 0u;
                             int y0l = max(0, vi - 1);
@@ -4702,9 +4853,6 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         } else if (hitBand && b >= 1u) {
                             bool stHit = false;
                             bool isVegHit = false;
-                            bool isOtherHit = false;
-                            // BEV V3.8e Relaxed Static Obstacle Sensitivity: suppress indoor clutter & peripheral noise red flood
-                            // while preserving real walls, parked cars, dynamic traffic, drivenFlat=48, and V3.8d contact barriers!
                             bool onFootClutterZone = (u.isOnFoot != 0u) && (fwdM <= 5.5f);
                             float wallExcMin = onFootNearApron ? 0.24f : (onFootClutterZone ? 0.18f : 0.15f);
                             if (cls == SEM_WALL && probVox >= 0.56f && excVox >= wallExcMin) {
@@ -4718,44 +4866,23 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                     stHit = (probVox >= 0.65f && dEff >= 0.28f);
                                 }
                             } else if (cls == SEM_VEG && probVox >= 0.88f && excVox >= max(wallExcMin, 0.32f) && dEff >= 0.35f) {
-                                // BEV V3.8d Soft Greenery Down-Weight: low bushes/hedges below horizon yield 0 hard walls;
-                                // only tall solid grounded tree trunks reaching continuously above horizon hit softly!
-                                if (b < DYN_COLL_END) {
-                                    int vTrunkCheck = max(0, min(int(SEM_H) - 1, int(st.vHor) - 2));
-                                    bool tallVegTrunk = ((semCls[uint(vTrunkCheck) * SEM_W + uint(ui)] & 0x07u) == SEM_VEG);
+                                // BEV V3.8d + V3.8h (#2604/#2606): Require visible horizon (`pitchRad >= -20° && vHor >= 6px`) so steep P-38°
+                                // grass islands NEVER clamp `vTrunkCheck` to row 0, and ZERO `SEM_VEG` overhead bridges!
+                                bool horizonVisible = (st.pitchRad >= -0.34906585f) && (st.vHor >= 6.0f);
+                                if (horizonVisible && b < DYN_COLL_END) {
+                                    int vTrunkCheck = clamp(int(st.vHor) - 2, 0, int(SEM_H) - 1);
+                                    int vTrunkMid = clamp((vi + vTrunkCheck) / 2, 0, int(SEM_H) - 1);
+                                    bool tallVegTrunk = ((semCls[uint(vTrunkCheck) * SEM_W + uint(ui)] & 0x07u) == SEM_VEG)
+                                                     && ((semCls[uint(vTrunkMid) * SEM_W + uint(ui)] & 0x07u) == SEM_VEG);
                                     stHit = belowHor && tallVegTrunk;
                                     isVegHit = stHit;
-                                } else if (b >= OVERHEAD_START) {
-                                    stHit = (isFar || isOuterLat) ? (dEff >= 0.30f) : (dEff >= 0.28f);
-                                    isVegHit = stHit;
                                 }
-                            } else if (cls == SEM_OTHER && b < DYN_COLL_END && belowHor && !roadProbGe035 && probVox >= 0.60f) {
-                                float otherExcHi = (onFootNearApron || onFootClutterZone) ? 0.32f : 0.24f;
-                                float otherExcEdge = (onFootNearApron || onFootClutterZone) ? 0.25f : 0.17f;
-                                if (excVox >= otherExcHi) {
-                                    stHit = true;
-                                    isOtherHit = true;
-                                } else if (excVox >= otherExcEdge) {
-                                    bool vertEdge = false;
-                                    if (u.hasRGBTex != 0u) {
-                                        vertEdge = sampleLumaL0VertEdge(curLumaL0, ui, vi);
-                                    } else if (ui >= 1 && ui < int(SEM_W - 1u) && vi >= 1 && vi < int(SEM_H - 1u)) {
-                                        float dLft = readScalar(depBuf, uint(vi) * u.depStrideH + uint(ui - 1) * u.depStrideW, u.depIsFP16);
-                                        float dRgt = readScalar(depBuf, uint(vi) * u.depStrideH + uint(ui + 1) * u.depStrideW, u.depIsFP16);
-                                        float dUp  = readScalar(depBuf, uint(vi - 1) * u.depStrideH + uint(ui) * u.depStrideW, u.depIsFP16);
-                                        float dDn  = readScalar(depBuf, uint(vi + 1) * u.depStrideH + uint(ui) * u.depStrideW, u.depIsFP16);
-                                        float gxD = fabs(dRgt - dLft);
-                                        float gyD = fabs(dDn - dUp);
-                                        vertEdge = (gxD >= 0.04f) && (gxD >= 1.6f * gyD);
-                                    }
-                                    if (vertEdge) { stHit = true; isOtherHit = true; }
-                                }
-                            } else if ((u.isOnFoot != 0u || u.isStationary != 0u) && cls == SEM_VEHICLE && b < DYN_COLL_END && belowHor) {
+                            } else if (u.isOnFoot != 0u && cls == SEM_VEHICLE && b < DYN_COLL_END && belowHor) {
+                                // BEV V3.8h (#2606): In vehicle (`u.isOnFoot == 0u`), cars NEVER write permanent 600s red walls (live `dyn` only!);
+                                // on foot, parked cars lock outside apron and are instantaneously wiped (`±5m`) upon boarding!
                                 float r2 = latM * latM + fwdM * fwdM;
                                 bool outsideApronBox = !(fwdM >= 1.25f && fwdM <= 3.85f && fabs(latM) <= 1.00f);
-                                bool vehOk = (u.isOnFoot != 0u)
-                                    ? (outsideApronBox && r2 >= 16.0f && probVox >= 0.55f && excVox >= 0.14f && dEff >= 0.18f && rInst < 0.35f)
-                                    : (r2 >= 18.0625f && probVox >= 0.68f && excVox >= 0.18f && dEff >= 0.24f && rInst < 0.25f && curRoadVal < 0.45f);
+                                bool vehOk = (outsideApronBox && r2 >= 16.0f && probVox >= 0.55f && excVox >= 0.14f && dEff >= 0.18f && rInst < 0.35f);
                                 if (vehOk) {
                                     uint vehCluster = 0u;
                                     int y0c = max(0, vi - 2);
@@ -4769,12 +4896,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                             }
                                         }
                                     }
-                                    if (vehCluster >= (u.isOnFoot != 0u ? 9u : 12u)) { stHit = true; }
+                                    if (vehCluster >= 9u) { stHit = true; }
                                 }
                             }
                             if (stHit && b < OVERHEAD_START && cls != SEM_VEHICLE) {
                                 if (!hasForegroundPatchSupport(semCls, depBuf, u, ui, vi, dVox)
-                                    || ((cls == SEM_VEG || cls == SEM_OTHER) && isOverhangingBranchAboveRoad(semCls, depBuf, st, u, ui, vi, dVox, cls))) {
+                                    || (cls == SEM_VEG && isOverhangingBranchAboveRoad(semCls, depBuf, st, u, ui, vi, dVox, cls))) {
                                     stHit = false;
                                 }
                             }
@@ -4787,8 +4914,6 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                                 if (isVegHit) {
                                     float vegGain = baseGain * 0.55f;
                                     sL = (b < DYN_COLL_END) ? min(sL + vegGain, max(sL, 2.35f)) : (sL + vegGain);
-                                } else if (isOtherHit) {
-                                    sL += baseGain * 0.75f + pBoost * 0.50f;
                                 } else {
                                     sL += baseGain + pBoost;
                                 }
@@ -4800,7 +4925,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
 
         // 2) True 2-Frame Visual Parallax Splat into World Persistent Volume (`bins 1..4`, `0.40 <= fwdM < 16.0m`)
-        if (isParBin && !walkedCol && u.hasPrevLuma != 0u && fwdM >= 0.40f && fwdM < 16.0f && (fwdM >= (egoHL + 0.40f) || fabs(latM) >= (egoHW + 0.35f))) {
+        if (isParBin && !walkedCol && !confirmedOpenRoadPix && u.hasPrevLuma != 0u && fwdM >= 0.40f && fwdM < 16.0f && (fwdM >= (egoHL + 0.40f) || fabs(latM) >= (egoHW + 0.35f))) {
             uint v4Idx = (b - 1u) * egoStrideZ + eIdx2d;
             uint pCnt = parVoxCnt[v4Idx];
             if (pCnt >= 1u) {
@@ -4821,7 +4946,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
 
         // 3) Ground-contact static anchor + gradual road clearing + minimap prior (strictly forward `fwdM >= 0.25f`!)
-        if (isParBin && !stHitThisFrame && sGround >= 0.28f && fwdM < 16.0f) {
+        if (isParBin && !stHitThisFrame && !inOccludedShadow && sGround >= 0.28f && fwdM < 16.0f) {
             bool suppressOnFootApronRoadBleed = onFootNearApron && (rInst >= 0.25f || curRoadVal >= 0.45f);
             if (!suppressOnFootApronRoadBleed) {
                 sL = max(sL, -0.15f) + (isFar ? 0.78f : 0.85f) * u.staticHitGainScale * sGround;
@@ -4829,10 +4954,11 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         }
         if (b < WALL_COLL_END) {
             if (!carvedByDeepDepth) {
-                if (rInst >= 0.75f && dInst < 0.10f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
-                    // BEV V3.8g P0 #2: Gradual clear-road carving (`-0.75/frame`) clears real ghosts in ~0.20-0.35s
-                    // while 1-frame depth/seg jitter NEVER blinks solid walls out!
-                    sL -= 0.75f * rInst;
+                bool roadTruthBeatsStalePar = (u.hasPrevLuma == 0u) || !parPrevVerified;
+                if (rInst >= 0.70f && dInst < 0.10f && sGround < 0.15f && !stHitThisFrame) {
+                    // BEV V3.8h (#2604 #2): Live SEM_ROAD >= 0.70 beats stale static & parallax ghosts even while stationary!
+                    sL -= ((fabs(u.dpsiRad) > 0.04f) ? 0.65f : 0.85f) * rInst;
+                    if (isParBin && roadTruthBeatsStalePar) { pL -= 1.35f * rInst; }
                 } else if (rInst >= 0.65f && sGround < 0.15f && !stHitThisFrame && !parPrevVerified) {
                     sL -= 0.55f * rInst;
                 } else if (onFootNearApron && rInst >= 0.35f && !stHitThisFrame && !parPrevVerified) {
@@ -4840,7 +4966,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 }
             }
             if (inMinimapZone) {
-                if (b == 2u && u.mmBldgInjectScale >= 0.15f && mmBldg >= 0.55f && rInst < 0.35f && curRoadVal < 0.55f && sL < LO_MM_BLDG_CAP) {
+                // BEV V3.8h (#2606/#2607): NEVER let minimap building gray blobs hallucinate walls into occluded shadow behind pillars
+                // or onto confirmed live `SEM_ROAD`!
+                if (b == 2u && !inOccludedShadow && !confirmedOpenRoadPix && u.mmBldgInjectScale >= 0.15f && mmBldg >= 0.55f && rInst < 0.35f && curRoadVal < 0.55f && sL < LO_MM_BLDG_CAP) {
                     sL = min(LO_MM_BLDG_CAP, max(sL, sL + LO_MM_BLDG_GAIN * u.mmBldgInjectScale * mmBldg));
                 }
                 if (mmRoad >= 0.45f && sGround < 0.55f && !parPrevVerified && sL > LO_MM_ROAD_FLOOR) {
@@ -6171,6 +6299,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         vehMmWallPinSec = 0.0
         lastIsOnFootMode = nil
         egoBodyYawRelRad = 0.0
+        rStickFollowPitchDeg = 0.0
+        rStickFollowPitchActive = false
+        rStickFollowPitchHoldSec = 0.0
         egoMaskNeedsClear = true
         egoMaskHasLearnedAny = false
         lastInVehicleForMask = nil
@@ -6798,7 +6929,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 let lxClamped = lxNorm.isFinite ? max(-1.0, min(1.0, lxNorm)) : 0.0
                 let lyClamped = lyNorm.isFinite ? max(-1.0, min(1.0, lyNorm)) : 0.0
                 let rxClamped = rxNorm.isFinite ? max(-1.0, min(1.0, rxNorm)) : 0.0
-                let _ = ryNorm // reserved for vertical scan logging
+                let ryClamped = ryNorm.isFinite ? max(-1.0, min(1.0, ryNorm)) : 0.0
 
                 // BEV V3.6b On-Foot Hysteresis (0.75s): absorbs brief S1 `on_foot -> in_vehicle/loading` flickers
                 // while walking past parked cars without ever delaying real driving (gas/brake exits immediately!)
@@ -7001,6 +7132,8 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 let stPtr = stateBuf.contents().assumingMemoryBound(to: BEVState.self)
                 // BEV V3.8e: Zero-frame-lag `kScale` rescaling across `on_foot <-> in_vehicle` camera height transitions (`1.55m <-> 2.25m`)!
                 // BEV V3.8f: Cleanly reset `egoMaskEMA` on any `on_foot <-> in_vehicle` transition!
+                // BEV V3.8h (#2604 #1): Track `on_foot -> in_vehicle` transition to trigger instant `±5.0m` boarded-car ghost wipe!
+                let transitionedOnFootToVehicle = (lastIsOnFootMode == true && !effOnFoot)
                 if let prevFoot = lastIsOnFootMode, prevFoot != effOnFoot {
                     let ratio = effOnFoot
                         ? (Self.camHeightOnFootM / Self.camHeightM)
@@ -7008,6 +7141,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     let kMin: Float = effOnFoot ? 2.2 : 3.5
                     stPtr.pointee.kScale = max(kMin, min(16.0, stPtr.pointee.kScale * ratio))
                     egoMaskNeedsClear = true
+                    rStickFollowPitchDeg = 0.0
+                    rStickFollowPitchActive = false
+                    rStickFollowPitchHoldSec = 0.0
                 }
                 lastIsOnFootMode = effOnFoot
                 stPtr.pointee.frameHeadingRad = Float(egoHeadingRad)
@@ -7055,10 +7191,15 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 //     (b) sustained physical forward snag (`r2 >= 0.22`, `mmd < 0.25`, `flow < 0.012` for `>= 1.20s`),
                 //     (c) legacy sustained pin (`l5PinSec >= 0.85s`) or `stuckRevEdge`.
                 let inVehNow = inVehicle ?? true
+                let enteredVehicleNow = (lastInVehicleForMask == false && inVehNow == true && !effOnFoot)
                 if let prevInVeh = lastInVehicleForMask, prevInVeh != inVehNow {
                     egoMaskNeedsClear = true
+                    rStickFollowPitchDeg = 0.0
+                    rStickFollowPitchActive = false
+                    rStickFollowPitchHoldSec = 0.0
                 }
                 lastInVehicleForMask = inVehNow
+                let boardedCarWipeFlag: UInt32 = (transitionedOnFootToVehicle || enteredVehicleNow) ? 1 : 0
                 if engineRunning == false {
                     engineOffSecForMask += dt
                 } else if engineRunning == true {
@@ -7305,7 +7446,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     staticHitGainScale: Float(2.45 / (0.85 * Double(max(2, min(20, _staticConfirmFrames))))),
                     minStaticClusterCells: UInt32(max(1, min(6, _minStaticClusterCells))),
                     staticConfirmFrames: UInt32(max(2, min(20, _staticConfirmFrames))),
-                    v38gPad0: 0
+                    v38gPad0: boardedCarWipeFlag
                 )
 
                 // ---- WAVE 1: Pass 0a (`luma_sobel`, zero halo over-reads on live 1280x720 IOSurface!) ----
@@ -7769,8 +7910,12 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     visualYawNow = 0.0
                 }
 
-                // BEV V3.8e (#2543): Track on-foot character facing direction relative to camera forward (`0 = camera UP`, `+pi/2 = right`, `+-pi = toward camera`)!
-                // When moving on foot (`|lx|+|ly| > 0.15`), smoothly turn toward `atan2(lx, -ly)`; when stopped, retain world-space facing by counter-rotating `-camDeltaYaw`; reset to `0` in vehicle!
+                // BEV V3.8e (#2543) + BEV V3.8h Option A (#2608): Track character/vehicle facing direction relative to camera forward
+                // (`0 = camera UP`, `+pi/2 = right`, `+-pi = toward camera`):
+                //   - On foot: smoothly turns toward L-stick `atan2(lx, -ly)` while walking; counter-rotates `-camDeltaYaw` while standing.
+                //   - Entering a vehicle (`on_foot -> in_vehicle`): resets cleanly to `0.0`.
+                //   - In vehicle: counter-rotates `-camDeltaYaw` while parked or orbiting R-stick (`isStationary || |rx| >= 0.08`),
+                //     and smoothly relaxes back toward `0.0` (`tau = 0.55s`) when driving straight (`vMps > 0.8 && |rx| < 0.06`)!
                 @inline(__always)
                 func wrapAnglePi(_ rad: Double) -> Double {
                     var a = rad
@@ -7778,6 +7923,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     while a < -Double.pi { a += 2.0 * Double.pi }
                     return a
                 }
+                let camDeltaYaw = egoHeadingRad - cpuPreHeading
                 if effOnFoot {
                     let stickL1 = abs(lxClamped) + abs(lyClamped)
                     if stickL1 > 0.15 {
@@ -7785,14 +7931,18 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         let slewAlpha = 1.0 - exp(-dt / 0.07)
                         let deltaAng = wrapAnglePi(targetRel - egoBodyYawRelRad)
                         egoBodyYawRelRad = wrapAnglePi(egoBodyYawRelRad + deltaAng * slewAlpha)
-                    } else {
-                        let camDeltaYaw = egoHeadingRad - cpuPreHeading
-                        if camDeltaYaw.isFinite && abs(camDeltaYaw) > 1e-6 {
-                            egoBodyYawRelRad = wrapAnglePi(egoBodyYawRelRad - camDeltaYaw)
-                        }
+                    } else if camDeltaYaw.isFinite && abs(camDeltaYaw) > 1e-6 {
+                        egoBodyYawRelRad = wrapAnglePi(egoBodyYawRelRad - camDeltaYaw)
                     }
-                } else {
+                } else if transitionedOnFootToVehicle || enteredVehicleNow {
                     egoBodyYawRelRad = 0.0
+                } else if isStationary || abs(rxClamped) >= 0.08 {
+                    if camDeltaYaw.isFinite && abs(camDeltaYaw) > 1e-6 {
+                        egoBodyYawRelRad = wrapAnglePi(egoBodyYawRelRad - camDeltaYaw)
+                    }
+                } else if vMps > 0.8 && abs(rxClamped) < 0.06 {
+                    egoBodyYawRelRad *= exp(-dt / 0.55)
+                    if abs(egoBodyYawRelRad) < 0.01 { egoBodyYawRelRad = 0.0 }
                 }
 
                 // Advance 5-frame luma ring strictly after GPU completion!
@@ -7928,7 +8078,36 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 let resolvedPitchDeg = max(-70.0, min(25.0, Double(finalState.pitchRad) * 180.0 / Double.pi))
                 let cleanCamPitchEst = camPitchEstDeg.isFinite ? max(-70.0, min(25.0, camPitchEstDeg)) : resolvedPitchDeg
                 let cleanTopdownProb = topdownProb.isFinite ? max(0.0, min(1.0, topdownProb)) : 0.0
-                let topDownActiveNow = (resolvedPitchDeg <= -25.0) || (cleanTopdownProb >= 0.55)
+                // BEV V3.8h (#2620 — Live R-stick vertical pitch follow):
+                //   - Verified GTA VI ry sign (PhysicalGamepadManager & mouse_maze_escape.js:1120):
+                //     `ry < 0` (R UP) raises pitch toward `+15°`, `ry > 0` (R DOWN) lowers pitch toward `-65°` (86° 3D 俯瞰!).
+                //   - Integrates immediately (`-ry * 68°/s * dt`) when `|ry| >= 0.08`, holds user angle when parked/no-horizon,
+                //     and relaxes gently (`alpha = min(0.06, dt * 1.2)`) toward visual `resolvedPitchDeg` only when horizon confidence is good.
+                if abs(ryClamped) >= 0.08 {
+                    if !rStickFollowPitchActive {
+                        rStickFollowPitchDeg = max(-65.0, min(15.0, resolvedPitchDeg))
+                        rStickFollowPitchActive = true
+                    }
+                    rStickFollowPitchDeg = max(-65.0, min(15.0, rStickFollowPitchDeg - ryClamped * 68.0 * dt))
+                    rStickFollowPitchHoldSec = 3.5
+                } else if rStickFollowPitchActive {
+                    rStickFollowPitchHoldSec = max(0.0, rStickFollowPitchHoldSec - dt * (isStationary ? 1.0 : 2.5))
+                    let goodHorizonConf = (finalState.vHor >= 12.0 && finalState.vHor <= 105.0 && roadCells >= 120 && cleanTopdownProb < 0.45)
+                    if goodHorizonConf && (!isStationary || rStickFollowPitchHoldSec <= 0.0) {
+                        let alpha = min(0.06, dt * 1.2)
+                        rStickFollowPitchDeg = max(-65.0, min(15.0, rStickFollowPitchDeg + (resolvedPitchDeg - rStickFollowPitchDeg) * alpha))
+                        if abs(rStickFollowPitchDeg - resolvedPitchDeg) < 0.25 {
+                            rStickFollowPitchActive = false
+                        }
+                    } else if resolvedPitchDeg < rStickFollowPitchDeg {
+                        let alpha = min(0.06, dt * 1.2)
+                        rStickFollowPitchDeg = max(-65.0, min(15.0, rStickFollowPitchDeg + (resolvedPitchDeg - rStickFollowPitchDeg) * alpha))
+                    }
+                } else {
+                    rStickFollowPitchDeg = max(-65.0, min(15.0, resolvedPitchDeg))
+                }
+                let exportedPitchDeg = rStickFollowPitchActive ? rStickFollowPitchDeg : resolvedPitchDeg
+                let topDownActiveNow = (exportedPitchDeg <= -25.0) || (cleanTopdownProb >= 0.55)
 
                 let cBase = cCompact.contents().assumingMemoryBound(to: UInt8.self)
                 var compactCopy = Array(UnsafeBufferPointer(start: cBase, count: Self.gridCells))
@@ -7937,8 +8116,9 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 let pBase = parallaxMaskBuf.contents().assumingMemoryBound(to: UInt8.self)
                 let parMaskCopy = Array(UnsafeBufferPointer(start: pBase, count: Self.gridCells))
 
-                // BEV V3.8a: Non-destructive pose-compensated Pure-ANE FlashOcc-M4 4.0m range-handoff overlay (<0.015ms CPU, 0% GPU!)
-                // Strictly writes ONLY onto `compactCopy < 48` (never touches walkedFlat=48, static>=50, dyn, or parallax!)
+                // BEV V3.8a + V3.8h (#2606/#2607): Non-destructive pose-compensated Pure-ANE FlashOcc-M4 4.0m range-handoff overlay (<0.015ms CPU, 0% GPU!)
+                // Strictly suppresses neural car/pole (`enc=76/88`) hallucinations over confirmed live `SEM_ROAD`, behind closer Metal pillars/walls,
+                // and at steep top-down pitch (`< -20°`), while preserving crisp flat painted road stripes (`enc=49`), walkedFlat=48, and L5>=248!
                 let foStats: FlashOccOverlayApplyStats = {
                     guard let overlay = flashOccOverlay else { return .inactive }
                     return FlashOccM4Sidecar.applyOverlay(
@@ -7949,7 +8129,10 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                         nowTs: nowTs,
                         egoWorldX: egoWorldX,
                         egoWorldY: egoWorldY,
-                        egoHeadingRad: egoHeadingRad
+                        egoHeadingRad: egoHeadingRad,
+                        suppressObstaclesOnConfirmedRoad: true,
+                        topDownOrSteepPitch: (exportedPitchDeg < -20.0),
+                        isOnFoot: effOnFoot
                     )
                 }()
                 let finalStaticCells = staticCells + foStats.carCells + foStats.poleCells
@@ -7990,7 +8173,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     bevVersion: 3,
                     minTtcSec: minTtcSec,
                     tracks: activeTracks,
-                    pitchDeg: resolvedPitchDeg,
+                    pitchDeg: exportedPitchDeg,
                     minimapPriorActive: (minimapEnabled != 0 && (mmRoadCells > 0 || mmBldgCells > 0)),
                     minimapRoadCells: mmRoadCells,
                     minimapBldgCells: mmBldgCells,

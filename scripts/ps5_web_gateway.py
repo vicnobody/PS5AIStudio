@@ -12516,18 +12516,53 @@ body.compact .lg-en{display:none;}
       pushLine(-0.52, fovOriginY + 7.15, 0.10, 0.0, fovOriginY + 7.75, 0.10, 0.30, 0.92, 1.0, 0.80);
       pushLine( 0.52, fovOriginY + 7.15, 0.10, 0.0, fovOriginY + 7.75, 0.10, 0.30, 0.92, 1.0, 0.80);
     } else {
-      // Ego Vehicle 3D Chassis (`2.0m x 4.5m x 1.45m` centered at `(0,0)`) + Forward Arrow
-      transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.133, 0.773, 0.369, 0.34, false);
-      transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.220, 0.920, 0.480, 0.30, false);
-      pushWireBox(-1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.28, 0.98, 0.52, 0.95);
-      pushWireBox(-0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.45, 1.0, 0.65, 0.85);
-      // Forward heading arrow on hood & ahead of nose (+Y)
-      pushLine(0.0, 1.0, 0.95, 0.0, 4.0, 0.24, 0.24, 0.98, 0.62, 1.0);
-      pushLine(0.0, 4.0, 0.24, -0.62, 3.15, 0.24, 0.24, 0.98, 0.62, 1.0);
-      pushLine(0.0, 4.0, 0.24,  0.62, 3.15, 0.24, 0.24, 0.98, 0.62, 1.0);
-      // Secondary glowing ground chevron ahead of hood
-      pushLine(-0.72, 4.35, 0.11, 0.0, 5.15, 0.11, 0.35, 0.94, 1.0, 0.88);
-      pushLine( 0.72, 4.35, 0.11, 0.0, 5.15, 0.11, 0.35, 0.94, 1.0, 0.88);
+      // BEV V3.8h Option A (#2608): Rotate Ego Vehicle 3D Chassis/Cabin/Windshield/Headlights by `latestBodyYawRad`
+      // while keeping the cyan Camera FOV Cone fixed UP (+Y) — matching PS5 screenshot 1:1 when orbiting!
+      const cYaw = Number.isFinite(latestBodyYawRad) ? latestBodyYawRad : 0.0;
+      const cCos = Math.cos(cYaw), cSin = Math.sin(cYaw);
+      const rotC = (lx, ly) => [lx * cCos + ly * cSin, -lx * cSin + ly * cCos];
+      function pushRotBox(buf, cnt, maxC, x0, y0, z0, x1, y1, z1, r, g, b, a) {
+        const [a0, b0] = rotC(x0, y0), [a1, b1] = rotC(x1, y0);
+        const [a2, b2] = rotC(x1, y1), [a3, b3] = rotC(x0, y1);
+        cnt = pushQuad(buf, cnt, maxC, a0,b0,z1, a1,b1,z1, a2,b2,z1, a3,b3,z1, r, g, b, a);
+        cnt = pushQuad(buf, cnt, maxC, a0,b0,z0, a1,b1,z0, a1,b1,z1, a0,b0,z1, r*0.64, g*0.64, b*0.64, a);
+        cnt = pushQuad(buf, cnt, maxC, a2,b2,z0, a3,b3,z0, a3,b3,z1, a2,b2,z1, r*0.80, g*0.80, b*0.80, a);
+        cnt = pushQuad(buf, cnt, maxC, a3,b3,z0, a0,b0,z0, a0,b0,z1, a3,b3,z1, r*0.58, g*0.58, b*0.58, a);
+        cnt = pushQuad(buf, cnt, maxC, a1,b1,z0, a2,b2,z0, a2,b2,z1, a1,b1,z1, r*0.76, g*0.76, b*0.76, a);
+        return cnt;
+      }
+      function pushRotWireBox(x0, y0, z0, x1, y1, z1, r, g, b, a) {
+        const [a0, b0] = rotC(x0, y0), [a1, b1] = rotC(x1, y0);
+        const [a2, b2] = rotC(x1, y1), [a3, b3] = rotC(x0, y1);
+        pushLine(a0,b0,z0, a1,b1,z0, r,g,b,a); pushLine(a1,b1,z0, a2,b2,z0, r,g,b,a);
+        pushLine(a2,b2,z0, a3,b3,z0, r,g,b,a); pushLine(a3,b3,z0, a0,b0,z0, r,g,b,a);
+        pushLine(a0,b0,z1, a1,b1,z1, r,g,b,a); pushLine(a1,b1,z1, a2,b2,z1, r,g,b,a);
+        pushLine(a2,b2,z1, a3,b3,z1, r,g,b,a); pushLine(a3,b3,z1, a0,b0,z1, r,g,b,a);
+        pushLine(a0,b0,z0, a0,b0,z1, r,g,b,a); pushLine(a1,b1,z0, a1,b1,z1, r,g,b,a);
+        pushLine(a2,b2,z0, a2,b2,z1, r,g,b,a); pushLine(a3,b3,z0, a3,b3,z1, r,g,b,a);
+      }
+      const rotLine = (lx0, ly0, z0, lx1, ly1, z1, r, g, b, a) => {
+        const [x0, y0] = rotC(lx0, ly0), [x1, y1] = rotC(lx1, ly1);
+        pushLine(x0, y0, z0, x1, y1, z1, r, g, b, a);
+      };
+      transCount = pushRotBox(transBuf, transCount, MAX_TRANS_VERTS, -1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.133, 0.773, 0.369, 0.34);
+      transCount = pushRotBox(transBuf, transCount, MAX_TRANS_VERTS, -0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.220, 0.920, 0.480, 0.30);
+      pushRotWireBox(-1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.28, 0.98, 0.52, 0.95);
+      pushRotWireBox(-0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.45, 1.0, 0.65, 0.85);
+      // Windshield, headlights, taillights & forward heading arrow (all rotated with car chassis!)
+      rotLine(-0.80, 1.05, 0.88,  0.80, 1.05, 0.88, 0.55, 0.92, 1.0, 0.92);
+      rotLine(-0.80, 1.05, 0.88, -0.76, 0.65, 1.42, 0.55, 0.92, 1.0, 0.92);
+      rotLine( 0.80, 1.05, 0.88,  0.76, 0.65, 1.42, 0.55, 0.92, 1.0, 0.92);
+      rotLine(-0.88, 2.26, 0.55,  0.88, 2.26, 0.55, 1.0, 1.0, 0.92, 1.0);
+      rotLine(-0.85,-2.26, 0.56,  0.85,-2.26, 0.56, 1.0, 0.24, 0.24, 0.95);
+      rotLine(0.0, 1.0, 0.95,  0.0, 4.0, 0.24, 0.24, 0.98, 0.62, 1.0);
+      rotLine(0.0, 4.0, 0.24, -0.62, 3.15, 0.24, 0.24, 0.98, 0.62, 1.0);
+      rotLine(0.0, 4.0, 0.24,  0.62, 3.15, 0.24, 0.24, 0.98, 0.62, 1.0);
+      rotLine(-0.72, 4.35, 0.11, 0.0, 5.15, 0.11, 0.35, 0.94, 1.0, 0.88);
+      rotLine( 0.72, 4.35, 0.11, 0.0, 5.15, 0.11, 0.35, 0.94, 1.0, 0.88);
+      // Fixed cyan camera-up rim tick (`▲ 鏡頭前方`)
+      pushLine(-0.56, fovOriginY + 7.15, 0.10, 0.0, fovOriginY + 7.80, 0.10, 0.30, 0.92, 1.0, 0.82);
+      pushLine( 0.56, fovOriginY + 7.15, 0.10, 0.0, fovOriginY + 7.80, 0.10, 0.30, 0.92, 1.0, 0.82);
     }
 
     // 5) Live 7 Forward + 3 Reverse DWA Clearance Arcs & Dynamic Tracks
@@ -12871,11 +12906,12 @@ body.compact .lg-en{display:none;}
   }
   function applyFollowPitchTarget() {
     if (!followMode || viewMode !== '3d') return;
-    const baseDeg = 34.0;
-    const effDeg = Math.max(14.0, Math.min(62.0, baseDeg - followPitchEmaDeg));
+    const baseDeg = 28.0;
+    const effDeg = Math.max(18.0, Math.min(86.0, baseDeg - followPitchEmaDeg));
+    const tTop = effDeg > 40.0 ? Math.min(1.0, (effDeg - 40.0) / 46.0) : 0.0;
     camTarget.yaw = DEF_3D.yaw;
     camTarget.pitch = effDeg * Math.PI / 180.0;
-    camTarget.dist = DEF_3D.dist;
+    camTarget.dist = DEF_3D.dist + tTop * 8.5;
     camTarget.tx = DEF_3D.tx;
     camTarget.ty = DEF_3D.ty;
     camTarget.tz = DEF_3D.tz;
@@ -13086,8 +13122,8 @@ body.compact .lg-en{display:none;}
 
       const s = latestSnap;
       const rawPitchDeg = Number.isFinite(Number(s && s.pitchDeg)) ? Number(s.pitchDeg) : 0.0;
-      const clampedPitchDeg = Math.max(-20.0, Math.min(20.0, rawPitchDeg));
-      followPitchEmaDeg += (clampedPitchDeg - followPitchEmaDeg) * 0.18;
+      const clampedPitchDeg = Math.max(-65.0, Math.min(15.0, rawPitchDeg));
+      followPitchEmaDeg += (clampedPitchDeg - followPitchEmaDeg) * 0.22;
       if (followMode && viewMode === '3d') {
         applyFollowPitchTarget();
       }
