@@ -607,6 +607,7 @@
       // True 2-phase Right-Hand Wall-Follower:
       // Phase 1 (!wallAcquired): walk straight toward the first wall or open exit (NEVER spin in circles in an open lot!)
       // Phase 2 (wallAcquired): maintain ~1.35m standoff along the wall, and hook sharply toward `hand` when an exit opens!
+      const oppClearM = hand === 1 ? leftM : rightM;
       if (!wallAcquired) {
         score -= 8.0 * Math.abs(steer);
       } else if (handClearM < 1.15) {
@@ -619,8 +620,13 @@
         score += 14.0 * wallErr * (hand * steer);
         score -= 4.0 * Math.abs(steer);
       } else {
-        // Hugged wall opened up (>2.40m, doorway/exit gate/alley mouth!) -> hook decisively toward `hand`!
-        if (clr >= 3.0) {
+        // Hugged wall opened up (>2.40m, doorway/exit gate/alley mouth!) -> hook decisively toward `hand`,
+        // EXCEPT when BOTH flanks + center are wide open AND the opposite flank is clearly wider (`>= +1.5m`,
+        // E300 c06 alcove exit mouth where `hand` is shorter alcove edge & opposite side is 6.75..7.0m open lot)!
+        const oppMuchWiderOpenExit = Boolean(Math.min(leftM, rightM) >= 3.2 && arcs[3] >= 4.5 && oppClearM >= (handClearM + 1.5));
+        if (oppMuchWiderOpenExit) {
+          // Neutral wall-hook: let clearance + roadAhead pick the wider open exit!
+        } else if (clr >= 3.0) {
           score += 30.0 * (hand * steer);
         } else {
           score += 8.0 * (hand * steer);
@@ -628,7 +634,6 @@
       }
 
       // Opposite-side wall standoff cushion so Jason never clips the far wall in a narrow alley
-      const oppClearM = hand === 1 ? leftM : rightM;
       if (oppClearM < 1.05) {
         const proxO = clamp((1.05 - oppClearM) / 1.05, 0.0, 1.0);
         score += 28.0 * proxO * (hand * steer);
@@ -1097,16 +1102,22 @@
       }
 
       if (alcoveTurnActive) {
-        // FSM v225l: If staring up at sky (`pitchDeg > 8°`) at breakout entry, force pitch-down to `0°` FIRST (<= 0.85s)
-        // via K6-clean `qte_lockpick` so BEV sees the true corridor before executing the committed 150°..180° yaw turn!
-        if (alcoveTurnElapsedSec <= 1e-6 && pitchDeg > 8.0 && alcovePitchLevelSec < 0.85) {
+        // FSM v225l + FSM v230d (#2426 Fix 2B — E300 c06/c07 `-45°..-59°` floor-nadir cinderblock alcove cure!):
+        // At breakout entry, level BOTH sky-stare (`pitchDeg > +8°`, `ry=+0.42`) AND floor-nadir (`pitchDeg < -24°`,
+        // `ry=-0.55`) up to `1.10s` via K6-clean `qte_lockpick` BEFORE executing the committed 150°..180° yaw turn
+        // so BEV sees the true exit corridor instead of spinning blind into the floor!
+        const needAlcovePitchLevel = Boolean(
+          alcoveTurnElapsedSec <= 1e-6 &&
+          ((pitchDeg > 8.0 && alcovePitchLevelSec < 0.85) || (pitchDeg < -24.0 && alcovePitchLevelSec < 1.10))
+        );
+        if (needAlcovePitchLevel) {
           if (alcovePitchLevelSec <= 1e-6) pitchCures++;
           alcovePitchLevelSec += dt;
           yield {
             lx: 0,
             ly: 0,
             rx: 0,
-            ry: 0.42,
+            ry: pitchDeg < -24.0 ? -0.55 : 0.42,
             r2: 0,
             l2: 0,
             buttons: [],
@@ -1124,14 +1135,20 @@
           pitchDeg >= -20.0 &&
           pitchDeg <= 5.0
         );
-        if (deepExitAhead && alcoveTurnElapsedSec >= 1.50) {
+        const wideOpenExitAhead = Boolean(
+          deepExitAhead &&
+          centerAlcoveM >= 4.5 &&
+          bfc >= 5.75 &&
+          Math.min(leftM, rightM) >= 3.0
+        );
+        if ((deepExitAhead && alcoveTurnElapsedSec >= 1.25) || (wideOpenExitAhead && alcoveTurnElapsedSec >= 0.70)) {
           alcoveOpenConfirmSec += dt;
         } else {
           alcoveOpenConfirmSec = Math.max(0.0, alcoveOpenConfirmSec - dt * 2.0);
         }
-        if ((alcoveOpenConfirmSec + 1e-6) >= 0.18 || alcoveTurnElapsedSec >= 3.20) {
+        if ((alcoveOpenConfirmSec + 1e-6) >= 0.16 || alcoveTurnElapsedSec >= 3.00) {
           alcoveTurnActive = false;
-          alcoveWalkoutSec = 2.20;
+          alcoveWalkoutSec = 3.50;
           alcoveCooldownSec = 2.50;
           alcoveRefX = Number(grid.x) || 0;
           alcoveRefY = Number(grid.y) || 0;
@@ -1170,9 +1187,15 @@
         if (bfc < 1.5 && centerAlcoveM < 1.5) {
           alcoveWalkoutSec = 0.0;
         } else {
-          const bestSteerAlc = (bev && Number.isFinite(Number(bev.bestArcSteer))) ? clamp(Number(bev.bestArcSteer), -0.65, 0.65) : 0.0;
-          const walkRxA = round4(clamp(bestSteerAlc * 0.30, -0.35, 0.35));
-          const walkLxA = round4(clamp(bestSteerAlc * 0.55, -0.65, 0.65));
+          let walkSteerAlc = (bev && Number.isFinite(Number(bev.bestArcSteer))) ? clamp(Number(bev.bestArcSteer), -0.65, 0.65) : 0.0;
+          // FSM v230d (#2426 Fix 2B): When facing an open exit (`center >= 4.0m && max(l,r) >= 4.0m`), bias gently
+          // toward the wider open flank instead of hugging back into the close alcove wall!
+          if (centerAlcoveM >= 4.0 && Math.max(leftM, rightM) >= 4.0 && Math.abs(rightM - leftM) >= 0.75) {
+            const wideSign = rightM > leftM ? 1 : -1;
+            if (walkSteerAlc * wideSign < 0) walkSteerAlc = wideSign * 0.22;
+          }
+          const walkRxA = round4(clamp(walkSteerAlc * 0.30, -0.35, 0.35));
+          const walkLxA = round4(clamp(walkSteerAlc * 0.55, -0.65, 0.65));
           sprintClock += dt;
           const walkBtnsA = (centerAlcoveM >= 2.5 && ((sprintClock % 0.40) < 0.16)) ? ["cross"] : [];
           grid.integrateStep({
@@ -1410,8 +1433,15 @@
             pivotLockSec = 0.75;
           }
         }
-        // Release pivot early once wall is acquired on hand side AND a wide open unvisited exit gap (>= 3.5m) appears!
-        if (decision.mode === "follow" && decision.clearM >= 3.5 && decision.cellState !== CELL_DEADEND && pivotLockSec <= 0.45) {
+        // Release pivot early once wall is acquired on hand side AND a wide open unvisited exit gap (>= 3.5m) appears,
+        // OR IMMEDIATELY when a wide-open `>= 5.5m` exit corridor opens directly ahead (`E300 c06 t=80.09` cure!)!
+        if (
+          decision.mode === "follow" &&
+          decision.cellState !== CELL_DEADEND && (
+            (decision.clearM >= 3.5 && pivotLockSec <= 0.45) ||
+            (bfc >= 5.5 && Math.min(leftM, rightM) >= 3.0 && decision.clearM >= 5.0 && pitchDeg >= -18.0 && pitchDeg <= 5.0)
+          )
+        ) {
           pivotLockSec = 0.0;
         }
       }

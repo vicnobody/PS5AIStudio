@@ -332,6 +332,7 @@
     globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
     globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+    globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
     globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
     // Pit Stop 120 (#978 v113-pit120) + v151-pit178 (#1216 E178 c06):

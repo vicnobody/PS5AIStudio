@@ -1123,9 +1123,17 @@
           isTransitioned: function () {
             const s1Fade = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
             if (s1Fade === "loading" || s1Fade === "menu") return false;
+            // FSM v230d (#2426 Fix 1 — E300 c01/c02): Never exit `map_fade_settle` early while Pause Menu OCR
+            // (`地圖`/`遊戲`/`商店`/`攝影工坊`) is still on screen without Map HUD tokens (`重新置`/`傑森與露`/`離開`)!
+            const cmpFade = getCompactOcrNow(ctx.obs);
+            if (cmpFade) {
+              const hasPauseFade = (cmpFade.indexOf("遊戲") >= 0 && (cmpFade.indexOf("商店") >= 0 || cmpFade.indexOf("攝影工坊") >= 0 || cmpFade.indexOf("設定") >= 0));
+              const hasMapFade = (cmpFade.indexOf("重新置") >= 0 || cmpFade.indexOf("傑森與露") >= 0 || cmpFade.indexOf("離開") >= 0 || cmpFade.indexOf("設定目的地") >= 0 || cmpFade.indexOf("關閉選單") >= 0);
+              if (hasPauseFade && !hasMapFade) return false;
+            }
             const vf = identifyScreenFast();
             if (vf.screen !== "map_collapsed_rail" && vf.screen !== "map_expanded_list") return false;
-            return s1Fade === "map" || getCompactOcrNow(ctx.obs).indexOf("重新置") >= 0;
+            return s1Fade === "map" || cmpFade.indexOf("重新置") >= 0;
           },
         });
         let mfl = 0;
@@ -1235,6 +1243,12 @@
       }
 
       // Multi-slot closed-loop seek along the Category Rail (`rail_slot_0 .. rail_slot_8`)
+      // FSM v230d (#2426 Fix 1 — E300 c02 sellable `貝飛特 莎夫特 V12` rail ping-pong cure!):
+      // (1) Eliminates 1-step `dpad_up/dpad_down/dpad_up/dpad_down` ping-pong on mid-rail static/slow `railHi`
+      //     (requires `stepsSinceSweepFlip >= 2` AND true rail end-stop `slot >= 5` or `slot <= 2` before reversing!).
+      // (2) Tracks per-slot best observed `activeScore` across the rail sweep; if rain/dusk/sunset map renders
+      //     the highlighted `載具` icon at `0.56..0.79` (< `0.80` strict lock) with a clear `>= +0.12` margin over
+      //     all other visited rail slots, locks & expands `載具` cleanly instead of timing out `GPS = 0`!
       let lockedRailY = -1;
       let lockedRailSlot = -1;
       let lockedPeakUns = 0;
@@ -1243,8 +1257,13 @@
       let sawAnyRailHi = false;
       let prevHiY = -1;
       let sweepDir = "dpad_down";
+      let stepsSinceSweepFlip = 2;
+      let prevRailDir = "";
+      let railOscCount = 0;
+      const seenSlotActives = {};
+      const seenSlotYs = {};
 
-      for (let rStep = 0; rStep < 10 && elapsed < maxTotalSec - 2.0; rStep++) {
+      for (let rStep = 0; rStep < 14 && elapsed < maxTotalSec - 2.0; rStep++) {
         if (isSmartphoneOpenAtlas()) {
           yield* dismissSmartphoneAtlas();
           return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, targetId: targetEntry.id, titleZh: targetEntry.titleZh, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
@@ -1265,6 +1284,13 @@
         const railHi = detectCursorHighlight(ctx, "map_category");
         if (railHi.valid) sawAnyRailHi = true;
         const cScan = scanMenuAtlasSlots(ctx, catEntry, { cursorHighlight: railHi });
+        if (railHi.valid && railHi.slot >= 0 && Array.isArray(cScan.slotScores) && cScan.slotScores[railHi.slot]) {
+          const curActSc = Number(cScan.slotScores[railHi.slot].activeScore) || 0;
+          if (!Number.isFinite(seenSlotActives[railHi.slot]) || curActSc > seenSlotActives[railHi.slot]) {
+            seenSlotActives[railHi.slot] = curActSc;
+          }
+          seenSlotYs[railHi.slot] = railHi.y;
+        }
 
         // Arrival check 1: active dark-on-white rail icon signature locked at cursor!
         // Arrival check 2: cursor stepped onto the exact Y coordinate where unselected white-on-dark icon was spotted (>=0.65)!
@@ -1272,7 +1298,7 @@
         // On muted dark-gray rail highlights where RAIL_CURSOR_HI_SIG misses (`railHi.valid=false`) AND activeScore
         // lands ~0.585 (< 0.80 threshold), the previously spotted unselected icon at `lockedRailSlot` (`UNS >= 0.65`)
         // undergoes a sharp polarity flip (`UNS <= lockedPeakUns - 0.16 && ACT >= 0.48 && (ACT >= lockedBaseAct + 0.10 || ACT >= 0.55)`)!
-        const convergedOnLockedY = lockedRailY > 0 && railHi.valid && Math.abs(railHi.y - lockedRailY) <= 0.028;
+        const convergedOnLockedY = lockedRailY > 0 && railHi.valid && Math.abs(railHi.y - lockedRailY) <= 0.032;
         const lockedSlotData = (lockedRailSlot >= 0 && Array.isArray(cScan.slotScores) && cScan.slotScores[lockedRailSlot])
           ? cScan.slotScores[lockedRailSlot]
           : null;
@@ -1284,11 +1310,44 @@
           lockedSlotData.activeScore >= 0.48 &&
           (lockedSlotData.activeScore >= lockedBaseAct + 0.10 || lockedSlotData.activeScore >= 0.55)
         );
-        if (cScan.isHighlighted || convergedOnLockedY || polarityFlippedOnLockedSlot) {
+        // Arrival check 4 (FSM v230d #2426 Fix 1 — E300 c02 rain/dusk best-slot active-margin lock):
+        // After visiting >= 5 distinct rail slots (or >= 6 steps with a reversal), if one slot clearly dominates
+        // (`activeScore >= 0.56` with `>= +0.12` margin over the 2nd-best slot), steer to & lock that slot!
+        let bestActSlot = -1, bestActSc = 0, secondActSc = 0;
+        const visitedSlots = Object.keys(seenSlotActives);
+        for (let vsi = 0; vsi < visitedSlots.length; vsi++) {
+          const sk = Number(visitedSlots[vsi]);
+          const sv = Number(seenSlotActives[sk]) || 0;
+          if (sv > bestActSc) {
+            secondActSc = bestActSc;
+            bestActSc = sv;
+            bestActSlot = sk;
+          } else if (sv > secondActSc) {
+            secondActSc = sv;
+          }
+        }
+        const strongBestActiveMargin = Boolean(
+          (visitedSlots.length >= 5 || (rStep >= 6 && visitedSlots.length >= 3)) &&
+          bestActSlot >= 0 &&
+          bestActSc >= 0.56 &&
+          (bestActSc - secondActSc) >= 0.12
+        );
+        const lockedByBestActiveMargin = Boolean(
+          strongBestActiveMargin &&
+          railHi.valid &&
+          railHi.slot === bestActSlot
+        );
+        if (strongBestActiveMargin && lockedRailY < 0 && Number.isFinite(seenSlotYs[bestActSlot])) {
+          lockedRailY = seenSlotYs[bestActSlot];
+          lockedRailSlot = bestActSlot;
+        }
+        if (cScan.isHighlighted || convergedOnLockedY || polarityFlippedOnLockedSlot || lockedByBestActiveMargin) {
           railLocked = true;
-          const lockedTag = polarityFlippedOnLockedSlot && !cScan.isHighlighted && !convergedOnLockedY
-            ? ("rail_locked_polarity_flip:" + catEntry.id + "@slot" + lockedRailSlot + "(uns=" + lockedSlotData.unselectedScore.toFixed(2) + ",act=" + lockedSlotData.activeScore.toFixed(2) + ")")
-            : ("rail_locked:" + catEntry.id + "@slot" + (railHi.slot >= 0 ? railHi.slot : cScan.targetSlot));
+          const lockedTag = lockedByBestActiveMargin && !cScan.isHighlighted && !convergedOnLockedY && !polarityFlippedOnLockedSlot
+            ? ("rail_locked_best_active_margin:" + catEntry.id + "@slot" + bestActSlot + "(act=" + bestActSc.toFixed(2) + ",mrg=" + (bestActSc - secondActSc).toFixed(2) + ")")
+            : (polarityFlippedOnLockedSlot && !cScan.isHighlighted && !convergedOnLockedY
+              ? ("rail_locked_polarity_flip:" + catEntry.id + "@slot" + lockedRailSlot + "(uns=" + lockedSlotData.unselectedScore.toFixed(2) + ",act=" + lockedSlotData.activeScore.toFixed(2) + ")")
+              : ("rail_locked:" + catEntry.id + "@slot" + (railHi.slot >= 0 ? railHi.slot : cScan.targetSlot)));
           trace.push(lockedTag);
           break;
         }
@@ -1318,11 +1377,30 @@
         let dir = sweepDir;
         if (lockedRailY > 0 && railHi.valid) {
           dir = (lockedRailY > railHi.y + 0.015) ? "dpad_down" : "dpad_up";
-        } else if (railHi.valid && prevHiY > 0 && Math.abs(railHi.y - prevHiY) < 0.010) {
-          // Clamped at top or bottom of rail -> reverse sweep direction!
+        } else if (
+          railHi.valid &&
+          prevHiY > 0 &&
+          Math.abs(railHi.y - prevHiY) < 0.010 &&
+          stepsSinceSweepFlip >= 2 &&
+          (sweepDir === "dpad_down" ? railHi.slot >= 5 : railHi.slot <= 2)
+        ) {
+          // Clamped at genuine top or bottom end-stop of rail -> reverse sweep direction (NEVER 1-step ping-pong!)
           sweepDir = (sweepDir === "dpad_down") ? "dpad_up" : "dpad_down";
+          stepsSinceSweepFlip = 0;
           dir = sweepDir;
         }
+        if (prevRailDir && dir !== prevRailDir) {
+          railOscCount++;
+          if (railOscCount >= 2 && lockedRailY > 0 && railHi.valid && Math.abs(railHi.y - lockedRailY) <= 0.042) {
+            railLocked = true;
+            trace.push("rail_locked_osc_break:" + catEntry.id + "@slot" + railHi.slot);
+            break;
+          }
+        } else {
+          railOscCount = 0;
+        }
+        prevRailDir = dir;
+        stepsSinceSweepFlip++;
         prevHiY = railHi.y;
         const prevRailSlotStep = railHi.valid ? railHi.slot : -1;
         if (dir === "dpad_up" && !canSendDpadUpAtlas(identifyScreenFast())) {

@@ -2928,6 +2928,7 @@
     globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
     globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+    globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
     globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
     globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
@@ -2935,6 +2936,7 @@
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
       globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
       globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+      globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
       globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     }
     function clearStolenSedanConfirmation() {
@@ -7113,6 +7115,7 @@
             globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
             globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
             globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+            globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
             break;
           }
 
@@ -7156,6 +7159,7 @@
             globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
             globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
             globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+            globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
             break;
           }
 

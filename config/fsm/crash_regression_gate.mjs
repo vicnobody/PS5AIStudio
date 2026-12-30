@@ -5331,6 +5331,364 @@ function runFixture40E299ConvertibleAndMenuAtlas() {
   ]);
 }
 
+// ============================================================================
+// Fixture 41 (FSM v230d #2426 Fix 1 — Real E300 c02 sellable `貝飛特 莎夫特 V12`
+// `menu_atlas_rail_nav` 10x ping-pong + premature pause fade + dusk/rain active-margin lock)
+// ============================================================================
+function runFixture41E300RailNavPingPongCure() {
+  const rows = loadFixtureRows("41_e300_c02_rail_nav_pingpong_gps_miss.jsonl.gz");
+  const stats = {
+    pausePrematureRailNav: 0,
+    railPingPongFlips: 0,
+    expandCatCount: 0,
+    expandAtSlot4: false,
+    menuOk: false,
+    negReason: "",
+    negExpandCatCount: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  const RAIL_CY = [0.1292, 0.1812, 0.2333, 0.2854, 0.3375, 0.3896, 0.4417, 0.4938];
+  const pauseRows = rows.filter((r) => Array.isArray(r.v3LiveOCRSample) && r.v3LiveOCRSample.join("").indexOf("攝影工坊") >= 0);
+  const mapRows = rows.filter((r) => Array.isArray(r.v3LiveOCRSample) && r.v3LiveOCRSample.join("").indexOf("5:18") >= 0);
+  const pauseOcr = (pauseRows[0] && pauseRows[0].v3LiveOCRSample) || ["地圖", "遊戲", "商店", "攝影工坊", "設定"];
+  const mapOcr = (mapRows[0] && mapRows[0].v3LiveOCRSample) || ["重新置", "5:18 下午", "傑森與露", "設定目的地", "離開"];
+
+  // Part 41A: Replay real Pause->Map transition + dusk/rain 8-icon rail (Slot 4 `載具` activeScore=0.64 vs 0.24,
+  // with deliberate 1-step mid-rail `railHi` lag at Slot 3 to stress ping-pong immunity!)
+  {
+    let inMapScreen = false;
+    let mapCrossTicks = 0;
+    let railSlot = 0;
+    let slot3LagUsed = false;
+    let expandedDrawer = false;
+    let subRow = 0;
+    const railDirs = [];
+    const { sandbox, skills, ctx } = createSandbox();
+    ctx.cv = {
+      match(roi, sig) {
+        if (!sig || !roi) return 0.0;
+        const id = String(sig.id || "");
+        const cy = Array.isArray(roi) ? 0.5 * (Number(roi[1]) + Number(roi[3])) : 0;
+        if (!inMapScreen) {
+          if (id === "pause_map" || id.indexOf("pause_map") >= 0) return sig.polarity === "active" ? 0.92 : 0.05;
+          if (id === "atlas_pause_cursor_hi_v1") return Math.abs(cy - 0.24) <= 0.05 ? 0.90 : 0.05;
+          return 0.05;
+        }
+        if (id === "atlas_rail_cursor_hi_v2") {
+          return Math.abs(cy - RAIL_CY[railSlot]) <= 0.022 ? 0.88 : 0.05;
+        }
+        if (id.indexOf("map_cat_vehicles") >= 0) {
+          if (sig.polarity === "active") {
+            // Dusk/rain muted active score: Slot 4 = 0.64 (< 0.80 strict lock!), all others = 0.24
+            if (Math.abs(cy - RAIL_CY[4]) <= 0.022 && railSlot === 4) return 0.64;
+            return Math.abs(cy - RAIL_CY[railSlot]) <= 0.022 ? 0.24 : 0.05;
+          }
+          // Unselected dusk/rain below 0.65 lookahead
+          return Math.abs(cy - RAIL_CY[4]) <= 0.022 ? 0.50 : 0.18;
+        }
+        if (expandedDrawer && id === "atlas_sub_cursor_hi_v1") {
+          const targetSubCy = subRow === 0 ? 0.145 : 0.192;
+          return Math.abs(cy - targetSubCy) <= 0.025 ? 0.90 : 0.05;
+        }
+        if (expandedDrawer && id.indexOf("map_sub_paynspray") >= 0 && sig.polarity === "active") {
+          return (subRow >= 1 && Math.abs(cy - 0.192) <= 0.025) ? 0.92 : 0.05;
+        }
+        return 0.05;
+      },
+    };
+    const gen = skills.get("navigate_menu_atlas")(ctx, {
+      target: "map_sub_paynspray",
+      action: "focus_only",
+      openIfNeeded: false,
+      exitAfter: false,
+      useWallClock: false,
+      stepGapSec: 0.22,
+      mapOpenSettleSec: 2.2,
+      maxTotalSec: 18.0,
+    });
+    let fadePauseFramesLeft = 0;
+    let mapRowIdx = 0;
+    let lastDirTapTick = -99;
+    let lastExpandTapTick = -99;
+    let lastSubTapTick = -99;
+    for (let i = 0; i < 360; i++) {
+      // Simulate real E300 c02 fade: for 14 ticks (0.70s) after cross, s1 flips to "map" while Pause OCR is STILL visible!
+      let obsS1 = "menu";
+      let obsOcr = pauseOcr;
+      if (mapCrossTicks > 0) {
+        if (fadePauseFramesLeft > 0) {
+          fadePauseFramesLeft--;
+          obsS1 = fadePauseFramesLeft <= 8 ? "map" : "loading";
+          obsOcr = pauseOcr;
+        } else {
+          inMapScreen = true;
+          obsS1 = "map";
+          obsOcr = (expandedDrawer)
+            ? ["載具", "改裝商店", "給點顏色噴漆店", "加油站", "1/12", "關閉選單"]
+            : ((mapRows[mapRowIdx % mapRows.length] && mapRows[mapRowIdx % mapRows.length].v3LiveOCRSample) || mapOcr);
+          mapRowIdx++;
+        }
+      }
+      ctx.obs = { dt: 0.05, s1: obsS1, s1State: obsS1, v3LiveOCRSample: obsOcr };
+      const st = gen.next();
+      if (st.done) {
+        stats.menuOk = Boolean(st.value && st.value.ok === true);
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, ctx.obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const btns = Array.isArray(act.buttons) ? act.buttons : [];
+      if (tg === "pos:menu_atlas_enter_map" && btns.indexOf("cross") >= 0 && mapCrossTicks === 0) {
+        mapCrossTicks = 1;
+        fadePauseFramesLeft = 14;
+      }
+      if (tg === "pos:menu_atlas_rail_nav" && !inMapScreen) {
+        stats.pausePrematureRailNav++;
+      }
+      if (tg === "pos:menu_atlas_rail_nav" && (i - lastDirTapTick) >= 3) {
+        const d = btns.indexOf("dpad_down") >= 0 ? "dpad_down" : (btns.indexOf("dpad_up") >= 0 ? "dpad_up" : "");
+        if (d) {
+          lastDirTapTick = i;
+          railDirs.push(d);
+          if (d === "dpad_down") {
+            if (railSlot === 3 && !slot3LagUsed) {
+              slot3LagUsed = true; // 1-step mid-rail lag!
+            } else {
+              railSlot = Math.min(7, railSlot + 1);
+            }
+          } else if (d === "dpad_up") {
+            railSlot = Math.max(0, railSlot - 1);
+          }
+        }
+      }
+      if (tg === "pos:menu_atlas_expand_cat" && btns.indexOf("dpad_right") >= 0 && (i - lastExpandTapTick) >= 3) {
+        lastExpandTapTick = i;
+        stats.expandCatCount++;
+        if (railSlot === 4) stats.expandAtSlot4 = true;
+        expandedDrawer = true;
+      }
+      if (tg === "pos:menu_atlas_sub_nav" && btns.indexOf("dpad_down") >= 0 && (i - lastSubTapTick) >= 3) {
+        lastSubTapTick = i;
+        subRow++;
+      }
+    }
+    for (let k = 2; k < railDirs.length; k++) {
+      if (railDirs[k] !== railDirs[k - 1] && railDirs[k] === railDirs[k - 2]) {
+        stats.railPingPongFlips++;
+      }
+    }
+  }
+
+  // Part 41B: Negative safety test — degraded/wrong-category rail (all activeScore <= 0.32) MUST abort with 0 expands!
+  {
+    let railSlot = 0;
+    let lastDirTapTick = -99;
+    const { sandbox, skills, ctx } = createSandbox();
+    ctx.cv = {
+      match(roi, sig) {
+        if (!sig || !roi) return 0.0;
+        const id = String(sig.id || "");
+        const cy = Array.isArray(roi) ? 0.5 * (Number(roi[1]) + Number(roi[3])) : 0;
+        if (id === "atlas_rail_cursor_hi_v2") return Math.abs(cy - RAIL_CY[railSlot]) <= 0.022 ? 0.88 : 0.05;
+        if (id.indexOf("map_cat_vehicles") >= 0) return sig.polarity === "active" ? 0.32 : 0.25;
+        return 0.05;
+      },
+    };
+    const genN = skills.get("navigate_menu_atlas")(ctx, {
+      target: "map_sub_paynspray",
+      action: "focus_only",
+      openIfNeeded: false,
+      exitAfter: false,
+      useWallClock: false,
+      stepGapSec: 0.20,
+      maxTotalSec: 12.0,
+    });
+    for (let i = 0; i < 240; i++) {
+      ctx.obs = { dt: 0.05, s1: "map", s1State: "map", v3LiveOCRSample: mapOcr };
+      const stN = genN.next();
+      if (stN.done) {
+        stats.negReason = String((stN.value && stN.value.reason) || "");
+        break;
+      }
+      const actN = checkActionInvariants(sandbox, ctx, ctx.obs, stN.value, stats);
+      const tgN = String(actN.tag || "");
+      const btnsN = Array.isArray(actN.buttons) ? actN.buttons : [];
+      if (tgN === "pos:menu_atlas_rail_nav" && (i - lastDirTapTick) >= 3) {
+        lastDirTapTick = i;
+        if (btnsN.indexOf("dpad_down") >= 0) railSlot = Math.min(7, railSlot + 1);
+        else if (btnsN.indexOf("dpad_up") >= 0) railSlot = Math.max(0, railSlot - 1);
+      }
+      if (tgN === "pos:menu_atlas_expand_cat") stats.negExpandCatCount++;
+    }
+  }
+  return stats;
+}
+
+// Gate 41: FSM v230d Real E300 c02 Rail Nav Ping-Pong + Pause Fade + Dusk/Rain Margin Lock Cure
+{
+  const m = runFixture41E300RailNavPingPongCure();
+  evaluateGate("41", "E300 c02 rail ping-pong + dusk lock cure", m, [
+    ["pausePrematureRailNav == 0", m.pausePrematureRailNav === 0, `got ${m.pausePrematureRailNav}`],
+    ["railPingPongFlips == 0", m.railPingPongFlips === 0, `got ${m.railPingPongFlips}`],
+    ["expandCatCount >= 1", m.expandCatCount >= 1, `got ${m.expandCatCount}`],
+    ["expandAtSlot4 == true", m.expandAtSlot4 === true, `got ${m.expandAtSlot4}`],
+    ["menuOk == true", m.menuOk === true, `got ${m.menuOk}`],
+    ["negReason == aborted_rail_not_locked_wrong_category", m.negReason === "aborted_rail_not_locked_wrong_category", `got ${m.negReason}`],
+    ["negExpandCatCount == 0", m.negExpandCatCount === 0, `got ${m.negExpandCatCount}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// ============================================================================
+// Fixture 42 (FSM v230d #2426 Fix 2 — Real E300 c04 35s Picket-Fence/Berm 360°-Boxed Wedge
+// Fast 6.5s Bailout + E300 c06/c07 147s `ryde me` 3-Wall Cinderblock Alcove Nadir & Wide-Exit Cure)
+// ============================================================================
+function runFixture42E300FenceWedgeAndAlcoveCure() {
+  const rows = loadFixtureRows("42_e300_c04_fence_wedge_c06_c07_alcove_pin.jsonl.gz");
+  const c04Rows = rows.filter((r) => r.src === "e300_c04_fence_wedge");
+  const c06Rows = rows.filter((r) => r.src === "e300_c06_alcove");
+  const c07Rows = rows.filter((r) => r.src === "e300_c07_alcove");
+  const stats = {
+    c04Frames: 0,
+    c04BailoutReason: "",
+    c04AbandonedWedgedCar: false,
+    c04BailoutSec: 999.0,
+    c04BailoutTriTicks: 0,
+    c04Blk225: 0,
+    c04Blk55: 0,
+    alcoveFrames: 0,
+    alcoveBreakouts: 0,
+    nadirPitchLevelTicks: 0,
+    c06WideExitSteerOk: false,
+    c06WideExitMode: "",
+    c06WideExitSteer: -99,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 42A: Real E300 c04 fence/berm 360°-boxed wedge (`bfc=0, bestRevClearM=0.5, flow=0.0009, mm=0.28`)
+  // MUST bail cleanly via K6 `triangle` (`vehicle_wedged_abandoned`) in `<= 8.5s` (down from 35s!)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 18.0,
+      causalVehicleLatch: true,
+      vehicleConfirmedDriven: true,
+      exitOnStateChange: true,
+    });
+    let lastT = null;
+    for (let i = 0; i < c04Rows.length; i++) {
+      const r = c04Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.065;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: r.s1State || "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) {
+        stats.c04BailoutReason = String((st.value && st.value.reason) || "");
+        stats.c04AbandonedWedgedCar = Boolean(st.value && st.value.abandonedWedgedCar === true);
+        stats.c04BailoutSec = Number((st.value && st.value.elapsed) || 999.0);
+        break;
+      }
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      stats.c04Frames++;
+      if (act.tag === "pos:wedged_car_bailout_tri" && Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0) {
+        stats.c04BailoutTriTicks++;
+      }
+      if (bev && bev.cmdArcBlocked === true && !isTrueEmptyZeroGrid(bev)) {
+        const cC = Number.isFinite(Number(bev.cmdArcClearM)) ? Number(bev.cmdArcClearM) : 99.0;
+        if (cC <= 2.25 && Number(act.r2 || 0) > 0.01) stats.c04Blk225++;
+        if (cC < 5.5 && Number(act.r2 || 0) > 0.355) stats.c04Blk55++;
+      }
+    }
+  }
+
+  // Part 42B: Real E300 c06 & c07 `ryde me` cinderblock alcove replay through `mouse_maze_escape`
+  // + exact real `c06 t=80.26..80.52` wide-exit-mouth anti-reentry assertion!
+  for (const [segRows, segMaxSec] of [[c06Rows, 12.0], [c07Rows, 18.0]]) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const genM = skills.get("mouse_maze_escape")(ctx, {
+      maxDurationSec: segMaxSec,
+      exitDispM: 14.0,
+    });
+    let lastT = null;
+    for (let i = 0; i < segRows.length; i++) {
+      const r = segRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.07;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: "on_foot",
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0),
+        bev,
+      });
+      ctx.obs = obs;
+      const stM = genM.next();
+      if (stM.done) {
+        stats.alcoveBreakouts += Number((stM.value && stM.value.alcoveBreakouts) || 0);
+        break;
+      }
+      const actM = checkActionInvariants(sandbox, ctx, obs, stM.value, stats);
+      stats.alcoveFrames++;
+      if (actM.tag === "pos:mouse_maze_pitch_level" && Number(actM.ry || 0) <= -0.50) {
+        stats.nadirPitchLevelTicks++;
+      }
+    }
+  }
+
+  // Exact real E300 c06 t=80.52 frame (`arcs=[3.75, 4, 4.75, 5, 7, 4.25, 4], lC=4.75, rC=7.0`) with Left-Hand (`handedness=-1`)
+  // and `wallAcquired=true`: MUST steer straight/right (`>= 0.0`) out the 7m exit, NEVER `-1.0` hard-left back into the alcove wall!
+  {
+    const { sandbox } = createSandbox();
+    const M = sandbox.__FSM_MOUSE_MAZE__;
+    const grid = M.createBreadcrumbGrid();
+    grid.handedness = -1;
+    grid.wallAcquired = true;
+    const openRow = c06Rows.find((r) => r.bev25cm && Number(r.bev25cm.bestFwdClearM) >= 6.5) || c06Rows[114];
+    const dec = M.chooseMazeArc(openRow.bev25cm, grid, openRow.minimapGeo || null, {});
+    stats.c06WideExitMode = String(dec.mode || "");
+    stats.c06WideExitSteer = Number(dec.steer || 0);
+    stats.c06WideExitSteerOk = Boolean(dec.mode === "follow" && dec.steer >= 0.0);
+  }
+  return stats;
+}
+
+// Gate 42: FSM v230d Real E300 c04 Fence Wedge 6.5s Bailout + c06/c07 Cinderblock Alcove Cure
+{
+  const m = runFixture42E300FenceWedgeAndAlcoveCure();
+  evaluateGate("42", "E300 c04 fence wedge + c06/c07 alcove cure", m, [
+    ["c04Frames >= 80", m.c04Frames >= 80, `got ${m.c04Frames}`],
+    ["c04BailoutReason == vehicle_wedged_abandoned", m.c04BailoutReason === "vehicle_wedged_abandoned", `got ${m.c04BailoutReason}`],
+    ["c04AbandonedWedgedCar == true", m.c04AbandonedWedgedCar === true, `got ${m.c04AbandonedWedgedCar}`],
+    ["c04BailoutSec in [6.0, 9.5]", m.c04BailoutSec >= 6.0 && m.c04BailoutSec <= 9.5, `got ${m.c04BailoutSec.toFixed(2)}s`],
+    ["c04BailoutTriTicks >= 4", m.c04BailoutTriTicks >= 4, `got ${m.c04BailoutTriTicks}`],
+    ["c04Blk225 == 0", m.c04Blk225 === 0, `got ${m.c04Blk225}`],
+    ["c04Blk55 == 0", m.c04Blk55 === 0, `got ${m.c04Blk55}`],
+    ["alcoveFrames >= 380", m.alcoveFrames >= 380, `got ${m.alcoveFrames}`],
+    ["alcoveBreakouts >= 4", m.alcoveBreakouts >= 4, `got ${m.alcoveBreakouts}`],
+    ["nadirPitchLevelTicks >= 15", m.nadirPitchLevelTicks >= 15, `got ${m.nadirPitchLevelTicks}`],
+    ["c06WideExitSteerOk == true", m.c06WideExitSteerOk === true, `got mode=${m.c06WideExitMode} steer=${m.c06WideExitSteer}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -5416,6 +5774,10 @@ for (const r of results) {
     detail = `c02[lp=${m.c02LockpickCalled}@${m.c02TriggerSec}s(${m.c02ReturnReason}),sup=${m.c02Supervisor}] c03[bail=${m.c03BailoutTriggered}(${m.c03BailoutReason}),tri=${m.c03BailoutTriTicks},walk=${m.c03WalkawayTicks}] c07[f=${m.c07Frames},15s=${m.c07Rev15sMaxSec}s,fp=${m.c07FalseDeadEngineExit},blk=${m.c07Blk225}/${m.c07Blk55}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "40") {
     detail = `c05[f=${m.c05Frames},veto=${m.c05BrakeVetoTicks},wait=${m.c05SettleWaitTicks},fpExit=${m.c05FalseOnFootExit},ghostFrz=${m.c05OpenGhostFreezeTicks},drv=${m.c05OpenDriveTicks},blk=${m.c05Blk225}/${m.c05Blk55}] c06[subBk=${m.c06SubfolderBackTicks},ok=${m.c06MenuLockedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "41") {
+    detail = `fadePremature=${m.pausePrematureRailNav} pingPong=${m.railPingPongFlips} exp=${m.expandCatCount}(slot4=${m.expandAtSlot4},ok=${m.menuOk}) neg=${m.negReason}(exp=${m.negExpandCatCount}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "42") {
+    detail = `c04[f=${m.c04Frames},bail=${m.c04BailoutReason}@${m.c04BailoutSec.toFixed(2)}s,tri=${m.c04BailoutTriTicks},blk=${m.c04Blk225}/${m.c04Blk55}] alcove[f=${m.alcoveFrames},brk=${m.alcoveBreakouts},nadir=${m.nadirPitchLevelTicks},exit=${m.c06WideExitMode}(${m.c06WideExitSteer.toFixed(2)})] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

@@ -249,6 +249,7 @@
   function clearDeadEngineGlobals() {
     globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+    globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
     globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
   }
 
@@ -1539,6 +1540,48 @@
         if (act.l2 > 0.05) act.r2 = 0.0;
         else if (act.r2 > 0.05) act.l2 = 0.0;
       }
+
+      // FSM v230d (#2426 Fix 2A — E300 c04 35s picket-fence/berm 360°-boxed `mpc_clearance_hold` fast bailout!):
+      // When ALL forward arcs (`bfc <= 1.25m`) AND ALL rear arcs (`bestRevClearM < 1.25m`) are simultaneously blocked
+      // with MPC emitting `pos:mpc_clearance_hold` (`r2=0, l2=0`) and zero physical motion (`flow < 0.006 && mm < 0.85`)
+      // outside wanted chases & Pay 'n' Spray close-bay for >= 6.5s, bail cleanly via K6 `triangle` (`vehicle_wedged_abandoned`)
+      // instead of burning 35s waiting for 3x12s slice timeouts!
+      const revClrBoxNow = bev ? readFinite(bev.bestRevClearM, 99.0) : 99.0;
+      const hasGridCountsBox = Boolean(bev && (bev.staticCells !== undefined || bev.dynCells !== undefined));
+      const notZeroGridBox = !hasGridCountsBox || readFinite(bev.staticCells, 0) >= 8 || readFinite(bev.dynCells, 0) >= 2;
+      const allAroundBoxedHoldNow = Boolean(
+        effectivelySeated &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !inCloseBayNoLockpick &&
+        act.tag === "pos:mpc_clearance_hold" &&
+        act.r2 <= 0.01 &&
+        act.l2 <= 0.01 &&
+        bev &&
+        notZeroGridBox &&
+        bevBfc <= 1.25 &&
+        revClrBoxNow < 1.25 &&
+        (!hasFlow || flowMag < 0.006) &&
+        (!hasMm || mmDiff < 0.85)
+      );
+      if ((hasMm && mmDiff >= 1.8) || (hasFlow && flowMag >= 0.012) || bevBfc >= 2.5 || revClrBoxNow >= 2.0) {
+        globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
+      } else if (allAroundBoxedHoldNow) {
+        const nextBoxedSec = (Number(globalThis.__V230_ALL_AROUND_BOXED_SEC__) || 0.0) + dt;
+        globalThis.__V230_ALL_AROUND_BOXED_SEC__ = nextBoxedSec;
+        if ((nextBoxedSec + 1e-6) >= 6.5) {
+          for (let b = 0; b < 4 && elapsed < durationSec; b++) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:wedged_car_bailout_tri" };
+            elapsed += stepDt(ctx.obs);
+          }
+          clearAllVehicleAndDeadEngineLatches();
+          resetMotionStates();
+          return buildReturn("vehicle_wedged_abandoned", { abandonedWedgedCar: true, s1: "on_foot" });
+        }
+      } else {
+        globalThis.__V230_ALL_AROUND_BOXED_SEC__ = Math.max(0.0, (Number(globalThis.__V230_ALL_AROUND_BOXED_SEC__) || 0.0) - dt * 1.5);
+      }
+
       prevOutLx = act.lx;
       prevFwdR2 = act.r2;
       prevRevL2 = isMpcRevOrPeek ? act.l2 : 0.0;

@@ -33984,6 +33984,168 @@ test("FSM v230c Pit-Stop Hotfix (#2413): (1) Open-top convertible s1='on_foot' w
   }
 });
 
+test("624. FSM v230d (#2426): E300 c02 rail ping-pong + dusk active-margin lock, E300 c04 360°-boxed 6.5s bailout + zero-grid/latch safety, and E300 c06/c07 floor-nadir & wide-exit alcove breakout", () => {
+  // (1) menu_visual_atlas: mid-rail static railHi does NOT 1-step ping-pong; dusk/rain activeScore=0.64 on Slot 4 locks via best_active_margin; low-score <=0.33 still aborts with 0 expands
+  {
+    const RAIL_CY = [0.1292, 0.1812, 0.2333, 0.2854, 0.3375, 0.3896, 0.4417, 0.4938];
+    let railSlot = 0;
+    let lagOnce = false;
+    let expanded = false;
+    let subRow = 0;
+    let lastNavTick = -99;
+    let lastExpTick = -99;
+    let lastSubTick = -99;
+    const dirs = [];
+    const h = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher(roi, sig) {
+        if (!sig || !roi) return 0.0;
+        const id = String(sig.id || "");
+        const cy = Array.isArray(roi) ? 0.5 * (Number(roi[1]) + Number(roi[3])) : 0;
+        if (id === "atlas_rail_cursor_hi_v2") return Math.abs(cy - RAIL_CY[railSlot]) <= 0.022 ? 0.88 : 0.05;
+        if (id.indexOf("map_cat_vehicles") >= 0) {
+          if (sig.polarity === "active") {
+            if (Math.abs(cy - RAIL_CY[4]) <= 0.022 && railSlot === 4) return 0.64;
+            return Math.abs(cy - RAIL_CY[railSlot]) <= 0.022 ? 0.24 : 0.05;
+          }
+          return Math.abs(cy - RAIL_CY[4]) <= 0.022 ? 0.50 : 0.18;
+        }
+        if (expanded && id === "atlas_sub_cursor_hi_v1") {
+          return Math.abs(cy - (subRow === 0 ? 0.145 : 0.192)) <= 0.025 ? 0.90 : 0.05;
+        }
+        if (expanded && id.indexOf("map_sub_paynspray") >= 0 && sig.polarity === "active") {
+          return (subRow >= 1 && Math.abs(cy - 0.192) <= 0.025) ? 0.92 : 0.05;
+        }
+        return 0.05;
+      },
+    });
+    h.start("navigate_menu_atlas", { target: "map_sub_paynspray", action: "focus_only", openIfNeeded: false, exitAfter: false, useWallClock: false, stepGapSec: 0.20, maxTotalSec: 16.0 });
+    let res = null;
+    for (let i = 0; i < 320; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "map",
+        v3LiveOCRSample: expanded ? ["載具", "改裝商店", "給點顏色噴漆店", "1/12"] : ["重新置", "5:18 下午", "傑森與露", "離開"],
+      }));
+      if (r.done) { res = r.result; break; }
+      const tg = String((r.action && r.action.tag) || "");
+      const btns = Array.isArray(r.action && r.action.buttons) ? r.action.buttons : [];
+      if (tg === "pos:menu_atlas_rail_nav" && (i - lastNavTick) >= 3) {
+        const d = btns.indexOf("dpad_down") >= 0 ? "dpad_down" : (btns.indexOf("dpad_up") >= 0 ? "dpad_up" : "");
+        if (d) {
+          lastNavTick = i;
+          dirs.push(d);
+          if (d === "dpad_down") {
+            if (railSlot === 3 && !lagOnce) lagOnce = true;
+            else railSlot = Math.min(7, railSlot + 1);
+          } else railSlot = Math.max(0, railSlot - 1);
+        }
+      }
+      if (tg === "pos:menu_atlas_expand_cat" && (i - lastExpTick) >= 3) { lastExpTick = i; expanded = true; }
+      if (tg === "pos:menu_atlas_sub_nav" && btns.indexOf("dpad_down") >= 0 && (i - lastSubTick) >= 3) { lastSubTick = i; subRow++; }
+    }
+    let pingPong = 0;
+    for (let k = 2; k < dirs.length; k++) {
+      if (dirs[k] !== dirs[k - 1] && dirs[k] === dirs[k - 2]) pingPong++;
+    }
+    assert.equal(pingPong, 0, `mid-rail lag must NOT 1-step ping-pong, dirs=${JSON.stringify(dirs)}`);
+    assert.equal(res && res.ok, true, `dusk/rain activeScore=0.64 on Slot 4 MUST lock & succeed, got ${JSON.stringify(res)}`);
+    assert.ok(Array.isArray(res.trace) && res.trace.some((t) => String(t).indexOf("rail_locked_best_active_margin") >= 0), `expected rail_locked_best_active_margin in trace=${JSON.stringify(res.trace)}`);
+  }
+
+  // (2) v230_driving_supervisor: 360°-boxed `mpc_clearance_hold` bails at ~6.5s via K6 triangle;
+  //     ZERO false bailout on open rear, wanted, or zero-grid glitch; `steal_car` clears `__V230_ALL_AROUND_BOXED_SEC__`!
+  {
+    const hBox = createHost();
+    hBox.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let bailRes = null;
+    let triTicks = 0;
+    for (let i = 0; i < 240; i++) {
+      const r = hBox.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, flowMagMean: 0.001, minimapDiff: 0.25, motion: 0.1,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8b", valid: true,
+          bestFwdClearM: 0.0, cmdArcClearM: 0.0, cmdArcBlocked: true, bestRevClearM: 0.5,
+          leftClearM: 0.0, rightClearM: 0.0, frontStaticMax: 0.95, staticCells: 1850, dynCells: 0,
+          fwdArcClearM: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+      }));
+      if (r.done) { bailRes = r.result; break; }
+      if (r.action && r.action.tag === "pos:wedged_car_bailout_tri" && Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) {
+        assert.equal(r.action.stage, "door_prompt_triangle");
+        triTicks++;
+      }
+    }
+    assert.equal(bailRes && bailRes.reason, "vehicle_wedged_abandoned", `360°-boxed hold MUST bail cleanly, got ${JSON.stringify(bailRes)}`);
+    assert.equal(bailRes.abandonedWedgedCar, true);
+    assert.ok(bailRes.elapsed >= 6.4 && bailRes.elapsed <= 7.2, `expected bailout around 6.5s, got ${bailRes.elapsed}`);
+    assert.ok(triTicks >= 4, `expected >= 4 K6 triangle bailout ticks, got ${triTicks}`);
+
+    // Zero-grid glitch (`staticCells=0, dynCells=0`) must NOT false-bail!
+    const hZero = createHost();
+    hZero.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let zeroRes = null;
+    for (let i = 0; i < 180; i++) {
+      const r = hZero.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, flowMagMean: 0.001, minimapDiff: 0.25, motion: 0.1,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8b", valid: true,
+          bestFwdClearM: 0.0, cmdArcClearM: 0.0, cmdArcBlocked: true, bestRevClearM: 0.0,
+          leftClearM: 0.0, rightClearM: 0.0, frontStaticMax: 0.0, staticCells: 0, dynCells: 0,
+          fwdArcClearM: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+      }));
+      if (r.done) { zeroRes = r.result; break; }
+    }
+    assert.notEqual(zeroRes && zeroRes.reason, "vehicle_wedged_abandoned", `zero-grid glitch MUST NOT false-bail, got ${JSON.stringify(zeroRes)}`);
+
+    // Cross-car global latch hygiene: steal_car MUST reset `__V230_ALL_AROUND_BOXED_SEC__`!
+    const hClr = createHost();
+    hClr.sandbox.__V230_ALL_AROUND_BOXED_SEC__ = 5.9;
+    hClr.start("steal_car", { durationSec: 1.0 });
+    hClr.tick(makeObs({ dt: 0.05, s1: "on_foot" }));
+    assert.equal(hClr.sandbox.__V230_ALL_AROUND_BOXED_SEC__, 0.0, "steal_car MUST clear __V230_ALL_AROUND_BOXED_SEC__ on fresh boarding");
+  }
+
+  // (3) mouse_maze_escape: floor-nadir `-48°` levels cleanly (`ry=-0.55`, `stage: qte_lockpick`) at alcoveTurnActive entry
+  //     AND wide-open exit mouth (`lC=4.75, rC=7.0, center=5.0`) walks straight/right instead of hooking back into alcove wall!
+  {
+    const hMz = createHost();
+    hMz.start("mouse_maze_escape", { maxDurationSec: 12.0, exitDispM: 14.0 });
+    let nadirTicks = 0;
+    let walkoutTicks = 0;
+    for (let i = 0; i < 180; i++) {
+      const openPhase = i >= 125;
+      const r = hMz.tick(makeObs({
+        dt: 0.05, s1: "on_foot", roadFrac: 0.0, egoSpeed: 0.0, flowMagMean: 0.004,
+        bev: openPhase
+          ? { valid: true, pitchDeg: -2.0, bestFwdClearM: 6.75, cmdArcClearM: 6.75, leftClearM: 4.5, rightClearM: 6.75, frontStaticMax: 0.0, wallPinZeroMotion: false, fwdArcClearM: [3.75, 4.0, 4.75, 5.0, 6.75, 4.25, 4.0] }
+          : { valid: true, pitchDeg: i < 45 ? -48.0 : -46.0, bestFwdClearM: 0.25, cmdArcClearM: 0.25, leftClearM: 0.0, rightClearM: 0.25, frontStaticMax: 0.95, wallPinZeroMotion: true, fwdArcClearM: [0.0, 0.0, 0.25, 0.0, 0.25, 0.0, 0.0] },
+      }));
+      if (r.done) break;
+      if (r.action && r.action.tag === "pos:mouse_maze_pitch_level" && Number(r.action.ry) <= -0.50) {
+        assert.equal(r.action.stage, "qte_lockpick");
+        nadirTicks++;
+      }
+      if (r.action && (r.action.tag === "pos:mouse_maze_alcove_walkout" || r.action.tag === "pos:mouse_maze_follow") && Number(r.action.ly) <= -0.90) {
+        walkoutTicks++;
+      }
+    }
+    assert.ok(nadirTicks >= 15, `floor-nadir -48° MUST trigger ry=-0.55 pitch leveling, got ${nadirTicks}`);
+    assert.ok(walkoutTicks >= 15, `wide-open 6.75m exit MUST break out cleanly into forward walkout, got ${walkoutTicks}`);
+
+    const M = hMz.sandbox.__FSM_MOUSE_MAZE__;
+    const g = M.createBreadcrumbGrid();
+    g.handedness = -1;
+    g.wallAcquired = true;
+    const dec = M.chooseMazeArc({
+      valid: true, bestFwdClearM: 7.0, leftClearM: 4.75, rightClearM: 7.0, frontStaticMax: 0.0,
+      fwdArcClearM: [3.75, 4.0, 4.75, 5.0, 7.0, 4.25, 4.0],
+    }, g, null, {});
+    assert.equal(dec.mode, "follow");
+    assert.ok(dec.steer >= 0.0, `wide exit mouth must NOT hook hard-left (-1) back into alcove wall, got steer=${dec.steer}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
