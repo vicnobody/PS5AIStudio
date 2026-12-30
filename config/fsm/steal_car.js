@@ -325,21 +325,26 @@
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu", bypassed: false, elapsed: 0 };
     }
-    // v153-pit180 (#1227/#1228 E180 c06->c07) + v194: Fresh vehicle boarding ALWAYS clears any previous car's
-    // high-centered, canopy-trapped, and HUD-distance state so old accumulators NEVER leak into a newly stolen car!
+    // v153-pit180 (#1227/#1228 E180 c06->c07) + v194 + FSM v230y (#2756 P0 #1b):
+    // Fresh vehicle boarding (`!alreadySeatedAtEntry`) ALWAYS clears any previous car's dead-engine & stuck accumulators
+    // (Gate #65 Car #1 -> Car #2!), while preserving dead-engine counters if `steal_car` was entered while ALREADY seated
+    // (`s1 === "in_vehicle"`, e.g. `E326 c02` row 489 overhead-cam `on_foot -> in_vehicle` bounce inside `lock_and_approach_target`)!
+    const alreadySeatedAtEntry = Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
     globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
     globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
     globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
-    globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
-    globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
-    globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 0;
-    globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
-    globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
+    if (!alreadySeatedAtEntry) {
+      globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
+      globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
+      globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 0;
+      globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+      globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
+      globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+    }
     globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
     globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
     globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
     globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
-    globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     globalThis.__FSM_HUD_DIST_STATE__ = null;
     // Time-based s1==="in_vehicle" debounce to reject brief <=0.25s false-positives next to cars on foot
     // FSM v230h.4 (Gate #51 — E310 c04/c05/c01 0.02s..0.25s false `car_stolen` cure!):
@@ -2467,6 +2472,7 @@
       return {
         ok: true,
         reason: hwRes && hwRes.bypassed ? "car_stolen_k3_shadow" : "car_stolen",
+        alreadySeatedAtEntry: alreadySeatedAtEntry,
         seatedByDriveProbe: seatedByDriveProbe,
         sawTallBoxyDuringBoard: sawTallBoxyBoardOut,
         hotwired: Boolean((hwRes && hwRes.hotwired) || priorHotwired),
@@ -2480,6 +2486,7 @@
     return {
       ok: true,
       reason: "car_stolen",
+      alreadySeatedAtEntry: alreadySeatedAtEntry,
       seatedByDriveProbe: seatedByDriveProbe,
       sawTallBoxyDuringBoard: sawTallBoxyBoardOut,
       hotwired: priorHotwired,

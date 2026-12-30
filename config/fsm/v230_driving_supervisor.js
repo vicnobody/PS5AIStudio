@@ -431,6 +431,7 @@
     );
     let postMapUrgentSec = initUrgentCfg > 0 ? Math.min(4.5, initUrgentCfg) : 0.0;
     let postMapMenuOwnRedSettleSec = readFinite(c.postMapCloseDriveawaySec, 0.0) > 0 ? 2.0 : 0.0;
+    let postRearPeekSettleSec = 0.0;
     let gpsUturnStreakSec = 0.0;
 
     // Telemetry/return summary counters (100% schema-compatible with steal_and_sell_car.js)
@@ -584,9 +585,10 @@
       lastBayDestAgeSec = 999.0;
       garageRollInCommitUsedSec = 0.0;
       gpsUturnPinSec = 0.0;
+      postRearPeekSettleSec = 0.0;
     }
 
-    function clearAllVehicleAndDeadEngineLatches() {
+    function clearAllVehicleAndDeadEngineLatches(preserveDeadEngineCounters) {
       causalVehicleLatched = false;
       vehicleConfirmedDriven = false;
       if (globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.kind !== "car") {
@@ -606,7 +608,9 @@
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
       globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
       globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
-      clearDeadEngineGlobals();
+      if (preserveDeadEngineCounters !== true) {
+        clearDeadEngineGlobals();
+      }
     }
 
     while (elapsed < durationSec) {
@@ -672,6 +676,7 @@
       if (destHomingEvadeSuppressSec > 0) destHomingEvadeSuppressSec = Math.max(0.0, destHomingEvadeSuppressSec - dt);
       if (postStealGuardLeftSec > 0) postStealGuardLeftSec = Math.max(0.0, postStealGuardLeftSec - dt);
       if (postMapUrgentSec > 0) postMapUrgentSec = Math.max(0.0, postMapUrgentSec - dt);
+      if (postRearPeekSettleSec > 0) postRearPeekSettleSec = Math.max(0.0, postRearPeekSettleSec - dt);
       if (fwdBrakeCooldownSec > 0) fwdBrakeCooldownSec = Math.max(0.0, fwdBrakeCooldownSec - dt);
 
       if (hotwireRingProbeCooldownSec > 0) hotwireRingProbeCooldownSec = Math.max(0.0, hotwireRingProbeCooldownSec - dt);
@@ -694,7 +699,21 @@
         )
       );
       const postMapFadeNoiseMm = Boolean(postMapMenuOwnRedSettleSec > 0 && hasFlow && flowMag < 0.008);
-      if ((!postMapFadeNoiseMm && genuinelyMovingNow) || (!postMapFadeNoiseMm && hasMm && mmDiff >= 2.2) || (hasFlow && flowMag >= 0.012)) {
+      // FSM v230y (#2756 P0 #1a — E326 c02 R3 rear-peek + overhead-cam rotation `mm=5.0..10.7` false-movement guard!):
+      // Suppress camera-flip/rotation minimap spikes when physically stationary (`flow < 0.006 && egoSpeed < 0.02`,
+      // or during `1.8s` post-`R3` settle with `flow < 0.008` / 3-tick snap-back `flow < 0.016 && egoSpeed < 0.05`)
+      // from falsely setting `sliceMovedPhysically`, `vehicleConfirmedDriven`, or `everMovedLatch`!
+      const postRearPeekNoiseMm = Boolean(
+        postRearPeekSettleSec > 0 && (
+          (hasFlow && flowMag < 0.008) ||
+          (hasFlow && flowMag < 0.016 && (!egoInfo.hasEgoField || effEgoSpeedSup < 0.05))
+        )
+      );
+      const stationaryZeroFlowCamJitterMm = Boolean(
+        hasFlow && flowMag < 0.006 && (!egoInfo.hasEgoField || effEgoSpeedSup < 0.02)
+      );
+      const suppressCamFlipMoveNow = Boolean(postMapFadeNoiseMm || postRearPeekNoiseMm || stationaryZeroFlowCamJitterMm);
+      if ((!suppressCamFlipMoveNow && genuinelyMovingNow) || (!suppressCamFlipMoveNow && hasMm && mmDiff >= 2.2) || (!postRearPeekNoiseMm && hasFlow && flowMag >= 0.012)) {
         sliceMovedPhysically = true;
         sliceSustainedDriveSec += dt;
       } else {
@@ -927,6 +946,8 @@
         seatedShadeOcclusionLock
       );
 
+      let bevPitchOnFoot = (bev && Number.isFinite(Number(bev.pitchDeg))) ? Number(bev.pitchDeg) : 0.0;
+      let transientOverheadOrSeatedOnFoot = false;
       if (s1 === "in_vehicle" || falseMenuLiveDriveNow) {
         onFootSettleWaitSec = 0.0;
         onFootSettleRelevelTried = false;
@@ -936,11 +957,11 @@
           causalVehicleLatched = true;
           everInVehicle = true;
           onFootAmbientRpmStallSec = 0.0;
-          if (genuinelyMovingNow && postMapMenuOwnRedSettleSec <= 0 && (!hasFlow || flowMag >= 0.008)) {
+          if (genuinelyMovingNow && postMapMenuOwnRedSettleSec <= 0 && postRearPeekSettleSec <= 0 && (!hasFlow || flowMag >= 0.008)) {
             vehicleConfirmedDriven = true;
           }
         }
-        if (hasMm && mmDiff >= 2.0 && (!hasFlow || flowMag >= 0.012 || (mmDiff >= 4.5 && flowMag >= 0.006))) {
+        if (!suppressCamFlipMoveNow && hasMm && mmDiff >= 2.0 && (!hasFlow || flowMag >= 0.012 || (mmDiff >= 4.5 && flowMag >= 0.006))) {
           movedSinceEntrySec += dt;
           if ((movedSinceEntrySec + 1e-6) >= 0.65) {
             hasMovedSinceEntry = true;
@@ -962,6 +983,20 @@
       } else {
         liveS1InVehStreakSec = 0.0;
         if (s1 === "on_foot") {
+          const everMovedOnFoot = Boolean(hasMovedSinceEntry || vehicleConfirmedDriven || globalThis.__FSM_VEHICLE_EVER_MOVED__ === true);
+          // FSM v230y (#2756 P0 #1b — E326 c02 overhead-cam `s1="on_foot"` dead-engine counter preservation!):
+          // Preserve dead-engine attempt/timer counters across transient seated (`egoCarVis && cov >= 0.35`) OR
+          // overhead-cam nadir (`pitchDeg <= -28° && mm < 1.0 && flow < 0.006`) unmoved `s1="on_foot"` exits without
+          // exit `triangle` (while keeping Gate #65 Car #1 -> Car #2 fresh-car reset 100% intact!).
+          transientOverheadOrSeatedOnFoot = Boolean(
+            !everMovedOnFoot &&
+            !ownRedRiskPre &&
+            !hasOnFootPromptOcr(obs) &&
+            (
+              (egoCarVis && egoCarCov >= 0.35) ||
+              (bevPitchOnFoot <= -28.0 && (!hasMm || mmDiff < 1.0) && (!hasFlow || flowMag < 0.006))
+            )
+          );
           sustainedOnFootSec += dt;
           if (!effectivelySeated) {
             nonVehicleFrames++;
@@ -977,7 +1012,9 @@
             movedSinceEntrySec = 0.0;
             deadEngineStallSec = 0.0;
             globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
-            clearDeadEngineGlobals();
+            if (!transientOverheadOrSeatedOnFoot) {
+              clearDeadEngineGlobals();
+            }
             globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
             globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
           }
@@ -1016,14 +1053,22 @@
 
           if ((onFootOwnRedSuvSec + 1e-6) >= 1.5 || (onFootStationaryNoCarSec + 1e-6) >= 2.0) {
             const isOwnRedExit = (onFootOwnRedSuvSec + 1e-6) >= 1.5;
-            clearAllVehicleAndDeadEngineLatches();
+            const preserveDeadOnFalseExit = Boolean(!isOwnRedExit && transientOverheadOrSeatedOnFoot);
+            clearAllVehicleAndDeadEngineLatches(preserveDeadOnFalseExit);
             resetMotionStates();
-            return buildReturn("false_in_vehicle_on_foot", { s1: "on_foot", ownCarProtected: isOwnRedExit });
+            return buildReturn("false_in_vehicle_on_foot", {
+              s1: "on_foot",
+              ownCarProtected: isOwnRedExit,
+              preserveDeadEngineCounters: preserveDeadOnFalseExit,
+            });
           }
           if ((onFootAmbientRpmStallSec + 1e-6) >= 2.95) {
-            clearAllVehicleAndDeadEngineLatches();
+            clearAllVehicleAndDeadEngineLatches(transientOverheadOrSeatedOnFoot);
             resetMotionStates();
-            return buildReturn("false_in_vehicle_on_foot_ambient_rpm", { s1: "on_foot" });
+            return buildReturn("false_in_vehicle_on_foot_ambient_rpm", {
+              s1: "on_foot",
+              preserveDeadEngineCounters: transientOverheadOrSeatedOnFoot,
+            });
           }
           const topdownCarCandidateWait = Boolean(
             gpsConf >= 0.85 &&
@@ -1031,14 +1076,20 @@
             !hasOnFootPromptOcr(obs)
           );
           if (!topdownCarCandidateWait && (staleGpsOnFootSec + 1e-6) >= (hasOnFootPromptOcr(obs) ? 0.50 : 2.0)) {
-            clearAllVehicleAndDeadEngineLatches();
+            clearAllVehicleAndDeadEngineLatches(transientOverheadOrSeatedOnFoot);
             resetMotionStates();
-            return buildReturn("stale_gps_standing_on_foot", { s1: "on_foot" });
+            return buildReturn("stale_gps_standing_on_foot", {
+              s1: "on_foot",
+              preserveDeadEngineCounters: transientOverheadOrSeatedOnFoot,
+            });
           }
           if (exitOnStateChange && nonVehicleFrames >= exitOnFootFrames) {
-            clearAllVehicleAndDeadEngineLatches();
+            clearAllVehicleAndDeadEngineLatches(transientOverheadOrSeatedOnFoot);
             resetMotionStates();
-            return buildReturn("state_changed:on_foot", { s1: "on_foot" });
+            return buildReturn("state_changed:on_foot", {
+              s1: "on_foot",
+              preserveDeadEngineCounters: transientOverheadOrSeatedOnFoot,
+            });
           }
         }
       }
@@ -1577,30 +1628,36 @@
         fastDeadEngineZeroFlowSec = Math.max(0.0, fastDeadEngineZeroFlowSec - dt * 1.5);
       }
 
-      // FSM v230w (#2734 P0 #1a — E324 c03..c07 `3.2`-min dead-engine tree-shimmer + visible `(R)` ring cure!):
+      // FSM v230w (#2734 P0 #1a) + FSM v230y (#2756 P0 #1a — E326 c02 zero-motion reverse starvation cure!):
       // When a newly boarded car has NEVER physically moved (`!everMovedLatch`), commanding forward throttle
-      // (`prevFwdR2 >= 0.20`) on an open forward corridor (`bfc >= 3.0m, fs < 0.25, !cmdArcBlocked`) with
-      // parked wind/tree shimmer (`mmDiff < 1.2 && flowMag < 0.0068`, even with ambient traffic `rpm` or lot
-      // `l5ContactLocked`) accumulates in persistent `globalThis.__V230_NEVER_MOVED_DEAD_SEC__` (NEVER reset by
-      // Pause/Map opens!) and triggers `k3_needs_hotwire` (`fastDeadEngineHotwire: true`, enabling
-      // `allowBlindIgnitionSweep: true` to solve the visible white `(R)` ring!) at `>= 6.0s` — bounded `<= 2`
-      // attempts per unmoved car -> 3rd triggers `4x K6 triangle` `pos:dead_engine_bailout_tri`!
-      // Strictly inactive once `everMovedLatch === true` (preserving E302 c07 wheel-stop & all moving cars 100%!).
-      const neverMovedTreeShimmerDeadNow = Boolean(
-        s1 === "in_vehicle" &&
-        !everMovedLatch &&
-        !wantedNow &&
-        !blueFlashLatched &&
-        !inCloseBayNoLockpick &&
+      // (`prevFwdR2 >= 0.20` on open corridor) OR zero-motion reverse (`prevRevL2 >= 0.20 && mm < 0.35 && flow < 0.0072`)
+      // accumulates in persistent `globalThis.__V230_NEVER_MOVED_DEAD_SEC__` (NEVER starved by `r2 <-> l2` reverse chops
+      // or reset by Pause/Map opens or R3 rear-peek `mm` spikes!) and triggers `k3_needs_hotwire` (`fastDeadEngineHotwire: true`,
+      // enabling `allowBlindIgnitionSweep: true`) at `>= 6.0s` — bounded `<= 2` attempts per unmoved car -> 3rd triggers
+      // `4x K6 triangle` `pos:dead_engine_bailout_tri`! Strictly inactive once `everMovedLatch === true`!
+      const neverMovedFwdZeroMotionNow = Boolean(
         prevFwdR2 >= 0.20 &&
         bev &&
         bevBfcDead >= 3.0 &&
         bevFsDead < 0.25 &&
         bev.cmdArcBlocked !== true &&
         hasMm && mmDiff < 1.2 &&
-        hasFlow && flowMag < 0.0068
+        hasFlow && flowMag < 0.0072
       );
-      if (everMovedLatch || (hasMm && mmDiff >= 3.0 && (!hasFlow || flowMag >= 0.012))) {
+      const neverMovedRevZeroMotionNow = Boolean(
+        prevRevL2 >= 0.20 &&
+        hasMm && mmDiff < 0.35 &&
+        hasFlow && flowMag < 0.0072
+      );
+      const neverMovedTreeShimmerDeadNow = Boolean(
+        s1 === "in_vehicle" &&
+        !everMovedLatch &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !inCloseBayNoLockpick &&
+        (neverMovedFwdZeroMotionNow || neverMovedRevZeroMotionNow)
+      );
+      if (everMovedLatch || (!suppressCamFlipMoveNow && hasMm && mmDiff >= 3.0 && (!hasFlow || flowMag >= 0.012))) {
         globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
         if (everMovedLatch) globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
       } else if (neverMovedTreeShimmerDeadNow) {
@@ -1844,7 +1901,7 @@
         const canRelevelTopdown = Boolean(
           !onFootSettleRelevelTried &&
           (onFootSettleWaitSec + 1e-6) >= 2.0 &&
-          gpsConf >= 0.65 &&
+          (gpsConf >= 0.65 || bevPitchOnFoot <= -28.0) &&
           !hasOnFootPromptOcr(obs) &&
           !ownRedRiskPre
         );
@@ -1864,12 +1921,13 @@
           continue;
         }
         if ((onFootSettleWaitSec + 1e-6) >= 5.0) {
-          clearAllVehicleAndDeadEngineLatches();
+          clearAllVehicleAndDeadEngineLatches(transientOverheadOrSeatedOnFoot);
           resetMotionStates();
           globalThis.__FSM_BEV_TARGET__ = null;
           return buildReturn("on_foot_settle_timeout", {
             s1: "on_foot",
             onFootSettleTimedOut: true,
+            preserveDeadEngineCounters: transientOverheadOrSeatedOnFoot,
           });
         }
         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:v230_onfoot_settle_wait" };
@@ -2890,6 +2948,9 @@
       prevOutLx = act.lx;
       prevFwdR2 = act.r2;
       prevRevL2 = isMpcRevOrPeek ? act.l2 : 0.0;
+      if (act.tag === "pos:mpc_rear_peek" || (Array.isArray(act.buttons) && act.buttons.indexOf("r3") >= 0)) {
+        postRearPeekSettleSec = 1.8;
+      }
 
       // FSM v230i (#2521 + #2524) + FSM v230l (#2580) + FSM v230p (#2648 #2):
       // 1) Publish active Pay 'n' Spray / road-horizon `bevTarget` beacon & compact `bevPath` curve for 3D BEV,

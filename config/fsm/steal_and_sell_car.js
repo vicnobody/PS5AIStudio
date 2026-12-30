@@ -3005,13 +3005,40 @@
       globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
       globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
     }
-    function clearStolenSedanConfirmation() {
+    function isTransientOverheadOrSeatedOnFootMission(obsT) {
+      if (!obsT || typeof obsT !== "object") return false;
+      if (obsT.s1 !== "on_foot") return false;
+      if (globalThis.__FSM_VEHICLE_EVER_MOVED__ === true) return false;
+      const trT = (obsT.traffic && typeof obsT.traffic === "object") ? obsT.traffic : null;
+      const ownRedT = Boolean(
+        (obsT.egoVehicle && obsT.egoVehicle.egoOwnRedSuvRisk === true) ||
+        (trT && trT.egoOwnRedSuvRisk === true) ||
+        (trT && trT.egoVehicle && trT.egoVehicle.egoOwnRedSuvRisk === true) ||
+        obsT.egoOwnRedSuvRisk === true
+      );
+      if (ownRedT) return false;
+      if (trT && trT.egoCarVisible === true && (Number(trT.egoCarCoverage) || 0) >= 0.35) {
+        return true;
+      }
+      const bevT = (obsT.bev && typeof obsT.bev === "object")
+        ? obsT.bev
+        : ((obsT.bev25cm && typeof obsT.bev25cm === "object") ? obsT.bev25cm : null);
+      const pitT = (bevT && Number.isFinite(Number(bevT.pitchDeg))) ? Number(bevT.pitchDeg) : 0.0;
+      const hasMmT = obsT.minimapDiff !== undefined && obsT.minimapDiff !== null && Number.isFinite(Number(obsT.minimapDiff));
+      const mmT = hasMmT ? Number(obsT.minimapDiff) : 99.0;
+      const hasFlwT = obsT.flowMagMean !== undefined && obsT.flowMagMean !== null && Number.isFinite(Number(obsT.flowMagMean));
+      const flwT = hasFlwT ? Number(obsT.flowMagMean) : 99.0;
+      return Boolean(pitT <= -28.0 && (!hasMmT || mmT < 1.0) && (!hasFlwT || flwT < 0.006));
+    }
+    function clearStolenSedanConfirmation(preserveDeadEngineCounters) {
       summary.stolenSedanConfirmed = false;
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
       globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
       globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
       globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
-      clearDeadEngineAndEverMovedMissionGlobals();
+      if (preserveDeadEngineCounters !== true) {
+        clearDeadEngineAndEverMovedMissionGlobals();
+      }
       globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
       globalThis.__FSM_REV_WIN_STATE__ = null;
       globalThis.__FSM_FENCE_DETOUR_STATE__ = null;
@@ -3499,6 +3526,7 @@
       let cycleYielded = false;
       let cycleMissedSteal = false;
       let shopOverlayFromDrive = false;
+      let preserveDeadEngineAcrossCycle = false;
 
       // v107-sell-menu-calibrated (#936 Bugs #2 & #3): Top-of-loop unconditional Pay 'n' Spray Shop Menu intercept!
       // VisionV31 often classifies the dark Pay 'n' Spray UI as `s1 === "map"`. Check `detectPayNSprayShopOcr` FIRST
@@ -6168,7 +6196,9 @@
                 continue;
               }
               if ((stealRes && stealRes.ok) || ctx.obs.s1 === "menu") {
-                clearDeadEngineAndEverMovedMissionGlobals();
+                if (!(stealRes && stealRes.alreadySeatedAtEntry === true)) {
+                  clearDeadEngineAndEverMovedMissionGlobals();
+                }
                 lastCycleWasOnFoot = false;
                 summary.stolen = true;
                 stoleThisCycle = true;
@@ -6185,7 +6215,7 @@
                 // A fresh vehicle can NEVER inherit a previous car's Map-Card confirmation OR a stale pre-steal
                 // on-foot `waypointFailCooldownSec` (which skipped Map-Card audit on freshly stolen `$2,530` red `悠遊 行者`!).
                 if (stoleSawTallBoxy || stoleSawRedHue || stoleAfterOnFootSec >= 2.0) {
-                  clearStolenSedanConfirmation();
+                  clearStolenSedanConfirmation(Boolean(stealRes && stealRes.alreadySeatedAtEntry === true));
                   waypointFailCooldownSec = 0;
                 }
                 consecutiveStealFails = 0;
@@ -7939,7 +7969,15 @@
             if (driveRes.reason === "false_in_vehicle_on_foot" || driveRes.reason === "false_in_vehicle_on_foot_ambient_rpm") {
               postWalkawayInVehCooldownSec = Math.max(postWalkawayInVehCooldownSec, 2.5);
             }
-            clearStolenSedanConfirmation();
+            const preserveDeadOnFoot = Boolean(
+              driveRes.reason !== "state_changed:in_combat" &&
+              driveRes.reason !== "survival_recovery:swim_to_shore" &&
+              !driveRes.ownCarProtected &&
+              !driveRes.onFootNpcVetoed &&
+              (driveRes.preserveDeadEngineCounters === true || isTransientOverheadOrSeatedOnFootMission(ctx.obs))
+            );
+            preserveDeadEngineAcrossCycle = preserveDeadOnFoot;
+            clearStolenSedanConfirmation(preserveDeadOnFoot);
             if (
               driveRes.reason === "state_changed:in_combat" ||
               driveRes.npcDragoutDetected ||
@@ -8832,7 +8870,9 @@
       if (!isAlreadyInVehicle(ctx.obs) && !causalVehicleLatched) {
         summary.payNSprayMarked = false;
         globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
-        clearDeadEngineAndEverMovedMissionGlobals();
+        if (!preserveDeadEngineAcrossCycle && !isTransientOverheadOrSeatedOnFootMission(ctx.obs)) {
+          clearDeadEngineAndEverMovedMissionGlobals();
+        }
       }
       if (!cycleYielded) {
         const idleStage = (ctx.obs.s1 === "in_vehicle" || causalVehicleLatched || isFalseMenuLiveDriveMission(ctx.obs)) ? "driving" : (ctx.obs.s1 === "menu" ? "sell_car_menu" : "on_foot");

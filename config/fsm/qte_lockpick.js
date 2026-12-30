@@ -469,22 +469,29 @@
       );
     }
 
-    // v151-pit178 (#1216/#1217 E178 c01 90° top-down pitch conservation law) + FSM v224 (#2169 E286 c08 `-62°` nadir slam cure):
-    // Shared proportional horizon unwind invoked on EVERY non-seated, non-combat `qte_lockpick` exit
-    // (`false_ring_camera_spun`, `false_ring_nadir_pitch_slam`, `lockpick_timeout`, commercial/own-SUV veto, 8-sector timeout)
-    // so a `+2.4 ry·s` spin NEVER leaks across retries! Also sustains `ry=-0.55` up to `1.40s` when live BEV `pitchDeg < -24°`!
-    function* unwindLockpickPitchIfNeeded(minAccRy) {
+    // v151-pit178 (#1216/#1217 E178 c01 90° top-down pitch conservation law) + FSM v224 (#2169 E286 c08 `-62°` nadir slam cure)
+    // + FSM v230y (#2756 E326 c02 in-vehicle `lockpick_hold_peak` overhead `-34.2°` spin unwind cure!):
+    // Shared proportional horizon unwind invoked on non-seated `qte_lockpick` exits AND (when `allowInVehicleSpinUnwind === true`)
+    // on in-vehicle `false_ring_camera_spun` aborts that actually pitched the chase cam overhead (`pitchDeg < -18°` or `totalAccRy >= 0.30`),
+    // preserving Gate #64 `c02SpinAbortSec <= 0.45s` (`pitch ~ 0°, totalAccRy < 0.15`) while preventing `-36°` overhead `s1="on_foot"` flips!
+    function* unwindLockpickPitchIfNeeded(minAccRy, allowInVehicleSpinUnwind) {
       const thRy = minAccRy !== undefined ? Number(minAccRy) : 0.14;
       const initPitchUnw = readLockpickBevPitch(ctx.obs);
-      const nadirUnwNeeded = Boolean(initPitchUnw !== null && initPitchUnw < -24.0);
+      const inVehUnw = Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
+      const inVehOverheadNeed = Boolean(
+        inVehUnw &&
+        allowInVehicleSpinUnwind === true &&
+        ((initPitchUnw !== null && initPitchUnw < -18.0) || totalAccRy >= 0.30)
+      );
+      const nadirUnwNeeded = Boolean(!inVehUnw && initPitchUnw !== null && initPitchUnw < -24.0);
       if (
         !ctx.obs ||
-        ctx.obs.s1 === "in_vehicle" ||
+        (inVehUnw && !inVehOverheadNeed) ||
         ctx.obs.s1 === "menu" ||
         ctx.obs.s1 === "map" ||
         ctx.obs.s1 === "in_combat" ||
         isKnockdownStandUpNow(ctx.obs) ||
-        (!nadirUnwNeeded && totalAccRy <= thRy)
+        (!inVehOverheadNeed && !nadirUnwNeeded && totalAccRy <= thRy)
       ) {
         return false;
       }
@@ -493,13 +500,35 @@
       if (isIgnitionContext && readRingState(getLiveLockpickParams(o)).tdScore >= 0.44) {
         return false;
       }
-      const undoRy = nadirUnwNeeded ? -0.55 : -0.48;
-      const accUndoSec = totalAccRy > thRy ? ((totalAccRy * 0.92) / Math.abs(undoRy)) : 0;
-      const undoSec = Math.min(4.50, Math.max(nadirUnwNeeded ? 1.40 : 0.20, accUndoSec));
+      const undoRy = (nadirUnwNeeded || inVehOverheadNeed) ? -0.55 : -0.48;
+      let undoSec;
+      if (inVehOverheadNeed) {
+        const pitchDur = (initPitchUnw !== null && initPitchUnw < -18.0)
+          ? Math.min(0.90, Math.max(0.40, Math.abs(initPitchUnw) / 48.0))
+          : 0.0;
+        const ryDur = totalAccRy >= 0.30
+          ? Math.min(0.90, Math.max(0.35, totalAccRy / 0.65))
+          : 0.0;
+        undoSec = Math.min(0.90, Math.max(0.35, pitchDur, ryDur));
+      } else {
+        const accUndoSec = totalAccRy > thRy ? ((totalAccRy * 0.92) / Math.abs(undoRy)) : 0;
+        undoSec = Math.min(4.50, Math.max(nadirUnwNeeded ? 1.40 : 0.20, accUndoSec));
+      }
       let rl = 0;
       while (rl < undoSec) {
-        if (ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_vehicle" || ctx.obs.s1 === "in_combat" || isKnockdownStandUpNow(ctx.obs))) break;
-        if (nadirUnwNeeded && rl >= 0.20) {
+        if (
+          ctx.obs && (
+            ctx.obs.s1 === "menu" ||
+            ctx.obs.s1 === "map" ||
+            (!inVehOverheadNeed && ctx.obs.s1 === "in_vehicle") ||
+            ctx.obs.s1 === "in_combat" ||
+            isKnockdownStandUpNow(ctx.obs)
+          )
+        ) break;
+        if (inVehOverheadNeed && rl >= 0.15) {
+          const curPIn = readLockpickBevPitch(ctx.obs);
+          if (curPIn !== null && curPIn >= -12.0) break;
+        } else if (nadirUnwNeeded && rl >= 0.20) {
           const curP = readLockpickBevPitch(ctx.obs);
           if (curP !== null && curP >= -16.0) break;
         }
@@ -710,14 +739,20 @@
           elapsed += hdt;
           heldPeakOnce = true;
           const secSpinThresh = Math.max(lpSec.spinGuardMotion || 6.5, 14.0);
-          if (
-            ctx.obs &&
-            ctx.obs.s1 !== "in_vehicle" &&
-            (Number(ctx.obs.motion) || 0) >= secSpinThresh
-          ) {
+          const curMotSec = Number(ctx.obs && ctx.obs.motion) || 0;
+          const curMmSec = (ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff)))
+            ? Number(ctx.obs.minimapDiff)
+            : 0;
+          const secSpinHit = Boolean(
+            ctx.obs && (
+              (ctx.obs.s1 !== "in_vehicle" && curMotSec >= secSpinThresh) ||
+              (ctx.obs.s1 === "in_vehicle" && curMotSec >= 20.0 && curMmSec >= 8.0)
+            )
+          );
+          if (secSpinHit) {
             secSpinSec += hdt;
             if ((secSpinSec + 1e-6) >= 0.45) {
-              const relevelSecSpin = yield* unwindLockpickPitchIfNeeded(0.15);
+              const relevelSecSpin = yield* unwindLockpickPitchIfNeeded(0.15, true);
               return { ok: false, reason: "false_ring_camera_spun", heldPeakOnce: false, totalAccRy: totalAccRy, relevelDone: relevelSecSpin, elapsed };
             }
           } else {
@@ -753,7 +788,7 @@
           }
         }
       }
-      const relevelSec = yield* unwindLockpickPitchIfNeeded(0.15);
+      const relevelSec = yield* unwindLockpickPitchIfNeeded(0.15, true);
       return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, totalAccRy: totalAccRy, relevelDone: relevelSec, elapsed };
     }
 
@@ -933,7 +968,7 @@
             if (holdSpinHit) {
               holdSpinSec += hdt;
               if ((holdSpinSec + 1e-6) >= 0.45) {
-                const relevelHold = yield* unwindLockpickPitchIfNeeded(0.35);
+                const relevelHold = yield* unwindLockpickPitchIfNeeded(0.35, true);
                 return { ok: false, reason: "false_ring_camera_spun", heldPeakOnce: false, accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelHold, elapsed };
               }
             } else {
@@ -1017,7 +1052,7 @@
         ) {
           camSpinSec += sdt;
           if (camSpinSec >= spinAbortSec) {
-            const relevelSpin = yield* unwindLockpickPitchIfNeeded(0.35);
+            const relevelSpin = yield* unwindLockpickPitchIfNeeded(0.35, true);
             if (isKnockdownStandUpNow(ctx.obs)) {
               return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy: totalAccRy, relevelDone: relevelSpin, elapsed };
             }

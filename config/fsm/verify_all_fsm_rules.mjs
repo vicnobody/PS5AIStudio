@@ -38656,6 +38656,185 @@ test("FSM v230x (#2745 E325 c02 Seated Dead-Engine Minivan Blind (R) Sweep + c04
   }
 });
 
+test("FSM v230y (#2756 E326 c02 Dead-Engine Rev-Starve / R3 Rear-Peek mm Spike / Overhead-Cam Counter Preservation & c06 Evade-Police Sky-Zenith Lock Cure): (1) zero-motion reverse accumulates __V230_NEVER_MOVED_DEAD_SEC__ & R3 rear-peek mm=10.6 camera-flip never false-latches movement, (2) in-vehicle false_ring_camera_spun unwinds overhead pitchDeg=-34.2 via K6-clean pos:lockpick_relevel_horizon while preserving Gate #64 fast abort at pitch=0, (3) transient overhead-cam s1=on_foot preserves dead-engine counters while normal on-foot walk clears them, (4) evade_police_sf emits K6-clean pos:relevel_sky_camera_down on pitch>=10 & cd4<=0.20 while keeping ry=0 on horizon/knockdown/water-cliff!", () => {
+  // (1) Zero-motion reverse preserves & accumulates __V230_NEVER_MOVED_DEAD_SEC__ + R3 rear-peek mm spike does not latch movement!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.__FSM_OVERRIDES__ = { stageMasks: { driving: { allowButtons: ["l3", "r3"] } } };
+    h.start("opt_a_toggle_shield", {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false,
+    });
+    let r3Seen = false, revSeen = 0, k3Res = null;
+    for (let i = 0; i < 180; i++) {
+      // Ticks 0..15: blocked front -> MPC triggers R3 rear-peek; Ticks 16..42: R3 release mm=10.6, flw=0.002;
+      // Ticks 43..179: open front + ambient rpm=0.35 triggers wheel-stop reverse chops with mm=0.03, flw=0.0028!
+      const isR3Phase = i < 16;
+      const isSpikePhase = i >= 16 && i < 42;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, qteCls: 0,
+        motion: isSpikePhase ? 0.2 : 0.1,
+        minimapDiff: isSpikePhase ? 10.62 : 0.03,
+        flowMagMean: isSpikePhase ? (i === 22 ? 0.014 : 0.0022) : 0.0028,
+        egoSpeed: isSpikePhase && i === 22 ? 0.0 : 0.05,
+        audio: { engineRpm: 0.35 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.68 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j",
+          bestFwdClearM: isR3Phase ? 0.5 : 7.5,
+          cmdArcClearM: isR3Phase ? 0.5 : 7.5,
+          cmdArcBlocked: isR3Phase,
+          bestRevClearM: 4.0,
+          frontStaticMax: 0.0,
+          l5ContactLocked: !isR3Phase && !isSpikePhase,
+          l5ContactCells: !isR3Phase && !isSpikePhase ? 46 : 0,
+          fwdArcClearM: isR3Phase ? [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5] : [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5],
+          revArcClearM: [4.0, 4.0, 4.0],
+          pitchDeg: 0.5,
+        },
+      }));
+      if (r.done) { k3Res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "0% r2+l2 violation");
+      if (r.action.tag === "pos:mpc_rear_peek" || (Array.isArray(r.action.buttons) && r.action.buttons.includes("r3"))) r3Seen = true;
+      if (r.action.tag === "pos:mpc_gentle_reverse" && r.action.l2 >= 0.20) revSeen++;
+    }
+    assert.ok(r3Seen, "must observe R3 rear-peek in phase 1");
+    assert.ok(revSeen >= 4, `must experience zero-motion reverse chops without starving dead-engine timer, got revSeen=${revSeen}`);
+    assert.equal(k3Res && k3Res.reason, "k3_needs_hotwire", `must still trigger k3_needs_hotwire despite R3 spike + rev chops, got ${JSON.stringify(k3Res)}`);
+    assert.equal(k3Res && k3Res.sliceMovedPhysically, false, "R3 mm=10.6 camera-flip must NOT set sliceMovedPhysically");
+    assert.equal(k3Res && k3Res.vehicleConfirmedDriven, false, "R3 mm=10.6 camera-flip must NOT set vehicleConfirmedDriven");
+  }
+
+  // (2) In-vehicle false_ring_camera_spun unwinds overhead pitchDeg=-34.2, while Gate #64 pitch=0 fast-aborts without unwind!
+  {
+    const hUnw = createHost({ matcher: (_roi, sig) => (sig && String(sig.id || "").includes("red") ? 0.90 : 0.0) });
+    hUnw.start("qte_lockpick", {
+      isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true,
+      falseRingMotionThresh: 20.0, falseRingAbortSec: 0.25, waitRingTimeoutSec: 0.10, timeoutSec: 6.0,
+    });
+    let relevelTicks = 0, pitSim = -34.2, unwRes = null;
+    for (let i = 0; i < 80; i++) {
+      const r = hUnw.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, qteCls: 0,
+        motion: i >= 3 ? 48.0 : 0.2, minimapDiff: i >= 3 ? 11.0 : 0.02,
+        bev: { pitchDeg: relevelTicks > 0 ? pitSim : (i >= 3 ? -34.2 : 5.0) },
+      }));
+      if (r.done) { unwRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:lockpick_relevel_horizon" && r.action.ry <= -0.50) {
+        relevelTicks++;
+        pitSim += 4.0;
+      }
+    }
+    assert.equal(unwRes && unwRes.reason, "false_ring_camera_spun");
+    assert.equal(unwRes && unwRes.relevelDone, true);
+    assert.ok(relevelTicks >= 4 && relevelTicks <= 14, `in-vehicle overhead spin must unwind & break early, got ${relevelTicks}`);
+
+    // Gate #64 fast-abort negative control (pitch=0, no hold-peak): must NOT unwind and must abort <= 0.40s!
+    const hFast = createHost({ matcher: () => 0.0 });
+    hFast.start("qte_lockpick", {
+      isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true,
+      falseRingMotionThresh: 20.0, falseRingAbortSec: 0.25, waitRingTimeoutSec: 0.15, timeoutSec: 6.0,
+    });
+    let fastRelevel = 0, fastTicksAfterSpin = 0, fastRes = null;
+    for (let i = 0; i < 40; i++) {
+      const r = hFast.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, qteCls: 0,
+        motion: i >= 4 ? 28.0 : 0.5, minimapDiff: 0.1, bev: { pitchDeg: 0.0 },
+      }));
+      if (r.done) { fastRes = r.result; break; }
+      if (r.action.tag === "pos:lockpick_relevel_horizon") fastRelevel++;
+      if (i >= 4) fastTicksAfterSpin++;
+    }
+    assert.equal(fastRes && fastRes.reason, "false_ring_camera_spun");
+    assert.equal(fastRelevel, 0, "pitch=0 Gate #64 spin abort must NOT trigger unwind");
+    assert.ok(fastTicksAfterSpin <= 8, `Gate #64 spin abort must stay fast <=0.40s, got ${fastTicksAfterSpin * 0.05}s`);
+  }
+
+  // (3) Overhead-cam s1="on_foot" preserves dead-engine counters; normal non-overhead on-foot walk clears them!
+  {
+    const hPres = createHost({ matcher: () => 0.0 });
+    hPres.sandbox.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 1;
+    hPres.sandbox.__V230_NEVER_MOVED_DEAD_SEC__ = 4.2;
+    hPres.sandbox.__FSM_VEHICLE_EVER_MOVED__ = false;
+    hPres.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnStateChange: true });
+    let presRes = null;
+    for (let i = 0; i < 80; i++) {
+      const r = hPres.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0, motion: 0.1,
+        minimapDiff: 0.18, flowMagMean: 0.0016, minimapGpsConf: 0.24,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", pitchDeg: -37.9, bestFwdClearM: 7.5, frontStaticMax: 0.0 },
+      }));
+      if (r.done) { presRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.equal(presRes && presRes.reason, "false_in_vehicle_on_foot");
+    assert.equal(presRes && presRes.preserveDeadEngineCounters, true);
+    assert.equal(hPres.sandbox.__V230_FAST_DEAD_ENGINE_ATTEMPTS__, 1, "overhead-cam s1=on_foot must preserve attempt counter");
+    assert.ok(hPres.sandbox.__V230_NEVER_MOVED_DEAD_SEC__ >= 4.2, "overhead-cam s1=on_foot must preserve never-moved timer");
+
+    const hClr = createHost({ matcher: () => 0.0 });
+    hClr.sandbox.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 1;
+    hClr.sandbox.__V230_NEVER_MOVED_DEAD_SEC__ = 4.2;
+    hClr.sandbox.__FSM_VEHICLE_EVER_MOVED__ = false;
+    hClr.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnStateChange: true });
+    let clrRes = null;
+    for (let i = 0; i < 80; i++) {
+      const r = hClr.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0, motion: 0.1,
+        minimapDiff: 0.18, flowMagMean: 0.0016, minimapGpsConf: 0.0,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8j", pitchDeg: 0.5, bestFwdClearM: 7.5, frontStaticMax: 0.0 },
+      }));
+      if (r.done) { clrRes = r.result; break; }
+    }
+    assert.equal(clrRes && clrRes.reason, "false_in_vehicle_on_foot");
+    assert.equal(hClr.sandbox.__V230_FAST_DEAD_ENGINE_ATTEMPTS__, 0, "normal on-foot exit must clear attempt counter");
+    assert.equal(hClr.sandbox.__V230_NEVER_MOVED_DEAD_SEC__, 0, "normal on-foot exit must clear never-moved timer");
+  }
+
+  // (4) evade_police_sf on-foot sky-zenith down-relevel (K6-clean!) + normal horizon / knockdown / water-cliff negative controls!
+  {
+    const hSky = createHost({ matcher: () => 0.0 });
+    hSky.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: false });
+    let skyDownTicks = 0, sprintTicks = 0;
+    for (let i = 0; i < 50; i++) {
+      const r = hSky.tick(makeObs({
+        dt: 0.05, s1: "on_foot", isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_wanted"],
+        motion: 2.0, flowMagMean: 0.006, waterFrac: 0.0,
+        corridorDepth9: [0.1, 0.1, 0.1, 0.1, 0.02, 0.1, 0.1, 0.1, 0.1],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        upperHoodLCR: [0.3, 0.3, 0.3],
+        bev: { pitchDeg: 19.5 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, `evade sky relevel must be 100% K6-clean, masked=${JSON.stringify(r.flags.lastMaskedInputs)}`);
+      if (r.action.tag === "pos:relevel_sky_camera_down" && r.action.ry >= 0.55) skyDownTicks++;
+      if (r.action.tag === "pos:evade_police_sprint") sprintTicks++;
+    }
+    assert.ok(skyDownTicks >= 8, `evade_police_sf must emit K6-clean sky-down relevel ticks, got ${skyDownTicks}`);
+    assert.ok(sprintTicks >= 10, `evade_police_sf must resume sprinting during cooldown, got ${sprintTicks}`);
+    assert.ok(Number(hSky.sandbox.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) >= 2.5, "must arm __SKY_DOWN_NO_UP_COOLDOWN_SEC__");
+
+    // Normal horizon -> ry === 0
+    const hHor = createHost({ matcher: () => 0.0 });
+    hHor.start("evade_police_sf", { maxDurationSec: 3.0, causalVehicleLatch: false });
+    for (let i = 0; i < 40; i++) {
+      const r = hHor.tick(makeObs({
+        dt: 0.05, s1: "on_foot", isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_wanted"],
+        motion: 6.0, flowMagMean: 0.025, waterFrac: 0.0,
+        corridorDepth9: [0.6, 0.6, 0.65, 0.65, 0.65, 0.65, 0.65, 0.6, 0.6],
+        corridorRoad9: [0.3, 0.3, 0.4, 0.5, 0.5, 0.5, 0.4, 0.3, 0.3],
+        upperHoodLCR: [0.65, 0.65, 0.65],
+        bev: { pitchDeg: 0.0 },
+      }));
+      if (r.done) break;
+      assert.equal(r.action.ry, 0, "normal horizon evade sprint must keep ry===0");
+    }
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

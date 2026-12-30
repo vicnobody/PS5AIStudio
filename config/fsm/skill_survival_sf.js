@@ -1368,6 +1368,8 @@
     let evadeGrapplePinSec = 0.0;
     let evadeGrappleCdSec = 0.0;
     let evadeOcrGrappleCdSec = 0.0;
+    let evadeSkyZenithSec = 0.0;
+    let evadeSkyRelevelCdSec = 0.0;
     let lastMode = "on_foot";
 
     while (elapsed < maxDurationSec) {
@@ -3710,6 +3712,80 @@
             evadeGrapplePinSec = Math.max(0.0, evadeGrapplePinSec - dt * 1.5);
           }
         }
+        // FSM v230y (#2756 P0 #2 — E326 c06 D7B sky-zenith camera lock during `pos:evade_police_sprint` cure!):
+        // When on-foot police sprint stares at sky zenith (`pitchDeg >= 10.0° && cd4 <= 0.20`) continuously for `>= 0.45s`
+        // (excluding knockdown & waterfront cliffs!), emit a crisp `0.50s` K6-clean down-relevel (`stage: "qte_lockpick"`,
+        // `tag: "pos:relevel_sky_camera_down"`, `ry: +0.65`, breaking early at `pitchDeg <= 3.0° || cd4 >= 0.35`, `2.0s`
+        // cooldown) and arm `globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = 3.0` so horizon restores cleanly without K6 masks!
+        if (evadeSkyRelevelCdSec > 0) {
+          evadeSkyRelevelCdSec = Math.max(0.0, evadeSkyRelevelCdSec - dt);
+        }
+        const bevEvSky = (obs.bev && typeof obs.bev === "object")
+          ? obs.bev
+          : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
+        const pitchEvSky = (bevEvSky && bevEvSky.pitchDeg !== undefined && bevEvSky.pitchDeg !== null && Number.isFinite(Number(bevEvSky.pitchDeg)))
+          ? Number(bevEvSky.pitchDeg)
+          : NaN;
+        const cd4EvSky = (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9 && Number.isFinite(Number(obs.corridorDepth9[4])))
+          ? Number(obs.corridorDepth9[4])
+          : 1.0;
+        const evadeSkyZenithNow = Boolean(
+          obs.s1 === "on_foot" &&
+          !isKnockedDownEvNow &&
+          !realWaterCliffNow &&
+          Number.isFinite(pitchEvSky) &&
+          pitchEvSky >= 10.0 &&
+          cd4EvSky <= 0.20
+        );
+        if (evadeSkyZenithNow && evadeSkyRelevelCdSec <= 0) {
+          evadeSkyZenithSec += dt;
+          if ((evadeSkyZenithSec + 1e-6) >= 0.45) {
+            evadeSkyZenithSec = 0.0;
+            evadeSkyRelevelCdSec = 2.0;
+            globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
+            let evSkyT = 0.0;
+            while (evSkyT < 0.50 - 1e-6 && elapsed < maxDurationSec) {
+              const curSkyObs = ctx.obs || {};
+              const curSkyS1 = String(curSkyObs.s1 || curSkyObs.s1State || "unknown");
+              if (curSkyS1 !== "on_foot") break;
+              if (C && typeof C.detectKnockdownStandUpOcr === "function" && C.detectKnockdownStandUpOcr(curSkyObs)) break;
+              const curSkyGeo = (C && typeof C.readMinimapGeoShield === "function") ? C.readMinimapGeoShield(curSkyObs) : null;
+              if (curSkyGeo && curSkyGeo.cliffActive && (Number(curSkyObs.waterFrac) || 0) >= 0.08) break;
+              globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0.65,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "qte_lockpick",
+                tag: "pos:relevel_sky_camera_down",
+              };
+              const esdt = stepDt(ctx.obs);
+              evSkyT += esdt;
+              elapsed += esdt;
+              const afterObs = ctx.obs || {};
+              const afterBev = (afterObs.bev && typeof afterObs.bev === "object")
+                ? afterObs.bev
+                : ((afterObs.bev25cm && typeof afterObs.bev25cm === "object") ? afterObs.bev25cm : null);
+              const afterPitch = (afterBev && afterBev.pitchDeg !== undefined && afterBev.pitchDeg !== null && Number.isFinite(Number(afterBev.pitchDeg)))
+                ? Number(afterBev.pitchDeg)
+                : NaN;
+              const afterCd4 = (Array.isArray(afterObs.corridorDepth9) && afterObs.corridorDepth9.length >= 9 && Number.isFinite(Number(afterObs.corridorDepth9[4])))
+                ? Number(afterObs.corridorDepth9[4])
+                : 0.0;
+              if (evSkyT >= 0.15 - 1e-6 && ((Number.isFinite(afterPitch) && afterPitch <= 3.0) || afterCd4 >= 0.35)) {
+                break;
+              }
+            }
+            continue;
+          }
+        } else if (!evadeSkyZenithNow) {
+          evadeSkyZenithSec = Math.max(0.0, evadeSkyZenithSec - dt * 2.0);
+        }
+
         // v195 (E221 c12@770..922 regression + real cop-tackle protection):
         // If knocked down (`X | 起身`) while evading police on foot, pulse rising-edge `cross` (`0.18s on / 0.12s off`)
         // via K6-clean `pos:knockdown_standup_flee` so Lucia stands right back up instead of getting cuffed on the ground!
