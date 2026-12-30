@@ -10694,6 +10694,145 @@ function runFixture63E322ClearanceHoldAndFloodedCar() {
   ]);
 }
 
+// =========================================================================
+// Gate 64: FSM v230v (#2725) — Verbatim E323 c04..c05 `gps_uturn_turn` L5
+//          Guardrail Pin `53s` Cure & E323 c02 `$4,275` V-STR Dead-Engine `(R)` Cure
+// =========================================================================
+function runFixture64E323GpsUturnL5PinAndDeadEngineRing() {
+  const rows = loadFixtureRows("64_e323_c04_gps_uturn_l5_pin_and_c02_dead_engine_rring.jsonl.gz");
+  const c04PinRows = rows.filter((r) => r._segment === "c04_gps_uturn_l5_pin");
+  const c02ShimmerRows = rows.filter((r) => r._segment === "c02_dead_engine_shimmer");
+  const c02WaitRows = rows.filter((r) => r._segment === "c02_wait_ring_miss");
+
+  const stats = {
+    rowsReplayed: rows.length,
+    c04UturnOnL5Ticks: 0,
+    c04FirstRevSec: 999,
+    c04RevTicks: 0,
+    c04MaxRevL2: 0,
+    c02FirstSweepSec: 999,
+    c02SweepTicks: 0,
+    c02PrematureWaitExit: false,
+    c02SpinAbortSec: 999,
+    c02SpinAbortOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 64A: Verbatim E323 c04..c05 guardrail pin (`l5=True/32..36, bfc=7.5, flw=0.002, mm=0.26..0.43, rpm=0.37..0.55`)
+  //           with active `gpsUturnNeeded: true` -> 0 `gps_uturn_turn` on L5 + clean `pos:mpc_gentle_reverse` in <= 2.5s!
+  {
+    const sb4 = createSandbox();
+    const g4 = sb4.skills.get("opt_a_toggle_shield")(sb4.ctx, {
+      durationSec: 20.0, causalVehicleLatch: true, exitOnStateChange: false,
+    });
+    let lastT = null, elapsedPin = 0;
+    for (let i = 0; i < c04PinRows.length; i++) {
+      const r = c04PinRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      elapsedPin += dt;
+      const obs = Object.assign({}, r, {
+        dt, s1: "in_vehicle", engineRunning: true,
+        gpsUturnNeeded: true, minimapGpsConf: 1.0,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 1.5),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb4.ctx.obs = obs;
+      const st = g4.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb4.sandbox, sb4.ctx, obs, st.value, stats);
+      const hasL5 = Boolean(r.bev25cm && (r.bev25cm.l5ContactLocked === true || Number(r.bev25cm.l5ContactCells || 0) >= 12));
+      if (hasL5 && act.tag === "pos:gps_uturn_turn") stats.c04UturnOnL5Ticks++;
+      if (act.tag === "pos:mpc_gentle_reverse" && Number(act.l2) >= 0.22 && Number(act.r2) === 0) {
+        if (stats.c04FirstRevSec > 900) stats.c04FirstRevSec = Number(elapsedPin.toFixed(2));
+        stats.c04RevTicks++;
+        if (Number(act.l2) > stats.c04MaxRevL2) stats.c04MaxRevL2 = Number(Number(act.l2).toFixed(3));
+      }
+    }
+  }
+
+  // Part 64B: Verbatim E323 c02 `$4,275 亞班尼 V-STR` (`rpm=0.0, mm=0.08..0.40, flw=0.0008..0.0036, mot=1.2..3.7`)
+  //           -> triggers in ~4.0s AND sweeps visible white `(R)` ring via `lockpick_sweep` (0 premature 0.41s exit!),
+  //           while non-ring chase-cam spin (`motion=28`) STILL aborts cleanly in <= 0.35s!
+  {
+    const sb2 = createSandbox();
+    const g2 = sb2.skills.get("opt_a_toggle_shield")(sb2.ctx, {
+      durationSec: 15.0, causalVehicleLatch: true, exitOnK3: true, exitOnStateChange: false,
+    });
+    const fullC02 = c02ShimmerRows.concat(c02WaitRows);
+    let lastT = null, elapsed2 = 0;
+    for (let i = 0; i < fullC02.length; i++) {
+      const r = fullC02[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      elapsed2 += dt;
+      const obs = Object.assign({}, r, {
+        dt, s1: "in_vehicle", engineRunning: false, qteCls: 0,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 1.5),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb2.ctx.obs = obs;
+      const st = g2.next();
+      if (st.done) {
+        if (stats.c02SweepTicks === 0) stats.c02PrematureWaitExit = true;
+        break;
+      }
+      const act = checkActionInvariants(sb2.sandbox, sb2.ctx, obs, st.value, stats);
+      if (act.tag === "lockpick_sweep" && (Math.abs(Number(act.rx || 0)) > 0.1 || Math.abs(Number(act.ry || 0)) > 0.1)) {
+        if (stats.c02FirstSweepSec > 900) stats.c02FirstSweepSec = Number(elapsed2.toFixed(2));
+        stats.c02SweepTicks++;
+      }
+    }
+
+    // Safety negative control: if no (R) ring is actually active and right stick spins chase cam (`motion=28`),
+    // `qte_lockpick` with `allowBlindIgnitionSweep:true` + `falseRingMotionThresh:20, falseRingAbortSec:0.25` aborts in <=0.4s!
+    const sbSp = createSandbox();
+    const gSp = sbSp.skills.get("qte_lockpick")(sbSp.ctx, {
+      isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true,
+      falseRingMotionThresh: 20.0, falseRingAbortSec: 0.25, waitRingTimeoutSec: 0.20, timeoutSec: 6.0,
+    });
+    let spSec = 0;
+    for (let k = 0; k < 40; k++) {
+      const r = c02WaitRows[k % c02WaitRows.length];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "in_vehicle", engineRunning: false, qteCls: 0, motion: k >= 4 ? 28.0 : 1.5 });
+      sbSp.ctx.obs = obs;
+      const st = gSp.next();
+      if (st.done) {
+        stats.c02SpinAbortSec = Number(spSec.toFixed(2));
+        stats.c02SpinAbortOk = Boolean(st.value && st.value.reason === "false_ring_camera_spun");
+        break;
+      }
+      checkActionInvariants(sbSp.sandbox, sbSp.ctx, obs, st.value, stats);
+      if (k >= 4) spSec += 0.05;
+    }
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture64E323GpsUturnL5PinAndDeadEngineRing();
+  evaluateGate("64", "E323 c04 gps_uturn L5 pin + c02 dead-eng (R) v230v", m, [
+    ["rowsReplayed >= 500", m.rowsReplayed >= 500, `got ${m.rowsReplayed}`],
+    ["c04UturnOnL5Ticks == 0", m.c04UturnOnL5Ticks === 0, `got ${m.c04UturnOnL5Ticks}`],
+    ["c04FirstRevSec <= 2.5", m.c04FirstRevSec <= 2.5, `got ${m.c04FirstRevSec}s`],
+    ["c04RevTicks >= 15", m.c04RevTicks >= 15, `got ${m.c04RevTicks}`],
+    ["c04MaxRevL2 <= 0.34", m.c04MaxRevL2 > 0 && m.c04MaxRevL2 <= 0.34, `got ${m.c04MaxRevL2}`],
+    ["c02FirstSweepSec <= 5.2", m.c02FirstSweepSec <= 5.2, `got ${m.c02FirstSweepSec}s`],
+    ["c02SweepTicks >= 15", m.c02SweepTicks >= 15, `got ${m.c02SweepTicks}`],
+    ["c02PrematureWaitExit == false", m.c02PrematureWaitExit === false, `got ${m.c02PrematureWaitExit}`],
+    ["c02SpinAbortOk == true", m.c02SpinAbortOk === true, `got ${m.c02SpinAbortOk}`],
+    ["c02SpinAbortSec <= 0.45", m.c02SpinAbortSec <= 0.45, `got ${m.c02SpinAbortSec}s`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -10825,6 +10964,8 @@ for (const r of results) {
     detail = `e321[${m.rowsReplayed}r] c04[lkUp=${m.c04LockWrongUpTicks},mzUp=${m.c04MazeWrongUpTicks}] d7b[dn=${m.d7bSkyDownTicks},up=${m.d7bWrongUpTicks},cd=${m.cooldownArmedSec}s,blk=${m.cooldownBlockedUpTicks},negOk=${m.openFloorNegUpTicks}] c06P[opt=${m.c06PauseOptTicks},L=${m.c06PauseBackToRailTicks},D=${m.c06PauseRailNavDownTicks},U=${m.c06PauseDpadUpTicks},X=${m.c06EnterMapCrossTicks}] s2[tu=${m.tugameScreenPauseOk},D=${m.stage2PauseDownTicks},X=${m.stage2ReenterCrossTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "63") {
     detail = `e322[${m.rowsReplayed}r] c06[1stRev=${m.c06FirstRevSec}s,maxH=${m.c06MaxHoldStreakSec}s,rev=${m.c06RevTicks},maxL2=${m.c06MaxRevL2},rep2=${m.c06RepeatAfter2AttRevTicks}] c03[wTri=${m.c03WaterCellsBailTriTicks}@${m.c03WaterCellsBailSec}s,sw=${m.c03PostBailInWaterOk},ocrTri=${m.c03OcrInVehBailTriTicks},neg=${m.dryAndBridgeNegTriTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "64") {
+    detail = `e323[${m.rowsReplayed}r] c04[utL5=${m.c04UturnOnL5Ticks},1stRev=${m.c04FirstRevSec}s,rev=${m.c04RevTicks},L2=${m.c04MaxRevL2}] c02[swp=${m.c02SweepTicks}@${m.c02FirstSweepSec}s,prem=${m.c02PrematureWaitExit},spinAb=${m.c02SpinAbortOk}@${m.c02SpinAbortSec}s] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

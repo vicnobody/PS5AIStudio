@@ -38187,6 +38187,153 @@ test("FSM v230u (#2716 E322 c06 2.0s mpc_clearance_hold -> mpc_gentle_reverse Es
   }
 });
 
+test("FSM v230v (#2725 E323 c04..c05 gps_uturn_turn l5ContactLocked Guardrail Pin Cure & c02 Dead-Engine Shimmer + White (R) Ignition Sweep): (1) gpsUturnActive NEVER overwrites l5ContactLocked/mpc_clearance_hold and stalled guardrail pin breaks into 1.8s pos:mpc_gentle_reverse in <=2.5s (preserving open-street U-turns!), (2) dead-engine mm=0.16..0.33 shimmer + rpm=0 triggers in ~4s & sweeps visible white (R) ring via allowBlindIgnitionSweep:true (with 0.25s spin abort on non-ring cars, disjoint from E302 c07 wheel-stop rpm>=0.093, and preserving Gate #56 zero blind spin on normal steal_car!)", () => {
+  // (1a) gpsUturnActive + l5ContactLocked (l5c=32) + bfc=7.5 MUST NOT emit pos:gps_uturn_turn & MUST reverse in <=2.5s!
+  {
+    const hPin = createHost({ matcher: () => 0.0 });
+    hPin.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, exitOnStateChange: false });
+    let uturnOnL5Ticks = 0, firstRevSec = null, revTicks = 0;
+    for (let i = 0; i < 90; i++) {
+      const r = hPin.tick(makeObs({
+        dt: 0.05, tSec: 65.0 + i * 0.05, s1: "in_vehicle", engineRunning: true,
+        gpsUturnNeeded: true, minimapGpsConf: 1.0, minimapNavSteer: -1.0,
+        minimapDiff: 0.30, flowMagMean: 0.0022, motion: 1.5,
+        audio: { engineRpm: 0.55 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.72 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j",
+          l5ContactLocked: true, l5ContactCells: 32,
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+          fwdArcClearM: [6.5, 7.0, 7.5, 7.5, 7.5, 7.0, 6.5],
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+          frontStaticMax: 0.0, minTtcSec: 99, egoSpeed: 0.0, staticCells: 200,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.equal(r.action.r2 > 0 && r.action.l2 > 0, false);
+      if (r.action.tag === "pos:gps_uturn_turn") uturnOnL5Ticks++;
+      if (r.action.tag === "pos:mpc_gentle_reverse" && r.action.l2 >= 0.28 && r.action.r2 === 0) {
+        if (firstRevSec === null) firstRevSec = Number((i * 0.05).toFixed(2));
+        revTicks++;
+      }
+    }
+    assert.equal(uturnOnL5Ticks, 0, `gps_uturn_turn must NEVER overwrite l5ContactLocked=true, got ${uturnOnL5Ticks}`);
+    assert.ok(firstRevSec !== null && firstRevSec <= 2.50, `guardrail l5 pin must escape into mpc_gentle_reverse in <=2.5s, got ${firstRevSec}s`);
+    assert.ok(revTicks >= 15, `expected sustained 1.8s reverse burst, got ${revTicks}`);
+
+    // Negative control: moving open-street U-turn (no l5ContactLocked, flow=0.025, mm=4.0) STILL fires pos:gps_uturn_turn!
+    const hOpenUt = createHost({ matcher: () => 0.0 });
+    hOpenUt.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, exitOnStateChange: false });
+    let openUtTicks = 0, openUtRevTicks = 0;
+    for (let i = 0; i < 65; i++) {
+      const r = hOpenUt.tick(makeObs({
+        dt: 0.05, tSec: i * 0.05, s1: "in_vehicle", engineRunning: true,
+        gpsUturnNeeded: true, minimapGpsConf: 1.0, minimapNavSteer: -1.0,
+        minimapDiff: 4.5, flowMagMean: 0.028, motion: 8.0, roadFrac: 0.55,
+        audio: { engineRpm: 0.55 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j",
+          l5ContactLocked: false, l5ContactCells: 0,
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+          fwdArcClearM: [6.5, 7.0, 7.5, 7.5, 7.5, 7.0, 6.5],
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+          frontStaticMax: 0.0, minTtcSec: 99, egoSpeed: 4.0, staticCells: 80,
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:gps_uturn_turn") openUtTicks++;
+      if (r.action.tag === "pos:mpc_gentle_reverse") openUtRevTicks++;
+    }
+    assert.ok(openUtTicks >= 10, `moving open-street U-turn must still fire pos:gps_uturn_turn, got ${openUtTicks}`);
+    assert.equal(openUtRevTicks, 0, `moving open-street U-turn must emit 0 false reverse ticks, got ${openUtRevTicks}`);
+  }
+
+  // (2a) Dead-engine shimmer (mm=0.26, flw=0.001, rpm=0.0, mot=2.2) triggers in ~4.0s & sweeps (R) ring cleanly!
+  {
+    const hDead = createHost({ matcher: () => 0.0 });
+    hDead.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, exitOnK3: true, exitOnStateChange: false });
+    let waitRingTicks = 0, sweepTicks = 0, firstSweepSec = null;
+    for (let i = 0; i < 160; i++) {
+      const r = hDead.tick(makeObs({
+        dt: 0.05, tSec: i * 0.05, s1: "in_vehicle", engineRunning: false, qteCls: 0,
+        minimapDiff: 0.26, flowMagMean: 0.0011, motion: 2.2,
+        audio: { engineRpm: 0.0 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j",
+          l5ContactLocked: false, l5ContactCells: 0,
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+          fwdArcClearM: [6.5, 7.0, 7.5, 7.5, 7.5, 7.0, 6.5],
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+          frontStaticMax: 0.0, minTtcSec: 99, egoSpeed: 0.0, staticCells: 120,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "lockpick_wait_ring") waitRingTicks++;
+      if (r.action.tag === "lockpick_sweep" && (Math.abs(r.action.rx) > 0.1 || Math.abs(r.action.ry) > 0.1)) {
+        if (firstSweepSec === null) firstSweepSec = Number((i * 0.05).toFixed(2));
+        sweepTicks++;
+      }
+      if (sweepTicks >= 12) break;
+    }
+    assert.ok(firstSweepSec !== null && firstSweepSec <= 5.2, `dead-engine mm=0.26 shimmer must enter (R) lockpick_sweep in <=5.2s, got ${firstSweepSec}s (wait=${waitRingTicks})`);
+    assert.ok(sweepTicks >= 12, `confirmed dead-engine must sweep (R) ring via allowBlindIgnitionSweep:true, got ${sweepTicks}`);
+
+    // (2b) Fast-shimmer stale engineRunning:true (`mm=0.28, flw=0.0012, mot=0.25, rpm=0.04`) fires `fastDeadEngineHotwire` in ~4s!
+    const hFast = createHost({ matcher: () => 0.0 });
+    hFast.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, exitOnK3: true, exitOnStateChange: false });
+    let fastRes = null, fastSec = null;
+    for (let i = 0; i < 110; i++) {
+      const r = hFast.tick(makeObs({
+        dt: 0.05, tSec: i * 0.05, s1: "in_vehicle", engineRunning: true, qteCls: 0,
+        minimapDiff: 0.28, flowMagMean: 0.0012, motion: 0.25,
+        audio: { engineRpm: 0.04 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j",
+          l5ContactLocked: false, l5ContactCells: 0,
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+          fwdArcClearM: [6.5, 7.0, 7.5, 7.5, 7.5, 7.0, 6.5],
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+          frontStaticMax: 0.0, minTtcSec: 99, egoSpeed: 0.0, staticCells: 120,
+        },
+      }));
+      if (r.done) { fastRes = r.result; fastSec = Number((i * 0.05).toFixed(2)); break; }
+    }
+    assert.equal(fastRes && fastRes.reason, "k3_needs_hotwire", `shimmer stale-engineRunning dead engine must fire k3_needs_hotwire, got ${JSON.stringify(fastRes)}`);
+    assert.equal(fastRes && fastRes.fastDeadEngineHotwire, true);
+    assert.ok(fastSec !== null && fastSec <= 4.6, `expected <=4.6s trigger, got ${fastSec}s`);
+
+    // (2c) Negative control: E302 c07 running-engine wheel-stop (`rpm=0.25, flw=0.0066, mot=0.73, mm=0.12`) MUST NOT false-trigger dead engine!
+    const hWs = createHost({ matcher: () => 0.0 });
+    hWs.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true, exitOnStateChange: false });
+    let wsRevTicks = 0, wsDeadK3 = false;
+    for (let i = 0; i < 90; i++) {
+      const r = hWs.tick(makeObs({
+        dt: 0.05, tSec: i * 0.05, s1: "in_vehicle", engineRunning: true, qteCls: 0,
+        minimapDiff: 0.12, flowMagMean: 0.0066, motion: 0.73,
+        audio: { engineRpm: 0.25 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8j",
+          l5ContactLocked: false, l5ContactCells: 0,
+          cmdArcBlocked: false, cmdArcClearM: 7.5, bestFwdClearM: 7.5,
+          fwdArcClearM: [6.5, 7.0, 7.5, 7.5, 7.5, 7.0, 6.5],
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+          frontStaticMax: 0.0, minTtcSec: 99, egoSpeed: 0.0, staticCells: 120,
+        },
+      }));
+      if (r.done) { if (r.result && r.result.reason === "k3_needs_hotwire") wsDeadK3 = true; break; }
+      if (r.action.tag === "pos:mpc_gentle_reverse") wsRevTicks++;
+    }
+    assert.equal(wsDeadK3, false, "running-engine wheel-stop (rpm=0.25, flw=0.0066) must NOT false-trigger dead-engine k3_needs_hotwire!");
+    assert.ok(wsRevTicks >= 10, `running-engine wheel-stop must still reverse off snag, got ${wsRevTicks}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

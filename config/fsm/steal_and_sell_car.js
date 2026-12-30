@@ -8254,10 +8254,20 @@
             let solvedByRing = false;
             let lpCamSpunRunningCar = false;
             if (!isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && ((driveRes && (driveRes.openHoodDeadEngine || driveRes.fastDeadEngineHotwire)) || isTopdownHotwireActive(ctx))) {
-              // v181-no-false-lockpick-in-running-car (#1532 E211 c15): Enable 20.0 chase-cam spin guard (`0.45s`) so
-              // an unexpected `qte_lockpick` inside an already-running car aborts in 0.45s instead of spinning for 12s!
+              // v181 + FSM v230v (#2725 P0 #2b — E323 c02 `$4,275 亞班尼 V-STR` missed white `(R)` ring cure!):
+              // On confirmed dead-engine hotwire (`openHoodDeadEngine || fastDeadEngineHotwire`), allow `(R)` ignition
+              // sweep (`allowBlindIgnitionSweep: true`) guarded by `falseRingMotionThresh: 20.0, falseRingAbortSec: 0.25`
+              // so side-view white `(R)` rings ignite cleanly (and non-ring cars still abort in 0.25s to ○ hotwire!).
               const lpIgn = yield* safeCall(ctx, "qte_lockpick", Object.assign(
-                { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: false, falseRingMotionThresh: 20.0, falseRingAbortSec: 0.25, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
+                {
+                  isIgnitionAttempt: true,
+                  exitOnInVehicle: false,
+                  allowBlindIgnitionSweep: Boolean(driveRes && (driveRes.openHoodDeadEngine || driveRes.fastDeadEngineHotwire)),
+                  falseRingMotionThresh: 20.0,
+                  falseRingAbortSec: 0.25,
+                  waitRingTimeoutSec: 0.6,
+                  timeoutSec: 12.0,
+                },
                 (c.steal && c.steal.lockpick) || {}
               ));
               if (lpIgn && lpIgn.ok) {

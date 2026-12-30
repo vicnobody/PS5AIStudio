@@ -477,6 +477,7 @@
     let fastWallPinRevLeftSec = 0.0;
     let fastWallPinRevSteer = 0.0;
     let fastWallPinCooldownSec = 0.0;
+    let gpsUturnPinSec = 0.0;
 
     // FSM v230i (#2531 E311 P0 + #2524 Flipped Car Exit + In-Vehicle Turn-Peek Camera Sweeps)
     let onFootSettleWaitSec = 0.0;
@@ -580,6 +581,7 @@
       bayHomingLockedSec = 0.0;
       lastBayDestAgeSec = 999.0;
       garageRollInCommitUsedSec = 0.0;
+      gpsUturnPinSec = 0.0;
     }
 
     function clearAllVehicleAndDeadEngineLatches() {
@@ -1524,25 +1526,26 @@
       const bevBfcDead = bev ? readFinite(bev.bestFwdClearM, 0.0) : 0.0;
       const bevFsDead = bev ? readFinite(bev.frontStaticMax, 1.0) : 1.0;
       const bevRevDead = bev ? readFinite(bev.bestRevClearM, 99.0) : 99.0;
-      // FSM v230q (#2673 P0 #2 — E318 c02..c04 100s dead-engine K2 stall cure!):
-      // When commanding forward throttle (`r2 >= 0.20`) on a wide-open forward corridor (`bfc >= 4.0m`, `fs < 0.25`,
-      // `!cmdArcBlocked`) with ZERO real displacement (`mmDiff < 0.05 && flowMag < 0.004 && motion < 0.30`) for `>= 4.0s`
-      // and engine NOT genuinely confirmed running/revving (`obs.engineRunning !== true || !everMovedLatch || rpm < 0.45`),
-      // immediately invoke `k3_needs_hotwire` (`engineNotRunningNeedHotwire: true`, bounded <= 2 attempts/car -> `dead_engine_bailout`)
-      // instead of wasting 100s waiting for 2x `K2_ZERO_MOTION_STOP`! Strictly disjoint from E302 c07 wheel-stop (`flw=0.0066, mot=0.73`).
+      // FSM v230q (#2673 P0 #2) + FSM v230v (#2725 P0 #2 — E323 c02 `$4,275 亞班尼 V-STR` `mm=0.16..0.33` shimmer cure!):
+      // Relax `mmDiff < 0.05` -> `< 0.50` when `flowMag < 0.0035 && motion < 0.50` (and `!hasAudioRpmDead || rpm < 0.08`,
+      // strictly disjoint from `E302 c07` wheel-stop `rpm >= 0.093, flw=0.0066, mot=0.73`!) while keeping `silentRpmDeadEngineNow`
+      // routing through `deadEngineEligible -> qte_lockpick(allowBlindIgnitionSweep:true)` (preserving Gate #44A `c03LockpickCalled`)!
+      const fastDeadZeroOrShimmerNow = Boolean(
+        (hasMm && mmDiff < 0.05 && hasFlow && flowMag < 0.004 && motion < 0.30) ||
+        (hasMm && mmDiff < 0.50 && hasFlow && flowMag < 0.0035 && motion < 0.50 && (!hasAudioRpmDead || Number(audDeadNow.engineRpm) < 0.08))
+      );
       const fastDeadEngineZeroFlowNow = Boolean(
         s1 === "in_vehicle" &&
         !wantedNow &&
         !blueFlashLatched &&
         !inCloseBayNoLockpick &&
+        !silentRpmDeadEngineNow &&
         prevFwdR2 >= 0.20 &&
         bev &&
         bevBfcDead >= 4.0 &&
         bevFsDead < 0.25 &&
         bev.cmdArcBlocked !== true &&
-        hasMm && mmDiff < 0.05 &&
-        hasFlow && flowMag < 0.004 &&
-        motion < 0.30 &&
+        fastDeadZeroOrShimmerNow &&
         (obs.engineRunning !== true || !everMovedLatch || (hasAudioRpmDead && Number(audDeadNow.engineRpm) < 0.45))
       );
       if ((hasMm && mmDiff >= 1.2) || (hasFlow && flowMag >= 0.012)) {
@@ -1587,10 +1590,10 @@
       const deadEngineEligible = Boolean(
         s1 === "in_vehicle" &&
         hasMm &&
-        mmDiff < (openRoadImmobileSitEligible ? 0.55 : 0.25) &&
+        mmDiff < (openRoadImmobileSitEligible ? 0.55 : (silentRpmDeadEngineNow ? 0.50 : 0.25)) &&
         !wantedNow &&
         !blueFlashLatched && (
-          silentRpmDeadEngineNow ||
+          (silentRpmDeadEngineNow && (mmDiff < 0.25 || !hasFlow || flowMag < 0.0045)) ||
           openRoadImmobileSitEligible || (
             !inCloseBayNoLockpick && (
               (engineExplicitOff && (activePedalCmd || !everMovedLatch) && (!everMovedLatch || obs.engineRunning === false)) ||
@@ -1605,9 +1608,9 @@
         deadEngineStallSec += dt;
         const nextTotalDeadSec = (Number(globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__) || 0.0) + dt;
         globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = nextTotalDeadSec;
-        const deadThreshSec = (engineExplicitOff || silentRpmDeadEngineNow)
-          ? 4.5
-          : (openRoadImmobileSitEligible ? 5.5 : 7.5);
+        const deadThreshSec = silentRpmDeadEngineNow
+          ? 4.0
+          : (engineExplicitOff ? 4.5 : (openRoadImmobileSitEligible ? 5.5 : 7.5));
         if ((deadEngineStallSec + 1e-6) >= deadThreshSec) {
           const attemptsNow = Math.max(
             Number(globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__) || 0,
@@ -1626,10 +1629,15 @@
           globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = attemptsNow + 1;
           deadEngineStallSec = 0.0;
           resetMotionStates();
+          // FSM v230v (#2725 P0 #2b — E323 c02 `$4,275 亞班尼 V-STR` missed side-view white `(R)` ring cure!):
+          // On a CONFIRMED dead engine (`4.0s+` zero displacement with pedal down & `rpm <= 0.06` / engine off), enable
+          // `allowBlindIgnitionSweep: true` (guarded by `falseRingMotionThresh: 20.0, falseRingAbortSec: 0.25`!) so
+          // a visible white `(R)` ring missed by VisionV31 sweeps cleanly to ignition instead of exiting in 0.41s!
+          // Normal post-boarding in `steal_car.js` stays `allowBlindIgnitionSweep: false` (Gate #56 preserved 100%!).
           const hwDead = yield* ctx.call("qte_lockpick", {
             isIgnitionAttempt: true,
             exitOnInVehicle: false,
-            allowBlindIgnitionSweep: false,
+            allowBlindIgnitionSweep: true,
             falseRingMotionThresh: 20.0,
             falseRingAbortSec: 0.25,
             waitRingTimeoutSec: 0.45,
@@ -2243,6 +2251,61 @@
             (bev && (bev.cmdArcBlocked === true || bevBfc < 5.0))
           )
         );
+        const hasL5ContactSup = Boolean(
+          bev && (bev.l5ContactLocked === true || readFinite(bev.l5ContactCells, 0) >= 12)
+        );
+        // FSM v230v (#2725 P0 #1 — E323 c04..c05 `53s` guardrail/palm pin under `gps_uturn_turn` + `l5ContactLocked`):
+        // Whenever engine IS running (`engineRunningForPin`) and forward throttle (`prevFwdR2 >= 0.20`) stalls
+        // (`flow < 0.006 && mm < 1.0`) for `>= 2.0s` while `gpsUturnActive || hasL5ContactSup`, break immediately into
+        // a clean `1.8s` `pos:mpc_gentle_reverse` (`l2=0.30, r2=0`) instead of pushing into the low guardrail for 53s!
+        const gpsUturnOrL5PinNow = Boolean(
+          effectivelySeated &&
+          engineRunningForPin &&
+          obs.engineRunning !== false &&
+          !fastDeadEngineZeroFlowNow &&
+          !silentRpmDeadEngineNow &&
+          !(hasMm && mmDiff < 0.05 && motion < 0.30) &&
+          (!hasAudioRpmDead || Number(audDeadNow.engineRpm) >= 0.12) &&
+          !wantedNow &&
+          !blueFlashLatched &&
+          !inCloseBayNoLockpick &&
+          !isActualBayHoming &&
+          audioBurnoutRevLeftSec <= 0 &&
+          wheelStopRevLeftSec <= 0 &&
+          fastWallPinRevLeftSec <= 0 &&
+          holdFreezeFwdLeftSec <= 0 &&
+          closeRoofCreepLeftSec <= 0 &&
+          prevFwdR2 >= 0.20 &&
+          hasFlow && flowMag < 0.006 &&
+          (!hasMm || mmDiff < 1.0) &&
+          (gpsUturnActive || hasL5ContactSup)
+        );
+        if ((hasMm && mmDiff >= 1.5) || (hasFlow && flowMag >= 0.014)) {
+          gpsUturnPinSec = 0.0;
+        } else if (gpsUturnOrL5PinNow) {
+          gpsUturnPinSec += dt;
+          if ((gpsUturnPinSec + 1e-6) >= 2.00 && fastWallPinCooldownSec <= 0) {
+            const revClrU = bev ? readFinite(bev.bestRevClearM, 0.0) : 0.0;
+            if (revClrU >= 2.0 && readFinite(sharedRev.cumSec, 0.0) < revSoftLimit && readFinite(sharedRev.burstCooldownSec, 0.0) <= 1e-6) {
+              gpsUturnPinSec = 0.0;
+              gpsUturnStreakSec = 0.0;
+              fastWallPinSec = 0.0;
+              fastWallPinCooldownSec = 6.0;
+              wheelStopSnagSec = 0.0;
+              wheelStopRevCooldownSec = Math.max(wheelStopRevCooldownSec, 6.0);
+              fastWallPinRevSteer = (bev && readFinite(bev.rightClearM, 0) >= readFinite(bev.leftClearM, 0)) ? -0.55 : 0.55;
+              fastWallPinRevLeftSec = Math.max(0.0, 1.80 - dt);
+              act.lx = fastWallPinRevSteer;
+              act.r2 = 0.0;
+              act.l2 = 0.30;
+              act.buttons = [];
+              act.tag = "pos:mpc_gentle_reverse";
+            }
+          }
+        } else {
+          gpsUturnPinSec = Math.max(0.0, gpsUturnPinSec - dt * 1.5);
+        }
+
         const fastWallPinNow = Boolean(
           effectivelySeated &&
           engineRunningForPin &&
@@ -2572,11 +2635,28 @@
           mpcTag === "pos:mpc_rev_stop" ||
           mpcTag === "pos:mpc_rev_brake"
         );
-        if (gpsUturnActive && !isMpcRevOrPeek && bevBfc >= 5.5 && bevCmdClr >= 5.5 && !(bev && bev.cmdArcBlocked === true)) {
+        // FSM v230v (#2725 P0 #1 — E323 c04..c05 `53s` guardrail pin cure):
+        // NEVER let post-MPC `gpsUturnActive` throttle floor overwrite `l5ContactLocked` (`l5ContactCells >= 12`)
+        // or `pos:mpc_clearance_hold`! Preserves open-street Gate #34 / Gate #59 U-turns 100%!
+        if (
+          gpsUturnActive &&
+          !isMpcRevOrPeek &&
+          !hasL5ContactSup &&
+          act.tag !== "pos:mpc_clearance_hold" &&
+          bevBfc >= 5.5 &&
+          bevCmdClr >= 5.5 &&
+          !(bev && bev.cmdArcBlocked === true)
+        ) {
           act.l2 = 0.0;
           act.r2 = Math.min(0.34, Math.max(act.r2, 0.28));
           act.tag = "pos:gps_uturn_turn";
-        } else if (gpsUturnActive && !isMpcRevOrPeek && act.l2 <= 0.05) {
+        } else if (
+          gpsUturnActive &&
+          !isMpcRevOrPeek &&
+          !hasL5ContactSup &&
+          act.tag !== "pos:mpc_clearance_hold" &&
+          act.l2 <= 0.05
+        ) {
           act.r2 = Math.min(act.r2, 0.34);
           if (act.r2 > 0.01) act.tag = "pos:gps_uturn_turn";
         }
