@@ -292,6 +292,8 @@
         rejectedNonSedanOrOwn = true;
       }
     }
+    const allCandidates = [];
+    let primaryCandidate = null;
     if (pt.present === true && !isMovingFast) {
       // Pit Stop 90 (#865/#868 Direct User Iron Laws #1 & #2):
       // ONLY steal regular sellable SEDANS! Hard-skip oversized commercial trucks/buses, yellow heavy equipment,
@@ -306,23 +308,21 @@
         const estW = clamp(Math.sqrt(area * 1.25), 0.09, 0.55);
         const estH = clamp(estW * 0.72, 0.07, 0.42);
         const conf = clamp(0.72 + (1.0 - dist) * 0.24, 0.72, 0.96);
-        return {
-          target: {
-            cx: screenCx,
-            cy: 0.58,
-            w: estW,
-            h: estH,
-            area: area,
-            conf: conf,
-            box: [round4(screenCx), 0.58, round4(estW), round4(estH), round4(conf)],
-            source: "stage53_parked_car",
-          },
-          onlyFastPassBy: false,
-          rejectedNonSedanOrOwn: false,
+        primaryCandidate = {
+          cx: screenCx,
+          cy: 0.58,
+          w: estW,
+          h: estH,
+          area: area,
+          dist: dist,
+          conf: conf,
+          box: [round4(screenCx), 0.58, round4(estW), round4(estH), round4(conf)],
+          source: "stage53_parked_car",
         };
+        allCandidates.push(primaryCandidate);
       }
     }
-    // Fallback scan of `obs.traffic.cars[]` for any stationary sellable sedan candidate!
+    // Fallback & multi-car candidate scan of `obs.traffic.cars[]` for ALL stationary sellable sedan candidates!
     let hasProminentDisallowedCar = false;
     if (tr && Array.isArray(tr.cars)) {
       let bestCar = null;
@@ -362,10 +362,36 @@
         if (car.isSedanCandidate !== true) continue;
         if (isTinyGlassReflection(car.area, car.cx)) continue;
         const d = Number.isFinite(Number(car.dist)) ? Number(car.dist) : 0.6;
+        const rawCxC = Number.isFinite(Number(car.cx)) ? clamp(Number(car.cx), -1.0, 1.0) : 0.0;
+        const screenCxC = clamp(0.50 + 0.50 * rawCxC, 0.06, 0.94);
+        const areaC = clamp(Number(car.area) || 0.035, 0.008, 0.65);
+        const distC = clamp(d, 0.0, 1.0);
+        const estWC = clamp(Math.sqrt(areaC * 1.25), 0.09, 0.55);
+        const estHC = clamp(estWC * 0.72, 0.07, 0.42);
+        const confC = clamp(0.74 + (1.0 - distC) * 0.22, 0.74, 0.96);
+        allCandidates.push({
+          cx: screenCxC,
+          cy: 0.58,
+          w: estWC,
+          h: estHC,
+          area: areaC,
+          dist: distC,
+          conf: confC,
+          box: [round4(screenCxC), 0.58, round4(estWC), round4(estHC), round4(confC)],
+          source: "stage53_parked_car",
+        });
         if (d < bestDist) {
           bestDist = d;
           bestCar = car;
         }
+      }
+      if (primaryCandidate) {
+        return {
+          target: primaryCandidate,
+          candidates: allCandidates,
+          onlyFastPassBy: false,
+          rejectedNonSedanOrOwn: false,
+        };
       }
       if (bestCar) {
         const rawCx = Number.isFinite(Number(bestCar.cx)) ? clamp(Number(bestCar.cx), -1.0, 1.0) : 0.0;
@@ -382,20 +408,30 @@
             w: estW,
             h: estH,
             area: area,
+            dist: dist,
             conf: conf,
             box: [round4(screenCx), 0.58, round4(estW), round4(estH), round4(conf)],
             source: "stage53_parked_car",
           },
+          candidates: allCandidates,
           onlyFastPassBy: false,
           rejectedNonSedanOrOwn: false,
         };
       }
+    } else if (primaryCandidate) {
+      return {
+        target: primaryCandidate,
+        candidates: allCandidates,
+        onlyFastPassBy: false,
+        rejectedNonSedanOrOwn: false,
+      };
     }
     if (hasProminentDisallowedCar) {
       rejectedNonSedanOrOwn = true;
     }
     return {
       target: null,
+      candidates: allCandidates,
       onlyFastPassBy: Boolean(isMovingFast && pt.present !== true),
       rejectedNonSedanOrOwn: rejectedNonSedanOrOwn,
       glassReflectionBlocked: Boolean(sawGlassReflectionVeto || zeroRoadStorefrontGlassNow),
@@ -589,13 +625,17 @@
     // Effective apparent size combines bounding-box area and full-frame vehicle semantic fraction
     const effArea = Math.max(track.emaArea, vehFrac * 0.55, lowerVeh * 0.70);
 
-    // Gentle camera centering (strictly bounded within [-maxCamRx, +maxCamRx], zero wild spin, decayed during dropout)
+    // Gentle camera centering (strictly bounded within [-maxCamRx, +maxCamRx], zero wild spin;
+    // FSM v230j: keep steering camera cleanly toward world-anchored sticky car across brief occlusions!)
     const camErr = track.emaCx - 0.50;
     let rawRx = Math.abs(camErr) < params.camDeadband
       ? 0.0
       : clamp(params.camKp * camErr, -params.maxCamRx, params.maxCamRx);
     if (track.dropoutSec > 0) {
-      rawRx *= clamp(1.0 - (track.dropoutSec / Math.max(params.dropoutHoldSec, 0.10)), 0.0, 0.55);
+      const holdDenom = track.stickyCarActive ? Math.max(params.dropoutHoldSec, 3.5) : Math.max(params.dropoutHoldSec, 0.10);
+      const minGain = track.stickyCarActive ? 0.45 : 0.0;
+      const maxGain = track.stickyCarActive ? 0.85 : 0.55;
+      rawRx *= clamp(1.0 - (track.dropoutSec / holdDenom), minGain, maxGain);
     }
     const smoothRx = round4(clamp(0.62 * rawRx + 0.38 * (Number(prevRx) || 0), -params.maxCamRx, params.maxCamRx));
 
@@ -855,7 +895,7 @@
       return { ok: false, reason: "shadow_bypass_timeout", bypassed: true, elapsedSec: round3(shadowElapsed) };
     }
 
-    // Smoothed EMA target tracker state
+    // Smoothed EMA target tracker state + FSM v230j (#2543) World-Anchored Sticky Car Lock
     const track = {
       locked: false,
       source: "none",
@@ -870,6 +910,13 @@
       dropoutSec: 0.0,
       dropoutCount: 0,
       dipStreak: 0,
+      stickyCarActive: false,
+      stickyCarFwdM: 0.0,
+      stickyCarLatM: 0.0,
+      stickyCarTtlSec: 0.0,
+      stickyCarDropoutSec: 0.0,
+      stickyCarFastGoneSec: 0.0,
+      stickyCarLabel: "Sellable Car",
     };
     let courtyardNoRoadSec = 0.0;
 
@@ -1070,17 +1117,132 @@
       return null;
     }
 
+    function estimateCandidateWorldPos(det) {
+      const cx = clamp(Number(det && det.cx !== undefined ? det.cx : 0.50), 0.04, 0.96);
+      const area = clamp(Number(det && det.area !== undefined ? det.area : 0.04), 0.005, 0.70);
+      const hasDist = det && det.dist !== undefined && det.dist !== null && Number.isFinite(Number(det.dist));
+      const distM = hasDist
+        ? clamp(2.0 + clamp(Number(det.dist), 0.0, 1.0) * 20.0, 2.0, 24.0)
+        : clamp(2.6 / Math.sqrt(Math.max(area, 0.006)), 2.0, 24.0);
+      const bear = clamp((cx - 0.50) * 2.0, -1.0, 1.0) * 0.66;
+      return {
+        fwdM: round4(Math.max(1.2, distM * Math.cos(bear))),
+        latM: round4(distM * Math.sin(bear)),
+        distM: round4(distM),
+      };
+    }
+
+    function clearStickyCar() {
+      track.stickyCarActive = false;
+      track.stickyCarTtlSec = 0.0;
+      track.stickyCarDropoutSec = 0.0;
+      track.stickyCarFastGoneSec = 0.0;
+    }
+
+    function predictedStickyCx() {
+      if (!track.stickyCarActive) return clamp(track.emaCx, 0.04, 0.96);
+      const bear = Math.atan2(track.stickyCarLatM, Math.max(0.8, track.stickyCarFwdM));
+      return clamp(0.50 + (bear / 0.66) * 0.50, 0.04, 0.96);
+    }
+
+    function anchorOrUpdateStickyCar(det, isInitialLock) {
+      if (!det) return;
+      const pos = estimateCandidateWorldPos(det);
+      const label = det.source === "stage53_parked_car" ? "Sellable Car" : "Target Car";
+      if (isInitialLock || !track.stickyCarActive) {
+        track.stickyCarActive = true;
+        track.stickyCarFwdM = pos.fwdM;
+        track.stickyCarLatM = pos.latM;
+        track.stickyCarTtlSec = 4.0;
+        track.stickyCarDropoutSec = 0.0;
+        track.stickyCarFastGoneSec = 0.0;
+        track.stickyCarLabel = label;
+      } else {
+        track.stickyCarFwdM = round4(track.stickyCarFwdM + 0.35 * (pos.fwdM - track.stickyCarFwdM));
+        track.stickyCarLatM = round4(track.stickyCarLatM + 0.35 * (pos.latM - track.stickyCarLatM));
+        track.stickyCarTtlSec = 4.0;
+        track.stickyCarDropoutSec = 0.0;
+        track.stickyCarFastGoneSec = 0.0;
+        if (det.source === "stage53_parked_car") track.stickyCarLabel = "Sellable Car";
+      }
+    }
+
+    function predictStickyCarMotion(curObs, cmdLy, cmdRx, dtStep) {
+      if (!track.stickyCarActive || dtStep <= 0) return;
+      const oNow = curObs && typeof curObs === "object" ? curObs : {};
+      const bNow = readObsBevLock(oNow);
+      const hasEgoS = oNow.egoSpeed !== undefined && oNow.egoSpeed !== null && Number.isFinite(Number(oNow.egoSpeed));
+      const egoS = hasEgoS ? Math.max(0.0, Number(oNow.egoSpeed)) : 0.0;
+      const motS = Number(oNow.motionEma !== undefined && oNow.motionEma !== null ? oNow.motionEma : oNow.motion) || 0.0;
+      const hasFlowS = oNow.flowMagMean !== undefined && oNow.flowMagMean !== null && Number.isFinite(Number(oNow.flowMagMean));
+      const flowS = hasFlowS ? Number(oNow.flowMagMean) : 0.0;
+      const movingPhys = Boolean(
+        (hasEgoS && egoS > 0.01) ||
+        motS >= 0.35 ||
+        (hasFlowS && flowS >= 0.008) ||
+        (!hasEgoS && !hasFlowS && motS <= 0 && cmdLy <= -0.20)
+      );
+      let stepFwdM = 0.0;
+      if (movingPhys && cmdLy <= -0.20) {
+        const spdMps = (hasEgoS && egoS > 0.01) ? clamp(egoS * 18.0, 0.8, 4.5) : clamp(-cmdLy * 3.2, 0.8, 3.6);
+        stepFwdM = spdMps * dtStep;
+      }
+      const visYaw = (bNow && bNow.visualYawRadS !== undefined && bNow.visualYawRadS !== null && Number.isFinite(Number(bNow.visualYawRadS)))
+        ? Number(bNow.visualYawRadS)
+        : NaN;
+      const flowYaw = (oNow.flowYawRate !== undefined && oNow.flowYawRate !== null && Number.isFinite(Number(oNow.flowYawRate)))
+        ? Number(oNow.flowYawRate)
+        : NaN;
+      const measuredYaw = (Number.isFinite(visYaw) && Math.abs(visYaw) >= 0.03 && Math.abs(visYaw) <= 3.0)
+        ? visYaw
+        : ((Number.isFinite(flowYaw) && Math.abs(flowYaw) >= 0.03 && Math.abs(flowYaw) <= 3.0) ? flowYaw : NaN);
+      const yawRate = Number.isFinite(measuredYaw)
+        ? measuredYaw
+        : (Number(cmdRx) || 0.0) * 1.35;
+      const dYaw = yawRate * dtStep;
+      const cosY = Math.cos(-dYaw);
+      const sinY = Math.sin(-dYaw);
+      const sFwd = track.stickyCarFwdM - stepFwdM;
+      const sLat = track.stickyCarLatM;
+      track.stickyCarFwdM = round4(clamp(sFwd * cosY - sLat * sinY, -3.0, 28.0));
+      track.stickyCarLatM = round4(clamp(sFwd * sinY + sLat * cosY, -16.0, 16.0));
+    }
+
+    function associateStickyCarCandidate(cands) {
+      if (!track.stickyCarActive || !Array.isArray(cands) || cands.length === 0) return null;
+      const predCx = predictedStickyCx();
+      let bestCand = null;
+      let bestDistM = 1e9;
+      let bestDCx = 1e9;
+      for (let i = 0; i < cands.length; i++) {
+        const cand = cands[i];
+        if (!cand || typeof cand !== "object") continue;
+        const pos = estimateCandidateWorldPos(cand);
+        const dWorldM = Math.hypot(pos.fwdM - track.stickyCarFwdM, pos.latM - track.stickyCarLatM);
+        const dCx = Math.abs(Number(cand.cx) - predCx);
+        if (dWorldM <= 4.5 || dCx <= 0.25) {
+          if (dWorldM < bestDistM - 0.15 || (Math.abs(dWorldM - bestDistM) <= 0.15 && dCx < bestDCx)) {
+            bestDistM = dWorldM;
+            bestDCx = dCx;
+            bestCand = cand;
+          }
+        }
+      }
+      return bestCand;
+    }
+
     function lockOrUpdateTrack(det, dt, alphaOverride) {
-      const alpha = !track.locked
+      const wasLocked = track.locked;
+      const alpha = !wasLocked
         ? 1.0
         : (alphaOverride !== undefined ? alphaOverride : resolveLiveConfig().emaAlpha);
       const prevCx = track.emaCx;
       track.emaCx = clamp(prevCx + alpha * (det.cx - prevCx), 0.0, 1.0);
       track.emaCy = clamp(track.emaCy + alpha * (det.cy - track.emaCy), 0.0, 1.0);
-      track.emaW = track.locked ? (track.emaW + alpha * (det.w - track.emaW)) : det.w;
-      track.emaH = track.locked ? (track.emaH + alpha * (det.h - track.emaH)) : det.h;
-      track.emaArea = track.locked ? (track.emaArea + alpha * (det.area - track.emaArea)) : det.area;
-      if (track.locked && dt > 1e-4) {
+      track.emaW = wasLocked ? (track.emaW + alpha * (det.w - track.emaW)) : det.w;
+      track.emaH = wasLocked ? (track.emaH + alpha * (det.h - track.emaH)) : det.h;
+      track.emaArea = wasLocked ? (track.emaArea + alpha * (det.area - track.emaArea)) : det.area;
+      if (wasLocked && dt > 1e-4) {
         const instVel = clamp((track.emaCx - prevCx) / dt, -2.5, 2.5);
         track.emaVelCx = clamp(0.55 * track.emaVelCx + 0.45 * instVel, -2.5, 2.5);
       } else {
@@ -1091,6 +1253,7 @@
       if (det.conf > track.peakConf) track.peakConf = det.conf;
       track.lastBox = det.box.slice();
       track.dropoutSec = 0.0;
+      anchorOrUpdateStickyCar(det, !wasLocked);
     }
 
     function evaluateDockCondition(obs, corridor, o, dt) {
@@ -4897,81 +5060,124 @@
       }
 
       // ---------------------------------------------------------------------
-      // Phase 2: approach_flank
+      // Phase 2: approach_flank (FSM v230j: World-Anchored Sticky Car Lock!)
       // ---------------------------------------------------------------------
       if (phase === "approach_flank") {
         const s53App = parseStage53ParkedCar(obs);
-        const vehNow = s53App.target || (s53App.onlyFastPassBy ? null : parseNearestVeh(obs, o.maintainConfMin));
-        if (vehNow) {
-          lockOrUpdateTrack(vehNow, dtProbe, o.emaAlpha);
+        const C_pcAppPre = globalThis.__FSM_DRIVING_CORE__;
+        const pcAppPre = (C_pcAppPre && typeof C_pcAppPre.readPersonalCarMinimap === "function") ? C_pcAppPre.readPersonalCarMinimap(obs) : null;
+        const ownCarCloseApp = Boolean(pcAppPre && pcAppPre.visible && pcAppPre.distNorm < 0.38);
+        const isCandOwnCarApp = (cand) => {
+          if (!ownCarCloseApp || !cand) return false;
+          const bC = clamp((Number(cand.cx) - 0.50) * 2.0, -1.0, 1.0);
+          return Math.abs(bC - pcAppPre.bearing) < 0.45;
+        };
+        const allCandsApp = [];
+        if (Array.isArray(s53App.candidates) && s53App.candidates.length > 0) {
+          for (let ciA = 0; ciA < s53App.candidates.length; ciA++) {
+            const cA = s53App.candidates[ciA];
+            if (cA && !isCandOwnCarApp(cA)) allCandsApp.push(cA);
+          }
+        } else if (s53App.target && !isCandOwnCarApp(s53App.target)) {
+          allCandsApp.push(s53App.target);
+        }
+        const nvApp = (s53App.onlyFastPassBy || s53App.rejectedNonSedanOrOwn || s53App.glassReflectionBlocked)
+          ? null
+          : parseNearestVeh(obs, o.maintainConfMin);
+        if (nvApp && !isCandOwnCarApp(nvApp)) allCandsApp.push(nvApp);
+        const dipCont = (o.enableDepthDipLock && track.source === "road_depth_dip" && !s53App.onlyFastPassBy && !s53App.rejectedNonSedanOrOwn)
+          ? findRoadEdgeDepthDip(obs, corridor, { dipMinDelta: o.dipMinDelta * 0.85 })
+          : null;
+        if (dipCont && Math.abs(dipCont.cx - track.emaCx) <= 0.24 && !isCandOwnCarApp(dipCont)) {
+          allCandsApp.push(dipCont);
+        }
+
+        const matchedSticky = (track.stickyCarActive && track.stickyCarTtlSec > 0)
+          ? associateStickyCarCandidate(allCandsApp)
+          : (allCandsApp.length > 0 ? allCandsApp[0] : null);
+
+        if (matchedSticky) {
+          lockOrUpdateTrack(matchedSticky, dtProbe, o.emaAlpha);
         } else {
-          const dipCont = (o.enableDepthDipLock && track.source === "road_depth_dip")
-            ? findRoadEdgeDepthDip(obs, corridor, { dipMinDelta: o.dipMinDelta * 0.85 })
-            : null;
-          if (dipCont && Math.abs(dipCont.cx - track.emaCx) <= 0.24) {
-            lockOrUpdateTrack(dipCont, dtProbe, o.emaAlpha * 0.7);
+          if (track.dropoutSec === 0.0) {
+            track.dropoutCount += 1;
+          }
+          track.dropoutSec += dtProbe;
+          track.stickyCarDropoutSec += dtProbe;
+          track.stickyCarTtlSec = Math.max(0.0, track.stickyCarTtlSec - dtProbe);
+          track.emaVelCx *= 0.65;
+          if (track.stickyCarActive) {
+            const predCxNow = predictedStickyCx();
+            track.emaCx = clamp(0.70 * track.emaCx + 0.30 * predCxNow, 0.04, 0.96);
+          }
+          if (s53App.onlyFastPassBy && (Number(obs.vehFrac) || 0) < 0.04) {
+            track.stickyCarFastGoneSec += dtProbe;
           } else {
-            if (track.dropoutSec === 0.0) {
-              track.dropoutCount += 1;
+            track.stickyCarFastGoneSec = Math.max(0.0, track.stickyCarFastGoneSec - dtProbe * 2.0);
+          }
+          const vehFracHold = (obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0.07) ||
+            (obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0.05);
+          const stickyExpireSec = (c.dropoutHoldSec !== undefined)
+            ? o.dropoutHoldSec
+            : (track.stickyCarActive ? 3.5 : o.dropoutHoldSec);
+          const stickyLostNow = Boolean(
+            track.stickyCarFastGoneSec >= 0.80 ||
+            ((track.dropoutSec > stickyExpireSec || (track.stickyCarActive && track.stickyCarTtlSec <= 0.0)) && !vehFracHold)
+          );
+          if (stickyLostNow) {
+            track.locked = false;
+            clearStickyCar();
+            track.dropoutSec = 0.0;
+            track.dipStreak = 0;
+            snagStuckSec = 0.0;
+            snagEscapeLeftSec = 0.0;
+            if (reacquires < o.maxReacquires) {
+              reacquires += 1;
+              sweepDir = track.emaCx >= 0.50 ? 1.0 : -1.0;
+              sweepPhaseSec = 0.0;
+              phase = "acquire_target";
+              continue;
             }
-            track.dropoutSec += dtProbe;
-            track.emaVelCx *= 0.65;
-            const vehFracHold = (obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0.07) ||
-              (obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0.05);
-            if (track.dropoutSec > o.dropoutHoldSec && !vehFracHold) {
-              track.locked = false;
-              track.dropoutSec = 0.0;
-              track.dipStreak = 0;
-              snagStuckSec = 0.0;
-              snagEscapeLeftSec = 0.0;
-              if (reacquires < o.maxReacquires) {
-                reacquires += 1;
-                sweepDir = track.emaCx >= 0.50 ? 1.0 : -1.0;
-                sweepPhaseSec = 0.0;
-                phase = "acquire_target";
-                continue;
-              }
-              return {
-                ok: false,
-                reason: "target_lost",
-                finalVehBox: track.lastBox,
-                trackedTarget: {
-                  source: track.source,
-                  emaCx: round4(track.emaCx),
-                  emaCy: round4(track.emaCy),
-                  emaArea: round4(track.emaArea),
-                  peakConf: round4(track.peakConf),
-                  dropoutCount: track.dropoutCount,
-                },
-                stats: {
-                  elapsedSec: round3(totalElapsed),
-                  acquireSec: round3(acquireSec),
-                  approachSec: round3(approachSec),
-                  sidestepTicks: sidestepTicks,
-                  reacquires: reacquires,
-                },
-              };
-            }
+            return {
+              ok: false,
+              reason: "target_lost",
+              finalVehBox: track.lastBox,
+              trackedTarget: {
+                source: track.source,
+                emaCx: round4(track.emaCx),
+                emaCy: round4(track.emaCy),
+                emaArea: round4(track.emaArea),
+                peakConf: round4(track.peakConf),
+                dropoutCount: track.dropoutCount,
+              },
+              stats: {
+                elapsedSec: round3(totalElapsed),
+                acquireSec: round3(acquireSec),
+                approachSec: round3(approachSec),
+                sidestepTicks: sidestepTicks,
+                reacquires: reacquires,
+              },
+            };
           }
         }
 
         const snagActive = snagEscapeLeftSec > 0.0;
         // Pit Stop 90 (#867/#868): If locked target is aligned with our own cyan-green personal car (< 0.38)
-        // OR Stage-5.6.1 classifies it as non-sedan/own-Red-SUV, unlock immediately & repel away!
-        const C_pcApp = globalThis.__FSM_DRIVING_CORE__;
-        const pcApp = (C_pcApp && typeof C_pcApp.readPersonalCarMinimap === "function") ? C_pcApp.readPersonalCarMinimap(obs) : null;
+        // OR Stage-5.6.1 classifies it as non-sedan/own-Red-SUV (and no valid sedan matched), unlock immediately & repel away!
+        const pcApp = pcAppPre;
         if (pcApp && pcApp.visible && pcApp.distNorm < 0.35) {
           globalThis.__PERSONAL_CAR_NEAR_BEFORE_BOARD_TS__ = (typeof Date !== "undefined" && Date.now) ? Date.now() : 1;
           globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 30;
         }
-        const s53AppCheck = parseStage53ParkedCar(obs);
-        const lockedBearApp = clamp((Number(track.cx) - 0.50) * 2.0, -1.0, 1.0);
+        const lockedBearApp = clamp((Number(track.emaCx) - 0.50) * 2.0, -1.0, 1.0);
         if (
-          s53AppCheck.rejectedNonSedanOrOwn ||
+          (!matchedSticky && s53App.rejectedNonSedanOrOwn) ||
           (pcApp && pcApp.visible && pcApp.distNorm < 0.38 && Math.abs(lockedBearApp - pcApp.bearing) < 0.45)
         ) {
           track.locked = false;
+          clearStickyCar();
           track.holdTicks = 0;
+          publishLockTargetBeacon(null);
           phase = "acquire_target";
           continue;
         }
@@ -5006,11 +5212,13 @@
           // Pit Stop 85 (#842 Fix 1 — Never board canal tour boats when waterAhead>=0.30 && roadAhead<=0.18!):
           if (geoApp.waterAhead >= 0.30 && mgRoadApp <= 0.18) {
             track.locked = false;
+            clearStickyCar();
             track.holdTicks = 0;
             ctrl.ly = Math.max(0.0, ctrl.ly);
           }
         } else if (!geoApp && waterEdgeMemorySec > 0.0) {
           track.locked = false;
+          clearStickyCar();
           track.holdTicks = 0;
           ctrl.lx = round4(lastWaterEdgeSafeSign * 0.85);
           ctrl.ly = 0.0;
@@ -5022,7 +5230,7 @@
         }
 
         frontierGoal = null;
-        const appCarBeacon = publishLockedCarBeacon(obs);
+        const appCarBeacon = track.locked ? publishLockedCarBeacon(obs) : publishLockTargetBeacon(null);
         const appYieldAct = {
           lx: ctrl.lx,
           ly: ctrl.ly,
@@ -5040,6 +5248,7 @@
         const dt = stepDt(ctx.obs);
         totalElapsed += dt;
         approachSec += dt;
+        predictStickyCarMotion(ctx.obs || obs, ctrl.ly, ctrl.rx, dt);
 
         // v143-pit168 (#1160/#1162 E168 c02..c07): Check universal frozen-body seated-under-canopy BEFORE
         // fenced_car_abort_pivot / wall_hug_pivot_escape so orbiting camera pivots never pre-empt the r2/l2 probe!
@@ -5131,6 +5340,7 @@
             approachNoGrowthSec = 0.0;
             marinaYachtStallSec = 0.0;
             track.locked = false;
+            clearStickyCar();
             track.holdTicks = 0;
             phase = "acquire_target";
             const lPitchRy = Number((0.65 * ledgePitchSign).toFixed(2));
@@ -5230,6 +5440,7 @@
           approachPeakSize = 0.0;
           ledgeTopDownStallSec = 0.0;
           track.locked = false;
+          clearStickyCar();
           track.holdTicks = 0;
           phase = "acquire_target";
           globalThis.__MARINA_YACHT_VETO_SEC__ = 22.0;

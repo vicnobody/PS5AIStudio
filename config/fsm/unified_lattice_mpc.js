@@ -1495,10 +1495,76 @@
       if (indoorGarage) clearR2Cap = Math.min(clearR2Cap, 0.28);
       if (tightStallCrawlActive) clearR2Cap = Math.min(clearR2Cap, 0.19);
 
+      // FSM v230j (#2545 P0 + Red-Team #2555 51x-lower-FP split — E312 c05 `dyn=180..286` + `leadCar` silver sedan cure!):
+      // Split strictly into in-lane (`|cx|<=0.38`, `dynCells>=120`) vs wide shoulder fender (`0.38<|cx|<=0.65`,
+      // `dynCells>=180 && width>=0.24`) requiring true `bev.dynCells` (NEVER map-wide `flashOccCarCells` or outer side `vp9`!)
+      // so clean boulevard cruise (`E312 c08`, opposite-lane cars `|cx|=0.45..0.68, w=0.05..0.10, dyn<80`) stays untouched!
+      const trMpc = o.traffic && typeof o.traffic === "object" ? o.traffic : null;
+      const leadMpc = trMpc && trMpc.leadCar && typeof trMpc.leadCar === "object" ? trMpc.leadCar : null;
+      const dynCellsMpc = readFinite(bev.dynCells, 0);
+      let hasFastClosingFrontTrackMpc = false;
+      for (let fti = 0; fti < tracks.length; fti++) {
+        const ftr = tracks[fti];
+        if (!ftr || ftr.phantomStaticFiltered) continue;
+        const ftLat = readFinite(ftr.lat !== undefined ? ftr.lat : ftr.x, 99.0);
+        const ftFwd = readFinite(ftr.fwd !== undefined ? ftr.fwd : ftr.y, 99.0);
+        const ftVy = readFinite(ftr.vFwd !== undefined ? ftr.vFwd : ftr.vy, 0.0);
+        if (ftFwd >= 3.0 && ftFwd <= 26.0 && Math.abs(ftLat) <= 4.5 && ftVy <= -8.0) {
+          hasFastClosingFrontTrackMpc = true;
+          break;
+        }
+      }
+      const movingFastForLeadMpc = Boolean(vMps >= 2.2 || (hasMmPreMpc && mmPreMpc >= 6.0));
+      const leadAbsCxMpc = (leadMpc && leadMpc.present === true) ? Math.abs(readFinite(leadMpc.cx, 9.0)) : 9.0;
+      const leadInLaneMpc = Boolean(leadMpc && leadMpc.present === true && leadAbsCxMpc <= 0.38);
+      const leadWideShoulderMpc = Boolean(leadMpc && leadMpc.present === true && leadAbsCxMpc > 0.38 && leadAbsCxMpc <= 0.65);
+      const leadDistMpc = (leadInLaneMpc || leadWideShoulderMpc) ? readFinite(leadMpc.dist, 1.0) : 1.0;
+      const leadCloseRateMpc = (leadInLaneMpc || leadWideShoulderMpc) ? readFinite(leadMpc.closingRate, 0.0) : 0.0;
+      const leadWidthMpc = (leadInLaneMpc || leadWideShoulderMpc) ? readFinite(leadMpc.width, 0.0) : 0.0;
+      const imminentInLaneLead = Boolean(
+        leadInLaneMpc &&
+        dynCellsMpc >= 120 && (
+          leadDistMpc <= 0.48 ||
+          (leadDistMpc <= 0.72 && leadWidthMpc >= 0.18 && (leadCloseRateMpc >= 0.08 || leadWidthMpc >= 0.26))
+        )
+      );
+      const imminentShoulderFenderLead = Boolean(
+        leadWideShoulderMpc &&
+        dynCellsMpc >= 180 &&
+        leadWidthMpc >= 0.24 && (
+          leadDistMpc <= 0.55 ||
+          (leadDistMpc <= 0.72 && (leadCloseRateMpc >= 0.08 || leadWidthMpc >= 0.28))
+        )
+      );
+      const imminentLeadCarBrake = Boolean(
+        !indoorGarage &&
+        movingFastForLeadMpc &&
+        (!urgentIntentMpc || leadDistMpc <= 0.50) &&
+        (imminentInLaneLead || imminentShoulderFenderLead)
+      );
+      const dynLeadCautionCap = Boolean(
+        !indoorGarage &&
+        !urgentIntentMpc &&
+        hasMmPreMpc && mmPreMpc >= 8.0 && (
+          (leadInLaneMpc && dynCellsMpc >= 120 && leadDistMpc <= 0.76 && (leadWidthMpc >= 0.14 || leadCloseRateMpc >= 0.04)) ||
+          (leadWideShoulderMpc && dynCellsMpc >= 180 && leadDistMpc <= 0.74 && leadWidthMpc >= 0.22) ||
+          (dynCellsMpc >= 180 && hasFastClosingFrontTrackMpc)
+        )
+      );
+      if (imminentLeadCarBrake) {
+        clearR2Cap = 0.0;
+      } else if (dynLeadCautionCap) {
+        clearR2Cap = Math.min(clearR2Cap, (mmPreMpc >= 11.0 && dynCellsMpc >= 180) ? 0.0 : 0.18);
+      }
+
       // Phase B 3-Point Mandatory Forward Commitment (outdoor lots only; indoor garage keeps <=0.28 crawl & walkedFlat=48!):
       const phaseBClearOk = grid ? (bestFwd.clearDist >= 3.0) : (bestFwd.clearDist >= 3.5 || outArcClearMpc >= 4.0);
       const inPhaseBCommit = Boolean(!indoorGarage && st.fwdCommitSec > 0 && !liveBevCmdBlocked225 && phaseBClearOk && bevBestFwdMpc >= 4.0);
-      if (vMps < -0.25) {
+      if (imminentLeadCarBrake) {
+        outR2 = 0.0;
+        outL2 = clamp(0.48 + 0.045 * Math.max(vMps, hasMmPreMpc ? mmPreMpc * 0.6 : 0.0), 0.48, 0.80);
+        outTag = "pos:mpc_speed_brake";
+      } else if (vMps < -0.25) {
         outR2 = (grid && effRevClearM < 1.5 && !liveBevCmdBlocked225)
           ? 0.35
           : ((!liveBevCmdBlocked225 && (bestFwd.clearDist >= 2.25 || outArcClearMpc >= 4.0)) ? Math.min(0.35, clearR2Cap) : 0.0);

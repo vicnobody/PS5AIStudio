@@ -1572,16 +1572,24 @@
           ? Number(CBF.SHARED_REV_15S_HARD_CAP_SEC)
           : 3.90;
 
-        // Lightweight summary-only fence-parallel steer hint ONLY when no 2D grid is present (Gates 25 & 33);
-        // when live 2D `grid112` is present, `bev_topo_planner.js` handles 100% of fence & garage routing natively!
+        // Fence-parallel detour breakout for summary-only frames (Gates 25 & 33) AND live 2D `grid112`
+        // when provably off-street inside an enclosed parking/hotel lot (`minimapGeo.landConf >= 0.30 &&
+        // minimapGeo.roadAhead < 0.35`, E312 c03..c07 4.5-min wrought-iron hotel fence cure — Gate #53!).
+        // Zero impact on Suite A/B (`mgNow === null`) or open boulevards (`roadAhead >= 0.45`, Gate #33)!
         const gridNow = typeof MPC.extractGrid === "function" ? MPC.extractGrid(bev) : null;
         const fdSt = getSummaryFenceDetourState();
         fdSt.clockSec = readFinite(fdSt.clockSec, 0.0) + dt;
         fdSt.revBursts = fdSt.revBursts.filter((ev) => (fdSt.clockSec - readFinite(ev && ev.t, -999)) <= 18.0);
         const mgNow = obs.minimapGeo && typeof obs.minimapGeo === "object" ? obs.minimapGeo : null;
+        const offStreetLotNow = Boolean(
+          mgNow &&
+          readFinite(mgNow.landConf, 0) >= 0.30 &&
+          readFinite(mgNow.roadAhead, 1.0) < 0.35
+        );
+        const fenceDetourEligible = Boolean(!gridNow || offStreetLotNow);
         const openStreetClear = Boolean(
           (mgNow && readFinite(mgNow.roadAhead, 0) >= 0.45 && roadFrac >= 0.20 && bevBfc >= 5.5 && bevCmdClr >= 4.5 && egoInfo.egoSpeed >= 0.10) ||
-          (bev && bev.cmdArcBlocked !== true && bevBfc >= 5.5 && bevCmdClr >= 5.5 && roadFrac >= 0.22 && egoInfo.egoSpeed >= 0.12)
+          (!offStreetLotNow && bev && bev.cmdArcBlocked !== true && bevBfc >= 5.5 && bevCmdClr >= 5.5 && roadFrac >= 0.22 && egoInfo.egoSpeed >= 0.12)
         );
         if (openStreetClear) {
           fdSt.cleanStreetSec = readFinite(fdSt.cleanStreetSec, 0.0) + dt;
@@ -1596,21 +1604,29 @@
         if (readFinite(fdSt.detourLeftSec, 0.0) > 0) {
           fdSt.detourLeftSec = Math.max(0.0, readFinite(fdSt.detourLeftSec, 0.0) - dt);
         }
-        if (!gridNow && !openStreetClear && readFinite(fdSt.detourLeftSec, 0.0) <= 0 && fdSt.revBursts.length >= 2) {
+        if (fenceDetourEligible && !openStreetClear && readFinite(fdSt.detourLeftSec, 0.0) <= 0 && fdSt.revBursts.length >= 2) {
           const lM = bev ? readFinite(bev.leftClearM, 0) : 0;
           const rM = bev ? readFinite(bev.rightClearM, 0) : 0;
           if (Math.max(lM, rM) >= 4.5 || bevBfc >= 5.5) {
-            fdSt.detourSign = rM > lM ? 1 : -1;
-            fdSt.detourLeftSec = 5.5;
+            if (gridNow && offStreetLotNow) {
+              // In an enclosed lot with live 112x64 grid, steer toward the clearly wider open flank or opposite the blocked fence GPS pull!
+              if (Math.abs(rM - lM) >= 0.75) fdSt.detourSign = rM > lM ? 1 : -1;
+              else if (Math.abs(navSteer) >= 0.25) fdSt.detourSign = navSteer < 0 ? 1 : -1;
+              else fdSt.detourSign = rM >= lM ? 1 : -1;
+              fdSt.detourLeftSec = 6.5;
+            } else {
+              fdSt.detourSign = rM > lM ? 1 : -1;
+              fdSt.detourLeftSec = 5.5;
+            }
             fdSt.detourArmedClockSec = fdSt.clockSec;
           }
         }
-        const summaryFenceDetourActive = Boolean(!gridNow && readFinite(fdSt.detourLeftSec, 0.0) > 0 && !openStreetClear);
+        const summaryFenceDetourActive = Boolean(fenceDetourEligible && readFinite(fdSt.detourLeftSec, 0.0) > 0 && !openStreetClear);
 
         const obsForMpc = Object.assign({}, obs, {
           dt: dt,
           s1: effectivelySeated ? "in_vehicle" : s1,
-          targetSteer: summaryFenceDetourActive ? (Number(fdSt.detourSign || 1) * 0.85) : navSteer,
+          targetSteer: summaryFenceDetourActive ? (Number(fdSt.detourSign || 1) * (gridNow ? 0.65 : 0.85)) : navSteer,
           egoSpeed: egoInfo.hasEgoField ? egoInfo.egoSpeed : readFinite(obs.egoSpeed, 0.0),
           extRevWinSec: readFinite(sharedRev.cumSec, 0.0),
           extRevBurstSec: readFinite(sharedRev.burstSec, 0.0),
@@ -1925,7 +1941,7 @@
         }
         if (isRevActNow) {
           if (!prevWasRevTick) stuckReversesInSlice++;
-          if (!gridNow && !prevRevActive && !openStreetClear && (fdSt.clockSec - readFinite(fdSt.lastBurstClockSec, -99)) >= 1.0) {
+          if (fenceDetourEligible && !prevRevActive && !openStreetClear && (fdSt.clockSec - readFinite(fdSt.lastBurstClockSec, -99)) >= 1.0) {
             fdSt.revBursts.push({ t: fdSt.clockSec });
             fdSt.lastBurstClockSec = fdSt.clockSec;
           }

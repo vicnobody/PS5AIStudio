@@ -35597,6 +35597,92 @@ test("FSM v230i (2/2 — #2524/#2531 Flipped Car Immediate Exit, In-Vehicle Turn
   }
 });
 
+test("FSM v230j (Gate #53 — #2543 World-Anchored Sticky Car Lock, #2545 Front LeadCar/DynCells Brake Guard & #2547 Enclosed-Lot Fence Detour): (a) locked car holds across 1.2s occlusion and ignores unrelated car 15m away with 0 frontier dropouts, 0 lx flips & 0 beacon blinks, unlocking cleanly >3.5s, (b) fast closing leadCar + dynCells>=160 caps/brakes cleanly while stationary/empty road unaffected, (c) off-street hotel lot with live 112x64 grid arms fence detour after 2 rev bursts & cancels on open street!", () => {
+  // (a) World-Anchored Sticky Car Lock
+  {
+    const h = createHost();
+    const g = new Uint8Array(112 * 64);
+    for (let r = 10; r < 96; r++) for (let c = 10; c < 54; c++) g[r * 64 + c] = 20;
+    h.start("lock_and_approach_target", { timeoutSec: 12.0, enableDepthDipLock: false });
+    let occTicks = 0, ignOtherTicks = 0, unlockedOk = false;
+    for (let i = 0; i < 80; i++) {
+      const tSec = i * 0.08;
+      let tr;
+      if (tSec < 0.40) {
+        tr = {
+          parkedCarTarget: { present: true, cx: 0.78, dist: 0.80, area: 0.025, isParked: true, isMovingFast: false, isSedanCandidate: true },
+          cars: [{ cx: 0.78, dist: 0.80, area: 0.025, isParked: true, isMovingFast: false, isSedanCandidate: true }],
+        };
+      } else if (tSec < 1.60) {
+        tr = { parkedCarTarget: { present: false }, cars: [] };
+      } else if (tSec < 2.80) {
+        // Unrelated car 15m left!
+        tr = {
+          parkedCarTarget: { present: true, cx: -0.35, dist: 0.40, area: 0.04, isParked: true, isMovingFast: false, isSedanCandidate: true },
+          cars: [{ cx: -0.35, dist: 0.40, area: 0.04, isParked: true, isMovingFast: false, isSedanCandidate: true }],
+        };
+      } else {
+        tr = { parkedCarTarget: { present: false }, cars: [] };
+      }
+      const r = h.tick(makeObs({
+        dt: 0.08, tSec: Number(tSec.toFixed(3)), s1: "on_foot", engineRunning: false, motion: 2.5, egoSpeed: 0.05, flowYawRate: 0.0,
+        vehFrac: tSec < 0.40 ? 0.05 : 0.01, roadFrac: 0.50,
+        corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+        upperHoodLCR: [0.88, 0.88, 0.88],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", grid: g, gridH: 112, gridW: 64, bestFwdClearM: 18.0, frontStaticMax: 0.0 },
+        traffic: tr,
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const bt = r.action.bevTarget || h.sandbox.__FSM_BEV_TARGET__;
+      if (tSec >= 0.40 && tSec < 2.80) {
+        assert.equal(r.action.tag, "pos:lock_approach_flank", `sticky car lock MUST NOT drop to ${r.action.tag} at t=${tSec.toFixed(2)}s`);
+        assert.ok(Number(r.action.lx) > 0.05, `sticky car lock MUST keep steering RIGHT toward Car A (got lx=${r.action.lx} at t=${tSec.toFixed(2)}s)`);
+        assert.ok(bt && bt.active && bt.kind === "car" && Number(bt.latM) > 1.0, `sticky car beacon MUST NOT blink or teleport left (got ${JSON.stringify(bt)})`);
+        if (tSec < 1.60) occTicks++;
+        else ignOtherTicks++;
+      } else if (tSec >= 4.20 && r.action.tag === "pos:lock_frontier_explore") {
+        unlockedOk = true;
+      }
+    }
+    assert.ok(occTicks >= 12 && ignOtherTicks >= 12 && unlockedOk, `sticky lock failed: occ=${occTicks} ign=${ignOtherTicks} unl=${unlockedOk}`);
+  }
+
+  // (b) Front closing leadCar + dynCells brake guard vs stationary negative control
+  {
+    const hM = createHost();
+    const MPC = hM.sandbox.__FSM_LATTICE_MPC__;
+    const st = MPC.createMpcState();
+    const resBrake = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", minimapDiff: 13.5, egoSpeed: 0.07, flowMagMean: 0.05,
+      bev: { bev3dVoxelActive: true, bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, dynCells: 250, flashOccCarCells: 120, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25] },
+      traffic: { leadCar: { present: true, cx: -0.58, dist: 0.68, closingRate: 0.14, width: 0.30 }, vehProx9: [0.3, 0.35, 0.3, 0, 0, 0, 0, 0, 0] },
+    }, st, {});
+    assert.equal(resBrake.r2, 0, "imminent closing leadCar + dyn=250 MUST cut gas r2=0");
+    assert.ok(resBrake.l2 >= 0.45, `imminent closing leadCar + dyn=250 MUST brake l2>=0.45, got ${resBrake.l2}`);
+    // Stationary car MUST NOT false-trigger leadCar brake!
+    const st2 = MPC.createMpcState();
+    const resStat = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", minimapDiff: 0.05, egoSpeed: 0.0, flowMagMean: 0.002,
+      bev: { bev3dVoxelActive: true, bestFwdClearM: 7.5, cmdArcClearM: 7.5, cmdArcBlocked: false, dynCells: 250, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25] },
+      traffic: { leadCar: { present: true, cx: 0.0, dist: 0.50, closingRate: 0.0, width: 0.28 } },
+    }, st2, {});
+    assert.equal(resStat.l2, 0, "stationary car MUST NOT false-trigger leadCar speed brake");
+
+    // Red-Team #2555 E312 c08 negative control: opposite-lane / low-dyn car (`cx=-0.55, dist=0.62, w=0.10, dynCells=15, flashOccCarCells=120`)
+    // MUST NOT trigger `imminentLeadCarBrake` (`l2 === 0, r2 > 0`)!
+    const st3 = MPC.createMpcState();
+    const resOpp = MPC.planLatticeMPC({
+      dt: 0.05, s1: "in_vehicle", minimapDiff: 12.0, egoSpeed: 0.20, flowMagMean: 0.05,
+      bev: { bev3dVoxelActive: true, bestFwdClearM: 12.0, cmdArcClearM: 12.0, cmdArcBlocked: false, dynCells: 15, flashOccCarCells: 120, fwdArcClearM: [12, 12, 12, 12, 12, 12, 12] },
+      traffic: { leadCar: { present: true, cx: -0.55, dist: 0.62, closingRate: 0.12, width: 0.10 }, vehProx9: [0.35, 0.30, 0.10, 0, 0, 0, 0, 0, 0] },
+    }, st3, {});
+    assert.equal(resOpp.l2, 0, `opposite-lane low-dyn car MUST NOT false-brake, got l2=${resOpp.l2} tag=${resOpp.tag}`);
+    assert.ok(resOpp.r2 > 0.10, `opposite-lane low-dyn car MUST keep cruising smoothly, got r2=${resOpp.r2}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

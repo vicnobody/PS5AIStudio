@@ -514,6 +514,22 @@
 
   function estimateCarTargetBeacon(obs, track) {
     if (!track || !track.locked) return null;
+    // FSM v230j (#2543): Prefer world-anchored sticky car coordinates when active so brief detector blinks
+    // or unrelated cars 15m away NEVER teleport or blink the 3D BEV car beacon!
+    if (
+      track.stickyCarActive === true &&
+      Number.isFinite(Number(track.stickyCarFwdM)) &&
+      Number.isFinite(Number(track.stickyCarLatM))
+    ) {
+      const labelSticky = track.stickyCarLabel || (track.source === "stage53_parked_car" ? "Sellable Car" : "Target Car");
+      return publishBevTarget({
+        active: true,
+        fwdM: Number(track.stickyCarFwdM),
+        latM: Number(track.stickyCarLatM),
+        kind: "car",
+        label: labelSticky,
+      });
+    }
     const cx = clamp(readFinite(track.emaCx, 0.5), 0.04, 0.96);
     const area = clamp(readFinite(track.emaArea, 0.04), 0.005, 0.70);
     const tr = obs && obs.traffic && typeof obs.traffic === "object" ? obs.traffic : null;

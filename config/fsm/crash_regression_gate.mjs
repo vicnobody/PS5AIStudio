@@ -7585,6 +7585,240 @@ function runFixture52E311SettleDeadlockFrontierBeaconFlipPeek() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 53 (FSM v230j — E312 Sticky World-Anchored Car Lock + c05 Dyn/LeadCar
+// Impact Guard + Enclosed Lot Perimeter Fence Detour on 112x64 Live Grid!)
+// ============================================================================
+function runFixture53E312StickyCarLockDynLeadFenceDetour() {
+  const rows = loadFixtureRows("53_e312_c01_car_hop_and_c05_dyn_lead_impact.jsonl.gz");
+  const hopARows = rows.filter((r) => r.segment === "c01_hop_a");
+  const hopBRows = rows.filter((r) => r.segment === "c01_hop_b");
+  const c05Rows = rows.filter((r) => r.segment === "c05_dyn_lead");
+  const stats = {
+    hopAMaxJumpM: 0.0,
+    hopBMaxJumpM: 0.0,
+    approachMissingBeaconTicks: 0,
+    maxLockedAbsRx: 0.0,
+    stickyHeldOcclusionTicks: 0,
+    stickyIgnoredOtherCarTicks: 0,
+    stickyFrontierDropouts: 0,
+    stickyWrongSignLxTicks: 0,
+    stickyBeaconBlinks: 0,
+    stickyUnlockedAfterExpiry: false,
+    c05LeadBrakeTicks: 0,
+    c05MaxR2DuringLeadClosing: 0.0,
+    c05FirstBrakeTSec: 999.0,
+    c08OppLaneFalseBrakeTicks: 0,
+    c08OppLaneCruiseOk: false,
+    lotGridDetourTicks: 0,
+    lotGridDetourSteerPos: 0,
+    lotGridDetourCancelledOnStreet: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function replayRealCarHopSlice(sliceRows, maxJumpKey) {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 20.0, enableDepthDipLock: true });
+    let lastT = null;
+    let prevCarBt = null;
+    let inLock = false;
+    for (let i = 0; i < sliceRows.length; i++) {
+      const r = sliceRows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: "on_foot",
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 2.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const bt = act.bevTarget || sandbox.__FSM_BEV_TARGET__ || null;
+      if (tg === "pos:lock_approach_flank" || tg === "pos:lock_sidestep_obstacle") {
+        if (!bt || bt.active !== true || bt.kind !== "car") {
+          stats.approachMissingBeaconTicks++;
+        } else {
+          if (inLock && prevCarBt) {
+            const jmp = Math.hypot(Number(bt.fwdM) - Number(prevCarBt.fwdM), Number(bt.latM) - Number(prevCarBt.latM));
+            if (jmp > stats[maxJumpKey]) stats[maxJumpKey] = Number(jmp.toFixed(2));
+          }
+          prevCarBt = bt;
+        }
+        inLock = true;
+        const absRx = Math.abs(Number(act.rx || 0));
+        if (absRx > stats.maxLockedAbsRx) stats.maxLockedAbsRx = Number(absRx.toFixed(3));
+      } else {
+        inLock = false;
+        prevCarBt = null;
+      }
+    }
+  }
+
+  replayRealCarHopSlice(hopARows, "hopAMaxJumpM");
+  replayRealCarHopSlice(hopBRows, "hopBMaxJumpM");
+
+  // Part 53B: Exact Vic #2543 2-car car-hopping stress test:
+  // Lock Car A at lat=+11m (cx=+0.78) -> 1.0s occlusion -> unrelated Car B appears 15m away at lat=-3m (cx=-0.30) for 1.5s ->
+  // MUST stay locked on Car A (0 frontier dropouts, 0 lx<0 flips, 0 beacon blinks) and unlock cleanly after >3.5s absence!
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const g = new Uint8Array(112 * 64);
+    for (let r = 10; r < 96; r++) for (let c = 10; c < 54; c++) g[r * 64 + c] = 20;
+    const gen = skills.get("lock_and_approach_target")(ctx, { timeoutSec: 12.0, enableDepthDipLock: false });
+    for (let i = 0; i < 85; i++) {
+      const tSec = i * 0.08;
+      let tr;
+      if (tSec < 0.40) {
+        tr = {
+          parkedCarTarget: { present: true, cx: 0.78, dist: 0.80, area: 0.025, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+          cars: [{ cx: 0.78, dist: 0.80, area: 0.025, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }],
+        };
+      } else if (tSec < 1.40) {
+        tr = { parkedCarTarget: { present: false }, cars: [] };
+      } else if (tSec < 2.90) {
+        tr = {
+          parkedCarTarget: { present: true, cx: -0.30, dist: 0.40, area: 0.04, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false },
+          cars: [{ cx: -0.30, dist: 0.40, area: 0.04, isParked: true, isMovingFast: false, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false }],
+        };
+      } else {
+        tr = { parkedCarTarget: { present: false }, cars: [] };
+      }
+      const obs = {
+        dt: 0.08, tSec: Number(tSec.toFixed(3)), s1: "on_foot", engineRunning: false, motion: 2.5, egoSpeed: 0.05, flowYawRate: 0.0,
+        vehFrac: tSec < 0.40 ? 0.05 : 0.01, roadFrac: 0.45,
+        corridorDepth9: [0.85, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9, 0.85, 0.85],
+        corridorRoad9: [0.6, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.6],
+        upperHoodLCR: [0.88, 0.88, 0.88],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8e", grid: g, gridH: 112, gridW: 64, bestFwdClearM: 18.0, frontStaticMax: 0.0 },
+        traffic: tr,
+      };
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const tg = String(act.tag || "");
+      const bt = act.bevTarget || sandbox.__FSM_BEV_TARGET__ || null;
+      if (tSec >= 0.40 && tSec < 2.90) {
+        if (tg === "pos:lock_frontier_explore") stats.stickyFrontierDropouts++;
+        if (Number(act.lx || 0) < -0.05) stats.stickyWrongSignLxTicks++;
+        if (!bt || bt.active !== true || bt.kind !== "car" || Number(bt.latM) <= 1.0) stats.stickyBeaconBlinks++;
+        if (tSec < 1.40 && tg === "pos:lock_approach_flank") stats.stickyHeldOcclusionTicks++;
+        if (tSec >= 1.40 && tg === "pos:lock_approach_flank" && Number(act.lx || 0) > 0.10) stats.stickyIgnoredOtherCarTicks++;
+      } else if (tSec >= 4.20 && tg === "pos:lock_frontier_explore") {
+        stats.stickyUnlockedAfterExpiry = true;
+      }
+    }
+  }
+
+  // Part 53C: Real E312 c05_dyn_lead (`dyn=86->286`, `leadCar.present=true` silver sedan impact at t=33.91s!)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    let lastT = null;
+    for (let i = 0; i < c05Rows.length; i++) {
+      const r = c05Rows[i];
+      const t = Number(r.tSec);
+      const dt = (lastT !== null && t > lastT && (t - lastT) <= 0.25) ? (t - lastT) : 0.04;
+      lastT = t;
+      const bev = r.bev25cm ? Object.assign({}, r.bev25cm) : null;
+      const obs = Object.assign({}, r, {
+        dt,
+        s1: "in_vehicle",
+        engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 8.0),
+        bev,
+      });
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      const lc = r.traffic && r.traffic.leadCar ? r.traffic.leadCar : null;
+      if (t >= 33.34 && t <= 33.91 && lc && lc.present === true) {
+        if (Number(act.r2 || 0) > stats.c05MaxR2DuringLeadClosing) {
+          stats.c05MaxR2DuringLeadClosing = Number(Number(act.r2 || 0).toFixed(3));
+        }
+        if (Number(act.l2 || 0) >= 0.40) {
+          stats.c05LeadBrakeTicks++;
+          if (t < stats.c05FirstBrakeTSec) stats.c05FirstBrakeTSec = Number(t.toFixed(2));
+        }
+      }
+    }
+    // Red-Team #2555 E312 c08 negative control: opposite-lane / low-dyn car (`cx=-0.55, dist=0.62, w=0.10, dynCells=15, flashOccCarCells=120`)
+    // MUST NOT false-brake (`l2 === 0, r2 > 0`)!
+    const sbNeg = createSandbox();
+    const MPCNeg = sbNeg.sandbox.__FSM_LATTICE_MPC__;
+    const stNeg = MPCNeg.createMpcState();
+    for (let ni = 0; ni < 10; ni++) {
+      const rn = MPCNeg.planLatticeMPC({
+        dt: 0.05, s1: "in_vehicle", minimapDiff: 12.0, egoSpeed: 0.20, flowMagMean: 0.05,
+        bev: { bev3dVoxelActive: true, bestFwdClearM: 12.0, cmdArcClearM: 12.0, cmdArcBlocked: false, dynCells: 15, flashOccCarCells: 120, fwdArcClearM: [12, 12, 12, 12, 12, 12, 12] },
+        traffic: { leadCar: { present: true, cx: -0.55, dist: 0.62, closingRate: 0.12, width: 0.10 }, vehProx9: [0.35, 0.30, 0.10, 0, 0, 0, 0, 0, 0] },
+      }, stNeg, {});
+      if (Number(rn.l2 || 0) > 0.01) stats.c08OppLaneFalseBrakeTicks++;
+      if (Number(rn.r2 || 0) > 0.10) stats.c08OppLaneCruiseOk = true;
+    }
+  }
+
+  // Part 53D: Enclosed hotel lot perimeter fence detour on live 112x64 grid (`roadAhead=0.0, nav=-0.85` -> arms detour after 2 rev bursts & cancels on open street!)
+  {
+    const { sandbox, skills, ctx } = createSandbox();
+    const gLot = new Uint8Array(112 * 64);
+    for (let r = 10; r < 96; r++) for (let c = 10; c < 54; c++) gLot[r * 64 + c] = 20;
+    const gen = skills.get("opt_a_toggle_shield")(ctx, {
+      durationSec: 15.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let i = 0; i < 160; i++) {
+      const tSec = i * 0.08;
+      const hitFence = (tSec < 1.40) || (tSec >= 2.80 && tSec < 4.20);
+      const onBoulevard = tSec >= 7.50;
+      const gCur = new Uint8Array(gLot);
+      if (hitFence) {
+        for (let r = 64; r <= 78; r++) for (let c = 20; c <= 44; c++) gCur[r * 64 + c] = 2;
+      }
+      const obs = {
+        dt: 0.08, tSec: Number(tSec.toFixed(3)), s1: "in_vehicle", engineRunning: true,
+        minimapGpsConf: 0.90, gpsDetected: true, minimapNavSteer: onBoulevard ? -0.10 : -0.85,
+        minimapDiff: hitFence ? 0.10 : (onBoulevard ? 8.0 : 3.5),
+        flowMagMean: hitFence ? 0.002 : (onBoulevard ? 0.05 : 0.02),
+        egoSpeed: hitFence ? 0.0 : (onBoulevard ? 0.35 : 0.14),
+        motion: hitFence ? 0.2 : 6.0,
+        roadFrac: onBoulevard ? 0.45 : 0.32,
+        minimapGeo: { landConf: 0.90, roadAhead: onBoulevard ? 0.80 : 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8e", grid: gCur, gridH: 112, gridW: 64,
+          bestFwdClearM: hitFence ? 1.0 : 7.5, cmdArcClearM: hitFence ? 1.0 : 7.5, cmdArcBlocked: hitFence,
+          frontStaticMax: hitFence ? 0.95 : 0.0, staticCells: hitFence ? 120 : 20,
+          fwdArcClearM: hitFence ? [1, 1, 1, 1, 1, 1, 1] : [6, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5],
+          leftClearM: hitFence ? 1.0 : 3.0, rightClearM: hitFence ? 1.0 : 7.5,
+          bestRevClearM: 4.5, revArcClearM: [4.5, 4.5, 4.5],
+        },
+      };
+      ctx.obs = obs;
+      const st = gen.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sandbox, ctx, obs, st.value, stats);
+      if (tSec >= 4.20 && tSec < 7.50 && act.tag === "pos:mpc_fence_parallel_detour") {
+        stats.lotGridDetourTicks++;
+        if (Number(act.lx || 0) > 0.10) stats.lotGridDetourSteerPos++;
+      }
+      if (tSec >= 8.50 && act.tag !== "pos:mpc_fence_parallel_detour") {
+        stats.lotGridDetourCancelledOnStreet = true;
+      }
+    }
+  }
+
+  return stats;
+}
+
 // Gate 50 (MILESTONE!): FSM v230h.3 Real E308 c07 `fs=0.957` Hold Dead-Zone + c10 Alley Hold + c05 Flipped-Tri + Iron Law #1 Fresh-Car Audit
 {
   const m = runFixture50E308DeadZoneFlippedTriFreshCar();
@@ -7650,6 +7884,34 @@ function runFixture52E311SettleDeadlockFrontierBeaconFlipPeek() {
     ["flippedRoofTriTicks >= 4", m.flippedRoofTriTicks >= 4, `got ${m.flippedRoofTriTicks}`],
     ["turnPeekTicks >= 3", m.turnPeekTicks >= 3, `got ${m.turnPeekTicks}`],
     ["fastStraightPeekTicks == 0", m.fastStraightPeekTicks === 0, `got ${m.fastStraightPeekTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// Gate 53: FSM v230j Real E312 Sticky World-Anchored Car Lock + c05 Dyn/LeadCar Impact Guard + Enclosed Lot Fence Detour
+{
+  const m = runFixture53E312StickyCarLockDynLeadFenceDetour();
+  evaluateGate("53", "E312 sticky car lock + c05 dyn/lead + lot detour", m, [
+    ["hopAMaxJumpM <= 5.5", m.hopAMaxJumpM <= 5.5, `got ${m.hopAMaxJumpM}m`],
+    ["hopBMaxJumpM <= 5.5", m.hopBMaxJumpM <= 5.5, `got ${m.hopBMaxJumpM}m`],
+    ["approachMissingBeaconTicks == 0", m.approachMissingBeaconTicks === 0, `got ${m.approachMissingBeaconTicks}`],
+    ["maxLockedAbsRx <= 0.36", m.maxLockedAbsRx <= 0.36, `got ${m.maxLockedAbsRx}`],
+    ["stickyHeldOcclusionTicks >= 10", m.stickyHeldOcclusionTicks >= 10, `got ${m.stickyHeldOcclusionTicks}`],
+    ["stickyIgnoredOtherCarTicks >= 15", m.stickyIgnoredOtherCarTicks >= 15, `got ${m.stickyIgnoredOtherCarTicks}`],
+    ["stickyFrontierDropouts == 0", m.stickyFrontierDropouts === 0, `got ${m.stickyFrontierDropouts}`],
+    ["stickyWrongSignLxTicks == 0", m.stickyWrongSignLxTicks === 0, `got ${m.stickyWrongSignLxTicks}`],
+    ["stickyBeaconBlinks == 0", m.stickyBeaconBlinks === 0, `got ${m.stickyBeaconBlinks}`],
+    ["stickyUnlockedAfterExpiry == true", m.stickyUnlockedAfterExpiry === true, `got ${m.stickyUnlockedAfterExpiry}`],
+    ["c05LeadBrakeTicks >= 10", m.c05LeadBrakeTicks >= 10, `got ${m.c05LeadBrakeTicks}`],
+    ["c05FirstBrakeTSec <= 33.55", m.c05FirstBrakeTSec <= 33.55, `got t=${m.c05FirstBrakeTSec}s`],
+    ["c05MaxR2DuringLeadClosing <= 0.18", m.c05MaxR2DuringLeadClosing <= 0.18, `got ${m.c05MaxR2DuringLeadClosing}`],
+    ["c08OppLaneFalseBrakeTicks == 0", m.c08OppLaneFalseBrakeTicks === 0, `got ${m.c08OppLaneFalseBrakeTicks}`],
+    ["c08OppLaneCruiseOk == true", m.c08OppLaneCruiseOk === true, `got ${m.c08OppLaneCruiseOk}`],
+    ["lotGridDetourTicks >= 10", m.lotGridDetourTicks >= 10, `got ${m.lotGridDetourTicks}`],
+    ["lotGridDetourSteerPos >= 10", m.lotGridDetourSteerPos >= 10, `got ${m.lotGridDetourSteerPos}`],
+    ["lotGridDetourCancelledOnStreet == true", m.lotGridDetourCancelledOnStreet === true, `got ${m.lotGridDetourCancelledOnStreet}`],
     ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
     ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
     ["NaN == 0", m.nan === 0, `got ${m.nan}`],
@@ -7765,6 +8027,8 @@ for (const r of results) {
     detail = `c04[flkStl=${m.c04FlickerFalseStolen},wk=${m.c04WakeTicksAfterFlicker}] c05[tri=${m.c05BoardTriTicks},bw=${m.c05BreakWindowTicks},fp=${m.c05FalseOnFootStolen},ok=${m.c05StolenAfterSeated}] c01[red=${m.c01PreRedVetoOk},wk=${m.c01WalkawayExtendedSec}s,clr=${m.c01PostRejectClearSec}s,sit=${m.c01SitBailoutReason}@${m.c01SitBailoutSec}s(tri=${m.c01SitBailoutTriTicks})] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "52") {
     detail = `c01[rl=${m.c01RelevelTicks},ex=${m.c01TimeoutReason}@${m.c01TimeoutSec}s] c12[rl=${m.c12RelevelTicks},ex=${m.c12TimeoutReason}@${m.c12TimeoutSec}s] blkRe=${m.missionReentryBlocked} fr[w48=${m.frontierAvoidsWalked48},wp=${m.frontierBeaconOk},rep=${m.frontierRollingReplans},car=${m.carBeaconPriorityOk},pns=${m.payNSprayBeaconOk}] flip=${m.flippedRoofBailReason}@${m.flippedRoofBailSec}s(tri=${m.flippedRoofTriTicks}) pk=${m.turnPeekTicks}/${m.fastStraightPeekTicks} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "53") {
+    detail = `hop[A=${m.hopAMaxJumpM}m,B=${m.hopBMaxJumpM}m,miss=${m.approachMissingBeaconTicks},rx=${m.maxLockedAbsRx}] sticky[occ=${m.stickyHeldOcclusionTicks},ign=${m.stickyIgnoredOtherCarTicks},frDrop=${m.stickyFrontierDropouts},lxFlip=${m.stickyWrongSignLxTicks},blk=${m.stickyBeaconBlinks},exp=${m.stickyUnlockedAfterExpiry}] c05[brk=${m.c05LeadBrakeTicks}@${m.c05FirstBrakeTSec}s,maxR2=${m.c05MaxR2DuringLeadClosing},oppFP=${m.c08OppLaneFalseBrakeTicks}] lotDet[t=${m.lotGridDetourTicks},pos=${m.lotGridDetourSteerPos},can=${m.lotGridDetourCancelledOnStreet}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
