@@ -3070,7 +3070,7 @@ INDEX_HTML = r"""<!doctype html>
 :root{--bg:#090d16;--card:#111827;--bd:#1f2937;--txt:#f3f4f6;--mut:#9ca3af;--acc:#38bdf8;--cyan:#22d3ee;--ok:#22c55e;--warn:#f59e0b;--orange:#f97316;--err:#ef4444;--purple:#a855f7;}
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}
 body{background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang TC",sans-serif;font-size:13px;line-height:1.4;overflow-x:hidden;}
-.wrap{max-width:1180px;margin:0 auto;padding:8px 10px 44px;}
+.wrap{max-width:1480px;margin:0 auto;padding:8px 10px 44px;}
 .bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:7px 10px;margin-bottom:8px;}
 .pill{padding:3px 8px;border-radius:999px;background:#1e293b;font-size:11.5px;white-space:nowrap;}
 .spacer{flex:1;}
@@ -3082,9 +3082,16 @@ button.on{background:#0c4a6e;border-color:var(--acc);color:#e0f2fe;}
 input{background:#0a111f;color:#fff;border:1px solid #334155;border-radius:8px;padding:6px 9px;font-size:12px;min-width:120px;flex:1;}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;}
 
-.hero-grid{display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:8px;}
+.hero-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-bottom:8px;align-items:stretch;}
+.hero-grid.bev-hidden{grid-template-columns:1fr;}
+@media(max-width:860px){.hero-grid{grid-template-columns:1fr;}}
 .media-col{display:flex;flex-direction:column;gap:8px;min-width:0;width:100%;}
-.vbox{position:relative;width:100%;aspect-ratio:16/9;max-height:72vh;background:#020617;border:1px solid var(--bd);border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;}
+.hero-bev-col{display:flex;flex-direction:column;min-width:0;width:100%;}
+.hero-grid.bev-hidden .hero-bev-col{display:none;}
+.hero-bev-box{position:relative;width:100%;aspect-ratio:16/9;max-height:72vh;min-height:260px;background:#060b14;border:1px solid rgba(34,211,238,.45);border-radius:10px;overflow:hidden;display:flex;flex-direction:column;}
+.hero-bev-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;background:rgba(10,17,31,.96);border-bottom:1px solid #1e304d;flex-shrink:0;}
+.hero-bev-box iframe{width:100%;flex:1;min-height:0;border:0;display:block;background:#060b14;}
+.vbox{position:relative;width:100%;aspect-ratio:16/9;max-height:72vh;min-height:260px;background:#020617;border:1px solid var(--bd);border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;}
 .full-card{width:100%;background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:7px 9px;display:flex;flex-direction:column;gap:6px;}
 .fc-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px;font-weight:800;color:var(--cyan);}
 .bev-legend{display:flex;flex-wrap:wrap;align-items:center;gap:5px;}
@@ -3492,6 +3499,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <button class="desk-only" id="bAr" onclick="toggleVideoAr()" style="display:none;">🎨 畫面疊層</button>
     <button class="on desk-only" id="bMode" onclick="toggleMode()">⚡ H.264 60fps</button>
     <button class="desk-only" id="bVis" onclick="toggleVideo()">👁 隱藏畫面</button>
+    <button class="on desk-only" id="bHeroBev" onclick="toggleHeroBev3d()">🧊 3D BEV: ON</button>
     <button id="bConn" class="ok" onclick="act(lite.connected?'disconnect':'connect')">⚡ 連線</button>
     <button id="bAi" onclick="act(lite.aiRunning?'stop_ai':'start_ai')">▶ 開始 AI</button>
     <a href="/bev3d" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#164e63);border:1px solid #22d3ee;color:#cffafe;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🧊 BEV 3D ↗</a>
@@ -3544,13 +3552,25 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <span class="pill mono" id="leaseUtilPill" style="margin-left:auto;background:#09101f;border:1px solid #1e2d48;color:#67e8f9;font-size:10.5px;font-weight:800;">沙盒利用率 0% · 0 輪</span>
   </div>
 
-  <div class="hero-grid" style="margin-bottom:6px;">
+  <div class="hero-grid" id="heroGrid" style="margin-bottom:6px;">
     <div class="media-col">
       <div class="vbox" id="vbox">
         <span class="vbadge desk-only" id="vBadge">連線串流中...</span>
         <canvas id="cVideo"></canvas>
         <img id="iVideo" alt="PS5">
         <canvas id="cFsdHud"></canvas>
+      </div>
+    </div>
+    <div class="hero-bev-col" id="heroBevCol">
+      <div class="hero-bev-box" id="heroBevBox">
+        <div class="hero-bev-bar">
+          <span class="mono" style="font-size:11px;font-weight:900;color:#67e8f9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🧊 Live BEV 3D Voxel（112×64×8 · 25cm + FlashOcc-M4）</span>
+          <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+            <a href="/bev3d" style="text-decoration:none;background:#0c4a6e;border:1px solid #22d3ee;color:#cffafe;border-radius:6px;padding:2px 7px;font-size:10.5px;font-weight:800;white-space:nowrap;">⛶ 全螢幕 ↗</a>
+            <button type="button" onclick="toggleHeroBev3d()" style="padding:2px 7px;font-size:10.5px;border-radius:6px;">✕ 隱藏</button>
+          </div>
+        </div>
+        <iframe id="heroBev3dFrame" src="/bev3d?embed=1&amp;compact=1" title="Live BEV 3D Voxel Viewer (Side-by-Side)"></iframe>
       </div>
     </div>
   </div>
@@ -4499,21 +4519,44 @@ function fmtPolar(x, y) {
   return `${deg}° r=${r.toFixed(2)}`;
 }
 
+let heroBevHidden = false;
+function syncBev3dIframes() {
+  const heroFrame = document.getElementById('heroBev3dFrame');
+  const tabFrame = document.getElementById('bev3dTabFrame');
+  const heroActive = (curTab !== 'bev3d') && !heroBevHidden;
+  const tabActive = (curTab === 'bev3d');
+  if (heroFrame) {
+    if (heroActive && !heroFrame.getAttribute('src')) heroFrame.setAttribute('src', '/bev3d?embed=1&compact=1');
+    if (heroFrame.contentWindow && heroFrame.getAttribute('src')) {
+      heroFrame.contentWindow.postMessage({ type: 'bev3d_vis', active: heroActive }, window.location.origin);
+    }
+  }
+  if (tabFrame) {
+    if (tabActive && !tabFrame.getAttribute('src')) tabFrame.setAttribute('src', '/bev3d?embed=1');
+    if (tabFrame.contentWindow && tabFrame.getAttribute('src')) {
+      tabFrame.contentWindow.postMessage({ type: 'bev3d_vis', active: tabActive }, window.location.origin);
+    }
+  }
+}
+function toggleHeroBev3d() {
+  heroBevHidden = !heroBevHidden;
+  const hg = document.getElementById('heroGrid');
+  if (hg) hg.classList.toggle('bev-hidden', heroBevHidden);
+  const btn = document.getElementById('bHeroBev');
+  if (btn) {
+    btn.classList.toggle('on', !heroBevHidden);
+    btn.textContent = heroBevHidden ? '🧊 3D BEV: OFF' : '🧊 3D BEV: ON';
+  }
+  syncBev3dIframes();
+}
+
 function setTab(t) {
   curTab = t;
   const wrapEl = document.querySelector('.wrap');
   if (wrapEl) wrapEl.classList.toggle('wide-tree', t === 'tree' || t === 'bev3d');
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.t === t));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'p-' + t));
-  const bevFrame = document.getElementById('bev3dTabFrame');
-  if (bevFrame) {
-    if (t === 'bev3d') {
-      if (!bevFrame.getAttribute('src')) bevFrame.setAttribute('src', '/bev3d?embed=1');
-      if (bevFrame.contentWindow) bevFrame.contentWindow.postMessage({ type: 'bev3d_vis', active: true }, window.location.origin);
-    } else if (bevFrame.contentWindow && bevFrame.getAttribute('src')) {
-      bevFrame.contentWindow.postMessage({ type: 'bev3d_vis', active: false }, window.location.origin);
-    }
-  }
+  syncBev3dIframes();
   syncModelsPoll();
   fetchTabData();
   if (t === 'tree') {
@@ -9912,6 +9955,20 @@ a.chart-link:hover{text-decoration:underline;}
     <div class="kpi"><span class="lbl">Cars Sold</span><span class="val mono" id="kSells" style="color:#facc15;">0</span><span class="sub mono" id="kMileSub">≥1km: 0 • &lt;1km: 0</span></div>
   </div>
 
+  <!-- Live BEV 3D Voxel Embedded Panel (Expanded & Immediately Visible Near Top!) -->
+  <div class="card" id="sbBev3dCard">
+    <div class="card-hd">
+      <span class="card-title" style="color:#67e8f9;">🧊 Live BEV 3D Voxel 即時立體空間感測（112×64×8 · 25cm + FlashOcc-M4 ANE）</span>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="chart-open-btn" id="sbBev3dToggleBtn" onclick="toggleSbBev3d()">▾ 收合面板</button>
+        <a class="gallery-launch-btn" href="/bev3d" style="text-decoration:none;border-color:#22d3ee;color:#cffafe;">⛶ 全螢幕開啟 /bev3d ↗</a>
+      </div>
+    </div>
+    <div id="sbBev3dBody" style="display:block;">
+      <iframe id="sbBev3dFrame" src="/bev3d?embed=1" title="Live BEV 3D Voxel Viewer" style="width:100%;height:460px;border:1px solid #1d3557;border-radius:10px;background:#060b14;display:block;"></iframe>
+    </div>
+  </div>
+
   <!-- 7-Step Milestone Checklist -->
   <div class="card">
     <div class="card-hd">
@@ -9960,20 +10017,6 @@ a.chart-link:hover{text-decoration:underline;}
       <div class="ev-log" id="eventLogBox">
         <div class="mono" style="color:#64748b;padding:8px;">Waiting for Epoch 1 live events...</div>
       </div>
-    </div>
-  </div>
-
-  <!-- Live BEV 3D Voxel Embedded Panel -->
-  <div class="card" id="sbBev3dCard">
-    <div class="card-hd">
-      <span class="card-title" style="color:#67e8f9;">🧊 Live BEV 3D Voxel 即時立體空間感測（112×64×8 · 25cm + FlashOcc-M4 ANE）</span>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <button type="button" class="chart-open-btn" id="sbBev3dToggleBtn" onclick="toggleSbBev3d()">▾ 收合面板</button>
-        <a class="gallery-launch-btn" href="/bev3d" style="text-decoration:none;border-color:#22d3ee;color:#cffafe;">⛶ 全螢幕開啟 /bev3d ↗</a>
-      </div>
-    </div>
-    <div id="sbBev3dBody">
-      <iframe id="sbBev3dFrame" src="/bev3d?embed=1" title="Live BEV 3D Voxel Viewer" style="width:100%;height:460px;border:1px solid #1d3557;border-radius:10px;background:#060b14;display:block;"></iframe>
     </div>
   </div>
 
@@ -11783,6 +11826,14 @@ html,body{width:100%;height:100%;background:var(--bg);color:var(--txt);font-fami
   background:rgba(10,17,31,.96);border-bottom:1px solid var(--bd);flex-shrink:0;
 }
 body.embed .nav-full{display:none !important;}
+body.compact .ctrlbar{padding:4px 6px;gap:4px;}
+body.compact .btn{padding:2px 6px;font-size:10.5px;}
+body.compact .pill{padding:2px 6px;font-size:10px;}
+body.compact .hint-overlay{display:none !important;}
+body.compact .hud-chip{padding:2px 6px;font-size:9.5px;}
+body.compact .legend{flex-wrap:nowrap;overflow-x:auto;padding:4px 8px;gap:8px;-webkit-overflow-scrolling:touch;}
+body.compact .lg-item{font-size:10px;}
+body.compact .lg-en{display:none;}
 .brand{font-weight:900;font-size:13.5px;color:#cffafe;letter-spacing:.2px;white-space:nowrap;}
 .nav-link{
   text-decoration:none;background:#101d34;border:1px solid #284166;color:#cbd5e1;
@@ -11908,7 +11959,9 @@ body.embed .nav-full{display:none !important;}
 (() => {
   const params = new URLSearchParams(window.location.search);
   const isEmbed = params.get('embed') === '1';
+  const isCompact = params.get('compact') === '1';
   if (isEmbed) document.body.classList.add('embed');
+  if (isCompact) document.body.classList.add('compact');
 
   // Hide duplicate pills in full mode (topbar already shows them)
   if (!isEmbed) {
@@ -12114,16 +12167,24 @@ body.embed .nav-full{display:none !important;}
   let gl = null;
   let ctx2d = null;
   let useWebGL = false;
+  function enableCanvas2DFallback(reason) {
+    useWebGL = false;
+    gl = null;
+    if (!ctx2d) ctx2d = canvas.getContext('2d');
+    document.getElementById('hudEngine').textContent = reason
+      ? ('Renderer: Canvas2D 3D (' + reason + ')')
+      : 'Renderer: Canvas2D 3D Fallback';
+  }
   try {
-    gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' })
-      || canvas.getContext('webgl', { antialias: true, alpha: false });
+    gl = canvas.getContext('webgl2', { antialias: true, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' })
+      || canvas.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true })
+      || canvas.getContext('experimental-webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
   } catch (_) { gl = null; }
   if (gl) {
     useWebGL = true;
     document.getElementById('hudEngine').textContent = 'Renderer: WebGL GPU 60fps';
   } else {
-    ctx2d = canvas.getContext('2d');
-    document.getElementById('hudEngine').textContent = 'Renderer: Canvas2D 3D Fallback';
+    enableCanvas2DFallback('no-webgl');
   }
 
   // Reusable flat vertex buffers: stride = 7 floats [x, y, z, r, g, b, a]
@@ -12141,44 +12202,63 @@ body.embed .nav-full{display:none !important;}
   let glOpaqueVbo = null, glTransVbo = null, glLineVbo = null;
 
   if (useWebGL) {
-    const vsSrc = `
-      attribute vec3 aPos;
-      attribute vec4 aCol;
-      uniform mat4 uMvp;
-      varying vec4 vCol;
-      void main() {
-        gl_Position = uMvp * vec4(aPos, 1.0);
-        vCol = aCol;
-      }`;
-    const fsSrc = `
-      precision mediump float;
-      varying vec4 vCol;
-      void main() { gl_FragColor = vCol; }`;
-    const compile = (type, src) => {
-      const sh = gl.createShader(type);
-      gl.shaderSource(sh, src);
-      gl.compileShader(sh);
-      return sh;
-    };
-    prog = gl.createProgram();
-    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
-    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
-    gl.linkProgram(prog);
-    aPosLoc = gl.getAttribLocation(prog, 'aPos');
-    aColLoc = gl.getAttribLocation(prog, 'aCol');
-    uMvpLoc = gl.getUniformLocation(prog, 'uMvp');
+    try {
+      const vsSrc = `
+        attribute vec3 aPos;
+        attribute vec4 aCol;
+        uniform mat4 uMvp;
+        varying vec4 vCol;
+        void main() {
+          gl_Position = uMvp * vec4(aPos, 1.0);
+          vCol = aCol;
+        }`;
+      const fsSrc = `
+        precision mediump float;
+        varying vec4 vCol;
+        void main() { gl_FragColor = vCol; }`;
+      const compile = (type, src) => {
+        const sh = gl.createShader(type);
+        if (!sh) return null;
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) return null;
+        return sh;
+      };
+      const vs = compile(gl.VERTEX_SHADER, vsSrc);
+      const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+      prog = (vs && fs) ? gl.createProgram() : null;
+      if (prog) {
+        gl.attachShader(prog, vs);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+      }
+      if (!prog || !gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        enableCanvas2DFallback('shader-fallback');
+      } else {
+        aPosLoc = gl.getAttribLocation(prog, 'aPos');
+        aColLoc = gl.getAttribLocation(prog, 'aCol');
+        uMvpLoc = gl.getUniformLocation(prog, 'uMvp');
 
-    glOpaqueVbo = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, glOpaqueVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, opaqueBuf.byteLength, gl.DYNAMIC_DRAW);
+        glOpaqueVbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, glOpaqueVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, opaqueBuf.byteLength, gl.DYNAMIC_DRAW);
 
-    glTransVbo = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, glTransVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, transBuf.byteLength, gl.DYNAMIC_DRAW);
+        glTransVbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, glTransVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, transBuf.byteLength, gl.DYNAMIC_DRAW);
 
-    glLineVbo = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, glLineVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, lineBuf.byteLength, gl.DYNAMIC_DRAW);
+        glLineVbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, glLineVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, lineBuf.byteLength, gl.DYNAMIC_DRAW);
+
+        canvas.addEventListener('webglcontextlost', (ev) => {
+          ev.preventDefault();
+          enableCanvas2DFallback('ctx-lost');
+        }, false);
+      }
+    } catch (_) {
+      enableCanvas2DFallback('init-err');
+    }
   }
 
   function pushTri(buf, cnt, maxC, x0,y0,z0, x1,y1,z1, x2,y2,z2, r,g,b,a) {
@@ -12434,6 +12514,17 @@ body.embed .nav-full{display:none !important;}
       ctx2d.moveTo(t[1], t[2]); ctx2d.lineTo(t[3], t[4]); ctx2d.lineTo(t[5], t[6]);
       ctx2d.closePath(); ctx2d.fill();
     }
+    ctx2d.lineWidth = Math.max(1, (window.devicePixelRatio || 1));
+    for (let i = 0; i < lineCount; i += 2) {
+      const o0 = i * STRIDE, o1 = (i + 1) * STRIDE;
+      const p0 = proj(lineBuf[o0], lineBuf[o0+1], lineBuf[o0+2]);
+      const p1 = proj(lineBuf[o1], lineBuf[o1+1], lineBuf[o1+2]);
+      if (!p0 || !p1) continue;
+      ctx2d.strokeStyle = `rgba(${Math.round(lineBuf[o0+3]*255)},${Math.round(lineBuf[o0+4]*255)},${Math.round(lineBuf[o0+5]*255)},${lineBuf[o0+6].toFixed(2)})`;
+      ctx2d.beginPath();
+      ctx2d.moveTo(p0[0], p0[1]); ctx2d.lineTo(p1[0], p1[1]);
+      ctx2d.stroke();
+    }
   }
 
   function renderFrame() {
@@ -12626,7 +12717,8 @@ body.embed .nav-full{display:none !important;}
       lastFetchOkTs = now;
 
       const s = latestSnap;
-      const active = Boolean(s.bev3dVoxelActive);
+      const hasValidGridCells = Boolean(gRaw && gRaw.length === BEV_H * BEV_W && (Number(s.staticCells || 0) + Number(s.roadCells || 0) > 0));
+      const active = Boolean(s.bev3dVoxelActive || hasValidGridCells);
       const gpuMs = Number(s.bevGpuMs);
       const foOn = Boolean(s.flashOccActive);
       const aneMs = Number(s.flashOccAneMs);
