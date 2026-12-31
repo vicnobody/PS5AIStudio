@@ -40906,6 +40906,132 @@ test("FSM v232k (#2990 E341): (1) topDownActive & live door-unlock OCR exempt cl
   }
 });
 
+test("FSM v232l (#3014 E342 + E343 + E344): (1) measured-only dead-reckoning + 18s post-bailout close-car reboard lockout blocks re-entering pole-pinned car (clears early on >=6m walk or >=2s vehFrac<0.08, allows distant >=0.35 car), (2) sustained >=0.50s dual-flank minimap canal rescue triggers INT-1 swim_to_shore_sf + diagonal parallel seawall ladder-sweep with 0 FPs on dry street/promenade/wanted flash/seated car, (3) 6a closed adjacent shutter PURE LUBE backs out via 5c-4 angled away + swings wide via pos:bay_shutter_perimeter_bypass without touching normal open bay!", () => {
+  // (1) Measured-only dead-reckoning + 18s reboard lockout
+  {
+    const hBl = createHost({ matcher: () => 0.0 });
+    const sp = hBl.sandbox.__FSM_LOCK_SPATIAL__;
+    hBl.sandbox.__FSM_BLACKLISTED_CARS__ = [{ fwdM: 0.0, latM: 0.0, ttlSec: 20.0, radiusM: 5.5 }];
+    sp.armPostBailoutReboardLockout(18.0);
+    for (let k = 0; k < 60; k++) {
+      sp.deadReckon(makeObs({
+        dt: 0.05, s1: "on_foot", motion: 2.0, minimapDiff: 4.0, flowMagMean: 0.001, egoSpeed: 0.0, vehFrac: 0.25,
+        dynamicTruth: { physSeatedInCar: false, physMoving: false, physSpeedMps: 0.0 },
+      }), -1.0, 0.44, 0.05, 0.45, false);
+    }
+    const bl0 = hBl.sandbox.__FSM_BLACKLISTED_CARS__[0];
+    assert.ok(bl0 && Math.hypot(bl0.fwdM, bl0.latM) <= 0.1, "pinned 0 m/s walk MUST keep blacklist anchored at origin");
+    assert.ok(hBl.sandbox.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ && hBl.sandbox.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__.active, "reboard lockout MUST stay active while pinned");
+
+    hBl.start("steal_car", { justDockedAtDoor: true, skipWake: true });
+    const rs = hBl.tick(makeObs({
+      dt: 0.05, s1: "on_foot", qteCls: 1, vehFrac: 0.26,
+      traffic: { egoCarVisible: false, cars: [{ dist: 0.031, cx: 0.3, area: 0.22, isParked: true, isSedanCandidate: true }] },
+      dynamicTruth: { physSeatedInCar: false, physMoving: false, physSpeedMps: 0.0 },
+    }));
+    assert.ok(rs.done && rs.result && rs.result.reason === "post_bailout_reboard_lockout_veto", `close reboard during lockout MUST veto, got ${JSON.stringify(rs)}`);
+
+    for (let k = 0; k < 55; k++) {
+      sp.deadReckon(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0.12, minimapDiff: 2.5, flowMagMean: 0.025,
+        dynamicTruth: { physSeatedInCar: false, physMoving: true, physSpeedMps: 2.5 },
+      }), -1.0, 0.0, 0.05, 0.0, false);
+    }
+    assert.equal(hBl.sandbox.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__, null, ">=6.0m measured walk-away MUST clear reboard lockout");
+  }
+
+  // (2) Murky olive canal dual-flank rescue + diagonal parallel seawall sweep + negative safety controls
+  {
+    const hSw = createHost({ matcher: () => 0.0 });
+    const S = hSw.sandbox.__FSM_SURVIVAL_SF__;
+    let hit = false;
+    for (let k = 0; k < 12; k++) {
+      const obs = makeObs({
+        dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: [],
+        minimapGeo: { waterLeft: 0.50, waterAhead: 0.0, waterRight: 0.60, roadAhead: 1.0, landConf: 0.98 },
+        dynamicTruth: { physSeatedInCar: false, physInWater: false, physSpeedMps: 0.0, physMoving: false },
+      });
+      if (S.isInWaterNow(obs, { stepCount: k + 1 })) { hit = true; break; }
+    }
+    assert.equal(hit, true, "sustained >=0.50s dual-flank murky canal MUST trigger isInWaterNow even when waterFrac=0 & physInWater=false");
+
+    hSw.start("swim_to_shore_sf", { maxDurationSec: 3.0 });
+    let diagTicks = 0;
+    for (let k = 0; k < 40; k++) {
+      const r = hSw.tick(makeObs({
+        dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: [], motion: 0.3, minimapDiff: 0.5, flowMagMean: 0.004,
+        upperHoodLCR: [0.55, 0.45, 0.55],
+        corridorDepth9: [0.6, 0.55, 0.45, 0.32, 0.22, 0.32, 0.45, 0.55, 0.6],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        minimapGeo: { waterLeft: 0.50, waterAhead: 0.0, waterRight: 0.60, roadAhead: 1.0, landConf: 0.98 },
+        dynamicTruth: { physSeatedInCar: false, physInWater: false, physSpeedMps: 0.0, physMoving: false },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:swim_to_shore_seawall_ladder_sweep" && Math.abs(r.action.lx) >= 0.70 && r.action.ly === -0.75) diagTicks++;
+    }
+    assert.ok(diagTicks >= 15, `nose-blocked seawall MUST run diagonal parallel ladder sweep, got ${diagTicks}`);
+
+    // Negative controls: dry street, single-flank promenade, wanted all-1.0 flash, GOLD SELL6 near-all-one flash -> 0 FPs!
+    const hNeg = createHost({ matcher: () => 0.0 });
+    const SN = hNeg.sandbox.__FSM_SURVIVAL_SF__;
+    for (let k = 0; k < 20; k++) {
+      assert.equal(SN.isInWaterNow(makeObs({ dt: 0.05, s1: "on_foot", waterFrac: 0.0, minimapGeo: { waterLeft: 0.80, waterAhead: 0.0, waterRight: 0.10, roadAhead: 0.90, landConf: 0.95 }, dynamicTruth: { physSeatedInCar: false, physInWater: false } }), { stepCount: k + 1 }), false);
+      assert.equal(SN.isInWaterNow(makeObs({ dt: 0.05, s1: "on_foot", waterFrac: 0.0, isWanted: true, wantedLevel: 2, bev: { waterCells: 0 }, minimapGeo: { waterLeft: 1.0, waterAhead: 1.0, waterRight: 1.0, roadAhead: 0.0, landConf: 0.90 }, dynamicTruth: { physSeatedInCar: false, physInWater: false } }), { stepCount: 100 + k }), false);
+      assert.equal(SN.isInWaterNow(makeObs({ dt: 0.05, s1: "on_foot", waterFrac: 0.0, roadFrac: 0.36, bev: { waterCells: 0 }, minimapGeo: { waterLeft: 1.0, waterAhead: 1.0, waterRight: 0.96, roadAhead: 0.0, landConf: 0.94 }, dynamicTruth: { physSeatedInCar: false, physInWater: false } }), { stepCount: 200 + k }), false);
+    }
+    // Red-Team R2 (#3021 P1 #2): raw ML `s1="in_water"` flip inside murky canal (`physInWater=false`) MUST stay detected & NEVER fast-abort!
+    const hE3 = createHost({ matcher: () => 0.0 });
+    const SE3 = hE3.sandbox.__FSM_SURVIVAL_SF__;
+    let e3Hit = false;
+    for (let k = 0; k < 12; k++) {
+      if (SE3.isInWaterNow(makeObs({ dt: 0.05, s1: "in_water", waterFrac: 0.0, minimapGeo: { waterLeft: 0.80, waterAhead: 0.10, waterRight: 0.70, roadAhead: 0.85, landConf: 0.96 }, dynamicTruth: { physSeatedInCar: false, physInWater: false } }), { stepCount: k + 1 })) { e3Hit = true; break; }
+    }
+    assert.equal(e3Hit, true, "murky canal with s1=in_water & physInWater=false MUST still trigger isInWaterNow");
+  }
+
+  // (3) 6a closed adjacent shutter PURE LUBE perimeter bypass + hit #4 5d bailout cap
+  {
+    const h6a = createHost({ matcher: () => 0.0 });
+    h6a.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let sawRevRight = false, bypassLeftTicks = 0;
+    for (let k = 0; k < 70; k++) {
+      const inRev = k < 38;
+      const r = h6a.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.35, minimapNavSteer: -1.0, hudDistM: 24,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.24, destBearing: -0.65, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: k < 6, bestFwdClearM: inRev ? 0.75 : 4.5 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: !inRev || k >= 8, physSpeedMps: inRev ? (k < 6 ? 0.0 : 2.5) : 4.0, physBestClearM: inRev ? 0.75 : 4.5, physBestOpenSteer: -0.85, physStuckPushing: false, physInWater: false },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:bold_stuck_reverse" && r.action.lx >= 0.75 && r.action.l2 >= 0.45 && r.action.r2 === 0) sawRevRight = true;
+      if (r.action.tag === "pos:bay_shutter_perimeter_bypass" && r.action.lx <= -0.50 && r.action.r2 >= 0.34) bypassLeftTicks++;
+    }
+    assert.equal(sawRevRight, true, "6a closed shutter MUST back out angled away (lx>=+0.75 so nose swings toward nav=-1.0)");
+    assert.ok(bypassLeftTicks >= 10, `6a closed shutter MUST swing wide via pos:bay_shutter_perimeter_bypass, got ${bypassLeftTicks}`);
+
+    // Red-Team R2 (#3021 P1 #1): 4th wedged closed-shutter hit MUST bail cleanly via 5d even with physStuckPushing=false!
+    const hShBail = createHost({ matcher: () => 0.0 });
+    hShBail.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let shRes = null;
+    for (let k = 0; k < 220; k++) {
+      const r = hShBail.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.35, minimapNavSteer: -1.0, hudDistM: 22,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.22, destBearing: -0.60, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: true, bestFwdClearM: 0.75 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.05, physBestClearM: 0.75, physBestOpenSteer: -0.85, physStuckPushing: false, physInWater: false },
+      }));
+      if (r.done) { shRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.ok(shRes && shRes.reason === "stuck_5c_exhausted_bailout" && shRes.bayShutterBailout === true, `4th 6a closed-shutter hit MUST bail cleanly via 5d, got ${JSON.stringify(shRes)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

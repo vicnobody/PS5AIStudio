@@ -616,6 +616,11 @@
       since5c4EndSec: Math.max(0.0, readFinite(savedStuckRouter.since5c4EndSec, 99.0)),
       courtyard5c4Events: Array.isArray(savedStuckRouter.courtyard5c4Events) ? savedStuckRouter.courtyard5c4Events.slice() : [],
       courtyardSweepSign: Number(savedStuckRouter.courtyardSweepSign) < 0 ? -1 : 1,
+      bayShutterHitCount: Math.max(0, Math.floor(readFinite(savedStuckRouter.bayShutterHitCount, 0))),
+      bayShutterBlockSec: Math.max(0.0, readFinite(savedStuckRouter.bayShutterBlockSec, 0.0)),
+      bayShutterBypassLeftSec: Math.max(0.0, readFinite(savedStuckRouter.bayShutterBypassLeftSec, 0.0)),
+      bayShutterBypassDir: Number(savedStuckRouter.bayShutterBypassDir) < 0 ? -1 : (Number(savedStuckRouter.bayShutterBypassDir) > 0 ? 1 : 0),
+      bayShutterLastHitClockSec: readFinite(savedStuckRouter.bayShutterLastHitClockSec, -99.0),
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -638,6 +643,11 @@
       since5c4EndSec: 99.0,
       courtyard5c4Events: [],
       courtyardSweepSign: 1,
+      bayShutterHitCount: 0,
+      bayShutterBlockSec: 0.0,
+      bayShutterBypassLeftSec: 0.0,
+      bayShutterBypassDir: 0,
+      bayShutterLastHitClockSec: -99.0,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -813,6 +823,11 @@
       }
       globalThis.__FSM_BEV_TARGET__ = null;
       globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = true;
+      if (globalThis.__FSM_LOCK_SPATIAL__ && typeof globalThis.__FSM_LOCK_SPATIAL__.armPostBailoutReboardLockout === "function") {
+        globalThis.__FSM_LOCK_SPATIAL__.armPostBailoutReboardLockout(18.0);
+      } else {
+        globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ = { active: true, ttlSec: 18.0, walkedM: 0.0, lowVehSec: 0.0, lastStep: -1 };
+      }
     }
 
     function clearAllVehicleAndDeadEngineLatches(preserveDeadEngineCounters, preserveRecentRunningCarNoTri) {
@@ -824,6 +839,11 @@
       stuckRouter.activePlaybook = null;
       stuckRouter.triedPlaybooks = [];
       stuckRouter.failedRounds = 0;
+      stuckRouter.bayShutterHitCount = 0;
+      stuckRouter.bayShutterBlockSec = 0.0;
+      stuckRouter.bayShutterBypassLeftSec = 0.0;
+      stuckRouter.bayShutterBypassDir = 0;
+      stuckRouter.bayShutterLastHitClockSec = -99.0;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
       }
@@ -2573,6 +2593,12 @@
           boldExitToRoadTotalSec = 0.0;
           boldExitRoadCleanSec = 0.0;
         }
+        if (!inFinalBayHomingBold) {
+          stuckRouter.bayShutterBlockSec = 0.0;
+          if (stuckRouter.bayShutterBypassLeftSec > 0.0) {
+            stuckRouter.bayShutterBypassLeftSec = Math.max(0.0, stuckRouter.bayShutterBypassLeftSec - dt);
+          }
+        }
 
         // =====================================================================
         // FSM v232b (#2846 — `5c-0` 脫困診斷中樞 + `5c-1..5c-6` Escalating Playbooks)
@@ -2813,6 +2839,21 @@
           if (barrierBlocked5bInTrigger) {
             stuckRouter.barrier5bHandoffActive = true;
           }
+          const hudDist6aTrig = caller5c === "6a" ? readHudDestDistM5c(obs) : null;
+          const bayNav6aTrig = (hasNavBold || hasNearBold) ? rawNavForBay6a : bayHomingLastNavSteer;
+          const shutterBlocked6aInTrigger = Boolean(
+            caller5c === "6a" &&
+            (hudDist6aTrig === null || hudDist6aTrig <= 30.0) &&
+            (l5Locked5c || dynTruth.physBestClearM < 1.2) &&
+            Math.abs(bayNav6aTrig) >= 0.85
+          );
+          if (shutterBlocked6aInTrigger) {
+            if ((stuckRouter.clockSec - stuckRouter.bayShutterLastHitClockSec) > 14.0) {
+              stuckRouter.bayShutterHitCount = 0;
+            }
+            stuckRouter.bayShutterHitCount = (stuckRouter.bayShutterHitCount || 0) + 1;
+            stuckRouter.bayShutterLastHitClockSec = stuckRouter.clockSec;
+          }
           // FSM v232j (#2965 P0 #1): Track rolling `12.0s` stuck triggers without sustained `5a` escape.
           // If `5c` re-triggers `>= 2×` within `12s`, immediately lock out `"5c-2"` so `5c-0` escalates to `5c-4` deep reverse!
           const kept5cTimes = [];
@@ -2834,19 +2875,22 @@
             H_5c.setState("5c-0", "pos:stuck_diag_router", ctx && ctx.stepCount);
           }
 
-          // After >= 3 failed rounds (OR both `5c-4` + `5c-5` exhausted after `5b` barrier handoff!) outside bay homing -> escalate cleanly to `5d` bailout!
+          // After >= 3 failed rounds (OR both `5c-4` + `5c-5` exhausted after `5b` barrier handoff!) outside bay homing,
+          // OR >= 4 consecutive closed-shutter hits in `6a` (Red-Team R2 #3021 P1 #1) -> escalate cleanly to `5d` bailout!
           const barrier5bBothExhausted = Boolean(
             (stuckRouter.callerCode === "5b" || stuckRouter.barrier5bHandoffActive) &&
             stuckRouter.triedPlaybooks.indexOf("5c-4") >= 0 &&
             stuckRouter.triedPlaybooks.indexOf("5c-5") >= 0
           );
-          if ((stuckRouter.failedRounds >= 3 || barrier5bBothExhausted) && !inFinalBayHomingBold) {
+          const bayShutterExhaustedTrig = Boolean(inFinalBayHomingBold && stuckRouter.bayShutterHitCount >= 4);
+          if (bayShutterExhaustedTrig || ((stuckRouter.failedRounds >= 3 || barrier5bBothExhausted) && !inFinalBayHomingBold)) {
             boldExitToRoadSec = 0.0;
             boldExitToRoadTotalSec = 0.0;
             boldExitRoadCleanSec = 0.0;
             stuckRouter.barrier5bHandoffActive = false;
+            stuckRouter.bayShutterBypassLeftSec = 0.0;
             if (H_5c && typeof H_5c.setState === "function") {
-              H_5c.setState("5d", barrier5bBothExhausted ? "5b_barrier_exhausted_bailout" : "stuck_3_rounds_failed_bailout", ctx && ctx.stepCount);
+              H_5c.setState("5d", bayShutterExhaustedTrig ? "6a_shutter_exhausted_bailout" : (barrier5bBothExhausted ? "5b_barrier_exhausted_bailout" : "stuck_3_rounds_failed_bailout"), ctx && ctx.stepCount);
             }
             for (let b5 = 0; b5 < 4 && elapsed < durationSec; b5++) {
               const bAct5 = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
@@ -2857,15 +2901,28 @@
             clearAllVehicleAndDeadEngineLatches();
             blacklistBailedOutCarSpatial(20.0, 5.5);
             resetMotionStates();
-            return buildReturn("stuck_5c_exhausted_bailout", { stuckBailout: true, s1: "on_foot" });
+            return buildReturn("stuck_5c_exhausted_bailout", Object.assign({ stuckBailout: true, s1: "on_foot" }, bayShutterExhaustedTrig ? { bayShutterBailout: true } : {}));
           }
 
-          const picked5c = selectPlaybook5c0() || "5c-4";
+          const picked5c = shutterBlocked6aInTrigger ? "5c-4" : (selectPlaybook5c0() || "5c-4");
           stuckRouter.activePlaybook = picked5c;
           stuckRouter.playbookElapsedSec = 0.0;
           stuckRouter.playbookDispM = 0.0;
 
-          if (picked5c === "5c-4") {
+          if (picked5c === "5c-4" && shutterBlocked6aInTrigger) {
+            const baySideDirTrig = bayNav6aTrig >= 0 ? 1 : -1;
+            stuckRouter.bayShutterBypassDir = baySideDirTrig;
+            stuckRouter.bayShutterBypassLeftSec = 3.5;
+            boldRevDir = -baySideDirTrig;
+            boldCommittedRevDir = boldRevDir;
+            boldRevSteerMag = 0.85;
+            boldRevLeftSec = stuckRouter.bayShutterHitCount >= 2 ? 2.10 : 1.65;
+            boldTurnoutLeftSec = 0.0;
+            boldRevCooldownSec = 0.60;
+            stuckRouter.playbookDir = boldRevDir;
+            stuckRouter.playbookDurSec = boldRevLeftSec;
+            stuckReversesInSlice++;
+          } else if (picked5c === "5c-4") {
             const cyTrig4 = recordCourtyard5c4Cycle(obs);
             if (cyTrig4.count >= 6 && !inFinalBayHomingBold) {
               boldExitToRoadSec = 0.0;
@@ -3161,6 +3218,9 @@
           act.tag = "pos:bold_stuck_reverse";
           if (H_5c) H_5c.stamp(act, "5c-4");
           isMpcRevOrPeek = true;
+          if (boldRevLeftSec <= 0.0 && boldTurnoutLeftSec <= 0.0 && stuckRouter.activePlaybook === "5c-4") {
+            finalizePlaybook5c("5c-4", stuckRouter.bayShutterBypassLeftSec > 0.0 && stuckRouter.bayShutterHitCount <= 2);
+          }
         } else if (boldTurnoutLeftSec > 0) {
           boldTurnoutLeftSec = Math.max(0.0, boldTurnoutLeftSec - dt);
           stuckRouter.playbookElapsedSec += dt;
@@ -3181,33 +3241,152 @@
             finalizePlaybook5c("5c-4", earlyCleanExit4);
           }
         } else if (inFinalBayHomingBold) {
-          // FSM v232b (#2846 E331 P0 #1 — Pay 'n' Spray `6a` Steer Sign-Lock + Speed Taper):
-          // NEVER allow wrapped minimap `destBearing` or sunlit-street `bestSt` to flip steer OPPOSITE a strong
-          // GPS turn (`|navSteerBold| >= 0.55`, e.g. `E331 c02 t=24.46`: `nav=-1.00`, `dBear=+0.79` -> MUST stay LEFT)!
-          // Also modulate high-speed entry (`physSpeedMps > 11 m/s`) cleanly (`r2=0.22..0.28`) while preserving `0.34..0.38`
-          // steady roll-in at normal entry speeds (`<= 11 m/s`, Gate #68)!
+          // FSM v232b (#2846 E331 P0 #1 — Pay 'n' Spray `6a` Steer Sign-Lock + Speed Taper)
+          // + FSM v232l (#3014 E342 c05/c06 P1 #3 — Closed Adjacent Shutter `PURE LUBE` Perimeter Bypass):
+          // If blocked (`l5ContactLocked || physBestClearM < 1.2`) within `<= 30m` of Pay 'n' Spray while
+          // `|navSteer| >= 0.85` points sideways through an adjacent closed wall/shutter (`PURE LUBE`), NEVER
+          // keep nosing straight back into the shutter — immediately emit `0` forward `r2`, back out via `5c-4`
+          // angled away from the shutter (`boldRevDir = -sign(navSteer)` so nose swings toward the open bay),
+          // and swing wide around in `navSteer`'s direction (`pos:bay_shutter_perimeter_bypass`) to line up cleanly!
           isActualBayHoming = true;
-          let homingLx6a = rawBayHomingBold
-            ? clamp(liveDestBearingBay * 1.15, -0.70, 0.70)
-            : clamp((bayNavAvailable6a ? rawNavForBay6a : bayHomingLastNavSteer) * 0.85, -0.70, 0.70);
-          if (bayNavStrong6a) {
-            if (!rawBayHomingBold || (homingLx6a * rawNavForBay6a < -0.10)) {
-              homingLx6a = clamp(rawNavForBay6a * 0.85, -0.70, 0.70);
-            }
+          const hudDist6a = readHudDestDistM5c(obs);
+          const nearBay30m6a = Boolean(hudDist6a === null || hudDist6a <= 30.0);
+          const bayNav6a = (hasNavBold || hasNearBold) ? rawNavForBay6a : bayHomingLastNavSteer;
+          if ((stuckRouter.clockSec - stuckRouter.bayShutterLastHitClockSec) > 14.0) {
+            stuckRouter.bayShutterHitCount = 0;
           }
-          act.lx = Number(homingLx6a.toFixed(4));
-          const spd6a = dynTruth.physSpeedMps;
-          if (spd6a >= 15.0) {
-            act.r2 = 0.22;
-          } else if (spd6a > 11.0) {
-            act.r2 = 0.28;
+          const stalledAtShutter6a = Boolean(
+            !dynTruth.physMoving ||
+            dynTruth.physSpeedMps < 1.0 ||
+            dynTruth.physStuckPushing === true
+          );
+          const rawShutterHit6a = Boolean(
+            nearBay30m6a &&
+            stalledAtShutter6a &&
+            (l5Locked5c || dynTruth.physBestClearM < 1.2) &&
+            Math.abs(bayNav6a) >= 0.85
+          );
+          if (rawShutterHit6a) {
+            stuckRouter.bayShutterBlockSec = (Number(stuckRouter.bayShutterBlockSec) || 0.0) + dt;
           } else {
-            act.r2 = liveDestDistNorm <= 0.20 ? 0.34 : 0.38;
+            stuckRouter.bayShutterBlockSec = 0.0;
           }
-          act.l2 = 0.0;
-          act.buttons = [];
-          act.tag = "pos:final_garage_homing";
-          if (H_5c) H_5c.stamp(act, "6a");
+          const shutterBlocked6aNow = Boolean(
+            rawShutterHit6a &&
+            (dynTruth.physStuckPushing === true || (stuckRouter.bayShutterBlockSec + 1e-6) >= 0.15)
+          );
+          if (shutterBlocked6aNow) {
+            stuckRouter.bayShutterBlockSec = 0.0;
+            stuckRouter.bayShutterHitCount = (stuckRouter.bayShutterHitCount || 0) + 1;
+            stuckRouter.bayShutterLastHitClockSec = stuckRouter.clockSec;
+            // FSM v232l R2 (#3021 Red-Team P1 #1): Hard-cap repeated closed-shutter bounces at `>= 4` hits
+            // (regardless of `physStuckPushing` or `failedRounds`) with canonical 4-tick K6 `5d` bailout + 20s blacklist!
+            if (stuckRouter.bayShutterHitCount >= 4) {
+              boldExitToRoadSec = 0.0;
+              boldExitToRoadTotalSec = 0.0;
+              boldExitRoadCleanSec = 0.0;
+              stuckRouter.barrier5bHandoffActive = false;
+              stuckRouter.bayShutterBypassLeftSec = 0.0;
+              if (H_5c && typeof H_5c.setState === "function") {
+                H_5c.setState("5d", "6a_shutter_exhausted_bailout", ctx && ctx.stepCount);
+              }
+              for (let bSh = 0; bSh < 4 && elapsed < durationSec; bSh++) {
+                const bActSh = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+                if (H_5c) H_5c.stamp(bActSh, "5d");
+                yield bActSh;
+                elapsed += stepDt(ctx.obs);
+              }
+              clearAllVehicleAndDeadEngineLatches();
+              blacklistBailedOutCarSpatial(20.0, 5.5);
+              resetMotionStates();
+              return buildReturn("stuck_5c_exhausted_bailout", { stuckBailout: true, bayShutterBailout: true, s1: "on_foot" });
+            }
+            const baySideDir6a = bayNav6a >= 0 ? 1 : -1;
+            stuckRouter.bayShutterBypassDir = baySideDir6a;
+            stuckRouter.bayShutterBypassLeftSec = 3.5;
+            stuckRouter.callerCode = "6a";
+            stuckRouter.cleanCruiseSec = 0.0;
+            stuckRouter.cleanCruiseDispM = 0.0;
+            if (H_5c && typeof H_5c.setState === "function") {
+              H_5c.setState("5c-0", "6a_closed_shutter_bypass", ctx && ctx.stepCount);
+            }
+            boldRevDir = -baySideDir6a;
+            boldCommittedRevDir = boldRevDir;
+            boldRevSteerMag = 0.85;
+            boldRevLeftSec = stuckRouter.bayShutterHitCount >= 2 ? 2.10 : 1.65;
+            boldTurnoutLeftSec = 0.0;
+            boldRevCooldownSec = 0.60;
+            stuckRouter.activePlaybook = "5c-4";
+            stuckRouter.playbookElapsedSec = 0.0;
+            stuckRouter.playbookDurSec = boldRevLeftSec;
+            stuckRouter.playbookDir = boldRevDir;
+            stuckRouter.playbookDispM = 0.0;
+            const p4Sh = L0 ? L0.primReverseClear(boldRevDir, boldRevSteerMag, 0.50, "pos:bold_stuck_reverse") : null;
+            act.lx = p4Sh ? p4Sh.lx : clamp(boldRevSteerMag * boldRevDir, -1.0, 1.0);
+            act.r2 = 0.0;
+            act.l2 = p4Sh ? p4Sh.l2 : 0.50;
+            act.buttons = [];
+            act.tag = "pos:bold_stuck_reverse";
+            if (H_5c) H_5c.stamp(act, "5c-4");
+            stuckReversesInSlice++;
+            isMpcRevOrPeek = true;
+          } else if (stuckRouter.bayShutterBypassLeftSec > 0.0) {
+            stuckRouter.bayShutterBypassLeftSec = Math.max(0.0, stuckRouter.bayShutterBypassLeftSec - dt);
+            const openBayAligned6a = Boolean(
+              !l5Locked5c &&
+              dynTruth.physBestClearM >= 5.0 &&
+              Math.abs(bayNav6a) < 0.45 &&
+              Math.abs(liveDestBearingBay) < 0.35
+            );
+            if (openBayAligned6a) {
+              stuckRouter.bayShutterBypassLeftSec = 0.0;
+              act.lx = Number(clamp(liveDestBearingBay * 1.15, -0.70, 0.70).toFixed(4));
+              act.r2 = liveDestDistNorm <= 0.20 ? 0.34 : 0.38;
+              act.l2 = 0.0;
+              act.buttons = [];
+              act.tag = "pos:final_garage_homing";
+              if (H_5c) H_5c.stamp(act, "6a");
+            } else {
+              const bDir6a = stuckRouter.bayShutterBypassDir !== 0
+                ? stuckRouter.bayShutterBypassDir
+                : (bayNav6a >= 0 ? 1 : -1);
+              const openSt6a = clamp(readFinite(dynTruth.physBestOpenSteer, 0.0), -1.0, 1.0);
+              let bypassLx6a = bDir6a * 0.78;
+              if (openSt6a * bDir6a > 0.10) {
+                bypassLx6a = clamp(0.55 * (bDir6a * 0.78) + 0.45 * openSt6a, -0.85, 0.85);
+              } else if (dynTruth.physBestClearM < 3.5 && Math.abs(openSt6a) >= 0.25) {
+                bypassLx6a = clamp(openSt6a * 0.85, -0.85, 0.85);
+              }
+              act.lx = Number(clamp(bypassLx6a, -0.85, 0.85).toFixed(4));
+              act.r2 = 0.36;
+              act.l2 = 0.0;
+              act.buttons = [];
+              act.tag = "pos:bay_shutter_perimeter_bypass";
+              if (H_5c) H_5c.stamp(act, "6a");
+            }
+          } else {
+            let homingLx6a = rawBayHomingBold
+              ? clamp(liveDestBearingBay * 1.15, -0.70, 0.70)
+              : clamp((bayNavAvailable6a ? rawNavForBay6a : bayHomingLastNavSteer) * 0.85, -0.70, 0.70);
+            if (bayNavStrong6a) {
+              if (!rawBayHomingBold || (homingLx6a * rawNavForBay6a < -0.10)) {
+                homingLx6a = clamp(rawNavForBay6a * 0.85, -0.70, 0.70);
+              }
+            }
+            act.lx = Number(homingLx6a.toFixed(4));
+            const spd6a = dynTruth.physSpeedMps;
+            if (spd6a >= 15.0) {
+              act.r2 = 0.22;
+            } else if (spd6a > 11.0) {
+              act.r2 = 0.28;
+            } else {
+              act.r2 = liveDestDistNorm <= 0.20 ? 0.34 : 0.38;
+            }
+            act.l2 = 0.0;
+            act.buttons = [];
+            act.tag = "pos:final_garage_homing";
+            if (H_5c) H_5c.stamp(act, "6a");
+          }
         } else if (boldExitToRoadSec > 0) {
           // FSM v231c (#2803 — `pos:bold_exit_to_road` "先上馬路"):
           // Temporarily ZERO out through-fence `navSteer` pull (`0.0 * navSteer`) and steer 100% toward the

@@ -1013,6 +1013,34 @@
       };
     }
 
+    // FSM v232l (#3014 E344 c08 P0 #1 — Post-Bailout Close-Car Reboard Lockout Belt-and-Suspenders):
+    // Refuse to press `triangle` on a close car (`dist < 0.35` or `vehFrac >= 0.08`) while the 18s post-bailout
+    // reboard lockout is still active (cleared early once measured walk-away >= 6.0m or `vehFrac < 0.08` >= 2.0s).
+    if (!globalShadow && ctx.obs && ctx.obs.s1 === "on_foot") {
+      const lockSp = globalThis.__FSM_LOCK_SPATIAL__;
+      const blockedReboardNow = Boolean(
+        globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ &&
+        globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__.active === true &&
+        Number(globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__.ttlSec) > 0.0 && (
+          (lockSp && typeof lockSp.isBlockedByPostBailoutLockout === "function")
+            ? lockSp.isBlockedByPostBailoutLockout(ctx.obs, null)
+            : true
+        )
+      );
+      if (blockedReboardNow) {
+        return {
+          ok: false,
+          reason: "post_bailout_reboard_lockout_veto",
+          airStealVetoed: true,
+          triAttempted: false,
+          lockpickAttempted: false,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+        };
+      }
+    }
+
     // FSM v230g (#2449) + FSM v230x (#2745 P0 #2b — E325 c04 PHANTOM semi pre-triangle reject!):
     // Immediate pre-entry own-Red-SUV & oversized commercial semi-cab/livery veto BEFORE pressing `triangle` once on foot!
     if (!globalShadow && ctx.obs && ctx.obs.s1 === "on_foot") {

@@ -2729,7 +2729,8 @@
     if (S_sw && typeof S_sw.updateDryRoadAheadTracker === "function") {
       S_sw.updateDryRoadAheadTracker(obs, ctx);
     }
-    // FSM v231 (#2771 — GPU > ML) + FSM v231d R2 (#2815 Red-Team) + FSM v232g (#2917 E336 wanted blue-flash veto):
+    // FSM v231 (#2771 — GPU > ML) + FSM v231d R2 (#2815 Red-Team) + FSM v232g (#2917 E336 wanted blue-flash veto)
+    // + FSM v232l (#3014 E343 c04..c05 + E344 c01..c02 murky olive canal sustained dual-flank rescue):
     // Authoritative Tier-2 GPU `obs.dynamicTruth.physInWater` overrides raw ML `in_water`,
     // guarded by strict dry-concrete + flashing wanted-minimap belt-and-suspenders vetoes!
     const dtSw = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
@@ -2738,6 +2739,9 @@
       // ALWAYS proves swimming even when underwater pitch=+15° triggers GPU `skyZenithNotWater` (`physInWater=false`)!
       if ((Number(obs.minimapGpsConf) || 0) < 0.35 && hasSwimOcrInMission(obs)) {
         globalThis.__RECENT_SWIM_OCR_SEC__ = 3.0;
+        return true;
+      }
+      if (S_sw && typeof S_sw.isDualFlankCanalWaterNow === "function" && S_sw.isDualFlankCanalWaterNow(obs, ctx)) {
         return true;
       }
       const dryConcreteSw = Boolean(S_sw && typeof S_sw.isStrictDryConcreteWaterVeto === "function" && S_sw.isStrictDryConcreteWaterVeto(obs));
@@ -3184,6 +3188,11 @@
       }
       globalThis.__FSM_BEV_TARGET__ = null;
       globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = true;
+      if (globalThis.__FSM_LOCK_SPATIAL__ && typeof globalThis.__FSM_LOCK_SPATIAL__.armPostBailoutReboardLockout === "function") {
+        globalThis.__FSM_LOCK_SPATIAL__.armPostBailoutReboardLockout(18.0);
+      } else {
+        globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ = { active: true, ttlSec: 18.0, walkedM: 0.0, lowVehSec: 0.0, lastStep: -1 };
+      }
     }
     function isTransientOverheadOrSeatedOnFootMission(obsT) {
       if (!obsT || typeof obsT !== "object") return false;
@@ -8698,7 +8707,7 @@
               // then pivot cleanly away (`rx: 0.65` for `0.65s`) and sprint away (`buttons: ["cross"]`, `ly: -1.0`) for
               // `>= 4.5s` on foot so Jason leaves the wedged car far behind instead of immediately re-stealing it!
               let fExit = 0;
-              while (fExit < 1.5 && ctx.obs && ctx.obs.s1 === "in_vehicle" && !isPoliceActiveForBailoutMission(ctx.obs, ctx)) {
+              while (fExit < 1.5 && ctx.obs && (ctx.obs.s1 === "in_vehicle" || (ctx.obs.dynamicTruth && ctx.obs.dynamicTruth.physSeatedInCar === true)) && !isPoliceActiveForBailoutMission(ctx.obs, ctx)) {
                 cycleYielded = true;
                 yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
                 fExit += stepDt(ctx.obs);
@@ -8710,7 +8719,7 @@
                 yield { lx: 0.45, ly: -1.0, rx: rxPivotAb, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
                 const fwdt = stepDt(ctx.obs);
                 if (globalThis.__FSM_LOCK_SPATIAL__ && typeof globalThis.__FSM_LOCK_SPATIAL__.deadReckon === "function") {
-                  globalThis.__FSM_LOCK_SPATIAL__.deadReckon(ctx.obs, -1.0, rxPivotAb, fwdt, 0.45);
+                  globalThis.__FSM_LOCK_SPATIAL__.deadReckon(ctx.obs, -1.0, rxPivotAb, fwdt, 0.45, false);
                 }
                 fWalk += fwdt;
               }
@@ -9658,6 +9667,9 @@
                   tag: "pos:abandon_stubborn_car_walk",
                 };
                 const adt = stepDt(ctx.obs);
+                if (globalThis.__FSM_LOCK_SPATIAL__ && typeof globalThis.__FSM_LOCK_SPATIAL__.deadReckon === "function") {
+                  globalThis.__FSM_LOCK_SPATIAL__.deadReckon(ctx.obs, walkLyAb, Number(camRx.toFixed(3)), adt, Number(awaySteer.toFixed(3)), false);
+                }
                 abT += adt;
                 if (vaultCooldownSec > 0) vaultCooldownSec = Math.max(0, vaultCooldownSec - adt);
               }
@@ -9802,6 +9814,7 @@
             globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
             globalThis.__FSM_BLACKLISTED_CARS__ = [];
             globalThis.__FSM_REMEMBERED_CARS__ = [];
+            globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ = null;
             globalThis.__FSM_BEV_TARGET__ = null;
             summary.payNSprayMarked = false;
             summary.payNSpraySkippedAlreadyActive = false;
