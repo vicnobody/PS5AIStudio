@@ -685,6 +685,9 @@
         confirmStreak = 0;
       }
       const lpWaitAct = { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+      if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+        globalThis.__FSM_HFSM__.stamp(lpWaitAct, isIgnitionContext ? "3d" : "3c");
+      }
       if (pinnedLpBevTarget && (!ctx.obs || ctx.obs.s1 !== "in_vehicle")) {
         globalThis.__FSM_BEV_TARGET__ = pinnedLpBevTarget;
         lpWaitAct.bevTarget = pinnedLpBevTarget;
@@ -869,6 +872,9 @@
             streak = 0;
           }
           const lpWaitAct = { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
+      if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+        globalThis.__FSM_HFSM__.stamp(lpWaitAct, isIgnitionContext ? "3d" : "3c");
+      }
       if (pinnedLpBevTarget && (!ctx.obs || ctx.obs.s1 !== "in_vehicle")) {
         globalThis.__FSM_BEV_TARGET__ = pinnedLpBevTarget;
         lpWaitAct.bevTarget = pinnedLpBevTarget;
@@ -1000,7 +1006,11 @@
             const liveMinIgnHold = Math.min(minIgnHold, liveHoldSec);
             const maxHold = Math.max(liveHoldSec, Number(o.maxHotHoldSec) || 3.5);
             if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
-            yield { rx: holdRx, ry: holdRy, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
+            const lpHoldAct = { rx: holdRx, ry: holdRy, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
+            if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+              globalThis.__FSM_HFSM__.stamp(lpHoldAct, isIgnitionContext ? "3d" : "3c");
+            }
+            yield lpHoldAct;
             const hdt = stepDt(ctx.obs);
             totalAccRy += holdRy * hdt;
             hold += hdt;

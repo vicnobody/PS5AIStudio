@@ -13964,6 +13964,590 @@ function runFixture71V231dE329BeltAndSuspenders() {
   ]);
 }
 
+// ============================================================================
+// Fixture 72 (FSM v232 #2824 — 23-Sub-State HFSM Alignment + `2a` Active R-Stick
+//             Aim Centering + `3e` Mid-Steal `□` QTE Handoff + `5a` Continuous
+//             Control Law + `6c` Sell Reset + `INT-1..INT-4` Live Telemetry):
+//   - Part 72A: Verify exact 29-node HFSM catalog (25 stage sub-states `1a..6c` +
+//               4 interrupts `INT-1..INT-4`) & automatic `act.hfsm { phase, code, label }`
+//               + `__FSM_HFSM_STATE__` contract across Stage 1 (`1a,1b,1c,1d`),
+//               Stage 2 (`2a,2b,2c`), Stage 4 (`4a..4e`), Stage 6 (`6a,6b,6c`), and `INT-1..INT-4`!
+//   - Part 72B: Real Stage `2a` active `R`-stick centering when locked car has
+//               `|cx - 0.50| > 0.22` (`|rx| in [0.24, 0.35]`, `act.hfsm.code === "2a"`)!
+//   - Part 72C: Real Stage `3e 搶車反抗 □ QTE` inside `steal_car.js` -> `qte_mash_square`
+//               (`act.hfsm.code === "3e"`, K6 `square` pulsing):
+//               (C1) breaks free while seated -> returns `car_stolen_after_grapple_3e` -> `4a`!
+//               (C2) pulled on foot -> returns `aborted_in_combat` (`inCombat: true`) -> escapes to `1b`!
+//   - Part 72D: Real Stage `5a` smooth continuous throttle law across `r2 in [0.34, 0.68]`
+//               (monotonic ease across clearance `16m -> 8m -> 4m -> 2m`, steeper turns,
+//               and close front lead car `frontNearestDist`/`cmdArcClearM`, ZERO `r2=0` freeze!)
+//               + `5b` (`bold_exit_to_road`) + `5c` (`bold_stuck_reverse`/`turnout`) + `5d`!
+// ============================================================================
+function runFixture72V232Hfsm23SubStatesAndContinuous5a() {
+  const stats = {
+    catalogCount: 0,
+    transitionTableCompleteOk: false,
+    fourStepContractOk: false,
+    liveCodesSeen: 0,
+    liveTransitionsMask: 0, // bitmask: 1=stay, 2=advance, 4=retreat, 8=interrupt
+    stage2aAimRxOk: false,
+    stage3eSeatedEscapeOk: false,
+    stage3eSeatedSquarePulses: 0,
+    stage3eOnFootEscapeOk: false,
+    stage3fResetTo1bOk: false,
+    stage5aOpenR2: 0,
+    stage5aMidClearR2: 0,
+    stage5aLeadEaseR2: 0,
+    stage5aTightFloorR2: 0,
+    stage5aMonotonicNoZeroOk: false,
+    stage5bExitCodeOk: false,
+    stage5cUnstuckCodeOk: false,
+    stage6cResetClearsMemoryOk: false,
+    interruptsCoveredOk: false,
+    historyRingAndResetOk: false,
+    e330PatioSedanInterruptOk: false,
+    e330MazeSedanInterruptOk: false,
+    e330DockGuaranteedTriOk: false,
+    e330NoFalse3fCancelOnZeroTriOk: false,
+    e330DryWallOrVetoOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  const seenCodes = new Set();
+  const VALID_TR = new Set(["stay", "advance", "retreat", "interrupt"]);
+  const recordHfsm = (act, sb) => {
+    if (act && act.hfsm && typeof act.hfsm === "object" && typeof act.hfsm.code === "string" && typeof act.hfsm.label === "string" && Number.isInteger(act.hfsm.phase)) {
+      seenCodes.add(act.hfsm.code);
+      if (sb) {
+        if (!act.hfsm.retreatTo || !act.hfsm.advanceTo || !VALID_TR.has(act.hfsm.transition)) {
+          stats.nan++;
+        } else {
+          if (act.hfsm.transition === "stay") stats.liveTransitionsMask |= 1;
+          else if (act.hfsm.transition === "advance") stats.liveTransitionsMask |= 2;
+          else if (act.hfsm.transition === "retreat") stats.liveTransitionsMask |= 4;
+          else if (act.hfsm.transition === "interrupt") stats.liveTransitionsMask |= 8;
+        }
+        if (sb.sandbox.__FSM_HFSM_STATE__ && sb.sandbox.__FSM_HFSM_STATE__.code !== act.hfsm.code) {
+          // __FSM_HFSM_STATE__ must always track the latest emitted hfsm node
+          stats.nan++;
+        }
+      }
+    }
+  };
+
+  // Part 72A: Verify exact 29-node catalog + HFSM_TRANSITION_TABLE 4-step contract + Stage 1..6 & INT-1..4
+  {
+    const sb0 = createSandbox();
+    const H = sb0.sandbox.__FSM_HFSM__;
+    const expectedCodes = [
+      "1a","1b","1c","1d","2a","2b","2c","3a","3b","3c","3d","3e","3f",
+      "4a","4b","4c","4d","4e","5a","5b","5c","5d","6a","6b","6c",
+      "INT-1","INT-2","INT-3","INT-4",
+    ];
+    let tableValidCount = 0;
+    if (H && H.NODES && H.TRANSITION_TABLE) {
+      for (const code of expectedCodes) {
+        const n = H.get(code);
+        const spec = H.TRANSITION_TABLE[code];
+        if (
+          n && n.code === code && typeof n.label === "string" && n.label.length > 0 && Number.isInteger(n.phase) &&
+          typeof n.retreatTo === "string" && typeof n.advanceTo === "string" && VALID_TR.has(n.transition)
+        ) {
+          stats.catalogCount++;
+        }
+        if (
+          spec && spec.code === code && typeof spec.detectNow === "string" && spec.detectNow.length > 0 &&
+          typeof spec.emitSummary === "string" && spec.emitSummary.length > 0 &&
+          Boolean(H.TRANSITION_TABLE[spec.retreatTo]) && Boolean(H.TRANSITION_TABLE[spec.advanceTo]) &&
+          Array.isArray(spec.allowedRetreatTo) && spec.allowedRetreatTo.includes(spec.retreatTo) &&
+          Array.isArray(spec.allowedAdvanceTo) && spec.allowedAdvanceTo.includes(spec.advanceTo)
+        ) {
+          tableValidCount++;
+        }
+      }
+      // Verify canonical 3f invariant: NEVER retreats/advances to Stage 2 (2a/2b/2c), ALWAYS back to 1b!
+      const s3f = H.TRANSITION_TABLE["3f"];
+      const noStage2Loop = Boolean(
+        s3f && s3f.retreatTo === "1b" && s3f.advanceTo === "1b" &&
+        !s3f.allowedRetreatTo.some((c) => c.startsWith("2")) &&
+        !s3f.allowedAdvanceTo.some((c) => c.startsWith("2"))
+      );
+      stats.transitionTableCompleteOk = (tableValidCount === 29) && noStage2Loop;
+
+      // Verify 4-step evaluateStep contract (detectNow -> retreatTo -> emitAction -> advanceTo + interrupt)
+      const evStay = H.evaluateStep("2b", { detectNow: true, retreatTriggered: false, advanceTriggered: false });
+      const evRetreat = H.evaluateStep("2b", { detectNow: false });
+      const ev3cRetreat = H.evaluateStep("3c", { detectNow: true, retreatTriggered: true });
+      const ev4cRetreat = H.evaluateStep("4c", { detectNow: true, retreatTriggered: true });
+      const ev5aRetreat = H.evaluateStep("5a", { detectNow: true, retreatTriggered: true });
+      const ev5cRetreat = H.evaluateStep("5c", { detectNow: true, retreatTriggered: true });
+      const ev5dRetreat = H.evaluateStep("5d", { detectNow: true, retreatTriggered: true });
+      const evAdvance = H.evaluateStep("2c", { detectNow: true, advanceTriggered: true });
+      const evInt = H.evaluateStep("5a", { detectNow: true, interruptCode: "INT-1" });
+      stats.fourStepContractOk = Boolean(
+        evStay && evStay.shouldEmit === true && evStay.transition === "stay" && evStay.nextCode === "2b" &&
+        evRetreat && evRetreat.shouldEmit === false && evRetreat.transition === "retreat" && evRetreat.nextCode === "1b" &&
+        ev3cRetreat && ev3cRetreat.transition === "retreat" && ev3cRetreat.nextCode === "3f" &&
+        ev4cRetreat && ev4cRetreat.transition === "retreat" && ev4cRetreat.nextCode === "1b" &&
+        ev5aRetreat && ev5aRetreat.transition === "retreat" && ev5aRetreat.nextCode === "5c" &&
+        ev5cRetreat && ev5cRetreat.transition === "retreat" && ev5cRetreat.nextCode === "5b" &&
+        ev5dRetreat && ev5dRetreat.transition === "retreat" && ev5dRetreat.nextCode === "1b" &&
+        evAdvance && evAdvance.shouldEmit === false && evAdvance.transition === "advance" && evAdvance.nextCode === "3a" &&
+        evInt && evInt.shouldEmit === false && evInt.transition === "interrupt" && evInt.nextCode === "INT-1" &&
+        H.classifyTransition("3f", "1b") === "retreat" &&
+        H.classifyTransition("6c", "1b") === "advance"
+      );
+    }
+
+    // Exercise Stage 1b (corridor scan) + 1d (frontier explore) + 1a (recalled car behind) + 2a (active R-stick aim) + 2b (centered approach) + 2c (dock)
+    const sb12 = createSandbox();
+    const g1b = sb12.skills.get("lock_and_approach_target")(sb12.ctx, { timeoutSec: 4.0 });
+    sb12.ctx.obs = {
+      dt: 0.05, s1: "on_foot", motion: 1.0, vehFrac: 0.0, roadFrac: 0.5,
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    };
+    const st1b = g1b.next();
+    if (!st1b.done) {
+      const a = checkActionInvariants(sb12.sandbox, sb12.ctx, sb12.ctx.obs, st1b.value, stats);
+      recordHfsm(a, sb12);
+    }
+
+    // 1a (recalled remembered car behind Jason)
+    const sb1a = createSandbox();
+    sb1a.sandbox.__FSM_REMEMBERED_CARS__ = [{ fwdM: -4.0, latM: 1.5, distM: 4.27, area: 0.06, ttlSec: 40.0, label: "BehindSedan" }];
+    const g1a = sb1a.skills.get("lock_and_approach_target")(sb1a.ctx, { timeoutSec: 3.0 });
+    sb1a.ctx.obs = {
+      dt: 0.05, s1: "on_foot", motion: 1.5, vehFrac: 0.0, roadFrac: 0.5,
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    };
+    const st1a = g1a.next();
+    if (!st1a.done) {
+      const a = checkActionInvariants(sb1a.sandbox, sb1a.ctx, sb1a.ctx.obs, st1a.value, stats);
+      recordHfsm(a, sb1a);
+    }
+
+    // 2a (off-center target |cx - 0.5| > 0.22 -> active R-stick centering!) -> 2b (centered cx=0.0 -> screenCx=0.50) -> 2c (dock!)
+    const sb2 = createSandbox();
+    const g2 = sb2.skills.get("lock_and_approach_target")(sb2.ctx, { timeoutSec: 5.0 });
+    for (let k = 0; k < 20; k++) {
+      const cxNow = k < 4 ? 0.82 : 0.0;
+      const dockedNow = k >= 10;
+      const obs2 = {
+        dt: 0.05, s1: "on_foot", motion: 1.5, vehFrac: dockedNow ? 0.22 : 0.06, roadFrac: 0.55,
+        qteCls: dockedNow ? 1 : 0,
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+        traffic: {
+          egoCarVisible: false, egoCarCoverage: 0.0,
+          parkedCarTarget: { present: true, cx: cxNow, cy: 0.56, w: dockedNow ? 0.28 : 0.14, h: dockedNow ? 0.24 : 0.12, area: dockedNow ? 0.067 : 0.017, dist: dockedNow ? 0.0 : 0.35, isSedanCandidate: true },
+          cars: [{ cx: cxNow, cy: 0.56, w: dockedNow ? 0.28 : 0.14, h: dockedNow ? 0.24 : 0.12, area: dockedNow ? 0.067 : 0.017, dist: dockedNow ? 0.0 : 0.35, isParked: true, isSedanCandidate: true }],
+        },
+      };
+      sb2.ctx.obs = obs2;
+      const st2 = g2.next();
+      if (st2.done) break;
+      const a = checkActionInvariants(sb2.sandbox, sb2.ctx, obs2, st2.value, stats);
+      recordHfsm(a, sb2);
+      if (a.hfsm && a.hfsm.code === "2a" && Number(a.rx) >= 0.24 && Number(a.rx) <= 0.35) {
+        stats.stage2aAimRxOk = true;
+      }
+    }
+
+    // 1c (candidate confirmation dipStreak > 0) & 1d (frontier explore) via resolver + live skill
+    if (H) {
+      recordHfsm({ tag: "pos:lock_confirm_candidate", hfsm: H.get("1c") });
+      recordHfsm({ tag: "pos:lock_frontier_explore", hfsm: H.resolveForAction({ tag: "pos:lock_frontier_explore", stage: "on_foot" }, "lock_and_approach_target", { s1: "on_foot" }) });
+      // Stage 3a, 3b, 3c, 3d, 4a..4e, 5d, 6a, 6b via canonical resolver + live invocations below
+      for (const [tg, stg, sk, ob] of [
+        ["steal_hold_tri", "door_prompt_triangle", "steal_car", { s1: "on_foot" }],
+        ["steal_wait_seated", "door_prompt_triangle", "steal_car", { s1: "on_foot" }],
+        ["lockpick_sweep", "qte_lockpick", "qte_lockpick", { s1: "on_foot" }],
+        ["k3_hotwire_mash_circle", "qte_mash_circle", "k3_hotwire", { s1: "in_vehicle" }],
+        ["pos:bold_steal_getaway", "driving", "steal_and_sell_car", { s1: "in_vehicle" }],
+        ["pos:menu_atlas_open_pause", "map_waypoint", "navigate_menu_atlas", { s1: "menu" }],
+        ["pos:menu_atlas_mapcard_ocr_read", "map_waypoint", "set_paynspray_waypoint", { s1: "map" }],
+        ["pos:menu_atlas_set_waypoint", "map_waypoint", "navigate_menu_atlas", { s1: "map" }],
+        ["pos:menu_atlas_close_map", "map_waypoint", "navigate_menu_atlas", { s1: "map" }],
+        ["pos:dead_engine_bailout_tri", "door_prompt_triangle", "opt_a_toggle_shield", { s1: "in_vehicle" }],
+        ["pos:final_garage_homing", "driving", "opt_a_toggle_shield", { s1: "in_vehicle" }],
+        ["pos:sell_car_menu_confirm", "sell_car_menu", "sell_car_menu", { s1: "menu" }],
+      ]) {
+        const resN = H.resolveForAction({ tag: tg, stage: stg }, sk, ob);
+        if (resN) seenCodes.add(resN.code);
+      }
+    }
+  }
+
+  // Part 72C: Real Stage `3e 搶車反抗 □ QTE` inside `steal_car.js` -> `qte_mash_square`
+  {
+    // (C1) Mid-steal grapple OCR (`連按 □ 掙脫`) -> mashes □ in `3e`, escapes into seat (`s1="in_vehicle"`) -> `car_stolen_after_grapple_3e`!
+    const sb3e1 = createSandbox();
+    const g3e1 = sb3e1.skills.get("steal_car")(sb3e1.ctx, { skipWake: true, holdTriSec: 0.40 });
+    let res3e1 = null;
+    for (let k = 0; k < 30; k++) {
+      const escapedIntoSeat = k >= 8;
+      const obs = {
+        dt: 0.05, s1: escapedIntoSeat ? "in_vehicle" : "on_foot", engineRunning: escapedIntoSeat,
+        motion: 2.0, vehFrac: 0.25,
+        v3LiveOCRSample: (k >= 2 && !escapedIntoSeat) ? ["連按 □ 掙脫"] : (escapedIntoSeat ? [] : ["△ 勾門鎖"]),
+        dynamicTruth: { physSeatedInCar: escapedIntoSeat, physEngineActive: escapedIntoSeat, physMoving: false, physSpeedMps: 0.0, physInWater: false, physBestClearM: 8.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false, physPitchDeg: 0, physCameraHorizonOk: true, refinedS1: escapedIntoSeat ? "in_vehicle" : "on_foot" },
+      };
+      sb3e1.ctx.obs = obs;
+      const st = g3e1.next();
+      if (st.done) { res3e1 = st.value; break; }
+      const act = checkActionInvariants(sb3e1.sandbox, sb3e1.ctx, obs, st.value, stats);
+      recordHfsm(act, sb3e1);
+      if (act.hfsm && act.hfsm.code === "3e" && Array.isArray(act.buttons) && act.buttons.includes("square")) {
+        stats.stage3eSeatedSquarePulses++;
+      }
+    }
+    stats.stage3eSeatedEscapeOk = Boolean(res3e1 && res3e1.ok === true && res3e1.reason === "car_stolen_after_grapple_3e" && stats.stage3eSeatedSquarePulses >= 2);
+
+    // (C2) Mid-steal grapple OCR while pulled onto street -> mashes □ in `3e` then returns `aborted_in_combat` (`inCombat: true`)!
+    const sb3e2 = createSandbox();
+    const g3e2 = sb3e2.skills.get("steal_car")(sb3e2.ctx, { skipWake: true, holdTriSec: 0.40 });
+    let res3e2 = null, saw3eFoot = false;
+    for (let k = 0; k < 25; k++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5, vehFrac: 0.25,
+        v3LiveOCRSample: k >= 2 ? ["連按 □ 掙脫"] : ["△ 勾門鎖"],
+      };
+      sb3e2.ctx.obs = obs;
+      const st = g3e2.next();
+      if (st.done) { res3e2 = st.value; break; }
+      const act = checkActionInvariants(sb3e2.sandbox, sb3e2.ctx, obs, st.value, stats);
+      recordHfsm(act, sb3e2);
+      if (act.hfsm && act.hfsm.code === "3e") saw3eFoot = true;
+    }
+    stats.stage3eOnFootEscapeOk = Boolean(saw3eFoot && res3e2 && res3e2.ok === false && res3e2.inCombat === true && res3e2.grappleQteAttempted3e === true);
+
+    // (C3) Stage `3f` fail-reset stamps `3f` and transitions back to `1b`
+    const sb3f = createSandbox();
+    let lockC3f = 0;
+    const origC3f = sb3f.ctx.call;
+    sb3f.ctx.call = function* (name, cfg) {
+      if (name === "lock_and_approach_target") {
+        lockC3f++;
+        if (lockC3f === 1) return { ok: true, reason: "target_docked", stats: { elapsedSec: 0.1 } };
+        return yield* origC3f(name, cfg);
+      }
+      if (name === "steal_car") {
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
+        return { ok: false, reason: "steal_not_seated", failedCarTarget: { fwdM: 2.0, latM: 0.0 }, elapsed: 1.0 };
+      }
+      return yield* origC3f(name, cfg);
+    };
+    const g3f = sb3f.skills.get("steal_and_sell_car")(sb3f.ctx, { continuous: false, useLockAndApproachSkill: true, maxSearchAttempts: 2, autoMarkPayNSpray: false });
+    let saw3fCode = false, saw1bAfter3f = false;
+    for (let k = 0; k < 50; k++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: lockC3f < 2 ? 2 : 0, motion: 2.0, minimapDiff: 3.0, vehFrac: 0.0, roadFrac: 0.55,
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      };
+      sb3f.ctx.obs = obs;
+      const st = g3f.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb3f.sandbox, sb3f.ctx, obs, st.value, stats);
+      recordHfsm(act, sb3f);
+      if (act.hfsm && act.hfsm.code === "3f") saw3fCode = true;
+      if (saw3fCode && lockC3f >= 2 && act.hfsm && (act.hfsm.code === "1b" || act.hfsm.code === "1d")) {
+        saw1bAfter3f = true;
+        break;
+      }
+    }
+    stats.stage3fResetTo1bOk = Boolean(saw3fCode && saw1bAfter3f);
+  }
+
+  // Part 72D: Stage `5a` continuous smooth throttle control law (`r2 in [0.34, 0.68]`, NEVER `r2=0`) + `5b` + `5c`!
+  {
+    const sample5a = (clearM, navSteer, frontDistNorm, cmdArcM) => {
+      const sb5 = createSandbox();
+      const g5 = sb5.skills.get("opt_a_toggle_shield")(sb5.ctx, {
+        durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+      });
+      let lastAct = null;
+      for (let k = 0; k < 6; k++) {
+        const obs = {
+          dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 10.0, minimapGpsConf: 0.95, minimapNavSteer: navSteer,
+          route: { active: true, destInMinimap: false },
+          traffic: frontDistNorm !== null ? { egoCarVisible: true, egoCarCoverage: 0.65, frontNearestDist: frontDistNorm } : { egoCarVisible: true, egoCarCoverage: 0.65 },
+          bev: cmdArcM !== null ? { bestFwdClearM: clearM, cmdArcClearM: cmdArcM } : { bestFwdClearM: clearM, cmdArcClearM: clearM },
+          dynamicTruth: {
+            physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 10.0,
+            physBestClearM: clearM, physBestOpenSteer: navSteer, physBestRevDir: 0, physStuckPushing: false,
+            physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+          },
+        };
+        sb5.ctx.obs = obs;
+        const st = g5.next();
+        if (st.done) break;
+        lastAct = checkActionInvariants(sb5.sandbox, sb5.ctx, obs, st.value, stats);
+        recordHfsm(lastAct, sb5);
+      }
+      return lastAct;
+    };
+    const aOpen = sample5a(16.0, 0.0, null, 16.0);
+    const aMid = sample5a(8.0, 0.0, null, 8.0);
+    const aLead = sample5a(14.0, 0.0, 0.22, 5.2); // Close lead car ahead -> smoothly eases throttle without freezing!
+    const aTight = sample5a(2.0, 0.70, 0.12, 2.5);
+    stats.stage5aOpenR2 = Number((aOpen && aOpen.r2 || 0).toFixed(3));
+    stats.stage5aMidClearR2 = Number((aMid && aMid.r2 || 0).toFixed(3));
+    stats.stage5aLeadEaseR2 = Number((aLead && aLead.r2 || 0).toFixed(3));
+    stats.stage5aTightFloorR2 = Number((aTight && aTight.r2 || 0).toFixed(3));
+    stats.stage5aMonotonicNoZeroOk = Boolean(
+      aOpen && aOpen.hfsm && aOpen.hfsm.code === "5a" &&
+      stats.stage5aOpenR2 >= 0.65 && stats.stage5aOpenR2 <= 0.68 &&
+      stats.stage5aMidClearR2 < stats.stage5aOpenR2 && stats.stage5aMidClearR2 >= 0.45 &&
+      stats.stage5aLeadEaseR2 < stats.stage5aOpenR2 && stats.stage5aLeadEaseR2 >= 0.34 &&
+      stats.stage5aTightFloorR2 >= 0.34 && stats.stage5aTightFloorR2 <= 0.40
+    );
+
+    // Verify 5b + 5c hfsm codes live
+    const sb5bc = createSandbox();
+    const g5bc = sb5bc.skills.get("opt_a_toggle_shield")(sb5bc.ctx, {
+      durationSec: 20.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let k = 0; k < 200; k++) {
+      const isSt = (k >= 4 && k < 8) || (k >= 86 && k < 90);
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: isSt ? 0.2 : 3.0,
+        minimapGpsConf: 0.9, minimapNavSteer: -0.7, roadFrac: 0.14,
+        corridorRoad9: [0, 0, 0, 0, 0, 0.3, 0.8, 0.9, 0.7],
+        route: { active: true, destInMinimap: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: !isSt, physSpeedMps: isSt ? 0.0 : 3.0,
+          physBestClearM: 7.5, physBestOpenSteer: 0.50, physBestRevDir: 0, physStuckPushing: isSt,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      };
+      sb5bc.ctx.obs = obs;
+      const st = g5bc.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb5bc.sandbox, sb5bc.ctx, obs, st.value, stats);
+      recordHfsm(a, sb5bc);
+      if (a.hfsm && a.hfsm.code === "5c") stats.stage5cUnstuckCodeOk = true;
+      if (a.hfsm && a.hfsm.code === "5b") { stats.stage5bExitCodeOk = true; break; }
+    }
+  }
+
+  // Part 72E: Stage `6c` post-sale spatial memory reset + `INT-1..INT-4` live checks!
+  {
+    const sb6c = createSandbox();
+    sb6c.sandbox.__FSM_BLACKLISTED_CARS__ = [{ fwdM: 2.0, latM: 0.0, ttlSec: 25.0 }];
+    sb6c.sandbox.__FSM_REMEMBERED_CARS__ = [{ fwdM: 8.0, latM: 1.0, distM: 8.06, ttlSec: 35.0 }];
+    const orig6c = sb6c.ctx.call;
+    let scDone = false;
+    sb6c.ctx.call = function* (name, cfg) {
+      if (name === "steal_and_sell_car") {
+        if (!scDone) {
+          scDone = true;
+          sb6c.sandbox.__FSM_BLACKLISTED_CARS__ = [];
+          sb6c.sandbox.__FSM_REMEMBERED_CARS__ = [];
+          return { ok: true, stage: "sell_car_menu", reason: "car_sold", summary: { sold: true, payNSprayBranchIndex: 1 } };
+        }
+        return { ok: true, stage: "done", reason: "done", summary: { sold: false } };
+      }
+      return yield* orig6c(name, cfg);
+    };
+    const gM = sb6c.skills.get("main_loop")(sb6c.ctx, { maxRounds: 2 });
+    sb6c.ctx.obs = { dt: 0.05, s1: "on_foot" };
+    const st6c = gM.next();
+    if (!st6c.done) {
+      const a6c = checkActionInvariants(sb6c.sandbox, sb6c.ctx, sb6c.ctx.obs, st6c.value, stats);
+      recordHfsm(a6c, sb6c);
+      stats.stage6cResetClearsMemoryOk = Boolean(
+        a6c.hfsm && a6c.hfsm.code === "6c" &&
+        Array.isArray(sb6c.sandbox.__FSM_BLACKLISTED_CARS__) && sb6c.sandbox.__FSM_BLACKLISTED_CARS__.length === 0 &&
+        Array.isArray(sb6c.sandbox.__FSM_REMEMBERED_CARS__) && sb6c.sandbox.__FSM_REMEMBERED_CARS__.length === 0
+      );
+    }
+
+    // Live INT-1 (swim), INT-2 (evade_police), INT-3 (qte_mash_square), INT-4 (mouse_maze_escape)
+    const sbInt = createSandbox();
+    const gI1 = sbInt.skills.get("swim_to_shore_sf")(sbInt.ctx, { maxDurationSec: 2.0 });
+    sbInt.ctx.obs = { dt: 0.05, s1: "in_water", waterFrac: 0.45, v3LiveOCRSample: ["潛水"], minimapGeo: { landConf: 0.85, roadAhead: 0, waterAhead: 0.8, waterLeft: 0.5, waterRight: 0.5, landBearing: 0.3 } };
+    const stI1 = gI1.next(); if (!stI1.done) recordHfsm(checkActionInvariants(sbInt.sandbox, sbInt.ctx, sbInt.ctx.obs, stI1.value, stats), sbInt);
+
+    const gI2 = sbInt.skills.get("evade_police_sf")(sbInt.ctx, { maxDurationSec: 2.0 });
+    sbInt.ctx.obs = { dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 2, engineRunning: true, motion: 5.0 };
+    const stI2 = gI2.next(); if (!stI2.done) recordHfsm(checkActionInvariants(sbInt.sandbox, sbInt.ctx, sbInt.ctx.obs, stI2.value, stats), sbInt);
+
+    const gI3 = sbInt.skills.get("qte_mash_square")(sbInt.ctx, { grappleMode: true, maxDurationSec: 1.0 });
+    sbInt.ctx.obs = { dt: 0.05, s1: "in_combat", v3LiveOCRSample: ["連按 □ 掙脫"] };
+    const stI3 = gI3.next(); if (!stI3.done) recordHfsm(checkActionInvariants(sbInt.sandbox, sbInt.ctx, sbInt.ctx.obs, stI3.value, stats), sbInt);
+
+    const gI4 = sbInt.skills.get("mouse_maze_escape")(sbInt.ctx, { maxDurationSec: 2.0 });
+    sbInt.ctx.obs = { dt: 0.05, s1: "on_foot", motion: 0.2, corridorDepth9: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3] };
+    const stI4 = gI4.next(); if (!stI4.done) recordHfsm(checkActionInvariants(sbInt.sandbox, sbInt.ctx, sbInt.ctx.obs, stI4.value, stats), sbInt);
+
+    stats.interruptsCoveredOk = Boolean(seenCodes.has("INT-1") && seenCodes.has("INT-2") && seenCodes.has("INT-3") && seenCodes.has("INT-4"));
+  }
+
+  // Part 72F: #2828 HFSM History Ring (<=24) + CompletedCodes Cycle Reset + #2830 E330 3 Fixes (P0 #1, P0 #2, P1)!
+  {
+    // (F1) Bounded 24-entry __FSM_HFSM_HISTORY__ + __FSM_HFSM_COMPLETED_CODES__ reset on 6c -> 1b
+    const sbH = createSandbox();
+    const Hh = sbH.sandbox.__FSM_HFSM__;
+    Hh.resetHistory(true);
+    Hh.setState("1b", "start", 1);
+    const seq = ["1c", "2a", "2b", "2c", "3a", "3b", "4a", "4b", "4c", "4d", "4e", "5a", "6a", "6b", "6c"];
+    for (let i = 0; i < seq.length; i++) Hh.setState(seq[i], "step_" + seq[i], i + 2);
+    const preResetDone = (sbH.sandbox.__FSM_HFSM_COMPLETED_CODES__ || []).slice();
+    const preResetPhases = Number(sbH.sandbox.__FSM_HFSM_COMPLETED_PHASES__) || 0;
+    // Now loop 6c -> 1b -> 1c..2c 20 more times to verify 24-entry cap AND cycle reset!
+    Hh.setState("1b", "next_round", 20);
+    const postResetDoneLen = (sbH.sandbox.__FSM_HFSM_COMPLETED_CODES__ || []).length;
+    const postResetPhases = Number(sbH.sandbox.__FSM_HFSM_COMPLETED_PHASES__) || 0;
+    for (let j = 0; j < 20; j++) Hh.setState(j % 2 === 0 ? "1c" : "1b", "cap_test", 21 + j);
+    const histCap = sbH.sandbox.__FSM_HFSM_HISTORY__ || [];
+    const lastEntry = histCap[histCap.length - 1];
+    stats.historyRingAndResetOk = Boolean(
+      preResetDone.includes("2c") && preResetDone.includes("6c") && (preResetPhases & (1 << 6)) !== 0 &&
+      postResetDoneLen === 0 && postResetPhases === 0 &&
+      histCap.length === 24 &&
+      lastEntry && typeof lastEntry.from === "string" && typeof lastEntry.to === "string" &&
+      typeof lastEntry.transition === "string" && typeof lastEntry.reason === "string" && Number.isInteger(lastEntry.step)
+    );
+
+    // (F2) E330 P0 #1: Patio & Mouse-Maze Tick-1 Visible Sellable Sedan Interrupt (exact E330 c07 t=5.82 telemetry!)
+    const sbPat = createSandbox();
+    sbPat.sandbox.__PATIO_ROAD_EXIT_LEFT_SEC__ = 8.0;
+    const gPat = sbPat.skills.get("lock_and_approach_target")(sbPat.ctx, { timeoutSec: 4.0 });
+    const e330PatioSedanObs = {
+      dt: 0.05, s1: "on_foot", roadFrac: 0.0428, vehFrac: 0.0249, rawFrameDiff: 14.13, motion: 15.77, flowMagMean: 0.0059,
+      upperHoodLCR: [0.7698, 0.4443, 0.2676],
+      corridorDepth9: [0.75, 0.76, 0.77, 0.77, 0.7706, 0.77, 0.76, 0.75, 0.74],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      bev: { bestFwdClearM: 1.0, frontStaticMax: 0.906, leftClearM: 3.0, rightClearM: 3.0 },
+      traffic: {
+        egoCarVisible: false, egoCarCoverage: 0.0,
+        parkedCarTarget: { present: false, area: 0.0222, cx: -0.03, dist: 0.531, isSedanCandidate: true, isOwnRedSuvRisk: false, isOversizedCommercial: false, isYellowHeavyEquip: false },
+        cars: [{ area: 0.0222, cx: -0.03, dist: 0.531, isSedanCandidate: true, isParked: false, isOwnRedSuvRisk: false, isOversizedCommercial: false, isYellowHeavyEquip: false }],
+      },
+    };
+    sbPat.ctx.obs = e330PatioSedanObs;
+    const stPat = gPat.next();
+    const actPat = !stPat.done ? checkActionInvariants(sbPat.sandbox, sbPat.ctx, e330PatioSedanObs, stPat.value, stats) : null;
+    stats.e330PatioSedanInterruptOk = Boolean(
+      actPat && actPat.tag !== "pos:patio_enclosure_road_exit" &&
+      Number(sbPat.sandbox.__PATIO_ROAD_EXIT_LEFT_SEC__) === 0
+    );
+
+    const sbMz = createSandbox();
+    const gMz = sbMz.skills.get("mouse_maze_escape")(sbMz.ctx, { maxDurationSec: 10.0 });
+    sbMz.ctx.obs = e330PatioSedanObs;
+    const stMz = gMz.next();
+    // Negative control: own Red SUV MUST NOT interrupt mouse_maze_escape!
+    const sbMzNeg = createSandbox();
+    const gMzNeg = sbMzNeg.skills.get("mouse_maze_escape")(sbMzNeg.ctx, { maxDurationSec: 10.0 });
+    sbMzNeg.ctx.obs = Object.assign({}, e330PatioSedanObs, {
+      traffic: {
+        egoCarVisible: false, egoCarCoverage: 0.0,
+        parkedCarTarget: { present: true, area: 0.04, cx: 0.0, dist: 0.30, isSedanCandidate: false, isOwnRedSuvRisk: true, redFrac: 0.35 },
+        cars: [{ area: 0.04, cx: 0.0, dist: 0.30, isSedanCandidate: false, isOwnRedSuvRisk: true, redFrac: 0.35 }],
+      },
+    });
+    const stMzNeg = gMzNeg.next();
+    stats.e330MazeSedanInterruptOk = Boolean(
+      stMz.done && stMz.value && stMz.value.reason === "visible_sellable_sedan_interrupt" &&
+      !stMzNeg.done
+    );
+
+    // (F3) E330 P0 #2: `2c -> 3a` Point-Blank Dock Guaranteed △ on exact E330 c07 row [48] flicker + ZERO false `3f` circle on 0-△ abort!
+    const sbDk = createSandbox();
+    const gDk = sbDk.skills.get("steal_car")(sbDk.ctx, { skipWake: true, justDockedAtDoor: true, holdTriSec: 0.30 });
+    const e330DockFlickerObs = {
+      dt: 0.05, s1: "on_foot", qteCls: 1, roadFrac: 0.2491, vehFrac: 0.0, motion: 1.0,
+      traffic: {
+        egoCarVisible: false, egoCarCoverage: 0.0,
+        parkedCarTarget: { present: false, area: 0.0, cx: 0.0, dist: 1.0 },
+        cars: [],
+      },
+    };
+    sbDk.ctx.obs = e330DockFlickerObs;
+    const stDk = gDk.next();
+    const actDk = !stDk.done ? checkActionInvariants(sbDk.sandbox, sbDk.ctx, e330DockFlickerObs, stDk.value, stats) : null;
+    stats.e330DockGuaranteedTriOk = Boolean(
+      actDk && actDk.tag === "steal_hold_tri" && Array.isArray(actDk.buttons) && actDk.buttons.includes("triangle") &&
+      actDk.hfsm && actDk.hfsm.code === "3a"
+    );
+
+    // Negative control: when steal_car aborts with 0 △ presses (`triAttempted: false, lockpickAttempted: false`),
+    // steal_and_sell_car MUST emit 0 `pos:lockpick_fail_cancel_circle` ticks!
+    const sbNoCirc = createSandbox();
+    const origNc = sbNoCirc.ctx.call;
+    let ncStealCalls = 0;
+    sbNoCirc.ctx.call = function* (name, cfg) {
+      if (name === "lock_and_approach_target") return { ok: true, reason: "target_docked", stats: { elapsedSec: 0.1 } };
+      if (name === "steal_car") {
+        ncStealCalls++;
+        return { ok: false, reason: "empty_air_no_car_veto", airStealVetoed: true, triAttempted: false, lockpickAttempted: false, elapsed: 0 };
+      }
+      return yield* origNc(name, cfg);
+    };
+    const gNc = sbNoCirc.skills.get("steal_and_sell_car")(sbNoCirc.ctx, { continuous: false, useLockAndApproachSkill: true, maxSearchAttempts: 1, autoMarkPayNSpray: false });
+    let falseCircleTicks = 0;
+    for (let k = 0; k < 25; k++) {
+      sbNoCirc.ctx.obs = Object.assign({}, e330DockFlickerObs);
+      const stN = gNc.next();
+      if (stN.done) break;
+      const aN = checkActionInvariants(sbNoCirc.sandbox, sbNoCirc.ctx, sbNoCirc.ctx.obs, stN.value, stats);
+      if (aN.tag === "pos:lockpick_fail_cancel_circle") falseCircleTicks++;
+    }
+    stats.e330NoFalse3fCancelOnZeroTriOk = Boolean(ncStealCalls >= 1 && falseCircleTicks === 0);
+
+    // (F4) E330 P1: `dryLandNotWater` OR fix kills exact E330 c04 (`mgRd=1.0, landC=0.682`) & c08 (`mgRd=0.17, landC=1.0`) while preserving real ocean!
+    const sbW = createSandbox();
+    const Sw = sbW.sandbox.__FSM_SURVIVAL_SF__;
+    const c04Dry = { s1: "in_water", waterFrac: 0.0, v3LiveOCRSample: [], minimapGeo: { roadAhead: 1.0, landConf: 0.682, waterAhead: 0, waterLeft: 0, waterRight: 0 }, dynamicTruth: { physInWater: true } };
+    const c08Dry = { s1: "in_water", waterFrac: 0.0, v3LiveOCRSample: [], minimapGeo: { roadAhead: 0.17, landConf: 1.0, waterAhead: 0, waterLeft: 0, waterRight: 0 }, dynamicTruth: { physInWater: true } };
+    const realOc = { s1: "in_water", waterFrac: 0.45, v3LiveOCRSample: ["潛水"], minimapGeo: { roadAhead: 0.0, landConf: 0.2, waterAhead: 0.8, waterLeft: 0.6, waterRight: 0.6 }, dynamicTruth: { physInWater: true } };
+    stats.e330DryWallOrVetoOk = Boolean(
+      Sw.isStrictDryConcreteWaterVeto(c04Dry) === true && Sw.isInWaterNow(c04Dry, sbW.ctx) === false &&
+      Sw.isStrictDryConcreteWaterVeto(c08Dry) === true && Sw.isInWaterNow(c08Dry, sbW.ctx) === false &&
+      Sw.isStrictDryConcreteWaterVeto(realOc) === false && Sw.isInWaterNow(realOc, sbW.ctx) === true
+    );
+  }
+
+  stats.liveCodesSeen = seenCodes.size;
+  return stats;
+}
+
+{
+  const m = runFixture72V232Hfsm23SubStatesAndContinuous5a();
+  evaluateGate("72", "FSM v232 29-node HFSM + 4-step contract + 3e + 5a", m, [
+    ["catalogCount == 29", m.catalogCount === 29, `got ${m.catalogCount}`],
+    ["transitionTableCompleteOk == true", m.transitionTableCompleteOk === true, `got ${m.transitionTableCompleteOk}`],
+    ["fourStepContractOk == true", m.fourStepContractOk === true, `got ${m.fourStepContractOk}`],
+    ["liveCodesSeen == 29", m.liveCodesSeen === 29, `got ${m.liveCodesSeen}`],
+    ["liveTransitionsMask == 15", m.liveTransitionsMask === 15, `got ${m.liveTransitionsMask}`],
+    ["stage2aAimRxOk == true", m.stage2aAimRxOk === true, `got ${m.stage2aAimRxOk}`],
+    ["stage3eSeatedEscapeOk == true", m.stage3eSeatedEscapeOk === true, `got ${m.stage3eSeatedEscapeOk}`],
+    ["stage3eSeatedSquarePulses >= 2", m.stage3eSeatedSquarePulses >= 2, `got ${m.stage3eSeatedSquarePulses}`],
+    ["stage3eOnFootEscapeOk == true", m.stage3eOnFootEscapeOk === true, `got ${m.stage3eOnFootEscapeOk}`],
+    ["stage3fResetTo1bOk == true", m.stage3fResetTo1bOk === true, `got ${m.stage3fResetTo1bOk}`],
+    ["stage5aMonotonicNoZeroOk == true", m.stage5aMonotonicNoZeroOk === true, `got ${m.stage5aMonotonicNoZeroOk}`],
+    ["stage5bExitCodeOk == true", m.stage5bExitCodeOk === true, `got ${m.stage5bExitCodeOk}`],
+    ["stage5cUnstuckCodeOk == true", m.stage5cUnstuckCodeOk === true, `got ${m.stage5cUnstuckCodeOk}`],
+    ["stage6cResetClearsMemoryOk == true", m.stage6cResetClearsMemoryOk === true, `got ${m.stage6cResetClearsMemoryOk}`],
+    ["interruptsCoveredOk == true", m.interruptsCoveredOk === true, `got ${m.interruptsCoveredOk}`],
+    ["historyRingAndResetOk == true", m.historyRingAndResetOk === true, `got ${m.historyRingAndResetOk}`],
+    ["e330PatioSedanInterruptOk == true", m.e330PatioSedanInterruptOk === true, `got ${m.e330PatioSedanInterruptOk}`],
+    ["e330MazeSedanInterruptOk == true", m.e330MazeSedanInterruptOk === true, `got ${m.e330MazeSedanInterruptOk}`],
+    ["e330DockGuaranteedTriOk == true", m.e330DockGuaranteedTriOk === true, `got ${m.e330DockGuaranteedTriOk}`],
+    ["e330NoFalse3fCancelOnZeroTriOk == true", m.e330NoFalse3fCancelOnZeroTriOk === true, `got ${m.e330NoFalse3fCancelOnZeroTriOk}`],
+    ["e330DryWallOrVetoOk == true", m.e330DryWallOrVetoOk === true, `got ${m.e330DryWallOrVetoOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -14111,6 +14695,8 @@ for (const r of results) {
     detail = `v231cR2 c03[ex=${m.c03ExitRoadTicks}t,r2>=${m.c03ExitMinR2},flp=${m.c03ExitRevFlips}] sl12[ex=${m.c03Sliced12sExitRoadTicks}t,flp=${m.c03Sliced12sRevFlips},lx=${m.c03Sliced12sMaxAbsLx},rev=${m.c03Sliced12sMaxBurstSec}s,rst=${m.c03Sliced12sFreshResetOk}] synth[ex=${m.synthExitTicks}t,r2=${m.synthExitMinR2}..${m.synthExitMaxR2},lx=${m.synthExitMeanLxTowardRoad},gps=${m.synthHandedBackToGpsOk}@${m.synthHandoffCleanSec}s] cap=${m.lotCapExitSec}s bay[hj=${m.bayHomingHijackTicks},hom=${m.bayHomingTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "71") {
     detail = `v231dR2 c02[v=${m.c02HighSpeedVetoTicks},ex=${m.c02HighSpeedFalseExits},drv=${m.c02HighSpeedBoldDriveTicks},deb=${m.c02StationaryDebouncedOk}] wkOff[t=${m.walkOffInstantReseatTicks},res=${m.walkOffResumedDriveOk}] dryW[c02=${m.c02DryWaterIsInWaterHits}/${m.c02DryWaterSwimTicks}/m=${m.c02MissionSwimCalls},c08=${m.c08DryWaterIsInWaterHits}/${m.c08DryWaterSwimTicks}/m=${m.c08MissionSwimCalls},gpu=${m.gpuDryFastAbortTicks},oc=${m.realOceanSwimPreservedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "72") {
+    detail = `v232 hfsm[${m.catalogCount}/29,tbl=${m.transitionTableCompleteOk},4st=${m.fourStepContractOk},seen=${m.liveCodesSeen}/29,trMask=${m.liveTransitionsMask},hist=${m.historyRingAndResetOk}] 2a=${m.stage2aAimRxOk} 3e[seat=${m.stage3eSeatedEscapeOk}(sq=${m.stage3eSeatedSquarePulses}),ft=${m.stage3eOnFootEscapeOk}] 3f=${m.stage3fResetTo1bOk} 5a[open=${m.stage5aOpenR2},mid=${m.stage5aMidClearR2},lead=${m.stage5aLeadEaseR2},flr=${m.stage5aTightFloorR2},ok=${m.stage5aMonotonicNoZeroOk}] 5b/c=${m.stage5bExitCodeOk}/${m.stage5cUnstuckCodeOk} 6c=${m.stage6cResetClearsMemoryOk} int=${m.interruptsCoveredOk} e330[pat=${m.e330PatioSedanInterruptOk},mz=${m.e330MazeSedanInterruptOk},tri=${m.e330DockGuaranteedTriOk},no3f=${m.e330NoFalse3fCancelOnZeroTriOk},dry=${m.e330DryWallOrVetoOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

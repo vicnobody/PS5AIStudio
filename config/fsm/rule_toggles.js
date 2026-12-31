@@ -4628,6 +4628,703 @@
   globalThis.hasAnyToggleEnabled = hasAnyToggleEnabled;
   globalThis.tagWithSampleMode = tagWithSampleMode;
   globalThis.cloneMlAct = cloneMlAct;
+
+  // ===========================================================================
+  // FSM v232 (#2824 + #2826 Vic 09:06 CST 4-Step HFSM State Contract)
+  // Exact parity with `steal_sell_hfsm_detailed.html` & BEV V3.8m Cockpit Badge:
+  //   Every state enforces the 4-step contract:
+  //     1. detectNow  (ML -> GPU V3DynamicTruth)
+  //     2. retreatTo  (legal rollback target if precondition/screen/path fails)
+  //     3. emitAction (clean single-purpose state output)
+  //     4. advanceTo  (legal forward transition when progress is detected)
+  //   act.hfsm = { phase, code, label, retreatTo, advanceTo, transition }
+  //   Pre-allocated frozen variants (29 x 4 = 116) -> ZERO heap allocs @ 60Hz!
+  // ===========================================================================
+  const HFSM_TRANSITION_TABLE = Object.freeze({
+    // Phase 1: 找車 (SEARCH_CAR)
+    "1a": Object.freeze({
+      phase: 1, code: "1a", label: "喚回記憶車",
+      detectNow: "physSeatedInCar==false && rememberedCarBehindValid",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "1d"]),
+      emitSummary: "turn_180_to_remembered_car",
+      advanceTo: "2a", allowedAdvanceTo: Object.freeze(["1c", "2a", "2b"]),
+    }),
+    "1b": Object.freeze({
+      phase: 1, code: "1b", label: "環視掃描",
+      detectNow: "physSeatedInCar==false && physCameraHorizonOk",
+      retreatTo: "1d", allowedRetreatTo: Object.freeze(["1d"]),
+      emitSummary: "horizontal_360_scan_no_jump",
+      advanceTo: "1c", allowedAdvanceTo: Object.freeze(["1a", "1c", "2a", "2b", "2c", "3a"]),
+    }),
+    "1c": Object.freeze({
+      phase: 1, code: "1c", label: "候選確認擇優",
+      detectNow: "candidateSellable && reachableInBev && !blacklisted",
+      retreatTo: "1d", allowedRetreatTo: Object.freeze(["1b", "1d"]),
+      emitSummary: "score_and_lock_best_3d_car",
+      advanceTo: "2a", allowedAdvanceTo: Object.freeze(["2a", "2b", "2c"]),
+    }),
+    "1d": Object.freeze({
+      phase: 1, code: "1d", label: "沿路換區探索",
+      detectNow: "physSeatedInCar==false && noCandidateInView",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b"]),
+      emitSummary: "road_frontier_explore_preempt_on_car",
+      advanceTo: "1c", allowedAdvanceTo: Object.freeze(["1a", "1c", "2a", "2b"]),
+    }),
+    // Phase 2: 貼近車門 (APPROACH_DOOR)
+    "2a": Object.freeze({
+      phase: 2, code: "2a", label: "視角對準目標車",
+      detectNow: "lockedTargetValid && abs(cx-0.50)>0.22",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1a", "1b", "1d"]),
+      emitSummary: "active_rstick_center_target_rx_le_035",
+      advanceTo: "2b", allowedAdvanceTo: Object.freeze(["2b", "2c", "3a"]),
+    }),
+    "2b": Object.freeze({
+      phase: 2, code: "2b", label: "邊走邊測距逼近",
+      detectNow: "lockedTargetCentered && closingDist3dAndMmDiff",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1a", "1b", "1d", "2a"]),
+      emitSummary: "approach_door_sidestep_pillar_detour",
+      advanceTo: "2c", allowedAdvanceTo: Object.freeze(["2c", "3a"]),
+    }),
+    "2c": Object.freeze({
+      phase: 2, code: "2c", label: "轉身貼門到位",
+      detectNow: "dist3d<=2.2m || qteCls==1 || doorPromptOcr",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "1d", "2b"]),
+      emitSummary: "face_driver_door_hold_dock",
+      advanceTo: "3a", allowedAdvanceTo: Object.freeze(["3a", "3b", "3c"]),
+    }),
+    // Phase 3: 搶車／勾鎖上車 (BOARD_OR_LOCKPICK)
+    "3a": Object.freeze({
+      phase: 3, code: "3a", label: "按 △ 觸發上車",
+      detectNow: "dockedAtDoor && !physSeatedInCar",
+      retreatTo: "3f", allowedRetreatTo: Object.freeze(["3f", "1b"]),
+      emitSummary: "press_triangle_dispatch_3b_3c_3e",
+      advanceTo: "3b", allowedAdvanceTo: Object.freeze(["3b", "3c", "3d", "3e", "4a"]),
+    }),
+    "3b": Object.freeze({
+      phase: 3, code: "3b", label: "搶車／進艙入座",
+      detectNow: "boardingAnimationOrSeatedWait",
+      retreatTo: "3f", allowedRetreatTo: Object.freeze(["3f", "1b"]),
+      emitSummary: "wait_driver_seat_zero_blind_cam_spin",
+      advanceTo: "4a", allowedAdvanceTo: Object.freeze(["3d", "3e", "4a", "4b", "5a"]),
+    }),
+    "3c": Object.freeze({
+      phase: 3, code: "3c", label: "硬鎖勾車鎖 (R)",
+      detectNow: "qteCls==1||2 || lockpickOcr && !runawayCamSpin",
+      retreatTo: "3f", allowedRetreatTo: Object.freeze(["3f", "1b"]),
+      emitSummary: "hard_lock_360_rstick_sweep_and_fill",
+      advanceTo: "3b", allowedAdvanceTo: Object.freeze(["3b", "3d", "4a"]),
+    }),
+    "3d": Object.freeze({
+      phase: 3, code: "3d", label: "艙內 (R) 點火",
+      detectNow: "physSeatedInCar==true && physEngineActive==false",
+      retreatTo: "3f", allowedRetreatTo: Object.freeze(["3f", "5d", "1b"]),
+      emitSummary: "cabin_ignition_rstick_ring_sweep",
+      advanceTo: "4a", allowedAdvanceTo: Object.freeze(["4a", "4b", "5a"]),
+    }),
+    "3e": Object.freeze({
+      phase: 3, code: "3e", label: "搶車反抗 □ QTE",
+      detectNow: "midStealGrappleOcr || inCombatAtDoor",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "3f"]),
+      emitSummary: "k6_square_8_7hz_break_free",
+      advanceTo: "4a", allowedAdvanceTo: Object.freeze(["3b", "4a", "5a"]),
+    }),
+    "3f": Object.freeze({
+      phase: 3, code: "3f", label: "強制失敗清理回 1",
+      detectNow: "stealOrLockpickFailed",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "1d"]),
+      emitSummary: "cancel_circle_blacklist_30s_step_away_1_2s",
+      advanceTo: "1b", allowedAdvanceTo: Object.freeze(["1b", "1d"]),
+    }),
+    // Phase 4: 開圖設點 (MAP_AND_WAYPOINT)
+    "4a": Object.freeze({
+      phase: 4, code: "4a", label: "上車先開離原車主",
+      detectNow: "physSeatedInCar==true && postStealGetawayWindow",
+      retreatTo: "3d", allowedRetreatTo: Object.freeze(["3d", "5d", "1b"]),
+      emitSummary: "bold_steal_getaway_r2_042_065",
+      advanceTo: "4b", allowedAdvanceTo: Object.freeze(["4b", "4c", "5a"]),
+    }),
+    "4b": Object.freeze({
+      phase: 4, code: "4b", label: "開暫停選單進地圖",
+      detectNow: "pauseMenuOpen && !saveLoadMenu",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "4e", "5a"]),
+      emitSummary: "options_confirm_map_row0_press_cross",
+      advanceTo: "4c", allowedAdvanceTo: Object.freeze(["4c", "4d"]),
+    }),
+    "4c": Object.freeze({
+      phase: 4, code: "4c", label: "讀車卡驗可賣",
+      detectNow: "s1==map && mapVehicleCardOcr",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "4e", "5d"]),
+      emitSummary: "verify_iron_law_1_sellable_card",
+      advanceTo: "4d", allowedAdvanceTo: Object.freeze(["4d", "4e"]),
+    }),
+    "4d": Object.freeze({
+      phase: 4, code: "4d", label: "游標鎖噴漆店設點",
+      detectNow: "s1==map && sellableVerified",
+      retreatTo: "4b", allowedRetreatTo: Object.freeze(["4b", "4e", "1b"]),
+      emitSummary: "select_nearest_paynspray_press_cross",
+      advanceTo: "4e", allowedAdvanceTo: Object.freeze(["4e", "5a"]),
+    }),
+    "4e": Object.freeze({
+      phase: 4, code: "4e", label: "關閉地圖回駕駛",
+      detectNow: "waypointMarked || exitMapPending",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "4b"]),
+      emitSummary: "close_map_verify_blue_gps_in_vehicle",
+      advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "5b", "5d", "6a"]),
+    }),
+    // Phase 5: 開車赴店 (DRIVE_BOLD)
+    "5a": Object.freeze({
+      phase: 5, code: "5a", label: "馬路巡航（連續控制）",
+      detectNow: "physSeatedInCar==true && physEngineActive && !physStuckPushing",
+      retreatTo: "5c", allowedRetreatTo: Object.freeze(["5b", "5c", "5d", "4b", "1b"]),
+      emitSummary: "continuous_steer_and_r2_034_068_never_zero",
+      advanceTo: "6a", allowedAdvanceTo: Object.freeze(["6a", "6b"]),
+    }),
+    "5b": Object.freeze({
+      phase: 5, code: "5b", label: "先上馬路",
+      detectNow: "boldConsecStuckCount>=2 && !nearBay25m",
+      retreatTo: "5c", allowedRetreatTo: Object.freeze(["5c", "5d", "1b"]),
+      emitSummary: "zero_nav_steer_exit_lot_to_wide_road",
+      advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "6a"]),
+    }),
+    "5c": Object.freeze({
+      phase: 5, code: "5c", label: "物理卡住脫困",
+      detectNow: "physStuckPushing>=1.1s",
+      retreatTo: "5b", allowedRetreatTo: Object.freeze(["5b", "5d", "1b"]),
+      emitSummary: "committed_single_dir_escalating_rev_then_turnout",
+      advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "6a"]),
+    }),
+    "5d": Object.freeze({
+      phase: 5, code: "5d", label: "死引擎點火／棄車",
+      detectNow: "physEngineActive==false && deadEngineSec>=4.5s",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "3f"]),
+      emitSummary: "cabin_ignition_or_2x_fail_triangle_bailout",
+      advanceTo: "5a", allowedAdvanceTo: Object.freeze(["3d", "5a"]),
+    }),
+    // Phase 6: 噴漆賣車 (PAY_N_SPRAY_SELL)
+    "6a": Object.freeze({
+      phase: 6, code: "6a", label: "對準店門連滾進庫",
+      detectNow: "destInMinimap && distM<=20m && physSeatedInCar",
+      retreatTo: "5c", allowedRetreatTo: Object.freeze(["5c", "5a", "5d", "1b"]),
+      emitSummary: "final_garage_homing_steady_roll_in",
+      advanceTo: "6b", allowedAdvanceTo: Object.freeze(["6b", "6c"]),
+    }),
+    "6b": Object.freeze({
+      phase: 6, code: "6b", label: "噴漆店選單出售",
+      detectNow: "payNSprayShopMenuOcrVisible",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "5a", "6a"]),
+      emitSummary: "dpad_down_3_cross_sell_cross_confirm",
+      advanceTo: "6c", allowedAdvanceTo: Object.freeze(["6c"]),
+    }),
+    "6c": Object.freeze({
+      phase: 6, code: "6c", label: "成交結算回 1",
+      detectNow: "saleConfirmedCashReceived",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b"]),
+      emitSummary: "clear_car_memory_and_blacklist_start_round_2",
+      advanceTo: "1b", allowedAdvanceTo: Object.freeze(["1b", "1a", "1d"]),
+    }),
+    // Phase 0: 全域高優先中斷 (GLOBAL_INTERRUPT)
+    "INT-1": Object.freeze({
+      phase: 0, code: "INT-1", label: "落水逃生",
+      detectNow: "physInWater==true && !strictDryConcreteVeto",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "1d"]),
+      emitSummary: "bail_flooded_car_swim_to_shore",
+      advanceTo: "1b", allowedAdvanceTo: Object.freeze(["1b", "1d", "5a"]),
+    }),
+    "INT-2": Object.freeze({
+      phase: 0, code: "INT-2", label: "警追／投降即逃",
+      detectNow: "isWanted || policeSiren || surrenderOcr",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "1d"]),
+      emitSummary: "full_corridor_escape_or_sprint_break_los",
+      advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "6a", "1b"]),
+    }),
+    "INT-3": Object.freeze({
+      phase: 0, code: "INT-3", label: "扭打 □ 掙脫",
+      detectNow: "inCombat || grappleSquareOcr",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "1d"]),
+      emitSummary: "k6_square_8_7hz_then_sprint_away",
+      advanceTo: "1b", allowedAdvanceTo: Object.freeze(["1b", "4a", "5a"]),
+    }),
+    "INT-4": Object.freeze({
+      phase: 0, code: "INT-4", label: "硬底線防卡自癒",
+      detectNow: "hardDeadlockOrStaticGuardEnforced",
+      retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "1d"]),
+      emitSummary: "mouse_maze_escape_and_cpu_safety_floor",
+      advanceTo: "1b", allowedAdvanceTo: Object.freeze(["1b", "1d", "5a"]),
+    }),
+  });
+
+  const HFSM_ORDER = Object.freeze({
+    "1a": 11, "1b": 12, "1c": 13, "1d": 14,
+    "2a": 21, "2b": 22, "2c": 23,
+    "3a": 31, "3b": 32, "3c": 33, "3d": 34, "3e": 35, "3f": 36,
+    "4a": 41, "4b": 42, "4c": 43, "4d": 44, "4e": 45,
+    "5a": 51, "5b": 52, "5c": 53, "5d": 54,
+    "6a": 61, "6b": 62, "6c": 63,
+    "INT-1": 0, "INT-2": 0, "INT-3": 0, "INT-4": 0,
+  });
+
+  const HFSM_NODE_VARIANTS = {};
+  const HFSM_NODES_MUT = {};
+  for (const code of Object.keys(HFSM_TRANSITION_TABLE)) {
+    const spec = HFSM_TRANSITION_TABLE[code];
+    const variants = Object.freeze({
+      stay: Object.freeze({
+        phase: spec.phase, code: spec.code, label: spec.label,
+        retreatTo: spec.retreatTo, advanceTo: spec.advanceTo, transition: "stay",
+        reason: spec.emitSummary,
+      }),
+      advance: Object.freeze({
+        phase: spec.phase, code: spec.code, label: spec.label,
+        retreatTo: spec.retreatTo, advanceTo: spec.advanceTo, transition: "advance",
+        reason: spec.emitSummary,
+      }),
+      retreat: Object.freeze({
+        phase: spec.phase, code: spec.code, label: spec.label,
+        retreatTo: spec.retreatTo, advanceTo: spec.advanceTo, transition: "retreat",
+        reason: spec.emitSummary,
+      }),
+      interrupt: Object.freeze({
+        phase: spec.phase, code: spec.code, label: spec.label,
+        retreatTo: spec.retreatTo, advanceTo: spec.advanceTo, transition: "interrupt",
+        reason: spec.emitSummary,
+      }),
+    });
+    HFSM_NODE_VARIANTS[code] = variants;
+    HFSM_NODES_MUT[code] = spec.phase === 0 ? variants.interrupt : variants.stay;
+  }
+  const HFSM_NODES = Object.freeze(HFSM_NODES_MUT);
+  Object.freeze(HFSM_NODE_VARIANTS);
+
+  function getHfsmNode(code) {
+    return HFSM_NODES[code] || null;
+  }
+
+  function getHfsmVariant(code, transition) {
+    const v = HFSM_NODE_VARIANTS[code];
+    if (!v) return null;
+    if (transition === "advance" || transition === "retreat" || transition === "interrupt" || transition === "stay") {
+      return v[transition];
+    }
+    return HFSM_NODES[code];
+  }
+
+  function classifyHfsmTransition(prevCode, nextCode) {
+    const nextSpec = HFSM_TRANSITION_TABLE[nextCode];
+    if (!nextSpec) return "stay";
+    if (nextSpec.phase === 0) return "interrupt";
+    if (!prevCode || prevCode === nextCode) return "stay";
+    const prevSpec = HFSM_TRANSITION_TABLE[prevCode];
+    if (!prevSpec) return "stay";
+    // Stage 3f is exclusively a cleanup rollback state back to Stage 1
+    if (prevCode === "3f") return "retreat";
+    if (prevSpec.advanceTo === nextCode || prevSpec.allowedAdvanceTo.indexOf(nextCode) >= 0) return "advance";
+    if (prevSpec.retreatTo === nextCode || prevSpec.allowedRetreatTo.indexOf(nextCode) >= 0) return "retreat";
+    const prevOrd = HFSM_ORDER[prevCode] || 0;
+    const nextOrd = HFSM_ORDER[nextCode] || 0;
+    return nextOrd >= prevOrd ? "advance" : "retreat";
+  }
+
+  /**
+   * Canonical 4-step HFSM state contract evaluator (Vic 09:06 CST):
+   *   1. detectNow  (isStillInState)
+   *   2. retreatTo  (retreatTriggered || !isStillInState -> legal retreat target)
+   *   3. emitAction (shouldEmit: true when staying cleanly in state)
+   *   4. advanceTo  (advanceTriggered -> legal advance target)
+   */
+  function evaluateHfsmStep(code, checks) {
+    const spec = HFSM_TRANSITION_TABLE[code];
+    if (!spec) return null;
+    const c = checks && typeof checks === "object" ? checks : {};
+    if (c.interruptCode && HFSM_TRANSITION_TABLE[c.interruptCode]) {
+      return {
+        state: code,
+        transition: "interrupt",
+        nextCode: c.interruptCode,
+        shouldEmit: false,
+        node: getHfsmVariant(c.interruptCode, "interrupt"),
+      };
+    }
+    const stillValid = c.detectNow !== false;
+    const wantRetreat = Boolean(c.retreatTriggered) || !stillValid;
+    if (wantRetreat) {
+      const target = (c.retreatTarget && HFSM_TRANSITION_TABLE[c.retreatTarget]) ? c.retreatTarget : spec.retreatTo;
+      return {
+        state: code,
+        transition: "retreat",
+        nextCode: target,
+        shouldEmit: false,
+        node: getHfsmVariant(target, "retreat"),
+      };
+    }
+    if (c.advanceTriggered) {
+      const target = (c.advanceTarget && HFSM_TRANSITION_TABLE[c.advanceTarget]) ? c.advanceTarget : spec.advanceTo;
+      return {
+        state: code,
+        transition: "advance",
+        nextCode: target,
+        shouldEmit: false,
+        node: getHfsmVariant(target, "advance"),
+      };
+    }
+    const stayTr = spec.phase === 0 ? "interrupt" : "stay";
+    return {
+      state: code,
+      transition: stayTr,
+      nextCode: code,
+      shouldEmit: true,
+      node: getHfsmVariant(code, stayTr),
+    };
+  }
+
+  const HFSM_HISTORY_MAX = 24;
+  let hfsmStepSeq = 0;
+
+  function ensureHfsmHistoryGlobals() {
+    if (!Array.isArray(globalThis.__FSM_HFSM_HISTORY__)) {
+      globalThis.__FSM_HFSM_HISTORY__ = [];
+    }
+    if (!Array.isArray(globalThis.__FSM_HFSM_COMPLETED_CODES__)) {
+      globalThis.__FSM_HFSM_COMPLETED_CODES__ = [];
+    }
+    globalThis.__FSM_HFSM_COMPLETED__ = globalThis.__FSM_HFSM_COMPLETED_CODES__;
+    if (!Number.isInteger(globalThis.__FSM_HFSM_COMPLETED_PHASES__)) {
+      globalThis.__FSM_HFSM_COMPLETED_PHASES__ = 0;
+    }
+  }
+
+  function resetHfsmCycleHistory(clearLog) {
+    const freshDone = [];
+    globalThis.__FSM_HFSM_COMPLETED_CODES__ = freshDone;
+    globalThis.__FSM_HFSM_COMPLETED__ = freshDone;
+    globalThis.__FSM_HFSM_COMPLETED_PHASES__ = 0;
+    if (clearLog) {
+      globalThis.__FSM_HFSM_HISTORY__ = [];
+      hfsmStepSeq = 0;
+    }
+  }
+
+  // Edge-triggered ONLY when `nextCode !== prevCode` (ZERO per-tick allocation on steady-state ticks!)
+  function recordHfsmTransitionEdge(prevCode, nextNode, rawReason, stepHint) {
+    if (!nextNode || typeof nextNode.code !== "string") return;
+    ensureHfsmHistoryGlobals();
+    if (!prevCode || prevCode === nextNode.code) return;
+    const tr = nextNode.transition || classifyHfsmTransition(prevCode, nextNode.code);
+    const stepNum = (Number.isFinite(Number(stepHint)) && Number(stepHint) > 0)
+      ? Math.floor(Number(stepHint))
+      : (++hfsmStepSeq);
+    if (stepNum > hfsmStepSeq) hfsmStepSeq = stepNum;
+
+    // Reset per-cycle completed codes/phases when a completed sale (`6c`) starts the next round in Stage 1 (`1a..1d`)
+    if (prevCode === "6c" && nextNode.phase === 1) {
+      const freshCycleDone = [];
+      globalThis.__FSM_HFSM_COMPLETED_CODES__ = freshCycleDone;
+      globalThis.__FSM_HFSM_COMPLETED__ = freshCycleDone;
+      globalThis.__FSM_HFSM_COMPLETED_PHASES__ = 0;
+    } else if (tr === "advance") {
+      const prevSpec = HFSM_TRANSITION_TABLE[prevCode];
+      if (prevSpec && prevSpec.phase >= 1) {
+        const cc = globalThis.__FSM_HFSM_COMPLETED_CODES__;
+        if (cc.indexOf(prevCode) < 0) cc.push(prevCode);
+        if (nextNode.phase > prevSpec.phase) {
+          globalThis.__FSM_HFSM_COMPLETED_PHASES__ = (Number(globalThis.__FSM_HFSM_COMPLETED_PHASES__) || 0) | (1 << prevSpec.phase);
+        }
+      }
+    }
+    if (nextNode.code === "6c") {
+      const cc6 = globalThis.__FSM_HFSM_COMPLETED_CODES__;
+      if (cc6.indexOf("6c") < 0) cc6.push("6c");
+      globalThis.__FSM_HFSM_COMPLETED_PHASES__ = (Number(globalThis.__FSM_HFSM_COMPLETED_PHASES__) || 0) | (1 << 6);
+    }
+
+    const hist = globalThis.__FSM_HFSM_HISTORY__;
+    hist.push({
+      from: prevCode,
+      to: nextNode.code,
+      transition: tr,
+      reason: (rawReason && String(rawReason).length > 0) ? String(rawReason) : (nextNode.reason || nextNode.code),
+      step: stepNum,
+    });
+    while (hist.length > HFSM_HISTORY_MAX) hist.shift();
+  }
+
+  function setHfsmState(code, reasonHint, stepHint) {
+    const prevCode = (globalThis.__FSM_HFSM_STATE__ && globalThis.__FSM_HFSM_STATE__.code) || null;
+    const tr = classifyHfsmTransition(prevCode, code);
+    const node = getHfsmVariant(code, tr);
+    if (node) {
+      recordHfsmTransitionEdge(prevCode, node, reasonHint, stepHint);
+      globalThis.__FSM_HFSM_STATE__ = node;
+    }
+    return node;
+  }
+
+  function stampHfsm(act, code, reasonHint, stepHint) {
+    const prevCode = (globalThis.__FSM_HFSM_STATE__ && globalThis.__FSM_HFSM_STATE__.code) || null;
+    const tr = classifyHfsmTransition(prevCode, code);
+    const node = getHfsmVariant(code, tr);
+    if (node) {
+      const rsn = reasonHint || (act && act.tag ? String(act.tag) : "");
+      recordHfsmTransitionEdge(prevCode, node, rsn, stepHint);
+      if (act && typeof act === "object") act.hfsm = node;
+      globalThis.__FSM_HFSM_STATE__ = node;
+    }
+    return act;
+  }
+
+  function resolveHfsmForAction(act, skillName, obs) {
+    if (act && act.hfsm && typeof act.hfsm === "object" && typeof act.hfsm.code === "string") {
+      return HFSM_NODES[act.hfsm.code] || act.hfsm;
+    }
+    const rawTag = (act && act.tag) ? String(act.tag) : "";
+    const t = rawTag.replace(/^(pos|neg):/, "").toLowerCase();
+    const st = (act && act.stage) ? String(act.stage) : "";
+    const sk = skillName ? String(skillName) : "";
+    const s1 = (obs && (obs.s1 || obs.s1State)) ? String(obs.s1 || obs.s1State) : "";
+
+    // 1) Global interrupts (Phase 0)
+    if (
+      t.indexOf("swim_to_shore") >= 0 ||
+      t.indexOf("post_swim_inland") >= 0 ||
+      t.indexOf("flooded_car_bailout") >= 0 ||
+      t.indexOf("sinking_car_bailout") >= 0 ||
+      t.indexOf("foliage_false_water") >= 0 ||
+      sk === "swim_to_shore_sf"
+    ) return HFSM_NODES["INT-1"];
+    if (
+      t.indexOf("evade_police") >= 0 ||
+      t.indexOf("surrender_gunpoint") >= 0 ||
+      sk === "evade_police_sf"
+    ) return HFSM_NODES["INT-2"];
+    if (t === "steal_grapple_mash_square") return HFSM_NODES["3e"];
+    if (
+      t.indexOf("grapple_mash_square") >= 0 ||
+      t.indexOf("combat_escape") >= 0 ||
+      t.indexOf("knockdown_standup") >= 0 ||
+      sk === "qte_mash_square"
+    ) return HFSM_NODES["INT-3"];
+    if (
+      t.indexOf("mouse_maze") >= 0 ||
+      t.indexOf("wrecked_car_touchpad") >= 0 ||
+      t === "lock_anti_hang_yield" ||
+      sk === "mouse_maze_escape"
+    ) return HFSM_NODES["INT-4"];
+
+    // 2) Phase 6: 噴漆賣車
+    if (t === "sell_complete_reset_to_search") return HFSM_NODES["6c"];
+    if (t.indexOf("sell_car_menu") >= 0 || t.indexOf("sell_menu") >= 0 || st === "sell_car_menu" || sk === "sell_car_menu") {
+      return HFSM_NODES["6b"];
+    }
+    if (t === "final_garage_homing") return HFSM_NODES["6a"];
+
+    // 3) Phase 5: 開車赴店
+    if (
+      t.indexOf("dead_engine_bailout") >= 0 ||
+      t.indexOf("own_red_suv_bailout") >= 0 ||
+      t.indexOf("unsellable_commercial_bailout") >= 0 ||
+      t.indexOf("bicycle_dismount_bailout") >= 0 ||
+      t.indexOf("vehicle_flipped_bailout") >= 0 ||
+      t === "own_car_or_nonsedan_bailout" ||
+      t === "wrecked_car_tri_exit"
+    ) return HFSM_NODES["5d"];
+    if (
+      t === "bold_stuck_reverse" ||
+      t === "bold_stuck_turnout" ||
+      t === "bold_quay_cliff_rev" ||
+      t.indexOf("ego_stuck_rev") >= 0 ||
+      t.indexOf("bumper_unstuck") >= 0 ||
+      t.indexOf("mpc_gentle_reverse") >= 0 ||
+      t.indexOf("mpc_3pt") >= 0 ||
+      t.indexOf("wall_pin_rev") >= 0
+    ) return HFSM_NODES["5c"];
+    if (t === "bold_exit_to_road" || t.indexOf("fence_detour") >= 0) return HFSM_NODES["5b"];
+
+    // 4) Phase 4: 開圖設點
+    if (
+      t.indexOf("bold_steal_getaway") >= 0 ||
+      t.indexOf("bold_post_steal_seat_settle") >= 0 ||
+      t.indexOf("bold_getaway_") >= 0 ||
+      t.indexOf("steal_getaway") >= 0 ||
+      t.indexOf("post_steal_seat_settle") >= 0 ||
+      t === "pre_map_speed_brake"
+    ) return HFSM_NODES["4a"];
+    if (
+      t.indexOf("menu_atlas_close") >= 0 ||
+      t === "exit_orphaned_map" ||
+      t.indexOf("exit_accidental_map") >= 0 ||
+      t.indexOf("exit_accidental_pause") >= 0
+    ) return HFSM_NODES["4e"];
+    if (
+      t.indexOf("menu_atlas_mapcard") >= 0 ||
+      t.indexOf("mapcard_") >= 0
+    ) return HFSM_NODES["4c"];
+    if (
+      t.indexOf("menu_atlas_map_nav") >= 0 ||
+      t.indexOf("menu_atlas_expand") >= 0 ||
+      t.indexOf("menu_atlas_select") >= 0 ||
+      t.indexOf("menu_atlas_set_waypoint") >= 0 ||
+      t.indexOf("set_paynspray_waypoint") >= 0 ||
+      sk === "set_paynspray_waypoint"
+    ) return HFSM_NODES["4d"];
+    if (
+      t.indexOf("menu_atlas_") >= 0 ||
+      t.indexOf("dismiss_ifruit_phone") >= 0 ||
+      t.indexOf("dismiss_onfoot_back_circle") >= 0 ||
+      st === "map_waypoint" ||
+      sk === "navigate_menu_atlas"
+    ) return HFSM_NODES["4b"];
+
+    // 5) Phase 3: 搶車／勾鎖上車
+    if (
+      t.indexOf("lockpick_fail_") >= 0 ||
+      t.indexOf("door_lockpick_dismount") >= 0 ||
+      t.indexOf("steal_fail_") >= 0 ||
+      t === "phantom_steal_road_escape" ||
+      t === "own_car_or_nonsedan_walkaway" ||
+      t === "walk_off_false_vehicle" ||
+      t === "relevel_horizon_jog"
+    ) return HFSM_NODES["3f"];
+    if (t.indexOf("k3_hotwire") >= 0 || t.indexOf("hotwire") >= 0 || sk === "k3_hotwire") {
+      return HFSM_NODES["3d"];
+    }
+    if (t.indexOf("lockpick_") === 0 || sk === "qte_lockpick") {
+      return (s1 === "in_vehicle") ? HFSM_NODES["3d"] : HFSM_NODES["3c"];
+    }
+    if (
+      t === "steal_wait_seated" ||
+      t === "steal_post_lockpick_board" ||
+      t.indexOf("steal_break_window") >= 0 ||
+      t === "steal_entry_rev_probe" ||
+      t === "steal_enter_car" ||
+      t.indexOf("switch_seat") >= 0 ||
+      sk === "switch_seat"
+    ) return HFSM_NODES["3b"];
+    if (
+      t.indexOf("steal_") === 0 ||
+      st === "door_prompt_triangle" ||
+      sk === "steal_car"
+    ) return HFSM_NODES["3a"];
+
+    // 6) Phase 5a driving fallback (after 6a, 5b..5d, 4a checked!)
+    if (
+      t.indexOf("bold_drive") >= 0 ||
+      t.indexOf("mpc_") >= 0 ||
+      t.indexOf("corridor_sf_drive") >= 0 ||
+      t.indexOf("cruise_floor") >= 0 ||
+      t.indexOf("v230_") >= 0 ||
+      st === "driving" ||
+      sk === "opt_a_toggle_shield" ||
+      sk === "unified_lattice_mpc"
+    ) return HFSM_NODES["5a"];
+
+    // 7) Phase 2: 貼近車門
+    if (t.indexOf("lock_dock") >= 0 || t === "lock_turn_face_door") return HFSM_NODES["2c"];
+    if (t === "lock_aim_center_target") return HFSM_NODES["2a"];
+    if (
+      t === "lock_approach_flank" ||
+      t === "lock_pillar_sidestep" ||
+      t === "lock_topo_detour" ||
+      t === "lock_sidestep_obstacle" ||
+      t === "trunk_to_driver_door_flank" ||
+      t.indexOf("move_to_car") >= 0
+    ) return HFSM_NODES["2b"];
+
+    // 8) Phase 1: 找車
+    if (t === "lock_recall_remembered") return HFSM_NODES["1a"];
+    if (t === "lock_confirm_candidate") return HFSM_NODES["1c"];
+    if (
+      t.indexOf("lock_frontier") >= 0 ||
+      t.indexOf("courtyard_exit") >= 0 ||
+      t.indexOf("highway_ramp_curb_exit") >= 0 ||
+      t.indexOf("park_road_exit") >= 0 ||
+      t.indexOf("patio_enclosure") >= 0 ||
+      t.indexOf("marina_pier") >= 0 ||
+      t.indexOf("waterfront_") >= 0 ||
+      t.indexOf("alcove_") >= 0 ||
+      t.indexOf("garage_wall_pin") >= 0 ||
+      t.indexOf("onfoot_bev_pin") >= 0 ||
+      sk === "active_spatial_explore"
+    ) return HFSM_NODES["1d"];
+    if (t === "lock_acquire_target" || t.indexOf("scan") >= 0 || st === "on_foot" || sk === "lock_and_approach_target") {
+      return HFSM_NODES["1b"];
+    }
+    return (s1 === "in_vehicle") ? HFSM_NODES["5a"] : HFSM_NODES["1b"];
+  }
+
+  function wrapSkillForHfsm(skillName, genFn) {
+    if (typeof genFn !== "function" || genFn.__hfsmWrapped === true) return genFn;
+    const wrapped = function* (ctx, cfg) {
+      const inner = genFn(ctx, cfg);
+      if (!inner || typeof inner.next !== "function") return inner;
+      let sent = undefined;
+      while (true) {
+        const step = inner.next(sent);
+        if (step.done) return step.value;
+        const v = step.value;
+        if (v && typeof v === "object") {
+          // If an inner skill or stampHfsm already classified & stamped this exact variant, leave untouched!
+          if (!v.hfsm || globalThis.__FSM_HFSM_STATE__ !== v.hfsm) {
+            const resolved = v.hfsm && typeof v.hfsm.code === "string"
+              ? (HFSM_NODES[v.hfsm.code] || v.hfsm)
+              : resolveHfsmForAction(v, skillName, ctx && ctx.obs);
+            if (resolved && typeof resolved.code === "string") {
+              const prevCode = (globalThis.__FSM_HFSM_STATE__ && globalThis.__FSM_HFSM_STATE__.code) || null;
+              const tr = classifyHfsmTransition(prevCode, resolved.code);
+              const nextNode = getHfsmVariant(resolved.code, tr) || resolved;
+              recordHfsmTransitionEdge(prevCode, nextNode, v.tag || skillName || "", ctx && ctx.stepCount);
+              v.hfsm = nextNode;
+            }
+          }
+          if (v.hfsm) {
+            globalThis.__FSM_HFSM_STATE__ = v.hfsm;
+          }
+        }
+        sent = yield v;
+      }
+    };
+    wrapped.__hfsmWrapped = true;
+    return wrapped;
+  }
+
+  function getHfsmSnapshot() {
+    ensureHfsmHistoryGlobals();
+    return {
+      state: globalThis.__FSM_HFSM_STATE__ || HFSM_NODES["1b"],
+      completedCodes: globalThis.__FSM_HFSM_COMPLETED_CODES__,
+      completedPhases: globalThis.__FSM_HFSM_COMPLETED_PHASES__,
+      history: globalThis.__FSM_HFSM_HISTORY__,
+    };
+  }
+
+  globalThis.__FSM_HFSM__ = {
+    NODES: HFSM_NODES,
+    TRANSITION_TABLE: HFSM_TRANSITION_TABLE,
+    HFSM_TRANSITION_TABLE: HFSM_TRANSITION_TABLE,
+    VARIANTS: HFSM_NODE_VARIANTS,
+    get: getHfsmNode,
+    getVariant: getHfsmVariant,
+    classifyTransition: classifyHfsmTransition,
+    evaluateStep: evaluateHfsmStep,
+    setState: setHfsmState,
+    stamp: stampHfsm,
+    resolveForAction: resolveHfsmForAction,
+    wrapSkill: wrapSkillForHfsm,
+    resetHistory: resetHfsmCycleHistory,
+    getSnapshot: getHfsmSnapshot,
+  };
+  globalThis.__FSM_HFSM_STATE__ = HFSM_NODES["1b"];
+  globalThis.__FSM_HFSM_HISTORY__ = [];
+  globalThis.__FSM_HFSM_COMPLETED_CODES__ = [];
+  globalThis.__FSM_HFSM_COMPLETED__ = globalThis.__FSM_HFSM_COMPLETED_CODES__;
+  globalThis.__FSM_HFSM_COMPLETED_PHASES__ = 0;
+
+  if (typeof globalThis.registerSkill === "function" && globalThis.registerSkill.__hfsmHooked !== true) {
+    const __origRegisterSkill = globalThis.registerSkill;
+    const __hookedRegisterSkill = function (name, fn) {
+      return __origRegisterSkill(name, wrapSkillForHfsm(name, fn));
+    };
+    __hookedRegisterSkill.__hfsmHooked = true;
+    globalThis.registerSkill = __hookedRegisterSkill;
+  }
   globalThis.__FSM_DRIVING_CORE__ = {
     CORRIDOR_X: CORRIDOR_X,
     clamp: clamp,

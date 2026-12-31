@@ -407,6 +407,18 @@
       if (!zeroRoadStorefrontGlassNow) return false;
       const a = Number(candArea) || 0.0;
       const absCx = Math.abs(Number(candCx) || 0.0);
+      // FSM v232 (#2827/#2830 E330 c07 open parking-lot concrete): Do NOT reject a clear open-sight lot sedan
+      // (`area >= 0.015`, centered `|cx| < 0.65`, deep open center `cd4 >= 0.55 && hood[1] >= 0.40`, active camera motion)!
+      const d9Gl = Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9 ? obs.corridorDepth9 : null;
+      const hoodGl = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : null;
+      const openLotClearGl = Boolean(
+        a >= 0.015 &&
+        absCx < 0.65 &&
+        d9Gl && Number(d9Gl[4]) >= 0.55 &&
+        hoodGl && Number(hoodGl[1]) >= 0.40 &&
+        (!hasRfdPt || Number(obs.rawFrameDiff) > 0.45)
+      );
+      if (openLotClearGl) return false;
       const vetoed = a < 0.025 || (absCx >= 0.65 && a < 0.035);
       if (vetoed) sawGlassReflectionVeto = true;
       return vetoed;
@@ -4107,6 +4119,72 @@
         }
       }
 
+      // FSM v232 (#2827/#2830 E330 P0 #1 — Tick-1 Visible Open-Sight Sedan Interrupt out of `1d` Patio/Maze/Wall-Pin):
+      // Whenever Jason is in an open-sight lot/street (`cd4 >= 0.45 && uC >= 0.36`, not glass-pin stationary) and a
+      // reachable sellable sedan (`!ownRedSuv && !commercial && !yellowHeavy && !blacklisted`) is visible in `traffic`,
+      // immediately abort `patio_enclosure_road_exit` / `garage_wall_pin_uturn` -> `1c -> 2a`!
+      function hasOpenSightSellableSedanForInterrupt(curObs, cor) {
+        if (!curObs || typeof curObs !== "object") return false;
+        if ((Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) || 0) > 0) return false;
+        if ((Number(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) || 0) > 0) return false;
+        const trI = (curObs.traffic && typeof curObs.traffic === "object") ? curObs.traffic : null;
+        if (!trI) return false;
+        const d4I = (cor && Array.isArray(cor.D) && cor.D.length >= 9) ? Number(cor.D[4]) : 0.85;
+        const uCI = (cor && Array.isArray(cor.hood) && cor.hood.length >= 3) ? Number(cor.hood[1]) : 0.85;
+        if (d4I < 0.45 || uCI < 0.36) return false;
+        const maxR9I = (cor && Number.isFinite(Number(cor.maxRoad9))) ? Number(cor.maxRoad9) : 0.50;
+        const hasRfdI = curObs.rawFrameDiff !== undefined && curObs.rawFrameDiff !== null && Number.isFinite(Number(curObs.rawFrameDiff));
+        const motI = Number(curObs.motionEma !== undefined && curObs.motionEma !== null ? curObs.motionEma : curObs.motion) || 0.0;
+        if (hasRfdI && Number(curObs.rawFrameDiff) <= 0.30 && motI < 1.0 && maxR9I < 0.05 && (Number(curObs.vehFrac) || 0) < 0.05) {
+          return false;
+        }
+        const C_pcI = globalThis.__FSM_DRIVING_CORE__;
+        const pcI = (C_pcI && typeof C_pcI.readPersonalCarMinimap === "function") ? C_pcI.readPersonalCarMinimap(curObs) : null;
+        const blArrI = Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__) ? globalThis.__FSM_BLACKLISTED_CARS__ : [];
+        const isBlacklistedCand = (rawCxI, rawDistI) => {
+          if (blArrI.length === 0) return false;
+          const dM = 2.0 + clamp(Number(rawDistI) || 0.5, 0.0, 1.0) * 20.0;
+          const bearRad = clamp(Number(rawCxI) || 0.0, -1.0, 1.0) * 0.60;
+          const fwdM = dM * Math.cos(bearRad);
+          const latM = dM * Math.sin(bearRad);
+          for (let bi = 0; bi < blArrI.length; bi++) {
+            const b = blArrI[bi];
+            if (b && Number(b.ttlSec) > 0 && Math.hypot((Number(b.fwdM) || 0) - fwdM, (Number(b.latM) || 0) - latM) <= 3.5) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const matchesOwnRed = (rawCxI) => Boolean(
+          pcI && pcI.visible && pcI.distNorm < 0.38 && Math.abs(clamp(Number(rawCxI) || 0, -1, 1) - pcI.bearing) < 0.45
+        );
+        const ptI = trI.parkedCarTarget;
+        if (
+          ptI && ptI.present === true &&
+          ptI.isMovingFast !== true &&
+          !isDisallowedSedanTarget(ptI) &&
+          !matchesOwnRed(ptI.cx) &&
+          !isBlacklistedCand(ptI.cx, ptI.dist)
+        ) {
+          const ptA = Number(ptI.area) || 0.0;
+          const ptD = Number.isFinite(Number(ptI.dist)) ? Number(ptI.dist) : 1.0;
+          if ((ptA >= 0.014 && ptD <= 0.75) || (ptA >= 0.006 && ptD <= 0.55)) return true;
+        }
+        if (Array.isArray(trI.cars)) {
+          for (let ci = 0; ci < trI.cars.length; ci++) {
+            const cI = trI.cars[ci];
+            if (!cI || cI.isMovingFast === true || isDisallowedSedanTarget(cI)) continue;
+            if (cI.isSedanCandidate !== true && cI.isParked !== true) continue;
+            const cA = Number(cI.area) || 0.0;
+            const cD = Number.isFinite(Number(cI.dist)) ? Number(cI.dist) : 1.0;
+            if (cA < 0.015 || cD > 0.75) continue;
+            if (matchesOwnRed(cI.cx) || isBlacklistedCand(cI.cx, cI.dist)) continue;
+            return true;
+          }
+        }
+        return false;
+      }
+
       // FSM v223 (#2157 Vic 17:30 CST — "Mouse-in-a-Maze" On-Foot Escape `mouse_maze_escape`):
       // Escalates repeated pin bounces (`>=2` in `15s`), sky-stare/nadir wall-corner traps (`>=1.8s`), or
       // low-displacement corner traps (`<3.5m` in `12s`) into Right-Hand Wall-Follower + Tremaux Breadcrumb Grid!
@@ -4536,21 +4614,25 @@
         let ptPins = Number(globalThis.__PATIO_WALL_PIN_COUNT__) || 0;
         let ptEscLeft = Number(globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) || 0.0;
 
-        // FSM v230n (Gate #56 — Vic #2603 pass-by car door pivot): if walking out of patio onto real asphalt
-        // (`ptRf >= 0.18 && ptVf >= 0.14`) right beside a valid close sellable parked sedan (NOT own-car/water/glass),
-        // exit `patio_enclosure_road_exit` immediately so Jason stops and pivots to face the car door instead of brushing past!
+        // FSM v230n (Gate #56 — Vic #2603 pass-by car door pivot) + FSM v232 (#2827/#2830 E330 P0 #1 open-lot sedan interrupt):
+        // Exit `patio_enclosure_road_exit` on Tick-1 whenever a reachable open-sight sellable sedan (`!ownRed && !commercial && !blacklisted`)
+        // is visible (including concrete parking lots with `roadFrac = 0.03..0.05`!) so Jason locks `1c -> 2a` instead of burning 5,929f!
         let ptCloseSellableCarNow = false;
-        if (ptEscLeft > 0.0 && ptRf >= 0.18 && ptVf >= 0.14 && !(Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) > 0) && !(Number(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) > 0)) {
-          const s53Pt = parseStage53ParkedCar(obs);
-          const C_pcPt = globalThis.__FSM_DRIVING_CORE__;
-          const pcPt = (C_pcPt && typeof C_pcPt.readPersonalCarMinimap === "function") ? C_pcPt.readPersonalCarMinimap(obs) : null;
-          if (s53Pt.target && !s53Pt.rejectedNonSedanOrOwn && !s53Pt.onlyFastPassBy && !s53Pt.glassReflectionBlocked) {
-            const ptTgtBear = clamp((Number(s53Pt.target.cx) - 0.50) * 2.0, -1.0, 1.0);
-            const ptMatchesOwn = Boolean(pcPt && pcPt.visible && pcPt.distNorm < 0.38 && Math.abs(ptTgtBear - pcPt.bearing) < 0.45);
-            const ptArea = Number(s53Pt.target.area) || 0.0;
-            const ptDistM = Number.isFinite(Number(s53Pt.target.dist)) ? (2.0 + clamp(Number(s53Pt.target.dist), 0.0, 1.0) * 20.0) : 99.0;
-            if (!ptMatchesOwn && (ptArea >= 0.06 || ptDistM <= 4.0)) {
-              ptCloseSellableCarNow = true;
+        if (ptEscLeft > 0.0 && !(Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) > 0) && !(Number(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) > 0)) {
+          if (hasOpenSightSellableSedanForInterrupt(obs, corridor)) {
+            ptCloseSellableCarNow = true;
+          } else if (ptRf >= 0.18 && ptVf >= 0.14) {
+            const s53Pt = parseStage53ParkedCar(obs);
+            const C_pcPt = globalThis.__FSM_DRIVING_CORE__;
+            const pcPt = (C_pcPt && typeof C_pcPt.readPersonalCarMinimap === "function") ? C_pcPt.readPersonalCarMinimap(obs) : null;
+            if (s53Pt.target && !s53Pt.rejectedNonSedanOrOwn && !s53Pt.onlyFastPassBy && !s53Pt.glassReflectionBlocked) {
+              const ptTgtBear = clamp((Number(s53Pt.target.cx) - 0.50) * 2.0, -1.0, 1.0);
+              const ptMatchesOwn = Boolean(pcPt && pcPt.visible && pcPt.distNorm < 0.38 && Math.abs(ptTgtBear - pcPt.bearing) < 0.45);
+              const ptArea = Number(s53Pt.target.area) || 0.0;
+              const ptDistM = Number.isFinite(Number(s53Pt.target.dist)) ? (2.0 + clamp(Number(s53Pt.target.dist), 0.0, 1.0) * 20.0) : 99.0;
+              if (!ptMatchesOwn && (ptArea >= 0.06 || ptDistM <= 4.0)) {
+                ptCloseSellableCarNow = true;
+              }
             }
           }
         }
@@ -5029,6 +5111,7 @@
           const gwCurS = ctx.obs || {};
           const gwVfS = Number(gwCurS.vehFrac) || 0.0;
           if (Number(gwCurS.qteCls) === 1 && gwVfS >= 0.10) break;
+          if (hasOpenSightSellableSedanForInterrupt(gwCurS, cGwS)) break;
           const gwFlowS = (gwCurS.flowMagMean !== undefined && gwCurS.flowMagMean !== null && Number.isFinite(Number(gwCurS.flowMagMean)))
             ? Number(gwCurS.flowMagMean) : 0.0;
           if (gwtS >= 2.2 - 1e-6 && cGwS.maxRoad9 >= 0.35 && gwFlowS >= 0.022) break;
@@ -5575,6 +5658,12 @@
           publishLockTargetBeacon(null);
         }
 
+        const acqHfsm = globalThis.__FSM_HFSM__;
+        const acqHfsmCode = (
+          outTag === "pos:lock_frontier_explore" ||
+          outTag === "pos:courtyard_exit_sprint" ||
+          outTag === "pos:highway_ramp_curb_exit"
+        ) ? "1d" : (track.dipStreak > 0 ? "1c" : "1b");
         const acqYieldAct = {
           lx: walkLx,
           ly: round4(walkLy),
@@ -5586,6 +5675,7 @@
           stage: "on_foot",
           tag: outTag,
         };
+        if (acqHfsm && typeof acqHfsm.stamp === "function") acqHfsm.stamp(acqYieldAct, acqHfsmCode);
         if (outBevTarget) acqYieldAct.bevTarget = outBevTarget;
         const acqBevPath = publishLockApproachPath(outBevTarget, walkLx, bevGridAcq, 10);
         if (acqBevPath) acqYieldAct.bevPath = acqBevPath;
@@ -5758,6 +5848,7 @@
               totalElapsed += gwdt;
               const gwRfd = Number((ctx.obs && ctx.obs.rawFrameDiff) || 0);
               const gwMot = Number((ctx.obs && (ctx.obs.motionEma !== undefined ? ctx.obs.motionEma : ctx.obs.motion)) || 0);
+              if (hasOpenSightSellableSedanForInterrupt(ctx.obs, cGw)) break;
               if (gwt >= 1.5 - 1e-6 && gwRfd >= 0.25 && gwMot >= 2.0) break;
             }
             continue;
@@ -6123,7 +6214,8 @@
         // FSM v230o (#2641 Red-Team P1 #1B): When locked onto a passed-by/recalled car BEHIND Jason (`stickyCarFwdM < -0.5`)
         // and not yet visible in front, pivot cleanly IN PLACE (`ly = 0.0`, `|lx| = 0.78`, `|rx| = 0.45`) instead of running
         // forward AWAY from the car!
-        if (!matchedSticky && track.stickyCarActive && Number(track.stickyCarFwdM) < -0.5 && !snagActive) {
+        const recalledBehindNow = Boolean(!matchedSticky && track.stickyCarActive && Number(track.stickyCarFwdM) < -0.5 && !snagActive);
+        if (recalledBehindNow) {
           const lBehind = Number(track.stickyCarLatM) || 0.0;
           const behindTurnSign = Math.abs(lBehind) >= 0.08 ? (lBehind >= 0 ? 1.0 : -1.0) : (sweepDir >= 0 ? 1.0 : -1.0);
           ctrl.lx = round4(behindTurnSign * 0.78);
@@ -6290,6 +6382,26 @@
           topoDetourLeftSec = 0.0;
         }
 
+        // FSM v232 (#2824 — Explicit Stage `2a 視角對準目標車`):
+        // When locked target is off-center (`|emaCx - 0.50| > 0.22`) during forward approach (and not in
+        // close pass-by turn / pillar sidestep / topo detour / waterfront guard), actively center camera
+        // with R-stick (`|rx| <= 0.35`, preserving Gate #53 `maxLockedAbsRx <= 0.36` & K6 `<= 0.45`!).
+        const aimCentering2aNow = Boolean(
+          track.locked &&
+          !recalledBehindNow &&
+          !emitPillarSidestepNow &&
+          !emitTopoDetourNow &&
+          !emitPassByTurnNow &&
+          !appDoorPromptLive &&
+          !appWaterBlockedNow &&
+          appAbsCxErr > 0.22
+        );
+        if (aimCentering2aNow) {
+          const aimSign2a = appCxErr >= 0.0 ? 1.0 : -1.0;
+          const aimRx2a = clamp(aimSign2a * Math.max(0.24, Math.min(0.35, appAbsCxErr * 1.05)), -0.35, 0.35);
+          ctrl.rx = round4(clamp(aimRx2a, -o.maxCamRx, o.maxCamRx));
+        }
+
         prevRx = ctrl.rx;
         if (ctrl.sidestepping) {
           sidestepTicks += 1;
@@ -6297,6 +6409,12 @@
 
         frontierGoal = null;
         const appCarBeacon = track.locked ? publishLockedCarBeacon(obs) : publishLockTargetBeacon(null);
+        const appHfsm = globalThis.__FSM_HFSM__;
+        const appHfsmCode = recalledBehindNow
+          ? "1a"
+          : (emitPassByTurnNow
+            ? "2c"
+            : (aimCentering2aNow ? "2a" : "2b"));
         const appYieldAct = {
           lx: ctrl.lx,
           ly: ctrl.ly,
@@ -6314,6 +6432,7 @@
                 ? "pos:lock_turn_face_door"
                 : (ctrl.sidestepping ? "pos:lock_sidestep_obstacle" : "pos:lock_approach_flank"))),
         };
+        if (appHfsm && typeof appHfsm.stamp === "function") appHfsm.stamp(appYieldAct, appHfsmCode);
         if (appCarBeacon) appYieldAct.bevTarget = appCarBeacon;
         const bevAppObj = obs && ((obs.bev && typeof obs.bev === "object") ? obs.bev : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null));
         const bevGridApp = appCarBeacon ? extractBevGridForFrontier(bevAppObj) : null;
@@ -7142,6 +7261,9 @@
               stage: "on_foot",
               tag: "pos:lock_turn_face_door",
             };
+            if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+              globalThis.__FSM_HFSM__.stamp(dockAlignAct, "2c");
+            }
             if (dockAlignBeacon) dockAlignAct.bevTarget = dockAlignBeacon;
             const dockAlignPath = publishLockApproachPath(dockAlignBeacon, dLx, null, 6);
             if (dockAlignPath) dockAlignAct.bevPath = dockAlignPath;
@@ -7173,6 +7295,9 @@
             stage: "on_foot",
             tag: "pos:lock_dock_at_door",
           };
+          if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+            globalThis.__FSM_HFSM__.stamp(dockYieldAct, "2c");
+          }
           if (dockCarBeacon) dockYieldAct.bevTarget = dockCarBeacon;
           const dockBevPath = publishLockApproachPath(dockCarBeacon, 0.0, null, 4);
           if (dockBevPath) dockYieldAct.bevPath = dockBevPath;

@@ -170,7 +170,10 @@
     }, c);
 
     // K5-safe hard timeout cap (<= 6.5s max in a single grapple mash call)
-    const hardTimeoutSec = Math.min(Math.max(Number(o.timeoutSec) || 6.0, 0.30), 6.5);
+    const rawTimeoutSec = (c.timeoutSec !== undefined && c.timeoutSec !== null)
+      ? Number(c.timeoutSec)
+      : ((c.maxDurationSec !== undefined && c.maxDurationSec !== null) ? Number(c.maxDurationSec) : Number(o.timeoutSec));
+    const hardTimeoutSec = Math.min(Math.max(rawTimeoutSec || 6.0, 0.30), 6.5);
     const pressSec = Math.min(Math.max(Number(o.pressSec) || 0.06, 0.02), 0.16);
     const releaseSec = Math.min(Math.max(Number(o.releaseSec) || 0.05, 0.02), 0.16);
     const clearHoldSec = Math.min(Math.max(Number(o.clearHoldSec) || 0.45, 0.10), 1.5);
@@ -242,7 +245,7 @@
         // Explicit toggle-accumulator pulse cadence (`0.06s ON / 0.05s OFF` ≈ `8–9 Hz`, NEVER solid-hold!)
         const pressNow = pressing;
         if (pressNow && phaseSec === 0.0) pulses++;
-        yield {
+        const mashAct = {
           lx: 0,
           ly: 0,
           rx: 0,
@@ -253,6 +256,10 @@
           stage: "qte_mash_square",
           tag: o.tag || "pos:grapple_mash_square",
         };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(mashAct, o.hfsmCode || "INT-3");
+        }
+        yield mashAct;
         const dt = safeDt(ctx.obs);
         elapsed += dt;
         phaseSec += dt;

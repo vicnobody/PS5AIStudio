@@ -729,10 +729,10 @@
     return false;
   }
 
-  // FSM v231d (#2807/#2811 E329 c02/c08 dry-concrete false `physInWater=true` belt-and-suspenders guard):
-  // Strict dry city pavement signature: `waterFrac < 0.03 && mgWaterMax <= 0.01 && mgRoadAhead >= 0.50 && mgLandConf >= 0.70`
-  // with ZERO swim HUD OCR (`潛水`/`上浮`/`游泳`). Preserves real ocean swims (`waterFrac >= 0.03` or `mgWaterMax > 0.01`
-  // or swim OCR) and under-bridge tests (`waterFrac === undefined`) 100%!
+  // FSM v231d (#2807/#2811 E329 c02/c08) + FSM v232 (#2827/#2830 E330 c04/c08 blue garage shutter & dry wall):
+  // Dry city pavement / retaining wall signature (1:1 parity with BEV V3.8m `dryLandNotWater`):
+  //   `!swimOcr && waterFrac < 0.03 && mgWaterMax <= 0.01 && (mgRoadAhead >= 0.15 || mgLandConf >= 0.40)`.
+  // Kills 106/108 E330 bone-dry false `physInWater=true` frames while preserving 100% of real ocean swims!
   function isStrictDryConcreteWaterVeto(obs) {
     if (!obs || typeof obs !== "object") return false;
     if (detectSwimOcrPrompt(obs)) return false;
@@ -743,7 +743,7 @@
     const mgWMax = Math.max(Number(mg.waterAhead) || 0, Number(mg.waterLeft) || 0, Number(mg.waterRight) || 0);
     const mgRoad = Number(mg.roadAhead) || 0;
     const mgLand = Number(mg.landConf) || 0;
-    return Boolean(mgWMax <= 0.01 && mgRoad >= 0.50 && mgLand >= 0.70);
+    return Boolean(mgWMax <= 0.01 && (mgRoad >= 0.15 || mgLand >= 0.40));
   }
 
   function isInWaterNow(obs, ctx, opts) {

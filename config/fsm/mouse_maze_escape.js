@@ -1012,6 +1012,76 @@
         };
       }
 
+      // FSM v232 (#2827/#2830 E330 P0 #1 — Tick-1 Visible Sellable Sedan Interrupt out of `mouse_maze_escape`):
+      // If a reachable, non-Red-SUV, non-commercial, non-blacklisted sellable sedan is visible in open forward sight
+      // (horizon level, NOT boxed 0m on both sides inside a cinderblock alcove, NOT frozen wall-pin, centered `|cx|<=0.55`),
+      // abort `mouse_maze_escape` immediately on Tick-1 -> `1c -> 2a` instead of wandering away for 6,791f!
+      if (
+        s1 === "on_foot" &&
+        !alcoveTurnActive &&
+        !(bev && bev.wallPinZeroMotion === true) &&
+        obs.traffic && typeof obs.traffic === "object" &&
+        !((Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) || 0) > 0) &&
+        !((Number(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) || 0) > 0)
+      ) {
+        const d9Mz = Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9 ? obs.corridorDepth9 : null;
+        const hoodMz = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : null;
+        const hasRfdMz = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+        const lClearMz = bev ? readFinite(bev.leftClearM, 3.0) : 3.0;
+        const rClearMz = bev ? readFinite(bev.rightClearM, 3.0) : 3.0;
+        const openSightMz = Boolean(
+          pitchDeg >= -18.0 && pitchDeg <= 8.0 &&
+          Math.max(lClearMz, rClearMz) >= 2.5 &&
+          (!hasRfdMz || Number(obs.rawFrameDiff) > 0.35) &&
+          (d9Mz ? Number(d9Mz[4]) >= 0.55 : (!bev || readFinite(bev.bestFwdClearM, 5.0) >= 3.0)) &&
+          (hoodMz ? Number(hoodMz[1]) >= 0.40 : true)
+        );
+        if (openSightMz) {
+          const blMz = Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__) ? globalThis.__FSM_BLACKLISTED_CARS__ : [];
+          const isBlMz = (cxM, distMNorm) => {
+            if (blMz.length === 0) return false;
+            const dM = 2.0 + clamp(Number(distMNorm) || 0.5, 0.0, 1.0) * 20.0;
+            const bRad = clamp(Number(cxM) || 0.0, -1.0, 1.0) * 0.60;
+            const fM = dM * Math.cos(bRad), lM = dM * Math.sin(bRad);
+            for (let bi = 0; bi < blMz.length; bi++) {
+              const b = blMz[bi];
+              if (b && Number(b.ttlSec) > 0 && Math.hypot((Number(b.fwdM) || 0) - fM, (Number(b.latM) || 0) - lM) <= 3.5) return true;
+            }
+            return false;
+          };
+          const isSellableMz = (objM, allowSmallPt) => {
+            if (!objM || typeof objM !== "object") return false;
+            if (objM.isMovingFast === true || objM.isOwnRedSuvRisk === true || objM.isOversizedCommercial === true || objM.isYellowHeavyEquip === true) return false;
+            if ((Number(objM.redFrac) || 0) >= 0.18 || (Number(objM.yellowFrac) || 0) >= 0.18) return false;
+            if (Math.abs(Number(objM.cx) || 0.0) > 0.55) return false;
+            if (objM.isSedanCandidate === false && objM.isParked !== true) return false;
+            const aM = Number(objM.area) || 0.0;
+            const dM = Number.isFinite(Number(objM.dist)) ? Number(objM.dist) : 1.0;
+            const sizeOk = allowSmallPt ? ((aM >= 0.014 && dM <= 0.75) || (aM >= 0.006 && dM <= 0.55)) : (aM >= 0.015 && dM <= 0.75);
+            return sizeOk && !isBlMz(objM.cx, dM);
+          };
+          const ptMz = obs.traffic.parkedCarTarget;
+          let foundSedanMz = Boolean(ptMz && ptMz.present === true && isSellableMz(ptMz, true));
+          if (!foundSedanMz && Array.isArray(obs.traffic.cars)) {
+            for (let ci = 0; ci < obs.traffic.cars.length; ci++) {
+              if (isSellableMz(obs.traffic.cars[ci], false)) { foundSedanMz = true; break; }
+            }
+          }
+          if (foundSedanMz) {
+            return {
+              ok: true,
+              escaped: true,
+              reason: "visible_sellable_sedan_interrupt",
+              netDispM: Number(grid.netDispM.toFixed(2)),
+              elapsed: Number(elapsed.toFixed(2)),
+              handednessFlips: grid.handednessFlips,
+              deadEndsMarked: grid.deadEndsMarked,
+              pitchCures: pitchCures,
+            };
+          }
+        }
+      }
+
       const bfc = bev ? readFinite(bev.bestFwdClearM, 0.0) : 5.0;
       const fsMax = bev ? clamp(readFinite(bev.frontStaticMax, 0.0), 0.0, 1.0) : 0.0;
       const leftM = bev ? readFinite(bev.leftClearM, 0.0) : 2.0;

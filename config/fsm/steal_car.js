@@ -376,11 +376,15 @@
       const C_sk = globalThis.__FSM_DRIVING_CORE__;
       return Boolean(C_sk && typeof C_sk.detectKnockdownStandUpOcr === "function" && C_sk.detectKnockdownStandUpOcr(obsK));
     }
+    function isStealGrappleOcrNow(obsG) {
+      if (!obsG || typeof obsG !== "object") return false;
+      const G_sc = globalThis.__FSM_GRAPPLE_MASH__;
+      return Boolean(G_sc && typeof G_sc.detectGrappleMashSquareOcr === "function" && G_sc.detectGrappleMashSquareOcr(obsG));
+    }
     function isStealCombatNow(obsC) {
       if (!obsC || typeof obsC !== "object") return false;
       if (isStealKnockdownNow(obsC)) return true;
-      const G_sc = globalThis.__FSM_GRAPPLE_MASH__;
-      if (G_sc && typeof G_sc.detectGrappleMashSquareOcr === "function" && G_sc.detectGrappleMashSquareOcr(obsC)) return true;
+      if (isStealGrappleOcrNow(obsC)) return true;
       if (obsC.s1 === "in_combat") return true;
       if (obsC.s1 === "on_foot") {
         const C_sc = globalThis.__FSM_DRIVING_CORE__;
@@ -388,6 +392,60 @@
       }
       return false;
     }
+    // FSM v232 (#2824 — Stage `3e 搶車反抗 □ QTE`):
+    // Direct mid-steal grapple `□` QTE handoff inside `steal_car.js` -> `qte_mash_square` (`hfsm: 3e`)!
+    // If Jason breaks free while seated (`s1 === "in_vehicle"` / `physSeatedInCar === true`), returns `car_stolen_after_grapple_3e`
+    // so `steal_and_sell_car.js` proceeds straight to `4a`; if pulled on foot / still in combat, returns `aborted_in_combat`
+    // (`inCombat: true`) so Gate #54 passes cleanly & `steal_and_sell_car` escapes back to `1b`!
+    const runMidStealGrappleQte3e = function* (extraRet) {
+      const hasGrappleNow = isStealGrappleOcrNow(ctx.obs);
+      const allowBlind3e = Boolean(o.enableBlindCombatGrapple3e === true && ctx.obs && ctx.obs.s1 === "in_combat");
+      if (!globalShadow && o.enableMidStealGrappleQte !== false && (hasGrappleNow || allowBlind3e)) {
+        const max3eSec = Number.isFinite(Number(o.midStealGrappleMaxSec)) ? Math.max(0.25, Number(o.midStealGrappleMaxSec)) : 0.50;
+        const grRes3e = yield* ctx.call("qte_mash_square", {
+          grappleMode: true,
+          blindMode: !hasGrappleNow && allowBlind3e,
+          timeoutSec: max3eSec,
+          maxDurationSec: max3eSec,
+          blindBurstSec: max3eSec,
+          tag: "pos:steal_grapple_mash_square",
+          hfsmCode: "3e",
+        });
+        const dt3e = (ctx.obs && ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object") ? ctx.obs.dynamicTruth : null;
+        const seatedAfter3e = Boolean(
+          checkSeatedNow(ctx.obs) ||
+          (ctx.obs && ctx.obs.s1 === "in_vehicle") ||
+          (dt3e && dt3e.physSeatedInCar === true)
+        );
+        if (seatedAfter3e) {
+          return Object.assign({
+            ok: true,
+            reason: "car_stolen_after_grapple_3e",
+            stolen: true,
+            inVehicle: true,
+            grappleEscaped3e: true,
+            grappleQteRes: grRes3e,
+            hotwired: Boolean(ctx.obs && ctx.obs.engineRunning),
+            canceledLockpickUI: false,
+            brokeWindow: false,
+          }, extraRet || {});
+        }
+        const kd3e = isStealKnockdownNow(ctx.obs);
+        return Object.assign({
+          ok: false,
+          reason: kd3e ? "aborted_knockdown_standup" : "aborted_in_combat",
+          knockdownDetected: kd3e,
+          inCombat: true,
+          grappleQteAttempted3e: true,
+          grappleEscapedOnFoot3e: Boolean(grRes3e && (grRes3e.reason === "grapple_mash_cleared" || grRes3e.reason === "grapple_blind_freed")),
+          grappleQteRes: grRes3e,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+        }, extraRet || {});
+      }
+      return null;
+    };
     // v195 (E226 c09 & c13@3719 -> c14 `落網` BUSTED mid-steal):
     // Never stand still holding △ or waiting for lockpick ring on foot while 1★+ police pursuit / siren flash is active!
     function isStealWantedOnFootNow(obsW) {
@@ -431,10 +489,17 @@
     // Veto boarding BEFORE `steal_wake_cam` presses `△` so Jason NEVER rents a free LOMBIKE bicycle on foot!
     const C_bikeSt = globalThis.__FSM_DRIVING_CORE__;
     if (!globalShadow && ctx.obs && ctx.obs.s1 === "on_foot" && C_bikeSt && typeof C_bikeSt.detectBicycleOcr === "function" && C_bikeSt.detectBicycleOcr(ctx.obs)) {
-      return { ok: false, reason: "bicycle_rental_kiosk_veto", bicycleVetoed: true, airStealVetoed: true, bypassed: false, elapsed: 0 };
+      return { ok: false, reason: "bicycle_rental_kiosk_veto", bicycleVetoed: true, airStealVetoed: true, triAttempted: false, lockpickAttempted: false, bypassed: false, elapsed: 0 };
     }
-    if (!globalShadow && !c.assumeAtDoor && isStage53EmptyAirNoCar(ctx.obs)) {
-      return { ok: false, reason: "empty_air_no_car_veto", airStealVetoed: true, bypassed: false, elapsed: 0 };
+    // FSM v232 (#2827/#2830 E330 P0 #2 — `2c -> 3a` Point-Blank Dock Guaranteed △):
+    // Track whether `steal_car` actually pressed △ (`triAttempted`) or entered lockpick (`lockpickAttempted`) so
+    // `steal_and_sell_car` NEVER fires `3f` `pos:lockpick_fail_cancel_circle` when 0 △ presses occurred!
+    // And when `c.justDockedAtDoor === true` (`2c` `lock_dock_at_door` JUST docked <= 2.2m on a real car), do NOT
+    // abort with `0` △ presses on a 0.2s YOLO `parkedCarTarget.present=false` point-blank flicker!
+    let triAttempted = false;
+    let lockpickAttempted = false;
+    if (!globalShadow && !c.assumeAtDoor && !c.justDockedAtDoor && isStage53EmptyAirNoCar(ctx.obs)) {
+      return { ok: false, reason: "empty_air_no_car_veto", airStealVetoed: true, triAttempted: false, lockpickAttempted: false, bypassed: false, elapsed: 0 };
     }
 
     // v144-pit170 (#1173 E170 c02 f=2574..2855 Iron Law #1 & #2 Pre-Board / Mid-Board Veto!):
@@ -711,13 +776,15 @@
       !o.allowIndoorSteal &&
       (
         ctx.obs.s1 === "indoors" ||
-        (hasExplicitRoadVehIndoor && Number(ctx.obs.roadFrac) < 0.02 && Number(ctx.obs.vehFrac) < 0.02 && ctx.obs.s1 !== "in_vehicle")
+        (!c.justDockedAtDoor && hasExplicitRoadVehIndoor && Number(ctx.obs.roadFrac) < 0.02 && Number(ctx.obs.vehFrac) < 0.02 && ctx.obs.s1 !== "in_vehicle")
       )
     );
     if (indoorNoCarStealVeto) {
       return {
         ok: false,
         reason: ctx.obs.s1 === "indoors" ? "indoor_steal_vetoed" : "zero_road_veh_steal_vetoed",
+        triAttempted: false,
+        lockpickAttempted: false,
         hotwired: false,
         canceledLockpickUI: false,
         brokeWindow: false,
@@ -761,23 +828,27 @@
           const scPin = 2.2 / Math.max(2.5, pDist);
           pinnedStealBevTarget.fwdM = Number(((Number(pinnedStealBevTarget.fwdM) || 2.0) * scPin).toFixed(2));
           pinnedStealBevTarget.latM = Number(((Number(pinnedStealBevTarget.latM) || 0.0) * scPin).toFixed(2));
-        } else if (!c.assumeAtDoor && !hasPromptPin && vfPin >= 0 && vfPin < 0.12 && covPin < 0.25 && pDist > 3.2) {
+        } else if (!c.assumeAtDoor && !c.justDockedAtDoor && !hasPromptPin && vfPin >= 0 && vfPin < 0.12 && covPin < 0.25 && pDist > 3.2) {
           return {
             ok: false,
             reason: "target_too_far_empty_air_veto",
             airStealVetoed: true,
+            triAttempted: false,
+            lockpickAttempted: false,
             hotwired: false,
             canceledLockpickUI: false,
             brokeWindow: false,
           };
         }
-      } else if (!c.assumeAtDoor && !hasPromptPin && vfPin >= 0 && vfPin < 0.12 && covPin < 0.25 && trPin && trPin.parkedCarTarget && trPin.parkedCarTarget.present === true) {
+      } else if (!c.assumeAtDoor && !c.justDockedAtDoor && !hasPromptPin && vfPin >= 0 && vfPin < 0.12 && covPin < 0.25 && trPin && trPin.parkedCarTarget && trPin.parkedCarTarget.present === true) {
         const pkDistM = 2.0 + Math.max(0, Math.min(1, Number(trPin.parkedCarTarget.dist) || 0)) * 20.0;
         if (pkDistM > 3.2) {
           return {
             ok: false,
             reason: "target_too_far_empty_air_veto",
             airStealVetoed: true,
+            triAttempted: false,
+            lockpickAttempted: false,
             hotwired: false,
             canceledLockpickUI: false,
             brokeWindow: false,
@@ -1229,6 +1300,8 @@
       return { ok: false, reason: "aborted_in_menu" };
     }
     if (isStealCombatNow(ctx.obs)) {
+      const qte3eWk = yield* runMidStealGrappleQte3e();
+      if (qte3eWk) return qte3eWk;
       const kdWk = isStealKnockdownNow(ctx.obs);
       return { ok: false, reason: kdWk ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdWk, inCombat: true };
     }
@@ -1295,6 +1368,7 @@
           ? 2.2
           : baseTriHoldSec;
         if (t >= liveTriHoldSec) break;
+        triAttempted = true;
         const mh = Number(ctx.obs.motion) || 0;
         if (mh > maxDoorApproachMotion) maxDoorApproachMotion = mh;
         sampleTriMotion(ctx.obs);
@@ -1333,6 +1407,8 @@
       return { ok: false, reason: "aborted_in_menu" };
     }
     if (isStealCombatNow(ctx.obs)) {
+      const qte3eHt = yield* runMidStealGrappleQte3e();
+      if (qte3eHt) return qte3eHt;
       const kdHt = isStealKnockdownNow(ctx.obs);
       return { ok: false, reason: kdHt ? "aborted_knockdown_standup" : "aborted_in_combat", knockdownDetected: kdHt, inCombat: true };
     }
@@ -1376,6 +1452,8 @@
           ok: false,
           reason: "empty_air_no_car_veto",
           airStealVetoed: true,
+          triAttempted: triAttempted,
+          lockpickAttempted: lockpickAttempted,
           hotwired: false,
           canceledLockpickUI: false,
           brokeWindow: false,
@@ -1396,6 +1474,8 @@
         );
         lockpickRes = yield* ctx.call("qte_lockpick", lockpickCfg);
         if (lockpickRes && (lockpickRes.inCombat || lockpickRes.knockdownDetected || lockpickRes.reason === "aborted_in_combat" || lockpickRes.reason === "aborted_knockdown_standup") || isStealKnockdownNow(ctx.obs)) {
+          const qte3eLp = yield* runMidStealGrappleQte3e({ lockpick: lockpickRes });
+          if (qte3eLp) return qte3eLp;
           const kdLp = Boolean((lockpickRes && lockpickRes.knockdownDetected) || isStealKnockdownNow(ctx.obs));
           return {
             ok: false,
@@ -1505,6 +1585,8 @@
         updateSeatedDebounce(ctx.obs, bdt);
       }
       if (isStealCombatNow(ctx.obs)) {
+        const qte3ePb = yield* runMidStealGrappleQte3e({ lockpick: lockpickRes });
+        if (qte3ePb) return qte3ePb;
         return {
           ok: false,
           reason: "aborted_in_combat",

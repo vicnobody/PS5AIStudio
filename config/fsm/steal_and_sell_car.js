@@ -6171,7 +6171,10 @@
                   : { breakWindowOnlyOnRing: true, prioritizeTriangleLockpick: true, triNoRingAttempts: consecutiveTriNoRingFails, lockpickWaitSec: 1.8, emptyAirWaitSeatedSec: 1.0 },
                 passToggleCfg,
                 c.steal || {},
-                { skipWake: Boolean(o.skipWake || doorPromptAwake) }
+                {
+                  skipWake: Boolean(o.skipWake || doorPromptAwake),
+                  justDockedAtDoor: Boolean(justDockedOnFoot),
+                }
               );
               cycleYielded = true;
               const stealRes = yield* safeCall(ctx, "steal_car", stealCallCfg);
@@ -6417,15 +6420,22 @@
                 }
               };
               const runAtomicCancelQteIfOpen = function* () {
+                // FSM v232 (#2827/#2830 E330 P0 #2): NEVER fire `3f` `pos:lockpick_fail_cancel_circle` when `steal_car`
+                // aborted BEFORE pressing △ or opening a lockpick QTE (`triAttempted === false && lockpickAttempted === false`)!
+                if (stealRes && stealRes.triAttempted === false && stealRes.lockpickAttempted === false) {
+                  return;
+                }
                 const qteOpenNow = Number((ctx.obs && ctx.obs.qteCls) || 0);
                 if (ctx.obs && ctx.obs.s1 === "on_foot" && (qteOpenNow === 1 || qteOpenNow === 2) && !globalShadow) {
                   let ccT = 0.0;
                   while (ccT < 0.15 && ctx.obs && ctx.obs.s1 === "on_foot" && !ctx.obs.isWanted && !(Number(ctx.obs.wantedLevel) > 0)) {
                     cycleYielded = true;
-                    yield {
+                    const ccAct = {
                       lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
                       buttons: ["circle"], stage: "dismiss_phone", tag: "pos:lockpick_fail_cancel_circle", bevTarget: null,
                     };
+                    if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(ccAct, "3f");
+                    yield ccAct;
                     const ccdt = stepDt(ctx.obs);
                     ccT += ccdt;
                     onFootNoVehicleSec += ccdt;
@@ -6449,10 +6459,12 @@
                     rRx = Number((0.42 * safeR).toFixed(3));
                   }
                   const obsBeforeRst = ctx.obs;
-                  yield {
+                  const rstAct = {
                     lx: rLx, ly: rLy, rx: rRx, ry: 0, r2: 0, l2: 0,
                     buttons: [], stage: "on_foot", tag: "pos:lockpick_fail_reset_to_search", bevTarget: null,
                   };
+                  if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(rstAct, "3f");
+                  yield rstAct;
                   const rstdt = stepDt(ctx.obs);
                   deadReckonLockSpatial(ctx.obs || obsBeforeRst, rLy, rRx, rstdt, rLx);
                   rstT += rstdt;
@@ -9106,6 +9118,9 @@
           if (summary.sold) {
             causalVehicleLatched = false;
             globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+            globalThis.__FSM_BLACKLISTED_CARS__ = [];
+            globalThis.__FSM_REMEMBERED_CARS__ = [];
+            globalThis.__FSM_BEV_TARGET__ = null;
             summary.payNSprayMarked = false;
             summary.payNSpraySkippedAlreadyActive = false;
             summary.alreadyInVehicle = false;
@@ -9113,6 +9128,7 @@
             clearStolenSedanConfirmation();
             payNSprayBranchIndex = (payNSprayBranchIndex + 1) % 6;
             summary.payNSprayBranchIndex = payNSprayBranchIndex;
+            if (globalThis.__FSM_HFSM__) summary.hfsm = globalThis.__FSM_HFSM__.setState("6c");
           } else if (sellRes && (sellRes.ownCarProtected === true || sellRes.reason === "aborted_own_registered_vehicle_protected")) {
             // v212 Fix 4D (#2039 E270 c05 554s shop-menu infinite loop & K2 freeze cure!):
             // When `sell_car_menu` aborts to protect an own registered vehicle, ensure we hold `circle` (`離開 ◎`)
@@ -9266,7 +9282,8 @@
       }
       const s1 = String((ctx.obs && ctx.obs.s1) || "on_foot");
       const nextStage = (s1 === "in_vehicle" || isFalseMenuLiveDriveMission(ctx.obs)) ? "driving" : (s1 === "menu" ? "sell_car_menu" : "on_foot");
-      yield {
+      const soldThisRound = Boolean(lastResult && lastResult.summary && lastResult.summary.sold);
+      const nextRoundAct = {
         lx: 0,
         ly: 0,
         rx: 0,
@@ -9277,6 +9294,10 @@
         stage: nextStage,
         tag: "main_loop_next_round",
       };
+      if (globalThis.__FSM_HFSM__) {
+        globalThis.__FSM_HFSM__.stamp(nextRoundAct, soldThisRound ? "6c" : (nextStage === "driving" ? "5a" : "1b"));
+      }
+      yield nextRoundAct;
     }
 
     return {

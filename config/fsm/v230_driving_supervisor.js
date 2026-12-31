@@ -2438,6 +2438,7 @@
           act.l2 = 0.50;
           act.buttons = [];
           act.tag = "pos:bold_quay_cliff_rev";
+          if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5c");
           isMpcRevOrPeek = true;
         } else if (boldRevLeftSec > 0) {
           boldRevLeftSec = Math.max(0.0, boldRevLeftSec - dt);
@@ -2446,6 +2447,7 @@
           act.l2 = 0.50;
           act.buttons = [];
           act.tag = "pos:bold_stuck_reverse";
+          if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5c");
           isMpcRevOrPeek = true;
         } else if (boldTurnoutLeftSec > 0) {
           boldTurnoutLeftSec = Math.max(0.0, boldTurnoutLeftSec - dt);
@@ -2457,6 +2459,7 @@
           act.l2 = 0.0;
           act.buttons = [];
           act.tag = "pos:bold_stuck_turnout";
+          if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5c");
         } else if (inFinalBayHomingBold) {
           // Dead-straight Pay 'n' Spray bay roll-in (NEVER freeze at garage doorway lintel/forklift!)
           isActualBayHoming = true;
@@ -2465,6 +2468,7 @@
           act.l2 = 0.0;
           act.buttons = [];
           act.tag = "pos:final_garage_homing";
+          if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "6a");
         } else if (boldExitToRoadSec > 0) {
           // FSM v231c (#2803 — `pos:bold_exit_to_road` "先上馬路"):
           // Temporarily ZERO out through-fence `navSteer` pull (`0.0 * navSteer`) and steer 100% toward the
@@ -2512,6 +2516,7 @@
           act.l2 = 0.0;
           act.buttons = [];
           act.tag = "pos:bold_exit_to_road";
+          if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5b");
           navSteerForBeacon = act.lx;
 
           boldExitToRoadSec = Math.max(0.0, boldExitToRoadSec - dt);
@@ -2536,17 +2541,33 @@
             boldExitToRoadSec = Math.min(3.5, Math.max(0.0, 10.0 - boldExitToRoadTotalSec));
           }
         } else {
-          // Decisive `v209b`-class forward cruise: GPS + GPU `physBestOpenSteer` blend, ZERO standstill freezes!
+          // FSM v232 (#2824 — Stage `5a 馬路巡航（連續控制）`):
+          // Continuous smooth throttle control law across `r2 ∈ [0.34, 0.68]` responding smoothly to
+          // `physBestClearM`, `|lx|`, and close front-vehicle proximity — gently easing throttle while
+          // steering around a close lead car, NEVER hard-switching to `r2 = 0` or timid brakes!
           const sharpGpsTurnBold = Boolean(
             (gpsActiveNow || liveDestInMinimap) &&
             !freewayFastBold &&
             (obs.gpsUturnNeeded === true || Math.abs(navSteerBold) >= 0.55)
           );
+          // Inspect close lead vehicle proximity continuously (meters) via YOLO `traffic.frontNearestDist`
+          // (keeping Tier-2 GPU `physBestClearM` authoritative over raw noisy side-scrape `bev.cmdArcClearM`!)
+          const trBold = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+          let frontCarClearM = 99.0;
+          if (trBold && trBold.frontNearestDist !== undefined && trBold.frontNearestDist !== null && Number.isFinite(Number(trBold.frontNearestDist))) {
+            const rawFd = Number(trBold.frontNearestDist);
+            if (rawFd > 0.001) frontCarClearM = rawFd <= 1.5 ? (rawFd * 24.0) : rawFd;
+          }
+          const effLeadClearM = frontCarClearM;
+          const closingBold = clamp(readFinite(obs.closingRateC, 0.0), 0.0, 1.0);
+          const closeLeadBias = effLeadClearM < 10.0 ? clamp((10.0 - effLeadClearM) / 7.5, 0.0, 1.0) : 0.0;
+
           let targetLxBold;
           if (sharpGpsTurnBold) {
             targetLxBold = clamp(0.75 * navSteerBold + 0.25 * dynTruth.physBestOpenSteer, -1.0, 1.0);
           } else if (gpsActiveNow || liveDestInMinimap) {
-            targetLxBold = clamp(0.60 * navSteerBold + 0.40 * dynTruth.physBestOpenSteer, -1.0, 1.0);
+            const wOpenBold = 0.40 + 0.20 * closeLeadBias;
+            targetLxBold = clamp((1.0 - wOpenBold) * navSteerBold + wOpenBold * dynTruth.physBestOpenSteer, -1.0, 1.0);
           } else {
             targetLxBold = clamp(0.45 * navSteerBold + 0.55 * dynTruth.physBestOpenSteer, -1.0, 1.0);
           }
@@ -2559,19 +2580,25 @@
           );
           const clrBold = dynTruth.physBestClearM;
           const absLxBold = Math.abs(act.lx);
-          if (clrBold >= 6.0 && absLxBold < 0.25 && !offStreetLotBold) {
-            act.r2 = Number(clamp(0.55 + Math.min(0.13, (clrBold - 6.0) * 0.015), 0.55, 0.68).toFixed(4));
-            if (wantedNow || blueFlashLatched || surrenderGunpointNow) {
-              act.r2 = Math.max(act.r2, 0.62);
-            }
-          } else if (clrBold >= 3.5 && absLxBold < 0.45 && !offStreetLotBold) {
-            act.r2 = Number(clamp(0.38 + (clrBold - 3.5) * 0.055, 0.36, 0.52).toFixed(4));
-          } else {
-            act.r2 = Number(clamp(0.32 + Math.min(0.06, clrBold * 0.012), 0.32, 0.38).toFixed(4));
+          const clearNorm = clamp((clrBold - 2.0) / 10.0, 0.0, 1.0);
+          const turnFactor = clamp(1.0 - Math.pow(absLxBold / 0.85, 1.35) * 0.72, 0.22, 1.0);
+          let leadFactor = 1.0;
+          if (effLeadClearM < 10.0) {
+            leadFactor = clamp((effLeadClearM - 2.5) / 7.5, 0.25, 1.0);
           }
+          if (closingBold > 0.06) {
+            leadFactor = Math.min(leadFactor, clamp(1.0 - (closingBold - 0.06) * 2.0, 0.25, 1.0));
+          }
+          const lotFactor = offStreetLotBold ? 0.25 : 1.0;
+          let r2Continuous = 0.34 + 0.34 * (clearNorm * turnFactor * leadFactor * lotFactor);
+          if ((wantedNow || blueFlashLatched || surrenderGunpointNow) && clrBold >= 6.0 && absLxBold < 0.25 && !offStreetLotBold && leadFactor >= 0.80) {
+            r2Continuous = Math.max(r2Continuous, 0.62);
+          }
+          act.r2 = Number(clamp(r2Continuous, 0.34, 0.68).toFixed(4));
           act.l2 = 0.0;
           act.buttons = [];
           act.tag = absLxBold >= 0.35 ? "pos:bold_drive_turn" : "pos:bold_drive_cruise";
+          if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5a");
         }
         prevRevActive = isMpcRevOrPeek;
         prevWasRevTick = isMpcRevOrPeek;
