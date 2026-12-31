@@ -345,6 +345,13 @@ public final class NativePS5StudioModel: ObservableObject {
                 fsmActive: cur.fsmActive,
                 fsmDryRun: cur.fsmDryRun,
                 fsmTag: cur.fsmTag,
+                hfsmPhase: out.hfsmPhase ?? cur.hfsmPhase,
+                hfsmCode: out.hfsmCode ?? cur.hfsmCode,
+                hfsmLabel: out.hfsmLabel ?? cur.hfsmLabel,
+                hfsmRetreatTo: out.hfsmRetreatTo ?? cur.hfsmRetreatTo,
+                hfsmAdvanceTo: out.hfsmAdvanceTo ?? cur.hfsmAdvanceTo,
+                hfsmTransition: out.hfsmTransition ?? cur.hfsmTransition,
+                hfsmReason: out.hfsmReason ?? cur.hfsmReason,
                 fsmAction: cur.fsmAction,
                 mlAct: mlAct,
                 appliedAction: cur.appliedAction,
@@ -2619,6 +2626,9 @@ public final class NativePS5StudioModel: ObservableObject {
 
             if let out = latestV3Out, out.valid {
                 if shouldSyncNativeWindow {
+                    let fsmHFSMNow: V3HFSMState? = (isAIRunning && (fsmActiveThisTick || minimalFSM.isActive))
+                        ? (fsmStepResultThisTick?.action.hfsm ?? minimalFSM.latestHFSM)
+                        : nil
                     if !isHumanTakingOver && !hasManualRemoteInputNow && isAIRunning && fsmActiveThisTick && !fsmDryRunThisTick {
                         let activeTag = fsmStopNow
                             ? "GF_STOP:\(fsmStopReasonNow.isEmpty ? "guard" : fsmStopReasonNow)"
@@ -2626,9 +2636,10 @@ public final class NativePS5StudioModel: ObservableObject {
                         let stackLabel = fsmStackNow.isEmpty ? minimalFSM.currentEntrySkill : fsmStackNow.joined(separator: " ➔ ")
                         let guardBadge = Self.formatMinimalFSMGuardBadge(fsmFlagsNow)
                         let isFullSFUI = minimalFSM.isFullSFTakeoverConfigured
+                        let hfsmSuffix = fsmHFSMNow.map { " [\($0.displayBadgeText)]" } ?? ""
                         let syncedExplain = isFullSFUI
-                            ? "🤖 100% SF 接管 (V3.3 僅感知) | SF[\(stackLabel)] \(activeTag)\(guardBadge) | Shadow \(out.explanationZh)"
-                            : "SF[\(stackLabel)] \(activeTag)\(guardBadge) | \(out.explanationZh)"
+                            ? "🤖 100% SF 接管 (V3.3 僅感知) | SF[\(stackLabel)]\(hfsmSuffix) \(activeTag)\(guardBadge) | Shadow \(out.explanationZh)"
+                            : "SF[\(stackLabel)]\(hfsmSuffix) \(activeTag)\(guardBadge) | \(out.explanationZh)"
                         v3Output = V3PipelineOutput(
                             valid: out.valid,
                             lx: lx, ly: ly, rx: rx, ry: ry,
@@ -2656,7 +2667,47 @@ public final class NativePS5StudioModel: ObservableObject {
                             ),
                             modelVersion: out.modelVersion,
                             bev25cm: out.bev25cm,
-                            dynamicTruth: out.dynamicTruth
+                            dynamicTruth: out.dynamicTruth,
+                            hfsmPhase: fsmHFSMNow?.phase,
+                            hfsmCode: fsmHFSMNow?.code,
+                            hfsmLabel: fsmHFSMNow?.label,
+                            hfsmRetreatTo: fsmHFSMNow?.retreatTo,
+                            hfsmAdvanceTo: fsmHFSMNow?.advanceTo,
+                            hfsmTransition: fsmHFSMNow?.transition,
+                            hfsmReason: fsmHFSMNow?.reason
+                        )
+                    } else if let fsmHFSMNow {
+                        v3Output = V3PipelineOutput(
+                            valid: out.valid,
+                            lx: out.lx, ly: out.ly, rx: out.rx, ry: out.ry,
+                            r2: out.r2, l2: out.l2,
+                            buttons: out.buttons,
+                            activeKeys: out.activeKeys,
+                            s2: out.s2,
+                            s1: out.s1,
+                            s0: out.s0,
+                            fsmOverride: out.fsmOverride,
+                            safetyBrakeActive: out.safetyBrakeActive,
+                            lowConfCaution: out.lowConfCaution,
+                            fullSFTakeoverActive: out.fullSFTakeoverActive,
+                            needsVLMMenuAssist: out.needsVLMMenuAssist,
+                            humanTakeover: out.humanTakeover,
+                            totalAneMs: out.totalAneMs,
+                            rewardProxy: out.rewardProxy,
+                            explanationZh: out.explanationZh,
+                            timestampSec: out.timestampSec,
+                            v3: out.v3,
+                            ruleAudit: out.ruleAudit,
+                            modelVersion: out.modelVersion,
+                            bev25cm: out.bev25cm,
+                            dynamicTruth: out.dynamicTruth,
+                            hfsmPhase: fsmHFSMNow.phase,
+                            hfsmCode: fsmHFSMNow.code,
+                            hfsmLabel: fsmHFSMNow.label,
+                            hfsmRetreatTo: fsmHFSMNow.retreatTo,
+                            hfsmAdvanceTo: fsmHFSMNow.advanceTo,
+                            hfsmTransition: fsmHFSMNow.transition,
+                            hfsmReason: fsmHFSMNow.reason
                         )
                     } else {
                         v3Output = out
@@ -2733,7 +2784,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 let fsmLastTag: String = fsmStepResultThisTick?.action.tag ?? (fsmStatus["lastTag"] as? String ?? "")
                 let fsmCallStack: [String] = fsmStepResultThisTick?.callStack ?? minimalFSM.activeCallStack
                 let guardFlags: [String: Any] = fsmStepResultThisTick?.guardFlags ?? (fsmStatus["guardFlags"] as? [String: Any] ?? [:])
-                let telemetrySample: [String: Any] = [
+                let hfsmWindowNow: V3HFSMState? = fsmStepResultThisTick?.action.hfsm ?? (fsmActiveThisTick ? minimalFSM.latestHFSM : nil)
+                var telemetrySample: [String: Any] = [
                     "ts": wallTs,
                     "s1State": windowOut.valid ? windowOut.s1.state.rawValue : "unknown",
                     "activeIntentNode": windowOut.s2.activeNode.id,
@@ -2764,6 +2816,12 @@ public final class NativePS5StudioModel: ObservableObject {
                     ],
                     "fsmOverride": windowOut.fsmOverride
                 ]
+                if let hfsmWindowNow {
+                    telemetrySample["hfsm"] = hfsmWindowNow.toDictionary()
+                    telemetrySample["hfsmPhase"] = hfsmWindowNow.phase
+                    telemetrySample["hfsmCode"] = hfsmWindowNow.code
+                    telemetrySample["hfsmLabel"] = hfsmWindowNow.label
+                }
                 slidingWindowBuffer.recordTelemetry(telemetrySample, timestamp: wallTs)
             }
 
@@ -2841,6 +2899,7 @@ public final class NativePS5StudioModel: ObservableObject {
             )
         }
         let fsmTag: String = fsmStepResult?.action.tag ?? (fsmActive ? minimalFSM.currentEntrySkill : "")
+        let hfsmNow: V3HFSMState? = fsmStepResult?.action.hfsm ?? (fsmActive ? minimalFSM.latestHFSM : nil)
         let appliedAct = V3ClipActionSnapshot(
             lx: Double(lx) / 32767.0,
             ly: Double(ly) / 32767.0,
@@ -2886,6 +2945,13 @@ public final class NativePS5StudioModel: ObservableObject {
             fsmActive: fsmActive,
             fsmDryRun: fsmDryRun,
             fsmTag: fsmTag,
+            hfsmPhase: hfsmNow?.phase,
+            hfsmCode: hfsmNow?.code,
+            hfsmLabel: hfsmNow?.label,
+            hfsmRetreatTo: hfsmNow?.retreatTo,
+            hfsmAdvanceTo: hfsmNow?.advanceTo,
+            hfsmTransition: hfsmNow?.transition,
+            hfsmReason: hfsmNow?.reason,
             fsmAction: fsmAct,
             mlAct: mlAct,
             appliedAction: appliedAct,

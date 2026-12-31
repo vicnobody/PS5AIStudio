@@ -648,6 +648,10 @@ struct V3AICausalDecisionBanner: View {
             activeKeys: mergedKeys
         )
 
+        let liveHFSM: V3HFSMState? = (model.isAIRunning || (fsm["active"] as? Bool) == true)
+            ? (out.hfsm ?? model.minimalFSM.latestHFSM ?? V3HFSMState.parse(from: fsm["hfsm"]))
+            : nil
+
         V3SyncedCard(accent: meaning.accentColor) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
@@ -656,6 +660,17 @@ struct V3AICausalDecisionBanner: View {
                         .foregroundColor(meaning.accentColor)
                         .lineLimit(1)
                     Spacer(minLength: 4)
+                    if let liveHFSM {
+                        let hCol: Color = liveHFSM.isInterrupt ? .red : .cyan
+                        Text(liveHFSM.isInterrupt ? "⚡ \(liveHFSM.displayBadgeText)" : liveHFSM.displayBadgeText)
+                            .font(.system(size: 8.6, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(hCol.opacity(liveHFSM.isInterrupt ? 0.34 : 0.22))
+                            .foregroundColor(.white)
+                            .clipShape(Capsule())
+                            .lineLimit(1)
+                    }
                     Text(meaning.categoryBadgeZh)
                         .font(.system(size: 8.8, weight: .bold))
                         .padding(.horizontal, 6)
@@ -2555,7 +2570,16 @@ struct V3UnifiedRoadmapAndPerceptionCard: View {
 
     var body: some View {
         let total = max(1, plan.chain.count)
-        let activeIdx = max(0, min(total - 1, plan.activeIndex))
+        let fsmActiveNow = (minimalFSMStatus["active"] as? Bool) == true
+        let liveHFSM: V3HFSMState? = fsmActiveNow
+            ? (out.hfsm ?? V3HFSMState.parse(from: minimalFSMStatus["hfsm"]))
+            : nil
+        let activeIdx: Int = {
+            if let phase = liveHFSM?.phase, phase >= 1, phase <= total {
+                return phase - 1
+            }
+            return max(0, min(total - 1, plan.activeIndex))
+        }()
         let pct = Int(((Double(activeIdx + 1) / Double(total)) * 100.0).rounded())
         let owner = controlOwnerText
         let s1 = out.s1
@@ -2577,6 +2601,17 @@ struct V3UnifiedRoadmapAndPerceptionCard: View {
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.cyan)
                         .lineLimit(1)
+                    if let liveHFSM {
+                        let hCol: Color = liveHFSM.isInterrupt ? .red : .mint
+                        Text(liveHFSM.isInterrupt ? "⚡ \(liveHFSM.displayBadgeText)" : liveHFSM.displayBadgeText)
+                            .font(.system(size: 8.6, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(hCol.opacity(liveHFSM.isInterrupt ? 0.34 : 0.22))
+                            .foregroundColor(liveHFSM.isInterrupt ? .white : hCol)
+                            .cornerRadius(4)
+                            .lineLimit(1)
+                    }
                     Spacer(minLength: 4)
                     Text("階段 \(activeIdx + 1)/\(total) · \(pct)% · 倒退 \(stageRegressionCount)")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -2662,9 +2697,9 @@ struct V3UnifiedRoadmapAndPerceptionCard: View {
                                 .font(.system(size: 10, weight: isCur ? .bold : .medium))
                                 .foregroundColor(isCur ? .white : .white.opacity(0.75))
                                 .lineLimit(1)
-                            Text(node.intentBankKey)
-                                .font(.system(size: 8, design: .monospaced))
-                                .foregroundColor(.secondary)
+                            Text((isCur && liveHFSM != nil && !(liveHFSM!.isInterrupt)) ? liveHFSM!.displayBadgeText : node.intentBankKey)
+                                .font(.system(size: 8, weight: (isCur && liveHFSM != nil) ? .bold : .regular, design: .monospaced))
+                                .foregroundColor((isCur && liveHFSM != nil && !(liveHFSM!.isInterrupt)) ? .mint : .secondary)
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, 7)

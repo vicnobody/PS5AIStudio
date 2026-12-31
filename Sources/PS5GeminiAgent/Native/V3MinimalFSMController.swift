@@ -24,6 +24,7 @@ public final class V3MinimalFSMController {
     private var _loadedBundleFiles: [String] = []
     private var _stepCount: Int = 0
     private var _lastResult: MinimalStepResult? = nil
+    private var _latestHFSM: V3HFSMState? = nil
     private var _lastError: String? = nil
     private var _lastLoadedAt: Double = 0
     private var _lastStepMs: Double = 0
@@ -404,6 +405,30 @@ public final class V3MinimalFSMController {
         return h?.recentTransitions ?? []
     }
 
+    public var latestHFSM: V3HFSMState? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _latestHFSM
+    }
+
+    public var hfsmPhase: Int? { latestHFSM?.phase }
+    public var hfsmCode: String? { latestHFSM?.code }
+    public var hfsmLabel: String? { latestHFSM?.label }
+
+    public var hfsmHistory: [V3HFSMTransitionEntry] {
+        lock.lock()
+        let h = host
+        lock.unlock()
+        return h?.hfsmHistory ?? []
+    }
+
+    public var hfsmCompletedCodes: [String] {
+        lock.lock()
+        let h = host
+        lock.unlock()
+        return h?.hfsmCompletedCodes ?? []
+    }
+
     /// Loads and activates the dependency-ordered JS Skill FSM bundle from `<projectDir>/config/fsm/`,
     /// reading `fsm_bundle_manifest.json` dynamically (falling back to `Self.defaultBundleFiles` if missing/invalid).
     /// Missing optional files are skipped gracefully; fails only if `entrySkill` is not registered or JS evaluation fails.
@@ -509,6 +534,7 @@ public final class V3MinimalFSMController {
             _isDryRun = nextDryRun
             _stepCount = 0
             _lastResult = nil
+            _latestHFSM = nil
             _lastError = nil
             _lastLoadedAt = Date().timeIntervalSince1970
             return (true, nil)
@@ -558,6 +584,7 @@ public final class V3MinimalFSMController {
             _isDryRun = dryRun
             _stepCount = 0
             _lastResult = nil
+            _latestHFSM = nil
             _lastError = nil
             _lastLoadedAt = Date().timeIntervalSince1970
         case .failure(let err):
@@ -593,6 +620,7 @@ public final class V3MinimalFSMController {
             _isActive = activate
             _stepCount = 0
             _lastResult = nil
+            _latestHFSM = nil
             _lastError = nil
             _lastLoadedAt = Date().timeIntervalSince1970
         case .failure(let err):
@@ -606,6 +634,7 @@ public final class V3MinimalFSMController {
         let h = host
         _isActive = false
         _isDryRun = false
+        _latestHFSM = nil
         lock.unlock()
         h?.stop()
     }
@@ -625,6 +654,7 @@ public final class V3MinimalFSMController {
         lock.lock()
         _stepCount += 1
         _lastResult = res
+        _latestHFSM = res.action.hfsm
         _lastStepMs = stepMs
         _lastStepAt = Date().timeIntervalSince1970
         if res.emergencyStop || res.taskDone {
@@ -678,7 +708,7 @@ public final class V3MinimalFSMController {
             dict["stopReason"] = res.stopReason ?? ""
             dict["taskDone"] = res.taskDone
             dict["guardFlags"] = res.guardFlags
-            dict["lastAction"] = [
+            var lastActDict: [String: Any] = [
                 "lx": (res.action.lx * 1000).rounded() / 1000,
                 "ly": (res.action.ly * 1000).rounded() / 1000,
                 "rx": (res.action.rx * 1000).rounded() / 1000,
@@ -688,6 +718,10 @@ public final class V3MinimalFSMController {
                 "buttons": res.action.buttons,
                 "tag": res.action.tag
             ]
+            if let actHfsm = res.action.hfsm {
+                lastActDict["hfsm"] = actHfsm.toDictionary()
+            }
+            dict["lastAction"] = lastActDict
         } else {
             dict["lastTag"] = ""
             dict["emergencyStop"] = false
@@ -695,12 +729,34 @@ public final class V3MinimalFSMController {
             dict["taskDone"] = false
             dict["guardFlags"] = [:]
         }
+        let hfsmSnapshot = _latestHFSM
         lock.unlock()
 
         dict["registeredSkills"] = h?.registeredSkills ?? []
         dict["activeCallStack"] = activeSnapshot ? (h?.activeCallStack ?? []) : []
         dict["callCounts"] = h?.callCounts ?? [:]
         dict["recentTransitions"] = h?.recentTransitions ?? []
+        let hfsmHist = h?.hfsmHistory ?? []
+        let hfsmComp = h?.hfsmCompletedCodes ?? []
+        if let hfsm = hfsmSnapshot {
+            var hDict = hfsm.toDictionary()
+            hDict["completedCodes"] = hfsmComp
+            hDict["history"] = hfsmHist.map { $0.toDictionary() }
+            dict["hfsm"] = hDict
+            dict["hfsmPhase"] = hfsm.phase
+            dict["hfsmCode"] = hfsm.code
+            dict["hfsmLabel"] = hfsm.label
+            if let r = hfsm.retreatTo { dict["hfsmRetreatTo"] = r }
+            if let a = hfsm.advanceTo { dict["hfsmAdvanceTo"] = a }
+            if let t = hfsm.transition { dict["hfsmTransition"] = t }
+            if let rs = hfsm.reason { dict["hfsmReason"] = rs }
+        }
+        if !hfsmComp.isEmpty {
+            dict["hfsmCompletedCodes"] = hfsmComp
+        }
+        if !hfsmHist.isEmpty {
+            dict["hfsmHistory"] = hfsmHist.map { $0.toDictionary() }
+        }
         if let sm = h?.spatialMemoryStats, !sm.isEmpty {
             dict["spatialMemory"] = sm
         }

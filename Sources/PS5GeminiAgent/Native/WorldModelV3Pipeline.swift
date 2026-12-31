@@ -2561,6 +2561,40 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public let bev25cm: V3BEV25cmSnapshot
     /// BEV V3.8k (`GPU > ML`): Canonical Tier-2 GPU Dynamic Physical Truth overriding raw ML hallucinations.
     public let dynamicTruth: V3DynamicTruth
+    /// BEV V3.8m (#2825/#2826/#2828): Optional live 23-sub-state HFSM telemetry (`phase`: 0..6, `code`, `label`, plus optional `retreatTo`/`advanceTo`/`transition`/`reason`).
+    public let hfsmPhase: Int?
+    public let hfsmCode: String?
+    public let hfsmLabel: String?
+    public let hfsmRetreatTo: String?
+    public let hfsmAdvanceTo: String?
+    public let hfsmTransition: String?
+    public let hfsmReason: String?
+
+    public var hfsm: V3HFSMState? {
+        if let code = hfsmCode, !code.isEmpty {
+            return V3HFSMState(
+                phase: hfsmPhase ?? 0,
+                code: code,
+                label: hfsmLabel ?? "",
+                retreatTo: hfsmRetreatTo,
+                advanceTo: hfsmAdvanceTo,
+                transition: hfsmTransition,
+                reason: hfsmReason
+            )
+        }
+        if let label = hfsmLabel, !label.isEmpty, let phase = hfsmPhase {
+            return V3HFSMState(
+                phase: phase,
+                code: "",
+                label: label,
+                retreatTo: hfsmRetreatTo,
+                advanceTo: hfsmAdvanceTo,
+                transition: hfsmTransition,
+                reason: hfsmReason
+            )
+        }
+        return nil
+    }
 
     /// Convenience forwarding accessors for V3.3/V4.0 exogenous physics & action-chunking telemetry (`s0`).
     public var egoSpeed: Double { s0.egoSpeed }
@@ -2603,7 +2637,14 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         ruleAudit: V3RuleAuditSnapshot = .mlOnly,
         modelVersion: String = "",
         bev25cm: V3BEV25cmSnapshot = .empty,
-        dynamicTruth: V3DynamicTruth = .empty
+        dynamicTruth: V3DynamicTruth = .empty,
+        hfsmPhase: Int? = nil,
+        hfsmCode: String? = nil,
+        hfsmLabel: String? = nil,
+        hfsmRetreatTo: String? = nil,
+        hfsmAdvanceTo: String? = nil,
+        hfsmTransition: String? = nil,
+        hfsmReason: String? = nil
     ) {
         self.valid = valid
         self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
@@ -2626,6 +2667,13 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         self.modelVersion = modelVersion
         self.bev25cm = bev25cm
         self.dynamicTruth = dynamicTruth
+        self.hfsmPhase = hfsmPhase
+        self.hfsmCode = hfsmCode
+        self.hfsmLabel = hfsmLabel
+        self.hfsmRetreatTo = hfsmRetreatTo
+        self.hfsmAdvanceTo = hfsmAdvanceTo
+        self.hfsmTransition = hfsmTransition
+        self.hfsmReason = hfsmReason
     }
 
     public static let empty = V3PipelineOutput(
@@ -5556,6 +5604,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         if let err = loadError {
             dict["error"] = err
         }
+        if let hfsm = out.hfsm {
+            dict["hfsm"] = hfsm.toDictionary()
+            dict["hfsmPhase"] = hfsm.phase
+            dict["hfsmCode"] = hfsm.code
+            dict["hfsmLabel"] = hfsm.label
+        }
         if let last = lastRolloutSummary {
             dict["lastRunPath"] = last.folderPath
             dict["lastVideoPath"] = last.videoPath
@@ -6929,8 +6983,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let dryLandNotWaterNow = !ruleHints.isWaterSwimPrompt
             && (semStats.waterFrac < 0.03)
             && (mgWaterMaxForS1 <= 0.01)
-            && (mgRoadAheadForS1 >= 0.50)
-            && (mgLandConfForS1 >= 0.70)
+            && ((mgRoadAheadForS1 >= 0.15) || (mgLandConfForS1 >= 0.40))
         let activeStates: [String] = V3DynamicTruth.sanitizeActiveStates(
             emaProbs: emaProbs,
             judgedState: judgedState,
@@ -7408,8 +7461,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let dryLandNotWater = !ruleHints.isWaterSwimPrompt
             && (waterF < 0.03)
             && (mgWatMax <= 0.01)
-            && (mgRdAhead >= 0.50)
-            && (mgLConf >= 0.70)
+            && ((mgRdAhead >= 0.15) || (mgLConf >= 0.40))
         if !skyZenithNotWater
             && !dryLandNotWater
             && probs[5] >= 0.72

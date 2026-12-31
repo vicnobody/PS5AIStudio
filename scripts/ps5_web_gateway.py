@@ -1826,6 +1826,12 @@ def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> 
             "emergencyStop": emerg_stop,
             "stopReason": stop_reason,
             "staticGuardsLoadedFromDisk": static_loaded,
+            "hfsm": min_fsm.get("hfsm") if isinstance(min_fsm.get("hfsm"), dict) else None,
+            "hfsmPhase": min_fsm.get("hfsmPhase"),
+            "hfsmCode": min_fsm.get("hfsmCode"),
+            "hfsmLabel": min_fsm.get("hfsmLabel"),
+            "hfsmCompletedCodes": min_fsm.get("hfsmCompletedCodes") if isinstance(min_fsm.get("hfsmCompletedCodes"), list) else [],
+            "hfsmHistory": min_fsm.get("hfsmHistory") if isinstance(min_fsm.get("hfsmHistory"), list) else [],
         },
         "meaning": _build_v3_meaning_summary(v3, raw_status),
         "lease": _read_ps5_lease_payload(raw_status, v3),
@@ -3519,6 +3525,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <span class="pill mono" id="pAppBuild" style="background:#082f49;border:1px solid #0284c7;color:#7dd3fc;font-weight:800;font-size:10.5px;" title="目前執行中的 PS5 AI Studio Release 版本與編譯時間">v4.0-gpu</span>
     <span class="pill mono desk-only" id="pFps">0 FPS</span>
     <span class="pill desk-only" id="pBranch">待命</span>
+    <a href="/hfsm" class="pill mono" id="pHfsm" style="display:none;text-decoration:none;background:#052e2b;border:1px solid #14b8a6;color:#5eead4;font-weight:800;font-size:11px;cursor:pointer;" title="即時 23 子狀態 HFSM（點此開啟互動狀態流程圖）">🧭 HFSM</a>
     <span class="pill mono desk-only" id="pHud">HP - • ★0</span>
     <div class="spacer desk-only"></div>
     <button class="desk-only" id="bFsd" onclick="toggleFsdHud()">👁️ 模型預覽</button>
@@ -3529,6 +3536,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <button id="bConn" class="ok" onclick="act(lite.connected?'disconnect':'connect')">⚡ 連線</button>
     <button id="bAi" onclick="act(lite.aiRunning?'stop_ai':'start_ai')">▶ 開始 AI</button>
     <a href="/bev3d" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#164e63);border:1px solid #22d3ee;color:#cffafe;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🧊 BEV 3D ↗</a>
+    <a href="/hfsm" style="text-decoration:none;background:linear-gradient(135deg,#064e3b,#0e7490);border:1px solid #2dd4bf;color:#ccfbf1;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🧭 狀態機流程圖 ↗</a>
     <a href="/sharp3d" style="text-decoration:none;background:linear-gradient(135deg,#064e3b,#0f172a);border:1px solid #34d399;color:#d1fae5;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">✨ SHARP 3D ↗</a>
     <a href="/scoreboard" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#1e1b4b);border:1px solid #38bdf8;color:#e0f2fe;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🏆 30分計分板 ↗</a>
   </div>
@@ -8254,6 +8262,22 @@ async function applyWebTakeoverPreset(mode) {
 function renderTab1SfCockpit(d) {
   if (!d) return;
   const mf = d.minimalFSM || {};
+  const pHfsm = document.getElementById('pHfsm');
+  if (pHfsm) {
+    const h = mf.hfsm;
+    if (mf.active && h && h.code) {
+      const isInt = (Number(h.phase) === 0) || String(h.code).toUpperCase().startsWith('INT-');
+      const tr = String(h.transition || '');
+      const arrow = isInt ? '⚡ ' : (tr === 'retreat' ? '↩ ' : (tr === 'advance' ? '↗ ' : '● '));
+      pHfsm.textContent = `${arrow}${h.code} ${h.label || ''}`.trim();
+      pHfsm.style.display = 'inline-flex';
+      pHfsm.style.borderColor = isInt ? '#f87171' : (tr === 'retreat' ? '#fb923c' : '#2dd4bf');
+      pHfsm.style.background = isInt ? '#450a0a' : (tr === 'retreat' ? '#431407' : '#052e2b');
+      pHfsm.style.color = isInt ? '#fecaca' : (tr === 'retreat' ? '#fed7aa' : '#5eead4');
+    } else {
+      pHfsm.style.display = 'none';
+    }
+  }
   const gf = mf.guardFlags || {};
   const counts = (mf.callCounts && typeof mf.callCounts === 'object') ? mf.callCounts : {};
   const transitions = Array.isArray(mf.recentTransitions) ? mf.recentTransitions : [];
@@ -9930,6 +9954,7 @@ a.chart-link:hover{text-decoration:underline;}
   <div class="topbar">
     <a class="back-btn" href="/">← 主控制台</a>
     <a class="back-btn" href="/bev3d" style="background:linear-gradient(135deg,#0c4a6e,#164e63);border-color:#22d3ee;color:#cffafe;">🧊 BEV 3D ↗</a>
+    <a class="back-btn" href="/hfsm" style="background:linear-gradient(135deg,#064e3b,#0e7490);border-color:#2dd4bf;color:#ccfbf1;">🧭 狀態機流程圖 ↗</a>
     <a class="back-btn" href="/sharp3d" style="background:linear-gradient(135deg,#064e3b,#0f172a);border-color:#34d399;color:#d1fae5;">✨ SHARP 3D ↗</a>
     <span class="title">🏆 PS5 AI Studio · 30-Minute Epoch Live Scoreboard</span>
     <span class="pill mono" id="pUpstream">⚪ 連線讀取中...</span>
@@ -13202,6 +13227,824 @@ body.compact .lg-en{display:none;}
 </script>
 </body>
 </html>"""
+
+
+HFSM_FLOW_HTML = r"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>偷車賣車即時狀態機流程圖（23 子狀態 · 4 步契約）</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --card: #0e1726;
+      --card-hi: #132036;
+      --border: #1e293b;
+      --card-border: #1e3a5f;
+      --fg: #e2e8f0;
+      --muted: #94a3b8;
+      --primary: #22d3ee;
+      --primary-fg: #031522;
+      --success: #22c55e;
+      --error: #f87171;
+      --warning: #fbbf24;
+      --chart2: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px 18px 24px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Noto Sans TC", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border);
+    }
+    .title-block h1 { margin: 0; font-size: 17px; font-weight: 800; letter-spacing: -0.01em; }
+    .title-block p { margin: 3px 0 0; font-size: 12px; color: var(--muted); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+    .btn {
+      cursor: pointer; border-radius: 7px; padding: 5px 10px; font-size: 12px; font-weight: 700;
+      border: 1px solid var(--border); background: var(--card); color: var(--fg);
+      text-decoration: none; display: inline-flex; align-items: center; gap: 5px;
+      transition: filter 0.14s ease, border-color 0.14s ease;
+    }
+    .btn:hover { filter: brightness(1.12); }
+    .btn.primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .btn.live-on { background: #064e3b; color: #a7f3d0; border-color: #10b981; }
+    .btn.warn { border-color: var(--warning); color: var(--warning); }
+    .btn.err { border-color: var(--error); color: var(--error); }
+    .btn.nav { background: #0c2238; border-color: #0284c7; color: #bae6fd; }
+    .live-strip {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 12px; border-radius: 9px; background: var(--card); border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .live-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 3px 9px; border-radius: 999px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 800; font-size: 11.5px; border: 1px solid var(--border); background: #0a1220;
+    }
+    .live-pill.ok { border-color: #10b981; color: #6ee7b7; background: #052e22; }
+    .live-pill.idle { border-color: #475569; color: #cbd5e1; }
+    .live-pill.int { border-color: #ef4444; color: #fecaca; background: #450a0a; }
+    .stepper { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; font-size: 12px; }
+    .step-cell {
+      padding: 6px 8px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--card); color: var(--muted); text-align: center;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 700;
+    }
+    .step-cell.cur { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 900; }
+    .step-cell.done { color: var(--success); border-color: var(--success); background: #072215; }
+    .int-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      padding: 6px 10px; border-radius: 8px; background: #101522; border: 1px solid var(--border); font-size: 11.5px;
+    }
+    .int-chip {
+      cursor: pointer; padding: 3px 8px; border-radius: 6px; border: 1px solid #334155;
+      background: #0b1120; color: #cbd5e1; font-weight: 700; font-size: 11px;
+    }
+    .int-chip.active { background: #7f1d1d; border-color: #ef4444; color: #fff; box-shadow: 0 0 10px rgba(239,68,68,0.5); }
+    .int-chip.sel { border-color: var(--warning); color: var(--warning); }
+    .graph-card {
+      border-radius: 10px; background: var(--card); border: 1px solid var(--border);
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .legend { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 11.5px; }
+    .legend-items { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; color: var(--muted); }
+    .lg-item { display: inline-flex; align-items: center; gap: 5px; }
+    .svg-wrap { width: 100%; overflow-x: auto; }
+    svg#flow-svg { width: 100%; min-width: 860px; height: auto; display: block; user-select: none; }
+    .node-g { cursor: pointer; transition: opacity 0.14s ease; }
+    .node-g:hover rect.box { filter: brightness(1.14); }
+    .edge-path { transition: opacity 0.18s ease, stroke-width 0.18s ease; }
+    @keyframes pulseRing {
+      0%, 100% { stroke-opacity: 1; }
+      50% { stroke-opacity: 0.35; }
+    }
+    .active-pulse { animation: pulseRing 1.3s ease-in-out infinite; }
+    .bottom-grid { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
+    @media (max-width: 960px) { .bottom-grid { grid-template-columns: 1fr; } .stepper { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    .inspector {
+      border-radius: 10px; background: var(--card); border: 1px solid rgba(34,211,238,0.5);
+      padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .ins-head {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--card-border);
+    }
+    .code-badge {
+      padding: 2px 8px; border-radius: 5px; background: var(--primary); color: var(--primary-fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 900; font-size: 12px;
+    }
+    .steps-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px; }
+    @media (max-width: 680px) { .steps-grid { grid-template-columns: 1fr; } }
+    .step-box {
+      padding: 9px 10px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border);
+      line-height: 1.5;
+    }
+    .step-box .st-title { font-weight: 800; margin-bottom: 4px; font-size: 11.5px; }
+    .trace-card {
+      border-radius: 10px; background: var(--card); border: 1px solid var(--border);
+      padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .trace-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding-bottom: 7px; border-bottom: 1px solid var(--card-border); font-size: 12px; font-weight: 800;
+    }
+    .trace-list { display: flex; flex-direction: column; gap: 6px; max-height: 235px; overflow-y: auto; padding-right: 4px; }
+    .trace-item {
+      padding: 7px 9px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border);
+      font-size: 11.5px; line-height: 1.35;
+    }
+    .trace-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 2px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .tr-tag { padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 800; border: 1px solid; }
+    .walk-btn {
+      cursor: pointer; padding: 3px 8px; border-radius: 5px; font-size: 11px; font-weight: 700; border: 1px solid;
+      background: transparent;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="title-block">
+        <h1>🧭 偷車賣車即時狀態機流程圖（23 子狀態 · 4 步契約）</h1>
+        <p>固定 4 步：<strong>① 偵測現況（ML→GPU）→ ② 異常退路（Retreat）→ ③ 輸出動作（CPU）→ ④ 前進檢測（Advance）</strong>。對著 PS5 螢幕即時看狀態亮燈切換，點任一節點展開詳細契約。</p>
+      </div>
+      <div class="controls">
+        <button id="btn-live-toggle" class="btn live-on" onclick="toggleLiveMode()">📡 即時 PS5：ON (250ms)</button>
+        <button class="btn" id="btn-follow-live" onclick="resumeFollowLive()" style="display:none;border-color:#22d3ee;color:#67e8f9;">🎯 切回跟隨即時狀態</button>
+        <button class="btn" onclick="startScenario('happy')">▶ 演示：完整賣車</button>
+        <button class="btn err" onclick="startScenario('lockfail')">▶ 演示：勾鎖失敗回1</button>
+        <button class="btn warn" onclick="startScenario('fence')">▶ 演示：先上馬路</button>
+        <a class="btn nav" href="/">🎮 返回主控台</a>
+        <a class="btn nav" href="/bev3d">🧊 BEV 3D</a>
+        <a class="btn nav" href="/scoreboard">🏆 計分板</a>
+      </div>
+    </div>
+
+    <div class="live-strip">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+        <span id="live-conn-pill" class="live-pill idle">⚪ 連線 /api/v3/fsm/status 中...</span>
+        <span id="live-hfsm-pill" class="live-pill idle">尚無即時 HFSM 狀態</span>
+        <span id="live-reason-text" style="color:#94a3b8;font-size:11.5px;"></span>
+      </div>
+      <div class="mono" style="font-size:11px;color:#94a3b8;">
+        <span id="live-stack-text">SF: -</span> · <span id="live-tag-text">tag: -</span>
+      </div>
+    </div>
+
+    <div class="stepper" id="stage-stepper"></div>
+
+    <div class="int-bar">
+      <span style="color:var(--warning);font-weight:800;">⚡ 全域中斷 (phase 0):</span>
+      <div id="int-chips" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+      <span style="margin-left:auto;color:var(--muted);font-size:11px;">權限：<b class="mono" style="color:var(--fg);">CPU 決定 &gt; GPU 修飾 &gt; ML 提供狀態</b></span>
+    </div>
+
+    <div class="graph-card">
+      <div class="legend">
+        <div class="legend-items">
+          <span class="lg-item"><span style="width:16px;height:2px;background:var(--success);display:inline-block;"></span>前進（Advance）</span>
+          <span class="lg-item"><span style="width:16px;height:0;border-top:2px dashed var(--error);display:inline-block;"></span>退回（Retreat）</span>
+          <span class="lg-item"><span style="width:12px;height:12px;border-radius:3px;border:2px solid var(--primary);display:inline-block;"></span>目前執行中 ●</span>
+          <span class="lg-item"><span style="width:12px;height:12px;border-radius:3px;background:rgba(34,197,94,0.28);border:1.5px solid var(--success);display:inline-block;"></span>本輪已完成 ✓</span>
+        </div>
+        <div id="mode-hint" style="font-size:11.5px;color:var(--primary);font-weight:700;">📡 LIVE 250ms 自動輪詢 PS5 即時狀態</div>
+      </div>
+      <div class="svg-wrap">
+        <svg id="flow-svg" viewBox="0 0 1120 434"></svg>
+      </div>
+    </div>
+
+    <div class="bottom-grid">
+      <div class="inspector">
+        <div class="ins-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="ins-code" class="code-badge">1b</span>
+            <strong id="ins-name" style="font-size:14px;"></strong>
+            <span id="ins-stage" style="font-size:12px;color:var(--muted);"></span>
+          </div>
+          <div id="ins-walk-btns" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+        </div>
+        <div class="steps-grid">
+          <div class="step-box" style="border-color:rgba(56,189,248,0.45);">
+            <div class="st-title" style="color:var(--chart2);">① 偵測現在的狀態（ML → GPU 修飾）</div>
+            <div id="s-detect"></div>
+          </div>
+          <div class="step-box" style="border-color:rgba(248,113,113,0.45);">
+            <div class="st-title" style="color:var(--error);">② 有問題往哪退回（Retreat）</div>
+            <div id="s-retreat"></div>
+          </div>
+          <div class="step-box" style="border-color:rgba(34,211,238,0.45);">
+            <div class="st-title" style="color:var(--primary);">③ 動作輸出（CPU 決定）</div>
+            <div id="s-emit"></div>
+          </div>
+          <div class="step-box" style="border-color:rgba(34,197,94,0.45);">
+            <div class="st-title" style="color:var(--success);">④ 偵測前進 → 往下走（Advance）</div>
+            <div id="s-advance"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="trace-card">
+        <div class="trace-head">
+          <span>📜 逐步切換紀錄（誰走到誰）</span>
+          <span id="trace-count" class="mono" style="color:var(--muted);font-weight:700;">0 步</span>
+        </div>
+        <div id="trace-list" class="trace-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STAGE_META = [
+      { p: 1, title: "1. 找車", col: 0, x: 18 },
+      { p: 2, title: "2. 貼近車門", col: 1, x: 202 },
+      { p: 3, title: "3. 搶車/勾鎖 🔒", col: 2, x: 386 },
+      { p: 4, title: "4. 開圖設點", col: 3, x: 570 },
+      { p: 5, title: "5. 敢開赴店", col: 4, x: 754 },
+      { p: 6, title: "6. 噴漆賣車", col: 5, x: 938 }
+    ];
+
+    const INT_NODES = {
+      "INT-1": { p: 0, name: "落水逃生", short: "swim_to_shore / 棄淹車",
+        detect: "GPU physInWater=true（經 dryLandNotWater OR 嚴格防誤判，僅真海洋/水域觸發）。",
+        retreat: "車已淹毀 → 立即按 △ 棄車浮出水面。",
+        emit: "朝向小地圖陸地最高信心方向游回岸邊並登岸。",
+        advance: "上岸後 physInWater=false → 回到 1b 重新找車。",
+        adv: [{ to: "1b", why: "登岸重找車" }], ret: [] },
+      "INT-2": { p: 0, name: "警追/投降即逃", short: "evade_police_sf",
+        detect: "OCR 偵測通緝/投降/拘捕警告或警笛音訊事件。",
+        retreat: "若在地面被逼近 → 急跑遠離警員回到 1b。",
+        emit: "車內全油門沿開闊幹道拉開甩警，不原地停車投降。",
+        advance: "脫離警追安全 → 依所在位置恢復 5a 赴店或 1b 找車。",
+        adv: [{ to: "5a", why: "車內續赴店" }, { to: "1b", why: "步行重找" }], ret: [] },
+      "INT-3": { p: 0, name: "扭打 □ 掙脫", short: "qte_mash_square",
+        detect: "in_combat 或 OCR 出現「連按 □ 掙脫」/ NPC 拖人。",
+        retreat: "落回地面且敵人在旁 → 跑離退回 1b 找別台車。",
+        emit: "8.7 Hz 穩定連按 □ 掙脫（含 K5 冷卻保護）。",
+        advance: "掙脫並坐穩車內 → 立即切入 4a 開離原車主。",
+        adv: [{ to: "4a", why: "坐穩衝離" }, { to: "1b", why: "脫離重找" }], ret: [] },
+      "INT-4": { p: 0, name: "系統/選單保護", short: "脫離誤開頁面",
+        detect: "偵測誤開手機/儲存遊戲/載入畫面（鐵律 #3 嚴守禁存）。",
+        retreat: "無（立即退出異常畫面）。",
+        emit: "按 ○ 退出非目標系統頁，絕不觸碰任何存檔列。",
+        advance: "回到實機畫面 → 依入座狀態切回 5a 或 1b。",
+        adv: [{ to: "5a", why: "車內續開" }, { to: "1b", why: "步行續找" }], ret: [] }
+    };
+
+    const NODES = {
+      "1a": { p: 1, row: 0, name: "喚回記憶車", short: "查 5 格路過記憶",
+        detect: "GPU 確認 physSeatedInCar=false；檢查 60s 內路過的可賣車記憶（航位推算相對位置）。",
+        retreat: "記憶為空、超距或視野內車已消失 → 退至 1b 環視掃描。",
+        emit: "若背後有記憶車，原地轉身 180° 對準該車方向。",
+        advance: "視野重新抓到該記憶車且可達 → 前進 2a 視角對準。",
+        adv: [{ to: "2a", why: "找到記憶車" }], ret: [{ to: "1b", why: "無記憶車" }] },
+      "1b": { p: 1, row: 1, name: "環視掃描", short: "水平轉 R 找車",
+        detect: "ML 車輛框＋GPU 水平修正（不仰天、不看地）；過濾紅 SUV、聯結車與 30s 黑名單。",
+        retreat: "轉滿一圈仍無可賣車 → 轉 1d 沿路換區探索。",
+        emit: "平穩水平轉動 R 搖桿掃描周圍車流與停車格（禁亂跳 □）。",
+        advance: "視野出現 ≥1 台候選車 → 前進 1c 確認可賣與擇優。",
+        adv: [{ to: "1c", why: "掃到候選車" }], ret: [{ to: "1d", why: "周圍無車" }] },
+      "1c": { p: 1, row: 2, name: "候選確認擇優", short: "驗車型·挑最優",
+        detect: "比對候選車型（排除貨車/摩托/自有紅SUV）、距離與 BEV 通道是否被圍牆隔死。",
+        retreat: "候選車全不可達或已被黑名單 → 退至 1d 換區探索。",
+        emit: "鎖定最近且通道暢通的目標車 3D 世界座標。",
+        advance: "目標鎖定完成 → 前進 2a 視角對準目標車。",
+        adv: [{ to: "2a", why: "鎖定最佳車" }], ret: [{ to: "1d", why: "皆不可達" }] },
+      "1d": { p: 1, row: 3, name: "沿路換區探索", short: "跑往開闊路口",
+        detect: "GPU physMoving 驗證有前進；監控是否被柱子卡住 0.7s；第 1 幀看到真轎車立刻打斷！",
+        retreat: "跑到定點仍沒車 → 退回 1b 再次環視掃描。",
+        emit: "鎖定前方開闊馬路定點跑步前進；遇柱 0.7s 橫移繞過。",
+        advance: "第 1 幀看到可賣車立刻打斷探索 → 前進 1c 確認擇優。",
+        adv: [{ to: "1c", why: "發現真車打斷" }], ret: [{ to: "1b", why: "到點再環視" }] },
+
+      "2a": { p: 2, row: 0, name: "視角對準車", short: "調鏡頭看目標",
+        detect: "目標車 2D 中心 cx 是否偏離中央（|cx-0.5|>0.22）；BEV 鎖定相對座標防樹枝遮擋。",
+        retreat: "目標車開走或完全丟失 → 退回 1b 重新環視找車。",
+        emit: "調整 R 搖桿把目標車拉回畫面中央，並開始朝車邁步。",
+        advance: "目標穩定落在中央視野 → 前進 2b 邊走邊測距逼近。",
+        adv: [{ to: "2b", why: "鏡頭對準" }], ret: [{ to: "1b", why: "目標消失" }] },
+      "2b": { p: 2, row: 1, name: "測距逼近不遠離", short: "3訊號閉環逼近",
+        detect: "每 0.5s 檢查 3 訊號：BEV 距離縮小 / 車框放大 / 深度變近；監控小地圖真實位移。",
+        retreat: "3s 沒靠近切繞路；5.5s 仍無法靠近或判定紅 SUV → 黑名單 15s 退回 1b。",
+        emit: "直奔目標車（不遠離），卡柱 0.7s 自動橫移繞過。",
+        advance: "距離 ≤2.2m 或畫面亮起門鎖提示 → 前進 2c 貼門轉身。",
+        adv: [{ to: "2c", why: "≤2.2m 到位" }], ret: [{ to: "1b", why: "5.5s走不到" }] },
+      "2c": { p: 2, row: 2, name: "轉身貼門到位", short: "面向門準備按△",
+        detect: "確認距離 ≤2.2m 或 qteCls=1（門鎖提示）且非巨型聯結車／自有紅 SUV。",
+        retreat: "車開走或接近後發現為拒收車型 → 黑名單退回 1b。",
+        emit: "面向車門站定並保證移交 3a 至少送出 1 次真 △（不因 0.2s 閃爍跳過）。",
+        advance: "貼門條件滿足 → 前進 3a 按 △ 觸發上車。",
+        adv: [{ to: "3a", why: "貼門就緒" }], ret: [{ to: "1b", why: "目標失效" }] },
+
+      "3a": { p: 3, row: 0, name: "按 △ 觸發上車", short: "分流：搶車/勾鎖",
+        detect: "按 △ 後偵測實機回饋：直接開門 / 亮 (R) 鎖環 (qteCls=1,2) / 遭車主拉人扭打 (□)。",
+        retreat: "完全無互動反應或異常卡住 → 退入 3f 強制清理回 1b。",
+        emit: "送出 △ 上車鍵，並依遊戲回饋鎖進唯一對應分支。",
+        advance: "沒鎖/拉駕駛 → 3b；上鎖出環 → 3c；遭反抗扭打 → 3e。",
+        adv: [{ to: "3b", why: "開門/搶車" }, { to: "3c", why: "上鎖出(R)環" }, { to: "3e", why: "車主反抗□" }],
+        ret: [{ to: "3f", why: "按△無反應" }] },
+      "3b": { p: 3, row: 1, name: "搶車／進艙入座", short: "確認 GPU 入座",
+        detect: "GPU physSeatedInCar（含 egoCarCoverage≥0.50 與防閃爍遲滯）與 physEngineActive。",
+        retreat: "遭車主拉出扭打 → 轉 3e □ QTE；始終未入座 → 3f 清理回 1b。",
+        emit: "等待坐穩駕駛座（不盲目亂轉 R 鏡頭）。",
+        advance: "已入座且引擎著 → 前進 4a 開離現場；入座但死引擎 → 轉 3d 點火。",
+        adv: [{ to: "4a", why: "入座可開" }, { to: "3d", why: "死引擎補點火" }],
+        ret: [{ to: "3e", why: "被拉出扭打" }, { to: "3f", why: "未入座失敗" }] },
+      "3c": { p: 3, row: 2, name: "硬鎖勾車鎖 🔒", short: "v231b 跑滿(R)環",
+        detect: "qteCls=1/2 或 (R) 環亮起即硬鎖；GPU 監控鏡頭防狂轉（≥0.65s 才中止）。",
+        retreat: "完整週期逾時／失敗或真鏡頭狂轉 → 唯一退路 3f（強制回 1b，禁回 2）。",
+        emit: "等環 ≥2.6s，以小步幅（120°/s 粗掃 → 32°/s 精調）鎖住峰值填滿圓環。",
+        advance: "圓環填滿開鎖進車 → 前進 3b 確認入座。",
+        adv: [{ to: "3b", why: "解鎖開門" }], ret: [{ to: "3f", why: "勾鎖失敗" }] },
+      "3d": { p: 3, row: 3, name: "艙內 (R) 點火", short: "破窗後掃點火環",
+        detect: "GPU physSeatedInCar=true 且 physEngineActive=false；豁免 -39° 俯視點火鏡頭誤判。",
+        retreat: "點火逾時 2 次仍無反應 → 3f / △ 棄車回 1b。",
+        emit: "執行 (R) 點火環掃描與鎖定峰值發動引擎。",
+        advance: "點火環完成／引擎著 → 前進 4a 開離現場。",
+        adv: [{ to: "4a", why: "引擎發動" }], ret: [{ to: "3f", why: "點火失敗" }] },
+      "3e": { p: 3, row: 4, name: "搶車 □ QTE 掙脫", short: "8.7Hz 連按 □",
+        detect: "偵測 in_combat 或 OCR「連按 □ 掙脫」；GPU 判斷人在車內或車外。",
+        retreat: "掙脫後已落回地面且敵人在旁 → 逃離拉開退回 1b 找別台車。",
+        emit: "以 8.7 Hz 節奏連按 □ 掙脫（含 K5 冷卻保護），不戀戰。",
+        advance: "掙脫成功且已入座 → 立刻前進 4a 踩油門衝離原車主。",
+        adv: [{ to: "4a", why: "掙脫並坐穩" }], ret: [{ to: "1b", why: "下車逃離重找" }] },
+      "3f": { p: 3, row: 5, name: "失敗清理 → 回 1", short: "○取消+黑名單30s",
+        detect: "檢查 qteCls=1/2 是否仍卡在鎖具畫面；記錄失敗車座標。",
+        retreat: "無（本節點即為 Stage 3 唯一強制退回通道）。",
+        emit: "按 ○ 取消鎖具（僅開鎖後）→ 黑名單 30s → 拉開走遠 1.2s。",
+        advance: "清理完畢 → 強制回到 1b 環視找新車（絕不停留在 2 貼門）。",
+        adv: [{ to: "1b", why: "強制回找新車" }], ret: [] },
+
+      "4a": { p: 4, row: 0, name: "開離原車主", short: "r2=0.42~0.65衝離",
+        detect: "GPU physSeatedInCar=true、physMoving、physBestOpenSteer。",
+        retreat: "死引擎原地不動 → 退 3d 點火；遭拉下車 → 退 1b。",
+        emit: "pos:bold_steal_getaway 果斷踩油門拉開現場 1–2 秒。",
+        advance: "已拉開安全車距 → 前進 4b 開暫停選單。",
+        adv: [{ to: "4b", why: "脫離原車主" }], ret: [{ to: "3d", why: "死引擎" }, { to: "1b", why: "被拖下車" }] },
+      "4b": { p: 4, row: 1, name: "開暫停選單→地圖", short: "OPTIONS→第0列✕",
+        detect: "s1=menu、OCR 確認頂列「地圖」；硬守鐵律 #3 禁入「儲存遊戲/載入遊戲」。",
+        retreat: "誤入儲存/載入頁或開到手機 → 按 ○ 退出退回 4a/4b 重試。",
+        emit: "等 0.36s 確認選中「地圖」後按 ✕ 進地圖頁。",
+        advance: "畫面切為地圖（s1=map）→ 前進 4c 讀車卡驗可賣。",
+        adv: [{ to: "4c", why: "進入地圖頁" }], ret: [{ to: "4a", why: "誤選單退出" }] },
+      "4c": { p: 4, row: 2, name: "讀車卡驗可賣", short: "鐵律 #1 確認售價",
+        detect: "讀取地圖右上角車輛資訊卡 OCR（出售價值 $X / 有興趣 vs 沒有興趣）。",
+        retreat: "OCR 顯示「沒有興趣」或不可賣警車/商業車 → 關圖 △ 棄車退回 1b。",
+        emit: "標記 liveConfirmedSellableCar = true，防重複開圖。",
+        advance: "確認為可賣車 → 前進 4d 移動游標鎖噴漆店。",
+        adv: [{ to: "4d", why: "確認可賣" }], ret: [{ to: "1b", why: "拒收棄車" }] },
+      "4d": { p: 4, row: 3, name: "游標鎖噴漆店設點", short: "找最近噴漆店按✕",
+        detect: "展開左側清單比對高亮列 OCR「給點顏色噴漆店」與目的地設點狀態。",
+        retreat: "清單錯位或誤退回暫停選單 → 退回 4b 重新進地圖。",
+        emit: "移動游標至最近噴漆店並按 ✕ 設下藍線 GPS 導航。",
+        advance: "偵測到「移除目的地 ✕」或距離顯示 → 前進 4e 關閉地圖。",
+        adv: [{ to: "4e", why: "GPS 設點完成" }], ret: [{ to: "4b", why: "選單錯位" }] },
+      "4e": { p: 4, row: 4, name: "關圖回到駕駛", short: "收地圖驗證藍線",
+        detect: "s1 回歸 in_vehicle、GPU 過場 0.45s 保護。",
+        retreat: "退回後發現人已在車外 → 退回 1b 找車。",
+        emit: "按 OPTIONS/○ 乾淨關閉地圖回到實機畫面。",
+        advance: "GPU physSeatedInCar=true → 正式前進 5a 馬路巡航。",
+        adv: [{ to: "5a", why: "上路跟導航" }], ret: [{ to: "1b", why: "已不在車內" }] },
+
+      "5a": { p: 5, row: 0, name: "馬路巡航（連續控制）", short: "0.34~0.68 敢開繞車",
+        detect: "GPU physMoving / physSpeedMps / physBestOpenSteer / physBestClearM；連續控制不硬切煞停。",
+        retreat: "GPU physStuckPushing 1.1s → 退 5c 脫困；未移動 4.5s → 退 5d 死引擎點火。",
+        emit: "方向=0.60導航+0.40開闊；油門隨淨空與前車連續滑動 0.34↔0.68（遇車微收油繞過）。",
+        advance: "進入噴漆店 ≤20m（destInMinimap）→ 前進 6a 對準店門進庫。",
+        adv: [{ to: "6a", why: "距噴漆店 ≤20m" }], ret: [{ to: "5c", why: "物理卡住1.1s" }, { to: "5d", why: "死引擎4.5s" }] },
+      "5b": { p: 5, row: 1, name: "先上馬路", short: "v231c 無視穿牆GPS",
+        detect: "停車場連撞欄杆 ≥2 次觸發；監控 roadFrac≥0.38、physBestClearM≥6m、速度≥4m/s。",
+        retreat: "開出過程中再度物理卡住 1.1s → 退 5c 升級單向倒車。",
+        emit: "暫將穿欄杆 navSteer 歸零，100% 沿開闊語意道路出口開出大馬路。",
+        advance: "GPU 確認已上開闊馬路穩定行駛 1.5s → 回到 5a 接回藍線導航。",
+        adv: [{ to: "5a", why: "已上大馬路" }], ret: [{ to: "5c", why: "出口受阻" }] },
+      "5c": { p: 5, row: 2, name: "物理卡住脫困", short: "單向升級倒車+轉出",
+        detect: "GPU physStuckPushing=true（踩油門卻位移≈0 達 1.1s）＋ physBestRevDir。",
+        retreat: "引擎其實未發動 → 退 5d 點火。",
+        emit: "鎖定單一方向升級倒車 1.35→2.1→2.6s（l2=0.50, r2=0）→ 前打 1.5s 轉出。",
+        advance: "首次脫困 → 回 5a 巡航；連卡 ≥2 次 → 進 5b 先上馬路。",
+        adv: [{ to: "5a", why: "單次脫困" }, { to: "5b", why: "連卡2次先上馬路" }], ret: [{ to: "5d", why: "死引擎" }] },
+      "5d": { p: 5, row: 3, name: "死引擎點火/棄車", short: "4.5s→(R)·2次棄車",
+        detect: "GPU physEngineActive=false 且 physDeadEngineSec≥4.5s。",
+        retreat: "連續 2 次點火失敗或車已淹毀 → △ 棄車退回 1b 找新車。",
+        emit: "呼叫 3d 艙內 (R) 點火並給 2.5s 踩油門起步緩衝。",
+        advance: "引擎發動開始移動 → 回到 5a 赴店巡航。",
+        adv: [{ to: "5a", why: "點火起步成功" }], ret: [{ to: "1b", why: "2次失敗棄車" }] },
+
+      "6a": { p: 6, row: 0, name: "對準店門連滾進庫", short: "停R3·r2=0.36直進",
+        detect: "destInMinimap 且距紅燈車庫門 ≤20m；正面中心深度暢通。",
+        retreat: "車頭卡死門柱 1.1s → 退 5c 短倒重新對正。",
+        emit: "停用 R3 回頭看與 5b 改道，穩踩 r2=0.34~0.38 直衝進門。",
+        advance: "畫面跳出噴漆店選單 → 前進 6b 操作賣車選單。",
+        adv: [{ to: "6b", why: "進店觸發選單" }], ret: [{ to: "5c", why: "門柱卡住重對" }] },
+      "6b": { p: 6, row: 1, name: "噴漆店選單出售", short: "下按3格→✕出售",
+        detect: "讀取店內選單 OCR（修理 / 重新噴漆 / 登記 / 出售 / 確定）。",
+        retreat: "選單意外關閉仍在車內 → 退回 6a 再進門。",
+        emit: "固定按「下鍵 3 格（選到出售）→ ✕ 出售 → ✕ 確認」。",
+        advance: "偵測到現金入帳 OCR「已轉交您 $X」→ 前進 6c 結算。",
+        adv: [{ to: "6c", why: "現金入帳成交" }], ret: [{ to: "6a", why: "選單關閉重進" }] },
+      "6c": { p: 6, row: 2, name: "成交結算 → 衝雙賣", short: "清記憶回 1 找下車",
+        detect: "人已回到店外步行畫面（physSeatedInCar=false），賣車紀錄入帳。",
+        retreat: "無（本輪已完美成交）。",
+        emit: "清空黑名單、車輛記憶與引擎計時器，立刻啟動下一輪。",
+        advance: "直接前進回到 1b 環視找第二台車（衝雙賣）。",
+        adv: [{ to: "1b", why: "開始下一台車" }], ret: [] }
+    };
+
+    const SCENARIOS = {
+      happy: [
+        { to: "1b", tr: "start", why: "開局步行，開始環視找車" },
+        { to: "1c", tr: "advance", why: "掃到路邊轎車，驗證可賣且無阻隔" },
+        { to: "2a", tr: "advance", why: "鎖定目標 3D 座標，調整 R 視角對準" },
+        { to: "2b", tr: "advance", why: "目標在中央，3 訊號閉環測距逼近" },
+        { to: "2c", tr: "advance", why: "走到 ≤2.2m，轉身面向駕駛座車門" },
+        { to: "3a", tr: "advance", why: "貼門到位，按 △ 觸發上車" },
+        { to: "3c", tr: "advance", why: "車門上鎖出現 (R) 環 → 硬鎖跑完勾鎖" },
+        { to: "3b", tr: "advance", why: "圓環填滿解鎖開門，進艙確認入座" },
+        { to: "4a", tr: "advance", why: "GPU 確認入座且引擎著 → 先開離現場" },
+        { to: "4b", tr: "advance", why: "拉開距離 → OPTIONS 開暫停選單進地圖" },
+        { to: "4c", tr: "advance", why: "進地圖頁 → 讀右上車卡確認售價可賣" },
+        { to: "4d", tr: "advance", why: "確認可賣 → 游標鎖定最近噴漆店設點" },
+        { to: "4e", tr: "advance", why: "藍線 GPS 設妥 → 關圖回駕駛" },
+        { to: "5a", tr: "advance", why: "馬路巡航（連續油門 0.34~0.68 敢開繞車）" },
+        { to: "6a", tr: "advance", why: "進入噴漆店 ≤20m → 對準店門連滾進庫" },
+        { to: "6b", tr: "advance", why: "觸發店內選單 → 下按 3 格→✕出售" },
+        { to: "6c", tr: "advance", why: "現金入帳成交！清空記憶準備下一台" },
+        { to: "1b", tr: "advance", why: "回到 1b 找第二台車衝雙賣" }
+      ],
+      lockfail: [
+        { to: "1b", tr: "start", why: "步行環視找車" },
+        { to: "1c", tr: "advance", why: "鎖定候選車 A" },
+        { to: "2a", tr: "advance", why: "視角對準車 A" },
+        { to: "2b", tr: "advance", why: "逼近車 A 車門" },
+        { to: "2c", tr: "advance", why: "≤2.2m 貼門到位" },
+        { to: "3a", tr: "advance", why: "按 △ 觸發上車" },
+        { to: "3c", tr: "advance", why: "進入硬鎖勾車鎖（跑滿完整週期）" },
+        { to: "3f", tr: "retreat", why: "異常：勾鎖逾時失敗 → 走唯一退路 3f（禁回 2！）" },
+        { to: "1b", tr: "advance", why: "○ 取消鎖具 + 黑名單車 A 30s + 拉開 1.2s → 硬回 1b 找新車 B" },
+        { to: "1c", tr: "advance", why: "自動跳過黑名單車 A，鎖定新車 B" },
+        { to: "2a", tr: "advance", why: "轉向新車 B 順利推進" }
+      ],
+      fence: [
+        { to: "4e", tr: "start", why: "停車場內設好 GPS 回到駕駛" },
+        { to: "5a", tr: "advance", why: "開始依藍線 GPS 赴店（藍線直穿欄杆）" },
+        { to: "5c", tr: "retreat", why: "第 1 次頂到欄杆 1.1s → GPU physStuckPushing 觸發單向倒車" },
+        { to: "5a", tr: "advance", why: "倒車轉出回到 5a，但藍線又把車拉回欄杆" },
+        { to: "5c", tr: "retreat", why: "第 2 次頂到欄杆 → 升級單向長倒車（2.1s, lx=±0.85）" },
+        { to: "5b", tr: "advance", why: "連卡 2 次 → 切入「先上馬路」，暫時把穿欄杆 GPS 歸零！" },
+        { to: "5a", tr: "advance", why: "沿開闊出口開上大馬路穩定 1.5s → 接回藍線 GPS 全速赴店" },
+        { to: "6a", tr: "advance", why: "抵達噴漆店 ≤20m → 直衝進庫" }
+      ]
+    };
+
+    const BOX_W = 156, BOX_H = 44, ROW_H = 56, TOP_Y = 44;
+    let liveMode = true;
+    let followLive = true;
+    let activeCode = "";
+    let inspectedCode = "1b";
+    let completedSet = new Set();
+    let traceLog = [];
+    let liveReason = "";
+    let playTimer = null;
+    let pollInFlight = false;
+
+    function getNode(code) { return NODES[code] || INT_NODES[code] || NODES["1b"]; }
+
+    function nodePos(code) {
+      const n = NODES[code];
+      const st = STAGE_META[n.p - 1];
+      return { x: st.x, y: TOP_Y + n.row * ROW_H, cx: st.x + BOX_W / 2, cy: TOP_Y + n.row * ROW_H + BOX_H / 2 };
+    }
+
+    const ALL_EDGES = (() => {
+      const edges = [];
+      Object.entries(NODES).forEach(([from, n]) => {
+        n.adv.forEach(a => edges.push({ from, to: a.to, kind: "adv", why: a.why }));
+        n.ret.forEach(r => edges.push({ from, to: r.to, kind: "ret", why: r.why }));
+      });
+      return edges;
+    })();
+
+    function edgePathD(from, to, kind) {
+      const a = nodePos(from), b = nodePos(to);
+      const na = NODES[from], nb = NODES[to];
+      if (from === "6c" && to === "1b") {
+        return `M ${a.x + BOX_W} ${a.cy} C ${a.x + BOX_W + 24} ${a.cy}, 1112 14, 560 14 C 240 14, 8 24, ${b.x} ${b.cy}`;
+      }
+      if ((from === "3f" || from === "4c" || from === "5d") && to === "1b") {
+        const busY = from === "3f" ? 404 : (from === "4c" ? 414 : 422);
+        return `M ${a.cx} ${a.y + BOX_H} L ${a.cx} ${busY} L ${b.x - 10} ${busY} L ${b.x - 10} ${b.cy} L ${b.x} ${b.cy}`;
+      }
+      if (na.p === nb.p) {
+        if (nb.row === na.row + 1) return `M ${a.cx} ${a.y + BOX_H} L ${b.cx} ${b.y}`;
+        const sideX = kind === "adv" ? a.x + BOX_W + 10 : a.x - 10;
+        const sx = kind === "adv" ? a.x + BOX_W : a.x;
+        const ex = kind === "adv" ? b.x + BOX_W : b.x;
+        return `M ${sx} ${a.cy} C ${sideX} ${a.cy}, ${sideX} ${b.cy}, ${ex} ${b.cy}`;
+      }
+      if (nb.p > na.p) {
+        const midX = (a.x + BOX_W + b.x) / 2;
+        return `M ${a.x + BOX_W} ${a.cy} C ${midX} ${a.cy}, ${midX} ${b.cy}, ${b.x} ${b.cy}`;
+      }
+      const midX = (a.x + b.x + BOX_W) / 2;
+      const liftY = Math.min(a.cy, b.cy) - 18;
+      return `M ${a.x} ${a.cy} Q ${midX} ${liftY}, ${b.x + BOX_W} ${b.cy}`;
+    }
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+    }
+
+    function renderAll() {
+      const focusCode = (activeCode && NODES[activeCode]) ? activeCode : (NODES[inspectedCode] ? inspectedCode : "1b");
+      const curPhase = (activeCode && NODES[activeCode]) ? NODES[activeCode].p : ((activeCode && INT_NODES[activeCode]) ? 0 : getNode(inspectedCode).p);
+      const completedPhases = new Set([...completedSet].filter(c => NODES[c]).map(c => NODES[c].p));
+
+      // 1. Stage Stepper
+      document.getElementById("stage-stepper").innerHTML = STAGE_META.map(s => {
+        const isCur = s.p === curPhase && !!activeCode;
+        const isDone = !isCur && completedPhases.has(s.p);
+        const cls = isCur ? "cur" : (isDone ? "done" : "");
+        const icon = isCur ? "●" : (isDone ? "✓" : "○");
+        return `<div class="step-cell ${cls}">${icon} ${s.title}</div>`;
+      }).join("");
+
+      // 2. Global Interrupt Chips
+      document.getElementById("int-chips").innerHTML = Object.entries(INT_NODES).map(([code, n]) => {
+        const cls = (activeCode === code) ? "active" : (inspectedCode === code ? "sel" : "");
+        return `<button class="int-chip ${cls}" onclick="inspectNode('${code}')">${activeCode === code ? "⚡ " : ""}${code} ${n.name}</button>`;
+      }).join("");
+
+      // 3. SVG Graph
+      const svg = document.getElementById("flow-svg");
+      const lastEdge = traceLog.length > 0 ? traceLog[traceLog.length - 1] : null;
+      const highlightCode = activeCode && NODES[activeCode] ? activeCode : (NODES[inspectedCode] ? inspectedCode : "1b");
+
+      let out = `<defs>
+        <marker id="m-adv" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--success)" />
+        </marker>
+        <marker id="m-ret" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--error)" />
+        </marker>
+        <marker id="m-cur" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)" />
+        </marker>
+      </defs>`;
+
+      STAGE_META.forEach(s => {
+        const isCurCol = s.p === curPhase && !!activeCode;
+        out += `<rect x="${s.x - 5}" y="22" width="${BOX_W + 10}" height="368" rx="8" fill="#09101d" opacity="0.88" stroke="${isCurCol ? 'var(--primary)' : 'var(--border)'}" stroke-width="${isCurCol ? 1.8 : 1}" />`;
+        out += `<text x="${s.x + BOX_W / 2}" y="37" text-anchor="middle" font-size="12" font-weight="800" fill="${isCurCol ? 'var(--primary)' : 'var(--muted)'}">${s.title}</text>`;
+      });
+
+      ALL_EDGES.forEach(e => {
+        const isFromHi = e.from === highlightCode;
+        const isToHi = e.to === highlightCode;
+        const isJustWalked = lastEdge && lastEdge.from === e.from && lastEdge.to === e.to;
+        const hi = isFromHi || isToHi || isJustWalked;
+        const stroke = isJustWalked ? "var(--primary)" : (e.kind === "adv" ? "var(--success)" : "var(--error)");
+        const marker = isJustWalked ? "url(#m-cur)" : (e.kind === "adv" ? "url(#m-adv)" : "url(#m-ret)");
+        const dash = e.kind === "ret" ? 'stroke-dasharray="5 3"' : "";
+        const op = hi ? 0.95 : 0.14;
+        const sw = isJustWalked ? 3.2 : (isFromHi ? 2.2 : (isToHi ? 1.6 : 1.1));
+        out += `<path class="edge-path" d="${edgePathD(e.from, e.to, e.kind)}" fill="none" stroke="${stroke}" stroke-width="${sw}" ${dash} opacity="${op}" marker-end="${marker}" />`;
+      });
+
+      const hiNode = NODES[highlightCode] || NODES["1b"];
+      Object.entries(NODES).forEach(([code, n]) => {
+        const pos = nodePos(code);
+        const isCur = (code === activeCode);
+        const isInsp = (code === inspectedCode && !isCur);
+        const isDone = !isCur && completedSet.has(code);
+        const isNextAdv = hiNode.adv.some(a => a.to === code);
+        const isNextRet = hiNode.ret.some(r => r.to === code);
+
+        let stroke = "var(--border)", sw = 1.2, fill = "var(--card-hi)", badgeBg = "#0a1220", badgeFg = "var(--fg)";
+        if (isCur) { stroke = "var(--primary)"; sw = 2.8; fill = "#0c2538"; badgeBg = "var(--primary)"; badgeFg = "var(--primary-fg)"; }
+        else if (isDone) { stroke = "var(--success)"; sw = 1.9; fill = "#092116"; badgeBg = "var(--success)"; badgeFg = "#04210f"; }
+        else if (isInsp) { stroke = "var(--warning)"; sw = 2.0; }
+        else if (isNextAdv) { stroke = "var(--success)"; sw = 1.6; }
+        else if (isNextRet) { stroke = "var(--error)"; sw = 1.6; }
+
+        const mark = isCur ? "●" : (isDone ? "✓" : "");
+        out += `<g class="node-g" onclick="inspectNode('${code}')">
+          <rect class="box ${isCur ? 'active-pulse' : ''}" x="${pos.x}" y="${pos.y}" width="${BOX_W}" height="${BOX_H}" rx="7" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />
+          <rect x="${pos.x + 6}" y="${pos.y + 6}" width="26" height="17" rx="4" fill="${badgeBg}" />
+          <text x="${pos.x + 19}" y="${pos.y + 18}" text-anchor="middle" font-size="11.5" font-family="monospace" font-weight="800" fill="${badgeFg}">${code}</text>
+          <text x="${pos.x + 37}" y="${pos.y + 19}" font-size="11.5" font-weight="700" fill="var(--fg)">${n.name}</text>
+          <text x="${pos.x + 8}" y="${pos.y + 37}" font-size="10.8" fill="var(--muted)">${n.short}</text>
+          ${mark ? `<text x="${pos.x + BOX_W - 9}" y="${pos.y + 19}" text-anchor="end" font-size="12" font-weight="900" fill="${isCur ? 'var(--primary)' : 'var(--success)'}">${mark}</text>` : ""}
+        </g>`;
+      });
+
+      svg.innerHTML = out;
+
+      // 4. Selected State 4-Step Inspector
+      const cur = getNode(inspectedCode);
+      document.getElementById("ins-code").textContent = inspectedCode;
+      document.getElementById("ins-name").textContent = cur.name;
+      document.getElementById("ins-stage").textContent = cur.p > 0 ? STAGE_META[cur.p - 1].title : "⚡ 全域中斷";
+      document.getElementById("s-detect").textContent = cur.detect;
+      document.getElementById("s-retreat").textContent = cur.retreat;
+      document.getElementById("s-emit").textContent = cur.emit;
+      document.getElementById("s-advance").textContent = cur.advance;
+
+      const btns = [];
+      (cur.adv || []).forEach(a => {
+        const fn = liveMode ? `inspectNode('${a.to}')` : `walkDemo('${a.to}','advance','${esc(a.why)}')`;
+        btns.push(`<button onclick="${fn}" class="walk-btn" style="border-color:var(--success);color:var(--success);">前進 → ${a.to} (${esc(a.why)})</button>`);
+      });
+      (cur.ret || []).forEach(r => {
+        const fn = liveMode ? `inspectNode('${r.to}')` : `walkDemo('${r.to}','retreat','${esc(r.why)}')`;
+        btns.push(`<button onclick="${fn}" class="walk-btn" style="border-color:var(--error);color:var(--error);">退回 ↩ ${r.to} (${esc(r.why)})</button>`);
+      });
+      document.getElementById("ins-walk-btns").innerHTML = btns.join("");
+
+      // 5. Trace Log
+      document.getElementById("trace-count").textContent = `${traceLog.length} 步 · ✓${completedSet.size}`;
+      const list = document.getElementById("trace-list");
+      if (!traceLog.length) {
+        list.innerHTML = `<div style="color:var(--muted);font-size:11.5px;padding:8px 2px;">尚無切換紀錄。啟動 AI 後，PS5 實機每次子狀態推進 / 退回 / 中斷會即時顯示於此。</div>`;
+      } else {
+        list.innerHTML = traceLog.slice().reverse().map((item, idx) => {
+          const stepNo = traceLog.length - idx;
+          const tr = String(item.transition || item.tr || "advance").toLowerCase();
+          const isRet = tr === "retreat";
+          const isInt = tr === "interrupt";
+          const col = isInt ? "var(--warning)" : (isRet ? "var(--error)" : (tr === "advance" ? "var(--success)" : "var(--primary)"));
+          const lbl = isInt ? "中斷" : (isRet ? "退回" : (tr === "advance" ? "前進" : "起點"));
+          const arrow = item.from ? `${esc(item.from)} ${isRet ? "↩" : (isInt ? "⚡" : "→")} ${esc(item.to)}` : `起點 ${esc(item.to)}`;
+          const why = item.reason || item.why || "";
+          return `<div class="trace-item" onclick="inspectNode('${esc(item.to)}')" style="cursor:pointer;">
+            <div class="trace-top">
+              <span class="mono" style="font-weight:800;">#${stepNo} ${arrow}</span>
+              <span class="tr-tag" style="color:${col};border-color:${col};">${lbl}</span>
+            </div>
+            ${why ? `<div style="color:var(--muted);">${esc(why)}</div>` : ""}
+          </div>`;
+        }).join("");
+      }
+
+      document.getElementById("btn-follow-live").style.display = (liveMode && !followLive) ? "inline-flex" : "none";
+    }
+
+    function stopDemo() {
+      if (playTimer) { clearInterval(playTimer); playTimer = null; }
+    }
+
+    function toggleLiveMode() {
+      stopDemo();
+      liveMode = !liveMode;
+      followLive = liveMode;
+      const b = document.getElementById("btn-live-toggle");
+      b.textContent = liveMode ? "📡 即時 PS5：ON (250ms)" : "🎬 離線演示模式（點切回即時）";
+      b.className = liveMode ? "btn live-on" : "btn warn";
+      document.getElementById("mode-hint").textContent = liveMode
+        ? "📡 LIVE 250ms 自動輪詢 PS5 即時狀態"
+        : "🎬 離線演示模式：點選節點或上方演示按鈕模擬狀態機推進";
+      if (liveMode) pollLiveOnce();
+      else renderAll();
+    }
+
+    function resumeFollowLive() {
+      followLive = true;
+      if (activeCode) inspectedCode = activeCode;
+      renderAll();
+    }
+
+    function inspectNode(code) {
+      if (!NODES[code] && !INT_NODES[code]) return;
+      if (liveMode) {
+        followLive = (code === activeCode);
+        inspectedCode = code;
+        renderAll();
+      } else {
+        stopDemo();
+        const cur = getNode(activeCode || inspectedCode);
+        const advMatch = (cur.adv || []).find(a => a.to === code);
+        const retMatch = (cur.ret || []).find(r => r.to === code);
+        if (advMatch) { walkDemo(code, "advance", advMatch.why); return; }
+        if (retMatch) { walkDemo(code, "retreat", retMatch.why); return; }
+        activeCode = code;
+        inspectedCode = code;
+        traceLog.push({ from: "", to: code, transition: "start", reason: `檢視 ${code} ${getNode(code).name}` });
+        renderAll();
+      }
+    }
+
+    function walkDemo(target, tr, why) {
+      stopDemo();
+      if (tr === "advance" && activeCode) completedSet.add(activeCode);
+      traceLog.push({ from: activeCode, to: target, transition: tr, reason: why });
+      activeCode = target;
+      inspectedCode = target;
+      renderAll();
+    }
+
+    function startScenario(name) {
+      stopDemo();
+      liveMode = false;
+      followLive = false;
+      const b = document.getElementById("btn-live-toggle");
+      b.textContent = "🎬 離線演示中（點切回即時）";
+      b.className = "btn warn";
+      document.getElementById("mode-hint").textContent = "🎬 離線演示播放中 — 點上方綠色按鈕隨時切回 PS5 即時監看";
+      const seq = SCENARIOS[name];
+      if (!seq || !seq.length) return;
+      completedSet = new Set();
+      activeCode = seq[0].to;
+      inspectedCode = seq[0].to;
+      traceLog = [{ from: "", to: seq[0].to, transition: "start", reason: seq[0].why }];
+      renderAll();
+      let idx = 1;
+      playTimer = setInterval(() => {
+        if (idx >= seq.length) { stopDemo(); return; }
+        const step = seq[idx++];
+        if (step.tr === "advance") completedSet.add(activeCode);
+        traceLog.push({ from: activeCode, to: step.to, transition: step.tr, reason: step.why });
+        activeCode = step.to;
+        inspectedCode = step.to;
+        renderAll();
+      }, 900);
+    }
+
+    async function pollLiveOnce() {
+      if (!liveMode || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const r = await fetch("/api/v3/fsm/status", { cache: "no-store" });
+        const d = await r.json();
+        const connPill = document.getElementById("live-conn-pill");
+        const hfsmPill = document.getElementById("live-hfsm-pill");
+        const rsnEl = document.getElementById("live-reason-text");
+        const stack = Array.isArray(d.activeCallStack) ? d.activeCallStack : [];
+        document.getElementById("live-stack-text").textContent = "SF: " + (stack.length ? stack.join(" → ") : (d.entrySkill || "-"));
+        document.getElementById("live-tag-text").textContent = "tag: " + (d.lastTag || "-");
+
+        if (d.active) {
+          connPill.textContent = "🟢 PS5 AI 執行中 (250ms)";
+          connPill.className = "live-pill ok";
+        } else {
+          connPill.textContent = "⚪ PS5 AI 待命 (250ms)";
+          connPill.className = "live-pill idle";
+        }
+
+        const h = d.hfsm;
+        if (h && h.code) {
+          activeCode = String(h.code);
+          const isInt = (Number(h.phase) === 0) || activeCode.toUpperCase().startsWith("INT-");
+          const tr = String(h.transition || "");
+          const dir = isInt ? "⚡" : (tr === "retreat" ? "↩" : (tr === "advance" ? "↗" : "●"));
+          hfsmPill.textContent = `${dir} ${activeCode} ${h.label || ""}`.trim();
+          hfsmPill.className = isInt ? "live-pill int" : "live-pill ok";
+          liveReason = h.reason || "";
+          rsnEl.textContent = liveReason ? `原因: ${liveReason}` : "";
+          const comp = Array.isArray(h.completedCodes) ? h.completedCodes : (Array.isArray(d.hfsmCompletedCodes) ? d.hfsmCompletedCodes : []);
+          completedSet = new Set(comp);
+          const hist = Array.isArray(h.history) ? h.history : (Array.isArray(d.hfsmHistory) ? d.hfsmHistory : []);
+          traceLog = hist;
+          if (followLive) inspectedCode = activeCode;
+        } else {
+          activeCode = "";
+          hfsmPill.textContent = d.active ? "舊版 FSM（未送出 act.hfsm）" : "等待啟動 AI 進入狀態機";
+          hfsmPill.className = "live-pill idle";
+          rsnEl.textContent = "";
+          if (Array.isArray(d.hfsmCompletedCodes)) completedSet = new Set(d.hfsmCompletedCodes);
+          if (Array.isArray(d.hfsmHistory)) traceLog = d.hfsmHistory;
+        }
+        renderAll();
+      } catch (e) {
+        const connPill = document.getElementById("live-conn-pill");
+        connPill.textContent = "🔴 無法連線 /api/v3/fsm/status";
+        connPill.className = "live-pill int";
+      } finally {
+        pollInFlight = false;
+      }
+    }
+
+    renderAll();
+    pollLiveOnce();
+    setInterval(() => { if (!document.hidden && liveMode) pollLiveOnce(); }, 250);
+  </script>
+</body>
+</html>"""
+
+
+@app.get("/hfsm", response_class=HTMLResponse)
+@app.get("/hfsm/", response_class=HTMLResponse)
+async def hfsm_flow_page() -> HTMLResponse:
+    return HTMLResponse(HFSM_FLOW_HTML, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 
 @app.get("/bev3d", response_class=HTMLResponse)

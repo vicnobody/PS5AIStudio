@@ -459,6 +459,208 @@ final class V3MinimalFSMTests: XCTestCase {
         XCTAssertTrue(hasLoop, "Expected LOOP transition on main_loop in \(transitions)")
     }
 
+    func testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() throws {
+        // Guard simulates K6 action masking returning a fresh action object without copying `hfsm` -> prelude must preserve `act.hfsm`.
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) {
+          return {
+            stop: false,
+            flags: { actionMaskStage: "test_mask" },
+            action: { lx: act.lx, ly: act.ly, rx: act.rx, ry: act.ry, r2: act.r2, l2: act.l2, buttons: act.buttons, tag: act.tag }
+          };
+        };
+        """
+        let hfsmTaskJS = """
+        registerSkill("hfsm_demo", function*(ctx, cfg) {
+          yield { r2: 0.0, tag: "lockpick_sweep", hfsm: { phase: 3, code: "3c", label: "硬鎖勾車鎖", retreatTo: "3f", advanceTo: "3b", transition: "advance", reason: "上鎖出(R)環" } };
+          yield { r2: 0.52, tag: "pos:bold_exit_to_road", hfsm: { phase: 5, code: "5b", label: "先上馬路", retreatTo: "5c", advanceTo: "5a", transition: "advance", reason: "連卡2次先上馬路" } };
+          yield { r2: 0.65, tag: "evade_police_burst", hfsm: { phase: 0, code: "INT-2", label: "警追逃逸", retreatTo: "1b", advanceTo: "5a", transition: "interrupt", reason: "警笛通緝" } };
+          globalThis.__FSM_HFSM_STATE__ = { phase: 4, code: "4c", label: "讀車卡驗可賣", retreatTo: "1b", advanceTo: "4d", transition: "advance", reason: "進入地圖頁" };
+          yield { tag: "atlas_read_card" };
+          yield { tag: "cleared_explicit", hfsm: null };
+          yield { tag: "hold_6c", hfsm: { phase: 6, code: "6c", label: "成交結算回 1", advanceTo: "1b", transition: "advance", reason: "現金入帳" } };
+          yield { tag: "next_cycle_1b", hfsm: { phase: 1, code: "1b", label: "環視掃描", retreatTo: "1d", advanceTo: "1c", transition: "advance", reason: "開始下一台車" } };
+          yield { tag: "hold_5c", hfsm: { phase: 5, code: "5c", label: "物理卡住脫困", retreatTo: "5d", advanceTo: "5b", transition: "retreat", reason: "頂牆1.1s" } };
+          return { ok: true, reason: "done" };
+        });
+        """
+
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        // Part A: Controller + Host parsing (`3c`, `5b`, `INT-2`, global fallback `4c`, explicit null clear, `6c -> 1b` cycle reset, `hfsmHistory`, stop clear)
+        let controller = V3MinimalFSMController()
+        try controller.hotReload(
+            projectDir: projectRoot.path,
+            taskScripts: [guardsJS, hfsmTaskJS],
+            entrySkill: "hfsm_demo",
+            activate: true
+        ).get()
+
+        let s1 = try XCTUnwrap(controller.step(obs: makeObs()))
+        XCTAssertEqual(s1.action.hfsm, V3HFSMState(phase: 3, code: "3c", label: "硬鎖勾車鎖", retreatTo: "3f", advanceTo: "3b", transition: "advance", reason: "上鎖出(R)環"))
+        XCTAssertEqual(s1.action.hfsmPhase, 3)
+        XCTAssertEqual(s1.action.hfsmCode, "3c")
+        XCTAssertEqual(s1.action.hfsmLabel, "硬鎖勾車鎖")
+        XCTAssertFalse(s1.action.hfsm?.isInterrupt ?? true)
+        XCTAssertEqual(controller.latestHFSM?.code, "3c")
+        let st1 = controller.statusDictionary()
+        let st1Hfsm = try XCTUnwrap(st1["hfsm"] as? [String: Any])
+        XCTAssertEqual(st1Hfsm["phase"] as? Int, 3)
+        XCTAssertEqual(st1Hfsm["code"] as? String, "3c")
+        XCTAssertEqual(st1Hfsm["label"] as? String, "硬鎖勾車鎖")
+        XCTAssertEqual(st1Hfsm["retreatTo"] as? String, "3f")
+        XCTAssertEqual(st1Hfsm["advanceTo"] as? String, "3b")
+        XCTAssertEqual(st1Hfsm["transition"] as? String, "advance")
+        XCTAssertEqual(st1Hfsm["reason"] as? String, "上鎖出(R)環")
+        XCTAssertEqual((st1Hfsm["history"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual(st1["hfsmPhase"] as? Int, 3)
+        XCTAssertEqual(st1["hfsmCode"] as? String, "3c")
+        XCTAssertEqual(st1["hfsmLabel"] as? String, "硬鎖勾車鎖")
+        let lastAct1 = try XCTUnwrap(st1["lastAction"] as? [String: Any])
+        let lastAct1Hfsm = try XCTUnwrap(lastAct1["hfsm"] as? [String: Any])
+        XCTAssertEqual(lastAct1Hfsm["code"] as? String, "3c")
+        XCTAssertGreaterThan(try JSONSerialization.data(withJSONObject: st1).count, 64)
+
+        let s2 = try XCTUnwrap(controller.step(obs: makeObs()))
+        XCTAssertEqual(s2.action.hfsm?.code, "5b")
+        XCTAssertEqual(s2.action.hfsm?.displayBadgeText, "5b 先上馬路")
+        XCTAssertTrue(controller.hfsmCompletedCodes.contains("3c"), "Advancing 3c -> 5b must mark 3c completed!")
+
+        let s3 = try XCTUnwrap(controller.step(obs: makeObs()))
+        XCTAssertEqual(s3.action.hfsm?.code, "INT-2")
+        XCTAssertTrue(s3.action.hfsm?.isInterrupt ?? false)
+        let st3Hfsm = try XCTUnwrap(controller.statusDictionary()["hfsm"] as? [String: Any])
+        XCTAssertEqual(st3Hfsm["phase"] as? Int, 0)
+        XCTAssertEqual(st3Hfsm["code"] as? String, "INT-2")
+
+        // Fallback to globalThis.__FSM_HFSM_STATE__ when helper action omits `hfsm`
+        let s4 = try XCTUnwrap(controller.step(obs: makeObs()))
+        XCTAssertEqual(s4.action.hfsm?.code, "4c")
+        XCTAssertEqual(s4.action.hfsm?.advanceTo, "4d")
+
+        // Explicit `hfsm: null` clears active HFSM cleanly
+        let s5 = try XCTUnwrap(controller.step(obs: makeObs()))
+        XCTAssertNil(s5.action.hfsm)
+        XCTAssertNil(controller.latestHFSM)
+        XCTAssertNil(controller.statusDictionary()["hfsm"])
+
+        // Cycle wrap `6c -> 1b` resets completedCodes cleanly, and retreat (`5c`) does not mark prev completed!
+        let s6 = try XCTUnwrap(controller.step(obs: makeObs()))
+        XCTAssertEqual(s6.action.hfsmCode, "6c")
+        let s7 = try XCTUnwrap(controller.step(obs: makeObs()))
+        XCTAssertEqual(s7.action.hfsmCode, "1b")
+        XCTAssertTrue(controller.hfsmCompletedCodes.isEmpty, "6c -> 1b cycle wrap must reset completedCodes for new steal-sell round!")
+        let s8 = try XCTUnwrap(controller.step(obs: makeObs()))
+        XCTAssertEqual(s8.action.hfsmCode, "5c")
+        XCTAssertEqual(s8.action.hfsm?.transition, "retreat")
+        XCTAssertEqual(controller.hfsmHistory.last?.to, "5c")
+        XCTAssertEqual(controller.hfsmHistory.last?.transition, "retreat")
+        controller.stop()
+        XCTAssertNil(controller.latestHFSM)
+        XCTAssertNil(controller.statusDictionary()["hfsm"])
+        XCTAssertTrue(controller.hfsmHistory.isEmpty)
+        XCTAssertTrue(controller.hfsmCompletedCodes.isEmpty)
+
+        // JS-provided `globalThis.__FSM_HFSM_HISTORY__` + `__FSM_HFSM_COMPLETED__` takes priority cleanly!
+        let jsHistTask = """
+        registerSkill("js_hist", function*(ctx, cfg) {
+          globalThis.__FSM_HFSM_COMPLETED__ = ["1b", "1c", "2a"];
+          globalThis.__FSM_HFSM_HISTORY__ = [
+            { from: "1b", to: "1c", transition: "advance", reason: "found_sedan", step: 10 },
+            { from: "1c", to: "2a", transition: "advance", reason: "locked_car", step: 22 }
+          ];
+          yield { tag: "approach_turn", hfsm: { phase: 2, code: "2a", label: "視角對準車", retreatTo: "1b", advanceTo: "2b", transition: "stay", reason: "centering" } };
+          return { ok: true };
+        });
+        """
+        try controller.hotReload(projectDir: projectRoot.path, taskScripts: [guardsJS, jsHistTask], entrySkill: "js_hist", activate: true).get()
+        _ = try XCTUnwrap(controller.step(obs: makeObs()))
+        XCTAssertEqual(controller.hfsmCompletedCodes, ["1b", "1c", "2a"])
+        XCTAssertEqual(controller.hfsmHistory.count, 2)
+        XCTAssertEqual(controller.hfsmHistory[1].reason, "locked_car")
+        controller.stop()
+
+        // Part B: Legacy FSM script omitting `hfsm` gracefully falls back to `nil`
+        let legacyJS = """
+        registerSkill("legacy_only", function*(ctx, cfg) {
+          yield { r2: 0.4, tag: "legacy_drive" };
+          return { ok: true };
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: MockMatcher { _, _ in 0.0 })
+        try host.hotReload(taskScripts: [legacyJS], entrySkill: "legacy_only").get()
+        let legRes = host.step(obs: makeObs())
+        XCTAssertEqual(legRes.action.tag, "legacy_drive")
+        XCTAssertNil(legRes.action.hfsm)
+        XCTAssertNil(host.latestHFSM)
+        XCTAssertNil(host.hfsmPhase)
+        XCTAssertNil(host.hfsmCode)
+        XCTAssertNil(host.hfsmLabel)
+        XCTAssertNil(host.statusDictionary()["hfsm"])
+
+        // Part C: V3ClipFrameTelemetry (60 Hz telemetry.jsonl) + V3PipelineOutput + V3HFSMState.parse edge cases
+        let clipWithHFSM = V3ClipFrameTelemetry(
+            s1State: "in_vehicle",
+            motionEma: 2.4,
+            upperHoodLCR: [0.8, 0.8, 0.8],
+            rawFrameDiff: 4.1,
+            actConf: 0.9,
+            rawActConf: 0.9,
+            oodConf: 0.95,
+            rawNeuralRiskProb: 0.1,
+            fsmActive: true,
+            fsmDryRun: false,
+            fsmTag: "bold_stuck_reverse",
+            hfsmPhase: 5,
+            hfsmCode: "5c",
+            hfsmLabel: "物理卡住脫困",
+            fsmAction: nil,
+            mlAct: V3ClipActionSnapshot(),
+            appliedAction: V3ClipActionSnapshot(),
+            divergenceDetected: false
+        )
+        let clipDict = clipWithHFSM.toDictionary()
+        let clipHfsm = try XCTUnwrap(clipDict["hfsm"] as? [String: Any])
+        XCTAssertEqual(clipHfsm["phase"] as? Int, 5)
+        XCTAssertEqual(clipHfsm["code"] as? String, "5c")
+        XCTAssertEqual(clipHfsm["label"] as? String, "物理卡住脫困")
+        XCTAssertEqual(clipDict["hfsmPhase"] as? Int, 5)
+        XCTAssertEqual(clipDict["hfsmCode"] as? String, "5c")
+        XCTAssertEqual(clipDict["hfsmLabel"] as? String, "物理卡住脫困")
+        XCTAssertGreaterThan(try JSONSerialization.data(withJSONObject: clipDict).count, 64)
+
+        let clipLegacyDict = V3ClipFrameTelemetry.empty.toDictionary()
+        XCTAssertNil(clipLegacyDict["hfsm"])
+        XCTAssertNil(clipLegacyDict["hfsmPhase"])
+        XCTAssertNil(V3PipelineOutput.empty.hfsm)
+
+        let outWithHFSM = V3PipelineOutput(
+            valid: true,
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 120, l2: 0,
+            buttons: 0, activeKeys: [],
+            s2: .initial, s1: .empty, s0: .empty,
+            fsmOverride: "pos:bold_exit_to_road",
+            safetyBrakeActive: false, lowConfCaution: false,
+            needsVLMMenuAssist: false, humanTakeover: false,
+            totalAneMs: 4.0, rewardProxy: 0.0,
+            explanationZh: "test", timestampSec: 1.0,
+            hfsmPhase: 5, hfsmCode: "5b", hfsmLabel: "先上馬路"
+        )
+        XCTAssertEqual(outWithHFSM.hfsm, V3HFSMState(phase: 5, code: "5b", label: "先上馬路"))
+
+        // Parse edge cases: inferred phase, empty dict -> nil, boolean phase rejected, clamp 0..6
+        XCTAssertEqual(V3HFSMState.parse(from: ["code": "6a", "label": "對準店門連滾進庫"]), V3HFSMState(phase: 6, code: "6a", label: "對準店門連滾進庫"))
+        XCTAssertEqual(V3HFSMState.parse(from: ["code": "INT-1", "label": "落水逃生"]), V3HFSMState(phase: 0, code: "INT-1", label: "落水逃生"))
+        XCTAssertEqual(V3HFSMState.parse(from: ["phase": true, "code": "2b", "label": "邊走邊測距逼近"]), V3HFSMState(phase: 2, code: "2b", label: "邊走邊測距逼近"))
+        XCTAssertEqual(V3HFSMState.parse(from: ["phase": 99, "code": "6c", "label": "成交結算回 1"])?.phase, 6)
+        XCTAssertNil(V3HFSMState.parse(from: [:]))
+        XCTAssertNil(V3HFSMState.parse(from: NSNull()))
+    }
+
     private func makeSyntheticRingCGImage(width w: Int, height h: Int, drawRing: Bool) -> CGImage {
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
         let cx = Double(w) * 0.5

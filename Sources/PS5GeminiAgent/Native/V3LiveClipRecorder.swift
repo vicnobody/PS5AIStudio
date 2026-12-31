@@ -77,6 +77,14 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let fsmActive: Bool
     public let fsmDryRun: Bool
     public let fsmTag: String
+    /// BEV V3.8m (#2825/#2826): Optional live 23-sub-state HFSM telemetry (`phase`: 0..6, `code`, `label`, plus optional `retreatTo`/`advanceTo`/`transition`).
+    public let hfsmPhase: Int?
+    public let hfsmCode: String?
+    public let hfsmLabel: String?
+    public let hfsmRetreatTo: String?
+    public let hfsmAdvanceTo: String?
+    public let hfsmTransition: String?
+    public let hfsmReason: String?
     public let fsmAction: V3ClipActionSnapshot?
     public let mlAct: V3ClipActionSnapshot
     public let appliedAction: V3ClipActionSnapshot
@@ -161,6 +169,13 @@ public struct V3ClipFrameTelemetry: Sendable {
         fsmActive: Bool,
         fsmDryRun: Bool,
         fsmTag: String,
+        hfsmPhase: Int? = nil,
+        hfsmCode: String? = nil,
+        hfsmLabel: String? = nil,
+        hfsmRetreatTo: String? = nil,
+        hfsmAdvanceTo: String? = nil,
+        hfsmTransition: String? = nil,
+        hfsmReason: String? = nil,
         fsmAction: V3ClipActionSnapshot?,
         mlAct: V3ClipActionSnapshot,
         appliedAction: V3ClipActionSnapshot,
@@ -219,6 +234,13 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.fsmActive = fsmActive
         self.fsmDryRun = fsmDryRun
         self.fsmTag = fsmTag
+        self.hfsmPhase = hfsmPhase
+        self.hfsmCode = hfsmCode
+        self.hfsmLabel = hfsmLabel
+        self.hfsmRetreatTo = hfsmRetreatTo
+        self.hfsmAdvanceTo = hfsmAdvanceTo
+        self.hfsmTransition = hfsmTransition
+        self.hfsmReason = hfsmReason
         self.fsmAction = fsmAction
         self.mlAct = mlAct
         self.appliedAction = appliedAction
@@ -278,7 +300,7 @@ public struct V3ClipFrameTelemetry: Sendable {
         let lWingLR = lowerWingDepthLR.prefix(2).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
         let rSeg9 = roadSeg9.prefix(9).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
         let pProx9 = poleProx9.prefix(9).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
-        return [
+        var dict: [String: Any] = [
             "s1State": s1State,
             "motionEma": V3LiveClipRecorder.safeRound(motionEma, decimals: 4),
             "upperHoodLCR": lcr,
@@ -338,6 +360,24 @@ public struct V3ClipFrameTelemetry: Sendable {
             "appliedAction": appliedAction.toDictionary(),
             "divergenceDetected": divergenceDetected
         ]
+        if let phase = hfsmPhase, (hfsmCode?.isEmpty == false || hfsmLabel?.isEmpty == false) {
+            let code = hfsmCode ?? ""
+            let label = hfsmLabel ?? ""
+            var hfsmDict: [String: Any] = [
+                "phase": phase,
+                "code": code,
+                "label": label
+            ]
+            if let r = hfsmRetreatTo, !r.isEmpty { hfsmDict["retreatTo"] = r }
+            if let a = hfsmAdvanceTo, !a.isEmpty { hfsmDict["advanceTo"] = a }
+            if let t = hfsmTransition, !t.isEmpty { hfsmDict["transition"] = t }
+            if let rs = hfsmReason, !rs.isEmpty { hfsmDict["reason"] = rs }
+            dict["hfsmPhase"] = phase
+            dict["hfsmCode"] = code
+            dict["hfsmLabel"] = label
+            dict["hfsm"] = hfsmDict
+        }
+        return dict
     }
 }
 

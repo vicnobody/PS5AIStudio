@@ -554,5 +554,32 @@ final class V3DynamicTruthTests: XCTestCase {
             minimapGeoWaterMax: 0.60, minimapGeoRoadAhead: 0.6, minimapGeoLandConf: 0.85
         ))
         XCTAssertTrue(realSwimMg.physInWater, "Night ocean swimming (`mgWaterMax=0.60, wf=0`) MUST stay physInWater=true!")
+
+        // (D) BEV V3.8m (#2827/#2831): Verbatim E330 c03/c04/c08 bone-dry retaining wall & blue roll-up garage shutter
+        //     (`wf=0, mgWat=0`, `mgRd=1.0, landC=0.43` OR `mgRd=0.17, landC=1.00`) MUST veto `physInWater` via OR guard!
+        let e330BlueGarageDoor = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            isWaterSwimOcr: false, waterFrac: 0.0, skyFrac: 0.12,
+            depthClearanceCenter: 0.55, bevPitchDeg: -2.0,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 1.0, minimapGeoLandConf: 0.43
+        ))
+        XCTAssertFalse(e330BlueGarageDoor.physInWater, "BEV V3.8m #2827: E330 c04 blue garage shutter (`mgRd=1.0, landC=0.43, wf=0, mgWat=0`) MUST veto physInWater!")
+
+        let e330LowRoadHighLand = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            isWaterSwimOcr: false, waterFrac: 0.0, skyFrac: 0.10,
+            depthClearanceCenter: 0.60, bevPitchDeg: -2.0,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 0.17, minimapGeoLandConf: 1.00
+        ))
+        XCTAssertFalse(e330LowRoadHighLand.physInWater, "BEV V3.8m #2827: E330 c08 dry lot (`mgRd=0.17, landC=1.00, wf=0, mgWat=0`) MUST veto physInWater!")
+
+        let s1E330Garage = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: dryWatProbs, waterSustainedFrames: 12,
+            roadFrac: 0.02, vehFrac: 0.01, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.55, wasInVehicle: false, ruleHints: V3RuleHints(minimapVisible: true),
+            cameraPitchDeg: -2.0, skyFrac: 0.12, waterFrac: 0.0,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 1.0, minimapGeoLandConf: 0.43
+        )
+        XCTAssertEqual(s1E330Garage, .onFoot, "BEV V3.8m #2827: classifyPrimaryS1State MUST veto .inWater on E330 c04 blue garage door!")
     }
 }

@@ -246,6 +246,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func fsm_callCountsAndRecentTransitionsTrackCallReturnAndLoops() throws {
         try runSkipping { try V3MinimalFSMTests().testCallCountsAndRecentTransitionsTrackCallReturnAndLoops() }
     }
+    @Test func fsm_v38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() throws {
+        try runSkipping { try V3MinimalFSMTests().testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() }
+    }
 
     // WorldModelV40Tests (V4.0 + V5.0 JEPA Multi-Gen Engine Contract)
     @Test func v40_engineResolutionAndSafeAutoFallbackMatrix() throws {
@@ -520,6 +523,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MinimalFSMTests.testCPUFeatureMatcherParityOnRealBlocker4Frames", { try V3MinimalFSMTests().testCPUFeatureMatcherParityOnRealBlocker4Frames() }),
         ("V3MinimalFSMTests.testOptADrivingShieldAllScenarios", { try V3MinimalFSMTests().testOptADrivingShieldAllScenarios() }),
         ("V3MinimalFSMTests.testCallCountsAndRecentTransitionsTrackCallReturnAndLoops", { try V3MinimalFSMTests().testCallCountsAndRecentTransitionsTrackCallReturnAndLoops() }),
+        ("V3MinimalFSMTests.testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback", { try V3MinimalFSMTests().testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() }),
         ("WorldModelV40Tests.testEngineResolutionAndSafeAutoFallbackMatrix", { try WorldModelV40Tests().testEngineResolutionAndSafeAutoFallbackMatrix() }),
         ("WorldModelV40Tests.testLatentSpaceIdSafetyFuseRejectsMismatch", { try WorldModelV40Tests().testLatentSpaceIdSafetyFuseRejectsMismatch() }),
         ("WorldModelV40Tests.testPackAudioFeat8MatchesPythonShardOrderAndZeroAtZero", { WorldModelV40Tests().testPackAudioFeat8MatchesPythonShardOrderAndZeroAtZero() }),
@@ -696,6 +700,7 @@ public func ps5_run_offline_lint_tests() -> Int32 {
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),
         ("MinimalFSMAutoStartTests.testLoadDefaultBundleReadsManifestScriptOrderAndFallsBackCleanly", { try MinimalFSMAutoStartTests().testLoadDefaultBundleReadsManifestScriptOrderAndFallsBackCleanly() }),
+        ("V3MinimalFSMTests.testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback", { try V3MinimalFSMTests().testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() }),
         ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
         ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
     ]

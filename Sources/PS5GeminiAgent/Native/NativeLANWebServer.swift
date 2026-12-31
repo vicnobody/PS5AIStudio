@@ -1026,6 +1026,19 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["v3LiveOCRQTEType"] = model.v3LiveOCRQTEType
                 payload["audio"] = model.audioEventAnalyzer.currentSnapshot().toDictionary()
                 payload["minimalFSM"] = model.minimalFSMStatusWithRunnerDictionary()
+                if let liveHFSM = model.minimalFSM.latestHFSM ?? model.v3Output.hfsm ?? out.hfsm {
+                    var hDict = liveHFSM.toDictionary()
+                    let comp = model.minimalFSM.hfsmCompletedCodes
+                    let hist = model.minimalFSM.hfsmHistory.map { $0.toDictionary() }
+                    hDict["completedCodes"] = comp
+                    hDict["history"] = hist
+                    payload["hfsm"] = hDict
+                    payload["hfsmPhase"] = liveHFSM.phase
+                    payload["hfsmCode"] = liveHFSM.code
+                    payload["hfsmLabel"] = liveHFSM.label
+                    if !comp.isEmpty { payload["hfsmCompletedCodes"] = comp }
+                    if !hist.isEmpty { payload["hfsmHistory"] = hist }
+                }
                 payload["autoStartMinimalFSM"] = model.autoStartMinimalFSM
                 payload["defaultMinimalFSMEntrySkill"] = model.defaultMinimalFSMEntrySkill
                 payload["legacyRuleBasedEnabled"] = model.legacyRuleBasedEnabled

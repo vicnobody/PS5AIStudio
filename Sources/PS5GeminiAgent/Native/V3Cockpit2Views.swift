@@ -1498,6 +1498,7 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
 
     @StateObject private var liveBuffer = V3ControlWaveformBuffer()
     @State private var cockpitXpuExpanded: Bool = true
+    @State private var isHFSMFlowSheetOpen: Bool = false
 
     private func detColor(_ cls: Int) -> Color {
         switch cls {
@@ -1526,6 +1527,9 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
         let isTakeover = model.isHumanTakingOver || out.humanTakeover
         let fsm = model.minimalFSM.statusDictionary()
         let activeStack = (fsm["activeCallStack"] as? [String]) ?? []
+        let liveHFSM: V3HFSMState? = (model.isAIRunning || (fsm["active"] as? Bool) == true)
+            ? (out.hfsm ?? model.minimalFSM.latestHFSM ?? V3HFSMState.parse(from: fsm["hfsm"]))
+            : nil
 
         let useAI = out.valid && !isTakeover
         let finalLX = useAI ? Double(out.lx) / 32767.0 : model.leftStickX
@@ -1702,7 +1706,8 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                         activeStack: activeStack,
                         out: out,
                         plan: plan,
-                        lockedTarget: liveBev.lockedTarget
+                        lockedTarget: liveBev.lockedTarget,
+                        hfsm: liveHFSM
                     )
                     .frame(width: intentW, height: botRowH)
 
@@ -1714,6 +1719,9 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
             .padding(pad)
         }
         .background(Color(red: 0.043, green: 0.059, blue: 0.090))
+        .sheet(isPresented: $isHFSMFlowSheetOpen) {
+            V3HFSMFlowGraphSheetView(model: model, isPresented: $isHFSMFlowSheetOpen)
+        }
         .onAppear {
             liveBuffer.start(model: model)
             model.setMiniTraceExpanded(true)
@@ -1917,12 +1925,26 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
         .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.purple.opacity(0.24), lineWidth: 0.9))
     }
 
+    private func hfsmAccentColor(_ hfsm: V3HFSMState) -> Color {
+        if hfsm.isInterrupt { return .red }
+        switch hfsm.phase {
+        case 1: return .cyan
+        case 2: return .yellow
+        case 3: return .orange
+        case 4: return .purple
+        case 5: return .mint
+        case 6: return .green
+        default: return .cyan
+        }
+    }
+
     private func bottomCausalMissionCard(
         meaning: V3CausalMeaningSnapshot,
         activeStack: [String],
         out: V3PipelineOutput,
         plan: V3S2PlanSnapshot,
-        lockedTarget: V3BEVLockedTarget
+        lockedTarget: V3BEVLockedTarget,
+        hfsm: V3HFSMState?
     ) -> some View {
         let sfDisplay: String = activeStack.isEmpty
             ? (out.fsmOverride.isEmpty ? "NEURAL / IDLE" : out.fsmOverride)
@@ -1941,7 +1963,46 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                     .foregroundColor(meaning.accentColor)
                     .cornerRadius(3.5)
                     .lineLimit(1)
+                if let hfsm {
+                    let hCol = hfsmAccentColor(hfsm)
+                    let dirArrow: String = {
+                        if hfsm.isInterrupt { return "⚡ " }
+                        if hfsm.transition == "retreat" { return "↩ " }
+                        if hfsm.transition == "advance" { return "↗ " }
+                        return ""
+                    }()
+                    let targetHint: String = {
+                        if hfsm.transition == "retreat", let r = hfsm.retreatTo, !r.isEmpty { return " ↩\(r)" }
+                        if hfsm.transition == "advance", let a = hfsm.advanceTo, !a.isEmpty { return " →\(a)" }
+                        return ""
+                    }()
+                    Button {
+                        isHFSMFlowSheetOpen = true
+                    } label: {
+                        Text("\(dirArrow)\(hfsm.displayBadgeText)\(targetHint)")
+                            .font(.system(size: 8.1, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.2)
+                            .background(hCol.opacity(hfsm.isInterrupt ? 0.34 : 0.24))
+                            .foregroundColor(hfsm.isInterrupt ? .white : hCol)
+                            .cornerRadius(3.5)
+                            .overlay(RoundedRectangle(cornerRadius: 3.5).stroke(hCol.opacity(0.75), lineWidth: 0.7))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                    }
+                    .buttonStyle(.plain)
+                    .help("點擊開啟 23 子狀態即時互動流程圖")
+                }
                 Spacer(minLength: 2)
+                Button {
+                    isHFSMFlowSheetOpen = true
+                } label: {
+                    Text("🧭 狀態流程圖")
+                        .font(.system(size: 8.4, weight: .bold))
+                }
+                .buttonStyle(.bordered)
+                .tint(.mint)
+                .controlSize(.mini)
                 Button {
                     isFullWindowCallGraphOpen = true
                 } label: {
@@ -1994,7 +2055,7 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                 }
             }
 
-            missionChainRow(plan: plan)
+            missionChainRow(plan: plan, hfsm: hfsm)
 
             Spacer(minLength: 0)
         }
@@ -2004,18 +2065,50 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
         .overlay(RoundedRectangle(cornerRadius: 9).stroke(meaning.accentColor.opacity(0.32), lineWidth: 0.9))
     }
 
-    private func missionChainRow(plan: V3S2PlanSnapshot) -> some View {
-        HStack(spacing: 3) {
+    private func missionChainRow(plan: V3S2PlanSnapshot, hfsm: V3HFSMState?) -> some View {
+        let isInterrupt = hfsm?.isInterrupt ?? false
+        let effectiveActiveIndex: Int = {
+            if let phase = hfsm?.phase, phase >= 1, phase <= plan.chain.count {
+                return phase - 1
+            }
+            return max(0, min(plan.chain.count - 1, plan.activeIndex))
+        }()
+        let activeHighlightCol: Color = hfsm.map(hfsmAccentColor) ?? .cyan
+
+        return HStack(spacing: 3) {
+            if let hfsm, isInterrupt {
+                Text("⚡\(hfsm.code)")
+                    .font(.system(size: 7.8, weight: .black, design: .monospaced))
+                    .lineLimit(1)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 3)
+                    .background(Color.red.opacity(0.36))
+                    .foregroundColor(.white)
+                    .cornerRadius(4)
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.red, lineWidth: 0.9))
+            }
             ForEach(Array(plan.chain.enumerated()), id: \.element.id) { idx, node in
-                let isDone = idx < plan.activeIndex
-                let isActive = idx == plan.activeIndex
-                let bgCol: Color = isActive ? Color.cyan.opacity(0.28) : (isDone ? Color.green.opacity(0.20) : Color.white.opacity(0.05))
-                let fgCol: Color = isActive ? .white : (isDone ? .mint : .secondary)
-                let strokeCol: Color = isActive ? Color.cyan : Color.clear
-                Text(node.titleZh)
+                let isDone = idx < effectiveActiveIndex
+                let isActive = idx == effectiveActiveIndex
+                let bgCol: Color = isActive
+                    ? (isInterrupt ? Color.orange.opacity(0.18) : activeHighlightCol.opacity(0.28))
+                    : (isDone ? Color.green.opacity(0.20) : Color.white.opacity(0.05))
+                let fgCol: Color = isActive
+                    ? (isInterrupt ? .orange : .white)
+                    : (isDone ? .mint : .secondary)
+                let strokeCol: Color = isActive
+                    ? (isInterrupt ? Color.orange.opacity(0.70) : activeHighlightCol)
+                    : Color.clear
+                let tileText: String = {
+                    if isActive, !isInterrupt, let code = hfsm?.code, !code.isEmpty {
+                        return "\(node.titleZh) · \(code)"
+                    }
+                    return node.titleZh
+                }()
+                Text(tileText)
                     .font(.system(size: 8.0, weight: isActive ? .black : .semibold))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.72)
+                    .minimumScaleFactor(0.68)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 3)
                     .frame(maxWidth: .infinity)
@@ -2056,6 +2149,7 @@ struct V3EngineeringWorkbenchView<VideoSlot: View>: View {
     @State private var engTab: Int = 0 // 0 = ⚙️ 核心與安全, 1 = 🌳 呼叫圖與路線, 2 = 🧪 ROI 註冊 / 覆寫 / 錄影
     @State private var customGoalDraft: String = ""
     @State private var showOnlyLitLamps: Bool = false
+    @State private var isHFSMFlowSheetOpen: Bool = false
 
     var body: some View {
         let out = model.v3Output
@@ -2158,6 +2252,16 @@ struct V3EngineeringWorkbenchView<VideoSlot: View>: View {
                         .frame(maxWidth: 440)
 
                         Spacer(minLength: 4)
+
+                        Button {
+                            isHFSMFlowSheetOpen = true
+                        } label: {
+                            Text("🧭 狀態流程圖")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.mint)
+                        .controlSize(.small)
 
                         Button {
                             withAnimation(.easeInOut(duration: 0.16)) {
@@ -2352,5 +2456,584 @@ struct V3EngineeringWorkbenchView<VideoSlot: View>: View {
             }
         }
         .background(Color(red: 0.043, green: 0.059, blue: 0.090))
+        .sheet(isPresented: $isHFSMFlowSheetOpen) {
+            V3HFSMFlowGraphSheetView(model: model, isPresented: $isHFSMFlowSheetOpen)
+        }
+    }
+}
+
+// MARK: - BEV V3.8m (#2828/#2831): Native Live 23-Sub-State HFSM Interactive Flow-Graph Sheet (0% Metal GPU)
+
+private struct V3HFSMNodeSpec: Identifiable {
+    let code: String
+    let phase: Int // 1..6, 0 = INT
+    let name: String
+    let short: String
+    let detect: String
+    let retreat: String
+    let emit: String
+    let advance: String
+    let advTargets: [(to: String, why: String)]
+    let retTargets: [(to: String, why: String)]
+    var id: String { code }
+}
+
+private enum V3HFSMCatalog {
+    static let stageTitles: [(phase: Int, title: String)] = [
+        (1, "1. 找車"),
+        (2, "2. 貼近車門"),
+        (3, "3. 搶車/勾鎖 🔒"),
+        (4, "4. 開圖設點"),
+        (5, "5. 敢開赴店"),
+        (6, "6. 噴漆賣車")
+    ]
+
+    static let allNodes: [V3HFSMNodeSpec] = [
+        // Global Interrupts (phase 0)
+        V3HFSMNodeSpec(code: "INT-1", phase: 0, name: "落水逃生", short: "swim_to_shore / 棄淹車",
+                       detect: "GPU physInWater=true（經 dryLandNotWater OR 嚴格防誤判，僅真海洋/水域觸發）。",
+                       retreat: "車已淹毀 → 立即按 △ 棄車浮出水面。",
+                       emit: "朝向小地圖陸地最高信心方向游回岸邊並登岸。",
+                       advance: "上岸後 physInWater=false → 回到 1b 重新找車。",
+                       advTargets: [("1b", "登岸重找車")], retTargets: []),
+        V3HFSMNodeSpec(code: "INT-2", phase: 0, name: "警追/投降即逃", short: "evade_police_sf",
+                       detect: "OCR 偵測通緝/投降/拘捕警告或警笛音訊事件。",
+                       retreat: "若在地面被逼近 → 急跑遠離警員回到 1b。",
+                       emit: "車內全油門沿開闊幹道拉開甩警，不原地停車投降。",
+                       advance: "脫離警追安全 → 依所在位置恢復 5a 赴店或 1b 找車。",
+                       advTargets: [("5a", "車內續赴店"), ("1b", "步行重找")], retTargets: []),
+        V3HFSMNodeSpec(code: "INT-3", phase: 0, name: "扭打 □ 掙脫", short: "qte_mash_square",
+                       detect: "in_combat 或 OCR 出現「連按 □ 掙脫」/ NPC 拖人。",
+                       retreat: "落回地面且敵人在旁 → 跑離退回 1b 找別台車。",
+                       emit: "8.7 Hz 穩定連按 □ 掙脫（含 K5 冷卻保護）。",
+                       advance: "掙脫並坐穩車內 → 立即切入 4a 開離原車主。",
+                       advTargets: [("4a", "坐穩衝離"), ("1b", "脫離重找")], retTargets: []),
+        V3HFSMNodeSpec(code: "INT-4", phase: 0, name: "系統/選單保護", short: "脫離誤開頁面",
+                       detect: "偵測誤開手機/儲存遊戲/載入畫面（鐵律 #3 嚴守禁存）。",
+                       retreat: "無（立即退出異常畫面）。",
+                       emit: "按 ○ 退出非目標系統頁，絕不觸碰任何存檔列。",
+                       advance: "回到實機畫面 → 依入座狀態切回 5a 或 1b。",
+                       advTargets: [("5a", "車內續開"), ("1b", "步行續找")], retTargets: []),
+
+        // Stage 1
+        V3HFSMNodeSpec(code: "1a", phase: 1, name: "喚回記憶車", short: "查 5 格路過記憶",
+                       detect: "GPU 確認 physSeatedInCar=false；檢查 60s 內路過的可賣車記憶。",
+                       retreat: "記憶為空、超距或車已消失 → 退至 1b 環視掃描。",
+                       emit: "原地轉身 180° 對準記憶車航位方向。",
+                       advance: "視野重新抓到記憶車且可達 → 前進 2a 視角對準。",
+                       advTargets: [("2a", "找到記憶車")], retTargets: [("1b", "無記憶車")]),
+        V3HFSMNodeSpec(code: "1b", phase: 1, name: "環視掃描", short: "水平轉 R 找車",
+                       detect: "ML 車輛框＋GPU 水平修正；過濾紅 SUV、聯結車與 30s 黑名單。",
+                       retreat: "轉滿一圈仍無可賣車 → 轉 1d 沿路換區探索。",
+                       emit: "平穩水平轉動 R 搖桿掃描周圍車流與停車格。",
+                       advance: "視野出現 ≥1 台候選車 → 前進 1c 確認擇優。",
+                       advTargets: [("1c", "掃到候選車")], retTargets: [("1d", "周圍無車")]),
+        V3HFSMNodeSpec(code: "1c", phase: 1, name: "候選確認擇優", short: "驗車型·挑最優",
+                       detect: "比對候選車型（排除貨車/摩托/自有紅SUV）、距離與 BEV 通道。",
+                       retreat: "候選車全不可達或黑名單 → 退至 1d 換區探索。",
+                       emit: "鎖定最近且通道暢通的目標車 3D 世界座標。",
+                       advance: "目標鎖定完成 → 前進 2a 視角對準目標車。",
+                       advTargets: [("2a", "鎖定最佳車")], retTargets: [("1d", "皆不可達")]),
+        V3HFSMNodeSpec(code: "1d", phase: 1, name: "沿路換區探索", short: "跑往開闊路口",
+                       detect: "GPU physMoving 驗證前進；第 1 幀發現可賣轎車立刻打斷探索！",
+                       retreat: "跑到定點仍沒車 → 退回 1b 再次環視掃描。",
+                       emit: "鎖定開闊馬路定點跑步前進；遇柱 0.7s 橫移繞過。",
+                       advance: "第 1 幀看到可賣車立刻打斷 → 前進 1c 確認擇優。",
+                       advTargets: [("1c", "發現真車打斷")], retTargets: [("1b", "到點再環視")]),
+
+        // Stage 2
+        V3HFSMNodeSpec(code: "2a", phase: 2, name: "視角對準車", short: "調鏡頭看目標",
+                       detect: "目標車 2D 中心 cx 偏移（|cx-0.5|>0.22）；BEV 鎖定相對座標。",
+                       retreat: "目標車開走或完全丟失 → 退回 1b 重新環視找車。",
+                       emit: "調整 R 搖桿拉正目標車並邁步前進。",
+                       advance: "目標穩定落在中央視野 → 前進 2b 邊走邊測距逼近。",
+                       advTargets: [("2b", "鏡頭對準")], retTargets: [("1b", "目標消失")]),
+        V3HFSMNodeSpec(code: "2b", phase: 2, name: "測距逼近不遠離", short: "3訊號閉環逼近",
+                       detect: "每 0.5s 查 3 訊號：BEV 距離縮 / 車框大 / 深度近＋小地圖位移。",
+                       retreat: "3s 沒靠近切繞路；5.5s 仍走不到或紅 SUV → 黑名單退回 1b。",
+                       emit: "直奔目標車（不遠離），卡柱 0.7s 橫移繞過。",
+                       advance: "距離 ≤2.2m 或亮門鎖提示 → 前進 2c 貼門轉身。",
+                       advTargets: [("2c", "≤2.2m 到位")], retTargets: [("1b", "5.5s走不到")]),
+        V3HFSMNodeSpec(code: "2c", phase: 2, name: "轉身貼門到位", short: "面向門準備按△",
+                       detect: "確認距離 ≤2.2m 或 qteCls=1（門鎖提示）且非拒收車型。",
+                       retreat: "車開走或拒收車型 → 黑名單退回 1b。",
+                       emit: "面向車門站定並保證移交 3a 至少按 1 次真 △。",
+                       advance: "貼門條件滿足 → 前進 3a 按 △ 觸發上車。",
+                       advTargets: [("3a", "貼門就緒")], retTargets: [("1b", "目標失效")]),
+
+        // Stage 3
+        V3HFSMNodeSpec(code: "3a", phase: 3, name: "按 △ 觸發上車", short: "分流：搶車/勾鎖",
+                       detect: "送出實機 △ 後偵測回饋：直接開門 / (R) 鎖環 / 車主扭打 (□)。",
+                       retreat: "完全無反應或異常卡住 → 退入 3f 強制清理回 1b。",
+                       emit: "送出 △ 上車鍵（不因 0.2s YOLO 閃爍跳過），鎖進唯一分支。",
+                       advance: "沒鎖/拉駕駛 → 3b；上鎖出環 → 3c；遭反抗 → 3e。",
+                       advTargets: [("3b", "開門/搶車"), ("3c", "上鎖出(R)環"), ("3e", "車主反抗□")], retTargets: [("3f", "按△無反應")]),
+        V3HFSMNodeSpec(code: "3b", phase: 3, name: "搶車／進艙入座", short: "確認 GPU 入座",
+                       detect: "GPU physSeatedInCar（含 egoCarCoverage≥0.50 防閃爍）與 physEngineActive。",
+                       retreat: "遭拉出扭打 → 轉 3e；始終未入座 → 3f 清理回 1b。",
+                       emit: "等待坐穩駕駛座（不盲目亂轉 R 鏡頭）。",
+                       advance: "已入座且引擎著 → 前進 4a；入座死引擎 → 轉 3d 點火。",
+                       advTargets: [("4a", "入座可開"), ("3d", "死引擎點火")], retTargets: [("3e", "被拉出扭打"), ("3f", "未入座失敗")]),
+        V3HFSMNodeSpec(code: "3c", phase: 3, name: "硬鎖勾車鎖 🔒", short: "v231b 跑滿(R)環",
+                       detect: "qteCls=1/2 或 (R) 環亮起即硬鎖；鏡頭狂轉 ≥0.65s 才中止。",
+                       retreat: "完整週期逾時／失敗 → 唯一退路 3f（強制回 1b，禁回 2）。",
+                       emit: "等環 ≥2.6s，120°/s 粗掃 → 32°/s 精調鎖住甜蜜點填滿圓環。",
+                       advance: "圓環填滿開鎖進車 → 前進 3b 確認入座。",
+                       advTargets: [("3b", "解鎖開門")], retTargets: [("3f", "勾鎖失敗")]),
+        V3HFSMNodeSpec(code: "3d", phase: 3, name: "艙內 (R) 點火", short: "破窗後掃點火環",
+                       detect: "GPU physSeatedInCar=true 且 physEngineActive=false；豁免 -39° 俯視。",
+                       retreat: "點火逾時 2 次仍無反應 → 3f / △ 棄車回 1b。",
+                       emit: "執行 (R) 點火環掃描與鎖定峰值發動引擎。",
+                       advance: "引擎發動 → 前進 4a 開離現場。",
+                       advTargets: [("4a", "引擎發動")], retTargets: [("3f", "點火失敗")]),
+        V3HFSMNodeSpec(code: "3e", phase: 3, name: "搶車 □ QTE 掙脫", short: "8.7Hz 連按 □",
+                       detect: "偵測 in_combat 或 OCR「連按 □ 掙脫」；GPU 判斷車內/車外。",
+                       retreat: "掙脫後落回地面 → 逃離拉開退回 1b 找別台車。",
+                       emit: "8.7 Hz 節奏連按 □ 掙脫（含 K5 冷卻保護）。",
+                       advance: "掙脫成功且已入座 → 立刻前進 4a 衝離原車主。",
+                       advTargets: [("4a", "掙脫坐穩")], retTargets: [("1b", "下車逃離")]),
+        V3HFSMNodeSpec(code: "3f", phase: 3, name: "失敗清理 → 回 1", short: "○取消+黑名單30s",
+                       detect: "檢查鎖具畫面是否殘留；記錄失敗車世界座標。",
+                       retreat: "無（Stage 3 唯一強制清理回 1 通道）。",
+                       emit: "○ 取消鎖具（僅開鎖後）→ 黑名單 30s → 拉開走遠 1.2s。",
+                       advance: "清理完畢 → 強制回到 1b 找新車（禁回 2）。",
+                       advTargets: [("1b", "強制回找新車")], retTargets: []),
+
+        // Stage 4
+        V3HFSMNodeSpec(code: "4a", phase: 4, name: "開離原車主", short: "r2=0.42~0.65衝離",
+                       detect: "GPU physSeatedInCar=true、physMoving、physBestOpenSteer。",
+                       retreat: "死引擎原地不動 → 退 3d 點火；遭拉下車 → 退 1b。",
+                       emit: "pos:bold_steal_getaway 果斷踩油門拉開現場 1–2s。",
+                       advance: "已拉開安全車距 → 前進 4b 開暫停選單。",
+                       advTargets: [("4b", "脫離原車主")], retTargets: [("3d", "死引擎"), ("1b", "被拖下車")]),
+        V3HFSMNodeSpec(code: "4b", phase: 4, name: "開暫停選單→地圖", short: "OPTIONS→第0列✕",
+                       detect: "s1=menu、OCR 確認「地圖」；硬守鐵律 #3 禁入儲存/載入。",
+                       retreat: "誤入儲存/載入或手機 → 按 ○ 退出退回 4a 重試。",
+                       emit: "等 0.36s 確認選中「地圖」後按 ✕ 進地圖頁。",
+                       advance: "畫面切為地圖（s1=map）→ 前進 4c 讀車卡驗可賣。",
+                       advTargets: [("4c", "進入地圖頁")], retTargets: [("4a", "誤選單退出")]),
+        V3HFSMNodeSpec(code: "4c", phase: 4, name: "讀車卡驗可賣", short: "鐵律 #1 確認售價",
+                       detect: "讀取地圖右上角車輛資訊卡 OCR（出售價值 $X / 有興趣 vs 沒興趣）。",
+                       retreat: "顯示「沒有興趣」或不可賣車 → 關圖 △ 棄車退回 1b。",
+                       emit: "標記 liveConfirmedSellableCar=true，防重複開圖。",
+                       advance: "確認為可賣車 → 前進 4d 游標鎖噴漆店。",
+                       advTargets: [("4d", "確認可賣")], retTargets: [("1b", "拒收棄車")]),
+        V3HFSMNodeSpec(code: "4d", phase: 4, name: "游標鎖噴漆店設點", short: "找最近噴漆店按✕",
+                       detect: "展開左側清單比對高亮列 OCR「給點顏色噴漆店」。",
+                       retreat: "清單錯位或退回選單 → 退回 4b 重新進地圖。",
+                       emit: "移動游標至最近噴漆店並按 ✕ 設下藍線 GPS 導航。",
+                       advance: "偵測到「移除目的地 ✕」→ 前進 4e 關閉地圖。",
+                       advTargets: [("4e", "GPS設點完成")], retTargets: [("4b", "選單錯位")]),
+        V3HFSMNodeSpec(code: "4e", phase: 4, name: "關圖回到駕駛", short: "收地圖驗證藍線",
+                       detect: "s1 回歸 in_vehicle、GPU 0.45s 過場保護防抖動。",
+                       retreat: "退回後發現人已在車外 → 退回 1b 找車。",
+                       emit: "按 OPTIONS/○ 乾淨關閉地圖回到實機駕駛。",
+                       advance: "GPU physSeatedInCar=true → 前進 5a 馬路巡航。",
+                       advTargets: [("5a", "上路跟導航")], retTargets: [("1b", "不在車內")]),
+
+        // Stage 5
+        V3HFSMNodeSpec(code: "5a", phase: 5, name: "馬路巡航(連續控制)", short: "0.34~0.68 敢開繞車",
+                       detect: "GPU physMoving / physSpeedMps / physBestOpenSteer / physBestClearM。",
+                       retreat: "physStuckPushing 1.1s → 退 5c 脫困；死引擎 4.5s → 退 5d。",
+                       emit: "方向=0.60導航+0.40開闊；油門隨淨空與前車連續滑動 0.34↔0.68。",
+                       advance: "進入噴漆店 ≤20m（destInMinimap）→ 前進 6a 連滾進庫。",
+                       advTargets: [("6a", "距噴漆店≤20m")], retTargets: [("5c", "物理卡住1.1s"), ("5d", "死引擎4.5s")]),
+        V3HFSMNodeSpec(code: "5b", phase: 5, name: "先上馬路", short: "v231c 無視穿牆GPS",
+                       detect: "停車場連撞欄杆 ≥2 次觸發；監控 roadFrac≥0.38、clearM≥6m、速≥4m/s。",
+                       retreat: "開出過程再度卡住 1.1s → 退 5c 升級單向倒車。",
+                       emit: "暫將穿欄杆 navSteer 歸零，100% 沿開闊道路出口上大馬路。",
+                       advance: "GPU 確認已上開闊馬路穩定 1.5s → 回到 5a 接回藍線導航。",
+                       advTargets: [("5a", "已上大馬路")], retTargets: [("5c", "出口受阻")]),
+        V3HFSMNodeSpec(code: "5c", phase: 5, name: "物理卡住脫困", short: "單向升級倒車+轉出",
+                       detect: "GPU physStuckPushing=true（踩油門零速 1.1s）＋ physBestRevDir。",
+                       retreat: "引擎其實未發動 → 退 5d 點火。",
+                       emit: "鎖定單一方向升級倒車 1.35→2.1→2.6s（l2=0.50, r2=0）→ 轉出。",
+                       advance: "首次脫困 → 回 5a；連卡 ≥2 次 → 進 5b 先上馬路。",
+                       advTargets: [("5a", "單次脫困"), ("5b", "連卡2次先上馬路")], retTargets: [("5d", "死引擎")]),
+        V3HFSMNodeSpec(code: "5d", phase: 5, name: "死引擎點火/棄車", short: "4.5s→(R)·2次棄車",
+                       detect: "GPU physEngineActive=false 且 physDeadEngineSec≥4.5s。",
+                       retreat: "連續 2 次點火失敗或車淹毀 → △ 棄車退回 1b 找新車。",
+                       emit: "呼叫 3d 艙內 (R) 點火並給 2.5s 踩油門起步緩衝。",
+                       advance: "引擎發動開始移動 → 回到 5a 赴店巡航。",
+                       advTargets: [("5a", "點火起步成功")], retTargets: [("1b", "2次失敗棄車")]),
+
+        // Stage 6
+        V3HFSMNodeSpec(code: "6a", phase: 6, name: "對準店門連滾進庫", short: "停R3·r2=0.36直進",
+                       detect: "destInMinimap 且距紅燈車庫門 ≤20m；正面中心深度暢通。",
+                       retreat: "車頭卡死門柱 1.1s → 退 5c 短倒重新對正。",
+                       emit: "停用 R3 回頭看與 5b 改道，穩踩 r2=0.34~0.38 直衝進門。",
+                       advance: "畫面跳出噴漆店選單 → 前進 6b 操作賣車選單。",
+                       advTargets: [("6b", "進店觸發選單")], retTargets: [("5c", "門柱卡住重對")]),
+        V3HFSMNodeSpec(code: "6b", phase: 6, name: "噴漆店選單出售", short: "下按3格→✕出售",
+                       detect: "讀取店內選單 OCR（修理 / 重新噴漆 / 登記 / 出售 / 確定）。",
+                       retreat: "選單意外關閉仍在車內 → 退回 6a 再進門。",
+                       emit: "固定按「下鍵 3 格（出售）→ ✕ 出售 → ✕ 確認」。",
+                       advance: "偵測到現金入帳 OCR「已轉交您 $X」→ 前進 6c 結算。",
+                       advTargets: [("6c", "現金入帳成交")], retTargets: [("6a", "選單關閉重進")]),
+        V3HFSMNodeSpec(code: "6c", phase: 6, name: "成交結算 → 衝雙賣", short: "清記憶回 1 找下車",
+                       detect: "人已回到店外步行畫面（physSeatedInCar=false），賣車入帳。",
+                       retreat: "無（本輪已完美成交）。",
+                       emit: "清空黑名單、車輛記憶與計時器，立刻啟動下一輪。",
+                       advance: "直接前進回到 1b 環視找第二台車（衝雙賣）。",
+                       advTargets: [("1b", "開始下一台車")], retTargets: [])
+    ]
+
+    static func node(for code: String) -> V3HFSMNodeSpec {
+        allNodes.first(where: { $0.code.caseInsensitiveCompare(code) == .orderedSame }) ?? allNodes[5] // 1b default
+    }
+
+    static func nodes(forPhase p: Int) -> [V3HFSMNodeSpec] {
+        allNodes.filter { $0.phase == p }
+    }
+}
+
+private struct V3HFSMFlowGraphSheetView: View {
+    @ObservedObject var model: NativePS5StudioModel
+    @Binding var isPresented: Bool
+
+    @State private var followLive: Bool = true
+    @State private var pinnedCode: String = "1b"
+
+    var body: some View {
+        let out = model.v3Output
+        let fsm = model.minimalFSM.statusDictionary()
+        let isLiveActive = model.isAIRunning || (fsm["active"] as? Bool) == true
+        let liveHFSM: V3HFSMState? = isLiveActive
+            ? (out.hfsm ?? model.minimalFSM.latestHFSM ?? V3HFSMState.parse(from: fsm["hfsm"]))
+            : nil
+        let activeCode = liveHFSM?.code ?? ""
+        let completedSet = Set(model.minimalFSM.hfsmCompletedCodes)
+        let history = model.minimalFSM.hfsmHistory
+        let inspectedCode = (followLive && !activeCode.isEmpty) ? activeCode : pinnedCode
+        let inspected = V3HFSMCatalog.node(for: inspectedCode)
+        let activeSpec = activeCode.isEmpty ? inspected : V3HFSMCatalog.node(for: activeCode)
+        let nextAdvSet = Set(activeSpec.advTargets.map(\.to))
+        let nextRetSet = Set(activeSpec.retTargets.map(\.to))
+
+        VStack(alignment: .leading, spacing: 10) {
+            // Top Bar
+            HStack(spacing: 8) {
+                Text("🧭 偷車賣車狀態機即時流程圖（23 子狀態 · 4 步契約）")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.white)
+                if let liveHFSM {
+                    let badgeCol: Color = liveHFSM.isInterrupt ? .red : .mint
+                    Text("● LIVE \(liveHFSM.displayBadgeText)")
+                        .font(.system(size: 10.5, weight: .black, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(badgeCol.opacity(0.25))
+                        .foregroundColor(liveHFSM.isInterrupt ? .white : badgeCol)
+                        .cornerRadius(5)
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(badgeCol, lineWidth: 1))
+                } else {
+                    Text("⚪ 待命中（啟動 AI 後即時亮燈）")
+                        .font(.system(size: 10.0, weight: .semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.08))
+                        .foregroundColor(.secondary)
+                        .cornerRadius(5)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    followLive.toggle()
+                    if followLive && !activeCode.isEmpty { pinnedCode = activeCode }
+                } label: {
+                    Text(followLive ? "📡 跟隨即時狀態: ON" : "📌 手動檢視中（點回跟隨）")
+                        .font(.system(size: 10.5, weight: .bold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(followLive ? .mint : .orange)
+                .controlSize(.small)
+
+                Button("✕ 關閉") {
+                    isPresented = false
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            // Legend + Global Interrupts Strip
+            HStack(spacing: 8) {
+                Text("⚡ 全域中斷:")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundColor(.orange)
+                ForEach(V3HFSMCatalog.nodes(forPhase: 0)) { intNode in
+                    let isCurInt = (activeCode == intNode.code)
+                    let isSelInt = (inspectedCode == intNode.code)
+                    Button {
+                        followLive = false
+                        pinnedCode = intNode.code
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(intNode.code)
+                                .font(.system(size: 9.2, weight: .black, design: .monospaced))
+                            Text(intNode.name)
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(isCurInt ? Color.red.opacity(0.42) : (isSelInt ? Color.orange.opacity(0.24) : Color.white.opacity(0.06)))
+                        .foregroundColor(isCurInt ? .white : (isSelInt ? .orange : .white.opacity(0.82)))
+                        .cornerRadius(5)
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(isCurInt ? Color.red : (isSelInt ? Color.orange : Color.white.opacity(0.15)), lineWidth: isCurInt ? 1.5 : 0.8))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 10) {
+                    Text("● 執行中").foregroundColor(.cyan)
+                    Text("✓ 已完成").foregroundColor(.green)
+                    Text("→ 可前進").foregroundColor(.mint)
+                    Text("↩ 退回點").foregroundColor(.red)
+                }
+                .font(.system(size: 9.5, weight: .bold))
+            }
+
+            // 6-Column Stage x 23-Sub-State Interactive Flow Grid
+            HStack(alignment: .top, spacing: 8) {
+                ForEach(V3HFSMCatalog.stageTitles, id: \.phase) { st in
+                    let isCurPhase = (liveHFSM?.phase == st.phase)
+                    let phaseNodes = V3HFSMCatalog.nodes(forPhase: st.phase)
+                    let phaseDone = !isCurPhase && phaseNodes.contains(where: { completedSet.contains($0.code) })
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 4) {
+                            Text(isCurPhase ? "● \(st.title)" : (phaseDone ? "✓ \(st.title)" : st.title))
+                                .font(.system(size: 10.5, weight: .black))
+                                .foregroundColor(isCurPhase ? .cyan : (phaseDone ? .green : .white.opacity(0.82)))
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(isCurPhase ? Color.cyan.opacity(0.20) : (phaseDone ? Color.green.opacity(0.14) : Color.white.opacity(0.05)))
+                        .cornerRadius(5)
+
+                        ForEach(phaseNodes) { node in
+                            let isCur = (activeCode == node.code)
+                            let isDone = !isCur && completedSet.contains(node.code)
+                            let isInspected = (inspectedCode == node.code)
+                            let isNextAdv = !isCur && nextAdvSet.contains(node.code)
+                            let isNextRet = !isCur && nextRetSet.contains(node.code)
+                            let borderCol: Color = isCur ? .cyan
+                                : (isDone ? .green
+                                : (isNextAdv ? .mint.opacity(0.85)
+                                : (isNextRet ? .red.opacity(0.85)
+                                : (isInspected ? .yellow : Color.white.opacity(0.14)))))
+                            let bgCol: Color = isCur ? Color.cyan.opacity(0.22)
+                                : (isDone ? Color.green.opacity(0.14)
+                                : (isInspected ? Color.yellow.opacity(0.12) : Color(red: 0.068, green: 0.090, blue: 0.142)))
+
+                            Button {
+                                followLive = false
+                                pinnedCode = node.code
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2.5) {
+                                    HStack(spacing: 4) {
+                                        Text(node.code)
+                                            .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                                            .padding(.horizontal, 4.5)
+                                            .padding(.vertical, 1)
+                                            .background(isCur ? Color.cyan : (isDone ? Color.green : Color.white.opacity(0.12)))
+                                            .foregroundColor((isCur || isDone) ? .black : .white)
+                                            .cornerRadius(3.5)
+                                        Text(node.name)
+                                            .font(.system(size: 10.2, weight: .bold))
+                                            .foregroundColor(.white)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.80)
+                                        Spacer(minLength: 2)
+                                        if isCur {
+                                            Text("●").font(.system(size: 10, weight: .black)).foregroundColor(.cyan)
+                                        } else if isDone {
+                                            Text("✓").font(.system(size: 10, weight: .black)).foregroundColor(.green)
+                                        } else if isNextAdv {
+                                            Text("→").font(.system(size: 10, weight: .black)).foregroundColor(.mint)
+                                        } else if isNextRet {
+                                            Text("↩").font(.system(size: 10, weight: .black)).foregroundColor(.red)
+                                        }
+                                    }
+                                    Text(node.short)
+                                        .font(.system(size: 8.8))
+                                        .foregroundColor(.white.opacity(0.68))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(bgCol)
+                                .cornerRadius(6)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(borderCol, lineWidth: isCur ? 2.0 : (isInspected || isDone || isNextAdv || isNextRet ? 1.3 : 0.8))
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(Color(red: 0.048, green: 0.064, blue: 0.104))
+                    .cornerRadius(8)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(isCurPhase ? Color.cyan.opacity(0.75) : Color.white.opacity(0.10), lineWidth: isCurPhase ? 1.4 : 0.8))
+                }
+            }
+            .frame(minHeight: 330)
+
+            // Bottom: 4-Step Contract Inspector (Left) + Live Step-by-Step Transition History (Right)
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 6) {
+                        Text(inspected.code)
+                            .font(.system(size: 11, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.cyan)
+                            .foregroundColor(.black)
+                            .cornerRadius(4)
+                        Text(inspected.name)
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundColor(.white)
+                        if inspected.code == activeCode, let rsn = liveHFSM?.reason, !rsn.isEmpty {
+                            Text("· 即時原因: \(rsn)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.mint)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        ForEach(inspected.advTargets, id: \.to) { a in
+                            Button {
+                                followLive = false
+                                pinnedCode = a.to
+                            } label: {
+                                Text("→ \(a.to) \(a.why)")
+                                    .font(.system(size: 9.2, weight: .bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.18))
+                                    .foregroundColor(.mint)
+                                    .cornerRadius(4)
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.green.opacity(0.65), lineWidth: 0.8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        ForEach(inspected.retTargets, id: \.to) { r in
+                            Button {
+                                followLive = false
+                                pinnedCode = r.to
+                            } label: {
+                                Text("↩ \(r.to) \(r.why)")
+                                    .font(.system(size: 9.2, weight: .bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.red.opacity(0.18))
+                                    .foregroundColor(.red)
+                                    .cornerRadius(4)
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.red.opacity(0.65), lineWidth: 0.8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        hfsmContractBox(title: "① 偵測現在的狀態（ML → GPU 修飾）", bodyText: inspected.detect, tint: .cyan)
+                        hfsmContractBox(title: "② 有問題往哪退回（Retreat）", bodyText: inspected.retreat, tint: .red)
+                    }
+                    HStack(spacing: 8) {
+                        hfsmContractBox(title: "③ 動作輸出（CPU 決定）", bodyText: inspected.emit, tint: .blue)
+                        hfsmContractBox(title: "④ 偵測前進 → 往下走（Advance）", bodyText: inspected.advance, tint: .green)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .background(Color(red: 0.056, green: 0.075, blue: 0.118))
+                .cornerRadius(9)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.cyan.opacity(0.35), lineWidth: 1))
+
+                // Live Transition History Panel
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("📜 即時逐步切換紀錄（最近 24 步）")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Text("\(history.count) 步 · ✓\(completedSet.count)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.mint)
+                    }
+                    if history.isEmpty {
+                        Text("尚無狀態切換紀錄。啟動 AI 後，每次子狀態推進 / 退回 / 中斷將即時逐條顯示於此。")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                            .padding(.top, 8)
+                        Spacer(minLength: 0)
+                    } else {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(Array(history.enumerated().reversed()), id: \.offset) { idx, item in
+                                    let isRet = item.transition.lowercased() == "retreat"
+                                    let isInt = item.transition.lowercased() == "interrupt"
+                                    let tagCol: Color = isInt ? .orange : (isRet ? .red : .green)
+                                    let arrow = item.from.isEmpty ? "起點 \(item.to)" : "\(item.from) \(isRet ? "↩" : (isInt ? "⚡" : "→")) \(item.to)"
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 4) {
+                                            Text("#\(idx + 1) \(arrow)")
+                                                .font(.system(size: 9.8, weight: .black, design: .monospaced))
+                                                .foregroundColor(.white)
+                                            Spacer()
+                                            Text(isInt ? "中斷" : (isRet ? "退回" : "前進"))
+                                                .font(.system(size: 8.5, weight: .bold))
+                                                .padding(.horizontal, 4.5)
+                                                .padding(.vertical, 1)
+                                                .background(tagCol.opacity(0.22))
+                                                .foregroundColor(tagCol)
+                                                .cornerRadius(3.5)
+                                        }
+                                        if !item.reason.isEmpty {
+                                            Text(item.reason)
+                                                .font(.system(size: 9.0))
+                                                .foregroundColor(.white.opacity(0.75))
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    .padding(6)
+                                    .background(Color(red: 0.038, green: 0.052, blue: 0.084))
+                                    .cornerRadius(5)
+                                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(tagCol.opacity(0.32), lineWidth: 0.7))
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(width: 310, alignment: .topLeading)
+                .frame(maxHeight: 205)
+                .background(Color(red: 0.056, green: 0.075, blue: 0.118))
+                .cornerRadius(9)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.14), lineWidth: 0.9))
+            }
+        }
+        .padding(14)
+        .frame(minWidth: 1120, minHeight: 670)
+        .background(Color(red: 0.034, green: 0.047, blue: 0.076))
+    }
+
+    private func hfsmContractBox(title: String, bodyText: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 9.8, weight: .bold))
+                .foregroundColor(tint)
+            Text(bodyText)
+                .font(.system(size: 10.0))
+                .foregroundColor(.white.opacity(0.88))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, minHeight: 62, alignment: .topLeading)
+        .background(Color(red: 0.036, green: 0.049, blue: 0.080))
+        .cornerRadius(6)
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(tint.opacity(0.38), lineWidth: 0.8))
     }
 }
