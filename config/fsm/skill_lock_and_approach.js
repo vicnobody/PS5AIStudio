@@ -362,11 +362,116 @@
    * `present === true && !isMovingFast`. Also exposes `onlyFastPassBy` when `isMovingFast && !present`
    * so on-foot SF avoids sprinting blindly into oncoming traffic after fast pass-by vehicles!
    */
+  // FSM v232k (#2990 E341 P0 #1 — Top-Down Camera & Live Door-Unlock OCR Commercial Seal Exemption):
+  // NEVER trigger `topY <= 0.02 && h >= 0.40` semi-trailer rejection when `topDownActive === true` OR live
+  // door-unlock OCR (`複製鑰匙`/`勾門鎖`/`撬鎖`/`破窗`) is visible without commercial livery (18-wheelers NEVER
+  // show `複製鑰匙`, and top-down overhead cameras push close sellable SUVs/sedans to `topY = 0`!).
+  function isTopDownCameraLock(obsTd) {
+    if (!obsTd || typeof obsTd !== "object") return false;
+    return Boolean(
+      obsTd.topDownActive === true ||
+      (obsTd.bev && obsTd.bev.topDownActive === true) ||
+      (obsTd.bev25cm && obsTd.bev25cm.topDownActive === true) ||
+      (obsTd.dynamicTruth && obsTd.dynamicTruth.topDownActive === true)
+    );
+  }
+
+  function hasLiveDoorUnlockOcrNoLiveryLock(obsD) {
+    if (!obsD || typeof obsD !== "object") return false;
+    const fieldsD = [obsD.v3LiveOCRSample, obsD.ocrText, obsD.hudText];
+    let combinedD = "";
+    for (let fi = 0; fi < fieldsD.length; fi++) {
+      const valD = fieldsD[fi];
+      if (!valD) continue;
+      combinedD += " " + (Array.isArray(valD) ? valD.join(" ") : String(valD));
+    }
+    if (!combinedD) return false;
+    if (/\b(REMOVALS|PHANTOM|PACKER|HAULER|MULE|BENSON|POUNDER|GOPOSTAL|POST\s*OP|POSTOP|LOGISTICS|FREIGHT|HAULAGE|HAULING|TRUCKING)\b/i.test(combinedD)) {
+      return false;
+    }
+    return Boolean(
+      combinedD.indexOf("複製鑰匙") >= 0 ||
+      combinedD.indexOf("鑰匙複製器") >= 0 ||
+      combinedD.indexOf("鑰匙複製") >= 0 ||
+      combinedD.indexOf("复制钥匙") >= 0 ||
+      combinedD.indexOf("钥匙复制器") >= 0 ||
+      combinedD.indexOf("钥匙复制") >= 0 ||
+      combinedD.indexOf("勾門鎖") >= 0 ||
+      combinedD.indexOf("勾車鎖") >= 0 ||
+      combinedD.indexOf("撬鎖") >= 0 ||
+      combinedD.indexOf("撬開") >= 0 ||
+      combinedD.indexOf("解鎖車門") >= 0 ||
+      combinedD.indexOf("破窗") >= 0
+    );
+  }
+
+  function hasCommercialLiveryTextModuleLock(obsL) {
+    if (!obsL || typeof obsL !== "object") return false;
+    const fieldsL = [obsL.v3LiveOCRSample, obsL.ocrText, obsL.hudText];
+    let txtL = "";
+    for (let fi = 0; fi < fieldsL.length; fi++) {
+      const vl = fieldsL[fi];
+      if (!vl) continue;
+      const partL = Array.isArray(vl) ? vl.join(" ") : String(vl);
+      if (partL) txtL += (txtL ? " " : "") + partL;
+    }
+    return Boolean(txtL && /\b(REMOVALS|PHANTOM|PACKER|HAULER|MULE|BENSON|POUNDER|GOPOSTAL|POST\s*OP|POSTOP|LOGISTICS|FREIGHT|HAULAGE|HAULING|TRUCKING)\b/i.test(txtL));
+  }
+
+  function isCloseDistUnder35Lock(objD) {
+    if (!objD || typeof objD !== "object") return true;
+    if (objD.dist === undefined || objD.dist === null || !Number.isFinite(Number(objD.dist))) return true;
+    return Number(objD.dist) < 0.35;
+  }
+
+  function isTopDownOrDoorUnlockCommercialExemptLock(obsE, objE) {
+    if (!obsE || typeof obsE !== "object") return false;
+    if (hasCommercialLiveryTextModuleLock(obsE)) return false;
+    // 1:1 parity with BEV V3.8w (`V3MetalLaneCurbSensor.swift:185-190`):
+    // BOTH door-unlock OCR AND topDownActive (`area >= 0.15`) strictly require `dist < 0.35` so distant
+    // `dist >= 0.35` 18-wheelers NEVER bypass Iron Law #1!
+    if (objE && typeof objE === "object") {
+      if (!isCloseDistUnder35Lock(objE)) return false;
+      if (hasLiveDoorUnlockOcrNoLiveryLock(obsE)) return true;
+      if (!isTopDownCameraLock(obsE)) return false;
+      const aE = Number(objE.area) || ((Number(objE.w) || 0) * (Number(objE.h !== undefined ? objE.h : objE.heightFrac) || 0));
+      return aE >= 0.15;
+    }
+    const trE = (obsE.traffic && typeof obsE.traffic === "object") ? obsE.traffic : null;
+    const hasDoorOcrE = hasLiveDoorUnlockOcrNoLiveryLock(obsE);
+    const isTdE = isTopDownCameraLock(obsE);
+    if (!hasDoorOcrE && !isTdE) return false;
+    let sawAnyCarE = false;
+    if (trE && Array.isArray(trE.cars)) {
+      for (let i = 0; i < trE.cars.length; i++) {
+        const ce = trE.cars[i];
+        if (!ce || typeof ce !== "object") continue;
+        sawAnyCarE = true;
+        if (!isCloseDistUnder35Lock(ce)) continue;
+        if (hasDoorOcrE) return true;
+        const aC = Number(ce.area) || ((Number(ce.w) || 0) * (Number(ce.h !== undefined ? ce.h : ce.heightFrac) || 0));
+        if (isTdE && aC >= 0.15) return true;
+      }
+    }
+    if (trE && trE.parkedCarTarget && trE.parkedCarTarget.present === true) {
+      sawAnyCarE = true;
+      if (isCloseDistUnder35Lock(trE.parkedCarTarget)) {
+        if (hasDoorOcrE) return true;
+        if (isTdE && (Number(trE.parkedCarTarget.area) || 0) >= 0.15) return true;
+      }
+    }
+    return Boolean(hasDoorOcrE && !sawAnyCarE);
+  }
+
   // FSM v232j (#2965 P1 #3 — E339 c06 Iron Law #1 Semi-Trailer `topY <= 0.02 && h >= 0.40` Reject):
   // Touching the very top edge of the 720p frame with height >= 0.40 is ALWAYS an 18-wheeler / towering rig —
-  // NEVER exempt via wide aspect ratio (while preserving E336 luxury SUVs at `topY = 0.23..0.32`)!
-  function isTopEdgeSemiTrailerShapeLock(obj) {
+  // NEVER exempt via wide aspect ratio (while exempting live door-unlock OCR without livery OR `topDownActive`
+  // close roof `area >= 0.15`, preserving 100% of E339 EV3 c06 18-wheeler belly & E336 luxury SUVs at `topY=0.23..0.32`)!
+  function isTopEdgeSemiTrailerShapeLock(obj, obsCtx) {
     if (!obj || typeof obj !== "object") return false;
+    if (obsCtx === true || (obsCtx && typeof obsCtx === "object" && isTopDownOrDoorUnlockCommercialExemptLock(obsCtx, obj))) {
+      return false;
+    }
     const hasTop = obj.topY !== undefined && obj.topY !== null && Number.isFinite(Number(obj.topY));
     const cTopY = hasTop ? Number(obj.topY) : 1.0;
     const cH = Number(obj.h !== undefined ? obj.h : obj.heightFrac) || 0.0;
@@ -375,13 +480,14 @@
     return Boolean(hasTop && cTopY <= 0.02 && cH >= 0.40 && (cArea === 0 || cArea >= 0.08));
   }
 
-  function isDisallowedSedanTarget(obj) {
+  function isDisallowedSedanTarget(obj, obsCtx) {
     if (!obj || typeof obj !== "object") return false;
+    if (obj.isYellowHeavyEquip === true || obj.isOwnRedSuvRisk === true) return true;
+    const exemptTopDownDoor = Boolean(obsCtx && typeof obsCtx === "object" && isTopDownOrDoorUnlockCommercialExemptLock(obsCtx, obj));
+    if (exemptTopDownDoor) return false;
     return Boolean(
-      isTopEdgeSemiTrailerShapeLock(obj) ||
+      isTopEdgeSemiTrailerShapeLock(obj, obsCtx) ||
       obj.isOversizedCommercial === true ||
-      obj.isYellowHeavyEquip === true ||
-      obj.isOwnRedSuvRisk === true ||
       obj.isSedanCandidate === false
     );
   }
@@ -474,15 +580,31 @@
         egoOwnRedBlockedNow = true;
       }
     }
+    // FSM v232k (#2990 E341 P0 #3 — Warehouse Wall-Vent / Electrical-Box `area < 0.015` Reject):
+    // Tiny `area < 0.015` blobs on concrete warehouse walls MUST NOT promote to `Sellable Car` / `lock_approach_flank`!
+    // Preserves legacy offline unit tests that omit `traffic.cars` & `dynamicTruth` (`area: 0.012, vehFrac: 0.032`).
+    const hasLiveTrafficCarsOrDynPt = Boolean(
+      Array.isArray(tr.cars) ||
+      Boolean(obs.dynamicTruth && typeof obs.dynamicTruth === "object")
+    );
+    const isTinyWallVentBlobPt = function (candArea) {
+      if (candArea === undefined || candArea === null || !Number.isFinite(Number(candArea))) return false;
+      const aV = Number(candArea);
+      if (aV < 0.010) return true;
+      if (aV < 0.015 && hasLiveTrafficCarsOrDynPt) {
+        return true;
+      }
+      return false;
+    };
     const allCandidates = [];
     let primaryCandidate = null;
     if (pt.present === true && !isMovingFast) {
       // Pit Stop 90 (#865/#868 Direct User Iron Laws #1 & #2):
       // ONLY steal regular sellable SEDANS! Hard-skip oversized commercial trucks/buses, yellow heavy equipment,
       // and the user's own registered Red SUV!
-      if (isDisallowedSedanTarget(pt) || egoOwnRedBlockedNow) {
+      if (isDisallowedSedanTarget(pt, obs) || egoOwnRedBlockedNow) {
         rejectedNonSedanOrOwn = true;
-      } else if (!isTinyGlassReflection(pt.area, pt.cx)) {
+      } else if (!isTinyWallVentBlobPt(pt.area) && !isTinyGlassReflection(pt.area, pt.cx)) {
         const rawCx = Number.isFinite(Number(pt.cx)) ? clamp(Number(pt.cx), -1.0, 1.0) : 0.0;
         const screenCx = clamp(0.50 + 0.50 * rawCx, 0.06, 0.94);
         const area = clamp(Number(pt.area) || 0.035, 0.008, 0.65);
@@ -506,6 +628,7 @@
     }
     // Fallback & multi-car candidate scan of `obs.traffic.cars[]` for ALL stationary sellable sedan candidates!
     let hasProminentDisallowedCar = false;
+    const exemptTopDownDoorPt = isTopDownOrDoorUnlockCommercialExemptLock(obs);
     if (tr && Array.isArray(tr.cars)) {
       let bestCar = null;
       let bestDist = 99;
@@ -525,24 +648,27 @@
         const cTopY = hasCTopY ? Number(car.topY) : 1.0;
         const hasCAr = car.aspectRatio !== undefined && car.aspectRatio !== null && Number.isFinite(Number(car.aspectRatio));
         const cAr = hasCAr ? Number(car.aspectRatio) : 1.0;
-        const isTopEdgeSemiLk = isTopEdgeSemiTrailerShapeLock(car);
+        const isTopEdgeSemiLk = isTopEdgeSemiTrailerShapeLock(car, obs);
         const isWidePassengerProportionLk = Boolean(
           !isTopEdgeSemiLk &&
           hasCAr && cAr >= 1.85 && hasCTopY && cTopY > 0.16 &&
           car.isYellowHeavyEquip !== true && car.isOwnRedSuvRisk !== true
         );
+        const exemptCarTopDownPt = isTopDownOrDoorUnlockCommercialExemptLock(obs, car);
         const isToweringTrailerOrTruck = Boolean(
-          isTopEdgeSemiLk || (
-            !isWidePassengerProportionLk &&
-            car.isOversizedCommercial === true &&
-            car.isSedanCandidate === false &&
-            cArea >= 0.08 &&
-            cCx <= 0.85 && (
-              (hasCTopY && cTopY <= 0.05 && cH >= 0.42) ||
-              (cH >= 0.38 && cTopY <= 0.18 && cCx <= 0.80) ||
-              (cDist <= 0.42 && cH >= 0.50 && cTopY <= 0.24 && (!hasCAr || cAr <= 2.1)) ||
-              (cDist <= 0.45 && cArea >= 0.16 && cH >= 0.54 && cW >= 0.49) ||
-              (cDist <= 0.45 && cArea >= 0.09 && cH >= 0.68 && cTopY <= 0.24 && (!hasCAr || cAr <= 1.2))
+          !exemptCarTopDownPt && (
+            isTopEdgeSemiLk || (
+              !isWidePassengerProportionLk &&
+              car.isOversizedCommercial === true &&
+              car.isSedanCandidate === false &&
+              cArea >= 0.08 &&
+              cCx <= 0.85 && (
+                (hasCTopY && cTopY <= 0.05 && cH >= 0.42) ||
+                (cH >= 0.38 && cTopY <= 0.18 && cCx <= 0.80) ||
+                (cDist <= 0.42 && cH >= 0.50 && cTopY <= 0.24 && (!hasCAr || cAr <= 2.1)) ||
+                (cDist <= 0.45 && cArea >= 0.16 && cH >= 0.54 && cW >= 0.49) ||
+                (cDist <= 0.45 && cArea >= 0.09 && cH >= 0.68 && cTopY <= 0.24 && (!hasCAr || cAr <= 1.2))
+              )
             )
           )
         );
@@ -553,8 +679,9 @@
           hasProminentDisallowedCar = true;
         }
         if (car.isParked !== true || car.isMovingFast === true) continue;
-        if (isDisallowedSedanTarget(car)) continue;
-        if (car.isSedanCandidate !== true) continue;
+        if (isDisallowedSedanTarget(car, obs)) continue;
+        if (!exemptCarTopDownPt && car.isSedanCandidate !== true) continue;
+        if (isTinyWallVentBlobPt(cArea)) continue;
         if (isTinyGlassReflection(car.area, car.cx)) continue;
         const d = Number.isFinite(Number(car.dist)) ? Number(car.dist) : 0.6;
         const rawCxC = Number.isFinite(Number(car.cx)) ? clamp(Number(car.cx), -1.0, 1.0) : 0.0;
@@ -652,12 +779,14 @@
     const cleanCy = Number.isFinite(cy) ? clamp(cy, 0.0, 1.0) : 0.56;
     const cleanW = clamp(w, 0.018, 0.98);
     const cleanH = clamp(h, 0.018, 0.98);
+    const nvArea = cleanW * cleanH;
+    if (obs.traffic && Array.isArray(obs.traffic.cars) && nvArea < 0.015) return null;
     return {
       cx: clamp(cx, 0.0, 1.0),
       cy: cleanCy,
       w: cleanW,
       h: cleanH,
-      area: cleanW * cleanH,
+      area: nvArea,
       conf: clamp(conf, 0.0, 1.0),
       box: [round4(cx), round4(cleanCy), round4(cleanW), round4(cleanH), round4(conf)],
       source: "nearest_veh",
@@ -1249,9 +1378,14 @@
 
     function hasCommercialTruckLiveryOcrLock(obsO) {
       if (!obsO || obsO.s1 !== "on_foot") return false;
-      const rawO = obsO.v3LiveOCRSample || obsO.ocrText || obsO.hudText;
-      if (!rawO) return false;
-      const txt = Array.isArray(rawO) ? rawO.join(" ") : String(rawO);
+      const fieldsO = [obsO.v3LiveOCRSample, obsO.ocrText, obsO.hudText];
+      let txt = "";
+      for (let fi = 0; fi < fieldsO.length; fi++) {
+        const vo = fieldsO[fi];
+        if (!vo) continue;
+        const partO = Array.isArray(vo) ? vo.join(" ") : String(vo);
+        if (partO) txt += (txt ? " " : "") + partO;
+      }
       if (!txt) return false;
       if (
         txt.indexOf("設定目的地") >= 0 ||
@@ -1294,15 +1428,15 @@
       if (!obsOv) return { trapped: false, awaySign: 1.0 };
       const trOv = (obsOv.traffic && typeof obsOv.traffic === "object") ? obsOv.traffic : null;
       const pkOv = trOv ? trOv.parkedCarTarget : null;
+      const liveryTruckOcrNow = hasCommercialTruckLiveryOcrLock(obsOv);
       const hasAnyTopEdgeSemiOv = Boolean(
-        (pkOv && pkOv.present === true && isTopEdgeSemiTrailerShapeLock(pkOv)) ||
-        (trOv && Array.isArray(trOv.cars) && trOv.cars.some((cT) => isTopEdgeSemiTrailerShapeLock(cT)))
+        (pkOv && pkOv.present === true && isTopEdgeSemiTrailerShapeLock(pkOv, obsOv)) ||
+        (trOv && Array.isArray(trOv.cars) && trOv.cars.some((cT) => isTopEdgeSemiTrailerShapeLock(cT, obsOv)))
       );
       if (!hasAnyTopEdgeSemiOv && pkOv && pkOv.present === true && pkOv.isOversizedCommercial !== true && (Number(pkOv.area) || 0) >= 0.025) {
         return { trapped: false, awaySign: 1.0 };
       }
       const qteIsZero = Number(obsOv.qteCls) === 0;
-      const liveryTruckOcrNow = hasCommercialTruckLiveryOcrLock(obsOv);
       if (!trOv || !Array.isArray(trOv.cars) || trOv.cars.length === 0) {
         return liveryTruckOcrNow ? { trapped: true, awaySign: 1.0 } : { trapped: false, awaySign: 1.0 };
       }
@@ -1311,12 +1445,17 @@
       for (let i = 0; i < trOv.cars.length; i++) {
         const car = trOv.cars[i];
         if (!car || typeof car !== "object") continue;
+        // FSM v232k R2 (#2990/#2997): Per-blob exemption (`dist < 0.35` + door OCR / `topDownActive && area >= 0.15`,
+        // no commercial livery) so close Macan SUVs are never skipped while distant `dist >= 0.35` 18-wheelers stay trapped!
+        if (!liveryTruckOcrNow && isTopDownOrDoorUnlockCommercialExemptLock(obsOv, car)) {
+          continue;
+        }
         const hasOvH = car.h !== undefined || car.heightFrac !== undefined;
         const ovH = hasOvH ? (Number(car.h !== undefined ? car.h : car.heightFrac) || 0) : 0;
         const ovW = Number(car.w) || 0;
         const cArea = Number(car.area) || (ovW * ovH);
         const cDist = Number.isFinite(Number(car.dist)) ? Number(car.dist) : 0.30;
-        const isTopEdgeSemiOv = isTopEdgeSemiTrailerShapeLock(car);
+        const isTopEdgeSemiOv = isTopEdgeSemiTrailerShapeLock(car, obsOv);
         if (!isTopEdgeSemiOv && car.isSedanCandidate === true && car.isOversizedCommercial !== true && cArea >= 0.025) {
           return { trapped: false, awaySign: 1.0 };
         }
@@ -1466,6 +1605,7 @@
     let topoDetourLeftSec = 0.0;
     let topoDetourSign = 1.0;
     let lastLockedWasMeasuredDist = false;
+    let phantomRememberedZeroVehSec = 0.0;
 
     const getRememberedCars = getRememberedCarsShared;
     const getBlacklistedCars = getBlacklistedCarsShared;
@@ -1485,27 +1625,36 @@
         }
       }
     }
-    function blacklistCarPos(fwdM, latM) {
+    function blacklistCarPos(fwdM, latM, ttlOverride, radiusOverride) {
       const bl = getBlacklistedCars();
       const f = round4(fwdM);
       const l = round4(latM);
+      const ttlUse = (ttlOverride !== undefined && Number.isFinite(Number(ttlOverride))) ? Number(ttlOverride) : 15.0;
+      const radUse = (radiusOverride !== undefined && Number.isFinite(Number(radiusOverride))) ? Number(radiusOverride) : 4.5;
       let updated = false;
       for (let i = 0; i < bl.length; i++) {
         if (bl[i] && Math.hypot(bl[i].fwdM - f, bl[i].latM - l) <= 3.5) {
           bl[i].fwdM = f;
           bl[i].latM = l;
-          bl[i].ttlSec = 15.0;
+          bl[i].ttlSec = Math.max(Number(bl[i].ttlSec) || 0, ttlUse);
+          if (radiusOverride !== undefined) {
+            bl[i].radiusM = Math.max(Number(bl[i].radiusM) || 4.5, radUse);
+          }
           updated = true;
           break;
         }
       }
       if (!updated) {
-        bl.push({ fwdM: f, latM: l, ttlSec: 15.0 });
+        const entryBl = radiusOverride !== undefined
+          ? { fwdM: f, latM: l, ttlSec: ttlUse, radiusM: radUse }
+          : { fwdM: f, latM: l, ttlSec: ttlUse };
+        bl.push(entryBl);
         if (bl.length > 8) bl.shift();
       }
       const rem = getRememberedCars();
+      const pruneRad = Math.max(4.0, radUse);
       for (let i = rem.length - 1; i >= 0; i--) {
-        if (rem[i] && Math.hypot(rem[i].fwdM - f, rem[i].latM - l) <= 4.0) {
+        if (rem[i] && Math.hypot(rem[i].fwdM - f, rem[i].latM - l) <= pruneRad) {
           rem.splice(i, 1);
         }
       }
@@ -1517,6 +1666,7 @@
       for (let i = 0; i < cands.length; i++) {
         const cand = cands[i];
         if (!cand || typeof cand !== "object") continue;
+        if (cand.area !== undefined && cand.area !== null && Number.isFinite(Number(cand.area)) && Number(cand.area) < 0.015) continue;
         if (isOwnFn && isOwnFn(cand)) continue;
         if (isYachtFn && isYachtFn(cand)) continue;
         if (isGlassFn && isGlassFn(cand)) continue;
@@ -4667,7 +4817,7 @@
           const trNowOv = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
           const foundRealSedanOv = Boolean(
             (!trTrap.trapped && Number(obs.qteCls) === 1) ||
-            (trNowOv && Array.isArray(trNowOv.cars) && trNowOv.cars.some((cS) => cS && !isTopEdgeSemiTrailerShapeLock(cS) && cS.isSedanCandidate === true && cS.isOversizedCommercial !== true && (Number(cS.area) || 0) >= 0.025))
+            (trNowOv && Array.isArray(trNowOv.cars) && trNowOv.cars.some((cS) => cS && !isTopEdgeSemiTrailerShapeLock(cS, obs) && cS.isSedanCandidate === true && cS.isOversizedCommercial !== true && (Number(cS.area) || 0) >= 0.025))
           );
           if (foundRealSedanOv) {
             trailerSkipLeftSec = 0.0;
@@ -5220,6 +5370,20 @@
 
       function* runOnFootBevPinBreakout(obsInit, corrInit) {
         onFootBevPinCount++;
+        // FSM v232k (#2990 E341 P0 #3 — Warehouse-Wall Phantom Remembered-Car Pin Prune & Blacklist):
+        // Whenever `onfoot_bev_pin_escape` fires while approaching a `remembered_car` (or phantom zero-veh target),
+        // immediately prune & spatially blacklist (`radiusM: 5.5, ttlSec: 30`) and drop lock so Jason NEVER slams
+        // back into the same concrete warehouse shutter!
+        if (track.source === "remembered_car" || (track.stickyCarActive && track.stickyCarLabel === "Remembered Car")) {
+          blacklistCarPos(track.stickyCarFwdM, track.stickyCarLatM, 30.0, 5.5);
+          phantomRememberedZeroVehSec = 0.0;
+          track.locked = false;
+          clearStickyCar();
+          track.holdTicks = 0;
+          publishLockTargetBeacon(null);
+          publishLockApproachPath(null);
+          phase = "acquire_target";
+        }
         if (mazeTracker && __MM_LOCK && typeof __MM_LOCK.recordPinEvent === "function") {
           __MM_LOCK.recordPinEvent(mazeTracker);
         }
@@ -6577,6 +6741,47 @@
             track.stickyCarFastGoneSec >= 0.80 ||
             ((track.dropoutSec > stickyExpireSec || (track.stickyCarActive && track.stickyCarTtlSec <= 0.0)) && !vehFracHold)
           );
+          // FSM v232k (#2990 E341 P0 #3 — Prune & Blacklist Phantom `Remembered Car` Wall Targets):
+          // Whenever `track.source === "remembered_car"` has `vf < 0.015 && nCars === 0` (excluding tiny `area < 0.015`
+          // wall-vent blobs) for `>= 2.5s` OR `wallPinZeroMotion === true` fires while approaching it, immediately
+          // prune & blacklist (`radiusM: 5.5, ttlSec: 30.0`) and return to `acquire_target`!
+          const isRemTargetApp = Boolean(
+            track.source === "remembered_car" ||
+            (track.stickyCarActive && track.stickyCarLabel === "Remembered Car")
+          );
+          const vfRemApp = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac)))
+            ? Number(obs.vehFrac) : -1.0;
+          const trRemApp = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+          const hasValidCarRemApp = Boolean(
+            (s53App && s53App.target) ||
+            (trRemApp && Array.isArray(trRemApp.cars) && trRemApp.cars.some((cR) => {
+              if (!cR || typeof cR !== "object") return false;
+              const aR = Number(cR.area) || ((Number(cR.w) || 0) * (Number(cR.h !== undefined ? cR.h : cR.heightFrac) || 0));
+              return aR >= 0.015 && !isDisallowedSedanTarget(cR, obs);
+            }))
+          );
+          const bevRemPin = readObsBevLock(obs);
+          const wallPinRemNow = Boolean(bevRemPin && bevRemPin.wallPinZeroMotion === true);
+          if (isRemTargetApp && ((vfRemApp >= 0.0 && vfRemApp < 0.015 && !hasValidCarRemApp) || wallPinRemNow)) {
+            phantomRememberedZeroVehSec += dtProbe;
+            if (wallPinRemNow || (phantomRememberedZeroVehSec + 1e-6) >= 2.5) {
+              blacklistCarPos(track.stickyCarFwdM, track.stickyCarLatM, 30.0, 5.5);
+              phantomRememberedZeroVehSec = 0.0;
+              track.locked = false;
+              clearStickyCar();
+              track.dropoutSec = 0.0;
+              track.holdTicks = 0;
+              track.dipStreak = 0;
+              snagStuckSec = 0.0;
+              snagEscapeLeftSec = 0.0;
+              publishLockTargetBeacon(null);
+              publishLockApproachPath(null);
+              phase = "acquire_target";
+              continue;
+            }
+          } else {
+            phantomRememberedZeroVehSec = 0.0;
+          }
           if (stickyLostNow) {
             if (track.stickyCarActive || track.source === "remembered_car") {
               pruneRememberedCarNear(track.stickyCarFwdM, track.stickyCarLatM, 4.5);

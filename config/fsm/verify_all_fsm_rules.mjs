@@ -40747,6 +40747,165 @@ test("FSM v232j (#2965 E339): (1) 5c-2 wheelspin spike never wipes triedPlaybook
   }
 });
 
+test("FSM v232k (#2990 E341): (1) topDownActive & live door-unlock OCR exempt close Porsche Macan SUV from topY<=0.02 commercial seal while preserving E339 semi-trailer & livery veto, (2) post-(R) lockpick_hold_peak canopy topDown runs K6-clean r2/l2 vehicle probe before returning steal_not_seated, (3) tiny area<0.015 wall-vent blobs rejected & phantom Remembered Car pruned+blacklisted (30s/5.5m) on 2.5s zero-veh or wallPinZeroMotion, (4) tight courtyard 5b capped r2<=0.36 + wide open-gap sweep at >=4 cycles + 5d bailout at >=6 cycles!", () => {
+  // (1) Porsche Macan SUV (`topY=0, h=0.681, isOversizedCommercial=true`) with `複製鑰匙` OCR & `topDownActive=true` NOT vetoed!
+  {
+    const hM = createHost({ matcher: () => 0.0 });
+    hM.start("steal_car", { justDockedAtDoor: true, skipWake: true, holdTriSec: 0.4, holdSettleSec: 0.2 });
+    let triM = 0, vetoM = false;
+    for (let k = 0; k < 20; k++) {
+      const r = hM.tick(makeObs({
+        dt: 0.05, s1: "on_foot", topDownActive: k >= 10, qteCls: 1, vehFrac: 0.40,
+        v3LiveOCRSample: k < 10 ? ["複製鑰匙", "◎ 破窗"] : [],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0, cars: [{ cx: -0.27, topY: 0, w: 0.727, h: 0.681, area: 0.369, dist: 0.156, aspectRatio: 1.898, isOversizedCommercial: true, isSedanCandidate: false }] },
+      }));
+      if (r.done) { if (r.result && r.result.unsellableCommercialVetoed) vetoM = true; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) triM++;
+    }
+    assert.equal(vetoM, false, "Macan SUV with door-unlock OCR / topDownActive MUST NOT commercial-veto");
+    assert.ok(triM >= 1, `Macan SUV must emit triangle boarding ticks, got ${triM}`);
+  }
+
+  // (2) Post-(R) `lockpick_hold_peak` canopy top-down `r2` -> `l2` probe recovers seated car instead of `steal_not_seated`!
+  {
+    const hC = createHost({
+      matcher: () => 0.0,
+      extraScripts: [
+        `registerSkill("qte_lockpick", function* () {
+           yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "lockpick_hold_peak" };
+           return { ok: true, reason: "unlocked", heldPeakOnce: true };
+         });`,
+      ],
+    });
+    hC.start("steal_car", { justDockedAtDoor: true, skipWake: true, holdTriSec: 0.1, holdSettleSec: 0.05, postLockpickBoardSec: 0.0, postLockpickHotwireSec: 0.0 });
+    let sawFwd = 0, sawRev = 0, resC = null;
+    for (let k = 0; k < 150; k++) {
+      const movedRev = sawRev >= 3;
+      const r = hC.tick(makeObs({
+        dt: 0.05, s1: "on_foot", topDownActive: true, engineRunning: false, vehFrac: 0.07,
+        minimapDiff: movedRev ? 1.2 : 0.05, flowMagMean: movedRev ? 0.025 : 0.001, motion: movedRev ? 3.0 : 0.05,
+        bev: { bestFwdClearM: 1.5, frontStaticMax: 0.90, pitchDeg: -42.0 },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false }, cars: [] },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: movedRev, physSpeedMps: movedRev ? 3.0 : 0.0, physBestClearM: 1.5 },
+      }));
+      if (r.done) { resC = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05), "0% r2+l2 in canopy probe");
+      if (r.action.tag === "pos:seated_vehicle_probe_fwd") sawFwd++;
+      if (r.action.tag === "pos:seated_vehicle_probe_rev" && Number(r.action.l2 || 0) >= 0.80) sawRev++;
+    }
+    assert.ok(sawRev >= 3 && resC && resC.ok === true && resC.reason === "car_stolen", `canopy probe must reverse out and return car_stolen, got rev=${sawRev}, res=${JSON.stringify(resC)}`);
+  }
+
+  // (3) Tiny `area < 0.015` wall-vent blobs rejected & phantom `Remembered Car` pruned + blacklisted (30s / 5.5m) on >=2.5s zero-veh!
+  {
+    const hW = createHost({ matcher: () => 0.0 });
+    hW.sandbox.__FSM_REMEMBERED_CARS__ = [{ fwdM: 3.0, latM: 0.0, distM: 3.0, area: 0.05, ttlSec: 50.0, label: "Remembered Car" }];
+    hW.start("lock_and_approach_target", { timeoutSec: 6.0, enableDepthDipLock: false });
+    for (let k = 0; k < 58; k++) {
+      const r = hW.tick(makeObs({
+        dt: 0.05, s1: "on_foot", qteCls: 0, vehFrac: 0.002, roadFrac: 0.15, motion: 1.0, minimapDiff: 1.5, flowMagMean: 0.02,
+        corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+        corridorRoad9: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: true, area: 0.004, cx: 0.3, dist: 0.5, isSedanCandidate: true }, cars: [{ area: 0.004, cx: 0.3, dist: 0.5, isParked: true, isSedanCandidate: true }] },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: true, physSpeedMps: 1.2, physBestClearM: 7.5 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    const blW = hW.sandbox.__FSM_BLACKLISTED_CARS__ || [];
+    assert.equal((hW.sandbox.__FSM_REMEMBERED_CARS__ || []).length, 0, "phantom Remembered Car MUST be pruned after >=2.5s zero-veh");
+    assert.ok(blW.some((b) => b && b.ttlSec >= 27.0 && b.radiusM >= 5.5), "phantom Remembered Car MUST be blacklisted >=30s / >=5.5m");
+  }
+
+  // (4) Courtyard 5b speed cap <=0.36 + wide open-gap sweep at >=4 cycles + 5d bailout at >=6 cycles
+  {
+    const hCy = createHost({ matcher: () => 0.0 });
+    hCy.sandbox.__V231_BOLD_EXIT_STATE__ = {
+      boldRevLeftSec: 0, boldRevDir: -1, boldTurnoutLeftSec: 0, boldRevCooldownSec: 0, boldRevAltSign: 1,
+      boldConsecStuckCount: 2, boldCommittedRevDir: -1, boldRevSteerMag: 0.85, boldSinceLastUnstuckSec: 0,
+      boldCleanMovingSec: 0, boldExitToRoadSec: 5.0, boldExitToRoadTotalSec: 0.0, boldExitRoadCleanSec: 0,
+      boldExitToRoadDir: 1, bayHomingBridgeSec: 0, bayHomingLastNavSteer: 0,
+    };
+    hCy.sandbox.__V232_STUCK_ROUTER__ = {
+      activePlaybook: null, callerCode: "5b", playbookElapsedSec: 0, playbookDurSec: 0, playbookDir: -1, playbookDispM: 0,
+      triedPlaybooks: [], failedRounds: 0, rollingSteerEma: 0, rollingSpeedMps: 0, rollingLeftM: 4, rollingRightM: 4,
+      cleanCruiseSec: 0, cleanCruiseDispM: 0, clockSec: 18.0, recent5cTimes: [], tiltedBeachedSec: 0, barrier5bHandoffActive: false,
+      since5c4EndSec: 0.5,
+      courtyard5c4Events: [{ t: 2, distM: 348 }, { t: 6, distM: 345 }, { t: 10, distM: 342 }, { t: 14, distM: 340 }],
+      courtyardSweepSign: -1,
+    };
+    hCy.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, exitOnStateChange: false });
+    let maxR2 = 0, sweptWide = false;
+    for (let k = 0; k < 15; k++) {
+      const r = hCy.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.9, minimapNavSteer: 0.4, roadFrac: 0.20, hudDistM: 340,
+        corridorRoad9: [0.2, 0.2, 0.2, 0.3, 0.8, 0.8, 0.3, 0.2, 0.2],
+        bev: { bestFwdClearM: 7.5, bestOpenBearing: -0.82, leftClearM: 9.0, rightClearM: 3.0, l5ContactLocked: false },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 12.0, physBestClearM: 7.5, physBestOpenSteer: -0.82, physStuckPushing: false },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:bold_exit_to_road") {
+        if (r.action.r2 > maxR2) maxR2 = r.action.r2;
+        if (r.action.lx <= -0.70) sweptWide = true;
+      }
+    }
+    assert.ok(maxR2 > 0 && maxR2 <= 0.36, `tight courtyard 5b r2 MUST be <= 0.36, got ${maxR2}`);
+    assert.equal(sweptWide, true, "courtyard >=4 cycles MUST sweep heading wide toward bestOpenBearing");
+
+    const hCy6 = createHost({ matcher: () => 0.0 });
+    hCy6.sandbox.__V232_STUCK_ROUTER__ = {
+      activePlaybook: null, callerCode: "5b", playbookElapsedSec: 0, playbookDurSec: 0, playbookDir: -1, playbookDispM: 0,
+      triedPlaybooks: [], failedRounds: 0, rollingSteerEma: 0, rollingSpeedMps: 0, rollingLeftM: 4, rollingRightM: 4,
+      cleanCruiseSec: 0, cleanCruiseDispM: 0, clockSec: 22.0, recent5cTimes: [], tiltedBeachedSec: 0, barrier5bHandoffActive: false,
+      since5c4EndSec: 1.0,
+      courtyard5c4Events: [{ t: 2, distM: 348 }, { t: 6, distM: 345 }, { t: 10, distM: 342 }, { t: 14, distM: 339 }, { t: 18, distM: 335 }],
+      courtyardSweepSign: 1,
+    };
+    hCy6.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, exitOnStateChange: false });
+    let r6 = null;
+    for (let k = 0; k < 20; k++) {
+      const r = hCy6.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.9, roadFrac: 0.18, hudDistM: 332,
+        bev: { bestFwdClearM: 1.5, leftClearM: 4.0, rightClearM: 4.0, l5ContactLocked: false },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 1.5, physStuckPushing: true },
+      }));
+      if (r.done) { r6 = r.result; break; }
+    }
+    assert.ok(r6 && r6.reason === "stuck_5c_exhausted_bailout" && r6.courtyardBailout === true, `6th courtyard cycle MUST bail via 5d, got ${JSON.stringify(r6)}`);
+  }
+
+  // (5) Red-Team R2 (#2997): distant `dist>=0.35` semi veto, `v3LiveOCRSample:[] + ocrText:"PHANTOM"` livery veto,
+  //     pre-existing door prompt 0 stray r2, and Cycle 4 -> Cycle 5 sweep sign alternation
+  {
+    const hDist = createHost({ matcher: () => 0.0 });
+    hDist.start("lock_and_approach_target", { timeoutSec: 2.0, enableDepthDipLock: false });
+    let distFlanks = 0;
+    for (let k = 0; k < 15; k++) {
+      const r = hDist.tick(makeObs({
+        dt: 0.05, s1: "on_foot", topDownActive: true, vehFrac: 0.22, roadFrac: 0.45,
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: true, area: 0.22, cx: 0.0, dist: 0.50, topY: 0, h: 0.55, isOversizedCommercial: true, isSedanCandidate: false }, cars: [{ area: 0.22, cx: 0.0, dist: 0.50, topY: 0, h: 0.55, isParked: true, isOversizedCommercial: true, isSedanCandidate: false }] },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:lock_approach_flank") distFlanks++;
+    }
+    assert.equal(distFlanks, 0, "distant dist=0.50>=0.35 semi MUST NOT lock under topDownActive");
+
+    const hLiv = createHost({ matcher: () => 0.0 });
+    hLiv.start("steal_car", { justDockedAtDoor: true, skipWake: true, holdTriSec: 0.8 });
+    let livVetoed = false;
+    for (let k = 0; k < 15; k++) {
+      const r = hLiv.tick(makeObs({
+        dt: 0.05, s1: "on_foot", topDownActive: true, v3LiveOCRSample: [], ocrText: "PHANTOM", qteCls: 1, vehFrac: 0.25,
+        traffic: { egoCarVisible: false, cars: [{ area: 0.25, cx: 0.0, dist: 0.20, topY: 0, h: 0.55, isOversizedCommercial: true, isSedanCandidate: false }] },
+      }));
+      if (r.done) { livVetoed = Boolean(r.result && r.result.unsellableCommercialVetoed === true); break; }
+    }
+    assert.equal(livVetoed, true, "v3LiveOCRSample:[] + ocrText:'PHANTOM' MUST STILL veto in steal_car");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -613,6 +613,9 @@
       recent5cTimes: Array.isArray(savedStuckRouter.recent5cTimes) ? savedStuckRouter.recent5cTimes.slice() : [],
       tiltedBeachedSec: Math.max(0.0, readFinite(savedStuckRouter.tiltedBeachedSec, 0.0)),
       barrier5bHandoffActive: Boolean(savedStuckRouter.barrier5bHandoffActive),
+      since5c4EndSec: Math.max(0.0, readFinite(savedStuckRouter.since5c4EndSec, 99.0)),
+      courtyard5c4Events: Array.isArray(savedStuckRouter.courtyard5c4Events) ? savedStuckRouter.courtyard5c4Events.slice() : [],
+      courtyardSweepSign: Number(savedStuckRouter.courtyardSweepSign) < 0 ? -1 : 1,
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -632,6 +635,9 @@
       recent5cTimes: [],
       tiltedBeachedSec: 0.0,
       barrier5bHandoffActive: false,
+      since5c4EndSec: 99.0,
+      courtyard5c4Events: [],
+      courtyardSweepSign: 1,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -683,6 +689,7 @@
         globalThis.__V232_STUCK_ROUTER__ = Object.assign({}, stuckRouter, {
           triedPlaybooks: stuckRouter.triedPlaybooks.slice(),
           recent5cTimes: Array.isArray(stuckRouter.recent5cTimes) ? stuckRouter.recent5cTimes.slice() : [],
+          courtyard5c4Events: Array.isArray(stuckRouter.courtyard5c4Events) ? stuckRouter.courtyard5c4Events.slice() : [],
         });
       } else {
         globalThis.__V231_BOLD_EXIT_STATE__ = null;
@@ -2634,6 +2641,7 @@
         const bevPitchAbs5c = Math.abs(readFinite(bev5c && bev5c.pitchDeg, readFinite(dynTruth.physPitchDeg, 0.0)));
         const inActivePlaybook5c = Boolean(stuckRouter.activePlaybook !== null || boldRevLeftSec > 0 || boldTurnoutLeftSec > 0);
         if (!inActivePlaybook5c) {
+          stuckRouter.since5c4EndSec = Math.min(99.0, stuckRouter.since5c4EndSec + dt);
           const alphaRoll = clamp(dt / 0.75, 0.04, 0.35);
           stuckRouter.rollingSteerEma = stuckRouter.rollingSteerEma * (1.0 - alphaRoll) + prevOutLx * alphaRoll;
           stuckRouter.rollingSpeedMps = stuckRouter.rollingSpeedMps * (1.0 - alphaRoll) + dynTruth.physSpeedMps * alphaRoll;
@@ -2655,6 +2663,17 @@
               stuckRouter.barrier5bHandoffActive = false;
               if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
             }
+            // FSM v232k (#2990 E341 P1 #4): ONLY reset `courtyard5c4Events` on genuine open-street `5a` cruise
+            // (`boldExitToRoadSec <= 0 && roadFrac >= 0.38 && cleanCruiseSec >= 3.0`) so short `17..22 m/s` sprints
+            // across a 10m fenced courtyard in `5b` NEVER wipe the 30s courtyard ping-pong counter!
+            if (
+              boldExitToRoadSec <= 0 &&
+              readFinite(obs.roadFrac, 0.0) >= 0.38 &&
+              stuckRouter.cleanCruiseSec >= 3.0 &&
+              stuckRouter.courtyard5c4Events.length > 0
+            ) {
+              stuckRouter.courtyard5c4Events = [];
+            }
           } else {
             stuckRouter.cleanCruiseSec = 0.0;
             stuckRouter.cleanCruiseDispM = 0.0;
@@ -2675,6 +2694,78 @@
           }
         }
         const tiltedBeached5cNow = Boolean((stuckRouter.tiltedBeachedSec + 1e-6) >= 2.0 && (bevPitchAbs5c >= 15.0 || rollDeg5c >= 18.0));
+
+        // FSM v232k (#2990 E341 P1 #4 — Enclosed Courtyard `5c-4 <-> 5b` 12x Ping-Pong Breaker):
+        // Track rolling 30s `5c-4` cycles + HUD distance drop (`< 25m`): at `>= 4` cycles, sweep `5b` wide (`+90°/-90°`
+        // toward widest open BEV gap `bestOpenBearing`); at `>= 6` cycles without escaping, bail cleanly via `5d`!
+        const readHudDestDistM5c = (obsD) => {
+          if (!obsD || typeof obsD !== "object") return null;
+          const directD = [obsD.hudDistM, obsD.hudDestDistM, obsD.gpsDistM, obsD.destDistM, obsD.minimapDestDistM];
+          for (let di = 0; di < directD.length; di++) {
+            if (directD[di] !== undefined && directD[di] !== null && Number.isFinite(Number(directD[di])) && Number(directD[di]) > 0) {
+              return Number(directD[di]);
+            }
+          }
+          const rtD = (obsD.route && typeof obsD.route === "object") ? obsD.route : null;
+          if (rtD) {
+            const rtFields = [rtD.distM, rtD.distanceM, rtD.hudDistM];
+            for (let rfi = 0; rfi < rtFields.length; rfi++) {
+              if (rtFields[rfi] !== undefined && rtFields[rfi] !== null && Number.isFinite(Number(rtFields[rfi])) && Number(rtFields[rfi]) > 0) {
+                return Number(rtFields[rfi]);
+              }
+            }
+          }
+          const ocrD = readOcrCombined(obsD);
+          if (ocrD) {
+            const mM = ocrD.match(/(\d+(?:\.\d+)?)\s*(?:公尺|米|m\b)/i);
+            if (mM) {
+              const vM = Number(mM[1]);
+              if (Number.isFinite(vM) && vM > 0 && vM <= 20000) return vM;
+            }
+            const mMi = ocrD.match(/(\d+(?:\.\d+)?)\s*(?:英里|mi\b)/i);
+            if (mMi) {
+              const vMi = Number(mMi[1]);
+              if (Number.isFinite(vMi) && vMi > 0 && vMi <= 20) return vMi * 1609.34;
+            }
+            const mKm = ocrD.match(/(\d+(?:\.\d+)?)\s*(?:公里|km\b)/i);
+            if (mKm) {
+              const vKm = Number(mKm[1]);
+              if (Number.isFinite(vKm) && vKm > 0 && vKm <= 25) return vKm * 1000.0;
+            }
+          }
+          return null;
+        };
+        const recordCourtyard5c4Cycle = (obsC) => {
+          const curDistC = readHudDestDistM5c(obsC);
+          const keptC = [];
+          const prevEvs = Array.isArray(stuckRouter.courtyard5c4Events) ? stuckRouter.courtyard5c4Events : [];
+          for (let ci = 0; ci < prevEvs.length; ci++) {
+            const evC = prevEvs[ci];
+            if (evC && (stuckRouter.clockSec - evC.t) <= 30.0) {
+              keptC.push(evC);
+            }
+          }
+          keptC.push({ t: stuckRouter.clockSec, distM: curDistC });
+          let oldestDistC = null;
+          for (let ci = 0; ci < keptC.length; ci++) {
+            if (keptC[ci].distM !== null && Number.isFinite(keptC[ci].distM)) {
+              oldestDistC = keptC[ci].distM;
+              break;
+            }
+          }
+          if (oldestDistC !== null && curDistC !== null && (oldestDistC - curDistC) >= 25.0) {
+            stuckRouter.courtyard5c4Events = [{ t: stuckRouter.clockSec, distM: curDistC }];
+            return { count: 1, distDropM: oldestDistC - curDistC };
+          }
+          stuckRouter.courtyard5c4Events = keptC;
+          if (keptC.length >= 4) {
+            stuckRouter.courtyardSweepSign = -stuckRouter.courtyardSweepSign;
+          }
+          return {
+            count: keptC.length,
+            distDropM: (oldestDistC !== null && curDistC !== null) ? (oldestDistC - curDistC) : 0.0,
+          };
+        };
 
         // Helper: select best UNTRIED `5c-1..5c-6` playbook from diagnostic signals & escalation order
         const selectPlaybook5c0 = () => {
@@ -2775,6 +2866,29 @@
           stuckRouter.playbookDispM = 0.0;
 
           if (picked5c === "5c-4") {
+            const cyTrig4 = recordCourtyard5c4Cycle(obs);
+            if (cyTrig4.count >= 6 && !inFinalBayHomingBold) {
+              boldExitToRoadSec = 0.0;
+              boldExitToRoadTotalSec = 0.0;
+              boldExitRoadCleanSec = 0.0;
+              stuckRouter.barrier5bHandoffActive = false;
+              stuckRouter.courtyard5c4Events = [];
+              stuckRouter.activePlaybook = null;
+              if (H_5c && typeof H_5c.setState === "function") {
+                H_5c.setState("5d", "courtyard_6_cycles_bailout", ctx && ctx.stepCount);
+              }
+              for (let bCy = 0; bCy < 4 && elapsed < durationSec; bCy++) {
+                const bActCy = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+                if (H_5c) H_5c.stamp(bActCy, "5d");
+                yield bActCy;
+                elapsed += stepDt(ctx.obs);
+              }
+              clearAllVehicleAndDeadEngineLatches();
+              blacklistBailedOutCarSpatial(20.0, 5.5);
+              resetMotionStates();
+              return buildReturn("stuck_5c_exhausted_bailout", { stuckBailout: true, courtyardBailout: true, s1: "on_foot" });
+            }
+            stuckRouter.since5c4EndSec = 0.0;
             // Canonical `5c-4 三點調頭` (preserves 100% of Gates #68, #69, #70!)
             boldConsecStuckCount++;
             boldSinceLastUnstuckSec = 0.0;
@@ -2873,6 +2987,9 @@
             (stuckRouter.playbookDispM >= 1.5 && dynTruth.physSpeedMps >= 3.0) ||
             (stuckRouter.playbookDispM >= 2.2)
           );
+          if (codeDone === "5c-4") {
+            stuckRouter.since5c4EndSec = 0.0;
+          }
           stuckRouter.activePlaybook = null;
           stuckRouter.playbookElapsedSec = 0.0;
           stuckRouter.playbookDurSec = 0.0;
@@ -3131,6 +3248,27 @@
               targetLxExit = 0.35 * boldExitToRoadDir;
             }
           }
+          // FSM v232k (#2990 E341 P1 #4 — Courtyard `>= 4` Cycle Wide `+90°/-90°` Open-Gate Sweep):
+          // When `>= 4` `5c-4` cycles occurred within 30s with `< 25m` HUD dist drop, stop repeating the same
+          // straight courtyard heading and sweep wide (`±0.85`) toward the widest open BEV gap (`bestOpenBearing`)!
+          const courtyardCount5b = Array.isArray(stuckRouter.courtyard5c4Events)
+            ? stuckRouter.courtyard5c4Events.filter((ev) => ev && (stuckRouter.clockSec - ev.t) <= 30.0).length
+            : 0;
+          if (courtyardCount5b >= 4) {
+            const bevOpenBear5b = (bevEx && Number.isFinite(Number(bevEx.bestOpenBearing)))
+              ? clamp(Number(bevEx.bestOpenBearing), -1.0, 1.0)
+              : openSteerEx;
+            let sweepSign5b = stuckRouter.courtyardSweepSign >= 0 ? 1 : -1;
+            if (courtyardCount5b === 4 && Math.abs(bevOpenBear5b) >= 0.25) {
+              sweepSign5b = bevOpenBear5b >= 0 ? 1 : -1;
+              // FSM v232k R2 (#2997 Red-Team P1 #3): Sync `courtyardSweepSign` on Cycle 4 override so
+              // Cycle 5 flips cleanly to the opposite `-sweepSign5b` instead of repeating the same side!
+              stuckRouter.courtyardSweepSign = sweepSign5b;
+            } else if (Math.abs(bevOpenBear5b) >= 0.45 && (bevOpenBear5b * sweepSign5b > 0)) {
+              sweepSign5b = bevOpenBear5b >= 0 ? 1 : -1;
+            }
+            targetLxExit = clamp(sweepSign5b * 0.85, -0.85, 0.85);
+          }
           const maxExitStep = 5.5 * clamp(dt, 0.005, 0.050);
           const candidateLxExit = clamp(prevOutLx + clamp(targetLxExit - prevOutLx, -maxExitStep, maxExitStep), -1.0, 1.0);
           // FSM v232j (#2965 P0 #2 — E339 c08 Jersey Barrier High-Center Guard in `5b` `pos:bold_exit_to_road`):
@@ -3205,6 +3343,28 @@
               act.tag = "pos:stuck_5c5_chassis_rock";
               if (H_5c) H_5c.stamp(act, "5c-5");
             } else {
+              const cyBar4 = recordCourtyard5c4Cycle(obs);
+              if (cyBar4.count >= 6 && !inFinalBayHomingBold) {
+                boldExitToRoadSec = 0.0;
+                boldExitToRoadTotalSec = 0.0;
+                boldExitRoadCleanSec = 0.0;
+                stuckRouter.barrier5bHandoffActive = false;
+                stuckRouter.courtyard5c4Events = [];
+                if (H_5c && typeof H_5c.setState === "function") {
+                  H_5c.setState("5d", "courtyard_6_cycles_bailout", ctx && ctx.stepCount);
+                }
+                for (let bCy2 = 0; bCy2 < 4 && elapsed < durationSec; bCy2++) {
+                  const bActCy2 = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+                  if (H_5c) H_5c.stamp(bActCy2, "5d");
+                  yield bActCy2;
+                  elapsed += stepDt(ctx.obs);
+                }
+                clearAllVehicleAndDeadEngineLatches();
+                blacklistBailedOutCarSpatial(20.0, 5.5);
+                resetMotionStates();
+                return buildReturn("stuck_5c_exhausted_bailout", { stuckBailout: true, courtyardBailout: true, s1: "on_foot" });
+              }
+              stuckRouter.since5c4EndSec = 0.0;
               boldExitToRoadSec = Math.max(0.5, boldExitToRoadSec - 1.5);
               boldExitToRoadTotalSec = Math.min(10.0, boldExitToRoadTotalSec + 1.5);
               boldConsecStuckCount++;
@@ -3232,7 +3392,13 @@
           } else {
             act.lx = candidateLxExit;
             const clrExit = dynTruth.physBestClearM;
-            act.r2 = Number(clamp(0.36 + Math.min(0.10, Math.max(0.0, clrExit - 3.0) * 0.015), 0.36, 0.46).toFixed(4));
+            // FSM v232k (#2990 E341 P1 #4 — Tight-Courtyard `5b` Speed Cap `r2 <= 0.36`):
+            // Cap `5b` throttle at `0.36` whenever `physBestClearM < 10.0` OR `< 4.0s` since exiting `5c-4`
+            // so the car never blasts `17..22 m/s` straight across a narrow 10m courtyard into the opposite wall!
+            const tightCourtyard5b = Boolean(clrExit < 10.0 || stuckRouter.since5c4EndSec < 4.0 || courtyardCount5b >= 4);
+            act.r2 = tightCourtyard5b
+              ? 0.36
+              : Number(clamp(0.36 + Math.min(0.10, Math.max(0.0, clrExit - 3.0) * 0.015), 0.36, 0.46).toFixed(4));
             act.l2 = 0.0;
             act.buttons = [];
             act.tag = "pos:bold_exit_to_road";

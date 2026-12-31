@@ -578,11 +578,17 @@
     let boardExtremeBoxSec = 0;
     let boardOwnOrHeavySec = 0;
     let boardTallHintSec = 0;
+    let sawKeyClonePrompt = false;
     function hasCommercialTruckLiveryOcrSteal(obsO) {
       if (!obsO || typeof obsO !== "object") return false;
-      const rawO = obsO.v3LiveOCRSample || obsO.ocrText || obsO.hudText;
-      if (!rawO) return false;
-      const txt = Array.isArray(rawO) ? rawO.join(" ") : String(rawO);
+      const fieldsO = [obsO.v3LiveOCRSample, obsO.ocrText, obsO.hudText];
+      let txt = "";
+      for (let fi = 0; fi < fieldsO.length; fi++) {
+        const vo = fieldsO[fi];
+        if (!vo) continue;
+        const partO = Array.isArray(vo) ? vo.join(" ") : String(vo);
+        if (partO) txt += (txt ? " " : "") + partO;
+      }
       if (!txt) return false;
       if (
         txt.indexOf("設定目的地") >= 0 ||
@@ -628,6 +634,16 @@
     // without commercial livery OR when `cars[0]` has wide passenger proportions (`aspectRatio >= 1.85 && topY > 0.16`)!
     // Preserves 100% of Iron Law #1/#2 gates (real PHANTOM/18-wheeler semis have `ar <= 1.65` or `topY <= 0.15`,
     // commercial livery OCR, yellow heavy equip, and Own Red SUV).
+    function isTopDownCameraSteal(obsTd) {
+      if (!obsTd || typeof obsTd !== "object") return false;
+      return Boolean(
+        obsTd.topDownActive === true ||
+        (obsTd.bev && obsTd.bev.topDownActive === true) ||
+        (obsTd.bev25cm && obsTd.bev25cm.topDownActive === true) ||
+        (obsTd.dynamicTruth && obsTd.dynamicTruth.topDownActive === true)
+      );
+    }
+
     function hasLiveDoorUnlockOcrStealGuard(obsD) {
       if (!obsD || typeof obsD !== "object") return false;
       const fieldsD = [obsD.v3LiveOCRSample, obsD.ocrText, obsD.hudText];
@@ -638,12 +654,16 @@
         if (
           txtD.indexOf("複製鑰匙") >= 0 ||
           txtD.indexOf("鑰匙複製器") >= 0 ||
+          txtD.indexOf("鑰匙複製") >= 0 ||
           txtD.indexOf("复制钥匙") >= 0 ||
           txtD.indexOf("钥匙复制器") >= 0 ||
+          txtD.indexOf("钥匙复制") >= 0 ||
           txtD.indexOf("勾門鎖") >= 0 ||
           txtD.indexOf("勾車鎖") >= 0 ||
           txtD.indexOf("撬鎖") >= 0 ||
-          txtD.indexOf("解鎖車門") >= 0
+          txtD.indexOf("撬開") >= 0 ||
+          txtD.indexOf("解鎖車門") >= 0 ||
+          txtD.indexOf("破窗") >= 0
         ) {
           return true;
         }
@@ -651,19 +671,34 @@
       return false;
     }
 
-    function isTopEdgeSemiTrailerShapeSteal(cb) {
+    // FSM v232k R2 (#2990/#2997 E341 P0 #1 — Top-Down Camera & Live Door-Unlock OCR Commercial Seal Exemption, 1:1 w/ BEV V3.8w!):
+    // Require `dist < 0.35` on BOTH exemptions (matching V3MetalLaneCurbSensor.swift:185-190):
+    //   (a) live door-unlock OCR (`複製鑰匙`/`勾門鎖`/`撬鎖`/`破窗`) without commercial livery AND `dist < 0.35`, OR
+    //   (b) `topDownActive === true` without commercial livery AND `dist < 0.35 && area >= 0.15` (E341 c05 Macan
+    //       `dist=0.03..0.22, area=0.169..0.370`, preserving 100% of E339 EV3 c06 18-wheeler belly & distant `dist>=0.35` semis)!
+    function isCloseDistUnder35Steal(objD) {
+      if (!objD || typeof objD !== "object") return true;
+      if (objD.dist === undefined || objD.dist === null || !Number.isFinite(Number(objD.dist))) return true;
+      return Number(objD.dist) < 0.35;
+    }
+
+    function isTopEdgeSemiTrailerShapeSteal(cb, obsCtx) {
       if (!cb || typeof cb !== "object") return false;
       const hasTopT = cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY));
       const cTopY = hasTopT ? Number(cb.topY) : 1.0;
       const cH = Number(cb.h !== undefined ? cb.h : cb.heightFrac) || 0.0;
       const cW = Number(cb.w) || 0.0;
       const cArea = Number(cb.area) || (cW * cH);
+      if (obsCtx && typeof obsCtx === "object" && isCloseDistUnder35Steal(cb) && !hasCommercialTruckLiveryOcrSteal(obsCtx)) {
+        if (hasLiveDoorUnlockOcrStealGuard(obsCtx)) return false;
+        if (isTopDownCameraSteal(obsCtx) && cArea >= 0.15) return false;
+      }
       return Boolean(hasTopT && cTopY <= 0.02 && cH >= 0.40 && (cArea === 0 || cArea >= 0.08));
     }
 
-    function isWidePassengerCarShapeSteal(cb) {
+    function isWidePassengerCarShapeSteal(cb, obsCtx) {
       if (!cb || typeof cb !== "object") return false;
-      if (isTopEdgeSemiTrailerShapeSteal(cb)) return false;
+      if (isTopEdgeSemiTrailerShapeSteal(cb, obsCtx)) return false;
       if (cb.isYellowHeavyEquip === true || cb.isOwnRedSuvRisk === true) return false;
       const hasArW = cb.aspectRatio !== undefined && cb.aspectRatio !== null && Number.isFinite(Number(cb.aspectRatio));
       const hasTopW = cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY));
@@ -680,10 +715,36 @@
       const clsB = (C_st && typeof C_st.inspectEgoVehicleClass === "function") ? C_st.inspectEgoVehicleClass(obsB) : null;
       const hasLiveryOcrB = hasCommercialTruckLiveryOcrSteal(obsB);
       const hasHeavyPromptB = Boolean(clsB && (clsB.heavyWorkPrompt || clsB.trailerDetachPrompt));
+      let maxCloseCarAreaB = 0.0;
+      let hasCloseDistCarB = false;
+      if (trB && Array.isArray(trB.cars)) {
+        for (let ciA = 0; ciA < trB.cars.length; ciA++) {
+          const ca = trB.cars[ciA];
+          if (!ca || typeof ca !== "object") continue;
+          if (!isCloseDistUnder35Steal(ca)) continue;
+          hasCloseDistCarB = true;
+          const aVal = Number(ca.area) || ((Number(ca.w) || 0) * (Number(ca.h !== undefined ? ca.h : ca.heightFrac) || 0));
+          if (aVal > maxCloseCarAreaB) maxCloseCarAreaB = aVal;
+        }
+      }
+      if (trB && trB.parkedCarTarget && trB.parkedCarTarget.present === true && isCloseDistUnder35Steal(trB.parkedCarTarget)) {
+        hasCloseDistCarB = true;
+        const pkA = Number(trB.parkedCarTarget.area) || 0;
+        if (pkA > maxCloseCarAreaB) maxCloseCarAreaB = pkA;
+      }
+      const hasOnlyDistantCarsB = Boolean(trB && Array.isArray(trB.cars) && trB.cars.length > 0 && !hasCloseDistCarB);
+      const topDownCloseSuvB = Boolean(isTopDownCameraSteal(obsB) && maxCloseCarAreaB >= 0.15);
+      const doorUnlockCloseB = Boolean((hasLiveDoorUnlockOcrStealGuard(obsB) || sawKeyClonePrompt) && !hasOnlyDistantCarsB);
+      const topDownOrDoorNoLiveryB = Boolean(
+        (topDownCloseSuvB || doorUnlockCloseB) &&
+        !hasLiveryOcrB &&
+        !hasHeavyPromptB
+      );
       const hasTopEdgeSemiInCarsB = Boolean(
+        !topDownOrDoorNoLiveryB &&
         trB && Array.isArray(trB.cars) && trB.cars.some((cb) => {
           if (!cb || typeof cb !== "object") return false;
-          if (isTopEdgeSemiTrailerShapeSteal(cb)) return true;
+          if (isTopEdgeSemiTrailerShapeSteal(cb, obsB)) return true;
           const hasTopC = cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY));
           const cTopC = hasTopC ? Number(cb.topY) : 1.0;
           const cHC = Number(cb.h !== undefined ? cb.h : cb.heightFrac) || 0.0;
@@ -692,19 +753,19 @@
         })
       );
       const hasTopEdgeSemiNowB = Boolean(
-        hasTopEdgeSemiInCarsB ||
-        (trB && trB.parkedCarTarget && trB.parkedCarTarget.present === true && isTopEdgeSemiTrailerShapeSteal(trB.parkedCarTarget))
+        !topDownOrDoorNoLiveryB && (
+          hasTopEdgeSemiInCarsB ||
+          (trB && trB.parkedCarTarget && trB.parkedCarTarget.present === true && isTopEdgeSemiTrailerShapeSteal(trB.parkedCarTarget, obsB))
+        )
       );
       const liveDoorNoCommercialOcrB = Boolean(
         !hasTopEdgeSemiNowB &&
-        hasLiveDoorUnlockOcrStealGuard(obsB) &&
-        !hasLiveryOcrB &&
-        !hasHeavyPromptB
+        topDownOrDoorNoLiveryB
       );
       const primaryWidePassengerB = Boolean(
         !hasTopEdgeSemiNowB &&
         trB && Array.isArray(trB.cars) && trB.cars.length > 0 &&
-        isWidePassengerCarShapeSteal(trB.cars[0]) &&
+        isWidePassengerCarShapeSteal(trB.cars[0], obsB) &&
         !hasLiveryOcrB &&
         !hasHeavyPromptB
       );
@@ -757,7 +818,7 @@
         for (let ciB = 0; ciB < trB.cars.length; ciB++) {
           const cb = trB.cars[ciB];
           if (!cb) continue;
-          if (isTopEdgeSemiTrailerShapeSteal(cb)) continue;
+          if (isTopEdgeSemiTrailerShapeSteal(cb, obsB)) continue;
           if (cb.isSedanCandidate === true && cb.isOversizedCommercial !== true && (Number(cb.area) || 0) >= 0.03) {
             hasSedanCompetingB = true;
             break;
@@ -767,11 +828,11 @@
           for (let ciB = 0; ciB < trB.cars.length; ciB++) {
             const cb = trB.cars[ciB];
             if (!cb) continue;
-            if (isTopEdgeSemiTrailerShapeSteal(cb)) {
+            if (isTopEdgeSemiTrailerShapeSteal(cb, obsB)) {
               semiCabPreBoardB = true;
               break;
             }
-            if (isWidePassengerCarShapeSteal(cb)) continue;
+            if (isWidePassengerCarShapeSteal(cb, obsB)) continue;
             const cH = Number(cb.h !== undefined ? cb.h : cb.heightFrac) || 0;
             const cW = Number(cb.w) || 0;
             const cTopY = (cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY))) ? Number(cb.topY) : 1.0;
@@ -1133,18 +1194,130 @@
       }
       if (kcLpRes && kcLpRes.ok) {
         let settleKc = 0;
+        let topDownCanopyWaitKc = 0;
+        let sawTopDownDuringWaitKc = false;
         while (settleKc < 2.2 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu") {
           yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
           const dtKc = stepDt(ctx.obs);
           settleKc += dtKc;
           sampleKeyCloneOcrFlags(ctx.obs);
           if (updateSeatedDebounce(ctx.obs, dtKc)) break;
+          if (isTopDownCameraSteal(ctx.obs)) sawTopDownDuringWaitKc = true;
+          if ((isTopDownCameraSteal(ctx.obs) || sawTopDownDuringWaitKc) && ctx.obs.s1 === "on_foot" && ctx.obs.protagonistStandingVisible !== true) {
+            topDownCanopyWaitKc += dtKc;
+            if ((topDownCanopyWaitKc + 1e-6) >= 1.0) break;
+          } else {
+            topDownCanopyWaitKc = 0;
+          }
         }
-        if (checkSeatedNow(ctx.obs) || !hasLiveStealTelemetry) {
+        // FSM v232k R2 (#2990/#2997 E341 P0 #2 — Post-(R) lockpick_hold_peak Canopy/Top-Down `r2`/`l2` Vehicle Probe):
+        // Under tree canopies (`topDownActive === true` latched across single-frame flickers via `sawTopDownDuringWaitKc`,
+        // `s1 === "on_foot"` without `protagonistStandingVisible`), run K6-clean `pos:seated_vehicle_probe_fwd` (`r2=0.55`, 1.4s)
+        // -> `pos:seated_vehicle_probe_rev` (`l2=0.85`, 1.2s) BEFORE bailing out of `steal_wait_seated`!
+        let kcSeatedByProbe = false;
+        if (
+          !checkSeatedNow(ctx.obs) &&
+          !globalShadow &&
+          ctx.obs &&
+          ctx.obs.s1 === "on_foot" &&
+          ctx.obs.protagonistStandingVisible !== true &&
+          (isTopDownCameraSteal(ctx.obs) || sawTopDownDuringWaitKc) &&
+          !isStealCombatNow(ctx.obs) &&
+          !isStealWantedOnFootNow(ctx.obs)
+        ) {
+          const C_kcp = globalThis.__FSM_DRIVING_CORE__;
+          const optHelpersKcp = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
+          const preEgoVisKcp = Boolean(ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true);
+          const kcpCbfState = {};
+          let fwdKcpT = 0.0;
+          while (
+            fwdKcpT < 1.4 &&
+            ctx.obs &&
+            ctx.obs.s1 !== "menu" &&
+            ctx.obs.s1 !== "map" &&
+            ctx.obs.s1 !== "in_combat" &&
+            ctx.obs.s1 !== "in_water" &&
+            ctx.obs.protagonistStandingVisible !== true &&
+            !(C_kcp && typeof C_kcp.isOnFootDoorPromptVisible === "function" && C_kcp.isOnFootDoorPromptVisible(ctx.obs))
+          ) {
+            const pObsK = ctx.obs || {};
+            let pLxK = 0.0, pR2K = 0.55, pL2K = 0.0, pTagK = "pos:seated_vehicle_probe_fwd";
+            const bevK = (pObsK.bev && typeof pObsK.bev === "object")
+              ? pObsK.bev
+              : ((pObsK.bev25cm && typeof pObsK.bev25cm === "object") ? pObsK.bev25cm : null);
+            if (bevK && optHelpersKcp && typeof optHelpersKcp.computeFinalBevSafetyCBF === "function") {
+              const cbfK = optHelpersKcp.computeFinalBevSafetyCBF({
+                bev: bevK, state: kcpCbfState, dt: Math.min(Math.max(stepDt(pObsK), 0.005), 0.10),
+                hasEgoField: Number.isFinite(Number(pObsK.egoSpeed)), egoSpeed: Math.max(0, Number(pObsK.egoSpeed) || 0),
+                actLx: pLxK, actR2: pR2K, actL2: 0.0, canBrakeFwd: false, fwdBrakeCooldownSec: 0.0, isExempt: false,
+              });
+              if (cbfK && cbfK.applied) { pLxK = cbfK.lx; pR2K = cbfK.r2; pL2K = cbfK.l2; if (cbfK.tag) pTagK = cbfK.tag; }
+            }
+            yield { lx: pLxK, ly: 0, rx: 0, ry: 0, r2: pR2K, l2: pL2K, buttons: [], stage: "driving", tag: pTagK };
+            const dtFk = stepDt(ctx.obs);
+            fwdKcpT += dtFk;
+            const curK = ctx.obs || {};
+            const dtCurK = (curK.dynamicTruth && typeof curK.dynamicTruth === "object") ? curK.dynamicTruth : null;
+            const mmCurK = (curK.minimapDiff !== undefined && curK.minimapDiff !== null && Number.isFinite(Number(curK.minimapDiff))) ? Number(curK.minimapDiff) : null;
+            if (
+              updateSeatedDebounce(curK, dtFk) ||
+              checkSeatedNow(curK) ||
+              curK.s1 === "in_vehicle" ||
+              (dtCurK && dtCurK.physMoving === true) ||
+              (!preEgoVisKcp && curK.traffic && curK.traffic.egoCarVisible === true) ||
+              (mmCurK !== null && mmCurK >= 0.8)
+            ) {
+              kcSeatedByProbe = true;
+              break;
+            }
+          }
+          if (
+            !kcSeatedByProbe &&
+            ctx.obs &&
+            ctx.obs.s1 !== "menu" &&
+            ctx.obs.s1 !== "map" &&
+            ctx.obs.s1 !== "in_combat" &&
+            ctx.obs.s1 !== "in_water" &&
+            ctx.obs.protagonistStandingVisible !== true &&
+            !(C_kcp && typeof C_kcp.isOnFootDoorPromptVisible === "function" && C_kcp.isOnFootDoorPromptVisible(ctx.obs))
+          ) {
+            let revKcpT = 0.0;
+            while (
+              revKcpT < 1.2 &&
+              ctx.obs &&
+              ctx.obs.s1 !== "menu" &&
+              ctx.obs.s1 !== "map" &&
+              ctx.obs.s1 !== "in_combat" &&
+              ctx.obs.s1 !== "in_water" &&
+              ctx.obs.protagonistStandingVisible !== true &&
+              !(C_kcp && typeof C_kcp.isOnFootDoorPromptVisible === "function" && C_kcp.isOnFootDoorPromptVisible(ctx.obs))
+            ) {
+              yield { lx: 0.55, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.85, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_rev" };
+              const dtRk = stepDt(ctx.obs);
+              revKcpT += dtRk;
+              const curKr = ctx.obs || {};
+              const dtCurKr = (curKr.dynamicTruth && typeof curKr.dynamicTruth === "object") ? curKr.dynamicTruth : null;
+              const mmCurKr = (curKr.minimapDiff !== undefined && curKr.minimapDiff !== null && Number.isFinite(Number(curKr.minimapDiff))) ? Number(curKr.minimapDiff) : null;
+              if (
+                updateSeatedDebounce(curKr, dtRk) ||
+                checkSeatedNow(curKr) ||
+                curKr.s1 === "in_vehicle" ||
+                (dtCurKr && dtCurKr.physMoving === true) ||
+                (!preEgoVisKcp && curKr.traffic && curKr.traffic.egoCarVisible === true) ||
+                (mmCurKr !== null && mmCurKr >= 0.8)
+              ) {
+                kcSeatedByProbe = true;
+                break;
+              }
+            }
+          }
+        }
+        if (checkSeatedNow(ctx.obs) || kcSeatedByProbe || !hasLiveStealTelemetry) {
           return {
             ok: true,
             reason: "car_stolen",
             keyCloneDetected: true,
+            seatedByDriveProbe: kcSeatedByProbe,
             hotwired: kcRing.isTopdown,
             canceledLockpickUI: false,
             brokeWindow: false,
@@ -1348,7 +1521,7 @@
         lockpick: kcLpRes,
       };
     }
-    let sawKeyClonePrompt = isKeyClonePromptNow(ctx.obs);
+    if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
     if (!globalShadow && sawKeyClonePrompt && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
       for (let kcTry = 0; kcTry < 2 && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat"; kcTry++) {
         let kcHold = 0;
@@ -2736,6 +2909,7 @@
 
     let seated = checkSeatedNow(ctx.obs) || breakWindowIgnitionSeatedProof;
     let seatedByDriveProbe = false;
+    let sawTopDownDuringWaitSeated = false;
     if (!seated) {
       let waitSec = 0;
       let movingConfirmSec = 0;
@@ -2810,6 +2984,18 @@
         }
         const hasMmW = obsW.minimapDiff !== undefined && obsW.minimapDiff !== null && Number.isFinite(Number(obsW.minimapDiff));
         const hasFlowW = obsW.flowMagMean !== undefined && obsW.flowMagMean !== null && Number.isFinite(Number(obsW.flowMagMean));
+        const canopyTopDownPostPeakW = Boolean(
+          (lockpickConfirmedPeak || priorHotwired) &&
+          isTopDownCameraSteal(obsW) &&
+          obsW.s1 === "on_foot" &&
+          obsW.protagonistStandingVisible !== true
+        );
+        if (canopyTopDownPostPeakW) {
+          sawTopDownDuringWaitSeated = true;
+        }
+        if (canopyTopDownPostPeakW && (waitSec + 1e-6) >= 1.0) {
+          break;
+        }
         if (hasMmW && hasFlowW && Number(obsW.minimapDiff) < 0.50 && Number(obsW.flowMagMean) < 0.015) {
           deadFlatWaitSec += dt;
           if (deadFlatWaitSec >= 1.5 && checkHasPostBoardCarEvidence(obsW)) {
@@ -2882,6 +3068,16 @@
         const hasCarBeforeProbe = Boolean(
           !preProbeIndoorZeroCar && (preProbeEgoVis || preProbeVf >= 0.10 || preProbeMaxR9 >= 0.25 || preProbeRoute)
         );
+        // FSM v232k (#2990 E341 P0 #2 — Post-(R) lockpick_hold_peak Canopy/Top-Down `r2`/`l2` Vehicle Probe):
+        // Under tree canopies (`topDownActive === true && s1 === "on_foot"` after confirmed `(R)` lockpick peak,
+        // without `protagonistStandingVisible`), NEVER let `preProbeNadirNoCar` or low `vehFrac < 0.18` skip
+        // `pos:seated_vehicle_probe_fwd` (`r2=0.55`, 1.4s) -> `pos:seated_vehicle_probe_rev` (`l2=0.85`, 1.2s)!
+        const canopyTopDownPostPeakProbe = Boolean(
+          (lockpickConfirmedPeak || priorHotwired) &&
+          (isTopDownCameraSteal(preProbeObs) || sawTopDownDuringWaitSeated) &&
+          preProbeObs.s1 === "on_foot" &&
+          preProbeObs.protagonistStandingVisible !== true
+        );
         // FSM v224 (#2169 E286 c08): Never run `seated_vehicle_probe_fwd` when clearly on foot with camera slammed
         // to floor nadir (`pitchDeg < -35°`) and zero visible car (`!preProbeEgoVis && cov < 0.20`)!
         const preProbeBev = (preProbeObs.bev && typeof preProbeObs.bev === "object")
@@ -2890,17 +3086,30 @@
         const preProbeCov = (preProbeObs.traffic && Number.isFinite(Number(preProbeObs.traffic.egoCarCoverage)))
           ? Number(preProbeObs.traffic.egoCarCoverage) : 0;
         const preProbeNadirNoCar = Boolean(
+          !canopyTopDownPostPeakProbe &&
           preProbeObs.s1 === "on_foot" &&
           preProbeBev && Number.isFinite(Number(preProbeBev.pitchDeg)) && Number(preProbeBev.pitchDeg) < -35.0 &&
           !preProbeEgoVis && preProbeCov < 0.20
         );
-        if (!seated && !preProbeNadirNoCar && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+        const C_spPre = globalThis.__FSM_DRIVING_CORE__;
+        const doorPromptBeforeFwd = Boolean(C_spPre && typeof C_spPre.isOnFootDoorPromptVisible === "function" && C_spPre.isOnFootDoorPromptVisible(ctx.obs));
+        if (!seated && !preProbeNadirNoCar && !doorPromptBeforeFwd && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water" && ctx.obs.protagonistStandingVisible !== true) {
           let probeT = 0;
           let probeMoveSec = 0;
           let probeBurstCount = 0;
           let probePrevWasBurst = false;
           const probeCbfState = {};
-          while (probeT < 1.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+          const fwdProbeCapSec = canopyTopDownPostPeakProbe ? 1.4 : 1.5;
+          while (
+            probeT < fwdProbeCapSec &&
+            ctx.obs &&
+            ctx.obs.s1 !== "menu" &&
+            ctx.obs.s1 !== "map" &&
+            ctx.obs.s1 !== "in_combat" &&
+            ctx.obs.s1 !== "in_water" &&
+            ctx.obs.protagonistStandingVisible !== true &&
+            !(C_spPre && typeof C_spPre.isOnFootDoorPromptVisible === "function" && C_spPre.isOnFootDoorPromptVisible(ctx.obs))
+          ) {
             const pObs = ctx.obs || {};
             const pHood = Array.isArray(pObs.upperHoodLCR) && pObs.upperHoodLCR.length >= 3
               ? pObs.upperHoodLCR
@@ -2970,6 +3179,19 @@
             const flowP = hasFlowP ? Number(curObs.flowMagMean) : null;
             const rfdP = hasRfdP ? Number(curObs.rawFrameDiff) : null;
             const motP = Number(curObs.motionEma !== undefined && curObs.motionEma !== null ? curObs.motionEma : curObs.motion) || 0;
+            const dtCurP = (curObs.dynamicTruth && typeof curObs.dynamicTruth === "object") ? curObs.dynamicTruth : null;
+            if (
+              canopyTopDownPostPeakProbe && (
+                curObs.s1 === "in_vehicle" ||
+                (dtCurP && dtCurP.physMoving === true) ||
+                (!preProbeEgoVis && curObs.traffic && curObs.traffic.egoCarVisible === true) ||
+                (mmP !== null && mmP >= 0.8)
+              )
+            ) {
+              seated = true;
+              seatedByDriveProbe = true;
+              break;
+            }
             const dupFrameP = Boolean(hasRfdP && rfdP < 0.50);
             const burstFwdNow = Boolean(hasCarBeforeProbe && hasRfdP && rfdP >= 1.8 && motP >= 2.5 && (!hasMmP || mmP >= 2.0));
             if (burstFwdNow && !probePrevWasBurst) {
@@ -3004,19 +3226,21 @@
             ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.25
           );
           const hasSeatedEvidenceRev = Boolean(
+            canopyTopDownPostPeakProbe ||
             hasRouteRev ||
             (ctx.obs && ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && Number(ctx.obs.traffic.egoCarCoverage || 0) >= 0.20) ||
             (Number(ctx.obs && ctx.obs.vehFrac) || 0) >= 0.18
           );
           const C_spr = globalThis.__FSM_DRIVING_CORE__;
           const doorPromptBeforeRev = Boolean(C_spr && typeof C_spr.isOnFootDoorPromptVisible === "function" && C_spr.isOnFootDoorPromptVisible(ctx.obs));
-          if (!seated && !doorPromptBeforeRev && (hasSeatedEvidenceRev || Number(curHoodRev[1]) < 0.32) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+          if (!seated && !doorPromptBeforeRev && (hasSeatedEvidenceRev || Number(curHoodRev[1]) < 0.32) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water" && ctx.obs.protagonistStandingVisible !== true) {
             let revT = 0;
             let revMoveSec = 0;
             let revBurstCount = 0;
             let revPrevWasBurst = false;
             const revLx = Number(curHoodRev[2]) >= Number(curHoodRev[0]) ? -0.55 : 0.55;
-            while (revT < 1.15 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+            const revProbeCapSec = canopyTopDownPostPeakProbe ? 1.2 : 1.15;
+            while (revT < revProbeCapSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water" && ctx.obs.protagonistStandingVisible !== true) {
               if (C_spr && typeof C_spr.isOnFootDoorPromptVisible === "function" && C_spr.isOnFootDoorPromptVisible(ctx.obs)) {
                 break;
               }
@@ -3049,6 +3273,19 @@
               const flowR = hasFlowR ? Number(rObs.flowMagMean) : null;
               const rfdR = hasRfdR ? Number(rObs.rawFrameDiff) : null;
               const motR = Number(rObs.motionEma !== undefined && rObs.motionEma !== null ? rObs.motionEma : rObs.motion) || 0;
+              const dtCurR = (rObs.dynamicTruth && typeof rObs.dynamicTruth === "object") ? rObs.dynamicTruth : null;
+              if (
+                canopyTopDownPostPeakProbe && (
+                  rObs.s1 === "in_vehicle" ||
+                  (dtCurR && dtCurR.physMoving === true) ||
+                  (!preProbeEgoVis && rObs.traffic && rObs.traffic.egoCarVisible === true) ||
+                  (mmR !== null && mmR >= 0.8)
+                )
+              ) {
+                seated = true;
+                seatedByDriveProbe = true;
+                break;
+              }
               const dupFrameR = Boolean(hasRfdR && rfdR < 0.50);
               const burstRevNow = Boolean(
                 (hasCarBeforeProbe || hasSeatedEvidenceRev) &&
