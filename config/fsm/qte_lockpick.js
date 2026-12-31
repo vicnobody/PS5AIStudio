@@ -485,7 +485,7 @@
     // preserving Gate #64 `c02SpinAbortSec <= 0.45s` (`pitch ~ 0°, totalAccRy < 0.15`) while preventing `-36°` overhead `s1="on_foot"` flips!
     function* unwindLockpickPitchIfNeeded(minAccRy, allowInVehicleSpinUnwind) {
       const thRy = minAccRy !== undefined ? Number(minAccRy) : 0.14;
-      const initPitchUnw = readLockpickBevPitch(ctx.obs);
+      const initPitchUnw = readLockpickPitchUnified(ctx.obs);
       const inVehUnw = Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
       const inVehOverheadNeed = Boolean(
         inVehUnw &&
@@ -493,6 +493,7 @@
         ((initPitchUnw !== null && initPitchUnw < -18.0) || totalAccRy >= 0.30)
       );
       const nadirUnwNeeded = Boolean(!inVehUnw && initPitchUnw !== null && initPitchUnw < -24.0);
+      const skyUnwNeeded = Boolean(!inVehUnw && initPitchUnw !== null && initPitchUnw >= 10.0);
       if (
         !ctx.obs ||
         (inVehUnw && !inVehOverheadNeed) ||
@@ -500,7 +501,7 @@
         ctx.obs.s1 === "map" ||
         ctx.obs.s1 === "in_combat" ||
         isKnockdownStandUpNow(ctx.obs) ||
-        (!inVehOverheadNeed && !nadirUnwNeeded && totalAccRy <= thRy)
+        (!inVehOverheadNeed && !nadirUnwNeeded && !skyUnwNeeded && totalAccRy <= thRy)
       ) {
         return false;
       }
@@ -509,9 +510,11 @@
       if (isIgnitionContext && readRingState(getLiveLockpickParams(o)).tdScore >= 0.44) {
         return false;
       }
-      const undoRy = (nadirUnwNeeded || inVehOverheadNeed) ? -0.55 : -0.48;
+      const undoRy = skyUnwNeeded ? 0.55 : ((nadirUnwNeeded || inVehOverheadNeed) ? -0.55 : -0.48);
       let undoSec;
-      if (inVehOverheadNeed) {
+      if (skyUnwNeeded) {
+        undoSec = Math.min(1.20, Math.max(0.40, initPitchUnw / 22.0));
+      } else if (inVehOverheadNeed) {
         const pitchDur = (initPitchUnw !== null && initPitchUnw < -18.0)
           ? Math.min(0.90, Math.max(0.40, Math.abs(initPitchUnw) / 48.0))
           : 0.0;
@@ -534,14 +537,17 @@
             isKnockdownStandUpNow(ctx.obs)
           )
         ) break;
-        if (inVehOverheadNeed && rl >= 0.15) {
-          const curPIn = readLockpickBevPitch(ctx.obs);
+        if (skyUnwNeeded && rl >= 0.15) {
+          const curPSky = readLockpickPitchUnified(ctx.obs);
+          if (curPSky !== null && curPSky < 6.0) break;
+        } else if (inVehOverheadNeed && rl >= 0.15) {
+          const curPIn = readLockpickPitchUnified(ctx.obs);
           if (curPIn !== null && curPIn >= -12.0) break;
         } else if (nadirUnwNeeded && rl >= 0.20) {
-          const curP = readLockpickBevPitch(ctx.obs);
+          const curP = readLockpickPitchUnified(ctx.obs);
           if (curP !== null && curP >= -16.0) break;
         }
-        yield { rx: 0, ry: undoRy, stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+        yield { rx: 0, ry: undoRy, stage: "qte_lockpick", tag: skyUnwNeeded ? "pos:relevel_sky_camera_down" : "pos:lockpick_relevel_horizon" };
         const rdt = stepDt(ctx.obs);
         rl += rdt;
         elapsed += rdt;
@@ -606,6 +612,24 @@
       return q === 1 || q === 2;
     }
     let sawQte1InWait = Boolean(ctx.obs && isActiveDoorLockpickQteCls(ctx.obs));
+    function isKeyClonePromptInterruptNow(obsK) {
+      // FSM v232c (#2864 E332 P0 #3 — `repro_c01c02_lockpick_ignores_keyclone_sky_lock.json`):
+      // If `複製鑰匙`/`复制钥匙`/`鑰匙複製器` appears while in normal on-foot `qte_lockpick` (`!isKeyCloneContext`),
+      // and EITHER no `(R)` ring is active (`qteCls !== 1 && qteCls !== 2`) OR the free 3rd-person camera is actively
+      // pitching wildly (`<= -20°` nadir or `>= 10°` sky-zenith — proves NO locked `(R)` ring!), IMMEDIATELY abort
+      // so `steal_car.js` executes `△ pos:steal_key_clone_tri` (0 prolonged `ry=-0.99` sky-zenith lock)!
+      if (isIgnitionContext || isKeyCloneContext || !obsK || typeof obsK !== "object") return false;
+      if (obsK.s1 === "in_vehicle" || obsK.s1 === "menu" || obsK.s1 === "map") return false;
+      const C_kc = globalThis.__FSM_DRIVING_CORE__;
+      if (!C_kc || typeof C_kc.detectKeyClonePromptOcr !== "function" || !C_kc.detectKeyClonePromptOcr(obsK)) {
+        return false;
+      }
+      const qteK = Number(obsK.qteCls || 0);
+      if (qteK !== 1 && qteK !== 2) return true;
+      const pK = readLockpickPitchUnified(obsK);
+      if (pK !== null && (pK <= -20.0 || pK >= 10.0)) return true;
+      return false;
+    }
     function hasDoorLockpickPromptOcr(obsD) {
       if (!obsD || typeof obsD !== "object") return false;
       const fields = [obsD.v3LiveOCRSample, obsD.ocrText, obsD.hudText];
@@ -619,8 +643,7 @@
           txt.indexOf("撬鎖") >= 0 ||
           txt.indexOf("解鎖車門") >= 0 ||
           txt.indexOf("破窗") >= 0 ||
-          txt.indexOf("複製鑰匙") >= 0 ||
-          txt.indexOf("鑰匙複製器") >= 0
+          (isKeyCloneContext && (txt.indexOf("複製鑰匙") >= 0 || txt.indexOf("鑰匙複製器") >= 0 || txt.indexOf("复制钥匙") >= 0))
         ) {
           return true;
         }
@@ -666,6 +689,10 @@
       if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, elapsed };
       if (isLockpickWantedOnFootNow(ctx.obs)) return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, totalAccRy, elapsed };
       if (isLockpickRcDroneVanNow(ctx.obs)) return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, totalAccRy, elapsed };
+      if (isKeyClonePromptInterruptNow(ctx.obs)) {
+        const relKcW = yield* unwindLockpickPitchIfNeeded(0.05);
+        return { ok: false, reason: "key_clone_prompt_interrupt", keyClonePromptDetected: true, totalAccRy, relevelDone: relKcW, elapsed };
+      }
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
       if (!isIgnitionContext && ctx.obs && isActiveDoorLockpickQteCls(ctx.obs)) sawQte1InWait = true;
@@ -863,6 +890,10 @@
           if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
           if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
           if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
+          if (isKeyClonePromptInterruptNow(ctx.obs)) {
+            const relKcR = yield* unwindLockpickPitchIfNeeded(0.05);
+            return { ok: false, reason: "key_clone_prompt_interrupt", keyClonePromptDetected: true, totalAccRy, relevelDone: relKcR, elapsed };
+          }
           lpRound = getLiveLockpickParams(o);
           rState = readRingState(lpRound);
           if (rState.present) {
@@ -906,6 +937,7 @@
       let accRx = 0;
       let accRy = 0;
       let sweepNadirSec = 0;
+      let sweepSkySec = 0;
       const spinAbortSec = isIgnitionContext
         ? Math.min(Number(o.falseRingAbortSec) || 0.25, 0.25)
         : Number(o.falseRingAbortSec);
@@ -916,6 +948,10 @@
         if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
         if (isLockpickWantedOnFootNow(ctx.obs)) return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, totalAccRy, elapsed };
         if (isLockpickRcDroneVanNow(ctx.obs)) return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, totalAccRy, elapsed };
+        if (isKeyClonePromptInterruptNow(ctx.obs)) {
+          const relKcS = yield* unwindLockpickPitchIfNeeded(0.05);
+          return { ok: false, reason: "key_clone_prompt_interrupt", keyClonePromptDetected: true, totalAccRy, relevelDone: relKcS, elapsed };
+        }
         const lp = getLiveLockpickParams(o);
         const spinMotionTh = lp.spinGuardMotion;
         const curRingState = readRingState(lp);
@@ -991,6 +1027,7 @@
           let hold = 0;
           let holdSpinSec = 0;
           let holdNadirSec = 0;
+          let holdSkySec = 0;
           let ringGoneSec = 0;
           let coolOffSec = 0;
           let redClearedSec = 0;
@@ -1001,6 +1038,10 @@
             if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
             if (isLockpickWantedOnFootNow(ctx.obs)) return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, totalAccRy, elapsed };
             if (isLockpickRcDroneVanNow(ctx.obs)) return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, totalAccRy, elapsed };
+            if (isKeyClonePromptInterruptNow(ctx.obs)) {
+              const relKcH = yield* unwindLockpickPitchIfNeeded(0.05);
+              return { ok: false, reason: "key_clone_prompt_interrupt", keyClonePromptDetected: true, heldPeakOnce: false, accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relKcH, elapsed };
+            }
             const lpHold = getLiveLockpickParams(o);
             const liveHoldSec = lpHold.holdSec;
             const liveMinIgnHold = Math.min(minIgnHold, liveHoldSec);
@@ -1057,6 +1098,25 @@
               }
             } else {
               holdNadirSec = 0;
+            }
+            // FSM v232c (#2864 E332 P0 #3 — `repro_c01c02` 7s `ry=-0.99` -> `+15°` Sky-Zenith Slam Cure!):
+            // A real door lockpick locks the camera horizontally; holding `ry < -0.25` while free camera slams
+            // `>= +10.0°` sky-zenith on foot proves NO ring is open -> immediately abort & pull pitch back down!
+            if (
+              !isIgnitionContext &&
+              ctx.obs &&
+              ctx.obs.s1 !== "in_vehicle" &&
+              holdPitchUnified !== null &&
+              holdPitchUnified >= 10.0 &&
+              (holdRy < -0.25 || Number(ctx.obs.qteCls || 0) === 0 || holdPitchUnified >= 12.0)
+            ) {
+              holdSkySec += hdt;
+              if ((holdSkySec + 1e-6) >= 0.25) {
+                const relevelHoldSky = yield* unwindLockpickPitchIfNeeded(0.05);
+                return { ok: false, reason: "false_ring_sky_pitch_slam", heldPeakOnce: false, accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelHoldSky, elapsed };
+              }
+            } else {
+              holdSkySec = 0;
             }
             // 5) 確認解鎖了嗎？
             if (checkUnlockedInVehicle(ctx.obs, hdt)) {
@@ -1147,6 +1207,16 @@
           }
         } else {
           sweepNadirSec = 0;
+        }
+        // FSM v232c (#2864 E332 P0 #3): Abort `lockpick_sweep` on on-foot sky-zenith pitch slam (`>= +10.0°` for `>= 0.30s`)!
+        if (!isIgnitionContext && ctx.obs && ctx.obs.s1 !== "in_vehicle" && swPitchUnified !== null && swPitchUnified >= 10.0) {
+          sweepSkySec += sdt;
+          if ((sweepSkySec + 1e-6) >= 0.30) {
+            const relevelSwSky = yield* unwindLockpickPitchIfNeeded(0.05);
+            return { ok: false, reason: "false_ring_sky_pitch_slam", heldPeakOnce: false, accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelSwSky, elapsed };
+          }
+        } else {
+          sweepSkySec = 0;
         }
 
         const hasRedDeltaFine = Boolean(

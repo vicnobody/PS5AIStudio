@@ -3081,6 +3081,7 @@
     function clearStolenSedanConfirmation(preserveDeadEngineCounters) {
       summary.stolenSedanConfirmed = false;
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+      globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = false;
       globalThis.__SHOP_STOLEN_CAR_VERIFIED__ = false;
       globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
       globalThis.__FSM_CANOPY_STUCK_STATE__ = { stuckSec: 0, trapCycles: 0, progressSec: 0, anchorHudMiles: null };
@@ -5899,7 +5900,30 @@
               if (inZeroVehTilePlaza) {
                 const plazaSign = (summary.searchAttempts % 2 === 0) ? 1.0 : -1.0;
                 let ptEsc = 0;
+                let ptSkyFixSec = 0;
+                let ptSkyFixActive = false;
                 while (ptEsc < 4.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  // FSM v232c (#2864 E332 P0 #3): Pull sky-zenith camera (`physPitchDeg >= 10°` -> `< 5°` hysteresis)
+                  // back to horizon via K6-clean `stage: "qte_lockpick", ry: +0.55` before continuing road escape!
+                  const dtEscP = readDynTruthMission(ctx.obs);
+                  const bEscP = (ctx.obs.bev && typeof ctx.obs.bev === "object") ? ctx.obs.bev : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+                  const pitchEsc = (dtEscP && Number.isFinite(dtEscP.physPitchDeg))
+                    ? dtEscP.physPitchDeg
+                    : ((bEscP && Number.isFinite(Number(bEscP.pitchDeg))) ? Number(bEscP.pitchDeg) : NaN);
+                  if (Number.isFinite(pitchEsc) && pitchEsc >= 10.0) ptSkyFixActive = true;
+                  else if (!Number.isFinite(pitchEsc) || pitchEsc < 5.0) ptSkyFixActive = false;
+                  if (ptSkyFixActive && ptSkyFixSec < 1.20) {
+                    globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
+                    const skyEscAct = { lx: 0, ly: 0, rx: 0, ry: 0.55, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:relevel_sky_camera_down" };
+                    if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") globalThis.__FSM_HFSM__.stamp(skyEscAct, "1b");
+                    cycleYielded = true;
+                    yield skyEscAct;
+                    const pdtS = stepDt(ctx.obs);
+                    ptEsc += pdtS;
+                    ptSkyFixSec += pdtS;
+                    onFootNoVehicleSec += pdtS;
+                    continue;
+                  }
                   if ((Number(ctx.obs.vehFrac) || 0) >= 0.08 || (Number(ctx.obs.roadFrac) || 0) >= 0.18) break;
                   cycleYielded = true;
                   const d9p = Array.isArray(ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9 ? ctx.obs.corridorDepth9 : null;
@@ -6647,7 +6671,29 @@
                   let alcoveZeroRoadSec = 0;
                   let alcovePivotActive = false;
                   let alcoveTurnSign = 0;
+                  let waSkyFixSec = 0;
+                  let waSkyFixActive = false;
                   while (wa < walkawayDurSec && ctx.obs.s1 === "on_foot") {
+                    // FSM v232c (#2864 E332 P0 #3): Pull sky-zenith camera (`physPitchDeg >= 10°` -> `< 5°` hysteresis) back to horizon!
+                    const dtWaP = readDynTruthMission(ctx.obs);
+                    const bWaP = (ctx.obs.bev && typeof ctx.obs.bev === "object") ? ctx.obs.bev : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+                    const pitchWa = (dtWaP && Number.isFinite(dtWaP.physPitchDeg))
+                      ? dtWaP.physPitchDeg
+                      : ((bWaP && Number.isFinite(Number(bWaP.pitchDeg))) ? Number(bWaP.pitchDeg) : NaN);
+                    if (Number.isFinite(pitchWa) && pitchWa >= 10.0) waSkyFixActive = true;
+                    else if (!Number.isFinite(pitchWa) || pitchWa < 5.0) waSkyFixActive = false;
+                    if (waSkyFixActive && waSkyFixSec < 1.20) {
+                      globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
+                      const skyWaAct = { lx: 0, ly: 0, rx: 0, ry: 0.55, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:relevel_sky_camera_down" };
+                      if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") globalThis.__FSM_HFSM__.stamp(skyWaAct, "1b");
+                      cycleYielded = true;
+                      yield skyWaAct;
+                      const wdtS = stepDt(ctx.obs);
+                      wa += wdtS;
+                      waSkyFixSec += wdtS;
+                      onFootNoVehicleSec += wdtS;
+                      continue;
+                    }
                     cycleYielded = true;
                     const dtWaProbe = (ctx.obs && Number(ctx.obs.dt) > 0 && Number(ctx.obs.dt) < 0.5) ? Number(ctx.obs.dt) : (1 / 30);
                     if (alleyVaultCooldownSec > 0) {
@@ -7526,6 +7572,19 @@
           globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ === true &&
           globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true
         );
+        // FSM v232c (#2864 E332 P0 #2 Defense-in-Depth):
+        // If this EXACT seated car ALREADY passed Map verification (`__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ && __FSM_VERIFIED_CAR_MAP_OK__`)
+        // and we did NOT steal a brand-new car (`!stoleThisCycle`, preserving Iron Law #1 fresh-car audit 100%!),
+        // NEVER re-open Pause/Map `2..5×` on a brief post-Map `eng=False` fade flicker!
+        let mapVerifiedThisCar = Boolean(
+          !stoleThisCycle &&
+          globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ === true &&
+          globalThis.__FSM_VERIFIED_CAR_MAP_OK__ === true
+        );
+        if (mapVerifiedThisCar) {
+          summary.payNSprayMarked = true;
+          summary.stolenSedanConfirmed = true;
+        }
         if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !alreadyAtPayNSprayPreMap && !summary.payNSprayMarked && !suppressUnmovedPreMap && waypointFailCooldownSec <= 0 && seatedVisualPreMap && effInVehNow()) {
           // FSM v230s (#2693 P0 #2b — E320 c03..c05 phantom `route.active=true, minimapGpsConf=0.20..0.25` cure!):
           // Require genuine `minimapGpsConf >= 0.35` (`o.gpsAlreadyActiveConf`) before treating a route as already active!
@@ -7870,6 +7929,8 @@
         }
         if (wpRes && wpRes.ok) {
           summary.payNSprayMarked = true;
+          mapVerifiedThisCar = true;
+          globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = true;
           if (wpRes.branchIndex !== undefined && Number.isFinite(Number(wpRes.branchIndex))) {
             payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(wpRes.branchIndex))));
             summary.payNSprayBranchIndex = payNSprayBranchIndex;
@@ -7877,6 +7938,24 @@
           causalVehicleLatched = true;
           waypointFailCooldownSec = 0;
           if (wpRes.skipped) summary.payNSpraySkippedAlreadyActive = true;
+          // FSM v232c (#2864 E332 P0 #2 Defense-in-Depth):
+          // Absorb brief `<= 0.50s` Pause/Map-close fade where `s1` or `dynamicTruth` flickers `physSeatedInCar=false` / `eng=false`
+          // right after `set_paynspray_waypoint` succeeds so Stage 3 driving starts cleanly instead of looping Map `5×`!
+          let postMapSettleT = 0;
+          while (postMapSettleT < 0.50 && ctx.obs && ctx.obs.s1 !== "in_water" && ctx.obs.s1 !== "in_combat") {
+            const dtPm = readDynTruthMission(ctx.obs);
+            const mapFadeNow = Boolean(
+              ctx.obs.s1 === "map" ||
+              ctx.obs.s1 === "menu" ||
+              (dtPm !== null && (dtPm.physSeatedInCar === false || dtPm.physEngineActive === false))
+            );
+            if (!mapFadeNow) break;
+            cycleYielded = true;
+            const pmAct = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:post_map_close_settle" };
+            if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") globalThis.__FSM_HFSM__.stamp(pmAct, "4e");
+            yield pmAct;
+            postMapSettleT += stepDt(ctx.obs);
+          }
         } else {
               // #435 Fix c + Pit Stop 20 (#537) + Pit Stop 81 (#827): 22s retry cooldown + deterministic rail fallback on next retry!
               atlasFailedInVeh = true;
@@ -7909,7 +7988,7 @@
         if (stoleThisCycle) {
           postStealWindowLeftSec = 35.0;
         }
-        for (let slice = 1; slice <= o.maxDriveSlices && effInVehNow(); slice++) {
+        for (let slice = 1; slice <= o.maxDriveSlices && (effInVehNow() || (slice === 1 && mapVerifiedThisCar && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_water" && ctx.obs.s1 !== "in_combat")); slice++) {
           if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;

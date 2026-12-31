@@ -39788,6 +39788,102 @@ test("FSM v232b (#2846 35-Node Deep HFSM + L0 Primitives + 5c-0..5c-6 Escalating
   }
 });
 
+test("FSM v232c (#2864 E332 P0 #3 `qte_lockpick` Key-Clone Interrupt + Sky-Zenith Recovery, E332 P0 #2 Map-Close `eng=False` Flicker Immunity & `1a↔2a`/`2a↔2b` `0.60s` Commit Dwell): (1) `qte_lockpick` immediately aborts `key_clone_prompt_interrupt` on `複製鑰匙`/`破窗` & hands off to `△ pos:steal_key_clone_tri` with 0 sky-lock, (2) `physPitchDeg >= 10°` emits K6-clean `ry >= 0.55` (`1b`) in `1b` scan & `phantom_steal_road_escape`, (3) verified car post-Map `eng=False` fade executes exact `1` Map call, (4) `0.60s` dwell prevents `1a↔2a`/`2a↔2b` `LOOP_ALERT`!", () => {
+  // (1) `qte_lockpick` key_clone_prompt_interrupt + sky-zenith slam unwind
+  {
+    const h = createHost({ matcher: (_roi, sig) => (sig && sig.id === "lockpick_r_ring_v1") ? 0.72 : 0.0 });
+    h.start("qte_lockpick", { waitRingTimeoutSec: 0.5, timeoutSec: 6.0 });
+    let res = null;
+    for (let k = 0; k < 40; k++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", qteCls: k >= 6 ? 0 : 1,
+        v3LiveOCRSample: k >= 6 ? ["複製鑰匙", "破窗"] : [],
+        dynamicTruth: { physSeatedInCar: false, physPitchDeg: k >= 6 ? -35.0 : 0.0, physCameraHorizonOk: k < 6 },
+      }));
+      if (r.done) { res = r.result; break; }
+    }
+    assert.equal(res && res.reason, "key_clone_prompt_interrupt");
+    assert.equal(res && res.keyClonePromptDetected, true);
+  }
+
+  // (2) `physPitchDeg >= 10°` K6-clean sky-down recovery in `lock_and_approach_target`
+  {
+    const hS = createHost({ matcher: () => 0.0 });
+    hS.start("lock_and_approach_target", { timeoutSec: 4.0 });
+    let p = 15.0, downTicks = 0;
+    for (let k = 0; k < 30; k++) {
+      const r = hS.tick(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0, roadFrac: 0.1,
+        corridorDepth9: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        dynamicTruth: { physSeatedInCar: false, physPitchDeg: p, physCameraHorizonOk: p < 6.0 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "sky-down recovery MUST have 0 K6 masks");
+      if (r.action.tag === "pos:relevel_sky_camera_down" && r.action.ry >= 0.55) {
+        downTicks++;
+        p = Math.max(0, p - 2.0);
+      }
+    }
+    assert.ok(downTicks >= 5 && p < 6.0, `expected K6-clean sky recovery <6°, got downTicks=${downTicks}, p=${p}`);
+  }
+
+  // (3) Map-close `eng=False` fade flicker defense-in-depth -> exact 1 Map call
+  {
+    const hM = createHost({ matcher: () => 0.0 });
+    let mapCalls = 0, drvCalls = 0, settleT = 0;
+    hM.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      mapCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["options"], stage: "map_waypoint", tag: "pos:menu_atlas_open_pause" };
+      return { ok: true, stolenSedanConfirmed: true, branchIndex: 0 };
+    });
+    hM.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      drvCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 10.0, sliceGpsRatio: 0.9, sliceMovedPhysically: true, vehicleConfirmedDriven: true };
+    });
+    hM.start("steal_and_sell_car", { maxCycles: 2, continuous: true, maxDriveSlices: 1, skipHudWake: true, autoMarkPayNSpray: true, toggles: { sellCarMenu: false } });
+    for (let k = 0; k < 25; k++) {
+      const fade = (mapCalls === 1 && settleT < 3);
+      const r = hM.tick(makeObs({
+        dt: 0.05, s1: fade ? "on_foot" : "in_vehicle", engineRunning: !fade, minimapGpsConf: mapCalls >= 1 ? 0.85 : 0.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+        dynamicTruth: { physSeatedInCar: !fade, physEngineActive: !fade, physMoving: !fade, physSpeedMps: fade ? 0 : 8, physBestClearM: 12, physBestOpenSteer: 0, physBestRevDir: 0, physStuckPushing: false, physInWater: false, physPitchDeg: 0, physCameraHorizonOk: true, refinedS1: fade ? "on_foot" : "in_vehicle" },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:post_map_close_settle") settleT++;
+    }
+    assert.equal(mapCalls, 1, `verified car post-Map fade must NOT re-open Map, got mapCalls=${mapCalls}`);
+    assert.ok(settleT >= 3 && drvCalls >= 2, `must absorb fade (${settleT}) and enter Stage 3 (${drvCalls})`);
+  }
+
+  // (4) `1a↔2a`/`2a↔2b` `0.60s` commit dwell suppresses FOV-edge chatter
+  {
+    const hD = createHost({ matcher: () => 0.0 });
+    const Hd = hD.sandbox.__FSM_HFSM__;
+    Hd.resetHistory(true);
+    hD.start("lock_and_approach_target", { timeoutSec: 5.0 });
+    let flips = 0, prev = "";
+    for (let k = 0; k < 30; k++) {
+      const cx = k < 4 ? 0.76 : (k < 7 ? 0.52 : ((k % 2 === 0) ? 0.74 : 0.55));
+      const r = hD.tick(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0.08, roadFrac: 0.60,
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+        traffic: (k === 10 || k === 11)
+          ? { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false }, cars: [] }
+          : { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: true, cx: cx - 0.5, cy: 0.56, w: 0.16, h: 0.12, area: 0.03, dist: 0.30, isSedanCandidate: true }, cars: [{ cx: cx - 0.5, cy: 0.56, w: 0.16, h: 0.12, area: 0.03, dist: 0.30, isParked: true, isSedanCandidate: true }] },
+      }));
+      if (r.done) break;
+      const cur = r.action.hfsm.code;
+      if (prev && cur !== prev && ["1a", "2a", "2b"].includes(cur) && ["1a", "2a", "2b"].includes(prev)) flips++;
+      prev = cur;
+    }
+    assert.ok(!Hd.getLoopAlert() || !Hd.getLoopAlert().active, "0.60s dwell must prevent 1a↔2a / 2a↔2b loopAlert");
+    assert.ok(flips <= 3, `expected <=3 transitions across 30 jittering ticks, got ${flips}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

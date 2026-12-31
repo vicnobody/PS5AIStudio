@@ -14973,6 +14973,260 @@ function runFixture73V232bDeepHfsm5cRouterAndE331Fixes() {
   ]);
 }
 
+// ============================================================================
+// Fixture 74 (FSM v232c #2864 — E332 P0 #3 `qte_lockpick` Key-Clone Interrupt
+//             + `90.2s` Sky-Zenith Lock Recovery, E332 P0 #2 Map-Close `eng=False`
+//             Flicker Defense-in-Depth, & E332 Hotspot `1a↔2a`/`2a↔2b` `0.60s` Dwell):
+// ============================================================================
+function runFixture74V232cE332KeyCloneSkyLockMapFlickerAndDwell() {
+  const stats = {
+    lpKeyCloneAbortOk: false,
+    stealCarKeyCloneHandoffOk: false,
+    lpSkyZenithSlamAbortOk: false,
+    keyCloneNegSolveOk: false,
+    skyDown1bOk: false,
+    skyDownPhantomEscapeOk: false,
+    mapCloseEngFlickerSingleCallOk: false,
+    dwell1a2a2bZeroLoopOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 74A: E332 c01c02 `qte_lockpick` ignores `['複製鑰匙', '破窗']` -> `key_clone_prompt_interrupt` + `steal_car` `△` handoff + sky slam abort + Gate #36 neg control
+  {
+    const sb1 = createSandbox();
+    sb1.ctx.cv.match = (_roi, sig) => (sig && sig.id === "lockpick_r_ring_v1") ? 0.72 : ((sig && sig.id === "lockpick_hot_red_v1") ? 0.75 : 0.0);
+    const g1 = sb1.skills.get("qte_lockpick")(sb1.ctx, { waitRingTimeoutSec: 1.0, timeoutSec: 8.0 });
+    let res1 = null, skyHoldTicks1 = 0;
+    for (let k = 0; k < 60; k++) {
+      const hasKcOcr = k >= 8;
+      const obs1 = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5, qteCls: k === 8 ? 0 : 1,
+        v3LiveOCRSample: hasKcOcr ? ["複製鑰匙", "破窗"] : [],
+        dynamicTruth: { physSeatedInCar: false, physPitchDeg: k >= 8 ? -45.0 : -5.0, physCameraHorizonOk: k < 8 },
+      };
+      sb1.ctx.obs = obs1;
+      const st = g1.next();
+      if (st.done) { res1 = st.value; break; }
+      const a = checkActionInvariants(sb1.sandbox, sb1.ctx, obs1, st.value, stats);
+      if (a.tag === "lockpick_hold_peak" && Number(a.ry) < -0.5) skyHoldTicks1++;
+    }
+    stats.lpKeyCloneAbortOk = Boolean(res1 && res1.reason === "key_clone_prompt_interrupt" && res1.keyClonePromptDetected === true && skyHoldTicks1 === 0);
+
+    const sb2 = createSandbox();
+    sb2.ctx.cv.match = (_roi, sig) => (sig && sig.id === "lockpick_r_ring_v1") ? 0.72 : 0.0;
+    const g2 = sb2.skills.get("steal_car")(sb2.ctx, { skipWake: true, holdTriSec: 0.20, holdSettleSec: 0.15, lockpickWaitSec: 1.0 });
+    let sawLpTick2 = 0, kcTri2 = 0, cancelCirc2 = 0, sqSmash2 = 0;
+    for (let k = 0; k < 140; k++) {
+      const obs2 = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5, vehFrac: 0.25, roadFrac: 0.45,
+        qteCls: sawLpTick2 >= 3 ? 0 : 1,
+        v3LiveOCRSample: sawLpTick2 >= 3 ? ["^複製鑰匙", "破窗"] : [],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: true, area: 0.06, cx: 0, dist: 0.05, isSedanCandidate: true } },
+        dynamicTruth: { physSeatedInCar: false, physPitchDeg: sawLpTick2 >= 3 ? 12.0 : 0.0, physCameraHorizonOk: sawLpTick2 < 3 },
+      };
+      sb2.ctx.obs = obs2;
+      const st = g2.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb2.sandbox, sb2.ctx, obs2, st.value, stats);
+      if (a.tag === "lockpick_sweep" || a.tag === "lockpick_wait_ring") sawLpTick2++;
+      if (a.tag === "pos:steal_key_clone_tri" && a.buttons.includes("triangle")) kcTri2++;
+      if (a.tag === "steal_cancel_lockpick" || a.buttons.includes("circle")) cancelCirc2++;
+      if (a.tag === "steal_break_window" || a.buttons.includes("square")) sqSmash2++;
+    }
+    stats.stealCarKeyCloneHandoffOk = Boolean(kcTri2 >= 8 && cancelCirc2 === 0 && sqSmash2 === 0);
+
+    const sb3 = createSandbox();
+    sb3.ctx.cv.match = (_roi, sig) => (sig && sig.id === "lockpick_r_ring_v1") ? 0.72 : ((sig && sig.id === "lockpick_hot_red_v1") ? 0.75 : 0.0);
+    const g3 = sb3.skills.get("qte_lockpick")(sb3.ctx, { waitRingTimeoutSec: 0.5, timeoutSec: 8.0 });
+    let res3 = null, skyDownUnw3 = 0, holdSkyTicks3 = 0;
+    for (let k = 0; k < 80; k++) {
+      const obs3 = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5, qteCls: 1,
+        dynamicTruth: { physSeatedInCar: false, physPitchDeg: skyDownUnw3 >= 4 ? 3.0 : 15.0, physCameraHorizonOk: skyDownUnw3 >= 4 },
+      };
+      sb3.ctx.obs = obs3;
+      const st = g3.next();
+      if (st.done) { res3 = st.value; break; }
+      const a = checkActionInvariants(sb3.sandbox, sb3.ctx, obs3, st.value, stats);
+      if (a.tag === "lockpick_hold_peak") holdSkyTicks3++;
+      if (a.tag === "pos:relevel_sky_camera_down" && Number(a.ry) >= 0.50) skyDownUnw3++;
+    }
+    stats.lpSkyZenithSlamAbortOk = Boolean(res3 && res3.reason === "false_ring_sky_pitch_slam" && skyDownUnw3 >= 3 && holdSkyTicks3 <= 12);
+
+    const sb4 = createSandbox();
+    let sw4 = 0, hp4 = 0;
+    sb4.ctx.cv.match = (_roi, sig) => {
+      if (sig && sig.id === "lockpick_r_ring_v1") return 0.55;
+      if (sig && sig.id === "lockpick_hot_red_v1") return sw4 >= 4 ? 0.72 : 0.0;
+      return 0.0;
+    };
+    const g4 = sb4.skills.get("qte_lockpick")(sb4.ctx, { isKeyCloneAttempt: true, waitRingTimeoutSec: 1.0, timeoutSec: 8.0 });
+    let res4 = null;
+    for (let k = 0; k < 80; k++) {
+      const obs4 = {
+        dt: 0.05, s1: hp4 >= 4 ? "in_vehicle" : "on_foot", engineRunning: hp4 >= 4, motion: 1.0,
+        qteCls: hp4 >= 4 ? 0 : 1, v3LiveOCRSample: hp4 >= 4 ? [] : ["△ 複製鑰匙", "□ 破窗"],
+        dynamicTruth: { physSeatedInCar: hp4 >= 4, physPitchDeg: -2.0, physCameraHorizonOk: true },
+      };
+      sb4.ctx.obs = obs4;
+      const st = g4.next();
+      if (st.done) { res4 = st.value; break; }
+      const a = checkActionInvariants(sb4.sandbox, sb4.ctx, obs4, st.value, stats);
+      if (a.tag === "lockpick_sweep" || a.tag === "lockpick_fine") sw4++;
+      if (a.tag === "lockpick_hold_peak") hp4++;
+    }
+    stats.keyCloneNegSolveOk = Boolean(res4 && res4.ok === true && res4.reason === "unlocked");
+  }
+
+  // Part 74B: Sky-Zenith Recovery (`physPitchDeg >= 10°` -> K6-clean `ry >= 0.55`, HFSM `1b`) in `1b` scan & `phantom_steal_road_escape`!
+  {
+    const sb1b = createSandbox();
+    const g1b = sb1b.skills.get("lock_and_approach_target")(sb1b.ctx, { timeoutSec: 6.0 });
+    let pitch1b = 15.0, skyDown1b = 0, recoveredStep1b = -1;
+    for (let k = 0; k < 40; k++) {
+      const obs1b = {
+        dt: 0.05, s1: "on_foot", motion: 1.0, vehFrac: 0.0, roadFrac: 0.1,
+        corridorDepth9: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3],
+        corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        dynamicTruth: { physSeatedInCar: false, physPitchDeg: pitch1b, physCameraHorizonOk: pitch1b < 6.0 },
+      };
+      sb1b.ctx.obs = obs1b;
+      const st = g1b.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb1b.sandbox, sb1b.ctx, obs1b, st.value, stats);
+      if (a.tag === "pos:relevel_sky_camera_down" && Number(a.ry) >= 0.55 && a.hfsm && a.hfsm.code === "1b") {
+        skyDown1b++;
+        pitch1b = Math.max(0.0, pitch1b - 2.0);
+        if (pitch1b < 6.0 && recoveredStep1b < 0) recoveredStep1b = k;
+      }
+    }
+    stats.skyDown1bOk = Boolean(skyDown1b >= 5 && recoveredStep1b >= 0 && recoveredStep1b <= 25);
+
+    const sbPh = createSandbox();
+    const origLkPh = sbPh.skills.get("lock_and_approach_target");
+    sbPh.skills.set("lock_and_approach_target", function* () { return { ok: false, reason: "timeout" }; });
+    const gPh = sbPh.skills.get("steal_and_sell_car")(sbPh.ctx, { maxCycles: 1, continuous: false, useLockAndApproachSkill: true, toggles: { sellCarMenu: false } });
+    let pitchPh = 15.0, skyDownPh = 0, sprPh = 0;
+    for (let k = 0; k < 70; k++) {
+      const obsPh = {
+        dt: 0.05, s1: "on_foot", motion: 1.0, vehFrac: 0.0, roadFrac: 0.0,
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false }, cars: [] },
+        dynamicTruth: { physSeatedInCar: false, physPitchDeg: pitchPh, physCameraHorizonOk: pitchPh < 6.0 },
+      };
+      sbPh.ctx.obs = obsPh;
+      const st = gPh.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbPh.sandbox, sbPh.ctx, obsPh, st.value, stats);
+      if (a.tag === "pos:relevel_sky_camera_down" && Number(a.ry) >= 0.55 && a.hfsm && a.hfsm.code === "1b") {
+        skyDownPh++;
+        pitchPh = Math.max(0.0, pitchPh - 2.0);
+      }
+      if (a.tag === "pos:phantom_steal_road_escape") sprPh++;
+    }
+    stats.skyDownPhantomEscapeOk = Boolean(skyDownPh >= 5 && sprPh >= 2 && pitchPh < 6.0);
+    sbPh.skills.set("lock_and_approach_target", origLkPh);
+  }
+
+  // Part 74C: E332 P0 #2 Defense-in-Depth — Map-Close `eng=False`/`physSeatedInCar=false` 3-tick fade -> exact `1` Map call + Stage 3 driving!
+  {
+    const sbM = createSandbox();
+    let mapCallsM = 0, drvCallsM = 0, postMapSettleM = 0;
+    sbM.skills.set("set_paynspray_waypoint", function* () {
+      mapCallsM++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["options"], stage: "map_waypoint", tag: "pos:menu_atlas_open_pause" };
+      return { ok: true, stolenSedanConfirmed: true, branchIndex: 0 };
+    });
+    sbM.skills.set("opt_a_toggle_shield", function* () {
+      drvCallsM++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 10.0, sliceGpsRatio: 0.9, sliceMovedPhysically: true, vehicleConfirmedDriven: true };
+    });
+    const gM = sbM.skills.get("steal_and_sell_car")(sbM.ctx, {
+      maxCycles: 2, continuous: true, maxDriveSlices: 1, skipHudWake: true, toggles: { sellCarMenu: false },
+    });
+    for (let k = 0; k < 25; k++) {
+      const inFade = (mapCallsM === 1 && postMapSettleM < 3);
+      const obsM = {
+        dt: 0.05, s1: inFade ? "on_foot" : "in_vehicle", engineRunning: !inFade, motion: 2.0,
+        minimapGpsConf: mapCallsM >= 1 ? 0.85 : 0.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+        dynamicTruth: {
+          physSeatedInCar: !inFade, physEngineActive: !inFade, physMoving: !inFade, physSpeedMps: inFade ? 0.0 : 8.0,
+          physBestClearM: 12.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: inFade ? "on_foot" : "in_vehicle",
+        },
+      };
+      sbM.ctx.obs = obsM;
+      const st = gM.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbM.sandbox, sbM.ctx, obsM, st.value, stats);
+      if (a.tag === "pos:post_map_close_settle") postMapSettleM++;
+    }
+    stats.mapCloseEngFlickerSingleCallOk = Boolean(mapCallsM === 1 && postMapSettleM >= 3 && drvCallsM >= 2);
+  }
+
+  // Part 74D: E332 Hotspot `1a↔2a` & `2a↔2b` `0.60s` Commit Dwell (0 `LOOP_ALERT`s on FOV-edge jitter!)
+  {
+    const sbD = createSandbox();
+    const Hd = sbD.sandbox.__FSM_HFSM__;
+    Hd.resetHistory(true);
+    const gD = sbD.skills.get("lock_and_approach_target")(sbD.ctx, { timeoutSec: 6.0 });
+    let flips2a2b = 0, prevC = "";
+    for (let k = 0; k < 32; k++) {
+      const isOffInit = k < 4;
+      const isCenter = k >= 4 && k < 7;
+      const isDropout = (k === 10 || k === 11);
+      const cxVal = isOffInit ? 0.76 : (isCenter ? 0.52 : ((k % 2 === 0) ? 0.74 : 0.55));
+      const obsD = {
+        dt: 0.05, s1: "on_foot", motion: 1.5, vehFrac: 0.08, roadFrac: 0.60,
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+        traffic: isDropout
+          ? { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false }, cars: [] }
+          : {
+              egoCarVisible: false, egoCarCoverage: 0,
+              parkedCarTarget: { present: true, cx: cxVal - 0.5, cy: 0.56, w: 0.16, h: 0.12, area: 0.03, dist: 0.30, isSedanCandidate: true },
+              cars: [{ cx: cxVal - 0.5, cy: 0.56, w: 0.16, h: 0.12, area: 0.03, dist: 0.30, isParked: true, isSedanCandidate: true }],
+            },
+      };
+      sbD.ctx.obs = obsD;
+      const st = gD.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbD.sandbox, sbD.ctx, obsD, st.value, stats);
+      const cur = a.hfsm ? a.hfsm.code : "";
+      if (prevC && cur && cur !== prevC && (cur === "1a" || cur === "2a" || cur === "2b") && (prevC === "1a" || prevC === "2a" || prevC === "2b")) {
+        flips2a2b++;
+      }
+      prevC = cur;
+    }
+    const alD = Hd.getLoopAlert();
+    stats.dwell1a2a2bZeroLoopOk = Boolean((!alD || !alD.active) && flips2a2b <= 3);
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture74V232cE332KeyCloneSkyLockMapFlickerAndDwell();
+  evaluateGate("74", "FSM v232c E332 keyclone-lp + sky + map + dwell", m, [
+    ["lpKeyCloneAbortOk == true", m.lpKeyCloneAbortOk === true, `got ${m.lpKeyCloneAbortOk}`],
+    ["stealCarKeyCloneHandoffOk == true", m.stealCarKeyCloneHandoffOk === true, `got ${m.stealCarKeyCloneHandoffOk}`],
+    ["lpSkyZenithSlamAbortOk == true", m.lpSkyZenithSlamAbortOk === true, `got ${m.lpSkyZenithSlamAbortOk}`],
+    ["keyCloneNegSolveOk == true", m.keyCloneNegSolveOk === true, `got ${m.keyCloneNegSolveOk}`],
+    ["skyDown1bOk == true", m.skyDown1bOk === true, `got ${m.skyDown1bOk}`],
+    ["skyDownPhantomEscapeOk == true", m.skyDownPhantomEscapeOk === true, `got ${m.skyDownPhantomEscapeOk}`],
+    ["mapCloseEngFlickerSingleCallOk == true", m.mapCloseEngFlickerSingleCallOk === true, `got ${m.mapCloseEngFlickerSingleCallOk}`],
+    ["dwell1a2a2bZeroLoopOk == true", m.dwell1a2a2bZeroLoopOk === true, `got ${m.dwell1a2a2bZeroLoopOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -15124,6 +15378,8 @@ for (const r of results) {
     detail = `v232 hfsm[${m.catalogCount}/35,tbl=${m.transitionTableCompleteOk},4st=${m.fourStepContractOk},seen=${m.liveCodesSeen},trMask=${m.liveTransitionsMask},hist=${m.historyRingAndResetOk}] 2a=${m.stage2aAimRxOk} 3e[seat=${m.stage3eSeatedEscapeOk}(sq=${m.stage3eSeatedSquarePulses}),ft=${m.stage3eOnFootEscapeOk}] 3f=${m.stage3fResetTo1bOk} 5a[open=${m.stage5aOpenR2},mid=${m.stage5aMidClearR2},lead=${m.stage5aLeadEaseR2},flr=${m.stage5aTightFloorR2},ok=${m.stage5aMonotonicNoZeroOk}] 5b/c=${m.stage5bExitCodeOk}/${m.stage5cUnstuckCodeOk} 6c=${m.stage6cResetClearsMemoryOk} int=${m.interruptsCoveredOk} e330[pat=${m.e330PatioSedanInterruptOk},mz=${m.e330MazeSedanInterruptOk},tri=${m.e330DockGuaranteedTriOk},no3f=${m.e330NoFalse3fCancelOnZeroTriOk},dry=${m.e330DryWallOrVetoOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "73") {
     detail = `v232b 35n=${m.catalog35ExactOk} L0=${m.l0PrimitivesSafeOk} 6a[ok=${m.e331_6aSignLockLeftOk},maxR=${m.e331_6aMaxWrongRightLx},r2=${m.e331_6aHighSpeedTaperR2}] kc[zh=${m.e331SimplifiedCloneKeyOcrOk},bw=${m.e331CloneKeyAndBreakFallbackOk}] 3f0=${m.e331Relevel1bAndZero3fTo2Ok} pp=${m.e331PingPongHysteresisOk} 5c[${m.playbooks5cDispatchedCount}/6,stk=${m.callStackPushPopOk},esc=${m.playbook5cEscalationAndBailoutOk}] loop=${m.loop2And3CycleAlertOk} hs=${m.hotspotsProfilerOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "74") {
+    detail = `v232c lpKc=${m.lpKeyCloneAbortOk}/${m.stealCarKeyCloneHandoffOk} skySlam=${m.lpSkyZenithSlamAbortOk} kcNeg=${m.keyCloneNegSolveOk} skyDn=${m.skyDown1bOk}/${m.skyDownPhantomEscapeOk} mapFlk=${m.mapCloseEngFlickerSingleCallOk} dwell=${m.dwell1a2a2bZeroLoopOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

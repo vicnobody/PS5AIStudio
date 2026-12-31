@@ -1654,11 +1654,16 @@
     let breakWindowIgnitionRes = null;
     let breakWindowIgnitionSeatedProof = false;
     let breakWindowHotwireSkippedEmptyAir = false;
+    if (lockpickRes && (lockpickRes.reason === "key_clone_prompt_interrupt" || lockpickRes.keyClonePromptDetected === true)) {
+      sawKeyClonePrompt = true;
+    }
     const noRingReason = Boolean(
       lockpickRes &&
       (lockpickRes.reason === "timeout_no_ring" ||
         lockpickRes.reason === "false_ring_camera_spun" ||
-        lockpickRes.reason === "false_ring_nadir_pitch_slam")
+        lockpickRes.reason === "false_ring_nadir_pitch_slam" ||
+        lockpickRes.reason === "false_ring_sky_pitch_slam" ||
+        lockpickRes.reason === "key_clone_prompt_interrupt")
     );
     const curHood = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
       ? ctx.obs.upperHoodLCR
@@ -1690,7 +1695,9 @@
     const needsCancelCircle = Boolean(
       lockpickTimedOut &&
       lockpickRes.reason !== "false_ring_camera_spun" &&
-      lockpickRes.reason !== "false_ring_nadir_pitch_slam"
+      lockpickRes.reason !== "false_ring_nadir_pitch_slam" &&
+      lockpickRes.reason !== "false_ring_sky_pitch_slam" &&
+      lockpickRes.reason !== "key_clone_prompt_interrupt"
     );
     // v146-pit173 (#1187 E173 c02) + v150-pit177 (#1209/#1210 E177 c01 dark glass stale `qteCls=1` cure):
     // After `lockpickTimedOut` (no `(R)` ring ever appeared!), veto empty-air `steal_break_window` when

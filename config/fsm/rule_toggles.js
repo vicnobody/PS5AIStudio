@@ -5615,6 +5615,7 @@
     ) return HFSM_NODES["4a"];
     if (
       t.indexOf("menu_atlas_close") >= 0 ||
+      t === "post_map_close_settle" ||
       t === "exit_orphaned_map" ||
       t.indexOf("exit_accidental_map") >= 0 ||
       t.indexOf("exit_accidental_pause") >= 0
@@ -5696,7 +5697,7 @@
     // 8) Phase 1: 找車
     if (t === "lock_recall_remembered") return HFSM_NODES["1a"];
     if (t === "lock_confirm_candidate") return HFSM_NODES["1c"];
-    if (t === "relevel_horizon_jog" || t === "repel_own_personal_car") return HFSM_NODES["1b"];
+    if (t === "relevel_horizon_jog" || t === "repel_own_personal_car" || t === "relevel_sky_camera_down") return HFSM_NODES["1b"];
     if (
       t.indexOf("lock_frontier") >= 0 ||
       t.indexOf("courtyard_exit") >= 0 ||

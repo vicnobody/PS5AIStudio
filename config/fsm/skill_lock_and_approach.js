@@ -1948,6 +1948,24 @@
     let repelOwnCarHoldSec = 0.0;
     let repelOwnCarSign = 1.0;
     let frontierLockHysteresisSec = 0.0;
+    // FSM v232c (#2864 E332 Hotspot Loop Reduction — `1a↔2a` & `2a↔2b` `0.60s` commit dwell):
+    let recalled1aHoldSec = 0.0;
+    let recalledBehindDropoutSec = 0.0;
+    let aim2aActive = false;
+    let aim2aCommitDwellSec = 0.0;
+    let post2aCenterDwellSec = 0.0;
+    function readUnifiedSkyPitchDeg(obsP) {
+      if (!obsP || typeof obsP !== "object") return NaN;
+      const dtP = (obsP.dynamicTruth && typeof obsP.dynamicTruth === "object") ? obsP.dynamicTruth : null;
+      if (dtP && dtP.physPitchDeg !== undefined && dtP.physPitchDeg !== null && Number.isFinite(Number(dtP.physPitchDeg))) {
+        return Number(dtP.physPitchDeg);
+      }
+      const bP = readObsBevLock(obsP);
+      if (bP && bP.pitchDeg !== undefined && bP.pitchDeg !== null && Number.isFinite(Number(bP.pitchDeg))) {
+        return Number(bP.pitchDeg);
+      }
+      return NaN;
+    }
     if (globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ === true) {
       globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = false;
       require1bScanTicks = Math.max(require1bScanTicks, 1);
@@ -3871,16 +3889,31 @@
       if ((Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0) > 0) {
         globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) - dtProbe);
       }
-      if (nadirCameraCooldownSec > 0.0) {
+      const unifiedPitchNowSky = readUnifiedSkyPitchDeg(obs);
+      const dtSkyCheck = (obs && obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+      const gpuPitchNowSky = (dtSkyCheck && dtSkyCheck.physPitchDeg !== undefined && dtSkyCheck.physPitchDeg !== null && Number.isFinite(Number(dtSkyCheck.physPitchDeg)))
+        ? Number(dtSkyCheck.physPitchDeg) : NaN;
+      // FSM v232c (#2864 E332 P0 #3 — `90.2s` sky-zenith cure):
+      // Trigger fast K6-clean sky-down recovery in `acquire_target` (`1b` scan & `courtyard_exit_sprint`) whenever
+      // GPU `dynamicTruth.physPitchDeg >= 10.0` (preserving Gate #53 `approach_flank` sticky lock & Pit Stop 272 alcove maze!).
+      const hardSkyZenithNow = Boolean(
+        isOnFootOrFakeTealWallObs(obs) &&
+        phase === "acquire_target" &&
+        Number.isFinite(gpuPitchNowSky) &&
+        gpuPitchNowSky >= 10.0
+      );
+      if (nadirCameraCooldownSec > 0.0 && !hardSkyZenithNow) {
         nadirCameraCooldownSec = Math.max(0.0, nadirCameraCooldownSec - dtProbe);
         nadirFloorStareSec = 0.0;
         skyZenithStareSec = 0.0;
       } else if (
         isOnFootOrFakeTealWallObs(obs) &&
         phase !== "dock_at_door" &&
-        Array.isArray(obs.corridorDepth9) &&
-        obs.corridorDepth9.length >= 9
+        (hardSkyZenithNow || (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9))
       ) {
+        if (nadirCameraCooldownSec > 0.0) {
+          nadirCameraCooldownSec = Math.max(0.0, nadirCameraCooldownSec - dtProbe);
+        }
         let maxD9Nadir = 0.0;
         let minD9Nadir = 1.0;
         for (let di = 0; di < 9; di++) {
@@ -3899,32 +3932,31 @@
           nadirUpFailedSkyCount = 0;
         }
         const dtLockCam = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
-        const gpuHorizonOkLock = Boolean(dtLockCam && dtLockCam.physCameraHorizonOk === true);
-        const bevPitchObjN = readObsBevLock(obs);
-        const bevPitchDegN = (dtLockCam && Number.isFinite(Number(dtLockCam.physPitchDeg)))
-          ? Number(dtLockCam.physPitchDeg)
-          : ((bevPitchObjN && bevPitchObjN.pitchDeg !== undefined && bevPitchObjN.pitchDeg !== null && Number.isFinite(Number(bevPitchObjN.pitchDeg)))
-              ? Number(bevPitchObjN.pitchDeg)
-              : NaN);
+        const gpuHorizonOkLock = Boolean(dtLockCam && dtLockCam.physCameraHorizonOk === true && !(Number.isFinite(unifiedPitchNowSky) && unifiedPitchNowSky >= 10.0));
+        const bevPitchDegN = unifiedPitchNowSky;
         const skyPitchUpNow = Boolean(
-          !gpuHorizonOkLock && (
-            (Number.isFinite(bevPitchDegN) && bevPitchDegN >= 5.0 && (maxD9Nadir < 0.42 || bevPitchDegN >= 10.0)) ||
-            (nadirUpFailedSkyCount >= 1 && corridor.rawD4 <= 0.15 && maxHoodNadir <= 0.15)
+          hardSkyZenithNow || (
+            !gpuHorizonOkLock && (
+              (Number.isFinite(bevPitchDegN) && bevPitchDegN >= 5.0 && (maxD9Nadir < 0.42 || bevPitchDegN >= 10.0)) ||
+              (nadirUpFailedSkyCount >= 1 && corridor.rawD4 <= 0.15 && maxHoodNadir <= 0.15)
+            )
           )
         );
         if (skyPitchUpNow) {
           nadirFloorStareSec = 0.0;
           skyZenithStareSec += dtProbe;
-          const needSkySec = (Number.isFinite(bevPitchDegN) && bevPitchDegN >= 5.0 && maxD9Nadir < 0.42) ? 0.55 : 0.90;
+          const needSkySec = hardSkyZenithNow
+            ? 0.25
+            : ((Number.isFinite(bevPitchDegN) && bevPitchDegN >= 5.0 && maxD9Nadir < 0.42) ? 0.55 : 0.90);
           if ((skyZenithStareSec + 1e-6) >= needSkySec) {
             skyZenithStareSec = 0.0;
-            nadirCameraCooldownSec = 2.5;
+            nadirCameraCooldownSec = hardSkyZenithNow ? 0.8 : 2.5;
             nadirUpFailedSkyCount = 0;
             globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
             let srt = 0.0;
             while (srt < 1.2 - 1e-6 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
               globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
-              yield {
+              const skyDownAct = {
                 lx: 0,
                 ly: 0,
                 rx: 0,
@@ -3935,15 +3967,19 @@
                 stage: "qte_lockpick",
                 tag: "pos:relevel_sky_camera_down",
               };
+              if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+                globalThis.__FSM_HFSM__.stamp(skyDownAct, "1b");
+              }
+              yield skyDownAct;
               const sdt = stepDt(ctx.obs);
               srt += sdt;
               totalElapsed += sdt;
               const cSkyAfter = readCorridor9(ctx.obs);
-              const bSkyAfter = readObsBevLock(ctx.obs);
-              const pSkyAfter = (bSkyAfter && bSkyAfter.pitchDeg !== undefined && Number.isFinite(Number(bSkyAfter.pitchDeg))) ? Number(bSkyAfter.pitchDeg) : NaN;
+              const pSkyAfter = readUnifiedSkyPitchDeg(ctx.obs);
               const maxHSky = Math.max(cSkyAfter.hood[0], cSkyAfter.hood[1], cSkyAfter.hood[2]);
-              if (srt >= 0.35 - 1e-6 && cSkyAfter.rawD4 >= 0.45 && maxHSky >= 0.45 && (!Number.isFinite(pSkyAfter) || pSkyAfter < 3.0)) {
-                break;
+              if (srt >= 0.35 - 1e-6 && Number.isFinite(pSkyAfter) && pSkyAfter < 6.0 && (!hardSkyZenithNow || pSkyAfter < 5.0)) {
+                if (cSkyAfter.rawD4 >= 0.45 && maxHSky >= 0.45 && pSkyAfter < 3.0) break;
+                if (hardSkyZenithNow && pSkyAfter < 5.0) break;
               }
             }
             continue;
@@ -6005,7 +6041,23 @@
                     ? pickWaterfrontBackoutSign(ctx.obs, (railingVaultAttempts % 2 === 0) ? 1.0 : -1.0)
                     : ((railingVaultAttempts % 2 === 0) ? 1.0 : -1.0);
                   let bt = 0.0;
+                  let rlSkyFixTotalSec = 0.0;
+                  let rlSkyFixActive = false;
                   while (bt < 3.50 && totalElapsed < o.timeoutSec) {
+                    const rlPitchNow = readUnifiedSkyPitchDeg(ctx.obs);
+                    if (Number.isFinite(rlPitchNow) && rlPitchNow >= 10.0) rlSkyFixActive = true;
+                    else if (!Number.isFinite(rlPitchNow) || rlPitchNow < 5.0) rlSkyFixActive = false;
+                    if (rlSkyFixActive && rlSkyFixTotalSec < 1.20) {
+                      globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
+                      const rlSkyAct = { lx: 0, ly: 0, rx: 0, ry: 0.55, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:relevel_sky_camera_down" };
+                      if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") globalThis.__FSM_HFSM__.stamp(rlSkyAct, "1b");
+                      yield rlSkyAct;
+                      const bdtS = stepDt(ctx.obs);
+                      bt += bdtS;
+                      rlSkyFixTotalSec += bdtS;
+                      totalElapsed += bdtS;
+                      continue;
+                    }
                     yield { lx: round4(0.85 * escSign), ly: 1.0, rx: round4(0.45 * escSign), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
                     const bdt = stepDt(ctx.obs);
                     bt += bdt;
@@ -6271,11 +6323,32 @@
           continue;
         }
         const ctrl = computeApproachServoControl(obs, corridor, track, o, prevRx, snagActive);
-        // FSM v230o (#2641 Red-Team P1 #1B): When locked onto a passed-by/recalled car BEHIND Jason (`stickyCarFwdM < -0.5`)
-        // and not yet visible in front, pivot cleanly IN PLACE (`ly = 0.0`, `|lx| = 0.78`, `|rx| = 0.45`) instead of running
-        // forward AWAY from the car!
-        const recalledBehindNow = Boolean(!matchedSticky && track.stickyCarActive && Number(track.stickyCarFwdM) < -0.5 && !snagActive);
+        // FSM v230o (#2641 Red-Team P1 #1B) + FSM v232c (#2864 `1a↔2a` & `2a↔2b` `0.60s` commit dwell):
+        // When locked onto a passed-by/recalled car BEHIND Jason (`stickyCarFwdM < -0.5`) and not yet visible in front,
+        // pivot cleanly IN PLACE (`ly = 0.0`, `|lx| = 0.78`, `|rx| = 0.45`). Debounce brief FOV-edge dropouts (`0.25s`)
+        // during `2a`/`2b` commit dwell and hold `1a` for `0.45s` once entered so `1a↔2a` NEVER chatters!
+        if (recalled1aHoldSec > 0.0) recalled1aHoldSec = Math.max(0.0, recalled1aHoldSec - dtProbe);
+        if (aim2aCommitDwellSec > 0.0) aim2aCommitDwellSec = Math.max(0.0, aim2aCommitDwellSec - dtProbe);
+        if (post2aCenterDwellSec > 0.0) post2aCenterDwellSec = Math.max(0.0, post2aCenterDwellSec - dtProbe);
+        const rawRecalledBehindNow = Boolean(!matchedSticky && track.stickyCarActive && Number(track.stickyCarFwdM) < -0.5 && !snagActive);
+        if (rawRecalledBehindNow) {
+          recalledBehindDropoutSec += dtProbe;
+        } else {
+          recalledBehindDropoutSec = 0.0;
+        }
+        const in2aOrPostCenterDwell = Boolean(aim2aActive || aim2aCommitDwellSec > 0.0 || post2aCenterDwellSec > 0.0);
+        const needBehindDropoutSec = in2aOrPostCenterDwell ? 0.25 : 0.0;
+        const cleanFrontMatchNow = Boolean(matchedSticky && Math.abs(track.emaCx - 0.50) <= 0.18);
+        const recalledBehindNow = Boolean(
+          (rawRecalledBehindNow && (recalled1aHoldSec > 0.0 || (recalledBehindDropoutSec + 1e-6) >= needBehindDropoutSec)) ||
+          (recalled1aHoldSec > 0.0 && !cleanFrontMatchNow && track.stickyCarActive && Number(track.stickyCarFwdM) < 0.2 && !snagActive)
+        );
         if (recalledBehindNow) {
+          if (rawRecalledBehindNow && recalled1aHoldSec <= 0.0) {
+            recalled1aHoldSec = 0.45;
+          }
+          aim2aActive = false;
+          aim2aCommitDwellSec = 0.0;
           const lBehind = Number(track.stickyCarLatM) || 0.0;
           const behindTurnSign = Math.abs(lBehind) >= 0.08 ? (lBehind >= 0 ? 1.0 : -1.0) : (sweepDir >= 0 ? 1.0 : -1.0);
           ctrl.lx = round4(behindTurnSign * 0.78);
@@ -6442,21 +6515,34 @@
           topoDetourLeftSec = 0.0;
         }
 
-        // FSM v232 (#2824 — Explicit Stage `2a 視角對準目標車`):
-        // When locked target is off-center (`|emaCx - 0.50| > 0.22`) during forward approach (and not in
-        // close pass-by turn / pillar sidestep / topo detour / waterfront guard), actively center camera
-        // with R-stick (`|rx| <= 0.35`, preserving Gate #53 `maxLockedAbsRx <= 0.36` & K6 `<= 0.45`!).
-        const aimCentering2aNow = Boolean(
+        // FSM v232 (#2824) + FSM v232c (#2864 E332 `2a↔2b` `0.60s` commit dwell & Schmitt hysteresis):
+        // Enter `2a` when off-center (`> 0.22`, or `> 0.28` during post-center `0.60s` dwell), hold `2a` until
+        // centered (`<= 0.14`), then arm `post2aCenterDwellSec = 0.60` so `2a↔2b` and `1a↔2a` NEVER ping-pong!
+        const canAim2aNow = Boolean(
           track.locked &&
           !recalledBehindNow &&
           !emitPillarSidestepNow &&
           !emitTopoDetourNow &&
           !emitPassByTurnNow &&
           !appDoorPromptLive &&
-          !appWaterBlockedNow &&
-          appAbsCxErr > 0.22
+          !appWaterBlockedNow
         );
-        if (aimCentering2aNow) {
+        const enter2aThresh = post2aCenterDwellSec > 0.0 ? 0.28 : 0.22;
+        if (!canAim2aNow) {
+          aim2aActive = false;
+          aim2aCommitDwellSec = 0.0;
+        } else if (aim2aActive) {
+          if (appAbsCxErr <= 0.14) {
+            aim2aActive = false;
+            aim2aCommitDwellSec = 0.0;
+            post2aCenterDwellSec = 0.60;
+          }
+        } else if (appAbsCxErr > enter2aThresh) {
+          aim2aActive = true;
+          aim2aCommitDwellSec = 0.60;
+        }
+        const aimCentering2aNow = Boolean(canAim2aNow && aim2aActive);
+        if (canAim2aNow && appAbsCxErr > 0.22) {
           const aimSign2a = appCxErr >= 0.0 ? 1.0 : -1.0;
           const aimRx2a = clamp(aimSign2a * Math.max(0.24, Math.min(0.35, appAbsCxErr * 1.05)), -0.35, 0.35);
           ctrl.rx = round4(clamp(aimRx2a, -o.maxCamRx, o.maxCamRx));
