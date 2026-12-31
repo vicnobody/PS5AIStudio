@@ -3810,8 +3810,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var horizonVisualGyro = V3HorizonVisualGyro()
     private let metalLaneSensor = V3MetalLaneCurbSensor()
     private let metalBEVSensor = V3MetalBEVOccupancySensor()
-    private let flashOccSidecar = FlashOccM4Sidecar()
-    private let sharpDepthSidecar = SharpDepthM4V2Sidecar()
+    private let aneSidecarArbiter: ANESidecarArbiter
+    private let flashOccSidecar: FlashOccM4Sidecar
+    private let sharpDepthSidecar: SharpDepthM4V2Sidecar
     private var sharpDepthV2EnabledFlag: Bool = true
     private var lastBEVRadarPublishTs: TimeInterval = 0
     private var trafficTracker = V3TrafficTracker()
@@ -3859,9 +3860,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return sharpDepthSidecar.latestSnapshot
     }
 
-    /// Strictly gates `SharpDepthM4_V2` Pure-ANE sidecar on `perceptionRunning` (`false` -> 0 Hz / 0% ANE!).
+    /// Strictly gates Pure-ANE sidecars (`SharpDepthM4_V2` + `FlashOccM4`) on `perceptionRunning` (`false` -> 0 Hz / 0% ANE!).
     public func setPerceptionRunning(_ running: Bool) {
         sharpDepthSidecar.setPerceptionAllowed(running)
+        flashOccSidecar.setPerceptionAllowed(running)
     }
 
     public func setSharpDepthProfilerCallback(_ callback: ((Double) -> Void)?) {
@@ -4167,7 +4169,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     /// BEV V3.8r (#2916 P1 #2): Last timestamp seeing dry tarmac (`mgRoadAhead >= 0.50`, `mgWaterMax <= 0.05`, `waterFrac < 0.05`, `bevWaterCells == 0`).
     private var lastDryRoadAheadTs: TimeInterval = -999.0
 
-    public init() {}
+    public init() {
+        let arbiter = ANESidecarArbiter(minGapSec: 0.005)
+        self.aneSidecarArbiter = arbiter
+        self.flashOccSidecar = FlashOccM4Sidecar(minIntervalSec: 0.125, arbiter: arbiter)
+        self.sharpDepthSidecar = SharpDepthM4V2Sidecar(minIntervalSec: 0.070, arbiter: arbiter)
+    }
 
     // MARK: - Public Status & Configuration Properties
 
@@ -6148,6 +6155,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let latestSharpSnap = sharpEnabledNow ? sharpDepthSidecar.latestFreshSnapshot(nowTs: nowTs) : nil
             let sharpHzNow = sharpEnabledNow ? sharpDepthSidecar.liveHz : 0.0
             let activeDepthEngNow = activeDepthEngineTag
+            let canopyHoldInVeh = dynamicTruthRefiner.currentTruth.physSeatedInCar && (latestSharpSnap?.validRatio ?? 1.0) < 0.25
+            let bevInVehicleNow = (s1.state == .inVehicle) || canopyHoldInVeh
             let snap = metalBEVSensor.update(
                 depthArr: depthArrNow,
                 semArr: semArrNow,
@@ -6181,12 +6190,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 ryNorm: prevRyN,
                 camPitchEstDeg: Double(v3Snap.camPitchEst),
                 topdownProb: visionCamPose3[2],
-                isOnFoot: (s1.state == .onFoot || s1.state == .inCombat),
+                isOnFoot: (s1.state == .onFoot || s1.state == .inCombat) && !canopyHoldInVeh,
                 flashOccOverlay: latestFlashOverlay,
                 minimapDiff: minimapVisNow ? minimapDiffNow : nil,
                 engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
-                engineRunning: (s1.state == .inVehicle) ? prevEngineConfirmedForBEV : nil,
-                inVehicle: (s1.state == .inVehicle),
+                engineRunning: bevInVehicleNow ? prevEngineConfirmedForBEV : nil,
+                inVehicle: bevInVehicleNow,
                 lockedTarget: currentEffectiveLockedTarget(
                     s1: s1,
                     nowTs: nowTs,
@@ -6198,7 +6207,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 sharpDepthHz: sharpHzNow,
                 activeDepthEngine: activeDepthEngNow
             )
-            // BEV V3.8a/V3.8e: Non-blocking ~10 Hz Pure-ANE submission fed with BEV V3.8e's exact visual-gyro yaw, speed & on-foot mode (0% GPU!)
+            // BEV V3.8a/V3.8e/V3.8x: Non-blocking Pure-ANE sidecars (`FlashOccM4` ~8 Hz + `SharpDepthM4_V2` ~14 Hz) staggered via `aneSidecarArbiter` (0% overlap + 5ms gap, 0% GPU!)
             let bevPoseNow = metalBEVSensor.currentEgoWorldPose
             flashOccSidecar.submitIfDue(
                 rgbArray512x288: imgArray,
@@ -6291,7 +6300,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             isDoorExteriorPrompt: ruleHints.isLockedDoorPrompt || ruleHints.isKeyClonerDoorMenu || ruleHints.isHoodOrTrunkPrompt,
             isTrianglePressed: (prevButtonsMaskBEV & UInt32(CB_BTN_TRIANGLE)) != 0,
             bevTopDownActive: bev25cmSnap.topDownActive,
-            vehFrac: s1.vehFrac
+            vehFrac: s1.vehFrac,
+            sharpDepthV2Active: bev25cmSnap.sharpDepthV2Active,
+            sharpDepthV2ValidRatio: bev25cmSnap.sharpDepthV2ValidRatio,
+            gpsRouteActive: s1.hasGpsAux || s1.minimapGpsConf >= 0.35 || s1.route.active || s1.route.destInMinimap
         ))
 
         // 6. Pure V3.3 CoreML Neural Policy Output + Pure 60 Hz Perception (0 legacy S0 rules; SF/GF runs in MinimalFSM)
@@ -6660,6 +6672,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let latestShadowSharp = shadowSharpEnabled ? sharpDepthSidecar.latestFreshSnapshot(nowTs: nowTs) : nil
             let shadowSharpHz = shadowSharpEnabled ? sharpDepthSidecar.liveHz : 0.0
             let shadowDepthEng = activeDepthEngineTag
+            let shadowCanopyHoldInVeh = dynamicTruthRefiner.currentTruth.physSeatedInCar && (latestShadowSharp?.validRatio ?? 1.0) < 0.25
+            let shadowBevInVehicleNow = (s1.state == .inVehicle) || shadowCanopyHoldInVeh
             let snap = metalBEVSensor.update(
                 depthArr: shadowDepthArr,
                 semArr: visOut.featureValue(for: "sem_logits")?.multiArrayValue,
@@ -6693,11 +6707,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 ryNorm: shRy,
                 camPitchEstDeg: shPitchEstDeg,
                 topdownProb: shadowCamPose3[2],
-                isOnFoot: (s1.state == .onFoot || s1.state == .inCombat),
+                isOnFoot: (s1.state == .onFoot || s1.state == .inCombat) && !shadowCanopyHoldInVeh,
                 flashOccOverlay: latestShadowFlashOverlay,
                 minimapDiff: shadowMinimapVis ? minimapDiffShadow : nil,
                 engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
-                inVehicle: (s1.state == .inVehicle),
+                inVehicle: shadowBevInVehicleNow,
                 lockedTarget: currentEffectiveLockedTarget(
                     s1: s1,
                     nowTs: nowTs,
@@ -6708,7 +6722,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 sharpDepthHz: shadowSharpHz,
                 activeDepthEngine: shadowDepthEng
             )
-            // BEV V3.8a/V3.8e: Non-blocking ~10 Hz Pure-ANE sidecar tick during shadow perception as well!
+            // BEV V3.8a/V3.8e/V3.8x: Non-blocking Pure-ANE sidecars (`FlashOccM4` ~8 Hz + `SharpDepthM4_V2` ~14 Hz) staggered via `aneSidecarArbiter` during shadow perception as well!
             let shadowBevPose = metalBEVSensor.currentEgoWorldPose
             flashOccSidecar.submitIfDue(
                 rgbArray512x288: imgArray,
@@ -6797,7 +6811,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             minimapGeoWaterRight: s1.minimapGeo.waterRight,
             isTrianglePressed: (shButtonsDT & UInt32(CB_BTN_TRIANGLE)) != 0,
             bevTopDownActive: shadowBEVSnap.topDownActive,
-            vehFrac: s1.vehFrac
+            vehFrac: s1.vehFrac,
+            sharpDepthV2Active: shadowBEVSnap.sharpDepthV2Active,
+            sharpDepthV2ValidRatio: shadowBEVSnap.sharpDepthV2ValidRatio,
+            gpsRouteActive: s1.hasGpsAux || s1.minimapGpsConf >= 0.35 || s1.route.active || s1.route.destInMinimap
         ))
         let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         lock.withLock {

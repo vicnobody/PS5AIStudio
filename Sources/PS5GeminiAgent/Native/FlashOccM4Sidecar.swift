@@ -352,6 +352,7 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private let inferenceQueue = DispatchQueue(label: "com.ps5aistudio.bev.flashocc.m4.ane", qos: .utility)
+    private let arbiter: ANESidecarArbiter?
 
     /// Minimum interval between async Pure-ANE submissions (`0.125 s` = `8 Hz`, ~2.8% ANE duty cycle, 0% GPU!).
     public let minIntervalSec: Double
@@ -361,6 +362,7 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
     private var loadedURL: URL?
     private var isLoadingFlag: Bool = false
     private var inFlightFlag: Bool = false
+    private var perceptionAllowedFlag: Bool = true
     private var lastSubmitTs: Double = -1e9
     private var latestOverlayFrame: FlashOccOverlayFrame?
     private var generation: UInt64 = 0
@@ -395,11 +397,23 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
     private var arg0Fo: [UInt8] = [UInt8](repeating: 0, count: foCells)
     private var needEmptyBodySoft: [UInt8] = [UInt8](repeating: 0, count: foCells)
 
-    public init(minIntervalSec: Double = 0.125) {
+    public init(minIntervalSec: Double = 0.125, arbiter: ANESidecarArbiter? = nil) {
         self.minIntervalSec = max(0.05, min(1.0, minIntervalSec))
+        self.arbiter = arbiter
         self.rgbStagingArr = try? MLMultiArray(shape: [1, 3, NSNumber(value: Self.imgH), NSNumber(value: Self.imgW)], dataType: .float16)
         self.bevMemPrevArr = try? MLMultiArray(shape: [1, NSNumber(value: Self.foCh), NSNumber(value: Self.foH), NSNumber(value: Self.foW)], dataType: .float16)
         self.validMaskArr = try? MLMultiArray(shape: [1, 1, NSNumber(value: Self.foH), NSNumber(value: Self.foW)], dataType: .float16)
+    }
+
+    /// Strictly gates Pure-ANE submissions on `perceptionRunning` (`false` -> 0 submissions / 0% ANE!).
+    public func setPerceptionAllowed(_ allowed: Bool) {
+        stateLock.withLock {
+            perceptionAllowedFlag = allowed
+        }
+    }
+
+    public var isPerceptionAllowed: Bool {
+        stateLock.withLock { perceptionAllowedFlag }
     }
 
     public var isLoaded: Bool {
@@ -504,8 +518,19 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         nowTs: Double,
         isOnFoot: Bool? = nil
     ) -> Bool {
+        // Fast pre-check under stateLock WITHOUT holding stateLock across arbiter acquisition (zero lock inversion!)
+        let eligible: Bool = stateLock.withLock {
+            guard perceptionAllowedFlag, model != nil, !inFlightFlag else { return false }
+            return (nowTs - lastSubmitTs >= minIntervalSec || nowTs < lastSubmitTs)
+        }
+        guard eligible else { return false }
+
+        if let arbiter {
+            guard arbiter.tryAcquire(owner: Self.sidecarVersionTag, nowTs: nowTs) else { return false }
+        }
+
         let dispatchJob: (MLModel, UInt64)? = stateLock.withLock {
-            guard let m = model, !inFlightFlag else { return nil }
+            guard perceptionAllowedFlag, let m = model, !inFlightFlag else { return nil }
             if nowTs - lastSubmitTs < minIntervalSec && nowTs >= lastSubmitTs {
                 return nil
             }
@@ -513,18 +538,26 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
             lastSubmitTs = nowTs
             return (m, generation)
         }
-        guard let (activeModel, gen) = dispatchJob else { return false }
-
-        guard let dstRGB = rgbStagingArr, Self.copyRGBMultiArray(from: rgbArray512x288, toFP16: dstRGB) else {
-            stateLock.withLock { inFlightFlag = false }
+        guard let (activeModel, gen) = dispatchJob else {
+            arbiter?.cancelAcquire(owner: Self.sidecarVersionTag)
             return false
         }
 
+        guard let dstRGB = rgbStagingArr, Self.copyRGBMultiArray(from: rgbArray512x288, toFP16: dstRGB) else {
+            stateLock.withLock { inFlightFlag = false }
+            arbiter?.cancelAcquire(owner: Self.sidecarVersionTag)
+            return false
+        }
+
+        let sharedArbiter = self.arbiter
+        let submitWall = CFAbsoluteTimeGetCurrent()
         inferenceQueue.async { [weak self] in
-            guard let self else { return }
             defer {
-                self.stateLock.withLock { self.inFlightFlag = false }
+                let elapsedSec = max(0.0, CFAbsoluteTimeGetCurrent() - submitWall)
+                self?.stateLock.withLock { self?.inFlightFlag = false }
+                sharedArbiter?.release(owner: Self.sidecarVersionTag, nowTs: nowTs + elapsedSec)
             }
+            guard let self else { return }
             let overlay = self.runInferenceOnQueue(
                 model: activeModel,
                 rgbFP16: dstRGB,
@@ -538,7 +571,7 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
             )
             guard let overlay else { return }
             self.stateLock.withLock {
-                if self.generation == gen {
+                if self.generation == gen && self.perceptionAllowedFlag {
                     self.latestOverlayFrame = overlay
                 }
             }

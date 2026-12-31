@@ -1971,4 +1971,141 @@ final class V3DynamicTruthTests: XCTestCase {
                       "Genuine parked street sedan (area >= 0.015) MUST promote parkedCarTarget cleanly!")
         XCTAssertGreaterThan(sedanSnap.parkedCarTarget.cx, 0.35)
     }
+
+    // MARK: - BEV V3.8x (`#3051` Fix #2 / `E347 c09/c10`): Severe `<1m` Tree-Canopy Occlusion Seat Hold + Genuine Exit Unseat
+
+    /// Replays the exact `E347 c09/c10` (`repro_c09_c10_canopy_validratio_s1_onfoot.json`) failure where a seated
+    /// driver (`$15,500` SUV #2 with GPS route active, engine-off or running, `ly=0.35, r2=0, l2=0`) has the camera
+    /// orbit inside `<1m` dense tree leaves (`sharpDepthV2ValidRatio` collapses `0.265 -> 0.009..0.14`, `vehFrac`
+    /// collapses `0.227 -> 0.007`, `egoMask=0`, swaying leaf flow `0.015`, raw `s1 = .onFoot`):
+    ///   - MUST hold `physSeatedInCar == true` & `refinedS1 == "in_vehicle"` across sustained `<1m` leaf occlusion!
+    ///   - MUST enforce bounded hold ceiling (`15.0s` w/ GPS or running engine, `6.0s` without) — zero infinite latch!
+    ///   - MUST STILL unseat immediately on explicit `triangle` bailout (even while `validRatio=0.05`) OR clear
+    ///     unobstructed on-foot frames (`validRatio >= 0.45`) OR standing protagonist!
+    func testV38xE347SevereCloseCanopyOcclusionSeatHoldAndGenuineExitUnseat() throws {
+        let refiner = V3DynamicTruthRefiner()
+
+        func latchSeatedEngineOffSuvWithGps() -> V3DynamicTruth {
+            refiner.reset()
+            var t = V3DynamicTruth.empty
+            // Exact E347 c09 frames #26..#34: seated in SUV #2 (`s1=.inVehicle, vf=0.16..0.24, vr=0.24..0.31, eng=False, gps=true`)
+            for _ in 0..<12 {
+                t = refiner.update(.init(
+                    dtSec: 0.033, s1State: .inVehicle, probsOnFoot: 0.12, minimapVisible: true,
+                    minimapDiff: 0.2, motionEma: 0.8, mlEgoSpeed: 0.0,
+                    flowMagMean: 0.002, r2Norm: 0.0, l2Norm: 0.0, lyNorm: 0.35,
+                    protagonistStandingVisible: false,
+                    lowerCenterVehFrac: 0.20, bevEgoMaskActiveCells: 120,
+                    egoCarVisible: true, egoCarCoverage: 0.45,
+                    bevTopDownActive: true, vehFrac: 0.22,
+                    sharpDepthV2Active: true, sharpDepthV2ValidRatio: 0.28, gpsRouteActive: true
+                ))
+            }
+            XCTAssertTrue(t.physSeatedInCar, "Setup MUST latch seated SUV #2 (even before engine ignition)!")
+            XCTAssertFalse(t.physEngineActive, "Setup matches E347 c09 engine-off seated state!")
+            return t
+        }
+
+        // 1) Exact E347 c09/c10 `<1m` canopy occlusion (`vr=0.009..0.14`, `vf=0.007..0.08`, `egoMask=0`, `ly=0.35`, swaying leaves `flowMag=0.015`, `s1=.onFoot`) x 5.0s:
+        var truth = latchSeatedEngineOffSuvWithGps()
+        let vrTrace: [Double] = [0.059, 0.019, 0.051, 0.027, 0.053, 0.036, 0.039, 0.038, 0.051, 0.032, 0.009, 0.085, 0.140]
+        for step in 0..<150 { // 150 * 0.033 = 4.95s >> old 0.45s drop!
+            let vr = vrTrace[step % vrTrace.count]
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.92, minimapVisible: true,
+                minimapDiff: 0.6, motionEma: 1.5, mlEgoSpeed: 0.0,
+                flowMagMean: 0.015, r2Norm: 0.0, l2Norm: 0.0, lyNorm: 0.35,
+                protagonistStandingVisible: false,
+                lowerCenterVehFrac: 0.007, bevEgoMaskActiveCells: 0,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                bevTopDownActive: (step % 3 != 0), vehFrac: 0.032,
+                sharpDepthV2Active: true, sharpDepthV2ValidRatio: vr, gpsRouteActive: true
+            ))
+            XCTAssertTrue(truth.physSeatedInCar,
+                          "BEV V3.8x E347 c09/c10 canopy occlusion (vr=\(vr), gps=true) MUST hold physSeatedInCar=true (step \(step))!")
+            XCTAssertEqual(truth.refinedS1, V3S1State.inVehicle.rawValue,
+                           "BEV V3.8x canopy occlusion MUST keep refinedS1 == in_vehicle (step \(step))!")
+        }
+
+        // 2) Bounded ceiling proof (no infinite latch!): sustained > 16s occlusion with gps=true MUST eventually expire!
+        for _ in 0..<360 { // +11.9s -> total > 16.8s > 15.0s ceiling
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.92, minimapVisible: true,
+                minimapDiff: 0.1, motionEma: 0.2, flowMagMean: 0.002,
+                r2Norm: 0.0, l2Norm: 0.0, lyNorm: 0.0,
+                protagonistStandingVisible: false,
+                lowerCenterVehFrac: 0.0, bevEgoMaskActiveCells: 0,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                vehFrac: 0.005,
+                sharpDepthV2Active: true, sharpDepthV2ValidRatio: 0.04, gpsRouteActive: true
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Bounded canopy hold ceiling (15.0s w/ GPS) MUST expire cleanly (no infinite latch!)")
+
+        // 3) Negative Control A: Explicit `triangle` bailout even INSIDE `<1m` leaves (`vr=0.05`) MUST unseat immediately <= 0.55s!
+        _ = latchSeatedEngineOffSuvWithGps()
+        _ = refiner.update(.init(
+            dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.92, minimapVisible: true,
+            r2Norm: 0.0, l2Norm: 0.0, egoCarVisible: false, egoCarCoverage: 0.0,
+            isTrianglePressed: true, vehFrac: 0.01,
+            sharpDepthV2Active: true, sharpDepthV2ValidRatio: 0.05, gpsRouteActive: true
+        ))
+        for _ in 0..<16 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.92, minimapVisible: true,
+                r2Norm: 0.0, l2Norm: 0.0, egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false, vehFrac: 0.01,
+                sharpDepthV2Active: true, sharpDepthV2ValidRatio: 0.05, gpsRouteActive: true
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Explicit triangle bailout inside canopy occlusion MUST unseat cleanly <= 0.55s!")
+
+        // 4) Negative Control B: Clear unobstructed on-foot exit (`sharpDepthV2ValidRatio = 0.80 >= 0.45`, `s1 = .onFoot`) MUST unseat crisply <= 0.55s!
+        _ = latchSeatedEngineOffSuvWithGps()
+        for _ in 0..<16 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.95, minimapVisible: true,
+                minimapDiff: 0.1, motionEma: 0.2, flowMagMean: 0.002,
+                r2Norm: 0.0, l2Norm: 0.0, egoCarVisible: false, egoCarCoverage: 0.0,
+                vehFrac: 0.0,
+                sharpDepthV2Active: true, sharpDepthV2ValidRatio: 0.80, gpsRouteActive: true
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Clear unobstructed on-foot exit (validRatio=0.80 >= 0.45) MUST unseat cleanly <= 0.55s!")
+
+        // 5) Negative Control C: Unoccluded standing protagonist visible MUST unseat immediately!
+        _ = latchSeatedEngineOffSuvWithGps()
+        truth = refiner.update(.init(
+            dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.95, minimapVisible: true,
+            protagonistStandingVisible: true,
+            egoCarVisible: false, egoCarCoverage: 0.0, vehFrac: 0.0,
+            sharpDepthV2Active: true, sharpDepthV2ValidRatio: 0.10, gpsRouteActive: true
+        ))
+        XCTAssertFalse(truth.physSeatedInCar, "Visible standing protagonist MUST unseat immediately even under low validRatio!")
+
+        // 6) Negative Control D: Engine-off WITHOUT GPS route enforces tighter 6.0s bounded ceiling (no 15s grace, and in_vehicle/on_foot flicker under vr<0.25 CANNOT reset timer!)
+        _ = latchSeatedEngineOffSuvWithGps()
+        for step in 0..<420 { // Alternating on_foot/in_vehicle while continuously occluded (vr=0.04) -> >= 210 on_foot ticks = 6.93s > 6.0s!
+            let flickState: V3S1State = (step % 2 == 0) ? .onFoot : .inVehicle
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: flickState, probsOnFoot: (flickState == .onFoot ? 0.92 : 0.10), minimapVisible: true,
+                minimapDiff: 0.1, motionEma: 0.2, flowMagMean: 0.002,
+                r2Norm: 0.0, l2Norm: 0.0, lyNorm: 0.0,
+                protagonistStandingVisible: false,
+                lowerCenterVehFrac: 0.0, bevEgoMaskActiveCells: 0,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                vehFrac: 0.005,
+                sharpDepthV2Active: true, sharpDepthV2ValidRatio: 0.04, gpsRouteActive: false
+            ))
+        }
+        // Final sustained on_foot confirmation once 6.0s budget is exhausted -> cleanly unseats!
+        for _ in 0..<18 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.95, minimapVisible: true,
+                egoCarVisible: false, egoCarCoverage: 0.0, vehFrac: 0.0,
+                sharpDepthV2Active: true, sharpDepthV2ValidRatio: 0.04, gpsRouteActive: false
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Engine-off without GPS MUST expire after 6.0s even with s1 flicker under continuous vr<0.25 occlusion!")
+    }
 }

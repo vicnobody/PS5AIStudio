@@ -191,6 +191,13 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
         /// separates genuine seated engine-off chase-cam vehicles (`E337 c06`: `vf=0.152..0.188 >= 0.14`)
         /// from standing outside / on the roof of a pinned car (`E339 c05`: `vf=0.082..0.115 < 0.14, egoMask=0`)!
         public let vehFrac: Double
+        /// BEV V3.8x (`#3051` Fix #2 / `E347 c09/c10`): Severe `<1m` tree-canopy camera occlusion signals from
+        /// `SharpDepthM4_V2` (`sharpDepthV2Active && validRatio < 0.25`) + active GPS route hold confirmed seated
+        /// `in_vehicle` state across leaf occlusion (`vehFrac 0.007..0.10`), while yielding immediately to explicit
+        /// `triangle` bailout, clear unobstructed view (`validRatio >= 0.45`), or bounded ceiling (`15s`/`6s`).
+        public let sharpDepthV2Active: Bool
+        public let sharpDepthV2ValidRatio: Double
+        public let gpsRouteActive: Bool
 
         public init(
             dtSec: Double = 0.033,
@@ -243,7 +250,10 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             isDoorExteriorPrompt: Bool = false,
             isTrianglePressed: Bool = false,
             bevTopDownActive: Bool = false,
-            vehFrac: Double = 0.0
+            vehFrac: Double = 0.0,
+            sharpDepthV2Active: Bool = false,
+            sharpDepthV2ValidRatio: Double = 1.0,
+            gpsRouteActive: Bool = false
         ) {
             self.dtSec = dtSec
             self.s1State = s1State
@@ -296,6 +306,9 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             self.isTrianglePressed = isTrianglePressed
             self.bevTopDownActive = bevTopDownActive
             self.vehFrac = vehFrac
+            self.sharpDepthV2Active = sharpDepthV2Active
+            self.sharpDepthV2ValidRatio = sharpDepthV2ValidRatio
+            self.gpsRouteActive = gpsRouteActive
         }
     }
 
@@ -319,6 +332,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
     private var seatedOcrGraceSec: Double = 0.0
     private var recentTriangleExitSec: Double = 0.0
     private var walkingAwayOnFootSec: Double = 0.0
+    private var canopyOcclusionHoldSec: Double = 0.0
     private var latest: V3DynamicTruth = .empty
 
     public init() {}
@@ -348,6 +362,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             seatedOcrGraceSec = 0.0
             recentTriangleExitSec = 0.0
             walkingAwayOnFootSec = 0.0
+            canopyOcclusionHoldSec = 0.0
             latest = .empty
         }
     }
@@ -539,6 +554,31 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             } else {
                 rawInVehicleStreakSec = 0.0
             }
+            // BEV V3.8x (`#3051` Fix #2 / `E347 c09/c10`): Severe `<1m` tree-canopy camera occlusion detector!
+            // When 3rd-person camera orbits inside dense leaves, `SharpDepthM4_V2` `validRatio` collapses `< 0.25`
+            // (0.009..0.14 in E347 c09/c10) and `vehFrac` collapses `0.007..0.10`. Hold confirmed seated `in_vehicle`
+            // with a strict bounded ceiling (`15.0s` w/ GPS route or engine, `6.0s` otherwise), while resetting
+            // immediately on explicit `triangle` bailout, clear unobstructed view (`validRatio >= 0.45`), or standing exit!
+            let sharpVR = inp.sharpDepthV2ValidRatio.isFinite ? max(0.0, min(1.0, inp.sharpDepthV2ValidRatio)) : 1.0
+            let severeCloseCanopyOccluded = inp.sharpDepthV2Active && (sharpVR < 0.25)
+            let clearUnobstructedView = inp.sharpDepthV2Active && (sharpVR >= 0.45)
+            if isNonGameplay || !wasSeatedInGameplay || hardOnFootVeto || strongWaterEntry
+                || inp.isDoorExteriorPrompt || inp.isOnFootNpcPrompt || recentTriangleExitSec > 0.0
+                || clearUnobstructedView {
+                canopyOcclusionHoldSec = 0.0
+            }
+            let canopyHoldLimitSec: Double = (alreadySeatedRunning || inp.gpsRouteActive || rpm >= 0.20) ? 15.0 : 6.0
+            let canopyOccludedSeatHold = wasSeatedInGameplay
+                && !isNonGameplay
+                && severeCloseCanopyOccluded
+                && !hardOnFootVeto
+                && !strongWaterEntry
+                && !inp.protagonistStandingVisible
+                && !inp.isDoorExteriorPrompt
+                && !inp.isOnFootNpcPrompt
+                && (recentTriangleExitSec <= 0.0)
+                && (canopyOcclusionHoldSec < canopyHoldLimitSec)
+
             let freshSeatedEvidence = (inp.bevEgoMaskActiveCells >= 60)
                 || inp.egoCarVisible
                 || (egoCov >= 0.25)
@@ -550,6 +590,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                     || (nearVehA >= 0.04)
                     || (inp.egoCarVisible && egoCov >= 0.35)
                     || physEngineActive
+                    || canopyOccludedSeatHold
                     || (pFoot < 0.65))
                 : freshSeatedEvidence
             // BEV V3.8n (#2843/#2845 P0 #3) + BEV V3.8o (#2861/#2863 P0 #1) + BEV V3.8t (#2950 P0 #1):
@@ -606,8 +647,10 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 && (recentTriangleExitSec <= 0.0)
                 && (inp.isSeatedVehicleOcr || (highEgoSeatedNoStandSec >= 0.80))
             // Require genuine optical flow (`flowMag >= 0.0085`, strictly above `E338 c07` swaying tree-leaf shimmer
-            // `0.0017..0.0067`) so `minimapRoadScroll` foliage noise NEVER falsely flags on-foot walking!
-            let walkingAwayOnFoot = flowCorrob && (flowMag >= 0.0085) && (abs(ly) >= 0.25 || abs(lx) >= 0.25) && r2 < 0.05 && l2 < 0.05
+            // `0.0017..0.0067`) AND unobstructed view (`!(wasSeatedInGameplay && severeCloseCanopyOccluded && recentTriangleExitSec <= 0.0)`)
+            // so `<1m` leaves brushing the camera lens in `E347 c09` NEVER falsely flag on-foot walking!
+            let leafLensFlowSuppress = wasSeatedInGameplay && severeCloseCanopyOccluded && (recentTriangleExitSec <= 0.0)
+            let walkingAwayOnFoot = !leafLensFlowSuppress && flowCorrob && (flowMag >= 0.0085) && (abs(ly) >= 0.25 || abs(lx) >= 0.25) && r2 < 0.05 && l2 < 0.05
             // BEV V3.8u (#2964 P1 #4): Never allow `topDownActive` alone with `egoMask == 0 && vehFrac < 0.14` (and no
             // live `換座位` OCR grace) to hold an unconfirmed engine-off `s1=.onFoot` vehicle seated!
             let topDownOnFootThinCarVeto = inp.bevTopDownActive
@@ -624,6 +667,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             // `!bevTopDownActive`, zero pedals, and car absent (`!egoCarVisible && egoCov < 0.15`) or `triangle` bailout!
             let walkingAwayFromRunningCar = alreadySeatedRunning
                 && !isNonGameplay
+                && !leafLensFlowSuppress
                 && inp.s1State == .onFoot
                 && !inp.bevTopDownActive
                 && flowCorrob
@@ -654,6 +698,9 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 wasSeatedInGameplay = true
             } else if inp.s1State == .inVehicle {
                 onFootFlickerSec = 0.0
+                if !severeCloseCanopyOccluded {
+                    canopyOcclusionHoldSec = max(0.0, canopyOcclusionHoldSec - 2.0 * dt)
+                }
                 physSeatedInCar = seatedEvidence
                 wasSeatedInGameplay = physSeatedInCar
             } else if wasSeatedInGameplay && inp.s1State == .onFoot {
@@ -662,7 +709,11 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                     && !walkingAwayOnFoot
                     && (r2 >= 0.20 || inp.bevEgoMaskActiveCells >= 100 || lcVeh >= 0.12 || egoCov >= 0.15)
                     && pFoot < 0.85
-                if alreadySeatedRunning {
+                if canopyOccludedSeatHold {
+                    canopyOcclusionHoldSec += dt
+                    onFootFlickerSec = 0.0
+                    physSeatedInCar = true
+                } else if alreadySeatedRunning {
                     // BEV V3.8t (#2950 P0 #1) + BEV V3.8u (#2964 P0 #2): Tree-canopy occlusion (`E338 c07`) AND
                     // high-centered/tilted Jersey-barrier beaching (`E339 c08`: `abs(bevPitch) >= 18°` or active pedal/L5 pin)
                     // MUST NEVER unseat a confirmed running car without sustained standing protagonist (`hardOnFootVeto`),

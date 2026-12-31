@@ -2,7 +2,8 @@
 // ========================================================================================
 // Runs `SharpDepthM4_V2.mlmodelc` (`convnext_pico`, ~17.89 MB FP16, ~14.5 ms/frame) strictly on
 // Apple Neural Engine (`MLComputeUnits.cpuAndNeuralEngine`, 0% Metal GPU!) on a dedicated
-// non-blocking latest-frame-wins background queue at 20–30 Hz (`minIntervalSec = 0.033`).
+// non-blocking background queue at ~14 Hz (`minIntervalSec = 0.070`), staggered against
+// `FlashOccM4Sidecar` (~8 Hz) via `ANESidecarArbiter` (0% overlap + 5ms breathing gap).
 //
 // Tensor Contract (`export_v2_coreml_ane.py` / `train_v2_sharp_fullblood_gcp.py`):
 //   - Input  `image`       : Float16 [1, 3, 288, 512] RGB in [0.0, 1.0] (ImageNet norm inside model)
@@ -97,6 +98,150 @@ public struct SharpDepthM4V2Snapshot: Sendable {
             }
         }
         return arr
+    }
+}
+
+// MARK: - Shared Pure-ANE Sidecar Arbiter (`#3051` Fix #1)
+
+/// Lightweight non-blocking ANE slot arbiter shared by `SharpDepthM4V2Sidecar` (~14 Hz) and
+/// `FlashOccM4Sidecar` (~8 Hz) inside `WorldModelV3Pipeline`.
+/// Eliminates the `41.5%` bimodal ANE queue collision observed in `Epoch #347` (`#3050`),
+/// enforcing 0% concurrent overlap plus a configurable breathing gap (`minGapSec = 0.005s`)
+/// so foreground `VisionV31 + WorldModel` retain clean ANE headroom between sidecars.
+public final class ANESidecarArbiter: @unchecked Sendable {
+    public struct Diagnostics: Sendable, Equatable {
+        public let maxConcurrentActive: Int
+        public let currentActiveCount: Int
+        public let totalAcquires: Int
+        public let totalSkipsBusy: Int
+        public let totalSkipsGap: Int
+        public let totalSkipsFairness: Int
+        public let activeOwner: String?
+    }
+
+    private let lock = NSLock()
+    public let minGapSec: Double
+    private let maxLeaseSec: Double
+    private let fairnessWindowSec: Double
+
+    private var activeOwner: String? = nil
+    private var activeAcquireTs: Double = -1e9
+    private var lastReleaseTs: Double = -1e9
+    private var lastReleasedOwner: String? = nil
+    private var waitingOwner: String? = nil
+    private var currentActiveCount: Int = 0
+    private var maxConcurrentActive: Int = 0
+    private var totalAcquires: Int = 0
+    private var totalSkipsBusy: Int = 0
+    private var totalSkipsGap: Int = 0
+    private var totalSkipsFairness: Int = 0
+
+    public init(minGapSec: Double = 0.005, maxLeaseSec: Double = 2.0, fairnessWindowSec: Double = 0.050) {
+        self.minGapSec = max(0.0, min(0.25, minGapSec))
+        self.maxLeaseSec = max(0.25, min(10.0, maxLeaseSec))
+        self.fairnessWindowSec = max(0.0, min(0.5, fairnessWindowSec))
+    }
+
+    /// Non-blocking attempt to claim the shared ANE sidecar slot.
+    /// Returns `false` immediately if another sidecar owns ANE, if still inside `minGapSec`,
+    /// or if a peer sidecar that previously missed a turn is owed the next turn within `fairnessWindowSec` (zero starvation).
+    public func tryAcquire(owner: String, nowTs: Double) -> Bool {
+        lock.withLock {
+            if let cur = activeOwner {
+                let heldFor = nowTs - activeAcquireTs
+                if heldFor >= 0.0 && heldFor < maxLeaseSec {
+                    if cur != owner {
+                        waitingOwner = owner
+                    }
+                    totalSkipsBusy &+= 1
+                    return false
+                }
+                // Defensive stale-lease recovery only (normal path always releases in defer)
+                activeOwner = nil
+                currentActiveCount = 0
+            }
+            if nowTs >= lastReleaseTs && (nowTs - lastReleaseTs) < minGapSec {
+                if waitingOwner == nil, let prev = lastReleasedOwner, prev != owner {
+                    waitingOwner = owner
+                }
+                totalSkipsGap &+= 1
+                return false
+            }
+            if let waiter = waitingOwner, waiter != owner {
+                let sinceRelease = nowTs - lastReleaseTs
+                if sinceRelease >= 0.0 && sinceRelease < (minGapSec + fairnessWindowSec) {
+                    totalSkipsFairness &+= 1
+                    return false
+                }
+                // Waiting peer did not claim within fairnessWindowSec (e.g., disabled); expire cleanly.
+                waitingOwner = nil
+            }
+            activeOwner = owner
+            activeAcquireTs = nowTs
+            if waitingOwner == owner {
+                waitingOwner = nil
+            }
+            currentActiveCount &+= 1
+            if currentActiveCount > maxConcurrentActive {
+                maxConcurrentActive = currentActiveCount
+            }
+            totalAcquires &+= 1
+            return true
+        }
+    }
+
+    /// Releases an acquired slot without imposing a breathing gap (used ONLY if dispatch aborts before ANE execution).
+    public func cancelAcquire(owner: String) {
+        lock.withLock {
+            if activeOwner == owner {
+                activeOwner = nil
+                currentActiveCount = max(0, currentActiveCount - 1)
+            }
+        }
+    }
+
+    /// Releases the shared ANE sidecar slot after inference completes, starting the `minGapSec` breathing gap.
+    public func release(owner: String, nowTs: Double) {
+        lock.withLock {
+            if activeOwner == owner {
+                activeOwner = nil
+                currentActiveCount = max(0, currentActiveCount - 1)
+                lastReleasedOwner = owner
+                if nowTs.isFinite {
+                    lastReleaseTs = max(lastReleaseTs, nowTs)
+                }
+            }
+        }
+    }
+
+    public func reset() {
+        lock.withLock {
+            activeOwner = nil
+            activeAcquireTs = -1e9
+            lastReleaseTs = -1e9
+            lastReleasedOwner = nil
+            waitingOwner = nil
+            currentActiveCount = 0
+            maxConcurrentActive = 0
+            totalAcquires = 0
+            totalSkipsBusy = 0
+            totalSkipsGap = 0
+            totalSkipsFairness = 0
+        }
+    }
+
+    public var diagnostics: Diagnostics {
+        lock.withLock {
+            Diagnostics(
+                maxConcurrentActive: maxConcurrentActive,
+                currentActiveCount: currentActiveCount,
+                totalAcquires: totalAcquires,
+                totalSkipsBusy: totalSkipsBusy,
+                totalSkipsGap: totalSkipsGap,
+                totalSkipsFairness: totalSkipsFairness,
+                activeOwner: activeOwner
+            )
+        }
     }
 }
 
@@ -425,8 +570,9 @@ public final class SharpDepthM4V2Sidecar: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private let inferenceQueue = DispatchQueue(label: "com.ps5aistudio.bev.sharpdepth.v2.ane", qos: .utility)
+    private let arbiter: ANESidecarArbiter?
 
-    /// Minimum interval between async Pure-ANE submissions (`0.033s` = `~30 Hz`, `~14.5ms` Pure-ANE per frame, 0% GPU!).
+    /// Minimum interval between async Pure-ANE submissions (`0.070s` = `~14 Hz`, ~23% ANE duty cycle, 0% GPU!).
     public let minIntervalSec: Double
 
     // Protected by `stateLock`
@@ -448,8 +594,9 @@ public final class SharpDepthM4V2Sidecar: @unchecked Sendable {
     private var hasPendingFrame: Bool = false
     private var pendingTs: Double = 0.0
 
-    public init(minIntervalSec: Double = 0.033) {
+    public init(minIntervalSec: Double = 0.070, arbiter: ANESidecarArbiter? = nil) {
         self.minIntervalSec = max(0.025, min(0.50, minIntervalSec))
+        self.arbiter = arbiter
         self.activeRGBStagingArr = try? MLMultiArray(shape: [1, 3, NSNumber(value: Self.imgH), NSNumber(value: Self.imgW)], dataType: .float16)
         self.pendingRGBStagingArr = try? MLMultiArray(shape: [1, 3, NSNumber(value: Self.imgH), NSNumber(value: Self.imgW)], dataType: .float16)
     }
@@ -591,11 +738,42 @@ public final class SharpDepthM4V2Sidecar: @unchecked Sendable {
         }
     }
 
-    /// Non-blocking latest-frame-wins Pure-ANE submission (`20–30 Hz`).
-    /// Returns `true` when dispatched immediately or queued as freshest pending frame; returns `false` when
-    /// model is unloaded, `perceptionRunning == false`, or within rate-limit interval.
+    /// Non-blocking latest-frame-wins Pure-ANE submission (`~14 Hz` default, staggered via `ANESidecarArbiter` when provided).
+    /// Returns `true` when dispatched immediately (or queued when un-arbitrated); returns `false` when
+    /// model is unloaded, `perceptionRunning == false`, within rate-limit interval, or another ANE sidecar holds the slot/breathing gap.
     @discardableResult
     public func submitIfDue(rgbArray512x288: MLMultiArray, nowTs: Double) -> Bool {
+        if let arbiter {
+            // Fast pre-check under stateLock WITHOUT holding stateLock across arbiter acquisition (zero lock inversion!)
+            let eligible: Bool = stateLock.withLock {
+                guard perceptionAllowedFlag, model != nil, !inFlightFlag else { return false }
+                return (nowTs - lastSubmitTs >= minIntervalSec || nowTs < lastSubmitTs)
+            }
+            guard eligible else { return false }
+            guard arbiter.tryAcquire(owner: Self.sidecarVersionTag, nowTs: nowTs) else { return false }
+
+            let claimed: (MLModel, UInt64, MLMultiArray)? = stateLock.withLock {
+                guard perceptionAllowedFlag, let m = model, !inFlightFlag, let dst = activeRGBStagingArr else {
+                    return nil
+                }
+                inFlightFlag = true
+                lastSubmitTs = nowTs
+                hasPendingFrame = false
+                return (m, generation, dst)
+            }
+            guard let (activeModel, gen, dstRGB) = claimed else {
+                arbiter.cancelAcquire(owner: Self.sidecarVersionTag)
+                return false
+            }
+            guard Self.copyRGBMultiArray(from: rgbArray512x288, toFP16: dstRGB) else {
+                stateLock.withLock { inFlightFlag = false }
+                arbiter.cancelAcquire(owner: Self.sidecarVersionTag)
+                return false
+            }
+            dispatchArbitratedInference(model: activeModel, rgbFP16: dstRGB, ts: nowTs, gen: gen, arbiter: arbiter)
+            return true
+        }
+
         enum Action {
             case skip
             case dispatchNow(MLModel, UInt64, MLMultiArray)
@@ -635,6 +813,46 @@ public final class SharpDepthM4V2Sidecar: @unchecked Sendable {
             }
             dispatchInferenceLoop(model: activeModel, rgbFP16: dstRGB, ts: nowTs, gen: gen)
             return true
+        }
+    }
+
+    private func dispatchArbitratedInference(
+        model: MLModel,
+        rgbFP16: MLMultiArray,
+        ts: Double,
+        gen: UInt64,
+        arbiter: ANESidecarArbiter
+    ) {
+        let submitWall = CFAbsoluteTimeGetCurrent()
+        inferenceQueue.async { [weak self] in
+            defer {
+                let elapsedSec = max(0.0, CFAbsoluteTimeGetCurrent() - submitWall)
+                self?.stateLock.withLock {
+                    self?.inFlightFlag = false
+                    self?.hasPendingFrame = false
+                }
+                arbiter.release(owner: Self.sidecarVersionTag, nowTs: ts + elapsedSec)
+            }
+            guard let self else { return }
+            let snap = Self.runSinglePrediction(model: model, rgbFP16: rgbFP16, timestamp: ts)
+            let wallDone = Date().timeIntervalSinceReferenceDate
+            let cb: ((Double) -> Void)? = self.stateLock.withLock {
+                if let snap {
+                    if self.generation == gen && self.perceptionAllowedFlag {
+                        self.latestSnap = snap
+                    }
+                    self.inferTimestamps.append(wallDone)
+                    let cutoff = wallDone - 1.0
+                    if let firstKeep = self.inferTimestamps.firstIndex(where: { $0 >= cutoff }), firstKeep > 0 {
+                        self.inferTimestamps.removeFirst(firstKeep)
+                    }
+                    return self.onInferenceCompleteCallback
+                }
+                return nil
+            }
+            if let snap, let cb {
+                cb(snap.latencyMs)
+            }
         }
     }
 

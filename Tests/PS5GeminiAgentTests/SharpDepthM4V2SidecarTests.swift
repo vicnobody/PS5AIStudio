@@ -658,4 +658,102 @@ final class SharpDepthM4V2SidecarTests: XCTestCase {
         XCTAssertFalse(pipeline.sharpDepthV2Enabled)
         XCTAssertTrue(pipeline.activeDepthEngineTag != "V2_SHARP", "Disabled sharpDepthV2Enabled MUST NOT report V2_SHARP")
     }
+
+    // MARK: - 5. ANE Sidecar Arbiter 0% Overlap, 5ms Breathing Gap, ~14 Hz Cadence & 0% ANE Perception Gate (`#3051` Fix #1)
+
+    func testANESidecarArbiterZeroOverlapBreathingGapAnd14HzCadence() throws {
+        // 5a) Verify default SharpDepthM4V2Sidecar cadence is throttled to 0.070s (~14 Hz)
+        let defaultSharp = SharpDepthM4V2Sidecar()
+        XCTAssertEqual(defaultSharp.minIntervalSec, 0.070, accuracy: 0.0005,
+                       "SharpDepthM4V2Sidecar default minIntervalSec MUST be 0.070s (~14 Hz) to eliminate ANE contention!")
+
+        // 5b) Pure deterministic unit proof of ANESidecarArbiter mutual exclusion + 5ms breathing gap + round-robin fairness + cancelAcquire
+        let arb = ANESidecarArbiter(minGapSec: 0.005, fairnessWindowSec: 0.050)
+        XCTAssertTrue(arb.tryAcquire(owner: "sharp_depth_v2", nowTs: 100.000))
+        XCTAssertFalse(arb.tryAcquire(owner: "3.8a-flashocc-ane", nowTs: 100.004),
+                       "Concurrent acquire while sharp_depth_v2 holds ANE slot MUST be rejected (0% overlap!)")
+        XCTAssertEqual(arb.diagnostics.maxConcurrentActive, 1)
+        XCTAssertEqual(arb.diagnostics.totalSkipsBusy, 1)
+
+        // Release at t=100.018 -> inside 5ms breathing gap (+2ms, +4ms) MUST be rejected!
+        arb.release(owner: "sharp_depth_v2", nowTs: 100.018)
+        XCTAssertFalse(arb.tryAcquire(owner: "3.8a-flashocc-ane", nowTs: 100.020),
+                       "Acquire at +2ms after release (< 5ms breathing gap) MUST be skipped!")
+        XCTAssertFalse(arb.tryAcquire(owner: "3.8a-flashocc-ane", nowTs: 100.022),
+                       "Acquire at +4ms after release (< 5ms breathing gap) MUST be skipped!")
+        XCTAssertEqual(arb.diagnostics.totalSkipsGap, 2)
+
+        // Round-robin fairness: at +6ms, sharp_depth_v2 tries first -> MUST yield to waiting 3.8a-flashocc-ane (zero starvation!)
+        XCTAssertFalse(arb.tryAcquire(owner: "sharp_depth_v2", nowTs: 100.024),
+                       "Previous holder MUST yield to waiting peer within fairness window to prevent starvation!")
+        XCTAssertEqual(arb.diagnostics.totalSkipsFairness, 1)
+        XCTAssertTrue(arb.tryAcquire(owner: "3.8a-flashocc-ane", nowTs: 100.024),
+                      "Waiting peer acquire at +6ms after release (>= 5ms breathing gap) MUST succeed!")
+        XCTAssertEqual(arb.diagnostics.maxConcurrentActive, 1, "Arbiter MUST NEVER allow >1 concurrent active owner!")
+
+        // cancelAcquire releases immediately without imposing a fake breathing gap
+        arb.cancelAcquire(owner: "3.8a-flashocc-ane")
+        XCTAssertTrue(arb.tryAcquire(owner: "sharp_depth_v2", nowTs: 100.024))
+        // Fairness expiry: if waiting peer stops calling (e.g., disabled), fairness window expires after 50ms without stalling
+        XCTAssertFalse(arb.tryAcquire(owner: "3.8a-flashocc-ane", nowTs: 100.030))
+        arb.release(owner: "sharp_depth_v2", nowTs: 100.040)
+        XCTAssertFalse(arb.tryAcquire(owner: "sharp_depth_v2", nowTs: 100.046),
+                       "Inside 50ms fairness window, previous holder yields to waiting peer")
+        XCTAssertTrue(arb.tryAcquire(owner: "sharp_depth_v2", nowTs: 100.100),
+                      "After 50ms fairness window expires without waiting peer claiming, holder MUST NOT stall!")
+        arb.release(owner: "sharp_depth_v2", nowTs: 100.115)
+
+        // 5c) Real Pure-ANE concurrent 60 Hz stagger stress test with BOTH SharpDepthM4_V2 (0.070s) + FlashOccM4 (0.125s)
+        let root = repoRootURL()
+        guard let sharpURL = SharpDepthM4V2Sidecar.resolveModelURL(projectDir: root.path),
+              let flashURL = FlashOccM4Sidecar.resolveModelURL(projectDir: root.path) else {
+            return
+        }
+        let liveArb = ANESidecarArbiter(minGapSec: 0.005)
+        let sharp = SharpDepthM4V2Sidecar(minIntervalSec: 0.070, arbiter: liveArb)
+        let flash = FlashOccM4Sidecar(minIntervalSec: 0.125, arbiter: liveArb)
+        XCTAssertTrue(sharp.loadSyncIfAvailable(projectDir: root.path, explicitURL: sharpURL))
+        XCTAssertTrue(flash.loadSyncIfAvailable(projectDir: root.path, explicitURL: flashURL))
+
+        let rgb = try MLMultiArray(shape: [1, 3, 288, 512], dataType: .float16)
+        let p = rgb.dataPointer.assumingMemoryBound(to: Float16.self)
+        for i in 0..<(3 * 288 * 512) { p[i] = Float16(Float(i & 255) / 255.0) }
+
+        var sharpSubmits = 0
+        var flashSubmits = 0
+        let tStartWall = Date().timeIntervalSinceReferenceDate
+        // Drive 45 real-time 60Hz ticks (~0.75s wall time) with flash called FIRST every tick (exact pipeline order!)
+        // to prove round-robin fairness prevents starvation AND keeps concurrent ANE overlap strictly at 0%.
+        for tick in 0..<45 {
+            let now = Date().timeIntervalSinceReferenceDate
+            if flash.submitIfDue(rgbArray512x288: rgb, cumulativeYawDeg: Double(tick), egoSpeedMps: 2.0, egoWorldX: 0.0, egoWorldY: Double(tick) * 0.05, nowTs: now) {
+                flashSubmits += 1
+            }
+            if sharp.submitIfDue(rgbArray512x288: rgb, nowTs: now) {
+                sharpSubmits += 1
+            }
+            Thread.sleep(forTimeInterval: 0.016)
+        }
+        sharp.waitUntilIdle()
+        flash.waitUntilIdle()
+        let diag = liveArb.diagnostics
+        print("[ANESidecarArbiterTest] elapsed=\(String(format: "%.2fs", Date().timeIntervalSinceReferenceDate - tStartWall)) sharpSubmits=\(sharpSubmits) flashSubmits=\(flashSubmits) maxConcurrent=\(diag.maxConcurrentActive) skipsBusy=\(diag.totalSkipsBusy) skipsGap=\(diag.totalSkipsGap) skipsFairness=\(diag.totalSkipsFairness)")
+        XCTAssertEqual(diag.maxConcurrentActive, 1, "Shared ANESidecarArbiter MUST guarantee 0% concurrent overlap between SharpDepthM4_V2 & FlashOccM4!")
+        XCTAssertEqual(diag.currentActiveCount, 0, "All arbiter leases MUST be released cleanly after waitUntilIdle!")
+        XCTAssertGreaterThanOrEqual(sharpSubmits, 2, "SharpDepthM4_V2 MUST run multiple staggered ANE predictions (zero starvation!)")
+        XCTAssertGreaterThanOrEqual(flashSubmits, 2, "FlashOccM4 MUST run multiple staggered ANE predictions (zero starvation!)")
+        XCTAssertNotNil(sharp.latestSnapshot)
+        XCTAssertNotNil(flash.latestOverlay)
+        XCTAssertTrue(sharp.latestSnapshot?.allFinite == true)
+        XCTAssertTrue(flash.latestOverlay?.allOutputsFinite == true)
+
+        // 5d) `perceptionRunning == false` gate MUST block BOTH sidecars (`0%` ANE!)
+        sharp.setPerceptionAllowed(false)
+        flash.setPerceptionAllowed(false)
+        let tOff = Date().timeIntervalSinceReferenceDate + 1.0
+        XCTAssertFalse(sharp.submitIfDue(rgbArray512x288: rgb, nowTs: tOff), "perceptionRunning == false MUST block SharpDepthM4_V2!")
+        XCTAssertFalse(flash.submitIfDue(rgbArray512x288: rgb, cumulativeYawDeg: 0, egoSpeedMps: 0, egoWorldX: 0, egoWorldY: 0, nowTs: tOff),
+                       "perceptionRunning == false MUST block FlashOccM4!")
+        XCTAssertEqual(sharp.liveHz, 0.0, accuracy: 0.0001)
+    }
 }
