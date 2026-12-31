@@ -5590,7 +5590,7 @@
       t === "wrecked_car_tri_exit"
     ) return HFSM_NODES["5d"];
     if (t === "stuck_diag_router") return HFSM_NODES["5c-0"];
-    if (t === "stuck_5c1_wall_peel") return HFSM_NODES["5c-1"];
+    if (t === "stuck_5c1_wall_peel" || t === "foliage_occluded_vehicle_probe") return HFSM_NODES["5c-1"];
     if (t === "stuck_5c2_traffic_cut") return HFSM_NODES["5c-2"];
     if (t === "stuck_5c3_corner_unhook_rev" || t === "stuck_5c3_corner_push") return HFSM_NODES["5c-3"];
     if (t === "stuck_5c5_chassis_rock") return HFSM_NODES["5c-5"];

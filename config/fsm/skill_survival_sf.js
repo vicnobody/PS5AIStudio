@@ -1901,6 +1901,26 @@
         const sirenEvPre = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
         const shopEvOcrPre = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
         const policeBlockedToastEv = Boolean(shopEvOcrPre && shopEvOcrPre.policeBlocked === true);
+        // FSM v232i (#2951 P2 #1C — E338 c04 t=49.67..53.13s Pay 'n' Spray Menu Priority Over INT-2):
+        // If genuine Pay 'n' Spray shop menu OCR opens while inside `evade_police_sf` (and NOT police-blocked
+        // or Pause/Settings/Map card — already excluded by `detectPayNSprayShopOcr`), exit IMMEDIATELY so Stage 4 `sell_car_menu` (`6b`) sells!
+        if (
+          shopEvOcrPre &&
+          (shopEvOcrPre.shopOpen === true || shopEvOcrPre.strongShopMenu === true || shopEvOcrPre.sellConfirmModal === true) &&
+          !policeBlockedToastEv &&
+          shopEvOcrPre.pauseOrSettingsUi !== true
+        ) {
+          return {
+            ok: true,
+            reason: "paynspray_shop_menu_opened",
+            shopOverlayDetected: true,
+            mode: "vehicle",
+            escaped: true,
+            inVehicle: true,
+            reverseEscapes: reverseCount,
+            elapsed: Number(elapsed.toFixed(2)),
+          };
+        }
         // v194 (E225 c18 `191 ft` / `362 ft` 1★ Finish-to-Bay Priority):
         // Sync live HUD distance (`parsePayNSprayDistanceMiles`) with cross-call `__FSM_HUD_DIST_STATE__` so even
         // when `destInMinimap` flickers false under 1★ red/blue minimap flashing, a vehicle within `<= 0.08 mi`

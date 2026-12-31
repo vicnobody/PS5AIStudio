@@ -40530,6 +40530,111 @@ test("FSM v232h (#2933 E337 Seated Engine-Off Ignition Rescue + Post-3b switch_s
   }
 });
 
+// Unit #667 — FSM v232i (#2951 E338): Tree-canopy occluded vehicle probe + 60Hz 0.15s `3f->1b` barrier + Pay 'n' Spray menu priority over INT-2!
+test("FSM v232i (#2951 E338): (1) mouse_maze_escape foliage_occluded_vehicle_probe rescues occluded seated car K6-cleanly & respects protagonistStandingVisible negative, (2) 3f -> 1b time-based >=0.15s (>=9 ticks @ 60Hz) barrier prevents 3f -> 2b sidestep, (3) Pay 'n' Spray shop menu OCR preempts INT-2 evade_police_sf while preserving policeBlocked & Pause negatives!", () => {
+  // (1) Foliage occluded vehicle probe inside mouse_maze_escape + standing-protagonist negative
+  {
+    const hMz = createHost({ matcher: () => 0.0 });
+    hMz.start("mouse_maze_escape", { maxDurationSec: 12.0 });
+    let sawProbe = false, revT = 0, gasT = 0, ret = null;
+    for (let i = 0; i < 160; i++) {
+      const respondNow = sawProbe && (revT + gasT) >= 13;
+      const r = hMz.tick(makeObs({
+        dt: 0.05, s1: "on_foot",
+        corridorDepth9: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02],
+        roadFrac: 0.0, vehFrac: 0.0,
+        minimapDiff: respondNow ? 1.8 : 0.10,
+        flowMagMean: respondNow ? 0.025 : 0.001,
+        motion: respondNow ? 4.0 : 0.05,
+        bev: { bestFwdClearM: 7.5, leftClearM: 4.0, rightClearM: 4.0, pitchDeg: -2.0, frontStaticMax: 0.1, fwdArcClearM: [5, 6, 7, 7.5, 7, 6, 5], wallPinZeroMotion: false },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) { ret = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.equal(Number(r.action.r2 || 0) > 0 && Number(r.action.l2 || 0) > 0, false);
+      if (r.action.tag === "pos:foliage_occluded_vehicle_probe") {
+        sawProbe = true;
+        if (Number(r.action.l2 || 0) >= 0.45) revT++;
+        if (Number(r.action.r2 || 0) >= 0.45) gasT++;
+      }
+    }
+    assert.ok(revT >= 8 && gasT >= 1, `expected both reverse & gas probe ticks, got rev=${revT}, gas=${gasT}`);
+    assert.ok(ret && ret.foliageVehicleRecovered === true && ret.suspectedInVehicle === true, `expected foliageVehicleRecovered=true, got ${JSON.stringify(ret)}`);
+
+    const hSt = createHost({ matcher: () => 0.0 });
+    hSt.sandbox.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 40.0;
+    hSt.start("mouse_maze_escape", { maxDurationSec: 8.0 });
+    let stProbes = 0;
+    for (let i = 0; i < 120; i++) {
+      const r = hSt.tick(makeObs({
+        dt: 0.05, s1: "on_foot", protagonistStandingVisible: true,
+        corridorDepth9: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02],
+        roadFrac: 0.0, vehFrac: 0.0, minimapDiff: 0.05, flowMagMean: 0.001, motion: 0.05,
+        bev: { bestFwdClearM: 7.5, leftClearM: 4.0, rightClearM: 4.0, pitchDeg: -2.0, frontStaticMax: 0.1, fwdArcClearM: [5, 6, 7, 7.5, 7, 6, 5], wallPinZeroMotion: false },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:foliage_occluded_vehicle_probe") stProbes++;
+    }
+    assert.equal(stProbes, 0, "standing protagonist MUST NEVER fire foliage_occluded_vehicle_probe");
+    assert.equal(Number(hSt.sandbox.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ || 0), 0, "standing protagonist >=1s must clear recent running car latch");
+  }
+
+  // (2) 60Hz `3f -> 1b` >= 0.15s (>= 9 ticks) barrier before ANY `2a`/`2b`/`2c`
+  {
+    const h3f = createHost({ matcher: () => 0.0 });
+    h3f.sandbox.__FSM_HFSM__.setState("3f", "pos:phantom_steal_road_escape");
+    h3f.sandbox.__FSM_REQUIRE_1B_SCAN_TICKS__ = 3;
+    h3f.sandbox.__FSM_REQUIRE_1B_SCAN_SEC__ = 0.15;
+    h3f.start("lock_and_approach_target", { timeoutSec: 3.0 });
+    let scan1bTicks = 0, direct3f2 = 0, prevC = "3f", seen2 = false;
+    for (let i = 0; i < 40; i++) {
+      const r = h3f.tick(makeObs({
+        dt: 1 / 60, s1: "on_foot",
+        corridorDepth9: [0.3, 0.3, 0.3, 0.3, 0.0, 0.3, 0.3, 0.3, 0.3],
+        upperHoodLCR: [0.25, 0.18, 0.72],
+        traffic: {
+          egoCarVisible: false, egoCarCoverage: 0.0,
+          parkedCarTarget: { present: true, cx: 0.50, cy: 0.60, w: 0.18, h: 0.16, area: 0.028, dist: 0.18, isSedanCandidate: true },
+          cars: [{ cx: 0.50, cy: 0.60, w: 0.18, h: 0.16, area: 0.028, dist: 0.18, isParked: true, isSedanCandidate: true }],
+        },
+      }));
+      if (r.done) break;
+      const code = (r.action.hfsm && r.action.hfsm.code) || "";
+      if (prevC === "3f" && (code === "2a" || code === "2b" || code === "2c")) direct3f2++;
+      if (!seen2 && code === "1b") scan1bTicks++;
+      if (code === "2a" || code === "2b" || code === "2c") seen2 = true;
+      prevC = code;
+    }
+    assert.equal(direct3f2, 0, "must emit 0 direct 3f -> 2* transitions");
+    assert.ok(scan1bTicks >= 9, `expected >= 9 1b ticks (~0.15s @ 60Hz) after 3f, got ${scan1bTicks}`);
+  }
+
+  // (3) Pay 'n' Spray shop menu priority over INT-2 evade_police_sf + policeBlocked & Pause negatives
+  {
+    const baseShop = makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_wanted"],
+      minimapGpsConf: 0.0,
+      v3LiveOCRSample: ["給點顏色噴漆店 - 巴爾塞羅", "L1 服務", "存放的載具 R1", "修理", "出售", "出售載具賺錢"],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.55, parkedCarTarget: { present: false }, cars: [] },
+    });
+    const hEv = createHost({ matcher: () => 0.0 });
+    hEv.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+    const rEv = hEv.tick(baseShop);
+    assert.ok(rEv.done && rEv.result && rEv.result.reason === "paynspray_shop_menu_opened", `expected paynspray_shop_menu_opened, got ${JSON.stringify(rEv)}`);
+
+    const hPb = createHost({ matcher: () => 0.0 });
+    hPb.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+    const rPb = hPb.tick(Object.assign({}, baseShop, { v3LiveOCRSample: ["當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。"] }));
+    assert.ok(!rPb.done && String(rPb.action.tag || "").indexOf("evade_police") >= 0, "policeBlocked toast must stay in evade_police_drive");
+
+    const hPm = createHost({ matcher: () => 0.0 });
+    hPm.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+    const rPm = hPm.tick(Object.assign({}, baseShop, { v3LiveOCRSample: ["儲存遊戲", "繼續遊戲", "給點顏色噴漆店", "出售"] }));
+    assert.ok(!rPm.done, "Pause menu OCR must NOT trigger paynspray_shop_menu_opened");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

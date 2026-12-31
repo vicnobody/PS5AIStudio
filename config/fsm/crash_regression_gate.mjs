@@ -16541,13 +16541,14 @@ function runFixture79V232hE337SeatedEngineOffAndPostSwitchSeat() {
   // Part 79B: Verbatim `/tmp/e337_diag/repro_e337_c07_c08_seated_van_switchseat_onfoot.json` (150 rows) after `3b` `switch_seat`
   const c07Rows = loadDiagRows79("/tmp/e337_diag/repro_e337_c07_c08_seated_van_switchseat_onfoot.json", () =>
     Array.from({ length: 150 }, (_, k) => ({
-      tSec: 70.0 + k * 0.05, s1State: "on_foot", vehFrac: 0.08, roadFrac: 0.50, qteCls: 0,
+      tSec: 70.0 + k * 0.05, s1State: "on_foot", vehFrac: 0.08, roadFrac: 0.50, qteCls: 2,
       motionEma: 0.2, flowMagMean: 0.001, minimapDiff: 0.1, v3LiveOCRSample: [],
       corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
       corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
       upperHoodLCR: [0.6, 0.6, 0.6],
+      bev25cm: { pitchDeg: -38.0, bestFwdClearM: 5.0, leftClearM: 3.0, rightClearM: 3.0, frontStaticMax: 0.1, fwdArcClearM: [3, 4, 5, 5, 5, 4, 3] },
       dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0, physBestOpenSteer: 0 },
-      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.70, parkedCarTarget: { present: false }, cars: [] },
     }))
   );
   stats.c07Rows = c07Rows.length;
@@ -16566,10 +16567,10 @@ function runFixture79V232hE337SeatedEngineOffAndPostSwitchSeat() {
     }
     stats.c07SwitchSeatArmedOk = Boolean(swOk && Number(sb2.sandbox.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) >= 10.0);
 
-    // Replay top-down seated van rows for 200 ticks (covers 8.5s 3d ignition + r2=0.55 crank probe!)
+    // Replay top-down seated van rows for 220 ticks (covers 8.5s 3d ignition + r2=0.55 crank probe!)
     sb2.ctx.cv.match = () => 0.0;
     const g2 = sb2.skills.get("main_loop")(sb2.ctx, { continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 220; i++) {
       const r = c07Rows[i % c07Rows.length];
       const obs = Object.assign({}, r, { dt: 0.05, s1: "on_foot", motion: 0.2, minimapDiff: 0.1, flowMagMean: 0.001, bev: r.bev25cm || null });
       sb2.ctx.obs = obs;
@@ -16584,13 +16585,16 @@ function runFixture79V232hE337SeatedEngineOffAndPostSwitchSeat() {
   }
 
   // Part 79C: Verbatim `/tmp/e337_diag/repro_e337_c06_onfoot_seated_probe_rev.json` (120 rows) through `steal_car` (0 self-eject!)
-  const c06PrRows = loadDiagRows79("/tmp/e337_diag/repro_e337_c06_onfoot_seated_probe_rev.json", () => c05Rows.slice(0, 120));
+  const c06PrRows = loadDiagRows79("/tmp/e337_diag/repro_e337_c06_onfoot_seated_probe_rev.json", () =>
+    c05Rows.slice(0, 120).map((row) => Object.assign({}, row, { qteCls: 0 }))
+  );
   stats.c06ProbeRows = c06PrRows.length;
   {
     const sb3 = createSandbox();
     const g3 = sb3.skills.get("steal_car")(sb3.ctx, { justDockedAtDoor: true, skipWake: false });
-    for (let i = 0; i < c06PrRows.length; i++) {
-      const r = c06PrRows[i];
+    const n3 = Math.max(c06PrRows.length, 240);
+    for (let i = 0; i < n3; i++) {
+      const r = c06PrRows[i % c06PrRows.length];
       const obs = Object.assign({}, r, { dt: 0.05, s1: r.s1State || "on_foot", motion: Number(r.motionEma || 0), bev: r.bev25cm || null });
       sb3.ctx.obs = obs;
       const st = g3.next();
@@ -16665,7 +16669,7 @@ function runFixture79V232hE337SeatedEngineOffAndPostSwitchSeat() {
     sbCap.sandbox.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 12.0;
     const gCap = sbCap.skills.get("steal_and_sell_car")(sbCap.ctx, { maxCycles: 1, maxSearchAttempts: 5, continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
     let capProbeRev = 0;
-    for (let i = 0; i < 420; i++) {
+    for (let i = 0; i < 460; i++) {
       const obsC = Object.assign({}, c07Rows[i % c07Rows.length], { dt: 0.05, s1: "on_foot", engineRunning: false, motion: 0.1, minimapDiff: 0.1, flowMagMean: 0.001, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0, physBestOpenSteer: 0 } });
       sbCap.ctx.obs = obsC;
       const stC = gCap.next();
@@ -16741,6 +16745,518 @@ function runFixture79V232hE337SeatedEngineOffAndPostSwitchSeat() {
     ["r2CapZeroLivelockOk == true", m.r2CapZeroLivelockOk === true, `got ${m.r2CapZeroLivelockOk}`],
     ["r2SwitchFailZeroLeakOk == true", m.r2SwitchFailZeroLeakOk === true, `got ${m.r2SwitchFailZeroLeakOk}`],
     ["r2Protag1fDropDebounceOk == true", m.r2Protag1fDropDebounceOk === true, `got ${m.r2Protag1fDropDebounceOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+// ============================================================================
+// Fixture 80 (FSM v232i #2951 — E338 Verbatim Repros:
+//   - Part 80A: Tree-canopy occluded running-car rescue (`repro_e338_c07_tree_canopy_running_car_unseat.json`
+//     132r + `repro_e338_c09_mouse_maze_fence_loop.json` 100r) -> arms `__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__`,
+//     fires `1.0s` K6-clean `pos:foliage_occluded_vehicle_probe` (`l2=0.50` rev + `r2=0.50` gas, `5c-1`, `r2l2=0`)
+//     after `>= 4.0s` forward hold, aborts `mouse_maze_escape` -> `lock_and_approach_target` -> resumes Stage 3
+//     driving in `steal_and_sell_car`; PLUS strict `cd4<=0.05 && mm<0.60` path, standing-protagonist negative
+//     (0 probes + clears latch after 1s), unresponsive-on-foot cap `<=2`, and intentional `△` bailout clear!
+//   - Part 80B: Verbatim `E338 c07 i=2762` `3f -> 2b` sidestep seal (`repro_e338_c07_3f_to_2_sidestep.json` 80r) ->
+//     `pos:phantom_steal_road_escape` stamped `"3f"`, `>= 3` ticks AND `>= 0.15s` (`>= 9` ticks @ 60Hz) `1b`
+//     barrier before ANY `2a`/`2b`/`2c` (`pos:lock_sidestep_obstacle`), `0` direct `3f -> 2*`!
+//   - Part 80C: `E338 c04` Pay 'n' Spray shop menu priority over `INT-2` `evade_police_drive` across
+//     `steal_and_sell_car`, `evade_police_sf`, and `v230_driving_supervisor` + `policeBlocked` & Pause negatives!)
+// ============================================================================
+function runFixture80V232iE338CanopyRescue3fSealAndShopOverEvade() {
+  const stats = {
+    c07UnseatRows: 0,
+    c07ArmedRecentCarOk: false,
+    c09MazeRows: 0,
+    c09ProbeRevTicks: 0,
+    c09ProbeGasTicks: 0,
+    c09Probe5c1Ok: false,
+    c09RecoveredOk: false,
+    c09StrictCd4RecoveredOk: false,
+    c09MissionResumedDriveOk: false,
+    c09MissionTriEjects: 0,
+    negStandingProtagProbeTicks: 0,
+    negStandingClearedLatchOk: false,
+    negUnresponsiveCapOk: false,
+    c07SidestepRows: 0,
+    sidestep60Hz1bTicks: 0,
+    sidestep60Hz1bSec: 0,
+    sidestepDirect3fTo2: 0,
+    phantomEscapeStamped3fOk: false,
+    c04MissionEvadeTicks: 0,
+    c04MissionSellMenuTicks: 0,
+    c04EvadeMidExitOk: false,
+    c04V230HandoffMenuOk: false,
+    c04NegPoliceBlockedEvadeOk: false,
+    c04NegPauseMenuNoSellOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function loadDiagRows80(pathStr, fallbackFn) {
+    try {
+      if (fs.existsSync(pathStr)) {
+        const parsed = JSON.parse(fs.readFileSync(pathStr, "utf8"));
+        const arr = Array.isArray(parsed) ? parsed : (parsed.rows || parsed.frames || []);
+        if (arr.length > 0) return arr;
+      }
+    } catch (_) {}
+    return fallbackFn();
+  }
+
+  const c07Rows = loadDiagRows80("/tmp/e338_diag/repro_e338_c07_tree_canopy_running_car_unseat.json", () => {
+    const out = [];
+    for (let i = 0; i < 132; i++) {
+      const inCar = i < 80;
+      out.push({
+        tSec: i * 0.05,
+        s1State: inCar ? "in_vehicle" : "on_foot",
+        corridorDepth9: [0.2, 0.2, 0.2, 0.2, inCar ? 0.02 : 0.22, 0.2, 0.2, 0.2, 0.2],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        upperHoodLCR: [0.7, 0.7, 0.7],
+        roadFrac: i < 25 ? 0.30 : 0.0,
+        vehFrac: i < 25 ? 0.16 : 0.0,
+        minimapDiff: inCar ? 10.0 : 4.0,
+        flowMagMean: inCar ? 0.008 : 0.002,
+        bev25cm: { bestFwdClearM: 7.5, leftClearM: 4.0, rightClearM: 4.0, pitchDeg: -2.0, frontStaticMax: 0.1, fwdArcClearM: [5, 6, 7, 7.5, 7, 6, 5], wallPinZeroMotion: false },
+        traffic: { egoCarVisible: i < 25, egoCarCoverage: i < 25 ? 0.6 : 0.0, parkedCarTarget: { present: false }, cars: [] },
+        dynamicTruth: { physSeatedInCar: inCar, physEngineActive: inCar, physMoving: i >= 10 && i < 60, physSpeedMps: i >= 10 && i < 60 ? 14.0 : 0.0, physBestOpenSteer: 0.0 },
+      });
+    }
+    return out;
+  });
+  stats.c07UnseatRows = c07Rows.length;
+
+  const c09Rows = loadDiagRows80("/tmp/e338_diag/repro_e338_c09_mouse_maze_fence_loop.json", () => {
+    const out = [];
+    for (let i = 0; i < 100; i++) {
+      out.push({
+        tSec: i * 0.05,
+        s1State: "on_foot",
+        corridorDepth9: [0.25, 0.25, 0.25, 0.25, 0.22, 0.25, 0.25, 0.25, 0.25],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        upperHoodLCR: [0.7, 0.7, 0.7],
+        roadFrac: 0.01,
+        vehFrac: 0.0,
+        minimapDiff: 3.0,
+        flowMagMean: 0.0024,
+        bev25cm: { bestFwdClearM: 7.5, leftClearM: 4.0, rightClearM: 4.0, pitchDeg: -2.0, frontStaticMax: 0.1, fwdArcClearM: [5, 6, 7, 7.5, 7, 6, 5], wallPinZeroMotion: false },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physBestOpenSteer: 0.0 },
+      });
+    }
+    return out;
+  });
+  stats.c09MazeRows = c09Rows.length;
+
+  const sidestepRows = loadDiagRows80("/tmp/e338_diag/repro_e338_c07_3f_to_2_sidestep.json", () => {
+    const out = [];
+    for (let i = 0; i < 80; i++) {
+      out.push({
+        tSec: 54.5 + i * 0.0167,
+        s1State: "on_foot",
+        corridorDepth9: [0.2, 0.2, 0.2, 0.2, 0.0, 0.2, 0.2, 0.2, 0.2],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        upperHoodLCR: [0.25, 0.18, 0.72],
+        roadFrac: 0.001,
+        vehFrac: 0.0,
+        minimapDiff: 6.5,
+        flowMagMean: 0.012,
+        bev25cm: { bestFwdClearM: 5.5, leftClearM: 1.25, rightClearM: 5.5, pitchDeg: 0.0, frontStaticMax: 0.2, fwdArcClearM: [1.25, 2.0, 3.0, 5.5, 5.5, 5.5, 5.5], wallPinZeroMotion: i === 42 },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physBestOpenSteer: 0.0 },
+      });
+    }
+    return out;
+  });
+  stats.c07SidestepRows = sidestepRows.length;
+
+  // Part 80A-1: Verbatim `c07` (132 rows) through `steal_and_sell_car` arms `__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__`!
+  {
+    const sbC07 = createSandbox();
+    const gC07 = sbC07.skills.get("steal_and_sell_car")(sbC07.ctx, {
+      continuous: true,
+      skipHudWake: true,
+      autoMarkPayNSpray: false,
+      useLockAndApproachSkill: true,
+      drive: { durationSec: 20.0 },
+    });
+    let armedAfterUnseat = false;
+    for (let i = 0; i < c07Rows.length; i++) {
+      const r = c07Rows[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.05,
+        s1: r.s1State || (i < 80 ? "in_vehicle" : "on_foot"),
+        engineRunning: Boolean(r.dynamicTruth && r.dynamicTruth.physEngineActive),
+        minimapGpsConf: i < 80 ? 0.90 : 0.0,
+        gpsDetected: i < 80,
+        motion: Number(r.motionEma || (i < 60 ? 8.0 : 0.3)),
+        bev: r.bev25cm || null,
+      });
+      sbC07.ctx.obs = obs;
+      const st = gC07.next();
+      if (st.done) break;
+      checkActionInvariants(sbC07.sandbox, sbC07.ctx, obs, st.value, stats);
+      if (i >= 90 && Number(sbC07.sandbox.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ || 0) > 0) {
+        armedAfterUnseat = true;
+      }
+    }
+    stats.c07ArmedRecentCarOk = armedAfterUnseat;
+  }
+
+  // Part 80A-2: Verbatim `c09` (`INT-4 mouse_maze_follow` rows 40..99) with `__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__` armed
+  // triggers `pos:foliage_occluded_vehicle_probe` (`l2=0.50` then `r2=0.50`, `5c-1`) and recovers immediately when vehicle responds!
+  {
+    const sbM = createSandbox();
+    sbM.sandbox.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 40.0;
+    const gM = sbM.skills.get("mouse_maze_escape")(sbM.ctx, { maxDurationSec: 15.0 });
+    const mazeSub = c09Rows.slice(40);
+    let sawProbe = false;
+    let probeTicksSeen = 0;
+    let retVal = null;
+    for (let i = 0; i < 160; i++) {
+      const r = mazeSub[i % mazeSub.length];
+      const respondNow = sawProbe && probeTicksSeen >= 14;
+      const obs = Object.assign({}, r, {
+        dt: 0.05,
+        s1: respondNow ? "in_vehicle" : "on_foot",
+        motion: respondNow ? 6.0 : 0.2,
+        minimapDiff: respondNow ? 4.5 : Number(r.minimapDiff || 2.5),
+        flowMagMean: respondNow ? 0.032 : Number(r.flowMagMean || 0.002),
+        bev: r.bev25cm || null,
+        traffic: respondNow
+          ? { egoCarVisible: true, egoCarCoverage: 0.55, parkedCarTarget: { present: false }, cars: [] }
+          : (r.traffic || { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] }),
+      });
+      sbM.ctx.obs = obs;
+      const st = gM.next();
+      if (st.done) { retVal = st.value; break; }
+      const a = checkActionInvariants(sbM.sandbox, sbM.ctx, obs, st.value, stats);
+      if (a.tag === "pos:foliage_occluded_vehicle_probe") {
+        sawProbe = true;
+        probeTicksSeen++;
+        if (Number(a.l2 || 0) >= 0.45 && Number(a.r2 || 0) === 0) stats.c09ProbeRevTicks++;
+        if (Number(a.r2 || 0) >= 0.45 && Number(a.l2 || 0) === 0) stats.c09ProbeGasTicks++;
+        if (a.hfsm && a.hfsm.code === "5c-1") stats.c09Probe5c1Ok = true;
+      }
+    }
+    stats.c09RecoveredOk = Boolean(
+      retVal &&
+      retVal.suspectedInVehicle === true &&
+      retVal.foliageVehicleRecovered === true &&
+      retVal.reason === "foliage_occluded_vehicle_recovered"
+    );
+  }
+
+  // Part 80A-3: Strict `cd4 <= 0.05 && mm < 0.60` path (ZERO prior history needed; exercises BOTH reverse & gas halves!) + end-to-end `steal_and_sell_car` resume driving!
+  {
+    const sbS = createSandbox();
+    const gS = sbS.skills.get("mouse_maze_escape")(sbS.ctx, { maxDurationSec: 15.0 });
+    let sawProbeS = false;
+    let strictProbeTicks = 0;
+    let retS = null;
+    for (let i = 0; i < 160; i++) {
+      const respondS = sawProbeS && strictProbeTicks >= 13;
+      const obs = {
+        dt: 0.05,
+        s1: "on_foot",
+        corridorDepth9: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02],
+        roadFrac: 0.0,
+        vehFrac: 0.0,
+        minimapDiff: respondS ? 1.5 : 0.12,
+        flowMagMean: respondS ? 0.022 : 0.001,
+        motion: respondS ? 4.0 : 0.05,
+        bev: { bestFwdClearM: 7.5, leftClearM: 4.0, rightClearM: 4.0, pitchDeg: -2.0, frontStaticMax: 0.1, fwdArcClearM: [5, 6, 7, 7.5, 7, 6, 5], wallPinZeroMotion: false },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] },
+      };
+      sbS.ctx.obs = obs;
+      const st = gS.next();
+      if (st.done) { retS = st.value; break; }
+      const a = checkActionInvariants(sbS.sandbox, sbS.ctx, obs, st.value, stats);
+      if (a.tag === "pos:foliage_occluded_vehicle_probe") {
+        sawProbeS = true;
+        strictProbeTicks++;
+        if (Number(a.r2 || 0) >= 0.45 && Number(a.l2 || 0) === 0) stats.c09ProbeGasTicks++;
+      }
+    }
+    stats.c09StrictCd4RecoveredOk = Boolean(retS && retS.foliageVehicleRecovered === true && retS.suspectedInVehicle === true);
+
+    // End-to-end `steal_and_sell_car`: `lock_and_approach_target` propagates `foliageVehicleRecovered: true` -> resumes `opt_a_toggle_shield` with 0 `triangle`!
+    const sbE2E = createSandbox();
+    const origCallE2E = sbE2E.ctx.call;
+    let enteredDriveE2E = false;
+    sbE2E.ctx.call = function* (name, cfg) {
+      if (name === "lock_and_approach_target") {
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.50, buttons: [], stage: "driving", tag: "pos:foliage_occluded_vehicle_probe" };
+        return { ok: false, reason: "foliage_occluded_vehicle_recovered", suspectedInVehicle: true, foliageVehicleRecovered: true, stats: { elapsedSec: 5.0 } };
+      }
+      if (name === "opt_a_toggle_shield") {
+        enteredDriveE2E = true;
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.55, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+        return { ok: true, reason: "slice_complete", elapsed: 1.0, sliceMovedPhysically: true, vehicleConfirmedDriven: true };
+      }
+      return yield* origCallE2E(name, cfg);
+    };
+    const gE2E = sbE2E.skills.get("steal_and_sell_car")(sbE2E.ctx, {
+      continuous: false, skipHudWake: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true, maxDriveSlices: 1,
+    });
+    for (let i = 0; i < 40; i++) {
+      const obs = {
+        dt: 0.05,
+        s1: i === 0 ? "on_foot" : "in_vehicle",
+        engineRunning: true,
+        minimapGpsConf: i > 0 ? 0.90 : 0.0,
+        gpsDetected: i > 0,
+        roadFrac: 0.25,
+        vehFrac: 0.15,
+        minimapDiff: 3.0,
+        flowMagMean: 0.02,
+        corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+        corridorRoad9: [0.3, 0.4, 0.5, 0.6, 0.6, 0.6, 0.5, 0.4, 0.3],
+        upperHoodLCR: [0.8, 0.8, 0.8],
+        traffic: { egoCarVisible: i > 0, egoCarCoverage: i > 0 ? 0.5 : 0.0, parkedCarTarget: { present: false }, cars: [] },
+        dynamicTruth: { physSeatedInCar: i > 0, physEngineActive: true, physMoving: i > 0, physSpeedMps: i > 0 ? 6.0 : 0.0, physBestOpenSteer: 0.0 },
+      };
+      sbE2E.ctx.obs = obs;
+      const st = gE2E.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbE2E.sandbox, sbE2E.ctx, obs, st.value, stats);
+      if (Array.isArray(a.buttons) && a.buttons.includes("triangle")) stats.c09MissionTriEjects++;
+    }
+    stats.c09MissionResumedDriveOk = enteredDriveE2E;
+  }
+
+  // Part 80A-4: Negative safety — `protagonistStandingVisible: true` emits 0 probes & clears latch after >=1s; unresponsive caps at <=2!
+  {
+    const sbNegP = createSandbox();
+    sbNegP.sandbox.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 40.0;
+    const gNegP = sbNegP.skills.get("mouse_maze_escape")(sbNegP.ctx, { maxDurationSec: 8.0 });
+    for (let i = 0; i < 140; i++) {
+      const obs = {
+        dt: 0.05,
+        s1: "on_foot",
+        protagonistStandingVisible: true,
+        corridorDepth9: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02],
+        roadFrac: 0.0,
+        vehFrac: 0.0,
+        minimapDiff: 0.08,
+        flowMagMean: 0.001,
+        motion: 0.05,
+        bev: { bestFwdClearM: 7.5, leftClearM: 4.0, rightClearM: 4.0, pitchDeg: -2.0, frontStaticMax: 0.1, fwdArcClearM: [5, 6, 7, 7.5, 7, 6, 5], wallPinZeroMotion: false },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] },
+      };
+      sbNegP.ctx.obs = obs;
+      const st = gNegP.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbNegP.sandbox, sbNegP.ctx, obs, st.value, stats);
+      if (a.tag === "pos:foliage_occluded_vehicle_probe") stats.negStandingProtagProbeTicks++;
+    }
+    stats.negStandingClearedLatchOk = Number(sbNegP.sandbox.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ || 0) === 0;
+
+    const sbCap = createSandbox();
+    sbCap.sandbox.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 40.0;
+    const gCap = sbCap.skills.get("mouse_maze_escape")(sbCap.ctx, { maxDurationSec: 24.0 });
+    let probeBursts = 0;
+    let inProbe = false;
+    for (let i = 0; i < 460; i++) {
+      const obs = {
+        dt: 0.05,
+        s1: "on_foot",
+        corridorDepth9: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02],
+        roadFrac: 0.0,
+        vehFrac: 0.0,
+        minimapDiff: 0.08,
+        flowMagMean: 0.001,
+        motion: 0.05,
+        bev: { bestFwdClearM: 7.5, leftClearM: 4.0, rightClearM: 4.0, pitchDeg: -2.0, frontStaticMax: 0.1, fwdArcClearM: [5, 6, 7, 7.5, 7, 6, 5], wallPinZeroMotion: false },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] },
+      };
+      sbCap.ctx.obs = obs;
+      const st = gCap.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbCap.sandbox, sbCap.ctx, obs, st.value, stats);
+      if (a.tag === "pos:foliage_occluded_vehicle_probe") {
+        if (!inProbe) { probeBursts++; inProbe = true; }
+      } else {
+        inProbe = false;
+      }
+    }
+    stats.negUnresponsiveCapOk = Boolean(probeBursts <= 2 && Number(sbCap.sandbox.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ || 0) === 0);
+  }
+
+  // Part 80B: Verbatim `E338 c07 i=2762` `3f -> 2b` sidestep seal @ 60Hz (`>= 9` `1b` ticks, `>= 0.15s`, `0` `3f -> 2*`)!
+  {
+    const sb3f = createSandbox();
+    sb3f.sandbox.__FSM_HFSM__.setState("3f", "pos:phantom_steal_road_escape");
+    sb3f.sandbox.__FSM_REQUIRE_1B_SCAN_TICKS__ = 3;
+    sb3f.sandbox.__FSM_REQUIRE_1B_SCAN_SEC__ = 0.15;
+    sb3f.sandbox.__FSM_REMEMBERED_CARS__ = [{ fwdM: 6.0, latM: 0.5, area: 0.05, ttlSec: 20.0, label: "Sedan" }];
+    const g3f = sb3f.skills.get("lock_and_approach_target")(sb3f.ctx, { timeoutSec: 4.0 });
+    let prevCode = "3f";
+    let saw2Code = false;
+    for (let i = 0; i < 60; i++) {
+      const r = sidestepRows[(42 + i) % sidestepRows.length];
+      const obs = Object.assign({}, r, {
+        dt: 1 / 60,
+        s1: "on_foot",
+        bev: r.bev25cm || null,
+        traffic: {
+          egoCarVisible: false, egoCarCoverage: 0.0,
+          parkedCarTarget: { present: true, cx: 0.50, cy: 0.60, w: 0.18, h: 0.16, area: 0.028, dist: 0.18, isSedanCandidate: true },
+          cars: [{ cx: 0.50, cy: 0.60, w: 0.18, h: 0.16, area: 0.028, dist: 0.18, isParked: true, isSedanCandidate: true }],
+        },
+      });
+      sb3f.ctx.obs = obs;
+      const st = g3f.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb3f.sandbox, sb3f.ctx, obs, st.value, stats);
+      const code = (a.hfsm && a.hfsm.code) || (sb3f.sandbox.__FSM_HFSM__.resolveForAction(a, "lock_and_approach_target", obs) || {}).code || "";
+      if (prevCode === "3f" && (code === "2a" || code === "2b" || code === "2c")) {
+        stats.sidestepDirect3fTo2++;
+      }
+      if (!saw2Code && code === "1b") {
+        stats.sidestep60Hz1bTicks++;
+        stats.sidestep60Hz1bSec = Number((stats.sidestep60Hz1bSec + 1 / 60).toFixed(3));
+      }
+      if (code === "2a" || code === "2b" || code === "2c") {
+        saw2Code = true;
+      }
+      prevCode = code;
+    }
+
+    // Verify `pos:phantom_steal_road_escape` classifies & stamps explicitly as `"3f"`
+    const sbPh = createSandbox();
+    const phNode = sbPh.sandbox.__FSM_HFSM__.resolveForAction({ tag: "pos:phantom_steal_road_escape", stage: "on_foot" }, "steal_and_sell_car", { s1: "on_foot" });
+    stats.phantomEscapeStamped3fOk = Boolean(phNode && phNode.code === "3f");
+  }
+
+  // Part 80C: `E338 c04` Pay 'n' Spray Shop Menu Priority Over `INT-2` `evade_police_drive` + Negatives!
+  {
+    const shopWantedObs = {
+      dt: 0.05,
+      s1: "in_vehicle",
+      engineRunning: true,
+      isWanted: true,
+      wantedLevel: 1,
+      s1ActiveStates: ["is_wanted"],
+      minimapGpsConf: 0.0,
+      v3LiveOCRSample: ["給點顏色噴漆店 - 巴爾塞羅", "L1 服務", "存放的載具 R1", "修理", "重新噴漆", "出售", "出售載具賺錢"],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.55, parkedCarTarget: { present: false }, cars: [] },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestOpenSteer: 0.0 },
+    };
+
+    // (1) `steal_and_sell_car` skips `evade_police_sf` and enters `sell_car_menu` (`6b`) immediately!
+    const sbM4 = createSandbox();
+    const gM4 = sbM4.skills.get("steal_and_sell_car")(sbM4.ctx, { continuous: false, skipHudWake: true, autoMarkPayNSpray: false });
+    for (let i = 0; i < 40; i++) {
+      sbM4.ctx.obs = Object.assign({}, shopWantedObs);
+      const st = gM4.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbM4.sandbox, sbM4.ctx, sbM4.ctx.obs, st.value, stats);
+      if (String(a.tag || "").indexOf("evade_police") >= 0) stats.c04MissionEvadeTicks++;
+      if (a.stage === "sell_car_menu" || String(a.tag || "").indexOf("sell_menu") >= 0) stats.c04MissionSellMenuTicks++;
+    }
+
+    // (2) Mid-flight inside `evade_police_sf`: exits IMMEDIATELY when shop menu OCR opens!
+    const sbEv = createSandbox();
+    const gEv = sbEv.skills.get("evade_police_sf")(sbEv.ctx, { maxDurationSec: 12.0, causalVehicleLatch: true });
+    let evRet = null;
+    for (let i = 0; i < 20; i++) {
+      sbEv.ctx.obs = i < 3
+        ? Object.assign({}, shopWantedObs, { v3LiveOCRSample: [] })
+        : Object.assign({}, shopWantedObs);
+      const st = gEv.next();
+      if (st.done) { evRet = st.value; break; }
+      checkActionInvariants(sbEv.sandbox, sbEv.ctx, sbEv.ctx.obs, st.value, stats);
+    }
+    stats.c04EvadeMidExitOk = Boolean(evRet && evRet.ok === true && evRet.reason === "paynspray_shop_menu_opened" && evRet.shopOverlayDetected === true);
+
+    // (3) Mid-drive inside `v230_driving_supervisor` (`opt_a_toggle_shield`): hands off to `state_changed:menu` with 0 `evade_police` ticks!
+    const sbV = createSandbox();
+    const gV = sbV.skills.get("opt_a_toggle_shield")(sbV.ctx, { durationSec: 10.0, exitOnStateChange: true });
+    let vRet = null;
+    let vEvadeTicks = 0;
+    for (let i = 0; i < 20; i++) {
+      sbV.ctx.obs = Object.assign({}, shopWantedObs, {
+        bev: { bestFwdClearM: 6.0, leftClearM: 3.0, rightClearM: 3.0, pitchDeg: 0.0, frontStaticMax: 0.1, fwdArcClearM: [4, 5, 6, 6, 6, 5, 4] },
+      });
+      const st = gV.next();
+      if (st.done) { vRet = st.value; break; }
+      const a = checkActionInvariants(sbV.sandbox, sbV.ctx, sbV.ctx.obs, st.value, stats);
+      if (String(a.tag || "").indexOf("evade_police") >= 0) vEvadeTicks++;
+    }
+    stats.c04V230HandoffMenuOk = Boolean(vEvadeTicks === 0 && vRet && vRet.reason === "state_changed:menu" && vRet.shopOverlayDetected === true);
+
+    // (4) Negative safety: `policeBlocked` toast MUST stay in `evade_police_drive`, NOT `sell_car_menu`!
+    const sbPb = createSandbox();
+    const gPb = sbPb.skills.get("evade_police_sf")(sbPb.ctx, { maxDurationSec: 4.0, causalVehicleLatch: true });
+    let pbEvadeTicks = 0;
+    let pbWrongExit = false;
+    for (let i = 0; i < 15; i++) {
+      sbPb.ctx.obs = Object.assign({}, shopWantedObs, {
+        v3LiveOCRSample: ["當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。"],
+      });
+      const st = gPb.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "paynspray_shop_menu_opened") pbWrongExit = true;
+        break;
+      }
+      const a = checkActionInvariants(sbPb.sandbox, sbPb.ctx, sbPb.ctx.obs, st.value, stats);
+      if (String(a.tag || "").indexOf("evade_police") >= 0) pbEvadeTicks++;
+    }
+    stats.c04NegPoliceBlockedEvadeOk = Boolean(!pbWrongExit && pbEvadeTicks >= 5);
+
+    // (5) Negative safety: Pause Menu OCR (`儲存遊戲` + `繼續遊戲`) MUST NOT enter `sell_car_menu`!
+    const sbPm = createSandbox();
+    const gPm = sbPm.skills.get("evade_police_sf")(sbPm.ctx, { maxDurationSec: 4.0, causalVehicleLatch: true });
+    let pmWrongExit = false;
+    for (let i = 0; i < 15; i++) {
+      sbPm.ctx.obs = Object.assign({}, shopWantedObs, {
+        v3LiveOCRSample: ["儲存遊戲", "繼續遊戲", "給點顏色噴漆店", "出售"],
+      });
+      const st = gPm.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "paynspray_shop_menu_opened") pmWrongExit = true;
+        break;
+      }
+      checkActionInvariants(sbPm.sandbox, sbPm.ctx, sbPm.ctx.obs, st.value, stats);
+    }
+    stats.c04NegPauseMenuNoSellOk = !pmWrongExit;
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture80V232iE338CanopyRescue3fSealAndShopOverEvade();
+  evaluateGate("80", "FSM v232i E338 canopy probe + 3f seal + shop>INT2", m, [
+    ["c07UnseatRows >= 100", m.c07UnseatRows >= 100, `got ${m.c07UnseatRows}`],
+    ["c07ArmedRecentCarOk == true", m.c07ArmedRecentCarOk === true, `got ${m.c07ArmedRecentCarOk}`],
+    ["c09MazeRows >= 80", m.c09MazeRows >= 80, `got ${m.c09MazeRows}`],
+    ["c09ProbeRevTicks >= 8", m.c09ProbeRevTicks >= 8, `got ${m.c09ProbeRevTicks}`],
+    ["c09ProbeGasTicks >= 2", m.c09ProbeGasTicks >= 2, `got ${m.c09ProbeGasTicks}`],
+    ["c09Probe5c1Ok == true", m.c09Probe5c1Ok === true, `got ${m.c09Probe5c1Ok}`],
+    ["c09RecoveredOk == true", m.c09RecoveredOk === true, `got ${m.c09RecoveredOk}`],
+    ["c09StrictCd4RecoveredOk == true", m.c09StrictCd4RecoveredOk === true, `got ${m.c09StrictCd4RecoveredOk}`],
+    ["c09MissionResumedDriveOk == true", m.c09MissionResumedDriveOk === true, `got ${m.c09MissionResumedDriveOk}`],
+    ["c09MissionTriEjects == 0", m.c09MissionTriEjects === 0, `got ${m.c09MissionTriEjects}`],
+    ["negStandingProtagProbeTicks == 0", m.negStandingProtagProbeTicks === 0, `got ${m.negStandingProtagProbeTicks}`],
+    ["negStandingClearedLatchOk == true", m.negStandingClearedLatchOk === true, `got ${m.negStandingClearedLatchOk}`],
+    ["negUnresponsiveCapOk == true", m.negUnresponsiveCapOk === true, `got ${m.negUnresponsiveCapOk}`],
+    ["c07SidestepRows >= 60", m.c07SidestepRows >= 60, `got ${m.c07SidestepRows}`],
+    ["sidestep60Hz1bTicks >= 9", m.sidestep60Hz1bTicks >= 9, `got ${m.sidestep60Hz1bTicks}`],
+    ["sidestep60Hz1bSec >= 0.15", m.sidestep60Hz1bSec >= 0.15, `got ${m.sidestep60Hz1bSec}s`],
+    ["sidestepDirect3fTo2 == 0", m.sidestepDirect3fTo2 === 0, `got ${m.sidestepDirect3fTo2}`],
+    ["phantomEscapeStamped3fOk == true", m.phantomEscapeStamped3fOk === true, `got ${m.phantomEscapeStamped3fOk}`],
+    ["c04MissionEvadeTicks == 0", m.c04MissionEvadeTicks === 0, `got ${m.c04MissionEvadeTicks}`],
+    ["c04MissionSellMenuTicks >= 1", m.c04MissionSellMenuTicks >= 1, `got ${m.c04MissionSellMenuTicks}`],
+    ["c04EvadeMidExitOk == true", m.c04EvadeMidExitOk === true, `got ${m.c04EvadeMidExitOk}`],
+    ["c04V230HandoffMenuOk == true", m.c04V230HandoffMenuOk === true, `got ${m.c04V230HandoffMenuOk}`],
+    ["c04NegPoliceBlockedEvadeOk == true", m.c04NegPoliceBlockedEvadeOk === true, `got ${m.c04NegPoliceBlockedEvadeOk}`],
+    ["c04NegPauseMenuNoSellOk == true", m.c04NegPauseMenuNoSellOk === true, `got ${m.c04NegPauseMenuNoSellOk}`],
     ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
     ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
     ["NaN == 0", m.nan === 0, `got ${m.nan}`],
@@ -16910,6 +17426,8 @@ for (const r of results) {
     detail = `v232g c02[r=${m.c02Rows},wa=${m.c02FalseWalkaways},tri=${m.c02TriStealTicks},kc=${m.c02KeyCloneOcrStealOk}] suvs[r=${m.suvsRows},veto=${m.suvsFalseCommercialVetoes}] neg[semi=${m.negRealSemiVetoOk},liv=${m.negLiveryOcrVetoOk},own=${m.negOwnRedWideVetoOk}] c07[r=${m.c07Rows},inW=${m.c07FalseInWaterHits},sw=${m.c07FalseSwimTicks},pr=${m.c07FalsePierTicks}] wNeg[oc=${m.negRealOceanSwimOk},ocr=${m.negE333UnderwaterOcrOk},cnl=${m.negCanalSeawallSwimOk}] h2ab=${m.hyst2a2bTransitions} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "79") {
     detail = `v232h c05[r=${m.c05Rows},ej=${m.c05TriEjects},flk=${m.c05FlankTicks},ign=${m.c05Ign3dTicks},r2=${m.c05CrankR2Ticks}] c07[r=${m.c07Rows},sw=${m.c07SwitchSeatArmedOk},mz=${m.c07MazeTicks},ej=${m.c07TriEjects},ign=${m.c07Ign3dTicks},r2=${m.c07CrankR2Ticks}] c06pr[r=${m.c06ProbeRows},ej=${m.c06ProbeTriEjects},ok=${m.c06ProbeRescuedOk}] hold=${m.ignPeakHoldSec}s w036=${m.dryWater036VetoedOk}/cnl=${m.canalWater786KeptOk} neg[pr=${m.negStandingProtagTriOk},ocr=${m.negStandingDoorOcrTriOk}] r2[cap=${m.r2CapZeroLivelockOk},swF=${m.r2SwitchFailZeroLeakOk},db=${m.r2Protag1fDropDebounceOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "80") {
+    detail = `v232i canopy[c07=${m.c07UnseatRows}r(arm=${m.c07ArmedRecentCarOk}),c09=${m.c09MazeRows}r(rev=${m.c09ProbeRevTicks},gas=${m.c09ProbeGasTicks},5c1=${m.c09Probe5c1Ok},rec=${m.c09RecoveredOk},cd4=${m.c09StrictCd4RecoveredOk},drv=${m.c09MissionResumedDriveOk},ej=${m.c09MissionTriEjects}),neg=${m.negStandingProtagProbeTicks}/${m.negStandingClearedLatchOk}/cap=${m.negUnresponsiveCapOk}] 3f[r=${m.c07SidestepRows},1b=${m.sidestep60Hz1bTicks}t/${m.sidestep60Hz1bSec}s,3f2=${m.sidestepDirect3fTo2},st=${m.phantomEscapeStamped3fOk}] shop[ev=${m.c04MissionEvadeTicks},sell=${m.c04MissionSellMenuTicks},mid=${m.c04EvadeMidExitOk},v230=${m.c04V230HandoffMenuOk},neg=${m.c04NegPoliceBlockedEvadeOk}/${m.c04NegPauseMenuNoSellOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

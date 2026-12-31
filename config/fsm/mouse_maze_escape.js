@@ -957,6 +957,15 @@
     let alcoveWalkoutSec = 0.0;
     let alcoveCooldownSec = 0.0;
     let alcoveBreakouts = 0;
+    // FSM v232i (#2951 P0 #1A — E338 c07..c10 Tree-Canopy Occluded Seated-Car Reverse/Gas Rescue):
+    // When holding forward `ly <= -0.5` under dense tree foliage with `!protagonistStandingVisible` and
+    // zero vehicle/foot progress for `>= 4.0s`, execute a single `1.0s` K6-clean `l2=0.50` reverse + `r2=0.50`
+    // gas probe (`pos:foliage_occluded_vehicle_probe`, `stage: "driving"`, strictly `r2l2=0`) to back 2m out
+    // from under leaves and immediately resume driving if motion/egoCarVisible/in_vehicle responds!
+    let foliageZeroMmSec = 0.0;
+    let foliageProbesUsed = 0;
+    let foliageProbeCooldownSec = 0.0;
+    let protagStandingMmSec = 0.0;
     let lastMazeLoopElapsed = -1.0;
     let mazeNoYieldLoops = 0;
 
@@ -1114,6 +1123,21 @@
       const rightM = bev ? readFinite(bev.rightClearM, 0.0) : 2.0;
       const rf = clamp(readFinite(obs.roadFrac, 0.0), 0.0, 1.0);
       const wp = Boolean(bev && bev.wallPinZeroMotion === true);
+      if (foliageProbeCooldownSec > 0.0) {
+        foliageProbeCooldownSec = Math.max(0.0, foliageProbeCooldownSec - dt);
+      }
+      if (obs.protagonistStandingVisible === true) {
+        protagStandingMmSec += dt;
+        foliageZeroMmSec = 0.0;
+        if ((protagStandingMmSec + 1e-6) >= 1.0) {
+          globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 0.0;
+        }
+      } else {
+        protagStandingMmSec = 0.0;
+        if ((Number(globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) || 0.0) > 0.0) {
+          globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) - dt);
+        }
+      }
 
       // FSM v230t + FSM v232e (#2894 E334 P0 #1 — Close-Wall Fake -59° Nadir Sky Pitch-Up & INT-4 Alcove Deadlock Cure):
       // 1) Require genuine open floor/depth (`cd4 >= 0.40`) before EVER firing `ry = -0.55` (`pos:mouse_maze_pitch_level`
@@ -1628,6 +1652,140 @@
           outBtns = ["cross"];
         }
         outTag = indoorGarageActive ? "pos:mouse_maze_garage_exit" : "pos:mouse_maze_follow";
+      }
+
+      // FSM v232i (#2951 P0 #1A — E338 c07..c10 Tree-Canopy Occluded Seated-Car Reverse/Gas Rescue):
+      // If holding forward `outLy <= -0.5` under dense foliage with `!protagonistStandingVisible` and sustained
+      // zero-progress (`>= 4.0s`) — either strict canopy occlusion (`cd4 <= 0.05 && mm < 0.60`) OR recent running
+      // car without `△` exit (`__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ > 0` + dense foliage `cd4 <= 0.45` + low flow/mm) —
+      // run ONE `1.0s` K6-clean `l2=0.50` reverse + `r2=0.50` gas probe (`pos:foliage_occluded_vehicle_probe`,
+      // `stage: "driving"`, strictly `r2l2=0`)! If the car responds, immediately abort `mouse_maze_escape` back to driving!
+      const hasMmFol = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmFol = hasMmFol ? Number(obs.minimapDiff) : 99.0;
+      const hasFlowFol = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+      const flowFol = hasFlowFol ? Number(obs.flowMagMean) : 99.0;
+      const hasMotFol = (obs.motionEma !== undefined && obs.motionEma !== null && Number.isFinite(Number(obs.motionEma))) ||
+        (obs.motion !== undefined && obs.motion !== null && Number.isFinite(Number(obs.motion)));
+      const motFol = Number(obs.motionEma !== undefined && obs.motionEma !== null ? obs.motionEma : obs.motion) || 0.0;
+      const recentRunningCarFol = (Number(globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) || 0.0) > 0.0;
+      const strictFoliageZeroFol = Boolean(
+        hasCd4Mm && cd4Mm <= 0.05 &&
+        rf < 0.05 &&
+        ((hasMmFol && mmFol < 0.60) || (!hasMmFol && hasMotFol && motFol < 0.50))
+      );
+      const recentCarFoliageZeroFol = Boolean(
+        recentRunningCarFol &&
+        hasCd4Mm && cd4Mm <= 0.45 &&
+        rf < 0.12 &&
+        (
+          (hasMmFol && mmFol < 0.60) ||
+          (hasFlowFol && flowFol < 0.008) ||
+          (!hasMmFol && !hasFlowFol && hasMotFol && motFol < 0.50)
+        )
+      );
+      const parkedCarVisFol = Boolean(obs.traffic && obs.traffic.parkedCarTarget && obs.traffic.parkedCarTarget.present === true);
+      const foliageZeroNow = Boolean(
+        outLy <= -0.5 &&
+        obs.protagonistStandingVisible !== true &&
+        !parkedCarVisFol &&
+        !decision.waterDanger &&
+        (strictFoliageZeroFol || recentCarFoliageZeroFol)
+      );
+      if (foliageZeroNow) {
+        foliageZeroMmSec += dt;
+      } else if (obs.protagonistStandingVisible === true || (hasFlowFol && flowFol >= 0.018) || rf >= 0.25) {
+        foliageZeroMmSec = 0.0;
+      } else {
+        foliageZeroMmSec = Math.max(0.0, foliageZeroMmSec - dt * 0.5);
+      }
+
+      if ((foliageZeroMmSec + 1e-6) >= 4.0 && foliageProbesUsed < 2 && foliageProbeCooldownSec <= 0.0 && !decision.waterDanger) {
+        foliageProbesUsed++;
+        foliageZeroMmSec = 0.0;
+        foliageProbeCooldownSec = 6.0;
+        const preProbeMm = hasMmFol ? mmFol : 99.0;
+        const preProbeFlow = hasFlowFol ? flowFol : 99.0;
+        let probeElapsed = 0.0;
+        let probeRecovered = false;
+        let probeSoftMoveSec = 0.0;
+        while (probeElapsed < 1.0 && elapsed < maxDurationSec) {
+          const isRevHalf = probeElapsed < 0.55;
+          const probeAct = {
+            lx: 0,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            r2: isRevHalf ? 0.0 : 0.50,
+            l2: isRevHalf ? 0.50 : 0.0,
+            buttons: [],
+            stage: "driving",
+            tag: "pos:foliage_occluded_vehicle_probe",
+          };
+          if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+            globalThis.__FSM_HFSM__.stamp(probeAct, "5c-1");
+          }
+          yield probeAct;
+          const pObs = (ctx && ctx.obs && typeof ctx.obs === "object") ? ctx.obs : {};
+          const pDt = stepDt(pObs);
+          probeElapsed += pDt;
+          elapsed += pDt;
+          const pS1 = String(pObs.s1 || pObs.s1State || "unknown");
+          const pWanted = Boolean(
+            pObs.isWanted === true ||
+            Number(pObs.wantedLevel) > 0 ||
+            (Array.isArray(pObs.s1ActiveStates) && pObs.s1ActiveStates.indexOf("is_wanted") >= 0)
+          );
+          if (
+            pObs.protagonistStandingVisible === true ||
+            pS1 === "menu" || pS1 === "map" || pS1 === "loading" || pS1 === "cutscene" || pS1 === "in_combat" || pS1 === "in_water" ||
+            pWanted
+          ) {
+            break;
+          }
+          const hasMmPr = pObs.minimapDiff !== undefined && pObs.minimapDiff !== null && Number.isFinite(Number(pObs.minimapDiff));
+          const mmPr = hasMmPr ? Number(pObs.minimapDiff) : 0.0;
+          const hasFlowPr = pObs.flowMagMean !== undefined && pObs.flowMagMean !== null && Number.isFinite(Number(pObs.flowMagMean));
+          const flowPr = hasFlowPr ? Number(pObs.flowMagMean) : 0.0;
+          const pDtTruth = (pObs.dynamicTruth && typeof pObs.dynamicTruth === "object") ? pObs.dynamicTruth : null;
+          const hardSeatedOrMovingPr = Boolean(
+            pS1 === "in_vehicle" ||
+            (pObs.traffic && pObs.traffic.egoCarVisible === true) ||
+            (pDtTruth && (pDtTruth.physSeatedInCar === true || (pDtTruth.physMoving === true && Number(pDtTruth.physSpeedMps) >= 1.2)))
+          );
+          const softMotionPr = Boolean(
+            (hasMmPr && mmPr >= 0.80 && preProbeMm < 0.60) ||
+            (hasFlowPr && flowPr >= 0.014 && preProbeFlow < 0.008)
+          );
+          if (softMotionPr) {
+            probeSoftMoveSec += pDt;
+          } else {
+            probeSoftMoveSec = Math.max(0.0, probeSoftMoveSec - pDt);
+          }
+          const movedDuringProbe = Boolean(hardSeatedOrMovingPr || (probeSoftMoveSec + 1e-6) >= 0.12);
+          if (movedDuringProbe) {
+            probeRecovered = true;
+            break;
+          }
+        }
+        if (probeRecovered) {
+          return {
+            ok: true,
+            escaped: true,
+            suspectedInVehicle: true,
+            foliageVehicleRecovered: true,
+            reason: "foliage_occluded_vehicle_recovered",
+            netDispM: Number(grid.netDispM.toFixed(2)),
+            elapsed: Number(elapsed.toFixed(2)),
+            handednessFlips: grid.handednessFlips,
+            deadEndsMarked: grid.deadEndsMarked,
+            pitchCures: pitchCures,
+            foliageProbesUsed: foliageProbesUsed,
+          };
+        }
+        if (foliageProbesUsed >= 2) {
+          globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 0.0;
+        }
+        continue;
       }
 
       grid.integrateStep({

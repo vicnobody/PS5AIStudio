@@ -762,7 +762,10 @@
       sliceGpuDeadPushSec = 0.0;
     }
 
-    function clearAllVehicleAndDeadEngineLatches(preserveDeadEngineCounters) {
+    function clearAllVehicleAndDeadEngineLatches(preserveDeadEngineCounters, preserveRecentRunningCarNoTri) {
+      if (preserveRecentRunningCarNoTri !== true) {
+        globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 0.0;
+      }
       globalThis.__V231_BOLD_EXIT_STATE__ = null;
       globalThis.__V232_STUCK_ROUTER__ = null;
       stuckRouter.activePlaybook = null;
@@ -1094,6 +1097,11 @@
       // = 14ms reading 1 vision frame!), while keeping fast `>= 2 ticks && >= 0.08s` exit for unconfirmed stationary entry!
       if (dynTruth !== null && dynTruth.physSeatedInCar === true) {
         everSawGpuSeatedInSlice = true;
+        if (dynTruth.physEngineActive === true || dynTruth.physSpeedMps >= 1.5) {
+          globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 45.0;
+        }
+      } else if (s1 === "in_vehicle" && (obs.engineRunning === true || vehicleConfirmedDriven)) {
+        globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 45.0;
       }
       const gpuMovingNow = Boolean(
         dynTruth !== null &&
@@ -1121,7 +1129,7 @@
         );
         globalThis.__FSM_BEV_TARGET__ = null;
         if (vetoReadyNow) {
-          clearAllVehicleAndDeadEngineLatches();
+          clearAllVehicleAndDeadEngineLatches(false, Boolean(obs && obs.protagonistStandingVisible !== true));
           resetMotionStates();
           return buildReturn("false_in_vehicle_on_foot", {
             s1: "on_foot",
@@ -1311,7 +1319,7 @@
           if ((onFootOwnRedSuvSec + 1e-6) >= 1.5 || (onFootStationaryNoCarSec + 1e-6) >= 2.0) {
             const isOwnRedExit = (onFootOwnRedSuvSec + 1e-6) >= 1.5;
             const preserveDeadOnFalseExit = Boolean(!isOwnRedExit && transientOverheadOrSeatedOnFoot);
-            clearAllVehicleAndDeadEngineLatches(preserveDeadOnFalseExit);
+            clearAllVehicleAndDeadEngineLatches(preserveDeadOnFalseExit, Boolean(!isOwnRedExit && obs && obs.protagonistStandingVisible !== true));
             resetMotionStates();
             return buildReturn("false_in_vehicle_on_foot", {
               s1: "on_foot",
@@ -1320,7 +1328,7 @@
             });
           }
           if ((onFootAmbientRpmStallSec + 1e-6) >= 2.95) {
-            clearAllVehicleAndDeadEngineLatches(transientOverheadOrSeatedOnFoot);
+            clearAllVehicleAndDeadEngineLatches(transientOverheadOrSeatedOnFoot, Boolean(obs && obs.protagonistStandingVisible !== true));
             resetMotionStates();
             return buildReturn("false_in_vehicle_on_foot_ambient_rpm", {
               s1: "on_foot",
@@ -1341,7 +1349,7 @@
             });
           }
           if (exitOnStateChange && nonVehicleFrames >= exitOnFootFrames) {
-            clearAllVehicleAndDeadEngineLatches(transientOverheadOrSeatedOnFoot);
+            clearAllVehicleAndDeadEngineLatches(transientOverheadOrSeatedOnFoot, Boolean(obs && obs.protagonistStandingVisible !== true));
             resetMotionStates();
             return buildReturn("state_changed:on_foot", {
               s1: "on_foot",
@@ -1674,6 +1682,22 @@
           (policeBoxedInSec + 1e-6) < boxInBreakSec
         );
         if ((surrenderGunpointNow || destHomingEvadeSuppressSec <= 0) && (wantedNow || blueFlashBoxedSec >= 2.0) && !stayStealthOnRoute) {
+          // FSM v232i (#2951 P2 #1C — E338 c04 Pay 'n' Spray Menu Priority Over INT-2):
+          // NEVER launch `evade_police_sf` over a live Pay 'n' Spray shop menu — hand off immediately to `6b` `sell_car_menu`!
+          const shopEvPreV230 = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
+          if (
+            shopEvPreV230 &&
+            (shopEvPreV230.shopOpen === true || shopEvPreV230.strongShopMenu === true || shopEvPreV230.sellConfirmModal === true) &&
+            shopEvPreV230.policeBlocked !== true &&
+            shopEvPreV230.pauseOrSettingsUi !== true
+          ) {
+            resetMotionStates();
+            return buildReturn("state_changed:menu", {
+              s1: "menu",
+              shopOverlayDetected: true,
+              nearPayNSprayDest: true,
+            });
+          }
           blueFlashBoxedSec = 0.0;
           policeBoxedInSec = 0.0;
           survivalInterrupts++;
@@ -1684,6 +1708,14 @@
             preserveHighCenteredState: true,
           }, c.evadePolice || {}));
           elapsed += (evRes && Number(evRes.elapsed)) ? Number(evRes.elapsed) : dt;
+          if (evRes && (evRes.reason === "paynspray_shop_menu_opened" || evRes.shopOverlayDetected === true)) {
+            resetMotionStates();
+            return buildReturn("state_changed:menu", {
+              s1: "menu",
+              shopOverlayDetected: true,
+              nearPayNSprayDest: true,
+            });
+          }
           if (evRes && (evRes.reason === "anti_theft_trap_escaped" || evRes.antiTheftEscaped === true || evRes.reason === "vehicle_wedged_abandoned" || evRes.abandonedWedgedCar === true || evRes.reason === "overturned_car_escaped")) {
             clearAllVehicleAndDeadEngineLatches();
             return buildReturn(evRes.reason || "vehicle_wedged_abandoned", {
@@ -2240,7 +2272,7 @@
           continue;
         }
         if ((onFootSettleWaitSec + 1e-6) >= 5.0) {
-          clearAllVehicleAndDeadEngineLatches(transientOverheadOrSeatedOnFoot);
+          clearAllVehicleAndDeadEngineLatches(transientOverheadOrSeatedOnFoot, Boolean(obs && obs.protagonistStandingVisible !== true));
           resetMotionStates();
           globalThis.__FSM_BEV_TARGET__ = null;
           return buildReturn("on_foot_settle_timeout", {

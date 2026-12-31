@@ -2086,11 +2086,15 @@
       return null;
     }
 
-    // FSM v231b (#2791) + FSM v232b (#2846 E331 P1 #2 — `0` `3f -> 2*` + ping-pong hysteresis):
-    // Track required `1b` scan ticks after any `3f` cleanup reset, committed own-car repel hold (`1.5s`),
-    // and frontier weak-flicker hysteresis (`0.55s`) so `2a↔1c` and `2b↔1d` NEVER ping-pong!
+    // FSM v231b (#2791) + FSM v232b (#2846 E331 P1 #2 — `0` `3f -> 2*` + ping-pong hysteresis) + FSM v232i (#2951 P1 #1B):
+    // Track BOTH tick count (`>= 3`) AND real time (`>= 0.15s`, spanning `>= 5` 30fps frames so 60Hz FSM cannot
+    // race through `1b` between two 30fps telemetry frames while keeping Gate #69 `newCarBAheadFastAcquireTicks <= 5`!),
+    // committed own-car repel hold (`1.5s`), and frontier weak-flicker hysteresis (`0.55s`)!
     let require1bScanTicks = Math.max(0, Math.floor(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0));
     globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = 0;
+    let require1bScanSec = Math.max(0.0, Number(globalThis.__FSM_REQUIRE_1B_SCAN_SEC__) || 0.0);
+    globalThis.__FSM_REQUIRE_1B_SCAN_SEC__ = 0.0;
+    let protagStandingLockSec = 0.0;
     let repelOwnCarHoldSec = 0.0;
     let repelOwnCarSign = 1.0;
     let frontierLockHysteresisSec = 0.0;
@@ -4478,6 +4482,22 @@
               __MM_LOCK.resetTrapTracker(mazeTracker);
             }
             mazeTracker.cooldownSec = 4.0;
+            // FSM v232i (#2951 P0 #1A): Propagate tree-canopy occluded vehicle recovery straight out to Stage 3 driving!
+            if (mzRes && (mzRes.suspectedInVehicle === true || mzRes.foliageVehicleRecovered === true)) {
+              return {
+                ok: false,
+                reason: String(mzRes.reason || "foliage_occluded_vehicle_recovered"),
+                suspectedInVehicle: true,
+                foliageVehicleRecovered: Boolean(mzRes.foliageVehicleRecovered === true),
+                stats: {
+                  elapsedSec: Number(totalElapsed.toFixed(2)),
+                  acquireSec: Number(acquireSec.toFixed(2)),
+                  approachSec: Number(approachSec.toFixed(2)),
+                  dockSec: Number(dockSec.toFixed(2)),
+                  sidestepTicks: sidestepTicks,
+                },
+              };
+            }
             continue;
           }
         } else if (!isOnFootOrFakeTealWallObs(obs) && typeof __MM_LOCK.resetTrapTracker === "function") {
@@ -4600,7 +4620,8 @@
               dT += ddt;
               totalElapsed += ddt;
             }
-            require1bScanTicks = Math.max(require1bScanTicks, 2);
+            require1bScanTicks = Math.max(require1bScanTicks, 3);
+            require1bScanSec = Math.max(require1bScanSec, 0.15);
             continue;
           }
         }
@@ -5395,15 +5416,31 @@
       // disallowed vehicle OR while `__POST_REJECT_WALK_CLEAR_SEC__ > 0` (must walk physically clear of rejected car first!).
       const s53DockGuard = parseStage53ParkedCar(obs);
       const postRejectDockBlocked = (Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) || 0) > 0;
+      if (obs && obs.protagonistStandingVisible === true) {
+        protagStandingLockSec += dtProbe;
+        if ((protagStandingLockSec + 1e-6) >= 1.0) {
+          globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 0.0;
+        }
+      } else {
+        protagStandingLockSec = 0.0;
+        if ((Number(globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) || 0.0) > 0.0) {
+          globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) - dtProbe);
+        }
+      }
       const preDockHfsm = globalThis.__FSM_HFSM_STATE__;
       if ((Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0) > 0) {
         require1bScanTicks = Math.max(require1bScanTicks, Math.floor(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0));
         globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = 0;
       }
-      if (preDockHfsm && preDockHfsm.code === "3f") {
-        require1bScanTicks = Math.max(require1bScanTicks, 1);
+      if ((Number(globalThis.__FSM_REQUIRE_1B_SCAN_SEC__) || 0.0) > 0.0) {
+        require1bScanSec = Math.max(require1bScanSec, Number(globalThis.__FSM_REQUIRE_1B_SCAN_SEC__) || 0.0);
+        globalThis.__FSM_REQUIRE_1B_SCAN_SEC__ = 0.0;
       }
-      const need1bBefore2Now = Boolean(require1bScanTicks > 0 || (preDockHfsm && preDockHfsm.code === "3f"));
+      if (preDockHfsm && preDockHfsm.code === "3f") {
+        require1bScanTicks = Math.max(require1bScanTicks, 3);
+        require1bScanSec = Math.max(require1bScanSec, 0.15);
+      }
+      const need1bBefore2Now = Boolean(require1bScanTicks > 0 || require1bScanSec > 1e-6 || (preDockHfsm && preDockHfsm.code === "3f"));
       if (need1bBefore2Now && phase !== "acquire_target") {
         phase = "acquire_target";
         track.locked = false;
@@ -5495,7 +5532,8 @@
         //      blacklist current target 15s, commit `1.2s` repel/explore hold, and clear loop alert!
         const curHfsmAcq = globalThis.__FSM_HFSM_STATE__;
         if (curHfsmAcq && curHfsmAcq.code === "3f") {
-          require1bScanTicks = Math.max(require1bScanTicks, 1);
+          require1bScanTicks = Math.max(require1bScanTicks, 3);
+          require1bScanSec = Math.max(require1bScanSec, 0.15);
         }
         const H_lb = globalThis.__FSM_HFSM__;
         const liveLoopAcq = (H_lb && typeof H_lb.getLoopAlert === "function") ? H_lb.getLoopAlert() : null;
@@ -5533,6 +5571,7 @@
         );
         const canLockFromAcqNow = Boolean(
           require1bScanTicks <= 0 &&
+          require1bScanSec <= 1e-6 &&
           repelOwnCarHoldSec <= 0.0 &&
           (frontierLockHysteresisSec <= 0.0 || bestS53StrongPreempt)
         );
@@ -5551,7 +5590,7 @@
         const primaryStrongPreempt = Boolean(
           primaryVeh && ((Number(primaryVeh.area) || 0) >= 0.014 || (Number.isFinite(Number(primaryVeh.dist)) && Number(primaryVeh.dist) <= 0.55))
         );
-        if (isValidAcqTarget(primaryVeh) && require1bScanTicks <= 0 && repelOwnCarHoldSec <= 0.0 && (frontierLockHysteresisSec <= 0.0 || primaryStrongPreempt)) {
+        if (isValidAcqTarget(primaryVeh) && require1bScanTicks <= 0 && require1bScanSec <= 1e-6 && repelOwnCarHoldSec <= 0.0 && (frontierLockHysteresisSec <= 0.0 || primaryStrongPreempt)) {
           track.dipStreak = 0;
           frontierGoal = null;
           frontierPivotActive = false;
@@ -5562,7 +5601,7 @@
           phase = "approach_flank";
           continue;
         }
-        const acqLockBlockedByScanOrRepel = Boolean(require1bScanTicks > 0 || repelOwnCarHoldSec > 0.0);
+        const acqLockBlockedByScanOrRepel = Boolean(require1bScanTicks > 0 || require1bScanSec > 1e-6 || repelOwnCarHoldSec > 0.0);
         if (!acqLockBlockedByScanOrRepel) {
         // FSM v230o (#2629 #4 + #2630): No visible sellable car straight ahead -> recall closest reachable car
         // from `rememberedCars[]` (preempting empty-direction frontier waypoints immediately!), turn back & walk right to it!
@@ -5995,7 +6034,7 @@
         if (outTag === "pos:lock_frontier_explore") {
           frontierLockHysteresisSec = Math.max(frontierLockHysteresisSec, 0.55);
         }
-        const force1bPost3fAcq = Boolean(require1bScanTicks > 0 || (curHfsmAcq && curHfsmAcq.code === "3f"));
+        const force1bPost3fAcq = Boolean(require1bScanTicks > 0 || require1bScanSec > 1e-6 || (curHfsmAcq && curHfsmAcq.code === "3f"));
         if (force1bPost3fAcq) {
           outTag = "pos:lock_acquire_target";
         }
@@ -6023,8 +6062,11 @@
         const acqBevPath = publishLockApproachPath(outBevTarget, walkLx, bevGridAcq, 10);
         if (acqBevPath) acqYieldAct.bevPath = acqBevPath;
         yield acqYieldAct;
-        if (require1bScanTicks > 0 && acqHfsmCode === "1b") require1bScanTicks--;
         const dt = stepDt(ctx.obs);
+        if (acqHfsmCode === "1b") {
+          if (require1bScanTicks > 0) require1bScanTicks--;
+          if (require1bScanSec > 0.0) require1bScanSec = Math.max(0.0, require1bScanSec - dt);
+        }
         totalElapsed += dt;
         acquireSec += dt;
         sweepPhaseSec += dt;
@@ -6842,15 +6884,21 @@
         frontierGoal = null;
         const appHfsm = globalThis.__FSM_HFSM__;
         const prevHfsmBeforeApp = globalThis.__FSM_HFSM_STATE__;
-        // FSM v232d (#2878 E333 P1 `c05 t=7.61s` `3f -> 2b` ironclad barrier):
-        // NEVER emit `2a`/`2b`/`2c` directly from `3f` — emit >= 1 clean `1b` scan tick first!
+        // FSM v232d (#2878 E333 P1 `c05 t=7.61s` `3f -> 2b` ironclad barrier) + FSM v232i (#2951 P1 #1B E338 `c07 i=2762`):
+        // NEVER emit `2a`/`2b`/`2c` (`pos:lock_sidestep_obstacle` / `pos:lock_approach_flank`) directly from `3f` —
+        // enforce BOTH `>= 3` ticks AND `>= 0.15s` of clean `1b` scan so 60Hz FSM & 30fps logs record ZERO `3f -> 2*` edges!
+        const prevWas3fApp = Boolean(prevHfsmBeforeApp && prevHfsmBeforeApp.code === "3f");
         if (
-          (prevHfsmBeforeApp && prevHfsmBeforeApp.code === "3f") ||
+          prevWas3fApp ||
           require1bScanTicks > 0 ||
-          (Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0) > 0
+          require1bScanSec > 1e-6 ||
+          (Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0) > 0 ||
+          (Number(globalThis.__FSM_REQUIRE_1B_SCAN_SEC__) || 0.0) > 0.0
         ) {
-          require1bScanTicks = Math.max(require1bScanTicks, Math.floor(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0), 1);
+          require1bScanTicks = Math.max(require1bScanTicks, Math.floor(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0), prevWas3fApp ? 3 : 1);
+          require1bScanSec = Math.max(require1bScanSec, Number(globalThis.__FSM_REQUIRE_1B_SCAN_SEC__) || 0.0, prevWas3fApp ? 0.15 : 0.0);
           globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = 0;
+          globalThis.__FSM_REQUIRE_1B_SCAN_SEC__ = 0.0;
           phase = "acquire_target";
           track.locked = false;
           clearStickyCar();
@@ -6871,6 +6919,7 @@
           totalElapsed += dt1b;
           acquireSec += dt1b;
           if (require1bScanTicks > 0) require1bScanTicks--;
+          if (require1bScanSec > 0.0) require1bScanSec = Math.max(0.0, require1bScanSec - dt1b);
           continue;
         }
         const appCarBeacon = track.locked ? publishLockedCarBeacon(obs) : publishLockTargetBeacon(null);
