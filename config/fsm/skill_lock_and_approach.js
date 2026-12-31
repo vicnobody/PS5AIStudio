@@ -105,6 +105,137 @@
     return Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0;
   }
 
+  function readObsBevLockShared(oB) {
+    if (!oB || typeof oB !== "object") return null;
+    if (oB.bev && typeof oB.bev === "object") return oB.bev;
+    if (oB.bev25cm && typeof oB.bev25cm === "object") return oB.bev25cm;
+    return null;
+  }
+
+  function getRememberedCarsShared() {
+    if (!Array.isArray(globalThis.__FSM_REMEMBERED_CARS__)) globalThis.__FSM_REMEMBERED_CARS__ = [];
+    return globalThis.__FSM_REMEMBERED_CARS__;
+  }
+
+  function getBlacklistedCarsShared() {
+    if (!Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__)) globalThis.__FSM_BLACKLISTED_CARS__ = [];
+    return globalThis.__FSM_BLACKLISTED_CARS__;
+  }
+
+  function isCarPosBlacklistedShared(fwdM, latM) {
+    const bl = getBlacklistedCarsShared();
+    const dC = Math.hypot(fwdM, latM);
+    const bC = Math.atan2(latM, fwdM);
+    for (let i = 0; i < bl.length; i++) {
+      const b = bl[i];
+      if (!b || b.ttlSec <= 0) continue;
+      if (Math.hypot(fwdM - b.fwdM, latM - b.latM) <= 3.5) return true;
+      const dB = Math.hypot(b.fwdM, b.latM);
+      const bB = Math.atan2(b.latM, b.fwdM);
+      const dAng = Math.abs(Math.atan2(Math.sin(bC - bB), Math.cos(bC - bB)));
+      if (dC <= 16.0 && dAng <= 0.28 && Math.abs(dC - dB) <= 4.5) return true;
+    }
+    return false;
+  }
+
+  // FSM v231b R2 (#2793 Red-Team P1 #2): Shared ego-frame dead-reckoning for `__FSM_REMEMBERED_CARS__` &
+  // `__FSM_BLACKLISTED_CARS__` — exposed on `globalThis.__FSM_LOCK_SPATIAL__.deadReckon` so `steal_and_sell_car.js`
+  // shifts failed Car A cleanly behind Jason (`fwdM < 0`) during `runAtomicStepAwayResetToSearch` / `steal_fail_backout`!
+  function deadReckonSpatialListsShared(curObs, cmdLy, cmdRx, dtStep, cmdLx) {
+    if (dtStep <= 0) return;
+    const oNow = curObs && typeof curObs === "object" ? curObs : {};
+    const bNow = readObsBevLockShared(oNow);
+    const hasEgoS = oNow.egoSpeed !== undefined && oNow.egoSpeed !== null && Number.isFinite(Number(oNow.egoSpeed));
+    const egoS = hasEgoS ? Math.max(0.0, Number(oNow.egoSpeed)) : 0.0;
+    const motS = Number(oNow.motionEma !== undefined && oNow.motionEma !== null ? oNow.motionEma : oNow.motion) || 0.0;
+    const hasFlowS = oNow.flowMagMean !== undefined && oNow.flowMagMean !== null && Number.isFinite(Number(oNow.flowMagMean));
+    const flowS = hasFlowS ? Number(oNow.flowMagMean) : 0.0;
+    const hasMmS = oNow.minimapDiff !== undefined && oNow.minimapDiff !== null && Number.isFinite(Number(oNow.minimapDiff));
+    const mmS = hasMmS ? Number(oNow.minimapDiff) : 99.0;
+    const lxVal = (cmdLx !== undefined && cmdLx !== null && Number.isFinite(Number(cmdLx))) ? Number(cmdLx) : 0.0;
+    const lyVal = Number(cmdLy) || 0.0;
+    const hasStickMove = Math.abs(lyVal) >= 0.20 || Math.abs(lxVal) >= 0.20;
+    const movingPhys = Boolean(
+      (!hasMmS || mmS >= 0.45) && (
+        (hasEgoS && egoS > 0.01) ||
+        motS >= 0.35 ||
+        (hasFlowS && flowS >= 0.008) ||
+        (!hasEgoS && !hasFlowS && motS <= 0 && hasStickMove)
+      )
+    );
+    let stepFwdM = 0.0;
+    let stepLatM = 0.0;
+    if (movingPhys && hasStickMove) {
+      const hasLatCmd = Math.abs(lxVal) >= 0.20;
+      const stickPeak = Math.max(Math.abs(lyVal), hasLatCmd ? Math.abs(lxVal) : 0.0);
+      const spdMps = (hasEgoS && egoS > 0.01) ? clamp(egoS * 18.0, 0.8, 4.5) : clamp(stickPeak * 3.2, 0.8, 3.6);
+      if (hasLatCmd) {
+        const mag = Math.max(1.0, Math.hypot(lyVal, lxVal));
+        if (Math.abs(lyVal) >= 0.20) {
+          stepFwdM = (lyVal < 0 ? 1.0 : -0.75) * (Math.abs(lyVal) / mag) * spdMps * dtStep;
+        }
+        stepLatM = (lxVal / mag) * spdMps * dtStep;
+      } else if (Math.abs(lyVal) >= 0.20) {
+        stepFwdM = (lyVal < 0 ? 1.0 : -0.75) * spdMps * dtStep;
+      }
+    }
+    const visYaw = (bNow && bNow.visualYawRadS !== undefined && bNow.visualYawRadS !== null && Number.isFinite(Number(bNow.visualYawRadS)))
+      ? Number(bNow.visualYawRadS) : NaN;
+    const flowYaw = (oNow.flowYawRate !== undefined && oNow.flowYawRate !== null && Number.isFinite(Number(oNow.flowYawRate)))
+      ? Number(oNow.flowYawRate) : NaN;
+    const measuredYaw = (Number.isFinite(visYaw) && Math.abs(visYaw) >= 0.03 && Math.abs(visYaw) <= 3.0)
+      ? visYaw
+      : ((Number.isFinite(flowYaw) && Math.abs(flowYaw) >= 0.03 && Math.abs(flowYaw) <= 3.0) ? flowYaw : NaN);
+    const yawRate = Number.isFinite(measuredYaw) ? measuredYaw : (Number(cmdRx) || 0.0) * 1.35;
+    const dYaw = yawRate * dtStep;
+    const cosY = Math.cos(-dYaw);
+    const sinY = Math.sin(-dYaw);
+
+    const trLiveRem = oNow.traffic && typeof oNow.traffic === "object" ? oNow.traffic : null;
+    const hasLiveCarObs = Boolean(
+      (trLiveRem && trLiveRem.parkedCarTarget && trLiveRem.parkedCarTarget.present === true) ||
+      (trLiveRem && Array.isArray(trLiveRem.cars) && trLiveRem.cars.length > 0) ||
+      (Array.isArray(oNow.nearestVeh) && oNow.nearestVeh.length >= 4)
+    );
+    const rem = getRememberedCarsShared();
+    for (let i = rem.length - 1; i >= 0; i--) {
+      const r = rem[i];
+      if (!r) { rem.splice(i, 1); continue; }
+      r.ttlSec -= dtStep;
+      const sf = r.fwdM - stepFwdM;
+      const sl = r.latM - stepLatM;
+      r.fwdM = round4(sf * cosY - sl * sinY);
+      r.latM = round4(sf * sinY + sl * cosY);
+      r.distM = round4(Math.hypot(r.fwdM, r.latM));
+      const inForwardFovNow = Boolean(
+        r.fwdM >= 2.0 &&
+        r.fwdM <= 24.0 &&
+        Math.abs(r.latM) <= r.fwdM * 0.65
+      );
+      if (!hasLiveCarObs && inForwardFovNow) {
+        r.inFovMissingSec = (Number(r.inFovMissingSec) || 0.0) + dtStep;
+      } else if (!inForwardFovNow) {
+        r.inFovMissingSec = 0.0;
+      }
+      if (r.ttlSec <= 0 || r.distM > 28.0 || Number(r.inFovMissingSec || 0) >= 1.10 || isCarPosBlacklistedShared(r.fwdM, r.latM)) {
+        rem.splice(i, 1);
+      }
+    }
+    const bl = getBlacklistedCarsShared();
+    for (let i = bl.length - 1; i >= 0; i--) {
+      const b = bl[i];
+      if (!b) { bl.splice(i, 1); continue; }
+      b.ttlSec -= dtStep;
+      const sf = b.fwdM - stepFwdM;
+      const sl = b.latM - stepLatM;
+      b.fwdM = round4(sf * cosY - sl * sinY);
+      b.latM = round4(sf * sinY + sl * cosY);
+      if (b.ttlSec <= 0 || Math.hypot(b.fwdM, b.latM) > 32.0) {
+        bl.splice(i, 1);
+      }
+    }
+  }
+
   function safeDt(obs) {
     const dt = obs && Number(obs.dt);
     return (dt > 0 && dt <= 0.5) ? dt : (1 / 60);
@@ -1262,33 +1393,13 @@
     let topoDetourSign = 1.0;
     let lastLockedWasMeasuredDist = false;
 
-    function getRememberedCars() {
-      if (!Array.isArray(globalThis.__FSM_REMEMBERED_CARS__)) globalThis.__FSM_REMEMBERED_CARS__ = [];
-      return globalThis.__FSM_REMEMBERED_CARS__;
-    }
-    function getBlacklistedCars() {
-      if (!Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__)) globalThis.__FSM_BLACKLISTED_CARS__ = [];
-      return globalThis.__FSM_BLACKLISTED_CARS__;
-    }
+    const getRememberedCars = getRememberedCarsShared;
+    const getBlacklistedCars = getBlacklistedCarsShared;
     function clearSpatialCarMemory() {
       globalThis.__FSM_REMEMBERED_CARS__ = [];
       globalThis.__FSM_BLACKLISTED_CARS__ = [];
     }
-    function isCarPosBlacklisted(fwdM, latM) {
-      const bl = getBlacklistedCars();
-      const dC = Math.hypot(fwdM, latM);
-      const bC = Math.atan2(latM, fwdM);
-      for (let i = 0; i < bl.length; i++) {
-        const b = bl[i];
-        if (!b || b.ttlSec <= 0) continue;
-        if (Math.hypot(fwdM - b.fwdM, latM - b.latM) <= 3.5) return true;
-        const dB = Math.hypot(b.fwdM, b.latM);
-        const bB = Math.atan2(b.latM, b.fwdM);
-        const dAng = Math.abs(Math.atan2(Math.sin(bC - bB), Math.cos(bC - bB)));
-        if (dC <= 16.0 && dAng <= 0.28 && Math.abs(dC - dB) <= 4.5) return true;
-      }
-      return false;
-    }
+    const isCarPosBlacklisted = isCarPosBlacklistedShared;
     function pruneRememberedCarNear(fwdM, latM, radiusM) {
       const rad = Number.isFinite(Number(radiusM)) ? Number(radiusM) : 4.5;
       const rem = getRememberedCars();
@@ -1325,86 +1436,7 @@
         }
       }
     }
-    function deadReckonSpatialLists(curObs, cmdLy, cmdRx, dtStep) {
-      if (dtStep <= 0) return;
-      const oNow = curObs && typeof curObs === "object" ? curObs : {};
-      const bNow = readObsBevLock(oNow);
-      const hasEgoS = oNow.egoSpeed !== undefined && oNow.egoSpeed !== null && Number.isFinite(Number(oNow.egoSpeed));
-      const egoS = hasEgoS ? Math.max(0.0, Number(oNow.egoSpeed)) : 0.0;
-      const motS = Number(oNow.motionEma !== undefined && oNow.motionEma !== null ? oNow.motionEma : oNow.motion) || 0.0;
-      const hasFlowS = oNow.flowMagMean !== undefined && oNow.flowMagMean !== null && Number.isFinite(Number(oNow.flowMagMean));
-      const flowS = hasFlowS ? Number(oNow.flowMagMean) : 0.0;
-      const hasMmS = oNow.minimapDiff !== undefined && oNow.minimapDiff !== null && Number.isFinite(Number(oNow.minimapDiff));
-      const mmS = hasMmS ? Number(oNow.minimapDiff) : 99.0;
-      const movingPhys = Boolean(
-        (!hasMmS || mmS >= 0.45) && (
-          (hasEgoS && egoS > 0.01) ||
-          motS >= 0.35 ||
-          (hasFlowS && flowS >= 0.008) ||
-          (!hasEgoS && !hasFlowS && motS <= 0 && Math.abs(cmdLy) >= 0.20)
-        )
-      );
-      let stepFwdM = 0.0;
-      if (movingPhys && Math.abs(cmdLy) >= 0.20) {
-        const spdMps = (hasEgoS && egoS > 0.01) ? clamp(egoS * 18.0, 0.8, 4.5) : clamp(Math.abs(cmdLy) * 3.2, 0.8, 3.6);
-        stepFwdM = (cmdLy < 0 ? 1.0 : -0.75) * spdMps * dtStep;
-      }
-      const visYaw = (bNow && bNow.visualYawRadS !== undefined && bNow.visualYawRadS !== null && Number.isFinite(Number(bNow.visualYawRadS)))
-        ? Number(bNow.visualYawRadS) : NaN;
-      const flowYaw = (oNow.flowYawRate !== undefined && oNow.flowYawRate !== null && Number.isFinite(Number(oNow.flowYawRate)))
-        ? Number(oNow.flowYawRate) : NaN;
-      const measuredYaw = (Number.isFinite(visYaw) && Math.abs(visYaw) >= 0.03 && Math.abs(visYaw) <= 3.0)
-        ? visYaw
-        : ((Number.isFinite(flowYaw) && Math.abs(flowYaw) >= 0.03 && Math.abs(flowYaw) <= 3.0) ? flowYaw : NaN);
-      const yawRate = Number.isFinite(measuredYaw) ? measuredYaw : (Number(cmdRx) || 0.0) * 1.35;
-      const dYaw = yawRate * dtStep;
-      const cosY = Math.cos(-dYaw);
-      const sinY = Math.sin(-dYaw);
-
-      const trLiveRem = oNow.traffic && typeof oNow.traffic === "object" ? oNow.traffic : null;
-      const hasLiveCarObs = Boolean(
-        (trLiveRem && trLiveRem.parkedCarTarget && trLiveRem.parkedCarTarget.present === true) ||
-        (trLiveRem && Array.isArray(trLiveRem.cars) && trLiveRem.cars.length > 0) ||
-        (Array.isArray(oNow.nearestVeh) && oNow.nearestVeh.length >= 4)
-      );
-      const rem = getRememberedCars();
-      for (let i = rem.length - 1; i >= 0; i--) {
-        const r = rem[i];
-        if (!r) { rem.splice(i, 1); continue; }
-        r.ttlSec -= dtStep;
-        const sf = r.fwdM - stepFwdM;
-        const sl = r.latM;
-        r.fwdM = round4(sf * cosY - sl * sinY);
-        r.latM = round4(sf * sinY + sl * cosY);
-        r.distM = round4(Math.hypot(r.fwdM, r.latM));
-        const inForwardFovNow = Boolean(
-          r.fwdM >= 2.0 &&
-          r.fwdM <= 24.0 &&
-          Math.abs(r.latM) <= r.fwdM * 0.65
-        );
-        if (!hasLiveCarObs && inForwardFovNow) {
-          r.inFovMissingSec = (Number(r.inFovMissingSec) || 0.0) + dtStep;
-        } else if (!inForwardFovNow) {
-          r.inFovMissingSec = 0.0;
-        }
-        if (r.ttlSec <= 0 || r.distM > 28.0 || Number(r.inFovMissingSec || 0) >= 1.10 || isCarPosBlacklisted(r.fwdM, r.latM)) {
-          rem.splice(i, 1);
-        }
-      }
-      const bl = getBlacklistedCars();
-      for (let i = bl.length - 1; i >= 0; i--) {
-        const b = bl[i];
-        if (!b) { bl.splice(i, 1); continue; }
-        b.ttlSec -= dtStep;
-        const sf = b.fwdM - stepFwdM;
-        const sl = b.latM;
-        b.fwdM = round4(sf * cosY - sl * sinY);
-        b.latM = round4(sf * sinY + sl * cosY);
-        if (b.ttlSec <= 0 || Math.hypot(b.fwdM, b.latM) > 32.0) {
-          bl.splice(i, 1);
-        }
-      }
-    }
+    const deadReckonSpatialLists = deadReckonSpatialListsShared;
     function recordRememberedCarCandidates(cands, isOwnFn, isYachtFn, isGlassFn) {
       if (!Array.isArray(cands) || cands.length === 0) return;
       const rem = getRememberedCars();
@@ -1776,6 +1808,34 @@
         closeContactStreakSec = 0.0;
         return null;
       }
+      // FSM v231b (#2791 — Zero re-dock ping-pong on a freshly blacklisted failed door!):
+      // 1) If the candidate car directly in front of Jason is blacklisted in `__FSM_BLACKLISTED_CARS__`,
+      //    strictly refuse to dock (`qte_door_prompt`, `cv_door_prompt_sig`, `close_vehicle_contact`, `close_bbox_contact`)!
+      // 2) During the 3.5s post-lockpick-fail dock cooldown (`__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__ > 0`), NEVER
+      //    blind-dock on a <= 3.5m residual door prompt while `!track.locked` (once `acquire_target` acquires &
+      //    tracks a DIFFERENT non-blacklisted car, `track.locked === true` so the new car docks immediately!).
+      const dockCandidatePos = snapVehNow
+        ? estimateCandidateWorldPos(snapVehNow)
+        : (track.stickyCarActive
+          ? { fwdM: track.stickyCarFwdM, latM: track.stickyCarLatM }
+          : { fwdM: 2.0, latM: 0.0 });
+      const pkDockPos = (obs && obs.traffic && obs.traffic.parkedCarTarget && obs.traffic.parkedCarTarget.present === true)
+        ? estimateCandidateWorldPos(obs.traffic.parkedCarTarget)
+        : null;
+      const postFailDockCooldownNow = Number.isFinite(globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__) && globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__ > 0;
+      const isWeakSyntheticTrack = !track.locked || track.source === "semantic_veh_frac" || track.source === "depth_dip";
+      if (
+        isCarPosBlacklisted(dockCandidatePos.fwdM, dockCandidatePos.latM) ||
+        (pkDockPos && isCarPosBlacklisted(pkDockPos.fwdM, pkDockPos.latM)) ||
+        (postFailDockCooldownNow && isWeakSyntheticTrack && (
+          Math.hypot(dockCandidatePos.fwdM, dockCandidatePos.latM) <= 3.5 ||
+          (pkDockPos && Math.hypot(pkDockPos.fwdM, pkDockPos.latM) <= 3.5) ||
+          isCarPosBlacklisted(2.0, 0.0)
+        ))
+      ) {
+        closeContactStreakSec = 0.0;
+        return null;
+      }
       if (Number(obs && obs.qteCls) === 1 && !emptyAirNoCarNow) {
         if (!sameSpotCooldownNow || parkedTargetPresent || vehFrac >= 0.14) {
           return "qte_door_prompt";
@@ -1868,6 +1928,18 @@
       return null;
     }
 
+    // FSM v231b (#2791): Consume mandatory post-lockpick-fail hard reset to `1. 找車` (`acquire_target`)!
+    if (globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ === true) {
+      globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = false;
+      phase = "acquire_target";
+      track.locked = false;
+      clearStickyCar();
+      track.holdTicks = 0;
+      closeContactStreakSec = 0.0;
+      publishLockTargetBeacon(null);
+      publishLockApproachPath(null);
+    }
+
     // FSM v230m (Gate #55 — E313 c01 t=72.05s P0 zero-yield @MainActor hang cure):
     // Hard Zero-Yield Anti-Hang Invariant: if 3 consecutive main-loop passes fail to yield / advance `totalElapsed`,
     // force-clear lock state and emit one K6-clean `pos:lock_anti_hang_yield` tick so synchronous spin is impossible!
@@ -1920,6 +1992,7 @@
         postSwimWallPinSec = 0.0;
         postSwimRev180LeftSec = 0.0;
         globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
+        globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__ = 0;
         globalThis.__SWIM_REENTRY_STREAK__ = 0;
         globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
         globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
@@ -1949,6 +2022,7 @@
         postSwimWallPinSec = 0.0;
         postSwimRev180LeftSec = 0.0;
         globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
+        globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__ = 0;
         globalThis.__SWIM_REENTRY_STREAK__ = 0;
         globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
         globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
@@ -2130,6 +2204,9 @@
             swimReentryDryStreetClearSec = Math.max(0.0, swimReentryDryStreetClearSec - dtProbe * 0.5);
           }
         }
+      }
+      if (Number.isFinite(globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__) && globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__ > 0) {
+        globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__ = Math.max(0.0, globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__ - dtProbe);
       }
       if (Number.isFinite(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) && globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ > 0) {
         globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = Math.max(0.0, globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ - dtProbe);
@@ -4128,19 +4205,19 @@
               if (blArrLp[bi] && Math.hypot(blArrLp[bi].fwdM - blFwdLp, blArrLp[bi].latM - blLatLp) <= 3.5) {
                 blArrLp[bi].fwdM = blFwdLp;
                 blArrLp[bi].latM = blLatLp;
-                blArrLp[bi].ttlSec = 15.0;
+                blArrLp[bi].ttlSec = 30.0;
                 updBlLp = true;
                 break;
               }
             }
             if (!updBlLp) {
-              blArrLp.push({ fwdM: blFwdLp, latM: blLatLp, ttlSec: 15.0 });
+              blArrLp.push({ fwdM: blFwdLp, latM: blLatLp, ttlSec: 30.0 });
               if (blArrLp.length > 8) blArrLp.shift();
             }
             if (Array.isArray(globalThis.__FSM_REMEMBERED_CARS__)) {
               const remLp = globalThis.__FSM_REMEMBERED_CARS__;
               for (let ri = remLp.length - 1; ri >= 0; ri--) {
-                if (remLp[ri] && Math.hypot(remLp[ri].fwdM - blFwdLp, remLp[ri].latM - blLatLp) <= 4.5) {
+                if (remLp[ri] && Math.hypot(remLp[ri].fwdM - blFwdLp, remLp[ri].latM - blLatLp) <= 5.0) {
                   remLp.splice(ri, 1);
                 }
               }
@@ -5156,7 +5233,13 @@
               box: [round4(estCx), 0.58, round4(estW), round4(estH), round4(clamp(0.42 + vf * 1.5, 0.42, 0.78))],
               source: "semantic_veh_frac",
             };
-            if (!targetMatchesOwnCarDir(semTarget) && !isSuppressedWaterYacht(semTarget) && !isSuppressedGlassTarget(semTarget)) {
+            const semBlockedByFailedCar = Boolean(
+              isBlacklistedTarget(semTarget) ||
+              isCarPosBlacklisted(2.0, 0.0) ||
+              (s53Acq && s53Acq.parkedTarget && isBlacklistedTarget(s53Acq.parkedTarget)) ||
+              (Number(globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__) || 0) > 0
+            );
+            if (!semBlockedByFailedCar && !targetMatchesOwnCarDir(semTarget) && !isSuppressedWaterYacht(semTarget) && !isSuppressedGlassTarget(semTarget)) {
               track.dipStreak += 1;
               if (track.dipStreak >= o.dipConfirmTicks) {
                 track.dipStreak = 0;
@@ -7168,6 +7251,10 @@
   }
 
   globalThis.DOOR_TRI_PROMPT_SIG = DOOR_TRI_PROMPT_SIG;
+  globalThis.__FSM_LOCK_SPATIAL__ = {
+    deadReckon: deadReckonSpatialListsShared,
+    isBlacklistedPos: isCarPosBlacklistedShared,
+  };
   globalThis.__FSM_TARGET_APPROACH__ = {
     DOOR_TRI_PROMPT_SIG: DOOR_TRI_PROMPT_SIG,
     parseNearestVeh: parseNearestVeh,

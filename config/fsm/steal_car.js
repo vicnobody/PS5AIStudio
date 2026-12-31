@@ -1767,8 +1767,37 @@
     const hasLockpickDoorEvidence = Boolean(
       sawHookLockPrompt ||
       Number((ctx.obs && ctx.obs.qteCls) || 0) === 1 ||
+      Number((ctx.obs && ctx.obs.qteCls) || 0) === 2 ||
       hasParkedPreBreak
     );
+    // FSM v231b (#2791 — Hard-Lock `3. 勾鎖上車` Once Active):
+    // NEVER bounce out with `triangle_lockpick_retry_needed` while an `(R)` lockpick ring is actively displayed
+    // on screen (`LOCKPICK_RING_SIG >= 0.58 || topdown >= 0.58`)! Lock directly back into `qte_lockpick` to complete!
+    const checkLiveDoorRingNow = () => {
+      const lpSigChk = globalThis.LOCKPICK_RING_SIG || null;
+      const lpScChk = (lpSigChk && Array.isArray(lpSigChk.roi) && ctx.cv && typeof ctx.cv.match === "function")
+        ? (Number(ctx.cv.match(lpSigChk.roi, lpSigChk)) || 0.0) : 0.0;
+      return Boolean(lpScChk >= 0.58 || matchTopdownHotwireSig(ctx) >= 0.58);
+    };
+    if (
+      !checkSeatedNow(ctx.obs) &&
+      !sawKeyClonePrompt &&
+      toggles.doorLockpickQTE &&
+      lockpickRes &&
+      lockpickRes.reason === "timeout_no_ring" &&
+      checkLiveDoorRingNow()
+    ) {
+      lockpickRes = yield* ctx.call("qte_lockpick", Object.assign(
+        { waitRingTimeoutSec: 2.6 },
+        o.lockpick || {}
+      ));
+      if (lockpickRes && lockpickRes.ok && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+        inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
+      }
+    }
+    const failedCarTargetSnapshot = pinnedStealBevTarget
+      ? { fwdM: Number(pinnedStealBevTarget.fwdM) || 2.0, latM: Number(pinnedStealBevTarget.latM) || 0.0 }
+      : null;
     if (
       !checkSeatedNow(ctx.obs) &&
       !sawKeyClonePrompt &&
@@ -1777,6 +1806,7 @@
       !skipLockpickForBreakWindow &&
       lockpickRes &&
       lockpickRes.reason === "timeout_no_ring" &&
+      !checkLiveDoorRingNow() &&
       !explicitBreakOnlyOcr &&
       triAttemptsPrior < 2
     ) {
@@ -1784,6 +1814,7 @@
         ok: false,
         reason: "triangle_lockpick_retry_needed",
         triRetryNeeded: true,
+        failedCarTarget: failedCarTargetSnapshot,
         lockpick: lockpickRes,
         canceledLockpickUI: false,
         brokeWindow: false,
@@ -2447,6 +2478,7 @@
       return {
         ok: false,
         reason: lockpickRes && lockpickRes.bypassed ? "lockpick_shadow_bypass" : "steal_not_seated",
+        failedCarTarget: failedCarTargetSnapshot,
         lockpick: lockpickRes,
         canceledLockpickUI: canceledLockpickUI,
         brokeWindow: brokeWindow,

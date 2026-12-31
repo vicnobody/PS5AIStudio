@@ -538,12 +538,19 @@
     let onFootNpcVetoTicks = 0;
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
-    // FSM v231 (#2771): GPU-authoritative Bold-Drive unstuck state (`physStuckPushing` -> 1.35s reverse -> 1.50s turn-out)
+    // FSM v231 (#2771) + v231b (#2794/#2796 E328 c03): GPU-authoritative Bold-Drive unstuck state
+    // Escalates consecutive stuck reverses within 10s (`1.35s/0.65 -> 2.10s/0.85 -> 2.60s/0.85`) while
+    // LOCKING to ONE committed turn direction so fences never ping-pong `+0.65 <-> -0.65`!
     let boldRevLeftSec = 0.0;
     let boldRevDir = 1;
     let boldTurnoutLeftSec = 0.0;
     let boldRevCooldownSec = 0.0;
     let boldRevAltSign = 1;
+    let boldConsecStuckCount = 0;
+    let boldCommittedRevDir = 0;
+    let boldRevSteerMag = 0.65;
+    let boldSinceLastUnstuckSec = 0.0;
+    let boldCleanMovingSec = 0.0;
     let sliceGpuDeadPushSec = 0.0;
     // FSM v230p (#2648 #2 + #2658 Red-Team P1 #2): Immediately clear any stale on-foot `"car"` beacon upon entering
     // driving AND remember `needEmitClearCarTarget` so tick 0 emits explicit `bevTarget: null` if `drvBeacon === null`!
@@ -627,6 +634,11 @@
       boldRevLeftSec = 0.0;
       boldTurnoutLeftSec = 0.0;
       boldRevCooldownSec = 0.0;
+      boldConsecStuckCount = 0;
+      boldCommittedRevDir = 0;
+      boldRevSteerMag = 0.65;
+      boldSinceLastUnstuckSec = 0.0;
+      boldCleanMovingSec = 0.0;
       sliceGpuDeadPushSec = 0.0;
     }
 
@@ -2197,11 +2209,28 @@
         //   - Decisive `v209b`-class forward throttle (`r2 = 0.55..0.68` straight, `0.36..0.52` cruise, `0.32..0.38` turn/lot/bay)!
         //   - Instant `1.35s` crisp reverse (`l2=0.50, r2=0`) -> `1.50s` turn-out (`r2=0.38`) ONLY on `dynTruth.physStuckPushing === true`!
         // =====================================================================
-        if (boldRevCooldownSec > 0 && boldRevLeftSec <= 0 && boldTurnoutLeftSec <= 0) {
-          boldRevCooldownSec = Math.max(0.0, boldRevCooldownSec - dt);
-        }
-        if (dynTruth.physMoving && dynTruth.physSpeedMps >= 1.5 && boldRevLeftSec <= 0 && boldTurnoutLeftSec <= 0) {
-          boldRevCooldownSec = 0.0;
+        if (boldRevLeftSec <= 0 && boldTurnoutLeftSec <= 0) {
+          if (boldRevCooldownSec > 0) {
+            boldRevCooldownSec = Math.max(0.0, boldRevCooldownSec - dt);
+          }
+          if (dynTruth.physMoving && dynTruth.physSpeedMps >= 1.5) {
+            boldRevCooldownSec = 0.0;
+          }
+          if (boldConsecStuckCount > 0) {
+            boldSinceLastUnstuckSec += dt;
+            if (dynTruth.physMoving && !dynTruth.physStuckPushing) {
+              boldCleanMovingSec += dt;
+            } else {
+              boldCleanMovingSec = 0.0;
+            }
+            if ((boldSinceLastUnstuckSec + 1e-6) >= 10.0 || (boldCleanMovingSec + 1e-6) >= 3.0) {
+              boldConsecStuckCount = 0;
+              boldCommittedRevDir = 0;
+              boldRevSteerMag = 0.65;
+              boldSinceLastUnstuckSec = 0.0;
+              boldCleanMovingSec = 0.0;
+            }
+          }
         }
         // Resolve clean GPS target steer (or visual road-center steer when no GPS lock yet)
         let navSteerBold = 0.0;
@@ -2272,16 +2301,42 @@
           dynTruth.physStuckPushing === true &&
           dynTruth.physEngineActive === true
         ) {
-          if (dynTruth.physBestRevDir !== 0) {
-            boldRevDir = dynTruth.physBestRevDir;
-          } else if (Math.abs(dynTruth.physBestOpenSteer) >= 0.15) {
-            boldRevDir = dynTruth.physBestOpenSteer >= 0 ? -1 : 1;
+          boldConsecStuckCount++;
+          boldSinceLastUnstuckSec = 0.0;
+          boldCleanMovingSec = 0.0;
+          if (
+            boldConsecStuckCount >= 2 &&
+            boldCommittedRevDir !== 0 &&
+            (dynTruth.physBestRevDir === 0 || dynTruth.physBestRevDir === boldCommittedRevDir)
+          ) {
+            // FSM v231b (#2794/#2796 E328 c03 13x fence oscillation cure):
+            // LOCK & COMMIT to ONE turn direction across consecutive stuck reverses within 10s
+            // (until >= 3.0s clean moving) instead of ping-ponging `+0.65 <-> -0.65` with 0° net yaw!
+            boldRevDir = boldCommittedRevDir;
           } else {
-            boldRevDir = boldRevAltSign;
-            boldRevAltSign = -boldRevAltSign;
+            if (dynTruth.physBestRevDir !== 0) {
+              boldRevDir = dynTruth.physBestRevDir;
+            } else if (Math.abs(dynTruth.physBestOpenSteer) >= 0.15) {
+              boldRevDir = dynTruth.physBestOpenSteer >= 0 ? -1 : 1;
+            } else {
+              boldRevDir = boldRevAltSign;
+              boldRevAltSign = -boldRevAltSign;
+            }
+            boldCommittedRevDir = boldRevDir;
           }
-          boldRevLeftSec = 1.35;
-          boldTurnoutLeftSec = 1.50;
+          if (boldConsecStuckCount === 1) {
+            boldRevLeftSec = 1.35;
+            boldRevSteerMag = 0.65;
+            boldTurnoutLeftSec = 1.50;
+          } else if (boldConsecStuckCount === 2) {
+            boldRevLeftSec = 2.10;
+            boldRevSteerMag = 0.85;
+            boldTurnoutLeftSec = 1.80;
+          } else {
+            boldRevLeftSec = 2.60;
+            boldRevSteerMag = 0.85;
+            boldTurnoutLeftSec = 2.00;
+          }
           boldRevCooldownSec = 1.20;
           stuckReversesInSlice++;
         }
@@ -2297,7 +2352,7 @@
           isMpcRevOrPeek = true;
         } else if (boldRevLeftSec > 0) {
           boldRevLeftSec = Math.max(0.0, boldRevLeftSec - dt);
-          act.lx = clamp(0.65 * boldRevDir, -1.0, 1.0);
+          act.lx = clamp(boldRevSteerMag * boldRevDir, -1.0, 1.0);
           act.r2 = 0.0;
           act.l2 = 0.50;
           act.buttons = [];
@@ -2308,7 +2363,7 @@
           if (boldTurnoutLeftSec <= 0.60 && dynTruth.physMoving && dynTruth.physSpeedMps >= 4.0 && dynTruth.physBestClearM >= 6.0) {
             boldTurnoutLeftSec = 0.0;
           }
-          act.lx = clamp(-0.65 * boldRevDir, -1.0, 1.0);
+          act.lx = clamp(-boldRevSteerMag * boldRevDir, -1.0, 1.0);
           act.r2 = 0.38;
           act.l2 = 0.0;
           act.buttons = [];

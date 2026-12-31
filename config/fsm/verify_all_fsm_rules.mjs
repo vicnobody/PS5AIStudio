@@ -39029,6 +39029,214 @@ test("FSM v231 (#2771 ML -> GPU V3DynamicTruth -> CPU Bold-Drive): (1) side-scra
   }
 });
 
+test("FSM v231b R2 (#2791/#2793/#2796 Atomic Lockpick Phase-Lock + Fail-to-Search Dead-Reckon + E328 Double-Sell Fixes): (1) qteCls=1 & qteCls=2 (doorScore=0.70) survive 0.40s jitter & wait >=2.6s, while nadir AND horizontal free-cam spin (mot=32, mm=10, pitch=-10°) abort @0.65s, (2) open qteCls=2 failure emits K6 circle cancel + 30s blacklist dead-reckoned behind Jason so Car B 3.2m ahead is immediately unblocked while pinned Car A has 0 re-docks, (3) E328 c08 on-foot GPS shimmer with physSeatedInCar=false emits 0 mission_continuous_idle + E328 c03 consecutive bold_stuck_reverse commits direction & escalates 1.35s/0.65 -> 2.10s/0.85 -> 2.60s/0.85!", () => {
+  // (1) Confirmed door lockpick (`qteCls=1` & `qteCls=2`, sunlit `doorScore=0.70`) jitter immunity + horizontal spin abort
+  for (const qCls of [1, 2]) {
+    let sw = 0, hp = 0;
+    const h = createHost({
+      matcher: (_roi, sig) => {
+        if (!sig) return 0.0;
+        if (sig.id === "lockpick_r_ring_v1") return qCls === 2 ? 0.70 : 0.78;
+        if (sig.id === "lockpick_hot_red_v1") return sw >= 12 ? 0.74 : 0.12;
+        return 0.0;
+      },
+    });
+    h.start("qte_lockpick", { timeoutSec: 12.0, falseRingAbortSec: 0.25, holdSec: 1.0 });
+    let res = null;
+    for (let i = 0; i < 140; i++) {
+      const doneUnlock = hp >= 22;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: doneUnlock ? "in_vehicle" : "on_foot", engineRunning: doneUnlock,
+        qteCls: doneUnlock ? 0 : qCls, motion: (i >= 4 && i < 12) ? 18.0 : 1.5, minimapDiff: 1.0,
+        v3LiveOCRSample: (qCls === 1 && !doneUnlock) ? ["△ 勾門鎖"] : [], bev: { pitchDeg: -6.0 },
+      }));
+      if (r.done) { res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "lockpick_sweep" || r.action.tag === "lockpick_fine") sw++;
+      if (r.action.tag === "lockpick_hold_peak") hp++;
+    }
+    assert.equal(res && res.ok, true, `qteCls=${qCls} door lockpick must survive 0.40s jitter & unlock, got ${JSON.stringify(res)}`);
+    assert.ok(sw >= 12 && hp >= 20, `qteCls=${qCls} must complete steady sweep & peak hold, got sw=${sw}, hp=${hp}`);
+  }
+  {
+    // Horizontal 360° free-camera spin (`mot=32, mm=10, pitchDeg=-10°`) aborts cleanly @0.65s!
+    const hH = createHost({ matcher: (_roi, sig) => (sig && sig.id === "lockpick_r_ring_v1" ? 0.78 : 0.10) });
+    hH.start("qte_lockpick", { timeoutSec: 12.0, falseRingAbortSec: 0.25 });
+    let resH = null, swSecH = 0;
+    for (let i = 0; i < 80; i++) {
+      const r = hH.tick(makeObs({ dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 1, motion: 32.0, minimapDiff: 10.0, bev: { pitchDeg: -10.0 } }));
+      if (r.done) { resH = r.result; break; }
+      if (r.action.tag === "lockpick_sweep" || r.action.tag === "lockpick_fine") swSecH += 0.05;
+    }
+    assert.equal(resH && resH.reason, "false_ring_camera_spun", `horizontal free-cam spin must abort, got ${JSON.stringify(resH)}`);
+    assert.ok(swSecH >= 0.60 && swSecH <= 0.85, `horizontal spin abort must fire @0.65s, got ${swSecH.toFixed(2)}s`);
+  }
+
+  // (2) qteCls=1 & qteCls=2 dead-still wait >= 2.6s (never early-aborts at 1.60s!)
+  for (const qCls of [1, 2]) {
+    const hW = createHost({ matcher: () => 0.0 });
+    hW.start("qte_lockpick", { waitRingTimeoutSec: 2.0, timeoutSec: 8.0 });
+    let waitSec = 0;
+    for (let i = 0; i < 80; i++) {
+      const r = hW.tick(makeObs({ dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: qCls, rawFrameDiff: 0.3, motion: 0.2 }));
+      if (r.done) break;
+      if (r.action.tag === "lockpick_wait_ring") waitSec += 0.05;
+    }
+    assert.ok(waitSec >= 2.55, `qteCls=${qCls} lockpick_wait_ring must wait >=2.6s, got ${waitSec.toFixed(2)}s`);
+  }
+
+  // (3) Explicit steal_car failure with open qteCls=2 -> K6 circle cancel + 30s blacklist dead-reckoned behind Jason (`fwdM < 0`)
+  //     + 5m prune + cleared bevTarget + 1.2s pos:lockpick_fail_reset_to_search + immediate acquire of Car B 3.2m ahead!
+  {
+    const hF = createHost({
+      matcher: () => 0.0,
+      extraScripts: [`
+        globalThis.__TEST_656_STEAL_CALLS__ = 0;
+        globalThis.__TEST_656_LOCK_CALLS__ = 0;
+        const __origLock656 = __skills["lock_and_approach_target"];
+        registerSkill("lock_and_approach_target", function* (ctx, cfg) {
+          globalThis.__TEST_656_LOCK_CALLS__++;
+          if (globalThis.__TEST_656_LOCK_CALLS__ === 1) {
+            globalThis.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 2.0, latM: 0.0 };
+            return { ok: true, reason: "target_docked", trackedTarget: { source: "car_a" }, stats: { elapsedSec: 0.2 } };
+          }
+          return yield* __origLock656(ctx, cfg);
+        });
+        registerSkill("steal_car", function* () {
+          globalThis.__TEST_656_STEAL_CALLS__++;
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
+          return { ok: false, reason: "triangle_lockpick_retry_needed", triRetryNeeded: true, failedCarTarget: { fwdM: 2.0, latM: 0.0 }, elapsed: 1.5 };
+        });
+      `],
+    });
+    hF.sandbox.__FSM_REMEMBERED_CARS__ = [
+      { fwdM: 2.2, latM: 0.1, distM: 2.2, ttlSec: 40.0, source: "car_a" },
+      { fwdM: 12.5, latM: 1.0, distM: 12.54, ttlSec: 40.0, source: "car_b" },
+    ];
+    hF.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, maxSearchAttempts: 2, autoMarkPayNSpray: false });
+    let cancelTicks = 0, resetTicks = 0, blTtl = 0, blBehindOk = false, nearPruned = false, farKept = false, beaconCleared = false, carBAcqTick = 999, afterRstT = 0;
+    for (let i = 0; i < 75; i++) {
+      const afterRst = hF.sandbox.__TEST_656_LOCK_CALLS__ >= 2;
+      const r = hF.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: afterRst ? 0 : 2,
+        motion: 2.0, minimapDiff: 3.0, vehFrac: 0.16, lowerCenterVehFrac: 0.12, roadFrac: 0.55,
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+        traffic: afterRst
+          ? {
+              egoCarVisible: false, egoCarCoverage: 0.0,
+              parkedCarTarget: { present: true, cx: 0.50, cy: 0.58, w: 0.20, h: 0.18, area: 0.036, dist: 0.12, isSedanCandidate: true },
+              cars: [{ cx: 0.50, cy: 0.58, w: 0.20, h: 0.18, area: 0.036, dist: 0.12, isParked: true, isSedanCandidate: true }],
+            }
+          : {
+              egoCarVisible: false, egoCarCoverage: 0.0,
+              parkedCarTarget: { present: true, cx: 0.50, cy: 0.62, w: 0.28, h: 0.28, area: 0.08, dist: 0.0, isSedanCandidate: true },
+              cars: [{ cx: 0.50, cy: 0.62, w: 0.28, h: 0.28, area: 0.08, dist: 0.0, isParked: true, isSedanCandidate: true }],
+            },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+      if (r.action.tag === "pos:lockpick_fail_cancel_circle" && r.action.buttons.includes("circle")) cancelTicks++;
+      if (r.action.tag === "pos:lockpick_fail_reset_to_search") {
+        if (resetTicks === 0) {
+          const bl = hF.sandbox.__FSM_BLACKLISTED_CARS__ || [];
+          blTtl = bl.length > 0 ? Number(bl[0].ttlSec || 0) : 0;
+          const rem = hF.sandbox.__FSM_REMEMBERED_CARS__ || [];
+          nearPruned = !rem.some((c) => c && c.source === "car_a");
+          farKept = rem.some((c) => c && c.source === "car_b");
+          beaconCleared = hF.sandbox.__FSM_BEV_TARGET__ === null;
+        }
+        resetTicks++;
+      }
+      if (afterRst) {
+        if (afterRstT === 0) {
+          const blAfter = hF.sandbox.__FSM_BLACKLISTED_CARS__ || [];
+          blBehindOk = blAfter.length > 0 && Number(blAfter[0].fwdM) < 0;
+        }
+        afterRstT++;
+        const lockedCarB656 = Boolean(
+          (r.action.tag === "pos:lock_approach_flank" || r.action.tag === "pos:lock_turn_face_door") &&
+          hF.sandbox.__FSM_BEV_TARGET__ &&
+          hF.sandbox.__FSM_BEV_TARGET__.kind === "car"
+        );
+        if (lockedCarB656 && carBAcqTick === 999) {
+          carBAcqTick = afterRstT;
+          break;
+        }
+      }
+    }
+    assert.ok(cancelTicks >= 3, `open qteCls=2 must emit K6 circle cancel, got ${cancelTicks}`);
+    assert.ok(blTtl >= 29.0, `failed car must be blacklisted 30s, got ${blTtl}s`);
+    assert.equal(blBehindOk, true, "Car A blacklist must dead-reckon behind Jason (fwdM < 0) during 1.2s step-away");
+    assert.ok(carBAcqTick <= 5, `brand-new Car B 3.2m ahead must be acquired immediately, got tick ${carBAcqTick}`);
+    assert.equal(nearPruned, true, "remembered car within 5m must be pruned");
+    assert.equal(farKept, true, "remembered car 12.5m away must be kept");
+    assert.equal(beaconCleared, true, "bevTarget must be cleared on lockpick failure");
+    assert.ok(resetTicks >= 20, `must execute 1.2s pos:lockpick_fail_reset_to_search, got ${resetTicks}`);
+  }
+
+  // (4) E328 c08 P0 #1: on-foot GPS shimmer with GPU `physSeatedInCar === false` -> 0 mission_continuous_idle ticks!
+  {
+    const h08 = createHost({ matcher: () => 0.0 });
+    h08.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false });
+    let idleT = 0, searchT = 0;
+    for (let i = 0; i < 60; i++) {
+      const r = h08.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.8, minimapGpsConf: 0.37, vehFrac: 0.14, roadFrac: 0.55,
+        route: { active: true, destInMinimap: false, steer4: [-0.17, -0.17, -0.17, -0.17] },
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+        dynamicTruth: {
+          physSeatedInCar: false, physEngineActive: false, physMoving: true, physSpeedMps: 2.0,
+          physBestClearM: 7.5, physBestOpenSteer: -0.32, physBestRevDir: 0, physInWater: false,
+          physStuckPushing: false, physPitchDeg: -2.0, physCameraHorizonOk: true, refinedS1: "on_foot",
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "mission_continuous_idle") idleT++;
+      if (r.action.stage === "on_foot") searchT++;
+    }
+    assert.equal(idleT, 0, `physSeatedInCar=false on-foot GPS shimmer must emit 0 mission_continuous_idle, got ${idleT}`);
+    assert.ok(searchT >= 40, `must actively search on foot, got ${searchT}`);
+  }
+
+  // (5) E328 c03 P1 #2: consecutive bold_stuck_reverse commits ONE turn direction & escalates 1.35s/0.65 -> 2.10s/0.85 -> 2.60s/0.85
+  {
+    const h03 = createHost({ matcher: () => 0.0 });
+    h03.start("opt_a_toggle_shield", { durationSec: 30.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let signs = [], durs = [], maxLxs = [], inRev = false, cDur = 0, cSign = 0, cLx = 0;
+    for (let k = 0; k < 340; k++) {
+      const s1 = k >= 4 && k < 8, s2 = k >= 86 && k < 90, s3 = k >= 194 && k < 198;
+      const isSt = s1 || s2 || s3;
+      const r = h03.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: isSt ? 0.2 : 1.0, minimapGpsConf: 0.9, minimapNavSteer: 0.05,
+        route: { active: true, destInMinimap: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.2,
+          physBestClearM: 7.5, physBestOpenSteer: s2 ? 0.33 : (s3 ? -0.33 : 0.0), physBestRevDir: 0,
+          physStuckPushing: isSt, physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      }));
+      if (r.done) break;
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+      if (r.action.tag === "pos:bold_stuck_reverse") {
+        if (!inRev) { inRev = true; cDur = 0; cSign = r.action.lx >= 0 ? 1 : -1; cLx = 0; }
+        cDur += 0.05;
+        if (Math.abs(r.action.lx) > cLx) cLx = Math.abs(r.action.lx);
+      } else if (inRev) {
+        signs.push(cSign); durs.push(Number(cDur.toFixed(2))); maxLxs.push(Number(cLx.toFixed(2))); inRev = false;
+      }
+    }
+    if (inRev) { signs.push(cSign); durs.push(Number(cDur.toFixed(2))); maxLxs.push(Number(cLx.toFixed(2))); }
+    assert.ok(signs.length >= 3, `expected >=3 stuck reverse cycles, got ${signs.length}`);
+    assert.equal(signs[1], signs[0], `cycle 2 must lock direction (no ping-pong!), got ${JSON.stringify(signs)}`);
+    assert.equal(signs[2], signs[0], `cycle 3 must lock direction (no ping-pong!), got ${JSON.stringify(signs)}`);
+    assert.ok(durs[0] >= 1.30 && durs[1] >= 2.00 && durs[2] >= 2.50, `must escalate duration 1.35->2.10->2.60s, got ${JSON.stringify(durs)}`);
+    assert.ok(maxLxs[1] >= 0.84 && maxLxs[2] >= 0.84, `must escalate steer |lx|=0.85 on cycles >=2, got ${JSON.stringify(maxLxs)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

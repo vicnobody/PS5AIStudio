@@ -2954,6 +2954,11 @@
 
     function hasCredibleVehicleGps(obs) {
       if (!obs || obs.s1 === "map" || (obs.s1 === "menu" && !isFalseMenuLiveDriveMission(obs))) return false;
+      // FSM v231b (#2794/#2796 E328 c08 34.0s mission_continuous_idle P0 cure):
+      // GPU V3DynamicTruth `physSeatedInCar === false` strictly overrides faint minimap GPS shimmer while on foot!
+      if (obs.dynamicTruth && typeof obs.dynamicTruth === "object" && obs.dynamicTruth.physSeatedInCar === false) {
+        return false;
+      }
       if (obs.s1 === "on_foot" && onFootSettleGpsCooldownSec > 0) return false;
       const gpsRaw = hasRealGps(obs, 0.35);
       if (!gpsRaw) return false;
@@ -3997,6 +4002,10 @@
         let bailedOutOwnOrNonSedanThisDriveCycle = false;
         if (ctx.obs && ctx.obs.s1 === "in_vehicle" && onFootSettleGpsCooldownSec > 0) {
           onFootSettleGpsCooldownSec = 0.0;
+        }
+        const dtTopLatch = readDynTruthMission(ctx.obs);
+        if (dtTopLatch !== null && dtTopLatch.physSeatedInCar === false && ctx.obs && ctx.obs.s1 === "on_foot") {
+          causalVehicleLatched = false;
         }
         if (hasCredibleVehicleGps(ctx.obs)) {
           causalVehicleLatched = true;
@@ -6098,7 +6107,17 @@
                 (yvConf >= 0.30 && !yvSirenAll3 && (yvWA >= 0.35 || (yvWA >= 0.20 && Math.max(yvWL, yvWR) >= 0.40)))
               )
             );
-            if ((justDockedOnFoot || !confirmedInVehicleDuringSearch(ctx.obs, 0)) && ctx.obs.s1 !== "menu" && !emptyAirNoDoorOnLive && !marinaYachtFacingStealVeto) {
+            const failedApproachBlacklistVeto = Boolean(
+              !globalShadow &&
+              !useAssumeAtDoor &&
+              summary.targetApproach &&
+              summary.targetApproach.ok !== true &&
+              !summary.lastNearDoorReason && (
+                (Number(globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__) || 0) > 0 ||
+                (Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__) && globalThis.__FSM_BLACKLISTED_CARS__.some((b) => b && Number(b.ttlSec) > 0))
+              )
+            );
+            if ((justDockedOnFoot || !confirmedInVehicleDuringSearch(ctx.obs, 0)) && ctx.obs.s1 !== "menu" && !emptyAirNoDoorOnLive && !marinaYachtFacingStealVeto && !failedApproachBlacklistVeto) {
               // v195 (E226 c09 & c13@3719 -> c14 `落網` BUSTED mid-steal/lockpick):
               // Before starting `steal_car` (`steal_hold_tri` / `qte_lockpick`) on foot, if 1★+ police pursuit / siren flash
               // is active, abort straight into `evade_police_sf` (`evade_police_sprint`) instead of standing still getting cuffed!
@@ -6336,10 +6355,119 @@
                 }
                 continue;
               }
-              // FSM v230n (#2604 #2 + Red-Team #2613 P1 #2):
-              // On `triRetryNeeded`, stay at the door and cleanly retry `△` lockpick instead of incrementing
-              // `consecutiveStealFails++` (which jogs 1.0s past the door on try #1 or abandons the car on try #2)!
+              // FSM v231b (#2791 — Mandatory Atomic Failure Exit -> `1. 找車`, ZERO Lingering in `2. 貼近車門`!):
+              // Helper to: (1) blacklist the failed car for 30s in `__FSM_BLACKLISTED_CARS__`,
+              // (2) prune `__FSM_REMEMBERED_CARS__` within 5.0m, (3) clear `summary.lastNearDoorReason = ""`,
+              // `summary.lastCarSpotReason = null`, `bevTarget = null`, and arm `__FSM_FORCE_ACQUIRE_SEARCH__ = true`!
+              const blacklistFailedCarAndResetSearch = (obsBl, sResBl, ttlSec) => {
+                const durSec = Number.isFinite(Number(ttlSec)) ? Math.max(30.0, Number(ttlSec)) : 30.0;
+                const snapTgt = (sResBl && sResBl.failedCarTarget && typeof sResBl.failedCarTarget === "object")
+                  ? sResBl.failedCarTarget
+                  : ((globalThis.__FSM_BEV_TARGET__ && typeof globalThis.__FSM_BEV_TARGET__ === "object" && globalThis.__FSM_BEV_TARGET__.kind === "car")
+                    ? globalThis.__FSM_BEV_TARGET__
+                    : null);
+                const blFwdF = (snapTgt && Number.isFinite(Number(snapTgt.fwdM))) ? Number(snapTgt.fwdM) : 2.0;
+                const blLatF = (snapTgt && Number.isFinite(Number(snapTgt.latM))) ? Number(snapTgt.latM) : 0.0;
+                if (!Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__)) globalThis.__FSM_BLACKLISTED_CARS__ = [];
+                const blListF = globalThis.__FSM_BLACKLISTED_CARS__;
+                let mergedBlF = false;
+                for (let bi = 0; bi < blListF.length; bi++) {
+                  if (blListF[bi] && Math.hypot(blListF[bi].fwdM - blFwdF, blListF[bi].latM - blLatF) <= 3.5) {
+                    blListF[bi].fwdM = blFwdF;
+                    blListF[bi].latM = blLatF;
+                    blListF[bi].ttlSec = Math.max(Number(blListF[bi].ttlSec) || 0, durSec);
+                    mergedBlF = true;
+                    break;
+                  }
+                }
+                if (!mergedBlF) {
+                  blListF.push({ fwdM: blFwdF, latM: blLatF, ttlSec: durSec });
+                  if (blListF.length > 8) blListF.shift();
+                }
+                if (Array.isArray(globalThis.__FSM_REMEMBERED_CARS__)) {
+                  const remListF = globalThis.__FSM_REMEMBERED_CARS__;
+                  for (let ri = remListF.length - 1; ri >= 0; ri--) {
+                    if (remListF[ri] && Math.hypot(remListF[ri].fwdM - blFwdF, remListF[ri].latM - blLatF) <= 5.0) {
+                      remListF.splice(ri, 1);
+                    }
+                  }
+                }
+                const hasLiveCtxBl = Boolean(
+                  o.useLockAndApproachSkill ||
+                  hasOnFootCorridorObs(obsBl) ||
+                  (obsBl && (obsBl.bev || obsBl.bev25cm || obsBl.traffic || obsBl.dynamicTruth))
+                );
+                if (hasLiveCtxBl) {
+                  summary.lastNearDoorReason = "";
+                  summary.lastCarSpotReason = null;
+                }
+                globalThis.__FSM_BEV_TARGET__ = null;
+                globalThis.__FSM_CLEAR_CAR_TARGET_PENDING__ = true;
+                globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = true;
+                globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__ = 3.5;
+              };
+              const deadReckonLockSpatial = (obsDr, lyDr, rxDr, dtDr, lxDr) => {
+                const sp = globalThis.__FSM_LOCK_SPATIAL__;
+                if (sp && typeof sp.deadReckon === "function") {
+                  sp.deadReckon(obsDr, lyDr, rxDr, dtDr, lxDr);
+                }
+              };
+              const runAtomicCancelQteIfOpen = function* () {
+                const qteOpenNow = Number((ctx.obs && ctx.obs.qteCls) || 0);
+                if (ctx.obs && ctx.obs.s1 === "on_foot" && (qteOpenNow === 1 || qteOpenNow === 2) && !globalShadow) {
+                  let ccT = 0.0;
+                  while (ccT < 0.15 && ctx.obs && ctx.obs.s1 === "on_foot" && !ctx.obs.isWanted && !(Number(ctx.obs.wantedLevel) > 0)) {
+                    cycleYielded = true;
+                    yield {
+                      lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                      buttons: ["circle"], stage: "dismiss_phone", tag: "pos:lockpick_fail_cancel_circle", bevTarget: null,
+                    };
+                    const ccdt = stepDt(ctx.obs);
+                    ccT += ccdt;
+                    onFootNoVehicleSec += ccdt;
+                  }
+                }
+              };
+              const runAtomicStepAwayResetToSearch = function* (resetSign) {
+                let rstT = 0.0;
+                const sgnR = resetSign >= 0 ? 1.0 : -1.0;
+                while (rstT < 1.20 && ctx.obs && ctx.obs.s1 === "on_foot" && !ctx.obs.isWanted && !(Number(ctx.obs.wantedLevel) > 0)) {
+                  cycleYielded = true;
+                  const C_rst = globalThis.__FSM_DRIVING_CORE__;
+                  const geoRst = (C_rst && typeof C_rst.readMinimapGeoShield === "function") ? C_rst.readMinimapGeoShield(ctx.obs) : null;
+                  let rLx = rstT < 0.20 ? Number((0.75 * sgnR).toFixed(3)) : Number((0.60 * sgnR).toFixed(3));
+                  let rLy = rstT < 0.20 ? 0.65 : -0.98;
+                  let rRx = Number((0.45 * sgnR).toFixed(3));
+                  if (geoRst && (geoRst.cliffActive || geoRst.waterAhead >= 0.25 || geoRst.waterLeft >= 0.35 || geoRst.waterRight >= 0.35)) {
+                    const safeR = geoRst.safeSign || sgnR;
+                    rLx = Number((0.80 * safeR).toFixed(3));
+                    rLy = geoRst.waterAhead >= 0.30 ? 0.0 : -0.65;
+                    rRx = Number((0.42 * safeR).toFixed(3));
+                  }
+                  const obsBeforeRst = ctx.obs;
+                  yield {
+                    lx: rLx, ly: rLy, rx: rRx, ry: 0, r2: 0, l2: 0,
+                    buttons: [], stage: "on_foot", tag: "pos:lockpick_fail_reset_to_search", bevTarget: null,
+                  };
+                  const rstdt = stepDt(ctx.obs);
+                  deadReckonLockSpatial(ctx.obs || obsBeforeRst, rLy, rRx, rstdt, rLx);
+                  rstT += rstdt;
+                  onFootNoVehicleSec += rstdt;
+                }
+              };
+              // FSM v230n (#2604 #2 + Red-Team #2613 P1 #2) + FSM v231b (#2791):
+              // - In synthetic door-only tests (`useAssumeAtDoor === true`), preserve exact `[0, 1, 2, 0]` in-place retry.
+              // - In real live search (`!useAssumeAtDoor`), `steal_car` ALREADY executed a full lockpick/retry cycle;
+              //   atomically cancel open `qteCls===1`, blacklist car 30s (prune 5m), clear `lastNearDoorReason`, step away
+              //   `1.2s` (`pos:lockpick_fail_reset_to_search`), and HARD TRANSITION back to `1. 找車`!
               if (stealRes && stealRes.triRetryNeeded && ctx.obs && ctx.obs.s1 === "on_foot" && !globalShadow) {
+                if (!useAssumeAtDoor) {
+                  yield* runAtomicCancelQteIfOpen();
+                  blacklistFailedCarAndResetSearch(ctx.obs, stealRes, 30.0);
+                  consecutiveTriNoRingFails = 0;
+                  const triRstSign = ((summary.searchAttempts || 0) % 2 === 0) ? 1.0 : -1.0;
+                  yield* runAtomicStepAwayResetToSearch(triRstSign);
+                }
                 if (!continuous && attempt >= maxAttempts) {
                   return {
                     ok: false,
@@ -6350,11 +6478,10 @@
                 }
                 continue;
               }
-              // Pit Stop 7 (#457 Fix 1 + Fix 2) + Epoch 11 Mid-Run Hotfix #1:
-              // 1) Re-level camera horizon (`ry: -0.50, rx: 0` for 0.95s inside K6-clean `qte_lockpick`) whenever steal_car fails on foot!
-              // 2) After >= 2 consecutive failed steal_car attempts (`steal_not_seated`), first BACK OUT (`ly: +1.0, lx: ±0.65, rx: 0.45` for 1.8s)
-              //    out of hotel glass-door alcoves / barricades while spinning 180° away, THEN run 3.0s walk-away (`ly: -0.95, lx: ±0.75, rx: 0.45`)
-              //    and suppress ALL semantic/flanking close-contact docks for 7.0s on the next approach!
+              // Pit Stop 7 (#457 Fix 1 + Fix 2) + Epoch 11 Mid-Run Hotfix #1 + FSM v231b (#2791):
+              // Always cancel open `qteCls===1`, blacklist failed car 30s (prune 5.0m), clear `lastNearDoorReason = ""` & `bevTarget = null`!
+              yield* runAtomicCancelQteIfOpen();
+              blacklistFailedCarAndResetSearch(ctx.obs, stealRes, 30.0);
               consecutiveStealFails++;
               const realWorldOnFoot = hasOnFootCorridorObs(ctx.obs) || (Number(o.scanSec) >= 1.5);
               if (realWorldOnFoot && ctx.obs.s1 === "on_foot" && !globalShadow) {
@@ -6388,18 +6515,28 @@
                 const centerMaxRJog1 = r9Jog1
                   ? Math.max(Number(r9Jog1[3]) || 0, Number(r9Jog1[4]) || 0, Number(r9Jog1[5]) || 0)
                   : 1.0;
-                if (consecutiveStealFails === 1 && relevelHorizonTotalSec < 4.0 && centerMaxRJog1 >= 0.15) {
+                if (consecutiveStealFails === 1 && !useAssumeAtDoor) {
+                  // FSM v231b (#2791): Execute crisp 1.2s step-away reset (`pos:lockpick_fail_reset_to_search`) ->
+                  // HARD TRANSITION back to `1. 找車` (`acquire_target` on a DIFFERENT car, ZERO lingering at door)!
+                  const failRstSign = ((summary.searchAttempts || 0) % 2 === 0) ? 1.0 : -1.0;
+                  yield* runAtomicStepAwayResetToSearch(failRstSign);
+                } else if (consecutiveStealFails === 1 && relevelHorizonTotalSec < 4.0 && centerMaxRJog1 >= 0.15) {
                   let jog1 = 0;
                   while (jog1 < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
                     const C_j1 = globalThis.__FSM_DRIVING_CORE__;
                     const geoJ1 = (C_j1 && typeof C_j1.readMinimapGeoShield === "function") ? C_j1.readMinimapGeoShield(ctx.obs) : null;
+                    let jog1Lx = 0, jog1Ly = -0.95, jog1Rx = 0;
                     if (geoJ1 && (geoJ1.cliffActive || geoJ1.waterAhead >= 0.20 || geoJ1.waterLeft >= 0.40 || geoJ1.waterRight >= 0.40)) {
-                      yield { lx: geoJ1.cliffLx, ly: Math.max(0.0, geoJ1.cliffLy), rx: geoJ1.cliffRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                      jog1Lx = geoJ1.cliffLx;
+                      jog1Ly = Math.max(0.0, geoJ1.cliffLy);
+                      jog1Rx = geoJ1.cliffRx;
+                      yield { lx: jog1Lx, ly: jog1Ly, rx: jog1Rx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
                     } else {
                       yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
                     }
                     const j1dt = stepDt(ctx.obs);
+                    deadReckonLockSpatial(ctx.obs, jog1Ly, jog1Rx, j1dt, jog1Lx);
                     jog1 += j1dt;
                     relevelHorizonTotalSec += j1dt;
                     onFootNoVehicleSec += j1dt;
@@ -6446,14 +6583,19 @@
                     const nearWaterfrontBo = Boolean(
                       geoBo && (geoBo.waterAhead >= 0.30 || geoBo.waterLeft >= 0.35 || geoBo.waterRight >= 0.35)
                     );
+                    let boLx = 0.65 * walkSign, boLy = 1.0, boRx = 0.45;
                     if (nearWaterfrontBo) {
                       const inSign = geoBo.safeSign;
-                      const inLy = geoBo.waterAhead >= 0.32 ? 0.0 : -0.65;
-                      yield { lx: Number((0.85 * inSign).toFixed(2)), ly: inLy, rx: Number((0.42 * inSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_inland_pivot" };
+                      boLx = Number((0.85 * inSign).toFixed(2));
+                      boLy = geoBo.waterAhead >= 0.32 ? 0.0 : -0.65;
+                      boRx = Number((0.42 * inSign).toFixed(2));
+                      yield { lx: boLx, ly: boLy, rx: boRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_inland_pivot" };
                     } else {
-                      yield { lx: 0.65 * walkSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_backout" };
+                      yield { lx: boLx, ly: boLy, rx: boRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_backout" };
                     }
-                    bo += stepDt(ctx.obs);
+                    const bodt = stepDt(ctx.obs);
+                    deadReckonLockSpatial(ctx.obs, boLy, boRx, bodt, boLx);
+                    bo += bodt;
                   }
                   const hoodW0 = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                     ? ctx.obs.upperHoodLCR
@@ -6677,7 +6819,9 @@
                       stage: "on_foot",
                       tag: waTagNow,
                     };
-                    wa += stepDt(ctx.obs);
+                    const wadt = stepDt(ctx.obs);
+                    deadReckonLockSpatial(ctx.obs, sprintLy, sprintRx, wadt, sprintLx);
+                    wa += wadt;
                     // Early exit once cleanly vaulted onto open sunlit road with a real car visible!
                     if (
                       alleyVaultAttempts >= 1 &&

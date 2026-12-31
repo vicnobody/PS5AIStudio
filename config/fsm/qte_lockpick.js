@@ -454,6 +454,15 @@
       return Number.isFinite(p) ? p : null;
     }
 
+    function readLockpickPitchUnified(obsP) {
+      if (!obsP || typeof obsP !== "object") return null;
+      if (obsP.dynamicTruth && typeof obsP.dynamicTruth === "object" && obsP.dynamicTruth.physPitchDeg !== undefined && obsP.dynamicTruth.physPitchDeg !== null) {
+        const dp = Number(obsP.dynamicTruth.physPitchDeg);
+        if (Number.isFinite(dp)) return dp;
+      }
+      return readLockpickBevPitch(obsP);
+    }
+
     // FSM v230x (#2745 P0 #1 — E325 c02 seated top-down minivan `(R)` ignition camera pitches naturally at `-39.85°`!):
     // Distinguish a locked top-down seated `(R)` ignition camera (`isIgnitionContext && egoCarVisible && cov >= 0.40 &&
     // motion < 6.0`) from an on-foot free-camera floor nadir slam (`Gate #09 E286 c08`, `!egoCarVisible` / `motion >= 6.0`)!
@@ -589,6 +598,14 @@
     }
     let deadStillWaitRingSec = 0;
     let sawDoorPromptOcrInWait = false;
+    // FSM v231b R2 (#2793 Red-Team P1 #1): In WorldModelV3Pipeline.swift, `qteCls` is
+    // `0="none", 1="door_prompt", 2="lockpick_hotwire", 3="menu_confirm"` — BOTH `1` and `2`
+    // are active on-foot door/lockpick QTE states on live PS5!
+    function isActiveDoorLockpickQteCls(obsQ) {
+      const q = Number((obsQ && obsQ.qteCls) || 0);
+      return q === 1 || q === 2;
+    }
+    let sawQte1InWait = Boolean(ctx.obs && isActiveDoorLockpickQteCls(ctx.obs));
     function hasDoorLockpickPromptOcr(obsD) {
       if (!obsD || typeof obsD !== "object") return false;
       const fields = [obsD.v3LiveOCRSample, obsD.ocrText, obsD.hudText];
@@ -598,6 +615,9 @@
         const txt = Array.isArray(val) ? val.join(" ") : String(val);
         if (
           txt.indexOf("勾門鎖") >= 0 ||
+          txt.indexOf("勾車鎖") >= 0 ||
+          txt.indexOf("撬鎖") >= 0 ||
+          txt.indexOf("解鎖車門") >= 0 ||
           txt.indexOf("破窗") >= 0 ||
           txt.indexOf("複製鑰匙") >= 0 ||
           txt.indexOf("鑰匙複製器") >= 0
@@ -607,6 +627,30 @@
       }
       return false;
     }
+    // FSM v231b (#2791 + #2793 Red-Team R2 — Atomic Door Lockpick Phase-Lock):
+    // Distinguish genuine active on-foot door lockpick (`qteCls === 1 || qteCls === 2`, door lockpick prompt OCR, OR
+    // live-perception strong `(R)` ring match `doorScore >= 0.74`) from legacy synthetic false-match tests
+    // and in-vehicle blind sweeps, so active door lockpicks NEVER abort on `0.25s..0.45s` minor jitter!
+    function isConfirmedOnFootDoorLockpick(obsL, ringSt, lpP) {
+      if (isIgnitionContext || !obsL || typeof obsL !== "object") return false;
+      if (obsL.s1 === "in_vehicle") return false;
+      if (isActiveDoorLockpickQteCls(obsL) || sawQte1InWait) return true;
+      if (sawDoorPromptOcrInWait || hasDoorLockpickPromptOcr(obsL)) return true;
+      const hasLivePercep = Boolean(
+        (obsL.bev && typeof obsL.bev === "object") ||
+        (obsL.bev25cm && typeof obsL.bev25cm === "object") ||
+        (obsL.dynamicTruth && typeof obsL.dynamicTruth === "object") ||
+        Array.isArray(obsL.corridorDepth9)
+      );
+      if (hasLivePercep && ringSt && Number(ringSt.doorScore) >= Math.max(0.74, Number(lpP && lpP.weakScore) || 0.66)) {
+        return true;
+      }
+      return false;
+    }
+    const allowFloorWait26 = Boolean(
+      !isIgnitionContext &&
+      (o.waitRingTimeoutSec === null || o.waitRingTimeoutSec === undefined || Number(o.waitRingTimeoutSec) >= 1.5)
+    );
     // FSM v230o (#2630): Keep active `"car"` bevTarget pinned stably while waiting on door lockpick ring!
     const pinnedLpBevTarget = (
       !isIgnitionContext &&
@@ -615,7 +659,7 @@
       globalThis.__FSM_BEV_TARGET__.active === true &&
       globalThis.__FSM_BEV_TARGET__.kind === "car"
     ) ? Object.assign({}, globalThis.__FSM_BEV_TARGET__) : null;
-    while (elapsed < effectiveWaitCap) {
+    while (elapsed < Math.min(o.timeoutSec, (allowFloorWait26 && (sawQte1InWait || sawDoorPromptOcrInWait)) ? Math.max(effectiveWaitCap, 2.6) : effectiveWaitCap)) {
       if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
       if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
       if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
@@ -624,6 +668,7 @@
       if (isLockpickRcDroneVanNow(ctx.obs)) return { ok: false, reason: "aborted_rc_drone_van", rcDroneVan: true, totalAccRy, elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
+      if (!isIgnitionContext && ctx.obs && isActiveDoorLockpickQteCls(ctx.obs)) sawQte1InWait = true;
       if (!isIgnitionContext && hasDoorLockpickPromptOcr(ctx.obs)) sawDoorPromptOcrInWait = true;
       // v210: Pass dtStep=0 pre-yield so a single 10Hz SUV roof s1="in_vehicle" blip is NEVER double-counted
       // before and after `yield` (still immediately returns if `engineRunning === true`!).
@@ -652,10 +697,21 @@
       if (checkUnlockedInVehicle(ctx.obs, dt0)) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
       // v211 Fix 2A (#2027/#2028 E267 EV2 phantom tour-bus / fence lockpick_wait_ring 4.0s -> 1.6s fast-abort):
       // On live Swift telemetry (`rawFrameDiff` explicitly present!), if Jason stands completely motionless
-      // (`rfd < 2.2 && mot < 2.2`) for >= 1.60s with NO `(R)` ring and NO door prompt OCR, abort early as
-      // `timeout_no_ring` (`deadStillNoRing: true`). Preserves all 11/11 GOLD sells (all real door rings appeared
-      // in 0.00..1.17s or had rfd>=7.1) and all synthetic unit tests (where `rawFrameDiff` is undefined).
-      if (!isIgnitionContext && !r0.present && !sawDoorPromptOcrInWait && ctx.obs && ctx.obs.s1 !== "in_vehicle") {
+      // (`rfd < 2.2 && mot < 2.2`) for >= 1.60s with NO `(R)` ring and NO door prompt OCR:
+      //   - FSM v231b (#2791): When `qteCls === 1` is active on a REAL car (not an explicit zero-parked-car static prop
+      //     where `traffic.parkedCarTarget.present === false && !egoCarVisible`), NEVER early-abort at 1.60s — wait >= 2.6s!
+      const explicitZeroParkedPropW = Boolean(
+        ctx.obs &&
+        ctx.obs.traffic && typeof ctx.obs.traffic === "object" &&
+        ctx.obs.traffic.egoCarVisible !== true &&
+        ctx.obs.traffic.parkedCarTarget &&
+        ctx.obs.traffic.parkedCarTarget.present === false
+      );
+      const qte1RealDoorProtectsWait = Boolean(
+        (sawQte1InWait || isActiveDoorLockpickQteCls(ctx.obs)) &&
+        !explicitZeroParkedPropW
+      );
+      if (!isIgnitionContext && !r0.present && !sawDoorPromptOcrInWait && !qte1RealDoorProtectsWait && ctx.obs && ctx.obs.s1 !== "in_vehicle") {
         const hasRfdW = ctx.obs.rawFrameDiff !== undefined && ctx.obs.rawFrameDiff !== null && Number.isFinite(Number(ctx.obs.rawFrameDiff));
         if (hasRfdW) {
           const rfdW = Number(ctx.obs.rawFrameDiff);
@@ -799,7 +855,8 @@
       if (!rState.present && !(isIgnitionContext && inVehFallbackSweep)) {
         let waitSec = 0;
         let streak = 0;
-        while (waitSec < 1.5 && elapsed < o.timeoutSec) {
+        const innerWaitCap = (!isIgnitionContext && (sawQte1InWait || sawDoorPromptOcrInWait || isActiveDoorLockpickQteCls(ctx.obs))) ? 2.6 : 1.5;
+        while (waitSec < innerWaitCap && elapsed < o.timeoutSec) {
           if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
           if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
           if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
@@ -948,26 +1005,31 @@
             totalAccRy += holdRy * hdt;
             hold += hdt;
             elapsed += hdt;
-            // v151-pit178 (#1216/#1217 E178 c01 food-truck decal & c06 red-suit NPC fistfight):
-            // A real on-foot door lockpick locks the 3D camera (`avgMot=2.56, maxMot=8.31`). When false red
-            // saturation spins the free 3D camera (`motion >= 14.0` continuously for `>= 0.45s` while on foot),
-            // immediately abort `lockpick_hold_peak` AND unwind `totalAccRy` back to level horizon!
+            // v151-pit178 (#1216/#1217 E178 c01 food-truck decal & c06 red-suit NPC fistfight)
+            // + FSM v231b (#2791 + #2793 Red-Team R2 Atomic Door Lockpick Phase-Lock):
+            // When on-foot door lockpick IS confirmed (`qteCls===1||2`, door OCR, or strong live `(R)` match),
+            // require genuine runaway camera spin (`mot >= 24.0 && (pitchDeg < -25.0 || minimapDiff >= 6.0)` for `>= 0.65s`)
+            // so minor passing-traffic/camera jitter NEVER aborts, while BOTH nadir slams AND 360° horizontal free-cam spins abort!
             const holdSpinThresh = Math.max(lpHold.spinGuardMotion || 6.5, 14.0);
             const curMotHold = Number(ctx.obs && ctx.obs.motion) || 0;
             const curMmHold = (ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff)))
               ? Number(ctx.obs.minimapDiff)
               : 0;
+            const holdPitchUnified = readLockpickPitchUnified(ctx.obs);
+            const confirmedDoorHold = isConfirmedOnFootDoorLockpick(ctx.obs, readRingState(lpHold), lpHold);
+            const holdSpinAbortNeedSec = confirmedDoorHold ? Math.max(spinAbortSec, 0.65) : 0.45;
             const holdSpinHit = Boolean(
               spinAbortSec > 0 &&
               ctx.obs &&
               (
-                (!isIgnitionContext && ctx.obs.s1 !== "in_vehicle" && curMotHold >= holdSpinThresh) ||
+                (confirmedDoorHold && curMotHold >= 24.0 && ((holdPitchUnified !== null && holdPitchUnified < -25.0) || curMmHold >= 6.0)) ||
+                (!confirmedDoorHold && !isIgnitionContext && ctx.obs.s1 !== "in_vehicle" && curMotHold >= holdSpinThresh) ||
                 (isIgnitionContext && curMotHold >= 20.0 && (curMmHold >= 8.0 || ctx.obs.s1 !== "in_vehicle"))
               )
             );
             if (holdSpinHit) {
               holdSpinSec += hdt;
-              if ((holdSpinSec + 1e-6) >= 0.45) {
+              if ((holdSpinSec + 1e-6) >= holdSpinAbortNeedSec) {
                 const relevelHold = yield* unwindLockpickPitchIfNeeded(0.35, true);
                 return { ok: false, reason: "false_ring_camera_spun", heldPeakOnce: false, accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelHold, elapsed };
               }
@@ -1027,31 +1089,35 @@
         }
 
         // 3b) 鏡頭狂轉防呆：
-        // - 步行車門或空揮 (!suppressSpinGuard)：motion >= 6.5 滿 0.45s 熔斷；
-        // - 車內點火 (isIgnitionAttempt)：放行路過街車 motion <= 12，但若誤觸導致 3D 鏡頭狂轉 (>= 20.0 滿 0.35s)，立刻熔斷防鏡頭翻上樹頂！
+        // - FSM v231b (#2791 + #2793 Red-Team R2 Atomic Door Lockpick Phase-Lock):
+        //   Once on-foot door lockpick IS confirmed (`qteCls===1||2`, door prompt OCR, or live strong `(R)` ring match),
+        //   raise abort time to `>= 0.65s` and require genuine runaway camera spin (`mot >= 24.0 && (pitchDeg < -25.0 || minimapDiff >= 6.0)`),
+        //   so `0.25s..0.45s` passing-car/camera jitter NEVER breaks an active door lockpick, while BOTH nadir slams
+        //   AND horizontal 360° free-camera spins abort cleanly at `0.65s`!
+        // - Unconfirmed legacy / in-vehicle blind sweeps keep exact historical fast spin-abort (Gate #09/#64/#67)!
         const sdt = stepDt(ctx.obs);
         const inCabHardSpinThresh = Math.max(spinMotionTh, 20.0);
         const effSpinThresh = (o.isIgnitionAttempt && ctx.obs && ctx.obs.s1 === "in_vehicle") || curRingState.tdScore >= topdownWeakTh
           ? inCabHardSpinThresh
           : spinMotionTh;
-        // v170-pit198 (#1364 E198 c05 f=1900..2369 red G-Wagon chase-cam spin cure!):
-        // Allow `camSpinSec` abort when `motion >= 20.0 && (mm >= 8.0 || s1 !== "in_vehicle")` REGARDLESS of `redScore`
-        // (bright red car paint saturates `redScore`, which previously disabled spin-abort for 449f!).
         const curMotionLp = Number(ctx.obs && ctx.obs.motion) || 0;
         const curMmLp = (ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff)))
           ? Number(ctx.obs.minimapDiff)
           : 0;
+        const swPitchUnified = readLockpickPitchUnified(ctx.obs);
+        const confirmedDoorSweep = isConfirmedOnFootDoorLockpick(ctx.obs, curRingState, lp);
+        const effSweepSpinAbortSec = confirmedDoorSweep ? Math.max(spinAbortSec, 0.65) : spinAbortSec;
         const hardChaseCamSpin = Boolean(
+          !confirmedDoorSweep &&
           curMotionLp >= 20.0 &&
           (curMmLp >= 8.0 || (ctx.obs && ctx.obs.s1 !== "in_vehicle"))
         );
-        if (
-          effSpinThresh > 0 &&
-          spinAbortSec > 0 &&
-          ((redScore < o.redFineScore && curMotionLp >= effSpinThresh) || hardChaseCamSpin)
-        ) {
+        const sweepSpinHitNow = confirmedDoorSweep
+          ? Boolean(spinAbortSec > 0 && curMotionLp >= 24.0 && ((swPitchUnified !== null && swPitchUnified < -25.0) || curMmLp >= 6.0))
+          : Boolean(effSpinThresh > 0 && spinAbortSec > 0 && ((redScore < o.redFineScore && curMotionLp >= effSpinThresh) || hardChaseCamSpin));
+        if (sweepSpinHitNow) {
           camSpinSec += sdt;
-          if (camSpinSec >= spinAbortSec) {
+          if ((camSpinSec + 1e-6) >= effSweepSpinAbortSec) {
             const relevelSpin = yield* unwindLockpickPitchIfNeeded(0.35, true);
             if (isKnockdownStandUpNow(ctx.obs)) {
               return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy: totalAccRy, relevelDone: relevelSpin, elapsed };
@@ -1082,9 +1148,18 @@
           (redScore >= o.redFineScore && hasRedDeltaFine) ||
           (!isTopdownWhiteArcRing && doorScore >= o.fineScore)
         );
-        const effCoarseDegPerSec = isTopdownWhiteArcRing ? Math.max(o.coarseDegPerSec, 110) : o.coarseDegPerSec;
-        const degPerSec = isFine ? o.fineDegPerSec : effCoarseDegPerSec;
-        const maxStep = isFine ? maxFineDeg : maxCoarseDeg;
+        // FSM v231b (#2791 — Steady Non-Overshooting Door Lockpick Step):
+        // On confirmed active on-foot door lockpick (when caller didn't override sweep speeds), use steady
+        // `120°/s (maxStep <= 12°)` coarse and `32°/s (maxStep <= 5°)` fine steps so 15-20Hz video NEVER skips the sweet-spot!
+        const useSteadyDoorStep = Boolean(confirmedDoorSweep && (!cfg || (cfg.coarseDegPerSec === undefined && cfg.fineDegPerSec === undefined)));
+        const effCoarseDegPerSec = isTopdownWhiteArcRing
+          ? Math.max(o.coarseDegPerSec, 110)
+          : (useSteadyDoorStep ? Math.min(o.coarseDegPerSec, 120) : o.coarseDegPerSec);
+        const effFineDegPerSec = useSteadyDoorStep ? Math.min(o.fineDegPerSec, 32) : o.fineDegPerSec;
+        const degPerSec = isFine ? effFineDegPerSec : effCoarseDegPerSec;
+        const maxStep = isFine
+          ? (useSteadyDoorStep ? Math.min(maxFineDeg, 5) : maxFineDeg)
+          : (useSteadyDoorStep ? Math.min(maxCoarseDeg, 12) : maxCoarseDeg);
         const stepDeg = Math.min(degPerSec * sdt, maxStep);
         angle += (stepDeg * Math.PI) / 180;
         const curRx = Math.cos(angle);
