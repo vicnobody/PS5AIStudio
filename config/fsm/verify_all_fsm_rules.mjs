@@ -40408,6 +40408,128 @@ test("FSM v232g (#2917 E336 Luxury SUV/Sedan Oversized Exemption + Wanted Blue-F
   }
 });
 
+test("FSM v232h (#2933 E337 Seated Engine-Off Ignition Rescue + Post-3b switch_seat Latch + >=2.2s Peak Hold + Dry waterLeft=0.036): (1) switch_seat arms 12s cross-slice latch routing straight to 3d (R) ignition + r2=0.55 crank (0 mouse_maze, 0 self-eject tri), (2) sustained high egoCov>=0.60 seated engine-off rescues via 3d ignition + r2 crank without triangle eject while standing protagonist & door OCR stay 100% safe, (3) qte_lockpick ignition peak hold >=2.2s, (4) dry-road waterLeft=0.036 vetoed while canal waterRight=0.786 preserved", () => {
+  // (1) switch_seat arms __FSM_POST_SWITCH_SEAT_IGNITION_SEC__=12.0 & steal_car skips triangle -> 3d ignition + r2=0.55 crank
+  {
+    let swM = 0;
+    const hSw = createHost({ matcher: (_roi, sig) => (sig && sig.id === "switch_seat_dpad_left_v1" ? (swM++ < 1 ? 0.85 : 0.10) : 0.0) });
+    hSw.start("switch_seat", { allowStaleOnFoot: true, pressSec: 0.10, settleSec: 0.10 });
+    let doneSw = false;
+    for (let i = 0; i < 60; i++) {
+      const r = hSw.tick(makeObs({ dt: 0.05, s1: "on_foot", motion: 0.1 }));
+      if (r.done) { doneSw = Boolean(r.result && r.result.ok === true); break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.equal(doneSw, true);
+    assert.ok(Number(hSw.sandbox.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) >= 10.0);
+
+    hSw.start("steal_car", { justDockedAtDoor: true, skipWake: false, lockpick: { timeoutSec: 1.0 } });
+    let tri = 0, ign = 0, crankR2 = 0;
+    for (let i = 0; i < 80; i++) {
+      const r = hSw.tick(makeObs({ dt: 0.05, s1: "on_foot", engineRunning: false, motion: 0.1, minimapDiff: 0.1, flowMagMean: 0.001, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0, physBestOpenSteer: 0 }, traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false }, cars: [] } }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) tri++;
+      if (String(r.action.tag || "").startsWith("lockpick_")) ign++;
+      if (r.action.tag === "pos:seated_vehicle_probe_fwd" && Number(r.action.r2 || 0) >= 0.50) crankR2++;
+    }
+    assert.equal(tri, 0, "post-switch_seat must emit 0 self-eject triangle ticks");
+    assert.ok(ign >= 10, `post-switch_seat must run 3d ignition, got ${ign}`);
+    assert.ok(crankR2 >= 10, `post-switch_seat must run r2=0.55 crank probe, got ${crankR2}`);
+  }
+
+  // (2) Seated high-egoCov (>=0.65) engine-off rescue vs standing-beside-car negative safety
+  {
+    const baseSeated = makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 1, vehFrac: 0.15, roadFrac: 0.16, motion: 0.02, minimapDiff: 0.08, flowMagMean: 0.002, v3LiveOCRSample: [],
+      dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0, physBestOpenSteer: 0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.74, parkedCarTarget: { present: false }, cars: [] },
+    });
+    const hSe = createHost({ matcher: () => 0.0 });
+    hSe.start("steal_car", { justDockedAtDoor: true, skipWake: false, lockpick: { timeoutSec: 1.0 } });
+    let tri = 0, ign = 0, r2 = 0;
+    for (let i = 0; i < 80; i++) {
+      const r = hSe.tick(baseSeated);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) tri++;
+      if (String(r.action.tag || "").startsWith("lockpick_")) ign++;
+      if (r.action.tag === "pos:seated_vehicle_probe_fwd" && Number(r.action.r2 || 0) >= 0.50) r2++;
+    }
+    assert.equal(tri, 0, "high-egoCov seated engine-off must emit 0 triangle self-ejects");
+    assert.ok(ign >= 10 && r2 >= 10, `expected 3d ignition + r2 crank, got ign=${ign}, r2=${r2}`);
+
+    const hProtag = createHost({ matcher: () => 0.0 });
+    hProtag.start("steal_car", { justDockedAtDoor: true, skipWake: true, holdTriSec: 0.25 });
+    const rP = hProtag.tick(Object.assign({}, baseSeated, { protagonistStandingVisible: true }));
+    assert.equal(rP.action.tag, "steal_hold_tri");
+
+    const hOcr = createHost({ matcher: () => 0.0 });
+    hOcr.start("steal_car", { justDockedAtDoor: true, skipWake: true, holdTriSec: 0.25 });
+    const rO = hOcr.tick(Object.assign({}, baseSeated, { v3LiveOCRSample: ["△ 勾門鎖"] }));
+    assert.equal(rO.action.tag, "steal_hold_tri");
+  }
+
+  // (3) qte_lockpick ignition peak hold >= 2.2s
+  {
+    let ht = 0;
+    const hLp = createHost({
+      matcher: (_roi, sig) => {
+        if (sig && sig.id === "lockpick_r_ring_v1") return 0.78;
+        if (sig && sig.id === "lockpick_hot_red_v1") return ht < 46 ? 0.75 : 0.05;
+        return 0.0;
+      },
+    });
+    hLp.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, timeoutSec: 8.0 });
+    for (let i = 0; i < 120; i++) {
+      const r = hLp.tick(makeObs({ dt: 0.05, s1: "on_foot", engineRunning: false, motion: 0.1, traffic: { egoCarVisible: true, egoCarCoverage: 0.74 } }));
+      if (r.done) break;
+      if (r.action.tag === "lockpick_hold_peak") ht++;
+      else if (ht > 0) break;
+    }
+    assert.ok(ht * 0.05 >= 2.2, `ignition peak hold must last >= 2.2s, got ${(ht * 0.05).toFixed(2)}s`);
+  }
+
+  // (4) Dry-road waterLeft=0.036 micro-glitch vetoed (<=0.05) while canal waterRight=0.786 preserved
+  {
+    const hW = createHost({ matcher: () => 0.0 });
+    const S = hW.sandbox.__FSM_SURVIVAL_SF__;
+    S.isInWaterNow(makeObs({ dt: 0.05, s1: "on_foot", waterFrac: 0.0, bev: { waterCells: 0 }, minimapGeo: { landConf: 0.98, roadAhead: 1.0, waterAhead: 0, waterLeft: 0, waterRight: 0 } }), hW.ctx);
+    assert.equal(S.isInWaterNow(makeObs({ dt: 0.05, s1: "in_water", waterFrac: 0.0, bev: { waterCells: 0 }, dynamicTruth: { physInWater: true, physSeatedInCar: false }, minimapGeo: { landConf: 0.98, roadAhead: 1.0, waterAhead: 0, waterLeft: 0.036, waterRight: 0 } }), hW.ctx), false);
+    const hCn = createHost({ matcher: () => 0.0 });
+    assert.equal(hCn.sandbox.__FSM_SURVIVAL_SF__.isInWaterNow(makeObs({ dt: 0.05, s1: "in_water", waterFrac: 0.0, bev: { waterCells: 0 }, dynamicTruth: { physInWater: true, physSeatedInCar: false }, minimapGeo: { landConf: 0.982, roadAhead: 0.533, waterAhead: 0.433, waterLeft: 0.167, waterRight: 0.786 } }), hCn.ctx), true);
+  }
+
+  // (5) Red-Team R2 #2938 Proofs: switch_seat failure 0-leak + 1-frame protag dropout 0.80s debounce breaks cleanly into triangle!
+  {
+    const hSwFail = createHost({ matcher: (_roi, sig) => (sig && sig.id === "switch_seat_dpad_left_v1" ? 0.85 : 0.0) });
+    hSwFail.start("switch_seat", { allowStaleOnFoot: true, maxAttempts: 1, pressSec: 0.10, settleSec: 0.10 });
+    let fReason = "";
+    for (let i = 0; i < 80; i++) {
+      const r = hSwFail.tick(makeObs({ dt: 0.05, s1: "on_foot", motion: 0.1 }));
+      if (r.done) { fReason = String(r.result && r.result.reason || ""); break; }
+    }
+    assert.equal(fReason, "switch_seat_max_attempts");
+    assert.equal(Number(hSwFail.sandbox.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ || 0), 0, "switch_seat failure must NOT leak post-switch_seat latch");
+
+    const hDrp = createHost({ matcher: () => 0.0 });
+    hDrp.start("steal_car", { justDockedAtDoor: true, skipWake: false, holdTriSec: 0.25 });
+    let drpTri = 0, drpSw = 0;
+    for (let i = 0; i < 30; i++) {
+      const r = hDrp.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0, motion: 0.05, minimapDiff: 0.05, flowMagMean: 0.001,
+        protagonistStandingVisible: i >= 1,
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0, physBestOpenSteer: 0 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.66, parkedCarTarget: { present: true, dist: 0.05, area: 0.10, isSedanCandidate: true }, cars: [] },
+      }));
+      if (r.done) break;
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) drpTri++;
+      if (r.action.tag === "lockpick_sweep") drpSw++;
+    }
+    assert.ok(drpTri >= 4 && drpSw === 0, `1-frame protag dropout must break debounce into triangle, got tri=${drpTri}, sw=${drpSw}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

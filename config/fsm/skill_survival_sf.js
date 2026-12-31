@@ -828,7 +828,7 @@
     );
     const recentDryRoadFlashF = Boolean(
       recentDryRoadAheadSec > 0.0 &&
-      (mgWMaxF <= 0.01 || mgRoadF < 0.15 || all1WaterFlashF)
+      (mgWMaxF <= 0.05 || mgRoadF < 0.15 || all1WaterFlashF)
     );
     if (!all1WaterFlashF && !recentDryRoadFlashF) return false;
     const oF = (opts && typeof opts === "object") ? opts : {};

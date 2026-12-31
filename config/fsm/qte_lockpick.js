@@ -292,6 +292,7 @@
       ? Boolean(o.exitOnInVehicle)
       : (!startedInVehicle && o.isIgnitionAttempt !== true);
     const isIgnitionContext = Boolean(!exitOnInVehicle || o.isIgnitionAttempt);
+    const explicitHoldSecCfg = Boolean(cfg && cfg.holdSec !== undefined && cfg.holdSec !== null);
     const isKeyCloneContext = Boolean(o.isKeyCloneAttempt);
     // v194 (E225 c11[3023..3116] & c14): Never enter in-cab ignition sweep once the vehicle has physically
     // moved (`__FSM_VEHICLE_EVER_MOVED__ === true`), unless explicit `qteCls === 2` proves a real (R) QTE!
@@ -1121,7 +1122,12 @@
               return { ok: false, reason: "key_clone_prompt_interrupt", keyClonePromptDetected: true, heldPeakOnce: false, accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relKcH, elapsed };
             }
             const lpHold = getLiveLockpickParams(o);
-            const liveHoldSec = lpHold.holdSec;
+            // FSM v232h (#2933 E337 P0 #1B — c06 t=9.29s premature 1.44s ignition peak hold exit cure!):
+            // In ignition mode (`isIgnitionContext: true`), hold peak steadily for the full >= 2.2s ignition
+            // cycle (unless caller explicitly supplied a shorter test `cfg.holdSec`) so the engine cranks!
+            const liveHoldSec = (isIgnitionContext && !explicitHoldSecCfg)
+              ? Math.max(lpHold.holdSec, 2.2)
+              : lpHold.holdSec;
             const liveMinIgnHold = Math.min(minIgnHold, liveHoldSec);
             const maxHold = Math.max(liveHoldSec, Number(o.maxHotHoldSec) || 3.5);
             if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;

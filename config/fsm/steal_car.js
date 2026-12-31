@@ -1410,12 +1410,197 @@
       }
     }
 
+    // FSM v232h R2 (#2933/#2938 E337 P0 #1A & #1B — Seated Engine-Off High-`egoCov` & Post-`3b` `switch_seat` No-Self-Eject Guard):
+    // 1:1 exterior door OCR parity with `BEV V3.8s` (`門鎖`/`鑰匙複製`/`打開`/`關閉`/`引擎蓋`/`後車廂`/`lockpick`/`break window`),
+    // plus clean `0.80s` neutral debounce hold on cold `steal_car` entry (ZERO 1-frame `egoCov>=0.65` hijack when standing outside!).
+    function hasDoorExteriorPromptStealGuard(obsDe) {
+      if (!obsDe || typeof obsDe !== "object") return false;
+      if (hasAnyDoorPromptOcrEntry(obsDe)) return true;
+      const fieldsDe = [obsDe.v3LiveOCRSample, obsDe.ocrText, obsDe.hudText];
+      for (let fi = 0; fi < fieldsDe.length; fi++) {
+        const valDe = fieldsDe[fi];
+        if (!valDe) continue;
+        const txtDe = Array.isArray(valDe) ? valDe.join(" ") : String(valDe);
+        const lowDe = txtDe.toLowerCase();
+        if (
+          txtDe.indexOf("門鎖") >= 0 ||
+          txtDe.indexOf("鑰匙複製") >= 0 ||
+          txtDe.indexOf("钥匙复制") >= 0 ||
+          txtDe.indexOf("打開") >= 0 ||
+          txtDe.indexOf("關閉") >= 0 ||
+          txtDe.indexOf("引擎蓋") >= 0 ||
+          txtDe.indexOf("後車廂") >= 0 ||
+          lowDe.indexOf("lockpick") >= 0 ||
+          lowDe.indexOf("break window") >= 0
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function isSeatedEngineOffHighEgoStealFrame(obsSe) {
+      if (!obsSe || typeof obsSe !== "object" || obsSe.s1 !== "on_foot") return false;
+      if (obsSe.protagonistStandingVisible === true) return false;
+      if (hasDoorExteriorPromptStealGuard(obsSe)) return false;
+      const trSe = (obsSe.traffic && typeof obsSe.traffic === "object") ? obsSe.traffic : null;
+      if (!trSe || trSe.egoCarVisible !== true || (Number(trSe.egoCarCoverage) || 0) < 0.60) return false;
+      const hasMmSe = obsSe.minimapDiff !== undefined && obsSe.minimapDiff !== null && Number.isFinite(Number(obsSe.minimapDiff));
+      const hasFlSe = obsSe.flowMagMean !== undefined && obsSe.flowMagMean !== null && Number.isFinite(Number(obsSe.flowMagMean));
+      const motSe = Number(obsSe.motionEma !== undefined && obsSe.motionEma !== null ? obsSe.motionEma : obsSe.motion) || 0;
+      return Boolean((!hasMmSe || Number(obsSe.minimapDiff) < 0.50) && (!hasFlSe || Number(obsSe.flowMagMean) < 0.018) && motSe < 1.2);
+    }
+
+    function* runSeatedEngineOffIgnitionRescueSteal() {
+      const lpIgnRes = yield* ctx.call("qte_lockpick", Object.assign(
+        {
+          isIgnitionAttempt: true,
+          exitOnInVehicle: false,
+          allowBlindIgnitionSweep: true,
+          waitRingTimeoutSec: 0.45,
+          timeoutSec: Math.min(8.5, Number(o.breakWindowIgnitionTimeoutSec) || 8.5),
+        },
+        o.lockpick || {}
+      ));
+      const lpIgnEl = (lpIgnRes && Number.isFinite(Number(lpIgnRes.elapsed)) && Number(lpIgnRes.elapsed) > 0)
+        ? Number(lpIgnRes.elapsed)
+        : 0.0;
+      if (lpIgnEl > 0.0 && Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0) {
+        globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = Math.max(0.0, Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) - lpIgnEl);
+      }
+      let crankMoved = Boolean(lpIgnRes && lpIgnRes.ok === true);
+      let crankT = 0.0;
+      let crankMoveSec = 0.0;
+      while (
+        crankT < 1.20 &&
+        ctx.obs &&
+        ctx.obs.s1 !== "menu" &&
+        ctx.obs.s1 !== "map" &&
+        ctx.obs.s1 !== "in_water" &&
+        ctx.obs.protagonistStandingVisible !== true &&
+        !hasDoorExteriorPromptStealGuard(ctx.obs)
+      ) {
+        const dtCr = (ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object") ? ctx.obs.dynamicTruth : null;
+        const crankLx = (dtCr && Number.isFinite(Number(dtCr.physBestOpenSteer)))
+          ? Math.max(-1.0, Math.min(1.0, Number(dtCr.physBestOpenSteer)))
+          : 0.0;
+        const crankAct = {
+          lx: crankLx,
+          ly: 0,
+          rx: 0,
+          ry: 0,
+          r2: 0.55,
+          l2: 0,
+          buttons: [],
+          stage: "driving",
+          tag: "pos:seated_vehicle_probe_fwd",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(crankAct, "5a");
+        }
+        yield crankAct;
+        const cdt = stepDt(ctx.obs);
+        crankT += cdt;
+        const curCr = ctx.obs || {};
+        const dtPostCr = (curCr.dynamicTruth && typeof curCr.dynamicTruth === "object") ? curCr.dynamicTruth : null;
+        if (
+          curCr.engineRunning === true ||
+          (dtPostCr && (dtPostCr.physEngineActive === true || (dtPostCr.physSeatedInCar === true && dtPostCr.physMoving === true))) ||
+          updateSeatedDebounce(curCr, cdt) ||
+          checkSeatedNow(curCr)
+        ) {
+          crankMoved = true;
+          break;
+        }
+        const hasMmCr = curCr.minimapDiff !== undefined && curCr.minimapDiff !== null && Number.isFinite(Number(curCr.minimapDiff));
+        const hasFlCr = curCr.flowMagMean !== undefined && curCr.flowMagMean !== null && Number.isFinite(Number(curCr.flowMagMean));
+        if ((hasMmCr && Number(curCr.minimapDiff) >= 2.0) || (hasFlCr && Number(curCr.flowMagMean) >= 0.025)) {
+          crankMoveSec += cdt;
+          if (crankMoveSec >= 0.20) {
+            crankMoved = true;
+            break;
+          }
+        }
+      }
+      if (crankMoved) {
+        globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+        globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+        return {
+          ok: true,
+          reason: "car_stolen",
+          hotwired: true,
+          seatedEngineOffRescued: true,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+          lockpick: lpIgnRes,
+        };
+      }
+      return {
+        ok: false,
+        reason: "seated_engine_off_ignition_retry",
+        seatedEngineOffRescued: true,
+        triAttempted: false,
+        canceledLockpickUI: false,
+        brokeWindow: false,
+        lockpick: lpIgnRes,
+      };
+    }
+
+    const hasLiveDynTruthSteal = Boolean(
+      ctx.obs && ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object"
+    );
+    if (
+      !globalShadow &&
+      !checkSeatedNow(ctx.obs) &&
+      ctx.obs &&
+      ctx.obs.s1 === "on_foot" &&
+      ctx.obs.protagonistStandingVisible !== true &&
+      !hasDoorExteriorPromptStealGuard(ctx.obs)
+    ) {
+      if (
+        Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0 ||
+        Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) >= 1.5
+      ) {
+        return yield* runSeatedEngineOffIgnitionRescueSteal();
+      }
+      // FSM v232h R2 (#2938 Proof #4): Replace 0.0s 1-frame `egoCov >= 0.65` hijack with a clean `0.80s`
+      // neutral debounce hold (0 triangle, 0 stick): immediately breaks into normal `steal_wake_cam`/`steal_hold_tri`
+      // if `protagonistStandingVisible`, door OCR, `egoCov < 0.60`, or motion >= 1.2 returns on ANY tick!
+      if (toggles.doorLockpickQTE && hasLiveDynTruthSteal && isSeatedEngineOffHighEgoStealFrame(ctx.obs)) {
+        let debSec = 0.0;
+        let debBroken = false;
+        while (debSec < 0.80 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
+          if (!isSeatedEngineOffHighEgoStealFrame(ctx.obs)) {
+            globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+            debBroken = true;
+            break;
+          }
+          yield withPinnedStealTarget({ lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:seated_engine_off_debounce" });
+          const ddt = stepDt(ctx.obs);
+          debSec += ddt;
+          globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = (Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) || 0.0) + ddt;
+          updateSeatedDebounce(ctx.obs, ddt);
+        }
+        if (!debBroken && !checkSeatedNow(ctx.obs) && debSec >= 0.80 && isSeatedEngineOffHighEgoStealFrame(ctx.obs)) {
+          return yield* runSeatedEngineOffIgnitionRescueSteal();
+        }
+      }
+    }
+
     // Phase 1: steal_wake_cam (0.25s tap triangle + 1.2s wait; skipped via cfg.skipWake OR when △ door prompt qteCls===1 is already awake)
     const promptAlreadyAwake = Number(ctx.obs && ctx.obs.qteCls) === 1;
     let maxDoorApproachMotion = 0;
     if (!o.skipWake && !promptAlreadyAwake && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
       let t = 0;
       while (t < o.wakeTapSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+        if (isSeatedEngineOffHighEgoStealFrame(ctx.obs)) {
+          globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = (Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) || 0.0) + stepDt(ctx.obs);
+          if (Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) >= 1.5) {
+            return yield* runSeatedEngineOffIgnitionRescueSteal();
+          }
+        } else {
+          globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+        }
         yield withPinnedStealTarget({ buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" });
         const dt = stepDt(ctx.obs);
         t += dt;
@@ -1505,6 +1690,14 @@
     if (!skipLockpickForBreakWindow && !checkSeatedNow(ctx.obs)) {
       let t = 0;
       while (!checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+        if (!globalShadow && toggles.doorLockpickQTE && ctx.obs && ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object" && isSeatedEngineOffHighEgoStealFrame(ctx.obs)) {
+          globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = (Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) || 0.0) + stepDt(ctx.obs);
+          if (Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) >= 1.5) {
+            return yield* runSeatedEngineOffIgnitionRescueSteal();
+          }
+        } else if (ctx.obs && !isSeatedEngineOffHighEgoStealFrame(ctx.obs)) {
+          globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+        }
         const liveStealOv = getLiveStealParams();
         const baseTriHoldSec = (liveStealOv && liveStealOv.triHoldSec !== undefined && Number.isFinite(Number(liveStealOv.triHoldSec)))
           ? Math.max(0.05, Number(liveStealOv.triHoldSec))

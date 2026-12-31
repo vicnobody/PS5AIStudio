@@ -113,12 +113,17 @@
       const obs0 = ctx.obs || {};
       const s1 = String(obs0.s1 || obs0.s1State || "unknown");
       if (s1 === "menu" || (!allowStaleOnFoot && s1 !== "in_vehicle" && s1 !== "unknown")) {
+        globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+        globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
         return { ok: false, reason: "left_vehicle", attempts: attempts };
       }
 
       const params = getLiveParams(cfg);
       const scoreBefore = matchSwitchSeatScore(ctx);
       if (attempts > 0 && scoreBefore < params.clearScore) {
+        // FSM v232h (#2933 E337 P0 #1A): Jason is guaranteed seated in the driver's seat after `3b` switch_seat!
+        globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 12.0;
+        globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
         return { ok: true, reason: "seat_switched", attempts: attempts, finalScore: scoreBefore };
       }
       if (attempts === 0 && !(cfg && cfg.skipInitialCheck) && scoreBefore < params.matchScore) {
@@ -136,11 +141,13 @@
         const curObs = ctx.obs || {};
         const curS1 = String(curObs.s1 || curObs.s1State || "unknown");
         if (curS1 === "menu") {
+          globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+          globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
           return { ok: false, reason: "left_vehicle", attempts: attempts };
         }
         const dt = Math.max(0.005, Math.min(0.1, Number(curObs.dt) || 1 / 60));
         pressElapsed += dt;
-        yield {
+        const swPressAct = {
           lx: 0,
           ly: 0,
           rx: 0,
@@ -151,6 +158,10 @@
           stage: "switch_seat",
           tag: "pos:switch_seat_press_" + btn,
         };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(swPressAct, "3b");
+        }
+        yield swPressAct;
       }
 
       // Step 2: Neutral wait for seat-shuffle animation to finish
@@ -160,11 +171,15 @@
         const curObs = ctx.obs || {};
         const curS1 = String(curObs.s1 || curObs.s1State || "unknown");
         if (curS1 === "menu") {
+          globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+          globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
           return { ok: false, reason: "left_vehicle", attempts: attempts };
         }
         if (!allowStaleOnFoot && curS1 !== "in_vehicle" && curS1 !== "unknown") {
           nonVehFrames++;
           if (nonVehFrames >= 5) {
+            globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+            globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
             return { ok: false, reason: "left_vehicle", attempts: attempts };
           }
         } else {
@@ -192,10 +207,15 @@
 
       const scoreAfter = matchSwitchSeatScore(ctx);
       if (scoreAfter < params.clearScore) {
+        // FSM v232h (#2933 E337 P0 #1A): Jason is guaranteed seated in the driver's seat after `3b` switch_seat!
+        globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 12.0;
+        globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
         return { ok: true, reason: "seat_switched", attempts: attempts, finalScore: scoreAfter };
       }
     }
 
+    globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+    globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
     return {
       ok: false,
       reason: "switch_seat_max_attempts",

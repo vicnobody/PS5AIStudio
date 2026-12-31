@@ -16467,6 +16467,286 @@ function runFixture78V232gE336LuxurySuvAndWantedFlashWater() {
   ]);
 }
 
+// =============================================================================
+// Gate 79: FSM v232h (#2933 E337 Seated Engine-Off Ignition Rescue + Post-3b switch_seat Latch + >=2.2s Peak Hold + Dry waterLeft=0.036)
+// =============================================================================
+function runFixture79V232hE337SeatedEngineOffAndPostSwitchSeat() {
+  const stats = {
+    c05Rows: 0,
+    c05TriEjects: 0,
+    c05FlankTicks: 0,
+    c05Ign3dTicks: 0,
+    c05CrankR2Ticks: 0,
+    c07Rows: 0,
+    c07SwitchSeatArmedOk: false,
+    c07MazeTicks: 0,
+    c07TriEjects: 0,
+    c07Ign3dTicks: 0,
+    c07CrankR2Ticks: 0,
+    c06ProbeRows: 0,
+    c06ProbeTriEjects: 0,
+    c06ProbeRescuedOk: false,
+    ignPeakHoldSec: 0,
+    dryWater036VetoedOk: false,
+    canalWater786KeptOk: false,
+    negStandingProtagTriOk: false,
+    negStandingDoorOcrTriOk: false,
+    r2CapZeroLivelockOk: false,
+    r2SwitchFailZeroLeakOk: false,
+    r2Protag1fDropDebounceOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function loadDiagRows79(filePath, fallbackFn) {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0) return parsed.rows;
+    }
+    return fallbackFn();
+  }
+
+  // Part 79A: Verbatim `/tmp/e337_diag/repro_e337_c05_c06_seated_pickup_engine_off_onfoot.json` (150 rows -> run 220 ticks)
+  const c05Rows = loadDiagRows79("/tmp/e337_diag/repro_e337_c05_c06_seated_pickup_engine_off_onfoot.json", () =>
+    Array.from({ length: 150 }, (_, k) => ({
+      tSec: 74.0 + k * 0.05, s1State: "on_foot", vehFrac: 0.15, roadFrac: 0.16, qteCls: k < 40 ? 1 : 0,
+      motionEma: 0.02, flowMagMean: 0.002, minimapDiff: 0.08, v3LiveOCRSample: [],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      corridorRoad9: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+      upperHoodLCR: [0.4, 0.4, 0.4],
+      dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0, physBestOpenSteer: 0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.74, parkedCarTarget: { present: false }, cars: [] },
+    }))
+  );
+  stats.c05Rows = c05Rows.length;
+  {
+    const sb1 = createSandbox();
+    const g1 = sb1.skills.get("main_loop")(sb1.ctx, { continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    for (let i = 0; i < 220; i++) {
+      const r = c05Rows[i % c05Rows.length];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: r.s1State || "on_foot", motion: Number(r.motionEma || 0), bev: r.bev25cm || null });
+      sb1.ctx.obs = obs;
+      const st = g1.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb1.sandbox, sb1.ctx, obs, st.value, stats);
+      if (Array.isArray(a.buttons) && a.buttons.includes("triangle")) stats.c05TriEjects++;
+      if (a.tag === "pos:lock_approach_flank") stats.c05FlankTicks++;
+      if (String(a.tag || "").startsWith("lockpick_")) stats.c05Ign3dTicks++;
+      if (a.tag === "pos:seated_vehicle_probe_fwd" && Number(a.r2 || 0) >= 0.50) stats.c05CrankR2Ticks++;
+    }
+  }
+
+  // Part 79B: Verbatim `/tmp/e337_diag/repro_e337_c07_c08_seated_van_switchseat_onfoot.json` (150 rows) after `3b` `switch_seat`
+  const c07Rows = loadDiagRows79("/tmp/e337_diag/repro_e337_c07_c08_seated_van_switchseat_onfoot.json", () =>
+    Array.from({ length: 150 }, (_, k) => ({
+      tSec: 70.0 + k * 0.05, s1State: "on_foot", vehFrac: 0.08, roadFrac: 0.50, qteCls: 0,
+      motionEma: 0.2, flowMagMean: 0.001, minimapDiff: 0.1, v3LiveOCRSample: [],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      upperHoodLCR: [0.6, 0.6, 0.6],
+      dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0, physBestOpenSteer: 0 },
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false }, cars: [] },
+    }))
+  );
+  stats.c07Rows = c07Rows.length;
+  {
+    const sb2 = createSandbox();
+    let swM = 0;
+    sb2.ctx.cv.match = (_roi, sig) => (sig && sig.id === "switch_seat_dpad_left_v1" ? (swM++ < 1 ? 0.85 : 0.10) : 0.0);
+    const gSw = sb2.skills.get("switch_seat")(sb2.ctx, { allowStaleOnFoot: true, pressSec: 0.10, settleSec: 0.10 });
+    let swOk = false;
+    for (let i = 0; i < 60; i++) {
+      const obsSw = Object.assign({}, c07Rows[0], { dt: 0.05, s1: "on_foot", motion: 0.1 });
+      sb2.ctx.obs = obsSw;
+      const stSw = gSw.next();
+      if (stSw.done) { swOk = Boolean(stSw.value && stSw.value.ok === true); break; }
+      checkActionInvariants(sb2.sandbox, sb2.ctx, obsSw, stSw.value, stats);
+    }
+    stats.c07SwitchSeatArmedOk = Boolean(swOk && Number(sb2.sandbox.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) >= 10.0);
+
+    // Replay top-down seated van rows for 200 ticks (covers 8.5s 3d ignition + r2=0.55 crank probe!)
+    sb2.ctx.cv.match = () => 0.0;
+    const g2 = sb2.skills.get("main_loop")(sb2.ctx, { continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    for (let i = 0; i < 200; i++) {
+      const r = c07Rows[i % c07Rows.length];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: "on_foot", motion: 0.2, minimapDiff: 0.1, flowMagMean: 0.001, bev: r.bev25cm || null });
+      sb2.ctx.obs = obs;
+      const st = g2.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb2.sandbox, sb2.ctx, obs, st.value, stats);
+      if (String(a.tag || "").indexOf("mouse_maze") >= 0) stats.c07MazeTicks++;
+      if (Array.isArray(a.buttons) && a.buttons.includes("triangle")) stats.c07TriEjects++;
+      if (String(a.tag || "").startsWith("lockpick_")) stats.c07Ign3dTicks++;
+      if (a.tag === "pos:seated_vehicle_probe_fwd" && Number(a.r2 || 0) >= 0.50) stats.c07CrankR2Ticks++;
+    }
+  }
+
+  // Part 79C: Verbatim `/tmp/e337_diag/repro_e337_c06_onfoot_seated_probe_rev.json` (120 rows) through `steal_car` (0 self-eject!)
+  const c06PrRows = loadDiagRows79("/tmp/e337_diag/repro_e337_c06_onfoot_seated_probe_rev.json", () => c05Rows.slice(0, 120));
+  stats.c06ProbeRows = c06PrRows.length;
+  {
+    const sb3 = createSandbox();
+    const g3 = sb3.skills.get("steal_car")(sb3.ctx, { justDockedAtDoor: true, skipWake: false });
+    for (let i = 0; i < c06PrRows.length; i++) {
+      const r = c06PrRows[i];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: r.s1State || "on_foot", motion: Number(r.motionEma || 0), bev: r.bev25cm || null });
+      sb3.ctx.obs = obs;
+      const st = g3.next();
+      if (st.done) {
+        stats.c06ProbeRescuedOk = Boolean(st.value && st.value.seatedEngineOffRescued === true);
+        break;
+      }
+      const a = checkActionInvariants(sb3.sandbox, sb3.ctx, obs, st.value, stats);
+      if (Array.isArray(a.buttons) && a.buttons.includes("triangle")) stats.c06ProbeTriEjects++;
+    }
+  }
+
+  // Part 79D: `qte_lockpick` ignition mode (`isIgnitionAttempt: true`) holds peak steadily >= 2.2s!
+  {
+    const sbLp = createSandbox();
+    let holdTicksLp = 0;
+    sbLp.ctx.cv.match = (_roi, sig) => {
+      if (sig && sig.id === "lockpick_r_ring_v1") return 0.78;
+      if (sig && sig.id === "lockpick_hot_red_v1") return holdTicksLp < 46 ? 0.75 : 0.05;
+      return 0.0;
+    };
+    const gLp = sbLp.skills.get("qte_lockpick")(sbLp.ctx, { isIgnitionAttempt: true, exitOnInVehicle: false, timeoutSec: 8.0 });
+    for (let i = 0; i < 120; i++) {
+      const obsLp = { dt: 0.05, s1: "on_foot", engineRunning: false, motion: 0.1, traffic: { egoCarVisible: true, egoCarCoverage: 0.74 } };
+      sbLp.ctx.obs = obsLp;
+      const stLp = gLp.next();
+      if (stLp.done) break;
+      const aLp = checkActionInvariants(sbLp.sandbox, sbLp.ctx, obsLp, stLp.value, stats);
+      if (aLp.tag === "lockpick_hold_peak") { holdTicksLp++; stats.ignPeakHoldSec = Number((holdTicksLp * 0.05).toFixed(2)); }
+      else if (holdTicksLp > 0) break;
+    }
+  }
+
+  // Part 79E: Dry-road `waterLeft=0.036` micro-glitch vetoed (`<=0.05`), while canal `waterRight=0.786` stays preserved!
+  {
+    const sbW = createSandbox();
+    const S = sbW.sandbox.__FSM_SURVIVAL_SF__;
+    S.isInWaterNow({ dt: 0.05, s1: "on_foot", waterFrac: 0.0, bev: { waterCells: 0 }, minimapGeo: { landConf: 0.98, roadAhead: 1.0, waterAhead: 0, waterLeft: 0, waterRight: 0 } }, sbW.ctx);
+    const dryHit = S.isInWaterNow({ dt: 0.05, s1: "in_water", waterFrac: 0.0, bev: { waterCells: 0 }, dynamicTruth: { physInWater: true, physSeatedInCar: false }, minimapGeo: { landConf: 0.98, roadAhead: 1.0, waterAhead: 0, waterLeft: 0.036, waterRight: 0 } }, sbW.ctx);
+    stats.dryWater036VetoedOk = (dryHit === false);
+
+    const sbCn = createSandbox();
+    const canalHit = sbCn.sandbox.__FSM_SURVIVAL_SF__.isInWaterNow({ dt: 0.05, s1: "in_water", waterFrac: 0.0, bev: { waterCells: 0 }, dynamicTruth: { physInWater: true, physSeatedInCar: false }, minimapGeo: { landConf: 0.982, roadAhead: 0.533, waterAhead: 0.433, waterLeft: 0.167, waterRight: 0.786 } }, sbCn.ctx);
+    stats.canalWater786KeptOk = (canalHit === true);
+  }
+
+  // Part 79F: Negative safety — standing beside car door (`protagonistStandingVisible: true` OR door OCR) STILL presses `triangle`!
+  {
+    const sbN1 = createSandbox();
+    const gN1 = sbN1.skills.get("steal_car")(sbN1.ctx, { justDockedAtDoor: true, skipWake: true, holdTriSec: 0.25 });
+    const obsN1 = Object.assign({}, c05Rows[0], { dt: 0.05, s1: "on_foot", protagonistStandingVisible: true, motion: 0.05 });
+    sbN1.ctx.obs = obsN1;
+    const stN1 = gN1.next();
+    if (!stN1.done && stN1.value) {
+      const aN1 = checkActionInvariants(sbN1.sandbox, sbN1.ctx, obsN1, stN1.value, stats);
+      stats.negStandingProtagTriOk = Boolean(aN1.tag === "steal_hold_tri" && Array.isArray(aN1.buttons) && aN1.buttons.includes("triangle"));
+    }
+
+    const sbN2 = createSandbox();
+    const gN2 = sbN2.skills.get("steal_car")(sbN2.ctx, { justDockedAtDoor: true, skipWake: true, holdTriSec: 0.25 });
+    const obsN2 = Object.assign({}, c05Rows[0], { dt: 0.05, s1: "on_foot", protagonistStandingVisible: false, v3LiveOCRSample: ["△ 勾門鎖"], motion: 0.05 });
+    sbN2.ctx.obs = obsN2;
+    const stN2 = gN2.next();
+    if (!stN2.done && stN2.value) {
+      const aN2 = checkActionInvariants(sbN2.sandbox, sbN2.ctx, obsN2, stN2.value, stats);
+      stats.negStandingDoorOcrTriOk = Boolean(aN2.tag === "steal_hold_tri" && Array.isArray(aN2.buttons) && aN2.buttons.includes("triangle"));
+    }
+
+    // Part 79G (Red-Team R2 #2938 Proofs #1-#4):
+    // (1) After 2 failed post-switch_seat ignition attempts, BOTH latches clear to 0 (0 `seated_vehicle_probe_rev` livelock!)
+    const sbCap = createSandbox();
+    sbCap.sandbox.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 12.0;
+    const gCap = sbCap.skills.get("steal_and_sell_car")(sbCap.ctx, { maxCycles: 1, maxSearchAttempts: 5, continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    let capProbeRev = 0;
+    for (let i = 0; i < 420; i++) {
+      const obsC = Object.assign({}, c07Rows[i % c07Rows.length], { dt: 0.05, s1: "on_foot", engineRunning: false, motion: 0.1, minimapDiff: 0.1, flowMagMean: 0.001, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0, physBestOpenSteer: 0 } });
+      sbCap.ctx.obs = obsC;
+      const stC = gCap.next();
+      if (stC.done) break;
+      const aC = checkActionInvariants(sbCap.sandbox, sbCap.ctx, obsC, stC.value, stats);
+      if (aC.tag === "pos:seated_vehicle_probe_rev") capProbeRev++;
+    }
+    stats.r2CapZeroLivelockOk = Boolean(
+      capProbeRev === 0 &&
+      Number(sbCap.sandbox.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ || 0) === 0 &&
+      Number(sbCap.sandbox.__FSM_SEATED_HIGH_EGOCOV_SEC__ || 0) === 0
+    );
+
+    // (2) `switch_seat` failure (`switch_seat_max_attempts`) NEVER leaks `__FSM_POST_SWITCH_SEAT_IGNITION_SEC__`!
+    const sbSwF = createSandbox();
+    sbSwF.ctx.cv.match = (_roi, sig) => (sig && sig.id === "switch_seat_dpad_left_v1" ? 0.85 : 0.0);
+    const gSwF = sbSwF.skills.get("switch_seat")(sbSwF.ctx, { allowStaleOnFoot: true, maxAttempts: 1, pressSec: 0.10, settleSec: 0.10 });
+    let swFailReason = "";
+    for (let i = 0; i < 160; i++) {
+      const obsSf = { dt: 0.05, s1: "on_foot", motion: 0.1 };
+      sbSwF.ctx.obs = obsSf;
+      const stSf = gSwF.next();
+      if (stSf.done) { swFailReason = String(stSf.value && stSf.value.reason || ""); break; }
+      checkActionInvariants(sbSwF.sandbox, sbSwF.ctx, obsSf, stSf.value, stats);
+    }
+    stats.r2SwitchFailZeroLeakOk = Boolean(swFailReason === "switch_seat_max_attempts" && Number(sbSwF.sandbox.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ || 0) === 0);
+
+    // (3) 1-frame `protagonistStandingVisible` dropout on tick 0 at `egoCov=0.66`: `0.80s` neutral debounce breaks on tick 1 -> presses `triangle`, 0 blind `lockpick_sweep`!
+    const sbDrp = createSandbox();
+    const gDrp = sbDrp.skills.get("steal_car")(sbDrp.ctx, { justDockedAtDoor: true, skipWake: false, holdTriSec: 0.25 });
+    let drpTri = 0, drpSweep = 0;
+    for (let i = 0; i < 30; i++) {
+      const obsDr = Object.assign({}, c05Rows[0], {
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0, motion: 0.05, minimapDiff: 0.05, flowMagMean: 0.001,
+        protagonistStandingVisible: i >= 1,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.66, parkedCarTarget: { present: true, dist: 0.05, area: 0.10, isSedanCandidate: true }, cars: [] },
+      });
+      sbDrp.ctx.obs = obsDr;
+      const stDr = gDrp.next();
+      if (stDr.done) break;
+      const aDr = checkActionInvariants(sbDrp.sandbox, sbDrp.ctx, obsDr, stDr.value, stats);
+      if (Array.isArray(aDr.buttons) && aDr.buttons.includes("triangle")) drpTri++;
+      if (aDr.tag === "lockpick_sweep") drpSweep++;
+    }
+    stats.r2Protag1fDropDebounceOk = Boolean(drpTri >= 4 && drpSweep === 0);
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture79V232hE337SeatedEngineOffAndPostSwitchSeat();
+  evaluateGate("79", "FSM v232h E337 seated ign + post-3b + 2.2s hold", m, [
+    ["c05Rows >= 100", m.c05Rows >= 100, `got ${m.c05Rows}`],
+    ["c05TriEjects == 0", m.c05TriEjects === 0, `got ${m.c05TriEjects}`],
+    ["c05FlankTicks <= 40", m.c05FlankTicks <= 40, `got ${m.c05FlankTicks}`],
+    ["c05Ign3dTicks >= 40", m.c05Ign3dTicks >= 40, `got ${m.c05Ign3dTicks}`],
+    ["c05CrankR2Ticks >= 4", m.c05CrankR2Ticks >= 4, `got ${m.c05CrankR2Ticks}`],
+    ["c07Rows >= 100", m.c07Rows >= 100, `got ${m.c07Rows}`],
+    ["c07SwitchSeatArmedOk == true", m.c07SwitchSeatArmedOk === true, `got ${m.c07SwitchSeatArmedOk}`],
+    ["c07MazeTicks == 0", m.c07MazeTicks === 0, `got ${m.c07MazeTicks}`],
+    ["c07TriEjects == 0", m.c07TriEjects === 0, `got ${m.c07TriEjects}`],
+    ["c07Ign3dTicks >= 40", m.c07Ign3dTicks >= 40, `got ${m.c07Ign3dTicks}`],
+    ["c07CrankR2Ticks >= 4", m.c07CrankR2Ticks >= 4, `got ${m.c07CrankR2Ticks}`],
+    ["c06ProbeRows >= 80", m.c06ProbeRows >= 80, `got ${m.c06ProbeRows}`],
+    ["c06ProbeTriEjects == 0", m.c06ProbeTriEjects === 0, `got ${m.c06ProbeTriEjects}`],
+    ["c06ProbeRescuedOk == true", m.c06ProbeRescuedOk === true, `got ${m.c06ProbeRescuedOk}`],
+    ["ignPeakHoldSec >= 2.2", m.ignPeakHoldSec >= 2.2, `got ${m.ignPeakHoldSec}s`],
+    ["dryWater036VetoedOk == true", m.dryWater036VetoedOk === true, `got ${m.dryWater036VetoedOk}`],
+    ["canalWater786KeptOk == true", m.canalWater786KeptOk === true, `got ${m.canalWater786KeptOk}`],
+    ["negStandingProtagTriOk == true", m.negStandingProtagTriOk === true, `got ${m.negStandingProtagTriOk}`],
+    ["negStandingDoorOcrTriOk == true", m.negStandingDoorOcrTriOk === true, `got ${m.negStandingDoorOcrTriOk}`],
+    ["r2CapZeroLivelockOk == true", m.r2CapZeroLivelockOk === true, `got ${m.r2CapZeroLivelockOk}`],
+    ["r2SwitchFailZeroLeakOk == true", m.r2SwitchFailZeroLeakOk === true, `got ${m.r2SwitchFailZeroLeakOk}`],
+    ["r2Protag1fDropDebounceOk == true", m.r2Protag1fDropDebounceOk === true, `got ${m.r2Protag1fDropDebounceOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -16628,6 +16908,8 @@ for (const r of results) {
     detail = `v232f c01[r=${m.c01Rows},maxDk=${m.c01MaxConsecDockTicks},fwd=${m.c01FwdMoveTicks},k5=${m.c01K5Trips},3f2=${m.c01Direct3fTo2}] uni=${m.unifiedDockFarVetoOk} c08d4a=${m.c08D4a541mTriTicks} tf[fwd=${m.tooFar1stForwardWalkTicks},bl3f=${m.tooFar2ndBlacklistAnd3fOk}] cap2s=${m.dockCap2sEscapeOk} ok[cls=${m.closeDoorStealOk},ocr=${m.doorOcrStealOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "78") {
     detail = `v232g c02[r=${m.c02Rows},wa=${m.c02FalseWalkaways},tri=${m.c02TriStealTicks},kc=${m.c02KeyCloneOcrStealOk}] suvs[r=${m.suvsRows},veto=${m.suvsFalseCommercialVetoes}] neg[semi=${m.negRealSemiVetoOk},liv=${m.negLiveryOcrVetoOk},own=${m.negOwnRedWideVetoOk}] c07[r=${m.c07Rows},inW=${m.c07FalseInWaterHits},sw=${m.c07FalseSwimTicks},pr=${m.c07FalsePierTicks}] wNeg[oc=${m.negRealOceanSwimOk},ocr=${m.negE333UnderwaterOcrOk},cnl=${m.negCanalSeawallSwimOk}] h2ab=${m.hyst2a2bTransitions} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "79") {
+    detail = `v232h c05[r=${m.c05Rows},ej=${m.c05TriEjects},flk=${m.c05FlankTicks},ign=${m.c05Ign3dTicks},r2=${m.c05CrankR2Ticks}] c07[r=${m.c07Rows},sw=${m.c07SwitchSeatArmedOk},mz=${m.c07MazeTicks},ej=${m.c07TriEjects},ign=${m.c07Ign3dTicks},r2=${m.c07CrankR2Ticks}] c06pr[r=${m.c06ProbeRows},ej=${m.c06ProbeTriEjects},ok=${m.c06ProbeRescuedOk}] hold=${m.ignPeakHoldSec}s w036=${m.dryWater036VetoedOk}/cnl=${m.canalWater786KeptOk} neg[pr=${m.negStandingProtagTriOk},ocr=${m.negStandingDoorOcrTriOk}] r2[cap=${m.r2CapZeroLivelockOk},swF=${m.r2SwitchFailZeroLeakOk},db=${m.r2Protag1fDropDebounceOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

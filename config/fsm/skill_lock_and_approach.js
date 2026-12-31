@@ -1883,6 +1883,30 @@
         return null;
       }
       const explicitDoorOcrDock = hasExplicitDoorOcr(obs);
+      // FSM v232h (#2933 E337 P0 #1B — `c05/c06` seated engine-off pickup `egoCov=0.74, qteCls=1` non-dock guard):
+      // Never dock into `steal_car` (`triangle` self-eject!) while stationary inside a high-coverage chase-cam car
+      // (`egoCarVisible && egoCarCoverage >= 0.60 && !protagonistStandingVisible && !doorOCR`) — wait cleanly for
+      // `__FSM_SEATED_HIGH_EGOCOV_SEC__ >= 1.5s` to route straight into `3d` (R) ignition + `r2=0.55` crank!
+      {
+        const hasMmDk = obs && obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const hasFlDk = obs && obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const motDk = Number(obs && (obs.motionEma !== undefined && obs.motionEma !== null ? obs.motionEma : obs.motion)) || 0.0;
+        const seatedHighEgoNoDock = Boolean(
+          obs && obs.s1 === "on_foot" &&
+          egoVisDock &&
+          (Number(obs.traffic && obs.traffic.egoCarCoverage) || 0.0) >= 0.60 &&
+          obs.protagonistStandingVisible !== true &&
+          !explicitDoorOcrDock &&
+          (hasMmDk || hasFlDk) &&
+          (!hasMmDk || Number(obs.minimapDiff) < 0.50) &&
+          (!hasFlDk || Number(obs.flowMagMean) < 0.018) &&
+          motDk < 1.2
+        );
+        if (seatedHighEgoNoDock || Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0) {
+          closeContactStreakSec = 0.0;
+          return null;
+        }
+      }
       // FSM v232e (#2894 E334 P0 #2 — Phantom Loading-Dock Alcove Steal & Behind-Jason `fwdM < 0` Hard Veto):
       // 1) Hard-veto `2c` (`dock_at_door`) whenever the locked target is BEHIND Jason (`fwdM < 0`) with no live forward
       //    `parkedCarTarget` and no explicit door OCR (also clears stale behind-Jason sticky target!).
@@ -2307,6 +2331,9 @@
           globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
           globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ = 0.0;
           globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__ = 0.0;
+          globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+          globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+          globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
           onFootBevPinSec = 0.0;
           postSwimWallPinSec = 0.0;
           postSwimRev180LeftSec = 0.0;
@@ -2320,6 +2347,64 @@
         }
       } else {
         inVehConfirmSec = 0.0;
+      }
+
+      // FSM v232h (#2933 E337 P0 #1A & #1B — Post-`3b` `switch_seat` & Seated Engine-Off High-`egoCov` Guard):
+      // 1) Decay/clear `__FSM_POST_SWITCH_SEAT_IGNITION_SEC__` on engine start / menu / loading / >=1.0s standing protagonist.
+      // 2) Track sustained stationary `egoCarVisible && egoCarCoverage >= 0.60 && !protagonistStandingVisible && !doorOCR` >= 1.5s.
+      // 3) Immediately exit `lock_and_approach_target` BEFORE `mouse_maze_escape` / `approach_flank` / `dock_at_door`
+      //    so Jason NEVER runs `2,104` frames of `lock_approach_flank` or `2,406` frames of `mouse_maze` inside a stolen car!
+      {
+        const dtL232h = (obs && obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+        const engActiveL = Boolean(obs.engineRunning === true || (dtL232h && dtL232h.physEngineActive === true));
+        const protagStandL = Boolean(obs.protagonistStandingVisible === true);
+        if (engActiveL || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "loading" || obs.s1 === "cutscene") {
+          globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+          globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+          globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+        } else {
+          if (Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0) {
+            globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = Math.max(0.0, Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) - dtProbe);
+            if (protagStandL) {
+              globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = (Number(globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__) || 0.0) + dtProbe;
+              if ((Number(globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__) + 1e-6) >= 1.0) {
+                globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+                globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+              }
+            } else {
+              globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+            }
+          }
+          if (Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__) > 0.0) {
+            globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__) - dtProbe);
+          }
+          const hasMmL = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+          const hasFlL = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+          const motL = Number(obs.motionEma !== undefined && obs.motionEma !== null ? obs.motionEma : obs.motion) || 0.0;
+          const trL = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+          const highEgoCovL = Boolean(trL && trL.egoCarVisible === true && (Number(trL.egoCarCoverage) || 0.0) >= 0.60);
+          const doorOcrL = hasExplicitDoorOcr(obs);
+          const statL = Boolean((!hasMmL || Number(obs.minimapDiff) < 0.50) && (!hasFlL || Number(obs.flowMagMean) < 0.018) && motL < 1.2);
+          const movL = Boolean((hasMmL && Number(obs.minimapDiff) >= 1.2) || (hasFlL && Number(obs.flowMagMean) >= 0.025) || motL >= 1.5);
+          if (obs.s1 === "on_foot" && highEgoCovL && !protagStandL && !doorOcrL && statL && !(Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__) > 0.0)) {
+            globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = (Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) || 0.0) + dtProbe;
+          } else if (protagStandL || doorOcrL || !highEgoCovL || movL || obs.s1 === "in_vehicle") {
+            globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+          }
+        }
+        const postSwLatchedL = Boolean(Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0 && !protagStandL);
+        const highEgoLatchedL = Boolean(Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) >= 1.5 && !protagStandL && !hasExplicitDoorOcr(obs));
+        if ((postSwLatchedL || highEgoLatchedL) && obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "in_water") {
+          return {
+            ok: false,
+            reason: postSwLatchedL ? "post_switch_seat_ignition_needed" : "suspected_seated_engine_off_high_ego",
+            suspectedInVehicle: true,
+            suspectedEngineOffSeated: true,
+            postSwitchSeatLatched: postSwLatchedL,
+            finalVehBox: track.lastBox,
+            stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+          };
+        }
       }
 
       const corridor = readCorridor9(obs);

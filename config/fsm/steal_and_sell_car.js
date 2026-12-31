@@ -3429,11 +3429,196 @@
       }
       return false;
     }
+    function hasDoorExteriorPromptOcrMission(obsD) {
+      if (!obsD || typeof obsD !== "object") return false;
+      const fieldsD = [obsD.v3LiveOCRSample, obsD.ocrText, obsD.hudText];
+      for (let fi = 0; fi < fieldsD.length; fi++) {
+        const valD = fieldsD[fi];
+        if (!valD) continue;
+        const txtD = Array.isArray(valD) ? valD.join(" ") : String(valD);
+        const lowD = txtD.toLowerCase();
+        if (
+          txtD.indexOf("複製鑰匙") >= 0 ||
+          txtD.indexOf("鑰匙複製") >= 0 ||
+          txtD.indexOf("复制钥匙") >= 0 ||
+          txtD.indexOf("钥匙复制") >= 0 ||
+          txtD.indexOf("勾門鎖") >= 0 ||
+          txtD.indexOf("勾車鎖") >= 0 ||
+          txtD.indexOf("門鎖") >= 0 ||
+          txtD.indexOf("撬鎖") >= 0 ||
+          txtD.indexOf("解鎖車門") >= 0 ||
+          txtD.indexOf("破窗") >= 0 ||
+          txtD.indexOf("打開") >= 0 ||
+          txtD.indexOf("關閉") >= 0 ||
+          txtD.indexOf("引擎蓋") >= 0 ||
+          txtD.indexOf("後車廂") >= 0 ||
+          lowD.indexOf("lockpick") >= 0 ||
+          lowD.indexOf("break window") >= 0
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+    function isSeatedHighEgoFrameMission(obsH) {
+      if (!obsH || typeof obsH !== "object" || obsH.s1 !== "on_foot") return false;
+      if (obsH.protagonistStandingVisible === true) return false;
+      if (hasDoorExteriorPromptOcrMission(obsH)) return false;
+      const trH = (obsH.traffic && typeof obsH.traffic === "object") ? obsH.traffic : null;
+      if (!trH || trH.egoCarVisible !== true || (Number(trH.egoCarCoverage) || 0) < 0.60) return false;
+      const hasMmH = obsH.minimapDiff !== undefined && obsH.minimapDiff !== null && Number.isFinite(Number(obsH.minimapDiff));
+      const hasFlH = obsH.flowMagMean !== undefined && obsH.flowMagMean !== null && Number.isFinite(Number(obsH.flowMagMean));
+      const motH = Number(obsH.motionEma !== undefined && obsH.motionEma !== null ? obsH.motionEma : obsH.motion) || 0;
+      return Boolean((!hasMmH || Number(obsH.minimapDiff) < 0.50) && (!hasFlH || Number(obsH.flowMagMean) < 0.018) && motH < 1.2);
+    }
+    let seatedEngineOffIgnAttempts = 0;
+    let standingOnFootResetSec = 0.0;
+    function updatePostSwitchSeatAndHighEgoLatchMission(obsU, dtU) {
+      if (!obsU || typeof obsU !== "object") return;
+      const dtM = readDynTruthMission(obsU);
+      const engActiveM = Boolean(obsU.engineRunning === true || (dtM && dtM.physEngineActive === true));
+      if (engActiveM || obsU.s1 === "menu" || obsU.s1 === "map" || obsU.s1 === "loading" || obsU.s1 === "cutscene") {
+        globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+        globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+        globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+        if (engActiveM) seatedEngineOffIgnAttempts = 0;
+        return;
+      }
+      const d = Number(dtU) > 0 ? Number(dtU) : 0;
+      if (d > 0 && Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__) > 0.0) {
+        globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__) - d);
+      }
+      if (obsU.protagonistStandingVisible === true) {
+        standingOnFootResetSec += d;
+        if ((standingOnFootResetSec + 1e-6) >= 1.0) {
+          seatedEngineOffIgnAttempts = 0;
+          globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+          globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+          globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__ = 0.0;
+        }
+      } else {
+        standingOnFootResetSec = 0.0;
+      }
+      if (Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0) {
+        if (d > 0) globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = Math.max(0.0, Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) - d);
+        if (obsU.protagonistStandingVisible === true) {
+          globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = (Number(globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__) || 0.0) + d;
+          if ((Number(globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__) + 1e-6) >= 1.0) {
+            globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+            globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+            seatedEngineOffIgnAttempts = 0;
+          }
+        } else {
+          globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+        }
+      }
+      if (isSeatedHighEgoFrameMission(obsU) && !(Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__) > 0.0)) {
+        if (d > 0) globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = (Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) || 0.0) + d;
+      } else if (obsU.protagonistStandingVisible === true || hasDoorExteriorPromptOcrMission(obsU) || obsU.s1 === "in_vehicle") {
+        globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+      }
+    }
+    function* runSeatedEngineOffIgnitionAndCrankMission() {
+      seatedEngineOffIgnAttempts += 1;
+      const lpIgnM = yield* safeCall(ctx, "qte_lockpick", {
+        isIgnitionAttempt: true,
+        exitOnInVehicle: false,
+        allowBlindIgnitionSweep: true,
+        waitRingTimeoutSec: 0.45,
+        timeoutSec: 8.5,
+      });
+      if (_safeCallLastYielded) cycleYielded = true;
+      // FSM v232h R2 (#2938 Proof #1): Decay `__FSM_POST_SWITCH_SEAT_IGNITION_SEC__` by actual `lpIgnM.elapsed`!
+      const lpIgnElM = (lpIgnM && Number.isFinite(Number(lpIgnM.elapsed)) && Number(lpIgnM.elapsed) > 0)
+        ? Number(lpIgnM.elapsed)
+        : 0.0;
+      if (lpIgnElM > 0.0 && Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0) {
+        globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = Math.max(0.0, Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) - lpIgnElM);
+      }
+      let crankOk = Boolean(lpIgnM && lpIgnM.ok === true);
+      let ct = 0.0;
+      let moveAcc = 0.0;
+      while (
+        ct < 1.20 &&
+        ctx.obs &&
+        ctx.obs.s1 !== "menu" &&
+        ctx.obs.s1 !== "map" &&
+        !isSwimmingWithoutCar(ctx.obs, ctx) &&
+        ctx.obs.protagonistStandingVisible !== true &&
+        !hasDoorExteriorPromptOcrMission(ctx.obs)
+      ) {
+        const dtCrM = readDynTruthMission(ctx.obs);
+        const crLx = (dtCrM && Number.isFinite(Number(dtCrM.physBestOpenSteer)))
+          ? Math.max(-1.0, Math.min(1.0, Number(dtCrM.physBestOpenSteer)))
+          : 0.0;
+        const crAct = {
+          lx: crLx,
+          ly: 0,
+          rx: 0,
+          ry: 0,
+          r2: 0.55,
+          l2: 0,
+          buttons: [],
+          stage: "driving",
+          tag: "pos:seated_vehicle_probe_fwd",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(crAct, "5a");
+        }
+        cycleYielded = true;
+        yield crAct;
+        const cdtM = stepDt(ctx.obs);
+        ct += cdtM;
+        updatePostSwitchSeatAndHighEgoLatchMission(ctx.obs, cdtM);
+        const dtPostM = readDynTruthMission(ctx.obs);
+        if (
+          (ctx.obs && ctx.obs.engineRunning === true) ||
+          (dtPostM && (dtPostM.physEngineActive === true || (dtPostM.physSeatedInCar === true && dtPostM.physMoving === true))) ||
+          (ctx.obs && ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs))
+        ) {
+          crankOk = true;
+          break;
+        }
+        const hasMmCrM = ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
+        const hasFlCrM = ctx.obs && ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
+        if ((hasMmCrM && Number(ctx.obs.minimapDiff) >= 2.0) || (hasFlCrM && Number(ctx.obs.flowMagMean) >= 0.025)) {
+          moveAcc += cdtM;
+          if (moveAcc >= 0.18) {
+            crankOk = true;
+            break;
+          }
+        }
+      }
+      if (crankOk) {
+        globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+        globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+        globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+        globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__ = 0.0;
+        seatedEngineOffIgnAttempts = 0;
+        summary.stolen = true;
+        stoleThisCycle = true;
+        summary.alreadyInVehicle = true;
+        causalVehicleLatched = true;
+        return true;
+      }
+      // FSM v232h R2 (#2938 Proof #1): Once cap (>= 2 attempts) is exhausted without crankOk, clear BOTH
+      // latches & arm a 10s cooldown so `skill_lock_and_approach` NEVER bounces into a 334s `probe_rev` livelock!
+      if (seatedEngineOffIgnAttempts >= 2) {
+        globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+        globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+        globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+        globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__ = 10.0;
+      }
+      return false;
+    }
     function canFireFlippedCarTriMission(obsF) {
       if (!obsF || typeof obsF !== "object") return false;
       if (obsF.s1 === "loading" || obsF.s1 === "cutscene" || obsF.s1 === "menu" || obsF.s1 === "map") return false;
       if (postLoadingGraceLeftSec > 0) return false;
       if (isOwnRedSuvNearbyOnFootMission(obsF)) return false;
+      // FSM v232h (#2933 E337 P0 #1A/#1B): NEVER self-eject from a post-switch_seat or high-egoCov engine-off seated car!
+      if (Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0) return false;
+      if (isSeatedHighEgoFrameMission(obsF) && seatedEngineOffIgnAttempts < 2) return false;
       // FSM v230h.3 (#2503 P1 #2 — E308 c05 t=52.4s `pos:escape_flipped_car_tri` on foot beside parked pickup cure!):
       // When genuinely on foot (`s1 === "on_foot"`, `!causalVehicleLatched`, `!engineRunning`) right beside a close
       // parked vehicle (`egoCarVisible === true && egoCarCoverage >= 0.25`), NEVER emit blind `pos:escape_flipped_car_tri`!
@@ -4082,6 +4267,8 @@
         // Fast-forward bypass when already inside a vehicle (solving front-hood/top-down (R) hotwire first if engine is off & ring is active!)
         // OR when Causal Vehicle Latch confirms we are seated inside a vehicle (survives dark-overpass s1="on_foot" flickers!)
         let stoleThisCycle = false;
+        seatedEngineOffIgnAttempts = 0;
+        standingOnFootResetSec = 0.0;
         let stoleAfterOnFootSec = 0;
         let stoleSawTallBoxy = false;
         let stoleSawRedHue = false;
@@ -4366,11 +4553,27 @@
           }
 
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            updatePostSwitchSeatAndHighEgoLatchMission(ctx.obs, 0);
             if (confirmedInVehicleDuringSearch(ctx.obs, 0)) {
               summary.alreadyInVehicle = true;
               break;
             }
             if (ctx.obs.s1 === "menu" && !isFalseMenuLiveDriveMission(ctx.obs)) break;
+            if (
+              !globalShadow &&
+              seatedEngineOffIgnAttempts < 2 &&
+              ctx.obs &&
+              ctx.obs.s1 === "on_foot" &&
+              ctx.obs.protagonistStandingVisible !== true &&
+              !hasDoorExteriorPromptOcrMission(ctx.obs) && (
+                Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0 ||
+                Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) >= 1.5
+              )
+            ) {
+              const preRescued = yield* runSeatedEngineOffIgnitionAndCrankMission();
+              if (preRescued) break;
+              continue;
+            }
 
             // Live passenger-seat side-camera rescue (`換座位 ◀`) + Pit Stop 78 (#818 `重設 [TOUCHPAD]` wrecked-car escape):
             if (switchSeatFailCooldownSec > 0) {
@@ -4432,8 +4635,20 @@
                 }
                 if (swRes && swRes.ok === false) {
                   switchSeatFailCooldownSec = 20.0;
+                  globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+                  globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
                 } else {
                   clearDeadEngineAndEverMovedMissionGlobals();
+                  // FSM v232h R2 (#2933/#2938): Reset ignition attempt cap on fresh Car #2 `3b` switch_seat!
+                  seatedEngineOffIgnAttempts = 0;
+                  globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__ = 0.0;
+                  globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 12.0;
+                  globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+                  const dtAfterSw = readDynTruthMission(ctx.obs);
+                  const engOnAfterSw = Boolean((ctx.obs && ctx.obs.engineRunning === true) || (dtAfterSw && dtAfterSw.physEngineActive === true));
+                  if (!engOnAfterSw && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                    yield* runSeatedEngineOffIgnitionAndCrankMission();
+                  }
                   summary.stolen = true;
                   stoleThisCycle = true;
                   causalVehicleLatched = true;
@@ -5151,6 +5366,24 @@
                 if (lockRes && lockRes.suspectedInVehicle) {
                   summary.targetApproach = null;
                   globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+                  // FSM v232h (#2933 E337 P0 #1A/#1B): If seated inside an engine-off car (`suspectedEngineOffSeated`,
+                  // post-`3b` `switch_seat`, or sustained high-`egoCov >= 0.60`), ALWAYS run `3d` (R) ignition
+                  // (`>= 2.2s` peak hold) + `r2=0.55` crank probe FIRST before any reverse probe or triangle bailout!
+                  if (
+                    !globalShadow &&
+                    seatedEngineOffIgnAttempts < 2 &&
+                    ctx.obs &&
+                    ctx.obs.protagonistStandingVisible !== true &&
+                    !hasDoorExteriorPromptOcrMission(ctx.obs) && (
+                      lockRes.suspectedEngineOffSeated === true ||
+                      Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0 ||
+                      isSeatedHighEgoFrameMission(ctx.obs)
+                    )
+                  ) {
+                    const rescuedLock = yield* runSeatedEngineOffIgnitionAndCrankMission();
+                    if (rescuedLock) break;
+                    continue;
+                  }
                   // First-Principles Seated-In-Vehicle Probe + Pit Stop 140 + v143-pit168 (#1160/#1162):
                   // Zero displacement on foot walk stick (e.g. dark garage or overhanging tree canopy with S1="on_foot"
                   // while actually seated inside car!). First emit crisp 0.22s K6-clean camera level-up (`ry=-0.35`,
@@ -7231,7 +7464,27 @@
               break;
             }
             const dynTruthG = readDynTruthMission(ctx.obs);
+            updatePostSwitchSeatAndHighEgoLatchMission(ctx.obs, 0);
             if (dynTruthG !== null && dynTruthG.physSeatedInCar === false && gt >= 0.15) {
+              // FSM v232h (#2933 E337 P0 #1A — c08 t=6.31..6.59s post-switch_seat `bold_getaway_seat_wait` 0.28s abort cure!):
+              // After `3b` `switch_seat` (or sustained high-`egoCov` seated engine-off), NEVER abort back to `1d`/`INT-4`
+              // `mouse_maze` — immediately run `3d` (R) ignition (`>= 2.2s` hold) + `r2=0.55` crank probe!
+              if (
+                !globalShadow &&
+                seatedEngineOffIgnAttempts < 2 &&
+                ctx.obs &&
+                ctx.obs.protagonistStandingVisible !== true &&
+                !hasDoorExteriorPromptOcrMission(ctx.obs) && (
+                  Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0 ||
+                  Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) >= 1.5
+                )
+              ) {
+                const rescuedGetaway = yield* runSeatedEngineOffIgnitionAndCrankMission();
+                if (rescuedGetaway) {
+                  seatedGetawaySec = Math.max(seatedGetawaySec, 0.5);
+                  continue;
+                }
+              }
               break;
             }
             // FSM v230g (#2449 — E303 c03 t=16.12s on_foot `cov=0.12` false `pos:steal_getaway` r2=0.27 cure!):
