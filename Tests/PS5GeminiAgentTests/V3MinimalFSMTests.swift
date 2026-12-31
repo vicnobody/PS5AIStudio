@@ -880,6 +880,179 @@ final class V3MinimalFSMTests: XCTestCase {
         XCTAssertTrue(controller.hfsmHistory.isEmpty)
     }
 
+    /// BEV V3.8p (#2875/#2877 P0): Two-layer anti-hang JS execution watchdog:
+    ///   - (A) Layer 1 (`preludeJS` `FSM_ZERO_YIELD_WATCHDOG`): runaway zero-yield `ctx.call` loop (even wrapped in try/catch!)
+    ///         aborts cleanly in < 50ms, emits strictly neutral safe controls (`0,0,0,0,0,0,[]`), increments `watchdogTriggerCount`,
+    ///         and cleanly recovers on reload.
+    ///   - (B) Circuit breaker: > `maxConsecutiveWatchdogRecoveries` consecutive zero-yield watchdog trips escalate to `emergencyStop=true`.
+    ///   - (C) Layer 2 (single-owner serial JSC queue + 150ms hard wall-clock timeout): genuine `while(true){}` infinite JS loop
+    ///         returns neutral safe controls in < 250ms, NEVER hangs main thread or `statusDictionary()`, isolates the hung slot,
+    ///         and recovers cleanly when reloaded with a healthy script!
+    func testV38pWatchdogZeroYieldAndInfiniteLoopProtection() throws {
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {}, action: act }; };
+        """
+        let runawayZeroYieldJS = """
+        registerSkill("noop_zero_yield", function*(ctx) {
+          return { ok: false, reason: "retry" };
+        });
+        registerSkill("runaway_caller", function*(ctx) {
+          while (true) {
+            yield* ctx.call("noop_zero_yield");
+          }
+        });
+        """
+        let swallowedOnceZeroYieldJS = """
+        registerSkill("noop_zero_yield", function*(ctx) {
+          return { ok: false, reason: "retry" };
+        });
+        registerSkill("swallowed_caller", function*(ctx) {
+          try {
+            while (true) {
+              yield* ctx.call("noop_zero_yield");
+            }
+          } catch (_swallowed) {
+            yield { lx: 0.9, ly: -0.9, rx: 0.8, ry: -0.5, r2: 0.8, l2: 0.0, buttons: ["cross"], tag: "should_never_escape" };
+          }
+        });
+        """
+        let healthyJS = """
+        registerSkill("healthy_cruise", function*(ctx) {
+          while (true) {
+            yield { lx: 0.1, ly: 0.0, rx: 0.0, ry: 0.0, r2: 0.45, l2: 0.0, buttons: [], tag: "healthy_tick" };
+          }
+        });
+        """
+        let infiniteLoopJS = """
+        registerSkill("infinite_while_true", function*(ctx) {
+          while (true) {}
+        });
+        """
+
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let nonZeroMlAct = MinimalAction(lx: 0.85, ly: -0.90, rx: 0.78, ry: -0.15, r2: 0.75, l2: 0.0, buttons: ["cross"], tag: "stale_ml")
+        let dangerObs = MinimalObs(
+            s1: "on_foot", motion: 0.5, zDelta: 0.1, dt: 0.033, engineRunning: false,
+            mlAct: nonZeroMlAct, rawFrame: nil
+        )
+
+        // (A) Layer 1: Runaway zero-yield `ctx.call` loop (even swallowing JS exceptions!) via V3MinimalFSMController
+        let controller = V3MinimalFSMController()
+        try controller.hotReload(
+            projectDir: projectRoot.path,
+            taskScripts: [guardsJS, runawayZeroYieldJS],
+            entrySkill: "runaway_caller",
+            activate: true
+        ).get()
+        let t0A = CFAbsoluteTimeGetCurrent()
+        let resA = try XCTUnwrap(controller.step(obs: dangerObs))
+        let dtA = CFAbsoluteTimeGetCurrent() - t0A
+        XCTAssertLessThan(dtA, 0.25, "Layer 1 zero-yield watchdog MUST return in < 250ms (got \(dtA)s)")
+        XCTAssertEqual(resA.action.lx, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(resA.action.ly, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(resA.action.rx, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(resA.action.ry, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(resA.action.r2, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(resA.action.l2, 0.0, accuracy: 1e-6)
+        XCTAssertTrue(resA.action.buttons.isEmpty, "Watchdog MUST emit strictly neutral safe buttons=[]")
+        XCTAssertEqual(resA.action.tag, "fsm_watchdog_neutral")
+        XCTAssertEqual(resA.guardFlags["fsmWatchdogTriggered"] as? Bool, true)
+        XCTAssertTrue((resA.stopReason ?? "").contains("FSM_ZERO_YIELD_WATCHDOG"))
+        XCTAssertTrue(resA.taskDone)
+        XCTAssertFalse(resA.emergencyStop, "First watchdog trip should allow clean auto-recovery")
+
+        let stA = controller.statusDictionary()
+        XCTAssertEqual(stA["watchdogTriggerCount"] as? Int, 1)
+        XCTAssertEqual(stA["consecutiveWatchdogTrips"] as? Int, 1)
+        XCTAssertEqual(stA["tickTimeoutMs"] as? Int, 150)
+        XCTAssertTrue(((stA["lastWatchdogReason"] as? String) ?? "").contains("FSM_ZERO_YIELD_WATCHDOG"))
+        XCTAssertGreaterThan(try JSONSerialization.data(withJSONObject: stA).count, 64)
+
+        // (B) Circuit Breaker: 3 more consecutive trips via `activateCurrentScript()` escalate to `emergencyStop=true`!
+        var lastRes = resA
+        for tripIdx in 2...4 {
+            XCTAssertTrue(controller.activateCurrentScript().ok)
+            lastRes = try XCTUnwrap(controller.step(obs: dangerObs))
+            XCTAssertEqual(lastRes.action.tag, "fsm_watchdog_neutral")
+            if tripIdx <= V3MinimalFSMHost.maxConsecutiveWatchdogRecoveries {
+                XCTAssertFalse(lastRes.emergencyStop)
+            } else {
+                XCTAssertTrue(lastRes.emergencyStop, "Exceeding maxConsecutiveWatchdogRecoveries MUST trip circuit breaker!")
+                XCTAssertEqual(lastRes.stopReason, "FSM_WATCHDOG_CIRCUIT_BREAKER")
+            }
+        }
+        XCTAssertEqual(controller.watchdogTriggerCount, 4)
+
+        // Clean recovery on hotReload with healthy script resets consecutive trips to 0!
+        try controller.hotReload(
+            projectDir: projectRoot.path,
+            taskScripts: [guardsJS, healthyJS],
+            entrySkill: "healthy_cruise",
+            activate: true
+        ).get()
+        let okRes = try XCTUnwrap(controller.step(obs: dangerObs))
+        XCTAssertEqual(okRes.action.tag, "healthy_tick")
+        XCTAssertEqual(okRes.action.r2, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(controller.statusDictionary()["consecutiveWatchdogTrips"] as? Int, 0)
+
+        // (B2) Layer 1 swallowed-once guard: even if user JS catches FSM_ZERO_YIELD_WATCHDOG and yields non-zero sticks,
+        // `__watchdogTripped` in `__tick` STILL overrides it with strictly neutral safe controls!
+        try controller.hotReload(
+            projectDir: projectRoot.path,
+            taskScripts: [guardsJS, swallowedOnceZeroYieldJS],
+            entrySkill: "swallowed_caller",
+            activate: true
+        ).get()
+        let swRes = try XCTUnwrap(controller.step(obs: dangerObs))
+        XCTAssertEqual(swRes.action.tag, "fsm_watchdog_neutral")
+        XCTAssertEqual(swRes.action.r2, 0.0, accuracy: 1e-6)
+        XCTAssertTrue(swRes.action.buttons.isEmpty)
+        XCTAssertEqual(swRes.guardFlags["fsmWatchdogTriggered"] as? Bool, true)
+        XCTAssertTrue((swRes.stopReason ?? "").contains("FSM_ZERO_YIELD_WATCHDOG"))
+
+        // (C) Layer 2: Genuine `while (true) {}` infinite JS loop on production 150ms timeout!
+        let host = V3MinimalFSMHost(
+            staticGuardsSource: guardsJS,
+            matcher: MockMatcher { _, _ in 0.0 },
+            tickTimeoutSec: V3MinimalFSMHost.defaultTickTimeoutSec
+        )
+        try host.hotReload(taskScripts: [infiniteLoopJS], entrySkill: "infinite_while_true").get()
+        let t0C = CFAbsoluteTimeGetCurrent()
+        let resC = host.step(obs: dangerObs)
+        let dtC = CFAbsoluteTimeGetCurrent() - t0C
+        XCTAssertGreaterThanOrEqual(dtC, 0.13, "Layer 2 timeout must wait ~150ms budget before tripping")
+        XCTAssertLessThan(dtC, 0.25, "Layer 2 genuine while(true){} watchdog MUST return in < 250ms (got \(dtC)s)!")
+        XCTAssertEqual(resC.action.lx, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(resC.action.ly, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(resC.action.rx, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(resC.action.ry, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(resC.action.r2, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(resC.action.l2, 0.0, accuracy: 1e-6)
+        XCTAssertTrue(resC.action.buttons.isEmpty)
+        XCTAssertEqual(resC.action.tag, "fsm_watchdog_neutral")
+        XCTAssertEqual(resC.guardFlags["fsmWatchdogTriggered"] as? Bool, true)
+        XCTAssertEqual(resC.guardFlags["fsmWatchdogTimeout"] as? Bool, true)
+        XCTAssertEqual(resC.stopReason, "FSM_TICK_TIMEOUT_150MS")
+        XCTAssertTrue(resC.taskDone)
+        XCTAssertEqual(host.watchdogTriggerCount, 1)
+        XCTAssertEqual(host.lastWatchdogReason, "FSM_TICK_TIMEOUT_150MS")
+
+        // `statusDictionary()` NEVER blocks after quarantining the hung JS slot, and reloading a healthy script works cleanly!
+        let stC = host.statusDictionary()
+        XCTAssertEqual(stC["watchdogTriggerCount"] as? Int, 1)
+        XCTAssertEqual(stC["lastWatchdogReason"] as? String, "FSM_TICK_TIMEOUT_150MS")
+        try host.hotReload(taskScripts: [healthyJS], entrySkill: "healthy_cruise").get()
+        let recoveredRes = host.step(obs: dangerObs)
+        XCTAssertEqual(recoveredRes.action.tag, "healthy_tick")
+        XCTAssertEqual(recoveredRes.action.r2, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(host.consecutiveWatchdogTrips, 0)
+    }
+
     private func makeSyntheticRingCGImage(width w: Int, height h: Int, drawRing: Bool) -> CGImage {
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
         let cx = Double(w) * 0.5

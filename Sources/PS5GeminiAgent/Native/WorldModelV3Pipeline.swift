@@ -7009,7 +7009,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             sectorRoadFrac: sectorRoadFrac
         )
 
-        let skyZenithNotWaterNow = (prevBevPitchDeg >= 10.0) || (clearC <= 0.15) || (semStats.skyFrac >= 0.55 && semStats.waterFrac < 0.05)
+        let corroboratedWaterForS1 = ruleHints.isWaterSwimPrompt || (mgWaterMaxForS1 >= 0.40)
+        let skyZenithNotWaterNow = !corroboratedWaterForS1
+            && ((prevBevPitchDeg >= 10.0) || (clearC <= 0.15) || (semStats.skyFrac >= 0.55 && semStats.waterFrac < 0.05))
         let dryLandNotWaterNow = !ruleHints.isWaterSwimPrompt
             && (semStats.waterFrac < 0.03)
             && (mgWaterMaxForS1 <= 0.01)
@@ -7487,7 +7489,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let mgWatMax = minimapGeoWaterMax.isFinite ? max(0.0, min(1.0, minimapGeoWaterMax)) : 0.0
         let mgRdAhead = minimapGeoRoadAhead.isFinite ? max(0.0, min(1.0, minimapGeoRoadAhead)) : 0.0
         let mgLConf = minimapGeoLandConf.isFinite ? max(0.0, min(1.0, minimapGeoLandConf)) : 0.0
-        let skyZenithNotWater = (camPitch >= 10.0) || (depthClearanceCenter <= 0.15) || (skyF >= 0.55 && waterF < 0.05)
+        let corroboratedWaterEvidence = ruleHints.isWaterSwimPrompt || (mgWatMax >= 0.40)
+        let skyZenithNotWater = !corroboratedWaterEvidence
+            && ((camPitch >= 10.0) || (depthClearanceCenter <= 0.15) || (skyF >= 0.55 && waterF < 0.05))
         let dryLandNotWater = !ruleHints.isWaterSwimPrompt
             && (waterF < 0.03)
             && (mgWatMax <= 0.01)

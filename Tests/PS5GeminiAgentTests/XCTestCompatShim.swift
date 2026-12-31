@@ -255,6 +255,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func fsm_v38oPostStopHFSMHotspotsRetentionAndResetOnNextRun() throws {
         try runSkipping { try V3MinimalFSMTests().testV38oPostStopHFSMHotspotsRetentionAndResetOnNextRun() }
     }
+    @Test func fsm_v38pWatchdogZeroYieldAndInfiniteLoopProtection() throws {
+        try runSkipping { try V3MinimalFSMTests().testV38pWatchdogZeroYieldAndInfiniteLoopProtection() }
+    }
 
     // WorldModelV40Tests (V4.0 + V5.0 JEPA Multi-Gen Engine Contract)
     @Test func v40_engineResolutionAndSafeAutoFallbackMatrix() throws {
@@ -485,6 +488,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev38o_e332ShadedAlleyEgoCovSeatHoldAndPauseFadeEngineRetention() throws {
         try runSkipping { try V3DynamicTruthTests().testV38oE332ShadedAlleyEgoCovSeatHoldAndPauseFadeEngineRetention() }
     }
+    @Test func bev38p_underwaterPitchUpWaterCorroborationAndDrySkyVeto() throws {
+        try runSkipping { try V3DynamicTruthTests().testV38pUnderwaterPitchUpWaterCorroborationAndDrySkyVeto() }
+    }
     @Test func bev38a_exact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() throws {
         try runSkipping { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }
     }
@@ -614,6 +620,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3DynamicTruthTests.testV38lE329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto", { try V3DynamicTruthTests().testV38lE329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto() }),
         ("V3DynamicTruthTests.testV38nE331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold", { try V3DynamicTruthTests().testV38nE331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold() }),
         ("V3DynamicTruthTests.testV38oE332ShadedAlleyEgoCovSeatHoldAndPauseFadeEngineRetention", { try V3DynamicTruthTests().testV38oE332ShadedAlleyEgoCovSeatHoldAndPauseFadeEngineRetention() }),
+        ("V3DynamicTruthTests.testV38pUnderwaterPitchUpWaterCorroborationAndDrySkyVeto", { try V3DynamicTruthTests().testV38pUnderwaterPitchUpWaterCorroborationAndDrySkyVeto() }),
         ("FlashOccM4SidecarTests.testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle", { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }),
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),
@@ -624,6 +631,8 @@ public func ps5_run_all_tests() -> Int32 {
         ("RealFrameOfflineLintTests.testFixture4UIHygieneZeroSegmentedPickers", { try RealFrameOfflineLintTests().testFixture4UIHygieneZeroSegmentedPickers() }),
         ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
         ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
+        // Placed last so the genuine quarantined `while(true){}` thread in Layer 2 watchdog test runs right before process exit!
+        ("V3MinimalFSMTests.testV38pWatchdogZeroYieldAndInfiniteLoopProtection", { try V3MinimalFSMTests().testV38pWatchdogZeroYieldAndInfiniteLoopProtection() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
     var passed = 0
@@ -714,6 +723,7 @@ public func ps5_run_offline_lint_tests() -> Int32 {
         ("V3DynamicTruthTests.testV38lE329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto", { try V3DynamicTruthTests().testV38lE329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto() }),
         ("V3DynamicTruthTests.testV38nE331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold", { try V3DynamicTruthTests().testV38nE331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold() }),
         ("V3DynamicTruthTests.testV38oE332ShadedAlleyEgoCovSeatHoldAndPauseFadeEngineRetention", { try V3DynamicTruthTests().testV38oE332ShadedAlleyEgoCovSeatHoldAndPauseFadeEngineRetention() }),
+        ("V3DynamicTruthTests.testV38pUnderwaterPitchUpWaterCorroborationAndDrySkyVeto", { try V3DynamicTruthTests().testV38pUnderwaterPitchUpWaterCorroborationAndDrySkyVeto() }),
         ("FlashOccM4SidecarTests.testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle", { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }),
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),
@@ -723,6 +733,8 @@ public func ps5_run_offline_lint_tests() -> Int32 {
         ("V3MinimalFSMTests.testV38oPostStopHFSMHotspotsRetentionAndResetOnNextRun", { try V3MinimalFSMTests().testV38oPostStopHFSMHotspotsRetentionAndResetOnNextRun() }),
         ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
         ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
+        // Placed last so the genuine quarantined `while(true){}` thread in Layer 2 watchdog test runs right before process exit!
+        ("V3MinimalFSMTests.testV38pWatchdogZeroYieldAndInfiniteLoopProtection", { try V3MinimalFSMTests().testV38pWatchdogZeroYieldAndInfiniteLoopProtection() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
     var passed = 0

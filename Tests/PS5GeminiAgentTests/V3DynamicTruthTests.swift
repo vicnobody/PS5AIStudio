@@ -802,4 +802,95 @@ final class V3DynamicTruthTests: XCTestCase {
         XCTAssertFalse(truth.physSeatedInCar, "Sustained >= 0.35s stationary standing protagonist MUST unseat even with egoCov=0.24!")
         XCTAssertFalse(truth.physEngineActive)
     }
+
+    /// BEV V3.8p (#2875/#2877 P1): Underwater looking up toward the surface (`pitch=+15°`) with swim OCR
+    /// (`"潛水 R1 / 浮上水面 ×"`) OR `minimapGeoWaterMax >= 0.40` MUST report `physInWater == true`,
+    /// while dry sunlit overpass/sky-zenith (`pitch=+15°, mgWaterMax=0.0, isWaterSwimOcr=false`) STILL reports `physInWater == false`!
+    func testV38pUnderwaterPitchUpWaterCorroborationAndDrySkyVeto() throws {
+        // 1. OCR classifier checks for 潛水 / 浮上水面 / 浮出水面
+        XCTAssertTrue(V3OCRPromptClassifier.isWaterSwimPrompt(["潛水 R1", "浮上水面 ×"]),
+                      "E333 c06 underwater prompt '潛水 R1 / 浮上水面 ×' MUST classify as water swim prompt!")
+        XCTAssertTrue(V3OCRPromptClassifier.isWaterSwimPrompt(["浮上水面"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isWaterSwimPrompt(["浮出水面"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isWaterSwimPrompt(["平息", "警告", "遊客"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isWaterSwimPrompt(["出售載具 $2,925", "返回"]))
+
+        let refiner = V3DynamicTruthRefiner()
+
+        // 2. Underwater looking straight up at bright surface (`pitch=+15.0°, skyFrac=0.65, waterFrac=0.02`) + swim OCR
+        let underwaterOcrTruth = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            isWaterSwimOcr: true, waterFrac: 0.02, skyFrac: 0.65,
+            depthClearanceCenter: 0.55, bevPitchDeg: 15.0, bevVHorPx: 120.0,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.0
+        ))
+        XCTAssertTrue(underwaterOcrTruth.physInWater,
+                      "BEV V3.8p P1: Underwater pitch=+15° with '潛水/浮上水面' OCR MUST NEVER be vetoed by skyZenithNotWater!")
+        XCTAssertEqual(underwaterOcrTruth.refinedS1, "in_water")
+
+        // Also when raw ML flickers `.onFoot` underwater while swim OCR is visible at pitch=+15°!
+        let underwaterOcrOnFootTruth = refiner.update(.init(
+            dtSec: 0.033, s1State: .onFoot, minimapVisible: true,
+            isWaterSwimOcr: true, waterFrac: 0.01, skyFrac: 0.68,
+            depthClearanceCenter: 0.50, bevPitchDeg: 15.0, bevVHorPx: 120.0,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.0
+        ))
+        XCTAssertTrue(underwaterOcrOnFootTruth.physInWater,
+                      "Underwater pitch=+15° with swim OCR MUST hold physInWater=true even on s1=.onFoot flicker!")
+
+        // 3. Underwater looking up (`pitch=+15.0°`) corroborated by minimap radar water (`mgWaterMax=0.65 >= 0.40`, no OCR)
+        let underwaterRadarTruth = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            isWaterSwimOcr: false, waterFrac: 0.02, skyFrac: 0.62,
+            depthClearanceCenter: 0.55, bevPitchDeg: 15.0, bevVHorPx: 120.0,
+            minimapGeoWaterMax: 0.65, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.20
+        ))
+        XCTAssertTrue(underwaterRadarTruth.physInWater,
+                      "BEV V3.8p P1: Underwater pitch=+15° with minimapGeoWaterMax=0.65 (>=0.40) MUST report physInWater=true!")
+        XCTAssertEqual(underwaterRadarTruth.refinedS1, "in_water")
+
+        // Tier-1 classifyPrimaryS1State parity for BOTH swim OCR and mgWaterMax >= 0.40 at pitch=+15°
+        var watProbs = Array(repeating: 0.01, count: 13)
+        watProbs[5] = 0.88
+        let s1SwimOcr = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: watProbs, waterSustainedFrames: 10,
+            roadFrac: 0.0, vehFrac: 0.0, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.55, wasInVehicle: false,
+            ruleHints: V3RuleHints(minimapVisible: true, isWaterSwimPrompt: true),
+            cameraPitchDeg: 15.0, skyFrac: 0.65, waterFrac: 0.02,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.0
+        )
+        XCTAssertEqual(s1SwimOcr, .inWater)
+
+        let s1RadarWater = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: watProbs, waterSustainedFrames: 10,
+            roadFrac: 0.0, vehFrac: 0.0, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.55, wasInVehicle: false,
+            ruleHints: V3RuleHints(minimapVisible: true, isWaterSwimPrompt: false),
+            cameraPitchDeg: 15.0, skyFrac: 0.65, waterFrac: 0.02,
+            minimapGeoWaterMax: 0.65, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.15
+        )
+        XCTAssertEqual(s1RadarWater, .inWater)
+
+        // 4. Negative control: Dry sunlit concrete / overpass looking up at sky (`pitch=+15°, mgWaterMax=0.0, isWaterSwimOcr=false`)
+        let dryOverpassTruth = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            isWaterSwimOcr: false, waterFrac: 0.02, skyFrac: 0.75,
+            depthClearanceCenter: 0.55, bevPitchDeg: 15.0, bevVHorPx: 122.0,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 0.85, minimapGeoLandConf: 0.90
+        ))
+        XCTAssertFalse(dryOverpassTruth.physInWater,
+                       "Dry sunlit overpass pitch=+15° (mgWaterMax=0, no swim OCR) MUST STILL veto physInWater=false!")
+        XCTAssertEqual(dryOverpassTruth.refinedS1, "on_foot")
+
+        let s1DryOverpass = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: watProbs, waterSustainedFrames: 10,
+            roadFrac: 0.02, vehFrac: 0.01, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.55, wasInVehicle: false,
+            ruleHints: V3RuleHints(minimapVisible: true, isWaterSwimPrompt: false),
+            cameraPitchDeg: 15.0, skyFrac: 0.75, waterFrac: 0.02,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 0.85, minimapGeoLandConf: 0.90
+        )
+        XCTAssertEqual(s1DryOverpass, .onFoot, "Dry overpass pitch=+15° MUST remain .onFoot (0 false water!)")
+    }
 }

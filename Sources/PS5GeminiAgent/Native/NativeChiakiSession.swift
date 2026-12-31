@@ -2386,12 +2386,22 @@ public final class NativePS5StudioModel: ObservableObject {
                                 } else if isAIRunning && autoStartMinimalFSM && !liveClipRecorder.currentStepMode {
                                     minimalFSMAutoRestartCount += 1
                                     minimalFSMAutoRestartPendingAtTs = nowTs + 0.35
-                                    setDecisionSource("🔄 MinimalFSM 週期完成，0.35s 後自動重啟 [\(minimalFSM.currentEntrySkill)]")
-                                    setV3StatusText("🔄 SF 週期重啟排程 [\(minimalFSM.currentEntrySkill)] #\(minimalFSMAutoRestartCount)")
-                                    appendTimeline(
-                                        source: "🔄 MinimalFSM 自動重啟排程",
-                                        detail: "動態腳本完成 [\(minimalFSM.currentEntrySkill)]（第 \(minimalFSMAutoRestartCount) 次週期），冷卻 0.35s 後自動重啟，避免退回舊版 Swift ruleEngine"
-                                    )
+                                    if (fsmRes.guardFlags["fsmWatchdogTriggered"] as? Bool) == true {
+                                        let wdReason = (fsmRes.guardFlags["fsmWatchdogReason"] as? String) ?? (fsmRes.stopReason ?? "FSM_WATCHDOG")
+                                        setDecisionSource("🛡️ FSM Watchdog 保護回中，0.35s 後自動重啟")
+                                        setV3StatusText("🛡️ FSM Watchdog：\(wdReason)")
+                                        appendTimeline(
+                                            source: "🛡️ FSM Watchdog",
+                                            detail: "觸發防卡死保護（\(wdReason)），已回中安全搖桿並排程 0.35s 後重啟 [\(minimalFSM.currentEntrySkill)]"
+                                        )
+                                    } else {
+                                        setDecisionSource("🔄 MinimalFSM 週期完成，0.35s 後自動重啟 [\(minimalFSM.currentEntrySkill)]")
+                                        setV3StatusText("🔄 SF 週期重啟排程 [\(minimalFSM.currentEntrySkill)] #\(minimalFSMAutoRestartCount)")
+                                        appendTimeline(
+                                            source: "🔄 MinimalFSM 自動重啟排程",
+                                            detail: "動態腳本完成 [\(minimalFSM.currentEntrySkill)]（第 \(minimalFSMAutoRestartCount) 次週期），冷卻 0.35s 後自動重啟，避免退回舊版 Swift ruleEngine"
+                                        )
+                                    }
                                 } else {
                                     minimalFSMAutoRestartPendingAtTs = 0
                                     setDecisionSource("✅ MinimalFSM 完成 [\(minimalFSM.currentEntrySkill)]")

@@ -436,6 +436,20 @@ public final class V3MinimalFSMController {
         return h?.hfsmHotspots
     }
 
+    public var watchdogTriggerCount: Int {
+        lock.lock()
+        let h = host
+        lock.unlock()
+        return h?.watchdogTriggerCount ?? 0
+    }
+
+    public var lastWatchdogReason: String {
+        lock.lock()
+        let h = host
+        lock.unlock()
+        return h?.lastWatchdogReason ?? ""
+    }
+
     /// Loads and activates the dependency-ordered JS Skill FSM bundle from `<projectDir>/config/fsm/`,
     /// reading `fsm_bundle_manifest.json` dynamically (falling back to `Self.defaultBundleFiles` if missing/invalid).
     /// Missing optional files are skipped gracefully; fails only if `entrySkill` is not registered or JS evaluation fails.
@@ -744,6 +758,11 @@ public final class V3MinimalFSMController {
         dict["activeCallStack"] = activeSnapshot ? (h?.activeCallStack ?? []) : []
         dict["callCounts"] = h?.callCounts ?? [:]
         dict["recentTransitions"] = h?.recentTransitions ?? []
+        dict["watchdogTriggerCount"] = h?.watchdogTriggerCount ?? 0
+        dict["consecutiveWatchdogTrips"] = h?.consecutiveWatchdogTrips ?? 0
+        dict["tickTimeoutMs"] = h?.tickTimeoutMs ?? Int((V3MinimalFSMHost.defaultTickTimeoutSec * 1000.0).rounded())
+        dict["lastWatchdogReason"] = h?.lastWatchdogReason ?? ""
+        dict["lastWatchdogAt"] = h?.lastWatchdogAt ?? 0
         let hfsmHist = h?.hfsmHistory ?? []
         let hfsmComp = h?.hfsmCompletedCodes ?? []
         let hfsmHotspotsSnap = h?.hfsmHotspots

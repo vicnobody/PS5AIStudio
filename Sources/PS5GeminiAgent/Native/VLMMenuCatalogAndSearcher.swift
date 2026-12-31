@@ -1112,7 +1112,8 @@ public enum V3OCRPromptClassifier {
         return lower.range(of: #"\b(defuse|antagonize|greet|threaten|rob|tourist)\b"#, options: .regularExpression) != nil
     }
 
-    /// BEV V3.8k (#2769): Water swimming / diving prompt OCR (`潛水` / `潜水`) excluding menus, door prompts & NPC prompts.
+    /// BEV V3.8k (#2769) + V3.8p (#2877): Water swimming / diving prompt OCR (`潛水` / `潜水` / `浮上水面` / `浮出水面`)
+    /// excluding menus, door prompts & NPC prompts — corroborates dark-pier immersion & underwater pitch-up views.
     public static func isWaterSwimPrompt(_ ocrLines: [String]) -> Bool {
         guard !ocrLines.isEmpty else { return false }
         if isOnFootNpcInteractionPrompt(ocrLines)
@@ -1124,6 +1125,7 @@ public enum V3OCRPromptClassifier {
         }
         let joined = ocrLines.joined(separator: " ")
         return joined.contains("潛水") || joined.contains("潜水")
+            || joined.contains("浮上水面") || joined.contains("浮出水面")
     }
 
     public static func isKeyClonerDoorMenu(ocrLines: [String]) -> Bool {

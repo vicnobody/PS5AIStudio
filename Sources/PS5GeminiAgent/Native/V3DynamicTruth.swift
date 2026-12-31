@@ -383,10 +383,14 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 : (flowMag >= 0.0085)
             let flowCorrob = !isNonGameplay && !r3RearPeekActive && !inMenuFadeGrace && hasFlow && mmOrStrongFlow && !pureCamPan
 
-            // 4. Sky-Zenith & Dry-Concrete Minimap Water Veto (`#2776 P1 #2`, BEV V3.8l `#2810 P0 #2`, BEV V3.8m `#2827 P1`):
+            // 4. Sky-Zenith & Dry-Concrete Minimap Water Veto (`#2776 P1 #2`, BEV V3.8l `#2810 P0 #2`, BEV V3.8m `#2827 P1`, BEV V3.8p `#2877 P1`):
             //   - NEVER veto real ocean swimming via `protagonistStandingVisible`!
+            //   - NEVER let `skyZenithNotWater` (`physPitchDeg >= 10.0`) veto real underwater swimming looking up toward the surface
+            //     when swim OCR (`潛水`/`浮上水面`) is visible OR `minimapGeoWaterMax >= 0.40`!
             //   - HARD VETO dry city pavement/retaining wall/blue garage shutter (`waterFrac < 0.03 && mgWatMax <= 0.01 && (mgRdAhead >= 0.15 || mgLConf >= 0.40)`) without swim OCR!
-            let skyZenithNotWater = (physPitchDeg >= 10.0) || (clearC <= 0.15) || (skyF >= 0.55 && waterF < 0.05)
+            let corroboratedWaterEvidence = inp.isWaterSwimOcr || (mgWatMax >= 0.40)
+            let skyZenithNotWater = !corroboratedWaterEvidence
+                && ((physPitchDeg >= 10.0) || (clearC <= 0.15) || (skyF >= 0.55 && waterF < 0.05))
             let dryLandNotWater = !inp.isWaterSwimOcr
                 && (waterF < 0.03)
                 && (mgWatMax <= 0.01)

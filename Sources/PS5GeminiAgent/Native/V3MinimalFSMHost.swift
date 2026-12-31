@@ -688,26 +688,97 @@ public final class V3MinimalFSMHost {
     /// BEV V3.8g/V3.8h (#2590/#2609): Belt-and-suspenders per-tick `__nativeMatch` budget to prevent any zero-yield JS loop from wedging `@MainActor`.
     /// Raised `64 -> 2048` in V3.8h because `menu_visual_atlas.js` legitimately executes up to `944` `cv.match` calls on Pause Menu open ticks!
     public static let maxNativeMatchCallsPerTick: Int = 2048
+    /// BEV V3.8p (#2877): Hard per-tick JS execution wall-clock timeout (150ms) on single-owner serial JSC queue.
+    public static let defaultTickTimeoutSec: Double = 0.150
+    /// BEV V3.8p (#2877): Consecutive watchdog trips without a healthy tick before circuit-breaking to `emergencyStop = true`.
+    public static let maxConsecutiveWatchdogRecoveries: Int = 3
     public let nativeMatchBudgetPerTick: Int
+    public let tickTimeoutSec: Double
 
     private final class TickMatchBudget {
         var calls: Int = 0
         var exceeded: Bool = false
     }
 
+    private final class ActiveFrameBox: @unchecked Sendable {
+        private let frameLock = NSLock()
+        private var _frame: CVPixelBuffer?
+
+        func set(_ frame: CVPixelBuffer?) {
+            frameLock.lock()
+            _frame = frame
+            frameLock.unlock()
+        }
+
+        func get() -> CVPixelBuffer? {
+            frameLock.lock()
+            defer { frameLock.unlock() }
+            return _frame
+        }
+
+        func clear() {
+            frameLock.lock()
+            _frame = nil
+            frameLock.unlock()
+        }
+    }
+
+    /// Single-owner serial JavaScriptCore execution slot (`BEV V3.8p`, #2877).
+    /// Invariant: `vm` and `ctx` are created, evaluated, stepped, and stopped EXCLUSIVELY on `queue`.
+    /// On a wall-clock timeout (`> tickTimeoutSec`), the host detaches & quarantines this slot without ever
+    /// touching `ctx` from another thread — ZERO data races, ZERO main-thread / `:8766` deadlocks!
+    private final class JSRunnerSlot: @unchecked Sendable {
+        let genId: UInt64
+        let queue: DispatchQueue
+        let frameBox = ActiveFrameBox()
+        let tickBudget = TickMatchBudget()
+        var vm: JSVirtualMachine?
+        var ctx: JSContext?
+
+        private let qLock = NSLock()
+        private var _quarantined: Bool = false
+
+        init(genId: UInt64) {
+            self.genId = genId
+            self.queue = DispatchQueue(
+                label: "com.ps5aistudio.minimalfsm.js.\(genId)",
+                qos: .userInteractive
+            )
+        }
+
+        var isQuarantined: Bool {
+            qLock.lock()
+            defer { qLock.unlock() }
+            return _quarantined
+        }
+
+        func markQuarantined() {
+            qLock.lock()
+            _quarantined = true
+            qLock.unlock()
+        }
+    }
+
+    private final class Box<T>: @unchecked Sendable {
+        var value: T
+        init(_ value: T) { self.value = value }
+    }
+
     private let lock = NSLock()
     private let matcher: MinimalCVMatcher
     private let staticGuardsSource: String
 
-    // 雙緩衝：目前執行中的 JS 環境 + 上一版可回滾原始碼
-    private var vm: JSVirtualMachine?
-    private var ctx: JSContext?
-    private var activeTickBudget: TickMatchBudget?
+    // 雙緩衝：目前執行中的單一執行緒 JS 環境 + 上一版可回滾原始碼
+    private var nextSlotGenId: UInt64 = 1
+    private var activeSlot: JSRunnerSlot?
     private var currentTaskSource: String?
     private var previousTaskSource: String?
-    private var activeFrame: CVPixelBuffer?
     private var lastError: String?
     private var lastOverridesJSON: String?
+    private var _watchdogTriggerCount: Int = 0
+    private var _consecutiveWatchdogTrips: Int = 0
+    private var _lastWatchdogReason: String = ""
+    private var _lastWatchdogAt: Double = 0
     private var _registeredSkills: [String] = []
     private var _activeCallStack: [String] = []
     private var _callCounts: [String: Int] = [:]
@@ -738,7 +809,12 @@ public final class V3MinimalFSMHost {
     let __mainGen = null;
     let __depth = 0;
     const __MAX_DEPTH = 6;
+    const __MAX_HARD_DEPTH = 16;
+    const __MAX_CALLS_PER_TICK = 64;
     const __MAX_RECENT_TRANSITIONS = 12;
+    let __tickCallCount = 0;
+    let __watchdogTripped = false;
+    let __watchdogReason = "";
     let __callStack = [];
     let __frameStack = [];
     let __callCounts = {};
@@ -793,6 +869,9 @@ public final class V3MinimalFSMHost {
       __callStack = [];
       __frameStack = [];
       __depth = 0;
+      __tickCallCount = 0;
+      __watchdogTripped = false;
+      __watchdogReason = "";
       globalThis.__FSM_HFSM_STATE__ = null;
       globalThis.__FSM_HFSM_HISTORY__ = [];
       globalThis.__FSM_HFSM_COMPLETED__ = [];
@@ -805,6 +884,16 @@ public final class V3MinimalFSMHost {
       const callee = String(name || "");
       const parentFrame = __frameStack.length > 0 ? __frameStack[__frameStack.length - 1] : null;
       const caller = parentFrame ? parentFrame.name : (__callStack.length > 0 ? __callStack[__callStack.length - 1] : "");
+      __tickCallCount++;
+      if (__watchdogTripped || __tickCallCount > __MAX_CALLS_PER_TICK || __depth >= __MAX_HARD_DEPTH) {
+        __watchdogTripped = true;
+        __watchdogReason = __depth >= __MAX_HARD_DEPTH
+          ? ("FSM_ZERO_YIELD_WATCHDOG: hard recursion depth " + __depth + " >= " + __MAX_HARD_DEPTH + " (callee=" + callee + ")")
+          : ("FSM_ZERO_YIELD_WATCHDOG: exceeded " + __MAX_CALLS_PER_TICK + " zero-yield ctx.call invocations in 1 tick (callee=" + callee + ")");
+        const wdErr = new Error(__watchdogReason);
+        wdErr.code = "FSM_ZERO_YIELD_WATCHDOG";
+        throw wdErr;
+      }
       if (__depth >= __MAX_DEPTH) {
         __pushTransition("return", callee, caller, caller, callee, "max_call_depth");
         return { ok: false, reason: "max_call_depth" };
@@ -901,6 +990,9 @@ public final class V3MinimalFSMHost {
       const entry = String(entryName);
       __depth = 0;
       __stepCount = 0;
+      __tickCallCount = 0;
+      __watchdogTripped = false;
+      __watchdogReason = "";
       __callCounts = {};
       __recentTransitions = [];
       __lastLoopTag = "";
@@ -929,12 +1021,33 @@ public final class V3MinimalFSMHost {
     }
     function __tick(obs) {
       __stepCount++;
+      __tickCallCount = 0;
+      __watchdogTripped = false;
+      __watchdogReason = "";
       __ctx.obs = obs;
       let act = Object.assign({ lx:0, ly:0, rx:0, ry:0, r2:0, l2:0, buttons:[], tag:"neural" }, obs.mlAct || {});
       let done = false;
       if (__mainGen) {
         try {
           const r = __mainGen.next();
+          if (__watchdogTripped) {
+            __mainGen = null;
+            __callStack = [];
+            __frameStack = [];
+            __depth = 0;
+            return {
+              action: { lx:0, ly:0, rx:0, ry:0, r2:0, l2:0, buttons:[], tag:"fsm_watchdog_neutral" },
+              stop: false,
+              stopReason: __watchdogReason || "FSM_ZERO_YIELD_WATCHDOG",
+              watchdogTriggered: true,
+              watchdogReason: __watchdogReason || "FSM_ZERO_YIELD_WATCHDOG",
+              flags: { fsmWatchdogTriggered: true, fsmZeroYieldCalls: __tickCallCount },
+              done: true,
+              callStack: [],
+              callCounts: Object.assign({}, __callCounts),
+              recentTransitions: __recentTransitions.slice()
+            };
+          }
           done = !!r.done;
           if (done) {
             __mainGen = null;
@@ -959,6 +1072,22 @@ public final class V3MinimalFSMHost {
           __callStack = [];
           __frameStack = [];
           __depth = 0;
+          const errMsg = String(err && err.message ? err.message : err);
+          if (__watchdogTripped || (err && err.code === "FSM_ZERO_YIELD_WATCHDOG") || errMsg.indexOf("FSM_ZERO_YIELD_WATCHDOG") >= 0) {
+            const wdReason = __watchdogReason || errMsg || "FSM_ZERO_YIELD_WATCHDOG";
+            return {
+              action: { lx:0, ly:0, rx:0, ry:0, r2:0, l2:0, buttons:[], tag:"fsm_watchdog_neutral" },
+              stop: false,
+              stopReason: wdReason,
+              watchdogTriggered: true,
+              watchdogReason: wdReason,
+              flags: { fsmWatchdogTriggered: true, fsmZeroYieldCalls: __tickCallCount },
+              done: true,
+              callStack: [],
+              callCounts: Object.assign({}, __callCounts),
+              recentTransitions: __recentTransitions.slice()
+            };
+          }
           throw err;
         }
       }
@@ -994,11 +1123,41 @@ public final class V3MinimalFSMHost {
     public init(
         staticGuardsSource: String,
         matcher: MinimalCVMatcher,
-        maxNativeMatchCallsPerTick: Int = V3MinimalFSMHost.maxNativeMatchCallsPerTick
+        maxNativeMatchCallsPerTick: Int = V3MinimalFSMHost.maxNativeMatchCallsPerTick,
+        tickTimeoutSec: Double = V3MinimalFSMHost.defaultTickTimeoutSec
     ) {
         self.staticGuardsSource = staticGuardsSource
         self.matcher = matcher
         self.nativeMatchBudgetPerTick = max(16, maxNativeMatchCallsPerTick)
+        self.tickTimeoutSec = tickTimeoutSec.isFinite ? max(0.020, min(5.0, tickTimeoutSec)) : V3MinimalFSMHost.defaultTickTimeoutSec
+    }
+
+    public var watchdogTriggerCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _watchdogTriggerCount
+    }
+
+    public var consecutiveWatchdogTrips: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _consecutiveWatchdogTrips
+    }
+
+    public var tickTimeoutMs: Int {
+        Int((tickTimeoutSec * 1000.0).rounded())
+    }
+
+    public var lastWatchdogReason: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastWatchdogReason
+    }
+
+    public var lastWatchdogAt: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastWatchdogAt
     }
 
     public var registeredSkills: [String] {
@@ -1127,14 +1286,20 @@ public final class V3MinimalFSMHost {
         return currentTaskSource != nil
     }
 
-    /// Halts the active coroutine (`__stopRun`) and clears `_activeCallStack`, while intentionally preserving
-    /// the last post-epoch HFSM telemetry (`_latestHFSM`, `_hfsmHistory`, `_hfsmCompletedCodes`, `_hfsmHotspots`)
-    /// so operators can inspect post-epoch Hotspot Profiler & transition traces until the next `hotReload` / `restartCurrent`!
+    /// Halts the active coroutine (`__stopRun`) on its owning serial JSC queue and clears `_activeCallStack`,
+    /// while intentionally preserving the last post-epoch HFSM telemetry (`_latestHFSM`, `_hfsmHistory`,
+    /// `_hfsmCompletedCodes`, `_hfsmHotspots`) so operators can inspect post-epoch Hotspot Profiler &
+    /// transition traces until the next `hotReload` / `restartCurrent`!
     public func stop() {
         lock.lock()
-        defer { lock.unlock() }
-        _ = ctx?.objectForKeyedSubscript("__stopRun")?.call(withArguments: [])
+        let slot = activeSlot
         _activeCallStack = []
+        lock.unlock()
+        if let slot, !slot.isQuarantined {
+            slot.queue.async {
+                _ = slot.ctx?.objectForKeyedSubscript("__stopRun")?.call(withArguments: [])
+            }
+        }
     }
 
     private static func normalizeCallCounts(_ raw: Any?) -> [String: Int] {
@@ -1183,8 +1348,8 @@ public final class V3MinimalFSMHost {
     }
 
     /// Parses and injects `globalThis.__FSM_OVERRIDES__ = JSON.parse(jsonString)` live into the active `JSContext`
-    /// WITHOUT resetting the running coroutine (`__mainGen` / `__callStack`), and caches `lastOverridesJSON`
-    /// so subsequent `hotReload` / `restartCurrent` calls automatically re-inject it.
+    /// on its single-owner serial queue WITHOUT resetting the running coroutine (`__mainGen` / `__callStack`),
+    /// and caches `lastOverridesJSON` so subsequent `hotReload` / `restartCurrent` calls automatically re-inject it.
     @discardableResult
     public func setOverridesJSON(_ jsonString: String) -> Bool {
         guard let data = jsonString.data(using: .utf8),
@@ -1193,13 +1358,25 @@ public final class V3MinimalFSMHost {
             return false
         }
         lock.lock()
-        defer { lock.unlock() }
-        if let activeCtx = ctx {
-            let applied = activeCtx.objectForKeyedSubscript("__setOverridesJSON")?
-                .call(withArguments: [jsonString])?.toBool() ?? false
-            guard applied else { return false }
+        let slot = activeSlot
+        let timeoutSec = tickTimeoutSec
+        lock.unlock()
+
+        if let slot, !slot.isQuarantined {
+            let sema = DispatchSemaphore(value: 0)
+            let appliedBox = Box<Bool>(false)
+            slot.queue.async {
+                appliedBox.value = slot.ctx?.objectForKeyedSubscript("__setOverridesJSON")?
+                    .call(withArguments: [jsonString])?.toBool() ?? false
+                sema.signal()
+            }
+            if sema.wait(timeout: .now() + timeoutSec) != .success || !appliedBox.value {
+                return false
+            }
         }
+        lock.lock()
         lastOverridesJSON = jsonString
+        lock.unlock()
         return true
     }
 
@@ -1207,87 +1384,140 @@ public final class V3MinimalFSMHost {
         combinedTask: String,
         entrySkill: String,
         entryCfg: [String: Any],
-        recordAsPrevious: Bool
+        recordAsPrevious: Bool,
+        resetConsecutiveWatchdog: Bool
     ) -> Result<Void, Error> {
-        guard let newVM = JSVirtualMachine(), let newCtx = JSContext(virtualMachine: newVM) else {
-            return .failure(NSError(domain: "V3MinimalFSM", code: 1, userInfo: [NSLocalizedDescriptionKey: "JSContext init failed"]))
+        let (genId, cachedOverridesJSON, loadTimeoutSec): (UInt64, String?, Double) = lock.withLock {
+            let gid = nextSlotGenId
+            nextSlotGenId &+= 1
+            return (gid, lastOverridesJSON, max(2.0, tickTimeoutSec * 10.0))
         }
-        var evalErr: String?
-        newCtx.exceptionHandler = { _, ex in evalErr = ex?.toString() ?? "JS exception" }
-
-        let tickBudget = TickMatchBudget()
+        let newSlot = JSRunnerSlot(genId: genId)
         let maxCalls = self.nativeMatchBudgetPerTick
-        let nativeMatch: @convention(block) (JSValue, JSValue) -> Double = { [weak self] roiVal, sigVal in
-            guard let self else { return 0.0 }
-            tickBudget.calls += 1
-            if tickBudget.calls > maxCalls {
-                if !tickBudget.exceeded {
-                    tickBudget.exceeded = true
-                    print("[V3MinimalFSMHost] WARNING K7_NATIVE_MATCH_BUDGET_EXCEEDED: >\(maxCalls) __nativeMatch calls in a single tick — aborting tick to protect @MainActor")
-                }
-                if let curCtx = JSContext.current() {
-                    curCtx.exception = JSValue(newErrorFromMessage: "K7_NATIVE_MATCH_BUDGET_EXCEEDED", in: curCtx)
-                }
-                return 0.0
+        let guardsSource = self.staticGuardsSource
+        let matcherRef = self.matcher
+
+        struct LoadOutcome {
+            var error: NSError?
+            var skills: [String] = []
+            var initialStack: [String] = []
+            var initialCounts: [String: Int] = [:]
+            var initialTransitions: [[String: Any]] = []
+        }
+        let outcomeBox = Box<LoadOutcome>(LoadOutcome())
+        let sema = DispatchSemaphore(value: 0)
+
+        newSlot.queue.async {
+            guard let newVM = JSVirtualMachine(), let newCtx = JSContext(virtualMachine: newVM) else {
+                outcomeBox.value.error = NSError(domain: "V3MinimalFSM", code: 1, userInfo: [NSLocalizedDescriptionKey: "JSContext init failed"])
+                sema.signal()
+                return
             }
-            let roi = (roiVal.toArray() as? [NSNumber])?.map { $0.doubleValue } ?? [0, 0, 1, 1]
-            let sig = (sigVal.toDictionary() as? [String: Any]) ?? [:]
-            return self.matcher.match(frame: self.activeFrame, roi: roi, sig: sig)
-        }
-        newCtx.setObject(nativeMatch, forKeyedSubscript: "__nativeMatch" as NSString)
+            var evalErr: String?
+            newCtx.exceptionHandler = { _, ex in evalErr = ex?.toString() ?? "JS exception" }
 
-        let cachedOverridesJSON: String? = {
+            let tickBudget = newSlot.tickBudget
+            let frameBox = newSlot.frameBox
+            let nativeMatch: @convention(block) (JSValue, JSValue) -> Double = { roiVal, sigVal in
+                tickBudget.calls += 1
+                if tickBudget.calls > maxCalls {
+                    if !tickBudget.exceeded {
+                        tickBudget.exceeded = true
+                        print("[V3MinimalFSMHost] WARNING K7_NATIVE_MATCH_BUDGET_EXCEEDED: >\(maxCalls) __nativeMatch calls in a single tick — aborting tick to protect @MainActor")
+                    }
+                    if let curCtx = JSContext.current() {
+                        curCtx.exception = JSValue(newErrorFromMessage: "K7_NATIVE_MATCH_BUDGET_EXCEEDED", in: curCtx)
+                    }
+                    return 0.0
+                }
+                let roi = (roiVal.toArray() as? [NSNumber])?.map { $0.doubleValue } ?? [0, 0, 1, 1]
+                let sig = (sigVal.toDictionary() as? [String: Any]) ?? [:]
+                return matcherRef.match(frame: frameBox.get(), roi: roi, sig: sig)
+            }
+            newCtx.setObject(nativeMatch, forKeyedSubscript: "__nativeMatch" as NSString)
+
+            // 依序載入：Prelude → Overrides 注入 → 靜態守護(受保護) → 動態任務腳本
+            newCtx.evaluateScript(Self.preludeJS)
+            if let overridesJSON = cachedOverridesJSON {
+                _ = newCtx.objectForKeyedSubscript("__setOverridesJSON")?.call(withArguments: [overridesJSON])
+            }
+            newCtx.evaluateScript(guardsSource)
+            newCtx.evaluateScript(combinedTask)
+            if let err = evalErr {
+                outcomeBox.value.error = NSError(domain: "V3MinimalFSM", code: 2, userInfo: [NSLocalizedDescriptionKey: err])
+                sema.signal()
+                return
+            }
+            let cfgVal = JSValue(object: entryCfg, in: newCtx)
+            newCtx.objectForKeyedSubscript("__start")?.call(withArguments: [entrySkill, cfgVal as Any])
+            if let err = evalErr {
+                outcomeBox.value.error = NSError(domain: "V3MinimalFSM", code: 3, userInfo: [NSLocalizedDescriptionKey: err])
+                sema.signal()
+                return
+            }
+
+            newSlot.vm = newVM
+            newSlot.ctx = newCtx
+            outcomeBox.value.skills = (newCtx.objectForKeyedSubscript("__getRegisteredSkills")?.call(withArguments: [])?.toArray() as? [String]) ?? []
+            outcomeBox.value.initialStack = (newCtx.objectForKeyedSubscript("__getActiveCallStack")?.call(withArguments: [])?.toArray() as? [String]) ?? [entrySkill]
+            outcomeBox.value.initialCounts = Self.normalizeCallCounts(
+                newCtx.objectForKeyedSubscript("__getCallCounts")?.call(withArguments: [])?.toDictionary()
+            )
+            outcomeBox.value.initialTransitions = Self.normalizeTransitions(
+                newCtx.objectForKeyedSubscript("__getRecentTransitions")?.call(withArguments: [])?.toArray()
+            )
+            sema.signal()
+        }
+
+        if sema.wait(timeout: .now() + loadTimeoutSec) != .success {
+            newSlot.markQuarantined()
+            let reason = "FSM_LOAD_TIMEOUT"
             lock.lock()
-            defer { lock.unlock() }
-            return lastOverridesJSON
-        }()
-
-        // 依序載入：Prelude → Overrides 注入 → 靜態守護(受保護) → 動態任務腳本
-        newCtx.evaluateScript(Self.preludeJS)
-        if let overridesJSON = cachedOverridesJSON {
-            _ = newCtx.objectForKeyedSubscript("__setOverridesJSON")?.call(withArguments: [overridesJSON])
-        }
-        newCtx.evaluateScript(staticGuardsSource)
-        newCtx.evaluateScript(combinedTask)
-        if let err = evalErr {
-            return .failure(NSError(domain: "V3MinimalFSM", code: 2, userInfo: [NSLocalizedDescriptionKey: err]))
-        }
-        let cfgVal = JSValue(object: entryCfg, in: newCtx)
-        newCtx.objectForKeyedSubscript("__start")?.call(withArguments: [entrySkill, cfgVal as Any])
-        if let err = evalErr {
-            return .failure(NSError(domain: "V3MinimalFSM", code: 3, userInfo: [NSLocalizedDescriptionKey: err]))
+            _watchdogTriggerCount += 1
+            _lastWatchdogReason = reason
+            _lastWatchdogAt = Date().timeIntervalSince1970
+            lastError = reason
+            lock.unlock()
+            print("[FSM_WATCHDOG] 🚨 Script load exceeded \(Int((loadTimeoutSec * 1000).rounded()))ms — quarantined hung JS slot!")
+            return .failure(NSError(domain: "V3MinimalFSM", code: 6, userInfo: [NSLocalizedDescriptionKey: reason]))
         }
 
-        let skills = (newCtx.objectForKeyedSubscript("__getRegisteredSkills")?.call(withArguments: [])?.toArray() as? [String]) ?? []
-        let initialStack = (newCtx.objectForKeyedSubscript("__getActiveCallStack")?.call(withArguments: [])?.toArray() as? [String]) ?? [entrySkill]
-        let initialCounts = Self.normalizeCallCounts(
-            newCtx.objectForKeyedSubscript("__getCallCounts")?.call(withArguments: [])?.toDictionary()
-        )
-        let initialTransitions = Self.normalizeTransitions(
-            newCtx.objectForKeyedSubscript("__getRecentTransitions")?.call(withArguments: [])?.toArray()
-        )
-
-        lock.lock()
-        if recordAsPrevious {
-            previousTaskSource = currentTaskSource
+        let outcome = outcomeBox.value
+        if let err = outcome.error {
+            return .failure(err)
         }
-        currentTaskSource = combinedTask
-        vm = newVM
-        ctx = newCtx
-        activeTickBudget = tickBudget
-        _registeredSkills = skills
-        _activeCallStack = initialStack
-        _callCounts = initialCounts
-        _recentTransitions = initialTransitions
-        _spatialMemoryStats = [:]
-        _latestHFSM = nil
-        _hfsmHistory = []
-        _hfsmCompletedCodes = []
-        _hfsmHotspots = nil
-        _hfsmTickCounter = 0
-        _hfsmPrevCode = ""
-        lastError = nil
-        lock.unlock()
+
+        let oldSlot: JSRunnerSlot? = lock.withLock {
+            if recordAsPrevious {
+                previousTaskSource = currentTaskSource
+            }
+            currentTaskSource = combinedTask
+            let prev = activeSlot
+            activeSlot = newSlot
+            _registeredSkills = outcome.skills
+            _activeCallStack = outcome.initialStack
+            _callCounts = outcome.initialCounts
+            _recentTransitions = outcome.initialTransitions
+            _spatialMemoryStats = [:]
+            _latestHFSM = nil
+            _hfsmHistory = []
+            _hfsmCompletedCodes = []
+            _hfsmHotspots = nil
+            _hfsmTickCounter = 0
+            _hfsmPrevCode = ""
+            lastError = nil
+            if resetConsecutiveWatchdog {
+                _consecutiveWatchdogTrips = 0
+            }
+            return prev
+        }
+        if let oldSlot, !oldSlot.isQuarantined {
+            oldSlot.queue.async {
+                _ = oldSlot.ctx?.objectForKeyedSubscript("__stopRun")?.call(withArguments: [])
+                oldSlot.ctx = nil
+                oldSlot.vm = nil
+            }
+        }
         return .success(())
     }
 
@@ -1299,11 +1529,12 @@ public final class V3MinimalFSMHost {
             combinedTask: combinedTask,
             entrySkill: entrySkill,
             entryCfg: entryCfg,
-            recordAsPrevious: true
+            recordAsPrevious: true,
+            resetConsecutiveWatchdog: true
         )
     }
 
-    /// 重新啟動已載入的 Slot 2 腳本（保留 previousTaskSource 以便回滾）
+    /// 重新啟動已載入的 Slot 2 腳本（保留 previousTaskSource 以便回滾；保留 `_consecutiveWatchdogTrips` 以防無限重啟迴圈！）
     @discardableResult
     public func restartCurrent(entrySkill: String, entryCfg: [String: Any] = [:]) -> Result<Void, Error> {
         lock.lock()
@@ -1316,7 +1547,8 @@ public final class V3MinimalFSMHost {
             combinedTask: cur,
             entrySkill: entrySkill,
             entryCfg: entryCfg,
-            recordAsPrevious: false
+            recordAsPrevious: false,
+            resetConsecutiveWatchdog: false
         )
     }
 
@@ -1330,18 +1562,24 @@ public final class V3MinimalFSMHost {
         return hotReload(taskScripts: [prev], entrySkill: entrySkill, entryCfg: entryCfg)
     }
 
-    /// Read-only status snapshot exposing `registeredSkills`, `activeCallStack`, `callCounts`, and `recentTransitions`.
+    /// Read-only status snapshot exposing `registeredSkills`, `activeCallStack`, `callCounts`, `recentTransitions`,
+    /// deep HFSM telemetry, and JS execution watchdog counters (NEVER blocks on JS execution!).
     public func statusDictionary() -> [String: Any] {
         lock.lock()
         defer { lock.unlock() }
         var dict: [String: Any] = [
-            "initialized": ctx != nil,
+            "initialized": activeSlot != nil || currentTaskSource != nil,
             "hasCurrentScript": currentTaskSource != nil,
             "hasPreviousScript": previousTaskSource != nil,
             "registeredSkills": _registeredSkills,
             "activeCallStack": _activeCallStack,
             "callCounts": _callCounts,
-            "recentTransitions": _recentTransitions
+            "recentTransitions": _recentTransitions,
+            "watchdogTriggerCount": _watchdogTriggerCount,
+            "consecutiveWatchdogTrips": _consecutiveWatchdogTrips,
+            "tickTimeoutMs": Int((tickTimeoutSec * 1000.0).rounded()),
+            "lastWatchdogReason": _lastWatchdogReason,
+            "lastWatchdogAt": _lastWatchdogAt
         ]
         if let err = lastError {
             dict["lastError"] = err
@@ -1381,18 +1619,18 @@ public final class V3MinimalFSMHost {
         return dict
     }
 
-    /// 60Hz 每幀步進（<0.2ms CPU，0% Metal GPU）
+    /// 60Hz 每幀步進（<0.3ms CPU，0% Metal GPU；BEV V3.8p 單一執行緒串列 JSC 佇列 + 150ms 硬逾時防卡死保護！）
     public func step(obs: MinimalObs) -> MinimalStepResult {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let ctx else {
-            _activeCallStack = []
+        let (slot, timeoutSec): (JSRunnerSlot?, Double) = lock.withLock {
+            guard let s = activeSlot, !s.isQuarantined else {
+                _activeCallStack = []
+                return (nil, tickTimeoutSec)
+            }
+            return (s, tickTimeoutSec)
+        }
+        guard let slot else {
             return MinimalStepResult(action: obs.mlAct, emergencyStop: false, stopReason: nil, guardFlags: [:], taskDone: true, callStack: [])
         }
-        activeTickBudget?.calls = 0
-        activeTickBudget?.exceeded = false
-        activeFrame = obs.rawFrame
-        defer { activeFrame = nil }
 
         let safeFinite: (Double) -> Double = { $0.isFinite ? $0 : 0.0 }
         let safeDepthCue6: [Double] = (obs.depthCue6.count == 6 ? obs.depthCue6 : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).map(safeFinite)
@@ -1505,204 +1743,362 @@ public final class V3MinimalFSMHost {
         if obs.lowerCenterVehFrac.isFinite && obs.lowerCenterVehFrac >= 0.0 {
             obsDict["lowerCenterVehFrac"] = max(0.0, min(1.0, obs.lowerCenterVehFrac))
         }
-        let tickRetVal = ctx.objectForKeyedSubscript("__tick")?.call(withArguments: [obsDict])
-        if let budget = activeTickBudget, budget.exceeded {
-            ctx.exception = nil
-            _ = ctx.objectForKeyedSubscript("__stopRun")?.call(withArguments: [])
-            _activeCallStack = []
-            lastError = "K7_NATIVE_MATCH_BUDGET_EXCEEDED"
+
+        struct TickOutcome {
+            var noContext: Bool = false
+            var k7Exceeded: Bool = false
+            var k7Calls: Int = 0
+            var tickFailed: Bool = false
+            var watchdogTriggered: Bool = false
+            var watchdogReason: String? = nil
+            var action: MinimalAction = MinimalAction()
+            var jsHistory: [V3HFSMTransitionEntry]? = nil
+            var jsCompleted: [String]? = nil
+            var jsHotspots: V3HFSMHotspotsSnapshot? = nil
+            var hasJsHotspots: Bool = false
+            var stop: Bool = false
+            var stopReason: String? = nil
+            var flags: [String: Any] = [:]
+            var done: Bool = false
+            var callStack: [String] = []
+            var callCounts: [String: Int] = [:]
+            var recentTransitions: [[String: Any]] = []
+            var spatialStats: [String: Any]? = nil
+        }
+
+        slot.frameBox.set(obs.rawFrame)
+        defer { slot.frameBox.clear() }
+
+        let obsPayload = obsDict
+        let outcomeBox = Box<TickOutcome>(TickOutcome())
+        let sema = DispatchSemaphore(value: 0)
+
+        slot.queue.async {
+            defer { sema.signal() }
+            guard let ctx = slot.ctx else {
+                outcomeBox.value.noContext = true
+                return
+            }
+            slot.tickBudget.calls = 0
+            slot.tickBudget.exceeded = false
+
+            let tickRetVal = ctx.objectForKeyedSubscript("__tick")?.call(withArguments: [obsPayload])
+            if slot.tickBudget.exceeded {
+                ctx.exception = nil
+                _ = ctx.objectForKeyedSubscript("__stopRun")?.call(withArguments: [])
+                outcomeBox.value.k7Exceeded = true
+                outcomeBox.value.k7Calls = slot.tickBudget.calls
+                return
+            }
+            guard let res = tickRetVal?.toDictionary() as? [String: Any] else {
+                outcomeBox.value.tickFailed = true
+                return
+            }
+
+            if (res["watchdogTriggered"] as? Bool) == true {
+                outcomeBox.value.watchdogTriggered = true
+                outcomeBox.value.watchdogReason = (res["watchdogReason"] as? String) ?? (res["stopReason"] as? String) ?? "FSM_ZERO_YIELD_WATCHDOG"
+                outcomeBox.value.flags = (res["flags"] as? [String: Any]) ?? [:]
+                outcomeBox.value.callCounts = Self.normalizeCallCounts(res["callCounts"])
+                outcomeBox.value.recentTransitions = Self.normalizeTransitions(res["recentTransitions"])
+                return
+            }
+
+            let a = (res["action"] as? [String: Any]) ?? [:]
+            var act = MinimalAction()
+            act.lx = (a["lx"] as? Double) ?? 0
+            act.ly = (a["ly"] as? Double) ?? 0
+            act.rx = (a["rx"] as? Double) ?? 0
+            act.ry = (a["ry"] as? Double) ?? 0
+            act.r2 = (a["r2"] as? Double) ?? 0
+            act.l2 = (a["l2"] as? Double) ?? 0
+            act.buttons = (a["buttons"] as? [String]) ?? []
+            act.tag = (a["tag"] as? String) ?? "fsm"
+
+            let parseBevTarget: (Any?) -> V3BEVLockedTarget? = { rawAny in
+                guard let rawAny else { return nil }
+                if rawAny is NSNull { return .empty }
+                guard let raw = rawAny as? [String: Any] else { return nil }
+                let activeFlag = (raw["active"] as? Bool) ?? true
+                if !activeFlag { return .empty }
+                guard let fwd = (raw["fwdM"] as? NSNumber)?.doubleValue,
+                      let lat = (raw["latM"] as? NSNumber)?.doubleValue,
+                      fwd.isFinite, lat.isFinite else {
+                    return nil
+                }
+                let kind = (raw["kind"] as? String) ?? "waypoint"
+                let label = (raw["label"] as? String) ?? ""
+                return V3BEVLockedTarget(active: true, fwdM: fwd, latM: lat, kind: kind, label: label)
+            }
+            if a.keys.contains("bevTarget") {
+                act.bevTarget = parseBevTarget(a["bevTarget"])
+            } else if let globalTargetVal = ctx.objectForKeyedSubscript("__FSM_BEV_TARGET__"),
+                      !globalTargetVal.isUndefined, !globalTargetVal.isNull {
+                act.bevTarget = parseBevTarget(globalTargetVal.toDictionary())
+            }
+
+            let parseBevPath: (Any?) -> V3BEVPlannedPath? = { rawAny in
+                guard let rawAny else { return nil }
+                var rawArray: [Any]? = rawAny as? [Any]
+                var src = "fsm"
+                if rawArray == nil, let dict = rawAny as? [String: Any] {
+                    if let activeFlag = dict["active"] as? Bool, !activeFlag {
+                        return .empty
+                    }
+                    rawArray = dict["points"] as? [Any]
+                    if let s = dict["source"] as? String, !s.isEmpty { src = s }
+                }
+                guard let arr = rawArray else { return nil }
+                if arr.isEmpty { return .empty }
+                var pts: [[Double]] = []
+                pts.reserveCapacity(min(V3BEVPlannedPath.maxWaypoints, arr.count))
+                for item in arr {
+                    if let pair = item as? [Any], pair.count >= 2,
+                       let f = (pair[0] as? NSNumber)?.doubleValue,
+                       let l = (pair[1] as? NSNumber)?.doubleValue,
+                       f.isFinite, l.isFinite {
+                        pts.append([f, l])
+                    } else if let ptDict = item as? [String: Any],
+                              let f = (ptDict["fwdM"] as? NSNumber)?.doubleValue,
+                              let l = (ptDict["latM"] as? NSNumber)?.doubleValue,
+                              f.isFinite, l.isFinite {
+                        pts.append([f, l])
+                    }
+                    if pts.count >= V3BEVPlannedPath.maxWaypoints { break }
+                }
+                return V3BEVPlannedPath(source: src, points: pts)
+            }
+            if let parsedActionPath = parseBevPath(a["bevPath"]) {
+                act.bevPath = parsedActionPath
+            } else if let globalPathVal = ctx.objectForKeyedSubscript("__FSM_BEV_PATH__"),
+                      !globalPathVal.isUndefined, !globalPathVal.isNull {
+                act.bevPath = parseBevPath(globalPathVal.toObject())
+            }
+
+            var rawHfsmDictForExtras: [AnyHashable: Any]? = nil
+            if a.keys.contains("hfsm") {
+                act.hfsm = V3HFSMState.parse(from: a["hfsm"])
+                rawHfsmDictForExtras = a["hfsm"] as? [AnyHashable: Any]
+            } else if let globalHFSMVal = ctx.objectForKeyedSubscript("__FSM_HFSM_STATE__"),
+                      !globalHFSMVal.isUndefined, !globalHFSMVal.isNull {
+                let d = globalHFSMVal.toDictionary()
+                act.hfsm = V3HFSMState.parse(from: d)
+                rawHfsmDictForExtras = d
+            }
+
+            if let histVal = ctx.objectForKeyedSubscript("__FSM_HFSM_HISTORY__"),
+               !histVal.isUndefined, !histVal.isNull,
+               let parsedHist = Self.sanitizeHFSMHistory(histVal.toArray()),
+               !parsedHist.isEmpty {
+                outcomeBox.value.jsHistory = parsedHist
+            }
+            if let completedFromAction = Self.sanitizeCompletedCodes(rawHfsmDictForExtras?["completedCodes"]) {
+                outcomeBox.value.jsCompleted = completedFromAction
+            } else if let compVal = ctx.objectForKeyedSubscript("__FSM_HFSM_COMPLETED__"),
+                      !compVal.isUndefined, !compVal.isNull,
+                      let parsedComp = Self.sanitizeCompletedCodes(compVal.toArray()) {
+                outcomeBox.value.jsCompleted = parsedComp
+            } else if let compCodesVal = ctx.objectForKeyedSubscript("__FSM_HFSM_COMPLETED_CODES__"),
+                      !compCodesVal.isUndefined, !compCodesVal.isNull,
+                      let parsedComp = Self.sanitizeCompletedCodes(compCodesVal.toArray()) {
+                outcomeBox.value.jsCompleted = parsedComp
+            }
+            if let hsFromAction = V3HFSMHotspotsSnapshot.parse(from: rawHfsmDictForExtras?["hotspots"]) {
+                outcomeBox.value.jsHotspots = hsFromAction
+                outcomeBox.value.hasJsHotspots = true
+            } else if let hsVal = ctx.objectForKeyedSubscript("__FSM_HFSM_HOTSPOTS__"),
+                      !hsVal.isUndefined, !hsVal.isNull {
+                outcomeBox.value.jsHotspots = V3HFSMHotspotsSnapshot.parse(from: hsVal.toDictionary())
+                outcomeBox.value.hasJsHotspots = true
+            }
+
+            outcomeBox.value.action = act
+            outcomeBox.value.stop = (res["stop"] as? Bool) ?? false
+            outcomeBox.value.stopReason = res["stopReason"] as? String
+            outcomeBox.value.flags = (res["flags"] as? [String: Any]) ?? [:]
+            outcomeBox.value.done = (res["done"] as? Bool) ?? false
+            outcomeBox.value.callStack = (res["callStack"] as? [String]) ?? []
+            outcomeBox.value.callCounts = Self.normalizeCallCounts(res["callCounts"])
+            outcomeBox.value.recentTransitions = Self.normalizeTransitions(res["recentTransitions"])
+            if let smVal = ctx.objectForKeyedSubscript("__FSM_SPATIAL_MEMORY_STATS__"),
+               !smVal.isUndefined, !smVal.isNull,
+               let smRaw = smVal.toDictionary() {
+                outcomeBox.value.spatialStats = Self.sanitizeSpatialStats(smRaw)
+            }
+        }
+
+        // Layer 2 Hard Wall-Clock Watchdog (`tickTimeoutSec`, default 150ms): NEVER hang main thread or `:8766`!
+        if sema.wait(timeout: .now() + timeoutSec) != .success {
+            slot.markQuarantined()
+            let timeoutMs = Int((timeoutSec * 1000.0).rounded())
+            let (count, consec, trippedBreaker, reason): (Int, Int, Bool, String) = lock.withLock {
+                if activeSlot === slot {
+                    activeSlot = nil
+                }
+                _watchdogTriggerCount += 1
+                _consecutiveWatchdogTrips += 1
+                let breaker = _consecutiveWatchdogTrips > Self.maxConsecutiveWatchdogRecoveries
+                let rsn = breaker ? "FSM_WATCHDOG_CIRCUIT_BREAKER" : "FSM_TICK_TIMEOUT_\(timeoutMs)MS"
+                _lastWatchdogReason = rsn
+                _lastWatchdogAt = Date().timeIntervalSince1970
+                lastError = rsn
+                _activeCallStack = []
+                return (_watchdogTriggerCount, _consecutiveWatchdogTrips, breaker, rsn)
+            }
+            print("[FSM_WATCHDOG] 🚨 Triggered #\(count) (consecutive=\(consec)): \(reason) — quarantined hung JS slot & emitted neutral safe sticks!")
+            let neutralAct = MinimalAction(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], tag: "fsm_watchdog_neutral")
+            return MinimalStepResult(
+                action: neutralAct,
+                emergencyStop: trippedBreaker,
+                stopReason: reason,
+                guardFlags: [
+                    "fsmWatchdogTriggered": true,
+                    "fsmWatchdogTimeout": true,
+                    "fsmWatchdogCount": count,
+                    "fsmWatchdogConsecutive": consec,
+                    "fsmWatchdogReason": reason
+                ],
+                taskDone: true,
+                callStack: []
+            )
+        }
+
+        let outcome = outcomeBox.value
+        if outcome.noContext {
+            lock.withLock { _activeCallStack = [] }
+            return MinimalStepResult(action: obs.mlAct, emergencyStop: false, stopReason: nil, guardFlags: [:], taskDone: true, callStack: [])
+        }
+        if outcome.k7Exceeded {
+            lock.withLock {
+                _activeCallStack = []
+                lastError = "K7_NATIVE_MATCH_BUDGET_EXCEEDED"
+            }
             return MinimalStepResult(
                 action: obs.mlAct,
                 emergencyStop: true,
                 stopReason: "K7_NATIVE_MATCH_BUDGET_EXCEEDED",
                 guardFlags: [
                     "k7NativeMatchBudgetExceeded": true,
-                    "nativeMatchCalls": budget.calls
+                    "nativeMatchCalls": outcome.k7Calls
                 ],
                 taskDone: true,
                 callStack: []
             )
         }
-        guard let res = tickRetVal?.toDictionary() as? [String: Any] else {
-            _activeCallStack = []
-            _latestHFSM = nil
+        if outcome.tickFailed {
+            lock.withLock {
+                _activeCallStack = []
+                _latestHFSM = nil
+            }
             return MinimalStepResult(action: obs.mlAct, emergencyStop: true, stopReason: "JS_TICK_FAILED", guardFlags: [:], taskDone: true, callStack: [])
         }
-        let a = (res["action"] as? [String: Any]) ?? [:]
-        var act = MinimalAction()
-        act.lx = (a["lx"] as? Double) ?? 0
-        act.ly = (a["ly"] as? Double) ?? 0
-        act.rx = (a["rx"] as? Double) ?? 0
-        act.ry = (a["ry"] as? Double) ?? 0
-        act.r2 = (a["r2"] as? Double) ?? 0
-        act.l2 = (a["l2"] as? Double) ?? 0
-        act.buttons = (a["buttons"] as? [String]) ?? []
-        act.tag = (a["tag"] as? String) ?? "fsm"
-
-        // BEV V3.8e (#2521) / V3.8j (#2647): Parse optional `bevTarget` from action dict (or `globalThis.__FSM_BEV_TARGET__` fallback).
-        // Explicit `bevTarget: null` or `{ active: false }` emits `.empty` immediately so stale on-foot targets clear on tick 0!
-        let parseBevTarget: (Any?) -> V3BEVLockedTarget? = { rawAny in
-            guard let rawAny else { return nil }
-            if rawAny is NSNull { return .empty }
-            guard let raw = rawAny as? [String: Any] else { return nil }
-            let activeFlag = (raw["active"] as? Bool) ?? true
-            if !activeFlag { return .empty }
-            guard let fwd = (raw["fwdM"] as? NSNumber)?.doubleValue,
-                  let lat = (raw["latM"] as? NSNumber)?.doubleValue,
-                  fwd.isFinite, lat.isFinite else {
-                return nil
+        if outcome.watchdogTriggered {
+            let rawReason = outcome.watchdogReason ?? "FSM_ZERO_YIELD_WATCHDOG"
+            let (count, consec, trippedBreaker, reason): (Int, Int, Bool, String) = lock.withLock {
+                _watchdogTriggerCount += 1
+                _consecutiveWatchdogTrips += 1
+                let breaker = _consecutiveWatchdogTrips > Self.maxConsecutiveWatchdogRecoveries
+                let rsn = breaker ? "FSM_WATCHDOG_CIRCUIT_BREAKER" : rawReason
+                _lastWatchdogReason = rsn
+                _lastWatchdogAt = Date().timeIntervalSince1970
+                lastError = rsn
+                _activeCallStack = []
+                _callCounts = outcome.callCounts
+                _recentTransitions = outcome.recentTransitions
+                return (_watchdogTriggerCount, _consecutiveWatchdogTrips, breaker, rsn)
             }
-            let kind = (raw["kind"] as? String) ?? "waypoint"
-            let label = (raw["label"] as? String) ?? ""
-            return V3BEVLockedTarget(active: true, fwdM: fwd, latM: lat, kind: kind, label: label)
-        }
-        if a.keys.contains("bevTarget") {
-            act.bevTarget = parseBevTarget(a["bevTarget"])
-        } else if let globalTargetVal = ctx.objectForKeyedSubscript("__FSM_BEV_TARGET__"),
-                  !globalTargetVal.isUndefined, !globalTargetVal.isNull {
-            act.bevTarget = parseBevTarget(globalTargetVal.toDictionary())
+            print("[FSM_WATCHDOG] 🚨 Triggered #\(count) (consecutive=\(consec)): \(reason) — emitted neutral safe sticks!")
+            var wdFlags = outcome.flags
+            wdFlags["fsmWatchdogTriggered"] = true
+            wdFlags["fsmWatchdogCount"] = count
+            wdFlags["fsmWatchdogConsecutive"] = consec
+            wdFlags["fsmWatchdogReason"] = reason
+            let neutralAct = MinimalAction(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], tag: "fsm_watchdog_neutral")
+            return MinimalStepResult(
+                action: neutralAct,
+                emergencyStop: trippedBreaker,
+                stopReason: reason,
+                guardFlags: wdFlags,
+                taskDone: true,
+                callStack: []
+            )
         }
 
-        // BEV V3.8g (#2575): Parse optional `bevPath` (`[[fwdM, latM], ...]`, max 16 pts) from action dict or `globalThis.__FSM_BEV_PATH__`
-        let parseBevPath: (Any?) -> V3BEVPlannedPath? = { rawAny in
-            guard let rawAny else { return nil }
-            var rawArray: [Any]? = rawAny as? [Any]
-            var src = "fsm"
-            if rawArray == nil, let dict = rawAny as? [String: Any] {
-                if let activeFlag = dict["active"] as? Bool, !activeFlag {
-                    return .empty
-                }
-                rawArray = dict["points"] as? [Any]
-                if let s = dict["source"] as? String, !s.isEmpty { src = s }
+        // Healthy tick: commit Swift snapshots cleanly under short lock & reset consecutive watchdog counter!
+        let act = outcome.action
+        let activeStackSnapshot: [String] = lock.withLock {
+            _consecutiveWatchdogTrips = 0
+            _hfsmTickCounter += 1
+            _latestHFSM = act.hfsm
+
+            let usedJSHistory = (outcome.jsHistory != nil)
+            if let jsH = outcome.jsHistory {
+                _hfsmHistory = jsH
             }
-            guard let arr = rawArray else { return nil }
-            if arr.isEmpty { return .empty }
-            var pts: [[Double]] = []
-            pts.reserveCapacity(min(V3BEVPlannedPath.maxWaypoints, arr.count))
-            for item in arr {
-                if let pair = item as? [Any], pair.count >= 2,
-                   let f = (pair[0] as? NSNumber)?.doubleValue,
-                   let l = (pair[1] as? NSNumber)?.doubleValue,
-                   f.isFinite, l.isFinite {
-                    pts.append([f, l])
-                } else if let ptDict = item as? [String: Any],
-                          let f = (ptDict["fwdM"] as? NSNumber)?.doubleValue,
-                          let l = (ptDict["latM"] as? NSNumber)?.doubleValue,
-                          f.isFinite, l.isFinite {
-                    pts.append([f, l])
-                }
-                if pts.count >= V3BEVPlannedPath.maxWaypoints { break }
+            let usedJSCompleted = (outcome.jsCompleted != nil)
+            if let jsC = outcome.jsCompleted {
+                _hfsmCompletedCodes = jsC
             }
-            return V3BEVPlannedPath(source: src, points: pts)
-        }
-        if let parsedActionPath = parseBevPath(a["bevPath"]) {
-            act.bevPath = parsedActionPath
-        } else if let globalPathVal = ctx.objectForKeyedSubscript("__FSM_BEV_PATH__"),
-                  !globalPathVal.isUndefined, !globalPathVal.isNull {
-            act.bevPath = parseBevPath(globalPathVal.toObject())
-        }
+            if outcome.hasJsHotspots {
+                _hfsmHotspots = outcome.jsHotspots
+            } else if act.hfsm == nil {
+                _hfsmHotspots = nil
+            }
 
-        // BEV V3.8m (#2825/#2826/#2828): Parse optional 23-sub-state `hfsm` (`{ phase, code, label, retreatTo?, advanceTo?, transition?, reason? }`)
-        // from `act.hfsm` or `globalThis.__FSM_HFSM_STATE__` fallback, plus bounded 24-entry `history` & `completedCodes`.
-        _hfsmTickCounter += 1
-        var rawHfsmDictForExtras: [AnyHashable: Any]? = nil
-        if a.keys.contains("hfsm") {
-            act.hfsm = V3HFSMState.parse(from: a["hfsm"])
-            rawHfsmDictForExtras = a["hfsm"] as? [AnyHashable: Any]
-        } else if let globalHFSMVal = ctx.objectForKeyedSubscript("__FSM_HFSM_STATE__"),
-                  !globalHFSMVal.isUndefined, !globalHFSMVal.isNull {
-            let d = globalHFSMVal.toDictionary()
-            act.hfsm = V3HFSMState.parse(from: d)
-            rawHfsmDictForExtras = d
-        }
-        _latestHFSM = act.hfsm
-
-        // Read JS-provided history (`globalThis.__FSM_HFSM_HISTORY__`), completedCodes, & hotspots if present.
-        var usedJSHistory = false
-        if let histVal = ctx.objectForKeyedSubscript("__FSM_HFSM_HISTORY__"),
-           !histVal.isUndefined, !histVal.isNull,
-           let parsedHist = Self.sanitizeHFSMHistory(histVal.toArray()),
-           !parsedHist.isEmpty {
-            _hfsmHistory = parsedHist
-            usedJSHistory = true
-        }
-        var usedJSCompleted = false
-        if let completedFromAction = Self.sanitizeCompletedCodes(rawHfsmDictForExtras?["completedCodes"]) {
-            _hfsmCompletedCodes = completedFromAction
-            usedJSCompleted = true
-        } else if let compVal = ctx.objectForKeyedSubscript("__FSM_HFSM_COMPLETED__"),
-                  !compVal.isUndefined, !compVal.isNull,
-                  let parsedComp = Self.sanitizeCompletedCodes(compVal.toArray()) {
-            _hfsmCompletedCodes = parsedComp
-            usedJSCompleted = true
-        } else if let compCodesVal = ctx.objectForKeyedSubscript("__FSM_HFSM_COMPLETED_CODES__"),
-                  !compCodesVal.isUndefined, !compCodesVal.isNull,
-                  let parsedComp = Self.sanitizeCompletedCodes(compCodesVal.toArray()) {
-            _hfsmCompletedCodes = parsedComp
-            usedJSCompleted = true
-        }
-        if let hsFromAction = V3HFSMHotspotsSnapshot.parse(from: rawHfsmDictForExtras?["hotspots"]) {
-            _hfsmHotspots = hsFromAction
-        } else if let hsVal = ctx.objectForKeyedSubscript("__FSM_HFSM_HOTSPOTS__"),
-                  !hsVal.isUndefined, !hsVal.isNull {
-            _hfsmHotspots = V3HFSMHotspotsSnapshot.parse(from: hsVal.toDictionary())
-        } else if act.hfsm == nil {
-            _hfsmHotspots = nil
-        }
-
-        if let curH = act.hfsm, !curH.code.isEmpty {
-            let curCode = curH.code
-            if curCode != _hfsmPrevCode {
-                let prevCode = _hfsmPrevCode
-                if !usedJSCompleted {
-                    // Reset completed set on full steal-and-sell cycle wrap (`6c -> 1b/1a`)
-                    if prevCode == "6c" && (curCode == "1b" || curCode == "1a") {
-                        _hfsmCompletedCodes = []
-                    } else if !prevCode.isEmpty && !prevCode.uppercased().hasPrefix("INT-") {
-                        let trNorm = (curH.transition ?? "").lowercased()
-                        if trNorm != "retreat" && trNorm != "interrupt" && !_hfsmCompletedCodes.contains(prevCode) {
-                            _hfsmCompletedCodes.append(prevCode)
+            if let curH = act.hfsm, !curH.code.isEmpty {
+                let curCode = curH.code
+                if curCode != _hfsmPrevCode {
+                    let prevCode = _hfsmPrevCode
+                    if !usedJSCompleted {
+                        if prevCode == "6c" && (curCode == "1b" || curCode == "1a") {
+                            _hfsmCompletedCodes = []
+                        } else if !prevCode.isEmpty && !prevCode.uppercased().hasPrefix("INT-") {
+                            let trNorm = (curH.transition ?? "").lowercased()
+                            if trNorm != "retreat" && trNorm != "interrupt" && !_hfsmCompletedCodes.contains(prevCode) {
+                                _hfsmCompletedCodes.append(prevCode)
+                            }
                         }
                     }
-                }
-                if !usedJSHistory {
-                    let trStr: String = {
-                        if let t = curH.transition, !t.isEmpty, t != "stay" { return t }
-                        if prevCode.isEmpty { return "start" }
-                        if curH.isInterrupt { return "interrupt" }
-                        return "advance"
-                    }()
-                    let rsnStr = curH.reason ?? curH.label
-                    _hfsmHistory.append(V3HFSMTransitionEntry(
-                        from: prevCode,
-                        to: curCode,
-                        transition: trStr,
-                        reason: rsnStr,
-                        step: _hfsmTickCounter
-                    ))
-                    if _hfsmHistory.count > Self.maxHFSMHistoryEntries {
-                        _hfsmHistory.removeFirst(_hfsmHistory.count - Self.maxHFSMHistoryEntries)
+                    if !usedJSHistory {
+                        let trStr: String = {
+                            if let t = curH.transition, !t.isEmpty, t != "stay" { return t }
+                            if prevCode.isEmpty { return "start" }
+                            if curH.isInterrupt { return "interrupt" }
+                            return "advance"
+                        }()
+                        let rsnStr = curH.reason ?? curH.label
+                        _hfsmHistory.append(V3HFSMTransitionEntry(
+                            from: prevCode,
+                            to: curCode,
+                            transition: trStr,
+                            reason: rsnStr,
+                            step: _hfsmTickCounter
+                        ))
+                        if _hfsmHistory.count > Self.maxHFSMHistoryEntries {
+                            _hfsmHistory.removeFirst(_hfsmHistory.count - Self.maxHFSMHistoryEntries)
+                        }
                     }
+                    _hfsmPrevCode = curCode
                 }
-                _hfsmPrevCode = curCode
+            } else if act.hfsm == nil {
+                _hfsmPrevCode = ""
             }
-        } else if act.hfsm == nil {
-            _hfsmPrevCode = ""
-        }
 
-        let stop = (res["stop"] as? Bool) ?? false
-        let stopReason = res["stopReason"] as? String
-        let flags = (res["flags"] as? [String: Any]) ?? [:]
-        let done = (res["done"] as? Bool) ?? false
-        let rawStack = (res["callStack"] as? [String]) ?? []
-        _activeCallStack = (stop || done) ? [] : rawStack
-        _callCounts = Self.normalizeCallCounts(res["callCounts"])
-        _recentTransitions = Self.normalizeTransitions(res["recentTransitions"])
-        if let smVal = ctx.objectForKeyedSubscript("__FSM_SPATIAL_MEMORY_STATS__"),
-           !smVal.isUndefined, !smVal.isNull,
-           let smRaw = smVal.toDictionary() {
-            _spatialMemoryStats = Self.sanitizeSpatialStats(smRaw)
+            _activeCallStack = (outcome.stop || outcome.done) ? [] : outcome.callStack
+            _callCounts = outcome.callCounts
+            _recentTransitions = outcome.recentTransitions
+            if let sm = outcome.spatialStats {
+                _spatialMemoryStats = sm
+            }
+            return _activeCallStack
         }
-        return MinimalStepResult(action: act, emergencyStop: stop, stopReason: stopReason, guardFlags: flags, taskDone: done, callStack: _activeCallStack)
+        return MinimalStepResult(
+            action: act,
+            emergencyStop: outcome.stop,
+            stopReason: outcome.stopReason,
+            guardFlags: outcome.flags,
+            taskDone: outcome.done,
+            callStack: activeStackSnapshot
+        )
     }
 }
