@@ -40635,6 +40635,118 @@ test("FSM v232i (#2951 E338): (1) mouse_maze_escape foliage_occluded_vehicle_pro
   }
 });
 
+// Unit #668 — FSM v232j (#2965 E339): 5c-2 wheelspin anti-loop + 5b Jersey-barrier guard + topY<=0.02 semi-trailer reject + 20s post-bailout blacklist & 4b on-foot Map gate!
+test("FSM v232j (#2965 E339): (1) 5c-2 wheelspin spike never wipes triedPlaybooks & 2nd stuck within 12s escalates to 5c-4, (2) 5b blocked barrier hands off immediately to 5c-4 reverse (0 forward r2) & >=2s tilted beaching triggers 5c-5, (3) topY<=0.02 && h>=0.40 semi-trailer vetoed in lock+steal while topY=0.25 luxury SUV steals cleanly, (4) on-foot !physEngineActive skips 4b Atlas Map & 5d bailout blacklists 20s/5.5m!", () => {
+  // (1) 5c-2 anti-loop: wheelspin spike cannot wipe triedPlaybooks -> 2nd stuck escalates to 5c-4
+  {
+    const h2 = createHost({ matcher: () => 0.0 });
+    h2.start("opt_a_toggle_shield", { durationSec: 20.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let c5c2 = 0, saw5c4 = false, prev = "", in2At = -1, out2At = -1;
+    for (let k = 0; k < 200; k++) {
+      const spk = in2At >= 0 && k === in2At + 24;
+      const st = (k >= 2 && k < 5) || (out2At >= 0 && k >= out2At + 3 && k < out2At + 8);
+      const r = h2.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: spk ? 10 : 0.2, minimapGpsConf: 1.0, minimapNavSteer: -0.72,
+        bev: { bestFwdClearM: st ? 2.5 : 5.5, dynCells: 85, frontStaticMax: st ? 0.8 : 0.2, l5ContactLocked: false },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: spk, physSpeedMps: spk ? 18.5 : 0.0, physBestClearM: st ? 2.5 : 5.5, physBestOpenSteer: -0.65, physBestRevDir: 0, physStuckPushing: st, physInWater: false, physPitchDeg: 0, physCameraHorizonOk: true },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const code = (r.action.hfsm && r.action.hfsm.code) || "";
+      if (code === "5c-2" && prev !== "5c-2") { c5c2++; if (in2At < 0) in2At = k; }
+      if (prev === "5c-2" && code !== "5c-2" && out2At < 0) out2At = k;
+      if (code === "5c-4") { saw5c4 = true; break; }
+      prev = code;
+    }
+    assert.equal(c5c2, 1, `5c-2 must run at most 1x before escalating, got ${c5c2}`);
+    assert.equal(saw5c4, true, "2nd stuck within 12s must escalate to 5c-4");
+  }
+
+  // (2) 5b concrete barrier guard (0 forward r2 -> instant 5c-4 reverse)
+  {
+    const h8 = createHost({ matcher: () => 0.0 });
+    h8.sandbox.__V231_BOLD_EXIT_STATE__ = {
+      boldRevLeftSec: 0, boldRevDir: -1, boldTurnoutLeftSec: 0, boldRevCooldownSec: 0, boldRevAltSign: 1,
+      boldConsecStuckCount: 2, boldCommittedRevDir: -1, boldRevSteerMag: 0.85, boldSinceLastUnstuckSec: 0,
+      boldCleanMovingSec: 0, boldExitToRoadSec: 6.0, boldExitToRoadTotalSec: 0.5, boldExitRoadCleanSec: 0,
+      boldExitToRoadDir: 1, bayHomingBridgeSec: 0, bayHomingLastNavSteer: 0,
+    };
+    h8.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, exitOnStateChange: false });
+    const r = h8.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.9, minimapNavSteer: 0.70, roadFrac: 0.12,
+      corridorRoad9: [0, 0, 0, 0, 0, 0.4, 0.9, 0.9, 0.8],
+      bev: { bestFwdClearM: 0.0, leftClearM: 4.0, rightClearM: 0.0, fwdArcClearM: [4, 3, 1.5, 0, 0, 0, 0], l5ContactLocked: false },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 2.0, physBestClearM: 0.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false },
+    }));
+    assert.equal(r.action.r2, 0, "5b MUST NOT emit forward r2 into 0.0m Jersey barrier");
+    assert.ok(r.action.l2 >= 0.45 && r.action.tag === "pos:bold_stuck_reverse", `expected instant 5c-4 reverse, got ${r.action.tag}`);
+
+    // Red-Team R2 #2971: Wedged/beached `5b` (`mm=0.50, pitch=-20, l5ContactLocked=true`) MUST escalate `5c-4 -> 5c-5 -> 5d` within <= 10s (c5c4 <= 2, bails == 1)!
+    const hW = createHost({ matcher: () => 0.0 });
+    hW.sandbox.__V231_BOLD_EXIT_STATE__ = {
+      boldRevLeftSec: 0, boldRevDir: -1, boldTurnoutLeftSec: 0, boldRevCooldownSec: 0, boldRevAltSign: 1,
+      boldConsecStuckCount: 2, boldCommittedRevDir: -1, boldRevSteerMag: 0.85, boldSinceLastUnstuckSec: 0,
+      boldCleanMovingSec: 0, boldExitToRoadSec: 5.0, boldExitToRoadTotalSec: 0.0, boldExitRoadCleanSec: 0,
+      boldExitToRoadDir: 1, bayHomingBridgeSec: 0, bayHomingLastNavSteer: 0,
+    };
+    hW.start("opt_a_toggle_shield", { durationSec: 20.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, exitOnStateChange: false });
+    let w5c4 = 0, wPrev = "", wRes = null, wSec = 0;
+    for (let k = 0; k < 240; k++) {
+      const rw = hW.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 0.1, minimapDiff: 0.50, flowMagMean: 0.001, minimapGpsConf: 0.9, minimapNavSteer: 0.70, roadFrac: 0.12,
+        corridorRoad9: [0, 0, 0, 0, 0, 0.4, 0.9, 0.9, 0.8],
+        bev: { bestFwdClearM: 0.0, leftClearM: 2.0, rightClearM: 0.0, fwdArcClearM: [2, 1, 0, 0, 0, 0, 0], l5ContactLocked: true, pitchDeg: -20.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: true, physPitchDeg: -20.0 },
+      }));
+      if (rw.done) { wRes = rw.result; break; }
+      wSec += 0.05;
+      const cw = (rw.action.hfsm && rw.action.hfsm.code) || "";
+      if (cw === "5c-4" && wPrev !== "5c-4") w5c4++;
+      wPrev = cw;
+    }
+    assert.ok(wRes && wRes.reason === "stuck_5c_exhausted_bailout" && w5c4 <= 2 && wSec <= 10.0, `wedged 5b must bail <=10s with <=2 5c-4 launches, got res=${wRes && wRes.reason}, c4=${w5c4}, sec=${wSec.toFixed(2)}s`);
+  }
+
+  // (3) Semi-trailer topY<=0.02 && h>=0.40 rejected even when isOversizedCommercial=false, luxury SUV topY=0.25 preserved
+  {
+    const hSem = createHost({ matcher: () => 0.0 });
+    hSem.start("steal_car", { justDockedAtDoor: true, skipWake: true, holdTriSec: 0.25 });
+    const rSem = hSem.tick(makeObs({
+      dt: 0.05, s1: "on_foot", qteCls: 1, vehFrac: 0.14,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: true, cx: 0.5, topY: 0, w: 0.5, h: 0.472, area: 0.236, dist: 0.25, isOversizedCommercial: false, isSedanCandidate: true }, cars: [{ cx: 0.5, topY: 0, w: 0.5, h: 0.472, area: 0.236, dist: 0.25, aspectRatio: 1.88, isOversizedCommercial: false, isSedanCandidate: true }] },
+    }));
+    assert.ok(rSem.done && rSem.result && rSem.result.unsellableCommercialVetoed === true, "topY=0 && h=0.472 semi-trailer MUST be vetoed in steal_car");
+
+    const hSuv = createHost({ matcher: () => 0.0 });
+    hSuv.start("steal_car", { justDockedAtDoor: true, skipWake: true, holdTriSec: 0.25 });
+    const rSuv = hSuv.tick(makeObs({
+      dt: 0.05, s1: "on_foot", qteCls: 1, vehFrac: 0.18, v3LiveOCRSample: ["△ 複製鑰匙"],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0, cars: [{ cx: 0.0, topY: 0.25, w: 0.55, h: 0.34, area: 0.187, dist: 0.18, aspectRatio: 2.1, isOversizedCommercial: true, isSedanCandidate: false }] },
+    }));
+    assert.ok(!rSuv.done && (rSuv.action.tag === "steal_hold_tri" || rSuv.action.tag === "pos:steal_key_clone_tri") && Array.isArray(rSuv.action.buttons) && rSuv.action.buttons.includes("triangle"), "E336 wide luxury SUV (topY=0.25) must still steal cleanly");
+  }
+
+  // (4) On-foot !physEngineActive skips 4b Atlas Map + 5d bailout pushes 20s/5.5m spatial blacklist
+  {
+    const hWp = createHost({ matcher: () => 0.0 });
+    hWp.start("set_paynspray_waypoint", { allowSeatedCrossModal: true, force: true });
+    const rWp = hWp.tick(makeObs({ dt: 0.05, s1: "on_foot", vehFrac: 0.083, dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0 } }));
+    assert.ok(rWp.done && rWp.result && rWp.result.reason === "skipped_on_foot_not_in_vehicle", "on_foot + !physEngineActive MUST skip set_paynspray_waypoint");
+
+    const hBl = createHost({ matcher: () => 0.0 });
+    hBl.sandbox.__FSM_REMEMBERED_CARS__ = [{ fwdM: 2.0, latM: 0.0, area: 0.05, ttlSec: 20.0 }];
+    hBl.sandbox.__V232_STUCK_ROUTER__ = { activePlaybook: null, callerCode: "5a", playbookElapsedSec: 0, playbookDurSec: 0, playbookDir: 1, playbookDispM: 0, triedPlaybooks: ["5c-2", "5c-4", "5c-5"], failedRounds: 3, rollingSteerEma: 0, rollingSpeedMps: 0, rollingLeftM: 2, rollingRightM: 2, cleanCruiseSec: 0, cleanCruiseDispM: 0, clockSec: 12.0, recent5cTimes: [5, 8, 11], tiltedBeachedSec: 0 };
+    hBl.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, exitOnStateChange: false });
+    for (let k = 0; k < 12; k++) {
+      const r = hBl.tick(makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: true, bev: { bestFwdClearM: 0.5, frontStaticMax: 0.95, l5ContactLocked: true }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0, physBestClearM: 0.5, physStuckPushing: true } }));
+      if (r.done) break;
+    }
+    const bl = hBl.sandbox.__FSM_BLACKLISTED_CARS__ || [];
+    assert.ok(bl.some((b) => b && b.ttlSec >= 19.5 && b.radiusM >= 5.5), "5d bailout must push >=20s / >=5.5m spatial blacklist");
+    assert.equal((hBl.sandbox.__FSM_REMEMBERED_CARS__ || []).length, 0, "5d bailout must prune remembered cars within 6.0m");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

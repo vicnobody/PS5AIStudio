@@ -362,9 +362,23 @@
    * `present === true && !isMovingFast`. Also exposes `onlyFastPassBy` when `isMovingFast && !present`
    * so on-foot SF avoids sprinting blindly into oncoming traffic after fast pass-by vehicles!
    */
+  // FSM v232j (#2965 P1 #3 — E339 c06 Iron Law #1 Semi-Trailer `topY <= 0.02 && h >= 0.40` Reject):
+  // Touching the very top edge of the 720p frame with height >= 0.40 is ALWAYS an 18-wheeler / towering rig —
+  // NEVER exempt via wide aspect ratio (while preserving E336 luxury SUVs at `topY = 0.23..0.32`)!
+  function isTopEdgeSemiTrailerShapeLock(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    const hasTop = obj.topY !== undefined && obj.topY !== null && Number.isFinite(Number(obj.topY));
+    const cTopY = hasTop ? Number(obj.topY) : 1.0;
+    const cH = Number(obj.h !== undefined ? obj.h : obj.heightFrac) || 0.0;
+    const cW = Number(obj.w) || 0.0;
+    const cArea = Number(obj.area) || (cW * cH);
+    return Boolean(hasTop && cTopY <= 0.02 && cH >= 0.40 && (cArea === 0 || cArea >= 0.08));
+  }
+
   function isDisallowedSedanTarget(obj) {
     if (!obj || typeof obj !== "object") return false;
     return Boolean(
+      isTopEdgeSemiTrailerShapeLock(obj) ||
       obj.isOversizedCommercial === true ||
       obj.isYellowHeavyEquip === true ||
       obj.isOwnRedSuvRisk === true ||
@@ -502,29 +516,34 @@
         // Track dominant close towering commercial trucks (`topY<=0.18, h>=0.38, area>=0.08`) or yellow heavy equip /
         // own Red SUV (`area>=0.030`) even if camera motion marks `isParked=false`, so if NO valid sedan exists,
         // `rejectedNonSedanOrOwn=true` blocks `semantic_veh_frac` / `road_depth_dip` from locking onto the truck!
-        const cArea = Number(car.area) || 0;
-        const cCx = Math.abs(Number(car.cx) || 0);
-        const cDist = Number.isFinite(Number(car.dist)) ? Number(car.dist) : 1.0;
         const cH = Number(car.h !== undefined ? car.h : car.heightFrac) || 0;
         const cW = Number(car.w) || 0;
+        const cArea = Number(car.area) || (cW * cH);
+        const cCx = Math.abs(Number(car.cx) || 0);
+        const cDist = Number.isFinite(Number(car.dist)) ? Number(car.dist) : 0.35;
         const hasCTopY = car.topY !== undefined && car.topY !== null && Number.isFinite(Number(car.topY));
         const cTopY = hasCTopY ? Number(car.topY) : 1.0;
         const hasCAr = car.aspectRatio !== undefined && car.aspectRatio !== null && Number.isFinite(Number(car.aspectRatio));
         const cAr = hasCAr ? Number(car.aspectRatio) : 1.0;
+        const isTopEdgeSemiLk = isTopEdgeSemiTrailerShapeLock(car);
         const isWidePassengerProportionLk = Boolean(
+          !isTopEdgeSemiLk &&
           hasCAr && cAr >= 1.85 && hasCTopY && cTopY > 0.16 &&
           car.isYellowHeavyEquip !== true && car.isOwnRedSuvRisk !== true
         );
         const isToweringTrailerOrTruck = Boolean(
-          !isWidePassengerProportionLk &&
-          car.isOversizedCommercial === true &&
-          car.isSedanCandidate === false &&
-          cArea >= 0.08 &&
-          cCx <= 0.85 && (
-            (cH >= 0.38 && cTopY <= 0.18 && cCx <= 0.80) ||
-            (cDist <= 0.42 && cH >= 0.50 && cTopY <= 0.24 && (!hasCAr || cAr <= 2.1)) ||
-            (cDist <= 0.45 && cArea >= 0.16 && cH >= 0.54 && cW >= 0.49) ||
-            (cDist <= 0.45 && cArea >= 0.09 && cH >= 0.68 && cTopY <= 0.24 && (!hasCAr || cAr <= 1.2))
+          isTopEdgeSemiLk || (
+            !isWidePassengerProportionLk &&
+            car.isOversizedCommercial === true &&
+            car.isSedanCandidate === false &&
+            cArea >= 0.08 &&
+            cCx <= 0.85 && (
+              (hasCTopY && cTopY <= 0.05 && cH >= 0.42) ||
+              (cH >= 0.38 && cTopY <= 0.18 && cCx <= 0.80) ||
+              (cDist <= 0.42 && cH >= 0.50 && cTopY <= 0.24 && (!hasCAr || cAr <= 2.1)) ||
+              (cDist <= 0.45 && cArea >= 0.16 && cH >= 0.54 && cW >= 0.49) ||
+              (cDist <= 0.45 && cArea >= 0.09 && cH >= 0.68 && cTopY <= 0.24 && (!hasCAr || cAr <= 1.2))
+            )
           )
         );
         if (
@@ -1275,7 +1294,11 @@
       if (!obsOv) return { trapped: false, awaySign: 1.0 };
       const trOv = (obsOv.traffic && typeof obsOv.traffic === "object") ? obsOv.traffic : null;
       const pkOv = trOv ? trOv.parkedCarTarget : null;
-      if (pkOv && pkOv.present === true && pkOv.isOversizedCommercial !== true && (Number(pkOv.area) || 0) >= 0.025) {
+      const hasAnyTopEdgeSemiOv = Boolean(
+        (pkOv && pkOv.present === true && isTopEdgeSemiTrailerShapeLock(pkOv)) ||
+        (trOv && Array.isArray(trOv.cars) && trOv.cars.some((cT) => isTopEdgeSemiTrailerShapeLock(cT)))
+      );
+      if (!hasAnyTopEdgeSemiOv && pkOv && pkOv.present === true && pkOv.isOversizedCommercial !== true && (Number(pkOv.area) || 0) >= 0.025) {
         return { trapped: false, awaySign: 1.0 };
       }
       const qteIsZero = Number(obsOv.qteCls) === 0;
@@ -1288,40 +1311,45 @@
       for (let i = 0; i < trOv.cars.length; i++) {
         const car = trOv.cars[i];
         if (!car || typeof car !== "object") continue;
-        const cArea = Number(car.area) || 0;
-        const cDist = Number.isFinite(Number(car.dist)) ? Number(car.dist) : 1.0;
-        if (car.isSedanCandidate === true && car.isOversizedCommercial !== true && cArea >= 0.025) {
-          return { trapped: false, awaySign: 1.0 };
-        }
         const hasOvH = car.h !== undefined || car.heightFrac !== undefined;
         const ovH = hasOvH ? (Number(car.h !== undefined ? car.h : car.heightFrac) || 0) : 0;
         const ovW = Number(car.w) || 0;
+        const cArea = Number(car.area) || (ovW * ovH);
+        const cDist = Number.isFinite(Number(car.dist)) ? Number(car.dist) : 0.30;
+        const isTopEdgeSemiOv = isTopEdgeSemiTrailerShapeLock(car);
+        if (!isTopEdgeSemiOv && car.isSedanCandidate === true && car.isOversizedCommercial !== true && cArea >= 0.025) {
+          return { trapped: false, awaySign: 1.0 };
+        }
         const hasOvTopY = car.topY !== undefined && car.topY !== null && Number.isFinite(Number(car.topY));
         const ovTopY = hasOvTopY ? Number(car.topY) : 1.0;
         const hasOvAr = car.aspectRatio !== undefined && car.aspectRatio !== null && Number.isFinite(Number(car.aspectRatio));
         const ovAr = hasOvAr ? Number(car.aspectRatio) : 1.0;
         const isWidePassengerProportionOv = Boolean(
+          !isTopEdgeSemiOv &&
           hasOvAr && ovAr >= 1.85 && hasOvTopY && ovTopY > 0.16 &&
           car.isYellowHeavyEquip !== true && car.isOwnRedSuvRisk !== true
         );
         if (isWidePassengerProportionOv && !liveryTruckOcrNow) {
           continue;
         }
-        // Distinguish true towering 40-ft shipping container trailers (`h>=0.50, topY<=0.24, AR<=2.1`) AND close-up
-        // 18-wheeler semi-truck cabs (`h>=0.58, topY<=0.08, area>=0.16`, E287; or `h>=0.52, w>=0.38, area>=0.11`,
-        // or `h>=0.62, w>=0.30, area>=0.09, AR<=1.6`, E325 c04 PHANTOM — even if qteCls==1!)
-        // from close wide street sedans mis-tagged isOversizedCommercial (`h=0.39..0.47, topY=0.28..0.29, AR=2.6..4.6`, E184 c06)!
         const isToweringSemiCab = Boolean(
-          hasOvH && cDist <= 0.45 && (
-            (hasOvTopY && ovH >= 0.58 && ovTopY <= 0.08 && cArea >= 0.16) ||
-            (ovH >= 0.54 && ovW >= 0.49 && cArea >= 0.16) ||
-            (hasOvTopY && ovH >= 0.68 && ovTopY <= 0.24 && cArea >= 0.09 && (!hasOvAr || ovAr <= 1.2))
+          isTopEdgeSemiOv || (
+            hasOvH && cDist <= 0.50 && (
+              (hasOvTopY && ovTopY <= 0.05 && ovH >= 0.42) ||
+              (hasOvTopY && ovH >= 0.58 && ovTopY <= 0.08 && cArea >= 0.16) ||
+              (ovH >= 0.54 && ovW >= 0.49 && cArea >= 0.16) ||
+              (hasOvTopY && ovH >= 0.68 && ovTopY <= 0.24 && cArea >= 0.09 && (!hasOvAr || ovAr <= 1.2))
+            )
           )
         );
         const isTallTrailerGeom = (hasOvH && hasOvTopY)
           ? Boolean(isToweringSemiCab || (qteIsZero && ovH >= 0.50 && ovTopY <= 0.24 && (!hasOvAr || ovAr <= 2.1)))
           : qteIsZero;
-        if (car.isOversizedCommercial === true && car.isSedanCandidate !== true && cArea >= 0.08 && cDist <= 0.45 && (isTallTrailerGeom || liveryTruckOcrNow) && cArea > dominantArea) {
+        const qualifiesTrailerOv = Boolean(
+          isTopEdgeSemiOv ||
+          (car.isOversizedCommercial === true && car.isSedanCandidate !== true && cArea >= 0.08 && cDist <= 0.50 && (isTallTrailerGeom || liveryTruckOcrNow))
+        );
+        if (qualifiesTrailerOv && cArea > dominantArea) {
           dominantArea = cArea;
           dominantTrailer = car;
         }
@@ -4639,7 +4667,7 @@
           const trNowOv = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
           const foundRealSedanOv = Boolean(
             (!trTrap.trapped && Number(obs.qteCls) === 1) ||
-            (trNowOv && Array.isArray(trNowOv.cars) && trNowOv.cars.some((cS) => cS && cS.isSedanCandidate === true && cS.isOversizedCommercial !== true && (Number(cS.area) || 0) >= 0.025))
+            (trNowOv && Array.isArray(trNowOv.cars) && trNowOv.cars.some((cS) => cS && !isTopEdgeSemiTrailerShapeLock(cS) && cS.isSedanCandidate === true && cS.isOversizedCommercial !== true && (Number(cS.area) || 0) >= 0.025))
           );
           if (foundRealSedanOv) {
             trailerSkipLeftSec = 0.0;

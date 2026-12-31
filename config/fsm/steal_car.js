@@ -651,8 +651,19 @@
       return false;
     }
 
+    function isTopEdgeSemiTrailerShapeSteal(cb) {
+      if (!cb || typeof cb !== "object") return false;
+      const hasTopT = cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY));
+      const cTopY = hasTopT ? Number(cb.topY) : 1.0;
+      const cH = Number(cb.h !== undefined ? cb.h : cb.heightFrac) || 0.0;
+      const cW = Number(cb.w) || 0.0;
+      const cArea = Number(cb.area) || (cW * cH);
+      return Boolean(hasTopT && cTopY <= 0.02 && cH >= 0.40 && (cArea === 0 || cArea >= 0.08));
+    }
+
     function isWidePassengerCarShapeSteal(cb) {
       if (!cb || typeof cb !== "object") return false;
+      if (isTopEdgeSemiTrailerShapeSteal(cb)) return false;
       if (cb.isYellowHeavyEquip === true || cb.isOwnRedSuvRisk === true) return false;
       const hasArW = cb.aspectRatio !== undefined && cb.aspectRatio !== null && Number.isFinite(Number(cb.aspectRatio));
       const hasTopW = cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY));
@@ -669,12 +680,29 @@
       const clsB = (C_st && typeof C_st.inspectEgoVehicleClass === "function") ? C_st.inspectEgoVehicleClass(obsB) : null;
       const hasLiveryOcrB = hasCommercialTruckLiveryOcrSteal(obsB);
       const hasHeavyPromptB = Boolean(clsB && (clsB.heavyWorkPrompt || clsB.trailerDetachPrompt));
+      const hasTopEdgeSemiInCarsB = Boolean(
+        trB && Array.isArray(trB.cars) && trB.cars.some((cb) => {
+          if (!cb || typeof cb !== "object") return false;
+          if (isTopEdgeSemiTrailerShapeSteal(cb)) return true;
+          const hasTopC = cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY));
+          const cTopC = hasTopC ? Number(cb.topY) : 1.0;
+          const cHC = Number(cb.h !== undefined ? cb.h : cb.heightFrac) || 0.0;
+          const cDistC = Number.isFinite(Number(cb.dist)) ? Number(cb.dist) : 0.30;
+          return Boolean(cb.isOversizedCommercial === true && hasTopC && cTopC <= 0.05 && cHC >= 0.42 && cDistC <= 0.50);
+        })
+      );
+      const hasTopEdgeSemiNowB = Boolean(
+        hasTopEdgeSemiInCarsB ||
+        (trB && trB.parkedCarTarget && trB.parkedCarTarget.present === true && isTopEdgeSemiTrailerShapeSteal(trB.parkedCarTarget))
+      );
       const liveDoorNoCommercialOcrB = Boolean(
+        !hasTopEdgeSemiNowB &&
         hasLiveDoorUnlockOcrStealGuard(obsB) &&
         !hasLiveryOcrB &&
         !hasHeavyPromptB
       );
       const primaryWidePassengerB = Boolean(
+        !hasTopEdgeSemiNowB &&
         trB && Array.isArray(trB.cars) && trB.cars.length > 0 &&
         isWidePassengerCarShapeSteal(trB.cars[0]) &&
         !hasLiveryOcrB &&
@@ -729,6 +757,7 @@
         for (let ciB = 0; ciB < trB.cars.length; ciB++) {
           const cb = trB.cars[ciB];
           if (!cb) continue;
+          if (isTopEdgeSemiTrailerShapeSteal(cb)) continue;
           if (cb.isSedanCandidate === true && cb.isOversizedCommercial !== true && (Number(cb.area) || 0) >= 0.03) {
             hasSedanCompetingB = true;
             break;
@@ -738,17 +767,22 @@
           for (let ciB = 0; ciB < trB.cars.length; ciB++) {
             const cb = trB.cars[ciB];
             if (!cb) continue;
+            if (isTopEdgeSemiTrailerShapeSteal(cb)) {
+              semiCabPreBoardB = true;
+              break;
+            }
             if (isWidePassengerCarShapeSteal(cb)) continue;
             const cH = Number(cb.h !== undefined ? cb.h : cb.heightFrac) || 0;
             const cW = Number(cb.w) || 0;
             const cTopY = (cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY))) ? Number(cb.topY) : 1.0;
             const cAr = (cb.aspectRatio !== undefined && cb.aspectRatio !== null && Number.isFinite(Number(cb.aspectRatio))) ? Number(cb.aspectRatio) : 1.0;
-            const cDist = Number.isFinite(Number(cb.dist)) ? Number(cb.dist) : 1.0;
-            const cAreaB = Number(cb.area) || 0;
+            const cDist = Number.isFinite(Number(cb.dist)) ? Number(cb.dist) : 0.30;
+            const cAreaB = Number(cb.area) || (cW * cH);
             if (
               cb.isOversizedCommercial === true &&
               cb.isSedanCandidate !== true &&
-              cDist <= 0.45 && (
+              cDist <= 0.50 && (
+                (cTopY <= 0.05 && cH >= 0.42) ||
                 (cAreaB >= 0.14 && cH >= 0.55 && cTopY <= 0.08) ||
                 (cAreaB >= 0.16 && cH >= 0.54 && cW >= 0.49) ||
                 (cAreaB >= 0.09 && cH >= 0.68 && cTopY <= 0.24 && cAr <= 1.2)

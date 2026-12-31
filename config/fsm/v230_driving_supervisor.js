@@ -608,6 +608,11 @@
       rollingLeftM: readFinite(savedStuckRouter.rollingLeftM, 6.0),
       rollingRightM: readFinite(savedStuckRouter.rollingRightM, 6.0),
       cleanCruiseSec: Math.max(0.0, readFinite(savedStuckRouter.cleanCruiseSec, 0.0)),
+      cleanCruiseDispM: Math.max(0.0, readFinite(savedStuckRouter.cleanCruiseDispM, 0.0)),
+      clockSec: Math.max(0.0, readFinite(savedStuckRouter.clockSec, 0.0)),
+      recent5cTimes: Array.isArray(savedStuckRouter.recent5cTimes) ? savedStuckRouter.recent5cTimes.slice() : [],
+      tiltedBeachedSec: Math.max(0.0, readFinite(savedStuckRouter.tiltedBeachedSec, 0.0)),
+      barrier5bHandoffActive: Boolean(savedStuckRouter.barrier5bHandoffActive),
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -622,6 +627,11 @@
       rollingLeftM: 6.0,
       rollingRightM: 6.0,
       cleanCruiseSec: 0.0,
+      cleanCruiseDispM: 0.0,
+      clockSec: 0.0,
+      recent5cTimes: [],
+      tiltedBeachedSec: 0.0,
+      barrier5bHandoffActive: false,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -672,6 +682,7 @@
         };
         globalThis.__V232_STUCK_ROUTER__ = Object.assign({}, stuckRouter, {
           triedPlaybooks: stuckRouter.triedPlaybooks.slice(),
+          recent5cTimes: Array.isArray(stuckRouter.recent5cTimes) ? stuckRouter.recent5cTimes.slice() : [],
         });
       } else {
         globalThis.__V231_BOLD_EXIT_STATE__ = null;
@@ -755,11 +766,46 @@
       stuckRouter.triedPlaybooks = [];
       stuckRouter.failedRounds = 0;
       stuckRouter.cleanCruiseSec = 0.0;
+      stuckRouter.cleanCruiseDispM = 0.0;
+      stuckRouter.recent5cTimes = [];
+      stuckRouter.tiltedBeachedSec = 0.0;
       globalThis.__V232_STUCK_ROUTER__ = null;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
       }
       sliceGpuDeadPushSec = 0.0;
+    }
+
+    function blacklistBailedOutCarSpatial(ttlSec, radiusM) {
+      const dur = Number.isFinite(Number(ttlSec)) ? Math.max(15.0, Number(ttlSec)) : 20.0;
+      const rad = Number.isFinite(Number(radiusM)) ? Math.max(4.0, Number(radiusM)) : 5.5;
+      if (!Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__)) globalThis.__FSM_BLACKLISTED_CARS__ = [];
+      const blArr = globalThis.__FSM_BLACKLISTED_CARS__;
+      let merged = false;
+      for (let bi = 0; bi < blArr.length; bi++) {
+        if (blArr[bi] && Math.hypot(Number(blArr[bi].fwdM) || 0, Number(blArr[bi].latM) || 0) <= 3.5) {
+          blArr[bi].fwdM = 0.0;
+          blArr[bi].latM = 0.0;
+          blArr[bi].ttlSec = Math.max(Number(blArr[bi].ttlSec) || 0, dur);
+          blArr[bi].radiusM = Math.max(Number(blArr[bi].radiusM) || 0, rad);
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        blArr.push({ fwdM: 0.0, latM: 0.0, ttlSec: dur, radiusM: rad });
+        if (blArr.length > 8) blArr.shift();
+      }
+      if (Array.isArray(globalThis.__FSM_REMEMBERED_CARS__)) {
+        const remArr = globalThis.__FSM_REMEMBERED_CARS__;
+        for (let ri = remArr.length - 1; ri >= 0; ri--) {
+          if (remArr[ri] && Math.hypot(Number(remArr[ri].fwdM) || 0, Number(remArr[ri].latM) || 0) <= 6.0) {
+            remArr.splice(ri, 1);
+          }
+        }
+      }
+      globalThis.__FSM_BEV_TARGET__ = null;
+      globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = true;
     }
 
     function clearAllVehicleAndDeadEngineLatches(preserveDeadEngineCounters, preserveRecentRunningCarNoTri) {
@@ -1490,6 +1536,7 @@
             elapsed += stepDt(ctx.obs);
           }
           clearAllVehicleAndDeadEngineLatches();
+          blacklistBailedOutCarSpatial(20.0, 5.5);
           globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
           resetMotionStates();
           return buildReturn("own_car_or_nonsedan_bailout", { ownCarProtected: true, alreadyPressedBailoutTri: bailTriSent >= 4, s1: "on_foot" });
@@ -1528,6 +1575,7 @@
             elapsed += stepDt(ctx.obs);
           }
           clearAllVehicleAndDeadEngineLatches();
+          blacklistBailedOutCarSpatial(20.0, 5.5);
           globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
           resetMotionStates();
           return buildReturn("own_car_or_nonsedan_bailout", { unsellableCommercial: true, alreadyPressedBailoutTri: bailTriSent >= 4, s1: "on_foot" });
@@ -1615,6 +1663,7 @@
           }
           if (typeof S.markFloodedCarBailoutDone === "function") S.markFloodedCarBailoutDone();
           clearAllVehicleAndDeadEngineLatches();
+          blacklistBailedOutCarSpatial(20.0, 5.5);
           resetMotionStates();
           if (typeof S.isInWaterNow === "function" && S.isInWaterNow(ctx.obs, ctx)) {
             const swResFl = yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swimToShore || {}));
@@ -1791,6 +1840,7 @@
           elapsed += stepDt(ctx.obs);
         }
         clearAllVehicleAndDeadEngineLatches();
+        blacklistBailedOutCarSpatial(20.0, 5.5);
         resetMotionStates();
         return buildReturn("dead_engine_bailout", { deadEngineBailout: true, s1: "on_foot" });
       }
@@ -2205,6 +2255,7 @@
             elapsed += stepDt(ctx.obs);
           }
           clearAllVehicleAndDeadEngineLatches();
+          blacklistBailedOutCarSpatial(20.0, 5.5);
           resetMotionStates();
           globalThis.__FSM_BEV_TARGET__ = null;
           return buildReturn("vehicle_flipped_abandoned", {
@@ -2579,6 +2630,8 @@
         );
 
         // Update 1.5s rolling pre-stuck telemetry during normal non-stuck driving
+        stuckRouter.clockSec += dt;
+        const bevPitchAbs5c = Math.abs(readFinite(bev5c && bev5c.pitchDeg, readFinite(dynTruth.physPitchDeg, 0.0)));
         const inActivePlaybook5c = Boolean(stuckRouter.activePlaybook !== null || boldRevLeftSec > 0 || boldTurnoutLeftSec > 0);
         if (!inActivePlaybook5c) {
           const alphaRoll = clamp(dt / 0.75, 0.04, 0.35);
@@ -2586,24 +2639,49 @@
           stuckRouter.rollingSpeedMps = stuckRouter.rollingSpeedMps * (1.0 - alphaRoll) + dynTruth.physSpeedMps * alphaRoll;
           if (leftM5c !== null) stuckRouter.rollingLeftM = leftM5c;
           if (rightM5c !== null) stuckRouter.rollingRightM = rightM5c;
-          if (dynTruth.physMoving && dynTruth.physSpeedMps >= 3.0 && !dynTruth.physStuckPushing) {
+          // FSM v232j (#2965 P0 #1 — Eliminate `5a <-> 5c-2` 15x Parking-Lot Loop):
+          // ONLY clear `triedPlaybooks` / `failedRounds` / `recent5cTimes` after genuine sustained `5a` cruise
+          // (`>= 1.5s` continuous at `>= 3.0 m/s && !physStuckPushing && !l5ContactLocked`, OR `>= 4.5m` net post-exit cruise)!
+          if (dynTruth.physMoving && dynTruth.physSpeedMps >= 3.0 && !dynTruth.physStuckPushing && !l5Locked5c) {
             stuckRouter.cleanCruiseSec += dt;
-            if (stuckRouter.cleanCruiseSec >= 1.5 && (stuckRouter.triedPlaybooks.length > 0 || stuckRouter.failedRounds > 0)) {
+            stuckRouter.cleanCruiseDispM += Math.min(dynTruth.physSpeedMps, 12.0) * dt;
+            if (
+              (stuckRouter.cleanCruiseSec >= 1.5 || stuckRouter.cleanCruiseDispM >= 4.5) &&
+              (stuckRouter.triedPlaybooks.length > 0 || stuckRouter.failedRounds > 0 || stuckRouter.recent5cTimes.length > 0 || stuckRouter.barrier5bHandoffActive)
+            ) {
               stuckRouter.triedPlaybooks = [];
               stuckRouter.failedRounds = 0;
+              stuckRouter.recent5cTimes = [];
+              stuckRouter.barrier5bHandoffActive = false;
               if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
             }
           } else {
             stuckRouter.cleanCruiseSec = 0.0;
+            stuckRouter.cleanCruiseDispM = 0.0;
+          }
+          // FSM v232j (#2965 P0 #2 — High-Centered / Tilted Barrier Beaching Detector):
+          // Track `>= 2.0s` zero-speed tilted/blocked beaching so `5c-5` rocking -> `5c-6`/`5d` bailout triggers even if `physStuckPushing` lags!
+          const tiltedOrBlockedZeroSpd = Boolean(
+            dynTruth.physSeatedInCar === true &&
+            dynTruth.physEngineActive === true &&
+            !dynTruth.physMoving &&
+            dynTruth.physSpeedMps < 0.3 &&
+            (l5Locked5c || bevPitchAbs5c >= 15.0 || rollDeg5c >= 18.0 || dynTruth.physBestClearM < 1.2)
+          );
+          if (tiltedOrBlockedZeroSpd) {
+            stuckRouter.tiltedBeachedSec += dt;
+          } else if (dynTruth.physMoving && dynTruth.physSpeedMps >= 1.5) {
+            stuckRouter.tiltedBeachedSec = 0.0;
           }
         }
+        const tiltedBeached5cNow = Boolean((stuckRouter.tiltedBeachedSec + 1e-6) >= 2.0 && (bevPitchAbs5c >= 15.0 || rollDeg5c >= 18.0));
 
         // Helper: select best UNTRIED `5c-1..5c-6` playbook from diagnostic signals & escalation order
         const selectPlaybook5c0 = () => {
           const tried = stuckRouter.triedPlaybooks;
           const notTried = (code) => tried.indexOf(code) < 0;
           if (flipped5cNow && notTried("5c-6")) return "5c-6";
-          if (highCenter5cNow && notTried("5c-5")) return "5c-5";
+          if ((highCenter5cNow || tiltedBeached5cNow) && notTried("5c-5")) return "5c-5";
           if (trafficBox5cNow && notTried("5c-2")) return "5c-2";
           if (insideCorner5cNow && notTried("5c-3")) return "5c-3";
           if (sideScrape5cNow && notTried("5c-1")) return "5c-1";
@@ -2625,11 +2703,12 @@
           if (typeof H_5c.clearLoopAlert === "function") H_5c.clearLoopAlert();
         }
 
-        // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or vehicle rollover)
+        // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or vehicle rollover / tilted beaching)
         const triggerStuckRouter = Boolean(
           !inActivePlaybook5c &&
           boldRevCooldownSec <= 0 && (
             (dynTruth.physStuckPushing === true && dynTruth.physEngineActive === true) ||
+            tiltedBeached5cNow ||
             flipped5cNow
           )
         );
@@ -2637,15 +2716,46 @@
           const caller5c = inFinalBayHomingBold ? "6a" : (boldExitToRoadSec > 0 ? "5b" : "5a");
           stuckRouter.callerCode = caller5c;
           stuckRouter.cleanCruiseSec = 0.0;
+          stuckRouter.cleanCruiseDispM = 0.0;
+          stuckRouter.tiltedBeachedSec = 0.0;
+          const barrierBlocked5bInTrigger = Boolean(caller5c === "5b" && (l5Locked5c || dynTruth.physBestClearM < 1.2));
+          if (barrierBlocked5bInTrigger) {
+            stuckRouter.barrier5bHandoffActive = true;
+          }
+          // FSM v232j (#2965 P0 #1): Track rolling `12.0s` stuck triggers without sustained `5a` escape.
+          // If `5c` re-triggers `>= 2×` within `12s`, immediately lock out `"5c-2"` so `5c-0` escalates to `5c-4` deep reverse!
+          const kept5cTimes = [];
+          for (let ti = 0; ti < stuckRouter.recent5cTimes.length; ti++) {
+            if ((stuckRouter.clockSec - stuckRouter.recent5cTimes[ti]) <= 12.0) {
+              kept5cTimes.push(stuckRouter.recent5cTimes[ti]);
+            }
+          }
+          kept5cTimes.push(stuckRouter.clockSec);
+          stuckRouter.recent5cTimes = kept5cTimes;
+          if (stuckRouter.recent5cTimes.length >= 2 && stuckRouter.triedPlaybooks.indexOf("5c-2") < 0) {
+            stuckRouter.triedPlaybooks.push("5c-2");
+            if (H_5c && typeof H_5c.setTriedPlaybooks === "function") {
+              H_5c.setTriedPlaybooks(stuckRouter.triedPlaybooks);
+            }
+          }
           // Record edge `caller -> 5c-0` into HFSM history, callStack & hotspots with 0 wasted neutral tick!
           if (H_5c && typeof H_5c.setState === "function") {
             H_5c.setState("5c-0", "pos:stuck_diag_router", ctx && ctx.stepCount);
           }
 
-          // After >= 3 failed rounds (with < 1.5m displacement each!) outside bay homing -> escalate cleanly to `5d` bailout!
-          if (stuckRouter.failedRounds >= 3 && !inFinalBayHomingBold) {
+          // After >= 3 failed rounds (OR both `5c-4` + `5c-5` exhausted after `5b` barrier handoff!) outside bay homing -> escalate cleanly to `5d` bailout!
+          const barrier5bBothExhausted = Boolean(
+            (stuckRouter.callerCode === "5b" || stuckRouter.barrier5bHandoffActive) &&
+            stuckRouter.triedPlaybooks.indexOf("5c-4") >= 0 &&
+            stuckRouter.triedPlaybooks.indexOf("5c-5") >= 0
+          );
+          if ((stuckRouter.failedRounds >= 3 || barrier5bBothExhausted) && !inFinalBayHomingBold) {
+            boldExitToRoadSec = 0.0;
+            boldExitToRoadTotalSec = 0.0;
+            boldExitRoadCleanSec = 0.0;
+            stuckRouter.barrier5bHandoffActive = false;
             if (H_5c && typeof H_5c.setState === "function") {
-              H_5c.setState("5d", "stuck_3_rounds_failed_bailout", ctx && ctx.stepCount);
+              H_5c.setState("5d", barrier5bBothExhausted ? "5b_barrier_exhausted_bailout" : "stuck_3_rounds_failed_bailout", ctx && ctx.stepCount);
             }
             for (let b5 = 0; b5 < 4 && elapsed < durationSec; b5++) {
               const bAct5 = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
@@ -2654,6 +2764,7 @@
               elapsed += stepDt(ctx.obs);
             }
             clearAllVehicleAndDeadEngineLatches();
+            blacklistBailedOutCarSpatial(20.0, 5.5);
             resetMotionStates();
             return buildReturn("stuck_5c_exhausted_bailout", { stuckBailout: true, s1: "on_foot" });
           }
@@ -2685,7 +2796,11 @@
               }
               boldCommittedRevDir = boldRevDir;
             }
-            if (boldConsecStuckCount === 1) {
+            if (barrierBlocked5bInTrigger) {
+              boldRevLeftSec = 1.65;
+              boldRevSteerMag = 0.85;
+              boldTurnoutLeftSec = 1.50;
+            } else if (boldConsecStuckCount === 1) {
               boldRevLeftSec = 1.35;
               boldRevSteerMag = 0.65;
               boldTurnoutLeftSec = 1.50;
@@ -2700,7 +2815,7 @@
             }
             stuckRouter.playbookDir = boldRevDir;
             stuckRouter.playbookDurSec = boldRevLeftSec + boldTurnoutLeftSec;
-            if (boldConsecStuckCount >= 2 && !inFinalBayHomingBold) {
+            if (boldConsecStuckCount >= 2 && !inFinalBayHomingBold && !barrierBlocked5bInTrigger) {
               boldExitToRoadDir = -boldRevDir;
               boldExitRoadCleanSec = 0.0;
               if (boldExitToRoadSec <= 0) {
@@ -2761,12 +2876,18 @@
           stuckRouter.activePlaybook = null;
           stuckRouter.playbookElapsedSec = 0.0;
           stuckRouter.playbookDurSec = 0.0;
+          // FSM v232j (#2965 P0 #1 — NEVER wipe `triedPlaybooks` / `failedRounds` on a single-frame speed spike!):
+          // Wait for genuine sustained post-exit `5a` cruise (`>= 1.5s` @ `>= 3.0 m/s` or `>= 4.5m` net cruise)
+          // before resetting `triedPlaybooks` & `failedRounds`; record `codeDone` as tried so `5c-2` runs at most 1x per cluster!
           if (accepted) {
-            stuckRouter.triedPlaybooks = [];
-            stuckRouter.failedRounds = 0;
-            if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
+            if (codeDone && codeDone !== "5c-4" && stuckRouter.triedPlaybooks.indexOf(codeDone) < 0) {
+              stuckRouter.triedPlaybooks.push(codeDone);
+              if (H_5c && typeof H_5c.setTriedPlaybooks === "function") {
+                H_5c.setTriedPlaybooks(stuckRouter.triedPlaybooks);
+              }
+            }
             // Pop cleanly back to caller (`5a` / `6a`) on next tick!
-          } else if (codeDone === "5c-4" && !l5Locked5c && boldConsecStuckCount < 3) {
+          } else if (codeDone === "5c-4" && !l5Locked5c && !stuckRouter.barrier5bHandoffActive && boldConsecStuckCount < 3) {
             // Let `5c-4` complete its 3-stage lot-fence escalation (`1.35s -> 2.10s -> 2.60s` + `5b`) before retiring!
           } else {
             if (codeDone && stuckRouter.triedPlaybooks.indexOf(codeDone) < 0) {
@@ -2815,6 +2936,7 @@
               elapsed += stepDt(ctx.obs);
             }
             clearAllVehicleAndDeadEngineLatches();
+            blacklistBailedOutCarSpatial(20.0, 5.5);
             resetMotionStates();
             return buildReturn("vehicle_flipped_bailout", { vehicleFlipped: true, stuckBailout: true, s1: "on_foot" });
           } else {
@@ -2870,8 +2992,12 @@
           }
         } else if (stuckRouter.activePlaybook === "5c-2") {
           // `5c-2 車陣切道`: 0.95s reverse clear + 1.20s cut into open lane
+          // FSM v232j (#2965 P0 #1): Only integrate FORWARD cut displacement (`>= 0.95s`), capped at `<= 6.0 m/s`
+          // so reverse backing + 1-frame wheelspin spikes (`12..18.5 m/s`) NEVER fake `playbookDispM >= 1.5m`!
           stuckRouter.playbookElapsedSec += dt;
-          if (dynTruth.physMoving) stuckRouter.playbookDispM += dynTruth.physSpeedMps * dt;
+          if (stuckRouter.playbookElapsedSec >= 0.95 && dynTruth.physMoving && !dynTruth.physStuckPushing && !l5Locked5c) {
+            stuckRouter.playbookDispM += Math.min(dynTruth.physSpeedMps, 6.0) * dt;
+          }
           if (stuckRouter.playbookElapsedSec < 0.95) {
             const p2r = L0 ? L0.primReverseClear(stuckRouter.playbookDir, 0.72, 0.48, "pos:stuck_5c2_traffic_cut") : null;
             act.lx = p2r ? p2r.lx : clamp(0.72 * stuckRouter.playbookDir, -1.0, 1.0);
@@ -3006,35 +3132,134 @@
             }
           }
           const maxExitStep = 5.5 * clamp(dt, 0.005, 0.050);
-          act.lx = clamp(prevOutLx + clamp(targetLxExit - prevOutLx, -maxExitStep, maxExitStep), -1.0, 1.0);
-          const clrExit = dynTruth.physBestClearM;
-          act.r2 = Number(clamp(0.36 + Math.min(0.10, Math.max(0.0, clrExit - 3.0) * 0.015), 0.36, 0.46).toFixed(4));
-          act.l2 = 0.0;
-          act.buttons = [];
-          act.tag = "pos:bold_exit_to_road";
-          if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5b");
-          navSteerForBeacon = act.lx;
-
-          boldExitToRoadSec = Math.max(0.0, boldExitToRoadSec - dt);
-          boldExitToRoadTotalSec += dt;
-          const rfExit = readFinite(obs.roadFrac, 0.0);
-          const onOpenStreetNow = Boolean(
-            rfExit >= 0.38 &&
-            dynTruth.physBestClearM >= 6.0 &&
-            dynTruth.physMoving === true &&
-            dynTruth.physSpeedMps >= 4.0
+          const candidateLxExit = clamp(prevOutLx + clamp(targetLxExit - prevOutLx, -maxExitStep, maxExitStep), -1.0, 1.0);
+          // FSM v232j (#2965 P0 #2 — E339 c08 Jersey Barrier High-Center Guard in `5b` `pos:bold_exit_to_road`):
+          // NEVER drive forward into a direction whose BEV clearance is blocked (`physBestClearM < 1.2m` OR chosen
+          // steer-side arc clearance `< 1.0m` OR `l5ContactLocked`) just because `corridorRoad9` sees street pixels
+          // *across* a concrete Jersey barrier! Hand off immediately to `5c-0 -> 5c-4` (or `5c-5` if `5c-4` tried/tilted)!
+          const chosenArcIdx5b = clamp(Math.round(((candidateLxExit + 1.0) * 0.5) * 6.0), 0, 6);
+          const chosenSideClearM5b = fwd7Ex
+            ? readFinite(fwd7Ex[chosenArcIdx5b], null)
+            : (candidateLxExit > 0.20 ? rightM5c : (candidateLxExit < -0.20 ? leftM5c : null));
+          const barrierBlocked5bNow = Boolean(
+            l5Locked5c ||
+            dynTruth.physBestClearM < 1.2 ||
+            (chosenSideClearM5b !== null && chosenSideClearM5b < 1.0)
           );
-          if (onOpenStreetNow) {
-            boldExitRoadCleanSec += dt;
+          if (barrierBlocked5bNow) {
+            stuckRouter.callerCode = "5b";
+            stuckRouter.cleanCruiseSec = 0.0;
+            stuckRouter.cleanCruiseDispM = 0.0;
+            stuckRouter.barrier5bHandoffActive = true;
+            // FSM v232j R2 (#2971 Red-Team P1): NEVER re-launch `5c-4` forever when permanently wedged/beached in `5b`!
+            // Once BOTH `5c-4` and `5c-5` have already been tried (or `failedRounds >= 3`), clear `boldExitToRoadSec = 0.0`,
+            // emit 4-tick K6-clean `5d` `triangle` bailout + `20s/5.5m` spatial blacklist, and return `stuck_5c_exhausted_bailout`!
+            const exhausted5bBarrier = Boolean(
+              (stuckRouter.triedPlaybooks.indexOf("5c-4") >= 0 && stuckRouter.triedPlaybooks.indexOf("5c-5") >= 0) ||
+              stuckRouter.failedRounds >= 3
+            );
+            if (exhausted5bBarrier) {
+              boldExitToRoadSec = 0.0;
+              boldExitToRoadTotalSec = 0.0;
+              boldExitRoadCleanSec = 0.0;
+              stuckRouter.barrier5bHandoffActive = false;
+              if (H_5c && typeof H_5c.setState === "function") {
+                H_5c.setState("5d", "5b_barrier_exhausted_bailout", ctx && ctx.stepCount);
+              }
+              for (let b5b = 0; b5b < 4 && elapsed < durationSec; b5b++) {
+                const bAct5b = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+                if (H_5c) H_5c.stamp(bAct5b, "5d");
+                yield bAct5b;
+                elapsed += stepDt(ctx.obs);
+              }
+              clearAllVehicleAndDeadEngineLatches();
+              blacklistBailedOutCarSpatial(20.0, 5.5);
+              resetMotionStates();
+              return buildReturn("stuck_5c_exhausted_bailout", { stuckBailout: true, s1: "on_foot" });
+            }
+            if (H_5c && typeof H_5c.setState === "function") {
+              H_5c.setState("5c-0", "5b_barrier_blocked_handoff", ctx && ctx.stepCount);
+            }
+            const useRock5c5 = Boolean(
+              (tiltedBeached5cNow && stuckRouter.triedPlaybooks.indexOf("5c-5") < 0) ||
+              (stuckRouter.triedPlaybooks.indexOf("5c-4") >= 0 && stuckRouter.triedPlaybooks.indexOf("5c-5") < 0)
+            );
+            const awayBarrierDir = dynTruth.physBestRevDir !== 0
+              ? dynTruth.physBestRevDir
+              : (candidateLxExit >= 0 ? -1 : 1);
+            if (useRock5c5) {
+              // Decrement `5b` timer toward expiry while preserving a `0.5s` handoff window so immediate post-`5c-5`
+              // exhaustion enters `exhausted5bBarrier` -> `5d` bailout cleanly even if `physStuckPushing === false`!
+              boldExitToRoadSec = Math.max(0.5, Math.min(boldExitToRoadSec, 1.5));
+              boldExitToRoadTotalSec = Math.min(10.0, boldExitToRoadTotalSec + 2.0);
+              stuckRouter.activePlaybook = "5c-5";
+              stuckRouter.playbookElapsedSec = 0.0;
+              stuckRouter.playbookDurSec = 2.00;
+              stuckRouter.playbookDir = awayBarrierDir;
+              stuckRouter.playbookDispM = 0.0;
+              const r5b = L0 ? L0.primRockChassis(0, awayBarrierDir, "pos:stuck_5c5_chassis_rock") : null;
+              act.lx = r5b ? r5b.lx : clamp(0.95 * awayBarrierDir, -1.0, 1.0);
+              act.r2 = 0.0;
+              act.l2 = r5b ? r5b.l2 : 0.58;
+              act.buttons = [];
+              act.tag = "pos:stuck_5c5_chassis_rock";
+              if (H_5c) H_5c.stamp(act, "5c-5");
+            } else {
+              boldExitToRoadSec = Math.max(0.5, boldExitToRoadSec - 1.5);
+              boldExitToRoadTotalSec = Math.min(10.0, boldExitToRoadTotalSec + 1.5);
+              boldConsecStuckCount++;
+              boldRevDir = awayBarrierDir;
+              boldCommittedRevDir = awayBarrierDir;
+              boldRevSteerMag = 0.85;
+              boldRevLeftSec = 1.65;
+              boldTurnoutLeftSec = 1.50;
+              boldRevCooldownSec = 1.00;
+              stuckRouter.activePlaybook = "5c-4";
+              stuckRouter.playbookElapsedSec = 0.0;
+              stuckRouter.playbookDurSec = boldRevLeftSec + boldTurnoutLeftSec;
+              stuckRouter.playbookDir = boldRevDir;
+              stuckRouter.playbookDispM = 0.0;
+              const r4b = L0 ? L0.primReverseClear(boldRevDir, boldRevSteerMag, 0.50, "pos:bold_stuck_reverse") : null;
+              act.lx = r4b ? r4b.lx : clamp(boldRevSteerMag * boldRevDir, -1.0, 1.0);
+              act.r2 = 0.0;
+              act.l2 = r4b ? r4b.l2 : 0.50;
+              act.buttons = [];
+              act.tag = "pos:bold_stuck_reverse";
+              if (H_5c) H_5c.stamp(act, "5c-4");
+            }
+            stuckReversesInSlice++;
+            isMpcRevOrPeek = true;
           } else {
-            boldExitRoadCleanSec = 0.0;
-          }
-          if ((boldExitRoadCleanSec + 1e-6) >= 1.50 || (boldExitToRoadTotalSec + 1e-6) >= 10.0) {
-            boldExitToRoadSec = 0.0;
-            boldExitToRoadTotalSec = 0.0;
-            boldExitRoadCleanSec = 0.0;
-          } else if (boldExitToRoadSec <= 0.10 && boldExitToRoadTotalSec < 9.9 && rfExit < 0.25) {
-            boldExitToRoadSec = Math.min(3.5, Math.max(0.0, 10.0 - boldExitToRoadTotalSec));
+            act.lx = candidateLxExit;
+            const clrExit = dynTruth.physBestClearM;
+            act.r2 = Number(clamp(0.36 + Math.min(0.10, Math.max(0.0, clrExit - 3.0) * 0.015), 0.36, 0.46).toFixed(4));
+            act.l2 = 0.0;
+            act.buttons = [];
+            act.tag = "pos:bold_exit_to_road";
+            if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5b");
+            navSteerForBeacon = act.lx;
+
+            boldExitToRoadSec = Math.max(0.0, boldExitToRoadSec - dt);
+            boldExitToRoadTotalSec += dt;
+            const rfExit = readFinite(obs.roadFrac, 0.0);
+            const onOpenStreetNow = Boolean(
+              rfExit >= 0.38 &&
+              dynTruth.physBestClearM >= 6.0 &&
+              dynTruth.physMoving === true &&
+              dynTruth.physSpeedMps >= 4.0
+            );
+            if (onOpenStreetNow) {
+              boldExitRoadCleanSec += dt;
+            } else {
+              boldExitRoadCleanSec = 0.0;
+            }
+            if ((boldExitRoadCleanSec + 1e-6) >= 1.50 || (boldExitToRoadTotalSec + 1e-6) >= 10.0) {
+              boldExitToRoadSec = 0.0;
+              boldExitToRoadTotalSec = 0.0;
+              boldExitRoadCleanSec = 0.0;
+            } else if (boldExitToRoadSec <= 0.10 && boldExitToRoadTotalSec < 9.9 && rfExit < 0.25) {
+              boldExitToRoadSec = Math.min(3.5, Math.max(0.0, 10.0 - boldExitToRoadTotalSec));
+            }
           }
         } else {
           // FSM v232 (#2824 — Stage `5a 馬路巡航（連續控制）`):
@@ -3988,6 +4213,7 @@
             elapsed += stepDt(ctx.obs);
           }
           clearAllVehicleAndDeadEngineLatches();
+          blacklistBailedOutCarSpatial(20.0, 5.5);
           globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
           resetMotionStates();
           return buildReturn("vehicle_wedged_abandoned", { abandonedWedgedCar: true, s1: "on_foot" });

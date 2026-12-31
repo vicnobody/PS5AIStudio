@@ -1416,6 +1416,13 @@
         (hasWpCov ? wpCov >= 0.20 : wpEgoVis)
       );
     };
+    const dtWpGuard = (ctx.obs && ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object") ? ctx.obs.dynamicTruth : null;
+    // FSM v232j (#2965 P1 #4 — E339 c05 On-Foot `topDownActive` False-Seated Opens Atlas Map Cure):
+    // Hard-gate `4b` Atlas Map open on `physEngineActive || s1 === "in_vehicle"` whenever `dynamicTruth` is present —
+    // NEVER open Atlas Map when `s1 === "on_foot" && !physEngineActive`!
+    if (!c.allowOnFoot && dtWpGuard !== null && ctx.obs && ctx.obs.s1 === "on_foot" && dtWpGuard.physEngineActive !== true) {
+      return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
+    }
     const seatedCrossModalOk = isSeatedCrossModalWp(ctx.obs);
     const startedInVehicleWp = Boolean(
       ctx.obs && (ctx.obs.s1 === "in_vehicle" || seatedCrossModalOk)
@@ -3144,6 +3151,40 @@
       globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, tReq);
       globalThis.__FSM_REQUIRE_1B_SCAN_SEC__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_SEC__) || 0.0, sReq);
     }
+    // FSM v232j (#2965 P1 #4 — Post-Bailout `20s` Spatial Blacklist):
+    // Push `{ fwdM: 0, latM: 0, ttlSec: 20.0, radiusM: 5.5 }` into `__FSM_BLACKLISTED_CARS__` and prune
+    // `__FSM_REMEMBERED_CARS__` within `6.0m` on EVERY intentional car bailout so Jason never re-locks the same pinned car!
+    function blacklistBailedOutCarMission(ttlSec, radiusM) {
+      const dur = Number.isFinite(Number(ttlSec)) ? Math.max(15.0, Number(ttlSec)) : 20.0;
+      const rad = Number.isFinite(Number(radiusM)) ? Math.max(4.0, Number(radiusM)) : 5.5;
+      if (!Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__)) globalThis.__FSM_BLACKLISTED_CARS__ = [];
+      const blArr = globalThis.__FSM_BLACKLISTED_CARS__;
+      let merged = false;
+      for (let bi = 0; bi < blArr.length; bi++) {
+        if (blArr[bi] && Math.hypot(Number(blArr[bi].fwdM) || 0, Number(blArr[bi].latM) || 0) <= 3.5) {
+          blArr[bi].fwdM = 0.0;
+          blArr[bi].latM = 0.0;
+          blArr[bi].ttlSec = Math.max(Number(blArr[bi].ttlSec) || 0, dur);
+          blArr[bi].radiusM = Math.max(Number(blArr[bi].radiusM) || 0, rad);
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        blArr.push({ fwdM: 0.0, latM: 0.0, ttlSec: dur, radiusM: rad });
+        if (blArr.length > 8) blArr.shift();
+      }
+      if (Array.isArray(globalThis.__FSM_REMEMBERED_CARS__)) {
+        const remArr = globalThis.__FSM_REMEMBERED_CARS__;
+        for (let ri = remArr.length - 1; ri >= 0; ri--) {
+          if (remArr[ri] && Math.hypot(Number(remArr[ri].fwdM) || 0, Number(remArr[ri].latM) || 0) <= 6.0) {
+            remArr.splice(ri, 1);
+          }
+        }
+      }
+      globalThis.__FSM_BEV_TARGET__ = null;
+      globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = true;
+    }
     function isTransientOverheadOrSeatedOnFootMission(obsT) {
       if (!obsT || typeof obsT !== "object") return false;
       if (obsT.s1 !== "on_foot") return false;
@@ -4167,6 +4208,7 @@
               if (typeof S.markFloodedCarBailoutDone === "function") S.markFloodedCarBailoutDone();
               causalVehicleLatched = false;
               clearRecentRunningCarNoTri();
+              blacklistBailedOutCarMission(20.0, 5.5);
               clearDeadEngineAndEverMovedMissionGlobals();
               if (typeof S.isInWaterNow === "function" && S.isInWaterNow(ctx.obs, ctx)) {
                 const swimResFl = yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swim || {}));
@@ -8039,7 +8081,12 @@
         // open-top / low-coverage vehicles (`cov < 0.15`) NEVER skip `set_paynspray_waypoint` into a 5s cooldown loop!
         const dtPreMap = readDynTruthMission(ctx.obs);
         const noSeatedCarAfterGetaway = dtPreMap !== null
-          ? Boolean(stoleThisCycle && dtPreMap.physSeatedInCar === false)
+          ? Boolean(
+              stoleThisCycle && (
+                dtPreMap.physSeatedInCar === false ||
+                (ctx.obs && ctx.obs.s1 === "on_foot" && dtPreMap.physEngineActive !== true && !preMapEgoVis && (!hasPreMapCov || preMapCov < 0.15) && (!hasPreMapVf || preMapVf < 0.12))
+              )
+            )
           : Boolean(
               stoleThisCycle &&
               ctx.obs &&
@@ -8064,8 +8111,9 @@
           }
           continue;
         }
+        // FSM v232j (#2965 P1 #4): Hard-gate `4b` Atlas Map open on `physEngineActive || s1 === "in_vehicle"`!
         const seatedVisualPreMap = dtPreMap !== null
-          ? Boolean(dtPreMap.physSeatedInCar === true)
+          ? Boolean(dtPreMap.physSeatedInCar === true && (dtPreMap.physEngineActive === true || (ctx.obs && ctx.obs.s1 === "in_vehicle")))
           : Boolean((ctx.obs && ctx.obs.s1 === "in_vehicle" && !uncorroboratedInVehBlip) || stolenCrossModalPreMap);
         const alreadyAtPayNSprayPreMap = Boolean(
           ctx.obs && ctx.obs.route && typeof ctx.obs.route === "object" &&
@@ -8633,7 +8681,8 @@
             break;
           }
 
-          if (driveRes && (driveRes.reason === "vehicle_wedged_abandoned" || driveRes.reason === "vehicle_flipped_abandoned" || driveRes.abandonedFlippedCar === true || driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true || driveRes.reason === "dead_engine_bailout" || driveRes.deadEngineBailout === true)) {
+          if (driveRes && (driveRes.reason === "vehicle_wedged_abandoned" || driveRes.reason === "vehicle_flipped_abandoned" || driveRes.reason === "vehicle_flipped_bailout" || driveRes.reason === "stuck_5c_exhausted_bailout" || driveRes.stuckBailout === true || driveRes.abandonedFlippedCar === true || driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true || driveRes.reason === "dead_engine_bailout" || driveRes.deadEngineBailout === true)) {
+            blacklistBailedOutCarMission(20.0, 5.5);
             // Pit Stop 119 (#974 v112-pit119) + v137-pit162 (#1125 E162 c03/c04 overturned dark car):
             // Upside-down / destroyed-engine / wedged car already exited cleanly via K6-clean △ ->
             // clear ALL vehicle latches; if currently wanted, break immediately so `evade_police_sf` sprints away on foot,
@@ -8659,11 +8708,16 @@
                 cycleYielded = true;
                 const rxPivotAb = fWalk < 0.85 ? 0.44 : 0.18;
                 yield { lx: 0.45, ly: -1.0, rx: rxPivotAb, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
-                fWalk += stepDt(ctx.obs);
+                const fwdt = stepDt(ctx.obs);
+                if (globalThis.__FSM_LOCK_SPATIAL__ && typeof globalThis.__FSM_LOCK_SPATIAL__.deadReckon === "function") {
+                  globalThis.__FSM_LOCK_SPATIAL__.deadReckon(ctx.obs, -1.0, rxPivotAb, fwdt, 0.45);
+                }
+                fWalk += fwdt;
               }
             }
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
+            clearRecentRunningCarNoTri();
             globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
             clearStolenSedanConfirmation();
             summary.payNSprayMarked = false;
@@ -8674,6 +8728,7 @@
             globalThis.__V230_DEAD_ENGINE_IGN_ATTEMPTS__ = 0;
             globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
             globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
+            armPost3f1bBarrier(3, 0.15);
             break;
           }
 
@@ -8783,6 +8838,7 @@
             summary.stolen = false;
             clearStolenSedanConfirmation();
             clearRecentRunningCarNoTri();
+            blacklistBailedOutCarMission(20.0, 5.5);
             globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 3.0;
             armPost3f1bBarrier(3, 0.15);
             recentPayNSprayArrivalSec = 999;
@@ -8833,6 +8889,7 @@
             summary.stolen = false;
             clearStolenSedanConfirmation();
             clearRecentRunningCarNoTri();
+            blacklistBailedOutCarMission(20.0, 5.5);
             recentPayNSprayArrivalSec = 999;
             break;
           }
@@ -9428,6 +9485,7 @@
           }
           if (!globalShadow && !policeActiveForAbandonVeto && !currentlyRollingFreely && !suppressAbandonNearOpenBay && (failedIgnitionAttempts >= 3 || consecutiveFrozenSlices >= 3 || consecutiveTrappedSlices >= 2 || boxedInFencedYard)) {
             clearRecentRunningCarNoTri();
+            blacklistBailedOutCarMission(20.0, 5.5);
             summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
             const stillSeatedInVeh = () =>
               ctx.obs.s1 === "in_vehicle" || Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.35;
