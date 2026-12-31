@@ -4050,6 +4050,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var vlmAssistTriggerCount: Int = 0
     private var lastMapMarkRequestTs: TimeInterval = 0
     private var sprayShopMarkedUntilTs: TimeInterval = 0
+    /// BEV V3.8r (#2916 P1 #2): Last timestamp seeing dry tarmac (`mgRoadAhead >= 0.50`, `mgWaterMax <= 0.05`, `waterFrac < 0.05`, `bevWaterCells == 0`).
+    private var lastDryRoadAheadTs: TimeInterval = -999.0
 
     public init() {}
 
@@ -5018,6 +5020,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             stateProbsEma = [Double](repeating: 0.0, count: 13)
             hasStateEma = false
             currentS1State = .unknown
+            lastDryRoadAheadTs = -999.0
             candidateS1State = nil
             candidateS1Streak = 0
             waterSustainedFrames = 0
@@ -6119,7 +6122,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             egoCarCoverage: s1.traffic.egoCarCoverage,
             minimapGeoWaterMax: max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)),
             minimapGeoRoadAhead: s1.minimapGeo.roadAhead,
-            minimapGeoLandConf: s1.minimapGeo.landConf
+            minimapGeoLandConf: s1.minimapGeo.landConf,
+            bevWaterCells: bev25cmSnap.waterCells,
+            minimapGeoWaterAhead: s1.minimapGeo.waterAhead,
+            minimapGeoWaterLeft: s1.minimapGeo.waterLeft,
+            minimapGeoWaterRight: s1.minimapGeo.waterRight
         ))
 
         // 6. Pure V3.3 CoreML Neural Policy Output + Pure 60 Hz Perception (0 legacy S0 rules; SF/GF runs in MinimalFSM)
@@ -6604,7 +6611,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             egoCarCoverage: s1.traffic.egoCarCoverage,
             minimapGeoWaterMax: max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)),
             minimapGeoRoadAhead: s1.minimapGeo.roadAhead,
-            minimapGeoLandConf: s1.minimapGeo.landConf
+            minimapGeoLandConf: s1.minimapGeo.landConf,
+            bevWaterCells: shadowBEVSnap.waterCells,
+            minimapGeoWaterAhead: s1.minimapGeo.waterAhead,
+            minimapGeoWaterLeft: s1.minimapGeo.waterLeft,
+            minimapGeoWaterRight: s1.minimapGeo.waterRight
         ))
         let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         lock.withLock {
@@ -6862,10 +6873,16 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let (prevR2ForS1, prevL2ForS1): (Double, Double) = execActLock.withLock {
             (Double(lastExecAct16[4]), Double(lastExecAct16[5]))
         }
-        let prevBevPitchDeg = Double(metalBEVSensor.currentGridFrame.snapshot.pitchDeg)
+        let prevBevSnapForS1 = metalBEVSensor.currentGridFrame.snapshot
+        let prevBevPitchDeg = Double(prevBevSnapForS1.pitchDeg)
+        let prevBevWaterCellsForS1 = prevBevSnapForS1.waterCells
         let prevFlowMagForS1: Double = lock.withLock { lastOutput.flowMagMean }
         let prevTruthForS1 = dynamicTruthRefiner.currentTruth
-        let mgWaterMaxForS1 = max(minimapNav.minimapGeo.waterAhead, max(minimapNav.minimapGeo.waterLeft, minimapNav.minimapGeo.waterRight))
+        let mgWaterAheadForS1 = minimapNav.minimapGeo.waterAhead
+        let mgWaterLeftForS1 = minimapNav.minimapGeo.waterLeft
+        let mgWaterRightForS1 = minimapNav.minimapGeo.waterRight
+        let mgWaterMaxForS1 = max(mgWaterAheadForS1, max(mgWaterLeftForS1, mgWaterRightForS1))
+        let mgWaterAllFullForS1 = (mgWaterAheadForS1 >= 0.98 && mgWaterLeftForS1 >= 0.98 && mgWaterRightForS1 >= 0.98)
         let mgRoadAheadForS1 = minimapNav.minimapGeo.roadAhead
         let mgLandConfForS1 = minimapNav.minimapGeo.landConf
         // BEV V3.8j (#2647) / V3.8l (#2810): Detect foreground standing protagonist (`人` box OR SemSeg torso+legs in ego ROI)
@@ -6903,7 +6920,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             semArr: semArr,
             excludeEgoProtagonist: excludeEgoProtagonist
         )
-        let (emaProbs, judgedState): ([Double], V3S1State) = lock.withLock {
+        let (emaProbs, judgedState, recentDryRoadForS1): ([Double], V3S1State, Bool) = lock.withLock {
             if !hasStateEma {
                 stateProbsEma = rawProbs
                 hasStateEma = true
@@ -6918,6 +6935,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             } else if stateProbsEma[5] < 0.65 {
                 waterSustainedFrames = 0
             }
+            if semStats.waterFrac >= 0.15 || prevBevWaterCellsForS1 > 0 || ruleHints.isWaterSwimPrompt {
+                lastDryRoadAheadTs = -999.0
+            } else if mgRoadAheadForS1 >= 0.50 && mgWaterMaxForS1 <= 0.05 && semStats.waterFrac < 0.05 && prevBevWaterCellsForS1 == 0 {
+                lastDryRoadAheadTs = nowTs
+            }
+            let recentDryRoadNow = (nowTs - lastDryRoadAheadTs) >= 0.0 && (nowTs - lastDryRoadAheadTs) <= 1.5
 
             let candidate = Self.classifyPrimaryS1State(
                 probs: stateProbsEma,
@@ -6941,7 +6964,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 prevPhysSpeedMps: prevTruthForS1.physSpeedMps,
                 minimapGeoWaterMax: mgWaterMaxForS1,
                 minimapGeoRoadAhead: mgRoadAheadForS1,
-                minimapGeoLandConf: mgLandConfForS1
+                minimapGeoLandConf: mgLandConfForS1,
+                minimapGeoWaterAllFull: mgWaterAllFullForS1,
+                recentDryRoadOnTarmac: recentDryRoadNow,
+                bevWaterCells: prevBevWaterCellsForS1
             )
             if candidate == currentS1State {
                 candidateS1State = nil
@@ -6970,7 +6996,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                 }
             }
-            return (stateProbsEma, currentS1State)
+            return (stateProbsEma, currentS1State, recentDryRoadNow)
         }
 
         let maskEgoCarForTraffic = !excludeEgoProtagonist || (minimapGpsConf >= 0.45)
@@ -7009,7 +7035,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             sectorRoadFrac: sectorRoadFrac
         )
 
-        let corroboratedWaterForS1 = ruleHints.isWaterSwimPrompt || (mgWaterMaxForS1 >= 0.40)
+        let wantedBlueFlashNotWaterNow = !ruleHints.isWaterSwimPrompt
+            && (semStats.waterFrac < 0.05)
+            && (prevBevWaterCellsForS1 == 0)
+            && (mgWaterAllFullForS1 || (recentDryRoadForS1 && (mgWaterMaxForS1 <= 0.01 || mgRoadAheadForS1 < 0.15)))
+        let corroboratedWaterForS1 = ruleHints.isWaterSwimPrompt || (!wantedBlueFlashNotWaterNow && mgWaterMaxForS1 >= 0.40)
         let skyZenithNotWaterNow = !corroboratedWaterForS1
             && ((prevBevPitchDeg >= 10.0) || (clearC <= 0.15) || (semStats.skyFrac >= 0.55 && semStats.waterFrac < 0.05))
         let dryLandNotWaterNow = !ruleHints.isWaterSwimPrompt
@@ -7020,7 +7050,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             emaProbs: emaProbs,
             judgedState: judgedState,
             hardOnFootNow: hardOnFootNow,
-            skyZenithNotWaterNow: skyZenithNotWaterNow || dryLandNotWaterNow
+            skyZenithNotWaterNow: skyZenithNotWaterNow || dryLandNotWaterNow || wantedBlueFlashNotWaterNow
         )
 
         // 2. QTE 4-class softmax: ["none", "door_prompt", "lockpick_hotwire", "menu_confirm"]
@@ -7436,7 +7466,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         prevPhysSpeedMps: Double = 0.0,
         minimapGeoWaterMax: Double = 0.0,
         minimapGeoRoadAhead: Double = 0.0,
-        minimapGeoLandConf: Double = 0.0
+        minimapGeoLandConf: Double = 0.0,
+        minimapGeoWaterAllFull: Bool = false,
+        recentDryRoadOnTarmac: Bool = false,
+        bevWaterCells: Int = 0
     ) -> V3S1State {
         guard probs.count >= 13 else { return .unknown }
         // Priority hierarchy: non-interactive / critical overlays first
@@ -7489,7 +7522,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let mgWatMax = minimapGeoWaterMax.isFinite ? max(0.0, min(1.0, minimapGeoWaterMax)) : 0.0
         let mgRdAhead = minimapGeoRoadAhead.isFinite ? max(0.0, min(1.0, minimapGeoRoadAhead)) : 0.0
         let mgLConf = minimapGeoLandConf.isFinite ? max(0.0, min(1.0, minimapGeoLandConf)) : 0.0
-        let corroboratedWaterEvidence = ruleHints.isWaterSwimPrompt || (mgWatMax >= 0.40)
+        let wantedBlueFlashNotWater = !ruleHints.isWaterSwimPrompt
+            && (waterF < 0.05)
+            && (bevWaterCells == 0)
+            && (minimapGeoWaterAllFull || (recentDryRoadOnTarmac && (mgWatMax <= 0.01 || mgRdAhead < 0.15)))
+        let corroboratedWaterEvidence = ruleHints.isWaterSwimPrompt || (!wantedBlueFlashNotWater && mgWatMax >= 0.40)
         let skyZenithNotWater = !corroboratedWaterEvidence
             && ((camPitch >= 10.0) || (depthClearanceCenter <= 0.15) || (skyF >= 0.55 && waterF < 0.05))
         let dryLandNotWater = !ruleHints.isWaterSwimPrompt
@@ -7498,6 +7535,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             && ((mgRdAhead >= 0.15) || (mgLConf >= 0.40))
         if !skyZenithNotWater
             && !dryLandNotWater
+            && !wantedBlueFlashNotWater
             && probs[5] >= 0.72
             && waterSustainedFrames >= 5
             && roadFrac < 0.06

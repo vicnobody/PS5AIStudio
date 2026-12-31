@@ -151,7 +151,8 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
     public let redFrac: Double
     /// Stage-5.6.1: Fraction of this vehicle blob's `SemSeg Vehicle` pixels matching yellow heavy-equipment paint.
     public let yellowFrac: Double
-    /// Stage-5.6.1 + BEV V3.8q: True for box trucks, semis, buses, heavy vans (`heightFrac >= 0.30 || topY <= 0.34 || (heightFrac >= 0.22 && topY <= 0.40 && dist >= 0.45 && area >= 0.040) || (area >= 0.08 && aspectRatio < 1.05)`).
+    /// Stage-5.6.1 + BEV V3.8r (#2916 P0 #1): Perspective- & aspect-ratio-aware oversized commercial truck/semi flag
+    /// (preserves close wide passenger SUVs/sedans while catching close towering/boxy trucks & far broadside semis).
     public let isOversizedCommercial: Bool
     /// Stage-5.6.1: True for yellow bulldozers, forklifts, yellow tour boats (`yellowFrac >= 0.18`).
     public let isYellowHeavyEquip: Bool
@@ -159,6 +160,33 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
     public let isOwnRedSuvRisk: Bool
     /// Stage-5.6.1: True ONLY for stealable street sedan candidates (`!isOversizedCommercial && !isYellowHeavyEquip && !isOwnRedSuvRisk`).
     public let isSedanCandidate: Bool
+
+    /// BEV V3.8r (#2916 P0 #1): Perspective- & aspect-ratio-aware commercial box-truck / semi classifier.
+    /// - Close range (`dist < 0.35`): NEVER flags wide horizontal luxury SUVs / sedans (`aspectRatio >= 1.75 && topY > 0.16`,
+    ///   e.g. `E336 c02` Escalade, `c03` Black SUV / G-Wagon); ONLY flags towering trucks touching the top edge
+    ///   (`topY <= 0.14 && heightFrac >= 0.55`) or narrow tall boxy trucks (`aspectRatio < 1.35 && topY <= 0.30 && heightFrac >= 0.34`).
+    /// - Medium/far range (`dist >= 0.35`): requires boxy commercial aspect (`aspectRatio < 1.75`) for standard height/topY
+    ///   triggers so wide/merged sedans (`E336 c04`: `ar=1.81..3.00, topY=0.319`) are NEVER flagged, while still catching
+    ///   towering broadside semis/box trucks at far distance (`dist >= 0.55 && topY <= 0.24 && heightFrac >= 0.26 && area >= 0.050`, `E334 c01`).
+    public static func classifyOversizedCommercial(
+        heightFrac: Double,
+        topY: Double,
+        dist: Double,
+        area: Double,
+        aspectRatio: Double
+    ) -> Bool {
+        if dist < 0.35 {
+            return (topY <= 0.14 && heightFrac >= 0.55)
+                || (aspectRatio < 1.35 && topY <= 0.30 && heightFrac >= 0.34)
+        }
+        let boxyTall = (aspectRatio < 1.75) && (
+            (topY <= 0.34 && heightFrac >= 0.24 && area >= 0.040)
+                || (heightFrac >= 0.32 && topY <= 0.38)
+                || (area >= 0.08 && aspectRatio < 1.05)
+        )
+        let farBroadsideTruck = (dist >= 0.55 && topY <= 0.24 && heightFrac >= 0.26 && area >= 0.050)
+        return boxyTall || farBroadsideTruck
+    }
 
     public init(
         cx: Double = 0.0,
@@ -195,10 +223,13 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
         self.aspectRatio = ar.isFinite ? max(0.0, min(10.0, ar)) : 1.5
         self.redFrac = redFrac.isFinite ? max(0.0, min(1.0, redFrac)) : 0.0
         self.yellowFrac = yellowFrac.isFinite ? max(0.0, min(1.0, yellowFrac)) : 0.0
-        let oversized = isOversizedCommercial ?? (self.heightFrac >= 0.30
-            || self.topY <= 0.34
-            || (self.heightFrac >= 0.22 && self.topY <= 0.40 && self.dist >= 0.45 && self.area >= 0.040)
-            || (self.area >= 0.08 && self.aspectRatio < 1.05))
+        let oversized = isOversizedCommercial ?? Self.classifyOversizedCommercial(
+            heightFrac: self.heightFrac,
+            topY: self.topY,
+            dist: self.dist,
+            area: self.area,
+            aspectRatio: self.aspectRatio
+        )
         let yellowEq = isYellowHeavyEquip ?? (self.yellowFrac >= 0.18)
         let ownRed = isOwnRedSuvRisk ?? (self.redFrac >= 0.18 && (self.aspectRatio < 1.45 || self.heightFrac >= 0.20))
         self.isOversizedCommercial = oversized
@@ -1443,10 +1474,13 @@ public struct V3TrafficTracker: Sendable {
             }
             let isParked = (abs(relVx) < 0.18 && rb.area >= 0.008)
             let aspectRatio = rb.h > 1e-4 ? (rb.w * 16.0) / (rb.h * 9.0) : 1.5
-            let isOversizedCommercial = (rb.h >= 0.30
-                || rb.topY <= 0.34
-                || (rb.h >= 0.22 && rb.topY <= 0.40 && rb.dist >= 0.45 && rb.area >= 0.040)
-                || (rb.area >= 0.08 && aspectRatio < 1.05))
+            let isOversizedCommercial = V3CarBlobSnapshot.classifyOversizedCommercial(
+                heightFrac: rb.h,
+                topY: rb.topY,
+                dist: rb.dist,
+                area: rb.area,
+                aspectRatio: aspectRatio
+            )
             let isYellowHeavyEquip = (rb.yellowFrac >= 0.18)
             let isOwnRedSuvRisk = (rb.redFrac >= 0.18 && (aspectRatio < 1.45 || rb.h >= 0.20))
             let isSedanCandidate = !isOversizedCommercial && !isYellowHeavyEquip && !isOwnRedSuvRisk

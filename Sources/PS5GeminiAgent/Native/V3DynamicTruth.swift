@@ -168,10 +168,15 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
         /// prevents stationary wall-pinned running cars from false-unseating after 0.45s!
         public let egoCarVisible: Bool
         public let egoCarCoverage: Double
-        /// BEV V3.8l (#2810): Minimap water/road/land radar geography prevents dry city pavement from firing `physInWater`!
+        /// BEV V3.8l (#2810) + BEV V3.8r (#2916 P1 #2): Minimap water/road/land radar geography + BEV water cells
+        /// prevent dry city pavement & 2-star flashing blue wanted-minimap artifacts from firing `physInWater`!
         public let minimapGeoWaterMax: Double
         public let minimapGeoRoadAhead: Double
         public let minimapGeoLandConf: Double
+        public let bevWaterCells: Int
+        public let minimapGeoWaterAhead: Double
+        public let minimapGeoWaterLeft: Double
+        public let minimapGeoWaterRight: Double
 
         public init(
             dtSec: Double = 0.033,
@@ -215,7 +220,11 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             egoCarCoverage: Double = 0.0,
             minimapGeoWaterMax: Double = 0.0,
             minimapGeoRoadAhead: Double = 0.0,
-            minimapGeoLandConf: Double = 0.0
+            minimapGeoLandConf: Double = 0.0,
+            bevWaterCells: Int = 0,
+            minimapGeoWaterAhead: Double = 0.0,
+            minimapGeoWaterLeft: Double = 0.0,
+            minimapGeoWaterRight: Double = 0.0
         ) {
             self.dtSec = dtSec
             self.s1State = s1State
@@ -259,6 +268,10 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             self.minimapGeoWaterMax = minimapGeoWaterMax
             self.minimapGeoRoadAhead = minimapGeoRoadAhead
             self.minimapGeoLandConf = minimapGeoLandConf
+            self.bevWaterCells = bevWaterCells
+            self.minimapGeoWaterAhead = minimapGeoWaterAhead
+            self.minimapGeoWaterLeft = minimapGeoWaterLeft
+            self.minimapGeoWaterRight = minimapGeoWaterRight
         }
     }
 
@@ -277,6 +290,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
     private var prevSignedSpeedMps: Double = 0.0
     private var lastValidPitchDeg: Double = 0.0
     private var rawInVehicleStreakSec: Double = 0.0
+    private var lastDryRoadAheadSec: Double = 999.0
     private var latest: V3DynamicTruth = .empty
 
     public init() {}
@@ -301,6 +315,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             prevSignedSpeedMps = 0.0
             lastValidPitchDeg = 0.0
             rawInVehicleStreakSec = 0.0
+            lastDryRoadAheadSec = 999.0
             latest = .empty
         }
     }
@@ -339,6 +354,10 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             let mgWatMax = inp.minimapGeoWaterMax.isFinite ? max(0.0, min(1.0, inp.minimapGeoWaterMax)) : 0.0
             let mgRdAhead = inp.minimapGeoRoadAhead.isFinite ? max(0.0, min(1.0, inp.minimapGeoRoadAhead)) : 0.0
             let mgLConf = inp.minimapGeoLandConf.isFinite ? max(0.0, min(1.0, inp.minimapGeoLandConf)) : 0.0
+            let mgWatA = inp.minimapGeoWaterAhead.isFinite ? max(0.0, min(1.0, inp.minimapGeoWaterAhead)) : 0.0
+            let mgWatL = inp.minimapGeoWaterLeft.isFinite ? max(0.0, min(1.0, inp.minimapGeoWaterLeft)) : 0.0
+            let mgWatR = inp.minimapGeoWaterRight.isFinite ? max(0.0, min(1.0, inp.minimapGeoWaterRight)) : 0.0
+            let bevWatCells = max(0, inp.bevWaterCells)
 
             // 1. Track R3 rear-peek & Map/Menu fade grace windows so transient screen fades NEVER latch movement or engine!
             if inp.r3Pressed {
@@ -400,19 +419,34 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 : (flowMag >= 0.0085)
             let flowCorrob = !isNonGameplay && !r3RearPeekActive && !inMenuFadeGrace && hasFlow && mmOrStrongFlow && !pureCamPan
 
-            // 4. Sky-Zenith & Dry-Concrete Minimap Water Veto (`#2776 P1 #2`, BEV V3.8l `#2810 P0 #2`, BEV V3.8m `#2827 P1`, BEV V3.8p `#2877 P1`):
+            // 4. Sky-Zenith, Dry-Concrete & 2-Star Flashing Blue Wanted-Minimap Water Veto (`#2776`, `#2810`, `#2827`, `#2877`, BEV V3.8r `#2916 P1 #2`):
             //   - NEVER veto real ocean swimming via `protagonistStandingVisible`!
             //   - NEVER let `skyZenithNotWater` (`physPitchDeg >= 10.0`) veto real underwater swimming looking up toward the surface
-            //     when swim OCR (`潛水`/`浮上水面`) is visible OR `minimapGeoWaterMax >= 0.40`!
+            //     when swim OCR (`潛水`/`浮上水面`) is visible OR corroborated non-flashing `minimapGeoWaterMax >= 0.40`!
             //   - HARD VETO dry city pavement/retaining wall/blue garage shutter (`waterFrac < 0.03 && mgWatMax <= 0.01 && (mgRdAhead >= 0.15 || mgLConf >= 0.40)`) without swim OCR!
-            let corroboratedWaterEvidence = inp.isWaterSwimOcr || (mgWatMax >= 0.40)
+            //   - BEV V3.8r (#2916 P1 #2): HARD VETO 2-star flashing blue wanted-minimap artifacts (`wA>=0.98 && wL>=0.98 && wR>=0.98`
+            //     OR `lastDryRoadAheadSec <= 1.5s` right after dry tarmac `mgRdAhead >= 0.50`) when `waterFrac < 0.05 && bevWaterCells == 0 && !isWaterSwimOcr`!
+            if waterF >= 0.15 || bevWatCells > 0 || inp.isWaterSwimOcr {
+                lastDryRoadAheadSec = 999.0
+            } else if mgRdAhead >= 0.50 && mgWatMax <= 0.05 && waterF < 0.05 && bevWatCells == 0 {
+                lastDryRoadAheadSec = 0.0
+            } else {
+                lastDryRoadAheadSec = min(999.0, lastDryRoadAheadSec + dt)
+            }
+            let allMinimapWaterFlash = (mgWatA >= 0.98 && mgWatL >= 0.98 && mgWatR >= 0.98)
+            let recentDryRoadFlash = (lastDryRoadAheadSec <= 1.5) && (mgWatMax <= 0.01 || mgRdAhead < 0.15 || allMinimapWaterFlash)
+            let wantedBlueFlashNotWater = !inp.isWaterSwimOcr
+                && (waterF < 0.05)
+                && (bevWatCells == 0)
+                && (allMinimapWaterFlash || recentDryRoadFlash)
+            let corroboratedWaterEvidence = inp.isWaterSwimOcr || (!wantedBlueFlashNotWater && mgWatMax >= 0.40)
             let skyZenithNotWater = !corroboratedWaterEvidence
                 && ((physPitchDeg >= 10.0) || (clearC <= 0.15) || (skyF >= 0.55 && waterF < 0.05))
             let dryLandNotWater = !inp.isWaterSwimOcr
                 && (waterF < 0.03)
                 && (mgWatMax <= 0.01)
                 && ((mgRdAhead >= 0.15) || (mgLConf >= 0.40))
-            let strongWaterEntry = !isNonGameplay && !inp.isOnFootNpcPrompt && !skyZenithNotWater && !dryLandNotWater
+            let strongWaterEntry = !isNonGameplay && !inp.isOnFootNpcPrompt && !skyZenithNotWater && !dryLandNotWater && !wantedBlueFlashNotWater
                 && (inp.s1State == .inWater || inp.isWaterSwimOcr || waterF >= 0.65)
 
             // 5. GPU-Refined Seated-in-Car Truth (`GPU > ML`, BEV V3.8k `#2776 P1 #3` + BEV V3.8l `#2810 P0 #1`):
@@ -521,12 +555,12 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 wasSeatedInGameplay = false
             }
 
-            // 6. GPU-Refined In-Water Truth (`#2776 P1 #2` + BEV V3.8l `#2810 P0 #2`: dry city street vetoed; swimming protagonist preserved!)
+            // 6. GPU-Refined In-Water Truth (`#2776 P1 #2`, `#2810 P0 #2`, BEV V3.8r `#2916 P1 #2`: dry street & blue wanted flash vetoed; swimming preserved!)
             let rawWaterSignal = (inp.s1State == .inWater)
                 || (!physSeatedInCar && waterF >= 0.35)
                 || (waterF >= 0.65)
                 || (!physSeatedInCar && inp.isWaterSwimOcr)
-            let physInWater = !isNonGameplay && !inp.isOnFootNpcPrompt && rawWaterSignal && !skyZenithNotWater && !dryLandNotWater
+            let physInWater = !isNonGameplay && !inp.isOnFootNpcPrompt && rawWaterSignal && !skyZenithNotWater && !dryLandNotWater && !wantedBlueFlashNotWater
 
             // 7. GPU-Refined Physical Motion & Velocity (HARD overrides phantom ML `s0.egoSpeed`!)
             let l2Only = (l2 >= 0.15 && r2 < 0.05)

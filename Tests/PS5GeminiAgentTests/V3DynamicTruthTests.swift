@@ -1001,8 +1001,8 @@ final class V3DynamicTruthTests: XCTestCase {
         paintVehicleRect(0.32, 0.50, 0.37, 0.72, nearness: 0.95)
         // (c) Phantom bottom-edge corner sliver: topY=0.78, h=0.14, w=0.09, dist=0.031, area~0.012!
         paintVehicleRect(0.42, 0.78, 0.51, 0.92, nearness: 0.97)
-        // (d) Verbatim E334 c01 tall white delivery box truck: w=0.28, h=0.23, topY=0.36, dist=0.60 (nearness=0.40), area~0.064!
-        paintVehicleRect(0.46, 0.36, 0.74, 0.59, nearness: 0.40)
+        // (d) Verbatim E334 c01 tall white Hardy Removals box truck: w=0.28, h=0.33, topY=0.20, dist=0.66 (nearness=0.34), area~0.092!
+        paintVehicleRect(0.46, 0.20, 0.74, 0.53, nearness: 0.34)
         // (e) Genuine parked street sedan: w=0.18, h=0.14, topY=0.48, dist=0.38 (nearness=0.62), area~0.025, ar~2.29!
         paintVehicleRect(0.79, 0.48, 0.97, 0.62, nearness: 0.62)
 
@@ -1028,8 +1028,8 @@ final class V3DynamicTruthTests: XCTestCase {
         XCTAssertGreaterThan(trSnap.parkedCarTarget.cx, 0.45,
                              "parkedCarTarget MUST lock onto the genuine street sedan and skip strips & box truck!")
 
-        // Direct V3CarBlobSnapshot.init parity on verbatim c01 box truck vs street sedan
-        let c01Snap = V3CarBlobSnapshot(cx: -0.51, cy: 0.47, w: 0.305, h: 0.222, dist: 0.594, area: 0.0499, topY: 0.361)
+        // Direct V3CarBlobSnapshot.init parity on verbatim E334 c01 Hardy Removals box truck vs street sedan
+        let c01Snap = V3CarBlobSnapshot(cx: 0.39, cy: 0.36, w: 0.445, h: 0.292, dist: 0.719, area: 0.0713, topY: 0.222)
         XCTAssertTrue(c01Snap.isOversizedCommercial && !c01Snap.isSedanCandidate)
         let sedanSnap = V3CarBlobSnapshot(cx: 0.50, cy: 0.55, w: 0.18, h: 0.14, dist: 0.38, area: 0.025, topY: 0.48)
         XCTAssertTrue(sedanSnap.isSedanCandidate && !sedanSnap.isOversizedCommercial)
@@ -1085,5 +1085,162 @@ final class V3DynamicTruthTests: XCTestCase {
         }
         XCTAssertTrue(darkConv.physSeatedInCar, "Sustained >= 0.35s s1=inVehicle with nearVehA=0.16 MUST enter physSeatedInCar=true!")
         XCTAssertEqual(darkConv.refinedS1, "in_vehicle")
+    }
+
+    /// BEV V3.8r (#2916): Verbatim E336 P0 #1 (Perspective- & Aspect-Ratio-Aware `isOversizedCommercial` Preserving Close
+    /// Luxury SUVs/Sedans While Catching Towering/Boxy Trucks) & P1 #2 (2-Star Flashing Blue Wanted-Minimap Dry-Tarmac Water Veto)!
+    func testV38rE336PerspectiveOversizedCommercialAndWantedFlashWaterVeto() throws {
+        // --- 1. P0 #1: Verbatim E336 sellable SUVs / sedans MUST be isOversizedCommercial == false && isSedanCandidate == true ---
+        // (a) c02 White Cadillac Escalade close at door (`dist=0.094, h=0.556, w=0.797, ar=2.55, topY=0.292`) & mid approach
+        let c02EscaladeClose = V3CarBlobSnapshot(cx: -0.04, cy: 0.57, w: 0.797, h: 0.556, dist: 0.094, area: 0.3037, topY: 0.292)
+        XCTAssertFalse(c02EscaladeClose.isOversizedCommercial, "BEV V3.8r P0 #1: Close White Escalade MUST NOT be oversized!")
+        XCTAssertTrue(c02EscaladeClose.isSedanCandidate)
+
+        let c02EscaladeMid = V3CarBlobSnapshot(cx: -0.04, cy: 0.43, w: 0.508, h: 0.417, dist: 0.469, area: 0.1258, topY: 0.208)
+        XCTAssertFalse(c02EscaladeMid.isOversizedCommercial, "Mid-approach White Escalade (ar=2.17) MUST NOT be oversized!")
+        XCTAssertTrue(c02EscaladeMid.isSedanCandidate)
+
+        // (b) c03 Black Luxury SUV close (`dist=0.094, h=0.625, w=0.703, ar=2.00, topY=0.319`)
+        let c03BlackSuv = V3CarBlobSnapshot(cx: 0.0, cy: 0.63, w: 0.703, h: 0.625, dist: 0.094, area: 0.2297, topY: 0.319)
+        XCTAssertFalse(c03BlackSuv.isOversizedCommercial, "BEV V3.8r P0 #1: Close Black Luxury SUV MUST NOT be oversized!")
+        XCTAssertTrue(c03BlackSuv.isSedanCandidate)
+
+        // (c) c03 Mercedes G-Wagon (`dist=0.219, h=0.583, w=0.758, ar=2.31, topY=0.236`)
+        let c03GWagon = V3CarBlobSnapshot(cx: -0.02, cy: 0.53, w: 0.758, h: 0.583, dist: 0.219, area: 0.2258, topY: 0.236)
+        XCTAssertFalse(c03GWagon.isOversizedCommercial, "BEV V3.8r P0 #1: Close Mercedes G-Wagon MUST NOT be oversized!")
+        XCTAssertTrue(c03GWagon.isSedanCandidate)
+
+        // (d) c04 Two merged Black Sedans in rental lot (`dist=0.656, h=0.222, w=0.375, ar=3.00, topY=0.319`)
+        let c04MergedSedans = V3CarBlobSnapshot(cx: -0.63, cy: 0.43, w: 0.375, h: 0.222, dist: 0.656, area: 0.0645, topY: 0.319)
+        XCTAssertFalse(c04MergedSedans.isOversizedCommercial, "BEV V3.8r P0 #1: Merged wide sedans (ar=3.00, topY=0.319) MUST NOT be oversized!")
+        XCTAssertTrue(c04MergedSedans.isSedanCandidate)
+
+        // (e) End-to-end V3TrafficTracker synthetic close Escalade (`x:0.10..0.88, y:0.29..0.83, nearness=0.90`) -> parkedCarTarget locks cleanly!
+        var tracker = V3TrafficTracker()
+        let depEsc = try MLMultiArray(shape: [1, 1, 144, 256], dataType: .float16)
+        let semEsc = try MLMultiArray(shape: [1, 8, 144, 256], dataType: .float16)
+        for y in 0..<144 {
+            for x in 0..<256 {
+                let inEsc = (x >= 26 && x <= 224 && y >= 42 && y <= 120)
+                depEsc[[0, 0, y, x] as [NSNumber]] = NSNumber(value: Float(inEsc ? 0.90 : 0.20))
+                for c in 0..<8 {
+                    semEsc[[0, c, y, x] as [NSNumber]] = NSNumber(value: Float((inEsc ? (c == 3) : (c == 2)) ? 5.0 : -3.0))
+                }
+            }
+        }
+        let escSnap = tracker.update(
+            depthArr: depEsc, semArr: semEsc,
+            poleProx9: Array(repeating: 0.0, count: 9),
+            corridorDepth9: Array(repeating: 0.85, count: 9),
+            corridorRoad9: Array(repeating: 0.70, count: 9),
+            nowTs: 1.0, maskEgoVehicle: false, pixelBuffer: nil
+        )
+        let trackedEsc = try XCTUnwrap(escSnap.cars.first)
+        XCTAssertFalse(trackedEsc.isOversizedCommercial, "V3TrafficTracker close Escalade MUST NOT be flagged oversized (got \(trackedEsc))!")
+        XCTAssertTrue(trackedEsc.isSedanCandidate && escSnap.parkedCarTarget.present)
+
+        // Negative controls (Iron Law #1): Real commercial box trucks MUST STILL be isOversizedCommercial == true!
+        // (1) E334 c01 Hardy Removals far broadside box truck (`dist=0.656, h=0.347, topY=0.181, area=0.0981, ar=2.72`)
+        let hardyBroadside = V3CarBlobSnapshot(cx: 0.39, cy: 0.35, w: 0.531, h: 0.347, dist: 0.656, area: 0.0981, topY: 0.181)
+        XCTAssertTrue(hardyBroadside.isOversizedCommercial && !hardyBroadside.isSedanCandidate,
+                      "E334 c01 Hardy Removals broadside box truck MUST remain isOversizedCommercial=true!")
+        // (2) E334 EV1 close towering box truck touching top edge (`dist=0.10, topY=0.04, h=0.82`)
+        let closeTowerTruck = V3CarBlobSnapshot(cx: -0.25, cy: 0.45, w: 0.62, h: 0.82, dist: 0.10, area: 0.42, topY: 0.04)
+        XCTAssertTrue(closeTowerTruck.isOversizedCommercial && !closeTowerTruck.isSedanCandidate,
+                      "Close towering box truck touching top edge (topY=0.04, h=0.82) MUST remain isOversizedCommercial=true!")
+        // (3) Close narrow boxy truck rear (`dist=0.15, topY=0.26, h=0.36, w=0.19, ar=0.94`)
+        let closeBoxyRear = V3CarBlobSnapshot(cx: -0.60, cy: 0.44, w: 0.19, h: 0.36, dist: 0.15, area: 0.068, topY: 0.26)
+        XCTAssertTrue(closeBoxyRear.isOversizedCommercial && !closeBoxyRear.isSedanCandidate,
+                      "Close narrow boxy truck rear (ar=0.94, h=0.36, topY=0.26) MUST remain isOversizedCommercial=true!")
+
+        // --- 2. P1 #2: Verbatim E336 c07 dry airport 2-star flashing blue wanted-minimap water veto ---
+        let refiner = V3DynamicTruthRefiner()
+        // Dry airport tarmac running (`rdA=0.93..1.00, wf=0, bw=0`) for 10 frames (~0.33s)
+        for _ in 0..<10 {
+            _ = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, minimapVisible: true,
+                waterFrac: 0.0, skyFrac: 0.25, depthClearanceCenter: 0.80,
+                bevPitchDeg: -2.0, bevVHorPx: 58.0,
+                minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 0.95, minimapGeoLandConf: 0.99,
+                bevWaterCells: 0,
+                minimapGeoWaterAhead: 0.0, minimapGeoWaterLeft: 0.0, minimapGeoWaterRight: 0.0
+            ))
+        }
+        // 34 frames (~1.12s) of 2-star flashing blue wanted minimap (`wA=wL=wR=1.00, rdA=0.00, wf=0.000..0.002, bevWaterCells=0`, raw ML `s1=.inWater`)
+        for step in 0..<34 {
+            let wf = (step % 5 == 0) ? 0.002 : 0.0
+            let truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+                isWaterSwimOcr: false, waterFrac: wf, skyFrac: 0.25, depthClearanceCenter: 0.80,
+                bevPitchDeg: -2.0, bevVHorPx: 58.0,
+                minimapGeoWaterMax: 1.0, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.58,
+                bevWaterCells: 0,
+                minimapGeoWaterAhead: 1.0, minimapGeoWaterLeft: 1.0, minimapGeoWaterRight: 1.0
+            ))
+            XCTAssertFalse(truth.physInWater,
+                           "BEV V3.8r P1 #2: E336 c07 dry tarmac 2-star wanted flash frame \(step) MUST veto physInWater=false!")
+            XCTAssertEqual(truth.refinedS1, "on_foot")
+        }
+
+        // Also veto even on a fresh refiner with NO prior road history when all-3 minimap sectors flash 1.00 (`wf=0, bw=0`)!
+        let freshFlashRefiner = V3DynamicTruthRefiner()
+        let coldFlash = freshFlashRefiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            isWaterSwimOcr: false, waterFrac: 0.001, skyFrac: 0.20, depthClearanceCenter: 0.78,
+            bevPitchDeg: -1.0, bevVHorPx: 58.0,
+            minimapGeoWaterMax: 1.0, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.45,
+            bevWaterCells: 0,
+            minimapGeoWaterAhead: 1.0, minimapGeoWaterLeft: 1.0, minimapGeoWaterRight: 1.0
+        ))
+        XCTAssertFalse(coldFlash.physInWater, "Cold all-1.0 blue wanted-minimap flash with wf=0.001 & bw=0 MUST veto physInWater!")
+
+        // Tier-1 classifyPrimaryS1State parity on 2-star wanted flash!
+        var watProbs = Array(repeating: 0.01, count: 13)
+        watProbs[5] = 0.88
+        let s1WantedFlash = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: watProbs, waterSustainedFrames: 12,
+            roadFrac: 0.02, vehFrac: 0.0, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.80, wasInVehicle: false,
+            ruleHints: V3RuleHints(minimapVisible: true, isWaterSwimPrompt: false),
+            cameraPitchDeg: -2.0, skyFrac: 0.25, waterFrac: 0.0,
+            minimapGeoWaterMax: 1.0, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.58,
+            minimapGeoWaterAllFull: true, recentDryRoadOnTarmac: true, bevWaterCells: 0
+        )
+        XCTAssertEqual(s1WantedFlash, .onFoot, "Tier-1 classifyPrimaryS1State MUST veto 2-star wanted flash to .onFoot!")
+
+        // Positive controls: Real ocean swimming & underwater MUST STILL return physInWater == true!
+        // (a) Visible water (`waterFrac = 0.35`, even if all-1.0 ocean minimap!)
+        let realOcean = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            isWaterSwimOcr: false, waterFrac: 0.35, skyFrac: 0.25, depthClearanceCenter: 0.78,
+            bevPitchDeg: -3.0, bevVHorPx: 58.0,
+            minimapGeoWaterMax: 1.0, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.0,
+            bevWaterCells: 180,
+            minimapGeoWaterAhead: 1.0, minimapGeoWaterLeft: 1.0, minimapGeoWaterRight: 1.0
+        ))
+        XCTAssertTrue(realOcean.physInWater, "Real open-ocean swim (`waterFrac=0.35, bevWaterCells=180`) MUST stay physInWater=true!")
+        XCTAssertEqual(realOcean.refinedS1, "in_water")
+
+        // (b) E333 underwater looking up (`wf=0.01, bevWaterCells=0`) with swim OCR (`潛水/浮上水面`)!
+        let realUnderwaterOcr = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            isWaterSwimOcr: true, waterFrac: 0.01, skyFrac: 0.65, depthClearanceCenter: 0.60,
+            bevPitchDeg: 15.0, bevVHorPx: 120.0,
+            minimapGeoWaterMax: 1.0, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.0,
+            bevWaterCells: 0,
+            minimapGeoWaterAhead: 1.0, minimapGeoWaterLeft: 1.0, minimapGeoWaterRight: 1.0
+        ))
+        XCTAssertTrue(realUnderwaterOcr.physInWater, "E333 underwater with swim OCR MUST stay physInWater=true!")
+
+        // (c) Non-flashing canal/night water (`mgWaterMax=0.65`, NOT all-1.0, NOT right after dry road)!
+        let nightCanal = V3DynamicTruthRefiner().update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            isWaterSwimOcr: false, waterFrac: 0.0, skyFrac: 0.20, depthClearanceCenter: 0.72,
+            bevPitchDeg: -2.0, bevVHorPx: 58.0,
+            minimapGeoWaterMax: 0.65, minimapGeoRoadAhead: 0.0, minimapGeoLandConf: 0.20,
+            bevWaterCells: 0,
+            minimapGeoWaterAhead: 0.65, minimapGeoWaterLeft: 0.50, minimapGeoWaterRight: 0.40
+        ))
+        XCTAssertTrue(nightCanal.physInWater, "Night canal swimming (`mgWaterMax=0.65`, non-flashing) MUST stay physInWater=true!")
     }
 }
