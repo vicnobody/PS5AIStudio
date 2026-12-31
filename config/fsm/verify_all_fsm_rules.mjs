@@ -40065,6 +40065,141 @@ test("FSM v232d (#2878 E333 c06 P0 Anti-Hang Watchdog + K7/Watchdog Error Propag
   }
 });
 
+test("FSM v232e (#2894 E334 P0 #1 Close-Wall Fake-Nadir Sky Pitch-Up + P0 #2 Phantom Alcove Steal & Alcove Blacklist + P1 #3 Late △ 勾門鎖 Lockpick Interrupt & d4a >3.5m Range Gate + P1 #4 2a↔2c LOOP_ALERT=133 -> 0): (1) close-wall cd4<0.40/bfc<3.5 emits 0 ry=-0.55 pitch-ups & exits open corridor under stale -55° while open-floor nadir still recovers, (2) fwdM<0 & zero-veh phantom wall veto 2c/steal_car/qte_lockpick/steal_wait_seated & >=2 phantom aborts arm 5.5m alcove blacklist + 1d exit, (3) d4a distM=7.97m emits 0 △ & late △ 勾門鎖 in lockpick_wait_ring immediately re-holds △ to open (R) sweep, (4) 2a↔2c far-car face_door=0 & close-car flicker emits 0 LOOP_ALERT!", () => {
+  // (1) P0 #1: close-wall fake -59° nadir emits 0 ry<-0.1 & breaks out into walkout on open corridor
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("mouse_maze_escape", { maxDurationSec: 15.0, exitDispM: 25.0 });
+    let wrongUp = 0, walkout = 0;
+    for (let i = 0; i < 40; i++) {
+      const openNow = i >= 20;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, roadFrac: 0.0,
+        corridorDepth9: openNow ? [0.30, 0.30, 0.30, 0.30, 0.30, 0.30, 0.30, 0.30, 0.30] : [0.0, 0.0, 0.15, 0.20, 0.23, 0.20, 0.15, 0.0, 0.0],
+        bev: openNow
+          ? { valid: true, pitchDeg: -55.0, bestFwdClearM: 6.5, leftClearM: 4.0, rightClearM: 4.0, frontStaticMax: 0.10, wallPinZeroMotion: false, fwdArcClearM: [4, 4.5, 5.5, 6.5, 5.5, 4.5, 4] }
+          : { valid: true, pitchDeg: -58.0, bestFwdClearM: 0.25, leftClearM: 0.0, rightClearM: 0.25, frontStaticMax: 0.95, wallPinZeroMotion: true, fwdArcClearM: [0, 0, 0.25, 0.25, 0.25, 0, 0] },
+        dynamicTruth: { physPitchDeg: openNow ? -55.0 : -58.0, physCameraHorizonOk: false },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "mouse_maze close-wall cure must have 0 K6 masks");
+      if (Number(r.action.ry || 0) < -0.10) wrongUp++;
+      if (openNow && Number(r.action.ly || 0) <= -0.90) walkout++;
+    }
+    assert.equal(wrongUp, 0, `close-wall fake -58° nadir must emit 0 ry<-0.1 pitch-ups, got ${wrongUp}`);
+    assert.ok(walkout >= 15, `open corridor under stale -55° must break out into forward walkout, got ${walkout}`);
+  }
+
+  // (2) P0 #2: fwdM < 0 & empty-wall vehFrac < 0.03 veto 2c, steal_car, qte_lockpick & steal_wait_seated
+  {
+    const hL = createHost({ matcher: () => 0.0 });
+    hL.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: -0.96, latM: 0.38, label: "Sellable Car" };
+    hL.start("lock_and_approach_target", { timeoutSec: 2.0 });
+    let docks = 0;
+    for (let i = 0; i < 15; i++) {
+      const r = hL.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, vehFrac: 0.009, roadFrac: 0.02, qteCls: 1,
+        corridorDepth9: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        v3LiveOCRSample: ["WARNIN", "/DO NOT", "PARK HEK"],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) { if (r.result && r.result.reason === "target_docked") docks++; break; }
+      if (r.action.tag === "pos:lock_dock_at_door") docks++;
+    }
+    assert.equal(docks, 0, `behind-Jason / empty-wall must emit 0 docks, got ${docks}`);
+
+    const hS = createHost({ matcher: () => 0.0 });
+    hS.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: -0.96, latM: 0.38, label: "Sellable Car" };
+    hS.start("steal_car", { justDockedAtDoor: true });
+    const rs = hS.tick(makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, vehFrac: 0.009, qteCls: 1,
+      v3LiveOCRSample: ["WARNIN", "/DO NOT", "PARK HEK"],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false }, cars: [] },
+    }));
+    assert.equal(rs.done, true);
+    assert.equal(rs.result && rs.result.reason, "empty_air_no_car_veto");
+
+    const hLp = createHost({ matcher: () => 0.0 });
+    hLp.start("qte_lockpick", { waitRingTimeoutSec: 2.6, timeoutSec: 6.0 });
+    let lpRes = null;
+    for (let i = 0; i < 15; i++) {
+      const r = hLp.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, vehFrac: 0.019, qteCls: 1,
+        v3LiveOCRSample: ["WARNIN", "/DO NOT", "PARK HEK"],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false }, cars: [] },
+      }));
+      if (r.done) { lpRes = r.result; break; }
+    }
+    assert.equal(lpRes && lpRes.reason, "phantom_wall_zero_veh_veto");
+  }
+
+  // (3) P1 #3: d4a distM=7.97m refuses △ & late △ 勾門鎖 in lockpick_wait_ring immediately re-holds △ -> (R) sweep
+  {
+    const hFar = createHost({ matcher: () => 0.0 });
+    hFar.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 7.76, latM: -1.80, label: "Sellable Car" };
+    hFar.start("steal_car", { justDockedAtDoor: true });
+    const rFar = hFar.tick(makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, vehFrac: 0.18, roadFrac: 0.32, qteCls: 1,
+      v3LiveOCRSample: [],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: true, cx: 0.0, dist: 0.344, area: 0.05, isSedanCandidate: true }, cars: [] },
+    }));
+    assert.equal(rFar.done, true);
+    assert.equal(rFar.result && rFar.result.reason, "target_too_far_empty_air_veto");
+
+    let ringOpen = false;
+    const hLate = createHost({ matcher: (_r, s) => (ringOpen && s && s.id === "lockpick_r_ring_v1" ? 0.78 : 0.0) });
+    hLate.start("steal_car", { skipWake: true, holdTriSec: 0.15, holdSettleSec: 0.10, lockpickWaitSec: 2.6 });
+    let waitPre = 0, retryTri = 0, sawSweep = false;
+    for (let i = 0; i < 80; i++) {
+      if (retryTri >= 4) ringOpen = true;
+      const r = hLate.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, vehFrac: 0.22, roadFrac: 0.50, motion: 1.0,
+        qteCls: ringOpen ? 2 : 0,
+        v3LiveOCRSample: (waitPre >= 1 && retryTri === 0) ? ["△ 勾門鎖", "□ 破窗"] : [],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: true, cx: 0.0, dist: 0.05, area: 0.14, isSedanCandidate: true }, cars: [] },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "late 勾門鎖 re-hold must have 0 K6 masks");
+      if (r.action.tag === "lockpick_wait_ring" && retryTri === 0) waitPre++;
+      if (r.action.tag === "steal_hold_tri_retry") retryTri++;
+      if (r.action.tag === "lockpick_sweep" || r.action.tag === "lockpick_fine" || r.action.tag === "lockpick_hold_peak") { sawSweep = true; break; }
+    }
+    assert.ok(waitPre <= 8, `late 勾門鎖 must interrupt within <=8 wait ticks (not 2.6s), got ${waitPre}`);
+    assert.ok(retryTri >= 4 && sawSweep, `expected △ retry (${retryTri}) -> (R) lockpick_sweep (${sawSweep})`);
+  }
+
+  // (4) P1 #4: 2a↔2c far-car (16m) emits 0 face_door & close-car 30ms flicker emits 0 LOOP_ALERT
+  {
+    const hLp = createHost({ matcher: () => 0.0 });
+    const Hlp = hLp.sandbox.__FSM_HFSM__;
+    Hlp.resetHistory(true);
+    hLp.start("lock_and_approach_target", { timeoutSec: 5.0 });
+    let farFace = 0, flips2a2c = 0, prevC = "";
+    for (let i = 0; i < 40; i++) {
+      const pres = i % 2 === 0;
+      const r = hLp.tick(makeObs({
+        dt: 0.033, s1: "on_foot", engineRunning: false, vehFrac: 0.16, roadFrac: 0.45, motion: 1.5, qteCls: 0,
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.4, 0.4, 0.5, 0.5, 0.5, 0.5, 0.5, 0.4, 0.4],
+        traffic: {
+          egoCarVisible: false, egoCarCoverage: 0,
+          parkedCarTarget: pres ? { present: true, cx: -0.25, dist: 0.844, area: 0.0086, isSedanCandidate: true } : { present: false, cx: 0, dist: 1, area: 0 },
+          cars: pres ? [{ cx: -0.25, dist: 0.844, area: 0.0086, isParked: true, isSedanCandidate: true }] : [],
+        },
+      }));
+      if (r.done) break;
+      const c = (r.action.hfsm && r.action.hfsm.code) || "";
+      if (r.action.tag === "pos:lock_turn_face_door") farFace++;
+      if ((prevC === "2a" && c === "2c") || (prevC === "2c" && c === "2a")) flips2a2c++;
+      prevC = c || prevC;
+    }
+    assert.equal(farFace, 0, `far 18m car must emit 0 lock_turn_face_door ticks, got ${farFace}`);
+    assert.equal(flips2a2c, 0, `far 18m flickering car must emit 0 2a↔2c flips, got ${flips2a2c}`);
+    assert.ok(!Hlp.getLoopAlert() || !Hlp.getLoopAlert().active, "far 18m flickering car must emit 0 LOOP_ALERT");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

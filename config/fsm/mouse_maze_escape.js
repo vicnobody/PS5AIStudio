@@ -842,9 +842,16 @@
     const rf = readFinite(o.roadFrac, 0.30);
     const wf = readFinite(o.waterFrac, 0.0);
 
-    // Trigger 3: Sky-stare (`pitchDeg > +6°`) or floor-nadir (`pitchDeg < -26°`) wall-corner trap (E285 c05..c06!)
+    // Trigger 3: Sky-stare (`pitchDeg > +6°`) or GENUINE open-floor nadir (`pitchDeg < -26°`, NOT close-wall `cd4 < 0.35` fake collapse!)
+    const hasCd4Pre = Boolean(
+      Array.isArray(o.corridorDepth9) &&
+      o.corridorDepth9.length >= 9 &&
+      Number.isFinite(Number(o.corridorDepth9[4]))
+    );
+    const cd4Pre = hasCd4Pre ? Number(o.corridorDepth9[4]) : 1.0;
+    const closeWallFakeNadirPre = Boolean(pitchDeg < -20.0 && hasCd4Pre && cd4Pre < 0.35);
     const enclosedOrPin = Boolean(bfc < 3.0 || fsMax >= 0.45 || wp || rf < 0.08);
-    if ((pitchDeg > 6.0 || pitchDeg < -26.0) && enclosedOrPin && wf < 0.12) {
+    if ((pitchDeg > 6.0 || (!closeWallFakeNadirPre && pitchDeg < -26.0)) && enclosedOrPin && wf < 0.12) {
       tr.skyStareSec += dt;
     } else {
       tr.skyStareSec = Math.max(0.0, tr.skyStareSec - dt * 2.0);
@@ -1048,7 +1055,8 @@
         const lClearMz = bev ? readFinite(bev.leftClearM, 3.0) : 3.0;
         const rClearMz = bev ? readFinite(bev.rightClearM, 3.0) : 3.0;
         const openSightMz = Boolean(
-          pitchDeg >= -18.0 && pitchDeg <= 8.0 &&
+          pitchDeg <= 8.0 &&
+          (pitchDeg >= -18.0 || (bev && readFinite(bev.bestFwdClearM, 0.0) >= 4.0 && readFinite(obs.roadFrac, 0.0) >= 0.15)) &&
           Math.max(lClearMz, rClearMz) >= 2.5 &&
           (!hasRfdMz || Number(obs.rawFrameDiff) > 0.35) &&
           (d9Mz ? Number(d9Mz[4]) >= 0.55 : (!bev || readFinite(bev.bestFwdClearM, 5.0) >= 3.0)) &&
@@ -1107,6 +1115,43 @@
       const rf = clamp(readFinite(obs.roadFrac, 0.0), 0.0, 1.0);
       const wp = Boolean(bev && bev.wallPinZeroMotion === true);
 
+      // FSM v230t + FSM v232e (#2894 E334 P0 #1 — Close-Wall Fake -59° Nadir Sky Pitch-Up & INT-4 Alcove Deadlock Cure):
+      // 1) Require genuine open floor/depth (`cd4 >= 0.40`) before EVER firing `ry = -0.55` (`pos:mouse_maze_pitch_level`
+      //    pitch-UP)! Close-wall horizon collapse (`E334 c02/d7b`: `cd4 = 0.00..0.35`, `100% < 0.40`) emits ZERO `ry = -0.55`
+      //    sky pitch-ups, while genuine open-floor nadir (`Gate #08` `cd4 = 0.40..0.63`, `Gate #42` `cd4 = 0.40..0.57`,
+      //    `Gate #62` `cd4 = 0.45`) still recovers cleanly!
+      // 2) Close-wall fake negative pitch (`cd4 < 0.35 && effPitch < -20°`) NEVER triggers `alcoveSqueezedNow` /
+      //    `singleWallSkyBreakoutReady` and NEVER blocks `deepExitAhead` or early pivot release!
+      if ((Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0) {
+        globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) - dt);
+      }
+      const dtMazeCam = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+      const gpuHorizonOkMaze = Boolean(dtMazeCam && dtMazeCam.physCameraHorizonOk === true);
+      const effPitchMaze = (dtMazeCam && Number.isFinite(Number(dtMazeCam.physPitchDeg)))
+        ? Number(dtMazeCam.physPitchDeg)
+        : pitchDeg;
+      const hasCd4Mm = Boolean(
+        Array.isArray(obs.corridorDepth9) &&
+        obs.corridorDepth9.length >= 9 &&
+        Number.isFinite(Number(obs.corridorDepth9[4]))
+      );
+      const cd4Mm = hasCd4Mm ? Number(obs.corridorDepth9[4]) : 1.0;
+      const closeWallFakeNadirMm = Boolean(
+        Number.isFinite(effPitchMaze) &&
+        effPitchMaze < -20.0 &&
+        hasCd4Mm &&
+        cd4Mm < 0.35
+      );
+      const hasOpenFloorForPitchUpMm = Boolean(
+        !hasCd4Mm || cd4Mm >= 0.40
+      );
+      const suppressPitchUpMm = Boolean(
+        gpuHorizonOkMaze ||
+        (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0 ||
+        !hasOpenFloorForPitchUpMm ||
+        (Number.isFinite(effPitchMaze) && effPitchMaze >= -5.0)
+      );
+
       if (pitchCureCooldownSec > 0) {
         pitchCureCooldownSec = Math.max(0.0, pitchCureCooldownSec - dt);
       }
@@ -1128,9 +1173,10 @@
         alcoveRefX = Number(grid.x) || 0;
         alcoveRefY = Number(grid.y) || 0;
       } else if (!alcoveTurnActive && alcoveWalkoutSec <= 0) {
+        const realPitchExtAlc = Boolean(pitchDeg > 5.0 || (!closeWallFakeNadirMm && pitchDeg < -22.0));
         const alcoveSqueezedNow = Boolean(
-          (blockedSidesCount >= 2 && (bfc < 2.5 || wp || pitchDeg < -22.0 || pitchDeg > 5.0 || readFinite(obs.egoSpeed, 0.0) < 0.05)) ||
-          ((pitchDeg < -22.0 || pitchDeg > 5.0) && (blockedSidesCount >= 1 || bfc < 4.5 || wp))
+          (blockedSidesCount >= 2 && (bfc < 2.5 || wp || realPitchExtAlc || readFinite(obs.egoSpeed, 0.0) < 0.05)) ||
+          (realPitchExtAlc && (blockedSidesCount >= 1 || bfc < 4.5 || wp))
         );
         if (alcoveSqueezedNow) {
           alcoveBlockedSec += dt;
@@ -1141,8 +1187,8 @@
         // Track sustained single-wall (`blockedSidesCount >= 1 || bfc < 3.0 || wp`) stall within `< 2.0m` anchor!
         if (blockedSidesCount >= 1 || bfc < 3.0 || wp) {
           singleWallStallSec += dt;
-          if (pitchDeg > 8.0 || pitchDeg < -24.0) singleWallSawPitchExt = true;
-        } else if (bfc >= 4.5 && centerAlcoveM >= 4.5 && blockedSidesCount === 0 && pitchDeg >= -16.0 && pitchDeg <= 5.0) {
+          if (pitchDeg > 8.0 || (!closeWallFakeNadirMm && pitchDeg < -24.0)) singleWallSawPitchExt = true;
+        } else if (bfc >= 4.5 && centerAlcoveM >= 4.5 && blockedSidesCount === 0 && (pitchDeg >= -16.0 || closeWallFakeNadirMm) && pitchDeg <= 5.0) {
           singleWallStallSec = Math.max(0.0, singleWallStallSec - dt * 1.5);
         }
       }
@@ -1150,11 +1196,11 @@
       // Trigger committed single-direction 150°..180° breakout turn after:
       //  (a) >= 4.0s squeezed/bouncing in 2+ side alcove (or >= 2 pitch-level bounces within < 2.0m), OR
       //  (b) FSM v225l: >= 5.0s single-wall stall (`blockedSidesCount >= 1 || bfc < 3.0 || wp`) with `< 2.0m`
-      //      anchor displacement AND sky/nadir pitch (`pitchDeg > 8° || pitchDeg < -24°` or `singleWallSawPitchExt`)!
+      //      anchor displacement AND sky/real-nadir pitch (NEVER close-wall fake negative pitch!)
       const singleWallSkyBreakoutReady = Boolean(
         (singleWallStallSec + 1e-6) >= 5.0 &&
         dispSinceAlcoveAnchor < 2.0 &&
-        (singleWallSawPitchExt || pitchDeg > 8.0 || pitchDeg < -22.0)
+        (singleWallSawPitchExt || pitchDeg > 8.0 || (!closeWallFakeNadirMm && pitchDeg < -22.0))
       );
       if (
         !alcoveTurnActive &&
@@ -1189,30 +1235,6 @@
         }
         grid.markCurrentDeadEnd();
       }
-
-      // FSM v230t (#2703 E321 c04 Sky-Zenith Overpass Cure):
-      // Decrement shared `3.0s` post-sky-down cooldown cleanly by `dt`, and suppress negative `ry` (pitch UP)
-      // whenever cooldown > 0 OR `corridorDepth9[4] < 0.15` (close wall/overpass/sky) OR `pitchDeg >= -5.0°`!
-      if ((Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0) {
-        globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) - dt);
-      }
-      const dtMazeCam = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
-      const gpuHorizonOkMaze = Boolean(dtMazeCam && dtMazeCam.physCameraHorizonOk === true);
-      const effPitchMaze = (dtMazeCam && Number.isFinite(Number(dtMazeCam.physPitchDeg)))
-        ? Number(dtMazeCam.physPitchDeg)
-        : pitchDeg;
-      const hasCd4Mm = Boolean(
-        Array.isArray(obs.corridorDepth9) &&
-        obs.corridorDepth9.length >= 9 &&
-        Number.isFinite(Number(obs.corridorDepth9[4]))
-      );
-      const cd4Mm = hasCd4Mm ? Number(obs.corridorDepth9[4]) : 1.0;
-      const suppressPitchUpMm = Boolean(
-        gpuHorizonOkMaze ||
-        (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0 ||
-        (hasCd4Mm && cd4Mm < 0.15) ||
-        (Number.isFinite(effPitchMaze) && effPitchMaze >= -5.0)
-      );
 
       if (alcoveTurnActive) {
         // FSM v225l + FSM v230d (#2426 Fix 2B — E300 c06/c07 `-45°..-59°` floor-nadir cinderblock alcove cure!):
@@ -1251,8 +1273,8 @@
           centerAlcoveM >= 4.5 &&
           bfc >= 4.5 &&
           fsMax < 0.45 &&
-          pitchDeg >= -20.0 &&
-          pitchDeg <= 5.0
+          pitchDeg <= 5.0 &&
+          (pitchDeg >= -20.0 || closeWallFakeNadirMm || (centerAlcoveM >= 4.5 && bfc >= 4.5))
         );
         const wideOpenExitAhead = Boolean(
           deepExitAhead &&
@@ -1265,7 +1287,11 @@
         } else {
           alcoveOpenConfirmSec = Math.max(0.0, alcoveOpenConfirmSec - dt * 2.0);
         }
-        if ((alcoveOpenConfirmSec + 1e-6) >= 0.16 || alcoveTurnElapsedSec >= 3.00) {
+        if (
+          (alcoveOpenConfirmSec + 1e-6) >= 0.16 ||
+          (alcoveTurnElapsedSec >= 3.00 && (bfc >= 1.5 || centerAlcoveM >= 1.5)) ||
+          alcoveTurnElapsedSec >= 4.20
+        ) {
           alcoveTurnActive = false;
           alcoveWalkoutSec = 3.50;
           alcoveCooldownSec = 2.50;
@@ -1564,7 +1590,7 @@
           decision.mode === "follow" &&
           decision.cellState !== CELL_DEADEND && (
             (decision.clearM >= 3.5 && pivotLockSec <= 0.45) ||
-            (bfc >= 5.5 && Math.min(leftM, rightM) >= 3.0 && decision.clearM >= 5.0 && pitchDeg >= -18.0 && pitchDeg <= 5.0)
+            (bfc >= 5.5 && Math.min(leftM, rightM) >= 3.0 && decision.clearM >= 5.0 && pitchDeg <= 5.0 && (pitchDeg >= -18.0 || closeWallFakeNadirMm || (bfc >= 5.5 && fsMax < 0.45)))
           )
         ) {
           pivotLockSec = 0.0;

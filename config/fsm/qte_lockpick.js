@@ -675,13 +675,34 @@
       !isIgnitionContext &&
       (o.waitRingTimeoutSec === null || o.waitRingTimeoutSec === undefined || Number(o.waitRingTimeoutSec) >= 1.5)
     );
+    // FSM v232e (#2894 E334 P0 #2 + P1 #3):
+    // 1) Phantom wall zero-veh veto: veto false `qteCls=1` lockpick on empty loading-dock walls (`vehFrac < 0.03`,
+    //    `!pct.present`, `!egoCarVisible`, no door/lockpick OCR, no `(R)` ring CV match) in `<= 0.25s`.
+    // 2) Late `△ 勾門鎖` / `撬鎖` / `破窗` door-prompt interrupt: if live door prompt OCR appears during
+    //    `lockpick_wait_ring` while `qteCls !== 1 && qteCls !== 2 && !r0.present` (because earlier `△` fired before
+    //    Jason reached the door!), interrupt immediately (`>= 0.20s`) so `steal_car.js` re-holds `△`!
+    function isPhantomZeroVehWallNow(obsP, ringSt) {
+      if (isIgnitionContext || isKeyCloneContext || !obsP || typeof obsP !== "object") return false;
+      if (obsP.s1 === "in_vehicle" || obsP.s1 === "menu" || obsP.s1 === "map") return false;
+      const trP = (obsP.traffic && typeof obsP.traffic === "object") ? obsP.traffic : null;
+      if (!trP || trP.egoCarVisible === true) return false;
+      if (trP.parkedCarTarget && trP.parkedCarTarget.present === true) return false;
+      if (obsP.vehFrac === undefined || obsP.vehFrac === null || !Number.isFinite(Number(obsP.vehFrac))) return false;
+      if (Number(obsP.vehFrac) >= 0.03) return false;
+      if (hasDoorLockpickPromptOcr(obsP)) return false;
+      if (ringSt && Number(ringSt.doorScore || 0) >= 0.55) return false;
+      return true;
+    }
+    let phantomZeroVehWaitSec = 0;
+    let lateDoorPromptWaitSec = 0;
     // FSM v230o (#2630): Keep active `"car"` bevTarget pinned stably while waiting on door lockpick ring!
     const pinnedLpBevTarget = (
       !isIgnitionContext &&
       globalThis.__FSM_BEV_TARGET__ &&
       typeof globalThis.__FSM_BEV_TARGET__ === "object" &&
       globalThis.__FSM_BEV_TARGET__.active === true &&
-      globalThis.__FSM_BEV_TARGET__.kind === "car"
+      globalThis.__FSM_BEV_TARGET__.kind === "car" &&
+      Number(globalThis.__FSM_BEV_TARGET__.fwdM) >= 0
     ) ? Object.assign({}, globalThis.__FSM_BEV_TARGET__) : null;
     while (elapsed < Math.min(o.timeoutSec, (allowFloorWait26 && (sawQte1InWait || sawDoorPromptOcrInWait)) ? Math.max(effectiveWaitCap, 2.6) : effectiveWaitCap)) {
       if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
@@ -726,6 +747,36 @@
       const veto0 = checkDoorCommercialOrOwnVeto(ctx.obs, dt0);
       if (veto0) return veto0;
       if (checkUnlockedInVehicle(ctx.obs, dt0)) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
+      // FSM v232e (#2894 E334 P0 #2): Fast-abort phantom empty-wall `wait_ring` (`vehFrac < 0.03`, `!pct.present`, no OCR)!
+      if (isPhantomZeroVehWallNow(ctx.obs, r0)) {
+        phantomZeroVehWaitSec += dt0;
+        if ((phantomZeroVehWaitSec + 1e-6) >= 0.25) {
+          return { ok: false, reason: "phantom_wall_zero_veh_veto", airStealVetoed: true, totalAccRy, elapsed };
+        }
+      } else {
+        phantomZeroVehWaitSec = 0;
+      }
+      // FSM v232e (#2894 E334 P1 #3): Late `△ 勾門鎖`/`撬鎖`/`破窗` prompt while `qteCls !== 1 && qteCls !== 2 && !r0.present`
+      // -> interrupt immediately (`>= 0.20s`) so `steal_car.js` re-holds `△` instead of sitting idle `2.5s`!
+      const qteLateNow = Number((ctx.obs && ctx.obs.qteCls) || 0);
+      if (
+        !isIgnitionContext &&
+        !isKeyCloneContext &&
+        o.disableLateDoorInterrupt !== true &&
+        !r0.present &&
+        qteLateNow !== 1 &&
+        qteLateNow !== 2 &&
+        ctx.obs &&
+        ctx.obs.s1 === "on_foot" &&
+        hasDoorLockpickPromptOcr(ctx.obs)
+      ) {
+        lateDoorPromptWaitSec += dt0;
+        if ((lateDoorPromptWaitSec + 1e-6) >= 0.20) {
+          return { ok: false, reason: "late_door_prompt_interrupt", lateDoorPromptDetected: true, totalAccRy, elapsed };
+        }
+      } else {
+        lateDoorPromptWaitSec = 0;
+      }
       // v211 Fix 2A (#2027/#2028 E267 EV2 phantom tour-bus / fence lockpick_wait_ring 4.0s -> 1.6s fast-abort):
       // On live Swift telemetry (`rawFrameDiff` explicitly present!), if Jason stands completely motionless
       // (`rfd < 2.2 && mot < 2.2`) for >= 1.60s with NO `(R)` ring and NO door prompt OCR:
@@ -939,6 +990,7 @@
       let accRy = 0;
       let sweepNadirSec = 0;
       let sweepSkySec = 0;
+      let phantomZeroVehSweepSec = 0;
       const spinAbortSec = isIgnitionContext
         ? Math.min(Number(o.falseRingAbortSec) || 0.25, 0.25)
         : Number(o.falseRingAbortSec);
@@ -973,6 +1025,16 @@
         const curRingState = readRingState(lp);
         const doorScore = curRingState.doorScore;
         const redScore = readRedScore(curRingState.tdScore);
+        // FSM v232e (#2894 E334 P0 #2): Fast-abort phantom empty-wall `lockpick_sweep` (`vehFrac < 0.03`, `!pct.present`, no OCR)!
+        if (isPhantomZeroVehWallNow(ctx.obs, curRingState)) {
+          phantomZeroVehSweepSec += safeDt(ctx.obs);
+          if ((phantomZeroVehSweepSec + 1e-6) >= 0.25) {
+            const relPhS = yield* unwindLockpickPitchIfNeeded(0.05);
+            return { ok: false, reason: "phantom_wall_zero_veh_veto", airStealVetoed: true, totalAccRy, relevelDone: relPhS, elapsed };
+          }
+        } else {
+          phantomZeroVehSweepSec = 0;
+        }
 
         // v171 (#1376 polish): Early break out of continuous white-arc `(R)` sweep once the ring genuinely clears
         // (`tdScore < 0.30 && doorScore < weakScore` for >= 0.50s after >= 3.0s elapsed) so we avoid 3-4s post-ignition chase-cam spin!

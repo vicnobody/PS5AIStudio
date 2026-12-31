@@ -3066,6 +3066,7 @@
     let consecutiveApproachTimeouts = 0;
     let railingUturnCount = 0;
     let consecutiveStealFails = 0;
+    let consecutivePhantomStealAborts = 0;
     let failedWalkawayCount = 0;
     let trunkFlankAttempts = 0;
     let suppressFlankingNext = false;
@@ -4141,6 +4142,7 @@
           summary.alreadyInVehicle = true;
           consecutiveApproachTimeouts = 0;
           consecutiveStealFails = 0;
+          consecutivePhantomStealAborts = 0;
           failedWalkawayCount = 0;
           suppressFlankingNext = false;
           relevelHorizonTotalSec = 0;
@@ -6406,6 +6408,7 @@
                   waypointFailCooldownSec = 0;
                 }
                 consecutiveStealFails = 0;
+                consecutivePhantomStealAborts = 0;
                 failedWalkawayCount = 0;
                 trunkFlankAttempts = 0;
                 suppressFlankingNext = false;
@@ -6613,15 +6616,49 @@
                 }
                 continue;
               }
+              // FSM v232e (#2894 E334 P1 #3 — `d4a` empty-air `△` distance gate):
+              // If `steal_car` refused entry purely because target is still `> 3.5m` away (`tooFarForSteal === true`),
+              // do NOT cancel or run `3f` walkaway (`0` `△` presses occurred) — return cleanly to `lock_and_approach_target`!
+              if (stealRes && stealRes.tooFarForSteal === true && ctx.obs && ctx.obs.s1 === "on_foot" && !globalShadow) {
+                summary.lastNearDoorReason = null;
+                continue;
+              }
               // Pit Stop 7 (#457 Fix 1 + Fix 2) + Epoch 11 Mid-Run Hotfix #1 + FSM v231b (#2791):
               // Always cancel open `qteCls===1`, blacklist failed car 30s (prune 5.0m), clear `lastNearDoorReason = ""` & `bevTarget = null`!
               yield* runAtomicCancelQteIfOpen();
               blacklistFailedCarAndResetSearch(ctx.obs, stealRes, 30.0);
               consecutiveStealFails++;
+              const isPhantomStealAbortNow = Boolean(
+                stealRes && (
+                  stealRes.airStealVetoed === true ||
+                  stealRes.deadStillNoInteraction === true ||
+                  stealRes.reason === "empty_air_no_car_veto" ||
+                  stealRes.reason === "phantom_wall_zero_veh_veto"
+                )
+              );
+              if (isPhantomStealAbortNow) {
+                consecutivePhantomStealAborts++;
+                // FSM v232e (#2894 E334 P0 #2 — Loading-Dock Alcove Blacklist & Forced `1d` Exit):
+                // After >= 2 consecutive phantom steals, blacklist the 5.5m alcove zone for 45s, prune remembered
+                // cars within 6.0m, and arm `1d` `pos:patio_enclosure_road_exit` so Jason escapes to the street!
+                if (consecutivePhantomStealAborts >= 2) {
+                  if (!Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__)) globalThis.__FSM_BLACKLISTED_CARS__ = [];
+                  globalThis.__FSM_BLACKLISTED_CARS__.push({ fwdM: 0.0, latM: 0.0, ttlSec: 45.0, radiusM: 5.5 });
+                  if (Array.isArray(globalThis.__FSM_REMEMBERED_CARS__)) {
+                    globalThis.__FSM_REMEMBERED_CARS__ = globalThis.__FSM_REMEMBERED_CARS__.filter(
+                      (r) => r && Math.hypot(Number(r.fwdM) || 0, Number(r.latM) || 0) > 6.0
+                    );
+                  }
+                  globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = Math.max(Number(globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__) || 0.0, 10.0);
+                  globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__) || 0.0, 8.0);
+                }
+              } else {
+                consecutivePhantomStealAborts = 0;
+              }
               const realWorldOnFoot = hasOnFootCorridorObs(ctx.obs) || (Number(o.scanSec) >= 1.5);
               if (realWorldOnFoot && ctx.obs.s1 === "on_foot" && !globalShadow) {
-                // Pit Stop 34 (#603 Fix A) + FSM v230t (#2703 E321 c04 Sky-Zenith Overpass Cure):
-                // Skip upward `ry=-0.30` nudge whenever `cd4 < 0.15` (underpass/wall/sky), `bev.pitchDeg >= -5.0°`,
+                // Pit Stop 34 (#603 Fix A) + FSM v230t (#2703) + FSM v232e (#2894 E334 P0 #1):
+                // Skip upward `ry=-0.30` nudge whenever `cd4 < 0.40` (close wall/underpass/sky), `bev.pitchDeg >= -5.0°`,
                 // or shared `3.0s` post-sky-down cooldown is active!
                 let rl = 0;
                 while (rl < 0.20 && ctx.obs.s1 === "on_foot") {
@@ -6634,7 +6671,7 @@
                   const hCdRl = Boolean(Array.isArray(oRl.corridorDepth9) && oRl.corridorDepth9.length >= 9 && Number.isFinite(Number(oRl.corridorDepth9[4])));
                   if (
                     (Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0) > 0.0 ||
-                    (hCdRl && Number(oRl.corridorDepth9[4]) < 0.15) ||
+                    (hCdRl && Number(oRl.corridorDepth9[4]) < 0.40) ||
                     (Number.isFinite(pRl) && pRl >= -5.0)
                   ) {
                     break;

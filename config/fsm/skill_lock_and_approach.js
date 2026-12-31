@@ -129,7 +129,8 @@
     for (let i = 0; i < bl.length; i++) {
       const b = bl[i];
       if (!b || b.ttlSec <= 0) continue;
-      if (Math.hypot(fwdM - b.fwdM, latM - b.latM) <= 3.5) return true;
+      const radB = (b.radiusM !== undefined && Number.isFinite(Number(b.radiusM))) ? Number(b.radiusM) : 3.5;
+      if (Math.hypot(fwdM - b.fwdM, latM - b.latM) <= radB) return true;
       const dB = Math.hypot(b.fwdM, b.latM);
       const bB = Math.atan2(b.latM, b.fwdM);
       const dAng = Math.abs(Math.atan2(Math.sin(bC - bB), Math.cos(bC - bB)));
@@ -1387,6 +1388,7 @@
     let passByTurnActive = false;
     let passByTurnSec = 0.0;
     let passByTurnCooldownSec = 0.0;
+    let passByCloseDropoutSec = 0.0;
     let passByStepInLeftSec = 0.0;
     let frontierBlockedSec = 0.0;
     // FSM v230o (#2627 + #2629 #2/#3/#4 + #2630):
@@ -1851,8 +1853,68 @@
         closeContactStreakSec = 0.0;
         return null;
       }
+      const explicitDoorOcrDock = hasExplicitDoorOcr(obs);
+      // FSM v232e (#2894 E334 P0 #2 — Phantom Loading-Dock Alcove Steal & Behind-Jason `fwdM < 0` Hard Veto):
+      // 1) Hard-veto `2c` (`dock_at_door`) whenever the locked target is BEHIND Jason (`fwdM < 0`) with no live forward
+      //    `parkedCarTarget` and no explicit door OCR (also clears stale behind-Jason sticky target!).
+      // 2) Hard-veto `2c` whenever live `obs.traffic` confirms `!pct.present && vehFrac < 0.05 && !egoCarVisible`
+      //    and no explicit door OCR is visible!
+      const globalCarBeaconDock = (
+        globalThis.__FSM_BEV_TARGET__ &&
+        typeof globalThis.__FSM_BEV_TARGET__ === "object" &&
+        globalThis.__FSM_BEV_TARGET__.active === true &&
+        globalThis.__FSM_BEV_TARGET__.kind === "car"
+      ) ? globalThis.__FSM_BEV_TARGET__ : null;
+      const lockedBehindJasonDock = Boolean(
+        !parkedTargetPresent &&
+        !egoVisDock &&
+        !explicitDoorOcrDock && (
+          (track.stickyCarActive && Number(track.stickyCarFwdM) < 0) ||
+          (globalCarBeaconDock && Number(globalCarBeaconDock.fwdM) < 0)
+        )
+      );
+      if (lockedBehindJasonDock) {
+        // Refuse 2c dock while target is behind Jason (`fwdM < 0`), WITHOUT wiping `stickyCar` so `1a`
+        // recalled-car 180° pivot (`Gate #57`) still turns cleanly to face remembered cars!
+        closeContactStreakSec = 0.0;
+        return null;
+      }
+      const trafficZeroVehWallDock = Boolean(
+        obs && obs.traffic && typeof obs.traffic === "object" &&
+        !parkedTargetPresent &&
+        !egoVisDock &&
+        !explicitDoorOcrDock &&
+        vehFrac >= 0 && vehFrac < 0.05
+      );
+      if (trafficZeroVehWallDock) {
+        closeContactStreakSec = 0.0;
+        return null;
+      }
       if (Number(obs && obs.qteCls) === 1 && !emptyAirNoCarNow) {
-        if (!sameSpotCooldownNow || parkedTargetPresent || vehFrac >= 0.14) {
+        // FSM v232e (#2894 E334 P1 #3 — `d4a` empty-air `△` `7.97m` distance gate):
+        // Never dock on a distant `qteCls === 1` blip (`sticky > 5.5m` or `!sticky && pctDist > 7.5m`) without explicit
+        // door OCR (`vehFrac < 0.24`, `area < 0.12`, `!egoCarVisible`) — keep walking right up to the door!
+        const pkDockObj = (obs && obs.traffic && obs.traffic.parkedCarTarget && obs.traffic.parkedCarTarget.present === true)
+          ? obs.traffic.parkedCarTarget : null;
+        const pkDockDistM = (pkDockObj && Number.isFinite(Number(pkDockObj.dist)))
+          ? (2.0 + clamp(Number(pkDockObj.dist), 0.0, 1.0) * 20.0) : NaN;
+        const pkDockArea = pkDockObj ? (Number(pkDockObj.area) || 0.0) : 0.0;
+        const stickyDockDistM = track.stickyCarActive
+          ? Math.hypot(Number(track.stickyCarFwdM) || 0.0, Number(track.stickyCarLatM) || 0.0) : NaN;
+        const qte1TooFarFromDoor = Boolean(
+          obs && obs.traffic && typeof obs.traffic === "object" &&
+          !explicitDoorOcrDock &&
+          !egoVisDock &&
+          corridor.rawD4 >= 0.40 &&
+          uC >= 0.40 &&
+          (vehFrac < 0 || vehFrac < 0.24) &&
+          pkDockArea < 0.12 &&
+          track.emaArea < 0.12 && (
+            (track.stickyCarActive && track.source === "stage53_parked_car" && Number.isFinite(stickyDockDistM) && stickyDockDistM > 5.5) ||
+            (Number.isFinite(pkDockDistM) && pkDockDistM > 7.5)
+          )
+        );
+        if (!qte1TooFarFromDoor && (!sameSpotCooldownNow || parkedTargetPresent || vehFrac >= 0.14)) {
           return "qte_door_prompt";
         }
       }
@@ -6465,9 +6527,12 @@
           (track.source === "stage53_parked_car" || track.source === "nearest_veh")
         );
         const appVfNow = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac))) ? Number(obs.vehFrac) : 0.0;
+        const appStickyDistM = track.stickyCarActive
+          ? Math.hypot(Number(track.stickyCarFwdM) || 0.0, Number(track.stickyCarLatM) || 0.0) : 99.0;
         const appStickyCloseNow = Boolean(
           track.stickyCarActive &&
           track.dropoutSec < 0.25 &&
+          Number(track.stickyCarFwdM) >= 0.0 &&
           Number(track.stickyCarFwdM) <= 4.0 &&
           Math.abs(Number(track.stickyCarLatM)) <= 3.5
         );
@@ -6475,11 +6540,27 @@
         const appPkDistM = hasExplicitDist
           ? (2.0 + clamp(Number(matchedSticky.dist), 0.0, 1.0) * 20.0)
           : 99.0;
+        const appObsPctDistM = (obs.traffic && obs.traffic.parkedCarTarget && obs.traffic.parkedCarTarget.present === true && Number.isFinite(Number(obs.traffic.parkedCarTarget.dist)))
+          ? (2.0 + clamp(Number(obs.traffic.parkedCarTarget.dist), 0.0, 1.0) * 20.0)
+          : 99.0;
+        // FSM v232e (#2894 E334 P1 #4 — Eliminate `2a↔2c` `LOOP_ALERT=133` at `7..18m` away!):
+        // Never trigger `pos:lock_turn_face_door` (`2c`) when explicit target distance (`pkDistM` / `obsPctDistM` / `stickyDistM`)
+        // confirms the car is still `> 5.0m` away (and `emaArea < 0.085`), hold `2c` across `<= 0.35s` single-frame dropouts
+        // with `0.50s` minimum dwell, and ALWAYS arm `0.65s` cooldown on EVERY exit from `passByTurnActive`!
+        const appExplicitFarCarNow = Boolean(
+          track.emaArea < 0.085 && (
+            (hasExplicitDist && appPkDistM > 5.0) ||
+            (appObsPctDistM < 90.0 && appObsPctDistM > 5.0) ||
+            (track.stickyCarActive && appStickyDistM > 5.5)
+          )
+        );
         const appCloseBesideCar = Boolean(
-          appStickyCloseNow ||
-          (hasExplicitDist
-            ? (appPkDistM <= 4.5 || track.emaArea >= 0.085)
-            : (track.emaArea >= 0.075 || (track.emaArea >= 0.055 && appVfNow >= 0.16)))
+          !appExplicitFarCarNow && (
+            appStickyCloseNow ||
+            (hasExplicitDist
+              ? (appPkDistM <= 4.5 || track.emaArea >= 0.085)
+              : (track.emaArea >= 0.075 || (track.emaArea >= 0.055 && appVfNow >= 0.16)))
+          )
         );
         const appCxErr = track.emaCx - 0.50;
         const appAbsCxErr = Math.abs(appCxErr);
@@ -6492,12 +6573,24 @@
           !snagActive &&
           !appDoorPromptLive
         );
+        if (passByTurnActive) {
+          if (appCloseBesideCar) passByCloseDropoutSec = 0.0;
+          else passByCloseDropoutSec += dtProbe;
+        } else {
+          passByCloseDropoutSec = 0.0;
+        }
+        const passByHoldBridgeOk = Boolean(
+          passByTurnActive &&
+          appPassBySafe &&
+          !appExplicitFarCarNow &&
+          (appCloseBesideCar || passByCloseDropoutSec < 0.35) &&
+          appAbsCxErr > 0.12 &&
+          passByTurnSec < 1.40
+        );
         let emitPassByTurnNow = false;
         if (
-          appPassBySafe &&
-          appCloseBesideCar &&
-          passByTurnCooldownSec <= 0.0 &&
-          (passByTurnActive ? (appAbsCxErr > 0.12 && passByTurnSec < 1.40) : (appAbsCxErr >= 0.16))
+          passByHoldBridgeOk ||
+          (!passByTurnActive && appPassBySafe && appCloseBesideCar && passByTurnCooldownSec <= 0.0 && appAbsCxErr >= 0.16)
         ) {
           passByTurnActive = true;
           emitPassByTurnNow = true;
@@ -6510,10 +6603,15 @@
           const hitTimeoutPb = passByTurnSec >= 1.40;
           passByTurnActive = false;
           passByTurnSec = 0.0;
+          passByCloseDropoutSec = 0.0;
           if (hitTimeoutPb) {
-            passByTurnCooldownSec = 2.0;
-          } else if (appPassBySafe && appAbsCxErr <= 0.14) {
-            passByStepInLeftSec = 0.80;
+            passByTurnCooldownSec = Math.max(passByTurnCooldownSec, 2.0);
+          } else {
+            // Always enforce >= 0.65s re-entry hysteresis on exit so `2a↔2c` can NEVER ping-pong on 30ms detector flicker!
+            passByTurnCooldownSec = Math.max(passByTurnCooldownSec, 0.65);
+            if (appPassBySafe && appAbsCxErr <= 0.14) {
+              passByStepInLeftSec = 0.80;
+            }
           }
         }
         if (!emitPassByTurnNow && passByStepInLeftSec > 0.0 && appPassBySafe && !ctrl.sidestepping && appAbsCxErr <= 0.14) {
@@ -7419,11 +7517,34 @@
       // Phase 3: dock_at_door
       // ---------------------------------------------------------------------
       if (phase === "dock_at_door") {
+        // FSM v232e (#2894 E334 P0 #2 — Final ironclad 2c guard against behind-Jason `fwdM < 0` or empty-wall `< 0.05`!):
+        const initDockObs = ctx.obs || obs || {};
+        const initDockHasDoorOcr = hasExplicitDoorOcr(initDockObs);
+        const initDockTr = (initDockObs.traffic && typeof initDockObs.traffic === "object") ? initDockObs.traffic : null;
+        const initDockEgoVis = Boolean(initDockTr && initDockTr.egoCarVisible === true);
+        const initDockParked = Boolean(initDockTr && initDockTr.parkedCarTarget && initDockTr.parkedCarTarget.present === true && (Number(initDockTr.parkedCarTarget.area) || 0) >= 0.015);
+        const initDockVf = (initDockObs.vehFrac !== undefined && initDockObs.vehFrac !== null && Number.isFinite(Number(initDockObs.vehFrac))) ? Number(initDockObs.vehFrac) : -1.0;
+        const initDockBehind = Boolean(
+          !initDockParked && !initDockEgoVis && !initDockHasDoorOcr && (
+            (track.stickyCarActive && Number(track.stickyCarFwdM) < 0) ||
+            (globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.active === true && globalThis.__FSM_BEV_TARGET__.kind === "car" && Number(globalThis.__FSM_BEV_TARGET__.fwdM) < 0)
+          )
+        );
+        const initDockEmptyWall = Boolean(
+          initDockTr && !initDockParked && !initDockEgoVis && !initDockHasDoorOcr && initDockVf >= 0 && initDockVf < 0.05
+        );
+        if (initDockBehind || initDockEmptyWall) {
+          phase = "acquire_target";
+          track.locked = false;
+          clearStickyCar();
+          closeContactStreakSec = 0.0;
+          publishLockTargetBeacon(null);
+          continue;
+        }
         // FSM v230n (Gate #56 — Vic #2603 Pre-Dock Face-Door Alignment):
         // If Jason arrived sideways/off-center (`|emaCx - 0.50| > 0.14`) without a live `△` door prompt (`qteCls !== 1`),
         // run up to `0.90s` of K6-clean `pos:lock_turn_face_door` (`ly = 0, lx = ±0.72, rx = ±0.44`) so his chest
         // squares directly toward the door before braking & handing off to `steal_car`!
-        const initDockObs = ctx.obs || obs || {};
         const initDockPromptLive = Boolean(Number(initDockObs.qteCls) === 1 || lastDoorSigScore >= o.doorPromptThresh);
         const C_dockPre = globalThis.__FSM_DRIVING_CORE__;
         const pcDockPre = (C_dockPre && typeof C_dockPre.readPersonalCarMinimap === "function") ? C_dockPre.readPersonalCarMinimap(initDockObs) : null;

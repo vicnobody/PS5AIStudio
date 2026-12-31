@@ -499,6 +499,72 @@
     // abort with `0` △ presses on a 0.2s YOLO `parkedCarTarget.present=false` point-blank flicker!
     let triAttempted = false;
     let lockpickAttempted = false;
+    function hasAnyDoorPromptOcrEntry(obsE) {
+      if (!obsE || typeof obsE !== "object") return false;
+      const fields = [obsE.v3LiveOCRSample, obsE.ocrText, obsE.hudText];
+      for (let i = 0; i < fields.length; i++) {
+        const val = fields[i];
+        if (!val) continue;
+        const txt = Array.isArray(val) ? val.join(" ") : String(val);
+        if (
+          txt.indexOf("勾門鎖") >= 0 ||
+          txt.indexOf("勾車鎖") >= 0 ||
+          txt.indexOf("撬鎖") >= 0 ||
+          txt.indexOf("解鎖車門") >= 0 ||
+          txt.indexOf("破窗") >= 0 ||
+          txt.indexOf("複製鑰匙") >= 0 ||
+          txt.indexOf("鑰匙複製器") >= 0 ||
+          txt.indexOf("复制钥匙") >= 0 ||
+          txt.indexOf("钥匙复制器") >= 0
+        ) return true;
+      }
+      return false;
+    }
+    if (!globalShadow && !c.assumeAtDoor && ctx.obs && ctx.obs.s1 === "on_foot" && !hasAnyDoorPromptOcrEntry(ctx.obs)) {
+      const trEnt = (ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic : null;
+      const egoVisEnt = Boolean(trEnt && trEnt.egoCarVisible === true);
+      const pkEnt = (trEnt && trEnt.parkedCarTarget && trEnt.parkedCarTarget.present === true) ? trEnt.parkedCarTarget : null;
+      const vfEnt = (ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac)))
+        ? Number(ctx.obs.vehFrac) : 99.0;
+      const bevTgtEnt = (
+        globalThis.__FSM_BEV_TARGET__ &&
+        typeof globalThis.__FSM_BEV_TARGET__ === "object" &&
+        globalThis.__FSM_BEV_TARGET__.active === true &&
+        globalThis.__FSM_BEV_TARGET__.kind === "car"
+      ) ? globalThis.__FSM_BEV_TARGET__ : null;
+      // FSM v232e (#2894 E334 P0 #2): Hard-veto phantom alcove steals (even when `justDockedAtDoor`) when
+      // target is behind Jason (`fwdM < 0`) OR empty zero-road loading dock confirms `!pct.present && !egoVis && vehFrac < 0.03`
+      // (strictly preserving Gate #72 `E330 c07` street point-blank `qteCls=1, roadFrac=0.249` flicker!).
+      const rfEnt = (ctx.obs.roadFrac !== undefined && ctx.obs.roadFrac !== null && Number.isFinite(Number(ctx.obs.roadFrac)))
+        ? Number(ctx.obs.roadFrac) : -1.0;
+      const behindJasonEnt = Boolean(bevTgtEnt && Number(bevTgtEnt.fwdM) < 0 && !pkEnt && !egoVisEnt);
+      const zeroVehWallEnt = Boolean(
+        trEnt && !pkEnt && !egoVisEnt && vfEnt < 0.03 &&
+        (Number(ctx.obs.qteCls || 0) !== 1 || (rfEnt >= 0 && rfEnt < 0.08))
+      );
+      if (behindJasonEnt || zeroVehWallEnt) {
+        return { ok: false, reason: "empty_air_no_car_veto", airStealVetoed: true, triAttempted: false, lockpickAttempted: false, bypassed: false, elapsed: 0 };
+      }
+      // FSM v232e (#2894 E334 P1 #3 — `d4a` empty-air `△` `7.97m` distance gate):
+      // Reject `steal_wake_cam` / `steal_hold_tri` when explicit pinned target is `> 5.8m` (or unpinned `pct.dist > 7.5m`)
+      // without door OCR (`!egoCarVisible`, `vehFrac < 0.24`, `pct.area < 0.12`), returning `"target_too_far_empty_air_veto"`
+      // (preserving `Gate #57` `fwdM=2.1m` & `Gate #58` `fwdM=5.5m` exact reason!).
+      const bevDistEnt = (bevTgtEnt && Number(bevTgtEnt.fwdM) > 0 && Number.isFinite(Number(bevTgtEnt.latM)))
+        ? Math.hypot(Number(bevTgtEnt.fwdM), Number(bevTgtEnt.latM)) : NaN;
+      const pkDistEnt = (pkEnt && Number.isFinite(Number(pkEnt.dist)))
+        ? (2.0 + Math.max(0.0, Math.min(1.0, Number(pkEnt.dist))) * 20.0) : NaN;
+      const pkAreaEnt = pkEnt ? (Number(pkEnt.area) || 0.0) : 0.0;
+      const uCEnt = (Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3 && Number.isFinite(Number(ctx.obs.upperHoodLCR[1])))
+        ? Number(ctx.obs.upperHoodLCR[1]) : 1.0;
+      const d4Ent = (Array.isArray(ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9 && Number.isFinite(Number(ctx.obs.corridorDepth9[4])))
+        ? Number(ctx.obs.corridorDepth9[4]) : 1.0;
+      const farCarD4aEnt = Number.isFinite(bevDistEnt)
+        ? (bevDistEnt > 5.8)
+        : (Number.isFinite(pkDistEnt) && pkDistEnt > 7.5);
+      if (trEnt && !egoVisEnt && uCEnt >= 0.40 && d4Ent >= 0.40 && vfEnt < 0.24 && pkAreaEnt < 0.12 && farCarD4aEnt) {
+        return { ok: false, reason: "target_too_far_empty_air_veto", tooFarForSteal: true, airStealVetoed: true, triAttempted: false, lockpickAttempted: false, bypassed: false, elapsed: 0 };
+      }
+    }
     if (!globalShadow && !c.assumeAtDoor && !c.justDockedAtDoor && isStage53EmptyAirNoCar(ctx.obs)) {
       return { ok: false, reason: "empty_air_no_car_veto", airStealVetoed: true, triAttempted: false, lockpickAttempted: false, bypassed: false, elapsed: 0 };
     }
@@ -1496,6 +1562,66 @@
           o.lockpick || {}
         );
         lockpickRes = yield* ctx.call("qte_lockpick", lockpickCfg);
+        // FSM v232e (#2894 E334 P1 #3 — Late `△ 勾門鎖` / `撬鎖` / `破窗` prompt inside `lockpick_wait_ring`):
+        // Earlier `steal_hold_tri` fired before Jason finished walking to the door; immediately re-hold `△`
+        // (`steal_hold_tri_retry` + settle, early-breaking on `(R)` ring or seated) and re-run `qte_lockpick` ONCE!
+        if (
+          lockpickRes &&
+          (lockpickRes.reason === "late_door_prompt_interrupt" || lockpickRes.lateDoorPromptDetected === true) &&
+          !checkSeatedNow(ctx.obs) &&
+          ctx.obs &&
+          ctx.obs.s1 === "on_foot" &&
+          !isStealCombatNow(ctx.obs) &&
+          !isStealWantedOnFootNow(ctx.obs)
+        ) {
+          let lateTri = 0;
+          const lateTriCap = Math.min(1.45, Math.max(0.25, Number(o.holdTriSec) || 1.35));
+          while (lateTri < lateTriCap && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+            triAttempted = true;
+            yield withPinnedStealTarget({ buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri_retry" });
+            const dtLt1 = stepDt(ctx.obs);
+            lateTri += dtLt1;
+            if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
+            if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+            const vLt1 = updateBoardCommercialGuard(ctx.obs, dtLt1);
+            if (vLt1) return vLt1;
+            updateSeatedDebounce(ctx.obs, dtLt1);
+            const qLtNow = Number((ctx.obs && ctx.obs.qteCls) || 0);
+            if (qLtNow === 2) break;
+          }
+          let lateSet = 0;
+          const lateSetCap = Math.min(0.55, Math.max(0.10, Number(o.holdSettleSec) || 0.55));
+          while (lateSet < lateSetCap && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+            if (Number((ctx.obs && ctx.obs.qteCls) || 0) === 2) break;
+            yield withPinnedStealTarget({ buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_retry_settle" });
+            const dtLt2 = stepDt(ctx.obs);
+            lateSet += dtLt2;
+            if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
+            if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+            const vLt2 = updateBoardCommercialGuard(ctx.obs, dtLt2);
+            if (vLt2) return vLt2;
+            updateSeatedDebounce(ctx.obs, dtLt2);
+          }
+          if (!checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+            lockpickRes = yield* ctx.call("qte_lockpick", Object.assign(
+              { waitRingTimeoutSec: Math.max(2.0, Number(o.lockpickWaitSec) || 2.0), isKeyCloneAttempt: sawKeyClonePrompt, disableLateDoorInterrupt: true },
+              o.lockpick || {}
+            ));
+          }
+        }
+        if (lockpickRes && lockpickRes.reason === "phantom_wall_zero_veh_veto") {
+          return {
+            ok: false,
+            reason: "phantom_wall_zero_veh_veto",
+            airStealVetoed: true,
+            triAttempted: triAttempted,
+            lockpickAttempted: lockpickAttempted,
+            hotwired: false,
+            canceledLockpickUI: false,
+            brokeWindow: false,
+            lockpick: lockpickRes,
+          };
+        }
         if (lockpickRes && (lockpickRes.inCombat || lockpickRes.knockdownDetected || lockpickRes.reason === "aborted_in_combat" || lockpickRes.reason === "aborted_knockdown_standup") || isStealKnockdownNow(ctx.obs)) {
           const qte3eLp = yield* runMidStealGrappleQte3e({ lockpick: lockpickRes });
           if (qte3eLp) return qte3eLp;
@@ -2326,6 +2452,7 @@
       let waitSec = 0;
       let movingConfirmSec = 0;
       let deadFlatWaitSec = 0;
+      let phantomSeatedZeroVehSec = 0;
       const isIdleFreeRoamMiss = Boolean(
         o.breakWindowOnlyOnRing &&
         !brokeWindow &&
@@ -2354,6 +2481,36 @@
         }
         const obsW = ctx.obs || {};
         const dt = stepDt(obsW);
+        // FSM v232e (#2894 E334 P0 #2 — Phantom `WARNING DO NOT PARK HERE` `steal_wait_seated` zero-veh fast-abort):
+        if (
+          !globalShadow &&
+          !priorHotwired &&
+          !lockpickConfirmedPeak &&
+          obsW.s1 === "on_foot" &&
+          obsW.traffic && typeof obsW.traffic === "object" &&
+          obsW.traffic.egoCarVisible !== true &&
+          !(obsW.traffic.parkedCarTarget && obsW.traffic.parkedCarTarget.present === true) &&
+          obsW.vehFrac !== undefined && obsW.vehFrac !== null && Number.isFinite(Number(obsW.vehFrac)) &&
+          Number(obsW.vehFrac) < 0.03 &&
+          !checkDoorActionOcrNow(obsW)
+        ) {
+          phantomSeatedZeroVehSec += dt;
+          if ((phantomSeatedZeroVehSec + 1e-6) >= 0.25) {
+            return {
+              ok: false,
+              reason: "phantom_wall_zero_veh_veto",
+              airStealVetoed: true,
+              triAttempted: triAttempted,
+              lockpickAttempted: lockpickAttempted,
+              hotwired: false,
+              canceledLockpickUI: canceledLockpickUI,
+              brokeWindow: brokeWindow,
+              lockpick: lockpickRes,
+            };
+          }
+        } else {
+          phantomSeatedZeroVehSec = 0;
+        }
         if ((Number(obsW.motion) || 0) >= 0.8 && obsW.s1 !== "on_foot" && obsW.s1 !== "menu") {
           movingConfirmSec += dt;
           if (movingConfirmSec >= 0.5) {
