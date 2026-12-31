@@ -39237,6 +39237,126 @@ test("FSM v231b R2 (#2791/#2793/#2796 Atomic Lockpick Phase-Lock + Fail-to-Searc
   }
 });
 
+test("FSM v231c (#2803 — Vic \"先去馬路上\" `pos:bold_exit_to_road`): after >= 2 consecutive fence hits, zeroes through-fence `navSteer`, steers toward widest paved driveway/road (`corridorRoad9` + `physBestOpenSteer`) at `r2 in [0.36, 0.46]`, hands seamlessly back to GPS after 1.5s on open street (`roadFrac>=0.38, clear>=6m, speed>=4m/s`), caps at <=10s in lot, and NEVER hijacks `<25m` Pay 'n' Spray `final_garage_homing`!", () => {
+  // (1) Fence with navSteer=-0.80 pulling LEFT into fence, open paved road on RIGHT -> steers RIGHT (`lx >= +0.35`) & hands back to GPS on street!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 30.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let exitTicks = 0, lxSum = 0, lxCnt = 0, minR2 = 1, maxR2 = 0, handedBack = false, handoffTick = -1;
+    for (let k = 0; k < 340; k++) {
+      const isSt = (k >= 4 && k < 8) || (k >= 86 && k < 90);
+      const onStreet = k >= 210;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: isSt ? 0.2 : 6.0,
+        minimapGpsConf: 0.95, minimapNavSteer: -0.80, roadFrac: onStreet ? 0.55 : 0.14,
+        corridorRoad9: onStreet ? [0.4, 0.6, 0.8, 0.9, 0.9, 0.9, 0.8, 0.6, 0.4] : [0, 0, 0, 0, 0, 0.3, 0.8, 0.9, 0.7],
+        corridorDepth9: [0.4, 0.5, 0.6, 0.6, 0.7, 0.8, 0.9, 0.9, 0.8],
+        bev: { fwdArcClearM: [4.0, 5.0, 6.0, 7.0, 12.0, 16.0, 14.0], bestFwdClearM: 12.0 },
+        route: { active: true, destInMinimap: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: !isSt,
+          physSpeedMps: onStreet ? 8.5 : (isSt ? 0.0 : 3.0),
+          physBestClearM: onStreet ? 14.0 : 7.5, physBestOpenSteer: onStreet ? -0.10 : 0.55,
+          physBestRevDir: 0, physStuckPushing: isSt, physInWater: false,
+          physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+      if (r.action.tag === "pos:bold_exit_to_road") {
+        exitTicks++;
+        if (r.action.r2 < minR2) minR2 = r.action.r2;
+        if (r.action.r2 > maxR2) maxR2 = r.action.r2;
+        if (!onStreet && exitTicks >= 5) { lxSum += r.action.lx; lxCnt++; }
+      } else if (exitTicks > 0 && onStreet && (r.action.tag === "pos:bold_drive_cruise" || r.action.tag === "pos:bold_drive_turn")) {
+        if (!handedBack) { handedBack = true; handoffTick = k - 210; }
+      }
+    }
+    const meanLx = lxCnt > 0 ? lxSum / lxCnt : 0;
+    assert.ok(exitTicks >= 40, `expected >=40 bold_exit_to_road ticks, got ${exitTicks}`);
+    assert.ok(minR2 >= 0.36 && maxR2 <= 0.46, `r2 must stay in [0.36, 0.46], got ${minR2}..${maxR2}`);
+    assert.ok(meanLx >= 0.35, `must ignore navSteer=-0.80 & steer RIGHT toward open paved road, got meanLx=${meanLx.toFixed(3)}`);
+    assert.equal(handedBack, true, "must hand back to GPS cruise after 1.5s on open street");
+    assert.ok(handoffTick >= 29 && handoffTick <= 36, `handoff must happen right after 1.5s (30t) clean street, got ${handoffTick}t`);
+  }
+
+  // (2) Negative control: `<25m` Pay 'n' Spray `final_garage_homing` NEVER hijacked by `bold_exit_to_road`!
+  {
+    const hBay = createHost({ matcher: () => 0.0 });
+    hBay.start("opt_a_toggle_shield", { durationSec: 20.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let hijackT = 0, homT = 0;
+    for (let k = 0; k < 220; k++) {
+      const isSt = (k >= 4 && k < 8) || (k >= 86 && k < 90);
+      const r = hBay.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: isSt ? 0.2 : 3.0,
+        minimapGpsConf: 0.90, minimapNavSteer: 0.05, roadFrac: 0.14,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.22, destBearing: 0.04, destOnCooldown: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: !isSt, physSpeedMps: isSt ? 0.0 : 3.0,
+          physBestClearM: 6.5, physBestOpenSteer: 0.45, physBestRevDir: 0, physStuckPushing: isSt,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:bold_exit_to_road") hijackT++;
+      if (r.action.tag === "pos:final_garage_homing") homT++;
+    }
+    assert.equal(hijackT, 0, `final_garage_homing must NEVER be hijacked by bold_exit_to_road, got ${hijackT}`);
+    assert.ok(homT >= 40, `must keep homing into Pay 'n' Spray bay, got ${homT}`);
+  }
+
+  // (3) Cross-slice 12s persistence (`preserveHighCenteredState: slice > 1`, Red-Team #2805 P1):
+  // Burst #1 in Slice 1 (`1.35s/0.65`) -> `slice_complete` -> Burst #2 in Slice 2 MUST preserve locked direction
+  // (`0` flips!), escalate to `2.10s/0.85`, AND carry active `pos:bold_exit_to_road` seamlessly across Slice 2 -> Slice 3!
+  {
+    const hSl = createHost({ matcher: () => 0.0 });
+    let signsSl = [], dursSl = [], maxLxSl = [], exitSl2 = 0, exitSl3 = 0;
+    let inRevSl = false, curDurSl = 0, curSignSl = 0, curLxSl = 0, gK = 0;
+    for (let slice = 1; slice <= 3; slice++) {
+      hSl.start("opt_a_toggle_shield", {
+        durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true,
+        preserveHighCenteredState: slice > 1, exitOnStateChange: false,
+      });
+      for (let t = 0; t < 130; t++) {
+        const st1 = gK >= 10 && gK < 14;   // Slice 1: burst 1 (`1.35s/0.65`, sign=+1)
+        const st2 = gK >= 124 && gK < 128; // Slice 2: burst 2 (openSteer=+0.33 would flip without persistence!)
+        const isSt = st1 || st2;
+        const r = hSl.tick(makeObs({
+          dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: isSt ? 0.2 : 3.0,
+          minimapGpsConf: 0.90, minimapNavSteer: -0.75, roadFrac: 0.14,
+          corridorRoad9: [0, 0, 0, 0, 0, 0.3, 0.8, 0.9, 0.7],
+          route: { active: true, destInMinimap: false },
+          dynamicTruth: {
+            physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: isSt ? 0.0 : 2.0,
+            physBestClearM: 7.5, physBestOpenSteer: st2 ? 0.33 : 0.0, physBestRevDir: 0,
+            physStuckPushing: isSt, physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+          },
+        }));
+        if (r.done) break;
+        gK++;
+        assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+        if (r.action.tag === "pos:bold_exit_to_road") {
+          if (slice === 2) exitSl2++;
+          if (slice === 3) exitSl3++;
+        }
+        if (r.action.tag === "pos:bold_stuck_reverse") {
+          if (!inRevSl) { inRevSl = true; curDurSl = 0; curSignSl = r.action.lx >= 0 ? 1 : -1; curLxSl = 0; }
+          curDurSl += 0.05;
+          if (Math.abs(r.action.lx) > curLxSl) curLxSl = Math.abs(r.action.lx);
+        } else if (inRevSl) {
+          signsSl.push(curSignSl); dursSl.push(Number(curDurSl.toFixed(2))); maxLxSl.push(Number(curLxSl.toFixed(2))); inRevSl = false;
+        }
+      }
+    }
+    if (inRevSl) { signsSl.push(curSignSl); dursSl.push(Number(curDurSl.toFixed(2))); maxLxSl.push(Number(curLxSl.toFixed(2))); }
+    assert.ok(signsSl.length >= 2, `expected >=2 cross-slice stuck reverse bursts, got ${signsSl.length}`);
+    assert.equal(signsSl[1], signsSl[0], `Slice 2 burst MUST preserve Slice 1 committed direction (no flip!), got ${JSON.stringify(signsSl)}`);
+    assert.ok(dursSl[1] >= 2.00 && maxLxSl[1] >= 0.84, `Slice 2 burst MUST escalate to 2.10s/0.85, got dur=${dursSl[1]}s lx=${maxLxSl[1]}`);
+    assert.ok(exitSl2 >= 20 && exitSl3 >= 40, `bold_exit_to_road MUST persist across Slice 2->3 boundary, got sl2=${exitSl2}, sl3=${exitSl3}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

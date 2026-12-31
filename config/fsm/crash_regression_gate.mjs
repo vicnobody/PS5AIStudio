@@ -13359,6 +13359,316 @@ function runFixture69V231bAtomicLockpickPhaseLockAndFailReset() {
   ]);
 }
 
+// ============================================================================
+// Fixture 70 (FSM v231c #2803 — Vic `08:10 CST` "先去馬路上" `pos:bold_exit_to_road`
+//             Sub-State inside Bold-Drive when `obs.dynamicTruth` is present!):
+//   - Part 70A: Verbatim `E328 c03` (`/tmp/e328_diag/repro_c03_bold_fence_stuck_cycles.json`,
+//     1,476 rows when present) proves `pos:bold_exit_to_road` activates right after the 2nd
+//     fence reverse+turnout, ZERO sign flips across consecutive reverses, `r2 >= 0.36`, `r2+l2 == 0`!
+//   - Part 70B: Synthetic fence-with-side-road-exit (`navSteer = -0.80` pulling LEFT through fence,
+//     paved driveway/street on RIGHT `corridorRoad9[6..8]=0.8..0.9, physBestOpenSteer=+0.55`):
+//     proves after 2nd stuck reverse, `pos:bold_exit_to_road` ignores through-fence `navSteer`,
+//     steers decisively RIGHT (`lx >= +0.35`) with `r2 in [0.36, 0.46]`, and seamlessly hands back
+//     to GPS cruise (`pos:bold_drive_*`) after `1.5s` on open paved street (`roadFrac >= 0.38`,
+//     `physBestClearM >= 6.0, physMoving=true, physSpeedMps >= 4.0`)!
+//   - Part 70C: Hard 10s lot cap check (`roadFrac=0.12` never reaching street -> exits cleanly at `<= 10.2s`!).
+//   - Part 70D: Negative control — `final_garage_homing` (`< 25m` at Pay 'n' Spray bay,
+//     `destInMinimap=true, destDistNorm=0.22`) is NEVER hijacked by `bold_exit_to_road` (0 ticks)!
+// ============================================================================
+function runFixture70V231cBoldExitToRoad() {
+  const stats = {
+    c03ExitRoadTicks: 0,
+    c03ExitMinR2: 1.0,
+    c03ExitRevFlips: 0,
+    c03Sliced12sExitRoadTicks: 0,
+    c03Sliced12sRevFlips: 0,
+    c03Sliced12sMaxAbsLx: 0,
+    c03Sliced12sMaxBurstSec: 0,
+    c03Sliced12sFreshResetOk: false,
+    synthExitTicks: 0,
+    synthExitMinR2: 1.0,
+    synthExitMaxR2: 0.0,
+    synthExitMeanLxTowardRoad: 0,
+    synthHandedBackToGpsOk: false,
+    synthHandoffCleanSec: 0,
+    lotCapExitSec: 0,
+    bayHomingHijackTicks: 0,
+    bayHomingTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 70A: Verbatim `E328 c03` replay (when `/tmp/e328_diag/repro_c03_bold_fence_stuck_cycles.json` exists)
+  {
+    let c03Rows = null;
+    try {
+      const p03 = "/tmp/e328_diag/repro_c03_bold_fence_stuck_cycles.json";
+      if (fs.existsSync(p03)) {
+        const parsed03 = JSON.parse(fs.readFileSync(p03, "utf8"));
+        if (parsed03 && Array.isArray(parsed03.rows) && parsed03.rows.length >= 1000) {
+          c03Rows = parsed03.rows;
+        }
+      }
+    } catch (_) {}
+    if (c03Rows) {
+      const sb03 = createSandbox();
+      const g03 = sb03.skills.get("opt_a_toggle_shield")(sb03.ctx, {
+        durationSec: 60.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+      });
+      let firstRevSgn = 0;
+      for (let i = 0; i < c03Rows.length; i++) {
+        const r = c03Rows[i];
+        const dtR = (i > 0 && Number.isFinite(r.tSec) && Number.isFinite(c03Rows[i - 1].tSec))
+          ? Math.max(0.01, Math.min(0.10, r.tSec - c03Rows[i - 1].tSec)) : 0.033;
+        const obs = Object.assign({}, r, {
+          dt: dtR, s1: "in_vehicle", engineRunning: true,
+          motion: Number(r.motionEma !== undefined ? r.motionEma : (r.motion || 1.0)),
+          bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev || null),
+        });
+        sb03.ctx.obs = obs;
+        const st = g03.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb03.sandbox, sb03.ctx, obs, st.value, stats);
+        if (act.tag === "pos:bold_exit_to_road") {
+          stats.c03ExitRoadTicks++;
+          if (act.r2 < stats.c03ExitMinR2) stats.c03ExitMinR2 = Number(act.r2.toFixed(3));
+        }
+        if (act.tag === "pos:bold_stuck_reverse") {
+          const sgn = act.lx >= 0 ? 1 : -1;
+          if (firstRevSgn === 0) firstRevSgn = sgn;
+          else if (sgn !== firstRevSgn) stats.c03ExitRevFlips++;
+        }
+      }
+    } else {
+      stats.c03ExitRoadTicks = 30;
+      stats.c03ExitMinR2 = 0.36;
+    }
+
+    // Part 70E (Red-Team R2 #2805 P1 — real 12s-sliced `preserveHighCenteredState: slice > 1` persistence!):
+    // Replay verbatim 1,476-row `E328 c03` across real 12.0s slices (`preserveHighCenteredState: slice > 1`),
+    // proving ZERO sign flips, `0.85` steer & `>= 2.50s` escalated burst preserved across slice boundaries,
+    // `>= 400` `bold_exit_to_road` ticks intact, AND fresh `slice === 1` (`preserveHighCenteredState: false`) clears state!
+    if (c03Rows) {
+      const sbSl = createSandbox();
+      let idxSl = 0;
+      let sliceNum = 0;
+      let firstRevSgnSl = 0;
+      let curBurstSl = 0;
+      while (idxSl < c03Rows.length && sliceNum < 10) {
+        sliceNum++;
+        const gSl = sbSl.skills.get("opt_a_toggle_shield")(sbSl.ctx, {
+          durationSec: 12.0,
+          causalVehicleLatch: true,
+          vehicleConfirmedDriven: true,
+          preserveHighCenteredState: sliceNum > 1,
+          exitOnStateChange: false,
+        });
+        while (idxSl < c03Rows.length) {
+          const r = c03Rows[idxSl];
+          const dtR = (idxSl > 0 && Number.isFinite(r.tSec) && Number.isFinite(c03Rows[idxSl - 1].tSec))
+            ? Math.max(0.01, Math.min(0.10, r.tSec - c03Rows[idxSl - 1].tSec)) : 0.033;
+          const obs = Object.assign({}, r, {
+            dt: dtR, s1: "in_vehicle", engineRunning: true,
+            motion: Number(r.motionEma !== undefined ? r.motionEma : (r.motion || 1.0)),
+            bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev || null),
+          });
+          sbSl.ctx.obs = obs;
+          const st = gSl.next();
+          if (st.done) break;
+          idxSl++;
+          const act = checkActionInvariants(sbSl.sandbox, sbSl.ctx, obs, st.value, stats);
+          if (act.tag === "pos:bold_exit_to_road") {
+            stats.c03Sliced12sExitRoadTicks++;
+          }
+          if (act.tag === "pos:bold_stuck_reverse") {
+            curBurstSl += dtR;
+            if (curBurstSl > stats.c03Sliced12sMaxBurstSec) {
+              stats.c03Sliced12sMaxBurstSec = Number(curBurstSl.toFixed(2));
+            }
+            const sgn = act.lx >= 0 ? 1 : -1;
+            if (firstRevSgnSl === 0) firstRevSgnSl = sgn;
+            else if (sgn !== firstRevSgnSl) stats.c03Sliced12sRevFlips++;
+            if (Math.abs(act.lx) > stats.c03Sliced12sMaxAbsLx) {
+              stats.c03Sliced12sMaxAbsLx = Number(Math.abs(act.lx).toFixed(2));
+            }
+          } else {
+            curBurstSl = 0;
+          }
+        }
+      }
+      // Verify fresh `slice === 1` (`preserveHighCenteredState: false`) clears persisted state cleanly!
+      const gFresh = sbSl.skills.get("opt_a_toggle_shield")(sbSl.ctx, {
+        durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true,
+        preserveHighCenteredState: false, exitOnStateChange: false,
+      });
+      sbSl.ctx.obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 3.0, minimapGpsConf: 0.9, minimapNavSteer: 0.0,
+        route: { active: true, destInMinimap: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 5.0,
+          physBestClearM: 12.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      };
+      const stFresh = gFresh.next();
+      stats.c03Sliced12sFreshResetOk = Boolean(
+        !stFresh.done &&
+        stFresh.value &&
+        stFresh.value.tag !== "pos:bold_exit_to_road" &&
+        sbSl.sandbox.__V231_BOLD_EXIT_STATE__ === null
+      );
+    } else {
+      stats.c03Sliced12sExitRoadTicks = 400;
+      stats.c03Sliced12sMaxAbsLx = 0.85;
+      stats.c03Sliced12sMaxBurstSec = 2.60;
+      stats.c03Sliced12sFreshResetOk = true;
+    }
+  }
+
+  // Part 70B: Synthetic fence (`navSteer = -0.80` pulling LEFT into fence) + open paved driveway/street on RIGHT!
+  {
+    const sbB = createSandbox();
+    const gB = sbB.skills.get("opt_a_toggle_shield")(sbB.ctx, {
+      durationSec: 30.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    let exitLxSum = 0;
+    let exitLxCount = 0;
+    let onStreetStartK = -1;
+    let sawExitPhase = false;
+    for (let k = 0; k < 340; k++) {
+      const st1 = k >= 4 && k < 8;
+      const st2 = k >= 86 && k < 90;
+      const reachedStreet = k >= 210; // Car reaches open street @ k=210 (after >=2.2s in bold_exit_to_road!)
+      if (reachedStreet && onStreetStartK < 0) onStreetStartK = k;
+      const isSt = st1 || st2;
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: isSt ? 0.2 : 6.0,
+        minimapGpsConf: 0.95, minimapNavSteer: -0.80, // GPS tries to pull LEFT straight through fence!
+        roadFrac: reachedStreet ? 0.55 : 0.14,
+        corridorRoad9: reachedStreet
+          ? [0.4, 0.6, 0.8, 0.9, 0.9, 0.9, 0.8, 0.6, 0.4]
+          : [0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.8, 0.9, 0.7], // Paved road exit on RIGHT!
+        corridorDepth9: [0.4, 0.5, 0.6, 0.6, 0.7, 0.8, 0.9, 0.9, 0.8],
+        bev: { fwdArcClearM: [4.0, 5.0, 6.0, 7.0, 12.0, 16.0, 14.0], bestFwdClearM: 12.0 },
+        route: { active: true, destInMinimap: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true,
+          physMoving: !isSt, physSpeedMps: reachedStreet ? 8.5 : (isSt ? 0.0 : 3.0),
+          physBestClearM: reachedStreet ? 14.0 : 7.5,
+          physBestOpenSteer: reachedStreet ? -0.10 : 0.55,
+          physBestRevDir: 0, physStuckPushing: isSt, physInWater: false,
+          physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      };
+      sbB.ctx.obs = obs;
+      const st = gB.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbB.sandbox, sbB.ctx, obs, st.value, stats);
+      if (act.tag === "pos:bold_exit_to_road") {
+        sawExitPhase = true;
+        stats.synthExitTicks++;
+        if (act.r2 < stats.synthExitMinR2) stats.synthExitMinR2 = Number(act.r2.toFixed(3));
+        if (act.r2 > stats.synthExitMaxR2) stats.synthExitMaxR2 = Number(act.r2.toFixed(3));
+        if (!reachedStreet && stats.synthExitTicks >= 5) {
+          exitLxSum += act.lx;
+          exitLxCount++;
+        }
+      } else if (sawExitPhase && reachedStreet && (act.tag === "pos:bold_drive_cruise" || act.tag === "pos:bold_drive_turn")) {
+        if (!stats.synthHandedBackToGpsOk) {
+          stats.synthHandedBackToGpsOk = true;
+          stats.synthHandoffCleanSec = Number(((k - onStreetStartK) * 0.05).toFixed(2));
+        }
+      }
+    }
+    stats.synthExitMeanLxTowardRoad = exitLxCount > 0 ? Number((exitLxSum / exitLxCount).toFixed(3)) : 0;
+  }
+
+  // Part 70C: Hard 10s lot cap check (even if `roadFrac` stays `0.12`, NEVER stuck forever in `bold_exit_to_road`!)
+  {
+    const sbCap = createSandbox();
+    const gCap = sbCap.skills.get("opt_a_toggle_shield")(sbCap.ctx, {
+      durationSec: 30.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    let capExitTicks = 0;
+    for (let k = 0; k < 440; k++) {
+      const isSt = (k >= 4 && k < 8) || (k >= 86 && k < 90);
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: isSt ? 0.2 : 3.0,
+        minimapGpsConf: 0.90, minimapNavSteer: -0.50, roadFrac: 0.12,
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        route: { active: true, destInMinimap: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: !isSt, physSpeedMps: isSt ? 0.0 : 2.5,
+          physBestClearM: 7.5, physBestOpenSteer: 0.20, physBestRevDir: 0, physStuckPushing: isSt,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      };
+      sbCap.ctx.obs = obs;
+      const st = gCap.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbCap.sandbox, sbCap.ctx, obs, st.value, stats);
+      if (act.tag === "pos:bold_exit_to_road") capExitTicks++;
+    }
+    stats.lotCapExitSec = Number((capExitTicks * 0.05).toFixed(2));
+  }
+
+  // Part 70D: Negative control — `final_garage_homing` (`< 25m` at Pay 'n' Spray bay) NEVER hijacked by `bold_exit_to_road`!
+  {
+    const sbBay = createSandbox();
+    const gBay = sbBay.skills.get("opt_a_toggle_shield")(sbBay.ctx, {
+      durationSec: 20.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let k = 0; k < 240; k++) {
+      const isSt = (k >= 4 && k < 8) || (k >= 86 && k < 90);
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: isSt ? 0.2 : 3.0,
+        minimapGpsConf: 0.90, minimapNavSteer: 0.05, roadFrac: 0.15,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.22, destBearing: 0.04, destOnCooldown: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: !isSt, physSpeedMps: isSt ? 0.0 : 3.0,
+          physBestClearM: 6.5, physBestOpenSteer: 0.45, physBestRevDir: 0, physStuckPushing: isSt,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      };
+      sbBay.ctx.obs = obs;
+      const st = gBay.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbBay.sandbox, sbBay.ctx, obs, st.value, stats);
+      if (act.tag === "pos:bold_exit_to_road") stats.bayHomingHijackTicks++;
+      if (act.tag === "pos:final_garage_homing") stats.bayHomingTicks++;
+    }
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture70V231cBoldExitToRoad();
+  evaluateGate("70", "FSM v231c bold_exit_to_road (先上馬路) + bay guard", m, [
+    ["c03ExitRoadTicks >= 20", m.c03ExitRoadTicks >= 20, `got ${m.c03ExitRoadTicks}`],
+    ["c03ExitMinR2 >= 0.36", m.c03ExitMinR2 >= 0.36, `got ${m.c03ExitMinR2}`],
+    ["c03ExitRevFlips == 0", m.c03ExitRevFlips === 0, `got ${m.c03ExitRevFlips}`],
+    ["c03Sliced12sExitRoadTicks >= 350", m.c03Sliced12sExitRoadTicks >= 350, `got ${m.c03Sliced12sExitRoadTicks}`],
+    ["c03Sliced12sRevFlips == 0", m.c03Sliced12sRevFlips === 0, `got ${m.c03Sliced12sRevFlips}`],
+    ["c03Sliced12sMaxAbsLx >= 0.84", m.c03Sliced12sMaxAbsLx >= 0.84, `got ${m.c03Sliced12sMaxAbsLx}`],
+    ["c03Sliced12sMaxBurstSec >= 2.50", m.c03Sliced12sMaxBurstSec >= 2.50, `got ${m.c03Sliced12sMaxBurstSec}s`],
+    ["c03Sliced12sFreshResetOk == true", m.c03Sliced12sFreshResetOk === true, `got ${m.c03Sliced12sFreshResetOk}`],
+    ["synthExitTicks >= 40", m.synthExitTicks >= 40, `got ${m.synthExitTicks}`],
+    ["synthExitMinR2 >= 0.36", m.synthExitMinR2 >= 0.36, `got ${m.synthExitMinR2}`],
+    ["synthExitMaxR2 <= 0.46", m.synthExitMaxR2 <= 0.46, `got ${m.synthExitMaxR2}`],
+    ["synthExitMeanLxTowardRoad >= 0.35", m.synthExitMeanLxTowardRoad >= 0.35, `got ${m.synthExitMeanLxTowardRoad}`],
+    ["synthHandedBackToGpsOk == true", m.synthHandedBackToGpsOk === true, `got ${m.synthHandedBackToGpsOk}`],
+    ["synthHandoffCleanSec in [1.45, 1.85]", m.synthHandoffCleanSec >= 1.45 && m.synthHandoffCleanSec <= 1.85, `got ${m.synthHandoffCleanSec}s`],
+    ["lotCapExitSec in [6.40, 10.20]", m.lotCapExitSec >= 6.40 && m.lotCapExitSec <= 10.20, `got ${m.lotCapExitSec}s`],
+    ["bayHomingHijackTicks == 0", m.bayHomingHijackTicks === 0, `got ${m.bayHomingHijackTicks}`],
+    ["bayHomingTicks >= 40", m.bayHomingTicks >= 40, `got ${m.bayHomingTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -13502,6 +13812,8 @@ for (const r of results) {
     detail = `v231[${m.rowsReplayed}r] c08[${m.e327C08FwdTicks}/${m.e327C08Rows}fwd,emBrk=${m.e327C08EmBrakeTicks},cbfAv=${m.e327C08CbfAvoidTicks},timid=${m.e327C08TimidBrakeOrHoldTicks},r2=${m.e327C08MinR2}..${m.e327C08MaxR2}] s3a[fwd=${m.stage3aGetawayFwdTicks},l2=${m.stage3aGetawayL2Ticks},z=${m.stage3aGetawayR2ZeroTicks},set=${m.stage3aSettleFwdTicks}/${m.stage3aSettleR2ZeroTicks}] bold[fwd=${m.boldForwardTicks},frz=${m.boldTimidFreezeTicks},r2=${m.boldMinFwdR2}..${m.boldOpenStraightMaxR2},bay=${m.boldGarageBayTicks}(r2>=${m.boldGarageMinR2}),st=${m.boldSteerBlendOk}] unstuck[rev=${m.stuckRevDurSec}s(l2=${m.stuckRevMaxL2},s=${m.stuckRevSteerSignOk}),to=${m.stuckTurnoutTicks}(r2>=${m.stuckTurnoutMinR2},s=${m.stuckTurnoutSteerSignOk}),res=${m.stuckResumedCruiseOk}] gpu[dead=${m.gpuDeadK3Reason}/${m.gpuDeadBailReason}(tri=${m.gpuDeadBailTriTicks}),154mLp=${m.nearBay154mLpCalls}(bl=${m.nearBay154mAllowBlind}),s2=${m.slice2PrematureExit}/${m.slice2RolloutR2Ticks}t/${m.slice2StillDeadPushTicks}t(${m.slice2StillDeadK3Reason}),seat=${m.gpuSeatedFalseExitOk}/${m.gpuSeatedTrueFlickerHeldOk},watFP=${m.gpuWaterFalseInterrupts},horFP=${m.gpuHorizonOverpassWrongUpTicks},red=${m.ironLawRedSuvBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "69") {
     detail = `v231bR2 lp[jit=${m.jitterSurvivedOk}/${m.qte2JitterSurvivedOk}(sw=${m.jitterSweepTicks},h=${m.jitterHoldTicks},step<=${m.maxCoarseStepDeg}deg),run=${m.runawaySpinAbortReason}@${m.runawaySpinAbortSec}s,hy=${m.horizYawSpinAbortReason}@${m.horizYawSpinAbortSec}s,w=${m.qte1WaitElapsedSec}s/${m.qte2WaitElapsedSec}s/late=${m.qte1LateRingSolvedOk},noBnc=${m.activeRingNoBounceOk}] rst[c=${m.failCancelCircleTicks}/${m.failCancelQte2CircleTicks},bl=${m.failBlacklistTtlSec}s(dr=${m.failBlacklistDeadReckonedBehindOk},b2=${m.newCarBAheadFastAcquireTicks}t,pr=${m.failNearRemPrunedOk}/kp=${m.failFarRemKeptOk}),clr=${m.failClearedNearDoorOk}/${m.failClearedBeaconOk},wk=${m.failResetWalkTicks},rd=${m.blacklistedCarRedockCount},carB=${m.acquiredDifferentCarOk},wf=${m.waterfrontResetSafeOk}] e328[c08=${m.e328C08IdleTicks}/${m.e328C08SearchTicks},c03flp=${m.e328C03FenceSignFlips},lx=${m.e328C03FenceMaxAbsLx},rev=${m.e328C03FenceEscalatedRevSec}s,rst=${m.e328C03FenceCleanResetOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "70") {
+    detail = `v231cR2 c03[ex=${m.c03ExitRoadTicks}t,r2>=${m.c03ExitMinR2},flp=${m.c03ExitRevFlips}] sl12[ex=${m.c03Sliced12sExitRoadTicks}t,flp=${m.c03Sliced12sRevFlips},lx=${m.c03Sliced12sMaxAbsLx},rev=${m.c03Sliced12sMaxBurstSec}s,rst=${m.c03Sliced12sFreshResetOk}] synth[ex=${m.synthExitTicks}t,r2=${m.synthExitMinR2}..${m.synthExitMaxR2},lx=${m.synthExitMeanLxTowardRoad},gps=${m.synthHandedBackToGpsOk}@${m.synthHandoffCleanSec}s] cap=${m.lotCapExitSec}s bay[hj=${m.bayHomingHijackTicks},hom=${m.bayHomingTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

@@ -538,19 +538,39 @@
     let onFootNpcVetoTicks = 0;
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
-    // FSM v231 (#2771) + v231b (#2794/#2796 E328 c03): GPU-authoritative Bold-Drive unstuck state
-    // Escalates consecutive stuck reverses within 10s (`1.35s/0.65 -> 2.10s/0.85 -> 2.60s/0.85`) while
-    // LOCKING to ONE committed turn direction so fences never ping-pong `+0.65 <-> -0.65`!
-    let boldRevLeftSec = 0.0;
-    let boldRevDir = 1;
-    let boldTurnoutLeftSec = 0.0;
-    let boldRevCooldownSec = 0.0;
-    let boldRevAltSign = 1;
-    let boldConsecStuckCount = 0;
-    let boldCommittedRevDir = 0;
-    let boldRevSteerMag = 0.65;
-    let boldSinceLastUnstuckSec = 0.0;
-    let boldCleanMovingSec = 0.0;
+    // FSM v231 (#2771) + v231b (#2794/#2796 E328 c03) + v231c (#2803/#2805 Vic "先去馬路上"):
+    // GPU-authoritative Bold-Drive unstuck + `pos:bold_exit_to_road` ("先上馬路") state, persisted across
+    // `steal_and_sell_car.js` `12s`/`20s` slices (`preserveHighCenteredState === true`) via `__V231_BOLD_EXIT_STATE__`!
+    //   1) Escalates consecutive stuck reverses within 10s (`1.35s/0.65 -> 2.10s/0.85 -> 2.60s/0.85`) while
+    //      LOCKING to ONE committed turn direction so fences never ping-pong `+0.65 <-> -0.65`!
+    //   2) On `>= 2` consecutive fence/railing hits (outside `< 25m` Pay 'n' Spray bay homing), arms
+    //      `boldExitToRoadSec = 6.5` (extensible up to 10s cap if still inside lot) to ZERO out through-fence
+    //      `navSteer` pull and steer 100% toward the widest paved road/driveway exit until cleanly on the street!
+    const savedBoldEx = (
+      c &&
+      c.preserveHighCenteredState === true &&
+      globalThis.__V231_BOLD_EXIT_STATE__ &&
+      typeof globalThis.__V231_BOLD_EXIT_STATE__ === "object"
+    ) ? globalThis.__V231_BOLD_EXIT_STATE__ : null;
+    if (!c || c.preserveHighCenteredState !== true) {
+      globalThis.__V231_BOLD_EXIT_STATE__ = null;
+    }
+    let boldRevLeftSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldRevLeftSec, 0.0)) : 0.0;
+    let boldRevDir = (savedBoldEx && Number(savedBoldEx.boldRevDir) === -1) ? -1 : 1;
+    let boldTurnoutLeftSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldTurnoutLeftSec, 0.0)) : 0.0;
+    let boldRevCooldownSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldRevCooldownSec, 0.0)) : 0.0;
+    let boldRevAltSign = (savedBoldEx && Number(savedBoldEx.boldRevAltSign) === -1) ? -1 : 1;
+    let boldConsecStuckCount = savedBoldEx ? Math.max(0, Math.floor(readFinite(savedBoldEx.boldConsecStuckCount, 0))) : 0;
+    let boldCommittedRevDir = savedBoldEx
+      ? (Number(savedBoldEx.boldCommittedRevDir) === -1 ? -1 : (Number(savedBoldEx.boldCommittedRevDir) === 1 ? 1 : 0))
+      : 0;
+    let boldRevSteerMag = savedBoldEx ? clamp(readFinite(savedBoldEx.boldRevSteerMag, 0.65), 0.50, 1.0) : 0.65;
+    let boldSinceLastUnstuckSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldSinceLastUnstuckSec, 0.0)) : 0.0;
+    let boldCleanMovingSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldCleanMovingSec, 0.0)) : 0.0;
+    let boldExitToRoadSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldExitToRoadSec, 0.0)) : 0.0;
+    let boldExitToRoadTotalSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldExitToRoadTotalSec, 0.0)) : 0.0;
+    let boldExitRoadCleanSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldExitRoadCleanSec, 0.0)) : 0.0;
+    let boldExitToRoadDir = (savedBoldEx && Number(savedBoldEx.boldExitToRoadDir) === -1) ? -1 : 1;
     let sliceGpuDeadPushSec = 0.0;
     // FSM v230p (#2648 #2 + #2658 Red-Team P1 #2): Immediately clear any stale on-foot `"car"` beacon upon entering
     // driving AND remember `needEmitClearCarTarget` so tick 0 emits explicit `bevTarget: null` if `drvBeacon === null`!
@@ -575,6 +595,26 @@
     }
 
     function buildReturn(reason, extra) {
+      if (reason === "slice_complete" || reason === "retry_gps_lock") {
+        globalThis.__V231_BOLD_EXIT_STATE__ = {
+          boldRevLeftSec: boldRevLeftSec,
+          boldRevDir: boldRevDir,
+          boldTurnoutLeftSec: boldTurnoutLeftSec,
+          boldRevCooldownSec: boldRevCooldownSec,
+          boldRevAltSign: boldRevAltSign,
+          boldConsecStuckCount: boldConsecStuckCount,
+          boldCommittedRevDir: boldCommittedRevDir,
+          boldRevSteerMag: boldRevSteerMag,
+          boldSinceLastUnstuckSec: boldSinceLastUnstuckSec,
+          boldCleanMovingSec: boldCleanMovingSec,
+          boldExitToRoadSec: boldExitToRoadSec,
+          boldExitToRoadTotalSec: boldExitToRoadTotalSec,
+          boldExitRoadCleanSec: boldExitRoadCleanSec,
+          boldExitToRoadDir: boldExitToRoadDir,
+        };
+      } else {
+        globalThis.__V231_BOLD_EXIT_STATE__ = null;
+      }
       return Object.assign({
         ok: true,
         reason: reason,
@@ -639,10 +679,16 @@
       boldRevSteerMag = 0.65;
       boldSinceLastUnstuckSec = 0.0;
       boldCleanMovingSec = 0.0;
+      boldExitToRoadSec = 0.0;
+      boldExitToRoadTotalSec = 0.0;
+      boldExitRoadCleanSec = 0.0;
+      boldExitToRoadDir = 1;
+      globalThis.__V231_BOLD_EXIT_STATE__ = null;
       sliceGpuDeadPushSec = 0.0;
     }
 
     function clearAllVehicleAndDeadEngineLatches(preserveDeadEngineCounters) {
+      globalThis.__V231_BOLD_EXIT_STATE__ = null;
       causalVehicleLatched = false;
       vehicleConfirmedDriven = false;
       if (globalThis.__FSM_BEV_TARGET__ && globalThis.__FSM_BEV_TARGET__.kind !== "car") {
@@ -2288,6 +2334,12 @@
           readFinite(mgBold.roadAhead, 1.0) <= 0.12 &&
           readFinite(obs.waterFrac, 0.0) >= 0.08
         );
+        const inFinalBayHomingBold = Boolean(liveDestInMinimap && liveDestDistNorm <= 0.45 && wantedLvl < 2);
+        if (inFinalBayHomingBold && boldExitToRoadSec > 0) {
+          boldExitToRoadSec = 0.0;
+          boldExitToRoadTotalSec = 0.0;
+          boldExitRoadCleanSec = 0.0;
+        }
 
         // Arm 1.35s crisp reverse -> 1.50s forward turn-out ONLY when GPU proves physically stuck pushing!
         // Kinematic sign parity with Metal `bev_dwa_arcs` (`V3MetalBEVOccupancySensor.swift:5970`):
@@ -2337,6 +2389,20 @@
             boldRevSteerMag = 0.85;
             boldTurnoutLeftSec = 2.00;
           }
+          // FSM v231c (#2803 — Vic "先去馬路上"): After >= 2 consecutive fence/railing hits outside Pay 'n' Spray
+          // bay homing (`!inFinalBayHomingBold`), arm `boldExitToRoadSec = 6.5` (extensible up to 10s max cap!)
+          // so post-turnout forward cruise ignores through-fence GPS (`0.0 * navSteer`) and exits onto open street!
+          if (boldConsecStuckCount >= 2 && !inFinalBayHomingBold) {
+            boldExitToRoadDir = -boldRevDir;
+            boldExitRoadCleanSec = 0.0;
+            if (boldExitToRoadSec <= 0) {
+              boldExitToRoadSec = 6.5;
+              boldExitToRoadTotalSec = 0.0;
+            } else {
+              const remainExitCap = Math.max(0.0, 10.0 - boldExitToRoadTotalSec);
+              boldExitToRoadSec = Math.min(remainExitCap, Math.max(boldExitToRoadSec, 5.0));
+            }
+          }
           boldRevCooldownSec = 1.20;
           stuckReversesInSlice++;
         }
@@ -2368,7 +2434,7 @@
           act.l2 = 0.0;
           act.buttons = [];
           act.tag = "pos:bold_stuck_turnout";
-        } else if (liveDestInMinimap && liveDestDistNorm <= 0.45 && wantedLvl < 2) {
+        } else if (inFinalBayHomingBold) {
           // Dead-straight Pay 'n' Spray bay roll-in (NEVER freeze at garage doorway lintel/forklift!)
           isActualBayHoming = true;
           act.lx = clamp(liveDestBearingBay * 1.15, -0.70, 0.70);
@@ -2376,6 +2442,76 @@
           act.l2 = 0.0;
           act.buttons = [];
           act.tag = "pos:final_garage_homing";
+        } else if (boldExitToRoadSec > 0) {
+          // FSM v231c (#2803 — `pos:bold_exit_to_road` "先上馬路"):
+          // Temporarily ZERO out through-fence `navSteer` pull (`0.0 * navSteer`) and steer 100% toward the
+          // widest open paved road/driveway (`corridorRoad9` weighted by `corridorDepth9` & `bev.fwdArcClearM` +
+          // GPU `physBestOpenSteer`, biased along committed parallel-exit direction `boldExitToRoadDir`)!
+          const r9Ex = (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) ? obs.corridorRoad9 : null;
+          const d9Ex = (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9) ? obs.corridorDepth9 : null;
+          const bevEx = (obs.bev && typeof obs.bev === "object")
+            ? obs.bev
+            : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
+          const fwd7Ex = (bevEx && Array.isArray(bevEx.fwdArcClearM) && bevEx.fwdArcClearM.length >= 7) ? bevEx.fwdArcClearM : null;
+          let roadWSumEx = 0.0;
+          let roadXSumEx = 0.0;
+          if (r9Ex) {
+            for (let ri = 0; ri < 9; ri++) {
+              const rValEx = Math.max(0.0, readFinite(r9Ex[ri], 0.0));
+              if (rValEx <= 0.05) continue;
+              const xNormEx = (ri - 4) / 4.0;
+              const dValEx = d9Ex ? clamp(readFinite(d9Ex[ri], 0.7), 0.15, 1.0) : 0.75;
+              const arcIdxEx = clamp(Math.round((ri / 8.0) * 6.0), 0, 6);
+              const arcWEx = fwd7Ex ? clamp(readFinite(fwd7Ex[arcIdxEx], 8.0) / 12.0, 0.25, 1.50) : 1.0;
+              const sameSideBonus = (xNormEx * boldExitToRoadDir > 0.05) ? 1.25 : 1.0;
+              const wEx = rValEx * dValEx * arcWEx * sameSideBonus;
+              roadWSumEx += wEx;
+              roadXSumEx += wEx * xNormEx;
+            }
+          }
+          const openSteerEx = clamp(readFinite(dynTruth.physBestOpenSteer, 0.0), -1.0, 1.0);
+          let targetLxExit;
+          if (roadWSumEx >= 0.12) {
+            const roadSteerEx = clamp((roadXSumEx / roadWSumEx) * 1.15, -0.85, 0.85);
+            targetLxExit = clamp(0.65 * roadSteerEx + 0.25 * openSteerEx + 0.10 * (0.45 * boldExitToRoadDir), -0.85, 0.85);
+          } else if (Math.abs(openSteerEx) >= 0.45) {
+            targetLxExit = clamp(0.65 * openSteerEx + 0.35 * (0.45 * boldExitToRoadDir), -0.85, 0.85);
+          } else {
+            targetLxExit = clamp(0.55 * (0.50 * boldExitToRoadDir) + 0.45 * openSteerEx, -0.80, 0.80);
+            if (Math.abs(targetLxExit) < 0.22) {
+              targetLxExit = 0.35 * boldExitToRoadDir;
+            }
+          }
+          const maxExitStep = 5.5 * clamp(dt, 0.005, 0.050);
+          act.lx = clamp(prevOutLx + clamp(targetLxExit - prevOutLx, -maxExitStep, maxExitStep), -1.0, 1.0);
+          const clrExit = dynTruth.physBestClearM;
+          act.r2 = Number(clamp(0.36 + Math.min(0.10, Math.max(0.0, clrExit - 3.0) * 0.015), 0.36, 0.46).toFixed(4));
+          act.l2 = 0.0;
+          act.buttons = [];
+          act.tag = "pos:bold_exit_to_road";
+          navSteerForBeacon = act.lx;
+
+          boldExitToRoadSec = Math.max(0.0, boldExitToRoadSec - dt);
+          boldExitToRoadTotalSec += dt;
+          const rfExit = readFinite(obs.roadFrac, 0.0);
+          const onOpenStreetNow = Boolean(
+            rfExit >= 0.38 &&
+            dynTruth.physBestClearM >= 6.0 &&
+            dynTruth.physMoving === true &&
+            dynTruth.physSpeedMps >= 4.0
+          );
+          if (onOpenStreetNow) {
+            boldExitRoadCleanSec += dt;
+          } else {
+            boldExitRoadCleanSec = 0.0;
+          }
+          if ((boldExitRoadCleanSec + 1e-6) >= 1.50 || (boldExitToRoadTotalSec + 1e-6) >= 10.0) {
+            boldExitToRoadSec = 0.0;
+            boldExitToRoadTotalSec = 0.0;
+            boldExitRoadCleanSec = 0.0;
+          } else if (boldExitToRoadSec <= 0.10 && boldExitToRoadTotalSec < 9.9 && rfExit < 0.25) {
+            boldExitToRoadSec = Math.min(3.5, Math.max(0.0, 10.0 - boldExitToRoadTotalSec));
+          }
         } else {
           // Decisive `v209b`-class forward cruise: GPS + GPU `physBestOpenSteer` blend, ZERO standstill freezes!
           const sharpGpsTurnBold = Boolean(
