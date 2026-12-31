@@ -124,7 +124,8 @@
     try {
       const v = Number(ctx.cv.match(useRoi, sig));
       return Number.isFinite(v) ? v : 0.0;
-    } catch (_err) {
+    } catch (err) {
+      if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
       return 0.0;
     }
   }
@@ -448,7 +449,8 @@
         }
       }
       return res;
-    } catch (_err) {
+    } catch (err) {
+      if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
       if (canCache) _visTickCache = null;
       const fallback = {
         screen: "gameplay",
@@ -756,6 +758,7 @@
     try {
       return yield* _navigate_menu_atlas_inner(ctx, cfg);
     } catch (err) {
+      if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
       const msg = (err && err.message) ? String(err.message) : String(err || "menu_atlas_error");
       return { ok: false, reason: "menu_atlas_exception:" + msg.slice(0, 80), caughtException: true, elapsed: 0 };
     }
@@ -873,7 +876,8 @@
             sincePoll = 0;
             try {
               lastTransOk = Boolean(wo.isTransitioned());
-            } catch (_e) {
+            } catch (err) {
+              if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
               lastTransOk = false;
             }
           }

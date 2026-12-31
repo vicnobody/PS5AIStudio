@@ -249,7 +249,8 @@
     try {
       const sc = Number(ctx.cv.match(sig.roi || sig.defaultRoi, sig));
       return Number.isFinite(sc) ? sc : 0.0;
-    } catch (_e) {
+    } catch (err) {
+      if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
       return 0.0;
     }
   }
@@ -941,7 +942,22 @@
       const spinAbortSec = isIgnitionContext
         ? Math.min(Number(o.falseRingAbortSec) || 0.25, 0.25)
         : Number(o.falseRingAbortSec);
+      let lastLpSweepElapsed = -1.0;
+      let lpSweepNoYieldLoops = 0;
       while (elapsed < o.timeoutSec) {
+        if (elapsed === lastLpSweepElapsed) {
+          lpSweepNoYieldLoops += 1;
+          if (lpSweepNoYieldLoops >= 3) {
+            lpSweepNoYieldLoops = 0;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:fsm_zero_yield_guard" };
+            elapsed += stepDt(ctx.obs);
+            lastLpSweepElapsed = elapsed;
+            continue;
+          }
+        } else {
+          lpSweepNoYieldLoops = 0;
+          lastLpSweepElapsed = elapsed;
+        }
         if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
         if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
         if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };

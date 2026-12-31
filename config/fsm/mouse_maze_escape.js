@@ -950,10 +950,28 @@
     let alcoveWalkoutSec = 0.0;
     let alcoveCooldownSec = 0.0;
     let alcoveBreakouts = 0;
+    let lastMazeLoopElapsed = -1.0;
+    let mazeNoYieldLoops = 0;
 
     while (elapsed < maxDurationSec) {
       const obs = (ctx && ctx.obs && typeof ctx.obs === "object") ? ctx.obs : {};
       const dt = stepDt(obs);
+      if (elapsed === lastMazeLoopElapsed) {
+        mazeNoYieldLoops += 1;
+        if (mazeNoYieldLoops >= 3) {
+          mazeNoYieldLoops = 0;
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: [], stage: "on_foot", tag: "pos:fsm_zero_yield_guard",
+          };
+          elapsed += stepDt(ctx.obs);
+          lastMazeLoopElapsed = elapsed;
+          continue;
+        }
+      } else {
+        mazeNoYieldLoops = 0;
+        lastMazeLoopElapsed = elapsed;
+      }
       const s1 = String(obs.s1 || obs.s1State || "unknown");
 
       // Step D: Strict non-zombie reset & immediate exit on vehicle/menu/map/loading/cutscene/combat/wanted/real water

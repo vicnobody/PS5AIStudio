@@ -372,14 +372,18 @@
           if (sc > best) best = sc;
           if (sc >= item.thresh) passed = true;
         }
-      } catch (_e) {}
+      } catch (err) {
+        if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
+      }
     }
     if (!passed) return false;
     let probeSc = 0.0;
     try {
       const ps = Number(ctx.cv.match(BLIND_MATCHER_PROBE_V230_SIG.roi, BLIND_MATCHER_PROBE_V230_SIG));
       if (Number.isFinite(ps)) probeSc = ps;
-    } catch (_e) {}
+    } catch (err) {
+      if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
+    }
     if (Math.abs(best - probeSc) <= 0.15) return false;
     return true;
   }
@@ -792,9 +796,28 @@
       }
     }
 
+    let lastSupLoopElapsed = -1.0;
+    let supNoYieldLoops = 0;
+
     while (elapsed < durationSec) {
       const obs = (ctx && ctx.obs && typeof ctx.obs === "object") ? ctx.obs : {};
       const dt = stepDt(obs);
+      if (elapsed === lastSupLoopElapsed) {
+        supNoYieldLoops += 1;
+        if (supNoYieldLoops >= 3) {
+          supNoYieldLoops = 0;
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: [], stage: "driving", tag: "pos:fsm_zero_yield_guard",
+          };
+          elapsed += stepDt(ctx.obs);
+          lastSupLoopElapsed = elapsed;
+          continue;
+        }
+      } else {
+        supNoYieldLoops = 0;
+        lastSupLoopElapsed = elapsed;
+      }
       const bev = readObsBev(obs);
       const dynTruth = readDynamicTruth(obs);
       const s1 = String(obs.s1 || obs.s1State || "in_vehicle");

@@ -39884,6 +39884,187 @@ test("FSM v232c (#2864 E332 P0 #3 `qte_lockpick` Key-Clone Interrupt + Sky-Zenit
   }
 });
 
+test("FSM v232d (#2878 E333 c06 P0 Anti-Hang Watchdog + K7/Watchdog Error Propagation + P1 0 Residual 3f->2*): (1) underwater pitch=+15° physInWater=false + '潛水 R1 / 浮上水面 ×' OCR unifies isInWaterNow/swim_to_shore/lock_and_approach (0 zero-yield ping-pong, immediate swim rescue <=2 calls/tick & <50ms/tick), (2) adversarial zero-yield sub-skill ping-pong is bounded <=8 sub-calls/tick with 0 hangs, (3) K7_NATIVE_MATCH_BUDGET_EXCEEDED and FSM_ZERO_YIELD_WATCHDOG are NEVER swallowed in safeCall/main_loop/cv.match, (4) 0 direct 3f->2a/2b/2c transitions across ALL 3f paths even with immediate parked car & qteCls=1!", () => {
+  const countCallsScript = `
+    globalThis.__tickSubCalls = 0;
+    const __origCtxCall_v232d = __ctx.call;
+    __ctx.call = function*(name, cfg) {
+      globalThis.__tickSubCalls++;
+      return yield* __origCtxCall_v232d(name, cfg);
+    };
+    globalThis.__getCtx_v232d = () => __ctx;
+  `;
+
+  // (1) Exact E333 c06 underwater hang reproducer: physInWater=false + '潛水 R1 / 浮上水面 ×' + promenade escape active
+  {
+    const h = createHost({ matcher: () => 0.0, extraScripts: [countCallsScript] });
+    h.sandbox.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 10.0;
+    const S = h.sandbox.__FSM_SURVIVAL_SF__;
+    const obsSwim = makeObs({
+      s1: "on_foot",
+      dt: 1 / 30,
+      engineRunning: false,
+      vehFrac: 0.0,
+      roadFrac: 0.03,
+      waterFrac: 0.0,
+      v3LiveOCRSample: ["潛水 R1", "浮上水面 ×"],
+      minimapGeo: { landConf: 0.92, waterAhead: 0.0, waterLeft: 0.46, waterRight: 0.20, roadAhead: 0.53, landBearing: 0.35 },
+      dynamicTruth: { physInWater: false, physSeatedInCar: false, physPitchDeg: 15.0, physCameraHorizonOk: false },
+    });
+    assert.equal(S.isInWaterNow(obsSwim, h.sandbox.__getCtx_v232d()), true, "explicit '潛水'/'浮上水面' OCR must unify isInWaterNow=true even when pitch=+15° forces physInWater=false");
+
+    h.start("main_loop", { continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    let swimTicks = 0;
+    let maxCalls = 0;
+    for (let i = 0; i < 20; i++) {
+      h.sandbox.__tickSubCalls = 0;
+      const t0 = performance.now();
+      const r = h.tick(Object.assign({}, obsSwim, { tSec: 55.5 + i / 30 }));
+      const dtMs = performance.now() - t0;
+      assert.ok(dtMs <= 50, `tick ${i} exceeded 50ms (${dtMs.toFixed(2)}ms)`);
+      if (h.sandbox.__tickSubCalls > maxCalls) maxCalls = h.sandbox.__tickSubCalls;
+      assert.ok(!r.done && r.action, "main_loop must yield an action");
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "swim rescue must have 0 K6 masks");
+      if (String(r.action.tag || "").includes("swim_to_shore")) swimTicks++;
+    }
+    assert.ok(maxCalls <= 8, `expected <=8 sub-calls/tick, got ${maxCalls}`);
+    assert.ok(swimTicks >= 15, `expected immediate swim_to_shore rescue, got ${swimTicks}`);
+  }
+
+  // (1b) FSM v232d R2 (#2885): Mid-`lock_and_approach_target` canal fall -> tick-0 `swim_to_shore` (0 wasted relevel/phantom ticks!)
+  {
+    const hMid = createHost({ matcher: () => 0.0, extraScripts: [countCallsScript] });
+    hMid.start("main_loop", { continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    let sawLock = false;
+    let firstSwimDelay = -1;
+    let wasted = 0;
+    let swTicks = 0;
+    for (let i = 0; i < 45; i++) {
+      hMid.sandbox.__tickSubCalls = 0;
+      const inFall = i >= 20;
+      const r = hMid.tick(makeObs(inFall ? {
+        s1: "on_foot", dt: 1 / 30, engineRunning: false, vehFrac: 0.0, roadFrac: 0.01, waterFrac: 0.0,
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        v3LiveOCRSample: ["潛水 R1", "浮上水面 ×"],
+        minimapGeo: { landConf: 0.92, waterAhead: 0.0, waterLeft: 0.46, waterRight: 0.20, roadAhead: 0.53, landBearing: 0.35 },
+        dynamicTruth: { physInWater: false, physSeatedInCar: false, physPitchDeg: 15.0, physCameraHorizonOk: false },
+      } : {
+        s1: "on_foot", dt: 1 / 30, engineRunning: false, vehFrac: 0.0, roadFrac: 0.25, waterFrac: 0.0,
+        corridorRoad9: [0.2, 0.2, 0.3, 0.3, 0.3, 0.3, 0.3, 0.2, 0.2],
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        v3LiveOCRSample: [],
+        minimapGeo: { landConf: 0.92, waterAhead: 0.75, waterLeft: 0.46, waterRight: 0.20, roadAhead: 0.53, landBearing: 0.95 },
+        dynamicTruth: { physInWater: false, physSeatedInCar: false, physPitchDeg: 0.0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!r.done && r.action, "mid-approach canal fall must yield");
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "mid-approach canal fall must have 0 K6 masks");
+      assert.ok(hMid.sandbox.__tickSubCalls <= 8, `mid-approach canal fall exceeded 8 calls/tick: ${hMid.sandbox.__tickSubCalls}`);
+      const tg = String(r.action.tag || "");
+      if (!inFall && (tg.includes("lock_") || tg.includes("waterfront_") || tg.includes("courtyard_"))) sawLock = true;
+      if (inFall) {
+        if (tg.includes("swim_to_shore")) {
+          if (firstSwimDelay < 0) firstSwimDelay = i - 20;
+          swTicks++;
+        } else if (tg.includes("relevel_horizon_jog") || tg.includes("relevel_sky_camera_down") || tg.includes("phantom_steal_road_escape")) {
+          wasted++;
+        }
+      }
+    }
+    assert.equal(sawLock, true, "must enter lock_and_approach_target before canal fall");
+    assert.equal(firstSwimDelay, 0, `mid-approach canal fall must enter swim_to_shore on tick 0, got delay=${firstSwimDelay}`);
+    assert.equal(wasted, 0, `mid-approach canal fall must waste 0 relevel/phantom ticks, got ${wasted}`);
+    assert.ok(swTicks >= 20, `expected >=20 swim_to_shore ticks, got ${swTicks}`);
+  }
+
+  // (2) Adversarial zero-yield sub-skill ping-pong bounded <= 8 sub-calls/tick (0 hangs!)
+  {
+    const h = createHost({ matcher: () => 0.0, extraScripts: [countCallsScript] });
+    h.sandbox.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 10.0;
+    h.sandbox.registerSkill("lock_and_approach_target", function* () {
+      return { ok: false, reason: "adversarial_zero_yield" };
+    });
+    h.start("main_loop", { continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    for (let i = 0; i < 15; i++) {
+      h.sandbox.__tickSubCalls = 0;
+      const t0 = performance.now();
+      const r = h.tick(makeObs({
+        s1: "on_foot", dt: 1 / 30, engineRunning: false, vehFrac: 0.0, roadFrac: 0.03, waterFrac: 0.0,
+        minimapGeo: { landConf: 0.92, waterAhead: 0.0, waterLeft: 0.46, waterRight: 0.20, roadAhead: 0.53, landBearing: 0.35 },
+        dynamicTruth: { physInWater: false, physSeatedInCar: false, physPitchDeg: 11.0, physCameraHorizonOk: false },
+      }));
+      const dtMs = performance.now() - t0;
+      assert.ok(dtMs <= 50, `adversarial tick ${i} exceeded 50ms (${dtMs.toFixed(2)}ms)`);
+      assert.ok(!r.done && r.action, "adversarial zero-yield loop must yield neutral guard action");
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "adversarial neutral guard must have 0 K6 masks");
+      assert.ok(h.sandbox.__tickSubCalls <= 8, `adversarial zero-yield exceeded 8 calls/tick: ${h.sandbox.__tickSubCalls}`);
+    }
+  }
+
+  // (3) K7_NATIVE_MATCH_BUDGET_EXCEEDED and FSM_ZERO_YIELD_WATCHDOG must NEVER be swallowed
+  {
+    const hK7 = createHost({
+      matcher: () => {
+        const e = new Error("K7_NATIVE_MATCH_BUDGET_EXCEEDED");
+        e.code = "K7_NATIVE_MATCH_BUDGET_EXCEEDED";
+        throw e;
+      },
+    });
+    hK7.start("main_loop", { continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    assert.throws(
+      () => hK7.tick(makeObs({ s1: "on_foot", dt: 1 / 30, engineRunning: false })),
+      /K7_NATIVE_MATCH_BUDGET_EXCEEDED/,
+      "K7_NATIVE_MATCH_BUDGET_EXCEEDED must not be swallowed"
+    );
+
+    const hWd = createHost({
+      matcher: () => 0.0,
+      extraScripts: [`
+        __ctx.call = function*() {
+          const e = new Error("FSM_ZERO_YIELD_WATCHDOG: cap exceeded");
+          e.code = "FSM_ZERO_YIELD_WATCHDOG";
+          throw e;
+        };
+      `],
+    });
+    hWd.start("main_loop", { continuous: true, skipHudWake: true });
+    assert.throws(
+      () => hWd.tick(makeObs({ s1: "on_foot", dt: 1 / 30, engineRunning: false })),
+      /FSM_ZERO_YIELD_WATCHDOG/,
+      "FSM_ZERO_YIELD_WATCHDOG must not be swallowed"
+    );
+  }
+
+  // (4) 0 direct 3f -> 2a/2b/2c transitions across ALL 3f states even with immediate car & qteCls=1
+  const all3fTags = [
+    "pos:steal_fail_walkaway",
+    "pos:phantom_steal_road_escape",
+    "pos:own_car_walkaway",
+    "pos:walk_off_false_vehicle",
+    "pos:door_lockpick_dismount",
+    "pos:door_steal_abort_walkaway",
+    "pos:walkaway_from_car",
+  ];
+  for (const tag3f of all3fTags) {
+    const h3 = createHost({ matcher: () => 0.0 });
+    const H3 = h3.sandbox.__FSM_HFSM__;
+    H3.resetHistory(true);
+    H3.setState("3f", tag3f, 1, 0.05, 0.0);
+    h3.start("lock_and_approach_target", { timeoutSec: 5.0 });
+    const r0 = h3.tick(makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, motion: 1.5, vehFrac: 0.14, roadFrac: 0.65, qteCls: 1,
+      traffic: {
+        egoCarVisible: false, egoCarCoverage: 0,
+        parkedCarTarget: { present: true, cx: 0.0, cy: 0.56, w: 0.20, h: 0.16, area: 0.04, dist: 0.25, isSedanCandidate: true },
+        cars: [{ cx: 0.0, cy: 0.56, w: 0.20, h: 0.16, area: 0.04, dist: 0.25, isParked: true, isSedanCandidate: true }],
+      },
+    }));
+    assert.ok(!r0.done && r0.action && r0.action.hfsm, `first tick after ${tag3f} must emit HFSM state`);
+    assert.equal(r0.action.hfsm.code, "1b", `first tick after ${tag3f} must be 1b scan (never 2a/2b/2c), got ${r0.action.hfsm.code} (${r0.action.tag})`);
+    assert.equal(r0.flags.lastMaskedInputs.length, 0, `1b scan after ${tag3f} must have 0 K6 masks`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

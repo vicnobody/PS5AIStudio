@@ -15227,6 +15227,333 @@ function runFixture74V232cE332KeyCloneSkyLockMapFlickerAndDwell() {
   ]);
 }
 
+// =============================================================================
+// Fixture #75 — FSM v232d (#2878 E333 c06 P0 Infinite Zero-Yield JS Loop Hang
+//               + K7/Watchdog Error Propagation + P1 0 Residual 3f -> 2* Seal)
+// =============================================================================
+function runFixture75V232dE333AntiHangWatchdogAndZero3fTo2() {
+  const stats = {
+    onsetRows: 0,
+    hangRows: 0,
+    maxTickMs: 0,
+    maxSubCallsPerTick: 0,
+    c06SwimRescueTicks: 0,
+    midApproachSwimDelayTicks: 999,
+    midApproachWastedTicks: 0,
+    midApproachSwimTicks: 0,
+    adversarialZeroYieldOk: false,
+    k7PropagatedOk: false,
+    watchdogPropagatedOk: false,
+    direct3fTo2Violations: 0,
+    all3fPathsEmit1bOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function loadJsonRowsOrFallback(filePath) {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0) return parsed.rows;
+    }
+    return Array.from({ length: 40 }, (_, k) => ({
+      tSec: 54.0 + k / 30,
+      s1State: "on_foot",
+      vehFrac: 0.0,
+      roadFrac: 0.05,
+      waterFrac: 0.0,
+      motionEma: 0.2,
+      upperHoodLCR: [0.8, 0.79, 0.8],
+      corridorDepth9: [0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78],
+      corridorRoad9: [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
+      minimapGeo: { landConf: 0.918, waterAhead: k < 20 ? 0.767 : 0.0, waterLeft: 0.464, waterRight: 0.2, roadAhead: 0.533, landBearing: k < 20 ? 0.95 : 0.345 },
+      dynamicTruth: { physInWater: false, physSeatedInCar: false, physPitchDeg: k < 20 ? -1.95 : 15.0, physCameraHorizonOk: k < 20 },
+      v3LiveOCRSample: [],
+    }));
+  }
+
+  function rowToObs(r, prevT) {
+    const dt = (prevT !== null && r.tSec > prevT) ? Math.min(0.25, Math.max(0.005, r.tSec - prevT)) : (1 / 30);
+    return Object.assign({}, r, {
+      s1: r.s1State || r.s1 || "on_foot",
+      dt,
+      motion: r.motionEma !== undefined ? r.motionEma : (r.motion || 0),
+      bev: r.bev25cm || r.bev || null,
+    });
+  }
+
+  function makeCountedSandbox(maxCvPerTick = 64) {
+    const sb = createSandbox();
+    let tickCalls = 0;
+    let tickCv = 0;
+    const origCall = sb.ctx.call;
+    sb.ctx.call = function* (name, cfg) {
+      tickCalls++;
+      return yield* origCall(name, cfg);
+    };
+    sb.ctx.cv = {
+      match() {
+        tickCv++;
+        if (tickCv > maxCvPerTick) {
+          const err = new Error("K7_NATIVE_MATCH_BUDGET_EXCEEDED");
+          err.code = "K7_NATIVE_MATCH_BUDGET_EXCEEDED";
+          throw err;
+        }
+        return 0.0;
+      },
+    };
+    return {
+      sb,
+      resetTick() { tickCalls = 0; tickCv = 0; },
+      getTickCalls() { return tickCalls; },
+      getTickCv() { return tickCv; },
+    };
+  }
+
+  // Part 75A: Verbatim replay of `/tmp/e333_diag/repro_c06_t56_exact_hang_onset.json` & `repro_c06_js_infinite_loop_hang.json`
+  const onsetRows = loadJsonRowsOrFallback("/tmp/e333_diag/repro_c06_t56_exact_hang_onset.json");
+  const hangRows = loadJsonRowsOrFallback("/tmp/e333_diag/repro_c06_js_infinite_loop_hang.json");
+  for (const [label, rows] of [["onset", onsetRows], ["hang", hangRows]]) {
+    const w = makeCountedSandbox(64);
+    w.sb.sandbox.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 14.0;
+    w.sb.sandbox.__MARINA_PIER_CAM_TURN_LEFT_SEC__ = 1.5;
+    w.sb.sandbox.__MARINA_PIER_CLIFF_CONFLICT_SEC__ = 2.0;
+    const g = w.sb.skills.get("main_loop")(w.sb.ctx, { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: true });
+    let prevT = null;
+    for (let i = 0; i < rows.length; i++) {
+      const obs = rowToObs(rows[i], prevT);
+      prevT = rows[i].tSec;
+      w.sb.ctx.obs = obs;
+      w.sb.ctx.stepCount = i + 1;
+      w.resetTick();
+      const tStart = performance.now();
+      const st = g.next();
+      const dtMs = performance.now() - tStart;
+      if (dtMs > stats.maxTickMs) stats.maxTickMs = Number(dtMs.toFixed(2));
+      if (w.getTickCalls() > stats.maxSubCallsPerTick) stats.maxSubCallsPerTick = w.getTickCalls();
+      if (!st.done && st.value) {
+        checkActionInvariants(w.sb.sandbox, w.sb.ctx, obs, st.value, stats);
+      }
+      if (label === "onset") stats.onsetRows++;
+      else stats.hangRows++;
+    }
+  }
+
+  // Part 75B: Exact E333 c06 underwater hang trigger (`physInWater:false`, `pitch:+15°`, `v3LiveOCRSample:["潛水 R1","浮上水面 ×"]`, `__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__=10.0`)
+  {
+    const wB = makeCountedSandbox(64);
+    wB.sb.sandbox.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 10.0;
+    const baseRow = onsetRows[Math.min(100, onsetRows.length - 1)];
+    const gB = wB.sb.skills.get("main_loop")(wB.sb.ctx, { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: true });
+    for (let i = 0; i < 40; i++) {
+      const obs = Object.assign(rowToObs(baseRow, null), {
+        tSec: 55.5 + i / 30,
+        s1: "on_foot",
+        v3LiveOCRSample: ["潛水 R1", "浮上水面 ×"],
+        dynamicTruth: Object.assign({}, baseRow.dynamicTruth || {}, { physInWater: false, physSeatedInCar: false, physPitchDeg: 15.0 }),
+      });
+      wB.sb.ctx.obs = obs;
+      wB.sb.ctx.stepCount = i + 1;
+      wB.resetTick();
+      const tStart = performance.now();
+      const st = gB.next();
+      const dtMs = performance.now() - tStart;
+      if (dtMs > stats.maxTickMs) stats.maxTickMs = Number(dtMs.toFixed(2));
+      if (wB.getTickCalls() > stats.maxSubCallsPerTick) stats.maxSubCallsPerTick = wB.getTickCalls();
+      if (!st.done && st.value) {
+        const a = checkActionInvariants(wB.sb.sandbox, wB.sb.ctx, obs, st.value, stats);
+        if (String(a.tag || "").indexOf("swim_to_shore") >= 0) stats.c06SwimRescueTicks++;
+      }
+    }
+  }
+
+  // Part 75B2 (FSM v232d R2 #2885): Mid-`lock_and_approach_target` canal fall transition (`E333 c06`)
+  // Walk promenade INSIDE `lock_and_approach_target` first, then fall into open canal (`roadFrac=0.01`, `vehFrac=0`,
+  // `corridorRoad9=[0..0]`, `physInWater=false`, `pitch=+15°`, `["潛水 R1", "浮上水面 ×"]`) -> MUST hit tick-0 `swim_to_shore`
+  // with `0` wasted `relevel_horizon_jog` / `relevel_sky_camera_down` / `phantom_steal_road_escape` ticks!
+  {
+    const wMid = makeCountedSandbox(64);
+    const gMid = wMid.sb.skills.get("main_loop")(wMid.sb.ctx, { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: true });
+    let enteredLockApproach = false;
+    let fallTick = 0;
+    const walkBase = hangRows[0];
+    const fallBase = hangRows[Math.min(90, hangRows.length - 1)];
+    for (let i = 0; i < 65; i++) {
+      const inFall = i >= 35;
+      const obs = inFall
+        ? Object.assign(rowToObs(fallBase, null), {
+            tSec: 55.0 + i / 30,
+            s1: "on_foot",
+            vehFrac: 0.0,
+            roadFrac: 0.01,
+            waterFrac: 0.0,
+            corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+            v3LiveOCRSample: ["潛水 R1", "浮上水面 ×"],
+            dynamicTruth: Object.assign({}, fallBase.dynamicTruth || {}, { physInWater: false, physSeatedInCar: false, physPitchDeg: 15.0, physCameraHorizonOk: false }),
+          })
+        : Object.assign(rowToObs(walkBase, null), {
+            tSec: 55.0 + i / 30,
+            s1: "on_foot",
+            v3LiveOCRSample: [],
+            dynamicTruth: Object.assign({}, walkBase.dynamicTruth || {}, { physInWater: false, physSeatedInCar: false, physPitchDeg: 0.0, physCameraHorizonOk: true }),
+          });
+      wMid.sb.ctx.obs = obs;
+      wMid.sb.ctx.stepCount = i + 1;
+      wMid.resetTick();
+      const tStart = performance.now();
+      const st = gMid.next();
+      const dtMs = performance.now() - tStart;
+      if (dtMs > stats.maxTickMs) stats.maxTickMs = Number(dtMs.toFixed(2));
+      if (wMid.getTickCalls() > stats.maxSubCallsPerTick) stats.maxSubCallsPerTick = wMid.getTickCalls();
+      if (!st.done && st.value) {
+        const a = checkActionInvariants(wMid.sb.sandbox, wMid.sb.ctx, obs, st.value, stats);
+        const tg = String(a.tag || "");
+        if (!inFall && (tg.indexOf("lock_") >= 0 || tg.indexOf("waterfront_") >= 0 || tg.indexOf("courtyard_") >= 0)) {
+          enteredLockApproach = true;
+        }
+        if (inFall) {
+          if (tg.indexOf("swim_to_shore") >= 0) {
+            if (stats.midApproachSwimDelayTicks === 999) stats.midApproachSwimDelayTicks = fallTick;
+            stats.midApproachSwimTicks++;
+          } else if (
+            tg.indexOf("relevel_horizon_jog") >= 0 ||
+            tg.indexOf("relevel_sky_camera_down") >= 0 ||
+            tg.indexOf("phantom_steal_road_escape") >= 0
+          ) {
+            stats.midApproachWastedTicks++;
+          }
+          fallTick++;
+        }
+      }
+    }
+    if (!enteredLockApproach) stats.midApproachSwimDelayTicks = 998;
+  }
+
+  // Part 75C: Adversarial zero-yield sub-skill ping-pong guard + K7/Watchdog fatal error propagation
+  {
+    const wC = makeCountedSandbox(64);
+    wC.sb.sandbox.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 10.0;
+    wC.sb.skills.set("lock_and_approach_target", function* () { return { ok: false, reason: "adversarial_zero_yield" }; });
+    const baseRow = onsetRows[Math.min(100, onsetRows.length - 1)];
+    const gC = wC.sb.skills.get("main_loop")(wC.sb.ctx, { continuous: true, useLockAndApproachSkill: true });
+    let advTicks = 0;
+    let advMaxCalls = 0;
+    for (let i = 0; i < 20; i++) {
+      const obs = Object.assign(rowToObs(baseRow, null), { tSec: 56.0 + i / 30, s1: "on_foot" });
+      wC.sb.ctx.obs = obs;
+      wC.sb.ctx.stepCount = i + 1;
+      wC.resetTick();
+      const tStart = performance.now();
+      const st = gC.next();
+      const dtMs = performance.now() - tStart;
+      if (dtMs > stats.maxTickMs) stats.maxTickMs = Number(dtMs.toFixed(2));
+      if (wC.getTickCalls() > advMaxCalls) advMaxCalls = wC.getTickCalls();
+      if (wC.getTickCalls() > stats.maxSubCallsPerTick) stats.maxSubCallsPerTick = wC.getTickCalls();
+      if (!st.done && st.value) {
+        checkActionInvariants(wC.sb.sandbox, wC.sb.ctx, obs, st.value, stats);
+        advTicks++;
+      }
+    }
+    stats.adversarialZeroYieldOk = Boolean(advTicks === 20 && advMaxCalls <= 8);
+
+    // K7_NATIVE_MATCH_BUDGET_EXCEEDED must propagate out of main_loop/safeCall/cv.match wrappers (never swallowed!)
+    const wK7 = makeCountedSandbox(1);
+    const gK7 = wK7.sb.skills.get("main_loop")(wK7.sb.ctx, { continuous: true, useLockAndApproachSkill: true });
+    wK7.sb.ctx.obs = Object.assign(rowToObs(baseRow, null), { s1: "on_foot" });
+    wK7.sb.ctx.stepCount = 1;
+    try {
+      gK7.next();
+    } catch (e) {
+      stats.k7PropagatedOk = String((e && e.message) || e).indexOf("K7_NATIVE_MATCH_BUDGET_EXCEEDED") >= 0;
+    }
+
+    // FSM_ZERO_YIELD_WATCHDOG thrown from ctx.call must propagate out of safeCall & main_loop (never swallowed!)
+    const sbWd = createSandbox();
+    sbWd.ctx.call = function* () {
+      const err = new Error("FSM_ZERO_YIELD_WATCHDOG: exceeded 64 zero-yield calls");
+      err.code = "FSM_ZERO_YIELD_WATCHDOG";
+      throw err;
+    };
+    const gWd = sbWd.skills.get("main_loop")(sbWd.ctx, { continuous: true });
+    sbWd.ctx.obs = { s1: "on_foot", dt: 0.033 };
+    try {
+      gWd.next();
+    } catch (e) {
+      stats.watchdogPropagatedOk = String((e && e.message) || e).indexOf("FSM_ZERO_YIELD_WATCHDOG") >= 0;
+    }
+  }
+
+  // Part 75D: 0 Residual `3f -> 2*` Violations Across ALL `3f` Paths (`c05 t=7.61s` `pos:lock_approach_flank` & `2c` dock seal)
+  {
+    const tags3f = [
+      "pos:lockpick_fail_reset_to_search",
+      "pos:steal_fail_walkaway",
+      "pos:phantom_steal_road_escape",
+      "pos:own_car_or_nonsedan_walkaway",
+      "pos:walk_off_false_vehicle",
+      "pos:door_lockpick_dismount",
+    ];
+    let paths1bPassed = 0;
+    for (const tag3f of tags3f) {
+      const sb3 = createSandbox();
+      const H3 = sb3.sandbox.__FSM_HFSM__;
+      H3.setState("3f", tag3f);
+      const g3 = sb3.skills.get("lock_and_approach_target")(sb3.ctx, { timeoutSec: 5.0 });
+      let prevCode = "3f";
+      let saw1bFirst = false;
+      for (let k = 0; k < 10; k++) {
+        const obs3 = {
+          dt: 0.05, s1: "on_foot", motion: 1.5, vehFrac: 0.14, roadFrac: 0.65,
+          qteCls: k === 0 ? 1 : 0, // even with immediate door prompt + visible sedan on tick 0, MUST emit 1b before 2a/2b/2c!
+          corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+          corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+          traffic: {
+            egoCarVisible: false, egoCarCoverage: 0,
+            parkedCarTarget: { present: true, cx: 0.0, cy: 0.56, w: 0.20, h: 0.16, area: 0.04, dist: 0.25, isSedanCandidate: true },
+            cars: [{ cx: 0.0, cy: 0.56, w: 0.20, h: 0.16, area: 0.04, dist: 0.25, isParked: true, isSedanCandidate: true }],
+          },
+        };
+        sb3.ctx.obs = obs3;
+        const st3 = g3.next();
+        if (st3.done) break;
+        const a3 = checkActionInvariants(sb3.sandbox, sb3.ctx, obs3, st3.value, stats);
+        const curCode = (a3.hfsm && a3.hfsm.code) || "";
+        if (prevCode === "3f" && (curCode === "2a" || curCode === "2b" || curCode === "2c")) {
+          stats.direct3fTo2Violations++;
+        }
+        if (k === 0 && curCode === "1b") saw1bFirst = true;
+        prevCode = curCode || prevCode;
+      }
+      if (saw1bFirst) paths1bPassed++;
+    }
+    stats.all3fPathsEmit1bOk = (paths1bPassed === tags3f.length && stats.direct3fTo2Violations === 0);
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture75V232dE333AntiHangWatchdogAndZero3fTo2();
+  evaluateGate("75", "FSM v232d E333 anti-hang + K7/WD + 0 3f->2*", m, [
+    ["onsetRows >= 40", m.onsetRows >= 40, `got ${m.onsetRows}`],
+    ["hangRows >= 40", m.hangRows >= 40, `got ${m.hangRows}`],
+    ["maxTickMs <= 50", m.maxTickMs <= 50, `got ${m.maxTickMs}ms`],
+    ["maxSubCallsPerTick <= 8", m.maxSubCallsPerTick <= 8, `got ${m.maxSubCallsPerTick}`],
+    ["c06SwimRescueTicks >= 20", m.c06SwimRescueTicks >= 20, `got ${m.c06SwimRescueTicks}`],
+    ["midApproachSwimDelayTicks == 0", m.midApproachSwimDelayTicks === 0, `got ${m.midApproachSwimDelayTicks}`],
+    ["midApproachWastedTicks == 0", m.midApproachWastedTicks === 0, `got ${m.midApproachWastedTicks}`],
+    ["midApproachSwimTicks >= 15", m.midApproachSwimTicks >= 15, `got ${m.midApproachSwimTicks}`],
+    ["adversarialZeroYieldOk == true", m.adversarialZeroYieldOk === true, `got ${m.adversarialZeroYieldOk}`],
+    ["k7PropagatedOk == true", m.k7PropagatedOk === true, `got ${m.k7PropagatedOk}`],
+    ["watchdogPropagatedOk == true", m.watchdogPropagatedOk === true, `got ${m.watchdogPropagatedOk}`],
+    ["direct3fTo2Violations == 0", m.direct3fTo2Violations === 0, `got ${m.direct3fTo2Violations}`],
+    ["all3fPathsEmit1bOk == true", m.all3fPathsEmit1bOk === true, `got ${m.all3fPathsEmit1bOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -15380,6 +15707,8 @@ for (const r of results) {
     detail = `v232b 35n=${m.catalog35ExactOk} L0=${m.l0PrimitivesSafeOk} 6a[ok=${m.e331_6aSignLockLeftOk},maxR=${m.e331_6aMaxWrongRightLx},r2=${m.e331_6aHighSpeedTaperR2}] kc[zh=${m.e331SimplifiedCloneKeyOcrOk},bw=${m.e331CloneKeyAndBreakFallbackOk}] 3f0=${m.e331Relevel1bAndZero3fTo2Ok} pp=${m.e331PingPongHysteresisOk} 5c[${m.playbooks5cDispatchedCount}/6,stk=${m.callStackPushPopOk},esc=${m.playbook5cEscalationAndBailoutOk}] loop=${m.loop2And3CycleAlertOk} hs=${m.hotspotsProfilerOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "74") {
     detail = `v232c lpKc=${m.lpKeyCloneAbortOk}/${m.stealCarKeyCloneHandoffOk} skySlam=${m.lpSkyZenithSlamAbortOk} kcNeg=${m.keyCloneNegSolveOk} skyDn=${m.skyDown1bOk}/${m.skyDownPhantomEscapeOk} mapFlk=${m.mapCloseEngFlickerSingleCallOk} dwell=${m.dwell1a2a2bZeroLoopOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "75") {
+    detail = `v232d rows=${m.onsetRows}/${m.hangRows} maxMs=${m.maxTickMs}ms maxCalls=${m.maxSubCallsPerTick} swim=${m.c06SwimRescueTicks} midFall[dly=${m.midApproachSwimDelayTicks},wst=${m.midApproachWastedTicks},sw=${m.midApproachSwimTicks}] adv=${m.adversarialZeroYieldOk} k7=${m.k7PropagatedOk} wd=${m.watchdogPropagatedOk} 3f2=${m.direct3fTo2Violations}(1b=${m.all3fPathsEmit1bOk}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

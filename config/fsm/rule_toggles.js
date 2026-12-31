@@ -5566,6 +5566,8 @@
       t.indexOf("mouse_maze") >= 0 ||
       t.indexOf("wrecked_car_touchpad") >= 0 ||
       t === "lock_anti_hang_yield" ||
+      t === "fsm_zero_yield_guard" ||
+      t === "hfsm_zero_yield_guard" ||
       sk === "mouse_maze_escape"
     ) return HFSM_NODES["INT-4"];
 
@@ -5717,9 +5719,46 @@
     return (s1 === "in_vehicle") ? HFSM_NODES["5a"] : HFSM_NODES["1b"];
   }
 
+  // FSM v232d (#2878 E333 c06 P0): Shared fatal watchdog / K7 native-match budget error detector.
+  // NO `catch` block across `config/fsm/*.js` may EVER swallow these two host circuit-breaker errors!
+  function isFatalWatchdogError(err) {
+    if (!err) return false;
+    const code = err.code ? String(err.code) : "";
+    if (code === "K7_NATIVE_MATCH_BUDGET_EXCEEDED" || code === "FSM_ZERO_YIELD_WATCHDOG") return true;
+    const msg = err.message ? String(err.message) : String(err);
+    return (
+      msg.indexOf("K7_NATIVE_MATCH_BUDGET_EXCEEDED") >= 0 ||
+      msg.indexOf("FSM_ZERO_YIELD_WATCHDOG") >= 0
+    );
+  }
+  globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ = isFatalWatchdogError;
+  if (!Number.isFinite(Number(globalThis.__FSM_YIELD_SEQ__))) {
+    globalThis.__FSM_YIELD_SEQ__ = 0;
+  }
+  let hfsmConsecZeroYieldEntries = 0;
+
   function wrapSkillForHfsm(skillName, genFn) {
     if (typeof genFn !== "function" || genFn.__hfsmWrapped === true) return genFn;
     const wrapped = function* (ctx, cfg) {
+      // FSM v232d (#2878 E333 c06 P0): Global zero-yield sub-call backstop.
+      // Normal nesting depth is <= 4 (`main_loop -> steal_and_sell_car -> lock_and_approach_target` or `steal_car -> qte_lockpick`).
+      // If >= 8 consecutive skill invocations occur with ZERO intervening yields, emit one K6-clean neutral tick so
+      // no zero-yield ping-pong loop can EVER stall `@MainActor` or exceed 8 sub-calls/tick!
+      hfsmConsecZeroYieldEntries++;
+      if (hfsmConsecZeroYieldEntries >= 8) {
+        hfsmConsecZeroYieldEntries = 0;
+        const obsGuard = (ctx && ctx.obs && typeof ctx.obs === "object") ? ctx.obs : {};
+        const s1Guard = String(obsGuard.s1 || obsGuard.s1State || "on_foot");
+        const stageGuard = s1Guard === "in_vehicle"
+          ? "driving"
+          : (s1Guard === "menu" ? "sell_car_menu" : "on_foot");
+        const guardAct = {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+          buttons: [], stage: stageGuard, tag: "pos:hfsm_zero_yield_guard",
+        };
+        globalThis.__FSM_YIELD_SEQ__ = (Number(globalThis.__FSM_YIELD_SEQ__) || 0) + 1;
+        yield guardAct;
+      }
       const inner = genFn(ctx, cfg);
       if (!inner || typeof inner.next !== "function") return inner;
       let sent = undefined;
@@ -5755,6 +5794,8 @@
             globalThis.__FSM_HFSM_STATE__ = v.hfsm;
           }
         }
+        hfsmConsecZeroYieldEntries = 0;
+        globalThis.__FSM_YIELD_SEQ__ = (Number(globalThis.__FSM_YIELD_SEQ__) || 0) + 1;
         sent = yield v;
         hfsmLastRecordedTickAct = null;
       }
@@ -5916,6 +5957,7 @@
     globalThis.registerSkill = __hookedRegisterSkill;
   }
   globalThis.__FSM_DRIVING_CORE__ = {
+    isFatalWatchdogError: isFatalWatchdogError,
     CORRIDOR_X: CORRIDOR_X,
     clamp: clamp,
     safeDt: safeDt,

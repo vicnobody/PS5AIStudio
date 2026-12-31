@@ -15,6 +15,18 @@
 (function () {
   const CORRIDOR_X = [-0.88, -0.66, -0.44, -0.22, 0.0, 0.22, 0.44, 0.66, 0.88];
 
+  function rethrowIfFatalWatchdog(err) {
+    if (!err) return;
+    if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function") {
+      if (globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err)) throw err;
+      return;
+    }
+    const msg = (err && err.message) ? String(err.message) : String(err);
+    if (msg.indexOf("K7_NATIVE_MATCH_BUDGET_EXCEEDED") >= 0 || msg.indexOf("FSM_ZERO_YIELD_WATCHDOG") >= 0) {
+      throw err;
+    }
+  }
+
   function core() {
     return globalThis.__FSM_DRIVING_CORE__ || null;
   }
@@ -366,7 +378,8 @@
       // Reject blind constant test matchers (e.g. `() => 0.9`)
       const probe = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
       if (probe >= bestWantedSc - 0.08 && probe >= 0.45) return 0.0;
-    } catch (_) {
+    } catch (err) {
+      rethrowIfFatalWatchdog(err);
       return 0.0;
     }
     return bestWantedSc;
@@ -432,7 +445,8 @@
       }
       const probe = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
       if (probe >= sc - 0.08 && probe >= 0.35) return 0.0;
-    } catch (_) {
+    } catch (err) {
+      rethrowIfFatalWatchdog(err);
       return 0.0;
     }
     return sc;
@@ -544,7 +558,8 @@
       const probe = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
       if (probe >= blueSc - 0.08 && probe >= 0.45) return 0.0;
       return blueSc;
-    } catch (_) {
+    } catch (err) {
+      rethrowIfFatalWatchdog(err);
       return 0.0;
     }
   }
@@ -755,6 +770,17 @@
     if (dtW && typeof dtW.physInWater === "boolean") {
       const s1W = String(obs.s1 || obs.s1State || "");
       if (s1W === "menu" || s1W === "map" || s1W === "loading" || s1W === "cutscene") return false;
+      // FSM v232d (#2878 E333 c06 P0): Explicit GTA VI swim HUD OCR (`潛水`/`浮上水面`/`上浮`/`游泳`)
+      // ALWAYS proves swimming even when underwater pitch=+15° triggers GPU `skyZenithNotWater` (`physInWater=false`)!
+      // Keeps `isInWaterNow`, `swim_to_shore_sf`, and `skill_lock_and_approach` 100% mathematically unified (0 ping-pong!).
+      if (detectSwimOcrPrompt(obs) && (s1W !== "in_vehicle" || (Number(obs.minimapGpsConf) || 0) < 0.35)) {
+        foliageFalseWaterCooldownSec = 0;
+        rawInWaterHoldSec = 4.0;
+        waterFracHoldSec = 2.0;
+        globalThis.__RECENT_SWIM_OCR_SEC__ = 3.0;
+        globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0.0;
+        return true;
+      }
       if (dtW.physInWater !== true) return false;
       if (isStrictDryConcreteWaterVeto(obs)) return false;
       return true;
@@ -1399,10 +1425,31 @@
     let evadeSkyZenithSec = 0.0;
     let evadeSkyRelevelCdSec = 0.0;
     let lastMode = "on_foot";
+    let lastEvadeLoopElapsed = -1.0;
+    let evadeNoYieldLoops = 0;
 
     while (elapsed < maxDurationSec) {
       const obs = ctx.obs || {};
       const dt = stepDt(obs);
+      if (elapsed === lastEvadeLoopElapsed) {
+        evadeNoYieldLoops += 1;
+        if (evadeNoYieldLoops >= 3) {
+          evadeNoYieldLoops = 0;
+          const s1EvG = String(obs.s1 || obs.s1State || "on_foot");
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: [],
+            stage: s1EvG === "in_vehicle" ? "driving" : (s1EvG === "menu" ? "sell_car_menu" : "on_foot"),
+            tag: "pos:fsm_zero_yield_guard",
+          };
+          elapsed += stepDt(ctx.obs);
+          lastEvadeLoopElapsed = elapsed;
+          continue;
+        }
+      } else {
+        evadeNoYieldLoops = 0;
+        lastEvadeLoopElapsed = elapsed;
+      }
       const p = getLiveParams("evade_police_sf", defaults, c);
       const s1 = String(obs.s1 || obs.s1State || "unknown");
       if (s1 === "in_water") sawInWaterState = true;
@@ -1864,7 +1911,8 @@
               const pb = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
               if (!(pb >= rSc - 0.08 && pb >= 0.45)) chaseRingVisible = true;
             }
-          } catch (_) {
+          } catch (err) {
+            rethrowIfFatalWatchdog(err);
             chaseRingVisible = false;
           }
         }
@@ -4050,10 +4098,28 @@
       ? Math.max(1.0, Number(c.foliageNoDiveAbortSec))
       : 8.0;
     const scanSign = (Number(c.scanSign) || 1) >= 0 ? 1 : -1;
+    let lastSwimLoopElapsed = -1.0;
+    let swimNoYieldLoops = 0;
 
     while (elapsed < maxDurationSec) {
       const obs = ctx.obs || {};
       const dt = stepDt(obs);
+      if (elapsed === lastSwimLoopElapsed) {
+        swimNoYieldLoops += 1;
+        if (swimNoYieldLoops >= 3) {
+          swimNoYieldLoops = 0;
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: [], stage: "on_foot", tag: "pos:fsm_zero_yield_guard",
+          };
+          elapsed += stepDt(ctx.obs);
+          lastSwimLoopElapsed = elapsed;
+          continue;
+        }
+      } else {
+        swimNoYieldLoops = 0;
+        lastSwimLoopElapsed = elapsed;
+      }
       const p = getLiveParams("swim_to_shore_sf", defaults, c);
       const s1 = String(obs.s1 || obs.s1State || "unknown");
       if (s1 === "in_water") sawInWaterState = true;
@@ -4082,8 +4148,10 @@
       const concreteDryFastAbort = Boolean(
         rev180LeftSec <= 0 &&
         !everSawRealWaterEvidence &&
+        !swimOcrFastPre &&
         (dtSwimPre !== null || s1 === "in_water") &&
-        isStrictDryConcreteWaterVeto(obs)
+        isStrictDryConcreteWaterVeto(obs) &&
+        !(dtSwimPre === null && ctx && matchSwimDivePromptCv(obs, ctx) >= 0.78)
       );
       if (gpuDryFastAbort || concreteDryFastAbort) {
         globalThis.__SWIM_OPEN_WATER_SEC__ = 0;

@@ -108,7 +108,8 @@
       // Reject blind constant test matchers
       const probe = Number(ctx.cv.match(GPS_HUD_BLIND_PROBE_SIG.roi, GPS_HUD_BLIND_PROBE_SIG)) || 0.0;
       if (probe >= topSc - 0.08 && probe >= 0.45) return empty;
-    } catch (_) {
+    } catch (err) {
+      if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
       return empty;
     }
     let steer = 0.0;
@@ -1060,7 +1061,8 @@
       const ps = Number(ctx.cv.match(BLIND_MATCHER_PROBE_DRIVE_SIG.roi, BLIND_MATCHER_PROBE_DRIVE_SIG));
       if (Number.isFinite(ps) && Math.abs(sc - ps) <= 0.15) return false;
       return true;
-    } catch (_e) {
+    } catch (err) {
+      if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
       return false;
     }
   }
@@ -1087,14 +1089,18 @@
           if (sc > best) best = sc;
           if (sc >= item.thresh) passed = true;
         }
-      } catch (_e) {}
+      } catch (err) {
+        if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
+      }
     }
     if (!passed) return false;
     let probeSc = 0.0;
     try {
       const ps = Number(ctx.cv.match(BLIND_MATCHER_PROBE_DRIVE_SIG.roi, BLIND_MATCHER_PROBE_DRIVE_SIG));
       if (Number.isFinite(ps)) probeSc = ps;
-    } catch (_e) {}
+    } catch (err) {
+      if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
+    }
     if (Math.abs(best - probeSc) <= 0.15) return false;
     return true;
   }
@@ -2054,12 +2060,35 @@
     // v209 Fix 1D (#1981/#1982 E261 c10 f=474..502 -> f=503): Never slice-truncate an active close-bay reverse
     // (`courtyard_bay_realign` or `courtyard_bay_offset_realign` Phase 1) at 0.57s! Grant bounded `+3.5s` grace
     // ONLY while reversing in live gameplay (immediately cancelled on menu/map/loading/cutscene/in_water).
+    let lastOptALoopElapsed = -1.0;
+    let optANoYieldLoops = 0;
+
     while (
       elapsed < durationSec ||
       ((courtyardBayRealignLeftSec > 0 || closeBayOffsetPhase1LeftSec > 0) && elapsed < durationSec + 3.5)
     ) {
       const obs = ctx.obs || {};
       const dt = stepDt(obs);
+      if (elapsed === lastOptALoopElapsed) {
+        optANoYieldLoops += 1;
+        if (optANoYieldLoops >= 3) {
+          optANoYieldLoops = 0;
+          if (elapsed >= durationSec) {
+            courtyardBayRealignLeftSec = 0;
+            closeBayOffsetPhase1LeftSec = 0;
+          }
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: [], stage: "driving", tag: "pos:fsm_zero_yield_guard",
+          };
+          elapsed += stepDt(ctx.obs);
+          lastOptALoopElapsed = elapsed;
+          continue;
+        }
+      } else {
+        optANoYieldLoops = 0;
+        lastOptALoopElapsed = elapsed;
+      }
       const forceCorridorSF = Boolean(ctx.flags && ctx.flags.forceCorridorSF);
       const liveCfg = C.readCorridorLiveConfig("opt_a_toggle_shield", corridorDefaults, c, forceCorridorSF);
 
@@ -9021,7 +9050,9 @@
                 const rSigP = globalThis.HOTWIRE_TIGHT_RED_SIG;
                 const rScP = Number(ctx.cv.match(rSigP.roi || rSigP.defaultRoi, rSigP)) || 0.0;
                 if (rScP >= 0.65) redHit = true;
-              } catch (_) {}
+              } catch (err) {
+                if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
+              }
             }
             let ang;
             if (probeHoldLeft > 0) {

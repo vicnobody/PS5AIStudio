@@ -67,7 +67,8 @@
       const probeSc = Number(ctx.cv.match(BLIND_MATCHER_PROBE_SIG.roi, BLIND_MATCHER_PROBE_SIG));
       if (Number.isFinite(probeSc) && Math.abs(sc - probeSc) <= 0.15) return 0.0;
       return sc;
-    } catch (_e) {
+    } catch (err) {
+      if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
       return 0.0;
     }
   }

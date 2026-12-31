@@ -84,7 +84,8 @@
     try {
       const sc = Number(ctx.cv.match(SWITCH_SEAT_ROI, SWITCH_SEAT_SIG));
       return Number.isFinite(sc) ? sc : 0.0;
-    } catch (_e) {
+    } catch (err) {
+      if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function" ? globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err) : (err && /K7_NATIVE_MATCH_BUDGET_EXCEEDED|FSM_ZERO_YIELD_WATCHDOG/.test(String(err.message || err)))) throw err;
       return 0.0;
     }
   }

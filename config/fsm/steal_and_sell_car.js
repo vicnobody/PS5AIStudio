@@ -16,13 +16,70 @@
     return null;
   }
 
-  // Pit Stop 74 (#804): Immortal Sub-Skill Call Guard — wraps every `yield* ctx.call(...)` in try/catch
-  // so NO sub-skill runtime exception can EVER kill `steal_and_sell_car` or `main_loop`!
+  function rethrowIfFatalWatchdog(err) {
+    if (!err) return;
+    if (typeof globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__ === "function") {
+      if (globalThis.__FSM_IS_FATAL_WATCHDOG_ERROR__(err)) throw err;
+      return;
+    }
+    const msg = (err && err.message) ? String(err.message) : String(err);
+    if (msg.indexOf("K7_NATIVE_MATCH_BUDGET_EXCEEDED") >= 0 || msg.indexOf("FSM_ZERO_YIELD_WATCHDOG") >= 0) {
+      throw err;
+    }
+  }
+
+  let _safeCallLastYielded = false;
+  let _safeCallZeroYieldStreak = 0;
+  let _safeCallLastYieldSeq = -1;
+
+  // Pit Stop 74 (#804) + FSM v232d (#2878/#2885 E333 c06 P0): Immortal Sub-Skill Call Guard with
+  // real yield tracking, fatal K7/Watchdog propagation, and hard zero-yield spin backstop (<= 5 calls/tick)!
   function* safeCall(ctx, skillName, arg) {
+    const entryYieldSeq = Number(globalThis.__FSM_YIELD_SEQ__) || 0;
+    if (entryYieldSeq !== _safeCallLastYieldSeq) {
+      _safeCallZeroYieldStreak = 0;
+      _safeCallLastYieldSeq = entryYieldSeq;
+    }
+    let yielded = 0;
     try {
-      return yield* ctx.call(skillName, arg);
+      const iter = ctx.call(skillName, arg);
+      if (iter && typeof iter.next === "function") {
+        let sent = undefined;
+        while (true) {
+          const step = iter.next(sent);
+          if (step.done) {
+            _safeCallLastYielded = yielded > 0;
+            if (yielded > 0) {
+              _safeCallZeroYieldStreak = 0;
+              _safeCallLastYieldSeq = Number(globalThis.__FSM_YIELD_SEQ__) || 0;
+            } else {
+              _safeCallZeroYieldStreak++;
+              if (_safeCallZeroYieldStreak >= 5) {
+                _safeCallZeroYieldStreak = 0;
+                const s1G = String((ctx && ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "on_foot");
+                const stageG = s1G === "in_vehicle" ? "driving" : (s1G === "menu" ? "sell_car_menu" : "on_foot");
+                globalThis.__FSM_YIELD_SEQ__ = (Number(globalThis.__FSM_YIELD_SEQ__) || 0) + 1;
+                _safeCallLastYieldSeq = globalThis.__FSM_YIELD_SEQ__;
+                yield {
+                  lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                  buttons: [], stage: stageG, tag: "pos:fsm_zero_yield_guard",
+                };
+                _safeCallLastYielded = true;
+              }
+            }
+            return step.value;
+          }
+          yielded++;
+          _safeCallZeroYieldStreak = 0;
+          sent = yield step.value;
+        }
+      }
+      _safeCallLastYielded = false;
+      return iter;
     } catch (err) {
+      rethrowIfFatalWatchdog(err);
       const msg = (err && err.message) ? String(err.message) : String(err || "unknown_error");
+      _safeCallLastYielded = yielded > 0;
       return {
         ok: false,
         reason: "subskill_exception:" + String(skillName) + ":" + msg.slice(0, 80),
@@ -1079,7 +1136,8 @@
     try {
       const sc = Number(ctx.cv.match(sig.roi || sig.defaultRoi, sig));
       return Number.isFinite(sc) ? sc : 0.0;
-    } catch (_e) {
+    } catch (err) {
+      rethrowIfFatalWatchdog(err);
       return 0.0;
     }
   }
@@ -1156,7 +1214,9 @@
         ) {
           return true;
         }
-      } catch (_e) {}
+      } catch (err) {
+        rethrowIfFatalWatchdog(err);
+      }
     }
     return false;
   }
@@ -1451,7 +1511,7 @@
           t += stepW;
           if (hasEv && (t + 1e-6) >= minW) {
             let okNow = false;
-            try { okNow = Boolean(wo.isTransitioned()); } catch (_e) { okNow = false; }
+            try { okNow = Boolean(wo.isTransitioned()); } catch (err) { rethrowIfFatalWatchdog(err); okNow = false; }
             if (okNow) {
               stableFor += stepW;
               if ((stableFor + 1e-6) >= stableW) break;
@@ -2663,6 +2723,12 @@
     // guarded by strict dry-concrete belt-and-suspenders veto (`isStrictDryConcreteWaterVeto`)!
     const dtSw = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
     if (dtSw && typeof dtSw.physInWater === "boolean") {
+      // FSM v232d (#2878 E333 c06 P0): Explicit GTA VI swim HUD OCR (`潛水`/`浮上水面`/`上浮`/`游泳`)
+      // ALWAYS proves swimming even when underwater pitch=+15° triggers GPU `skyZenithNotWater` (`physInWater=false`)!
+      if ((Number(obs.minimapGpsConf) || 0) < 0.35 && hasSwimOcrInMission(obs)) {
+        globalThis.__RECENT_SWIM_OCR_SEC__ = 3.0;
+        return true;
+      }
       const S_drySw = globalThis.__FSM_SURVIVAL_SF__;
       const dryConcreteSw = Boolean(S_drySw && typeof S_drySw.isStrictDryConcreteWaterVeto === "function" && S_drySw.isStrictDryConcreteWaterVeto(obs));
       return Boolean(dtSw.physInWater === true && dtSw.physSeatedInCar !== true && !dryConcreteSw);
@@ -3418,13 +3484,13 @@
           G_run.detectGrappleMashSquareOcr(obsC)
         );
         if (ocrGrappleNow) {
-          cycleYielded = true;
           grapplePinSec = 0.0;
           const gRes = yield* safeCall(ctx, "qte_mash_square", {
             grappleMode: true,
             timeoutSec: 6.0,
             clearHoldSec: 0.45,
           });
+          if (_safeCallLastYielded) cycleYielded = true;
           const gEl = (gRes && Number(gRes.elapsed) > 0) ? Number(gRes.elapsed) : 0.10;
           burstSec += gEl;
           combatVetoLeftSec = Math.max(combatVetoLeftSec, 3.0);
@@ -3598,7 +3664,6 @@
         (summary.driveSlices > 0 || causalVehicleLatched || summary.alreadyInVehicle || summary.stolen)
       );
       if (!globalShadow && (topHasStrongShop || topHasWeakMenuShop)) {
-        cycleYielded = true;
         const sellTopRes = yield* safeCall(ctx,
           "sell_car_menu",
           Object.assign({}, passToggleCfg, {
@@ -3608,6 +3673,7 @@
             confirmedStolenSedan: Boolean(summary.stolenSedanConfirmed || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__),
           })
         );
+        if (_safeCallLastYielded) cycleYielded = true;
         summary.sell = sellTopRes;
         const verifiedTopSale = Boolean(
           sellTopRes &&
@@ -3899,16 +3965,22 @@
             }
           }
           if (typeof S.isInWaterNow === "function" && S.isInWaterNow(ctx.obs, ctx)) {
-            cycleYielded = true;
             summary.survivalRecoveries++;
             const swimRes = yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swim || {}));
+            if (_safeCallLastYielded) cycleYielded = true;
             summary.lastSurvival = { skill: "swim_to_shore_sf", result: swimRes };
             if (ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "in_water") {
               causalVehicleLatched = false;
               clearDeadEngineAndEverMovedMissionGlobals();
             }
-            // Epoch 9 Mid-Run Hotfix #1: NEVER fall through to lock_and_approach_target while STILL swimming in water!
+            // Epoch 9 Mid-Run Hotfix #1 + FSM v232d (#2878 E333 c06 P0):
+            // NEVER fall through to lock_and_approach_target while STILL swimming in water, AND NEVER
+            // `continue` without yielding >= 1 frame if `swim_to_shore_sf` exited with 0 yields!
             if (S.isInWaterNow(ctx.obs, ctx)) {
+              if (!_safeCallLastYielded) {
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:fsm_zero_yield_guard" };
+                cycleYielded = true;
+              }
               continue;
             }
           }
@@ -3949,12 +4021,12 @@
             );
             const keepDirectPayNSprayTop = Boolean(!surrenderTopEv && inVehTopStealth && hasPayNSprayRouteTop && wantedLvlTop <= 2);
             if (!keepDirectPayNSprayTop) {
-              cycleYielded = true;
               summary.survivalRecoveries++;
               const evRes = yield* safeCall(ctx, "evade_police_sf", Object.assign({
                 maxDurationSec: 18.0,
                 causalVehicleLatch: inVehTopStealth,
               }, c.evadePolice || {}));
+              if (_safeCallLastYielded) cycleYielded = true;
               summary.lastSurvival = { skill: "evade_police_sf", result: evRes };
               if (evRes && (evRes.reason === "anti_theft_trap_escaped" || evRes.antiTheftEscaped === true)) {
                 let evWalkTop = 0;
@@ -4077,17 +4149,16 @@
           globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
           globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
           if (!globalShadow && !ctx.obs.engineRunning && !isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && isTopdownHotwireActive(ctx)) {
-            cycleYielded = true;
             const fhRes = yield* safeCall(ctx, "qte_lockpick", Object.assign(
               { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.6, timeoutSec: 15.0 },
               (c.steal && c.steal.lockpick) || {}
             ));
+            if (_safeCallLastYielded) cycleYielded = true;
             summary.steal = { ok: Boolean(fhRes && fhRes.ok), reason: "fronthood_hotwire_direct", lockpick: fhRes, hotwired: true };
             summary.hotwireCount++;
             if (fhRes && fhRes.ok) causalVehicleLatched = true;
           }
         } else if (!globalShadow && !isMidDriveLockpickVetoedMission(ctx.obs, summary.payNSprayMarked) && isTopdownHotwireActive(ctx)) {
-          cycleYielded = true;
           // FSM v230r (#2684 P0 #2 — E319 c04 post-Map `s1` fade cure): Always pass `exitOnInVehicle: false` on
           // in-cab `(R)` ignition so `s1: on_foot -> in_vehicle` never aborts `lockpick_hold_peak` into `circle` mash,
           // and skip redundant `k3_hotwire` whenever `qte_lockpick` already confirmed `ignition_started`/`ignition_ring_cleared`!
@@ -4095,6 +4166,7 @@
             { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
             (c.steal && c.steal.lockpick) || {}
           ));
+          if (_safeCallLastYielded) cycleYielded = true;
           summary.steal = { ok: Boolean(hwRingRes && hwRingRes.ok), reason: "topdown_hotwire_direct", lockpick: hwRingRes, hotwired: true };
           summary.hotwireCount++;
           let swoopWait = 0;
@@ -4335,10 +4407,13 @@
               let swSc = 0;
               try {
                 swSc = Number(ctx.cv.match(globalThis.SWITCH_SEAT_ROI, globalThis.SWITCH_SEAT_SIG)) || 0;
-              } catch (_e) { swSc = 0; }
+              } catch (errSw) {
+                rethrowIfFatalWatchdog(errSw);
+                swSc = 0;
+              }
               if (swSc >= 0.62 && Math.abs(swSc - pbSw) > 0.20) {
-                cycleYielded = true;
                 const swRes = yield* safeCall(ctx, "switch_seat", { allowStaleOnFoot: true });
+                if (_safeCallLastYielded) cycleYielded = true;
                 summary.switchSeat = swRes;
                 const swEl = (swRes && Number(swRes.elapsed) > 0) ? Number(swRes.elapsed) : 2.5;
                 if (hasMmMisW && Number(ctx.obs && ctx.obs.minimapDiff) < 0.35 && Number((ctx.obs && ctx.obs.motion) || 0) < 0.50) {
@@ -5020,7 +5095,6 @@
                 Boolean(globalThis.__FSM_TARGET_APPROACH__) &&
                 Boolean((liveOvLock && liveOvLock.useLockAndApproachSkill) || o.useLockAndApproachSkill);
               if (useLockSkill) {
-                cycleYielded = true;
                 const lockCallCfg = Object.assign(
                   {
                     timeoutSec: Math.min(24.0, scanCap + moveCap + 4.0),
@@ -5035,12 +5109,26 @@
                 const lockRes = fromCourtyardSeated
                   ? { ok: false, reason: "suspected_seated_in_vehicle", suspectedInVehicle: true }
                   : (yield* safeCall(ctx, "lock_and_approach_target", lockCallCfg));
+                if (!fromCourtyardSeated && _safeCallLastYielded) {
+                  cycleYielded = true;
+                }
                 summary.targetApproach = lockRes;
                 if (lockRes && lockRes.stats && Number(lockRes.stats.elapsedSec) > 0) {
                   onFootNoVehicleSec += Number(lockRes.stats.elapsedSec);
                   if (onFootSettleGpsCooldownSec > 0) {
                     onFootSettleGpsCooldownSec = Math.max(0.0, onFootSettleGpsCooldownSec - Number(lockRes.stats.elapsedSec));
                   }
+                }
+                // FSM v232d R2 (#2885 E333 c06): Immediately rescue mid-approach canal falls BEFORE
+                // `emptyBrickGroundNoCar` (`L5846`), because `lock_and_approach_target` just cleared
+                // `__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0` on `interrupt_in_water`!
+                if (!globalShadow && ((lockRes && lockRes.reason === "interrupt_in_water") || isSwimmingWithoutCar(ctx.obs, ctx))) {
+                  causalVehicleLatched = false;
+                  clearDeadEngineAndEverMovedMissionGlobals();
+                  yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
+                  if (_safeCallLastYielded) cycleYielded = true;
+                  cycleMissedSteal = true;
+                  break;
                 }
                 if (lockRes && (lockRes.grappleDetected || lockRes.inCombat || lockRes.reason === "aborted_in_combat" || lockRes.reason === "aborted_in_combat_grapple")) {
                   combatVetoLeftSec = 8.0;
@@ -5774,7 +5862,7 @@
               (Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0) > 0 ||
               (Number(globalThis.__MARINA_PIER_RECENT_SEC__) || 0) > 0
             );
-            if (emptyBrickGroundNoCar && !postSwimInlandGuardVeto && ctx.obs && ctx.obs.s1 === "on_foot") {
+            if (emptyBrickGroundNoCar && !postSwimInlandGuardVeto && !isSwimmingWithoutCar(ctx.obs, ctx) && ctx.obs && ctx.obs.s1 === "on_foot") {
               summary.lastNearDoorReason = null;
               // Pit Stop 71 (#794 Epoch 71 c03/c04 1,782-frame top-down `relevel_horizon_jog` loop fix!):
               // 1) If a car is already right beside/under player (`vehFrac >= 0.20`), tap K6-clean △ to board & auto-reset GTA camera!
@@ -5995,8 +6083,8 @@
             if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
               causalVehicleLatched = false;
               clearDeadEngineAndEverMovedMissionGlobals();
-              cycleYielded = true;
               yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
+              if (_safeCallLastYielded) cycleYielded = true;
               cycleMissedSteal = true;
               break;
             }
@@ -6175,10 +6263,10 @@
                 typeof S_preSteal.isOnFootPoliceStealVetoNow === "function" &&
                 S_preSteal.isOnFootPoliceStealVetoNow(ctx.obs, ctx)
               ) {
-                cycleYielded = true;
                 causalVehicleLatched = false;
                 clearDeadEngineAndEverMovedMissionGlobals();
                 yield* safeCall(ctx, "evade_police_sf", Object.assign({ maxDurationSec: 16.0, causalVehicleLatch: false }, c.evadePolice || {}));
+                if (_safeCallLastYielded) cycleYielded = true;
                 summary.survivalRecoveries++;
                 continue;
               }
@@ -6202,8 +6290,8 @@
                   justDockedAtDoor: Boolean(justDockedOnFoot),
                 }
               );
-              cycleYielded = true;
               const stealRes = yield* safeCall(ctx, "steal_car", stealCallCfg);
+              if (_safeCallLastYielded) cycleYielded = true;
               summary.steal = stealRes;
               if (stealRes && stealRes.ok) consecutiveTriNoRingFails = 0;
               else if (stealRes && stealRes.triRetryNeeded) consecutiveTriNoRingFails++;
@@ -6229,10 +6317,10 @@
               }
               if (stealRes && (stealRes.wantedOnFoot || stealRes.reason === "aborted_wanted_on_foot")) {
                 consecutiveTriNoRingFails = 0;
-                cycleYielded = true;
                 causalVehicleLatched = false;
                 clearDeadEngineAndEverMovedMissionGlobals();
                 yield* safeCall(ctx, "evade_police_sf", Object.assign({ maxDurationSec: 16.0, causalVehicleLatch: false }, c.evadePolice || {}));
+                if (_safeCallLastYielded) cycleYielded = true;
                 summary.survivalRecoveries++;
                 continue;
               }
@@ -6291,6 +6379,7 @@
                 globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
                 summary.lastCarSpotReason = null;
                 summary.lastNearDoorReason = null;
+                globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, 2);
                 continue;
               }
               if ((stealRes && stealRes.ok) || ctx.obs.s1 === "menu") {
@@ -6360,6 +6449,13 @@
               if (stealRes && stealRes.cargoDoorVetoed && stealRes.trunkFlankCandidate && trunkFlankAttempts < 2 && ctx.obs && ctx.obs.s1 === "on_foot" && !globalShadow) {
                 trunkFlankAttempts++;
                 const tfSign = (trunkFlankAttempts % 2 === 1) ? -1.0 : 1.0;
+                if (globalThis.__FSM_HFSM_STATE__ && globalThis.__FSM_HFSM_STATE__.code === "3f") {
+                  const tfScan1b = { lx: 0, ly: -0.25, rx: Number((tfSign * 0.25).toFixed(3)), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_acquire_target" };
+                  if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") globalThis.__FSM_HFSM__.stamp(tfScan1b, "1b");
+                  cycleYielded = true;
+                  yield tfScan1b;
+                  stepDt(ctx.obs);
+                }
                 let tfT = 0;
                 while (tfT < 1.2 && ctx.obs && ctx.obs.s1 === "on_foot") {
                   cycleYielded = true;
@@ -6897,6 +6993,8 @@
                     }
                   }
                   // Pit Stop 34 (#603 Fix A) + Pit Stop 123 (#989 v116-pit123) + v150-pit177: Guarded auto-horizon jog!
+                  // FSM v232d (#2878 E333 P1): Always guarantee >= 1 `1b` scan tick after `3f` walkaway/phantom escape!
+                  globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, 2);
                   // Skip forward jog (`ly = -0.95`) if `corridorRoad9` STILL shows zero forward road (`maxR < 0.12`)
                   // so we NEVER walk straight back into a dark glass doorway alcove (`E177 c01 f=3133..3170`)!
                   const r9PostJog = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9
@@ -6963,10 +7061,14 @@
           causalVehicleLatched = false;
           clearDeadEngineAndEverMovedMissionGlobals();
           stoleThisCycle = false;
-          cycleYielded = true;
           yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
+          if (_safeCallLastYielded) cycleYielded = true;
           if (!continuous) {
             return { ok: false, stage: "swim_to_shore_sf", reason: "swimming_without_car", summary: summary };
+          }
+          if (!_safeCallLastYielded) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:fsm_zero_yield_guard" };
+            cycleYielded = true;
           }
           continue;
         }
@@ -7776,7 +7878,6 @@
             summary.payNSpraySkippedAlreadyActive = true;
             causalVehicleLatched = true;
           } else {
-            cycleYielded = true;
             waypointAttemptsInVeh++;
             const wpRes = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
@@ -7785,6 +7886,7 @@
               stoleThisCycle: Boolean(stoleThisCycle),
               force: needFreshCarMapCardAudit,
             }));
+            if (_safeCallLastYielded) cycleYielded = true;
         if (wpRes && wpRes.noVehicleOnFoot) {
           // Pit Stop 97 (#893) + v179 (#1506 E209 c16 f=3161..3218): Map card confirmed `$ 無載具可出售` (on foot!).
           // Drain any lingering top-level Pause Menu OCR (`VI | 地圖 | 遊戲 | 商店`) with `circle` before returning to car search!
@@ -7916,6 +8018,7 @@
           summary.stolen = false;
           clearStolenSedanConfirmation();
           globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 3.0;
+          globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, 2);
           continue;
         }
         if (wpRes && wpRes.stolenSedanConfirmed) {
@@ -7993,13 +8096,13 @@
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             clearDeadEngineAndEverMovedMissionGlobals();
-            cycleYielded = true;
             yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
+            if (_safeCallLastYielded) cycleYielded = true;
             break;
           }
           if (ctx.flags && ctx.flags.k3NeedsHotwire) {
-            cycleYielded = true;
             const hwPre = yield* safeCall(ctx, "k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
+            if (_safeCallLastYielded) cycleYielded = true;
             if (hwPre && hwPre.hotwired) summary.hotwireCount++;
           }
 
@@ -8024,7 +8127,6 @@
             ? Math.max(0.2, Number(liveOvSlice.driveExitOnFootSec))
             : o.driveExitOnFootSec;
 
-          cycleYielded = true;
           const driveRes = yield* safeCall(ctx, 
             "opt_a_toggle_shield",
             Object.assign({
@@ -8058,6 +8160,7 @@
               exitOnK3: true,
             })
           );
+          if (_safeCallLastYielded) cycleYielded = true;
           summary.driveSlices++;
           summary.lastDrive = driveRes;
           const sliceElapsedNow = (driveRes && Number(driveRes.elapsed)) ? Number(driveRes.elapsed) : 0;
@@ -8203,6 +8306,7 @@
             summary.alreadyInVehicle = false;
             summary.stolen = false;
             summary.stolenSedanConfirmed = false;
+            globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, 2);
             break;
           }
 
@@ -8271,6 +8375,7 @@
             summary.stolen = false;
             clearStolenSedanConfirmation();
             globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 3.0;
+            globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, 2);
             recentPayNSprayArrivalSec = 999;
             break;
           }
@@ -8451,6 +8556,7 @@
                 };
                 walkOffSec += stepDt(ctx.obs);
               }
+              globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, 2);
             }
             break;
           }
@@ -8568,7 +8674,6 @@
             seatedForGpsRelock &&
             !isInWaterForMapVeto(ctx.obs, ctx)
           ) {
-            cycleYielded = true;
             waypointAttemptsInVeh++;
             carryCleanDriveNoGpsSec = 0;
             const reWp = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
@@ -8577,6 +8682,7 @@
               useMenuVisualAtlas: !atlasFailedInVeh,
               allowSeatedCrossModal: true,
             }));
+            if (_safeCallLastYielded) cycleYielded = true;
             sinceLastWaypointSec = 0;
             if (reWp && reWp.noVehicleOnFoot) {
               const isPauseRnv = (oChk) => Boolean(oChk && (oChk.s1 === "menu" || oChk.s1 === "map" || isTopLevelPauseBarOcr(oChk)));
@@ -8650,6 +8756,7 @@
               summary.alreadyInVehicle = false;
               summary.stolen = false;
               clearStolenSedanConfirmation();
+              globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, 2);
               break;
             }
             if (reWp && reWp.stolenSedanConfirmed) {
@@ -9173,7 +9280,6 @@
           }
         }
         if (!accidentalPauseBeforeDrive || revealedShopUnderPause) {
-          cycleYielded = true;
           const sellRes = yield* safeCall(ctx, 
             "sell_car_menu",
             Object.assign({}, passToggleCfg, {
@@ -9183,6 +9289,7 @@
               confirmedStolenSedan: Boolean(summary.stolenSedanConfirmed || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__),
             })
           );
+          if (_safeCallLastYielded) cycleYielded = true;
           summary.sell = sellRes;
           const verifiedSaleRes = Boolean(
             sellRes &&
@@ -9268,6 +9375,7 @@
                   yield computeRoadGuidedWalkawayAction(ctx.obs, wkSign);
                   wkOwn += stepDt(ctx.obs);
                 }
+                globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, 2);
               }
               continue;
             }
@@ -9343,6 +9451,7 @@
           payNSprayBranchIndex: payNSprayBranchIndex,
         }));
       } catch (err) {
+        rethrowIfFatalWatchdog(err);
         const msg = (err && err.message) ? String(err.message) : String(err || "main_loop_error");
         lastResult = { ok: false, reason: "main_loop_caught:" + msg.slice(0, 80), caughtException: true };
         const s1Err = String((ctx.obs && ctx.obs.s1) || "on_foot");
