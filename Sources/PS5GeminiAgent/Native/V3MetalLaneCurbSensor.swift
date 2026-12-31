@@ -175,6 +175,12 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
         area: Double,
         aspectRatio: Double
     ) -> Bool {
+        // BEV V3.8u (#2964 P1 #3): Never exempt a towering rig touching the very top edge of the 720p frame
+        // (`topY <= 0.02 && heightFrac >= 0.40`, e.g. `E339 c06` 18-wheeler semi-trailer `topY=0.0, h=0.403..0.486,
+        // ar=1.37..1.94`) regardless of wide aspect ratio or close range! Verified `0` FPs on `13/13` GOLD sells & `E336` SUVs.
+        if topY <= 0.02 && heightFrac >= 0.40 {
+            return true
+        }
         if dist < 0.35 {
             return (topY <= 0.14 && heightFrac >= 0.55)
                 || (aspectRatio < 1.35 && topY <= 0.30 && heightFrac >= 0.34)

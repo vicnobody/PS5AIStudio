@@ -3880,20 +3880,46 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
     }
 
-    /// Pure deterministic BEV V3.8e / V3.8j target beacon resolver:
-    ///   1. Explicit active FSM `bevTarget` (within 1.5s TTL) always wins, EXCEPT stale on-foot `"car"` targets are suppressed while `.inVehicle` (`#2647`).
+    /// BEV V3.8u (#2964 P1 #3): Returns true when a `"car"` target at signed horizontal position
+    /// `targetCxSigned` (`[-1, +1]`) overlaps a towering commercial rig (`isOversizedCommercial && topY <= 0.05 && heightFrac >= 0.42`),
+    /// preventing Iron Law #1 semi-trailers (`E339 c06`) from receiving `"Sellable Car"` / `"目標車輛"` BEV locks!
+    private static func isCarTargetBlockedByToweringCommercial(
+        targetCxSigned: Double,
+        trafficCars: [V3CarBlobSnapshot]
+    ) -> Bool {
+        guard !trafficCars.isEmpty, targetCxSigned.isFinite else { return false }
+        for c in trafficCars where c.isOversizedCommercial && c.topY <= 0.05 && c.heightFrac >= 0.42 {
+            // `c.cx` is in `[-1, +1]`; `c.w` is normalized frame width `[0, 1]` (= half-width in `[-1, +1]` coordinates).
+            let halfSpan = max(0.12, c.w) + 0.15
+            if abs(targetCxSigned - c.cx) <= halfSpan {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Pure deterministic BEV V3.8e / V3.8j / V3.8u target beacon resolver:
+    ///   1. Explicit active FSM `bevTarget` (within 1.5s TTL) always wins, EXCEPT stale on-foot `"car"` targets are suppressed
+    ///      while `.inVehicle` (`#2647`) AND `"car"` locks overlapping towering commercial rigs (`topY <= 0.05 && heightFrac >= 0.42`) are vetoed (`#2964`)!
     ///   2. In-vehicle fallback: Pay 'n' Spray `destInMinimap` (`paynspray`) -> active GPS (`waypoint`) -> `.empty` (NEVER fall through to `"car"`!).
-    ///   3. On-foot / general fallback: visible `nearestVehicle` (`car`).
+    ///   3. On-foot / general fallback: visible `nearestVehicle` (`car`), also vetoed if overlapping a towering commercial rig.
     public static func resolveFallbackLockedTarget(
         fsmTarget: V3BEVLockedTarget?,
         s1State: V3S1State,
         route: V3RouteSnapshot,
         hasGps: Bool,
         minimapNavSteer: Double,
-        nearestVehicle: V3DetBox?
+        nearestVehicle: V3DetBox?,
+        trafficCars: [V3CarBlobSnapshot] = []
     ) -> V3BEVLockedTarget {
         if let t = fsmTarget, t.active {
             if !(s1State == .inVehicle && t.kind == "car") {
+                if t.kind == "car" {
+                    let targetCxSigned = max(-1.0, min(1.0, t.latM / (max(1.0, t.fwdM) * 0.65)))
+                    if isCarTargetBlockedByToweringCommercial(targetCxSigned: targetCxSigned, trafficCars: trafficCars) {
+                        return .empty
+                    }
+                }
                 return t
             }
         }
@@ -3925,6 +3951,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             return .empty
         }
         if let nv = nearestVehicle, nv.confidence >= 0.35, nv.cx.isFinite, nv.w.isFinite {
+            let nvCxSigned = max(-1.0, min(1.0, (nv.cx - 0.5) * 2.0))
+            if isCarTargetBlockedByToweringCommercial(targetCxSigned: nvCxSigned, trafficCars: trafficCars) {
+                return .empty
+            }
             let estRange = max(3.0, min(22.0, 2.2 / max(0.08, nv.w)))
             let latM = max(-10.0, min(10.0, (nv.cx - 0.5) * 2.0 * estRange * 0.65))
             let fwdM = max(2.2, min(24.0, estRange))
@@ -3949,7 +3979,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             route: s1.route,
             hasGps: s1.hasGpsAux || s1.minimapGpsConf >= 0.35,
             minimapNavSteer: s1.minimapNavSteer,
-            nearestVehicle: s1.nearestVehicle
+            nearestVehicle: s1.nearestVehicle,
+            trafficCars: s1.traffic.cars
         )
     }
 
@@ -6130,7 +6161,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             isSeatedVehicleOcr: ruleHints.isPassengerSeatPrompt,
             isDoorExteriorPrompt: ruleHints.isLockedDoorPrompt || ruleHints.isKeyClonerDoorMenu || ruleHints.isHoodOrTrunkPrompt,
             isTrianglePressed: (prevButtonsMaskBEV & UInt32(CB_BTN_TRIANGLE)) != 0,
-            bevTopDownActive: bev25cmSnap.topDownActive
+            bevTopDownActive: bev25cmSnap.topDownActive,
+            vehFrac: s1.vehFrac
         ))
 
         // 6. Pure V3.3 CoreML Neural Policy Output + Pure 60 Hz Perception (0 legacy S0 rules; SF/GF runs in MinimalFSM)
@@ -6621,7 +6653,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             minimapGeoWaterLeft: s1.minimapGeo.waterLeft,
             minimapGeoWaterRight: s1.minimapGeo.waterRight,
             isTrianglePressed: (shButtonsDT & UInt32(CB_BTN_TRIANGLE)) != 0,
-            bevTopDownActive: shadowBEVSnap.topDownActive
+            bevTopDownActive: shadowBEVSnap.topDownActive,
+            vehFrac: s1.vehFrac
         ))
         let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         lock.withLock {

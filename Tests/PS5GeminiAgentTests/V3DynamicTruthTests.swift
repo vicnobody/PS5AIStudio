@@ -1261,7 +1261,7 @@ final class V3DynamicTruthTests: XCTestCase {
 
         let refiner = V3DynamicTruthRefiner()
 
-        // --- 2. P0 #1A: Verbatim E337 c05/c06 seated engine-off white pickup (`egoVis=true, egoCov=0.74, mot=0.01, mm=0.10, protag=false, s1=.onFoot`) ---
+        // --- 2. P0 #1A: Verbatim E337 c05/c06 seated engine-off white pickup (`egoVis=true, egoCov=0.74, vf=0.155, mot=0.01, mm=0.10, protag=false, s1=.onFoot`) ---
         // Must stay on_foot before 0.80s (20 ticks = 0.66s), then promote cleanly at >= 0.80s (26 ticks = 0.858s) and HOLD across ticks!
         var truth = V3DynamicTruth.empty
         for step in 1...40 {
@@ -1272,14 +1272,15 @@ final class V3DynamicTruthTests: XCTestCase {
                 protagonistStandingVisible: false,
                 bevEgoMaskActiveCells: 0,
                 egoCarVisible: true, egoCarCoverage: 0.740,
-                isSeatedVehicleOcr: false, isDoorExteriorPrompt: false
+                isSeatedVehicleOcr: false, isDoorExteriorPrompt: false,
+                vehFrac: 0.155
             ))
             if step <= 20 {
                 XCTAssertFalse(truth.physSeatedInCar, "Must debounce < 0.80s before promoting engine-off car (tick \(step))!")
             }
             if step >= 26 {
                 XCTAssertTrue(truth.physSeatedInCar,
-                              "BEV V3.8s P0 #1A: Verbatim E337 c05/c06 stationary egoCov=0.74 >= 0.80s MUST promote & hold physSeatedInCar=true (tick \(step))!")
+                              "BEV V3.8s P0 #1A: Verbatim E337 c05/c06 stationary egoCov=0.74 vf=0.155 >= 0.80s MUST promote & hold physSeatedInCar=true (tick \(step))!")
                 XCTAssertEqual(truth.refinedS1, "in_vehicle")
             }
         }
@@ -1319,7 +1320,8 @@ final class V3DynamicTruthTests: XCTestCase {
             _ = refiner.update(.init(
                 dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.85, minimapVisible: true,
                 minimapDiff: 0.08, motionEma: 0.02, flowMagMean: 0.002,
-                protagonistStandingVisible: false, egoCarVisible: true, egoCarCoverage: 0.74
+                protagonistStandingVisible: false, egoCarVisible: true, egoCarCoverage: 0.74,
+                vehFrac: 0.155
             ))
         }
         truth = refiner.update(.init(
@@ -1633,5 +1635,213 @@ final class V3DynamicTruthTests: XCTestCase {
         }
         XCTAssertFalse(truth.physSeatedInCar, "BEV V3.8t: Sustained >= 2.50s unprompted zero-pedal car-gone MUST cleanly unseat!")
         XCTAssertFalse(truth.physEngineActive)
+    }
+
+    /// BEV V3.8u (#2964):
+    /// - P0 #2: High-centered 45°-tilted running car seat hold (`E339 c08 i=3190..3211` — NEVER pre-charge
+    ///   `standingVetoStreakSec` while moving at 2.5..4.1 m/s, NEVER unseat on 1-tick `mm=0.448` dip with active
+    ///   pedal `r2=0.41` + `egoCarVisible`, and hold high-tilt beaching `abs(bevPitchDeg) >= 18°` without `triangle`!).
+    /// - P1 #3: Iron Law #1 semi-trailer top-edge seal (`topY <= 0.02 && heightFrac >= 0.40` ALWAYS oversized commercial
+    ///   even for wide `ar=1.78..1.94`, PLUS `resolveFallbackLockedTarget` vetoes `"Sellable Car"` / `nearestVehicle`
+    ///   locks overlapping `isOversizedCommercial && topY <= 0.05 && heightFrac >= 0.42` while preserving luxury SUVs!).
+    /// - P1 #4: Block standing-outside / roof-climbing `topDownActive` false-seated promotion (`E339 c05`: `s1=.onFoot,
+    ///   egoVis=true, egoCov=0.66..0.71, egoMask=0, vehFrac=0.088 < 0.14` -> ZERO promotions, NEVER opens Atlas Map on foot!).
+    func testV38uE339BarrierTiltHoldSemiTopYAndOnFootTopDownMapVeto() throws {
+        let refiner = V3DynamicTruthRefiner()
+
+        func latchRunningCar() -> V3DynamicTruth {
+            refiner.reset()
+            var t = V3DynamicTruth.empty
+            for _ in 0..<20 {
+                t = refiner.update(.init(
+                    dtSec: 0.033, s1State: .inVehicle, probsOnFoot: 0.05, minimapVisible: true,
+                    minimapDiff: 9.0, motionEma: 13.0, mlEgoSpeed: 0.25,
+                    flowMagMean: 0.028, r2Norm: 0.45, l2Norm: 0.0,
+                    protagonistStandingVisible: false,
+                    lowerCenterVehFrac: 0.25, bevEgoMaskActiveCells: 220,
+                    egoCarVisible: true, egoCarCoverage: 0.55,
+                    vehFrac: 0.16
+                ))
+            }
+            XCTAssertTrue(t.physSeatedInCar && t.physEngineActive)
+            return t
+        }
+
+        // --- 1. P0 #2: Verbatim E339 c08 45°-tilted sedan (`i=3190..3211`) ---
+        // (a) Moving slowly on barrier (2.5..3.5 m/s) with noisy `protagonistStandingVisible=true` x 0.6s,
+        //     then 1-frame `mm=0.448 < 0.45` dip (`spd=0`) while `r2=0.41, egoVis=true, cov=0.318, tri=0` -> ZERO unseats!
+        var truth = latchRunningCar()
+        for step in 1...18 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.85, minimapVisible: true,
+                minimapDiff: 0.90, motionEma: 3.5, mlEgoSpeed: 0.02,
+                flowMagMean: 0.0080, r2Norm: 0.41, l2Norm: 0.0,
+                protagonistStandingVisible: true,
+                bevEgoMaskActiveCells: 0, bevL5ContactLocked: false,
+                egoCarVisible: true, egoCarCoverage: 0.35,
+                isTrianglePressed: false, bevTopDownActive: false, vehFrac: 0.056
+            ))
+            XCTAssertTrue(truth.physSeatedInCar && truth.physEngineActive,
+                          "BEV V3.8u P0 #2: Moving 45°-tilted sedan MUST NOT pre-charge standingVeto (tick \(step))!")
+        }
+        // Stationary dip (`mm=0.448 -> spd=0`) while still holding `r2=0.41` & `egoVis=true, cov=0.318` x 0.60s -> ZERO unseats!
+        for step in 1...18 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.88, minimapVisible: true,
+                minimapDiff: 0.448, motionEma: 0.8, mlEgoSpeed: 0.0,
+                flowMagMean: 0.0080, r2Norm: 0.41, l2Norm: 0.0,
+                protagonistStandingVisible: true,
+                bevEgoMaskActiveCells: 0, bevL5ContactLocked: false,
+                egoCarVisible: true, egoCarCoverage: 0.318,
+                isTrianglePressed: false, bevTopDownActive: false, vehFrac: 0.051
+            ))
+            XCTAssertTrue(truth.physSeatedInCar && truth.physEngineActive,
+                          "BEV V3.8u P0 #2: Active-pedal tilted sedan (`r2=0.41, cov=0.318, tri=0`) MUST hold seated (tick \(step))!")
+        }
+
+        // (b) High-tilt beached car (`bevPitchDeg = -22.0°`, `r2=0, l2=0, egoVis=false, egoCov=0, tri=0, !protag`) x 3.2s -> HOLDS seated!
+        _ = latchRunningCar()
+        for step in 1...96 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+                minimapDiff: 0.10, motionEma: 0.2, mlEgoSpeed: 0.0,
+                flowMagMean: 0.001, r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                bevPitchDeg: -22.0, bevEgoMaskActiveCells: 0, bevL5ContactLocked: false,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false, bevTopDownActive: false
+            ))
+            XCTAssertTrue(truth.physSeatedInCar && truth.physEngineActive,
+                          "BEV V3.8u P0 #2: High-tilt beached running car (pitch=-22°, tri=0) MUST hold seated for 5c-5/5c-6 (tick \(step))!")
+        }
+        // Negative control 1: Intentional `5d` `triangle` bailout from `-22°` tilted car MUST cleanly unseat within <= 0.55s!
+        _ = refiner.update(.init(
+            dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+            r2Norm: 0.0, l2Norm: 0.0, bevPitchDeg: -22.0,
+            egoCarVisible: false, egoCarCoverage: 0.0,
+            isTrianglePressed: true
+        ))
+        for _ in 1...16 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+                r2Norm: 0.0, l2Norm: 0.0, bevPitchDeg: -22.0,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Explicit triangle bailout from tilted car MUST unseat cleanly <= 0.55s!")
+        XCTAssertFalse(truth.physEngineActive)
+
+        // Negative control 2: Genuine stationary `protagonistStandingVisible=true` (`r2=0, l2=0`) beside tilted car MUST unseat >= 0.35s!
+        _ = latchRunningCar()
+        _ = refiner.update(.init(dtSec: 0.033, s1State: .inVehicle, minimapDiff: 0.0, flowMagMean: 0.0, egoCarVisible: true, egoCarCoverage: 0.40))
+        for _ in 1...12 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+                minimapDiff: 0.1, motionEma: 0.1, flowMagMean: 0.001,
+                r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: true,
+                bevPitchDeg: -22.0, egoCarVisible: true, egoCarCoverage: 0.35
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Stationary standing protagonist (r2=0, l2=0) beside tilted car MUST cleanly unseat!")
+
+        // --- 2. P1 #3: Iron Law #1 Semi-Trailer `topY <= 0.02 && heightFrac >= 0.40` & BEV `lockedTarget` Veto ---
+        // Verbatim E339 c06 missed wide-AR semi-trailer blobs (`r03`, `r04`, `i=3030`, `i=3159`) -> ALL oversized commercial!
+        XCTAssertTrue(V3CarBlobSnapshot.classifyOversizedCommercial(heightFrac: 0.444, topY: 0.000, dist: 0.281, area: 0.132, aspectRatio: 1.781),
+                      "BEV V3.8u P1 #3: E339 c06 r03 semi-trailer (topY=0, h=0.444, ar=1.781) MUST classify oversized commercial!")
+        XCTAssertTrue(V3CarBlobSnapshot.classifyOversizedCommercial(heightFrac: 0.472, topY: 0.000, dist: 0.281, area: 0.128, aspectRatio: 1.882),
+                      "BEV V3.8u P1 #3: E339 c06 r04 semi-trailer (topY=0, h=0.472, ar=1.882) MUST classify oversized commercial!")
+        XCTAssertTrue(V3CarBlobSnapshot.classifyOversizedCommercial(heightFrac: 0.417, topY: 0.014, dist: 0.031, area: 0.122, aspectRatio: 1.933),
+                      "BEV V3.8u P1 #3: E339 c06 i=3030 semi-trailer (topY=0.014, h=0.417, ar=1.933) MUST classify oversized commercial!")
+        XCTAssertTrue(V3CarBlobSnapshot.classifyOversizedCommercial(heightFrac: 0.486, topY: 0.000, dist: 0.406, area: 0.119, aspectRatio: 1.857),
+                      "BEV V3.8u P1 #3: E339 c06 i=3159 semi-trailer (topY=0, h=0.486, dist=0.406, ar=1.857) MUST classify oversized commercial!")
+        // Negative controls: E336 luxury SUVs (`topY = 0.23..0.32`) MUST remain stealable (`false`)!
+        XCTAssertFalse(V3CarBlobSnapshot.classifyOversizedCommercial(heightFrac: 0.42, topY: 0.24, dist: 0.20, area: 0.18, aspectRatio: 1.95),
+                       "Close luxury SUV (topY=0.24, ar=1.95) MUST remain stealable!")
+        XCTAssertFalse(V3CarBlobSnapshot.classifyOversizedCommercial(heightFrac: 0.36, topY: 0.32, dist: 0.45, area: 0.11, aspectRatio: 1.90),
+                       "Mid-range sedan/SUV (topY=0.32, ar=1.90) MUST remain stealable!")
+
+        // BEV `lockedTarget` veto on verbatim `E339 c06 r06` (`car[0]` semi-trailer `topY=0, h=0.653, cx=+0.648, w=0.477`):
+        let semiBlobR06 = V3CarBlobSnapshot(
+            cx: 0.648, cy: 0.340, w: 0.477, h: 0.653, dist: 0.281, area: 0.151,
+            isParked: true, heightFrac: 0.653, topY: 0.000, aspectRatio: 1.298
+        )
+        XCTAssertTrue(semiBlobR06.isOversizedCommercial && !semiBlobR06.isSedanCandidate)
+        let fsmSemiTarget = V3BEVLockedTarget(active: true, fwdM: 8.6, latM: 5.11, kind: "car", label: "Sellable Car")
+        let vetoedFsm = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: fsmSemiTarget, s1State: .onFoot, route: .empty,
+            hasGps: false, minimapNavSteer: 0.0, nearestVehicle: nil,
+            trafficCars: [semiBlobR06]
+        )
+        XCTAssertFalse(vetoedFsm.active, "BEV V3.8u P1 #3: Overlapping 'Sellable Car' lock on 18-wheeler (topY=0, h=0.653) MUST be vetoed!")
+
+        // Fallback `nearestVehicle` overlapping the same 18-wheeler (`cx=0.82` -> signed `+0.64`) MUST also be vetoed!
+        let semiDetBox = V3DetBox(label: "car", classIndex: 0, cx: 0.82, cy: 0.34, w: 0.48, h: 0.65, confidence: 0.90)
+        let vetoedFallback = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: nil, s1State: .onFoot, route: .empty,
+            hasGps: false, minimapNavSteer: 0.0, nearestVehicle: semiDetBox,
+            trafficCars: [semiBlobR06]
+        )
+        XCTAssertFalse(vetoedFallback.active, "BEV V3.8u P1 #3: nearestVehicle fallback overlapping 18-wheeler MUST be vetoed!")
+
+        // Positive control: Separate sedan target on the LEFT (`r02: fwdM=3.24, latM=-2.13` -> signed `-1.0`) beside
+        // a right-hand semi (`cx=+0.778, w=0.297`) MUST STILL remain locked!
+        let semiBlobRight = V3CarBlobSnapshot(
+            cx: 0.778, cy: 0.215, w: 0.297, h: 0.431, dist: 0.406, area: 0.081,
+            isParked: true, heightFrac: 0.431, topY: 0.000, aspectRatio: 1.226
+        )
+        let leftSedanTarget = V3BEVLockedTarget(active: true, fwdM: 3.24, latM: -2.13, kind: "car", label: "Sellable Car")
+        let keptSedan = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: leftSedanTarget, s1State: .onFoot, route: .empty,
+            hasGps: false, minimapNavSteer: 0.0, nearestVehicle: nil,
+            trafficCars: [semiBlobRight]
+        )
+        XCTAssertTrue(keptSedan.active && keptSedan.label == "Sellable Car",
+                      "Non-overlapping left sedan target beside a right-side semi MUST stay locked!")
+
+        // --- 3. P1 #4: Verbatim E339 c05 Standing Outside / Roof-Climb `topDownActive` False-Seated Veto ---
+        // Standing beside door (`i=1600..1660`: `egoCov=0.66..0.70, egoMask=0, vehFrac=0.088 < 0.14, s1=.onFoot`) x 2.0s,
+        // then climbing on roof (`i=1940..2240`: `topDownActive=true, egoCov=0.52..0.64, egoMask=0, vehFrac=0.085..0.115`) x 2.0s
+        // -> MUST emit ZERO `physSeatedInCar == true` frames (NEVER opens Atlas Map on foot!)
+        refiner.reset()
+        for step in 1...60 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+                minimapDiff: 0.30, motionEma: 0.25, mlEgoSpeed: 0.0,
+                flowMagMean: 0.0014, r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                bevEgoMaskActiveCells: 0,
+                egoCarVisible: true, egoCarCoverage: 0.660,
+                isSeatedVehicleOcr: false, isDoorExteriorPrompt: false,
+                bevTopDownActive: false, vehFrac: 0.088
+            ))
+            XCTAssertFalse(truth.physSeatedInCar,
+                           "BEV V3.8u P1 #4: Standing beside pinned Schafter (vf=0.088 < 0.14, egoMask=0) MUST NOT promote physSeatedInCar (tick \(step))!")
+        }
+        for step in 1...60 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+                minimapDiff: 0.45, motionEma: 0.50, mlEgoSpeed: 0.0,
+                flowMagMean: 0.0046, r2Norm: 0.55, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                bevEgoMaskActiveCells: 0,
+                egoCarVisible: true, egoCarCoverage: 0.523,
+                isSeatedVehicleOcr: false, isDoorExteriorPrompt: false,
+                bevTopDownActive: true, vehFrac: 0.086
+            ))
+            XCTAssertFalse(truth.physSeatedInCar,
+                           "BEV V3.8u P1 #4: On-foot roof climb with topDownActive=true (vf=0.086, egoMask=0, !eng) MUST NOT hold/promote physSeatedInCar (tick \(step))!")
+        }
+        // Positive control: Genuine `換座位` OCR under `topDownActive=true` (`E337 c07/c08`) STILL promotes & holds cleanly!
+        let vanOcr = refiner.update(.init(
+            dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.85, minimapVisible: true,
+            minimapDiff: 0.2, motionEma: 0.2, flowMagMean: 0.002,
+            protagonistStandingVisible: false,
+            bevEgoMaskActiveCells: 0, egoCarVisible: false, egoCarCoverage: 0.0,
+            isSeatedVehicleOcr: true, isDoorExteriorPrompt: false,
+            bevTopDownActive: true, vehFrac: 0.0
+        ))
+        XCTAssertTrue(vanOcr.physSeatedInCar, "Live '換座位' OCR under topDownActive=true MUST still promote physSeatedInCar=true!")
     }
 }

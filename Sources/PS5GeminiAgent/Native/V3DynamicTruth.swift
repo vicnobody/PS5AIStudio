@@ -187,6 +187,10 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
         /// standing exit (`0.35s`), on-foot walk-away (`0.80s`), and unprompted car-gone (`2.50s`) crisp!
         public let isTrianglePressed: Bool
         public let bevTopDownActive: Bool
+        /// BEV V3.8u (#2964 P1 #4): Full-frame SemSeg class-3 (`Vehicle`) pixel fraction (`s1.vehFrac`)
+        /// separates genuine seated engine-off chase-cam vehicles (`E337 c06`: `vf=0.152..0.188 >= 0.14`)
+        /// from standing outside / on the roof of a pinned car (`E339 c05`: `vf=0.082..0.115 < 0.14, egoMask=0`)!
+        public let vehFrac: Double
 
         public init(
             dtSec: Double = 0.033,
@@ -238,7 +242,8 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             isSeatedVehicleOcr: Bool = false,
             isDoorExteriorPrompt: Bool = false,
             isTrianglePressed: Bool = false,
-            bevTopDownActive: Bool = false
+            bevTopDownActive: Bool = false,
+            vehFrac: Double = 0.0
         ) {
             self.dtSec = dtSec
             self.s1State = s1State
@@ -290,6 +295,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             self.isDoorExteriorPrompt = isDoorExteriorPrompt
             self.isTrianglePressed = isTrianglePressed
             self.bevTopDownActive = bevTopDownActive
+            self.vehFrac = vehFrac
         }
     }
 
@@ -366,6 +372,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             let clearC = inp.depthClearanceCenter.isFinite ? max(0.0, min(1.0, inp.depthClearanceCenter)) : 0.85
             let cd4 = inp.corridorDepthCenter.isFinite ? max(0.0, min(1.0, inp.corridorDepthCenter)) : 0.85
             let lcVeh = inp.lowerCenterVehFrac.isFinite ? max(0.0, min(1.0, inp.lowerCenterVehFrac)) : 0.0
+            let vehF = inp.vehFrac.isFinite ? max(0.0, min(1.0, inp.vehFrac)) : 0.0
             let nearVehA = inp.nearestVehArea.isFinite ? max(0.0, min(1.0, inp.nearestVehArea)) : 0.0
             let pFoot = inp.probsOnFoot.isFinite ? max(0.0, min(1.0, inp.probsOnFoot)) : 0.0
             let bevPitch = inp.bevPitchDeg.isFinite ? max(-70.0, min(25.0, inp.bevPitchDeg)) : 0.0
@@ -501,13 +508,24 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             )
             let alreadySeatedRunning = wasSeatedInGameplay && physEngineActive
             let curMovingNow = flowCorrob && (minimapRoadScroll || flowMag >= 0.012 || prevSpeedAbs >= 1.5)
-            if inp.protagonistStandingVisible && !verifiedHighSpeedDriving {
+            // BEV V3.8u (#2964 P0 #2): Never pre-charge `standingVetoStreakSec` while a running car is still moving
+            // (`E339 c08 i=3190..3211`: 45°-tilted sedan at 2.5..4.1 m/s pre-charged streak and unseated on a 1-tick
+            // `mm=0.448` dip!), and never let noisy 45°-tilt `protagonistStandingVisible` unseat while actively driving/
+            // rocking (`r2 >= 0.15 || l2 >= 0.15`) with the ego car still present/pinned/tilted & no `triangle` press!
+            let runningCarStationary = !curMovingNow && prevSpeedAbs < 1.5
+            let runningCarActivePedalWithCar = alreadySeatedRunning
+                && (recentTriangleExitSec <= 0.0)
+                && (r2 >= 0.15 || l2 >= 0.15)
+                && (inp.egoCarVisible || egoCov >= 0.25 || inp.bevL5ContactLocked || abs(bevPitch) >= 18.0)
+            if inp.protagonistStandingVisible
+                && !verifiedHighSpeedDriving
+                && (!alreadySeatedRunning || (runningCarStationary && !runningCarActivePedalWithCar)) {
                 standingVetoStreakSec += dt
             } else {
                 standingVetoStreakSec = 0.0
             }
             let standingUnseatAllowed: Bool = alreadySeatedRunning
-                ? (standingVetoStreakSec >= 0.35 && !curMovingNow && prevSpeedAbs < 1.5)
+                ? (standingVetoStreakSec >= 0.35 && runningCarStationary && !runningCarActivePedalWithCar)
                 : inp.protagonistStandingVisible
             let npcPromptUnseatAllowed: Bool = alreadySeatedRunning
                 ? (inp.isOnFootNpcPrompt && !curMovingNow && prevSpeedAbs < 1.5)
@@ -562,6 +580,10 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 seatedOcrGraceSec = max(0.0, seatedOcrGraceSec - dt)
             }
             let stationaryForSeatedPromo = !flowCorrob && mot < 2.0 && mm < 1.0 && flowMag < 0.008
+            // BEV V3.8u (#2964 P1 #4): Standing outside / on the roof of a pinned car (`E339 c05`: `egoCov=0.66..0.72,
+            // egoMask=0, vehFrac=0.082..0.115`) MUST NOT promote `physSeatedInCar` (which falsely opened Atlas Map on foot!).
+            // Require genuine chase-cam interior mass (`bevEgoMaskActiveCells >= 40` OR `egoCov >= 0.62 && vehFrac >= 0.14`,
+            // preserving `E337 c06` seated white pickup `vf=0.152..0.188` & `E337 c07/c08` `換座位` OCR!).
             let highEgoSeatedCandidate = !isNonGameplay
                 && !hardOnFootVeto
                 && !strongWaterEntry
@@ -571,7 +593,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 && stationaryForSeatedPromo
                 && inp.egoCarVisible
                 && (egoCov >= 0.55)
-                && (inp.bevEgoMaskActiveCells >= 40 || egoCov >= 0.62)
+                && (inp.bevEgoMaskActiveCells >= 40 || (egoCov >= 0.62 && vehF >= 0.14))
             if highEgoSeatedCandidate {
                 highEgoSeatedNoStandSec += dt
             } else {
@@ -586,9 +608,16 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             // Require genuine optical flow (`flowMag >= 0.0085`, strictly above `E338 c07` swaying tree-leaf shimmer
             // `0.0017..0.0067`) so `minimapRoadScroll` foliage noise NEVER falsely flags on-foot walking!
             let walkingAwayOnFoot = flowCorrob && (flowMag >= 0.0085) && (abs(ly) >= 0.25 || abs(lx) >= 0.25) && r2 < 0.05 && l2 < 0.05
+            // BEV V3.8u (#2964 P1 #4): Never allow `topDownActive` alone with `egoMask == 0 && vehFrac < 0.14` (and no
+            // live `換座位` OCR grace) to hold an unconfirmed engine-off `s1=.onFoot` vehicle seated!
+            let topDownOnFootThinCarVeto = inp.bevTopDownActive
+                && (inp.bevEgoMaskActiveCells == 0)
+                && (vehF < 0.14)
+                && (seatedOcrGraceSec <= 0.0)
             let engineOffCarStillVisible = !inp.isDoorExteriorPrompt
                 && (recentTriangleExitSec <= 0.0)
                 && !walkingAwayOnFoot
+                && !topDownOnFootThinCarVeto
                 && ((inp.egoCarVisible && egoCov >= 0.35) || (seatedOcrGraceSec > 0.0))
             // BEV V3.8t (#2950 P0 #1): Strict on-foot walk-away detector for running cars requires forward/back walk
             // stick (`abs(ly) >= 0.25`, never `lx` car coast-steering!), genuine optical flow (`>= 0.0085`),
@@ -634,13 +663,14 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                     && (r2 >= 0.20 || inp.bevEgoMaskActiveCells >= 100 || lcVeh >= 0.12 || egoCov >= 0.15)
                     && pFoot < 0.85
                 if alreadySeatedRunning {
-                    // BEV V3.8t (#2950 P0 #1): Tree-canopy / overhead-foliage occlusion of a running car (`E338 c07`:
-                    // `r2=0.39..0.65, egoVis=false, egoCov=0.00, s1=.onFoot` for `1.55s+`) MUST NEVER unseat while
-                    // actively driving/braking (`r2 >= 0.15 || l2 >= 0.15`) or under `bevTopDownActive` without
-                    // sustained standing protagonist (`hardOnFootVeto`) or explicit `triangle` bailout!
+                    // BEV V3.8t (#2950 P0 #1) + BEV V3.8u (#2964 P0 #2): Tree-canopy occlusion (`E338 c07`) AND
+                    // high-centered/tilted Jersey-barrier beaching (`E339 c08`: `abs(bevPitch) >= 18°` or active pedal/L5 pin)
+                    // MUST NEVER unseat a confirmed running car without sustained standing protagonist (`hardOnFootVeto`),
+                    // explicit `triangle` bailout (`recentTriangleExitSec > 0`), or genuine walk-away!
+                    let highTiltBeachedHold = (abs(bevPitch) >= 18.0) && !walkingAwayFromRunningCar
                     let activeDrivingOrOccluded = (standingVetoStreakSec < 0.35)
                         && (recentTriangleExitSec <= 0.0)
-                        && (r2 >= 0.15 || l2 >= 0.15 || inp.bevTopDownActive)
+                        && (r2 >= 0.15 || l2 >= 0.15 || inp.bevTopDownActive || highTiltBeachedHold)
                     if activeDrivingOrOccluded || movingStillInCar || wallPinnedCarStillVisible {
                         onFootFlickerSec = max(0.0, onFootFlickerSec - dt)
                         physSeatedInCar = true
