@@ -427,4 +427,132 @@ final class V3DynamicTruthTests: XCTestCase {
         let jsonData = try JSONSerialization.data(withJSONObject: dict)
         XCTAssertGreaterThan(jsonData.count, 100)
     }
+
+    /// BEV V3.8l (#2810 / E329 P0 #1 + P0 #2):
+    ///   - (A) High-speed `23.7 m/s` sunlit concrete (`E329 c02 [052..056]`: `flowMag=0.0103, mm=24.08, mot=17.63`, 1-frame `protagonistStandingVisible` FP)
+    ///         MUST stay `physSeatedInCar == true && physEngineActive == true` (NEVER wipe seated/engine at highway speed!).
+    ///   - (B) Wall-pinned stationary running car (`E329 c02 [247..275]`: `0.70s` `s1=.onFoot` flicker w/ `egoCarVisible=true, egoCarCoverage=0.85, r2=0.65`)
+    ///         MUST stay `physSeatedInCar == true && physEngineActive == true` so `physStuckPushing` triggers crisp reverse instead of self-ejecting!
+    ///         Genuine standing exit (`protagonistStandingVisible` sustained `>= 0.35s` stationary OR `egoCarCoverage < 0.25` x `0.50s`) STILL unseats cleanly!
+    ///   - (C) Dry-concrete city street (`E329 c02/c08`: `s1=.inWater`, `waterFrac=0.000, mgWaterMax=0.0, mgRoadAhead=1.0, mgLandConf=0.94, ocr=[]`)
+    ///         MUST yield `physInWater == false`, `refinedS1 == "on_foot"`, `classifyPrimaryS1State == .onFoot`, and strip `"is_in_water"` from `s1.activeStates`!
+    ///         Real ocean swimming (`waterFrac=0.45` OR `mgWaterMax=0.60` OR `isWaterSwimOcr=true`) MUST STILL yield `physInWater == true`!
+    func testV38lE329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto() throws {
+        let refiner = V3DynamicTruthRefiner()
+
+        // (A) E329 c02 [052..056]: Cruise at 23.7 m/s (`flowMag=0.0143, mm=24.08, mot=38.28, r2=0.68`) to latch physEngineActive=true
+        var truth = V3DynamicTruth.empty
+        for _ in 0..<20 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                minimapDiff: 24.08, motionEma: 38.28, mlEgoSpeed: 0.45,
+                flowMagMean: 0.0143, r2Norm: 0.678, l2Norm: 0.0,
+                lowerCenterVehFrac: 0.30, bevEgoMaskActiveCells: 271,
+                egoCarVisible: true, egoCarCoverage: 0.707,
+                minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 1.0, minimapGeoLandConf: 0.90
+            ))
+        }
+        XCTAssertTrue(truth.physSeatedInCar && truth.physEngineActive && truth.physSpeedMps >= 15.0)
+
+        // Exact E329 c02 [054..055]: 2 frames at 23.7 m/s with sunlit-concrete `flowMag=0.0103`, `r2=0`, 1-frame `protagonistStandingVisible=true` FP!
+        for _ in 0..<2 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                minimapDiff: 24.08, motionEma: 17.63, mlEgoSpeed: 0.42,
+                flowMagMean: 0.0103, r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: true,
+                lowerCenterVehFrac: 0.30, bevEgoMaskActiveCells: 275,
+                egoCarVisible: true, egoCarCoverage: 0.765,
+                minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 1.0, minimapGeoLandConf: 0.955
+            ))
+        }
+        XCTAssertTrue(truth.physSeatedInCar, "BEV V3.8l #2810: 1-frame person FP at 23.7 m/s (`flowMag=0.0103`) MUST NEVER unseat running car!")
+        XCTAssertTrue(truth.physEngineActive, "BEV V3.8l #2810: 1-frame person FP at 23.7 m/s MUST NEVER wipe physEngineActive!")
+
+        // Tier-1 classifyPrimaryS1State ALSO preserves `.inVehicle` at 23.7 m/s with `flowMag=0.0103`!
+        var hiSpdProbs = Array(repeating: 0.02, count: 13)
+        hiSpdProbs[3] = 0.78
+        hiSpdProbs[4] = 0.12
+        let s1HiSpd = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: hiSpdProbs, waterSustainedFrames: 0,
+            roadFrac: 0.35, vehFrac: 0.25, lowerCenterVehFrac: 0.30, nearestVehArea: 0.18,
+            depthClearanceCenter: 0.80, wasInVehicle: true, ruleHints: V3RuleHints(minimapVisible: true),
+            protagonistStandingVisible: true, minimapDiff: 24.08, motionEma: 17.63, flowMagMean: 0.0103,
+            r2Norm: 0.678, l2Norm: 0.0, prevPhysSpeedMps: 23.7
+        )
+        XCTAssertEqual(s1HiSpd, .inVehicle, "classifyPrimaryS1State MUST keep .inVehicle at 23.7 m/s despite flowMag=0.0103 & 1-frame person FP!")
+
+        // (B) E329 c02 [248..275]: Stationary pinned against warehouse wall for 1.25s with `s1=.onFoot`, `egoCarVisible=true, egoCarCoverage=0.85, r2=0.65`!
+        //     MUST stay `physSeatedInCar == true && physEngineActive == true` AND fire `physStuckPushing == true` (NEVER self-eject!)
+        for _ in 0..<38 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.62, minimapVisible: true,
+                minimapDiff: 0.25, motionEma: 0.90, mlEgoSpeed: 0.05,
+                flowMagMean: 0.002, r2Norm: 0.651, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                lowerCenterVehFrac: 0.28, bevEgoMaskActiveCells: 0,
+                egoCarVisible: true, egoCarCoverage: 0.85,
+                minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 1.0, minimapGeoLandConf: 0.973
+            ))
+        }
+        XCTAssertTrue(truth.physSeatedInCar, "BEV V3.8l #2810: Wall-pinned running car (`egoCarCoverage=0.85`) MUST NOT unseat after 0.45s s1=.onFoot flicker!")
+        XCTAssertTrue(truth.physEngineActive, "Wall-pinned running car MUST preserve physEngineActive so bold unstuck reverse fires!")
+        XCTAssertTrue(truth.physStuckPushing, "Wall-pinned running car pushing R2=0.65 for 1.25s MUST assert physStuckPushing=true!")
+
+        // Genuine standing exit while stationary (`protagonistStandingVisible=true` sustained >= 0.40s) MUST unseat cleanly!
+        for _ in 0..<14 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.88, minimapVisible: true,
+                minimapDiff: 0.10, motionEma: 0.40, mlEgoSpeed: 0.0,
+                flowMagMean: 0.001, r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: true,
+                lowerCenterVehFrac: 0.10, bevEgoMaskActiveCells: 0,
+                egoCarVisible: true, egoCarCoverage: 0.55
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Genuine stationary standing exit (>= 0.40s protagonistStandingVisible) MUST unseat cleanly!")
+        XCTAssertFalse(truth.physEngineActive)
+
+        // (C) E329 c02/c08 Dry-Concrete False `physInWater` (`s1=.inWater`, `wf=0.000, mgWat=0, mgRoad=1.0, landConf=0.94, ocr=[]`)
+        let dryConcreteTruth = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            minimapDiff: 18.6, motionEma: 5.5, flowMagMean: 0.015,
+            isWaterSwimOcr: false, waterFrac: 0.0, skyFrac: 0.25,
+            depthClearanceCenter: 0.72, bevPitchDeg: -1.5, bevVHorPx: 58.0,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 1.0, minimapGeoLandConf: 0.94
+        ))
+        XCTAssertFalse(dryConcreteTruth.physInWater, "BEV V3.8l #2810: Dry city street (`wf=0, mgWat=0, mgRoad=1.0, landConf=0.94`) MUST veto physInWater!")
+        XCTAssertEqual(dryConcreteTruth.refinedS1, "on_foot")
+
+        var dryWatProbs = Array(repeating: 0.01, count: 13)
+        dryWatProbs[5] = 0.85
+        dryWatProbs[4] = 0.35
+        let s1DryStreet = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: dryWatProbs, waterSustainedFrames: 12,
+            roadFrac: 0.02, vehFrac: 0.01, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.72, wasInVehicle: false, ruleHints: V3RuleHints(minimapVisible: true),
+            cameraPitchDeg: -1.5, skyFrac: 0.25, waterFrac: 0.0,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 1.0, minimapGeoLandConf: 0.94
+        )
+        XCTAssertEqual(s1DryStreet, .onFoot, "classifyPrimaryS1State MUST veto .inWater on dry city street (`wf=0, mgWat=0, mgRoad=1.0, landConf=0.94`)!")
+        let sanDryStreet = V3DynamicTruth.sanitizeActiveStates(
+            emaProbs: dryWatProbs, judgedState: s1DryStreet, hardOnFootNow: false, skyZenithNotWaterNow: true
+        )
+        XCTAssertFalse(sanDryStreet.contains("is_in_water"), "Dry city street MUST strip 'is_in_water' from s1.activeStates!")
+
+        // Positive controls: Real ocean swimming (`waterFrac=0.45` OR `mgWaterMax=0.60` OR `isWaterSwimOcr=true`) STILL returns `physInWater == true`!
+        let realSwimWf = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, waterFrac: 0.45, skyFrac: 0.25,
+            depthClearanceCenter: 0.75, bevPitchDeg: -3.0,
+            minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 0.8, minimapGeoLandConf: 0.90
+        ))
+        XCTAssertTrue(realSwimWf.physInWater, "Real swimming (`waterFrac=0.45`) MUST stay physInWater=true!")
+
+        let realSwimMg = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, waterFrac: 0.0, skyFrac: 0.25,
+            depthClearanceCenter: 0.75, bevPitchDeg: -3.0,
+            minimapGeoWaterMax: 0.60, minimapGeoRoadAhead: 0.6, minimapGeoLandConf: 0.85
+        ))
+        XCTAssertTrue(realSwimMg.physInWater, "Night ocean swimming (`mgWaterMax=0.60, wf=0`) MUST stay physInWater=true!")
+    }
 }

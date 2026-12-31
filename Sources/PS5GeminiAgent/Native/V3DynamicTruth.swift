@@ -161,6 +161,14 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
         public let bevBestRevDir: Int
         public let audioActive: Bool
         public let audioEngineRpm: Double
+        /// BEV V3.8l (#2810): Stage-5.3 chase-cam ego vehicle visibility & coverage (`x:[34..66%], y:[58..92%]`)
+        /// prevents stationary wall-pinned running cars from false-unseating after 0.45s!
+        public let egoCarVisible: Bool
+        public let egoCarCoverage: Double
+        /// BEV V3.8l (#2810): Minimap water/road/land radar geography prevents dry city pavement from firing `physInWater`!
+        public let minimapGeoWaterMax: Double
+        public let minimapGeoRoadAhead: Double
+        public let minimapGeoLandConf: Double
 
         public init(
             dtSec: Double = 0.033,
@@ -198,7 +206,12 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             bevBestFwdClearM: Double = 7.5,
             bevBestRevDir: Int = 0,
             audioActive: Bool = false,
-            audioEngineRpm: Double = 0.0
+            audioEngineRpm: Double = 0.0,
+            egoCarVisible: Bool = false,
+            egoCarCoverage: Double = 0.0,
+            minimapGeoWaterMax: Double = 0.0,
+            minimapGeoRoadAhead: Double = 0.0,
+            minimapGeoLandConf: Double = 0.0
         ) {
             self.dtSec = dtSec
             self.s1State = s1State
@@ -236,6 +249,11 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             self.bevBestRevDir = bevBestRevDir
             self.audioActive = audioActive
             self.audioEngineRpm = audioEngineRpm
+            self.egoCarVisible = egoCarVisible
+            self.egoCarCoverage = egoCarCoverage
+            self.minimapGeoWaterMax = minimapGeoWaterMax
+            self.minimapGeoRoadAhead = minimapGeoRoadAhead
+            self.minimapGeoLandConf = minimapGeoLandConf
         }
     }
 
@@ -247,6 +265,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
     private var physStuckSec: Double = 0.0
     private var wasSeatedInGameplay: Bool = false
     private var onFootFlickerSec: Double = 0.0
+    private var standingVetoStreakSec: Double = 0.0
     private var r3RearPeekHoldSec: Double = 0.0
     private var menuExitGraceSec: Double = 0.0
     private var l2OnlyHoldSec: Double = 0.0
@@ -268,6 +287,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             physStuckSec = 0.0
             wasSeatedInGameplay = false
             onFootFlickerSec = 0.0
+            standingVetoStreakSec = 0.0
             r3RearPeekHoldSec = 0.0
             menuExitGraceSec = 0.0
             l2OnlyHoldSec = 0.0
@@ -306,6 +326,10 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             let bestClear = inp.bevBestFwdClearM.isFinite ? max(0.0, min(32.0, inp.bevBestFwdClearM)) : 7.5
             let bestRevDir = max(-1, min(1, inp.bevBestRevDir))
             let rpm = inp.audioEngineRpm.isFinite ? max(0.0, inp.audioEngineRpm) : 0.0
+            let egoCov = inp.egoCarCoverage.isFinite ? max(0.0, min(1.0, inp.egoCarCoverage)) : 0.0
+            let mgWatMax = inp.minimapGeoWaterMax.isFinite ? max(0.0, min(1.0, inp.minimapGeoWaterMax)) : 0.0
+            let mgRdAhead = inp.minimapGeoRoadAhead.isFinite ? max(0.0, min(1.0, inp.minimapGeoRoadAhead)) : 0.0
+            let mgLConf = inp.minimapGeoLandConf.isFinite ? max(0.0, min(1.0, inp.minimapGeoLandConf)) : 0.0
 
             // 1. Track R3 rear-peek & Map/Menu fade grace windows so transient screen fades NEVER latch movement or engine!
             if inp.r3Pressed {
@@ -351,21 +375,53 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 : (flowMag >= 0.0085)
             let flowCorrob = !isNonGameplay && !r3RearPeekActive && !inMenuFadeGrace && hasFlow && mmOrStrongFlow && !pureCamPan
 
-            // 4. Sky-Zenith & Water Preliminary Signals (BEV V3.8k #2776 P1 #2: NEVER veto swimming protagonist body via `protagonistStandingVisible`!)
+            // 4. Sky-Zenith & Dry-Concrete Minimap Water Veto (`#2776 P1 #2` + BEV V3.8l `#2810 P0 #2`):
+            //   - NEVER veto real ocean swimming via `protagonistStandingVisible`!
+            //   - HARD VETO dry city pavement (`waterFrac < 0.03 && mgWatMax <= 0.01 && mgRdAhead >= 0.50 && mgLConf >= 0.70`) without swim OCR!
             let skyZenithNotWater = (physPitchDeg >= 10.0) || (clearC <= 0.15) || (skyF >= 0.55 && waterF < 0.05)
-            let strongWaterEntry = !isNonGameplay && !inp.isOnFootNpcPrompt && !skyZenithNotWater
+            let dryLandNotWater = !inp.isWaterSwimOcr
+                && (waterF < 0.03)
+                && (mgWatMax <= 0.01)
+                && (mgRdAhead >= 0.50)
+                && (mgLConf >= 0.70)
+            let strongWaterEntry = !isNonGameplay && !inp.isOnFootNpcPrompt && !skyZenithNotWater && !dryLandNotWater
                 && (inp.s1State == .inWater || inp.isWaterSwimOcr || waterF >= 0.65)
 
-            // 5. GPU-Refined Seated-in-Car Truth (`GPU > ML` with 0.45s anti-flicker hysteresis against raw ML `.onFoot` shade/convertible blips!)
-            // BEV V3.8k (#2776 P1 #3): 1..13-frame raw ML `.onFoot` flicker under tree shade or open-top convertible MUST NOT wipe
-            // `physSeatedInCar` or `physEngineActive`, whereas genuine standing exit (`hardOnFootVeto` or >= 0.45s stationary `.onFoot`) clears immediately!
-            let verifiedHighSpeedDriving = (r2 >= 0.25 && l2 < 0.10 && flowMag >= 0.035 && mm >= 3.2 && mot >= 5.5 && !r3RearPeekActive && !inMenuFadeGrace)
-            let hardOnFootVeto = (inp.protagonistStandingVisible || inp.isOnFootNpcPrompt) && !verifiedHighSpeedDriving
+            // 5. GPU-Refined Seated-in-Car Truth (`GPU > ML`, BEV V3.8k `#2776 P1 #3` + BEV V3.8l `#2810 P0 #1`):
+            //   - (1a) `verifiedHighSpeedDriving` accepts `minimapRoadScroll` OR `prevSpeedAbs >= 8.0` (NEVER requires `flowMag >= 0.035` on uniform concrete!).
+            //   - (1b) When already seated in a running car (`wasSeatedInGameplay && physEngineActive`), debounce `protagonistStandingVisible`
+            //          by `>= 0.25s` sustained AND require stationary (`!curMovingNow && prevSpeedAbs < 1.5`) so a 1-frame ML person-box glitch at 23.7 m/s NEVER unseats!
+            //   - (1c) When stationary pinned against a wall (`egoCarVisible && egoCov >= 0.50` & `!protagonistStandingVisible` sustained),
+            //          NEVER drop `physSeatedInCar` after 0.45s so `physStuckPushing` triggers crisp reverse instead of self-ejecting!
+            let prevSpeedAbs = abs(prevSignedSpeedMps)
+            let highSpeedByFlowOrScroll = (r2 >= 0.25 && l2 < 0.10 && mm >= 3.2 && mot >= 5.5 && (flowMag >= 0.035 || minimapRoadScroll))
+            let verifiedHighSpeedDriving = !r3RearPeekActive && !inMenuFadeGrace && (
+                highSpeedByFlowOrScroll || (wasSeatedInGameplay && prevSpeedAbs >= 8.0 && l2 < 0.10)
+            )
+            let alreadySeatedRunning = wasSeatedInGameplay && physEngineActive
+            let curMovingNow = flowCorrob && (minimapRoadScroll || flowMag >= 0.012 || prevSpeedAbs >= 1.5)
+            if inp.protagonistStandingVisible && !verifiedHighSpeedDriving {
+                standingVetoStreakSec += dt
+            } else {
+                standingVetoStreakSec = 0.0
+            }
+            let standingUnseatAllowed: Bool = alreadySeatedRunning
+                ? (standingVetoStreakSec >= 0.25 && !curMovingNow && prevSpeedAbs < 1.5)
+                : inp.protagonistStandingVisible
+            let npcPromptUnseatAllowed: Bool = alreadySeatedRunning
+                ? (inp.isOnFootNpcPrompt && !curMovingNow && prevSpeedAbs < 1.5)
+                : inp.isOnFootNpcPrompt
+            let hardOnFootVeto = (standingUnseatAllowed || npcPromptUnseatAllowed) && !verifiedHighSpeedDriving
             let seatedEvidence = (inp.bevEgoMaskActiveCells >= 60)
                 || (lcVeh >= 0.08)
                 || (nearVehA >= 0.04)
+                || (inp.egoCarVisible && egoCov >= 0.35)
                 || physEngineActive
                 || (wasSeatedInGameplay && pFoot < 0.65)
+            let wallPinnedCarStillVisible = alreadySeatedRunning
+                && inp.egoCarVisible
+                && egoCov >= 0.50
+                && (standingVetoStreakSec < 0.35)
 
             let physSeatedInCar: Bool
             if isNonGameplay {
@@ -384,9 +440,9 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 wasSeatedInGameplay = physSeatedInCar
             } else if wasSeatedInGameplay && inp.s1State == .onFoot {
                 let movingStillInCar = flowCorrob
-                    && (r2 >= 0.20 || inp.bevEgoMaskActiveCells >= 100 || lcVeh >= 0.12)
+                    && (r2 >= 0.20 || inp.bevEgoMaskActiveCells >= 100 || lcVeh >= 0.12 || egoCov >= 0.50)
                     && pFoot < 0.85
-                if movingStillInCar {
+                if movingStillInCar || wallPinnedCarStillVisible {
                     onFootFlickerSec = max(0.0, onFootFlickerSec - dt)
                     physSeatedInCar = true
                 } else {
@@ -404,12 +460,12 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 wasSeatedInGameplay = false
             }
 
-            // 6. GPU-Refined In-Water Truth (`#2776 P1 #2`: gated on `!inp.isOnFootNpcPrompt`, NEVER blocked by swimming protagonist silhouette!)
+            // 6. GPU-Refined In-Water Truth (`#2776 P1 #2` + BEV V3.8l `#2810 P0 #2`: dry city street vetoed; swimming protagonist preserved!)
             let rawWaterSignal = (inp.s1State == .inWater)
                 || (!physSeatedInCar && waterF >= 0.35)
                 || (waterF >= 0.65)
                 || (!physSeatedInCar && inp.isWaterSwimOcr)
-            let physInWater = !isNonGameplay && !inp.isOnFootNpcPrompt && rawWaterSignal && !skyZenithNotWater
+            let physInWater = !isNonGameplay && !inp.isOnFootNpcPrompt && rawWaterSignal && !skyZenithNotWater && !dryLandNotWater
 
             // 7. GPU-Refined Physical Motion & Velocity (HARD overrides phantom ML `s0.egoSpeed`!)
             let l2Only = (l2 >= 0.15 && r2 < 0.05)

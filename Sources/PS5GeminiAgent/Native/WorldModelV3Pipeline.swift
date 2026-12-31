@@ -6030,7 +6030,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             bevBestFwdClearM: bev25cmSnap.bestFwdClearM,
             bevBestRevDir: bev25cmSnap.bestRevDir,
             audioActive: audioSnapshot.active,
-            audioEngineRpm: audioSnapshot.engineRpm
+            audioEngineRpm: audioSnapshot.engineRpm,
+            egoCarVisible: s1.traffic.egoCarVisible,
+            egoCarCoverage: s1.traffic.egoCarCoverage,
+            minimapGeoWaterMax: max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)),
+            minimapGeoRoadAhead: s1.minimapGeo.roadAhead,
+            minimapGeoLandConf: s1.minimapGeo.landConf
         ))
 
         // 6. Pure V3.3 CoreML Neural Policy Output + Pure 60 Hz Perception (0 legacy S0 rules; SF/GF runs in MinimalFSM)
@@ -6510,7 +6515,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             bevBestFwdClearM: shadowBEVSnap.bestFwdClearM,
             bevBestRevDir: shadowBEVSnap.bestRevDir,
             audioActive: audioSnapshot.active,
-            audioEngineRpm: audioSnapshot.engineRpm
+            audioEngineRpm: audioSnapshot.engineRpm,
+            egoCarVisible: s1.traffic.egoCarVisible,
+            egoCarCoverage: s1.traffic.egoCarCoverage,
+            minimapGeoWaterMax: max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)),
+            minimapGeoRoadAhead: s1.minimapGeo.roadAhead,
+            minimapGeoLandConf: s1.minimapGeo.landConf
         ))
         let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         lock.withLock {
@@ -6770,14 +6780,21 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
         let prevBevPitchDeg = Double(metalBEVSensor.currentGridFrame.snapshot.pitchDeg)
         let prevFlowMagForS1: Double = lock.withLock { lastOutput.flowMagMean }
-        // BEV V3.8j (#2647): Detect foreground standing protagonist (`人` box OR SemSeg torso+legs in ego ROI)
-        // independent of `lowerCenterVehFrac` so standing next to a parked car ALWAYS vetoes false `.inVehicle`!
+        let prevTruthForS1 = dynamicTruthRefiner.currentTruth
+        let mgWaterMaxForS1 = max(minimapNav.minimapGeo.waterAhead, max(minimapNav.minimapGeo.waterLeft, minimapNav.minimapGeo.waterRight))
+        let mgRoadAheadForS1 = minimapNav.minimapGeo.roadAhead
+        let mgLandConfForS1 = minimapNav.minimapGeo.landConf
+        // BEV V3.8j (#2647) / V3.8l (#2810): Detect foreground standing protagonist (`人` box OR SemSeg torso+legs in ego ROI)
+        // independent of `lowerCenterVehFrac` — NEVER override at highway speed (`minimapRoadScroll` / `prevPhysSpeedMps >= 8.0`)!
         let protagonistStandingVisible = Self.isStandingProtagonistVisible(
             detections: rawDetections,
             egoPersonFrac: semStats.egoPersonFrac,
             lowerEgoPersonFrac: semStats.lowerEgoPersonFrac
         )
-        let verifiedHighSpeedForEgo = (prevR2ForS1 >= 0.25 && prevL2ForS1 < 0.10 && prevFlowMagForS1 >= 0.035 && minimapDiff >= 3.2 && motionEma >= 5.5)
+        let highSpeedFlowOrScrollForS1 = (prevR2ForS1 >= 0.25 && prevL2ForS1 < 0.10 && minimapDiff >= 3.2 && motionEma >= 5.5
+            && (prevFlowMagForS1 >= 0.035 || (ruleHints.minimapVisible && prevFlowMagForS1 >= 0.0022)))
+        let verifiedHighSpeedForEgo = highSpeedFlowOrScrollForS1
+            || (prevTruthForS1.physSeatedInCar && prevTruthForS1.physSpeedMps >= 8.0 && prevL2ForS1 < 0.10)
         let hardOnFootNow = (protagonistStandingVisible || ruleHints.isOnFootNpcPrompt) && !verifiedHighSpeedForEgo
 
         let excludeEgoProtagonist = hardOnFootNow
@@ -6836,7 +6853,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 l2Norm: prevL2ForS1,
                 cameraPitchDeg: prevBevPitchDeg,
                 skyFrac: semStats.skyFrac,
-                waterFrac: semStats.waterFrac
+                waterFrac: semStats.waterFrac,
+                prevPhysSpeedMps: prevTruthForS1.physSpeedMps,
+                minimapGeoWaterMax: mgWaterMaxForS1,
+                minimapGeoRoadAhead: mgRoadAheadForS1,
+                minimapGeoLandConf: mgLandConfForS1
             )
             if candidate == currentS1State {
                 candidateS1State = nil
@@ -6905,11 +6926,16 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         )
 
         let skyZenithNotWaterNow = (prevBevPitchDeg >= 10.0) || (clearC <= 0.15) || (semStats.skyFrac >= 0.55 && semStats.waterFrac < 0.05)
+        let dryLandNotWaterNow = !ruleHints.isWaterSwimPrompt
+            && (semStats.waterFrac < 0.03)
+            && (mgWaterMaxForS1 <= 0.01)
+            && (mgRoadAheadForS1 >= 0.50)
+            && (mgLandConfForS1 >= 0.70)
         let activeStates: [String] = V3DynamicTruth.sanitizeActiveStates(
             emaProbs: emaProbs,
             judgedState: judgedState,
             hardOnFootNow: hardOnFootNow,
-            skyZenithNotWaterNow: skyZenithNotWaterNow
+            skyZenithNotWaterNow: skyZenithNotWaterNow || dryLandNotWaterNow
         )
 
         // 2. QTE 4-class softmax: ["none", "door_prompt", "lockpick_hotwire", "menu_confirm"]
@@ -7321,7 +7347,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         l2Norm: Double = 0.0,
         cameraPitchDeg: Double = 0.0,
         skyFrac: Double = 0.0,
-        waterFrac: Double = 0.0
+        waterFrac: Double = 0.0,
+        prevPhysSpeedMps: Double = 0.0,
+        minimapGeoWaterMax: Double = 0.0,
+        minimapGeoRoadAhead: Double = 0.0,
+        minimapGeoLandConf: Double = 0.0
     ) -> V3S1State {
         guard probs.count >= 13 else { return .unknown }
         // Priority hierarchy: non-interactive / critical overlays first
@@ -7339,15 +7369,18 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         if overwhelmingMenu || (probs[0] >= 0.52 && !liveGameplayMinimapGuard) || (ruleHints.cvIsPausedMenu && !ruleHints.minimapVisible) { return .menu }
         if probs[10] >= 0.55 { return .inCombat }
 
-        // BEV V3.8j (#2647/#2652): Hard On-Foot Protagonist-Standing & NPC-Interaction OCR Veto against false `.inVehicle`!
-        // Real high-speed forward driving requires active throttle (`r2 >= 0.25, l2 < 0.10`) + genuine road optical flow (`flowMagMean >= 0.035`)
-        // + sustained minimap/motion velocity (`mm >= 3.2, motionEma >= 5.5`): 100% immune to on-foot L2-zoom / camera-pan spikes (`mot=51.5, mm=14.4, flow=0.018, r2=0`)!
+        // BEV V3.8j (#2647/#2652) / V3.8l (#2810): Hard On-Foot Protagonist-Standing & NPC-Interaction OCR Veto against false `.inVehicle`!
+        // High-speed driving accepts `minimapRoadScroll` (`minimapVisible && flowMag >= 0.0022`) OR `prevPhysSpeedMps >= 8.0`
+        // (NEVER requires `flowMag >= 0.035` on uniform sunlit concrete where E329 c02 hit `23.7 m/s` with `flowMag=0.0103`!).
         let mmD = minimapDiff.isFinite ? minimapDiff : 0.0
         let motE = motionEma.isFinite ? motionEma : 0.0
         let flowM = flowMagMean.isFinite ? flowMagMean : 0.0
         let r2N = r2Norm.isFinite ? r2Norm : 0.0
         let l2N = l2Norm.isFinite ? l2Norm : 0.0
-        let verifiedHighSpeedDriving = (r2N >= 0.25 && l2N < 0.10 && flowM >= 0.035 && mmD >= 3.2 && motE >= 5.5)
+        let prevSpd = prevPhysSpeedMps.isFinite ? max(0.0, prevPhysSpeedMps) : 0.0
+        let highSpeedFlowOrScroll = (r2N >= 0.25 && l2N < 0.10 && mmD >= 3.2 && motE >= 5.5
+            && (flowM >= 0.035 || (ruleHints.minimapVisible && flowM >= 0.0022)))
+        let verifiedHighSpeedDriving = highSpeedFlowOrScroll || (wasInVehicle && prevSpd >= 8.0 && l2N < 0.10)
         let hardOnFootVeto = (protagonistStandingVisible || ruleHints.isOnFootNpcPrompt) && !verifiedHighSpeedDriving
 
         // Verified In-Vehicle Guard (Base S1 + Hysteresis + Stage-1 Modular RuleEngine Perception Overrides!)
@@ -7362,14 +7395,23 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         if verifiedInVehicle { return .inVehicle }
         if ruleHints.isOnFootNpcPrompt && !verifiedHighSpeedDriving { return .onFoot }
 
-        // Verified In-Water Guard (Fixes SegFormer 0-water class while blocking dry-wall/street & sky-zenith FPs!):
-        // BEV V3.8j (#2652): Looking UP (`cameraPitchDeg >= +10°`), zero-depth blue sky (`depthClearanceCenter <= 0.15`),
-        // or sky-dominated frame (`skyFrac >= 0.55 && waterFrac < 0.05`) is NEVER ocean water!
+        // Verified In-Water Guard (Fixes SegFormer 0-water class while blocking dry-wall/street, sky-zenith, & dry-concrete minimap FPs!):
+        // BEV V3.8j (#2652) + V3.8l (#2810): Sky zenith (`camPitch>=10°` / `depth<=0.15` / `sky>=0.55 & water<0.05`)
+        // OR dry city pavement (`waterFrac<0.03 && mgWaterMax<=0.01 && mgRoadAhead>=0.50 && mgLandConf>=0.70` w/o swim OCR) is NEVER ocean water!
         let camPitch = cameraPitchDeg.isFinite ? cameraPitchDeg : 0.0
         let skyF = skyFrac.isFinite ? skyFrac : 0.0
         let waterF = waterFrac.isFinite ? waterFrac : 0.0
+        let mgWatMax = minimapGeoWaterMax.isFinite ? max(0.0, min(1.0, minimapGeoWaterMax)) : 0.0
+        let mgRdAhead = minimapGeoRoadAhead.isFinite ? max(0.0, min(1.0, minimapGeoRoadAhead)) : 0.0
+        let mgLConf = minimapGeoLandConf.isFinite ? max(0.0, min(1.0, minimapGeoLandConf)) : 0.0
         let skyZenithNotWater = (camPitch >= 10.0) || (depthClearanceCenter <= 0.15) || (skyF >= 0.55 && waterF < 0.05)
+        let dryLandNotWater = !ruleHints.isWaterSwimPrompt
+            && (waterF < 0.03)
+            && (mgWatMax <= 0.01)
+            && (mgRdAhead >= 0.50)
+            && (mgLConf >= 0.70)
         if !skyZenithNotWater
+            && !dryLandNotWater
             && probs[5] >= 0.72
             && waterSustainedFrames >= 5
             && roadFrac < 0.06
