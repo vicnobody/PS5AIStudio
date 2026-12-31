@@ -86,13 +86,31 @@ public struct FlashOccOverlayApplyStats: Sendable, Equatable {
     public let carCells: Int
     public let poleCells: Int
     public let aneMs: Double
+    public let ceilingSuppressedCells: Int
+
+    public init(
+        applied: Bool,
+        stripeCells: Int,
+        carCells: Int,
+        poleCells: Int,
+        aneMs: Double,
+        ceilingSuppressedCells: Int = 0
+    ) {
+        self.applied = applied
+        self.stripeCells = stripeCells
+        self.carCells = carCells
+        self.poleCells = poleCells
+        self.aneMs = aneMs
+        self.ceilingSuppressedCells = ceilingSuppressedCells
+    }
 
     public static let inactive = FlashOccOverlayApplyStats(
         applied: false,
         stripeCells: 0,
         carCells: 0,
         poleCells: 0,
-        aneMs: 0.0
+        aneMs: 0.0,
+        ceilingSuppressedCells: 0
     )
 }
 
@@ -1538,7 +1556,11 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         maxYawDeltaDeg: Double = 25.0,
         suppressObstaclesOnConfirmedRoad: Bool = false,
         topDownOrSteepPitch: Bool = false,
-        isOnFoot: Bool = false
+        isOnFoot: Bool = false,
+        sharpDepth: SharpDepthM4V2Snapshot? = nil,
+        pitchRad: Double = 0.0,
+        vHorPx: Double = 144.0 * 0.41,
+        sharpCamHeightM: Double? = nil
     ) -> FlashOccOverlayApplyStats {
         guard overlay.allOutputsFinite,
               compact.count == V3MetalBEVOccupancySensor.gridCells,
@@ -1599,6 +1621,7 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
         var appliedStripes = 0
         var appliedCars = 0
         var appliedPoles = 0
+        var ceilingSuppressed = 0
 
         if stationaryFast {
             for cell in overlay.cells {
@@ -1615,12 +1638,28 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
                 let idx = r * V3MetalBEVOccupancySensor.gridW + c
                 if compact[idx] >= 48 { continue }
                 if hasPar && parallaxMask[idx] >= 90 { continue }
+                let cellLat = V3MetalBEVOccupancySensor.colToLatM(c)
                 if cell.code >= 50 && suppressObstaclesOnConfirmedRoad {
                     // Never stamp neural car/pole ghosts over confirmed live `SEM_ROAD` (`rf >= 0.55` -> `compact >= 26`)
                     // or into occluded unknown shadow behind a closer pillar/wall!
                     if baseCompact[idx] >= 26 { continue }
-                    let cellLat = V3MetalBEVOccupancySensor.colToLatM(c)
                     if isOccludedBehindMetalObstacle(fwdM: cellFwd, latM: cellLat) { continue }
+                }
+                if cell.code >= 50, let sd = sharpDepth {
+                    // SharpDepthM4_V2 Indoor-Garage Ceiling Ghost Suppression (`z_up > 2.10m` or confirmed open corridor below 2.00m!)
+                    if SharpDepthM4V2Sidecar.shouldSuppressFlashOccCell(
+                        fwdM: cellFwd,
+                        latM: cellLat,
+                        zMask: cell.zMask,
+                        snapshot: sd,
+                        pitchRad: pitchRad,
+                        vHorPx: vHorPx,
+                        isOnFoot: isOnFoot,
+                        camHeightM: sharpCamHeightM
+                    ) {
+                        ceilingSuppressed &+= 1
+                        continue
+                    }
                 }
 
                 compact[idx] = cell.code
@@ -1671,10 +1710,25 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
                 let idx = r * V3MetalBEVOccupancySensor.gridW + c
                 if compact[idx] >= 48 { continue }
                 if hasPar && parallaxMask[idx] >= 90 { continue }
+                let cellLat = V3MetalBEVOccupancySensor.colToLatM(c)
                 if cell.code >= 50 && suppressObstaclesOnConfirmedRoad {
                     if baseCompact[idx] >= 26 { continue }
-                    let cellLat = V3MetalBEVOccupancySensor.colToLatM(c)
                     if isOccludedBehindMetalObstacle(fwdM: cellFwd, latM: cellLat) { continue }
+                }
+                if cell.code >= 50, let sd = sharpDepth {
+                    if SharpDepthM4V2Sidecar.shouldSuppressFlashOccCell(
+                        fwdM: cellFwd,
+                        latM: cellLat,
+                        zMask: cell.zMask,
+                        snapshot: sd,
+                        pitchRad: pitchRad,
+                        vHorPx: vHorPx,
+                        isOnFoot: isOnFoot,
+                        camHeightM: sharpCamHeightM
+                    ) {
+                        ceilingSuppressed &+= 1
+                        continue
+                    }
                 }
 
                 compact[idx] = cell.code
@@ -1693,7 +1747,8 @@ public final class FlashOccM4Sidecar: @unchecked Sendable {
             stripeCells: appliedStripes,
             carCells: appliedCars,
             poleCells: appliedPoles,
-            aneMs: overlay.aneMs
+            aneMs: overlay.aneMs,
+            ceilingSuppressedCells: ceilingSuppressed
         )
     }
 

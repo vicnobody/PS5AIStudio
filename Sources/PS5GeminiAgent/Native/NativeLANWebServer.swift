@@ -634,6 +634,12 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     "connecting": model.isConnecting,
                     "aiRunning": model.isAIRunning,
                     "perceptionRunning": model.isPerceptionRunning,
+                    "sharpDepthV2Enabled": model.worldModelV3.sharpDepthV2Enabled,
+                    "activeDepthEngine": model.worldModelV3.activeDepthEngineTag,
+                    "sharpDepthV2Ms": round(out.sharpDepthV2Ms * 1000) / 1000,
+                    "sharpDepthV2Hz": round(model.worldModelV3.sharpDepthV2LiveHz * 100) / 100,
+                    "sharpDepthV2ValidRatio": round(out.sharpDepthV2ValidRatio * 1000) / 1000,
+                    "sharpDepthV2ConfThresh": round(out.sharpDepthV2ConfThresh * 1000) / 1000,
                     "liveControl": model.isLiveControl,
                     "pureTrainingMode": model.isPureTrainingMode,
                     "recordingEpisode": model.isRecordingEpisode,
@@ -978,6 +984,13 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["valid"] = out.valid
                 payload["modelVersion"] = resolvedModelVersion
                 payload["modelDepthVersion"] = model.worldModelV3.modelDepthVersionTag
+                payload["sharpDepthV2Enabled"] = model.worldModelV3.sharpDepthV2Enabled
+                payload["sharpDepthV2Loaded"] = model.worldModelV3.isSharpDepthV2Loaded
+                payload["activeDepthEngine"] = model.worldModelV3.activeDepthEngineTag
+                payload["sharpDepthV2Ms"] = safeFinite(out.sharpDepthV2Ms)
+                payload["sharpDepthV2Hz"] = safeFinite(model.worldModelV3.sharpDepthV2LiveHz)
+                payload["sharpDepthV2ValidRatio"] = safeFinite(out.sharpDepthV2ValidRatio)
+                payload["sharpDepthV2ConfThresh"] = safeFinite(out.sharpDepthV2ConfThresh)
                 payload["egoSpeed"] = safeFinite(out.egoSpeed)
                 payload["closingRateC"] = safeFinite(out.closingRateC)
                 payload["depthCue6"] = safeDepthCue6
@@ -1128,6 +1141,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
             let vlmMapSellOnly = json["vlmMapAndSellOnly"] as? Bool
             let stageLock = json["intentStageLockEnabled"] as? Bool
             let invertPitch = json["invertCameraPitchY"] as? Bool
+            let sharpDepthV2 = json["sharpDepthV2Enabled"] as? Bool
             let rawEngine = (json["worldModelEngine"] as? String) ?? (json["engine"] as? String)
             let parsedEngine = WorldModelEngineSelection.parse(rawEngine)
             if let rawEngine, !rawEngine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, parsedEngine == nil {
@@ -1154,7 +1168,8 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     vlmMapAndSellOnly: vlmMapSellOnly,
                     intentStageLockEnabled: stageLock,
                     invertCameraPitchY: invertPitch,
-                    worldModelEngine: parsedEngine
+                    worldModelEngine: parsedEngine,
+                    sharpDepthV2Enabled: sharpDepthV2
                 )
                 if parsedEngine != nil {
                     // Wait briefly (up to 1.5s) for off-lock hot-swap so response reports resolved activeEngine & fallbackReason immediately.

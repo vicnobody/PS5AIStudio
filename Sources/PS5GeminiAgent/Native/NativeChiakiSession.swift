@@ -561,6 +561,12 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
         self.attachV3H264FrameHandler()
+        let profForSharpDepth = self.computeProfiler
+        self.worldModelV3.setPerceptionRunning(false)
+        self.worldModelV3.setSharpDepthProfilerCallback { ms in
+            profForSharpDepth.record(lane: "ANE", task: "SharpDepth V2", durationMs: ms)
+            profForSharpDepth.tickBlock("sharp_depth_v2")
+        }
 
         if startBackgroundServices {
             let server = NativeLANWebServer(port: 8766, model: self)
@@ -739,7 +745,8 @@ public final class NativePS5StudioModel: ObservableObject {
         vlmMapAndSellOnly: Bool? = nil,
         intentStageLockEnabled: Bool? = nil,
         invertCameraPitchY: Bool? = nil,
-        worldModelEngine: WorldModelEngineSelection? = nil
+        worldModelEngine: WorldModelEngineSelection? = nil,
+        sharpDepthV2Enabled: Bool? = nil
     ) {
         if let v = vlmAssistEnabled { v3VLMAssistEnabled = v }
         if let v = vlmMapAndSellOnly { v3VLMMapAndSellOnly = v }
@@ -749,7 +756,8 @@ public final class NativePS5StudioModel: ObservableObject {
             vlmAssistEnabled: vlmAssistEnabled,
             vlmMapAndSellOnly: vlmMapAndSellOnly,
             intentStageLockEnabled: intentStageLockEnabled,
-            invertCameraPitchY: invertCameraPitchY
+            invertCameraPitchY: invertCameraPitchY,
+            sharpDepthV2Enabled: sharpDepthV2Enabled
         )
         if let eng = worldModelEngine {
             setWorldModelEngine(eng)
@@ -1266,6 +1274,7 @@ public final class NativePS5StudioModel: ObservableObject {
         if !isPerceptionRunning {
             isPerceptionRunning = true
         }
+        worldModelV3.setPerceptionRunning(true)
         errorMessage = nil
         decoder.setAIExtractionEnabled(true)
         worldModelV3.ensureLoadedAsync(projectDir: resolvedProjectDir())
@@ -1297,6 +1306,7 @@ public final class NativePS5StudioModel: ObservableObject {
     public func stopPerception() {
         let wasAIRunning = isAIRunning || minimalFSM.isActive || mapSearchState.isRunning
         isPerceptionRunning = false
+        worldModelV3.setPerceptionRunning(false)
         if wasAIRunning {
             stopAI(cancelMapSearch: true)
             return
@@ -1325,6 +1335,7 @@ public final class NativePS5StudioModel: ObservableObject {
         if !isPerceptionRunning {
             isPerceptionRunning = true
         }
+        worldModelV3.setPerceptionRunning(true)
         guard !isAIRunning else {
             v3FrameGate.lock.withLock {
                 v3FrameGate.autoRunActive = isConnected
@@ -1429,6 +1440,7 @@ public final class NativePS5StudioModel: ObservableObject {
         isAIRunning = false
         // 4-way coupling: stopping AI ALWAYS stops Perception too (0% ANE at rest)!
         isPerceptionRunning = false
+        worldModelV3.setPerceptionRunning(false)
         minimalFSM.stop()
         worldModelV3.setMinimalFSMFullSFTakeoverActive(false)
         minimalFSMLastTickTs = 0

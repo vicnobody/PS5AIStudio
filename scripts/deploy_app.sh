@@ -44,6 +44,16 @@ if [[ -d "$FLASHOCC_MODEL_SRC" ]]; then
   echo "🧠 Bundled FlashOcc-M4 Pure-ANE model into $FLASHOCC_MODEL_DST"
 fi
 
+# SharpDepthM4_V2 (#3034): Bundle Pure-ANE FP16 Metric Depth sidecar model into Contents/Resources/Models when present (CI-safe fallback when absent)
+SHARPDEPTH_MODEL_SRC="$PROJECT_DIR/world_model/v32_geobev/coreml_sharp_depth_v2/SharpDepthM4_V2.mlmodelc"
+SHARPDEPTH_MODEL_DST="$APP_BUNDLE/Contents/Resources/Models/SharpDepthM4_V2.mlmodelc"
+rm -rf "$SHARPDEPTH_MODEL_DST"
+if [[ -d "$SHARPDEPTH_MODEL_SRC" ]]; then
+  mkdir -p "$APP_BUNDLE/Contents/Resources/Models"
+  cp -R "$SHARPDEPTH_MODEL_SRC" "$SHARPDEPTH_MODEL_DST"
+  echo "📐 Bundled SharpDepthM4_V2 Pure-ANE model into $SHARPDEPTH_MODEL_DST"
+fi
+
 BUILD_VER="${PS5_BUILD_VERSION:-v4.0-gpu}"
 BUILD_TS="$(date '+%Y-%m-%d %H:%M')"
 

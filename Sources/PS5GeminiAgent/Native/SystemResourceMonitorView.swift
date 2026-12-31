@@ -639,6 +639,7 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
 
     private static func describeTask(_ task: String) -> (String, String) {
         let lower = task.lowercased()
+        if lower.contains("sharpdepth") { return ("V2 SHARP • SharpDepthM4_V2 Metric Depth (0.8–80m CoreML Pure-ANE)", "depth") }
         if lower.contains("v3 vision") || lower.contains("v2.2 vision") { return ("V3 • VisionV3 編碼器 (Depth + 8類語意 + S1-13 + 車輛偵測 CoreML ANE)", "depth") }
         if lower.contains("v3 worldmodel") || lower.contains("v2.2 worldmodel") || lower.contains("v2.2-final") { return ("V3 • WorldModelV3 世界模型 (RoPE + 32Mem + Policy + Traj5 CoreML ANE)", "yolo") }
         if lower.contains("metal 視覺前處理") { return ("Stage 01b • Metal GPU 視覺前處理 (縮放 + FP16 NCHW + 光流陀螺儀 + 動態偵測)", "depth") }

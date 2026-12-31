@@ -67,7 +67,13 @@ struct V3BEVOccupancyViewportCard: View {
     }
 
     private var depthShortBadge: String {
-        bev.modelDepthVersion.lowercased().contains("dav2") ? "DAV2" : "V31"
+        switch bev.activeDepthEngine {
+        case "V2_SHARP": return "V2 SHARP"
+        case "V1_SHARP": return "V1 SHARP"
+        case "DAV2": return "DAV2"
+        default:
+            return bev.modelDepthVersion.lowercased().contains("dav2") ? "DAV2" : "V31"
+        }
     }
 
     private var borderAccent: Color {
@@ -1130,7 +1136,14 @@ struct V3IntermediateArtifactsStripView: View {
         let route = out.s1.route
         let geo = out.s1.minimapGeo
         let bev = out.bev25cm
-        let depthTag = bev.modelDepthVersion.lowercased().contains("dav2") ? "DAV2" : "V31"
+        let depthTag: String = {
+            switch bev.activeDepthEngine {
+            case "V2_SHARP": return "V2 SHARP"
+            case "V1_SHARP": return "V1 SHARP"
+            case "DAV2": return "DAV2"
+            default: return bev.modelDepthVersion.lowercased().contains("dav2") ? "DAV2" : "V31"
+            }
+        }()
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
@@ -1794,7 +1807,16 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
 
     /// Full 16:9 uncropped Depth preview card (`aspectRatio(16/9, contentMode: .fit)` — ZERO square crop!)
     private func cockpitDepthCard(out: V3PipelineOutput, bev: V3BEV25cmSnapshot, compact: Bool = false) -> some View {
-        let depthTag = bev.modelDepthVersion.lowercased().contains("dav2") ? "DAV2" : "V31"
+        let activeEng = model.worldModelV3.activeDepthEngineTag
+        let depthTag: String = {
+            switch activeEng {
+            case "V2_SHARP": return "V2 SHARP"
+            case "V1_SHARP": return "V1 SHARP"
+            case "DAV2": return "DAV2"
+            default: return bev.modelDepthVersion.lowercased().contains("dav2") ? "DAV2" : "V31"
+            }
+        }()
+        let isSharpV2 = (activeEng == "V2_SHARP")
         let livePreviewFPS = Int(model.worldModelV3.previewRelay.livePreviewFPS.rounded())
         return VStack(alignment: .leading, spacing: compact ? 3.5 : 4.5) {
             HStack(spacing: 3.5) {
@@ -1806,10 +1828,16 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                     .font(.system(size: 7.2, weight: .black, design: .monospaced))
                     .padding(.horizontal, 3.5)
                     .padding(.vertical, 0.5)
-                    .background(Color.cyan.opacity(0.20))
-                    .foregroundColor(.cyan)
+                    .background(isSharpV2 ? Color.mint.opacity(0.24) : Color.cyan.opacity(0.20))
+                    .foregroundColor(isSharpV2 ? .mint : .cyan)
                     .cornerRadius(3)
-                if livePreviewFPS > 0 {
+                if isSharpV2 && bev.sharpDepthV2Active {
+                    Text(String(format: "≥%.2f %.0f%%", bev.sharpDepthV2ConfThresh, bev.sharpDepthV2ValidRatio * 100.0))
+                        .font(.system(size: 7.1, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(.mint)
+                        .lineLimit(1)
+                } else if livePreviewFPS > 0 {
                     Text("\(livePreviewFPS)fps")
                         .font(.system(size: 7.4, weight: .bold, design: .monospaced))
                         .monospacedDigit()
@@ -2163,6 +2191,27 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                 }
 
                 Spacer(minLength: 2)
+
+                let depthBadgeEng = model.worldModelV3.activeDepthEngineTag
+                let depthBadgeTxt: String = {
+                    if depthBadgeEng == "V2_SHARP" {
+                        let hz = Int(model.worldModelV3.sharpDepthV2LiveHz.rounded())
+                        let ms = bev.sharpDepthV2Ms
+                        return (model.isPerceptionRunning && (hz > 0 || ms > 0.1))
+                            ? String(format: "V2S %.0fms/%dHz", ms, hz)
+                            : "V2S 0Hz"
+                    }
+                    return depthBadgeEng
+                }()
+                Text(depthBadgeTxt)
+                    .font(.system(size: compact ? 7.2 : 7.6, weight: .black, design: .monospaced))
+                    .monospacedDigit()
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .background(depthBadgeEng == "V2_SHARP" ? Color.mint.opacity(0.18) : Color.white.opacity(0.08))
+                    .foregroundColor(depthBadgeEng == "V2_SHARP" ? .mint : .secondary)
+                    .cornerRadius(3.5)
+                    .lineLimit(1)
 
                 Text("WD:\(wdCount)")
                     .font(.system(size: compact ? 7.5 : 7.9, weight: .black, design: .monospaced))

@@ -2615,6 +2615,14 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         return nil
     }
 
+    /// Convenience forwarding accessors for SharpDepthM4_V2 Pure-ANE metric depth telemetry (`#3034`).
+    public var sharpDepthV2Active: Bool { bev25cm.sharpDepthV2Active }
+    public var activeDepthEngine: String { bev25cm.activeDepthEngine }
+    public var sharpDepthV2Ms: Double { bev25cm.sharpDepthV2Ms }
+    public var sharpDepthV2Hz: Double { bev25cm.sharpDepthV2Hz }
+    public var sharpDepthV2ValidRatio: Double { bev25cm.sharpDepthV2ValidRatio }
+    public var sharpDepthV2ConfThresh: Double { bev25cm.sharpDepthV2ConfThresh }
+
     /// Convenience forwarding accessors for V3.3/V4.0 exogenous physics & action-chunking telemetry (`s0`).
     public var egoSpeed: Double { s0.egoSpeed }
     public var closingRateC: Double { s0.closingRateC }
@@ -3803,12 +3811,61 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private let metalLaneSensor = V3MetalLaneCurbSensor()
     private let metalBEVSensor = V3MetalBEVOccupancySensor()
     private let flashOccSidecar = FlashOccM4Sidecar()
+    private let sharpDepthSidecar = SharpDepthM4V2Sidecar()
+    private var sharpDepthV2EnabledFlag: Bool = true
     private var lastBEVRadarPublishTs: TimeInterval = 0
     private var trafficTracker = V3TrafficTracker()
 
     /// Whether the BEV V3.8a Pure-ANE FlashOcc-M4 sidecar model is loaded and active (`0%` Metal GPU).
     public var isFlashOccSidecarLoaded: Bool {
         flashOccSidecar.isLoaded
+    }
+
+    /// Whether `SharpDepthM4_V2` Pure-ANE metric depth sidecar is enabled (`true` by default; seamless V1_SHARP/DAV2 fallback when `false`).
+    public var sharpDepthV2Enabled: Bool {
+        get { lock.withLock { sharpDepthV2EnabledFlag } }
+        set {
+            lock.withLock { sharpDepthV2EnabledFlag = newValue }
+            if !newValue {
+                sharpDepthSidecar.reset()
+            }
+        }
+    }
+
+    /// Whether `SharpDepthM4_V2.mlmodelc` is loaded on Pure-ANE (`0%` Metal GPU).
+    public var isSharpDepthV2Loaded: Bool {
+        sharpDepthSidecar.isLoaded
+    }
+
+    /// Active canonical depth engine tag (`"V2_SHARP"` / `"V1_SHARP"` / `"DAV2"` / `"V31"`).
+    public var activeDepthEngineTag: String {
+        let (enabled, baseVer) = lock.withLock { (sharpDepthV2EnabledFlag, loadedModelDepthVersionTag) }
+        if enabled && sharpDepthSidecar.isLoaded {
+            return "V2_SHARP"
+        }
+        let low = baseVer.lowercased()
+        if low.contains("v1_sharp") || low.contains("sharp") { return "V1_SHARP" }
+        if low.contains("dav2") { return "DAV2" }
+        return "V31"
+    }
+
+    public var sharpDepthV2LiveHz: Double {
+        guard sharpDepthV2Enabled else { return 0.0 }
+        return sharpDepthSidecar.liveHz
+    }
+
+    public var sharpDepthV2LatestSnapshot: SharpDepthM4V2Snapshot? {
+        guard sharpDepthV2Enabled else { return nil }
+        return sharpDepthSidecar.latestSnapshot
+    }
+
+    /// Strictly gates `SharpDepthM4_V2` Pure-ANE sidecar on `perceptionRunning` (`false` -> 0 Hz / 0% ANE!).
+    public func setPerceptionRunning(_ running: Bool) {
+        sharpDepthSidecar.setPerceptionAllowed(running)
+    }
+
+    public func setSharpDepthProfilerCallback(_ callback: ((Double) -> Void)?) {
+        sharpDepthSidecar.setOnInferenceComplete(callback)
     }
 
     /// Latest 48x48 25cm Dual-Layer BEV Occupancy grid + shadow summary for `/api/v3/bev25cm` & Dashboard Radar.
@@ -4427,6 +4484,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
         let v41Base = preferredBase("v41_trained/coreml_v41")
         let v40Base = preferredBase("v40_trained/coreml_v40")
+        let v33SharpV1Base = preferredBase("v33_trained/coreml_v33_depth_sharp_v1")
         let v33DepthV2Base = preferredBase("v33_trained/coreml_v33_depth_v2")
         let v33Base = preferredBase("v33_trained/coreml_v33")
         let v31Base = preferredBase("v31_trained/coreml_v31")
@@ -4434,6 +4492,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         func detectDepthVersion(for visURL: URL?) -> String {
             guard let visURL else { return "v31_baseline" }
             let low = visURL.path.lowercased()
+            if low.contains("depth_sharp_v1") || low.contains("v1_sharp") || low.contains("sharp_v1") {
+                return "v1_sharp"
+            }
             if low.contains("coreml_v33_depth_v2") || low.contains("depth_v2") || low.contains("depthv2") || low.contains("dav2") {
                 return "dav2_distilled_v2"
             }
@@ -4469,11 +4530,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let foundB1 = b1Candidates.first(where: { fm.fileExists(atPath: $0.path) })
             let foundB3 = b3Candidates.first(where: { fm.fileExists(atPath: $0.path) })
             let visName = manifest?.visionModel ?? "VisionV31_ConvNeXtFemto.mlmodelc"
-            // BEV V3 Pillar #4 optional hook: prefer `world_model/v33_trained/coreml_v33_depth_v2/` when present,
-            // falling back seamlessly to bundle-local / `coreml_v33/` / `coreml_v31/`.
+            // BEV V3 Pillar #4 + Red-Team R1 P1 #2 (`#3040`): Keep calibrated `coreml_v33_depth_v2/` (`DAV2`, 1.33x) FIRST
+            // so `V3TrafficTracker`/`depthCue6` keep exact calibrated disparity AND `sharpDepthV2Enabled == false` falls back
+            // 100% unchanged to legacy `DAV2` (`#3037`); fall back to `coreml_v33_depth_sharp_v1/` (`V1_SHARP`) only if `depth_v2` is absent!
             let visCandidates = [
                 v33DepthV2Base.appendingPathComponent("VisionV31_ConvNeXtFemto_DepthV2.mlmodelc", isDirectory: true),
                 v33DepthV2Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true),
+                v33SharpV1Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true),
                 base.appendingPathComponent(visName, isDirectory: true),
                 v40Base.appendingPathComponent(visName, isDirectory: true),
                 v33Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true),
@@ -4645,6 +4708,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let v50AltBase = preferredBase("v50_trained/coreml_v50")
         let v41Base = preferredBase("v41_trained/coreml_v41")
         let v40Base = preferredBase("v40_trained/coreml_v40")
+        let v33SharpV1Base = preferredBase("v33_trained/coreml_v33_depth_sharp_v1")
         let v33DepthV2Base = preferredBase("v33_trained/coreml_v33_depth_v2")
         let v33Base = preferredBase("v33_trained/coreml_v33")
         let v31Base = preferredBase("v31_trained/coreml_v31")
@@ -4658,6 +4722,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             ]
             if let found = depthV2Cands.first(where: { fm.fileExists(atPath: $0.path) }) {
                 return (found, "dav2_distilled_v2")
+            }
+            let sharpV1Cand = v33SharpV1Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true)
+            if fm.fileExists(atPath: sharpV1Cand.path) {
+                return (sharpV1Cand, "v1_sharp")
             }
             return (fallback, "v31_baseline")
         }
@@ -5013,6 +5081,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         if committed {
             // BEV V3.8a: Load optional Pure-ANE FP16 FlashOcc-M4 sidecar asynchronously (0% Metal GPU, CI-safe graceful fallback!)
             flashOccSidecar.loadAsyncIfAvailable(projectDir: projectDir)
+            // SharpDepthM4_V2 (#3034): Load Pure-ANE FP16 metric depth sidecar asynchronously (0% Metal GPU, CI-safe fallback!)
+            sharpDepthSidecar.loadAsyncIfAvailable(projectDir: projectDir)
             let fbTag = runtimeFallbackReason.map { " fallback=\($0)" } ?? ""
             print("[WorldModelV3Pipeline] ✅ Loaded \(resolved.modelVersion) [\(resolved.latentSpaceId)] (\(resolved.visionURL.lastPathComponent) + \(resolved.worldModelURL.lastPathComponent), \(computeUnitsLabel), 0% GPU, depth_cue=\(expectsDepthCue), audio_feat8=\(expectsAudioFeat8), nav_cond=\(expectsNavCond8), singlePedal=\(usesSingleAxisPedal), prev_z_jepa=\(expectsPrevZJepa), v4Heads=\(hasV4Heads), tempSkill=\(loadedTempSkill), \(parsedBank.count) intents)\(fbTag)")
         }
@@ -5069,6 +5139,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             metalLaneSensor.resetCache()
             metalBEVSensor.reset()
             flashOccSidecar.reset()
+            sharpDepthSidecar.reset()
             lastBEVRadarPublishTs = 0
             metalVisionPreprocessor.resetCache()
             lastProcessedFrameKey = 0
@@ -5201,12 +5272,17 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         vlmAssistEnabled: Bool? = nil,
         vlmMapAndSellOnly: Bool? = nil,
         intentStageLockEnabled: Bool? = nil,
-        invertCameraPitchY: Bool? = nil
+        invertCameraPitchY: Bool? = nil,
+        sharpDepthV2Enabled: Bool? = nil
     ) {
         lock.withLock {
             if let v = vlmAssistEnabled { vlmAssistEnabledFlag = v }
             if let v = vlmMapAndSellOnly { vlmMapAndSellOnlyFlag = v }
             if let v = invertCameraPitchY { invertCameraPitchYFlag = v }
+            if let v = sharpDepthV2Enabled { sharpDepthV2EnabledFlag = v }
+        }
+        if let v = sharpDepthV2Enabled, !v {
+            sharpDepthSidecar.reset()
         }
         if let v = intentStageLockEnabled {
             planner.intentStageLockEnabled = v
@@ -5251,7 +5327,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "singleAxisPedalEnabled": singlePedal,
             "hasV4Heads": v4Heads,
             "visExpectsPrevZJepa": visPrevJepa,
-            "caps": caps.toDictionary()
+            "caps": caps.toDictionary(),
+            "sharpDepthV2Enabled": sharpDepthV2Enabled,
+            "sharpDepthV2Loaded": sharpDepthSidecar.isLoaded,
+            "activeDepthEngine": activeDepthEngineTag
         ]
         if let fbReason, !fbReason.isEmpty {
             dict["fallbackReason"] = fbReason
@@ -5480,6 +5559,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
         let stageAudit = planner.stageAuditSnapshot()
         let stageLockOn = planner.intentStageLockEnabled
+        let sharpSnapNow = sharpDepthV2LatestSnapshot
+        let sharpHzNow = sharpDepthV2LiveHz
         var dict: [String: Any] = [
             "ready": isLoaded,
             "isLoading": isLoading,
@@ -5488,6 +5569,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "appBuildBadge": AppBuildInfo.badgeText,
             "modelVersion": modelVersionTag,
             "modelDepthVersion": modelDepthVersionTag,
+            "sharpDepthV2Enabled": sharpDepthV2Enabled,
+            "sharpDepthV2Loaded": sharpDepthSidecar.isLoaded,
+            "activeDepthEngine": activeDepthEngineTag,
+            "sharpDepthV2Ms": ((sharpSnapNow?.latencyMs ?? out.bev25cm.sharpDepthV2Ms) * 1000.0).rounded() / 1000.0,
+            "sharpDepthV2Hz": (sharpHzNow * 100.0).rounded() / 100.0,
+            "sharpDepthV2ValidRatio": ((sharpSnapNow?.validRatio ?? out.bev25cm.sharpDepthV2ValidRatio) * 1000.0).rounded() / 1000.0,
+            "sharpDepthV2ConfThresh": (Double(sharpSnapNow?.appliedConfThresh ?? Float(out.bev25cm.sharpDepthV2ConfThresh)) * 1000.0).rounded() / 1000.0,
             "isV3": isV3ModelLoaded,
             "worldModelEngine": engTuple.0,
             "requestedEngine": engTuple.0,
@@ -6056,6 +6144,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let isWantedNow = s1.isWanted || s1.activeStates.contains("is_wanted")
             let hasWaterGeoNow = ((max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)) >= 0.25 && s1.minimapGeo.landConf < 0.80) || s1.waterFrac >= 0.08)
             let latestFlashOverlay = flashOccSidecar.latestOverlay
+            let sharpEnabledNow = sharpDepthV2Enabled
+            let latestSharpSnap = sharpEnabledNow ? sharpDepthSidecar.latestFreshSnapshot(nowTs: nowTs) : nil
+            let sharpHzNow = sharpEnabledNow ? sharpDepthSidecar.liveHz : 0.0
+            let activeDepthEngNow = activeDepthEngineTag
             let snap = metalBEVSensor.update(
                 depthArr: depthArrNow,
                 semArr: semArrNow,
@@ -6101,7 +6193,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     topDownActive: metalBEVSensor.currentGridFrame.snapshot.topDownActive,
                     hasDoorUnlockOcr: ruleHints.isKeyClonerDoorMenu || ruleHints.isLockedDoorPrompt
                 ),
-                fsmPlannedPath: currentEffectiveFSMPlannedPath(nowTs: nowTs)
+                fsmPlannedPath: currentEffectiveFSMPlannedPath(nowTs: nowTs),
+                sharpDepthSnapshot: latestSharpSnap,
+                sharpDepthHz: sharpHzNow,
+                activeDepthEngine: activeDepthEngNow
             )
             // BEV V3.8a/V3.8e: Non-blocking ~10 Hz Pure-ANE submission fed with BEV V3.8e's exact visual-gyro yaw, speed & on-foot mode (0% GPU!)
             let bevPoseNow = metalBEVSensor.currentEgoWorldPose
@@ -6114,6 +6209,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 nowTs: nowTs,
                 isOnFoot: snap.isOnFootMode
             )
+            if sharpEnabledNow {
+                sharpDepthSidecar.submitIfDue(rgbArray512x288: imgArray, nowTs: nowTs)
+            }
             let has3DSub = previewRelay.hasBEV3DSubscriber
             let has2DSub = previewRelay.hasBEVSubscriber
             if has3DSub || has2DSub {
@@ -6558,6 +6656,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let shadowWanted = s1.isWanted || s1.activeStates.contains("is_wanted")
             let shadowWaterGeo = ((max(s1.minimapGeo.waterAhead, max(s1.minimapGeo.waterLeft, s1.minimapGeo.waterRight)) >= 0.25 && s1.minimapGeo.landConf < 0.80) || s1.waterFrac >= 0.08)
             let latestShadowFlashOverlay = flashOccSidecar.latestOverlay
+            let shadowSharpEnabled = sharpDepthV2Enabled
+            let latestShadowSharp = shadowSharpEnabled ? sharpDepthSidecar.latestFreshSnapshot(nowTs: nowTs) : nil
+            let shadowSharpHz = shadowSharpEnabled ? sharpDepthSidecar.liveHz : 0.0
+            let shadowDepthEng = activeDepthEngineTag
             let snap = metalBEVSensor.update(
                 depthArr: shadowDepthArr,
                 semArr: visOut.featureValue(for: "sem_logits")?.multiArrayValue,
@@ -6601,7 +6703,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     nowTs: nowTs,
                     topDownActive: metalBEVSensor.currentGridFrame.snapshot.topDownActive
                 ),
-                fsmPlannedPath: currentEffectiveFSMPlannedPath(nowTs: nowTs)
+                fsmPlannedPath: currentEffectiveFSMPlannedPath(nowTs: nowTs),
+                sharpDepthSnapshot: latestShadowSharp,
+                sharpDepthHz: shadowSharpHz,
+                activeDepthEngine: shadowDepthEng
             )
             // BEV V3.8a/V3.8e: Non-blocking ~10 Hz Pure-ANE sidecar tick during shadow perception as well!
             let shadowBevPose = metalBEVSensor.currentEgoWorldPose
@@ -6614,6 +6719,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 nowTs: nowTs,
                 isOnFoot: snap.isOnFootMode
             )
+            if shadowSharpEnabled {
+                sharpDepthSidecar.submitIfDue(rgbArray512x288: imgArray, nowTs: nowTs)
+            }
             let has3DSub = previewRelay.hasBEV3DSubscriber
             let has2DSub = previewRelay.hasBEVSubscriber
             if has3DSub || has2DSub {
@@ -12213,7 +12321,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
         guard shouldRender else { return }
 
-        let depArr = visOut.featureValue(for: "depth")?.multiArrayValue
+        let sharpDispArr: MLMultiArray? = sharpDepthV2Enabled
+            ? sharpDepthSidecar.latestFreshSnapshot(nowTs: Date().timeIntervalSinceReferenceDate)?.makeDispCompatMultiArray()
+            : nil
+        let depArr = sharpDispArr ?? visOut.featureValue(for: "depth")?.multiArrayValue
         let semArr = visOut.featureValue(for: "sem_logits")?.multiArrayValue
         let cs = colorSpace
 
