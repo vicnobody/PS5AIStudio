@@ -729,14 +729,35 @@
     return false;
   }
 
+  // FSM v231d (#2807/#2811 E329 c02/c08 dry-concrete false `physInWater=true` belt-and-suspenders guard):
+  // Strict dry city pavement signature: `waterFrac < 0.03 && mgWaterMax <= 0.01 && mgRoadAhead >= 0.50 && mgLandConf >= 0.70`
+  // with ZERO swim HUD OCR (`潛水`/`上浮`/`游泳`). Preserves real ocean swims (`waterFrac >= 0.03` or `mgWaterMax > 0.01`
+  // or swim OCR) and under-bridge tests (`waterFrac === undefined`) 100%!
+  function isStrictDryConcreteWaterVeto(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (detectSwimOcrPrompt(obs)) return false;
+    const hasWf = obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac));
+    if (!hasWf || Number(obs.waterFrac) >= 0.03) return false;
+    const mg = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+    if (!mg) return false;
+    const mgWMax = Math.max(Number(mg.waterAhead) || 0, Number(mg.waterLeft) || 0, Number(mg.waterRight) || 0);
+    const mgRoad = Number(mg.roadAhead) || 0;
+    const mgLand = Number(mg.landConf) || 0;
+    return Boolean(mgWMax <= 0.01 && mgRoad >= 0.50 && mgLand >= 0.70);
+  }
+
   function isInWaterNow(obs, ctx, opts) {
     if (!obs || typeof obs !== "object") return false;
-    // FSM v231 (#2771 — GPU > ML): Authoritative Tier-2 GPU `obs.dynamicTruth.physInWater` overrides raw ML `is_in_water`!
+    // FSM v231 (#2771 — GPU > ML) + FSM v231d (#2807/#2811 E329 c02/c08 dry-concrete guard):
+    // Authoritative Tier-2 GPU `obs.dynamicTruth.physInWater` overrides raw ML `is_in_water`,
+    // with strict dry-concrete belt-and-suspenders veto!
     const dtW = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
     if (dtW && typeof dtW.physInWater === "boolean") {
       const s1W = String(obs.s1 || obs.s1State || "");
       if (s1W === "menu" || s1W === "map" || s1W === "loading" || s1W === "cutscene") return false;
-      return dtW.physInWater === true;
+      if (dtW.physInWater !== true) return false;
+      if (isStrictDryConcreteWaterVeto(obs)) return false;
+      return true;
     }
     const alreadyInSwim = Boolean(opts && opts.alreadyInSwim);
     const stepNumW = ctx ? Number(ctx.stepCount) : NaN;
@@ -4051,6 +4072,37 @@
         };
       }
 
+      // FSM v231d (#2807/#2811 E329 c02/c08): Instant dry-land fast-abort inside `swim_to_shore_sf`!
+      // Immediately abort on tick 0 (`0` seawall_ladder_climb_up / `0` post_swim_inland_sprint ticks!) if GPU
+      // `obs.dynamicTruth.physInWater === false` OR strict dry-concrete signature (`waterFrac < 0.03 &&
+      // mgWaterMax <= 0.01 && mgRoadAhead >= 0.50 && mgLandConf >= 0.70` with NO `潛水`/`上浮`/`游泳` OCR)!
+      const dtSwimPre = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+      const swimOcrFastPre = detectSwimOcrPrompt(obs);
+      const gpuDryFastAbort = Boolean(rev180LeftSec <= 0 && dtSwimPre && dtSwimPre.physInWater === false && !swimOcrFastPre);
+      const concreteDryFastAbort = Boolean(
+        rev180LeftSec <= 0 &&
+        !everSawRealWaterEvidence &&
+        (dtSwimPre !== null || s1 === "in_water") &&
+        isStrictDryConcreteWaterVeto(obs)
+      );
+      if (gpuDryFastAbort || concreteDryFastAbort) {
+        globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
+        globalThis.__SWIM_REENTRY_STREAK__ = 0;
+        globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+        globalThis.__SWIM_REV180_LEFT_SEC__ = 0;
+        globalThis.__SWIM_REV180_PHASEA_SEC__ = 0;
+        globalThis.__SWIM_V_CORNER_TRAP_SEC__ = 0;
+        globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0;
+        return {
+          ok: true,
+          reason: gpuDryFastAbort ? "gpu_dry_land_fast_abort" : "dry_concrete_false_water_fast_abort",
+          reachedLand: true,
+          falseWaterAborted: true,
+          climbsAttempted: climbsAttempted,
+          elapsed: elapsed,
+        };
+      }
+
       // Pit Stop 40 (#640 Fix A — c06_60s.jpg & c07_20s.jpg dark-palm-bush false `s1="in_water"`):
       // Real water ALWAYS displays the bottom-right `潛水 R1` prompt. If `swim_to_shore_sf` runs >= 8.0s
       // with ZERO `潛水 R1` hits, Jason is occluded by dark palm fronds on dry land! Immediately abort swim,
@@ -5317,6 +5369,7 @@
     detectFloodedSubmergedCarNow: detectFloodedSubmergedCarNow,
     markFloodedCarBailoutDone: markFloodedCarBailoutDone,
     isDryLandMinimapVeto: isDryLandMinimapVeto,
+    isStrictDryConcreteWaterVeto: isStrictDryConcreteWaterVeto,
     isDryPoliceBlueFlashWaterVeto: isDryPoliceBlueFlashWaterVeto,
     isInWaterNow: isInWaterNow,
     detectSurvivalInterrupt: detectSurvivalInterrupt,

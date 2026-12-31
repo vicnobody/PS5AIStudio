@@ -39357,6 +39357,143 @@ test("FSM v231c (#2803 — Vic \"先去馬路上\" `pos:bold_exit_to_road`): aft
   }
 });
 
+test("FSM v231d (#2807/#2811 E329 JS Belt-and-Suspenders Guards): (1) 23.7m/s 14ms physSeatedInCar=false glitch emits 0 onfoot_npc_veto & 0 false unseats while stationary confirmed unseat debounces >=0.25s, (2) walk_off_false_vehicle aborts on tick 1 when physSeatedInCar=true & resumes driving, (3) swim_to_shore_sf + isInWaterNow immediately reject dry concrete (wf<0.03, mgW<=0.01, mgRoad>=0.50, landC>=0.70, no swim OCR) & physInWater=false while preserving real ocean swim!", () => {
+  // (1) High-speed 14ms glitch suppressed + stationary 0.25s debounce
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let vetoT = 0, exited = false;
+    for (let i = 0; i < 40; i++) {
+      const glitch = i === 10 || i === 11;
+      const r = h.tick(makeObs({
+        dt: 0.015, s1: "in_vehicle", engineRunning: true, motion: 17.0, minimapDiff: 22.0, minimapGpsConf: 0.9,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.76 },
+        dynamicTruth: {
+          physSeatedInCar: !glitch, physEngineActive: !glitch, physMoving: true, physSpeedMps: glitch ? 4.5 : 23.7,
+          physBestClearM: 18.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: glitch ? "on_foot" : "in_vehicle",
+        },
+      }));
+      if (r.done) { exited = true; break; }
+      if (r.action.tag === "pos:v230_onfoot_npc_veto") vetoT++;
+    }
+    assert.equal(exited, false, "14ms high-speed physSeatedInCar=false glitch MUST NOT unseat");
+    assert.equal(vetoT, 0, "moving GPU car MUST emit 0 onfoot_npc_veto ticks");
+
+    // Stationary 0.25s debounce
+    const hD = createHost({ matcher: () => 0.0 });
+    hD.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let exitAt = -1, exitRes = null;
+    for (let k = 0; k < 20; k++) {
+      const r = hD.tick(makeObs({
+        dt: 0.05, s1: k < 2 ? "in_vehicle" : "on_foot", engineRunning: true, motion: 0.1,
+        dynamicTruth: {
+          physSeatedInCar: k < 2, physEngineActive: k < 2, physMoving: false, physSpeedMps: 0.0,
+          physBestClearM: 7.5, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: k < 2 ? "in_vehicle" : "on_foot",
+        },
+      }));
+      if (r.done) { exitAt = (k - 2 + 1) * 0.05; exitRes = r.result; break; }
+    }
+    assert.equal(exitRes && exitRes.reason, "false_in_vehicle_on_foot");
+    assert.ok(exitAt >= 0.249 && exitAt <= 0.35, `stationary unseat must debounce >=0.25s, got ${exitAt.toFixed(2)}s`);
+  }
+
+  // (2) walk_off_false_vehicle instant tick-1 abort on physSeatedInCar === true
+  {
+    const hW = createHost({
+      matcher: () => 0.0,
+      extraScripts: [`
+        globalThis.__TEST_658_DRV__ = 0;
+        registerSkill("opt_a_toggle_shield", function* () {
+          globalThis.__TEST_658_DRV__++;
+          if (globalThis.__TEST_658_DRV__ === 1) {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:v230_onfoot_npc_veto" };
+            return { ok: true, reason: "false_in_vehicle_on_foot", elapsed: 0.05 };
+          }
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.58, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+          return { ok: true, reason: "slice_complete", elapsed: 0.05 };
+        });
+      `],
+    });
+    hW.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false, maxDriveSlices: 2 });
+    let wkOff = 0, resumed = false;
+    for (let k = 0; k < 20; k++) {
+      const r = hW.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 12.0, minimapGpsConf: 0.9,
+        route: { active: true, destInMinimap: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 14.0,
+          physBestClearM: 16.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:walk_off_false_vehicle") wkOff++;
+      if (hW.sandbox.__TEST_658_DRV__ >= 2 && r.action.tag === "pos:bold_drive_cruise") { resumed = true; break; }
+    }
+    assert.equal(wkOff, 0, `walk_off_false_vehicle MUST emit 0 ticks when physSeatedInCar=true, got ${wkOff}`);
+    assert.equal(resumed, true, "must resume bold driving immediately");
+  }
+
+  // (3) swim_to_shore_sf + isInWaterNow instant dry-concrete & physInWater=false fast-abort + ocean swim preserved!
+  {
+    const hS = createHost({ matcher: () => 0.0 });
+    const S = hS.sandbox.__FSM_SURVIVAL_SF__;
+    const dryConcreteObs = makeObs({
+      dt: 0.05, s1: "in_water", waterFrac: 0.0, roadFrac: 0.45, v3LiveOCRSample: [],
+      minimapGeo: { landConf: 0.93, roadAhead: 1.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.08 },
+      dynamicTruth: { physInWater: true, physSeatedInCar: false, physMoving: true, physSpeedMps: 2.0, refinedS1: "in_water" },
+    });
+    assert.equal(S.isInWaterNow(dryConcreteObs, hS.sandbox.__ctx), false, "dry concrete must veto false physInWater=true");
+
+    hS.start("swim_to_shore_sf", { maxDurationSec: 8.0 });
+    const rDry = hS.tick(dryConcreteObs);
+    assert.equal(rDry.done, true, "swim_to_shore_sf must abort on tick 0 on dry concrete");
+    assert.equal(rDry.result && rDry.result.falseWaterAborted, true);
+
+    const hGpu = createHost({ matcher: () => 0.0 });
+    hGpu.start("swim_to_shore_sf", { maxDurationSec: 8.0 });
+    const rGpu = hGpu.tick(makeObs({
+      dt: 0.05, s1: "in_water", v3LiveOCRSample: [],
+      dynamicTruth: { physInWater: false, physSeatedInCar: false, physMoving: true, physSpeedMps: 1.8, refinedS1: "on_foot" },
+    }));
+    assert.equal(rGpu.done, true, "swim_to_shore_sf must abort on tick 0 when physInWater=false");
+
+    const hOc = createHost({ matcher: () => 0.0 });
+    hOc.start("swim_to_shore_sf", { maxDurationSec: 3.0 });
+    let ocTicks = 0;
+    for (let k = 0; k < 15; k++) {
+      const rOc = hOc.tick(makeObs({
+        dt: 0.05, s1: "in_water", waterFrac: 0.48, roadFrac: 0.0, v3LiveOCRSample: ["潛水"],
+        minimapGeo: { landConf: 0.85, roadAhead: 0.0, waterAhead: 0.80, waterLeft: 0.60, waterRight: 0.50, landBearing: 0.35 },
+        dynamicTruth: { physInWater: true, physSeatedInCar: false, physMoving: true, physSpeedMps: 1.5, refinedS1: "in_water" },
+      }));
+      if (rOc.done) break;
+      if (String(rOc.action.tag || "").includes("swim_to_shore")) ocTicks++;
+    }
+    assert.ok(ocTicks >= 12, `real ocean swim must stay active, got ${ocTicks}`);
+
+    // Mission-level `steal_and_sell_car` + `opt_a_toggle_shield` dry-concrete check (#2815 Red-Team): 0 `swim_to_shore_sf` calls!
+    const hMis = createHost({
+      matcher: () => 0.0,
+      extraScripts: [`
+        globalThis.__TEST_658_SWIM_CALLS__ = 0;
+        registerSkill("swim_to_shore_sf", function* () {
+          globalThis.__TEST_658_SWIM_CALLS__++;
+          return { ok: true, reason: "dry_concrete_false_water_fast_abort", reachedLand: true, falseWaterAborted: true, elapsed: 0 };
+        });
+      `],
+    });
+    hMis.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false });
+    for (let k = 0; k < 25; k++) {
+      const rM = hMis.tick(dryConcreteObs);
+      if (rM.done) break;
+    }
+    assert.equal(hMis.sandbox.__TEST_658_SWIM_CALLS__, 0, `steal_and_sell_car must make 0 swim_to_shore_sf calls on dry concrete, got ${hMis.sandbox.__TEST_658_SWIM_CALLS__}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

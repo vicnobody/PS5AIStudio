@@ -277,7 +277,9 @@
     const dtW = readDynamicTruth(obs);
     if (dtW !== null) {
       if (!obs || obs.s1 === "menu" || obs.s1 === "map") return false;
-      return dtW.physInWater === true;
+      const S_dryDrv = globalThis.__FSM_SURVIVAL_SF__;
+      const dryConcreteDrv = Boolean(S_dryDrv && typeof S_dryDrv.isStrictDryConcreteWaterVeto === "function" && S_dryDrv.isStrictDryConcreteWaterVeto(obs));
+      return Boolean(dtW.physInWater === true && !dryConcreteDrv);
     }
     if (!obs || obs.s1 !== "in_water") return false;
     const hasWf = obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac));
@@ -536,6 +538,8 @@
     let closeRoofCreepSteer = 0.0;
     let closeRoofCreepAttempts = 0;
     let onFootNpcVetoTicks = 0;
+    let onFootNpcVetoSec = 0.0;
+    let everSawGpuSeatedInSlice = Boolean(vehicleConfirmedDriven);
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
     // FSM v231 (#2771) + v231b (#2794/#2796 E328 c03) + v231c (#2803/#2805 Vic "先去馬路上"):
@@ -986,22 +990,40 @@
       // DUTY 3: Seated Entry Debounce (0.35s), Shade Lock & Ambient-RPM Exit
       // =====================================================================
       const ovCellsNow = bev ? readFinite(bev.overheadCells, 0) : 0;
-      // FSM v230p (#2648 #1 — Vic's 23:40 E316 c08 screenshot cure: 24x false `on_foot -> 5. 開車赴噴漆店` L2 aim loops!):
-      // When GTA VI on-foot NPC interaction OCR (`平息`/`警告`/`遊客`/...) or a standing foreground protagonist
-      // (`人 96`) appears without real GPS, IMMEDIATELY zero `l2 = 0, r2 = 0` and return `false_in_vehicle_on_foot`
-      // in `<= 3 ticks (0.05s)` instead of holding `L2 = 32%` for 119 ticks!
+      // FSM v230p (#2648 #1 — Vic's 23:40 E316 c08 screenshot cure: 24x false `on_foot -> 5. 開車赴噴漆店` L2 aim loops!)
+      // + FSM v231d (#2807/#2811 E329 c02 23.7 m/s 14ms false unseat cure):
+      // NEVER fire `pos:v230_onfoot_npc_veto` while GPU proves the car is moving (`physSpeedMps >= 3.0 || physMoving`),
+      // and debounce stationary unseat by REAL elapsed time (`>= 0.25s` once confirmed seated/driven, NEVER 2 60Hz ticks
+      // = 14ms reading 1 vision frame!), while keeping fast `>= 2 ticks && >= 0.08s` exit for unconfirmed stationary entry!
+      if (dynTruth !== null && dynTruth.physSeatedInCar === true) {
+        everSawGpuSeatedInSlice = true;
+      }
+      const gpuMovingNow = Boolean(
+        dynTruth !== null &&
+        dynTruth.physMoving === true &&
+        (dynTruth.physSpeedMps >= 3.0 || everSawGpuSeatedInSlice || vehicleConfirmedDriven)
+      );
       const gpuNotSeatedVetoNow = Boolean(
         dynTruth !== null &&
         dynTruth.physSeatedInCar === false &&
+        !gpuMovingNow &&
         s1 !== "menu" &&
         s1 !== "map" &&
         s1 !== "loading" &&
         s1 !== "cutscene"
       );
-      if (gpuNotSeatedVetoNow || isOnFootFalseInVehicleVeto(obs)) {
+      const npcOnFootVetoNow = Boolean(!gpuMovingNow && isOnFootFalseInVehicleVeto(obs));
+      if (gpuNotSeatedVetoNow || npcOnFootVetoNow) {
         onFootNpcVetoTicks++;
+        onFootNpcVetoSec += dt;
+        const confirmedSeatedInCarNow = Boolean(everSawGpuSeatedInSlice || vehicleConfirmedDriven);
+        const vetoNeedSec = confirmedSeatedInCarNow ? 0.25 : 0.08;
+        const vetoReadyNow = Boolean(
+          (onFootNpcVetoSec + 1e-6) >= vetoNeedSec &&
+          (confirmedSeatedInCarNow || onFootNpcVetoTicks >= 2)
+        );
         globalThis.__FSM_BEV_TARGET__ = null;
-        if (onFootNpcVetoTicks >= 2) {
+        if (vetoReadyNow) {
           clearAllVehicleAndDeadEngineLatches();
           resetMotionStates();
           return buildReturn("false_in_vehicle_on_foot", {
@@ -1020,6 +1042,7 @@
         continue;
       } else {
         onFootNpcVetoTicks = 0;
+        onFootNpcVetoSec = 0.0;
       }
 
       const egoClsPre = (C && typeof C.inspectEgoVehicleClass === "function") ? C.inspectEgoVehicleClass(obs) : null;

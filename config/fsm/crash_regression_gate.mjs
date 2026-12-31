@@ -13669,6 +13669,301 @@ function runFixture70V231cBoldExitToRoad() {
   ]);
 }
 
+// ============================================================================
+// Fixture 71 (FSM v231d #2807/#2811 — Real `E329` JS Belt-and-Suspenders Guards:
+//             1. `v230_driving_supervisor.js:1006` `0.25s` real-time debounce +
+//                `!gpuMovingNow` on `onFootNpcVeto` (`0` false unseats on
+//                `23.7 m/s` `repro_c02_highspeed_false_unseat_eject.json`!),
+//             2. `steal_and_sell_car.js` `pos:walk_off_false_vehicle` instant
+//                tick-1 abort when `obs.dynamicTruth.physSeatedInCar === true`
+//                (`0` ticks of `2.5s` `r2=0` wall-coast!),
+//             3. `skill_survival_sf.js` `isInWaterNow` + `swim_to_shore_sf`
+//                instant dry-land abort on `physInWater === false` OR strict
+//                dry-concrete (`wf<0.03, mgW<=0.01, mgRoad>=0.50, landC>=0.70`,
+//                no swim OCR -> `0` climb/ladder ticks on `repro_c02` & `repro_c08`,
+//                while real ocean swimming stays 100% intact!))
+// ============================================================================
+function runFixture71V231dE329BeltAndSuspenders() {
+  const stats = {
+    c02HighSpeedVetoTicks: 0,
+    c02HighSpeedFalseExits: 0,
+    c02HighSpeedBoldDriveTicks: 0,
+    c02StationaryDebouncedOk: false,
+    walkOffInstantReseatTicks: 99,
+    walkOffResumedDriveOk: false,
+    c02DryWaterIsInWaterHits: 0,
+    c02DryWaterSwimTicks: 0,
+    c02MissionSwimCalls: 0,
+    c08DryWaterIsInWaterHits: 0,
+    c08DryWaterSwimTicks: 0,
+    c08MissionSwimCalls: 0,
+    gpuDryFastAbortTicks: 99,
+    realOceanSwimPreservedOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // Part 71A: Verbatim `E329 c02` (`repro_c02_highspeed_false_unseat_eject.json`, rows 0..270) + stationary 0.25s debounce!
+  {
+    let c02Rows = null;
+    try {
+      const p = "/tmp/e329_diag/repro_c02_highspeed_false_unseat_eject.json";
+      if (fs.existsSync(p)) {
+        const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (parsed && Array.isArray(parsed.rows) && parsed.rows.length >= 250) c02Rows = parsed.rows;
+      }
+    } catch (_) {}
+    const sb = createSandbox();
+    const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 20.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true,
+    });
+    // Replay rows 0..270 (covers [54..55] 23.7m/s 14ms glitch, [145..151] 0.173s stationary blip, and [153] 1f blip!)
+    const nRows = c02Rows ? Math.min(271, c02Rows.length) : 80;
+    for (let i = 0; i < nRows; i++) {
+      const r = c02Rows ? c02Rows[i] : null;
+      const dtR = (c02Rows && i > 0 && Number.isFinite(r.tSec) && Number.isFinite(c02Rows[i - 1].tSec))
+        ? Math.max(0.008, Math.min(0.10, r.tSec - c02Rows[i - 1].tSec)) : 0.016;
+      const obs = r
+        ? Object.assign({}, r, {
+            dt: dtR,
+            s1: r.s1 || r.s1State || "in_vehicle",
+            engineRunning: true,
+            motion: Number(r.motionEma !== undefined ? r.motionEma : (r.motion || 5.0)),
+            bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev || null),
+          })
+        : {
+            dt: 0.015, s1: "in_vehicle", engineRunning: true, motion: 17.6, minimapDiff: 24.0, minimapGpsConf: 0.9,
+            traffic: { egoCarVisible: true, egoCarCoverage: 0.76 },
+            dynamicTruth: {
+              physSeatedInCar: !(i === 54 || i === 55), physEngineActive: !(i === 54 || i === 55),
+              physMoving: true, physSpeedMps: (i === 54 || i === 55) ? 4.5 : 23.7,
+              physBestClearM: 18.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false,
+              physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: (i === 54 || i === 55) ? "on_foot" : "in_vehicle",
+            },
+          };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "false_in_vehicle_on_foot") stats.c02HighSpeedFalseExits++;
+        break;
+      }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (i >= 50 && i <= 60 && act.tag === "pos:v230_onfoot_npc_veto") stats.c02HighSpeedVetoTicks++;
+      if (String(act.tag || "").startsWith("pos:bold_")) stats.c02HighSpeedBoldDriveTicks++;
+    }
+
+    // Genuine stationary unseat (`physSeatedInCar=false, physMoving=false, physSpeedMps=0`) AFTER confirmed seated
+    // MUST wait `>= 0.25s` (NOT exit at `0.10s`!) and THEN cleanly exit `false_in_vehicle_on_foot`!
+    const sbDeb = createSandbox();
+    const gDeb = sbDeb.skills.get("opt_a_toggle_shield")(sbDeb.ctx, {
+      durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true,
+    });
+    let debExitSec = -1, debReason = "";
+    for (let k = 0; k < 20; k++) {
+      const obs = {
+        dt: 0.05, s1: k < 2 ? "in_vehicle" : "on_foot", engineRunning: true, motion: 0.1,
+        dynamicTruth: {
+          physSeatedInCar: k < 2, physEngineActive: k < 2, physMoving: false, physSpeedMps: 0.0,
+          physBestClearM: 7.5, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: k < 2 ? "in_vehicle" : "on_foot",
+        },
+      };
+      sbDeb.ctx.obs = obs;
+      const st = gDeb.next();
+      if (st.done) {
+        debReason = String((st.value && st.value.reason) || "");
+        debExitSec = Number(((k - 2 + 1) * 0.05).toFixed(2));
+        break;
+      }
+      checkActionInvariants(sbDeb.sandbox, sbDeb.ctx, obs, st.value, stats);
+    }
+    stats.c02StationaryDebouncedOk = Boolean(debReason === "false_in_vehicle_on_foot" && debExitSec >= 0.25 && debExitSec <= 0.35);
+  }
+
+  // Part 71B: `steal_and_sell_car.js` `pos:walk_off_false_vehicle` instant tick-1 abort when `physSeatedInCar === true`!
+  {
+    const sbW = createSandbox();
+    let drvCallsW = 0;
+    const origCallW = sbW.ctx.call;
+    sbW.ctx.call = function* (name, cfg) {
+      if (name === "opt_a_toggle_shield") {
+        drvCallsW++;
+        if (drvCallsW === 1) {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:v230_onfoot_npc_veto" };
+          return { ok: true, reason: "false_in_vehicle_on_foot", elapsed: 0.05 };
+        }
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.58, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+        return { ok: true, reason: "slice_complete", elapsed: 0.05 };
+      }
+      return yield* origCallW(name, cfg);
+    };
+    const gW = sbW.skills.get("steal_and_sell_car")(sbW.ctx, {
+      continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false, maxDriveSlices: 2,
+    });
+    let walkOffT = 0;
+    for (let k = 0; k < 25; k++) {
+      // Frame 0: seated driving enters opt_a_toggle_shield -> stub returns false_in_vehicle_on_foot;
+      // Frame 1+: GPU `physSeatedInCar: true` already recovered -> MUST emit 0 walk_off_false_vehicle ticks & resume driving!
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 12.0, minimapGpsConf: 0.90,
+        route: { active: true, destInMinimap: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 14.0,
+          physBestClearM: 16.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      };
+      sbW.ctx.obs = obs;
+      const st = gW.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbW.sandbox, sbW.ctx, obs, st.value, stats);
+      if (act.tag === "pos:walk_off_false_vehicle") walkOffT++;
+      if (drvCallsW >= 2 && act.tag === "pos:bold_drive_cruise") {
+        stats.walkOffResumedDriveOk = true;
+        break;
+      }
+    }
+    stats.walkOffInstantReseatTicks = walkOffT;
+  }
+
+  // Part 71C: Dry-concrete false `physInWater=true` (`repro_c02_dry_concrete_false_water.json` & `repro_c08_dry_concrete_false_water.json`)
+  //           + `gpu_dry_land_fast_abort` + negative control (real ocean swim preserved 100%)!
+  {
+    const dryRepros = [
+      { path: "/tmp/e329_diag/repro_c02_dry_concrete_false_water.json", key: "c02" },
+      { path: "/tmp/e329_diag/repro_c08_dry_concrete_false_water.json", key: "c08" },
+    ];
+    for (const rep of dryRepros) {
+      let rowsD = null;
+      try {
+        if (fs.existsSync(rep.path)) {
+          const parsed = JSON.parse(fs.readFileSync(rep.path, "utf8"));
+          if (parsed && Array.isArray(parsed.rows) && parsed.rows.length >= 20) rowsD = parsed.rows;
+        }
+      } catch (_) {}
+      const fallbackRows = Array.from({ length: 20 }, (_, i) => ({
+        dt: 0.033, s1: "in_water", s1State: "in_water", waterFrac: 0.0, roadFrac: 0.45,
+        minimapGeo: { landConf: 0.93, roadAhead: 1.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.05 },
+        v3LiveOCRSample: [],
+        dynamicTruth: { physInWater: i < 10, physSeatedInCar: false, physMoving: true, physSpeedMps: 2.0, refinedS1: "in_water" },
+      }));
+      const useRows = rowsD || fallbackRows;
+      const sbD = createSandbox();
+      const S = sbD.sandbox.__FSM_SURVIVAL_SF__;
+      for (let i = 0; i < useRows.length; i++) {
+        const r = useRows[i];
+        const obs = Object.assign({}, r, { dt: 0.033, s1: r.s1 || r.s1State || "on_foot" });
+        if (S && typeof S.isInWaterNow === "function" && S.isInWaterNow(obs, sbD.ctx)) {
+          if (rep.key === "c02") stats.c02DryWaterIsInWaterHits++;
+          else stats.c08DryWaterIsInWaterHits++;
+        }
+      }
+      // Also invoke `swim_to_shore_sf` directly starting on the exact `physInWater: true` dry-concrete frame!
+      const watRow = useRows.find((r) => r.dynamicTruth && r.dynamicTruth.physInWater === true) || useRows[0];
+      const sbSw = createSandbox();
+      const gSw = sbSw.skills.get("swim_to_shore_sf")(sbSw.ctx, { maxDurationSec: 8.0 });
+      let swTicksD = 0;
+      for (let k = 0; k < 20; k++) {
+        const obs = Object.assign({}, watRow, { dt: 0.05, s1: "in_water" });
+        sbSw.ctx.obs = obs;
+        const st = gSw.next();
+        if (st.done) break;
+        swTicksD++;
+        checkActionInvariants(sbSw.sandbox, sbSw.ctx, obs, st.value, stats);
+      }
+      if (rep.key === "c02") stats.c02DryWaterSwimTicks = swTicksD;
+      else stats.c08DryWaterSwimTicks = swTicksD;
+
+      // Red-Team R2 (#2815): Mission-level `steal_and_sell_car` replay over ALL verbatim dry-concrete rows MUST make 0 `swim_to_shore_sf` calls!
+      const sbMis = createSandbox();
+      const origCallMis = sbMis.ctx.call;
+      sbMis.ctx.call = function* (name, cfg) {
+        if (name === "swim_to_shore_sf") {
+          if (rep.key === "c02") stats.c02MissionSwimCalls++;
+          else stats.c08MissionSwimCalls++;
+          return { ok: true, reason: "dry_concrete_false_water_fast_abort", reachedLand: true, falseWaterAborted: true, elapsed: 0 };
+        }
+        return yield* origCallMis(name, cfg);
+      };
+      const gMis = sbMis.skills.get("steal_and_sell_car")(sbMis.ctx, {
+        continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false,
+      });
+      for (let i = 0; i < useRows.length; i++) {
+        const r = useRows[i];
+        const obs = Object.assign({}, r, {
+          dt: 0.033, s1: r.s1 || r.s1State || "on_foot",
+          motion: Number(r.motionEma !== undefined ? r.motionEma : (r.motion || 1.5)),
+          bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev || null),
+        });
+        sbMis.ctx.obs = obs;
+        const st = gMis.next();
+        if (st.done) break;
+        checkActionInvariants(sbMis.sandbox, sbMis.ctx, obs, st.value, stats);
+      }
+    }
+
+    // Explicit `physInWater: false` fast-abort even when minimapGeo is absent!
+    const sbGpuDry = createSandbox();
+    const gGpuDry = sbGpuDry.skills.get("swim_to_shore_sf")(sbGpuDry.ctx, { maxDurationSec: 8.0 });
+    let gpuDryT = 0;
+    for (let k = 0; k < 10; k++) {
+      const obs = {
+        dt: 0.05, s1: "in_water", v3LiveOCRSample: [],
+        dynamicTruth: { physInWater: false, physSeatedInCar: false, physMoving: true, physSpeedMps: 1.8, refinedS1: "on_foot" },
+      };
+      sbGpuDry.ctx.obs = obs;
+      const st = gGpuDry.next();
+      if (st.done) break;
+      gpuDryT++;
+    }
+    stats.gpuDryFastAbortTicks = gpuDryT;
+
+    // Negative control: REAL ocean swim (`physInWater=true, waterFrac=0.48, mgWater=(0.8,0.6,0.5)`) MUST NOT abort!
+    const sbOcean = createSandbox();
+    const gOcean = sbOcean.skills.get("swim_to_shore_sf")(sbOcean.ctx, { maxDurationSec: 3.0 });
+    let oceanSwimTicks = 0;
+    for (let k = 0; k < 20; k++) {
+      const obs = {
+        dt: 0.05, s1: "in_water", waterFrac: 0.48, roadFrac: 0.0, v3LiveOCRSample: ["潛水"],
+        minimapGeo: { landConf: 0.85, roadAhead: 0.0, waterAhead: 0.80, waterLeft: 0.60, waterRight: 0.50, landBearing: 0.35 },
+        dynamicTruth: { physInWater: true, physSeatedInCar: false, physMoving: true, physSpeedMps: 1.5, refinedS1: "in_water" },
+      };
+      sbOcean.ctx.obs = obs;
+      const st = gOcean.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbOcean.sandbox, sbOcean.ctx, obs, st.value, stats);
+      if (String(act.tag || "").indexOf("swim_to_shore") >= 0) oceanSwimTicks++;
+    }
+    stats.realOceanSwimPreservedOk = oceanSwimTicks >= 15;
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture71V231dE329BeltAndSuspenders();
+  evaluateGate("71", "FSM v231d E329 0.25s unseat + walkoff + dry water", m, [
+    ["c02HighSpeedVetoTicks == 0", m.c02HighSpeedVetoTicks === 0, `got ${m.c02HighSpeedVetoTicks}`],
+    ["c02HighSpeedFalseExits == 0", m.c02HighSpeedFalseExits === 0, `got ${m.c02HighSpeedFalseExits}`],
+    ["c02HighSpeedBoldDriveTicks >= 50", m.c02HighSpeedBoldDriveTicks >= 50, `got ${m.c02HighSpeedBoldDriveTicks}`],
+    ["c02StationaryDebouncedOk == true", m.c02StationaryDebouncedOk === true, `got ${m.c02StationaryDebouncedOk}`],
+    ["walkOffInstantReseatTicks == 0", m.walkOffInstantReseatTicks === 0, `got ${m.walkOffInstantReseatTicks}`],
+    ["walkOffResumedDriveOk == true", m.walkOffResumedDriveOk === true, `got ${m.walkOffResumedDriveOk}`],
+    ["c02DryWaterIsInWaterHits == 0", m.c02DryWaterIsInWaterHits === 0, `got ${m.c02DryWaterIsInWaterHits}`],
+    ["c02DryWaterSwimTicks == 0", m.c02DryWaterSwimTicks === 0, `got ${m.c02DryWaterSwimTicks}`],
+    ["c02MissionSwimCalls == 0", m.c02MissionSwimCalls === 0, `got ${m.c02MissionSwimCalls}`],
+    ["c08DryWaterIsInWaterHits == 0", m.c08DryWaterIsInWaterHits === 0, `got ${m.c08DryWaterIsInWaterHits}`],
+    ["c08DryWaterSwimTicks == 0", m.c08DryWaterSwimTicks === 0, `got ${m.c08DryWaterSwimTicks}`],
+    ["c08MissionSwimCalls == 0", m.c08MissionSwimCalls === 0, `got ${m.c08MissionSwimCalls}`],
+    ["gpuDryFastAbortTicks == 0", m.gpuDryFastAbortTicks === 0, `got ${m.gpuDryFastAbortTicks}`],
+    ["realOceanSwimPreservedOk == true", m.realOceanSwimPreservedOk === true, `got ${m.realOceanSwimPreservedOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -13814,6 +14109,8 @@ for (const r of results) {
     detail = `v231bR2 lp[jit=${m.jitterSurvivedOk}/${m.qte2JitterSurvivedOk}(sw=${m.jitterSweepTicks},h=${m.jitterHoldTicks},step<=${m.maxCoarseStepDeg}deg),run=${m.runawaySpinAbortReason}@${m.runawaySpinAbortSec}s,hy=${m.horizYawSpinAbortReason}@${m.horizYawSpinAbortSec}s,w=${m.qte1WaitElapsedSec}s/${m.qte2WaitElapsedSec}s/late=${m.qte1LateRingSolvedOk},noBnc=${m.activeRingNoBounceOk}] rst[c=${m.failCancelCircleTicks}/${m.failCancelQte2CircleTicks},bl=${m.failBlacklistTtlSec}s(dr=${m.failBlacklistDeadReckonedBehindOk},b2=${m.newCarBAheadFastAcquireTicks}t,pr=${m.failNearRemPrunedOk}/kp=${m.failFarRemKeptOk}),clr=${m.failClearedNearDoorOk}/${m.failClearedBeaconOk},wk=${m.failResetWalkTicks},rd=${m.blacklistedCarRedockCount},carB=${m.acquiredDifferentCarOk},wf=${m.waterfrontResetSafeOk}] e328[c08=${m.e328C08IdleTicks}/${m.e328C08SearchTicks},c03flp=${m.e328C03FenceSignFlips},lx=${m.e328C03FenceMaxAbsLx},rev=${m.e328C03FenceEscalatedRevSec}s,rst=${m.e328C03FenceCleanResetOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "70") {
     detail = `v231cR2 c03[ex=${m.c03ExitRoadTicks}t,r2>=${m.c03ExitMinR2},flp=${m.c03ExitRevFlips}] sl12[ex=${m.c03Sliced12sExitRoadTicks}t,flp=${m.c03Sliced12sRevFlips},lx=${m.c03Sliced12sMaxAbsLx},rev=${m.c03Sliced12sMaxBurstSec}s,rst=${m.c03Sliced12sFreshResetOk}] synth[ex=${m.synthExitTicks}t,r2=${m.synthExitMinR2}..${m.synthExitMaxR2},lx=${m.synthExitMeanLxTowardRoad},gps=${m.synthHandedBackToGpsOk}@${m.synthHandoffCleanSec}s] cap=${m.lotCapExitSec}s bay[hj=${m.bayHomingHijackTicks},hom=${m.bayHomingTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "71") {
+    detail = `v231dR2 c02[v=${m.c02HighSpeedVetoTicks},ex=${m.c02HighSpeedFalseExits},drv=${m.c02HighSpeedBoldDriveTicks},deb=${m.c02StationaryDebouncedOk}] wkOff[t=${m.walkOffInstantReseatTicks},res=${m.walkOffResumedDriveOk}] dryW[c02=${m.c02DryWaterIsInWaterHits}/${m.c02DryWaterSwimTicks}/m=${m.c02MissionSwimCalls},c08=${m.c08DryWaterIsInWaterHits}/${m.c08DryWaterSwimTicks}/m=${m.c08MissionSwimCalls},gpu=${m.gpuDryFastAbortTicks},oc=${m.realOceanSwimPreservedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
