@@ -178,6 +178,7 @@ def _build_lite(d: Dict[str, Any]) -> Dict[str, Any]:
         "connecting": bool(d.get("connecting", False)),
         "webLiveEnabled": bool(d.get("webLiveEnabled", True)),
         "aiRunning": bool(d.get("aiRunning", False)),
+        "perceptionRunning": bool(d.get("perceptionRunning", False)),
         "vlmTuningActive": vlm_tuning_active,
         "mapSearchRunning": map_search_running,
         "mapSearchPhaseZh": str(ms.get("phaseZh") or ""),
@@ -271,7 +272,7 @@ def _build_v22_tree(d: Dict[str, Any], v22: Dict[str, Any]) -> Dict[str, Any]:
     lcr = v22.get("depthClearanceLCR") or [0.85, 0.85, 0.85]
     lcr_txt = f"L{round(lcr[0]*100)}/C{round(lcr[1]*100)}/R{round(lcr[2]*100)}%"
 
-    is_running = bool(v22.get("aiRunning")) or bool(v22.get("fsdHudEnabled")) or vis_hz > 0
+    is_running = bool(v22.get("aiRunning")) or bool(v22.get("perceptionRunning")) or vis_hz > 0
     is_drv = s1_state == "in_vehicle" and is_running
     is_foot = (s1_state != "in_vehicle") and is_running
     is_qte = str(v22.get("s1QTE") or "none") != "none" or qte_hz > 0
@@ -842,6 +843,7 @@ async def _poll_upstream_loop() -> None:
                     "connected": False,
                     "connecting": False,
                     "aiRunning": False,
+                    "perceptionRunning": False,
                     "decisionSource": "💤 PS5 AI Studio App 未啟動（點「連線」自動背景喚醒）",
                 }
                 _cached_ts = time.time()
@@ -1775,6 +1777,7 @@ def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> 
         "modelVersion": str(v3.get("modelVersion") or "V3.3-FlowWarp-PhysRisk"),
         "connected": bool(v3.get("connected", raw_status.get("connected", False))),
         "aiRunning": ai_on,
+        "perceptionRunning": bool(v3.get("perceptionRunning", raw_status.get("perceptionRunning", False))),
         "controlOwner": control_owner,
         "fsmOverride": fsm_ov,
         "selfPerception": {
@@ -2434,6 +2437,7 @@ def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]
             "online": _upstream_online,
             "connected": bool(v3_data.get("connected", raw_status.get("connected", False))),
             "aiRunning": bool(v3_data.get("aiRunning", raw_status.get("aiRunning", False))),
+            "perceptionRunning": bool(v3_data.get("perceptionRunning", raw_status.get("perceptionRunning", False))),
             "s1State": str(v3_data.get("s1State") or "-"),
             "motionEma": round(float(v3_data.get("motionEma") or 0.0), 2),
             "gpsDetected": bool(v3_data.get("gpsDetected", False)),
@@ -2561,6 +2565,43 @@ async def api_v3_fsm_lamps() -> JSONResponse:
 @app.get("/api/v22/status")
 async def api_v3_status() -> Response:
     return await _cached_upstream_get("v3_status", "/api/v3/status", 0.060, "application/json", timeout=1.8, empty_204=False)
+
+
+@app.post("/api/v3/perception/start")
+@app.post("/api/v3/perception/stop")
+@app.post("/api/v3/fsm/stop")
+async def api_v3_perception_or_fsm_control(request: Request) -> Response:
+    body = await request.body()
+    path = request.url.path
+    assert _client is not None
+    if not _upstream_online:
+        ok, _ = await _ensure_upstream_app_running(timeout_sec=10.0)
+        if not ok:
+            return JSONResponse(
+                {"ok": False, "error": "無法自動啟動 PS5 AI Studio.app（Port 8766 無回應）"},
+                status_code=502,
+            )
+    try:
+        r = await _client.post(
+            f"{UPSTREAM}{path}",
+            content=body or b"{}",
+            headers={"Content-Type": "application/json"},
+            timeout=5.0,
+        )
+        _proxy_cache.pop("v3_status", None)
+        try:
+            rj = r.json()
+            if isinstance(rj, dict):
+                async with _cache_lock:
+                    if isinstance(rj.get("aiRunning"), bool):
+                        _cached_raw["aiRunning"] = rj["aiRunning"]
+                    if isinstance(rj.get("perceptionRunning"), bool):
+                        _cached_raw["perceptionRunning"] = rj["perceptionRunning"]
+        except Exception:
+            pass
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
 
 @app.get("/api/v3/depth.jpg")
@@ -2906,6 +2947,18 @@ async def api_action(request: Request) -> Response:
                     json={"action": "set_fsd_hud", "enabled": True},
                     timeout=2.5,
                 )
+            except Exception:
+                pass
+        if action_name in ("start_ai", "stop_ai", "start_perception", "stop_perception", "connect", "disconnect"):
+            _proxy_cache.pop("v3_status", None)
+            try:
+                rj = r.json()
+                if isinstance(rj, dict):
+                    async with _cache_lock:
+                        if isinstance(rj.get("aiRunning"), bool):
+                            _cached_raw["aiRunning"] = rj["aiRunning"]
+                        if isinstance(rj.get("perceptionRunning"), bool):
+                            _cached_raw["perceptionRunning"] = rj["perceptionRunning"]
             except Exception:
                 pass
         return Response(content=r.content, status_code=r.status_code, media_type="application/json")
@@ -3540,6 +3593,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <button class="desk-only" id="bVis" onclick="toggleVideo()">👁 隱藏畫面</button>
     <button class="on desk-only" id="bHeroBev" onclick="toggleHeroBev3d()">🧊 3D BEV: ON</button>
     <button id="bConn" class="ok" onclick="act(lite.connected?'disconnect':'connect')">⚡ 連線</button>
+    <button id="bPerc" onclick="togglePerception()" title="獨立開關 ANE / CoreML / BEV 感知推論（開啟不啟動 AI；關閉連同 AI 一併停止）">👁️ 開啟感知</button>
     <button id="bAi" onclick="act(lite.aiRunning?'stop_ai':'start_ai')">▶ 開始 AI</button>
     <a href="/bev3d" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#164e63);border:1px solid #22d3ee;color:#cffafe;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🧊 BEV 3D ↗</a>
     <a href="/hfsm" style="text-decoration:none;background:linear-gradient(135deg,#064e3b,#0e7490);border:1px solid #2dd4bf;color:#ccfbf1;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🧭 狀態機流程圖 ↗</a>
@@ -6965,7 +7019,8 @@ function renderV22Models(d) {
       rs.style.color = '#22d3ee';
     }
     else if (d.aiRunning) { rs.textContent = '⚡ V3 AI 推論中'; rs.style.color = '#4ade80'; }
-    else { rs.textContent = '⚪ V3 待命中'; rs.style.color = '#94a3b8'; }
+    else if (d.perceptionRunning) { rs.textContent = '👁️ V3 感知預覽中（AI 待機）'; rs.style.color = '#38bdf8'; }
+    else { rs.textContent = '⏹ 感知已停止（0% ANE）'; rs.style.color = '#94a3b8'; }
   }
   const vMs = Number(d.visionMs || 0), wMs = Number(d.wmMs || 0), tMs = Number(d.aneMs || (vMs + wMs));
   const hz = tMs > 0.2 ? Math.min(999, Math.round(1000 / tMs)) : 0;
@@ -7791,10 +7846,51 @@ async function pollFsdHud() {
   }
 }
 
+function syncAiPerceptionButtons() {
+  const isVlmTuningLite = !!(lite.vlmTuningActive || lite.mapSearchRunning);
+  const bAi = document.getElementById('bAi');
+  if (bAi) {
+    bAi.textContent = lite.aiRunning
+      ? '⏹ 停止 AI'
+      : (isVlmTuningLite ? '⚡ AI 中（VLM 調適）' : '▶ 啟動 AI');
+    bAi.className = lite.aiRunning ? 'err' : (isVlmTuningLite ? 'on' : 'ok');
+  }
+  const bPerc = document.getElementById('bPerc');
+  if (bPerc) {
+    bPerc.textContent = lite.perceptionRunning ? '⏹ 停止感知' : '👁️ 開啟感知';
+    bPerc.className = lite.perceptionRunning ? 'err' : 'on';
+  }
+}
+
+async function togglePerception() {
+  const ep = lite.perceptionRunning ? '/api/v3/perception/stop' : '/api/v3/perception/start';
+  try {
+    const r = await fetch(ep, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (r.ok) {
+      const j = await r.json();
+      if (typeof j.perceptionRunning === 'boolean') lite.perceptionRunning = j.perceptionRunning;
+      if (typeof j.aiRunning === 'boolean') lite.aiRunning = j.aiRunning;
+      syncAiPerceptionButtons();
+    }
+  } catch (_) {}
+  pollLite();
+}
+
 async function act(action, extra = {}) {
   try {
-    await fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, ...extra }) });
+    const r = await fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, ...extra }) });
+    if (r.ok) {
+      try {
+        const j = await r.json();
+        if (typeof j.aiRunning === 'boolean') lite.aiRunning = j.aiRunning;
+        if (typeof j.perceptionRunning === 'boolean') lite.perceptionRunning = j.perceptionRunning;
+        syncAiPerceptionButtons();
+      } catch (_) {}
+    }
   } catch (_) {}
+  if (action === 'start_ai' || action === 'stop_ai' || action === 'start_perception' || action === 'stop_perception' || action === 'connect' || action === 'disconnect') {
+    pollLite();
+  }
 }
 
 function saveGoals() {
@@ -8179,10 +8275,7 @@ async function pollLite() {
     document.getElementById('pTx').textContent = '輸出：' + (lite.txSummary || '-');
     document.getElementById('bConn').textContent = lite.connected ? '斷線' : '⚡ 連線';
     document.getElementById('bConn').className = lite.connected ? '' : 'ok';
-    document.getElementById('bAi').textContent = lite.aiRunning
-      ? '⏹ 停止 AI'
-      : (isVlmTuningLite ? '⚡ AI 中（VLM 調適）' : '▶ 啟動 AI');
-    document.getElementById('bAi').className = lite.aiRunning ? 'err' : (isVlmTuningLite ? 'on' : 'ok');
+    syncAiPerceptionButtons();
     if (!goalsLoaded && lite.enginePreset !== 'local-world-model-v2' && (lite.shortTermGoal || lite.longTermGoal)) {
       const inG = document.getElementById('inGoal');
       if (inG) { inG.value = lite.shortTermGoal || lite.longTermGoal || ''; goalsLoaded = true; }

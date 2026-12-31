@@ -524,6 +524,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     "enabled": true,
                     "driving": out.s1.state == .inVehicle,
                     "aiRunning": model.isAIRunning,
+                    "perceptionRunning": model.isPerceptionRunning,
                     "lx": round(model.leftStickX * 1000) / 1000,
                     "r2": round((Double(model.lastAppliedR2) / 255.0) * 1000) / 1000,
                     "l2": round((Double(model.lastAppliedL2) / 255.0) * 1000) / 1000,
@@ -632,6 +633,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     "connected": model.isConnected,
                     "connecting": model.isConnecting,
                     "aiRunning": model.isAIRunning,
+                    "perceptionRunning": model.isPerceptionRunning,
                     "liveControl": model.isLiveControl,
                     "pureTrainingMode": model.isPureTrainingMode,
                     "recordingEpisode": model.isRecordingEpisode,
@@ -727,6 +729,10 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     model.startAI()
                 case "stop_ai":
                     model.stopAI()
+                case "start_perception":
+                    model.startPerception()
+                case "stop_perception":
+                    model.stopPerception()
                 case "toggle_live":
                     model.isLiveControl.toggle()
                 case "toggle_audio":
@@ -769,7 +775,42 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 default:
                     break
                 }
-                self.sendResponse(connection, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8))
+                self.statusCacheLock.withLock { self.cachedStatusJSON = nil }
+                let resp: [String: Any] = [
+                    "ok": true,
+                    "action": action,
+                    "connected": model.isConnected,
+                    "aiRunning": model.isAIRunning,
+                    "perceptionRunning": model.isPerceptionRunning
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && (path == "/api/v3/perception/start" || path == "/api/v3/perception/stop") {
+            let startFlag = (path == "/api/v3/perception/start")
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                if startFlag {
+                    model.startPerception()
+                } else {
+                    model.stopPerception()
+                }
+                self.statusCacheLock.withLock { self.cachedStatusJSON = nil }
+                let resp: [String: Any] = [
+                    "ok": true,
+                    "connected": model.isConnected,
+                    "perceptionRunning": model.isPerceptionRunning,
+                    "aiRunning": model.isAIRunning,
+                    "statusMessage": model.statusMessage
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
             }
             return
         }
@@ -975,6 +1016,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["isV3Mode"] = true
                 payload["connected"] = model.isConnected
                 payload["aiRunning"] = model.isAIRunning
+                payload["perceptionRunning"] = model.isPerceptionRunning
                 payload["vlmTuningActive"] = vlmTuningActive
                 payload["mapSearchRunning"] = model.mapSearchState.isRunning
                 payload["waypointConfirmed"] = model.mapSearchState.waypointConfirmed
@@ -1382,6 +1424,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     "stopReason": stopReason,
                     "stepCount": (fsmStatus["stepCount"] as? Int) ?? 0,
                     "aiRunning": model.isAIRunning,
+                    "perceptionRunning": model.isPerceptionRunning,
                     "autoStartMinimalFSM": model.autoStartMinimalFSM,
                     "defaultMinimalFSMEntrySkill": model.defaultMinimalFSMEntrySkill
                 ]
@@ -1612,9 +1655,12 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
                     return
                 }
-                model.minimalFSM.stop()
+                model.stopAI()
+                self.statusCacheLock.withLock { self.cachedStatusJSON = nil }
                 var payload = model.minimalFSM.statusDictionary()
                 payload["ok"] = true
+                payload["aiRunning"] = model.isAIRunning
+                payload["perceptionRunning"] = model.isPerceptionRunning
                 let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":true}".utf8)
                 self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
             }

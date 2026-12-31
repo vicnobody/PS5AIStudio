@@ -484,9 +484,9 @@ public struct NativeStudioView: View {
         return HStack(spacing: 10) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(vlmTuningActive ? Color.cyan : (model.isAIRunning ? Color.orange : (model.isConnected ? Color.green : Color.gray.opacity(0.55))))
+                    .fill(vlmTuningActive ? Color.cyan : (model.isAIRunning ? Color.orange : (model.isPerceptionRunning ? Color.purple : (model.isConnected ? Color.green : Color.gray.opacity(0.55)))))
                     .frame(width: 9, height: 9)
-                    .shadow(color: vlmTuningActive ? Color.cyan.opacity(0.8) : (model.isAIRunning ? Color.orange.opacity(0.75) : .clear), radius: 4)
+                    .shadow(color: vlmTuningActive ? Color.cyan.opacity(0.8) : (model.isAIRunning ? Color.orange.opacity(0.75) : (model.isPerceptionRunning ? Color.purple.opacity(0.75) : .clear)), radius: 4)
                 Text("PS5 AI STUDIO")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(.white)
@@ -639,6 +639,24 @@ public struct NativeStudioView: View {
             .buttonStyle(.bordered)
             .tint(.mint)
             .controlSize(.small)
+
+            if model.isPerceptionRunning {
+                Button("■ 停止感知") {
+                    model.stopPerception()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
+                .controlSize(.small)
+                .help("停止 ANE / CoreML / BEV / OCR 感知推論（若 AI 運行中將一併停止 AI）")
+            } else {
+                Button("👁️ 開啟感知") {
+                    model.startPerception()
+                }
+                .buttonStyle(.bordered)
+                .tint(.teal)
+                .controlSize(.small)
+                .help("獨立開啟 ANE / Depth / BEV 即時感知預覽（不啟動 AI 控制）")
+            }
 
             if aiEffectivelyActive {
                 Button(vlmTuningActive && !model.isAIRunning ? "■ 停止 VLM/AI" : "■ 停止 AI") { model.stopAI() }

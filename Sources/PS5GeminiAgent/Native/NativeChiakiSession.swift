@@ -84,6 +84,7 @@ public final class NativePS5StudioModel: ObservableObject {
 
     @Published public var enginePreset: StudioEnginePreset = .localWorldModelV2
     @Published public var isAIRunning: Bool = false
+    @Published public var isPerceptionRunning: Bool = false
     @Published public var isLiveControl: Bool = true
     @Published public var isPureTrainingMode: Bool = false
     @Published public var aiActionFPS: Double = 0
@@ -830,7 +831,7 @@ public final class NativePS5StudioModel: ObservableObject {
         } else {
             statusMessage = "⏹ V3 錄影已停止"
         }
-        if !isAIRunning && !isRecordingEpisode && !liveClipRecorder.isRecording {
+        if !isPerceptionRunning && !isAIRunning && !isRecordingEpisode && !liveClipRecorder.isRecording {
             decoder.setAIExtractionEnabled(false)
         }
         return summary
@@ -871,7 +872,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         if self.isAIRunning { self.stopAI() }
                         if self.minimalFSM.isActive { self.minimalFSM.stop() }
                     }
-                    if !self.isAIRunning && !self.isRecordingEpisode && !self.isV3RolloutRecording && self.isPureTrainingMode {
+                    if !self.isPerceptionRunning && !self.isAIRunning && !self.isRecordingEpisode && !self.isV3RolloutRecording && !self.mapSearchState.isRunning {
                         self.decoder.setAIExtractionEnabled(false)
                     }
                     self.appendTimeline(
@@ -905,7 +906,7 @@ public final class NativePS5StudioModel: ObservableObject {
             if isAIRunning { stopAI() }
             if minimalFSM.isActive { minimalFSM.stop() }
         }
-        if !isAIRunning && !isRecordingEpisode && !isV3RolloutRecording && isPureTrainingMode {
+        if !isPerceptionRunning && !isAIRunning && !isRecordingEpisode && !isV3RolloutRecording && !mapSearchState.isRunning {
             decoder.setAIExtractionEnabled(false)
         }
         return result
@@ -1254,14 +1255,83 @@ public final class NativePS5StudioModel: ObservableObject {
         ]
     }
 
-    // MARK: - AI Start / Stop (V3 + Minimal Core v0.1)
+    // MARK: - Perception & AI Start / Stop (4-Way Coupled ANE Gating)
+
+    /// Starts ANE / CoreML / BEV / OCR live perception WITHOUT starting AI control (`isAIRunning` stays unchanged).
+    public func startPerception() {
+        guard !isPureTrainingMode else {
+            statusMessage = "🎬 目前為純錄影訓練模式，請先切換回正常模式再開啟感知。"
+            return
+        }
+        if !isPerceptionRunning {
+            isPerceptionRunning = true
+        }
+        errorMessage = nil
+        decoder.setAIExtractionEnabled(true)
+        worldModelV3.ensureLoadedAsync(projectDir: resolvedProjectDir())
+        attachV3H264FrameHandler(force: true)
+        let projDir = resolvedProjectDir()
+        v3FrameGate.lock.withLock {
+            v3FrameGate.autoRunActive = isConnected
+            v3FrameGate.passivePreviewOnly = !isAIRunning
+            v3FrameGate.projDir = projDir
+        }
+        if isConnected {
+            Self.kickV3EventInference(
+                gate: v3FrameGate,
+                wm: worldModelV3,
+                profiler: computeProfiler,
+                queue: v3InferQueue,
+                clipTelemetry: liveClipTelemetryCache,
+                audioAnalyzer: audioEventAnalyzer
+            )
+        }
+        if !isAIRunning {
+            currentDecisionSource = "👁️ 感知預覽中（AI 待機）"
+            statusMessage = "👁️ 已開啟感知（ANE / Depth / BEV 即時運行 · AI 待機）"
+            appendTimeline(source: "👁️ 開啟感知", detail: "ANE / CoreML / BEV 感知已啟動（AI 保持待機）")
+        }
+    }
+
+    /// Stops ALL ANE / CoreML / BEV / OCR perception (`0%` ANE). If AI is active, safely stops AI & releases controls too.
+    public func stopPerception() {
+        let wasAIRunning = isAIRunning || minimalFSM.isActive || mapSearchState.isRunning
+        isPerceptionRunning = false
+        if wasAIRunning {
+            stopAI(cancelMapSearch: true)
+            return
+        }
+        stopV3LightweightCPUTextLoop()
+        v3FrameGate.lock.withLock {
+            v3FrameGate.autoRunActive = false
+            v3FrameGate.passivePreviewOnly = true
+            v3FrameGate.latestPB = nil
+        }
+        if !isRecordingEpisode && !isV3RolloutRecording && !liveClipRecorder.isRecording && !mapSearchState.isRunning {
+            decoder.setAIExtractionEnabled(false)
+        }
+        aiActionFPS = 0
+        currentDecisionSource = "已停止感知"
+        statusMessage = "⏹ 已停止感知（ANE / CoreML / BEV 推論已關閉 · 0%）"
+        appendTimeline(source: "⏹ 停止感知", detail: "ANE / CoreML / BEV / OCR 感知已全面停止（0% ANE）")
+    }
 
     public func startAI(skipPauseToPlan: Bool = false, preserveIntentStage: Bool = false) {
         guard !isPureTrainingMode else {
             statusMessage = "🎬 目前為純錄影訓練模式，請先切換回「🧠 V3 世界模型」再啟動 AI。"
             return
         }
-        guard !isAIRunning else { return }
+        // 4-way coupling: starting AI ALWAYS turns Perception ON first!
+        if !isPerceptionRunning {
+            isPerceptionRunning = true
+        }
+        guard !isAIRunning else {
+            v3FrameGate.lock.withLock {
+                v3FrameGate.autoRunActive = isConnected
+                v3FrameGate.passivePreviewOnly = false
+            }
+            return
+        }
         isAIRunning = true
         errorMessage = nil
         decoder.setAIExtractionEnabled(true)
@@ -1277,6 +1347,11 @@ public final class NativePS5StudioModel: ObservableObject {
         v3GoalText = worldModelV3.currentGoalText
         v3StatusText = worldModelV3.statusSummary
         attachV3H264FrameHandler(force: true)
+        v3FrameGate.lock.withLock {
+            v3FrameGate.autoRunActive = isConnected
+            v3FrameGate.passivePreviewOnly = false
+            v3FrameGate.projDir = resolvedProjectDir()
+        }
         if v3ContinuousOCREnabled {
             startV3LightweightCPUTextLoop()
         } else {
@@ -1352,6 +1427,8 @@ public final class NativePS5StudioModel: ObservableObject {
 
     public func stopAI(cancelMapSearch: Bool = true) {
         isAIRunning = false
+        // 4-way coupling: stopping AI ALWAYS stops Perception too (0% ANE at rest)!
+        isPerceptionRunning = false
         minimalFSM.stop()
         worldModelV3.setMinimalFSMFullSFTakeoverActive(false)
         minimalFSMLastTickTs = 0
@@ -1367,15 +1444,17 @@ public final class NativePS5StudioModel: ObservableObject {
             stopVLMMapSearch()
         }
         v3FrameGate.lock.withLock {
-            v3FrameGate.autoRunActive = !isPureTrainingMode && isConnected
+            v3FrameGate.autoRunActive = false
             v3FrameGate.passivePreviewOnly = true
+            v3FrameGate.latestPB = nil
         }
-        if !isRecordingEpisode && !isV3RolloutRecording && !liveClipRecorder.isRecording && isPureTrainingMode {
+        if !isRecordingEpisode && !isV3RolloutRecording && !liveClipRecorder.isRecording && !mapSearchState.isRunning {
             decoder.setAIExtractionEnabled(false)
         }
+        aiActionFPS = 0
         releaseAllManualControls()
-        currentDecisionSource = "已停止 AI"
-        statusMessage = "⏹ 已停止 AI（所有按鍵已歸零）"
+        currentDecisionSource = "已停止 AI 與感知"
+        statusMessage = "⏹ 已停止 AI 與感知（所有按鍵已歸零 • ANE 0%）"
     }
 
     // MARK: - Chiaki Connection, Discovery & Audio
@@ -1577,11 +1656,16 @@ public final class NativePS5StudioModel: ObservableObject {
             isConnected = true
             errorMessage = nil
             worldModelV3.ensureLoadedAsync(projectDir: resolvedProjectDir())
+            let needsExtraction = !isPureTrainingMode && (isPerceptionRunning || isAIRunning || isRecordingEpisode || isV3RolloutRecording || liveClipRecorder.isRecording)
+            decoder.setAIExtractionEnabled(needsExtraction)
             if !isPureTrainingMode {
-                decoder.setAIExtractionEnabled(true)
                 attachV3H264FrameHandler(force: true)
             }
-            statusMessage = "已直連 \(consoleName) (\(hostIP)) • 60 Hz DualSense 就緒"
+            v3FrameGate.lock.withLock {
+                v3FrameGate.autoRunActive = !isPureTrainingMode && (isPerceptionRunning || isAIRunning)
+                v3FrameGate.passivePreviewOnly = !isAIRunning
+            }
+            statusMessage = "已直連 \(consoleName) (\(hostIP)) • 60 Hz DualSense 就緒（感知待機 0% ANE）"
         } else if type == Int32(CB_EVENT_QUIT) {
             isConnecting = false
             isConnected = false
@@ -2118,13 +2202,20 @@ public final class NativePS5StudioModel: ObservableObject {
             setDecisionSource("🎮 P0 實體手把接管（\(pad.controllerName)）")
             computeProfiler.tickBlock("br_human")
 
-            decoder.setAIExtractionEnabled(true)
             latestV3Out = worldModelV3.latestOutput
             worldModelV3.recordExecutedAction(
                 lx: lx, ly: ly, rx: rx, ry: ry,
                 r2: r2, l2: l2, buttons: buttons, nowTs: nowTs
             )
-            kickV3PassivePreview(pbNow: pbNow, projDir: projDir, humanTakeover: true)
+            if isPerceptionRunning || isAIRunning || worldModelV3.isRecordingRollout {
+                decoder.setAIExtractionEnabled(true)
+                kickV3PassivePreview(pbNow: pbNow, projDir: projDir, humanTakeover: true)
+            } else {
+                v3FrameGate.lock.withLock {
+                    v3FrameGate.autoRunActive = false
+                    v3FrameGate.latestPB = nil
+                }
+            }
         } else {
             if isHumanTakingOver && (nowTs - lastHumanActiveTime > 0.65) {
                 isHumanTakingOver = false
@@ -2141,14 +2232,21 @@ public final class NativePS5StudioModel: ObservableObject {
                 }
                 v3VLMOverrideUntilTs = 0
                 v3VLMOverrideButtonMask = 0
-                decoder.setAIExtractionEnabled(true)
                 latestV3Out = worldModelV3.latestOutput
                 worldModelV3.recordExecutedAction(
                     lx: lx, ly: ly, rx: rx, ry: ry,
                     r2: r2, l2: l2, buttons: buttons, nowTs: nowTs
                 )
-                kickV3PassivePreview(pbNow: pbNow, projDir: projDir, humanTakeover: true)
-            } else if isAIRunning || isConnected {
+                if isPerceptionRunning || isAIRunning || worldModelV3.isRecordingRollout {
+                    decoder.setAIExtractionEnabled(true)
+                    kickV3PassivePreview(pbNow: pbNow, projDir: projDir, humanTakeover: true)
+                } else {
+                    v3FrameGate.lock.withLock {
+                        v3FrameGate.autoRunActive = false
+                        v3FrameGate.latestPB = nil
+                    }
+                }
+            } else if isAIRunning || (isPerceptionRunning && isConnected) {
                 let inPauseToPlanHandshake = (
                     v3PausePlanPhase == .pausingGame
                     || v3PausePlanPhase == .planningWithS2
@@ -2583,7 +2681,14 @@ public final class NativePS5StudioModel: ObservableObject {
                     audioSnapshot: audioEventAnalyzer.currentSnapshot(nowTs: nowTs)
                 )
             } else {
-                v3FrameGate.lock.withLock { v3FrameGate.autoRunActive = false }
+                v3FrameGate.lock.withLock {
+                    v3FrameGate.autoRunActive = false
+                    v3FrameGate.passivePreviewOnly = true
+                    v3FrameGate.latestPB = nil
+                }
+                if !isRecordingEpisode && !isV3RolloutRecording && !liveClipRecorder.isRecording && !mapSearchState.isRunning {
+                    decoder.setAIExtractionEnabled(false)
+                }
             }
         }
 
@@ -3033,6 +3138,7 @@ public final class NativePS5StudioModel: ObservableObject {
     }
 
     private func kickV3PassivePreview(pbNow: CVPixelBuffer?, projDir: String, humanTakeover: Bool = false) {
+        guard isPerceptionRunning || isAIRunning || worldModelV3.isRecordingRollout else { return }
         let needsReattach: Bool = v3FrameGate.lock.withLock {
             v3FrameGate.autoRunActive = true
             v3FrameGate.passivePreviewOnly = true
@@ -3151,7 +3257,11 @@ public final class NativePS5StudioModel: ObservableObject {
         guard isPureTrainingMode != enabled else { return }
         isPureTrainingMode = enabled
         if enabled {
-            if isAIRunning { stopAI(cancelMapSearch: true) }
+            if isAIRunning {
+                stopAI(cancelMapSearch: true)
+            } else if isPerceptionRunning {
+                stopPerception()
+            }
             v3FrameGate.lock.withLock {
                 v3FrameGate.autoRunActive = false
                 v3FrameGate.latestPB = nil
@@ -3160,12 +3270,13 @@ public final class NativePS5StudioModel: ObservableObject {
             setMiniTraceExpanded(false)
             currentDecisionSource = "🎬 純錄影訓練模式（零背景 AI • 60 FPS）"
         } else {
-            decoder.setAIExtractionEnabled(isConnected || isAIRunning || isRecordingEpisode || isV3RolloutRecording)
+            let needsExtraction = isPerceptionRunning || isAIRunning || isRecordingEpisode || isV3RolloutRecording || liveClipRecorder.isRecording
+            decoder.setAIExtractionEnabled(needsExtraction)
             if isConnected {
                 setMiniTraceExpanded(true)
                 attachV3H264FrameHandler(force: true)
                 v3FrameGate.lock.withLock {
-                    v3FrameGate.autoRunActive = true
+                    v3FrameGate.autoRunActive = isPerceptionRunning || isAIRunning
                     v3FrameGate.passivePreviewOnly = !isAIRunning
                 }
             }
@@ -3195,7 +3306,7 @@ public final class NativePS5StudioModel: ObservableObject {
     public func stopTrainingRecording() {
         guard isRecordingEpisode else { return }
         isRecordingEpisode = false
-        decoder.setAIExtractionEnabled(isPureTrainingMode ? false : (isConnected || isAIRunning))
+        decoder.setAIExtractionEnabled(isPureTrainingMode ? false : (isPerceptionRunning || isAIRunning || isV3RolloutRecording || liveClipRecorder.isRecording))
         Task { [weak self] in
             guard let self else { return }
             if let pending = await self.datasetRecorder.stopRecording() {
