@@ -3880,15 +3880,21 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
     }
 
-    /// BEV V3.8u (#2964 P1 #3): Returns true when a `"car"` target at signed horizontal position
+    /// BEV V3.8u (#2964 P1 #3) + BEV V3.8w (#2989 P0 #1): Returns true when a `"car"` target at signed horizontal position
     /// `targetCxSigned` (`[-1, +1]`) overlaps a towering commercial rig (`isOversizedCommercial && topY <= 0.05 && heightFrac >= 0.42`),
-    /// preventing Iron Law #1 semi-trailers (`E339 c06`) from receiving `"Sellable Car"` / `"目標車輛"` BEV locks!
+    /// EXCEPT when live door-unlock OCR (`hasDoorUnlockOcr`) proves the close vehicle is stealable OR steep `topDownActive`
+    /// views a close SUV/sedan roof (`c.dist < 0.35 && c.area >= 0.15`, `E341 c05` Silver Macan)!
     private static func isCarTargetBlockedByToweringCommercial(
         targetCxSigned: Double,
-        trafficCars: [V3CarBlobSnapshot]
+        trafficCars: [V3CarBlobSnapshot],
+        topDownActive: Bool = false,
+        hasDoorUnlockOcr: Bool = false
     ) -> Bool {
-        guard !trafficCars.isEmpty, targetCxSigned.isFinite else { return false }
+        guard !hasDoorUnlockOcr, !trafficCars.isEmpty, targetCxSigned.isFinite else { return false }
         for c in trafficCars where c.isOversizedCommercial && c.topY <= 0.05 && c.heightFrac >= 0.42 {
+            if topDownActive && c.dist < 0.35 && c.area >= 0.15 {
+                continue
+            }
             // `c.cx` is in `[-1, +1]`; `c.w` is normalized frame width `[0, 1]` (= half-width in `[-1, +1]` coordinates).
             let halfSpan = max(0.12, c.w) + 0.15
             if abs(targetCxSigned - c.cx) <= halfSpan {
@@ -3898,11 +3904,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return false
     }
 
-    /// Pure deterministic BEV V3.8e / V3.8j / V3.8u target beacon resolver:
+    /// Pure deterministic BEV V3.8e / V3.8j / V3.8u / V3.8w target beacon resolver:
     ///   1. Explicit active FSM `bevTarget` (within 1.5s TTL) always wins, EXCEPT stale on-foot `"car"` targets are suppressed
-    ///      while `.inVehicle` (`#2647`) AND `"car"` locks overlapping towering commercial rigs (`topY <= 0.05 && heightFrac >= 0.42`) are vetoed (`#2964`)!
+    ///      while `.inVehicle` (`#2647`) AND `"car"` locks overlapping towering commercial rigs (`topY <= 0.05 && heightFrac >= 0.42`,
+    ///      exempting live door-unlock OCR & close top-down SUV roofs `#2989`) are vetoed (`#2964`)!
     ///   2. In-vehicle fallback: Pay 'n' Spray `destInMinimap` (`paynspray`) -> active GPS (`waypoint`) -> `.empty` (NEVER fall through to `"car"`!).
-    ///   3. On-foot / general fallback: visible `nearestVehicle` (`car`), also vetoed if overlapping a towering commercial rig.
+    ///   3. On-foot / general fallback: visible `nearestVehicle` (`car`, `w * h >= 0.015` to reject tiny wall vents `#2989`), also vetoed if overlapping a towering commercial rig.
     public static func resolveFallbackLockedTarget(
         fsmTarget: V3BEVLockedTarget?,
         s1State: V3S1State,
@@ -3910,13 +3917,20 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         hasGps: Bool,
         minimapNavSteer: Double,
         nearestVehicle: V3DetBox?,
-        trafficCars: [V3CarBlobSnapshot] = []
+        trafficCars: [V3CarBlobSnapshot] = [],
+        topDownActive: Bool = false,
+        hasDoorUnlockOcr: Bool = false
     ) -> V3BEVLockedTarget {
         if let t = fsmTarget, t.active {
             if !(s1State == .inVehicle && t.kind == "car") {
                 if t.kind == "car" {
                     let targetCxSigned = max(-1.0, min(1.0, t.latM / (max(1.0, t.fwdM) * 0.65)))
-                    if isCarTargetBlockedByToweringCommercial(targetCxSigned: targetCxSigned, trafficCars: trafficCars) {
+                    if isCarTargetBlockedByToweringCommercial(
+                        targetCxSigned: targetCxSigned,
+                        trafficCars: trafficCars,
+                        topDownActive: topDownActive,
+                        hasDoorUnlockOcr: hasDoorUnlockOcr
+                    ) {
                         return .empty
                     }
                 }
@@ -3950,9 +3964,14 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             // BEV V3.8j (#2647): Never fall through to on-foot `nearestVehicle` (`"car"`) while driving!
             return .empty
         }
-        if let nv = nearestVehicle, nv.confidence >= 0.35, nv.cx.isFinite, nv.w.isFinite {
+        if let nv = nearestVehicle, nv.confidence >= 0.35, nv.cx.isFinite, nv.w.isFinite, nv.h.isFinite, (nv.w * nv.h) >= 0.015 {
             let nvCxSigned = max(-1.0, min(1.0, (nv.cx - 0.5) * 2.0))
-            if isCarTargetBlockedByToweringCommercial(targetCxSigned: nvCxSigned, trafficCars: trafficCars) {
+            if isCarTargetBlockedByToweringCommercial(
+                targetCxSigned: nvCxSigned,
+                trafficCars: trafficCars,
+                topDownActive: topDownActive,
+                hasDoorUnlockOcr: hasDoorUnlockOcr
+            ) {
                 return .empty
             }
             let estRange = max(3.0, min(22.0, 2.2 / max(0.08, nv.w)))
@@ -3969,7 +3988,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return .empty
     }
 
-    private func currentEffectiveLockedTarget(s1: V3S1Perception, nowTs: TimeInterval) -> V3BEVLockedTarget {
+    private func currentEffectiveLockedTarget(
+        s1: V3S1Perception,
+        nowTs: TimeInterval,
+        topDownActive: Bool = false,
+        hasDoorUnlockOcr: Bool = false
+    ) -> V3BEVLockedTarget {
         let freshFsm: V3BEVLockedTarget? = lock.withLock {
             (fsmBevTarget.active && nowTs >= fsmBevTargetTs && (nowTs - fsmBevTargetTs) <= 1.5) ? fsmBevTarget : nil
         }
@@ -3980,7 +4004,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             hasGps: s1.hasGpsAux || s1.minimapGpsConf >= 0.35,
             minimapNavSteer: s1.minimapNavSteer,
             nearestVehicle: s1.nearestVehicle,
-            trafficCars: s1.traffic.cars
+            trafficCars: s1.traffic.cars,
+            topDownActive: topDownActive,
+            hasDoorUnlockOcr: hasDoorUnlockOcr
         )
     }
 
@@ -6069,7 +6095,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
                 engineRunning: (s1.state == .inVehicle) ? prevEngineConfirmedForBEV : nil,
                 inVehicle: (s1.state == .inVehicle),
-                lockedTarget: currentEffectiveLockedTarget(s1: s1, nowTs: nowTs),
+                lockedTarget: currentEffectiveLockedTarget(
+                    s1: s1,
+                    nowTs: nowTs,
+                    topDownActive: metalBEVSensor.currentGridFrame.snapshot.topDownActive,
+                    hasDoorUnlockOcr: ruleHints.isKeyClonerDoorMenu || ruleHints.isLockedDoorPrompt
+                ),
                 fsmPlannedPath: currentEffectiveFSMPlannedPath(nowTs: nowTs)
             )
             // BEV V3.8a/V3.8e: Non-blocking ~10 Hz Pure-ANE submission fed with BEV V3.8e's exact visual-gyro yaw, speed & on-foot mode (0% GPU!)
@@ -6565,7 +6596,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 minimapDiff: shadowMinimapVis ? minimapDiffShadow : nil,
                 engineRpm: audioSnapshot.active ? audioSnapshot.engineRpm : nil,
                 inVehicle: (s1.state == .inVehicle),
-                lockedTarget: currentEffectiveLockedTarget(s1: s1, nowTs: nowTs),
+                lockedTarget: currentEffectiveLockedTarget(
+                    s1: s1,
+                    nowTs: nowTs,
+                    topDownActive: metalBEVSensor.currentGridFrame.snapshot.topDownActive
+                ),
                 fsmPlannedPath: currentEffectiveFSMPlannedPath(nowTs: nowTs)
             )
             // BEV V3.8a/V3.8e: Non-blocking ~10 Hz Pure-ANE sidecar tick during shadow perception as well!
@@ -7061,7 +7096,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 maskEgoVehicle: maskEgoCarForTraffic,
                 pixelBuffer: pixelBuffer,
                 minimapVisible: egoVisMask.minimapVisible,
-                cvIsPausedMenu: egoVisMask.menuMasked
+                cvIsPausedMenu: egoVisMask.menuMasked,
+                topDownActive: prevBevSnapForS1.topDownActive,
+                hasDoorUnlockOcr: ruleHints.isKeyClonerDoorMenu || ruleHints.isLockedDoorPrompt
             )
             return (snap, trafficTracker.lastSectorRoadFrac)
         }

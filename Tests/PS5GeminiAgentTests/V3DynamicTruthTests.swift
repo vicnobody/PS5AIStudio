@@ -1844,4 +1844,131 @@ final class V3DynamicTruthTests: XCTestCase {
         ))
         XCTAssertTrue(vanOcr.physSeatedInCar, "Live '換座位' OCR under topDownActive=true MUST still promote physSeatedInCar=true!")
     }
+
+    /// BEV V3.8w (#2989):
+    /// - P0 #1: Exempt `topDownActive` close SUV roofs (`dist < 0.35 && area >= 0.15`) AND live door-unlock OCR
+    ///   (`複製鑰匙`/`勾門鎖`/`撬鎖`/`破窗`, `dist < 0.35`) from `isOversizedCommercial` & BEV `lockedTarget` veto
+    ///   (`E341 c05` Silver Porsche Macan `topY=0.0, h=0.681, area=0.369`), while preserving 100% of `E339 c06`
+    ///   18-wheeler semi-trailers (`doorUnlockOcr=false`, `topDownActive` belly `area <= 0.143 < 0.15`)!
+    /// - P0 #3: Reject tiny `area < 0.015` warehouse wall-vent / electrical-box blobs (`E341 c02`: `area=0.0015..0.0071`)
+    ///   from `isSedanCandidate`, `parkedCarTarget`, and `nearestVehicle` fallback locks, while preserving real sedans (`area >= 0.015`)!
+    func testV38wE341TopDownMacanCommercialExemptionAndTinyWallVentReject() throws {
+        // --- 1. P0 #1: Verbatim E341 c05 Silver Porsche Macan SUV (`repro_c05_macan_key_prompt_abort.json`) ---
+        // (a) r01: topDownActive=true + live `複製鑰匙/破窗`, `topY=0.028, h=0.889, area=0.311, dist=0.031, ar=1.31` -> NOT oversized!
+        XCTAssertFalse(V3CarBlobSnapshot.classifyOversizedCommercial(
+            heightFrac: 0.889, topY: 0.028, dist: 0.031, area: 0.311, aspectRatio: 1.31,
+            topDownActive: true, hasDoorUnlockOcr: true
+        ), "BEV V3.8w P0 #1: E341 c05 r01 Macan (td=true + door OCR) MUST NOT classify oversized commercial!")
+
+        // (b) r06..r11: topDownActive=false + live `複製鑰匙/破窗`, `topY=0.000, h=0.681, area=0.369, dist=0.156, ar=1.90` -> NOT oversized!
+        XCTAssertFalse(V3CarBlobSnapshot.classifyOversizedCommercial(
+            heightFrac: 0.681, topY: 0.000, dist: 0.156, area: 0.369, aspectRatio: 1.90,
+            topDownActive: false, hasDoorUnlockOcr: true
+        ), "BEV V3.8w P0 #1: E341 c05 r06..r11 Macan w/ live '複製鑰匙/破窗' OCR MUST NOT classify oversized commercial!")
+
+        // (c) r12..r17: topDownActive=true, ocr=[], `topY=0.000, h=0.681, area=0.369, dist=0.156, ar=1.90` -> NOT oversized!
+        let macanTopDown = V3CarBlobSnapshot(
+            cx: 0.05, cy: 0.34, w: 0.72, h: 0.681, dist: 0.156, area: 0.369,
+            isParked: true, heightFrac: 0.681, topY: 0.000, aspectRatio: 1.90,
+            topDownActive: true, hasDoorUnlockOcr: false
+        )
+        XCTAssertFalse(macanTopDown.isOversizedCommercial, "BEV V3.8w P0 #1: E341 c05 r12..r17 topDown Macan roof (dist=0.156, area=0.369) MUST NOT classify oversized!")
+        XCTAssertTrue(macanTopDown.isSedanCandidate)
+
+        // BEV `lockedTarget` MUST preserve "Sellable Car" lock on Macan under topDownActive OR live door-unlock OCR!
+        let macanOverFlagged = V3CarBlobSnapshot(
+            cx: 0.05, cy: 0.34, w: 0.72, h: 0.681, dist: 0.156, area: 0.369,
+            isParked: true, heightFrac: 0.681, topY: 0.000, aspectRatio: 1.90,
+            isOversizedCommercial: true
+        )
+        let macanTarget = V3BEVLockedTarget(active: true, fwdM: 3.0, latM: 0.1, kind: "car", label: "Sellable Car")
+        let keptMacanTd = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: macanTarget, s1State: .onFoot, route: .empty,
+            hasGps: false, minimapNavSteer: 0.0, nearestVehicle: nil,
+            trafficCars: [macanOverFlagged], topDownActive: true, hasDoorUnlockOcr: false
+        )
+        XCTAssertTrue(keptMacanTd.active && keptMacanTd.label == "Sellable Car",
+                      "BEV V3.8w P0 #1: Close topDown Macan roof MUST keep 'Sellable Car' BEV lock!")
+        let keptMacanOcr = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: macanTarget, s1State: .onFoot, route: .empty,
+            hasGps: false, minimapNavSteer: 0.0, nearestVehicle: nil,
+            trafficCars: [macanOverFlagged], topDownActive: false, hasDoorUnlockOcr: true
+        )
+        XCTAssertTrue(keptMacanOcr.active && keptMacanOcr.label == "Sellable Car",
+                      "BEV V3.8w P0 #1: Live door-unlock OCR MUST keep 'Sellable Car' BEV lock!")
+
+        // Negative control: Verbatim E339 c06 18-wheeler (`doorUnlockOcr=false`, even under `topDownActive=true` where
+        // trailer belly `area=0.056..0.142 < 0.15`!) MUST STILL classify `isOversizedCommercial == true` & veto BEV lock!
+        XCTAssertTrue(V3CarBlobSnapshot.classifyOversizedCommercial(
+            heightFrac: 0.458, topY: 0.000, dist: 0.281, area: 0.126, aspectRatio: 1.879,
+            topDownActive: true, hasDoorUnlockOcr: false
+        ), "E339 c06 18-wheeler under topDownActive (area=0.126 < 0.15, no door OCR) MUST STILL classify oversized commercial!")
+        XCTAssertTrue(V3CarBlobSnapshot.classifyOversizedCommercial(
+            heightFrac: 0.653, topY: 0.000, dist: 0.281, area: 0.151, aspectRatio: 1.298,
+            topDownActive: false, hasDoorUnlockOcr: false
+        ), "E339 c06 18-wheeler non-topDown MUST STILL classify oversized commercial!")
+
+        // --- 2. P0 #3: Verbatim E341 c02 Tiny Warehouse Wall-Vent Rejection (`area < 0.015`) ---
+        // Direct V3CarBlobSnapshot checks on `repro_c02_warehouse_wall_phantom_lock.json` (`r02=0.0023, r04=0.0071, r07=0.0020, r09=0.0059`)
+        for (a, d) in [(0.0023, 0.406), (0.0071, 0.094), (0.0020, 0.594), (0.0059, 0.406)] {
+            let vent = V3CarBlobSnapshot(cx: 0.15, cy: 0.55, w: 0.08, h: 0.11, dist: d, area: a, topY: 0.50)
+            XCTAssertFalse(vent.isSedanCandidate, "BEV V3.8w P0 #3: Tiny wall-vent blob (area=\(a) < 0.015) MUST NOT be isSedanCandidate!")
+        }
+        // Fallback `nearestVehicle` tiny wall-vent box (`w=0.08, h=0.11 -> area=0.0088 < 0.015`) MUST be rejected!
+        let tinyVentBox = V3DetBox(label: "car", classIndex: 0, cx: 0.55, cy: 0.55, w: 0.08, h: 0.11, confidence: 0.80)
+        let vetoedVentFallback = WorldModelV3Pipeline.resolveFallbackLockedTarget(
+            fsmTarget: nil, s1State: .onFoot, route: .empty,
+            hasGps: false, minimapNavSteer: 0.0, nearestVehicle: tinyVentBox
+        )
+        XCTAssertFalse(vetoedVentFallback.active, "BEV V3.8w P0 #3: Tiny wall-vent nearestVehicle (area=0.0088 < 0.015) MUST NOT lock!")
+
+        // End-to-end V3TrafficTracker: frame containing ONLY a tiny wall vent (`w=0.07, h=0.10 -> area~0.007 < 0.015`)
+        // MUST emit `parkedCarTarget.present == false` and `0` `isSedanCandidate` blobs!
+        var tracker = V3TrafficTracker()
+        let depVent = try MLMultiArray(shape: [1, 1, 72, 128], dataType: .float32)
+        let semVent = try MLMultiArray(shape: [1, 8, 72, 128], dataType: .float32)
+        for y in 0..<72 {
+            for x in 0..<128 {
+                depVent[[0, 0, y, x] as [NSNumber]] = 0.25
+                for c in 0..<8 {
+                    semVent[[0, c, y, x] as [NSNumber]] = NSNumber(value: Float(c == 0 ? 4.0 : -3.0))
+                }
+            }
+        }
+        // Paint tiny wall vent (9x7 cells = 63 / 9216 = 0.0068 < 0.015)
+        for y in 36..<43 {
+            for x in 60..<69 {
+                depVent[[0, 0, y, x] as [NSNumber]] = 0.90
+                for c in 0..<8 {
+                    semVent[[0, c, y, x] as [NSNumber]] = NSNumber(value: Float(c == 3 ? 5.0 : -3.0))
+                }
+            }
+        }
+        let z9 = Array(repeating: 0.0, count: 9)
+        let d9 = Array(repeating: 0.85, count: 9)
+        let r9 = Array(repeating: 0.70, count: 9)
+        let ventSnap = tracker.update(
+            depthArr: depVent, semArr: semVent, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9,
+            nowTs: 1.0, maskEgoVehicle: false, pixelBuffer: nil
+        )
+        XCTAssertFalse(ventSnap.parkedCarTarget.present, "BEV V3.8w P0 #3: Tiny wall vent (area=0.0068 < 0.015) MUST NOT promote parkedCarTarget!")
+        XCTAssertTrue(ventSnap.cars.allSatisfy { !$0.isSedanCandidate }, "Tiny wall vent MUST NOT be marked isSedanCandidate!")
+
+        // Positive control: Genuine parked street sedan (`w=0.18, h=0.14 -> area=0.025 >= 0.015`) STILL promotes cleanly!
+        for y in 34..<44 {
+            for x in 90..<114 {
+                depVent[[0, 0, y, x] as [NSNumber]] = 0.62
+                for c in 0..<8 {
+                    semVent[[0, c, y, x] as [NSNumber]] = NSNumber(value: Float(c == 3 ? 5.0 : -3.0))
+                }
+            }
+        }
+        let sedanSnap = tracker.update(
+            depthArr: depVent, semArr: semVent, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9,
+            nowTs: 1.05, maskEgoVehicle: false, pixelBuffer: nil
+        )
+        XCTAssertTrue(sedanSnap.parkedCarTarget.present && sedanSnap.parkedCarTarget.isSedanCandidate,
+                      "Genuine parked street sedan (area >= 0.015) MUST promote parkedCarTarget cleanly!")
+        XCTAssertGreaterThan(sedanSnap.parkedCarTarget.cx, 0.35)
+    }
 }

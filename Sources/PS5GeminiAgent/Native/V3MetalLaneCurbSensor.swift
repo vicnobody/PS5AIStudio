@@ -173,8 +173,21 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
         topY: Double,
         dist: Double,
         area: Double,
-        aspectRatio: Double
+        aspectRatio: Double,
+        topDownActive: Bool = false,
+        hasDoorUnlockOcr: Bool = false
     ) -> Bool {
+        // BEV V3.8w (#2989 P0 #1): Live door-unlock OCR (`複製鑰匙`/`鑰匙複製`/`勾門鎖`/`撬鎖`/`破窗`)
+        // proves the close vehicle beside Jason (`dist < 0.35`) is stealable (18-wheelers NEVER show `複製鑰匙`!),
+        // AND steep top-down cameras (`topDownActive == true`) right above a close sedan/SUV roof (`dist < 0.35 && area >= 0.15`,
+        // e.g. `E341 c05` Silver Porsche Macan `topY=0.0, h=0.681, area=0.169..0.370`) MUST NEVER trigger commercial reject,
+        // while preserving 99.2% (`493/497`) of `E339 c06` 18-wheeler blobs (`doorUnlockOcr=false, max area under td=0.143`)!
+        if hasDoorUnlockOcr && dist < 0.35 {
+            return false
+        }
+        if topDownActive && dist < 0.35 && area >= 0.15 {
+            return false
+        }
         // BEV V3.8u (#2964 P1 #3): Never exempt a towering rig touching the very top edge of the 720p frame
         // (`topY <= 0.02 && heightFrac >= 0.40`, e.g. `E339 c06` 18-wheeler semi-trailer `topY=0.0, h=0.403..0.486,
         // ar=1.37..1.94`) regardless of wide aspect ratio or close range! Verified `0` FPs on `13/13` GOLD sells & `E336` SUVs.
@@ -211,7 +224,9 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
         isOversizedCommercial: Bool? = nil,
         isYellowHeavyEquip: Bool? = nil,
         isOwnRedSuvRisk: Bool? = nil,
-        isSedanCandidate: Bool? = nil
+        isSedanCandidate: Bool? = nil,
+        topDownActive: Bool = false,
+        hasDoorUnlockOcr: Bool = false
     ) {
         self.cx = cx.isFinite ? max(-1.0, min(1.0, cx)) : 0.0
         self.cy = cy.isFinite ? max(0.0, min(1.0, cy)) : 0.5
@@ -234,14 +249,17 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
             topY: self.topY,
             dist: self.dist,
             area: self.area,
-            aspectRatio: self.aspectRatio
+            aspectRatio: self.aspectRatio,
+            topDownActive: topDownActive,
+            hasDoorUnlockOcr: hasDoorUnlockOcr
         )
         let yellowEq = isYellowHeavyEquip ?? (self.yellowFrac >= 0.18)
         let ownRed = isOwnRedSuvRisk ?? (self.redFrac >= 0.18 && (self.aspectRatio < 1.45 || self.heightFrac >= 0.20))
         self.isOversizedCommercial = oversized
         self.isYellowHeavyEquip = yellowEq
         self.isOwnRedSuvRisk = ownRed
-        self.isSedanCandidate = isSedanCandidate ?? (!oversized && !yellowEq && !ownRed)
+        // BEV V3.8w (#2989 P0 #3): Reject tiny `area < 0.015` wall vents / electrical boxes from `isSedanCandidate`!
+        self.isSedanCandidate = isSedanCandidate ?? (!oversized && !yellowEq && !ownRed && (self.area >= 0.015))
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -953,7 +971,9 @@ public struct V3TrafficTracker: Sendable {
         maskEgoVehicle: Bool = true,
         pixelBuffer: CVPixelBuffer? = nil,
         minimapVisible: Bool = true,
-        cvIsPausedMenu: Bool = false
+        cvIsPausedMenu: Bool = false,
+        topDownActive: Bool = false,
+        hasDoorUnlockOcr: Bool = false
     ) -> V3TrafficSnapshot {
         let frame = Self.computeTrafficFrame(
             depthArr: depthArr,
@@ -1009,7 +1029,9 @@ public struct V3TrafficTracker: Sendable {
             maskEgoVehicle: maskEgoVehicle,
             pixelBuffer: pixelBuffer,
             minimapVisible: minimapVisible,
-            cvIsPausedMenu: cvIsPausedMenu
+            cvIsPausedMenu: cvIsPausedMenu,
+            topDownActive: topDownActive,
+            hasDoorUnlockOcr: hasDoorUnlockOcr
         )
 
         return V3TrafficSnapshot(
@@ -1033,7 +1055,9 @@ public struct V3TrafficTracker: Sendable {
         maskEgoVehicle: Bool,
         pixelBuffer: CVPixelBuffer? = nil,
         minimapVisible: Bool = true,
-        cvIsPausedMenu: Bool = false
+        cvIsPausedMenu: Bool = false,
+        topDownActive: Bool = false,
+        hasDoorUnlockOcr: Bool = false
     ) -> (
         cars: [V3CarBlobSnapshot],
         blindSpotLeft: Double,
@@ -1478,18 +1502,22 @@ public struct V3TrafficTracker: Sendable {
                     relVx = max(-2.0, min(2.0, 0.45 * prev.emaVx + 0.55 * rawVx))
                 }
             }
-            let isParked = (abs(relVx) < 0.18 && rb.area >= 0.008)
+            let isParked = (abs(relVx) < 0.18 && rb.area >= 0.015)
             let aspectRatio = rb.h > 1e-4 ? (rb.w * 16.0) / (rb.h * 9.0) : 1.5
             let isOversizedCommercial = V3CarBlobSnapshot.classifyOversizedCommercial(
                 heightFrac: rb.h,
                 topY: rb.topY,
                 dist: rb.dist,
                 area: rb.area,
-                aspectRatio: aspectRatio
+                aspectRatio: aspectRatio,
+                topDownActive: topDownActive,
+                hasDoorUnlockOcr: hasDoorUnlockOcr
             )
             let isYellowHeavyEquip = (rb.yellowFrac >= 0.18)
             let isOwnRedSuvRisk = (rb.redFrac >= 0.18 && (aspectRatio < 1.45 || rb.h >= 0.20))
-            let isSedanCandidate = !isOversizedCommercial && !isYellowHeavyEquip && !isOwnRedSuvRisk
+            // BEV V3.8w (#2989 P0 #3): Require `rb.area >= 0.015` so tiny warehouse wall vents & electrical boxes
+            // (`E341 c02`: `area=0.0015..0.0071`) NEVER promote to `isSedanCandidate` / `parkedCarTarget`!
+            let isSedanCandidate = !isOversizedCommercial && !isYellowHeavyEquip && !isOwnRedSuvRisk && (rb.area >= 0.015)
             tracked.append(V3CarBlobSnapshot(
                 cx: rb.cx, cy: rb.cy, w: rb.w, h: rb.h,
                 dist: rb.dist, area: rb.area, relVx: relVx, isParked: isParked,
@@ -1504,10 +1532,10 @@ public struct V3TrafficTracker: Sendable {
         }
         priorBlobs = nextPrior
 
-        // Stage-5.6.1 Sedan-Only Parked-Car Target:
-        // STRONGLY prefer `isSedanCandidate == true` & HARD-SKIP oversized commercial trucks, yellow heavy equipment, and own Red SUV!
+        // Stage-5.6.1 + BEV V3.8w (#2989 P0 #3) Sedan-Only Parked-Car Target:
+        // STRONGLY prefer `isSedanCandidate == true && area >= 0.015` & HARD-SKIP tiny wall vents, commercial trucks, yellow heavy equipment, and own Red SUV!
         var parkedTarget = V3ParkedCarTargetSnapshot.empty
-        if let slowBest = tracked.first(where: { $0.isSedanCandidate && abs($0.relVx) < 0.30 && $0.area >= 0.006 && $0.dist <= 0.85 }) {
+        if let slowBest = tracked.first(where: { $0.isSedanCandidate && abs($0.relVx) < 0.30 && $0.area >= 0.015 && $0.dist <= 0.85 }) {
             parkedTarget = V3ParkedCarTargetSnapshot(
                 present: true,
                 cx: slowBest.cx,
@@ -1521,7 +1549,7 @@ public struct V3TrafficTracker: Sendable {
                 redFrac: slowBest.redFrac,
                 yellowFrac: slowBest.yellowFrac
             )
-        } else if let fastCar = tracked.first(where: { $0.isSedanCandidate && abs($0.relVx) >= 0.30 && $0.area >= 0.006 }) {
+        } else if let fastCar = tracked.first(where: { $0.isSedanCandidate && abs($0.relVx) >= 0.30 && $0.area >= 0.015 }) {
             parkedTarget = V3ParkedCarTargetSnapshot(
                 present: false,
                 cx: fastCar.cx,
