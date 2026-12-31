@@ -553,6 +553,8 @@ public struct V3RuleHints: Equatable, Codable, Sendable {
     public let isOnFootNpcPrompt: Bool
     /// BEV V3.8k (#2769): Water swimming / diving OCR prompt (`潛水` / `潜水`) — corroborates dark-pier immersion.
     public let isWaterSwimPrompt: Bool
+    /// BEV V3.8o (#2861/#2863 P0 #2): Pause/Map menu OCR (`地圖`/`遊戲`/`設定`/`攝影工坊`/`返回`) — prevents pause-fade `s1=on_foot` from wiping `physEngineActive`!
+    public let isPauseOrMapMenuPrompt: Bool
 
     public init(
         redGlowRatio: Double = 0.0,
@@ -569,7 +571,8 @@ public struct V3RuleHints: Equatable, Codable, Sendable {
         isHoodOrTrunkPrompt: Bool = false,
         isPassengerSeatPrompt: Bool = false,
         isOnFootNpcPrompt: Bool = false,
-        isWaterSwimPrompt: Bool = false
+        isWaterSwimPrompt: Bool = false,
+        isPauseOrMapMenuPrompt: Bool = false
     ) {
         self.redGlowRatio = redGlowRatio
         self.activeQTEType = activeQTEType
@@ -586,6 +589,7 @@ public struct V3RuleHints: Equatable, Codable, Sendable {
         self.isPassengerSeatPrompt = isPassengerSeatPrompt
         self.isOnFootNpcPrompt = isOnFootNpcPrompt
         self.isWaterSwimPrompt = isWaterSwimPrompt
+        self.isPauseOrMapMenuPrompt = isPauseOrMapMenuPrompt
     }
 
     public static let empty = V3RuleHints()
@@ -6093,6 +6097,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             protagonistStandingVisible: s1.protagonistStandingVisible,
             isOnFootNpcPrompt: ruleHints.isOnFootNpcPrompt,
             isWaterSwimOcr: ruleHints.isWaterSwimPrompt,
+            isPauseOrMapMenuOcr: ruleHints.isPauseOrMapMenuPrompt || ruleHints.cvIsPausedMenu || ruleHints.isMapSearchRunning,
             lowerCenterVehFrac: s1.lowerCenterVehFrac,
             nearestVehArea: nearVehAreaForDT,
             waterFrac: s1.waterFrac,

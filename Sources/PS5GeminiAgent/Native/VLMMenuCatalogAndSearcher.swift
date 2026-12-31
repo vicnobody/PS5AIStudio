@@ -1139,6 +1139,40 @@ public enum V3OCRPromptClassifier {
         return sellKeywords.contains { joined.contains($0) }
     }
 
+    /// BEV V3.8o (#2861/#2863 P0 #2): Detects GTA VI Pause/Map menu OCR (`地圖`, `遊戲`, `設定`, `攝影工坊`,
+    /// `地圖標記`, `載入遊戲`, `儲存遊戲`, or `返回` paired with Pause/Map UI chrome) so transition frames where
+    /// raw ML `s1` flickers `.onFoot` while Pause/Map is already rendered NEVER wipe `physEngineActive` or `wasSeatedInGameplay`!
+    public static func isPauseOrMapMenuPrompt(_ ocrLines: [String]) -> Bool {
+        guard !ocrLines.isEmpty else { return false }
+        if hasLockedDoorPrompt(ocrLines)
+            || isPassengerSeatPrompt(ocrLines)
+            || isPayNSpraySellMenu(ocrLines)
+            || isOnFootNpcInteractionPrompt(ocrLines) {
+            return false
+        }
+        let joined = ocrLines.joined(separator: " ")
+        let shopExclusions = ["出售", "噴漆", "修復", "修理", "登記", "給點顏色"]
+        if shopExclusions.contains(where: { joined.contains($0) }) {
+            return false
+        }
+        let strongZhKeywords = [
+            "地圖", "遊戲", "設定", "攝影工坊", "影工坊", "地圖標記", "載入遊戲", "儲存遊戲", "移除目的地", "設定目的地",
+            "地图", "游戏", "设定", "摄影工坊", "地图标记", "载入游戏", "储存游戏"
+        ]
+        if strongZhKeywords.contains(where: { joined.contains($0) }) {
+            return true
+        }
+        if joined.contains("返回") {
+            let pauseChromeCues = ["選擇", "选择", "◎", "商店", "協助", "工坊"]
+            if pauseChromeCues.contains(where: { joined.contains($0) }) {
+                return true
+            }
+        }
+        let lower = joined.lowercased()
+        let strongEnKeywords = ["pause menu", "photo mode", "set waypoint", "remove waypoint", "load game", "save game"]
+        return strongEnKeywords.contains(where: { lower.contains($0) })
+    }
+
     public static func isAccidentalMenuOverlay(_ ocrLines: [String]) -> Bool {
         let joined = ocrLines.joined(separator: " ")
         let lower = joined.lowercased()

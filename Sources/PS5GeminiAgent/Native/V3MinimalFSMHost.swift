@@ -1127,17 +1127,14 @@ public final class V3MinimalFSMHost {
         return currentTaskSource != nil
     }
 
+    /// Halts the active coroutine (`__stopRun`) and clears `_activeCallStack`, while intentionally preserving
+    /// the last post-epoch HFSM telemetry (`_latestHFSM`, `_hfsmHistory`, `_hfsmCompletedCodes`, `_hfsmHotspots`)
+    /// so operators can inspect post-epoch Hotspot Profiler & transition traces until the next `hotReload` / `restartCurrent`!
     public func stop() {
         lock.lock()
         defer { lock.unlock() }
         _ = ctx?.objectForKeyedSubscript("__stopRun")?.call(withArguments: [])
         _activeCallStack = []
-        _latestHFSM = nil
-        _hfsmHistory = []
-        _hfsmCompletedCodes = []
-        _hfsmHotspots = nil
-        _hfsmTickCounter = 0
-        _hfsmPrevCode = ""
     }
 
     private static func normalizeCallCounts(_ raw: Any?) -> [String: Int] {

@@ -560,10 +560,13 @@ final class V3MinimalFSMTests: XCTestCase {
         XCTAssertEqual(controller.hfsmHistory.last?.to, "5c-0")
         XCTAssertEqual(controller.hfsmHistory.last?.transition, "retreat")
         controller.stop()
-        XCTAssertNil(controller.latestHFSM)
-        XCTAssertNil(controller.statusDictionary()["hfsm"])
-        XCTAssertTrue(controller.hfsmHistory.isEmpty)
-        XCTAssertTrue(controller.hfsmCompletedCodes.isEmpty)
+        // BEV V3.8o (#2863): `stop()` sets `active: false` while retaining last HFSM state, history, and completedCodes
+        // for post-epoch inspection until next `hotReload` / `activateCurrentScript`!
+        let postStopStatus = controller.statusDictionary()
+        XCTAssertEqual(postStopStatus["active"] as? Bool, false)
+        XCTAssertEqual(controller.latestHFSM?.code, "5c-0")
+        XCTAssertNotNil(postStopStatus["hfsm"])
+        XCTAssertFalse(controller.hfsmHistory.isEmpty)
 
         // JS-provided `globalThis.__FSM_HFSM_HISTORY__` + `__FSM_HFSM_COMPLETED__` takes priority cleanly!
         let jsHistTask = """
@@ -776,6 +779,105 @@ final class V3MinimalFSMTests: XCTestCase {
 
         // Legacy "5c" normalization check
         XCTAssertEqual(V3HFSMState.parse(from: ["phase": 5, "code": "5c", "label": "舊版脫困"])?.code, "5c-0")
+    }
+
+    /// BEV V3.8o (#2863 Item 3): `stop()` preserves the final post-epoch HFSM (`hfsm`, `hotspots`, `history`,
+    /// `completedCodes`) in `statusDictionary()` with `active: false` so Vic can inspect post-epoch Hotspot Profiler
+    /// stats on `:8767/hfsm` and App, and cleanly resets all HFSM telemetry on next `activateCurrentScript` / `hotReload`!
+    func testV38oPostStopHFSMHotspotsRetentionAndResetOnNextRun() throws {
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {}, action: act }; };
+        """
+        let epochTaskJS = """
+        registerSkill("epoch_hotspots", function*(ctx, cfg) {
+          globalThis.__FSM_HFSM_COMPLETED_CODES__ = ["1b", "2a", "3b", "4e"];
+          globalThis.__FSM_HFSM_HOTSPOTS__ = {
+            totalTicks: 912,
+            topStates: [
+              { code: "5a", label: "馬路巡航", pct: 54.0, hits: 7, retreats: 1 },
+              { code: "5c-4", label: "三點調頭", pct: 22.5, hits: 3, retreats: 2 }
+            ],
+            topEdges: [
+              { from: "5c-0", to: "5c-4", count: 3, isLoop: false },
+              { from: "1a", to: "2a", count: 9, isLoop: true }
+            ]
+          };
+          yield {
+            r2: 0.50, tag: "pos:bold_drive_cruise",
+            hfsm: {
+              phase: 5, code: "5a", label: "馬路巡航",
+              retreatTo: "5c-0", advanceTo: "6a", transition: "advance", reason: "cruise_to_shop",
+              callStack: ["5a"], depth: 1
+            }
+          };
+          yield {
+            r2: 0.0, l2: 0.50, tag: "pos:stuck_5c4_three_point",
+            hfsm: {
+              phase: 5, code: "5c-4", label: "三點調頭",
+              retreatTo: "5c-0", advanceTo: "5a", transition: "retreat", reason: "wall_pin",
+              callStack: ["5a", "5c-0", "5c-4"], returnTo: "5a", depth: 2,
+              triedPlaybooks: ["5c-2"]
+            }
+          };
+          return { ok: true };
+        });
+        """
+
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let controller = V3MinimalFSMController()
+        try controller.hotReload(
+            projectDir: projectRoot.path,
+            taskScripts: [guardsJS, epochTaskJS],
+            entrySkill: "epoch_hotspots",
+            activate: true
+        ).get()
+        _ = try XCTUnwrap(controller.step(obs: makeObs()))
+        _ = try XCTUnwrap(controller.step(obs: makeObs()))
+
+        // Stop AI (end of epoch) -> `active: false` & `activeCallStack: []`, while HFSM + Hotspots + History + CompletedCodes STAY!
+        controller.stop()
+        let postStop = controller.statusDictionary()
+        XCTAssertEqual(postStop["active"] as? Bool, false)
+        XCTAssertEqual((postStop["activeCallStack"] as? [String])?.isEmpty, true)
+        let hfsmAfterStop = try XCTUnwrap(postStop["hfsm"] as? [String: Any], "Post-stop status MUST retain final hfsm snapshot!")
+        XCTAssertEqual(hfsmAfterStop["code"] as? String, "5c-4")
+        let hsAfterStop = try XCTUnwrap(postStop["hfsmHotspots"] as? [String: Any], "Post-stop status MUST retain hfsmHotspots!")
+        XCTAssertEqual(hsAfterStop["totalTicks"] as? Int, 912)
+        let nestedHs = try XCTUnwrap(hfsmAfterStop["hotspots"] as? [String: Any])
+        XCTAssertEqual(nestedHs["totalTicks"] as? Int, 912)
+        XCTAssertEqual((postStop["hfsmCompletedCodes"] as? [String])?.count, 4)
+        XCTAssertGreaterThanOrEqual((postStop["hfsmHistory"] as? [[String: Any]])?.count ?? 0, 2)
+        XCTAssertGreaterThan(try JSONSerialization.data(withJSONObject: postStop).count, 128)
+
+        // Start next run (`activateCurrentScript`) -> cleanly wipes previous epoch's HFSM / hotspots / history!
+        let restarted = controller.activateCurrentScript()
+        XCTAssertTrue(restarted.ok)
+        let afterRestart = controller.statusDictionary()
+        XCTAssertEqual(afterRestart["active"] as? Bool, true)
+        XCTAssertNil(afterRestart["hfsm"], "Next start_ai MUST cleanly reset previous epoch's hfsm snapshot!")
+        XCTAssertNil(afterRestart["hfsmHotspots"], "Next start_ai MUST cleanly reset previous epoch's hotspots!")
+        XCTAssertTrue(controller.hfsmHistory.isEmpty)
+        XCTAssertTrue(controller.hfsmCompletedCodes.isEmpty)
+
+        // Step once, then reload with `activate: false` -> ALSO cleanly resets!
+        _ = try XCTUnwrap(controller.step(obs: makeObs()))
+        XCTAssertNotNil(controller.hfsmHotspots)
+        try controller.hotReload(
+            projectDir: projectRoot.path,
+            taskScripts: [guardsJS, epochTaskJS],
+            entrySkill: "epoch_hotspots",
+            activate: false
+        ).get()
+        let afterLoadIdle = controller.statusDictionary()
+        XCTAssertEqual(afterLoadIdle["active"] as? Bool, false)
+        XCTAssertNil(afterLoadIdle["hfsm"])
+        XCTAssertNil(afterLoadIdle["hfsmHotspots"])
+        XCTAssertTrue(controller.hfsmHistory.isEmpty)
     }
 
     private func makeSyntheticRingCGImage(width w: Int, height h: Int, drawRing: Bool) -> CGImage {

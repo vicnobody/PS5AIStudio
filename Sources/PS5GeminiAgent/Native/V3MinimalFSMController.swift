@@ -636,12 +636,13 @@ public final class V3MinimalFSMController {
         return result
     }
 
+    /// Stops active FSM execution (`active: false`) while preserving `_latestHFSM` & host hotspots/history/completedCodes
+    /// for post-epoch inspection on `/hfsm` and native App UI (cleanly wiped on next `activateCurrentScript` / `hotReload` / `rollback`).
     public func stop() {
         lock.lock()
         let h = host
         _isActive = false
         _isDryRun = false
-        _latestHFSM = nil
         lock.unlock()
         h?.stop()
     }

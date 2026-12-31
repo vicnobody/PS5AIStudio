@@ -2751,7 +2751,7 @@ private struct V3HFSMFlowGraphSheetView: View {
         let isLiveActive = model.isAIRunning || (fsm["active"] as? Bool) == true
         let liveHFSM: V3HFSMState? = isLiveActive
             ? (out.hfsm ?? model.minimalFSM.latestHFSM ?? V3HFSMState.parse(from: fsm["hfsm"]))
-            : nil
+            : (model.minimalFSM.latestHFSM ?? V3HFSMState.parse(from: fsm["hfsm"]))
         let activeCode = liveHFSM?.code ?? ""
         let completedSet = Set(model.minimalFSM.hfsmCompletedCodes)
         let triedSet = Set(liveHFSM?.triedPlaybooks ?? [])
@@ -2773,13 +2773,14 @@ private struct V3HFSMFlowGraphSheetView: View {
                     .font(.system(size: 13.5, weight: .bold))
                     .foregroundColor(.white)
                 if let liveHFSM {
-                    let badgeCol: Color = liveHFSM.isInterrupt ? .red : .mint
-                    Text("● LIVE \(liveHFSM.displayBadgeText)")
+                    let badgeCol: Color = isLiveActive ? (liveHFSM.isInterrupt ? .red : .mint) : .orange
+                    let prefix = isLiveActive ? "● LIVE" : "⏸ 上輪終態"
+                    Text("\(prefix) \(liveHFSM.displayBadgeText)")
                         .font(.system(size: 10.5, weight: .black, design: .monospaced))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(badgeCol.opacity(0.25))
-                        .foregroundColor(liveHFSM.isInterrupt ? .white : badgeCol)
+                        .foregroundColor((isLiveActive && liveHFSM.isInterrupt) ? .white : badgeCol)
                         .cornerRadius(5)
                         .overlay(RoundedRectangle(cornerRadius: 5).stroke(badgeCol, lineWidth: 1))
                 } else {

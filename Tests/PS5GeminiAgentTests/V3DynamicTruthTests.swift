@@ -130,16 +130,16 @@ final class V3DynamicTruthTests: XCTestCase {
         XCTAssertTrue(truth.physSeatedInCar, "3-frame ML .onFoot shade/convertible flicker MUST NOT drop physSeatedInCar!")
         XCTAssertTrue(truth.physEngineActive, "3-frame ML .onFoot flicker MUST NOT wipe physEngineActive!")
 
-        // Sustained stationary `.onFoot` (>= 0.50s without ego mask) OR immediate `protagonistStandingVisible` exit clears both!
-        for _ in 0..<18 {
+        // Sustained stationary `.onFoot` (BEV V3.8o: >= 1.20s with `!egoCarVisible && egoCov < 0.12`, or >= 0.35s with `protagonistStandingVisible`) clears both!
+        for _ in 0..<40 {
             truth = refiner.update(.init(
                 dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90,
                 minimapVisible: true, minimapDiff: 0.1, flowMagMean: 0.002,
                 r2Norm: 0.0, lowerCenterVehFrac: 0.0, bevEgoMaskActiveCells: 0
             ))
         }
-        XCTAssertFalse(truth.physSeatedInCar, "Sustained >= 0.50s stationary .onFoot exit MUST clear physSeatedInCar!")
-        XCTAssertFalse(truth.physEngineActive, "Sustained >= 0.50s stationary .onFoot exit MUST clear physEngineActive!")
+        XCTAssertFalse(truth.physSeatedInCar, "Sustained >= 1.20s stationary .onFoot exit (egoCov < 0.12) MUST clear physSeatedInCar!")
+        XCTAssertFalse(truth.physEngineActive, "Sustained >= 1.20s stationary .onFoot exit (egoCov < 0.12) MUST clear physEngineActive!")
 
         // (F) BEV V3.8k (#2781 P1 #4): Uniform-asphalt freeway / dark night road low-flow cruise
         //     (`GOLD E317`: flowMag=0.0039, mm=7.92, mot=7.10, r2=0.35) MUST latch physEngineActive=true,
@@ -672,5 +672,134 @@ final class V3DynamicTruthTests: XCTestCase {
         }
         XCTAssertTrue(truth.physMoving, "Freeway cruise (`l5=false`) MUST remain physMoving=true!")
         XCTAssertFalse(truth.physStuckPushing)
+    }
+
+    /// BEV V3.8o (#2861/#2863): Verbatim E332 P0 #1 (Shaded Dead-End Alley `egoCov=0.217..0.251`, `egoVis=false`,
+    /// `l5=false` False Unseat) & P0 #2 (Pause-Fade `s1=.onFoot` w/ `['攝影工坊 O 選擇 X', '返回 ◎']` OCR Wiping `physEngineActive`)!
+    func testV38oE332ShadedAlleyEgoCovSeatHoldAndPauseFadeEngineRetention() throws {
+        // --- Part 1: V3OCRPromptClassifier.isPauseOrMapMenuPrompt positive & negative controls ---
+        XCTAssertTrue(V3OCRPromptClassifier.isPauseOrMapMenuPrompt(["攝影工坊 O 選擇 X", "返回 ◎"]),
+                      "Exact E332 c07 i=641 pause-fade OCR MUST classify as Pause/Map menu!")
+        XCTAssertTrue(V3OCRPromptClassifier.isPauseOrMapMenuPrompt(["VI 三： 地圖 遊戲 ◎ 商店", "設定"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isPauseOrMapMenuPrompt(["影工坊 選擇 8 返回◎"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isPauseOrMapMenuPrompt(["載入遊戲", "地圖標記"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isPauseOrMapMenuPrompt(["出售載具 $2,925", "返回"]),
+                       "Pay 'n' Spray sell menu MUST NOT trigger isPauseOrMapMenuPrompt!")
+        XCTAssertFalse(V3OCRPromptClassifier.isPauseOrMapMenuPrompt(["修理", "噴漆", "出售", "返回"]),
+                       "Pay 'n' Spray item list with 返回 MUST NOT trigger isPauseOrMapMenuPrompt!")
+        XCTAssertFalse(V3OCRPromptClassifier.isPauseOrMapMenuPrompt(["△ 複製鑰匙", "□ 破窗"]),
+                       "Key-cloner door prompt MUST NOT trigger isPauseOrMapMenuPrompt!")
+        XCTAssertFalse(V3OCRPromptClassifier.isPauseOrMapMenuPrompt(["平息", "警告", "遊客"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isPauseOrMapMenuPrompt([]))
+
+        let refiner = V3DynamicTruthRefiner()
+
+        // Latch running vehicle via genuine driving
+        var truth = V3DynamicTruth.empty
+        for _ in 0..<18 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                minimapDiff: 9.0, motionEma: 12.0, mlEgoSpeed: 0.30,
+                flowMagMean: 0.030, flowDiv: 0.010, r2Norm: 0.55, l2Norm: 0.0,
+                lowerCenterVehFrac: 0.28, bevEgoMaskActiveCells: 260,
+                egoCarVisible: true, egoCarCoverage: 0.55
+            ))
+        }
+        XCTAssertTrue(truth.physSeatedInCar && truth.physEngineActive)
+
+        // --- Part 2: E332 P0 #2 — Pause-Fade `s1=.onFoot` with Pause OCR preserves `physEngineActive` & `wasSeatedInGameplay` ---
+        let pauseOcr = V3OCRPromptClassifier.isPauseOrMapMenuPrompt(["攝影工坊 O 選擇 X", "返回 ◎"])
+        XCTAssertTrue(pauseOcr)
+        for _ in 0..<6 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.78, minimapVisible: false,
+                minimapDiff: 0.0, motionEma: 0.2, mlEgoSpeed: 0.0,
+                flowMagMean: 0.001, r2Norm: 0.0, l2Norm: 0.0,
+                isPauseOrMapMenuOcr: pauseOcr,
+                egoCarVisible: false, egoCarCoverage: 0.0
+            ))
+            XCTAssertTrue(truth.physEngineActive, "BEV V3.8o P0 #2: Pause-fade OCR frame (`s1=.onFoot`) MUST preserve physEngineActive=true!")
+            XCTAssertEqual(truth.refinedS1, "menu", "Pause-fade OCR override MUST report refinedS1='menu'!")
+        }
+        // Enter actual Map screen, then close back to driving (with 1-tick fade flicker `s1=.onFoot`) -> engine STILL active!
+        for _ in 0..<10 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .map, minimapVisible: false, isPauseOrMapMenuOcr: true
+            ))
+            XCTAssertTrue(truth.physEngineActive)
+        }
+        truth = refiner.update(.init(
+            dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.65, minimapVisible: true,
+            egoCarVisible: false, egoCarCoverage: 0.0
+        ))
+        XCTAssertTrue(truth.physSeatedInCar, "1-tick Map-close fade flicker MUST NOT unseat running car!")
+        XCTAssertTrue(truth.physEngineActive, "1-tick Map-close fade flicker MUST NOT wipe physEngineActive (cures 5x Map loop)!")
+        truth = refiner.update(.init(
+            dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+            egoCarVisible: true, egoCarCoverage: 0.52
+        ))
+        XCTAssertTrue(truth.physSeatedInCar && truth.physEngineActive)
+
+        // --- Part 3: E332 P0 #1 — Verbatim c07 Shaded Hotel Alley (`egoCov=0.251 -> 0.217`, `egoVis=false`, `l5=false`) ---
+        // Hold for 55 ticks (~1.81s) with `s1=.onFoot`, `!protagonistStandingVisible`, `l5=false` -> ZERO false unseats!
+        for step in 0..<55 {
+            let cov = (step < 15) ? 0.251 : ((step % 2 == 0) ? 0.228 : 0.217)
+            let vis = (cov >= 0.25)
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.80, minimapVisible: true,
+                minimapDiff: 0.15, motionEma: 0.50, mlEgoSpeed: 0.0,
+                flowMagMean: 0.001, r2Norm: 0.49, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                lowerCenterVehFrac: 0.04, bevEgoMaskActiveCells: 0,
+                bevL5ContactLocked: false,
+                egoCarVisible: vis, egoCarCoverage: cov
+            ))
+            XCTAssertTrue(truth.physSeatedInCar, "BEV V3.8o P0 #1: Shaded alley egoCov=\(cov) (egoVis=\(vis)) MUST hold physSeatedInCar=true!")
+            XCTAssertTrue(truth.physEngineActive, "BEV V3.8o P0 #1: Shaded alley MUST preserve physEngineActive=true!")
+        }
+
+        // Negative control A (genuine `5d` bailout exit like E332 c08: car completely gone `egoVis=false, egoCov=0.00 < 0.12`):
+        // Holds through < 1.20s (30 ticks = 0.99s), then cleanly unseats by 1.25s (38 ticks)!
+        for step in 1...40 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.92, minimapVisible: true,
+                minimapDiff: 0.10, motionEma: 0.30, mlEgoSpeed: 0.0,
+                flowMagMean: 0.001, r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                egoCarVisible: false, egoCarCoverage: 0.0
+            ))
+            if step <= 30 {
+                XCTAssertTrue(truth.physSeatedInCar, "Running car absence < 1.0s MUST hold seated during transient camera dip")
+            }
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Sustained >= 1.20s (`!egoCarVisible && egoCov < 0.12`) MUST cleanly unseat (c08 5d exit)!")
+        XCTAssertFalse(truth.physEngineActive)
+
+        // Negative control B: Re-latch running car, then verify genuine stationary `protagonistStandingVisible=true`
+        // holds at 0.25s (7 ticks) and cleanly unseats at >= 0.35s (12 ticks) EVEN when `egoCov = 0.24`!
+        for _ in 0..<18 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                minimapDiff: 8.5, motionEma: 11.0, mlEgoSpeed: 0.30,
+                flowMagMean: 0.028, r2Norm: 0.50,
+                lowerCenterVehFrac: 0.25, bevEgoMaskActiveCells: 240,
+                egoCarVisible: true, egoCarCoverage: 0.52
+            ))
+        }
+        XCTAssertTrue(truth.physSeatedInCar && truth.physEngineActive)
+        for step in 1...13 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.88, minimapVisible: true,
+                minimapDiff: 0.10, motionEma: 0.30, mlEgoSpeed: 0.0,
+                flowMagMean: 0.001, r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: true,
+                egoCarVisible: false, egoCarCoverage: 0.24
+            ))
+            if step <= 8 {
+                XCTAssertTrue(truth.physSeatedInCar, "Standing protagonist debounce < 0.35s MUST ignore brief glitches")
+            }
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Sustained >= 0.35s stationary standing protagonist MUST unseat even with egoCov=0.24!")
+        XCTAssertFalse(truth.physEngineActive)
     }
 }

@@ -144,6 +144,9 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
         public let protagonistStandingVisible: Bool
         public let isOnFootNpcPrompt: Bool
         public let isWaterSwimOcr: Bool
+        /// BEV V3.8o (#2861/#2863 P0 #2): Pause/Map menu OCR corroboration (`地圖`/`遊戲`/`設定`/`攝影工坊`/`返回`)
+        /// prevents pause-fade `s1 = .onFoot` frames from wiping `physEngineActive` or `wasSeatedInGameplay`!
+        public let isPauseOrMapMenuOcr: Bool
         public let lowerCenterVehFrac: Double
         public let nearestVehArea: Double
         public let waterFrac: Double
@@ -190,6 +193,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             protagonistStandingVisible: Bool = false,
             isOnFootNpcPrompt: Bool = false,
             isWaterSwimOcr: Bool = false,
+            isPauseOrMapMenuOcr: Bool = false,
             lowerCenterVehFrac: Double = 0.0,
             nearestVehArea: Double = 0.0,
             waterFrac: Double = 0.0,
@@ -232,6 +236,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             self.protagonistStandingVisible = protagonistStandingVisible
             self.isOnFootNpcPrompt = isOnFootNpcPrompt
             self.isWaterSwimOcr = isWaterSwimOcr
+            self.isPauseOrMapMenuOcr = isPauseOrMapMenuOcr
             self.lowerCenterVehFrac = lowerCenterVehFrac
             self.nearestVehArea = nearestVehArea
             self.waterFrac = waterFrac
@@ -339,7 +344,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             }
             let r3RearPeekActive = (r3RearPeekHoldSec > 0.0)
 
-            let isMenuOrMap = (inp.s1State == .menu || inp.s1State == .map)
+            let isMenuOrMap = (inp.s1State == .menu || inp.s1State == .map || inp.isPauseOrMapMenuOcr)
             let isNonGameplay = isMenuOrMap || inp.s1State == .loading || inp.s1State == .cutscene || inp.s1State == .busted
             if isMenuOrMap {
                 menuExitGraceSec = 0.45
@@ -408,7 +413,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 standingVetoStreakSec = 0.0
             }
             let standingUnseatAllowed: Bool = alreadySeatedRunning
-                ? (standingVetoStreakSec >= 0.25 && !curMovingNow && prevSpeedAbs < 1.5)
+                ? (standingVetoStreakSec >= 0.35 && !curMovingNow && prevSpeedAbs < 1.5)
                 : inp.protagonistStandingVisible
             let npcPromptUnseatAllowed: Bool = alreadySeatedRunning
                 ? (inp.isOnFootNpcPrompt && !curMovingNow && prevSpeedAbs < 1.5)
@@ -420,11 +425,15 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 || (inp.egoCarVisible && egoCov >= 0.35)
                 || physEngineActive
                 || (wasSeatedInGameplay && pFoot < 0.65)
-            // BEV V3.8n (#2843/#2845 P0 #3): Tire smoke / van corner-pin dipped `egoCarCoverage` to 0.38..0.46 while
-            // protagonist remained seated in driver seat. Lower threshold to `>= 0.30` OR `bevL5ContactLocked` (still
-            // yielding cleanly whenever stationary `protagonistStandingVisible` is sustained >= 0.35s / `hardOnFootVeto`!).
+            // BEV V3.8n (#2843/#2845 P0 #3) + BEV V3.8o (#2861/#2863 P0 #1):
+            // Shaded dead-end alleys / dark vehicles drop SemSeg `egoCarCoverage` to 0.217..0.251 (even below
+            // `egoCarVisible`'s 0.25 threshold) while protagonist remains seated in a running car (`!protagonistStandingVisible`).
+            // Retain `physSeatedInCar = true` whenever `egoCarVisible || egoCov >= 0.15 || bevL5ContactLocked` (still
+            // yielding cleanly whenever stationary `protagonistStandingVisible` is sustained >= 0.35s / `hardOnFootVeto`!),
+            // and require `(!egoCarVisible && egoCov < 0.12)` sustained for >= 1.20s before unseating a running car without
+            // standing-protagonist confirmation!
             let wallPinnedCarStillVisible = alreadySeatedRunning
-                && ((inp.egoCarVisible && egoCov >= 0.30) || inp.bevL5ContactLocked)
+                && (inp.egoCarVisible || egoCov >= 0.15 || inp.bevL5ContactLocked)
                 && (standingVetoStreakSec < 0.35)
 
             let physSeatedInCar: Bool
@@ -444,11 +453,23 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 wasSeatedInGameplay = physSeatedInCar
             } else if wasSeatedInGameplay && inp.s1State == .onFoot {
                 let movingStillInCar = flowCorrob
-                    && (r2 >= 0.20 || inp.bevEgoMaskActiveCells >= 100 || lcVeh >= 0.12 || egoCov >= 0.30)
+                    && (r2 >= 0.20 || inp.bevEgoMaskActiveCells >= 100 || lcVeh >= 0.12 || egoCov >= 0.15)
                     && pFoot < 0.85
                 if movingStillInCar || wallPinnedCarStillVisible {
                     onFootFlickerSec = max(0.0, onFootFlickerSec - dt)
                     physSeatedInCar = true
+                } else if alreadySeatedRunning {
+                    if !inp.egoCarVisible && egoCov < 0.12 {
+                        onFootFlickerSec += dt
+                    } else {
+                        onFootFlickerSec = max(0.0, onFootFlickerSec - 0.5 * dt)
+                    }
+                    if onFootFlickerSec < 1.20 {
+                        physSeatedInCar = true
+                    } else {
+                        physSeatedInCar = false
+                        wasSeatedInGameplay = false
+                    }
                 } else {
                     onFootFlickerSec += dt
                     if onFootFlickerSec < 0.45 {
@@ -572,7 +593,9 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             let physForwardCrawlOk = !isNonGameplay && !physStuckPushing && !physInWater && (bestClear >= 1.25 || !inp.bevL5ContactLocked)
             let refinedS1: String
             if isNonGameplay || inp.s1State == .inCombat || inp.s1State == .indoors || inp.s1State == .unknown {
-                refinedS1 = inp.s1State.rawValue
+                refinedS1 = (inp.isPauseOrMapMenuOcr && inp.s1State != .menu && inp.s1State != .map)
+                    ? V3S1State.menu.rawValue
+                    : inp.s1State.rawValue
             } else if physInWater {
                 refinedS1 = V3S1State.inWater.rawValue
             } else if physSeatedInCar {
