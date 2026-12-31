@@ -6128,7 +6128,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             minimapGeoWaterLeft: s1.minimapGeo.waterLeft,
             minimapGeoWaterRight: s1.minimapGeo.waterRight,
             isSeatedVehicleOcr: ruleHints.isPassengerSeatPrompt,
-            isDoorExteriorPrompt: ruleHints.isLockedDoorPrompt || ruleHints.isKeyClonerDoorMenu || ruleHints.isHoodOrTrunkPrompt
+            isDoorExteriorPrompt: ruleHints.isLockedDoorPrompt || ruleHints.isKeyClonerDoorMenu || ruleHints.isHoodOrTrunkPrompt,
+            isTrianglePressed: (prevButtonsMaskBEV & UInt32(CB_BTN_TRIANGLE)) != 0,
+            bevTopDownActive: bev25cmSnap.topDownActive
         ))
 
         // 6. Pure V3.3 CoreML Neural Policy Output + Pure 60 Hz Perception (0 legacy S0 rules; SF/GF runs in MinimalFSM)
@@ -6617,7 +6619,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             bevWaterCells: shadowBEVSnap.waterCells,
             minimapGeoWaterAhead: s1.minimapGeo.waterAhead,
             minimapGeoWaterLeft: s1.minimapGeo.waterLeft,
-            minimapGeoWaterRight: s1.minimapGeo.waterRight
+            minimapGeoWaterRight: s1.minimapGeo.waterRight,
+            isTrianglePressed: (shButtonsDT & UInt32(CB_BTN_TRIANGLE)) != 0,
+            bevTopDownActive: shadowBEVSnap.topDownActive
         ))
         let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         lock.withLock {

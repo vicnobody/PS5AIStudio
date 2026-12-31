@@ -130,16 +130,16 @@ final class V3DynamicTruthTests: XCTestCase {
         XCTAssertTrue(truth.physSeatedInCar, "3-frame ML .onFoot shade/convertible flicker MUST NOT drop physSeatedInCar!")
         XCTAssertTrue(truth.physEngineActive, "3-frame ML .onFoot flicker MUST NOT wipe physEngineActive!")
 
-        // Sustained stationary `.onFoot` (BEV V3.8o: >= 1.20s with `!egoCarVisible && egoCov < 0.12`, or >= 0.35s with `protagonistStandingVisible`) clears both!
-        for _ in 0..<40 {
+        // Sustained stationary `.onFoot` (BEV V3.8t: >= 2.50s unprompted zero-pedal car-gone with `!egoCarVisible && egoCov < 0.08`, or >= 0.45s w/ `triangle`, or >= 0.35s w/ `protagonistStandingVisible`) clears both!
+        for _ in 0..<80 {
             truth = refiner.update(.init(
                 dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90,
                 minimapVisible: true, minimapDiff: 0.1, flowMagMean: 0.002,
                 r2Norm: 0.0, lowerCenterVehFrac: 0.0, bevEgoMaskActiveCells: 0
             ))
         }
-        XCTAssertFalse(truth.physSeatedInCar, "Sustained >= 1.20s stationary .onFoot exit (egoCov < 0.12) MUST clear physSeatedInCar!")
-        XCTAssertFalse(truth.physEngineActive, "Sustained >= 1.20s stationary .onFoot exit (egoCov < 0.12) MUST clear physEngineActive!")
+        XCTAssertFalse(truth.physSeatedInCar, "Sustained >= 2.50s unprompted stationary .onFoot exit (egoCov < 0.08) MUST clear physSeatedInCar!")
+        XCTAssertFalse(truth.physEngineActive, "Sustained >= 2.50s unprompted stationary .onFoot exit (egoCov < 0.08) MUST clear physEngineActive!")
 
         // (F) BEV V3.8k (#2781 P1 #4): Uniform-asphalt freeway / dark night road low-flow cruise
         //     (`GOLD E317`: flowMag=0.0039, mm=7.92, mot=7.10, r2=0.35) MUST latch physEngineActive=true,
@@ -758,9 +758,9 @@ final class V3DynamicTruthTests: XCTestCase {
             XCTAssertTrue(truth.physEngineActive, "BEV V3.8o P0 #1: Shaded alley MUST preserve physEngineActive=true!")
         }
 
-        // Negative control A (genuine `5d` bailout exit like E332 c08: car completely gone `egoVis=false, egoCov=0.00 < 0.12`):
-        // Holds through < 1.20s (30 ticks = 0.99s), then cleanly unseats by 1.25s (38 ticks)!
-        for step in 1...40 {
+        // Negative control A (unprompted owner-yank / zero-pedal car completely gone `egoVis=false, egoCov=0.00 < 0.08`, no `triangle`):
+        // BEV V3.8t: Holds through < 2.50s (70 ticks = 2.31s), then cleanly unseats by 2.64s (80 ticks)!
+        for step in 1...80 {
             truth = refiner.update(.init(
                 dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.92, minimapVisible: true,
                 minimapDiff: 0.10, motionEma: 0.30, mlEgoSpeed: 0.0,
@@ -768,11 +768,11 @@ final class V3DynamicTruthTests: XCTestCase {
                 protagonistStandingVisible: false,
                 egoCarVisible: false, egoCarCoverage: 0.0
             ))
-            if step <= 30 {
-                XCTAssertTrue(truth.physSeatedInCar, "Running car absence < 1.0s MUST hold seated during transient camera dip")
+            if step <= 70 {
+                XCTAssertTrue(truth.physSeatedInCar, "Unprompted running-car absence < 2.50s MUST hold seated during transient canopy/camera dip")
             }
         }
-        XCTAssertFalse(truth.physSeatedInCar, "Sustained >= 1.20s (`!egoCarVisible && egoCov < 0.12`) MUST cleanly unseat (c08 5d exit)!")
+        XCTAssertFalse(truth.physSeatedInCar, "Sustained >= 2.50s unprompted zero-pedal (`!egoCarVisible && egoCov < 0.08`) MUST cleanly unseat!")
         XCTAssertFalse(truth.physEngineActive)
 
         // Negative control B: Re-latch running car, then verify genuine stationary `protagonistStandingVisible=true`
@@ -1454,5 +1454,184 @@ final class V3DynamicTruthTests: XCTestCase {
         ))
         XCTAssertTrue(canalSeawall.physInWater,
                       "E333 EV1 canal seawall (waterRight=0.786 > 0.05) MUST remain physInWater=true!")
+    }
+
+    /// BEV V3.8t (#2950 P0 #1): Tree-canopy foliage occlusion of a confirmed running car (`E338 c07`:
+    /// green Schafter V12 driving at 15.9 m/s under dense tree leaves -> `egoVis=false, egoCov=0.00,
+    /// s1=.onFoot, flowMag=0.0014..0.0020` for `>= 1.55s` while `r2=0.39..0.65`) MUST NEVER drop
+    /// `physSeatedInCar` or `physEngineActive`, while ALL genuine exits (`5d` `triangle` bailout even
+    /// with `bevL5ContactLocked` / `bevTopDownActive`, standing protagonist `>= 0.35s`, genuine on-foot
+    /// walk-away `>= 0.80s`, and unprompted zero-pedal car-gone `>= 2.50s`) MUST still cleanly unseat!
+    func testV38tE338TreeCanopyRunningCarSeatHoldAndGenuineExitUnseat() throws {
+        let refiner = V3DynamicTruthRefiner()
+
+        func latchRunningCar() -> V3DynamicTruth {
+            refiner.reset()
+            var t = V3DynamicTruth.empty
+            for _ in 0..<20 {
+                t = refiner.update(.init(
+                    dtSec: 0.033, s1State: .inVehicle, probsOnFoot: 0.05, minimapVisible: true,
+                    minimapDiff: 10.5, motionEma: 16.0, mlEgoSpeed: 0.33,
+                    flowMagMean: 0.032, r2Norm: 0.53, l2Norm: 0.0,
+                    protagonistStandingVisible: false,
+                    lowerCenterVehFrac: 0.28, bevEgoMaskActiveCells: 260,
+                    egoCarVisible: true, egoCarCoverage: 0.58
+                ))
+            }
+            XCTAssertTrue(t.physSeatedInCar && t.physEngineActive, "Setup MUST latch running car!")
+            return t
+        }
+
+        // --- 1. Verbatim E338 c07 Tree-Canopy Drive (`r2=0.53->0.39, egoVis=false, egoCov=0.0, s1=.onFoot, flowMag=0.0014..0.0020`) x 2.5s ---
+        var truth = latchRunningCar()
+        for step in 1...75 { // 75 * 0.033 = 2.475s >> old 1.20s & E338 1.55s canopy dip!
+            let r2 = (step <= 35) ? 0.53 : 0.39
+            let flw = (step % 2 == 0) ? 0.0014 : 0.0020
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.94, minimapVisible: true,
+                minimapDiff: 4.5, motionEma: 15.0, mlEgoSpeed: 0.0,
+                flowMagMean: flw, r2Norm: r2, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                lowerCenterVehFrac: 0.0, bevEgoMaskActiveCells: 0,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false, bevTopDownActive: false
+            ))
+            XCTAssertTrue(truth.physSeatedInCar, "BEV V3.8t P0 #1: E338 c07 tree-canopy drive MUST NEVER drop physSeatedInCar (tick \(step))!")
+            XCTAssertTrue(truth.physEngineActive, "BEV V3.8t P0 #1: E338 c07 tree-canopy drive MUST NEVER wipe physEngineActive (tick \(step))!")
+        }
+
+        // Post-canopy swaying leaf shimmer (`r2=0, ly=-1.0, flowMag=0.0028..0.0065 < 0.0085, mm=6.0, mot=18.0`) for 1.8s:
+        // Must NOT trigger false `walkingAwayFromRunningCar` or early unseat!
+        for step in 1...55 { // 1.815s < 2.50s
+            let flw = (step % 3 == 0) ? 0.0065 : 0.0032
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.92, minimapVisible: true,
+                minimapDiff: 6.0, motionEma: 18.0, mlEgoSpeed: 0.0,
+                flowMagMean: flw, r2Norm: 0.0, l2Norm: 0.0, lyNorm: -1.0,
+                protagonistStandingVisible: false,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false, bevTopDownActive: false
+            ))
+            XCTAssertTrue(truth.physSeatedInCar, "BEV V3.8t: Tree-leaf shimmer (flowMag=\(flw) < 0.0085) MUST NOT false-unseat via walkingAway (tick \(step))!")
+        }
+
+        // --- 2. Top-Down Overhang Occlusion (`bevTopDownActive=true, r2=0, l2=0, egoVis=false, egoCov=0.0`) x 3.5s -> HOLDS seated! ---
+        _ = latchRunningCar()
+        for step in 1...106 { // 3.50s >> 2.50s
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+                minimapDiff: 0.2, motionEma: 0.4, mlEgoSpeed: 0.0,
+                flowMagMean: 0.001, r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false, bevTopDownActive: true
+            ))
+            XCTAssertTrue(truth.physSeatedInCar, "BEV V3.8t: bevTopDownActive overhang occlusion MUST hold physSeatedInCar=true (tick \(step))!")
+            XCTAssertTrue(truth.physEngineActive)
+        }
+
+        // Coasting around corner (`r2=0, l2=0, lx=0.85, ly=0.0, flowMag=0.025, egoVis=false`) x 1.5s -> HOLDS seated (`lx` steering != walking)!
+        _ = latchRunningCar()
+        for step in 1...45 { // 1.485s > 0.80s
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+                minimapDiff: 4.5, motionEma: 8.0, mlEgoSpeed: 0.0,
+                flowMagMean: 0.025, r2Norm: 0.0, l2Norm: 0.0, lxNorm: 0.85, lyNorm: 0.0,
+                protagonistStandingVisible: false,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false, bevTopDownActive: false
+            ))
+            XCTAssertTrue(truth.physSeatedInCar, "BEV V3.8t: Coasting with lx steering (ly=0) MUST NOT trip walkingAwayOnFoot (tick \(step))!")
+        }
+
+        // --- 3. Explicit `5d` `triangle` Bailout (EVEN WITH `bevL5ContactLocked=true` & `bevTopDownActive=true`!) -> unseats <= 0.60s! ---
+        _ = latchRunningCar()
+        // Tap `triangle` while still seated in `s1=.inVehicle` for 3 ticks, then door animation stays `.inVehicle` 12 ticks, then `.onFoot` car gone!
+        for _ in 0..<3 {
+            _ = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                r2Norm: 0.0, l2Norm: 0.0, bevL5ContactLocked: true,
+                egoCarVisible: true, egoCarCoverage: 0.50,
+                isTrianglePressed: true, bevTopDownActive: true
+            ))
+        }
+        for _ in 0..<12 {
+            _ = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                r2Norm: 0.0, l2Norm: 0.0, bevL5ContactLocked: true,
+                egoCarVisible: true, egoCarCoverage: 0.35,
+                isTrianglePressed: false, bevTopDownActive: true
+            ))
+        }
+        for _ in 1...16 { // 16 * 0.033 = 0.528s >= 0.45s
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.92, minimapVisible: true,
+                minimapDiff: 0.1, motionEma: 0.2, flowMagMean: 0.001,
+                r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                bevL5ContactLocked: true,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false, bevTopDownActive: true
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "BEV V3.8t: Explicit `5d` triangle bailout MUST cleanly unseat within <= 0.55s even with l5ContactLocked & topDownActive!")
+        XCTAssertFalse(truth.physEngineActive)
+
+        // --- 4. Genuine Standing Protagonist Exit (`protagonistStandingVisible=true` >= 0.35s, even under `r2=0.50` / `bevTopDownActive=true`) ---
+        _ = latchRunningCar()
+        // First stop car (`flowMag=0`, `mm=0`) so `prevSpeedAbs` decays to 0
+        _ = refiner.update(.init(
+            dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+            minimapDiff: 0.0, motionEma: 0.0, flowMagMean: 0.0,
+            r2Norm: 0.0, l2Norm: 0.0, egoCarVisible: true, egoCarCoverage: 0.40
+        ))
+        for _ in 1...12 { // 12 * 0.033 = 0.396s >= 0.35s
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+                minimapDiff: 0.1, motionEma: 0.2, flowMagMean: 0.001,
+                r2Norm: 0.50, l2Norm: 0.0,
+                protagonistStandingVisible: true,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false, bevTopDownActive: true
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "BEV V3.8t: Sustained >= 0.35s standing protagonist MUST unseat even with r2=0.50 & bevTopDownActive=true!")
+        XCTAssertFalse(truth.physEngineActive)
+
+        // --- 5. Genuine On-Foot Walk-Away (`!topDownActive, r2=0, l2=0, ly=-0.85, flowMag=0.020 >= 0.0085, egoVis=false`) -> unseats at >= 0.80s! ---
+        _ = latchRunningCar()
+        for step in 1...27 { // 27 * 0.033 = 0.891s >= 0.80s
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.92, minimapVisible: true,
+                minimapDiff: 1.9, motionEma: 5.5, flowMagMean: 0.020,
+                r2Norm: 0.0, l2Norm: 0.0, lyNorm: -0.85,
+                protagonistStandingVisible: false,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false, bevTopDownActive: false
+            ))
+            if step <= 20 { // 0.66s < 0.80s
+                XCTAssertTrue(truth.physSeatedInCar, "On-foot walk-away MUST debounce < 0.80s (tick \(step))")
+            }
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "BEV V3.8t: Sustained >= 0.80s genuine on-foot walk-away (flowMag=0.020, ly=-0.85) MUST cleanly unseat!")
+        XCTAssertFalse(truth.physEngineActive)
+
+        // --- 6. Unprompted Zero-Pedal Car-Gone (`!topDownActive, r2=0, l2=0, egoVis=false, egoCov=0.0`) -> holds < 2.50s, unseats by 2.64s! ---
+        _ = latchRunningCar()
+        for step in 1...80 { // 80 * 0.033 = 2.64s >= 2.50s
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.94, minimapVisible: true,
+                minimapDiff: 0.1, motionEma: 0.2, flowMagMean: 0.001,
+                r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isTrianglePressed: false, bevTopDownActive: false
+            ))
+            if step <= 70 { // 2.31s < 2.50s
+                XCTAssertTrue(truth.physSeatedInCar, "Unprompted zero-pedal car-gone MUST hold < 2.50s (tick \(step))")
+            }
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "BEV V3.8t: Sustained >= 2.50s unprompted zero-pedal car-gone MUST cleanly unseat!")
+        XCTAssertFalse(truth.physEngineActive)
     }
 }
