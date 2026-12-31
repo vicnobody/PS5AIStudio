@@ -2489,7 +2489,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 let isKeyClonerMenuNow = V3OCRPromptClassifier.isKeyClonerDoorMenu(ocrLines: ocrLinesNow)
                 let isLockedDoorNow = V3OCRPromptClassifier.hasLockedDoorPrompt(ocrLinesNow)
                 let isHoodOrTrunkNow = V3OCRPromptClassifier.isHoodOrTrunkPrompt(ocrLinesNow)
-                let isPassengerSeatNow = V3OCRPromptClassifier.isPassengerSeatPrompt(ocrLinesNow)
+                let isPassengerSeatNow = V3OCRPromptClassifier.isSeatedVehiclePrompt(ocrLinesNow)
                 let isOnFootNpcPromptNow = V3OCRPromptClassifier.isOnFootNpcInteractionPrompt(ocrLinesNow)
                 let isWaterSwimPromptNow = V3OCRPromptClassifier.isWaterSwimPrompt(ocrLinesNow)
                 let isPauseOrMapMenuPromptNow = V3OCRPromptClassifier.isPauseOrMapMenuPrompt(ocrLinesNow)

@@ -1077,8 +1077,10 @@ public enum V3OCRPromptClassifier {
     public static func hasLockedDoorPrompt(_ ocrLines: [String]) -> Bool {
         let joined = ocrLines.joined(separator: " ")
         let lower = joined.lowercased()
-        return joined.contains("複製鑰匙") || joined.contains("勾門鎖")
-            || joined.contains("門鎖") || joined.contains("破窗")
+        return joined.contains("複製鑰匙") || joined.contains("鑰匙複製")
+            || joined.contains("勾門鎖") || joined.contains("撬鎖")
+            || joined.contains("門鎖") || joined.contains("解鎖車門")
+            || joined.contains("破窗")
             || lower.contains("lockpick") || lower.contains("break window")
     }
 
@@ -1089,8 +1091,24 @@ public enum V3OCRPromptClassifier {
     }
 
     public static func isPassengerSeatPrompt(_ ocrLines: [String]) -> Bool {
-        let joined = ocrLines.joined(separator: " ").lowercased()
-        return joined.contains("換座位") || joined.contains("switch seat") || joined.contains("change seat")
+        let joined = ocrLines.joined(separator: " ")
+        if joined.contains("換座位") || joined.contains("切换座位") {
+            return true
+        }
+        let lower = joined.lowercased()
+        return lower.contains("switch seat") || lower.contains("change seat")
+    }
+
+    /// BEV V3.8s (#2932 P0 #1B): Seated-only vehicle OCR proof (`換座位` / `切换座位` / `switch seat` / `change seat`),
+    /// excluding exterior door prompts, Pay 'n' Spray menus, and accidental overlays — only appears when seated inside a car!
+    public static func isSeatedVehiclePrompt(_ ocrLines: [String]) -> Bool {
+        guard !ocrLines.isEmpty else { return false }
+        if hasLockedDoorPrompt(ocrLines)
+            || isPayNSpraySellMenu(ocrLines)
+            || isAccidentalMenuOverlay(ocrLines) {
+            return false
+        }
+        return isPassengerSeatPrompt(ocrLines)
     }
 
     /// BEV V3.8j (#2647): GTA VI on-foot NPC interaction prompts (bottom-right L2 focus menu:

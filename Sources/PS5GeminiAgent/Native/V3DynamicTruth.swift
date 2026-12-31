@@ -177,6 +177,10 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
         public let minimapGeoWaterAhead: Double
         public let minimapGeoWaterLeft: Double
         public let minimapGeoWaterRight: Double
+        /// BEV V3.8s (#2932 P0 #1): Seated-only vehicle OCR (`換座位`/`切换座位`) & exterior door/hood/trunk OCR guard
+        /// promote seated engine-off cars cleanly while blocking false promotions when standing outside a locked door!
+        public let isSeatedVehicleOcr: Bool
+        public let isDoorExteriorPrompt: Bool
 
         public init(
             dtSec: Double = 0.033,
@@ -224,7 +228,9 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             bevWaterCells: Int = 0,
             minimapGeoWaterAhead: Double = 0.0,
             minimapGeoWaterLeft: Double = 0.0,
-            minimapGeoWaterRight: Double = 0.0
+            minimapGeoWaterRight: Double = 0.0,
+            isSeatedVehicleOcr: Bool = false,
+            isDoorExteriorPrompt: Bool = false
         ) {
             self.dtSec = dtSec
             self.s1State = s1State
@@ -272,6 +278,8 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             self.minimapGeoWaterAhead = minimapGeoWaterAhead
             self.minimapGeoWaterLeft = minimapGeoWaterLeft
             self.minimapGeoWaterRight = minimapGeoWaterRight
+            self.isSeatedVehicleOcr = isSeatedVehicleOcr
+            self.isDoorExteriorPrompt = isDoorExteriorPrompt
         }
     }
 
@@ -291,6 +299,8 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
     private var lastValidPitchDeg: Double = 0.0
     private var rawInVehicleStreakSec: Double = 0.0
     private var lastDryRoadAheadSec: Double = 999.0
+    private var highEgoSeatedNoStandSec: Double = 0.0
+    private var seatedOcrGraceSec: Double = 0.0
     private var latest: V3DynamicTruth = .empty
 
     public init() {}
@@ -316,6 +326,8 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             lastValidPitchDeg = 0.0
             rawInVehicleStreakSec = 0.0
             lastDryRoadAheadSec = 999.0
+            highEgoSeatedNoStandSec = 0.0
+            seatedOcrGraceSec = 0.0
             latest = .empty
         }
     }
@@ -434,7 +446,8 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 lastDryRoadAheadSec = min(999.0, lastDryRoadAheadSec + dt)
             }
             let allMinimapWaterFlash = (mgWatA >= 0.98 && mgWatL >= 0.98 && mgWatR >= 0.98)
-            let recentDryRoadFlash = (lastDryRoadAheadSec <= 1.5) && (mgWatMax <= 0.01 || mgRdAhead < 0.15 || allMinimapWaterFlash)
+            // BEV V3.8s (#2932 P2 #2): Match L431 `mgWatMax <= 0.05` so 6-frame dry-road `waterLeft=0.036` micro-glitch never leaks `physInWater`!
+            let recentDryRoadFlash = (lastDryRoadAheadSec <= 1.5) && (mgWatMax <= 0.05 || mgRdAhead < 0.15 || allMinimapWaterFlash)
             let wantedBlueFlashNotWater = !inp.isWaterSwimOcr
                 && (waterF < 0.05)
                 && (bevWatCells == 0)
@@ -506,6 +519,48 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 && (inp.egoCarVisible || egoCov >= 0.15 || inp.bevL5ContactLocked)
                 && (standingVetoStreakSec < 0.35)
 
+            // BEV V3.8s (#2932 P0 #1 + R2 #2937): Seated engine-off car recognition & post-promotion hold!
+            //   - Condition A: Stationary high-coverage chase-cam ego car (`egoCarVisible && egoCov >= 0.55 &&
+            //     (bevEgoMaskActiveCells >= 40 || egoCov >= 0.62)`) with `!protagonistStandingVisible && !isDoorExteriorPrompt`
+            //     sustained `>= 0.80s` (`E337 c05/c06` engine-off pickup `egoCov=0.74`) promotes `physSeatedInCar = true`!
+            //   - Condition B: Live seated-only vehicle OCR (`換座位`/`切换座位`, `isSeatedVehicleOcr`) promotes immediately
+            //     and arms `seatedOcrGraceSec = 5.0s` so post-`dpad_left` seat-switch under `topDownActive` (`egoCov=0`)
+            //     holds `physSeatedInCar = true` through the full slide + `>= 2.2s` `(R)` ignition window!
+            //   - Strictly blocked whenever walking (`flowCorrob || mot >= 2.0 || mm >= 1.0 || flowMag >= 0.008`),
+            //     standing protagonist visible, or exterior door/hood/trunk prompt visible (`0/11` EV FPs!).
+            if inp.s1State == .loading || inp.s1State == .cutscene || inp.s1State == .busted
+                || hardOnFootVeto || strongWaterEntry || inp.isDoorExteriorPrompt {
+                seatedOcrGraceSec = 0.0
+            } else if !isNonGameplay && inp.isSeatedVehicleOcr {
+                seatedOcrGraceSec = 5.0
+            } else if !isMenuOrMap {
+                seatedOcrGraceSec = max(0.0, seatedOcrGraceSec - dt)
+            }
+            let stationaryForSeatedPromo = !flowCorrob && mot < 2.0 && mm < 1.0 && flowMag < 0.008
+            let highEgoSeatedCandidate = !isNonGameplay
+                && !hardOnFootVeto
+                && !strongWaterEntry
+                && !inp.protagonistStandingVisible
+                && !inp.isDoorExteriorPrompt
+                && stationaryForSeatedPromo
+                && inp.egoCarVisible
+                && (egoCov >= 0.55)
+                && (inp.bevEgoMaskActiveCells >= 40 || egoCov >= 0.62)
+            if highEgoSeatedCandidate {
+                highEgoSeatedNoStandSec += dt
+            } else {
+                highEgoSeatedNoStandSec = 0.0
+            }
+            let seatedByHighEgoOrOcr = !isNonGameplay
+                && !hardOnFootVeto
+                && !strongWaterEntry
+                && !inp.isDoorExteriorPrompt
+                && (inp.isSeatedVehicleOcr || (highEgoSeatedNoStandSec >= 0.80))
+            let walkingAwayOnFoot = flowCorrob && (abs(ly) >= 0.25 || abs(lx) >= 0.25) && r2 < 0.05 && l2 < 0.05
+            let engineOffCarStillVisible = !inp.isDoorExteriorPrompt
+                && !walkingAwayOnFoot
+                && ((inp.egoCarVisible && egoCov >= 0.35) || (seatedOcrGraceSec > 0.0))
+
             let physSeatedInCar: Bool
             if isNonGameplay {
                 physSeatedInCar = false
@@ -517,6 +572,10 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 physSeatedInCar = false
                 onFootFlickerSec = 0.0
                 wasSeatedInGameplay = false
+            } else if seatedByHighEgoOrOcr {
+                onFootFlickerSec = 0.0
+                physSeatedInCar = true
+                wasSeatedInGameplay = true
             } else if inp.s1State == .inVehicle {
                 onFootFlickerSec = 0.0
                 physSeatedInCar = seatedEvidence
@@ -525,7 +584,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 let movingStillInCar = flowCorrob
                     && (r2 >= 0.20 || inp.bevEgoMaskActiveCells >= 100 || lcVeh >= 0.12 || egoCov >= 0.15)
                     && pFoot < 0.85
-                if movingStillInCar || wallPinnedCarStillVisible {
+                if movingStillInCar || wallPinnedCarStillVisible || engineOffCarStillVisible {
                     onFootFlickerSec = max(0.0, onFootFlickerSec - dt)
                     physSeatedInCar = true
                 } else if alreadySeatedRunning {

@@ -1243,4 +1243,216 @@ final class V3DynamicTruthTests: XCTestCase {
         ))
         XCTAssertTrue(nightCanal.physInWater, "Night canal swimming (`mgWaterMax=0.65`, non-flashing) MUST stay physInWater=true!")
     }
+
+    /// BEV V3.8s (#2932): Verbatim E337 P0 #1 (Seated Engine-Off Car Recognition via High-Coverage Stationary Ego Car
+    /// & Seated-Only `換座位` OCR) + Standing/Door-Prompt/Walking Negative Safety Guards + P2 #2 (`mgWatMax <= 0.05` Dry-Road Glitch)!
+    func testV38sE337SeatedEngineOffPromotionAndDryRoadWaterThreshold() throws {
+        // --- 1. P0 #1B: V3OCRPromptClassifier.isSeatedVehiclePrompt positive & negative controls ---
+        XCTAssertTrue(V3OCRPromptClassifier.isSeatedVehiclePrompt(["換座位"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isSeatedVehiclePrompt(["切換", "切换座位"]))
+        XCTAssertTrue(V3OCRPromptClassifier.isSeatedVehiclePrompt(["Press Left to Switch Seat"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isSeatedVehiclePrompt(["△ 複製鑰匙", "□ 破窗"]),
+                       "Exterior door prompt MUST NOT classify as seated vehicle prompt!")
+        XCTAssertFalse(V3OCRPromptClassifier.isSeatedVehiclePrompt(["出售載具 $3,500", "返回"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isSeatedVehiclePrompt(["平息", "警告", "遊客"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isSeatedVehiclePrompt([]))
+        XCTAssertTrue(V3OCRPromptClassifier.hasLockedDoorPrompt(["△ 撬鎖", "□ 破窗"]))
+        XCTAssertTrue(V3OCRPromptClassifier.hasLockedDoorPrompt(["解鎖車門"]))
+
+        let refiner = V3DynamicTruthRefiner()
+
+        // --- 2. P0 #1A: Verbatim E337 c05/c06 seated engine-off white pickup (`egoVis=true, egoCov=0.74, mot=0.01, mm=0.10, protag=false, s1=.onFoot`) ---
+        // Must stay on_foot before 0.80s (20 ticks = 0.66s), then promote cleanly at >= 0.80s (26 ticks = 0.858s) and HOLD across ticks!
+        var truth = V3DynamicTruth.empty
+        for step in 1...40 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.85, minimapVisible: true,
+                minimapDiff: 0.10, motionEma: 0.02, mlEgoSpeed: 0.0,
+                flowMagMean: 0.0020, r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: false,
+                bevEgoMaskActiveCells: 0,
+                egoCarVisible: true, egoCarCoverage: 0.740,
+                isSeatedVehicleOcr: false, isDoorExteriorPrompt: false
+            ))
+            if step <= 20 {
+                XCTAssertFalse(truth.physSeatedInCar, "Must debounce < 0.80s before promoting engine-off car (tick \(step))!")
+            }
+            if step >= 26 {
+                XCTAssertTrue(truth.physSeatedInCar,
+                              "BEV V3.8s P0 #1A: Verbatim E337 c05/c06 stationary egoCov=0.74 >= 0.80s MUST promote & hold physSeatedInCar=true (tick \(step))!")
+                XCTAssertEqual(truth.refinedS1, "in_vehicle")
+            }
+        }
+
+        // BEV V3.8s R2 (#2937): Camera orbit / `(R)` ignition sway after promotion (`mot=12.23, egoVis=true, egoCov=0.49`)
+        // MUST HOLD `physSeatedInCar == true` (NEVER drop after 0.45s like E337 c06 f=336 or SELL5 f=280)!
+        for step in 1...45 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.85, minimapVisible: true,
+                minimapDiff: 1.40, motionEma: 12.23, mlEgoSpeed: 0.0,
+                flowMagMean: 0.012, r2Norm: 0.0, l2Norm: 0.0, rxNorm: 0.45,
+                protagonistStandingVisible: false,
+                bevEgoMaskActiveCells: 0,
+                egoCarVisible: true, egoCarCoverage: 0.49,
+                isSeatedVehicleOcr: false, isDoorExteriorPrompt: false
+            ))
+            XCTAssertTrue(truth.physSeatedInCar,
+                          "BEV V3.8s R2: Engine-off camera sway (`mot=12.23, egoCov=0.49`) MUST hold physSeatedInCar=true (tick \(step))!")
+            XCTAssertEqual(truth.refinedS1, "in_vehicle")
+        }
+
+        // R2: Walking away on foot (`flowCorrob && |ly|>=0.25 && r2=0 && l2=0`) MUST cleanly unseat within ~0.55s even if egoCov=0.45!
+        for _ in 0..<18 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.88, minimapVisible: true,
+                minimapDiff: 1.80, motionEma: 5.5, mlEgoSpeed: 0.0,
+                flowMagMean: 0.025, r2Norm: 0.0, l2Norm: 0.0, lyNorm: -0.85,
+                protagonistStandingVisible: false,
+                egoCarVisible: true, egoCarCoverage: 0.45
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "BEV V3.8s R2: Walking away on foot (`ly=-0.85, flowCorrob=true`) MUST cleanly unseat!")
+        XCTAssertEqual(truth.refinedS1, "on_foot")
+
+        // Genuine exit (protagonistStandingVisible=true) MUST immediately unseat!
+        for _ in 0..<28 {
+            _ = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.85, minimapVisible: true,
+                minimapDiff: 0.08, motionEma: 0.02, flowMagMean: 0.002,
+                protagonistStandingVisible: false, egoCarVisible: true, egoCarCoverage: 0.74
+            ))
+        }
+        truth = refiner.update(.init(
+            dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+            minimapDiff: 0.10, motionEma: 0.10, flowMagMean: 0.002,
+            protagonistStandingVisible: true,
+            egoCarVisible: true, egoCarCoverage: 0.72
+        ))
+        XCTAssertFalse(truth.physSeatedInCar, "Standing protagonist visible MUST immediately clear seated engine-off promotion!")
+        XCTAssertEqual(truth.refinedS1, "on_foot")
+
+        // --- 3. P0 #1B: Verbatim E337 c07/c08 blue van passenger seat (`換座位` OCR -> 5.0s topDownActive grace!) ---
+        refiner.reset()
+        let seatedOcr = V3OCRPromptClassifier.isSeatedVehiclePrompt(["換座位"])
+        XCTAssertTrue(seatedOcr)
+        let vanSeated = refiner.update(.init(
+            dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.82, minimapVisible: true,
+            minimapDiff: 0.20, motionEma: 0.30, flowMagMean: 0.002,
+            protagonistStandingVisible: false,
+            egoCarVisible: false, egoCarCoverage: 0.0,
+            isSeatedVehicleOcr: seatedOcr, isDoorExteriorPrompt: false
+        ))
+        XCTAssertTrue(vanSeated.physSeatedInCar,
+                      "BEV V3.8s P0 #1B: Live '換座位' OCR MUST immediately promote physSeatedInCar=true even when topDownActive hides egoCarCoverage!")
+        XCTAssertEqual(vanSeated.refinedS1, "in_vehicle")
+
+        // R2 (#2937): After `換座位` vanishes on `dpad_left` under `topDownActive` (`egoVis=false, egoCov=0.0`),
+        // `seatedOcrGraceSec = 5.0s` MUST hold `physSeatedInCar == true` for >= 4.0s (120 ticks) so slide + (R) ignition finish,
+        // and then cleanly unseat once grace expires (> 5.6s)!
+        var vanHold = vanSeated
+        for step in 1...175 {
+            vanHold = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.82, minimapVisible: true,
+                minimapDiff: 0.20, motionEma: 0.30, flowMagMean: 0.002,
+                protagonistStandingVisible: false,
+                egoCarVisible: false, egoCarCoverage: 0.0,
+                isSeatedVehicleOcr: false, isDoorExteriorPrompt: false
+            ))
+            if step <= 145 {
+                XCTAssertTrue(vanHold.physSeatedInCar,
+                              "BEV V3.8s R2: Post-'換座位' topDownActive grace MUST hold physSeatedInCar=true through slide + (R) ignition (tick \(step))!")
+            }
+        }
+        XCTAssertFalse(vanHold.physSeatedInCar, "Post-'換座位' 5.0s grace MUST cleanly expire if still egoCov=0 & s1=on_foot after 5.7s!")
+
+        // --- 4. CRITICAL NEGATIVE SAFETY GUARDS (standing next to door / door prompt / walking past close SUV) ---
+        // (a) Standing next to car door (`protagonistStandingVisible=true`, `egoCov=0.78`) x 1.5s -> 0 promotions!
+        refiner.reset()
+        for _ in 0..<45 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.85, minimapVisible: true,
+                minimapDiff: 0.05, motionEma: 0.05, flowMagMean: 0.001,
+                protagonistStandingVisible: true,
+                egoCarVisible: true, egoCarCoverage: 0.78
+            ))
+            XCTAssertFalse(truth.physSeatedInCar, "Standing protagonist beside car door MUST NEVER falsely promote to physSeatedInCar!")
+        }
+
+        // (b) Exterior door prompt (`複製鑰匙`/`勾門鎖`/`破窗`, `isDoorExteriorPrompt=true`, `egoCov=0.78`) x 1.5s -> 0 promotions!
+        refiner.reset()
+        for _ in 0..<45 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.85, minimapVisible: true,
+                minimapDiff: 0.05, motionEma: 0.05, flowMagMean: 0.001,
+                protagonistStandingVisible: false,
+                egoCarVisible: true, egoCarCoverage: 0.78,
+                isDoorExteriorPrompt: true
+            ))
+            XCTAssertFalse(truth.physSeatedInCar, "Exterior door prompt (複製鑰匙/勾門鎖/破窗) MUST block seated promotion!")
+        }
+
+        // (c) Verbatim E336 EV3 G-Wagon walkaway (`egoCov=0.929`, walking `mot=15.27, mm=5.54`) x 1.5s -> 0 promotions!
+        refiner.reset()
+        for _ in 0..<45 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.88, minimapVisible: true,
+                minimapDiff: 5.54, motionEma: 15.27, flowMagMean: 0.0059,
+                protagonistStandingVisible: false,
+                egoCarVisible: true, egoCarCoverage: 0.929
+            ))
+            XCTAssertFalse(truth.physSeatedInCar, "Walking past close SUV (E336 EV3 mot=15.27, mm=5.54) MUST NEVER falsely promote to physSeatedInCar!")
+        }
+
+        // --- 5. P2 #2: Verbatim E337 c05 dry-road `waterLeft=0.036` 6-frame micro-glitch veto (`mgWatMax <= 0.05`) ---
+        refiner.reset()
+        // Dry road first (`roadAhead=1.0, waterMax=0.0`)
+        for _ in 0..<6 {
+            _ = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, minimapVisible: true,
+                waterFrac: 0.0, skyFrac: 0.20, depthClearanceCenter: 0.80,
+                bevPitchDeg: -2.0, bevVHorPx: 58.0,
+                minimapGeoWaterMax: 0.0, minimapGeoRoadAhead: 1.0, minimapGeoLandConf: 0.98,
+                bevWaterCells: 0
+            ))
+        }
+        // Verbatim E337 c05 glitch: `roadAhead=1.0, waterLeft=0.036 (<= 0.05), waterFrac=0.0, bevWaterCells=0, s1=.inWater`
+        for _ in 0..<6 {
+            let dryGlitch = refiner.update(.init(
+                dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+                isWaterSwimOcr: false, waterFrac: 0.0, skyFrac: 0.20, depthClearanceCenter: 0.80,
+                bevPitchDeg: -2.0, bevVHorPx: 58.0,
+                minimapGeoWaterMax: 0.036, minimapGeoRoadAhead: 1.0, minimapGeoLandConf: 0.96,
+                bevWaterCells: 0,
+                minimapGeoWaterAhead: 0.0, minimapGeoWaterLeft: 0.036, minimapGeoWaterRight: 0.0
+            ))
+            XCTAssertFalse(dryGlitch.physInWater,
+                           "BEV V3.8s P2 #2: E337 c05 dry-road waterLeft=0.036 (<= 0.05) MUST veto physInWater=false!")
+            XCTAssertEqual(dryGlitch.refinedS1, "on_foot")
+        }
+        // Tier-1 classifyPrimaryS1State parity on dry-road `waterLeft=0.036`
+        var watProbs = Array(repeating: 0.01, count: 13)
+        watProbs[5] = 0.85
+        let s1DryGlitch = WorldModelV3Pipeline.classifyPrimaryS1State(
+            probs: watProbs, waterSustainedFrames: 10,
+            roadFrac: 0.02, vehFrac: 0.0, lowerCenterVehFrac: 0.0, nearestVehArea: 0.0,
+            depthClearanceCenter: 0.80, wasInVehicle: false,
+            ruleHints: V3RuleHints(minimapVisible: true, isWaterSwimPrompt: false),
+            cameraPitchDeg: -2.0, skyFrac: 0.20, waterFrac: 0.0,
+            minimapGeoWaterMax: 0.036, minimapGeoRoadAhead: 1.0, minimapGeoLandConf: 0.96,
+            minimapGeoWaterAllFull: false, recentDryRoadOnTarmac: true, bevWaterCells: 0
+        )
+        XCTAssertEqual(s1DryGlitch, .onFoot)
+
+        // Positive control: E333 EV1 canal seawall (`roadAhead=0.533, waterRight=0.786 > 0.05`) STILL returns `physInWater == true`!
+        let canalSeawall = refiner.update(.init(
+            dtSec: 0.033, s1State: .inWater, minimapVisible: true,
+            isWaterSwimOcr: false, waterFrac: 0.0, skyFrac: 0.20, depthClearanceCenter: 0.72,
+            bevPitchDeg: -2.0, bevVHorPx: 58.0,
+            minimapGeoWaterMax: 0.786, minimapGeoRoadAhead: 0.533, minimapGeoLandConf: 0.90,
+            bevWaterCells: 0,
+            minimapGeoWaterAhead: 0.433, minimapGeoWaterLeft: 0.167, minimapGeoWaterRight: 0.786
+        ))
+        XCTAssertTrue(canalSeawall.physInWater,
+                      "E333 EV1 canal seawall (waterRight=0.786 > 0.05) MUST remain physInWater=true!")
+    }
 }

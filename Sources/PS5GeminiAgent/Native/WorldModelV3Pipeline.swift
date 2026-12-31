@@ -6126,7 +6126,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             bevWaterCells: bev25cmSnap.waterCells,
             minimapGeoWaterAhead: s1.minimapGeo.waterAhead,
             minimapGeoWaterLeft: s1.minimapGeo.waterLeft,
-            minimapGeoWaterRight: s1.minimapGeo.waterRight
+            minimapGeoWaterRight: s1.minimapGeo.waterRight,
+            isSeatedVehicleOcr: ruleHints.isPassengerSeatPrompt,
+            isDoorExteriorPrompt: ruleHints.isLockedDoorPrompt || ruleHints.isKeyClonerDoorMenu || ruleHints.isHoodOrTrunkPrompt
         ))
 
         // 6. Pure V3.3 CoreML Neural Policy Output + Pure 60 Hz Perception (0 legacy S0 rules; SF/GF runs in MinimalFSM)
@@ -7038,7 +7040,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let wantedBlueFlashNotWaterNow = !ruleHints.isWaterSwimPrompt
             && (semStats.waterFrac < 0.05)
             && (prevBevWaterCellsForS1 == 0)
-            && (mgWaterAllFullForS1 || (recentDryRoadForS1 && (mgWaterMaxForS1 <= 0.01 || mgRoadAheadForS1 < 0.15)))
+            && (mgWaterAllFullForS1 || (recentDryRoadForS1 && (mgWaterMaxForS1 <= 0.05 || mgRoadAheadForS1 < 0.15)))
         let corroboratedWaterForS1 = ruleHints.isWaterSwimPrompt || (!wantedBlueFlashNotWaterNow && mgWaterMaxForS1 >= 0.40)
         let skyZenithNotWaterNow = !corroboratedWaterForS1
             && ((prevBevPitchDeg >= 10.0) || (clearC <= 0.15) || (semStats.skyFrac >= 0.55 && semStats.waterFrac < 0.05))
@@ -7525,7 +7527,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let wantedBlueFlashNotWater = !ruleHints.isWaterSwimPrompt
             && (waterF < 0.05)
             && (bevWaterCells == 0)
-            && (minimapGeoWaterAllFull || (recentDryRoadOnTarmac && (mgWatMax <= 0.01 || mgRdAhead < 0.15)))
+            && (minimapGeoWaterAllFull || (recentDryRoadOnTarmac && (mgWatMax <= 0.05 || mgRdAhead < 0.15)))
         let corroboratedWaterEvidence = ruleHints.isWaterSwimPrompt || (!wantedBlueFlashNotWater && mgWatMax >= 0.40)
         let skyZenithNotWater = !corroboratedWaterEvidence
             && ((camPitch >= 10.0) || (depthClearanceCenter <= 0.15) || (skyF >= 0.55 && waterF < 0.05))
