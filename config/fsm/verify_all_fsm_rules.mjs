@@ -40200,6 +40200,96 @@ test("FSM v232e (#2894 E334 P0 #1 Close-Wall Fake-Nadir Sky Pitch-Up + P0 #2 Pha
   }
 });
 
+test("FSM v232f (#2907 E335 P0 `pos:lock_dock_at_door` <-> `steal_car(tooFarForSteal)` Statue Livelock Cure + Unified <=4.8m / >5.2m Distance Contract + Hard <=2.0s Dock Self-Guard): (1) non-stage53 `Target Car` at 7.92m & 5.41m refuses early `qteCls=1` dock & empty-air △, (2) 1st `tooFarForSteal` arms `>=2.5s` `suppressQte1DockSec` + active `ly=-0.85` approach and 2nd blacklists + `3f` walkaway, (3) `>=2.0s` consecutive `pos:lock_dock_at_door` self-escapes into active `ly=-0.85` (0 K5!), (4) real close door (`2.8m`) & explicit door OCR still steal immediately!", () => {
+  const farTargetObs = makeObs({
+    dt: 0.05, s1: "on_foot", engineRunning: false, vehFrac: 0.18, roadFrac: 0.45, qteCls: 1,
+    v3LiveOCRSample: [],
+    corridorDepth9: [0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.64],
+    corridorRoad9: [0.4, 0.4, 0.45, 0.45, 0.45, 0.45, 0.45, 0.4, 0.4],
+    upperHoodLCR: [0.60, 0.59, 0.60],
+    traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false, area: 0, dist: 1, cx: 0 }, cars: [] },
+  });
+
+  // (1) Unified contract: `Target Car` at 7.92m refuses 2c dock; 5.41m (`c08 d4a`) refuses steal_car △
+  {
+    const hL = createHost({ matcher: () => 0.0 });
+    hL.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 7.92, latM: -1.07, label: "Target Car" };
+    hL.start("lock_and_approach_target", { timeoutSec: 2.0 });
+    let docks = 0;
+    for (let i = 0; i < 10; i++) {
+      const r = hL.tick(farTargetObs);
+      if (r.done) { if (r.result && r.result.reason === "target_docked") docks++; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:lock_dock_at_door") docks++;
+    }
+    assert.equal(docks, 0, `Target Car at 7.92m must emit 0 lock_dock_at_door ticks, got ${docks}`);
+
+    const hS = createHost({ matcher: () => 0.0 });
+    hS.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 5.30, latM: -1.08, label: "Target Car" };
+    hS.start("steal_car", { justDockedAtDoor: true });
+    const rs = hS.tick(farTargetObs);
+    assert.equal(rs.done, true);
+    assert.equal(rs.result && rs.result.reason, "target_too_far_empty_air_veto");
+  }
+
+  // (2) `steal_and_sell_car` `tooFarForSteal` loop-breaker: 1st -> ly=-0.85 + suppressQte1DockSec; 2nd -> blacklist + 3f
+  {
+    const hM = createHost({ matcher: () => 0.0 });
+    let tfCalls = 0;
+    hM.sandbox.registerSkill("lock_and_approach_target", function* () {
+      hM.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 7.92, latM: -1.07, label: "Target Car" };
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_dock_at_door" };
+      return { ok: true, reason: "target_docked", dockTrigger: "qte_door_prompt" };
+    });
+    hM.sandbox.registerSkill("steal_car", function* () {
+      tfCalls++;
+      return { ok: false, reason: "target_too_far_empty_air_veto", tooFarForSteal: true, airStealVetoed: true, triAttempted: false, lockpickAttempted: false };
+    });
+    hM.start("steal_and_sell_car", { maxCycles: 1, maxSearchAttempts: 4, continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    let fwdAfter1st = 0, saw3fAfter2nd = false, sawSuppress = false;
+    for (let i = 0; i < 80; i++) {
+      const r = hM.tick(farTargetObs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (tfCalls === 1 && Number(r.action.ly || 0) <= -0.80) fwdAfter1st++;
+      if (Number(hM.sandbox.__FSM_SUPPRESS_QTE1_DOCK_SEC__ || 0) >= 2.0) sawSuppress = true;
+      if (tfCalls >= 2 && r.action.tag === "pos:lockpick_fail_reset_to_search") { saw3fAfter2nd = true; break; }
+    }
+    assert.ok(fwdAfter1st >= 8, `1st tooFarForSteal must actively walk forward ly=-0.85, got ${fwdAfter1st}`);
+    assert.equal(sawSuppress, true, "tooFarForSteal must arm __FSM_SUPPRESS_QTE1_DOCK_SEC__ >= 2.0");
+    assert.equal(saw3fAfter2nd, true, "2nd consecutive tooFarForSteal must blacklist and execute 3f walkaway");
+  }
+
+  // (3) Hard <=2.0s `pos:lock_dock_at_door` self-guard + (4) close car (2.8m) & door OCR still steal cleanly
+  {
+    const closeObs = makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, vehFrac: 0.22, roadFrac: 0.45, qteCls: 1, v3LiveOCRSample: [],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.55, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.4, 0.4, 0.45, 0.45, 0.45, 0.45, 0.45, 0.4, 0.4],
+      upperHoodLCR: [0.60, 0.55, 0.60],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: true, cx: 0, dist: 0.05, area: 0.09, isSedanCandidate: true }, cars: [] },
+    });
+    const hCap = createHost({ matcher: () => 0.0 });
+    hCap.sandbox.__FSM_CONSEC_LOCK_DOCK_SEC__ = 2.05;
+    hCap.start("lock_and_approach_target", { timeoutSec: 3.0 });
+    const rCap = hCap.tick(closeObs);
+    assert.ok(!rCap.done && rCap.action.tag !== "pos:lock_dock_at_door" && Number(rCap.action.ly) <= -0.80, "dock cap >=2.0s must self-escape into active forward approach");
+    assert.equal(rCap.flags.lastMaskedInputs.length, 0);
+
+    const hClose = createHost({ matcher: () => 0.0 });
+    hClose.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 2.8, latM: -0.3, label: "Sellable Car" };
+    hClose.start("steal_car", { skipWake: true, justDockedAtDoor: true, holdTriSec: 0.25 });
+    const rClose = hClose.tick(closeObs);
+    assert.equal(rClose.action.tag, "steal_hold_tri");
+
+    const hOcr = createHost({ matcher: () => 0.0 });
+    hOcr.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 6.5, latM: 0.0, label: "Target Car" };
+    hOcr.start("steal_car", { skipWake: true, justDockedAtDoor: true, holdTriSec: 0.25 });
+    const rOcr = hOcr.tick(Object.assign({}, closeObs, { v3LiveOCRSample: ["△ 勾門鎖", "□ 破窗"] }));
+    assert.equal(rOcr.action.tag, "steal_hold_tri");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

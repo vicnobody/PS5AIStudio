@@ -545,10 +545,11 @@
       if (behindJasonEnt || zeroVehWallEnt) {
         return { ok: false, reason: "empty_air_no_car_veto", airStealVetoed: true, triAttempted: false, lockpickAttempted: false, bypassed: false, elapsed: 0 };
       }
-      // FSM v232e (#2894 E334 P1 #3 — `d4a` empty-air `△` `7.97m` distance gate):
-      // Reject `steal_wake_cam` / `steal_hold_tri` when explicit pinned target is `> 5.8m` (or unpinned `pct.dist > 7.5m`)
-      // without door OCR (`!egoCarVisible`, `vehFrac < 0.24`, `pct.area < 0.12`), returning `"target_too_far_empty_air_veto"`
-      // (preserving `Gate #57` `fwdM=2.1m` & `Gate #58` `fwdM=5.5m` exact reason!).
+      // FSM v232e + FSM v232f (#2894/#2907 E334/E335 P0 — Unified Distance Contract `<= 4.8m` dock / `> 5.2m` steal veto):
+      // Reject `steal_wake_cam` / `steal_hold_tri` on real corridor telemetry when explicit pinned target is `> 5.2m`
+      // (strictly >= `skill_lock_and_approach.js`'s `4.8m` dock gate so `lock_dock_at_door <-> steal_car` can NEVER livelock,
+      // AND eliminates `E335 c08` `5.41m` `d4a=2`!) without door OCR (`!egoCarVisible`, `uC>=0.40`, `d4>=0.40`, `vf<0.24`).
+      const hasRealCorridorD9Ent = Boolean(Array.isArray(ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9);
       const bevDistEnt = (bevTgtEnt && Number(bevTgtEnt.fwdM) > 0 && Number.isFinite(Number(bevTgtEnt.latM)))
         ? Math.hypot(Number(bevTgtEnt.fwdM), Number(bevTgtEnt.latM)) : NaN;
       const pkDistEnt = (pkEnt && Number.isFinite(Number(pkEnt.dist)))
@@ -556,11 +557,11 @@
       const pkAreaEnt = pkEnt ? (Number(pkEnt.area) || 0.0) : 0.0;
       const uCEnt = (Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3 && Number.isFinite(Number(ctx.obs.upperHoodLCR[1])))
         ? Number(ctx.obs.upperHoodLCR[1]) : 1.0;
-      const d4Ent = (Array.isArray(ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9 && Number.isFinite(Number(ctx.obs.corridorDepth9[4])))
+      const d4Ent = hasRealCorridorD9Ent && Number.isFinite(Number(ctx.obs.corridorDepth9[4]))
         ? Number(ctx.obs.corridorDepth9[4]) : 1.0;
       const farCarD4aEnt = Number.isFinite(bevDistEnt)
-        ? (bevDistEnt > 5.8)
-        : (Number.isFinite(pkDistEnt) && pkDistEnt > 7.5);
+        ? (bevDistEnt > 5.2)
+        : (Number.isFinite(pkDistEnt) && pkDistEnt > 5.2);
       if (trEnt && !egoVisEnt && uCEnt >= 0.40 && d4Ent >= 0.40 && vfEnt < 0.24 && pkAreaEnt < 0.12 && farCarD4aEnt) {
         return { ok: false, reason: "target_too_far_empty_air_veto", tooFarForSteal: true, airStealVetoed: true, triAttempted: false, lockpickAttempted: false, bypassed: false, elapsed: 0 };
       }
@@ -1458,6 +1459,7 @@
           : baseTriHoldSec;
         if (t >= liveTriHoldSec) break;
         triAttempted = true;
+        globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ = 0.0;
         const mh = Number(ctx.obs.motion) || 0;
         if (mh > maxDoorApproachMotion) maxDoorApproachMotion = mh;
         sampleTriMotion(ctx.obs);

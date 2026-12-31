@@ -3067,6 +3067,7 @@
     let railingUturnCount = 0;
     let consecutiveStealFails = 0;
     let consecutivePhantomStealAborts = 0;
+    let consecutiveTooFarAborts = 0;
     let failedWalkawayCount = 0;
     let trunkFlankAttempts = 0;
     let suppressFlankingNext = false;
@@ -4143,6 +4144,7 @@
           consecutiveApproachTimeouts = 0;
           consecutiveStealFails = 0;
           consecutivePhantomStealAborts = 0;
+          consecutiveTooFarAborts = 0;
           failedWalkawayCount = 0;
           suppressFlankingNext = false;
           relevelHorizonTotalSec = 0;
@@ -6409,6 +6411,7 @@
                 }
                 consecutiveStealFails = 0;
                 consecutivePhantomStealAborts = 0;
+                consecutiveTooFarAborts = 0;
                 failedWalkawayCount = 0;
                 trunkFlankAttempts = 0;
                 suppressFlankingNext = false;
@@ -6616,13 +6619,49 @@
                 }
                 continue;
               }
-              // FSM v232e (#2894 E334 P1 #3 — `d4a` empty-air `△` distance gate):
-              // If `steal_car` refused entry purely because target is still `> 3.5m` away (`tooFarForSteal === true`),
-              // do NOT cancel or run `3f` walkaway (`0` `△` presses occurred) — return cleanly to `lock_and_approach_target`!
+              // FSM v232f (#2907 E335 P0 — Break `pos:lock_dock_at_door <-> steal_car(tooFarForSteal)` statue livelock!):
+              // NEVER blindly `continue` on `tooFarForSteal === true`!
+              // - 1st `tooFarForSteal`: arm >= 2.5s `qteCls=1` dock suppression (`__FSM_SUPPRESS_QTE1_DOCK_SEC__`) AND
+              //   actively close distance forward (`0.60s` K6-clean `ly = -0.85`, water-cliff guarded) before re-entering approach!
+              // - >= 2 consecutive `tooFarForSteal`: blacklist target 30s, arm 3.0s qte1 dock suppression, and run `3f` walkaway!
               if (stealRes && stealRes.tooFarForSteal === true && ctx.obs && ctx.obs.s1 === "on_foot" && !globalShadow) {
+                consecutiveTooFarAborts++;
                 summary.lastNearDoorReason = null;
+                globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ = 0.0;
+                if (consecutiveTooFarAborts >= 2) {
+                  consecutiveTooFarAborts = 0;
+                  blacklistFailedCarAndResetSearch(ctx.obs, stealRes, 30.0);
+                  globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__ = Math.max(Number(globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__) || 0.0, 3.0);
+                  const tfRstSign = ((summary.searchAttempts || 0) % 2 === 0) ? 1.0 : -1.0;
+                  yield* runAtomicStepAwayResetToSearch(tfRstSign);
+                  continue;
+                }
+                globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__ = Math.max(Number(globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__) || 0.0, 2.5);
+                let tfWalk = 0.0;
+                while (tfWalk < 0.60 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  const C_tf = globalThis.__FSM_DRIVING_CORE__;
+                  const geoTf = (C_tf && typeof C_tf.readMinimapGeoShield === "function") ? C_tf.readMinimapGeoShield(ctx.obs) : null;
+                  if (geoTf && (geoTf.cliffActive || geoTf.waterAhead >= 0.25)) break;
+                  const prevHfTf = globalThis.__FSM_HFSM_STATE__;
+                  const tfStampCode = (prevHfTf && prevHfTf.code === "3f") ? "1b" : "2b";
+                  const tfAct = {
+                    lx: 0, ly: -0.85, rx: 0, ry: 0, r2: 0, l2: 0,
+                    buttons: [], stage: "on_foot",
+                    tag: tfStampCode === "1b" ? "pos:lock_acquire_target" : "pos:lock_approach_flank",
+                  };
+                  if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+                    globalThis.__FSM_HFSM__.stamp(tfAct, tfStampCode);
+                  }
+                  cycleYielded = true;
+                  yield tfAct;
+                  const tfDt = stepDt(ctx.obs);
+                  deadReckonLockSpatial(ctx.obs, -0.85, 0, tfDt, 0);
+                  tfWalk += tfDt;
+                  onFootNoVehicleSec += tfDt;
+                }
                 continue;
               }
+              consecutiveTooFarAborts = 0;
               // Pit Stop 7 (#457 Fix 1 + Fix 2) + Epoch 11 Mid-Run Hotfix #1 + FSM v231b (#2791):
               // Always cancel open `qteCls===1`, blacklist failed car 30s (prune 5.0m), clear `lastNearDoorReason = ""` & `bevTarget = null`!
               yield* runAtomicCancelQteIfOpen();

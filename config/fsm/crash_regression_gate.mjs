@@ -15963,6 +15963,222 @@ function runFixture76V232eE334MouseMazeAlcoveLateLockpickAnd2a2c() {
   ]);
 }
 
+// =============================================================================
+// Fixture #77 — FSM v232f (#2907 E335 P0 `pos:lock_dock_at_door` <-> `steal_car(tooFarForSteal)`
+//               Infinite Statue Livelock Cure + Unified <=4.8m/>5.2m Distance Contract
+//               + `c08` `5.41m` `d4a=2` Seal + Hard <=2.0s `lock_dock_at_door` K5 Self-Guard)
+// =============================================================================
+function runFixture77V232fE335LockDockLivelockAndUnifiedDistance() {
+  const stats = {
+    c01Rows: 0,
+    c01MaxConsecDockTicks: 0,
+    c01FwdMoveTicks: 0,
+    c01K5Trips: 0,
+    c01Direct3fTo2: 0,
+    unifiedDockFarVetoOk: false,
+    c08D4a541mTriTicks: 0,
+    tooFar1stForwardWalkTicks: 0,
+    tooFar2ndBlacklistAnd3fOk: false,
+    dockCap2sEscapeOk: false,
+    closeDoorStealOk: false,
+    doorOcrStealOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function loadDiagRows77(filePath, fallbackFn) {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0) return parsed.rows;
+    }
+    return fallbackFn();
+  }
+
+  // Part 77A: Verbatim `/tmp/e335_diag/repro_e335_c01_k5_lock_dock_livelock.json` (120 rows looped 3x = 360 ticks / 18s!)
+  const c01Rows = loadDiagRows77("/tmp/e335_diag/repro_e335_c01_k5_lock_dock_livelock.json", () =>
+    Array.from({ length: 60 }, (_, k) => ({
+      tSec: 73.5 + k * 0.05, s1State: "on_foot", vehFrac: 0.18, roadFrac: 0.45, qteCls: k >= 20 ? 1 : 0,
+      motionEma: 0.2, v3LiveOCRSample: [],
+      corridorDepth9: [0.65, 0.65, 0.65, 0.65, 0.64, 0.65, 0.65, 0.65, 0.65],
+      corridorRoad9: [0.4, 0.4, 0.45, 0.45, 0.45, 0.45, 0.45, 0.4, 0.4],
+      upperHoodLCR: [0.60, 0.59, 0.60],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false, area: 0, dist: 1, cx: 0 }, cars: [] },
+    }))
+  );
+  stats.c01Rows = c01Rows.length;
+  {
+    const sb1 = createSandbox();
+    sb1.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 7.92, latM: -1.07, label: "Target Car" };
+    const g1 = sb1.skills.get("main_loop")(sb1.ctx, { continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    let curDock = 0;
+    let prevHf = "";
+    for (let i = 0; i < 360; i++) {
+      const r = c01Rows[i % c01Rows.length];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: r.s1State || "on_foot", motion: Number(r.motionEma || 0), bev: r.bev25cm || null,
+      });
+      sb1.ctx.obs = obs;
+      const st = g1.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb1.sandbox, sb1.ctx, obs, st.value, stats);
+      const gd = sb1.sandbox.checkStaticGuards(obs, Object.assign({}, a));
+      if (gd && gd.stop && String(gd.reason || "").indexOf("K5") >= 0) stats.c01K5Trips++;
+      const curHf = (a.hfsm && a.hfsm.code) || "";
+      if (prevHf === "3f" && (curHf === "2a" || curHf === "2b" || curHf === "2c")) stats.c01Direct3fTo2++;
+      prevHf = curHf || prevHf;
+      if (a.tag === "pos:lock_dock_at_door") {
+        curDock++;
+        if (curDock > stats.c01MaxConsecDockTicks) stats.c01MaxConsecDockTicks = curDock;
+      } else {
+        curDock = 0;
+      }
+      if (Number(a.ly || 0) <= -0.50) stats.c01FwdMoveTicks++;
+    }
+  }
+
+  // Part 77B: Unified distance contract (`Target Car` at 7.92m & `c08` `5.41m` NEVER dock via `qteCls=1` & NEVER fire empty-air △)
+  const c08D4aRows = loadDiagRows77("/tmp/e335_diag/auto_repro_d4a_empty_air_triangle.json", () =>
+    Array.from({ length: 20 }, (_, k) => ({
+      tSec: 70.9 + k * 0.05, s1State: "on_foot", vehFrac: 0.183, roadFrac: 0.45, qteCls: 1,
+      v3LiveOCRSample: [],
+      corridorDepth9: [0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.64],
+      corridorRoad9: [0.4, 0.4, 0.45, 0.45, 0.45, 0.45, 0.45, 0.4, 0.4],
+      upperHoodLCR: [0.58, 0.58, 0.58],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false, area: 0, dist: 1, cx: 0 }, cars: [] },
+    }))
+  );
+  {
+    // (b1) `lock_and_approach_target` MUST NOT dock on `Target Car` (non-stage53!) at 7.92m or 5.41m!
+    const sbU = createSandbox();
+    sbU.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 7.92, latM: -1.07, label: "Target Car" };
+    const gU = sbU.skills.get("lock_and_approach_target")(sbU.ctx, { timeoutSec: 2.0 });
+    let uDocks = 0;
+    for (let i = 0; i < 10; i++) {
+      const obsU = Object.assign({}, c01Rows[Math.min(72, c01Rows.length - 1)], { dt: 0.05, s1: "on_foot", qteCls: 1, v3LiveOCRSample: [] });
+      sbU.ctx.obs = obsU;
+      const stU = gU.next();
+      if (stU.done) { if (stU.value && stU.value.reason === "target_docked") uDocks++; break; }
+      const aU = checkActionInvariants(sbU.sandbox, sbU.ctx, obsU, stU.value, stats);
+      if (aU.tag === "pos:lock_dock_at_door") uDocks++;
+    }
+    stats.unifiedDockFarVetoOk = (uDocks === 0);
+
+    // (b2) `steal_car` (`justDockedAtDoor: true`) on verbatim `auto_repro_d4a_empty_air_triangle.json` (`5.41m`) -> 0 empty-air △!
+    const sbD4 = createSandbox();
+    sbD4.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 5.30, latM: -1.08, label: "Target Car" };
+    const gD4 = sbD4.skills.get("steal_car")(sbD4.ctx, { justDockedAtDoor: true });
+    for (let i = 0; i < Math.min(15, c08D4aRows.length); i++) {
+      const obsD4 = Object.assign({}, c08D4aRows[i], { dt: 0.05, s1: "on_foot", v3LiveOCRSample: [] });
+      sbD4.ctx.obs = obsD4;
+      const stD4 = gD4.next();
+      if (stD4.done) break;
+      const aD4 = checkActionInvariants(sbD4.sandbox, sbD4.ctx, obsD4, stD4.value, stats);
+      if (Array.isArray(aD4.buttons) && aD4.buttons.includes("triangle")) stats.c08D4a541mTriTicks++;
+    }
+  }
+
+  // Part 77C: `steal_and_sell_car` `tooFarForSteal` loop-breaker (1st -> active ly=-0.85 + suppressQte1DockSec; 2nd -> blacklist + 3f!)
+  {
+    const sbTf = createSandbox();
+    let fakeTooFarCalls = 0;
+    sbTf.skills.set("lock_and_approach_target", function* () {
+      sbTf.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 7.92, latM: -1.07, label: "Target Car" };
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_dock_at_door" };
+      return { ok: true, reason: "target_docked", dockTrigger: "qte_door_prompt" };
+    });
+    sbTf.skills.set("steal_car", function* () {
+      fakeTooFarCalls++;
+      return { ok: false, reason: "target_too_far_empty_air_veto", tooFarForSteal: true, airStealVetoed: true, triAttempted: false, lockpickAttempted: false };
+    });
+    const gTf = sbTf.skills.get("steal_and_sell_car")(sbTf.ctx, { maxCycles: 1, maxSearchAttempts: 4, continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    let saw3fAfter2nd = false;
+    let sawSuppressArmed = false;
+    for (let k = 0; k < 80; k++) {
+      const obsTf = {
+        dt: 0.05, s1: "on_foot", vehFrac: 0.18, roadFrac: 0.45, qteCls: 1, v3LiveOCRSample: [],
+        corridorDepth9: [0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.64],
+        corridorRoad9: [0.4, 0.4, 0.45, 0.45, 0.45, 0.45, 0.45, 0.4, 0.4],
+        upperHoodLCR: [0.60, 0.59, 0.60],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: false, area: 0, dist: 1, cx: 0 }, cars: [] },
+      };
+      sbTf.ctx.obs = obsTf;
+      const stTf = gTf.next();
+      if (stTf.done) break;
+      const aTf = checkActionInvariants(sbTf.sandbox, sbTf.ctx, obsTf, stTf.value, stats);
+      if (fakeTooFarCalls === 1 && Number(aTf.ly || 0) <= -0.80) stats.tooFar1stForwardWalkTicks++;
+      if (Number(sbTf.sandbox.__FSM_SUPPRESS_QTE1_DOCK_SEC__ || 0) >= 2.0) sawSuppressArmed = true;
+      if (fakeTooFarCalls >= 2 && aTf.tag === "pos:lockpick_fail_reset_to_search") { saw3fAfter2nd = true; break; }
+    }
+    const blTf = sbTf.sandbox.__FSM_BLACKLISTED_CARS__;
+    stats.tooFar2ndBlacklistAnd3fOk = Boolean(fakeTooFarCalls >= 2 && sawSuppressArmed && saw3fAfter2nd && Array.isArray(blTf) && blTf.length >= 1);
+  }
+
+  // Part 77D: Hard `<= 2.0s` `pos:lock_dock_at_door` self-guard + real close door (`2.8m`) & OCR steals stay 100% intact!
+  {
+    const sbCap = createSandbox();
+    sbCap.sandbox.__FSM_CONSEC_LOCK_DOCK_SEC__ = 2.05;
+    const gCap = sbCap.skills.get("lock_and_approach_target")(sbCap.ctx, { timeoutSec: 3.0 });
+    const obsCap = {
+      dt: 0.05, s1: "on_foot", vehFrac: 0.22, roadFrac: 0.45, qteCls: 1, v3LiveOCRSample: [],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.55, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.4, 0.4, 0.45, 0.45, 0.45, 0.45, 0.45, 0.4, 0.4],
+      upperHoodLCR: [0.60, 0.55, 0.60],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: true, cx: 0.0, dist: 0.05, area: 0.09, isSedanCandidate: true }, cars: [] },
+    };
+    sbCap.ctx.obs = obsCap;
+    const stCap = gCap.next();
+    if (!stCap.done && stCap.value) {
+      const aCap = checkActionInvariants(sbCap.sandbox, sbCap.ctx, obsCap, stCap.value, stats);
+      stats.dockCap2sEscapeOk = Boolean(
+        aCap.tag !== "pos:lock_dock_at_door" &&
+        Number(aCap.ly || 0) <= -0.80 &&
+        Number(sbCap.sandbox.__FSM_SUPPRESS_QTE1_DOCK_SEC__ || 0) >= 2.5
+      );
+    }
+
+    // Real close car (2.8m, no OCR) MUST still steal cleanly!
+    const sbClose = createSandbox();
+    sbClose.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 2.8, latM: -0.3, label: "Sellable Car" };
+    const gClose = sbClose.skills.get("steal_car")(sbClose.ctx, { skipWake: true, justDockedAtDoor: true, holdTriSec: 0.25 });
+    sbClose.ctx.obs = obsCap;
+    const stClose = gClose.next();
+    stats.closeDoorStealOk = Boolean(!stClose.done && stClose.value && stClose.value.tag === "steal_hold_tri");
+
+    // Live door prompt OCR (`△ 勾門鎖`) MUST still steal cleanly even if target estimate is noisy!
+    const sbOcr = createSandbox();
+    sbOcr.sandbox.__FSM_BEV_TARGET__ = { active: true, kind: "car", fwdM: 6.5, latM: 0.0, label: "Target Car" };
+    const gOcr = sbOcr.skills.get("steal_car")(sbOcr.ctx, { skipWake: true, justDockedAtDoor: true, holdTriSec: 0.25 });
+    sbOcr.ctx.obs = Object.assign({}, obsCap, { v3LiveOCRSample: ["△ 勾門鎖", "□ 破窗"] });
+    const stOcr = gOcr.next();
+    stats.doorOcrStealOk = Boolean(!stOcr.done && stOcr.value && stOcr.value.tag === "steal_hold_tri");
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture77V232fE335LockDockLivelockAndUnifiedDistance();
+  evaluateGate("77", "FSM v232f E335 lock_dock livelock + 4.8m/5.2m", m, [
+    ["c01Rows >= 60", m.c01Rows >= 60, `got ${m.c01Rows}`],
+    ["c01MaxConsecDockTicks <= 8", m.c01MaxConsecDockTicks <= 8, `got ${m.c01MaxConsecDockTicks}`],
+    ["c01FwdMoveTicks >= 80", m.c01FwdMoveTicks >= 80, `got ${m.c01FwdMoveTicks}`],
+    ["c01K5Trips == 0", m.c01K5Trips === 0, `got ${m.c01K5Trips}`],
+    ["c01Direct3fTo2 == 0", m.c01Direct3fTo2 === 0, `got ${m.c01Direct3fTo2}`],
+    ["unifiedDockFarVetoOk == true", m.unifiedDockFarVetoOk === true, `got ${m.unifiedDockFarVetoOk}`],
+    ["c08D4a541mTriTicks == 0", m.c08D4a541mTriTicks === 0, `got ${m.c08D4a541mTriTicks}`],
+    ["tooFar1stForwardWalkTicks >= 8", m.tooFar1stForwardWalkTicks >= 8, `got ${m.tooFar1stForwardWalkTicks}`],
+    ["tooFar2ndBlacklistAnd3fOk == true", m.tooFar2ndBlacklistAnd3fOk === true, `got ${m.tooFar2ndBlacklistAnd3fOk}`],
+    ["dockCap2sEscapeOk == true", m.dockCap2sEscapeOk === true, `got ${m.dockCap2sEscapeOk}`],
+    ["closeDoorStealOk == true", m.closeDoorStealOk === true, `got ${m.closeDoorStealOk}`],
+    ["doorOcrStealOk == true", m.doorOcrStealOk === true, `got ${m.doorOcrStealOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -16120,6 +16336,8 @@ for (const r of results) {
     detail = `v232d rows=${m.onsetRows}/${m.hangRows} maxMs=${m.maxTickMs}ms maxCalls=${m.maxSubCallsPerTick} swim=${m.c06SwimRescueTicks} midFall[dly=${m.midApproachSwimDelayTicks},wst=${m.midApproachWastedTicks},sw=${m.midApproachSwimTicks}] adv=${m.adversarialZeroYieldOk} k7=${m.k7PropagatedOk} wd=${m.watchdogPropagatedOk} 3f2=${m.direct3fTo2Violations}(1b=${m.all3fPathsEmit1bOk}) r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "76") {
     detail = `v232e mm[c02Up=${m.c02PitchUpTicks},d7bUp=${m.d7bPitchUpTicks},fTr=${m.closeWallFalseMazeTrigger},ex=${m.staleNegPitchExitWalkoutTicks},neg=${m.openFloorNadirOk}] alc[dk=${m.c04PhantomDocks},st=${m.c04BehindStealVetoOk},lp=${m.c04PhantomLockpickVetoOk},bl1d=${m.c04AlcoveBlacklistAnd1dOk}] c01[d4a=${m.d4aFarTriTicks}/${m.d4aApproachFarDocks},ltW=${m.lateHookLockInterruptWaitTicks},tri=${m.lateHookLockRetryTriTicks},swp=${m.lateHookLockEnteredSweepOk}] lp2ac[tr=${m.c01Loop2a2cTransitions},fd=${m.c01FarFaceDoorTicks},la=${m.c01LoopAlertActive}/${m.closeFlickerLoopAlertActive}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "77") {
+    detail = `v232f c01[r=${m.c01Rows},maxDk=${m.c01MaxConsecDockTicks},fwd=${m.c01FwdMoveTicks},k5=${m.c01K5Trips},3f2=${m.c01Direct3fTo2}] uni=${m.unifiedDockFarVetoOk} c08d4a=${m.c08D4a541mTriTicks} tf[fwd=${m.tooFar1stForwardWalkTicks},bl3f=${m.tooFar2ndBlacklistAnd3fOk}] cap2s=${m.dockCap2sEscapeOk} ok[cls=${m.closeDoorStealOk},ocr=${m.doorOcrStealOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

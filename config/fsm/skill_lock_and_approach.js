@@ -872,6 +872,23 @@
       ly = Math.max(ly, params.slowDockLy * 0.88);
     }
 
+    // FSM v232f (#2907 E335 P0): When approaching a distant `semantic_veh_frac` target across wide-open
+    // asphalt (`uC >= 0.44 && d4 >= 0.40`, no close `parkedCarTarget` bbox, `vehFrac < 0.24`), `vehFrac`
+    // is a full-frame multi-car semantic sum (~0.18 at 7-8m) — NOT a close door flank! Keep brisk
+    // closing pace (`ly <= -0.78`) instead of creeping at `-0.40` so Jason reaches the door quickly.
+    const distantSemOpenWalk = Boolean(
+      (track.source === "semantic_veh_frac" || track.source === "road_depth_dip") &&
+      obs && obs.traffic && typeof obs.traffic === "object" &&
+      Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9 &&
+      !(obs.traffic.parkedCarTarget && obs.traffic.parkedCarTarget.present === true) &&
+      !obs.traffic.egoCarVisible &&
+      uC >= 0.44 && d4 >= 0.40 &&
+      vehFrac < 0.24
+    );
+    if (distantSemOpenWalk) {
+      ly = Math.min(ly, -0.78);
+    }
+
     return {
       lx: lx,
       ly: round4(clamp(ly, -1.0, 0.0)),
@@ -1891,27 +1908,55 @@
         return null;
       }
       if (Number(obs && obs.qteCls) === 1 && !emptyAirNoCarNow) {
-        // FSM v232e (#2894 E334 P1 #3 — `d4a` empty-air `△` `7.97m` distance gate):
-        // Never dock on a distant `qteCls === 1` blip (`sticky > 5.5m` or `!sticky && pctDist > 7.5m`) without explicit
-        // door OCR (`vehFrac < 0.24`, `area < 0.12`, `!egoCarVisible`) — keep walking right up to the door!
+        // FSM v232f (#2907 E335 P0 — Unified Distance Contract `<= 4.8m` dock / `> 5.2m` steal veto):
+        // Remove the `track.source === "stage53_parked_car"` gap! Check ALL distance sources (`stickyDockDistM`,
+        // live `estimateCarTargetBeacon`, `globalCarBeaconDock`, and `pkDockDistM`) against `> 4.8m` (strictly
+        // `<= steal_car.js`'s `5.2m` threshold) on real corridor telemetry without door OCR — AND honor
+        // `__FSM_SUPPRESS_QTE1_DOCK_SEC__ > 0` so `dock_at_door <-> steal_car(tooFarForSteal)` can NEVER livelock!
+        const hasRealCorridorD9Dock = Boolean(Array.isArray(obs && obs.corridorDepth9) && obs.corridorDepth9.length >= 9);
         const pkDockObj = (obs && obs.traffic && obs.traffic.parkedCarTarget && obs.traffic.parkedCarTarget.present === true)
           ? obs.traffic.parkedCarTarget : null;
         const pkDockDistM = (pkDockObj && Number.isFinite(Number(pkDockObj.dist)))
           ? (2.0 + clamp(Number(pkDockObj.dist), 0.0, 1.0) * 20.0) : NaN;
         const pkDockArea = pkDockObj ? (Number(pkDockObj.area) || 0.0) : 0.0;
-        const stickyDockDistM = track.stickyCarActive
+        const stickyDockDistM = (track.stickyCarActive && Number(track.stickyCarFwdM) > 0)
           ? Math.hypot(Number(track.stickyCarFwdM) || 0.0, Number(track.stickyCarLatM) || 0.0) : NaN;
-        const qte1TooFarFromDoor = Boolean(
-          obs && obs.traffic && typeof obs.traffic === "object" &&
+        const pubDockProbe = globalThis.__FSM_BEV_TARGET_PUB__ || globalThis.__FSM_BEV_TOPO__;
+        const estDockBeacon = (track.locked && pubDockProbe && typeof pubDockProbe.estimateCarTargetBeacon === "function")
+          ? pubDockProbe.estimateCarTargetBeacon(obs, track) : null;
+        const estDockDistM = (estDockBeacon && estDockBeacon.active === true && Number(estDockBeacon.fwdM) > 0 && Number.isFinite(Number(estDockBeacon.latM)))
+          ? Math.hypot(Number(estDockBeacon.fwdM), Number(estDockBeacon.latM)) : NaN;
+        const globalCarDistDockM = (globalCarBeaconDock && Number(globalCarBeaconDock.fwdM) > 0 && Number.isFinite(Number(globalCarBeaconDock.latM)))
+          ? Math.hypot(Number(globalCarBeaconDock.fwdM), Number(globalCarBeaconDock.latM)) : NaN;
+        const semFallbackDockM = (!parkedTargetPresent && vehFrac >= 0 && vehFrac < 0.24)
+          ? (vehFrac > 0.01 ? (2.6 / Math.sqrt(vehFrac)) : 99.0) : NaN;
+        const effDistDockM = Number.isFinite(stickyDockDistM)
+          ? stickyDockDistM
+          : (Number.isFinite(estDockDistM)
+            ? estDockDistM
+            : (Number.isFinite(globalCarDistDockM)
+              ? globalCarDistDockM
+              : (Number.isFinite(pkDockDistM) ? pkDockDistM : semFallbackDockM)));
+        const suppressQte1DockActive = Boolean(
+          (Number(globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__) || 0.0) > 0.0 &&
           !explicitDoorOcrDock &&
           !egoVisDock &&
-          corridor.rawD4 >= 0.40 &&
-          uC >= 0.40 &&
-          (vehFrac < 0 || vehFrac < 0.24) &&
-          pkDockArea < 0.12 &&
-          track.emaArea < 0.12 && (
-            (track.stickyCarActive && track.source === "stage53_parked_car" && Number.isFinite(stickyDockDistM) && stickyDockDistM > 5.5) ||
-            (Number.isFinite(pkDockDistM) && pkDockDistM > 7.5)
+          corridor.rawD4 >= 0.35 &&
+          uC >= 0.35 &&
+          (vehFrac < 0 || vehFrac < 0.28)
+        );
+        const qte1TooFarFromDoor = Boolean(
+          suppressQte1DockActive || (
+            obs && obs.traffic && typeof obs.traffic === "object" &&
+            hasRealCorridorD9Dock &&
+            !explicitDoorOcrDock &&
+            !egoVisDock &&
+            corridor.rawD4 >= 0.40 &&
+            uC >= 0.40 &&
+            (vehFrac < 0 || vehFrac < 0.24) &&
+            pkDockArea < 0.12 &&
+            (track.source === "semantic_veh_frac" || track.source === "road_depth_dip" || track.emaArea < 0.12) &&
+            Number.isFinite(effDistDockM) && effDistDockM > 4.8
           )
         );
         if (!qte1TooFarFromDoor && (!sameSpotCooldownNow || parkedTargetPresent || vehFrac >= 0.14)) {
@@ -2248,6 +2293,8 @@
           globalThis.__SWIM_REENTRY_STREAK__ = 0;
           globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
           globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
+          globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ = 0.0;
+          globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__ = 0.0;
           onFootBevPinSec = 0.0;
           postSwimWallPinSec = 0.0;
           postSwimRev180LeftSec = 0.0;
@@ -2288,6 +2335,9 @@
       }
       if (Number.isFinite(globalThis.__MARINA_PIER_RECENT_SEC__) && globalThis.__MARINA_PIER_RECENT_SEC__ > 0) {
         globalThis.__MARINA_PIER_RECENT_SEC__ = Math.max(0.0, globalThis.__MARINA_PIER_RECENT_SEC__ - dtProbe);
+      }
+      if (Number.isFinite(globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__) && globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__ > 0) {
+        globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__ = Math.max(0.0, globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__ - dtProbe);
       }
       // v212 Fix 1 (#2036/#2037): Logical dt decay for repeated-swim re-entry window (`30s`) + dry-street recovery clear!
       if (Number.isFinite(globalThis.__SWIM_REENTRY_WINDOW_SEC__) && globalThis.__SWIM_REENTRY_WINDOW_SEC__ > 0) {
@@ -5270,6 +5320,7 @@
       // Phase 1: acquire_target
       // ---------------------------------------------------------------------
       if (phase === "acquire_target") {
+        globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ = 0.0;
         // Stage-5.3 (#774): Prefer stationary parked-car blob target (`obs.traffic.parkedCarTarget`),
         // and NEVER sprint into oncoming traffic when ONLY fast horizontal pass-bys (`isMovingFast && !present`) are seen!
         const s53Acq = parseStage53ParkedCar(obs);
@@ -6244,6 +6295,7 @@
       // Phase 2: approach_flank (FSM v230j: World-Anchored Sticky Car Lock!)
       // ---------------------------------------------------------------------
       if (phase === "approach_flank") {
+        globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ = 0.0;
         const s53App = parseStage53ParkedCar(obs);
         const C_pcAppPre = globalThis.__FSM_DRIVING_CORE__;
         const pcAppPre = (C_pcAppPre && typeof C_pcAppPre.readPersonalCarMinimap === "function") ? C_pcAppPre.readPersonalCarMinimap(obs) : null;
@@ -7538,7 +7590,70 @@
           track.locked = false;
           clearStickyCar();
           closeContactStreakSec = 0.0;
+          globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ = 0.0;
           publishLockTargetBeacon(null);
+          continue;
+        }
+        // FSM v232f (#2907 E335 P0 — Unified >4.8m dock abort + Hard <=2.0s `pos:lock_dock_at_door` K5 self-guard):
+        const initDockHasD9 = Boolean(Array.isArray(initDockObs.corridorDepth9) && initDockObs.corridorDepth9.length >= 9);
+        const initDockD4 = initDockHasD9 && Number.isFinite(Number(initDockObs.corridorDepth9[4])) ? Number(initDockObs.corridorDepth9[4]) : 1.0;
+        const initDockUC = (Array.isArray(initDockObs.upperHoodLCR) && initDockObs.upperHoodLCR.length >= 3 && Number.isFinite(Number(initDockObs.upperHoodLCR[1])))
+          ? Number(initDockObs.upperHoodLCR[1]) : 1.0;
+        const initDockPk = (initDockTr && initDockTr.parkedCarTarget && initDockTr.parkedCarTarget.present === true) ? initDockTr.parkedCarTarget : null;
+        const initDockPkArea = initDockPk ? (Number(initDockPk.area) || 0.0) : 0.0;
+        const initDockPkDist = (initDockPk && Number.isFinite(Number(initDockPk.dist))) ? (2.0 + clamp(Number(initDockPk.dist), 0.0, 1.0) * 20.0) : NaN;
+        const initDockStickyDist = (track.stickyCarActive && Number(track.stickyCarFwdM) > 0)
+          ? Math.hypot(Number(track.stickyCarFwdM) || 0.0, Number(track.stickyCarLatM) || 0.0) : NaN;
+        const initDockBcnPre = publishLockedCarBeacon(initDockObs);
+        const initDockBcnDist = (initDockBcnPre && initDockBcnPre.active === true && Number(initDockBcnPre.fwdM) > 0 && Number.isFinite(Number(initDockBcnPre.latM)))
+          ? Math.hypot(Number(initDockBcnPre.fwdM), Number(initDockBcnPre.latM)) : NaN;
+        const initDockSemDist = (!initDockParked && initDockVf >= 0 && initDockVf < 0.24)
+          ? (initDockVf > 0.01 ? (2.6 / Math.sqrt(initDockVf)) : 99.0) : NaN;
+        const initDockEffDist = Number.isFinite(initDockStickyDist)
+          ? initDockStickyDist
+          : (Number.isFinite(initDockBcnDist)
+            ? initDockBcnDist
+            : (Number.isFinite(initDockPkDist) ? initDockPkDist : initDockSemDist));
+        const initDockTooFar = Boolean(
+          initDockTr && initDockHasD9 && !initDockEgoVis && !initDockHasDoorOcr &&
+          initDockD4 >= 0.40 && initDockUC >= 0.40 &&
+          (initDockVf < 0 || initDockVf < 0.24) &&
+          initDockPkArea < 0.12 && (track.source === "semantic_veh_frac" || track.source === "road_depth_dip" || track.emaArea < 0.12) &&
+          Number.isFinite(initDockEffDist) && initDockEffDist > 4.8
+        );
+        const consecDockHeldNow = Number(globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__) || 0.0;
+        if (initDockTooFar || consecDockHeldNow >= 2.0) {
+          globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ = 0.0;
+          globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__ = Math.max(Number(globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__) || 0.0, consecDockHeldNow >= 2.0 ? 3.0 : 2.0);
+          if (consecDockHeldNow >= 2.0 && track.stickyCarActive && Number.isFinite(initDockStickyDist) && initDockStickyDist > 4.5) {
+            blacklistCarPos(track.stickyCarFwdM, track.stickyCarLatM, 20.0);
+            clearStickyCar();
+            track.locked = false;
+          }
+          closeContactStreakSec = 0.0;
+          phase = track.locked ? "approach_flank" : "acquire_target";
+          const C_dkEsc = globalThis.__FSM_DRIVING_CORE__;
+          const geoDkEsc = (C_dkEsc && typeof C_dkEsc.readMinimapGeoShield === "function") ? C_dkEsc.readMinimapGeoShield(initDockObs) : null;
+          const dkWaterBlock = Boolean(geoDkEsc && (geoDkEsc.cliffActive || geoDkEsc.waterAhead >= 0.25));
+          const dkEscAct = {
+            lx: dkWaterBlock ? round4(geoDkEsc.safeSign * 0.75) : 0.0,
+            ly: dkWaterBlock ? 0.0 : -0.85,
+            rx: dkWaterBlock ? round4(geoDkEsc.safeSign * 0.35) : 0.0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: track.locked ? "pos:lock_approach_flank" : "pos:lock_acquire_target",
+          };
+          if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+            globalThis.__FSM_HFSM__.stamp(dkEscAct, track.locked ? "2b" : "1b");
+          }
+          yield dkEscAct;
+          const dkEscDt = stepDt(ctx.obs);
+          totalElapsed += dkEscDt;
+          approachSec += dkEscDt;
+          predictStickyCarMotion(ctx.obs || initDockObs, dkEscAct.ly, dkEscAct.rx, dkEscDt);
           continue;
         }
         // FSM v230n (Gate #56 — Vic #2603 Pre-Dock Face-Door Alignment):
@@ -7608,7 +7723,8 @@
         }
 
         let settled = 0.0;
-        // Always yield at least 1 clean zero-velocity brake tick facing the vehicle door
+        const maxSingleDockSettleSec = Math.min(Number(o.brakeSettleSec) || 0.25, 1.5);
+        // Always yield at least 1 clean zero-velocity brake tick facing the vehicle door (strictly capped <= 2.0s cumulative!)
         do {
           const snapVeh = parseNearestVeh(ctx.obs || {}, 0.20);
           if (snapVeh) {
@@ -7637,7 +7753,9 @@
           settled += dt;
           dockSec += dt;
           totalElapsed += dt;
-        } while (settled < o.brakeSettleSec && totalElapsed < o.timeoutSec + 0.5);
+          globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ = (Number(globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__) || 0.0) + dt;
+          if (globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ >= 2.0) break;
+        } while (settled < maxSingleDockSettleSec && totalElapsed < o.timeoutSec + 0.5);
 
         const finalObs = ctx.obs || {};
         const finalHood = readUpperHood(finalObs);
