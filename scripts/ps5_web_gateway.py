@@ -3658,7 +3658,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <div class="hero-bev-col" id="heroBevCol">
       <div class="hero-bev-box" id="heroBevBox">
         <div class="hero-bev-bar">
-          <span class="mono" style="font-size:11px;font-weight:900;color:#67e8f9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🧊 Live BEV 3D Voxel（112×64×8 · 25cm + FlashOcc-M4）</span>
+          <span class="mono" style="font-size:11px;font-weight:900;color:#67e8f9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🧊 3D Occupancy Voxel (64×112×8 · SharpDepth V2 + FlashOcc V4)</span>
           <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
             <a href="/bev3d" style="text-decoration:none;background:#0c4a6e;border:1px solid #22d3ee;color:#cffafe;border-radius:6px;padding:2px 7px;font-size:10.5px;font-weight:800;white-space:nowrap;">⛶ 全螢幕 ↗</a>
             <button type="button" onclick="toggleHeroBev3d()" style="padding:2px 7px;font-size:10.5px;border-radius:6px;">✕ 隱藏</button>
@@ -4253,7 +4253,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
   <!-- TAB: LIVE BEV 3D VOXEL VIEWER -->
   <div id="p-bev3d" class="panel" style="padding:8px;">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
-      <span style="font-weight:800;font-size:13px;color:#cffafe;">🧊 即時 BEV 3D Voxel 佔用立體視圖（112×64×8 · 25cm + FlashOcc-M4 ANE）</span>
+      <span style="font-weight:800;font-size:13px;color:#cffafe;">🧊 3D Occupancy Voxel (64×112×8 · SharpDepth V2 + FlashOcc V4)</span>
       <a href="/bev3d" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#164e63);border:1px solid #22d3ee;color:#cffafe;border-radius:7px;padding:4px 10px;font-size:11.5px;font-weight:800;">⛶ 全螢幕開啟 /bev3d ↗</a>
     </div>
     <iframe id="bev3dTabFrame" title="Live BEV 3D Voxel Viewer" style="width:100%;height:min(72vh,640px);min-height:460px;border:1px solid #1e3a5f;border-radius:10px;background:#060b14;display:block;"></iframe>
@@ -10123,7 +10123,7 @@ a.chart-link:hover{text-decoration:underline;}
   <!-- Live BEV 3D Voxel Embedded Panel (Expanded & Immediately Visible Near Top!) -->
   <div class="card" id="sbBev3dCard">
     <div class="card-hd">
-      <span class="card-title" style="color:#67e8f9;">🧊 Live BEV 3D Voxel 即時立體空間感測（112×64×8 · 25cm + FlashOcc-M4 ANE）</span>
+      <span class="card-title" style="color:#67e8f9;">🧊 3D Occupancy Voxel (64×112×8 · SharpDepth V2 + FlashOcc V4)</span>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <button type="button" class="chart-open-btn" id="sbBev3dToggleBtn" onclick="toggleSbBev3d()">▾ 收合面板</button>
         <a class="gallery-launch-btn" href="/bev3d" style="text-decoration:none;border-color:#22d3ee;color:#cffafe;">⛶ 全螢幕開啟 /bev3d ↗</a>
@@ -11977,11 +11977,11 @@ BEV3D_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>🧊 Live BEV 3D Voxel — PS5 AI Studio</title>
+<title>🧊 3D Occupancy Voxel (64×112×8 · SharpDepth V2 + FlashOcc V4) — PS5 AI Studio</title>
 <style>
 :root{
   --bg:#060b14;--panel:#0c1424;--bd:#1e304d;--txt:#e2e8f0;--mut:#94a3b8;
-  --cyan:#22d3ee;--green:#22c55e;--amber:#f59e0b;--red:#f87171;--mag:#e879f9;
+  --cyan:#22d3ee;--green:#22c55e;--amber:#f59e0b;--red:#f87171;--mag:#e879f9;--violet:#a78bfa;
 }
 *{box-sizing:border-box;margin:0;padding:0;}
 html,body{width:100%;height:100%;background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;overflow:hidden;}
@@ -11995,11 +11995,14 @@ body.compact .ctrlbar{padding:4px 6px;gap:4px;}
 body.compact .btn{padding:2px 6px;font-size:10.5px;}
 body.compact .pill{padding:2px 6px;font-size:10px;}
 body.compact .hint-overlay{display:none !important;}
-body.compact .hud-chip{padding:2px 6px;font-size:9.5px;}
+body.compact .hud-chip{padding:2px 6px;font-size:9px;}
+body.compact .hud-tr{top:6px;right:6px;gap:2px;}
+body.compact .hud-tc{top:6px;}
+body.compact .hud-bl .hud-extra{display:none;}
 body.compact .legend{flex-wrap:nowrap;overflow-x:auto;padding:4px 8px;gap:8px;-webkit-overflow-scrolling:touch;}
 body.compact .lg-item{font-size:10px;}
 body.compact .lg-en{display:none;}
-.brand{font-weight:900;font-size:13.5px;color:#cffafe;letter-spacing:.2px;white-space:nowrap;}
+.brand{font-weight:900;font-size:13px;color:#cffafe;letter-spacing:.2px;white-space:nowrap;}
 .nav-link{
   text-decoration:none;background:#101d34;border:1px solid #284166;color:#cbd5e1;
   border-radius:7px;padding:4px 9px;font-size:11.5px;font-weight:800;white-space:nowrap;
@@ -12013,23 +12016,26 @@ body.compact .lg-en{display:none;}
 .pill.live{border-color:rgba(34,197,94,.55);background:rgba(20,83,45,.32);color:#86efac;}
 .pill.idle{border-color:rgba(245,158,11,.5);background:rgba(120,53,15,.28);color:#fde68a;}
 .pill.err{border-color:rgba(248,113,113,.55);background:rgba(127,29,29,.35);color:#fecaca;}
+.pill.sharp{border-color:rgba(167,139,250,.65);background:rgba(76,29,149,.32);color:#ddd6fe;}
 .spacer{flex:1;}
 .ctrlbar{
-  display:flex;align-items:center;flex-wrap:wrap;gap:5px;padding:6px 10px;
+  display:flex;align-items:center;flex-wrap:wrap;gap:5px;padding:5px 10px;
   background:#091120;border-bottom:1px solid #16253f;flex-shrink:0;
 }
 .btn{
   background:#122038;border:1px solid #294166;color:#e2e8f0;border-radius:7px;
-  padding:4px 9px;font-size:11.5px;font-weight:800;cursor:pointer;white-space:nowrap;
-  transition:background .12s,border-color .12s;
+  padding:4px 8px;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;
+  transition:background .12s,border-color .12s,color .12s;
 }
 .btn:hover{background:#1a2f52;border-color:#38bdf8;}
 .btn.on{background:#0c4a6e;border-color:var(--cyan);color:#e0f2fe;}
+.btn.sharp-on{background:rgba(91,33,182,.45);border-color:#a78bfa;color:#ede9fe;}
+.btn:disabled{opacity:.55;cursor:wait;}
 .stage{position:relative;flex:1;min-height:180px;overflow:hidden;background:radial-gradient(circle at 50% 42%,#0e192e 0%,#050912 78%);}
 #bevCanvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab;}
 #bevCanvas.dragging{cursor:grabbing;}
 .hud-bl{
-  position:absolute;left:10px;bottom:10px;display:flex;flex-wrap:wrap;gap:5px;pointer-events:none;
+  position:absolute;left:10px;bottom:10px;display:flex;flex-wrap:wrap;gap:5px;pointer-events:none;max-width:calc(100% - 20px);
 }
 .hud-tr{
   position:absolute;right:10px;top:10px;display:flex;flex-direction:column;align-items:flex-end;gap:4px;pointer-events:none;
@@ -12065,10 +12071,27 @@ body.compact .lg-en{display:none;}
   font-size:10.5px;font-weight:700;color:#cbd5e1;
   font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;
 }
+.hud-chip.sharp{border-color:rgba(167,139,250,.55);color:#ddd6fe;}
+.hud-chip.fo{border-color:rgba(34,211,238,.48);color:#cffafe;}
 .hint-overlay{
   position:absolute;left:10px;top:10px;background:rgba(7,13,25,.76);border:1px solid rgba(38,60,96,.65);
   border-radius:7px;padding:3px 8px;font-size:10.5px;color:#94a3b8;pointer-events:none;
 }
+.idle-cta-wrap{
+  position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  z-index:6;display:none;pointer-events:auto;
+}
+.idle-cta-btn{
+  display:inline-flex;align-items:center;gap:8px;padding:10px 18px;border-radius:999px;
+  background:rgba(10,20,38,.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+  border:1px solid rgba(56,189,248,.68);color:#e0f2fe;font-size:12.5px;font-weight:800;
+  cursor:pointer;box-shadow:0 8px 28px rgba(0,0,0,.55),0 0 18px rgba(34,211,238,.22);
+  transition:transform .12s,background .15s,border-color .15s;white-space:nowrap;
+}
+.idle-cta-btn:hover{background:rgba(14,42,74,.94);border-color:#67e8f9;transform:scale(1.02);}
+.idle-cta-btn:active{transform:scale(0.99);}
+.idle-cta-btn:disabled{opacity:.7;cursor:wait;}
+body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
 .legend{
   display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;padding:7px 12px;
   background:#0a1222;border-top:1px solid var(--bd);flex-shrink:0;
@@ -12080,8 +12103,10 @@ body.compact .lg-en{display:none;}
 .lg-en{color:#8fa6c2;font-size:10px;font-weight:700;}
 @media(max-width:680px){
   .hint-overlay{display:none;}
-  .legend{gap:4px 8px;padding:5px 8px;}
+  .brand{font-size:11.5px;}
+  .legend{gap:4px 8px;padding:5px 8px;flex-wrap:nowrap;overflow-x:auto;}
   .lg-item{font-size:10px;}
+  .idle-cta-btn{font-size:11px;padding:8px 13px;white-space:normal;text-align:center;max-width:86vw;}
 }
 </style>
 </head>
@@ -12091,24 +12116,29 @@ body.compact .lg-en{display:none;}
     <a class="nav-link" href="/">← 主控制台</a>
     <a class="nav-link" href="/scoreboard" style="border-color:#38bdf8;color:#e0f2fe;">🏆 30分計分板</a>
     <a class="nav-link" href="/sharp3d" style="border-color:#34d399;color:#d1fae5;">✨ SHARP 3D</a>
-    <span class="brand">🧊 Live BEV 3D Voxel（112×64×8 · 25cm + FlashOcc-M4）</span>
+    <span class="brand">🧊 3D Occupancy Voxel (64×112×8 · SharpDepth V2 + FlashOcc V4)</span>
     <div class="spacer"></div>
     <span class="pill idle" id="topStatePill">⚪ 連線中...</span>
+    <span class="pill sharp" id="topDepthPill">⚡ --</span>
     <span class="pill" id="topGpuPill">GPU -- ms</span>
-    <span class="pill" id="topAnePill">FlashOcc ANE --</span>
+    <span class="pill" id="topAnePill">FlashOcc V4 --</span>
   </div>
 
   <div class="ctrlbar">
-    <button type="button" class="btn on" id="btnMode3d" onclick="setViewMode('3d')">🧊 3D 立體</button>
-    <button type="button" class="btn" id="btnMode2d" onclick="setViewMode('2d')">🦅 2D 鳥瞰</button>
-    <button type="button" class="btn on" id="btnResetFollow" onclick="resetCamera()" title="重置手動視角並恢復即時高低+左右跟隨（亦可雙擊畫面重置）">↺ 重置跟隨</button>
-    <button type="button" class="btn on" id="btnOverhead" onclick="toggleOverhead()">🏢 高架頂層: ON</button>
-    <button type="button" class="btn on" id="btnArcs" onclick="toggleArcs()">↪ DWA 路徑弧: ON</button>
+    <button type="button" class="btn on" id="btnMode3d" onclick="setCameraPreset('follow')" title="即時車頭/步行俯仰跟隨視角">🧊 3D 跟隨</button>
+    <button type="button" class="btn" id="btnModeIso" onclick="setCameraPreset('iso45')" title="45° 等角立體視角">📐 等角 45°</button>
+    <button type="button" class="btn" id="btnMode2d" onclick="setCameraPreset('top2d')" title="2D 正上鳥瞰視角">🦅 2D 鳥瞰</button>
+    <button type="button" class="btn" id="btnResetFollow" onclick="resetCamera()" title="重置視角並恢復即時跟隨（亦可雙擊畫面）">↺ 重置</button>
+    <button type="button" class="btn on" id="btnOverhead" onclick="toggleOverhead()">🏢 高架: ON</button>
+    <button type="button" class="btn on" id="btnArcs" onclick="toggleArcs()">↪ 弧線: ON</button>
+    <button type="button" class="btn on" id="btnBrick" onclick="toggleBrickSeams()" title="切換 0.35m 水平磚層紋理">🌊 磚層紋理</button>
+    <button type="button" class="btn sharp-on" id="btnSharpV2" onclick="toggleSharpDepthV2()" title="切換深度引擎 SharpDepthM4_V2 / DAV2">⚡ V2_SHARP</button>
     <button type="button" class="btn" id="btnPause" onclick="togglePause()">⏸ 暫停</button>
     <div class="spacer"></div>
     <span class="pill idle" id="embStatePill">⚪ 連線中</span>
+    <span class="pill sharp" id="embDepthPill">⚡ --</span>
     <span class="pill" id="embGpuPill">GPU -- ms</span>
-    <span class="pill" id="embAnePill">ANE --</span>
+    <span class="pill" id="embAnePill">V4 --</span>
     <span class="pill" id="embFpsPill">-- Hz</span>
   </div>
 
@@ -12119,37 +12149,41 @@ body.compact .lg-en{display:none;}
       <span class="hud-heading" id="hudHeading">🚗 ▲ 鏡頭前方 · 車頭視角朝上</span>
       <span class="hud-target" id="hudTarget" style="display:none;">🎯 --</span>
     </div>
+    <div class="idle-cta-wrap" id="idleCtaWrap">
+      <button type="button" class="idle-cta-btn" id="btnStartPerception" onclick="startPerceptionOnly()">👁️ 感知休眠中 — 點此開啟感知（僅感知、不啟動 AI）</button>
+    </div>
     <div class="hud-tr">
-      <span class="hud-chip" id="hudVer">BEV -- | Sidecar --</span>
-      <span class="hud-chip" id="hudCounts">Static -- | Road -- | Dyn -- | Ov --</span>
+      <span class="hud-chip" id="hudVer">BEV -- | Depth -- | zMask --</span>
+      <span class="hud-chip sharp" id="hudSharp">SharpDepth V2: --ms · --Hz · valid --% · ceil抑制 --</span>
+      <span class="hud-chip fo" id="hudFlashOcc">FlashOcc V4: --ms · cars -- · stripes -- · poles --</span>
+      <span class="hud-chip" id="hudCounts">Static -- | Road -- | Dyn -- | Ov -- | Par --</span>
       <span class="hud-chip" id="hudClear">Fwd --m | L --m | R --m | Rev --m</span>
     </div>
     <div class="hud-bl">
       <span class="hud-chip" id="hudEngine">Renderer: init...</span>
-      <span class="hud-chip" id="hudFlashOcc">FlashOcc: cars -- | stripes -- | poles --</span>
-      <span class="hud-chip" id="hudMeta">Range: -12..+32m × ±12m (8×0.35m zMask)</span>
+      <span class="hud-chip hud-extra" id="hudMeta">64×112×8 · -12..+32m × ±12m (0.35m/layer)</span>
     </div>
   </div>
 
-  <!-- Color Legend Swatch Bar (Exact RGB match to 3D voxel shader, Traditional Chinese + English) -->
+  <!-- Color Legend Swatch Bar (1:1 Native Metal V3MetalBEVVoxel3DRenderer RGB Parity) -->
   <div class="legend" aria-label="BEV 3D 色彩圖例">
     <span class="lg-title">圖例 LEGEND</span>
-    <span class="lg-item"><span class="lg-sw" style="background:#29593e;"></span>可行駛路面 <span class="lg-en">Road</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:#f8fafc;"></span>停車白線 <span class="lg-en">Stripe (49)</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:#22d3ee;"></span>已走軌跡 <span class="lg-en">Walked (48)</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:#f95738;"></span>靜態障礙/車輛 <span class="lg-en">Static/Car</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:#f59e0b;"></span>動態目標 <span class="lg-en">Dynamic</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:#14b8a6;"></span>低矮路緣 <span class="lg-en">Low Curb</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:#8b5cf6;"></span>建物先驗 <span class="lg-en">Building</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:#e879f9;"></span>鐵網/接觸鎖定 <span class="lg-en">Fence/L5</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:rgba(56,189,248,.65);"></span>高架頂層 <span class="lg-en">Overhead</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:#2563eb;"></span>水域 <span class="lg-en">Water</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#13543a;border-color:#227a52;"></span>可行駛路面 <span class="lg-en">Road</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#f0f7ff;"></span>停車白線 <span class="lg-en">Stripe (49)</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#1a8f7a;border-color:#3ddbb8;"></span>已走軌跡 <span class="lg-en">Walked (48)</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#dc2e42;border-color:#ff8594;"></span>靜態牆柱 <span class="lg-en">Wall/Pillar</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#f59e0b;border-color:#fde68a;"></span>動態車人 <span class="lg-en">Dynamic</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:linear-gradient(135deg,#2ee8ff,#d946ef);border-color:#f0abfc;"></span>視差柱體 <span class="lg-en">Parallax</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#1fccbd;border-color:#80fff0;"></span>低矮路緣 <span class="lg-en">Low Curb</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#5257bd;border-color:#9ea8ff;"></span>建物先驗 <span class="lg-en">Building</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#f524cc;border-color:#ff9ef5;"></span>L5 接觸鎖定 <span class="lg-en">L5 Lock</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:rgba(56,214,255,.52);border-color:#aef5ff;"></span>高架頂層 <span class="lg-en">Overhead</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#1a7af5;border-color:#6bd1ff;"></span>水域 <span class="lg-en">Water</span></span>
     <span class="lg-item"><span class="lg-sw hollow"></span>自車/步行 <span class="lg-en">Ego</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:#facc15;border-color:#fef08a;"></span>▲ L 角色朝向箭頭 <span class="lg-en">L-Stick Face</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:rgba(56,189,248,.52);border-color:#38bdf8;"></span>▽ R 鏡頭視角視錐 <span class="lg-en">R-Cam FOV</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:linear-gradient(90deg,#10f5a0 0%,#22e6d8 100%);border-color:#a7f3d0;"></span>≋ 規劃路徑 <span class="lg-en">Planned Path</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:linear-gradient(135deg,#facc15 0%,#22d3ee 50%,#e879f9 100%);border-color:#fef08a;"></span>鎖定目標 <span class="lg-en">Target Beacon</span></span>
-    <span class="lg-item"><span class="lg-sw" style="background:#080e1a;border-color:#64748b;"></span>未觀測 <span class="lg-en">Unseen</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:#facc15;border-color:#fef08a;"></span>▲ L 朝向 <span class="lg-en">L-Face</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:rgba(56,189,248,.52);border-color:#38bdf8;"></span>▽ R 視錐 <span class="lg-en">R-FOV</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:linear-gradient(90deg,#10f5a0,#22e6d8);border-color:#a7f3d0;"></span>≋ 規劃路徑 <span class="lg-en">Path</span></span>
+    <span class="lg-item"><span class="lg-sw" style="background:linear-gradient(135deg,#facc15,#22d3ee,#e879f9);border-color:#fef08a;"></span>鎖定目標 <span class="lg-en">Beacon</span></span>
   </div>
 </div>
 
@@ -12161,16 +12195,16 @@ body.compact .lg-en{display:none;}
   if (isEmbed) document.body.classList.add('embed');
   if (isCompact) document.body.classList.add('compact');
 
-  // Hide duplicate pills in full mode (topbar already shows them)
   if (!isEmbed) {
-    ['embStatePill', 'embGpuPill', 'embAnePill'].forEach(id => {
+    ['embStatePill', 'embDepthPill', 'embGpuPill', 'embAnePill'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.style.display = 'none';
     });
   }
 
-  // Exact BEV V3.6/V3.7/V3.8a 112x64 dual-resolution cell geometry (matches V3MetalBEVOccupancySensor.swift!)
+  // Exact BEV V3.6/V3.7/V3.8x 112x64 dual-resolution cell geometry (matches V3MetalBEVOccupancySensor.swift 1:1!)
   const BEV_H = 112, BEV_W = 64, Z_BINS = 8, DZ_M = 0.35;
+  const BEV_CELLS = BEV_H * BEV_W;
   const ROW_FWD = new Float32Array(BEV_H);
   const ROW_DFWD = new Float32Array(BEV_H);
   const COL_LAT = new Float32Array(BEV_W);
@@ -12183,33 +12217,35 @@ body.compact .lg-en{display:none;}
   for (let c = 0; c < 8; c++)  { COL_LAT[56 + c] = 6.0 + (c + 0.5) * 0.75; COL_DLAT[56 + c] = 0.75; }
 
   const FWD_CURVS = [-0.26, -0.17, -0.085, 0.0, 0.085, 0.17, 0.26];
-  const REV_CURVS = [-0.18, 0.0, 0.18];
 
-  // Camera state (Z-up right-handed: +X right, +Y forward, +Z up)
-  // BEV V3.8f: Heading-up 34° chase default matching Native Metal + live pitchDeg/yaw follow sync!
-  const DEF_3D = { yaw: 0.0, pitch: 0.5934, dist: 21.5, tx: 0.0, ty: 8.0, tz: 0.55 };
-  const DEF_2D = { yaw: 0.0, pitch: 1.568, dist: 37.5, tx: 0.0, ty: 8.5, tz: 0.0 };
+  // Camera presets (Z-up right-handed: +X right, +Y forward, +Z up)
+  const DEF_3D  = { yaw: 0.0,   pitch: 0.5934, dist: 21.5, tx: 0.0, ty: 8.0, tz: 0.55 };
+  const DEF_ISO = { yaw: -0.62, pitch: 0.68,   dist: 23.5, tx: 0.0, ty: 8.0, tz: 0.55 };
+  const DEF_2D  = { yaw: 0.0,   pitch: 1.568,  dist: 37.5, tx: 0.0, ty: 8.5, tz: 0.0  };
   const cam = Object.assign({}, DEF_3D);
   const camTarget = Object.assign({}, DEF_3D);
-  let viewMode = '3d';
+  let camPreset = 'follow'; // 'follow' | 'iso45' | 'top2d' | 'manual'
   let followMode = true;
   let followPitchEmaDeg = 0.0;
   let showOverhead = true;
   let showArcs = true;
+  let showBrickSeams = true;
+  let sharpV2EnabledState = true;
+  let sharpV2Toggling = false;
   let paused = false;
   let hostVisible = true;
 
   // Live BEV state
-  let latestGrid = new Uint8Array(BEV_H * BEV_W);
+  let latestGrid = new Uint8Array(BEV_CELLS);
   let latestParallax = null;
   let latestZMask = null;
-  let latestGridH = BEV_H, latestGridW = BEV_W;
   let latestDzM = DZ_M;
   let latestSnap = null;
   let latestS1State = '';
   let latestTarget = null;
   let latestPlannedPath = null;
   let latestBodyYawRad = 0.0;
+  let latestHasCells = false;
   let pulsePhase = 0.0;
   let lastPulseMeshTs = 0;
   let meshDirty = true;
@@ -12218,7 +12254,6 @@ body.compact .lg-en{display:none;}
   let pollRateEma = 0;
   let lastPollTs = 0;
 
-  // Fast base64 decoder -> Uint8Array
   function decodeB64(b64) {
     if (typeof b64 !== 'string' || b64.length < 4) return null;
     try {
@@ -12230,85 +12265,6 @@ body.compact .lg-en{display:none;}
     } catch (_) {
       return null;
     }
-  }
-
-  // Exact u8_v37 + optional 8-bit zMask -> color & vertical span [z0, z1] (8 layers x 0.35m = 2.80m)
-  function classifyCell(code, par, zm, dz) {
-    if (code === 0) return null;
-    let r = 0.4, g = 0.4, b = 0.4, a = 1.0;
-    let z0 = 0.0, z1 = 0.06, is3d = false, isOverhead = false;
-
-    if (code <= 47) {
-      // Road free-space (1..47) -> #29593e shaded by intensity
-      const t = (code - 1) / 46.0;
-      r = 0.11 + 0.09 * t; g = 0.25 + 0.17 * t; b = 0.18 + 0.11 * t;
-      z0 = 0.0; z1 = 0.05;
-    } else if (code === 48) {
-      // Walked flat trail (48) -> cyan #22d3ee
-      r = 0.133; g = 0.827; b = 0.933;
-      z0 = 0.0; z1 = 0.09;
-    } else if (code === 49) {
-      // White painted parking stripe (49) -> crisp pure white #f8fafc
-      r = 0.973; g = 0.980; b = 0.988;
-      z0 = 0.0; z1 = 0.10;
-    } else if (code <= 99) {
-      // Static 3D obstacle / parked car / pole (50..99) -> vivid orange-red #f95738 (magenta accent on parallax)
-      const t = (code - 50) / 49.0;
-      const layers = Math.max(1, Math.min(6, 1 + Math.round(t * 5.0)));
-      if (par > 0) {
-        r = 0.910; g = 0.475; b = 0.976;
-      } else {
-        r = 0.92 + 0.07 * t; g = 0.28 + 0.14 * t; b = 0.19 + 0.07 * t;
-      }
-      z0 = 0.0; z1 = layers * dz; is3d = true;
-    } else if (code <= 149) {
-      // Dynamic vehicle / pedestrian (100..149) -> amber-gold #f59e0b
-      const t = (code - 100) / 49.0;
-      const layers = Math.max(2, Math.min(5, 2 + Math.round(t * 3.0)));
-      r = 0.961; g = 0.620 + 0.18 * t; b = 0.043;
-      z0 = 0.0; z1 = layers * dz; is3d = true;
-    } else if (code <= 199) {
-      // Water hazard (150..199) -> cobalt blue #2563eb
-      const t = (code - 150) / 49.0;
-      r = 0.12 + 0.06 * t; g = 0.34 + 0.14 * t; b = 0.88 + 0.10 * t;
-      z0 = -0.04; z1 = 0.05;
-    } else if (code <= 219) {
-      // Minimap building prior (200..219) -> violet #8b5cf6
-      const t = (code - 200) / 19.0;
-      const layers = 5 + Math.round(t * 2.0);
-      r = 0.545; g = 0.361; b = 0.965;
-      z0 = 0.0; z1 = layers * dz; is3d = true;
-    } else if (code <= 229) {
-      // Low curb / planter sub-bin (220..229) -> teal #14b8a6
-      r = 0.078; g = 0.722; b = 0.651;
-      z0 = 0.0; z1 = dz; is3d = true;
-    } else if (code <= 244) {
-      // Overhead pass-through ceiling (230..244) -> translucent sky blue #38bdf8 at layers 6..7
-      r = 0.220; g = 0.741; b = 0.973; a = 0.32;
-      z0 = 6 * dz; z1 = 8 * dz; is3d = true; isOverhead = true;
-    } else {
-      // L5 contact / parallax fence lock (245..255) -> vivid electric magenta #e879f9
-      const t = (code - 245) / 10.0;
-      const layers = 4 + Math.round(t * 2.0);
-      r = 0.910; g = 0.475; b = 0.976;
-      z0 = 0.0; z1 = layers * dz; is3d = true;
-    }
-
-    // If explicit 8-bit voxel zMask is present, honor exact bit-span [lowBit..highBit]
-    if (zm && zm > 0 && is3d) {
-      let lo = 7, hi = 0;
-      for (let bit = 0; bit < 8; bit++) {
-        if ((zm & (1 << bit)) !== 0) {
-          if (bit < lo) lo = bit;
-          if (bit > hi) hi = bit;
-        }
-      }
-      if (hi >= lo) {
-        z0 = lo * dz;
-        z1 = (hi + 1) * dz;
-      }
-    }
-    return { r, g, b, a, z0, z1, is3d, isOverhead };
   }
 
   // Matrix math (column-major 4x4)
@@ -12323,25 +12279,24 @@ body.compact .lg-en{display:none;}
     return out;
   }
 
+  const eyeOut = new Float32Array(3);
+  const mvpOut = new Float32Array(16);
   function buildMVP(aspect) {
     const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
     const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
     const ex = cam.tx + cam.dist * cp * sy;
     const ey = cam.ty - cam.dist * cp * cy;
     const ez = cam.tz + cam.dist * sp;
+    eyeOut[0] = ex; eyeOut[1] = ey; eyeOut[2] = ez;
 
-    // Forward F = normalize(target - eye)
     let fx = cam.tx - ex, fy = cam.ty - ey, fz = cam.tz - ez;
     const fl = Math.hypot(fx, fy, fz) || 1.0;
     fx /= fl; fy /= fl; fz /= fl;
 
-    // Gimbal-lock-free rotated Up U
     const ux = -sy * sp, uy = cy * sp, uz = cp;
-    // Right R = normalize(cross(F, U))
     let rx = fy * uz - fz * uy, ry = fz * ux - fx * uz, rz = fx * uy - fy * ux;
     const rl = Math.hypot(rx, ry, rz) || 1.0;
     rx /= rl; ry /= rl; rz /= rl;
-    // TrueUp TU = cross(R, F)
     const tux = ry * fz - rz * fy, tuy = rz * fx - rx * fz, tuz = rx * fy - ry * fx;
 
     const V = new Float32Array([
@@ -12363,101 +12318,339 @@ body.compact .lg-en{display:none;}
       0, 0, (far + near) * nf, -1,
       0, 0, 2 * far * near * nf, 0,
     ]);
-    return mat4Mul(P, V, new Float32Array(16));
+    return mat4Mul(P, V, mvpOut);
   }
 
   // ============================================================================
-  // WebGL1/2 Zero-GC Voxel Mesh Renderer (with Automatic Canvas2D 3D Fallback)
+  // 3-Tier Renderer: WebGL2 Instanced Beveled Voxels -> WebGL1 -> Canvas2D 3D
+  // Exact 1:1 port of V3MetalBEVVoxel3DRenderer.swift (`vox3d_box_vertex/fragment`)!
   // ============================================================================
   const canvas = document.getElementById('bevCanvas');
   const stage = document.getElementById('stage');
   let gl = null;
   let ctx2d = null;
-  let useWebGL = false;
+  let renderTier = '2d'; // 'webgl2' | 'webgl1' | '2d'
+
+  function updateEngineHud() {
+    const el = document.getElementById('hudEngine');
+    if (!el) return;
+    if (renderTier === 'webgl2') {
+      el.textContent = `WebGL2 Instanced Bevel 60fps | Box O:${opaqueBoxCount} T:${transBoxCount}`;
+    } else if (renderTier === 'webgl1') {
+      el.textContent = `WebGL1 VBO 60fps | Box O:${opaqueBoxCount} T:${transBoxCount}`;
+    } else {
+      el.textContent = `Canvas2D 3D Fallback | Box O:${opaqueBoxCount} T:${transBoxCount}`;
+    }
+  }
+
   function enableCanvas2DFallback(reason) {
-    useWebGL = false;
+    renderTier = '2d';
     gl = null;
     if (!ctx2d) ctx2d = canvas.getContext('2d');
-    document.getElementById('hudEngine').textContent = reason
-      ? ('Renderer: Canvas2D 3D (' + reason + ')')
-      : 'Renderer: Canvas2D 3D Fallback';
+    const el = document.getElementById('hudEngine');
+    if (el) el.textContent = reason ? ('Canvas2D 3D (' + reason + ')') : 'Canvas2D 3D Fallback';
   }
+
   try {
-    gl = canvas.getContext('webgl2', { antialias: true, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' })
-      || canvas.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true })
-      || canvas.getContext('experimental-webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
-  } catch (_) { gl = null; }
-  if (gl) {
-    useWebGL = true;
-    document.getElementById('hudEngine').textContent = 'Renderer: WebGL GPU 60fps';
-  } else {
-    enableCanvas2DFallback('no-webgl');
+    const gl2 = canvas.getContext('webgl2', { antialias: true, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+    if (gl2) {
+      gl = gl2;
+      renderTier = 'webgl2';
+    } else {
+      const gl1 = canvas.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true })
+        || canvas.getContext('experimental-webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+      if (gl1) {
+        gl = gl1;
+        renderTier = 'webgl1';
+      }
+    }
+  } catch (_) {
+    gl = null;
+  }
+  if (!gl) enableCanvas2DFallback('no-webgl');
+
+  // Unified zero-GC instance pools (16 floats / box):
+  // [0..3]=center.xyz,bevel  [4..7]=halfExt.xyz,yawRad  [8..11]=color.rgba  [12..15]=edgeTint.rgba
+  const INST_STRIDE = 16;
+  const MAX_OPAQUE_BOXES = 10000;
+  const MAX_TRANS_BOXES = 10000;
+  const opaqueInst = new Float32Array(MAX_OPAQUE_BOXES * INST_STRIDE);
+  const transInst = new Float32Array(MAX_TRANS_BOXES * INST_STRIDE);
+  let opaqueBoxCount = 0, transBoxCount = 0;
+
+  // Flat vertex pools for lines & custom non-box translucent triangles (FOV fan, Planned Path ribbon)
+  // Stride = 7 floats [x, y, z, r, g, b, a]
+  const VTX_STRIDE = 7;
+  const MAX_LINE_VERTS = 12288;
+  const MAX_TRI_TRANS_VERTS = 4096;
+  const lineBuf = new Float32Array(MAX_LINE_VERTS * VTX_STRIDE);
+  const triTransBuf = new Float32Array(MAX_TRI_TRANS_VERTS * VTX_STRIDE);
+  let lineCount = 0, triTransCount = 0;
+
+  // WebGL1/Canvas2D expanded box buffers (allocated lazily ONLY when renderTier !== 'webgl2')
+  let gl1OpaqueBuf = null, gl1TransBuf = null;
+  let gl1OpaqueCount = 0, gl1TransCount = 0;
+  const MAX_GL1_VERTS = 180000;
+
+  // 36-vertex unit cube [-1,+1]^3 with (pos3, normal3, uv2) -> 8 floats/vert
+  function buildUnitCubeVerts() {
+    const out = [];
+    const face = (p0, p1, p2, p3, n) => {
+      out.push(
+        p0[0], p0[1], p0[2], n[0], n[1], n[2], 0, 0,
+        p1[0], p1[1], p1[2], n[0], n[1], n[2], 1, 0,
+        p2[0], p2[1], p2[2], n[0], n[1], n[2], 1, 1,
+        p0[0], p0[1], p0[2], n[0], n[1], n[2], 0, 0,
+        p2[0], p2[1], p2[2], n[0], n[1], n[2], 1, 1,
+        p3[0], p3[1], p3[2], n[0], n[1], n[2], 0, 1
+      );
+    };
+    // +Z top
+    face([-1,-1, 1], [ 1,-1, 1], [ 1, 1, 1], [-1, 1, 1], [ 0, 0, 1]);
+    // -Z bottom
+    face([-1, 1,-1], [ 1, 1,-1], [ 1,-1,-1], [-1,-1,-1], [ 0, 0,-1]);
+    // -Y south (facing camera)
+    face([-1,-1,-1], [ 1,-1,-1], [ 1,-1, 1], [-1,-1, 1], [ 0,-1, 0]);
+    // +Y north (away)
+    face([ 1, 1,-1], [-1, 1,-1], [-1, 1, 1], [ 1, 1, 1], [ 0, 1, 0]);
+    // +X east (right)
+    face([ 1,-1,-1], [ 1, 1,-1], [ 1, 1, 1], [ 1,-1, 1], [ 1, 0, 0]);
+    // -X west (left)
+    face([-1, 1,-1], [-1,-1,-1], [-1,-1, 1], [-1, 1, 1], [-1, 0, 0]);
+    return new Float32Array(out);
   }
 
-  // Reusable flat vertex buffers: stride = 7 floats [x, y, z, r, g, b, a]
-  const STRIDE = 7;
-  const MAX_OPAQUE_VERTS = 240000;
-  const MAX_TRANS_VERTS = 220000;
-  const MAX_LINE_VERTS = 8192;
-  const opaqueBuf = new Float32Array(MAX_OPAQUE_VERTS * STRIDE);
-  const transBuf = new Float32Array(MAX_TRANS_VERTS * STRIDE);
-  const lineBuf = new Float32Array(MAX_LINE_VERTS * STRIDE);
-  let opaqueCount = 0, transCount = 0, lineCount = 0;
+  // GPU handles
+  let boxProg = null, lineProg = null;
+  let uBoxMvp = null, uBoxCamPos = null, uBoxFogCol = null, uBoxBrick = null, uBoxDz = null;
+  let uLineMvp = null, uLineCamPos = null, uLineFogCol = null;
+  let aLinePos = -1, aLineCol = -1;
+  let glCubeVbo = null, glOpaqueInstVbo = null, glTransInstVbo = null;
+  let vaoOpaque = null, vaoTrans = null;
+  let glLineVbo = null, glTriTransVbo = null;
+  let gl1OpaqueVbo = null, gl1TransVbo = null;
 
-  // WebGL program & buffers
-  let prog = null, aPosLoc = -1, aColLoc = -1, uMvpLoc = null;
-  let glOpaqueVbo = null, glTransVbo = null, glLineVbo = null;
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    if (!sh) return null;
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      gl.deleteShader(sh);
+      return null;
+    }
+    return sh;
+  }
 
-  if (useWebGL) {
+  function linkProgram(vsSrc, fsSrc) {
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    const p = gl.createProgram();
+    if (!p) return null;
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      gl.deleteProgram(p);
+      return null;
+    }
+    return p;
+  }
+
+  if (gl) {
     try {
-      const vsSrc = `
+      // Line & flat-triangle program (works on both WebGL2 and WebGL1)
+      const lineVs = `
         attribute vec3 aPos;
         attribute vec4 aCol;
         uniform mat4 uMvp;
         varying vec4 vCol;
+        varying vec3 vWorldPos;
         void main() {
           gl_Position = uMvp * vec4(aPos, 1.0);
           vCol = aCol;
+          vWorldPos = aPos;
         }`;
-      const fsSrc = `
+      const lineFs = `
         precision mediump float;
+        uniform vec3 uCamPos;
+        uniform vec3 uFogCol;
         varying vec4 vCol;
-        void main() { gl_FragColor = vCol; }`;
-      const compile = (type, src) => {
-        const sh = gl.createShader(type);
-        if (!sh) return null;
-        gl.shaderSource(sh, src);
-        gl.compileShader(sh);
-        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) return null;
-        return sh;
-      };
-      const vs = compile(gl.VERTEX_SHADER, vsSrc);
-      const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
-      prog = (vs && fs) ? gl.createProgram() : null;
-      if (prog) {
-        gl.attachShader(prog, vs);
-        gl.attachShader(prog, fs);
-        gl.linkProgram(prog);
-      }
-      if (!prog || !gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-        enableCanvas2DFallback('shader-fallback');
+        varying vec3 vWorldPos;
+        void main() {
+          float dist = length(vWorldPos - uCamPos);
+          float fogT = clamp((dist - 26.0) / 30.0, 0.0, 0.38);
+          vec3 col = mix(vCol.rgb, uFogCol, fogT);
+          gl_FragColor = vec4(col, vCol.a);
+        }`;
+      lineProg = linkProgram(lineVs, lineFs);
+      if (!lineProg) {
+        enableCanvas2DFallback('line-shader-err');
       } else {
-        aPosLoc = gl.getAttribLocation(prog, 'aPos');
-        aColLoc = gl.getAttribLocation(prog, 'aCol');
-        uMvpLoc = gl.getUniformLocation(prog, 'uMvp');
-
-        glOpaqueVbo = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, glOpaqueVbo);
-        gl.bufferData(gl.ARRAY_BUFFER, opaqueBuf.byteLength, gl.DYNAMIC_DRAW);
-
-        glTransVbo = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, glTransVbo);
-        gl.bufferData(gl.ARRAY_BUFFER, transBuf.byteLength, gl.DYNAMIC_DRAW);
+        aLinePos = gl.getAttribLocation(lineProg, 'aPos');
+        aLineCol = gl.getAttribLocation(lineProg, 'aCol');
+        uLineMvp = gl.getUniformLocation(lineProg, 'uMvp');
+        uLineCamPos = gl.getUniformLocation(lineProg, 'uCamPos');
+        uLineFogCol = gl.getUniformLocation(lineProg, 'uFogCol');
 
         glLineVbo = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, glLineVbo);
         gl.bufferData(gl.ARRAY_BUFFER, lineBuf.byteLength, gl.DYNAMIC_DRAW);
 
+        glTriTransVbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, glTriTransVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, triTransBuf.byteLength, gl.DYNAMIC_DRAW);
+      }
+
+      if (gl && renderTier === 'webgl2') {
+        // Exact 1:1 port of Native Metal `vox3d_box_vertex` / `vox3d_box_fragment` (Z-up world space!)
+        const boxVs = `#version 300 es
+          precision highp float;
+          layout(location = 0) in vec3 aPos;
+          layout(location = 1) in vec3 aNormal;
+          layout(location = 2) in vec2 aUv;
+          layout(location = 3) in vec4 aCenterBevel;
+          layout(location = 4) in vec4 aHalfExtYaw;
+          layout(location = 5) in vec4 aColor;
+          layout(location = 6) in vec4 aEdgeTint;
+          uniform mat4 uMvp;
+          out vec4 vColor;
+          out vec4 vEdgeTint;
+          out vec3 vWorldPos;
+          out vec3 vNormal;
+          out vec2 vUv;
+          out float vBevel;
+          out float vHalfZ;
+          void main() {
+            vec3 lp = aPos * aHalfExtYaw.xyz;
+            vec3 ln = aNormal;
+            float yaw = aHalfExtYaw.w;
+            if (abs(yaw) > 0.0001) {
+              float cy = cos(yaw);
+              float sy = sin(yaw);
+              lp = vec3(lp.x * cy + lp.y * sy, -lp.x * sy + lp.y * cy, lp.z);
+              ln = vec3(ln.x * cy + ln.y * sy, -ln.x * sy + ln.y * cy, ln.z);
+            }
+            vec3 wp = aCenterBevel.xyz + lp;
+            gl_Position = uMvp * vec4(wp, 1.0);
+            vColor = aColor;
+            vEdgeTint = aEdgeTint;
+            vWorldPos = wp;
+            vNormal = ln;
+            vUv = aUv;
+            vBevel = aCenterBevel.w;
+            vHalfZ = aHalfExtYaw.z;
+          }`;
+        const boxFs = `#version 300 es
+          precision highp float;
+          uniform vec3 uCamPos;
+          uniform vec3 uFogCol;
+          uniform float uBrickSeam;
+          uniform float uDzM;
+          in vec4 vColor;
+          in vec4 vEdgeTint;
+          in vec3 vWorldPos;
+          in vec3 vNormal;
+          in vec2 vUv;
+          in float vBevel;
+          in float vHalfZ;
+          out vec4 fragColor;
+          void main() {
+            vec3 n = normalize(vNormal);
+            // Studio directional key (0.42, 0.84up, -0.34fwd) + cool rim (-0.55, 0.35up, 0.76fwd) in Z-up!
+            vec3 keyDir = normalize(vec3(0.42, -0.34, 0.84));
+            vec3 rimDir = normalize(vec3(-0.55, 0.76, 0.35));
+            float ndl = max(0.0, dot(n, keyDir));
+            float rim = max(0.0, dot(n, rimDir));
+            float topBoost = (n.z > 0.5) ? 1.12 : ((n.z < -0.5) ? 0.55 : 0.90);
+            float shade = (0.42 + 0.52 * ndl + 0.16 * rim) * topBoost;
+
+            vec3 baseCol = vColor.rgb * shade;
+
+            // Vertical height luminosity lift so tall 3D walls pop against ground
+            float hLift = clamp(vWorldPos.z * 0.08, 0.0, 0.22);
+            baseCol += vEdgeTint.rgb * hLift * 0.35;
+
+            // Crisp procedural voxel bevel/edge highlight matching Native Metal smoothstep(0.035, 0.115)
+            vec2 dEdge = min(vUv, 1.0 - vUv);
+            float minEdge = min(dEdge.x, dEdge.y);
+            float edgeMask = (1.0 - smoothstep(0.035, 0.115, minEdge)) * vBevel;
+            baseCol = mix(baseCol, vEdgeTint.rgb, clamp(edgeMask * vEdgeTint.a, 0.0, 0.85));
+
+            // Optional 0.35m horizontal Z-layer brick seams on tall 3D obstacles
+            if (uBrickSeam > 0.5 && abs(n.z) < 0.5 && vHalfZ >= 0.22 && vBevel > 0.5) {
+              float layerF = fract(vWorldPos.z / max(0.08, uDzM));
+              float seamDist = min(layerF, 1.0 - layerF);
+              float seamMask = 1.0 - smoothstep(0.035, 0.105, seamDist);
+              vec3 mortarCol = baseCol * 0.68;
+              vec3 lipCol = mix(baseCol, vEdgeTint.rgb, 0.38);
+              vec3 seamCol = mix(mortarCol, lipCol, step(0.5, layerF) * 0.55);
+              baseCol = mix(baseCol, seamCol, seamMask * 0.62);
+            }
+
+            // Gentle horizon atmospheric fog past 26m (preserves crisp 32m horizon visibility!)
+            float dist = length(vWorldPos - uCamPos);
+            float fogT = clamp((dist - 26.0) / 28.0, 0.0, 0.40);
+            vec3 finalCol = mix(baseCol, uFogCol, fogT);
+            fragColor = vec4(finalCol, vColor.a);
+          }`;
+        boxProg = linkProgram(boxVs, boxFs);
+        if (boxProg) {
+          uBoxMvp = gl.getUniformLocation(boxProg, 'uMvp');
+          uBoxCamPos = gl.getUniformLocation(boxProg, 'uCamPos');
+          uBoxFogCol = gl.getUniformLocation(boxProg, 'uFogCol');
+          uBoxBrick = gl.getUniformLocation(boxProg, 'uBrickSeam');
+          uBoxDz = gl.getUniformLocation(boxProg, 'uDzM');
+
+          const cubeVerts = buildUnitCubeVerts();
+          glCubeVbo = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, glCubeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, cubeVerts, gl.STATIC_DRAW);
+
+          glOpaqueInstVbo = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, glOpaqueInstVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, opaqueInst.byteLength, gl.DYNAMIC_DRAW);
+
+          glTransInstVbo = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, glTransInstVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, transInst.byteLength, gl.DYNAMIC_DRAW);
+
+          const setupBoxVao = (instVbo) => {
+            const vao = gl.createVertexArray();
+            gl.bindVertexArray(vao);
+            gl.bindBuffer(gl.ARRAY_BUFFER, glCubeVbo);
+            gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+            gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12);
+            gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
+            gl.bindBuffer(gl.ARRAY_BUFFER, instVbo);
+            gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 64, 0);  gl.vertexAttribDivisor(3, 1);
+            gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 64, 16); gl.vertexAttribDivisor(4, 1);
+            gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 4, gl.FLOAT, false, 64, 32); gl.vertexAttribDivisor(5, 1);
+            gl.enableVertexAttribArray(6); gl.vertexAttribPointer(6, 4, gl.FLOAT, false, 64, 48); gl.vertexAttribDivisor(6, 1);
+            gl.bindVertexArray(null);
+            return vao;
+          };
+          vaoOpaque = setupBoxVao(glOpaqueInstVbo);
+          vaoTrans = setupBoxVao(glTransInstVbo);
+        } else {
+          // Graceful downgrade to WebGL1 non-instanced VBO path
+          renderTier = 'webgl1';
+        }
+      }
+
+      if (gl && renderTier === 'webgl1') {
+        gl1OpaqueBuf = new Float32Array(MAX_GL1_VERTS * VTX_STRIDE);
+        gl1TransBuf = new Float32Array(MAX_GL1_VERTS * VTX_STRIDE);
+        gl1OpaqueVbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl1OpaqueVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, gl1OpaqueBuf.byteLength, gl.DYNAMIC_DRAW);
+        gl1TransVbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl1TransVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, gl1TransBuf.byteLength, gl.DYNAMIC_DRAW);
+      }
+
+      if (gl) {
         canvas.addEventListener('webglcontextlost', (ev) => {
           ev.preventDefault();
           enableCanvas2DFallback('ctx-lost');
@@ -12468,9 +12661,30 @@ body.compact .lg-en{display:none;}
     }
   }
 
+  // Unified scene geometry emitters
+  function pushOpaqueBox(cx, cy, cz, hx, hy, hz, r, g, b, a, er, eg, eb, ea, bevel, yaw) {
+    if (opaqueBoxCount >= MAX_OPAQUE_BOXES) return;
+    const o = opaqueBoxCount * INST_STRIDE;
+    opaqueInst[o]    = cx;  opaqueInst[o+1]  = cy;  opaqueInst[o+2]  = cz;  opaqueInst[o+3]  = bevel;
+    opaqueInst[o+4]  = hx;  opaqueInst[o+5]  = hy;  opaqueInst[o+6]  = hz;  opaqueInst[o+7]  = yaw || 0.0;
+    opaqueInst[o+8]  = r;   opaqueInst[o+9]  = g;   opaqueInst[o+10] = b;   opaqueInst[o+11] = a;
+    opaqueInst[o+12] = er;  opaqueInst[o+13] = eg;  opaqueInst[o+14] = eb;  opaqueInst[o+15] = ea;
+    opaqueBoxCount++;
+  }
+
+  function pushTransBox(cx, cy, cz, hx, hy, hz, r, g, b, a, er, eg, eb, ea, bevel, yaw) {
+    if (transBoxCount >= MAX_TRANS_BOXES) return;
+    const o = transBoxCount * INST_STRIDE;
+    transInst[o]    = cx;  transInst[o+1]  = cy;  transInst[o+2]  = cz;  transInst[o+3]  = bevel;
+    transInst[o+4]  = hx;  transInst[o+5]  = hy;  transInst[o+6]  = hz;  transInst[o+7]  = yaw || 0.0;
+    transInst[o+8]  = r;   transInst[o+9]  = g;   transInst[o+10] = b;   transInst[o+11] = a;
+    transInst[o+12] = er;  transInst[o+13] = eg;  transInst[o+14] = eb;  transInst[o+15] = ea;
+    transBoxCount++;
+  }
+
   function pushTri(buf, cnt, maxC, x0,y0,z0, x1,y1,z1, x2,y2,z2, r,g,b,a) {
     if (cnt + 3 > maxC) return cnt;
-    let o = cnt * STRIDE;
+    let o = cnt * VTX_STRIDE;
     buf[o]=x0; buf[o+1]=y0; buf[o+2]=z0; buf[o+3]=r; buf[o+4]=g; buf[o+5]=b; buf[o+6]=a; o+=7;
     buf[o]=x1; buf[o+1]=y1; buf[o+2]=z1; buf[o+3]=r; buf[o+4]=g; buf[o+5]=b; buf[o+6]=a; o+=7;
     buf[o]=x2; buf[o+1]=y2; buf[o+2]=z2; buf[o+3]=r; buf[o+4]=g; buf[o+5]=b; buf[o+6]=a;
@@ -12482,21 +12696,9 @@ body.compact .lg-en{display:none;}
     return pushTri(buf, cnt, maxC, x0,y0,z0, x2,y2,z2, x3,y3,z3, r,g,b,a);
   }
 
-  function pushBox(buf, cnt, maxC, x0, y0, z0, x1, y1, z1, r, g, b, a, topOnly) {
-    // Top face (+Z, 1.00 brightness)
-    cnt = pushQuad(buf, cnt, maxC, x0,y0,z1, x1,y0,z1, x1,y1,z1, x0,y1,z1, r, g, b, a);
-    if (topOnly) return cnt;
-    // South (-Y, 0.64), North (+Y, 0.80), West (-X, 0.58), East (+X, 0.76)
-    cnt = pushQuad(buf, cnt, maxC, x0,y0,z0, x1,y0,z0, x1,y0,z1, x0,y0,z1, r*0.64, g*0.64, b*0.64, a);
-    cnt = pushQuad(buf, cnt, maxC, x1,y1,z0, x0,y1,z0, x0,y1,z1, x1,y1,z1, r*0.80, g*0.80, b*0.80, a);
-    cnt = pushQuad(buf, cnt, maxC, x0,y1,z0, x0,y0,z0, x0,y0,z1, x0,y1,z1, r*0.58, g*0.58, b*0.58, a);
-    cnt = pushQuad(buf, cnt, maxC, x1,y0,z0, x1,y1,z0, x1,y1,z1, x1,y0,z1, r*0.76, g*0.76, b*0.76, a);
-    return cnt;
-  }
-
   function pushLine(x0,y0,z0, x1,y1,z1, r,g,b,a) {
     if (lineCount + 2 > MAX_LINE_VERTS) return;
-    let o = lineCount * STRIDE;
+    let o = lineCount * VTX_STRIDE;
     lineBuf[o]=x0; lineBuf[o+1]=y0; lineBuf[o+2]=z0; lineBuf[o+3]=r; lineBuf[o+4]=g; lineBuf[o+5]=b; lineBuf[o+6]=a; o+=7;
     lineBuf[o]=x1; lineBuf[o+1]=y1; lineBuf[o+2]=z1; lineBuf[o+3]=r; lineBuf[o+4]=g; lineBuf[o+5]=b; lineBuf[o+6]=a;
     lineCount += 2;
@@ -12530,84 +12732,234 @@ body.compact .lg-en{display:none;}
     return [0.16, 0.90, 0.99];
   }
 
+  // Expand instanced boxes into flat shaded triangles ONLY for WebGL1 / Canvas2D fallback
+  function expandInstancesToTris(instBuf, boxCnt, outBuf, maxVerts) {
+    let cnt = 0;
+    for (let i = 0; i < boxCnt; i++) {
+      const o = i * INST_STRIDE;
+      const cx = instBuf[o], cy = instBuf[o+1], cz = instBuf[o+2];
+      const hx = instBuf[o+4], hy = instBuf[o+5], hz = instBuf[o+6], yaw = instBuf[o+7];
+      const r = instBuf[o+8], g = instBuf[o+9], b = instBuf[o+10], a = instBuf[o+11];
+      const z0 = cz - hz, z1 = cz + hz;
+      const topOnly = (hz <= 0.025);
+      let x00, y00, x10, y10, x11, y11, x01, y01;
+      if (Math.abs(yaw) > 0.0001) {
+        const cY = Math.cos(yaw), sY = Math.sin(yaw);
+        const rx = (lx, ly) => cx + lx * cY + ly * sY;
+        const ry = (lx, ly) => cy - lx * sY + ly * cY;
+        x00 = rx(-hx, -hy); y00 = ry(-hx, -hy);
+        x10 = rx( hx, -hy); y10 = ry( hx, -hy);
+        x11 = rx( hx,  hy); y11 = ry( hx,  hy);
+        x01 = rx(-hx,  hy); y01 = ry(-hx,  hy);
+      } else {
+        x00 = cx - hx; y00 = cy - hy;
+        x10 = cx + hx; y10 = cy - hy;
+        x11 = cx + hx; y11 = cy + hy;
+        x01 = cx - hx; y01 = cy + hy;
+      }
+      // Top (+Z, 1.05x)
+      const tr = Math.min(1, r * 1.06), tg = Math.min(1, g * 1.06), tb = Math.min(1, b * 1.06);
+      cnt = pushQuad(outBuf, cnt, maxVerts, x00,y00,z1, x10,y10,z1, x11,y11,z1, x01,y01,z1, tr, tg, tb, a);
+      if (topOnly) continue;
+      cnt = pushQuad(outBuf, cnt, maxVerts, x00,y00,z0, x10,y10,z0, x10,y10,z1, x00,y00,z1, r*0.64, g*0.64, b*0.64, a);
+      cnt = pushQuad(outBuf, cnt, maxVerts, x11,y11,z0, x01,y01,z0, x01,y01,z1, x11,y11,z1, r*0.80, g*0.80, b*0.80, a);
+      cnt = pushQuad(outBuf, cnt, maxVerts, x01,y01,z0, x00,y00,z0, x00,y00,z1, x01,y01,z1, r*0.58, g*0.58, b*0.58, a);
+      cnt = pushQuad(outBuf, cnt, maxVerts, x10,y10,z0, x11,y11,z0, x11,y11,z1, x10,y10,z1, r*0.76, g*0.76, b*0.76, a);
+      if (cnt + 30 > maxVerts) break;
+    }
+    return cnt;
+  }
+
   function rebuildMesh() {
-    opaqueCount = 0;
-    transCount = 0;
+    opaqueBoxCount = 0;
+    transBoxCount = 0;
     lineCount = 0;
+    triTransCount = 0;
 
-    // 1) Dark metric ground apron (`-12..+32m` x `+-12m`)
-    opaqueCount = pushQuad(opaqueBuf, opaqueCount, MAX_OPAQUE_VERTS, -12,-12,-0.02, 12,-12,-0.02, 12,32,-0.02, -12,32,-0.02, 0.032,0.052,0.095,1.0);
-
-    // 2) Metric grid lines & 25cm high-res seam outlines
-    for (let x = -12; x <= 12; x += 3) {
-      const seam = (x === -6 || x === 6 || x === 0);
-      pushLine(x, -12, 0.01, x, 32, 0.01, seam ? 0.16 : 0.09, seam ? 0.28 : 0.15, seam ? 0.44 : 0.24, seam ? 0.72 : 0.45);
-    }
-    for (let y = -12; y <= 32; y += 4) {
-      const seam = (y === -4 || y === 0 || y === 8);
-      pushLine(-12, y, 0.01, 12, y, 0.01, seam ? 0.18 : 0.09, seam ? 0.34 : 0.15, seam ? 0.50 : 0.24, seam ? 0.78 : 0.45);
-    }
-
-    // 3) All occupied cells from `grid112x64` (+ optional `parallaxMask` / `zMask`)
-    const g = latestGrid;
-    const parArr = latestParallax;
-    const zmArr = latestZMask;
+    const pulse = 0.58 + 0.42 * Math.sin(pulsePhase * Math.PI * 2.0 * 1.1);
     const dz = latestDzM || DZ_M;
-    if (g && latestGridH === 112 && latestGridW === 64 && g.length >= 112 * 64) {
-      for (let r = 0; r < BEV_H; r++) {
-        const cy = ROW_FWD[r], hy = ROW_DFWD[r] * 0.5;
-        const rowOff = r * BEV_W;
-        for (let c = 0; c < BEV_W; c++) {
-          const idx = rowOff + c;
-          const code = g[idx];
-          if (code === 0) continue;
-          const par = (parArr && parArr.length === BEV_H * BEV_W) ? parArr[idx] : 0;
-          const zm = (zmArr && zmArr.length === BEV_H * BEV_W) ? zmArr[idx] : 0;
-          const info = classifyCell(code, par, zm, dz);
-          if (!info) continue;
-          if (info.isOverhead && !showOverhead) continue;
 
-          const cx = COL_LAT[c], hx = COL_DLAT[c] * 0.5;
-          const inset = info.is3d ? 0.92 : 0.98;
-          const x0 = cx - hx * inset, x1 = cx + hx * inset;
-          const y0 = cy - hy * inset, y1 = cy + hy * inset;
+    // 1) Wide-Range 360° Dark Base Floor Slab + Far-Rear / Mid-Far / Ultra-Far Ground Accents (1:1 Swift :528-558)
+    pushOpaqueBox(0.0, 10.0, -0.028, 12.0, 22.0, 0.020, 0.032, 0.046, 0.078, 1.0, 0.08, 0.14, 0.22, 0.35, 0.15, 0.0);
+    pushOpaqueBox(0.0, -8.0, -0.020, 11.96, 3.98, 0.015, 0.040, 0.056, 0.098, 1.0, 0.18, 0.30, 0.48, 0.38, 0.20, 0.0);
+    pushOpaqueBox(0.0, 12.0, -0.020, 11.96, 3.98, 0.015, 0.042, 0.064, 0.108, 1.0, 0.16, 0.34, 0.50, 0.40, 0.20, 0.0);
+    pushOpaqueBox(0.0, 24.0, -0.022, 11.96, 7.98, 0.014, 0.036, 0.056, 0.098, 1.0, 0.14, 0.28, 0.46, 0.36, 0.18, 0.0);
 
-          if (info.isOverhead) {
-            transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, x0, y0, info.z0, x1, y1, info.z1, info.r, info.g, info.b, info.a, false);
-          } else {
-            opaqueCount = pushBox(opaqueBuf, opaqueCount, MAX_OPAQUE_VERTS, x0, y0, info.z0, x1, y1, info.z1, info.r, info.g, info.b, 1.0, !info.is3d);
-          }
+    // 2) Perspective Wide-Range 360° Grid + Dashed Luminous Cyan Dual-Res Seams (±6m, -4m, +8m) + Range Lines (1:1 Swift :561-604)
+    for (let xi = -12; xi <= 12; xi += 2) {
+      if (xi === -6 || xi === 6) {
+        for (let yd = -12.0; yd < 31.95; yd += 1.45) {
+          pushLine(xi, yd, 0.026, xi, Math.min(32.0, yd + 0.85), 0.026, 0.24, 0.78, 0.96, 0.56);
         }
+      } else {
+        const isC = (xi === 0);
+        const nr = isC ? 0.22 : 0.14, ng = isC ? 0.48 : 0.26, nb = isC ? 0.64 : 0.38, na = isC ? 0.52 : 0.40;
+        const fr = isC ? 0.26 : 0.16, fg = isC ? 0.56 : 0.32, fb = isC ? 0.74 : 0.48, fa = isC ? 0.50 : 0.34;
+        pushLine(xi, -12.0, 0.015, xi, -4.0, 0.015, fr, fg, fb, fa);
+        pushLine(xi,  -4.0, 0.015, xi,  8.0, 0.015, nr, ng, nb, na);
+        pushLine(xi,   8.0, 0.015, xi, 32.0, 0.015, fr, fg, fb, fa);
+      }
+    }
+    for (let yi = -12; yi <= 32; yi += 4) {
+      if (yi === 8 || yi === -4) {
+        const aS = yi === 8 ? 0.85 : 0.72;
+        for (let xd = -12.0; xd < 11.95; xd += 1.15) {
+          pushLine(xd, yi, 0.032, Math.min(12.0, xd + 0.70), yi, 0.032, 0.28, 0.86, 1.00, aS);
+        }
+      } else if (yi === -12 || yi === -8) {
+        pushLine(-12.0, yi, 0.026, 12.0, yi, 0.026, 0.34, 0.68, 0.94, yi === -12 ? 0.68 : 0.48);
+      } else if (yi === 16 || yi === 24) {
+        pushLine(-12.0, yi, 0.026, 12.0, yi, 0.026, 0.32, 0.72, 0.96, yi === 16 ? 0.62 : 0.48);
+      } else if (yi === 32) {
+        pushLine(-12.0, yi, 0.030, 12.0, yi, 0.030, 0.42, 0.80, 1.00, 0.76);
+      } else if (yi === 0) {
+        pushLine(-12.0, yi, 0.020, 12.0, yi, 0.020, 0.26, 0.54, 0.68, 0.48);
+      } else {
+        const isFarL = (yi > 8 || yi < -4);
+        pushLine(-12.0, yi, 0.015, 12.0, yi, 0.015, isFarL ? 0.16 : 0.14, isFarL ? 0.32 : 0.26, isFarL ? 0.48 : 0.38, isFarL ? 0.34 : 0.40);
       }
     }
 
-    // 4) Ego Representation (On-Foot Pedestrian Capsule vs In-Vehicle Chassis) + Forward Camera FOV Cone (+Y = Camera Up!)
+    // 3) True 3D Voxels from `112×64` + 8-Bit `voxelZMask112x64Base64` + `parallaxMaskBase64` (1:1 Swift :611-815)
+    const g = latestGrid;
+    const parArr = latestParallax;
+    const zmArr = latestZMask;
+    const hasPar = Boolean(parArr && parArr.length === BEV_CELLS);
+    const hasZm = Boolean(zmArr && zmArr.length === BEV_CELLS);
+
+    if (g && g.length === BEV_CELLS) {
+      for (let r = 0; r < BEV_H; r++) {
+        const isFar = (r < 48) || (r >= 96);
+        const fwdM = ROW_FWD[r];
+        const hy = ROW_DFWD[r] * 0.5 * 0.912;
+        const rowBase = r * BEV_W;
+        let roadRunStart = -1, roadRunSumV = 0.0, roadRunCount = 0;
+
+        const flushRoadRun = (endExcl) => {
+          if (roadRunStart < 0 || roadRunCount <= 0) return;
+          const c0 = roadRunStart, c1 = endExcl - 1;
+          const lat0 = COL_LAT[c0] - COL_DLAT[c0] * 0.5;
+          const lat1 = COL_LAT[c1] + COL_DLAT[c1] * 0.5;
+          const cx = 0.5 * (lat0 + lat1);
+          const spanHX = Math.max(0.115, 0.5 * (lat1 - lat0) - 0.008);
+          const meanV = roadRunSumV / roadRunCount;
+          const t = Math.max(0.0, Math.min(1.0, (meanV - 1.0) / 48.0));
+          const gVal = isFar ? (0.15 + 0.13 * t) : (0.22 + 0.20 * t);
+          pushOpaqueBox(cx, fwdM, 0.016, spanHX, hy * 1.03, 0.016, 0.045, gVal, 0.16 + 0.09 * t, 1.0, 0.12, 0.44, 0.30, 0.26, 0.20, 0.0);
+          roadRunStart = -1; roadRunSumV = 0.0; roadRunCount = 0;
+        };
+
+        for (let c = 0; c < BEV_W; c++) {
+          const idx = rowBase + c;
+          const v = g[idx];
+          const zm = hasZm ? zmArr[idx] : 0;
+          const pm = hasPar ? parArr[idx] : 0;
+          const isParallaxHit = (pm >= 90) && (v < 245);
+          const isPaintStripe = (v === 49) && !isParallaxHit;
+          const isWalkedFlat = (v === 48) && !isParallaxHit;
+          const isPureRoad = (v >= 1 && v <= 47) && !isParallaxHit;
+          if (!isPureRoad) flushRoadRun(c);
+          if (v === 0 && zm === 0 && !isParallaxHit) continue;
+
+          const latM = COL_LAT[c];
+          const hx = COL_DLAT[c] * 0.5 * 0.912;
+          const hasOverheadBit = (zm & 0xC0) !== 0;
+
+          if (isPureRoad) {
+            if (roadRunStart < 0) roadRunStart = c;
+            roadRunSumV += v;
+            roadRunCount++;
+          } else if (isWalkedFlat) {
+            pushOpaqueBox(latM, fwdM, 0.020, hx * 1.03, hy * 1.03, 0.018, 0.10, 0.56, 0.48, 1.0, 0.24, 0.86, 0.72, 0.62, 0.22, 0.0);
+          } else if (isPaintStripe) {
+            pushOpaqueBox(latM, fwdM, 0.022, hx * 1.02, hy * 1.03, 0.018, 0.94, 0.97, 1.00, 1.0, 1.00, 1.00, 1.00, 0.88, 0.25, 0.0);
+          } else if (v >= 245) {
+            // L5 Contact Lock — vivid pulsing magenta block!
+            const h = 0.78 + 0.22 * pulse;
+            pushOpaqueBox(latM, fwdM, h * 0.5, hx, hy, h * 0.5, 0.96, 0.14 + 0.12 * pulse, 0.80, 1.0, 1.00, 0.62, 0.96, 0.95, 1.0, 0.0);
+          } else if (isParallaxHit) {
+            // Visual Parallax-Discovered 3D Column (electric cyan-magenta)
+            const tp = pm / 255.0;
+            let hiBin = 0;
+            const colBits = zm & 0x3E;
+            if (colBits !== 0) {
+              for (let b = 5; b >= 1; b--) { if ((colBits & (1 << b)) !== 0) { hiBin = b; break; } }
+            }
+            const h = hiBin > 0 ? (hiBin + 1) * dz : (1.10 + 0.55 * tp);
+            pushOpaqueBox(latM, fwdM, h * 0.5, hx, hy, h * 0.5, 0.18 + 0.68 * tp, 0.92 - 0.50 * tp, 1.00, 1.0, 1.00, 0.34, 0.94, 0.98, 1.0, 0.0);
+          } else if (v >= 230) {
+            // Pure Overhead cell (`>= 2.10m` floating translucent sky-blue slab)
+            if (showOverhead) {
+              const botH = ((zm & 0x40) !== 0 || zm === 0) ? 2.10 : 2.45;
+              const topH = ((zm & 0x80) !== 0) ? 2.80 : 2.52;
+              const halfH = Math.max(0.16, (topH - botH) * 0.5);
+              pushTransBox(latM, fwdM, botH + halfH, hx * 1.02, hy * 1.02, halfH, 0.22, 0.84, 1.00, 0.44, 0.68, 0.96, 1.00, 0.92, 1.0, 0.0);
+            }
+          } else if (v >= 220) {
+            // Low-Curb / Planter (`bin 0`, crisp teal slab)
+            const h = 0.34;
+            pushOpaqueBox(latM, fwdM, h * 0.5, hx, hy, h * 0.5, 0.12, 0.80, 0.74, 1.0, 0.50, 1.00, 0.94, 0.88, 0.90, 0.0);
+          } else if (v >= 200) {
+            // Minimap Building Contour Prior (architectural indigo prism)
+            const t = (v - 200) / 19.0;
+            const h = 0.80 + 0.45 * t;
+            pushOpaqueBox(latM, fwdM, h * 0.5, hx, hy, h * 0.5, 0.32, 0.34, 0.74, 1.0, 0.62, 0.66, 1.00, 0.72, 0.75, 0.0);
+          } else if (v >= 150) {
+            // Water Hazard (sapphire-blue slab)
+            const t = (v - 150) / 49.0;
+            const h = 0.10 + 0.06 * t;
+            pushOpaqueBox(latM, fwdM, h * 0.5, hx * 1.03, hy * 1.03, h * 0.5, 0.10, 0.46 + 0.20 * t, 0.96, 1.0, 0.42, 0.82, 1.00, 0.82, 0.65, 0.0);
+          } else if (v >= 100) {
+            // Dynamic Vehicle / Pedestrian (golden-amber scaled by real Z bins `1..4`)
+            const t = (v - 100) / 49.0;
+            let hiBin = 0;
+            const dynBits = zm & 0x1E;
+            if (dynBits !== 0) {
+              for (let b = 4; b >= 1; b--) { if ((dynBits & (1 << b)) !== 0) { hiBin = b; break; } }
+            }
+            const h = hiBin > 0 ? (hiBin + 1) * dz : (1.15 + 0.55 * t);
+            const baseR = isFar ? 0.92 : 1.00;
+            const baseG = isFar ? (0.54 + 0.14 * t) : (0.60 + 0.18 * t);
+            pushOpaqueBox(latM, fwdM, h * 0.5, hx, hy, h * 0.5, baseR, baseG, 0.10, 1.0, 1.00, 0.90, 0.48, 0.92, 0.95, 0.0);
+          } else if (v >= 50) {
+            // Static Wall / Pillar / Barrier (crimson column scaled by exact Z bins `1..5` -> `0.70..2.10m`)
+            const t = (v - 50) / 49.0;
+            let hiBin = 0;
+            const wallBits = zm & 0x3E;
+            if (wallBits !== 0) {
+              for (let b = 5; b >= 1; b--) { if ((wallBits & (1 << b)) !== 0) { hiBin = b; break; } }
+            }
+            const h = hiBin > 0 ? (hiBin + 1) * dz : (0.75 + 1.35 * t);
+            const cR = isFar ? (0.76 + 0.16 * t) : (0.86 + 0.14 * t);
+            const cG = isFar ? 0.16 : 0.18;
+            const cB = isFar ? 0.28 : 0.26;
+            pushOpaqueBox(latM, fwdM, h * 0.5, hx, hy, h * 0.5, cR, cG, cB, 1.0, 1.00, 0.52, 0.58, 0.88, 0.92, 0.0);
+          }
+
+          // Simultaneous Floating Translucent Sky-Blue Overhead Slab (`bins 6..7`, `>2.10m`) ABOVE road/curb/wall!
+          if (showOverhead && hasOverheadBit && v < 230) {
+            const botH = (zm & 0x40) !== 0 ? 2.10 : 2.45;
+            const topH = (zm & 0x80) !== 0 ? 2.80 : 2.52;
+            const halfH = Math.max(0.16, (topH - botH) * 0.5);
+            pushTransBox(latM, fwdM, botH + halfH, hx * 1.02, hy * 1.02, halfH, 0.22, 0.84, 1.00, 0.42, 0.68, 0.96, 1.00, 0.90, 1.0, 0.0);
+          }
+        }
+        flushRoadRun(BEV_W);
+      }
+    }
+
+    // 4) Ego Representation (On-Foot Capsule vs In-Vehicle Rotating Chassis) + Fixed Cyan R-Camera FOV Cone
     const s = latestSnap;
     const isOnFoot = Boolean((s && s.isOnFoot) || latestS1State === 'on_foot' || latestS1State === 'in_combat');
     const egoHalfL = isOnFoot ? 0.50 : 2.25;
 
-    // 4a) Forward Camera FOV Cone (+-34 deg horizontal half-FOV) & luminous +Y heading cue
     const fovOriginY = isOnFoot ? -1.45 : -2.65;
     const fovRange = 13.5;
-    const fovHalfTan = Math.tan(34.0 * Math.PI / 180.0); // ~0.6745
+    const fovHalfTan = Math.tan(34.0 * Math.PI / 180.0);
     const fovEndY = fovOriginY + fovRange;
     const fovHalfX = fovRange * fovHalfTan;
-    // Translucent ground FOV wedge (two triangles forming light fan ahead)
-    transCount = pushTri(
-      transBuf, transCount, MAX_TRANS_VERTS,
-      0.0, fovOriginY, 0.04,
-      -fovHalfX, fovEndY, 0.04,
-      0.0, fovEndY, 0.04,
-      0.16, 0.78, 0.96, 0.075
-    );
-    transCount = pushTri(
-      transBuf, transCount, MAX_TRANS_VERTS,
-      0.0, fovOriginY, 0.04,
-      0.0, fovEndY, 0.04,
-      fovHalfX, fovEndY, 0.04,
-      0.16, 0.78, 0.96, 0.075
-    );
-    // Crisp glowing FOV edge rays & range arcs at 7.5m and 13.5m
+    triTransCount = pushTri(triTransBuf, triTransCount, MAX_TRI_TRANS_VERTS, 0.0, fovOriginY, 0.04, -fovHalfX, fovEndY, 0.04, 0.0, fovEndY, 0.04, 0.16, 0.78, 0.96, 0.075);
+    triTransCount = pushTri(triTransBuf, triTransCount, MAX_TRI_TRANS_VERTS, 0.0, fovOriginY, 0.04, 0.0, fovEndY, 0.04, fovHalfX, fovEndY, 0.04, 0.16, 0.78, 0.96, 0.075);
     pushLine(0.0, fovOriginY, 0.09, -fovHalfX, fovEndY, 0.09, 0.25, 0.86, 1.0, 0.58);
     pushLine(0.0, fovOriginY, 0.09,  fovHalfX, fovEndY, 0.09, 0.25, 0.86, 1.0, 0.58);
     for (const arcR of [7.5, fovRange]) {
@@ -12615,30 +12967,22 @@ body.compact .lg-en{display:none;}
       for (let k = 0; k < segs; k++) {
         const th0 = -0.5934 + (k / segs) * 1.1868;
         const th1 = -0.5934 + ((k + 1) / segs) * 1.1868;
-        pushLine(
-          Math.sin(th0) * arcR, fovOriginY + Math.cos(th0) * arcR, 0.08,
-          Math.sin(th1) * arcR, fovOriginY + Math.cos(th1) * arcR, 0.08,
-          0.24, 0.82, 0.98, arcR < 10 ? 0.34 : 0.24
-        );
+        pushLine(Math.sin(th0) * arcR, fovOriginY + Math.cos(th0) * arcR, 0.08, Math.sin(th1) * arcR, fovOriginY + Math.cos(th1) * arcR, 0.08, 0.24, 0.82, 0.98, arcR < 10 ? 0.34 : 0.24);
       }
     }
 
     if (isOnFoot) {
-      // Pedestrian torso + head capsule + emerald ground halo ring + Rotating Gold Character Face/Body Heading Arrow (#2543)!
       const bYaw = Number.isFinite(latestBodyYawRad) ? latestBodyYawRad : 0.0;
       const bxDir = Math.sin(bYaw), byDir = Math.cos(bYaw);
       const rxDir = Math.cos(bYaw), ryDir = -Math.sin(bYaw);
-      transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -0.30, -0.24, 0.16, 0.30, 0.24, 1.32, 0.18, 0.88, 0.58, 0.44, false);
-      transCount = pushBox(transBuf, transCount, MAX_TRANS_VERTS, -0.17, -0.17, 1.36, 0.17, 0.17, 1.72, 0.62, 1.0, 0.82, 0.52, false);
-      // Glowing gold face/visor cube protruding along Jason's actual facing vector
+      pushTransBox(0.0, 0.0, 0.74, 0.30, 0.24, 0.58, 0.18, 0.88, 0.58, 0.44, 0.38, 1.00, 0.72, 0.90, 0.85, bYaw);
+      pushTransBox(0.0, 0.0, 1.54, 0.17, 0.17, 0.18, 0.62, 1.00, 0.82, 0.52, 0.80, 1.00, 0.92, 0.90, 0.85, bYaw);
       const vx = bxDir * 0.17, vy = byDir * 0.17;
-      opaqueCount = pushBox(opaqueBuf, opaqueCount, MAX_OPAQUE_VERTS, vx - 0.10, vy - 0.10, 1.46, vx + 0.10, vy + 0.10, 1.62, 1.0, 0.88, 0.18, 1.0, false);
-      // Rotated shoulder bar
+      pushOpaqueBox(vx, vy, 1.54, 0.10, 0.10, 0.08, 1.00, 0.88, 0.18, 1.0, 1.00, 0.96, 0.65, 0.95, 0.90, bYaw);
       pushLine(-rxDir * 0.38, -ryDir * 0.38, 1.08, rxDir * 0.38, ryDir * 0.38, 1.08, 1.0, 0.96, 0.55, 0.96);
-      pushWireBox(-0.30, -0.24, 0.16, 0.30, 0.24, 1.32, 0.32, 0.98, 0.66, 0.95);
-      pushWireBox(-0.17, -0.17, 1.36, 0.17, 0.17, 1.72, 0.72, 1.0, 0.86, 0.95);
+      pushWireBox(-0.30, -0.24, 0.16, 0.30, 0.24, 1.32, 0.32, 0.98, 0.66, 0.92);
+      pushWireBox(-0.17, -0.17, 1.36, 0.17, 0.17, 1.72, 0.72, 1.0, 0.86, 0.92);
       pushCircleXY(0.0, 0.0, 0.58, 0.08, 20, 0.26, 0.96, 0.64, 0.92);
-      // Rotating luminous golden-yellow Character Face/Body Heading Arrow (distinct from fixed cyan UP Camera FOV Cone!)
       const f0 = 0.44, f1 = 2.45;
       const sx0 = bxDir * f0, sy0 = byDir * f0;
       const tx1 = bxDir * f1, ty1 = byDir * f1;
@@ -12647,30 +12991,16 @@ body.compact .lg-en{display:none;}
       pushLine(sx0 + rxDir * 0.045, sy0 + ryDir * 0.045, 0.24, tx1 + rxDir * 0.02, ty1 + ryDir * 0.02, 0.24, 1.0, 0.88, 0.18, 0.95);
       pushLine(tx1, ty1, 0.24, bxDir * (f1 - 0.56) - rxDir * 0.42, byDir * (f1 - 0.56) - ryDir * 0.42, 0.24, 1.0, 0.88, 0.18, 1.0);
       pushLine(tx1, ty1, 0.24, bxDir * (f1 - 0.56) + rxDir * 0.42, byDir * (f1 - 0.56) + ryDir * 0.42, 0.24, 1.0, 0.88, 0.18, 1.0);
-      // Ground facing chevron echoing character face vector
       const cTipX = bxDir * (f1 + 0.50), cTipY = byDir * (f1 + 0.50);
       pushLine(bxDir * (f1 + 0.05) - rxDir * 0.38, byDir * (f1 + 0.05) - ryDir * 0.38, 0.11, cTipX, cTipY, 0.11, 1.0, 0.95, 0.55, 0.92);
       pushLine(bxDir * (f1 + 0.05) + rxDir * 0.38, byDir * (f1 + 0.05) + ryDir * 0.38, 0.11, cTipX, cTipY, 0.11, 1.0, 0.95, 0.55, 0.92);
-      // Fixed cyan camera-up tick at +Y FOV edge (`▲ 鏡頭前方`)
       pushLine(-0.52, fovOriginY + 7.15, 0.10, 0.0, fovOriginY + 7.75, 0.10, 0.30, 0.92, 1.0, 0.80);
       pushLine( 0.52, fovOriginY + 7.15, 0.10, 0.0, fovOriginY + 7.75, 0.10, 0.30, 0.92, 1.0, 0.80);
     } else {
-      // BEV V3.8h Option A (#2608): Rotate Ego Vehicle 3D Chassis/Cabin/Windshield/Headlights by `latestBodyYawRad`
-      // while keeping the cyan Camera FOV Cone fixed UP (+Y) — matching PS5 screenshot 1:1 when orbiting!
       const cYaw = Number.isFinite(latestBodyYawRad) ? latestBodyYawRad : 0.0;
       const cCos = Math.cos(cYaw), cSin = Math.sin(cYaw);
       const rotC = (lx, ly) => [lx * cCos + ly * cSin, -lx * cSin + ly * cCos];
-      function pushRotBox(buf, cnt, maxC, x0, y0, z0, x1, y1, z1, r, g, b, a) {
-        const [a0, b0] = rotC(x0, y0), [a1, b1] = rotC(x1, y0);
-        const [a2, b2] = rotC(x1, y1), [a3, b3] = rotC(x0, y1);
-        cnt = pushQuad(buf, cnt, maxC, a0,b0,z1, a1,b1,z1, a2,b2,z1, a3,b3,z1, r, g, b, a);
-        cnt = pushQuad(buf, cnt, maxC, a0,b0,z0, a1,b1,z0, a1,b1,z1, a0,b0,z1, r*0.64, g*0.64, b*0.64, a);
-        cnt = pushQuad(buf, cnt, maxC, a2,b2,z0, a3,b3,z0, a3,b3,z1, a2,b2,z1, r*0.80, g*0.80, b*0.80, a);
-        cnt = pushQuad(buf, cnt, maxC, a3,b3,z0, a0,b0,z0, a0,b0,z1, a3,b3,z1, r*0.58, g*0.58, b*0.58, a);
-        cnt = pushQuad(buf, cnt, maxC, a1,b1,z0, a2,b2,z0, a2,b2,z1, a1,b1,z1, r*0.76, g*0.76, b*0.76, a);
-        return cnt;
-      }
-      function pushRotWireBox(x0, y0, z0, x1, y1, z1, r, g, b, a) {
+      const pushRotWireBox = (x0, y0, z0, x1, y1, z1, r, g, b, a) => {
         const [a0, b0] = rotC(x0, y0), [a1, b1] = rotC(x1, y0);
         const [a2, b2] = rotC(x1, y1), [a3, b3] = rotC(x0, y1);
         pushLine(a0,b0,z0, a1,b1,z0, r,g,b,a); pushLine(a1,b1,z0, a2,b2,z0, r,g,b,a);
@@ -12679,16 +13009,21 @@ body.compact .lg-en{display:none;}
         pushLine(a2,b2,z1, a3,b3,z1, r,g,b,a); pushLine(a3,b3,z1, a0,b0,z1, r,g,b,a);
         pushLine(a0,b0,z0, a0,b0,z1, r,g,b,a); pushLine(a1,b1,z0, a1,b1,z1, r,g,b,a);
         pushLine(a2,b2,z0, a2,b2,z1, r,g,b,a); pushLine(a3,b3,z0, a3,b3,z1, r,g,b,a);
-      }
+      };
       const rotLine = (lx0, ly0, z0, lx1, ly1, z1, r, g, b, a) => {
         const [x0, y0] = rotC(lx0, ly0), [x1, y1] = rotC(lx1, ly1);
         pushLine(x0, y0, z0, x1, y1, z1, r, g, b, a);
       };
-      transCount = pushRotBox(transBuf, transCount, MAX_TRANS_VERTS, -1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.133, 0.773, 0.369, 0.34);
-      transCount = pushRotBox(transBuf, transCount, MAX_TRANS_VERTS, -0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.220, 0.920, 0.480, 0.30);
-      pushRotWireBox(-1.0, -2.25, 0.12, 1.0, 2.25, 0.88, 0.28, 0.98, 0.52, 0.95);
+      const egoHit = Boolean(s && s.l5ContactLocked);
+      const egoAeb = Boolean(s && s.corroboratedAebFlag);
+      const er = egoHit ? 1.00 : (egoAeb ? 1.00 : 0.28);
+      const eg = egoHit ? 0.42 : (egoAeb ? 0.40 : 0.98);
+      const eb = egoHit ? 0.92 : (egoAeb ? 0.38 : 0.52);
+      pushTransBox(0.0, 0.0, 0.50, 1.00, 2.25, 0.38, 0.133, 0.773, 0.369, 0.34, er, eg, eb, 0.92, 0.85, cYaw);
+      const [cabX, cabY] = rotC(0.0, -0.20);
+      pushTransBox(cabX, cabY, 1.165, 0.82, 1.05, 0.285, 0.220, 0.920, 0.480, 0.30, 0.45, 1.00, 0.68, 0.88, 0.85, cYaw);
+      pushRotWireBox(-1.0, -2.25, 0.12, 1.0, 2.25, 0.88, er, eg, eb, 0.95);
       pushRotWireBox(-0.82, -1.25, 0.88, 0.82, 0.85, 1.45, 0.45, 1.0, 0.65, 0.85);
-      // Windshield, headlights, taillights & forward heading arrow (all rotated with car chassis!)
       rotLine(-0.80, 1.05, 0.88,  0.80, 1.05, 0.88, 0.55, 0.92, 1.0, 0.92);
       rotLine(-0.80, 1.05, 0.88, -0.76, 0.65, 1.42, 0.55, 0.92, 1.0, 0.92);
       rotLine( 0.80, 1.05, 0.88,  0.76, 0.65, 1.42, 0.55, 0.92, 1.0, 0.92);
@@ -12699,49 +13034,99 @@ body.compact .lg-en{display:none;}
       rotLine(0.0, 4.0, 0.24,  0.62, 3.15, 0.24, 0.24, 0.98, 0.62, 1.0);
       rotLine(-0.72, 4.35, 0.11, 0.0, 5.15, 0.11, 0.35, 0.94, 1.0, 0.88);
       rotLine( 0.72, 4.35, 0.11, 0.0, 5.15, 0.11, 0.35, 0.94, 1.0, 0.88);
-      // Fixed cyan camera-up rim tick (`▲ 鏡頭前方`)
       pushLine(-0.56, fovOriginY + 7.15, 0.10, 0.0, fovOriginY + 7.80, 0.10, 0.30, 0.92, 1.0, 0.82);
       pushLine( 0.56, fovOriginY + 7.15, 0.10, 0.0, fovOriginY + 7.80, 0.10, 0.30, 0.92, 1.0, 0.82);
     }
 
-    // 5) Live 7 Forward + 3 Reverse DWA Clearance Arcs & Dynamic Tracks
+    // 5) Glowing Curved Forward DWA Arcs + Translucent Ribbon Fills + Reverse Arc (1:1 Swift :818-950)
     if (s && showArcs) {
       const fwdArcs = Array.isArray(s.fwdArcClearM) ? s.fwdArcClearM : [];
+      const cmdIdx = Number.isFinite(Number(s.cmdArcIdx)) ? Number(s.cmdArcIdx) : -1;
       const bestIdx = Number.isFinite(Number(s.bestFwdArcIdx)) ? Number(s.bestFwdArcIdx) : 3;
-      const dwaH = Number(s.dwaHorizonM) || 7.5;
+      const cmdBlocked = Boolean(s.cmdArcBlocked);
+      const horizonM = Math.max(7.5, Math.min(28.0, Number(s.dwaHorizonM) || 7.5));
+
+      const evalFwdArc = (kappa, sDist) => {
+        if (Math.abs(kappa) < 1e-5) return { x: 0.0, y: egoHalfL + sDist, nx: 1.0, ny: 0.0, ang: 0.0 };
+        const rRad = 1.0 / kappa;
+        const ang = sDist * kappa;
+        return { x: rRad * (1.0 - Math.cos(ang)), y: egoHalfL + rRad * Math.sin(ang), nx: Math.cos(ang), ny: -Math.sin(ang), ang };
+      };
+
       for (let i = 0; i < Math.min(7, fwdArcs.length); i++) {
-        const cl = Math.max(0.2, Math.min(20.0, Number(fwdArcs[i]) || 0));
         const kappa = FWD_CURVS[i];
+        const clearM = Math.max(0.25, Number(fwdArcs[i]) || 0.25);
+        const isCmd = (i === cmdIdx);
         const isBest = (i === bestIdx);
-        const blocked = cl < Math.min(2.25, dwaH - 0.5);
-        const cr = isBest ? 0.13 : (blocked ? 0.97 : 0.28);
-        const cg = isBest ? 0.88 : (blocked ? 0.34 : 0.82);
-        const cb = isBest ? 0.98 : (blocked ? 0.34 : 0.55);
-        const ca = isBest ? 0.98 : 0.62;
-        const segs = 14;
-        let px = 0.0, py = egoHalfL, th = 0.0;
-        const ds = cl / segs;
-        for (let k = 0; k < segs; k++) {
-          const nTh = th + kappa * ds;
-          const nx = px + Math.sin(0.5 * (th + nTh)) * ds;
-          const ny = py + Math.cos(0.5 * (th + nTh)) * ds;
-          pushLine(px, py, 0.16, nx, ny, 0.16, cr, cg, cb, ca);
-          px = nx; py = ny; th = nTh;
+        let ar, ag, ab, aa, rr = 0, rg = 0, rb = 0, ra = 0, hasRib = false;
+        if (isCmd) {
+          if (cmdBlocked) {
+            ar = 1.00; ag = 0.26; ab = 0.32; aa = 1.00;
+            rr = 1.00; rg = 0.22; rb = 0.28; ra = 0.48; hasRib = true;
+          } else {
+            ar = 0.18; ag = 1.00; ab = 0.58; aa = 1.00;
+            rr = 0.16; rg = 0.95; rb = 0.52; ra = 0.44; hasRib = true;
+          }
+        } else if (isBest) {
+          ar = 0.20; ag = 0.94; ab = 1.00; aa = 1.00;
+          rr = 0.18; rg = 0.88; rb = 1.00; ra = 0.38; hasRib = true;
+        } else {
+          ar = 0.36; ag = 0.64; ab = 0.82; aa = 0.50;
+        }
+
+        const stepS = 0.50;
+        const maxS = Math.min(clearM, horizonM);
+        let prev = evalFwdArc(kappa, 0.0);
+        for (let sd = stepS; sd <= maxS + 0.01; sd += stepS) {
+          const sc = Math.min(sd, maxS);
+          if (Math.abs(kappa) >= 1e-5 && Math.abs(sc * kappa) > 1.65) break;
+          const cur = evalFwdArc(kappa, sc);
+          if (cur.y < 32.0 && Math.abs(cur.x) <= 12.0) {
+            const zH = isCmd ? 0.075 : (isBest ? 0.068 : 0.052);
+            pushLine(prev.x, prev.y, zH, cur.x, cur.y, zH, ar, ag, ab, aa);
+            if (isCmd || isBest) {
+              const wRail = isCmd ? 0.09 : 0.06;
+              pushLine(prev.x - prev.nx * wRail, prev.y - prev.ny * wRail, zH, cur.x - cur.nx * wRail, cur.y - cur.ny * wRail, zH, ar, ag, ab, aa);
+              pushLine(prev.x + prev.nx * wRail, prev.y + prev.ny * wRail, zH, cur.x + cur.nx * wRail, cur.y + cur.ny * wRail, zH, ar, ag, ab, aa);
+              if (hasRib) {
+                const midX = 0.5 * (prev.x + cur.x), midY = 0.5 * (prev.y + cur.y);
+                const segAng = 0.5 * (prev.ang + cur.ang);
+                pushTransBox(midX, midY, 0.052, isCmd ? 0.14 : 0.10, 0.22, 0.014, rr, rg, rb, ra, ar, ag, ab, 1.0, 0.45, segAng);
+              }
+              if (isCmd && isBest) {
+                pushLine(prev.x, prev.y, 0.092, cur.x, cur.y, 0.092, 0.36, 0.96, 1.00, 1.00);
+              }
+            }
+          }
+          prev = cur;
+          if (sc >= maxS) break;
+        }
+        // Red termination barrier frame when cmdArc is blocked
+        if (isCmd && cmdBlocked && prev.y < 32.0 && Math.abs(prev.x) <= 12.0) {
+          const wB = 0.48;
+          const xL = prev.x - prev.nx * wB, yL = prev.y - prev.ny * wB;
+          const xR = prev.x + prev.nx * wB, yR = prev.y + prev.ny * wB;
+          pushLine(xL, yL, 0.12, xR, yR, 0.12, 1.0, 0.24, 0.30, 1.0);
+          pushLine(xL, yL, 0.52, xR, yR, 0.52, 1.0, 0.24, 0.30, 1.0);
+          pushLine(xL, yL, 0.12, xL, yL, 0.52, 1.0, 0.24, 0.30, 1.0);
+          pushLine(xR, yR, 0.12, xR, yR, 0.52, 1.0, 0.24, 0.30, 1.0);
         }
       }
-      const revArcs = Array.isArray(s.revArcClearM) ? s.revArcClearM : [];
-      for (let i = 0; i < Math.min(3, revArcs.length); i++) {
-        const cl = Math.max(0.15, Math.min(6.0, Number(revArcs[i]) || 0));
-        const kappa = REV_CURVS[i];
-        const segs = 8;
-        let px = 0.0, py = -egoHalfL, th = 0.0;
-        const ds = cl / segs;
-        for (let k = 0; k < segs; k++) {
-          const nTh = th - kappa * ds;
-          const nx = px - Math.sin(0.5 * (th + nTh)) * ds;
-          const ny = py - Math.cos(0.5 * (th + nTh)) * ds;
-          pushLine(px, py, 0.15, nx, ny, 0.15, 0.96, 0.68, 0.18, 0.65);
-          px = nx; py = ny; th = nTh;
+
+      // Best Reverse Arc (`bestRevDir ∈ {-1, 0, +1}`)
+      const revDir = Number(s.bestRevDir) || 0;
+      const revKappa = revDir * 0.24;
+      const revClear = Math.max(0.0, Math.min(3.8, Number(s.bestRevClearM) || 0.0));
+      if (revClear >= 0.35) {
+        let pX = 0.0, pY = -egoHalfL;
+        for (let sd = 0.30; sd <= revClear + 0.01; sd += 0.30) {
+          const sc = Math.min(sd, revClear);
+          let cX, cY;
+          if (Math.abs(revKappa) < 1e-5) { cX = 0.0; cY = -egoHalfL - sc; }
+          else { const rRad = 1.0 / revKappa; const ang = sc * revKappa; cX = rRad * (1.0 - Math.cos(ang)); cY = -egoHalfL - rRad * Math.sin(ang); }
+          if (cY > -12.0 && Math.abs(cX) <= 12.0) pushLine(pX, pY, 0.06, cX, cY, 0.06, 0.24, 0.94, 0.72, 0.85);
+          pX = cX; pY = cY;
+          if (sc >= revClear) break;
         }
       }
     }
@@ -12765,59 +13150,34 @@ body.compact .lg-en{display:none;}
     // 6) Glowing 3D Locked Target Beacon (Gold=car, Cyan=waypoint, Magenta=paynspray)
     const lt = latestTarget;
     if (lt && lt.active) {
-      const rawFwd = Number(lt.fwdM);
-      const rawLat = Number(lt.latM);
+      const rawFwd = Number(lt.fwdM), rawLat = Number(lt.latM);
       if (Number.isFinite(rawFwd) && Number.isFinite(rawLat)) {
         const ty = Math.max(-11.5, Math.min(31.5, rawFwd));
         const tx = Math.max(-11.5, Math.min(11.5, rawLat));
         const [br, bg, bb] = targetKindPalette(lt.kind);
-        const pulse = 0.5 + 0.5 * Math.sin(pulsePhase * Math.PI * 2.0);
-        // Translucent glowing 4.2m outer beam pillar
-        transCount = pushBox(
-          transBuf, transCount, MAX_TRANS_VERTS,
-          tx - 0.42, ty - 0.42, 0.06,
-          tx + 0.42, ty + 0.42, 4.20,
-          br, bg, bb, 0.32 + 0.14 * pulse, false
-        );
-        // Crisp bright inner core spire
-        opaqueCount = pushBox(
-          opaqueBuf, opaqueCount, MAX_OPAQUE_VERTS,
-          tx - 0.14, ty - 0.14, 0.06,
-          tx + 0.14, ty + 0.14, 4.35,
-          Math.min(1.0, br * 1.15 + 0.15), Math.min(1.0, bg * 1.15 + 0.15), Math.min(1.0, bb * 1.15 + 0.15), 1.0, false
-        );
-        // Floating animated top crown cube
-        const crownZ0 = 4.55 + 0.28 * pulse;
-        opaqueCount = pushBox(
-          opaqueBuf, opaqueCount, MAX_OPAQUE_VERTS,
-          tx - 0.42, ty - 0.42, crownZ0,
-          tx + 0.42, ty + 0.42, crownZ0 + 0.46,
-          br, bg, bb, 1.0, false
-        );
-        // Wireframe edges around pillar + crown
+        const pB = 0.5 + 0.5 * Math.sin(pulsePhase * Math.PI * 2.0);
+        pushTransBox(tx, ty, 2.13, 0.42, 0.42, 2.07, br, bg, bb, 0.32 + 0.14 * pB, 1.0, 1.0, 1.0, 0.85, 0.80, 0.0);
+        pushOpaqueBox(tx, ty, 2.205, 0.14, 0.14, 2.145, Math.min(1, br * 1.15 + 0.15), Math.min(1, bg * 1.15 + 0.15), Math.min(1, bb * 1.15 + 0.15), 1.0, 1.0, 1.0, 1.0, 0.95, 0.90, 0.0);
+        const crownZ = 4.78 + 0.28 * pB;
+        pushOpaqueBox(tx, ty, crownZ, 0.42, 0.42, 0.23, br, bg, bb, 1.0, 1.0, 1.0, 1.0, 0.95, 1.0, pulsePhase * Math.PI * 2.0);
         pushWireBox(tx - 0.44, ty - 0.44, 0.06, tx + 0.44, ty + 0.44, 4.20, br, bg, bb, 0.88);
-        pushWireBox(tx - 0.46, ty - 0.46, crownZ0, tx + 0.46, ty + 0.46, crownZ0 + 0.46, 1.0, 1.0, 1.0, 0.92);
-        // Concentric pulsing ground target rings
-        pushCircleXY(tx, ty, 0.72 + 0.42 * pulse, 0.10, 24, br, bg, bb, 0.95);
-        pushCircleXY(tx, ty, 1.45 + 0.58 * (1.0 - pulse), 0.09, 24, br, bg, bb, 0.55);
-        // Base crosshair + elevated dashed sightline from Ego -> Target (visually distinct from floor Planned Path Ribbon!)
+        pushCircleXY(tx, ty, 0.72 + 0.42 * pB, 0.10, 24, br, bg, bb, 0.95);
+        pushCircleXY(tx, ty, 1.45 + 0.58 * (1.0 - pB), 0.09, 24, br, bg, bb, 0.55);
         pushLine(tx - 0.95, ty, 0.11, tx + 0.95, ty, 0.11, br, bg, bb, 0.85);
         pushLine(tx, ty - 0.95, 0.11, tx, ty + 0.95, 0.11, br, bg, bb, 0.85);
         const sOriginY = egoHalfL * 0.90;
         const sDx = tx, sDy = ty - sOriginY;
         const sLen = Math.hypot(sDx, sDy);
         if (sLen > 0.25) {
-          const dashOn = 0.65, dashStep = 1.15;
-          for (let ds = 0; ds < sLen; ds += dashStep) {
-            const t0 = ds / sLen;
-            const t1 = Math.min(1.0, (ds + dashOn) / sLen);
+          for (let ds = 0; ds < sLen; ds += 1.15) {
+            const t0 = ds / sLen, t1 = Math.min(1.0, (ds + 0.65) / sLen);
             pushLine(sDx * t0, sOriginY + sDy * t0, 0.42, sDx * t1, sOriginY + sDy * t1, 0.42, br, bg, bb, 0.84);
           }
         }
       }
     }
 
-    // 7) BEV V3.8g (#2575) Projected Planned Path / Nav Route Floor Ribbon + Chevron Ticks (Emerald/Cyan, Distinct from Target Sightline!)
+    // 7) Projected Planned Path / Nav Route Floor Ribbon + Chevron Ticks
     const pp = latestPlannedPath;
     if (pp && Array.isArray(pp.points) && pp.points.length >= 2) {
       const isFsmPath = (String(pp.source || '').toLowerCase() === 'fsm');
@@ -12843,32 +13203,25 @@ body.compact .lg-en{display:none;}
         if (!Number.isFinite(f) || !Number.isFinite(l)) continue;
         pts.push([Math.max(-11.8, Math.min(11.8, l)), Math.max(-11.8, Math.min(31.8, f))]);
       }
-      let arcAcc = 0.0;
-      let nextChevAt = 0.85;
+      let arcAcc = 0.0, nextChevAt = 0.85;
       for (let i = 0; i + 1 < pts.length; i++) {
-        const [ax, ay] = pts[i];
-        const [bx, by] = pts[i + 1];
+        const [ax, ay] = pts[i], [bx, by] = pts[i + 1];
         const dx = bx - ax, dy = by - ay;
         const segLen = Math.hypot(dx, dy);
         if (segLen < 0.04) continue;
         const tx = dx / segLen, ty = dy / segLen;
         const nx = -ty, ny = tx;
-
-        // Continuous glowing translucent floor ribbon quad strip (`transBuf`)
-        transCount = pushQuad(
-          transBuf, transCount, MAX_TRANS_VERTS,
+        triTransCount = pushQuad(
+          triTransBuf, triTransCount, MAX_TRI_TRANS_VERTS,
           ax - nx * ribHalfW, ay - ny * ribHalfW, zRib,
           ax + nx * ribHalfW, ay + ny * ribHalfW, zRib,
           bx + nx * ribHalfW, by + ny * ribHalfW, zRib,
           bx - nx * ribHalfW, by - ny * ribHalfW, zRib,
           fr, fg, fb, fa
         );
-        // Twin bright outer rails + crisp luminous centerline (`lineBuf`)
         pushLine(ax - nx * ribHalfW, ay - ny * ribHalfW, zRib + 0.015, bx - nx * ribHalfW, by - ny * ribHalfW, zRib + 0.015, rr, rg, rb, 0.94);
         pushLine(ax + nx * ribHalfW, ay + ny * ribHalfW, zRib + 0.015, bx + nx * ribHalfW, by + ny * ribHalfW, zRib + 0.015, rr, rg, rb, 0.94);
         pushLine(ax, ay, zCore, bx, by, zCore, 0.84, 1.00, 0.95, 0.98);
-
-        // Forward-pointing chevron ticks (`^`) along the ribbon
         while (nextChevAt <= arcAcc + segLen - 0.15) {
           const dLoc = Math.max(0.0, nextChevAt - arcAcc);
           const tipX = ax + tx * dLoc, tipY = ay + ty * dLoc;
@@ -12880,13 +13233,11 @@ body.compact .lg-en{display:none;}
         arcAcc += segLen;
       }
       if (pts.length >= 2) {
-        const [px0, py0] = pts[pts.length - 2];
-        const [px1, py1] = pts[pts.length - 1];
+        const [px0, py0] = pts[pts.length - 2], [px1, py1] = pts[pts.length - 1];
         const edx = px1 - px0, edy = py1 - py0;
         const eLen = Math.hypot(edx, edy);
         if (eLen > 0.04) {
-          const tx = edx / eLen, ty = edy / eLen;
-          const nx = -ty, ny = tx;
+          const tx = edx / eLen, ty = edy / eLen, nx = -ty, ny = tx;
           const hb = chevBack * 1.25, hw = chevHalfW * 1.30;
           const bx = px1 - tx * hb, by = py1 - ty * hb;
           pushLine(bx - nx * hw, by - ny * hw, zCore + 0.02, px1, py1, zCore + 0.02, 0.86, 1.00, 0.96, 1.0);
@@ -12896,14 +13247,35 @@ body.compact .lg-en{display:none;}
       }
     }
 
-    if (useWebGL) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, glOpaqueVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, opaqueBuf.subarray(0, opaqueCount * STRIDE));
-      gl.bindBuffer(gl.ARRAY_BUFFER, glTransVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, transBuf.subarray(0, transCount * STRIDE));
+    // Upload GPU buffers for active tier
+    if (renderTier === 'webgl2') {
+      gl.bindBuffer(gl.ARRAY_BUFFER, glOpaqueInstVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, opaqueInst.subarray(0, opaqueBoxCount * INST_STRIDE));
+      gl.bindBuffer(gl.ARRAY_BUFFER, glTransInstVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, transInst.subarray(0, transBoxCount * INST_STRIDE));
       gl.bindBuffer(gl.ARRAY_BUFFER, glLineVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, lineBuf.subarray(0, lineCount * STRIDE));
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, lineBuf.subarray(0, lineCount * VTX_STRIDE));
+      gl.bindBuffer(gl.ARRAY_BUFFER, glTriTransVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, triTransBuf.subarray(0, triTransCount * VTX_STRIDE));
+    } else if (renderTier === 'webgl1') {
+      gl1OpaqueCount = expandInstancesToTris(opaqueInst, opaqueBoxCount, gl1OpaqueBuf, MAX_GL1_VERTS);
+      gl1TransCount = expandInstancesToTris(transInst, transBoxCount, gl1TransBuf, MAX_GL1_VERTS);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl1OpaqueVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, gl1OpaqueBuf.subarray(0, gl1OpaqueCount * VTX_STRIDE));
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl1TransVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, gl1TransBuf.subarray(0, gl1TransCount * VTX_STRIDE));
+      gl.bindBuffer(gl.ARRAY_BUFFER, glLineVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, lineBuf.subarray(0, lineCount * VTX_STRIDE));
+      gl.bindBuffer(gl.ARRAY_BUFFER, glTriTransVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, triTransBuf.subarray(0, triTransCount * VTX_STRIDE));
+    } else {
+      if (!gl1OpaqueBuf) gl1OpaqueBuf = new Float32Array(MAX_GL1_VERTS * VTX_STRIDE);
+      if (!gl1TransBuf) gl1TransBuf = new Float32Array(MAX_GL1_VERTS * VTX_STRIDE);
+      gl1OpaqueCount = expandInstancesToTris(opaqueInst, opaqueBoxCount, gl1OpaqueBuf, MAX_GL1_VERTS);
+      gl1TransCount = expandInstancesToTris(transInst, transBoxCount, gl1TransBuf, MAX_GL1_VERTS);
     }
+
+    updateEngineHud();
     meshDirty = false;
   }
 
@@ -12914,40 +13286,82 @@ body.compact .lg-en{display:none;}
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
-      if (useWebGL) gl.viewport(0, 0, w, h);
+      if (gl) gl.viewport(0, 0, w, h);
     }
   }
 
-  function drawWebGL(mvp) {
+  function drawLineBuf(vbo, mode, count) {
+    if (count <= 0) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.enableVertexAttribArray(aLinePos);
+    gl.vertexAttribPointer(aLinePos, 3, gl.FLOAT, false, VTX_STRIDE * 4, 0);
+    gl.enableVertexAttribArray(aLineCol);
+    gl.vertexAttribPointer(aLineCol, 4, gl.FLOAT, false, VTX_STRIDE * 4, 12);
+    gl.drawArrays(mode, 0, count);
+  }
+
+  function drawWebGL2(mvp) {
     gl.clearColor(0.024, 0.043, 0.078, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.useProgram(prog);
-    gl.uniformMatrix4fv(uMvpLoc, false, mvp);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
-    const byteStride = STRIDE * 4;
 
-    const bindAndDraw = (vbo, mode, count) => {
-      if (count <= 0) return;
-      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      gl.enableVertexAttribArray(aPosLoc);
-      gl.vertexAttribPointer(aPosLoc, 3, gl.FLOAT, false, byteStride, 0);
-      gl.enableVertexAttribArray(aColLoc);
-      gl.vertexAttribPointer(aColLoc, 4, gl.FLOAT, false, byteStride, 12);
-      gl.drawArrays(mode, 0, count);
-    };
-
-    // Pass 1: Opaque terrain + 3D voxels
+    // Pass 1: Opaque instanced beveled 3D voxel boxes
+    gl.useProgram(boxProg);
+    gl.uniformMatrix4fv(uBoxMvp, false, mvp);
+    gl.uniform3f(uBoxCamPos, eyeOut[0], eyeOut[1], eyeOut[2]);
+    gl.uniform3f(uBoxFogCol, 0.024, 0.043, 0.078);
+    gl.uniform1f(uBoxBrick, showBrickSeams ? 1.0 : 0.0);
+    gl.uniform1f(uBoxDz, latestDzM || DZ_M);
     gl.disable(gl.BLEND);
     gl.depthMask(true);
-    bindAndDraw(glOpaqueVbo, gl.TRIANGLES, opaqueCount);
+    if (opaqueBoxCount > 0) {
+      gl.bindVertexArray(vaoOpaque);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, opaqueBoxCount);
+      gl.bindVertexArray(null);
+    }
 
-    // Pass 2: Translucent overhead ceilings + Ego vehicle + DWA arcs + metric grid
+    // Pass 2: Grid lines, DWA rails, FOV fan, Planned Path ribbon
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
-    bindAndDraw(glLineVbo, gl.LINES, lineCount);
-    bindAndDraw(glTransVbo, gl.TRIANGLES, transCount);
+    gl.useProgram(lineProg);
+    gl.uniformMatrix4fv(uLineMvp, false, mvp);
+    gl.uniform3f(uLineCamPos, eyeOut[0], eyeOut[1], eyeOut[2]);
+    gl.uniform3f(uLineFogCol, 0.024, 0.043, 0.078);
+    drawLineBuf(glLineVbo, gl.LINES, lineCount);
+    drawLineBuf(glTriTransVbo, gl.TRIANGLES, triTransCount);
+
+    // Pass 3: Translucent instanced beveled 3D boxes (Overhead ceilings, Ego chassis, DWA ribbon fills, Beacon beam)
+    if (transBoxCount > 0) {
+      gl.useProgram(boxProg);
+      gl.bindVertexArray(vaoTrans);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, transBoxCount);
+      gl.bindVertexArray(null);
+    }
+    gl.depthMask(true);
+  }
+
+  function drawWebGL1(mvp) {
+    gl.clearColor(0.024, 0.043, 0.078, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.useProgram(lineProg);
+    gl.uniformMatrix4fv(uLineMvp, false, mvp);
+    gl.uniform3f(uLineCamPos, eyeOut[0], eyeOut[1], eyeOut[2]);
+    gl.uniform3f(uLineFogCol, 0.024, 0.043, 0.078);
+
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+    drawLineBuf(gl1OpaqueVbo, gl.TRIANGLES, gl1OpaqueCount);
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    drawLineBuf(glLineVbo, gl.LINES, lineCount);
+    drawLineBuf(glTriTransVbo, gl.TRIANGLES, triTransCount);
+    drawLineBuf(gl1TransVbo, gl.TRIANGLES, gl1TransCount);
     gl.depthMask(true);
   }
 
@@ -12965,8 +13379,9 @@ body.compact .lg-en{display:none;}
     };
     const tris = [];
     const collectBuf = (buf, cnt) => {
+      if (!buf) return;
       for (let i = 0; i < cnt; i += 3) {
-        const o0 = i * STRIDE, o1 = (i + 1) * STRIDE, o2 = (i + 2) * STRIDE;
+        const o0 = i * VTX_STRIDE, o1 = (i + 1) * VTX_STRIDE, o2 = (i + 2) * VTX_STRIDE;
         const p0 = proj(buf[o0], buf[o0+1], buf[o0+2]);
         const p1 = proj(buf[o1], buf[o1+1], buf[o1+2]);
         const p2 = proj(buf[o2], buf[o2+1], buf[o2+2]);
@@ -12976,8 +13391,9 @@ body.compact .lg-en{display:none;}
           Math.round(buf[o0+3]*255), Math.round(buf[o0+4]*255), Math.round(buf[o0+5]*255), buf[o0+6]]);
       }
     };
-    collectBuf(opaqueBuf, opaqueCount);
-    collectBuf(transBuf, transCount);
+    collectBuf(gl1OpaqueBuf, gl1OpaqueCount);
+    collectBuf(triTransBuf, triTransCount);
+    collectBuf(gl1TransBuf, gl1TransCount);
     tris.sort((a, b) => b[0] - a[0]);
     for (let i = 0; i < tris.length; i++) {
       const t = tris[i];
@@ -12988,7 +13404,7 @@ body.compact .lg-en{display:none;}
     }
     ctx2d.lineWidth = Math.max(1, (window.devicePixelRatio || 1));
     for (let i = 0; i < lineCount; i += 2) {
-      const o0 = i * STRIDE, o1 = (i + 1) * STRIDE;
+      const o0 = i * VTX_STRIDE, o1 = (i + 1) * VTX_STRIDE;
       const p0 = proj(lineBuf[o0], lineBuf[o0+1], lineBuf[o0+2]);
       const p1 = proj(lineBuf[o1], lineBuf[o1+1], lineBuf[o1+2]);
       if (!p0 || !p1) continue;
@@ -13001,7 +13417,6 @@ body.compact .lg-en{display:none;}
 
   function renderFrame() {
     resizeCanvas();
-    // Smooth camera easing
     const k = 0.22;
     cam.yaw += (camTarget.yaw - cam.yaw) * k;
     cam.pitch += (camTarget.pitch - cam.pitch) * k;
@@ -13012,39 +13427,52 @@ body.compact .lg-en{display:none;}
 
     const nowMs = performance.now();
     pulsePhase = (nowMs * 0.00085) % 1.0;
-    if (!paused && ((latestTarget && latestTarget.active) || (latestPlannedPath && latestPlannedPath.points && latestPlannedPath.points.length >= 2)) && (nowMs - lastPulseMeshTs) > 85) {
+    const hasPulseAnim = Boolean(
+      (latestSnap && latestSnap.l5ContactLocked) ||
+      (latestTarget && latestTarget.active) ||
+      (latestPlannedPath && latestPlannedPath.points && latestPlannedPath.points.length >= 2)
+    );
+    if (!paused && hasPulseAnim && (nowMs - lastPulseMeshTs) > 85) {
       meshDirty = true;
       lastPulseMeshTs = nowMs;
     }
 
     if (meshDirty) rebuildMesh();
     const mvp = buildMVP(canvas.width / Math.max(1, canvas.height));
-    if (useWebGL) drawWebGL(mvp);
+    if (renderTier === 'webgl2') drawWebGL2(mvp);
+    else if (renderTier === 'webgl1') drawWebGL1(mvp);
     else drawCanvas2DFallback(mvp);
     requestAnimationFrame(renderFrame);
   }
 
   // ============================================================================
-  // Interactive Orbit / Pan / Zoom (Mouse + Touch)
+  // Interactive Orbit / Pan / Zoom + Presets (Mouse + Touch)
   // ============================================================================
   let dragMode = null, lastX = 0, lastY = 0, pinchDist = 0;
-  function syncFollowButton() {
+
+  function syncPresetButtons() {
+    const b3 = document.getElementById('btnMode3d');
+    const bIso = document.getElementById('btnModeIso');
+    const b2 = document.getElementById('btnMode2d');
     const rb = document.getElementById('btnResetFollow');
-    if (!rb) return;
-    if (followMode) {
-      rb.textContent = '↺ 重置跟隨';
-      rb.classList.add('on');
-      rb.style.borderColor = '';
-      rb.style.color = '';
-    } else {
-      rb.textContent = '↺ 重置跟隨 (手動)';
-      rb.classList.remove('on');
-      rb.style.borderColor = '#f59e0b';
-      rb.style.color = '#fde047';
+    if (b3) b3.classList.toggle('on', camPreset === 'follow');
+    if (bIso) bIso.classList.toggle('on', camPreset === 'iso45');
+    if (b2) b2.classList.toggle('on', camPreset === 'top2d');
+    if (rb) {
+      if (camPreset === 'manual') {
+        rb.textContent = '↺ 重置 (手動)';
+        rb.style.borderColor = '#f59e0b';
+        rb.style.color = '#fde047';
+      } else {
+        rb.textContent = '↺ 重置';
+        rb.style.borderColor = '';
+        rb.style.color = '';
+      }
     }
   }
+
   function applyFollowPitchTarget() {
-    if (!followMode || viewMode !== '3d') return;
+    if (!followMode || camPreset !== 'follow') return;
     const baseDeg = 28.0;
     const effDeg = Math.max(18.0, Math.min(86.0, baseDeg - followPitchEmaDeg));
     const tTop = effDeg > 40.0 ? Math.min(1.0, (effDeg - 40.0) / 46.0) : 0.0;
@@ -13055,6 +13483,7 @@ body.compact .lg-en{display:none;}
     camTarget.ty = DEF_3D.ty;
     camTarget.tz = DEF_3D.tz;
   }
+
   canvas.addEventListener('contextmenu', e => e.preventDefault());
   canvas.addEventListener('dblclick', e => {
     e.preventDefault();
@@ -13071,13 +13500,13 @@ body.compact .lg-en{display:none;}
     const dx = e.clientX - lastX, dy = e.clientY - lastY;
     lastX = e.clientX; lastY = e.clientY;
     if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
-      if (followMode) { followMode = false; syncFollowButton(); }
+      followMode = false;
+      camPreset = 'manual';
+      syncPresetButtons();
     }
     if (dragMode === 'orbit') {
       camTarget.yaw -= dx * 0.0075;
       camTarget.pitch = Math.max(0.14, Math.min(1.568, camTarget.pitch + dy * 0.0075));
-      viewMode = camTarget.pitch > 1.48 ? '2d' : '3d';
-      syncModeButtons();
     } else {
       const sc = camTarget.dist * 0.0022;
       const cy = Math.cos(camTarget.yaw), sy = Math.sin(camTarget.yaw);
@@ -13087,7 +13516,9 @@ body.compact .lg-en{display:none;}
   });
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
-    if (followMode) { followMode = false; syncFollowButton(); }
+    followMode = false;
+    if (camPreset === 'follow') camPreset = 'manual';
+    syncPresetButtons();
     const factor = e.deltaY > 0 ? 1.09 : 0.91;
     camTarget.dist = Math.max(7.0, Math.min(72.0, camTarget.dist * factor));
   }, { passive: false });
@@ -13107,14 +13538,18 @@ body.compact .lg-en{display:none;}
   canvas.addEventListener('touchmove', e => {
     if (e.touches.length === 1 && dragMode === 'orbit') {
       e.preventDefault();
-      if (followMode) { followMode = false; syncFollowButton(); }
+      followMode = false;
+      camPreset = 'manual';
+      syncPresetButtons();
       const dx = e.touches[0].clientX - lastX, dy = e.touches[0].clientY - lastY;
       lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
       camTarget.yaw -= dx * 0.0085;
       camTarget.pitch = Math.max(0.14, Math.min(1.568, camTarget.pitch + dy * 0.0085));
     } else if (e.touches.length === 2 && dragMode === 'pinch') {
       e.preventDefault();
-      if (followMode) { followMode = false; syncFollowButton(); }
+      followMode = false;
+      if (camPreset === 'follow') camPreset = 'manual';
+      syncPresetButtons();
       const nd = Math.hypot(
         e.touches[0].clientX - e.touches[1].clientX,
         e.touches[0].clientY - e.touches[1].clientY
@@ -13127,45 +13562,103 @@ body.compact .lg-en{display:none;}
   }, { passive: false });
   canvas.addEventListener('touchend', () => { dragMode = null; });
 
-  function syncModeButtons() {
-    document.getElementById('btnMode3d').classList.toggle('on', viewMode === '3d');
-    document.getElementById('btnMode2d').classList.toggle('on', viewMode === '2d');
-  }
-  window.setViewMode = (mode) => {
-    viewMode = mode === '2d' ? '2d' : '3d';
-    followMode = (viewMode === '3d');
-    Object.assign(camTarget, viewMode === '2d' ? DEF_2D : DEF_3D);
-    if (followMode) applyFollowPitchTarget();
-    syncModeButtons();
-    syncFollowButton();
+  window.setCameraPreset = (preset) => {
+    if (preset === 'iso45') {
+      camPreset = 'iso45';
+      followMode = false;
+      Object.assign(camTarget, DEF_ISO);
+    } else if (preset === 'top2d') {
+      camPreset = 'top2d';
+      followMode = false;
+      Object.assign(camTarget, DEF_2D);
+    } else {
+      camPreset = 'follow';
+      followMode = true;
+      Object.assign(camTarget, DEF_3D);
+      applyFollowPitchTarget();
+    }
+    syncPresetButtons();
   };
-  window.resetCamera = () => {
-    viewMode = '3d';
-    followMode = true;
-    Object.assign(camTarget, DEF_3D);
-    applyFollowPitchTarget();
-    syncModeButtons();
-    syncFollowButton();
-  };
+  window.setViewMode = (mode) => window.setCameraPreset(mode === '2d' ? 'top2d' : 'follow');
+  window.resetCamera = () => window.setCameraPreset('follow');
   window.toggleOverhead = () => {
     showOverhead = !showOverhead;
     const b = document.getElementById('btnOverhead');
-    b.textContent = showOverhead ? '🏢 高架頂層: ON' : '🏢 高架頂層: OFF';
-    b.classList.toggle('on', showOverhead);
+    if (b) { b.textContent = showOverhead ? '🏢 高架: ON' : '🏢 高架: OFF'; b.classList.toggle('on', showOverhead); }
     meshDirty = true;
   };
   window.toggleArcs = () => {
     showArcs = !showArcs;
     const b = document.getElementById('btnArcs');
-    b.textContent = showArcs ? '↪ DWA 路徑弧: ON' : '↪ DWA 路徑弧: OFF';
-    b.classList.toggle('on', showArcs);
+    if (b) { b.textContent = showArcs ? '↪ 弧線: ON' : '↪ 弧線: OFF'; b.classList.toggle('on', showArcs); }
     meshDirty = true;
+  };
+  window.toggleBrickSeams = () => {
+    showBrickSeams = !showBrickSeams;
+    const b = document.getElementById('btnBrick');
+    if (b) b.classList.toggle('on', showBrickSeams);
+  };
+  function syncSharpButton(engineStr) {
+    const hasEng = Boolean(engineStr && String(engineStr).trim());
+    const isSharp = hasEng ? String(engineStr).toUpperCase().includes('SHARP') : sharpV2EnabledState;
+    const b = document.getElementById('btnSharpV2');
+    if (b) {
+      b.textContent = isSharp ? '⚡ V2_SHARP' : '⚡ DAV2';
+      b.classList.toggle('sharp-on', isSharp);
+    }
+  }
+  window.toggleSharpDepthV2 = async () => {
+    if (sharpV2Toggling) return;
+    sharpV2Toggling = true;
+    const b = document.getElementById('btnSharpV2');
+    const nextVal = !sharpV2EnabledState;
+    if (b) b.disabled = true;
+    try {
+      const r = await fetch('/api/v3/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sharpDepthV2Enabled: nextVal }),
+      });
+      if (r.ok) {
+        const res = await r.json();
+        if (typeof res.sharpDepthV2Enabled === 'boolean') sharpV2EnabledState = res.sharpDepthV2Enabled;
+        else sharpV2EnabledState = nextVal;
+        syncSharpButton(res.activeDepthEngine || (sharpV2EnabledState ? 'V2_SHARP' : 'DAV2'));
+        schedulePoll(30);
+      }
+    } catch (_) {
+      // ignore transient network error
+    } finally {
+      sharpV2Toggling = false;
+      if (b) b.disabled = false;
+    }
+  };
+  window.startPerceptionOnly = async () => {
+    const btn = document.getElementById('btnStartPerception');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ 正在開啟感知（不啟動 AI）...'; }
+    try {
+      const r = await fetch('/api/v3/perception/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (r.ok) {
+        schedulePoll(60);
+      } else if (btn) {
+        btn.disabled = false;
+        btn.textContent = '⚠️ 開啟感知失敗 — 點此重試';
+      }
+    } catch (_) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '⚠️ 無法連線 — 點此重試開啟感知';
+      }
+    }
   };
   window.togglePause = () => {
     paused = !paused;
     const b = document.getElementById('btnPause');
-    b.textContent = paused ? '▶ 繼續' : '⏸ 暫停';
-    b.classList.toggle('on', paused);
+    if (b) { b.textContent = paused ? '▶ 繼續' : '⏸ 暫停'; b.classList.toggle('on', paused); }
     if (!paused) schedulePoll(10);
   };
 
@@ -13183,10 +13676,17 @@ body.compact .lg-en{display:none;}
   // ============================================================================
   // Live ~12 Hz Non-Blocking Poller (`/api/v3/bev25cm?slim=1`)
   // ============================================================================
-  function setStatusPills(stateKind, stateTxt, gpuTxt, aneTxt, fpsTxt) {
+  function setStatusPills(stateKind, stateTxt, depthTxt, gpuTxt, aneTxt, fpsTxt) {
     for (const id of ['topStatePill', 'embStatePill']) {
       const el = document.getElementById(id);
       if (el) { el.className = 'pill ' + stateKind; el.textContent = stateTxt; }
+    }
+    for (const id of ['topDepthPill', 'embDepthPill']) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.textContent = depthTxt;
+        el.className = 'pill ' + (depthTxt.includes('V2_SHARP') ? 'sharp' : '');
+      }
     }
     for (const id of ['topGpuPill', 'embGpuPill']) {
       const el = document.getElementById(id);
@@ -13221,11 +13721,7 @@ body.compact .lg-en{display:none;}
       if (!d || d.ok === false) throw new Error((d && d.error) ? String(d.error) : 'BEV offline');
 
       const gRaw = decodeB64(d.grid112x64Base64);
-      if (gRaw && gRaw.length === BEV_H * BEV_W) {
-        latestGrid = gRaw;
-        latestGridH = BEV_H;
-        latestGridW = BEV_W;
-      }
+      if (gRaw && gRaw.length === BEV_CELLS) latestGrid = gRaw;
       latestParallax = decodeB64(d.parallaxMaskBase64);
       latestZMask = decodeB64(d.voxelZMask112x64Base64 || d.zMaskBase64 || d.voxelZMaskBase64);
       latestDzM = Number(d.dzM) > 0.05 ? Number(d.dzM) : DZ_M;
@@ -13263,23 +13759,20 @@ body.compact .lg-en{display:none;}
       const rawPitchDeg = Number.isFinite(Number(s && s.pitchDeg)) ? Number(s.pitchDeg) : 0.0;
       const clampedPitchDeg = Math.max(-65.0, Math.min(15.0, rawPitchDeg));
       followPitchEmaDeg += (clampedPitchDeg - followPitchEmaDeg) * 0.22;
-      if (followMode && viewMode === '3d') {
-        applyFollowPitchTarget();
-      }
+      if (followMode && camPreset === 'follow') applyFollowPitchTarget();
+
       const isFootMode = Boolean((s && s.isOnFoot) || latestS1State === 'on_foot' || latestS1State === 'in_combat');
       const headingEl = document.getElementById('hudHeading');
       if (headingEl) {
         headingEl.className = 'hud-heading' + (isFootMode ? ' foot' : '');
         const bodyDeg = Math.round(latestBodyYawRad * 180.0 / Math.PI);
-        const faceTag = (isFootMode && Math.abs(bodyDeg) >= 15)
-          ? ` · L臉朝 ${bodyDeg >= 0 ? '+' : ''}${bodyDeg}°`
-          : '';
-        const pitchTag = followMode
+        const faceTag = (isFootMode && Math.abs(bodyDeg) >= 15) ? ` · L臉朝 ${bodyDeg >= 0 ? '+' : ''}${bodyDeg}°` : '';
+        const modeTag = camPreset === 'follow'
           ? ` · 跟隨P${followPitchEmaDeg >= 0 ? '+' : ''}${Math.round(followPitchEmaDeg)}°`
-          : ' · 手動視角';
+          : (camPreset === 'iso45' ? ' · 等角 45°' : (camPreset === 'top2d' ? ' · 2D 鳥瞰' : ' · 手動視角'));
         headingEl.textContent = isFootMode
-          ? `🚶 ▲ 鏡頭前方 · 步行跟隨${faceTag}${pitchTag}`
-          : `🚗 ▲ 鏡頭前方 · 車頭跟隨${pitchTag}`;
+          ? `🚶 ▲ 鏡頭前方 · 步行${faceTag}${modeTag}`
+          : `🚗 ▲ 鏡頭前方 · 車頭${modeTag}`;
       }
       const targetEl = document.getElementById('hudTarget');
       if (targetEl) {
@@ -13295,40 +13788,84 @@ body.compact .lg-en{display:none;}
           targetEl.style.display = 'none';
         }
       }
-      const hasValidGridCells = Boolean(gRaw && gRaw.length === BEV_H * BEV_W && (Number(s.staticCells || 0) + Number(s.roadCells || 0) > 0));
-      const active = Boolean(s.bev3dVoxelActive || hasValidGridCells);
+
+      const cellTotal = Number(s.staticCells || 0) + Number(s.roadCells || 0) + Number(s.dynCells || 0) + Number(s.overheadCells || 0) + Number(s.waterCells || 0);
+      let anyGridCell = cellTotal > 0;
+      if (!anyGridCell && gRaw && gRaw.length === BEV_CELLS) {
+        for (let i = 0; i < BEV_CELLS; i++) {
+          if (gRaw[i] !== 0) { anyGridCell = true; break; }
+        }
+      }
+      latestHasCells = Boolean(gRaw && gRaw.length === BEV_CELLS && anyGridCell);
+      const active = Boolean(s.bev3dVoxelActive || latestHasCells);
+
+      // Show idle perception CTA pill ONLY when connected & grid is empty (0 cells)
+      const ctaWrap = document.getElementById('idleCtaWrap');
+      const ctaBtn = document.getElementById('btnStartPerception');
+      if (ctaWrap) {
+        if (!latestHasCells) {
+          ctaWrap.style.display = 'block';
+          if (ctaBtn && !ctaBtn.disabled) {
+            ctaBtn.textContent = '👁️ 感知休眠中 — 點此開啟感知（僅感知、不啟動 AI）';
+          }
+        } else {
+          ctaWrap.style.display = 'none';
+          if (ctaBtn) {
+            ctaBtn.disabled = false;
+            ctaBtn.textContent = '👁️ 感知休眠中 — 點此開啟感知（僅感知、不啟動 AI）';
+          }
+        }
+      }
+
+      // Live SharpDepthM4_V2 & FlashOccM4 V4 telemetry
+      const depthEng = String(s.activeDepthEngine || (s.sharpDepthV2Active ? 'V2_SHARP' : 'DAV2'));
+      if (!sharpV2Toggling) {
+        sharpV2EnabledState = depthEng.toUpperCase().includes('SHARP');
+        syncSharpButton(depthEng);
+      }
       const gpuMs = Number(s.bevGpuMs);
       const foOn = Boolean(s.flashOccActive);
       const aneMs = Number(s.flashOccAneMs);
+      const shMs = Number(s.sharpDepthV2Ms);
+      const shHz = Number(s.sharpDepthV2Hz);
+      const shValid = Number(s.sharpDepthV2ValidRatio);
+      const shCeil = Number(s.sharpDepthV2CeilingSuppressed || 0);
       const s1 = String(d.s1State || 'live');
+      const hasLiveZm = Boolean(latestZMask && latestZMask.length === BEV_CELLS);
 
       setStatusPills(
         active ? 'live' : 'idle',
         active ? `🟢 ACTIVE · ${s1}` : `🟡 IDLE · ${s1}`,
+        `⚡ ${depthEng}`,
         `GPU ${Number.isFinite(gpuMs) ? gpuMs.toFixed(2) : '--'} ms`,
-        foOn ? `FlashOcc ANE ${Number.isFinite(aneMs) ? aneMs.toFixed(2) : '--'} ms` : 'FlashOcc ANE OFF',
+        foOn ? `V4 ${Number.isFinite(aneMs) ? aneMs.toFixed(2) : '--'} ms` : 'V4 OFF',
         `${pollRateEma.toFixed(1)} Hz`
       );
       document.getElementById('hudVer').textContent =
-        `BEV ${String(s.bevSubVersion || d.bevSubVersion || '3.7')} | Sidecar ${String(s.bevSidecarVersion || 'none')}`;
+        `BEV ${String(s.bevSubVersion || d.bevSubVersion || '3.8x')} | ${depthEng} | zMask ${hasLiveZm ? '8b LIVE' : 'est'}`;
+      document.getElementById('hudSharp').textContent =
+        `SharpDepth V2: ${Number.isFinite(shMs) && shMs > 0 ? shMs.toFixed(1) : '--'}ms · ${Number.isFinite(shHz) ? shHz.toFixed(0) : '0'}Hz · valid ${Number.isFinite(shValid) ? Math.round(shValid * 100) : 0}% · ceil抑制 ${shCeil}`;
+      document.getElementById('hudFlashOcc').textContent =
+        `FlashOcc V4: ${foOn && Number.isFinite(aneMs) ? aneMs.toFixed(2) + 'ms' : 'OFF'} · cars ${Number(s.flashOccCarCells || 0)} · stripes ${Number(s.flashOccStripeCells || 0)} · poles ${Number(s.flashOccPoleCells || 0)}`;
       document.getElementById('hudCounts').textContent =
-        `Static ${Number(s.staticCells || 0)} | Road ${Number(s.roadCells || 0)} | Dyn ${Number(s.dynCells || 0)} | Ov ${Number(s.overheadCells || 0)}`;
+        `Static ${Number(s.staticCells || 0)} | Road ${Number(s.roadCells || 0)} | Dyn ${Number(s.dynCells || 0)} | Ov ${Number(s.overheadCells || 0)} | Par ${Number(s.parallaxCells || 0)}`;
       document.getElementById('hudClear').textContent =
         `Fwd ${Number(s.bestFwdClearM || 0).toFixed(1)}m | L ${Number(s.leftClearM || 0).toFixed(1)}m | R ${Number(s.rightClearM || 0).toFixed(1)}m | Rev ${Number(s.bestRevClearM || 0).toFixed(1)}m`;
-      document.getElementById('hudFlashOcc').textContent =
-        `FlashOcc: cars ${Number(s.flashOccCarCells || 0)} | stripes ${Number(s.flashOccStripeCells || 0)} | poles ${Number(s.flashOccPoleCells || 0)}`;
 
-      schedulePoll(85); // ~11.8 Hz smooth live streaming
+      schedulePoll(85);
     } catch (err) {
       const staleSec = lastFetchOkTs > 0 ? ((performance.now() - lastFetchOkTs) / 1000).toFixed(0) : null;
       setStatusPills(
         'err',
         staleSec ? `🔴 離線 (${staleSec}s)` : '⚪ 等待 :8766 BEV...',
+        '⚡ --',
         'GPU -- ms',
-        'FlashOcc ANE --',
+        'V4 --',
         '0.0 Hz'
       );
-      schedulePoll(550); // Back off gently when :8766 is idle/offline
+      const ctaWrap = document.getElementById('idleCtaWrap');
+      if (ctaWrap) ctaWrap.style.display = 'none';
+      schedulePoll(550);
     } finally {
       clearTimeout(timer);
       pollInFlight = false;
