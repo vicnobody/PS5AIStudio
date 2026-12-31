@@ -2561,7 +2561,7 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public let bev25cm: V3BEV25cmSnapshot
     /// BEV V3.8k (`GPU > ML`): Canonical Tier-2 GPU Dynamic Physical Truth overriding raw ML hallucinations.
     public let dynamicTruth: V3DynamicTruth
-    /// BEV V3.8m (#2825/#2826/#2828): Optional live 23-sub-state HFSM telemetry (`phase`: 0..6, `code`, `label`, plus optional `retreatTo`/`advanceTo`/`transition`/`reason`).
+    /// BEV V3.8m/V3.8n (#2825/#2826/#2828/#2845): Optional live 35-node deep HFSM telemetry (`phase`, `code`, `label`, `retreatTo`, `advanceTo`, `transition`, `reason`, `callStack`, `returnTo`, `depth`, `triedPlaybooks`, `loopAlert`).
     public let hfsmPhase: Int?
     public let hfsmCode: String?
     public let hfsmLabel: String?
@@ -2569,6 +2569,11 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public let hfsmAdvanceTo: String?
     public let hfsmTransition: String?
     public let hfsmReason: String?
+    public let hfsmCallStack: [String]
+    public let hfsmReturnTo: String?
+    public let hfsmDepth: Int
+    public let hfsmTriedPlaybooks: [String]
+    public let hfsmLoopAlert: V3HFSMLoopAlert?
 
     public var hfsm: V3HFSMState? {
         if let code = hfsmCode, !code.isEmpty {
@@ -2579,7 +2584,12 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
                 retreatTo: hfsmRetreatTo,
                 advanceTo: hfsmAdvanceTo,
                 transition: hfsmTransition,
-                reason: hfsmReason
+                reason: hfsmReason,
+                callStack: hfsmCallStack,
+                returnTo: hfsmReturnTo,
+                depth: hfsmDepth,
+                triedPlaybooks: hfsmTriedPlaybooks,
+                loopAlert: hfsmLoopAlert
             )
         }
         if let label = hfsmLabel, !label.isEmpty, let phase = hfsmPhase {
@@ -2590,7 +2600,12 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
                 retreatTo: hfsmRetreatTo,
                 advanceTo: hfsmAdvanceTo,
                 transition: hfsmTransition,
-                reason: hfsmReason
+                reason: hfsmReason,
+                callStack: hfsmCallStack,
+                returnTo: hfsmReturnTo,
+                depth: hfsmDepth,
+                triedPlaybooks: hfsmTriedPlaybooks,
+                loopAlert: hfsmLoopAlert
             )
         }
         return nil
@@ -2644,7 +2659,12 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         hfsmRetreatTo: String? = nil,
         hfsmAdvanceTo: String? = nil,
         hfsmTransition: String? = nil,
-        hfsmReason: String? = nil
+        hfsmReason: String? = nil,
+        hfsmCallStack: [String] = [],
+        hfsmReturnTo: String? = nil,
+        hfsmDepth: Int = 0,
+        hfsmTriedPlaybooks: [String] = [],
+        hfsmLoopAlert: V3HFSMLoopAlert? = nil
     ) {
         self.valid = valid
         self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
@@ -2674,6 +2694,11 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         self.hfsmAdvanceTo = hfsmAdvanceTo
         self.hfsmTransition = hfsmTransition
         self.hfsmReason = hfsmReason
+        self.hfsmCallStack = hfsmCallStack
+        self.hfsmReturnTo = hfsmReturnTo
+        self.hfsmDepth = hfsmDepth
+        self.hfsmTriedPlaybooks = hfsmTriedPlaybooks
+        self.hfsmLoopAlert = hfsmLoopAlert
     }
 
     public static let empty = V3PipelineOutput(

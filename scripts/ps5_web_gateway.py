@@ -1830,6 +1830,11 @@ def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> 
             "hfsmPhase": min_fsm.get("hfsmPhase"),
             "hfsmCode": min_fsm.get("hfsmCode"),
             "hfsmLabel": min_fsm.get("hfsmLabel"),
+            "hfsmCallStack": min_fsm.get("hfsmCallStack") if isinstance(min_fsm.get("hfsmCallStack"), list) else [],
+            "hfsmReturnTo": min_fsm.get("hfsmReturnTo") or "",
+            "hfsmTriedPlaybooks": min_fsm.get("hfsmTriedPlaybooks") if isinstance(min_fsm.get("hfsmTriedPlaybooks"), list) else [],
+            "hfsmLoopAlert": min_fsm.get("hfsmLoopAlert") if isinstance(min_fsm.get("hfsmLoopAlert"), dict) else None,
+            "hfsmHotspots": min_fsm.get("hfsmHotspots") if isinstance(min_fsm.get("hfsmHotspots"), dict) else None,
             "hfsmCompletedCodes": min_fsm.get("hfsmCompletedCodes") if isinstance(min_fsm.get("hfsmCompletedCodes"), list) else [],
             "hfsmHistory": min_fsm.get("hfsmHistory") if isinstance(min_fsm.get("hfsmHistory"), list) else [],
         },
@@ -3525,7 +3530,8 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <span class="pill mono" id="pAppBuild" style="background:#082f49;border:1px solid #0284c7;color:#7dd3fc;font-weight:800;font-size:10.5px;" title="目前執行中的 PS5 AI Studio Release 版本與編譯時間">v4.0-gpu</span>
     <span class="pill mono desk-only" id="pFps">0 FPS</span>
     <span class="pill desk-only" id="pBranch">待命</span>
-    <a href="/hfsm" class="pill mono" id="pHfsm" style="display:none;text-decoration:none;background:#052e2b;border:1px solid #14b8a6;color:#5eead4;font-weight:800;font-size:11px;cursor:pointer;" title="即時 23 子狀態 HFSM（點此開啟互動狀態流程圖）">🧭 HFSM</a>
+    <a href="/hfsm" class="pill mono" id="pHfsm" style="display:none;text-decoration:none;background:#052e2b;border:1px solid #14b8a6;color:#5eead4;font-weight:800;font-size:11px;cursor:pointer;" title="即時 35 節點 Deep HFSM（含 5c-0..5c-6 脫困分支 · 點此開啟互動流程圖）">🧭 HFSM</a>
+    <a href="/hfsm" class="pill mono" id="pLoopAlert" style="display:none;text-decoration:none;background:#7f1d1d;border:1px solid #ef4444;color:#fecaca;font-weight:900;font-size:11px;cursor:pointer;box-shadow:0 0 10px rgba(239,68,68,.55);" title="偵測到 HFSM 反覆震盪迴圈（點此開啟熱點除錯面板）">🔴 LOOP</a>
     <span class="pill mono desk-only" id="pHud">HP - • ★0</span>
     <div class="spacer desk-only"></div>
     <button class="desk-only" id="bFsd" onclick="toggleFsdHud()">👁️ 模型預覽</button>
@@ -8263,19 +8269,34 @@ function renderTab1SfCockpit(d) {
   if (!d) return;
   const mf = d.minimalFSM || {};
   const pHfsm = document.getElementById('pHfsm');
+  const pLoop = document.getElementById('pLoopAlert');
   if (pHfsm) {
     const h = mf.hfsm;
     if (mf.active && h && h.code) {
-      const isInt = (Number(h.phase) === 0) || String(h.code).toUpperCase().startsWith('INT-');
+      const codeStr = (String(h.code) === '5c') ? '5c-0' : String(h.code);
+      const isInt = (Number(h.phase) === 0) || codeStr.toUpperCase().startsWith('INT-');
       const tr = String(h.transition || '');
       const arrow = isInt ? '⚡ ' : (tr === 'retreat' ? '↩ ' : (tr === 'advance' ? '↗ ' : '● '));
-      pHfsm.textContent = `${arrow}${h.code} ${h.label || ''}`.trim();
+      const retTo = String(h.returnTo || mf.hfsmReturnTo || '');
+      const retSuffix = retTo ? ` →返${retTo}` : '';
+      pHfsm.textContent = `${arrow}${codeStr} ${h.label || ''}${retSuffix}`.trim();
       pHfsm.style.display = 'inline-flex';
       pHfsm.style.borderColor = isInt ? '#f87171' : (tr === 'retreat' ? '#fb923c' : '#2dd4bf');
       pHfsm.style.background = isInt ? '#450a0a' : (tr === 'retreat' ? '#431407' : '#052e2b');
       pHfsm.style.color = isInt ? '#fecaca' : (tr === 'retreat' ? '#fed7aa' : '#5eead4');
     } else {
       pHfsm.style.display = 'none';
+    }
+  }
+  if (pLoop) {
+    const la = (mf.hfsm && mf.hfsm.loopAlert) || mf.hfsmLoopAlert || null;
+    if (mf.active && la && la.active) {
+      const pat = String(la.pattern || 'LOOP');
+      const cnt = Number(la.count || 0);
+      pLoop.textContent = cnt > 0 ? `🔴 LOOP ${pat} ×${cnt}` : `🔴 LOOP ${pat}`;
+      pLoop.style.display = 'inline-flex';
+    } else {
+      pLoop.style.display = 'none';
     }
   }
   const gf = mf.guardFlags || {};
@@ -13234,7 +13255,7 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>偷車賣車即時狀態機流程圖（23 子狀態 · 4 步契約）</title>
+  <title>偷車賣車即時狀態機流程圖（35 節點 Deep HFSM · 4 步契約）</title>
   <style>
     :root {
       --bg: #070b14;
@@ -13249,6 +13270,7 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
       --success: #22c55e;
       --error: #f87171;
       --warning: #fbbf24;
+      --orange: #fb923c;
       --chart2: #38bdf8;
     }
     * { box-sizing: border-box; }
@@ -13260,7 +13282,7 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Noto Sans TC", sans-serif;
       -webkit-font-smoothing: antialiased;
     }
-    .wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .wrap { max-width: 1340px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
     .topbar {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border);
@@ -13293,6 +13315,33 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
     .live-pill.ok { border-color: #10b981; color: #6ee7b7; background: #052e22; }
     .live-pill.idle { border-color: #475569; color: #cbd5e1; }
     .live-pill.int { border-color: #ef4444; color: #fecaca; background: #450a0a; }
+    .callstack-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 12px; border-radius: 8px; background: #0a1222; border: 1px solid #1e3a5f;
+      font-size: 11.5px;
+    }
+    .cs-group { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+    .cs-chip {
+      cursor: pointer; padding: 2px 7px; border-radius: 5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 800; font-size: 11px; border: 1px solid #334155; background: #0f1b30; color: #cbd5e1;
+    }
+    .cs-chip.top { background: #0c354c; border-color: var(--primary); color: #a5f3fc; }
+    .cs-ret {
+      padding: 2px 7px; border-radius: 5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 800; font-size: 11px; border: 1px solid #10b981; background: #052e22; color: #6ee7b7;
+    }
+    .cs-tried {
+      cursor: pointer; padding: 2px 6px; border-radius: 5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 700; font-size: 10.5px; border: 1px dashed rgba(251,146,60,0.65); background: rgba(251,146,60,0.12);
+      color: #fdba74; text-decoration: line-through;
+    }
+    .loop-banner {
+      display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 8px 12px; border-radius: 8px; background: linear-gradient(90deg, #450a0a, #7f1d1d);
+      border: 1.5px solid #ef4444; color: #fee2e2; font-size: 12px; font-weight: 800;
+      box-shadow: 0 0 14px rgba(239,68,68,0.35);
+    }
+    .loop-banner.show { display: flex; }
     .stepper { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; font-size: 12px; }
     .step-cell {
       padding: 6px 8px; border-radius: 7px; border: 1px solid var(--border);
@@ -13319,7 +13368,7 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
     .legend-items { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; color: var(--muted); }
     .lg-item { display: inline-flex; align-items: center; gap: 5px; }
     .svg-wrap { width: 100%; overflow-x: auto; }
-    svg#flow-svg { width: 100%; min-width: 860px; height: auto; display: block; user-select: none; }
+    svg#flow-svg { width: 100%; min-width: 960px; height: auto; display: block; user-select: none; }
     .node-g { cursor: pointer; transition: opacity 0.14s ease; }
     .node-g:hover rect.box { filter: brightness(1.14); }
     .edge-path { transition: opacity 0.18s ease, stroke-width 0.18s ease; }
@@ -13328,8 +13377,8 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
       50% { stroke-opacity: 0.35; }
     }
     .active-pulse { animation: pulseRing 1.3s ease-in-out infinite; }
-    .bottom-grid { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
-    @media (max-width: 960px) { .bottom-grid { grid-template-columns: 1fr; } .stepper { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    .bottom-grid { display: grid; grid-template-columns: 1.45fr 1fr 1fr; gap: 10px; }
+    @media (max-width: 1080px) { .bottom-grid { grid-template-columns: 1fr; } .stepper { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
     .inspector {
       border-radius: 10px; background: var(--card); border: 1px solid rgba(34,211,238,0.5);
       padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
@@ -13349,15 +13398,30 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
       line-height: 1.5;
     }
     .step-box .st-title { font-weight: 800; margin-bottom: 4px; font-size: 11.5px; }
-    .trace-card {
+    .hotspot-card, .trace-card {
       border-radius: 10px; background: var(--card); border: 1px solid var(--border);
       padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
     }
+    .hotspot-card { border-color: rgba(251,146,60,0.42); }
     .trace-head {
       display: flex; align-items: center; justify-content: space-between;
       padding-bottom: 7px; border-bottom: 1px solid var(--card-border); font-size: 12px; font-weight: 800;
     }
-    .trace-list { display: flex; flex-direction: column; gap: 6px; max-height: 235px; overflow-y: auto; padding-right: 4px; }
+    .hotspot-list, .trace-list { display: flex; flex-direction: column; gap: 6px; max-height: 245px; overflow-y: auto; padding-right: 4px; }
+    .hs-row {
+      cursor: pointer; padding: 6px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 4px; font-size: 11.2px;
+    }
+    .hs-row:hover { border-color: var(--orange); }
+    .hs-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .hs-bar-bg { height: 4px; border-radius: 99px; background: #1e293b; overflow: hidden; }
+    .hs-bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #38bdf8, #fb923c); }
+    .hs-edges { display: flex; flex-wrap: wrap; gap: 5px; padding-top: 4px; border-top: 1px dashed #1e293b; }
+    .hs-edge-pill {
+      padding: 2px 6px; border-radius: 5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px; font-weight: 800; border: 1px solid rgba(248,113,113,0.45);
+      background: rgba(127,29,29,0.28); color: #fca5a5;
+    }
     .trace-item {
       padding: 7px 9px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border);
       font-size: 11.5px; line-height: 1.35;
@@ -13375,15 +13439,15 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
   <div class="wrap">
     <div class="topbar">
       <div class="title-block">
-        <h1>🧭 偷車賣車即時狀態機流程圖（23 子狀態 · 4 步契約）</h1>
-        <p>固定 4 步：<strong>① 偵測現況（ML→GPU）→ ② 異常退路（Retreat）→ ③ 輸出動作（CPU）→ ④ 前進檢測（Advance）</strong>。對著 PS5 螢幕即時看狀態亮燈切換，點任一節點展開詳細契約。</p>
+        <h1>🧭 偷車賣車即時狀態機流程圖（35 節點 Deep HFSM · 5c-0..5c-6 脫困分支）</h1>
+        <p>固定 4 步：<strong>① 偵測現況（ML→GPU）→ ② 異常退路（Retreat）→ ③ 輸出動作（CPU）→ ④ 前進檢測（Advance）</strong>。對著 PS5 螢幕即時看 Call Stack、脫困換招、迴圈警示與熱點剖析。</p>
       </div>
       <div class="controls">
         <button id="btn-live-toggle" class="btn live-on" onclick="toggleLiveMode()">📡 即時 PS5：ON (250ms)</button>
         <button class="btn" id="btn-follow-live" onclick="resumeFollowLive()" style="display:none;border-color:#22d3ee;color:#67e8f9;">🎯 切回跟隨即時狀態</button>
         <button class="btn" onclick="startScenario('happy')">▶ 演示：完整賣車</button>
         <button class="btn err" onclick="startScenario('lockfail')">▶ 演示：勾鎖失敗回1</button>
-        <button class="btn warn" onclick="startScenario('fence')">▶ 演示：先上馬路</button>
+        <button class="btn warn" onclick="startScenario('fence')">▶ 演示：5c 脫困換招</button>
         <a class="btn nav" href="/">🎮 返回主控台</a>
         <a class="btn nav" href="/bev3d">🧊 BEV 3D</a>
         <a class="btn nav" href="/scoreboard">🏆 計分板</a>
@@ -13401,6 +13465,24 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
 
+    <div class="callstack-bar" id="callstack-bar">
+      <div class="cs-group">
+        <span style="color:var(--primary);font-weight:800;">📚 Call Stack:</span>
+        <div id="cs-chips" class="cs-group"></div>
+        <span id="cs-return" class="cs-ret" style="display:none;"></span>
+        <span id="cs-depth" class="mono" style="color:var(--muted);font-size:10.5px;"></span>
+      </div>
+      <div class="cs-group" id="cs-tried-wrap" style="display:none;">
+        <span style="color:var(--orange);font-weight:800;">⊘ 已試脫困:</span>
+        <div id="cs-tried-chips" class="cs-group"></div>
+      </div>
+    </div>
+
+    <div class="loop-banner" id="loop-alert-banner">
+      <span id="loop-alert-text">🔴 LOOP_ALERT 偵測到反覆震盪迴圈</span>
+      <span id="loop-alert-meta" class="mono" style="font-size:11.5px;color:#fecaca;"></span>
+    </div>
+
     <div class="stepper" id="stage-stepper"></div>
 
     <div class="int-bar">
@@ -13414,13 +13496,14 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
         <div class="legend-items">
           <span class="lg-item"><span style="width:16px;height:2px;background:var(--success);display:inline-block;"></span>前進（Advance）</span>
           <span class="lg-item"><span style="width:16px;height:0;border-top:2px dashed var(--error);display:inline-block;"></span>退回（Retreat）</span>
-          <span class="lg-item"><span style="width:12px;height:12px;border-radius:3px;border:2px solid var(--primary);display:inline-block;"></span>目前執行中 ●</span>
-          <span class="lg-item"><span style="width:12px;height:12px;border-radius:3px;background:rgba(34,197,94,0.28);border:1.5px solid var(--success);display:inline-block;"></span>本輪已完成 ✓</span>
+          <span class="lg-item"><span style="width:12px;height:12px;border-radius:3px;border:2px solid var(--primary);display:inline-block;"></span>執行中 ●</span>
+          <span class="lg-item"><span style="width:12px;height:12px;border-radius:3px;background:rgba(34,197,94,0.28);border:1.5px solid var(--success);display:inline-block;"></span>已完成 ✓</span>
+          <span class="lg-item"><span style="width:12px;height:12px;border-radius:3px;background:rgba(251,146,60,0.16);border:1.5px dashed var(--orange);display:inline-block;"></span>已試失敗 ⊘</span>
         </div>
         <div id="mode-hint" style="font-size:11.5px;color:var(--primary);font-weight:700;">📡 LIVE 250ms 自動輪詢 PS5 即時狀態</div>
       </div>
       <div class="svg-wrap">
-        <svg id="flow-svg" viewBox="0 0 1120 434"></svg>
+        <svg id="flow-svg" viewBox="0 0 1200 476"></svg>
       </div>
     </div>
 
@@ -13454,9 +13537,17 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
 
+      <div class="hotspot-card" id="hotspot-card">
+        <div class="trace-head">
+          <span style="color:var(--orange);">🔥 熱點除錯面板 (Hotspots)</span>
+          <span id="hotspot-ticks" class="mono" style="color:var(--muted);font-weight:700;">0 ticks</span>
+        </div>
+        <div id="hotspot-list" class="hotspot-list"></div>
+      </div>
+
       <div class="trace-card">
         <div class="trace-head">
-          <span>📜 逐步切換紀錄（誰走到誰）</span>
+          <span>📜 逐步切換紀錄（64 步環形）</span>
           <span id="trace-count" class="mono" style="color:var(--muted);font-weight:700;">0 步</span>
         </div>
         <div id="trace-list" class="trace-list"></div>
@@ -13466,13 +13557,15 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
 
   <script>
     const STAGE_META = [
-      { p: 1, title: "1. 找車", col: 0, x: 18 },
-      { p: 2, title: "2. 貼近車門", col: 1, x: 202 },
-      { p: 3, title: "3. 搶車/勾鎖 🔒", col: 2, x: 386 },
-      { p: 4, title: "4. 開圖設點", col: 3, x: 570 },
-      { p: 5, title: "5. 敢開赴店", col: 4, x: 754 },
-      { p: 6, title: "6. 噴漆賣車", col: 5, x: 938 }
+      { p: 1, title: "1. 找車", col: 0, x: 16, w: 150 },
+      { p: 2, title: "2. 貼近車門", col: 1, x: 190, w: 150 },
+      { p: 3, title: "3. 搶車/勾鎖 🔒", col: 2, x: 364, w: 150 },
+      { p: 4, title: "4. 開圖設點", col: 3, x: 538, w: 150 },
+      { p: 5, title: "5. 敢開赴店", col: 4, x: 712, w: 278 },
+      { p: 6, title: "6. 噴漆賣車", col: 5, x: 1014, w: 168 }
     ];
+
+    const STUCK_PLAYBOOKS = ["5c-1", "5c-2", "5c-3", "5c-4", "5c-5", "5c-6"];
 
     const INT_NODES = {
       "INT-1": { p: 0, name: "落水逃生", short: "swim_to_shore / 棄淹車",
@@ -13493,10 +13586,10 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
         emit: "8.7 Hz 穩定連按 □ 掙脫（含 K5 冷卻保護）。",
         advance: "掙脫並坐穩車內 → 立即切入 4a 開離原車主。",
         adv: [{ to: "4a", why: "坐穩衝離" }, { to: "1b", why: "脫離重找" }], ret: [] },
-      "INT-4": { p: 0, name: "系統/選單保護", short: "脫離誤開頁面",
-        detect: "偵測誤開手機/儲存遊戲/載入畫面（鐵律 #3 嚴守禁存）。",
-        retreat: "無（立即退出異常畫面）。",
-        emit: "按 ○ 退出非目標系統頁，絕不觸碰任何存檔列。",
+      "INT-4": { p: 0, name: "硬底線防卡自癒", short: "系統/存檔頁保護",
+        detect: "偵測誤開手機/儲存遊戲/載入畫面（鐵律 #3 嚴守禁存）或 K2/K5 硬底線保護。",
+        retreat: "無（立即退出異常畫面並恢復可控實機）。",
+        emit: "按 ○ 退出非目標系統頁，絕不觸碰任何存檔列，觸發自癒回位。",
         advance: "回到實機畫面 → 依入座狀態切回 5a 或 1b。",
         adv: [{ to: "5a", why: "車內續開" }, { to: "1b", why: "步行續找" }], ret: [] }
     };
@@ -13554,7 +13647,7 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
         adv: [{ to: "3b", why: "開門/搶車" }, { to: "3c", why: "上鎖出(R)環" }, { to: "3e", why: "車主反抗□" }],
         ret: [{ to: "3f", why: "按△無反應" }] },
       "3b": { p: 3, row: 1, name: "搶車／進艙入座", short: "確認 GPU 入座",
-        detect: "GPU physSeatedInCar（含 egoCarCoverage≥0.50 與防閃爍遲滯）與 physEngineActive。",
+        detect: "GPU physSeatedInCar（含 egoCarCoverage≥0.30 與防閃爍遲滯）與 physEngineActive。",
         retreat: "遭車主拉出扭打 → 轉 3e □ QTE；始終未入座 → 3f 清理回 1b。",
         emit: "等待坐穩駕駛座（不盲目亂轉 R 鏡頭）。",
         advance: "已入座且引擎著 → 前進 4a 開離現場；入座但死引擎 → 轉 3d 點火。",
@@ -13616,37 +13709,74 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
         advance: "GPU physSeatedInCar=true → 正式前進 5a 馬路巡航。",
         adv: [{ to: "5a", why: "上路跟導航" }], ret: [{ to: "1b", why: "已不在車內" }] },
 
-      "5a": { p: 5, row: 0, name: "馬路巡航（連續控制）", short: "0.34~0.68 敢開繞車",
+      "5a": { p: 5, row: 0, name: "馬路巡航(連續控制)", short: "0.34~0.68 敢開繞車",
         detect: "GPU physMoving / physSpeedMps / physBestOpenSteer / physBestClearM；連續控制不硬切煞停。",
-        retreat: "GPU physStuckPushing 1.1s → 退 5c 脫困；未移動 4.5s → 退 5d 死引擎點火。",
+        retreat: "GPU physStuckPushing 1.1s → Push 5c-0 診斷脫困；死引擎 4.5s → 退 5d 點火。",
         emit: "方向=0.60導航+0.40開闊；油門隨淨空與前車連續滑動 0.34↔0.68（遇車微收油繞過）。",
         advance: "進入噴漆店 ≤20m（destInMinimap）→ 前進 6a 對準店門進庫。",
-        adv: [{ to: "6a", why: "距噴漆店 ≤20m" }], ret: [{ to: "5c", why: "物理卡住1.1s" }, { to: "5d", why: "死引擎4.5s" }] },
+        adv: [{ to: "6a", why: "距噴漆店 ≤20m" }], ret: [{ to: "5c-0", why: "物理卡住進診斷" }, { to: "5d", why: "死引擎 4.5s" }] },
       "5b": { p: 5, row: 1, name: "先上馬路", short: "v231c 無視穿牆GPS",
         detect: "停車場連撞欄杆 ≥2 次觸發；監控 roadFrac≥0.38、physBestClearM≥6m、速度≥4m/s。",
-        retreat: "開出過程中再度物理卡住 1.1s → 退 5c 升級單向倒車。",
+        retreat: "開出過程中再度物理卡住 1.1s → Push 5c-0 診斷升級換招。",
         emit: "暫將穿欄杆 navSteer 歸零，100% 沿開闊語意道路出口開出大馬路。",
         advance: "GPU 確認已上開闊馬路穩定行駛 1.5s → 回到 5a 接回藍線導航。",
-        adv: [{ to: "5a", why: "已上大馬路" }], ret: [{ to: "5c", why: "出口受阻" }] },
-      "5c": { p: 5, row: 2, name: "物理卡住脫困", short: "單向升級倒車+轉出",
-        detect: "GPU physStuckPushing=true（踩油門卻位移≈0 達 1.1s）＋ physBestRevDir。",
-        retreat: "引擎其實未發動 → 退 5d 點火。",
-        emit: "鎖定單一方向升級倒車 1.35→2.1→2.6s（l2=0.50, r2=0）→ 前打 1.5s 轉出。",
-        advance: "首次脫困 → 回 5a 巡航；連卡 ≥2 次 → 進 5b 先上馬路。",
-        adv: [{ to: "5a", why: "單次脫困" }, { to: "5b", why: "連卡2次先上馬路" }], ret: [{ to: "5d", why: "死引擎" }] },
-      "5d": { p: 5, row: 3, name: "死引擎點火/棄車", short: "4.5s→(R)·2次棄車",
-        detect: "GPU physEngineActive=false 且 physDeadEngineSec≥4.5s。",
-        retreat: "連續 2 次點火失敗或車已淹毀 → △ 棄車退回 1b 找新車。",
-        emit: "呼叫 3d 艙內 (R) 點火並給 2.5s 踩油門起步緩衝。",
+        adv: [{ to: "5a", why: "已上大馬路" }], ret: [{ to: "5c-0", why: "出口受阻" }] },
+      "5c-0": { p: 5, kind: "router", name: "脫困診斷中樞", short: "分類卡況·換招路由",
+        detect: "檢視 1.5s 轉向歷史、側牆 L/R、黃色車輛佔比、四面空曠底盤架空與車身翻滾角。",
+        retreat: "連試 ≥3 招仍無位移或不可翻正 → 退 5d 棄車回 1b；連撞欄杆 → 轉 5b 先上馬路。",
+        emit: "記錄 triedPlaybooks，挑選未試過的最佳劇本 Push 進入 5c-1..5c-6。",
+        advance: "派發對應脫困劇本（5c-1..5c-6），成功即 Pop 返回 5a。",
+        adv: [{ to: "5c-1", why: "擦牆" }, { to: "5c-2", why: "車陣" }, { to: "5c-3", why: "內角" }, { to: "5c-4", why: "三點調頭" }, { to: "5c-5", why: "卡底盤" }, { to: "5c-6", why: "翻車" }],
+        ret: [{ to: "5b", why: "連撞欄杆上路" }, { to: "5d", why: "3輪失敗棄車" }] },
+      "5c-1": { p: 5, kind: "pb", pbIdx: 0, name: "擦牆滑離", short: "Side-Scrape",
+        detect: "一側貼牆摩擦且前方仍有斜向開口；呼叫來源 5c-0。",
+        retreat: "1.4s 無位移 → 標記已試並 ↩ 退回 5c-0 換招。",
+        emit: "短倒拉開貼牆角度（primReverseClear）→ 朝開闊側反打滑離（primCutSteerArc）。",
+        advance: "GPU 位移 ≥1.5m 且速度 ≥3m/s → 清空已試並 Pop 返回 5a。",
+        adv: [{ to: "5a", why: "脫困返航" }], ret: [{ to: "5c-0", why: "沒效退回換招" }] },
+      "5c-2": { p: 5, kind: "pb", pbIdx: 1, name: "車陣切道", short: "Traffic Box-In",
+        detect: "前後左右被多台車輛包夾（黃色車體主導）；呼叫來源 5c-0。",
+        retreat: "切道受阻無進度 → 標記已試並 ↩ 退回 5c-0 換招。",
+        emit: "往空隙側短倒讓角 → 滿舵切出鄰道空隙超車（不原地頂前車）。",
+        advance: "成功切出車陣且車速恢復 → Pop 返回 5a。",
+        adv: [{ to: "5a", why: "切道脫困" }], ret: [{ to: "5c-0", why: "沒效退回換招" }] },
+      "5c-3": { p: 5, kind: "pb", pbIdx: 2, name: "內角脫鉤", short: "Inside-Corner",
+        detect: "轉彎時車尾/車頭勾住內側轉角柱/花壇（lastSteerDir 同側卡死）。",
+        retreat: "脫鉤失敗 → 標記已試並 ↩ 退回 5c-0 換招。",
+        emit: "同向倒車脫鉤 → 先直推過轉角（primStraightPushPastCorner）再緩轉。",
+        advance: "過角且位移 ≥1.5m → Pop 返回 5a。",
+        adv: [{ to: "5a", why: "過角脫困" }], ret: [{ to: "5c-0", why: "沒效退回換招" }] },
+      "5c-4": { p: 5, kind: "pb", pbIdx: 3, name: "三點調頭", short: "Wall Understeer",
+        detect: "高速轉彎推頭撞上外側實牆/護欄（E331 c02 牆面頂死型）。",
+        retreat: "單輪三點仍未解套 → 標記已試並 ↩ 退回 5c-0 升級（或轉 5b 先上馬路）。",
+        emit: "單向升級長倒車 1.5→2.2s（l2=0.50, r2=0）→ 反向滿舵前打調頭轉出。",
+        advance: "調頭完成且車速 ≥3m/s → Pop 返回 5a。",
+        adv: [{ to: "5a", why: "調頭脫困" }], ret: [{ to: "5c-0", why: "沒效退回換招" }] },
+      "5c-5": { p: 5, kind: "pb", pbIdx: 4, name: "卡底盤猛搖", short: "Chassis Rock",
+        detect: "四面 BEV 開闊但車輪懸空/卡矮墩（R2 推空零位移）。",
+        retreat: "猛搖仍卡死底盤 → 標記已試並 ↩ 退回 5c-0（連敗升級 5d 棄車）。",
+        emit: "執行 primRockChassis：左右滿舵前後節奏猛搖把底盤震離矮墩。",
+        advance: "輪胎重新抓地移動 ≥1.5m → Pop 返回 5a。",
+        adv: [{ to: "5a", why: "震離脫困" }], ret: [{ to: "5c-0", why: "沒效退回換招" }] },
+      "5c-6": { p: 5, kind: "pb", pbIdx: 5, name: "翻車翻正/棄車", short: "Flipped / Exit",
+        detect: "地平線翻轉或側躺卡死無法行駛。",
+        retreat: "翻正失敗 → 立即 ↩ 退回 5c-0 / 5d 按 △ 棄車重找。",
+        emit: "執行 primRollFlipRecover 左右滿舵搖正；逾時即安全退入棄車。",
+        advance: "翻正恢復四輪著地行駛 → Pop 返回 5a。",
+        adv: [{ to: "5a", why: "翻正續開" }], ret: [{ to: "5c-0", why: "翻正失敗" }] },
+      "5d": { p: 5, row: 5, name: "死引擎點火/棄車", short: "4.5s→(R)·棄車回1",
+        detect: "GPU physEngineActive=false 且 physDeadEngineSec≥4.5s，或 5c-0 三輪脫困皆敗。",
+        retreat: "連續 2 次點火失敗、車淹毀或 3 輪脫困皆敗 → △ 棄車退回 1b 找新車。",
+        emit: "呼叫 3d 艙內 (R) 點火並給 2.5s 踩油門起步緩衝；不可救即 △ 棄車。",
         advance: "引擎發動開始移動 → 回到 5a 赴店巡航。",
-        adv: [{ to: "5a", why: "點火起步成功" }], ret: [{ to: "1b", why: "2次失敗棄車" }] },
+        adv: [{ to: "5a", why: "點火起步成功" }], ret: [{ to: "1b", why: "失敗棄車回1" }] },
 
-      "6a": { p: 6, row: 0, name: "對準店門連滾進庫", short: "停R3·r2=0.36直進",
-        detect: "destInMinimap 且距紅燈車庫門 ≤20m；正面中心深度暢通。",
-        retreat: "車頭卡死門柱 1.1s → 退 5c 短倒重新對正。",
-        emit: "停用 R3 回頭看與 5b 改道，穩踩 r2=0.34~0.38 直衝進門。",
+      "6a": { p: 6, row: 0, name: "對準店門連滾進庫", short: "鎖nav方向·r2進庫",
+        detect: "destInMinimap 且距紅燈車庫門 ≤20m；嚴守 navSteer 方向不因街道反轉！",
+        retreat: "車頭卡死門柱 1.1s → Push 5c-0 短倒重新對正。",
+        emit: "停用 R3 回頭看與 5b 改道，鎖定店門方向穩踩 r2 直衝進門。",
         advance: "畫面跳出噴漆店選單 → 前進 6b 操作賣車選單。",
-        adv: [{ to: "6b", why: "進店觸發選單" }], ret: [{ to: "5c", why: "門柱卡住重對" }] },
+        adv: [{ to: "6b", why: "進店觸發選單" }], ret: [{ to: "5c-0", why: "門柱卡住重對" }] },
       "6b": { p: 6, row: 1, name: "噴漆店選單出售", short: "下按3格→✕出售",
         detect: "讀取店內選單 OCR（修理 / 重新噴漆 / 登記 / 出售 / 確定）。",
         retreat: "選單意外關閉仍在車內 → 退回 6a 再進門。",
@@ -13663,51 +13793,53 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
 
     const SCENARIOS = {
       happy: [
-        { to: "1b", tr: "start", why: "開局步行，開始環視找車" },
-        { to: "1c", tr: "advance", why: "掃到路邊轎車，驗證可賣且無阻隔" },
-        { to: "2a", tr: "advance", why: "鎖定目標 3D 座標，調整 R 視角對準" },
-        { to: "2b", tr: "advance", why: "目標在中央，3 訊號閉環測距逼近" },
-        { to: "2c", tr: "advance", why: "走到 ≤2.2m，轉身面向駕駛座車門" },
-        { to: "3a", tr: "advance", why: "貼門到位，按 △ 觸發上車" },
-        { to: "3c", tr: "advance", why: "車門上鎖出現 (R) 環 → 硬鎖跑完勾鎖" },
-        { to: "3b", tr: "advance", why: "圓環填滿解鎖開門，進艙確認入座" },
-        { to: "4a", tr: "advance", why: "GPU 確認入座且引擎著 → 先開離現場" },
-        { to: "4b", tr: "advance", why: "拉開距離 → OPTIONS 開暫停選單進地圖" },
-        { to: "4c", tr: "advance", why: "進地圖頁 → 讀右上車卡確認售價可賣" },
-        { to: "4d", tr: "advance", why: "確認可賣 → 游標鎖定最近噴漆店設點" },
-        { to: "4e", tr: "advance", why: "藍線 GPS 設妥 → 關圖回駕駛" },
-        { to: "5a", tr: "advance", why: "馬路巡航（連續油門 0.34~0.68 敢開繞車）" },
-        { to: "6a", tr: "advance", why: "進入噴漆店 ≤20m → 對準店門連滾進庫" },
-        { to: "6b", tr: "advance", why: "觸發店內選單 → 下按 3 格→✕出售" },
-        { to: "6c", tr: "advance", why: "現金入帳成交！清空記憶準備下一台" },
-        { to: "1b", tr: "advance", why: "回到 1b 找第二台車衝雙賣" }
+        { to: "1b", tr: "start", why: "開局步行，開始環視找車", stack: ["1b"] },
+        { to: "1c", tr: "advance", why: "掃到路邊轎車，驗證可賣且無阻隔", stack: ["1c"] },
+        { to: "2a", tr: "advance", why: "鎖定目標 3D 座標，調整 R 視角對準", stack: ["2a"] },
+        { to: "2b", tr: "advance", why: "目標在中央，3 訊號閉環測距逼近", stack: ["2b"] },
+        { to: "2c", tr: "advance", why: "走到 ≤2.2m，轉身面向駕駛座車門", stack: ["2c"] },
+        { to: "3a", tr: "advance", why: "貼門到位，按 △ 觸發上車", stack: ["3a"] },
+        { to: "3c", tr: "advance", why: "車門上鎖出現 (R) 環 → 硬鎖跑完勾鎖", stack: ["3c"] },
+        { to: "3b", tr: "advance", why: "圓環填滿解鎖開門，進艙確認入座", stack: ["3b"] },
+        { to: "4a", tr: "advance", why: "GPU 確認入座且引擎著 → 先開離現場", stack: ["4a"] },
+        { to: "4b", tr: "advance", why: "拉開距離 → OPTIONS 開暫停選單進地圖", stack: ["4b"] },
+        { to: "4c", tr: "advance", why: "進地圖頁 → 讀右上車卡確認售價可賣", stack: ["4c"] },
+        { to: "4d", tr: "advance", why: "確認可賣 → 游標鎖定最近噴漆店設點", stack: ["4d"] },
+        { to: "4e", tr: "advance", why: "藍線 GPS 設妥 → 關圖回駕駛", stack: ["4e"] },
+        { to: "5a", tr: "advance", why: "馬路巡航（連續油門 0.34~0.68 敢開繞車）", stack: ["5a"] },
+        { to: "6a", tr: "advance", why: "進入噴漆店 ≤20m → 鎖定店門方向連滾進庫", stack: ["6a"] },
+        { to: "6b", tr: "advance", why: "觸發店內選單 → 下按 3 格→✕出售", stack: ["6b"] },
+        { to: "6c", tr: "advance", why: "現金入帳成交！清空記憶準備下一台", stack: ["6c"] },
+        { to: "1b", tr: "advance", why: "回到 1b 找第二台車衝雙賣", stack: ["1b"] }
       ],
       lockfail: [
-        { to: "1b", tr: "start", why: "步行環視找車" },
-        { to: "1c", tr: "advance", why: "鎖定候選車 A" },
-        { to: "2a", tr: "advance", why: "視角對準車 A" },
-        { to: "2b", tr: "advance", why: "逼近車 A 車門" },
-        { to: "2c", tr: "advance", why: "≤2.2m 貼門到位" },
-        { to: "3a", tr: "advance", why: "按 △ 觸發上車" },
-        { to: "3c", tr: "advance", why: "進入硬鎖勾車鎖（跑滿完整週期）" },
-        { to: "3f", tr: "retreat", why: "異常：勾鎖逾時失敗 → 走唯一退路 3f（禁回 2！）" },
-        { to: "1b", tr: "advance", why: "○ 取消鎖具 + 黑名單車 A 30s + 拉開 1.2s → 硬回 1b 找新車 B" },
-        { to: "1c", tr: "advance", why: "自動跳過黑名單車 A，鎖定新車 B" },
-        { to: "2a", tr: "advance", why: "轉向新車 B 順利推進" }
+        { to: "1b", tr: "start", why: "步行環視找車", stack: ["1b"] },
+        { to: "1c", tr: "advance", why: "鎖定候選車 A", stack: ["1c"] },
+        { to: "2a", tr: "advance", why: "視角對準車 A", stack: ["2a"] },
+        { to: "2b", tr: "advance", why: "逼近車 A 車門", stack: ["2b"] },
+        { to: "2c", tr: "advance", why: "≤2.2m 貼門到位", stack: ["2c"] },
+        { to: "3a", tr: "advance", why: "按 △ 觸發上車", stack: ["3a"] },
+        { to: "3c", tr: "advance", why: "進入硬鎖勾車鎖（跑滿完整週期）", stack: ["3c"] },
+        { to: "3f", tr: "retreat", why: "異常：勾鎖逾時失敗 → 走唯一退路 3f（禁回 2！）", stack: ["3f"] },
+        { to: "1b", tr: "advance", why: "○ 取消鎖具 + 黑名單車 A 30s + 拉開 1.2s → 硬回 1b 找新車 B", stack: ["1b"] },
+        { to: "1c", tr: "advance", why: "自動跳過黑名單車 A，鎖定新車 B", stack: ["1c"] },
+        { to: "2a", tr: "advance", why: "轉向新車 B 順利推進", stack: ["2a"] }
       ],
       fence: [
-        { to: "4e", tr: "start", why: "停車場內設好 GPS 回到駕駛" },
-        { to: "5a", tr: "advance", why: "開始依藍線 GPS 赴店（藍線直穿欄杆）" },
-        { to: "5c", tr: "retreat", why: "第 1 次頂到欄杆 1.1s → GPU physStuckPushing 觸發單向倒車" },
-        { to: "5a", tr: "advance", why: "倒車轉出回到 5a，但藍線又把車拉回欄杆" },
-        { to: "5c", tr: "retreat", why: "第 2 次頂到欄杆 → 升級單向長倒車（2.1s, lx=±0.85）" },
-        { to: "5b", tr: "advance", why: "連卡 2 次 → 切入「先上馬路」，暫時把穿欄杆 GPS 歸零！" },
-        { to: "5a", tr: "advance", why: "沿開闊出口開上大馬路穩定 1.5s → 接回藍線 GPS 全速赴店" },
-        { to: "6a", tr: "advance", why: "抵達噴漆店 ≤20m → 直衝進庫" }
+        { to: "4e", tr: "start", why: "停車場內設好 GPS 回到駕駛", stack: ["4e"], retTo: "", tried: [] },
+        { to: "5a", tr: "advance", why: "依藍線 GPS 赴店（藍線直穿欄杆轉角）", stack: ["5a"], retTo: "", tried: [] },
+        { to: "5c-0", tr: "retreat", why: "GPU physStuckPushing 觸發 → Push 脫困診斷中樞 5c-0", stack: ["5a", "5c-0"], retTo: "5a", tried: [] },
+        { to: "5c-3", tr: "advance", why: "診斷為內角勾柱 → 派發劇本 5c-3 內角脫鉤", stack: ["5a", "5c-0", "5c-3"], retTo: "5a", tried: [] },
+        { to: "5c-0", tr: "retreat", why: "5c-3 沒效！標記已試 ⊘ 並退回 5c-0 換招", stack: ["5a", "5c-0"], retTo: "5a", tried: ["5c-3"],
+          loop: { active: true, pattern: "5c-0↔5c-3", count: 3, windowSec: 12.0 } },
+        { to: "5c-4", tr: "advance", why: "自動避開已試 5c-3，升級派發 5c-4 三點調頭（長倒車）", stack: ["5a", "5c-0", "5c-4"], retTo: "5a", tried: ["5c-3"] },
+        { to: "5b", tr: "advance", why: "連卡 2 次 → 切入「先上馬路」，暫把穿牆 GPS 歸零！", stack: ["5b"], retTo: "", tried: ["5c-3", "5c-4"] },
+        { to: "5a", tr: "advance", why: "開上大馬路穩定 1.5s → Pop 返航 5a 全速赴店", stack: ["5a"], retTo: "", tried: [] },
+        { to: "6a", tr: "advance", why: "抵達噴漆店 ≤20m → 鎖定店門方向連滾進庫", stack: ["6a"], retTo: "", tried: [] }
       ]
     };
 
-    const BOX_W = 156, BOX_H = 44, ROW_H = 56, TOP_Y = 44;
+    const BOX_H = 44, ROW_H = 56, TOP_Y = 44;
     let liveMode = true;
     let followLive = true;
     let activeCode = "";
@@ -13715,15 +13847,49 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
     let completedSet = new Set();
     let traceLog = [];
     let liveReason = "";
+    let liveCallStack = [];
+    let liveReturnTo = "";
+    let liveDepth = 0;
+    let liveTriedPlaybooks = [];
+    let liveLoopAlert = null;
+    let liveHotspots = null;
     let playTimer = null;
     let pollInFlight = false;
 
-    function getNode(code) { return NODES[code] || INT_NODES[code] || NODES["1b"]; }
+    function normCode(raw) {
+      const s = String(raw || "").trim();
+      if (s === "5c") return "5c-0";
+      return s;
+    }
+
+    function safeCode(raw) {
+      const c = normCode(raw);
+      return (NODES[c] || INT_NODES[c]) ? c : "";
+    }
+
+    function getNode(code) {
+      const c = normCode(code);
+      return NODES[c] || INT_NODES[c] || NODES["1b"];
+    }
 
     function nodePos(code) {
-      const n = NODES[code];
+      const c = normCode(code);
+      const n = NODES[c];
       const st = STAGE_META[n.p - 1];
-      return { x: st.x, y: TOP_Y + n.row * ROW_H, cx: st.x + BOX_W / 2, cy: TOP_Y + n.row * ROW_H + BOX_H / 2 };
+      if (c === "5a") return { x: st.x, y: 44, w: st.w, h: 42, cx: st.x + st.w / 2, cy: 65 };
+      if (c === "5b") return { x: st.x, y: 94, w: st.w, h: 42, cx: st.x + st.w / 2, cy: 115 };
+      if (c === "5c-0") return { x: st.x + 6, y: 152, w: st.w - 12, h: 38, cx: st.x + st.w / 2, cy: 171 };
+      if (n.kind === "pb") {
+        const col = n.pbIdx % 2;
+        const row = Math.floor(n.pbIdx / 2);
+        const w = 129, h = 38;
+        const x = st.x + 6 + col * 137;
+        const y = 212 + row * 44;
+        return { x, y, w, h, cx: x + w / 2, cy: y + h / 2 };
+      }
+      if (c === "5d") return { x: st.x, y: 356, w: st.w, h: 42, cx: st.x + st.w / 2, cy: 377 };
+      const y = TOP_Y + n.row * ROW_H;
+      return { x: st.x, y, w: st.w, h: BOX_H, cx: st.x + st.w / 2, cy: y + BOX_H / 2 };
     }
 
     const ALL_EDGES = (() => {
@@ -13739,36 +13905,149 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
       const a = nodePos(from), b = nodePos(to);
       const na = NODES[from], nb = NODES[to];
       if (from === "6c" && to === "1b") {
-        return `M ${a.x + BOX_W} ${a.cy} C ${a.x + BOX_W + 24} ${a.cy}, 1112 14, 560 14 C 240 14, 8 24, ${b.x} ${b.cy}`;
+        return `M ${a.x + a.w} ${a.cy} C ${a.x + a.w + 18} ${a.cy}, 1192 12, 600 12 C 260 12, 6 22, ${b.x} ${b.cy}`;
       }
       if ((from === "3f" || from === "4c" || from === "5d") && to === "1b") {
-        const busY = from === "3f" ? 404 : (from === "4c" ? 414 : 422);
-        return `M ${a.cx} ${a.y + BOX_H} L ${a.cx} ${busY} L ${b.x - 10} ${busY} L ${b.x - 10} ${b.cy} L ${b.x} ${b.cy}`;
+        const busY = from === "3f" ? 426 : (from === "4c" ? 440 : 454);
+        return `M ${a.cx} ${a.y + a.h} L ${a.cx} ${busY} L ${b.x - 10} ${busY} L ${b.x - 10} ${b.cy} L ${b.x} ${b.cy}`;
+      }
+      // Internal 5c-0 <-> 5c-1..5c-6 edges kept clean inside Stage 5 cluster
+      if (from === "5c-0" && nb.kind === "pb") {
+        return `M ${a.cx} ${a.y + a.h} Q ${a.cx} ${b.y - 6}, ${b.cx} ${b.y}`;
+      }
+      if (na.kind === "pb" && to === "5c-0") {
+        const sideX = (na.pbIdx % 2 === 0) ? (a.x - 4) : (a.x + a.w + 4);
+        const ex = (na.pbIdx % 2 === 0) ? (b.x + 8) : (b.x + b.w - 8);
+        return `M ${(na.pbIdx % 2 === 0) ? a.x : (a.x + a.w)} ${a.cy} C ${sideX} ${a.cy}, ${sideX} ${b.cy}, ${ex} ${b.cy}`;
+      }
+      if (na.kind === "pb" && to === "5a") {
+        const edgeX = (na.pbIdx % 2 === 0) ? 704 : 998;
+        const sx = (na.pbIdx % 2 === 0) ? a.x : (a.x + a.w);
+        const ex = (na.pbIdx % 2 === 0) ? b.x : (b.x + b.w);
+        return `M ${sx} ${a.cy} C ${edgeX} ${a.cy}, ${edgeX} ${b.cy}, ${ex} ${b.cy}`;
       }
       if (na.p === nb.p) {
-        if (nb.row === na.row + 1) return `M ${a.cx} ${a.y + BOX_H} L ${b.cx} ${b.y}`;
-        const sideX = kind === "adv" ? a.x + BOX_W + 10 : a.x - 10;
-        const sx = kind === "adv" ? a.x + BOX_W : a.x;
-        const ex = kind === "adv" ? b.x + BOX_W : b.x;
+        if (na.row !== undefined && nb.row !== undefined && nb.row === na.row + 1) {
+          return `M ${a.cx} ${a.y + a.h} L ${b.cx} ${b.y}`;
+        }
+        const sideX = kind === "adv" ? a.x + a.w + 10 : a.x - 10;
+        const sx = kind === "adv" ? a.x + a.w : a.x;
+        const ex = kind === "adv" ? b.x + b.w : b.x;
         return `M ${sx} ${a.cy} C ${sideX} ${a.cy}, ${sideX} ${b.cy}, ${ex} ${b.cy}`;
       }
       if (nb.p > na.p) {
-        const midX = (a.x + BOX_W + b.x) / 2;
-        return `M ${a.x + BOX_W} ${a.cy} C ${midX} ${a.cy}, ${midX} ${b.cy}, ${b.x} ${b.cy}`;
+        const midX = (a.x + a.w + b.x) / 2;
+        return `M ${a.x + a.w} ${a.cy} C ${midX} ${a.cy}, ${midX} ${b.cy}, ${b.x} ${b.cy}`;
       }
-      const midX = (a.x + b.x + BOX_W) / 2;
+      const midX = (a.x + b.x + b.w) / 2;
       const liftY = Math.min(a.cy, b.cy) - 18;
-      return `M ${a.x} ${a.cy} Q ${midX} ${liftY}, ${b.x + BOX_W} ${b.cy}`;
+      return `M ${a.x} ${a.cy} Q ${midX} ${liftY}, ${b.x + b.w} ${b.cy}`;
     }
 
     function esc(s) {
       return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
     }
 
+    function renderCallStackAndLoop() {
+      const stack = (liveCallStack && liveCallStack.length) ? liveCallStack : (activeCode ? [activeCode] : []);
+      const chipsEl = document.getElementById("cs-chips");
+      if (!stack.length) {
+        chipsEl.innerHTML = `<span style="color:var(--muted);">待命中（無活躍呼叫堆疊）</span>`;
+      } else {
+        chipsEl.innerHTML = stack.map((raw, i) => {
+          const c = safeCode(raw);
+          const lbl = c ? `${c} ${getNode(c).name}` : esc(raw);
+          const isTop = (i === stack.length - 1);
+          const sep = i > 0 ? `<span style="color:var(--muted);font-weight:800;">›</span>` : "";
+          const clickAttr = c ? `onclick="inspectNode('${c}')"` : "";
+          return `${sep}<button class="cs-chip ${isTop ? 'top' : ''}" ${clickAttr}>${esc(lbl)}</button>`;
+        }).join("");
+      }
+      const retEl = document.getElementById("cs-return");
+      const retClean = safeCode(liveReturnTo);
+      if (retClean) {
+        retEl.textContent = `→ 返 ${retClean}`;
+        retEl.style.display = "inline-flex";
+      } else {
+        retEl.style.display = "none";
+      }
+      const depthNum = liveDepth || stack.length;
+      document.getElementById("cs-depth").textContent = depthNum > 0 ? `深度 ${depthNum}` : "";
+
+      const triedWrap = document.getElementById("cs-tried-wrap");
+      const triedChips = document.getElementById("cs-tried-chips");
+      const cleanTried = (liveTriedPlaybooks || []).map(safeCode).filter(Boolean);
+      if (cleanTried.length > 0) {
+        triedWrap.style.display = "flex";
+        triedChips.innerHTML = cleanTried.map(c =>
+          `<button class="cs-tried" onclick="inspectNode('${c}')">${c} ${esc(getNode(c).name)}</button>`
+        ).join("");
+      } else {
+        triedWrap.style.display = "none";
+        triedChips.innerHTML = "";
+      }
+
+      const loopEl = document.getElementById("loop-alert-banner");
+      if (liveLoopAlert && liveLoopAlert.active) {
+        const pat = String(liveLoopAlert.pattern || "反覆震盪");
+        const cnt = Number(liveLoopAlert.count || 0);
+        const win = Number(liveLoopAlert.windowSec || 0);
+        document.getElementById("loop-alert-text").textContent = `🔴 LOOP_ALERT 偵測到高頻震盪迴圈：${pat}`;
+        document.getElementById("loop-alert-meta").textContent =
+          (cnt > 0 ? `×${cnt} 次` : "") + (win > 0 ? ` / ${win.toFixed(1)}s 視窗` : "");
+        loopEl.classList.add("show");
+      } else {
+        loopEl.classList.remove("show");
+      }
+    }
+
+    function renderHotspots() {
+      const hs = liveHotspots;
+      const ticksEl = document.getElementById("hotspot-ticks");
+      const listEl = document.getElementById("hotspot-list");
+      const totalTicks = hs ? Number(hs.totalTicks || 0) : 0;
+      ticksEl.textContent = `${totalTicks} ticks`;
+      const topStates = (hs && Array.isArray(hs.topStates)) ? hs.topStates : [];
+      const topEdges = (hs && Array.isArray(hs.topEdges)) ? hs.topEdges : [];
+      if (!topStates.length && !topEdges.length) {
+        listEl.innerHTML = `<div style="color:var(--muted);font-size:11.5px;padding:8px 2px;">尚無熱點統計。AI 運行後會即時統計耗時佔比最高的子狀態與反覆退回邊，協助定位瓶頸與卡死迴圈。</div>`;
+        return;
+      }
+      let html = topStates.slice(0, 6).map(row => {
+        const c = safeCode(row.code);
+        const label = row.label || (c ? getNode(c).name : "");
+        const pct = Math.max(0, Math.min(100, Number(row.pct || 0)));
+        const hits = Number(row.hits || 0);
+        const retreats = Number(row.retreats || 0);
+        const retColor = retreats >= 3 ? "var(--error)" : "var(--success)";
+        const clickAttr = c ? `onclick="inspectNode('${c}')"` : "";
+        return `<div class="hs-row" ${clickAttr}>
+          <div class="hs-top">
+            <span><b class="mono" style="color:var(--primary);">${esc(c || row.code)}</b> ${esc(label)}</span>
+            <span class="mono" style="font-weight:800;color:${retColor};">${pct.toFixed(1)}% · ${hits}次 · ↩${retreats}</span>
+          </div>
+          <div class="hs-bar-bg"><div class="hs-bar-fill" style="width:${pct.toFixed(1)}%;"></div></div>
+        </div>`;
+      }).join("");
+      if (topEdges.length) {
+        html += `<div class="hs-edges"><span style="color:var(--muted);font-size:10.5px;width:100%;">高頻切換邊 (Top Edges):</span>` +
+          topEdges.slice(0, 6).map(e => {
+            const f = safeCode(e.from) || String(e.from || "");
+            const t = safeCode(e.to) || String(e.to || "");
+            const cnt = Number(e.count || 0);
+            return `<span class="hs-edge-pill">${esc(f)} → ${esc(t)} ×${cnt}</span>`;
+          }).join("") + `</div>`;
+      }
+      listEl.innerHTML = html;
+    }
+
     function renderAll() {
-      const focusCode = (activeCode && NODES[activeCode]) ? activeCode : (NODES[inspectedCode] ? inspectedCode : "1b");
       const curPhase = (activeCode && NODES[activeCode]) ? NODES[activeCode].p : ((activeCode && INT_NODES[activeCode]) ? 0 : getNode(inspectedCode).p);
       const completedPhases = new Set([...completedSet].filter(c => NODES[c]).map(c => NODES[c].p));
+      const triedSet = new Set((liveTriedPlaybooks || []).map(safeCode).filter(Boolean));
+
+      renderCallStackAndLoop();
+      renderHotspots();
 
       // 1. Stage Stepper
       document.getElementById("stage-stepper").innerHTML = STAGE_META.map(s => {
@@ -13776,13 +14055,13 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
         const isDone = !isCur && completedPhases.has(s.p);
         const cls = isCur ? "cur" : (isDone ? "done" : "");
         const icon = isCur ? "●" : (isDone ? "✓" : "○");
-        return `<div class="step-cell ${cls}">${icon} ${s.title}</div>`;
+        return `<div class="step-cell ${cls}">${icon} ${esc(s.title)}</div>`;
       }).join("");
 
       // 2. Global Interrupt Chips
       document.getElementById("int-chips").innerHTML = Object.entries(INT_NODES).map(([code, n]) => {
         const cls = (activeCode === code) ? "active" : (inspectedCode === code ? "sel" : "");
-        return `<button class="int-chip ${cls}" onclick="inspectNode('${code}')">${activeCode === code ? "⚡ " : ""}${code} ${n.name}</button>`;
+        return `<button class="int-chip ${cls}" onclick="inspectNode('${code}')">${activeCode === code ? "⚡ " : ""}${code} ${esc(n.name)}</button>`;
       }).join("");
 
       // 3. SVG Graph
@@ -13804,20 +14083,26 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
 
       STAGE_META.forEach(s => {
         const isCurCol = s.p === curPhase && !!activeCode;
-        out += `<rect x="${s.x - 5}" y="22" width="${BOX_W + 10}" height="368" rx="8" fill="#09101d" opacity="0.88" stroke="${isCurCol ? 'var(--primary)' : 'var(--border)'}" stroke-width="${isCurCol ? 1.8 : 1}" />`;
-        out += `<text x="${s.x + BOX_W / 2}" y="37" text-anchor="middle" font-size="12" font-weight="800" fill="${isCurCol ? 'var(--primary)' : 'var(--muted)'}">${s.title}</text>`;
+        out += `<rect x="${s.x - 5}" y="22" width="${s.w + 10}" height="388" rx="8" fill="#09101d" opacity="0.90" stroke="${isCurCol ? 'var(--primary)' : 'var(--border)'}" stroke-width="${isCurCol ? 1.8 : 1}" />`;
+        out += `<text x="${s.x + s.w / 2}" y="37" text-anchor="middle" font-size="12" font-weight="800" fill="${isCurCol ? 'var(--primary)' : 'var(--muted)'}">${esc(s.title)}</text>`;
       });
+
+      // Stage 5 Nested Stuck Diagnostic Box (5c-0 -> 5c-1..5c-6)
+      const st5 = STAGE_META[4];
+      const in5cCluster = activeCode === "5c-0" || STUCK_PLAYBOOKS.includes(activeCode);
+      out += `<rect x="${st5.x}" y="144" width="${st5.w}" height="202" rx="8" fill="#0a101d" stroke="${in5cCluster ? 'var(--orange)' : 'rgba(251,146,60,0.42)'}" stroke-width="${in5cCluster ? 1.8 : 1.1}" stroke-dasharray="${in5cCluster ? '' : '5 3'}" />`;
+      out += `<text x="${st5.x + st5.w / 2}" y="203" text-anchor="middle" font-size="10.2" font-weight="800" fill="var(--orange)">↓ 派發劇本 · ↩ 沒效退回 5c-0 換招</text>`;
 
       ALL_EDGES.forEach(e => {
         const isFromHi = e.from === highlightCode;
         const isToHi = e.to === highlightCode;
-        const isJustWalked = lastEdge && lastEdge.from === e.from && lastEdge.to === e.to;
+        const isJustWalked = lastEdge && normCode(lastEdge.from) === e.from && normCode(lastEdge.to) === e.to;
         const hi = isFromHi || isToHi || isJustWalked;
         const stroke = isJustWalked ? "var(--primary)" : (e.kind === "adv" ? "var(--success)" : "var(--error)");
         const marker = isJustWalked ? "url(#m-cur)" : (e.kind === "adv" ? "url(#m-adv)" : "url(#m-ret)");
         const dash = e.kind === "ret" ? 'stroke-dasharray="5 3"' : "";
-        const op = hi ? 0.95 : 0.14;
-        const sw = isJustWalked ? 3.2 : (isFromHi ? 2.2 : (isToHi ? 1.6 : 1.1));
+        const op = hi ? 0.95 : 0.11;
+        const sw = isJustWalked ? 3.0 : (isFromHi ? 2.0 : (isToHi ? 1.5 : 1.0));
         out += `<path class="edge-path" d="${edgePathD(e.from, e.to, e.kind)}" fill="none" stroke="${stroke}" stroke-width="${sw}" ${dash} opacity="${op}" marker-end="${marker}" />`;
       });
 
@@ -13825,26 +14110,37 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
       Object.entries(NODES).forEach(([code, n]) => {
         const pos = nodePos(code);
         const isCur = (code === activeCode);
+        const isTried = !isCur && triedSet.has(code);
         const isInsp = (code === inspectedCode && !isCur);
-        const isDone = !isCur && completedSet.has(code);
+        const isDone = !isCur && !isTried && completedSet.has(code);
         const isNextAdv = hiNode.adv.some(a => a.to === code);
         const isNextRet = hiNode.ret.some(r => r.to === code);
 
-        let stroke = "var(--border)", sw = 1.2, fill = "var(--card-hi)", badgeBg = "#0a1220", badgeFg = "var(--fg)";
-        if (isCur) { stroke = "var(--primary)"; sw = 2.8; fill = "#0c2538"; badgeBg = "var(--primary)"; badgeFg = "var(--primary-fg)"; }
-        else if (isDone) { stroke = "var(--success)"; sw = 1.9; fill = "#092116"; badgeBg = "var(--success)"; badgeFg = "#04210f"; }
+        let stroke = "var(--border)", sw = 1.2, fill = "var(--card-hi)", badgeBg = "#0a1220", badgeFg = "var(--fg)", dashAttr = "";
+        if (isCur) { stroke = "var(--primary)"; sw = 2.6; fill = "#0c2538"; badgeBg = "var(--primary)"; badgeFg = "var(--primary-fg)"; }
+        else if (isTried) { stroke = "var(--orange)"; sw = 1.5; fill = "#1a1312"; badgeBg = "#431407"; badgeFg = "#fdba74"; dashAttr = 'stroke-dasharray="4 2"'; }
+        else if (isDone) { stroke = "var(--success)"; sw = 1.8; fill = "#092116"; badgeBg = "var(--success)"; badgeFg = "#04210f"; }
         else if (isInsp) { stroke = "var(--warning)"; sw = 2.0; }
-        else if (isNextAdv) { stroke = "var(--success)"; sw = 1.6; }
-        else if (isNextRet) { stroke = "var(--error)"; sw = 1.6; }
+        else if (isNextAdv) { stroke = "var(--success)"; sw = 1.5; }
+        else if (isNextRet) { stroke = "var(--error)"; sw = 1.5; }
 
-        const mark = isCur ? "●" : (isDone ? "✓" : "");
+        const mark = isCur ? "●" : (isTried ? "⊘" : (isDone ? "✓" : ""));
+        const markColor = isCur ? "var(--primary)" : (isTried ? "var(--orange)" : "var(--success)");
+        const badgeW = code.length >= 4 ? 36 : 26;
+        const nameX = pos.x + 6 + badgeW + 5;
+        const nameFont = n.kind === "pb" ? 10.6 : 11.4;
+        const shortFont = n.kind === "pb" ? 9.6 : 10.5;
+        const nameY = n.kind === "pb" || code === "5c-0" ? (pos.y + 17) : (pos.y + 19);
+        const shortY = n.kind === "pb" || code === "5c-0" ? (pos.y + 32) : (pos.y + 37);
+        const nameStyle = isTried ? 'text-decoration="line-through" opacity="0.58"' : "";
+
         out += `<g class="node-g" onclick="inspectNode('${code}')">
-          <rect class="box ${isCur ? 'active-pulse' : ''}" x="${pos.x}" y="${pos.y}" width="${BOX_W}" height="${BOX_H}" rx="7" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />
-          <rect x="${pos.x + 6}" y="${pos.y + 6}" width="26" height="17" rx="4" fill="${badgeBg}" />
-          <text x="${pos.x + 19}" y="${pos.y + 18}" text-anchor="middle" font-size="11.5" font-family="monospace" font-weight="800" fill="${badgeFg}">${code}</text>
-          <text x="${pos.x + 37}" y="${pos.y + 19}" font-size="11.5" font-weight="700" fill="var(--fg)">${n.name}</text>
-          <text x="${pos.x + 8}" y="${pos.y + 37}" font-size="10.8" fill="var(--muted)">${n.short}</text>
-          ${mark ? `<text x="${pos.x + BOX_W - 9}" y="${pos.y + 19}" text-anchor="end" font-size="12" font-weight="900" fill="${isCur ? 'var(--primary)' : 'var(--success)'}">${mark}</text>` : ""}
+          <rect class="box ${isCur ? 'active-pulse' : ''}" x="${pos.x}" y="${pos.y}" width="${pos.w}" height="${pos.h}" rx="6.5" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" ${dashAttr} />
+          <rect x="${pos.x + 5}" y="${pos.y + 5}" width="${badgeW}" height="16" rx="4" fill="${badgeBg}" />
+          <text x="${pos.x + 5 + badgeW / 2}" y="${pos.y + 16.5}" text-anchor="middle" font-size="${code.length >= 4 ? 10.2 : 11.2}" font-family="monospace" font-weight="800" fill="${badgeFg}">${code}</text>
+          <text x="${nameX}" y="${nameY}" font-size="${nameFont}" font-weight="700" fill="var(--fg)" ${nameStyle}>${esc(n.name)}</text>
+          <text x="${pos.x + 7}" y="${shortY}" font-size="${shortFont}" fill="var(--muted)" ${isTried ? 'opacity="0.55"' : ''}>${esc(n.short)}</text>
+          ${mark ? `<text x="${pos.x + pos.w - 7}" y="${nameY}" text-anchor="end" font-size="11.5" font-weight="900" fill="${markColor}">${mark}</text>` : ""}
         </g>`;
       });
 
@@ -13862,20 +14158,24 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
 
       const btns = [];
       (cur.adv || []).forEach(a => {
-        const fn = liveMode ? `inspectNode('${a.to}')` : `walkDemo('${a.to}','advance','${esc(a.why)}')`;
-        btns.push(`<button onclick="${fn}" class="walk-btn" style="border-color:var(--success);color:var(--success);">前進 → ${a.to} (${esc(a.why)})</button>`);
+        const tgt = safeCode(a.to);
+        if (!tgt) return;
+        const fn = liveMode ? `inspectNode('${tgt}')` : `walkDemo('${tgt}','advance','${esc(a.why)}')`;
+        btns.push(`<button onclick="${fn}" class="walk-btn" style="border-color:var(--success);color:var(--success);">前進 → ${tgt} (${esc(a.why)})</button>`);
       });
       (cur.ret || []).forEach(r => {
-        const fn = liveMode ? `inspectNode('${r.to}')` : `walkDemo('${r.to}','retreat','${esc(r.why)}')`;
-        btns.push(`<button onclick="${fn}" class="walk-btn" style="border-color:var(--error);color:var(--error);">退回 ↩ ${r.to} (${esc(r.why)})</button>`);
+        const tgt = safeCode(r.to);
+        if (!tgt) return;
+        const fn = liveMode ? `inspectNode('${tgt}')` : `walkDemo('${tgt}','retreat','${esc(r.why)}')`;
+        btns.push(`<button onclick="${fn}" class="walk-btn" style="border-color:var(--error);color:var(--error);">退回 ↩ ${tgt} (${esc(r.why)})</button>`);
       });
       document.getElementById("ins-walk-btns").innerHTML = btns.join("");
 
-      // 5. Trace Log
+      // 5. Trace Log (64-step ring)
       document.getElementById("trace-count").textContent = `${traceLog.length} 步 · ✓${completedSet.size}`;
       const list = document.getElementById("trace-list");
       if (!traceLog.length) {
-        list.innerHTML = `<div style="color:var(--muted);font-size:11.5px;padding:8px 2px;">尚無切換紀錄。啟動 AI 後，PS5 實機每次子狀態推進 / 退回 / 中斷會即時顯示於此。</div>`;
+        list.innerHTML = `<div style="color:var(--muted);font-size:11.5px;padding:8px 2px;">尚無切換紀錄。啟動 AI 後，PS5 實機每次子狀態推進 / 退回 / 中斷（最多保留 64 步）會即時顯示於此。</div>`;
       } else {
         list.innerHTML = traceLog.slice().reverse().map((item, idx) => {
           const stepNo = traceLog.length - idx;
@@ -13884,9 +14184,13 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
           const isInt = tr === "interrupt";
           const col = isInt ? "var(--warning)" : (isRet ? "var(--error)" : (tr === "advance" ? "var(--success)" : "var(--primary)"));
           const lbl = isInt ? "中斷" : (isRet ? "退回" : (tr === "advance" ? "前進" : "起點"));
-          const arrow = item.from ? `${esc(item.from)} ${isRet ? "↩" : (isInt ? "⚡" : "→")} ${esc(item.to)}` : `起點 ${esc(item.to)}`;
+          const fromC = normCode(item.from);
+          const toC = normCode(item.to);
+          const safeTo = safeCode(toC);
+          const arrow = fromC ? `${esc(fromC)} ${isRet ? "↩" : (isInt ? "⚡" : "→")} ${esc(toC)}` : `起點 ${esc(toC)}`;
           const why = item.reason || item.why || "";
-          return `<div class="trace-item" onclick="inspectNode('${esc(item.to)}')" style="cursor:pointer;">
+          const clickAttr = safeTo ? `onclick="inspectNode('${safeTo}')"` : "";
+          return `<div class="trace-item" ${clickAttr} style="cursor:pointer;">
             <div class="trace-top">
               <span class="mono" style="font-weight:800;">#${stepNo} ${arrow}</span>
               <span class="tr-tag" style="color:${col};border-color:${col};">${lbl}</span>
@@ -13923,8 +14227,9 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
       renderAll();
     }
 
-    function inspectNode(code) {
-      if (!NODES[code] && !INT_NODES[code]) return;
+    function inspectNode(raw) {
+      const code = safeCode(raw);
+      if (!code) return;
       if (liveMode) {
         followLive = (code === activeCode);
         inspectedCode = code;
@@ -13938,18 +14243,62 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
         if (retMatch) { walkDemo(code, "retreat", retMatch.why); return; }
         activeCode = code;
         inspectedCode = code;
+        liveCallStack = [code];
+        liveDepth = 1;
         traceLog.push({ from: "", to: code, transition: "start", reason: `檢視 ${code} ${getNode(code).name}` });
         renderAll();
       }
     }
 
-    function walkDemo(target, tr, why) {
+    function walkDemo(targetRaw, tr, why) {
+      const target = safeCode(targetRaw);
+      if (!target) return;
       stopDemo();
       if (tr === "advance" && activeCode) completedSet.add(activeCode);
       traceLog.push({ from: activeCode, to: target, transition: tr, reason: why });
+      if (traceLog.length > 64) traceLog = traceLog.slice(-64);
       activeCode = target;
       inspectedCode = target;
+      liveCallStack = [target];
+      liveDepth = 1;
       renderAll();
+    }
+
+    function buildDemoHotspots(log) {
+      const counts = {};
+      const retreats = {};
+      const edges = {};
+      log.forEach(item => {
+        const t = normCode(item.to);
+        const f = normCode(item.from);
+        if (t) {
+          counts[t] = (counts[t] || 0) + 1;
+          if (item.transition === "retreat") retreats[t] = (retreats[t] || 0) + 1;
+        }
+        if (f && t) {
+          const k = `${f}|${t}`;
+          edges[k] = (edges[k] || 0) + 1;
+        }
+      });
+      const total = Object.values(counts).reduce((a, b) => a + b, 0) || 1;
+      const topStates = Object.entries(counts)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6)
+        .map(([code, hits]) => ({
+          code,
+          label: getNode(code).name,
+          hits,
+          pct: (hits * 100) / total,
+          retreats: retreats[code] || 0
+        }));
+      const topEdges = Object.entries(edges)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6)
+        .map(([k, count]) => {
+          const [from, to] = k.split("|");
+          return { from, to, count };
+        });
+      return { totalTicks: total, topStates, topEdges };
     }
 
     function startScenario(name) {
@@ -13963,20 +14312,35 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
       const seq = SCENARIOS[name];
       if (!seq || !seq.length) return;
       completedSet = new Set();
-      activeCode = seq[0].to;
-      inspectedCode = seq[0].to;
-      traceLog = [{ from: "", to: seq[0].to, transition: "start", reason: seq[0].why }];
+      const first = seq[0];
+      activeCode = normCode(first.to);
+      inspectedCode = activeCode;
+      liveCallStack = first.stack ? first.stack.slice() : [activeCode];
+      liveReturnTo = first.retTo || "";
+      liveDepth = liveCallStack.length;
+      liveTriedPlaybooks = first.tried ? first.tried.slice() : [];
+      liveLoopAlert = first.loop || null;
+      traceLog = [{ from: "", to: activeCode, transition: "start", reason: first.why }];
+      liveHotspots = buildDemoHotspots(traceLog);
       renderAll();
       let idx = 1;
       playTimer = setInterval(() => {
         if (idx >= seq.length) { stopDemo(); return; }
         const step = seq[idx++];
+        const nextCode = normCode(step.to);
         if (step.tr === "advance") completedSet.add(activeCode);
-        traceLog.push({ from: activeCode, to: step.to, transition: step.tr, reason: step.why });
-        activeCode = step.to;
-        inspectedCode = step.to;
+        traceLog.push({ from: activeCode, to: nextCode, transition: step.tr, reason: step.why });
+        if (traceLog.length > 64) traceLog = traceLog.slice(-64);
+        activeCode = nextCode;
+        inspectedCode = nextCode;
+        liveCallStack = step.stack ? step.stack.slice() : [nextCode];
+        liveReturnTo = step.retTo || "";
+        liveDepth = liveCallStack.length;
+        liveTriedPlaybooks = step.tried ? step.tried.slice() : [];
+        liveLoopAlert = step.loop || null;
+        liveHotspots = buildDemoHotspots(traceLog);
         renderAll();
-      }, 900);
+      }, 950);
     }
 
     async function pollLiveOnce() {
@@ -14002,7 +14366,7 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
 
         const h = d.hfsm;
         if (h && h.code) {
-          activeCode = String(h.code);
+          activeCode = normCode(h.code);
           const isInt = (Number(h.phase) === 0) || activeCode.toUpperCase().startsWith("INT-");
           const tr = String(h.transition || "");
           const dir = isInt ? "⚡" : (tr === "retreat" ? "↩" : (tr === "advance" ? "↗" : "●"));
@@ -14010,18 +14374,34 @@ HFSM_FLOW_HTML = r"""<!DOCTYPE html>
           hfsmPill.className = isInt ? "live-pill int" : "live-pill ok";
           liveReason = h.reason || "";
           rsnEl.textContent = liveReason ? `原因: ${liveReason}` : "";
+          const rawStack = Array.isArray(h.callStack) ? h.callStack : (Array.isArray(d.hfsmCallStack) ? d.hfsmCallStack : []);
+          liveCallStack = rawStack.map(normCode).filter(Boolean);
+          liveReturnTo = normCode(h.returnTo || d.hfsmReturnTo || "");
+          liveDepth = Number(h.depth || liveCallStack.length || 0);
+          const rawTried = Array.isArray(h.triedPlaybooks) ? h.triedPlaybooks : (Array.isArray(d.hfsmTriedPlaybooks) ? d.hfsmTriedPlaybooks : []);
+          liveTriedPlaybooks = rawTried.map(normCode).filter(Boolean);
+          liveLoopAlert = (h.loopAlert && typeof h.loopAlert === "object") ? h.loopAlert
+            : ((d.hfsmLoopAlert && typeof d.hfsmLoopAlert === "object") ? d.hfsmLoopAlert : null);
+          liveHotspots = (h.hotspots && typeof h.hotspots === "object") ? h.hotspots
+            : ((d.hfsmHotspots && typeof d.hfsmHotspots === "object") ? d.hfsmHotspots : null);
           const comp = Array.isArray(h.completedCodes) ? h.completedCodes : (Array.isArray(d.hfsmCompletedCodes) ? d.hfsmCompletedCodes : []);
-          completedSet = new Set(comp);
+          completedSet = new Set(comp.map(normCode).filter(Boolean));
           const hist = Array.isArray(h.history) ? h.history : (Array.isArray(d.hfsmHistory) ? d.hfsmHistory : []);
-          traceLog = hist;
-          if (followLive) inspectedCode = activeCode;
+          traceLog = hist.slice(-64);
+          if (followLive && safeCode(activeCode)) inspectedCode = activeCode;
         } else {
           activeCode = "";
           hfsmPill.textContent = d.active ? "舊版 FSM（未送出 act.hfsm）" : "等待啟動 AI 進入狀態機";
           hfsmPill.className = "live-pill idle";
           rsnEl.textContent = "";
-          if (Array.isArray(d.hfsmCompletedCodes)) completedSet = new Set(d.hfsmCompletedCodes);
-          if (Array.isArray(d.hfsmHistory)) traceLog = d.hfsmHistory;
+          liveCallStack = Array.isArray(d.hfsmCallStack) ? d.hfsmCallStack.map(normCode).filter(Boolean) : [];
+          liveReturnTo = normCode(d.hfsmReturnTo || "");
+          liveDepth = liveCallStack.length;
+          liveTriedPlaybooks = Array.isArray(d.hfsmTriedPlaybooks) ? d.hfsmTriedPlaybooks.map(normCode).filter(Boolean) : [];
+          liveLoopAlert = (d.hfsmLoopAlert && typeof d.hfsmLoopAlert === "object") ? d.hfsmLoopAlert : null;
+          liveHotspots = (d.hfsmHotspots && typeof d.hfsmHotspots === "object") ? d.hfsmHotspots : null;
+          if (Array.isArray(d.hfsmCompletedCodes)) completedSet = new Set(d.hfsmCompletedCodes.map(normCode).filter(Boolean));
+          if (Array.isArray(d.hfsmHistory)) traceLog = d.hfsmHistory.slice(-64);
         }
         renderAll();
       } catch (e) {

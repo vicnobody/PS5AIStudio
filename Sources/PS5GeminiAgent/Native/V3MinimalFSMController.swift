@@ -429,6 +429,13 @@ public final class V3MinimalFSMController {
         return h?.hfsmCompletedCodes ?? []
     }
 
+    public var hfsmHotspots: V3HFSMHotspotsSnapshot? {
+        lock.lock()
+        let h = host
+        lock.unlock()
+        return h?.hfsmHotspots
+    }
+
     /// Loads and activates the dependency-ordered JS Skill FSM bundle from `<projectDir>/config/fsm/`,
     /// reading `fsm_bundle_manifest.json` dynamically (falling back to `Self.defaultBundleFiles` if missing/invalid).
     /// Missing optional files are skipped gracefully; fails only if `entrySkill` is not registered or JS evaluation fails.
@@ -738,10 +745,14 @@ public final class V3MinimalFSMController {
         dict["recentTransitions"] = h?.recentTransitions ?? []
         let hfsmHist = h?.hfsmHistory ?? []
         let hfsmComp = h?.hfsmCompletedCodes ?? []
+        let hfsmHotspotsSnap = h?.hfsmHotspots
         if let hfsm = hfsmSnapshot {
             var hDict = hfsm.toDictionary()
             hDict["completedCodes"] = hfsmComp
             hDict["history"] = hfsmHist.map { $0.toDictionary() }
+            if let hs = hfsmHotspotsSnap {
+                hDict["hotspots"] = hs.toDictionary()
+            }
             dict["hfsm"] = hDict
             dict["hfsmPhase"] = hfsm.phase
             dict["hfsmCode"] = hfsm.code
@@ -750,12 +761,22 @@ public final class V3MinimalFSMController {
             if let a = hfsm.advanceTo { dict["hfsmAdvanceTo"] = a }
             if let t = hfsm.transition { dict["hfsmTransition"] = t }
             if let rs = hfsm.reason { dict["hfsmReason"] = rs }
+            if !hfsm.callStack.isEmpty {
+                dict["hfsmCallStack"] = hfsm.callStack
+                dict["hfsmDepth"] = hfsm.depth
+            }
+            if let rt = hfsm.returnTo { dict["hfsmReturnTo"] = rt }
+            if !hfsm.triedPlaybooks.isEmpty { dict["hfsmTriedPlaybooks"] = hfsm.triedPlaybooks }
+            if let la = hfsm.loopAlert { dict["hfsmLoopAlert"] = la.toDictionary() }
         }
         if !hfsmComp.isEmpty {
             dict["hfsmCompletedCodes"] = hfsmComp
         }
         if !hfsmHist.isEmpty {
             dict["hfsmHistory"] = hfsmHist.map { $0.toDictionary() }
+        }
+        if let hs = hfsmHotspotsSnap {
+            dict["hfsmHotspots"] = hs.toDictionary()
         }
         if let sm = h?.spatialMemoryStats, !sm.isEmpty {
             dict["spatialMemory"] = sm

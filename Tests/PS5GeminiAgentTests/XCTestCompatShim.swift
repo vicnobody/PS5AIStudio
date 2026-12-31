@@ -249,6 +249,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func fsm_v38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() throws {
         try runSkipping { try V3MinimalFSMTests().testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() }
     }
+    @Test func fsm_v38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots() throws {
+        try runSkipping { try V3MinimalFSMTests().testV38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots() }
+    }
 
     // WorldModelV40Tests (V4.0 + V5.0 JEPA Multi-Gen Engine Contract)
     @Test func v40_engineResolutionAndSafeAutoFallbackMatrix() throws {
@@ -473,6 +476,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func bev38l_e329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto() throws {
         try runSkipping { try V3DynamicTruthTests().testV38lE329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto() }
     }
+    @Test func bev38n_e331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold() throws {
+        try runSkipping { try V3DynamicTruthTests().testV38nE331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold() }
+    }
     @Test func bev38a_exact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() throws {
         try runSkipping { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }
     }
@@ -524,6 +530,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MinimalFSMTests.testOptADrivingShieldAllScenarios", { try V3MinimalFSMTests().testOptADrivingShieldAllScenarios() }),
         ("V3MinimalFSMTests.testCallCountsAndRecentTransitionsTrackCallReturnAndLoops", { try V3MinimalFSMTests().testCallCountsAndRecentTransitionsTrackCallReturnAndLoops() }),
         ("V3MinimalFSMTests.testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback", { try V3MinimalFSMTests().testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() }),
+        ("V3MinimalFSMTests.testV38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots", { try V3MinimalFSMTests().testV38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots() }),
         ("WorldModelV40Tests.testEngineResolutionAndSafeAutoFallbackMatrix", { try WorldModelV40Tests().testEngineResolutionAndSafeAutoFallbackMatrix() }),
         ("WorldModelV40Tests.testLatentSpaceIdSafetyFuseRejectsMismatch", { try WorldModelV40Tests().testLatentSpaceIdSafetyFuseRejectsMismatch() }),
         ("WorldModelV40Tests.testPackAudioFeat8MatchesPythonShardOrderAndZeroAtZero", { WorldModelV40Tests().testPackAudioFeat8MatchesPythonShardOrderAndZeroAtZero() }),
@@ -598,6 +605,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3DynamicTruthTests.testV38kOverpassFalseNadirImmunity", { try V3DynamicTruthTests().testV38kOverpassFalseNadirImmunity() }),
         ("V3DynamicTruthTests.testV38kOnFootL2AimImmunityAndMinimalFSMDynamicTruthBridgeParity", { try V3DynamicTruthTests().testV38kOnFootL2AimImmunityAndMinimalFSMDynamicTruthBridgeParity() }),
         ("V3DynamicTruthTests.testV38lE329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto", { try V3DynamicTruthTests().testV38lE329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto() }),
+        ("V3DynamicTruthTests.testV38nE331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold", { try V3DynamicTruthTests().testV38nE331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold() }),
         ("FlashOccM4SidecarTests.testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle", { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }),
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),
@@ -696,11 +704,13 @@ public func ps5_run_offline_lint_tests() -> Int32 {
         ("V3DynamicTruthTests.testV38kOverpassFalseNadirImmunity", { try V3DynamicTruthTests().testV38kOverpassFalseNadirImmunity() }),
         ("V3DynamicTruthTests.testV38kOnFootL2AimImmunityAndMinimalFSMDynamicTruthBridgeParity", { try V3DynamicTruthTests().testV38kOnFootL2AimImmunityAndMinimalFSMDynamicTruthBridgeParity() }),
         ("V3DynamicTruthTests.testV38lE329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto", { try V3DynamicTruthTests().testV38lE329HighSpeedFalseUnseatWallPinCoverageAndDryConcreteWaterVeto() }),
+        ("V3DynamicTruthTests.testV38nE331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold", { try V3DynamicTruthTests().testV38nE331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold() }),
         ("FlashOccM4SidecarTests.testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle", { try FlashOccM4SidecarTests().testV38aExact4p5mShift4mHandoffGuardWalkedFlatInviolabilityAndEnc49NonObstacle() }),
         ("FlashOccM4SidecarTests.testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN", { try FlashOccM4SidecarTests().testV38aPureANEInferenceTimingColdStartInvarianceAndZeroNaN() }),
         ("FlashOccM4SidecarTests.testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants", { try FlashOccM4SidecarTests().testV38aEndToEndMetalBEVAndFlashOccFusionPreservesGpuP95AndInvariants() }),
         ("MinimalFSMAutoStartTests.testLoadDefaultBundleReadsManifestScriptOrderAndFallsBackCleanly", { try MinimalFSMAutoStartTests().testLoadDefaultBundleReadsManifestScriptOrderAndFallsBackCleanly() }),
         ("V3MinimalFSMTests.testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback", { try V3MinimalFSMTests().testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() }),
+        ("V3MinimalFSMTests.testV38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots", { try V3MinimalFSMTests().testV38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots() }),
         ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
         ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
     ]

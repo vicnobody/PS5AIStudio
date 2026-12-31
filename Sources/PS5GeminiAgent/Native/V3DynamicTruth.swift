@@ -365,11 +365,14 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             // BEV V3.8k (#2776 P1 #1): Require genuine `flowMag >= 0.0072` (strictly above E324 tree shimmer 0.0059;
             // NEVER let noisy `abs(fDiv)` alone bypass `flowMag < 0.0072`!).
             let pureCamPan = (abs(rx) >= 0.25 && abs(fDiv) < 0.008 && (!inp.minimapVisible || mm < 0.45))
-            // BEV V3.8k (#2781 P1 #4): Dual-modality minimap+motion corroboration for uniform-asphalt freeways & dark night roads
-            // where optical flow under-reads (`flowMag p50=0.0039, mm=7.92, mot=7.10`), while staying 100% immune to E324 shimmer
-            // (`mm<=1.85`), E326 dead-engine (`mot p95=0.22`), R3/Map fades, and right-stick camera pan!
-            let minimapRoadScroll = inp.minimapVisible && mm >= 2.5 && mot >= 2.2 && flowMag >= 0.0022 && abs(rx) < 0.25
-            let hasFlow = (flowMag >= 0.0072) || minimapRoadScroll
+            // BEV V3.8k (#2781 P1 #4) + BEV V3.8n (#2843/#2845 P0 #2):
+            // Dual-modality minimap+motion corroboration for uniform-asphalt freeways & dark night roads,
+            // EXCEPT when L5 bumper contact is locked while pushing R2 with low optical flow (tire smoke +
+            // flashing 1-star wanted minimap border, `flw < 0.015 && mm < 14.0`): NEVER let tire smoke / wanted
+            // border fake `physMoving=true`, inflate `physSpeedMps`, or reset `physStuckSec=0`!
+            let l5WallPinSmokeMask = inp.bevL5ContactLocked && r2 >= 0.20 && flowMag < 0.015 && mm < 14.0
+            let minimapRoadScroll = !l5WallPinSmokeMask && inp.minimapVisible && mm >= 2.5 && mot >= 2.2 && flowMag >= 0.0022 && abs(rx) < 0.25
+            let hasFlow = (flowMag >= 0.0072 && !l5WallPinSmokeMask) || minimapRoadScroll
             let mmOrStrongFlow: Bool = inp.minimapVisible
                 ? (mm >= 0.45 || (flowMag >= 0.022 && abs(flowYaw) < 0.35))
                 : (flowMag >= 0.0085)
@@ -417,9 +420,11 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 || (inp.egoCarVisible && egoCov >= 0.35)
                 || physEngineActive
                 || (wasSeatedInGameplay && pFoot < 0.65)
+            // BEV V3.8n (#2843/#2845 P0 #3): Tire smoke / van corner-pin dipped `egoCarCoverage` to 0.38..0.46 while
+            // protagonist remained seated in driver seat. Lower threshold to `>= 0.30` OR `bevL5ContactLocked` (still
+            // yielding cleanly whenever stationary `protagonistStandingVisible` is sustained >= 0.35s / `hardOnFootVeto`!).
             let wallPinnedCarStillVisible = alreadySeatedRunning
-                && inp.egoCarVisible
-                && egoCov >= 0.50
+                && ((inp.egoCarVisible && egoCov >= 0.30) || inp.bevL5ContactLocked)
                 && (standingVetoStreakSec < 0.35)
 
             let physSeatedInCar: Bool
@@ -439,7 +444,7 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 wasSeatedInGameplay = physSeatedInCar
             } else if wasSeatedInGameplay && inp.s1State == .onFoot {
                 let movingStillInCar = flowCorrob
-                    && (r2 >= 0.20 || inp.bevEgoMaskActiveCells >= 100 || lcVeh >= 0.12 || egoCov >= 0.50)
+                    && (r2 >= 0.20 || inp.bevEgoMaskActiveCells >= 100 || lcVeh >= 0.12 || egoCov >= 0.30)
                     && pFoot < 0.85
                 if movingStillInCar || wallPinnedCarStillVisible {
                     onFootFlickerSec = max(0.0, onFootFlickerSec - dt)
@@ -520,8 +525,8 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 engineRpmStreakSec = 0.0
                 physDeadEngineSec = 0.0
             } else if !inMenuFadeGrace && !r3RearPeekActive {
-                let strongMoveEvidence = (flowMag >= 0.012 && (!inp.minimapVisible || mm >= 1.2))
-                    || (inp.minimapVisible && mm >= 2.8 && mot >= 2.2 && flowMag >= 0.0022 && abs(rx) < 0.25)
+                let strongMoveEvidence = (flowMag >= 0.012 && !l5WallPinSmokeMask && (!inp.minimapVisible || mm >= 1.2))
+                    || (!l5WallPinSmokeMask && inp.minimapVisible && mm >= 2.8 && mot >= 2.2 && flowMag >= 0.0022 && abs(rx) < 0.25)
                 if physMoving && strongMoveEvidence && physSpeedMps >= 1.5 && r2 >= 0.15 && l2 < 0.10 {
                     engineMoveStreakSec += dt
                 } else {

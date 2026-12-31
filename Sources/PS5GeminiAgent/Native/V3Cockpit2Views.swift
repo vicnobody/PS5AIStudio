@@ -1991,7 +1991,18 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                             .minimumScaleFactor(0.72)
                     }
                     .buttonStyle(.plain)
-                    .help("點擊開啟 23 子狀態即時互動流程圖")
+                    .help("點擊開啟 35 節點即時互動流程圖")
+                    if let la = hfsm.loopAlert, la.active {
+                        Text("🔴 LOOP \(la.pattern) ×\(la.count)")
+                            .font(.system(size: 7.8, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1.2)
+                            .background(Color.red.opacity(0.36))
+                            .foregroundColor(.white)
+                            .cornerRadius(3.5)
+                            .overlay(RoundedRectangle(cornerRadius: 3.5).stroke(Color.red, lineWidth: 0.8))
+                            .lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 2)
                 Button {
@@ -2508,10 +2519,10 @@ private enum V3HFSMCatalog {
                        emit: "8.7 Hz 穩定連按 □ 掙脫（含 K5 冷卻保護）。",
                        advance: "掙脫並坐穩車內 → 立即切入 4a 開離原車主。",
                        advTargets: [("4a", "坐穩衝離"), ("1b", "脫離重找")], retTargets: []),
-        V3HFSMNodeSpec(code: "INT-4", phase: 0, name: "系統/選單保護", short: "脫離誤開頁面",
-                       detect: "偵測誤開手機/儲存遊戲/載入畫面（鐵律 #3 嚴守禁存）。",
-                       retreat: "無（立即退出異常畫面）。",
-                       emit: "按 ○ 退出非目標系統頁，絕不觸碰任何存檔列。",
+        V3HFSMNodeSpec(code: "INT-4", phase: 0, name: "硬底線防卡自癒", short: "系統/存檔頁保護",
+                       detect: "偵測誤開手機/儲存遊戲/載入畫面（鐵律 #3 嚴守禁存）或 K2/K5 硬底線保護。",
+                       retreat: "無（立即退出異常畫面並恢復可控實機）。",
+                       emit: "按 ○ 退出非目標系統頁，絕不觸碰任何存檔列，觸發自癒回位。",
                        advance: "回到實機畫面 → 依入座狀態切回 5a 或 1b。",
                        advTargets: [("5a", "車內續開"), ("1b", "步行續找")], retTargets: []),
 
@@ -2631,39 +2642,76 @@ private enum V3HFSMCatalog {
                        advance: "GPU physSeatedInCar=true → 前進 5a 馬路巡航。",
                        advTargets: [("5a", "上路跟導航")], retTargets: [("1b", "不在車內")]),
 
-        // Stage 5
+        // Stage 5 (10 nodes: 5a, 5b, 5c-0 Diagnostic Router -> 5c-1..5c-6 Escalating Playbooks, 5d)
         V3HFSMNodeSpec(code: "5a", phase: 5, name: "馬路巡航(連續控制)", short: "0.34~0.68 敢開繞車",
                        detect: "GPU physMoving / physSpeedMps / physBestOpenSteer / physBestClearM。",
-                       retreat: "physStuckPushing 1.1s → 退 5c 脫困；死引擎 4.5s → 退 5d。",
+                       retreat: "physStuckPushing 1.1s → Push 5c-0 診斷脫困；死引擎 4.5s → 退 5d。",
                        emit: "方向=0.60導航+0.40開闊；油門隨淨空與前車連續滑動 0.34↔0.68。",
                        advance: "進入噴漆店 ≤20m（destInMinimap）→ 前進 6a 連滾進庫。",
-                       advTargets: [("6a", "距噴漆店≤20m")], retTargets: [("5c", "物理卡住1.1s"), ("5d", "死引擎4.5s")]),
+                       advTargets: [("6a", "距噴漆店≤20m")], retTargets: [("5c-0", "物理卡住進診斷"), ("5d", "死引擎4.5s")]),
         V3HFSMNodeSpec(code: "5b", phase: 5, name: "先上馬路", short: "v231c 無視穿牆GPS",
                        detect: "停車場連撞欄杆 ≥2 次觸發；監控 roadFrac≥0.38、clearM≥6m、速≥4m/s。",
-                       retreat: "開出過程再度卡住 1.1s → 退 5c 升級單向倒車。",
+                       retreat: "開出過程再度卡住 1.1s → Push 5c-0 診斷升級換招。",
                        emit: "暫將穿欄杆 navSteer 歸零，100% 沿開闊道路出口上大馬路。",
                        advance: "GPU 確認已上開闊馬路穩定 1.5s → 回到 5a 接回藍線導航。",
-                       advTargets: [("5a", "已上大馬路")], retTargets: [("5c", "出口受阻")]),
-        V3HFSMNodeSpec(code: "5c", phase: 5, name: "物理卡住脫困", short: "單向升級倒車+轉出",
-                       detect: "GPU physStuckPushing=true（踩油門零速 1.1s）＋ physBestRevDir。",
-                       retreat: "引擎其實未發動 → 退 5d 點火。",
-                       emit: "鎖定單一方向升級倒車 1.35→2.1→2.6s（l2=0.50, r2=0）→ 轉出。",
-                       advance: "首次脫困 → 回 5a；連卡 ≥2 次 → 進 5b 先上馬路。",
-                       advTargets: [("5a", "單次脫困"), ("5b", "連卡2次先上馬路")], retTargets: [("5d", "死引擎")]),
-        V3HFSMNodeSpec(code: "5d", phase: 5, name: "死引擎點火/棄車", short: "4.5s→(R)·2次棄車",
-                       detect: "GPU physEngineActive=false 且 physDeadEngineSec≥4.5s。",
-                       retreat: "連續 2 次點火失敗或車淹毀 → △ 棄車退回 1b 找新車。",
-                       emit: "呼叫 3d 艙內 (R) 點火並給 2.5s 踩油門起步緩衝。",
+                       advTargets: [("5a", "已上大馬路")], retTargets: [("5c-0", "出口受阻")]),
+        V3HFSMNodeSpec(code: "5c-0", phase: 5, name: "脫困診斷中樞", short: "分類卡況·換招路由",
+                       detect: "檢視 1.5s 轉向歷史、側牆 L/R、黃色車輛佔比、四面空曠底盤架空與車身翻滾角。",
+                       retreat: "連試 ≥3 招仍無位移或確認死底盤/不可翻正 → 退 5d 棄車回 1b；連撞欄杆 → 轉 5b。",
+                       emit: "記錄 triedPlaybooks，挑選未試過的最佳劇本 Push 進入 5c-1..5c-6。",
+                       advance: "派發對應脫困劇本（5c-1..5c-6），成功即 Pop 返回 5a。",
+                       advTargets: [("5c-1", "擦牆"), ("5c-2", "車陣"), ("5c-3", "內角"), ("5c-4", "三點調頭"), ("5c-5", "卡底盤"), ("5c-6", "翻車")],
+                       retTargets: [("5b", "連撞欄杆上路"), ("5d", "3輪失敗棄車")]),
+        V3HFSMNodeSpec(code: "5c-1", phase: 5, name: "擦牆滑離", short: "Side-Scrape 反打",
+                       detect: "一側貼牆摩擦且前方仍有斜向開口；呼叫來源 5c-0。",
+                       retreat: "1.4s 無位移 → 標記已試並 ↩ 退回 5c-0 換招。",
+                       emit: "短倒拉開貼牆角度（primReverseClear）→ 朝開闊側反打滑離（primCutSteerArc）。",
+                       advance: "GPU 位移 ≥1.5m 且速度 ≥3m/s → 清空已試並 Pop 返回 5a。",
+                       advTargets: [("5a", "脫困返航")], retTargets: [("5c-0", "沒效退回換招")]),
+        V3HFSMNodeSpec(code: "5c-2", phase: 5, name: "車陣切道", short: "Traffic Box-In",
+                       detect: "前後左右被多台車輛包夾（黃色車體主導）；呼叫來源 5c-0。",
+                       retreat: "切道受阻無進度 → 標記已試並 ↩ 退回 5c-0 換招。",
+                       emit: "往空隙側短倒讓角 → 滿舵切出鄰道空隙超車（不原地頂前車）。",
+                       advance: "成功切出車陣且車速恢復 → Pop 返回 5a。",
+                       advTargets: [("5a", "切道脫困")], retTargets: [("5c-0", "沒效退回換招")]),
+        V3HFSMNodeSpec(code: "5c-3", phase: 5, name: "內角脫鉤", short: "Inside-Corner Clip",
+                       detect: "轉彎時車尾/車頭勾住內側轉角柱/花壇（lastSteerDir 同側卡死）。",
+                       retreat: "脫鉤失敗 → 標記已試並 ↩ 退回 5c-0 換招。",
+                       emit: "同向倒車脫鉤 → 先直推過轉角（primStraightPushPastCorner）再緩轉。",
+                       advance: "過角且位移 ≥1.5m → Pop 返回 5a。",
+                       advTargets: [("5a", "過角脫困")], retTargets: [("5c-0", "沒效退回換招")]),
+        V3HFSMNodeSpec(code: "5c-4", phase: 5, name: "三點調頭", short: "Outside-Wall Understeer",
+                       detect: "高速轉彎推頭撞上外側實牆/護欄（E331 c02 牆面頂死型）。",
+                       retreat: "單輪三點仍未解套 → 標記已試並 ↩ 退回 5c-0 升級（或轉 5b 先上馬路）。",
+                       emit: "單向升級長倒車 1.5→2.2s（l2=0.50, r2=0）→ 反向滿舵前打調頭轉出。",
+                       advance: "調頭完成且車速 ≥3m/s → Pop 返回 5a。",
+                       advTargets: [("5a", "調頭脫困")], retTargets: [("5c-0", "沒效退回換招")]),
+        V3HFSMNodeSpec(code: "5c-5", phase: 5, name: "卡底盤猛搖", short: "Chassis / High-Center",
+                       detect: "四面 BEV 開闊但車輪懸空/卡矮墩（R2 推空零位移）。",
+                       retreat: "猛搖仍卡死底盤 → 標記已試並 ↩ 退回 5c-0（連敗升級 5d 棄車）。",
+                       emit: "執行 primRockChassis：左右滿舵前後節奏猛搖把底盤震離矮墩。",
+                       advance: "輪胎重新抓地移動 ≥1.5m → Pop 返回 5a。",
+                       advTargets: [("5a", "震離脫困")], retTargets: [("5c-0", "沒效退回換招")]),
+        V3HFSMNodeSpec(code: "5c-6", phase: 5, name: "翻車翻正/棄車", short: "Flipped / Rollover",
+                       detect: "地平線翻轉或側躺卡死無法行駛。",
+                       retreat: "翻正失敗 → 立即 ↩ 退回 5c-0 / 5d 按 △ 棄車重找。",
+                       emit: "執行 primRollFlipRecover 左右滿舵搖正；逾時即安全退入棄車。",
+                       advance: "翻正恢復四輪著地行駛 → Pop 返回 5a。",
+                       advTargets: [("5a", "翻正續開")], retTargets: [("5c-0", "翻正失敗")]),
+        V3HFSMNodeSpec(code: "5d", phase: 5, name: "死引擎點火/棄車", short: "4.5s→(R)·棄車回1",
+                       detect: "GPU physEngineActive=false 且 physDeadEngineSec≥4.5s，或 5c-0 三輪脫困皆敗。",
+                       retreat: "連續 2 次點火失敗、車淹毀或 3 輪脫困皆敗 → △ 棄車退回 1b 找新車。",
+                       emit: "呼叫 3d 艙內 (R) 點火並給 2.5s 起步緩衝；不可救即 △ 棄車。",
                        advance: "引擎發動開始移動 → 回到 5a 赴店巡航。",
-                       advTargets: [("5a", "點火起步成功")], retTargets: [("1b", "2次失敗棄車")]),
+                       advTargets: [("5a", "點火起步成功")], retTargets: [("1b", "失敗棄車回1")]),
 
         // Stage 6
-        V3HFSMNodeSpec(code: "6a", phase: 6, name: "對準店門連滾進庫", short: "停R3·r2=0.36直進",
-                       detect: "destInMinimap 且距紅燈車庫門 ≤20m；正面中心深度暢通。",
-                       retreat: "車頭卡死門柱 1.1s → 退 5c 短倒重新對正。",
-                       emit: "停用 R3 回頭看與 5b 改道，穩踩 r2=0.34~0.38 直衝進門。",
+        V3HFSMNodeSpec(code: "6a", phase: 6, name: "對準店門連滾進庫", short: "鎖nav方向·r2進庫",
+                       detect: "destInMinimap 且距紅燈車庫門 ≤20m；嚴守 navSteer 方向不因街道反轉！",
+                       retreat: "車頭卡死門柱 1.1s → Push 5c-0 短倒重新對正。",
+                       emit: "停用 R3 回頭看與 5b 改道，鎖定店門方向穩踩 r2 直衝進庫。",
                        advance: "畫面跳出噴漆店選單 → 前進 6b 操作賣車選單。",
-                       advTargets: [("6b", "進店觸發選單")], retTargets: [("5c", "門柱卡住重對")]),
+                       advTargets: [("6b", "進店觸發選單")], retTargets: [("5c-0", "門柱卡住重對")]),
         V3HFSMNodeSpec(code: "6b", phase: 6, name: "噴漆店選單出售", short: "下按3格→✕出售",
                        detect: "讀取店內選單 OCR（修理 / 重新噴漆 / 登記 / 出售 / 確定）。",
                        retreat: "選單意外關閉仍在車內 → 退回 6a 再進門。",
@@ -2679,12 +2727,15 @@ private enum V3HFSMCatalog {
     ]
 
     static func node(for code: String) -> V3HFSMNodeSpec {
-        allNodes.first(where: { $0.code.caseInsensitiveCompare(code) == .orderedSame }) ?? allNodes[5] // 1b default
+        let norm = V3HFSMState.normalizeCode(code)
+        return allNodes.first(where: { $0.code.caseInsensitiveCompare(norm) == .orderedSame }) ?? allNodes[5] // 1b default
     }
 
     static func nodes(forPhase p: Int) -> [V3HFSMNodeSpec] {
         allNodes.filter { $0.phase == p }
     }
+
+    static let stuckPlaybookCodes: [String] = ["5c-1", "5c-2", "5c-3", "5c-4", "5c-5", "5c-6"]
 }
 
 private struct V3HFSMFlowGraphSheetView: View {
@@ -2703,18 +2754,23 @@ private struct V3HFSMFlowGraphSheetView: View {
             : nil
         let activeCode = liveHFSM?.code ?? ""
         let completedSet = Set(model.minimalFSM.hfsmCompletedCodes)
+        let triedSet = Set(liveHFSM?.triedPlaybooks ?? [])
         let history = model.minimalFSM.hfsmHistory
+        let hotspots = model.minimalFSM.hfsmHotspots
+        let callStack = liveHFSM?.callStack ?? []
+        let returnTo = liveHFSM?.returnTo
+        let loopAlert = liveHFSM?.loopAlert
         let inspectedCode = (followLive && !activeCode.isEmpty) ? activeCode : pinnedCode
         let inspected = V3HFSMCatalog.node(for: inspectedCode)
         let activeSpec = activeCode.isEmpty ? inspected : V3HFSMCatalog.node(for: activeCode)
         let nextAdvSet = Set(activeSpec.advTargets.map(\.to))
         let nextRetSet = Set(activeSpec.retTargets.map(\.to))
 
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             // Top Bar
             HStack(spacing: 8) {
-                Text("🧭 偷車賣車狀態機即時流程圖（23 子狀態 · 4 步契約）")
-                    .font(.system(size: 14, weight: .bold))
+                Text("🧭 偷車賣車深層狀態機即時流程圖（35 節點 · 5c-0 換招脫困 · 熱點追蹤）")
+                    .font(.system(size: 13.5, weight: .bold))
                     .foregroundColor(.white)
                 if let liveHFSM {
                     let badgeCol: Color = liveHFSM.isInterrupt ? .red : .mint
@@ -2754,6 +2810,71 @@ private struct V3HFSMFlowGraphSheetView: View {
                 .controlSize(.small)
             }
 
+            // Live Call-Stack Breadcrumb + LOOP_ALERT Banner
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    Text("📚 Call Stack:")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.cyan)
+                    if callStack.isEmpty {
+                        Text(activeCode.isEmpty ? "—" : activeCode)
+                            .font(.system(size: 9.8, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.85))
+                    } else {
+                        ForEach(Array(callStack.enumerated()), id: \.offset) { idx, c in
+                            if idx > 0 {
+                                Text("›").font(.system(size: 10, weight: .black)).foregroundColor(.secondary)
+                            }
+                            Button {
+                                followLive = false
+                                pinnedCode = c
+                            } label: {
+                                Text(c)
+                                    .font(.system(size: 9.6, weight: .black, design: .monospaced))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(idx == callStack.count - 1 ? Color.cyan.opacity(0.32) : Color.white.opacity(0.08))
+                                    .foregroundColor(idx == callStack.count - 1 ? .cyan : .white)
+                                    .cornerRadius(4)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    if let returnTo, !returnTo.isEmpty {
+                        Text("→ 返 \(returnTo)")
+                            .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.green.opacity(0.20))
+                            .foregroundColor(.mint)
+                            .cornerRadius(4)
+                    }
+                    if !triedSet.isEmpty {
+                        Text("· 已試無效: \(triedSet.sorted().joined(separator: ", "))")
+                            .font(.system(size: 9.2, weight: .bold, design: .monospaced))
+                            .foregroundColor(.orange)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(red: 0.056, green: 0.078, blue: 0.125))
+                .cornerRadius(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.cyan.opacity(0.28), lineWidth: 0.8))
+
+                Spacer(minLength: 4)
+
+                if let la = loopAlert, la.active {
+                    Text(String(format: "🔴 LOOP_ALERT: %@ ×%d (%.1fs)", la.pattern, la.count, la.windowSec))
+                        .font(.system(size: 10.0, weight: .black, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.red.opacity(0.38))
+                        .foregroundColor(.white)
+                        .cornerRadius(6)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.red, lineWidth: 1.2))
+                }
+            }
+
             // Legend + Global Interrupts Strip
             HStack(spacing: 8) {
                 Text("⚡ 全域中斷:")
@@ -2782,223 +2903,339 @@ private struct V3HFSMFlowGraphSheetView: View {
                     .buttonStyle(.plain)
                 }
                 Spacer(minLength: 4)
-                HStack(spacing: 10) {
+                HStack(spacing: 9) {
                     Text("● 執行中").foregroundColor(.cyan)
                     Text("✓ 已完成").foregroundColor(.green)
                     Text("→ 可前進").foregroundColor(.mint)
                     Text("↩ 退回點").foregroundColor(.red)
+                    Text("⊘ 已試換招").foregroundColor(.orange)
                 }
-                .font(.system(size: 9.5, weight: .bold))
+                .font(.system(size: 9.2, weight: .bold))
             }
 
-            // 6-Column Stage x 23-Sub-State Interactive Flow Grid
-            HStack(alignment: .top, spacing: 8) {
+            // 6-Column Stage x 35-Node Interactive Flow Grid (Stage 5 expands 5c-0 -> 5c-1..5c-6!)
+            HStack(alignment: .top, spacing: 7) {
                 ForEach(V3HFSMCatalog.stageTitles, id: \.phase) { st in
                     let isCurPhase = (liveHFSM?.phase == st.phase)
                     let phaseNodes = V3HFSMCatalog.nodes(forPhase: st.phase)
                     let phaseDone = !isCurPhase && phaseNodes.contains(where: { completedSet.contains($0.code) })
-                    VStack(alignment: .leading, spacing: 6) {
+                    let primaryNodes = (st.phase == 5)
+                        ? phaseNodes.filter { !V3HFSMCatalog.stuckPlaybookCodes.contains($0.code) }
+                        : phaseNodes
+
+                    VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 4) {
                             Text(isCurPhase ? "● \(st.title)" : (phaseDone ? "✓ \(st.title)" : st.title))
-                                .font(.system(size: 10.5, weight: .black))
+                                .font(.system(size: 10.2, weight: .black))
                                 .foregroundColor(isCurPhase ? .cyan : (phaseDone ? .green : .white.opacity(0.82)))
                                 .lineLimit(1)
                             Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 3.5)
                         .background(isCurPhase ? Color.cyan.opacity(0.20) : (phaseDone ? Color.green.opacity(0.14) : Color.white.opacity(0.05)))
                         .cornerRadius(5)
 
-                        ForEach(phaseNodes) { node in
-                            let isCur = (activeCode == node.code)
-                            let isDone = !isCur && completedSet.contains(node.code)
-                            let isInspected = (inspectedCode == node.code)
-                            let isNextAdv = !isCur && nextAdvSet.contains(node.code)
-                            let isNextRet = !isCur && nextRetSet.contains(node.code)
-                            let borderCol: Color = isCur ? .cyan
-                                : (isDone ? .green
-                                : (isNextAdv ? .mint.opacity(0.85)
-                                : (isNextRet ? .red.opacity(0.85)
-                                : (isInspected ? .yellow : Color.white.opacity(0.14)))))
-                            let bgCol: Color = isCur ? Color.cyan.opacity(0.22)
-                                : (isDone ? Color.green.opacity(0.14)
-                                : (isInspected ? Color.yellow.opacity(0.12) : Color(red: 0.068, green: 0.090, blue: 0.142)))
-
-                            Button {
-                                followLive = false
-                                pinnedCode = node.code
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2.5) {
-                                    HStack(spacing: 4) {
-                                        Text(node.code)
-                                            .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                                            .padding(.horizontal, 4.5)
-                                            .padding(.vertical, 1)
-                                            .background(isCur ? Color.cyan : (isDone ? Color.green : Color.white.opacity(0.12)))
-                                            .foregroundColor((isCur || isDone) ? .black : .white)
-                                            .cornerRadius(3.5)
-                                        Text(node.name)
-                                            .font(.system(size: 10.2, weight: .bold))
-                                            .foregroundColor(.white)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.80)
+                        ForEach(primaryNodes) { node in
+                            hfsmStandardNodeTile(
+                                node: node,
+                                activeCode: activeCode,
+                                inspectedCode: inspectedCode,
+                                completedSet: completedSet,
+                                nextAdvSet: nextAdvSet,
+                                nextRetSet: nextRetSet
+                            )
+                            // Right under `5c-0 脫困診斷中樞`, render the 2x3 `5c-1..5c-6` Escalating Playbooks sub-box!
+                            if node.code == "5c-0" {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 3) {
+                                        Text("↳ 6 招脫困劇本")
+                                            .font(.system(size: 8.2, weight: .black))
+                                            .foregroundColor(.orange)
                                         Spacer(minLength: 2)
-                                        if isCur {
-                                            Text("●").font(.system(size: 10, weight: .black)).foregroundColor(.cyan)
-                                        } else if isDone {
-                                            Text("✓").font(.system(size: 10, weight: .black)).foregroundColor(.green)
-                                        } else if isNextAdv {
-                                            Text("→").font(.system(size: 10, weight: .black)).foregroundColor(.mint)
-                                        } else if isNextRet {
-                                            Text("↩").font(.system(size: 10, weight: .black)).foregroundColor(.red)
+                                        Text("↩ 沒效退回 5c-0 換招")
+                                            .font(.system(size: 7.6, weight: .bold))
+                                            .foregroundColor(.red.opacity(0.9))
+                                    }
+                                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 4) {
+                                        ForEach(V3HFSMCatalog.stuckPlaybookCodes, id: \.self) { pbCode in
+                                            let pbNode = V3HFSMCatalog.node(for: pbCode)
+                                            let isCurPb = (activeCode == pbCode)
+                                            let isTriedPb = !isCurPb && triedSet.contains(pbCode)
+                                            let isDonePb = !isCurPb && !isTriedPb && completedSet.contains(pbCode)
+                                            let isSelPb = (inspectedCode == pbCode)
+                                            let pbBorder: Color = isCurPb ? .cyan
+                                                : (isTriedPb ? .orange.opacity(0.55)
+                                                : (isDonePb ? .green
+                                                : (isSelPb ? .yellow : Color.white.opacity(0.16))))
+                                            let pbBg: Color = isCurPb ? Color.cyan.opacity(0.26)
+                                                : (isTriedPb ? Color.orange.opacity(0.10)
+                                                : (isDonePb ? Color.green.opacity(0.14) : Color(red: 0.052, green: 0.070, blue: 0.115)))
+                                            Button {
+                                                followLive = false
+                                                pinnedCode = pbCode
+                                            } label: {
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    HStack(spacing: 2) {
+                                                        Text(pbCode)
+                                                            .font(.system(size: 8.2, weight: .black, design: .monospaced))
+                                                            .foregroundColor(isCurPb ? .cyan : (isTriedPb ? .orange : .white))
+                                                        Spacer(minLength: 1)
+                                                        if isCurPb {
+                                                            Text("●").font(.system(size: 8)).foregroundColor(.cyan)
+                                                        } else if isTriedPb {
+                                                            Text("⊘").font(.system(size: 8)).foregroundColor(.orange)
+                                                        } else if isDonePb {
+                                                            Text("✓").font(.system(size: 8)).foregroundColor(.green)
+                                                        }
+                                                    }
+                                                    Text(pbNode.name)
+                                                        .font(.system(size: 8.4, weight: .bold))
+                                                        .strikethrough(isTriedPb, color: .orange)
+                                                        .foregroundColor(isTriedPb ? .white.opacity(0.45) : .white.opacity(0.90))
+                                                        .lineLimit(1)
+                                                        .minimumScaleFactor(0.75)
+                                                }
+                                                .padding(.horizontal, 4.5)
+                                                .padding(.vertical, 3.5)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .background(pbBg)
+                                                .cornerRadius(4.5)
+                                                .overlay(RoundedRectangle(cornerRadius: 4.5).stroke(pbBorder, lineWidth: isCurPb ? 1.6 : 0.9))
+                                            }
+                                            .buttonStyle(.plain)
                                         }
                                     }
-                                    Text(node.short)
-                                        .font(.system(size: 8.8))
-                                        .foregroundColor(.white.opacity(0.68))
-                                        .lineLimit(1)
                                 }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 5)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(bgCol)
+                                .padding(5)
+                                .background(Color(red: 0.036, green: 0.049, blue: 0.082))
                                 .cornerRadius(6)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(borderCol, lineWidth: isCur ? 2.0 : (isInspected || isDone || isNextAdv || isNextRet ? 1.3 : 0.8))
-                                )
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.38), lineWidth: 0.9))
                             }
-                            .buttonStyle(.plain)
                         }
                         Spacer(minLength: 0)
                     }
-                    .padding(6)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(5.5)
+                    .frame(maxWidth: st.phase == 5 ? 235 : .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(Color(red: 0.048, green: 0.064, blue: 0.104))
                     .cornerRadius(8)
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(isCurPhase ? Color.cyan.opacity(0.75) : Color.white.opacity(0.10), lineWidth: isCurPhase ? 1.4 : 0.8))
                 }
             }
-            .frame(minHeight: 330)
+            .frame(minHeight: 355)
 
-            // Bottom: 4-Step Contract Inspector (Left) + Live Step-by-Step Transition History (Right)
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 7) {
+            // Bottom 3-Column Row: 4-Step Contract Inspector | 🔥 Hotspot Profiler | 📜 64-Step History
+            HStack(alignment: .top, spacing: 8) {
+                // 1. 4-Step Contract Inspector
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Text(inspected.code)
-                            .font(.system(size: 11, weight: .black, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .black, design: .monospaced))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.cyan)
                             .foregroundColor(.black)
                             .cornerRadius(4)
                         Text(inspected.name)
-                            .font(.system(size: 12.5, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.white)
                         if inspected.code == activeCode, let rsn = liveHFSM?.reason, !rsn.isEmpty {
-                            Text("· 即時原因: \(rsn)")
-                                .font(.system(size: 10, weight: .semibold))
+                            Text("· \(rsn)")
+                                .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundColor(.mint)
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 4)
-                        ForEach(inspected.advTargets, id: \.to) { a in
+                        ForEach(inspected.advTargets.prefix(3), id: \.to) { a in
                             Button {
                                 followLive = false
                                 pinnedCode = a.to
                             } label: {
-                                Text("→ \(a.to) \(a.why)")
-                                    .font(.system(size: 9.2, weight: .bold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                Text("→\(a.to)")
+                                    .font(.system(size: 8.8, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
                                     .background(Color.green.opacity(0.18))
                                     .foregroundColor(.mint)
                                     .cornerRadius(4)
-                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.green.opacity(0.65), lineWidth: 0.8))
                             }
                             .buttonStyle(.plain)
                         }
-                        ForEach(inspected.retTargets, id: \.to) { r in
+                        ForEach(inspected.retTargets.prefix(2), id: \.to) { r in
                             Button {
                                 followLive = false
                                 pinnedCode = r.to
                             } label: {
-                                Text("↩ \(r.to) \(r.why)")
-                                    .font(.system(size: 9.2, weight: .bold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                Text("↩\(r.to)")
+                                    .font(.system(size: 8.8, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
                                     .background(Color.red.opacity(0.18))
                                     .foregroundColor(.red)
                                     .cornerRadius(4)
-                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.red.opacity(0.65), lineWidth: 0.8))
                             }
                             .buttonStyle(.plain)
                         }
                     }
 
-                    HStack(spacing: 8) {
-                        hfsmContractBox(title: "① 偵測現在的狀態（ML → GPU 修飾）", bodyText: inspected.detect, tint: .cyan)
-                        hfsmContractBox(title: "② 有問題往哪退回（Retreat）", bodyText: inspected.retreat, tint: .red)
+                    HStack(spacing: 6) {
+                        hfsmContractBox(title: "① 偵測現況（ML → GPU）", bodyText: inspected.detect, tint: .cyan)
+                        hfsmContractBox(title: "② 異常退回（Retreat）", bodyText: inspected.retreat, tint: .red)
                     }
-                    HStack(spacing: 8) {
-                        hfsmContractBox(title: "③ 動作輸出（CPU 決定）", bodyText: inspected.emit, tint: .blue)
-                        hfsmContractBox(title: "④ 偵測前進 → 往下走（Advance）", bodyText: inspected.advance, tint: .green)
+                    HStack(spacing: 6) {
+                        hfsmContractBox(title: "③ 動作輸出（CPU）", bodyText: inspected.emit, tint: .blue)
+                        hfsmContractBox(title: "④ 前進檢測（Advance）", bodyText: inspected.advance, tint: .green)
                     }
                 }
-                .padding(10)
+                .padding(9)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .background(Color(red: 0.056, green: 0.075, blue: 0.118))
                 .cornerRadius(9)
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.cyan.opacity(0.35), lineWidth: 1))
 
-                // Live Transition History Panel
-                VStack(alignment: .leading, spacing: 6) {
+                // 2. 🔥 Hotspot Profiler Panel (Top States + Top Loop Edges)
+                VStack(alignment: .leading, spacing: 5) {
                     HStack {
-                        Text("📜 即時逐步切換紀錄（最近 24 步）")
-                            .font(.system(size: 11, weight: .bold))
+                        Text("🔥 熱點除錯面板 (Hotspots)")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(.orange)
+                        Spacer()
+                        Text("\(hotspots?.totalTicks ?? 0) ticks")
+                            .font(.system(size: 9.0, weight: .bold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    if let hs = hotspots, (!hs.topStates.isEmpty || !hs.topEdges.isEmpty) {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(hs.topStates.prefix(6)) { row in
+                                    Button {
+                                        followLive = false
+                                        pinnedCode = row.code
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 4) {
+                                                Text(row.code)
+                                                    .font(.system(size: 9.0, weight: .black, design: .monospaced))
+                                                    .foregroundColor(.cyan)
+                                                Text(row.label.isEmpty ? V3HFSMCatalog.node(for: row.code).name : row.label)
+                                                    .font(.system(size: 9.0, weight: .semibold))
+                                                    .foregroundColor(.white)
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 2)
+                                                Text(String(format: "%.1f%% · %d次 · ↩%d", row.pct, row.hits, row.retreats))
+                                                    .font(.system(size: 8.4, weight: .bold, design: .monospaced))
+                                                    .foregroundColor(row.retreats >= 3 ? .red : .mint)
+                                            }
+                                            GeometryReader { g in
+                                                ZStack(alignment: .leading) {
+                                                    RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.08))
+                                                    RoundedRectangle(cornerRadius: 2)
+                                                        .fill(row.retreats >= 3 ? Color.orange : Color.cyan)
+                                                        .frame(width: max(3, g.size.width * CGFloat(min(100, row.pct) / 100.0)))
+                                                }
+                                            }
+                                            .frame(height: 3.5)
+                                        }
+                                        .padding(4.5)
+                                        .background(Color(red: 0.038, green: 0.052, blue: 0.084))
+                                        .cornerRadius(4.5)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                if !hs.topEdges.isEmpty {
+                                    Text("🔁 高頻轉移邊 (Top Edges)")
+                                        .font(.system(size: 8.8, weight: .bold))
+                                        .foregroundColor(.secondary)
+                                        .padding(.top, 2)
+                                    ForEach(hs.topEdges.prefix(5)) { e in
+                                        HStack(spacing: 4) {
+                                            Text("\(e.from) → \(e.to)")
+                                                .font(.system(size: 9.0, weight: .bold, design: .monospaced))
+                                                .foregroundColor(e.isLoop ? .red : .white.opacity(0.85))
+                                            Spacer()
+                                            if e.isLoop {
+                                                Text("LOOP")
+                                                    .font(.system(size: 7.5, weight: .black, design: .monospaced))
+                                                    .padding(.horizontal, 4)
+                                                    .padding(.vertical, 0.5)
+                                                    .background(Color.red.opacity(0.32))
+                                                    .foregroundColor(.white)
+                                                    .cornerRadius(3)
+                                            }
+                                            Text("×\(e.count)")
+                                                .font(.system(size: 8.8, weight: .black, design: .monospaced))
+                                                .foregroundColor(e.isLoop ? .red : .cyan)
+                                        }
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2.5)
+                                        .background(Color(red: 0.038, green: 0.052, blue: 0.084))
+                                        .cornerRadius(4)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Text("尚無熱點統計。執行 AI 後，系統會即時彙整最耗時狀態、退回次數與循環邊（Top Loop Edges）。")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.secondary)
+                            .padding(.top, 6)
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(9)
+                .frame(width: 265, alignment: .topLeading)
+                .frame(maxHeight: 205)
+                .background(Color(red: 0.056, green: 0.075, blue: 0.118))
+                .cornerRadius(9)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.orange.opacity(0.32), lineWidth: 0.9))
+
+                // 3. Live 64-Entry Transition History Panel
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("📜 即時切換紀錄（最近 64 步）")
+                            .font(.system(size: 10.5, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()
                         Text("\(history.count) 步 · ✓\(completedSet.count)")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 9.0, weight: .bold, design: .monospaced))
                             .foregroundColor(.mint)
                     }
                     if history.isEmpty {
                         Text("尚無狀態切換紀錄。啟動 AI 後，每次子狀態推進 / 退回 / 中斷將即時逐條顯示於此。")
-                            .font(.system(size: 10))
+                            .font(.system(size: 9.5))
                             .foregroundColor(.secondary)
-                            .padding(.top, 8)
+                            .padding(.top, 6)
                         Spacer(minLength: 0)
                     } else {
                         ScrollView(.vertical, showsIndicators: true) {
-                            VStack(alignment: .leading, spacing: 5) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 ForEach(Array(history.enumerated().reversed()), id: \.offset) { idx, item in
                                     let isRet = item.transition.lowercased() == "retreat"
                                     let isInt = item.transition.lowercased() == "interrupt"
                                     let tagCol: Color = isInt ? .orange : (isRet ? .red : .green)
                                     let arrow = item.from.isEmpty ? "起點 \(item.to)" : "\(item.from) \(isRet ? "↩" : (isInt ? "⚡" : "→")) \(item.to)"
-                                    VStack(alignment: .leading, spacing: 2) {
+                                    VStack(alignment: .leading, spacing: 1.5) {
                                         HStack(spacing: 4) {
                                             Text("#\(idx + 1) \(arrow)")
-                                                .font(.system(size: 9.8, weight: .black, design: .monospaced))
+                                                .font(.system(size: 9.4, weight: .black, design: .monospaced))
                                                 .foregroundColor(.white)
                                             Spacer()
                                             Text(isInt ? "中斷" : (isRet ? "退回" : "前進"))
-                                                .font(.system(size: 8.5, weight: .bold))
-                                                .padding(.horizontal, 4.5)
-                                                .padding(.vertical, 1)
+                                                .font(.system(size: 8.2, weight: .bold))
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 0.8)
                                                 .background(tagCol.opacity(0.22))
                                                 .foregroundColor(tagCol)
                                                 .cornerRadius(3.5)
                                         }
                                         if !item.reason.isEmpty {
                                             Text(item.reason)
-                                                .font(.system(size: 9.0))
+                                                .font(.system(size: 8.8))
                                                 .foregroundColor(.white.opacity(0.75))
                                                 .lineLimit(2)
                                         }
                                     }
-                                    .padding(6)
+                                    .padding(5)
                                     .background(Color(red: 0.038, green: 0.052, blue: 0.084))
                                     .cornerRadius(5)
                                     .overlay(RoundedRectangle(cornerRadius: 5).stroke(tagCol.opacity(0.32), lineWidth: 0.7))
@@ -3007,31 +3244,100 @@ private struct V3HFSMFlowGraphSheetView: View {
                         }
                     }
                 }
-                .padding(10)
-                .frame(width: 310, alignment: .topLeading)
+                .padding(9)
+                .frame(width: 265, alignment: .topLeading)
                 .frame(maxHeight: 205)
                 .background(Color(red: 0.056, green: 0.075, blue: 0.118))
                 .cornerRadius(9)
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.14), lineWidth: 0.9))
             }
         }
-        .padding(14)
-        .frame(minWidth: 1120, minHeight: 670)
+        .padding(12)
+        .frame(minWidth: 1220, minHeight: 710)
         .background(Color(red: 0.034, green: 0.047, blue: 0.076))
     }
 
+    private func hfsmStandardNodeTile(
+        node: V3HFSMNodeSpec,
+        activeCode: String,
+        inspectedCode: String,
+        completedSet: Set<String>,
+        nextAdvSet: Set<String>,
+        nextRetSet: Set<String>
+    ) -> some View {
+        let isCur = (activeCode == node.code)
+        let isDone = !isCur && completedSet.contains(node.code)
+        let isInspected = (inspectedCode == node.code)
+        let isNextAdv = !isCur && nextAdvSet.contains(node.code)
+        let isNextRet = !isCur && nextRetSet.contains(node.code)
+        let borderCol: Color = isCur ? .cyan
+            : (isDone ? .green
+            : (isNextAdv ? .mint.opacity(0.85)
+            : (isNextRet ? .red.opacity(0.85)
+            : (isInspected ? .yellow : Color.white.opacity(0.14)))))
+        let bgCol: Color = isCur ? Color.cyan.opacity(0.22)
+            : (isDone ? Color.green.opacity(0.14)
+            : (isInspected ? Color.yellow.opacity(0.12) : Color(red: 0.068, green: 0.090, blue: 0.142)))
+
+        return Button {
+            followLive = false
+            pinnedCode = node.code
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(node.code)
+                        .font(.system(size: 9.2, weight: .black, design: .monospaced))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 0.8)
+                        .background(isCur ? Color.cyan : (isDone ? Color.green : Color.white.opacity(0.12)))
+                        .foregroundColor((isCur || isDone) ? .black : .white)
+                        .cornerRadius(3.5)
+                    Text(node.name)
+                        .font(.system(size: 9.8, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                    Spacer(minLength: 2)
+                    if isCur {
+                        Text("●").font(.system(size: 9.5, weight: .black)).foregroundColor(.cyan)
+                    } else if isDone {
+                        Text("✓").font(.system(size: 9.5, weight: .black)).foregroundColor(.green)
+                    } else if isNextAdv {
+                        Text("→").font(.system(size: 9.5, weight: .black)).foregroundColor(.mint)
+                    } else if isNextRet {
+                        Text("↩").font(.system(size: 9.5, weight: .black)).foregroundColor(.red)
+                    }
+                }
+                Text(node.short)
+                    .font(.system(size: 8.5))
+                    .foregroundColor(.white.opacity(0.68))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 4.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(bgCol)
+            .cornerRadius(6)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(borderCol, lineWidth: isCur ? 2.0 : (isInspected || isDone || isNextAdv || isNextRet ? 1.3 : 0.8))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
     private func hfsmContractBox(title: String, bodyText: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2.5) {
             Text(title)
-                .font(.system(size: 9.8, weight: .bold))
+                .font(.system(size: 9.4, weight: .bold))
                 .foregroundColor(tint)
             Text(bodyText)
-                .font(.system(size: 10.0))
+                .font(.system(size: 9.6))
                 .foregroundColor(.white.opacity(0.88))
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(7)
-        .frame(maxWidth: .infinity, minHeight: 62, alignment: .topLeading)
+        .padding(6.5)
+        .frame(maxWidth: .infinity, minHeight: 58, alignment: .topLeading)
         .background(Color(red: 0.036, green: 0.049, blue: 0.080))
         .cornerRadius(6)
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(tint.opacity(0.38), lineWidth: 0.8))

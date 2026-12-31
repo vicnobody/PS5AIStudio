@@ -1030,14 +1030,21 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     var hDict = liveHFSM.toDictionary()
                     let comp = model.minimalFSM.hfsmCompletedCodes
                     let hist = model.minimalFSM.hfsmHistory.map { $0.toDictionary() }
+                    let hs = model.minimalFSM.hfsmHotspots
                     hDict["completedCodes"] = comp
                     hDict["history"] = hist
+                    if let hs { hDict["hotspots"] = hs.toDictionary() }
                     payload["hfsm"] = hDict
                     payload["hfsmPhase"] = liveHFSM.phase
                     payload["hfsmCode"] = liveHFSM.code
                     payload["hfsmLabel"] = liveHFSM.label
+                    if !liveHFSM.callStack.isEmpty { payload["hfsmCallStack"] = liveHFSM.callStack }
+                    if let rt = liveHFSM.returnTo { payload["hfsmReturnTo"] = rt }
+                    if !liveHFSM.triedPlaybooks.isEmpty { payload["hfsmTriedPlaybooks"] = liveHFSM.triedPlaybooks }
+                    if let la = liveHFSM.loopAlert { payload["hfsmLoopAlert"] = la.toDictionary() }
                     if !comp.isEmpty { payload["hfsmCompletedCodes"] = comp }
                     if !hist.isEmpty { payload["hfsmHistory"] = hist }
+                    if let hs { payload["hfsmHotspots"] = hs.toDictionary() }
                 }
                 payload["autoStartMinimalFSM"] = model.autoStartMinimalFSM
                 payload["defaultMinimalFSMEntrySkill"] = model.defaultMinimalFSMEntrySkill

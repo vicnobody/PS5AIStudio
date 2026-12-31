@@ -85,6 +85,10 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let hfsmAdvanceTo: String?
     public let hfsmTransition: String?
     public let hfsmReason: String?
+    /// BEV V3.8n (#2845): Lightweight 60Hz deep HFSM fields (do NOT bloat 60Hz JSONL with full hotspot tables!).
+    public let hfsmCallStack: [String]
+    public let hfsmReturnTo: String?
+    public let hfsmLoopPattern: String?
     public let fsmAction: V3ClipActionSnapshot?
     public let mlAct: V3ClipActionSnapshot
     public let appliedAction: V3ClipActionSnapshot
@@ -176,6 +180,9 @@ public struct V3ClipFrameTelemetry: Sendable {
         hfsmAdvanceTo: String? = nil,
         hfsmTransition: String? = nil,
         hfsmReason: String? = nil,
+        hfsmCallStack: [String] = [],
+        hfsmReturnTo: String? = nil,
+        hfsmLoopPattern: String? = nil,
         fsmAction: V3ClipActionSnapshot?,
         mlAct: V3ClipActionSnapshot,
         appliedAction: V3ClipActionSnapshot,
@@ -241,6 +248,9 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.hfsmAdvanceTo = hfsmAdvanceTo
         self.hfsmTransition = hfsmTransition
         self.hfsmReason = hfsmReason
+        self.hfsmCallStack = hfsmCallStack
+        self.hfsmReturnTo = hfsmReturnTo
+        self.hfsmLoopPattern = hfsmLoopPattern
         self.fsmAction = fsmAction
         self.mlAct = mlAct
         self.appliedAction = appliedAction
@@ -370,8 +380,22 @@ public struct V3ClipFrameTelemetry: Sendable {
             ]
             if let r = hfsmRetreatTo, !r.isEmpty { hfsmDict["retreatTo"] = r }
             if let a = hfsmAdvanceTo, !a.isEmpty { hfsmDict["advanceTo"] = a }
-            if let t = hfsmTransition, !t.isEmpty { hfsmDict["transition"] = t }
+            if let t = hfsmTransition, !t.isEmpty {
+                hfsmDict["transition"] = t
+                dict["hfsmTransition"] = t
+            }
             if let rs = hfsmReason, !rs.isEmpty { hfsmDict["reason"] = rs }
+            if !hfsmCallStack.isEmpty {
+                hfsmDict["callStack"] = hfsmCallStack
+                dict["hfsmCallStack"] = hfsmCallStack
+            }
+            if let rt = hfsmReturnTo, !rt.isEmpty {
+                hfsmDict["returnTo"] = rt
+                dict["hfsmReturnTo"] = rt
+            }
+            if let lp = hfsmLoopPattern, !lp.isEmpty {
+                dict["hfsmLoopPattern"] = lp
+            }
             dict["hfsmPhase"] = phase
             dict["hfsmCode"] = code
             dict["hfsmLabel"] = label

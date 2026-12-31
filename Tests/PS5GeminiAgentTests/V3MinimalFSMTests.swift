@@ -555,9 +555,9 @@ final class V3MinimalFSMTests: XCTestCase {
         XCTAssertEqual(s7.action.hfsmCode, "1b")
         XCTAssertTrue(controller.hfsmCompletedCodes.isEmpty, "6c -> 1b cycle wrap must reset completedCodes for new steal-sell round!")
         let s8 = try XCTUnwrap(controller.step(obs: makeObs()))
-        XCTAssertEqual(s8.action.hfsmCode, "5c")
+        XCTAssertEqual(s8.action.hfsmCode, "5c-0", "BEV V3.8n: legacy '5c' defensively normalizes to '5c-0'")
         XCTAssertEqual(s8.action.hfsm?.transition, "retreat")
-        XCTAssertEqual(controller.hfsmHistory.last?.to, "5c")
+        XCTAssertEqual(controller.hfsmHistory.last?.to, "5c-0")
         XCTAssertEqual(controller.hfsmHistory.last?.transition, "retreat")
         controller.stop()
         XCTAssertNil(controller.latestHFSM)
@@ -659,6 +659,123 @@ final class V3MinimalFSMTests: XCTestCase {
         XCTAssertEqual(V3HFSMState.parse(from: ["phase": 99, "code": "6c", "label": "成交結算回 1"])?.phase, 6)
         XCTAssertNil(V3HFSMState.parse(from: [:]))
         XCTAssertNil(V3HFSMState.parse(from: NSNull()))
+    }
+
+    /// BEV V3.8n (#2845): Deep 35-Node HFSM Bridge — `callStack`, `returnTo`, `depth`, `triedPlaybooks`,
+    /// `loopAlert`, `hotspots` (`__FSM_HFSM_HOTSPOTS__`), 64-entry ring cap, lightweight 60Hz `V3ClipFrameTelemetry`,
+    /// and defensive legacy `"5c" -> "5c-0"` normalization!
+    func testV38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots() throws {
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {}, action: act }; };
+        """
+        let deepTaskJS = """
+        registerSkill("deep_hfsm", function*(ctx, cfg) {
+          globalThis.__FSM_HFSM_COMPLETED_CODES__ = ["1b", "1c", "2a", "2b", "2c", "3a", "3b", "4a", "4b", "4c", "4d", "4e", "5a"];
+          globalThis.__FSM_HFSM_HOTSPOTS__ = {
+            totalTicks: 420,
+            topStates: [
+              { code: "5a", label: "馬路巡航", pct: 62.5, hits: 5, retreats: 2 },
+              { code: "5c-3", label: "內角脫鉤", pct: 18.0, hits: 2, retreats: 1 }
+            ],
+            topEdges: [
+              { from: "5c-0", to: "5c-3", count: 2, isLoop: false },
+              { from: "2a", to: "1c", count: 4, isLoop: true }
+            ]
+          };
+          yield {
+            r2: 0.0, l2: 0.50, tag: "pos:stuck_5c3_inside_corner",
+            hfsm: {
+              phase: 5, code: "5c-3", label: "內角脫鉤",
+              retreatTo: "5c-0", advanceTo: "5a", transition: "advance", reason: "inside_corner_clip",
+              callStack: ["5a", "5c-0", "5c-3"], returnTo: "5a", depth: 2,
+              triedPlaybooks: ["5c-1"],
+              loopAlert: { active: true, pattern: "2a<->1c", count: 4, windowSec: 11.4 }
+            }
+          };
+          // Stress 70 transitions without __FSM_HFSM_HISTORY__ -> Swift ring MUST cap cleanly at 64 entries!
+          const seq = ["5c-0", "5c-1", "5c-2", "5c-3", "5c-4", "5c-5", "5c-6", "5a", "5b", "5d"];
+          for (let i = 0; i < 70; i++) {
+            const c = seq[i % seq.length];
+            yield { tag: "tick_" + i, hfsm: { phase: 5, code: c, label: c, transition: "advance", reason: "step_" + i } };
+          }
+          return { ok: true };
+        });
+        """
+
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let controller = V3MinimalFSMController()
+        try controller.hotReload(
+            projectDir: projectRoot.path,
+            taskScripts: [guardsJS, deepTaskJS],
+            entrySkill: "deep_hfsm",
+            activate: true
+        ).get()
+
+        let s1 = try XCTUnwrap(controller.step(obs: makeObs()))
+        let h1 = try XCTUnwrap(s1.action.hfsm)
+        XCTAssertEqual(h1.code, "5c-3")
+        XCTAssertEqual(h1.callStack, ["5a", "5c-0", "5c-3"])
+        XCTAssertEqual(h1.returnTo, "5a")
+        XCTAssertEqual(h1.depth, 2)
+        XCTAssertEqual(h1.triedPlaybooks, ["5c-1"])
+        XCTAssertEqual(h1.loopAlert, V3HFSMLoopAlert(active: true, pattern: "2a<->1c", count: 4, windowSec: 11.4))
+
+        let st = controller.statusDictionary()
+        let stHfsm = try XCTUnwrap(st["hfsm"] as? [String: Any])
+        XCTAssertEqual(stHfsm["callStack"] as? [String], ["5a", "5c-0", "5c-3"])
+        XCTAssertEqual(stHfsm["returnTo"] as? String, "5a")
+        XCTAssertEqual(stHfsm["depth"] as? Int, 2)
+        XCTAssertEqual(stHfsm["triedPlaybooks"] as? [String], ["5c-1"])
+        let stLoop = try XCTUnwrap(stHfsm["loopAlert"] as? [String: Any])
+        XCTAssertEqual(stLoop["active"] as? Bool, true)
+        XCTAssertEqual(stLoop["pattern"] as? String, "2a<->1c")
+        XCTAssertEqual(stLoop["count"] as? Int, 4)
+        let stHotspots = try XCTUnwrap(stHfsm["hotspots"] as? [String: Any])
+        XCTAssertEqual(stHotspots["totalTicks"] as? Int, 420)
+        let topStates = try XCTUnwrap(stHotspots["topStates"] as? [[String: Any]])
+        XCTAssertEqual(topStates.count, 2)
+        XCTAssertEqual(topStates[1]["code"] as? String, "5c-3")
+        let topEdges = try XCTUnwrap(stHotspots["topEdges"] as? [[String: Any]])
+        XCTAssertEqual(topEdges[1]["isLoop"] as? Bool, true)
+        XCTAssertEqual(controller.hfsmCompletedCodes.count, 13)
+        XCTAssertGreaterThan(try JSONSerialization.data(withJSONObject: st).count, 128)
+
+        // Step 70 more ticks -> history ring MUST cap at exact 64 entries!
+        for _ in 0..<70 {
+            _ = controller.step(obs: makeObs())
+        }
+        XCTAssertEqual(controller.hfsmHistory.count, V3MinimalFSMHost.maxHFSMHistoryEntries)
+        XCTAssertEqual(controller.hfsmHistory.count, 64)
+
+        // Lightweight 60Hz V3ClipFrameTelemetry MUST include callStack/returnTo/loopPattern and MUST NOT include hotspots!
+        let clip60 = V3ClipFrameTelemetry(
+            s1State: "in_vehicle", motionEma: 0.4, upperHoodLCR: [0.8, 0.8, 0.8],
+            rawFrameDiff: 1.0, actConf: 0.9, rawActConf: 0.9, oodConf: 0.9, rawNeuralRiskProb: 0.1,
+            fsmActive: true, fsmDryRun: false, fsmTag: "pos:stuck_5c3_inside_corner",
+            hfsmPhase: 5, hfsmCode: "5c-3", hfsmLabel: "內角脫鉤",
+            hfsmRetreatTo: "5c-0", hfsmAdvanceTo: "5a", hfsmTransition: "advance", hfsmReason: "clip",
+            hfsmCallStack: ["5a", "5c-0", "5c-3"], hfsmReturnTo: "5a", hfsmLoopPattern: "2a<->1c",
+            fsmAction: nil, mlAct: V3ClipActionSnapshot(), appliedAction: V3ClipActionSnapshot(),
+            divergenceDetected: false
+        )
+        let clipDict = clip60.toDictionary()
+        XCTAssertEqual(clipDict["hfsmCode"] as? String, "5c-3")
+        XCTAssertEqual(clipDict["hfsmTransition"] as? String, "advance")
+        XCTAssertEqual(clipDict["hfsmCallStack"] as? [String], ["5a", "5c-0", "5c-3"])
+        XCTAssertEqual(clipDict["hfsmReturnTo"] as? String, "5a")
+        XCTAssertEqual(clipDict["hfsmLoopPattern"] as? String, "2a<->1c")
+        XCTAssertNil(clipDict["hfsmHotspots"], "60Hz JSONL MUST stay lightweight and NEVER embed full hotspot tables!")
+        let clipHfsmObj = try XCTUnwrap(clipDict["hfsm"] as? [String: Any])
+        XCTAssertNil(clipHfsmObj["hotspots"])
+        XCTAssertGreaterThan(try JSONSerialization.data(withJSONObject: clipDict).count, 64)
+
+        // Legacy "5c" normalization check
+        XCTAssertEqual(V3HFSMState.parse(from: ["phase": 5, "code": "5c", "label": "舊版脫困"])?.code, "5c-0")
     }
 
     private func makeSyntheticRingCGImage(width w: Int, height h: Int, drawRing: Bool) -> CGImage {

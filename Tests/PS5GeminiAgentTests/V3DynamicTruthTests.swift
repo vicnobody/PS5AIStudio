@@ -582,4 +582,95 @@ final class V3DynamicTruthTests: XCTestCase {
         )
         XCTAssertEqual(s1E330Garage, .onFoot, "BEV V3.8m #2827: classifyPrimaryS1State MUST veto .inWater on E330 c04 blue garage door!")
     }
+
+    /// BEV V3.8n (#2843/#2845): Verbatim E331 c02 P0 #2 (10s Tire-Smoke + Wanted-Border Wall-Pin `minimapRoadScroll`
+    /// Resetting `physStuckSec=0`) & P0 #3 (Wall/Van-Pin `egoCarCoverage=0.38..0.46` False Unseat)!
+    func testV38nE331TireSmokeWallPinStuckAndVanPinEgoCovSeatHold() throws {
+        let refiner = V3DynamicTruthRefiner()
+
+        // 1. Latch genuine running vehicle via real forward driving
+        var truth = V3DynamicTruth.empty
+        for _ in 0..<15 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                minimapDiff: 8.5, motionEma: 11.0, mlEgoSpeed: 0.30,
+                flowMagMean: 0.032, flowDiv: 0.012, r2Norm: 0.55, l2Norm: 0.0,
+                lowerCenterVehFrac: 0.28, bevEgoMaskActiveCells: 280,
+                egoCarVisible: true, egoCarCoverage: 0.65
+            ))
+        }
+        XCTAssertTrue(truth.physSeatedInCar)
+        XCTAssertTrue(truth.physEngineActive)
+        XCTAssertTrue(truth.physMoving)
+
+        // 2. P0 #2 (E331 c02 t=27.6..37.7s): Nose pinned solid against concrete wall (`l5ContactLocked=true`, `r2=0.44`),
+        //    spinning tire smoke (`flowMag=0.0042..0.0085 < 0.015`, `mot=5.8`) + 1-star flashing wanted minimap border (`mm=6.2 < 14.0`).
+        //    MUST report `physMoving == false`, `physSpeedMps == 0.0`, and fire `physStuckPushing == true` within <= 1.2s!
+        var firstStuckAtSec: Double? = nil
+        for step in 1...40 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                minimapDiff: 6.2, motionEma: 5.8, mlEgoSpeed: 0.18,
+                flowMagMean: (step % 2 == 0) ? 0.0042 : 0.0085, flowDiv: 0.003,
+                r2Norm: 0.44, l2Norm: 0.0, rxNorm: 0.0,
+                lowerCenterVehFrac: 0.26, bevEgoMaskActiveCells: 220,
+                bevL5ContactLocked: true, bevBestFwdClearM: 1.0, bevBestRevDir: -1,
+                egoCarVisible: true, egoCarCoverage: 0.55
+            ))
+            XCTAssertFalse(truth.physMoving, "BEV V3.8n P0 #2: L5 wall-pin tire smoke + wanted border MUST NOT fake physMoving=true!")
+            XCTAssertEqual(truth.physSpeedMps, 0.0, accuracy: 1e-6)
+            if truth.physStuckPushing && firstStuckAtSec == nil {
+                firstStuckAtSec = Double(step) * 0.033
+            }
+        }
+        let stuckDelay = try XCTUnwrap(firstStuckAtSec, "BEV V3.8n P0 #2: physStuckPushing MUST fire cleanly during L5 tire-smoke wall pin!")
+        XCTAssertLessThanOrEqual(stuckDelay, 1.2, "physStuckPushing must trigger within <= 1.2s (got \(stuckDelay)s)")
+        XCTAssertTrue(truth.physStuckPushing)
+
+        // 3. P0 #3 (E331 c02 i=1857 `egoCov=0.416` & i=3277 van pin `egoCov=0.457`):
+        //    Raw ML flips to `s1=.onFoot` for >1.0s while seated against wall/van (`egoCarVisible=true, egoCov=0.38..0.46, l5=true`).
+        //    MUST hold `physSeatedInCar == true` & `physEngineActive == true` (ZERO false unseat / walk_off_false_vehicle)!
+        for step in 0..<36 {
+            let cov = (step % 2 == 0) ? 0.384 : 0.457
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.72, minimapVisible: true,
+                minimapDiff: 4.3, motionEma: 1.2, mlEgoSpeed: 0.04,
+                flowMagMean: 0.0013, r2Norm: 0.0, l2Norm: 0.50,
+                protagonistStandingVisible: false,
+                lowerCenterVehFrac: 0.12, bevEgoMaskActiveCells: 0,
+                bevL5ContactLocked: true,
+                egoCarVisible: true, egoCarCoverage: cov
+            ))
+            XCTAssertTrue(truth.physSeatedInCar, "BEV V3.8n P0 #3: Wall/van-pin egoCarCoverage=\(cov) MUST hold physSeatedInCar=true!")
+            XCTAssertTrue(truth.physEngineActive, "BEV V3.8n P0 #3: Wall/van-pin MUST preserve physEngineActive=true!")
+        }
+
+        // Negative control: Genuine stationary standing exit (`protagonistStandingVisible=true` sustained >= 0.40s) MUST STILL unseat cleanly!
+        for _ in 0..<14 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, probsOnFoot: 0.90, minimapVisible: true,
+                minimapDiff: 0.2, motionEma: 0.3, mlEgoSpeed: 0.0,
+                flowMagMean: 0.001, r2Norm: 0.0, l2Norm: 0.0,
+                protagonistStandingVisible: true,
+                bevL5ContactLocked: true,
+                egoCarVisible: true, egoCarCoverage: 0.42
+            ))
+        }
+        XCTAssertFalse(truth.physSeatedInCar, "Genuine stationary standing protagonist MUST still unseat even when egoCarCoverage=0.42!")
+        XCTAssertFalse(truth.physEngineActive)
+
+        // Positive control: High-speed uniform-asphalt driving (`bevL5ContactLocked=false`, `flowMag=0.0039, mm=7.92, mot=7.10`) stays `physMoving=true`!
+        refiner.reset()
+        for _ in 0..<20 {
+            truth = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                minimapDiff: 7.92, motionEma: 7.10, mlEgoSpeed: 0.25,
+                flowMagMean: 0.0039, r2Norm: 0.45, l2Norm: 0.0,
+                lowerCenterVehFrac: 0.26, bevEgoMaskActiveCells: 260,
+                bevL5ContactLocked: false
+            ))
+        }
+        XCTAssertTrue(truth.physMoving, "Freeway cruise (`l5=false`) MUST remain physMoving=true!")
+        XCTAssertFalse(truth.physStuckPushing)
+    }
 }

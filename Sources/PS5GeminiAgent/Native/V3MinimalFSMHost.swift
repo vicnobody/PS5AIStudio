@@ -250,9 +250,181 @@ public struct MinimalObs {
     }
 }
 
-/// BEV V3.8m (#2825/#2826/#2828): Canonical 23-sub-state HFSM telemetry emitted by FSM v232 (`act.hfsm` / `globalThis.__FSM_HFSM_STATE__`).
+/// BEV V3.8n (#2845): Live 2/3-cycle loop alert emitted by FSM v232b (`act.hfsm.loopAlert`).
+public struct V3HFSMLoopAlert: Codable, Equatable, Sendable {
+    public let active: Bool
+    public let pattern: String
+    public let count: Int
+    public let windowSec: Double
+
+    public init(active: Bool, pattern: String, count: Int, windowSec: Double) {
+        self.active = active
+        self.pattern = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.count = max(0, count)
+        self.windowSec = windowSec.isFinite ? max(0.0, windowSec) : 0.0
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "active": active,
+            "pattern": pattern,
+            "count": count,
+            "windowSec": (windowSec * 100.0).rounded() / 100.0
+        ]
+    }
+
+    public static func parse(from rawAny: Any?) -> V3HFSMLoopAlert? {
+        guard let raw = rawAny as? [AnyHashable: Any] else { return nil }
+        let active: Bool = {
+            if let b = raw["active"] as? Bool { return b }
+            if let n = raw["active"] as? NSNumber { return n.boolValue }
+            return false
+        }()
+        let pattern = ((raw["pattern"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard active || !pattern.isEmpty else { return nil }
+        let count: Int = {
+            if let n = raw["count"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite {
+                return n.intValue
+            }
+            if let i = raw["count"] as? Int { return i }
+            return 0
+        }()
+        let windowSec: Double = {
+            if let n = raw["windowSec"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite {
+                return n.doubleValue
+            }
+            if let d = raw["windowSec"] as? Double, d.isFinite { return d }
+            return 0.0
+        }()
+        return V3HFSMLoopAlert(active: active, pattern: pattern, count: count, windowSec: windowSec)
+    }
+}
+
+/// BEV V3.8n (#2845): Top state hotspot row from `globalThis.__FSM_HFSM_HOTSPOTS__`.
+public struct V3HFSMHotspotState: Codable, Equatable, Sendable, Identifiable {
+    public let code: String
+    public let label: String
+    public let pct: Double
+    public let hits: Int
+    public let retreats: Int
+    public var id: String { code }
+
+    public init(code: String, label: String, pct: Double, hits: Int, retreats: Int) {
+        self.code = V3HFSMState.normalizeCode(code)
+        self.label = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.pct = pct.isFinite ? max(0.0, min(100.0, pct)) : 0.0
+        self.hits = max(0, hits)
+        self.retreats = max(0, retreats)
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "code": code,
+            "label": label,
+            "pct": (pct * 10.0).rounded() / 10.0,
+            "hits": hits,
+            "retreats": retreats
+        ]
+    }
+}
+
+/// BEV V3.8n (#2845): Top edge transition hotspot row from `globalThis.__FSM_HFSM_HOTSPOTS__`.
+public struct V3HFSMHotspotEdge: Codable, Equatable, Sendable, Identifiable {
+    public let from: String
+    public let to: String
+    public let count: Int
+    public let isLoop: Bool
+    public var id: String { "\(from)->\(to)" }
+
+    public init(from: String, to: String, count: Int, isLoop: Bool) {
+        self.from = V3HFSMState.normalizeCode(from)
+        self.to = V3HFSMState.normalizeCode(to)
+        self.count = max(0, count)
+        self.isLoop = isLoop
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "from": from,
+            "to": to,
+            "count": count,
+            "isLoop": isLoop
+        ]
+    }
+}
+
+/// BEV V3.8n (#2845): Compact O(1) hotspot profiler snapshot exposed in `/api/v3/fsm/status` & `/api/v3/status` (NEVER bloated into 60Hz JSONL!).
+public struct V3HFSMHotspotsSnapshot: Codable, Equatable, Sendable {
+    public let totalTicks: Int
+    public let topStates: [V3HFSMHotspotState]
+    public let topEdges: [V3HFSMHotspotEdge]
+
+    public init(totalTicks: Int, topStates: [V3HFSMHotspotState], topEdges: [V3HFSMHotspotEdge]) {
+        self.totalTicks = max(0, totalTicks)
+        self.topStates = Array(topStates.prefix(12))
+        self.topEdges = Array(topEdges.prefix(12))
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "totalTicks": totalTicks,
+            "topStates": topStates.map { $0.toDictionary() },
+            "topEdges": topEdges.map { $0.toDictionary() }
+        ]
+    }
+
+    public static func parse(from rawAny: Any?) -> V3HFSMHotspotsSnapshot? {
+        guard let raw = rawAny as? [AnyHashable: Any] else { return nil }
+        let readInt: (Any?) -> Int = { v in
+            if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite { return n.intValue }
+            if let i = v as? Int { return i }
+            return 0
+        }
+        let readDbl: (Any?) -> Double = { v in
+            if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite { return n.doubleValue }
+            if let d = v as? Double, d.isFinite { return d }
+            return 0.0
+        }
+        let totalTicks = readInt(raw["totalTicks"])
+        var states: [V3HFSMHotspotState] = []
+        if let arr = raw["topStates"] as? [Any] {
+            for item in arr.prefix(12) {
+                guard let d = item as? [AnyHashable: Any] else { continue }
+                let code = V3HFSMState.normalizeCode((d["code"] as? String) ?? "")
+                guard !code.isEmpty else { continue }
+                let label = (d["label"] as? String) ?? ""
+                states.append(V3HFSMHotspotState(
+                    code: code,
+                    label: label,
+                    pct: readDbl(d["pct"]),
+                    hits: readInt(d["hits"]),
+                    retreats: readInt(d["retreats"])
+                ))
+            }
+        }
+        var edges: [V3HFSMHotspotEdge] = []
+        if let arr = raw["topEdges"] as? [Any] {
+            for item in arr.prefix(12) {
+                guard let d = item as? [AnyHashable: Any] else { continue }
+                let from = V3HFSMState.normalizeCode((d["from"] as? String) ?? "")
+                let to = V3HFSMState.normalizeCode((d["to"] as? String) ?? "")
+                guard !to.isEmpty else { continue }
+                let isLoop: Bool = {
+                    if let b = d["isLoop"] as? Bool { return b }
+                    if let n = d["isLoop"] as? NSNumber { return n.boolValue }
+                    return false
+                }()
+                edges.append(V3HFSMHotspotEdge(from: from, to: to, count: readInt(d["count"]), isLoop: isLoop))
+            }
+        }
+        guard totalTicks > 0 || !states.isEmpty || !edges.isEmpty else { return nil }
+        return V3HFSMHotspotsSnapshot(totalTicks: totalTicks, topStates: states, topEdges: edges)
+    }
+}
+
+/// BEV V3.8m/V3.8n (#2825/#2826/#2828/#2845): Canonical 35-node deep HFSM telemetry emitted by FSM v232b (`act.hfsm` / `globalThis.__FSM_HFSM_STATE__`).
 /// `phase`: `1...6` for main 6 mission stages, `0` for global interrupts (`INT-1`..`INT-4`).
-/// Optional 4-step contract fields (`retreatTo`, `advanceTo`, `transition`, `reason`) are passed through non-breakingly when present.
+/// Optional fields (`retreatTo`, `advanceTo`, `transition`, `reason`, `callStack`, `returnTo`, `depth`, `triedPlaybooks`, `loopAlert`) pass through cleanly when present.
 public struct V3HFSMState: Codable, Equatable, Sendable {
     public let phase: Int
     public let code: String
@@ -261,6 +433,18 @@ public struct V3HFSMState: Codable, Equatable, Sendable {
     public let advanceTo: String?
     public let transition: String?
     public let reason: String?
+    public let callStack: [String]
+    public let returnTo: String?
+    public let depth: Int
+    public let triedPlaybooks: [String]
+    public let loopAlert: V3HFSMLoopAlert?
+
+    /// Defensive normalization: maps legacy `"5c"` -> `"5c-0"` cleanly for 35-node parity.
+    public static func normalizeCode(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.lowercased() == "5c" { return "5c-0" }
+        return t
+    }
 
     public init(
         phase: Int,
@@ -269,19 +453,33 @@ public struct V3HFSMState: Codable, Equatable, Sendable {
         retreatTo: String? = nil,
         advanceTo: String? = nil,
         transition: String? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        callStack: [String] = [],
+        returnTo: String? = nil,
+        depth: Int? = nil,
+        triedPlaybooks: [String] = [],
+        loopAlert: V3HFSMLoopAlert? = nil
     ) {
         self.phase = max(0, min(6, phase))
-        self.code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.code = Self.normalizeCode(code)
         self.label = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let r = retreatTo?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let a = advanceTo?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let r = retreatTo.map(Self.normalizeCode)
+        let a = advanceTo.map(Self.normalizeCode)
         let t = transition?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rs = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rt = returnTo.map(Self.normalizeCode)
         self.retreatTo = (r?.isEmpty == false) ? r : nil
         self.advanceTo = (a?.isEmpty == false) ? a : nil
         self.transition = (t?.isEmpty == false) ? t : nil
         self.reason = (rs?.isEmpty == false) ? rs : nil
+        let cleanStack = callStack.prefix(12).map(Self.normalizeCode).filter { !$0.isEmpty }
+        self.callStack = cleanStack
+        self.returnTo = (rt?.isEmpty == false) ? rt : nil
+        let resolvedDepth = depth ?? max(0, cleanStack.count - 1)
+        self.depth = max(0, min(12, resolvedDepth))
+        var seenPb = Set<String>()
+        self.triedPlaybooks = triedPlaybooks.prefix(12).map(Self.normalizeCode).filter { !$0.isEmpty && seenPb.insert($0).inserted }
+        self.loopAlert = loopAlert
     }
 
     public var isInterrupt: Bool {
@@ -304,20 +502,42 @@ public struct V3HFSMState: Codable, Equatable, Sendable {
         if let advanceTo, !advanceTo.isEmpty { dict["advanceTo"] = advanceTo }
         if let transition, !transition.isEmpty { dict["transition"] = transition }
         if let reason, !reason.isEmpty { dict["reason"] = reason }
+        if !callStack.isEmpty {
+            dict["callStack"] = callStack
+            dict["depth"] = depth
+        } else if depth > 0 {
+            dict["depth"] = depth
+        }
+        if let returnTo, !returnTo.isEmpty { dict["returnTo"] = returnTo }
+        if !triedPlaybooks.isEmpty { dict["triedPlaybooks"] = triedPlaybooks }
+        if let loopAlert { dict["loopAlert"] = loopAlert.toDictionary() }
         return dict
     }
 
-    /// Parses an optional JS `hfsm` dictionary (`{ phase, code, label, retreatTo?, advanceTo?, transition?, reason? }`) with strict NaN/boolean safety.
+    /// Parses an optional JS `hfsm` dictionary (`{ phase, code, label, retreatTo?, advanceTo?, transition?, reason?, callStack?, returnTo?, depth?, triedPlaybooks?, loopAlert? }`).
     public static func parse(from rawAny: Any?) -> V3HFSMState? {
         guard let rawAny, !(rawAny is NSNull) else { return nil }
         guard let raw = rawAny as? [AnyHashable: Any] else { return nil }
-        let rawCode = (raw["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawCode = Self.normalizeCode((raw["code"] as? String) ?? "")
         let rawLabel = (raw["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !rawCode.isEmpty || !rawLabel.isEmpty else { return nil }
-        let rawRetreatTo = (raw["retreatTo"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawAdvanceTo = (raw["advanceTo"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawRetreatTo = (raw["retreatTo"] as? String).map(Self.normalizeCode)
+        let rawAdvanceTo = (raw["advanceTo"] as? String).map(Self.normalizeCode)
         let rawTransition = (raw["transition"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawReason = (raw["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawReturnTo = (raw["returnTo"] as? String).map(Self.normalizeCode)
+
+        let rawStack: [String] = (raw["callStack"] as? [Any])?.compactMap { ($0 as? String).map(Self.normalizeCode) }.filter { !$0.isEmpty } ?? []
+        let rawTried: [String] = (raw["triedPlaybooks"] as? [Any])?.compactMap { ($0 as? String).map(Self.normalizeCode) }.filter { !$0.isEmpty } ?? []
+        let rawDepth: Int? = {
+            let v = raw["depth"]
+            if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite {
+                return Int(n.doubleValue.rounded())
+            }
+            if let i = v as? Int { return i }
+            return nil
+        }()
+        let rawLoopAlert = V3HFSMLoopAlert.parse(from: raw["loopAlert"])
 
         let parsedPhase: Int? = {
             let v = raw["phase"]
@@ -353,12 +573,17 @@ public struct V3HFSMState: Codable, Equatable, Sendable {
             retreatTo: rawRetreatTo,
             advanceTo: rawAdvanceTo,
             transition: rawTransition,
-            reason: rawReason
+            reason: rawReason,
+            callStack: rawStack,
+            returnTo: rawReturnTo,
+            depth: rawDepth,
+            triedPlaybooks: rawTried,
+            loopAlert: rawLoopAlert
         )
     }
 }
 
-/// Edge-triggered HFSM sub-state transition entry (bounded 24-entry ring buffer for live flow-graph progress).
+/// Edge-triggered HFSM sub-state transition entry (bounded 64-entry ring buffer for live flow-graph progress).
 public struct V3HFSMTransitionEntry: Codable, Equatable, Sendable {
     public let from: String
     public let to: String
@@ -367,8 +592,8 @@ public struct V3HFSMTransitionEntry: Codable, Equatable, Sendable {
     public let step: Int
 
     public init(from: String, to: String, transition: String, reason: String, step: Int) {
-        self.from = from
-        self.to = to
+        self.from = V3HFSMState.normalizeCode(from)
+        self.to = V3HFSMState.normalizeCode(to)
         self.transition = transition
         self.reason = reason
         self.step = step
@@ -486,11 +711,14 @@ public final class V3MinimalFSMHost {
     private var _registeredSkills: [String] = []
     private var _activeCallStack: [String] = []
     private var _callCounts: [String: Int] = [:]
+    public static let maxHFSMHistoryEntries: Int = 64
+
     private var _recentTransitions: [[String: Any]] = []
     private var _spatialMemoryStats: [String: Any] = [:]
     private var _latestHFSM: V3HFSMState? = nil
     private var _hfsmHistory: [V3HFSMTransitionEntry] = []
     private var _hfsmCompletedCodes: [String] = []
+    private var _hfsmHotspots: V3HFSMHotspotsSnapshot? = nil
     private var _hfsmTickCounter: Int = 0
     private var _hfsmPrevCode: String = ""
 
@@ -568,6 +796,8 @@ public final class V3MinimalFSMHost {
       globalThis.__FSM_HFSM_STATE__ = null;
       globalThis.__FSM_HFSM_HISTORY__ = [];
       globalThis.__FSM_HFSM_COMPLETED__ = [];
+      globalThis.__FSM_HFSM_COMPLETED_CODES__ = [];
+      globalThis.__FSM_HFSM_HOTSPOTS__ = null;
       __stoppingRun = false;
     }
 
@@ -823,14 +1053,20 @@ public final class V3MinimalFSMHost {
         return _hfsmCompletedCodes
     }
 
+    public var hfsmHotspots: V3HFSMHotspotsSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _hfsmHotspots
+    }
+
     private static func sanitizeHFSMHistory(_ raw: Any?) -> [V3HFSMTransitionEntry]? {
         guard let arr = raw as? [Any] else { return nil }
         var out: [V3HFSMTransitionEntry] = []
-        out.reserveCapacity(min(24, arr.count))
-        for item in arr.suffix(24) {
+        out.reserveCapacity(min(maxHFSMHistoryEntries, arr.count))
+        for item in arr.suffix(maxHFSMHistoryEntries) {
             guard let d = item as? [AnyHashable: Any] else { continue }
-            let from = ((d["from"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let to = ((d["to"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let from = V3HFSMState.normalizeCode((d["from"] as? String) ?? "")
+            let to = V3HFSMState.normalizeCode((d["to"] as? String) ?? "")
             guard !to.isEmpty else { continue }
             let tr = ((d["transition"] as? String) ?? "advance").trimmingCharacters(in: .whitespacesAndNewlines)
             let reason = ((d["reason"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -852,12 +1088,12 @@ public final class V3MinimalFSMHost {
         var out: [String] = []
         for item in arr {
             guard let s = item as? String else { continue }
-            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            let t = V3HFSMState.normalizeCode(s)
             guard !t.isEmpty else { continue }
             if seen.insert(t).inserted {
                 out.append(t)
             }
-            if out.count >= 32 { break }
+            if out.count >= 40 { break }
         }
         return out
     }
@@ -899,6 +1135,7 @@ public final class V3MinimalFSMHost {
         _latestHFSM = nil
         _hfsmHistory = []
         _hfsmCompletedCodes = []
+        _hfsmHotspots = nil
         _hfsmTickCounter = 0
         _hfsmPrevCode = ""
     }
@@ -1049,6 +1286,7 @@ public final class V3MinimalFSMHost {
         _latestHFSM = nil
         _hfsmHistory = []
         _hfsmCompletedCodes = []
+        _hfsmHotspots = nil
         _hfsmTickCounter = 0
         _hfsmPrevCode = ""
         lastError = nil
@@ -1115,6 +1353,9 @@ public final class V3MinimalFSMHost {
             var hDict = hfsm.toDictionary()
             hDict["completedCodes"] = _hfsmCompletedCodes
             hDict["history"] = _hfsmHistory.map { $0.toDictionary() }
+            if let hs = _hfsmHotspots {
+                hDict["hotspots"] = hs.toDictionary()
+            }
             dict["hfsm"] = hDict
             dict["hfsmPhase"] = hfsm.phase
             dict["hfsmCode"] = hfsm.code
@@ -1123,12 +1364,22 @@ public final class V3MinimalFSMHost {
             if let a = hfsm.advanceTo { dict["hfsmAdvanceTo"] = a }
             if let t = hfsm.transition { dict["hfsmTransition"] = t }
             if let rs = hfsm.reason { dict["hfsmReason"] = rs }
+            if !hfsm.callStack.isEmpty {
+                dict["hfsmCallStack"] = hfsm.callStack
+                dict["hfsmDepth"] = hfsm.depth
+            }
+            if let rt = hfsm.returnTo { dict["hfsmReturnTo"] = rt }
+            if !hfsm.triedPlaybooks.isEmpty { dict["hfsmTriedPlaybooks"] = hfsm.triedPlaybooks }
+            if let la = hfsm.loopAlert { dict["hfsmLoopAlert"] = la.toDictionary() }
         }
         if !_hfsmCompletedCodes.isEmpty {
             dict["hfsmCompletedCodes"] = _hfsmCompletedCodes
         }
         if !_hfsmHistory.isEmpty {
             dict["hfsmHistory"] = _hfsmHistory.map { $0.toDictionary() }
+        }
+        if let hs = _hfsmHotspots {
+            dict["hfsmHotspots"] = hs.toDictionary()
         }
         return dict
     }
@@ -1369,7 +1620,7 @@ public final class V3MinimalFSMHost {
         }
         _latestHFSM = act.hfsm
 
-        // Read JS-provided history (`globalThis.__FSM_HFSM_HISTORY__`) if non-empty, else edge-track in Swift cleanly.
+        // Read JS-provided history (`globalThis.__FSM_HFSM_HISTORY__`), completedCodes, & hotspots if present.
         var usedJSHistory = false
         if let histVal = ctx.objectForKeyedSubscript("__FSM_HFSM_HISTORY__"),
            !histVal.isUndefined, !histVal.isNull,
@@ -1387,6 +1638,19 @@ public final class V3MinimalFSMHost {
                   let parsedComp = Self.sanitizeCompletedCodes(compVal.toArray()) {
             _hfsmCompletedCodes = parsedComp
             usedJSCompleted = true
+        } else if let compCodesVal = ctx.objectForKeyedSubscript("__FSM_HFSM_COMPLETED_CODES__"),
+                  !compCodesVal.isUndefined, !compCodesVal.isNull,
+                  let parsedComp = Self.sanitizeCompletedCodes(compCodesVal.toArray()) {
+            _hfsmCompletedCodes = parsedComp
+            usedJSCompleted = true
+        }
+        if let hsFromAction = V3HFSMHotspotsSnapshot.parse(from: rawHfsmDictForExtras?["hotspots"]) {
+            _hfsmHotspots = hsFromAction
+        } else if let hsVal = ctx.objectForKeyedSubscript("__FSM_HFSM_HOTSPOTS__"),
+                  !hsVal.isUndefined, !hsVal.isNull {
+            _hfsmHotspots = V3HFSMHotspotsSnapshot.parse(from: hsVal.toDictionary())
+        } else if act.hfsm == nil {
+            _hfsmHotspots = nil
         }
 
         if let curH = act.hfsm, !curH.code.isEmpty {
@@ -1419,8 +1683,8 @@ public final class V3MinimalFSMHost {
                         reason: rsnStr,
                         step: _hfsmTickCounter
                     ))
-                    if _hfsmHistory.count > 24 {
-                        _hfsmHistory.removeFirst(_hfsmHistory.count - 24)
+                    if _hfsmHistory.count > Self.maxHFSMHistoryEntries {
+                        _hfsmHistory.removeFirst(_hfsmHistory.count - Self.maxHFSMHistoryEntries)
                     }
                 }
                 _hfsmPrevCode = curCode

@@ -352,6 +352,9 @@ public final class NativePS5StudioModel: ObservableObject {
                 hfsmAdvanceTo: out.hfsmAdvanceTo ?? cur.hfsmAdvanceTo,
                 hfsmTransition: out.hfsmTransition ?? cur.hfsmTransition,
                 hfsmReason: out.hfsmReason ?? cur.hfsmReason,
+                hfsmCallStack: !out.hfsmCallStack.isEmpty ? out.hfsmCallStack : cur.hfsmCallStack,
+                hfsmReturnTo: out.hfsmReturnTo ?? cur.hfsmReturnTo,
+                hfsmLoopPattern: (out.hfsmLoopAlert?.active == true ? out.hfsmLoopAlert?.pattern : nil) ?? cur.hfsmLoopPattern,
                 fsmAction: cur.fsmAction,
                 mlAct: mlAct,
                 appliedAction: cur.appliedAction,
@@ -2674,7 +2677,12 @@ public final class NativePS5StudioModel: ObservableObject {
                             hfsmRetreatTo: fsmHFSMNow?.retreatTo,
                             hfsmAdvanceTo: fsmHFSMNow?.advanceTo,
                             hfsmTransition: fsmHFSMNow?.transition,
-                            hfsmReason: fsmHFSMNow?.reason
+                            hfsmReason: fsmHFSMNow?.reason,
+                            hfsmCallStack: fsmHFSMNow?.callStack ?? [],
+                            hfsmReturnTo: fsmHFSMNow?.returnTo,
+                            hfsmDepth: fsmHFSMNow?.depth ?? 0,
+                            hfsmTriedPlaybooks: fsmHFSMNow?.triedPlaybooks ?? [],
+                            hfsmLoopAlert: fsmHFSMNow?.loopAlert
                         )
                     } else if let fsmHFSMNow {
                         v3Output = V3PipelineOutput(
@@ -2707,7 +2715,12 @@ public final class NativePS5StudioModel: ObservableObject {
                             hfsmRetreatTo: fsmHFSMNow.retreatTo,
                             hfsmAdvanceTo: fsmHFSMNow.advanceTo,
                             hfsmTransition: fsmHFSMNow.transition,
-                            hfsmReason: fsmHFSMNow.reason
+                            hfsmReason: fsmHFSMNow.reason,
+                            hfsmCallStack: fsmHFSMNow.callStack,
+                            hfsmReturnTo: fsmHFSMNow.returnTo,
+                            hfsmDepth: fsmHFSMNow.depth,
+                            hfsmTriedPlaybooks: fsmHFSMNow.triedPlaybooks,
+                            hfsmLoopAlert: fsmHFSMNow.loopAlert
                         )
                     } else {
                         v3Output = out
@@ -2952,6 +2965,9 @@ public final class NativePS5StudioModel: ObservableObject {
             hfsmAdvanceTo: hfsmNow?.advanceTo,
             hfsmTransition: hfsmNow?.transition,
             hfsmReason: hfsmNow?.reason,
+            hfsmCallStack: hfsmNow?.callStack ?? [],
+            hfsmReturnTo: hfsmNow?.returnTo,
+            hfsmLoopPattern: (hfsmNow?.loopAlert?.active == true) ? hfsmNow?.loopAlert?.pattern : nil,
             fsmAction: fsmAct,
             mlAct: mlAct,
             appliedAction: appliedAct,
