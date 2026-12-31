@@ -481,213 +481,244 @@ public struct NativeStudioView: View {
     private var topBar: some View {
         let vlmTuningActive = model.mapSearchState.isRunning || model.v3VLMAssistInFlight
         let aiEffectivelyActive = model.isAIRunning || vlmTuningActive
-        return HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(vlmTuningActive ? Color.cyan : (model.isAIRunning ? Color.orange : (model.isPerceptionRunning ? Color.purple : (model.isConnected ? Color.green : Color.gray.opacity(0.55)))))
-                    .frame(width: 9, height: 9)
-                    .shadow(color: vlmTuningActive ? Color.cyan.opacity(0.8) : (model.isAIRunning ? Color.orange.opacity(0.75) : (model.isPerceptionRunning ? Color.purple.opacity(0.75) : .clear)), radius: 4)
-                Text("PS5 AI STUDIO")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white)
-                Text(AppBuildInfo.badgeText)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.cyan.opacity(0.16))
-                    .foregroundColor(Color(red: 0.49, green: 0.83, blue: 0.99))
-                    .overlay(Capsule().stroke(Color.cyan.opacity(0.55), lineWidth: 0.8))
-                    .clipShape(Capsule())
-                    .help("目前執行中的 PS5 AI Studio Release 版本與編譯時間")
-                let topBarEngineOptions: [ZeroLeakSegmentedPicker<String>.Option] = (model.v5ModelAvailable || model.worldModelEnginePreference == .v5)
-                    ? [.init(value: "v3", label: "V3"), .init(value: "v4", label: "V4"), .init(value: "v5", label: "V5")]
-                    : [.init(value: "v3", label: "V3"), .init(value: "v4", label: "V4")]
-                ZeroLeakSegmentedPicker(
-                    selection: Binding<String>(
-                        get: {
-                            if model.worldModelEnginePreference == .v5 || model.activeWorldModelEngine == "v5" { return "v5" }
-                            return (model.worldModelEnginePreference == .v4 || model.activeWorldModelEngine == "v4") ? "v4" : "v3"
-                        },
-                        set: { next in
-                            model.setWorldModelEngine(WorldModelEngineSelection.parse(next) ?? .v3)
-                        }
-                    ),
-                    options: topBarEngineOptions,
-                    accent: model.activeWorldModelEngine == "v5" ? .cyan : (model.activeWorldModelEngine == "v4" ? .purple : .mint),
-                    fontSize: 9.5,
-                    verticalPadding: 2.0
-                )
-                .frame(width: topBarEngineOptions.count == 3 ? 104 : 72)
-                .help(
-                    model.worldModelFallbackReason != nil
-                        ? "請求 V4.0，但尚未找到 V4 模型（自動退回 \(model.worldModelV3.modelVersionTag)）"
-                        : "切換世界模型引擎（目前：\(model.worldModelV3.modelVersionTag)）"
-                )
-                if model.worldModelFallbackReason != nil {
-                    Text("↩V3")
-                        .font(.system(size: 9, weight: .black, design: .monospaced))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1.5)
-                        .background(Color.orange.opacity(0.24))
-                        .foregroundColor(.orange)
-                        .cornerRadius(4)
-                        .help("V4.0 .mlmodelc 尚未安裝，已安全自動退回 V3.3")
-                }
-                if vlmTuningActive {
-                    Text(model.mapSearchState.isRunning ? "⚡ VLM 地圖搜尋中" : "⚡ 按需 VLM 介入中")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.cyan.opacity(0.24))
+        return GeometryReader { g in
+            let isTight = g.size.width < 1340
+            HStack(spacing: isTight ? 5 : 8) {
+                HStack(spacing: isTight ? 4 : 6) {
+                    Circle()
+                        .fill(vlmTuningActive ? Color.cyan : (model.isAIRunning ? Color.orange : (model.isPerceptionRunning ? Color.purple : (model.isConnected ? Color.green : Color.gray.opacity(0.55)))))
+                        .frame(width: 8, height: 8)
+                        .shadow(color: vlmTuningActive ? Color.cyan.opacity(0.8) : (model.isAIRunning ? Color.orange.opacity(0.75) : (model.isPerceptionRunning ? Color.purple.opacity(0.75) : .clear)), radius: 4)
+                    Text(isTight ? "PS5 AI" : "PS5 AI STUDIO")
+                        .font(.system(size: isTight ? 11.5 : 12.5, weight: .semibold))
                         .foregroundColor(.white)
-                        .overlay(Capsule().stroke(Color.cyan.opacity(0.85), lineWidth: 1))
-                        .clipShape(Capsule())
-                }
-                if model.isConnected {
-                    Text("\(model.streamFPS) / \(model.renderFPS) FPS")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                    Text(AppBuildInfo.badgeText)
+                        .font(.system(size: isTight ? 8.6 : 9.2, weight: .bold, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundColor(model.renderFPS >= 50 ? .mint : (model.renderFPS >= 25 ? .yellow : .orange))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.08))
-                        .cornerRadius(5)
-                        .frame(width: 90)
-                        .help("串流收包 FPS / 畫面實際渲染 FPS")
+                        .lineLimit(1)
+                        .padding(.horizontal, isTight ? 4.5 : 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.cyan.opacity(0.16))
+                        .foregroundColor(Color(red: 0.49, green: 0.83, blue: 0.99))
+                        .overlay(Capsule().stroke(Color.cyan.opacity(0.55), lineWidth: 0.8))
+                        .clipShape(Capsule())
+                        .help("目前執行中的 PS5 AI Studio Release 版本與編譯時間")
+                    let topBarEngineOptions: [ZeroLeakSegmentedPicker<String>.Option] = (model.v5ModelAvailable || model.worldModelEnginePreference == .v5)
+                        ? [.init(value: "v3", label: "V3"), .init(value: "v4", label: "V4"), .init(value: "v5", label: "V5")]
+                        : [.init(value: "v3", label: "V3"), .init(value: "v4", label: "V4")]
+                    ZeroLeakSegmentedPicker(
+                        selection: Binding<String>(
+                            get: {
+                                if model.worldModelEnginePreference == .v5 || model.activeWorldModelEngine == "v5" { return "v5" }
+                                return (model.worldModelEnginePreference == .v4 || model.activeWorldModelEngine == "v4") ? "v4" : "v3"
+                            },
+                            set: { next in
+                                model.setWorldModelEngine(WorldModelEngineSelection.parse(next) ?? .v3)
+                            }
+                        ),
+                        options: topBarEngineOptions,
+                        accent: model.activeWorldModelEngine == "v5" ? .cyan : (model.activeWorldModelEngine == "v4" ? .purple : .mint),
+                        fontSize: isTight ? 8.8 : 9.3,
+                        verticalPadding: 1.8
+                    )
+                    .frame(width: topBarEngineOptions.count == 3 ? (isTight ? 84 : 98) : (isTight ? 60 : 68))
+                    .help(
+                        model.worldModelFallbackReason != nil
+                            ? "請求 V4.0，但尚未找到 V4 模型（自動退回 \(model.worldModelV3.modelVersionTag)）"
+                            : "切換世界模型引擎（目前：\(model.worldModelV3.modelVersionTag)）"
+                    )
+                    if model.worldModelFallbackReason != nil {
+                        Text("↩V3")
+                            .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 3.5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(0.24))
+                            .foregroundColor(.orange)
+                            .cornerRadius(4)
+                            .help("V4.0 .mlmodelc 尚未安裝，已安全自動退回 V3.3")
+                    }
+                    if vlmTuningActive {
+                        Text(model.mapSearchState.isRunning ? "⚡ VLM" : "⚡ VLM中")
+                            .font(.system(size: 9.8, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.cyan.opacity(0.24))
+                            .foregroundColor(.white)
+                            .overlay(Capsule().stroke(Color.cyan.opacity(0.85), lineWidth: 1))
+                            .clipShape(Capsule())
+                    }
+                    if model.isConnected {
+                        Text("\(model.streamFPS)/\(model.renderFPS) FPS")
+                            .font(.system(size: isTight ? 9.8 : 10.6, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(model.renderFPS >= 50 ? .mint : (model.renderFPS >= 25 ? .yellow : .orange))
+                            .padding(.horizontal, isTight ? 4.5 : 5.5)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.08))
+                            .cornerRadius(5)
+                            .lineLimit(1)
+                            .help("串流收包 FPS / 畫面實際渲染 FPS")
+                    }
                 }
-            }
 
-            if model.isConnected {
-                Button("斷線") { model.disconnect() }
+                if model.isConnected {
+                    Button("斷線") { model.disconnect() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                } else {
+                    Button(model.isConnecting || model.isScanningPS5 ? "連線中..." : (isTight ? "連線" : "連線 PS5")) {
+                        model.discoverPS5OnLAN(silent: true)
+                        model.connect(autoWake: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.small)
+                    .disabled(model.isConnecting)
+                }
+
+                Picker("", selection: Binding(
+                    get: { model.resolutionPreset },
+                    set: { model.applyResolutionChange($0) }
+                )) {
+                    Text("360p").tag(1)
+                    Text("540p").tag(2)
+                    Text("720p").tag(3)
+                    Text("1080p").tag(4)
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: isTight ? 64 : 74)
+                .help("調整 PS5 串流解析度（360p / 540p / 720p / 1080p）")
+
+                Button {
+                    model.toggleAudio()
+                } label: {
+                    Image(systemName: model.isAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(model.isAudioEnabled ? "靜音遊戲音效" : "開啟遊戲音效")
+
+                if !model.lanWebURL.isEmpty {
+                    Button {
+                        model.isWebServerLiveStreaming.toggle()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Circle()
+                                .fill(model.isWebServerLiveStreaming ? Color.green : Color.gray.opacity(0.6))
+                                .frame(width: 6, height: 6)
+                            Text(isTight ? "網頁" : "網頁即時")
+                                .font(.system(size: isTight ? 10.2 : 10.8, weight: .medium))
+                                .lineLimit(1)
+                        }
+                    }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-            } else {
-                Button(model.isConnecting || model.isScanningPS5 ? "連線中..." : "連線 PS5") {
-                    model.discoverPS5OnLAN(silent: true)
-                    model.connect(autoWake: true)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.green)
-                .controlSize(.small)
-                .disabled(model.isConnecting)
-            }
+                    .help(model.isWebServerLiveStreaming ? "點擊暫停網頁即時串流" : "點擊開啟網頁即時串流")
 
-            Picker("", selection: Binding(
-                get: { model.resolutionPreset },
-                set: { model.applyResolutionChange($0) }
-            )) {
-                Text("360p").tag(1)
-                Text("540p").tag(2)
-                Text("720p").tag(3)
-                Text("1080p").tag(4)
-            }
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(width: 78)
-            .help("調整 PS5 串流解析度（360p / 540p / 720p / 1080p）")
-
-            Button {
-                model.toggleAudio()
-            } label: {
-                Image(systemName: model.isAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                    .font(.system(size: 12))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help(model.isAudioEnabled ? "靜音遊戲音效" : "開啟遊戲音效")
-
-            if !model.lanWebURL.isEmpty {
-                Button {
-                    model.isWebServerLiveStreaming.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(model.isWebServerLiveStreaming ? Color.green : Color.gray.opacity(0.6))
-                            .frame(width: 6, height: 6)
-                        Text("網頁即時")
-                            .font(.system(size: 11, weight: .medium))
+                    Button {
+                        model.isWebServerLiveStreaming = true
+                        if let url = URL(string: "http://127.0.0.1:8767") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        Image(systemName: "iphone.and.arrow.forward")
+                            .font(.system(size: 11.5))
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("開啟 V3 網頁控制台 (:8767)")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help(model.isWebServerLiveStreaming ? "點擊暫停網頁即時串流" : "點擊開啟網頁即時串流")
+
+                Spacer(minLength: 2)
 
                 Button {
-                    model.isWebServerLiveStreaming = true
-                    if let url = URL(string: "http://127.0.0.1:8767") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    showModelSetupSheet = true
                 } label: {
-                    Image(systemName: "iphone.and.arrow.forward")
-                        .font(.system(size: 12))
+                    Text(isTight ? "🧠 模型" : "🧠 模型設定")
+                        .font(.system(size: isTight ? 10.2 : 10.8, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
+                .tint(.mint)
                 .controlSize(.small)
-                .help("開啟 V3 網頁控制台 (:8767)")
-            }
 
-            Spacer(minLength: 8)
-
-            Button {
-                showModelSetupSheet = true
-            } label: {
-                Text("🧠 模型設定")
-                    .font(.system(size: 11, weight: .semibold))
-            }
-            .buttonStyle(.bordered)
-            .tint(.mint)
-            .controlSize(.small)
-
-            if model.isPerceptionRunning {
-                Button("■ 停止感知") {
-                    model.stopPerception()
+                if model.isPerceptionRunning {
+                    Button {
+                        model.stopPerception()
+                    } label: {
+                        Text("■ 停止感知")
+                            .font(.system(size: isTight ? 10.2 : 10.8, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
+                    .controlSize(.small)
+                    .help("停止 ANE / CoreML / BEV / OCR 感知推論（若 AI 運行中將一併停止 AI）")
+                } else {
+                    Button {
+                        model.startPerception()
+                    } label: {
+                        Text("👁️ 開啟感知")
+                            .font(.system(size: isTight ? 10.2 : 10.8, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.teal)
+                    .controlSize(.small)
+                    .help("獨立開啟 ANE / Depth / BEV 即時感知預覽（不啟動 AI 控制）")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.purple)
-                .controlSize(.small)
-                .help("停止 ANE / CoreML / BEV / OCR 感知推論（若 AI 運行中將一併停止 AI）")
-            } else {
-                Button("👁️ 開啟感知") {
-                    model.startPerception()
-                }
-                .buttonStyle(.bordered)
-                .tint(.teal)
-                .controlSize(.small)
-                .help("獨立開啟 ANE / Depth / BEV 即時感知預覽（不啟動 AI 控制）")
-            }
 
-            if aiEffectivelyActive {
-                Button(vlmTuningActive && !model.isAIRunning ? "■ 停止 VLM/AI" : "■ 停止 AI") { model.stopAI() }
+                if aiEffectivelyActive {
+                    Button {
+                        model.stopAI()
+                    } label: {
+                        Text(vlmTuningActive && !model.isAIRunning ? "■ 停 VLM" : (isTight ? "■ 停 AI" : "■ 停止 AI"))
+                            .font(.system(size: isTight ? 10.2 : 10.8, weight: .semibold))
+                            .lineLimit(1)
+                    }
                     .buttonStyle(.borderedProminent)
                     .tint(vlmTuningActive ? .cyan : .orange)
                     .controlSize(.small)
-            } else {
-                Button("▶ 開始 V3 AI") {
-                    model.startAI()
+                } else {
+                    Button {
+                        model.startAI()
+                    } label: {
+                        Text(isTight ? "▶ 開始 AI" : "▶ 開始 V3 AI")
+                            .font(.system(size: isTight ? 10.2 : 10.8, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
-                .controlSize(.small)
-            }
 
-            ZeroLeakSegmentedPicker(
-                selection: $panelMode,
-                options: [
-                    .init(value: .cockpit, label: "🚀 駕駛艙"),
-                    .init(value: .engineering, label: "🔧 工程模式"),
-                    .init(value: .training, label: "🎬 訓練模式")
-                ],
-                accent: .cyan,
-                fontSize: 10.2,
-                verticalPadding: 3.0
-            )
-            .frame(width: 286)
-            .help("切換三大面板模式：駕駛艙 (50%/50% 畫面與 3D Voxel 同尺寸對照) / 工程模式 (1/4 畫面 + 全工程面板) / 訓練模式 (全寬 60 FPS 大畫面)")
+                ZeroLeakSegmentedPicker(
+                    selection: $panelMode,
+                    options: isTight
+                        ? [
+                            .init(value: .cockpit, label: "🚀駕駛艙"),
+                            .init(value: .engineering, label: "🔧工程"),
+                            .init(value: .training, label: "🎬訓練")
+                        ]
+                        : [
+                            .init(value: .cockpit, label: "🚀 駕駛艙"),
+                            .init(value: .engineering, label: "🔧 工程模式"),
+                            .init(value: .training, label: "🎬 訓練模式")
+                        ],
+                    accent: .cyan,
+                    fontSize: isTight ? 9.4 : 10.0,
+                    verticalPadding: 2.6
+                )
+                .frame(width: isTight ? 198 : 262)
+                .help("切換三大面板模式：駕駛艙 (50%/50% 畫面與 3D Voxel 同尺寸對照) / 工程模式 (1/4 畫面 + 全工程面板) / 訓練模式 (全寬 60 FPS 大畫面)")
+            }
+            .padding(.horizontal, isTight ? 6 : 9)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 10)
-        .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+        .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
         .background(Color(red: 0.06, green: 0.08, blue: 0.125))
         .clipped()
     }

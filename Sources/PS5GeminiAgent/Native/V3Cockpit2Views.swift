@@ -30,6 +30,7 @@ struct V3BEVOccupancyViewportCard: View {
     let bev: V3BEV25cmSnapshot
     var style: LayoutStyle = .standard
     var fixedViewportHeight: CGFloat? = nil
+    var compactMode: Bool = false
 
     @AppStorage("ps5_studio_bev_view_mode") private var storedViewMode: Int = V3BEVViewMode.voxel3D.rawValue
     @State private var cameraResetToken: Int = 0
@@ -77,13 +78,15 @@ struct V3BEVOccupancyViewportCard: View {
 
     var body: some View {
         let isHero = (style == .heroEqual16x9)
-        VStack(alignment: .leading, spacing: 5) {
-            // Slim Header Row (`24px` height — matches Left Video header height identically in hero mode!)
-            HStack(spacing: 5) {
-                Text(style == .compact ? "🧊 3D Voxel 32m" : "🧊 3D Occupancy Voxel (64×112×8 · 32m)")
-                    .font(.system(size: isHero ? 10.8 : 10.2, weight: .bold))
+        let isTight = compactMode || style == .compact
+        VStack(alignment: .leading, spacing: isTight ? 4 : 5) {
+            // Slim Header Row (`22px` height — compact title never truncates to `3D Occu...`!)
+            HStack(spacing: 4) {
+                Text(isTight ? "🧊 3D Voxel" : "🧊 3D Voxel 32m")
+                    .font(.system(size: isTight ? 10.0 : 10.6, weight: .bold))
                     .foregroundColor(.cyan)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 if bev.isOnFootMode {
                     badge("🚶步行", fg: Color(red: 0.45, green: 0.96, blue: 1.0), bg: Color.cyan.opacity(0.22))
@@ -95,27 +98,27 @@ struct V3BEVOccupancyViewportCard: View {
                     let tgtCol: Color = (tgt.kind == "car") ? Color(red: 1.0, green: 0.84, blue: 0.16)
                         : (tgt.kind == "paynspray" ? Color(red: 1.0, green: 0.36, blue: 0.90) : .cyan)
                     let tgtTitle = tgt.label.isEmpty ? (tgt.kind == "car" ? "車輛" : (tgt.kind == "paynspray" ? "噴漆店" : "導航點")) : tgt.label
-                    badge(String(format: "%@%@ %.0fm", tgtIcon, tgtTitle, tgtDist), fg: tgtCol, bg: tgtCol.opacity(0.22))
+                    badge(String(format: "%@%@ %.0fm", tgtIcon, isTight ? "" : tgtTitle, tgtDist), fg: tgtCol, bg: tgtCol.opacity(0.22))
                 }
 
                 if bev.l5ContactLocked {
-                    badge("L5 碰撞", fg: Color(red: 1.0, green: 0.35, blue: 0.88), bg: Color.pink.opacity(0.28))
+                    badge("L5", fg: Color(red: 1.0, green: 0.35, blue: 0.88), bg: Color.pink.opacity(0.28))
                 }
                 if bev.topDownActive {
-                    badge(String(format: "俯瞰 %.0f°", bev.pitchDeg), fg: Color(red: 0.72, green: 0.78, blue: 1.0), bg: Color.indigo.opacity(0.32))
+                    badge(String(format: "俯%.0f°", bev.pitchDeg), fg: Color(red: 0.72, green: 0.78, blue: 1.0), bg: Color.indigo.opacity(0.32))
                 }
                 if bev.parallaxCells > 0 {
-                    let pDist = bev.parallaxFrontMinM < 90.0 ? String(format: " %.1fm", bev.parallaxFrontMinM) : ""
-                    badge("⚡視差牆\(bev.parallaxCells)\(pDist)", fg: Color(red: 0.25, green: 0.95, blue: 1.0), bg: Color.purple.opacity(0.32))
+                    let pDist = bev.parallaxFrontMinM < 90.0 ? String(format: "%.0fm", bev.parallaxFrontMinM) : ""
+                    badge("⚡牆\(bev.parallaxCells)\(pDist)", fg: Color(red: 0.25, green: 0.95, blue: 1.0), bg: Color.purple.opacity(0.32))
                 } else if bev.orbitalParallaxActive {
-                    badge("🌀軌道視差", fg: .mint, bg: Color.mint.opacity(0.22))
-                } else if bev.parallaxFusionActive {
-                    badge(String(format: "✨視差×%d +%.0f%%", bev.parallaxFramesFused, bev.voxelConfidenceGain * 100.0), fg: .mint, bg: Color.mint.opacity(0.22))
+                    badge("🌀軌道", fg: .mint, bg: Color.mint.opacity(0.22))
+                } else if !isTight && bev.parallaxFusionActive {
+                    badge(String(format: "✨×%d", bev.parallaxFramesFused), fg: .mint, bg: Color.mint.opacity(0.22))
                 }
                 if bev.corroboratedAebFlag {
                     badge("AEB", fg: .red, bg: Color.red.opacity(0.28))
                 }
-                if bev.flashOccActive {
+                if !isTight && bev.flashOccActive {
                     badge(String(format: "ANE %.1fms", bev.flashOccAneMs), fg: Color(red: 0.96, green: 0.98, blue: 1.0), bg: Color.white.opacity(0.18))
                 }
                 badge(ttcLabel, fg: ttcColor, bg: ttcColor.opacity(0.20))
@@ -123,7 +126,7 @@ struct V3BEVOccupancyViewportCard: View {
                 Spacer(minLength: 2)
 
                 Text(String(format: "%.2fms", bev.bevGpuMs))
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 8.3, weight: .bold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundColor(bev.bevGpuMs <= 1.25 ? .mint : .orange)
                     .lineLimit(1)
@@ -133,8 +136,8 @@ struct V3BEVOccupancyViewportCard: View {
                         isManualOrbit = false
                         cameraResetToken &+= 1
                     } label: {
-                        Text(isManualOrbit ? "↺ 重置跟隨" : "↺ 重置視角")
-                            .font(.system(size: 8.6, weight: .bold))
+                        Text(isManualOrbit ? (isTight ? "↺跟隨" : "↺ 重置跟隨") : (isTight ? "↺重置" : "↺ 重置視角"))
+                            .font(.system(size: isTight ? 8.1 : 8.5, weight: .bold))
                             .lineLimit(1)
                     }
                     .buttonStyle(.borderedProminent)
@@ -145,18 +148,24 @@ struct V3BEVOccupancyViewportCard: View {
 
                 ZeroLeakSegmentedPicker(
                     selection: viewModeBinding,
-                    options: [
-                        .init(value: .voxel3D, label: "3D 立體"),
-                        .init(value: .radar2D, label: "2D 測距"),
-                        .init(value: .dual, label: "雙視圖")
-                    ],
+                    options: isTight
+                        ? [
+                            .init(value: .voxel3D, label: "3D"),
+                            .init(value: .radar2D, label: "2D"),
+                            .init(value: .dual, label: "雙視")
+                        ]
+                        : [
+                            .init(value: .voxel3D, label: "3D 立體"),
+                            .init(value: .radar2D, label: "2D 測距"),
+                            .init(value: .dual, label: "雙視圖")
+                        ],
                     accent: .cyan,
-                    fontSize: style == .compact ? 8.3 : 8.9,
-                    verticalPadding: 1.8
+                    fontSize: isTight ? 8.2 : 8.7,
+                    verticalPadding: 1.6
                 )
-                .frame(width: style == .compact ? 142 : 168)
+                .frame(width: isTight ? 110 : 156)
             }
-            .frame(height: 24)
+            .frame(height: 22)
 
             // Main Viewport Canvas (Exact matching `16:9` height in Hero mode!)
             Group {
@@ -174,40 +183,39 @@ struct V3BEVOccupancyViewportCard: View {
                 }
             }
             .background(Color(red: 0.028, green: 0.042, blue: 0.072))
-            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: 6)
                     .stroke(borderAccent.opacity(0.55), lineWidth: bev.l5ContactLocked || bev.cmdArcBlocked ? 1.5 : 0.9)
             )
 
-            // Slim Compact Footer Bar (`24px` height — matches Left Video footer height identically in hero mode!)
+            // Slim Compact Footer Bar (`20–22px` height — matches Left Video footer height identically in hero mode!)
             if isHero {
-                HStack(spacing: 6) {
-                    inlineMetric("指令#\(bev.cmdArcIdx)", String(format: "%.1fm%@", bev.cmdArcClearM, bev.cmdArcBlocked ? "⛔" : "✓"), tint: bev.cmdArcBlocked ? .red : .green)
-                    inlineMetric("最佳#\(bev.bestFwdArcIdx)", String(format: "%.1fm", bev.bestFwdClearM), tint: bev.bestFwdClearM >= 3.0 ? .cyan : .yellow)
+                HStack(spacing: isTight ? 4 : 6) {
+                    inlineMetric("令#\(bev.cmdArcIdx)", String(format: "%.1fm%@", bev.cmdArcClearM, bev.cmdArcBlocked ? "⛔" : "✓"), tint: bev.cmdArcBlocked ? .red : .green)
+                    inlineMetric("佳#\(bev.bestFwdArcIdx)", String(format: "%.1fm", bev.bestFwdClearM), tint: bev.bestFwdClearM >= 3.0 ? .cyan : .yellow)
                     inlineMetric("倒\(revDirLabel)", String(format: "%.1fm", bev.bestRevClearM), tint: .mint)
-                    inlineMetric("左右", String(format: "%.1f/%.1fm", bev.leftClearM, bev.rightClearM), tint: .white.opacity(0.9))
+                    if !isTight {
+                        inlineMetric("左右", String(format: "%.1f/%.1fm", bev.leftClearM, bev.rightClearM), tint: .white.opacity(0.9))
+                    }
                     Spacer(minLength: 2)
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Text("■牆\(bev.staticCells)").foregroundColor(Color(red: 0.96, green: 0.30, blue: 0.34))
                         if bev.parallaxCells > 0 {
-                            Text("■視差\(bev.parallaxCells)").foregroundColor(Color(red: 0.32, green: 0.94, blue: 1.0))
+                            Text("■視\(bev.parallaxCells)").foregroundColor(Color(red: 0.32, green: 0.94, blue: 1.0))
                         }
                         Text("■車\(bev.dynCells)").foregroundColor(.orange)
                         Text("■路\(bev.roadCells)").foregroundColor(.green)
-                        if bev.lowCurbCells > 0 {
+                        if !isTight && bev.lowCurbCells > 0 {
                             Text("■緣\(bev.lowCurbCells)").foregroundColor(Color(red: 0.16, green: 0.90, blue: 0.82))
-                        }
-                        if bev.overheadCells > 0 {
-                            Text("■頂\(bev.overheadCells)").foregroundColor(Color(red: 0.35, green: 0.88, blue: 1.0))
                         }
                         Text(String(format: "P%+.0f° %@", bev.pitchDeg, depthShortBadge)).foregroundColor(.secondary)
                     }
-                    .font(.system(size: 8.1, weight: .semibold, design: .monospaced))
+                    .font(.system(size: isTight ? 7.6 : 8.0, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .lineLimit(1)
                 }
-                .frame(height: 24)
+                .frame(height: isTight ? 20 : 22)
             } else {
                 // Standard & Compact multi-tile footer
                 HStack(spacing: 5) {
@@ -250,12 +258,12 @@ struct V3BEVOccupancyViewportCard: View {
                 .lineLimit(1)
             }
         }
-        .padding(8)
+        .padding(isTight ? 6 : 7)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(Color(red: 0.062, green: 0.084, blue: 0.132))
-        .cornerRadius(9)
+        .cornerRadius(8)
         .overlay(
-            RoundedRectangle(cornerRadius: 9)
+            RoundedRectangle(cornerRadius: 8)
                 .stroke(borderAccent.opacity(0.32), lineWidth: 1)
         )
     }
@@ -380,7 +388,7 @@ struct V3BEVOccupancyViewportCard: View {
             Text("■標線").foregroundColor(.white)
             Text("■緣").foregroundColor(Color(red: 0.16, green: 0.90, blue: 0.82))
             Text("■橋").foregroundColor(Color(red: 0.36, green: 0.90, blue: 1.0))
-            if style == .heroEqual16x9 {
+            if style == .heroEqual16x9 && !compactMode {
                 Text("• 拖曳旋轉 / 雙擊重置跟隨").foregroundColor(.white.opacity(0.62))
             }
         }
@@ -784,6 +792,7 @@ struct V3DualSenseTelemetryPadCard: View {
     let live: V3ControlWaveformBuffer.LiveTelemetry
     let out: V3PipelineOutput
     let activeEngine: String
+    var fixedCompact: Bool = false
 
     private static let cyanL = Color(red: 0.22, green: 0.74, blue: 0.97)    // #38BDF8 Left Stick
     private static let orangeR = Color(red: 0.98, green: 0.57, blue: 0.24)  // #FB923C Right Stick
@@ -806,36 +815,46 @@ struct V3DualSenseTelemetryPadCard: View {
             finalR2: live.r2,
             finalL2: live.l2
         )
+        let k6Active = (live.r2 > 0.05 && live.l2 > 0.05)
         let sourceLabel: String = live.isHumanTakeover
-            ? "🎮 手把接管"
-            : (!out.fsmOverride.isEmpty ? "⚡ SF" : "🧠 \(activeEngine.uppercased())")
+            ? "🎮接管"
+            : (!out.fsmOverride.isEmpty ? "⚡SF" : "🧠\(activeEngine.uppercased())")
         let sourceTint: Color = live.isHumanTakeover
             ? .green
             : (!out.fsmOverride.isEmpty ? .orange : .cyan)
 
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: fixedCompact ? 3.5 : 5) {
             // Header
-            HStack(spacing: 5) {
-                Text("🎮 DualSense 即時遙測")
-                    .font(.system(size: 10.2, weight: .bold))
+            HStack(spacing: 4) {
+                Text(fixedCompact ? "🎮 DualSense" : "🎮 DualSense 即時遙測")
+                    .font(.system(size: fixedCompact ? 9.6 : 10.2, weight: .bold))
                     .foregroundColor(.cyan)
                     .lineLimit(1)
                 Text(sourceLabel)
-                    .font(.system(size: 7.8, weight: .black, design: .monospaced))
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 1)
+                    .font(.system(size: 7.5, weight: .black, design: .monospaced))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 0.8)
                     .background(sourceTint.opacity(0.22))
                     .foregroundColor(sourceTint)
-                    .cornerRadius(3.5)
+                    .cornerRadius(3)
+                if k6Active {
+                    Text("K6")
+                        .font(.system(size: 7.4, weight: .black, design: .monospaced))
+                        .padding(.horizontal, 3.5)
+                        .padding(.vertical, 0.8)
+                        .background(Color.red.opacity(0.35))
+                        .foregroundColor(.white)
+                        .cornerRadius(3)
+                }
                 Spacer(minLength: 2)
                 Text(speedInfo.shortBadgeZh)
-                    .font(.system(size: 8.3, weight: .bold, design: .monospaced))
+                    .font(.system(size: 7.9, weight: .bold, design: .monospaced))
                     .foregroundColor(speedInfo.color)
                     .lineLimit(1)
             }
 
-            // Main 5-Zone Telemetry Pad: [L2] [D-Pad] [Concentric L/R Target] [△○✕□] [R2]
-            HStack(alignment: .center, spacing: 8) {
+            // Main 5-Zone Telemetry Pad: [L2] [D-Pad] [Concentric L/R Target] [△○✕□] [R2] (CONSTANT fixed physical size!)
+            HStack(alignment: .center, spacing: fixedCompact ? 4.5 : 8) {
                 triggerBar(
                     label: "L2",
                     value: live.l2,
@@ -858,45 +877,50 @@ struct V3DualSenseTelemetryPadCard: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Bottom Aux Shoulder / Utility Pills (`L1 / R1 / L3 / R3 / OPT / PAD`)
-            HStack(spacing: 4) {
+            // Bottom Aux Shoulder / Utility Pills (`L1 / R1 / L3 / R3 / OPT / PAD`) + active keys readout
+            HStack(spacing: fixedCompact ? 2.5 : 4) {
                 auxPill("L1", active: isPressed(["l1"]))
                 auxPill("R1", active: isPressed(["r1"]))
                 auxPill("L3", active: isPressed(["l3", "focus"]))
                 auxPill("R3", active: isPressed(["r3", "focus"]))
                 auxPill("OPT", active: isPressed(["options"]))
                 auxPill("PAD", active: isPressed(["touchpad"]))
-                Spacer(minLength: 2)
+                Spacer(minLength: 1)
                 if live.rawR2 > live.r2 + 0.08 {
-                    Text(String(format: "⚡限速 %.0f→%.0f%%", live.rawR2 * 100.0, live.r2 * 100.0))
-                        .font(.system(size: 7.8, weight: .bold, design: .monospaced))
+                    Text(String(format: "⚡%.0f→%.0f", live.rawR2 * 100.0, live.r2 * 100.0))
+                        .font(.system(size: 7.4, weight: .bold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundColor(.orange)
+                        .lineLimit(1)
+                } else if !live.activeKeys.isEmpty {
+                    Text(live.activeKeys.sorted().prefix(2).joined(separator: "+"))
+                        .font(.system(size: 7.3, weight: .bold, design: .monospaced))
+                        .foregroundColor(.mint)
                         .lineLimit(1)
                 }
             }
         }
-        .padding(8)
+        .padding(fixedCompact ? 6 : 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(red: 0.062, green: 0.084, blue: 0.132))
-        .cornerRadius(9)
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.cyan.opacity(0.28), lineWidth: 0.9))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(k6Active ? Color.red.opacity(0.65) : Color.cyan.opacity(0.28), lineWidth: 0.9))
     }
 
     private func triggerBar(label: String, value: Double, taperRef: Double?, tint: Color) -> some View {
         let clamped = max(0.0, min(1.0, value))
-        return VStack(spacing: 3) {
+        return VStack(spacing: 2) {
             Text(label)
-                .font(.system(size: 8.8, weight: .heavy, design: .monospaced))
+                .font(.system(size: fixedCompact ? 7.8 : 8.8, weight: .heavy, design: .monospaced))
                 .foregroundColor(clamped > 0.04 ? tint : .secondary)
 
             GeometryReader { g in
                 let h = max(12, g.size.height)
                 let fillH = CGFloat(clamped) * h
                 ZStack(alignment: .bottom) {
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(Color(red: 0.032, green: 0.044, blue: 0.072))
                     RoundedRectangle(cornerRadius: 4)
+                        .fill(Color(red: 0.032, green: 0.044, blue: 0.072))
+                    RoundedRectangle(cornerRadius: 3.5)
                         .fill(
                             LinearGradient(
                                 colors: [tint.opacity(0.65), tint],
@@ -916,29 +940,31 @@ struct V3DualSenseTelemetryPadCard: View {
                     }
                 }
                 .overlay(
-                    RoundedRectangle(cornerRadius: 5)
+                    RoundedRectangle(cornerRadius: 4)
                         .stroke(clamped > 0.04 ? tint.opacity(0.65) : Color.white.opacity(0.14), lineWidth: 0.9)
                 )
             }
-            .frame(width: 24)
-            .frame(minHeight: 62, maxHeight: 92)
+            .frame(width: fixedCompact ? 17 : 24)
+            .frame(minHeight: fixedCompact ? 46 : 62, maxHeight: fixedCompact ? 68 : 92)
 
             Text(String(format: "%.0f%%", clamped * 100.0))
-                .font(.system(size: 8.2, weight: .bold, design: .monospaced))
+                .font(.system(size: fixedCompact ? 7.4 : 8.2, weight: .bold, design: .monospaced))
                 .monospacedDigit()
                 .foregroundColor(clamped > 0.04 ? tint : .secondary)
-                .frame(width: 30)
+                .frame(width: fixedCompact ? 25 : 30)
         }
     }
 
     private var dpadCross: some View {
-        VStack(spacing: 3) {
+        let sp: CGFloat = fixedCompact ? 2 : 3
+        let ctr: CGFloat = fixedCompact ? 11 : 14
+        return VStack(spacing: sp) {
             dpadKey("▲", active: isPressed(["dpad_up", "move_forward"]))
-            HStack(spacing: 3) {
+            HStack(spacing: sp) {
                 dpadKey("◀", active: isPressed(["dpad_left", "move_left"]))
-                RoundedRectangle(cornerRadius: 3)
+                RoundedRectangle(cornerRadius: 2.5)
                     .fill(Color.white.opacity(0.06))
-                    .frame(width: 14, height: 14)
+                    .frame(width: ctr, height: ctr)
                 dpadKey("▶", active: isPressed(["dpad_right", "move_right"]))
             }
             dpadKey("▼", active: isPressed(["dpad_down", "move_back"]))
@@ -946,21 +972,24 @@ struct V3DualSenseTelemetryPadCard: View {
     }
 
     private func dpadKey(_ symbol: String, active: Bool) -> some View {
-        Text(symbol)
-            .font(.system(size: 9.5, weight: .black))
-            .frame(width: 22, height: 21)
+        let kw: CGFloat = fixedCompact ? 17 : 22
+        let kh: CGFloat = fixedCompact ? 16 : 21
+        return Text(symbol)
+            .font(.system(size: fixedCompact ? 8.0 : 9.5, weight: .black))
+            .frame(width: kw, height: kh)
             .background(active ? Self.cyanL : Color(red: 0.036, green: 0.048, blue: 0.076))
             .foregroundColor(active ? .black : .white.opacity(0.52))
-            .cornerRadius(4.5)
+            .cornerRadius(4)
             .overlay(
-                RoundedRectangle(cornerRadius: 4.5)
+                RoundedRectangle(cornerRadius: 4)
                     .stroke(active ? Self.cyanL : Color.white.opacity(0.14), lineWidth: active ? 1.2 : 0.8)
             )
             .shadow(color: active ? Self.cyanL.opacity(0.80) : .clear, radius: 5)
     }
 
     private var concentricStickTarget: some View {
-        VStack(spacing: 3) {
+        let targetSide: CGFloat = fixedCompact ? 56 : 74
+        return VStack(spacing: 2) {
             Canvas { ctx, size in
                 let side = min(size.width, size.height)
                 let cx = size.width * 0.5
@@ -997,43 +1026,41 @@ struct V3DualSenseTelemetryPadCard: View {
                         var vec = Path()
                         vec.move(to: CGPoint(x: cx, y: cy))
                         vec.addLine(to: CGPoint(x: px, y: py))
-                        ctx.stroke(vec, with: .color(col.opacity(0.92)), lineWidth: 2.0)
+                        ctx.stroke(vec, with: .color(col.opacity(0.92)), lineWidth: 1.8)
                     }
-                    // Soft glow halo
-                    let haloR = dotR + 3.0
+                    let haloR = dotR + 2.5
                     ctx.fill(
                         Path(ellipseIn: CGRect(x: px - haloR, y: py - haloR, width: haloR * 2, height: haloR * 2)),
                         with: .color(col.opacity(mag > 0.03 ? 0.32 : 0.16))
                     )
-                    // Solid stick dot
                     let dotRect = CGRect(x: px - dotR, y: py - dotR, width: dotR * 2, height: dotR * 2)
                     ctx.fill(Path(ellipseIn: dotRect), with: .color(col))
-                    ctx.stroke(Path(ellipseIn: dotRect), with: .color(.white.opacity(0.88)), lineWidth: 0.9)
+                    ctx.stroke(Path(ellipseIn: dotRect), with: .color(.white.opacity(0.88)), lineWidth: 0.8)
                 }
 
                 // Plot Right Stick (Orange) first, then Left Stick (Cyan) on top
-                drawStick(x: live.rx, y: live.ry, col: Self.orangeR, dotR: 4.2)
-                drawStick(x: live.lx, y: live.ly, col: Self.cyanL, dotR: 4.8)
+                drawStick(x: live.rx, y: live.ry, col: Self.orangeR, dotR: fixedCompact ? 3.5 : 4.2)
+                drawStick(x: live.lx, y: live.ly, col: Self.cyanL, dotR: fixedCompact ? 4.0 : 4.8)
             }
-            .frame(width: 74, height: 74)
+            .frame(width: targetSide, height: targetSide)
 
             // Crisp numeric coordinates right below target: L (x,y) & R (x,y)
-            VStack(spacing: 1) {
-                Text(String(format: "L (%+.2f,%+.2f)", live.lx, live.ly))
+            VStack(spacing: 0.5) {
+                Text(String(format: "L%+.1f,%+.1f", live.lx, live.ly))
                     .foregroundColor(Self.cyanL)
-                Text(String(format: "R (%+.2f,%+.2f)", live.rx, live.ry))
+                Text(String(format: "R%+.1f,%+.1f", live.rx, live.ry))
                     .foregroundColor(Self.orangeR)
             }
-            .font(.system(size: 8.0, weight: .bold, design: .monospaced))
+            .font(.system(size: fixedCompact ? 7.3 : 8.0, weight: .bold, design: .monospaced))
             .monospacedDigit()
             .lineLimit(1)
         }
     }
 
     private var faceButtonCross: some View {
-        VStack(spacing: 3) {
+        VStack(spacing: fixedCompact ? 2 : 3) {
             faceKey("△", color: Color(red: 0.13, green: 0.77, blue: 0.37), active: isPressed(["triangle"]))
-            HStack(spacing: 14) {
+            HStack(spacing: fixedCompact ? 9 : 14) {
                 faceKey("□", color: Color(red: 0.93, green: 0.28, blue: 0.60), active: isPressed(["square"]))
                 faceKey("○", color: Color(red: 0.94, green: 0.27, blue: 0.27), active: isPressed(["circle"]))
             }
@@ -1042,25 +1069,26 @@ struct V3DualSenseTelemetryPadCard: View {
     }
 
     private func faceKey(_ symbol: String, color: Color, active: Bool) -> some View {
-        Text(symbol)
-            .font(.system(size: 11.0, weight: .heavy))
-            .frame(width: 23, height: 23)
+        let side: CGFloat = fixedCompact ? 18 : 23
+        return Text(symbol)
+            .font(.system(size: fixedCompact ? 9.2 : 11.0, weight: .heavy))
+            .frame(width: side, height: side)
             .background(active ? color : Color(red: 0.036, green: 0.048, blue: 0.076))
             .foregroundColor(active ? .white : color.opacity(0.85))
             .clipShape(Circle())
-            .overlay(Circle().stroke(color.opacity(active ? 1.0 : 0.65), lineWidth: active ? 1.8 : 1.1))
-            .shadow(color: active ? color.opacity(0.88) : .clear, radius: 6)
+            .overlay(Circle().stroke(color.opacity(active ? 1.0 : 0.65), lineWidth: active ? 1.6 : 1.0))
+            .shadow(color: active ? color.opacity(0.88) : .clear, radius: 5)
     }
 
     private func auxPill(_ label: String, active: Bool) -> some View {
         Text(label)
-            .font(.system(size: 7.6, weight: .bold, design: .monospaced))
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
+            .font(.system(size: fixedCompact ? 7.0 : 7.6, weight: .bold, design: .monospaced))
+            .padding(.horizontal, fixedCompact ? 3.5 : 5)
+            .padding(.vertical, 1.2)
             .background(active ? Color.cyan.opacity(0.32) : Color.white.opacity(0.05))
             .foregroundColor(active ? .white : .secondary.opacity(0.72))
-            .cornerRadius(3.5)
-            .overlay(RoundedRectangle(cornerRadius: 3.5).stroke(active ? Color.cyan : Color.white.opacity(0.10), lineWidth: 0.7))
+            .cornerRadius(3)
+            .overlay(RoundedRectangle(cornerRadius: 3).stroke(active ? Color.cyan : Color.white.opacity(0.10), lineWidth: 0.6))
     }
 }
 
@@ -1555,84 +1583,102 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
         )
 
         GeometryReader { geo in
-            let pad: CGFloat = 8
-            let gap: CGFloat = 8
-            let innerW = max(680, geo.size.width - pad * 2)
+            let isCompact = (geo.size.width < 1320 || geo.size.height < 820)
+            let pad: CGFloat = 6
+            let gap: CGFloat = 5
+            let innerW = max(860, geo.size.width - pad * 2)
             let innerH = max(560, geo.size.height - pad * 2)
 
-            // TOP ROW: EXACT 50% / 50% EQUAL WIDTH & EQUAL HEIGHT (`16:9` box!) for PS5 Live Stream | 3D BEV
+            // ROW 1 — Hero Visuals (~50-52% height, exact 50% / 50% equal width & equal height!)
             let halfCardW = floor((innerW - gap) * 0.5)
-            let innerViewportW = max(240, halfCardW - 16)
-            let cardChromeH: CGFloat = 74
-            // Reserve clean dense height for ONLY Vic's 5 requested lower panels (Depth 16:9, Seg 16:9, Gamepad, AI Intent, Full xPU Monitor)
-            let minBottomHalfH: CGFloat = 340
-            let maxTopViewportH = max(180, innerH - gap - minBottomHalfH - cardChromeH)
+            let innerViewportW = max(240, halfCardW - (isCompact ? 12 : 14))
+            let cardChromeH: CGFloat = isCompact ? 62 : 68
+            let minLowerTotalH: CGFloat = isCompact ? 316 : 362
+            let targetTopMaxH = floor(innerH * 0.53) - cardChromeH
+            let maxTopViewportH = max(160, min(targetTopMaxH, innerH - gap - minLowerTotalH - cardChromeH))
             let exact16x9H = floor(innerViewportW * 9.0 / 16.0)
             let equalViewportH = min(maxTopViewportH, exact16x9H)
             let topCardH = equalViewportH + cardChromeH
-            let botHalfH = max(320, innerH - topCardH - gap)
-            // Dense 2-row lower grid (ZERO black voids & ZERO 16:9 pillarbox waste on 256x144 Depth/Seg!):
-            //   Row 2 (~50%): Exact-16:9 fit Depth | Exact-16:9 fit Segmentation | DualSense Gamepad
-            //   Row 3 (~50%): Compact AI Intent & Mission (38%) | Full Engineering Mode xPU Monitor (62%)
-            let midRowH = max(164, floor((botHalfH - gap) * 0.50))
-            let botRowH = max(156, botHalfH - midRowH - gap)
-            let midPreviewH = max(92, midRowH - 44)
-            let ideal16x9CardW = floor(midPreviewH * (16.0 / 9.0)) + 14
-            let depthW = min(floor((innerW - gap * 2) * 0.31), max(210, ideal16x9CardW))
+            let lowerH = max(300, innerH - topCardH - gap)
+
+            // ROW 2 (~47% of lowerH): Dense 4-Col Strip — 16:9 Depth | 16:9 Seg | FIXED 258pt DualSense | ⚡ 3-Tier Physics
+            // ROW 3 (~53% of lowerH): Dense 3-Col Strip — 🧠 HFSM & Intent (40%) | 🔥 Hotspots & Counters (26%) | xPU Monitor (34%)
+            let midRowH = max(144, floor((lowerH - gap) * 0.47))
+            let botRowH = max(152, lowerH - midRowH - gap)
+
+            // CONSTANT fixed-width DualSense (`#3031` — never stretches into giant empty box, never squashes!)
+            let padW: CGFloat = 258
+            let flexRow2W = max(560, innerW - padW - gap * 3)
+            let midPreviewH = max(72, midRowH - (isCompact ? 42 : 46))
+            let exact16x9CardW = floor(midPreviewH * (16.0 / 9.0)) + 12
+            let minPhysW: CGFloat = isCompact ? 290 : 340
+            let maxEachPreviewW = max(140, floor((flexRow2W - minPhysW) * 0.5))
+            let depthW = max(148, min(exact16x9CardW, maxEachPreviewW))
             let segW = depthW
-            let padW = max(260, innerW - depthW - segW - gap * 2)
-            let intentW = floor((innerW - gap) * 0.38)
-            let xpuW = max(320, innerW - intentW - gap)
+            let physW = max(minPhysW, flexRow2W - depthW - segW)
+
+            let intentW = floor((innerW - gap * 2) * 0.40)
+            let hotW = floor((innerW - gap * 2) * 0.26)
+            let xpuW = max(260, innerW - intentW - hotW - gap * 2)
 
             VStack(spacing: gap) {
-                // TOP ROW: EXACT 50% / 50% EQUAL 16:9 LEFT PS5 VIDEO | RIGHT 3D OCCUPANCY VOXEL
+                // ROW 1: EXACT 50% / 50% EQUAL 16:9 LEFT PS5 VIDEO | RIGHT 3D OCCUPANCY VOXEL
                 HStack(spacing: gap) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 5) {
+                    VStack(alignment: .leading, spacing: isCompact ? 4 : 5) {
+                        HStack(spacing: 4) {
                             Text("📺 PS5 即時畫面")
-                                .font(.system(size: 10.8, weight: .bold))
+                                .font(.system(size: isCompact ? 10.0 : 10.6, weight: .bold))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
                             Text(out.s1.state.displayNameZh)
-                                .font(.system(size: 8.0, weight: .black, design: .monospaced))
-                                .padding(.horizontal, 4.5)
-                                .padding(.vertical, 1)
+                                .font(.system(size: 7.8, weight: .black, design: .monospaced))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 0.8)
                                 .background(Color.blue.opacity(0.26))
                                 .foregroundColor(.cyan)
                                 .cornerRadius(3.5)
+                            if !model.isPerceptionRunning && !model.isAIRunning {
+                                Text("⏹ 感知關 0%ANE")
+                                    .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 0.8)
+                                    .background(Color.white.opacity(0.08))
+                                    .foregroundColor(.secondary)
+                                    .cornerRadius(3.5)
+                            }
                             if model.isRecordingEpisode || model.isV3RolloutRecording {
                                 Text("⏺ REC")
-                                    .font(.system(size: 8.0, weight: .black, design: .monospaced))
-                                    .padding(.horizontal, 4.5)
-                                    .padding(.vertical, 1)
+                                    .font(.system(size: 7.8, weight: .black, design: .monospaced))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 0.8)
                                     .background(Color.red)
                                     .foregroundColor(.white)
                                     .cornerRadius(3.5)
                             }
                             Spacer(minLength: 2)
                             Text("\(model.streamFPS)/\(model.renderFPS) FPS")
-                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .font(.system(size: 8.3, weight: .bold, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundColor(model.renderFPS >= 50 ? .mint : .yellow)
                             Button {
                                 isVideoOverlayOn.toggle()
                             } label: {
                                 Text(isVideoOverlayOn ? "🎨 疊加 ON" : "🎨 疊加")
-                                    .font(.system(size: 8.8, weight: .bold))
+                                    .font(.system(size: 8.4, weight: .bold))
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(isVideoOverlayOn ? .cyan : .blue.opacity(0.65))
                             .controlSize(.mini)
                         }
-                        .frame(height: 24)
+                        .frame(height: 22)
 
                         videoSlot()
                             .frame(maxWidth: .infinity)
                             .frame(height: equalViewportH)
                             .background(Color.black)
-                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 7)
+                                RoundedRectangle(cornerRadius: 6)
                                     .stroke(
                                         (model.isRecordingEpisode || model.isV3RolloutRecording)
                                             ? Color.red
@@ -1641,65 +1687,75 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                                     )
                             )
 
-                        HStack(spacing: 6) {
+                        HStack(spacing: isCompact ? 4 : 6) {
                             Text(String(
-                                format: "🌊 淨空 L%.0f%% / C%.0f%% / R%.0f%%",
+                                format: "🌊 L%.0f/C%.0f/R%.0f%%",
                                 out.s1.depthClearanceLeft * 100.0,
                                 out.s1.depthClearanceCenter * 100.0,
                                 out.s1.depthClearanceRight * 100.0
                             ))
                             .foregroundColor(out.s1.depthClearanceCenter < 0.22 ? .red : .cyan)
-                            Text(String(format: "路心 %+.2f", out.s1.roadCenterX))
+                            Text(String(format: "路心%+.2f", out.s1.roadCenterX))
                                 .foregroundColor(.white.opacity(0.84))
-                            Text(out.s1.hasGpsAux ? String(format: "📍GPS %+.2f", out.s1.navSteerAux) : "📍GPS 無")
+                            Text(out.s1.hasGpsAux ? String(format: "📍%+.2f", out.s1.navSteerAux) : "📍無GPS")
                                 .foregroundColor(out.s1.hasGpsAux ? .mint : .secondary)
                             Spacer(minLength: 2)
-                            Text(String(format: "👁️ %.1fms · 車%d 人%d",
+                            Text(String(format: "👁️%.1fms · 車%d 人%d",
                                         out.s1.visionMs,
                                         out.s1.detections.filter { $0.classIndex == 0 }.count,
                                         out.s1.detections.filter { $0.classIndex == 1 }.count))
                                 .foregroundColor(.secondary)
                         }
-                        .font(.system(size: 8.3, weight: .semibold, design: .monospaced))
+                        .font(.system(size: isCompact ? 7.8 : 8.1, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .lineLimit(1)
-                        .frame(height: 24)
+                        .frame(height: isCompact ? 20 : 22)
                     }
-                    .padding(8)
+                    .padding(isCompact ? 6 : 7)
                     .frame(width: halfCardW, height: topCardH, alignment: .topLeading)
                     .background(Color(red: 0.062, green: 0.084, blue: 0.132))
-                    .cornerRadius(9)
-                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                    .cornerRadius(8)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.14), lineWidth: 1))
 
                     V3BEVOccupancyViewportCard(
                         previewRelay: model.worldModelV3.previewRelay,
                         initialGridFrame: latestGridFrame,
                         bev: liveBev,
                         style: .heroEqual16x9,
-                        fixedViewportHeight: equalViewportH
+                        fixedViewportHeight: equalViewportH,
+                        compactMode: isCompact
                     )
                     .frame(width: halfCardW, height: topCardH, alignment: .topLeading)
                 }
                 .frame(height: topCardH)
 
-                // MIDDLE ROW: Full 16:9 Depth (Uncropped!) | Full 16:9 Segmentation (Uncropped!) | DualSense Gamepad
+                // ROW 2: 4-Col Dense Strip — 16:9 Depth | 16:9 Seg | FIXED 258pt DualSense | ⚡ 3-Tier Physics & Sensors
                 HStack(spacing: gap) {
-                    cockpitDepthCard(out: out, bev: liveBev)
+                    cockpitDepthCard(out: out, bev: liveBev, compact: isCompact)
                         .frame(width: depthW, height: midRowH)
 
-                    cockpitSegmentationCard(out: out)
+                    cockpitSegmentationCard(out: out, compact: isCompact)
                         .frame(width: segW, height: midRowH)
 
                     V3DualSenseTelemetryPadCard(
                         live: liveBuffer.live,
                         out: out,
-                        activeEngine: model.activeWorldModelEngine
+                        activeEngine: model.activeWorldModelEngine,
+                        fixedCompact: true
                     )
                     .frame(width: padW, height: midRowH)
+
+                    cockpitThreeTierPhysicsCard(
+                        out: out,
+                        bev: liveBev,
+                        hfsm: liveHFSM,
+                        compact: isCompact
+                    )
+                    .frame(width: physW, height: midRowH)
                 }
                 .frame(height: midRowH)
 
-                // BOTTOM ROW: Compact AI Intent & Mission | Full Engineering Mode xPU Hardware & Model Monitor
+                // ROW 3: 3-Col Dense Strip — 🧠 HFSM & Intent (40%) | 🔥 Hotspots & Counters (26%) | xPU Monitor (34%)
                 HStack(spacing: gap) {
                     bottomCausalMissionCard(
                         meaning: meaning,
@@ -1707,9 +1763,16 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                         out: out,
                         plan: plan,
                         lockedTarget: liveBev.lockedTarget,
-                        hfsm: liveHFSM
+                        hfsm: liveHFSM,
+                        compact: isCompact
                     )
                     .frame(width: intentW, height: botRowH)
+
+                    cockpitHotspotsAndCountersCard(
+                        hfsm: liveHFSM,
+                        compact: isCompact
+                    )
+                    .frame(width: hotW, height: botRowH)
 
                     cockpitFullXpuMonitorCard(height: botRowH)
                         .frame(width: xpuW, height: botRowH)
@@ -1730,31 +1793,31 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
     }
 
     /// Full 16:9 uncropped Depth preview card (`aspectRatio(16/9, contentMode: .fit)` — ZERO square crop!)
-    private func cockpitDepthCard(out: V3PipelineOutput, bev: V3BEV25cmSnapshot) -> some View {
+    private func cockpitDepthCard(out: V3PipelineOutput, bev: V3BEV25cmSnapshot, compact: Bool = false) -> some View {
         let depthTag = bev.modelDepthVersion.lowercased().contains("dav2") ? "DAV2" : "V31"
         let livePreviewFPS = Int(model.worldModelV3.previewRelay.livePreviewFPS.rounded())
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 4) {
-                Text("🌊 Depth 深度圖")
-                    .font(.system(size: 10.0, weight: .bold))
+        return VStack(alignment: .leading, spacing: compact ? 3.5 : 4.5) {
+            HStack(spacing: 3.5) {
+                Text(compact ? "🌊 Depth" : "🌊 Depth 深度圖")
+                    .font(.system(size: compact ? 9.3 : 9.8, weight: .bold))
                     .foregroundColor(.cyan)
                     .lineLimit(1)
                 Text(depthTag)
-                    .font(.system(size: 7.6, weight: .black, design: .monospaced))
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 0.8)
+                    .font(.system(size: 7.2, weight: .black, design: .monospaced))
+                    .padding(.horizontal, 3.5)
+                    .padding(.vertical, 0.5)
                     .background(Color.cyan.opacity(0.20))
                     .foregroundColor(.cyan)
                     .cornerRadius(3)
                 if livePreviewFPS > 0 {
                     Text("\(livePreviewFPS)fps")
-                        .font(.system(size: 7.8, weight: .bold, design: .monospaced))
+                        .font(.system(size: 7.4, weight: .bold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundColor(.mint)
                 }
-                Spacer(minLength: 2)
-                Text(String(format: "P%+.0f° · %.1fms", bev.pitchDeg, out.s1.visionMs))
-                    .font(.system(size: 8.2, weight: .semibold, design: .monospaced))
+                Spacer(minLength: 1)
+                Text(String(format: "P%+.0f°", bev.pitchDeg))
+                    .font(.system(size: 7.6, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundColor(.secondary)
             }
@@ -1763,8 +1826,8 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                 RoundedRectangle(cornerRadius: 5)
                     .fill(Color(red: 0.028, green: 0.040, blue: 0.068))
                 if model.worldModelV3.latestDepthPreview == nil && livePreviewFPS == 0 {
-                    Text("等待深度圖...")
-                        .font(.system(size: 9))
+                    Text(model.isPerceptionRunning ? "等待深度圖..." : "感知已停止")
+                        .font(.system(size: 8.5))
                         .foregroundColor(.secondary)
                 }
                 V3LiveCALayerImageView(relay: model.worldModelV3.previewRelay, channel: .depth, pixelated: false)
@@ -1777,16 +1840,16 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                     .stroke(out.s1.depthClearanceCenter < 0.22 ? Color.red.opacity(0.82) : Color.cyan.opacity(0.26), lineWidth: 0.9)
             )
 
-            HStack(spacing: 4) {
+            HStack(spacing: 3.5) {
                 cockpitClearanceMiniBar(tag: "左", value: out.s1.depthClearanceLeft)
                 cockpitClearanceMiniBar(tag: "中", value: out.s1.depthClearanceCenter)
                 cockpitClearanceMiniBar(tag: "右", value: out.s1.depthClearanceRight)
             }
         }
-        .padding(7)
+        .padding(compact ? 5.5 : 6.5)
         .background(Color(red: 0.062, green: 0.084, blue: 0.132))
-        .cornerRadius(9)
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.cyan.opacity(0.24), lineWidth: 0.9))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.24), lineWidth: 0.9))
     }
 
     private func cockpitClearanceMiniBar(tag: String, value: Double) -> some View {
@@ -1871,22 +1934,22 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
     }
 
     /// Full 16:9 uncropped 8-Class Segmentation + Live CenterNet Detection preview card!
-    private func cockpitSegmentationCard(out: V3PipelineOutput) -> some View {
+    private func cockpitSegmentationCard(out: V3PipelineOutput, compact: Bool = false) -> some View {
         let s1 = out.s1
         let vehCnt = s1.detections.filter { $0.classIndex == 0 }.count
         let perCnt = s1.detections.filter { $0.classIndex == 1 }.count
         let propCnt = s1.detections.filter { $0.classIndex == 2 }.count
         let livePreviewFPS = Int(model.worldModelV3.previewRelay.livePreviewFPS.rounded())
         let topDets = Array(s1.detections.prefix(6))
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 4) {
-                Text("🧩 Segmentation 語意分割")
-                    .font(.system(size: 10.0, weight: .bold))
+        return VStack(alignment: .leading, spacing: compact ? 3.5 : 4.5) {
+            HStack(spacing: 3.5) {
+                Text(compact ? "🧩 SemSeg" : "🧩 Segmentation 語意")
+                    .font(.system(size: compact ? 9.3 : 9.8, weight: .bold))
                     .foregroundColor(.purple)
                     .lineLimit(1)
-                Spacer(minLength: 2)
-                Text("車\(vehCnt) 人\(perCnt) 物\(propCnt)")
-                    .font(.system(size: 8.2, weight: .bold, design: .monospaced))
+                Spacer(minLength: 1)
+                Text("車\(vehCnt)人\(perCnt)物\(propCnt)")
+                    .font(.system(size: 7.6, weight: .bold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundColor(s1.detections.isEmpty ? .secondary : .yellow)
             }
@@ -1896,8 +1959,8 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                     .fill(Color(red: 0.028, green: 0.040, blue: 0.068))
                 ZStack {
                     if model.worldModelV3.latestSemSegPreview == nil && livePreviewFPS == 0 {
-                        Text("等待語意分割...")
-                            .font(.system(size: 9))
+                        Text(model.isPerceptionRunning ? "等待語意分割..." : "感知已停止")
+                            .font(.system(size: 8.5))
                             .foregroundColor(.secondary)
                     }
                     V3LiveCALayerImageView(relay: model.worldModelV3.previewRelay, channel: .semSeg, pixelated: true)
@@ -1919,10 +1982,367 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
 
             cockpitRoadCenterBar(roadCenterX: s1.roadCenterX, hasRoad: s1.hasRoad)
         }
-        .padding(7)
+        .padding(compact ? 5.5 : 6.5)
         .background(Color(red: 0.062, green: 0.084, blue: 0.132))
-        .cornerRadius(9)
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.purple.opacity(0.24), lineWidth: 0.9))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.purple.opacity(0.24), lineWidth: 0.9))
+    }
+
+    /// 🆕 Col 4 of Row 2: Live 3-Tier Physical Truth (`ML → GPU → CPU`) + 2×4 Sensor Grid + Target/GPS/OCR/Watchdog!
+    private func cockpitThreeTierPhysicsCard(
+        out: V3PipelineOutput,
+        bev: V3BEV25cmSnapshot,
+        hfsm: V3HFSMState?,
+        compact: Bool
+    ) -> some View {
+        let dt = out.dynamicTruth
+        let s1Raw = out.s1.state.rawValue
+        let gpuRaw = dt.refinedS1.isEmpty ? s1Raw : dt.refinedS1
+        let cpuCode = hfsm?.code ?? (model.isAIRunning ? "RUN" : "IDLE")
+        let tierMismatch = out.valid && (s1Raw != gpuRaw)
+        let traffic = out.s1.traffic
+        let route = out.s1.route
+        let wdCount = model.minimalFSM.watchdogTriggerCount
+        let ocrPills = Array(model.v3LiveOCRLines.prefix(2))
+
+        // Resolve compact Target Car description from BEV lockedTarget or SemSeg parkedCarTarget
+        let targetText: String = {
+            if bev.lockedTarget.active && !(!bev.isOnFootMode && bev.lockedTarget.kind == "car") {
+                let d = hypot(bev.lockedTarget.fwdM, bev.lockedTarget.latM)
+                let lbl = bev.lockedTarget.label.isEmpty ? bev.lockedTarget.kind : bev.lockedTarget.label
+                return String(format: "%@ %.1fm", lbl, d)
+            }
+            let pct = traffic.parkedCarTarget
+            if pct.present {
+                let flag: String = pct.isOversizedCommercial ? "⛔商車"
+                    : (pct.isOwnRedSuvRisk ? "⛔紅SUV" : (pct.isSedanCandidate ? "✓轎車" : "車"))
+                return String(format: "%@ d%.2f", flag, pct.dist)
+            }
+            return "無鎖定車"
+        }()
+        let targetTint: Color = {
+            if bev.lockedTarget.active { return Color(red: 1.0, green: 0.84, blue: 0.16) }
+            if traffic.parkedCarTarget.present {
+                return (traffic.parkedCarTarget.isOversizedCommercial || traffic.parkedCarTarget.isOwnRedSuvRisk) ? .red : .mint
+            }
+            return .secondary
+        }()
+
+        let gpsText: String = {
+            if route.destInMinimap {
+                return String(format: "d%.2f %+.2f", route.destDistNorm, out.s1.navSteerAux)
+            }
+            if out.s1.hasGpsAux {
+                return String(format: "線 %+.2f", out.s1.navSteerAux)
+            }
+            return "無導航"
+        }()
+
+        return VStack(alignment: .leading, spacing: compact ? 3.5 : 4.5) {
+            // Header + 3-Tier ML -> GPU -> CPU Flow Pill
+            HStack(spacing: 4) {
+                Text(compact ? "⚡ 三層真相" : "⚡ 三層物理真相 (ML→GPU→CPU)")
+                    .font(.system(size: compact ? 9.3 : 9.8, weight: .bold))
+                    .foregroundColor(tierMismatch ? .orange : .mint)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                HStack(spacing: 2.5) {
+                    Text("ML:\(s1Raw)")
+                        .foregroundColor(tierMismatch ? .orange : .white.opacity(0.84))
+                    Text("→").foregroundColor(.secondary)
+                    Text("GPU:\(gpuRaw)")
+                        .foregroundColor(tierMismatch ? .yellow : .mint)
+                    Text("→").foregroundColor(.secondary)
+                    Text("CPU:\(cpuCode)")
+                        .foregroundColor(.cyan)
+                }
+                .font(.system(size: compact ? 7.4 : 7.8, weight: .black, design: .monospaced))
+                .padding(.horizontal, 4.5)
+                .padding(.vertical, 1.2)
+                .background(tierMismatch ? Color.orange.opacity(0.20) : Color(red: 0.036, green: 0.048, blue: 0.076))
+                .cornerRadius(3.5)
+                .overlay(RoundedRectangle(cornerRadius: 3.5).stroke(tierMismatch ? Color.orange.opacity(0.75) : Color.mint.opacity(0.28), lineWidth: 0.7))
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+            }
+
+            // Compact 2×4 Telemetry Chip Grid (Zero empty void!)
+            VStack(spacing: compact ? 3 : 4) {
+                HStack(spacing: compact ? 3 : 4) {
+                    physChip(
+                        title: "入座 Seated",
+                        value: dt.physSeatedInCar ? "已入座" : "步行",
+                        tint: dt.physSeatedInCar ? .green : .cyan,
+                        compact: compact
+                    )
+                    physChip(
+                        title: "引擎 Engine",
+                        value: dt.physEngineActive ? "運轉中" : (dt.physDeadEngineSec > 0.1 ? String(format: "死%.1fs", dt.physDeadEngineSec) : "熄火"),
+                        tint: dt.physEngineActive ? .mint : (dt.physDeadEngineSec >= 2.0 ? .red : .secondary),
+                        compact: compact
+                    )
+                    physChip(
+                        title: "車速 m/s",
+                        value: String(format: "%.1f m/s", dt.physSpeedMps),
+                        tint: dt.physMoving ? .cyan : .white.opacity(0.76),
+                        compact: compact
+                    )
+                    physChip(
+                        title: "卡死 / L5",
+                        value: dt.physStuckPushing ? String(format: "卡%.1fs", dt.physStuckSec) : (bev.l5ContactLocked ? "L5頂撞" : "暢通"),
+                        tint: dt.physStuckPushing ? .red : (bev.l5ContactLocked ? Color(red: 1.0, green: 0.35, blue: 0.88) : .green),
+                        compact: compact
+                    )
+                }
+                HStack(spacing: compact ? 3 : 4) {
+                    physChip(
+                        title: "俯仰 Pitch",
+                        value: String(format: "%+.0f°%@", dt.physPitchDeg, bev.topDownActive ? "俯" : ""),
+                        tint: bev.topDownActive ? Color(red: 0.72, green: 0.78, blue: 1.0) : .white.opacity(0.84),
+                        compact: compact
+                    )
+                    physChip(
+                        title: "水域 Water",
+                        value: dt.physInWater ? "🌊落水" : String(format: "%.0f%%", out.s1.minimapGeo.waterAhead * 100.0),
+                        tint: dt.physInWater ? .red : (out.s1.minimapGeo.waterAhead >= 0.18 ? .blue : .secondary),
+                        compact: compact
+                    )
+                    physChip(
+                        title: "車體 egoCov",
+                        value: String(format: "%.0f%%%@", traffic.egoCarCoverage * 100.0, traffic.egoCarVisible ? "✓" : ""),
+                        tint: traffic.egoCarVisible ? .mint : .secondary,
+                        compact: compact
+                    )
+                    physChip(
+                        title: "圖差 / 光流",
+                        value: String(format: "%.1f / %.2f", out.s1.minimapDiff, out.s0.flowMagMean * 100.0),
+                        tint: out.s1.minimapDiff >= 0.5 ? .cyan : .secondary,
+                        compact: compact
+                    )
+                }
+            }
+            .frame(maxHeight: .infinity)
+
+            // Live Target & GPS & Vision OCR & Watchdog Bottom Strip
+            HStack(spacing: 4) {
+                Text("🚗\(targetText)")
+                    .font(.system(size: compact ? 7.5 : 7.9, weight: .bold, design: .monospaced))
+                    .foregroundColor(targetTint)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .background(Color(red: 0.036, green: 0.048, blue: 0.076))
+                    .cornerRadius(3.5)
+                    .lineLimit(1)
+
+                Text("📍\(gpsText)")
+                    .font(.system(size: compact ? 7.5 : 7.9, weight: .bold, design: .monospaced))
+                    .foregroundColor((route.destInMinimap || out.s1.hasGpsAux) ? .mint : .secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .background(Color(red: 0.036, green: 0.048, blue: 0.076))
+                    .cornerRadius(3.5)
+                    .lineLimit(1)
+
+                if ocrPills.isEmpty {
+                    Text("👁️OCR 待機")
+                        .font(.system(size: compact ? 7.3 : 7.7, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                } else {
+                    ForEach(Array(ocrPills.enumerated()), id: \.offset) { _, line in
+                        Text("👁️\(line)")
+                            .font(.system(size: compact ? 7.3 : 7.7, weight: .bold, design: .monospaced))
+                            .foregroundColor(.yellow)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1.5)
+                            .background(Color.yellow.opacity(0.14))
+                            .cornerRadius(3.5)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+
+                Spacer(minLength: 2)
+
+                Text("WD:\(wdCount)")
+                    .font(.system(size: compact ? 7.5 : 7.9, weight: .black, design: .monospaced))
+                    .monospacedDigit()
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1.5)
+                    .background(wdCount > 0 ? Color.red.opacity(0.32) : Color.green.opacity(0.20))
+                    .foregroundColor(wdCount > 0 ? .white : .green)
+                    .cornerRadius(3.5)
+                    .lineLimit(1)
+            }
+        }
+        .padding(compact ? 5.5 : 6.5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(red: 0.062, green: 0.084, blue: 0.132))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(tierMismatch ? Color.orange.opacity(0.55) : Color.mint.opacity(0.26), lineWidth: 0.9))
+    }
+
+    private func physChip(title: String, value: String, tint: Color, compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+                .font(.system(size: compact ? 6.9 : 7.3, weight: .semibold))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.system(size: compact ? 8.3 : 9.0, weight: .black, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .padding(.horizontal, compact ? 4.5 : 5.5)
+        .padding(.vertical, compact ? 2.5 : 3.5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(Color(red: 0.036, green: 0.048, blue: 0.076))
+        .cornerRadius(4.5)
+        .overlay(RoundedRectangle(cornerRadius: 4.5).stroke(tint.opacity(0.24), lineWidth: 0.7))
+    }
+
+    /// 🆕 Col 2 of Row 3: Live Hotspots & Transition Edges & Task Counters!
+    private func cockpitHotspotsAndCountersCard(
+        hfsm: V3HFSMState?,
+        compact: Bool
+    ) -> some View {
+        let hotspots = model.minimalFSM.hfsmHotspots
+        let completedCnt = model.minimalFSM.hfsmCompletedCodes.count
+        let wdCount = model.minimalFSM.watchdogTriggerCount
+        let loopActive = hfsm?.loopAlert?.active ?? false
+        let liveFPS = Int(model.worldModelV3.liveInferenceFPS.rounded())
+        let percBadge: String = model.isPerceptionRunning ? "ANE \(liveFPS)Hz" : "ANE 0%"
+        let percTint: Color = model.isPerceptionRunning ? .mint : .secondary
+
+        return VStack(alignment: .leading, spacing: compact ? 3.5 : 4.5) {
+            // Header
+            HStack(spacing: 4) {
+                Text("🔥 熱點除錯 & 任務計數")
+                    .font(.system(size: compact ? 9.3 : 9.8, weight: .bold))
+                    .foregroundColor(.orange)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text("\(hotspots?.totalTicks ?? 0) ticks")
+                    .font(.system(size: 7.7, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+            }
+
+            if let hs = hotspots, (!hs.topStates.isEmpty || !hs.topEdges.isEmpty) {
+                // Top 4 Hotspot States with mini percentage bars
+                VStack(spacing: 2.5) {
+                    ForEach(hs.topStates.prefix(4)) { row in
+                        HStack(spacing: 4) {
+                            Text(row.code)
+                                .font(.system(size: 7.8, weight: .black, design: .monospaced))
+                                .foregroundColor(.cyan)
+                                .frame(width: 32, alignment: .leading)
+                            GeometryReader { g in
+                                ZStack(alignment: .leading) {
+                                    RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.08))
+                                    RoundedRectangle(cornerRadius: 2)
+                                        .fill(row.retreats >= 3 ? Color.orange : Color.cyan)
+                                        .frame(width: max(3, g.size.width * CGFloat(min(100, row.pct) / 100.0)))
+                                }
+                            }
+                            .frame(height: 5)
+                            Text(String(format: "%.1f%%", row.pct))
+                                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(row.retreats >= 3 ? .orange : .mint)
+                                .frame(width: 33, alignment: .trailing)
+                            if row.retreats > 0 {
+                                Text("↩\(row.retreats)")
+                                    .font(.system(size: 7.3, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.red)
+                                    .frame(width: 22, alignment: .trailing)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 3.5)
+                .background(Color(red: 0.036, green: 0.048, blue: 0.076))
+                .cornerRadius(5)
+
+                // Top 3 Loop / Transition Edges
+                if !hs.topEdges.isEmpty {
+                    HStack(spacing: 3.5) {
+                        ForEach(hs.topEdges.prefix(3)) { e in
+                            HStack(spacing: 2) {
+                                Text("\(e.from)\(e.isLoop ? "↔" : "→")\(e.to)")
+                                    .foregroundColor(e.isLoop ? .orange : .white.opacity(0.86))
+                                Text("×\(e.count)")
+                                    .foregroundColor(e.isLoop ? .red : .cyan)
+                            }
+                            .font(.system(size: 7.4, weight: .black, design: .monospaced))
+                            .monospacedDigit()
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity)
+                            .background(e.isLoop ? Color.orange.opacity(0.18) : Color(red: 0.036, green: 0.048, blue: 0.076))
+                            .cornerRadius(4)
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(e.isLoop ? Color.orange.opacity(0.65) : Color.white.opacity(0.10), lineWidth: 0.7))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                        }
+                    }
+                }
+            } else {
+                // Clean informative summary even when AI/Epoch hasn't accumulated ticks yet
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.isAIRunning ? "正在收集狀態熱點與邊轉移統計..." : "尚無熱點統計（啟動 AI 後即時顯示 Top 4 耗時狀態與高頻循環邊）")
+                        .font(.system(size: compact ? 8.0 : 8.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                    if scoreboardMonitor.snapshot.available {
+                        let sb = scoreboardMonitor.snapshot
+                        HStack(spacing: 5) {
+                            Text(String(format: "E#%d S:%.0f", sb.epochId, sb.scoreS)).foregroundColor(.cyan)
+                            Text("💰\(sb.sellsCount)").foregroundColor(.green)
+                            Text("🚗\(sb.stealsCount)").foregroundColor(.yellow)
+                            Text("📍\(sb.gpsCount)").foregroundColor(.mint)
+                        }
+                        .font(.system(size: 8.0, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                    }
+                }
+                .padding(5)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(Color(red: 0.036, green: 0.048, blue: 0.076))
+                .cornerRadius(5)
+            }
+
+            Spacer(minLength: 0)
+
+            // Compact Footer Counters Strip
+            HStack(spacing: 4) {
+                counterPill("✓\(completedCnt)", tint: .mint)
+                counterPill(loopActive ? "🔴LOOP" : "循環0", tint: loopActive ? .red : .secondary)
+                counterPill("WD:\(wdCount)", tint: wdCount > 0 ? .red : .green)
+                Spacer(minLength: 1)
+                counterPill(percBadge, tint: percTint)
+            }
+        }
+        .padding(compact ? 5.5 : 6.5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(red: 0.062, green: 0.084, blue: 0.132))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(loopActive ? Color.red.opacity(0.60) : Color.orange.opacity(0.28), lineWidth: 0.9))
+    }
+
+    private func counterPill(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.system(size: 7.4, weight: .black, design: .monospaced))
+            .monospacedDigit()
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1.5)
+            .background(tint.opacity(0.16))
+            .foregroundColor(tint)
+            .cornerRadius(3.5)
+            .lineLimit(1)
     }
 
     private func hfsmAccentColor(_ hfsm: V3HFSMState) -> Color {
@@ -1944,45 +2364,46 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
         out: V3PipelineOutput,
         plan: V3S2PlanSnapshot,
         lockedTarget: V3BEVLockedTarget,
-        hfsm: V3HFSMState?
+        hfsm: V3HFSMState?,
+        compact: Bool = false
     ) -> some View {
-        let sfDisplay: String = activeStack.isEmpty
-            ? (out.fsmOverride.isEmpty ? "NEURAL / IDLE" : out.fsmOverride)
-            : activeStack.joined(separator: " → ")
+        let effectiveHFSM = hfsm ?? model.minimalFSM.latestHFSM
+        let activeCode = effectiveHFSM?.code ?? ""
+        let contractNode = activeCode.isEmpty ? nil : V3HFSMCatalog.node(for: activeCode)
+        let callStackBreadcrumb: String = {
+            if let cs = effectiveHFSM?.callStack, !cs.isEmpty {
+                let retSuffix = (effectiveHFSM?.returnTo).flatMap { $0.isEmpty ? nil : " → 返 \($0)" } ?? ""
+                return cs.joined(separator: " › ") + retSuffix
+            }
+            if !activeStack.isEmpty {
+                return activeStack.joined(separator: " › ")
+            }
+            return out.fsmOverride.isEmpty ? "IDLE" : out.fsmOverride
+        }()
+        let recentTrans = Array(model.minimalFSM.hfsmHistory.suffix(5).reversed())
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Text("🧠 AI 意圖 & 任務鏈")
-                    .font(.system(size: 10.2, weight: .bold))
+        return VStack(alignment: .leading, spacing: compact ? 3.5 : 4.5) {
+            // Header: Title + Active Sub-State Pill + Call Stack + LOOP_ALERT + 35-Node & Call-Graph buttons
+            HStack(spacing: 4) {
+                Text(compact ? "🧠 HFSM 狀態機" : "🧠 AI 意圖 & 即時狀態機")
+                    .font(.system(size: compact ? 9.4 : 9.9, weight: .bold))
                     .foregroundColor(meaning.accentColor)
-                Text(meaning.categoryBadgeZh)
-                    .font(.system(size: 7.8, weight: .black))
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 1)
-                    .background(meaning.accentColor.opacity(0.22))
-                    .foregroundColor(meaning.accentColor)
-                    .cornerRadius(3.5)
                     .lineLimit(1)
-                if let hfsm {
+                if let hfsm = effectiveHFSM {
                     let hCol = hfsmAccentColor(hfsm)
                     let dirArrow: String = {
-                        if hfsm.isInterrupt { return "⚡ " }
-                        if hfsm.transition == "retreat" { return "↩ " }
-                        if hfsm.transition == "advance" { return "↗ " }
-                        return ""
-                    }()
-                    let targetHint: String = {
-                        if hfsm.transition == "retreat", let r = hfsm.retreatTo, !r.isEmpty { return " ↩\(r)" }
-                        if hfsm.transition == "advance", let a = hfsm.advanceTo, !a.isEmpty { return " →\(a)" }
+                        if hfsm.isInterrupt { return "⚡" }
+                        if hfsm.transition == "retreat" { return "↩" }
+                        if hfsm.transition == "advance" { return "↗" }
                         return ""
                     }()
                     Button {
                         isHFSMFlowSheetOpen = true
                     } label: {
-                        Text("\(dirArrow)\(hfsm.displayBadgeText)\(targetHint)")
-                            .font(.system(size: 8.1, weight: .black, design: .monospaced))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.2)
+                        Text("\(dirArrow)\(hfsm.displayBadgeText)")
+                            .font(.system(size: 7.7, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
                             .background(hCol.opacity(hfsm.isInterrupt ? 0.34 : 0.24))
                             .foregroundColor(hfsm.isInterrupt ? .white : hCol)
                             .cornerRadius(3.5)
@@ -1993,23 +2414,31 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                     .buttonStyle(.plain)
                     .help("點擊開啟 35 節點即時互動流程圖")
                     if let la = hfsm.loopAlert, la.active {
-                        Text("🔴 LOOP \(la.pattern) ×\(la.count)")
-                            .font(.system(size: 7.8, weight: .black, design: .monospaced))
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1.2)
+                        Text("🔴LOOP \(la.pattern)×\(la.count)")
+                            .font(.system(size: 7.4, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
                             .background(Color.red.opacity(0.36))
                             .foregroundColor(.white)
                             .cornerRadius(3.5)
-                            .overlay(RoundedRectangle(cornerRadius: 3.5).stroke(Color.red, lineWidth: 0.8))
                             .lineLimit(1)
                     }
+                } else {
+                    Text(meaning.categoryBadgeZh)
+                        .font(.system(size: 7.5, weight: .black))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(meaning.accentColor.opacity(0.20))
+                        .foregroundColor(meaning.accentColor)
+                        .cornerRadius(3.5)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 2)
                 Button {
                     isHFSMFlowSheetOpen = true
                 } label: {
-                    Text("🧭 狀態流程圖")
-                        .font(.system(size: 8.4, weight: .bold))
+                    Text("🧭35節點")
+                        .font(.system(size: 7.8, weight: .bold))
                 }
                 .buttonStyle(.bordered)
                 .tint(.mint)
@@ -2017,63 +2446,113 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
                 Button {
                     isFullWindowCallGraphOpen = true
                 } label: {
-                    Text("🔍 呼叫圖")
-                        .font(.system(size: 8.6, weight: .bold))
+                    Text("呼叫圖")
+                        .font(.system(size: 7.8, weight: .bold))
                 }
                 .buttonStyle(.bordered)
                 .tint(.cyan)
                 .controlSize(.mini)
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(meaning.headlineZh)
-                    .font(.system(size: 11.2, weight: .bold))
-                    .foregroundColor(.white)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(meaning.sublineZh)
-                    .font(.system(size: 9.0))
-                    .foregroundColor(.white.opacity(0.78))
-                    .lineLimit(2)
-            }
-            .padding(6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(red: 0.036, green: 0.048, blue: 0.076))
-            .cornerRadius(6)
-
+            // Active Intent Headline + Call Stack Breadcrumb
             HStack(spacing: 5) {
-                Text("SF:")
-                    .font(.system(size: 8.4, weight: .bold, design: .monospaced))
-                    .foregroundColor(.secondary)
-                Text(sfDisplay)
-                    .font(.system(size: 8.6, weight: .bold, design: .monospaced))
-                    .foregroundColor(.cyan)
+                Text(meaning.headlineZh)
+                    .font(.system(size: compact ? 9.5 : 10.2, weight: .bold))
+                    .foregroundColor(.white)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Spacer(minLength: 4)
-                if lockedTarget.active && !(out.s1.state == .inVehicle && lockedTarget.kind == "car") {
-                    let dist = hypot(lockedTarget.fwdM, lockedTarget.latM)
-                    let tCol: Color = (lockedTarget.kind == "car") ? Color(red: 1.0, green: 0.84, blue: 0.16)
-                        : (lockedTarget.kind == "paynspray" ? Color(red: 1.0, green: 0.36, blue: 0.90) : .cyan)
-                    Text(String(format: "🎯 %@ %.1fm", lockedTarget.label.isEmpty ? lockedTarget.kind : lockedTarget.label, dist))
-                        .font(.system(size: 8.2, weight: .black, design: .monospaced))
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1.5)
-                        .background(tCol.opacity(0.20))
-                        .foregroundColor(tCol)
-                        .cornerRadius(3.5)
-                        .lineLimit(1)
+                Spacer(minLength: 2)
+                Text("📚 \(callStackBreadcrumb)")
+                    .font(.system(size: 7.6, weight: .bold, design: .monospaced))
+                    .foregroundColor(.cyan)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 3)
+            .background(Color(red: 0.036, green: 0.048, blue: 0.076))
+            .cornerRadius(4.5)
+
+            // Compact 6-Stage Progress Bar (1..6)
+            missionChainRow(plan: plan, hfsm: effectiveHFSM)
+
+            // Inline 4-Step Contract Strip (`偵測 | ↩ 退路 | → 前進`)
+            if let node = contractNode {
+                HStack(spacing: 4) {
+                    inlineContractTile(tag: "偵測", text: node.detect, tint: .cyan)
+                    inlineContractTile(tag: "↩退路", text: node.retreat, tint: .orange)
+                    inlineContractTile(tag: "→前進", text: node.advance, tint: .mint)
                 }
+            } else {
+                Text(meaning.sublineZh)
+                    .font(.system(size: compact ? 8.1 : 8.6))
+                    .foregroundColor(.white.opacity(0.74))
+                    .lineLimit(2)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(red: 0.036, green: 0.048, blue: 0.076))
+                    .cornerRadius(4.5)
             }
 
-            missionChainRow(plan: plan, hfsm: hfsm)
+            // Inline Last 4-5 Transitions Compact Trace
+            HStack(spacing: 3.5) {
+                Text("📜轉移:")
+                    .font(.system(size: 7.4, weight: .bold))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                if recentTrans.isEmpty {
+                    Text(lockedTarget.active
+                         ? String(format: "鎖定目標 %@ %.1fm · 等待狀態機推進", lockedTarget.label.isEmpty ? lockedTarget.kind : lockedTarget.label, hypot(lockedTarget.fwdM, lockedTarget.latM))
+                         : "尚無近期切換（啟動 AI 後即時顯示最近 5 步）")
+                        .font(.system(size: 7.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                } else {
+                    ForEach(Array(recentTrans.enumerated()), id: \.offset) { _, tr in
+                        let isRet = tr.transition.lowercased() == "retreat"
+                        let isInt = tr.transition.lowercased() == "interrupt"
+                        let col: Color = isInt ? .orange : (isRet ? .red : .mint)
+                        let arrow = tr.from.isEmpty ? tr.to : "\(tr.from)\(isRet ? "↩" : (isInt ? "⚡" : "→"))\(tr.to)"
+                        Text(arrow)
+                            .font(.system(size: 7.4, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1.5)
+                            .background(col.opacity(0.18))
+                            .foregroundColor(col)
+                            .cornerRadius(3.5)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
 
             Spacer(minLength: 0)
         }
-        .padding(8)
+        .padding(compact ? 5.5 : 6.5)
         .background(Color(red: 0.062, green: 0.084, blue: 0.132))
-        .cornerRadius(9)
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(meaning.accentColor.opacity(0.32), lineWidth: 0.9))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(meaning.accentColor.opacity(0.32), lineWidth: 0.9))
+    }
+
+    private func inlineContractTile(tag: String, text: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(tag)
+                .font(.system(size: 7.1, weight: .black))
+                .foregroundColor(tint)
+            Text(text)
+                .font(.system(size: 7.4))
+                .foregroundColor(.white.opacity(0.82))
+                .lineLimit(2)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 4.5)
+        .padding(.vertical, 2.5)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(Color(red: 0.036, green: 0.048, blue: 0.076))
+        .cornerRadius(4)
+        .overlay(RoundedRectangle(cornerRadius: 4).stroke(tint.opacity(0.24), lineWidth: 0.6))
     }
 
     private func missionChainRow(plan: V3S2PlanSnapshot, hfsm: V3HFSMState?) -> some View {
@@ -2137,14 +2616,14 @@ struct V3CockpitOnePageView<VideoSlot: View>: View {
             SystemResourceChartPanelView(
                 model: model,
                 isExpanded: $cockpitXpuExpanded,
-                fixedHeight: max(148, height - 10)
+                fixedHeight: max(138, height - 8)
             )
         }
-        .padding(5)
+        .padding(4)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(red: 0.062, green: 0.084, blue: 0.132))
-        .cornerRadius(9)
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.mint.opacity(0.28), lineWidth: 0.9))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.mint.opacity(0.28), lineWidth: 0.9))
     }
 }
 
