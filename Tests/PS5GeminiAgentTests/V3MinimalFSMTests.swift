@@ -1015,11 +1015,12 @@ final class V3MinimalFSMTests: XCTestCase {
         XCTAssertEqual(swRes.guardFlags["fsmWatchdogTriggered"] as? Bool, true)
         XCTAssertTrue((swRes.stopReason ?? "").contains("FSM_ZERO_YIELD_WATCHDOG"))
 
-        // (C) Layer 2: Genuine `while (true) {}` infinite JS loop on production 150ms timeout!
+        // (C) Layer 2: Genuine `while (true) {}` infinite JS loop on production 150ms steady-state timeout (`coldCompileGraceTicks: 0`)!
         let host = V3MinimalFSMHost(
             staticGuardsSource: guardsJS,
             matcher: MockMatcher { _, _ in 0.0 },
-            tickTimeoutSec: V3MinimalFSMHost.defaultTickTimeoutSec
+            tickTimeoutSec: V3MinimalFSMHost.defaultTickTimeoutSec,
+            coldCompileGraceTicks: 0
         )
         try host.hotReload(taskScripts: [infiniteLoopJS], entrySkill: "infinite_while_true").get()
         let t0C = CFAbsoluteTimeGetCurrent()
@@ -1051,6 +1052,134 @@ final class V3MinimalFSMTests: XCTestCase {
         XCTAssertEqual(recoveredRes.action.tag, "healthy_tick")
         XCTAssertEqual(recoveredRes.action.r2, 0.45, accuracy: 1e-6)
         XCTAssertEqual(host.consecutiveWatchdogTrips, 0)
+    }
+
+    /// BEV V3.8v (#2978/#2980): Cold `JavaScriptCore` lazy bytecode-compile grace (`700ms` for first `6` ticks)
+    /// MUST allow a `220ms` cold Tick 1 (like `10k`-line `steal_and_sell_car` under live 56 FPS load) to succeed
+    /// with `watchdogTriggerCount == 0`, while steady-state ticks (`completedTicks >= 6`) STILL enforce the strict
+    /// `150ms` watchdog (`FSM_TICK_TIMEOUT_150MS` in `< 250ms` with neutral controls), Tick-1 excessive hangs still
+    /// trip `FSM_TICK_TIMEOUT_700MS`, and the REAL 18-skill `config/fsm/` production bundle executes Tick 1 cleanly!
+    func testV38vColdCompileFirstTickGraceAndSteadyState150msWatchdog() throws {
+        let guardsJS = """
+        function checkStaticGuards(obs, act) { return { stop: false, flags: {} }; }
+        """
+        let coldThenSteadyHangJS = """
+        registerSkill("cold_then_steady", function*(ctx) {
+          let tick = 0;
+          while (true) {
+            tick++;
+            if (tick === 1) {
+              // Simulate 220ms cold JSC bytecode compilation (> 150ms steady-state, < 700ms cold grace)
+              const tEnd = Date.now() + 220;
+              while (Date.now() < tEnd) {}
+              yield { lx: 0.0, ly: 0.0, rx: 0.0, ry: 0.0, r2: 0.38, l2: 0.0, buttons: [], tag: "cold_tick_1_ok" };
+            } else if (tick <= 6) {
+              yield { lx: 0.0, ly: 0.0, rx: 0.0, ry: 0.0, r2: 0.42, l2: 0.0, buttons: [], tag: "warm_tick_" + tick };
+            } else {
+              // Tick 7 (steady state, completedTicks == 6 >= 6): bounded 320ms stall (> 150ms steady-state watchdog!)
+              const tEnd = Date.now() + 320;
+              while (Date.now() < tEnd) {}
+              yield { lx: 0.9, ly: -0.9, rx: 0.0, ry: 0.0, r2: 0.90, l2: 0.0, buttons: ["cross"], tag: "must_not_reach" };
+            }
+          }
+        });
+        """
+        let tick1HangBoundedJS = """
+        registerSkill("tick1_over_700ms", function*(ctx) {
+          const tEnd = Date.now() + 900;
+          while (Date.now() < tEnd) {}
+          yield { lx: 0.8, ly: 0.0, rx: 0.0, ry: 0.0, r2: 0.8, l2: 0.0, buttons: [], tag: "never" };
+        });
+        """
+
+        let dangerObs = MinimalObs(
+            s1: "on_foot", motion: 0.2, zDelta: 0.05, dt: 0.033, engineRunning: false,
+            mlAct: MinimalAction(lx: 0.8, ly: -0.8, rx: 0.5, ry: 0.0, r2: 0.7, l2: 0.0, buttons: ["cross"], tag: "stale_ml"),
+            rawFrame: nil
+        )
+
+        // (A) Default production host (`tickTimeoutSec = 0.150`, `coldCompileTickTimeoutSec = 0.700`, `coldCompileGraceTicks = 6`)
+        let host = V3MinimalFSMHost(
+            staticGuardsSource: guardsJS,
+            matcher: MockMatcher { _, _ in 0.0 }
+        )
+        XCTAssertEqual(host.tickTimeoutSec, 0.150, accuracy: 1e-6)
+        XCTAssertEqual(host.coldCompileTickTimeoutSec, 0.700, accuracy: 1e-6)
+        XCTAssertEqual(host.coldCompileGraceTicks, 6)
+        let stInit = host.statusDictionary()
+        XCTAssertEqual(stInit["tickTimeoutMs"] as? Int, 150)
+        XCTAssertEqual(stInit["coldCompileTickTimeoutMs"] as? Int, 700)
+        XCTAssertEqual(stInit["coldCompileGraceTicks"] as? Int, 6)
+
+        try host.hotReload(taskScripts: [coldThenSteadyHangJS], entrySkill: "cold_then_steady").get()
+
+        // Tick 1: 220ms simulated cold compile MUST succeed cleanly (`watchdogTriggerCount == 0`)!
+        let r1 = host.step(obs: dangerObs)
+        XCTAssertEqual(r1.action.tag, "cold_tick_1_ok", "BEV V3.8v: 220ms cold Tick 1 MUST succeed within 700ms cold-compile grace!")
+        XCTAssertEqual(r1.action.r2, 0.38, accuracy: 1e-6)
+        XCTAssertFalse(r1.emergencyStop)
+        XCTAssertFalse(r1.taskDone)
+        XCTAssertEqual(host.watchdogTriggerCount, 0)
+
+        // Ticks 2..6: complete remaining cold-grace ticks cleanly
+        for tickIdx in 2...6 {
+            let rk = host.step(obs: dangerObs)
+            XCTAssertEqual(rk.action.tag, "warm_tick_\(tickIdx)")
+            XCTAssertEqual(host.watchdogTriggerCount, 0)
+        }
+
+        // Tick 7 (steady state, `completedTicks == 6`): 320ms stall MUST trip strict 150ms watchdog in < 250ms!
+        let t0Steady = CFAbsoluteTimeGetCurrent()
+        let r7 = host.step(obs: dangerObs)
+        let dtSteady = CFAbsoluteTimeGetCurrent() - t0Steady
+        XCTAssertGreaterThanOrEqual(dtSteady, 0.13, "Steady-state watchdog must wait ~150ms budget")
+        XCTAssertLessThan(dtSteady, 0.25, "BEV V3.8v: Steady-state Tick 7 >150ms MUST trip in < 250ms (got \(dtSteady)s)!")
+        XCTAssertEqual(r7.action.tag, "fsm_watchdog_neutral")
+        XCTAssertEqual(r7.action.r2, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(r7.action.lx, 0.0, accuracy: 1e-6)
+        XCTAssertTrue(r7.action.buttons.isEmpty)
+        XCTAssertEqual(r7.guardFlags["fsmWatchdogTriggered"] as? Bool, true)
+        XCTAssertEqual(r7.guardFlags["fsmWatchdogTimeout"] as? Bool, true)
+        XCTAssertEqual(r7.stopReason, "FSM_TICK_TIMEOUT_150MS")
+        XCTAssertEqual(host.watchdogTriggerCount, 1)
+
+        // (B) Even on cold Tick 1, an actual hang > 700ms MUST still be caught cleanly by `FSM_TICK_TIMEOUT_700MS`!
+        let hostHang = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: MockMatcher { _, _ in 0.0 })
+        try hostHang.hotReload(taskScripts: [tick1HangBoundedJS], entrySkill: "tick1_over_700ms").get()
+        let t0ColdHang = CFAbsoluteTimeGetCurrent()
+        let rColdHang = hostHang.step(obs: dangerObs)
+        let dtColdHang = CFAbsoluteTimeGetCurrent() - t0ColdHang
+        XCTAssertGreaterThanOrEqual(dtColdHang, 0.65, "Cold Tick 1 timeout must honor 700ms grace")
+        XCTAssertLessThan(dtColdHang, 0.95, "Cold Tick 1 hang MUST still be caught cleanly < 950ms (got \(dtColdHang)s)!")
+        XCTAssertEqual(rColdHang.action.tag, "fsm_watchdog_neutral")
+        XCTAssertEqual(rColdHang.stopReason, "FSM_TICK_TIMEOUT_700MS")
+        XCTAssertEqual(hostHang.watchdogTriggerCount, 1)
+
+        // (C) Real production `config/fsm/` 18-skill bundle cold Tick 1 (`entrySkill: "main_loop"`) MUST complete with `watchdogTriggerCount == 0`!
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let controller = V3MinimalFSMController()
+        let loadRes = controller.loadDefaultBundle(
+            projectDir: projectRoot,
+            entrySkill: "main_loop",
+            dryRun: false
+        )
+        XCTAssertTrue(loadRes.ok, "Production config/fsm/ bundle MUST load cleanly: \(loadRes.error ?? "")")
+        XCTAssertGreaterThanOrEqual(controller.registeredSkills.count, 18)
+        let prodStep1 = try XCTUnwrap(controller.step(obs: dangerObs))
+        XCTAssertFalse(prodStep1.emergencyStop, "Production bundle cold Tick 1 MUST NOT emergencyStop: \(prodStep1.stopReason ?? "")")
+        XCTAssertTrue(prodStep1.action.tag != "fsm_watchdog_neutral", "Production bundle cold Tick 1 MUST NOT trip watchdog!")
+        XCTAssertEqual(controller.watchdogTriggerCount, 0)
+        XCTAssertFalse(prodStep1.callStack.isEmpty)
+        // Execute 7 more steady-state ticks (crossing completedTicks >= 6 -> strict 150ms steady-state!) -> 0 trips!
+        for _ in 0..<7 {
+            let s = try XCTUnwrap(controller.step(obs: dangerObs))
+            XCTAssertFalse(s.emergencyStop)
+            XCTAssertEqual(controller.watchdogTriggerCount, 0)
+        }
+        controller.stop()
     }
 
     private func makeSyntheticRingCGImage(width w: Int, height h: Int, drawRing: Bool) -> CGImage {

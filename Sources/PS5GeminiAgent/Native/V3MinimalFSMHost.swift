@@ -690,10 +690,19 @@ public final class V3MinimalFSMHost {
     public static let maxNativeMatchCallsPerTick: Int = 2048
     /// BEV V3.8p (#2877): Hard per-tick JS execution wall-clock timeout (150ms) on single-owner serial JSC queue.
     public static let defaultTickTimeoutSec: Double = 0.150
+    /// BEV V3.8v (#2978/#2980): Cold-compile grace timeout (700ms) for the first `defaultColdCompileGraceTicks` (6)
+    /// completed ticks of a fresh `JSRunnerSlot`. JavaScriptCore lazily compiles the 10k-line generator state-machine
+    /// bytecode (`steal_and_sell_car`, `lock_and_approach_target`, `steal_car`, `v230_driving_supervisor`) on first `.next()`
+    /// (`106ms` idle -> `>150ms` under live 56 FPS Chiaki+Metal+Vision load!). Steady-state ticks (`>= 6`) remain strictly
+    /// bounded at `defaultTickTimeoutSec` (150ms), and even a Tick-1 infinite loop is still caught within `<= 700ms`.
+    public static let defaultColdCompileTickTimeoutSec: Double = 0.700
+    public static let defaultColdCompileGraceTicks: Int = 6
     /// BEV V3.8p (#2877): Consecutive watchdog trips without a healthy tick before circuit-breaking to `emergencyStop = true`.
     public static let maxConsecutiveWatchdogRecoveries: Int = 3
     public let nativeMatchBudgetPerTick: Int
     public let tickTimeoutSec: Double
+    public let coldCompileTickTimeoutSec: Double
+    public let coldCompileGraceTicks: Int
 
     private final class TickMatchBudget {
         var calls: Int = 0
@@ -734,6 +743,8 @@ public final class V3MinimalFSMHost {
         let tickBudget = TickMatchBudget()
         var vm: JSVirtualMachine?
         var ctx: JSContext?
+        /// Number of healthy ticks completed on this `JSRunnerSlot` (guarded exclusively by `V3MinimalFSMHost.lock`).
+        var completedTicks: Int = 0
 
         private let qLock = NSLock()
         private var _quarantined: Bool = false
@@ -1124,12 +1135,19 @@ public final class V3MinimalFSMHost {
         staticGuardsSource: String,
         matcher: MinimalCVMatcher,
         maxNativeMatchCallsPerTick: Int = V3MinimalFSMHost.maxNativeMatchCallsPerTick,
-        tickTimeoutSec: Double = V3MinimalFSMHost.defaultTickTimeoutSec
+        tickTimeoutSec: Double = V3MinimalFSMHost.defaultTickTimeoutSec,
+        coldCompileTickTimeoutSec: Double? = nil,
+        coldCompileGraceTicks: Int = V3MinimalFSMHost.defaultColdCompileGraceTicks
     ) {
         self.staticGuardsSource = staticGuardsSource
         self.matcher = matcher
         self.nativeMatchBudgetPerTick = max(16, maxNativeMatchCallsPerTick)
-        self.tickTimeoutSec = tickTimeoutSec.isFinite ? max(0.020, min(5.0, tickTimeoutSec)) : V3MinimalFSMHost.defaultTickTimeoutSec
+        let steady = tickTimeoutSec.isFinite ? max(0.020, min(5.0, tickTimeoutSec)) : V3MinimalFSMHost.defaultTickTimeoutSec
+        self.tickTimeoutSec = steady
+        let defaultCold = (steady >= 0.10) ? max(steady * 4.5, Self.defaultColdCompileTickTimeoutSec) : max(steady * 4.5, steady)
+        let rawCold = coldCompileTickTimeoutSec ?? defaultCold
+        self.coldCompileTickTimeoutSec = rawCold.isFinite ? max(steady, min(5.0, rawCold)) : defaultCold
+        self.coldCompileGraceTicks = max(0, min(32, coldCompileGraceTicks))
     }
 
     public var watchdogTriggerCount: Int {
@@ -1578,6 +1596,8 @@ public final class V3MinimalFSMHost {
             "watchdogTriggerCount": _watchdogTriggerCount,
             "consecutiveWatchdogTrips": _consecutiveWatchdogTrips,
             "tickTimeoutMs": Int((tickTimeoutSec * 1000.0).rounded()),
+            "coldCompileTickTimeoutMs": Int((coldCompileTickTimeoutSec * 1000.0).rounded()),
+            "coldCompileGraceTicks": coldCompileGraceTicks,
             "lastWatchdogReason": _lastWatchdogReason,
             "lastWatchdogAt": _lastWatchdogAt
         ]
@@ -1619,14 +1639,15 @@ public final class V3MinimalFSMHost {
         return dict
     }
 
-    /// 60Hz 每幀步進（<0.3ms CPU，0% Metal GPU；BEV V3.8p 單一執行緒串列 JSC 佇列 + 150ms 硬逾時防卡死保護！）
+    /// 60Hz 每幀步進（<0.3ms CPU，0% Metal GPU；BEV V3.8p/V3.8v 單一執行緒串列 JSC 佇列 + 冷編譯首 6 幀 700ms 寬限 + 穩態 150ms 硬逾時！）
     public func step(obs: MinimalObs) -> MinimalStepResult {
         let (slot, timeoutSec): (JSRunnerSlot?, Double) = lock.withLock {
             guard let s = activeSlot, !s.isQuarantined else {
                 _activeCallStack = []
                 return (nil, tickTimeoutSec)
             }
-            return (s, tickTimeoutSec)
+            let effTimeout = (s.completedTicks < coldCompileGraceTicks) ? coldCompileTickTimeoutSec : tickTimeoutSec
+            return (s, effTimeout)
         }
         guard let slot else {
             return MinimalStepResult(action: obs.mlAct, emergencyStop: false, stopReason: nil, guardFlags: [:], taskDone: true, callStack: [])
@@ -2027,6 +2048,7 @@ public final class V3MinimalFSMHost {
         // Healthy tick: commit Swift snapshots cleanly under short lock & reset consecutive watchdog counter!
         let act = outcome.action
         let activeStackSnapshot: [String] = lock.withLock {
+            slot.completedTicks += 1
             _consecutiveWatchdogTrips = 0
             _hfsmTickCounter += 1
             _latestHFSM = act.hfsm

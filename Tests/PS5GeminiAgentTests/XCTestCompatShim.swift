@@ -255,6 +255,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func fsm_v38oPostStopHFSMHotspotsRetentionAndResetOnNextRun() throws {
         try runSkipping { try V3MinimalFSMTests().testV38oPostStopHFSMHotspotsRetentionAndResetOnNextRun() }
     }
+    @Test func fsm_v38vColdCompileFirstTickGraceAndSteadyState150msWatchdog() throws {
+        try runSkipping { try V3MinimalFSMTests().testV38vColdCompileFirstTickGraceAndSteadyState150msWatchdog() }
+    }
     @Test func fsm_v38pWatchdogZeroYieldAndInfiniteLoopProtection() throws {
         try runSkipping { try V3MinimalFSMTests().testV38pWatchdogZeroYieldAndInfiniteLoopProtection() }
     }
@@ -559,6 +562,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MinimalFSMTests.testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback", { try V3MinimalFSMTests().testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() }),
         ("V3MinimalFSMTests.testV38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots", { try V3MinimalFSMTests().testV38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots() }),
         ("V3MinimalFSMTests.testV38oPostStopHFSMHotspotsRetentionAndResetOnNextRun", { try V3MinimalFSMTests().testV38oPostStopHFSMHotspotsRetentionAndResetOnNextRun() }),
+        ("V3MinimalFSMTests.testV38vColdCompileFirstTickGraceAndSteadyState150msWatchdog", { try V3MinimalFSMTests().testV38vColdCompileFirstTickGraceAndSteadyState150msWatchdog() }),
         ("WorldModelV40Tests.testEngineResolutionAndSafeAutoFallbackMatrix", { try WorldModelV40Tests().testEngineResolutionAndSafeAutoFallbackMatrix() }),
         ("WorldModelV40Tests.testLatentSpaceIdSafetyFuseRejectsMismatch", { try WorldModelV40Tests().testLatentSpaceIdSafetyFuseRejectsMismatch() }),
         ("WorldModelV40Tests.testPackAudioFeat8MatchesPythonShardOrderAndZeroAtZero", { WorldModelV40Tests().testPackAudioFeat8MatchesPythonShardOrderAndZeroAtZero() }),
@@ -756,6 +760,7 @@ public func ps5_run_offline_lint_tests() -> Int32 {
         ("V3MinimalFSMTests.testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback", { try V3MinimalFSMTests().testV38mHFSMSubStateParsingStatusExposureClipTelemetryAndLegacyNilFallback() }),
         ("V3MinimalFSMTests.testV38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots", { try V3MinimalFSMTests().testV38nDeepHFSM35NodeParityCallStackPlaybooksLoopAlertAndHotspots() }),
         ("V3MinimalFSMTests.testV38oPostStopHFSMHotspotsRetentionAndResetOnNextRun", { try V3MinimalFSMTests().testV38oPostStopHFSMHotspotsRetentionAndResetOnNextRun() }),
+        ("V3MinimalFSMTests.testV38vColdCompileFirstTickGraceAndSteadyState150msWatchdog", { try V3MinimalFSMTests().testV38vColdCompileFirstTickGraceAndSteadyState150msWatchdog() }),
         ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", { try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() }),
         ("CorridorFusionSensorTests.testV34AudioRecalibrationPeakHoldAndRadioRejection", { try CorridorFusionSensorTests().testV34AudioRecalibrationPeakHoldAndRadioRejection() }),
         // Placed last so the genuine quarantined `while(true){}` thread in Layer 2 watchdog test runs right before process exit!
