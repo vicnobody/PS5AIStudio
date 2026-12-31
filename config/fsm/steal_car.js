@@ -621,6 +621,45 @@
       return false;
     }
 
+    // FSM v232g (#2917 E336 P0 #1 — Perspective-Blind `isOversizedCommercial` Luxury SUV/Sedan Cure):
+    // Close luxury SUVs/sedans (`c02` Escalade `ar=2.49, topY=0.29`, `c03` Black SUV `ar=2.12, topY=0.32`,
+    // `c03` G-Wagon `ar=2.31, topY=0.24`, `c04` merged sedans `ar=3.00, topY=0.32`) MUST NEVER be aborted by
+    // `isOversizedCommercial` / `egoTallBoxy` when live door-unlock OCR (`複製鑰匙`/`勾門鎖`/`撬鎖`) is present
+    // without commercial livery OR when `cars[0]` has wide passenger proportions (`aspectRatio >= 1.85 && topY > 0.16`)!
+    // Preserves 100% of Iron Law #1/#2 gates (real PHANTOM/18-wheeler semis have `ar <= 1.65` or `topY <= 0.15`,
+    // commercial livery OCR, yellow heavy equip, and Own Red SUV).
+    function hasLiveDoorUnlockOcrStealGuard(obsD) {
+      if (!obsD || typeof obsD !== "object") return false;
+      const fieldsD = [obsD.v3LiveOCRSample, obsD.ocrText, obsD.hudText];
+      for (let fi = 0; fi < fieldsD.length; fi++) {
+        const valD = fieldsD[fi];
+        if (!valD) continue;
+        const txtD = Array.isArray(valD) ? valD.join(" ") : String(valD);
+        if (
+          txtD.indexOf("複製鑰匙") >= 0 ||
+          txtD.indexOf("鑰匙複製器") >= 0 ||
+          txtD.indexOf("复制钥匙") >= 0 ||
+          txtD.indexOf("钥匙复制器") >= 0 ||
+          txtD.indexOf("勾門鎖") >= 0 ||
+          txtD.indexOf("勾車鎖") >= 0 ||
+          txtD.indexOf("撬鎖") >= 0 ||
+          txtD.indexOf("解鎖車門") >= 0
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function isWidePassengerCarShapeSteal(cb) {
+      if (!cb || typeof cb !== "object") return false;
+      if (cb.isYellowHeavyEquip === true || cb.isOwnRedSuvRisk === true) return false;
+      const hasArW = cb.aspectRatio !== undefined && cb.aspectRatio !== null && Number.isFinite(Number(cb.aspectRatio));
+      const hasTopW = cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY));
+      if (!hasArW || !hasTopW) return false;
+      return Boolean(Number(cb.aspectRatio) >= 1.85 && Number(cb.topY) > 0.16);
+    }
+
     function updateBoardCommercialGuard(obsB, dtB) {
       if (globalShadow || !obsB) return null;
       const trB = (obsB.traffic && typeof obsB.traffic === "object") ? obsB.traffic : null;
@@ -628,10 +667,25 @@
       const covB = trB ? (Number(trB.egoCarCoverage) || 0) : 0;
       const C_st = globalThis.__FSM_DRIVING_CORE__;
       const clsB = (C_st && typeof C_st.inspectEgoVehicleClass === "function") ? C_st.inspectEgoVehicleClass(obsB) : null;
-      if (evB && evB.egoTallBoxy === true) {
+      const hasLiveryOcrB = hasCommercialTruckLiveryOcrSteal(obsB);
+      const hasHeavyPromptB = Boolean(clsB && (clsB.heavyWorkPrompt || clsB.trailerDetachPrompt));
+      const liveDoorNoCommercialOcrB = Boolean(
+        hasLiveDoorUnlockOcrStealGuard(obsB) &&
+        !hasLiveryOcrB &&
+        !hasHeavyPromptB
+      );
+      const primaryWidePassengerB = Boolean(
+        trB && Array.isArray(trB.cars) && trB.cars.length > 0 &&
+        isWidePassengerCarShapeSteal(trB.cars[0]) &&
+        !hasLiveryOcrB &&
+        !hasHeavyPromptB
+      );
+      const exemptOversizedPassengerB = Boolean(liveDoorNoCommercialOcrB || primaryWidePassengerB);
+      if (evB && evB.egoTallBoxy === true && !exemptOversizedPassengerB) {
         boardTallHintSec += dtB;
       }
       const extremeBoxB = Boolean(
+        !exemptOversizedPassengerB &&
         evB &&
         evB.egoTallBoxy === true &&
         Number(evB.egoTopY) > 0 && Number(evB.egoTopY) <= 0.36 &&
@@ -670,7 +724,7 @@
       // Detect close towering semi-truck cabs (`isOversizedCommercial && !isSedanCandidate && area>=0.14 && h>=0.55 && topY<=0.08 && dist<=0.40`,
       // with no competing sedan box) BEFORE boarding & wasting 105s in a loading bay!
       let semiCabPreBoardB = false;
-      if (trB && Array.isArray(trB.cars) && trB.cars.length > 0 && obsB.s1 !== "in_vehicle") {
+      if (!exemptOversizedPassengerB && trB && Array.isArray(trB.cars) && trB.cars.length > 0 && obsB.s1 !== "in_vehicle") {
         let hasSedanCompetingB = false;
         for (let ciB = 0; ciB < trB.cars.length; ciB++) {
           const cb = trB.cars[ciB];
@@ -684,6 +738,7 @@
           for (let ciB = 0; ciB < trB.cars.length; ciB++) {
             const cb = trB.cars[ciB];
             if (!cb) continue;
+            if (isWidePassengerCarShapeSteal(cb)) continue;
             const cH = Number(cb.h !== undefined ? cb.h : cb.heightFrac) || 0;
             const cW = Number(cb.w) || 0;
             const cTopY = (cb.topY !== undefined && cb.topY !== null && Number.isFinite(Number(cb.topY))) ? Number(cb.topY) : 1.0;
@@ -707,9 +762,13 @@
       }
       const isHeavyB = Boolean(
         semiCabPreBoardB ||
-        hasCommercialTruckLiveryOcrSteal(obsB) ||
-        (clsB && (clsB.heavyWorkPrompt || clsB.trailerDetachPrompt)) ||
-        (evB && (evB.egoYellowHeavy === true || evB.egoOversizedCommercial === true || (Number(evB.egoYellowFrac) || 0) >= 0.18))
+        hasLiveryOcrB ||
+        hasHeavyPromptB ||
+        (evB && (
+          evB.egoYellowHeavy === true ||
+          (evB.egoOversizedCommercial === true && !exemptOversizedPassengerB) ||
+          (Number(evB.egoYellowFrac) || 0) >= 0.18
+        ))
       );
       if (isOwnB || isHeavyB) boardOwnOrHeavySec += dtB;
       else boardOwnOrHeavySec = Math.max(0, boardOwnOrHeavySec - dtB * 0.5);

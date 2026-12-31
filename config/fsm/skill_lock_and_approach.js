@@ -511,7 +511,12 @@
         const cTopY = hasCTopY ? Number(car.topY) : 1.0;
         const hasCAr = car.aspectRatio !== undefined && car.aspectRatio !== null && Number.isFinite(Number(car.aspectRatio));
         const cAr = hasCAr ? Number(car.aspectRatio) : 1.0;
+        const isWidePassengerProportionLk = Boolean(
+          hasCAr && cAr >= 1.85 && hasCTopY && cTopY > 0.16 &&
+          car.isYellowHeavyEquip !== true && car.isOwnRedSuvRisk !== true
+        );
         const isToweringTrailerOrTruck = Boolean(
+          !isWidePassengerProportionLk &&
           car.isOversizedCommercial === true &&
           car.isSedanCandidate === false &&
           cArea >= 0.08 &&
@@ -1295,6 +1300,13 @@
         const ovTopY = hasOvTopY ? Number(car.topY) : 1.0;
         const hasOvAr = car.aspectRatio !== undefined && car.aspectRatio !== null && Number.isFinite(Number(car.aspectRatio));
         const ovAr = hasOvAr ? Number(car.aspectRatio) : 1.0;
+        const isWidePassengerProportionOv = Boolean(
+          hasOvAr && ovAr >= 1.85 && hasOvTopY && ovTopY > 0.16 &&
+          car.isYellowHeavyEquip !== true && car.isOwnRedSuvRisk !== true
+        );
+        if (isWidePassengerProportionOv && !liveryTruckOcrNow) {
+          continue;
+        }
         // Distinguish true towering 40-ft shipping container trailers (`h>=0.50, topY<=0.24, AR<=2.1`) AND close-up
         // 18-wheeler semi-truck cabs (`h>=0.58, topY<=0.08, area>=0.16`, E287; or `h>=0.52, w>=0.38, area>=0.11`,
         // or `h>=0.62, w>=0.30, area>=0.09, AR<=1.6`, E325 c04 PHANTOM — even if qteCls==1!)
@@ -3138,7 +3150,13 @@
           pWA >= 0.95 && pWL >= 0.95 && pWR >= 0.90 &&
           (corridor.maxRoad9 >= 0.65 || (hasRfPier && Number(obs.roadFrac) >= 0.20))
         );
-        const sirenFlashPierVeto = Boolean(sirenFlashPierSuppressSec > 0 || pureBlueFlashSatPier);
+        const S_pier = globalThis.__FSM_SURVIVAL_SF__;
+        const wantedFlashDryTarmacPier = Boolean(
+          pWA >= 0.98 && pWL >= 0.98 && pWR >= 0.98 &&
+          S_pier && typeof S_pier.isWantedFlashAllWaterDryTarmacVeto === "function" &&
+          S_pier.isWantedFlashAllWaterDryTarmacVeto(obs, ctx, { skipCv: true })
+        );
+        const sirenFlashPierVeto = Boolean(sirenFlashPierSuppressSec > 0 || pureBlueFlashSatPier || wantedFlashDryTarmacPier);
         sirenFlashPierVetoNow = sirenFlashPierVeto;
         // v185-promenade-breakout-and-dest-debounce (#1566 E215 c06..c11 9-min Brick Waterfront Promenade Zero-Car Trap!):
         // On wide brick pedestrian promenades, `minimapGeo.roadAhead` reads `0.50..0.67` so `marina_pier_escape` (`pRoad<=0.18`)
@@ -6697,9 +6715,10 @@
           topoDetourLeftSec = 0.0;
         }
 
-        // FSM v232 (#2824) + FSM v232c (#2864 E332 `2a↔2b` `0.60s` commit dwell & Schmitt hysteresis):
-        // Enter `2a` when off-center (`> 0.22`, or `> 0.28` during post-center `0.60s` dwell), hold `2a` until
-        // centered (`<= 0.14`), then arm `post2aCenterDwellSec = 0.60` so `2a↔2b` and `1a↔2a` NEVER ping-pong!
+        // FSM v232 (#2824) + FSM v232c (#2864 E332) + FSM v232g (#2917 E336 `2a↔2b` hysteresis polish):
+        // Enter `2a` when off-center (`> 0.22`, or `> 0.30` during `1.00s` post-center dwell), hold `2a` for
+        // `0.60s` commit dwell (early-exit only if dead-centered `<= 0.08` or `!canAim2aNow`), then arm
+        // `post2aCenterDwellSec = 1.00` so `2a↔2b` and `1a↔2a` NEVER chatter on noisy detections!
         const canAim2aNow = Boolean(
           track.locked &&
           !recalledBehindNow &&
@@ -6709,15 +6728,15 @@
           !appDoorPromptLive &&
           !appWaterBlockedNow
         );
-        const enter2aThresh = post2aCenterDwellSec > 0.0 ? 0.28 : 0.22;
+        const enter2aThresh = post2aCenterDwellSec > 0.0 ? 0.30 : 0.22;
         if (!canAim2aNow) {
           aim2aActive = false;
           aim2aCommitDwellSec = 0.0;
         } else if (aim2aActive) {
-          if (appAbsCxErr <= 0.14) {
+          if (appAbsCxErr <= 0.08 || (appAbsCxErr <= 0.14 && aim2aCommitDwellSec <= 0.0)) {
             aim2aActive = false;
             aim2aCommitDwellSec = 0.0;
-            post2aCenterDwellSec = 0.60;
+            post2aCenterDwellSec = 1.00;
           }
         } else if (appAbsCxErr > enter2aThresh) {
           aim2aActive = true;

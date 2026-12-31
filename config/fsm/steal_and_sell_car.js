@@ -2718,9 +2718,13 @@
   // and `opt_a_toggle_shield` (`pos:corridor_sf_drive`) from ever running while Jason is swimming!
   function isSwimmingWithoutCar(obs, ctx) {
     if (!obs || obs.s1 === "menu" || obs.s1 === "map") return false;
-    // FSM v231 (#2771 — GPU > ML) + FSM v231d R2 (#2815 Red-Team):
+    const S_sw = globalThis.__FSM_SURVIVAL_SF__;
+    if (S_sw && typeof S_sw.updateDryRoadAheadTracker === "function") {
+      S_sw.updateDryRoadAheadTracker(obs, ctx);
+    }
+    // FSM v231 (#2771 — GPU > ML) + FSM v231d R2 (#2815 Red-Team) + FSM v232g (#2917 E336 wanted blue-flash veto):
     // Authoritative Tier-2 GPU `obs.dynamicTruth.physInWater` overrides raw ML `in_water`,
-    // guarded by strict dry-concrete belt-and-suspenders veto (`isStrictDryConcreteWaterVeto`)!
+    // guarded by strict dry-concrete + flashing wanted-minimap belt-and-suspenders vetoes!
     const dtSw = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
     if (dtSw && typeof dtSw.physInWater === "boolean") {
       // FSM v232d (#2878 E333 c06 P0): Explicit GTA VI swim HUD OCR (`潛水`/`浮上水面`/`上浮`/`游泳`)
@@ -2729,9 +2733,9 @@
         globalThis.__RECENT_SWIM_OCR_SEC__ = 3.0;
         return true;
       }
-      const S_drySw = globalThis.__FSM_SURVIVAL_SF__;
-      const dryConcreteSw = Boolean(S_drySw && typeof S_drySw.isStrictDryConcreteWaterVeto === "function" && S_drySw.isStrictDryConcreteWaterVeto(obs));
-      return Boolean(dtSw.physInWater === true && dtSw.physSeatedInCar !== true && !dryConcreteSw);
+      const dryConcreteSw = Boolean(S_sw && typeof S_sw.isStrictDryConcreteWaterVeto === "function" && S_sw.isStrictDryConcreteWaterVeto(obs));
+      const wantedFlashDrySw = Boolean(S_sw && typeof S_sw.isWantedFlashAllWaterDryTarmacVeto === "function" && S_sw.isWantedFlashAllWaterDryTarmacVeto(obs, ctx));
+      return Boolean(dtSw.physInWater === true && dtSw.physSeatedInCar !== true && !dryConcreteSw && !wantedFlashDrySw);
     }
     if ((Number(obs.minimapGpsConf) || 0) >= 0.35) return false;
     // v193 (E224 c10..c14): Explicit `潛水` OCR without active driving GPS ALWAYS proves swimming — EVEN when
@@ -2741,14 +2745,17 @@
       return true;
     }
     if (obs.s1 === "in_vehicle") return false;
-    const S = globalThis.__FSM_SURVIVAL_SF__;
+    const S = S_sw;
     const diveSc = (S && typeof S.matchSwimDivePromptCv === "function") ? S.matchSwimDivePromptCv(obs, ctx) : 0.0;
     // Pit Stop 75 (#808): Dry-land `minimapGeo` veto blocks false green-foliage `s1="in_water"`!
     if (S && typeof S.isDryLandMinimapVeto === "function" && S.isDryLandMinimapVeto(obs) && diveSc < 0.78) {
       return false;
     }
-    // v211 Fix 1 (#2028 E267 EV1): Dry-asphalt 1★ blue-flash radar washout veto (`wf<0.02, mg=(0,0,0,lc=0)`).
+    // v211 Fix 1 (#2028 E267 EV1) + FSM v232g (#2917 E336 c07): Dry-asphalt blue-flash radar washout / all-1.0 flash veto.
     if (S && typeof S.isDryPoliceBlueFlashWaterVeto === "function" && S.isDryPoliceBlueFlashWaterVeto(obs, ctx, { divePromptSc: diveSc })) {
+      return false;
+    }
+    if (S && typeof S.isWantedFlashAllWaterDryTarmacVeto === "function" && S.isWantedFlashAllWaterDryTarmacVeto(obs, ctx, { divePromptSc: diveSc })) {
       return false;
     }
     if (diveSc >= 0.66) {

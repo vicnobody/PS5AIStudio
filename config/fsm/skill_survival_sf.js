@@ -284,6 +284,8 @@
   let rawInWaterLastStep = -1;
   let waterFracHoldSec = 0;
   let waterFracLastStep = -1;
+  let recentDryRoadAheadSec = 0;
+  let recentDryRoadLastStep = -1;
 
   // Pit Stop 104 (#913 E104 c06-c07 Under-Bridge Swim Trap!):
   // Detects bottom-right swim HUD OCR (`潛水` / `上浮` / `游泳`) so floating under an overhead road bridge
@@ -761,11 +763,89 @@
     return Boolean(mgWMax <= 0.01 && (mgRoad >= 0.15 || mgLand >= 0.40));
   }
 
+  // FSM v232g (#2917 E336 P1 #2 — 2-Star Flashing Blue Wanted-Minimap Dry-Tarmac Water Veto):
+  // Mirrors BEV V3.8r `V3DynamicTruth.swift`: 2★ flashing blue police minimap emits `mgWater=(1,1,1), roadAhead=0`
+  // oscillating against dry runway `roadAhead >= 0.50` while `waterFrac < 0.05 && bev.waterCells == 0 && !swimOcr`.
+  // Preserves 100% of real ocean swims (`waterFrac >= 0.05` or `waterCells > 0`) and `E333` underwater OCR!
+  function updateDryRoadAheadTracker(obs, ctx) {
+    if (!obs || typeof obs !== "object") return recentDryRoadAheadSec;
+    const stepNumD = ctx ? Number(ctx.stepCount) : NaN;
+    const isNewStepD = !Number.isFinite(stepNumD) || stepNumD !== recentDryRoadLastStep;
+    const hasWfD = obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac));
+    const wfD = hasWfD ? Number(obs.waterFrac) : NaN;
+    const bevObjD = (obs.bev && typeof obs.bev === "object")
+      ? obs.bev
+      : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
+    const waterCellsD = (bevObjD && bevObjD.waterCells !== undefined && bevObjD.waterCells !== null && Number.isFinite(Number(bevObjD.waterCells)))
+      ? Number(bevObjD.waterCells)
+      : 0;
+    if (detectSwimOcrPrompt(obs) || (hasWfD && wfD >= 0.15) || waterCellsD >= 100) {
+      recentDryRoadAheadSec = 0.0;
+      if (Number.isFinite(stepNumD)) recentDryRoadLastStep = stepNumD;
+      return 0.0;
+    }
+    const mgD = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+    const mgWMaxD = mgD
+      ? Math.max(Number(mgD.waterAhead) || 0, Number(mgD.waterLeft) || 0, Number(mgD.waterRight) || 0)
+      : 1.0;
+    if (mgD && (Number(mgD.roadAhead) || 0) >= 0.50 && mgWMaxD <= 0.05 && hasWfD && wfD < 0.05 && waterCellsD === 0) {
+      recentDryRoadAheadSec = 1.5;
+      if (Number.isFinite(stepNumD)) recentDryRoadLastStep = stepNumD;
+      return recentDryRoadAheadSec;
+    }
+    if (isNewStepD) {
+      if (Number.isFinite(stepNumD)) recentDryRoadLastStep = stepNumD;
+      if (recentDryRoadAheadSec > 0.0) {
+        recentDryRoadAheadSec = Math.max(0.0, recentDryRoadAheadSec - safeDt(obs));
+      }
+    }
+    return recentDryRoadAheadSec;
+  }
+
+  function isWantedFlashAllWaterDryTarmacVeto(obs, ctx, opts) {
+    if (!obs || typeof obs !== "object") return false;
+    updateDryRoadAheadTracker(obs, ctx);
+    if (detectSwimOcrPrompt(obs)) return false;
+    const hasWfF = obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac));
+    if (!hasWfF || Number(obs.waterFrac) >= 0.05) return false;
+    const bevObjF = (obs.bev && typeof obs.bev === "object")
+      ? obs.bev
+      : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
+    const waterCellsF = (bevObjF && bevObjF.waterCells !== undefined && bevObjF.waterCells !== null && Number.isFinite(Number(bevObjF.waterCells)))
+      ? Number(bevObjF.waterCells)
+      : 0;
+    if (waterCellsF > 0) return false;
+    const mgF = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+    const mgWMaxF = mgF
+      ? Math.max(Number(mgF.waterAhead) || 0, Number(mgF.waterLeft) || 0, Number(mgF.waterRight) || 0)
+      : 0.0;
+    const mgRoadF = mgF ? (Number(mgF.roadAhead) || 0) : 0.0;
+    const all1WaterFlashF = Boolean(
+      mgF &&
+      (Number(mgF.waterAhead) || 0) >= 0.98 &&
+      (Number(mgF.waterLeft) || 0) >= 0.98 &&
+      (Number(mgF.waterRight) || 0) >= 0.98
+    );
+    const recentDryRoadFlashF = Boolean(
+      recentDryRoadAheadSec > 0.0 &&
+      (mgWMaxF <= 0.01 || mgRoadF < 0.15 || all1WaterFlashF)
+    );
+    if (!all1WaterFlashF && !recentDryRoadFlashF) return false;
+    const oF = (opts && typeof opts === "object") ? opts : {};
+    if (oF.skipCv === true) return true;
+    const diveScF = (oF.divePromptSc !== undefined && oF.divePromptSc !== null && Number.isFinite(Number(oF.divePromptSc)))
+      ? Number(oF.divePromptSc)
+      : (ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0);
+    if (diveScF >= 0.72) return false;
+    return true;
+  }
+
   function isInWaterNow(obs, ctx, opts) {
     if (!obs || typeof obs !== "object") return false;
+    updateDryRoadAheadTracker(obs, ctx);
     // FSM v231 (#2771 — GPU > ML) + FSM v231d (#2807/#2811 E329 c02/c08 dry-concrete guard):
     // Authoritative Tier-2 GPU `obs.dynamicTruth.physInWater` overrides raw ML `is_in_water`,
-    // with strict dry-concrete belt-and-suspenders veto!
+    // with strict dry-concrete + flashing wanted-minimap belt-and-suspenders vetoes!
     const dtW = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
     if (dtW && typeof dtW.physInWater === "boolean") {
       const s1W = String(obs.s1 || obs.s1State || "");
@@ -783,6 +863,7 @@
       }
       if (dtW.physInWater !== true) return false;
       if (isStrictDryConcreteWaterVeto(obs)) return false;
+      if (isWantedFlashAllWaterDryTarmacVeto(obs, ctx)) return false;
       return true;
     }
     const alreadyInSwim = Boolean(opts && opts.alreadyInSwim);
@@ -893,7 +974,7 @@
     // When explicit SemSeg proves ZERO water pixels (`waterFrac < 0.02`) AND `minimapGeo` proves dry city land
     // (`landConf >= 0.35 && wA/wL/wR < 0.08`) with no explicit swim OCR, veto dry-land sky-stare `in_water`!
     const divePromptSc = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
-    if (!alreadyInSwim && isDryPoliceBlueFlashWaterVeto(obs, ctx, { divePromptSc: divePromptSc })) {
+    if (!alreadyInSwim && (isDryPoliceBlueFlashWaterVeto(obs, ctx, { divePromptSc: divePromptSc }) || isWantedFlashAllWaterDryTarmacVeto(obs, ctx, { divePromptSc: divePromptSc }))) {
       rawInWaterHoldSec = 0;
       return false;
     }
@@ -5439,6 +5520,8 @@
     isDryLandMinimapVeto: isDryLandMinimapVeto,
     isStrictDryConcreteWaterVeto: isStrictDryConcreteWaterVeto,
     isDryPoliceBlueFlashWaterVeto: isDryPoliceBlueFlashWaterVeto,
+    updateDryRoadAheadTracker: updateDryRoadAheadTracker,
+    isWantedFlashAllWaterDryTarmacVeto: isWantedFlashAllWaterDryTarmacVeto,
     isInWaterNow: isInWaterNow,
     detectSurvivalInterrupt: detectSurvivalInterrupt,
     pickDeepestEscapeBin: pickDeepestEscapeBin,

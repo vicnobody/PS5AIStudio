@@ -40290,6 +40290,124 @@ test("FSM v232f (#2907 E335 P0 `pos:lock_dock_at_door` <-> `steal_car(tooFarForS
   }
 });
 
+test("FSM v232g (#2917 E336 Luxury SUV/Sedan Oversized Exemption + Wanted Blue-Flash Dry Water Veto + 2a↔2b Hysteresis): (1) wide passenger SUV (ar>=1.85, topY>0.16) & live 複製鑰匙/勾門鎖 OCR are never aborted by isOversizedCommercial/egoTallBoxy while boxy semis/livery/Own Red SUV stay vetoed, (2) 2★ blue-flash mgWater=(1,1,1) & recent dry roadAhead>=0.50 veto false physInWater/in_water on dry tarmac while ocean swim & 潛水 OCR stay intact, (3) 2a↔2b commit/post-center dwell prevents jitter chatter", () => {
+  // (1a) Close White Escalade SUV (`ar=2.488, topY=0.292`) marked `isOversizedCommercial=true` + `egoTallBoxy=true` -> steals cleanly!
+  {
+    const hEsc = createHost({ matcher: () => 0.0 });
+    hEsc.start("steal_car", { skipWake: true, justDockedAtDoor: true, holdTriSec: 0.45 });
+    let triTicks = 0;
+    for (let i = 0; i < 15; i++) {
+      const r = hEsc.tick(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0.32, roadFrac: 0.45, qteCls: 1, v3LiveOCRSample: [],
+        corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.22, 0.4, 0.5, 0.5, 0.5], upperHoodLCR: [0.5, 0.22, 0.5],
+        traffic: {
+          egoCarVisible: true, egoCarCoverage: 0.48,
+          egoVehicle: { egoTallBoxy: true, egoTopY: 0.29, egoHeightFrac: 0.56, egoOversizedCommercial: true, egoYellowHeavy: false, egoOwnRedSuvRisk: false },
+          parkedCarTarget: { present: false },
+          cars: [{ dist: 0.094, w: 0.797, h: 0.556, topY: 0.292, aspectRatio: 2.488, area: 0.301, isOversizedCommercial: true, isSedanCandidate: false }],
+        },
+      }));
+      assert.ok(!(r.done && r.result && r.result.reason === "unsellable_commercial_steal_veto"), "wide SUV ar=2.49 topY=0.29 must NEVER be aborted as commercial truck");
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) triTicks++;
+    }
+    assert.ok(triTicks >= 8, `wide SUV must press triangle cleanly, got ${triTicks}`);
+  }
+
+  // (1b) Live door prompt OCR (`複製鑰匙`) overrides `isOversizedCommercial` when no commercial livery is present;
+  //      real boxy semi (`ar=1.20, topY=0.06`), commercial livery OCR (`PHANTOM`), and Own Red SUV still veto!
+  {
+    const hKc = createHost({ matcher: () => 0.0 });
+    hKc.start("steal_car", { skipWake: true, justDockedAtDoor: true, holdTriSec: 0.35 });
+    let kcTri = 0;
+    for (let i = 0; i < 12; i++) {
+      const r = hKc.tick(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0.30, roadFrac: 0.40, qteCls: 1, v3LiveOCRSample: ["△ 複製鑰匙"],
+        corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.22, 0.4, 0.5, 0.5, 0.5], upperHoodLCR: [0.5, 0.22, 0.5],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.46, egoVehicle: { egoTallBoxy: true, egoTopY: 0.28, egoHeightFrac: 0.56, egoOversizedCommercial: true }, parkedCarTarget: { present: false }, cars: [{ dist: 0.12, w: 0.52, h: 0.56, topY: 0.14, aspectRatio: 1.50, area: 0.22, isOversizedCommercial: true, isSedanCandidate: false }] },
+      }));
+      assert.ok(!(r.done && r.result && r.result.reason === "unsellable_commercial_steal_veto"));
+      if (r.done) break;
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("triangle")) kcTri++;
+    }
+    assert.ok(kcTri >= 4, `live 複製鑰匙 without livery must proceed, got ${kcTri}`);
+
+    const hSemi = createHost({ matcher: () => 0.0 });
+    hSemi.start("steal_car", { skipWake: true, justDockedAtDoor: true });
+    let semiReason = "";
+    for (let i = 0; i < 12; i++) {
+      const r = hSemi.tick(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0.35, roadFrac: 0.40, qteCls: 1, v3LiveOCRSample: [],
+        corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.20, 0.4, 0.5, 0.5, 0.5], upperHoodLCR: [0.5, 0.20, 0.5],
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: false }, cars: [{ dist: 0.15, w: 0.48, h: 0.62, topY: 0.06, aspectRatio: 1.20, area: 0.22, isOversizedCommercial: true, isSedanCandidate: false }] },
+      }));
+      if (r.done) { semiReason = r.result && r.result.reason; break; }
+    }
+    assert.equal(semiReason, "unsellable_commercial_steal_veto");
+
+    const hOwn = createHost({ matcher: () => 0.0 });
+    hOwn.start("steal_car", { skipWake: true, justDockedAtDoor: true });
+    let ownReason = "";
+    for (let i = 0; i < 12; i++) {
+      const r = hOwn.tick(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0.30, roadFrac: 0.40, qteCls: 1, v3LiveOCRSample: ["△ 複製鑰匙"],
+        corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.20, 0.4, 0.5, 0.5, 0.5], upperHoodLCR: [0.5, 0.20, 0.5],
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: false }, cars: [{ dist: 0.15, w: 0.76, h: 0.54, topY: 0.28, aspectRatio: 2.40, area: 0.24, isOwnRedSuvRisk: true, isSedanCandidate: false }] },
+      }));
+      if (r.done) { ownReason = r.result && r.result.reason; break; }
+    }
+    assert.equal(ownReason, "own_red_suv_steal_veto");
+  }
+
+  // (2) 2★ blue wanted-minimap flash dry-tarmac water veto (`mgWater=(1,1,1)` OR recent `roadAhead>=0.50` <=1.5s)
+  {
+    const hW = createHost({ matcher: () => 0.0 });
+    const S = hW.sandbox.__FSM_SURVIVAL_SF__;
+    // Seed dry runway tick (`roadAhead=0.93, waterFrac=0, waterCells=0`)
+    assert.equal(S.isInWaterNow(makeObs({
+      dt: 0.05, s1: "on_foot", waterFrac: 0.0, bev: { waterCells: 0 },
+      dynamicTruth: { physInWater: false, physSeatedInCar: false },
+      minimapGeo: { landConf: 0.95, roadAhead: 0.93, waterAhead: 0, waterLeft: 0, waterRight: 0 },
+    }), hW.ctx), false);
+    // Flashing all-1.0 blue wanted minimap + false `physInWater=true` -> MUST veto!
+    assert.equal(S.isInWaterNow(makeObs({
+      dt: 0.05, s1: "in_water", waterFrac: 0.001, bev: { waterCells: 0 },
+      dynamicTruth: { physInWater: true, physSeatedInCar: false },
+      minimapGeo: { landConf: 0.90, roadAhead: 0, waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0 },
+    }), hW.ctx), false);
+    // Recent dry roadAhead (`<= 1.5s`) even with partial `mgWater=0.6` & `waterFrac=0, waterCells=0` -> MUST veto!
+    assert.equal(S.isInWaterNow(makeObs({
+      dt: 0.05, s1: "in_water", waterFrac: 0.0, bev: { waterCells: 0 },
+      dynamicTruth: { physInWater: true, physSeatedInCar: false },
+      minimapGeo: { landConf: 0.50, roadAhead: 0, waterAhead: 0.6, waterLeft: 0.5, waterRight: 0.5 },
+    }), hW.ctx), false);
+    // Real ocean swim (`waterFrac=0.35, waterCells=280`) -> MUST stay true!
+    assert.equal(S.isInWaterNow(makeObs({
+      dt: 0.05, s1: "in_water", waterFrac: 0.35, bev: { waterCells: 280 },
+      dynamicTruth: { physInWater: true, physSeatedInCar: false },
+      minimapGeo: { landConf: 0.10, roadAhead: 0, waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0 },
+    }), hW.ctx), true);
+    // E333 underwater OCR (`潛水`) -> MUST stay true!
+    assert.equal(S.isInWaterNow(makeObs({
+      dt: 0.05, s1: "in_water", waterFrac: 0.0, bev: { waterCells: 0 }, v3LiveOCRSample: ["潛水"],
+      dynamicTruth: { physInWater: false, physSeatedInCar: false },
+      minimapGeo: { landConf: 0.90, roadAhead: 0, waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0 },
+    }), hW.ctx), true);
+    // E333 EV1 canal swim beside seawall road (`roadAhead=0.533, waterAhead=0.433, waterLeft=0.167, waterRight=0.786`,
+    // `wf=0, bw=0, physInWater=true, ocr=[]`) -> MUST NOT arm dry-road veto!
+    const hCanal = createHost({ matcher: () => 0.0 });
+    const S_c = hCanal.sandbox.__FSM_SURVIVAL_SF__;
+    const canalObs = makeObs({
+      dt: 0.05, s1: "in_water", waterFrac: 0.0, bev: { waterCells: 0 }, v3LiveOCRSample: [],
+      dynamicTruth: { physInWater: true, physSeatedInCar: false, physPitchDeg: 15.0 },
+      minimapGeo: { landConf: 0.982, roadAhead: 0.533, waterAhead: 0.433, waterLeft: 0.167, waterRight: 0.786 },
+    });
+    assert.equal(S_c.isWantedFlashAllWaterDryTarmacVeto(canalObs, hCanal.ctx), false);
+    assert.equal(S_c.isInWaterNow(canalObs, hCanal.ctx), true);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

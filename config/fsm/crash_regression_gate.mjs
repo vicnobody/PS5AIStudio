@@ -16179,6 +16179,294 @@ function runFixture77V232fE335LockDockLivelockAndUnifiedDistance() {
   ]);
 }
 
+// =============================================================================
+// Gate 78: FSM v232g (#2917 E336 Luxury SUV/Sedan Oversized Exemption + Wanted Blue-Flash Dry Water Veto + 2a↔2b Hysteresis)
+// =============================================================================
+function runFixture78V232gE336LuxurySuvAndWantedFlashWater() {
+  const stats = {
+    c02Rows: 0,
+    c02FalseWalkaways: 0,
+    c02TriStealTicks: 0,
+    c02KeyCloneOcrStealOk: false,
+    suvsRows: 0,
+    suvsFalseCommercialVetoes: 0,
+    negRealSemiVetoOk: false,
+    negLiveryOcrVetoOk: false,
+    negOwnRedWideVetoOk: false,
+    c07Rows: 0,
+    c07FalseInWaterHits: 0,
+    c07FalseSwimTicks: 0,
+    c07FalsePierTicks: 0,
+    negRealOceanSwimOk: false,
+    negE333UnderwaterOcrOk: false,
+    negCanalSeawallSwimOk: false,
+    hyst2a2bTransitions: 99,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  function loadDiagRows78(filePath, fallbackFn) {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0) return parsed.rows;
+    }
+    return fallbackFn();
+  }
+
+  // Part 78A: Verbatim `/tmp/e336_diag/repro_e336_c02_escalade_missed_steal.json` (120 rows)
+  const c02Rows = loadDiagRows78("/tmp/e336_diag/repro_e336_c02_escalade_missed_steal.json", () =>
+    Array.from({ length: 120 }, (_, k) => ({
+      tSec: k * 0.06, s1State: "on_foot", vehFrac: k >= 80 ? 0.30 : 0.14, roadFrac: 0.45, qteCls: k >= 85 ? 1 : 0,
+      motionEma: 2.0, waterFrac: 0.0, v3LiveOCRSample: [],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.6, k >= 85 ? 0.25 : 0.60, 0.6, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.4, 0.4, 0.45, 0.45, 0.45, 0.45, 0.45, 0.4, 0.4],
+      upperHoodLCR: [0.55, k >= 85 ? 0.22 : 0.55, 0.55],
+      minimapGeo: { landConf: 0.95, roadAhead: 1.0, waterAhead: 0, waterLeft: 0, waterRight: 0, landBearing: 0 },
+      traffic: {
+        egoCarVisible: k >= 95, egoCarCoverage: k >= 95 ? 0.40 : 0.12,
+        egoVehicle: { egoTallBoxy: k >= 95, egoTopY: 0.32, egoHeightFrac: 0.55, egoOversizedCommercial: false, egoYellowHeavy: false, egoOwnRedSuvRisk: false },
+        parkedCarTarget: { present: k < 20, cx: 0.0, dist: 0.35, area: 0.08, isSedanCandidate: true, isOversizedCommercial: false },
+        cars: [{ dist: k >= 85 ? 0.094 : 0.30, w: 0.797, h: 0.556, topY: 0.292, aspectRatio: 2.488, area: 0.301, cx: -0.08, isParked: true, isOversizedCommercial: true, isSedanCandidate: false }],
+      },
+    }))
+  );
+  stats.c02Rows = c02Rows.length;
+  {
+    const sb1 = createSandbox();
+    const g1 = sb1.skills.get("main_loop")(sb1.ctx, { continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    for (let i = 0; i < c02Rows.length; i++) {
+      const r = c02Rows[i];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: r.s1State || "on_foot", motion: Number(r.motionEma || 0), bev: r.bev25cm || null });
+      sb1.ctx.obs = obs;
+      const st = g1.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb1.sandbox, sb1.ctx, obs, st.value, stats);
+      if (a.tag === "pos:own_car_or_nonsedan_walkaway") stats.c02FalseWalkaways++;
+      if (Array.isArray(a.buttons) && a.buttons.includes("triangle")) stats.c02TriStealTicks++;
+    }
+
+    // Live `複製鑰匙` OCR override even if `cars[0]` is boxy & `egoTallBoxy=true` (no commercial livery)
+    const sbKc = createSandbox();
+    const gKc = sbKc.skills.get("steal_car")(sbKc.ctx, { justDockedAtDoor: true, skipWake: true, holdTriSec: 0.4 });
+    let kcTri = 0;
+    let kcVeto = false;
+    for (let k = 0; k < 15; k++) {
+      const obsKc = {
+        dt: 0.05, s1: "on_foot", vehFrac: 0.31, roadFrac: 0.40, qteCls: 1, v3LiveOCRSample: ["△ 複製鑰匙", "□ 破窗"],
+        corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.25, 0.4, 0.5, 0.5, 0.5],
+        upperHoodLCR: [0.5, 0.22, 0.5],
+        traffic: {
+          egoCarVisible: true, egoCarCoverage: 0.48,
+          egoVehicle: { egoTallBoxy: true, egoTopY: 0.28, egoHeightFrac: 0.58, egoOversizedCommercial: true, egoYellowHeavy: false, egoOwnRedSuvRisk: false },
+          parkedCarTarget: { present: false },
+          cars: [{ dist: 0.09, w: 0.52, h: 0.56, topY: 0.14, aspectRatio: 1.55, area: 0.24, isOversizedCommercial: true, isSedanCandidate: false }],
+        },
+      };
+      sbKc.ctx.obs = obsKc;
+      const stKc = gKc.next();
+      if (stKc.done) { if (stKc.value && stKc.value.reason === "unsellable_commercial_steal_veto") kcVeto = true; break; }
+      const aKc = checkActionInvariants(sbKc.sandbox, sbKc.ctx, obsKc, stKc.value, stats);
+      if (Array.isArray(aKc.buttons) && aKc.buttons.includes("triangle")) kcTri++;
+    }
+    stats.c02KeyCloneOcrStealOk = Boolean(!kcVeto && kcTri >= 4);
+  }
+
+  // Part 78B: Verbatim `/tmp/e336_diag/repro_e336_c02_c03_c04_false_oversized_suvs.json` (150 rows) + Iron Law #1/#2 negatives
+  const suvsRows = loadDiagRows78("/tmp/e336_diag/repro_e336_c02_c03_c04_false_oversized_suvs.json", () =>
+    [
+      { dist: 0.094, w: 0.797, h: 0.556, topY: 0.292, aspectRatio: 2.55, area: 0.301 },
+      { dist: 0.031, w: 0.711, h: 0.597, topY: 0.319, aspectRatio: 2.116, area: 0.227 },
+      { dist: 0.219, w: 0.758, h: 0.583, topY: 0.236, aspectRatio: 2.31, area: 0.25 },
+      { dist: 0.594, w: 0.375, h: 0.222, topY: 0.319, aspectRatio: 3.00, area: 0.07 },
+    ].map((c0, idx) => ({
+      tSec: 6.0 + idx * 10, s1State: "on_foot", vehFrac: 0.28, roadFrac: 0.45, qteCls: 1, v3LiveOCRSample: [],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.25, 0.4, 0.5, 0.5, 0.5], upperHoodLCR: [0.5, 0.25, 0.5],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.38, parkedCarTarget: { present: false }, cars: [Object.assign({ isOversizedCommercial: true, isSedanCandidate: false, isParked: true }, c0)] },
+    }))
+  );
+  stats.suvsRows = suvsRows.length;
+  {
+    const sampleIdxs = suvsRows.length >= 150 ? [37, 75, 100, 149] : suvsRows.map((_, i) => i);
+    for (const idx of sampleIdxs) {
+      const sbS = createSandbox();
+      const gS = sbS.skills.get("steal_car")(sbS.ctx, { justDockedAtDoor: true, skipWake: true });
+      const row = suvsRows[Math.min(idx, suvsRows.length - 1)];
+      for (let k = 0; k < 15; k++) {
+        const obsS = Object.assign({}, row, { dt: 0.05, s1: "on_foot", qteCls: 1, motion: Number(row.motionEma || 0), bev: row.bev25cm || null });
+        sbS.ctx.obs = obsS;
+        const stS = gS.next();
+        if (stS.done) { if (stS.value && stS.value.reason === "unsellable_commercial_steal_veto") stats.suvsFalseCommercialVetoes++; break; }
+        checkActionInvariants(sbS.sandbox, sbS.ctx, obsS, stS.value, stats);
+      }
+    }
+
+    // Negative 1: Real towering boxy semi-truck (`ar=1.25, topY=0.06, h=0.62, w=0.48, area=0.22`) MUST STILL veto!
+    const sbSemi = createSandbox();
+    const gSemi = sbSemi.skills.get("steal_car")(sbSemi.ctx, { justDockedAtDoor: true, skipWake: true });
+    for (let k = 0; k < 15; k++) {
+      const obsSemi = {
+        dt: 0.05, s1: "on_foot", vehFrac: 0.35, roadFrac: 0.40, qteCls: 1, v3LiveOCRSample: [],
+        corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.20, 0.4, 0.5, 0.5, 0.5], upperHoodLCR: [0.5, 0.20, 0.5],
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: false }, cars: [{ dist: 0.15, w: 0.48, h: 0.62, topY: 0.06, aspectRatio: 1.25, area: 0.22, isOversizedCommercial: true, isSedanCandidate: false }] },
+      };
+      sbSemi.ctx.obs = obsSemi;
+      const stSemi = gSemi.next();
+      if (stSemi.done) { stats.negRealSemiVetoOk = Boolean(stSemi.value && stSemi.value.reason === "unsellable_commercial_steal_veto"); break; }
+      checkActionInvariants(sbSemi.sandbox, sbSemi.ctx, obsSemi, stSemi.value, stats);
+    }
+
+    // Negative 2: Commercial livery OCR (`PHANTOM REMOVALS`) even WITH `複製鑰匙` OCR MUST STILL veto!
+    const sbLiv = createSandbox();
+    const gLiv = sbLiv.skills.get("steal_car")(sbLiv.ctx, { justDockedAtDoor: true, skipWake: true });
+    for (let k = 0; k < 15; k++) {
+      const obsLiv = {
+        dt: 0.05, s1: "on_foot", vehFrac: 0.35, roadFrac: 0.40, qteCls: 1, v3LiveOCRSample: ["△ 複製鑰匙", "HARDY REMOVALS PHANTOM"],
+        corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.20, 0.4, 0.5, 0.5, 0.5], upperHoodLCR: [0.5, 0.20, 0.5],
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: false }, cars: [{ dist: 0.15, w: 0.72, h: 0.56, topY: 0.25, aspectRatio: 2.30, area: 0.25, isOversizedCommercial: true, isSedanCandidate: false }] },
+      };
+      sbLiv.ctx.obs = obsLiv;
+      const stLiv = gLiv.next();
+      if (stLiv.done) { stats.negLiveryOcrVetoOk = Boolean(stLiv.value && stLiv.value.reason === "unsellable_commercial_steal_veto"); break; }
+      checkActionInvariants(sbLiv.sandbox, sbLiv.ctx, obsLiv, stLiv.value, stats);
+    }
+
+    // Negative 3: Own Red SUV (`isOwnRedSuvRisk=true`) even WITH wide `aspectRatio=2.40` MUST STILL veto!
+    const sbOwn = createSandbox();
+    const gOwn = sbOwn.skills.get("steal_car")(sbOwn.ctx, { justDockedAtDoor: true, skipWake: true });
+    for (let k = 0; k < 15; k++) {
+      const obsOwn = {
+        dt: 0.05, s1: "on_foot", vehFrac: 0.30, roadFrac: 0.40, qteCls: 1, v3LiveOCRSample: ["△ 複製鑰匙"],
+        corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.22, 0.4, 0.5, 0.5, 0.5], upperHoodLCR: [0.5, 0.22, 0.5],
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: false }, cars: [{ dist: 0.15, w: 0.76, h: 0.54, topY: 0.28, aspectRatio: 2.40, area: 0.24, isOwnRedSuvRisk: true, isOversizedCommercial: false, isSedanCandidate: false }] },
+      };
+      sbOwn.ctx.obs = obsOwn;
+      const stOwn = gOwn.next();
+      if (stOwn.done) { stats.negOwnRedWideVetoOk = Boolean(stOwn.value && stOwn.value.reason === "own_red_suv_steal_veto"); break; }
+      checkActionInvariants(sbOwn.sandbox, sbOwn.ctx, obsOwn, stOwn.value, stats);
+    }
+  }
+
+  // Part 78C: Verbatim `/tmp/e336_diag/repro_e336_c07_airport_wanted_false_water.json` (71 rows) + real ocean/OCR negatives
+  const c07Rows = loadDiagRows78("/tmp/e336_diag/repro_e336_c07_airport_wanted_false_water.json", () =>
+    Array.from({ length: 60 }, (_, k) => ({
+      tSec: 2.5 + k * 0.05, s1State: (k >= 25 && k <= 42) ? "in_water" : "on_foot",
+      waterFrac: 0.0, vehFrac: 0.0, roadFrac: 0.45, qteCls: 0, v3LiveOCRSample: [],
+      dynamicTruth: { physInWater: (k >= 25 && k <= 42), physSeatedInCar: false, refinedS1: (k >= 25 && k <= 42) ? "in_water" : "on_foot" },
+      bev25cm: { waterCells: 0 },
+      minimapGeo: (k >= 20 && k <= 42)
+        ? { landConf: 0.90, roadAhead: 0.0, waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, landBearing: 0.0 }
+        : { landConf: 0.95, roadAhead: 0.93, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0 },
+    }))
+  );
+  stats.c07Rows = c07Rows.length;
+  {
+    const sbW = createSandbox();
+    const S = sbW.sandbox.__FSM_SURVIVAL_SF__;
+    const gW = sbW.skills.get("main_loop")(sbW.ctx, { continuous: true, skipHudWake: true, useLockAndApproachSkill: true });
+    for (let i = 0; i < c07Rows.length; i++) {
+      const r = c07Rows[i];
+      const obs = Object.assign({}, r, { dt: 0.05, s1: r.s1State || "on_foot", motion: Number(r.motionEma || 0), bev: r.bev25cm || null });
+      sbW.ctx.obs = obs;
+      if (S.isInWaterNow(obs, sbW.ctx)) stats.c07FalseInWaterHits++;
+      const st = gW.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbW.sandbox, sbW.ctx, obs, st.value, stats);
+      if (String(a.tag || "").indexOf("swim_to_shore") >= 0) stats.c07FalseSwimTicks++;
+      if (String(a.tag || "").indexOf("marina_pier") >= 0) stats.c07FalsePierTicks++;
+    }
+
+    // Real ocean swim (`waterFrac=0.35, bev.waterCells=280, mgWater=(1,1,1)`) MUST still be `isInWaterNow === true`!
+    const sbOc = createSandbox();
+    const S_oc = sbOc.sandbox.__FSM_SURVIVAL_SF__;
+    stats.negRealOceanSwimOk = Boolean(S_oc.isInWaterNow({
+      dt: 0.05, s1: "in_water", waterFrac: 0.35, bev: { waterCells: 280 },
+      dynamicTruth: { physInWater: true, physSeatedInCar: false },
+      minimapGeo: { landConf: 0.1, roadAhead: 0, waterAhead: 1, waterLeft: 1, waterRight: 1 },
+    }, sbOc.ctx));
+
+    // E333 underwater OCR (`潛水`, `waterFrac=0.0, waterCells=0`) MUST still be `isInWaterNow === true`!
+    stats.negE333UnderwaterOcrOk = Boolean(S_oc.isInWaterNow({
+      dt: 0.05, s1: "in_water", waterFrac: 0.0, bev: { waterCells: 0 },
+      v3LiveOCRSample: ["潛水 R1"],
+      dynamicTruth: { physInWater: false, physSeatedInCar: false },
+      minimapGeo: { landConf: 0.9, roadAhead: 0, waterAhead: 1, waterLeft: 1, waterRight: 1 },
+    }, sbOc.ctx));
+
+    // E333 EV1 canal swim beside seawall road (`roadAhead=0.533, waterAhead=0.433, waterLeft=0.167, waterRight=0.786`,
+    // `wf=0, bw=0, physInWater=true, ocr=[]`) MUST NEVER arm dry-road veto -> `isInWaterNow === true` & veto === false!
+    const sbCanal = createSandbox();
+    const S_cn = sbCanal.sandbox.__FSM_SURVIVAL_SF__;
+    const canalRow = {
+      dt: 0.05, s1: "in_water", waterFrac: 0.0, bev: { waterCells: 0 }, v3LiveOCRSample: [],
+      dynamicTruth: { physInWater: true, physSeatedInCar: false, physPitchDeg: 15.0 },
+      minimapGeo: { landConf: 0.982, roadAhead: 0.533, waterAhead: 0.433, waterLeft: 0.167, waterRight: 0.786 },
+    };
+    const canalInWater = S_cn.isInWaterNow(canalRow, sbCanal.ctx);
+    const canalVeto = S_cn.isWantedFlashAllWaterDryTarmacVeto(canalRow, sbCanal.ctx);
+    stats.negCanalSeawallSwimOk = Boolean(canalInWater === true && canalVeto === false);
+  }
+
+  // Part 78D: `2a↔2b` hysteresis polish (noisy cx jitter across 0.22..0.28 must NOT chatter!)
+  {
+    const sbH = createSandbox();
+    const gH = sbH.skills.get("lock_and_approach_target")(sbH.ctx, { timeoutSec: 4.0 });
+    let prevCode = "";
+    let trans2a2b = 0;
+    const cxSeq = [0.60, 0.24, 0.26, 0.20, 0.42, 0.46, 0.42, 0.38, 0.44, 0.36, 0.42, 0.25, 0.28, 0.22, 0.26, 0.24, 0.28, 0.25, 0.26, 0.24];
+    for (let i = 0; i < 40; i++) {
+      const cxNorm = cxSeq[i % cxSeq.length];
+      const obsH = {
+        dt: 0.05, s1: "on_foot", vehFrac: 0.10, roadFrac: 0.55, qteCls: 0, v3LiveOCRSample: [],
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.5, 0.5, 0.6, 0.6, 0.6, 0.6, 0.6, 0.5, 0.5],
+        upperHoodLCR: [0.8, 0.8, 0.8],
+        traffic: {
+          egoCarVisible: false,
+          parkedCarTarget: { present: true, cx: cxNorm, dist: 0.35, area: 0.05, isParked: true, isSedanCandidate: true, isOversizedCommercial: false },
+          cars: [{ cx: cxNorm, dist: 0.35, area: 0.05, isParked: true, isSedanCandidate: true, isOversizedCommercial: false }],
+        },
+      };
+      sbH.ctx.obs = obsH;
+      const stH = gH.next();
+      if (stH.done) break;
+      const aH = checkActionInvariants(sbH.sandbox, sbH.ctx, obsH, stH.value, stats);
+      const code = (aH.hfsm && aH.hfsm.code) || "";
+      if ((prevCode === "2a" && code === "2b") || (prevCode === "2b" && code === "2a")) trans2a2b++;
+      if (code === "2a" || code === "2b") prevCode = code;
+    }
+    stats.hyst2a2bTransitions = trans2a2b;
+  }
+
+  return stats;
+}
+
+{
+  const m = runFixture78V232gE336LuxurySuvAndWantedFlashWater();
+  evaluateGate("78", "FSM v232g E336 luxury SUV + wanted flash water", m, [
+    ["c02Rows >= 60", m.c02Rows >= 60, `got ${m.c02Rows}`],
+    ["c02FalseWalkaways == 0", m.c02FalseWalkaways === 0, `got ${m.c02FalseWalkaways}`],
+    ["c02TriStealTicks >= 20", m.c02TriStealTicks >= 20, `got ${m.c02TriStealTicks}`],
+    ["c02KeyCloneOcrStealOk == true", m.c02KeyCloneOcrStealOk === true, `got ${m.c02KeyCloneOcrStealOk}`],
+    ["suvsFalseCommercialVetoes == 0", m.suvsFalseCommercialVetoes === 0, `got ${m.suvsFalseCommercialVetoes}`],
+    ["negRealSemiVetoOk == true", m.negRealSemiVetoOk === true, `got ${m.negRealSemiVetoOk}`],
+    ["negLiveryOcrVetoOk == true", m.negLiveryOcrVetoOk === true, `got ${m.negLiveryOcrVetoOk}`],
+    ["negOwnRedWideVetoOk == true", m.negOwnRedWideVetoOk === true, `got ${m.negOwnRedWideVetoOk}`],
+    ["c07Rows >= 50", m.c07Rows >= 50, `got ${m.c07Rows}`],
+    ["c07FalseInWaterHits == 0", m.c07FalseInWaterHits === 0, `got ${m.c07FalseInWaterHits}`],
+    ["c07FalseSwimTicks == 0", m.c07FalseSwimTicks === 0, `got ${m.c07FalseSwimTicks}`],
+    ["c07FalsePierTicks == 0", m.c07FalsePierTicks === 0, `got ${m.c07FalsePierTicks}`],
+    ["negRealOceanSwimOk == true", m.negRealOceanSwimOk === true, `got ${m.negRealOceanSwimOk}`],
+    ["negE333UnderwaterOcrOk == true", m.negE333UnderwaterOcrOk === true, `got ${m.negE333UnderwaterOcrOk}`],
+    ["negCanalSeawallSwimOk == true", m.negCanalSeawallSwimOk === true, `got ${m.negCanalSeawallSwimOk}`],
+    ["hyst2a2bTransitions <= 3", m.hyst2a2bTransitions <= 3, `got ${m.hyst2a2bTransitions}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -16338,6 +16626,8 @@ for (const r of results) {
     detail = `v232e mm[c02Up=${m.c02PitchUpTicks},d7bUp=${m.d7bPitchUpTicks},fTr=${m.closeWallFalseMazeTrigger},ex=${m.staleNegPitchExitWalkoutTicks},neg=${m.openFloorNadirOk}] alc[dk=${m.c04PhantomDocks},st=${m.c04BehindStealVetoOk},lp=${m.c04PhantomLockpickVetoOk},bl1d=${m.c04AlcoveBlacklistAnd1dOk}] c01[d4a=${m.d4aFarTriTicks}/${m.d4aApproachFarDocks},ltW=${m.lateHookLockInterruptWaitTicks},tri=${m.lateHookLockRetryTriTicks},swp=${m.lateHookLockEnteredSweepOk}] lp2ac[tr=${m.c01Loop2a2cTransitions},fd=${m.c01FarFaceDoorTicks},la=${m.c01LoopAlertActive}/${m.closeFlickerLoopAlertActive}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "77") {
     detail = `v232f c01[r=${m.c01Rows},maxDk=${m.c01MaxConsecDockTicks},fwd=${m.c01FwdMoveTicks},k5=${m.c01K5Trips},3f2=${m.c01Direct3fTo2}] uni=${m.unifiedDockFarVetoOk} c08d4a=${m.c08D4a541mTriTicks} tf[fwd=${m.tooFar1stForwardWalkTicks},bl3f=${m.tooFar2ndBlacklistAnd3fOk}] cap2s=${m.dockCap2sEscapeOk} ok[cls=${m.closeDoorStealOk},ocr=${m.doorOcrStealOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "78") {
+    detail = `v232g c02[r=${m.c02Rows},wa=${m.c02FalseWalkaways},tri=${m.c02TriStealTicks},kc=${m.c02KeyCloneOcrStealOk}] suvs[r=${m.suvsRows},veto=${m.suvsFalseCommercialVetoes}] neg[semi=${m.negRealSemiVetoOk},liv=${m.negLiveryOcrVetoOk},own=${m.negOwnRedWideVetoOk}] c07[r=${m.c07Rows},inW=${m.c07FalseInWaterHits},sw=${m.c07FalseSwimTicks},pr=${m.c07FalsePierTicks}] wNeg[oc=${m.negRealOceanSwimOk},ocr=${m.negE333UnderwaterOcrOk},cnl=${m.negCanalSeawallSwimOk}] h2ab=${m.hyst2a2bTransitions} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
