@@ -39495,14 +39495,14 @@ test("FSM v231d (#2807/#2811 E329 JS Belt-and-Suspenders Guards): (1) 23.7m/s 14
 });
 
 test("FSM v232 (#2824 29-Node HFSM [25 sub-states + 4 INT] + 2a Active R-Stick Aim + 3e Mid-Steal □ QTE + 5a Continuous Control Law): (1) globalThis.__FSM_HFSM__ exports all 29 frozen sub-state nodes (1a..6c + INT-1..4) and stamps act.hfsm & __FSM_HFSM_STATE__ on every yielded action, (2) 2a actively centers R-stick when |cx-0.5|>0.22, (3) 3e inside steal_car calls qte_mash_square (hfsm 3e) & escapes cleanly to 4a if seated or 1b if on foot, (4) 5a smooth continuous throttle spans [0.34, 0.68] and eases on close lead car without r2=0 freeze!", () => {
-  // (1) All 29 HFSM nodes + HFSM_TRANSITION_TABLE 4-step contract present & frozen
+  // (1) All 35 HFSM nodes + HFSM_TRANSITION_TABLE 4-step contract present & frozen
   {
     const h = createHost({ matcher: () => 0.0 });
     const H = h.sandbox.__FSM_HFSM__;
     assert.ok(H && H.NODES && H.TRANSITION_TABLE, "__FSM_HFSM__.NODES and TRANSITION_TABLE must be exported");
     const codes = [
       "1a","1b","1c","1d","2a","2b","2c","3a","3b","3c","3d","3e","3f",
-      "4a","4b","4c","4d","4e","5a","5b","5c","5d","6a","6b","6c",
+      "4a","4b","4c","4d","4e","5a","5b","5c-0","5c-1","5c-2","5c-3","5c-4","5c-5","5c-6","5d","6a","6b","6c",
       "INT-1","INT-2","INT-3","INT-4",
     ];
     for (const c of codes) {
@@ -39522,8 +39522,8 @@ test("FSM v232 (#2824 29-Node HFSM [25 sub-states + 4 INT] + 2a Active R-Stick A
     assert.equal(H.evaluateStep("2b", { detectNow: false }).nextCode, "1b");
     assert.equal(H.evaluateStep("3c", { detectNow: true, retreatTriggered: true }).nextCode, "3f");
     assert.equal(H.evaluateStep("4c", { detectNow: true, retreatTriggered: true }).nextCode, "1b");
-    assert.equal(H.evaluateStep("5a", { detectNow: true, retreatTriggered: true }).nextCode, "5c");
-    assert.equal(H.evaluateStep("5c", { detectNow: true, retreatTriggered: true }).nextCode, "5b");
+    assert.equal(H.evaluateStep("5a", { detectNow: true, retreatTriggered: true }).nextCode, "5c-0");
+    assert.equal(H.evaluateStep("5c-4", { detectNow: true, retreatTriggered: true }).nextCode, "5c-0");
     assert.equal(H.evaluateStep("5d", { detectNow: true, retreatTriggered: true }).nextCode, "1b");
     assert.equal(H.evaluateStep("2c", { detectNow: true, advanceTriggered: true }).nextCode, "3a");
     assert.equal(H.evaluateStep("5a", { detectNow: true, interruptCode: "INT-2" }).transition, "interrupt");
@@ -39620,8 +39620,8 @@ test("FSM v232 (#2824 29-Node HFSM [25 sub-states + 4 INT] + 2a Active R-Stick A
     assert.ok(hE.sandbox.__FSM_HFSM_COMPLETED_CODES__.includes("6c"), "6c must be marked completed");
     He.setState("1b", "round2", 4);
     assert.equal(hE.sandbox.__FSM_HFSM_COMPLETED_CODES__.length, 0, "6c -> 1b must reset completedCodes");
-    for (let i = 0; i < 30; i++) He.setState(i % 2 === 0 ? "1c" : "1b", "cap", 5 + i);
-    assert.equal(hE.sandbox.__FSM_HFSM_HISTORY__.length, 24, "__FSM_HFSM_HISTORY__ must be bounded to 24 entries");
+    for (let i = 0; i < 70; i++) He.setState(i % 2 === 0 ? "1c" : "1b", "cap", 5 + i);
+    assert.equal(hE.sandbox.__FSM_HFSM_HISTORY__.length, 64, "__FSM_HFSM_HISTORY__ must be bounded to 64 entries");
 
     // E330 P0#1: mouse_maze_escape Tick-1 visible sellable sedan interrupt
     const hMz = createHost({ matcher: () => 0.0 });
@@ -39654,6 +39654,137 @@ test("FSM v232 (#2824 29-Node HFSM [25 sub-states + 4 INT] + 2a Active R-Stick A
     assert.equal(Sw.isStrictDryConcreteWaterVeto({ s1: "in_water", waterFrac: 0, v3LiveOCRSample: [], minimapGeo: { roadAhead: 1.0, landConf: 0.682, waterAhead: 0, waterLeft: 0, waterRight: 0 } }), true);
     assert.equal(Sw.isStrictDryConcreteWaterVeto({ s1: "in_water", waterFrac: 0, v3LiveOCRSample: [], minimapGeo: { roadAhead: 0.17, landConf: 1.0, waterAhead: 0, waterLeft: 0, waterRight: 0 } }), true);
     assert.equal(Sw.isStrictDryConcreteWaterVeto({ s1: "in_water", waterFrac: 0.45, v3LiveOCRSample: ["潛水"], minimapGeo: { roadAhead: 0, landConf: 0.2, waterAhead: 0.8, waterLeft: 0.6, waterRight: 0.6 } }), false);
+  }
+});
+
+test("FSM v232b (#2846 35-Node Deep HFSM + L0 Primitives + 5c-0..5c-6 Escalating Router + Call-Stack + Loop Breaker + Hotspots + E331 Fixes): (1) 35 exact nodes + legacy 5c->5c-0 + 64-entry ring + L0 primitives, (2) E331 P0#1 6a sign-lock LEFT & speed taper on nav=-1.00/dBear=+0.79/spd=21.3, (3) E331 P1#1 複製鑰匙/复制钥匙 + 破窗 fallback, (4) E331 P1#2 relevel_horizon_jog->1b & 0 3f->2*, (5) 5c-0 dispatches 5c-1..5c-6, callStack push/pop, 3-round 5d bailout, 2/3-cycle loopAlert & O(1) hotspots!", () => {
+  // (1) Exact 35-node catalog + L0 primitives
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    const H = h.sandbox.__FSM_HFSM__;
+    const L0 = h.sandbox.__FSM_L0_PRIMITIVES__;
+    assert.equal(Object.keys(H.TRANSITION_TABLE).length, 35);
+    assert.equal(H.get("5c").code, "5c-0", "legacy 5c alias must normalize to 5c-0");
+    const r0 = L0.primRockChassis(0, 1);
+    const r1 = L0.primRockChassis(1, 1);
+    assert.ok(r0.l2 > 0 && r0.r2 === 0 && r1.r2 > 0 && r1.l2 === 0, "primRockChassis must enforce 0% r2+l2");
+  }
+
+  // (2) E331 P0#1: 6a sign-lock LEFT + speed taper on nav=-1.00, dBear=+0.79, spd=21.3
+  {
+    const h6 = createHost({ matcher: () => 0.0 });
+    h6.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    const r = h6.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 12.0,
+      minimapGpsConf: 1.0, minimapNavSteer: -1.0,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.17, destBearing: 0.79 },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 21.3, physBestClearM: 9.0, physBestOpenSteer: 0.33, physBestRevDir: 0, physStuckPushing: false, physInWater: false, physPitchDeg: 0, physCameraHorizonOk: true, refinedS1: "in_vehicle" },
+    }));
+    assert.equal(r.action.tag, "pos:final_garage_homing");
+    assert.equal(r.action.hfsm.code, "6a");
+    assert.ok(r.action.lx <= -0.50, `6a must stay locked LEFT on nav=-1.00 despite dBear=+0.79, got lx=${r.action.lx}`);
+    assert.ok(r.action.r2 <= 0.25 && r.action.l2 === 0, `6a must taper r2 at 21.3 m/s, got r2=${r.action.r2}`);
+  }
+
+  // (3) E331 P1#1: simplified 复制钥匙 OCR + dual 複製鑰匙/破窗 fallback
+  {
+    const hK = createHost({ matcher: () => 0.0 });
+    assert.equal(hK.sandbox.__FSM_DRIVING_CORE__.detectKeyClonePromptOcr({ s1: "on_foot", v3LiveOCRSample: ["△ 复制钥匙"] }), true);
+    hK.start("steal_car", { skipWake: true, allowKeyCloneBreakFallback: true, holdTriSec: 0.25, breakWindowHoldSec: 0.25, breakWindowSettleSec: 0.35 });
+    let triHits = 0, sqHits = 0;
+    for (let k = 0; k < 180; k++) {
+      const r = hK.tick(makeObs({
+        dt: 0.05, s1: "on_foot", qteCls: 0, vehFrac: 0.22, roadFrac: 0.40, v3LiveOCRSample: ["⑤複製鑰匙", "破窗"],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0, parkedCarTarget: { present: true, area: 0.06, cx: 0, dist: 0.05, isSedanCandidate: true } },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:steal_key_clone_tri") triHits++;
+      if (r.action.tag === "steal_break_window") sqHits++;
+    }
+    assert.ok(triHits >= 4 && sqHits >= 2, `dual clone-key + break-window prompt must try △ then fallback to □, got tri=${triHits} sq=${sqHits}`);
+  }
+
+  // (4) E331 P1#2: relevel_horizon_jog -> 1b & 0 3f->2* transition
+  {
+    const h3f = createHost({ matcher: () => 0.0 });
+    const H = h3f.sandbox.__FSM_HFSM__;
+    assert.equal(H.resolveForAction({ tag: "pos:relevel_horizon_jog", stage: "on_foot" }, "steal_and_sell_car", { s1: "on_foot" }).code, "1b");
+    H.setState("3f", "test_fail", 1);
+    h3f.sandbox.__FSM_REQUIRE_1B_SCAN_TICKS__ = 1;
+    h3f.start("lock_and_approach_target", { timeoutSec: 3.0 });
+    const r0 = h3f.tick(makeObs({
+      dt: 0.05, s1: "on_foot", vehFrac: 0.08, roadFrac: 0.5,
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0, area: 0.03, dist: 0.25, isSedanCandidate: true }, cars: [{ cx: 0, area: 0.03, dist: 0.25, isParked: true, isSedanCandidate: true }] },
+    }));
+    assert.equal(r0.action.hfsm.code, "1b", `first tick after 3f MUST be 1b (0 3f->2*), got ${r0.action.hfsm.code}`);
+  }
+
+  // (5) 5c-0 -> 5c-3 callStack push/pop + live loopAlert + O(1) hotspots
+  {
+    const h5c = createHost({ matcher: () => 0.0 });
+    h5c.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let saw5c3Stack = false, popped5a = false;
+    for (let k = 0; k < 65; k++) {
+      const stNow = k >= 2 && k < 5;
+      const clrNow = k >= 50;
+      const r = h5c.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.9, minimapNavSteer: 0,
+        stuckArchetype: stNow ? "inside_corner" : undefined,
+        bev: { leftClearM: 1.2, rightClearM: 4.5, bestFwdClearM: stNow ? 1.5 : 8.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: clrNow, physSpeedMps: clrNow ? 6.0 : 0.0, physBestClearM: stNow ? 1.5 : 8.0, physBestOpenSteer: 0.3, physBestRevDir: 1, physStuckPushing: stNow, physInWater: false, physPitchDeg: 0, physCameraHorizonOk: true, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      if (r.action.hfsm.code === "5c-3" && Array.isArray(r.action.hfsm.callStack) && r.action.hfsm.callStack.join(">") === "5a>5c-0>5c-3") saw5c3Stack = true;
+      if (saw5c3Stack && clrNow && r.action.hfsm.code === "5a" && r.action.hfsm.depth === 1) { popped5a = true; break; }
+    }
+    assert.equal(saw5c3Stack, true, "5c-3 must push callStack [5a, 5c-0, 5c-3]");
+    assert.equal(popped5a, true, "5c-3 success must pop callStack cleanly back to [5a]");
+
+    const Hl = h5c.sandbox.__FSM_HFSM__;
+    Hl.resetHistory(true);
+    Hl.setState("2a", "init", 1, 0.1, 0.0);
+    for (let i = 0; i < 6; i++) Hl.setState(i % 2 === 0 ? "1c" : "2a", "osc", 2 + i, 0.2, 0.0);
+    assert.ok(Hl.getLoopAlert() && Hl.getLoopAlert().active === true && Hl.getLoopAlert().pattern === "1c↔2a");
+    assert.ok(Hl.getHotspotsSnapshot().topEdges.some((e) => e.isLoop === true));
+
+    // Red-Team #2852 P1 regression check:
+    // (a) 60 stamped `5a` driving ticks (`15.0 m/s`) MUST count exact `60` ticks (1x across nested `opt_a -> v230`) with `5a pct === 100%`.
+    const hSt = createHost({ matcher: () => 0.0 });
+    const Hst = hSt.sandbox.__FSM_HFSM__;
+    Hst.resetHistory(true);
+    hSt.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    for (let k = 0; k < 60; k++) {
+      const r = hSt.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 12.0, roadFrac: 0.60, minimapGpsConf: 0.9, minimapNavSteer: 0.0,
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 15.0, physBestClearM: 12.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false, physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+    }
+    const hsSt = Hst.getHotspotsSnapshot();
+    const st5a = hsSt.topStates.find((s) => s.code === "5a");
+    assert.equal(hsSt.totalTicks, 60, `stamped 5a ticks must count exact 1x/tick (60), got ${hsSt.totalTicks}`);
+    assert.ok(st5a && st5a.pct === 100, `5a hotspot pct must be 100%, got ${JSON.stringify(st5a)}`);
+
+    // (b) Stamped `6a` driving (`inFinalBayHomingBold`, so 5b clearLoopAlert does NOT fire!) MUST clear an active
+    // `loopAlert` purely via `recordHfsmTickO1` progress (`>= 2.0m` driven) and propagate `!act.hfsm.loopAlert`!
+    Hst.setState("2a", "init", 100, 0.1, 0.0);
+    for (let i = 0; i < 6; i++) Hst.setState(i % 2 === 0 ? "1c" : "2a", "osc6a", 101 + i, 0.2, 0.0);
+    assert.ok(Hst.getLoopAlert() && Hst.getLoopAlert().active === true, "precondition: loopAlert must be active");
+    let last6aAct = null;
+    for (let k = 0; k < 6; k++) {
+      const r = hSt.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 12.0, roadFrac: 0.60, minimapGpsConf: 0.9, minimapNavSteer: -0.2,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.25, destBearing: -0.2 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 15.0, physBestClearM: 12.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false, physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      last6aAct = r.action;
+    }
+    assert.equal(Hst.getLoopAlert(), null, "recordHfsmTickO1 progress (>=2.0m) on stamped 6a ticks must clear loopAlert");
+    assert.ok(last6aAct && last6aAct.hfsm && !last6aAct.hfsm.loopAlert, `cleared loopAlert must propagate to act.hfsm, got ${JSON.stringify(last6aAct && last6aAct.hfsm)}`);
+    assert.equal(Hst.getHotspotsSnapshot().totalTicks, 66, "totalTicks must advance by exact +6 on 6a ticks");
   }
 });
 

@@ -5964,6 +5964,8 @@
                   ptEsc += pdt;
                   onFootNoVehicleSec += pdt;
                 }
+                // FSM v232b (#2846 E331 P1 #2): Guarantee >=1 `1b` scan tick after `3f` `phantom_steal_road_escape` (`0` `3f->2*`)!
+                globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, 2);
               }
             }
             if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
@@ -6445,31 +6447,28 @@
               const runAtomicStepAwayResetToSearch = function* (resetSign) {
                 let rstT = 0.0;
                 const sgnR = resetSign >= 0 ? 1.0 : -1.0;
+                const L0_rst = globalThis.__FSM_L0_PRIMITIVES__;
                 while (rstT < 1.20 && ctx.obs && ctx.obs.s1 === "on_foot" && !ctx.obs.isWanted && !(Number(ctx.obs.wantedLevel) > 0)) {
                   cycleYielded = true;
-                  const C_rst = globalThis.__FSM_DRIVING_CORE__;
-                  const geoRst = (C_rst && typeof C_rst.readMinimapGeoShield === "function") ? C_rst.readMinimapGeoShield(ctx.obs) : null;
-                  let rLx = rstT < 0.20 ? Number((0.75 * sgnR).toFixed(3)) : Number((0.60 * sgnR).toFixed(3));
-                  let rLy = rstT < 0.20 ? 0.65 : -0.98;
-                  let rRx = Number((0.45 * sgnR).toFixed(3));
-                  if (geoRst && (geoRst.cliffActive || geoRst.waterAhead >= 0.25 || geoRst.waterLeft >= 0.35 || geoRst.waterRight >= 0.35)) {
-                    const safeR = geoRst.safeSign || sgnR;
-                    rLx = Number((0.80 * safeR).toFixed(3));
-                    rLy = geoRst.waterAhead >= 0.30 ? 0.0 : -0.65;
-                    rRx = Number((0.42 * safeR).toFixed(3));
-                  }
                   const obsBeforeRst = ctx.obs;
-                  const rstAct = {
-                    lx: rLx, ly: rLy, rx: rRx, ry: 0, r2: 0, l2: 0,
-                    buttons: [], stage: "on_foot", tag: "pos:lockpick_fail_reset_to_search", bevTarget: null,
-                  };
+                  const rstAct = (L0_rst && typeof L0_rst.primStepAwayReset === "function")
+                    ? L0_rst.primStepAwayReset(obsBeforeRst, rstT, sgnR, "pos:lockpick_fail_reset_to_search")
+                    : {
+                        lx: rstT < 0.20 ? Number((0.75 * sgnR).toFixed(3)) : Number((0.60 * sgnR).toFixed(3)),
+                        ly: rstT < 0.20 ? 0.65 : -0.98,
+                        rx: Number((0.45 * sgnR).toFixed(3)),
+                        ry: 0, r2: 0, l2: 0,
+                        buttons: [], stage: "on_foot", tag: "pos:lockpick_fail_reset_to_search", bevTarget: null,
+                      };
                   if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(rstAct, "3f");
                   yield rstAct;
                   const rstdt = stepDt(ctx.obs);
-                  deadReckonLockSpatial(ctx.obs || obsBeforeRst, rLy, rRx, rstdt, rLx);
+                  deadReckonLockSpatial(ctx.obs || obsBeforeRst, rstAct.ly, rstAct.rx, rstdt, rstAct.lx);
                   rstT += rstdt;
                   onFootNoVehicleSec += rstdt;
                 }
+                // FSM v232b (#2846 E331 P1 #2): Strictly guarantee `3f -> 1b` before ANY `2a/2b` re-lock (`0` `3f->2*`!)
+                globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = Math.max(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0, 2);
               };
               // FSM v230n (#2604 #2 + Red-Team #2613 P1 #2) + FSM v231b (#2791):
               // - In synthetic door-only tests (`useAssumeAtDoor === true`), preserve exact `[0, 1, 2, 0]` in-place retry.

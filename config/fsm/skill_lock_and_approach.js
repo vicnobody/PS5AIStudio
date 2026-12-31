@@ -1940,9 +1940,17 @@
       return null;
     }
 
-    // FSM v231b (#2791): Consume mandatory post-lockpick-fail hard reset to `1. 找車` (`acquire_target`)!
+    // FSM v231b (#2791) + FSM v232b (#2846 E331 P1 #2 — `0` `3f -> 2*` + ping-pong hysteresis):
+    // Track required `1b` scan ticks after any `3f` cleanup reset, committed own-car repel hold (`1.5s`),
+    // and frontier weak-flicker hysteresis (`0.55s`) so `2a↔1c` and `2b↔1d` NEVER ping-pong!
+    let require1bScanTicks = Math.max(0, Math.floor(Number(globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__) || 0));
+    globalThis.__FSM_REQUIRE_1B_SCAN_TICKS__ = 0;
+    let repelOwnCarHoldSec = 0.0;
+    let repelOwnCarSign = 1.0;
+    let frontierLockHysteresisSec = 0.0;
     if (globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ === true) {
       globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = false;
+      require1bScanTicks = Math.max(require1bScanTicks, 1);
       phase = "acquire_target";
       track.locked = false;
       clearStickyCar();
@@ -5203,6 +5211,34 @@
         if (!s53Acq.rejectedNonSedanOrOwn && !s53Acq.onlyFastPassBy && !s53Acq.glassReflectionBlocked && Array.isArray(s53Acq.candidates) && s53Acq.candidates.length > 0) {
           recordRememberedCarCandidates(s53Acq.candidates, targetMatchesOwnCarDir, isSuppressedWaterYacht, isSuppressedGlassTarget);
         }
+        // FSM v232b (#2846 E331 P1 #2):
+        //   1) If currently in `3f` or `require1bScanTicks > 0`, emit >= 1 clean `1b` scan tick before locking into `2a`/`2b`!
+        //   2) Live Loop-Breaker: if `__FSM_HFSM__.getLoopAlert()?.active` (e.g. `2a↔1c` or `2b↔1d` >=3x in 15s w/ <2m progress),
+        //      blacklist current target 15s, commit `1.2s` repel/explore hold, and clear loop alert!
+        const curHfsmAcq = globalThis.__FSM_HFSM_STATE__;
+        if (curHfsmAcq && curHfsmAcq.code === "3f") {
+          require1bScanTicks = Math.max(require1bScanTicks, 1);
+        }
+        const H_lb = globalThis.__FSM_HFSM__;
+        const liveLoopAcq = (H_lb && typeof H_lb.getLoopAlert === "function") ? H_lb.getLoopAlert() : null;
+        if (liveLoopAcq && liveLoopAcq.active) {
+          if (track.stickyCarActive) {
+            blacklistCarPos(track.stickyCarFwdM, track.stickyCarLatM, 15.0);
+          }
+          clearStickyCar();
+          track.locked = false;
+          track.dipStreak = 0;
+          repelOwnCarHoldSec = Math.max(repelOwnCarHoldSec, 1.2);
+          frontierLockHysteresisSec = Math.max(frontierLockHysteresisSec, 1.2);
+          require1bScanTicks = Math.max(require1bScanTicks, 2);
+          if (typeof H_lb.clearLoopAlert === "function") H_lb.clearLoopAlert();
+        }
+        if (repelOwnCarHoldSec > 0.0) {
+          repelOwnCarHoldSec = Math.max(0.0, repelOwnCarHoldSec - dtProbe);
+        }
+        if (frontierLockHysteresisSec > 0.0) {
+          frontierLockHysteresisSec = Math.max(0.0, frontierLockHysteresisSec - dtProbe);
+        }
         // Pick closest valid non-blacklisted parked car from s53Acq (preempts any 9s frontier waypoint at 0.0s delay — #2630!)
         let bestS53Acq = isValidAcqTarget(s53Acq.target) ? s53Acq.target : null;
         if (!bestS53Acq && Array.isArray(s53Acq.candidates)) {
@@ -5214,7 +5250,15 @@
             if (d53 < bestD53) { bestD53 = d53; bestS53Acq = c53; }
           }
         }
-        if (bestS53Acq) {
+        const bestS53StrongPreempt = Boolean(
+          bestS53Acq && ((Number(bestS53Acq.area) || 0) >= 0.014 || (Number.isFinite(Number(bestS53Acq.dist)) && Number(bestS53Acq.dist) <= 0.55))
+        );
+        const canLockFromAcqNow = Boolean(
+          require1bScanTicks <= 0 &&
+          repelOwnCarHoldSec <= 0.0 &&
+          (frontierLockHysteresisSec <= 0.0 || bestS53StrongPreempt)
+        );
+        if (bestS53Acq && canLockFromAcqNow) {
           track.dipStreak = 0;
           frontierGoal = null;
           frontierPivotActive = false;
@@ -5226,7 +5270,10 @@
           continue;
         }
         const primaryVeh = (s53Acq.onlyFastPassBy || s53Acq.rejectedNonSedanOrOwn || s53Acq.glassReflectionBlocked) ? null : parseNearestVeh(obs, o.acquireConfMin);
-        if (isValidAcqTarget(primaryVeh)) {
+        const primaryStrongPreempt = Boolean(
+          primaryVeh && ((Number(primaryVeh.area) || 0) >= 0.014 || (Number.isFinite(Number(primaryVeh.dist)) && Number(primaryVeh.dist) <= 0.55))
+        );
+        if (isValidAcqTarget(primaryVeh) && require1bScanTicks <= 0 && repelOwnCarHoldSec <= 0.0 && (frontierLockHysteresisSec <= 0.0 || primaryStrongPreempt)) {
           track.dipStreak = 0;
           frontierGoal = null;
           frontierPivotActive = false;
@@ -5237,6 +5284,8 @@
           phase = "approach_flank";
           continue;
         }
+        const acqLockBlockedByScanOrRepel = Boolean(require1bScanTicks > 0 || repelOwnCarHoldSec > 0.0);
+        if (!acqLockBlockedByScanOrRepel) {
         // FSM v230o (#2629 #4 + #2630): No visible sellable car straight ahead -> recall closest reachable car
         // from `rememberedCars[]` (preempting empty-direction frontier waypoints immediately!), turn back & walk right to it!
         const acqPostRejectCd = (Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) || 0) > 0;
@@ -5348,6 +5397,8 @@
             continue;
           }
         }
+        } // end !acqLockBlockedByScanOrRepel
+        if (require1bScanTicks > 0) require1bScanTicks--;
 
         const guide = computeCorridorSearchGuidance(corridor, sweepDir);
         // Pit Stop 34 (#603 Fix B — pedestrian mall / courtyard anti-orbiting):
@@ -5563,14 +5614,20 @@
           noCarRoadBiasSec = Math.max(0.0, noCarRoadBiasSec - dtProbe * 0.5);
         }
         globalThis.__FSM_NO_CAR_TRACK_SEC__ = noCarRoadBiasSec;
-        if (ownCarCloseNow) {
-          // Pit Stop 90 (#867): Repel directly AWAY from our own registered Red SUV (`personalCarBearing`)!
-          const repelSignPc = pcAcq.bearing >= 0 ? -1.0 : 1.0;
-          walkLx = round4(repelSignPc * 0.75);
+        if (ownCarCloseNow || repelOwnCarHoldSec > 0.0) {
+          // Pit Stop 90 (#867) + FSM v232b (#2846 `2a↔1c` ping-pong cure):
+          // Commit 1.5s repel hold AWAY from our own registered Red SUV (`personalCarBearing`), clearing `dipStreak`
+          // so `repel_own_personal_car` cleanly stamps `1b` instead of oscillating `2a ↔ 1c` every frame!
+          if (ownCarCloseNow) {
+            repelOwnCarSign = pcAcq.bearing >= 0 ? -1.0 : 1.0;
+            repelOwnCarHoldSec = Math.max(repelOwnCarHoldSec, 1.5);
+          }
+          walkLx = round4(repelOwnCarSign * 0.75);
           walkLy = -0.75;
-          outRx = round4(repelSignPc * 0.35);
+          outRx = round4(repelOwnCarSign * 0.35);
           outButtons = [];
           outTag = "pos:repel_own_personal_car";
+          track.dipStreak = 0;
           frontierGoal = null;
           frontierPivotActive = false;
           outBevTarget = null;
@@ -5658,12 +5715,15 @@
           publishLockTargetBeacon(null);
         }
 
+        if (outTag === "pos:lock_frontier_explore") {
+          frontierLockHysteresisSec = Math.max(frontierLockHysteresisSec, 0.55);
+        }
         const acqHfsm = globalThis.__FSM_HFSM__;
         const acqHfsmCode = (
           outTag === "pos:lock_frontier_explore" ||
           outTag === "pos:courtyard_exit_sprint" ||
           outTag === "pos:highway_ramp_curb_exit"
-        ) ? "1d" : (track.dipStreak > 0 ? "1c" : "1b");
+        ) ? "1d" : ((outTag !== "pos:repel_own_personal_car" && track.dipStreak > 0) ? "1c" : "1b");
         const acqYieldAct = {
           lx: walkLx,
           ly: round4(walkLy),

@@ -3767,9 +3767,11 @@
     if (compact.indexOf("出售價值") >= 0 || compact.indexOf("註冊費") >= 0 || compact.indexOf("給點顏色噴漆店") >= 0) {
       return false;
     }
-    return /複製鑰匙|鑰匙複製器|複製車鑰|key\s*clon|clone\s*key/i.test(raw) ||
+    return /複製鑰匙|鑰匙複製器|複製車鑰|复制钥匙|钥匙复制器|复制车钥|key\s*clon|clone\s*key/i.test(raw) ||
       compact.indexOf("複製鑰匙") >= 0 ||
-      compact.indexOf("鑰匙複製器") >= 0;
+      compact.indexOf("鑰匙複製器") >= 0 ||
+      compact.indexOf("复制钥匙") >= 0 ||
+      compact.indexOf("钥匙复制器") >= 0;
   }
 
   function detectPauseOrMapMenuOcr(obs) {
@@ -4771,41 +4773,83 @@
       emitSummary: "close_map_verify_blue_gps_in_vehicle",
       advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "5b", "5d", "6a"]),
     }),
-    // Phase 5: 開車赴店 (DRIVE_BOLD)
+    // Phase 5: 開車赴店 (DRIVE_BOLD) — 10 sub-states (`5a, 5b, 5c-0..5c-6, 5d`)
     "5a": Object.freeze({
       phase: 5, code: "5a", label: "馬路巡航（連續控制）",
       detectNow: "physSeatedInCar==true && physEngineActive && !physStuckPushing",
-      retreatTo: "5c", allowedRetreatTo: Object.freeze(["5b", "5c", "5d", "4b", "1b"]),
+      retreatTo: "5c-0", allowedRetreatTo: Object.freeze(["5b", "5c-0", "5c-1", "5c-2", "5c-3", "5c-4", "5c-5", "5c-6", "5d", "4b", "1b"]),
       emitSummary: "continuous_steer_and_r2_034_068_never_zero",
       advanceTo: "6a", allowedAdvanceTo: Object.freeze(["6a", "6b"]),
     }),
     "5b": Object.freeze({
       phase: 5, code: "5b", label: "先上馬路",
       detectNow: "boldConsecStuckCount>=2 && !nearBay25m",
-      retreatTo: "5c", allowedRetreatTo: Object.freeze(["5c", "5d", "1b"]),
+      retreatTo: "5c-0", allowedRetreatTo: Object.freeze(["5c-0", "5c-1", "5c-2", "5c-3", "5c-4", "5c-5", "5c-6", "5d", "1b"]),
       emitSummary: "zero_nav_steer_exit_lot_to_wide_road",
       advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "6a"]),
     }),
-    "5c": Object.freeze({
-      phase: 5, code: "5c", label: "物理卡住脫困",
-      detectNow: "physStuckPushing>=1.1s",
-      retreatTo: "5b", allowedRetreatTo: Object.freeze(["5b", "5d", "1b"]),
+    "5c-0": Object.freeze({
+      phase: 5, code: "5c-0", label: "脫困診斷中樞",
+      detectNow: "physStuckPushing || chassisHang || vehicleFlipped",
+      retreatTo: "5d", allowedRetreatTo: Object.freeze(["5b", "5d", "1b"]),
+      emitSummary: "classify_stuck_archetype_and_dispatch_untried_5c",
+      advanceTo: "5c-4", allowedAdvanceTo: Object.freeze(["5c-1", "5c-2", "5c-3", "5c-4", "5c-5", "5c-6", "5a", "6a"]),
+    }),
+    "5c-1": Object.freeze({
+      phase: 5, code: "5c-1", label: "擦牆滑離",
+      detectNow: "sideWallScrapePin && frontClearM>=3.2",
+      retreatTo: "5c-0", allowedRetreatTo: Object.freeze(["5c-0", "5b", "5d", "1b"]),
+      emitSummary: "prim_cut_steer_arc_peel_off_side_wall",
+      advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "6a"]),
+    }),
+    "5c-2": Object.freeze({
+      phase: 5, code: "5c-2", label: "車陣切道",
+      detectNow: "trafficBoxInDominant",
+      retreatTo: "5c-0", allowedRetreatTo: Object.freeze(["5c-0", "5b", "5d", "1b"]),
+      emitSummary: "prim_reverse_clear_then_cut_open_lane",
+      advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "6a"]),
+    }),
+    "5c-3": Object.freeze({
+      phase: 5, code: "5c-3", label: "內角脫鉤",
+      detectNow: "insideApexCornerPin",
+      retreatTo: "5c-0", allowedRetreatTo: Object.freeze(["5c-0", "5b", "5d", "1b"]),
+      emitSummary: "same_side_reverse_unhook_then_straight_push",
+      advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "6a"]),
+    }),
+    "5c-4": Object.freeze({
+      phase: 5, code: "5c-4", label: "三點調頭",
+      detectNow: "headOnOrOutsideWallUndersteerPin",
+      retreatTo: "5c-0", allowedRetreatTo: Object.freeze(["5c-0", "5b", "5d", "1b"]),
       emitSummary: "committed_single_dir_escalating_rev_then_turnout",
       advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "6a"]),
+    }),
+    "5c-5": Object.freeze({
+      phase: 5, code: "5c-5", label: "卡底盤猛搖",
+      detectNow: "openSurroundingsHighCenterChassisTrap",
+      retreatTo: "5c-0", allowedRetreatTo: Object.freeze(["5c-0", "5b", "5d", "1b"]),
+      emitSummary: "prim_rock_chassis_full_lock_fwd_rev",
+      advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "6a"]),
+    }),
+    "5c-6": Object.freeze({
+      phase: 5, code: "5c-6", label: "翻車翻正/棄車",
+      detectNow: "vehicleRolloverOrFlipped",
+      retreatTo: "5d", allowedRetreatTo: Object.freeze(["5c-0", "5d", "1b"]),
+      emitSummary: "prim_roll_flip_recover_or_triangle_bailout",
+      advanceTo: "5a", allowedAdvanceTo: Object.freeze(["5a", "1b"]),
     }),
     "5d": Object.freeze({
       phase: 5, code: "5d", label: "死引擎點火／棄車",
       detectNow: "physEngineActive==false && deadEngineSec>=4.5s",
       retreatTo: "1b", allowedRetreatTo: Object.freeze(["1b", "3f"]),
-      emitSummary: "cabin_ignition_or_2x_fail_triangle_bailout",
+      emitSummary: "cabin_ignition_or_3x_fail_triangle_bailout",
       advanceTo: "5a", allowedAdvanceTo: Object.freeze(["3d", "5a"]),
     }),
     // Phase 6: 噴漆賣車 (PAY_N_SPRAY_SELL)
     "6a": Object.freeze({
       phase: 6, code: "6a", label: "對準店門連滾進庫",
       detectNow: "destInMinimap && distM<=20m && physSeatedInCar",
-      retreatTo: "5c", allowedRetreatTo: Object.freeze(["5c", "5a", "5d", "1b"]),
-      emitSummary: "final_garage_homing_steady_roll_in",
+      retreatTo: "5c-0", allowedRetreatTo: Object.freeze(["5c-0", "5c-1", "5c-2", "5c-3", "5c-4", "5c-5", "5c-6", "5a", "5d", "1b"]),
+      emitSummary: "final_garage_homing_sign_locked_roll_in",
       advanceTo: "6b", allowedAdvanceTo: Object.freeze(["6b", "6c"]),
     }),
     "6b": Object.freeze({
@@ -4858,35 +4902,46 @@
     "2a": 21, "2b": 22, "2c": 23,
     "3a": 31, "3b": 32, "3c": 33, "3d": 34, "3e": 35, "3f": 36,
     "4a": 41, "4b": 42, "4c": 43, "4d": 44, "4e": 45,
-    "5a": 51, "5b": 52, "5c": 53, "5d": 54,
+    "5a": 51, "5b": 52, "5c-0": 53, "5c-1": 54, "5c-2": 55, "5c-3": 56, "5c-4": 57, "5c-5": 58, "5c-6": 59, "5d": 60,
     "6a": 61, "6b": 62, "6c": 63,
     "INT-1": 0, "INT-2": 0, "INT-3": 0, "INT-4": 0,
   });
 
+  function normalizeHfsmCode(code) {
+    if (code === "5c") return "5c-0";
+    return code;
+  }
+
+  const EMPTY_STR_ARR = Object.freeze([]);
   const HFSM_NODE_VARIANTS = {};
   const HFSM_NODES_MUT = {};
   for (const code of Object.keys(HFSM_TRANSITION_TABLE)) {
     const spec = HFSM_TRANSITION_TABLE[code];
+    const baseStack = Object.freeze([spec.code]);
     const variants = Object.freeze({
       stay: Object.freeze({
         phase: spec.phase, code: spec.code, label: spec.label,
         retreatTo: spec.retreatTo, advanceTo: spec.advanceTo, transition: "stay",
-        reason: spec.emitSummary,
+        reason: spec.emitSummary, callStack: baseStack, returnTo: null, depth: 1,
+        triedPlaybooks: EMPTY_STR_ARR, loopAlert: null,
       }),
       advance: Object.freeze({
         phase: spec.phase, code: spec.code, label: spec.label,
         retreatTo: spec.retreatTo, advanceTo: spec.advanceTo, transition: "advance",
-        reason: spec.emitSummary,
+        reason: spec.emitSummary, callStack: baseStack, returnTo: null, depth: 1,
+        triedPlaybooks: EMPTY_STR_ARR, loopAlert: null,
       }),
       retreat: Object.freeze({
         phase: spec.phase, code: spec.code, label: spec.label,
         retreatTo: spec.retreatTo, advanceTo: spec.advanceTo, transition: "retreat",
-        reason: spec.emitSummary,
+        reason: spec.emitSummary, callStack: baseStack, returnTo: null, depth: 1,
+        triedPlaybooks: EMPTY_STR_ARR, loopAlert: null,
       }),
       interrupt: Object.freeze({
         phase: spec.phase, code: spec.code, label: spec.label,
         retreatTo: spec.retreatTo, advanceTo: spec.advanceTo, transition: "interrupt",
-        reason: spec.emitSummary,
+        reason: spec.emitSummary, callStack: baseStack, returnTo: null, depth: 1,
+        triedPlaybooks: EMPTY_STR_ARR, loopAlert: null,
       }),
     });
     HFSM_NODE_VARIANTS[code] = variants;
@@ -4896,31 +4951,35 @@
   Object.freeze(HFSM_NODE_VARIANTS);
 
   function getHfsmNode(code) {
-    return HFSM_NODES[code] || null;
+    const nc = normalizeHfsmCode(code);
+    return HFSM_NODES[nc] || null;
   }
 
   function getHfsmVariant(code, transition) {
-    const v = HFSM_NODE_VARIANTS[code];
+    const nc = normalizeHfsmCode(code);
+    const v = HFSM_NODE_VARIANTS[nc];
     if (!v) return null;
     if (transition === "advance" || transition === "retreat" || transition === "interrupt" || transition === "stay") {
       return v[transition];
     }
-    return HFSM_NODES[code];
+    return HFSM_NODES[nc];
   }
 
   function classifyHfsmTransition(prevCode, nextCode) {
-    const nextSpec = HFSM_TRANSITION_TABLE[nextCode];
+    const pC = normalizeHfsmCode(prevCode);
+    const nC = normalizeHfsmCode(nextCode);
+    const nextSpec = HFSM_TRANSITION_TABLE[nC];
     if (!nextSpec) return "stay";
     if (nextSpec.phase === 0) return "interrupt";
-    if (!prevCode || prevCode === nextCode) return "stay";
-    const prevSpec = HFSM_TRANSITION_TABLE[prevCode];
+    if (!pC || pC === nC) return "stay";
+    const prevSpec = HFSM_TRANSITION_TABLE[pC];
     if (!prevSpec) return "stay";
     // Stage 3f is exclusively a cleanup rollback state back to Stage 1
-    if (prevCode === "3f") return "retreat";
-    if (prevSpec.advanceTo === nextCode || prevSpec.allowedAdvanceTo.indexOf(nextCode) >= 0) return "advance";
-    if (prevSpec.retreatTo === nextCode || prevSpec.allowedRetreatTo.indexOf(nextCode) >= 0) return "retreat";
-    const prevOrd = HFSM_ORDER[prevCode] || 0;
-    const nextOrd = HFSM_ORDER[nextCode] || 0;
+    if (pC === "3f") return "retreat";
+    if (prevSpec.advanceTo === nC || prevSpec.allowedAdvanceTo.indexOf(nC) >= 0) return "advance";
+    if (prevSpec.retreatTo === nC || prevSpec.allowedRetreatTo.indexOf(nC) >= 0) return "retreat";
+    const prevOrd = HFSM_ORDER[pC] || 0;
+    const nextOrd = HFSM_ORDER[nC] || 0;
     return nextOrd >= prevOrd ? "advance" : "retreat";
   }
 
@@ -4932,24 +4991,27 @@
    *   4. advanceTo  (advanceTriggered -> legal advance target)
    */
   function evaluateHfsmStep(code, checks) {
-    const spec = HFSM_TRANSITION_TABLE[code];
+    const nc = normalizeHfsmCode(code);
+    const spec = HFSM_TRANSITION_TABLE[nc];
     if (!spec) return null;
     const c = checks && typeof checks === "object" ? checks : {};
-    if (c.interruptCode && HFSM_TRANSITION_TABLE[c.interruptCode]) {
+    if (c.interruptCode && HFSM_TRANSITION_TABLE[normalizeHfsmCode(c.interruptCode)]) {
+      const ic = normalizeHfsmCode(c.interruptCode);
       return {
-        state: code,
+        state: nc,
         transition: "interrupt",
-        nextCode: c.interruptCode,
+        nextCode: ic,
         shouldEmit: false,
-        node: getHfsmVariant(c.interruptCode, "interrupt"),
+        node: getHfsmVariant(ic, "interrupt"),
       };
     }
     const stillValid = c.detectNow !== false;
     const wantRetreat = Boolean(c.retreatTriggered) || !stillValid;
     if (wantRetreat) {
-      const target = (c.retreatTarget && HFSM_TRANSITION_TABLE[c.retreatTarget]) ? c.retreatTarget : spec.retreatTo;
+      const rtC = normalizeHfsmCode(c.retreatTarget);
+      const target = (rtC && HFSM_TRANSITION_TABLE[rtC]) ? rtC : spec.retreatTo;
       return {
-        state: code,
+        state: nc,
         transition: "retreat",
         nextCode: target,
         shouldEmit: false,
@@ -4957,9 +5019,10 @@
       };
     }
     if (c.advanceTriggered) {
-      const target = (c.advanceTarget && HFSM_TRANSITION_TABLE[c.advanceTarget]) ? c.advanceTarget : spec.advanceTo;
+      const atC = normalizeHfsmCode(c.advanceTarget);
+      const target = (atC && HFSM_TRANSITION_TABLE[atC]) ? atC : spec.advanceTo;
       return {
-        state: code,
+        state: nc,
         transition: "advance",
         nextCode: target,
         shouldEmit: false,
@@ -4968,16 +5031,49 @@
     }
     const stayTr = spec.phase === 0 ? "interrupt" : "stay";
     return {
-      state: code,
+      state: nc,
       transition: stayTr,
-      nextCode: code,
+      nextCode: nc,
       shouldEmit: true,
-      node: getHfsmVariant(code, stayTr),
+      node: getHfsmVariant(nc, stayTr),
     };
   }
 
-  const HFSM_HISTORY_MAX = 24;
+  // ===========================================================================
+  // FSM v232b (#2845/#2846): Deep Hierarchical HFSM Runtime:
+  //   - 64-entry edge history ring (`__FSM_HFSM_HISTORY__`)
+  //   - Call-Stack (`callStack`, `returnTo`, `depth`) with Push/Pop
+  //   - Tried-Playbooks (`__FSM_HFSM_TRIED_PLAYBOOKS__`) for `5c-0` escalation
+  //   - Live 2-cycle (`A↔B`) & 3-cycle (`A→B→C→A`) Loop Detector (`__FSM_HFSM_LOOP_ALERT__`)
+  //   - O(1) Hotspot Profiler (`__FSM_HFSM_HOTSPOTS__`, zero per-tick GC bloat!)
+  // ===========================================================================
+  const HFSM_HISTORY_MAX = 64;
   let hfsmStepSeq = 0;
+  let hfsmSimClockSec = 0.0;
+  let hfsmCumProgressM = 0.0;
+  let hfsmCallStack = Object.freeze(["1b"]);
+  let hfsmReturnTo = null;
+  let hfsmTriedPlaybooks = EMPTY_STR_ARR;
+  let hfsmLoopAlert = null;
+  let hfsmLoopAlertSetProgressM = 0.0;
+  let hfsmLoopAlertSetTimeSec = 0.0;
+  const hfsmLoopEdges = []; // bounded 32-entry ring of { from, to, tSec, progM }
+  let hfsmCachedNode = HFSM_NODES["1b"];
+  let hfsmCachedDirty = false;
+  let hfsmSteadyTicksSinceHotspot = 0;
+  let hfsmLastRecordedTickAct = null;
+
+  // O(1) pre-allocated hotspot accumulators (ZERO per-tick allocation!)
+  const hfsmTicksByCode = Object.create(null);
+  const hfsmHitsByCode = Object.create(null);
+  const hfsmRetreatsByCode = Object.create(null);
+  let hfsmEdgeCounts = Object.create(null);
+  let hfsmHotspotTotalTicks = 0;
+  for (const code of Object.keys(HFSM_TRANSITION_TABLE)) {
+    hfsmTicksByCode[code] = 0;
+    hfsmHitsByCode[code] = 0;
+    hfsmRetreatsByCode[code] = 0;
+  }
 
   function ensureHfsmHistoryGlobals() {
     if (!Array.isArray(globalThis.__FSM_HFSM_HISTORY__)) {
@@ -4990,6 +5086,304 @@
     if (!Number.isInteger(globalThis.__FSM_HFSM_COMPLETED_PHASES__)) {
       globalThis.__FSM_HFSM_COMPLETED_PHASES__ = 0;
     }
+    globalThis.__FSM_HFSM_CALL_STACK__ = hfsmCallStack;
+    globalThis.__FSM_HFSM_TRIED_PLAYBOOKS__ = hfsmTriedPlaybooks;
+    globalThis.__FSM_HFSM_LOOP_ALERT__ = hfsmLoopAlert;
+  }
+
+  function rebuildHotspotsSnapshot() {
+    const tot = hfsmHotspotTotalTicks;
+    const statesArr = [];
+    const allCodes = Object.keys(HFSM_TRANSITION_TABLE);
+    for (let i = 0; i < allCodes.length; i++) {
+      const c = allCodes[i];
+      const tk = hfsmTicksByCode[c] || 0;
+      const ht = hfsmHitsByCode[c] || 0;
+      const rt = hfsmRetreatsByCode[c] || 0;
+      if (tk === 0 && ht === 0) continue;
+      statesArr.push({
+        code: c,
+        label: HFSM_TRANSITION_TABLE[c].label,
+        pct: tot > 0 ? Number(((tk * 100.0) / tot).toFixed(1)) : 0.0,
+        hits: ht,
+        retreats: rt,
+      });
+    }
+    statesArr.sort((a, b) => (b.pct - a.pct) || (b.hits - a.hits));
+    const topStates = statesArr.slice(0, 8);
+
+    const edgesArr = [];
+    const eKeys = Object.keys(hfsmEdgeCounts);
+    for (let i = 0; i < eKeys.length; i++) {
+      const k = eKeys[i];
+      const cnt = hfsmEdgeCounts[k] || 0;
+      if (cnt <= 0) continue;
+      const sep = k.indexOf("->");
+      if (sep <= 0) continue;
+      const from = k.slice(0, sep);
+      const to = k.slice(sep + 2);
+      const revCnt = hfsmEdgeCounts[to + "->" + from] || 0;
+      const isLoop = Boolean(
+        (cnt >= 3 && revCnt >= 2) ||
+        (hfsmLoopAlert && hfsmLoopAlert.active && hfsmLoopAlert.pattern.indexOf(from) >= 0 && hfsmLoopAlert.pattern.indexOf(to) >= 0)
+      );
+      edgesArr.push({ from: from, to: to, count: cnt, isLoop: isLoop });
+    }
+    edgesArr.sort((a, b) => (b.count - a.count));
+    const topEdges = edgesArr.slice(0, 10);
+
+    const snap = {
+      totalTicks: tot,
+      topStates: topStates,
+      topEdges: topEdges,
+    };
+    globalThis.__FSM_HFSM_HOTSPOTS__ = snap;
+    return snap;
+  }
+
+  function buildEnrichedHfsmNode(baseNode) {
+    if (!baseNode) return null;
+    if (
+      !hfsmCachedDirty &&
+      hfsmCachedNode &&
+      hfsmCachedNode.code === baseNode.code &&
+      hfsmCachedNode.transition === baseNode.transition &&
+      hfsmCachedNode.callStack === hfsmCallStack &&
+      hfsmCachedNode.returnTo === hfsmReturnTo &&
+      hfsmCachedNode.triedPlaybooks === hfsmTriedPlaybooks &&
+      hfsmCachedNode.loopAlert === hfsmLoopAlert
+    ) {
+      return hfsmCachedNode;
+    }
+    // Fast-path: default flat stack with empty triedPlaybooks & no loopAlert -> return pre-allocated frozen variant!
+    if (
+      hfsmCallStack.length === 1 &&
+      hfsmCallStack[0] === baseNode.code &&
+      hfsmReturnTo === null &&
+      hfsmTriedPlaybooks.length === 0 &&
+      hfsmLoopAlert === null
+    ) {
+      hfsmCachedNode = baseNode;
+      hfsmCachedDirty = false;
+      return baseNode;
+    }
+    const enriched = Object.freeze({
+      phase: baseNode.phase,
+      code: baseNode.code,
+      label: baseNode.label,
+      retreatTo: baseNode.retreatTo,
+      advanceTo: baseNode.advanceTo,
+      transition: baseNode.transition,
+      reason: baseNode.reason,
+      callStack: hfsmCallStack,
+      returnTo: hfsmReturnTo,
+      depth: hfsmCallStack.length,
+      triedPlaybooks: hfsmTriedPlaybooks,
+      loopAlert: hfsmLoopAlert,
+    });
+    hfsmCachedNode = enriched;
+    hfsmCachedDirty = false;
+    return enriched;
+  }
+
+  function updateCallStackOnEdge(prevCode, nextCode) {
+    const pC = normalizeHfsmCode(prevCode);
+    const nC = normalizeHfsmCode(nextCode);
+    if (!nC || pC === nC) return;
+    const nextSpec = HFSM_TRANSITION_TABLE[nC];
+    if (!nextSpec) return;
+
+    // Interrupt push: preserve non-interrupt caller on stack!
+    if (nextSpec.phase === 0) {
+      const caller = (pC && HFSM_TRANSITION_TABLE[pC] && HFSM_TRANSITION_TABLE[pC].phase > 0)
+        ? pC
+        : (hfsmCallStack.length > 0 && HFSM_TRANSITION_TABLE[hfsmCallStack[0]] && HFSM_TRANSITION_TABLE[hfsmCallStack[0]].phase > 0 ? hfsmCallStack[0] : "1b");
+      hfsmCallStack = Object.freeze([caller, nC]);
+      hfsmReturnTo = caller;
+      hfsmCachedDirty = true;
+      return;
+    }
+
+    // 5c-0 Diagnostic Router push/pop
+    if (nC === "5c-0") {
+      if (pC && pC.indexOf("5c-") === 0 && pC !== "5c-0" && hfsmCallStack.length >= 2) {
+        // Pop failed playbook 5c-k back to [caller, "5c-0"]!
+        const rootCaller = hfsmCallStack[0] || "5a";
+        hfsmCallStack = Object.freeze([rootCaller, "5c-0"]);
+        hfsmReturnTo = rootCaller;
+      } else {
+        const caller5c = (pC === "5a" || pC === "5b" || pC === "6a") ? pC : "5a";
+        hfsmCallStack = Object.freeze([caller5c, "5c-0"]);
+        hfsmReturnTo = caller5c;
+      }
+      hfsmCachedDirty = true;
+      return;
+    }
+
+    // 5c-1..5c-6 Playbook push under 5c-0
+    if (nC.indexOf("5c-") === 0) {
+      const rootCaller = (hfsmCallStack.length >= 1 && (hfsmCallStack[0] === "5a" || hfsmCallStack[0] === "5b" || hfsmCallStack[0] === "6a"))
+        ? hfsmCallStack[0]
+        : ((pC === "5a" || pC === "5b" || pC === "6a") ? pC : "5a");
+      hfsmCallStack = Object.freeze([rootCaller, "5c-0", nC]);
+      hfsmReturnTo = rootCaller;
+      hfsmCachedDirty = true;
+      return;
+    }
+
+    // 3e Mid-steal grapple QTE branch push
+    if (nC === "3e") {
+      const caller3e = (pC === "3a" || pC === "3b" || pC === "3c") ? pC : "3a";
+      hfsmCallStack = Object.freeze([caller3e, "3e"]);
+      hfsmReturnTo = "4a";
+      hfsmCachedDirty = true;
+      return;
+    }
+
+    // Normal top-level state (including clean pop back to 5a / 6a / 4a / 1b!)
+    hfsmCallStack = Object.freeze([nC]);
+    hfsmReturnTo = null;
+    hfsmCachedDirty = true;
+  }
+
+  function pushHfsmCall(code, returnToCode) {
+    const nc = normalizeHfsmCode(code);
+    if (!HFSM_TRANSITION_TABLE[nc]) return hfsmCallStack;
+    const arr = hfsmCallStack.slice();
+    if (arr[arr.length - 1] !== nc) arr.push(nc);
+    while (arr.length > 5) arr.shift();
+    hfsmCallStack = Object.freeze(arr);
+    const rtNorm = normalizeHfsmCode(returnToCode);
+    hfsmReturnTo = (rtNorm && HFSM_TRANSITION_TABLE[rtNorm])
+      ? rtNorm
+      : (arr.length >= 2 ? arr[arr.length - 2] : null);
+    hfsmCachedDirty = true;
+    globalThis.__FSM_HFSM_CALL_STACK__ = hfsmCallStack;
+    return hfsmCallStack;
+  }
+
+  function popHfsmCall(reasonHint) {
+    if (hfsmCallStack.length <= 1) return hfsmCallStack[0] || "1b";
+    const arr = hfsmCallStack.slice(0, hfsmCallStack.length - 1);
+    const top = arr[arr.length - 1];
+    hfsmCallStack = Object.freeze(arr);
+    hfsmReturnTo = arr.length >= 2 ? arr[arr.length - 2] : null;
+    hfsmCachedDirty = true;
+    globalThis.__FSM_HFSM_CALL_STACK__ = hfsmCallStack;
+    if (top && HFSM_TRANSITION_TABLE[top]) {
+      setHfsmState(top, reasonHint || "call_stack_pop");
+    }
+    return top;
+  }
+
+  function setHfsmTriedPlaybooks(list) {
+    const arr = Array.isArray(list) ? list.filter((x) => typeof x === "string" && x.length > 0) : [];
+    hfsmTriedPlaybooks = arr.length > 0 ? Object.freeze(arr.slice()) : EMPTY_STR_ARR;
+    hfsmCachedDirty = true;
+    globalThis.__FSM_HFSM_TRIED_PLAYBOOKS__ = hfsmTriedPlaybooks;
+    return hfsmTriedPlaybooks;
+  }
+
+  function clearHfsmLoopAlert() {
+    if (hfsmLoopAlert !== null) {
+      hfsmLoopAlert = null;
+      hfsmCachedDirty = true;
+      globalThis.__FSM_HFSM_LOOP_ALERT__ = null;
+    }
+    hfsmLoopEdges.length = 0;
+  }
+
+  function recordHfsmProgress(dtSec, dispM) {
+    const dtV = (Number.isFinite(Number(dtSec)) && Number(dtSec) > 0 && Number(dtSec) <= 1.0) ? Number(dtSec) : (1 / 60);
+    const dM = (Number.isFinite(Number(dispM)) && Number(dispM) > 0) ? Number(dispM) : 0.0;
+    hfsmSimClockSec += dtV;
+    hfsmCumProgressM += dM;
+    if (hfsmLoopAlert && hfsmLoopAlert.active) {
+      if ((hfsmCumProgressM - hfsmLoopAlertSetProgressM) >= 2.0 || (hfsmSimClockSec - hfsmLoopAlertSetTimeSec) > 15.0) {
+        hfsmLoopAlert = null;
+        hfsmCachedDirty = true;
+        globalThis.__FSM_HFSM_LOOP_ALERT__ = null;
+      }
+    }
+  }
+
+  function detectHfsmLoopOnEdge(fromCode, toCode) {
+    hfsmLoopEdges.push({ from: fromCode, to: toCode, tSec: hfsmSimClockSec, progM: hfsmCumProgressM });
+    while (hfsmLoopEdges.length > 32) hfsmLoopEdges.shift();
+    const n = hfsmLoopEdges.length;
+
+    // 1) 2-cycle (`A↔B`): >= 3 round-trips (6 alternating edges) within 15s & < 2.0m net progress
+    if (n >= 6) {
+      const a = hfsmLoopEdges[n - 1].from;
+      const b = hfsmLoopEdges[n - 1].to;
+      if (a !== b) {
+        let altLen = 0;
+        for (let i = n - 1; i >= 0; i--) {
+          const e = hfsmLoopEdges[i];
+          const expectFrom = ((n - 1 - i) % 2 === 0) ? a : b;
+          const expectTo = ((n - 1 - i) % 2 === 0) ? b : a;
+          if (e.from === expectFrom && e.to === expectTo) altLen++;
+          else break;
+        }
+        if (altLen >= 6) {
+          const startEdge = hfsmLoopEdges[n - altLen];
+          const spanSec = Math.max(0.0, hfsmSimClockSec - startEdge.tSec);
+          const netProgM = Math.max(0.0, hfsmCumProgressM - startEdge.progM);
+          if (spanSec <= 15.0 && netProgM < 2.0) {
+            const pA = a < b ? a : b;
+            const pB = a < b ? b : a;
+            hfsmLoopAlert = Object.freeze({
+              active: true,
+              pattern: pA + "↔" + pB,
+              count: Math.floor(altLen / 2),
+              windowSec: Number(spanSec.toFixed(2)),
+            });
+            hfsmLoopAlertSetProgressM = hfsmCumProgressM;
+            hfsmLoopAlertSetTimeSec = hfsmSimClockSec;
+            hfsmCachedDirty = true;
+            globalThis.__FSM_HFSM_LOOP_ALERT__ = hfsmLoopAlert;
+            return hfsmLoopAlert;
+          }
+        }
+      }
+    }
+
+    // 2) 3-cycle (`A→B→C→A`): >= 3 full cycles (9 edges) within 15s & < 2.0m net progress
+    if (n >= 9) {
+      const c2 = hfsmLoopEdges[n - 1];
+      const c1 = hfsmLoopEdges[n - 2];
+      const c0 = hfsmLoopEdges[n - 3];
+      if (c0.to === c1.from && c1.to === c2.from && c2.to === c0.from && c0.from !== c1.from && c1.from !== c2.from && c2.from !== c0.from) {
+        const pat = [c0.from, c1.from, c2.from];
+        let cycEdges = 0;
+        for (let i = n - 1; i >= 0; i--) {
+          const slot = (2 - ((n - 1 - i) % 3));
+          const ef = pat[slot];
+          const et = pat[(slot + 1) % 3];
+          if (hfsmLoopEdges[i].from === ef && hfsmLoopEdges[i].to === et) cycEdges++;
+          else break;
+        }
+        if (cycEdges >= 9) {
+          const startEdge3 = hfsmLoopEdges[n - cycEdges];
+          const spanSec3 = Math.max(0.0, hfsmSimClockSec - startEdge3.tSec);
+          const netProgM3 = Math.max(0.0, hfsmCumProgressM - startEdge3.progM);
+          if (spanSec3 <= 15.0 && netProgM3 < 2.0) {
+            hfsmLoopAlert = Object.freeze({
+              active: true,
+              pattern: pat[0] + "→" + pat[1] + "→" + pat[2] + "→" + pat[0],
+              count: Math.floor(cycEdges / 3),
+              windowSec: Number(spanSec3.toFixed(2)),
+            });
+            hfsmLoopAlertSetProgressM = hfsmCumProgressM;
+            hfsmLoopAlertSetTimeSec = hfsmSimClockSec;
+            hfsmCachedDirty = true;
+            globalThis.__FSM_HFSM_LOOP_ALERT__ = hfsmLoopAlert;
+            return hfsmLoopAlert;
+          }
+        }
+      }
+    }
+    return hfsmLoopAlert;
   }
 
   function resetHfsmCycleHistory(clearLog) {
@@ -4997,9 +5391,30 @@
     globalThis.__FSM_HFSM_COMPLETED_CODES__ = freshDone;
     globalThis.__FSM_HFSM_COMPLETED__ = freshDone;
     globalThis.__FSM_HFSM_COMPLETED_PHASES__ = 0;
+    hfsmTriedPlaybooks = EMPTY_STR_ARR;
+    hfsmLoopAlert = null;
+    hfsmLoopEdges.length = 0;
+    hfsmCachedDirty = true;
+    globalThis.__FSM_HFSM_TRIED_PLAYBOOKS__ = hfsmTriedPlaybooks;
+    globalThis.__FSM_HFSM_LOOP_ALERT__ = null;
     if (clearLog) {
       globalThis.__FSM_HFSM_HISTORY__ = [];
       hfsmStepSeq = 0;
+      hfsmSimClockSec = 0.0;
+      hfsmCumProgressM = 0.0;
+      hfsmCallStack = Object.freeze(["1b"]);
+      hfsmReturnTo = null;
+      globalThis.__FSM_HFSM_CALL_STACK__ = hfsmCallStack;
+      hfsmHotspotTotalTicks = 0;
+      hfsmSteadyTicksSinceHotspot = 0;
+      hfsmLastRecordedTickAct = null;
+      hfsmEdgeCounts = Object.create(null);
+      for (const code of Object.keys(HFSM_TRANSITION_TABLE)) {
+        hfsmTicksByCode[code] = 0;
+        hfsmHitsByCode[code] = 0;
+        hfsmRetreatsByCode[code] = 0;
+      }
+      rebuildHotspotsSnapshot();
     }
   }
 
@@ -5007,30 +5422,44 @@
   function recordHfsmTransitionEdge(prevCode, nextNode, rawReason, stepHint) {
     if (!nextNode || typeof nextNode.code !== "string") return;
     ensureHfsmHistoryGlobals();
-    if (!prevCode || prevCode === nextNode.code) return;
-    const tr = nextNode.transition || classifyHfsmTransition(prevCode, nextNode.code);
+    const pC = normalizeHfsmCode(prevCode);
+    const nC = normalizeHfsmCode(nextNode.code);
+    if (!pC || pC === nC) return;
+    const tr = nextNode.transition || classifyHfsmTransition(pC, nC);
     const stepNum = (Number.isFinite(Number(stepHint)) && Number(stepHint) > 0)
       ? Math.floor(Number(stepHint))
       : (++hfsmStepSeq);
     if (stepNum > hfsmStepSeq) hfsmStepSeq = stepNum;
 
+    // Update O(1) hotspot edge & hit/retreat counters
+    hfsmHitsByCode[nC] = (hfsmHitsByCode[nC] || 0) + 1;
+    if (tr === "retreat") {
+      hfsmRetreatsByCode[pC] = (hfsmRetreatsByCode[pC] || 0) + 1;
+    }
+    const edgeKey = pC + "->" + nC;
+    hfsmEdgeCounts[edgeKey] = (hfsmEdgeCounts[edgeKey] || 0) + 1;
+
+    // Update hierarchical callStack & live loop detector
+    updateCallStackOnEdge(pC, nC);
+    detectHfsmLoopOnEdge(pC, nC);
+
     // Reset per-cycle completed codes/phases when a completed sale (`6c`) starts the next round in Stage 1 (`1a..1d`)
-    if (prevCode === "6c" && nextNode.phase === 1) {
+    if (pC === "6c" && nextNode.phase === 1) {
       const freshCycleDone = [];
       globalThis.__FSM_HFSM_COMPLETED_CODES__ = freshCycleDone;
       globalThis.__FSM_HFSM_COMPLETED__ = freshCycleDone;
       globalThis.__FSM_HFSM_COMPLETED_PHASES__ = 0;
     } else if (tr === "advance") {
-      const prevSpec = HFSM_TRANSITION_TABLE[prevCode];
+      const prevSpec = HFSM_TRANSITION_TABLE[pC];
       if (prevSpec && prevSpec.phase >= 1) {
         const cc = globalThis.__FSM_HFSM_COMPLETED_CODES__;
-        if (cc.indexOf(prevCode) < 0) cc.push(prevCode);
+        if (cc.indexOf(pC) < 0) cc.push(pC);
         if (nextNode.phase > prevSpec.phase) {
           globalThis.__FSM_HFSM_COMPLETED_PHASES__ = (Number(globalThis.__FSM_HFSM_COMPLETED_PHASES__) || 0) | (1 << prevSpec.phase);
         }
       }
     }
-    if (nextNode.code === "6c") {
+    if (nC === "6c") {
       const cc6 = globalThis.__FSM_HFSM_COMPLETED_CODES__;
       if (cc6.indexOf("6c") < 0) cc6.push("6c");
       globalThis.__FSM_HFSM_COMPLETED_PHASES__ = (Number(globalThis.__FSM_HFSM_COMPLETED_PHASES__) || 0) | (1 << 6);
@@ -5038,42 +5467,73 @@
 
     const hist = globalThis.__FSM_HFSM_HISTORY__;
     hist.push({
-      from: prevCode,
-      to: nextNode.code,
+      from: pC,
+      to: nC,
       transition: tr,
-      reason: (rawReason && String(rawReason).length > 0) ? String(rawReason) : (nextNode.reason || nextNode.code),
+      reason: (rawReason && String(rawReason).length > 0) ? String(rawReason) : (nextNode.reason || nC),
       step: stepNum,
     });
     while (hist.length > HFSM_HISTORY_MAX) hist.shift();
+    rebuildHotspotsSnapshot();
   }
 
-  function setHfsmState(code, reasonHint, stepHint) {
-    const prevCode = (globalThis.__FSM_HFSM_STATE__ && globalThis.__FSM_HFSM_STATE__.code) || null;
-    const tr = classifyHfsmTransition(prevCode, code);
-    const node = getHfsmVariant(code, tr);
-    if (node) {
-      recordHfsmTransitionEdge(prevCode, node, reasonHint, stepHint);
-      globalThis.__FSM_HFSM_STATE__ = node;
+  function recordHfsmTickO1(code, obs) {
+    const nc = normalizeHfsmCode(code);
+    if (!nc || !HFSM_TRANSITION_TABLE[nc]) return;
+    hfsmHotspotTotalTicks++;
+    hfsmTicksByCode[nc] = (hfsmTicksByCode[nc] || 0) + 1;
+    if (hfsmHitsByCode[nc] === 0) hfsmHitsByCode[nc] = 1;
+    const dtObs = (obs && Number.isFinite(Number(obs.dt)) && Number(obs.dt) > 0 && Number(obs.dt) <= 0.5) ? Number(obs.dt) : (1 / 60);
+    let dispStepM = 0.0;
+    if (obs && obs.dynamicTruth && typeof obs.dynamicTruth === "object" && obs.dynamicTruth.physMoving === true && Number.isFinite(Number(obs.dynamicTruth.physSpeedMps))) {
+      dispStepM = Math.max(0.0, Number(obs.dynamicTruth.physSpeedMps)) * dtObs;
+    } else if (obs && Number.isFinite(Number(obs.minimapDiff)) && Number(obs.minimapDiff) >= 1.5) {
+      dispStepM = Math.min(0.6, Number(obs.minimapDiff) * 0.04);
     }
-    return node;
+    recordHfsmProgress(dtObs, dispStepM);
+    hfsmSteadyTicksSinceHotspot++;
+    if (hfsmSteadyTicksSinceHotspot >= 30) {
+      hfsmSteadyTicksSinceHotspot = 0;
+      rebuildHotspotsSnapshot();
+    }
+  }
+
+  function setHfsmState(code, reasonHint, stepHint, dtHint, dispHint) {
+    const nc = normalizeHfsmCode(code);
+    if (dtHint !== undefined || dispHint !== undefined) {
+      recordHfsmProgress(dtHint, dispHint);
+    }
+    const prevCode = (globalThis.__FSM_HFSM_STATE__ && globalThis.__FSM_HFSM_STATE__.code) || null;
+    const tr = classifyHfsmTransition(prevCode, nc);
+    const baseNode = getHfsmVariant(nc, tr);
+    if (baseNode) {
+      recordHfsmTransitionEdge(prevCode, baseNode, reasonHint, stepHint);
+      const enriched = buildEnrichedHfsmNode(baseNode);
+      globalThis.__FSM_HFSM_STATE__ = enriched;
+      return enriched;
+    }
+    return null;
   }
 
   function stampHfsm(act, code, reasonHint, stepHint) {
+    const nc = normalizeHfsmCode(code);
     const prevCode = (globalThis.__FSM_HFSM_STATE__ && globalThis.__FSM_HFSM_STATE__.code) || null;
-    const tr = classifyHfsmTransition(prevCode, code);
-    const node = getHfsmVariant(code, tr);
-    if (node) {
+    const tr = classifyHfsmTransition(prevCode, nc);
+    const baseNode = getHfsmVariant(nc, tr);
+    if (baseNode) {
       const rsn = reasonHint || (act && act.tag ? String(act.tag) : "");
-      recordHfsmTransitionEdge(prevCode, node, rsn, stepHint);
-      if (act && typeof act === "object") act.hfsm = node;
-      globalThis.__FSM_HFSM_STATE__ = node;
+      recordHfsmTransitionEdge(prevCode, baseNode, rsn, stepHint);
+      const enriched = buildEnrichedHfsmNode(baseNode);
+      if (act && typeof act === "object") act.hfsm = enriched;
+      globalThis.__FSM_HFSM_STATE__ = enriched;
     }
     return act;
   }
 
   function resolveHfsmForAction(act, skillName, obs) {
     if (act && act.hfsm && typeof act.hfsm === "object" && typeof act.hfsm.code === "string") {
-      return HFSM_NODES[act.hfsm.code] || act.hfsm;
+      const normActCode = normalizeHfsmCode(act.hfsm.code);
+      return HFSM_NODES[normActCode] || act.hfsm;
     }
     const rawTag = (act && act.tag) ? String(act.tag) : "";
     const t = rawTag.replace(/^(pos|neg):/, "").toLowerCase();
@@ -5116,7 +5576,8 @@
     }
     if (t === "final_garage_homing") return HFSM_NODES["6a"];
 
-    // 3) Phase 5: 開車赴店
+    // 3) Phase 5: 開車赴店 (`5a, 5b, 5c-0..5c-6, 5d`)
+    if (t === "stuck_5c6_flip_recover" || t === "stuck_5c6_flip_bailout") return HFSM_NODES["5c-6"];
     if (
       t.indexOf("dead_engine_bailout") >= 0 ||
       t.indexOf("own_red_suv_bailout") >= 0 ||
@@ -5126,6 +5587,11 @@
       t === "own_car_or_nonsedan_bailout" ||
       t === "wrecked_car_tri_exit"
     ) return HFSM_NODES["5d"];
+    if (t === "stuck_diag_router") return HFSM_NODES["5c-0"];
+    if (t === "stuck_5c1_wall_peel") return HFSM_NODES["5c-1"];
+    if (t === "stuck_5c2_traffic_cut") return HFSM_NODES["5c-2"];
+    if (t === "stuck_5c3_corner_unhook_rev" || t === "stuck_5c3_corner_push") return HFSM_NODES["5c-3"];
+    if (t === "stuck_5c5_chassis_rock") return HFSM_NODES["5c-5"];
     if (
       t === "bold_stuck_reverse" ||
       t === "bold_stuck_turnout" ||
@@ -5135,7 +5601,7 @@
       t.indexOf("mpc_gentle_reverse") >= 0 ||
       t.indexOf("mpc_3pt") >= 0 ||
       t.indexOf("wall_pin_rev") >= 0
-    ) return HFSM_NODES["5c"];
+    ) return HFSM_NODES["5c-4"];
     if (t === "bold_exit_to_road" || t.indexOf("fence_detour") >= 0) return HFSM_NODES["5b"];
 
     // 4) Phase 4: 開圖設點
@@ -5173,15 +5639,14 @@
       sk === "navigate_menu_atlas"
     ) return HFSM_NODES["4b"];
 
-    // 5) Phase 3: 搶車／勾鎖上車
+    // 5) Phase 3: 搶車／勾鎖上車 (E331 P1 #2: `relevel_horizon_jog` is Stage `1b`, NEVER `3f`!)
     if (
       t.indexOf("lockpick_fail_") >= 0 ||
       t.indexOf("door_lockpick_dismount") >= 0 ||
       t.indexOf("steal_fail_") >= 0 ||
       t === "phantom_steal_road_escape" ||
       t === "own_car_or_nonsedan_walkaway" ||
-      t === "walk_off_false_vehicle" ||
-      t === "relevel_horizon_jog"
+      t === "walk_off_false_vehicle"
     ) return HFSM_NODES["3f"];
     if (t.indexOf("k3_hotwire") >= 0 || t.indexOf("hotwire") >= 0 || sk === "k3_hotwire") {
       return HFSM_NODES["3d"];
@@ -5231,6 +5696,7 @@
     // 8) Phase 1: 找車
     if (t === "lock_recall_remembered") return HFSM_NODES["1a"];
     if (t === "lock_confirm_candidate") return HFSM_NODES["1c"];
+    if (t === "relevel_horizon_jog" || t === "repel_own_personal_car") return HFSM_NODES["1b"];
     if (
       t.indexOf("lock_frontier") >= 0 ||
       t.indexOf("courtyard_exit") >= 0 ||
@@ -5261,17 +5727,27 @@
         if (step.done) return step.value;
         const v = step.value;
         if (v && typeof v === "object") {
-          // If an inner skill or stampHfsm already classified & stamped this exact variant, leave untouched!
+          // If an inner skill or stampHfsm already classified & stamped this exact snapshot, skip re-classification
+          // while ALWAYS recording O(1) tick/progress metrics exactly 1x per yielded action (Red-Team #2852 P1)!
           if (!v.hfsm || globalThis.__FSM_HFSM_STATE__ !== v.hfsm) {
             const resolved = v.hfsm && typeof v.hfsm.code === "string"
-              ? (HFSM_NODES[v.hfsm.code] || v.hfsm)
+              ? (HFSM_NODES[normalizeHfsmCode(v.hfsm.code)] || v.hfsm)
               : resolveHfsmForAction(v, skillName, ctx && ctx.obs);
             if (resolved && typeof resolved.code === "string") {
+              const normCode = normalizeHfsmCode(resolved.code);
               const prevCode = (globalThis.__FSM_HFSM_STATE__ && globalThis.__FSM_HFSM_STATE__.code) || null;
-              const tr = classifyHfsmTransition(prevCode, resolved.code);
-              const nextNode = getHfsmVariant(resolved.code, tr) || resolved;
-              recordHfsmTransitionEdge(prevCode, nextNode, v.tag || skillName || "", ctx && ctx.stepCount);
-              v.hfsm = nextNode;
+              const tr = classifyHfsmTransition(prevCode, normCode);
+              const baseNode = getHfsmVariant(normCode, tr) || resolved;
+              recordHfsmTransitionEdge(prevCode, baseNode, v.tag || skillName || "", ctx && ctx.stepCount);
+              v.hfsm = buildEnrichedHfsmNode(baseNode);
+            }
+          }
+          if (v.hfsm && typeof v.hfsm.code === "string" && v !== hfsmLastRecordedTickAct) {
+            hfsmLastRecordedTickAct = v;
+            recordHfsmTickO1(v.hfsm.code, ctx && ctx.obs);
+            if (hfsmCachedDirty) {
+              const cleanBase = getHfsmVariant(v.hfsm.code, v.hfsm.transition) || HFSM_NODES[normalizeHfsmCode(v.hfsm.code)] || v.hfsm;
+              v.hfsm = buildEnrichedHfsmNode(cleanBase);
             }
           }
           if (v.hfsm) {
@@ -5279,6 +5755,7 @@
           }
         }
         sent = yield v;
+        hfsmLastRecordedTickAct = null;
       }
     };
     wrapped.__hfsmWrapped = true;
@@ -5291,9 +5768,109 @@
       state: globalThis.__FSM_HFSM_STATE__ || HFSM_NODES["1b"],
       completedCodes: globalThis.__FSM_HFSM_COMPLETED_CODES__,
       completedPhases: globalThis.__FSM_HFSM_COMPLETED_PHASES__,
+      callStack: hfsmCallStack,
+      returnTo: hfsmReturnTo,
+      depth: hfsmCallStack.length,
+      triedPlaybooks: hfsmTriedPlaybooks,
+      loopAlert: hfsmLoopAlert,
       history: globalThis.__FSM_HFSM_HISTORY__,
+      hotspots: rebuildHotspotsSnapshot(),
     };
   }
+
+  // ===========================================================================
+  // L0 Reusable Atomic Primitives (`globalThis.__FSM_L0_PRIMITIVES__`)
+  // Strictly K6-safe, 0.000% r2+l2 (`r2 * l2 === 0`), 0 NaN — reused across
+  // Stage `5c-1..5c-6` playbooks (`v230_driving_supervisor.js`) & `3f` (`steal_and_sell_car.js`)!
+  // ===========================================================================
+  function primReverseClear(steerDir, steerMag, l2Val, tag) {
+    const sgn = Number(steerDir) < 0 ? -1.0 : 1.0;
+    const mag = clamp(Number.isFinite(Number(steerMag)) ? Number(steerMag) : 0.70, 0.0, 1.0);
+    const l2 = clamp(Number.isFinite(Number(l2Val)) ? Number(l2Val) : 0.50, 0.25, 0.65);
+    return {
+      lx: Number(clamp(sgn * mag, -1.0, 1.0).toFixed(4)),
+      ly: 0, rx: 0, ry: 0, r2: 0.0, l2: Number(l2.toFixed(4)),
+      buttons: [], stage: "driving", tag: tag || "pos:bold_stuck_reverse",
+    };
+  }
+
+  function primCutSteerArc(steerDir, steerMag, r2Val, tag) {
+    const sgn = Number(steerDir) < 0 ? -1.0 : 1.0;
+    const mag = clamp(Number.isFinite(Number(steerMag)) ? Number(steerMag) : 0.75, 0.0, 1.0);
+    const r2 = clamp(Number.isFinite(Number(r2Val)) ? Number(r2Val) : 0.38, 0.34, 0.58);
+    return {
+      lx: Number(clamp(sgn * mag, -1.0, 1.0).toFixed(4)),
+      ly: 0, rx: 0, ry: 0, r2: Number(r2.toFixed(4)), l2: 0.0,
+      buttons: [], stage: "driving", tag: tag || "pos:bold_stuck_turnout",
+    };
+  }
+
+  function primStraightPushPastCorner(biasSteer, r2Val, tag) {
+    const lx = clamp(Number.isFinite(Number(biasSteer)) ? Number(biasSteer) : 0.0, -0.35, 0.35);
+    const r2 = clamp(Number.isFinite(Number(r2Val)) ? Number(r2Val) : 0.42, 0.34, 0.52);
+    return {
+      lx: Number(lx.toFixed(4)),
+      ly: 0, rx: 0, ry: 0, r2: Number(r2.toFixed(4)), l2: 0.0,
+      buttons: [], stage: "driving", tag: tag || "pos:stuck_5c3_corner_push",
+    };
+  }
+
+  function primRockChassis(phaseIdx, steerSign, tag) {
+    const revPhase = (Math.floor(Number(phaseIdx) || 0) % 2) === 0;
+    const sgn = Number(steerSign) < 0 ? -1.0 : 1.0;
+    return {
+      lx: Number((revPhase ? (0.95 * sgn) : (-0.95 * sgn)).toFixed(4)),
+      ly: 0, rx: 0, ry: 0,
+      r2: revPhase ? 0.0 : 0.56,
+      l2: revPhase ? 0.58 : 0.0,
+      buttons: [], stage: "driving", tag: tag || "pos:stuck_5c5_chassis_rock",
+    };
+  }
+
+  function primRollFlipRecover(elapsedSec, bailoutReady) {
+    if (bailoutReady) {
+      return {
+        lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.0, l2: 0.0,
+        buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:stuck_5c6_flip_bailout",
+      };
+    }
+    const phase = Math.floor((Number(elapsedSec) || 0) / 0.45) % 2;
+    return {
+      lx: phase === 0 ? -1.0 : 1.0,
+      ly: 0, rx: 0, ry: 0,
+      r2: phase === 0 ? 0.36 : 0.0,
+      l2: phase === 0 ? 0.0 : 0.36,
+      buttons: [], stage: "driving", tag: "pos:stuck_5c6_flip_recover",
+    };
+  }
+
+  function primStepAwayReset(obs, elapsedSec, resetSign, tag) {
+    const sgnR = Number(resetSign) < 0 ? -1.0 : 1.0;
+    const t = Number(elapsedSec) || 0.0;
+    const geoRst = (typeof readMinimapGeoShield === "function") ? readMinimapGeoShield(obs) : null;
+    let rLx = t < 0.20 ? Number((0.75 * sgnR).toFixed(3)) : Number((0.60 * sgnR).toFixed(3));
+    let rLy = t < 0.20 ? 0.65 : -0.98;
+    let rRx = Number((0.45 * sgnR).toFixed(3));
+    if (geoRst && (geoRst.cliffActive || geoRst.waterAhead >= 0.25 || geoRst.waterLeft >= 0.35 || geoRst.waterRight >= 0.35)) {
+      const safeR = geoRst.safeSign || sgnR;
+      rLx = Number((0.80 * safeR).toFixed(3));
+      rLy = geoRst.waterAhead >= 0.30 ? 0.0 : -0.65;
+      rRx = Number((0.42 * safeR).toFixed(3));
+    }
+    return {
+      lx: rLx, ly: rLy, rx: rRx, ry: 0, r2: 0.0, l2: 0.0,
+      buttons: [], stage: "on_foot", tag: tag || "pos:lockpick_fail_reset_to_search", bevTarget: null,
+    };
+  }
+
+  globalThis.__FSM_L0_PRIMITIVES__ = Object.freeze({
+    primReverseClear: primReverseClear,
+    primCutSteerArc: primCutSteerArc,
+    primStraightPushPastCorner: primStraightPushPastCorner,
+    primRockChassis: primRockChassis,
+    primRollFlipRecover: primRollFlipRecover,
+    primStepAwayReset: primStepAwayReset,
+  });
 
   globalThis.__FSM_HFSM__ = {
     NODES: HFSM_NODES,
@@ -5302,10 +5879,18 @@
     VARIANTS: HFSM_NODE_VARIANTS,
     get: getHfsmNode,
     getVariant: getHfsmVariant,
+    normalizeCode: normalizeHfsmCode,
     classifyTransition: classifyHfsmTransition,
     evaluateStep: evaluateHfsmStep,
     setState: setHfsmState,
     stamp: stampHfsm,
+    pushCall: pushHfsmCall,
+    popCall: popHfsmCall,
+    setTriedPlaybooks: setHfsmTriedPlaybooks,
+    recordProgress: recordHfsmProgress,
+    getLoopAlert: () => hfsmLoopAlert,
+    clearLoopAlert: clearHfsmLoopAlert,
+    getHotspotsSnapshot: rebuildHotspotsSnapshot,
     resolveForAction: resolveHfsmForAction,
     wrapSkill: wrapSkillForHfsm,
     resetHistory: resetHfsmCycleHistory,
@@ -5316,6 +5901,10 @@
   globalThis.__FSM_HFSM_COMPLETED_CODES__ = [];
   globalThis.__FSM_HFSM_COMPLETED__ = globalThis.__FSM_HFSM_COMPLETED_CODES__;
   globalThis.__FSM_HFSM_COMPLETED_PHASES__ = 0;
+  globalThis.__FSM_HFSM_CALL_STACK__ = hfsmCallStack;
+  globalThis.__FSM_HFSM_TRIED_PLAYBOOKS__ = hfsmTriedPlaybooks;
+  globalThis.__FSM_HFSM_LOOP_ALERT__ = null;
+  globalThis.__FSM_HFSM_HOTSPOTS__ = rebuildHotspotsSnapshot();
 
   if (typeof globalThis.registerSkill === "function" && globalThis.registerSkill.__hfsmHooked !== true) {
     const __origRegisterSkill = globalThis.registerSkill;
