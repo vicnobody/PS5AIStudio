@@ -893,4 +893,197 @@ final class V3DynamicTruthTests: XCTestCase {
         )
         XCTAssertEqual(s1DryOverpass, .onFoot, "Dry overpass pitch=+15° MUST remain .onFoot (0 false water!)")
     }
+
+    /// BEV V3.8q (#2893): Verbatim E334 P0 #1 (Close-Wall `vHorPx < -50` Fake `-59°` Nadir Veto),
+    /// P0 #2 (Phantom Loading-Dock `aspectRatio > 3.0` / Wall-Sliver Rejection & Box-Truck Tightening),
+    /// and P1 #4 (Fresh `s1=in_vehicle` Entry Guard on `egoMask=0, egoCov=0.042..0.239`)!
+    func testV38qE334CloseWallFakeNadirVetoStripBoxTruckAndFreshInVehicleGuard() throws {
+        // --- 1. P0 #1: V3DynamicTruthRefiner close-wall fake `-59°` nadir veto (`E334 c02 / d7b`) ---
+        let refiner = V3DynamicTruthRefiner()
+        // Seed normal eye-level horizon (`bevPitch = -2.0°, bevVHor = 58`)
+        for _ in 0..<10 {
+            _ = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, skyFrac: 0.15,
+                depthClearanceCenter: 0.75, corridorDepthCenter: 0.70,
+                rawCamPitchEstDeg: -2.0, bevPitchDeg: -2.0, bevVHorPx: 58.0,
+                bevBestFwdClearM: 7.5
+            ))
+        }
+        // Verbatim E334 c02 / d7b close concrete wall/pillar collapse (`cd4=0.05, bestClear=0.50, vHor=-299.1, bevPitch=-58.2`)
+        var wallTruth = V3DynamicTruth.empty
+        for _ in 0..<30 {
+            wallTruth = refiner.update(.init(
+                dtSec: 0.033, s1State: .onFoot, skyFrac: 0.02,
+                depthClearanceCenter: 0.12, corridorDepthCenter: 0.05,
+                rawCamPitchEstDeg: -45.0, bevPitchDeg: -58.2, bevVHorPx: -299.1,
+                bevBestFwdClearM: 0.50
+            ))
+            XCTAssertGreaterThanOrEqual(wallTruth.physPitchDeg, -12.0,
+                                        "BEV V3.8q P0 #1: Close-wall fake -58.2° nadir MUST be vetoed (got \(wallTruth.physPitchDeg))!")
+            XCTAssertLessThanOrEqual(wallTruth.physPitchDeg, 8.0)
+            XCTAssertTrue(wallTruth.physCameraHorizonOk,
+                          "Close-wall eye-level horizon MUST stay physCameraHorizonOk=true (0 sky-pitch lock!)")
+        }
+        XCTAssertGreaterThan(wallTruth.physPitchDeg, -1.0,
+                             "Sustained close-wall occlusion MUST smoothly decay lastValidPitchDeg toward 0° (got \(wallTruth.physPitchDeg))")
+
+        // Positive control: Genuine open-floor top-down view (`cd4=0.65, clearC=0.60, bestClear=6.5, bevPitch=-45°, vHor=-160`) MUST be preserved!
+        let floorTruth = refiner.update(.init(
+            dtSec: 0.033, s1State: .onFoot, skyFrac: 0.0,
+            depthClearanceCenter: 0.60, corridorDepthCenter: 0.65,
+            rawCamPitchEstDeg: -45.0, bevPitchDeg: -45.0, bevVHorPx: -160.0,
+            bevBestFwdClearM: 6.5
+        ))
+        XCTAssertLessThanOrEqual(floorTruth.physPitchDeg, -40.0,
+                                 "Genuine open-floor top-down pitch (-45°) MUST NOT be suppressed by close-wall veto!")
+        XCTAssertFalse(floorTruth.physCameraHorizonOk)
+
+        // Live Metal V3MetalBEVOccupancySensor close-wall fake-nadir veto vs genuine R-stick open-road top-down!
+        let sensor = V3MetalBEVOccupancySensor()
+        XCTAssertTrue(sensor.isMetalActive)
+        let depWall = try MLMultiArray(shape: [1, 1, 144, 256], dataType: .float16)
+        let semWall = try MLMultiArray(shape: [1, 8, 144, 256], dataType: .float16)
+        let hmZero = try MLMultiArray(shape: [1, 2, 36, 64], dataType: .float16)
+        let whZero = try MLMultiArray(shape: [1, 2, 36, 64], dataType: .float16)
+        for y in 0..<144 {
+            for x in 0..<256 {
+                depWall[[0, 0, y, x] as [NSNumber]] = NSNumber(value: Float(0.88)) // very close concrete wall dead ahead!
+                for c in 0..<8 {
+                    semWall[[0, c, y, x] as [NSNumber]] = NSNumber(value: Float(c == 4 ? 5.0 : -3.0)) // cls 4 = Building/Wall
+                }
+            }
+        }
+        var wallSnap = V3BEV25cmSnapshot.empty
+        for i in 0..<18 {
+            wallSnap = sensor.update(
+                depthArr: depWall, semArr: semWall, detHmArr: hmZero, detWhArr: whZero,
+                camPitchNorm: 0.90, egoSpeed: 0.0, flowMagMean: 0.0, flowYawRate: 0.0, flowDiv: 0.0,
+                r2Norm: 0.0, l2Norm: 0.0, gpsTarget: 0.0, dtSec: 0.05, nowTs: 1.0 + Double(i) * 0.05,
+                lxNorm: 0.0, lyNorm: 0.0, rxNorm: 0.0, ryNorm: 0.0,
+                camPitchEstDeg: -52.0, topdownProb: 0.88,
+                isOnFoot: true, inVehicle: false
+            )
+        }
+        XCTAssertGreaterThanOrEqual(wallSnap.pitchDeg, -12.0,
+                                    "BEV V3.8q P0 #1: Metal BEV facing close wall (ry=0) MUST veto fake -52°..-59° nadir (got \(wallSnap.pitchDeg))!")
+        XCTAssertLessThanOrEqual(wallSnap.pitchDeg, 8.0)
+        XCTAssertGreaterThanOrEqual(wallSnap.vHorPx, 10.0,
+                                    "Metal BEV close-wall veto MUST recover vHorPx out of <-50 collapse (got \(wallSnap.vHorPx))")
+        XCTAssertFalse(wallSnap.topDownActive, "Close eye-level wall MUST NOT assert topDownActive=true!")
+
+        // --- 2. P0 #2: Phantom loading-dock strip (`ar > 3.0`), wall/bottom slivers & E334 c01 box truck ---
+        var tracker = V3TrafficTracker()
+        let depTr = try MLMultiArray(shape: [1, 1, 144, 256], dataType: .float16)
+        let semTr = try MLMultiArray(shape: [1, 8, 144, 256], dataType: .float16)
+        for y in 0..<144 {
+            for x in 0..<256 {
+                depTr[[0, 0, y, x] as [NSNumber]] = NSNumber(value: Float(0.20))
+                for c in 0..<8 {
+                    semTr[[0, c, y, x] as [NSNumber]] = NSNumber(value: Float(c == 2 ? 4.0 : -3.0))
+                }
+            }
+        }
+        func paintVehicleRect(_ x0: Double, _ y0: Double, _ x1: Double, _ y1: Double, nearness: Float) {
+            let ix0 = max(0, Int(x0 * 256.0)), ix1 = min(255, Int(x1 * 256.0))
+            let iy0 = max(0, Int(y0 * 144.0)), iy1 = min(143, Int(y1 * 144.0))
+            for y in iy0...iy1 {
+                for x in ix0...ix1 {
+                    depTr[[0, 0, y, x] as [NSNumber]] = NSNumber(value: nearness)
+                    for c in 0..<8 {
+                        semTr[[0, c, y, x] as [NSNumber]] = NSNumber(value: Float(c == 3 ? 5.0 : -3.0))
+                    }
+                }
+            }
+        }
+        // (a) Phantom loading-dock corrugated horizontal strip: w=0.22, h=0.05 -> ar = 7.82 > 3.0!
+        paintVehicleRect(0.05, 0.58, 0.27, 0.63, nearness: 0.90)
+        // (b) Phantom narrow vertical door-jamb sliver: w=0.05, h=0.22, area~0.011 -> ar = 0.40 < 0.55!
+        paintVehicleRect(0.32, 0.50, 0.37, 0.72, nearness: 0.95)
+        // (c) Phantom bottom-edge corner sliver: topY=0.78, h=0.14, w=0.09, dist=0.031, area~0.012!
+        paintVehicleRect(0.42, 0.78, 0.51, 0.92, nearness: 0.97)
+        // (d) Verbatim E334 c01 tall white delivery box truck: w=0.28, h=0.23, topY=0.36, dist=0.60 (nearness=0.40), area~0.064!
+        paintVehicleRect(0.46, 0.36, 0.74, 0.59, nearness: 0.40)
+        // (e) Genuine parked street sedan: w=0.18, h=0.14, topY=0.48, dist=0.38 (nearness=0.62), area~0.025, ar~2.29!
+        paintVehicleRect(0.79, 0.48, 0.97, 0.62, nearness: 0.62)
+
+        let z9 = Array(repeating: 0.0, count: 9)
+        let d9 = Array(repeating: 0.85, count: 9)
+        let r9 = Array(repeating: 0.70, count: 9)
+        let trSnap = tracker.update(
+            depthArr: depTr, semArr: semTr, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9,
+            nowTs: 1.0, maskEgoVehicle: false, pixelBuffer: nil
+        )
+        // Only the box truck + real sedan should survive; all 3 phantom strips/slivers MUST be dropped!
+        XCTAssertEqual(trSnap.cars.count, 2,
+                       "BEV V3.8q P0 #2: All 3 phantom strips/slivers (ar>3.0, vertical sliver, bottom corner) MUST be rejected, leaving only box truck + sedan (got \(trSnap.cars))!")
+        XCTAssertTrue(trSnap.cars.allSatisfy { $0.aspectRatio <= 3.0 },
+                      "No car blob with aspectRatio > 3.0 may be published in traffic.cars!")
+        let boxTruck = try XCTUnwrap(trSnap.cars.first { $0.cx < 0.45 })
+        let realSedan = try XCTUnwrap(trSnap.cars.first { $0.cx >= 0.45 })
+        XCTAssertTrue(boxTruck.isOversizedCommercial && !boxTruck.isSedanCandidate,
+                      "BEV V3.8q P0 #2: Verbatim E334 c01 white box truck (h~0.23, topY~0.36, dist~0.60) MUST be isOversizedCommercial=true & isSedanCandidate=false (got \(boxTruck))!")
+        XCTAssertTrue(realSedan.isSedanCandidate && !realSedan.isOversizedCommercial,
+                      "Real street sedan MUST remain isSedanCandidate=true (got \(realSedan))!")
+        XCTAssertTrue(trSnap.parkedCarTarget.present && trSnap.parkedCarTarget.isSedanCandidate)
+        XCTAssertGreaterThan(trSnap.parkedCarTarget.cx, 0.45,
+                             "parkedCarTarget MUST lock onto the genuine street sedan and skip strips & box truck!")
+
+        // Direct V3CarBlobSnapshot.init parity on verbatim c01 box truck vs street sedan
+        let c01Snap = V3CarBlobSnapshot(cx: -0.51, cy: 0.47, w: 0.305, h: 0.222, dist: 0.594, area: 0.0499, topY: 0.361)
+        XCTAssertTrue(c01Snap.isOversizedCommercial && !c01Snap.isSedanCandidate)
+        let sedanSnap = V3CarBlobSnapshot(cx: 0.50, cy: 0.55, w: 0.18, h: 0.14, dist: 0.38, area: 0.025, topY: 0.48)
+        XCTAssertTrue(sedanSnap.isSedanCandidate && !sedanSnap.isOversizedCommercial)
+
+        // --- 3. P1 #4: Verbatim E334 c03 false fresh `s1=in_vehicle` entry guard (`egoMask=0, egoCov=0.042..0.239`) ---
+        refiner.reset()
+        let e334AlcoveFrames: [(Double, Double, Double)] = [
+            // (egoCov, lcVeh, nearVehA) from verbatim `/tmp/e334_diag/repro_e334_false_inveh_alcove.json`
+            (0.042, 0.065, 0.0077), (0.042, 0.065, 0.0077), (0.095, 0.098, 0.0206), (0.095, 0.098, 0.0206),
+            (0.113, 0.102, 0.0264), (0.113, 0.102, 0.0264), (0.031, 0.083, 0.0154), (0.031, 0.083, 0.0154),
+            (0.039, 0.080, 0.0133), (0.039, 0.080, 0.0133), (0.094, 0.104, 0.0153), (0.096, 0.104, 0.0152),
+            (0.144, 0.097, 0.0067), (0.144, 0.097, 0.0067), (0.206, 0.124, 0.0175), (0.206, 0.124, 0.0175),
+            (0.204, 0.099, 0.0111), (0.204, 0.101, 0.0114), (0.216, 0.114, 0.0202), (0.216, 0.114, 0.0202),
+            (0.239, 0.113, 0.0142), (0.236, 0.114, 0.0141), (0.234, 0.110, 0.0157), (0.084, 0.100, 0.0333),
+            (0.084, 0.100, 0.0333)
+        ]
+        for (idx, (cov, lcV, nearA)) in e334AlcoveFrames.enumerated() {
+            let t = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                lowerCenterVehFrac: lcV, nearestVehArea: nearA,
+                bevEgoMaskActiveCells: 0,
+                egoCarVisible: false, egoCarCoverage: cov
+            ))
+            XCTAssertFalse(t.physSeatedInCar,
+                           "BEV V3.8q P1 #4: E334 c03 alcove row \(idx) (egoVis=false, egoMask=0, egoCov=\(cov), nearA=\(nearA)) MUST NOT enter physSeatedInCar=true!")
+            XCTAssertEqual(t.refinedS1, "on_foot")
+        }
+
+        // Positive control A: Real fresh boarding with `egoCarVisible=true, egoCarCoverage=0.36` -> immediate entry!
+        let realBoardVis = refiner.update(.init(
+            dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+            lowerCenterVehFrac: 0.14, nearestVehArea: 0.04,
+            bevEgoMaskActiveCells: 0,
+            egoCarVisible: true, egoCarCoverage: 0.36
+        ))
+        XCTAssertTrue(realBoardVis.physSeatedInCar, "Real fresh boarding (egoCarVisible=true, egoCov=0.36) MUST enter physSeatedInCar=true!")
+        XCTAssertEqual(realBoardVis.refinedS1, "in_vehicle")
+
+        // Positive control B: Real fresh dark-convertible boarding (`egoVis=false, egoMask=0, nearVehA=0.16`)
+        // stays false for <0.35s (8 ticks), then enters cleanly once sustained >= 0.35s (12 ticks)!
+        refiner.reset()
+        var darkConv = V3DynamicTruth.empty
+        for step in 1...12 {
+            darkConv = refiner.update(.init(
+                dtSec: 0.033, s1State: .inVehicle, minimapVisible: true,
+                lowerCenterVehFrac: 0.10, nearestVehArea: 0.16,
+                bevEgoMaskActiveCells: 0,
+                egoCarVisible: false, egoCarCoverage: 0.12
+            ))
+            if step <= 8 {
+                XCTAssertFalse(darkConv.physSeatedInCar, "Sustained nearVehA>=0.12 fresh entry MUST debounce < 0.35s!")
+            }
+        }
+        XCTAssertTrue(darkConv.physSeatedInCar, "Sustained >= 0.35s s1=inVehicle with nearVehA=0.16 MUST enter physSeatedInCar=true!")
+        XCTAssertEqual(darkConv.refinedS1, "in_vehicle")
+    }
 }

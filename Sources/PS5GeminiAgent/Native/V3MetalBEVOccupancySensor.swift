@@ -1137,6 +1137,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
     private var rStickFollowPitchDeg: Double = 0.0
     private var rStickFollowPitchActive: Bool = false
     private var rStickFollowPitchHoldSec: Double = 0.0
+    private var lastValidHorizonPitchDeg: Double = 0.0
     private var egoMaskNeedsClear: Bool = true
     private var egoMaskHasLearnedAny: Bool = false
     private var lastInVehicleForMask: Bool? = nil
@@ -5242,11 +5243,14 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 }
             }
 
-            // V3.4 Wide-Range True Pitch (`[-70°, +25°]`):
+            // V3.4 Wide-Range True Pitch (`[-70°, +25°]`) + BEV V3.8q (#2893 P0 #1 Close-Wall Fake-Nadir Veto):
             //   - Normal horizon (`skyTotal >= 40` and horizon inside `[0.28..0.56]*H`, `camPitchEstDeg > -18°`, `topdownProbIn < 0.45`):
             //     100% BIT-IDENTICAL to BEV V3.3.2 (`dv in [-3, +3]`, `vHor in [40.32, 80.64]`).
-            //   - Steep top-down bird's-eye (`-18°..-70°`) or steep sky-up (`+15°..+25°`): unlocks full `vHor in [-462.0, +147.5]`!
-            bool steepDownEvidence = (skyTotal < 40u) && (
+            //   - Steep top-down bird's-eye (`-18°..-70°`) REQUIRES genuine ground/floor presence in the upper half of the frame
+            //     (`roadTotal >= 250u && rTopFound < 72.0f`) OR receding floor OLS slope (`hasSlope && vSlopeRaw < 24.0f`) so facing
+            //     an eye-level close wall/pillar (`skyTotal == 0`, no upper floor) NEVER collapses `st->vHor` to `-289..-343` (`-56°..-65°`)!
+            bool floorTopDownEvidence = (roadTotal >= 250u && rTopFound < 72.0f) || (hasSlope && vSlopeRaw < 24.0f);
+            bool steepDownEvidence = (skyTotal < 40u) && floorTopDownEvidence && (
                 (u.camPitchEstDeg <= -18.0f)
                 || (u.topdownProbIn >= 0.45f)
                 || (roadTotal >= 120u && rTopFound < 28.0f)
@@ -6378,6 +6382,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
         rStickFollowPitchDeg = 0.0
         rStickFollowPitchActive = false
         rStickFollowPitchHoldSec = 0.0
+        lastValidHorizonPitchDeg = 0.0
         egoMaskNeedsClear = true
         egoMaskHasLearnedAny = false
         lastInVehicleForMask = nil
@@ -7227,6 +7232,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     rStickFollowPitchDeg = 0.0
                     rStickFollowPitchActive = false
                     rStickFollowPitchHoldSec = 0.0
+                    lastValidHorizonPitchDeg = 0.0
                 }
                 lastIsOnFootMode = effOnFoot
                 stPtr.pointee.frameHeadingRad = Float(egoHeadingRad)
@@ -7280,6 +7286,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     rStickFollowPitchDeg = 0.0
                     rStickFollowPitchActive = false
                     rStickFollowPitchHoldSec = 0.0
+                    lastValidHorizonPitchDeg = 0.0
                 }
                 lastInVehicleForMask = inVehNow
                 let boardedCarWipeFlag: UInt32 = (transitionedOnFootToVehicle || enteredVehicleNow) ? 1 : 0
@@ -8190,36 +8197,63 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                 let resolvedPitchDeg = max(-70.0, min(25.0, Double(finalState.pitchRad) * 180.0 / Double.pi))
                 let cleanCamPitchEst = camPitchEstDeg.isFinite ? max(-70.0, min(25.0, camPitchEstDeg)) : resolvedPitchDeg
                 let cleanTopdownProb = topdownProb.isFinite ? max(0.0, min(1.0, topdownProb)) : 0.0
+                if finalState.vHor >= 18.0 && finalState.vHor <= 108.0 && resolvedPitchDeg >= -20.0 && resolvedPitchDeg <= 15.0 {
+                    lastValidHorizonPitchDeg = 0.80 * lastValidHorizonPitchDeg + 0.20 * resolvedPitchDeg
+                }
+                // BEV V3.8q (#2893 P0 #1): Veto close-wall / pillar eye-level `vHorPx < -50` fake `-59°` nadir collapse!
+                // When facing a close concrete wall/pillar (`bestFwdClearM < 2.2m || centerFwdClearM < 1.5m || frontStaticMax >= 0.55`)
+                // with no intentional R-stick downward pitch (`ryClamped >= 0.08` or active `rStickFollowPitchDeg < -20°`),
+                // decay `lastValidHorizonPitchDeg` smoothly toward `0°` and recover `stateBuf.vHor` so `mouse_maze_escape`
+                // NEVER receives fake `-56°..-65°` nadir and pitches into the sky! Genuine open-floor top-down views are 100% preserved.
+                let centerFwdClearM = fwdClear.count > 3 ? fwdClear[3] : fwdClear[bestFwdIdx]
+                let closeWallOccluded = (fwdClear[bestFwdIdx] < 2.2) || (centerFwdClearM < 1.5) || (frontStaticMax >= 0.55)
+                let intentionalRStickDown = (ryClamped >= 0.08) || (rStickFollowPitchActive && rStickFollowPitchDeg < -20.0)
+                let closeWallFakeNadir = closeWallOccluded
+                    && !intentionalRStickDown
+                    && (Double(finalState.vHor) < -50.0 || resolvedPitchDeg < -25.0)
+                var exportedVHorPx = Double(finalState.vHor)
+                let effectiveResolvedPitchDeg: Double
+                if closeWallFakeNadir {
+                    lastValidHorizonPitchDeg = max(-12.0, min(8.0, lastValidHorizonPitchDeg * max(0.0, 1.0 - min(1.0, dt * 1.5))))
+                    effectiveResolvedPitchDeg = lastValidHorizonPitchDeg
+                    let vNomFallback: Float = effOnFoot ? 54.0 : 58.0
+                    let clampedPitchRad = Float(lastValidHorizonPitchDeg * Double.pi / 180.0)
+                    stPtr.pointee.pitchRad = clampedPitchRad
+                    stPtr.pointee.vHor = vNomFallback + 109.0 * tan(clampedPitchRad)
+                    exportedVHorPx = Double(stPtr.pointee.vHor)
+                } else {
+                    effectiveResolvedPitchDeg = resolvedPitchDeg
+                }
                 // BEV V3.8h (#2620 — Live R-stick vertical pitch follow):
                 //   - Verified GTA VI ry sign (PhysicalGamepadManager & mouse_maze_escape.js:1120):
                 //     `ry < 0` (R UP) raises pitch toward `+15°`, `ry > 0` (R DOWN) lowers pitch toward `-65°` (86° 3D 俯瞰!).
                 //   - Integrates immediately (`-ry * 68°/s * dt`) when `|ry| >= 0.08`, holds user angle when parked/no-horizon,
-                //     and relaxes gently (`alpha = min(0.06, dt * 1.2)`) toward visual `resolvedPitchDeg` only when horizon confidence is good.
+                //     and relaxes gently (`alpha = min(0.06, dt * 1.2)`) toward visual `effectiveResolvedPitchDeg` only when horizon confidence is good.
                 if abs(ryClamped) >= 0.08 {
                     if !rStickFollowPitchActive {
-                        rStickFollowPitchDeg = max(-65.0, min(15.0, resolvedPitchDeg))
+                        rStickFollowPitchDeg = max(-65.0, min(15.0, effectiveResolvedPitchDeg))
                         rStickFollowPitchActive = true
                     }
                     rStickFollowPitchDeg = max(-65.0, min(15.0, rStickFollowPitchDeg - ryClamped * 68.0 * dt))
                     rStickFollowPitchHoldSec = 3.5
                 } else if rStickFollowPitchActive {
                     rStickFollowPitchHoldSec = max(0.0, rStickFollowPitchHoldSec - dt * (isStationary ? 1.0 : 2.5))
-                    let goodHorizonConf = (finalState.vHor >= 12.0 && finalState.vHor <= 105.0 && roadCells >= 120 && cleanTopdownProb < 0.45)
+                    let goodHorizonConf = (!closeWallFakeNadir && finalState.vHor >= 12.0 && finalState.vHor <= 105.0 && roadCells >= 120 && cleanTopdownProb < 0.45)
                     if goodHorizonConf && (!isStationary || rStickFollowPitchHoldSec <= 0.0) {
                         let alpha = min(0.06, dt * 1.2)
-                        rStickFollowPitchDeg = max(-65.0, min(15.0, rStickFollowPitchDeg + (resolvedPitchDeg - rStickFollowPitchDeg) * alpha))
-                        if abs(rStickFollowPitchDeg - resolvedPitchDeg) < 0.25 {
+                        rStickFollowPitchDeg = max(-65.0, min(15.0, rStickFollowPitchDeg + (effectiveResolvedPitchDeg - rStickFollowPitchDeg) * alpha))
+                        if abs(rStickFollowPitchDeg - effectiveResolvedPitchDeg) < 0.25 {
                             rStickFollowPitchActive = false
                         }
-                    } else if resolvedPitchDeg < rStickFollowPitchDeg {
+                    } else if !closeWallFakeNadir && effectiveResolvedPitchDeg < rStickFollowPitchDeg {
                         let alpha = min(0.06, dt * 1.2)
-                        rStickFollowPitchDeg = max(-65.0, min(15.0, rStickFollowPitchDeg + (resolvedPitchDeg - rStickFollowPitchDeg) * alpha))
+                        rStickFollowPitchDeg = max(-65.0, min(15.0, rStickFollowPitchDeg + (effectiveResolvedPitchDeg - rStickFollowPitchDeg) * alpha))
                     }
                 } else {
-                    rStickFollowPitchDeg = max(-65.0, min(15.0, resolvedPitchDeg))
+                    rStickFollowPitchDeg = max(-65.0, min(15.0, effectiveResolvedPitchDeg))
                 }
-                let exportedPitchDeg = rStickFollowPitchActive ? rStickFollowPitchDeg : resolvedPitchDeg
-                let topDownActiveNow = (exportedPitchDeg <= -25.0) || (cleanTopdownProb >= 0.55)
+                let exportedPitchDeg = rStickFollowPitchActive ? rStickFollowPitchDeg : effectiveResolvedPitchDeg
+                let topDownActiveNow = !closeWallFakeNadir && ((exportedPitchDeg <= -25.0) || (cleanTopdownProb >= 0.55 && !closeWallOccluded && exportedPitchDeg <= -15.0))
 
                 let cBase = cCompact.contents().assumingMemoryBound(to: UInt8.self)
                 var compactCopy = Array(UnsafeBufferPointer(start: cBase, count: Self.gridCells))
@@ -8278,7 +8312,7 @@ public final class V3MetalBEVOccupancySensor: @unchecked Sendable {
                     waterCells: waterCells,
                     bevGpuMs: wallMs,
                     wallPinZeroMotion: isStationary,
-                    vHorPx: Double(finalState.vHor),
+                    vHorPx: exportedVHorPx,
                     kScale: Double(finalState.kScale),
                     fwdArcClearM: fwdClear,
                     revArcClearM: revClear,

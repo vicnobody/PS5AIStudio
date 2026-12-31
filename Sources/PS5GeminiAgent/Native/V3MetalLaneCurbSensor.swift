@@ -151,7 +151,7 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
     public let redFrac: Double
     /// Stage-5.6.1: Fraction of this vehicle blob's `SemSeg Vehicle` pixels matching yellow heavy-equipment paint.
     public let yellowFrac: Double
-    /// Stage-5.6.1: True for box trucks, semis, buses, heavy vans (`heightFrac >= 0.30 || topY <= 0.34 || (area >= 0.08 && aspectRatio < 1.05)`).
+    /// Stage-5.6.1 + BEV V3.8q: True for box trucks, semis, buses, heavy vans (`heightFrac >= 0.30 || topY <= 0.34 || (heightFrac >= 0.22 && topY <= 0.40 && dist >= 0.45 && area >= 0.040) || (area >= 0.08 && aspectRatio < 1.05)`).
     public let isOversizedCommercial: Bool
     /// Stage-5.6.1: True for yellow bulldozers, forklifts, yellow tour boats (`yellowFrac >= 0.18`).
     public let isYellowHeavyEquip: Bool
@@ -195,7 +195,10 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
         self.aspectRatio = ar.isFinite ? max(0.0, min(10.0, ar)) : 1.5
         self.redFrac = redFrac.isFinite ? max(0.0, min(1.0, redFrac)) : 0.0
         self.yellowFrac = yellowFrac.isFinite ? max(0.0, min(1.0, yellowFrac)) : 0.0
-        let oversized = isOversizedCommercial ?? (self.heightFrac >= 0.30 || self.topY <= 0.34 || (self.area >= 0.08 && self.aspectRatio < 1.05))
+        let oversized = isOversizedCommercial ?? (self.heightFrac >= 0.30
+            || self.topY <= 0.34
+            || (self.heightFrac >= 0.22 && self.topY <= 0.40 && self.dist >= 0.45 && self.area >= 0.040)
+            || (self.area >= 0.08 && self.aspectRatio < 1.05))
         let yellowEq = isYellowHeavyEquip ?? (self.yellowFrac >= 0.18)
         let ownRed = isOwnRedSuvRisk ?? (self.redFrac >= 0.18 && (self.aspectRatio < 1.45 || self.heightFrac >= 0.20))
         self.isOversizedCommercial = oversized
@@ -1377,14 +1380,26 @@ public struct V3TrafficTracker: Sendable {
             }
             let meanXNorm = (Double(sumX) / Double(count) + 0.5) * invGW
             let meanYNorm = (Double(sumY) / Double(count) + 0.5) * invGH
+            let bW = max(0.0, min(1.0, Double(maxX - minX + 1) * invGW))
+            let bH = max(0.0, min(1.0, Double(maxY - minY + 1) * invGH))
+            let bTopY = max(0.0, min(1.0, Double(minY) * invGH))
+            let bDist = max(0.0, min(1.0, 1.0 - p85Near))
+            let bArea = max(0.0, min(1.0, Double(count) / Double(Self.blobGridCount)))
+            let bAspect = bH > 1e-4 ? (bW * 16.0) / (bH * 9.0) : 1.5
+            // BEV V3.8q (#2893 P0 #2): Reject phantom loading-dock horizontal corrugated strips (`aspectRatio > 3.0`),
+            // narrow vertical door-jamb / wall slivers (`aspectRatio < 0.55 && area < 0.025`), and bottom-edge corner
+            // slivers (`topY >= 0.72 && dist <= 0.10 && area < 0.025`) BEFORE top-6 selection & `parkedCarTarget`!
+            if bAspect > 3.0 || (bAspect < 0.55 && bArea < 0.025) || (bTopY >= 0.72 && bDist <= 0.10 && bArea < 0.025) {
+                continue
+            }
             rawBlobs.append(RawBlob(
                 cx: max(-1.0, min(1.0, (meanXNorm - 0.5) * 2.0)),
                 cy: max(0.0, min(1.0, meanYNorm)),
-                w: max(0.0, min(1.0, Double(maxX - minX + 1) * invGW)),
-                h: max(0.0, min(1.0, Double(maxY - minY + 1) * invGH)),
-                topY: max(0.0, min(1.0, Double(minY) * invGH)),
-                dist: max(0.0, min(1.0, 1.0 - p85Near)),
-                area: max(0.0, min(1.0, Double(count) / Double(Self.blobGridCount))),
+                w: bW,
+                h: bH,
+                topY: bTopY,
+                dist: bDist,
+                area: bArea,
                 redFrac: Double(redHits) / Double(count),
                 yellowFrac: Double(yellowHits) / Double(count)
             ))
@@ -1428,7 +1443,10 @@ public struct V3TrafficTracker: Sendable {
             }
             let isParked = (abs(relVx) < 0.18 && rb.area >= 0.008)
             let aspectRatio = rb.h > 1e-4 ? (rb.w * 16.0) / (rb.h * 9.0) : 1.5
-            let isOversizedCommercial = (rb.h >= 0.30 || rb.topY <= 0.34 || (rb.area >= 0.08 && aspectRatio < 1.05))
+            let isOversizedCommercial = (rb.h >= 0.30
+                || rb.topY <= 0.34
+                || (rb.h >= 0.22 && rb.topY <= 0.40 && rb.dist >= 0.45 && rb.area >= 0.040)
+                || (rb.area >= 0.08 && aspectRatio < 1.05))
             let isYellowHeavyEquip = (rb.yellowFrac >= 0.18)
             let isOwnRedSuvRisk = (rb.redFrac >= 0.18 && (aspectRatio < 1.45 || rb.h >= 0.20))
             let isSedanCandidate = !isOversizedCommercial && !isYellowHeavyEquip && !isOwnRedSuvRisk

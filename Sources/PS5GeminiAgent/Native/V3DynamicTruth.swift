@@ -275,6 +275,8 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
     private var menuExitGraceSec: Double = 0.0
     private var l2OnlyHoldSec: Double = 0.0
     private var prevSignedSpeedMps: Double = 0.0
+    private var lastValidPitchDeg: Double = 0.0
+    private var rawInVehicleStreakSec: Double = 0.0
     private var latest: V3DynamicTruth = .empty
 
     public init() {}
@@ -297,6 +299,8 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             menuExitGraceSec = 0.0
             l2OnlyHoldSec = 0.0
             prevSignedSpeedMps = 0.0
+            lastValidPitchDeg = 0.0
+            rawInVehicleStreakSec = 0.0
             latest = .empty
         }
     }
@@ -353,16 +357,29 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
             }
             let inMenuFadeGrace = (menuExitGraceSec > 0.0)
 
-            // 2. GPU-Refined Camera Pitch & Horizon Health (ignores single-frame `camPitchEst = -45°` false nadir under overpasses/walls!)
+            // 2. GPU-Refined Camera Pitch & Horizon Health (BEV V3.8k overpass + BEV V3.8q #2893 P0 #1 close-wall fake `-59°` nadir veto!):
+            // Facing a close concrete wall/pillar at eye level (`cd4 < 0.35 || clearC < 0.35 || bestClear < 2.2`) can collapse
+            // `bevVHor < -50` / `bevPitch < -25°` into a fake `-55°..-65°` nadir (`E334 c02 / d7b`). Hold & smoothly decay
+            // `lastValidPitchDeg` toward `0°` (clamped `[-12°, +8°]`) while preserving genuine open-floor top-down views!
             let validMetalHorizon = (bevVHor >= 18.0 && bevVHor <= 108.0)
             let overpassOrWallOccluded = (cd4 < 0.15) || (clearC < 0.15)
+            let closeWallFakeNadir = ((cd4 < 0.35) || (clearC < 0.35) || (bestClear < 2.2))
+                && (bevVHor < -50.0 || bevPitch < -25.0)
             let physPitchDeg: Double
-            if overpassOrWallOccluded || validMetalHorizon {
-                physPitchDeg = bevPitch
-            } else if cd4 >= 0.25 && rawPitch < -18.0 && bevPitch < -8.0 {
-                physPitchDeg = 0.65 * bevPitch + 0.35 * rawPitch
+            if closeWallFakeNadir {
+                lastValidPitchDeg = max(-12.0, min(8.0, lastValidPitchDeg * max(0.0, 1.0 - min(1.0, dt * 1.5))))
+                physPitchDeg = lastValidPitchDeg
             } else {
-                physPitchDeg = bevPitch
+                if overpassOrWallOccluded || validMetalHorizon {
+                    physPitchDeg = bevPitch
+                } else if cd4 >= 0.25 && rawPitch < -18.0 && bevPitch < -8.0 {
+                    physPitchDeg = 0.65 * bevPitch + 0.35 * rawPitch
+                } else {
+                    physPitchDeg = bevPitch
+                }
+                if validMetalHorizon && physPitchDeg >= -20.0 && physPitchDeg <= 15.0 {
+                    lastValidPitchDeg = 0.80 * lastValidPitchDeg + 0.20 * physPitchDeg
+                }
             }
             let physCameraHorizonOk = (physPitchDeg > -14.0 && physPitchDeg < 9.0 && skyF < 0.55)
 
@@ -423,12 +440,27 @@ public final class V3DynamicTruthRefiner: @unchecked Sendable {
                 ? (inp.isOnFootNpcPrompt && !curMovingNow && prevSpeedAbs < 1.5)
                 : inp.isOnFootNpcPrompt
             let hardOnFootVeto = (standingUnseatAllowed || npcPromptUnseatAllowed) && !verifiedHighSpeedDriving
-            let seatedEvidence = (inp.bevEgoMaskActiveCells >= 60)
-                || (lcVeh >= 0.08)
-                || (nearVehA >= 0.04)
-                || (inp.egoCarVisible && egoCov >= 0.35)
+            // BEV V3.8q (#2893 P1 #4): Guard fresh `!wasSeatedInGameplay` on-foot -> in-vehicle entry so a tiny alcove
+            // strip (`nearVehA >= 0.04` / `lcVeh >= 0.08`) with `egoMask == 0 && !egoCarVisible && egoCarCoverage < 0.25`
+            // (`E334 c03`: `egoCov=0.042..0.239`) NEVER latches `physSeatedInCar = true`!
+            if !isNonGameplay && !hardOnFootVeto && !strongWaterEntry && inp.s1State == .inVehicle {
+                rawInVehicleStreakSec += dt
+            } else {
+                rawInVehicleStreakSec = 0.0
+            }
+            let freshSeatedEvidence = (inp.bevEgoMaskActiveCells >= 60)
+                || inp.egoCarVisible
+                || (egoCov >= 0.25)
                 || physEngineActive
-                || (wasSeatedInGameplay && pFoot < 0.65)
+                || (rawInVehicleStreakSec >= 0.35 && nearVehA >= 0.12)
+            let seatedEvidence = wasSeatedInGameplay
+                ? ((inp.bevEgoMaskActiveCells >= 60)
+                    || (lcVeh >= 0.08)
+                    || (nearVehA >= 0.04)
+                    || (inp.egoCarVisible && egoCov >= 0.35)
+                    || physEngineActive
+                    || (pFoot < 0.65))
+                : freshSeatedEvidence
             // BEV V3.8n (#2843/#2845 P0 #3) + BEV V3.8o (#2861/#2863 P0 #1):
             // Shaded dead-end alleys / dark vehicles drop SemSeg `egoCarCoverage` to 0.217..0.251 (even below
             // `egoCarVisible`'s 0.25 threshold) while protagonist remains seated in a running car (`!protagonistStandingVisible`).
