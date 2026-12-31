@@ -709,7 +709,8 @@ public struct V3BEV25cmGridFrame: Sendable {
             "staticConfirmFrames": snapshot.staticConfirmFrames,
             "minStaticClusterCells": snapshot.minStaticClusterCells,
             "grid112x64Base64": base64Grid112x64(),
-            "parallaxMaskBase64": Data(parallaxMask112x64).base64EncodedString()
+            "parallaxMaskBase64": Data(parallaxMask112x64).base64EncodedString(),
+            "voxelZMask112x64Base64": Data(voxelZMask112x64).base64EncodedString()
         ]
         if !slim {
             out["grid48x48Base64"] = base64Grid()

@@ -523,6 +523,38 @@ final class SharpDepthM4V2SidecarTests: XCTestCase {
         XCTAssertEqual(foStats.ceilingSuppressedCells, 1, "Floating FlashOcc ghost over confirmed open SharpDepth corridor MUST be suppressed")
         XCTAssertEqual(compact[rGhost * 64 + cGhost], 10, "Suppressed FlashOcc ceiling ghost cell MUST remain open road (10)")
         XCTAssertEqual(compact[rRealCar * 64 + cRealCar], FlashOccM4Sidecar.codeParkedCar, "Corroborated real FlashOcc car MUST be preserved")
+
+        // 3d) `/api/v3/bev25cm` true 8-bit `voxelZMask112x64Base64` export contract (`#3059`):
+        // Verify BOTH slim=true & slim=false export exact 9,560-char Base64 -> 7,168 raw bytes matching `voxelZMask112x64`
+        // (preserving obstacle bins `0x3E` and floating overhead bits `0xC0` byte-for-byte!).
+        var testZMask = [UInt8](repeating: 0, count: V3MetalBEVOccupancySensor.gridCells)
+        testZMask[rRealCar * 64 + cRealCar] = 0x3E // bins 1..5 obstacle column
+        testZMask[rGhost * 64 + cGhost] = 0xC0     // bins 6..7 floating overhead slab
+        testZMask[0] = 0xFE                        // road + wall + overhead combined bitmask
+        let zMaskFrame = V3BEV25cmGridFrame(
+            snapshot: lastSnap,
+            compactCells112x64: compact,
+            voxelZMask112x64: testZMask,
+            parallaxMask112x64: parZero,
+            timestampSec: 200.05
+        )
+        for isSlim in [true, false] {
+            let ep = zMaskFrame.toEndpointDictionary(slim: isSlim)
+            let b64 = ep["voxelZMask112x64Base64"] as? String
+            XCTAssertNotNil(b64, "toEndpointDictionary(slim:\(isSlim)) MUST export voxelZMask112x64Base64!")
+            XCTAssertEqual(b64?.count, 9560, "7,168 raw zMask bytes MUST base64-encode to exact 9,560 chars!")
+            let decoded = b64.flatMap { Data(base64Encoded: $0) }
+            XCTAssertEqual(decoded?.count, V3MetalBEVOccupancySensor.gridCells, "Decoded voxelZMask112x64 MUST be exact 7,168 bytes (112x64)!")
+            XCTAssertEqual(decoded.map { [UInt8]($0) }, zMaskFrame.voxelZMask112x64,
+                           "Decoded voxelZMask112x64Base64 MUST match frame.voxelZMask112x64 byte-for-byte!")
+            XCTAssertEqual(decoded?[rRealCar * 64 + cRealCar], 0x3E, "Obstacle bits 0x3E MUST round-trip cleanly!")
+            XCTAssertEqual(decoded?[rGhost * 64 + cGhost], 0xC0, "Overhead bits 0xC0 MUST round-trip cleanly!")
+        }
+        // Also verify live Metal BEV grid frame's `toEndpointDictionary(slim: true)` exports non-empty 7,168-byte zMask
+        let liveEp = frame.toEndpointDictionary(slim: true)
+        let liveB64 = liveEp["voxelZMask112x64Base64"] as? String
+        XCTAssertEqual(liveB64?.count, 9560)
+        XCTAssertEqual(liveB64.flatMap { Data(base64Encoded: $0) }.map { [UInt8]($0) }, frame.voxelZMask112x64)
     }
 
     // MARK: - 4. End-to-End Hybrid Fusion GPU P95 <= 2.15ms, Fallback Toggle & `perceptionRunning == false` 0 Hz Gate
