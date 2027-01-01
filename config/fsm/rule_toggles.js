@@ -5601,6 +5601,7 @@
       t === "bold_stuck_reverse" ||
       t === "bold_stuck_turnout" ||
       t === "bold_quay_cliff_rev" ||
+      t === "global_exit_guard_veto_rev" ||
       t.indexOf("ego_stuck_rev") >= 0 ||
       t.indexOf("bumper_unstuck") >= 0 ||
       t.indexOf("mpc_gentle_reverse") >= 0 ||
@@ -5683,6 +5684,8 @@
       t.indexOf("cruise_floor") >= 0 ||
       t.indexOf("v230_") >= 0 ||
       t === "palm_seated_crank_probe" ||
+      t === "global_exit_guard_veto_drive" ||
+      t === "global_exit_guard_veto_hold" ||
       st === "driving" ||
       sk === "opt_a_toggle_shield" ||
       sk === "unified_lattice_mpc"
@@ -5748,6 +5751,225 @@
   }
   let hfsmConsecZeroYieldEntries = 0;
 
+  // ===========================================================================
+  // FSM v234a Structural Fix #1 (#3293 — Single Centralized Global Vehicle-Exit
+  // (`△`) Choke-Point): Intercepts EVERY yielded action across ALL 18/18 skills
+  // via `wrapSkillForHfsm` (ZERO edits to `static_guards.js` or Swift!).
+  // Unconditionally strips `"triangle"` and converts to a K6-clean, BEV-CBF-safe
+  // `0.000% r2+l2` escape action whenever seated in an upright, healthy, running,
+  // sellable, dry-land car (except authorized unsellable/own-car/water/flip/dead
+  // exits, 360°-boxed / off-road compound pins, or `>= 45.0s` continuous zero-motion
+  // when `!isWanted`).
+  // ===========================================================================
+  if (!Number.isFinite(Number(globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__))) {
+    globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 0.0;
+  }
+  if (!Number.isFinite(Number(globalThis.__FSM_EXIT_GUARD_VETO_COUNT__))) {
+    globalThis.__FSM_EXIT_GUARD_VETO_COUNT__ = 0;
+  }
+  let exitGuardLastProcessedAct = null;
+  let exitGuardAltSign = 1;
+
+  const AUTHORIZED_VEHICLE_EXIT_TAGS = {
+    own_car_or_nonsedan_bailout: true,
+    unsellable_commercial_bailout: true,
+    bicycle_dismount_bailout: true,
+    moto_trap_dismount_tri: true,
+    splitbrain_unseated_cab_bailout_tri: true,
+    boat_minimap_abandon: true,
+    paynspray_rejected_exit: true,
+    anti_theft_ev_tri_exit: true,
+    wrecked_car_tri_exit: true,
+    stuck_5c6_flip_bailout: true,
+    vehicle_flipped_bailout: true,
+    door_lockpick_dismount: true,
+    steal_post_break_board_tri: true,
+  };
+
+  function isAuthorizedVehicleExitTag(rawTag) {
+    const clean = String(rawTag || "").replace(/^(pos|neg):/, "");
+    if (AUTHORIZED_VEHICLE_EXIT_TAGS[clean]) return true;
+    if (
+      clean.indexOf("sinking") >= 0 ||
+      clean.indexOf("flooded") >= 0 ||
+      clean.indexOf("water") >= 0 ||
+      clean.indexOf("boat") >= 0 ||
+      clean.indexOf("unsellable") >= 0 ||
+      clean.indexOf("own_car") >= 0 ||
+      clean.indexOf("own_red") >= 0 ||
+      clean.indexOf("nonsedan") >= 0 ||
+      clean.indexOf("bicycle_dismount") >= 0 ||
+      clean.indexOf("flip_bailout") >= 0 ||
+      clean.indexOf("flipped_bailout") >= 0 ||
+      clean.indexOf("flipped_car_bailout") >= 0
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function enforceGlobalVehicleExitChokePoint(act, obs) {
+    if (!act || typeof act !== "object" || act === exitGuardLastProcessedAct) return false;
+    exitGuardLastProcessedAct = act;
+    if (!obs || typeof obs !== "object") return false;
+    const s1Eg = String(obs.s1 || obs.s1State || "on_foot");
+    const dtEg = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+    const isMenuMapCut = (s1Eg === "menu" || s1Eg === "map" || s1Eg === "cutscene");
+    const tickDtEg = clamp(
+      (obs.dt !== undefined && obs.dt !== null && Number.isFinite(Number(obs.dt))) ? Number(obs.dt) : 0.033,
+      0.005,
+      0.15
+    );
+    const hasMmEg = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+    const mmEg = hasMmEg ? Number(obs.minimapDiff) : 0.0;
+    const spdEg = (dtEg && Number.isFinite(Number(dtEg.physSpeedMps))) ? Number(dtEg.physSpeedMps) : 0.0;
+    if (!isMenuMapCut) {
+      if (dtEg !== null && dtEg.physSeatedInCar === true && s1Eg !== "loading" && s1Eg !== "in_water") {
+        const movingNowEg = Boolean(dtEg.physMoving === true || spdEg >= 0.5 || (hasMmEg && mmEg >= 1.5));
+        if (movingNowEg) {
+          globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 0.0;
+        } else {
+          globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = (Number(globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__) || 0.0) + tickDtEg;
+        }
+      } else {
+        globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 0.0;
+      }
+    }
+
+    if (!Array.isArray(act.buttons) || act.buttons.indexOf("triangle") < 0) return false;
+    if (isMenuMapCut || s1Eg === "loading") return false;
+    if (act.allowVehicleExit === true) return false;
+    const rawTagEg = String(act.tag || "");
+    const cleanTagEg = rawTagEg.replace(/^(pos|neg):/, "");
+    if (isAuthorizedVehicleExitTag(rawTagEg)) return false;
+
+    // Require explicit Metal `dynamicTruth` confirming Jason is seated inside a vehicle (or freshly post-Map
+    // in a running car without standing protagonist) — preserves all exterior door boarding & legacy pre-DT tests!
+    if (dtEg === null) return false;
+    const seatedInCarEg = Boolean(
+      dtEg.physSeatedInCar === true ||
+      (
+        Number(globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__) > 0.0 &&
+        obs.protagonistStandingVisible !== true &&
+        dtEg.physEngineActive === true
+      )
+    );
+    if (!seatedInCarEg) return false;
+
+    // Always permit legitimate hazard exits: sinking/water, flipped/beached (`|pitch|>=18°`), or dead/unignited engine!
+    const wfEg = (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac))) ? Number(obs.waterFrac) : 0.0;
+    if (s1Eg === "in_water" || dtEg.physInWater === true || wfEg >= 0.25) return false;
+    const bevEg = (obs.bev && typeof obs.bev === "object")
+      ? obs.bev
+      : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
+    const rollEg = Number(obs.rollDeg);
+    const pitchEg = (bevEg && Number.isFinite(Number(bevEg.pitchDeg)))
+      ? Number(bevEg.pitchDeg)
+      : (Number.isFinite(Number(dtEg.physPitchDeg)) ? Number(dtEg.physPitchDeg) : Number(obs.pitchDeg));
+    if (
+      dtEg.physFlipped === true ||
+      obs.vehicleFlipped === true ||
+      (Number.isFinite(rollEg) && Math.abs(rollEg) >= 60.0) ||
+      (Number.isFinite(pitchEg) && Math.abs(pitchEg) >= 18.0)
+    ) {
+      return false;
+    }
+    const deadSecEg = Number.isFinite(Number(dtEg.physDeadEngineSec)) ? Number(dtEg.physDeadEngineSec) : 0.0;
+    if (dtEg.physEngineActive !== true || deadSecEg >= 1.0) return false;
+
+    // Upright, healthy, running, sellable, dry-land car! Evaluate the 4 universal anti-suicide rules:
+    const isExplicitBailTag = Boolean(
+      cleanTagEg.indexOf("bailout") >= 0 ||
+      cleanTagEg.indexOf("abandon") >= 0 ||
+      cleanTagEg.indexOf("exit") >= 0
+    );
+    const movingEg = Boolean(dtEg.physMoving === true || spdEg >= 1.0 || (hasMmEg && mmEg >= 1.5));
+    const fastMovingEg = Boolean(spdEg >= 2.2 || (hasMmEg && mmEg >= 2.5));
+    const wantedEg = Boolean(
+      obs.isWanted === true ||
+      Number(obs.wantedLevel) > 0 ||
+      (Array.isArray(obs.s1ActiveStates) && obs.s1ActiveStates.indexOf("is_wanted") >= 0) ||
+      Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) > 0.0
+    );
+    // Authorized anti-livelock exhausted bailout (`exitGuardAllowExhausted`) is ONLY honored when NOT wanted & NOT fast-moving!
+    if (act.exitGuardAllowExhausted === true && !wantedEg && !fastMovingEg) return false;
+    let maxFwdEg = Number.isFinite(Number(dtEg.physBestClearM)) ? Number(dtEg.physBestClearM) : 0.0;
+    if (bevEg && Array.isArray(bevEg.fwdArcClearM) && bevEg.fwdArcClearM.length >= 7) {
+      maxFwdEg = 0.0;
+      for (let fi = 0; fi < 7; fi++) {
+        const fv = Number(bevEg.fwdArcClearM[fi]);
+        if (Number.isFinite(fv) && fv > maxFwdEg) maxFwdEg = fv;
+      }
+    } else if (bevEg && Number.isFinite(Number(bevEg.bestFwdClearM))) {
+      maxFwdEg = Number(bevEg.bestFwdClearM);
+    }
+    let maxRevEg = 0.0;
+    if (bevEg && Array.isArray(bevEg.revArcClearM) && bevEg.revArcClearM.length >= 3) {
+      for (let ri = 0; ri < 3; ri++) {
+        const rv = Number(bevEg.revArcClearM[ri]);
+        if (Number.isFinite(rv) && rv > maxRevEg) maxRevEg = rv;
+      }
+    } else if (bevEg && Number.isFinite(Number(bevEg.bestRevClearM))) {
+      maxRevEg = Number(bevEg.bestRevClearM);
+    }
+    const hasRfEg = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+    const rfEg = hasRfEg ? Number(obs.roadFrac) : 1.0;
+    const openFwdEg = maxFwdEg >= 3.5;
+    const openRearPavedEg = Boolean(maxRevEg >= 2.5 && (!hasRfEg || rfEg >= 0.28));
+    const zeroMotSecEg = Number(globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__) || 0.0;
+
+    const shouldBlockExit = Boolean(
+      !isExplicitBailTag || // Rule 1: accidental non-bailout `△` (e.g. `steal_hold_tri`) while seated in running car!
+      movingEg ||           // Rule 2: NEVER jump out of a moving car (`spd>=1.0`, `physMoving`, or `mm>=1.5`)!
+      wantedEg ||           // Rule 3: NEVER step out of an upright running car into arresting cops!
+      ((openFwdEg || openRearPavedEg) && zeroMotSecEg < 45.0) // Rule 4: open-front / paved open-rear `< 45s` wedge!
+    );
+    if (!shouldBlockExit) return false;
+
+    // BLOCK & CONVERT to strictly K6-safe (`buttons:[]`), BEV-CBF-safe, 0.000% r2+l2 escape control!
+    globalThis.__FSM_EXIT_GUARD_VETO_COUNT__ = (Number(globalThis.__FSM_EXIT_GUARD_VETO_COUNT__) || 0) + 1;
+    exitGuardAltSign = -exitGuardAltSign;
+    const l5Eg = Boolean(bevEg && bevEg.l5ContactLocked === true);
+    const cmdBlkCloseEg = Boolean(bevEg && bevEg.cmdArcBlocked === true && Number.isFinite(Number(bevEg.cmdArcClearM)) && Number(bevEg.cmdArcClearM) <= 2.25);
+    const openSteerEg = Number.isFinite(Number(dtEg.physBestOpenSteer))
+      ? clamp(Number(dtEg.physBestOpenSteer), -0.75, 0.75)
+      : (bevEg && Number.isFinite(Number(bevEg.bestArcSteer)) ? clamp(Number(bevEg.bestArcSteer), -0.75, 0.75) : 0.0);
+    act.buttons = [];
+    act.ly = 0;
+    act.rx = 0;
+    act.ry = 0;
+    act.stage = "driving";
+    act.exitGuardVetoed = true;
+    delete act.hfsm;
+    if (!l5Eg && !cmdBlkCloseEg && maxFwdEg >= 2.25 && (movingEg || openFwdEg)) {
+      act.lx = Number(openSteerEg.toFixed(4));
+      act.r2 = 0.38;
+      act.l2 = 0.0;
+      act.tag = "pos:global_exit_guard_veto_drive";
+    } else if (maxRevEg >= 1.5) {
+      act.lx = Number((exitGuardAltSign * 0.85).toFixed(4));
+      act.r2 = 0.0;
+      act.l2 = 0.58;
+      act.tag = "pos:global_exit_guard_veto_rev";
+    } else {
+      act.lx = Number((exitGuardAltSign * 0.85).toFixed(4));
+      act.r2 = 0.0;
+      act.l2 = 0.0;
+      act.tag = "pos:global_exit_guard_veto_hold";
+    }
+    return true;
+  }
+
+  globalThis.__FSM_GLOBAL_EXIT_GUARD__ = {
+    enforce: enforceGlobalVehicleExitChokePoint,
+    isAuthorizedExitTag: isAuthorizedVehicleExitTag,
+    reset: function () {
+      globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 0.0;
+      globalThis.__FSM_EXIT_GUARD_VETO_COUNT__ = 0;
+      exitGuardLastProcessedAct = null;
+    },
+  };
+
   function wrapSkillForHfsm(skillName, genFn) {
     if (typeof genFn !== "function" || genFn.__hfsmWrapped === true) return genFn;
     const wrapped = function* (ctx, cfg) {
@@ -5778,6 +6000,7 @@
         if (step.done) return step.value;
         const v = step.value;
         if (v && typeof v === "object") {
+          enforceGlobalVehicleExitChokePoint(v, ctx && ctx.obs);
           // If an inner skill or stampHfsm already classified & stamped this exact snapshot, skip re-classification
           // while ALWAYS recording O(1) tick/progress metrics exactly 1x per yielded action (Red-Team #2852 P1)!
           if (!v.hfsm || globalThis.__FSM_HFSM_STATE__ !== v.hfsm) {
@@ -5809,6 +6032,7 @@
         globalThis.__FSM_YIELD_SEQ__ = (Number(globalThis.__FSM_YIELD_SEQ__) || 0) + 1;
         sent = yield v;
         hfsmLastRecordedTickAct = null;
+        exitGuardLastProcessedAct = null;
       }
     };
     wrapped.__hfsmWrapped = true;

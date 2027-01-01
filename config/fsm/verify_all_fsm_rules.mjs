@@ -46269,6 +46269,243 @@ test("FSM v233i P0 (#3288 E374 c06 `151m` Red-Light Traffic-Sandwich & Final-`35
   }
 });
 
+test("FSM v234a Structural Fix #1 (#3293 Single Centralized Global Vehicle-Exit (`△`) Choke-Point in `rule_toggles.js`): (1) wraps ALL skills via `registerSkill`, accrues `__FSM_EXIT_GUARD_ZERO_MOTION_SEC__` strictly 1x/tick across nested generators, and unconditionally blocks + converts forbidden seated `△` (`steal_hold_tri`, moving 15 m/s, wanted cop box-in, paved open-rear `<45s`, post-Map grace, and adversarial `[\"triangle\",\"options\"]` + close `cmdArcBlocked<=2.25m`) into K6-clean (`buttons:[]`), BEV-CBF-safe `0% r2+l2` escape actions; (2) ALL 9 authorized exits (`>=45s` immobile `!wanted`, Iron Law #1/#2 tags incl. `own_red_suv_bailout_tri`, flipped/`|pitch|>=18°`, dead engine, sinking/water, 360°-boxed, dirt compound, exterior boarding, stopped exhausted anti-livelock) PASS untouched!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const G = h.sandbox.globalThis.__FSM_GLOBAL_EXIT_GUARD__;
+  assert.ok(G && typeof G.enforce === "function" && typeof G.reset === "function", "__FSM_GLOBAL_EXIT_GUARD__ must be exposed");
+
+  // Register adversarial rogue_tri_emitter + nested wrapper through registerSkill (wrapped by wrapSkillForHfsm!)
+  h.sandbox.registerSkill("rogue_tri_emitter", function* (ctx, cfg) {
+    const n = (cfg && cfg.ticks) || 1;
+    for (let i = 0; i < n; i++) {
+      yield Object.assign({
+        lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+        buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri",
+      }, (cfg && cfg.actPatch) || {});
+    }
+    return { ok: true };
+  });
+  h.sandbox.registerSkill("rogue_nested_outer", function* (ctx, cfg) {
+    return yield* ctx.call("rogue_tri_emitter", cfg);
+  });
+
+  const runSingle = (obsPatch, actPatch, preFn) => {
+    G.reset();
+    h.sandbox.globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = 0.0;
+    h.sandbox.globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0.0;
+    if (preFn) preFn(h.sandbox.globalThis);
+    h.start("rogue_tri_emitter", { ticks: 1, actPatch });
+    const r = h.tick(makeObs(Object.assign({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.45,
+      minimapDiff: 0.1, flowMagMean: 0.001, waterFrac: 0.0,
+      bev: { l5ContactLocked: false, pitchDeg: -1.5, bestFwdClearM: 7.5, fwdArcClearM: [6, 7, 7.5, 7.5, 7.5, 7, 6], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physBestClearM: 7.5, physBestOpenSteer: 0.2, physPitchDeg: -1.5, refinedS1: "in_vehicle" },
+    }, obsPatch || {})));
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `K6 mask leak on ${JSON.stringify(actPatch)}: ${JSON.stringify(r.flags.lastMaskedInputs)}`);
+    assert.ok(!(Number(r.action.r2 || 0) > 0.01 && Number(r.action.l2 || 0) > 0.01), "strict 0 r2+l2 violation!");
+    return r.action;
+  };
+
+  // (1a) Nested generator double-counting guard: 20 ticks x 0.05s = EXACTLY 1.00s (NOT 2.00s!)
+  G.reset();
+  h.start("rogue_nested_outer", { ticks: 20, actPatch: { buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" } });
+  for (let i = 0; i < 20; i++) {
+    h.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapDiff: 0.0,
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, refinedS1: "in_vehicle" },
+    }));
+  }
+  const zNested = Number(h.sandbox.globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__);
+  assert.ok(Math.abs(zNested - 1.0) <= 0.02, `nested generator MUST increment zeroMotionSec 1x/tick (expected ~1.0s), got ${zNested}s`);
+
+  // (1b) 6 forbidden seated-car `△` emissions MUST ALL be stripped & converted cleanly!
+  const bAcc = runSingle({}, { tag: "steal_hold_tri" });
+  assert.ok(!bAcc.buttons.includes("triangle") && bAcc.exitGuardVetoed === true && bAcc.tag === "pos:global_exit_guard_veto_drive", `accidental steal_hold_tri must veto->drive, got ${JSON.stringify(bAcc)}`);
+
+  const bMov = runSingle({ minimapDiff: 18.0, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 15.0, physBestClearM: 9.0, physPitchDeg: -1.0 } }, { tag: "pos:dead_engine_bailout_tri", exitGuardAllowExhausted: true });
+  assert.ok(!bMov.buttons.includes("triangle") && bMov.exitGuardVetoed === true, `moving 15 m/s car MUST veto even if exitGuardAllowExhausted=true, got ${JSON.stringify(bMov)}`);
+
+  const bWant = runSingle({ isWanted: true, wantedLevel: 2, s1ActiveStates: ["is_in_vehicle", "is_wanted"], bev: { l5ContactLocked: true, pitchDeg: -2.0, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] } }, { tag: "pos:abandon_stubborn_car_exit", exitGuardAllowExhausted: true }, (g) => { g.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 60.0; });
+  assert.ok(!bWant.buttons.includes("triangle") && bWant.exitGuardVetoed === true && bWant.tag === "pos:global_exit_guard_veto_rev" && bWant.hfsm && bWant.hfsm.code === "5c-4", `wanted cop box-in MUST veto even at 60s + exhausted, got ${JSON.stringify(bWant)}`);
+
+  const bPaved = runSingle({ roadFrac: 0.45, bev: { l5ContactLocked: true, pitchDeg: -2.0, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] } }, { tag: "pos:dead_engine_bailout_tri" }, (g) => { g.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 12.0; });
+  assert.ok(!bPaved.buttons.includes("triangle") && bPaved.exitGuardVetoed === true && bPaved.tag === "pos:global_exit_guard_veto_rev", `paved open-rear <45s MUST veto->rev, got ${JSON.stringify(bPaved)}`);
+
+  const bPostMap = runSingle({ protagonistStandingVisible: false, dynamicTruth: { physSeatedInCar: false, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 8.0, physPitchDeg: -2.0 } }, { tag: "steal_hold_tri" }, (g) => { g.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = 4.0; });
+  assert.ok(!bPostMap.buttons.includes("triangle") && bPostMap.exitGuardVetoed === true, `post-Map grace MUST veto premature steal_hold_tri, got ${JSON.stringify(bPostMap)}`);
+
+  const bAdv = runSingle({ bev: { l5ContactLocked: false, cmdArcBlocked: true, cmdArcClearM: 1.5, pitchDeg: -1.0, bestFwdClearM: 5.0, fwdArcClearM: [5, 1.5, 1.5, 1.5, 1.5, 1.5, 5], bestRevClearM: 3.5, revArcClearM: [3.5, 3.5, 3.5] } }, { buttons: ["triangle", "options"], tag: "pos:dead_engine_bailout_tri" });
+  assert.ok(bAdv.buttons.length === 0 && bAdv.r2 === 0 && bAdv.exitGuardVetoed === true && bAdv.tag === "pos:global_exit_guard_veto_rev", `adversarial [triangle,options]+cmdBlk<=2.25 MUST clear all buttons & emit r2=0, got ${JSON.stringify(bAdv)}`);
+
+  // Upright running car MUST still block false overturned/escape_flipped tags (only genuine flip passes!)
+  const bFalseOv = runSingle({}, { tag: "pos:overturned_car_tri_exit" });
+  assert.ok(!bFalseOv.buttons.includes("triangle") && bFalseOv.exitGuardVetoed === true, `upright running car MUST still veto false overturned_car_tri_exit, got ${JSON.stringify(bFalseOv)}`);
+
+  // (2) ALL authorized exits MUST PASS untouched (`buttons.includes("triangle") && !exitGuardVetoed`)!
+  const authCases = [
+    ["zeroMotion>=45s", { bev: { l5ContactLocked: true, pitchDeg: -1.0, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] } }, { tag: "pos:dead_engine_bailout_tri" }, (g) => { g.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 45.5; }],
+    ["own_red_suv_tag", {}, { tag: "pos:own_red_suv_bailout_tri" }, null],
+    ["unsellable_tag", {}, { tag: "pos:unsellable_commercial_bailout_tri" }, null],
+    ["paynspray_rejected_tag", {}, { tag: "pos:paynspray_rejected_exit" }, null],
+    ["anti_theft_ev_tag", {}, { tag: "pos:anti_theft_ev_tri_exit" }, null],
+    ["wrecked_car_tag", {}, { tag: "pos:wrecked_car_tri_exit" }, null],
+    ["moto_dismount_tag", {}, { tag: "pos:moto_trap_dismount_tri" }, null],
+    ["flipped_pitch20", { bev: { pitchDeg: -20.0, bestFwdClearM: 5.0, bestRevClearM: 4.0 }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physPitchDeg: -20.0 } }, { tag: "pos:dead_engine_bailout_tri" }, null],
+    ["dead_engine", { engineRunning: false, dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physDeadEngineSec: 2.5, physMoving: false, physSpeedMps: 0.0, physPitchDeg: -1.0 } }, { tag: "pos:dead_engine_bailout_tri" }, null],
+    ["sinking_water", { waterFrac: 0.35 }, { tag: "pos:dead_engine_bailout_tri" }, null],
+    ["boxed_360", { bev: { l5ContactLocked: true, pitchDeg: -1.0, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 0.8, revArcClearM: [0.8, 0.8, 0.8] } }, { tag: "pos:dead_engine_bailout_tri" }, null],
+    ["dirt_compound", { roadFrac: 0.14, bev: { l5ContactLocked: true, pitchDeg: -1.0, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] } }, { tag: "pos:dead_engine_bailout_tri" }, null],
+    ["exterior_boarding", { s1: "on_foot", dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0 } }, { tag: "steal_hold_tri" }, null],
+    ["stopped_exhausted", { minimapDiff: 1.0, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 1.5, physPitchDeg: -1.0 } }, { tag: "pos:dead_engine_bailout_tri", exitGuardAllowExhausted: true }, null],
+  ];
+  for (const [label, op, ap, pf] of authCases) {
+    const a = runSingle(op, ap, pf);
+    assert.ok(a.buttons.includes("triangle") && a.exitGuardVetoed !== true, `authorized exit "${label}" MUST pass untouched, got ${JSON.stringify(a)}`);
+  }
+
+  // (3) Red-Team R1 P1 #2: `bActCy` paved bounce bailout (`roadFrac=0.45, rev=[4,4,4], zeroMotionSec<45s`) stamps
+  //     `exitGuardAllowExhausted=true` so compound-bounce livelock inside a paved lot exits cleanly via `bActCy` (`courtyardBailout=true`)!
+  {
+    const hCy = createHost({ matcher: () => 0.0 });
+    hCy.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hCy.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 0, triedPlaybooks: [], openIntersectionVetoCount: 0,
+      clockSec: 50.0, lastHealthyMovingClockSec: 30.0, lastMm4MoveClockSec: 30.0,
+      compoundRevEvents: [
+        { t: 5.0, distM: 1230 }, { t: 10.0, distM: 1228 }, { t: 15.0, distM: 1225 }, { t: 20.0, distM: 1229 },
+        { t: 25.0, distM: 1224 }, { t: 30.0, distM: 1226 }, { t: 35.0, distM: 1222 },
+      ],
+      compoundStoppedSec: 1.5, compoundCruiseCleanSec: 0.0, compoundFastAsphaltSec: 0.0,
+    };
+    hCy.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: false,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let cyTri = 0, cyRes = null;
+    for (let k = 0; k < 55; k++) {
+      const r = hCy.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.45,
+        motion: 0.1, minimapDiff: 0.2, flowMagMean: 0.001, minimapGpsConf: 1.0, gpsDetected: true,
+        v3LiveOCRSample: ["1.21 公里"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.5, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physStuckSec: 2.4, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -0.5, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { cyRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01));
+      if (r.action.tag === "pos:dead_engine_bailout_tri" && (r.action.buttons || []).includes("triangle")) cyTri++;
+    }
+    assert.ok(cyTri >= 4 && cyRes && cyRes.courtyardBailout === true && cyRes.compoundBounceBailout === true,
+      `bActCy paved compound-bounce bailout MUST pass choke-point with >=4 triangle ticks, got tri=${cyTri} res=${JSON.stringify(cyRes)}`);
+  }
+});
+
+test("FSM v234a Structural Fix #2 (#3293 E375 c04 Overpass Dynamic-Traffic TTC Avoidance & Closing-Arc Throttle Modulation in Stage `5a`): (1) oncoming van closing in right lane (`minTtcSec=1.70, arcs=[6.25,4.75,5.25,6.75,3.0,2.75,2.75], gps nav=+0.45`) steers decisively left of threat (`lx <= 0.32`) and feathers throttle (`0.34 <= r2 <= 0.40`, `0% r2+l2`); (2) high-speed closing chosen arc (`spd=14.0, arc=3.5m`) feathers throttle cleanly; (3) negative control: clear open highway (`minTtcSec=99, arcs=[10..12]`) preserves full crisp cruise (`r2 >= 0.58`, `0` false braking/swerve)!", () => {
+  const mkDriveHost = () => {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    h.start("opt_a_toggle_shield", {
+      durationSec: 6.0, exitOnStateChange: false, exitOnK3: false,
+      vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    return h;
+  };
+
+  // (1) E375 c04[247] oncoming van in right lane (`ttc=1.70`, right arcs `2.75..3.0m`, center arc `6.75m`, GPS turning right `+0.45`)
+  //     Compare directly against `ttc=99` no-threat baseline on the exact same geometry: MUST steer left of threat AND feather throttle!
+  {
+    const runTtcCase = (ttcVal) => {
+      const h = mkDriveHost();
+      let lastAct = null;
+      for (let i = 0; i < 6; i++) {
+        const r = h.tick(makeObs({
+          dt: 0.033, s1: "in_vehicle", engineRunning: true, roadFrac: 0.55,
+          motion: 8.0, minimapDiff: 9.0, flowMagMean: 0.03, minimapGpsConf: 1.0, gpsDetected: true,
+          minimapNavSteer: 0.48, minimapNearSteer: 0.48, minimapFarSteer: 0.55,
+          route: { active: true, steer4: [0.48, 0.52, 0.65, 0.55], destInMinimap: false, destDistNorm: 0.85 },
+          traffic: { egoCarVisible: true, egoCarCoverage: 0.65, frontNearestDist: 99.0 },
+          bev: { l5ContactLocked: false, pitchDeg: 1.2, minTtcSec: ttcVal, bestFwdClearM: 6.75, bestArcSteer: 0.34, fwdArcClearM: [6.25, 4.75, 5.25, 6.75, 3.0, 2.75, 2.75], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+          dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 11.0, physBestClearM: 6.75, physBestOpenSteer: 0.34, physPitchDeg: 1.2, refinedS1: "in_vehicle" },
+        }));
+        assert.equal(r.flags.lastMaskedInputs.length, 0);
+        assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01));
+        lastAct = r.action;
+      }
+      return lastAct;
+    };
+    const actThreat = runTtcCase(1.70);
+    const actBase = runTtcCase(99.0);
+    assert.ok(actThreat && actBase && actThreat.lx <= 0.20 && actBase.lx >= 0.35 && actThreat.lx <= actBase.lx - 0.25 && actThreat.r2 >= 0.34 && actThreat.r2 <= 0.44,
+      `oncoming van TTC=1.70s right-lane threat MUST steer decisively left of threat into 6.75m center lane, got threat=(${actThreat && actThreat.lx},${actThreat && actThreat.r2}) base=(${actBase && actBase.lx},${actBase && actBase.r2})`);
+
+    // Pure TTC throttle feathering on symmetric 6.5m road (`ttc=1.70` vs `ttc=99.0`)
+    const runSymTtc = (ttcVal) => {
+      const h = mkDriveHost();
+      let lastAct = null;
+      for (let i = 0; i < 4; i++) {
+        const r = h.tick(makeObs({
+          dt: 0.033, s1: "in_vehicle", engineRunning: true, roadFrac: 0.55,
+          motion: 8.0, minimapDiff: 9.0, flowMagMean: 0.03, minimapGpsConf: 1.0, gpsDetected: true,
+          minimapNavSteer: 0.0, minimapNearSteer: 0.0, minimapFarSteer: 0.0,
+          route: { active: true, steer4: [0, 0, 0, 0], destInMinimap: false, destDistNorm: 0.85 },
+          traffic: { egoCarVisible: true, egoCarCoverage: 0.65, frontNearestDist: 99.0 },
+          bev: { l5ContactLocked: false, pitchDeg: 0.5, minTtcSec: ttcVal, bestFwdClearM: 6.5, bestArcSteer: 0.0, fwdArcClearM: [6.5, 6.5, 6.5, 6.5, 6.5, 6.5, 6.5], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+          dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 9.0, physBestClearM: 6.5, physBestOpenSteer: 0.0, physPitchDeg: 0.5, refinedS1: "in_vehicle" },
+        }));
+        lastAct = r.action;
+      }
+      return lastAct;
+    };
+    const symThreat = runSymTtc(1.70);
+    const symBase = runSymTtc(99.0);
+    assert.ok(symThreat && symBase && symThreat.r2 >= 0.34 && symThreat.r2 <= symBase.r2 - 0.06,
+      `TTC=1.70s MUST feather throttle strictly below ttc=99 baseline, got threat=${symThreat && symThreat.r2} vs base=${symBase && symBase.r2}`);
+  }
+
+  // (2) High-speed closing chosen arc (`spd=14.0, ttc=99, center arc=3.5m`) -> feathers throttle cleanly!
+  {
+    const h = mkDriveHost();
+    let act2 = null;
+    for (let i = 0; i < 4; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.033, s1: "in_vehicle", engineRunning: true, roadFrac: 0.55,
+        motion: 10.0, minimapDiff: 12.0, flowMagMean: 0.04, minimapGpsConf: 1.0, gpsDetected: true,
+        route: { active: true, steer4: [0.0, 0.0, 0.0, 0.0], destInMinimap: false, destDistNorm: 0.85 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65, frontNearestDist: 99.0 },
+        bev: { l5ContactLocked: false, pitchDeg: 0.5, minTtcSec: 99.0, bestFwdClearM: 7.5, bestArcSteer: 0.0, fwdArcClearM: [7.5, 7.5, 3.5, 3.5, 3.5, 7.5, 7.5], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 14.0, physBestClearM: 7.5, physBestOpenSteer: 0.0, physPitchDeg: 0.5, refinedS1: "in_vehicle" },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      act2 = r.action;
+    }
+    assert.ok(act2 && act2.r2 >= 0.34 && act2.r2 <= 0.45,
+      `high-speed closing chosen arc (3.5m @ 14 m/s) MUST feather r2 <= 0.45, got r2=${act2 && act2.r2}`);
+  }
+
+  // (3) Negative control: clear open highway (`minTtcSec=99, arcs=[10..12]`) -> full crisp cruise (`r2 >= 0.58`, `|lx| <= 0.08`)!
+  {
+    const h = mkDriveHost();
+    let act3 = null;
+    for (let i = 0; i < 4; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.033, s1: "in_vehicle", engineRunning: true, roadFrac: 0.60,
+        motion: 10.0, minimapDiff: 12.0, flowMagMean: 0.04, minimapGpsConf: 1.0, gpsDetected: true,
+        route: { active: true, steer4: [0.0, 0.0, 0.0, 0.0], destInMinimap: false, destDistNorm: 0.85 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65, frontNearestDist: 99.0 },
+        bev: { l5ContactLocked: false, pitchDeg: 0.2, minTtcSec: 99.0, bestFwdClearM: 12.0, bestArcSteer: 0.0, fwdArcClearM: [10, 11, 12, 12, 12, 11, 10], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 14.0, physBestClearM: 12.0, physBestOpenSteer: 0.0, physPitchDeg: 0.2, refinedS1: "in_vehicle" },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      act3 = r.action;
+    }
+    assert.ok(act3 && act3.r2 >= 0.58 && Math.abs(act3.lx) <= 0.08,
+      `clear open highway MUST preserve full crisp cruise (r2>=0.58, |lx|<=0.08), got lx=${act3 && act3.lx} r2=${act3 && act3.r2}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

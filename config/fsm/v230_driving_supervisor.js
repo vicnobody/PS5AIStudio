@@ -4035,8 +4035,15 @@
             if (H_5c && typeof H_5c.setState === "function") {
               H_5c.setState("5d", bayShutterExhaustedTrig ? "6a_shutter_exhausted_bailout" : (compoundBounceLivelockNow ? "compound_bounce_livelock_bailout" : (barrier5bBothExhausted ? "5b_barrier_exhausted_bailout" : "stuck_3_rounds_failed_bailout")), ctx && ctx.stepCount);
             }
+            const allowExhaustedExit5 = Boolean(
+              bayShutterExhaustedTrig ||
+              compoundBounceLivelockNow ||
+              (stuckRouter.trafficSandwichVetoCount || 0) >= 4 ||
+              ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.2)
+            );
             for (let b5 = 0; b5 < 4 && elapsed < durationSec; b5++) {
               const bAct5 = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+              if (allowExhaustedExit5) bAct5.exitGuardAllowExhausted = true;
               if (H_5c) H_5c.stamp(bAct5, "5d");
               yield bAct5;
               elapsed += stepDt(ctx.obs);
@@ -4096,8 +4103,14 @@
                 if (H_5c && typeof H_5c.setState === "function") {
                   H_5c.setState("5d", compTrig4Bail ? "compound_bounce_livelock_bailout" : "courtyard_6_cycles_bailout", ctx && ctx.stepCount);
                 }
+                const allowExhaustedCy = Boolean(
+                  compTrig4Bail ||
+                  ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.2) ||
+                  (stuckRouter.trafficSandwichVetoCount || 0) >= 4
+                );
                 for (let bCy = 0; bCy < 4 && elapsed < durationSec; bCy++) {
                   const bActCy = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+                  if (allowExhaustedCy) bActCy.exitGuardAllowExhausted = true;
                   if (H_5c) H_5c.stamp(bActCy, "5d");
                   yield bActCy;
                   elapsed += stepDt(ctx.obs);
@@ -4801,7 +4814,7 @@
                 H_5c.setState("5d", "6a_shutter_exhausted_bailout", ctx && ctx.stepCount);
               }
               for (let bSh = 0; bSh < 4 && elapsed < durationSec; bSh++) {
-                const bActSh = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+                const bActSh = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri", exitGuardAllowExhausted: true };
                 if (H_5c) H_5c.stamp(bActSh, "5d");
                 yield bActSh;
                 elapsed += stepDt(ctx.obs);
@@ -5063,8 +5076,10 @@
               if (H_5c && typeof H_5c.setState === "function") {
                 H_5c.setState("5d", compoundBounceLivelockNow ? "compound_bounce_livelock_bailout" : "5b_barrier_exhausted_bailout", ctx && ctx.stepCount);
               }
+              const allowExhausted5b = Boolean(compoundBounceLivelockNow || ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.2));
               for (let b5b = 0; b5b < 4 && elapsed < durationSec; b5b++) {
                 const bAct5b = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+                if (allowExhausted5b) bAct5b.exitGuardAllowExhausted = true;
                 if (H_5c) H_5c.stamp(bAct5b, "5d");
                 yield bAct5b;
                 elapsed += stepDt(ctx.obs);
@@ -5122,8 +5137,14 @@
                   if (H_5c && typeof H_5c.setState === "function") {
                     H_5c.setState("5d", compBar4Bail ? "compound_bounce_livelock_bailout" : "courtyard_6_cycles_bailout", ctx && ctx.stepCount);
                   }
+                  const allowExhaustedCy2 = Boolean(
+                    compBar4Bail ||
+                    ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.2) ||
+                    (stuckRouter.trafficSandwichVetoCount || 0) >= 4
+                  );
                   for (let bCy2 = 0; bCy2 < 4 && elapsed < durationSec; bCy2++) {
                     const bActCy2 = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+                    if (allowExhaustedCy2) bActCy2.exitGuardAllowExhausted = true;
                     if (H_5c) H_5c.stamp(bActCy2, "5d");
                     yield bActCy2;
                     elapsed += stepDt(ctx.obs);
@@ -5313,6 +5334,37 @@
               }
             }
           }
+          // FSM v234a Structural Fix #2 (#3293 E375 c04 `772m` Overpass Oncoming-Van Collision Avoidance):
+          // Read BEV dynamic-vehicle `minTtcSec` & `tracks` AND chosen forward arc clearance inside Stage `5a`!
+          // When a closing dynamic vehicle (`minTtcSec <= 2.60s`) obstructs our planned arc (`chosenArc <= 4.5m`)
+          // while an adjacent forward lane `[1..5]` is decisively clearer (`>= chosenArc + 2.0m && >= 5.0m`), steer
+          // decisively into the open lane and smoothly feather throttle (`ttcFactor` / `chosenArcFactor`) while
+          // preserving the Stage `5a` `r2 ∈ [0.34, 0.68]` contract & leaving clear open roads 100% unchanged!
+          const minTtc5a = (bev && Number.isFinite(Number(bev.minTtcSec)) && Number(bev.minTtcSec) > 0.05)
+            ? Number(bev.minTtcSec)
+            : 99.0;
+          const ttcThreat5a = Boolean(!inFinalBayHomingBold && minTtc5a <= 2.60);
+          let chosenArcClr5a = 99.0;
+          if (fwdArcs5a) {
+            const chosenIdxPre5a = clamp(Math.round(((targetLxBold + 1.0) * 0.5) * 6.0), 0, 6);
+            chosenArcClr5a = readFinite(fwdArcs5a[chosenIdxPre5a], 99.0);
+            if (ttcThreat5a && chosenArcClr5a <= 4.5) {
+              let bestSafeIdx5a = -1;
+              let bestSafeClr5a = chosenArcClr5a;
+              for (let ai = 1; ai <= 5; ai++) {
+                const av = readFinite(fwdArcs5a[ai], 0.0);
+                if (av > bestSafeClr5a + 1e-6 || (Math.abs(av - bestSafeClr5a) <= 1e-6 && Math.abs(ai - 3) < Math.abs(bestSafeIdx5a - 3))) {
+                  bestSafeClr5a = av;
+                  bestSafeIdx5a = ai;
+                }
+              }
+              if (bestSafeIdx5a >= 0 && bestSafeClr5a >= 5.0 && (bestSafeClr5a - chosenArcClr5a) >= 2.0) {
+                const avoidSteer5a = clamp((bestSafeIdx5a - 3) * 0.34, -0.88, 0.88);
+                const wAvoid5a = (minTtc5a <= 2.0 || chosenArcClr5a <= 3.5) ? 0.78 : 0.52;
+                targetLxBold = clamp((1.0 - wAvoid5a) * targetLxBold + wAvoid5a * avoidSteer5a, -0.92, 0.92);
+              }
+            }
+          }
           const maxBoldStep = 5.5 * clamp(dt, 0.005, 0.050);
           act.lx = clamp(prevOutLx + clamp(targetLxBold - prevOutLx, -maxBoldStep, maxBoldStep), -1.0, 1.0);
           const offStreetLotBold = Boolean(
@@ -5335,6 +5387,18 @@
           }
           if (closingBold > 0.06) {
             leadFactor = Math.min(leadFactor, clamp(1.0 - (closingBold - 0.06) * 2.0, 0.25, 1.0));
+          }
+          if (ttcThreat5a) {
+            const ttcFactor5a = clamp((minTtc5a - 0.80) / 1.80, 0.0, 1.0);
+            leadFactor = Math.min(leadFactor, ttcFactor5a);
+          }
+          if (fwdArcs5a) {
+            const postIdx5a = clamp(Math.round(((act.lx + 1.0) * 0.5) * 6.0), 0, 6);
+            const postArcClr5a = readFinite(fwdArcs5a[postIdx5a], 99.0);
+            if (postArcClr5a < 7.0 && (ttcThreat5a || (dynTruth.physSpeedMps >= 10.0 && postArcClr5a <= 4.5))) {
+              const arcFactor5a = clamp((postArcClr5a - 2.0) / 5.0, 0.0, 1.0);
+              leadFactor = Math.min(leadFactor, arcFactor5a);
+            }
           }
           const lotFactor = offStreetLotBold ? 0.25 : 1.0;
           let r2Continuous = 0.34 + 0.34 * (clearNorm * turnFactor * highSpdTurnFactor * leadFactor * lotFactor);
