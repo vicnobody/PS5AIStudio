@@ -43,6 +43,18 @@
     return null;
   }
 
+  function readObsPhysSpeedMps(obs) {
+    if (!obs || typeof obs !== "object") return null;
+    const dtObj = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+    if (dtObj && dtObj.physSpeedMps !== undefined && dtObj.physSpeedMps !== null && Number.isFinite(Number(dtObj.physSpeedMps))) {
+      return Math.max(0.0, Number(dtObj.physSpeedMps));
+    }
+    if (obs.physSpeedMps !== undefined && obs.physSpeedMps !== null && Number.isFinite(Number(obs.physSpeedMps))) {
+      return Math.max(0.0, Number(obs.physSpeedMps));
+    }
+    return null;
+  }
+
   /**
    * FSM v225 (#2265): BEV V3.7 `112x64` grid extractor + `walkedFlat` (`enc == 48`) arc sampler
    * + thin waist-height fence detector + zero-FP indoor multi-story parking garage detector!
@@ -425,8 +437,14 @@
         while (this.headingRad < -Math.PI) this.headingRad += 2.0 * Math.PI;
 
         let vMps = 0.0;
+        const hasPhysSpd = o.physSpeedMps !== undefined && o.physSpeedMps !== null && Number.isFinite(Number(o.physSpeedMps));
         if (!wallPinned && walkLy <= -0.25) {
-          if (egoSpeed >= 0.02) {
+          if (hasPhysSpd) {
+            // FSM v232r (E352 c03 raised loading-dock handrail pin cure): Honor measured physical speed!
+            // Never hallucinate 2.0 m/s walking displacement while pinned at 0.00 m/s against a thin pipe handrail!
+            const pSpd = Math.max(0.0, Number(o.physSpeedMps));
+            vMps = pSpd < 0.25 ? 0.0 : clamp(pSpd, 0.25, 5.0);
+          } else if (egoSpeed >= 0.02) {
             vMps = clamp(egoSpeed * 14.0, 0.4, 4.8);
           } else if (flowMag < 0 || flowMag >= 0.006) {
             // Fallback pedestrian brisk walk (~2.0 m/s) when egoSpeed reads 0 on foot
@@ -869,13 +887,16 @@
     const ly = readFinite(c.ly, -0.5);
     const rx = readFinite(c.rx, 0.0);
     const sp = Math.max(0.0, readFinite(o.egoSpeed, 0.0));
+    const physSpTr = readObsPhysSpeedMps(o);
     const fl = readFinite(o.flowMagMean, -1.0);
     const yawRate = (o.flowYawRate !== undefined && o.flowYawRate !== null && Number.isFinite(Number(o.flowYawRate)))
       ? clamp(Number(o.flowYawRate), -4.0, 4.0)
       : (rx * 2.1);
     tr.estHeading += yawRate * dt;
-    const pinnedNow = Boolean(wp || (bfc < 1.25 && fsMax >= 0.55) || (fl >= 0 && fl < 0.005));
-    const vMps = (!pinnedNow && ly <= -0.25) ? (sp >= 0.02 ? clamp(sp * 14.0, 0.3, 4.0) : 1.5) : 0.0;
+    const pinnedNow = Boolean(wp || (bfc < 1.25 && fsMax >= 0.55) || (fl >= 0 && fl < 0.005) || (physSpTr !== null && physSpTr < 0.25));
+    const vMps = (!pinnedNow && ly <= -0.25)
+      ? (physSpTr !== null ? clamp(physSpTr, 0.25, 4.0) : (sp >= 0.02 ? clamp(sp * 14.0, 0.3, 4.0) : 1.5))
+      : 0.0;
     tr.estX += Math.sin(tr.estHeading) * vMps * dt;
     tr.estY += Math.cos(tr.estHeading) * vMps * dt;
     tr.windowSec += dt;
@@ -957,6 +978,17 @@
     let alcoveWalkoutSec = 0.0;
     let alcoveCooldownSec = 0.0;
     let alcoveBreakouts = 0;
+    // FSM v232r (E352 c03 105s raised loading-dock handrail alcove loop cure):
+    // Track physical zero-progress forward pin (`physSpeedMps < 0.35` even when BEV sees `7.5m` over a thin yellow
+    // pipe handrail!) & sustained tight-dock zero-displacement loop (`staticCells >= 550`), executing a committed
+    // `0.65s` water-cliff-guarded back-step + full `150–180°` single-direction pivot (`>= 2.15s`) + walkout!
+    let railingZeroProgressSec = 0.0;
+    let dockLoopStallSec = 0.0;
+    let walkoutZeroSpeedSec = 0.0;
+    let alcoveBackstepSec = 0.0;
+    let alcoveFromInvisiblePin = false;
+    let lastInvisiblePinDir = -grid.handedness;
+    let lastMazeOutLy = 0.0;
     // FSM v232i (#2951 P0 #1A — E338 c07..c10 Tree-Canopy Occluded Seated-Car Reverse/Gas Rescue):
     // When holding forward `ly <= -0.5` under dense tree foliage with `!protagonistStandingVisible` and
     // zero vehicle/foot progress for `>= 4.0s`, execute a single `1.0s` K6-clean `l2=0.50` reverse + `r2=0.50`
@@ -1186,6 +1218,8 @@
       const centerAlcoveM = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7)
         ? readFinite(bev.fwdArcClearM[3], bfc)
         : (bev ? readFinite(bev.cmdArcClearM, bfc) : bfc);
+      const physSpdNow = readObsPhysSpeedMps(obs);
+      const staticCellsNow = bev ? Math.max(0, readFinite(bev.staticCells, 0)) : 0;
       const blockedSidesCount = (centerAlcoveM < 2.5 ? 1 : 0) + (leftM < 2.5 ? 1 : 0) + (rightM < 2.5 ? 1 : 0);
       const dispSinceAlcoveAnchor = Math.hypot((Number(grid.x) || 0) - alcoveRefX, (Number(grid.y) || 0) - alcoveRefY);
       if (dispSinceAlcoveAnchor >= 2.0) {
@@ -1194,6 +1228,8 @@
         singleWallStallSec = 0.0;
         singleWallSawPitchExt = false;
         alcovePitchBounces = 0;
+        railingZeroProgressSec = 0.0;
+        dockLoopStallSec = 0.0;
         alcoveRefX = Number(grid.x) || 0;
         alcoveRefY = Number(grid.y) || 0;
       } else if (!alcoveTurnActive && alcoveWalkoutSec <= 0) {
@@ -1215,16 +1251,48 @@
         } else if (bfc >= 4.5 && centerAlcoveM >= 4.5 && blockedSidesCount === 0 && (pitchDeg >= -16.0 || closeWallFakeNadirMm) && pitchDeg <= 5.0) {
           singleWallStallSec = Math.max(0.0, singleWallStallSec - dt * 1.5);
         }
+        // FSM v232r (E352 c03): Detect invisible thin-handrail zero-speed forward pin (`physSpeedMps < 0.35`)
+        // AND dense raised loading-dock alcove loop (`staticCells >= 550`, off-road `rf < 0.08`, `< 2.0m` displacement)!
+        // Yield priority to `foliage_occluded_vehicle_probe` (Gate #80) when recently in a running car under dense canopy!
+        const canopyProbePriorityNow = Boolean(
+          foliageProbesUsed < 2 &&
+          foliageProbeCooldownSec <= 0.0 &&
+          obs.protagonistStandingVisible !== true &&
+          (
+            (Number(globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) || 0.0) > 0.0 ||
+            (hasCd4Mm && cd4Mm <= 0.05 && rf < 0.05) ||
+            foliageZeroMmSec > 0.0
+          )
+        );
+        if (!canopyProbePriorityNow && physSpdNow !== null && physSpdNow < 0.35 && lastMazeOutLy <= -0.5) {
+          railingZeroProgressSec += dt;
+          if ((railingZeroProgressSec + 1e-6) >= 1.50) {
+            grid.markAheadDeadEnd(1.0);
+          }
+        } else if (canopyProbePriorityNow || (physSpdNow !== null && physSpdNow >= 0.90)) {
+          railingZeroProgressSec = Math.max(0.0, railingZeroProgressSec - dt * 2.0);
+        }
+        if (!canopyProbePriorityNow && rf < 0.08 && (staticCellsNow >= 550 || (physSpdNow !== null && physSpdNow < 0.50))) {
+          dockLoopStallSec += dt;
+        } else if (canopyProbePriorityNow || rf >= 0.18 || (physSpdNow !== null && physSpdNow >= 1.40 && staticCellsNow < 450 && bfc >= 5.0)) {
+          dockLoopStallSec = Math.max(0.0, dockLoopStallSec - dt * 1.5);
+        }
       }
 
       // Trigger committed single-direction 150°..180° breakout turn after:
       //  (a) >= 4.0s squeezed/bouncing in 2+ side alcove (or >= 2 pitch-level bounces within < 2.0m), OR
       //  (b) FSM v225l: >= 5.0s single-wall stall (`blockedSidesCount >= 1 || bfc < 3.0 || wp`) with `< 2.0m`
-      //      anchor displacement AND sky/real-nadir pitch (NEVER close-wall fake negative pitch!)
+      //      anchor displacement AND sky/real-nadir pitch (NEVER close-wall fake negative pitch!), OR
+      //  (c) FSM v232r (E352 c03): >= 2.40s invisible-railing zero-speed forward pin (`physSpeedMps < 0.35`) OR
+      //      >= 9.0s dense loading-dock alcove loop (`staticCells >= 550`, `rf < 0.08`, `< 2.0m` displacement)!
       const singleWallSkyBreakoutReady = Boolean(
         (singleWallStallSec + 1e-6) >= 5.0 &&
         dispSinceAlcoveAnchor < 2.0 &&
         (singleWallSawPitchExt || pitchDeg > 8.0 || (!closeWallFakeNadirMm && pitchDeg < -22.0))
+      );
+      const invisibleRailingPinReady = Boolean(
+        (railingZeroProgressSec + 1e-6) >= 2.40 ||
+        ((dockLoopStallSec + 1e-6) >= 9.0 && dispSinceAlcoveAnchor < 2.0)
       );
       if (
         !alcoveTurnActive &&
@@ -1232,17 +1300,23 @@
         alcoveCooldownSec <= 0 && (
           alcoveBlockedSec >= 4.0 ||
           (alcovePitchBounces >= 2 && dispSinceAlcoveAnchor < 2.0 && alcoveBlockedSec >= 2.0) ||
-          singleWallSkyBreakoutReady
+          singleWallSkyBreakoutReady ||
+          invisibleRailingPinReady
         )
       ) {
         alcoveTurnActive = true;
         alcoveBreakouts++;
+        alcoveFromInvisiblePin = invisibleRailingPinReady;
+        alcoveBackstepSec = invisibleRailingPinReady ? 0.65 : 0.0;
         alcoveTurnElapsedSec = 0.0;
         alcovePitchLevelSec = 0.0;
         alcoveOpenConfirmSec = 0.0;
         alcoveBlockedSec = 0.0;
         singleWallStallSec = 0.0;
         singleWallSawPitchExt = false;
+        railingZeroProgressSec = 0.0;
+        dockLoopStallSec = 0.0;
+        walkoutZeroSpeedSec = 0.0;
         alcovePitchBounces = 0;
         alcoveRefX = Number(grid.x) || 0;
         alcoveRefY = Number(grid.y) || 0;
@@ -1250,7 +1324,17 @@
         pitchCureDir = 0;
         // Pick ONE locked away-from-wall turn direction biased toward brighter/wider exit (never oscillating!)
         const rampBrightBias = computeGarageRampLightBias(obs);
-        if (Math.abs(rightM - leftM) >= 0.8) {
+        if (invisibleRailingPinReady) {
+          // On thin-railing / loading-dock breakouts, pick dominant open wing (`>= 1.5m` margin) or alternate
+          // cleanly away from the previous breakout side so we never spin back into the same shutter/railing corner!
+          if (Math.abs(rightM - leftM) >= 1.5) {
+            alcoveTurnDir = rightM > leftM ? 1 : -1;
+          } else {
+            lastInvisiblePinDir = -lastInvisiblePinDir;
+            alcoveTurnDir = lastInvisiblePinDir;
+          }
+          grid.markAheadDeadEnd(1.0);
+        } else if (Math.abs(rightM - leftM) >= 0.8) {
           alcoveTurnDir = rightM > leftM ? 1 : -1;
         } else if (Math.abs(rampBrightBias) >= 0.06) {
           alcoveTurnDir = rampBrightBias >= 0 ? 1 : -1;
@@ -1289,6 +1373,41 @@
             stage: "qte_lockpick",
             tag: "pos:mouse_maze_pitch_level",
           };
+          lastMazeOutLy = 0.0;
+          elapsed += dt;
+          continue;
+        }
+        // FSM v232r (E352 c03): On thin-handrail / raised-dock corner breakouts, back-step cleanly off the
+        // railing/electrical-box corner (`0.65s`, water-cliff guarded) BEFORE executing the 150–180° pivot!
+        if (alcoveBackstepSec > 0.0) {
+          alcoveBackstepSec = Math.max(0.0, alcoveBackstepSec - dt);
+          const aDirB = alcoveTurnDir >= 0 ? 1 : -1;
+          const waterNearBack = Boolean(wAheadNow >= 0.30 || wLeftNow >= 0.45 || wRightNow >= 0.45);
+          const outLyB = waterNearBack ? 0.0 : 0.75;
+          const outRxB = round4(clamp(aDirB * 0.44, -0.45, 0.45));
+          const outLxB = round4(clamp(aDirB * 0.65, -0.75, 0.75));
+          grid.integrateStep({
+            dt: dt,
+            rx: outRxB,
+            ly: outLyB,
+            egoSpeed: readFinite(obs.egoSpeed, 0.0),
+            physSpeedMps: physSpdNow,
+            flowMagMean: obs.flowMagMean,
+            wallPinned: true,
+            yawRateRadPerSec: obs.flowYawRate,
+          });
+          lastMazeOutLy = outLyB;
+          yield {
+            lx: outLxB,
+            ly: outLyB,
+            rx: outRxB,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:mouse_maze_pivot",
+          };
           elapsed += dt;
           continue;
         }
@@ -1306,7 +1425,11 @@
           bfc >= 5.75 &&
           Math.min(leftM, rightM) >= 3.0
         );
-        if ((deepExitAhead && alcoveTurnElapsedSec >= 1.25) || (wideOpenExitAhead && alcoveTurnElapsedSec >= 0.70)) {
+        // On invisible-railing breakouts, commit a full >= 2.15s (~150–180°) yaw turn before letting
+        // wide-open BEV rays over the railing cancel the turn prematurely!
+        const minConfirmPivotSec = alcoveFromInvisiblePin ? 2.15 : 1.25;
+        const minWidePivotSec = alcoveFromInvisiblePin ? 2.15 : 0.70;
+        if ((deepExitAhead && alcoveTurnElapsedSec >= minConfirmPivotSec) || (wideOpenExitAhead && alcoveTurnElapsedSec >= minWidePivotSec)) {
           alcoveOpenConfirmSec += dt;
         } else {
           alcoveOpenConfirmSec = Math.max(0.0, alcoveOpenConfirmSec - dt * 2.0);
@@ -1317,24 +1440,28 @@
           alcoveTurnElapsedSec >= 4.20
         ) {
           alcoveTurnActive = false;
+          alcoveFromInvisiblePin = false;
           alcoveWalkoutSec = 3.50;
           alcoveCooldownSec = 2.50;
+          walkoutZeroSpeedSec = 0.0;
           alcoveRefX = Number(grid.x) || 0;
           alcoveRefY = Number(grid.y) || 0;
           pivotLockSec = 0.0;
         } else {
           const aDir = alcoveTurnDir >= 0 ? 1 : -1;
-          const outRxA = round4(clamp(aDir * 0.42, -0.42, 0.42));
-          const outLxA = round4(clamp(aDir * 0.55, -0.75, 0.75));
+          const outRxA = round4(clamp(aDir * (alcoveFromInvisiblePin ? 0.44 : 0.42), -0.45, 0.45));
+          const outLxA = round4(clamp(aDir * (alcoveFromInvisiblePin ? 0.65 : 0.55), -0.75, 0.75));
           grid.integrateStep({
             dt: dt,
             rx: outRxA,
             ly: 0.0,
             egoSpeed: readFinite(obs.egoSpeed, 0.0),
+            physSpeedMps: physSpdNow,
             flowMagMean: obs.flowMagMean,
             wallPinned: true,
             yawRateRadPerSec: obs.flowYawRate,
           });
+          lastMazeOutLy = 0.0;
           yield {
             lx: outLxA,
             ly: 0.0,
@@ -1353,8 +1480,18 @@
 
       if (alcoveWalkoutSec > 0) {
         alcoveWalkoutSec = Math.max(0.0, alcoveWalkoutSec - dt);
-        if (bfc < 1.5 && centerAlcoveM < 1.5) {
+        if (physSpdNow !== null && physSpdNow < 0.35) {
+          walkoutZeroSpeedSec += dt;
+        } else {
+          walkoutZeroSpeedSec = Math.max(0.0, walkoutZeroSpeedSec - dt * 2.0);
+        }
+        if ((bfc < 1.5 && centerAlcoveM < 1.5) || (walkoutZeroSpeedSec + 1e-6) >= 1.60) {
           alcoveWalkoutSec = 0.0;
+          if ((walkoutZeroSpeedSec + 1e-6) >= 1.60) {
+            railingZeroProgressSec = Math.max(railingZeroProgressSec, 2.40);
+            alcoveCooldownSec = 0.0;
+          }
+          walkoutZeroSpeedSec = 0.0;
         } else {
           let walkSteerAlc = (bev && Number.isFinite(Number(bev.bestArcSteer))) ? clamp(Number(bev.bestArcSteer), -0.65, 0.65) : 0.0;
           // FSM v230d (#2426 Fix 2B): When facing an open exit (`center >= 4.0m && max(l,r) >= 4.0m`), bias gently
@@ -1372,10 +1509,12 @@
             rx: walkRxA,
             ly: -0.95,
             egoSpeed: readFinite(obs.egoSpeed, 0.0),
+            physSpeedMps: physSpdNow,
             flowMagMean: obs.flowMagMean,
             wallPinned: Boolean(wp || centerAlcoveM < 1.25),
             yawRateRadPerSec: obs.flowYawRate,
           });
+          lastMazeOutLy = -0.95;
           yield {
             lx: walkLxA,
             ly: -0.95,
@@ -1793,10 +1932,12 @@
         rx: outRx,
         ly: outLy,
         egoSpeed: readFinite(obs.egoSpeed, 0.0),
+        physSpeedMps: physSpdNow,
         flowMagMean: obs.flowMagMean,
         wallPinned: Boolean(wp || decision.mode === "pivot" || bfc < 1.25 || centerClearM < 1.25),
         yawRateRadPerSec: obs.flowYawRate,
       });
+      lastMazeOutLy = outLy;
 
       yield {
         lx: outLx,

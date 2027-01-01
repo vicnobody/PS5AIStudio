@@ -41820,6 +41820,207 @@ test("FSM v232q (#3097 E351 c07 10s Stopped-Truck Bumper Push -> NPC Pullout Com
   }
 });
 
+test("FSM v232r (#3106 E352 c01 Silver G-Wagon `△ 複製鑰匙 / □ 破窗` Steal Completion + c03 105s Loading-Dock Handrail Alcove Loop Cure): (1) exterior on-foot key-clone/break prompt never triggers false 3d topdown ignition on bright roof glare, holds △/□ cleanly & recovers live `彡複製鑰匙 / ◎ 破窗` reappearing during settle instead of walking away in 3f (bounded <=1 retry, commercial/Own Red SUV still vetoed), (2) mouse_maze_escape honors physSpeedMps===0.00 against thin yellow pipe handrail (0 hallucinated escaped_maze, <=3.0s back-step + >=2.1s 150-180deg pivot), (3) skill_lock_and_approach blocks courtyard/patio wall-walk on bfc<1.6m and breaks >=12s dense loading-dock alcove loop with pos:alcove_uturn_escape (0 false triggers on open street)!", () => {
+  // (1a) Exterior `複製鑰匙 / 破窗` on bright silver roof (`tdSc=0.65, lpSc=0, qteCls=0`): 0 false 3d ignition ticks;
+  //      with allowKeyCloneBreakFallback: true, tries △ first then □ (>=2.0s hold) + settle -> seats cleanly!
+  {
+    const hG = createHost({
+      matcher: (_roi, sig) => (sig && sig.id && sig.id.indexOf("hotwire_") === 0 ? 0.65 : 0.0),
+    });
+    hG.start("steal_car", { skipWake: true, assumeAtDoor: true, allowKeyCloneBreakFallback: true });
+    let false3dTicks = 0, kcTriTicks = 0, bwSqTicks = 0, res = null;
+    for (let k = 0; k < 280; k++) {
+      const seated = bwSqTicks >= 22; // ~1.76s -> needs >= 2.2s luxury SUV hold to complete!
+      const r = hG.tick(makeObs({
+        dt: 0.08, s1: seated ? "in_vehicle" : "on_foot", engineRunning: seated,
+        qteCls: 0, vehFrac: 0.41,
+        traffic: { egoCarVisible: seated, egoCarCoverage: seated ? 0.78 : 0.42, parkedCarTarget: { present: true, area: 0.35, cx: 0.43, dist: 0.031, isSedanCandidate: true } },
+        v3LiveOCRSample: seated ? [] : ["複製鑰匙", "破窗"],
+      }));
+      if (r.done) { res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.hfsm && r.action.hfsm.code === "3d") false3dTicks++;
+      if (r.action.tag === "pos:steal_key_clone_tri" && (r.action.buttons || []).includes("triangle")) kcTriTicks++;
+      if (r.action.tag === "steal_break_window" && (r.action.buttons || []).includes("square")) bwSqTicks++;
+    }
+    assert.equal(false3dTicks, 0, `exterior on-foot 複製鑰匙/破窗 MUST emit 0 false 3d ignition ticks, got ${false3dTicks}`);
+    assert.ok(kcTriTicks >= 20, `must attempt △ key-clone first, got ${kcTriTicks}`);
+    assert.ok(bwSqTicks >= 22, `must hold □ break-window >=2.2s fallback on dual prompt, got ${bwSqTicks}`);
+    assert.ok(res && res.ok === true && res.reason === "car_stolen", `G-Wagon dual prompt must complete steal, got ${JSON.stringify(res)}`);
+  }
+
+  // (1b) `E352 c01 i=186..200`: Live `['彡複製鑰匙', '◎ 破窗']` reappearing during `steal_break_window_settle`
+  //      triggers ONE bounded recovery pass -> seats cleanly! (And bounded <=1 retry if still on_foot!)
+  {
+    const hRec = createHost({ matcher: (_roi, sig) => (sig && sig.id === "lockpick_r_ring_v1" ? 0.55 : 0.0) });
+    hRec.sandbox.registerSkill("qte_lockpick", function* () {
+      yield { rx: 0.46, ry: 0.89, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
+      return { ok: false, reason: "false_ring_camera_spun", heldPeakOnce: true, elapsed: 1.0 };
+    });
+    hRec.start("steal_car", { skipWake: true, assumeAtDoor: true });
+    let settleSeen = 0, recTriTicks = 0, recSqTicks = 0, res = null;
+    for (let k = 0; k < 340; k++) {
+      const seated = recSqTicks >= 20;
+      const inEarlyBw = settleSeen === 0 && k >= 60;
+      const ocrNow = seated ? [] : (inEarlyBw ? [] : (settleSeen >= 6 ? ["彡複製鑰匙", "◎ 破窗"] : ["複製鑰匙", "破窗"]));
+      const r = hRec.tick(makeObs({
+        dt: 0.08, s1: seated ? "in_vehicle" : "on_foot", engineRunning: seated,
+        qteCls: seated ? 0 : 1, vehFrac: 0.39,
+        traffic: { egoCarVisible: seated, egoCarCoverage: seated ? 0.80 : 0.40, parkedCarTarget: { present: true, area: 0.34, cx: 0.44, dist: 0.031, isSedanCandidate: true } },
+        v3LiveOCRSample: ocrNow,
+      }));
+      if (r.done) { res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "steal_break_window_settle") settleSeen++;
+      if (settleSeen >= 6 && r.action.tag === "pos:steal_key_clone_tri" && (r.action.buttons || []).includes("triangle")) recTriTicks++;
+      if (settleSeen >= 6 && r.action.tag === "steal_break_window" && (r.action.buttons || []).includes("square")) recSqTicks++;
+    }
+    assert.ok(recTriTicks >= 15, `reappeared 彡複製鑰匙 during settle must retry △, got ${recTriTicks}`);
+    assert.ok(recSqTicks >= 20, `reappeared ◎ 破窗 after △ retry must hold □ >=2.0s, got ${recSqTicks}`);
+    assert.ok(res && res.ok === true && res.reason === "car_stolen" && res.keyCloneLiveRetrySucceeded === true, `must complete live-prompt recovery steal, got ${JSON.stringify(res)}`);
+  }
+
+  // (1c) `steal_and_sell_car` in-place retry guard: fail #1 while `['彡複製鑰匙', '◎ 破窗']` is live emits 0 `3f` walkaway
+  //      and retries `steal_car` in place; fail #2 cleanly runs `3f pos:lockpick_fail_reset_to_search` (bounded, 0 livelock!)
+  {
+    const hM = createHost({
+      matcher: () => 0.0,
+      extraScripts: [`
+        globalThis.__TEST_676_STEAL_CALLS__ = 0;
+        registerSkill("lock_and_approach_target", function* () {
+          return { ok: true, reason: "target_docked", trackedTarget: { source: "gwagon" }, stats: { elapsedSec: 0.1 } };
+        });
+        registerSkill("steal_car", function* () {
+          globalThis.__TEST_676_STEAL_CALLS__++;
+          yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" };
+          return { ok: false, reason: "steal_not_seated", keyCloneDetected: true, brokeWindow: true, elapsed: 1.0 };
+        });
+      `],
+    });
+    hM.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, maxSearchAttempts: 4, autoMarkPayNSpray: false });
+    let resetBeforeCall2 = 0, resetAfterCall2 = 0;
+    for (let k = 0; k < 100; k++) {
+      const r = hM.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0, vehFrac: 0.39, roadFrac: 0.45,
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.4, 0.5, 0.6, 0.6, 0.6, 0.6, 0.6, 0.5, 0.4],
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: true, area: 0.33, cx: 0.45, dist: 0.031, isSedanCandidate: true } },
+        v3LiveOCRSample: ["彡複製鑰匙", "◎ 破窗"],
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:lockpick_fail_reset_to_search") {
+        if (hM.sandbox.__TEST_676_STEAL_CALLS__ < 2) resetBeforeCall2++;
+        else { resetAfterCall2++; if (resetAfterCall2 >= 10) break; }
+      }
+    }
+    assert.equal(resetBeforeCall2, 0, `fail #1 with live 彡複製鑰匙/◎ 破窗 MUST NOT walk away in 3f, got ${resetBeforeCall2}`);
+    assert.ok(hM.sandbox.__TEST_676_STEAL_CALLS__ >= 2, `must retry steal_car in place while prompt is live, got ${hM.sandbox.__TEST_676_STEAL_CALLS__}`);
+    assert.ok(resetAfterCall2 >= 5, `fail #2 must still cleanly run 3f step-away (bounded), got ${resetAfterCall2}`);
+  }
+
+  // (2a) `mouse_maze_escape`: thin yellow handrail zero-speed pin (`physSpeedMps=0.00`, BEV `arcs=[6.25,7.5,...,6.25]`!)
+  //      MUST NOT hallucinate escaped_maze, breaks out <=3.0s with back-step (`ly>=0.70`) + >=2.1s 150-180deg pivot!
+  {
+    const hMz = createHost({ matcher: () => 0.0 });
+    hMz.start("mouse_maze_escape", { maxDurationSec: 15.0, exitDispM: 10.0 });
+    let backstepTicks = 0, pivotTicks = 0, pivotSec = 0.0, walkoutTicks = 0, firstPivotSec = -1, falseEscaped = false, pivotDirSign = 0;
+    for (let k = 0; k < 200; k++) {
+      const tSec = k * 0.08;
+      const walkedOut = walkoutTicks >= 10;
+      const r = hMz.tick(makeObs({
+        dt: 0.08, s1: "on_foot", roadFrac: 0.0, vehFrac: 0.0,
+        egoSpeed: 0.0, flowMagMean: 0.01,
+        bev: {
+          bev3dVoxelActive: true, staticCells: 760, wallPinZeroMotion: false,
+          bestFwdClearM: 7.5, leftClearM: 7.5, rightClearM: 3.5, frontStaticMax: 0.1,
+          fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 3.75, 3.5],
+        },
+        dynamicTruth: { physSpeedMps: walkedOut ? 2.2 : 0.0, physMoving: walkedOut, physPitchDeg: 0.0, physCameraHorizonOk: true },
+      }));
+      if (r.done) {
+        if (!walkedOut && r.result && r.result.reason === "escaped_maze") falseEscaped = true;
+        break;
+      }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(Math.abs(Number(r.action.rx || 0)) <= 0.45 + 1e-6);
+      if (r.action.tag === "pos:mouse_maze_pivot") {
+        if (firstPivotSec < 0) firstPivotSec = tSec;
+        if (Number(r.action.ly || 0) >= 0.70) backstepTicks++;
+        else {
+          pivotTicks++;
+          pivotSec += 0.08;
+          const s = Math.sign(Number(r.action.rx || 0));
+          if (pivotDirSign === 0 && s !== 0) pivotDirSign = s;
+          else if (s !== 0) assert.equal(s, pivotDirSign, "150-180deg alcove pivot must stay single-direction");
+        }
+      }
+      if (r.action.tag === "pos:mouse_maze_alcove_walkout") walkoutTicks++;
+      if (walkoutTicks >= 12) break;
+    }
+    assert.equal(falseEscaped, false, "physSpeedMps=0.00 against thin handrail MUST NOT hallucinate escaped_maze");
+    assert.ok(firstPivotSec >= 2.0 && firstPivotSec <= 3.0, `invisible handrail pin must break out in <=3.0s, got ${firstPivotSec.toFixed(2)}s`);
+    assert.ok(backstepTicks >= 6, `must back-step off handrail/corner first (ly>=0.70), got ${backstepTicks}`);
+    assert.ok(pivotSec >= 2.05, `must commit >=2.05s (~150-180deg) pivot despite 7.5m arcs over rail, got ${pivotSec.toFixed(2)}s`);
+    assert.ok(walkoutTicks >= 10, `must walk out briskly after 180deg pivot, got ${walkoutTicks}`);
+  }
+
+  // (2b) `skill_lock_and_approach` cross-mode loading-dock alcove loop + open-street negative control
+  {
+    const hLk = createHost({ matcher: () => 0.0 });
+    hLk.sandbox.registerSkill("mouse_maze_escape", function* () {
+      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:mouse_maze_follow" };
+      return { ok: true, escaped: false, reason: "maze_budget_complete", elapsed: 0.1 };
+    });
+    hLk.start("lock_and_approach_target", { timeoutSec: 30.0 });
+    let alcoveBackTicks = 0, alcovePivTicks = 0, alcoveWalkTicks = 0, wallCourtyardTicks = 0;
+    for (let k = 0; k < 260; k++) {
+      const escapedNow = alcovePivTicks >= 20;
+      const r = hLk.tick(makeObs({
+        dt: 0.10, s1: "on_foot", roadFrac: 0.0, vehFrac: 0.0, egoSpeed: 0.0, flowMagMean: 0.02,
+        corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        upperHoodLCR: [0.7, 0.7, 0.7],
+        bev: {
+          bev3dVoxelActive: true, staticCells: 1400, wallPinZeroMotion: false,
+          bestFwdClearM: escapedNow ? 6.5 : 1.0, leftClearM: escapedNow ? 6.5 : 1.0, rightClearM: 1.0,
+          fwdArcClearM: escapedNow ? [6.5, 6.5, 5.0, 4.0, 2.0, 1.0, 1.0] : [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        dynamicTruth: { physSpeedMps: escapedNow ? 1.8 : 0.0, physMoving: escapedNow, physPitchDeg: 0.0, physCameraHorizonOk: true },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:courtyard_exit_sprint" && !escapedNow) wallCourtyardTicks++;
+      if (r.action.tag === "pos:alcove_uturn_escape") {
+        if (Number(r.action.ly || 0) >= 0.70) alcoveBackTicks++;
+        else if (Math.abs(Number(r.action.ly || 0)) <= 0.05 && Math.abs(Number(r.action.rx || 0)) >= 0.40) alcovePivTicks++;
+        else if (Number(r.action.ly || 0) <= -0.80) alcoveWalkTicks++;
+      }
+      if (alcoveWalkTicks >= 8) break;
+    }
+    assert.equal(wallCourtyardTicks, 0, `courtyard_exit_sprint MUST NOT sprint into 1.0m BEV wall, got ${wallCourtyardTicks}`);
+    assert.ok(alcoveBackTicks >= 5, `cross-mode dock breakout must back-step >=0.5s, got ${alcoveBackTicks}`);
+    assert.ok(alcovePivTicks >= 18, `cross-mode dock breakout must pivot >=1.8s (150-180deg), got ${alcovePivTicks}`);
+    assert.ok(alcoveWalkTicks >= 8, `cross-mode dock breakout must walk out toward open BEV sector, got ${alcoveWalkTicks}`);
+
+    // Negative control: normal open-street walking triggers 0 false alcove_uturn_escape!
+    const hOpen = createHost({ matcher: () => 0.0 });
+    hOpen.start("lock_and_approach_target", { timeoutSec: 18.0 });
+    let falseAlcoveTicks = 0;
+    for (let k = 0; k < 150; k++) {
+      const r = hOpen.tick(makeObs({
+        dt: 0.10, s1: "on_foot", roadFrac: 0.45, vehFrac: 0.0, egoSpeed: 0.18, flowMagMean: 0.04,
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.4, 0.5, 0.6, 0.6, 0.6, 0.6, 0.6, 0.5, 0.4],
+        bev: { bev3dVoxelActive: true, staticCells: 180, bestFwdClearM: 7.5, leftClearM: 7.5, rightClearM: 7.5, fwdArcClearM: [6.5, 7.5, 7.5, 7.5, 7.5, 7.5, 6.5] },
+        dynamicTruth: { physSpeedMps: 2.5, physMoving: true, physPitchDeg: 0.0, physCameraHorizonOk: true },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:alcove_uturn_escape") falseAlcoveTicks++;
+    }
+    assert.equal(falseAlcoveTicks, 0, `normal open-street walking MUST emit 0 false alcove_uturn_escape, got ${falseAlcoveTicks}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -20011,6 +20011,306 @@ function runFixture88V232qE351TrafficCutAndCombatEscape() {
   return stats;
 }
 
+// ============================================================================
+// Gate 89 (FSM v232r): Verbatim E352 c01 Luxury Silver G-Wagon `△ 複製鑰匙 / □ 破窗`
+// Steal Completion + Verbatim E352 c03 105s Raised Loading-Dock Handrail Alcove Loop Cure
+// ============================================================================
+function runFixture89V232rE352GwagonStealAndLoadingDockAlcove() {
+  const stats = {
+    rowsReplayed: 0, r2l2: 0, k6: 0, nan: 0,
+    c01Rows: 0,
+    c01False3dTicks: 0,
+    c01DualFallbackStolenOk: false,
+    c01SettleLivePromptRetryStolenOk: false,
+    c01MissionNoWalkawayOnLivePromptOk: false,
+    c01NegVetoAndBoundedCapOk: false,
+    c03Rows: 0,
+    c03MazeFalseEscaped: false,
+    c03MazeFirstPivotSec: -1,
+    c03MazeBackstepTicks: 0,
+    c03MazePivotSec: 0.0,
+    c03MazeWalkoutTicks: 0,
+    c03WallCourtyardTicks: 0,
+    c03ShutterPatioFwdTicks: 0,
+    c03DockAlcoveBreakoutOk: false,
+    c03NegOpenStreetFalseAlcoveTicks: 0,
+  };
+
+  let c01Rows = [];
+  try {
+    if (fs.existsSync("/tmp/e352_diag/repro_e352_c01_gwagon_steal_abort.json")) {
+      const parsed = JSON.parse(fs.readFileSync("/tmp/e352_diag/repro_e352_c01_gwagon_steal_abort.json", "utf8"));
+      c01Rows = Array.isArray(parsed) ? parsed : (parsed.rows || []);
+    }
+  } catch (_) {}
+  if (c01Rows.length < 200) {
+    c01Rows = Array.from({ length: 220 }, (_, i) => ({
+      f: i, tSec: 60.0 + i * 0.10, s1State: "on_foot", vehFrac: 0.40,
+      parkedCarTarget: { present: true, area: 0.35, cx: 0.43, dist: 0.031, isSedanCandidate: true, isOversizedCommercial: false, isOwnRedSuvRisk: false, isYellowHeavyEquip: false, redFrac: 0.002, yellowFrac: 0 },
+      ocr: (i >= 91 && i <= 129) ? ["複製鑰匙", "破窗"] : (i >= 186 ? ["彡複製鑰匙", "◎ 破窗"] : []),
+    }));
+  }
+  stats.c01Rows = c01Rows.length;
+
+  let c03Rows = [];
+  try {
+    if (fs.existsSync("/tmp/e352_diag/repro_e352_c03_loading_dock_railing_trap.json")) {
+      const parsed = JSON.parse(fs.readFileSync("/tmp/e352_diag/repro_e352_c03_loading_dock_railing_trap.json", "utf8"));
+      c03Rows = Array.isArray(parsed) ? parsed : (parsed.rows || []);
+    }
+  } catch (_) {}
+  if (c03Rows.length < 200) {
+    c03Rows = Array.from({ length: 250 }, (_, i) => ({
+      f: i, tSec: i * 0.20, s1State: "on_foot",
+      physSpeedMps: (i >= 20 && i <= 50) || (i >= 238 && i <= 246) ? 0.0 : 0.8,
+      staticCells: i < 55 ? 760 : 1450,
+      fwdArcClearM: i < 52 ? [6.25, 7.5, 7.5, 7.5, 7.5, 3.75, 3.5] : (i < 105 ? [1.25, 1, 1, 1.25, 1, 1, 1] : [0, 0, 0, 0, 0, 0, 0]),
+    }));
+  }
+  stats.c03Rows = c03Rows.length;
+
+  // Part 89A-1: Verbatim `E352 c01` `i=91..185` on bright silver G-Wagon roof (`tdSc=0.65`) -> 0 false `3d` ignition ticks,
+  //             tries `△` first then completes `□ 破窗` fallback (`>= 2.2s` hold) + settle -> `car_stolen`!
+  {
+    const sb = createSandbox();
+    sb.ctx.cv = { match: (_roi, sig) => (sig && sig.id && sig.id.indexOf("hotwire_") === 0 ? 0.65 : 0.0) };
+    const g = sb.skills.get("steal_car")(sb.ctx, { skipWake: true, assumeAtDoor: true, allowKeyCloneBreakFallback: true });
+    let triHits = 0, sqHits = 0, res = null;
+    for (let k = 0; k < 280; k++) {
+      const r = c01Rows[Math.min(c01Rows.length - 1, 95 + (k % 25))];
+      const seated = sqHits >= 22;
+      const obs = {
+        dt: 0.08, s1: seated ? "in_vehicle" : "on_foot", engineRunning: seated,
+        qteCls: 0, vehFrac: Number(r.vehFrac) || 0.41,
+        traffic: { egoCarVisible: seated, egoCarCoverage: seated ? 0.80 : 0.42, parkedCarTarget: r.parkedCarTarget },
+        v3LiveOCRSample: seated ? [] : (Array.isArray(r.ocr) && r.ocr.length ? r.ocr : ["複製鑰匙", "破窗"]),
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { res = st.value; break; }
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      stats.rowsReplayed++;
+      if (a.hfsm && a.hfsm.code === "3d") stats.c01False3dTicks++;
+      if (a.tag === "pos:steal_key_clone_tri" && (a.buttons || []).includes("triangle")) triHits++;
+      if (a.tag === "steal_break_window" && (a.buttons || []).includes("square")) sqHits++;
+    }
+    stats.c01DualFallbackStolenOk = Boolean(triHits >= 20 && sqHits >= 22 && res && res.ok === true && res.reason === "car_stolen");
+  }
+
+  // Part 89A-2: Verbatim `E352 c01 i=186..200` `['彡複製鑰匙', '◎ 破窗']` reappearing inside `steal_break_window_settle`!
+  {
+    const sb = createSandbox();
+    const origCall = sb.ctx.call;
+    sb.ctx.call = function* (name, cfg) {
+      if (name === "qte_lockpick") {
+        yield { rx: 0.46, ry: 0.89, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
+        return { ok: false, reason: "false_ring_camera_spun", heldPeakOnce: true, elapsed: 1.0 };
+      }
+      return yield* origCall(name, cfg);
+    };
+    sb.ctx.cv = { match: (_roi, sig) => (sig && sig.id === "lockpick_r_ring_v1" ? 0.55 : 0.0) };
+    const g = sb.skills.get("steal_car")(sb.ctx, { skipWake: true, assumeAtDoor: true });
+    let settleTicks = 0, recTri = 0, recSq = 0, res = null;
+    for (let k = 0; k < 340; k++) {
+      const seated = recSq >= 20;
+      const r186 = c01Rows[Math.min(c01Rows.length - 1, 186 + (k % 15))];
+      const ocrNow = seated ? [] : (settleTicks >= 6 ? (r186.ocr && r186.ocr.length ? r186.ocr : ["彡複製鑰匙", "◎ 破窗"]) : (k >= 60 ? [] : ["複製鑰匙", "破窗"]));
+      const obs = {
+        dt: 0.08, s1: seated ? "in_vehicle" : "on_foot", engineRunning: seated,
+        qteCls: seated ? 0 : 1, vehFrac: Number(r186.vehFrac) || 0.39,
+        traffic: { egoCarVisible: seated, egoCarCoverage: seated ? 0.80 : 0.40, parkedCarTarget: r186.parkedCarTarget },
+        v3LiveOCRSample: ocrNow,
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { res = st.value; break; }
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      stats.rowsReplayed++;
+      if (a.tag === "steal_break_window_settle") settleTicks++;
+      if (settleTicks >= 6 && a.tag === "pos:steal_key_clone_tri" && (a.buttons || []).includes("triangle")) recTri++;
+      if (settleTicks >= 6 && a.tag === "steal_break_window" && (a.buttons || []).includes("square")) recSq++;
+    }
+    stats.c01SettleLivePromptRetryStolenOk = Boolean(recTri >= 15 && recSq >= 20 && res && res.ok === true && res.reason === "car_stolen" && res.keyCloneLiveRetrySucceeded === true);
+  }
+
+  // Part 89A-3: `steal_and_sell_car` in-place retry guard + commercial/Own-Red negative controls & bounded retry cap!
+  {
+    const sbM = createSandbox();
+    let stealCalls = 0;
+    const origLock = sbM.skills.get("lock_and_approach_target");
+    sbM.skills.set("lock_and_approach_target", function* (ctx, cfg) {
+      if (stealCalls === 0) return { ok: true, reason: "target_docked", trackedTarget: { source: "gwagon" }, stats: { elapsedSec: 0.1 } };
+      return yield* origLock(ctx, cfg);
+    });
+    sbM.skills.set("steal_car", function* () {
+      stealCalls++;
+      yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" };
+      return { ok: false, reason: "steal_not_seated", keyCloneDetected: true, brokeWindow: true, elapsed: 1.0 };
+    });
+    const gM = sbM.skills.get("steal_and_sell_car")(sbM.ctx, {
+      continuous: false, useLockAndApproachSkill: true, maxSearchAttempts: 4, autoMarkPayNSpray: false,
+    });
+    let walkBeforeRetry = 0, walkAfterCap = 0;
+    const r201 = c01Rows[Math.min(c01Rows.length - 1, 201)];
+    for (let k = 0; k < 100; k++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0, vehFrac: Number(r201.vehFrac) || 0.39, roadFrac: 0.45,
+        corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        corridorRoad9: [0.4, 0.5, 0.6, 0.6, 0.6, 0.6, 0.6, 0.5, 0.4],
+        traffic: { egoCarVisible: false, parkedCarTarget: r201.parkedCarTarget },
+        v3LiveOCRSample: (r201.ocr && r201.ocr.length) ? r201.ocr : ["彡複製鑰匙", "◎ 破窗"],
+      };
+      sbM.ctx.obs = obs;
+      const st = gM.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbM.sandbox, sbM.ctx, obs, st.value, stats);
+      if (a.tag === "pos:lockpick_fail_reset_to_search") {
+        if (stealCalls < 2) walkBeforeRetry++;
+        else { walkAfterCap++; if (walkAfterCap >= 8) break; }
+      }
+    }
+    stats.c01MissionNoWalkawayOnLivePromptOk = Boolean(walkBeforeRetry === 0 && stealCalls >= 2);
+
+    // Negative controls: Own Red SUV & PHANTOM commercial livery STILL veto immediately (`0` retries)!
+    const sbRed = createSandbox();
+    const gRed = sbRed.skills.get("steal_car")(sbRed.ctx, { skipWake: true, assumeAtDoor: true, allowKeyCloneBreakFallback: true });
+    sbRed.ctx.obs = {
+      dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 1, vehFrac: 0.38,
+      v3LiveOCRSample: ["複製鑰匙", "破窗"],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.50, egoVehicle: { egoRedFrac: 0.22, egoOwnRedSuvRisk: true } },
+    };
+    const rRed = gRed.next();
+    const sbCom = createSandbox();
+    const gCom = sbCom.skills.get("steal_car")(sbCom.ctx, { skipWake: true, assumeAtDoor: true, allowKeyCloneBreakFallback: true });
+    sbCom.ctx.obs = {
+      dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 1, vehFrac: 0.38,
+      v3LiveOCRSample: ["PHANTOM REMOVALS", "複製鑰匙", "破窗"],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoTallBoxy: true, egoOversizedCommercial: true } },
+    };
+    const rCom = gCom.next();
+    stats.c01NegVetoAndBoundedCapOk = Boolean(
+      walkAfterCap >= 5 &&
+      rRed.done && rRed.value && rRed.value.ownRedSuvVetoed === true &&
+      rCom.done && rCom.value && rCom.value.unsellableCommercialVetoed === true
+    );
+  }
+
+  // Part 89B-1: Verbatim `E352 c03` `i=20..55` (`physSpeedMps === 0.00` against thin yellow handrail, BEV `arcs=[6.25,7.5,...,3.5]`)
+  //             through `mouse_maze_escape`: 0 fake `escaped_maze`, back-steps + commits >=2.05s single-direction 150-180deg pivot!
+  {
+    const sb = createSandbox();
+    const g = sb.skills.get("mouse_maze_escape")(sb.ctx, { maxDurationSec: 16.0, exitDispM: 10.0 });
+    let dirSign = 0;
+    let dirFlipped = false;
+    for (let k = 0; k < 200; k++) {
+      const r = c03Rows[Math.min(c03Rows.length - 1, 21 + (k % 25))];
+      const tSec = k * 0.08;
+      const walkedOut = stats.c03MazeWalkoutTicks >= 10;
+      const arcs = Array.isArray(r.fwdArcClearM) && r.fwdArcClearM.length >= 7 ? r.fwdArcClearM : [6.25, 7.5, 7.5, 7.5, 7.5, 3.75, 3.5];
+      const obs = {
+        dt: 0.08, s1: "on_foot", roadFrac: 0.0, vehFrac: 0.0, egoSpeed: 0.0, flowMagMean: 0.01,
+        bev: {
+          bev3dVoxelActive: true, staticCells: Number(r.staticCells) || 760, wallPinZeroMotion: false,
+          bestFwdClearM: Math.max(...arcs), leftClearM: Math.max(arcs[0], arcs[1]), rightClearM: Math.max(arcs[5], arcs[6]),
+          frontStaticMax: 0.1, fwdArcClearM: arcs,
+        },
+        dynamicTruth: { physSpeedMps: walkedOut ? 2.2 : Number(r.physSpeedMps || 0.0), physMoving: walkedOut, physPitchDeg: 0.0, physCameraHorizonOk: true },
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) {
+        if (!walkedOut && st.value && st.value.reason === "escaped_maze") stats.c03MazeFalseEscaped = true;
+        break;
+      }
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      stats.rowsReplayed++;
+      if (a.tag === "pos:mouse_maze_pivot") {
+        if (stats.c03MazeFirstPivotSec < 0) stats.c03MazeFirstPivotSec = Number(tSec.toFixed(2));
+        if (Number(a.ly || 0) >= 0.70) stats.c03MazeBackstepTicks++;
+        else {
+          stats.c03MazePivotSec = Number((stats.c03MazePivotSec + 0.08).toFixed(2));
+          const s = Math.sign(Number(a.rx || 0));
+          if (dirSign === 0 && s !== 0) dirSign = s;
+          else if (s !== 0 && s !== dirSign) dirFlipped = true;
+        }
+      }
+      if (a.tag === "pos:mouse_maze_alcove_walkout") stats.c03MazeWalkoutTicks++;
+      if (stats.c03MazeWalkoutTicks >= 12) break;
+    }
+    if (dirFlipped) stats.c03MazePivotSec = 0;
+  }
+
+  // Part 89B-2: Verbatim `E352 c03` `i=74..185` (`courtyard_exit_sprint` `1.25m` wall + `patio_enclosure_road_exit` `0m` shutter
+  //             + cross-mode >=12s loading-dock alcove loop breakout + open-street negative control)!
+  {
+    const sb = createSandbox();
+    sb.skills.set("mouse_maze_escape", function* () {
+      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:mouse_maze_follow" };
+      return { ok: true, escaped: false, reason: "maze_budget_complete", elapsed: 0.1 };
+    });
+    sb.sandbox.__PATIO_ROAD_EXIT_LEFT_SEC__ = 3.0;
+    const g = sb.skills.get("lock_and_approach_target")(sb.ctx, { timeoutSec: 32.0 });
+    let backT = 0, pivT = 0, walkT = 0;
+    for (let k = 0; k < 260; k++) {
+      const r = k < 35
+        ? c03Rows[Math.min(c03Rows.length - 1, 154 + (k % 25))] // 0m shutter patio phase
+        : c03Rows[Math.min(c03Rows.length - 1, 74 + (k % 30))]; // 1.25m wall courtyard phase
+      const escapedNow = pivT >= 20;
+      const arcs = escapedNow
+        ? [6.5, 6.5, 5.0, 4.0, 2.0, 1.0, 1.0]
+        : (Array.isArray(r.fwdArcClearM) && r.fwdArcClearM.length >= 7 ? r.fwdArcClearM : [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+      const maxArc = Math.max(...arcs.map((v) => Number(v) || 0));
+      const obs = {
+        dt: 0.10, s1: "on_foot", roadFrac: 0.0, vehFrac: 0.0, egoSpeed: 0.0, flowMagMean: 0.02,
+        motion: 2.0, minimapDiff: 1.5, protagonistStandingVisible: true,
+        corridorDepth9: [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        upperHoodLCR: [0.7, 0.7, 0.7],
+        bev: {
+          bev3dVoxelActive: true, staticCells: Math.max(700, Number(r.staticCells) || 1400), wallPinZeroMotion: false,
+          bestFwdClearM: maxArc, leftClearM: Math.max(arcs[0], arcs[1]), rightClearM: Math.max(arcs[5], arcs[6]),
+          fwdArcClearM: arcs,
+        },
+        dynamicTruth: { physSpeedMps: escapedNow ? 1.8 : 0.0, physMoving: escapedNow, physPitchDeg: 0.0, physCameraHorizonOk: true },
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      stats.rowsReplayed++;
+      if (a.tag === "pos:courtyard_exit_sprint" && !escapedNow && maxArc < 2.2) stats.c03WallCourtyardTicks++;
+      if (a.tag === "pos:patio_enclosure_road_exit" && maxArc < 1.5 && Number(a.ly || 0) < -0.5) stats.c03ShutterPatioFwdTicks++;
+      if (a.tag === "pos:alcove_uturn_escape") {
+        if (Number(a.ly || 0) >= 0.70) backT++;
+        else if (Math.abs(Number(a.ly || 0)) <= 0.05 && Math.abs(Number(a.rx || 0)) >= 0.40) pivT++;
+        else if (Number(a.ly || 0) <= -0.80) walkT++;
+      }
+      if (walkT >= 8) break;
+    }
+    stats.c03DockAlcoveBreakoutOk = Boolean(backT >= 5 && pivT >= 18 && walkT >= 8);
+
+    // Negative control: normal open-street walking -> 0 false alcove_uturn_escape!
+    const sbOpen = createSandbox();
+    const gOpen = sbOpen.skills.get("lock_and_approach_target")(sbOpen.ctx, { timeoutSec: 18.0 });
+    for (let k = 0; k < 150; k++) {
+      const obs = {
+        dt: 0.10, s1: "on_foot", roadFrac: 0.45, vehFrac: 0.0, egoSpeed: 0.18, flowMagMean: 0.04,
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.4, 0.5, 0.6, 0.6, 0.6, 0.6, 0.6, 0.5, 0.4],
+        bev: { bev3dVoxelActive: true, staticCells: 160, bestFwdClearM: 7.5, leftClearM: 7.5, rightClearM: 7.5, fwdArcClearM: [6.5, 7.5, 7.5, 7.5, 7.5, 7.5, 6.5] },
+        dynamicTruth: { physSpeedMps: 2.4, physMoving: true, physPitchDeg: 0.0, physCameraHorizonOk: true },
+      };
+      sbOpen.ctx.obs = obs;
+      const st = gOpen.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbOpen.sandbox, sbOpen.ctx, obs, st.value, stats);
+      if (a.tag === "pos:alcove_uturn_escape") stats.c03NegOpenStreetFalseAlcoveTicks++;
+    }
+  }
+
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -20234,6 +20534,31 @@ function runFixture88V232qE351TrafficCutAndCombatEscape() {
   ]);
 }
 
+{
+  const m = runFixture89V232rE352GwagonStealAndLoadingDockAlcove();
+  evaluateGate("89", "FSM v232r E352 c01 G-Wagon steal + c03 dock loop", m, [
+    ["c01Rows >= 200", m.c01Rows >= 200, `got ${m.c01Rows}`],
+    ["c01False3dTicks == 0", m.c01False3dTicks === 0, `got ${m.c01False3dTicks}`],
+    ["c01DualFallbackStolenOk == true", m.c01DualFallbackStolenOk === true, `got ${m.c01DualFallbackStolenOk}`],
+    ["c01SettleLivePromptRetryStolenOk == true", m.c01SettleLivePromptRetryStolenOk === true, `got ${m.c01SettleLivePromptRetryStolenOk}`],
+    ["c01MissionNoWalkawayOnLivePromptOk == true", m.c01MissionNoWalkawayOnLivePromptOk === true, `got ${m.c01MissionNoWalkawayOnLivePromptOk}`],
+    ["c01NegVetoAndBoundedCapOk == true", m.c01NegVetoAndBoundedCapOk === true, `got ${m.c01NegVetoAndBoundedCapOk}`],
+    ["c03Rows >= 200", m.c03Rows >= 200, `got ${m.c03Rows}`],
+    ["c03MazeFalseEscaped == false", m.c03MazeFalseEscaped === false, `got ${m.c03MazeFalseEscaped}`],
+    ["c03MazeFirstPivotSec in [2.0..3.0]", m.c03MazeFirstPivotSec >= 2.0 && m.c03MazeFirstPivotSec <= 3.0, `got ${m.c03MazeFirstPivotSec}s`],
+    ["c03MazeBackstepTicks >= 6", m.c03MazeBackstepTicks >= 6, `got ${m.c03MazeBackstepTicks}`],
+    ["c03MazePivotSec >= 2.05", m.c03MazePivotSec >= 2.05, `got ${m.c03MazePivotSec}s`],
+    ["c03MazeWalkoutTicks >= 10", m.c03MazeWalkoutTicks >= 10, `got ${m.c03MazeWalkoutTicks}`],
+    ["c03WallCourtyardTicks == 0", m.c03WallCourtyardTicks === 0, `got ${m.c03WallCourtyardTicks}`],
+    ["c03ShutterPatioFwdTicks == 0", m.c03ShutterPatioFwdTicks === 0, `got ${m.c03ShutterPatioFwdTicks}`],
+    ["c03DockAlcoveBreakoutOk == true", m.c03DockAlcoveBreakoutOk === true, `got ${m.c03DockAlcoveBreakoutOk}`],
+    ["c03NegOpenStreetFalseAlcoveTicks == 0", m.c03NegOpenStreetFalseAlcoveTicks === 0, `got ${m.c03NegOpenStreetFalseAlcoveTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -20415,6 +20740,8 @@ for (const r of results) {
     detail = `v232p c03[r=${m.c03Rows},byp=${m.c03BypassTicks},R=${m.c03CreepRightTicks}/L=${m.c03CreepWrongLeftTicks},p5aR=${m.c03Post5aRightTicks},r2=${m.c03CreepMinR2}..${m.c03CreepMaxR2},lx<=${m.c03CreepMaxAbsLx.toFixed(2)}] h2[R=${m.hit2BypRightTicks}/L=${m.hit2BypWrongLeftTicks},can=${m.hit2SideBayCancelRightOk}] c06[r=${m.c06Rows},ex=${m.c06ExitOk}@i=${m.c06ExitRowIdx},e2e=${m.c06E2eAntiPingPongOk},neg=${m.c06NegAllSafeOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "88") {
     detail = `v232q c07[r=${m.c07Rows},5c2@${m.fast5c2TrigSec}s(rev=${m.fast5c2RevTicks},cutL=${m.fast5c2CutLeftTicks}),neg=${m.negBriefStop5c2Ticks},wsp=${m.c07WheelspinRepeat5c2}/esc4=${m.c07WheelspinEsc5c4Ok}] cmb[peel=${m.combatDoorPeelOk},open=${m.combatOpenSprintSec}s/${m.combatTotalSprintSec}s,bl=${m.combatPulloutBlacklistOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "89") {
+    detail = `v232r c01[r=${m.c01Rows},f3d=${m.c01False3dTicks},dual=${m.c01DualFallbackStolenOk},rec=${m.c01SettleLivePromptRetryStolenOk},mNoW=${m.c01MissionNoWalkawayOnLivePromptOk},neg=${m.c01NegVetoAndBoundedCapOk}] c03[r=${m.c03Rows},fEsc=${m.c03MazeFalseEscaped},piv@${m.c03MazeFirstPivotSec}s(bk=${m.c03MazeBackstepTicks},p=${m.c03MazePivotSec}s,wk=${m.c03MazeWalkoutTicks}),wall=${m.c03WallCourtyardTicks}/${m.c03ShutterPatioFwdTicks},dk=${m.c03DockAlcoveBreakoutOk},neg=${m.c03NegOpenStreetFalseAlcoveTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

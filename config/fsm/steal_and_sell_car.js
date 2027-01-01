@@ -3143,6 +3143,8 @@
     let consecutiveApproachTimeouts = 0;
     let railingUturnCount = 0;
     let consecutiveStealFails = 0;
+    let consecutiveKeyCloneLiveRetries = 0;
+    let skipApproachForKeyCloneRetry = false;
     let consecutivePhantomStealAborts = 0;
     let consecutiveTooFarAborts = 0;
     let failedWalkawayCount = 0;
@@ -4527,6 +4529,8 @@
           summary.alreadyInVehicle = true;
           consecutiveApproachTimeouts = 0;
           consecutiveStealFails = 0;
+          consecutiveKeyCloneLiveRetries = 0;
+          skipApproachForKeyCloneRetry = false;
           consecutivePhantomStealAborts = 0;
           consecutiveTooFarAborts = 0;
           failedWalkawayCount = 0;
@@ -5508,7 +5512,12 @@
               }
             }
 
-            if (!useAssumeAtDoor) {
+            const skipApproachForKcRetryNow = Boolean(skipApproachForKeyCloneRetry);
+            skipApproachForKeyCloneRetry = false;
+            if (skipApproachForKcRetryNow) {
+              summary.lastNearDoorReason = "door_prompt";
+            }
+            if (!useAssumeAtDoor && !skipApproachForKcRetryNow) {
               // Optional composable delegation to @target-approach's 3-phase PD visual target lock & door dock SF (`skill_lock_and_approach.js`)
               const liveOvLock = getLiveMissionParams();
               const useLockSkill = !globalShadow &&
@@ -6733,7 +6742,7 @@
                 summary.lastCarSpotReason === "door_prompt";
               const stealCallCfg = Object.assign(
                 vehicleConfirmed
-                  ? { breakWindowOnlyOnRing: false, prioritizeTriangleLockpick: true, triNoRingAttempts: consecutiveTriNoRingFails }
+                  ? { breakWindowOnlyOnRing: false, prioritizeTriangleLockpick: true, triNoRingAttempts: consecutiveTriNoRingFails, allowKeyCloneBreakFallback: !useAssumeAtDoor }
                   : { breakWindowOnlyOnRing: true, prioritizeTriangleLockpick: true, triNoRingAttempts: consecutiveTriNoRingFails, lockpickWaitSec: 1.8, emptyAirWaitSeatedSec: 1.0 },
                 passToggleCfg,
                 c.steal || {},
@@ -6745,7 +6754,10 @@
               const stealRes = yield* safeCall(ctx, "steal_car", stealCallCfg);
               if (_safeCallLastYielded) cycleYielded = true;
               summary.steal = stealRes;
-              if (stealRes && stealRes.ok) consecutiveTriNoRingFails = 0;
+              if (stealRes && stealRes.ok) {
+                consecutiveTriNoRingFails = 0;
+                consecutiveKeyCloneLiveRetries = 0;
+              }
               else if (stealRes && stealRes.triRetryNeeded) consecutiveTriNoRingFails++;
               if (stealRes && stealRes.hotwired) summary.hotwireCount++;
               if (stealRes && (stealRes.inCombat || stealRes.knockdownDetected || stealRes.reason === "aborted_in_combat" || stealRes.reason === "aborted_knockdown_standup")) {
@@ -6859,6 +6871,8 @@
                   waypointFailCooldownSec = 0;
                 }
                 consecutiveStealFails = 0;
+          consecutiveKeyCloneLiveRetries = 0;
+          skipApproachForKeyCloneRetry = false;
                 consecutivePhantomStealAborts = 0;
                 consecutiveTooFarAborts = 0;
                 failedWalkawayCount = 0;
@@ -7140,6 +7154,58 @@
                 continue;
               }
               consecutiveTooFarAborts = 0;
+              // FSM v232r (E352 c01 Silver G-Wagon `△ 複製鑰匙 / □ 破窗` Live-Prompt In-Place Retry Guard):
+              // If `steal_car` returned `ok: false` WITHOUT a hard veto while live `複製鑰匙`/`破窗` OCR is STILL
+              // visibly on screen right beside the car (`vehFrac >= 0.16` or `parkedCarTarget.present`), do NOT run
+              // `3f pos:lockpick_fail_reset_to_search` & walk away! Allow AT MOST ONE bounded in-place retry first!
+              const C_kcRetry = globalThis.__FSM_DRIVING_CORE__;
+              const liveKcOrBwNow = Boolean(
+                ctx.obs &&
+                ctx.obs.s1 === "on_foot" &&
+                (
+                  (C_kcRetry && typeof C_kcRetry.detectKeyClonePromptOcr === "function" && C_kcRetry.detectKeyClonePromptOcr(ctx.obs)) ||
+                  (Array.isArray(ctx.obs.v3LiveOCRSample) && ctx.obs.v3LiveOCRSample.some((s) => String(s || "").indexOf("破窗") >= 0))
+                )
+              );
+              const besideCarForKcRetry = Boolean(
+                ctx.obs && (
+                  (Number(ctx.obs.vehFrac) || 0) >= 0.16 ||
+                  (ctx.obs.traffic && ctx.obs.traffic.parkedCarTarget && ctx.obs.traffic.parkedCarTarget.present === true)
+                )
+              );
+              const hardVetoOnSteal = Boolean(
+                stealRes && (
+                  stealRes.ownRedSuvVetoed === true ||
+                  stealRes.unsellableCommercialVetoed === true ||
+                  stealRes.airStealVetoed === true ||
+                  stealRes.deadStillNoInteraction === true ||
+                  stealRes.inCombat === true ||
+                  stealRes.knockdownDetected === true ||
+                  stealRes.wantedOnFoot === true ||
+                  stealRes.cargoPryVetoed === true ||
+                  stealRes.reason === "empty_air_no_car_veto" ||
+                  stealRes.reason === "phantom_wall_zero_veh_veto" ||
+                  stealRes.reason === "post_bailout_reboard_lockout_veto"
+                )
+              );
+              if (
+                !globalShadow &&
+                !useAssumeAtDoor &&
+                !hardVetoOnSteal &&
+                liveKcOrBwNow &&
+                besideCarForKcRetry &&
+                consecutiveKeyCloneLiveRetries < 1 &&
+                ctx.obs &&
+                !ctx.obs.isWanted &&
+                !(Number(ctx.obs.wantedLevel) > 0)
+              ) {
+                consecutiveKeyCloneLiveRetries++;
+                skipApproachForKeyCloneRetry = true;
+                summary.lastNearDoorReason = "door_prompt";
+                continue;
+              }
+              consecutiveKeyCloneLiveRetries = 0;
+              skipApproachForKeyCloneRetry = false;
               // Pit Stop 7 (#457 Fix 1 + Fix 2) + Epoch 11 Mid-Run Hotfix #1 + FSM v231b (#2791):
               // Always cancel open `qteCls===1`, blacklist failed car 30s (prune 5.0m), clear `lastNearDoorReason = ""` & `bevTarget = null`!
               yield* runAtomicCancelQteIfOpen();

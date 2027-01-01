@@ -2530,6 +2530,7 @@
       // Pit Stop 38 (#628): Never lock onto passing sailboats/jet-skis while swimming in water!
       if (S_wat && typeof S_wat.isInWaterNow === "function" && S_wat.isInWaterNow(obs, ctx)) {
         onFootBevPinSec = 0.0;
+        globalThis.__FSM_DOCK_ALCOVE_LOOP__ = null;
         globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
         globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
         globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0;
@@ -4784,6 +4785,125 @@
         return false;
       }
 
+      // FSM v232r (E352 c03 105s Raised Loading-Dock Handrail Alcove Loop Breaker):
+      // Track persistent zero-progress / dense-enclosure (`staticCells >= 550 || bfc < 2.0`, off-road `roadFrac < 0.08`,
+      // `vehFrac < 0.06`, `physSpeedMps < 0.50 || bfc < 2.0`) looping ACROSS escape sub-modes (`mouse_maze`, `patio`,
+      // `courtyard_exit_sprint`, `wall_hug_pivot_escape`, `lock_sidestep_obstacle`). Strictly reset when leaving
+      // `on_foot` or reaching real street asphalt (`roadFrac >= 0.22`). After `>= 12.0s` (with 8.0s cooldown),
+      // execute a committed `0.65s` back-step + `2.15s` `150–180°` pivot toward the deepest open BEV sector +
+      // `2.80s` brisk walkout (`pos:alcove_uturn_escape`, strictly K6-clean `stage: "on_foot"`, water-cliff guarded)!
+      {
+        const bevDock = readObsBevLock(obs);
+        const dtDockObj = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+        const physSpdDock = (dtDockObj && dtDockObj.physSpeedMps !== undefined && dtDockObj.physSpeedMps !== null && Number.isFinite(Number(dtDockObj.physSpeedMps)))
+          ? Math.max(0.0, Number(dtDockObj.physSpeedMps))
+          : ((obs.physSpeedMps !== undefined && obs.physSpeedMps !== null && Number.isFinite(Number(obs.physSpeedMps))) ? Math.max(0.0, Number(obs.physSpeedMps)) : null);
+        const wantedDock = Boolean(obs.isWanted === true || Number(obs.wantedLevel) > 0 || (Array.isArray(obs.s1ActiveStates) && obs.s1ActiveStates.indexOf("is_wanted") >= 0));
+        if (!isOnFootOrFakeTealWallObs(obs) || wantedDock || obs.s1 === "in_combat" || obs.s1 === "in_water") {
+          globalThis.__FSM_DOCK_ALCOVE_LOOP__ = null;
+        } else if (bevDock && phase !== "dock_at_door" && Number(obs.qteCls) !== 1 && closeContactStreakSec < 0.04) {
+          if (!globalThis.__FSM_DOCK_ALCOVE_LOOP__ || typeof globalThis.__FSM_DOCK_ALCOVE_LOOP__ !== "object") {
+            globalThis.__FSM_DOCK_ALCOVE_LOOP__ = { trapSec: 0.0, cooldownSec: 0.0, lastDir: 1.0, breakoutCount: 0 };
+          }
+          const dSt = globalThis.__FSM_DOCK_ALCOVE_LOOP__;
+          if (dSt.cooldownSec > 0.0) dSt.cooldownSec = Math.max(0.0, dSt.cooldownSec - dtProbe);
+          const rfDock = (obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac))) ? Number(obs.roadFrac) : 1.0;
+          const vfDock = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac))) ? Number(obs.vehFrac) : 0.0;
+          const stCellsDock = Math.max(0, Number(bevDock.staticCells) || 0);
+          const bfcDock = Number.isFinite(Number(bevDock.bestFwdClearM)) ? Number(bevDock.bestFwdClearM) : 9.0;
+          const arcsDock = Array.isArray(bevDock.fwdArcClearM) && bevDock.fwdArcClearM.length >= 7 ? bevDock.fwdArcClearM : null;
+          const maxArcDock = arcsDock ? Math.max(...arcsDock.map((v) => Number(v) || 0.0)) : bfcDock;
+          const effBfcDock = Math.min(bfcDock, maxArcDock);
+          const denseDockTrapTick = Boolean(
+            rfDock < 0.08 &&
+            vfDock < 0.06 &&
+            (stCellsDock >= 550 || effBfcDock < 2.0) &&
+            ((physSpdDock !== null && physSpdDock < 0.50) || effBfcDock < 2.0)
+          );
+          if (rfDock >= 0.22 && (physSpdDock === null || physSpdDock >= 1.40)) {
+            dSt.trapSec = 0.0;
+          } else if (denseDockTrapTick) {
+            dSt.trapSec += dtProbe;
+          } else if (physSpdDock !== null && physSpdDock >= 1.80 && effBfcDock >= 5.0 && stCellsDock < 450) {
+            dSt.trapSec = Math.max(0.0, dSt.trapSec - dtProbe * 1.5);
+          }
+          if ((dSt.trapSec + 1e-6) >= 12.0 && dSt.cooldownSec <= 0.0 && !hasOpenSightSellableSedanForInterrupt(obs, corridor)) {
+            dSt.trapSec = 0.0;
+            dSt.cooldownSec = 8.0;
+            dSt.breakoutCount++;
+            // Pick deepest open BEV wing if clear (>= 1.5m margin), otherwise alternate direction cleanly!
+            const lDockM = Number.isFinite(Number(bevDock.leftClearM)) ? Number(bevDock.leftClearM) : (arcsDock ? Math.max(Number(arcsDock[0]) || 0, Number(arcsDock[1]) || 0) : 0);
+            const rDockM = Number.isFinite(Number(bevDock.rightClearM)) ? Number(bevDock.rightClearM) : (arcsDock ? Math.max(Number(arcsDock[5]) || 0, Number(arcsDock[6]) || 0) : 0);
+            let dSign = (Math.abs(rDockM - lDockM) >= 1.5) ? (rDockM > lDockM ? 1.0 : -1.0) : (-dSt.lastDir);
+            dSt.lastDir = dSign;
+            // Clear stale patio/courtyard ping-pong timers so breakout walks straight out!
+            globalThis.__PATIO_ROAD_EXIT_LEFT_SEC__ = 0.0;
+            globalThis.__PATIO_LOW_FLOW_SEC__ = 0.0;
+            courtyardNoRoadSec = 0.0;
+            track.locked = false;
+            track.dipStreak = 0;
+            phase = "acquire_target";
+            const C_geoDk = globalThis.__FSM_DRIVING_CORE__;
+            let dkT = 0.0;
+            while (dkT < 5.60 && totalElapsed < o.timeoutSec && ctx.obs && isOnFootOrFakeTealWallObs(ctx.obs)) {
+              const curDkObs = ctx.obs;
+              if (curDkObs.isWanted === true || Number(curDkObs.wantedLevel) > 0 || curDkObs.s1 === "in_combat" || curDkObs.s1 === "in_water") break;
+              const geoDk = (C_geoDk && typeof C_geoDk.readMinimapGeoShield === "function") ? C_geoDk.readMinimapGeoShield(curDkObs) : null;
+              const bevDkNow = readObsBevLock(curDkObs);
+              const arcsDkNow = bevDkNow && Array.isArray(bevDkNow.fwdArcClearM) && bevDkNow.fwdArcClearM.length >= 7 ? bevDkNow.fwdArcClearM : null;
+              let dkLx, dkLy, dkRx;
+              let dkBtns = [];
+              if (geoDk && (geoDk.cliffActive || geoDk.waterAhead >= 0.30)) {
+                dkLx = round4(geoDk.cliffLx);
+                dkLy = round4(Math.max(0.0, geoDk.cliffLy));
+                dkRx = round4(geoDk.cliffRx);
+              } else if (dkT < 0.65 - 1e-6) {
+                // Phase 1 (0.65s): step cleanly BACK & SIDEWAYS off handrail/corner!
+                dkLx = round4(0.65 * dSign);
+                dkLy = 0.75;
+                dkRx = round4(0.44 * dSign);
+              } else if (dkT < 2.80 - 1e-6) {
+                // Phase 2 (2.15s): committed 150–180° single-direction pivot away from alcove!
+                dkLx = round4(0.65 * dSign);
+                dkLy = 0.0;
+                dkRx = round4(0.44 * dSign);
+              } else {
+                // Phase 3 (2.80s): brisk walkout steered toward deepest open BEV sector!
+                let bestDkIdx = 3, bestDkClr = -1.0;
+                if (arcsDkNow) {
+                  for (let ai = 0; ai < 7; ai++) {
+                    const av = Number(arcsDkNow[ai]) || 0.0;
+                    if (av > bestDkClr) { bestDkClr = av; bestDkIdx = ai; }
+                  }
+                }
+                const dkSteer = arcsDkNow ? clamp((bestDkIdx - 3) / 3.0, -1.0, 1.0) : 0.0;
+                const centerDkClr = arcsDkNow ? (Number(arcsDkNow[3]) || 0.0) : 4.0;
+                if (arcsDkNow && bestDkClr < 1.5) {
+                  dkLx = round4(0.65 * dSign);
+                  dkLy = 0.0;
+                  dkRx = round4(0.44 * dSign);
+                } else {
+                  dkLx = round4(clamp(dkSteer * 0.65, -0.75, 0.75));
+                  dkLy = -0.95;
+                  dkRx = round4(clamp(dkSteer * 0.38, -0.42, 0.42));
+                  if (centerDkClr >= 2.5 && ((dkT % 0.40) < 0.16)) dkBtns = ["cross"];
+                }
+              }
+              yield {
+                lx: dkLx, ly: dkLy, rx: dkRx, ry: 0, r2: 0, l2: 0,
+                buttons: dkBtns, stage: "on_foot", tag: "pos:alcove_uturn_escape",
+              };
+              const dkDt = stepDt(ctx.obs);
+              dkT += dkDt;
+              totalElapsed += dkDt;
+              const curDkRf = (ctx.obs && Number.isFinite(Number(ctx.obs.roadFrac))) ? Number(ctx.obs.roadFrac) : 0.0;
+              if (dkT >= 3.40 && curDkRf >= 0.22) break;
+            }
+            continue;
+          }
+        }
+      }
+
       // FSM v223 (#2157 Vic 17:30 CST — "Mouse-in-a-Maze" On-Foot Escape `mouse_maze_escape`):
       // Escalates repeated pin bounces (`>=2` in `15s`), sky-stare/nadir wall-corner traps (`>=1.8s`), or
       // low-displacement corner traps (`<3.5m` in `12s`) into Right-Hand Wall-Follower + Tremaux Breadcrumb Grid!
@@ -5328,8 +5448,17 @@
           let ptLx, ptLy, ptRx;
           let ptBtns = [];
           const uCPt = Number(corridor.hood[1]) || 0.0;
+          const bevPt = readObsBevLock(obs);
+          const bfcPt = (bevPt && Number.isFinite(Number(bevPt.bestFwdClearM))) ? Number(bevPt.bestFwdClearM) : 9.0;
+          const arcsPt = bevPt && Array.isArray(bevPt.fwdArcClearM) && bevPt.fwdArcClearM.length >= 7 ? bevPt.fwdArcClearM : null;
+          const maxArcPt = arcsPt ? Math.max(...arcsPt.map((v) => Number(v) || 0.0)) : bfcPt;
+          const bevBlockedPt = Boolean(bevPt && Math.min(bfcPt, maxArcPt) < 1.6);
+          const dtPtObj = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+          const physSpdPt = (dtPtObj && dtPtObj.physSpeedMps !== undefined && dtPtObj.physSpeedMps !== null && Number.isFinite(Number(dtPtObj.physSpeedMps)))
+            ? Math.max(0.0, Number(dtPtObj.physSpeedMps))
+            : ((obs.physSpeedMps !== undefined && obs.physSpeedMps !== null && Number.isFinite(Number(obs.physSpeedMps))) ? Math.max(0.0, Number(obs.physSpeedMps)) : null);
           const c3RoadPt = Math.max(Number(corridor.R[3]) || 0.0, Number(corridor.R[4]) || 0.0, Number(corridor.R[5]) || 0.0);
-          const openAsphaltPt = Boolean(c3RoadPt >= 0.28 && ptRf >= 0.20 && uCPt >= 0.40);
+          const openAsphaltPt = Boolean(c3RoadPt >= 0.28 && ptRf >= 0.20 && uCPt >= 0.40 && !bevBlockedPt);
           if (geoPt && (geoPt.cliffActive || geoPt.waterAhead >= 0.35)) {
             ptLx = round4(geoPt.cliffLx);
             ptLy = round4(Math.max(0.0, geoPt.cliffLy));
@@ -5340,11 +5469,11 @@
             ptRx = round4(0.45 * ptSign);
             ptPivot = Math.max(0.0, ptPivot - dtProbe);
           } else {
-            if (ptHasFl && ptFl < 0.014) ptStall += dtProbe;
+            if ((ptHasFl && ptFl < 0.014) || (physSpdPt !== null && physSpdPt < 0.35) || bevBlockedPt) ptStall += dtProbe;
             else ptStall = Math.max(0.0, ptStall - dtProbe * 2.0);
-            if (ptHasFl && ptFl >= 0.020) ptFlowOk += dtProbe;
+            if ((ptHasFl && ptFl >= 0.020) && (physSpdPt === null || physSpdPt >= 0.80) && !bevBlockedPt) ptFlowOk += dtProbe;
             else ptFlowOk = 0.0;
-            if (uCPt < 0.34 || (ptStall + 1e-6) >= 1.1) {
+            if (uCPt < 0.34 || bevBlockedPt || (ptStall + 1e-6) >= 1.1) {
               if ((ptStall + 1e-6) >= 1.1) {
                 ptStall = 0.0;
                 ptPivot = 0.90;
@@ -6100,12 +6229,18 @@
         const bevGridAcq = extractBevGridForFrontier(bevAcq);
         const hasLive3dBevAcq = Boolean(bevAcq && (bevAcq.bev3dVoxelActive === true || bevGridAcq !== null));
         const pubFrontier = globalThis.__FSM_BEV_TARGET_PUB__ || globalThis.__FSM_BEV_TOPO__;
+        const bevAcqClearOk = Boolean(
+          !bevAcq || (
+            (!Number.isFinite(Number(bevAcq.bestFwdClearM)) || Number(bevAcq.bestFwdClearM) >= 2.2) &&
+            (!Array.isArray(bevAcq.fwdArcClearM) || bevAcq.fwdArcClearM.length < 7 || Math.max(...bevAcq.fwdArcClearM.map((v) => Number(v) || 0.0)) >= 2.2)
+          )
+        );
         if (acquireUnstickLeftSec > 0.0) {
           walkLx = round4(clamp(sweepDir * 0.75, -0.80, 0.80));
           walkLy = 0.55; // step back & pivot away from wall/pillar
           outRx = round4(clamp(sweepDir * 0.42, -0.44, 0.44));
           frontierGoal = null;
-        } else if (courtyardNoRoadSec >= 6.0 && guide.centerClear) {
+        } else if (courtyardNoRoadSec >= 6.0 && guide.centerClear && bevAcqClearOk) {
           // Deepest-corridor straight breakout out of pedestrian mall / courtyard (zero radar oscillation!)
           let deepIdx = 4;
           let deepVal = -1.0;
