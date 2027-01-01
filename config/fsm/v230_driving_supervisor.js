@@ -634,6 +634,7 @@
       lowBarrierProbeSawMotion: Boolean(savedStuckRouter.lowBarrierProbeSawMotion),
       lowBarrierProbeFlowSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierProbeFlowSec, 0.0)),
       lowBarrierRevConfirmedDead: Boolean(savedStuckRouter.lowBarrierRevConfirmedDead),
+      trafficTailgatePinSec: Math.max(0.0, readFinite(savedStuckRouter.trafficTailgatePinSec, 0.0)),
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -673,6 +674,7 @@
       lowBarrierProbeSawMotion: false,
       lowBarrierProbeFlowSec: 0.0,
       lowBarrierRevConfirmedDead: false,
+      trafficTailgatePinSec: 0.0,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -818,6 +820,7 @@
       stuckRouter.lowBarrierProbeSawMotion = false;
       stuckRouter.lowBarrierProbeFlowSec = 0.0;
       stuckRouter.lowBarrierRevConfirmedDead = false;
+      stuckRouter.trafficTailgatePinSec = 0.0;
       globalThis.__V232_STUCK_ROUTER__ = null;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
@@ -888,6 +891,7 @@
       stuckRouter.lowBarrierProbeSawMotion = false;
       stuckRouter.lowBarrierProbeFlowSec = 0.0;
       stuckRouter.lowBarrierRevConfirmedDead = false;
+      stuckRouter.trafficTailgatePinSec = 0.0;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
       }
@@ -2821,10 +2825,15 @@
           stuckRouter.rollingSpeedMps = stuckRouter.rollingSpeedMps * (1.0 - alphaRoll) + dynTruth.physSpeedMps * alphaRoll;
           if (leftM5c !== null) stuckRouter.rollingLeftM = leftM5c;
           if (rightM5c !== null) stuckRouter.rollingRightM = rightM5c;
-          // FSM v232j (#2965 P0 #1 — Eliminate `5a <-> 5c-2` 15x Parking-Lot Loop):
-          // ONLY clear `triedPlaybooks` / `failedRounds` / `recent5cTimes` after genuine sustained `5a` cruise
-          // (`>= 1.5s` continuous at `>= 3.0 m/s && !physStuckPushing && !l5ContactLocked`, OR `>= 4.5m` net post-exit cruise)!
-          if (dynTruth.physMoving && dynTruth.physSpeedMps >= 3.0 && !dynTruth.physStuckPushing && !l5Locked5c) {
+          // FSM v232j (#2965 P0 #1) + v232q (#3097 E351 c07 — NEVER wipe `triedPlaybooks` on wheelspin while nose-buried
+          // `< 2.5m` behind a stopped truck!): Require genuine open-forward sustained `5a` cruise (`physBestClearM >= 2.5`
+          // and center BEV arcs `[2..4] >= 2.0m`, `>= 1.5s` @ `>= 3.0 m/s` or `>= 4.5m` net cruise) before clearing!
+          const fwdArcsCruise5c = (bev5c && Array.isArray(bev5c.fwdArcClearM) && bev5c.fwdArcClearM.length >= 7) ? bev5c.fwdArcClearM : null;
+          const centerInnerMax5c = fwdArcsCruise5c
+            ? Math.max(readFinite(fwdArcsCruise5c[2], 0.0), readFinite(fwdArcsCruise5c[3], 0.0), readFinite(fwdArcsCruise5c[4], 0.0))
+            : 9.0;
+          const clearEnoughCleanCruise = Boolean(dynTruth.physBestClearM >= 2.5 && (!fwdArcsCruise5c || centerInnerMax5c >= 2.0));
+          if (dynTruth.physMoving && dynTruth.physSpeedMps >= 3.0 && !dynTruth.physStuckPushing && !l5Locked5c && clearEnoughCleanCruise) {
             stuckRouter.cleanCruiseSec += dt;
             stuckRouter.cleanCruiseDispM += Math.min(dynTruth.physSpeedMps, 12.0) * dt;
             if (
@@ -2852,6 +2861,47 @@
             stuckRouter.cleanCruiseSec = 0.0;
             stuckRouter.cleanCruiseDispM = 0.0;
           }
+          // FSM v232q (#3097 E351 c07 Stopped-Truck Bumper Push -> Fast `<= 3.0s` `5c-2` Traffic Lane-Cut):
+          // Pushing forward (`prevFwdR2 >= 0.25`) stalled (`!physMoving || physSpeedMps < 0.35`) behind a stopped
+          // vehicle (`center < 2.2m` or close lead car) with an open adjacent lane / dynamic vehicle presence triggers
+          // `5c-2` reverse + lane-cut at `>= 2.80s` (preserving brief `<= 2.5s` red-light / launch pauses)!
+          const frontDistTailgate = (tr5c && Number.isFinite(Number(tr5c.frontNearestDist)) && Number(tr5c.frontNearestDist) > 0.001)
+            ? Number(tr5c.frontNearestDist)
+            : 99.0;
+          const maxOuterLane5c = fwdArcsCruise5c
+            ? Math.max(
+                readFinite(fwdArcsCruise5c[0], 0.0), readFinite(fwdArcsCruise5c[1], 0.0),
+                readFinite(fwdArcsCruise5c[5], 0.0), readFinite(fwdArcsCruise5c[6], 0.0)
+              )
+            : 0.0;
+          const centerBlockedTailgate = Boolean(
+            dynTruth.physBestClearM < 2.2 ||
+            (fwdArcsCruise5c && centerInnerMax5c < 2.0) ||
+            frontDistTailgate < 0.28
+          );
+          const trafficTailgateEvidence = Boolean(
+            trafficBox5cNow ||
+            dynCells5c >= 20 ||
+            frontDistTailgate < 0.35 ||
+            (fwdArcsCruise5c && centerInnerMax5c < 2.0 && maxOuterLane5c >= 3.0)
+          );
+          const trafficTailgateTick = Boolean(
+            !inFinalBayHomingBold &&
+            dynTruth.physSeatedInCar === true &&
+            dynTruth.physEngineActive === true &&
+            (!dynTruth.physMoving || dynTruth.physSpeedMps < 0.35) &&
+            prevFwdR2 >= 0.25 &&
+            prevRevL2 < 0.10 &&
+            centerBlockedTailgate &&
+            trafficTailgateEvidence
+          );
+          if (trafficTailgateTick) {
+            stuckRouter.trafficTailgatePinSec += dt;
+          } else if (dynTruth.physMoving && dynTruth.physSpeedMps >= 1.5 && clearEnoughCleanCruise) {
+            stuckRouter.trafficTailgatePinSec = 0.0;
+          } else {
+            stuckRouter.trafficTailgatePinSec = Math.max(0.0, stuckRouter.trafficTailgatePinSec - dt * 1.5);
+          }
           // FSM v232j (#2965 P0 #2 — High-Centered / Tilted Barrier Beaching Detector):
           // Track `>= 2.0s` zero-speed tilted/blocked beaching so `5c-5` rocking -> `5c-6`/`5d` bailout triggers even if `physStuckPushing` lags!
           const tiltedOrBlockedZeroSpd = Boolean(
@@ -2876,6 +2926,7 @@
             stuckRouter.lowBarrierRevConfirmedDead = false;
           }
           const lowBarrierZeroMotionTick = Boolean(
+            !trafficTailgateTick &&
             dynTruth.physSeatedInCar === true &&
             !dynTruth.physMoving &&
             dynTruth.physSpeedMps < 0.3 &&
@@ -2904,6 +2955,7 @@
         const tiltedBeached5cNow = Boolean((stuckRouter.tiltedBeachedSec + 1e-6) >= 2.0 && (bevPitchAbs5c >= 15.0 || rollDeg5c >= 18.0));
         const bevRevClear5c = (bev5c && Number.isFinite(Number(bev5c.bestRevClearM))) ? Number(bev5c.bestRevClearM) : 4.0;
         const lowBarrierZeroMotionNow = Boolean(
+          !(stuckRouter.trafficTailgatePinSec > 0.0) &&
           dynTruth.physSeatedInCar === true &&
           !dynTruth.physMoving &&
           dynTruth.physSpeedMps < 0.3 &&
@@ -2926,6 +2978,12 @@
         );
         const tiltedOrRolled5cNow = Boolean(bevPitchAbs5c >= 15.0 || rollDeg5c >= 18.0);
         const lowBarrierRearOpen5c = Boolean(bevRevClear5c >= 1.2 || dynTruth.physBestRevDir !== 0);
+        const trafficTailgatePin5cNow = Boolean(
+          !inFinalBayHomingBold &&
+          dynTruth.physSeatedInCar === true &&
+          dynTruth.physEngineActive === true &&
+          (stuckRouter.trafficTailgatePinSec + 1e-6) >= 2.80
+        );
         const lowBarrierPin5cNow = Boolean(
           !stuckRouter.lowBarrierRevConfirmedDead &&
           !tiltedOrRolled5cNow &&
@@ -3016,7 +3074,7 @@
             if (!lowBarrierRearOpen5c && notTried("5c-5")) return "5c-5";
           }
           if ((highCenter5cNow || tiltedBeached5cNow) && notTried("5c-5")) return "5c-5";
-          if (trafficBox5cNow && notTried("5c-2")) return "5c-2";
+          if ((trafficBox5cNow || trafficTailgatePin5cNow) && notTried("5c-2")) return "5c-2";
           if (insideCorner5cNow && notTried("5c-3")) return "5c-3";
           if (sideScrape5cNow && notTried("5c-1")) return "5c-1";
           if (notTried("5c-4") && !(lowBarrierPin5cNow && !lowBarrierRearOpen5c)) return "5c-4";
@@ -3162,11 +3220,12 @@
           if (typeof H_5c.clearLoopAlert === "function") H_5c.clearLoopAlert();
         }
 
-        // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or low-barrier pin / rollover / tilted beaching)
+        // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or traffic tailgate / low-barrier pin / rollover / tilted beaching)
         const triggerStuckRouter = Boolean(
           !inActivePlaybook5c &&
           boldRevCooldownSec <= 0 && (
             (dynTruth.physStuckPushing === true && dynTruth.physEngineActive === true) ||
+            trafficTailgatePin5cNow ||
             lowBarrierPin5cNow ||
             tiltedBeached5cNow ||
             flipped5cNow
@@ -3181,6 +3240,7 @@
           stuckRouter.lowBarrierPinSec = 0.0;
           stuckRouter.lowBarrierRpmSec = 0.0;
           stuckRouter.lowBarrierDeadVetoSec = 0.0;
+          stuckRouter.trafficTailgatePinSec = 0.0;
           const barrierBlocked5bInTrigger = Boolean(caller5c === "5b" && (l5Locked5c || dynTruth.physBestClearM < 1.2));
           if (barrierBlocked5bInTrigger) {
             stuckRouter.barrier5bHandoffActive = true;
@@ -3361,9 +3421,22 @@
             stuckRouter.playbookDurSec = 1.20;
             boldRevCooldownSec = 0.60;
           } else if (picked5c === "5c-2") {
-            // `5c-2 車陣切道`: brief `0.95s` reverse clear + `1.20s` cut into open lane (`2.15s`)
-            stuckRouter.playbookDir = dynTruth.physBestRevDir !== 0 ? dynTruth.physBestRevDir : (dynTruth.physBestOpenSteer >= 0 ? -1 : 1);
-            stuckRouter.playbookDurSec = 2.15;
+            // `5c-2 車陣切道` (FSM v232q #3097 E351 c07): Full `1.35s` reverse clear off rear bumper + `1.35s` committed
+            // cut into the wider open adjacent BEV lane (`2.70s` total; avoids 0.35s micro-reverse re-ramming truck!)
+            let dir5c2 = 0;
+            if (bayArcs6a.hasArcs) {
+              const leftLane5c2 = Math.max(bayArcs6a.leftWingM, readFinite(bev5c && bev5c.fwdArcClearM && bev5c.fwdArcClearM[0], 0.0));
+              const rightLane5c2 = Math.max(bayArcs6a.rightWingM, readFinite(bev5c && bev5c.fwdArcClearM && bev5c.fwdArcClearM[6], 0.0));
+              if (Math.abs(rightLane5c2 - leftLane5c2) >= 1.2) {
+                const openLaneSign = rightLane5c2 > leftLane5c2 ? 1 : -1;
+                dir5c2 = -openLaneSign; // Reverse away so forward cut (`-playbookDir`) steers straight into open lane!
+              }
+            }
+            if (dir5c2 === 0) {
+              dir5c2 = dynTruth.physBestRevDir !== 0 ? dynTruth.physBestRevDir : (dynTruth.physBestOpenSteer >= 0 ? -1 : 1);
+            }
+            stuckRouter.playbookDir = dir5c2;
+            stuckRouter.playbookDurSec = 2.70;
             boldRevCooldownSec = 0.80;
             stuckReversesInSlice++;
           } else if (picked5c === "5c-3") {
@@ -3521,18 +3594,18 @@
             finalizePlaybook5c("5c-3", false);
           }
         } else if (stuckRouter.activePlaybook === "5c-2") {
-          // `5c-2 車陣切道`: 0.95s reverse clear + 1.20s cut into open lane
-          // FSM v232j (#2965 P0 #1): Only integrate FORWARD cut displacement (`>= 0.95s`), capped at `<= 6.0 m/s`
-          // so reverse backing + 1-frame wheelspin spikes (`12..18.5 m/s`) NEVER fake `playbookDispM >= 1.5m`!
+          // `5c-2 車陣切道` (FSM v232q #3097 E351 c07): `1.35s` reverse clear + `1.35s` committed cut into open lane!
+          // Only integrate FORWARD cut displacement (`>= 1.35s` & `physBestClearM >= 2.0`), capped at `<= 6.0 m/s`,
+          // and require `>= 0.85s` forward cut (`>= 2.20s`) + open clearance (`>= 3.5m`) before early exit!
           stuckRouter.playbookElapsedSec += dt;
-          if (stuckRouter.playbookElapsedSec >= 0.95 && dynTruth.physMoving && !dynTruth.physStuckPushing && !l5Locked5c) {
+          if (stuckRouter.playbookElapsedSec >= 1.35 && dynTruth.physMoving && !dynTruth.physStuckPushing && !l5Locked5c && dynTruth.physBestClearM >= 2.0) {
             stuckRouter.playbookDispM += Math.min(dynTruth.physSpeedMps, 6.0) * dt;
           }
-          if (stuckRouter.playbookElapsedSec < 0.95) {
-            const p2r = L0 ? L0.primReverseClear(stuckRouter.playbookDir, 0.72, 0.48, "pos:stuck_5c2_traffic_cut") : null;
+          if (stuckRouter.playbookElapsedSec < 1.35) {
+            const p2r = L0 ? L0.primReverseClear(stuckRouter.playbookDir, 0.72, 0.50, "pos:stuck_5c2_traffic_cut") : null;
             act.lx = p2r ? p2r.lx : clamp(0.72 * stuckRouter.playbookDir, -1.0, 1.0);
             act.r2 = 0.0;
-            act.l2 = p2r ? p2r.l2 : 0.48;
+            act.l2 = p2r ? p2r.l2 : 0.50;
             act.buttons = [];
             act.tag = "pos:stuck_5c2_traffic_cut";
             isMpcRevOrPeek = true;
@@ -3545,7 +3618,7 @@
             act.tag = "pos:stuck_5c2_traffic_cut";
           }
           if (H_5c) H_5c.stamp(act, "5c-2");
-          if ((stuckRouter.playbookElapsedSec >= 1.15 && stuckRouter.playbookDispM >= 1.5 && dynTruth.physSpeedMps >= 3.0) || stuckRouter.playbookElapsedSec >= stuckRouter.playbookDurSec) {
+          if ((stuckRouter.playbookElapsedSec >= 2.20 && stuckRouter.playbookDispM >= 2.0 && dynTruth.physSpeedMps >= 3.0 && dynTruth.physBestClearM >= 3.5) || stuckRouter.playbookElapsedSec >= stuckRouter.playbookDurSec) {
             finalizePlaybook5c("5c-2", false);
           }
         } else if (stuckRouter.activePlaybook === "5c-1") {

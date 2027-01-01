@@ -3767,6 +3767,8 @@
 
     function* runCombatEscapeSprint() {
       let burstSec = 0;
+      let openEscapeMovingSec = 0.0;
+      let blockedPinSec = 0.0;
       let grapplePinSec = 0.0;
       let blindGrappleCdSec = 0.0;
       let sawInCombatBurst = Boolean(ctx.obs && ctx.obs.s1 === "in_combat");
@@ -3857,11 +3859,13 @@
         // and flee immediately (`ly = -1.0, buttons: ["cross"]`, ZERO melee inputs!).
         let escLx = 0.25;
         let escRx = 0.14;
+        let bestClrSpr = 9.0;
         const bevSpr = obsSpr && ((obsSpr.bev && typeof obsSpr.bev === "object") ? obsSpr.bev : ((obsSpr.bev25cm && typeof obsSpr.bev25cm === "object") ? obsSpr.bev25cm : null));
         const arcsSpr = bevSpr && Array.isArray(bevSpr.fwdArcClearM) && bevSpr.fwdArcClearM.length >= 7 ? bevSpr.fwdArcClearM : null;
         if (arcsSpr) {
           const arcSteer7Spr = [-0.75, -0.52, -0.26, 0.0, 0.26, 0.52, 0.75];
-          let bestASpr = 3, bestClrSpr = -1.0;
+          let bestASpr = 3;
+          bestClrSpr = -1.0;
           for (let ai = 0; ai < 7; ai++) {
             const cV = Number(arcsSpr[ai]);
             if (Number.isFinite(cV) && cV > bestClrSpr) { bestClrSpr = cV; bestASpr = ai; }
@@ -3869,6 +3873,11 @@
           if (bestClrSpr >= 2.0) {
             escLx = arcSteer7Spr[bestASpr];
             escRx = Math.max(-0.42, Math.min(0.42, escLx * 0.45));
+          } else if (blockedPinSec >= 0.80) {
+            // FSM v232q (#3097 E351 c07): Pinned against car door/truck side during pullout (`bestClr < 2.0m`) —
+            // peel sharply around obstacle instead of jogging into the door at `+0.25` for 4s!
+            escLx = (Math.floor(blockedPinSec / 1.2) % 2 === 0) ? -0.78 : 0.78;
+            escRx = escLx * 0.45;
           }
         } else {
           let leftD = 0.60;
@@ -3909,6 +3918,32 @@
         const dtC = stepDt(ctx.obs);
         combatVetoLeftSec = Math.max(0, combatVetoLeftSec - dtC);
         burstSec += dtC;
+        if (arcsSpr && bestClrSpr < 2.0) {
+          blockedPinSec += dtC;
+        } else {
+          blockedPinSec = 0.0;
+        }
+        // FSM v232q (#3097 E351 c07): Guarantee a full `>= 5.5s` of ACTUAL open-corridor moving sprint away from
+        // the attacker (strictly bounded at `burstSec < 12.0` / `14.0` ceiling!) so 4.5s spent trapped in the car-door
+        // pullout animation doesn't burn the entire `8.0s` combat timer and drop Jason `2m` from the angry driver!
+        const dtSprNow = readDynTruthMission(ctx.obs || obsSpr);
+        const curObsMove = ctx.obs || obsSpr;
+        const hasMmEsc = curObsMove && curObsMove.minimapDiff !== undefined && curObsMove.minimapDiff !== null && Number.isFinite(Number(curObsMove.minimapDiff));
+        const hasEgoEsc = curObsMove && curObsMove.egoSpeed !== undefined && curObsMove.egoSpeed !== null && Number.isFinite(Number(curObsMove.egoSpeed));
+        const openEscMovingNow = Boolean(
+          !isKnockedDownSpr &&
+          (!arcsSpr || bestClrSpr >= 3.5) && (
+            dtSprNow
+              ? (dtSprNow.physMoving === true && dtSprNow.physSpeedMps >= 1.5)
+              : ((!hasMmEsc || Number(curObsMove.minimapDiff) >= 0.80) && (!hasEgoEsc || Number(curObsMove.egoSpeed) >= 0.06))
+          )
+        );
+        if (openEscMovingNow) {
+          openEscapeMovingSec += dtC;
+        }
+        if (combatVetoLeftSec <= 0.25 && openEscapeMovingSec < 5.5 && burstSec < 12.0) {
+          combatVetoLeftSec = Math.max(combatVetoLeftSec, 0.50);
+        }
         if (ocrGrappleCdSec > 0) ocrGrappleCdSec = Math.max(0.0, ocrGrappleCdSec - dtC);
         if (blindGrappleCdSec > 0) blindGrappleCdSec = Math.max(0.0, blindGrappleCdSec - dtC);
 
@@ -9098,6 +9133,24 @@
               driveRes.yankedIntoCombat ||
               (ctx.obs && ctx.obs.s1 === "in_combat")
             ) {
+              // FSM v232q (#3097 E351 c07): Blacklist the pullout/combat zone (`25s, 10m`) so after sprinting away,
+              // `lock_and_approach_target` NEVER locks back onto the SUV/truck sitting right beside the angry NPC!
+              globalThis.__FSM_BEV_TARGET__ = null;
+              if (!Array.isArray(globalThis.__FSM_BLACKLISTED_CARS__)) globalThis.__FSM_BLACKLISTED_CARS__ = [];
+              const blCmb = globalThis.__FSM_BLACKLISTED_CARS__;
+              let mergedCmb = false;
+              for (let biC = 0; biC < blCmb.length; biC++) {
+                if (blCmb[biC] && Math.hypot(Number(blCmb[biC].fwdM) || 0, Number(blCmb[biC].latM) || 0) <= 4.0) {
+                  blCmb[biC].radiusM = Math.max(Number(blCmb[biC].radiusM) || 0, 10.0);
+                  blCmb[biC].ttlSec = Math.max(Number(blCmb[biC].ttlSec) || 0, 25.0);
+                  blCmb[biC].reason = "combat_pullout_zone";
+                  mergedCmb = true;
+                  break;
+                }
+              }
+              if (!mergedCmb) {
+                blCmb.push({ fwdM: 0.0, latM: 0.0, radiusM: 10.0, ttlSec: 25.0, reason: "combat_pullout_zone" });
+              }
               combatVetoLeftSec = 8.0;
               yield* runCombatEscapeSprint();
             }

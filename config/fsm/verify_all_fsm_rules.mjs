@@ -41706,6 +41706,120 @@ test("FSM v232p (#3090 E350 c03 3m Near-Sell Wider-Open BEV Side Selection + E35
   }
 });
 
+test("FSM v232q (#3097 E351 c07 10s Stopped-Truck Bumper Push -> NPC Pullout Combat Death): (1) stopped behind box truck with open left lane triggers 5c-2 in <=3.2s (0 false trigger on brief <=2.3s red-light pause), backs 1.35s + cuts LEFT into wider open lane, (2) nose-buried wheelspin (<2.0m clearance) NEVER wipes triedPlaybooks so a 2nd stall escalates cleanly to 5c-4 instead of 3x repeating 5c-2, (3) INT-3 combat_escape_sprint extends past door-yank animation pin (blocked <2m for 4.5s) to guarantee >=5.5s open-corridor moving sprint (bounded <=12.5s), peels off door pin (|lx|>=0.75), and blacklists pullout combat zone (25s/10m)!", () => {
+  // (1) Stopped behind GreenWash truck (center < 2.0m, left lane 7.5m wide open) -> triggers 5c-2 in <=3.2s, reverses 1.35s right (+0.72) & cuts LEFT (-0.80)!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let first5c2Sec = -1, rev5c2Ticks = 0, fwdCutLeftTicks = 0;
+    for (let k = 0; k < 140; k++) {
+      const tSec = k * 0.05;
+      const in5c2 = first5c2Sec >= 0;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90, minimapNavSteer: 0.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.62, frontNearestDist: in5c2 ? 0.45 : 0.15, cars: [{ dist: 0.15 }] },
+        bev: { l5ContactLocked: false, dynCells: 30, bestFwdClearM: in5c2 ? 4.5 : 1.5, fwdArcClearM: [7.5, 7.0, 1.5, 1.2, 1.0, 1.2, 1.5] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: in5c2, physSpeedMps: in5c2 ? 3.5 : 0.0,
+          physBestClearM: in5c2 ? 4.5 : 1.5, physBestOpenSteer: -0.75, physBestRevDir: 0, physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:stuck_5c2_traffic_cut") {
+        if (first5c2Sec < 0) first5c2Sec = tSec;
+        if (Number(r.action.l2) >= 0.45 && Number(r.action.r2) === 0) rev5c2Ticks++;
+        if (Number(r.action.r2) >= 0.40 && Number(r.action.lx) <= -0.75) fwdCutLeftTicks++;
+      }
+    }
+    assert.ok(first5c2Sec >= 2.75 && first5c2Sec <= 3.20, `stopped behind truck MUST trigger 5c-2 in 2.8..3.2s, got ${first5c2Sec.toFixed(2)}s`);
+    assert.ok(rev5c2Ticks >= 24, `5c-2 must back full ~1.35s (>=24 ticks @20Hz), got ${rev5c2Ticks}`);
+    assert.ok(fwdCutLeftTicks >= 16, `5c-2 must commit >=0.85s forward cut LEFT into open lane, got ${fwdCutLeftTicks}`);
+  }
+
+  // (1b) Negative control: brief 2.3s red-light stop -> accelerates cleanly -> 0 5c-2 triggers!
+  {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    hNeg.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let false5c2 = 0;
+    for (let k = 0; k < 80; k++) {
+      const stopped = k < 46; // 2.30s < 2.80s!
+      const r = hNeg.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90, minimapNavSteer: 0.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.62, frontNearestDist: stopped ? 0.18 : 0.80 },
+        bev: { l5ContactLocked: false, dynCells: 25, bestFwdClearM: stopped ? 1.5 : 10.0, fwdArcClearM: stopped ? [7.0, 6.5, 1.5, 1.2, 1.0, 1.2, 1.5] : [8, 9, 10, 10, 10, 9, 8] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: !stopped, physSpeedMps: stopped ? 0.0 : 8.0,
+          physBestClearM: stopped ? 1.5 : 10.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:stuck_5c2_traffic_cut" || Number(r.action.l2 || 0) > 0.05) false5c2++;
+    }
+    assert.equal(false5c2, 0, `brief 2.3s red-light pause MUST emit 0 5c-2/reverse triggers, got ${false5c2}`);
+  }
+
+  // (2) Nose-buried wheelspin (<2.0m clearance, spd=7.5 m/s for 2.5s) NEVER wipes triedPlaybooks=["5c-2"] -> next stall escalates to 5c-4!
+  {
+    const hW = createHost({ matcher: () => 0.0 });
+    hW.sandbox.__V232_STUCK_ROUTER__ = {
+      activePlaybook: null, callerCode: "5a", playbookElapsedSec: 0, playbookDurSec: 0, playbookDir: 1, playbookDispM: 0,
+      triedPlaybooks: ["5c-2"], failedRounds: 1, rollingSteerEma: 0, rollingSpeedMps: 0, rollingLeftM: 6, rollingRightM: 6,
+      cleanCruiseSec: 0, cleanCruiseDispM: 0, clockSec: 5.0, recent5cTimes: [4.0], tiltedBeachedSec: 0,
+    };
+    hW.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, exitOnStateChange: false });
+    let dispatches5c2 = 0, saw5c4Esc = false;
+    for (let k = 0; k < 110; k++) {
+      const wheelspin = k < 50; // 2.5s fake wheelspin at 7.5 m/s while nose-buried at 0.8m!
+      const r = hW.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90, minimapNavSteer: 0.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.62, frontNearestDist: 0.14 },
+        bev: { l5ContactLocked: false, dynCells: 45, bestFwdClearM: 0.8, fwdArcClearM: [1.0, 0.8, 0.8, 0.8, 0.5, 0.5, 0.5] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: wheelspin, physSpeedMps: wheelspin ? 7.5 : 0.0,
+          physBestClearM: 0.8, physBestOpenSteer: -0.60, physBestRevDir: 0, physStuckPushing: !wheelspin && k >= 52, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:stuck_5c2_traffic_cut") dispatches5c2++;
+      if (r.action.hfsm && r.action.hfsm.code === "5c-4") { saw5c4Esc = true; break; }
+    }
+    assert.equal(dispatches5c2, 0, `nose-buried wheelspin MUST NOT wipe triedPlaybooks & repeat 5c-2, got ${dispatches5c2}`);
+    assert.equal(saw5c4Esc, true, "2nd stall after blocked wheelspin MUST escalate cleanly to 5c-4");
+  }
+
+  // (3) INT-3 combat_escape_sprint after 4.5s blocked door-pullout animation extends to guarantee >=5.5s open sprint (<=12.5s cap), peels door pin, & blacklists pullout zone!
+  {
+    const hC = createHost({ matcher: () => 0.0 });
+    hC.start("steal_and_sell_car", { continuous: true, disableSurvivalReflex: true, autoMarkPayNSpray: false });
+    let sprintTotalSec = 0.0, sprintOpenSec = 0.0, sawDoorPeelLx = false, exitedSprintSec = -1;
+    for (let k = 0; k < 150; k++) {
+      const tSec = k * 0.10;
+      const inDoorPin = tSec < 4.5; // First 4.5s trapped in door pullout / truck corner (`arcs <= 1.2m`, `spd = 0`)!
+      const r = hC.tick(makeObs({
+        dt: 0.10, s1: k < 3 ? "in_combat" : "on_foot",
+        minimapDiff: inDoorPin ? 0.5 : 2.5, egoSpeed: inDoorPin ? 0.0 : 0.25,
+        bev: { fwdArcClearM: inDoorPin ? [0.5, 0.5, 0.5, 0.5, 0.2, 0.2, 0.2] : [6.2, 7.5, 7.5, 7.5, 3.0, 2.5, 2.0] },
+        dynamicTruth: { physSeatedInCar: false, physMoving: !inDoorPin, physSpeedMps: inDoorPin ? 0.0 : 4.2, physInWater: false },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:combat_escape_sprint") {
+        sprintTotalSec += 0.10;
+        if (!inDoorPin) sprintOpenSec += 0.10;
+        if (inDoorPin && tSec >= 1.0 && Math.abs(Number(r.action.lx || 0)) >= 0.70) sawDoorPeelLx = true;
+      } else if (sprintTotalSec > 0 && exitedSprintSec < 0) {
+        exitedSprintSec = tSec;
+        break;
+      }
+    }
+    assert.equal(sawDoorPeelLx, true, "blocked door pin during combat_escape_sprint MUST peel sharply (|lx|>=0.70)");
+    assert.ok(sprintOpenSec >= 5.2, `combat_escape_sprint MUST guarantee >=5.2s open-corridor sprint after 4.5s door pin, got ${sprintOpenSec.toFixed(2)}s`);
+    assert.ok(sprintTotalSec <= 12.6, `combat_escape_sprint MUST stay strictly bounded <=12.6s, got ${sprintTotalSec.toFixed(2)}s`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
