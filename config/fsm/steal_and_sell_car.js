@@ -5517,6 +5517,79 @@
       return { yielded: yieldedAny };
     }
 
+    // FSM v234c (#3325 E379 c06 Van-Roof Camera-Clip False `s1="menu"` Unclip Cure):
+    // Strict context-aware check ensuring ZERO Pause/Map/Shop UI (`!isPauseOrMapUiVisible`, VI logo < 0.45)
+    // before running a bounded K6-clean camera orbit/pitch unclip (`qte_lockpick`, `<= 0.35s`) + optional
+    // BEV-CBF-safe gentle forward roll (`driving`, `r2=0.34`, `0% r2+l2`, `<= 0.30s`) instead of looping `○`!
+    let falseMenuUnclipSign = 1;
+    function isFalseMenuCamClipWithCtx(cChk, shopOcr) {
+      if (!cChk || !cChk.obs || cChk.obs.s1 !== "menu") return false;
+      if (!isFalseMenuLiveDriveMission(cChk.obs, shopOcr)) return false;
+      if (isPauseOrMapUiVisible(cChk)) return false;
+      const pbFm = matchCvSig(cChk, BLIND_MATCHER_PROBE_MISSION_SIG);
+      const viFm = matchCvSig(cChk, PAUSE_VI_PINK_LOGO_SIG);
+      if (viFm >= 0.45 && Math.abs(viFm - pbFm) > 0.15) return false;
+      return true;
+    }
+
+    function* runFalseMenuCamUnclipProbe() {
+      let yieldedAny = false;
+      falseMenuUnclipSign = -falseMenuUnclipSign;
+      const rxUnclip = Number((0.55 * falseMenuUnclipSign).toFixed(2));
+      // Phase 1 (`<= 0.35s`): K6-clean `qte_lockpick` camera pitch-up + orbit nudge (`0` buttons, `0% r2+l2`)
+      let uCamT = 0.0;
+      while (
+        uCamT < 0.35 &&
+        ctx.obs &&
+        isFalseMenuCamClipWithCtx(ctx) &&
+        !(ctx.obs.dynamicTruth && ctx.obs.dynamicTruth.physSeatedInCar === true)
+      ) {
+        const uAct = {
+          lx: 0, ly: 0, rx: rxUnclip, ry: -0.55, r2: 0, l2: 0,
+          buttons: [], stage: "qte_lockpick", tag: "pos:false_menu_cam_unclip",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(uAct, "5a");
+        }
+        yieldedAny = true;
+        yield uAct;
+        uCamT += stepDt(ctx.obs);
+      }
+      // Phase 2 (`<= 0.30s`): BEV-CBF-safe gentle forward nudge (`r2=0.34`, `0% r2+l2`) to pop chase cam out of van roof
+      let uDrvT = 0.0;
+      while (
+        uDrvT < 0.30 &&
+        ctx.obs &&
+        isFalseMenuCamClipWithCtx(ctx) &&
+        !(ctx.obs.dynamicTruth && ctx.obs.dynamicTruth.physSeatedInCar === true)
+      ) {
+        const bU = (ctx.obs.bev && typeof ctx.obs.bev === "object")
+          ? ctx.obs.bev
+          : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+        const l5U = Boolean(bU && bU.l5ContactLocked === true);
+        const fwdClrU = (bU && Number.isFinite(Number(bU.bestFwdClearM))) ? Number(bU.bestFwdClearM) : 0.0;
+        const cmdBlkCloseU = Boolean(bU && bU.cmdArcBlocked === true && Number.isFinite(Number(bU.cmdArcClearM)) && Number(bU.cmdArcClearM) <= 2.25);
+        if (l5U || cmdBlkCloseU || fwdClrU < 2.25) break;
+        const dAct = {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.34, l2: 0,
+          buttons: [], stage: "driving", tag: "pos:false_menu_cam_unclip_drive",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(dAct, "5a");
+        }
+        yieldedAny = true;
+        yield dAct;
+        uDrvT += stepDt(ctx.obs);
+      }
+      const unclipped = Boolean(
+        ctx.obs && (
+          ctx.obs.s1 === "in_vehicle" ||
+          (ctx.obs.dynamicTruth && ctx.obs.dynamicTruth.physSeatedInCar === true)
+        )
+      );
+      return { yielded: yieldedAny, unclipped: unclipped };
+    }
+
     while (true) {
       summary.cycles++;
       updatePostLoadingGrace(ctx.obs, 0);
@@ -12245,7 +12318,7 @@
         ? C_s4.detectPayNSprayShopOcr(obs)
         : { shopOpen: false, strongShopMenu: false };
       const shopOcrS4 = readShopS4(ctx.obs);
-      const falseMenuS4 = isFalseMenuLiveDriveMission(ctx.obs, shopOcrS4);
+      const falseMenuS4 = isFalseMenuCamClipWithCtx(ctx, shopOcrS4);
       if ((!falseMenuS4 && ctx.obs.s1 === "menu") || (summary.lastDrive && summary.lastDrive.shopOverlayDetected === true) || shopOcrS4.strongShopMenu || shopOverlayFromDrive) {
         const togglesNow = getToggles(c);
         let allowOverlaySell = Boolean((summary.lastDrive && summary.lastDrive.shopOverlayDetected === true) || shopOcrS4.strongShopMenu || shopOverlayFromDrive);
@@ -12269,8 +12342,19 @@
           // v190 (#1620/#1621 E221 c10@2866..3029): Dismiss Pause Menu (`攝影工坊 | ◎商店`) directly via K6-clean
           // `map_waypoint` (`pos:exit_accidental_pause_menu` / `pos:exit_accidental_pause_wait`) with crisp 0.35s
           // event-driven settle — NEVER emitting false `sell_menu_wait` or entering `sell_car_menu` on Pause Menu!
+          // FSM v234c (#3325 E379 c06): Belt-and-suspenders — if false `s1="menu"` van-roof clip appears during
+          // Pause dismissal (`isFalseMenuCamClipWithCtx`), NEVER loop `○`; unclip camera & break immediately!
           let escElapsed = 0;
           while (escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
+            if (isFalseMenuCamClipWithCtx(ctx, readShopS4(ctx.obs))) {
+              const unclipPauseRes = yield* runFalseMenuCamUnclipProbe();
+              if (unclipPauseRes && unclipPauseRes.yielded) cycleYielded = true;
+              if (unclipPauseRes && unclipPauseRes.unclipped) {
+                causalVehicleLatched = true;
+                lastCycleWasOnFoot = false;
+              }
+              break;
+            }
             // v175 (#1468 E205 c17 exact path): inside `accidentalPauseBeforeDrive` (driveSlices===0),
             // ONLY reveal shop on genuine `strongShopMenu || sellConfirmModal` (NEVER weak `shopOpen` toast!).
             if (isStrongShopS4(ctx.obs)) {
@@ -12460,19 +12544,26 @@
         consecutiveMissionIdleTicks = 0;
       } else {
         const s1Idle = String((ctx.obs && ctx.obs.s1) || "on_foot");
+        const falseMenuIdleNow = Boolean(!globalShadow && s1Idle === "menu" && isFalseMenuCamClipWithCtx(ctx));
         const isNeutralMenuOrLoadIdle = Boolean(
           globalShadow ||
-          s1Idle === "menu" ||
+          (s1Idle === "menu" && !falseMenuIdleNow) ||
           s1Idle === "map" ||
           s1Idle === "loading" ||
           s1Idle === "cutscene"
         );
         consecutiveMissionIdleTicks++;
-        // FSM v232x (#3172 Hard Structural Anti-K5 Invariant):
-        // `mission_continuous_idle` MUST NEVER yield > 4 consecutive ticks in live gameplay without an active
-        // recovery tag (`pos:topdown_seat_cam_relevel` or `pos:idle_camera_probe_recover`), making
-        // `K5_STATE_OVER_30S:mission_continuous_idle` structurally impossible (while preserving neutral menu/map/loading)!
-        if (!isNeutralMenuOrLoadIdle && consecutiveMissionIdleTicks > 4) {
+        // FSM v234c (#3325 E379 c06 Van-Roof Camera-Clip False `s1="menu"` Cure):
+        // Do NOT sit frozen in `mission_continuous_idle` or loop `○` when `s1="menu"` contradicts live
+        // gameplay (`route.active`, live HUD/street, ZERO Pause/Map/Shop tokens, `viLogoSc < 0.45`)!
+        if (falseMenuIdleNow && consecutiveMissionIdleTicks >= 2) {
+          consecutiveMissionIdleTicks = 0;
+          const unclipIdleRes = yield* runFalseMenuCamUnclipProbe();
+          if (unclipIdleRes && unclipIdleRes.unclipped) {
+            causalVehicleLatched = true;
+            lastCycleWasOnFoot = false;
+          }
+        } else if (!isNeutralMenuOrLoadIdle && consecutiveMissionIdleTicks > 4) {
           consecutiveMissionIdleTicks = 0;
           if (s1Idle === "in_vehicle" && !isOnFootFalseInVehicleVetoMission(ctx.obs) && !isSwimmingWithoutCar(ctx.obs, ctx)) {
             if (splitBrainInVehEscCount >= 2) {

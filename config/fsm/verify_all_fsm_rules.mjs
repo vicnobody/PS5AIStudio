@@ -46731,6 +46731,95 @@ test("FSM v234b P0 #2 (#3312 E377 c05 `60ms` `triangle` Leak at `mm = 2.43` on `
   assert.ok(vRock === false && aRock.buttons.includes("triangle"), `cold-start 1.8 m/s courtyard rocking exhausted bailout MUST pass cleanly, got v=${vRock}`);
 });
 
+test("FSM v234c (#3325 E379 c06 Van-Roof Camera-Clip False `s1=\"menu\"` Cure): (1) `isFalseMenuInLiveDriving` detects BOTH metric HUD distance (`81公尺`/`1.2公里`) AND corroborated live route+street (`route.active=true, gps>=0.50, roadFrac>=0.25`, zero Pause/Map/Shop tokens, `viLogoSc<0.45`), while rejecting Pause OCR, `viLogoSc>=0.45`, `cvIsPausedMenu=true`, and Pay 'n' Spray Shop Menu; (2) `steal_and_sell_car` NEVER loops `pos:exit_accidental_pause_menu` (`0` `circle` taps!) or stalls in `mission_continuous_idle` (`<=2` consecutive ticks) — fires K6-clean `pos:false_menu_cam_unclip` (`qte_lockpick`, `|rx|=0.55, ry=-0.55, 0% r2+l2`) and resumes driving immediately once unclipped; (3) negative controls: genuine Pause Menu OCR, `viLogoSc=0.60`, & `cvIsPausedMenu=true` STILL tap `circle` via `pos:exit_accidental_pause_menu` cleanly!", () => {
+  const hCore = createHost({ matcher: () => 0.0 });
+  const C = hCore.sandbox.__FSM_DRIVING_CORE__;
+  // (1) Unit checks on isFalseMenuInLiveDriving
+  assert.equal(C.isFalseMenuInLiveDriving(makeObs({
+    s1: "menu", minimapGpsConf: 1.0, minimapDiff: 0.1, roadFrac: 0.10, vehFrac: 0.02,
+    route: { active: false, destInMinimap: false }, traffic: { egoCarVisible: false, cars: [] },
+    v3LiveOCRSample: ["81公尺", "威皮", "夕浮"],
+  })), true, "metric `81公尺` HUD distance must detect false s1=menu!");
+  assert.equal(C.isFalseMenuInLiveDriving(makeObs({
+    s1: "menu", minimapGpsConf: 1.0, minimapDiff: 0.1, roadFrac: 0.49, vehFrac: 0.01,
+    route: { active: true, destInMinimap: false }, traffic: { egoCarVisible: false, cars: [] },
+    v3LiveOCRSample: ["Julio Pere："],
+  })), true, "corroborated route.active + gps=1.0 + roadFrac=0.49 with zero menu OCR must detect false s1=menu!");
+  assert.equal(C.isFalseMenuInLiveDriving(makeObs({
+    s1: "menu", minimapGpsConf: 1.0, roadFrac: 0.49, viLogoSc: 0.60,
+    route: { active: true, destInMinimap: false }, v3LiveOCRSample: [],
+  })), false, "viLogoSc=0.60 >= 0.45 MUST reject false-menu override!");
+  assert.equal(C.isFalseMenuInLiveDriving(makeObs({
+    s1: "menu", minimapGpsConf: 1.0, roadFrac: 0.49, cvIsPausedMenu: true,
+    route: { active: true, destInMinimap: false }, v3LiveOCRSample: ["81公尺"],
+  })), false, "cvIsPausedMenu=true MUST reject false-menu override!");
+  assert.equal(C.isFalseMenuInLiveDriving(makeObs({
+    s1: "menu", minimapGpsConf: 1.0, roadFrac: 0.49,
+    route: { active: true, destInMinimap: false }, v3LiveOCRSample: ["地圖", "遊戲", "設定"],
+  })), false, "Pause Menu OCR MUST reject false-menu override!");
+  assert.equal(C.isFalseMenuInLiveDriving(makeObs({
+    s1: "menu", minimapGpsConf: 1.0, roadFrac: 0.49,
+    route: { active: true, destInMinimap: true }, v3LiveOCRSample: ["免費維修", "出售車輛 $1,265"],
+  })), false, "Pay 'n' Spray Shop Menu MUST reject false-menu override!");
+
+  // (2) E2E steal_and_sell_car: van-roof camera-clip false s1="menu" -> 0 exit_accidental_pause_menu,
+  //     <=2 consecutive idle ticks, fires K6-clean pos:false_menu_cam_unclip, then drives immediately on unclip!
+  {
+    const hVan = createHost({ matcher: () => 0.0 });
+    hVan.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true });
+    let circTicks = 0, unclipTicks = 0, drvTicks = 0, maxIdle = 0, curIdle = 0;
+    for (let k = 0; k < 70; k++) {
+      const unclipped = unclipTicks >= 5;
+      const r = hVan.tick(makeObs({
+        dt: 0.05, s1: unclipped ? "in_vehicle" : "menu", engineRunning: unclipped,
+        minimapGpsConf: 1.0, gpsDetected: true, minimapDiff: unclipped ? 8.0 : 0.2, roadFrac: 0.49, vehFrac: 0.01,
+        route: { active: true, destInMinimap: false, destDistNorm: 0.85, steer4: [0, 0, 0, 0] },
+        traffic: { egoCarVisible: unclipped, egoCarCoverage: unclipped ? 0.65 : 0.01, cars: [] },
+        bev: { l5ContactLocked: false, pitchDeg: unclipped ? -2.0 : -15.9, bestFwdClearM: unclipped ? 9.0 : 0.0, fwdArcClearM: unclipped ? [8, 9, 9, 9, 9, 9, 8] : [0, 0, 0, 0, 0, 0, 0] },
+        dynamicTruth: { physSeatedInCar: unclipped, physEngineActive: unclipped, physMoving: unclipped, physSpeedMps: unclipped ? 8.0 : 0.0, refinedS1: unclipped ? "in_vehicle" : "menu" },
+        v3LiveOCRSample: k < 10 ? ["81公尺", "威皮", "夕浮"] : ["Julio Pere："],
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, `0 K6 masks at tick ${k}`);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.01 && Number(r.action.l2 || 0) > 0.01));
+      if (r.action.tag === "pos:exit_accidental_pause_menu") circTicks++;
+      if (r.action.tag === "pos:false_menu_cam_unclip") {
+        assert.equal(r.action.stage, "qte_lockpick");
+        assert.ok(Math.abs(r.action.rx) >= 0.50 && r.action.ry <= -0.50);
+        unclipTicks++;
+      }
+      if (r.action.tag === "mission_continuous_idle") { curIdle++; if (curIdle > maxIdle) maxIdle = curIdle; } else curIdle = 0;
+      if (unclipped && r.action.stage === "driving" && r.action.r2 >= 0.30) drvTicks++;
+    }
+    assert.equal(circTicks, 0, `van-roof false s1=menu MUST emit 0 exit_accidental_pause_menu circle ticks, got ${circTicks}`);
+    assert.ok(maxIdle <= 2, `van-roof false s1=menu MUST NOT stall in mission_continuous_idle (<=2), got ${maxIdle}`);
+    assert.ok(unclipTicks >= 5 && drvTicks >= 20, `must fire unclip probe & immediately resume driving, got unclip=${unclipTicks} drv=${drvTicks}`);
+  }
+
+  // (3) Negative controls: genuine Pause Menu (OCR, viLogoSc=0.60, cvIsPausedMenu=true) STILL taps circle via exit_accidental_pause_menu!
+  for (const nc of [
+    { name: "pause_ocr", obs: { v3LiveOCRSample: ["地圖", "遊戲", "設定", "儲存遊戲"] } },
+    { name: "vi_logo_060", obs: { viLogoSc: 0.60, v3LiveOCRSample: [] } },
+    { name: "cv_paused", obs: { cvIsPausedMenu: true, v3LiveOCRSample: [] } },
+  ]) {
+    const hP = createHost({ matcher: () => 0.0 });
+    hP.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true });
+    let pCirc = 0, pUnclip = 0;
+    for (let k = 0; k < 25; k++) {
+      const r = hP.tick(makeObs(Object.assign({
+        dt: 0.05, s1: "menu", engineRunning: false, minimapGpsConf: 1.0, roadFrac: 0.49,
+        route: { active: true, destInMinimap: false },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, cars: [] },
+      }, nc.obs)));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:exit_accidental_pause_menu" && (r.action.buttons || []).includes("circle")) pCirc++;
+      if (r.action.tag === "pos:false_menu_cam_unclip" || r.action.tag === "pos:false_menu_cam_unclip_drive") pUnclip++;
+    }
+    assert.ok(pCirc >= 1 && pUnclip === 0, `genuine Pause (${nc.name}) MUST still tap circle & emit 0 unclip, got circ=${pCirc} unclip=${pUnclip}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -26128,6 +26128,122 @@ function runFixture125V234bE377C05TriangleLeakCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 126 (FSM v234c — Verbatim E379 c06 Van-Roof Camera-Clip False `s1="menu"`
+// `32s` `exit_accidental_pause_menu` Circle-Loop Cure!)
+// ============================================================================
+function runFixture126V234cE379C06VanRoofFalseMenuCure() {
+  const stats = {
+    c06Rows: 0,
+    openCircleTicks: 0,
+    openUnclipTicks: 0,
+    openMaxIdleStreak: 0,
+    openBlk225: 0,
+    closedUnclipTicks: 0,
+    closedCircleTicks: 0,
+    closedResumedDriveTicks: 0,
+    negPauseCircleOk: false,
+    negViAndCvPauseOk: false,
+    negShopMenuOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p6 = "/tmp/e379_diag/repro_e379_c06_van_roof_s1_menu.json";
+  const rows = fs.existsSync(p6) ? (JSON.parse(fs.readFileSync(p6, "utf8")).frames || []) : [];
+  stats.c06Rows = rows.length;
+
+  const toC06Obs = (r, extra) => Object.assign({}, r, {
+    dt: 0.033, s1: "menu",
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 0.2),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 600) {
+    // (1) Open-loop verbatim c06[78..649] (entire false s1="menu" window):
+    //     0 exit_accidental_pause_menu circle ticks, <=2 consecutive idle ticks, active K6-clean unclip, 0 blk225!
+    {
+      const sb = createSandbox();
+      const g = sb.skills.get("steal_and_sell_car")(sb.ctx, {
+        continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true,
+      });
+      let curIdle = 0;
+      for (let i = 78; i < rows.length; i++) {
+        const obs = toC06Obs(rows[i]);
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (obs.bev && obs.bev.cmdArcBlocked === true && Number(obs.bev.cmdArcClearM) <= 2.25 && Number(act.r2 || 0) > 0.05) {
+          stats.openBlk225++;
+        }
+        if (act.tag === "pos:exit_accidental_pause_menu") stats.openCircleTicks++;
+        if (act.tag === "pos:false_menu_cam_unclip") stats.openUnclipTicks++;
+        if (act.tag === "mission_continuous_idle") {
+          curIdle++;
+          if (curIdle > stats.openMaxIdleStreak) stats.openMaxIdleStreak = curIdle;
+        } else {
+          curIdle = 0;
+        }
+      }
+    }
+
+    // (2) Closed-loop recovery: after 8 unclip ticks pop camera out of van roof, s1 flips to "in_vehicle" -> drives immediately!
+    {
+      const sbC = createSandbox();
+      const gC = sbC.skills.get("steal_and_sell_car")(sbC.ctx, {
+        continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true,
+      });
+      for (let k = 0; k < 120; k++) {
+        const r = rows[Math.min(rows.length - 1, 78 + k)];
+        const rec = stats.closedUnclipTicks >= 8;
+        const obs = toC06Obs(r, {
+          dt: 0.05, s1: rec ? "in_vehicle" : "menu", engineRunning: rec,
+          motion: rec ? 4.0 : 0.2,
+          bev: Object.assign({}, r.bev25cm, { l5ContactLocked: false, bestFwdClearM: 9.0, fwdArcClearM: [8, 9, 9, 9, 9, 9, 8] }),
+          dynamicTruth: Object.assign({}, r.dynamicTruth || {}, { physSeatedInCar: rec, physEngineActive: rec, physMoving: rec, physSpeedMps: rec ? 8.0 : 0.0, refinedS1: rec ? "in_vehicle" : "menu" }),
+        });
+        sbC.ctx.obs = obs;
+        const st = gC.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbC.sandbox, sbC.ctx, obs, st.value, stats);
+        if (act.tag === "pos:false_menu_cam_unclip") stats.closedUnclipTicks++;
+        if (act.tag === "pos:exit_accidental_pause_menu") stats.closedCircleTicks++;
+        if (rec && act.stage === "driving" && Number(act.r2 || 0) >= 0.30) stats.closedResumedDriveTicks++;
+      }
+    }
+
+    // (3) Negative controls on verbatim c06[360]: genuine Pause OCR, viLogoSc=0.60, cvIsPausedMenu=true, and Pay 'n' Spray Shop!
+    const runNegPause = (patch) => {
+      const sbN = createSandbox();
+      const gN = sbN.skills.get("steal_and_sell_car")(sbN.ctx, {
+        continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true,
+      });
+      let circ = 0, unclip = 0;
+      for (let k = 0; k < 25; k++) {
+        const obs = toC06Obs(rows[360], Object.assign({ dt: 0.05 }, patch));
+        sbN.ctx.obs = obs;
+        const st = gN.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbN.sandbox, sbN.ctx, obs, st.value, stats);
+        if (act.tag === "pos:exit_accidental_pause_menu" && (act.buttons || []).includes("circle")) circ++;
+        if (act.tag === "pos:false_menu_cam_unclip" || act.tag === "pos:false_menu_cam_unclip_drive") unclip++;
+      }
+      return Boolean(circ >= 1 && unclip === 0);
+    };
+    stats.negPauseCircleOk = runNegPause({ v3LiveOCRSample: ["地圖", "遊戲", "設定", "儲存遊戲"] });
+    stats.negViAndCvPauseOk = Boolean(
+      runNegPause({ viLogoSc: 0.60, v3LiveOCRSample: [] }) &&
+      runNegPause({ cvIsPausedMenu: true, v3LiveOCRSample: [] })
+    );
+    const sbShop = createSandbox();
+    const C_sh = sbShop.sandbox.__FSM_DRIVING_CORE__;
+    stats.negShopMenuOk = C_sh.isFalseMenuInLiveDriving(toC06Obs(rows[360], {
+      route: Object.assign({}, rows[360].route, { destInMinimap: true }),
+      v3LiveOCRSample: ["給點顏色噴漆店 - 珍珠區", "免費維修", "出售車輛 $1,595"],
+    })) === false;
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -27032,6 +27148,26 @@ function runFixture125V234bE377C05TriangleLeakCure() {
   ]);
 }
 
+{
+  const m = runFixture126V234cE379C06VanRoofFalseMenuCure();
+  evaluateGate("126", "FSM v234c E379 c06 van-roof false s1=menu cure", m, [
+    ["c06Rows >= 600", m.c06Rows >= 600, `got ${m.c06Rows}`],
+    ["openCircleTicks == 0", m.openCircleTicks === 0, `got ${m.openCircleTicks}`],
+    ["openUnclipTicks >= 100", m.openUnclipTicks >= 100, `got ${m.openUnclipTicks}`],
+    ["openMaxIdleStreak <= 2", m.openMaxIdleStreak <= 2, `got ${m.openMaxIdleStreak}`],
+    ["openBlk225 == 0", m.openBlk225 === 0, `got ${m.openBlk225}`],
+    ["closedUnclipTicks == 8", m.closedUnclipTicks === 8, `got ${m.closedUnclipTicks}`],
+    ["closedCircleTicks == 0", m.closedCircleTicks === 0, `got ${m.closedCircleTicks}`],
+    ["closedResumedDriveTicks >= 80", m.closedResumedDriveTicks >= 80, `got ${m.closedResumedDriveTicks}`],
+    ["negPauseCircleOk == true", m.negPauseCircleOk === true, `got ${m.negPauseCircleOk}`],
+    ["negViAndCvPauseOk == true", m.negViAndCvPauseOk === true, `got ${m.negViAndCvPauseOk}`],
+    ["negShopMenuOk == true", m.negShopMenuOk === true, `got ${m.negShopMenuOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -27287,6 +27423,8 @@ for (const r of results) {
     detail = `v234b c03[r=${m.c03Rows},inc1=(t=${m.inc1TriTicks},v=${m.inc1VetoTicks},w=${m.inc1WalkTicks},d=${m.inc1DrvTicks}),inc2=(t=${m.inc2TriTicks},v=${m.inc2VetoTicks},w=${m.inc2WalkTicks},d=${m.inc2DrvTicks}),seat=(cw=${m.stillSeatedCrossWalkTicks},s2=${m.stillSeatedResumedSlice2}),neg=${m.negOnFootWalkOk},r2=${m.r2NoPoisonAndNoLoopOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "125") {
     detail = `v234b c05[r=${m.c05Rows},rogue=${m.exhaustedReplayLeakedTri}/${m.exhaustedReplayVetoed},f671=${m.standalone671BlockedOk},sup=(t=${m.supervisor671TriTicks},d=${m.supervisor671DrvTicks}),drp=${m.postMotion1FrameDropBlockedOk},neg=${m.negStillAfter1p5sPassOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "126") {
+    detail = `v234c c06[r=${m.c06Rows},open=(c=${m.openCircleTicks},u=${m.openUnclipTicks},id=${m.openMaxIdleStreak},blk=${m.openBlk225}),cls=(u=${m.closedUnclipTicks},c=${m.closedCircleTicks},d=${m.closedResumedDriveTicks}),neg=${m.negPauseCircleOk}/${m.negViAndCvPauseOk}/${m.negShopMenuOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

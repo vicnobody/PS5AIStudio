@@ -3580,6 +3580,8 @@
     const s1Check = obs && typeof obs === "object" ? String(obs.s1 || obs.s1State || "") : "";
     if (!obs || typeof obs !== "object" || s1Check !== "menu") return false;
     if (obs.cvIsPausedMenu === true || obs.isPausedMenu === true) return false;
+    const viScFm = Number(obs.viLogoSc !== undefined ? obs.viLogoSc : obs.viLogoScore);
+    if (Number.isFinite(viScFm) && viScFm >= 0.45) return false;
     const sOcr = (shopOcr && typeof shopOcr === "object")
       ? shopOcr
       : detectPayNSprayShopOcr(obs);
@@ -3636,14 +3638,26 @@
     }
     const egoVis = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible === true);
     const hasInCarClock = /上午|下午|\bam\b|\bpm\b/i.test(rawOcr);
-    const hasGpsDistHud = /英里|英尺/.test(rawOcr);
+    // FSM v234c (#3325 E379 c06 van-roof camera-clip false `s1="menu"` cure):
+    // Recognize BOTH metric (`公尺`/`公里`) & imperial (`英里`/`英尺`) HUD distance, AND corroborated live
+    // route + street/traffic proof (`route.active && gpsConf>=0.50 && (roadFrac>=0.25 || traffic.cars>0)`)
+    // when ZERO Pause/Map/Shop tokens, `!cvIsPausedMenu`, `!destInMinimap`, and `viLogoSc < 0.45`!
+    const hasGpsDistHud = /英里|英尺|公尺|公里/.test(rawOcr);
     const hasLiveMmDiff = obs.minimapDiff !== undefined && obs.minimapDiff !== null &&
       Number.isFinite(Number(obs.minimapDiff)) && Number(obs.minimapDiff) >= 0.35;
     const hasVehSeg = (
       (obs.vehFrac !== undefined && Number.isFinite(Number(obs.vehFrac)) && Number(obs.vehFrac) >= 0.12) ||
       (obs.lowerCenterVehFrac !== undefined && Number.isFinite(Number(obs.lowerCenterVehFrac)) && Number(obs.lowerCenterVehFrac) >= 0.15)
     );
-    return egoVis || hasInCarClock || hasGpsDistHud || hasLiveMmDiff || hasVehSeg;
+    const hasLiveRouteAndStreet = Boolean(
+      obs.route && typeof obs.route === "object" && obs.route.active === true &&
+      gpsConf >= 0.50 &&
+      (
+        (obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac)) && Number(obs.roadFrac) >= 0.25) ||
+        (obs.traffic && typeof obs.traffic === "object" && Array.isArray(obs.traffic.cars) && obs.traffic.cars.length > 0)
+      )
+    );
+    return egoVis || hasInCarClock || hasGpsDistHud || hasLiveMmDiff || hasVehSeg || hasLiveRouteAndStreet;
   }
 
   // v133-pit158 (#1110 E157 c02..c07 8-min iFruit smartphone guard):
@@ -5686,6 +5700,8 @@
       t === "palm_seated_crank_probe" ||
       t === "global_exit_guard_veto_drive" ||
       t === "global_exit_guard_veto_hold" ||
+      t === "false_menu_cam_unclip" ||
+      t === "false_menu_cam_unclip_drive" ||
       st === "driving" ||
       sk === "opt_a_toggle_shield" ||
       sk === "unified_lattice_mpc"
