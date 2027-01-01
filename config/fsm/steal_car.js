@@ -2902,6 +2902,9 @@
           globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
         }
       }
+      if (!globalShadow && (triAttempted || brokeWindow) && ctx.obs && ctx.obs.protagonistStandingVisible !== true && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+        globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 120.0;
+      }
       return {
         ok: false,
         reason: "steal_not_seated",
@@ -4040,6 +4043,9 @@
         !isStealCombatNow(ctx.obs) &&
         !isStealWantedOnFootNow(ctx.obs)
       );
+      if (!globalShadow && (triAttempted || brokeWindow) && ctx.obs && ctx.obs.protagonistStandingVisible !== true && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+        globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 120.0;
+      }
       if (realBoardAnimOccurred) {
         globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 12.0;
         if (!(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0)) {

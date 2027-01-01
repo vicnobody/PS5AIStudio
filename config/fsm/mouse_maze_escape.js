@@ -1002,6 +1002,13 @@
     // (exits cleanly to bounded max-1× `(R)` ignition sweep instead of 2 min of `mouse_maze`!)
     let palmSeatedZeroMmSec = 0.0;
     let palmSeatedWalkClearSec = 0.0;
+    // FSM v233h P0 #2 (#3277 E372 c08->c09 Motorcycle 95s Freeze Escape):
+    // Track sustained on-foot zero-displacement (`mm < 0.25 && physSpd < 0.10`) across >= 2 heading pivots while
+    // mounted on an unrecognized Iron-Law-#1 motorcycle (`!protagonistStandingVisible`, post-steal or `vehFrac >= 0.08`).
+    let motoWalkClearSec = 0.0;
+    let motoLastPivotElapsed = -99.0;
+    let motoPrevHandednessFlips = 0;
+    let motoPrevAlcoveActive = false;
     let lastMazeLoopElapsed = -1.0;
     let mazeNoYieldLoops = 0;
 
@@ -1213,6 +1220,120 @@
       }
       if ((Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) || 0.0) > 0.0) {
         globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) - dt);
+      }
+      if ((Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) || 0.0) > 0.0) {
+        globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) - dt);
+      }
+      if ((Number(globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__) || 0.0) > 0.0) {
+        globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__) - dt);
+      }
+
+      // FSM v233h P0 #2 (#3277 E372 c08->c09 Iron Law #1 Motorcycle 95s Freeze Escape):
+      // Runs at top of loop BEFORE `alcoveTurnActive`/`alcoveWalkoutSec` continues so sustained motorcycle mounts
+      // (`s1="on_foot", !protagonistStandingVisible, mm<0.25 && physSpd<0.10` for >= 8.0s across >= 2 heading pivots,
+      // corroborated by recent `steal_car` attempt OR `vehFrac>=0.08`/`egoCarCoverage>=0.10`) exit cleanly to a bounded
+      // max-1× `0.25s` `△` dismount tap + `3.0s` walkaway (preserving real walking, standing protagonist & brick walls!).
+      {
+        const hasMmMt = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const mmMt = hasMmMt ? Number(obs.minimapDiff) : 99.0;
+        const hasFlMt = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const flMt = hasFlMt ? Number(obs.flowMagMean) : 0.0;
+        const spdMt = readObsPhysSpeedMps(obs);
+        const C_mt = globalThis.__FSM_DRIVING_CORE__;
+        let doorOcrMt = Boolean(
+          (C_mt && typeof C_mt.isOnFootDoorPromptVisible === "function" && C_mt.isOnFootDoorPromptVisible(obs)) ||
+          (C_mt && typeof C_mt.detectKeyClonePromptOcr === "function" && C_mt.detectKeyClonePromptOcr(obs))
+        );
+        if (!doorOcrMt) {
+          const fldsMt = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+          for (let fi = 0; fi < fldsMt.length; fi++) {
+            const vMt = fldsMt[fi];
+            if (!vMt) continue;
+            const sMt = Array.isArray(vMt) ? vMt.join(" ") : String(vMt);
+            const lowMt = sMt.toLowerCase();
+            if (
+              sMt.indexOf("勾門鎖") >= 0 || sMt.indexOf("勾車鎖") >= 0 || sMt.indexOf("撬鎖") >= 0 ||
+              sMt.indexOf("破窗") >= 0 || sMt.indexOf("複製鑰匙") >= 0 || sMt.indexOf("复制钥匙") >= 0 ||
+              sMt.indexOf("撬開") >= 0 || sMt.indexOf("打開") >= 0 || lowMt.indexOf("lockpick") >= 0 || lowMt.indexOf("break window") >= 0
+            ) {
+              doorOcrMt = true;
+              break;
+            }
+          }
+        }
+        const realWalkMt = Boolean(
+          (spdMt !== null && spdMt >= 0.50) ||
+          (hasMmMt && mmMt >= 1.5 && hasFlMt && flMt >= 0.012)
+        );
+        if (obs.protagonistStandingVisible === true || realWalkMt) {
+          globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+          globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
+          if (obs.protagonistStandingVisible === true) {
+            globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 0.0;
+            motoWalkClearSec = 0.0;
+          } else {
+            motoWalkClearSec += dt;
+            if ((motoWalkClearSec + 1e-6) >= 1.50) {
+              globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 0.0;
+            }
+          }
+        } else {
+          motoWalkClearSec = Math.max(0.0, motoWalkClearSec - dt);
+          const vfMt = Number.isFinite(Number(obs.vehFrac)) ? Number(obs.vehFrac) : 0.0;
+          const covMt = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage))) ? Number(obs.traffic.egoCarCoverage) : 0.0;
+          const motoCorrobMt = Boolean(
+            (Number(globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__) || 0.0) > 0.0 ||
+            vfMt >= 0.08 ||
+            covMt >= 0.10
+          );
+          const motoEligibleMt = Boolean(
+            s1 === "on_foot" &&
+            obs.protagonistStandingVisible !== true &&
+            !wantedNow &&
+            !doorOcrMt &&
+            !(Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) > 0.0) &&
+            motoCorrobMt &&
+            hasMmMt
+          );
+          const spdZeroMt = (spdMt !== null) ? (spdMt < 0.10) : (readFinite(obs.egoSpeed, 0.0) < 0.05);
+          if (motoEligibleMt && mmMt < 0.25 && spdZeroMt && (!hasFlMt || flMt < 0.018)) {
+            globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = (Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0) + dt;
+            const pivotEventNow = Boolean(
+              (alcoveTurnActive && !motoPrevAlcoveActive) ||
+              (grid.handednessFlips > motoPrevHandednessFlips) ||
+              ((alcoveTurnActive || pivotLockSec > 0.05) && (elapsed - motoLastPivotElapsed) >= 1.50)
+            );
+            if (pivotEventNow && Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) >= 0.50) {
+              globalThis.__FSM_MOTO_TRAP_PIVOTS__ = (Number(globalThis.__FSM_MOTO_TRAP_PIVOTS__) || 0) + 1;
+              motoLastPivotElapsed = elapsed;
+            }
+          } else if (motoEligibleMt && mmMt < 1.5 && (spdMt === null || spdMt < 0.30)) {
+            globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = Math.max(0.0, (Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0) - dt * 0.5);
+          } else {
+            globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = Math.max(0.0, (Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0) - dt * 1.5);
+          }
+          motoPrevHandednessFlips = grid.handednessFlips;
+          motoPrevAlcoveActive = alcoveTurnActive;
+          if (
+            motoEligibleMt &&
+            (Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0) >= 8.0 &&
+            (Number(globalThis.__FSM_MOTO_TRAP_PIVOTS__) || 0) >= 2
+          ) {
+            return {
+              ok: false,
+              escaped: false,
+              motoTrapDismount: true,
+              reason: "moto_mount_trap_dismount",
+              zeroMmSec: Number((Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0).toFixed(2)),
+              pivots: Number(globalThis.__FSM_MOTO_TRAP_PIVOTS__) || 0,
+              netDispM: Number(grid.netDispM.toFixed(2)),
+              elapsed: Number(elapsed.toFixed(2)),
+              handednessFlips: grid.handednessFlips,
+              deadEndsMarked: grid.deadEndsMarked,
+              pitchCures: pitchCures,
+            };
+          }
+        }
       }
 
       // FSM v230t + FSM v232e (#2894 E334 P0 #1 — Close-Wall Fake -59° Nadir Sky Pitch-Up & INT-4 Alcove Deadlock Cure):

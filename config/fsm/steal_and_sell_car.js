@@ -115,16 +115,24 @@
               globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = 0.0;
               globalThis.__FSM_SINCE_REAL_MAP_CLOSED_SEC__ = 999.0;
               globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+              globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+              globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
+              if (scTriExit || scObs.protagonistStandingVisible === true) {
+                globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 0.0;
+              }
               if (scTriExit) {
                 globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
                 globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
               }
             } else if (scSeated) {
               globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = 0.0;
+              globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+              globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
               if (scDyn && scDyn.physEngineActive === false && scObs.engineRunning !== true && !(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0)) {
                 globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = Math.max(Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) || 0.0, 12.0);
               } else if (scObs.engineRunning === true || (scDyn && scDyn.physEngineActive === true)) {
                 globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+                globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 0.0;
                 globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
                 globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
               }
@@ -143,6 +151,12 @@
               }
               if (Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0 && skillName !== "lock_and_approach_target" && skillName !== "mouse_maze_escape") {
                 globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) - scDt);
+              }
+              if (Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) > 0 && skillName !== "lock_and_approach_target" && skillName !== "mouse_maze_escape") {
+                globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) - scDt);
+              }
+              if (Number(globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__) > 0 && skillName !== "lock_and_approach_target" && skillName !== "mouse_maze_escape") {
+                globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__) - scDt);
               }
             }
           }
@@ -3510,6 +3524,9 @@
       globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
       globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
       globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+      globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+      globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
+      globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 0.0;
     }
     function clearDistantWaypointLock() {
       globalThis.__FSM_DISTANT_WAYPOINT_LOCKED__ = null;
@@ -4883,6 +4900,209 @@
 
     let consecutiveMissionIdleTicks = 0;
     let consecutiveTopDownInVehProbes = 0;
+    // FSM v233h P0 #3 (#3277 E372 c01->c02 72s Semi-Truck `topdown_seat_cam_relevel <-> idle_camera_probe_recover` Cure):
+    // Non-resetting escalation counter capped strictly at `<= 2×` (`<= 4s`) before forcing Map sell-check (Iron Law #1
+    // rejects `卡特萊特搬運者` semi-truck!) or clean K6-safe `△` bailout + cliff-safe walkaway + 20s spatial blacklist!
+    let splitBrainInVehEscCount = 0;
+    let splitBrainMapCheckTried = false;
+
+    function isExplicitWantedForUnseatedBail(obsW) {
+      if (!obsW || typeof obsW !== "object") return false;
+      if (obsW.isWanted === true || Number(obsW.wantedLevel) > 0) return true;
+      if (Array.isArray(obsW.s1ActiveStates) && obsW.s1ActiveStates.some((st) => String(st || "").toLowerCase() === "is_wanted")) return true;
+      return false;
+    }
+
+    function* runSplitBrainUnseatedCabBailout() {
+      if (globalShadow) return { bailed: false, yielded: false };
+      if (!ctx.obs || ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "in_water") {
+        return { bailed: false, yielded: false };
+      }
+      if (isAlreadyInVehicle(ctx.obs) || ctx.obs.protagonistStandingVisible === true || isExplicitWantedForUnseatedBail(ctx.obs)) {
+        return { bailed: false, yielded: false };
+      }
+      let yieldedAny = false;
+      let triT = 0.0;
+      while (triT < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" && !isExplicitWantedForUnseatedBail(ctx.obs)) {
+        const triAct = {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+          buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:splitbrain_unseated_cab_bailout_tri",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(triAct, "5d");
+        }
+        yieldedAny = true;
+        yield triAct;
+        triT += stepDt(ctx.obs);
+      }
+      markIntentionalExitOrDragout();
+      blacklistBailedOutCarMission(20.0, 5.5);
+      postWalkawayInVehCooldownSec = Math.max(postWalkawayInVehCooldownSec, 4.0);
+      const waSign = (summary.cycles % 2 === 0) ? 1.0 : -1.0;
+      let waT = 0.0;
+      while (waT < 2.00 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" && !isExplicitWantedForUnseatedBail(ctx.obs)) {
+        const C_wa = globalThis.__FSM_DRIVING_CORE__;
+        const geoWa = (C_wa && typeof C_wa.readMinimapGeoShield === "function") ? C_wa.readMinimapGeoShield(ctx.obs) : null;
+        let waLx = Number((0.45 * waSign).toFixed(2));
+        let waLy = -0.90;
+        let waRx = Number((0.35 * waSign).toFixed(2));
+        let waBtns = ((waT % 0.40) < 0.16) ? ["cross"] : [];
+        if (geoWa && (geoWa.cliffActive || geoWa.waterAhead >= 0.25 || geoWa.waterLeft >= 0.40 || geoWa.waterRight >= 0.40)) {
+          waLx = Number(geoWa.cliffLx) || Number((0.75 * (geoWa.safeSign || waSign)).toFixed(2));
+          waLy = Math.max(0.0, Number(geoWa.cliffLy) || 0.0);
+          waRx = Math.max(-0.42, Math.min(0.42, Number(geoWa.cliffRx) || (0.35 * (geoWa.safeSign || waSign))));
+          waBtns = [];
+        }
+        const waAct = {
+          lx: waLx, ly: waLy, rx: waRx, ry: 0, r2: 0, l2: 0,
+          buttons: waBtns, stage: "on_foot", tag: "pos:splitbrain_unseated_cab_walkaway",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(waAct, "1b");
+        }
+        yieldedAny = true;
+        yield waAct;
+        waT += stepDt(ctx.obs);
+      }
+      splitBrainInVehEscCount = 0;
+      splitBrainMapCheckTried = false;
+      consecutiveTopDownInVehProbes = 0;
+      lastCycleWasOnFoot = true;
+      causalVehicleLatched = false;
+      summary.alreadyInVehicle = false;
+      return { bailed: true, yielded: yieldedAny };
+    }
+
+    function* runSplitBrainInVehEscalation() {
+      let yieldedAny = false;
+      if (
+        !splitBrainMapCheckTried &&
+        !globalShadow &&
+        !isExplicitWantedForUnseatedBail(ctx.obs) &&
+        ctx.obs &&
+        ctx.obs.s1 === "in_vehicle"
+      ) {
+        splitBrainMapCheckTried = true;
+        const wpSb = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign(
+          { force: true, maxWaypointTotalSec: 7.0, maxWaypointRetries: 1, minSellShopDistM: o.minSellShopDistM, branchIndex: payNSprayBranchIndex },
+          passToggleCfg,
+          c.waypoint || {}
+        ));
+        if (_safeCallLastYielded) yieldedAny = true;
+        if (wpSb && wpSb.ownCarOrNonSedanRejected) {
+          const bResSb = yield* runSplitBrainUnseatedCabBailout();
+          if (bResSb && bResSb.yielded) yieldedAny = true;
+          return { handled: true, bailed: true, mapRejected: true, yielded: yieldedAny };
+        }
+        if (wpSb && wpSb.ok) {
+          const snapSb = yield* runPostMapSettleAndSnap(wpSb, { afterStepUp: false });
+          if (snapSb && snapSb.yielded) yieldedAny = true;
+          if (isAlreadyInVehicle(ctx.obs)) {
+            splitBrainInVehEscCount = 0;
+            splitBrainMapCheckTried = false;
+            consecutiveTopDownInVehProbes = 0;
+            lastCycleWasOnFoot = false;
+            causalVehicleLatched = true;
+            summary.alreadyInVehicle = true;
+            return { handled: true, seatedNow: true, yielded: yieldedAny };
+          }
+        }
+      }
+      // Still trapped unseated in `s1 === "in_vehicle"` after Map sell-check (or Map unavailable) -> clean `△` exit + walkaway!
+      if (
+        ctx.obs &&
+        ctx.obs.s1 === "in_vehicle" &&
+        !isAlreadyInVehicle(ctx.obs) &&
+        !globalShadow &&
+        !isExplicitWantedForUnseatedBail(ctx.obs) &&
+        ctx.obs.protagonistStandingVisible !== true
+      ) {
+        const bResSb2 = yield* runSplitBrainUnseatedCabBailout();
+        if (bResSb2 && bResSb2.yielded) yieldedAny = true;
+        return { handled: true, bailed: true, mapRejected: false, yielded: yieldedAny };
+      }
+      splitBrainInVehEscCount = 0;
+      splitBrainMapCheckTried = false;
+      consecutiveTopDownInVehProbes = 0;
+      return { handled: true, bailed: false, yielded: yieldedAny };
+    }
+
+    // FSM v233h P0 #2 (#3277 E372 c08->c09 Iron Law #1 Motorcycle 95s Freeze Escape):
+    // Bounded max-1× per 25s K6-clean `0.25s` `△` dismount tap + `0.60s` settle + `3.0s` cliff-safe walkaway + 25s blacklist!
+    function* runMotoMountTrapDismountMission() {
+      if (globalShadow) return false;
+      if (Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) > 0.0) return false;
+      const obsMt = ctx.obs || {};
+      if (
+        obsMt.s1 !== "on_foot" ||
+        obsMt.protagonistStandingVisible === true ||
+        isExplicitWantedForUnseatedBail(obsMt) ||
+        isOnFootCombatAttack(obsMt) ||
+        isSwimmingWithoutCar(obsMt, ctx) ||
+        hasDoorExteriorPromptOcrMission(obsMt)
+      ) {
+        return false;
+      }
+      globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__ = 25.0;
+      globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+      globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
+      globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 0.0;
+      let triT = 0.0;
+      while (triT < 0.25 && ctx.obs && ctx.obs.s1 === "on_foot" && ctx.obs.protagonistStandingVisible !== true && !isExplicitWantedForUnseatedBail(ctx.obs)) {
+        const triAct = {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+          buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:moto_trap_dismount_tri",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(triAct, "5d");
+        }
+        cycleYielded = true;
+        yield triAct;
+        triT += stepDt(ctx.obs);
+      }
+      markIntentionalExitOrDragout();
+      blacklistBailedOutCarMission(25.0, 6.0);
+      let setT = 0.0;
+      while (setT < 0.60 && ctx.obs && ctx.obs.s1 === "on_foot" && !isExplicitWantedForUnseatedBail(ctx.obs)) {
+        const setAct = {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+          buttons: [], stage: "on_foot", tag: "pos:moto_trap_dismount_settle",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(setAct, "1b");
+        }
+        cycleYielded = true;
+        yield setAct;
+        setT += stepDt(ctx.obs);
+      }
+      const waSignM = (summary.cycles % 2 === 0) ? 1.0 : -1.0;
+      let waT = 0.0;
+      while (waT < 3.00 && ctx.obs && ctx.obs.s1 === "on_foot" && !isExplicitWantedForUnseatedBail(ctx.obs) && !isSwimmingWithoutCar(ctx.obs, ctx)) {
+        const C_mtW = globalThis.__FSM_DRIVING_CORE__;
+        const geoMtW = (C_mtW && typeof C_mtW.readMinimapGeoShield === "function") ? C_mtW.readMinimapGeoShield(ctx.obs) : null;
+        let waLx = Number((0.45 * waSignM).toFixed(2));
+        let waLy = -0.90;
+        let waRx = Number((0.35 * waSignM).toFixed(2));
+        let waBtns = ((waT % 0.40) < 0.16) ? ["cross"] : [];
+        if (geoMtW && (geoMtW.cliffActive || geoMtW.waterAhead >= 0.25 || geoMtW.waterLeft >= 0.40 || geoMtW.waterRight >= 0.40)) {
+          waLx = Number(geoMtW.cliffLx) || Number((0.75 * (geoMtW.safeSign || waSignM)).toFixed(2));
+          waLy = Math.max(0.0, Number(geoMtW.cliffLy) || 0.0);
+          waRx = Math.max(-0.42, Math.min(0.42, Number(geoMtW.cliffRx) || (0.35 * (geoMtW.safeSign || waSignM))));
+          waBtns = [];
+        }
+        const waAct = {
+          lx: waLx, ly: waLy, rx: waRx, ry: 0, r2: 0, l2: 0,
+          buttons: waBtns, stage: "on_foot", tag: "pos:moto_trap_dismount_walkaway",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(waAct, "1b");
+        }
+        cycleYielded = true;
+        yield waAct;
+        waT += stepDt(ctx.obs);
+      }
+      return true;
+    }
 
     // FSM v232x (#3171/#3172 E359 c02/c03 Top-Down Seated-Car `mission_continuous_idle` -> `K5_STATE_OVER_30S` Cure):
     // 2-phase 100% K6-clean chase-camera relevel (`stage: "qte_lockpick"`, `ry = ±0.50`, `<=0.35s`) + gentle throttle
@@ -5895,6 +6115,8 @@
         }
         if (isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop && !walkawayGuardTop && !topDebounceFailedToOnFoot) {
           consecutiveTopDownInVehProbes = 0;
+          splitBrainInVehEscCount = 0;
+          splitBrainMapCheckTried = false;
           if (ctx.obs.engineRunning === true || (dtTopLatch !== null && (dtTopLatch.physEngineActive === true || dtTopLatch.physSpeedMps >= 1.5))) {
             armRecentRunningCarNoTri();
           }
@@ -6001,19 +6223,38 @@
             globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = 0.0;
           }
         } else if (isTopDownSeatedSplitBrainTop && !topDebounceFailedToOnFoot) {
-          // FSM v232x (#3171/#3172 E359 c02/c03 Top-Down Seated-Car Deadlock Cure!):
-          // Raw `s1 === "in_vehicle"` while GPU `physSeatedInCar === false` under overhead roof cam (`pitchDeg=-42.5°`)
-          // previously routed through `indoorVehFlickerTop` -> 0-tick `car_stolen` -> `mission_continuous_idle` 8,339f -> K5!
+          // FSM v232x (#3171/#3172 E359 c02/c03) + FSM v233h P0 #3 (#3277 E372 c01->c02 72s Semi-Truck Cap):
+          // Cap `topdown_seat_cam_relevel <-> idle_camera_probe_recover` strictly at `<= 2×` (`<= 4s`)!
+          // Valid sedans (Gate #95 E359 c02) recover on Probe #1 (`seatedNow=true`); unseated tall semi-truck cabs
+          // (`卡特萊特搬運者`) escalate immediately after 2 failed probes to Map sell-check (Iron Law #1 reject!) or `△` bailout!
+          if (splitBrainInVehEscCount >= 2) {
+            const escResTop = yield* runSplitBrainInVehEscalation();
+            if (escResTop && escResTop.yielded) cycleYielded = true;
+            if (!continuous) {
+              return {
+                ok: Boolean(escResTop && escResTop.seatedNow),
+                stage: escResTop && escResTop.bailed ? "splitbrain_unseated_cab_bailout" : "topdown_seat_cam_relevel",
+                reason: escResTop && escResTop.bailed ? "splitbrain_unseated_cab_bailed" : "topdown_in_vehicle_unseated_probe",
+                splitBrainBailed: Boolean(escResTop && escResTop.bailed),
+                mapRejected: Boolean(escResTop && escResTop.mapRejected),
+                summary: summary,
+              };
+            }
+            continue;
+          }
           const tdTopRes = yield* runTopDownSeatCamRelevelProbe();
           if (tdTopRes && tdTopRes.yielded) cycleYielded = true;
           if (tdTopRes && tdTopRes.seatedNow) {
             consecutiveTopDownInVehProbes = 0;
+            splitBrainInVehEscCount = 0;
+            splitBrainMapCheckTried = false;
             consecutiveMissionIdleTicks = 0;
             lastCycleWasOnFoot = false;
             causalVehicleLatched = true;
             summary.alreadyInVehicle = true;
           } else {
             consecutiveTopDownInVehProbes++;
+            splitBrainInVehEscCount++;
             if (consecutiveTopDownInVehProbes >= 2) {
               consecutiveTopDownInVehProbes = 0;
               const recTd = yield* runIdleCameraProbeRecover();
@@ -6036,6 +6277,11 @@
           isDryLandFakeWaterOnFoot(ctx.obs) ||
           (ctx.obs.s1 === "in_vehicle" && !isAlreadyInVehicle(ctx.obs))
         ) {
+          if (ctx.obs && ctx.obs.s1 === "on_foot" && !isTopDownSeatedSplitBrainTop) {
+            splitBrainInVehEscCount = 0;
+            splitBrainMapCheckTried = false;
+            consecutiveTopDownInVehProbes = 0;
+          }
           lastCycleWasOnFoot = true;
           const useAssumeAtDoor = o.assumeAtDoor && driveCycle === 0 && summary.cycles === 1;
           let sawOnFootThisSearch =
@@ -7007,6 +7253,14 @@
                   clearDeadEngineAndEverMovedMissionGlobals();
                   yield* runCombatEscapeSprint();
                   break;
+                }
+                if (lockRes && lockRes.motoTrapDismount === true) {
+                  summary.targetApproach = null;
+                  const dismountedMt = yield* runMotoMountTrapDismountMission();
+                  if (dismountedMt) {
+                    summary.motoTrapDismounts = (summary.motoTrapDismounts || 0) + 1;
+                    continue;
+                  }
                 }
                 if (lockRes && lockRes.suspectedInVehicle) {
                   summary.targetApproach = null;
@@ -12167,12 +12421,20 @@
         if (!isNeutralMenuOrLoadIdle && consecutiveMissionIdleTicks > 4) {
           consecutiveMissionIdleTicks = 0;
           if (s1Idle === "in_vehicle" && !isOnFootFalseInVehicleVetoMission(ctx.obs) && !isSwimmingWithoutCar(ctx.obs, ctx)) {
-            const idleTdRes = yield* runTopDownSeatCamRelevelProbe();
-            if (idleTdRes && idleTdRes.seatedNow) {
-              causalVehicleLatched = true;
-              lastCycleWasOnFoot = false;
+            if (splitBrainInVehEscCount >= 2) {
+              yield* runSplitBrainInVehEscalation();
             } else {
-              yield* runIdleCameraProbeRecover();
+              const idleTdRes = yield* runTopDownSeatCamRelevelProbe();
+              if (idleTdRes && idleTdRes.seatedNow) {
+                splitBrainInVehEscCount = 0;
+                splitBrainMapCheckTried = false;
+                consecutiveTopDownInVehProbes = 0;
+                causalVehicleLatched = true;
+                lastCycleWasOnFoot = false;
+              } else {
+                splitBrainInVehEscCount++;
+                yield* runIdleCameraProbeRecover();
+              }
             }
           } else {
             yield* runIdleCameraProbeRecover();

@@ -25195,6 +25195,268 @@ function runFixture117V233gE371CompoundBounceDropoutCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 118 (FSM v233h P0 #1 — E372 c06 Cop Box-In `abandon_stubborn_car_exit` Hard-Veto)
+// ============================================================================
+function runFixture118V233hE372C06CopBoxInAbandonVeto() {
+  const stats = {
+    c06Rows: 0, abTri: 0, anyTri: 0, revTicks: 0, drvTicks: 0,
+    negFlippedBailOk: false, negDeadEngBailOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p6 = "/tmp/e372_diag/repro_e372_c06_cop_boxin_abandon.json";
+  const rows = fs.existsSync(p6) ? (JSON.parse(fs.readFileSync(p6, "utf8")).frames || []) : [];
+  stats.c06Rows = rows.length;
+
+  // (1) Replay verbatim E372 c06 cop box-in (`rows[0..600]`, armed hcEv) -> 0 abandon_stubborn_car_exit / 0 triangle!
+  if (rows.length >= 600) {
+    const sb = createSandbox();
+    sb.sandbox.globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.0, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+    const g = sb.skills.get("evade_police_sf")(sb.ctx, { maxDurationSec: 25.0, causalVehicleLatch: true, preserveHighCenteredState: true });
+    for (let i = 0; i < 600; i++) {
+      const r = rows[i];
+      const dt = (i > 0 && Number.isFinite(Number(r.tSec)) && Number.isFinite(Number(rows[i - 1].tSec)))
+        ? Math.max(0.015, Math.min(0.08, Number(r.tSec) - Number(rows[i - 1].tSec)))
+        : 0.02;
+      const obs = Object.assign({}, r, {
+        dt, s1: r.s1State || "in_vehicle", isWanted: true, wantedLevel: 2,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 1.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:abandon_stubborn_car_exit") stats.abTri++;
+      if ((act.buttons || []).includes("triangle")) stats.anyTri++;
+      if (act.tag === "pos:evade_police_rev") stats.revTicks++;
+      if (act.tag === "pos:evade_police_drive" || act.tag === "pos:evade_police_surge_fwd") stats.drvTicks++;
+    }
+  }
+
+  // (2) Negative controls: flipped wanted car & dead-engine wanted car STILL bail cleanly!
+  for (const nc of [
+    { key: "negFlippedBailOk", dtPatch: { physFlipped: true, physPitchDeg: -36.0 }, eng: true },
+    { key: "negDeadEngBailOk", dtPatch: { physEngineActive: false, physFlipped: false, physPitchDeg: -2.0 }, eng: false },
+  ]) {
+    const sbN = createSandbox();
+    sbN.sandbox.globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.5, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+    const gN = sbN.skills.get("evade_police_sf")(sbN.ctx, { maxDurationSec: 12.0, causalVehicleLatch: true, preserveHighCenteredState: true });
+    let nTri = 0, nRes = null;
+    for (let k = 0; k < 80; k++) {
+      const obs = {
+        dt: 0.10, s1: "in_vehicle", engineRunning: nc.eng, isWanted: true, wantedLevel: 2,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        motion: 0.2, egoSpeed: 0.0, rawFrameDiff: 0.4, flowMagMean: 0.002, minimapDiff: 0.1,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.50 },
+        bev: { pitchDeg: nc.dtPatch.physPitchDeg, bestFwdClearM: 0.5, revArcClearM: [0.5, 0.5, 0.5] },
+        dynamicTruth: Object.assign({ physSeatedInCar: true, physEngineActive: nc.eng, physMoving: false, physSpeedMps: 0.0, refinedS1: "in_vehicle" }, nc.dtPatch),
+      };
+      sbN.ctx.obs = obs;
+      const st = gN.next();
+      if (st.done) { nRes = st.value; break; }
+      const act = checkActionInvariants(sbN.sandbox, sbN.ctx, obs, st.value, stats);
+      if ((act.buttons || []).includes("triangle")) nTri++;
+    }
+    stats[nc.key] = Boolean(nTri >= 1 && nRes && nRes.reason === "vehicle_wedged_abandoned");
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 119 (FSM v233h P0 #2 — E372 c08->c09 Iron Law #1 Motorcycle 95s Freeze Escape)
+// ============================================================================
+function runFixture119V233hE372C08C09MotoTrapEscape() {
+  const stats = {
+    motoRows: 0, mazeDismountOk: false, mazeZeroSec: 0, mazePivots: 0,
+    e2eTriTicks: 0, e2eSettleTicks: 0, e2eWalkTicks: 0, e2eCooldownOk: false,
+    negStandWalkWallOk: false, negDoorWantedCdOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const pM = "/tmp/e372_diag/repro_e372_c08_c09_moto_trap.json";
+  const rows = fs.existsSync(pM) ? (JSON.parse(fs.readFileSync(pM, "utf8")).frames || []) : [];
+  stats.motoRows = rows.length;
+
+  const toMotoObs = (r, dt, extra) => Object.assign({}, r, {
+    dt, s1: r.s1State || "on_foot",
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 1.0),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 2000) {
+    // (1) Direct mouse_maze_escape on verbatim c09 frozen section [1150..2015]
+    {
+      const sb = createSandbox();
+      sb.sandbox.globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 100.0;
+      const g = sb.skills.get("mouse_maze_escape")(sb.ctx, { maxDurationSec: 25.0 });
+      let res = null;
+      for (let i = 1150; i < rows.length; i++) {
+        const dt = i > 1150 ? Math.max(0.015, Math.min(0.08, (Number(rows[i].tSec) || 0) - (Number(rows[i - 1].tSec) || 0))) : 0.02;
+        const obs = toMotoObs(rows[i], dt);
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) { res = st.value; break; }
+        checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      }
+      stats.mazeZeroSec = res ? Number(res.zeroMmSec || 0) : 0;
+      stats.mazePivots = res ? Number(res.pivots || 0) : 0;
+      stats.mazeDismountOk = Boolean(res && res.motoTrapDismount === true && res.reason === "moto_mount_trap_dismount" && stats.mazeZeroSec >= 8.0 && stats.mazePivots >= 2);
+    }
+
+    // (2) Full end-to-end steal_and_sell_car on verbatim moto[1150..2015]
+    {
+      const sbE = createSandbox();
+      sbE.sandbox.globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 100.0;
+      const gE = sbE.skills.get("steal_and_sell_car")(sbE.ctx, { continuous: true, useLockAndApproachSkill: true });
+      for (let k = 0; k < 1700; k++) {
+        const obs = toMotoObs(rows[1150 + (k % (rows.length - 1150))], 0.02);
+        sbE.ctx.obs = obs;
+        const st = gE.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbE.sandbox, sbE.ctx, obs, st.value, stats);
+        if (act.tag === "pos:moto_trap_dismount_tri") stats.e2eTriTicks++;
+        if (act.tag === "pos:moto_trap_dismount_settle") stats.e2eSettleTicks++;
+        if (act.tag === "pos:moto_trap_dismount_walkaway") stats.e2eWalkTicks++;
+        if (stats.e2eWalkTicks >= 80) break;
+      }
+      stats.e2eCooldownOk = Number(sbE.sandbox.globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) >= 20.0;
+    }
+
+    // (3) Negative controls on verbatim moto[1150..2015]
+    const runNeg = (stealSec, cdSec, patchFn) => {
+      const sbN = createSandbox();
+      sbN.sandbox.globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = stealSec;
+      sbN.sandbox.globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__ = cdSec;
+      const gN = sbN.skills.get("mouse_maze_escape")(sbN.ctx, { maxDurationSec: 20.0 });
+      let res = null;
+      for (let i = 1150; i < rows.length; i++) {
+        const obs = toMotoObs(rows[i], 0.02, patchFn ? patchFn(rows[i]) : {});
+        sbN.ctx.obs = obs;
+        const st = gN.next();
+        if (st.done) { res = st.value; break; }
+        checkActionInvariants(sbN.sandbox, sbN.ctx, obs, st.value, stats);
+      }
+      return !(res && res.motoTrapDismount === true);
+    };
+    const nStand = runNeg(100, 0, () => ({ protagonistStandingVisible: true }));
+    const nWalk = runNeg(100, 0, (r) => ({ minimapDiff: 6.0, flowMagMean: 0.02, dynamicTruth: Object.assign({}, r.dynamicTruth || {}, { physMoving: true, physSpeedMps: 1.5 }) }));
+    const nWall = runNeg(0, 0, () => ({ vehFrac: 0.01, traffic: { egoCarVisible: false, egoCarCoverage: 0.0 } }));
+    const nDoor = runNeg(100, 0, () => ({ v3LiveOCRSample: ["勾門鎖"] }));
+    const nWant = runNeg(100, 0, () => ({ isWanted: true, wantedLevel: 1 }));
+    const nCd = runNeg(100, 25, () => ({}));
+    stats.negStandWalkWallOk = Boolean(nStand && nWalk && nWall);
+    stats.negDoorWantedCdOk = Boolean(nDoor && nWant && nCd);
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 120 (FSM v233h P0 #3 — E372 c01->c02 72s Semi-Truck Split-Brain Hard Cap)
+// ============================================================================
+function runFixture120V233hE372C01C02SemiTruckIdleCap() {
+  const stats = {
+    semiRows: 0, mapRejectTriSec: 99, mapRejectTd: 0, mapRejectIdlRec: 0, mapRejectTri: 0, mapRejectWa: 0,
+    openLoopMapSec: 99, openLoopTri: 0, openLoopWa: 0,
+    negValidSedanZeroBailOk: false, negWantedZeroMapTriOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const pS = "/tmp/e372_diag/repro_e372_c01_c02_semitruck_idle.json";
+  const rows = fs.existsSync(pS) ? (JSON.parse(fs.readFileSync(pS, "utf8")).frames || []) : [];
+  stats.semiRows = rows.length;
+
+  const toSemiObs = (r, extra) => Object.assign({}, r, {
+    dt: 0.02, s1: r.s1State || "in_vehicle",
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 0.2),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 2000) {
+    // (1) Verbatim semi[560..] with live Map Iron Law #1 rejection ("卡特萊特搬運者" / "無法出售") -> <=4s bailout!
+    {
+      const sb = createSandbox();
+      sb.skills.set("set_paynspray_waypoint", function* () {
+        yield { buttons: ["options"], stage: "map_waypoint", tag: "pos:set_paynspray_waypoint" };
+        return { ok: false, ownCarOrNonSedanRejected: true, reason: "own_car_or_nonsedan_rejected" };
+      });
+      const g = sb.skills.get("steal_and_sell_car")(sb.ctx, { continuous: true, useLockAndApproachSkill: true });
+      for (let k = 0; k < 500; k++) {
+        const obs = toSemiObs(rows[560 + k]);
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (act.tag === "pos:topdown_seat_cam_relevel") stats.mapRejectTd++;
+        if (act.tag === "pos:idle_camera_probe_recover") stats.mapRejectIdlRec++;
+        if (act.tag === "pos:splitbrain_unseated_cab_bailout_tri") {
+          if (stats.mapRejectTriSec === 99) stats.mapRejectTriSec = +(k * 0.02).toFixed(2);
+          stats.mapRejectTri++;
+        }
+        if (act.tag === "pos:splitbrain_unseated_cab_walkaway") stats.mapRejectWa++;
+        if (stats.mapRejectWa >= 80) break;
+      }
+    }
+
+    // (2) Verbatim semi[560..] open-loop fallback (Map never opens -> timeout <=7s -> clean tri bailout + walkaway!)
+    {
+      const sbO = createSandbox();
+      const gO = sbO.skills.get("steal_and_sell_car")(sbO.ctx, { continuous: true, useLockAndApproachSkill: true });
+      for (let k = 0; k < 1000; k++) {
+        const obs = toSemiObs(rows[560 + (k % 1500)]);
+        sbO.ctx.obs = obs;
+        const st = gO.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbO.sandbox, sbO.ctx, obs, st.value, stats);
+        if (((act.tag || "").indexOf("set_paynspray") >= 0 || (act.tag || "").indexOf("menu_atlas") >= 0 || act.stage === "map_waypoint") && stats.openLoopMapSec === 99) {
+          stats.openLoopMapSec = +(k * 0.02).toFixed(2);
+        }
+        if (act.tag === "pos:splitbrain_unseated_cab_bailout_tri") stats.openLoopTri++;
+        if (act.tag === "pos:splitbrain_unseated_cab_walkaway") stats.openLoopWa++;
+        if (stats.openLoopWa >= 80) break;
+      }
+    }
+
+    // (3a) Negative control: valid top-down sedan recovers seated on Probe #1 -> 0 bailout!
+    {
+      const sbV = createSandbox();
+      const gV = sbV.skills.get("steal_and_sell_car")(sbV.ctx, { continuous: false, useLockAndApproachSkill: true });
+      let vTri = 0;
+      for (let k = 0; k < 45; k++) {
+        const seated = k >= 10;
+        const obs = toSemiObs(rows[560 + k], {
+          engineRunning: seated,
+          traffic: { egoCarVisible: seated, egoCarCoverage: seated ? 0.65 : 0.11 },
+          dynamicTruth: { physSeatedInCar: seated, physEngineActive: seated, physMoving: seated, physSpeedMps: seated ? 7.0 : 0.0, refinedS1: seated ? "in_vehicle" : "on_foot" },
+        });
+        sbV.ctx.obs = obs;
+        const st = gV.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbV.sandbox, sbV.ctx, obs, st.value, stats);
+        if (act.tag === "pos:splitbrain_unseated_cab_bailout_tri") vTri++;
+      }
+      stats.negValidSedanZeroBailOk = vTri === 0;
+    }
+
+    // (3b) Negative control: wanted (`isWanted=true`) -> 0 Map opens, 0 splitbrain triangle bailouts!
+    {
+      const sbW = createSandbox();
+      const gW = sbW.skills.get("steal_and_sell_car")(sbW.ctx, { continuous: true, useLockAndApproachSkill: true });
+      let wTri = 0, wMap = 0;
+      for (let k = 0; k < 180; k++) {
+        const obs = toSemiObs(rows[560 + k], { isWanted: true, wantedLevel: 1 });
+        sbW.ctx.obs = obs;
+        const st = gW.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbW.sandbox, sbW.ctx, obs, st.value, stats);
+        if (act.tag === "pos:splitbrain_unseated_cab_bailout_tri") wTri++;
+        if (act.stage === "map_waypoint") wMap++;
+      }
+      stats.negWantedZeroMapTriOk = Boolean(wTri === 0 && wMap === 0);
+    }
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -25950,6 +26212,58 @@ function runFixture117V233gE371CompoundBounceDropoutCure() {
   ]);
 }
 
+{
+  const m = runFixture118V233hE372C06CopBoxInAbandonVeto();
+  evaluateGate("118", "FSM v233h E372 c06 cop box-in abandon veto", m, [
+    ["c06Rows >= 600", m.c06Rows >= 600, `got ${m.c06Rows}`],
+    ["abTri == 0", m.abTri === 0, `got ${m.abTri}`],
+    ["anyTri == 0", m.anyTri === 0, `got ${m.anyTri}`],
+    ["revTicks >= 60", m.revTicks >= 60, `got ${m.revTicks}`],
+    ["drvTicks >= 100", m.drvTicks >= 100, `got ${m.drvTicks}`],
+    ["negFlippedBailOk == true", m.negFlippedBailOk === true, `got ${m.negFlippedBailOk}`],
+    ["negDeadEngBailOk == true", m.negDeadEngBailOk === true, `got ${m.negDeadEngBailOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture119V233hE372C08C09MotoTrapEscape();
+  evaluateGate("119", "FSM v233h E372 c08->c09 moto 95s freeze cure", m, [
+    ["motoRows >= 2000", m.motoRows >= 2000, `got ${m.motoRows}`],
+    ["mazeDismountOk == true", m.mazeDismountOk === true, `got ${m.mazeDismountOk} (z=${m.mazeZeroSec}s p=${m.mazePivots})`],
+    ["e2eTriTicks >= 5", m.e2eTriTicks >= 5, `got ${m.e2eTriTicks}`],
+    ["e2eSettleTicks >= 10", m.e2eSettleTicks >= 10, `got ${m.e2eSettleTicks}`],
+    ["e2eWalkTicks >= 40", m.e2eWalkTicks >= 40, `got ${m.e2eWalkTicks}`],
+    ["e2eCooldownOk == true", m.e2eCooldownOk === true, `got ${m.e2eCooldownOk}`],
+    ["negStandWalkWallOk == true", m.negStandWalkWallOk === true, `got ${m.negStandWalkWallOk}`],
+    ["negDoorWantedCdOk == true", m.negDoorWantedCdOk === true, `got ${m.negDoorWantedCdOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture120V233hE372C01C02SemiTruckIdleCap();
+  evaluateGate("120", "FSM v233h E372 c01->c02 semitruck 72s cap", m, [
+    ["semiRows >= 2000", m.semiRows >= 2000, `got ${m.semiRows}`],
+    ["mapRejectTriSec <= 4.0", m.mapRejectTriSec <= 4.0, `got ${m.mapRejectTriSec}s`],
+    ["mapRejectTd <= 70", m.mapRejectTd <= 70, `got ${m.mapRejectTd}`],
+    ["mapRejectTri >= 10", m.mapRejectTri >= 10, `got ${m.mapRejectTri}`],
+    ["mapRejectWa >= 60", m.mapRejectWa >= 60, `got ${m.mapRejectWa}`],
+    ["openLoopMapSec <= 4.0", m.openLoopMapSec <= 4.0, `got ${m.openLoopMapSec}s`],
+    ["openLoopTri >= 10", m.openLoopTri >= 10, `got ${m.openLoopTri}`],
+    ["openLoopWa >= 60", m.openLoopWa >= 60, `got ${m.openLoopWa}`],
+    ["negValidSedanZeroBailOk == true", m.negValidSedanZeroBailOk === true, `got ${m.negValidSedanZeroBailOk}`],
+    ["negWantedZeroMapTriOk == true", m.negWantedZeroMapTriOk === true, `got ${m.negWantedZeroMapTriOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -26189,6 +26503,12 @@ for (const r of results) {
     detail = `v233g c06[r=${m.c06Rows},lpOk=${m.lpNoFalsePhantomOk},cam=${m.c06PalmCamTicks},swp=${m.c06PalmSweepTicks},ej=${m.c06PalmTriEjects},ok=${m.c06PalmRescuedOk},auto=${m.autoChainCamTicks}/${m.autoChainSweepTicks}/rt=${m.autoChainRetryTriTicks},t1=${m.tick1PhysSeatedOk},ae=${m.stealAntiEjectOk},neg=${m.negStandingZeroProbeOk}/${m.negWalkingZeroProbeOk}/${m.negNeverSeatedZeroProbeOk}/${m.negDoorOcrAndWantedOk}/${m.negMax1xExhaustionOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "117") {
     detail = `v233g e371[r=${m.c03Rows}/${m.c05Rows}/${m.c09Rows},c03=${m.c03ColdTri}/${m.c03PreArmTri},c05=${m.c05ColdTri}/${m.c05PreArmTri}(w=${m.c05FastAsphaltWipedOk}),c09=${m.c09ColdTri}/${m.c09PreArmTri},mmNeg=${m.negDeadEngMmVetoOk},pinPos=${m.posPinnedStopBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "118") {
+    detail = `v233h c06[r=${m.c06Rows},ab=${m.abTri},tri=${m.anyTri},rev=${m.revTicks},drv=${m.drvTicks},neg=${m.negFlippedBailOk}/${m.negDeadEngBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "119") {
+    detail = `v233h moto[r=${m.motoRows},mz=${m.mazeDismountOk}(${m.mazeZeroSec}s/p${m.mazePivots}),e2e=${m.e2eTriTicks}/${m.e2eSettleTicks}/${m.e2eWalkTicks}(cd=${m.e2eCooldownOk}),neg=${m.negStandWalkWallOk}/${m.negDoorWantedCdOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "120") {
+    detail = `v233h semi[r=${m.semiRows},map@${m.mapRejectTriSec}s(td=${m.mapRejectTd},rec=${m.mapRejectIdlRec},tri=${m.mapRejectTri},wa=${m.mapRejectWa}),ol@${m.openLoopMapSec}s(tri=${m.openLoopTri},wa=${m.openLoopWa}),neg=${m.negValidSedanZeroBailOk}/${m.negWantedZeroMapTriOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

@@ -2438,6 +2438,78 @@
     let noYieldLoops = 0;
     let palmSeatedZeroMmLockSec = 0.0;
     let palmSeatedWalkClearLockSec = 0.0;
+    let motoLastPivotElapsedLock = -99.0;
+    let motoLastPhaseLock = "";
+
+    // FSM v233h P0 #2 (#3277 E372 c08->c09 Iron Law #1 Motorcycle 95s Freeze Escape):
+    // Shared tracker with `mouse_maze_escape.js` (`__FSM_MOTO_TRAP_ZERO_MM_SEC__` / `__FSM_MOTO_TRAP_PIVOTS__`)
+    // so sustained on-foot zero-displacement (`mm < 0.25 && physSpd < 0.10`, `!protagonistStandingVisible`,
+    // post-steal or `vehFrac >= 0.08`/`egoCarCoverage >= 0.10`) across >= 2 heading pivots triggers clean `△` dismount
+    // even when `lock_and_approach_target` stays in `wall_hug_pivot_escape` / `railing_uturn_escape` / `lock_approach_flank`!
+    function updateMotoTrapInLock(curObsMt, dtMt, isPivotTickMt) {
+      if (!curObsMt || typeof curObsMt !== "object") return false;
+      const dMt = (Number.isFinite(Number(dtMt)) && Number(dtMt) > 0) ? Number(dtMt) : 0.02;
+      if ((Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) || 0.0) > 0.0) {
+        globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) - dMt);
+      }
+      if ((Number(globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__) || 0.0) > 0.0) {
+        globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__) - dMt);
+      }
+      const s1Mt = String(curObsMt.s1 || curObsMt.s1State || "on_foot");
+      const wantedMt = Boolean(
+        curObsMt.isWanted === true ||
+        Number(curObsMt.wantedLevel) > 0 ||
+        (Array.isArray(curObsMt.s1ActiveStates) && curObsMt.s1ActiveStates.indexOf("is_wanted") >= 0)
+      );
+      if (s1Mt !== "on_foot" || curObsMt.protagonistStandingVisible === true || wantedMt || hasExplicitDoorOcr(curObsMt)) {
+        if (curObsMt.protagonistStandingVisible === true || s1Mt === "in_vehicle") {
+          globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+          globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
+          if (curObsMt.protagonistStandingVisible === true) {
+            globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 0.0;
+          }
+        }
+        return false;
+      }
+      const hasMmMt = curObsMt.minimapDiff !== undefined && curObsMt.minimapDiff !== null && Number.isFinite(Number(curObsMt.minimapDiff));
+      const mmMt = hasMmMt ? Number(curObsMt.minimapDiff) : 99.0;
+      const hasFlMt = curObsMt.flowMagMean !== undefined && curObsMt.flowMagMean !== null && Number.isFinite(Number(curObsMt.flowMagMean));
+      const flMt = hasFlMt ? Number(curObsMt.flowMagMean) : 0.0;
+      const dtObjMt = (curObsMt.dynamicTruth && typeof curObsMt.dynamicTruth === "object") ? curObsMt.dynamicTruth : null;
+      const spdMt = (dtObjMt && Number.isFinite(Number(dtObjMt.physSpeedMps))) ? Number(dtObjMt.physSpeedMps) : null;
+      if ((spdMt !== null && spdMt >= 0.50) || (hasMmMt && mmMt >= 1.5 && hasFlMt && flMt >= 0.012)) {
+        globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+        globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
+        return false;
+      }
+      if ((Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) || 0.0) > 0.0) return false;
+      const vfMt = Number.isFinite(Number(curObsMt.vehFrac)) ? Number(curObsMt.vehFrac) : 0.0;
+      const covMt = (curObsMt.traffic && Number.isFinite(Number(curObsMt.traffic.egoCarCoverage))) ? Number(curObsMt.traffic.egoCarCoverage) : 0.0;
+      const corrobMt = Boolean(
+        (Number(globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__) || 0.0) > 0.0 ||
+        vfMt >= 0.08 ||
+        covMt >= 0.10
+      );
+      if (!corrobMt || !hasMmMt) return false;
+      const spdZeroMt = (spdMt !== null) ? (spdMt < 0.10) : (Number(curObsMt.egoSpeed || 0) < 0.05);
+      if (mmMt < 0.25 && spdZeroMt && (!hasFlMt || flMt < 0.018)) {
+        globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = (Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0) + dMt;
+        const phaseSwitchedMt = Boolean(motoLastPhaseLock && motoLastPhaseLock !== phase);
+        if ((isPivotTickMt || phaseSwitchedMt) && Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) >= 0.50 && (totalElapsed - motoLastPivotElapsedLock) >= 1.50) {
+          globalThis.__FSM_MOTO_TRAP_PIVOTS__ = (Number(globalThis.__FSM_MOTO_TRAP_PIVOTS__) || 0) + 1;
+          motoLastPivotElapsedLock = totalElapsed;
+        }
+      } else if (mmMt < 1.5 && (spdMt === null || spdMt < 0.30)) {
+        globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = Math.max(0.0, (Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0) - dMt * 0.5);
+      } else {
+        globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = Math.max(0.0, (Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0) - dMt * 1.5);
+      }
+      motoLastPhaseLock = phase;
+      return Boolean(
+        (Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0) >= 8.0 &&
+        (Number(globalThis.__FSM_MOTO_TRAP_PIVOTS__) || 0) >= 2
+      );
+    }
 
     while (
       totalElapsed < resolveLiveConfig().timeoutSec ||
@@ -2726,6 +2798,14 @@
         // entering `lock_frontier_explore` / `onfoot_bev_pin_escape` / `mouse_maze_escape`!
         let palmOccludedLatchedL = false;
         let palmReasonL = "palm_occluded_fresh_seated_ignition_needed";
+        if (protagStandL) {
+          globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+          globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
+          globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 0.0;
+          if ((Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) || 0.0) > 0.0) {
+            globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) - dtProbe);
+          }
+        }
         if (!engActiveL && obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "in_water" && !protagStandL && !hasExplicitDoorOcr(obs)) {
           const hasMmPL = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
           const hasFlPL = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
@@ -2738,8 +2818,24 @@
             if ((palmSeatedWalkClearLockSec + 1e-6) >= 0.60) {
               globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
             }
+            if ((palmSeatedWalkClearLockSec + 1e-6) >= 1.50) {
+              globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 0.0;
+            }
+            globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+            globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
           } else {
             palmSeatedWalkClearLockSec = Math.max(0.0, palmSeatedWalkClearLockSec - dtProbe);
+          }
+          if (updateMotoTrapInLock(obs, dtProbe, phase === "acquire_target")) {
+            return {
+              ok: false,
+              reason: "moto_mount_trap_dismount",
+              motoTrapDismount: true,
+              zeroMmSec: Number((Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0).toFixed(2)),
+              pivots: Number(globalThis.__FSM_MOTO_TRAP_PIVOTS__) || 0,
+              finalVehBox: track.lastBox,
+              stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+            };
           }
           if (
             dtL232h &&
@@ -4796,6 +4892,17 @@
               const hdt = stepDt(ctx.obs);
               hpt += hdt;
               totalElapsed += hdt;
+              if (updateMotoTrapInLock(ctx.obs, hdt, true)) {
+                return {
+                  ok: false,
+                  reason: "moto_mount_trap_dismount",
+                  motoTrapDismount: true,
+                  zeroMmSec: Number((Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0).toFixed(2)),
+                  pivots: Number(globalThis.__FSM_MOTO_TRAP_PIVOTS__) || 0,
+                  finalVehBox: track.lastBox,
+                  stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+                };
+              }
             }
             continue;
           }
@@ -5014,6 +5121,23 @@
               __MM_LOCK.resetTrapTracker(mazeTracker);
             }
             mazeTracker.cooldownSec = 4.0;
+            // FSM v233h P0 #2 (#3277 E372 c08->c09): Propagate motorcycle mount-trap dismount cleanly to mission layer!
+            if (mzRes && mzRes.motoTrapDismount === true) {
+              return {
+                ok: false,
+                reason: "moto_mount_trap_dismount",
+                motoTrapDismount: true,
+                zeroMmSec: mzRes.zeroMmSec,
+                pivots: mzRes.pivots,
+                stats: {
+                  elapsedSec: Number(totalElapsed.toFixed(2)),
+                  acquireSec: Number(acquireSec.toFixed(2)),
+                  approachSec: Number(approachSec.toFixed(2)),
+                  dockSec: Number(dockSec.toFixed(2)),
+                  sidestepTicks: sidestepTicks,
+                },
+              };
+            }
             // FSM v232i (#2951 P0 #1A) + FSM v233g (E370 c06 -> c07): Propagate tree-canopy/palm-occluded vehicle recovery!
             if (mzRes && (mzRes.suspectedInVehicle === true || mzRes.foliageVehicleRecovered === true || mzRes.palmOccludedSeated === true)) {
               return {
@@ -8348,6 +8472,17 @@
                     const bdt = stepDt(ctx.obs);
                     bt += bdt;
                     totalElapsed += bdt;
+                    if (updateMotoTrapInLock(ctx.obs, bdt, true)) {
+                      return {
+                        ok: false,
+                        reason: "moto_mount_trap_dismount",
+                        motoTrapDismount: true,
+                        zeroMmSec: Number((Number(globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__) || 0.0).toFixed(2)),
+                        pivots: Number(globalThis.__FSM_MOTO_TRAP_PIVOTS__) || 0,
+                        finalVehBox: track.lastBox,
+                        stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+                      };
+                    }
                   }
                   return {
                     ok: false,

@@ -5588,7 +5588,9 @@
       t.indexOf("bicycle_dismount_bailout") >= 0 ||
       t.indexOf("vehicle_flipped_bailout") >= 0 ||
       t === "own_car_or_nonsedan_bailout" ||
-      t === "wrecked_car_tri_exit"
+      t === "wrecked_car_tri_exit" ||
+      t === "moto_trap_dismount_tri" ||
+      t === "splitbrain_unseated_cab_bailout_tri"
     ) return HFSM_NODES["5d"];
     if (t === "stuck_diag_router") return HFSM_NODES["5c-0"];
     if (t === "stuck_5c1_wall_peel" || t === "foliage_occluded_vehicle_probe") return HFSM_NODES["5c-1"];
@@ -5701,7 +5703,14 @@
     // 8) Phase 1: 找車
     if (t === "lock_recall_remembered") return HFSM_NODES["1a"];
     if (t === "lock_confirm_candidate") return HFSM_NODES["1c"];
-    if (t === "relevel_horizon_jog" || t === "repel_own_personal_car" || t === "relevel_sky_camera_down") return HFSM_NODES["1b"];
+    if (
+      t === "relevel_horizon_jog" ||
+      t === "repel_own_personal_car" ||
+      t === "relevel_sky_camera_down" ||
+      t === "moto_trap_dismount_settle" ||
+      t === "moto_trap_dismount_walkaway" ||
+      t === "splitbrain_unseated_cab_walkaway"
+    ) return HFSM_NODES["1b"];
     if (
       t.indexOf("lock_frontier") >= 0 ||
       t.indexOf("courtyard_exit") >= 0 ||

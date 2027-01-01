@@ -1352,6 +1352,96 @@
     let evadeMmTotalStallSec = 0;
     let evadeMmMoveSec = 0;
     let evadeMmCycles = 0;
+    let evadeBoxInRamSign = 1;
+    // FSM v233h P0 #1 (#3277 E372 c06 `pos:abandon_stubborn_car_exit` Under Police Chase -> `落網` BUSTED Cure):
+    // When Metal `dynamicTruth` explicitly proves Jason is seated inside an UPRIGHT, RUNNING car during an active
+    // police chase (`physSeatedInCar === true && physEngineActive === true && !physFlipped && |pitch| < 28° && |roll| < 60°`),
+    // NEVER press `triangle` (`pos:abandon_stubborn_car_exit`) into arresting officers! Preserve legacy pre-`dynamicTruth`
+    // tests AND preserve genuine flipped/dead-engine bailouts!
+    function isUprightRunningWantedCarEvade(obsEv) {
+      if (!obsEv || typeof obsEv !== "object") return false;
+      const dtEv = (obsEv.dynamicTruth && typeof obsEv.dynamicTruth === "object") ? obsEv.dynamicTruth : null;
+      if (!dtEv) return false;
+      if (dtEv.physFlipped === true || obsEv.vehicleFlipped === true) return false;
+      const rollEv = Number(obsEv.rollDeg);
+      if (Number.isFinite(rollEv) && Math.abs(rollEv) >= 60.0) return false;
+      const pitchEv = Number.isFinite(Number(dtEv.physPitchDeg))
+        ? Number(dtEv.physPitchDeg)
+        : Number(obsEv.pitchDeg);
+      if (Number.isFinite(pitchEv) && Math.abs(pitchEv) >= 28.0) return false;
+      return Boolean(dtEv.physSeatedInCar === true && dtEv.physEngineActive === true);
+    }
+    function buildBoxInRamEscapeAction(obsEv, dtEv) {
+      evadeBoxInRamSign = -evadeBoxInRamSign;
+      const ramSign = evadeBoxInRamSign;
+      const bevRam = readObsBevEv(obsEv);
+      let maxRevRam = 4.0;
+      if (bevRam && Array.isArray(bevRam.revArcClearM) && bevRam.revArcClearM.length >= 3) {
+        maxRevRam = 0.0;
+        for (let ri = 0; ri < bevRam.revArcClearM.length; ri++) {
+          const rv = Number(bevRam.revArcClearM[ri]);
+          if (Number.isFinite(rv) && rv > maxRevRam) maxRevRam = rv;
+        }
+      } else if (bevRam && Number.isFinite(Number(bevRam.bestRevClearM))) {
+        maxRevRam = Number(bevRam.bestRevClearM);
+      }
+      const safeRevL2Ram = computeSafeEvadeRevL2(obsEv, 0.92);
+      const canRevRam = Boolean(!evadeRevBudgetExhausted(bevRam) && maxRevRam >= 1.5 && safeRevL2Ram > 0.05);
+      evadeMmWedgedSec = 0;
+      evadeMmTotalStallSec = 0;
+      evadeMmCycles = 0;
+      evadeFlashWedgedSec = 0;
+      evadeWedgedFails = 0;
+      pinnedSec = 0;
+      evadeBurnoutPinSec = 0;
+      evadeZeroPedalPinSec = 0;
+      hcEv.zeroFlowSec = 0;
+      hcEv.failedUnstucks = 0;
+      evBlueRev.count = 0;
+      if (canRevRam) {
+        reverseCount++;
+        reverseSteer = ramSign * 0.92;
+        reverseL2Mag = safeRevL2Ram;
+        reverseLeftSec = Math.max(0, 2.0 - dtEv);
+        evadePrevWasBrake = true;
+        if (bevRam && bevRam.bev3dVoxelActive === true && !evadeRearPeekDone && canEmitEvadeR3RearPeek()) {
+          evadeRearPeekLeftSec = Math.max(0, 0.45 - dtEv);
+          if (evadeRearPeekLeftSec <= 0) evadeRearPeekDone = true;
+          advanceEvadeRevWindow(dtEv, 0);
+          return { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["r3"], stage: "driving", tag: "pos:evade_rear_peek_r3" };
+        }
+        advanceEvadeRevWindow(dtEv, reverseL2Mag > 0.05 ? dtEv : 0);
+        return { lx: reverseSteer, ly: 0, rx: 0, ry: 0, r2: 0, l2: reverseL2Mag, buttons: [], stage: "driving", tag: "pos:evade_police_rev" };
+      }
+      evadeMmSurgeSteer = ramSign * 0.95;
+      evadeMmSurgeLeftSec = Math.max(0, 1.6 - dtEv);
+      evadePrevWasBrake = false;
+      let ramLx = evadeMmSurgeSteer;
+      let ramR2 = 0.85;
+      let ramL2 = 0;
+      let ramTag = "pos:evade_police_surge_fwd";
+      const optHRam = globalThis.__FSM_BEV_CBF__ || globalThis.__FSM_OPT_A_HELPERS__;
+      if (bevRam && optHRam && typeof optHRam.computeFinalBevSafetyCBF === "function") {
+        const cbfR = optHRam.computeFinalBevSafetyCBF({
+          bev: bevRam, state: evadeCbfState, dt: dtEv,
+          hasEgoField: obsEv.egoSpeed !== undefined && obsEv.egoSpeed !== null && Number.isFinite(Number(obsEv.egoSpeed)),
+          egoSpeed: Number(obsEv.egoSpeed) || 0,
+          actLx: ramLx, actR2: ramR2, actL2: 0,
+          canBrakeFwd: false, fwdBrakeCooldownSec: evadeFwdBrakeCooldownSec, isExempt: false,
+        });
+        if (cbfR.applied) {
+          ramLx = cbfR.lx; ramR2 = cbfR.r2; ramL2 = cbfR.l2;
+          if (cbfR.r2Cut || cbfR.braked) ramTag = "pos:" + (cbfR.tag || "bev_cbf_r2_cut");
+        }
+        if (bevRam.cmdArcBlocked === true && Number.isFinite(Number(bevRam.cmdArcClearM)) && Number(bevRam.cmdArcClearM) < 2.25) {
+          ramR2 = 0;
+          if (ramTag === "pos:evade_police_surge_fwd") ramTag = "pos:bev_cbf_r2_cut";
+        }
+        if (ramL2 > 0.05) ramR2 = 0;
+        else if (ramR2 > 0.05) ramL2 = 0;
+      }
+      return { lx: ramLx, ly: 0, rx: 0, ry: 0, r2: ramR2, l2: ramL2, buttons: [], stage: "driving", tag: ramTag };
+    }
     let evadeBoatMinimapGeoSec = 0;
     let evadeZeroLandConfRecentSec = 0;
     // v146-pit173 (#1187 E173 c08->c09 41s High-Centered Planter Curb Trap -> 死亡):
@@ -2963,6 +3053,11 @@
             (evadeMmCycles >= minCyclesForBail && evadeMmTotalStallSec >= minStallForBail) ||
             (evadeMmCycles >= minCyclesForBail && (evadeMmWedgedSec + 1e-6) >= 2.4);
           if (mmNeedAbandon) {
+            if (isUprightRunningWantedCarEvade(obs)) {
+              yield buildBoxInRamEscapeAction(obs, dt);
+              elapsed += dt;
+              continue;
+            }
             if (evadeBluePoliceActive && evBlueRev.count < 4) {
               // v199 P1 (E230 c16@4406): Under live blue police flash, escalate >= 4 full 2.8s opposite-lock
               // `evade_police_rev` cycles BEFORE ever permitting `abandon_stubborn_car_exit`!
@@ -3164,6 +3259,11 @@
           if ((evadeFlashWedgedSec + 1e-6) >= 6.0) {
             evadeFlashWedgedSec = 0;
             if (evadeWedgedFails >= 2) {
+              if (isUprightRunningWantedCarEvade(obs)) {
+                yield buildBoxInRamEscapeAction(obs, dt);
+                elapsed += dt;
+                continue;
+              }
               if (evadeBluePoliceActive && evBlueRev.count < 4) {
                 // v199 P1 (E230 c16@4406): Under live blue police flash, escalate >= 4 full 2.8s opposite-lock
                 // `evade_police_rev` cycles BEFORE ever permitting `abandon_stubborn_car_exit`!
@@ -3306,6 +3406,11 @@
               ((hcEv.zeroFlowSec + 1e-6) >= 10.5 && hcEv.failedUnstucks >= 2)
             )
           ) {
+            if (isUprightRunningWantedCarEvade(obs)) {
+              yield buildBoxInRamEscapeAction(obs, dt);
+              elapsed += dt;
+              continue;
+            }
             if (evadeBluePoliceActive && evBlueRev.count < 4) {
               // v199 P1 (E230 c16@4406 -> c18_incident_busted `-93s`!):
               // Under live blue police flash (`wA>=0.90 && (wL>=0.70 || wR>=0.70)` or latched

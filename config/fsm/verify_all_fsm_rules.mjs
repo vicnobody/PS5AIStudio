@@ -45938,6 +45938,241 @@ test("FSM v233g P0 #2 (#3268 E371 c03/c05/c09 compoundBounceLivelockNow 1-Frame 
   }
 });
 
+test("FSM v233h P0 #1 (#3277 E372 c06 Cop Box-In `abandon_stubborn_car_exit` Hard-Veto): (1) upright running wanted car (`dynamicTruth.physSeatedInCar=true, physEngineActive=true, |pitch|<28°, !physFlipped`) emits 0 `pos:abandon_stubborn_car_exit` / 0 `triangle` across ALL 3 evade bailout sites (`mmNeedAbandon`, `evadeFlashWedged`, `hcEv`) and fights out via K6-clean opposite-lock rev/ram (`0% r2+l2`); (2) negative controls: flipped car (`physFlipped=true` / `pitch=-35°`) AND dead engine (`physEngineActive=false`) STILL bail cleanly!", () => {
+  // (1) Armed hcEv + mm<1.2 + low flow on upright running wanted car -> 0 abandon_stubborn_car_exit / 0 triangle, active rev/ram!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.5, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+    h.start("evade_police_sf", { maxDurationSec: 18.0, causalVehicleLatch: true, preserveHighCenteredState: true });
+    let abTri = 0, anyTri = 0, revTicks = 0, fwdTicks = 0;
+    for (let k = 0; k < 160; k++) {
+      const r = h.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 2,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        motion: 0.5, egoSpeed: 0.0, rawFrameDiff: 0.8, flowMagMean: 0.004, minimapDiff: 0.8,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.68 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, pitchDeg: -2.2, bestFwdClearM: 1.25, fwdArcClearM: [1.5, 1.25, 1.5, 1.25, 1.0, 1.0, 1.25], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physPitchDeg: -2.2, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01), "strict 0 r2+l2 violation!");
+      if (r.action.tag === "pos:abandon_stubborn_car_exit") abTri++;
+      if ((r.action.buttons || []).includes("triangle")) anyTri++;
+      if (r.action.tag === "pos:evade_police_rev") revTicks++;
+      if (r.action.tag === "pos:evade_police_drive" || r.action.tag === "pos:evade_police_surge_fwd") fwdTicks++;
+    }
+    assert.equal(abTri, 0, `upright running wanted car MUST emit 0 abandon_stubborn_car_exit, got ${abTri}`);
+    assert.equal(anyTri, 0, `upright running wanted car MUST emit 0 triangle into cops, got ${anyTri}`);
+    assert.ok(revTicks >= 10, `must actively reverse-ram out of cop box-in, got rev=${revTicks} fwd=${fwdTicks}`);
+  }
+
+  // (2a) Negative control: flipped car (`physFlipped=true`) STILL bails cleanly!
+  {
+    const hFlp = createHost({ matcher: () => 0.0 });
+    hFlp.sandbox.globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.5, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+    hFlp.start("evade_police_sf", { maxDurationSec: 12.0, causalVehicleLatch: true, preserveHighCenteredState: true });
+    let flpTri = 0, flpRes = null;
+    for (let k = 0; k < 80; k++) {
+      const r = hFlp.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 2,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        motion: 0.2, egoSpeed: 0.0, rawFrameDiff: 0.4, flowMagMean: 0.002, minimapDiff: 0.1,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.50 },
+        bev: { pitchDeg: -35.0, bestFwdClearM: 0.5, revArcClearM: [0.5, 0.5, 0.5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: true, physMoving: false, physSpeedMps: 0.0, physPitchDeg: -35.0, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { flpRes = r.result; break; }
+      if ((r.action.buttons || []).includes("triangle")) flpTri++;
+    }
+    assert.ok(flpTri >= 1 && flpRes && flpRes.reason === "vehicle_wedged_abandoned", `flipped wanted car MUST still bail cleanly, got tri=${flpTri} res=${JSON.stringify(flpRes)}`);
+  }
+
+  // (2b) Negative control: dead/disabled engine (`physEngineActive=false`) STILL bails cleanly!
+  {
+    const hDead = createHost({ matcher: () => 0.0 });
+    hDead.sandbox.globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 12.5, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+    hDead.start("evade_police_sf", { maxDurationSec: 12.0, causalVehicleLatch: true, preserveHighCenteredState: true });
+    let deadTri = 0, deadRes = null;
+    for (let k = 0; k < 80; k++) {
+      const r = hDead.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: false, isWanted: true, wantedLevel: 2,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        motion: 0.2, egoSpeed: 0.0, rawFrameDiff: 0.4, flowMagMean: 0.002, minimapDiff: 0.1,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.50 },
+        bev: { pitchDeg: -2.0, bestFwdClearM: 0.5, revArcClearM: [0.5, 0.5, 0.5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physPitchDeg: -2.0, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { deadRes = r.result; break; }
+      if (r.action.tag === "pos:abandon_stubborn_car_exit") deadTri++;
+    }
+    assert.ok(deadTri >= 1 && deadRes && deadRes.reason === "vehicle_wedged_abandoned", `dead-engine wanted car MUST still bail cleanly, got tri=${deadTri} res=${JSON.stringify(deadRes)}`);
+  }
+});
+
+test("FSM v233h P0 #2 (#3277 E372 c08->c09 Iron Law #1 Motorcycle 95s Freeze Escape): (1) sustained on_foot zero-displacement (`mm<0.25 && physSpd<0.10`, `!protagonistStandingVisible`, post-steal or `vehFrac>=0.08`) across >=2 heading pivots exits `mouse_maze_escape` at >=8.0s (`motoTrapDismount=true`) and `steal_and_sell_car` executes bounded max-1x per 25s K6-clean 0.25s `pos:moto_trap_dismount_tri` + 0.60s settle + 3.0s cliff-safe walkaway (`0% r2+l2`); (2) negative controls: standing protagonist, genuine walking (`mm=5.0/spd=1.5`), bare brick wall (`vf=0.01`, no steal), door OCR, wanted, and 25s anti-livelock cooldown emit 0 spurious dismounts!", () => {
+  // (1a) mouse_maze_escape triggers motoTrapDismount=true at >=8.0s across >=2 heading pivots
+  {
+    const hMz = createHost({ matcher: () => 0.0 });
+    hMz.sandbox.globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 100.0;
+    hMz.sandbox.globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+    hMz.sandbox.globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
+    hMz.sandbox.globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__ = 0.0;
+    hMz.start("mouse_maze_escape", { maxDurationSec: 16.0 });
+    let mzRes = null;
+    for (let k = 0; k < 280; k++) {
+      const r = hMz.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, roadFrac: 0.38, vehFrac: 0.18,
+        motion: 0.3, minimapDiff: 0.00, flowMagMean: 0.004, egoSpeed: 0.0,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.18 },
+        bev: { pitchDeg: -15.0, wallPinZeroMotion: true, bestFwdClearM: 0.8, fwdArcClearM: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8], leftClearM: 1.0, rightClearM: 1.0 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot" },
+      }));
+      if (r.done) { mzRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01));
+    }
+    assert.ok(mzRes && mzRes.motoTrapDismount === true && mzRes.reason === "moto_mount_trap_dismount" && mzRes.zeroMmSec >= 8.0 && mzRes.pivots >= 2,
+      `sustained moto trap MUST exit mouse_maze with motoTrapDismount=true, got ${JSON.stringify(mzRes)}`);
+  }
+
+  // (1b) Mission layer executes 0.25s tri + 0.60s settle + 3.0s walkaway & enforces 25s anti-livelock cooldown!
+  {
+    const hMis = createHost({ matcher: () => 0.0 });
+    hMis.sandbox.globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = 100.0;
+    hMis.sandbox.globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 7.9;
+    hMis.sandbox.globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 2;
+    hMis.sandbox.globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__ = 0.0;
+    hMis.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
+    let tri = 0, set = 0, wa = 0;
+    for (let k = 0; k < 220; k++) {
+      const r = hMis.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, roadFrac: 0.38, vehFrac: 0.18,
+        motion: 0.2, minimapDiff: 0.00, flowMagMean: 0.002, egoSpeed: 0.0,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.18 },
+        bev: { pitchDeg: -15.0, wallPinZeroMotion: true, bestFwdClearM: 0.8, fwdArcClearM: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8], leftClearM: 1.0, rightClearM: 1.0 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot" },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01));
+      if (r.action.tag === "pos:moto_trap_dismount_tri") tri++;
+      if (r.action.tag === "pos:moto_trap_dismount_settle") set++;
+      if (r.action.tag === "pos:moto_trap_dismount_walkaway") wa++;
+    }
+    assert.ok(tri >= 5 && tri <= 8 && set >= 10 && wa >= 55, `mission MUST fire 0.25s tri + 0.60s settle + 3.0s walkaway exactly once, got tri=${tri} set=${set} wa=${wa}`);
+    assert.ok(Number(hMis.sandbox.globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__) >= 15.0, `cooldown MUST prevent repeat dismount livelock`);
+  }
+
+  // (2) Negative controls: standing protagonist, genuine walking, bare brick wall (vf=0.01, no steal), door OCR, wanted, active cooldown!
+  for (const nc of [
+    { label: "standing_protag", stealSec: 100, cdSec: 0, extra: { protagonistStandingVisible: true, vehFrac: 0.18 } },
+    { label: "walking_on_foot", stealSec: 100, cdSec: 0, extra: { minimapDiff: 5.0, flowMagMean: 0.02, vehFrac: 0.18, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: true, physSpeedMps: 1.5, refinedS1: "on_foot" } } },
+    { label: "bare_brick_wall", stealSec: 0, cdSec: 0, extra: { vehFrac: 0.01, traffic: { egoCarVisible: false, egoCarCoverage: 0.0 } } },
+    { label: "door_ocr_outside", stealSec: 100, cdSec: 0, extra: { vehFrac: 0.18, v3LiveOCRSample: ["勾門鎖"] } },
+    { label: "wanted_active", stealSec: 100, cdSec: 0, extra: { vehFrac: 0.18, isWanted: true, wantedLevel: 1 } },
+    { label: "cooldown_active", stealSec: 100, cdSec: 20, extra: { vehFrac: 0.18 } },
+  ]) {
+    const hN = createHost({ matcher: () => 0.0 });
+    hN.sandbox.globalThis.__FSM_RECENT_STEAL_ATTEMPT_SEC__ = nc.stealSec;
+    hN.sandbox.globalThis.__FSM_MOTO_TRAP_ZERO_MM_SEC__ = 0.0;
+    hN.sandbox.globalThis.__FSM_MOTO_TRAP_PIVOTS__ = 0;
+    hN.sandbox.globalThis.__FSM_MOTO_DISMOUNT_COOLDOWN_SEC__ = nc.cdSec;
+    hN.start("mouse_maze_escape", { maxDurationSec: 12.0 });
+    let nRes = null;
+    for (let k = 0; k < 220; k++) {
+      const r = hN.tick(makeObs(Object.assign({
+        dt: 0.05, s1: "on_foot", engineRunning: false, roadFrac: 0.38, vehFrac: 0.18,
+        motion: 0.2, minimapDiff: 0.00, flowMagMean: 0.004, egoSpeed: 0.0,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.18 },
+        bev: { pitchDeg: -15.0, wallPinZeroMotion: true, bestFwdClearM: 0.8, fwdArcClearM: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8], leftClearM: 1.0, rightClearM: 1.0 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot" },
+      }, nc.extra)));
+      if (r.done) { nRes = r.result; break; }
+    }
+    assert.ok(!(nRes && nRes.motoTrapDismount === true), `neg ${nc.label} MUST NOT trigger motoTrapDismount, got ${JSON.stringify(nRes)}`);
+  }
+});
+
+test("FSM v233h P0 #3 (#3277 E372 c01->c02 72s Semi-Truck `topdown_seat_cam_relevel <-> idle_camera_probe_recover` Hard Cap): (1) unseated `s1='in_vehicle'` semi-truck cab (`physSeatedInCar=false, physEngineActive=false, mm=0`) caps strictly at <=2x probes (<=4s) then forces Map sell-check -> Iron Law #1 reject -> K6-clean 0.35s `pos:splitbrain_unseated_cab_bailout_tri` + 2.0s walkaway (`0% r2+l2`); (2) negative controls: valid sedan recovering seated on Probe #1 emits 0 Map/bail, and wanted (`isWanted=true`) emits 0 Map/`triangle`!", () => {
+  // (1) Semi-truck split-brain caps at <=2x probes -> Map reject -> clean tri bailout + walkaway in <=4s!
+  {
+    const hSemi = createHost({ matcher: () => 0.0 });
+    let wpCalled = 0;
+    hSemi.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      wpCalled++;
+      yield { buttons: ["options"], stage: "map_waypoint", tag: "pos:set_paynspray_waypoint" };
+      return { ok: false, ownCarOrNonSedanRejected: true, reason: "own_car_or_nonsedan_rejected" };
+    });
+    hSemi.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
+    let td = 0, idlRec = 0, bailTri = 0, bailWa = 0, firstTriSec = 99;
+    for (let k = 0; k < 240; k++) {
+      const r = hSemi.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, roadFrac: 0.55, vehFrac: 0.10,
+        motion: 0.1, minimapDiff: 0.00, flowMagMean: 0.001, audio: { siren: 0.42 },
+        v3LiveOCRSample: ["鬆開"],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.11 },
+        bev: { pitchDeg: -4.0, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot" },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01));
+      if (r.action.tag === "pos:topdown_seat_cam_relevel") td++;
+      if (r.action.tag === "pos:idle_camera_probe_recover") idlRec++;
+      if (r.action.tag === "pos:splitbrain_unseated_cab_bailout_tri") {
+        if (firstTriSec === 99) firstTriSec = +(k * 0.05).toFixed(2);
+        bailTri++;
+      }
+      if (r.action.tag === "pos:splitbrain_unseated_cab_walkaway") bailWa++;
+      if (bailWa >= 35) break;
+    }
+    assert.equal(wpCalled, 1, `MUST force Map sell-check after <=2 probes, got wpCalled=${wpCalled}`);
+    assert.ok(firstTriSec <= 4.0 && bailTri >= 6 && bailWa >= 35, `semi-truck MUST bail cleanly <=4s even w/ ambient siren=0.42, got firstTriSec=${firstTriSec}s td=${td} idlRec=${idlRec} tri=${bailTri} wa=${bailWa}`);
+  }
+
+  // (2a) Negative control: valid top-down sedan recovers on Probe #1 (`physSeatedInCar` flips true at tick 8) -> 0 bailout!
+  {
+    const hOk = createHost({ matcher: () => 0.0 });
+    hOk.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true });
+    let bailTri = 0;
+    for (let k = 0; k < 40; k++) {
+      const seated = k >= 8;
+      const r = hOk.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: seated, roadFrac: 0.45, vehFrac: 0.25,
+        motion: seated ? 3.0 : 0.1, minimapDiff: seated ? 8.0 : 0.0, flowMagMean: seated ? 0.02 : 0.001,
+        traffic: { egoCarVisible: seated, egoCarCoverage: seated ? 0.65 : 0.12 },
+        bev: { pitchDeg: seated ? -2.0 : -42.0, bestFwdClearM: 9.0, fwdArcClearM: [9, 9, 9, 9, 9, 9, 9], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: seated, physEngineActive: seated, physMoving: seated, physSpeedMps: seated ? 8.0 : 0.0, refinedS1: seated ? "in_vehicle" : "on_foot" },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:splitbrain_unseated_cab_bailout_tri") bailTri++;
+    }
+    assert.equal(bailTri, 0, `valid sedan recovering on Probe #1 MUST emit 0 splitbrain bailout, got ${bailTri}`);
+  }
+
+  // (2b) Negative control: wanted (`isWanted=true`) NEVER opens Map or fires splitbrain triangle bailout!
+  {
+    const hW = createHost({ matcher: () => 0.0 });
+    hW.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
+    let bailTri = 0, mapTicks = 0;
+    for (let k = 0; k < 100; k++) {
+      const r = hW.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: false, roadFrac: 0.55, vehFrac: 0.10,
+        motion: 0.1, minimapDiff: 0.0, flowMagMean: 0.001,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.11 },
+        bev: { pitchDeg: -4.0, bestFwdClearM: 0.0, revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot" },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:splitbrain_unseated_cab_bailout_tri") bailTri++;
+      if (r.action.stage === "map_waypoint") mapTicks++;
+    }
+    assert.equal(bailTri, 0, `wanted state MUST NOT fire splitbrain triangle bailout, got ${bailTri}`);
+    assert.equal(mapTicks, 0, `wanted state MUST NOT open Map, got ${mapTicks}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
