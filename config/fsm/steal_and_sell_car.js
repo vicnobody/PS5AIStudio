@@ -34,7 +34,7 @@
 
   // Pit Stop 74 (#804) + FSM v232d (#2878/#2885 E333 c06 P0): Immortal Sub-Skill Call Guard with
   // real yield tracking, fatal K7/Watchdog propagation, and hard zero-yield spin backstop (<= 5 calls/tick)!
-  function* safeCall(ctx, skillName, arg) {
+  function* safeCall(ctx, skillName, arg, onTick) {
     const entryYieldSeq = Number(globalThis.__FSM_YIELD_SEQ__) || 0;
     if (entryYieldSeq !== _safeCallLastYieldSeq) {
       _safeCallZeroYieldStreak = 0;
@@ -68,6 +68,9 @@
               }
             }
             return step.value;
+          }
+          if (typeof onTick === "function") {
+            try { onTick(ctx.obs, step.value); } catch (_eTick) {}
           }
           yielded++;
           _safeCallZeroYieldStreak = 0;
@@ -1681,10 +1684,27 @@
       // Default to NEAREST open non-cooldown Pay 'n' Spray (`minSellBranchMiles = 0.0`, `enforceMin1Km = false`),
       // while strictly keeping cooldown-clock / `沒有興趣` skips, Own Red SUV protection, and heavy-vehicle aborts!
       const C_mc = globalThis.__FSM_DRIVING_CORE__;
+      // FSM v232v (#3153 Option 1 Distant Pay 'n' Spray `1.0 - 2.0 km` Selector):
+      // Support configurable `minSellShopDistM` (default `0` in standalone `set_paynspray_waypoint` tests;
+      // live `main_loop` defaults to `1000` m!). Also supports `minBranchIndex` and `skipBranchNames`
+      // for Layer 2 bounded post-exit `< 950m` step-up without ever looping in the map!
+      const minSellShopDistM = (c.minSellShopDistM !== undefined && Number.isFinite(Number(c.minSellShopDistM)))
+        ? Math.max(0.0, Number(c.minSellShopDistM))
+        : 0.0;
+      const minBranchIndexCfg = (c.minBranchIndex !== undefined && Number.isFinite(Number(c.minBranchIndex)))
+        ? Math.max(0, Math.min(5, Math.floor(Number(c.minBranchIndex))))
+        : 0;
+      const skipBranchNamesArr = Array.isArray(c.skipBranchNames) ? c.skipBranchNames : [];
+      const skipBranchNamesMap = {};
+      for (let sbi = 0; sbi < skipBranchNamesArr.length; sbi++) {
+        if (skipBranchNamesArr[sbi]) skipBranchNamesMap[String(skipBranchNamesArr[sbi]).trim()] = true;
+      }
       const minSellBranchMiles = (c.minSellBranchMiles !== undefined && Number.isFinite(Number(c.minSellBranchMiles)))
         ? Math.max(0.0, Number(c.minSellBranchMiles))
-        : ((C_mc && Number.isFinite(Number(C_mc.MIN_SELL_BRANCH_MILES))) ? Number(C_mc.MIN_SELL_BRANCH_MILES) : 0.0);
-      const enforceMin1Km = c.enforceMin1Km === true;
+        : (minSellShopDistM > 0
+          ? (minSellShopDistM / 1609.344)
+          : ((C_mc && Number.isFinite(Number(C_mc.MIN_SELL_BRANCH_MILES))) ? Number(C_mc.MIN_SELL_BRANCH_MILES) : 0.0));
+      const enforceMin1Km = Boolean(c.enforceMin1Km === true || minSellShopDistM >= 1000.0);
       const isCardDecisive = (r, alreadyConfirmed) => Boolean(r && (
         r.noVehicleOnFoot ||
         r.explicitOwnText ||
@@ -1693,22 +1713,68 @@
         r.confirmedStolenSedan ||
         (r.abortUnsellable && !(alreadyConfirmed && r.missingSellValOnFullDetailCard && !r.explicitUnsellableText))
       ));
+      const extractBranchNameCardWp = (oChk) => {
+        if (!oChk || typeof oChk !== "object") return null;
+        const lines = [];
+        if (Array.isArray(oChk.v3LiveOCRSample) && oChk.v3LiveOCRSample.length > 0) {
+          for (let i = 0; i < oChk.v3LiveOCRSample.length; i++) {
+            if (oChk.v3LiveOCRSample[i] !== null && oChk.v3LiveOCRSample[i] !== undefined) {
+              lines.push(String(oChk.v3LiveOCRSample[i]));
+            }
+          }
+        } else {
+          const flds = [oChk.ocrText, oChk.hudText];
+          for (let fi = 0; fi < flds.length; fi++) {
+            if (!flds[fi]) continue;
+            const parts = String(flds[fi]).split(/[\r\n|]+/);
+            for (let pi = 0; pi < parts.length; pi++) {
+              if (parts[pi]) lines.push(parts[pi]);
+            }
+          }
+        }
+        for (let li = 0; li < lines.length; li++) {
+          const rawLine = String(lines[li]).trim();
+          if (!rawLine) continue;
+          const cmpLine = rawLine.replace(/\s+/g, "");
+          // FSM v232v R2 (#3155 P1 #1 — Verbatim E357 f=853 bullet-card + left-rail guard):
+          // Stop strictly before left-rail markers (`重新置`, `載具`, standalone `給點顏色噴漆店`)
+          // and require an EXPLICIT separator (including bullets `•·・.`) so static left-rail rows
+          // (`日 給點顏色噴漆店- 巴爾暑`, `給點顏色噴漆店-珍珠`) NEVER spoof the active card!
+          if (
+            cmpLine.indexOf("重新置") >= 0 ||
+            cmpLine === "載具" ||
+            /^[\d/]*載具$/.test(cmpLine) ||
+            cmpLine === "給點顏色噴漆店" ||
+            /^[\W\dA-Za-z日口回]?給點顏色噴漆店$/.test(cmpLine)
+          ) {
+            break;
+          }
+          const mCard = rawLine.match(/給點顏色噴漆店\s*[-–—:：•·・‧∙●.]+\s*([\u4e00-\u9fff]{2,5})/);
+          if (mCard && mCard[1]) {
+            const cand = mCard[1].trim();
+            if (cand && !/給點|噴漆/.test(cand)) return cand;
+          }
+        }
+        return null;
+      };
       const extractBranchKey = (o, idx) => {
-        const arr = (o && Array.isArray(o.v3LiveOCRSample)) ? o.v3LiveOCRSample : [];
-        const joinedB = arr.join(" ").replace(/\s+/g, "");
-        const mB = joinedB.match(/給點顏色噴漆店[-–—:：]?([\u4e00-\u9fff]{2,4})/);
-        return (mB && mB[1]) ? mB[1] : ("branch_" + idx);
+        const name = extractBranchNameCardWp(o);
+        return name || ("branch_" + idx);
       };
       if (!globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ || typeof globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ !== "object") {
         globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
       }
       let activeBranchIdx = branchIndex;
+      let activeBranchName = null;
       let mapCardRes = { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false, distMiles: null, tooClose: false, preferredRange: false };
       let rejectedBranches = 0;
       let skippedCooldownBranch = false;
       let skippedTooCloseBranches = 0;
       let skippedUnparsedRow0 = false;
       let everConfirmedStolenSedanThisMap = Boolean(cardScanOut && cardScanOut.confirmedSellable);
+      const seenBranchScanKeys = {};
+      let prevBranchScanOcr = "";
+      let dupBranchScanStreak = 0;
       // v157-pit184 (#1258/#1259 E184 c07 f=1267..1365 `3/12 加油站` gas-station guard):
       // Shared check detecting the parent `載具` list (`加油站` + `改裝商店`/`洗車中心`/`充電站` with ZERO Pay 'n' Spray branch card).
       // Recover BEFORE `branchTry` so a newly expanded branch still gets full Map-Card sellability + `>=0.65 mi` audit!
@@ -1721,7 +1787,7 @@
         );
         if (!hasSibW) return false;
         return !(
-          /給點顏色噴漆店[-–—:：]/.test(cmpW) ||
+          /給點顏色噴漆店[-–—:：•·・‧∙●.]/.test(cmpW) ||
           cmpW.indexOf("出售價值") >= 0 ||
           cmpW.indexOf("註冊費") >= 0 ||
           cmpW.indexOf("沒有興趣") >= 0 ||
@@ -1894,24 +1960,48 @@
         if (hardUnsellableBranchNow) {
           break;
         }
-        // v129-pit151 (#1081 > 1.0 km Steal-to-Sell Distance Filter):
-        // NEVER count `tooClose (< 0.65 mi)` skips toward `distinctRejectedBranches`!
+        // v129-pit151 (#1081) + FSM v232v (#3153 Option 1 `1.0 - 2.0 km` Distant Pay 'n' Spray Selector):
+        // NEVER count `tooClose` / `skipBranchNames` / `unparsedRow0` skips toward `distinctRejectedBranches`!
+        // Break cleanly on wrap/duplicate branch OCR so scanning is strictly bounded (<= 6 rows).
+        const curBranchOcrScan = (ctx.obs && Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
+        activeBranchName = extractBranchNameCardWp(ctx.obs);
+        if (branchTry > 0) {
+          if ((activeBranchName && seenBranchScanKeys[activeBranchName]) || (curBranchOcrScan && prevBranchScanOcr && curBranchOcrScan === prevBranchScanOcr)) {
+            dupBranchScanStreak++;
+            if ((activeBranchName && seenBranchScanKeys[activeBranchName]) || dupBranchScanStreak >= 2) {
+              break;
+            }
+          } else {
+            dupBranchScanStreak = 0;
+          }
+        }
+        if (activeBranchName) seenBranchScanKeys[activeBranchName] = true;
+        prevBranchScanOcr = curBranchOcrScan;
+
         const parsedDist = (mapCardRes.distMiles !== undefined && mapCardRes.distMiles !== null && Number.isFinite(Number(mapCardRes.distMiles)))
           ? Number(mapCardRes.distMiles)
           : null;
-        const isTooCloseNow = Boolean(enforceMin1Km && parsedDist !== null && parsedDist < minSellBranchMiles);
-        const needSkipUnparsedRow0 = Boolean(
-          enforceMin1Km &&
-          minSellBranchMiles > 0 &&
-          parsedDist === null &&
-          mapCardRes.hasCard &&
-          activeBranchIdx === 0 &&
-          !skippedUnparsedRow0
+        const parsedDistM = parsedDist !== null ? (parsedDist * 1609.344) : null;
+        const isTooCloseNow = Boolean(
+          enforceMin1Km && parsedDist !== null && (
+            minSellShopDistM > 0 ? (parsedDistM < minSellShopDistM) : (parsedDist < minSellBranchMiles)
+          )
         );
-        if ((isTooCloseNow || needSkipUnparsedRow0) && branchTry + 1 < maxBranchTries && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
-          const preCloseOcr = (Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
-          if (isTooCloseNow) skippedTooCloseBranches++;
-          if (needSkipUnparsedRow0) skippedUnparsedRow0 = true;
+        const isTriedNearbyNameNow = Boolean(activeBranchName && skipBranchNamesMap[activeBranchName]);
+        // FSM v232v R2 (#3155 P1 #2): Gate multi-row stepping on `activeBranchIdx < targetMinIdxNoDist && branchTry < targetMinIdxNoDist`
+        // (instead of `!skippedUnparsedRow0`) so `branchIndex === 0 && minBranchIndex >= 2` cleanly steps Row 0 -> Row 1 -> Row 2!
+        const targetMinIdxNoDist = Math.max(enforceMin1Km && minSellBranchMiles > 0 ? 1 : 0, minBranchIndexCfg);
+        const needSkipUnparsedRow0 = Boolean(
+          targetMinIdxNoDist > 0 &&
+          parsedDist === null &&
+          activeBranchIdx < targetMinIdxNoDist &&
+          branchTry < targetMinIdxNoDist &&
+          (mapCardRes.hasCard || minSellShopDistM >= 1000.0 || minBranchIndexCfg >= 1)
+        );
+        if ((isTooCloseNow || needSkipUnparsedRow0 || isTriedNearbyNameNow) && branchTry + 1 < maxBranchTries && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          const preCloseOcr = curBranchOcrScan;
+          if (isTooCloseNow || isTriedNearbyNameNow || (needSkipUnparsedRow0 && activeBranchIdx > 0)) skippedTooCloseBranches++;
+          if (needSkipUnparsedRow0 && activeBranchIdx === 0) skippedUnparsedRow0 = true;
           activeBranchIdx = (activeBranchIdx + 1) % 6;
           yield* atlasTap(["dpad_down"], "pos:set_paynspray_skip_branch");
           yield* atlasWait(Math.min(atlasGapSec, 0.50), {
@@ -2141,7 +2231,11 @@
         reason: alreadyMarkedAtlas ? "paynspray_waypoint_already_set_on_map" : "paynspray_waypoint_set",
         target: c.target || "給點顏色噴漆店",
         branchIndex: activeBranchIdx,
+        branchName: activeBranchName,
         distMiles: mapCardRes.distMiles !== undefined ? mapCardRes.distMiles : null,
+        distM: (mapCardRes.distMiles !== undefined && mapCardRes.distMiles !== null && Number.isFinite(Number(mapCardRes.distMiles)))
+          ? Math.round(Number(mapCardRes.distMiles) * 1609.344)
+          : null,
         skippedCooldownBranch: skippedCooldownBranch,
         skippedTooCloseBranches: skippedTooCloseBranches,
         skippedUnparsedRow0: skippedUnparsedRow0,
@@ -3499,6 +3593,60 @@
     // User Game-Mechanic Insight (#494): Pay 'n' Spray shops enter cooldown after buying a car -> rotate branchIndex (0..5) on every verified sale!
     let payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.payNSprayBranchIndex !== undefined ? c.payNSprayBranchIndex : c.branchIndex) || 0)));
     summary.payNSprayBranchIndex = payNSprayBranchIndex;
+    // FSM v232v (#3153 Option 1 Distant Pay 'n' Spray `1.0 - 2.0 km` Selector):
+    // Standalone `steal_and_sell_car` defaults `minSellShopDistM` to `0` (preserving all 679 legacy tests!),
+    // while live `main_loop` passes `minSellShopDistM = 1000` (and explicit `c.minSellShopDistM` always wins!).
+    const minSellShopDistM = (c.minSellShopDistM !== undefined && Number.isFinite(Number(c.minSellShopDistM)))
+      ? Math.max(0.0, Number(c.minSellShopDistM))
+      : 0.0;
+    function readLiveGpsDistMMission(oG) {
+      if (!oG || typeof oG !== "object") return null;
+      if (oG.gpsDistM !== undefined && oG.gpsDistM !== null && Number.isFinite(Number(oG.gpsDistM)) && Number(oG.gpsDistM) > 0) {
+        return Number(oG.gpsDistM);
+      }
+      if (oG.hudDistM !== undefined && oG.hudDistM !== null && Number.isFinite(Number(oG.hudDistM)) && Number(oG.hudDistM) > 0) {
+        return Number(oG.hudDistM);
+      }
+      if (oG.route && typeof oG.route === "object" && oG.route.gpsDistM !== undefined && Number.isFinite(Number(oG.route.gpsDistM)) && Number(oG.route.gpsDistM) > 0) {
+        return Number(oG.route.gpsDistM);
+      }
+      const flds = [oG.v3LiveOCRSample, oG.ocrText, oG.hudText];
+      const lines = [];
+      for (let i = 0; i < flds.length; i++) {
+        if (!flds[i]) continue;
+        if (Array.isArray(flds[i])) {
+          for (let j = 0; j < flds[i].length; j++) { if (flds[i][j]) lines.push(String(flds[i][j])); }
+        } else {
+          lines.push(String(flds[i]));
+        }
+      }
+      let bestM = null;
+      for (let li = 0; li < lines.length; li++) {
+        const cleaned = String(lines[li])
+          .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+          .replace(/\$\s*[\d,.]+/g, " ")
+          .replace(/(?:左轉|右轉|迴轉|直行|靠左|靠右|turn\s*left|turn\s*right|u-?turn)\s*\d+(?:[.,]\d+)?\s*(?:公里|公尺|米|km|m|英里|英尺|mi|ft)/gi, " ");
+        if (/^(?:\s*)(?:左轉|右轉|迴轉|直行|靠左|靠右)/i.test(String(lines[li]))) continue;
+        let mKm = cleaned.match(/(\d+(?:[.,]\d+)?)\s*(?:公里|km)(?![a-z])/i);
+        if (mKm) {
+          const v = Number(mKm[1].replace(",", ".")) * 1000.0;
+          if (Number.isFinite(v) && v >= 50 && v <= 25000 && (bestM === null || v > bestM)) bestM = v;
+          continue;
+        }
+        let mM = cleaned.match(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:公尺|米)/) || cleaned.match(/(\d+(?:,\d{3})*)\s*m(?![a-z])/i);
+        if (mM) {
+          const v = Number(mM[1].replace(/,/g, ""));
+          if (Number.isFinite(v) && v >= 30 && v <= 25000 && (bestM === null || v > bestM)) bestM = v;
+          continue;
+        }
+        let mMi = cleaned.match(/(\d+(?:[.,]\d+)?)\s*(?:英里|哩|mi(?:les?)?)(?![a-z])/i);
+        if (mMi) {
+          const v = Number(mMi[1].replace(",", ".")) * 1609.344;
+          if (Number.isFinite(v) && v >= 50 && v <= 25000 && (bestM === null || v > bestM)) bestM = v;
+        }
+      }
+      return bestM;
+    }
     // Pit Stop 120 (#978 v113-pit120):
     // - `combatVetoLeftSec`: 8s veto on `steal_hold_tri`/`qte_lockpick` with `pos:combat_escape_sprint` when attacked on foot (`s1 === "in_combat"`).
     // - `postStealWindowLeftSec`: 35s anti-carjack getaway boost window carried into `opt_a_toggle_shield` after stealing a car!
@@ -8281,6 +8429,10 @@
         };
         let waypointAttemptsInVeh = 0;
         let atlasFailedInVeh = false;
+        let layer2StepUpUsedThisCar = false;
+        let layer2DistVerifiedThisCar = false;
+        let layer2LastBranchNameThisCar = null;
+        let layer2CanEarlySliceCheck = false;
         const inWaterBeforeMap = isInWaterForMapVeto(ctx.obs, ctx, { confirmedStolenSedan: Boolean(stoleThisCycle) });
         // Pit Stop 97 (#893) + v136-pit161 (#1122 E161 c02 dark-hatchback post-steal s1="on_foot" GPS lock!):
         // Require `s1 === "in_vehicle"` OR freshly stolen vehicle with strong egoCar coverage (`>= 0.35`, `vehFrac >= 0.08`)
@@ -8596,9 +8748,10 @@
             causalVehicleLatched = true;
           } else {
             waypointAttemptsInVeh++;
-            const wpRes = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
+            let wpRes = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
               branchIndex: payNSprayBranchIndex,
+              minSellShopDistM: minSellShopDistM,
               allowSeatedCrossModal: stolenCrossModalPreMap,
               stoleThisCycle: Boolean(stoleThisCycle),
               force: needFreshCarMapCardAudit,
@@ -8777,6 +8930,120 @@
             yield pmAct;
             postMapSettleT += stepDt(ctx.obs);
           }
+          // FSM v232v (#3153 + R2 #3155 P1 #3 Layer 2 Post-Map Gameplay GPS Distance Verification):
+          // When `minSellShopDistM >= 1000`, verify the live gameplay GPS HUD distance once back in the car.
+          // (a) Live PS5 Vision OCR runs at ~1.6Hz after map close (`E357 f=926`: `ocr=['口AEE']` on tick 0!),
+          //     so if Layer 1 did not already confirm `distM >= minSellShopDistM` and tick-0 HUD distance is null,
+          //     run a tight bounded neutral settle poll (`<= 1.20s`, breaking on tick 1 as soon as distance OCR appears
+          //     or immediately on wanted/water/combat/unseated!).
+          // (b) If distance is `< 950 m` (`> 30 m`), execute AT MOST 1 bounded re-open pass with
+          //     `minBranchIndex = branchIndex + 1` & skipping the nearby branch name.
+          // (c) If still `null` past `1.20s`, arm `layer2CanEarlySliceCheck` for Stage 3's early driving slice!
+          let initialGpsDistM = readLiveGpsDistMMission(ctx.obs);
+          const isWantedForL2Now = () => Boolean(
+            globalThis.__FSM_SURVIVAL_SF__ &&
+            (typeof globalThis.__FSM_SURVIVAL_SF__.isWantedForMapGuard === "function"
+              ? globalThis.__FSM_SURVIVAL_SF__.isWantedForMapGuard(ctx.obs, ctx)
+              : (typeof globalThis.__FSM_SURVIVAL_SF__.isWantedNow === "function" &&
+                 globalThis.__FSM_SURVIVAL_SF__.isWantedNow(ctx.obs, ctx)))
+          );
+          const cardDistAlreadyGeMin = Boolean(
+            wpRes && wpRes.distM !== undefined && wpRes.distM !== null &&
+            Number.isFinite(Number(wpRes.distM)) && Number(wpRes.distM) >= minSellShopDistM
+          );
+          if (
+            minSellShopDistM >= 1000.0 &&
+            !wpRes.skipped &&
+            !cardDistAlreadyGeMin &&
+            initialGpsDistM === null &&
+            !isWantedForL2Now() &&
+            !isInWaterForMapVeto(ctx.obs, ctx) &&
+            ctx.obs &&
+            ctx.obs.s1 === "in_vehicle"
+          ) {
+            let pollGpsT = 0.0;
+            const maxPollGpsSec = (c.postMapGpsPollSec !== undefined && Number.isFinite(Number(c.postMapGpsPollSec)))
+              ? Math.max(0.0, Math.min(2.0, Number(c.postMapGpsPollSec)))
+              : 1.20;
+            while (
+              pollGpsT < maxPollGpsSec &&
+              initialGpsDistM === null &&
+              ctx.obs &&
+              ctx.obs.s1 === "in_vehicle" &&
+              !isInWaterForMapVeto(ctx.obs, ctx) &&
+              !isWantedForL2Now()
+            ) {
+              const dtPoll = readDynTruthMission(ctx.obs);
+              if (dtPoll !== null && dtPoll.physSeatedInCar === false) break;
+              cycleYielded = true;
+              const pollAct = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:post_map_gps_dist_poll" };
+              if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") globalThis.__FSM_HFSM__.stamp(pollAct, "4e");
+              yield pollAct;
+              pollGpsT += stepDt(ctx.obs);
+              initialGpsDistM = readLiveGpsDistMMission(ctx.obs);
+            }
+          }
+          let stepUpUsed = false;
+          if (
+            minSellShopDistM >= 1000.0 &&
+            !wpRes.skipped &&
+            !isWantedForL2Now() &&
+            !isInWaterForMapVeto(ctx.obs, ctx) &&
+            initialGpsDistM !== null &&
+            initialGpsDistM > 30.0 &&
+            initialGpsDistM < Math.min(950.0, minSellShopDistM - 50.0) &&
+            ctx.obs &&
+            ctx.obs.s1 !== "in_water" &&
+            ctx.obs.s1 !== "in_combat"
+          ) {
+            const nextMinIdx2 = Math.min(5, (Number(wpRes.branchIndex) || 0) + 1);
+            const skipNames2 = wpRes.branchName ? [wpRes.branchName] : [];
+            const wpStepUp = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
+              gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
+              branchIndex: nextMinIdx2,
+              minBranchIndex: nextMinIdx2,
+              minSellShopDistM: minSellShopDistM,
+              skipBranchNames: skipNames2,
+              allowSeatedCrossModal: stolenCrossModalPreMap,
+              stoleThisCycle: Boolean(stoleThisCycle),
+              force: true,
+            }));
+            if (_safeCallLastYielded) cycleYielded = true;
+            stepUpUsed = true;
+            if (wpStepUp && wpStepUp.ok) {
+              wpRes = wpStepUp;
+              if (wpRes.branchIndex !== undefined && Number.isFinite(Number(wpRes.branchIndex))) {
+                payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(wpRes.branchIndex))));
+                summary.payNSprayBranchIndex = payNSprayBranchIndex;
+              }
+              const refreshedDistM = readLiveGpsDistMMission(ctx.obs);
+              if (refreshedDistM !== null) initialGpsDistM = refreshedDistM;
+            }
+          }
+          layer2StepUpUsedThisCar = stepUpUsed;
+          layer2LastBranchNameThisCar = wpRes.branchName || null;
+          layer2DistVerifiedThisCar = Boolean(
+            cardDistAlreadyGeMin ||
+            stepUpUsed ||
+            (initialGpsDistM !== null && initialGpsDistM >= Math.min(950.0, minSellShopDistM - 50.0))
+          );
+          layer2CanEarlySliceCheck = Boolean(
+            minSellShopDistM >= 1000.0 &&
+            !wpRes.skipped &&
+            !layer2StepUpUsedThisCar &&
+            !layer2DistVerifiedThisCar &&
+            initialGpsDistM === null
+          );
+          summary.selectedPayNSprayBranch = {
+            index: payNSprayBranchIndex,
+            name: wpRes.branchName || null,
+            cardDistM: (wpRes.distM !== undefined && wpRes.distM !== null) ? wpRes.distM : null,
+            initialGpsDistM: initialGpsDistM !== null ? Math.round(initialGpsDistM) : null,
+            stepUpUsed: stepUpUsed,
+            stepUpSource: stepUpUsed ? "post_map_settle" : null,
+            minSellShopDistM: minSellShopDistM,
+          };
+          globalThis.__FSM_SELECTED_PAYNSPRAY_BRANCH__ = Object.assign({}, summary.selectedPayNSprayBranch);
         } else {
               // #435 Fix c + Pit Stop 20 (#537) + Pit Stop 81 (#827): 22s retry cooldown + deterministic rail fallback on next retry!
               atlasFailedInVeh = true;
@@ -8840,11 +9107,22 @@
             !hasActiveGpsRoute(ctx.obs, o.gpsAlreadyActiveConf) &&
             !(c.drive && c.drive.durationSec !== undefined)
           );
-          const effSliceDurationSec = needFastGpsSlice ? Math.min(liveDriveSliceSec, 8.0) : liveDriveSliceSec;
+          const needEarlyDistSlice = Boolean(
+            slice === 1 &&
+            layer2CanEarlySliceCheck &&
+            !layer2StepUpUsedThisCar &&
+            !layer2DistVerifiedThisCar &&
+            summary.payNSprayMarked &&
+            !(c.drive && c.drive.durationSec !== undefined)
+          );
+          const effSliceDurationSec = needFastGpsSlice
+            ? Math.min(liveDriveSliceSec, 8.0)
+            : (needEarlyDistSlice ? Math.min(liveDriveSliceSec, 6.0) : liveDriveSliceSec);
           const liveExitOnFootSec = (liveOvSlice && liveOvSlice.driveExitOnFootSec !== undefined && Number.isFinite(Number(liveOvSlice.driveExitOnFootSec)))
             ? Math.max(0.2, Number(liveOvSlice.driveExitOnFootSec))
             : o.driveExitOnFootSec;
 
+          let earlySliceFirstDistM = null;
           const driveRes = yield* safeCall(ctx, 
             "opt_a_toggle_shield",
             Object.assign({
@@ -8876,7 +9154,13 @@
               durationSec: effSliceDurationSec,
               exitOnStateChange: true,
               exitOnK3: true,
-            })
+            }),
+            layer2CanEarlySliceCheck ? function (obsTick) {
+              if (earlySliceFirstDistM === null && obsTick && obsTick.s1 === "in_vehicle") {
+                const dTick = readLiveGpsDistMMission(obsTick);
+                if (dTick !== null) earlySliceFirstDistM = dTick;
+              }
+            } : null
           );
           if (_safeCallLastYielded) cycleYielded = true;
           summary.driveSlices++;
@@ -9403,6 +9687,85 @@
               : (typeof globalThis.__FSM_SURVIVAL_SF__.isWantedNow === "function" &&
                  globalThis.__FSM_SURVIVAL_SF__.isWantedNow(ctx.obs, ctx)))
           );
+          // FSM v232v R2 (#3155 P1 #3b — Stage 3 Early-Slice Delayed-OCR Layer 2 Fallback):
+          // If post-map `<= 1.20s` poll still had `initialGpsDistM === null` (live PS5 1.6Hz HUD fade-in latency),
+          // inspect the first live HUD distance observed during Stage 3's early driving slice (`<= 20.0s`,
+          // `!nearPayNSprayDestNow`, `!wantedMidDrive`, `!in_water`, `in_vehicle`) and allow AT MOST ONE bounded
+          // Layer 2 step-up when `30m < d < 950m`!
+          if (layer2CanEarlySliceCheck && !layer2StepUpUsedThisCar && !layer2DistVerifiedThisCar) {
+            if (earlySliceFirstDistM === null) {
+              const postSliceDistM = readLiveGpsDistMMission(ctx.obs);
+              if (postSliceDistM !== null) earlySliceFirstDistM = postSliceDistM;
+            }
+            const nearPayNSprayDestNow = Boolean(
+              liveDestCloseNow ||
+              recentPayNSprayArrivalSec < 18.0 ||
+              (!isPersonalCarSpoofingGpsMission(ctx.obs) && ctx.obs && ctx.obs.route && ctx.obs.route.destInMinimap === true)
+            );
+            if (earlySliceFirstDistM !== null) {
+              if (earlySliceFirstDistM >= Math.min(950.0, minSellShopDistM - 50.0)) {
+                layer2DistVerifiedThisCar = true;
+                layer2CanEarlySliceCheck = false;
+                if (summary.selectedPayNSprayBranch) {
+                  summary.selectedPayNSprayBranch.initialGpsDistM = Math.round(earlySliceFirstDistM);
+                  globalThis.__FSM_SELECTED_PAYNSPRAY_BRANCH__ = Object.assign({}, summary.selectedPayNSprayBranch);
+                }
+              } else if (
+                earlySliceFirstDistM > 30.0 &&
+                sinceLastWaypointSec <= 20.0 &&
+                !nearPayNSprayDestNow &&
+                !wantedMidDrive &&
+                !isInWaterForMapVeto(ctx.obs, ctx) &&
+                ctx.obs &&
+                ctx.obs.s1 === "in_vehicle" &&
+                isSliceOrRetryGps
+              ) {
+                layer2StepUpUsedThisCar = true;
+                layer2CanEarlySliceCheck = false;
+                const nextMinIdxEarly = Math.min(5, payNSprayBranchIndex + 1);
+                const skipNamesEarly = layer2LastBranchNameThisCar ? [layer2LastBranchNameThisCar] : [];
+                const wpEarlyStep = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
+                  gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
+                  branchIndex: nextMinIdxEarly,
+                  minBranchIndex: nextMinIdxEarly,
+                  minSellShopDistM: minSellShopDistM,
+                  skipBranchNames: skipNamesEarly,
+                  allowSeatedCrossModal: true,
+                  stoleThisCycle: Boolean(stoleThisCycle),
+                  force: true,
+                }));
+                if (_safeCallLastYielded) cycleYielded = true;
+                sinceLastWaypointSec = 0;
+                if (wpEarlyStep && wpEarlyStep.ok) {
+                  summary.payNSprayMarked = true;
+                  if (wpEarlyStep.branchIndex !== undefined && Number.isFinite(Number(wpEarlyStep.branchIndex))) {
+                    payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(wpEarlyStep.branchIndex))));
+                    summary.payNSprayBranchIndex = payNSprayBranchIndex;
+                  }
+                  const refreshedEarlyM = readLiveGpsDistMMission(ctx.obs);
+                  summary.selectedPayNSprayBranch = {
+                    index: payNSprayBranchIndex,
+                    name: wpEarlyStep.branchName || layer2LastBranchNameThisCar,
+                    cardDistM: (wpEarlyStep.distM !== undefined && wpEarlyStep.distM !== null) ? wpEarlyStep.distM : null,
+                    initialGpsDistM: refreshedEarlyM !== null ? Math.round(refreshedEarlyM) : Math.round(earlySliceFirstDistM),
+                    stepUpUsed: true,
+                    stepUpSource: "stage3_early_slice",
+                    minSellShopDistM: minSellShopDistM,
+                  };
+                  globalThis.__FSM_SELECTED_PAYNSPRAY_BRANCH__ = Object.assign({}, summary.selectedPayNSprayBranch);
+                  layer2LastBranchNameThisCar = summary.selectedPayNSprayBranch.name;
+                  layer2DistVerifiedThisCar = true;
+                  waypointFailCooldownSec = 0;
+                  noGpsSlicesInVeh = 0;
+                  prevSliceHadStrongGps = true;
+                }
+              } else if (sinceLastWaypointSec > 20.0 || nearPayNSprayDestNow) {
+                layer2CanEarlySliceCheck = false;
+              }
+            } else if (sinceLastWaypointSec > 20.0) {
+              layer2CanEarlySliceCheck = false;
+            }
+          }
           // Pit Stop 28 (#575): Once a police evasion finishes cleanly (!wantedMidDrive) with no Pay 'n' Spray GPS yet,
           // clear cooldown & lock Pay 'n' Spray immediately instead of waiting 45s!
           const justClearedWantedNoGps = Boolean(
@@ -9462,6 +9825,7 @@
             const reWp = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: 0.40,
               branchIndex: payNSprayBranchIndex,
+              minSellShopDistM: minSellShopDistM,
               useMenuVisualAtlas: !atlasFailedInVeh,
               allowSeatedCrossModal: true,
             }));
@@ -10255,6 +10619,11 @@
     const maxRounds = (c.maxRounds !== undefined && c.maxRounds !== null && Number(c.maxRounds) > 0)
       ? Math.floor(Number(c.maxRounds))
       : Infinity;
+    // FSM v232v (#3153 Option 1 Distant Pay 'n' Spray `1.0 - 2.0 km` Live Default):
+    // Live PS5 entry (`main_loop`, `entryCfg: {}`) targets `>= 1000m` distant shops by default!
+    const liveMinSellShopDistM = (c.minSellShopDistM !== undefined && Number.isFinite(Number(c.minSellShopDistM)))
+      ? Math.max(0.0, Number(c.minSellShopDistM))
+      : 1000.0;
 
     let rounds = 0;
     let salesCount = 0;
@@ -10266,6 +10635,7 @@
       try {
         lastResult = yield* safeCall(ctx, "steal_and_sell_car", Object.assign({}, c, {
           payNSprayBranchIndex: payNSprayBranchIndex,
+          minSellShopDistM: liveMinSellShopDistM,
         }));
       } catch (err) {
         rethrowIfFatalWatchdog(err);

@@ -2173,7 +2173,7 @@
       );
       if (!hasParentSibs) return false;
       const hasBranchCardP = Boolean(
-        /給點顏色噴漆店[-–—:：]/.test(cmpP) ||
+        /給點顏色噴漆店[-–—:：•·・‧∙●.]/.test(cmpP) ||
         cmpP.indexOf("出售價值") >= 0 ||
         cmpP.indexOf("註冊費") >= 0 ||
         cmpP.indexOf("沒有興趣") >= 0 ||
@@ -2181,6 +2181,222 @@
         cmpP.indexOf("提供載具維修") >= 0
       );
       return !hasBranchCardP;
+    }
+
+    function parseBranchCardDistanceMAtlas(oChk) {
+      if (!oChk || typeof oChk !== "object") return null;
+      const C_aDist = globalThis.__FSM_DRIVING_CORE__;
+      if (C_aDist && typeof C_aDist.parsePayNSprayDistanceMiles === "function") {
+        const miVal = C_aDist.parsePayNSprayDistanceMiles(oChk);
+        if (miVal !== null && Number.isFinite(Number(miVal))) {
+          return Number(miVal) * 1609.344;
+        }
+      }
+      const flds = [oChk.v3LiveOCRSample, oChk.ocrText, oChk.hudText];
+      let raw = "";
+      for (let i = 0; i < flds.length; i++) {
+        if (!flds[i]) continue;
+        raw += " " + (Array.isArray(flds[i]) ? flds[i].join(" ") : String(flds[i]));
+      }
+      if (!raw.trim()) return null;
+      const norm = raw.replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0)).replace(/\$\s*[\d,.]+/g, " ");
+      let m = norm.match(/(\d+(?:[.,]\d+)?)\s*(?:公里|km)(?![a-z])/i);
+      if (m) {
+        const vKm = Number(m[1].replace(",", "."));
+        if (Number.isFinite(vKm) && vKm >= 0 && vKm <= 80) return vKm * 1000.0;
+      }
+      m = norm.match(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:公尺|米)/) || norm.match(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*m(?![a-z])/i);
+      if (m) {
+        const vM = Number(m[1].replace(/,/g, ""));
+        if (Number.isFinite(vM) && vM >= 0 && vM <= 50000) return vM;
+      }
+      m = norm.match(/(\d+(?:[.,]\d+)?)\s*(?:英里|哩|mi(?:les?)?)(?![a-z])/i);
+      if (m) {
+        const vMi = Number(m[1].replace(",", "."));
+        if (Number.isFinite(vMi) && vMi >= 0 && vMi <= 50) return vMi * 1609.344;
+      }
+      return null;
+    }
+
+    function extractBranchNameAtlas(oChk) {
+      if (!oChk || typeof oChk !== "object") return null;
+      const lines = [];
+      if (Array.isArray(oChk.v3LiveOCRSample) && oChk.v3LiveOCRSample.length > 0) {
+        for (let i = 0; i < oChk.v3LiveOCRSample.length; i++) {
+          if (oChk.v3LiveOCRSample[i] !== null && oChk.v3LiveOCRSample[i] !== undefined) {
+            lines.push(String(oChk.v3LiveOCRSample[i]));
+          }
+        }
+      } else {
+        const flds = [oChk.ocrText, oChk.hudText];
+        for (let fi = 0; fi < flds.length; fi++) {
+          if (!flds[fi]) continue;
+          const parts = String(flds[fi]).split(/[\r\n|]+/);
+          for (let pi = 0; pi < parts.length; pi++) {
+            if (parts[pi]) lines.push(parts[pi]);
+          }
+        }
+      }
+      for (let li = 0; li < lines.length; li++) {
+        const rawLine = String(lines[li]).trim();
+        if (!rawLine) continue;
+        const cmpLine = rawLine.replace(/\s+/g, "");
+        // FSM v232v R2 (#3155 P1 #1 — Verbatim E357 f=853 bullet-card + left-rail guard):
+        // Stop strictly before left-rail section markers (`重新置`, `載具`, standalone `給點顏色噴漆店`)
+        // so static left-rail list entries (`日 給點顏色噴漆店- 巴爾暑`, `給點顏色噴漆店-珍珠`) NEVER spoof
+        // the active right-hand branch card! Require an EXPLICIT separator (including bullets `•·・.`).
+        if (
+          cmpLine.indexOf("重新置") >= 0 ||
+          cmpLine === "載具" ||
+          /^[\d/]*載具$/.test(cmpLine) ||
+          cmpLine === "給點顏色噴漆店" ||
+          /^[\W\dA-Za-z日口回]?給點顏色噴漆店$/.test(cmpLine)
+        ) {
+          break;
+        }
+        const mCard = rawLine.match(/給點顏色噴漆店\s*[-–—:：•·・‧∙●.]+\s*([\u4e00-\u9fff]{2,5})/);
+        if (mCard && mCard[1]) {
+          const cand = mCard[1].trim();
+          if (cand && !/給點|噴漆/.test(cand)) return cand;
+        }
+      }
+      return null;
+    }
+
+    function isBranchNotInterestedAtlas(oChk) {
+      const cmpN = getCompactOcrNow(oChk);
+      if (!cmpN) return false;
+      const lowN = cmpN.toLowerCase();
+      return Boolean(
+        cmpN.indexOf("沒有興趣") >= 0 ||
+        cmpN.indexOf("沒興趣") >= 0 ||
+        cmpN.indexOf("無興趣") >= 0 ||
+        cmpN.indexOf("不感興趣") >= 0 ||
+        cmpN.indexOf("不接受") >= 0 ||
+        cmpN.indexOf("不收購") >= 0 ||
+        lowN.indexOf("notinterested") >= 0 ||
+        lowN.indexOf("nointerest") >= 0
+      );
+    }
+
+    let selectedBranchIndexAtlas = Math.max(0, Math.min(6, Math.floor(Number(c.branchIndex) || 0)));
+    let selectedBranchNameAtlas = null;
+    let selectedBranchDistMAtlas = null;
+    let skippedTooCloseAtlas = 0;
+
+    // FSM v232v (#3153 Layer 1 Distant Pay 'n' Spray Selector in `menu_visual_atlas.js`):
+    // When `minBranchDistM >= 1000` (or `minBranchIndex >= 1` / `skipBranchNames` supplied), scan up to 6
+    // branch cards via `dpad_down` (breaking cleanly on wrap/duplicate OCR), skipping `沒有興趣`, `< minBranchDistM`,
+    // and already-tried nearby branch names; when card OCR omits numeric distance, skip `branchIndex = 0` to pick
+    // the first interested branch at `>= Math.max(1, minBranchIndex)`!
+    function* selectDistantBranchAtlas(maxIdxLimit) {
+      const minDistM = (c.minBranchDistM !== undefined && Number.isFinite(Number(c.minBranchDistM)))
+        ? Math.max(0.0, Number(c.minBranchDistM))
+        : ((c.minSellShopDistM !== undefined && Number.isFinite(Number(c.minSellShopDistM))) ? Math.max(0.0, Number(c.minSellShopDistM)) : 0.0);
+      const minIdx = (c.minBranchIndex !== undefined && Number.isFinite(Number(c.minBranchIndex)))
+        ? Math.max(0, Math.min(maxIdxLimit, Math.floor(Number(c.minBranchIndex))))
+        : 0;
+      const skipNamesRaw = Array.isArray(c.skipBranchNames) ? c.skipBranchNames : [];
+      const skipNamesSet = {};
+      for (let si = 0; si < skipNamesRaw.length; si++) {
+        if (skipNamesRaw[si]) skipNamesSet[String(skipNamesRaw[si]).trim()] = true;
+      }
+      const hasSkipNames = Object.keys(skipNamesSet).length > 0;
+      const smartScanActive = Boolean(minDistM >= 1000 || minIdx >= 1 || hasSkipNames);
+      const baseBranchIdx = Math.max(0, Math.min(maxIdxLimit, Math.floor(Number(c.branchIndex) || 0)));
+
+      if (!smartScanActive) {
+        for (let b = 0; b < baseBranchIdx && elapsed < maxTotalSec - 1.2; b++) {
+          const preBdOcr = getCompactOcrNow(ctx.obs);
+          trace.push("branch_down#" + (b + 1));
+          yield* tapBtn(["dpad_down"], "branch_down");
+          yield* waitNeutral(stepGapSec, "branch_down_settle", {
+            minWaitSec: 0.18,
+            stableSec: 0.10,
+            isTransitioned: function () {
+              const curBd = getCompactOcrNow(ctx.obs);
+              return Boolean(curBd && preBdOcr && curBd !== preBdOcr);
+            },
+          });
+        }
+        selectedBranchIndexAtlas = baseBranchIdx;
+        selectedBranchNameAtlas = extractBranchNameAtlas(ctx.obs);
+        selectedBranchDistMAtlas = parseBranchCardDistanceMAtlas(ctx.obs);
+        return;
+      }
+
+      let curIdx = 0;
+      const seenKeys = {};
+      let dupOcrStreak = 0;
+      let prevOcrScan = "";
+      // Step to explicit starting `baseBranchIdx` if requested (e.g. post-exit step-up pass)
+      for (let b0 = 0; b0 < baseBranchIdx && elapsed < maxTotalSec - 1.2; b0++) {
+        const pre0 = getCompactOcrNow(ctx.obs);
+        trace.push("branch_down#" + (b0 + 1));
+        yield* tapBtn(["dpad_down"], "branch_down");
+        yield* waitNeutral(stepGapSec, "branch_down_settle", {
+          minWaitSec: 0.18,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            const cur0 = getCompactOcrNow(ctx.obs);
+            return Boolean(cur0 && pre0 && cur0 !== pre0);
+          },
+        });
+        curIdx++;
+      }
+
+      const maxScanSteps = Math.min(6, Math.max(1, maxIdxLimit + 1 - curIdx));
+      for (let step = 0; step < maxScanSteps && elapsed < maxTotalSec - 1.2; step++) {
+        const curOcr = getCompactOcrNow(ctx.obs);
+        const curName = extractBranchNameAtlas(ctx.obs);
+        const curDistM = parseBranchCardDistanceMAtlas(ctx.obs);
+        const notInterested = isBranchNotInterestedAtlas(ctx.obs);
+        const inSkipList = Boolean(curName && skipNamesSet[curName]);
+        const keyCheck = curName || (curOcr ? curOcr.slice(0, 64) : ("idx_" + curIdx));
+
+        // Wrap/duplicate detection (only after advancing >= 1 step)
+        if (step > 0) {
+          if ((curName && seenKeys[curName]) || (curOcr && prevOcrScan && curOcr === prevOcrScan)) {
+            dupOcrStreak++;
+            if ((curName && seenKeys[curName]) || dupOcrStreak >= 2) {
+              trace.push("branch_scan_wrap_stop@" + curIdx);
+              break;
+            }
+          } else {
+            dupOcrStreak = 0;
+          }
+        }
+        if (curName) seenKeys[curName] = true;
+        seenKeys[keyCheck] = true;
+        prevOcrScan = curOcr;
+
+        const tooCloseByOcr = Boolean(minDistM >= 1000 && curDistM !== null && curDistM < minDistM);
+        const needSkipNoDistMinIdx = Boolean(
+          curDistM === null &&
+          curIdx < Math.max(minDistM >= 1000 ? 1 : 0, minIdx)
+        );
+        const acceptNow = Boolean(!notInterested && !inSkipList && !tooCloseByOcr && !needSkipNoDistMinIdx);
+        selectedBranchIndexAtlas = curIdx;
+        selectedBranchNameAtlas = curName;
+        selectedBranchDistMAtlas = curDistM;
+        if (acceptNow || step + 1 >= maxScanSteps) {
+          trace.push("branch_selected#" + curIdx + (curName ? (":" + curName) : "") + (curDistM !== null ? ("@" + Math.round(curDistM) + "m") : ""));
+          break;
+        }
+        if (tooCloseByOcr || needSkipNoDistMinIdx) skippedTooCloseAtlas++;
+        const preDown = curOcr;
+        trace.push("branch_scan_skip#" + curIdx + (notInterested ? ":no_interest" : (tooCloseByOcr ? ":too_close" : (inSkipList ? ":skip_name" : ":skip_row0"))));
+        yield* tapBtn(["dpad_down"], "branch_down");
+        yield* waitNeutral(stepGapSec, "branch_down_settle", {
+          minWaitSec: 0.18,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            const cNext = getCompactOcrNow(ctx.obs);
+            return Boolean(cNext && preDown && cNext !== preDown);
+          },
+        });
+        curIdx++;
+      }
     }
 
     if (action === "set_waypoint") {
@@ -2222,19 +2438,7 @@
             elapsed: Math.round(elapsed * 1000) / 1000,
           };
         }
-        const branchIndex = Math.max(0, Math.min(6, Math.floor(Number(c.branchIndex) || 0)));
-        for (let b = 0; b < branchIndex && elapsed < maxTotalSec - 1.2; b++) {
-          const preBdOcr = getCompactOcrNow(ctx.obs);
-          yield* tapBtn(["dpad_down"], "branch_down");
-          yield* waitNeutral(stepGapSec, "branch_down_settle", {
-            minWaitSec: 0.18,
-            stableSec: 0.10,
-            isTransitioned: function () {
-              const curBd = getCompactOcrNow(ctx.obs);
-              return Boolean(curBd && preBdOcr && curBd !== preBdOcr);
-            },
-          });
-        }
+        yield* selectDistantBranchAtlas(6);
       }
 
       // Check `移除目的地 ✕` vs `設定目的地 ✕` so we NEVER toggle OFF an already-active waypoint on this shop!
@@ -2296,20 +2500,7 @@
           elapsed: Math.round(elapsed * 1000) / 1000,
         };
       }
-      const branchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.branchIndex) || 0)));
-      for (let b = 0; b < branchIndex && elapsed < maxTotalSec - 1.2; b++) {
-        const preBd2 = getCompactOcrNow(ctx.obs);
-        trace.push("branch_down#" + (b + 1));
-        yield* tapBtn(["dpad_down"], "branch_down");
-        yield* waitNeutral(stepGapSec, "branch_down_settle", {
-          minWaitSec: 0.18,
-          stableSec: 0.10,
-          isTransitioned: function () {
-            const curBd = getCompactOcrNow(ctx.obs);
-            return Boolean(curBd && preBd2 && curBd !== preBd2);
-          },
-        });
-      }
+      yield* selectDistantBranchAtlas(5);
     }
 
     let verifiedGps = waypointAlreadySet;
@@ -2390,6 +2581,10 @@
       activeScore: Math.round(lastSubSc * 10000) / 10000,
       verifiedGps: verifiedGps,
       waypointAlreadySet: waypointAlreadySet,
+      branchIndex: selectedBranchIndexAtlas,
+      branchName: selectedBranchNameAtlas,
+      branchDistM: selectedBranchDistMAtlas,
+      skippedTooCloseBranches: skippedTooCloseAtlas,
       stepsUsed: stepsUsed,
       trace: trace,
       elapsed: Math.round(elapsed * 1000) / 1000,

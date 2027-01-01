@@ -628,6 +628,7 @@
       bayJambCreepSteer: clamp(readFinite(savedStuckRouter.bayJambCreepSteer, 0.0), -0.45, 0.45),
       bayJambZeroFwdSec: Math.max(0.0, readFinite(savedStuckRouter.bayJambZeroFwdSec, 0.0)),
       bayJambStraightRevActive: Boolean(savedStuckRouter.bayJambStraightRevActive === true),
+      zeroFwdPin5abSec: Math.max(0.0, readFinite(savedStuckRouter.zeroFwdPin5abSec, 0.0)),
       lowBarrierPinSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierPinSec, 0.0)),
       lowBarrierRpmSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierRpmSec, 0.0)),
       lowBarrierDeadVetoSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierDeadVetoSec, 0.0)),
@@ -675,6 +676,7 @@
       bayJambCreepSteer: 0.0,
       bayJambZeroFwdSec: 0.0,
       bayJambStraightRevActive: false,
+      zeroFwdPin5abSec: 0.0,
       lowBarrierPinSec: 0.0,
       lowBarrierRpmSec: 0.0,
       lowBarrierDeadVetoSec: 0.0,
@@ -840,6 +842,9 @@
       stuckRouter.pocketRevTotalSec = 0.0;
       stuckRouter.pocketTurnoutStallSec = 0.0;
       stuckRouter.pocket5c3PushStallSec = 0.0;
+      stuckRouter.bayJambZeroFwdSec = 0.0;
+      stuckRouter.bayJambStraightRevActive = false;
+      stuckRouter.zeroFwdPin5abSec = 0.0;
       globalThis.__V232_STUCK_ROUTER__ = null;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
@@ -904,6 +909,7 @@
       stuckRouter.bayJambCreepSteer = 0.0;
       stuckRouter.bayJambZeroFwdSec = 0.0;
       stuckRouter.bayJambStraightRevActive = false;
+      stuckRouter.zeroFwdPin5abSec = 0.0;
       stuckRouter.lowBarrierPinSec = 0.0;
       stuckRouter.lowBarrierRpmSec = 0.0;
       stuckRouter.lowBarrierDeadVetoSec = 0.0;
@@ -2901,6 +2907,16 @@
           if (dynTruth.physMoving && dynTruth.physSpeedMps >= 3.0 && !dynTruth.physStuckPushing && !l5Locked5c && clearEnoughCleanCruise) {
             stuckRouter.cleanCruiseSec += dt;
             stuckRouter.cleanCruiseDispM += Math.min(dynTruth.physSpeedMps, 12.0) * dt;
+            // FSM v232v (#3128 cleanup): Clear any stale post-bailout reboard lockout on confirmed sustained seated cruise!
+            if (
+              s1 === "in_vehicle" &&
+              dynTruth.physSeatedInCar === true &&
+              dynTruth.physEngineActive === true &&
+              stuckRouter.cleanCruiseSec >= 1.5 &&
+              globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__
+            ) {
+              globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ = null;
+            }
             if (
               (stuckRouter.cleanCruiseSec >= 1.5 || stuckRouter.cleanCruiseDispM >= 4.5) &&
               (stuckRouter.triedPlaybooks.length > 0 || stuckRouter.failedRounds > 0 || stuckRouter.recent5cTimes.length > 0 || stuckRouter.barrier5bHandoffActive)
@@ -3139,7 +3155,7 @@
             if (!lowBarrierRearOpen5c && notTried("5c-5")) return "5c-5";
           }
           if ((highCenter5cNow || tiltedBeached5cNow) && notTried("5c-5")) return "5c-5";
-          if ((trafficBox5cNow || trafficTailgatePin5cNow) && notTried("5c-2")) return "5c-2";
+          if ((trafficBox5cNow || trafficTailgatePin5cNow) && !allFwdBoxedOpenRear5c && notTried("5c-2")) return "5c-2";
           if (insideCorner5cNow && notTried("5c-3")) return "5c-3";
           if (sideScrape5cNow && notTried("5c-1")) return "5c-1";
           if (notTried("5c-4") && !(lowBarrierPin5cNow && !lowBarrierRearOpen5c)) return "5c-4";
@@ -3221,6 +3237,14 @@
           : 0.0;
         const centerRev6aPre = revArcs6aPre ? readFinite(revArcs6aPre[1], 0.0) : 0.0;
         const openRear6aNow = Boolean(revArcs6aPre && maxRev6aPre >= 2.5 && centerRev6aPre >= 2.0);
+        // FSM v232v (#3153 E356 c02): When ALL 7 forward arcs are blocked (`<= 1.50m`) with wide-open rear
+        // (`rev >= 2.5m`), there is no adjacent open lane for `5c-2` — route straight to `5c-4` straight-back!
+        const allFwdBoxedOpenRear5c = Boolean(
+          !inFinalBayHomingBold &&
+          bayArcs6a.hasArcs &&
+          bayArcs6a.maxAnyM <= 1.50 &&
+          openRear6aNow
+        );
         const hudDist6aNow = readHudDestDistM5c(obs);
         const nearBay30m6aNow = Boolean(
           (inFinalBayHomingBold && (hudDist6aNow === null || hudDist6aNow <= 30.0)) ||
@@ -3337,11 +3361,40 @@
           hasMm && mmDiff >= 2.5
         );
 
-        // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or traffic tailgate / low-barrier pin / rollover / tilted beaching)
+        // FSM v232v (#3153 E356 c06 f=2759..3086 `6.8s` wheelspin fence pin cure!):
+        // Generalize `v232u`'s `0.55s` zero-fwd-arc pin detector (`max(fwd) <= 0.60m && rev >= 2.5m`) cleanly
+        // into `5a`/`5b` so wheelspin against chain-link fences/curbs (`l5=false, stk=false, spd=2..5 m/s`)
+        // triggers `5c-4` straight-back extraction in `0.55s` instead of wasting `6.8s`!
+        const zeroFwdPin5abTick = Boolean(
+          !inActivePlaybook5c &&
+          !inFinalBayHomingBold &&
+          dynTruth.physSeatedInCar === true &&
+          dynTruth.physEngineActive === true &&
+          prevFwdR2 >= 0.25 &&
+          prevRevL2 < 0.10 &&
+          bayArcs6a.hasArcs &&
+          bayArcs6a.maxAnyM <= 0.35 &&
+          openRear6aNow &&
+          (!hasFlow || flowMag < 0.015) &&
+          (!hasMm || mmDiff < 6.0) &&
+          dynTruth.physSpeedMps < 5.5
+        );
+        if (zeroFwdPin5abTick) {
+          stuckRouter.zeroFwdPin5abSec = (Number(stuckRouter.zeroFwdPin5abSec) || 0.0) + dt;
+        } else if (!bayArcs6a.hasArcs || bayArcs6a.maxAnyM >= 1.5) {
+          stuckRouter.zeroFwdPin5abSec = 0.0;
+        }
+        const zeroFwdPin5abNow = Boolean(
+          zeroFwdPin5abTick &&
+          (stuckRouter.zeroFwdPin5abSec + 1e-6) >= 0.55
+        );
+
+        // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or traffic tailgate / low-barrier pin / 5a-5b zero-fwd pin / rollover / tilted beaching)
         const triggerStuckRouter = Boolean(
           !inActivePlaybook5c &&
           boldRevCooldownSec <= 0 && (
             (dynTruth.physStuckPushing === true && dynTruth.physEngineActive === true && !falseOpenRoadCruiseStuck5c) ||
+            zeroFwdPin5abNow ||
             trafficTailgatePin5cNow ||
             lowBarrierPin5cNow ||
             tiltedBeached5cNow ||
@@ -3358,6 +3411,7 @@
           stuckRouter.lowBarrierRpmSec = 0.0;
           stuckRouter.lowBarrierDeadVetoSec = 0.0;
           stuckRouter.trafficTailgatePinSec = 0.0;
+          stuckRouter.zeroFwdPin5abSec = 0.0;
           const barrierBlocked5bInTrigger = Boolean(caller5c === "5b" && (l5Locked5c || dynTruth.physBestClearM < 1.2));
           if (barrierBlocked5bInTrigger) {
             stuckRouter.barrier5bHandoffActive = true;
@@ -3509,17 +3563,21 @@
             const maxRev5cPocket = revArcs5cPocket
               ? Math.max(readFinite(revArcs5cPocket[0], 0.0), revCenter5cPocket, readFinite(revArcs5cPocket[2], 0.0))
               : 0.0;
+            // FSM v232s (#3112 E353 c06 pillar pocket) + FSM v232v (#3153 E356 c02 Brickell lot boxed-in oscillation):
+            // Extract STRAIGHT BACK (`|lx| <= 0.12, l2 = 0.65`, extending until `max(fwd) >= 2.5m`) whenever nose is
+            // trapped (`l5 && maxFwd <= 0.80m`, OR tight lot/fence box-in `maxFwd <= 1.50m` with `revCenter >= 2.5m`
+            // & `maxRev >= 3.0m`, even when `l5 = false`!) so cars pull back cleanly into the open rear aisle!
             const nosePocketOpenRearNow = Boolean(
-              l5Locked5c &&
               fwdArcs5cPocket &&
-              maxFwd5cPocket <= 0.80 &&
               revArcs5cPocket &&
               revCenter5cPocket >= 2.5 &&
               maxRev5cPocket >= 3.0 &&
               !inFinalBayHomingBold &&
-              !barrierBlocked5bInTrigger &&
               !isUnconfirmedLowBarrierProbe &&
-              !tiltedBeached5cNow
+              !tiltedBeached5cNow && (
+                (l5Locked5c && maxFwd5cPocket <= 0.80 && !barrierBlocked5bInTrigger) ||
+                (maxFwd5cPocket <= 1.50 && (zeroFwdPin5abNow || caller5c === "5b" || (!l5Locked5c && !barrierBlocked5bInTrigger)))
+              )
             );
             stuckRouter.pocketStraightRevActive = false;
             stuckRouter.pocketRevSawMotion = false;
@@ -4357,8 +4415,30 @@
               boldConsecStuckCount++;
               boldRevDir = awayBarrierDir;
               boldCommittedRevDir = awayBarrierDir;
-              boldRevSteerMag = 0.85;
-              boldRevLeftSec = 1.65;
+              // FSM v232v (#3153 E356 c02 Brickell lot boxed-in `5b` oscillation cure):
+              // When boxed in front (`max(fwd) <= 1.50m`) with wide-open rear aisle (`rev[1] >= 2.5m && max(rev) >= 3.0m`),
+              // extract STRAIGHT BACK (`|lx| <= 0.12, l2 = 0.65`, extending up to `3.4s` until `max(fwd) >= 2.5m`) instead
+              // of short full-lock `lx = ±0.85` re-ramming the same parked row!
+              let maxFwd5bBox = 99.0;
+              if (fwd7Ex) {
+                maxFwd5bBox = 0.0;
+                for (let f5i = 0; f5i < 7; f5i++) {
+                  const fv5 = readFinite(fwd7Ex[f5i], 0.0);
+                  if (fv5 > maxFwd5bBox) maxFwd5bBox = fv5;
+                }
+              }
+              const rev7Ex5b = (bevEx && Array.isArray(bevEx.revArcClearM) && bevEx.revArcClearM.length >= 3) ? bevEx.revArcClearM : null;
+              const revCen5b = rev7Ex5b ? readFinite(rev7Ex5b[1], 0.0) : 0.0;
+              const maxRev5b = rev7Ex5b
+                ? Math.max(readFinite(rev7Ex5b[0], 0.0), revCen5b, readFinite(rev7Ex5b[2], 0.0))
+                : 0.0;
+              const lotBoxedStraight5b = Boolean(fwd7Ex && maxFwd5bBox <= 1.50 && rev7Ex5b && revCen5b >= 2.5 && maxRev5b >= 3.0 && !tiltedBeached5cNow);
+              stuckRouter.pocketStraightRevActive = lotBoxedStraight5b;
+              stuckRouter.pocketRevSawMotion = false;
+              stuckRouter.pocketRevTotalSec = 0.0;
+              stuckRouter.pocketTurnoutStallSec = 0.0;
+              boldRevSteerMag = lotBoxedStraight5b ? 0.12 : 0.85;
+              boldRevLeftSec = lotBoxedStraight5b ? 2.40 : 1.65;
               boldTurnoutLeftSec = 1.50;
               boldRevCooldownSec = 1.00;
               stuckRouter.activePlaybook = "5c-4";
@@ -4366,10 +4446,11 @@
               stuckRouter.playbookDurSec = boldRevLeftSec + boldTurnoutLeftSec;
               stuckRouter.playbookDir = boldRevDir;
               stuckRouter.playbookDispM = 0.0;
-              const r4b = L0 ? L0.primReverseClear(boldRevDir, boldRevSteerMag, 0.50, "pos:bold_stuck_reverse") : null;
+              const initL25b = lotBoxedStraight5b ? 0.65 : 0.50;
+              const r4b = L0 ? L0.primReverseClear(boldRevDir, boldRevSteerMag, initL25b, "pos:bold_stuck_reverse") : null;
               act.lx = r4b ? r4b.lx : clamp(boldRevSteerMag * boldRevDir, -1.0, 1.0);
               act.r2 = 0.0;
-              act.l2 = r4b ? r4b.l2 : 0.50;
+              act.l2 = r4b ? r4b.l2 : initL25b;
               act.buttons = [];
               act.tag = "pos:bold_stuck_reverse";
               if (H_5c) H_5c.stamp(act, "5c-4");
@@ -4445,12 +4526,31 @@
           } else {
             targetLxBold = clamp(0.45 * navSteerBold + 0.55 * dynTruth.physBestOpenSteer, -1.0, 1.0);
           }
+          // FSM v232v (#3153 E356 c06 f=2729..2759 Premature `nav=-1.0` Fence-Cut Guard):
+          // On a 2-lane road ahead of an intersection, when `|navSteer| >= 0.85` demands a hard turn into a
+          // blocked flank (`targetFlank < 2.5m`) while the straight road ahead is wide open (`max(arcs[2..4]) >= 6.0m`),
+          // hold the road lane (`|lx| <= 0.30`) until the actual cross-street opens instead of cutting through a fence!
+          const fwdArcs5a = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7) ? bev.fwdArcClearM : null;
+          if (fwdArcs5a && (gpsActiveNow || liveDestInMinimap) && !inFinalBayHomingBold && Math.abs(navSteerBold) >= 0.85) {
+            const turnSign5a = navSteerBold > 0 ? 1.0 : -1.0;
+            const targetFlankClear5a = turnSign5a < 0
+              ? Math.max(readFinite(fwdArcs5a[0], 0.0), readFinite(fwdArcs5a[1], 0.0))
+              : Math.max(readFinite(fwdArcs5a[5], 0.0), readFinite(fwdArcs5a[6], 0.0));
+            const straightCenterClear5a = Math.max(
+              readFinite(fwdArcs5a[2], 0.0),
+              readFinite(fwdArcs5a[3], 0.0),
+              readFinite(fwdArcs5a[4], 0.0)
+            );
+            if (targetFlankClear5a < 2.5 && straightCenterClear5a >= 6.0) {
+              const openLaneSteer5a = clamp(readFinite(dynTruth.physBestOpenSteer, 0.0), -0.30, 0.30);
+              targetLxBold = clamp(0.60 * openLaneSteer5a + 0.40 * (turnSign5a * 0.25), -0.30, 0.30);
+            }
+          }
           // FSM v232s (#3112 E353 c06 `t=40.8..41.5s` Asymmetric Underpass Pillar/Curb Avoidance & High-Speed Ease):
           // At `>= 10 m/s`, when one side is wide open (`>= 8.0m`, `margin >= 4.0m`) while the opposite side closes
           // tight (`<= 5.0m`, e.g. right-side highway underpass pillar + chain-link fence!) and GPS agrees or is nearly
           // straight, boost steering decisively away from the closing pillar and smoothly ease high-speed understeer
           // throttle while strictly preserving the `r2 ∈ [0.34, 0.68]` Stage `5a` contract!
-          const fwdArcs5a = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7) ? bev.fwdArcClearM : null;
           let center5aClr = 99.0;
           if (fwdArcs5a && dynTruth.physSpeedMps >= 10.0) {
             const lWing5a = Math.max(readFinite(fwdArcs5a[1], 0.0), readFinite(fwdArcs5a[2], 0.0));

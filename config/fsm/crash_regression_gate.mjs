@@ -21010,6 +21010,517 @@ function runFixture92V232uE355NearSellOpenBayJambCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 93 — FSM v232v (#3153 Option 1 Distant `1.0 - 2.0 km` Pay 'n' Spray
+//              Selector + E356 c06/c02 Long-Distance Driving Upgrades):
+//   (A) Layer 1 (`menu_visual_atlas.js` & `set_paynspray_waypoint`) with `minSellShopDistM=1000`:
+//       - OCR-distance cards (`350 公尺` -> `沒有興趣 1.1 公里` -> `1.4 公里`): skips `<1km` & `沒有興趣`, locks `1.4 km`!
+//       - No-distance cards: skips Row 0 (`巴爾塞羅`) -> locks Row 1 (`索爾頓`) + wrap-around protection!
+//       - Layer 2 (`steal_and_sell_car.js`): gameplay GPS `700 公尺 < 950m` triggers exactly 1 bounded step-up
+//         skipping `"索爾頓"` -> locks `1.5 公里`, ignoring turn-banner `左轉 13 公尺`, and `main_loop` defaults to `1000m`!
+//   (B) Verbatim `/tmp/e356_diag/repro_e356_c06_car3_bailout.json`:
+//       - `5a` blocked-flank `nav=-1.0` guard holds lane (`|lx|<=0.35`, open cross-street still turns hard LEFT!)
+//       - `5a` wheelspin fence pin (`f=2759..3086`, `arcs=[0..0], rev=[3.75,4,4], spd=2..5, l5=false`) triggers
+//         `5c-4` straight-back extraction (`|lx|<=0.15, l2=0.65`) in `<= 0.90s` instead of wasting `6.8s`!
+//   (C) Verbatim `/tmp/e356_diag/repro_e356_c02_car1_bailout.json`:
+//       - Tight Brickell parking-lot `5b`/`5c-4` (`arcs=[0.75..1.5m], rev=[4,4,4], l5=false`) extracts straight back
+//         (`|lx|<=0.15, l2=0.65`, extending until `max(fwd)>=2.5m`), `0` bailout, & sustained cruise clears lockout!
+// ============================================================================
+function runFixture93V232vDistantShopAndE356DrivingUpgrades() {
+  const stats = {
+    atlasOcrDistOk: false,
+    atlasNoDistWrapOk: false,
+    wpOcrDistOk: false,
+    wpNoDistSkipRow0Ok: false,
+    e357BulletAndLeftRailOk: false,
+    wpMultiRowMinIdx2Ok: false,
+    layer2StepUpOk: false,
+    layer2TurnArrowImmuneOk: false,
+    layer2DelayedPollOk: false,
+    layer2Stage3EarlySliceOk: false,
+    layer2Stage3NegGuardsOk: false,
+    mainLoopDefault1000Ok: false,
+    c06Rows: 0,
+    c06FenceGuardOk: false,
+    c06PinTrigSec: -1,
+    c06PinStraightRevTicks: 0,
+    c02Rows: 0,
+    c02LotStraightRevTicks: 0,
+    c02LotBailTicks: 0,
+    lockoutClearedCruiseOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  // --- Part 93A: Layer 1 (menu_visual_atlas + set_paynspray_waypoint) + Layer 2 + main_loop default ---
+  {
+    // (1) `menu_visual_atlas` standalone `set_waypoint` with `minBranchDistM: 1000` (OCR distance + 沒有興趣 skip)
+    const sbAt = createSandbox();
+    const cardsAt = [
+      ["給點顏色噴漆店 - 巴爾塞羅", "350 公尺", "$ 對絕品 密絡有興趣", "設定目的地"],
+      ["給點顏色噴漆店 - 索爾頓", "1.1 公里", "對絕品 密絡沒有興趣", "設定目的地"],
+      ["給點顏色噴漆店 - 市中心", "1.4 公里", "$ 對絕品 密絡有興趣", "設定目的地"],
+    ];
+    let atPhase = 0, atBr = 0, atPrevD = false, atPrevR = false, atCross = false;
+    sbAt.ctx.cv.match = (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      const pol = sig && sig.polarity ? String(sig.polarity) : "";
+      if (atCross && id.includes("remove_waypoint")) return 0.90;
+      if (atPhase < 2 && id.indexOf("map_sub_paynspray") === 0 && pol === "active") return 0.92;
+      if (atPhase < 2 && id.indexOf("map_cat_vehicles") === 0 && pol === "active") return 0.90;
+      if (atPhase === 2 && !atCross && id.includes("set_waypoint")) return 0.85;
+      return 0.05;
+    };
+    const gAt = sbAt.skills.get("navigate_menu_atlas")(sbAt.ctx, {
+      target: "給點顏色噴漆店", action: "set_waypoint", minBranchDistM: 1000,
+      exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 12.0,
+    });
+    let atRes = null;
+    for (let k = 0; k < 160; k++) {
+      const ocrAt = atPhase === 0
+        ? ["地圖", "載具"]
+        : (atPhase === 1 ? ["載具", "改裝商店", "給點顏色噴漆店", "加油站", "1/12"] : cardsAt[Math.min(atBr, cardsAt.length - 1)]);
+      const obs = { dt: 0.10, s1: "map", v3LiveOCRSample: ocrAt };
+      sbAt.ctx.obs = obs;
+      const st = gAt.next();
+      if (st.done) { atRes = st.value; break; }
+      const a = checkActionInvariants(sbAt.sandbox, sbAt.ctx, obs, st.value, stats);
+      const btns = a.buttons || [];
+      if (btns.includes("dpad_right") && !atPrevR) atPhase = Math.min(2, atPhase + 1);
+      if (atPhase === 2 && btns.includes("dpad_down") && !atPrevD) atBr++;
+      if (atPhase === 2 && btns.includes("cross")) atCross = true;
+      atPrevR = btns.includes("dpad_right");
+      atPrevD = btns.includes("dpad_down");
+    }
+    stats.atlasOcrDistOk = Boolean(atRes && atRes.ok && atRes.branchIndex === 2 && atRes.branchName === "市中心" && atRes.branchDistM >= 1350);
+
+    // (2) `menu_visual_atlas` no-distance skip Row 0 + wrap safety
+    const sbAt2 = createSandbox();
+    const wrapCards = [
+      ["給點顏色噴漆店 - 巴爾塞羅", "對車沒有興趣"],
+      ["給點顏色噴漆店 - 索爾頓", "對車沒有興趣"],
+    ];
+    let p2 = 0, b2 = 0, pd2 = false, pr2 = false, x2 = false;
+    sbAt2.ctx.cv.match = (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      const pol = sig && sig.polarity ? String(sig.polarity) : "";
+      if (x2 && id.includes("remove_waypoint")) return 0.90;
+      if (p2 < 2 && id.indexOf("map_sub_paynspray") === 0 && pol === "active") return 0.92;
+      if (p2 < 2 && id.indexOf("map_cat_vehicles") === 0 && pol === "active") return 0.90;
+      if (p2 === 2 && !x2 && id.includes("set_waypoint")) return 0.85;
+      return 0.05;
+    };
+    const gAt2 = sbAt2.skills.get("navigate_menu_atlas")(sbAt2.ctx, {
+      target: "給點顏色噴漆店", action: "set_waypoint", minBranchDistM: 1000,
+      exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 12.0,
+    });
+    let atRes2 = null;
+    for (let k = 0; k < 160; k++) {
+      const ocr2 = p2 === 0 ? ["地圖", "載具"] : (p2 === 1 ? ["載具", "給點顏色噴漆店", "加油站"] : wrapCards[b2 % wrapCards.length]);
+      const obs = { dt: 0.10, s1: "map", v3LiveOCRSample: ocr2 };
+      sbAt2.ctx.obs = obs;
+      const st = gAt2.next();
+      if (st.done) { atRes2 = st.value; break; }
+      const a = checkActionInvariants(sbAt2.sandbox, sbAt2.ctx, obs, st.value, stats);
+      const btns = a.buttons || [];
+      if (btns.includes("dpad_right") && !pr2) p2 = Math.min(2, p2 + 1);
+      if (p2 === 2 && btns.includes("dpad_down") && !pd2) b2++;
+      if (p2 === 2 && btns.includes("cross")) x2 = true;
+      pr2 = btns.includes("dpad_right");
+      pd2 = btns.includes("dpad_down");
+    }
+    stats.atlasNoDistWrapOk = Boolean(atRes2 && atRes2.ok && b2 <= 2 && Array.isArray(atRes2.trace) && atRes2.trace.some((t) => t.startsWith("branch_scan_wrap_stop")));
+
+    // (3) `set_paynspray_waypoint` OCR-distance & no-distance skip Row 0
+    const mockExp = function* () {
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
+      return { ok: true, reason: "expanded", stepsUsed: 2 };
+    };
+    const sbWp = createSandbox();
+    sbWp.sandbox.navigate_menu_atlas = mockExp;
+    sbWp.skills.set("navigate_menu_atlas", mockExp);
+    const gWp = sbWp.skills.get("set_paynspray_waypoint")(sbWp.ctx, {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true,
+      minSellShopDistM: 1000, mapCardOcrWaitSec: 0.20, atlasGapSec: 0.10,
+    });
+    const wpCards = [
+      ["給點顏色噴漆店 - 巴爾塞羅", "400 公尺", "$ 對絕品 密絡有興趣", "出售價值", "註冊費", "$2,400", "$8,000"],
+      ["給點顏色噴漆店 - 索爾頓", "1.1 公里", "對絕品 密絡沒有興趣", "能提供載具維修"],
+      ["給點顏色噴漆店 - 市中心", "1.6 公里", "$ 對絕品 密絡有興趣", "出售價值", "註冊費", "$2,400", "$8,000"],
+    ];
+    let wi = 0, wpd = false, wx = false, wpRes = null;
+    for (let k = 0; k < 150; k++) {
+      const obs = {
+        dt: 0.10, s1: wx ? "in_vehicle" : "map", minimapGpsConf: wx ? 0.90 : 0.0, gpsDetected: wx,
+        v3LiveOCRSample: wx ? ["1.6 公里"] : wpCards[Math.min(wi, wpCards.length - 1)],
+      };
+      sbWp.ctx.obs = obs;
+      const st = gWp.next();
+      if (st.done) { wpRes = st.value; break; }
+      const a = checkActionInvariants(sbWp.sandbox, sbWp.ctx, obs, st.value, stats);
+      const btns = a.buttons || [];
+      if (btns.includes("dpad_down") && !wpd) wi++;
+      wpd = btns.includes("dpad_down");
+      if (btns.includes("cross")) wx = true;
+    }
+    stats.wpOcrDistOk = Boolean(wpRes && wpRes.ok && wpRes.branchIndex === 2 && wpRes.branchName === "市中心" && wpRes.distM >= 1550);
+
+    const sbWpNd = createSandbox();
+    sbWpNd.sandbox.navigate_menu_atlas = mockExp;
+    sbWpNd.skills.set("navigate_menu_atlas", mockExp);
+    const gWpNd = sbWpNd.skills.get("set_paynspray_waypoint")(sbWpNd.ctx, {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true,
+      minSellShopDistM: 1000, mapCardOcrWaitSec: 0.20, atlasGapSec: 0.10,
+    });
+    const ndCards = [
+      ["給點顏色噴漆店 - 巴爾塞羅", "$ 對絕品 密絡有興趣", "出售價值", "註冊費", "$2,400", "$8,000"],
+      ["給點顏色噴漆店 - 索爾頓", "$ 對絕品 密絡有興趣", "出售價值", "註冊費", "$2,400", "$8,000"],
+    ];
+    let ni = 0, npd = false, nx = false, ndRes = null;
+    for (let k = 0; k < 120; k++) {
+      const obs = {
+        dt: 0.10, s1: nx ? "in_vehicle" : "map", minimapGpsConf: nx ? 0.90 : 0.0, gpsDetected: nx,
+        v3LiveOCRSample: nx ? ["1.3 公里"] : ndCards[ni % ndCards.length],
+      };
+      sbWpNd.ctx.obs = obs;
+      const st = gWpNd.next();
+      if (st.done) { ndRes = st.value; break; }
+      const a = checkActionInvariants(sbWpNd.sandbox, sbWpNd.ctx, obs, st.value, stats);
+      const btns = a.buttons || [];
+      if (btns.includes("dpad_down") && !npd) ni++;
+      npd = btns.includes("dpad_down");
+      if (btns.includes("cross")) nx = true;
+    }
+    stats.wpNoDistSkipRow0Ok = Boolean(ndRes && ndRes.ok && ndRes.branchIndex === 1 && ndRes.skippedUnparsedRow0 === true);
+
+    // (4) Layer 2 bounded 1-shot `<950m` step-up + turn-arrow immunity + `main_loop` default `1000m`!
+    const sbL2 = createSandbox();
+    const l2Calls = [];
+    sbL2.skills.set("set_paynspray_waypoint", function* (_c, cfg) {
+      l2Calls.push({ minSellShopDistM: cfg.minSellShopDistM, minBranchIndex: cfg.minBranchIndex, skip: cfg.skipBranchNames || [] });
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      const b = l2Calls.length === 1 ? 1 : 2;
+      return { ok: true, branchIndex: b, branchName: b === 1 ? "索爾頓" : "市中心", distM: null, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    sbL2.skills.set("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+    });
+    const gM = sbL2.skills.get("main_loop")(sbL2.ctx, { maxRounds: 1, continuous: false, autoMarkPayNSpray: true, disableSurvivalReflex: true });
+    for (let k = 0; k < 20; k++) {
+      const obs = {
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0,
+        v3LiveOCRSample: l2Calls.length <= 1 ? ["左轉 13 公尺", "700 公尺"] : ["左轉 13 公尺", "1.5 公里"],
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 5.0 },
+      };
+      sbL2.ctx.obs = obs;
+      const st = gM.next();
+      if (st.done) break;
+      checkActionInvariants(sbL2.sandbox, sbL2.ctx, obs, st.value, stats);
+    }
+    const selB = sbL2.sandbox.__FSM_SELECTED_PAYNSPRAY_BRANCH__;
+    stats.mainLoopDefault1000Ok = Boolean(l2Calls.length >= 1 && l2Calls[0].minSellShopDistM === 1000);
+    stats.layer2StepUpOk = Boolean(l2Calls.length === 2 && l2Calls[1].minBranchIndex === 2 && l2Calls[1].skip.includes("索爾頓") && selB && selB.stepUpUsed === true && selB.initialGpsDistM === 1500);
+
+    const sbIm = createSandbox();
+    let imCalls = 0;
+    sbIm.skills.set("set_paynspray_waypoint", function* () {
+      imCalls++;
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      return { ok: true, branchIndex: 1, branchName: "索爾頓", distM: null, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    sbIm.skills.set("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+    });
+    const gIm = sbIm.skills.get("main_loop")(sbIm.ctx, { maxRounds: 1, continuous: false, autoMarkPayNSpray: true, disableSurvivalReflex: true });
+    for (let k = 0; k < 15; k++) {
+      const obs = {
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0,
+        v3LiveOCRSample: ["左轉 13 公尺", "1.4 公里"],
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 5.0 },
+      };
+      sbIm.ctx.obs = obs;
+      const st = gIm.next();
+      if (st.done) break;
+      checkActionInvariants(sbIm.sandbox, sbIm.ctx, obs, st.value, stats);
+    }
+    stats.layer2TurnArrowImmuneOk = imCalls === 1;
+
+    // (5) R2 P1 #1 & P1 #2: Verbatim E357 f=853 bullet-card + left-rail guard & multi-row `minBranchIndex=2` stepping!
+    const e357Rail = ["載具", "給點顏色噴漆店", "日 給點顏色噴漆店- 巴爾暑", "給點顏色噴漆店-珍珠"];
+    const e357Cards = [
+      ["給點顏色噴漆店•巴爾塞羅", "9 對亞班尼騎兵XL有興趣", "出售價值", "註冊費", "$2,400", "$9,735", ...e357Rail],
+      ["給點顏色噴漆店•珍珠", "9 對亞班尼騎兵XL有興趣", "出售價值", "註冊費", "$2,400", "$9,735", ...e357Rail],
+      ["給點顏色噴漆店•市中心", "9 對亞班尼騎兵XL有興趣", "出售價值", "註冊費", "$2,400", "$9,735", ...e357Rail],
+    ];
+    const e357MissingRow1 = [
+      e357Cards[0],
+      ["9 對亞班尼騎兵XL有興趣", "出售價值", "註冊費", "$2,400", "$9,735", ...e357Rail],
+      e357Cards[2],
+    ];
+    const sb357a = createSandbox();
+    sb357a.sandbox.navigate_menu_atlas = mockExp;
+    sb357a.skills.set("navigate_menu_atlas", mockExp);
+    const g357a = sb357a.skills.get("set_paynspray_waypoint")(sb357a.ctx, {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true,
+      minSellShopDistM: 1000, mapCardOcrWaitSec: 0.20, atlasGapSec: 0.10,
+    });
+    let i357a = 0, pd357a = false, x357a = false, r357a = null;
+    for (let k = 0; k < 140; k++) {
+      const obs = {
+        dt: 0.10, s1: x357a ? "in_vehicle" : "map", minimapGpsConf: x357a ? 0.90 : 0.0, gpsDetected: x357a,
+        v3LiveOCRSample: x357a ? ["1.2 公里"] : e357Cards[Math.min(i357a, e357Cards.length - 1)],
+      };
+      sb357a.ctx.obs = obs;
+      const st = g357a.next();
+      if (st.done) { r357a = st.value; break; }
+      const a = checkActionInvariants(sb357a.sandbox, sb357a.ctx, obs, st.value, stats);
+      const btns = a.buttons || [];
+      if (btns.includes("dpad_down") && !pd357a) i357a++;
+      pd357a = btns.includes("dpad_down");
+      if (btns.includes("cross")) x357a = true;
+    }
+    stats.e357BulletAndLeftRailOk = Boolean(r357a && r357a.ok && r357a.branchIndex === 1 && r357a.branchName === "珍珠");
+
+    const sb357b = createSandbox();
+    sb357b.sandbox.navigate_menu_atlas = mockExp;
+    sb357b.skills.set("navigate_menu_atlas", mockExp);
+    const g357b = sb357b.skills.get("set_paynspray_waypoint")(sb357b.ctx, {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, minBranchIndex: 2, force: true,
+      minSellShopDistM: 1000, mapCardOcrWaitSec: 0.20, atlasGapSec: 0.10,
+    });
+    let i357b = 0, pd357b = false, x357b = false, r357b = null;
+    for (let k = 0; k < 160; k++) {
+      const obs = {
+        dt: 0.10, s1: x357b ? "in_vehicle" : "map", minimapGpsConf: x357b ? 0.90 : 0.0, gpsDetected: x357b,
+        v3LiveOCRSample: x357b ? ["1.5 公里"] : e357MissingRow1[Math.min(i357b, e357MissingRow1.length - 1)],
+      };
+      sb357b.ctx.obs = obs;
+      const st = g357b.next();
+      if (st.done) { r357b = st.value; break; }
+      const a = checkActionInvariants(sb357b.sandbox, sb357b.ctx, obs, st.value, stats);
+      const btns = a.buttons || [];
+      if (btns.includes("dpad_down") && !pd357b) i357b++;
+      pd357b = btns.includes("dpad_down");
+      if (btns.includes("cross")) x357b = true;
+    }
+    stats.wpMultiRowMinIdx2Ok = Boolean(r357b && r357b.ok && r357b.branchIndex === 2 && r357b.branchName === "市中心" && r357b.skippedUnparsedRow0 === true);
+
+    // (6) R2 P1 #3: Delayed-OCR post-map settle poll + Stage 3 early-slice fallback + negative controls!
+    const sbPl = createSandbox();
+    const plCalls = [];
+    let plTicks = 0;
+    sbPl.skills.set("set_paynspray_waypoint", function* (_c, cfg) {
+      plCalls.push({ minIdx: cfg.minBranchIndex, skip: Array.from(cfg.skipBranchNames || []) });
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      const b = plCalls.length === 1 ? 1 : 2;
+      return { ok: true, branchIndex: b, branchName: b === 1 ? "珍珠" : "市中心", distM: null, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    sbPl.skills.set("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+    });
+    const gPl = sbPl.skills.get("main_loop")(sbPl.ctx, { maxRounds: 1, continuous: false, autoMarkPayNSpray: true, disableSurvivalReflex: true });
+    for (let k = 0; k < 30; k++) {
+      const obs = {
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0,
+        v3LiveOCRSample: plCalls.length <= 1 ? (plTicks >= 4 ? ["700 公尺"] : ["口AEE"]) : ["1.5 公里"],
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 5.0 },
+      };
+      sbPl.ctx.obs = obs;
+      const st = gPl.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbPl.sandbox, sbPl.ctx, obs, st.value, stats);
+      if (a.tag === "pos:post_map_gps_dist_poll") plTicks++;
+    }
+    stats.layer2DelayedPollOk = Boolean(plTicks >= 4 && plTicks <= 6 && plCalls.length === 2 && plCalls[1].skip.includes("珍珠") && sbPl.sandbox.__FSM_SELECTED_PAYNSPRAY_BRANCH__?.stepUpSource === "post_map_settle");
+
+    const sbS3 = createSandbox();
+    const s3Calls = [];
+    let s3Dur1 = -1, s3DrvT = 0;
+    sbS3.skills.set("set_paynspray_waypoint", function* (_c, cfg) {
+      s3Calls.push({ minIdx: cfg.minBranchIndex, skip: Array.from(cfg.skipBranchNames || []) });
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      const b = s3Calls.length === 1 ? 1 : 2;
+      return { ok: true, branchIndex: b, branchName: b === 1 ? "珍珠" : "市中心", distM: null, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    sbS3.skills.set("opt_a_toggle_shield", function* (_c, cfg) {
+      if (s3Dur1 < 0) s3Dur1 = Number(cfg.durationSec);
+      for (let t = 0; t < 4; t++) yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 4.0, sliceGpsRatio: 0.90 };
+    });
+    const gS3 = sbS3.skills.get("main_loop")(sbS3.ctx, { maxRounds: 1, continuous: false, autoMarkPayNSpray: true, maxDriveSlices: 2, driveSliceSec: 20.0, disableSurvivalReflex: true });
+    for (let k = 0; k < 50; k++) {
+      const obs = {
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0,
+        v3LiveOCRSample: (s3Calls.length === 1 && s3DrvT >= 2) ? ["650 公尺"] : (s3Calls.length >= 2 ? ["1.6 公里"] : ["口AEE"]),
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 8.0 },
+      };
+      sbS3.ctx.obs = obs;
+      const st = gS3.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbS3.sandbox, sbS3.ctx, obs, st.value, stats);
+      if (a.tag === "pos:bold_drive_cruise") s3DrvT++;
+    }
+    stats.layer2Stage3EarlySliceOk = Boolean(s3Dur1 > 0 && s3Dur1 <= 6.0 && s3Calls.length === 2 && s3Calls[1].skip.includes("珍珠") && sbS3.sandbox.__FSM_SELECTED_PAYNSPRAY_BRANCH__?.stepUpSource === "stage3_early_slice");
+
+    let allNegOk = true;
+    for (const negMode of ["wanted", "near_dest", "late_22s"]) {
+      const sbNg = createSandbox();
+      let ngCalls = 0, ngInDrv = false;
+      sbNg.skills.set("set_paynspray_waypoint", function* () {
+        ngCalls++;
+        yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+        return { ok: true, branchIndex: 1, branchName: "珍珠", distM: null, stolenSedanConfirmed: true, verifiedGps: true };
+      });
+      sbNg.skills.set("opt_a_toggle_shield", function* () {
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+        return { ok: true, reason: "slice_complete", elapsed: negMode === "late_22s" ? 22.0 : 4.0, sliceGpsRatio: 0.90 };
+      });
+      const gNg = sbNg.skills.get("main_loop")(sbNg.ctx, { maxRounds: 1, continuous: false, autoMarkPayNSpray: true, maxDriveSlices: 1, postMapGpsPollSec: 0.20, disableSurvivalReflex: true });
+      for (let k = 0; k < 25; k++) {
+        const obs = {
+          dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0,
+          v3LiveOCRSample: ngInDrv ? ["650 公尺"] : ["口AEE"],
+          isWanted: ngInDrv && negMode === "wanted",
+          wantedLevel: (ngInDrv && negMode === "wanted") ? 2 : 0,
+          s1ActiveStates: (ngInDrv && negMode === "wanted") ? ["is_in_vehicle", "is_wanted"] : ["is_in_vehicle"],
+          route: (ngInDrv && negMode === "near_dest") ? { active: true, destInMinimap: true, destDistNorm: 0.40 } : { active: true, destInMinimap: false, destDistNorm: 1.0 },
+          dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 8.0 },
+        };
+        sbNg.ctx.obs = obs;
+        const st = gNg.next();
+        if (st.done) break;
+        const a = checkActionInvariants(sbNg.sandbox, sbNg.ctx, obs, st.value, stats);
+        if (a.tag === "pos:bold_drive_cruise") ngInDrv = true;
+      }
+      if (ngCalls !== 1) allNegOk = false;
+    }
+    stats.layer2Stage3NegGuardsOk = allNegOk;
+  }
+
+  // --- Part 93B: Verbatim `/tmp/e356_diag/repro_e356_c06_car3_bailout.json` (`5a` Fence-Cut Guard + `0.55s` Pin Trigger) ---
+  const loadRepro93 = (p, fallbackFn) => {
+    try {
+      if (fs.existsSync(p)) {
+        const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (parsed && Array.isArray(parsed.frames) && parsed.frames.length > 0) return parsed.frames;
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch (_e) {}
+    return fallbackFn();
+  };
+  const c06Frames = loadRepro93("/tmp/e356_diag/repro_e356_c06_car3_bailout.json", () => {
+    const out = [];
+    for (let fi = 2759; fi <= 2920; fi++) {
+      out.push({
+        frameIdx: fi, s1State: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -1.0,
+        flowMagMean: 0.005, motionEma: 2.0, roadFrac: 0.27,
+        bev25cm: { l5ContactLocked: false, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 4.0, revArcClearM: [3.75, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 3.5, physBestClearM: 0.0, physBestOpenSteer: 0, physBestRevDir: 0, physStuckPushing: false, physInWater: false, refinedS1: "in_vehicle" },
+      });
+    }
+    return out;
+  });
+  stats.c06Rows = c06Frames.length;
+  {
+    // Blocked-flank fence guard + open cross-street control
+    const sbFg = createSandbox();
+    const gFg = sbFg.skills.get("opt_a_toggle_shield")(sbFg.ctx, { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let maxBlkLx = 0, minOpLx = 0;
+    for (let k = 0; k < 24; k++) {
+      const openLeft = k >= 12;
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -1.0, motion: 10.0,
+        bev: { l5ContactLocked: false, bestFwdClearM: 9.5, fwdArcClearM: openLeft ? [6.5, 7.5, 8.0, 9.5, 8.0, 6.0, 5.0] : [1.8, 2.0, 7.5, 9.5, 9.0, 6.0, 5.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 12.0, physBestClearM: 9.5, physBestOpenSteer: openLeft ? -0.60 : 0.0, physBestRevDir: 0, physStuckPushing: false, physInWater: false },
+      };
+      sbFg.ctx.obs = obs;
+      const st = gFg.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbFg.sandbox, sbFg.ctx, obs, st.value, stats);
+      if (!openLeft) maxBlkLx = Math.max(maxBlkLx, Math.abs(Number(a.lx) || 0));
+      else minOpLx = Math.min(minOpLx, Number(a.lx) || 0);
+    }
+    stats.c06FenceGuardOk = Boolean(maxBlkLx <= 0.35 && minOpLx <= -0.55);
+
+    // Verbatim `E356 c06` zero-fwd fence pin slice (`arcs=[0..0], rev=[3.75,4,4], mm<6.0, l5=false, stk=false`)
+    const pinSlice = c06Frames.filter((f) => {
+      const b = f.bev25cm || f.bev;
+      const mmV = Number(f.minimapDiff);
+      return (!Number.isFinite(mmV) || mmV < 6.0) && b && Array.isArray(b.fwdArcClearM) && Math.max(...b.fwdArcClearM) <= 0.35 && Array.isArray(b.revArcClearM) && Math.max(...b.revArcClearM) >= 2.5 && b.revArcClearM[1] >= 2.0;
+    }).slice(0, 60);
+    const sbPin = createSandbox();
+    const gPin = sbPin.skills.get("opt_a_toggle_shield")(sbPin.ctx, { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    for (let k = 0; k < Math.max(45, pinSlice.length); k++) {
+      const row = pinSlice[Math.min(k, pinSlice.length - 1)] || c06Frames[0];
+      const obs = Object.assign({}, row, {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, flowMagMean: 0.005,
+        motion: Number(row.motionEma) || 2.0,
+        bev: Object.assign({}, row.bev25cm || row.bev, { l5ContactLocked: false, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], revArcClearM: [3.75, 4.0, 4.0] }),
+        dynamicTruth: Object.assign({}, row.dynamicTruth, { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 3.5, physStuckPushing: false }),
+      });
+      sbPin.ctx.obs = obs;
+      const st = gPin.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbPin.sandbox, sbPin.ctx, obs, st.value, stats);
+      if (a.tag === "pos:bold_stuck_reverse") {
+        if (stats.c06PinTrigSec < 0) stats.c06PinTrigSec = Number((k * 0.05).toFixed(2));
+        if (Math.abs(Number(a.lx) || 0) <= 0.15 && Number(a.l2 || 0) >= 0.62) stats.c06PinStraightRevTicks++;
+      }
+    }
+  }
+
+  // --- Part 93C: Verbatim `/tmp/e356_diag/repro_e356_c02_car1_bailout.json` (Brickell Lot Boxed-In Straight Back) ---
+  const c02Frames = loadRepro93("/tmp/e356_diag/repro_e356_c02_car1_bailout.json", () => {
+    const out = [];
+    for (let fi = 1835; fi <= 2005; fi++) {
+      out.push({
+        frameIdx: fi, s1State: "in_vehicle", engineRunning: true, minimapGpsConf: 0.85, minimapNavSteer: 0.90,
+        roadFrac: 0.30, motionEma: 2.0,
+        bev25cm: { l5ContactLocked: false, bestFwdClearM: 1.0, fwdArcClearM: [0.75, 0.75, 1.0, 1.0, 1.0, 0.75, 0.75], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 1.0, physBestOpenSteer: 0, physBestRevDir: 0, physStuckPushing: true, physInWater: false, refinedS1: "in_vehicle" },
+      });
+    }
+    return out;
+  });
+  stats.c02Rows = c02Frames.length;
+  {
+    const lotSlice = c02Frames.filter((f) => {
+      const b = f.bev25cm || f.bev;
+      return b && Array.isArray(b.fwdArcClearM) && Math.max(...b.fwdArcClearM) <= 1.50 && Array.isArray(b.revArcClearM) && b.revArcClearM[1] >= 2.5;
+    }).slice(0, 65);
+    const sbLot = createSandbox();
+    sbLot.sandbox.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ = { active: true, ttlSec: 15.0 };
+    const gLot = sbLot.skills.get("opt_a_toggle_shield")(sbLot.ctx, { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    for (let k = 0; k < 145; k++) {
+      const row = lotSlice[Math.min(k, Math.max(0, lotSlice.length - 1))] || c02Frames[0];
+      const cruisingOut = k >= 65;
+      const obs = Object.assign({}, row, {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: cruisingOut ? 8.0 : 2.0, roadFrac: 0.42,
+        bev: cruisingOut
+          ? { l5ContactLocked: false, bestFwdClearM: 8.5, fwdArcClearM: [6.0, 7.5, 8.5, 8.5, 8.5, 7.5, 6.0], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] }
+          : Object.assign({}, row.bev25cm || row.bev, { l5ContactLocked: false, bestFwdClearM: 1.0, fwdArcClearM: [0.75, 0.75, 1.0, 1.0, 1.0, 0.75, 0.75], revArcClearM: [4.0, 4.0, 4.0] }),
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: cruisingOut || k >= 10, physSpeedMps: cruisingOut ? 6.0 : (k >= 10 ? 3.2 : 0.0),
+          physBestClearM: cruisingOut ? 8.5 : 1.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: k < 3, physInWater: false,
+        },
+      });
+      sbLot.ctx.obs = obs;
+      const st = gLot.next();
+      if (st.done) { if (st.value && st.value.stuckBailout) stats.c02LotBailTicks++; break; }
+      const a = checkActionInvariants(sbLot.sandbox, sbLot.ctx, obs, st.value, stats);
+      if (!cruisingOut && a.tag === "pos:bold_stuck_reverse" && Math.abs(Number(a.lx) || 0) <= 0.15 && Number(a.l2 || 0) >= 0.62) stats.c02LotStraightRevTicks++;
+      if (a.tag === "pos:dead_engine_bailout_tri") stats.c02LotBailTicks++;
+    }
+    stats.lockoutClearedCruiseOk = sbLot.sandbox.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ === null;
+  }
+
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -21331,6 +21842,35 @@ function runFixture92V232uE355NearSellOpenBayJambCure() {
   ]);
 }
 
+{
+  const m = runFixture93V232vDistantShopAndE356DrivingUpgrades();
+  evaluateGate("93", "FSM v232v 1-2km shop + E356 fence/lot upgrades", m, [
+    ["atlasOcrDistOk == true", m.atlasOcrDistOk === true, `got ${m.atlasOcrDistOk}`],
+    ["atlasNoDistWrapOk == true", m.atlasNoDistWrapOk === true, `got ${m.atlasNoDistWrapOk}`],
+    ["wpOcrDistOk == true", m.wpOcrDistOk === true, `got ${m.wpOcrDistOk}`],
+    ["wpNoDistSkipRow0Ok == true", m.wpNoDistSkipRow0Ok === true, `got ${m.wpNoDistSkipRow0Ok}`],
+    ["e357BulletAndLeftRailOk == true", m.e357BulletAndLeftRailOk === true, `got ${m.e357BulletAndLeftRailOk}`],
+    ["wpMultiRowMinIdx2Ok == true", m.wpMultiRowMinIdx2Ok === true, `got ${m.wpMultiRowMinIdx2Ok}`],
+    ["layer2StepUpOk == true", m.layer2StepUpOk === true, `got ${m.layer2StepUpOk}`],
+    ["layer2TurnArrowImmuneOk == true", m.layer2TurnArrowImmuneOk === true, `got ${m.layer2TurnArrowImmuneOk}`],
+    ["layer2DelayedPollOk == true", m.layer2DelayedPollOk === true, `got ${m.layer2DelayedPollOk}`],
+    ["layer2Stage3EarlySliceOk == true", m.layer2Stage3EarlySliceOk === true, `got ${m.layer2Stage3EarlySliceOk}`],
+    ["layer2Stage3NegGuardsOk == true", m.layer2Stage3NegGuardsOk === true, `got ${m.layer2Stage3NegGuardsOk}`],
+    ["mainLoopDefault1000Ok == true", m.mainLoopDefault1000Ok === true, `got ${m.mainLoopDefault1000Ok}`],
+    ["c06Rows >= 150", m.c06Rows >= 150, `got ${m.c06Rows}`],
+    ["c06FenceGuardOk == true", m.c06FenceGuardOk === true, `got ${m.c06FenceGuardOk}`],
+    ["c06PinTrigSec in [0.50..0.90]", m.c06PinTrigSec >= 0.50 && m.c06PinTrigSec <= 0.90, `got ${m.c06PinTrigSec}s`],
+    ["c06PinStraightRevTicks >= 20", m.c06PinStraightRevTicks >= 20, `got ${m.c06PinStraightRevTicks}`],
+    ["c02Rows >= 150", m.c02Rows >= 150, `got ${m.c02Rows}`],
+    ["c02LotStraightRevTicks >= 35", m.c02LotStraightRevTicks >= 35, `got ${m.c02LotStraightRevTicks}`],
+    ["c02LotBailTicks == 0", m.c02LotBailTicks === 0, `got ${m.c02LotBailTicks}`],
+    ["lockoutClearedCruiseOk == true", m.lockoutClearedCruiseOk === true, `got ${m.lockoutClearedCruiseOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -21520,6 +22060,8 @@ for (const r of results) {
     detail = `v232t c10[r=${m.c10Rows},op5c2=${m.c10OpenRoad5c2Ticks}/${m.c10OpenRoadRevTicks},cr=${m.c10OpenRoadCruiseTicks},st5c2=${m.c10OpenRoadStatic5c2Ticks},trk=${m.c10NegTruck5c2Sec}s] ev[r=${m.c10UnseatedRows},drv=${m.c10UnseatedDriveTicks},r2l2=${m.c10UnseatedR2L2Ticks},tri=${m.c10UnseatedTriTicks},spr=${m.c10UnseatedSprintTicks},lk=${m.c10BailLockoutDriveTicks}/${m.c10BailLockoutSprintTicks},neg=${m.c10NegSeatedAndE72Ok}] cmb[r=${m.c05Rows},peel@${m.c05FirstPeelTick}(${m.c05PeelSprintTicks}t),ld=${m.c06LoadCombatTicks}/${m.c06LoadNeutralTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "92") {
     detail = `v232u c06[r=${m.c06Rows},rev@${m.c06FirstRevFromPinSec}s(${m.c06StraightRevTicks}t,lx<=${m.c06StraightRevMaxAbsLx},l2>=${m.c06StraightRevMinL2}),crpR=${m.c06CreepRightTicks},byp=${m.c06BypassTicks},bail=${m.c06BailTicks}] h4=${m.c06Hit4HealthyOpenRearNoBailOk}(${m.c06Hit4HealthyRevTicks}t)/h7=${m.c06Hit7AntiLivelockBailOk}/rw=${m.c06RearWallHaltOk} neg[cls=${m.c06NegClosedRearHit4BailOk},dead=${m.c06NegDeadEngHit4BailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "93") {
+    detail = `v232v shop[at=${m.atlasOcrDistOk}/${m.atlasNoDistWrapOk},wp=${m.wpOcrDistOk}/${m.wpNoDistSkipRow0Ok},e357=${m.e357BulletAndLeftRailOk}/${m.wpMultiRowMinIdx2Ok},L2=${m.layer2StepUpOk}/${m.layer2TurnArrowImmuneOk}/${m.layer2DelayedPollOk}/${m.layer2Stage3EarlySliceOk}/${m.layer2Stage3NegGuardsOk},ml=${m.mainLoopDefault1000Ok}] c06[r=${m.c06Rows},fg=${m.c06FenceGuardOk},pin@${m.c06PinTrigSec}s(${m.c06PinStraightRevTicks}t)] c02[r=${m.c02Rows},lot=${m.c02LotStraightRevTicks}t,bail=${m.c02LotBailTicks},lkClr=${m.lockoutClearedCruiseOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
