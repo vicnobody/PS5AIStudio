@@ -3012,21 +3012,37 @@
         const motPostBreak = Number(
           ctx.obs && (ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion)
         ) || 0;
-        // FSM v230x (#2745 P0 #1 — E325 c02 seated dead-engine minivan `s1=on_foot, egoCarCoverage=0.56` cure!):
-        // When broken-into (`brokeWindow===true`) with confirmed seated rear-quarter chase cam (`egoCarVisible===true &&
-        // egoCarCoverage>=0.40`) and dead-stationary vehicle (`flow<0.010, mm<1.5, mot<3.0`), enable `allowBlindIgnitionSweep:true`
-        // guarded by `falseRingMotionThresh:20.0, falseRingAbortSec:0.25` so `qte_lockpick` solves the white `(R)` ignition
-        // ring cleanly instead of aborting in 0.28s into `steal_not_seated` -> `20s mouse_maze_pivot`!
+        // FSM v230x (#2745 P0 #1 — E325 c02 seated dead-engine minivan `s1=on_foot, egoCarCoverage=0.56` cure!)
+        // + FSM v232z (#3192 P0 #1 — E361 c06/c09 post-break-window unignited `(R)` skip cure!):
+        // When broken-into (`brokeWindow===true`), GTA VI's minimap zoom-out & boarding camera settle leave
+        // `mm=7..13` and `mot=4.6..11.2` even while the car is dead-stationary (`flow<0.012`, `physSeatedInCar=true`,
+        // `physEngineActive=false`, `physMoving=false`). Trust Tier-2 GPU `physSeatedInCar && !physEngineActive &&
+        // !physMoving` + low optical flow `< 0.012` to enable `allowBlindIgnitionSweep:true` (guarded by
+        // `falseRingMotionThresh:20.0, falseRingAbortSec:0.25`) so `qte_lockpick` sweeps & solves the `(R)` ring
+        // BEFORE exiting `steal_car` instead of timing out in 0.35s into 5s of useless `circle` mashing!
         // Strictly preserves Gate #56 (`spin=0` on normal non-break-window boarding & moving cars)!
-        const seatedRearQuarterBlindIgn = Boolean(
+        const dtPostBreak = (ctx.obs && ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object")
+          ? ctx.obs.dynamicTruth
+          : null;
+        const gpuSeatedUnignitedPostBreak = Boolean(
           brokeWindow &&
-          hasTrafficPostBreak &&
-          ctx.obs.traffic.egoCarVisible === true &&
-          (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.40 &&
-          (!hasFlowPostBreak || flowPostBreak < 0.010) &&
-          (!hasMmPostBreak || mmPostBreak < 2.2) &&
-          motPostBreak < 4.5 &&
-          (!ctx.obs.engineRunning || ctx.obs.s1 !== "in_vehicle")
+          dtPostBreak !== null &&
+          dtPostBreak.physSeatedInCar === true &&
+          dtPostBreak.physEngineActive === false &&
+          dtPostBreak.physMoving !== true &&
+          (!hasFlowPostBreak || flowPostBreak < 0.012)
+        );
+        const seatedRearQuarterBlindIgn = Boolean(
+          gpuSeatedUnignitedPostBreak || (
+            brokeWindow &&
+            hasTrafficPostBreak &&
+            ctx.obs.traffic.egoCarVisible === true &&
+            (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.40 &&
+            (!hasFlowPostBreak || flowPostBreak < 0.010) &&
+            (!hasMmPostBreak || mmPostBreak < 2.2) &&
+            motPostBreak < 4.5 &&
+            (!ctx.obs.engineRunning || ctx.obs.s1 !== "in_vehicle")
+          )
         );
         if (
           !emptyAirPostBreak &&
@@ -3578,6 +3594,22 @@
     globalThis.__FSM_REMEMBERED_CARS__ = [];
     globalThis.__FSM_BLACKLISTED_CARS__ = [];
     const sawTallBoxyBoardOut = Boolean(boardTallHintSec >= 0.60 || (lockpickRes && lockpickRes.sawTallBoxyDuringBoard));
+    const dtStealEnd = (ctx.obs && ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object")
+      ? ctx.obs.dynamicTruth
+      : null;
+    const ignitionConfirmedOut = Boolean(
+      (breakWindowIgnitionRes && breakWindowIgnitionRes.ok) ||
+      (breakWindowHotwireRes && breakWindowHotwireRes.hotwired) ||
+      (dtStealEnd !== null && dtStealEnd.physEngineActive === true) ||
+      (dtStealEnd === null && ctx.obs && ctx.obs.engineRunning === true)
+    );
+    const unignitedAfterBreakOut = Boolean(
+      brokeWindow &&
+      dtStealEnd !== null &&
+      dtStealEnd.physSeatedInCar === true &&
+      dtStealEnd.physEngineActive === false &&
+      !(breakWindowIgnitionRes && breakWindowIgnitionRes.ok)
+    );
     // Phase 5: steal_k3_hotwire (if ctx.flags.k3NeedsHotwire && toggles.hotwireK3)
     const needsK3 = Boolean((ctx.flags && ctx.flags.k3NeedsHotwire) || o.forceHotwire);
     if (needsK3) {
@@ -3591,6 +3623,8 @@
         alreadySeatedAtEntry: alreadySeatedAtEntry,
         seatedByDriveProbe: seatedByDriveProbe,
         sawTallBoxyDuringBoard: sawTallBoxyBoardOut,
+        ignitionConfirmed: Boolean(ignitionConfirmedOut || (hwRes && hwRes.hotwired)),
+        unignitedAfterBreak: Boolean(unignitedAfterBreakOut && !(hwRes && hwRes.hotwired)),
         hotwired: Boolean((hwRes && hwRes.hotwired) || priorHotwired),
         canceledLockpickUI: canceledLockpickUI,
         brokeWindow: brokeWindow,
@@ -3605,6 +3639,8 @@
       alreadySeatedAtEntry: alreadySeatedAtEntry,
       seatedByDriveProbe: seatedByDriveProbe,
       sawTallBoxyDuringBoard: sawTallBoxyBoardOut,
+      ignitionConfirmed: ignitionConfirmedOut,
+      unignitedAfterBreak: unignitedAfterBreakOut,
       hotwired: priorHotwired,
       canceledLockpickUI: canceledLockpickUI,
       brokeWindow: brokeWindow,

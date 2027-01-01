@@ -644,6 +644,7 @@
       pocketTurnoutStallSec: 0.0,
       pocket5c3PushStallSec: 0.0,
       seeThroughFenceRevUsed: Boolean(savedStuckRouter.seeThroughFenceRevUsed),
+      neverMovedZeroRevSec: Math.max(0.0, readFinite(savedStuckRouter.neverMovedZeroRevSec, 0.0)),
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -693,6 +694,7 @@
       pocketTurnoutStallSec: 0.0,
       pocket5c3PushStallSec: 0.0,
       seeThroughFenceRevUsed: false,
+      neverMovedZeroRevSec: 0.0,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -845,6 +847,7 @@
       stuckRouter.pocketTurnoutStallSec = 0.0;
       stuckRouter.pocket5c3PushStallSec = 0.0;
       stuckRouter.seeThroughFenceRevUsed = false;
+      stuckRouter.neverMovedZeroRevSec = 0.0;
       stuckRouter.bayJambZeroFwdSec = 0.0;
       stuckRouter.bayJambStraightRevActive = false;
       stuckRouter.zeroFwdPin5abSec = 0.0;
@@ -928,6 +931,7 @@
       stuckRouter.pocketTurnoutStallSec = 0.0;
       stuckRouter.pocket5c3PushStallSec = 0.0;
       stuckRouter.seeThroughFenceRevUsed = false;
+      stuckRouter.neverMovedZeroRevSec = 0.0;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
       }
@@ -2930,6 +2934,7 @@
               stuckRouter.recent5cTimes = [];
               stuckRouter.barrier5bHandoffActive = false;
               stuckRouter.seeThroughFenceRevUsed = false;
+              stuckRouter.neverMovedZeroRevSec = 0.0;
               if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
             }
             // FSM v232k (#2990 E341 P1 #4): ONLY reset `courtyard5c4Events` on genuine open-street `5a` cruise
@@ -3465,6 +3470,40 @@
             stuckRouter.triedPlaybooks.indexOf("5c-5") >= 0
           );
           const bayShutterExhaustedTrig = Boolean(inFinalBayHomingBold && stuckRouter.bayShutterHitCount >= bayShutterHitCap6a);
+          // FSM v232z (#3192 P0 #1 — E361 c07 Pre-Bailout Unignited `(R)` Failsafe):
+          // Before bailing out via `stuck_5c_exhausted_bailout` (`abandon_stubborn_car_walk`) on a freshly stolen car
+          // that has NEVER moved (`!everMovedLatch`), has ZERO bumper contact (`!l5Locked5c`), wide-open rear, and
+          // dead optical flow (`< 0.010`), ALWAYS try `(R)` ignition (`k3_needs_hotwire`) ONCE before abandoning!
+          const preBailoutUnignitedK3Check = Boolean(
+            !bayShutterExhaustedTrig &&
+            !inFinalBayHomingBold &&
+            (stuckRouter.failedRounds >= 3 || barrier5bBothExhausted) &&
+            !everMovedLatch &&
+            dynTruth.physSeatedInCar === true &&
+            !wantedNow &&
+            !blueFlashLatched &&
+            !gpuDeadCloseBayVeto &&
+            exitOnK3 &&
+            gpuDeadAttPrior === 0 &&
+            !l5Locked5c &&
+            openRear6aNow &&
+            (!hasFlow || flowMag < 0.010)
+          );
+          if (preBailoutUnignitedK3Check) {
+            globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = gpuDeadAttPrior + 1;
+            stuckRouter.neverMovedZeroRevSec = 0.0;
+            sawK3 = true;
+            resetMotionStates();
+            return buildReturn("k3_needs_hotwire", {
+              needsHotwire: true,
+              engineNotRunningNeedHotwire: true,
+              fastDeadEngineHotwire: true,
+              gpuDeadEngineTruth: true,
+              openHoodDeadEngine: false,
+              zeroFlowDeadEngine: true,
+              unignitedPreBailoutCheck: true,
+            });
+          }
           if (bayShutterExhaustedTrig || ((stuckRouter.failedRounds >= 3 || barrier5bBothExhausted) && !inFinalBayHomingBold)) {
             boldExitToRoadSec = 0.0;
             boldExitToRoadTotalSec = 0.0;
@@ -3931,6 +3970,46 @@
           stuckRouter.playbookElapsedSec += dt;
           const slattedFenceWheelspin4 = Boolean(l5Locked5c && hasFlow && flowMag < 0.012);
           if (dynTruth.physMoving && !slattedFenceWheelspin4) stuckRouter.playbookDispM += dynTruth.physSpeedMps * dt;
+          // FSM v232z (#3192 P0 #1 — E361 c07 Unignited Zero-Motion Reverse Proof):
+          // On a car that has NEVER moved (`!everMovedLatch`), with ZERO bumper contact (`!l5Locked5c`) and wide-open
+          // rear (`openRear6aNow`), if reversing (`l2 >= 0.45`) produces `0.00 m/s` & `< 0.010` flow for `>= 1.20s`
+          // even while ambient traffic RPM falsely flipped `physEngineActive = true`, hand straight to `k3_needs_hotwire`
+          // `(R)` ignition recovery instead of revving dead for 20s and bailing! (Skips `lowBarrierUnconfirmedProbeActive`,
+          // preserving Gate #84's 1.50s probe window 100%!)
+          if (
+            !everMovedLatch &&
+            dynTruth.physSeatedInCar === true &&
+            !wantedNow &&
+            !blueFlashLatched &&
+            !gpuDeadCloseBayVeto &&
+            exitOnK3 &&
+            !stuckRouter.lowBarrierUnconfirmedProbeActive &&
+            !l5Locked5c &&
+            openRear6aNow &&
+            gpuDeadAttPrior < 2 &&
+            dynTruth.physMoving !== true &&
+            dynTruth.physSpeedMps < 0.25 &&
+            (!hasFlow || flowMag < 0.010)
+          ) {
+            stuckRouter.neverMovedZeroRevSec = (Number(stuckRouter.neverMovedZeroRevSec) || 0.0) + dt;
+            if ((stuckRouter.neverMovedZeroRevSec + 1e-6) >= 1.20) {
+              globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = gpuDeadAttPrior + 1;
+              stuckRouter.neverMovedZeroRevSec = 0.0;
+              sawK3 = true;
+              resetMotionStates();
+              return buildReturn("k3_needs_hotwire", {
+                needsHotwire: true,
+                engineNotRunningNeedHotwire: true,
+                fastDeadEngineHotwire: true,
+                gpuDeadEngineTruth: true,
+                openHoodDeadEngine: false,
+                zeroFlowDeadEngine: true,
+                unignitedNeverMovedRevProof: true,
+              });
+            }
+          } else if (everMovedLatch || dynTruth.physMoving === true || dynTruth.physSpeedMps >= 0.4 || (hasFlow && flowMag >= 0.012)) {
+            stuckRouter.neverMovedZeroRevSec = 0.0;
+          }
           let effRevMag4 = boldRevSteerMag;
           let effRevL24 = 0.50;
           if (stuckRouter.bayJambStraightRevActive === true) {

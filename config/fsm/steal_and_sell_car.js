@@ -72,6 +72,36 @@
           if (typeof onTick === "function") {
             try { onTick(ctx.obs, step.value); } catch (_eTick) {}
           }
+          // FSM v232z (P1 #3): Track recent seated state without intentional exit across ALL sub-skill ticks
+          // (e.g., `steal_car`/`qte_lockpick`/`opt_a_toggle_shield`) so top-down wall-pin `s1="on_foot"` flips
+          // immediately after seated (`E361 c02 i=1067->1073`) trigger our K6-clean 2-phase chase-cam snap probe!
+          const scObs = ctx && ctx.obs;
+          if (scObs && typeof scObs === "object") {
+            const scDt = (scObs.dt !== undefined && scObs.dt !== null && Number.isFinite(Number(scObs.dt)))
+              ? Math.min(Math.max(Number(scObs.dt), 0.005), 0.15)
+              : 0.033;
+            const scDyn = (scObs.dynamicTruth && typeof scObs.dynamicTruth === "object") ? scObs.dynamicTruth : null;
+            const scSeated = Boolean(
+              scObs.s1 !== "loading" && scObs.s1 !== "in_water" && scObs.s1 !== "in_combat" &&
+              scObs.protagonistStandingVisible !== true && (
+                (scDyn !== null && scDyn.physSeatedInCar === true) ||
+                (scDyn === null && scObs.s1 === "in_vehicle")
+              )
+            );
+            const scBtns = (step.value && Array.isArray(step.value.buttons)) ? step.value.buttons : null;
+            const scTag = String((step.value && step.value.tag) || "");
+            const scTriExit = Boolean(
+              scBtns && scBtns.indexOf("triangle") >= 0 &&
+              (scTag.indexOf("bailout") >= 0 || scTag.indexOf("abandon") >= 0 || scTag.indexOf("exit") >= 0)
+            );
+            if (scTriExit || scObs.s1 === "loading" || scObs.s1 === "in_water" || scObs.s1 === "in_combat" || scObs.protagonistStandingVisible === true) {
+              globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = 999.0;
+            } else if (scSeated) {
+              globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = 0.0;
+            } else if (Number.isFinite(Number(globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__))) {
+              globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = Math.min(999.0, Number(globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__) + scDt);
+            }
+          }
           yielded++;
           _safeCallZeroYieldStreak = 0;
           sent = yield step.value;
@@ -3344,12 +3374,28 @@
     // `runCombatEscapeSprint` or open an on-foot Pause Map (`$ 無載具可出售`)!
     let postLoadingGraceLeftSec = 0;
     let postLoadingInVehStreakSec = 0;
+    let intentionalExitOrDragoutSinceSeat = false;
+    let topDownOnFootProbeUsedThisPin = false;
+    globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = isAlreadyInVehicle(ctx.obs) ? 0.0 : 999.0;
+    if (!(cfg && typeof cfg === "object" && cfg.preserveDistantWaypointLock === true)) {
+      globalThis.__FSM_DISTANT_WAYPOINT_LOCKED__ = null;
+    }
+    function markIntentionalExitOrDragout() {
+      intentionalExitOrDragoutSinceSeat = true;
+      topDownOnFootProbeUsedThisPin = false;
+      globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = 999.0;
+    }
+    function clearDistantWaypointLock() {
+      globalThis.__FSM_DISTANT_WAYPOINT_LOCKED__ = null;
+    }
     function updatePostLoadingGrace(obsPl, dtPl) {
       if (!obsPl) return;
       const d = (dtPl !== undefined && Number.isFinite(dtPl) && dtPl >= 0) ? dtPl : 0;
       if (obsPl.s1 === "loading") {
         postLoadingGraceLeftSec = 3.0;
         postLoadingInVehStreakSec = 0;
+        markIntentionalExitOrDragout();
+        clearDistantWaypointLock();
         globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
         globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
         globalThis.__FSM_REV_WIN_STATE__ = null;
@@ -3371,6 +3417,25 @@
       const d = rawStepDt(obsDt);
       updatePostLoadingGrace(obsDt, d);
       isSunnyFalseSeatedOverrideActive(obsDt, d, ctx && ctx.stepCount);
+      if (obsDt && typeof obsDt === "object") {
+        const dtSeatedStep = readDynTruthMission(obsDt);
+        const seatedStepNow = Boolean(
+          obsDt.s1 !== "loading" && obsDt.s1 !== "in_water" && obsDt.s1 !== "in_combat" &&
+          obsDt.protagonistStandingVisible !== true && (
+            (dtSeatedStep !== null && dtSeatedStep.physSeatedInCar === true) ||
+            (dtSeatedStep === null && obsDt.s1 === "in_vehicle")
+          )
+        );
+        if (obsDt.s1 === "in_water" || obsDt.s1 === "in_combat" || obsDt.protagonistStandingVisible === true) {
+          markIntentionalExitOrDragout();
+        } else if (seatedStepNow) {
+          globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = 0.0;
+          intentionalExitOrDragoutSinceSeat = false;
+          topDownOnFootProbeUsedThisPin = false;
+        } else if (Number.isFinite(Number(globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__))) {
+          globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = Math.min(999.0, Number(globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__) + d);
+        }
+      }
       return d;
     };
     const c = cfg && typeof cfg === "object" ? cfg : {};
@@ -4641,6 +4706,190 @@
       return { yielded: yieldedAny, seatedNow: isAlreadyInVehicle(ctx.obs) };
     }
 
+    // FSM v232z (P1 #3 — E361 c02/c03 Top-Down Wall-Pin `s1="on_foot"` Seated/Wanted Snap Cure):
+    // When Jason is seated inside a vehicle (no intentional `△` exit or dragout) and a top-down/wall-pin camera
+    // (`topDownActive || pit <= -18° || l5ContactLocked || (egoCarVisible && cov >= 0.25)`) flips `s1="on_foot"` &
+    // `physSeatedInCar=false`, fire AT MOST ONE bounded K6-clean 2-phase probe (`qte_lockpick` `ry=-0.45` `<=0.30s`
+    // -> `driving` `l2=0.55` when rear open `>=1.5m` else `r2=0.36`, strictly `0% r2+l2`, `<=0.45s`) BEFORE
+    // falling into on-foot `evade_police_sf` / `lock_and_approach` / `mouse_maze_escape`!
+    function isTopDownWallPinSeatedFlipCandidate(obsTd) {
+      if (globalShadow || !obsTd || typeof obsTd !== "object") return false;
+      if (topDownOnFootProbeUsedThisPin || intentionalExitOrDragoutSinceSeat) return false;
+      if (obsTd.s1 !== "on_foot") return false;
+      if (obsTd.protagonistStandingVisible === true) return false;
+      if (isOnFootCombatAttack(obsTd) || combatVetoLeftSec > 0) return false;
+      if (postWalkawayInVehCooldownSec > 3.0 || onFootSettleGpsCooldownSec > 0) return false;
+      if (isSwimmingWithoutCar(obsTd, ctx) || isSunnyFalseSeatedOverrideActive(obsTd, 0)) return false;
+      if (isPostLoadingRespawnInVehFlicker(obsTd)) return false;
+      if (hasDoorExteriorPromptOcrMission(obsTd)) return false;
+      const recentSeatedSec = Number(globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__);
+      const hasRecentSeated = Boolean(causalVehicleLatched || (Number.isFinite(recentSeatedSec) && recentSeatedSec <= 4.0));
+      if (!hasRecentSeated) return false;
+      const bevTd = (obsTd.bev && typeof obsTd.bev === "object")
+        ? obsTd.bev
+        : ((obsTd.bev25cm && typeof obsTd.bev25cm === "object") ? obsTd.bev25cm : null);
+      const dtTd = readDynTruthMission(obsTd);
+      const pitTd = (bevTd && bevTd.pitchDeg !== undefined && bevTd.pitchDeg !== null && Number.isFinite(Number(bevTd.pitchDeg)))
+        ? Number(bevTd.pitchDeg)
+        : ((dtTd && Number.isFinite(dtTd.physPitchDeg)) ? dtTd.physPitchDeg : NaN);
+      const topDownCamTd = Boolean(
+        (bevTd && bevTd.topDownActive === true) ||
+        (Number.isFinite(pitTd) && pitTd <= -18.0)
+      );
+      const wallPinTd = Boolean(bevTd && bevTd.l5ContactLocked === true);
+      const trTd = (obsTd.traffic && typeof obsTd.traffic === "object") ? obsTd.traffic : null;
+      const egoCovTd = (trTd && Number.isFinite(Number(trTd.egoCarCoverage))) ? Number(trTd.egoCarCoverage) : 0.0;
+      const egoVisStrongTd = Boolean(trTd && trTd.egoCarVisible === true && egoCovTd >= 0.25);
+      return Boolean(topDownCamTd || wallPinTd || egoVisStrongTd);
+    }
+
+    function* runTopDownWallPinOnFootProbe() {
+      let yieldedAny = false;
+      const isSeatedSnapWp = (oChk) => {
+        if (!oChk || typeof oChk !== "object") return false;
+        const dtS = readDynTruthMission(oChk);
+        if (dtS !== null) return dtS.physSeatedInCar === true;
+        return isAlreadyInVehicle(oChk);
+      };
+      const isSafeWallPinObs = (oChk) => Boolean(
+        oChk &&
+        oChk.s1 !== "menu" &&
+        oChk.s1 !== "map" &&
+        oChk.s1 !== "loading" &&
+        oChk.s1 !== "in_water" &&
+        oChk.s1 !== "in_combat" &&
+        oChk.protagonistStandingVisible !== true &&
+        !isOnFootCombatAttack(oChk) &&
+        !hasDoorExteriorPromptOcrMission(oChk) &&
+        !isSwimmingWithoutCar(oChk, ctx) &&
+        !isSunnyFalseSeatedOverrideActive(oChk, 0)
+      );
+      let camT = 0.0;
+      while (camT < 0.30 && isSafeWallPinObs(ctx.obs) && !isSeatedSnapWp(ctx.obs)) {
+        const camAct = {
+          lx: 0, ly: 0, rx: 0, ry: -0.45, r2: 0, l2: 0,
+          buttons: [], stage: "qte_lockpick", tag: "pos:topdown_wallpin_onfoot_probe",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(camAct, "5a");
+        }
+        yieldedAny = true;
+        yield camAct;
+        camT += stepDt(ctx.obs);
+      }
+      let drvT = 0.0;
+      while (drvT < 0.45 && isSafeWallPinObs(ctx.obs) && !isSeatedSnapWp(ctx.obs)) {
+        const bevWp = (ctx.obs.bev && typeof ctx.obs.bev === "object")
+          ? ctx.obs.bev
+          : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+        let maxRevM = 4.0;
+        let maxFwdM = 7.5;
+        if (bevWp && Array.isArray(bevWp.revArcClearM) && bevWp.revArcClearM.length >= 3) {
+          maxRevM = 0.0;
+          for (let ri = 0; ri < bevWp.revArcClearM.length; ri++) {
+            const rv = Number(bevWp.revArcClearM[ri]);
+            if (Number.isFinite(rv) && rv > maxRevM) maxRevM = rv;
+          }
+        } else if (bevWp && Number.isFinite(Number(bevWp.bestRevClearM))) {
+          maxRevM = Number(bevWp.bestRevClearM);
+        }
+        if (bevWp && Array.isArray(bevWp.fwdArcClearM) && bevWp.fwdArcClearM.length >= 7) {
+          maxFwdM = 0.0;
+          for (let fi = 0; fi < bevWp.fwdArcClearM.length; fi++) {
+            const fv = Number(bevWp.fwdArcClearM[fi]);
+            if (Number.isFinite(fv) && fv > maxFwdM) maxFwdM = fv;
+          }
+        } else if (bevWp && Number.isFinite(Number(bevWp.bestFwdClearM))) {
+          maxFwdM = Number(bevWp.bestFwdClearM);
+        }
+        const l5Wp = Boolean(bevWp && bevWp.l5ContactLocked === true);
+        let outL2Wp = 0.0;
+        let outR2Wp = 0.0;
+        if (maxRevM >= 1.5) {
+          outL2Wp = 0.55;
+        } else if (!l5Wp && maxFwdM >= 2.25) {
+          outR2Wp = 0.36;
+        } else {
+          break;
+        }
+        const drvAct = {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: outR2Wp, l2: outL2Wp,
+          buttons: [], stage: "driving", tag: "pos:topdown_wallpin_onfoot_probe",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(drvAct, "5a");
+        }
+        yieldedAny = true;
+        yield drvAct;
+        drvT += stepDt(ctx.obs);
+      }
+      topDownOnFootProbeUsedThisPin = true;
+      const seatedNowWp = isSeatedSnapWp(ctx.obs);
+      if (seatedNowWp) {
+        topDownOnFootProbeUsedThisPin = false;
+        intentionalExitOrDragoutSinceSeat = false;
+        globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = 0.0;
+      }
+      return { yielded: yieldedAny, seatedNow: seatedNowWp };
+    }
+
+    // FSM v232z (P0 #2 — E361 c10 Layer 2 Step-Up Post-Map Settle + Snap Parity):
+    // Shared post-map settle (`<= 0.50s` absorbing `map`/`menu`/`cutscene`/unseated fade) + K6-clean 2-phase
+    // `runPostMapCamSnapProbe()` helper invoked after BOTH Map #1 AND Layer 2 `wpStepUp` / `wpEarlyStep`!
+    function* runPostMapSettleAndSnap(wpObj, snapOpts) {
+      let yieldedAny = false;
+      let ranSnap = false;
+      const afterStepUp = Boolean(snapOpts && snapOpts.afterStepUp);
+      let postMapSettleT = 0;
+      let sawHighAnglePostMap = false;
+      let sawCutscenePostMap = false;
+      while (postMapSettleT < 0.50 && ctx.obs && ctx.obs.s1 !== "in_water" && ctx.obs.s1 !== "in_combat") {
+        const dtPm = readDynTruthMission(ctx.obs);
+        const bevPmS = (ctx.obs.bev && typeof ctx.obs.bev === "object")
+          ? ctx.obs.bev
+          : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+        const pitPmS = (bevPmS && bevPmS.pitchDeg !== undefined && bevPmS.pitchDeg !== null && Number.isFinite(Number(bevPmS.pitchDeg)))
+          ? Number(bevPmS.pitchDeg)
+          : ((dtPm && Number.isFinite(dtPm.physPitchDeg)) ? dtPm.physPitchDeg : NaN);
+        if (Number.isFinite(pitPmS) && pitPmS <= -12.0) sawHighAnglePostMap = true;
+        if (ctx.obs.s1 === "cutscene") sawCutscenePostMap = true;
+        const mapFadeNow = Boolean(
+          ctx.obs.s1 === "map" ||
+          ctx.obs.s1 === "menu" ||
+          ctx.obs.s1 === "cutscene" ||
+          (dtPm !== null && (dtPm.physSeatedInCar === false || dtPm.physEngineActive === false))
+        );
+        if (!mapFadeNow) break;
+        yieldedAny = true;
+        const pmAct = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:post_map_close_settle" };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") globalThis.__FSM_HFSM__.stamp(pmAct, "4e");
+        yield pmAct;
+        postMapSettleT += stepDt(ctx.obs);
+      }
+      const dtPostMapSnap = readDynTruthMission(ctx.obs);
+      const needPostMapCamSnapNow = Boolean(
+        !globalShadow &&
+        !(wpObj && wpObj.skipped) &&
+        !isAlreadyInVehicle(ctx.obs) &&
+        (sawHighAnglePostMap || sawCutscenePostMap || afterStepUp || (wpObj && wpObj.stolenSedanConfirmed) || (dtPostMapSnap !== null && hasActiveGpsRoute(ctx.obs, 0.35))) &&
+        ctx.obs &&
+        ctx.obs.s1 !== "menu" &&
+        ctx.obs.s1 !== "map" &&
+        ctx.obs.s1 !== "in_water" &&
+        ctx.obs.s1 !== "in_combat" &&
+        ctx.obs.protagonistStandingVisible !== true &&
+        !isOnFootFalseInVehicleVetoMission(ctx.obs) &&
+        !isSwimmingWithoutCar(ctx.obs, ctx) &&
+        !isSunnyFalseSeatedOverrideActive(ctx.obs, 0)
+      );
+      if (needPostMapCamSnapNow) {
+        const snapRes = yield* runPostMapCamSnapProbe(sawHighAnglePostMap || sawCutscenePostMap || afterStepUp);
+        if (snapRes && snapRes.yielded) yieldedAny = true;
+        ranSnap = true;
+      }
+      return { yielded: yieldedAny, ranSnap: ranSnap };
+    }
+
     // FSM v232x (#3172 Hard Anti-K5 Invariant): Bounded K6-clean on-foot / camera nudge (`<=0.55s`) guarded against
     // waterfront cliffs so `mission_continuous_idle` can NEVER dwell > 4 ticks or trip `K5_STATE_OVER_30S`!
     function* runIdleCameraProbeRecover() {
@@ -5007,6 +5256,8 @@
                 stepDt(ctx.obs);
               }
               if (typeof S.markFloodedCarBailoutDone === "function") S.markFloodedCarBailoutDone();
+              markIntentionalExitOrDragout();
+              clearDistantWaypointLock();
               causalVehicleLatched = false;
               clearRecentRunningCarNoTri();
               blacklistBailedOutCarMission(20.0, 5.5);
@@ -5024,6 +5275,8 @@
             if (_safeCallLastYielded) cycleYielded = true;
             summary.lastSurvival = { skill: "swim_to_shore_sf", result: swimRes };
             if (ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "in_water") {
+              markIntentionalExitOrDragout();
+              clearDistantWaypointLock();
               causalVehicleLatched = false;
               clearRecentRunningCarNoTri();
               clearDeadEngineAndEverMovedMissionGlobals();
@@ -5068,6 +5321,16 @@
             // siren flash NEVER hijacks a marked Pay 'n' Spray drive into `evade_police_sf`!
             if (hasCredibleVehicleGps(ctx.obs) || Boolean(ctx.obs.route && ctx.obs.route.destInMinimap === true && ctx.obs.route.destOnCooldown !== true)) {
               sinceLastGpsTopSec = 0.0;
+            }
+            // FSM v232z (P1 #3 — E361 c02/c03): Before running on-foot `evade_police_sf`, snap top-down wall-pin
+            // `s1="on_foot"` flips back into seated chase-cam driving if Jason never left the vehicle!
+            if (isTopDownWallPinSeatedFlipCandidate(ctx.obs)) {
+              const tdWpEvRes = yield* runTopDownWallPinOnFootProbe();
+              if (tdWpEvRes && tdWpEvRes.yielded) cycleYielded = true;
+              if (tdWpEvRes && tdWpEvRes.seatedNow) {
+                causalVehicleLatched = true;
+                lastCycleWasOnFoot = false;
+              }
             }
             const wantedLvlTop = Number(ctx.obs.wantedLevel) || 0;
             const explicitOnFootNoCarTopEv = Boolean(
@@ -5114,6 +5377,8 @@
                   evWalkTop += stepDt(ctx.obs);
                 }
                 summary.antiTheftEscapes = (summary.antiTheftEscapes || 0) + 1;
+                markIntentionalExitOrDragout();
+                clearDistantWaypointLock();
                 causalVehicleLatched = false;
                 summary.payNSprayMarked = false;
                 summary.payNSpraySkippedAlreadyActive = false;
@@ -5126,6 +5391,8 @@
                 causalVehicleLatched = true;
               } else if (evRes && evRes.inVehicle === false) {
                 // v187 (#1583 E217 c09/c10): Clear stale vehicle latch when evade_police_sf confirms we are on foot!
+                markIntentionalExitOrDragout();
+                clearDistantWaypointLock();
                 causalVehicleLatched = false;
                 clearDeadEngineAndEverMovedMissionGlobals();
               }
@@ -5139,6 +5406,8 @@
         if (!globalShadow && ctx.obs && (isOnFootCombatAttack(ctx.obs) || (combatVetoLeftSec > 0 && (ctx.obs.s1 !== "in_vehicle" || isPostLoadingRespawnInVehFlicker(ctx.obs)) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water"))) {
           if (isOnFootCombatAttack(ctx.obs)) {
             combatVetoLeftSec = Math.max(combatVetoLeftSec, 8.0);
+            markIntentionalExitOrDragout();
+            clearDistantWaypointLock();
             causalVehicleLatched = false;
             clearRecentRunningCarNoTri();
             clearDeadEngineAndEverMovedMissionGlobals();
@@ -5152,6 +5421,7 @@
         // Fast-forward bypass when already inside a vehicle (solving front-hood/top-down (R) hotwire first if engine is off & ring is active!)
         // OR when Causal Vehicle Latch confirms we are seated inside a vehicle (survives dark-overpass s1="on_foot" flickers!)
         let stoleThisCycle = false;
+        let stoleViaAlreadySeatedReentry = false;
         seatedEngineOffIgnAttempts = 0;
         standingOnFootResetSec = 0.0;
         let stoleAfterOnFootSec = 0;
@@ -5160,6 +5430,16 @@
         let bailedOutOwnOrNonSedanThisDriveCycle = false;
         if (ctx.obs && ctx.obs.s1 === "in_vehicle" && onFootSettleGpsCooldownSec > 0) {
           onFootSettleGpsCooldownSec = 0.0;
+        }
+        // FSM v232z (P1 #3 — E361 c02/c03): Before clearing `causalVehicleLatched` and dropping into on-foot
+        // `lock_and_approach` / `mouse_maze_escape`, fire max-1× K6-clean 2-phase top-down wall-pin snap probe!
+        if (isTopDownWallPinSeatedFlipCandidate(ctx.obs)) {
+          const tdWpTopRes = yield* runTopDownWallPinOnFootProbe();
+          if (tdWpTopRes && tdWpTopRes.yielded) cycleYielded = true;
+          if (tdWpTopRes && tdWpTopRes.seatedNow) {
+            causalVehicleLatched = true;
+            lastCycleWasOnFoot = false;
+          }
         }
         const dtTopLatch = readDynTruthMission(ctx.obs);
         if (dtTopLatch !== null && dtTopLatch.physSeatedInCar === false && ctx.obs && ctx.obs.s1 === "on_foot") {
@@ -5296,6 +5576,7 @@
           }
           if (isAlreadyInVehicle(ctx.obs) || (hwRingRes && hwRingRes.ok)) {
             clearDeadEngineAndEverMovedMissionGlobals();
+            clearDistantWaypointLock();
             summary.stolen = true;
             stoleThisCycle = true;
             causalVehicleLatched = true;
@@ -7581,6 +7862,8 @@
                 postWalkawayInVehCooldownSec = stealRes.ownRedSuvVetoed ? 8.0 : 4.5;
                 lastCycleWasOnFoot = true;
                 onFootInVehStreakSec = 0;
+                markIntentionalExitOrDragout();
+                clearDistantWaypointLock();
                 causalVehicleLatched = false;
                 clearDeadEngineAndEverMovedMissionGlobals();
                 globalThis.__FSM_BEV_TARGET__ = null;
@@ -7593,8 +7876,10 @@
                 continue;
               }
               if ((stealRes && stealRes.ok) || ctx.obs.s1 === "menu") {
-                if (!(stealRes && stealRes.alreadySeatedAtEntry === true)) {
+                stoleViaAlreadySeatedReentry = Boolean(stealRes && stealRes.alreadySeatedAtEntry === true);
+                if (!stoleViaAlreadySeatedReentry) {
                   clearDeadEngineAndEverMovedMissionGlobals();
+                  clearDistantWaypointLock();
                 }
                 lastCycleWasOnFoot = false;
                 summary.stolen = true;
@@ -7672,6 +7957,18 @@
                   reason: (stealRes && stealRes.reason) || "steal_failed",
                   summary: summary,
                 };
+              }
+              // FSM v232z (P1 #3): If `steal_car` exited during a top-down wall-pin `s1="on_foot"` flip right after
+              // seated (`E361 c02 i=1067->1073`), snap back into seated chase-cam driving before re-approaching!
+              if (!globalShadow && isTopDownWallPinSeatedFlipCandidate(ctx.obs)) {
+                const tdWpStlRes = yield* runTopDownWallPinOnFootProbe();
+                if (tdWpStlRes && tdWpStlRes.yielded) cycleYielded = true;
+                if (tdWpStlRes && tdWpStlRes.seatedNow) {
+                  causalVehicleLatched = true;
+                  lastCycleWasOnFoot = false;
+                  summary.alreadyInVehicle = true;
+                  break;
+                }
               }
               // v187 (#1583 E217 c14 purple sports sedan rear trunk `撬開`/`關閉` cure!):
               // When steal_car aborts on a sellable sedan/SUV rear trunk (`trunkFlankCandidate: true`), do NOT
@@ -8469,6 +8766,8 @@
           ? Number(liveOvGetaway.postStealGetawaySec)
           : Number(o.postStealGetawaySec);
         if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
+          markIntentionalExitOrDragout();
+          clearDistantWaypointLock();
           causalVehicleLatched = false;
           clearDeadEngineAndEverMovedMissionGlobals();
           stoleThisCycle = false;
@@ -8529,6 +8828,8 @@
           let getawayFastSec = 0;
           let getawayHighMmSec = 0;
           let getawayBusRollSec = 0;
+          let getawayUnignitedPushSec = 0.0;
+          let getawayNeedsUnignitedRingRetry = false;
           const getawayCbfState = { parallaxDwellSec: 0.0, emaParFrontMinM: 32.0, stallRevSec: 0.0 };
           const MPC_G = globalThis.__FSM_LATTICE_MPC__;
           const getawayMpcState = (MPC_G && typeof MPC_G.createMpcState === "function") ? MPC_G.createMpcState() : null;
@@ -8892,8 +9193,31 @@
                 } else {
                   getawayHighMmSec = 0;
                 }
+                // FSM v232z (P0 #1 — E361 c06/c09/c10 Stage 3a unignited `(R)` engine failsafe):
+                // If `bold_steal_getaway` pushes `r2 >= 0.35` for `>= 1.20s` while seated with dead engine
+                // (`!physEngineActive && !physMoving && speed < 0.25 && flow < 0.012`), break getaway early and
+                // run 1 bounded `(R)` `qte_lockpick` sweep BEFORE opening Pause Map!
+                const hasFlowGa = Boolean(ctx.obs && ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean)));
+                const flowMagGa = hasFlowGa ? Number(ctx.obs.flowMagMean) : 0.0;
+                if (
+                  !dynTruthPostG.physEngineActive &&
+                  !dynTruthPostG.physMoving &&
+                  dynTruthPostG.physSpeedMps < 0.25 &&
+                  getawayOutR2 >= 0.35 &&
+                  (!hasFlowGa || flowMagGa < 0.012) &&
+                  globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true
+                ) {
+                  getawayUnignitedPushSec += gdt;
+                  if ((getawayUnignitedPushSec + 1e-6) >= 1.20) {
+                    getawayNeedsUnignitedRingRetry = true;
+                    break;
+                  }
+                } else if (dynTruthPostG.physEngineActive || dynTruthPostG.physMoving) {
+                  getawayUnignitedPushSec = 0.0;
+                }
               } else {
                 getawayHighMmSec = 0;
+                getawayUnignitedPushSec = 0.0;
               }
             } else {
             if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
@@ -8966,6 +9290,33 @@
             } else if (!gBusVisualProof || (gHasMm && gMm < 2.0)) {
               getawayBusRollSec = 0;
             }
+            }
+          }
+          if (
+            getawayNeedsUnignitedRingRetry &&
+            !globalShadow &&
+            ctx.obs &&
+            ctx.obs.s1 !== "menu" &&
+            ctx.obs.s1 !== "map" &&
+            ctx.obs.s1 !== "in_water" &&
+            ctx.obs.s1 !== "in_combat"
+          ) {
+            const gaIgnRes = yield* safeCall(ctx, "qte_lockpick", Object.assign(
+              {
+                isIgnitionAttempt: true,
+                exitOnInVehicle: false,
+                allowBlindIgnitionSweep: true,
+                falseRingMotionThresh: 20.0,
+                falseRingAbortSec: 0.25,
+                waitRingTimeoutSec: 0.50,
+                timeoutSec: 12.0,
+              },
+              (c.steal && c.steal.lockpick) || {}
+            ));
+            if (_safeCallLastYielded) cycleYielded = true;
+            if (gaIgnRes && gaIgnRes.ok) {
+              summary.hotwireCount++;
+              causalVehicleLatched = true;
             }
           }
         }
@@ -9310,10 +9661,32 @@
           // Whenever a BRAND-NEW car was just stolen (`stoleThisCycle`) and has NOT yet passed Pay 'n' Spray Map-Card
           // confirmation (`!summary.stolenSedanConfirmed && !__CONFIRMED_STOLEN_SEDAN_IN_SEAT__`), NEVER let a stale
           // leftover GPS route from a previous abandoned car skip the Pay 'n' Spray sellability check!
+          // FSM v232z (P0 #2 — E361 c10 Layer 2 Step-Up No 3rd Duplicate Map Reopen):
+          // If this EXACT seated car re-entered via `alreadySeatedAtEntry` while our distant (`>= 950m`) Pay 'n' Spray
+          // route is ALREADY locked and active on the minimap, preserve confirmation & skip duplicate 3rd Map open!
+          // Brand-new car steals (`!stoleViaAlreadySeatedReentry`) ALWAYS enforce Iron Law #1 fresh-car Map audit!
+          const distantWpLockObj = (globalThis.__FSM_DISTANT_WAYPOINT_LOCKED__ && typeof globalThis.__FSM_DISTANT_WAYPOINT_LOCKED__ === "object")
+            ? globalThis.__FSM_DISTANT_WAYPOINT_LOCKED__
+            : null;
+          const liveDistForLockM = readLiveGpsDistMMission(ctx.obs);
+          const preserveLockedDistantRouteOnReentry = Boolean(
+            stoleViaAlreadySeatedReentry &&
+            alreadyHasRouteNow &&
+            distantWpLockObj &&
+            distantWpLockObj.verifiedGeMin === true &&
+            (liveDistForLockM === null || liveDistForLockM >= Math.min(950.0, Math.max(0.0, minSellShopDistM - 50.0)))
+          );
+          if (preserveLockedDistantRouteOnReentry) {
+            summary.stolenSedanConfirmed = true;
+            globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+            mapVerifiedThisCar = true;
+            globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = true;
+          }
           const needFreshCarMapCardAudit = Boolean(
             stoleThisCycle &&
             !summary.stolenSedanConfirmed &&
-            !globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__
+            !globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ &&
+            !preserveLockedDistantRouteOnReentry
           );
           if (alreadyHasRouteNow && !needFreshCarMapCardAudit) {
             summary.payNSprayMarked = true;
@@ -9348,6 +9721,8 @@
               ncw += stepDt(ctx.obs);
             }
           }
+          markIntentionalExitOrDragout();
+          clearDistantWaypointLock();
           causalVehicleLatched = false;
           postWalkawayInVehCooldownSec = 4.5;
           globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
@@ -9451,6 +9826,8 @@
             mcWalk += mdt;
             if (ctx.obs && ctx.obs.s1 === "on_foot") sawOnFootMcSec += mdt;
           }
+          markIntentionalExitOrDragout();
+          clearDistantWaypointLock();
           causalVehicleLatched = false;
           postWalkawayInVehCooldownSec = 10.0;
           globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 3.0;
@@ -9485,58 +9862,11 @@
           causalVehicleLatched = true;
           waypointFailCooldownSec = 0;
           if (wpRes.skipped) summary.payNSpraySkippedAlreadyActive = true;
-          // FSM v232c (#2864 E332 P0 #2 Defense-in-Depth):
-          // Absorb brief `<= 0.50s` Pause/Map-close fade where `s1` or `dynamicTruth` flickers `physSeatedInCar=false` / `eng=false`
-          // right after `set_paynspray_waypoint` succeeds so Stage 3 driving starts cleanly instead of looping Map `5×`!
-          let postMapSettleT = 0;
-          let sawHighAnglePostMap = false;
-          while (postMapSettleT < 0.50 && ctx.obs && ctx.obs.s1 !== "in_water" && ctx.obs.s1 !== "in_combat") {
-            const dtPm = readDynTruthMission(ctx.obs);
-            const bevPmS = (ctx.obs.bev && typeof ctx.obs.bev === "object")
-              ? ctx.obs.bev
-              : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
-            const pitPmS = (bevPmS && bevPmS.pitchDeg !== undefined && bevPmS.pitchDeg !== null && Number.isFinite(Number(bevPmS.pitchDeg)))
-              ? Number(bevPmS.pitchDeg)
-              : ((dtPm && Number.isFinite(dtPm.physPitchDeg)) ? dtPm.physPitchDeg : NaN);
-            if (Number.isFinite(pitPmS) && pitPmS <= -12.0) sawHighAnglePostMap = true;
-            const mapFadeNow = Boolean(
-              ctx.obs.s1 === "map" ||
-              ctx.obs.s1 === "menu" ||
-              (dtPm !== null && (dtPm.physSeatedInCar === false || dtPm.physEngineActive === false))
-            );
-            if (!mapFadeNow) break;
-            cycleYielded = true;
-            const pmAct = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:post_map_close_settle" };
-            if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") globalThis.__FSM_HFSM__.stamp(pmAct, "4e");
-            yield pmAct;
-            postMapSettleT += stepDt(ctx.obs);
-          }
-          // FSM v232y (#3184 P0 #1 — E360 c07 1.19km `珍珠區` Post-Map High-Angle `s1="on_foot"` Snap Cure):
-          // If map just exited (`!wpRes.skipped`) for a confirmed car / active GPS route and high-angle map-exit
-          // camera still leaves `!isAlreadyInVehicle(ctx.obs)` (`s1="on_foot", physSeatedInCar=false`), snap the
-          // chase camera cleanly via K6 2-phase `runPostMapCamSnapProbe()` BEFORE Stage 3 so `v230_onfoot_npc_veto`
-          // -> `walk_off_false_vehicle` NEVER abandons our verified stolen car!
-          const dtPostMapSnap = readDynTruthMission(ctx.obs);
-          const needPostMapCamSnapNow = Boolean(
-            !globalShadow &&
-            !wpRes.skipped &&
-            !isAlreadyInVehicle(ctx.obs) &&
-            (sawHighAnglePostMap || wpRes.stolenSedanConfirmed || (dtPostMapSnap !== null && hasActiveGpsRoute(ctx.obs, 0.35))) &&
-            ctx.obs &&
-            ctx.obs.s1 !== "menu" &&
-            ctx.obs.s1 !== "map" &&
-            ctx.obs.s1 !== "in_water" &&
-            ctx.obs.s1 !== "in_combat" &&
-            ctx.obs.protagonistStandingVisible !== true &&
-            !isOnFootFalseInVehicleVetoMission(ctx.obs) &&
-            !isSwimmingWithoutCar(ctx.obs, ctx) &&
-            !isSunnyFalseSeatedOverrideActive(ctx.obs, 0)
-          );
-          if (needPostMapCamSnapNow) {
-            const snapRes1 = yield* runPostMapCamSnapProbe(sawHighAnglePostMap);
-            if (snapRes1 && snapRes1.yielded) cycleYielded = true;
-            postMapCamProbeRanThisCar = true;
-          }
+          // FSM v232c + v232y + v232z (P0 #2): Shared post-map settle (`map`/`menu`/`cutscene`/unseated fade)
+          // + K6-clean 2-phase chase-cam snap probe right after Map #1 AND after Layer 2 `wpStepUp`!
+          const pmSnap1 = yield* runPostMapSettleAndSnap(wpRes, { afterStepUp: false });
+          if (pmSnap1 && pmSnap1.yielded) cycleYielded = true;
+          if (pmSnap1 && pmSnap1.ranSnap) postMapCamProbeRanThisCar = true;
           // FSM v232v (#3153 + R2 #3155 P1 #3 Layer 2 Post-Map Gameplay GPS Distance Verification):
           // When `minSellShopDistM >= 1000`, verify the live gameplay GPS HUD distance once back in the car.
           // (a) Live PS5 Vision OCR runs at ~1.6Hz after map close (`E357 f=926`: `ocr=['口AEE']` on tick 0!),
@@ -9605,6 +9935,7 @@
           ) {
             const nextMinIdx2 = Math.min(5, (Number(wpRes.branchIndex) || 0) + 1);
             const skipNames2 = wpRes.branchName ? [wpRes.branchName] : [];
+            postMapCamProbeRanThisCar = false;
             const wpStepUp = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
               branchIndex: nextMinIdx2,
@@ -9623,6 +9954,9 @@
                 payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(wpRes.branchIndex))));
                 summary.payNSprayBranchIndex = payNSprayBranchIndex;
               }
+              const pmSnap2 = yield* runPostMapSettleAndSnap(wpStepUp, { afterStepUp: true });
+              if (pmSnap2 && pmSnap2.yielded) cycleYielded = true;
+              if (pmSnap2 && pmSnap2.ranSnap) postMapCamProbeRanThisCar = true;
               const refreshedDistM = readLiveGpsDistMMission(ctx.obs);
               if (refreshedDistM !== null) initialGpsDistM = refreshedDistM;
             }
@@ -9634,6 +9968,15 @@
             stepUpUsed ||
             (initialGpsDistM !== null && initialGpsDistM >= Math.min(950.0, minSellShopDistM - 50.0))
           );
+          if (minSellShopDistM >= 1000.0 && layer2DistVerifiedThisCar) {
+            globalThis.__FSM_DISTANT_WAYPOINT_LOCKED__ = {
+              verifiedGeMin: true,
+              branchIndex: payNSprayBranchIndex,
+              branchName: wpRes.branchName || null,
+              distM: initialGpsDistM !== null ? Math.round(initialGpsDistM) : (wpRes.distM || null),
+              stepUpUsed: Boolean(stepUpUsed),
+            };
+          }
           layer2CanEarlySliceCheck = Boolean(
             minSellShopDistM >= 1000.0 &&
             !wpRes.skipped &&
@@ -10135,6 +10478,19 @@
                 causalVehicleLatched = true;
                 continue;
               }
+            } else if (
+              driveRes.reason === "false_in_vehicle_on_foot" &&
+              !driveRes.sunnyOnFootFalseSeatedVetoed &&
+              !driveRes.npcDragoutDetected &&
+              !driveRes.yankedIntoCombat &&
+              isTopDownWallPinSeatedFlipCandidate(ctx.obs)
+            ) {
+              const tdWpS3 = yield* runTopDownWallPinOnFootProbe();
+              if (tdWpS3 && tdWpS3.yielded) cycleYielded = true;
+              if (tdWpS3 && tdWpS3.seatedNow) {
+                causalVehicleLatched = true;
+                continue;
+              }
             }
             // #435 Fix a + Pit Stop 120 (#978) + FSM v230i (Gate #52 E311 `v230_onfoot_settle_wait` 30s K5 deadlock cure):
             // ALWAYS clear vehicle latch & flags cleanly on exit to on_foot / in_combat!
@@ -10165,6 +10521,8 @@
               driveRes.yankedIntoCombat
             ) {
               clearRecentRunningCarNoTri();
+              markIntentionalExitOrDragout();
+              clearDistantWaypointLock();
             }
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
@@ -10366,6 +10724,7 @@
                 layer2CanEarlySliceCheck = false;
                 const nextMinIdxEarly = Math.min(5, payNSprayBranchIndex + 1);
                 const skipNamesEarly = layer2LastBranchNameThisCar ? [layer2LastBranchNameThisCar] : [];
+                postMapCamProbeRanThisCar = false;
                 const wpEarlyStep = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
                   gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
                   branchIndex: nextMinIdxEarly,
@@ -10384,6 +10743,9 @@
                     payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(wpEarlyStep.branchIndex))));
                     summary.payNSprayBranchIndex = payNSprayBranchIndex;
                   }
+                  const pmSnapEarly = yield* runPostMapSettleAndSnap(wpEarlyStep, { afterStepUp: true });
+                  if (pmSnapEarly && pmSnapEarly.yielded) cycleYielded = true;
+                  if (pmSnapEarly && pmSnapEarly.ranSnap) postMapCamProbeRanThisCar = true;
                   const refreshedEarlyM = readLiveGpsDistMMission(ctx.obs);
                   summary.selectedPayNSprayBranch = {
                     index: payNSprayBranchIndex,
@@ -10397,6 +10759,13 @@
                   globalThis.__FSM_SELECTED_PAYNSPRAY_BRANCH__ = Object.assign({}, summary.selectedPayNSprayBranch);
                   layer2LastBranchNameThisCar = summary.selectedPayNSprayBranch.name;
                   layer2DistVerifiedThisCar = true;
+                  globalThis.__FSM_DISTANT_WAYPOINT_LOCKED__ = {
+                    verifiedGeMin: true,
+                    branchIndex: payNSprayBranchIndex,
+                    branchName: layer2LastBranchNameThisCar,
+                    distM: summary.selectedPayNSprayBranch.initialGpsDistM,
+                    stepUpUsed: true,
+                  };
                   waypointFailCooldownSec = 0;
                   noGpsSlicesInVeh = 0;
                   prevSliceHadStrongGps = true;
@@ -10489,6 +10858,8 @@
                   rcw += stepDt(ctx.obs);
                 }
               }
+              markIntentionalExitOrDragout();
+              clearDistantWaypointLock();
               causalVehicleLatched = false;
               vehicleConfirmedDriven = false;
               summary.payNSprayMarked = false;
@@ -10539,6 +10910,8 @@
                 yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
                 rWalk += stepDt(ctx.obs);
               }
+              markIntentionalExitOrDragout();
+              clearDistantWaypointLock();
               causalVehicleLatched = false;
               vehicleConfirmedDriven = false;
               summary.payNSprayMarked = false;
@@ -10698,6 +11071,9 @@
               if (lpIgn && lpIgn.ok) {
                 solvedByRing = true;
                 summary.hotwireCount++;
+                failedIgnitionAttempts = 0;
+                consecutiveFrozenSlices = 0;
+                consecutiveTrappedSlices = 0;
               } else if (
                 lpIgn &&
                 (lpIgn.reason === "false_ring_camera_spun" || lpIgn.reason === "timeout_no_ring") &&
@@ -10712,7 +11088,7 @@
                 failedIgnitionAttempts++;
               }
             }
-            const isZeroFlowK3 = Boolean(driveRes && driveRes.zeroFlowDeadEngine);
+            const isZeroFlowK3 = Boolean(driveRes && (driveRes.zeroFlowDeadEngine || driveRes.unignitedNeverMovedRevProof));
             if (!solvedByRing && !lpCamSpunRunningCar && (!ctx.obs.engineRunning || isZeroFlowK3)) {
               const hwPost = yield* safeCall(ctx, "k3_hotwire", Object.assign(
                 { ignoreStaleEngineRunning: isZeroFlowK3 },
@@ -10986,6 +11362,8 @@
                 if (vaultCooldownSec > 0) vaultCooldownSec = Math.max(0, vaultCooldownSec - adt);
               }
             }
+            markIntentionalExitOrDragout();
+            clearDistantWaypointLock();
             causalVehicleLatched = false;
             summary.payNSprayMarked = false;
             summary.payNSpraySkippedAlreadyActive = false;
@@ -11121,6 +11499,8 @@
           );
           summary.sold = verifiedSaleRes;
           if (summary.sold) {
+            markIntentionalExitOrDragout();
+            clearDistantWaypointLock();
             causalVehicleLatched = false;
             clearRecentRunningCarNoTri();
             globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
@@ -11141,6 +11521,8 @@
             // When `sell_car_menu` aborts to protect an own registered vehicle, ensure we hold `circle` (`離開 ◎`)
             // until fully exited outside Pay 'n' Spray, then bail out of the personal vehicle (`triangle` + walkaway)
             // instead of looping back into `sell_car_menu` forever!
+            markIntentionalExitOrDragout();
+            clearDistantWaypointLock();
             causalVehicleLatched = false;
             globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
             summary.payNSprayMarked = false;
